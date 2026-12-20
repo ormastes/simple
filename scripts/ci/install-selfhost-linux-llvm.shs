@@ -27,9 +27,38 @@ llvm_ready() {
   done
   return 0
 }
+ensure_clang_lld_works() {
+  smoke_out="$RUNNER_TEMP/llvm-clang-lld-smoke"
+  if [ ! -x "$llvm_prefix/bin/ld.lld" ] && [ -x /usr/bin/ld.lld ]; then
+    ln -sf /usr/bin/ld.lld "$llvm_prefix/bin/ld.lld"
+  fi
+  rm -f "$smoke_out"
+  if printf 'int main(void){return 0;}\n' | "$llvm_prefix/bin/clang" -x c - -O2 -fuse-ld=lld -o "$smoke_out"; then
+    rm -f "$smoke_out"
+    return 0
+  fi
+  echo "install-selfhost-linux-llvm: clang -fuse-ld=lld smoke test failed; diagnostics:" >&2
+  "$llvm_prefix/bin/clang" -v >&2 || true
+  ls -la "$llvm_prefix/bin/ld.lld" /usr/bin/ld.lld >&2 || true
+  if [ -x /usr/bin/ld.lld ]; then
+    if [ -e "$llvm_prefix/bin/ld.lld" ] && [ ! -L "$llvm_prefix/bin/ld.lld" ]; then
+      mv "$llvm_prefix/bin/ld.lld" "$llvm_prefix/bin/ld.lld.orig"
+    fi
+    ln -sf /usr/bin/ld.lld "$llvm_prefix/bin/ld.lld"
+    if printf 'int main(void){return 0;}\n' | "$llvm_prefix/bin/clang" -x c - -O2 -fuse-ld=lld -o "$smoke_out"; then
+      rm -f "$smoke_out"
+      return 0
+    fi
+    echo "install-selfhost-linux-llvm: retry with /usr/bin/ld.lld also failed:" >&2
+    "$llvm_prefix/bin/clang" -v >&2 || true
+  fi
+  rm -f "$smoke_out"
+  echo "install-selfhost-linux-llvm: $llvm_prefix/bin/clang cannot link with -fuse-ld=lld" >&2
+  exit 1
+}
 if ! llvm_ready; then
   sudo apt-get update
-  sudo apt-get install -y libfreetype6-dev libunwind-dev
+  sudo apt-get install -y libfreetype6-dev libunwind-dev lld
   llvm_archive="$RUNNER_TEMP/$llvm_archive_name"
   gh release download llvmorg-23.1.1 --repo llvm/llvm-project \
     --pattern "$llvm_archive_name" --dir "$RUNNER_TEMP"
@@ -42,5 +71,6 @@ if ! llvm_ready; then
   test "$("$llvm_prefix/bin/llvm-config" --version)" = '23.1.1'
   for tool in clang llvm-as opt llc; do test -x "$llvm_prefix/bin/$tool"; done
 fi
+ensure_clang_lld_works
 echo "$llvm_prefix/bin" >> "$GITHUB_PATH"
 echo "LLVM_SYS_231_PREFIX=$llvm_prefix" >> "$GITHUB_ENV"
