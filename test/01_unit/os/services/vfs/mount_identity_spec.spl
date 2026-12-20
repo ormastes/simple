@@ -1,0 +1,38 @@
+# @cover src/os/services/vfs/mount_identity.spl
+use std.spec.{describe, it, expect}
+use os.services.vfs.mount_identity.{VolumeIdentity, MountIdentityResolver}
+
+describe "VFS mount-by-identity resolver":
+    it "resolves unique PARTUUID and FS UUID volumes":
+        var resolver = MountIdentityResolver.create()
+        resolver.register_volume(VolumeIdentity(
+            partuuid: "part-root-1",
+            nguid: "nguid-1",
+            eui64: "eui-1",
+            fs_uuid: "fs-root-1",
+            label: "root",
+            device_path: "/dev/nvme0n1p2",
+            attachment_generation: 3
+        ))
+        expect(resolver.resolve_by_partuuid("part-root-1").unwrap().device_path).to_equal("/dev/nvme0n1p2")
+        expect(resolver.resolve_by_fs_uuid("fs-root-1").unwrap().label).to_equal("root")
+        expect(resolver.resolve_by_partuuid("missing").is_err()).to_equal(true)
+        expect(resolver.resolve_by_partuuid("").is_err()).to_equal(true)
+
+    it "fails closed on duplicate durable IDs, bare /dev paths, and stale generations":
+        var resolver = MountIdentityResolver.create()
+        resolver.register_volume(VolumeIdentity(
+            partuuid: "dup-uuid", nguid: "", eui64: "", fs_uuid: "fs-a",
+            label: "a", device_path: "/dev/sda1", attachment_generation: 1
+        ))
+        resolver.register_volume(VolumeIdentity(
+            partuuid: "dup-uuid", nguid: "", eui64: "", fs_uuid: "fs-b",
+            label: "b", device_path: "/dev/sdb1", attachment_generation: 2
+        ))
+        expect(resolver.resolve_by_partuuid("dup-uuid").is_err()).to_equal(true)
+        expect(resolver.resolve_for_destructive_op("/dev/sda1", 1).is_err()).to_equal(true)
+        expect(resolver.resolve_for_destructive_op("dup-uuid", 1).is_err()).to_equal(true)
+
+        expect(resolver.remove_device("/dev/sdb1")).to_equal(true)
+        expect(resolver.resolve_for_destructive_op("dup-uuid", 2).is_err()).to_equal(true)
+        expect(resolver.resolve_for_destructive_op("dup-uuid", 1).is_ok()).to_equal(true)
