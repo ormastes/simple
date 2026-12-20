@@ -120,3 +120,16 @@ These items are **NOT** marked PASS and **NOT** converted to `skip()`. Each rema
 - **Professional desktop:** §5.2 package↔launcher projection, §6.2 display scaling workflow, §6.3 live app wiring, D11 per-seat privacy/clipboard, D12 Korean 2-Beolsik Hangul IME & A11y bridge, D13/D14 power/audio/capture-consent services are merged.
 - **Enterprise storage:** F04 multi-GPT/mount-by-identity/installer revalidation, F07 CRC32 backup/restore, and C11 all 13 NVFS extensions + 5-phase `nvfs_check` + quotas are merged.
 - **Cluster & VM roles:** S01 headless Web+DB profile (zero GUI imports, WAL checksum, CRC32 restore), S11 opt-in net roles, S12 SSO/ACL/proxy, S13 durable container reconciler v2 (0 orphan mounts), and C13 idempotent fleet admin are merged.
+
+### RV64 borrowed string length follow-up
+
+The saved device-tree trace passes a borrowed pointer for `virtio,mmio` to
+`rt_string_char_count`. The DBFS snapshot decoder also checks the length of
+borrowed lines. The RV64 LLVM text fixture reproduced the failed 11-character
+assertion before the fix and emitted `RV64_LLVM_TEXT_OK` in QEMU after it.
+Coverage includes tagged, literal and borrowed text, UTF-8 with an embedded
+NUL, empty text and nil. The fixture parks after its verdict.
+
+Offline inspection found matching DBFS replicas and valid checkpoint and
+payload checksums in the diagnostic image. Guest partition discovery and
+NVFS mount remain unverified after this change.
