@@ -223,6 +223,36 @@ portable Linux Node 20.20.2 and Ubuntu ZIP and unzip tools in isolated evidence
 directories. A local archive round trip verified the tools without system-wide
 installation.
 
+The native delegated parent and process owner passed on integration revision
+`ca6e7a5a700b167f9466a6412be38188b44d36cb` with Clang 18.1.3 on WSL
+Linux 6.18.58.1 and systemd 255. The original service stopped before admission
+on an escaped entry for an unrelated 9p mount. The revised mapper keeps the
+selected cgroup2 paths strict while treating unrelated filesystem super-options
+as opaque. The `v2-service` fixture acquired and released one parent. In a
+separate delegated service, `v2-process` launched `/usr/bin/true` via `clone3`,
+observed exit zero, reaped the process, and released the parent. Both service
+cgroups were removed. This qualifies the native owner component. The matching
+Simple manager, worker, and firmware still require a managed run.
+
+Build the fixture and use separate, fresh user service names matching
+`simple-linux-parent-v2-*.service`. Retain the binary, source archive and service
+logs. Use a writable private `TMPDIR` and a fresh private process evidence
+directory.
+
+```sh
+TMPDIR="$private_tmp" clang-18 -D_GNU_SOURCE -std=c11 -O1 -Wall -Wextra \
+  -I src/runtime test/fixtures/bootstrap_builder/linux_capacity_owner.c -lcrypto -o "$fixture"
+systemd-run --user --unit="$service_unit" --collect --wait --pipe \
+  -p Delegate=yes -p DelegateSubgroup=supervisor --setenv="TMPDIR=$private_tmp" \
+  "$fixture" v2-service "$service_unit"
+systemd-run --user --unit="$process_unit" --collect --wait --pipe \
+  -p Delegate=yes -p DelegateSubgroup=supervisor --setenv="TMPDIR=$private_tmp" \
+  "$fixture" v2-process "$process_unit" "$process_evidence"
+```
+
+The verified fixture executable SHA-256 was
+`817e4c56cdfc35668d0b51ec495d96077f8e733a409e9a98aca8a2f1f2561994`.
+
 Supply the source-matched boot image for each standalone GHDL gate.
 
 ```sh
