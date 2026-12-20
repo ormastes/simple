@@ -1,0 +1,435 @@
+#![allow(primitive_api)] # Shared OS extension job journal and hardware data-path grant contract uses primitive IDs/bytes/counts
+
+# SimpleOS P2-P3 Shared Extension Job Journal & Hardware Data-Path Contract (§3.1-§3.3)
+#
+# Provides durable job records, idempotency checks, precondition validation,
+# lost-reply uncertain-effect tracking, rollback safety gating, and hardware
+# data-path isolation/quarantine accounting reused across P2 and P3 services.
+
+enum JobEffect:
+    NoneEffect
+    Confirmed
+    Partial
+    Unknown
+
+enum JobStatus:
+    Staged
+    Running
+    Canceled
+    Completed
+    Conflict
+    UnknownOutcome
+
+struct JobKey:
+    target_id: text
+    owner_id: text
+    operation_id: text
+    request_id: text
+
+struct JobPrecondition:
+    resource_id: text
+    generation: u64
+    data_revision: u64
+    policy_revision: u64
+
+struct JobProgress:
+    stage: text
+    sequence: u64
+    completed_units: u64
+    total_units: u64
+    has_total: bool
+    cancel_boundary_open: bool
+
+struct DurableJobRecord:
+    job_id: u64
+    key: JobKey
+    arg_digest: text
+    precondition: JobPrecondition
+    provider_id: text
+    package_digest: text
+    attempt: u64
+    lease_epoch: u64
+    deadline_ns: u64
+    status: JobStatus
+    effect: JobEffect
+    progress: JobProgress
+    output_ref: text
+    durable_revision: u64
+    error_id: text
+    recovery_action: text
+    commit_crossed: bool
+
+struct JobSubmitResult:
+    accepted: bool
+    replayed: bool
+    conflict: bool
+    job_id: u64
+    status: JobStatus
+    error_id: text
+
+struct HardwareDataPathGrant:
+    session_id: text
+    isolation_group_verified: bool
+    mediated: bool
+    pinned_bytes: u64
+    max_pinned_bytes: u64
+    credits: u64
+    max_credits: u64
+    dma_stopped: bool
+    iommu_invalidated: bool
+    released: bool
+    quarantined: bool
+
+struct GrantReserveResult:
+    ok: bool
+    reason: text
+    grant_index: i64
+
+struct QuiesceResult:
+    reclaimed: bool
+    quarantined: bool
+    retained_bytes: u64
+    reason: text
+
+class DurableJobJournal:
+    records: [DurableJobRecord]
+    next_job_id: u64
+    current_lease_epoch: u64
+
+    static fn new() -> DurableJobJournal:
+        DurableJobJournal(
+            records: [],
+            next_job_id: 1u64,
+            current_lease_epoch: 1u64
+        )
+
+    fn _find_key(key: JobKey) -> i64:
+        var i: i64 = 0
+        while i < self.records.len():
+            val r = self.records[i]
+            if r.key.target_id == key.target_id and r.key.owner_id == key.owner_id and r.key.operation_id == key.operation_id and r.key.request_id == key.request_id:
+                return i
+            i = i + 1
+        -1
+
+    fn _find_id(job_id: u64) -> i64:
+        var i: i64 = 0
+        while i < self.records.len():
+            if self.records[i].job_id == job_id:
+                return i
+            i = i + 1
+        -1
+
+    fn get_job(job_id: u64) -> Option<DurableJobRecord>:
+        val idx = self._find_id(job_id)
+        if idx < 0:
+            return None
+        Some(self.records[idx])
+
+    me submit(
+        key: JobKey,
+        arg_digest: text,
+        precondition: JobPrecondition,
+        provider_id: text,
+        pkg_digest: text,
+        deadline_ns: u64,
+        actual_generation: u64,
+        actual_data_revision: u64,
+        actual_policy_revision: u64
+    ) -> JobSubmitResult:
+        val existing = self._find_key(key)
+        if existing >= 0:
+            val prev = self.records[existing]
+            if prev.arg_digest == arg_digest:
+                return JobSubmitResult(
+                    accepted: true,
+                    replayed: true,
+                    conflict: false,
+                    job_id: prev.job_id,
+                    status: prev.status,
+                    error_id: ""
+                )
+            return JobSubmitResult(
+                accepted: false,
+                replayed: false,
+                conflict: true,
+                job_id: prev.job_id,
+                status: JobStatus.Conflict,
+                error_id: "idempotency_digest_mismatch"
+            )
+
+        if precondition.generation != actual_generation:
+            return JobSubmitResult(
+                accepted: false,
+                replayed: false,
+                conflict: true,
+                job_id: 0u64,
+                status: JobStatus.Conflict,
+                error_id: "stale_generation"
+            )
+        if precondition.data_revision != actual_data_revision:
+            return JobSubmitResult(
+                accepted: false,
+                replayed: false,
+                conflict: true,
+                job_id: 0u64,
+                status: JobStatus.Conflict,
+                error_id: "stale_data_revision"
+            )
+        if precondition.policy_revision != actual_policy_revision:
+            return JobSubmitResult(
+                accepted: false,
+                replayed: false,
+                conflict: true,
+                job_id: 0u64,
+                status: JobStatus.Conflict,
+                error_id: "stale_policy_revision"
+            )
+
+        val jid = self.next_job_id
+        self.next_job_id = self.next_job_id + 1u64
+        val epoch = self.current_lease_epoch
+        self.current_lease_epoch = self.current_lease_epoch + 1u64
+        val prog = JobProgress(
+            stage: "staged",
+            sequence: 0u64,
+            completed_units: 0u64,
+            total_units: 0u64,
+            has_total: false,
+            cancel_boundary_open: true
+        )
+        val rec = DurableJobRecord(
+            job_id: jid,
+            key: key,
+            arg_digest: arg_digest,
+            precondition: precondition,
+            provider_id: provider_id,
+            package_digest: pkg_digest,
+            attempt: 1u64,
+            lease_epoch: epoch,
+            deadline_ns: deadline_ns,
+            status: JobStatus.Staged,
+            effect: JobEffect.NoneEffect,
+            progress: prog,
+            output_ref: "",
+            durable_revision: actual_data_revision,
+            error_id: "",
+            recovery_action: "",
+            commit_crossed: false
+        )
+        self.records.push(rec)
+        JobSubmitResult(
+            accepted: true,
+            replayed: false,
+            conflict: false,
+            job_id: jid,
+            status: JobStatus.Staged,
+            error_id: ""
+        )
+
+    me advance_progress(
+        job_id: u64,
+        stage: text,
+        seq: u64,
+        done: u64,
+        total: u64,
+        cancelable: bool
+    ) -> bool:
+        val idx = self._find_id(job_id)
+        if idx < 0:
+            return false
+        var rec = self.records[idx]
+        if seq <= rec.progress.sequence and rec.progress.sequence > 0u64:
+            return false
+        rec.status = JobStatus.Running
+        rec.progress = JobProgress(
+            stage: stage,
+            sequence: seq,
+            completed_units: done,
+            total_units: total,
+            has_total: total > 0u64,
+            cancel_boundary_open: cancelable
+        )
+        if not cancelable:
+            rec.commit_crossed = true
+        self.records[idx] = rec
+        true
+
+    me mark_committed(job_id: u64, output_ref: text, durable_rev: u64) -> bool:
+        val idx = self._find_id(job_id)
+        if idx < 0:
+            return false
+        var rec = self.records[idx]
+        rec.status = JobStatus.Completed
+        rec.effect = JobEffect.Confirmed
+        rec.output_ref = output_ref
+        rec.durable_revision = durable_rev
+        rec.commit_crossed = true
+        rec.progress = JobProgress(
+            stage: "committed",
+            sequence: rec.progress.sequence + 1u64,
+            completed_units: rec.progress.total_units,
+            total_units: rec.progress.total_units,
+            has_total: rec.progress.has_total,
+            cancel_boundary_open: false
+        )
+        self.records[idx] = rec
+        true
+
+    me cancel(job_id: u64) -> Result<text, text>:
+        val idx = self._find_id(job_id)
+        if idx < 0:
+            return Err("job_not_found")
+        var rec = self.records[idx]
+        if rec.commit_crossed or not rec.progress.cancel_boundary_open:
+            rec.recovery_action = "reconcile_or_compensate"
+            self.records[idx] = rec
+            return Err("past_commit_boundary")
+        rec.status = JobStatus.Canceled
+        rec.effect = JobEffect.NoneEffect
+        rec.recovery_action = "released_staged_resources"
+        self.records[idx] = rec
+        Ok("canceled")
+
+    me mark_lost_reply(job_id: u64, error_id: text) -> bool:
+        val idx = self._find_id(job_id)
+        if idx < 0:
+            return false
+        var rec = self.records[idx]
+        rec.status = JobStatus.UnknownOutcome
+        rec.effect = JobEffect.Unknown
+        rec.error_id = error_id
+        rec.recovery_action = "query_authoritative_status_before_retry"
+        self.records[idx] = rec
+        true
+
+    fn can_auto_retry(job_id: u64) -> bool:
+        val idx = self._find_id(job_id)
+        if idx < 0:
+            return false
+        val rec = self.records[idx]
+        match rec.effect:
+            case JobEffect.Unknown: false
+            case JobEffect.Confirmed: false
+            case JobEffect.Partial: false
+            case JobEffect.NoneEffect:
+                match rec.status:
+                    case JobStatus.Staged: true
+                    case JobStatus.Canceled: true
+                    case _: false
+
+    me reconcile(job_id: u64, observed_effect: JobEffect, durable_rev: u64, output_ref: text) -> bool:
+        val idx = self._find_id(job_id)
+        if idx < 0:
+            return false
+        var rec = self.records[idx]
+        rec.effect = observed_effect
+        rec.durable_revision = durable_rev
+        rec.output_ref = output_ref
+        match observed_effect:
+            case JobEffect.Confirmed:
+                rec.status = JobStatus.Completed
+                rec.commit_crossed = true
+                rec.recovery_action = "confirmed_by_reconcile"
+            case JobEffect.NoneEffect:
+                rec.status = JobStatus.Canceled
+                rec.recovery_action = "safe_to_resubmit_new_attempt"
+            case JobEffect.Partial:
+                rec.status = JobStatus.UnknownOutcome
+                rec.commit_crossed = true
+                rec.recovery_action = "forward_repair_or_restore"
+            case JobEffect.Unknown:
+                rec.status = JobStatus.UnknownOutcome
+                rec.recovery_action = "manual_inspection_required"
+        self.records[idx] = rec
+        true
+
+    fn can_rollback_binding(job_id: u64) -> bool:
+        val idx = self._find_id(job_id)
+        if idx < 0:
+            return true
+        val rec = self.records[idx]
+        match rec.effect:
+            case JobEffect.NoneEffect: true
+            case JobEffect.Confirmed: false
+            case JobEffect.Partial: false
+            case JobEffect.Unknown: false
+
+class HardwareDataPathBroker:
+    grants: [HardwareDataPathGrant]
+    total_pinned_bytes: u64
+    total_quarantined_bytes: u64
+
+    static fn new() -> HardwareDataPathBroker:
+        HardwareDataPathBroker(
+            grants: [],
+            total_pinned_bytes: 0u64,
+            total_quarantined_bytes: 0u64
+        )
+
+    fn _find_session(session_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.grants.len():
+            if self.grants[i].session_id == session_id:
+                return i
+            i = i + 1
+        -1
+
+    me reserve(
+        session_id: text,
+        isolation_group_verified: bool,
+        mediated: bool,
+        pinned_bytes: u64,
+        max_pinned: u64,
+        credits: u64,
+        max_credits: u64
+    ) -> GrantReserveResult:
+        if not isolation_group_verified and not mediated:
+            return GrantReserveResult(ok: false, reason: "unverified_isolation_group", grant_index: -1)
+        if pinned_bytes > max_pinned:
+            return GrantReserveResult(ok: false, reason: "pinned_budget_exceeded", grant_index: -1)
+        if credits == 0u64 or credits > max_credits:
+            return GrantReserveResult(ok: false, reason: "credit_budget_invalid", grant_index: -1)
+        val idx = self.grants.len()
+        self.grants.push(HardwareDataPathGrant(
+            session_id: session_id,
+            isolation_group_verified: isolation_group_verified,
+            mediated: mediated,
+            pinned_bytes: pinned_bytes,
+            max_pinned_bytes: max_pinned,
+            credits: credits,
+            max_credits: max_credits,
+            dma_stopped: false,
+            iommu_invalidated: false,
+            released: false,
+            quarantined: false
+        ))
+        self.total_pinned_bytes = self.total_pinned_bytes + pinned_bytes
+        GrantReserveResult(ok: true, reason: "granted", grant_index: idx)
+
+    me quiesce_and_fence(session_id: text, dma_stopped: bool, iommu_invalidated: bool) -> QuiesceResult:
+        val idx = self._find_session(session_id)
+        if idx < 0:
+            return QuiesceResult(reclaimed: false, quarantined: false, retained_bytes: 0u64, reason: "session_not_found")
+        var g = self.grants[idx]
+        g.dma_stopped = dma_stopped
+        g.iommu_invalidated = iommu_invalidated
+        if dma_stopped and iommu_invalidated:
+            val released_bytes = g.pinned_bytes
+            g.released = true
+            g.quarantined = false
+            g.pinned_bytes = 0u64
+            g.credits = 0u64
+            if self.total_pinned_bytes >= released_bytes:
+                self.total_pinned_bytes = self.total_pinned_bytes - released_bytes
+            self.grants[idx] = g
+            return QuiesceResult(reclaimed: true, quarantined: false, retained_bytes: 0u64, reason: "fenced_and_reclaimed")
+        g.released = false
+        g.quarantined = true
+        self.total_quarantined_bytes = self.total_quarantined_bytes + g.pinned_bytes
+        self.grants[idx] = g
+        QuiesceResult(reclaimed: false, quarantined: true, retained_bytes: g.pinned_bytes, reason: "quarantined_dma_or_iommu_unproven")
+
+export JobEffect, JobStatus, JobKey, JobPrecondition, JobProgress
+export DurableJobRecord, JobSubmitResult, DurableJobJournal
+export HardwareDataPathGrant, GrantReserveResult, QuiesceResult, HardwareDataPathBroker
