@@ -1,7 +1,7 @@
 use std.spec
 use std.common.crypto.sha256.{sha256_text}
 use std.common.text_bytes.{text_to_utf8_bytes, bytes_to_text, utf8_bytes_valid}
-use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove, dir_list}
 use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded_bytes}
 use std.nogc_sync_mut.env.platform.{get_temp_dir}
 use std.nogc_async_mut.sffi.transient.{transient_array_scope_state_v1}
@@ -249,4 +249,32 @@ describe "TLDRP1 consolidated summary pack index":
             3)
         expect(empty_only.unwrap_err()).to_equal("tldrp1-empty-modules")
         expect(transient_array_scope_state_v1()).to_equal(0)
+
+        val resealed = tldr_pack_seal_paths_v1(
+            root, "slabs/paths.tldrp1",
+            ["pkg.geo", "pkg.empty", "pkg.io"],
+            [p_geo, p_empty, p_io],
+            3)
+        expect(resealed.is_ok()).to_equal(true)
+        expect(resealed.unwrap()).to_equal(expected_digest)
+        expect(transient_array_scope_state_v1()).to_equal(0)
+
+        val collision = tldr_pack_seal_paths_v1(
+            root, "slabs/paths.tldrp1",
+            ["pkg.geo"],
+            [p_geo],
+            3)
+        expect(collision.unwrap_err()).to_equal("tldrp1-backing-collision")
+        expect(transient_array_scope_state_v1()).to_equal(0)
+
+        val after_collision_bytes = file_read_regular_no_follow_bounded_bytes("{root}/slabs/paths.tldrp1", TLDRP1_MAX_BYTES_V1)
+        expect(after_collision_bytes.is_ok()).to_equal(true)
+        val after_pv = tldr_pack_open_bytes_v1(after_collision_bytes.unwrap()).unwrap()
+        expect(after_pv.content_digest).to_equal(expected_digest)
+        expect(after_pv.module_count).to_equal(2)
+
+        val slab_entries = dir_list("{root}/slabs")
+        expect(slab_entries.len()).to_equal(1)
+        for entry in slab_entries:
+            expect(entry.contains("tldrp1-stage")).to_equal(false)
         dir_remove(root, true)
