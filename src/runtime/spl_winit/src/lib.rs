@@ -1326,6 +1326,26 @@ pub extern "C" fn rt_winit_window_stage_fill_rect(
 /// nearest-neighbour upscaling to the current window size, and present.
 #[no_mangle]
 pub extern "C" fn rt_winit_window_present_staged(win: i64, w: i64, h: i64) -> i64 {
+    present_staged(win, w, h, false)
+}
+
+/// Present packed ARGB; softbuffer owns opaque XRGB and ignores source alpha.
+#[no_mangle]
+pub extern "C" fn rt_winit_window_present_argb_staged(win: i64, w: i64, h: i64) -> i64 {
+    present_staged(win, w, h, true)
+}
+
+fn copy_staged_row(dst: &mut [u32], src: &[u32], argb: bool) {
+    if argb {
+        for (dst, src) in dst.iter_mut().zip(src) {
+            *dst = *src & 0x00FF_FFFF;
+        }
+    } else {
+        dst.copy_from_slice(src);
+    }
+}
+
+fn present_staged(win: i64, w: i64, h: i64, argb: bool) -> i64 {
     let ok = PUMP.with(|cell| {
         let mut borrow = cell.borrow_mut();
         let Some(ps) = borrow.as_mut() else {
@@ -1369,14 +1389,15 @@ pub extern "C" fn rt_winit_window_present_staged(win: i64, w: i64, h: i64) -> i6
         let sy0 = (sy0_u as usize).min(src_h);
         let sx1 = (sx1_u as usize).min(src_w);
         let sy1 = (sy1_u as usize).min(src_h);
-        if slot.staging.len() == dst_w * dst_h {
+        if src_w == dst_w && src_h == dst_h && slot.staging.len() == dst_w * dst_h {
             if sx0 == 0 && sy0 == 0 && sx1 == dst_w && sy1 == dst_h {
-                buffer.copy_from_slice(&slot.staging);
+                copy_staged_row(&mut buffer, &slot.staging, argb);
                 return buffer.present().is_ok();
             }
             for row in sy0..sy1 {
                 let off = row * dst_w;
-                buffer[off + sx0..off + sx1].copy_from_slice(&slot.staging[off + sx0..off + sx1]);
+                copy_staged_row(&mut buffer[off + sx0..off + sx1],
+                                &slot.staging[off + sx0..off + sx1], argb);
             }
             let dmg = softbuffer::Rect {
                 x: sx0 as u32,
@@ -1406,7 +1427,8 @@ pub extern "C" fn rt_winit_window_present_staged(win: i64, w: i64, h: i64) -> i6
                 for dst_px in dst_slice.iter_mut() {
                     let sx = ((x_fp >> 32) as usize).min(src_w - 1);
                     x_fp += x_step;
-                    *dst_px = unsafe { *src_row.get_unchecked(sx) };
+                    let pixel = unsafe { *src_row.get_unchecked(sx) };
+                    *dst_px = if argb { pixel & 0x00FF_FFFF } else { pixel };
                 }
             }
             if dx0 == 0 && dy0 == 0 && dx1 == dst_w && dy1 == dst_h {
@@ -2908,6 +2930,17 @@ mod sffi_contract_tests {
         assert_eq!(rt_winit_event_wheel_y_milli(stale), i64::MIN);
         assert_eq!(rt_winit_event_window_x(stale), i64::MIN);
         assert_eq!(rt_winit_event_window_y(stale), i64::MIN);
+    }
+
+    #[test]
+    fn argb_staging_discards_alpha_and_keeps_rgb() {
+        let source = [0xFF12_3456, 0x8011_2233, 0x0044_5566];
+        let mut destination = [0; 3];
+        copy_staged_row(&mut destination, &source, true);
+        assert_eq!(destination, [0x0012_3456, 0x0011_2233, 0x0044_5566]);
+        copy_staged_row(&mut destination, &source, false);
+        assert_eq!(destination, source);
+        assert_eq!(rt_winit_window_present_argb_staged(i64::MAX, 1, 1), 0);
     }
 
     #[test]
