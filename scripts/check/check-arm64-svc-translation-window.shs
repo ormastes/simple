@@ -2,35 +2,56 @@
 set -eu
 
 src=examples/09_embedded/simple_os/arch/arm64/boot/crt0.S
-body=$(awk '/^_lower_el_aarch64_sync_handler:/{inside=1} inside{print} /^\.Llower_el_user_exit:/{exit}' "$src")
-
-line() { printf '%s\n' "$body" | grep -n -m1 -F "$1" | cut -d: -f1; }
-save=$(line 'str     x10, [sp, #248]')
-disable=$(line 'msr     sctlr_el1, x11')
-call=$(line 'bl      rt_arm64_handle_user_svc')
-exit_branch=$(line 'cbz     x9, .Llower_el_user_exit')
-restore=$(line 'msr     sctlr_el1, x10')
-case "$save:$disable:$call:$exit_branch:$restore" in *::*|:*:) echo 'FAIL: incomplete SVC translation window' >&2; exit 1;; esac
-[ "$save" -lt "$disable" ] && [ "$disable" -lt "$call" ] &&
-[ "$call" -lt "$exit_branch" ] && [ "$exit_branch" -lt "$restore" ] || {
-    echo 'FAIL: SVC M-off/save/call/exit/restore order is unsafe' >&2; exit 1;
+# Nested faults may overwrite ELR/SPSR. Require the original return context
+# to travel through the saved frame unchanged, including in the linked ELF.
+check_window() {
+    awk -v label="$1" '
+    /^_lower_el_aarch64_sync_handler:|<_lower_el_aarch64_sync_handler>:/ { inside=1; next }
+    !inside { next }
+    {
+        instruction=tolower($0)
+        sub(/^[[:space:]]*[[:xdigit:]]+:[[:space:]]*/, "", instruction)
+        sub(/\/.*/, "", instruction)
+        gsub(/[[:space:]]/, "", instruction)
+        if (!length(instruction)) next
+        if (instruction == "mrsx10,elr_el1") readpc=NR
+        if (instruction ~ /^strx10,\[sp,#(256|0x100)\]$/ && prev == "mrsx10,elr_el1") pc=NR
+        if (instruction ~ /^strx11,\[sp,#(264|0x108)\]$/ && prev == "mrsx11,spsr_el1") psr=NR
+        if (instruction ~ /^strx10,\[sp,#(248|0xf8)\]$/ && prev == "mrsx10,sctlr_el1") save=NR
+        if (instruction ~ /^(bicx11,x10,#(1|0x1)|andx11,x10,#0xfffffffffffffffe)$/) clear=NR
+        if (instruction == "msrsctlr_el1,x11") {
+            if (++writes == 1) disable=NR
+            else restore=NR
+        }
+        if (instruction ~ /^bl.*rt_arm64_handle_user_svc/) call=NR
+        if (instruction ~ /^cbzx9,/) branch=NR
+        if (instruction ~ /^orrx11,x10,#(1|0x1)$/ && prev ~ /^ldrx10,\[sp,#(248|0xf8)\]$/) enable=NR
+        if (instruction ~ /^msrelr_el1,/) {
+            pcwrites++
+            if (instruction == "msrelr_el1,x11" && prev ~ /^ldrx11,\[sp,#(256|0x100)\]$/) retpc=NR
+        }
+        if (instruction ~ /^msrspsr_el1,/) {
+            psrwrites++
+            if (instruction == "msrspsr_el1,x11" && prev ~ /^ldrx11,\[sp,#(264|0x108)\]$/) retpsr=NR
+        }
+        if (instruction == "eret") { resume=NR; exit }
+        prev=instruction
+    }
+    END {
+        if (!(readpc && readpc < pc && pc < psr && psr < save && save < clear &&
+              clear < disable && disable < call && call < branch && branch < enable &&
+              enable < restore && restore < retpc && retpc < retpsr && retpsr < resume &&
+              writes == 2 && pcwrites == 1 && psrwrites == 1)) {
+            print "FAIL: unsafe ARM64 SVC translation or return context in " label > "/dev/stderr"
+            exit 1
+        }
+    }'
 }
-printf '%s\n' "$body" | grep -Fq 'bic     x11, x10, #1' || { echo 'FAIL: SCTLR.M is not cleared' >&2; exit 1; }
-if printf '%s\n' "$body" | grep -Eq 'msr[[:space:]]+elr_el1|add[[:space:]]+x[0-9]+,[[:space:]]*x[0-9]+,[[:space:]]*#4'; then
-    echo 'FAIL: recognized AArch64 SVC return rewrites architectural next-PC' >&2
-    exit 1
-fi
 
+check_window "$src" < "$src"
 if [ "$#" -gt 0 ]; then
     elf=$1
     [ -f "$elf" ] || { echo "FAIL: missing ELF: $elf" >&2; exit 1; }
-    linked=$(llvm-objdump -d "$elf" | awk '/<_lower_el_aarch64_sync_handler>:/ {inside=1} inside{print} /<arm64_user_exit_resume>/{if (inside) exit}')
-    printf '%s\n' "$linked" | grep -Eq 'str[[:space:]]+x10, \[sp, #0xf8\]' || { echo 'FAIL: linked handler lacks SCTLR frame save' >&2; exit 1; }
-    [ "$(printf '%s\n' "$linked" | grep -Ec 'msr[[:space:]]+SCTLR_EL1')" -ge 2 ] || { echo 'FAIL: linked handler lacks disable/restore pair' >&2; exit 1; }
-    if printf '%s\n' "$linked" | grep -Eq 'msr[[:space:]]+ELR_EL1'; then
-        echo 'FAIL: linked recognized SVC path rewrites ELR_EL1' >&2
-        exit 1
-    fi
+    "${LLVM_OBJDUMP:-llvm-objdump}" -d --no-show-raw-insn "$elf" | check_window "$elf"
 fi
-
-echo 'PASS: ARM64 lower-EL SVC uses an ordered identity translation window'
+echo 'PASS: ARM64 lower-EL SVC preserves the hardware return context across the identity translation window'

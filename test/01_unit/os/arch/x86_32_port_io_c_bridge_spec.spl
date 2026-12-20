@@ -1,0 +1,44 @@
+# @req REQ-SSPEC-OS
+"""
+# x86_32 Port I/O C Bridge Contract
+
+**Category:** OS / baremetal
+**Status:** Implemented
+
+Pins that 32-bit x86 port I/O in `baremetal/x86/io.spl` goes through the
+non-rt C bridges `simpleos_x86_32_port_{out,in}_v1` (defined in the x86_32
+`baremetal_stubs.c`) instead of inline asm with register operands, which the
+native C sidecar cannot bind. The kernel `rt_port_*` surface keeps its single
+owner and the stdlib file never imports `os.kernel`.
+"""
+
+use std.spec
+use app.io.mod.{file_read_text}
+
+val IO_PATH = "src/lib/nogc_async_mut_noalloc/baremetal/x86/io.spl"
+val STUB_PATH = "examples/09_embedded/simple_os/arch/x86_32/boot/baremetal_stubs.c"
+
+fn x86_32_branch(src: text) -> text:
+    val start = src.index_of("@elif((baremetal or simpleos) and x86):")
+    val stop = src.index_of("@else:")
+    if start < 0 or stop <= start:
+        return ""
+    src.slice(start, stop)
+
+describe "x86_32 port I/O C bridge contract":
+    it "routes the x86 branch through the C bridges, not asm operands":
+        val branch = x86_32_branch(file_read_text(IO_PATH))
+        expect(branch.len() > 0).to_equal(true)
+        expect(branch.contains("extern fn simpleos_x86_32_port_out_v1(width: i64, port: i64, value: i64)")).to_equal(true)
+        expect(branch.contains("extern fn simpleos_x86_32_port_in_v1(width: i64, port: i64) -> i64")).to_equal(true)
+        expect(branch.contains("asm volatile")).to_equal(false)
+
+    it "defines the bridges in the x86_32 baremetal stubs":
+        val stubs = file_read_text(STUB_PATH)
+        expect(stubs.contains("void simpleos_x86_32_port_out_v1(int64_t width, int64_t port, int64_t value)")).to_equal(true)
+        expect(stubs.contains("int64_t simpleos_x86_32_port_in_v1(int64_t width, int64_t port)")).to_equal(true)
+
+    it "keeps the stdlib file off the kernel rt_port owner":
+        val src = file_read_text(IO_PATH)
+        expect(src.contains("os.kernel")).to_equal(false)
+        expect(src.contains("rt_port_")).to_equal(false)
