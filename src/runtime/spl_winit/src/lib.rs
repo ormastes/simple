@@ -826,8 +826,15 @@ mod sided_modifier_tests {
 /// One event loop per provider thread. Its opaque handle is never reused.
 #[no_mangle]
 pub extern "C" fn rt_winit_event_loop_new() -> i64 {
-    let already = PUMP.with(|cell| cell.borrow().as_ref().map(|ps| ps.loop_id));
-    if let Some(loop_id) = already {
+    let existing = PUMP.with(|cell| {
+        let mut pump = cell.borrow_mut();
+        let state = pump.as_mut()?;
+        if state.loop_id == 0 {
+            state.loop_id = next_native_id();
+        }
+        Some(state.loop_id)
+    });
+    if let Some(loop_id) = existing {
         return loop_id;
     }
     let loop_id = next_native_id();
@@ -953,22 +960,32 @@ pub extern "C" fn rt_winit_event_loop_window_count(el: i64) -> i64 {
     PUMP.with(|cell| {
         let borrow = cell.borrow();
         match borrow.as_ref() {
-            Some(ps) if ps.loop_id == el => ps.inner.windows.len() as i64,
+            Some(ps) if el > 0 && ps.loop_id == el => ps.inner.windows.len() as i64,
             _ => -1,
         }
     })
+}
+
+/// The caller must keep one mapping open for the process once it starts Winit.
+#[no_mangle]
+pub extern "C" fn rt_winit_event_loop_retains_pump() -> i64 {
+    1
 }
 
 #[no_mangle]
 pub extern "C" fn rt_winit_event_loop_free(el: i64) -> bool {
     PUMP.with(|cell| {
         let mut state = cell.borrow_mut();
-        if el <= 0 || state.as_ref().is_none_or(|ps|
-            ps.loop_id != el || !ps.inner.windows.is_empty() ||
-            !ps.inner.create_requests.is_empty()) {
+        let Some(pump) = state.as_mut() else { return false; };
+        if el <= 0 || pump.loop_id != el || !pump.inner.windows.is_empty()
+            || !pump.inner.create_requests.is_empty() {
             return false;
         }
-        *state = None;
+        // Winit permits one physical loop per process. Drop the retired
+        // window/event state and invalidate its ABI handle, not the idle loop.
+        pump.loop_id = 0;
+        pump.inner = Inner::default();
+        LAST_STAGING_WIN.with(|last| last.set(0));
         true
     })
 }

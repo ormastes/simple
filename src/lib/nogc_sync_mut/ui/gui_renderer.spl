@@ -48,6 +48,7 @@ extern fn rt_ptr_write_i32(addr: i64, offset: i64, value: i32)
 @unsafe(reason: "bulk writes validated u32 pixels into a foreign staging pointer", capabilities: [ffi, raw_ptr])
 extern fn rt_write_u32s_to_raw(addr: i64, pixels: [u32]) -> i64
 use std.io_runtime.{env_get}
+use std.nogc_sync_mut.sffi.fs.{file_canonicalize}
 use std.common.encoding.external_text.{bytes_to_text_checked}
 use std.nogc_sync_mut.io.metal_sffi.{metal_sffi_is_available, metal_sffi_init, metal_sffi_device_count}
 
@@ -68,6 +69,22 @@ pub fn gui_decode_committed_text(bytes: [u8]) -> text:
 # Names that failed to resolve in the current create() attempt, so a stale
 # provider is reported by symbol instead of a bare "incomplete ABI".
 var _gui_missing_symbols: [text] = []
+
+# A provider that keeps an idle event pump needs a process mapping anchor.
+# Each renderer still gets its own independently loaded handle and raw lease.
+var _gui_winit_pinned_provider: DynLib? = None
+
+fn _gui_pin_winit_provider(path: text) -> bool:
+    if _gui_winit_pinned_provider.is_some():
+        return true
+    val pinned = unsafe(capabilities: [ffi]):
+        DynLib.load_checked(path)
+    match pinned:
+        case Ok(provider):
+            _gui_winit_pinned_provider = Some(provider)
+            true
+        case Err(_): false
+
 
 fn _gui_renderer_resolve_opt(lib: DynLib, name: text) -> i64:
     val result = unsafe(capabilities: [ffi, raw_ptr]):
@@ -295,13 +312,16 @@ impl GuiRenderer:
         val resolved_engine = if metal_ready and (want_metal or auto_mode): "metal" else: "winit-dyn"
 
         dbg_stage("gui", "winit_dylib_open_start")
-        val candidates = gui_renderer_lib_candidates()
+        val candidates = match _gui_winit_pinned_provider:
+            case Some(provider): [provider.path]
+            case None: gui_renderer_lib_candidates()
         var loaded: DynLib? = None
         var errors: [text] = []
         var i = 0
         while i < candidates.len() and loaded.is_none():
+            val path = file_canonicalize(candidates[i]) ?? candidates[i]
             val attempt = unsafe(capabilities: [ffi]):
-                DynLib.load_checked(candidates[i])
+                DynLib.load_checked(path)
             match attempt:
                 case Ok(lib):
                     loaded = Some(lib)
@@ -342,6 +362,7 @@ impl GuiRenderer:
         val fp_window_free = _gui_renderer_resolve(l, "rt_winit_window_free")
         val fp_loop_window_count = _gui_renderer_resolve(l, "rt_winit_event_loop_window_count")
         val fp_loop_free = _gui_renderer_resolve(l, "rt_winit_event_loop_free")
+        val fp_retains_pump = _gui_renderer_resolve_opt(l, "rt_winit_event_loop_retains_pump")
         if fp_loop_new == 0 or fp_window_new == 0:
             print "GuiRenderer: '{l.path}' is missing rt_winit_* exports — rebuild with scripts/build/build_spl_winit.shs"
             dbg_stage("gui", "winit_symbols_missing")
@@ -389,6 +410,14 @@ impl GuiRenderer:
             unsafe(capabilities: [ffi]):
                 l.close()
             return None
+        if fp_retains_pump != 0 and spl_wffi_call_i64(fp_retains_pump, [], 0) == 1:
+            if not _gui_pin_winit_provider(l.path):
+                if _gui_release_loop_if_idle(el, fp_loop_window_count, fp_loop_free):
+                    l.end_raw_call()
+                    unsafe(capabilities: [ffi]):
+                        l.close()
+                print "GuiRenderer: failed to retain the Winit provider mapping"
+                return None
         dbg_stage("gui", "winit_event_loop_create_done")
         val title_ptr = spl_str_ptr(title)
         dbg_stage("gui", "winit_window_create_start")
