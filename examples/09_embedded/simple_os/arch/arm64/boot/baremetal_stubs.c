@@ -4877,9 +4877,13 @@ RuntimeValue rt_arm_virtio_blk_prepare_read(RuntimeValue lba_val)
     return NIL_VALUE;
 }
 
+/* A timed-out request can still own the DMA slot. Do not reuse it. */
+static int g_arm_virtio_blk_dma_failed;
+
 static RuntimeValue arm_virtio_blk_transfer_sector(RuntimeValue lba_val,
                                                     const uint8_t *write_data)
 {
+    if (g_arm_virtio_blk_dma_failed) return (RuntimeValue)0xffffffffULL;
     uint64_t lba = (uint64_t)lba_val;
     uint64_t dma_addr = (uint64_t)(uintptr_t)g_arm_virtio_blk_dma_storage;
     uint64_t queue_addr = (uint64_t)(uintptr_t)g_arm_virtq_storage;
@@ -4964,6 +4968,8 @@ static RuntimeValue arm_virtio_blk_transfer_sector(RuntimeValue lba_val,
             return (RuntimeValue)(uint64_t)status;
         }
     }
+    g_arm_virtio_blk_dma_failed = 1;
+    mmio[0x070U / 4U] |= 128U; /* FAILED */
     return (RuntimeValue)0xffffffffULL;
 }
 
@@ -5147,6 +5153,7 @@ RuntimeValue rt_arm_payload_region_load_sectors(RuntimeValue first_lba_val, Runt
 #define SIMPLEOS_ARM_FAT32_DATA_START 96U
 
 static int g_simpleos_blk_ready = 0;
+static int g_simpleos_blk_read_only;
 
 /* Path-read buffer exposed to Simple via simpleos_fat32_path_read_buffer_addr().
  * 4 MiB matches the x86_64 reference; arm64 RAM is 254M with a 64M heap and 8M
@@ -5202,11 +5209,12 @@ static int _simpleos_blk_bringup(void)
     _simpleos_blk_reg_wr32(0x070U, 1U);
     _simpleos_blk_reg_wr32(0x070U, 3U);
 
-    /* feature negotiation: accept no features (matches Simple side) */
+    /* Preserve a read-only device contract when the host offers it. */
     _simpleos_blk_reg_wr32(0x014U, 0U);          /* DeviceFeaturesSel = 0 */
-    (void)_simpleos_blk_reg_rd32(0x010U);        /* DeviceFeatures */
+    uint32_t readonly = _simpleos_blk_reg_rd32(0x010U) & (1U << 5);
+    g_simpleos_blk_read_only = readonly != 0U;
     _simpleos_blk_reg_wr32(0x024U, 0U);          /* DriverFeaturesSel = 0 */
-    _simpleos_blk_reg_wr32(0x020U, 0U);          /* DriverFeatures = 0 */
+    _simpleos_blk_reg_wr32(0x020U, readonly);
     if (version != 1U) {
         _simpleos_blk_reg_wr32(0x014U, 1U);
         (void)_simpleos_blk_reg_rd32(0x010U);
@@ -5281,9 +5289,10 @@ int64_t simpleos_nvme_read_sector(uint64_t device_idx, uint64_t lba, uint64_t bu
 
 int64_t simpleos_nvme_write_sector(uint64_t device_idx, uint64_t lba, uint64_t buf_addr)
 {
-    (void)device_idx;
+    if (device_idx != 0ULL) return -19; /* ENODEV */
     if (buf_addr == 0ULL) return -14; /* EFAULT */
     if (!_simpleos_blk_bringup()) return -19; /* ENODEV */
+    if (g_simpleos_blk_read_only) return -30; /* EROFS */
     const uint8_t *src = (const uint8_t *)(uintptr_t)buf_addr;
     if (arm_virtio_blk_transfer_sector((RuntimeValue)lba, src) != 0)
         return -5; /* EIO */
