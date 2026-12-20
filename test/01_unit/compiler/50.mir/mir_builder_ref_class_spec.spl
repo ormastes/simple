@@ -1,0 +1,48 @@
+# @tag: unit, compiler, mir, regression
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/mir_data.spl 80%
+
+use std.spec.{describe, it, expect}
+use compiler.mir.mir_data.{MirBuilder}
+use compiler.mir.mir_types.{MirSignature, MirType}
+use compiler.hir.hir_types.{SymbolId}
+use compiler.common.diagnostics.span.{Span}
+
+class _BuilderHolder:
+    builder: MirBuilder
+
+describe "MirBuilder reference class semantics":
+    it "shares mutations through field aliases without deep copying":
+        var holder = _BuilderHolder(builder: MirBuilder.new())
+        val sig = MirSignature(params: [], return_type: MirType.i64(), is_variadic: false)
+        holder.builder.begin_function(SymbolId.new(1), "f_main", sig, Span.empty())
+
+        var alias = holder.builder
+        val c_local = alias.emit_const_int(42)
+        expect(c_local.id >= 0).to_equal(true)
+        # Mutation on alias is directly visible on holder.builder even before write-back
+        expect(holder.builder.instructions.len()).to_equal(alias.instructions.len())
+        holder.builder = alias
+        expect(holder.builder.instructions.len()).to_equal(1)
+
+    it "keeps outer and inner builders isolated across save/restore swaps":
+        var holder = _BuilderHolder(builder: MirBuilder.new())
+        val outer_sig = MirSignature(params: [], return_type: MirType.i64(), is_variadic: false)
+        holder.builder.begin_function(SymbolId.new(10), "outer_fn", outer_sig, Span.empty())
+        var b_outer = holder.builder
+        val v_outer = b_outer.emit_const_int(7)
+        expect(v_outer.id >= 0).to_equal(true)
+
+        val outer_saved = holder.builder
+        var inner = MirBuilder.new()
+        val inner_sig = MirSignature(params: [], return_type: MirType.i64(), is_variadic: false)
+        inner.begin_function(SymbolId.new(11), "inner_thunk", inner_sig, Span.empty())
+        val v_inner = inner.emit_const_int(99)
+        expect(v_inner.id >= 0).to_equal(true)
+        val inner_fn = inner.end_function()
+        expect(inner_fn.name).to_equal("inner_thunk")
+
+        holder.builder = outer_saved
+        val outer_fn = holder.builder.end_function()
+        expect(outer_fn.name).to_equal("outer_fn")
+        expect(holder.builder.instructions.len()).to_equal(0)
