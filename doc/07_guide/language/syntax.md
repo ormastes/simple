@@ -2,6 +2,8 @@
 
 This guide covers core syntax elements: constructors, methods, lambdas, collections, and special blocks.
 
+Run the examples with `simple test --sdoctest doc/07_guide/language/syntax.md --mode=interpreter --no-db`. `sdoctest` blocks compare displayed output. `simple` blocks run as programs. `text` and `simple:skip` blocks are illustrative excerpts.
+
 ---
 
 ## Variables and Bindings

@@ -2,6 +2,8 @@
 
 This guide covers type inference, advanced types, type checking, and newtype patterns.
 
+Run the assertion examples with `simple test --sdoctest doc/07_guide/language/type_system.md --mode=interpreter --no-db`. Blocks marked `simple:skip` are illustrative excerpts. Claims about compile-time diagnostics require a separate checker or native test.
+
 ---
 
 ## Type Inference
@@ -23,9 +25,12 @@ fn main():
 
 ### Function Return Inference
 
-```simple:skip
+```simple
 fn double(x: i64):
     x * 2           # Return type inferred as i64
+
+fn main():
+    assert(double(21) == 42)
 ```
 
 ### Generic Instantiation
@@ -131,10 +136,17 @@ fn main():
 
 ### Optional Chaining Types
 
-```simple:skip
-val user: User? = get_user()          # Option<User>
-val name: text? = user?.name          # Option<text>
-val display: text = name ?? "Unknown" # text (not optional)
+```simple
+struct User:
+    name: text
+
+fn display_name(user: User?) -> text:
+    val name: text? = user?.name
+    name ?? "Unknown"
+
+fn main():
+    assert(display_name(Some(User(name: "Ada"))) == "Ada")
+    assert(display_name(None) == "Unknown")
 ```
 
 ---
