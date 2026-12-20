@@ -1,0 +1,440 @@
+#![allow(primitive_api)] # SimpleOS S26-S28 enterprise ops uses primitive IDs, revisions, timestamps, and limits
+
+# SimpleOS P2 Enterprise Operations Service (S26-S28)
+#
+# Combines three P2 operational control planes reusing DurableJobJournal:
+#   - S26 Container Endpoint & Mount Leases: persistent leases keyed by
+#         (workload_id, attempt_generation), unique IP pool allocation, and
+#         controller-loss reconciliation without duplicate mounts or IPs.
+#   - S27 Hardware & Fleet Operations: BMC inventory, telemetry, structured
+#         alerts, optional SNMP export, approved Redfish allow-list,
+#         management-network outage isolation, and stale target rejection.
+#   - S28 Enterprise Identity & Continuity: directory federation, delegated
+#         scoped admin, certificate lifecycle (issue/renew/revoke), group
+#         removal, directory outage local recovery, and audit secret redaction.
+
+use os.services.extension_job_journal.{
+    JobEffect, JobStatus, JobKey, JobPrecondition,
+    DurableJobJournal
+}
+
+val APPROVED_REDFISH_OPS: [text] = [
+    "chassis.status", "power.cycle", "power.graceful_restart", "sensors.read", "bios.read"
+]
+
+# --- S26 Types ---
+struct WorkloadEndpointLease:
+    workload_id: text
+    attempt_generation: u64
+    ip_address: text
+    endpoint_ref: text
+    active: bool
+
+struct WorkloadMountLease:
+    workload_id: text
+    attempt_generation: u64
+    volume_id: text
+    mount_path: text
+    read_only: bool
+    active: bool
+
+struct LeaseReconcileSummary:
+    adopted_endpoints: u64
+    adopted_mounts: u64
+    duplicate_ips_found: u64
+    duplicate_mounts_found: u64
+
+# --- S27 Types ---
+struct BmcInventoryNode:
+    node_id: text
+    bmc_address: text
+    inventory_generation: u64
+    mgmt_reachable: bool
+    workload_running: bool
+    cpu_temp_c: i64
+    power_watts: u64
+    maintenance_window_open: bool
+
+struct HardwareAlert:
+    node_id: text
+    severity: text
+    code: text
+    message: text
+
+# --- S28 Types ---
+struct DirectoryIdentity:
+    principal_id: text
+    federated_realm: text
+    groups: [text]
+    revoked: bool
+
+struct ServiceCertRecord:
+    cert_id: text
+    subject_id: text
+    not_after_ms: u64
+    revoked: bool
+    cert_generation: u64
+
+struct AuditEvent:
+    event_id: u64
+    actor_id: text
+    action: text
+    target_id: text
+    detail_redacted: text
+
+class EnterpriseOpsService:
+    # S26 state
+    endpoint_leases: [WorkloadEndpointLease]
+    mount_leases: [WorkloadMountLease]
+    ip_prefix: text
+    next_ip_octet: u64
+    # S27 state
+    bmc_nodes: [BmcInventoryNode]
+    alerts: [HardwareAlert]
+    # S28 state
+    identities: [DirectoryIdentity]
+    certs: [ServiceCertRecord]
+    directory_online: bool
+    local_recovery_mode: bool
+    audit_log: [AuditEvent]
+    next_audit_id: u64
+    next_cert_generation: u64
+    journal: DurableJobJournal
+
+    static fn new(ip_prefix: text) -> EnterpriseOpsService:
+        EnterpriseOpsService(
+            endpoint_leases: [],
+            mount_leases: [],
+            ip_prefix: ip_prefix,
+            next_ip_octet: 10u64,
+            bmc_nodes: [],
+            alerts: [],
+            identities: [],
+            certs: [],
+            directory_online: true,
+            local_recovery_mode: false,
+            audit_log: [],
+            next_audit_id: 1u64,
+            next_cert_generation: 1u64,
+            journal: DurableJobJournal.new()
+        )
+
+    me _record_audit(actor_id: text, action: text, target_id: text, raw_detail: text):
+        val redacted = _redact_secret_fields(raw_detail)
+        val eid = self.next_audit_id
+        self.next_audit_id = self.next_audit_id + 1u64
+        self.audit_log.push(AuditEvent(
+            event_id: eid,
+            actor_id: actor_id,
+            action: action,
+            target_id: target_id,
+            detail_redacted: redacted
+        ))
+
+    # --- S26 Container Endpoint & Mount Leases ---
+    fn _find_active_endpoint(workload_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.endpoint_leases.len():
+            val e = self.endpoint_leases[i]
+            if e.active and e.workload_id == workload_id:
+                return i
+            i = i + 1
+        -1
+
+    fn _ip_in_use(ip: text) -> bool:
+        var i: i64 = 0
+        while i < self.endpoint_leases.len():
+            val e = self.endpoint_leases[i]
+            if e.active and e.ip_address == ip:
+                return true
+            i = i + 1
+        false
+
+    fn _find_active_mount(workload_id: text, volume_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.mount_leases.len():
+            val m = self.mount_leases[i]
+            if m.active and m.workload_id == workload_id and m.volume_id == volume_id:
+                return i
+            i = i + 1
+        -1
+
+    me allocate_endpoint_lease(workload_id: text, attempt_generation: u64, endpoint_ref: text) -> Result<WorkloadEndpointLease, text>:
+        if workload_id == "" or attempt_generation == 0u64:
+            return Err("invalid_workload_lease")
+        val existing = self._find_active_endpoint(workload_id)
+        if existing >= 0:
+            val cur = self.endpoint_leases[existing]
+            if attempt_generation < cur.attempt_generation:
+                return Err("stale_attempt_generation")
+            if attempt_generation == cur.attempt_generation:
+                return Ok(cur)
+            return Err("duplicate_active_endpoint_lease")
+        val candidate_ip = self.ip_prefix + "." + self.next_ip_octet.to_string()
+        if self._ip_in_use(candidate_ip):
+            return Err("ip_already_allocated")
+        self.next_ip_octet = self.next_ip_octet + 1u64
+        val lease = WorkloadEndpointLease(
+            workload_id: workload_id,
+            attempt_generation: attempt_generation,
+            ip_address: candidate_ip,
+            endpoint_ref: endpoint_ref,
+            active: true
+        )
+        self.endpoint_leases.push(lease)
+        self._record_audit("orchestrator", "lease.endpoint.alloc", workload_id, "ip=" + candidate_ip)
+        Ok(lease)
+
+    me allocate_mount_lease(workload_id: text, attempt_generation: u64, volume_id: text, mount_path: text, read_only: bool) -> Result<WorkloadMountLease, text>:
+        val existing = self._find_active_mount(workload_id, volume_id)
+        if existing >= 0:
+            val cur = self.mount_leases[existing]
+            if attempt_generation < cur.attempt_generation:
+                return Err("stale_attempt_generation")
+            if attempt_generation == cur.attempt_generation:
+                return Ok(cur)
+            return Err("duplicate_active_mount_lease")
+        val lease = WorkloadMountLease(
+            workload_id: workload_id,
+            attempt_generation: attempt_generation,
+            volume_id: volume_id,
+            mount_path: mount_path,
+            read_only: read_only,
+            active: true
+        )
+        self.mount_leases.push(lease)
+        Ok(lease)
+
+    me reconcile_leases_after_controller_loss() -> LeaseReconcileSummary:
+        var seen_ips: [text] = []
+        var dup_ips: u64 = 0u64
+        var adopted_ep: u64 = 0u64
+        var i: i64 = 0
+        while i < self.endpoint_leases.len():
+            val e = self.endpoint_leases[i]
+            if e.active:
+                var found = false
+                var j: i64 = 0
+                while j < seen_ips.len():
+                    if seen_ips[j] == e.ip_address:
+                        found = true
+                    j = j + 1
+                if found:
+                    dup_ips = dup_ips + 1u64
+                else:
+                    seen_ips.push(e.ip_address)
+                    adopted_ep = adopted_ep + 1u64
+            i = i + 1
+
+        var seen_mounts: [text] = []
+        var dup_mounts: u64 = 0u64
+        var adopted_m: u64 = 0u64
+        var k: i64 = 0
+        while k < self.mount_leases.len():
+            val m = self.mount_leases[k]
+            if m.active:
+                val key = m.workload_id + ":" + m.volume_id
+                var found_m = false
+                var p: i64 = 0
+                while p < seen_mounts.len():
+                    if seen_mounts[p] == key:
+                        found_m = true
+                    p = p + 1
+                if found_m:
+                    dup_mounts = dup_mounts + 1u64
+                else:
+                    seen_mounts.push(key)
+                    adopted_m = adopted_m + 1u64
+            k = k + 1
+        LeaseReconcileSummary(
+            adopted_endpoints: adopted_ep,
+            adopted_mounts: adopted_m,
+            duplicate_ips_found: dup_ips,
+            duplicate_mounts_found: dup_mounts
+        )
+
+    # --- S27 Hardware & Fleet Operations (BMC / Redfish / SNMP) ---
+    fn _find_bmc(node_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.bmc_nodes.len():
+            if self.bmc_nodes[i].node_id == node_id:
+                return i
+            i = i + 1
+        -1
+
+    me register_bmc_node(node_id: text, bmc_address: text, inv_generation: u64, temp_c: i64, watts: u64):
+        val idx = self._find_bmc(node_id)
+        val rec = BmcInventoryNode(
+            node_id: node_id,
+            bmc_address: bmc_address,
+            inventory_generation: inv_generation,
+            mgmt_reachable: true,
+            workload_running: true,
+            cpu_temp_c: temp_c,
+            power_watts: watts,
+            maintenance_window_open: false
+        )
+        if idx >= 0:
+            self.bmc_nodes[idx] = rec
+        else:
+            self.bmc_nodes.push(rec)
+        if temp_c >= 85:
+            self.alerts.push(HardwareAlert(node_id: node_id, severity: "critical", code: "THERMAL_HIGH", message: "CPU temperature exceeded 85C"))
+
+    me simulate_mgmt_network_loss(node_id: text) -> Result<bool, text>:
+        val idx = self._find_bmc(node_id)
+        if idx < 0:
+            return Err("node_not_found")
+        var n = self.bmc_nodes[idx]
+        n.mgmt_reachable = false
+        # Workload keeps running uninterrupted despite management plane loss
+        self.bmc_nodes[idx] = n
+        self.alerts.push(HardwareAlert(node_id: node_id, severity: "warn", code: "MGMT_NET_LOST", message: "Management network unreachable; workloads unaffected"))
+        Ok(n.workload_running)
+
+    me execute_redfish_op(node_id: text, expected_inv_generation: u64, operation: text, request_id: text) -> Result<u64, text>:
+        val idx = self._find_bmc(node_id)
+        if idx < 0:
+            return Err("node_not_found")
+        val n = self.bmc_nodes[idx]
+        if expected_inv_generation != n.inventory_generation:
+            return Err("stale_target_selection")
+        if not n.mgmt_reachable:
+            return Err("management_network_unreachable")
+        var approved = false
+        var i: i64 = 0
+        while i < APPROVED_REDFISH_OPS.len():
+            if APPROVED_REDFISH_OPS[i] == operation:
+                approved = true
+            i = i + 1
+        if not approved:
+            return Err("redfish_op_not_approved")
+        val key = JobKey(target_id: node_id, owner_id: "fleet.ops", operation_id: operation, request_id: request_id)
+        val pre = JobPrecondition(resource_id: node_id, generation: n.inventory_generation, data_revision: 1u64, policy_revision: 1u64)
+        val sub = self.journal.submit(key, operation, pre, "redfish", "pkg:s27", 30000u64, n.inventory_generation, 1u64, 1u64)
+        if not sub.accepted:
+            return Err(sub.error_id)
+        val _c = self.journal.mark_committed(sub.job_id, operation, n.inventory_generation)
+        self._record_audit("fleet.ops", "redfish." + operation, node_id, "inv_gen=" + n.inventory_generation.to_string())
+        Ok(sub.job_id)
+
+    fn export_snmp_summary(node_id: text) -> Result<text, text>:
+        val idx = self._find_bmc(node_id)
+        if idx < 0:
+            return Err("node_not_found")
+        val n = self.bmc_nodes[idx]
+        Ok("snmp:node=" + n.node_id + ",temp_c=" + n.cpu_temp_c.to_string() + ",watts=" + n.power_watts.to_string() + ",workload=" + n.workload_running.to_string())
+
+    # --- S28 Enterprise Identity, Cert Lifecycle, Recovery & Audit Redaction ---
+    fn _find_identity(principal_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.identities.len():
+            if self.identities[i].principal_id == principal_id:
+                return i
+            i = i + 1
+        -1
+
+    me federate_identity(principal_id: text, realm: text, groups: [text]):
+        val idx = self._find_identity(principal_id)
+        val rec = DirectoryIdentity(principal_id: principal_id, federated_realm: realm, groups: groups, revoked: false)
+        if idx >= 0:
+            self.identities[idx] = rec
+        else:
+            self.identities.push(rec)
+
+    me remove_from_group(principal_id: text, group_name: text) -> Result<bool, text>:
+        val idx = self._find_identity(principal_id)
+        if idx < 0:
+            return Err("identity_not_found")
+        var id = self.identities[idx]
+        var next_groups: [text] = []
+        var i: i64 = 0
+        while i < id.groups.len():
+            if id.groups[i] != group_name:
+                next_groups.push(id.groups[i])
+            i = i + 1
+        id.groups = next_groups
+        self.identities[idx] = id
+        self._record_audit("iam.admin", "group.remove", principal_id, "group=" + group_name)
+        Ok(true)
+
+    me check_group_access(principal_id: text, required_group: text, secret_token_for_audit: text) -> bool:
+        self._record_audit(principal_id, "access.check", required_group, "token=" + secret_token_for_audit + " group=" + required_group)
+        if not self.directory_online:
+            return self.local_recovery_mode and required_group == "local-recovery"
+        val idx = self._find_identity(principal_id)
+        if idx < 0:
+            return false
+        val id = self.identities[idx]
+        if id.revoked:
+            return false
+        var i: i64 = 0
+        while i < id.groups.len():
+            if id.groups[i] == required_group:
+                return true
+            i = i + 1
+        false
+
+    me set_directory_outage(offline: bool, enable_local_recovery: bool):
+        self.directory_online = not offline
+        self.local_recovery_mode = enable_local_recovery
+
+    me issue_service_cert(cert_id: text, subject_id: text, not_after_ms: u64) -> u64:
+        val cgen = self.next_cert_generation
+        self.next_cert_generation = self.next_cert_generation + 1u64
+        self.certs.push(ServiceCertRecord(
+            cert_id: cert_id,
+            subject_id: subject_id,
+            not_after_ms: not_after_ms,
+            revoked: false,
+            cert_generation: cgen
+        ))
+        cgen
+
+    me renew_service_cert(cert_id: text, new_not_after_ms: u64) -> Result<u64, text>:
+        var i: i64 = 0
+        while i < self.certs.len():
+            if self.certs[i].cert_id == cert_id:
+                var c = self.certs[i]
+                if c.revoked:
+                    return Err("cannot_renew_revoked_cert")
+                c.not_after_ms = new_not_after_ms
+                c.cert_generation = self.next_cert_generation
+                self.next_cert_generation = self.next_cert_generation + 1u64
+                self.certs[i] = c
+                return Ok(c.cert_generation)
+            i = i + 1
+        Err("cert_not_found")
+
+    me revoke_service_cert(cert_id: text) -> Result<bool, text>:
+        var i: i64 = 0
+        while i < self.certs.len():
+            if self.certs[i].cert_id == cert_id:
+                var c = self.certs[i]
+                c.revoked = true
+                self.certs[i] = c
+                return Ok(true)
+            i = i + 1
+        Err("cert_not_found")
+
+    fn validate_service_cert(cert_id: text, now_ms: u64) -> Result<bool, text>:
+        var i: i64 = 0
+        while i < self.certs.len():
+            val c = self.certs[i]
+            if c.cert_id == cert_id:
+                if c.revoked:
+                    return Err("cert_revoked")
+                if now_ms >= c.not_after_ms:
+                    return Err("cert_expired")
+                return Ok(true)
+            i = i + 1
+        Err("cert_not_found")
+
+fn _redact_secret_fields(raw: text) -> text:
+    if raw.contains("token=") or raw.contains("password=") or raw.contains("secret="):
+        return "[REDACTED_SENSITIVE_FIELDS]"
+    raw
+
+export APPROVED_REDFISH_OPS, WorkloadEndpointLease, WorkloadMountLease, LeaseReconcileSummary
+export BmcInventoryNode, HardwareAlert, DirectoryIdentity, ServiceCertRecord, AuditEvent
+export EnterpriseOpsService
