@@ -79,7 +79,7 @@ A passing host check requires exit 0 and the selected final PASS line.
 
 The dispatcher check uses the same Linux BuildRunner inputs as the ledger check
 and requires Node.js 20 or later. Its source is the reviewed SPipe commit
-`2c6e87e07068d046ef13db8ea71da5e7552601bd`. Keep the superproject sources and
+`244c07267b88a375b1e65f9dbe6d782b72d3a783`. Keep the superproject sources and
 their Git provenance as above. Use a separate SPipe checkout containing the
 reviewed commit and stage these four files from that revision under
 `src/spipe-module/`, preserving their paths:
