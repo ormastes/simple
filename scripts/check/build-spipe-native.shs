@@ -1,0 +1,36 @@
+#!/bin/sh
+# Build the Linux SPipe CLI against the real hosted OpenSSL client.
+# See doc/07_guide/app/spipe/native_build.md for dependencies and overrides.
+set -eu
+cd "$(dirname "$0")/../.."
+
+compiler=${SIMPLE_BIN:-bin/simple}
+cc=${CC:-cc}
+output=${SPIPE_OUTPUT:-build/spipe/spipe}
+cache=${SPIPE_CACHE_DIR:-build/spipe/cache}
+ssl=${SPIPE_LIBSSL:-$("$cc" -print-file-name=libssl.so.3)}
+crypto=${SPIPE_LIBCRYPTO:-$("$cc" -print-file-name=libcrypto.so.3)}
+for file in "$ssl" "$crypto"; do
+    [ -s "$file" ] || { echo "Missing OpenSSL 3 shared library: $file" >&2; exit 1; }
+done
+outdir=$(dirname "$output")
+mkdir -p "$outdir" "$cache"
+outdir=$(cd "$outdir" && pwd)
+# Keep temporary files on the output filesystem for atomic publication.
+provider=$(mktemp "$outdir/.spipe-tls.XXXXXXXX.o")
+trap 'rm -f "$provider" "$provider.bin"' EXIT
+# The runtime would otherwise compile unavailable TLS stubs on hosts missing headers.
+"$cc" -O2 -fPIC -ffunction-sections -fdata-sections -DSIMPLE_CORE_HAS_OPENSSL=1 \
+    -c src/runtime/runtime_https_openssl_core.c -o "$provider"
+SIMPLE_LINK_OBJECTS="$provider:$(realpath "$ssl"):$(realpath "$crypto")" \
+SIMPLE_FILE_WORKER_BATCH=${SIMPLE_FILE_WORKER_BATCH:-64} \
+SIMPLE_MIR_FORK_BATCH=${SIMPLE_MIR_FORK_BATCH:-48} \
+    "$compiler" native-build --backend llvm --entry-closure --entry src/app/spipe/main.spl \
+        --threads "${SPIPE_THREADS:-8}" --mode one-binary --cache-dir "$cache" -o "$provider.bin"
+[ -x "$provider.bin" ] || { echo 'Missing native SPipe executable' >&2; exit 1; }
+if ! readelf --dyn-syms --wide "$provider.bin" | grep -Eq 'UND +SSL_connect@OPENSSL_3[.]'; then
+    echo 'SPipe lacks the OpenSSL 3 client binding' >&2
+    exit 1
+fi
+mv -fT "$provider.bin" "$output"
+printf 'Built %s\n' "$output"
