@@ -1383,10 +1383,14 @@ fn _shared_wm_content_dispatch(scene: SharedWmScene, x: i32, y: i32, dpi_scale_m
 # Content pointer routing: which internal window's CONTENT (not its chrome)
 # sits under a host pointer position. Used for hover / release / wheel / body
 # click delivery, which `shared_wm_dispatch_pointer` (a button-down chrome
-# dispatcher) deliberately ignores. Topmost visible window wins (same hit
-# forest as the chrome dispatcher); titlebar, CSD buttons and resize edges are
-# chrome and never routed to content. local_x/local_y are relative to the
-# content origin: the window's top-left plus the titlebar for chromed windows.
+# dispatcher) deliberately ignores. Topmost visible window wins (highest
+# z_index, the same winner `_wm_content_hit_window`'s hit forest picks);
+# titlebar (which holds every CSD button), and resize edges are chrome and
+# never routed to content. local_x/local_y are relative to the content origin:
+# the window's top-left plus the titlebar for chromed windows.
+# Hover/wheel run this on every host pointer event, so it is a plain z-ordered
+# rect scan: building the Draw IR hit forest per event measured ~11 ms/event
+# in the interpreter, the scan is negligible.
 pub struct SharedWmContentPointerRoute:
     routed: bool
     window_id: text
@@ -1399,8 +1403,17 @@ fn _shared_wm_content_route_none() -> SharedWmContentPointerRoute:
     SharedWmContentPointerRoute(routed: false, window_id: "", surface_id: "", app_id: "", local_x: 0, local_y: 0)
 
 pub fn shared_wm_route_content_pointer(scene: SharedWmScene, x: i32, y: i32, dpi_scale_milli: i32) -> SharedWmContentPointerRoute:
-    val (window_index, hit_kind) = _wm_content_hit_window(scene, x, y, dpi_scale_milli)
-    if window_index < 0 or hit_kind != "body":
+    var window_index = -1
+    var best_z = 0
+    var i = 0
+    while i < scene.windows.len():
+        val candidate = scene.windows[i]
+        if not candidate.minimized and x >= candidate.x and x < candidate.x + candidate.width and y >= candidate.y and y < candidate.y + candidate.height:
+            if window_index < 0 or candidate.z_index > best_z:
+                window_index = i
+                best_z = candidate.z_index
+        i = i + 1
+    if window_index < 0:
         return _shared_wm_content_route_none()
     val window = scene.windows[window_index]
     val lx = x - window.x

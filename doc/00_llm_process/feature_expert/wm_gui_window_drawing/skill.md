@@ -687,3 +687,29 @@ Traps:
 - Spec: `test/01_unit/lib/common/ui/pointer_key/event_secondary_button_caret_key_spec.spl`.
 - Hosted WM sources (`src/os/**`) are frozen here and live in
   `ormastes/simple-os`; hosted-loop input and animation changes go there.
+
+## Host WM content event routing (2026-12-21)
+
+- The non-frozen host WM pointer loop is `WmBridge.handle_host_wm_pointer_event`
+  (`src/app/ui.web/wm_bridge.spl`), fed by the `/ui` `host_wm_pointer` frame in
+  `src/app/ui.web/ui_routes.spl` (payload `x,y,button,kind,width,height,delta_x,delta_y`).
+  `handle_host_wm_pointer_loop_step` is the zero-delta wrapper.
+- Chrome dispatch (`shared_wm_dispatch_pointer`) stays button-down only. After
+  it, `deliver_host_wm_content_pointer` sends `move`/`up`/`wheel` and body-click
+  `down` (command `window_focus`) to the content of the topmost window under
+  the pointer, as `UIEvent.MouseEvent` / `UIEvent.ScrollEvent` in
+  content-local coords (titlebar excluded). Titlebar, CSD buttons, resize
+  edges and the desktop are never delivered (`content=none` in the marker).
+- `shared_wm_route_content_pointer` (`common/ui/window_scene.spl`) is a plain
+  z-ordered rect scan on purpose: going through the Draw IR hit forest cost
+  ~11 ms per hover event in the interpreter.
+- `UISession.dispatch_to_surface` delivers to a background surface without a
+  focus change or `surface_focus` access event; hover/wheel use it.
+- Spec: `test/01_unit/app/ui/host_wm_content_event_routing_spec.spl`.
+- Measured (Windows host, lazyjit seed interpreter, 200 events): hover 7.3 ms
+  dropped -> 19-21 ms delivered; ~11 ms of that is `UISession.dispatch`
+  itself (tree diff + access snapshot sync), which is over a 16.7 ms frame for
+  hover. Coalescing hover per frame or cheapening `dispatch` is the next step.
+- Still open on this host: no key routing in the host loop (keys only via the
+  web `handle_input` lane); window open/close/move/resize animation exists only
+  in frozen `src/os/compositor/animation_controller.spl`.
