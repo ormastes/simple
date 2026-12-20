@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-12
 **Severity:** P1 (blocks release/1.0.0 self-hosted MIR-to-LLVM; any `[]` aggregate panicked)
-Status: FIXED (2026-12-19 Wave C1-A: retired `@workaround` in `core_codegen.spl`, verified strict getter + Stage-2 LLVM aggregate empty-option probe)
+Status: CLOSED (2026-12-20; fixed and verified in 20c97cf6144 Wave C1-A — retired @workaround in core_codegen.spl, 3/3 receipts passing)
 **Found by:** release/1.0.0 bootstrap lane, Stage-2 MIR-to-LLVM lowering
 
 ## Symptom
