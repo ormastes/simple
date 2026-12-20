@@ -17,6 +17,7 @@ usage() {
 Usage: sh scripts/check/trace-enforce-gate.shs [options]
 
 Options:
+  --github-event         Verify GitHub event identity and evaluate BASE..GITHUB_SHA
   --range <BASE..HEAD>   Evaluate PR / merge-group diff range (policy from BASE)
   --staged               Evaluate git index staged changes
   --ref <rev>            Evaluate tree at <rev>
@@ -83,7 +84,7 @@ blob_has_provisional_decl() {
             if (p ~ /\.sdn$/) {
                 if ($0 !~ /^[[:space:]]*#/ && $0 ~ /(^|[^A-Za-z0-9_])PROV-[A-Za-z0-9_-]+/) { found = 1; exit }
             } else if (p ~ /\.spl$/) {
-                if ($0 ~ /^[[:space:]]*#[[:space:]]*@(req|ac|feature|design|arch|research|bug|artifact)([[:space:]]|$)/ &&
+                if ($0 ~ /^[[:space:]]*#[[:space:]]*@(req|ac|feature|design|arch|research|bug|artifact)([[:space:]:]|$)/ &&
                     $0 ~ /(^|[^A-Za-z0-9_])PROV-[A-Za-z0-9_-]+/) { found = 1; exit }
             } else if (p ~ /\.md$/) {
                 line = $0
@@ -121,7 +122,7 @@ check_deleted_references() {
     candidate_rev="$1"
     removed_path="$2"
     literal_path=$(printf '%s\n' "$removed_path" | sed 's/[][\\.^$*+?(){}|]/\\&/g')
-    pattern="(^|[[:space:]\"(=|])$literal_path(\$|[[:space:]\"#:),|])"
+    pattern="(^|[[:space:]\"(=|,:]|\[)$literal_path(\$|[[:space:]\"#:),|}]|\])"
 
     case "$candidate_rev" in
         WORKTREE) set -- --untracked ;;
@@ -148,6 +149,71 @@ check_deleted_references() {
 $refs
 EOF
     return 1
+}
+
+# A base-side rename is invisible in BASE..merge. Check file fields in
+# changed declarations too, using the candidate blob already read above.
+check_declared_paths() {
+    awk '
+        /^[[:space:]]*#/ { next }
+        {
+            while (match($0, /(^|[[:space:]:,[])("(doc|test|config)\/[^"]+"|(doc|test|config)\/[^][:space:],"}]+)/)) {
+                field = substr($0, RSTART, RLENGTH)
+                $0 = substr($0, RSTART + RLENGTH)
+                sub(/^[[:space:]:,[]/, "", field)
+                gsub(/^"|"$/, "", field)
+                sub(/#.*/, "", field)
+                if (!seen[field]++) print field
+            }
+        }
+    ' "$_temp_dir/blob" > "$_temp_dir/paths" || return 2
+    _path_rc=0
+    while IFS= read -r _decl_target; do
+        if is_governed_path "$_decl_target" && ! blob_exists "$1" "$_decl_target"; then
+            emit_diag "TRACE-REF" "$_decl_target" "R-DANGLING-REF" \
+                "Missing governed file $_decl_target is referenced by $2" "$2"
+            _path_rc=1
+        fi
+    done < "$_temp_dir/paths"
+    return "$_path_rc"
+}
+
+evaluate_github_event() {
+    _candidate=$(git -C "$REPO_DIR" rev-parse --verify HEAD) || return 2
+    if [ "$_candidate" != "${GITHUB_SHA:-}" ]; then
+        echo "trace-enforce-gate: checkout does not match GITHUB_SHA" >&2
+        return 2
+    fi
+    case "${GITHUB_EVENT_NAME:-}" in
+        pull_request)
+            # Read the raw commit header even in a depth-one checkout.
+            _event_base=${BASE_SHA:-}
+            _parents=$(git -C "$REPO_DIR" cat-file -p "$_candidate" | sed -n '/^$/q; s/^parent //p')
+            if [ -z "$_event_base" ] || [ -z "${HEAD_SHA:-}" ] ||
+               [ "$_parents" != "$(printf '%s\n%s' "$_event_base" "$HEAD_SHA")" ]; then
+                echo "trace-enforce-gate: expected PR merge parents BASE_SHA and HEAD_SHA" >&2
+                return 2
+            fi
+            ;;
+        merge_group)
+            _event_base=${QUEUE_BASE_SHA:-}
+            if [ -z "$_event_base" ] || [ "$_candidate" != "${QUEUE_HEAD_SHA:-}" ]; then
+                echo "trace-enforce-gate: expected exact merge-group base and candidate" >&2
+                return 2
+            fi
+            ;;
+        *)
+            echo "trace-enforce-gate: expected pull_request or merge_group" >&2
+            return 2
+            ;;
+    esac
+    _resolved=$(git -C "$REPO_DIR" rev-parse --verify --end-of-options "$_event_base^{commit}") || return 2
+    if [ "$_resolved" != "$_event_base" ] || [ "$_resolved" = "$_candidate" ]; then
+        echo "trace-enforce-gate: expected a distinct event base commit SHA" >&2
+        return 2
+    fi
+    echo "trace-enforce-gate: $GITHUB_EVENT_NAME $_event_base..$_candidate"
+    evaluate_range_or_snapshot "$_event_base" "$_candidate"
 }
 
 evaluate_range_or_snapshot() {
@@ -259,7 +325,18 @@ evaluate_range_or_snapshot() {
                     "Unsettled provisional ID (PROV-*) found in $_target_p" "spipe artifact settle"
                 [ "$_rc" -ne 0 ] || _rc=1
                 ;;
-            1) _docs_read=$((_docs_read + 1)) ;;
+            1)
+                _docs_read=$((_docs_read + 1))
+                case "$_target_p" in
+                    doc/08_tracking/trace/*.sdn)
+                        _decl_rc=0
+                        check_declared_paths "$_head_rev" "$_target_p" || _decl_rc=$?
+                        if [ "$_decl_rc" -gt "$_rc" ]; then
+                            _rc="$_decl_rc"
+                        fi
+                        ;;
+                esac
+                ;;
             *)
                 emit_diag "TRACE-EVIDENCE" "$_target_p" "R-TRACE-READ" \
                     "Cannot read governed file from the candidate snapshot" "restore candidate content"
@@ -387,32 +464,83 @@ run_selftest() {
         echo "FAIL: expected # @req PROV-* in .spl to fail" >&2
         return 1
     fi
+    printf '# @req: PROV-agt1-0001\nval x = 1\n' > "$_tmp/test/01_unit/fixture_spec.spl"
+    git -C "$_tmp" add -A
+    git -C "$_tmp" commit -q -m "spl colon-delimited @req provisional"
+    if sh "$0" --repo "$_tmp" --range "$_base..HEAD" 2>/dev/null; then
+        echo "FAIL: expected # @req: PROV-* in .spl to fail" >&2
+        return 1
+    fi
 
     # A combined merge can introduce a dangling reference when each PR is clean.
     # The Git trees in this fixture exercise the same base..candidate CLI as CI.
     git -C "$_tmp" checkout -q -b merge_fixture_base "$_base"
     _old_design="doc/05_design/queue progress.md"
     _new_design="doc/05_design/queue progress moved.md"
+    _old_compact="doc/05_design/queue_progress.md"
+    _new_compact="doc/05_design/queue_progress_moved.md"
     printf '# Progress\n' > "$_tmp/$_old_design"
-    git -C "$_tmp" add -- "$_old_design"
+    printf '# Compact reference\n' > "$_tmp/$_old_compact"
+    git -C "$_tmp" add -- "$_old_design" "$_old_compact"
     git -C "$_tmp" commit -q -m "add candidate design"
     _merge_base=$(git -C "$_tmp" rev-parse HEAD)
     git -C "$_tmp" checkout -q -b candidate_decl
     _decl_path="doc/08_tracking/trace/features/progress.sdn"
-    printf 'design_path: "%s"\n' "$_old_design" > "$_tmp/$_decl_path"
+    printf 'design_path: "%s"\nrelated:[%s]\n' "$_old_design" "$_old_compact" > "$_tmp/$_decl_path"
     git -C "$_tmp" add -- "$_decl_path"
     git -C "$_tmp" commit -q -m "link candidate design"
+    _decl_sha=$(git -C "$_tmp" rev-parse HEAD)
     sh "$0" --repo "$_tmp" --range "$_merge_base..HEAD" >/dev/null
     git -C "$_tmp" checkout -q -b candidate_rename "$_merge_base"
     git -C "$_tmp" mv -- "$_old_design" "$_new_design"
+    git -C "$_tmp" mv -- "$_old_compact" "$_new_compact"
     git -C "$_tmp" commit -q -m "move candidate design"
+    _rename_sha=$(git -C "$_tmp" rev-parse HEAD)
     sh "$0" --repo "$_tmp" --range "$_merge_base..HEAD" >/dev/null
     git -C "$_tmp" merge -q --no-ff --no-edit candidate_decl
     expect_trace_failure 1 'code=TRACE-REF' --range "$_merge_base..HEAD"
-    printf 'design_path: "%s"\n' "$_new_design" > "$_tmp/$_decl_path"
+    # Base renamed the file while the PR added a link. Neither side by
+    # itself is broken, and the PR delta does not include the deletion.
+    _broken_sha=$(git -C "$_tmp" rev-parse HEAD)
+    (
+        export GITHUB_EVENT_NAME=pull_request GITHUB_SHA="$_broken_sha"
+        export BASE_SHA="$_rename_sha" HEAD_SHA="$_decl_sha"
+        expect_trace_failure 1 "code=TRACE-REF path=$_old_design" --github-event
+        expect_trace_failure 1 "code=TRACE-REF path=$_old_compact" --github-event
+        HEAD_SHA="$_merge_base" expect_trace_failure 2 'expected PR merge parents' --github-event
+        BASE_SHA="$_merge_base" expect_trace_failure 2 'expected PR merge parents' --github-event
+        GITHUB_SHA="$_decl_sha" expect_trace_failure 2 'checkout does not match' --github-event
+
+        export GITHUB_EVENT_NAME=merge_group
+        export QUEUE_BASE_SHA="$_merge_base" QUEUE_HEAD_SHA="$_broken_sha"
+        expect_trace_failure 1 "code=TRACE-REF path=$_old_design" --github-event
+        QUEUE_HEAD_SHA="$_decl_sha" expect_trace_failure 2 'expected exact merge-group' --github-event
+        QUEUE_BASE_SHA="" expect_trace_failure 2 'expected exact merge-group' --github-event
+        QUEUE_BASE_SHA=HEAD expect_trace_failure 2 'distinct event base' --github-event
+    )
+    printf 'design_path: "%s"\nrelated:[%s]\n' "$_new_design" "$_new_compact" > "$_tmp/$_decl_path"
     git -C "$_tmp" add -- "$_decl_path"
     git -C "$_tmp" commit -q -m "repair merged declaration"
     sh "$0" --repo "$_tmp" --range "$_merge_base..HEAD" >/dev/null
+    _fixed_sha=$(git -C "$_tmp" rev-parse HEAD)
+    GITHUB_EVENT_NAME=merge_group GITHUB_SHA="$_fixed_sha" \
+        QUEUE_BASE_SHA="$_merge_base" QUEUE_HEAD_SHA="$_fixed_sha" \
+        sh "$0" --repo "$_tmp" --github-event >/dev/null
+
+    # Reverse the merge order. The stale declaration now survives unchanged
+    # on the base and the PR removes its target.
+    git -C "$_tmp" checkout -q -b reverse_merge "$_decl_sha"
+    git -C "$_tmp" merge -q --no-ff --no-edit "$_rename_sha"
+    GITHUB_EVENT_NAME=pull_request GITHUB_SHA="$(git -C "$_tmp" rev-parse HEAD)" \
+        BASE_SHA="$_decl_sha" HEAD_SHA="$_rename_sha" \
+        expect_trace_failure 1 "code=TRACE-REF path=$_old_design" --github-event
+    GITHUB_EVENT_NAME=pull_request GITHUB_SHA="$(git -C "$_tmp" rev-parse HEAD)" \
+        BASE_SHA="$_decl_sha" HEAD_SHA="$_rename_sha" \
+        expect_trace_failure 1 "code=TRACE-REF path=$_old_compact" --github-event
+    git -C "$_tmp" merge -q --no-ff --no-edit "$_fixed_sha"
+    GITHUB_EVENT_NAME=pull_request GITHUB_SHA="$(git -C "$_tmp" rev-parse HEAD)" \
+        BASE_SHA="$(git -C "$_tmp" rev-parse HEAD^1)" HEAD_SHA="$_fixed_sha" \
+        sh "$0" --repo "$_tmp" --github-event >/dev/null
 
     # Staged mode must read the index even if the worktree restores the old file.
     git -C "$_tmp" checkout -q candidate_decl
@@ -452,6 +580,10 @@ MARKDOWN
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
+        --github-event)
+            MODE="github-event"
+            shift
+            ;;
         --range)
             MODE="range"
             RANGE="${2:-}"
@@ -493,6 +625,9 @@ while [ "$#" -gt 0 ]; do
 done
 
 case "$MODE" in
+    github-event)
+        evaluate_github_event
+        ;;
     selftest)
         run_selftest
         ;;
