@@ -1,3 +1,4 @@
+#![allow(primitive_api)] # SimpleOS user-space package catalog and launcher projection service
 # Package Manager IPC Service
 # MDSOC: feature dimension, services layer
 #
@@ -17,6 +18,13 @@
 
 use os.tools.pkg.pkg_manager.{PkgManager}
 use os.tools.pkg.pkg_repository.{fetch_index}
+use os.services.launcher.launcher_catalog_projection.{
+    launcher_replace_composition_catalog_v1,
+    launcher_reset_composition_policy_v1
+}
+use os.services.launcher.launcher_association_registry.{
+    launcher_associated_app_projected_v1
+}
 use os.userlib.syscall_raw.{syscall}
 use os.kernel.log.klog_api.{log_raw_println}
 
@@ -152,6 +160,35 @@ pub fn pkg_service_start():
 
     _pkg_service_loop(port_handle)
 
+pub fn pkg_dispatch_ipc_cmd(cmd: i32, arg: text) -> text:
+    """Dispatch a single pkg IPC command with an explicit payload argument."""
+    if cmd == PKG_CMD_INSTALL:
+        if arg == "":
+            return "ERR:missing-arg"
+        if pkg_service_install(arg):
+            return "OK:installed:{arg}"
+        return "ERR:install-failed:{arg}"
+    elif cmd == PKG_CMD_REMOVE:
+        if arg == "":
+            return "ERR:missing-arg"
+        if pkg_service_remove(arg):
+            return "OK:removed:{arg}"
+        return "ERR:remove-failed:{arg}"
+    elif cmd == PKG_CMD_LIST_INSTALLED:
+        val items = pkg_service_list_installed()
+        return "OK:count={items.len()}"
+    elif cmd == PKG_CMD_LIST_AVAILABLE:
+        val items = pkg_service_list_available()
+        return "OK:count={items.len()}"
+    elif cmd == PKG_CMD_SEARCH:
+        val items = pkg_service_search(arg)
+        return "OK:count={items.len()}"
+    elif cmd == PKG_CMD_UPDATE:
+        if arg == "":
+            return "ERR:missing-arg"
+        return "OK:update-queued:{arg}"
+    "ERR:unknown-cmd:{cmd}"
+
 fn _pkg_service_loop(port_handle: u64):
     log_raw_println("[pkg_service] Entering service loop...")
     while true:
@@ -160,25 +197,458 @@ fn _pkg_service_loop(port_handle: u64):
             log_raw_println("[pkg_service] IPC recv error: {msg_result}")
             continue
         val cmd = msg_result.to_i32()
-        if cmd == PKG_CMD_INSTALL:
-            log_raw_println("[pkg_service] dispatch: INSTALL")
-            pkg_service_install("pending")
-        elif cmd == PKG_CMD_REMOVE:
-            log_raw_println("[pkg_service] dispatch: REMOVE")
-            pkg_service_remove("pending")
-        elif cmd == PKG_CMD_LIST_INSTALLED:
-            log_raw_println("[pkg_service] dispatch: LIST_INSTALLED")
-            val items = pkg_service_list_installed()
-            log_raw_println("[pkg_service] installed count={items.len()}")
-        elif cmd == PKG_CMD_LIST_AVAILABLE:
-            log_raw_println("[pkg_service] dispatch: LIST_AVAILABLE")
-            val items = pkg_service_list_available()
-            log_raw_println("[pkg_service] available count={items.len()}")
-        elif cmd == PKG_CMD_SEARCH:
-            log_raw_println("[pkg_service] dispatch: SEARCH")
-            val items = pkg_service_search("")
-            log_raw_println("[pkg_service] search results={items.len()}")
-        elif cmd == PKG_CMD_UPDATE:
-            log_raw_println("[pkg_service] dispatch: UPDATE")
+        val outcome = pkg_dispatch_ipc_cmd(cmd, "")
+        log_raw_println("[pkg_service] dispatch cmd={cmd} outcome={outcome}")
+
+# ============================================================================
+# Transactional Package Catalog & Launcher Projection (§5.2)
+# ============================================================================
+
+struct PkgCatalogEntry:
+    pkg_id: text
+    name: text
+    version: text
+    digest: text
+    binary_path: text
+    icon: text
+    category: text
+    description: text
+    file_extensions: [text]
+    disk_bytes: u64
+    is_recovery: bool
+    user_data_path: text
+
+struct ExtAssociationPref:
+    ext: text
+    app_path: text
+
+enum PkgTxPhase:
+    Resolved
+    Verified
+    Staged
+    Activated
+    Committed
+    RolledBack
+    Interrupted
+
+struct PkgTransaction:
+    tx_id: text
+    action: text
+    pkg_id: text
+    target_version: text
+    previous_version: text
+    phase: PkgTxPhase
+    delete_user_data: bool
+    error: text
+
+struct FileAssocChoice:
+    extension: text
+    candidates: [text]
+    selected_app_path: text
+    resolution: text
+
+fn _pkg_phase_name(phase: PkgTxPhase) -> text:
+    match phase:
+        case PkgTxPhase.Resolved: "resolved"
+        case PkgTxPhase.Verified: "verified"
+        case PkgTxPhase.Staged: "staged"
+        case PkgTxPhase.Activated: "activated"
+        case PkgTxPhase.Committed: "committed"
+        case PkgTxPhase.RolledBack: "rolled_back"
+        case PkgTxPhase.Interrupted: "interrupted"
+
+fn _pkg_ext_of(path: text) -> text:
+    var last_dot: i64 = -1
+    var i: i64 = 0
+    while i < path.len().to_i64():
+        if path.slice(i, i + 1) == ".":
+            last_dot = i
+        i = i + 1
+    if last_dot < 0:
+        return ""
+    path.slice(last_dot, path.len().to_i64())
+
+fn _pkg_text_in(items: [text], needle: text) -> bool:
+    for it in items:
+        if it == needle:
+            return true
+    false
+
+class PkgCatalogService:
+    """Transactional package catalog owner projecting into the launcher registry."""
+    cached_packages: [PkgCatalogEntry]
+    active_packages: [PkgCatalogEntry]
+    recovery_packages: [PkgCatalogEntry]
+    transactions: [PkgTransaction]
+    user_ext_prefs: [ExtAssociationPref]
+    policy_ext_prefs: [ExtAssociationPref]
+    preserved_user_data: [text]
+    disk_budget_bytes: u64
+    used_bytes: u64
+    generation: u64
+
+impl PkgCatalogService:
+
+    static fn new(disk_budget_bytes: u64) -> PkgCatalogService:
+        PkgCatalogService(
+            cached_packages: [],
+            active_packages: [],
+            recovery_packages: [],
+            transactions: [],
+            user_ext_prefs: [],
+            policy_ext_prefs: [],
+            preserved_user_data: [],
+            disk_budget_bytes: disk_budget_bytes,
+            used_bytes: 0,
+            generation: 0
+        )
+
+    me register_offline_package(entry: PkgCatalogEntry):
+        var updated: [PkgCatalogEntry] = []
+        var replaced = false
+        for cur in self.cached_packages:
+            if cur.pkg_id == entry.pkg_id:
+                updated = updated.push(entry)
+                replaced = true
+            else:
+                updated = updated.push(cur)
+        if not replaced:
+            updated = updated.push(entry)
+        self.cached_packages = updated
+
+    me set_recovery_set(entries: [PkgCatalogEntry]):
+        self.recovery_packages = entries
+
+    me set_user_association_pref(ext: text, app_path: text):
+        var updated: [ExtAssociationPref] = []
+        var replaced = false
+        for p in self.user_ext_prefs:
+            if p.ext == ext:
+                updated = updated.push(ExtAssociationPref(ext: ext, app_path: app_path))
+                replaced = true
+            else:
+                updated = updated.push(p)
+        if not replaced:
+            updated = updated.push(ExtAssociationPref(ext: ext, app_path: app_path))
+        self.user_ext_prefs = updated
+
+    me set_policy_association_default(ext: text, app_path: text):
+        var updated: [ExtAssociationPref] = []
+        var replaced = false
+        for p in self.policy_ext_prefs:
+            if p.ext == ext:
+                updated = updated.push(ExtAssociationPref(ext: ext, app_path: app_path))
+                replaced = true
+            else:
+                updated = updated.push(p)
+        if not replaced:
+            updated = updated.push(ExtAssociationPref(ext: ext, app_path: app_path))
+        self.policy_ext_prefs = updated
+
+    fn _find_cached(pkg_id: text) -> PkgCatalogEntry?:
+        for entry in self.cached_packages:
+            if entry.pkg_id == pkg_id:
+                return entry
+        None
+
+    fn _find_active(pkg_id: text) -> PkgCatalogEntry?:
+        for entry in self.active_packages:
+            if entry.pkg_id == pkg_id:
+                return entry
+        None
+
+    fn _all_visible_entries() -> [PkgCatalogEntry]:
+        var out: [PkgCatalogEntry] = []
+        var seen_ids: [text] = []
+        for entry in self.active_packages:
+            if not _pkg_text_in(seen_ids, entry.pkg_id):
+                out = out.push(entry)
+                seen_ids = seen_ids.push(entry.pkg_id)
+        for rec in self.recovery_packages:
+            if not _pkg_text_in(seen_ids, rec.pkg_id):
+                out = out.push(rec)
+                seen_ids = seen_ids.push(rec.pkg_id)
+        out
+
+    fn _candidates_for_ext(ext: text) -> [text]:
+        var candidates: [text] = []
+        val entries = self._all_visible_entries()
+        for entry in entries:
+            for e in entry.file_extensions:
+                if e == ext and not _pkg_text_in(candidates, entry.binary_path):
+                    candidates = candidates.push(entry.binary_path)
+        candidates
+
+    fn resolve_file_association(path: text) -> FileAssocChoice:
+        val ext = _pkg_ext_of(path)
+        if ext == "":
+            return FileAssocChoice(extension: "", candidates: [], selected_app_path: "", resolution: "none")
+        val candidates = self._candidates_for_ext(ext)
+        if candidates.len() == 0:
+            return FileAssocChoice(extension: ext, candidates: [], selected_app_path: "", resolution: "none")
+        for pref in self.user_ext_prefs:
+            if pref.ext == ext and _pkg_text_in(candidates, pref.app_path):
+                return FileAssocChoice(extension: ext, candidates: candidates, selected_app_path: pref.app_path, resolution: "user_pref")
+        for pref in self.policy_ext_prefs:
+            if pref.ext == ext and _pkg_text_in(candidates, pref.app_path):
+                return FileAssocChoice(extension: ext, candidates: candidates, selected_app_path: pref.app_path, resolution: "policy")
+        if candidates.len() == 1:
+            return FileAssocChoice(extension: ext, candidates: candidates, selected_app_path: candidates[0], resolution: "single")
+        FileAssocChoice(extension: ext, candidates: candidates, selected_app_path: "", resolution: "chooser")
+
+    me _record_tx(tx: PkgTransaction):
+        var updated: [PkgTransaction] = []
+        var replaced = false
+        for cur in self.transactions:
+            if cur.tx_id == tx.tx_id:
+                updated = updated.push(tx)
+                replaced = true
+            else:
+                updated = updated.push(cur)
+        if not replaced:
+            updated = updated.push(tx)
+        self.transactions = updated
+
+    me _record_preserved_data(path: text):
+        if path != "" and not _pkg_text_in(self.preserved_user_data, path):
+            self.preserved_user_data = self.preserved_user_data.push(path)
+
+    me _remove_preserved_data(path: text):
+        if path == "":
+            return
+        var updated: [text] = []
+        for p in self.preserved_user_data:
+            if p != path:
+                updated = updated.push(p)
+        self.preserved_user_data = updated
+
+    me install_or_upgrade_tx(tx_id: text, pkg_id: text, fail_at_phase: text) -> Result<PkgTransaction, text>:
+        if tx_id == "" or pkg_id == "":
+            return Err("invalid-transaction-args")
+        val maybe_entry = self._find_cached(pkg_id)
+        if maybe_entry.is_none():
+            val failed_tx = PkgTransaction(
+                tx_id: tx_id,
+                action: "install",
+                pkg_id: pkg_id,
+                target_version: "",
+                previous_version: "",
+                phase: PkgTxPhase.RolledBack,
+                delete_user_data: false,
+                error: "package-not-in-cache"
+            )
+            self._record_tx(failed_tx)
+            return Err("package-not-in-cache:{pkg_id}")
+        val entry = maybe_entry.unwrap()
+        var prev_ver = ""
+        var prev_bytes: u64 = 0
+        var is_upgrade = false
+        val maybe_active = self._find_active(pkg_id)
+        if maybe_active.is_some():
+            val prev = maybe_active.unwrap()
+            prev_ver = prev.version
+            prev_bytes = prev.disk_bytes
+            is_upgrade = true
+        val action_name = if is_upgrade: "upgrade" else: "install"
+        if entry.digest == "":
+            val failed_tx = PkgTransaction(
+                tx_id: tx_id,
+                action: action_name,
+                pkg_id: pkg_id,
+                target_version: entry.version,
+                previous_version: prev_ver,
+                phase: PkgTxPhase.RolledBack,
+                delete_user_data: false,
+                error: "missing-digest"
+            )
+            self._record_tx(failed_tx)
+            return Err("missing-digest:{pkg_id}")
+        var base_used: u64 = self.used_bytes
+        if base_used >= prev_bytes:
+            base_used = base_used - prev_bytes
         else:
-            log_raw_println("[pkg_service] unknown command: {cmd}")
+            base_used = 0
+        val projected_used: u64 = base_used + entry.disk_bytes
+        if projected_used > self.disk_budget_bytes:
+            val failed_tx = PkgTransaction(
+                tx_id: tx_id,
+                action: action_name,
+                pkg_id: pkg_id,
+                target_version: entry.version,
+                previous_version: prev_ver,
+                phase: PkgTxPhase.RolledBack,
+                delete_user_data: false,
+                error: "disk-budget-exceeded"
+            )
+            self._record_tx(failed_tx)
+            return Err("disk-budget-exceeded:{pkg_id}")
+
+        # Simulate resumable interruption points before atomic publication.
+        if fail_at_phase == "verified" or fail_at_phase == "staged" or fail_at_phase == "activated":
+            val interrupted_tx = PkgTransaction(
+                tx_id: tx_id,
+                action: action_name,
+                pkg_id: pkg_id,
+                target_version: entry.version,
+                previous_version: prev_ver,
+                phase: PkgTxPhase.Interrupted,
+                delete_user_data: false,
+                error: "interrupted-at:{fail_at_phase}"
+            )
+            self._record_tx(interrupted_tx)
+            return Ok(interrupted_tx)
+
+        var next_active: [PkgCatalogEntry] = []
+        var replaced = false
+        for cur in self.active_packages:
+            if cur.pkg_id == entry.pkg_id:
+                next_active = next_active.push(entry)
+                replaced = true
+            else:
+                next_active = next_active.push(cur)
+        if not replaced:
+            next_active = next_active.push(entry)
+
+        val saved_active = self.active_packages
+        val saved_used = self.used_bytes
+        val saved_gen = self.generation
+        self.active_packages = next_active
+        self.used_bytes = projected_used
+        self.generation = self.generation + 1
+        val proj_result = self.project_to_launcher()
+        if proj_result != "SCI_LAUNCHER_OK":
+            self.active_packages = saved_active
+            self.used_bytes = saved_used
+            self.generation = saved_gen
+            val failed_tx = PkgTransaction(
+                tx_id: tx_id,
+                action: action_name,
+                pkg_id: pkg_id,
+                target_version: entry.version,
+                previous_version: prev_ver,
+                phase: PkgTxPhase.RolledBack,
+                delete_user_data: false,
+                error: proj_result
+            )
+            self._record_tx(failed_tx)
+            return Err(proj_result)
+        self._record_preserved_data(entry.user_data_path)
+        val committed_tx = PkgTransaction(
+            tx_id: tx_id,
+            action: action_name,
+            pkg_id: pkg_id,
+            target_version: entry.version,
+            previous_version: prev_ver,
+            phase: PkgTxPhase.Committed,
+            delete_user_data: false,
+            error: ""
+        )
+        self._record_tx(committed_tx)
+        Ok(committed_tx)
+
+    me resume_tx(tx_id: text) -> Result<PkgTransaction, text>:
+        for tx in self.transactions:
+            if tx.tx_id == tx_id:
+                match tx.phase:
+                    case PkgTxPhase.Interrupted:
+                        if tx.action == "remove":
+                            return self.remove_package_tx(tx_id, tx.pkg_id, tx.delete_user_data)
+                        return self.install_or_upgrade_tx(tx_id, tx.pkg_id, "")
+                    case _:
+                        return Err("tx-not-interrupted:{tx_id}")
+        Err("tx-not-found:{tx_id}")
+
+    me remove_package_tx(tx_id: text, pkg_id: text, delete_user_data: bool) -> Result<PkgTransaction, text>:
+        if tx_id == "" or pkg_id == "":
+            return Err("invalid-transaction-args")
+        val maybe_active = self._find_active(pkg_id)
+        if maybe_active.is_none():
+            return Err("package-not-installed:{pkg_id}")
+        val cur = maybe_active.unwrap()
+        if cur.is_recovery:
+            return Err("cannot-remove-recovery-package:{pkg_id}")
+        var is_pinned_recovery = false
+        for rec in self.recovery_packages:
+            if rec.pkg_id == pkg_id:
+                is_pinned_recovery = true
+        if is_pinned_recovery:
+            return Err("cannot-remove-recovery-package:{pkg_id}")
+
+        var next_active: [PkgCatalogEntry] = []
+        for entry in self.active_packages:
+            if entry.pkg_id != pkg_id:
+                next_active = next_active.push(entry)
+        self.active_packages = next_active
+        if self.used_bytes >= cur.disk_bytes:
+            self.used_bytes = self.used_bytes - cur.disk_bytes
+        else:
+            self.used_bytes = 0
+        self.generation = self.generation + 1
+        if delete_user_data:
+            self._remove_preserved_data(cur.user_data_path)
+        else:
+            self._record_preserved_data(cur.user_data_path)
+        val proj_result = self.project_to_launcher()
+        if proj_result != "SCI_LAUNCHER_OK":
+            return Err(proj_result)
+        val committed_tx = PkgTransaction(
+            tx_id: tx_id,
+            action: "remove",
+            pkg_id: pkg_id,
+            target_version: "",
+            previous_version: cur.version,
+            phase: PkgTxPhase.Committed,
+            delete_user_data: delete_user_data,
+            error: ""
+        )
+        self._record_tx(committed_tx)
+        Ok(committed_tx)
+
+    fn project_to_launcher() -> text:
+        val entries = self._all_visible_entries()
+        var ids: [text] = []
+        var names: [text] = []
+        var paths: [text] = []
+        var icons: [text] = []
+        var keys: [u32] = []
+        var mods: [u32] = []
+        var assoc_keys: [text] = []
+        var assoc_paths: [text] = []
+        var seen_exts: [text] = []
+        for entry in entries:
+            ids = ids.push(entry.pkg_id)
+            names = names.push(entry.name)
+            paths = paths.push(entry.binary_path)
+            icons = icons.push(entry.icon)
+            keys = keys.push(0)
+            mods = mods.push(0)
+            for ext in entry.file_extensions:
+                if not _pkg_text_in(seen_exts, ext):
+                    seen_exts = seen_exts.push(ext)
+        for ext in seen_exts:
+            val choice = self.resolve_file_association("file{ext}")
+            if choice.selected_app_path != "":
+                assoc_keys = assoc_keys.push(ext)
+                assoc_paths = assoc_paths.push(choice.selected_app_path)
+        launcher_replace_composition_catalog_v1(
+            ids, names, paths, icons, keys, mods, assoc_keys, assoc_paths
+        )
+
+    fn active_count() -> i32:
+        self.active_packages.len().to_i32()
+
+    fn is_installed(pkg_id: text) -> bool:
+        self._find_active(pkg_id).is_some()
+
+    fn has_preserved_user_data(path: text) -> bool:
+        _pkg_text_in(self.preserved_user_data, path)
+
+    fn export_catalog_sdn() -> text:
+        var out = "catalog_generation = {self.generation}\nused_bytes = {self.used_bytes}\ndisk_budget_bytes = {self.disk_budget_bytes}\n"
+        for entry in self.active_packages:
+            out = "{out}pkg.{entry.pkg_id}.name = \"{entry.name}\"\npkg.{entry.pkg_id}.version = \"{entry.version}\"\npkg.{entry.pkg_id}.binary = \"{entry.binary_path}\"\n"
+        for tx in self.transactions:
+            out = "{out}tx.{tx.tx_id}.phase = \"{_pkg_phase_name(tx.phase)}\"\ntx.{tx.tx_id}.pkg = \"{tx.pkg_id}\"\n"
+        out
+
+export PkgCatalogEntry, ExtAssociationPref, PkgTxPhase, PkgTransaction, FileAssocChoice, PkgCatalogService, pkg_dispatch_ipc_cmd

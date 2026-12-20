@@ -1,0 +1,105 @@
+use std.spec.{describe, it, expect}
+use os.services.pkg.pkg_service.{
+    PkgCatalogEntry, PkgTxPhase, PkgCatalogService,
+    PKG_CMD_INSTALL, PKG_CMD_REMOVE, pkg_dispatch_ipc_cmd
+}
+use os.services.launcher.launcher_catalog_projection.{launcher_reset_composition_policy_v1, launcher_composition_app_slot_v1}
+use os.services.launcher.launcher_association_registry.{launcher_associated_app_projected_v1}
+use os.desktop.app_manifest.{default_manifests, recovery_default_manifests, load_app_manifests_from_catalog}
+
+fn _make_entry(id: text, name: text, ver: text, bin: text, exts: [text], bytes: u64, data_path: text) -> PkgCatalogEntry:
+    PkgCatalogEntry(
+        pkg_id: id,
+        name: name,
+        version: ver,
+        digest: "sha256:abc123",
+        binary_path: bin,
+        icon: id,
+        category: "Utilities",
+        description: name,
+        file_extensions: exts,
+        disk_bytes: bytes,
+        is_recovery: false,
+        user_data_path: data_path
+    )
+
+describe "PkgCatalogService launcher projection (§5.2)":
+    it "rejects missing IPC payload args instead of using hardcoded pending":
+        expect(pkg_dispatch_ipc_cmd(PKG_CMD_INSTALL, "")).to_equal("ERR:missing-arg")
+        expect(pkg_dispatch_ipc_cmd(PKG_CMD_REMOVE, "")).to_equal("ERR:missing-arg")
+
+    it "keeps old catalog intact on interrupted install and completes on resume":
+        launcher_reset_composition_policy_v1()
+        var svc = PkgCatalogService.new(10000u64)
+        val rec = PkgCatalogEntry(
+            pkg_id: "os.terminal",
+            name: "Terminal",
+            version: "1.0.0",
+            digest: "sha256:term",
+            binary_path: "/sys/apps/terminal",
+            icon: "term",
+            category: "System",
+            description: "Terminal",
+            file_extensions: [],
+            disk_bytes: 500u64,
+            is_recovery: true,
+            user_data_path: ""
+        )
+        svc.set_recovery_set([rec])
+        svc.register_offline_package(_make_entry("app.notes", "Notes", "1.0.0", "/sys/apps/notes", [".md"], 1000u64, "/home/user/.notes"))
+
+        val int_res = svc.install_or_upgrade_tx("tx-1", "app.notes", "staged")
+        expect(int_res.is_ok()).to_equal(true)
+        expect(svc.is_installed("app.notes")).to_equal(false)
+        expect(launcher_composition_app_slot_v1("app.notes")).to_equal(-1)
+
+        val resumed = svc.resume_tx("tx-1")
+        expect(resumed.is_ok()).to_equal(true)
+        expect(svc.is_installed("app.notes")).to_equal(true)
+        expect(launcher_composition_app_slot_v1("app.notes") >= 0).to_equal(true)
+        expect(launcher_associated_app_projected_v1("/home/user/readme.md")).to_equal("/sys/apps/notes")
+
+    it "resolves extension conflicts by user pref, then policy, then chooser":
+        launcher_reset_composition_policy_v1()
+        var svc = PkgCatalogService.new(10000u64)
+        svc.register_offline_package(_make_entry("app.ed1", "EdOne", "1.0.0", "/sys/apps/ed1", [".txt"], 500u64, ""))
+        svc.register_offline_package(_make_entry("app.ed2", "EdTwo", "1.0.0", "/sys/apps/ed2", [".txt"], 500u64, ""))
+        expect(svc.install_or_upgrade_tx("tx-a", "app.ed1", "").is_ok()).to_equal(true)
+        expect(svc.install_or_upgrade_tx("tx-b", "app.ed2", "").is_ok()).to_equal(true)
+
+        val chooser = svc.resolve_file_association("/home/a.txt")
+        expect(chooser.resolution).to_equal("chooser")
+        expect(chooser.selected_app_path).to_equal("")
+
+        svc.set_policy_association_default(".txt", "/sys/apps/ed2")
+        val pol = svc.resolve_file_association("/home/a.txt")
+        expect(pol.resolution).to_equal("policy")
+        expect(pol.selected_app_path).to_equal("/sys/apps/ed2")
+
+        svc.set_user_association_pref(".txt", "/sys/apps/ed1")
+        val usr = svc.resolve_file_association("/home/a.txt")
+        expect(usr.resolution).to_equal("user_pref")
+        expect(usr.selected_app_path).to_equal("/sys/apps/ed1")
+
+    it "preserves user data on default removal and deletes when explicitly requested":
+        launcher_reset_composition_policy_v1()
+        var svc = PkgCatalogService.new(10000u64)
+        svc.register_offline_package(_make_entry("app.mail", "Mail", "1.0.0", "/sys/apps/mail", [".eml"], 800u64, "/home/u/.mail"))
+        expect(svc.install_or_upgrade_tx("tx-m1", "app.mail", "").is_ok()).to_equal(true)
+        expect(svc.has_preserved_user_data("/home/u/.mail")).to_equal(true)
+
+        expect(svc.remove_package_tx("tx-m2", "app.mail", false).is_ok()).to_equal(true)
+        expect(svc.is_installed("app.mail")).to_equal(false)
+        expect(svc.has_preserved_user_data("/home/u/.mail")).to_equal(true)
+
+        expect(svc.install_or_upgrade_tx("tx-m3", "app.mail", "").is_ok()).to_equal(true)
+        expect(svc.remove_package_tx("tx-m4", "app.mail", true).is_ok()).to_equal(true)
+        expect(svc.has_preserved_user_data("/home/u/.mail")).to_equal(false)
+
+    it "projects active catalog plus recovery set in app_manifest with deduplication":
+        val rec = recovery_default_manifests()
+        expect(rec.len() > 0).to_equal(true)
+        val combined = load_app_manifests_from_catalog([rec[0]], rec)
+        expect(combined.len()).to_equal(rec.len())
+        val fallback = load_app_manifests_from_catalog([], [])
+        expect(fallback.len()).to_equal(default_manifests().len())
