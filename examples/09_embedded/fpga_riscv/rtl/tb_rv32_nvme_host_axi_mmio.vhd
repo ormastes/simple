@@ -3,6 +3,7 @@ use ieee.std_logic_1164.all;
 use ieee.numeric_std.all;
 
 entity tb_rv32_nvme_host_axi_mmio is
+  generic (SECOND_OPCODE : natural range 0 to 255 := 16#06#);
 end entity tb_rv32_nvme_host_axi_mmio;
 
 architecture sim of tb_rv32_nvme_host_axi_mmio is
@@ -31,7 +32,10 @@ architecture sim of tb_rv32_nvme_host_axi_mmio is
   signal fw_wstrb : std_logic_vector(3 downto 0) := (others => '0');
 
   type mem_t is array (0 to 16383) of std_logic_vector(31 downto 0);
-  signal mem : mem_t := (1024 => x"12340006", 1040 => x"56780006", others => (others => '0'));
+  -- Vary the opaque SQE opcode without changing its CID or completion model.
+  constant SECOND_SQE_DW0 : std_logic_vector(31 downto 0) :=
+    x"567800" & std_logic_vector(to_unsigned(SECOND_OPCODE, 8));
+  signal mem : mem_t := (1024 => x"12340006", 1040 => SECOND_SQE_DW0, others => (others => '0'));
   signal rd_pending, wr_pending, bvalid_mem : std_logic := '0';
   signal rd_addr_q, wr_addr_q, wr_data_q : unsigned(31 downto 0) := (others => '0');
   signal dma_reads, dma_writes : natural := 0;
@@ -162,7 +166,7 @@ begin
     end loop;
     assert value(0) = '1' report "second posted SQE was stranded" severity failure;
     fw_read(fw_valid, fw_write, fw_addr, fw_ready, fw_rdata, x"08", value);
-    assert value = x"56780006" report "second SQE DMA fetch mismatch" severity failure;
+    assert value = SECOND_SQE_DW0 report "second SQE DMA fetch mismatch" severity failure;
     fw_write_tx(fw_valid, fw_write, fw_addr, fw_wdata, fw_wstrb, fw_ready, x"48", x"11223344");
     fw_write_tx(fw_valid, fw_write, fw_addr, fw_wdata, fw_wstrb, fw_ready, x"4C", x"00000000");
     fw_write_tx(fw_valid, fw_write, fw_addr, fw_wdata, fw_wstrb, fw_ready, x"50", x"00000001");
