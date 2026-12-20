@@ -61,6 +61,11 @@ fn _extension_host_is_manifest_path(path: text) -> bool:
         return false
     parts[parts.len() - 1] == "extension.sdn"
 
+val EXTENSION_PENDING_INVOCATION_LIMIT: i64 = 64
+val EXTENSION_PENDING_INVOCATION_BYTE_LIMIT: i64 = 1048576
+# The runtime's tagged integer range must also represent invocation IDs.
+val EXTENSION_INVOCATION_ID_LIMIT: i64 = 1152921504606846975
+
 class ExtensionHost:
     extensions: [ExtensionEntry]
     command_registry: [ExtensionCommandEntry]
@@ -70,6 +75,9 @@ class ExtensionHost:
     event_log: [ExtensionEventRecord]
     event_log_next: i64
     invocation_queue: [ExtensionCommandInvocation]
+    next_invocation_id: i64
+    pending_invocation_items: i64
+    pending_invocation_bytes: i64
     runtime_policy: ExtensionRuntimePolicy
     runtime_dispatch_log: [ExtensionRuntimeDispatchRecord]
     crash_state: [ExtensionCrashState]
@@ -214,6 +222,9 @@ impl ExtensionHost:
             event_log: [],
             event_log_next: 0,
             invocation_queue: [],
+            next_invocation_id: 0,
+            pending_invocation_items: 0,
+            pending_invocation_bytes: 0,
             runtime_policy: extension_runtime_policy_default(),
             runtime_dispatch_log: [],
             crash_state: [],
@@ -501,15 +512,28 @@ impl ExtensionHost:
                 payload: payload,
                 status: "missing"
             )
-        val next_id = me.invocation_queue.len()
+        val payload_bytes = payload.byte_len()
+        if (me.pending_invocation_items >= EXTENSION_PENDING_INVOCATION_LIMIT or
+            payload_bytes > EXTENSION_PENDING_INVOCATION_BYTE_LIMIT - me.pending_invocation_bytes or
+            me.next_invocation_id == EXTENSION_INVOCATION_ID_LIMIT):
+            return ExtensionCommandInvocation(
+                id: -1,
+                extension_name: entry.extension_name,
+                command_id: command_id,
+                payload: "",
+                status: "backpressure"
+            )
         val invocation = ExtensionCommandInvocation(
-            id: next_id,
+            id: me.next_invocation_id,
             extension_name: entry.extension_name,
             command_id: command_id,
             payload: payload,
             status: "pending-runtime"
         )
         me.invocation_queue.push(invocation)
+        me.next_invocation_id = me.next_invocation_id + 1
+        me.pending_invocation_items = me.pending_invocation_items + 1
+        me.pending_invocation_bytes = me.pending_invocation_bytes + payload_bytes
         invocation
 
     me set_runtime_policy(policy: ExtensionRuntimePolicy):
@@ -532,6 +556,7 @@ impl ExtensionHost:
                         di = di + 1
                     me.runtime_dispatch_log = trimmed_dl
                 invocation.status = record.status
+                invocation.payload = ""
                 drained = drained + 1
             next_queue.push(invocation)
             i = i + 1
@@ -543,6 +568,8 @@ impl ExtensionHost:
                 qi = qi + 1
             next_queue = trimmed_iq
         me.invocation_queue = next_queue
+        me.pending_invocation_items = 0
+        me.pending_invocation_bytes = 0
         drained
 
     fn runtime_dispatch_count() -> i64:
@@ -561,7 +588,7 @@ impl ExtensionHost:
         me.runtime_dispatch_log[me.runtime_dispatch_log.len() - 1]
 
     fn pending_invocation_count() -> i64:
-        me.invocation_queue.len()
+        me.pending_invocation_items
 
     fn last_invocation() -> ExtensionCommandInvocation:
         if me.invocation_queue.len() == 0:
@@ -667,7 +694,10 @@ impl ExtensionHost:
     me _drop_pending_invocations(name: text):
         var kept: [ExtensionCommandInvocation] = []
         for invocation in me.invocation_queue:
-            if not (invocation.extension_name == name and invocation.status == "pending-runtime"):
+            if invocation.extension_name == name and invocation.status == "pending-runtime":
+                me.pending_invocation_items = me.pending_invocation_items - 1
+                me.pending_invocation_bytes = me.pending_invocation_bytes - invocation.payload.byte_len()
+            else:
                 kept.push(invocation)
         me.invocation_queue = kept
 
