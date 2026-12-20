@@ -14,3 +14,15 @@ sh scripts/release/build-ubuntu-simple-deb.shs \
 ```
 
 The producer currently sources both packages from the qualified SDK. Published standalone SPM still needs its own version and clean-host qualification. The package origin SDN records the inner SDK digest and installed SPM path. Release CI must measure the outer DEB digest, test installation and upgrades from its final bytes, verify prerequisite libraries on clean amd64 and arm64 Ubuntu, and exercise official acquisition with the installed client before publishing either package. The [SPipe scenario](../../../../test/03_system/app/spm/feature/ubuntu_simple_deb_lifecycle_spec.spl) tests Debian ownership and lifecycle against isolated package database roots.
+
+## Local APT lifecycle verification
+
+Use a disposable Ubuntu 24.04 minimal root filesystem with APT and the declared package dependencies already provisioned. Keep the root free of Simple and SPM. The test copies it into two temporary roots and preserves the supplied baseline. Run as root on a native Ubuntu host or in Ubuntu WSL so `chroot` can execute the target ABI.
+
+```sh
+sh test/fixtures/spm/ubuntu_simple_deb_lifecycle.shs --ubuntu-root /path/to/noble-root
+```
+
+This mode runs APT in an isolated network namespace with normal dependency enforcement. It installs in both orders, upgrades, removes, and invokes the installed launchers by command name in a clean process environment. The binaries in this scenario are native fixture executables. Repeat the candidate tests with the actual shipped compiler and package manager to qualify Simple or SPM behavior.
+
+The first execution passed on Ubuntu 24.04 amd64 under WSL with a fresh Noble minbase and the declared prerequisites. It exercised the real APT and dpkg lifecycle with network isolation.
