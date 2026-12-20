@@ -1,6 +1,7 @@
 # @req REQ-TRC-ENSURE-001
 # @cover src/app/spipe/artifact_ensure/allocator_v1.spl
 # @cover src/app/spipe/artifact_ensure/main.spl
+# @cover src/app/spipe/artifact_ensure/ledger_codec_v1.spl
 """
 # SPipe Artifact Ensure: Idempotency, Leased/Provisional IDs, and Tombstones
 
@@ -15,10 +16,20 @@ use std.spec.*
 use std.common.traceability.model_v2.{TraceArtifactKindV2}
 use std.common.traceability.enforce_types_v1.{TraceArtifactEnsureRequestV1}
 use app.spipe.artifact_ensure.allocator_v1.{
+    TraceAllocatorEntryV1, TraceAllocatorStateV1, TraceLeaseBlockV1,
     spipe_allocator_new_v1, spipe_allocator_with_lease_v1,
     spipe_artifact_ensure_v1, spipe_settle_provisional_v1, spipe_retire_id_v1
 }
 use app.spipe.artifact_ensure.main.{format_artifact_ensure_sdn_v1, run_spipe_artifact_ensure_cli_v1}
+use app.spipe.artifact_ensure.ledger_codec_v1.{allocator_encode_v1, allocator_decode_v1}
+
+fn _decode_failure(state: TraceAllocatorStateV1) -> text:
+    # Recompute the checksum for the mutated state so each check exercises the
+    # allocator invariant after strict parsing and checksum verification.
+    val wire = allocator_encode_v1(state)
+    match allocator_decode_v1(wire.bytes()):
+        case Ok(_): "unexpectedly accepted"
+        case Err(reason): reason
 
 describe "spipe artifact ensure allocator":
     it "is idempotent on retries and reuses existing feature owner document for second section":
@@ -97,6 +108,163 @@ describe "spipe artifact ensure allocator":
         )).unwrap()
         expect(next_res.1.human_id).to_equal("REQ-QUEUE-0101")
 
+    it "round trips owners, leases, tombstones and settled aliases without reusing leased numbers":
+        var state = spipe_allocator_new_v1("LEDGERTEST", 7)
+        state = spipe_allocator_with_lease_v1(state, "J01", 7, 8)
+        val req = TraceArtifactEnsureRequestV1(
+            feature: "example", kind: TraceArtifactKindV2.DesignDoc, owner: "J01",
+            purpose: "retry \"checkpoint\" #1", request_key: "first", parent_id: None, mode: "leased"
+        )
+        val leased = spipe_artifact_ensure_v1(state, req).unwrap()
+        expect(leased.1.human_id).to_equal("REQ-LEDGERTEST-0007")
+        state = spipe_retire_id_v1(leased.0, leased.1.human_id)
+        val offline = TraceArtifactEnsureRequestV1(..req, request_key: "second", mode: "provisional")
+        val pending = spipe_artifact_ensure_v1(state, offline).unwrap()
+        val settled = spipe_settle_provisional_v1(pending.0, pending.1.human_id).unwrap()
+        expect(settled.1.human_id).to_equal("REQ-LEDGERTEST-0009")
+        val wire = allocator_encode_v1(settled.0)
+        val loaded = allocator_decode_v1(wire.bytes()).unwrap()
+        expect(allocator_encode_v1(loaded)).to_equal(wire)
+        expect(loaded.next_online_num).to_equal(10)
+        expect(loaded.next_prov_seq).to_equal(2)
+        expect(loaded.tombstones).to_contain(leased.1.human_id)
+        expect(loaded.entries[0].retired).to_equal(true)
+        expect(loaded.entries[0].purpose).to_equal(req.purpose)
+        expect(loaded.feature_owner_docs["example::design_doc"]).to_equal(leased.1.canonical_path)
+        expect(loaded.leases[0].next_num).to_equal(8)
+        expect(loaded.entries[1].alias_of).to_equal(Some(pending.1.human_id))
+        val last = spipe_artifact_ensure_v1(loaded, TraceArtifactEnsureRequestV1(..req, request_key: "third")).unwrap()
+        expect(last.1.human_id).to_equal("REQ-LEDGERTEST-0008")
+        val exhausted = spipe_artifact_ensure_v1(last.0, TraceArtifactEnsureRequestV1(..req, request_key: "fourth"))
+        expect(exhausted.is_err()).to_equal(true)
+
+    it "rejects overlapping lease ranges and changed replay purposes":
+        var state = spipe_allocator_new_v1("LEDGERTEST", 30)
+        state = spipe_allocator_with_lease_v1(state, "J01", 7, 8)
+        val overlap = spipe_allocator_with_lease_v1(state, "J02", 8, 9)
+        expect(allocator_decode_v1(allocator_encode_v1(overlap).bytes()).is_err()).to_equal(true)
+        val req = TraceArtifactEnsureRequestV1(
+            feature: "example", kind: TraceArtifactKindV2.Requirement, owner: "J01",
+            purpose: "persist", request_key: "first", parent_id: None, mode: "online"
+        )
+        val created = spipe_artifact_ensure_v1(state, req).unwrap()
+        val changed = TraceArtifactEnsureRequestV1(..req, purpose: "conflict")
+        expect(spipe_artifact_ensure_v1(created.0, changed).is_err()).to_equal(true)
+        expect(spipe_settle_provisional_v1(created.0, created.1.human_id).is_err()).to_equal(true)
+
+    it "rejects checksummed counter rollback after settlement and lease consumption":
+        val state = spipe_allocator_new_v1("LEDGERTEST", 25)
+        val req = TraceArtifactEnsureRequestV1(
+            feature: "example", kind: TraceArtifactKindV2.Requirement, owner: "J01",
+            purpose: "persist", request_key: "first", parent_id: None, mode: "provisional"
+        )
+        val pending = spipe_artifact_ensure_v1(state, req).unwrap()
+        val settled = spipe_settle_provisional_v1(pending.0, "PROV-J01-0001").unwrap()
+        val after = settled.0
+        expect(allocator_decode_v1(allocator_encode_v1(after).bytes()).unwrap().next_prov_seq).to_equal(2)
+        val prov_back = TraceAllocatorStateV1(..after, next_prov_seq: 1)
+        expect(_decode_failure(prov_back)).to_equal("TRACE-ID: inconsistent provisional sequence")
+        val online_back = TraceAllocatorStateV1(..after, next_online_num: 25)
+        expect(_decode_failure(online_back)).to_equal("TRACE-ID: inconsistent online sequence")
+        val leased = spipe_allocator_with_lease_v1(after, "J01", 80, 81)
+        val req2 = TraceArtifactEnsureRequestV1(..req, request_key: "second", mode: "leased")
+        val used = spipe_artifact_ensure_v1(leased, req2).unwrap()
+        val current = used.0
+        val block = current.leases[0]
+        val stale = TraceLeaseBlockV1(..block, next_num: 80)
+        expect(_decode_failure(TraceAllocatorStateV1(..current, leases: [stale]))).to_equal("TRACE-ID: lease contains an issued ID")
+
+    it "rejects checksummed duplicate stable IDs, issued IDs, aliases and active request keys":
+        val state = spipe_allocator_new_v1("LEDGERTEST", 25)
+        val req = TraceArtifactEnsureRequestV1(
+            feature: "example", kind: TraceArtifactKindV2.DesignDoc, owner: "J01",
+            purpose: "persist", request_key: "first", parent_id: None, mode: "provisional"
+        )
+        val pending = spipe_artifact_ensure_v1(state, req).unwrap()
+        val settled = spipe_settle_provisional_v1(pending.0, pending.1.human_id).unwrap()
+        val req2 = TraceArtifactEnsureRequestV1(..req, request_key: "second")
+        val second = spipe_artifact_ensure_v1(settled.0, req2).unwrap()
+        val both = second.0
+        val a = both.entries[0]
+        val b = both.entries[1]
+        val stable = TraceAllocatorEntryV1(..b, stable_id: a.stable_id)
+        expect(_decode_failure(TraceAllocatorStateV1(..both, entries: [a, stable]))).to_equal("TRACE-ID: invalid stable ID order")
+        val duplicate = TraceAllocatorEntryV1(..b, human_id: a.human_id)
+        expect(_decode_failure(TraceAllocatorStateV1(..both, entries: [a, duplicate]))).to_equal("TRACE-ID: duplicate issued identity")
+        val alias_copy = TraceAllocatorEntryV1(..b, human_id: pending.1.human_id)
+        expect(_decode_failure(TraceAllocatorStateV1(..both, entries: [a, alias_copy]))).to_equal("TRACE-ID: duplicate issued identity")
+        val repeated = TraceAllocatorEntryV1(..b, request_key: a.request_key)
+        expect(_decode_failure(TraceAllocatorStateV1(..both, entries: [a, repeated]))).to_equal("TRACE-ID: duplicate active request")
+
+    it "requires a matching consumed lease even when a checksummed entry claims leased mode":
+        val state = spipe_allocator_new_v1("LEDGERTEST", 10)
+        val lease = spipe_allocator_with_lease_v1(state, "J01", 80, 81)
+        val req = TraceArtifactEnsureRequestV1(
+            feature: "example", kind: TraceArtifactKindV2.Requirement, owner: "J01",
+            purpose: "persist", request_key: "first", parent_id: None, mode: "leased"
+        )
+        val used = spipe_artifact_ensure_v1(lease, req).unwrap()
+        val wire = allocator_encode_v1(used.0)
+        val loaded = allocator_decode_v1(wire.bytes()).unwrap()
+        expect(loaded.next_online_num).to_equal(10)
+        expect(loaded.leases[0].start_num).to_equal(80)
+        expect(loaded.leases[0].next_num).to_equal(81)
+        val entry = loaded.entries[0]
+        expect(entry.human_id).to_equal("REQ-LEDGERTEST-0080")
+        val reason = "TRACE-ID: no consumed lease for issued ID and owner"
+        val orphan = TraceAllocatorStateV1(..loaded, leases: [])
+        expect(_decode_failure(orphan)).to_equal(reason)
+        val stolen = TraceAllocatorEntryV1(..entry, owner: "J02")
+        expect(_decode_failure(TraceAllocatorStateV1(..loaded, entries: [stolen]))).to_equal(reason)
+        val before = TraceAllocatorEntryV1(..entry, human_id: "REQ-LEDGERTEST-0079")
+        expect(_decode_failure(TraceAllocatorStateV1(..loaded, entries: [before]))).to_equal(reason)
+        val overlap = spipe_allocator_with_lease_v1(loaded, "J02", 79, 80)
+        expect(_decode_failure(overlap)).to_equal("TRACE-ID: overlapping leases")
+
+    it "reserves the entire lease for online allocation and refuses a checksummed gap below its cursor":
+        val initial = spipe_allocator_new_v1("LEDGERTEST", 80)
+        val granted = spipe_allocator_with_lease_v1(initial, "J01", 80, 82)
+        val block = granted.leases[0]
+        val advanced = TraceLeaseBlockV1(..block, next_num: 81)
+        val hole = TraceAllocatorStateV1(..granted, leases: [advanced], tombstones: ["REQ-LEDGERTEST-0099"])
+        expect(_decode_failure(hole)).to_equal("TRACE-ID: missing consumed lease history")
+        val online = TraceArtifactEnsureRequestV1(
+            feature: "example", kind: TraceArtifactKindV2.Requirement, owner: "J02",
+            purpose: "persist", request_key: "first", parent_id: None, mode: "online"
+        )
+        val issued = spipe_artifact_ensure_v1(hole, online).unwrap()
+        expect(issued.1.human_id).to_equal("REQ-LEDGERTEST-0083")
+        val retired = spipe_retire_id_v1(granted, "REQ-LEDGERTEST-0080")
+        val offline = TraceArtifactEnsureRequestV1(..online, owner: "J01", mode: "leased")
+        val used = spipe_artifact_ensure_v1(retired, offline).unwrap()
+        val loaded = allocator_decode_v1(allocator_encode_v1(used.0).bytes()).unwrap()
+        expect(loaded.leases[0].next_num).to_equal(82)
+        expect(loaded.entries[0].human_id).to_equal("REQ-LEDGERTEST-0081")
+
+    it "rejects checksummed active tombstones and retains retired aliases when a request is reissued":
+        val state = spipe_allocator_new_v1("LEDGERTEST", 25)
+        val req = TraceArtifactEnsureRequestV1(
+            feature: "example", kind: TraceArtifactKindV2.Requirement, owner: "J01",
+            purpose: "persist", request_key: "first", parent_id: None, mode: "provisional"
+        )
+        val pending = spipe_artifact_ensure_v1(state, req).unwrap()
+        val settled = spipe_settle_provisional_v1(pending.0, pending.1.human_id).unwrap()
+        val live = settled.0
+        val active = TraceAllocatorStateV1(..live, tombstones: [settled.1.human_id])
+        expect(_decode_failure(active)).to_equal("TRACE-ID: inconsistent retirement tombstone")
+        val alias_tomb = TraceAllocatorStateV1(..live, tombstones: [pending.1.human_id])
+        expect(_decode_failure(alias_tomb)).to_equal("TRACE-ID: active alias is tombstoned")
+        val retired = spipe_retire_id_v1(live, pending.1.human_id)
+        expect(retired.tombstones).to_contain(settled.1.human_id)
+        val missing = TraceAllocatorStateV1(..retired, tombstones: [])
+        expect(_decode_failure(missing)).to_equal("TRACE-ID: inconsistent retirement tombstone")
+        val retry = spipe_artifact_ensure_v1(retired, req).unwrap()
+        val wire = allocator_encode_v1(retry.0)
+        val loaded = allocator_decode_v1(wire.bytes()).unwrap()
+        expect(loaded.entries[0].retired).to_equal(true)
+        expect(loaded.entries[1].human_id).to_equal("PROV-J01-0002")
+        expect(spipe_settle_provisional_v1(loaded, pending.1.human_id).is_err()).to_equal(true)
+
 describe "spipe artifact ensure CLI admission":
     it "rejects an unknown explicit artifact kind before allocation":
         val args = ["ensure", "--feature", "linux-app-compat", "--kind", "bad-kind",
@@ -113,3 +281,8 @@ describe "spipe artifact ensure CLI admission":
             "--purpose", "verify CLI admission", "--request-key", "test"]
         expect(run_spipe_artifact_ensure_cli_v1(args + ["--kind=bad-kind"])).to_equal(1)
         expect(run_spipe_artifact_ensure_cli_v1(args + ["--kind", "design", "--kind", "bad-kind"])).to_equal(1)
+
+    it "keeps ephemeral mode fallback and allows ledger-like text in a purpose or request key":
+        val args = ["ensure", "--feature", "linux-app-compat", "--owner", "test",
+            "--purpose", "--ledger=purpose", "--request-key", "--ledger=request", "--mode", "legacy-mode"]
+        expect(run_spipe_artifact_ensure_cli_v1(args)).to_equal(0)

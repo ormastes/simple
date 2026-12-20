@@ -1,0 +1,190 @@
+#![allow(primitive_api)] # Real CLI process handles, deadlines and exit status
+# @req REQ-TRC-ENSURE-001
+# @cover src/app/spipe/main.spl
+# @cover src/app/spipe/artifact_ensure/main.spl
+# @cover src/app/spipe/artifact_ensure/ledger_codec_v1.spl
+"""
+Independent host clients share one ledger. SPIPE_ARTIFACT_HOST must name the
+absolute path of the compiled src/app/spipe/main.spl entry point.
+"""
+
+use std.spec.{describe, it, expect, step}
+use app.io.env_ops.{env_get}
+use app.io.process_ops.{process_run_timeout, process_spawn_async, process_wait, process_kill}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{
+    file_atomic_write, file_exists, file_read_regular_no_follow_bounded, secure_temp_dir
+}
+use std.nogc_sync_mut.io.file_lock_owned_v2.{
+    FileLockOpenV2, FileLockReleaseStateV2, file_lock_open_owned_v2, file_lock_release_owned_v2
+}
+use app.spipe.artifact_ensure.allocator_v1.{TraceAllocatorStateV1}
+use app.spipe.artifact_ensure.ledger_codec_v1.{allocator_decode_v1, allocator_encode_v1}
+
+fn _cmd(path: text, sub: text) -> [text]:
+    ["artifact", sub, "--ledger", path, "--ns", "LEDGERTEST"]
+
+fn _ensure(path: text, key: text, owner: text) -> [text]:
+    _cmd(path, "ensure") + ["--feature", "ledger_fixture", "--request-key", key,
+        "--owner", owner, "--purpose", "persist " + key]
+
+fn _wait_worker(pid: i64) -> Result<(), text>:
+    if pid <= 0:
+        return Err("CLI worker spawn failed")
+    val code = process_wait(pid, 30000)
+    if code == -2:
+        val signalled = process_kill(pid)
+        val final_wait = process_wait(pid, 5000)
+        return Err("CLI worker timeout (kill={signalled}, final wait={final_wait})")
+    if code != 0:
+        return Err("CLI worker wait returned {code}")
+    Ok(())
+
+fn _launch_pair(host: text, left: [text], right: [text]) -> Result<(), text>:
+    # Independent launches do not guarantee scheduler overlap. The held-lock
+    # case below proves contention without depending on the launch interval.
+    val a = process_spawn_async(host, left)
+    val b = process_spawn_async(host, right)
+    # Attempt both waits before propagating an error. Only -2 confirms timeout.
+    val first = _wait_worker(a)
+    val second = _wait_worker(b)
+    first?
+    second
+
+fn _success(host: text, args: [text], marker: text) -> Result<text, text>:
+    val run = process_run_timeout(host, args, 30000)
+    if run.2 != 0 or not run.0.contains(marker):
+        return Err("expected {marker}, received {run.2} {run.0} {run.1}")
+    Ok(run.0)
+
+fn _read_ledger(path: text) -> Result<text, text>:
+    file_read_regular_no_follow_bounded(path, 4194304)
+
+fn _verify_contention(host: text, args: [text], path: text) -> Result<(), text>:
+    val before = _read_ledger(path)?
+    val owner = match file_lock_open_owned_v2(path + ".lock", 1):
+        case FileLockOpenV2.Ready(token): token
+        case FileLockOpenV2.Rejected(reason): return Err(reason)
+        case FileLockOpenV2.CleanupRequired(token, reason):
+            val cleanup = file_lock_release_owned_v2(token)
+            if cleanup.state != FileLockReleaseStateV2.Released:
+                return Err(reason + " / " + cleanup.error)
+            return Err(reason)
+    # Keep the lock for the child's entire attempt. No early return until
+    # after release, including when the child or the ledger read fails.
+    val run = process_run_timeout(host, args, 30000)
+    val observed = _read_ledger(path)
+    val released = file_lock_release_owned_v2(owner)
+    if released.state != FileLockReleaseStateV2.Released:
+        return Err("fixture lock release failed " + released.error)
+    if run.2 != 1 or not run.0.contains("TRACE-ID: cannot acquire artifact ledger lock"):
+        return Err("host did not reject contention on its ledger lock")
+    if observed? != before:
+        return Err("host modified the ledger while another process held the lock")
+    Ok(())
+
+fn _unchanged(host: text, args: [text], path: text, before: text) -> Result<(), text>:
+    val run = process_run_timeout(host, args, 30000)
+    if run.2 != 1 or not run.0.contains("TRACE-ID:") or run.0.contains("spipe_artifact_ensure:"):
+        return Err("expected a rejected request, received {run.2} {run.0} {run.1}")
+    if _read_ledger(path)? != before:
+        return Err("rejected request changed ledger")
+    Ok(())
+
+fn _reservation_scenario(host: text, path: text) -> Result<text, text>:
+    val init = _cmd(path, "init") + ["--start", "71"]
+    val one = _ensure(path, "one", "J01")
+    val two = _ensure(path, "two", "J02")
+    step("Reject an invalid kind before creating a lock or ledger")
+    val unused = path + ".invalid-kind"
+    val malformed = process_run_timeout(host, _ensure(unused, "invalid", "J01") + ["--kind=bogus"], 30000)
+    if malformed.2 != 1 or not malformed.0.contains("TRACE-ID: unknown artifact kind"):
+        return Err("expected unknown kind before ledger access")
+    val missing_owner = ["artifact", "ensure", "--owner", "--ledger", unused, "--ns", "LEDGERTEST",
+        "--feature", "ledger_fixture", "--request-key", "invalid", "--purpose", "missing owner"]
+    val rejected = process_run_timeout(host, missing_owner, 30000)
+    if rejected.2 != 1 or not rejected.0.contains("TRACE-ID: missing value for --owner"):
+        return Err("missing owner was not rejected in shared ledger mode")
+    if file_exists(unused) or file_exists(unused + ".lock"):
+        return Err("invalid options touched the ledger or lock")
+    step("Require explicit initialization and hold the sidecar lock through a competing request")
+    val missing = process_run_timeout(host, one, 30000)
+    if missing.2 != 1 or file_exists(path):
+        return Err("ensure initialized an absent ledger")
+    _success(host, init, "status: initialized")?
+    _verify_contention(host, one, path)?
+    step("Launch two clients for one key and check the assignment after restart")
+    _launch_pair(host, one, one)?
+    val first = _read_ledger(path)?
+    val replay = _success(host, one + ["--kind=requirement"], "status: \"existing\"")?
+    if not replay.contains("REQ-LEDGERTEST-0071") or _read_ledger(path)? != first:
+        return Err("restart did not replay the first reservation")
+    step("Launch distinct requests, reopen and verify both owners and monotonic IDs")
+    _launch_pair(host, two, _ensure(path, "three", "J01"))?
+    val wire = _read_ledger(path)?
+    val state = allocator_decode_v1(wire.bytes())?
+    if state.entries.len() != 3 or state.next_online_num != 74:
+        return Err("lost allocation or duplicate reservation")
+    val e1 = state.entries[1]
+    val e2 = state.entries[2]
+    if e1.human_id != "REQ-LEDGERTEST-0072" or e2.human_id != "REQ-LEDGERTEST-0073" or e1.owner == e2.owner:
+        return Err("worker reservations are not distinct")
+    val again = _success(host, two, "status: \"existing\"")?
+    val j02 = if e1.owner == "J02": e1 else: e2
+    if not again.contains(j02.human_id) or not again.contains(j02.stable_id) or j02.request_key != "two":
+        return Err("J02 replay lost the assigned identity")
+    step("Reject conflicts, malformed options, unavailable leases and reinitialization without writes")
+    _unchanged(host, init, path, wire)?
+    _unchanged(host, _ensure(path, "one", "J02"), path, wire)?
+    _unchanged(host, one + ["--mode", "provisional"], path, wire)?
+    _unchanged(host, one + ["--mode", "bogus"], path, wire)?
+    _unchanged(host, one + ["--kind", "bogus"], path, wire)?
+    _unchanged(host, one + ["--kind=bogus"], path, wire)?
+    _unchanged(host, one + ["--kind="], path, wire)?
+    _unchanged(host, one + ["--kind", "requirement", "--kind=requirement"], path, wire)?
+    val explicit_kind = _success(host, one + ["--kind", "requirement"], "status: \"existing\"")?
+    if not explicit_kind.contains("REQ-LEDGERTEST-0071") or _read_ledger(path)? != wire:
+        return Err("explicit kind did not replay the default reservation")
+    _unchanged(host, _ensure(path, "four", "J01") + ["--mode", "leased"], path, wire)?
+    step("Settle a provisional ID in another process and retry its alias")
+    _success(host, _ensure(path, "offline", "J01") + ["--mode", "provisional"], "PROV-J01-0001")?
+    val settle = _cmd(path, "settle") + ["--id", "PROV-J01-0001", "--owner"]
+    _unchanged(host, settle + ["J02"], path, _read_ledger(path)?)?
+    _success(host, settle + ["J01"], "status: \"settled\"")?
+    val settled = _read_ledger(path)?
+    val alias = _success(host, settle + ["J01"], "status: \"existing\"")?
+    if not alias.contains("alias_of: \"PROV-J01-0001\"") or not alias.contains("REQ-LEDGERTEST-0074"):
+        return Err("settlement did not retain the provisional alias")
+    if _read_ledger(path)? != settled:
+        return Err("settlement retry changed ledger")
+    step("Refuse damaged snapshots without resetting any sequence")
+    val previous = allocator_decode_v1(settled.bytes())?
+    val active_tomb = allocator_encode_v1(TraceAllocatorStateV1(..previous, tombstones: ["REQ-LEDGERTEST-0071"]))
+    if not file_atomic_write(path, active_tomb):
+        return Err("could not stage checksummed active tombstone")
+    _unchanged(host, one, path, active_tomb)?
+    val rollback = allocator_encode_v1(TraceAllocatorStateV1(..previous, next_prov_seq: 1))
+    if not file_atomic_write(path, rollback):
+        return Err("could not stage checksummed sequence rollback")
+    _unchanged(host, _ensure(path, "rollback", "J01") + ["--mode", "provisional"], path, rollback)?
+    val damaged = settled.replace("persist one", "persist bad")
+    if damaged == settled or not file_atomic_write(path, damaged):
+        return Err("could not prepare checksum mutation")
+    _unchanged(host, one, path, damaged)?
+    val truncated = settled.substring(0, settled.len() / 2)
+    if not file_atomic_write(path, truncated):
+        return Err("could not prepare truncated snapshot")
+    _unchanged(host, one, path, truncated)?
+    _unchanged(host, init, path, truncated)?
+    Ok(j02.request_key)
+
+describe "SPipe host artifact ledger":
+    it "serializes concurrent clients, preserves assignments across restarts and rejects damaged state":
+        val host = env_get("SPIPE_ARTIFACT_HOST")
+        expect(file_exists(host)).to_equal(true)
+        val root = secure_temp_dir(get_temp_dir(), "spipe-ledger-").unwrap()
+        val outcome = _reservation_scenario(host, root + "/ledger.sdn")
+        val cleaned = dir_remove_all(root)
+        expect(cleaned).to_equal(true)
+        expect(outcome).to_equal(Ok("two"))

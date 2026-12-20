@@ -1,12 +1,158 @@
-#![allow(primitive_api)] # CLI entry returns process exit code i64
-"""CLI handler for `spipe artifact ensure|settle` emitting canonical SDN."""
+#![allow(primitive_api)] # CLI exit statuses, sequence counters and bounded file I/O
+"""One operator-initialized ledger per namespace. Use the same shared path in every client.
+Initialization declares the next available number. It does not import existing reservations.
+"""
 # @req REQ-TRC-ENSURE-001
 
-use std.common.traceability.model_v2.{TraceArtifactKindV2}
-use std.common.traceability.enforce_types_v1.{TraceArtifactEnsureRequestV1, TraceArtifactEnsureResultV1}
-use app.spipe.artifact_ensure.allocator_v1.{
-    spipe_allocator_new_v1, spipe_artifact_ensure_v1, spipe_settle_provisional_v1
+use std.nogc_sync_mut.io.file_ops.{
+    file_atomic_write_bytes_durable, file_lock, file_read_regular_no_follow_bounded_bytes, file_unlock,
+    file_create_exclusive, file_fsync, file_publish_noreplace, secure_temp_dir
 }
+use std.nogc_sync_mut.io.dir_ops.{dir_remove}
+use std.nogc_sync_mut.io.path_identity.{path_entry_present}
+use std.common.path_pure.{path_dirname}
+use std.common.traceability.enforce_types_v1.{TraceArtifactEnsureRequestV1, TraceArtifactEnsureResultV1}
+use std.common.traceability.model_v2.{TraceArtifactKindV2}
+use app.spipe.artifact_ensure.allocator_v1.{
+    TraceAllocatorStateV1, spipe_allocator_new_v1, spipe_artifact_ensure_v1, spipe_settle_provisional_v1
+}
+use app.spipe.artifact_ensure.ledger_codec_v1.{artifact_kind_v1, allocator_decode_v1, allocator_encode_v1}
+
+fn _identifier(value: text) -> bool:
+    if value == "" or value == "." or value == "..":
+        return false
+    for ch in value:
+        if (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or (ch >= "0" and ch <= "9"):
+            continue
+        if ch != "_" and ch != "-" and ch != "." and ch != "@":
+            return false
+    true
+
+fn _flags(args: [text]) -> Result<Dict<text, text>, text>:
+    var allowed = ["--ledger", "--ns"]
+    match args[0]:
+        case "init": allowed.push("--start")
+        case "ensure":
+            allowed = allowed + ["--feature", "--kind", "--owner", "--purpose", "--request-key", "--mode"]
+        case "settle": allowed = allowed + ["--owner", "--id"]
+        case _: return Err("TRACE-ID: unknown artifact subcommand")
+    var flags: Dict<text, text> = {}
+    var i = 1
+    while i < args.len():
+        val arg = args[i]
+        val inline_kind = arg.starts_with("--kind=")
+        val key = if inline_kind: "--kind" else: arg
+        if not allowed.contains(key) or flags.contains_key(key):
+            return Err("TRACE-ID: unknown or duplicate artifact option " + key)
+        if not inline_kind:
+            i = i + 1
+        if i >= args.len():
+            return Err("TRACE-ID: missing value for " + key)
+        val value = if inline_kind: arg.slice(7, arg.len()) else: args[i]
+        if value == "" or value.starts_with("--"):
+            return Err("TRACE-ID: missing value for " + key)
+        flags[key] = value
+        i = i + 1
+    if not flags.contains_key("--ledger") or not flags.contains_key("--ns") or not _identifier(flags["--ns"]):
+        return Err("TRACE-ID: --ledger and a valid --ns are required")
+    if args[0] != "init" and (not flags.contains_key("--owner") or not _identifier(flags["--owner"])):
+        return Err("TRACE-ID: a valid --owner is required")
+    Ok(flags)
+
+fn _transition(state: TraceAllocatorStateV1, sub: text, flags: Dict<text, text>, kind: TraceArtifactKindV2) -> Result<(TraceAllocatorStateV1, TraceArtifactEnsureResultV1), text>:
+    val owner = flags["--owner"]
+    if sub == "settle":
+        if not flags.contains_key("--id"):
+            return Err("TRACE-ID: --id is required for settlement")
+        val prov_id = flags["--id"]
+        for entry in state.entries:
+            if entry.human_id == prov_id or entry.alias_of == Some(prov_id):
+                if entry.owner != owner:
+                    return Err("TRACE-ID: provisional ID belongs to another owner")
+                return spipe_settle_provisional_v1(state, prov_id)
+        return Err("TRACE-ID: unknown provisional ID")
+    if not flags.contains_key("--feature") or not _identifier(flags["--feature"]):
+        return Err("TRACE-ID: a valid --feature is required")
+    if not flags.contains_key("--purpose") or not flags.contains_key("--request-key"):
+        return Err("TRACE-ID: --purpose and --request-key are required")
+    val mode = if flags.contains_key("--mode"): flags["--mode"] else: "online"
+    val req = TraceArtifactEnsureRequestV1(
+        feature: flags["--feature"], kind: kind, owner: owner,
+        purpose: flags["--purpose"], request_key: flags["--request-key"], parent_id: None, mode: mode
+    )
+    spipe_artifact_ensure_v1(state, req)
+
+fn _commit(path: text, state: TraceAllocatorStateV1, initial: bool) -> Result<(), text>:
+    val wire = allocator_encode_v1(state)
+    val data = wire.bytes()
+    # Reject an oversized or unrepresentable successor before replacing the last readable snapshot.
+    allocator_decode_v1(data)?
+    if initial:
+        # The no-replace publication protects an independently provisioned ledger too.
+        val stage = secure_temp_dir(path_dirname(path), "artifact-init-")?
+        val staged = stage + "/ledger.sdn"
+        if not file_create_exclusive(staged, wire) or not file_fsync(staged):
+            dir_remove(stage, true)
+            return Err("TRACE-ID: cannot stage initial ledger")
+        val published = file_publish_noreplace(staged, path)
+        dir_remove(stage, true)
+        if not published?:
+            return Err("TRACE-ID: ledger already exists")
+        return Ok(())
+    if not file_atomic_write_bytes_durable(path, data):
+        return Err("TRACE-ID: cannot commit artifact ledger")
+    Ok(())
+
+fn _locked(sub: text, flags: Dict<text, text>, kind: TraceArtifactKindV2) -> Result<text, text>:
+    val path = flags["--ledger"]
+    val ns = flags["--ns"]
+    val present = path_entry_present(path)?
+    if sub == "init":
+        if not flags.contains_key("--start"):
+            return Err("TRACE-ID: init requires an explicit --start")
+        val start = flags["--start"].to_int() ?? 0
+        if start <= 0 or start >= 2147483647 or start.to_text() != flags["--start"]:
+            return Err("TRACE-ID: invalid starting number")
+        if present:
+            return Err("TRACE-ID: ledger already exists")
+        _commit(path, spipe_allocator_new_v1(ns, start), true)?
+        return Ok("spipe_artifact_ledger:\n  status: initialized\n  namespace_prefix: \"{ns}\"\n  next_online_num: {start}")
+    if not present:
+        return Err("TRACE-ID: use artifact init to declare a new ledger")
+    val data = file_read_regular_no_follow_bounded_bytes(path, 4194304)?
+    val state = allocator_decode_v1(data)?
+    if state.namespace_prefix != ns:
+        return Err("TRACE-ID: ledger namespace mismatch")
+    val pair = _transition(state, sub, flags, kind)?
+    if pair.1.status != "existing":
+        _commit(path, pair.0, false)?
+    Ok(format_artifact_ensure_sdn_v1(pair.1))
+
+fn _transaction(args: [text]) -> Result<text, text>:
+    val flags = _flags(args)?
+    val raw_kind = if flags.contains_key("--kind"): flags["--kind"] else: "requirement"
+    val kind = artifact_kind_v1(raw_kind)?
+    # A stable sibling remains locked when the ledger inode is replaced.
+    val handle = file_lock(flags["--ledger"] + ".lock", 10)
+    if handle < 0:
+        return Err("TRACE-ID: cannot acquire artifact ledger lock")
+    val outcome = _locked(args[0], flags, kind)
+    if not file_unlock(handle):
+        return Err("TRACE-ID: lock release failed, retry the same request to check its outcome")
+    outcome
+
+pub fn format_artifact_ensure_sdn_v1(res: TraceArtifactEnsureResultV1) -> text:
+    var out = "spipe_artifact_ensure:\n"
+    out = out + "  schema: simple.spipe-artifact-ensure/v1\n"
+    out = out + "  status: \"{res.status}\"\n"
+    out = out + "  stable_id: \"{res.stable_id}\"\n"
+    out = out + "  human_id: \"{res.human_id}\"\n"
+    out = out + "  canonical_path: \"{res.canonical_path}\"\n"
+    out = out + "  section_anchor: \"{res.section_anchor}\"\n"
+    out = out + "  template_id: \"{res.template_id}\"\n"
+    if val al = res.alias_of:
+        out = out + "  alias_of: \"{al}\"\n"
+    out
 
 fn _flag_value(args: [text], name: text, default_val: text) -> text:
     var i = 0
@@ -57,23 +203,7 @@ fn _kind_option(args: [text]) -> Result<TraceArtifactKindV2, text>:
         return Ok(kind)
     Err("artifact: unknown kind '{raw}'")
 
-pub fn format_artifact_ensure_sdn_v1(res: TraceArtifactEnsureResultV1) -> text:
-    var out = "spipe_artifact_ensure:\n"
-    out = out + "  schema: simple.spipe-artifact-ensure/v1\n"
-    out = out + "  status: \"{res.status}\"\n"
-    out = out + "  stable_id: \"{res.stable_id}\"\n"
-    out = out + "  human_id: \"{res.human_id}\"\n"
-    out = out + "  canonical_path: \"{res.canonical_path}\"\n"
-    out = out + "  section_anchor: \"{res.section_anchor}\"\n"
-    out = out + "  template_id: \"{res.template_id}\"\n"
-    if val al = res.alias_of:
-        out = out + "  alias_of: \"{al}\"\n"
-    out
-
-pub fn run_spipe_artifact_ensure_cli_v1(args: [text]) -> i64:
-    if args.len() == 0:
-        print "Usage: spipe artifact ensure --feature F --kind K --owner O --purpose P --request-key K [--ns NS] [--mode online|leased|provisional]"
-        return 1
+fn _run_ephemeral(args: [text]) -> i64:
     val sub = args[0]
     val ns = _flag_value(args, "--ns", "QUEUE")
     var state = spipe_allocator_new_v1(ns, 42)
@@ -82,6 +212,8 @@ pub fn run_spipe_artifact_ensure_cli_v1(args: [text]) -> i64:
         if parsed_kind.is_err():
             print parsed_kind.unwrap_err()
             return 1
+        val requested_mode = _flag_value(args, "--mode", "online")
+        val mode = if requested_mode == "leased" or requested_mode == "provisional": requested_mode else: "online"
         val req = TraceArtifactEnsureRequestV1(
             feature: _flag_value(args, "--feature", ""),
             kind: parsed_kind.unwrap(),
@@ -89,7 +221,7 @@ pub fn run_spipe_artifact_ensure_cli_v1(args: [text]) -> i64:
             purpose: _flag_value(args, "--purpose", ""),
             request_key: _flag_value(args, "--request-key", ""),
             parent_id: None,
-            mode: _flag_value(args, "--mode", "online")
+            mode: mode
         )
         match spipe_artifact_ensure_v1(state, req):
             case Ok(pair):
@@ -109,5 +241,37 @@ pub fn run_spipe_artifact_ensure_cli_v1(args: [text]) -> i64:
                 return 1
     print "artifact: unknown subcommand '{sub}'"
     1
+
+fn _uses_shared_ledger(args: [text]) -> bool:
+    # A missing value before this option must fail in the shared parser.
+    if args.contains("--ledger"):
+        return true
+    val value_options = ["--ns", "--feature", "--kind", "--owner", "--purpose", "--request-key", "--mode", "--id"]
+    var i = 1
+    while i < args.len():
+        val option = args[i]
+        if option.starts_with("--ledger="):
+            return true
+        i = i + 1
+        if value_options.contains(option):
+            i = i + 1
+    false
+
+pub fn run_spipe_artifact_ensure_cli_v1(args: [text]) -> i64:
+    if args.len() == 0:
+        print "Usage: spipe artifact ensure|settle [options]"
+        print "       spipe artifact init --ledger ABSOLUTE_PATH --ns NS --start N"
+        print "       spipe artifact ensure --ledger PATH --ns NS --feature F --kind K --owner O --purpose P --request-key K [--mode online|leased|provisional]"
+        print "       spipe artifact settle --ledger PATH --ns NS --owner O --id PROV-ID"
+        return 1
+    if args[0] != "init" and not _uses_shared_ledger(args):
+        return _run_ephemeral(args)
+    match _transaction(args):
+        case Ok(output):
+            print output
+            0
+        case Err(msg):
+            print msg
+            1
 
 export format_artifact_ensure_sdn_v1, run_spipe_artifact_ensure_cli_v1

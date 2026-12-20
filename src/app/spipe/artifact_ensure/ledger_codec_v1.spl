@@ -1,0 +1,178 @@
+#![allow(primitive_api)] # Sequence counters, lease bounds and binary SDN admission limits
+"""Canonical allocator snapshots. The digest detects incomplete or damaged snapshots, not authorship."""
+# @req REQ-TRC-ENSURE-001
+
+use std.common.crypto.sha256.{sha256_text}
+use std.common.sdn.encode.{sdn_encode_canonical, sdn_canonical_key_order}
+use std.common.sdn.strict_types_v1.{SdnStrictLimitsV1}
+use std.common.sdn.strict_v1.{sdn_parse_strict_bytes_v1}
+use std.common.sdn.value.{SdnValue}
+use std.common.traceability.model_v2.{TraceArtifactKindV2, trace_artifact_kind_name_v2}
+use app.spipe.artifact_ensure.allocator_v1.{
+    TraceAllocatorEntryV1, TraceAllocatorStateV1, TraceLeaseBlockV1, spipe_validate_allocations_v1
+}
+
+pub fn artifact_kind_v1(raw: text) -> Result<TraceArtifactKindV2, text>:
+    match raw:
+        case "feature": Ok(TraceArtifactKindV2.Feature)
+        case "draft": Ok(TraceArtifactKindV2.DraftRequirement)
+        case "draft_requirement": Ok(TraceArtifactKindV2.DraftRequirement)
+        case "research": Ok(TraceArtifactKindV2.ResearchFinding)
+        case "research_finding": Ok(TraceArtifactKindV2.ResearchFinding)
+        case "requirement": Ok(TraceArtifactKindV2.Requirement)
+        case "ac": Ok(TraceArtifactKindV2.AcceptanceCriterion)
+        case "acceptance_criterion": Ok(TraceArtifactKindV2.AcceptanceCriterion)
+        case "acceptance_spec": Ok(TraceArtifactKindV2.AcceptanceSpec)
+        case "architecture": Ok(TraceArtifactKindV2.ArchitectureDecision)
+        case "architecture_decision": Ok(TraceArtifactKindV2.ArchitectureDecision)
+        case "design": Ok(TraceArtifactKindV2.DesignDoc)
+        case "design_doc": Ok(TraceArtifactKindV2.DesignDoc)
+        case "manual": Ok(TraceArtifactKindV2.GeneratedManual)
+        case "generated_manual": Ok(TraceArtifactKindV2.GeneratedManual)
+        case "unit_spec": Ok(TraceArtifactKindV2.UnitSpec)
+        case "integration_spec": Ok(TraceArtifactKindV2.IntegrationSpec)
+        case "rtl_spec": Ok(TraceArtifactKindV2.RtlSpec)
+        case "bug": Ok(TraceArtifactKindV2.BugRecord)
+        case "bug_record": Ok(TraceArtifactKindV2.BugRecord)
+        case "formal": Ok(TraceArtifactKindV2.FormalModel)
+        case "formal_model": Ok(TraceArtifactKindV2.FormalModel)
+        case _: Err("TRACE-ID: unknown artifact kind")
+
+fn _snapshot(state: TraceAllocatorStateV1) -> SdnValue:
+    var entries: [SdnValue] = []
+    for e in state.entries:
+        entries.push(SdnValue.Dict({
+            "request_key": SdnValue.String(e.request_key),
+            "stable_id": SdnValue.String(e.stable_id),
+            "human_id": SdnValue.String(e.human_id),
+            "feature": SdnValue.String(e.feature),
+            "kind": SdnValue.String(trace_artifact_kind_name_v2(e.kind)),
+            "owner": SdnValue.String(e.owner),
+            "purpose": SdnValue.String(e.purpose),
+            "mode": SdnValue.String(e.mode),
+            "canonical_path": SdnValue.String(e.canonical_path),
+            "section_anchor": SdnValue.String(e.section_anchor),
+            "template_id": SdnValue.String(e.template_id),
+            "alias_of": SdnValue.String(e.alias_of ?? ""),
+            "retired": SdnValue.Bool(e.retired)
+        }))
+    var leases: [SdnValue] = []
+    for lease in state.leases:
+        leases.push(SdnValue.Dict({
+            "agent_id": SdnValue.String(lease.agent_id),
+            "namespace_prefix": SdnValue.String(lease.namespace_prefix),
+            "start_num": SdnValue.Int(lease.start_num),
+            "next_num": SdnValue.Int(lease.next_num),
+            "end_num": SdnValue.Int(lease.end_num)
+        }))
+    var docs: [SdnValue] = []
+    for key in sdn_canonical_key_order(state.feature_owner_docs.keys()):
+        docs.push(SdnValue.Dict({
+            "key": SdnValue.String(key), "path": SdnValue.String(state.feature_owner_docs[key])
+        }))
+    var tombstones: [SdnValue] = []
+    for item in state.tombstones:
+        tombstones.push(SdnValue.String(item))
+    SdnValue.Dict({
+        "namespace_prefix": SdnValue.String(state.namespace_prefix),
+        "next_online_num": SdnValue.Int(state.next_online_num),
+        "next_prov_seq": SdnValue.Int(state.next_prov_seq),
+        "entries": SdnValue.Array(entries),
+        "leases": SdnValue.Array(leases),
+        "tombstones": SdnValue.Array(tombstones),
+        "feature_owner_docs": SdnValue.Array(docs)
+    })
+
+pub fn allocator_encode_v1(state: TraceAllocatorStateV1) -> text:
+    val snapshot = _snapshot(state)
+    sdn_encode_canonical(SdnValue.Dict({
+        "schema": SdnValue.String("simple.spipe-artifact-ledger/v1"),
+        "sha256": SdnValue.String(sha256_text(sdn_encode_canonical(snapshot))),
+        "state": snapshot
+    }))
+
+fn _string(row: SdnValue, key: text) -> Result<text, text>:
+    match row.get(key):
+        case Some(SdnValue.String(value)): Ok(value)
+        case _: Err("TRACE-ID: missing or invalid text field " + key)
+
+fn _sequence(row: SdnValue, key: text) -> Result<i64, text>:
+    match row.get(key):
+        case Some(SdnValue.Int(value)):
+            if value > 0 and value <= 2147483647:
+                return Ok(value)
+            Err("TRACE-ID: out of range " + key)
+        case _: Err("TRACE-ID: missing or invalid sequence " + key)
+
+fn _rows(row: SdnValue, key: text) -> Result<[SdnValue], text>:
+    match row.get(key):
+        case Some(SdnValue.Array(items)): Ok(items)
+        case _: Err("TRACE-ID: missing or invalid array " + key)
+
+fn _entry(row: SdnValue) -> Result<TraceAllocatorEntryV1, text>:
+    val alias_id = _string(row, "alias_of")?
+    val retired = match row.get("retired"):
+        case Some(SdnValue.Bool(value)): value
+        case _: return Err("TRACE-ID: invalid retirement flag")
+    val mode = _string(row, "mode")?
+    if mode != "online" and mode != "leased" and mode != "provisional":
+        return Err("TRACE-ID: invalid ledger mode")
+    Ok(TraceAllocatorEntryV1(
+        request_key: _string(row, "request_key")?, stable_id: _string(row, "stable_id")?,
+        human_id: _string(row, "human_id")?, feature: _string(row, "feature")?,
+        kind: artifact_kind_v1(_string(row, "kind")?)?, owner: _string(row, "owner")?,
+        purpose: _string(row, "purpose")?, mode: mode,
+        canonical_path: _string(row, "canonical_path")?, section_anchor: _string(row, "section_anchor")?,
+        template_id: _string(row, "template_id")?, retired: retired,
+        alias_of: if alias_id == "": None else: Some(alias_id)
+    ))
+
+pub fn allocator_decode_v1(data: [u8]) -> Result<TraceAllocatorStateV1, text>:
+    val limits = SdnStrictLimitsV1(max_source_bytes: 4194304, max_depth: 8, max_nodes: 131072,
+        max_rows: 0, max_cells: 0, max_columns: 0)
+    val doc = match sdn_parse_strict_bytes_v1(data, limits):
+        case Ok(parsed): parsed.value
+        case Err(issue): return Err("TRACE-ID: invalid ledger SDN ({issue.code})")
+    if _string(doc, "schema")? != "simple.spipe-artifact-ledger/v1":
+        return Err("TRACE-ID: invalid ledger schema")
+    val snapshot = doc.get("state") ?? SdnValue.Null
+    val ns = _string(snapshot, "namespace_prefix")?
+    var entries: [TraceAllocatorEntryV1] = []
+    for row in _rows(snapshot, "entries")?:
+        entries.push(_entry(row)?)
+    var leases: [TraceLeaseBlockV1] = []
+    for row in _rows(snapshot, "leases")?:
+        val lease = TraceLeaseBlockV1(
+            agent_id: _string(row, "agent_id")?, namespace_prefix: _string(row, "namespace_prefix")?,
+            start_num: _sequence(row, "start_num")?,
+            next_num: _sequence(row, "next_num")?, end_num: _sequence(row, "end_num")?
+        )
+        if (lease.agent_id == "" or lease.namespace_prefix != ns or lease.start_num > lease.next_num or
+                lease.start_num > lease.end_num or lease.end_num >= 2147483647 or lease.next_num > lease.end_num + 1):
+            return Err("TRACE-ID: invalid lease")
+        for prior in leases:
+            if lease.start_num <= prior.end_num and prior.start_num <= lease.end_num:
+                return Err("TRACE-ID: overlapping leases")
+        leases.push(lease)
+    var docs: Dict<text, text> = {}
+    for row in _rows(snapshot, "feature_owner_docs")?:
+        val key = _string(row, "key")?
+        if docs.contains_key(key):
+            return Err("TRACE-ID: duplicate document key")
+        docs[key] = _string(row, "path")?
+    var tombstones: [text] = []
+    for row in _rows(snapshot, "tombstones")?:
+        match row:
+            case SdnValue.String(item): tombstones.push(item)
+            case _: return Err("TRACE-ID: invalid tombstone")
+    val state = TraceAllocatorStateV1(
+        namespace_prefix: ns, next_online_num: _sequence(snapshot, "next_online_num")?,
+        next_prov_seq: _sequence(snapshot, "next_prov_seq")?, entries: entries, leases: leases,
+        tombstones: tombstones, feature_owner_docs: docs
+    )
+    if _string(doc, "sha256")? != sha256_text(sdn_encode_canonical(_snapshot(state))):
+        return Err("TRACE-ID: ledger checksum mismatch")
+    spipe_validate_allocations_v1(state)?
+    Ok(state)
+
+export artifact_kind_v1, allocator_encode_v1, allocator_decode_v1

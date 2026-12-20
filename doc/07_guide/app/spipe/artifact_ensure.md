@@ -18,6 +18,26 @@ Supported names are `draft`, `research`, `requirement`, `ac`, `acceptance_spec`,
 
 ## Limits of a CLI invocation
 
-Each invocation starts with an empty allocator. Separate commands can issue the same ID for different requests. Do not use this CLI alone to reserve unique IDs across processes. In particular, a later `artifact settle --id PROV-test-0001 --ns LSMOKE` cannot see the provisional entry from the example.
+Without `--ledger`, each invocation starts with an empty allocator. Separate commands can issue the same ID for different requests. Do not use this CLI alone to reserve unique IDs across processes. In particular, a later `artifact settle --id PROV-test-0001 --ns LSMOKE` cannot see the provisional entry from the example.
 
 Within one process, pass the allocator state returned by `spipe_artifact_ensure_v1` into `spipe_settle_provisional_v1`. Keep the updated state after settlement. Leased allocation also requires state with an available lease for the owner.
+
+
+## Shared ledger
+
+For independent clients to reserve IDs together, initialize one shared ledger
+with an operator-chosen starting number. Use the same absolute path and
+namespace for every client. Choose a number above IDs already issued in that
+namespace. Initialization refuses an existing ledger and does not import
+earlier reservations.
+
+```sh
+spipe artifact init --ledger /path/to/queue-ledger.sdn --ns LSMOKE --start 71
+spipe artifact ensure --ledger /path/to/queue-ledger.sdn --ns LSMOKE \
+  --feature linux-app-compat --kind=requirement --owner test \
+  --purpose host-cli-lifecycle --request-key smoke
+```
+
+Omitting the kind selects `requirement`. Retry with the same request key and
+inputs to retrieve the same allocation. Include `--ledger` and `--owner` when
+settling an ID created with `--mode provisional`.

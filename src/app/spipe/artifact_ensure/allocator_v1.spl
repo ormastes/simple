@@ -10,6 +10,7 @@ use std.common.traceability.enforce_types_v1.{
 pub struct TraceLeaseBlockV1:
     agent_id: text
     namespace_prefix: text
+    start_num: i64
     next_num: i64
     end_num: i64
 
@@ -26,6 +27,7 @@ pub struct TraceAllocatorEntryV1:
     template_id: text
     alias_of: text?
     retired: bool
+    mode: text = "online"
 
 pub struct TraceAllocatorStateV1:
     namespace_prefix: text
@@ -55,6 +57,77 @@ fn _pad4(n: i64) -> text:
     if n < 1000:
         return "0" + n.to_text()
     n.to_text()
+
+fn _issued_number(value: text, prefix: text) -> Result<i64, text>:
+    if not value.starts_with(prefix) or value.len() <= prefix.len():
+        return Err("TRACE-ID: invalid issued ID prefix")
+    val suffix = value[prefix.len():value.len()]
+    val num = suffix.to_int() ?? 0
+    if num <= 0 or num >= 2147483647 or suffix != _pad4(num):
+        return Err("TRACE-ID: invalid issued ID sequence")
+    Ok(num)
+
+pub fn spipe_validate_allocations_v1(state: TraceAllocatorStateV1) -> Result<(), text>:
+    # Entries are append-only, including retirement. Settlement changes the human
+    # ID in place, retaining the issued provisional identity and its sequence.
+    var ids: Dict<text, bool> = {}
+    var active: Dict<text, bool> = {}
+    var ordinal = 0
+    var last_prov = 0
+    for e in state.entries:
+        ordinal = ordinal + 1
+        if e.stable_id != "ART-" + state.namespace_prefix + "-" + _pad4(ordinal):
+            return Err("TRACE-ID: invalid stable ID order")
+        if ids.contains_key(e.human_id):
+            return Err("TRACE-ID: duplicate issued identity")
+        ids[e.human_id] = true
+        if state.tombstones.contains(e.human_id) != e.retired:
+            return Err("TRACE-ID: inconsistent retirement tombstone")
+        if not e.retired:
+            val key = e.feature.len().to_text() + ":" + e.feature + ":" + trace_artifact_kind_name_v2(e.kind) + ":" + e.request_key
+            if active.contains_key(key):
+                return Err("TRACE-ID: duplicate active request")
+            active[key] = true
+        if val alias_id = e.alias_of:
+            if e.mode != "provisional" or ids.contains_key(alias_id):
+                return Err("TRACE-ID: invalid or duplicate provisional alias")
+            if not e.retired and state.tombstones.contains(alias_id):
+                return Err("TRACE-ID: active alias is tombstoned")
+            ids[alias_id] = true
+        if e.mode == "provisional":
+            val prov = _issued_number(e.alias_of ?? e.human_id, "PROV-" + e.owner + "-")?
+            if prov <= last_prov or prov >= state.next_prov_seq:
+                return Err("TRACE-ID: inconsistent provisional sequence")
+            last_prov = prov
+            if e.alias_of.is_none():
+                continue
+        val num = _issued_number(e.human_id, "REQ-" + state.namespace_prefix + "-")?
+        if e.mode != "leased" and num >= state.next_online_num:
+            return Err("TRACE-ID: inconsistent online sequence")
+        var consumed = false
+        for lease in state.leases:
+            if num >= lease.next_num and num <= lease.end_num:
+                return Err("TRACE-ID: lease contains an issued ID")
+            if lease.agent_id == e.owner and num >= lease.start_num and num < lease.next_num:
+                consumed = true
+        if e.mode == "leased" and not consumed:
+            return Err("TRACE-ID: no consumed lease for issued ID and owner")
+    # A lease cursor only advances past an issued or tombstoned number. Bound
+    # traversal by the snapshot size, never by an untrusted numeric range.
+    for tomb in state.tombstones:
+        ids[tomb] = true
+    var remaining = state.entries.len() + state.tombstones.len()
+    for lease in state.leases:
+        val width = lease.next_num - lease.start_num
+        if width > remaining:
+            return Err("TRACE-ID: missing consumed lease history")
+        remaining = remaining - width
+        var cursor = lease.start_num
+        while cursor < lease.next_num:
+            if not ids.contains_key("REQ-" + state.namespace_prefix + "-" + _pad4(cursor)):
+                return Err("TRACE-ID: missing consumed lease history")
+            cursor = cursor + 1
+    Ok(())
 
 fn _slug_anchor(s: text) -> text:
     var out = ""
@@ -94,10 +167,41 @@ pub fn spipe_allocator_with_lease_v1(
     next_leases.push(TraceLeaseBlockV1(
         agent_id: agent_id,
         namespace_prefix: state.namespace_prefix,
+        start_num: start_num,
         next_num: start_num,
         end_num: end_num
     ))
     TraceAllocatorStateV1(..state, leases: next_leases)
+
+fn _number_reserved(state: TraceAllocatorStateV1, human_id: text) -> bool:
+    if state.tombstones.contains(human_id):
+        return true
+    for entry in state.entries:
+        if entry.human_id == human_id:
+            return true
+    false
+
+fn _online_number(state: TraceAllocatorStateV1) -> i64:
+    var num = state.next_online_num
+    while num < 2147483647:
+        var candidate = num
+        for lease in state.leases:
+            if num >= lease.start_num and num <= lease.end_num:
+                candidate = lease.end_num + 1
+        if candidate != num:
+            num = candidate
+        elif _number_reserved(state, "REQ-" + state.namespace_prefix + "-" + _pad4(num)):
+            num = num + 1
+        else:
+            return num
+    0
+
+fn _existing_result(entry: TraceAllocatorEntryV1) -> TraceArtifactEnsureResultV1:
+    TraceArtifactEnsureResultV1(
+        status: "existing", stable_id: entry.stable_id, human_id: entry.human_id,
+        canonical_path: entry.canonical_path, section_anchor: entry.section_anchor,
+        template_id: entry.template_id, alias_of: entry.alias_of
+    )
 
 pub fn spipe_artifact_ensure_v1(
     state: TraceAllocatorStateV1,
@@ -106,17 +210,13 @@ pub fn spipe_artifact_ensure_v1(
     if req.feature == "" or req.owner == "" or req.purpose == "" or req.request_key == "":
         return Err("TRACE-ID: spipe artifact ensure requires feature, owner, purpose, and request_key")
 
+    if req.mode != "online" and req.mode != "leased" and req.mode != "provisional":
+        return Err("TRACE-ID: unknown allocation mode")
     for e in state.entries:
         if e.feature == req.feature and e.kind == req.kind and e.request_key == req.request_key and not e.retired:
-            return Ok((state, TraceArtifactEnsureResultV1(
-                status: "existing",
-                stable_id: e.stable_id,
-                human_id: e.human_id,
-                canonical_path: e.canonical_path,
-                section_anchor: e.section_anchor,
-                template_id: e.template_id,
-                alias_of: e.alias_of
-            )))
+            if e.owner != req.owner or e.purpose != req.purpose or e.mode != req.mode:
+                return Err("TRACE-ID: request key conflicts with existing owner, purpose or mode")
+            return Ok((state, _existing_result(e)))
 
     var next_online = state.next_online_num
     var next_prov = state.next_prov_seq
@@ -125,6 +225,10 @@ pub fn spipe_artifact_ensure_v1(
     var res_status = "reserved"
 
     if req.mode == "provisional":
+        while next_prov < 2147483647 and state.tombstones.contains("PROV-" + req.owner + "-" + _pad4(next_prov)):
+            next_prov = next_prov + 1
+        if next_prov >= 2147483647:
+            return Err("TRACE-ID: provisional sequence exhausted")
         human_id = "PROV-" + req.owner + "-" + _pad4(next_prov)
         next_prov = next_prov + 1
         res_status = "provisional"
@@ -136,28 +240,22 @@ pub fn spipe_artifact_ensure_v1(
             if lb.agent_id == req.owner and lb.next_num <= lb.end_num:
                 var candidate = "REQ-" + lb.namespace_prefix + "-" + _pad4(lb.next_num)
                 var num = lb.next_num
-                while state.tombstones.contains(candidate) and num < lb.end_num:
+                while _number_reserved(state, candidate) and num < lb.end_num:
                     num = num + 1
                     candidate = "REQ-" + lb.namespace_prefix + "-" + _pad4(num)
-                if not state.tombstones.contains(candidate):
+                if not _number_reserved(state, candidate):
                     human_id = candidate
-                    next_leases[li] = TraceLeaseBlockV1(
-                        agent_id: lb.agent_id,
-                        namespace_prefix: lb.namespace_prefix,
-                        next_num: num + 1,
-                        end_num: lb.end_num
-                    )
+                    next_leases[li] = TraceLeaseBlockV1(..lb, next_num: num + 1)
                     leased = true
                     break
             li = li + 1
         if not leased:
             return Err("TRACE-ID: no available leased ID block for owner " + req.owner)
     else:
-        var candidate = "REQ-" + state.namespace_prefix + "-" + _pad4(next_online)
-        while state.tombstones.contains(candidate):
-            next_online = next_online + 1
-            candidate = "REQ-" + state.namespace_prefix + "-" + _pad4(next_online)
-        human_id = candidate
+        next_online = _online_number(state)
+        if next_online == 0:
+            return Err("TRACE-ID: online sequence exhausted")
+        human_id = "REQ-" + state.namespace_prefix + "-" + _pad4(next_online)
         next_online = next_online + 1
 
     val stable_id = "ART-" + state.namespace_prefix + "-" + _pad4(state.entries.len() + 1)
@@ -184,6 +282,7 @@ pub fn spipe_artifact_ensure_v1(
         section_anchor: anchor,
         template_id: tmpl,
         alias_of: None,
+        mode: req.mode,
         retired: false
     ))
 
@@ -211,20 +310,23 @@ pub fn spipe_settle_provisional_v1(
     state: TraceAllocatorStateV1,
     prov_id: text
 ) -> Result<(TraceAllocatorStateV1, TraceArtifactEnsureResultV1), text>:
+    if not prov_id.starts_with("PROV-"):
+        return Err("TRACE-ID: settlement requires a provisional ID")
     var target_idx = -1
     var i = 0
     while i < state.entries.len():
+        if state.entries[i].alias_of == Some(prov_id) and not state.entries[i].retired:
+            return Ok((state, _existing_result(state.entries[i])))
         if state.entries[i].human_id == prov_id and not state.entries[i].retired:
             target_idx = i
             break
         i = i + 1
     if target_idx < 0:
         return Err("TRACE-ID: unknown provisional ID " + prov_id)
-    var next_online = state.next_online_num
-    var settled_id = "REQ-" + state.namespace_prefix + "-" + _pad4(next_online)
-    while state.tombstones.contains(settled_id):
-        next_online = next_online + 1
-        settled_id = "REQ-" + state.namespace_prefix + "-" + _pad4(next_online)
+    var next_online = _online_number(state)
+    if next_online == 0:
+        return Err("TRACE-ID: online sequence exhausted")
+    val settled_id = "REQ-" + state.namespace_prefix + "-" + _pad4(next_online)
     next_online = next_online + 1
 
     var next_entries = state.entries
@@ -241,6 +343,7 @@ pub fn spipe_settle_provisional_v1(
         section_anchor: old.section_anchor,
         template_id: old.template_id,
         alias_of: Some(prov_id),
+        mode: old.mode,
         retired: false
     )
     val next_state = TraceAllocatorStateV1(..state, next_online_num: next_online, entries: next_entries)
@@ -261,7 +364,9 @@ pub fn spipe_retire_id_v1(state: TraceAllocatorStateV1, human_id: text) -> Trace
         next_tombs.push(human_id)
     var next_entries: [TraceAllocatorEntryV1] = []
     for e in state.entries:
-        if e.human_id == human_id:
+        if e.human_id == human_id or e.alias_of == Some(human_id):
+            if not next_tombs.contains(e.human_id):
+                next_tombs.push(e.human_id)
             next_entries.push(TraceAllocatorEntryV1(..e, retired: true))
         else:
             next_entries.push(e)
@@ -269,4 +374,5 @@ pub fn spipe_retire_id_v1(state: TraceAllocatorStateV1, human_id: text) -> Trace
 
 export TraceLeaseBlockV1, TraceAllocatorEntryV1, TraceAllocatorStateV1
 export spipe_allocator_new_v1, spipe_allocator_with_lease_v1
+export spipe_validate_allocations_v1
 export spipe_artifact_ensure_v1, spipe_settle_provisional_v1, spipe_retire_id_v1
