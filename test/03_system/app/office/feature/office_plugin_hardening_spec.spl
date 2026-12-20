@@ -1,0 +1,175 @@
+# @cover src/app/office/plugins.spl
+# @cover src/app/office/word/word_app.spl
+# @cover src/app/office/sheets/workbook_eval_context.spl
+# @cover src/app/office/sheets/calc_gui_host.spl
+# @cover src/app/office/sheets/calc_session_host.spl
+# @cover src/app/office/sheets/access_controller.spl
+# @cover src/app/office/slides/slides_app.spl
+
+"""
+Simple Office Plugin Hardening Manual (PH-10, PH-11, PH-12)
+
+Demonstrates hardened Office plugin boundaries on `release/1.0.0`:
+versioned exact plugin alias resolution with explicit ambiguity/missing
+diagnostics, Writer two-window Korean IME editing with bounded undo byte
+caps and safe disposal, Calc 48/7 live GUI/semantic parity with epoch-scoped
+provider isolation and batched redraws, and Slides monotonic stable IDs with
+visible+overscan thumbnail windowing and explicit provider-absence reporting.
+"""
+
+use std.spec.{describe, it, expect, step}
+use common.ui.widget.{UIEvent}
+use common.ui.access.{UI_ACCESS_MAX_EVENTS}
+use std.io_runtime.{file_write, file_delete}
+use app.office.gui.{session_new, history_new, session_edit_undoable, session_undo}
+use app.office.sheets.validation.{empty_validation_rules}
+use app.office.plugins.{office_plugin_resolve, OfficePluginResolution}
+use app.office.word.word_app.{WordApp, word_app_is_registered}
+use app.office.sheets.cell.{CellValue, cell_display_text}
+use app.office.sheets.spreadsheet.{Sheet, Workbook}
+use app.office.sheets.function_registry.{SheetFunctionDescriptor, sheet_function_registry_has, sheet_function_registry_reset}
+use app.office.sheets.workbook_eval_context.{WorkbookEvalContext, recalc_dirty_cells}
+use app.office.sheets.workbook_codec.{workbook_save, workbook_load}
+use app.office.sheets.calc_gui_host.{CalcGuiHost}
+use app.office.sheets.calc_session_host.{CalcSessionHost}
+use app.office.sheets.access_controller.{
+    calc_access_controller_with_sheet,
+    calc_access_cell_id,
+    calc_access_formula_input_id,
+    calc_access_confirm_edit_id
+}
+use app.office.slides.slide.{SlideLayout, slide_count}
+use app.office.slides.slides_app.{SlidesApp, compute_thumbnail_window}
+use app.office.slides.layout_registry.{slide_layout_registry_reset}
+
+fn _rate_x2(args: [[f64]], sheet: Sheet) -> Result<CellValue, text>:
+    Ok(CellValue.NumberVal(value: args[0][0] * 2.0))
+
+fn _rate_x5(args: [[f64]], sheet: Sheet) -> Result<CellValue, text>:
+    Ok(CellValue.NumberVal(value: args[0][0] * 5.0))
+
+fn _rate_desc() -> SheetFunctionDescriptor:
+    SheetFunctionDescriptor(
+        id: "RATE",
+        display_name: "RATE",
+        arg_count_min: 1,
+        arg_count_max: 1,
+        volatile: false,
+        description: "Epoch-scoped rate provider"
+    )
+
+describe "Simple Office Hardening (PH-10, PH-11, PH-12)":
+    # @req REQ-PH-010
+    # @manual_section PH-10 Writer, PH-11 Calc, and PH-12 Slides Hardening
+    # @manual: show
+    it "verifies alias resolution, Writer IME/undo/dispose, Calc 48/7 parity and isolation, and Slides stable IDs and windowing":
+        step("PH-10: Resolve legacy Office plugin aliases explicitly")
+        match office_plugin_resolve("office-word"):
+            case OfficePluginResolution.Resolved(_, builtin_id, _, _):
+                expect(builtin_id).to_equal("writer")
+            case _:
+                expect("office-word").to_equal("Resolved")
+
+        step("PH-10: Edit two independent Writer windows with Korean IME text, stale revision guard, byte-capped undo, save/reopen, and dispose")
+        var w1 = WordApp.open("doc1.md", "title: Doc1\nStart")
+        var w2 = WordApp.open("doc2.md", "title: Doc2\nPeer")
+        val ime = "한글 입력 테스트"
+        match w1.apply_text_edit(0, ime):
+            case Ok(rev): expect(rev).to_equal(1)
+            case Err(msg): expect(msg).to_equal("Ok")
+        match w1.apply_text_edit(0, "stale"):
+            case Ok(_): expect("stale").to_equal("Err")
+            case Err(msg): expect(msg.contains("stale revision")).to_equal(true)
+        val saved_doc = w1.save()
+        var w1_reopened = WordApp.open("doc1.md", saved_doc)
+        expect(w1_reopened.plain_text().contains(ime)).to_equal(true)
+        expect(w2.plain_text().contains("Peer")).to_equal(true)
+        w1.set_undo_limits(4, 96)
+        var step_i: i64 = 0
+        while step_i < 5:
+            val _ = w1.apply_text_edit(w1.revision, "payload-{step_i}-0123456789abcdef")
+            step_i = step_i + 1
+        expect(w1.undo_bytes <= 96).to_equal(true)
+        val w1_id = w1.id
+        w1.dispose()
+        expect(word_app_is_registered(w1_id)).to_equal(false)
+        w2.dispose()
+        w1_reopened.dispose()
+
+        step("PH-11: Run Calc 48 and 7 fixture with same-session HTML/semantic readback, save/reopen, and bounded events")
+        val tmp_csv = "/tmp/ph11_calc_spipe.csv"
+        file_write(tmp_csv, "\n")
+        var gui_ctrl = calc_access_controller_with_sheet(Sheet.new("PH11"))
+        gui_ctrl.app.visible_cols = 4
+        gui_ctrl.app.visible_rows = 4
+        var gui_host = CalcGuiHost.with_controller(gui_ctrl)
+        expect(gui_host.apply_action(calc_access_cell_id("A1"), "select", "", "s1")).to_equal(true)
+        expect(gui_host.apply_action(calc_access_formula_input_id(), "type_text", "6", "s2")).to_equal(true)
+        expect(gui_host.apply_action(calc_access_confirm_edit_id(), "invoke", "", "s3")).to_equal(true)
+        expect(gui_host.apply_action(calc_access_cell_id("A2"), "select", "", "s4")).to_equal(true)
+        expect(gui_host.apply_action(calc_access_formula_input_id(), "type_text", "8", "s5")).to_equal(true)
+        expect(gui_host.apply_action(calc_access_confirm_edit_id(), "invoke", "", "s6")).to_equal(true)
+        expect(gui_host.apply_action(calc_access_cell_id("B1"), "select", "", "s7")).to_equal(true)
+        expect(gui_host.apply_action(calc_access_formula_input_id(), "type_text", "=A1*A2", "s8")).to_equal(true)
+        expect(gui_host.apply_action(calc_access_confirm_edit_id(), "invoke", "", "s9")).to_equal(true)
+        expect(gui_host.apply_action(calc_access_cell_id("C1"), "select", "", "s10")).to_equal(true)
+        expect(gui_host.apply_action(calc_access_formula_input_id(), "type_text", "=AVG(A1:A2)", "s11")).to_equal(true)
+        expect(gui_host.apply_action(calc_access_confirm_edit_id(), "invoke", "", "s12")).to_equal(true)
+        val live_html = gui_host.html()
+        expect(live_html.contains("48")).to_equal(true)
+        expect(live_html.contains("7")).to_equal(true)
+        expect(cell_display_text(gui_host.controller.sheet.get_cell("B1"))).to_equal("48")
+        expect(cell_display_text(gui_host.controller.sheet.get_cell("C1"))).to_equal("7")
+        expect(gui_host.controller.events.len() <= UI_ACCESS_MAX_EVENTS).to_equal(true)
+
+        val wb_sdn = workbook_save(Workbook(title: "PH11", sheets: [gui_host.controller.sheet], active_sheet: 0))
+        match workbook_load(wb_sdn):
+            case Ok(reopened_wb):
+                expect(cell_display_text(reopened_wb.active().get_cell("B1"))).to_equal("48")
+                expect(cell_display_text(reopened_wb.active().get_cell("C1"))).to_equal("7")
+                val gs0 = session_new(reopened_wb.active(), "A1")
+                val gs_edit = session_edit_undoable(gs0, history_new(), "A1", "10", empty_validation_rules())
+                expect(cell_display_text(gs_edit.session.sheet.get_cell("B1"))).to_equal("80")
+                val gs_undo = session_undo(gs_edit.session, gs_edit.history)
+                expect(cell_display_text(gs_undo.session.sheet.get_cell("B1"))).to_equal("48")
+                expect(cell_display_text(gs_undo.session.sheet.get_cell("C1"))).to_equal("7")
+            case Err(msg):
+                expect(msg).to_equal("Ok")
+
+        step("PH-11: Isolate parallel workbooks with distinct same-named providers and batch terminal redraws")
+        sheet_function_registry_reset()
+        var ctx1 = WorkbookEvalContext.new("wb1")
+        var ctx2 = WorkbookEvalContext.new("wb2")
+        expect(ctx1.bind_provider(_rate_desc(), _rate_x2)).to_equal(true)
+        expect(ctx2.bind_provider(_rate_desc(), _rate_x5)).to_equal(true)
+        expect(sheet_function_registry_has("RATE")).to_equal(false)
+        var s1 = Sheet.new("S1")
+        s1.set_value("A1", "4")
+        var s2 = Sheet.new("S2")
+        s2.set_value("A1", "4")
+        match ctx1.evaluate_formula_in_context("=RATE(A1)", s1):
+            case CellValue.NumberVal(n): expect(n).to_equal(8.0)
+            case _: expect("wb1 RATE").to_equal("8.0")
+        match ctx2.evaluate_formula_in_context("=RATE(A1)", s2):
+            case CellValue.NumberVal(n): expect(n).to_equal(20.0)
+            case _: expect("wb2 RATE").to_equal("20.0")
+        var term_host = CalcSessionHost.open(tmp_csv)
+        expect(term_host.apply_terminal_batch([10, 52, 50, 10])).to_equal(1)
+        file_delete(tmp_csv)
+
+        step("PH-12: Verify Slides monotonic IDs, visible+overscan thumbnail window cap, and explicit provider-absence reporting")
+        var slides = SlidesApp.new()
+        slides.add_slide(SlideLayout.Blank)
+        val first_added_id = slides.presentation.slides[1].id
+        slides.delete_slide(1)
+        slides.add_slide(SlideLayout.Blank)
+        val second_added_id = slides.presentation.slides[1].id
+        expect(second_added_id != first_added_id).to_equal(true)
+        val win = compute_thumbnail_window(500, 120, 12, 2)
+        expect(win.rendered_count <= 16).to_equal(true)
+        slide_layout_registry_reset()
+        val before_slides = slide_count(slides.presentation)
+        match slides.add_slide_by_layout_id("nonexistent_layout_provider"):
+            case Ok(_): expect("provider").to_equal("Err")
+            case Err(msg): expect(msg.contains("unavailable")).to_equal(true)
+        expect(slide_count(slides.presentation)).to_equal(before_slides)
