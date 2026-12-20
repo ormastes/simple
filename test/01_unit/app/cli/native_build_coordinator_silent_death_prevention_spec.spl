@@ -1,0 +1,68 @@
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention spec for native_build_coordinator_silent_death_before_link_windows_2026-12-14
+
+Guards both the Simple exit-status classification helpers and the Windows
+coordinator exit observer contract so a pre-link coordinator death can never
+disappear without durable exit status and diagnostic receipts:
+1. `native_build_exit_cause_field_v1` and `native_build_pool_crash_summary_v1`
+   decode Win32 NTSTATUS crash codes (`0xC0000005`, `0xC0000374`, `0xC0000409`,
+   `0xC0000142`) and POSIX signals without swallowing ordinary exit codes.
+2. `scripts/bootstrap/coordinator-exit-observer.shs` publishes atomic
+   pre-launch `state: "running"` and post-run `state: "completed"` SDN
+   receipts, requests `SIMPLE_PHASE_RSS=1`, decodes Win32 DWORD/hex codes, and
+   detects `silent_pre_link_death` when workers ran without linker/receipts or
+   when `rc == 0` produced no output.
+3. `src/app/cli/native_build_main.spl` flushes diagnostics and keeps
+   `pool.fail` / `inc_finish` / `spawn.refused` traces wired.
+"""
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use app.cli.native_build_exit_status.{
+    native_build_is_dll_init_failed_v1,
+    native_build_windows_status_label,
+    native_build_exit_cause_field_v1,
+    native_build_pool_crash_summary_v1
+}
+
+fn _source_of(path: text) -> text:
+    (file_read(path) ?? "").replace("\r\n", "\n")
+
+describe "native-build coordinator silent-death prevention":
+    it "classifies Win32 NTSTATUS crash codes and POSIX signals accurately":
+        expect(native_build_is_dll_init_failed_v1(-1073741502)).to_equal(true)
+        expect(native_build_is_dll_init_failed_v1(3221225794)).to_equal(true)
+        expect(native_build_is_dll_init_failed_v1(-1073741819)).to_equal(false)
+
+        expect(native_build_windows_status_label(-1073740940)).to_contain("0xC0000374")
+        expect(native_build_windows_status_label(-1073740791)).to_contain("0xC0000409")
+        expect(native_build_exit_cause_field_v1(-1073741819)).to_contain("ntstatus=0xC0000005")
+        expect(native_build_exit_cause_field_v1(-139)).to_contain("signal=SIGSEGV(11)")
+        expect(native_build_exit_cause_field_v1(-134)).to_contain("signal=SIGABRT(6)")
+        expect(native_build_exit_cause_field_v1(0)).to_equal("")
+        expect(native_build_exit_cause_field_v1(1)).to_equal("")
+
+        val summary = native_build_pool_crash_summary_v1("owner=2/4@12 unit exit=-1073740940 crash=true")
+        expect(summary).to_contain("worker unit crashed ntstatus=0xC0000374")
+
+    it "keeps atomic running/completed receipts, Win32 exit decoding, and silent-death detection in coordinator-exit-observer.shs":
+        val obs = _source_of("scripts/bootstrap/coordinator-exit-observer.shs")
+        expect(obs).to_contain("unset -f run_with_mem_guard || exit 2")
+        expect(obs).to_contain('state: "running"')
+        expect(obs).to_contain('state: "completed"')
+        expect(obs).to_contain("export SIMPLE_PHASE_RSS=1")
+        expect(obs).to_contain("SIMPLE_COORDINATOR_NATIVE_EXIT_FILE")
+        expect(obs).to_contain("observer_decode_native_exit_status")
+        expect(obs).to_contain("observer_detect_silent_pre_link_death")
+        expect(obs).to_contain("silent_pre_link_death:")
+        expect(obs).to_contain("WARNING: cannot publish coordinator status")
+
+    it "keeps pool diagnostic traces and stderr/stdout flushes in native_build_main.spl":
+        val main_src = _source_of("src/app/cli/native_build_main.spl")
+        expect(main_src).to_contain('file_pool_trace_v1("spawn.refused")')
+        expect(main_src).to_contain('file_pool_trace_v1("pool.end")')
+        expect(main_src).to_contain('file_pool_trace_v1("pool.fail")')
+        expect(main_src).to_contain('file_pool_trace_v1("inc_finish.begin")')
+        expect(main_src).to_contain('file_pool_trace_v1("inc_finish.end")')
+        expect(main_src).to_contain("stdout_flush()")
+        expect(main_src).to_contain("stderr_flush()")
