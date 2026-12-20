@@ -4,6 +4,7 @@ set -eu
 cd "$(dirname "$0")/../../../../.."
 emu=examples/09_embedded/simpleos_nvme_fw/emu
 source_file=$emu/nvme_cq_guard.spl
+caller=$emu/nvme_device.spl
 worker=src/app/gen_lean/source_model_v1.spl
 model=$emu/proofs/Queue.lean
 harness=$emu/proofs/check-cq-source-model.shs
@@ -51,7 +52,7 @@ verify_inputs() {
         refuse_preflight 'source root is not the Git checkout root'
     [ "$(git_safe rev-parse --verify 'HEAD^{commit}')" = "$CQ_SOURCE_COMMIT" ] ||
         refuse_preflight 'checkout differs from source commit'
-    for input in "$source_file" "$worker" "$model" "$harness"; do
+    for input in "$source_file" "$caller" "$worker" "$model" "$harness"; do
         record=$(git_safe ls-tree --full-tree "$CQ_SOURCE_COMMIT" -- "$input") ||
             refuse_preflight "source inventory unavailable: $input"
         read -r mode kind oid path <<EOF
@@ -97,7 +98,7 @@ check=$run/Check.lean
 echo "Model target $target, SIMPLE_NATIVE_BUILD_NO_MANGLE=1"
 sha256sum "$cli" "$worker" > "$run/cli.sha256"
 cat "$run/cli.sha256"
-sha256sum "$model" "$harness" "$git_bin" "$lean_bin" > "$run/proof-inputs.sha256"
+sha256sum "$model" "$caller" "$harness" "$git_bin" "$lean_bin" > "$run/proof-inputs.sha256"
 lean_tool "$lean_bin" --version > "$run/lean-version.txt"
 grep -F 'Lean (version 4.33.0,' "$run/lean-version.txt"
 sha256sum "$source_file" > "$run/source.sha256"
@@ -185,6 +186,15 @@ theorem cq_guard_signed (head count : BitVec 64) :
   rw [same]
   exact BitVec.sle_iff_toInt_le
 
+theorem exported_guard_cq_head_increment (head count : BitVec 64)
+    (ready : nvme_cq_drained head count = false) :
+    (head + 1#64).toInt = head.toInt + 1 ∧ head.toInt + 1 ≤ count.toInt := by
+  have not_drained : ¬ count.toInt ≤ head.toInt := by
+    intro drained
+    have rejects := (cq_guard_signed head count).mpr drained
+    simp [ready] at rejects
+  exact cq_signed_head_increment head count (by omega)
+
 theorem CQ.exported_guard_reap_safe (q : CQ) (h : q.Valid)
     (head count : BitVec 64) (hh : q.head = head.toInt) (hc : q.cidLen = count.toInt)
     (ready : nvme_cq_drained head count = false) :
@@ -216,16 +226,17 @@ check_digest=$(sha256_of "$check")
 cat > "$run/source-model.sdn" <<EOF
 schema: "simple.nvme-cq-source-model/1"
 source_commit: "$CQ_SOURCE_COMMIT"
-source_binding: "checkout_head_and_four_git_blobs"
+source_binding: "checkout_head_and_five_git_blobs"
 cli_sha256: "$SIMPLE_BIN_SHA256"
 model_target: "$target"
 model_sha256: "$model_digest"
+caller_sha256: "$(sha256_of "$caller")"
 lean_sha256: "$lean_digest"
 lean_version_sha256: "$lean_version_digest"
 lean_log_sha256: "$lean_log_digest"
 export_sha256: "$export_digest"
 checked_input_sha256: "$check_digest"
-proof_status: "lean_checked_scalar_guard"
+proof_status: "lean_checked_scalar_guard_and_cursor_increment"
 writer_coverage: "not_checked"
 grants_acceptance_credit: false
 EOF

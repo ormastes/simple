@@ -89,6 +89,13 @@ lean +leanprover/lean4:v4.33.0 -T 100000 proofs/Queue.lean
 
 Both mutations returned exit 1. Changing `q.infoLen + 1` to `q.infoLen` failed `CQ.post_valid`. Changing `q.head ≥ q.cidLen` to `q.head > q.cidLen` failed `CQ.reap_safe`. The model assumes sequential successful appends without integer overflow. Compiler lowering, production `@verify` and shipped runtime execution still require separate evidence.
 
+The signed cursor lemma `cq_signed_head_increment` proves that a ready
+`head < count` keeps the increment representable as an i64 and at most the
+count. This discharges the cursor's overflow assumption. Append correctness
+still assumes successful pushes with representable lengths. Replacing the
+strict premise with `head ≤ count` makes Lean reject the theorem. At the
+signed maximum, the weakened premise allows a wrap to the signed minimum.
+
 For the production scalar guard, run the source model harness from the clean
 candidate checkout with the revision and digest from its qualified CLI receipt.
 
@@ -100,9 +107,9 @@ CQ_SOURCE_COMMIT="$source_commit" SIMPLE_BIN="$candidate_cli" \
 
 Retain the harness SDN receipt and SHA-256 manifests with the raw MIR-derived
 Lean export, checked Lean input and tool output. Start from an isolated checkout
-with verified imports. `--preflight` checks Git-reported changes, four exact
-Git blobs, and the CLI digest without executing the CLI. Only the full run checks the
-scalar guard in Lean. J09 still requires connecting the typed writer inventory
+with verified imports. `--preflight` checks Git-reported changes, five exact
+Git blobs, and the CLI digest without executing the CLI. The full run checks the
+exported guard and its signed cursor corollary in Lean. J09 still requires connecting the typed writer inventory
 to the formal gate and running the clean and uncovered reset on the qualified
 CLI.
 

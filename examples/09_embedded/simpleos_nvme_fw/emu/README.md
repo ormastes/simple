@@ -55,7 +55,7 @@ typed source exporter.
 |-------|----------|--------------------------|
 | `Addr.lean` | PPA↔ppn is a bijection onto [0,128) | `nvme_ct.ppa_to_ppn` + `ppn_channel/bank/plane/block/page` (same formula) |
 | `Memcpy.lean` | a transfer never touches an index outside the region | `nvme_shared.SharedMem.store/load` — now **bounds-checks every index** against `[0,SHARED_WORDS)` |
-| `Queue.lean` | A successful CQ post preserves equal column lengths. The CID guard then bounds all three reads and the next head, assuming no integer overflow. | `nvme_device.spl` initialization, `post`, `host_reap`. The SQ uses only the single-count lemmas. |
+| `Queue.lean` | A successful CQ post preserves equal column lengths. The CID guard bounds all three reads and the next head. The signed cursor lemma proves that incrementing a head below an i64 count cannot wrap. | `nvme_device.spl` initialization, `post`, `host_reap`. Append correctness assumes successful pushes with representable lengths. The SQ uses only the single-count lemmas. |
 | `Resource.lean` | (a) FTL allocator hands out valid, never-reused pages; (b) distinct PRP buffers don't overlap | (a) `ftl_emu.Ftl.write` cursor allocator; (b) `nvme_shared` regions / distinct PRPs in `nvme_emu_main` |
 
 Run: `for f in Addr Memcpy Queue Resource; do lean proofs/$f.lean; done` → each exits 0, no `sorry`.
@@ -76,7 +76,7 @@ Run from a checkout whose Lean backend supports signed MIR comparisons.
 Use the candidate revision and CLI digest from the admission evidence. Use an
 isolated checkout with verified imports, no local source overlays, and no
 Git index flags that hide tracked changes. The harness checks Git-reported
-changes and verifies the guard, model, worker and harness as raw Git blobs.
+changes and verifies the guard, caller, model, worker and harness as raw Git blobs.
 Add `--preflight` to perform those checks without running the CLI or Lean.
 The harness pins `SIMPLE_LIB=src` and the resolved executable and
 runs the production `gen-lean source-model` worker
@@ -92,8 +92,9 @@ The script checks the source digest, target, path-derived namespace, single
 function signature and exact signed postcondition. A fresh `build/nvme-cq.*`
 directory retains the raw export, Lean version and log, proof root, check, and
 SHA-256 manifests. The SDN receipt records the revision, CLI, model, Lean
-executable, export, checked input and Lean result. That receipt represents the
-scalar guard only. The check normalizes CRLF and omits the unused `Mathlib.Data.Int.Basic` and
+executable, export, checked input and Lean result. That receipt covers the
+scalar guard and the signed increment under its ready branch. The check
+normalizes CRLF and omits the unused `Mathlib.Data.Int.Basic` and
 `Mathlib.Data.Array.Basic` imports.
 
 The `@verify` guard declares `out(drained): drained == (head >= count)` and
@@ -102,9 +103,11 @@ proof after the emitted definition, preserving the generated
 `nvme_cq_drained_spec` theorem. Lean must check that the definition reduces
 to the signed comparison for every pair of 64-bit inputs. The final proof
 uses the generated theorem to apply `CQ.reap_safe` to the false branch under
-the handwritten model's assumptions.
+the handwritten model's assumptions. It also uses the signed guard theorem to
+prove that `cq_head + 1` stays representable and at most the count.
 
 Running `Queue.lean` alone checks only the handwritten model. A successful
-source check covers the scalar comparison. The caller, array operations and
-compiled code remain outside that proof. Runtime acceptance still requires
+source check covers the scalar comparison and its cursor arithmetic. The
+caller's lowering, array operations and writer coverage remain outside that
+proof. Runtime acceptance still requires
 the self-hosted emulator test above.
