@@ -63,7 +63,7 @@ All `src/lib/**` public API bumps were version-bumped and resealed in `config/bu
 | **Q01 · Contracts** | PASS (seed-interpreter) | Scoped plugin negotiation, `OkAbiDeferred` refusal, `AppInterfaceRuntime` locality/dedupe/authority, DRVS ABI v1 mapping (PR #18696) |
 | **Q02 · Devices** | PASS (seed-interpreter) | Duplicate-class instance registry, 64-slot grant pool & rollback, NVMe epoch/OOO/cancel/SMART/GUID decode (PR #18696); MDSOC-only audit `0 violations` |
 | **Q03 · Interfaces** | PASS (seed-interpreter) | GUI/TUI/service parity for Settings (§6.2), InstallerGUI, NetworkMonitor, SystemMonitor, LogViewer, FileManager, FleetAdmin (PRs #18714, #18715, #18717); One-App OS-conditional audit `0 violations` |
-| **Q04 · Recovery** | PASS (seed-interpreter) + live boot PASS | Installer cut recovery, A/B boot-attempt rollback, CRC32 backup/restore with tamper refusal, DB WAL checksum recovery; `check-simpleos-arm64-unified-boot-contract.shs` **PASS** (10/10 markers × 2 boot paths: EDK2/AAVMF + Limine `protocol: linux` + legacy `-kernel`, `EXIT_QEMU_BOOT=0`). VirtIO FAT32 persistence script blocked on missing `mcopy` (`EXIT_VIRTIO_FAT32=127`). |
+| **Q04 · Recovery** | PASS (seed-interpreter) + live boot PASS | Installer cut recovery, A/B boot-attempt rollback, CRC32 backup/restore with tamper refusal, DB WAL checksum recovery; `check-simpleos-arm64-unified-boot-contract.shs` **PASS** (10/10 markers × 2 boot paths: EDK2/AAVMF + Limine `protocol: linux` + legacy `-kernel`, `EXIT_QEMU_BOOT=0`). The initial FAT32 run lacked `mcopy` (exit 127). The follow-up below passed with staged mtools. |
 | **Q05 · Browser & WM** | Partial (`blocked-hardware`) | Controller Hangul IME, seat clipboard, and honest `timing_measured` flag PASS (PR #18715). Live graphical QEMU browser + FPS/p95/soak + ring-3 `.spl` ELF pending target/GPU lane. |
 | **Q06 · Server** | PASS (unit/system) + multi-host pending | Separate-identity headless profile, zero GUI/WM imports (`0 violations`), WAL reboot, CRC32 restore, S11/S12/S13/C13 PASS (PR #18717). Two-machine physical network verification pending environment. |
 | **Q07 · Formal Checks** | Self-test PASS; provers absent | `sh scripts/check/check-simpleos-boundary-formal-proofs.shs --self-test` **PASS** (`EXIT_FORMAL=0`, rejects stripped theorem). `lean` and `tlc` binaries are not installed on `thor`. |
@@ -81,6 +81,21 @@ All `src/lib/**` public API bumps were version-bumped and resealed in `config/bu
 
 ---
 
+### QEMU follow-up on release/1.0.0 through 73d494ed545
+
+**Production qualification remains open.** These runs used the self-hosted LLVM compiler for native Simple objects and Clang for guest runtime fixtures. Each result covers the specific path exercised.
+
+| Path | Evidence | Remaining limit |
+|---|---|---|
+| ARM64 block I/O | [#18725](https://github.com/ormastes/simple/pull/18725) passed four QEMU boots. The guest wrote an existing FAT32 file’s data sector on slot 30, issued FLUSH, and read it after reboot on slot 31. Read-only media and an injected flush error were handled. A simulated 64-entry queue was rejected. | FAT allocation, full EL0 fsync and sudden power loss remain unverified. |
+| RV64 SD boot | [#18701](https://github.com/ormastes/simple/pull/18701) reached native hello through OpenSBI and U-Boot with both a relocated control tree and a supplied board DTB on a 512 MiB guest. | The hello program does not mount a root filesystem. |
+| RV64 boot block driver | [#18708](https://github.com/ormastes/simple/pull/18708) compared every byte of the 2,048-sector NVFS partition using the shared C driver on legacy and modern MMIO. Each run reset the device after 17 sectors. | The Simple kernel uses its own block driver. |
+| RV64 runtime | [#18728](https://github.com/ormastes/simple/pull/18728) tested Option, signed integers and the negative-index trap. [#18732](https://github.com/ormastes/simple/pull/18732) tested counted strings, array joins, malformed byte arrays and atomic cell reuse. | The storage-only diagnostic linked without the interpreter. It did not mount the root. |
+
+For the FAT32 gate, put Clang, QEMU, mtools and dosfstools on PATH. The host used staged `mcopy` from the cached QEMU toolchain. Run `sh scripts/check/check-simpleos-arm64-virtio-fat32-persistence.shs`. For RV64, use `scripts/check/check-simpleos-rv64-value-abi.shs` and `scripts/check/check-simpleos-rv64-llvm-text.shs`. Pass a 2,048-sector formatter image to `scripts/check/check-simpleos-rv64-nvfs-read.shs` with the OpenSBI and U-Boot paths configured.
+
+The RV64 compiler finished lowering 481 modules before the 30-minute deadline interrupted the build ahead of final linking. A diagnostic entry linked the cached objects with the boot runtime and exercised the Simple storage routines separately. With firmware device discovery it selected the console but found no VirtIO partition. Direct probing of the QEMU MMIO slots found the whole-device image and returned `NVFS DBFS-backed provider open failed: Corrupt`. Input and post-run SHA-256 both equaled `0bad2532b8f6ea23334a3593d277a131df4dce81802bbd39d0f09c56bf67271e`. The error does not establish whether the cause is on-disk content, runtime representation or driver behavior.
+
 ## 4. Honest Blocked, Hardware-Gated & Environment-Gated Rows
 
 These items are **NOT** marked PASS and **NOT** converted to `skip()`. Each remains honestly gated with exact prerequisite and resume command:
@@ -88,7 +103,7 @@ These items are **NOT** marked PASS and **NOT** converted to `skip()`. Each rema
 | Blocked Row | Status | Reason / Missing Prerequisite | Resume Command |
 |-------------|--------|------------------------------|----------------|
 | Stage-4 self-hosted SSpec & MC/DC evidence | `blocked-toolchain` | No Stage-4 `aarch64-unknown-linux-gnu` tools RC published yet (`bin/simple` is Stage-3 compiler-only) | `sh scripts/release/deploy-gh-rc-local.shs` once aarch64 tools RC publishes, then rerun `bin/simple test` with MC/DC on |
-| QEMU ARM64 VirtIO FAT32 persistence regression | `blocked-env` | `mcopy` (`mtools` package) not installed on `thor` (`EXIT_VIRTIO_FAT32=127`) | Install `mtools`, then `PATH="/home/yoon/.local/simpleos-tools/bin:$PATH" sh scripts/check/check-simpleos-arm64-virtio-fat32-persistence.shs` |
+| RV64 NVFS filesystem boot | `blocked-runtime` | The storage-only diagnostic found no VirtIO partition via FDT. A direct whole-device probe reached the DBFS opener and returned `Corrupt`. The full interpreter also has unresolved hosted dependencies. | Diagnose discovery and checkpoint replay separately, then run `sh scripts/check/check-simpleos-riscv64-nvfs-qemu.shs` through persistence and the blank-disk control. |
 | Formal theorem prover runs (Q07) | `blocked-toolchain` | `lean` and `tlc` not installed on `thor` | Install Lean/TLC, then `sh scripts/check/check-simpleos-boundary-formal-proofs.shs` |
 | Physical x86-64 board, NVMe, NIC, Wi-Fi (D03), battery/thermal/suspend (D13), camera/audio/multi-monitor (D14) | `pending-hardware` | No physical target board/chipset attached on `thor` | Run board bring-up matrix with frozen board model, firmware, and PCI/USB IDs |
 | Live QEMU graphical browser, host GPU offload, guest Vulkan, 3-renderer FPS/p95 & 24h soak (D02, D16, Q05) | `blocked-hardware` / `blocked-target` | Requires display/GPU bench & `x86_64-unknown-simpleos` ring-3 `.spl` ELF target | Track under existing issues #18 / #19 and `scripts/check/check-simpleos-arm64-wm-vulkan-pixel-evidence.shs` |
