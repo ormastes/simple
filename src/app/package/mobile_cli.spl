@@ -57,6 +57,11 @@ struct MobileCliResult:
     summary: text
 
 pub fn parse_mobile_package_args(args: [text]) -> Result<MobileBuildRequest, text>:
+    match _parse_mobile_package_args(args, false):
+        Ok(parsed): Ok(parsed.0)
+        Err(reason): Err(reason)
+
+fn _parse_mobile_package_args(args: [text], spm_plan: bool) -> Result<(MobileBuildRequest, text), text>:
     """Parse CLI arguments for unified mobile packaging into a MobileBuildRequest."""
     var target_set = false
     var target = MobilePlatformTarget.Android
@@ -66,6 +71,7 @@ pub fn parse_mobile_package_args(args: [text]) -> Result<MobileBuildRequest, tex
     var gpu_explicit = false
     var release = false
     var dry_run = false
+    var format = ""
     var manifest_path = "mobile.sdn"
     var out_dir = "build/mobile"
     var allow_unsigned_dev = false
@@ -103,7 +109,16 @@ pub fn parse_mobile_package_args(args: [text]) -> Result<MobileBuildRequest, tex
                 target_set = true
             else:
                 return Err("Unsupported --target '{flag_val}'; expected 'android' or 'ios'")
-        elif flag_name == "--gui":
+        elif flag_name == "--renderer" and spm_plan:
+            if gui_explicit:
+                return Err("Specify --renderer once")
+            if flag_val != "tauri":
+                return Err("Renderer '{flag_val}' has no SPM mobile packaging adapter; expected 'tauri'")
+            gui = MobileGuiChoice.Tauri
+            gui_explicit = true
+        elif flag_name == "--format" and spm_plan:
+            format = flag_val
+        elif flag_name == "--gui" and not spm_plan:
             val gui_res = parse_gui_choice(flag_val)
             if gui_res.is_err():
                 match gui_res:
@@ -133,6 +148,20 @@ pub fn parse_mobile_package_args(args: [text]) -> Result<MobileBuildRequest, tex
     if not target_set:
         return Err("Missing required --target <android|ios> flag")
 
+    if spm_plan:
+        if not gui_explicit:
+            return Err("Missing required --renderer=tauri")
+        if not dry_run:
+            return Err("SPM app packaging currently requires --dry-run; native artifact production is unavailable")
+        if format != "":
+            if target == MobilePlatformTarget.Android and not ["aab", "apk"].contains(format):
+                return Err("Android packaging format must be 'aab' or 'apk'")
+            if target == MobilePlatformTarget.Ios:
+                if release and not ["xcarchive", "ipa"].contains(format):
+                    return Err("iOS release packaging format must be 'xcarchive' or 'ipa'")
+                if not release and format != "app":
+                    return Err("iOS development packaging format must be 'app'")
+
     var req = default_mobile_build_request(target)
     req.gui = gui
     req.gpu = gpu
@@ -143,29 +172,35 @@ pub fn parse_mobile_package_args(args: [text]) -> Result<MobileBuildRequest, tex
     req.manifest_path = manifest_path
     req.out_dir = out_dir
     req.allow_unsigned_dev = allow_unsigned_dev
-    Ok(req)
+    Ok((req, format))
 
-pub fn run_mobile_package_cli(args: [text]) -> MobileCliResult:
+pub fn run_mobile_package_cli(args: [text], spm_plan: bool = false) -> MobileCliResult:
     """Execute or dry-run mobile packaging from CLI arguments."""
-    val req_res = parse_mobile_package_args(args)
-    if req_res.is_err():
-        val err_msg = match req_res:
-            Ok(_): "argument parse failed"
-            Err(e): e
-        return _err_result(false, [err_msg])
-    val req = match req_res:
+    val parsed = match _parse_mobile_package_args(args, spm_plan):
         Ok(v): v
         Err(e): return _err_result(false, [e])
+    val req = parsed.0
+    val format = parsed.1
 
-    val manifest_res = _load_manifest_for_request(req)
+    val manifest_res = _load_manifest_for_request(req, spm_plan)
     if manifest_res.is_err():
         val err_msg = match manifest_res:
             Ok(_): "manifest load failed"
             Err(e): e
         return _err_result(req.dry_run, [err_msg])
-    val manifest = match manifest_res:
+    var manifest = match manifest_res:
         Ok(v): v
         Err(e): return _err_result(req.dry_run, [e])
+
+    if format != "":
+        if req.target == MobilePlatformTarget.Android:
+            var android = manifest.android
+            android.package_format = format
+            manifest.android = android
+        elif req.release:
+            var ios = manifest.ios
+            ios.package_format = format
+            manifest.ios = ios
 
     val plan_res = build_mobile_package_plan(req, manifest)
     if plan_res.is_err():
@@ -176,6 +211,9 @@ pub fn run_mobile_package_cli(args: [text]) -> MobileCliResult:
     val plan = match plan_res:
         Ok(v): v
         Err(e): return _err_result(req.dry_run, [e])
+
+    if spm_plan and not plan.closure.entry_exists_on_disk:
+        return _err_result(req.dry_run, ["Application entry not found: {manifest.application.entry}"])
 
     val validation = validate_mobile_package_plan(plan)
     val plat_lbl = mobile_platform_target_label(plan.platform)
@@ -282,10 +320,10 @@ pub fn run_mobile_package_cli(args: [text]) -> MobileCliResult:
         summary: summary
     )
 
-fn _load_manifest_for_request(req: MobileBuildRequest) -> Result<MobilePackageManifest, text>:
+fn _load_manifest_for_request(req: MobileBuildRequest, spm_plan: bool) -> Result<MobilePackageManifest, text>:
     if file_exists(req.manifest_path):
         return parse_mobile_manifest_file(req.manifest_path)
-    if req.manifest_path == "mobile.sdn":
+    if not spm_plan and req.manifest_path == "mobile.sdn":
         return Ok(default_mobile_manifest())
     Err("Mobile manifest not found: {req.manifest_path}")
 
@@ -316,7 +354,7 @@ fn _format_summary(plan: MobilePackagePlan, files: [text], cmds: [text]) -> text
 
 fn _consume_kv_flag(args: [text], idx: i64) -> (bool, text, text, i64):
     val arg = args[idx]
-    val known = ["--target", "--gui", "--gpu", "--manifest", "--out-dir"]
+    val known = ["--target", "--gui", "--renderer", "--format", "--gpu", "--manifest", "--out-dir"]
     for prefix in known:
         if arg == prefix:
             if idx + 1 >= args.len():
