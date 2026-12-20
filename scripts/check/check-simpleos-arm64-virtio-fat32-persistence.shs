@@ -12,6 +12,13 @@ truncate -s 64M "$work/writable.img"
 mkfs.vfat -F 32 "$work/writable.img" >/dev/null
 mcopy -i "$work/writable.img" "$work/before" ::PERSIST.TXT
 cp --sparse=always "$work/writable.img" "$work/readonly.img"
+cp --sparse=always "$work/writable.img" "$work/flush-error.img"
+cat >"$work/flush-error.conf" <<'CFG'
+[inject-error]
+event = "flush_to_disk"
+errno = "5"
+immediately = "on"
+CFG
 sector=$(python3 - "$work" <<'PY'
 from pathlib import Path
 import sys
@@ -41,7 +48,7 @@ boot() {
     timeout "${BOOT_TIMEOUT:-5}" "${QEMU_SYSTEM_AARCH64:-qemu-system-aarch64}" \
         -machine virt -cpu cortex-a57 -m 512M -nographic -monitor none \
         -nodefaults -serial stdio -global virtio-mmio.force-legacy=false \
-        -drive "if=none,file=$image,id=disk,format=raw,cache=directsync$options" \
+        -drive "if=none,file=$image,id=disk,format=raw,cache=writeback$options" \
         -device virtio-blk-device,drive=disk \
         -device "loader,file=$work/probe.elf,cpu-num=0" >"$log" 2>&1 || rc=$?
     # The guest parks after emitting its verdict.
@@ -52,11 +59,13 @@ boot() {
     fi
 }
 
-boot "$work/writable.img" '' "$work/boot1.log" FAT32_PERSIST_WRITE_OK
+boot "$work/writable.img" '' "$work/boot1.log" FAT32_PERSIST_FLUSH_OK
 boot "$work/writable.img" '' "$work/boot2.log" FAT32_PERSIST_REBOOT_OK
 boot "$work/readonly.img" ',readonly=on' "$work/readonly.log" FAT32_READONLY_OK
+boot "blkdebug:$work/flush-error.conf:$work/flush-error.img" '' \
+    "$work/flush-error.log" FAT32_FLUSH_IO_ERROR
 mcopy -i "$work/writable.img" ::PERSIST.TXT "$work/written"
 mcopy -i "$work/readonly.img" ::PERSIST.TXT "$work/untouched"
 cmp "$work/written" "$work/after"
 cmp "$work/untouched" "$work/before"
-printf 'PASS — ARM64 VirtIO FAT32 sector update persisted across QEMU boots\n'
+printf 'PASS — ARM64 VirtIO FAT32 flushed sector update persisted across QEMU boots\n'
