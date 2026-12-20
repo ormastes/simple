@@ -1,0 +1,295 @@
+# Unit tests for kernel credentials, POSIX DAC enforcement, TaskSecurity
+# credential inheritance, VFS open DAC gating, and per-process signal/PGID table.
+
+use os.kernel.types.credential_types.{
+    TaskCredentials, root_credentials, user_credentials,
+    cred_is_root, cred_drop_privileges, dac_check_access
+}
+use os.kernel.types.task_types.{TaskId}
+use os.kernel.types.fs_types.{FileFlags, FsNode, FsNodeKind, DirEntry}
+use os.kernel.scheduler.scheduler_security_types.{
+    TaskSecurity, default_task_security, task_security_fork,
+    task_security_with_credentials, task_security_credentials
+}
+use os.services.vfs.vfs.{VfsManager, Filesystem, SeekWhence}
+use os.posix.signal_table_v1.{
+    SIGTABLE_DFL, SIGTABLE_IGN, SIGTABLE_BLOCK, SIGTABLE_UNBLOCK,
+    SIGTABLE_SETMASK, SIGTABLE_SIGKILL, SIGTABLE_SIGSTOP,
+    sigtable_reset_for_test, sigtable_register_process, sigtable_remove_process,
+    sigtable_sigaction, sigtable_sigprocmask, sigtable_send,
+    sigtable_deliver_next, sigtable_setpgid, sigtable_getpgid,
+    sigtable_setsid, sigtable_kill_pgid
+}
+
+class DacMockFs:
+    name: text
+    owner: u32
+    group: u32
+    mode: u16
+
+impl DacMockFs:
+    static fn new(owner: u32, group: u32, mode: u16) -> DacMockFs:
+        DacMockFs(name: "dacmock", owner: owner, group: group, mode: mode)
+
+impl Filesystem for DacMockFs:
+    fn fs_name() -> text: self.name
+
+    me mount(device: text, options: text) -> Result<bool, text>:
+        Ok(true)
+
+    me unmount() -> Result<bool, text>:
+        Ok(true)
+
+    me open(path: text, flags: FileFlags) -> Result<u64, text>:
+        Ok(1u64)
+
+    me read(handle: u64, size: u64) -> Result<[u8], text>:
+        var bytes: [u8] = []
+        Ok(bytes)
+
+    me write(handle: u64, data: [u8]) -> Result<u64, text>:
+        Ok(0u64)
+
+    me close(handle: u64) -> Result<bool, text>:
+        Ok(true)
+
+    me seek(handle: u64, offset: i64, whence: SeekWhence) -> Result<u64, text>:
+        Ok(0u64)
+
+    fn stat(path: text) -> Result<FsNode, text>:
+        if path == "/secret":
+            return Ok(FsNode(
+                id: 1u64,
+                kind: FsNodeKind.File,
+                size: 32u64,
+                permissions: self.mode,
+                owner: self.owner,
+                group: self.group,
+                created_ns: 0u64,
+                modified_ns: 0u64
+            ))
+        Err("not found: {path}")
+
+    fn stat_no_follow(path: text) -> Result<FsNode, text>:
+        self.stat(path)
+
+    fn chmod(path: text, mode: u16) -> Result<bool, text>:
+        Ok(true)
+
+    me mkdir(path: text) -> Result<bool, text>:
+        Ok(true)
+
+    me rmdir(path: text) -> Result<bool, text>:
+        Ok(true)
+
+    fn readdir(path: text) -> Result<[DirEntry], text>:
+        var entries: [DirEntry] = []
+        Ok(entries)
+
+    me unlink(path: text) -> Result<bool, text>:
+        Ok(true)
+
+    me rename(old_path: text, new_path: text) -> Result<bool, text>:
+        Ok(true)
+
+    me symlink(target: text, link_path: text) -> Result<bool, text>:
+        Ok(true)
+
+    fn readlink(path: text) -> Result<text, text>:
+        Err("unsupported")
+
+fn _ro_flags() -> FileFlags:
+    FileFlags(read: true, write: false, append: false, create: false, truncate: false, directory: false)
+
+fn _wo_flags() -> FileFlags:
+    FileFlags(read: false, write: true, append: false, create: false, truncate: false, directory: false)
+
+describe "TaskCredentials and POSIX DAC matrix":
+    it "distinguishes root and user credentials":
+        val root = root_credentials()
+        val alice = user_credentials(1000u32, 1000u32)
+        expect(cred_is_root(root)).to_equal(true)
+        expect(cred_is_root(alice)).to_equal(false)
+        expect(root.umask).to_equal(0o022u16)
+        expect(alice.euid).to_equal(1000u32)
+        expect(alice.egid).to_equal(1000u32)
+
+    it "allows root to drop privileges permanently and refuses non-root escalation":
+        val root = root_credentials()
+        val dropped = cred_drop_privileges(root, 1000u32, 2000u32)
+        expect(dropped.is_ok()).to_equal(true)
+        val alice = dropped.unwrap()
+        expect(cred_is_root(alice)).to_equal(false)
+        expect(alice.uid).to_equal(1000u32)
+        expect(alice.gid).to_equal(2000u32)
+        expect(alice.euid).to_equal(1000u32)
+        expect(alice.egid).to_equal(2000u32)
+        expect(alice.suid).to_equal(1000u32)
+        expect(alice.sgid).to_equal(2000u32)
+
+        val escalate = cred_drop_privileges(alice, 0u32, 0u32)
+        expect(escalate.is_err()).to_equal(true)
+        expect(escalate.unwrap_err()).to_equal(-1)
+
+        val wrong_uid = cred_drop_privileges(alice, 1001u32, 2000u32)
+        expect(wrong_uid.is_err()).to_equal(true)
+        expect(wrong_uid.unwrap_err()).to_equal(-1)
+
+        val same_uid = cred_drop_privileges(alice, 1000u32, 2000u32)
+        expect(same_uid.is_ok()).to_equal(true)
+
+    it "enforces owner, group, and other classes without fall-through":
+        val owner = user_credentials(100u32, 200u32)
+        val member = user_credentials(101u32, 200u32)
+        val other = user_credentials(102u32, 201u32)
+
+        # Mode 0o064: owner denied everything, group rw-, other r--
+        expect(dac_check_access(owner, 100u32, 200u32, 0o064u16, true, false, false)).to_equal(false)
+        expect(dac_check_access(member, 100u32, 200u32, 0o064u16, true, true, false)).to_equal(true)
+        expect(dac_check_access(member, 100u32, 200u32, 0o064u16, false, false, true)).to_equal(false)
+        expect(dac_check_access(other, 100u32, 200u32, 0o064u16, true, false, false)).to_equal(true)
+        expect(dac_check_access(other, 100u32, 200u32, 0o064u16, false, true, false)).to_equal(false)
+
+        # Mode 0o750: owner rwx, group r-x, other ---
+        expect(dac_check_access(owner, 100u32, 200u32, 0o750u16, true, true, true)).to_equal(true)
+        expect(dac_check_access(member, 100u32, 200u32, 0o750u16, true, false, true)).to_equal(true)
+        expect(dac_check_access(member, 100u32, 200u32, 0o750u16, false, true, false)).to_equal(false)
+        expect(dac_check_access(other, 100u32, 200u32, 0o750u16, true, false, false)).to_equal(false)
+
+    it "lets root bypass read/write bits while requiring an exec bit for execute":
+        val root = root_credentials()
+        expect(dac_check_access(root, 500u32, 500u32, 0o000u16, true, true, false)).to_equal(true)
+        expect(dac_check_access(root, 500u32, 500u32, 0o000u16, false, false, true)).to_equal(false)
+        expect(dac_check_access(root, 500u32, 500u32, 0o600u16, true, true, true)).to_equal(false)
+        expect(dac_check_access(root, 500u32, 500u32, 0o100u16, false, false, true)).to_equal(true)
+        expect(dac_check_access(root, 500u32, 500u32, 0o001u16, true, true, true)).to_equal(true)
+
+describe "TaskSecurity credential propagation":
+    it "defaults to uid/gid/euid/egid 0 and inherits across fork":
+        val base = default_task_security(TaskId(id: 10u64))
+        expect(base.uid).to_equal(0u32)
+        expect(base.gid).to_equal(0u32)
+        expect(base.euid).to_equal(0u32)
+        expect(base.egid).to_equal(0u32)
+
+        val cred = TaskCredentials(
+            uid: 1001u32, gid: 1002u32,
+            euid: 1003u32, egid: 1004u32,
+            suid: 1003u32, sgid: 1004u32,
+            umask: 0o022u16
+        )
+        val parent = task_security_with_credentials(base, cred)
+        val child = task_security_fork(parent, TaskId(id: 11u64))
+        expect(child.uid).to_equal(1001u32)
+        expect(child.gid).to_equal(1002u32)
+        expect(child.euid).to_equal(1003u32)
+        expect(child.egid).to_equal(1004u32)
+
+        val projected = task_security_credentials(child)
+        expect(projected.uid).to_equal(1001u32)
+        expect(projected.gid).to_equal(1002u32)
+        expect(projected.euid).to_equal(1003u32)
+        expect(projected.egid).to_equal(1004u32)
+
+describe "VfsManager open DAC enforcement":
+    it "denies unauthorized open of a 0600 file with EACCES and allows owner and root":
+        var vfs = VfsManager.new()
+        val fs = DacMockFs.new(1000u32, 1000u32, 0o600u16)
+        expect(vfs.mount("/", "dacmock", "", false, fs).is_ok()).to_equal(true)
+
+        # Unauthorized user denied read and write
+        vfs.set_caller_credentials(user_credentials(2000u32, 2000u32))
+        val denied_r = vfs.open("/secret", _ro_flags())
+        expect(denied_r.is_err()).to_equal(true)
+        expect(denied_r.unwrap_err()).to_contain("EACCES")
+        val denied_w = vfs.open("/secret", _wo_flags())
+        expect(denied_w.is_err()).to_equal(true)
+        expect(denied_w.unwrap_err()).to_contain("EACCES")
+
+        # Owner allowed read and write
+        vfs.set_caller_credentials(user_credentials(1000u32, 1000u32))
+        expect(vfs.open("/secret", _ro_flags()).is_ok()).to_equal(true)
+        expect(vfs.open("/secret", _wo_flags()).is_ok()).to_equal(true)
+
+        # Root allowed read and write
+        vfs.set_caller_credentials(root_credentials())
+        expect(vfs.open("/secret", _ro_flags()).is_ok()).to_equal(true)
+
+        # Clearing credentials restores legacy unrestricted open
+        vfs.clear_caller_credentials()
+        expect(vfs.open("/secret", _ro_flags()).is_ok()).to_equal(true)
+
+    it "allows opening a non-existent path when create flag is set":
+        var vfs = VfsManager.new()
+        val fs = DacMockFs.new(0u32, 0u32, 0o600u16)
+        expect(vfs.mount("/", "dacmock", "", false, fs).is_ok()).to_equal(true)
+        vfs.set_caller_credentials(user_credentials(2000u32, 2000u32))
+        val create_flags = FileFlags(
+            read: false, write: true, append: false,
+            create: true, truncate: false, directory: false
+        )
+        expect(vfs.open("/newfile", create_flags).is_ok()).to_equal(true)
+
+describe "signal_table_v1 per-process isolation and PGID/SID":
+    it "isolates handlers, masks, and pending queues across PIDs":
+        sigtable_reset_for_test()
+        expect(sigtable_register_process(10u64, 0u64)).to_equal(true)
+        expect(sigtable_register_process(20u64, 0u64)).to_equal(true)
+
+        expect(sigtable_sigaction(10u64, 15, SIGTABLE_IGN).unwrap()).to_equal(SIGTABLE_DFL)
+        expect(sigtable_sigaction(20u64, 15, 0x4000u64).unwrap()).to_equal(SIGTABLE_DFL)
+
+        expect(sigtable_send(10u64, 15).unwrap()).to_equal(false)
+        expect(sigtable_send(20u64, 15).unwrap()).to_equal(true)
+        expect(sigtable_deliver_next(10u64)).to_equal(0)
+        expect(sigtable_deliver_next(20u64)).to_equal(15)
+        expect(sigtable_deliver_next(20u64)).to_equal(0)
+
+    it "enforces SIGKILL and SIGSTOP uncatchable and unblockable invariants":
+        sigtable_reset_for_test()
+        expect(sigtable_register_process(30u64, 0u64)).to_equal(true)
+
+        expect(sigtable_sigaction(30u64, SIGTABLE_SIGKILL, SIGTABLE_IGN).is_err()).to_equal(true)
+        expect(sigtable_sigaction(30u64, SIGTABLE_SIGSTOP, 0x1234u64).is_err()).to_equal(true)
+
+        val all_bits: u64 = 0xFFFFFFFFu64
+        expect(sigtable_sigprocmask(30u64, SIGTABLE_SETMASK, all_bits).is_ok()).to_equal(true)
+        expect(sigtable_send(30u64, 15).unwrap()).to_equal(true)
+        expect(sigtable_deliver_next(30u64)).to_equal(0)
+
+        expect(sigtable_send(30u64, SIGTABLE_SIGSTOP).unwrap()).to_equal(true)
+        expect(sigtable_send(30u64, SIGTABLE_SIGKILL).unwrap()).to_equal(true)
+        expect(sigtable_deliver_next(30u64)).to_equal(SIGTABLE_SIGKILL)
+        expect(sigtable_deliver_next(30u64)).to_equal(SIGTABLE_SIGSTOP)
+        expect(sigtable_deliver_next(30u64)).to_equal(0)
+
+    it "supports setpgid, getpgid, setsid, and kill_pgid":
+        sigtable_reset_for_test()
+        expect(sigtable_register_process(100u64, 0u64)).to_equal(true)
+        expect(sigtable_register_process(101u64, 100u64)).to_equal(true)
+        expect(sigtable_register_process(102u64, 100u64)).to_equal(true)
+
+        expect(sigtable_getpgid(101u64).unwrap()).to_equal(100u64)
+        # Session leader cannot move groups or call setsid
+        expect(sigtable_setsid(100u64).is_err()).to_equal(true)
+        expect(sigtable_setpgid(101u64, 0u64).unwrap()).to_equal(101u64)
+        expect(sigtable_setpgid(100u64, 101u64).is_err()).to_equal(true)
+        # Non-leader 102 joins group 101
+        expect(sigtable_setpgid(102u64, 101u64).unwrap()).to_equal(101u64)
+        expect(sigtable_getpgid(102u64).unwrap()).to_equal(101u64)
+
+        # Group kill targets 101 and 102 only, not 100
+        expect(sigtable_kill_pgid(101u64, 10).unwrap()).to_equal(2u64)
+        expect(sigtable_deliver_next(100u64)).to_equal(0)
+        expect(sigtable_deliver_next(101u64)).to_equal(10)
+        expect(sigtable_deliver_next(102u64)).to_equal(10)
+
+        # Non-leader 102 can start a new session
+        expect(sigtable_setsid(102u64).unwrap()).to_equal(102u64)
+        expect(sigtable_getpgid(102u64).unwrap()).to_equal(102u64)
+        # Now 102 is a group leader and cannot call setsid again
+        expect(sigtable_setsid(102u64).is_err()).to_equal(true)
+
+        # Removal cleans up entry
+        expect(sigtable_remove_process(102u64)).to_equal(true)
+        expect(sigtable_getpgid(102u64).is_err()).to_equal(true)
