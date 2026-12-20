@@ -35,9 +35,20 @@ Complete SimpleOS P0–P1 hardware foundation, professional consumer desktop, an
 - [x] Wave 2: F04 + C11 + PR #18702 (merged `da33e331fff`)
 - [x] Wave 3: F05 + F06 + F07 + F08/C12/S14 + PR #18707 (merged `f2a0503f0a9`)
 - [x] Wave 4A: §5.2 + §6.2 + D03 + D11–D14 consumer desktop services + PR #18714 (merged `df3c9032578`)
-- [x] Wave 4B: §6.3 live GUI/TUI apps + D01/D02 integration (Settings, InstallerGUI, NetworkMonitor, SystemMonitor, LogViewer, FileManager, DiskManager/PackageManager bridges, NotificationCenter per-user lock redaction, BrowserSessionController Hangul/clipboard/honest timing)
-- [ ] Wave 5: S01 + S11–S14 + C13
+- [x] Wave 4B: §6.3 live GUI/TUI apps + D01/D02 integration + PR #18715 (merged `8c681fe718d`)
+- [x] Wave 5: S01 + S11–S14 + C13 (DB WAL checksum, separate-identity headless Web+DB server profile with zero GUI/WM imports, opt-in DHCP/DNS/NTP/VLAN/route-revert roles, SSO/ACL shares/proxy cache, durable container reconciler v2 with 0 orphan mounts, declarative idempotent fleet admin)
 - [ ] Wave 6: Q01–Q08 qualification + QEMU regressions + honest blocked rows + report
+
+## Wave 5 Verification Receipts (seed-interpreter diagnostic on thor aarch64-unknown-linux-gnu)
+- `headless_server_s01_spec.spl`: 2/2 PASS
+- `net_roles_shared_services_spec.spl`: 2/2 PASS
+- `durable_container_reconciler_spec.spl`: 2/2 PASS
+- `fleet_admin_c13_spec.spl`: 1/1 PASS
+- `simpleos_p0_p1_server_fleet_spec.spl`: 2/2 PASS
+- Regressions: `simple_db_service_spec.spl` (4/4), `runtime_provider_v1_spec.spl` (3/3), `container_manager_spec.spl` (8/8)
+- Headless GUI-import audit: `0` matches across `server/`, `simple_db_service.spl`, `server_roles.spl`, `durable_container_reconciler.spl`
+- `spipe-docgen`: `Complete documentation: 1/1 (100%), Stubs: 0/1 (0%)` (`doc/06_spec/03_system/os/simpleos/feature/simpleos_p0_p1_server_fleet_spec.md`)
+- Note: executed on `bin/local/simple` (Rust bootstrap seed; MC/DC absent). Multi-host remote server testing (`Q06`) across two physical machines remains environment-gated.
 
 ## Wave 4B Verification Receipts (seed-interpreter diagnostic on thor aarch64-unknown-linux-gnu)
 - `settings_installer_netmon_live_spec.spl`: 3/3 PASS
