@@ -4,6 +4,10 @@
 
 Each step is **self-sufficient** — if prior steps were not done (by Claude, Gemini, or anyone), do them yourself before proceeding.
 
+## Standalone product edits
+
+Before editing product source, docs, tests, or tracking, check the [release repository ownership map](doc/03_plan/infra/ecosystem_presentation/repository_ownership.md) and [freeze manifest](config/check/frozen_migrated_sources.sdn). For a mapped product, make changes in a separate checkout of the destination repository and submit its PR there. File product bugs, todos, and feature requests in that repository's local SDN databases. The frozen copies in Simple serve release compatibility. A release maintenance backport needs the matching `Allow-Frozen-Legacy-Update: <id>` trailer and an upstream fix or forward-port reference. Shared SDK contracts and SDK qualification remain in Simple.
+
 ## Cooperative Phase Dev
 
 In multi-LLM cooperative mode, Codex owns **Step 2 (research)** and **Step 4 (architecture+design)**:

@@ -22,17 +22,18 @@ describe "spm adopt preview":
     it "lists all missing infra and writes nothing without --apply":
         val d = fresh("preview")
         val plan = adopt_plan(d)
-        expect(count_kind(plan, "create")).to_equal(4)
+        expect(count_kind(plan, "create")).to_equal(10)
         expect(adopt_run(["--dir", d])).to_equal(0)
         expect(file_exists("{d}/package.sdn")).to_equal(false)
         expect(file_exists("{d}/AGENTS.md")).to_equal(false)
+        expect(dir_exists("{d}/doc/08_tracking")).to_equal(false)
 
     it "reports an existing file at a directory path as a collision":
         val d = fresh("collide")
         val _w = file_write("{d}/test", "not a dir")
         val plan = adopt_plan(d)
         expect(count_kind(plan, "collision")).to_equal(1)
-        expect(count_kind(plan, "create")).to_equal(3)
+        expect(count_kind(plan, "create")).to_equal(9)
 
 describe "spm adopt --apply":
     it "creates missing files and never overwrites existing ones":
@@ -43,6 +44,28 @@ describe "spm adopt --apply":
         expect(file_exists("{d}/package.sdn")).to_equal(true)
         expect(file_exists("{d}/AGENTS.md")).to_equal(true)
         expect(dir_exists("{d}/test")).to_equal(true)
+        expect(file_read("{d}/doc/08_tracking/bug/bug_db.sdn")).to_start_with("bugs_active |id,")
+        expect(file_read("{d}/doc/08_tracking/todo/todo_db.sdn")).to_start_with("todos |id,")
+        expect(file_read("{d}/doc/08_tracking/feature/feature_db.sdn")).to_start_with("features |id,")
+
+    it "preserves existing tracker records and keeps a sharded bug store":
+        val d = fresh("existing_trackers")
+        val base = "{d}/doc/08_tracking"
+        expect(dir_create_all("{base}/bug/db")).to_equal(true)
+        val shard = "{base}/bug/db/example.sdn"
+        val shard_data = "bugs |id, severity, status, title, file, line, reproducible_by, created_at, updated_at, valid|\n    example, P3, open, Example bug, src/main.spl, 1, , , , true\n"
+        expect(file_write(shard, shard_data)).to_equal(true)
+        expect(dir_create_all("{base}/todo")).to_equal(true)
+        expect(file_write("{base}/todo/todo_db.sdn", "# existing data\n")).to_equal(true)
+        expect(adopt_run(["--dir", d, "--apply"])).to_equal(0)
+        expect(file_read(shard)).to_equal(shard_data)
+        val bug_store = file_read("{base}/bug/bug_db.sdn")
+        expect(bug_store).to_start_with("bugs_active |id,")
+        expect(bug_store.contains("bug_descriptions |bug_id, line_num, content|")).to_equal(true)
+        expect(bug_store.contains("bug_fix_strategies |bug_id, line_num, content|")).to_equal(true)
+        expect(bug_store.contains("bug_investigation_logs |bug_id, line_num, content|")).to_equal(true)
+        expect(file_read("{base}/todo/todo_db.sdn")).to_equal("# existing data\n")
+        expect(file_read("{base}/feature/feature_db.sdn")).to_start_with("features |id,")
 
     it "is idempotent: a second apply has an empty change list":
         val d = fresh("idem")
