@@ -8,11 +8,12 @@ This guide covers core syntax elements: constructors, methods, lambdas, collecti
 
 ```text
 val name = "Alice"                    # Immutable (preferred)
-name := "Alice"                       # Walrus operator (:= is val synonym)
 var count = 0                         # Mutable
 
 val x: i32 = 42                       # Explicit type annotation
 ```
+
+Use `val name = expression` for immutable bindings. The [quick reference](../quick_reference/syntax_quick_reference.md#short-grammar) tracks the unresolved `:=` shorthand.
 
 ---
 
@@ -22,13 +23,16 @@ Simple provides direct construction for plain data types. Use field or positiona
 
 ### Direct Construction (Primary Pattern)
 
-```simple
-struct Point:
-    x: i64
-    y: i64
-
-val p1 = Point(3, 4)                 # Positional arguments
-val p2 = Point(x: 10, y: 20)         # Named parameters
+```sdoctest
+>>> struct Point:
+...     x: i64
+...     y: i64
+>>> val p1 = Point(3, 4)
+>>> val p2 = Point(x: 10, y: 20)
+>>> print p1.x
+3
+>>> print p2.y
+20
 ```
 
 This works immediately without any `impl` block. Use named parameters for clarity when you have 3+ fields.

@@ -6,6 +6,8 @@ A concise reference for the canonical public Simple syntax. Legacy or parser-com
 
 **See also:** [Grammar keyword reference](../../06_spec/app/compiler/modules/grammar/keyword_reference.md) — keyword/status tables generated from the grammar registry.
 
+Run this page's executable examples with `simple test --sdoctest doc/07_guide/quick_reference/syntax_quick_reference.md --mode=interpreter --no-db`. `sdoctest` blocks compare the displayed results. `text` blocks illustrate syntax, including excerpts that need surrounding code or a particular compiler route.
+
 ---
 
 ## Table of Contents
@@ -39,7 +41,7 @@ A concise reference for the canonical public Simple syntax. Legacy or parser-com
 Simple supports compact expression forms that are intended to replace boilerplate,
 not clarity. Prefer them for small, local, single-expression transformations:
 
-```simple:skip
+```text
 fn double(x: i64) -> i64: x * 2
 items.map(_ * 2)
 items.zip(other).map(_1 + _2)
@@ -61,18 +63,14 @@ Runtime notes:
 
 ## Variables
 
-```simple
-# Immutable (preferred)
-val name = "Alice"
-val count = 42
-
-# Mutable
-var total = 0
-var items = []
-
-# Type annotations (optional on locals; see "Type Annotations, Inference and `any`" below)
-val name: text = "Alice"
-var count: i64 = 0
+```sdoctest
+>>> val name = "Alice"
+>>> var total: i64 = 0
+>>> total = total + 42
+>>> print name
+Alice
+>>> print total
+42
 ```
 
 ### Type Annotations, Inference and `any`
@@ -80,7 +78,7 @@ var count: i64 = 0
 Owner decision 2026-11-27, **staged: warning first, then error**. Design:
 `doc/05_design/language/type_system/no_any_inference_generics.md`.
 
-```simple
+```text
 val name: text = "Alice"            # locals: annotation optional, type inferred
 var count = 0                        # i64
 
@@ -128,27 +126,26 @@ examples are compiled mode. None of this is enforced in default builds yet
 
 **Pointer sigils (source: `doc/05_design/language/misc/memory.md`).** `&T` is the owning UNIQUE pointer (single owner, move-only; the no-GC default for a bare `T`), `*T` is the ref-counted SHARED pointer, `-T` is weak; construct with `new*` (shared) and `new&` (unique, as the user states; memory.md writes `new(&)`). Proposal, not in memory.md: unique to shared is explicit (consuming move); shared to unique is forbidden. memory.md defines no borrow sigil and does not define `&mut` (proposal: use `mut T` parameters for short exclusive borrows). Like `iso`/`mut` below, none of this is enforced through `bin/simple` today.
 
-```simple
+```text
 val x: iso i64 = 5   # isolated / move-only capability
 val y: mut i64 = 5   # mutable-borrow capability
 ```
 
 `iso T` and `mut T` parse in type and parameter position, and the
-self-hosted compiler's MIR/NLL passes can already move an `iso` binding and
-flag a use-after-move. **This is not available through `bin/simple` today.**
-`bin/simple` is the Rust bootstrap seed, which has no borrow-check code, and
-stage-3 self-host (the step that would make the self-hosted compiler the
-shipped one) is currently blocked. In practice, the following compiles and
-runs today with no diagnostic, printing `5` twice:
+self-hosted compiler's MIR/NLL passes can move an `iso` binding and flag a
+use-after-move. The [strict no-GC ownership guide](../compiler/strict_nogc_ownership_gate.md)
+describes the admitted AOT checker and the interpreter preflight that still
+needs exact-candidate qualification. A permissive bootstrap route can accept
+the moved-value use in this example:
 
-```simple
+```text
 fn main():
     val x: iso i64 = 5
     val y: iso i64 = x
-    print x   # no error today — treat iso/mut as not yet enforced
+    print x   # use after move in a strict ownership context
 ```
 
-Do not rely on `iso`/`mut` to catch a bug for you yet.
+Use a qualified strict build when relying on the ownership diagnostic.
 
 **Foreign resources:** a raw handle from an `extern fn`/SFFI acquire call
 (bare `i64` etc.) should be wrapped in an owning type (a hand-written class
@@ -251,7 +248,7 @@ fn new_func = old_func  # Non-deprecated alias
 
 ## Lazy Imports (`use lazy`)
 
-```simple
+```text
 use lazy app.tools.heavy.{heavy_fn, HeavyType}
 use lazy app.tools.heavy            # namespace: heavy.f()
 use lazy app.tools.heavy.*          # glob
@@ -960,12 +957,15 @@ if val tags = user?.profile?.tags.?:
 
 ### Basic Functions
 
-```text
-fn add(a: i64, b: i64) -> i64:
-    a + b                           # Implicit return
-
-fn greet(name: text):
-    print "Hello, {name}!"
+```sdoctest
+>>> fn add(a: i64, b: i64) -> i64:
+...     a + b
+>>> print add(2, 3)
+5
+>>> fn greet(name: text):
+...     print "Hello, {name}!"
+>>> greet("Alice")
+Hello, Alice!
 ```
 
 Only a function body's FINAL expression is its implicit return. A `match` or `if/else`
@@ -1471,13 +1471,16 @@ Pipeline operators enable functional programming patterns and neural network com
 
 ### Pipe Forward (`|>`)
 
-Pass value to function:
+`x |> f` passes `x` as the argument to `f`.
+
+```sdoctest
+>>> fn double(n: i64) -> i64: n * 2
+>>> fn square(n: i64) -> i64: n * n
+>>> print 5 |> double |> square
+100
+```
 
 ```text
-# x |> f is equivalent to f(x)
-val result = 5 |> double |> square |> to_string
-# Same as: to_string(square(double(5)))
-
 # Data processing pipeline
 val output = data
     |> preprocess
@@ -1487,14 +1490,11 @@ val output = data
 
 ### Placeholder Lambdas in Pipes
 
-Parenthesised placeholder expressions (`_1`, `_2`) are transformed into lambdas
-automatically inside a pipe. Fixed in parser as of 2026-05-29.
+Use a parenthesized `_1` placeholder expression when the pipe supplies one argument.
 
-```text
-# These now parse correctly in interpreter mode:
-val result = 5 |> (_1 * 3)             # 15
-val clamped = values |> (_1.max(0))    # clamp negatives
-pairs |> (_1 + _2)                     # binary placeholder
+```sdoctest
+>>> print 5 |> (_1 * 3)
+15
 ```
 
 ### Function Composition (`>>`, `<<`)
@@ -1606,20 +1606,26 @@ domain resolves semantics. See `doc/05_design/compiler/simple_tile_dsl_2026-11-2
 
 ### Exclusive Range (`..`)
 
-```text
-0..10       # 0, 1, 2, ..., 9 (excludes 10)
+`0..10` excludes `10`.
 
-for i in 0..5:
-    print i     # 0, 1, 2, 3, 4
+```sdoctest
+>>> for i in 0..3:
+...     print i
+0
+1
+2
 ```
 
 ### Inclusive Range (`..=`)
 
-```text
-0..=10      # 0, 1, 2, ..., 10 (includes 10)
+`0..=10` includes `10`.
 
-for i in 1..=5:
-    print i     # 1, 2, 3, 4, 5
+```sdoctest
+>>> for i in 1..=3:
+...     print i
+1
+2
+3
 ```
 
 ### Range in Collections

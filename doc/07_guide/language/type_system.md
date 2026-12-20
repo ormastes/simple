@@ -11,10 +11,14 @@ Simple uses Hindley-Milner type inference with bidirectional checking. Most type
 ### Literal Inference
 
 ```simple
-val x = 42          # i64
-val y = 3.14        # f64
-val z = "hello"     # text
-val b = true        # bool
+fn main():
+    val x = 42          # i64
+    val y = 3.14        # f64
+    val z = "hello"     # text
+    val b = true        # bool
+    assert(x + 1 == 43)
+    assert(y > 3.0)
+    assert(z == "hello" and b)
 ```
 
 ### Function Return Inference
@@ -22,16 +26,19 @@ val b = true        # bool
 ```simple:skip
 fn double(x: i64):
     x * 2           # Return type inferred as i64
-
-fn identity<T>(x: T) -> T:
-    x
 ```
 
 ### Generic Instantiation
 
 ```simple
-val n = identity(42)        # T inferred as i64
-val s = identity("hello")   # T inferred as text
+fn identity<T>(x: T) -> T:
+    x
+
+fn main():
+    val n = identity(42)        # T inferred as i64
+    val s = identity("hello")   # T inferred as text
+    assert(n == 42)
+    assert(s == "hello")
 ```
 
 ### Bidirectional Inference
@@ -39,8 +46,11 @@ val s = identity("hello")   # T inferred as text
 Expected types propagate to expressions:
 
 ```simple
-val numbers: [i32] = [1, 2, 3]       # Array element type inferred as i32 here
-val add: fn(i64, i64) -> i64 = \x, y: x + y   # Parameters inferred from type
+fn main():
+    val numbers: [i32] = [1, 2, 3]       # Array element type inferred as i32 here
+    val add: fn(i64, i64) -> i64 = \x, y: x + y   # Parameters inferred from type
+    assert(numbers[1] == 2)
+    assert(add(2, 3) == 5)
 ```
 
 ### When to Add Annotations
@@ -66,12 +76,14 @@ messages and what is implemented so far:
 [no_any_inference_generics.md](../../05_design/language/type_system/no_any_inference_generics.md).
 
 ```simple
-# Explicit when needed for a specific type
-val bytes: [u8] = [0, 1, 2]          # Need u8, not default i64
-
 # Explicit for documentation
 fn distance(x: f64, y: f64) -> f64:
     (x * x + y * y).sqrt()
+
+fn main():
+    # Explicit when needed for a specific type
+    val bytes: [u8] = [0, 1, 2]      # Need u8, not default i64
+    assert(bytes[1] == 1)
 ```
 
 ---
@@ -95,7 +107,7 @@ Functions can be called before they are defined:
 ```simple
 fn main():
     val result = helper()             # helper() defined below -- OK
-    print result
+    assert(result == 42)
 
 fn helper() -> i64:
     42
@@ -111,6 +123,10 @@ fn is_even(n: i64) -> bool:
 fn is_odd(n: i64) -> bool:
     if n == 0: false
     else: is_even(n - 1)
+
+fn main():
+    assert(is_even(4))
+    assert(is_odd(3))
 ```
 
 ### Optional Chaining Types
@@ -170,7 +186,7 @@ below are **compatibility-only** (legacy engine behaviour); a robust public API
 uses `Result` or a domain enum — see
 [robust_semantic_absence.md](robust_semantic_absence.md).
 
-```simple
+```simple:skip
 type IntOrText = i64 | text
 type OptionalInt = i64 | nil
 
@@ -182,12 +198,18 @@ fn divide(a: i64, b: i64) -> i64 | nil:
 
 ### Pattern Matching on Unions
 
-```simple
-fn process_value(value: i64 | text):
+This example requires an engine that executes union type tests. The phase 1 bootstrap interpreter has incomplete support for `is` on unions.
+
+```simple:skip
+fn process_value(value: i64 | text) -> text:
     if value is i64:
-        print "Integer: {value}"
+        return "Integer: {value}"
     else:
-        print "Text: {value}"
+        return "Text: {value}"
+
+fn main():
+    assert(process_value(7) == "Integer: 7")
+    assert(process_value("queue") == "Text: queue")
 ```
 
 ---
@@ -287,14 +309,18 @@ Create a newtype when:
 - **Values have physical meaning or units** (Milliseconds, ByteCount)
 - **Helper methods add domain operations**
 
-```text
-unit Metallic: f32 as metallic
-unit Roughness: f32 as roughness
+```simple
+unit QueueId: i64 as qid
+unit QueueDepth: i64 as qdepth
 
-# Compiler prevents: set_material(roughness, metallic)
-fn set_material(metallic: Metallic, roughness: Roughness):
-    pass_todo
+fn configure_queue(id: QueueId, depth: QueueDepth):
+    assert(id.value == 7)
+    assert(depth.value == 64)
+
+configure_queue(QueueId(value: 7), QueueDepth(value: 64))
 ```
+
+`QueueId` and `QueueDepth` have the same backing type and distinct nominal types. The typed API requires the ID first and the depth second. Use the [unit syntax guide](units.md#2-postfix-literal-syntax) for postfix literals. When verifying swapped-argument rejection, require the checker to identify the incompatible types at the call. The example's payload assertions also run on the bootstrap interpreter, which can allow the swapped call to reach them.
 
 ### When to Keep Primitives
 

@@ -502,6 +502,8 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          QUEUE_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          QUEUE_HEAD_SHA: ${{ github.event.merge_group.head_sha }}
           PR_COMMITS: ${{ github.event.pull_request.commits }}
           GITHUB_EVENT_NAME: ${{ github.event_name }}
           PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
@@ -605,8 +607,18 @@ jobs:
           _pid_land_range=$!
 
           (
+            set -e
             sh scripts/check/trace-enforce-gate.shs --selftest
-            if [ "$_promoted" -eq 0 ] && [ -n "$BASE_SHA" ] && [ -n "$HEAD_SHA" ]; then
+            if [ "$GITHUB_EVENT_NAME" = merge_group ]; then
+              if [ -z "$QUEUE_BASE_SHA" ] || [ -z "$QUEUE_HEAD_SHA" ] || [ "$(git rev-parse HEAD)" != "$QUEUE_HEAD_SHA" ]; then
+                echo "Traceability enforcement requires the exact merge-group candidate"
+                exit 2
+              fi
+              if ! git cat-file -e "$QUEUE_BASE_SHA^{commit}" 2>/dev/null; then
+                git fetch --no-tags --no-recurse-submodules --quiet --depth=1 --filter=blob:none origin "$QUEUE_BASE_SHA"
+              fi
+              sh scripts/check/trace-enforce-gate.shs --range "$QUEUE_BASE_SHA..$QUEUE_HEAD_SHA"
+            elif [ "$_promoted" -eq 0 ] && [ -n "$BASE_SHA" ] && [ -n "$HEAD_SHA" ]; then
               sh scripts/check/trace-enforce-gate.shs --range "$BASE_SHA..$HEAD_SHA"
             fi
           ) >"$RUNNER_TEMP/fg-trace-enforce.log" 2>&1 </dev/null &

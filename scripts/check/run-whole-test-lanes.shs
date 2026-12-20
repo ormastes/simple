@@ -154,13 +154,45 @@ file_sha256() {
 }
 
 parse_lane_counts() {
-    _plc_log=$1
+    _plc_lane=$1
+    _plc_log=$2
     LANE_EXPECTED=0
     LANE_EXECUTED=0
     LANE_PASSED=0
     LANE_FAILED=0
     LANE_SKIPPED=0
-    [ -r "$_plc_log" ] || return 0
+    [ -r "$_plc_log" ] || return 1
+    case "$_plc_lane" in
+        md|comment)
+            # Explicit doctest lanes have their own summaries. A generic
+            # Results line can be green even when the requested lane never ran.
+            _plc_counts=$(awk -F '[,[:space:]]+' -v lane="$_plc_lane" '
+                lane == "md" && /^SDoctest Results[ :(]/ {
+                    seen++
+                    if ($0 ~ /^SDoctest Results: [0-9]+ total, [0-9]+ passed, [0-9]+ failed, [0-9]+ skipped, [0-9]+ errors$/) {
+                        total=$3; pass=$5; fail=$7; skip=$9; errors=$11; valid=1
+                    }
+                }
+                (lane == "md" && /^Sdoctest:[[:space:]]*[0-9]/) ||
+                (lane == "comment" && /^SPL Doctest:[[:space:]]*[0-9]/) {
+                    seen++
+                    if ($0 ~ /:[[:space:]]+[0-9]+ passed, [0-9]+ failed, [0-9]+ skipped$/) {
+                        offset=(lane == "comment" ? 1 : 0)
+                        pass=$(2+offset); fail=$(4+offset); skip=$(6+offset)
+                        total=pass+fail+skip; errors=0; valid=1
+                    }
+                }
+                END {
+                    if (seen != 1 || !valid || total != pass+fail+skip+errors) exit 1
+                    print total, pass, fail, skip, errors
+                }' "$_plc_log") || return 1
+            read -r LANE_EXPECTED LANE_PASSED LANE_FAILED LANE_SKIPPED _plc_errors <<EOF
+$_plc_counts
+EOF
+            LANE_EXECUTED=$((LANE_PASSED + LANE_FAILED))
+            [ "$LANE_PASSED" -gt 0 ] && [ "$LANE_FAILED" -eq 0 ] && [ "$_plc_errors" -eq 0 ]
+            return $? ;;
+    esac
     _plc_res=$(grep -E 'Results:[[:space:]]*[0-9]+[[:space:]]+total' "$_plc_log" | tail -n 1 || true)
     if [ -n "$_plc_res" ]; then
         LANE_EXPECTED=$(printf '%s\n' "$_plc_res" | sed -n 's/.*Results:[[:space:]]*\([0-9][0-9]*\)[[:space:]]*total.*/\1/p')
@@ -172,9 +204,6 @@ parse_lane_counts() {
         [ -n "$LANE_FAILED" ] || LANE_FAILED=0
         [ -n "$LANE_SKIPPED" ] || LANE_SKIPPED=0
         LANE_EXECUTED=$((LANE_PASSED + LANE_FAILED))
-        if [ "$LANE_EXECUTED" -eq 0 ] && [ "$LANE_EXPECTED" -gt 0 ] && [ "$LANE_SKIPPED" -eq 0 ]; then
-            LANE_EXECUTED=$LANE_EXPECTED
-        fi
     fi
 }
 
@@ -487,12 +516,17 @@ lane_command_display() {
 }
 
 # Execute one lane command inside $root with exact argv (no eval).
-exec_lane_command() {
+exec_lane_command() (
     _elc_lane=$1
     _elc_compiler=$2
     _elc_mode=$3
     _elc_root=$4
     _elc_log=$5
+    # The document runner may spawn a child executable for each example.
+    # Keep the child on the same artifact identified in the lane receipt.
+    if [ "$_elc_lane" = md ] || [ "$_elc_lane" = comment ]; then
+        export SIMPLE_BINARY="$_elc_compiler" SIMPLE_TEST_BINARY="$_elc_compiler"
+    fi
     case "$_elc_lane" in
         md)
             (CDPATH= cd -- "$_elc_root" && "$_elc_compiler" test --sdoctest --no-db "--mode=$_elc_mode") >"$_elc_log" 2>&1
@@ -514,7 +548,7 @@ exec_lane_command() {
         *)
             return 2 ;;
     esac
-}
+)
 
 write_lane_sdn() {
     _wls_file=$1
@@ -651,7 +685,10 @@ run_lanes() {
             _rl_dur=$((_rl_t1 - _rl_t0))
             [ "$_rl_dur" -ge 0 ] || _rl_dur=0
             cat "$_rl_log"
-            parse_lane_counts "$_rl_log"
+            if ! parse_lane_counts "$_rl_cur" "$_rl_log" && [ "$_rl_rc" -eq 0 ]; then
+                echo "ERROR — $_rl_cur did not report one consistent, passing doctest summary" >&2
+                _rl_rc=2
+            fi
             _rl_sum_expected=$((_rl_sum_expected + LANE_EXPECTED))
             _rl_sum_executed=$((_rl_sum_executed + LANE_EXECUTED))
             _rl_sum_passed=$((_rl_sum_passed + LANE_PASSED))
@@ -850,6 +887,25 @@ if [ -n "${MOCK_FAIL_PATTERN:-}" ]; then
     esac
 fi
 echo "MOCK_OK:$*"
+case "$*" in
+    *--sdoctest*|*--spl-doctest*)
+        [ "${SIMPLE_BINARY:-}" = "$0" ] && [ "${SIMPLE_TEST_BINARY:-}" = "$0" ] || exit 3 ;;
+esac
+case "$*" in
+    *--sdoctest*)
+        case "${MOCK_MD_SUMMARY:-valid}" in
+            valid) echo 'SDoctest Results: 12 total, 11 passed, 0 failed, 1 skipped, 0 errors' ;;
+            compact) echo 'Sdoctest: 11 passed, 0 failed, 1 skipped' ;;
+            missing) echo 'Results: 12 total, 12 passed, 0 failed' ;;
+            empty) echo 'Sdoctest: 0 passed, 0 failed, 0 skipped' ;;
+            all-skipped) echo 'Sdoctest: 0 passed, 0 failed, 12 skipped' ;;
+            error) echo 'SDoctest Results: 12 total, 11 passed, 0 failed, 0 skipped, 1 errors' ;;
+            accepted) echo 'SDoctest Results (fail-as-success): 12 total, 12 passed, 0 failed, 1 accepted, 0 skipped, 0 errors' ;;
+            inconsistent) echo 'SDoctest Results: 12 total, 9 passed, 0 failed, 1 skipped, 0 errors' ;;
+            duplicate) printf '%s\n' 'Sdoctest: 1 passed, 0 failed, 0 skipped' 'Sdoctest: 1 passed, 0 failed, 0 skipped' ;;
+        esac ;;
+    *--spl-doctest*) echo 'SPL Doctest: 7 passed, 0 failed, 2 skipped' ;;
+esac
 exit 0
 EOF
     chmod +x "$_st_dir/p4_pkg/bin/simple"
@@ -891,6 +947,15 @@ EOF
     st_expect_rc "live-pass-all" 0 sh "$_st_self" --lane all --compiler "$_st_dir/p4_pkg/bin/simple" --mode interpreter --root "$_st_dir/repo_no_00" --results-dir "$_st_dir/out_live_pass"
     st_expect_grep "live-pass-summary" "$_st_dir/out_live_pass/whole-test-lanes.sdn" "status: pass"
     st_expect_grep "live-pass-sspec" "$_st_dir/out_live_pass/sspec.sdn" "exit_code: 0"
+    st_expect_grep "live-md-executed" "$_st_dir/out_live_pass/md.sdn" "executed: 11"
+    st_expect_grep "live-md-skipped" "$_st_dir/out_live_pass/md.sdn" "skipped: 1"
+    st_expect_grep "live-comment-executed" "$_st_dir/out_live_pass/comment.sdn" "executed: 7"
+
+    st_expect_rc "live-md-compact-summary" 0 env MOCK_MD_SUMMARY=compact sh "$_st_self" --lane md --compiler "$_st_dir/p4_pkg/bin/simple" --root "$_st_dir/repo_no_00" --results-dir "$_st_dir/out_compact"
+    for _st_summary in missing empty all-skipped error accepted inconsistent duplicate; do
+        st_expect_rc "reject-md-$_st_summary" 1 env MOCK_MD_SUMMARY="$_st_summary" sh "$_st_self" --lane md --compiler "$_st_dir/p4_pkg/bin/simple" --root "$_st_dir/repo_no_00" --results-dir "$_st_dir/out_$_st_summary"
+        st_expect_grep "receipt-md-$_st_summary" "$_st_dir/out_$_st_summary/md.sdn" "status: fail"
+    done
 
     st_expect_rc "live-fail-comment" 1 env MOCK_FAIL_PATTERN="--spl-doctest" sh "$_st_self" --lane all --compiler "$_st_dir/p4_pkg/bin/simple" --mode interpreter --root "$_st_dir/repo_no_00" --results-dir "$_st_dir/out_live_fail"
     st_expect_grep "live-fail-summary-status" "$_st_dir/out_live_fail/whole-test-lanes.sdn" "status: fail"

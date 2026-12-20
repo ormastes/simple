@@ -1,56 +1,14 @@
-# Test Specification Index
+# Simple specifications and acceptance tests
 
-*Generated: 2026-05-28 06:16:05*
+Use the guides for the supported language surface and the specification manuals for the behaviors that individual tests cover.
 
-## Quick Stats
+| Topic | Language guide | Specification manual |
+| --- | --- | --- |
+| Syntax and grammar | [Quick reference](../07_guide/quick_reference/syntax_quick_reference.md) · [Syntax guide](../07_guide/language/syntax.md) | [Simple grammar](01_unit/compiler/parser/grammar_simple_spec.md) |
+| Types and inference | [Type system guide](../07_guide/language/type_system.md) | [Type system](01_unit/compiler/types/type_system_spec.md) · [Type inference](01_unit/compiler/types/type_inference_spec.md) |
+| Nominal types and units | [Units guide](../07_guide/language/units.md) | [Unit registry](01_unit/compiler/types/units_newunit_registry_spec.md) |
+| Module imports | [Module system](../07_guide/language/module_system.md) | [Import syntax](02_integration/compiler/import_syntax_spec.md) |
 
-- **Total Features:** 1
-- **Complete Documentation:** 1 (100%)
-- **Stubs Remaining:** 0
-- **Total Lines:** 11
-- **Warnings:** 2
+The [executable test tree](../../test/README.md) owns SSpec scenario source. The generated manuals in this directory mirror the test tree by level, including [unit](01_unit), [integration](02_integration), [system](03_system), [smoke](04_smoke), and [performance](05_perf). [Formal verification artifacts](00_formal_verification) describe the specific models and claims they check.
 
----
-
-## Syntax / Math DSL (1 features)
-
-| Feature | Status | Docs | Difficulty | Tests | Summary |
-|---------|--------|------|------------|-------|---------|
-| [Math Block Tensor Operations Specification](feature/usage/math_blocks_spec.md) | Implemented | Thin | 4/5 | 28 | The `m{}` math block supports torch-compatible tensor operations for numerical computing. Each math block is a self-con… |
-
-## Residual Files
-
-These files are present in `doc/06_spec` but were not regenerated in this run.
-
-| File | Type |
-|------|------|
-| async_default.md | Legacy markdown |
-| bootstrap_test_gate.sdn | Data/config artifact |
-| capability_effects.md | Legacy markdown |
-| ch32v307_composite_runner_path_spec.md | Legacy markdown |
-| concurrency.md | Legacy markdown |
-| dashboard_render_spec.md | Legacy markdown |
-| data_structures.md | Legacy markdown |
-| feature.md | Legacy markdown |
-| feature_db.sdn | Data/config artifact |
-| functions.md | Legacy markdown |
-| macro.md | Legacy markdown |
-| memory.md | Legacy markdown |
-| metaprogramming.md | Legacy markdown |
-| modules.md | Legacy markdown |
-| pending_feature.md | Legacy markdown |
-| qemu_rv32_raw_injected_regression_spec.md | Legacy markdown |
-| remote_baremetal_library_spec.md | Legacy markdown |
-| remote_baremetal_runtime_spec.md | Legacy markdown |
-| sandboxing.md | Legacy markdown |
-| shell_api.md | Legacy markdown |
-| suspension_operator.md | Legacy markdown |
-| suspension_operator_spec.md | Legacy markdown |
-| syntax.md | Legacy markdown |
-| tensor_dimensions.md | Legacy markdown |
-| tmux_api_spec.md | Legacy markdown |
-| tmux_rest_api_spec.md | Legacy markdown |
-| traits.md | Legacy markdown |
-| type_inference.md | Legacy markdown |
-| types.md | Legacy markdown |
-
+The [generated index](INDEX.md) lists the input specs from one `spipe-docgen` invocation. Run the corresponding `.spl` spec or Markdown doctest through the [test runner](../07_guide/infra/testing.md) for an execution verdict. Follow the [traceability guide](../07_guide/infra/traceability_enforcement.md) to audit requirement links and evidence.
