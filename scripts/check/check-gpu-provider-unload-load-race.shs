@@ -1,7 +1,26 @@
 #!/bin/sh
 set -eu
 
-ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
+# Keep a sentinel after the command's newline so substitution preserves any
+# trailing line breaks that belong to the path.
+root_result=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P && printf '.')
+ROOT=${root_result%??}
+check_evidence_paths() {
+    lf='
+'
+    cr=$(printf '\r')
+    for evidence_path do
+        case "$evidence_path" in
+            *"$lf"*|*"$cr"*)
+                echo 'evidence paths must not contain carriage returns or newlines' >&2
+                exit 2
+                ;;
+        esac
+    done
+}
+if [ "$#" -eq 1 ]; then
+    check_evidence_paths "$ROOT" "$1" "${CC:-clang}"
+fi
 unset HOST_SHS_LOADED SIMPLE_HOST_OS SIMPLE_HOST_FIXTURE SIMPLE_HOST_FIXTURE_UNAME_S \
     SIMPLE_HOST_FIXTURE_UNAME_M SIMPLE_HOST_FIXTURE_UNAME_P SIMPLE_HOST_FIXTURE_MSYSTEM \
     SIMPLE_HOST_FIXTURE_HAVE _host_cached_live_os _host_dry
@@ -21,7 +40,9 @@ case "$#" in
     1)
         [ ! -e "$1" ] && [ ! -L "$1" ] || { echo 'evidence directory exists' >&2; exit 2; }
         mkdir -- "$1"
-        TMP="$(CDPATH= cd -- "$1" && pwd)"
+        evidence_result=$(CDPATH= cd -- "$1" && pwd -P && printf '.')
+        TMP=${evidence_result%??}
+        check_evidence_paths "$TMP"
         ;;
     *)
         echo "usage: $0 [NEW_EVIDENCE_DIR]" >&2
@@ -31,10 +52,12 @@ esac
 
 SOURCE="$ROOT/test/02_integration/runtime/gpu_provider_unload_load_race.c"
 COMMON="-D_GNU_SOURCE -std=gnu11 -O1 -g -Wall -Wextra -Werror"
-cc=$(command -v "${CC:-clang}")
+cc_result=$(command -v "${CC:-clang}" && printf '.')
+cc=${cc_result%??}
 unset SIMPLE_CUDA_PROVIDER_SHA256 SIMPLE_CUDA_PROVIDER_RECEIPT \
     SIMPLE_VULKAN_PROVIDER_SHA256 SIMPLE_VULKAN_PROVIDER_RECEIPT
 hash_files() {
+    check_evidence_paths "$@"
     hash_rows=$(host_sha256_batch "$@") || return $?
     printf '%s\n' "$hash_rows" | awk '{
         row = index($0, "\t")
@@ -47,6 +70,7 @@ source_manifest() {
         "$ROOT/src/runtime/runtime_dynload.c"
 }
 if [ "$#" -eq 1 ]; then
+    check_evidence_paths "$cc"
     "$cc" --version > "$TMP/toolchain.log"
     source_manifest > "$TMP/source.sha256"
 fi
