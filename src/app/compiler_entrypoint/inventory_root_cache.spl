@@ -16,7 +16,8 @@
 
 use std.common.crypto.sha256.{sha256_text}
 use std.io_runtime.{dir_list_or_empty, dir_create_all}
-use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow, is_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow}
+use std.nogc_sync_mut.io.path_identity.{path_entry_present}
 use std.nogc_sync_mut.io.file_ops.{
     file_exists, file_delete, file_is_regular_no_follow, file_size,
     file_atomic_write, file_read_regular_no_follow_bounded, file_modified_time
@@ -174,7 +175,10 @@ pub fn compiler_inventory_widen_alias_ancestors_v1(root: text, scopes: [text]) -
             prefix = if prefix == "": parts[idx] else: prefix + "/" + parts[idx]
             if compiler_inventory_subscope_valid_v1(prefix):
                 val full = root + "/" + prefix
-                if (is_dir(full) or file_exists(full)) and not dir_is_real_no_follow(full):
+                val entry_present = match path_entry_present(full):
+                    case Ok(flag): flag
+                    case Err(_): false
+                if entry_present and not dir_is_real_no_follow(full):
                     chosen = prefix
                     break
             idx = idx + 1
@@ -233,14 +237,15 @@ pub fn compiler_inventory_scopes_pointer_read_v1(
         return Err("scope-coverage-sidecar-invalid")
     Ok(Some(scopes))
 
+@allow(primitive_api) # reason: internal SCV sidecar persistence status matching file_atomic_write ABI
 pub fn compiler_inventory_scopes_pointer_write_v1(
     cache_root: text, pointer_content: text, inventory_digest: text, scopes: [text]
-):
+) -> bool:
     if pointer_content == "" or not compile_source_inventory_digest_valid_v1(inventory_digest):
-        return
+        return false
     val clean = compiler_inventory_subscopes_simplify_v1(scopes)
     if clean.len() == 0:
-        return
+        return false
     val pointer_digest = sha256_text(pointer_content)
     val content = compiler_inventory_scopes_pointer_encode_v1(
         pointer_digest, inventory_digest, clean)
@@ -250,11 +255,12 @@ pub fn compiler_inventory_scopes_pointer_write_v1(
         match file_read_regular_no_follow_bounded(path, 1024 * 1024):
             case Ok(existing):
                 if existing == content:
-                    return
+                    return true
             case Err(_):
                 pass
     if dir_create_all(dir) and dir_is_real_no_follow(dir):
-        val _written = file_atomic_write(path, content)
+        return file_atomic_write(path, content)
+    false
 
 @allow(primitive_api) # reason: internal SCV scope-sidecar age-based GC matching compiler_inventory_gc_v1 ABI
 pub fn compiler_inventory_scopes_gc_v1(

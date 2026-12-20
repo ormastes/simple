@@ -127,3 +127,35 @@ describe "SCV root-scoped cold-init coverage and per-root cold digest cache":
         expect(bad.valid).to_equal(false)
         expect(bad.reason).to_equal("scope-coverage-sidecar-invalid")
         _rc_cleanup(root)
+
+    it "carries scope coverage across extra-root admission so later warm src/test acquires never truncate":
+        val root = _rc_setup_repo("scv-extra-root-scopes-")
+        if root == "":
+            fail("failed to initialize extra-root scope fixture")
+            return
+        expect(dir_create_all(root + "/build/hw")).to_equal(true)
+        expect(file_write(root + "/build/hw/hello.spl", "fn hello() -> i64: 7\n")).to_equal(true)
+        val cache = root + "/build/scv"
+
+        # 1. Partial cold-init covering only src/app
+        val partial = compiler_source_authority_acquire_v1(root, cache, ["src/app"], true)
+        expect(partial.valid).to_equal(true)
+
+        # 2. Extra-root admission (build/hw/hello.spl) advances CURRENT pointer
+        val with_extra = compiler_source_authority_acquire_v1(
+            root, cache, ["src/app", "build/hw/hello.spl"], false)
+        expect(with_extra.valid).to_equal(true)
+        val ptr_extra = compile_source_inventory_read_pointer_content_v1(cache) ?? ""
+        expect(file_exists(compiler_inventory_scopes_pointer_path_v1(cache, sha256_text(ptr_extra)))).to_equal(true)
+
+        # 3. Warm acquire(["src"], false) must expand uncovered src/lib, not truncate
+        val warm_src = compiler_source_authority_acquire_v1(root, cache, ["src"], false)
+        expect(warm_src.valid).to_equal(true)
+        expect(file_exists(warm_src.snapshot.snapshot_root + "/src/app/cli/main.spl")).to_equal(true)
+        expect(file_exists(warm_src.snapshot.snapshot_root + "/src/lib/util/math.spl")).to_equal(true)
+
+        # 4. Warm acquire(["test"], false) must expand uncovered test/, not return empty
+        val warm_test = compiler_source_authority_acquire_v1(root, cache, ["test"], false)
+        expect(warm_test.valid).to_equal(true)
+        expect(file_exists(warm_test.snapshot.snapshot_root + "/test/unrelated_spec.spl")).to_equal(true)
+        _rc_cleanup(root)
