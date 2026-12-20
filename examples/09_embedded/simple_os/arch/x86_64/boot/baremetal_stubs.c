@@ -18920,3 +18920,23 @@ RuntimeValue rt_engine2d_simd_blend_const_span_u32(RuntimeValue dst, int64_t off
  * change nothing without also replacing rt_font_load_bytes with a real
  * TrueType loader -- a separate, much larger piece of work. Leaving it
  * unimplemented. */
+
+/* Port I/O for src/lib/nogc_async_mut_noalloc/baremetal/x86/io.spl (x86_64):
+ * the native C sidecar cannot bind inline-asm register operands, so the
+ * stdlib wrappers call these. width is 1, 2 or 4 bytes. Not rt_*: the kernel's
+ * rt_port_* surface keeps its single owner (src/os/kernel/arch/x86/port_io_owner.spl). */
+void simpleos_x86_64_port_out_v1(int64_t width, int64_t port, int64_t value)
+{
+    uint16_t p = (uint16_t)port;
+    if (width == 1) __asm__ volatile("outb %0, %1" : : "a"((uint8_t)value), "Nd"(p));
+    else if (width == 2) __asm__ volatile("outw %0, %1" : : "a"((uint16_t)value), "Nd"(p));
+    else __asm__ volatile("outl %0, %1" : : "a"((uint32_t)value), "Nd"(p));
+}
+
+int64_t simpleos_x86_64_port_in_v1(int64_t width, int64_t port)
+{
+    uint16_t p = (uint16_t)port;
+    if (width == 1) { uint8_t v; __asm__ volatile("inb %1, %0" : "=a"(v) : "Nd"(p)); return v; }
+    if (width == 2) { uint16_t v; __asm__ volatile("inw %1, %0" : "=a"(v) : "Nd"(p)); return v; }
+    uint32_t v; __asm__ volatile("inl %1, %0" : "=a"(v) : "Nd"(p)); return v;
+}
