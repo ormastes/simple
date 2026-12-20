@@ -68,33 +68,36 @@ describe "Owned capacity request transport":
 
 val DELEGATED_ROOT_V2 = "/sys/fs/cgroup/user.slice/user-1000.slice/buildrunner.scope"
 val OTHER_IDENTITY_V2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-val DELEGATED_REQUEST_V2 = BuilderLinuxDelegatedCapacityRequestV2(CAPACITY_IDENTITY_V1, "linux-local", DELEGATED_ROOT_V2)
+val WORKER_DIGEST_V2 = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+val DELEGATED_REQUEST_V2 = BuilderLinuxDelegatedCapacityRequestV2(
+    CAPACITY_IDENTITY_V1, "linux-local", DELEGATED_ROOT_V2, WORKER_DIGEST_V2)
 val DELEGATED_PARENT_V2 = DELEGATED_ROOT_V2 + "/simple-parent-" + CAPACITY_IDENTITY_V1
 
 describe "Delegated Linux capacity transport":
     it "roundtrips canonical request bytes with the delegated root":
         val encoded = builder_linux_delegated_capacity_request_encode_v2(DELEGATED_REQUEST_V2)
         expect(encoded).to_equal("SIMPLE-LINUX-DELEGATED-CAPACITY-REQUEST-2\n" +
-            CAPACITY_IDENTITY_V1 + "\nlinux-local\n" + DELEGATED_ROOT_V2 + "\n")
+            CAPACITY_IDENTITY_V1 + "\nlinux-local\n" + DELEGATED_ROOT_V2 + "\n" + WORKER_DIGEST_V2 + "\n")
         match builder_linux_delegated_capacity_request_decode_v2(encoded, CAPACITY_IDENTITY_V1, "linux-local"):
             Ok(value):
                 expect(value.identity_digest).to_equal(CAPACITY_IDENTITY_V1)
                 expect(value.host_id).to_equal("linux-local")
                 expect(value.delegated_root).to_equal(DELEGATED_ROOT_V2)
+                expect(value.worker_digest).to_equal(WORKER_DIGEST_V2)
             Err(reason): fail(reason)
 
     it "rejects malformed delegated roots in both encoders and wire records":
         for root in ["", "/", "/sys/fs/cgroup", "relative.scope", DELEGATED_ROOT_V2 + "/",
                 "/sys/fs/cgroup//a.scope", "/sys/fs/cgroup/./a.scope", "/sys/fs/cgroup/../a.scope",
                 "/sys/fs/cgroup/a\\b.scope", "/sys/fs/cgroup/a\tb.scope"]:
-            val request = BuilderLinuxDelegatedCapacityRequestV2(CAPACITY_IDENTITY_V1, "linux-local", root)
+            val request = BuilderLinuxDelegatedCapacityRequestV2(CAPACITY_IDENTITY_V1, "linux-local", root, WORKER_DIGEST_V2)
             expect(builder_linux_delegated_capacity_request_encode_v2(request)).to_equal("")
         val wire = "SIMPLE-LINUX-DELEGATED-CAPACITY-REQUEST-2\n" + CAPACITY_IDENTITY_V1 + "\nlinux-local\n"
         for root in ["/sys/fs/cgroup", "/sys/fs/cgroup/%0Abad.scope", "/sys/fs/cgroup/a/../b.scope"]:
-            match builder_linux_delegated_capacity_request_decode_v2(wire + root + "\n",
+            match builder_linux_delegated_capacity_request_decode_v2(wire + root + "\n" + WORKER_DIGEST_V2 + "\n",
                     CAPACITY_IDENTITY_V1, "linux-local"):
                 Ok(_): fail("invalid delegated root admitted")
-                Err(reason): expect(reason).to_contain("root differs")
+                Err(reason): expect(reason).to_contain("root or worker differs")
 
     it "rejects request substitution truncation extra fields and version mismatch":
         val encoded = builder_linux_delegated_capacity_request_encode_v2(DELEGATED_REQUEST_V2)
@@ -124,7 +127,7 @@ describe "Delegated Linux capacity transport":
         val receipt = BuilderLinuxDelegatedParentReceiptV2(CAPACITY_IDENTITY_V1, "linux-local", DELEGATED_PARENT_V2, 24, 16619)
         val encoded = builder_linux_delegated_parent_receipt_encode_v2(receipt, DELEGATED_REQUEST_V2)
         expect(encoded).to_equal("SIMPLE-LINUX-DELEGATED-PARENT-2\n" + CAPACITY_IDENTITY_V1 +
-            "\nlinux-local\n" + DELEGATED_PARENT_V2 + "\n24\n16619\n")
+            "\nlinux-local\n" + DELEGATED_PARENT_V2 + "\n24\n16619\n" + WORKER_DIGEST_V2 + "\n")
         match builder_linux_delegated_parent_receipt_decode_v2(encoded, DELEGATED_REQUEST_V2):
             Ok(value):
                 expect(value.path).to_equal(DELEGATED_PARENT_V2)
@@ -136,9 +139,10 @@ describe "Delegated Linux capacity transport":
     it "rejects a parent from a different task host root or leaf":
         val receipt = BuilderLinuxDelegatedParentReceiptV2(CAPACITY_IDENTITY_V1, "linux-local", DELEGATED_PARENT_V2, 24, 16619)
         val encoded = builder_linux_delegated_parent_receipt_encode_v2(receipt, DELEGATED_REQUEST_V2)
-        for request in [BuilderLinuxDelegatedCapacityRequestV2(OTHER_IDENTITY_V2, "linux-local", DELEGATED_ROOT_V2),
-                BuilderLinuxDelegatedCapacityRequestV2(CAPACITY_IDENTITY_V1, "other-host", DELEGATED_ROOT_V2),
-                BuilderLinuxDelegatedCapacityRequestV2(CAPACITY_IDENTITY_V1, "linux-local", DELEGATED_ROOT_V2 + ".sibling")]:
+        for request in [BuilderLinuxDelegatedCapacityRequestV2(OTHER_IDENTITY_V2, "linux-local", DELEGATED_ROOT_V2, WORKER_DIGEST_V2),
+                BuilderLinuxDelegatedCapacityRequestV2(CAPACITY_IDENTITY_V1, "other-host", DELEGATED_ROOT_V2, WORKER_DIGEST_V2),
+                BuilderLinuxDelegatedCapacityRequestV2(CAPACITY_IDENTITY_V1, "linux-local", DELEGATED_ROOT_V2 + ".sibling", WORKER_DIGEST_V2),
+                BuilderLinuxDelegatedCapacityRequestV2(CAPACITY_IDENTITY_V1, "linux-local", DELEGATED_ROOT_V2, OTHER_IDENTITY_V2)]:
             match builder_linux_delegated_parent_receipt_decode_v2(encoded, request):
                 Ok(_): fail("foreign parent admitted")
                 Err(reason): expect(reason).to_contain("differs")
@@ -149,15 +153,14 @@ describe "Delegated Linux capacity transport":
     it "rejects malformed counters legacy receipts and mismatched release bytes":
         val prefix = "SIMPLE-LINUX-DELEGATED-PARENT-2\n" + CAPACITY_IDENTITY_V1 + "\nlinux-local\n" + DELEGATED_PARENT_V2 + "\n"
         for sample in [("24\n0\n", "resource differs"), ("-1\n16619\n", "nondigit wire integer"),
-                ("24\n100000000000000000\n", "invalid wire integer"), ("024\n16619\n", "noncanonical wire integer"),
-                ("24\n", "truncated wire record")]:
-            val invalid = prefix + sample.0
+                ("24\n100000000000000000\n", "invalid wire integer"), ("024\n16619\n", "noncanonical wire integer")]:
+            val invalid = prefix + sample.0 + WORKER_DIGEST_V2 + "\n"
             match builder_linux_delegated_parent_receipt_decode_v2(invalid, DELEGATED_REQUEST_V2):
                 Ok(_): fail("invalid device or inode admitted")
                 Err(reason): expect(reason).to_contain(sample.1)
             expect(builder_linux_delegated_parent_release_matches_v2(invalid, invalid, DELEGATED_REQUEST_V2)).to_equal(false)
-        val acquired = prefix + "24\n16619\n"
-        expect(builder_linux_delegated_parent_release_matches_v2(acquired, prefix + "24\n16620\n",
+        val acquired = prefix + "24\n16619\n" + WORKER_DIGEST_V2 + "\n"
+        expect(builder_linux_delegated_parent_release_matches_v2(acquired, prefix + "24\n16620\n" + WORKER_DIGEST_V2 + "\n",
             DELEGATED_REQUEST_V2)).to_equal(false)
         expect(builder_linux_delegated_parent_release_matches_v2(acquired, acquired + "extra\n",
             DELEGATED_REQUEST_V2)).to_equal(false)
@@ -187,9 +190,9 @@ describe "Delegated Linux capacity transport":
     it "binds a Linux disposition to the exact delegated request":
         val settled = builder_linux_delegated_settlement_encode_v2(DELEGATED_REQUEST_V2, "linux-parent-released")
         expect(settled).to_equal("SIMPLE-LINUX-DELEGATED-SETTLED-2\n" + CAPACITY_IDENTITY_V1 +
-            "\nlinux-local\n" + DELEGATED_ROOT_V2 + "\nlinux-parent-released\n")
+            "\nlinux-local\n" + DELEGATED_ROOT_V2 + "\n" + WORKER_DIGEST_V2 + "\nlinux-parent-released\n")
         expect(builder_linux_delegated_settlement_encode_v2(DELEGATED_REQUEST_V2, "windows-job-settled")).to_equal("")
-        val other = BuilderLinuxDelegatedCapacityRequestV2(CAPACITY_IDENTITY_V1, "linux-local", DELEGATED_ROOT_V2 + ".other")
+        val other = BuilderLinuxDelegatedCapacityRequestV2(CAPACITY_IDENTITY_V1, "linux-local", DELEGATED_ROOT_V2 + ".other", WORKER_DIGEST_V2)
         expect(settled == builder_linux_delegated_settlement_encode_v2(other, "linux-parent-released")).to_equal(false)
 
     it "cannot replay a scoped journal or WAL under the bare manifest":

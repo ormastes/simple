@@ -185,11 +185,11 @@ fn builder_cli_find_host_v1(hosts: [BuildHostV1], host_indices: Dict<text, i64>,
 fn builder_cli_restore_v1(task: BuildTaskV1, cached: BuildResultV1, run: BuildRunV1,
         directory: text, source_root: text, output_root: text, process: BuilderProcessPortV1,
         scv: BuildRunnerScvSessionV1? = None, host_indices: Dict<text, i64> = {},
-        delegated: bool = false) -> bool:
+        expected_delegated_root: text = "") -> bool:
     # A damaged published copy need not discard a valid immutable attempt.
     # Recovery proves the old compiler tree was reaped before we collect files.
     if val host = builder_cli_find_host_v1(run.hosts, host_indices, cached.host_id):
-        match builder_transport_recover_v1(task, host, directory, process):
+        match builder_transport_recover_v1(task, host, directory, process, expected_delegated_root):
             case Err(_): return false
             case Ok(attempt):
                 if builder_transport_poll_v1(attempt) < 0: return false
@@ -197,7 +197,7 @@ fn builder_cli_restore_v1(task: BuildTaskV1, cached: BuildResultV1, run: BuildRu
                     case Err(_): return false
                     case Ok(receipt):
                         if receipt.status != "OK" or builder_validate_result_v1(task, receipt) != "": return false
-                        if delegated and builder_encode_result_v1(receipt) != builder_encode_result_v1(cached): return false
+                        if expected_delegated_root != "" and builder_encode_result_v1(receipt) != builder_encode_result_v1(cached): return false
                         val observed = builder_cli_hash_outputs_v1(task,
                             attempt.local_root + "/work", process)
                         if build_runner_output_error(task, cached, observed) != "": return false
@@ -207,11 +207,12 @@ fn builder_cli_restore_v1(task: BuildTaskV1, cached: BuildResultV1, run: BuildRu
     false
 
 fn builder_cli_delegated_success_proof_v2(task: BuildTaskV1, cached: BuildResultV1, host: BuildHostV1,
-        root: text, process: BuilderProcessPortV1) -> bool:
-    if cached.status != "OK" or builder_validate_result_v1(task, cached) != "": return false
+        root: text, process: BuilderProcessPortV1, expected_delegated_root: text) -> bool:
+    if expected_delegated_root == "" or cached.status != "OK" or builder_validate_result_v1(task, cached) != "": return false
     val attempt = BuilderAttemptV1(task_id: task.id, attempt: task.attempt,
         host: host, pid: 0, local_root: root, remote_root: "", error: "",
-        identity_digest: builder_task_identity_v1(task), process: process)
+        identity_digest: builder_task_identity_v1(task), process: process,
+        expected_delegated_root: expected_delegated_root)
     if not builder_transport_reaped_v1(attempt): return false
     match builder_transport_collect_v1(attempt):
         Ok(value): builder_encode_result_v1(value) == builder_encode_result_v1(cached)
@@ -219,14 +220,15 @@ fn builder_cli_delegated_success_proof_v2(task: BuildTaskV1, cached: BuildResult
 
 fn builder_cli_cached_modes_v1(task: BuildTaskV1, cached: BuildResultV1, run: BuildRunV1,
         state_root: text, output_root: text, process: BuilderProcessPortV1,
-        host_indices: Dict<text, i64> = {}, delegated: bool = false) -> bool:
+        host_indices: Dict<text, i64> = {}, expected_delegated_root: text = "") -> bool:
     # Collection retains a local copy for both local and SSH attempts. A byte-
     # matching cache hit needs no remote worker or new process observation.
     # Read the admitted source bytes and permissions from that retained copy.
     if val host = builder_cli_find_host_v1(run.hosts, host_indices, cached.host_id):
         val attempt_root = state_root + "/attempts/" + task.id + "/" +
             str(task.attempt) + "/" + host.id
-        if delegated and not builder_cli_delegated_success_proof_v2(task, cached, host, attempt_root, process):
+        if expected_delegated_root != "" and not builder_cli_delegated_success_proof_v2(
+                task, cached, host, attempt_root, process, expected_delegated_root):
             return false
         return builder_cli_publish_v1(task, cached, attempt_root, output_root, process)
     false
@@ -265,7 +267,7 @@ fn builder_cli_cancel_v1(attempts: [BuilderAttemptV1]) -> bool:
 
 fn builder_cli_prune_success_v1(task: BuildTaskV1, receipt: BuildResultV1,
         run: BuildRunV1, state_root: text, source_root: text, output_root: text,
-        process: BuilderProcessPortV1, host_indices: Dict<text, i64> = {}) -> text:
+        process: BuilderProcessPortV1, host_indices: Dict<text, i64> = {}, expected_delegated_root: text = "") -> text:
     # Legacy runs publish into the source tree and retain their original
     # attempt layout. The isolated local inventory lane opts into pruning.
     if output_root == source_root: return ""
@@ -274,7 +276,8 @@ fn builder_cli_prune_success_v1(task: BuildTaskV1, receipt: BuildResultV1,
         val root = state_root + "/attempts/" + task.id + "/" + str(task.attempt) + "/" + host.id
         val attempt = BuilderAttemptV1(task_id: task.id, attempt: task.attempt,
             host: host, pid: 0, local_root: root, remote_root: "", error: "",
-            identity_digest: builder_task_identity_v1(task), process: process)
+            identity_digest: builder_task_identity_v1(task), process: process,
+            expected_delegated_root: expected_delegated_root)
         return match builder_transport_prune_terminal_inputs_v1(task, attempt, receipt, output_root):
             case Ok(_deleted): ""
             case Err(reason): reason
@@ -283,7 +286,7 @@ fn builder_cli_prune_success_v1(task: BuildTaskV1, receipt: BuildResultV1,
 fn builder_cli_prune_failure_v1(task: BuildTaskV1, receipt: BuildResultV1,
         run: BuildRunV1, state_root: text, source_root: text,
         output_root: text, process: BuilderProcessPortV1,
-        host_indices: Dict<text, i64> = {}) -> text:
+        host_indices: Dict<text, i64> = {}, expected_delegated_root: text = "") -> text:
     if output_root == source_root: return ""
     if val host = builder_cli_find_host_v1(run.hosts, host_indices, receipt.host_id):
         if host.transport != "local": return ""
@@ -293,7 +296,7 @@ fn builder_cli_prune_failure_v1(task: BuildTaskV1, receipt: BuildResultV1,
             attempt: task.attempt, host: host, pid: 0,
             local_root: root, remote_root: "", error: "",
             identity_digest: builder_task_identity_v1(task),
-            process: process)
+            process: process, expected_delegated_root: expected_delegated_root)
         return match builder_transport_prune_failed_inputs_v1(
                 task, attempt, receipt, source_root, output_root):
             case Ok(_deleted): ""
@@ -325,7 +328,8 @@ fn builder_cli_readmit_failures_v1(state: TaskRunnerV1, config: BuilderCliV1,
         val root = config.state + "/attempts/" + task.id + "/" + str(task.attempt) + "/" + host.id
         val attempt = BuilderAttemptV1(task_id: task.id, attempt: task.attempt,
             host: host, pid: 0, local_root: root, remote_root: "", error: "",
-            identity_digest: builder_task_identity_v1(task), process: process)
+            identity_digest: builder_task_identity_v1(task), process: process,
+            expected_delegated_root: config.linux_delegated_cgroup)
         val failure_class = builder_failure_class_v1(retained.status,
             retained.exit_code, builder_transport_reaped_v1(attempt))
         if host.transport != "local" or
@@ -385,7 +389,8 @@ fn builder_cli_run_locked_v1(run: BuildRunV1, config: BuilderCliV1, process: Bui
         Err(reason):
             print "builder: {reason}"
             return 2
-    val delegated = config.linux_delegated_cgroup != ""
+    val delegated_root = config.linux_delegated_cgroup
+    val delegated = delegated_root != ""
     var source_root = config.source_root
     if source_root == "": source_root = cwd()
     val output_root = if config.output_root == "": source_root else: config.output_root
@@ -421,7 +426,7 @@ fn builder_cli_run_locked_v1(run: BuildRunV1, config: BuilderCliV1, process: Bui
                 Ok(value): value
                 Err(_): return 2
             val root = config.state + "/attempts/" + task.id + "/" + str(task.attempt) + "/" + host.id
-            if not builder_cli_delegated_success_proof_v2(task, cached, host, root, process):
+            if not builder_cli_delegated_success_proof_v2(task, cached, host, root, process, delegated_root):
                 print "builder: delegated dependency has no exact terminal proof: {task.id}"
                 return 2
     var active: [BuilderAttemptV1] = []
@@ -458,21 +463,22 @@ fn builder_cli_run_locked_v1(run: BuildRunV1, config: BuilderCliV1, process: Bui
                             var restored = false
                             if build_runner_output_error(task, cached, observed) == "":
                                 restored = builder_cli_cached_modes_v1(task, cached, run,
-                                    config.state, output_root, process, host_indices, delegated)
+                                    config.state, output_root, process, host_indices, delegated_root)
                             else:
                                 restored = builder_cli_restore_v1(task, cached, run, config.state,
-                                    source_root, output_root, process, scv, host_indices, delegated)
+                                    source_root, output_root, process, scv, host_indices, delegated_root)
                                 if restored:
                                     observed = builder_cli_hash_outputs_v1(task, output_root, process)
                                     print "builder: {task.id} restored=verified-artifact"
                             if restored and build_runner_output_error(task, cached, observed) == "":
                                 state = build_runner_resume(state, cached, observed)
                                 if val session = database:
-                                    match session.record_cached(run, task, cached, observed, process):
+                                    match session.record_cached(run, task, cached, observed, process, delegated_root):
                                         Ok(_): pass
                                         Err(reason): state.error = reason
                                 val prune_error = if state.error == "":
-                                    builder_cli_prune_success_v1(task, cached, run, config.state, source_root, output_root, process, host_indices)
+                                    builder_cli_prune_success_v1(task, cached, run, config.state,
+                                        source_root, output_root, process, host_indices, delegated_root)
                                 else: ""
                                 if prune_error != "":
                                     prune_failed = true
@@ -485,7 +491,7 @@ fn builder_cli_run_locked_v1(run: BuildRunV1, config: BuilderCliV1, process: Bui
         if state.statuses[index] == "RUNNING":
             val task = state.tasks[index]
             if val host = builder_cli_find_host_v1(run.hosts, host_indices, state.host_ids[index]):
-                match builder_transport_recover_v1(task, host, config.state, process):
+                match builder_transport_recover_v1(task, host, config.state, process, delegated_root):
                     case Ok(attempt): active = active.push(attempt)
                     case Err(message):
                         # Earlier recovery already acquired worker authority.
@@ -596,13 +602,13 @@ fn builder_cli_run_locked_v1(run: BuildRunV1, config: BuilderCliV1, process: Bui
                                     Err(reason): state.error = reason
                         if state.error == "" and receipt.status == "OK":
                             val prune_error = builder_cli_prune_success_v1(task, receipt,
-                                run, config.state, source_root, output_root, process, host_indices)
+                                run, config.state, source_root, output_root, process, host_indices, delegated_root)
                             if prune_error != "":
                                 prune_failed = true
                                 print "builder: {task.id} terminal input cleanup failed: {prune_error}"
                         if state.error == "" and receipt.status != "OK":
                             val prune_error = builder_cli_prune_failure_v1(task, receipt,
-                                run, config.state, source_root, output_root, process, host_indices)
+                                run, config.state, source_root, output_root, process, host_indices, delegated_root)
                             if prune_error != "":
                                 prune_failed = true
                                 print "builder: {task.id} failed input cleanup deferred: {prune_error}"
@@ -639,15 +645,16 @@ fn builder_cli_run_locked_v1(run: BuildRunV1, config: BuilderCliV1, process: Bui
                         val observed = builder_cli_hash_outputs_v1(task, output_root, process)
                         if cached.status == "OK" and builder_validate_result_v1(task, cached) == "" and build_runner_output_error(task, cached, observed) == "" and
                                 builder_cli_cached_modes_v1(task, cached, run, config.state,
-                                    output_root, process, host_indices, delegated):
+                                    output_root, process, host_indices, delegated_root):
                             state = build_runner_resume(state, cached, observed)
                             wal_batch = task_journal_batch_push_v1(wal_batch, "RESUME", state.tasks[index], index, cached.host_id, "SUCCEEDED")
                             if val session = database:
-                                match session.record_cached(run, task, cached, observed, process):
+                                match session.record_cached(run, task, cached, observed, process, delegated_root):
                                     Ok(_): pass
                                     Err(reason): state.error = reason
                             val prune_error = if state.error == "":
-                                builder_cli_prune_success_v1(task, cached, run, config.state, source_root, output_root, process, host_indices)
+                                builder_cli_prune_success_v1(task, cached, run, config.state,
+                                    source_root, output_root, process, host_indices, delegated_root)
                             else: ""
                             if prune_error != "":
                                 prune_failed = true
@@ -885,7 +892,8 @@ fn builder_cli_verify_settled_locked_v1(run: BuildRunV1, resolved: BuilderCliV1,
         val root = resolved.state + "/attempts/" + task.id + "/" + str(task.attempt) + "/" + host.id
         val attempt = BuilderAttemptV1(task_id: task.id, attempt: task.attempt,
             host: host, pid: 0, local_root: root, remote_root: "", error: "",
-            identity_digest: builder_task_identity_v1(task), process: process)
+            identity_digest: builder_task_identity_v1(task), process: process,
+            expected_delegated_root: resolved.linux_delegated_cgroup)
         # A not-started receipt is not evidence of a settled index run.
         if not builder_transport_reaped_v1(attempt): return 2
         val collected = match builder_transport_collect_v1(attempt):
@@ -965,7 +973,8 @@ fn builder_cli_verify_locked_v1(run: BuildRunV1, resolved: BuilderCliV1,
             str(task.attempt) + "/" + host.id
         val attempt = BuilderAttemptV1(task_id: task.id, attempt: task.attempt,
             host: host, pid: 0, local_root: attempt_root, remote_root: "", error: "",
-            identity_digest: builder_task_identity_v1(task), process: process)
+            identity_digest: builder_task_identity_v1(task), process: process,
+            expected_delegated_root: resolved.linux_delegated_cgroup)
         if not builder_transport_reaped_v1(attempt):
             print "builder: exact terminal proof unavailable: {task.id}"
             return 1

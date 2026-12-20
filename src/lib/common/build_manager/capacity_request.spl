@@ -100,6 +100,7 @@ struct BuilderLinuxDelegatedCapacityRequestV2:
     identity_digest: text
     host_id: text
     delegated_root: text
+    worker_digest: text
 
 struct BuilderLinuxDelegatedParentReceiptV2:
     identity_digest: text
@@ -124,12 +125,14 @@ fn builder_linux_delegated_root_valid_v2(path: text) -> bool:
 fn builder_linux_delegated_capacity_request_encode_v2(value: BuilderLinuxDelegatedCapacityRequestV2) -> text:
     if not builder_digest_valid_v1(value.identity_digest) or
             not builder_identifier_valid_v1(value.host_id) or
+            not builder_digest_valid_v1(value.worker_digest) or
             not builder_linux_delegated_root_valid_v2(value.delegated_root): return ""
     BUILDER_LINUX_DELEGATED_CAPACITY_HEADER_V2 + "\n" + builder_wire_line_v1(value.identity_digest) +
-        builder_wire_line_v1(value.host_id) + builder_wire_line_v1(value.delegated_root)
+        builder_wire_line_v1(value.host_id) + builder_wire_line_v1(value.delegated_root) +
+        builder_wire_line_v1(value.worker_digest)
 
-# The worker reads the manager-written root from this request. The manager
-# must also compare it to the root selected by its run policy when settling.
+# The worker compares the root to its launch argv and the digest to its own
+# image. The manager verifies both against the bound attempt and manifest.
 fn builder_linux_delegated_capacity_request_decode_v2(payload: text,
         identity: text, host: text) -> Result<BuilderLinuxDelegatedCapacityRequestV2, text>:
     var reader = BuilderWireReaderV1.create(payload)
@@ -138,11 +141,12 @@ fn builder_linux_delegated_capacity_request_decode_v2(payload: text,
     val task_identity = reader.scalar()
     val host_id = reader.scalar()
     val delegated_root = reader.scalar()
-    val value = BuilderLinuxDelegatedCapacityRequestV2(task_identity, host_id, delegated_root)
+    val worker_digest = reader.scalar()
+    val value = BuilderLinuxDelegatedCapacityRequestV2(task_identity, host_id, delegated_root, worker_digest)
     if reader.reason != "": return Err(reader.reason)
     if builder_linux_delegated_capacity_request_encode_v2(value) != payload or
             task_identity != identity or host_id != host:
-        return Err("Linux delegated capacity request identity, host or root differs")
+        return Err("Linux delegated capacity request identity, host, root or worker differs")
     Ok(value)
 
 fn builder_linux_delegated_parent_receipt_encode_v2(value: BuilderLinuxDelegatedParentReceiptV2,
@@ -154,7 +158,8 @@ fn builder_linux_delegated_parent_receipt_encode_v2(value: BuilderLinuxDelegated
             value.inode < 1 or value.inode > 99999999999999999: return ""
     "SIMPLE-LINUX-DELEGATED-PARENT-2\n" + builder_wire_line_v1(value.identity_digest) +
         builder_wire_line_v1(value.host_id) + builder_wire_line_v1(value.path) +
-        builder_wire_line_v1(str(value.device)) + builder_wire_line_v1(str(value.inode))
+        builder_wire_line_v1(str(value.device)) + builder_wire_line_v1(str(value.inode)) +
+        builder_wire_line_v1(request.worker_digest)
 
 fn builder_linux_delegated_parent_receipt_decode_v2(payload: text,
         request: BuilderLinuxDelegatedCapacityRequestV2) -> Result<BuilderLinuxDelegatedParentReceiptV2, text>:
@@ -166,9 +171,10 @@ fn builder_linux_delegated_parent_receipt_decode_v2(payload: text,
     val path = reader.scalar()
     val device = reader.number(99999999999999999, false)
     val inode = reader.number(99999999999999999, false)
+    val worker_digest = reader.scalar()
     val value = BuilderLinuxDelegatedParentReceiptV2(task_identity, host_id, path, device, inode)
     if reader.reason != "": return Err(reader.reason)
-    if builder_linux_delegated_parent_receipt_encode_v2(value, request) != payload:
+    if worker_digest != request.worker_digest or builder_linux_delegated_parent_receipt_encode_v2(value, request) != payload:
         return Err("Linux delegated parent receipt identity, host or resource differs")
     Ok(value)
 
@@ -209,7 +215,7 @@ fn builder_linux_delegated_settlement_encode_v2(request: BuilderLinuxDelegatedCa
             not ["no-parent-owned", "linux-parent-released"].contains(disposition): return ""
     "SIMPLE-LINUX-DELEGATED-SETTLED-2\n" + builder_wire_line_v1(request.identity_digest) +
         builder_wire_line_v1(request.host_id) + builder_wire_line_v1(request.delegated_root) +
-        builder_wire_line_v1(disposition)
+        builder_wire_line_v1(request.worker_digest) + builder_wire_line_v1(disposition)
 
 export BuilderLinuxDelegatedRunPolicyV2
 export builder_linux_delegated_run_policy_encode_v2, builder_linux_delegated_run_policy_decode_v2

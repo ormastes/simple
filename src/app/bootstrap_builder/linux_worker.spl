@@ -267,7 +267,8 @@ fn builder_linux_run_in_parent_v1(task: BuildTaskV1, root: text, host: text, tra
         sleep_ms(10)
     Err("unreachable Linux owner loop")
 
-pub fn builder_linux_execute_v1(task_path: text, root: text, host: text, trace_stages: bool = false) -> i64:
+pub fn builder_linux_execute_v1(task_path: text, root: text, host: text, trace_stages: bool = false,
+        expected_delegated_root: text = "") -> i64:
     if not builder_linux_absolute_v1(root) or task_path != root + "/request.sdn" or
             not builder_identifier_valid_v1(host): return 2
     val task = match builder_read_task_v1(task_path):
@@ -280,18 +281,26 @@ pub fn builder_linux_execute_v1(task_path: text, root: text, host: text, trace_s
     if diagnostic == "": diagnostic = builder_linux_verify_inputs_v1(task, root)
     val identity = builder_task_identity_v1(task)
     var delegated: BuilderLinuxDelegatedCapacityRequestV2? = None
-    var can_certify_no_child = true
+    var can_certify_no_child = expected_delegated_root == ""
     match file_read_regular_no_follow_bounded(root + "/capacity.request.sdn", 16384):
         Ok(payload):
-            if payload.starts_with(BUILDER_LINUX_DELEGATED_CAPACITY_HEADER_V2 + "\n"):
+            if expected_delegated_root != "":
                 match builder_linux_delegated_capacity_request_decode_v2(payload, identity, host):
                     Ok(request):
-                        delegated = Some(request)
-                        if diagnostic == "" and task.memory_policy != "enforce":
-                            diagnostic = "delegated capacity requires enforced task memory"
+                        if request.delegated_root != expected_delegated_root:
+                            diagnostic = "Linux delegated capacity request differs from worker launch root"
+                        elif _linux_worker_sha_mismatch("/proc/self/exe", request.worker_digest):
+                            diagnostic = "running Linux delegated worker differs from manifest digest"
+                        else:
+                            delegated = Some(request)
+                            can_certify_no_child = true
+                            if diagnostic == "" and task.memory_policy != "enforce":
+                                diagnostic = "delegated capacity requires enforced task memory"
                     Err(reason):
-                        can_certify_no_child = false
                         if diagnostic == "": diagnostic = reason
+            elif payload.starts_with(BUILDER_LINUX_DELEGATED_CAPACITY_HEADER_V2 + "\n"):
+                can_certify_no_child = false
+                if diagnostic == "": diagnostic = "Linux delegated request has no matching worker launch option"
             elif diagnostic == "":
                 match builder_capacity_request_decode_v1(payload, identity, host):
                     Ok(_): pass
@@ -332,7 +341,7 @@ fn main() -> i64:
     val raw = get_args()
     var args: [text] = []
     for index in 1..raw.len(): args = args.push(raw[index])
-    val cli = builder_cli_parse_v1(args)
+    val cli = builder_cli_parse_v1(args, true)
     if cli.error != "":
         print "linux worker: {cli.error}"
         return 2
@@ -340,7 +349,7 @@ fn main() -> i64:
         print "bootstrap-builder-linux-worker worker --request FILE --attempt-root DIR --host ID [--trace-stages]"
         return 0
     if cli.command != "worker": return 2
-    builder_linux_execute_v1(cli.request, cli.attempt_root, cli.host, cli.trace_stages)
+    builder_linux_execute_v1(cli.request, cli.attempt_root, cli.host, cli.trace_stages, cli.linux_delegated_cgroup)
 
 export builder_linux_execute_v1, builder_linux_terminal_outcome_v1
 export builder_linux_parse_required_memory_v1, builder_linux_required_memory_v1
