@@ -186,6 +186,130 @@ fn _rendered_byte_range_v1(rendered: text, start: i64, end: i64) -> [u8]:
 fn _path_semantics_v1(value: i64) -> PathSemanticsV1:
     if value == 2: PathSemanticsV1.CaseFoldedNfc else: PathSemanticsV1.CaseSensitiveNfc
 
+pub const SUMMARY_PUBLISH_BATCH_MAX_V1: i64 = 4096
+
+pub struct SummaryPublishEntryV1:
+    summary: PublicSummaryV1
+    ast_digest: text
+    provenance: text
+
+struct _PreparedSummaryRowV1:
+    id: text
+    snapshot_id: text
+    repository: text
+    logical_path: text
+    semantics: i64
+    canonical_hex: text
+    rendered: text
+    virtual_text_digest: text
+    ast_digest: text
+    provenance: text
+
+fn _dir_projection_id_v1(snapshot: text, repository: text, directory: text) -> text:
+    "{snapshot}\u0000{repository}\u0000{directory}"
+
+fn _ancestor_directories_v1(logical_path: text) -> [text]:
+    var dirs: [text] = [""]
+    val size = logical_path.byte_len()
+    var idx = 0
+    while idx < size:
+        if logical_path.byte_at(idx) == 47:
+            dirs.push(logical_path.slice(0, idx))
+        idx = idx + 1
+    dirs
+
+fn _encode_dir_paths_v1(paths: [text]) -> text:
+    var parts: [text] = []
+    for p in paths:
+        parts.push("{p.byte_len()}:{p};")
+    parts.join("")
+
+fn _decode_dir_paths_v1(blob: text) -> Result<[text], text>:
+    var out: [text] = []
+    val total = blob.byte_len()
+    var cursor = 0
+    while cursor < total:
+        var colon = cursor
+        while colon < total and blob.byte_at(colon) != 58:
+            val b = blob.byte_at(colon)
+            if b < 48 or b > 57:
+                return Err("corrupt directory projection length")
+            colon = colon + 1
+        if colon == cursor or colon >= total:
+            return Err("corrupt directory projection framing")
+        val plen = blob.slice(cursor, colon).to_int() ?? -1
+        if plen <= 0:
+            return Err("corrupt directory projection path length")
+        val start = colon + 1
+        val end = start + plen
+        if end >= total or blob.byte_at(end) != 59:
+            return Err("corrupt directory projection terminator")
+        out.push(blob.slice(start, end))
+        cursor = end + 1
+    Ok(out)
+
+fn _insert_sorted_unique_path_v1(paths: [text], candidate: text) -> [text]:
+    var out: [text] = []
+    var inserted = false
+    for existing in paths:
+        if existing == candidate:
+            return paths
+        if not inserted and candidate < existing:
+            out.push(candidate)
+            inserted = true
+        out.push(existing)
+    if not inserted:
+        out.push(candidate)
+    out
+
+fn _remove_sorted_path_v1(paths: [text], target: text) -> [text]:
+    var out: [text] = []
+    for existing in paths:
+        if existing != target:
+            out.push(existing)
+    out
+
+fn _prepared_row_same_v1(left: _PreparedSummaryRowV1, right: _PreparedSummaryRowV1) -> bool:
+    left.snapshot_id == right.snapshot_id and
+        left.repository == right.repository and
+        left.logical_path == right.logical_path and
+        left.canonical_hex == right.canonical_hex and
+        left.rendered == right.rendered and
+        left.virtual_text_digest == right.virtual_text_digest and
+        left.ast_digest == right.ast_digest and
+        left.provenance == right.provenance
+
+fn _prepare_summary_entry_v1(entry: SummaryPublishEntryV1) -> Result<_PreparedSummaryRowV1, text>:
+    val summary = entry.summary
+    val ast_digest = entry.ast_digest
+    val provenance = entry.provenance
+    if (not logical_source_path_valid_v1(summary.logical_path) or not _lower_hex_digest_v1(summary.snapshot_id) or
+            not _lower_hex_digest_v1(summary.logical_path.repository_namespace_digest) or
+            not _lower_hex_digest_v1(ast_digest) or provenance != "generated/untrusted;public-only"):
+        return Err("summary projection identity is invalid")
+    val canonical = canonical_public_summary_encode_v1(summary)
+    val decoded = canonical_public_summary_decode_v1(canonical)
+    if canonical.len() == 0 or not decoded.ok: return Err("canonical public summary is invalid")
+    val rendered = render_public_summary_tldr_v1(summary)
+    if sha256_text("simple.public.summary.text.v1\u0000" + rendered) != summary.virtual_text_digest:
+        return Err("public summary virtual text digest mismatch")
+    val semantics = match summary.logical_path.path_semantics:
+        case PathSemanticsV1.CaseSensitiveNfc: 1
+        case PathSemanticsV1.CaseFoldedNfc: 2
+    val id = "{summary.snapshot_id}\u0000{summary.logical_path.repository_namespace_digest}\u0000{summary.logical_path.module_relative_utf8}"
+    Ok(_PreparedSummaryRowV1(
+        id: id,
+        snapshot_id: summary.snapshot_id,
+        repository: summary.logical_path.repository_namespace_digest,
+        logical_path: summary.logical_path.module_relative_utf8,
+        semantics: semantics,
+        canonical_hex: _hex_bytes_v1(canonical),
+        rendered: rendered,
+        virtual_text_digest: summary.virtual_text_digest,
+        ast_digest: ast_digest,
+        provenance: provenance,
+    ))
+
 pub class SummaryStoreV1:
     db: PureDatabase
 
@@ -207,53 +331,130 @@ pub class SummaryStoreV1:
 
     me _init() -> Result<(), text>:
         match self.db.exec("CREATE TABLE IF NOT EXISTS summary_projection_v1 (id TEXT PRIMARY KEY, snapshot TEXT, repository TEXT, logical_path TEXT, path_semantics INTEGER, summary_bytes TEXT, rendered_bytes TEXT, content_digest TEXT, ast_digest TEXT, provenance TEXT)", []):
+            case Ok(_): pass
+            case Err(error): return Err(error.message())
+        match self.db.exec("CREATE TABLE IF NOT EXISTS summary_directory_projection_v1 (id TEXT PRIMARY KEY, snapshot TEXT, paths_blob TEXT)", []):
+            case Ok(_): pass
+            case Err(error): return Err(error.message())
+        val dir_check = match self.db.query("SELECT id FROM summary_directory_projection_v1 LIMIT 1", []):
+            case Ok(rows): rows
+            case Err(error): return Err(error.message())
+        if dir_check.len() == 0:
+            val legacy_rows = match self.db.query("SELECT snapshot, repository, logical_path FROM summary_projection_v1 ORDER BY logical_path ASC", []):
+                case Ok(rows): rows
+                case Err(error): return Err(error.message())
+            for legacy in legacy_rows:
+                val snap = legacy.get_text("snapshot") ?? ""
+                val repo = legacy.get_text("repository") ?? ""
+                val lpath = legacy.get_text("logical_path") ?? ""
+                if snap != "" and repo != "" and lpath != "":
+                    self._add_directory_projections(snap, repo, lpath)?
+        Ok(())
+
+    me _add_directory_projections(snapshot: text, repository: text, logical_path: text) -> Result<(), text>:
+        for dir in _ancestor_directories_v1(logical_path):
+            val dir_id = _dir_projection_id_v1(snapshot, repository, dir)
+            val existing = match self.db.query("SELECT * FROM summary_directory_projection_v1 WHERE id = ?", [DbValue.Text(value: dir_id)]):
+                case Ok(rows): rows
+                case Err(error): return Err(error.message())
+            if existing.len() == 0:
+                val encoded = _encode_dir_paths_v1([logical_path])
+                match self.db.exec("INSERT INTO summary_directory_projection_v1 VALUES (?, ?, ?)",
+                    [DbValue.Text(value: dir_id), DbValue.Text(value: snapshot), DbValue.Text(value: encoded)]):
+                    case Ok(_): pass
+                    case Err(error): return Err(error.message())
+            else:
+                val current_blob = existing[0].get_text("paths_blob") ?? ""
+                val current_paths = _decode_dir_paths_v1(current_blob)?
+                val updated_paths = _insert_sorted_unique_path_v1(current_paths, logical_path)
+                val encoded = _encode_dir_paths_v1(updated_paths)
+                if encoded != current_blob:
+                    match self.db.exec("UPDATE summary_directory_projection_v1 SET paths_blob = ? WHERE id = ?",
+                        [DbValue.Text(value: encoded), DbValue.Text(value: dir_id)]):
+                        case Ok(_): pass
+                        case Err(error): return Err(error.message())
+        Ok(())
+
+    me _remove_directory_projections(snapshot: text, repository: text, logical_path: text) -> Result<(), text>:
+        for dir in _ancestor_directories_v1(logical_path):
+            val dir_id = _dir_projection_id_v1(snapshot, repository, dir)
+            val existing = match self.db.query("SELECT * FROM summary_directory_projection_v1 WHERE id = ?", [DbValue.Text(value: dir_id)]):
+                case Ok(rows): rows
+                case Err(error): return Err(error.message())
+            if existing.len() > 0:
+                val current_blob = existing[0].get_text("paths_blob") ?? ""
+                val current_paths = _decode_dir_paths_v1(current_blob)?
+                val remaining = _remove_sorted_path_v1(current_paths, logical_path)
+                if remaining.len() == 0:
+                    match self.db.delete_by_key("summary_directory_projection_v1", "id", DbValue.Text(value: dir_id)):
+                        case Ok(_): pass
+                        case Err(error): return Err(error.message())
+                else:
+                    val encoded = _encode_dir_paths_v1(remaining)
+                    if encoded != current_blob:
+                        match self.db.exec("UPDATE summary_directory_projection_v1 SET paths_blob = ? WHERE id = ?",
+                            [DbValue.Text(value: encoded), DbValue.Text(value: dir_id)]):
+                            case Ok(_): pass
+                            case Err(error): return Err(error.message())
+        Ok(())
+
+    # Publish a bounded generation batch of public summaries and checkpoint once.
+    # All entries are validated and checked for immutable identity conflicts
+    # before any table mutation occurs.
+    me publish_batch(entries: [SummaryPublishEntryV1]) -> Result<(), text>:
+        if entries.len() > SUMMARY_PUBLISH_BATCH_MAX_V1:
+            return Err("summary publish batch bound rejected")
+        if entries.len() == 0:
+            return Ok(())
+        var to_insert: [_PreparedSummaryRowV1] = []
+        var seen_by_id: Dict<text, _PreparedSummaryRowV1> = {}
+        for entry in entries:
+            val prepared = _prepare_summary_entry_v1(entry)?
+            if seen_by_id.contains_key(prepared.id):
+                if not _prepared_row_same_v1(seen_by_id[prepared.id], prepared):
+                    return Err("summary projection immutable identity conflict")
+                continue
+            val existing = match self.db.query("SELECT * FROM summary_projection_v1 WHERE id = ?", [DbValue.Text(value: prepared.id)]):
+                case Ok(rows): rows
+                case Err(error): return Err(error.message())
+            if existing.len() > 1:
+                return Err("summary projection identity is not unique")
+            if existing.len() == 1:
+                val row = existing[0]
+                val same = (row.get_text("snapshot") == Some(prepared.snapshot_id) and
+                    row.get_text("repository") == Some(prepared.repository) and
+                    row.get_text("logical_path") == Some(prepared.logical_path) and
+                    row.get_text("summary_bytes") == Some(prepared.canonical_hex) and
+                    row.get_text("rendered_bytes") == Some(prepared.rendered) and
+                    row.get_text("content_digest") == Some(prepared.virtual_text_digest) and
+                    row.get_text("ast_digest") == Some(prepared.ast_digest) and
+                    row.get_text("provenance") == Some(prepared.provenance))
+                if not same:
+                    return Err("summary projection immutable identity conflict")
+                seen_by_id[prepared.id] = prepared
+                continue
+            seen_by_id[prepared.id] = prepared
+            to_insert.push(prepared)
+        if to_insert.len() == 0:
+            return Ok(())
+        for prepared in to_insert:
+            val values = [DbValue.Text(value: prepared.id), DbValue.Text(value: prepared.snapshot_id),
+                DbValue.Text(value: prepared.repository), DbValue.Text(value: prepared.logical_path),
+                DbValue.Integer(value: prepared.semantics), DbValue.Text(value: prepared.canonical_hex),
+                DbValue.Text(value: prepared.rendered), DbValue.Text(value: prepared.virtual_text_digest),
+                DbValue.Text(value: prepared.ast_digest), DbValue.Text(value: prepared.provenance)]
+            match self.db.exec("INSERT INTO summary_projection_v1 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", values):
+                case Ok(_): pass
+                case Err(error): return Err(error.message())
+            self._add_directory_projections(prepared.snapshot_id, prepared.repository, prepared.logical_path)?
+        match self.db.checkpoint():
             case Ok(_): Ok(())
             case Err(error): Err(error.message())
 
     # Called only by the admitted compile projection path. PureDatabase remains
     # disposable: canonical summary bytes and AST digest name immutable CAS data.
     me publish(summary: PublicSummaryV1, ast_digest: text, provenance: text) -> Result<(), text>:
-        if (not logical_source_path_valid_v1(summary.logical_path) or not _lower_hex_digest_v1(summary.snapshot_id) or
-                not _lower_hex_digest_v1(summary.logical_path.repository_namespace_digest) or
-                not _lower_hex_digest_v1(ast_digest) or provenance != "generated/untrusted;public-only"):
-            return Err("summary projection identity is invalid")
-        val canonical = canonical_public_summary_encode_v1(summary)
-        val decoded = canonical_public_summary_decode_v1(canonical)
-        if canonical.len() == 0 or not decoded.ok: return Err("canonical public summary is invalid")
-        val rendered = render_public_summary_tldr_v1(summary)
-        if sha256_text("simple.public.summary.text.v1\u0000" + rendered) != summary.virtual_text_digest:
-            return Err("public summary virtual text digest mismatch")
-        val semantics = match summary.logical_path.path_semantics:
-            case PathSemanticsV1.CaseSensitiveNfc: 1
-            case PathSemanticsV1.CaseFoldedNfc: 2
-        val id = "{summary.snapshot_id}\u0000{summary.logical_path.repository_namespace_digest}\u0000{summary.logical_path.module_relative_utf8}"
-        val existing = match self.db.query("SELECT * FROM summary_projection_v1 WHERE id = ?", [DbValue.Text(value: id)]):
-            case Ok(rows): rows
-            case Err(error): return Err(error.message())
-        if existing.len() > 1: return Err("summary projection identity is not unique")
-        if existing.len() == 1:
-            val row = existing[0]
-            val same = (row.get_text("snapshot") == Some(summary.snapshot_id) and
-                row.get_text("repository") == Some(summary.logical_path.repository_namespace_digest) and
-                row.get_text("logical_path") == Some(summary.logical_path.module_relative_utf8) and
-                row.get_text("summary_bytes") == Some(_hex_bytes_v1(canonical)) and
-                row.get_text("rendered_bytes") == Some(rendered) and
-                row.get_text("content_digest") == Some(summary.virtual_text_digest) and
-                row.get_text("ast_digest") == Some(ast_digest) and row.get_text("provenance") == Some(provenance))
-            if same: return Ok(())
-            return Err("summary projection immutable identity conflict")
-        val values = [DbValue.Text(value: id), DbValue.Text(value: summary.snapshot_id),
-            DbValue.Text(value: summary.logical_path.repository_namespace_digest),
-            DbValue.Text(value: summary.logical_path.module_relative_utf8), DbValue.Integer(value: semantics),
-            DbValue.Text(value: _hex_bytes_v1(canonical)), DbValue.Text(value: rendered),
-            DbValue.Text(value: summary.virtual_text_digest), DbValue.Text(value: ast_digest),
-            DbValue.Text(value: provenance)]
-        match self.db.exec("INSERT INTO summary_projection_v1 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", values):
-            case Ok(_):
-                match self.db.checkpoint():
-                    case Ok(_): Ok(())
-                    case Err(error): Err(error.message())
-            case Err(error): Err(error.message())
+        self.publish_batch([SummaryPublishEntryV1(summary: summary, ast_digest: ast_digest, provenance: provenance)])
 
     me row(snapshot: text, repository: text, path: text) -> Result<DbRow?, SummaryErrorV1>:
         val id = "{snapshot}\u0000{repository}\u0000{path}"
@@ -282,20 +483,37 @@ pub class SummaryStoreV1:
         Ok(Some(rows[0]))
 
     me rows(snapshot: text, repository: text, directory: text) -> Result<[DbRow], SummaryErrorV1>:
-        val candidates = match self.db.query("SELECT * FROM summary_projection_v1 WHERE snapshot = ? ORDER BY logical_path ASC", [DbValue.Text(value: snapshot)]):
+        val dir_id = _dir_projection_id_v1(snapshot, repository, directory)
+        val dir_rows = match self.db.query("SELECT * FROM summary_directory_projection_v1 WHERE id = ?", [DbValue.Text(value: dir_id)]):
             case Ok(value): value
-            case Err(_): return Err(_summary_error_v1(SummaryErrorCodeV1.SummaryCorrupt, "summary projection list failed"))
+            case Err(_): return Err(_summary_error_v1(SummaryErrorCodeV1.SummaryCorrupt, "summary directory projection query failed"))
+        if dir_rows.len() == 0:
+            return Ok([])
+        if dir_rows.len() != 1:
+            return Err(_summary_error_v1(SummaryErrorCodeV1.SummaryCorrupt, "summary directory projection identity is not unique"))
+        val blob = dir_rows[0].get_text("paths_blob") ?? ""
+        val paths = match _decode_dir_paths_v1(blob):
+            case Ok(values): values
+            case Err(_): return Err(_summary_error_v1(SummaryErrorCodeV1.SummaryCorrupt, "summary directory projection corrupt"))
         val prefix = if directory == "": "" else: directory + "/"
         var result: [DbRow] = []
-        for row in candidates:
+        for expected_path in paths:
+            val row_id = "{snapshot}\u0000{repository}\u0000{expected_path}"
+            val fetched = match self.db.query("SELECT * FROM summary_projection_v1 WHERE id = ?", [DbValue.Text(value: row_id)]):
+                case Ok(values): values
+                case Err(_): return Err(_summary_error_v1(SummaryErrorCodeV1.SummaryCorrupt, "summary projection list failed"))
+            if fetched.len() != 1:
+                return Err(_summary_error_v1(SummaryErrorCodeV1.SummaryCorrupt, "summary directory projection dangling row"))
+            val row = fetched[0]
             val row_repository = row.get_text("repository")?
             val row_path = row.get_text("logical_path")?
-            if row_repository == repository and (prefix == "" or row_path.starts_with(prefix)):
-                if (not _logical_path_valid_v1(repository, row_path) or
-                        not _lower_hex_digest_v1(row.get_text("content_digest")?) or
-                        row.get_text("provenance")? != "generated/untrusted;public-only"):
-                    return Err(_summary_error_v1(SummaryErrorCodeV1.SummaryCorrupt, "summary list row failed verification"))
-                result.push(row)
+            if (row_repository != repository or row_path != expected_path or
+                    not (prefix == "" or row_path.starts_with(prefix)) or
+                    not _logical_path_valid_v1(repository, row_path) or
+                    not _lower_hex_digest_v1(row.get_text("content_digest")?) or
+                    row.get_text("provenance")? != "generated/untrusted;public-only"):
+                return Err(_summary_error_v1(SummaryErrorCodeV1.SummaryCorrupt, "summary list row failed verification"))
+            result.push(row)
         Ok(result)
 
     # Deletes rebuildable catalog rows only; immutable CAS objects are outside
@@ -304,7 +522,7 @@ pub class SummaryStoreV1:
         if max_deletes < 0 or max_deletes > 1024: return Err("summary cleanup bound rejected")
         for snapshot in live_snapshots:
             if not _lower_hex_digest_v1(snapshot): return Err("summary cleanup snapshot is invalid")
-        val rows = match self.db.query("SELECT id, snapshot FROM summary_projection_v1 ORDER BY id ASC", []):
+        val rows = match self.db.query("SELECT id, snapshot, repository, logical_path FROM summary_projection_v1 ORDER BY id ASC", []):
             case Ok(value): value
             case Err(error): return Err(error.message())
         var deleted: i64 = 0
@@ -312,8 +530,14 @@ pub class SummaryStoreV1:
             if deleted >= max_deletes: break
             val snapshot = row.get_text("snapshot")?
             if not live_snapshots.contains(snapshot):
-                match self.db.delete_by_key("summary_projection_v1", "id", DbValue.Text(value: row.get_text("id")?)):
-                    case Ok(count): deleted = deleted + count
+                val row_id = row.get_text("id")?
+                val repo = row.get_text("repository") ?? ""
+                val lpath = row.get_text("logical_path") ?? ""
+                match self.db.delete_by_key("summary_projection_v1", "id", DbValue.Text(value: row_id)):
+                    case Ok(count):
+                        deleted = deleted + count
+                        if count > 0 and repo != "" and lpath != "":
+                            self._remove_directory_projections(snapshot, repo, lpath)?
                     case Err(error): return Err(error.message())
         if deleted > 0:
             match self.db.checkpoint():

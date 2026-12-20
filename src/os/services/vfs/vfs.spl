@@ -8,6 +8,7 @@
 # from applications and routes to the appropriate filesystem driver.
 
 use os.kernel.types.fs_types.{FileDescriptor, FileFlags, MountPoint, FsNode, FsNodeKind, DirEntry}
+use os.kernel.types.credential_types.{TaskCredentials, dac_check_access}
 use os.kernel.fs.vfs_handle_table.{VfsHandleTable, VFS_HANDLE_NO_MOUNT}
 use os.ai_cli_js_node_contract.{AiCliManifest, ai_cli_vfs_file_decision}
 use os.kernel.loader.container_namespace.{ContainerNamespaceView, container_view_rootless, container_view_create, container_view_allows_path}
@@ -85,13 +86,20 @@ class VfsManager:
     # an omitted defaulted field nil-fills to 3 on the JIT, which would read as
     # a live-but-garbage view.
     container_view: ContainerNamespaceView?
+    active_cred: TaskCredentials?
 
 impl VfsManager:
     static fn new() -> VfsManager:
-        VfsManager(mounts: [], next_fd: 3, ai_cli_manifest: nil, handles: VfsHandleTable.new(), container_view: nil)  # 0=stdin, 1=stdout, 2=stderr
+        VfsManager(mounts: [], next_fd: 3, ai_cli_manifest: nil, handles: VfsHandleTable.new(), container_view: nil, active_cred: None)  # 0=stdin, 1=stdout, 2=stderr
 
     static fn with_ai_cli_manifest(manifest: AiCliManifest) -> VfsManager:
-        VfsManager(mounts: [], next_fd: 3, ai_cli_manifest: manifest, handles: VfsHandleTable.new(), container_view: nil)
+        VfsManager(mounts: [], next_fd: 3, ai_cli_manifest: manifest, handles: VfsHandleTable.new(), container_view: nil, active_cred: None)
+
+    me set_caller_credentials(cred: TaskCredentials):
+        self.active_cred = Some(cred)
+
+    me clear_caller_credentials():
+        self.active_cred = None
 
     me set_ai_cli_manifest(manifest: AiCliManifest):
         self.ai_cli_manifest = manifest
@@ -282,6 +290,15 @@ impl VfsManager:
             return Err("no filesystem mounted for path: {path}")
         val entry = self.mounts[mount_index]
         val relative = self.strip_mount_prefix(path, entry.point.path)
+        if self.active_cred.is_some():
+            val cred = self.active_cred.unwrap()
+            val stat_result = entry.fs.stat(relative)
+            if stat_result.is_ok():
+                val node = stat_result.unwrap()
+                val want_read = flags.read or (not flags.write and not flags.append and not flags.truncate)
+                val want_write = flags.write or flags.append or flags.truncate
+                if not dac_check_access(cred, node.owner, node.group, node.permissions, want_read, want_write, false):
+                    return Err("permission denied (EACCES): {path}")
         val result = entry.fs.open(relative, flags)
         if result.is_err():
             return Err(result.unwrap_err())

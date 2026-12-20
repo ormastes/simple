@@ -722,30 +722,31 @@ fn _gh_binary(explicit: text) -> text:
         return clean
     "gh"
 
-fn _fetch_github_releases_json(clean_repo: text, limit: i64, github_cli: text) -> Result<text, text>:
+pub fn sdk_uses_public_github_https(repo: text, github_cli: text) -> bool:
+    str_to_lower(repo.trim()) == DEFAULT_TOOLS_GH_REPO and github_cli.trim() == ""
+
+fn _fetch_github_releases_json(clean_repo: text, limit: i64, github_cli: text, public_https: bool = false) -> Result<text, text>:
     val bounded_limit = if limit < 1: 20 elif limit > 100: 100 else: limit
     val endpoint = "repos/{clean_repo}/releases?per_page={bounded_limit}"
-    val gh_cmd = _gh_binary(github_cli)
-    val gh_res = process_run_bounded(gh_cmd,
-        ["api", "--hostname", "github.com", "--method", "GET", endpoint], 30000, 4194304)
-    val gh_out = gh_res.0
-    val gh_err = gh_res.1
-    val gh_code = gh_res.2
-    if gh_code == 0:
-        return Ok(gh_out)
-    if github_cli.trim() != "":
-        val detail = if gh_err.trim() != "": gh_err.trim() else: "exit {gh_code}"
-        return Err("GitHub CLI '{gh_cmd}' failed querying {clean_repo} releases: {detail}")
+    if not public_https or github_cli.trim() != "":
+        val gh_cmd = _gh_binary(github_cli)
+        val (gh_out, gh_err, gh_code) = process_run_bounded(gh_cmd,
+            ["api", "--hostname", "github.com", "--method", "GET", endpoint], 30000, 4194304)
+        if gh_code == 0:
+            return Ok(gh_out)
+        if github_cli.trim() != "":
+            val detail = if gh_err.trim() != "": gh_err.trim() else: "exit {gh_code}"
+            return Err("GitHub CLI '{gh_cmd}' failed querying {clean_repo} releases: {detail}")
     val api_url = "https://api.github.com/{endpoint}"
     val curl_res = process_run_bounded("curl",
-        ["-fsSL", "-H", "Accept: application/vnd.github+json", "-H", "User-Agent: simple-pkg-tools", api_url],
+        ["--disable", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "-H", "Accept: application/vnd.github+json", "-H", "User-Agent: simple-pkg-tools", api_url],
         30000, 4194304)
     val curl_out = curl_res.0
     val curl_err = curl_res.1
     val curl_code = curl_res.2
     if curl_code != 0:
         val detail = if curl_err.trim() != "": curl_err.trim() else: "exit {curl_code}"
-        return Err("Failed to query GitHub releases for {clean_repo} via gh and curl: {detail}")
+        return Err("Failed to query public GitHub releases for {clean_repo}: {detail}")
     Ok(curl_out)
 
 @allow(primitive_api) # reason: bounded release list page size (1..100) for GitHub API pagination
@@ -769,7 +770,7 @@ pub fn list_github_sdk_releases_raw(
     channel_mode: SpmPrereleaseModeV1 = SpmPrereleaseModeV1.Disallow
 ) -> Result<[GithubToolsReleaseEntry], text>:
     val clean_repo = validate_gh_repo(repo)?
-    val raw_json = _fetch_github_releases_json(clean_repo, limit, github_cli)?
+    val raw_json = _fetch_github_releases_json(clean_repo, limit, github_cli, sdk_uses_public_github_https(clean_repo, github_cli))?
     _parse_github_releases_json(raw_json, "simple", channel_mode, false)
 
 @allow(primitive_api) # reason: bounded release list page size (1..100) for GitHub API pagination
@@ -978,6 +979,14 @@ pub fn download_github_release_asset(repo: text, tag: text, asset_name: text, de
     val clean_asset = validate_tool_binary_name(asset_name)?
     _download_github_asset(clean_repo, clean_tag, clean_asset, dest_dir, github_cli)
 
+pub fn download_github_sdk_release_asset(repo: text, tag: text, asset_name: text, dest_dir: text, github_cli: text) -> Result<text, text>:
+    val clean_repo = validate_gh_repo(repo)?
+    val clean_tag = validate_gh_tools_tag(tag)?
+    val clean_asset = validate_tool_binary_name(asset_name)?
+    if sdk_uses_public_github_https(clean_repo, github_cli):
+        return _download_public_github_asset(clean_repo, clean_tag, clean_asset, dest_dir + "/" + clean_asset)
+    _download_github_asset(clean_repo, clean_tag, clean_asset, dest_dir, github_cli)
+
 fn _download_github_asset(repo: text, tag: text, asset_name: text, dest_dir: text, github_cli: text) -> Result<text, text>:
     val dest_path = dest_dir + "/" + asset_name
     val gh_cmd = _gh_binary(github_cli)
@@ -990,9 +999,12 @@ fn _download_github_asset(repo: text, tag: text, asset_name: text, dest_dir: tex
     if github_cli.trim() != "":
         val detail = if gh_err.trim() != "": gh_err.trim() else: "exit {gh_code}"
         return Err("GitHub CLI '{gh_cmd}' failed downloading '{asset_name}' from {repo}@{tag}: {detail}")
+    _download_public_github_asset(repo, tag, asset_name, dest_path)
+
+fn _download_public_github_asset(repo: text, tag: text, asset_name: text, dest_path: text) -> Result<text, text>:
     val url = tools_github_download_url(repo, tag, asset_name)?
     val curl_dl = process_run("curl",
-        ["-fsSL", "--retry", "3", "-o", dest_path, url])
+        ["--disable", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--retry", "3", "-o", dest_path, url])
     val curl_err = curl_dl.1
     val curl_code = curl_dl.2
     if curl_code != 0 or not file_exists(dest_path):

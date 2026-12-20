@@ -3,7 +3,7 @@
 - **Date:** 2026-08-07
 - **Severity:** medium (planning/tracking, not a product defect) — U4.4/U4.5 of
   `doc/03_plan/ui/testing/wm_gui_web_system_test_coverage_plan_2026-08-07.md`
-Status: OPEN (P3) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
+Status: OPEN (P3) — 2026-12-20 rel100-bug-lane-3: bounded closure slice added (27/27 passing, sabotage-verified); coverage NOT re-measured
 
 ## What changed this session
 
@@ -103,3 +103,14 @@ Added `test/01_unit/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_r
 `fb_blend_const_row_opacity`). Seed interpreter: executed=6 passed=6. Sabotage-verified: flipping the `fb_put` bound
 and the `clip_intersect` comparison failed 2 of 6; source reverted. Coverage was not re-measured, so the 40/54/42/35 %
 figures above still stand and none of the 90/90/85/85 % targets is claimed. 2026-12-17 status update: **deferred** (planning/tracking, not a product defect; see shard bug_blockers).
+
+## 2026-12-20 rel100-bug-lane-3 closure slice (stays `open`, coverage NOT re-measured)
+
+Added 4 sabotage-verified closure specs (27 passing examples, Linux aarch64, `bin/local/simple` sha256 `8fa24ec3f70f7103e1b59f238edf6d55e88568f2faa5bcbda5d64ee35d58eb11`, `--mode=interpreter`, `MemoryMax=4G`):
+
+- `test/01_unit/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_core_sparse_and_prune_coverage_closure_spec.spl`: 10/10
+- `test/01_unit/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_layout_closure_spec.spl`: 4/4
+- `test/01_unit/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_paint_layout_draw_ir_coverage_closure_spec.spl`: 6/6
+- `test/01_unit/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_paint_primitives_borders_coverage_closure_spec.spl`: 7/7
+
+Coverage percentages were **not** re-measured in this lane because `bin/local/simple` is the Rust bootstrap seed (no `SIMPLE_COVERAGE` probe emission). The last measured figures (40/54/42/35% vs 90/90/85/85% targets) remain unchanged, and no target is claimed. Linked TODO `#1395` remains open in `todo_db.sdn`.

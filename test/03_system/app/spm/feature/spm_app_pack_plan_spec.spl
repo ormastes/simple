@@ -1,0 +1,54 @@
+# @manual_section: primary
+# @req REQ-SPM-APP-PACK-001
+# @cover src/app/package/mobile_cli.spl 80%
+"""Plan a mobile application from its descriptor without starting a build."""
+
+use std.spec.*
+use std.io_runtime.{file_exists}
+use app.package.mobile_cli.{parse_mobile_package_args, run_mobile_package_cli}
+
+val fixture = "test/03_system/app/spm/feature/fixtures/app_pack"
+
+describe "SPM mobile app packaging":
+    it "plans a Tauri APK with the shared Android adapter":
+        step("Read the app descriptor and request an APK instead of the descriptor's AAB")
+        val out_dir = "{fixture}/plan-output"
+        val plan = run_mobile_package_cli(["--target=android", "--renderer=tauri", "--format=apk",
+            "--manifest={fixture}/mobile.sdn", "--out-dir={out_dir}", "--dry-run"], true)
+        step("Inspect the backend, artifact path and Gradle task without staging an artifact")
+        expect(plan.exit_code).to_equal(0)
+        expect(plan.backend_label).to_equal("tauri-webview")
+        expect(plan.output_artifact).to_equal("{out_dir}/android/com.simple.apppack-1.2.3-debug.apk")
+        expect(plan.commands.join("\n")).to_contain(":app:assembleDebug")
+        expect(file_exists("{out_dir}/android/build.gradle.kts")).to_equal(false)
+
+    it "plans an iOS simulator .app with the shared Apple adapter":
+        step("Use the same descriptor to plan a Tauri simulator artifact")
+        val plan = run_mobile_package_cli(["--target=ios", "--renderer=tauri", "--format=app",
+            "--manifest={fixture}/mobile.sdn", "--dry-run"], true)
+        expect(plan.exit_code).to_equal(0)
+        expect(plan.backend_label).to_equal("tauri-webview")
+        expect(plan.output_artifact).to_end_with("/com.simple.apppack-1.2.3-debug.app")
+        expect(plan.commands.join("\n")).to_contain("-sdk iphonesimulator")
+
+    it "rejects requests outside the implemented planning route":
+        step("Request an actual build, a renderer without mobile web packaging, and a mismatched format")
+        val build = run_mobile_package_cli(["--target=android", "--renderer=tauri", "--manifest={fixture}/mobile.sdn"], true)
+        val renderer = run_mobile_package_cli(["--target=android", "--renderer=pure_simple", "--dry-run"], true)
+        val format = run_mobile_package_cli(["--target=android", "--renderer=tauri", "--format=ipa",
+            "--manifest={fixture}/mobile.sdn", "--dry-run"], true)
+        expect(build.exit_code).to_equal(1)
+        expect(build.summary).to_contain("requires --dry-run")
+        expect(renderer.exit_code).to_equal(1)
+        expect(renderer.summary).to_contain("no SPM mobile packaging adapter")
+        expect(format.exit_code).to_equal(1)
+        expect(format.summary).to_contain("Android packaging format must be")
+
+    it "requires a real mobile descriptor and keeps the package GUI flag":
+        step("Request a missing descriptor through SPM and parse the existing native GUI option")
+        val missing = run_mobile_package_cli(["--target=ios", "--renderer=tauri",
+            "--manifest={fixture}/missing.sdn", "--dry-run"], true)
+        expect(missing.exit_code).to_equal(1)
+        expect(missing.summary).to_contain("Mobile manifest not found")
+        val legacy = parse_mobile_package_args(["--target", "ios", "--gui", "native", "--dry-run"])
+        expect(legacy.is_ok()).to_equal(true)

@@ -1,0 +1,349 @@
+# Epoch-scoped workbook evaluation context and dirty-cell recalculation helper.
+#
+# Keeps custom function provider bindings, origin-cell state, cycle/depth flags,
+# and dirty-cell tracking inside a workbook-owned context instead of mutating
+# `function_registry.spl`'s process-global singleton. Two simultaneous workbooks
+# can therefore bind distinct same-named providers (e.g. `RATE`) and evaluate
+# cleanly without cross-talk or global state leakage.
+
+use app.office.sheets.cell.{Cell, CellValue, CellRef, parse_cell_ref, cell_ref_to_string, cell_display_text, default_style}
+use app.office.sheets.cell_ref.{parse_range, expand_range_refs}
+use app.office.sheets.spreadsheet.{Sheet}
+use app.office.sheets.function_registry.{SheetFunctionDescriptor, SheetFunctionRegistry}
+use app.office.sheets.formula.{evaluate_formula}
+use app.office.file_formats.{recalculate_formula_cells}
+use common.office.number.{office_parse_signed_decimal_f64}
+
+struct DirtyRecalcResult:
+    sheet: Sheet
+    evaluated_count: i64
+    evaluated_refs: [text]
+    skipped_count: i64
+    used_full_fallback: bool
+
+class WorkbookEvalContext:
+    workbook_id: text
+    epoch: i64
+    origin_key: text
+    visiting_cells: [text]
+    cycle_hit: bool
+    depth_bound_hit: bool
+    providers: SheetFunctionRegistry
+    dirty_cells: [text]
+
+    static fn new(workbook_id: text) -> WorkbookEvalContext:
+        WorkbookEvalContext(
+            workbook_id: workbook_id,
+            epoch: 0,
+            origin_key: "",
+            visiting_cells: [],
+            cycle_hit: false,
+            depth_bound_hit: false,
+            providers: SheetFunctionRegistry.new(),
+            dirty_cells: []
+        )
+
+    me advance_epoch() -> i64:
+        """Advance the workbook evaluation epoch and clear transient eval flags."""
+        me.epoch = me.epoch + 1
+        me.origin_key = ""
+        me.visiting_cells = []
+        me.cycle_hit = false
+        me.depth_bound_hit = false
+        me.epoch
+
+    me bind_provider(descriptor: SheetFunctionDescriptor,
+                     evaluator: fn([[f64]], Sheet) -> Result<CellValue, text>) -> bool:
+        """Bind a provider function scoped exclusively to this workbook context.
+        Never mutates the process-global `sheet_function_registry` singleton."""
+        var reg = me.providers
+        val ok = reg.register(descriptor, evaluator)
+        me.providers = reg
+        ok
+
+    fn has_provider(name: text) -> bool:
+        me.providers.has(name)
+
+    fn provider_ids() -> [text]:
+        me.providers.function_ids()
+
+    fn evaluate_provider(name: text, args: [[f64]], sheet: Sheet) -> Result<CellValue, text>:
+        var reg = me.providers
+        reg.evaluate(name, args, sheet)
+
+    me mark_dirty(ref_str: text):
+        val key = ref_str.upper()
+        if not me.dirty_cells.contains(key):
+            me.dirty_cells = me.dirty_cells.push(key)
+
+    me mark_dirty_range(range_expr: text):
+        val range_opt = parse_range(range_expr)
+        match range_opt:
+            case Some(rng):
+                val refs = expand_range_refs(rng)
+                for r in refs:
+                    me.mark_dirty(r)
+            case None:
+                me.mark_dirty(range_expr)
+
+    me clear_dirty():
+        me.dirty_cells = []
+
+    me evaluate_formula_in_context(expr: text, sheet: Sheet) -> CellValue:
+        """Evaluate a formula expression using this workbook's epoch-scoped
+        providers first, without mutating process-global registries. Falls back
+        to the standard `evaluate_formula` engine for built-in formulas."""
+        val trimmed = expr.trim()
+        val body = if trimmed.starts_with("="): trimmed.substring(1).trim() else: trimmed
+        val open_idx = body.index_of("(")
+        val close_idx = _last_index_of(body, ")")
+        if open_idx > 0 and close_idx == body.byte_len() - 1:
+            val fn_name = body.slice(0, open_idx).trim().upper()
+            if me.providers.has(fn_name):
+                val args_text = body.slice(open_idx + 1, close_idx).trim()
+                val args = _parse_context_call_args(args_text, sheet)
+                var reg = me.providers
+                match reg.evaluate(fn_name, args, sheet):
+                    case Ok(v):
+                        return v
+                    case Err(msg):
+                        return CellValue.ErrorVal(message: msg)
+        evaluate_formula(expr, sheet)
+
+    me recalc_dirty(sheet: Sheet, extra_dirty: [text]) -> DirtyRecalcResult:
+        """Recalculate only the transitive dependent closure of dirty cells
+        (both queued `me.dirty_cells` and `extra_dirty`) using this context's
+        epoch-scoped providers."""
+        var roots: [text] = []
+        for r in me.dirty_cells:
+            val k = r.upper()
+            if not roots.contains(k):
+                roots.push(k)
+        for r in extra_dirty:
+            val k = r.upper()
+            if not roots.contains(k):
+                roots.push(k)
+        me.clear_dirty()
+        recalc_dirty_cells_with_context(me, sheet, roots)
+
+fn _last_index_of(s: text, needle: text) -> i32:
+    val n_bytes = needle.byte_len()
+    val s_bytes = s.byte_len()
+    if n_bytes == 0 or n_bytes > s_bytes:
+        return -1
+    var found: i32 = -1
+    var i: i32 = 0
+    while i + n_bytes <= s_bytes:
+        if s.slice(i, i + n_bytes) == needle:
+            found = i
+        i = i + 1
+    found
+
+fn _parse_context_call_args(args_text: text, sheet: Sheet) -> [[f64]]:
+    if args_text == "":
+        return []
+    val parts = args_text.split(",")
+    var args: [[f64]] = []
+    for raw in parts:
+        val tok = raw.trim()
+        if tok == "":
+            continue
+        if tok.contains(":"):
+            match parse_range(tok):
+                case Some(rng):
+                    var vals: [f64] = []
+                    for ref_str in expand_range_refs(rng):
+                        vals.push(_cell_to_f64(sheet.get_cell(ref_str)))
+                    args.push(vals)
+                case None:
+                    args.push([0.0])
+        elif parse_cell_ref(tok).is_some():
+            args.push([_cell_to_f64(sheet.get_cell(tok))])
+        else:
+            args.push([office_parse_signed_decimal_f64(tok)])
+    args
+
+fn _cell_to_f64(cell: Cell) -> f64:
+    match cell.value:
+        case CellValue.NumberVal(v): v
+        case CellValue.BoolVal(b): if b: 1.0 else: 0.0
+        case CellValue.FormulaVal(_, disp): office_parse_signed_decimal_f64(disp)
+        case CellValue.TextVal(t): office_parse_signed_decimal_f64(t)
+        case _: 0.0
+
+fn _extract_formula_refs(expr: text) -> [text]:
+    """Extract uppercase cell references (and expanded ranges) mentioned in a
+    formula expression so dirty-closure propagation finds dependents."""
+    var refs: [text] = []
+    val upper = expr.upper()
+    var i: i32 = 0
+    while i < upper.len():
+        val ch = upper.slice(i, i + 1)
+        if ch >= "A" and ch <= "Z":
+            var j = i
+            while j < upper.len():
+                val cj = upper.slice(j, j + 1)
+                val is_alnum = (cj >= "A" and cj <= "Z") or (cj >= "0" and cj <= "9")
+                if not is_alnum:
+                    break
+                j = j + 1
+            val token = upper.slice(i, j)
+            # Check for range token A1:B3
+            if j < upper.len() and upper.slice(j, j + 1) == ":":
+                var k = j + 1
+                while k < upper.len():
+                    val ck = upper.slice(k, k + 1)
+                    val is_alnum2 = (ck >= "A" and ck <= "Z") or (ck >= "0" and ck <= "9")
+                    if not is_alnum2:
+                        break
+                    k = k + 1
+                val range_str = upper.slice(i, k)
+                match parse_range(range_str):
+                    case Some(rng):
+                        for r in expand_range_refs(rng):
+                            if not refs.contains(r):
+                                refs.push(r)
+                    case None:
+                        pass_do_nothing("not a valid cell range")
+                i = k
+                continue
+            # Ignore function names immediately followed by '('
+            val is_call = j < upper.len() and upper.slice(j, j + 1) == "("
+            if not is_call and parse_cell_ref(token).is_some():
+                if not refs.contains(token):
+                    refs.push(token)
+            i = j
+        else:
+            i = i + 1
+    refs
+
+pub fn compute_dirty_closure(sheet: Sheet, dirty_roots: [text]) -> [text]:
+    """Compute the transitive list of formula cell refs affected by `dirty_roots`."""
+    var formula_keys: [text] = []
+    for k in sheet.cells.keys():
+        val c = sheet.get_cell(k)
+        match c.value:
+            case CellValue.FormulaVal(_, _):
+                formula_keys.push(k.upper())
+            case _:
+                pass_do_nothing("non-formula cell")
+    var dirty_set: [text] = []
+    var queue: [text] = []
+    for r in dirty_roots:
+        val key = r.upper()
+        if not dirty_set.contains(key):
+            dirty_set.push(key)
+            queue.push(key)
+    var q_idx: i64 = 0
+    while q_idx < queue.len():
+        val target = queue[q_idx]
+        q_idx = q_idx + 1
+        for fk in formula_keys:
+            if not dirty_set.contains(fk):
+                val fc = sheet.get_cell(fk)
+                match fc.value:
+                    case CellValue.FormulaVal(expr, _):
+                        val deps = _extract_formula_refs(expr)
+                        if deps.contains(target):
+                            dirty_set.push(fk)
+                            queue.push(fk)
+                    case _:
+                        pass_do_nothing("non-formula cell")
+    var affected_formulas: [text] = []
+    for fk in formula_keys:
+        if dirty_set.contains(fk):
+            affected_formulas.push(fk)
+    affected_formulas
+
+fn _is_array_or_spill_formula(expr: text) -> bool:
+    val u = expr.upper()
+    u.contains("SEQUENCE(") or u.contains("TRANSPOSE(") or u.contains("UNIQUE(") or u.contains("SORT(") or u.contains("FILTER(")
+
+pub fn recalc_dirty_cells(sheet: Sheet, dirty_roots: [text]) -> DirtyRecalcResult:
+    """Recalculate only the formula cells transitively depending on `dirty_roots`.
+    Falls back safely to `recalculate_formula_cells` if a dirty formula uses
+    dynamic-array spills or is part of a cycle."""
+    var ctx = WorkbookEvalContext.new("default")
+    recalc_dirty_cells_with_context(ctx, sheet, dirty_roots)
+
+pub fn recalc_dirty_cells_with_context(mut ctx: WorkbookEvalContext, sheet: Sheet, dirty_roots: [text]) -> DirtyRecalcResult:
+    """Recalculate only the dirty formula closure, evaluating context-bound
+    providers from `ctx` without mutating process-global state."""
+    var all_formulas: i64 = 0
+    for k in sheet.cells.keys():
+        match sheet.get_cell(k).value:
+            case CellValue.FormulaVal(_, _):
+                all_formulas = all_formulas + 1
+            case _:
+                pass_do_nothing("non-formula cell")
+    val closure = compute_dirty_closure(sheet, dirty_roots)
+    if closure.len() == 0:
+        return DirtyRecalcResult(
+            sheet: sheet,
+            evaluated_count: 0,
+            evaluated_refs: [],
+            skipped_count: all_formulas,
+            used_full_fallback: false
+        )
+    # Safety: spill/array formulas and self/mutual cycles use full topological recalc.
+    for fk in closure:
+        match sheet.get_cell(fk).value:
+            case CellValue.FormulaVal(expr, _):
+                if _is_array_or_spill_formula(expr):
+                    val full = recalculate_formula_cells(sheet)
+                    return DirtyRecalcResult(
+                        sheet: full,
+                        evaluated_count: all_formulas,
+                        evaluated_refs: closure,
+                        skipped_count: 0,
+                        used_full_fallback: true
+                    )
+            case _:
+                pass_do_nothing("non-formula")
+    # Simple dependency-aware passes bounded by closure size.
+    var work = sheet
+    var pass_idx: i64 = 0
+    val max_passes = closure.len() + 1
+    var saw_cycle = false
+    while pass_idx < max_passes:
+        var changed = false
+        for fk in closure:
+            val fc = work.get_cell(fk)
+            match fc.value:
+                case CellValue.FormulaVal(expr, old_disp):
+                    val deps = _extract_formula_refs(expr)
+                    if deps.contains(fk):
+                        saw_cycle = true
+                        break
+                    val val_res = ctx.evaluate_formula_in_context(expr, work)
+                    val disp = cell_display_text(Cell(value: val_res, style: fc.style))
+                    if disp.contains("#CIRC!"):
+                        saw_cycle = true
+                        break
+                    if disp != old_disp:
+                        changed = true
+                    work.set_cell(fk, Cell(
+                        value: CellValue.FormulaVal(expr: expr, cached_display: disp),
+                        style: fc.style
+                    ))
+                case _:
+                    pass_do_nothing("non-formula")
+        if saw_cycle or not changed:
+            break
+        pass_idx = pass_idx + 1
+    if saw_cycle:
+        val full = recalculate_formula_cells(sheet)
+        return DirtyRecalcResult(
+            sheet: full,
+            evaluated_count: all_formulas,
+            evaluated_refs: closure,
+            skipped_count: 0,
+            used_full_fallback: true
+        )
+    DirtyRecalcResult(
+        sheet: work,
+        evaluated_count: closure.len(),
+        evaluated_refs: closure,
+        skipped_count: all_formulas - closure.len(),
+        used_full_fallback: false
+    )

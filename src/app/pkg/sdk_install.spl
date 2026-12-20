@@ -25,7 +25,7 @@ use app.pkg.tools_gh.{
     default_tools_cache_dir,
     default_tools_repo,
     detect_host_tools_platform,
-    download_github_release_asset,
+    download_github_sdk_release_asset,
     list_github_sdk_releases_raw,
     tools_host_data_dir,
     tools_tar_command,
@@ -46,6 +46,7 @@ use std.nogc_sync_mut.io.file_ops.{
     file_is_regular_no_follow,
     file_read_regular_no_follow_bounded,
     file_rename,
+    file_size,
     secure_temp_dir
 }
 use std.nogc_sync_mut.io.process_ops.{process_run, process_run_bounded}
@@ -340,7 +341,7 @@ pub fn load_sdk_manifest_for_request_v1(
             index_obj.manifest_asset.trim()
         else:
             DOWNLOADS_MANIFEST_ASSET_V1
-        val dl_res = download_github_release_asset(repo, target_tag, m_asset, tmp_dl, req.github_cli)
+        val dl_res = download_github_sdk_release_asset(repo, target_tag, m_asset, tmp_dl, req.github_cli)
         match dl_res:
             case Err(msg):
                 dir_remove_all(tmp_dl)
@@ -541,7 +542,7 @@ pub fn install_sdk_from_manifest_v1(req: SdkInstallRequestV1) -> Result<SdkInsta
         val dl_cache_dir = cache_dir + "/" + manifest.release_tag
         val cached_archive = dl_cache_dir + "/" + row.asset_name
         var used_cache = false
-        if not req.force and file_exists(cached_archive):
+        if not req.force and file_is_regular_no_follow(cached_archive) and file_size(cached_archive) == row.byte_length:
             match compute_file_sha256(cached_archive):
                 case Ok(cached_sha):
                     if str_to_lower(cached_sha) == receipt.archive_sha256:
@@ -549,11 +550,16 @@ pub fn install_sdk_from_manifest_v1(req: SdkInstallRequestV1) -> Result<SdkInsta
                             used_cache = true
                 case Err(_): ()
         if not used_cache:
-            match download_github_release_asset(repo, manifest.release_tag, row.asset_name, scratch_dir, req.github_cli):
+            match download_github_sdk_release_asset(repo, manifest.release_tag, row.asset_name, scratch_dir, req.github_cli):
                 case Ok(_): ()
                 case Err(msg):
                     dir_remove_all(scratch_dir)
                     return Err("Failed downloading SDK archive '{row.asset_name}': {msg}")
+
+    val actual_length = file_size(scratch_archive)
+    if actual_length != row.byte_length:
+        dir_remove_all(scratch_dir)
+        return Err("SDK archive byte length mismatch for '{row.asset_name}': expected {row.byte_length}, got {actual_length}")
 
     val actual_sha = match compute_file_sha256(scratch_archive):
         case Ok(d): str_to_lower(d.trim())

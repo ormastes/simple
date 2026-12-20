@@ -1,0 +1,65 @@
+#!/bin/sh
+set -eu
+
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+. "$script_dir/../lib/host.shs"
+packager="$script_dir/../release/package-freebsd-pkg.shs"
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/simple-freebsd-pkg-test.XXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+trap 'exit 1' HUP INT TERM
+sdk_name=simple-sdk-1.0.0-rc.77-freebsd-x86_64
+sdk="$work/$sdk_name"
+mkdir -p "$sdk/bin" "$sdk/src/lib"
+cat > "$sdk/SDK_INVENTORY.sdn" <<'EOF'
+version: 1.0.0-rc.77
+profile: sdk
+platform: freebsd-x86_64
+variant: release
+cap_spm: bin/spm
+EOF
+printf '#!/bin/sh\nprintf "spm v1.0.0\\n"\n' > "$work/spm"
+for binary in simple simple-runtime simple_build_runner simple_test_runner spm; do
+  install -m 0755 "$work/spm" "$sdk/bin/$binary"
+done
+printf 'fn ping(): "pong"\n' > "$sdk/src/lib/ping.spl"
+
+archive="$work/sdk.spk"
+tar -czf "$archive" -C "$work" "$sdk_name"
+digest=$(host_sha256_file "$archive")
+sh "$packager" sdk 1.0.0-rc.77 14 "$archive" "$digest" --stage-out "$work/sdk-stage"
+staged="$work/sdk-stage/root/usr/local"
+manifest="$work/sdk-stage/metadata/+MANIFEST"
+plist="$work/sdk-stage/metadata/plist"
+cmp "$sdk/src/lib/ping.spl" "$staged/libexec/simple-sdk/src/lib/ping.spl"
+cmp "$sdk/bin/spm" "$staged/bin/spm"
+grep -Fxq '/usr/local/bin/spm' "$plist"
+grep -Fxq '@conflict simple-spm-*' "$plist"
+grep -Fxq 'abi: "FreeBSD:14:amd64"' "$manifest"
+grep -Fq "simple_payload_sha256: \"$digest\"" "$manifest"
+echo "PASS: SDK package stages its complete payload and both commands"
+
+digest=$(host_sha256_file "$work/spm")
+sh "$packager" spm 1.0.0 14 "$work/spm" "$digest" --stage-out "$work/spm-stage"
+cmp "$work/spm" "$work/spm-stage/root/usr/local/bin/spm"
+grep -Fxq '@conflict simple-sdk-*' "$work/spm-stage/metadata/plist"
+[ ! -e "$work/spm-stage/root/usr/local/bin/simple" ]
+echo "PASS: standalone package stages only SPM"
+
+invalid_digest=$(printf '%064d' 0)
+if sh "$packager" spm 1.0.0 14 "$work/spm" "$invalid_digest" --stage-out "$work/reject-digest" > "$work/digest.log" 2>&1; then
+  echo "FAIL: staging accepted an incorrect payload digest" >&2
+  exit 1
+fi
+grep -Fq 'payload digest mismatch' "$work/digest.log"
+[ ! -e "$work/reject-digest" ]
+rm "$sdk/bin/spm"
+tar -czf "$archive" -C "$work" "$sdk_name"
+digest=$(host_sha256_file "$archive")
+if sh "$packager" sdk 1.0.0-rc.77 14 "$archive" "$digest" --stage-out "$work/reject-sdk" > "$work/sdk.log" 2>&1; then
+  echo "FAIL: staging accepted an SDK without standalone SPM" >&2
+  exit 1
+fi
+grep -Fq 'SDK is missing executable spm' "$work/sdk.log"
+[ ! -e "$work/reject-sdk" ]
+echo "PASS: invalid inputs leave no staged install"

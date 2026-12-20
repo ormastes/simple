@@ -1,0 +1,380 @@
+#![allow(primitive_api)] # SimpleOS color profile, mixed-DPI topology, and Korean font fallback service uses primitive coordinates/scales
+
+# SimpleOS P2 Display, Color & Fonts Service (D22)
+# MDSOC+: user-space service layer reusing os.services.extension_job_journal.
+#
+# Provides:
+#   - ICC output profile registration and assignment with generation safety
+#   - Mixed-DPI multi-monitor topology and logical<->physical coordinate mapping
+#   - Korean Hangul font fallback chain resolution
+#   - Primary monitor unplug relocating all windows and dialogs into surviving primary
+
+use os.services.extension_job_journal.{
+    JobKey, JobPrecondition, DurableJobJournal
+}
+
+val COLOR_ALLOWED_SCALES: [i32] = [100, 125, 150, 175, 200, 250, 300]
+
+enum RenderingIntent:
+    Perceptual
+    RelativeColorimetric
+    Saturation
+    AbsoluteColorimetric
+
+struct IccColorProfile:
+    profile_id: text
+    name: text
+    gamut: text
+    white_point_k: u32
+    gamma_x100: u32
+    intent: RenderingIntent
+    is_calibrated: bool
+    icc_digest: text
+
+struct MonitorTopologyNode:
+    output_id: text
+    name: text
+    connected: bool
+    primary: bool
+    generation: u64
+    physical_width: u32
+    physical_height: u32
+    pos_x: i32
+    pos_y: i32
+    scale_pct: i32
+    assigned_profile_id: text
+
+struct FontFallbackEntry:
+    font_id: text
+    family_name: text
+    covers_latin: bool
+    covers_hangul: bool
+    covers_cjk: bool
+    covers_symbol: bool
+
+struct DesktopWindowRect:
+    window_id: text
+    title: text
+    is_dialog: bool
+    parent_window_id: text
+    output_id: text
+    x: i32
+    y: i32
+    width: i32
+    height: i32
+
+struct RelocationRecord:
+    window_id: text
+    is_dialog: bool
+    from_output_id: text
+    to_output_id: text
+    new_x: i32
+    new_y: i32
+    new_width: i32
+    new_height: i32
+
+struct UnplugResult:
+    removed_output_id: text
+    new_primary_output_id: text
+    relocated_count: i64
+    relocations: [RelocationRecord]
+
+struct ColorPreviewInfo:
+    output_id: text
+    profile_id: text
+    gamut: text
+    intent: RenderingIntent
+    logical_width: i32
+    logical_height: i32
+    scale_pct: i32
+
+class ColorProfileService:
+    """Manages ICC output profiles, mixed-DPI topology, Korean font fallback, and monitor unplug recovery."""
+    journal: DurableJobJournal
+    profiles: [IccColorProfile]
+    monitors: [MonitorTopologyNode]
+    font_chain: [FontFallbackEntry]
+    windows: [DesktopWindowRect]
+    relocation_log: [RelocationRecord]
+    next_req_seq: u64
+
+    static fn new() -> ColorProfileService:
+        ColorProfileService(
+            journal: DurableJobJournal.new(),
+            profiles: [],
+            monitors: [],
+            font_chain: [],
+            windows: [],
+            relocation_log: [],
+            next_req_seq: 1u64
+        )
+
+    fn _find_profile(profile_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.profiles.len():
+            if self.profiles[i].profile_id == profile_id:
+                return i
+            i = i + 1
+        -1
+
+    fn _find_monitor(output_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.monitors.len():
+            if self.monitors[i].output_id == output_id:
+                return i
+            i = i + 1
+        -1
+
+    fn _find_window(window_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.windows.len():
+            if self.windows[i].window_id == window_id:
+                return i
+            i = i + 1
+        -1
+
+    fn _is_allowed_scale(scale_pct: i32) -> bool:
+        var i: i64 = 0
+        while i < COLOR_ALLOWED_SCALES.len():
+            if COLOR_ALLOWED_SCALES[i] == scale_pct:
+                return true
+            i = i + 1
+        false
+
+    me _record_job(target_id: text, op: text, digest: text, generation: u64) -> bool:
+        val req_id = "color-" + self.next_req_seq.to_text()
+        self.next_req_seq = self.next_req_seq + 1u64
+        val key = JobKey(target_id: target_id, owner_id: "display_service", operation_id: op, request_id: req_id)
+        val pre = JobPrecondition(resource_id: target_id, generation: generation, data_revision: 1u64, policy_revision: 1u64)
+        val sub = self.journal.submit(key, digest, pre, "color-profile-v1", "pkg:desktop.color", 5000u64, generation, 1u64, 1u64)
+        if not sub.accepted:
+            return false
+        self.journal.mark_committed(sub.job_id, target_id, 2u64)
+        true
+
+    me register_profile(profile: IccColorProfile):
+        val idx = self._find_profile(profile.profile_id)
+        if idx >= 0:
+            self.profiles[idx] = profile
+            return
+        self.profiles.push(profile)
+
+    me register_monitor(node: MonitorTopologyNode) -> Result<MonitorTopologyNode, text>:
+        if not self._is_allowed_scale(node.scale_pct):
+            return Err("invalid_scale_pct")
+        val idx = self._find_monitor(node.output_id)
+        if idx >= 0:
+            self.monitors[idx] = node
+            return Ok(node)
+        self.monitors.push(node)
+        Ok(node)
+
+    me assign_icc_profile(output_id: text, profile_id: text, expected_generation: u64) -> Result<ColorPreviewInfo, text>:
+        val m_idx = self._find_monitor(output_id)
+        if m_idx < 0:
+            return Err("monitor_not_found")
+        val p_idx = self._find_profile(profile_id)
+        if p_idx < 0:
+            return Err("profile_not_found")
+        var mon = self.monitors[m_idx]
+        if not mon.connected:
+            return Err("monitor_disconnected")
+        if mon.generation != expected_generation:
+            return Err("stale_monitor_generation")
+        val prof = self.profiles[p_idx]
+        mon.assigned_profile_id = profile_id
+        self.monitors[m_idx] = mon
+        self._record_job(output_id, "display.assign_icc", prof.icc_digest, mon.generation)
+        val lw = (mon.physical_width.to_i32() * 100) / mon.scale_pct
+        val lh = (mon.physical_height.to_i32() * 100) / mon.scale_pct
+        Ok(ColorPreviewInfo(
+            output_id: mon.output_id,
+            profile_id: prof.profile_id,
+            gamut: prof.gamut,
+            intent: prof.intent,
+            logical_width: lw,
+            logical_height: lh,
+            scale_pct: mon.scale_pct
+        ))
+
+    fn logical_to_physical(output_id: text, logical_px: i32) -> Result<i32, text>:
+        val idx = self._find_monitor(output_id)
+        if idx < 0:
+            return Err("monitor_not_found")
+        val mon = self.monitors[idx]
+        Ok((logical_px * mon.scale_pct + 50) / 100)
+
+    fn physical_to_logical(output_id: text, physical_px: i32) -> Result<i32, text>:
+        val idx = self._find_monitor(output_id)
+        if idx < 0:
+            return Err("monitor_not_found")
+        val mon = self.monitors[idx]
+        Ok((physical_px * 100) / mon.scale_pct)
+
+    fn logical_bounds(output_id: text) -> Result<DesktopWindowRect, text>:
+        val idx = self._find_monitor(output_id)
+        if idx < 0:
+            return Err("monitor_not_found")
+        val mon = self.monitors[idx]
+        val lw = (mon.physical_width.to_i32() * 100) / mon.scale_pct
+        val lh = (mon.physical_height.to_i32() * 100) / mon.scale_pct
+        Ok(DesktopWindowRect(
+            window_id: "__bounds__",
+            title: mon.name,
+            is_dialog: false,
+            parent_window_id: "",
+            output_id: mon.output_id,
+            x: mon.pos_x,
+            y: mon.pos_y,
+            width: lw,
+            height: lh
+        ))
+
+    me set_font_fallback_chain(entries: [FontFallbackEntry]) -> Result<i64, text>:
+        if entries.len() == 0:
+            return Err("empty_font_chain")
+        var has_hangul = false
+        var i: i64 = 0
+        while i < entries.len():
+            if entries[i].covers_hangul:
+                has_hangul = true
+            i = i + 1
+        if not has_hangul:
+            return Err("missing_hangul_fallback")
+        self.font_chain = entries
+        Ok(entries.len())
+
+    fn resolve_font_for_script(script_kind: text) -> Result<FontFallbackEntry, text>:
+        var i: i64 = 0
+        while i < self.font_chain.len():
+            val entry = self.font_chain[i]
+            if script_kind == "hangul" and entry.covers_hangul:
+                return Ok(entry)
+            if script_kind == "latin" and entry.covers_latin:
+                return Ok(entry)
+            if script_kind == "cjk" and entry.covers_cjk:
+                return Ok(entry)
+            if script_kind == "symbol" and entry.covers_symbol:
+                return Ok(entry)
+            i = i + 1
+        Err("no_matching_font_in_chain")
+
+    me track_window(win: DesktopWindowRect):
+        val idx = self._find_window(win.window_id)
+        if idx >= 0:
+            self.windows[idx] = win
+            return
+        self.windows.push(win)
+
+    fn get_window(window_id: text) -> Option<DesktopWindowRect>:
+        val idx = self._find_window(window_id)
+        if idx < 0:
+            return None
+        Some(self.windows[idx])
+
+    fn get_primary_monitor() -> Option<MonitorTopologyNode>:
+        var i: i64 = 0
+        while i < self.monitors.len():
+            if self.monitors[i].connected and self.monitors[i].primary:
+                return Some(self.monitors[i])
+            i = i + 1
+        None
+
+    me unplug_monitor(output_id: text) -> Result<UnplugResult, text>:
+        val removed_idx = self._find_monitor(output_id)
+        if removed_idx < 0:
+            return Err("monitor_not_found")
+        var removed = self.monitors[removed_idx]
+        if not removed.connected:
+            return Err("already_disconnected")
+        val was_primary = removed.primary
+        removed.connected = false
+        removed.primary = false
+        removed.generation = removed.generation + 1u64
+        self.monitors[removed_idx] = removed
+
+        var target_idx: i64 = -1
+        var i: i64 = 0
+        while i < self.monitors.len():
+            if self.monitors[i].connected and self.monitors[i].primary:
+                target_idx = i
+            i = i + 1
+        if target_idx < 0:
+            i = 0
+            while i < self.monitors.len():
+                if self.monitors[i].connected and target_idx < 0:
+                    target_idx = i
+                i = i + 1
+        if target_idx < 0:
+            return Err("no_surviving_monitor")
+
+        var target = self.monitors[target_idx]
+        if was_primary:
+            target.primary = true
+            self.monitors[target_idx] = target
+
+        val tw = (target.physical_width.to_i32() * 100) / target.scale_pct
+        val th = (target.physical_height.to_i32() * 100) / target.scale_pct
+        val min_x = target.pos_x
+        val min_y = target.pos_y
+        val max_x = target.pos_x + tw
+        val max_y = target.pos_y + th
+
+        var relocated: [RelocationRecord] = []
+        i = 0
+        while i < self.windows.len():
+            var w = self.windows[i]
+            if w.output_id == output_id:
+                var new_w = w.width
+                var new_h = w.height
+                if new_w > tw:
+                    new_w = tw
+                if new_h > th:
+                    new_h = th
+                var new_x = min_x + 24
+                var new_y = min_y + 24
+                if w.is_dialog:
+                    new_x = min_x + (tw - new_w) / 2
+                    new_y = min_y + (th - new_h) / 2
+                if new_x < min_x:
+                    new_x = min_x
+                if new_y < min_y:
+                    new_y = min_y
+                if new_x + new_w > max_x:
+                    new_x = max_x - new_w
+                if new_y + new_h > max_y:
+                    new_y = max_y - new_h
+
+                val old_out = w.output_id
+                w.output_id = target.output_id
+                w.x = new_x
+                w.y = new_y
+                w.width = new_w
+                w.height = new_h
+                self.windows[i] = w
+
+                val rec = RelocationRecord(
+                    window_id: w.window_id,
+                    is_dialog: w.is_dialog,
+                    from_output_id: old_out,
+                    to_output_id: target.output_id,
+                    new_x: new_x,
+                    new_y: new_y,
+                    new_width: new_w,
+                    new_height: new_h
+                )
+                relocated.push(rec)
+                self.relocation_log.push(rec)
+            i = i + 1
+
+        self._record_job(target.output_id, "display.unplug_recover", output_id, target.generation)
+        Ok(UnplugResult(
+            removed_output_id: output_id,
+            new_primary_output_id: target.output_id,
+            relocated_count: relocated.len(),
+            relocations: relocated
+        ))
+
+export COLOR_ALLOWED_SCALES, RenderingIntent, IccColorProfile, MonitorTopologyNode
+export FontFallbackEntry, DesktopWindowRect, RelocationRecord, UnplugResult
+export ColorPreviewInfo, ColorProfileService

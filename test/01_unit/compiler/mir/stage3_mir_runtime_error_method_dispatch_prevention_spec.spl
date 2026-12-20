@@ -1,0 +1,89 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# Stage 3 MIR MethodCall vs enum-constructor dispatch and >62-local prevention
+
+Prevents regressions on the MIR `MethodCall` lowering boundary behind
+doc/08_tracking/bug/stage3_mir_runtime_error_trace_segv_2026-08-15.md:
+1. High-local-ID functions (> 64 locals, exceeding the crash log's local IDs
+   20, 57, and 62) intermixing `CompileResult.RuntimeError(...)` payload
+   constructors, unit enum variants, static methods, and instance method calls
+   lower cleanly with intact local types and span restoration.
+2. `expr_dispatch.spl` routes `try_lower_declared_enum_static_call` before
+   `lower_method_call` without nested enum matching inside `case MethodCall`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+
+fn _high_local_runtime_error_source() -> text:
+    var body = (
+        "enum Outcome:\n" +
+        "    Cancelled\n" +
+        "    RuntimeError(text)\n" +
+        "    OkCode(i64)\n\n" +
+        "class Tracker:\n" +
+        "    count: i64\n\n" +
+        "impl Tracker:\n" +
+        "    static fn empty() -> Tracker:\n" +
+        "        return Tracker(count: 0)\n" +
+        "    me record(msg: text) -> Outcome:\n" +
+        "        self.count = self.count + 1\n" +
+        "        if msg == \"\":\n" +
+        "            return Outcome.Cancelled\n" +
+        "        return Outcome.RuntimeError(msg)\n\n" +
+        "fn stress_sixty_four_locals(seed: i64) -> Outcome:\n" +
+        "    var tr = Tracker.empty()\n"
+    )
+    var i = 0
+    while i < 24:
+        body = body + "    val r_{i} = tr.record(\"step_{i}\")\n"
+        body = body + "    val e_{i} = Outcome.RuntimeError(\"direct_{i}\")\n"
+        i = i + 1
+    body = body + (
+        "    if tr.count == 24 + seed:\n" +
+        "        return Outcome.OkCode(tr.count)\n" +
+        "    return e_23\n"
+    )
+    body
+
+describe "Stage 3 MIR RuntimeError method dispatch and >62-local prevention":
+    it "lowers >64 locals mixing RuntimeError constructors, unit variants, static and mutating methods":
+        val src = _high_local_runtime_error_source()
+        val parsed = parse_full_frontend(src, "rt_err_locals.spl", "rt_err_locals", Logger(level: 0))
+        var hl = HirLowering.with_filename("rt_err_locals.spl")
+        val hir = hl.lower_module(parsed)
+        expect(hl.errors.len()).to_equal(0)
+
+        var ml = MirLowering.new(hir.symbols)
+        val mir = ml.lower_module(hir)
+        var fatal_errors: [text] = []
+        for err in ml.errors:
+            if err.fatal:
+                fatal_errors = fatal_errors.push(err.message)
+        expect(fatal_errors).to_equal([])
+
+        var max_locals = 0
+        for fn_val in mir.functions.values():
+            if fn_val.name.ends_with("stress_sixty_four_locals"):
+                max_locals = fn_val.locals.len()
+        expect(max_locals).to_be_greater_than(62)
+
+    it "intercepts declared enum static constructors before lower_method_call in its own frame":
+        val dispatch_src = file_read("src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl") ?? ""
+        val static_enum_src = file_read("src/compiler/50.mir/_MirLoweringExpr/static_enum_receiver_owner.spl") ?? ""
+
+        val arm_pos = dispatch_src.index_of("case MethodCall(receiver, method, args, resolution):")
+        val enum_guard_pos = dispatch_src.index_of("self.try_lower_declared_enum_static_call(receiver, method, args, resolution)")
+        val lower_call_pos = dispatch_src.index_of("self.lower_method_call(\n                    receiver, method, args, resolution,")
+        expect(arm_pos).to_be_greater_than(-1)
+        expect(enum_guard_pos).to_be_greater_than(arm_pos)
+        expect(lower_call_pos).to_be_greater_than(enum_guard_pos)
+        expect(static_enum_src).to_contain("me try_lower_declared_enum_static_call(")
+        expect(static_enum_src).to_contain("self.try_lower_declared_enum_member_v1(receiver, method, args, true, resolution)")

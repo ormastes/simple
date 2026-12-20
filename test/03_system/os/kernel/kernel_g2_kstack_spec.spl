@@ -1,0 +1,130 @@
+# Per-Process Kernel Stack Allocator & Switch Hook System Specification (G2)
+#
+# Verifies end-to-end kernel stack isolation across task creation, fork,
+# guard-page fault detection, zombie reaping, pool exhaustion, and the
+# x86_64 TSS.RSP0 timer-tick dispatch update.
+#
+# @cover src/os/kernel/scheduler/kernel_stack_pool.spl
+# @cover src/os/kernel/scheduler/scheduler_task_mgmt.spl
+# @cover src/os/kernel/scheduler/scheduler_exec.spl
+# @cover src/os/kernel/arch/x86_64/scheduler_dispatch.spl
+
+use std.spipe.*
+use os.kernel.scheduler.kernel_stack_pool.{
+    KSTACK_POOL_SLOTS,
+    KSTACK_SIZE,
+    KSTACK_GUARD_SIZE,
+    KSTACK_ERR_NOMEM,
+    kstack_alloc_for_task,
+    kstack_release_for_task,
+    kstack_top_for_task,
+    kstack_guard_contains,
+    kstack_active_count,
+    kstack_reset_for_test
+}
+use os.kernel.scheduler.scheduler.{Scheduler}
+use os.kernel.arch.x86_64.scheduler_dispatch.{
+    x86_scheduler_timer_tick_dispatch,
+    x86_tss_rsp0_current,
+    x86_tss_rsp0_reset_for_test
+}
+use os.kernel.ipc.ipc.{IpcManager}
+use os.kernel.types.task_types.{TaskId, TaskPriority, TaskContext}
+use os.kernel.types.capability_types.{CapabilitySet}
+
+fn _empty_context() -> TaskContext:
+    TaskContext(
+        rax: 0u64, rbx: 0u64, rcx: 0u64, rdx: 0u64,
+        rsi: 0u64, rdi: 0u64, rbp: 0u64, rsp: 0u64,
+        r8: 0u64, r9: 0u64, r10: 0u64, r11: 0u64,
+        r12: 0u64, r13: 0u64, r14: 0u64, r15: 0u64,
+        rip: 0x4000u64, rflags: 0x202u64, cs: 0x08u64, ss: 0x10u64,
+        fpu_state: 0u64
+    )
+
+fn _prepare_switch_task(sched: Scheduler, id: TaskId, cr3: u64, ticks: u64) -> Scheduler:
+    var out = sched
+    val slot = out._find_slot(id)
+    if slot >= 0:
+        val maybe_tcb = out.tasks[slot]
+        if maybe_tcb.is_some():
+            var task = maybe_tcb.unwrap()
+            task.address_space = cr3
+            task.ticks_remaining = ticks
+            out.tasks[slot] = task
+    out
+
+describe "Kernel G2 — Per-Process Kernel Stacks and Switch Hook":
+
+    it "assigns distinct guarded kernel stacks across create, fork, and reap":
+        step("Reset kernel stack pool and create a parent task")
+        kstack_reset_for_test()
+        var sched = Scheduler.new()
+        val parent = sched.create_task(0x1000u64, TaskPriority.Normal, CapabilitySet.full())
+        val parent_kstack = sched.get_task(parent).unwrap().kernel_stack
+        expect(parent_kstack).to_be_greater_than(0u64)
+        expect(parent_kstack & 0xFu64).to_equal(0u64)
+
+        step("Verify the guard page sits directly below stack_bottom")
+        val bottom = parent_kstack - KSTACK_SIZE
+        expect(kstack_guard_contains(bottom - 1u64)).to_equal(true)
+        expect(kstack_guard_contains(bottom)).to_equal(false)
+
+        step("Fork the parent and confirm child gets a distinct kernel stack")
+        val child = sched.clone_task(parent)
+        val child_kstack = sched.get_task(child).unwrap().kernel_stack
+        expect(child_kstack).to_be_greater_than(0u64)
+        expect(child_kstack == parent_kstack).to_equal(false)
+        expect(kstack_active_count()).to_equal(2u64)
+
+        step("Exit and reap child to reclaim its stack without allowing double-free")
+        sched.exit_task_by_id(child, 0)
+        val reaped = sched.wait_for_collect(parent, child, false)
+        expect(reaped.error).to_equal(0)
+        expect(kstack_top_for_task(child.id)).to_equal(0u64)
+        expect(kstack_release_for_task(child.id)).to_equal(false)
+        expect(kstack_active_count()).to_equal(1u64)
+
+    it "fails closed with -12 when the kernel stack pool is exhausted":
+        step("Fill all pool slots")
+        kstack_reset_for_test()
+        var i: i32 = 0
+        while i < KSTACK_POOL_SLOTS:
+            val res = kstack_alloc_for_task((i + 1) as u64)
+            match res:
+                case Ok(top): expect(top).to_be_greater_than(0u64)
+                case Err(_): expect(false).to_equal(true)
+            i = i + 1
+
+        step("Verify further allocation fails with -12 and create_task returns id 0")
+        var err: i32 = 0
+        match kstack_alloc_for_task(7777u64):
+            case Ok(_): expect(false).to_equal(true)
+            case Err(code): err = code
+        expect(err).to_equal(KSTACK_ERR_NOMEM)
+
+        var sched = Scheduler.new()
+        val refused = sched.create_task(0x2000u64, TaskPriority.Normal, CapabilitySet.full())
+        expect(refused.id).to_equal(0u64)
+
+    it "programs x86 TSS.RSP0 to the incoming task kernel stack on switch":
+        step("Create two runnable tasks with valid address spaces")
+        kstack_reset_for_test()
+        x86_tss_rsp0_reset_for_test()
+        var sched = Scheduler.new_bootstrap()
+        val t1 = sched.create_task(0x1000u64, TaskPriority.Normal, CapabilitySet.full())
+        val t2 = sched.create_task(0x2000u64, TaskPriority.Normal, CapabilitySet.full())
+        sched = _prepare_switch_task(sched, t1, 0x100000u64, 1u64)
+        sched = _prepare_switch_task(sched, t2, 0x200000u64, 10u64)
+
+        step("Dispatch timer tick to preempt current task and verify TSS.RSP0")
+        _ = sched.schedule()
+        val current_id = sched.get_current()
+        sched = _prepare_switch_task(sched, current_id, 0x100000u64, 1u64)
+        val next_id = if current_id.id == t1.id: t2 else: t1
+        val next_kstack = sched.get_task(next_id).unwrap().kernel_stack
+
+        val result = x86_scheduler_timer_tick_dispatch(sched, IpcManager.new(), _empty_context())
+        expect(result.accepted).to_equal(true)
+        expect(result.decision.task_id).to_equal(next_id.id)
+        expect(x86_tss_rsp0_current()).to_equal(next_kstack)

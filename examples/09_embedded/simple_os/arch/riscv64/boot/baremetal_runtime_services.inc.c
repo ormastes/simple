@@ -186,8 +186,15 @@ struct rv_tcp_socket {
     uint8_t remote_mac[6];
     uint32_t snd_nxt;
     uint32_t snd_una;
+    uint16_t peer_window;
+    uint8_t retries;
+    uint8_t fin_sent;
+    int tx_error;
+    uint64_t retry_at;
+    uint8_t unacked[8192];
     uint32_t rcv_nxt;
     uint16_t rcv_wnd;
+    uint8_t peer_fin;
     uint8_t rxbuf[RV_TCP_RXBUF_SIZE];
     uint32_t rx_head;
     uint32_t rx_tail;
@@ -393,150 +400,7 @@ static void rv_vnet_send_arp_reply(const struct rv_eth_hdr *eth, const struct rv
     (void)rv_vnet_send_frame(frame, sizeof(frame));
 }
 
-static void rv_tcp_send_segment(int sid, uint8_t flags, const void *data, uint16_t data_len)
-{
-    struct rv_tcp_socket *s = &g_rv_sockets[sid];
-    unsigned char pkt[1500];
-    uint16_t tcp_len = (uint16_t)(20U + data_len);
-    uint16_t ip_len = (uint16_t)(20U + tcp_len);
-    struct rv_eth_hdr *eth = (struct rv_eth_hdr *)pkt;
-    struct rv_ipv4_hdr *ip = (struct rv_ipv4_hdr *)(pkt + RV_ETH_HLEN);
-    struct rv_tcp_hdr *tcp = (struct rv_tcp_hdr *)(pkt + RV_ETH_HLEN + 20U);
-    __builtin_memcpy(eth->dst, s->remote_mac, 6);
-    __builtin_memcpy(eth->src, g_rv_vnet.mac, 6);
-    eth->ethertype = rv_net_htons(RV_ETH_P_IP);
-    ip->ver_ihl = 0x45U;
-    ip->tos = 0;
-    ip->total_len = rv_net_htons(ip_len);
-    ip->id = rv_net_htons((uint16_t)g_rv_tcp_isn);
-    ip->frag_off = 0;
-    ip->ttl = 64;
-    ip->protocol = RV_IP_PROTO_TCP;
-    ip->checksum = 0;
-    __builtin_memcpy(ip->src_ip, g_rv_vnet.our_ip, 4);
-    __builtin_memcpy(ip->dst_ip, s->remote_ip, 4);
-    ip->checksum = rv_inet_checksum(ip, 20U);
-    tcp->src_port = rv_net_htons(s->local_port);
-    tcp->dst_port = rv_net_htons(s->remote_port);
-    tcp->seq_num = rv_net_htonl(s->snd_nxt);
-    tcp->ack_num = rv_net_htonl(s->rcv_nxt);
-    tcp->data_off = 0x50U;
-    tcp->flags = flags;
-    tcp->window = rv_net_htons(RV_TCP_RXBUF_SIZE);
-    tcp->checksum = 0;
-    tcp->urgent = 0;
-    if (data_len > 0 && data) __builtin_memcpy(pkt + RV_ETH_HLEN + 40U, data, data_len);
-    tcp->checksum = rv_tcp_checksum(g_rv_vnet.our_ip, s->remote_ip, tcp, tcp_len);
-    (void)rv_vnet_send_frame(pkt, (uint16_t)(RV_ETH_HLEN + ip_len));
-    s->snd_nxt += data_len;
-    if ((flags & (RV_TCP_SYN | RV_TCP_FIN)) != 0U) s->snd_nxt += 1U;
-}
-
-static uint32_t rv_tcp_rx_available(int sid)
-{
-    struct rv_tcp_socket *s = &g_rv_sockets[sid];
-    return (s->rx_head >= s->rx_tail) ? (s->rx_head - s->rx_tail) : (RV_TCP_RXBUF_SIZE - s->rx_tail + s->rx_head);
-}
-
-static void rv_tcp_handle_segment(const unsigned char *frame, uint16_t frame_len)
-{
-    if (frame_len < RV_ETH_HLEN + 40U) return;
-    const struct rv_eth_hdr *eth = (const struct rv_eth_hdr *)frame;
-    const struct rv_ipv4_hdr *ip = (const struct rv_ipv4_hdr *)(frame + RV_ETH_HLEN);
-    uint16_t ip_hlen = (uint16_t)(ip->ver_ihl & 0x0FU) * 4U;
-    const struct rv_tcp_hdr *tcp = (const struct rv_tcp_hdr *)(frame + RV_ETH_HLEN + ip_hlen);
-    uint16_t tcp_hlen = (uint16_t)(tcp->data_off >> 4) * 4U;
-    uint16_t ip_total = rv_net_ntohs(ip->total_len);
-    uint16_t data_len = ip_total > ip_hlen + tcp_hlen ? (uint16_t)(ip_total - ip_hlen - tcp_hlen) : 0U;
-    const unsigned char *data = frame + RV_ETH_HLEN + ip_hlen + tcp_hlen;
-    uint16_t dst_port = rv_net_ntohs(tcp->dst_port);
-    uint16_t src_port = rv_net_ntohs(tcp->src_port);
-    uint32_t seq = rv_net_ntohl(tcp->seq_num);
-    uint32_t ack = rv_net_ntohl(tcp->ack_num);
-    uint8_t flags = tcp->flags;
-    int sid = -1;
-    int listen_sid = -1;
-    for (int i = 0; i < RV_MAX_SOCKETS; i++) {
-        if (!g_rv_sockets[i].in_use) continue;
-        if (g_rv_sockets[i].state >= RV_TCP_SYN_RECEIVED &&
-            g_rv_sockets[i].local_port == dst_port &&
-            g_rv_sockets[i].remote_port == src_port) {
-            sid = i;
-            break;
-        }
-    }
-    if (sid < 0 && (flags & RV_TCP_SYN) != 0U) {
-        for (int i = 0; i < RV_MAX_SOCKETS; i++) {
-            if (g_rv_sockets[i].in_use &&
-                g_rv_sockets[i].state == RV_TCP_LISTEN &&
-                g_rv_sockets[i].local_port == dst_port) {
-                listen_sid = i;
-                break;
-            }
-        }
-    }
-    if (listen_sid >= 0 && (flags & RV_TCP_SYN) != 0U && (flags & RV_TCP_ACK) == 0U) {
-        int new_sid = -1;
-        for (int i = 0; i < RV_MAX_SOCKETS; i++) {
-            if (!g_rv_sockets[i].in_use) {
-                new_sid = i;
-                break;
-            }
-        }
-        if (new_sid < 0) return;
-        rv_memzero(&g_rv_sockets[new_sid], sizeof(g_rv_sockets[new_sid]));
-        g_rv_sockets[new_sid].in_use = 1;
-        g_rv_sockets[new_sid].state = RV_TCP_SYN_RECEIVED;
-        g_rv_sockets[new_sid].local_port = dst_port;
-        g_rv_sockets[new_sid].remote_port = src_port;
-        g_rv_sockets[new_sid].snd_nxt = g_rv_tcp_isn++;
-        g_rv_sockets[new_sid].snd_una = g_rv_sockets[new_sid].snd_nxt;
-        g_rv_sockets[new_sid].rcv_nxt = seq + 1U;
-        g_rv_sockets[new_sid].rcv_wnd = RV_TCP_RXBUF_SIZE;
-        __builtin_memcpy(g_rv_sockets[new_sid].remote_ip, ip->src_ip, 4);
-        __builtin_memcpy(g_rv_sockets[new_sid].remote_mac, eth->src, 6);
-        rv_tcp_send_segment(new_sid, RV_TCP_SYN | RV_TCP_ACK, NULL, 0);
-        return;
-    }
-    if (sid < 0) return;
-    struct rv_tcp_socket *s = &g_rv_sockets[sid];
-    if (s->state == RV_TCP_SYN_RECEIVED && (flags & RV_TCP_ACK) != 0U) {
-        s->snd_una = ack;
-        s->state = RV_TCP_ESTABLISHED;
-        for (int i = 0; i < RV_MAX_SOCKETS; i++) {
-            if (g_rv_sockets[i].in_use &&
-                g_rv_sockets[i].state == RV_TCP_LISTEN &&
-                g_rv_sockets[i].local_port == s->local_port) {
-                struct rv_tcp_socket *ls = &g_rv_sockets[i];
-                if (ls->aq_count < RV_TCP_ACCEPT_QUEUE) {
-                    ls->accept_queue[ls->aq_tail] = sid;
-                    ls->aq_tail = (ls->aq_tail + 1) % RV_TCP_ACCEPT_QUEUE;
-                    ls->aq_count++;
-                }
-                break;
-            }
-        }
-        return;
-    }
-    if (s->state != RV_TCP_ESTABLISHED) return;
-    if (data_len > 0U) {
-        for (uint16_t i = 0; i < data_len; i++) {
-            uint32_t next = (s->rx_head + 1U) % RV_TCP_RXBUF_SIZE;
-            if (next == s->rx_tail) break;
-            s->rxbuf[s->rx_head] = data[i];
-            s->rx_head = next;
-        }
-        s->rcv_nxt = seq + data_len;
-        rv_tcp_send_segment(sid, RV_TCP_ACK, NULL, 0);
-    }
-    if ((flags & RV_TCP_ACK) != 0U) s->snd_una = ack;
-    if ((flags & RV_TCP_FIN) != 0U) {
-        s->rcv_nxt = seq + data_len + 1U;
-        rv_tcp_send_segment(sid, RV_TCP_ACK, NULL, 0);
-        s->state = RV_TCP_CLOSED;
-        s->in_use = 0;
-    }
-}
+#include "rv64_tcp_segments.inc.h"
 
 static void rv_vnet_handle_frame(const unsigned char *frame, uint16_t frame_len)
 {
@@ -565,7 +429,7 @@ static int rv_vnet_poll(void)
     if (!g_rv_vnet.initialized) return -19;
     int processed = 0;
     rv_vnet_reclaim_tx();
-    while (1) {
+    for (unsigned n = 0; n < g_rv_vnet.rx_qsize; n++) {
         rv_fence();
         uint16_t used_idx = g_rv_vnet.rx_used->idx;
         if (g_rv_vnet.rx_last_used == used_idx) break;
@@ -591,6 +455,7 @@ static int rv_vnet_poll(void)
         }
     }
     if (processed > 0) rv_mmio_wr32(0x050U, 0U);
+    rv_tcp_retry_due();
     return processed;
 }
 

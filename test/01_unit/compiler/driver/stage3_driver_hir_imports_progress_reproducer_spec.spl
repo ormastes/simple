@@ -1,0 +1,94 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# Stage 3 driver HIR lowering progress after parse fix reproducer
+
+Reproduces the post-parse -> HIR import resolution & module lowering transition
+from doc/08_tracking/bug/stage3_driver_hir_lowering_spins_after_parse_fix_2026-09-21.md:
+a multi-module closure with renamed `sym_bind` locals, cross-module `use`
+type/function imports, and driver orchestration lowers past `done=1` through
+every module with bounded wall time and emits monotonic `phase=hir` progress
+events (`done=0..N`) instead of stalling at `done=1`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.env.{env_set}
+use std.io_runtime.{file_read, dir_create_all, dir_remove_all, getpid, time_now_monotonic_ms}
+use compiler.common.driver_core_types.{SourceFile, driver_core_compile_options_default}
+use compiler.driver.driver.{CompilerDriver}
+use compiler.driver.driver_types.{CompileMode}
+
+fn _src(path: text, content: text, module_name: text) -> SourceFile:
+    SourceFile(path: path, content: content, module_name: module_name)
+
+describe "Stage 3 driver HIR lowering progress after parse fix reproducer":
+    it "advances HIR lowering monotonically across all imported driver closure modules within budget":
+        val scratch_dir = "build/c3b_bug95_repro_{getpid()}"
+        val _rm0 = dir_remove_all(scratch_dir)
+        expect(dir_create_all(scratch_dir)).to_equal(true)
+        val events_path = scratch_dir + "/build_progress.events"
+        val _e1 = env_set("SIMPLE_COMPILER_PHASE_PROFILE", "1")
+        val _e2 = env_set("SIMPLE_PHASE_RSS", "1")
+        val _e3 = env_set("SIMPLE_BUILD_PROGRESS_EVENTS", events_path)
+
+        val elf_leaf = (
+            "pub struct ElfSymRow:\n" +
+            "    sym_bind: i64\n" +
+            "    sym_type: i64\n\n" +
+            "pub fn make_elf_sym(b: i64, t: i64) -> ElfSymRow:\n" +
+            "    var sym_bind = b\n" +
+            "    sym_bind = sym_bind + 1\n" +
+            "    return ElfSymRow(sym_bind: sym_bind, sym_type: t)\n"
+        )
+        val mid_support = (
+            "use c3b_hir.elf_leaf.*\n\n" +
+            "pub class DriverUnitSummary:\n" +
+            "    count: i64\n" +
+            "    head: ElfSymRow\n\n" +
+            "pub fn summarize_unit(seed: i64) -> DriverUnitSummary:\n" +
+            "    val row = make_elf_sym(seed, 2)\n" +
+            "    return DriverUnitSummary(count: row.sym_bind + row.sym_type, head: row)\n"
+        )
+        val driver_top = (
+            "use c3b_hir.elf_leaf.*\n" +
+            "use c3b_hir.mid_support.*\n\n" +
+            "pub fn run_driver_closure() -> i64:\n" +
+            "    val s: DriverUnitSummary = summarize_unit(4)\n" +
+            "    val r: ElfSymRow = s.head\n" +
+            "    return s.count + r.sym_bind\n"
+        )
+
+        var options = driver_core_compile_options_default()
+        options.mode = CompileMode.Aot
+        options.low_memory = false
+        options.backend = "llvm"
+        var driver = CompilerDriver.create(options)
+        driver.ctx.sources = [
+            _src("build/c3b_hir/elf_leaf.spl", elf_leaf, "c3b_hir.elf_leaf"),
+            _src("build/c3b_hir/mid_support.spl", mid_support, "c3b_hir.mid_support"),
+            _src("build/c3b_hir/driver_top.spl", driver_top, "c3b_hir.driver_top")
+        ]
+
+        val t0 = time_now_monotonic_ms()
+        val parse_stop = driver.stage_parse()
+        expect(parse_stop.is_none()).to_equal(true)
+        val hir_stop = driver.stage_lower_hir("aot")
+        val elapsed_ms = time_now_monotonic_ms() - t0
+        expect(hir_stop.is_none()).to_equal(true)
+        expect(elapsed_ms).to_be_less_than(30000)
+        expect(driver.ctx.error_count_value).to_equal(0)
+        expect(driver.ctx.hir_modules.contains_key("c3b_hir.elf_leaf")).to_equal(true)
+        expect(driver.ctx.hir_modules.contains_key("c3b_hir.mid_support")).to_equal(true)
+        expect(driver.ctx.hir_modules.contains_key("c3b_hir.driver_top")).to_equal(true)
+
+        val events_text = file_read(events_path) ?? ""
+        val p_hir0 = events_text.index_of("event=build_progress phase=hir unit_kind=modules done=0 total=3")
+        val p_hir1 = events_text.index_of("event=build_progress phase=hir unit_kind=modules done=1 total=3")
+        val p_hir2 = events_text.index_of("event=build_progress phase=hir unit_kind=modules done=2 total=3")
+        val p_hir_done = events_text.index_of("tasks_done=3 tasks_total=6")
+        expect(p_hir0).to_be_greater_than(-1)
+        expect(p_hir1).to_be_greater_than(p_hir0)
+        expect(p_hir2).to_be_greater_than(p_hir1)
+        expect(p_hir_done).to_be_greater_than(p_hir2)
+        expect(events_text).to_contain("current=complete")
+
+        val _rm1 = dir_remove_all(scratch_dir)

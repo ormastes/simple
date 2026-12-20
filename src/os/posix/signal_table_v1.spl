@@ -1,0 +1,339 @@
+#![allow(primitive_api)] # Per-process POSIX signal and PGID/SID table uses raw PID/PGID/signo/bitmask/errno ABI scalars
+# Bounded Per-Process POSIX Signal & Process-Group Table (v1)
+#
+# Provides isolated per-PID signal dispositions, blocked/pending masks,
+# delivery logs, and process-group/session management (setpgid/getpgid/setsid/
+# kill_pgid). Does not modify legacy single-process signal_compat globals;
+# kernel syscall wiring remains tracked separately.
+
+use os.posix.errno.{EPERM, ESRCH, EINVAL}
+
+pub val SIGTABLE_MAX_SIGNALS: i32 = 32
+pub val SIGTABLE_MAX_PROCESSES: i64 = 128
+pub val SIGTABLE_DFL: u64 = 0u64
+pub val SIGTABLE_IGN: u64 = 1u64
+pub val SIGTABLE_BLOCK: i32 = 0
+pub val SIGTABLE_UNBLOCK: i32 = 1
+pub val SIGTABLE_SETMASK: i32 = 2
+pub val SIGTABLE_SIGKILL: i32 = 9
+pub val SIGTABLE_SIGSTOP: i32 = 19
+
+pub struct ProcessSignalEntry:
+    """Isolated per-process signal disposition, mask, and PGID/SID record."""
+    pid: u64
+    pgid: u64
+    sid: u64
+    handlers: [u64]
+    blocked_mask: u64
+    pending_mask: u64
+    delivered_log: [i32]
+
+var _sigtable_entries: [ProcessSignalEntry] = []
+
+fn _sigtable_default_handlers() -> [u64]:
+    var handlers: [u64] = []
+    var i: i32 = 0
+    while i < SIGTABLE_MAX_SIGNALS:
+        handlers.push(SIGTABLE_DFL)
+        i = i + 1
+    handlers
+
+fn _sigtable_copy_handlers(src: [u64]) -> [u64]:
+    var copy: [u64] = []
+    var i = 0
+    while i < src.len():
+        copy.push(src[i])
+        i = i + 1
+    copy
+
+fn _sigtable_find_index(pid: u64) -> i64:
+    var i: i64 = 0
+    while i < _sigtable_entries.len():
+        if _sigtable_entries[i].pid == pid:
+            return i
+        i = i + 1
+    -1
+
+fn _sigtable_valid_signo(signo: i32) -> bool:
+    signo >= 1 and signo < SIGTABLE_MAX_SIGNALS
+
+fn _sigtable_uncatchable(signo: i32) -> bool:
+    signo == SIGTABLE_SIGKILL or signo == SIGTABLE_SIGSTOP
+
+fn _sigtable_uncatchable_mask() -> u64:
+    (1u64 << (SIGTABLE_SIGKILL as u64)) | (1u64 << (SIGTABLE_SIGSTOP as u64))
+
+fn _sigtable_has_group_in_session(pgid: u64, sid: u64) -> bool:
+    var i = 0
+    while i < _sigtable_entries.len():
+        val entry = _sigtable_entries[i]
+        if entry.pgid == pgid and entry.sid == sid:
+            return true
+        i = i + 1
+    false
+
+pub fn sigtable_register_process(pid: u64, parent_pid: u64) -> bool:
+    """Register a process in the bounded per-process signal table.
+
+    Inherits pgid, sid, signal handlers, and blocked_mask from parent_pid when
+    parent_pid is registered; pending_mask and delivered_log always start empty.
+    """
+    if pid == 0u64:
+        return false
+    if _sigtable_find_index(pid) >= 0:
+        return false
+    if _sigtable_entries.len() >= SIGTABLE_MAX_PROCESSES:
+        return false
+    val parent_idx = _sigtable_find_index(parent_pid)
+    if parent_idx >= 0:
+        val parent = _sigtable_entries[parent_idx]
+        val entry = ProcessSignalEntry(
+            pid: pid,
+            pgid: parent.pgid,
+            sid: parent.sid,
+            handlers: _sigtable_copy_handlers(parent.handlers),
+            blocked_mask: parent.blocked_mask,
+            pending_mask: 0u64,
+            delivered_log: []
+        )
+        _sigtable_entries.push(entry)
+        return true
+    val fresh = ProcessSignalEntry(
+        pid: pid,
+        pgid: pid,
+        sid: pid,
+        handlers: _sigtable_default_handlers(),
+        blocked_mask: 0u64,
+        pending_mask: 0u64,
+        delivered_log: []
+    )
+    _sigtable_entries.push(fresh)
+    true
+
+pub fn sigtable_remove_process(pid: u64) -> bool:
+    """Remove a process entry from the signal table."""
+    val idx = _sigtable_find_index(pid)
+    if idx < 0:
+        return false
+    var kept: [ProcessSignalEntry] = []
+    var i: i64 = 0
+    while i < _sigtable_entries.len():
+        if i != idx:
+            kept.push(_sigtable_entries[i])
+        i = i + 1
+    _sigtable_entries = kept
+    true
+
+pub fn sigtable_sigaction(pid: u64, signo: i32, handler: u64) -> Result<u64, i32>:
+    """Set a per-process signal disposition and return the previous handler.
+
+    Rejects invalid signal numbers and SIGKILL (9) / SIGSTOP (19) with -EINVAL.
+    """
+    if not _sigtable_valid_signo(signo) or _sigtable_uncatchable(signo):
+        return Err(0 - EINVAL)
+    val idx = _sigtable_find_index(pid)
+    if idx < 0:
+        return Err(0 - ESRCH)
+    val entry = _sigtable_entries[idx]
+    var handlers = _sigtable_copy_handlers(entry.handlers)
+    val prev = handlers[signo as i64]
+    handlers[signo as i64] = handler
+    _sigtable_entries[idx] = ProcessSignalEntry(
+        pid: entry.pid,
+        pgid: entry.pgid,
+        sid: entry.sid,
+        handlers: handlers,
+        blocked_mask: entry.blocked_mask,
+        pending_mask: entry.pending_mask,
+        delivered_log: entry.delivered_log
+    )
+    Ok(prev)
+
+pub fn sigtable_sigprocmask(pid: u64, how: i32, mask: u64) -> Result<u64, i32>:
+    """Update a process's blocked signal mask and return the previous mask.
+
+    SIGKILL (9) and SIGSTOP (19) can never be blocked.
+    """
+    val idx = _sigtable_find_index(pid)
+    if idx < 0:
+        return Err(0 - ESRCH)
+    val entry = _sigtable_entries[idx]
+    val prev = entry.blocked_mask
+    var next_mask = prev
+    if how == SIGTABLE_BLOCK:
+        next_mask = prev | mask
+    elif how == SIGTABLE_UNBLOCK:
+        next_mask = prev & (~mask)
+    elif how == SIGTABLE_SETMASK:
+        next_mask = mask
+    else:
+        return Err(0 - EINVAL)
+    next_mask = next_mask & (~_sigtable_uncatchable_mask())
+    _sigtable_entries[idx] = ProcessSignalEntry(
+        pid: entry.pid,
+        pgid: entry.pgid,
+        sid: entry.sid,
+        handlers: entry.handlers,
+        blocked_mask: next_mask,
+        pending_mask: entry.pending_mask,
+        delivered_log: entry.delivered_log
+    )
+    Ok(prev)
+
+pub fn sigtable_send(pid: u64, signo: i32) -> Result<bool, i32>:
+    """Queue a signal on a target process.
+
+    Returns Ok(true) when queued, Ok(false) when discarded by SIG_IGN (never
+    discarded for SIGKILL/SIGSTOP), Err(-EINVAL) for invalid signo, or
+    Err(-ESRCH) for unknown pid.
+    """
+    if not _sigtable_valid_signo(signo):
+        return Err(0 - EINVAL)
+    val idx = _sigtable_find_index(pid)
+    if idx < 0:
+        return Err(0 - ESRCH)
+    val entry = _sigtable_entries[idx]
+    val handler = entry.handlers[signo as i64]
+    if handler == SIGTABLE_IGN and not _sigtable_uncatchable(signo):
+        return Ok(false)
+    val bit = 1u64 << (signo as u64)
+    _sigtable_entries[idx] = ProcessSignalEntry(
+        pid: entry.pid,
+        pgid: entry.pgid,
+        sid: entry.sid,
+        handlers: entry.handlers,
+        blocked_mask: entry.blocked_mask,
+        pending_mask: entry.pending_mask | bit,
+        delivered_log: entry.delivered_log
+    )
+    Ok(true)
+
+pub fn sigtable_deliver_next(pid: u64) -> i32:
+    """Dequeue and record the next deliverable unblocked signal for pid.
+
+    Prioritizes SIGKILL and SIGSTOP, then lowest signal number. Returns 0 when
+    no deliverable signal is pending or pid is unregistered.
+    """
+    val idx = _sigtable_find_index(pid)
+    if idx < 0:
+        return 0
+    val entry = _sigtable_entries[idx]
+    val deliverable = entry.pending_mask & (~entry.blocked_mask)
+    if deliverable == 0u64:
+        return 0
+    var chosen: i32 = 0
+    val kill_bit = 1u64 << (SIGTABLE_SIGKILL as u64)
+    val stop_bit = 1u64 << (SIGTABLE_SIGSTOP as u64)
+    if (deliverable & kill_bit) != 0u64:
+        chosen = SIGTABLE_SIGKILL
+    elif (deliverable & stop_bit) != 0u64:
+        chosen = SIGTABLE_SIGSTOP
+    else:
+        var sig: i32 = 1
+        while sig < SIGTABLE_MAX_SIGNALS:
+            val bit = 1u64 << (sig as u64)
+            if (deliverable & bit) != 0u64:
+                chosen = sig
+                sig = SIGTABLE_MAX_SIGNALS
+            else:
+                sig = sig + 1
+    if chosen == 0:
+        return 0
+    val chosen_bit = 1u64 << (chosen as u64)
+    var log = entry.delivered_log
+    log.push(chosen)
+    _sigtable_entries[idx] = ProcessSignalEntry(
+        pid: entry.pid,
+        pgid: entry.pgid,
+        sid: entry.sid,
+        handlers: entry.handlers,
+        blocked_mask: entry.blocked_mask,
+        pending_mask: entry.pending_mask & (~chosen_bit),
+        delivered_log: log
+    )
+    chosen
+
+pub fn sigtable_setpgid(pid: u64, pgid: u64) -> Result<u64, i32>:
+    """Set the process group ID of pid. pgid == 0 sets pgid = pid.
+
+    Session leaders cannot change their process group. Joining another group
+    requires that group to exist in the same session.
+    """
+    val idx = _sigtable_find_index(pid)
+    if idx < 0:
+        return Err(0 - ESRCH)
+    val entry = _sigtable_entries[idx]
+    val target_pgid = if pgid == 0u64: pid else: pgid
+    if entry.sid == pid and target_pgid != pid:
+        return Err(0 - EPERM)
+    if target_pgid != pid and not _sigtable_has_group_in_session(target_pgid, entry.sid):
+        return Err(0 - EPERM)
+    _sigtable_entries[idx] = ProcessSignalEntry(
+        pid: entry.pid,
+        pgid: target_pgid,
+        sid: entry.sid,
+        handlers: entry.handlers,
+        blocked_mask: entry.blocked_mask,
+        pending_mask: entry.pending_mask,
+        delivered_log: entry.delivered_log
+    )
+    Ok(target_pgid)
+
+pub fn sigtable_getpgid(pid: u64) -> Result<u64, i32>:
+    """Return the process group ID of pid, or Err(-ESRCH)."""
+    val idx = _sigtable_find_index(pid)
+    if idx < 0:
+        return Err(0 - ESRCH)
+    Ok(_sigtable_entries[idx].pgid)
+
+pub fn sigtable_setsid(pid: u64) -> Result<u64, i32>:
+    """Create a new session led by pid (with pgid = sid = pid).
+
+    Fails with Err(-EPERM) when pid is already a process group leader.
+    """
+    val idx = _sigtable_find_index(pid)
+    if idx < 0:
+        return Err(0 - ESRCH)
+    val entry = _sigtable_entries[idx]
+    if entry.pgid == pid:
+        return Err(0 - EPERM)
+    _sigtable_entries[idx] = ProcessSignalEntry(
+        pid: entry.pid,
+        pgid: pid,
+        sid: pid,
+        handlers: entry.handlers,
+        blocked_mask: entry.blocked_mask,
+        pending_mask: entry.pending_mask,
+        delivered_log: entry.delivered_log
+    )
+    Ok(pid)
+
+pub fn sigtable_kill_pgid(pgid: u64, signo: i32) -> Result<u64, i32>:
+    """Send signo to every registered process belonging to process group pgid.
+
+    Returns Ok(count) of matched processes signaled, Err(-EINVAL) for pgid==0
+    or invalid signo, or Err(-ESRCH) when no process belongs to pgid.
+    """
+    if pgid == 0u64 or not _sigtable_valid_signo(signo):
+        return Err(0 - EINVAL)
+    var targets: [u64] = []
+    var i = 0
+    while i < _sigtable_entries.len():
+        if _sigtable_entries[i].pgid == pgid:
+            targets.push(_sigtable_entries[i].pid)
+        i = i + 1
+    if targets.len() == 0:
+        return Err(0 - ESRCH)
+    var sent: u64 = 0u64
+    var t = 0
+    while t < targets.len():
+        val res = sigtable_send(targets[t], signo)
+        if res.is_err():
+            return Err(res.unwrap_err())
+        sent = sent + 1u64
+        t = t + 1
+    Ok(sent)
+
+pub fn sigtable_reset_for_test():
+    """Clear all registered process entries for isolated test runs."""
+    _sigtable_entries = []
