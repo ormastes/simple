@@ -1,0 +1,156 @@
+param(
+    [Parameter(Mandatory = $true)] [string] $SimpleBinary,
+    [ValidateRange(1, 30)] [int] $Samples = 3
+)
+
+$ErrorActionPreference = 'Stop'
+$cli = (Resolve-Path -LiteralPath $SimpleBinary).Path
+$root = (Resolve-Path -LiteralPath "$PSScriptRoot/../..").Path
+$run = Join-Path $root ('build/compact-callbacks/' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path "$run/src" -Force | Out-Null
+
+# Same post-exit Windows counter as check-native-container-s123-p5.shs.
+# Only the retained CLI handle is queried, never a PID or a descendant.
+if (-not ('CallbackProcessMemory' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class CallbackProcessMemory {
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Counters {
+        public uint cb, PageFaultCount;
+        public UIntPtr PeakWorkingSetSize, WorkingSetSize;
+        public UIntPtr QuotaPeakPagedPoolUsage, QuotaPagedPoolUsage;
+        public UIntPtr QuotaPeakNonPagedPoolUsage, QuotaNonPagedPoolUsage;
+        public UIntPtr PagefileUsage, PeakPagefileUsage;
+    }
+
+    [DllImport("kernel32.dll")]
+    private static extern bool K32GetProcessMemoryInfo(IntPtr process, ref Counters counters, uint size);
+
+    public static ulong PeakBytes(IntPtr handle) {
+        var counters = new Counters();
+        counters.cb = (uint)Marshal.SizeOf(typeof(Counters));
+        if (!K32GetProcessMemoryInfo(handle, ref counters, counters.cb)) return 0;
+        return counters.PeakWorkingSetSize.ToUInt64();
+    }
+}
+'@
+}
+
+$template = @'
+fn apply_typed(f: fn(i64) -> i64, x: i64) -> i64:
+    f(x)
+
+fn apply_untyped(f, x):
+    f(x)
+
+fn named(x: i64) -> i64:
+    x + 1
+
+fn accumulate(index: i64, sum: i64) -> i64:
+    if index == 128:
+        return sum
+    accumulate(index + 1, sum + APPLY(CALLBACK, index))
+
+fn main():
+    val sum = accumulate(START, 0)
+    assert(sum == EXPECTED)
+    print sum
+'@
+
+$forms = [ordered]@{ placeholder = '_1 + 1'; explicit = '\v: v + 1'; named = 'named' }
+$expected = @{ 0 = 0; 128 = 8256 }
+$cases = foreach ($parameter in 'typed', 'untyped') {
+    foreach ($form in $forms.Keys) {
+        $name = "${parameter}_$form"
+        $code = $template.Replace('APPLY', "apply_$parameter").Replace('CALLBACK', $forms[$form])
+        foreach ($calls in 0, 128) {
+            $program = $code.Replace('START', [string](128 - $calls)).Replace('EXPECTED', [string]$expected[$calls])
+            [IO.File]::WriteAllText("$run/src/$name-$calls.spl", $program.Replace("`r`n", "`n") + "`n", [Text.Encoding]::ASCII)
+        }
+        $name
+    }
+}
+
+# The CLI requires a tracked source inventory even for tiny programs.
+git -C $run init -q
+if ($LASTEXITCODE -ne 0) { throw 'Could not initialize the measurement checkout' }
+git -C $run -c core.autocrlf=false add -- src
+if ($LASTEXITCODE -ne 0) { throw 'Could not stage the measurement sources' }
+git -C $run -c user.name=Benchmark -c user.email=benchmark@example.invalid commit -qm 'Record callback fixture'
+if ($LASTEXITCODE -ne 0) { throw 'Could not commit the measurement sources' }
+$source = git -C $run rev-parse 'HEAD^{tree}'
+if ($LASTEXITCODE -ne 0) { throw 'Could not identify the measurement sources' }
+$digest = (Get-FileHash -LiteralPath $cli -Algorithm SHA256).Hash.ToLowerInvariant()
+$arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
+$results = "$run/results.sdn"
+@"
+schema: simple-compact-callback-measurement-v2
+source_tree: $source
+cli_sha256: $digest
+host_os: windows
+host_arch: $arch
+mode: interpreter
+peak_scope: cli_process_lifetime
+peak_counter: K32GetProcessMemoryInfo.PeakWorkingSetSize
+samples |case, iteration, calls, wall_ms, peak_working_set_bytes, status|
+"@ | Set-Content -LiteralPath $results -Encoding ascii
+
+function Invoke-CallbackSample([string]$name, [int]$iteration, [int]$calls) {
+    $log = "$run/$name-$calls.$iteration"
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    $process = Start-Process -FilePath $cli -ArgumentList @('run', "src/$name-$calls.spl", '--mode=interpreter') `
+        -WorkingDirectory $run -WindowStyle Hidden -PassThru `
+        -RedirectStandardOutput "$log.stdout" -RedirectStandardError "$log.stderr"
+    try {
+        $handle = $process.Handle
+        $finished = $process.WaitForExit(40000)
+        $watch.Stop()
+        if (!$finished) {
+            $status = 'timeout'
+            try { $process.Kill() }
+            catch [InvalidOperationException], [ComponentModel.Win32Exception] {
+                # A child that exited between the deadline and Kill still timed out.
+                if (!$process.HasExited) { throw }
+            }
+        }
+        $process.WaitForExit()
+        $peak = [CallbackProcessMemory]::PeakBytes($handle)
+        if ($peak -eq 0) { $peak = 'unavailable' }
+        if ($finished) {
+            $marker = "\A$($expected[$calls])(?:\r?\n)?\z"
+            $stdout = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes("$log.stdout"))
+            $status = if ($process.ExitCode -ne 0 -or $stdout -cnotmatch $marker) {
+                'fail'
+            } elseif ($peak -eq 'unavailable') {
+                'peak_unavailable'
+            } else {
+                'pass'
+            }
+        }
+        if ($iteration -gt 0) {
+            Add-Content -LiteralPath $results -Encoding ascii -Value "    $name, $iteration, $calls, $($watch.ElapsedMilliseconds), $peak, $status"
+        }
+        return $status
+    } finally {
+        $process.Dispose()
+    }
+}
+
+$failed = $false
+# Warm both members, rotate the pairs and alternate which member runs first.
+for ($iteration = 0; $iteration -le $Samples; $iteration++) {
+    for ($offset = 0; $offset -lt $cases.Count; $offset++) {
+        $caseIndex = ($iteration + $offset) % $cases.Count
+        $name = $cases[$caseIndex]
+        $order = if (($iteration + $caseIndex) % 2) { 128, 0 } else { 0, 128 }
+        foreach ($calls in $order) {
+            if ((Invoke-CallbackSample $name $iteration $calls) -ne 'pass') { $failed = $true }
+        }
+    }
+}
+
+Write-Output $results
+if ($failed) { exit 1 }

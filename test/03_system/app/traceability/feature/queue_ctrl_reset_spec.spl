@@ -1,0 +1,66 @@
+# @req REQ-QUEUE-0042 REQ-QUEUE-0043
+# @cover src/app/queue_ctrl_pilot/controller_v1.spl
+"""
+# Queue controller reset
+
+## Queue reset behavior
+
+The [pilot declaration](../../../../../08_tracking/trace/features/queue_ctrl_pilot.sdn) links
+the two cases to this [executable spec](../../../../../../test/03_system/app/traceability/feature/queue_ctrl_reset_spec.spl)
+and the [controller](../../../../../../src/app/queue_ctrl_pilot/controller_v1.spl).
+The first reset must return a busy controller to Idle. The second case checks
+that a repeated reset leaves the completion count unchanged.
+
+## Collect and check the two cases
+
+From a clean candidate checkout, set `SIMPLE_CLI` to an independently admitted
+executable supporting interpreter execution and SSpec worker events. The gate
+compares the worker with that binary. The caller owns toolchain admission.
+
+```sh
+sh scripts/check/trace-enforce-gate.shs --range HEAD^..HEAD --run-queue "$SIMPLE_CLI"
+```
+
+The gate also accepts `--github-event` or `--ref`. It checks HEAD and checkout
+cleanliness before and after execution. A fresh attempt must record two passes
+and at least ten expectations on one interpreter worker for that commit.
+Missing, stale or inconsistent inputs exit 2.
+
+Retain the `evidence_ref` directory for diagnostics. Use `--queue-result <directory>/result`
+in place of `--run-queue` to inspect a saved stream without execution credit.
+The managed verdict covers local S1 and S2 behavior only. It grants no release
+qualification or TestDB admission. See [J09](traceability_enforcement_spec.md)
+for formal writer coverage.
+"""
+use std.spec.{describe, it, expect, step}
+use app.queue_ctrl_pilot.controller_v1.{
+    QueueCtrlCmdV1, QueueCtrlStateV1, queue_ctrl_init_v1,
+    queue_ctrl_apply_cmd_v1, queue_ctrl_invariant_ok_v1, queue_ctrl_reset_v1
+}
+
+describe "queue_ctrl_pilot":
+    # @req REQ-QUEUE-0042
+    it "S1 reset idle":
+        step("AC-QUEUE-01 reset a busy controller through its checked writer")
+        val busy = queue_ctrl_apply_cmd_v1(queue_ctrl_init_v1(), QueueCtrlCmdV1.Enqueue).unwrap()
+        expect(busy.state).to_equal(QueueCtrlStateV1.Busy)
+        val idle = queue_ctrl_reset_v1(busy)
+        expect(idle.state).to_equal(QueueCtrlStateV1.Idle)
+        expect(idle.pending_count).to_equal(0)
+        expect(queue_ctrl_invariant_ok_v1(idle)).to_be(true)
+
+    # @req REQ-QUEUE-0043
+    it "S2 reset pending":
+        step("AC-QUEUE-02 complete one of three commands before dispatching reset")
+        var q = queue_ctrl_init_v1()
+        for i in 0..3:
+            q = queue_ctrl_apply_cmd_v1(q, QueueCtrlCmdV1.Enqueue).unwrap()
+        q = queue_ctrl_apply_cmd_v1(q, QueueCtrlCmdV1.Complete).unwrap()
+        expect(q.completed_count).to_equal(1)
+        expect(q.pending_count).to_equal(2)
+        step("Settle both remaining commands exactly once")
+        val reset = queue_ctrl_apply_cmd_v1(q, QueueCtrlCmdV1.Reset).unwrap()
+        expect(reset.pending_count).to_equal(0)
+        expect(reset.completed_count).to_equal(3)
+        expect(reset.rejected_count).to_equal(0)
+        expect(queue_ctrl_reset_v1(reset).completed_count).to_equal(3)
