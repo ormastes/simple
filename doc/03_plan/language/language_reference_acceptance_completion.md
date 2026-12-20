@@ -101,11 +101,22 @@ completion states. A single repeated opcode exercises three of six pairs.
 Varying the opcode exercises six of six. These counts describe modeled firmware
 and the named states.
 
-Run the generated SSpec from the same checkout with the admitted full CLI:
-`<candidate-cli> test build/j08-wave/caret_rv32_wave_spec.spl --mode=interpreter
---no-db`. This exercises the typed coverage helper and Caret TUI and GUI renderers via
-the actual waveform counts. The GHDL receipt records waveform observations.
-An SSpec execution receipt is required for the Caret result.
+Retain the producer's receipt digest with the GHDL run evidence before moving
+the artifacts. From the same candidate checkout, verify the retained output
+before and after running the generated SSpec with the admitted full CLI.
+
+```sh
+python scripts/fpga/verify-rv32-nvme-wave-spec.py --checkout . \
+  --output build/j08-wave --receipt-sha256 "$retained_receipt_sha256"
+SIMPLE_BINARY="$candidate_cli" SIMPLE_TEST_BINARY="$candidate_cli" \
+  "$candidate_cli" test build/j08-wave/caret_rv32_wave_spec.spl --mode=interpreter --no-db
+```
+
+The verifier checks the exact clean tracked source revision, receipt digest,
+and SSpec digest. Keep the admitted CLI's SHA-256, checkout revision, receipt
+and SSpec digests, and the command, exit status, and complete test output with
+the SSpec execution receipt. Require a positive executed count and passing
+result for the Caret projection. The GHDL receipt records waveform observations.
 
 The host-driven H1 AXI endpoint simulation passed at candidate
 `da431d63a0f55a23d6566067047b505b379c905a` on Windows x86-64 using GHDL
