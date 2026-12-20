@@ -1,0 +1,906 @@
+#!/bin/sh
+# Shared decision + condition coverage gate (generic-instance plan S3-F10 and
+# aspect plan AW-0). One script, one config, any number of module sets.
+#
+# Per set (config/check/module_decision_coverage.sdn):
+#   1. every TOUCHED module: >= unit_pct (95) % of decisions AND of conditions,
+#      merged over the set's unit specs only (a site is covered when it took
+#      both outcomes somewhere across the merged reports);
+#   2. every TOUCHED module: each exported fn (`pub fn` / `export fn` at top
+#      level, and every method: `me` / `static` / `fn` inside impl, class,
+#      struct, trait, enum, mixin, actor) is ENTERED:
+#        - a hit line of the report's per-file `lines` table falls inside the
+#          fn's source range (fn line .. last line before the next line of
+#          <= indent), OR
+#        - fallback, ONLY for a fn whose body is a single tail expression (the
+#          interpreter records no line hit there) and ONLY when the report's
+#          `functions` table can be trusted for that name: the table is
+#          program-wide and carries bare names, so the name must be a top-level
+#          fn (never a method), defined in exactly one place in the module,
+#          appear in exactly one row of that report's table with calls > 0,
+#          and be defined in no other source file the report loaded or the set
+#          lists. Anything else is ambiguous: line range only, and the failure
+#          says why.
+#   3. the whole module set: >= set_pct (70) % of decisions AND of conditions,
+#      merged over unit + integration + system specs;
+#   A module absent from every report is not-loaded (FAIL), except a
+#   DECLARATION-ONLY module: no fn/method definition and no decision keyword
+#   outside comments and docstrings. The collector writes a file's rows (and
+#   its `sources` row) only for executed lines/decisions/conditions, so such a
+#   module can never be listed and has nothing to cover; it is reported as
+#   "declarations only" and adds nothing to the set denominator.
+#   4. spec-as-document step (REQUIRED per set): `sspec-maintain scan` per spec
+#      with the set's `sspec |set, min_score, deny_severity|` policy. A set with
+#      no sspec row is ERROR; --no-sspec downgrades an otherwise green verdict
+#      to FAIL, so the step can never be switched off silently.
+#   --changed <A..B | A...B>: for touched modules the 95% unit gate applies to
+#      the decisions/conditions inside CHANGED functions only (diff hunk ->
+#      enclosing fn; those fns' exported members must also be entered). A module
+#      that is NEW in the range is gated whole, and so is a module with a hunk
+#      that lies in no function and covers decision/condition sites (reported).
+#      An unchanged module skips the unit gate. The set gate (70%) is unchanged.
+#      The range must resolve and contain >= 1 commit, and a gated module's
+#      working-tree file must equal the range tip's: otherwise ERROR.
+# Decision/condition semantics: doc/07_guide/infra/testing/coverage.md.
+# Report paths are normalised (`\\?\C:\...`, backslashes, drive case) to
+# repo-relative before matching the config.
+#
+# Usage:
+#   sh scripts/check/check-module-decision-coverage.shs [--config <sdn>] [--set <name>]
+#        [--bin <simple>] [--no-sspec] [--changed <git range>]
+#   sh scripts/check/check-module-decision-coverage.shs --selftest
+#   Interpreter (the "seed"): --bin, else $SIMPLE_COV_BIN, else
+#   C:/dev/keep/seeds/simple-local-20261128f.exe when present (the seed the
+#   evidence for this gate was gathered with), else bin/simple.
+#   SSPEC_SCANNER=<cmd>  scanner command prefix
+#                        (default: <bin> src/app/sspec_maintain/main.spl scan)
+#   COV_TIMEOUT=<s>      per-spec wall clock bound (default 1200; skipped, with a
+#                        note, when no `timeout` command exists)
+#
+# Verdict is the LAST stdout line:
+#   PASS — <n> set(s), <m> module(s) checked: ...        exit 0
+#   FAIL — <n> set(s), <m> module(s) checked: <reasons>  exit 1
+#   ERROR — nothing was checked (<why>)                  exit 2
+# A failing/crashing spec, a missing report or spec, 0 modules, an empty
+# denominator, a bad range or a scanner operational failure is ERROR, never a
+# pass. The selftest runs first on every invocation and is fatal. Wired as the
+# ADVISORY push row push-module-decision-coverage (MUST_CHECK_ADVISORY=1).
+# Runtime: the selftest replays hand-written reports (no interpreter), but it
+# spawns many awk/git/sed processes; on the Windows dev host that is minutes
+# (6-12 observed), not seconds. Kept as is.
+
+SELF="check-module-decision-coverage"
+
+# MSYS rewrites path-looking arguments and environment values handed to native
+# programs; switch that off and hand the seed native paths explicitly.
+MSYS_NO_PATHCONV=1; MSYS2_ARG_CONV_EXCL="*"; export MSYS_NO_PATHCONV MSYS2_ARG_CONV_EXCL
+
+err() {
+    echo "$SELF: ERROR - $*" >&2
+    echo "ERROR — nothing was checked ($*)"
+    exit 2
+}
+
+toplevel=$(git rev-parse --show-toplevel 2>/dev/null) || err "not inside a git working tree"
+cd "$toplevel" || err "cannot cd to $toplevel"
+. "$toplevel/scripts/lib/host.shs"
+
+IS_WIN=0
+[ "$(host_os 2>/dev/null || printf unknown)" = windows ] && IS_WIN=1
+
+SEED_DEFAULT="C:/dev/keep/seeds/simple-local-20261128f.exe"
+if [ -n "$SIMPLE_COV_BIN" ]; then BIN="$SIMPLE_COV_BIN"
+elif [ -x "$SEED_DEFAULT" ]; then BIN="$SEED_DEFAULT"
+else BIN="$toplevel/bin/simple"; fi
+CONFIG="config/check/module_decision_coverage.sdn"
+ONLY_SET=""
+SELFTEST_ONLY=0
+NO_SSPEC=0
+CHANGED_RANGE=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --bin) shift; BIN="$1" ;;
+        --bin=*) BIN="${1#--bin=}" ;;
+        --config) shift; CONFIG="$1" ;;
+        --set) shift; ONLY_SET="$1" ;;
+        --no-sspec) NO_SSPEC=1 ;;
+        --changed) shift; CHANGED_RANGE="$1" ;;
+        --changed=*) CHANGED_RANGE="${1#--changed=}" ;;
+        --selftest) SELFTEST_ONLY=1 ;;
+        *) err "unknown argument: $1" ;;
+    esac
+    shift
+done
+
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/$SELF.XXXXXX") || err "mktemp failed"
+trap 'rm -rf "$WORK"' EXIT INT TERM
+
+ROOT="$toplevel"
+NORM_TOP=""
+if command -v timeout >/dev/null 2>&1; then TMO="timeout ${COV_TIMEOUT:-1200}"; else TMO=""; echo "$SELF: note: no timeout command, specs run unbounded" >&2; fi
+
+# Forward slashes, no `\\?\` prefix, `/c/` -> `c:/` (real drive roots on a
+# Windows shell only), lower-case drive letter.
+normpath() {
+    printf '%s' "$1" | awk -v win="$IS_WIN" '{
+        p = $0; gsub(/\\/, "/", p); sub(/^\/\/\?\//, "", p)
+        if (win == 1 && match(p, /^\/[A-Za-z]\//)) p = substr(p, 2, 1) ":" substr(p, 3)
+        if (match(p, /^[A-Za-z]:/)) p = tolower(substr(p, 1, 1)) substr(p, 2)
+        print p }'
+}
+
+cat >"$WORK/stats.awk" <<'AWK_END'
+# Merge decision/condition/function rows of the given report files.
+# -v top=<normalised root> -v mods="<repo-relative module paths>"
+# Output:  S <mod> dt dc ct cc   (a site is covered when it was both true and
+#                                 false somewhere across the merged files)
+#          L <mod>               (module appears in the report at all)
+#          H <mod> <line>        (source line with a hit count > 0)
+#          D|C <mod> <line> <0|1> (one row per decision / condition site, 1 = covered)
+#          FN <name> <calls> <rows> (functions table: bare names, no file;
+#                                 rows = most rows one report gives the name)
+#          SRC <path>            (every loaded source file inside the repo)
+function norm(p,   lp, lt) {
+    inrepo = 0
+    if (substr(p, 1, 4) == "\\\\?\\") p = substr(p, 5)
+    gsub(/\\/, "/", p)
+    lp = tolower(p); lt = tolower(top) "/"
+    if (index(lp, lt) == 1) { p = substr(p, length(lt) + 1); inrepo = 1 }
+    return p
+}
+BEGIN { n = split(mods, ml, " "); for (i = 1; i <= n; i++) want[ml[i]] = 1 }
+FNR == 1 { section = "" }
+FILENAME != lastfile { lastfile = FILENAME; for (k in frows) delete frows[k] }
+/^lines \|/ { section = "l"; next }
+/^functions \|/ { section = "f"; next }
+/^decisions \|/ { section = "d"; next }
+/^conditions \|/ { section = "c"; next }
+/^sources \|/ { section = "s"; next }
+/^[^ ]/ { section = ""; next }
+/^$/ { section = ""; next }
+section == "f" {
+    k = split($0, p, ", "); if (k < 2) next
+    gsub(/^ +/, "", p[1]); fc[p[1]] += p[2]
+    frows[p[1]]++; if (frows[p[1]] > maxrows[p[1]]) maxrows[p[1]] = frows[p[1]]
+    next
+}
+section == "l" {
+    k = split($0, p, ", "); if (k < 3) next
+    gsub(/^ +/, "", p[1]); f = norm(p[1])
+    if (f in want) { loaded[f] = 1; if (p[3] + 0 > 0) hit[f SUBSEP p[2]] = 1 }
+    next
+}
+section == "s" {
+    k = split($0, p, ", "); gsub(/^ +/, "", p[1]); f = norm(p[1])
+    if (inrepo) srcs[f] = 1
+    if (f in want) loaded[f] = 1
+    next
+}
+section == "d" {
+    k = split($0, p, ", "); if (k < 6) next
+    gsub(/^ +/, "", p[1]); f = norm(p[2])
+    if (!(f in want)) next
+    loaded[f] = 1
+    key = p[1] SUBSEP f SUBSEP p[3] SUBSEP p[4]
+    dt[key] += p[5]; df[key] += p[6]; dfile[key] = f; dline[key] = p[3]
+    next
+}
+section == "c" {
+    k = split($0, p, ", "); if (k < 7) next
+    gsub(/^ +/, "", p[1]); f = norm(p[3])
+    if (!(f in want)) next
+    loaded[f] = 1
+    key = p[1] SUBSEP p[2] SUBSEP f SUBSEP p[4] SUBSEP p[5]
+    ct[key] += p[6]; cf[key] += p[7]; cfile[key] = f; cline[key] = p[4]
+    next
+}
+END {
+    for (key in dt) { f = dfile[key]; DT[f]++; cv = (dt[key] > 0 && df[key] > 0); DC[f] += cv; print "D", f, dline[key], cv }
+    for (key in ct) { f = cfile[key]; CT[f]++; cv = (ct[key] > 0 && cf[key] > 0); CC[f] += cv; print "C", f, cline[key], cv }
+    for (f in loaded) {
+        print "L", f
+        printf "S %s %d %d %d %d\n", f, DT[f] + 0, DC[f] + 0, CT[f] + 0, CC[f] + 0
+    }
+    for (key in hit) { split(key, hp, SUBSEP); print "H", hp[1], hp[2] }
+    for (nm in fc) print "FN", nm, fc[nm], maxrows[nm]
+    for (f in srcs) print "SRC", f
+}
+AWK_END
+
+# The seed is a native Windows program; with MSYS path conversion off it must be
+# handed native (cygpath -m) paths for the report, the spec and itself.
+native_path() { host_path_native "$1" m 2>/dev/null || printf '%s' "$1"; }
+
+# git on a Windows host is a native program: hand it a native path, not an MSYS one.
+gitr() { git -C "$(native_path "$ROOT")" "$@"; }
+
+cov_run() { # $1 = report path, $2 = spec
+    np_out=$(native_path "$1"); np_spec=$(native_path "$2"); np_bin=$(native_path "$BIN")
+    SIMPLE_EXECUTION_MODE=interpreter SIMPLE_COVERAGE=1 SIMPLE_COVERAGE_OUTPUT="$np_out" \
+        $TMO "$np_bin" run "$np_spec" >"$1.log" 2>&1 </dev/null
+}
+
+sspec_scan() { # $1 = spec; rc 0 ok, 1 quality policy failed, anything else operational
+    set -- "$1"
+    [ -n "$SSPEC_MIN" ] && set -- "$@" --min-score "$SSPEC_MIN"
+    [ -n "$SSPEC_DENY" ] && set -- "$@" --deny-severity "$SSPEC_DENY"
+    if [ -n "$SSPEC_SCANNER" ]; then
+        # shellcheck disable=SC2086
+        $SSPEC_SCANNER "$@" >/dev/null 2>&1 </dev/null
+    else
+        "$BIN" src/app/sspec_maintain/main.spl scan "$@" >/dev/null 2>&1 </dev/null
+    fi
+}
+
+# Config -> "T key value" / "S set min deny" / "M set module touched" / "P set kind spec" rows.
+cat >"$WORK/cfg.awk" <<'AWK_END'
+/^[ \t]*#/ { next }
+/^[A-Za-z_]+ \|/ { t = $1; next }
+/^[^ \t]/ { t = ""; next }
+t != "" && NF {
+    s = $0; gsub(/^[ \t]+/, "", s); gsub(/[ \t]+$/, "", s); gsub(/,[ \t]*/, " ", s)
+    if (t == "thresholds") print "T " s
+    else if (t == "sspec") print "S " s
+    else if (t == "modules") print "M " s
+    else if (t == "specs") print "P " s
+}
+AWK_END
+
+# Verdict for one set from the merged stats (unit: su, all: sa).
+# Output: T <table line> | F <failure> | E <operational error> | N <modules> <decisions+conditions>
+cat >"$WORK/judge.awk" <<'AWK_END'
+function ge(c, t, m) { return c * 100 >= m * t }
+function pct(c, t) { return t == 0 ? "n/a" : sprintf("%.1f", c * 100 / t) }
+function indent(s) { match(s, /^[ \t]*/); return RLENGTH }
+function strip(s) { gsub(/\r/, "", s); sub(/[ \t]*#.*$/, "", s); sub(/[ \t]+$/, "", s); sub(/^[ \t]+/, "", s); return s }
+# defname: name of a fn/method definition on a line ("" if none); sets dpub, dme.
+function defname(line,   s) {
+    dext = 0
+    if (match(line, /^[ \t]*((pub|export)[ \t]+)?((async|extern|unsafe|const|inline|static|me)[ \t]+)*fn[ \t]+[A-Za-z_0-9]+/)) {
+        s = substr(line, RSTART, RLENGTH)
+        dpub = (s ~ /^[ \t]*(pub|export)[ \t]/); dme = (s ~ /(^|[ \t])(me|static)[ \t]/)
+        dext = (s ~ /(^|[ \t])extern[ \t]/)    # a declaration without a body: never "entered"
+        sub(/^.*fn[ \t]+/, "", s); return s
+    }
+    if (match(line, /^[ \t]*((pub|export)[ \t]+)?((async|unsafe|const|inline)[ \t]+)*(me|static)[ \t]+[A-Za-z_0-9]+[ \t]*[(<]/)) {
+        s = substr(line, RSTART, RLENGTH)
+        dpub = (s ~ /^[ \t]*(pub|export)[ \t]/); dme = 1
+        sub(/[ \t]*[(<]$/, "", s); sub(/^.*[ \t]/, "", s); return s
+    }
+    return ""
+}
+# scan_fns: every fn/method of module m -> fs/fe (line range), fnm, fgate (gated
+# as exported), fmeth, ftail (body is one tail expression); modcount[name].
+function scan_fns(m,   path, ln, line, j, k, ind, sl, nm2, d, parent, nb, bi, l, indoc, first, he, hl2, w, w2, n2, exl) {
+    delete fs; delete fe; delete fnm; delete fgate; delete fmeth; delete ftail; delete find; delete fext
+    delete fdone; delete srcl; delete ctx; delete modcount; delete expn
+    nf = 0; ln = 0; path = root "/" m
+    while ((getline line < path) > 0) {
+        ln++; srcl[ln] = line
+        sl = strip(line)
+        if (sl == "") continue
+        ind = indent(line)
+        if (sl ~ /^[])}]/) continue    # a closing bracket at the margin continues a multi-line signature; it never ends a definition
+        for (j = 1; j <= nf; j++) if (!fdone[j] && find[j] >= ind) { fdone[j] = 1; fe[j] = ln - 1 }
+        for (d = ind; d < 40; d++) delete ctx[d]
+        nm2 = defname(line)
+        if (nm2 != "") {
+            parent = ""
+            for (d = ind - 1; d >= 0; d--) if (d in ctx) { parent = ctx[d]; break }
+            nf++; fs[nf] = ln; find[nf] = ind; fnm[nf] = nm2; fdone[nf] = 0
+            fmeth[nf] = (ind > 0 && (dme || parent ~ /^(pub[ \t]+|export[ \t]+)?(impl|class|struct|trait|enum|mixin|actor|extend)[ \t]/))
+            fext[nf] = dext
+            fgate[nf] = (!dext && ((ind == 0 && dpub) || fmeth[nf])) ? 1 : 0
+            modcount[nm2]++
+        }
+        # `export a, b` at top level exports functions declared without `pub`.
+        if (ind == 0 && sl ~ /^export[ \t]+[A-Za-z_0-9]+([ \t]*,[ \t]*[A-Za-z_0-9]+)*$/) {
+            w2 = sl; sub(/^export[ \t]+/, "", w2)
+            n2 = split(w2, exl, /[ \t]*,[ \t]*/)
+            for (k = 1; k <= n2; k++) expn[exl[k]] = 1
+        }
+        if (sl ~ /:$/) ctx[ind] = sl
+    }
+    close(path)
+    for (j = 1; j <= nf; j++) if (find[j] == 0 && !fmeth[j] && !fext[j] && (fnm[j] in expn)) fgate[j] = 1
+    for (j = 1; j <= nf; j++) if (!fdone[j]) fe[j] = ln
+    for (j = 1; j <= nf; j++) {
+        ftail[j] = 0
+        he = 0
+        for (l = fs[j]; l <= fe[j]; l++) if (strip(srcl[l]) ~ /:$/) { he = l; break }
+        if (he == 0 || he > fs[j] + 30) he = 0
+        if (he == 0) { # no header-ending colon: inline body `fn f() -> t: expr`
+            if (strip(srcl[fs[j]]) ~ /\)[ \t]*(->[^:]*)?:[ \t]*[^ \t]/) ftail[j] = 1
+            continue
+        }
+        nb = 0; indoc = 0; first = ""; bi = -1
+        for (l = he + 1; l <= fe[j]; l++) {
+            sl = strip(srcl[l])
+            if (sl == "") continue
+            if (indoc) { if (index(srcl[l], "\"\"\"") > 0) indoc = 0; continue }
+            if (index(sl, "\"\"\"") == 1) { w = srcl[l]; if (gsub("\"\"\"", "", w) == 1) indoc = 1; continue }
+            if (nb >= 1 && indent(srcl[l]) > bi) continue    # continuation line of the first statement
+            nb++; if (nb == 1) { bi = indent(srcl[l]); first = sl; sub(/[ \t(:].*$/, "", first) }
+        }
+        if (nb == 1 && first !~ /^(return|val|var|if|elif|else|for|while|match|case|break|continue|pass|print|assert|use|throw|raise|defer|loop|unsafe|with|fn|me|static|pub|export)$/) ftail[j] = 1
+    }
+}
+# load_defs: once, count the distinct source files defining each fn/method name.
+function load_defs(   k, f, line, nm2, seenk) {
+    if (defs_loaded) return
+    defs_loaded = 1
+    for (k in srcset) {
+        f = root "/" k
+        delete seenk
+        while ((getline line < f) > 0) {
+            nm2 = defname(line)
+            if (nm2 != "" && !(nm2 in seenk)) { seenk[nm2] = 1; defn[nm2]++; defhere[nm2, k] = 1 }
+        }
+        close(f)
+    }
+}
+# fallback_state: "" when the functions table may vouch for fn j of module m, else why not.
+function fallback_state(m, j,   n, other) {
+    n = fnm[j]
+    if (!(n in fcall) || fcall[n] <= 0) return "no-calls-in-table"
+    if (!ftail[j]) return "not-a-tail-expression"
+    if (fmeth[j]) return "method-name-is-ambiguous"
+    if (modcount[n] != 1) return "name-defined-twice-in-module"
+    if (frowsmax[n] > 1) return "name-has-several-table-rows"
+    load_defs()
+    other = defn[n] - (((n, m) in defhere) ? 1 : 0)
+    if (other > 0) return "name-defined-in-another-source"
+    return ""
+}
+# decl_only: 1 when module m declares no fn/method and no line outside comments
+# and docstrings carries a decision keyword. The collector writes rows (and so a
+# `sources` row) only for files with executed lines/decisions/conditions, so such
+# a module can never appear in a report; it has nothing to cover. Anything else
+# absent from the report is not-loaded.
+function decl_only(m,   path, line, sl, indoc, w, n2, toks, k, bad) {
+    path = root "/" m; indoc = 0; bad = 0
+    while ((getline line < path) > 0) {
+        sl = strip(line)
+        if (sl == "") continue
+        if (indoc) { if (index(line, "\"\"\"") > 0) indoc = 0; continue }
+        if (index(sl, "\"\"\"") == 1) { w = line; if (gsub("\"\"\"", "", w) == 1) indoc = 1; continue }
+        if (defname(line) != "") { bad = 1; break }
+        n2 = split(sl, toks, /[^A-Za-z0-9_]+/)
+        for (k = 1; k <= n2; k++) if (toks[k] ~ /^(if|elif|else|while|match|case|for|and|or|not|loop)$/) { bad = 1; break }
+        if (bad) break
+    }
+    close(path)
+    return bad ? 0 : 1
+}
+function entered_fn(m, j,   l) {
+    for (l = fs[j]; l <= fe[j]; l++) if ((m SUBSEP l) in hl) return 1
+    return (fallback_state(m, j) == "") ? 1 : 0
+}
+FILENAME == modf { nm++; mod[nm] = $1; touched[$1] = $2; srcset[$1] = 1; next }
+FILENAME == suf {
+    if ($1 == "S") u[$2] = $3 " " $4 " " $5 " " $6
+    else if ($1 == "H") hl[$2, $3] = 1
+    else if ($1 == "FN") { fcall[$2] += $3; if ($4 + 0 > frowsmax[$2]) frowsmax[$2] = $4 + 0 }
+    else if ($1 == "D") { dtot[$2, $3]++; dcov[$2, $3] += $4 }
+    else if ($1 == "C") { ctot[$2, $3]++; ccov[$2, $3] += $4 }
+    else if ($1 == "SRC") srcset[$2] = 1
+    next
+}
+FILENAME == saf { if ($1 == "S") a[$2] = $3 " " $4 " " $5 " " $6; next }
+FILENAME == chgf {
+    if ($2 == "W") cmode[$1] = "W"
+    else if ($2 == "R" && cmode[$1] != "W") { cmode[$1] = "R"; nr[$1]++; rs[$1, nr[$1]] = $3; re[$1, nr[$1]] = $4 }
+    next
+}
+END {
+    for (i = 1; i <= nm; i++) {
+        path = root "/" mod[i]
+        if ((getline probe < path) < 0) { print "E module file missing: " mod[i]; exit }
+        close(path)
+    }
+    sdt = sdc = sct = scc = 0
+    printf "T %-58s %-19s %-19s\n", "[" setn "] module (unit specs)", "decisions", "conditions"
+    for (i = 1; i <= nm; i++) {
+        m = mod[i]
+        if (!(m in a)) {
+            if (decl_only(m)) { printf "T %-58s declarations only (no fn, no decision): nothing to record\n", m; continue }
+            print "F " m "(not-loaded)"; printf "T %-58s not loaded\n", m; continue
+        }
+        split(a[m], x, " "); sdt += x[1]; sdc += x[2]; sct += x[3]; scc += x[4]
+        if (m in u) split(u[m], y, " "); else { y[1] = y[2] = y[3] = y[4] = 0 }
+        printf "T %-58s %6s%% %5d/%-5d %6s%% %5d/%-5d\n", m, pct(y[2], y[1]), y[2], y[1], pct(y[4], y[3]), y[4], y[3]
+        if (touched[m] != "true") continue
+        mode = "W"
+        if (changed_mode != "") mode = (m in cmode) ? cmode[m] : "N"
+        if (mode == "N") { printf "T %-58s unchanged in the range: unit gate skipped\n", ""; continue }
+        if (!(m in u)) { print "F " m "(not-loaded-by-unit-specs)"; continue }
+        scan_fns(m)
+        if (mode == "R") {
+            # Hunk lines outside every function (a hunk may straddle a function end) that
+            # carry decision/condition sites gate the whole file.
+            for (r = 1; r <= nr[m]; r++) {
+                sites = 0
+                for (l = rs[m, r]; l <= re[m, r]; l++) {
+                    inside = 0
+                    for (j = 1; j <= nf; j++) if (l >= fs[j] && l <= fe[j]) { inside = 1; break }
+                    if (!inside) sites += dtot[m, l] + ctot[m, l]
+                }
+                if (sites > 0) {
+                    mode = "W"
+                    printf "T %-58s hunk %d-%d has %d site(s) outside every function: whole file gated\n", "", rs[m, r], re[m, r], sites
+                }
+            }
+        }
+        for (j = 1; j <= nf; j++) chg[j] = 0
+        if (mode == "W") {
+            if (!ge(y[2], y[1], unit_pct)) print "F " m "(decisions<" unit_pct "%)"
+            if (!ge(y[4], y[3], unit_pct)) print "F " m "(conditions<" unit_pct "%)"
+            for (j = 1; j <= nf; j++) chg[j] = 1
+        } else {
+            for (j = 1; j <= nf; j++)
+                for (r = 1; r <= nr[m]; r++) if (rs[m, r] <= fe[j] && re[m, r] >= fs[j]) chg[j] = 1
+            cdt = cdc = cct = ccc = 0
+            for (j = 1; j <= nf; j++) if (chg[j]) for (l = fs[j]; l <= fe[j]; l++) {
+                cdt += dtot[m, l]; cdc += dcov[m, l]; cct += ctot[m, l]; ccc += ccov[m, l]
+            }
+            printf "T %-58s %6s%% %5d/%-5d %6s%% %5d/%-5d\n", "  changed fns only", pct(cdc, cdt), cdc, cdt, pct(ccc, cct), ccc, cct
+            if (!ge(cdc, cdt, unit_pct)) print "F " m "(changed-decisions<" unit_pct "%)"
+            if (!ge(ccc, cct, unit_pct)) print "F " m "(changed-conditions<" unit_pct "%)"
+        }
+        for (j = 1; j <= nf; j++) {
+            if (!fgate[j] || !chg[j]) continue
+            if (!entered_fn(m, j)) {
+                why = fallback_state(m, j)
+                print "F " m ":" fnm[j] "(fn-not-entered" ((fnm[j] in fcall && fcall[fnm[j]] > 0) ? ",line-range-only:" why : "") ")"
+            }
+        }
+    }
+    print "N " nm " " (sdt + sct)
+    if (sdt + sct == 0) exit
+    printf "T %-58s %6s%% %5d/%-5d %6s%% %5d/%-5d\n", "[" setn "] module set (unit+integration+system)", pct(sdc, sdt), sdc, sdt, pct(scc, sct), scc, sct
+    if (!ge(sdc, sdt, set_pct)) print "F set-decisions<" set_pct "%"
+    if (!ge(scc, sct, set_pct)) print "F set-conditions<" set_pct "%"
+}
+AWK_END
+
+# resolve_range <A..B | A...B>: sets RANGE_BASE / RANGE_TIP (full shas) or RANGE_ERR.
+# Every git exit status is read directly, never through a pipe.
+resolve_range() {
+    RANGE_ERR=""; rr="$1"
+    case "$rr" in
+        *...*) rr_a=${rr%%...*}; rr_b=${rr#*...}; rr_three=1 ;;
+        *..*) rr_a=${rr%%..*}; rr_b=${rr#*..}; rr_three=0 ;;
+        *) RANGE_ERR="range '$rr' must look like A..B or A...B"; return 1 ;;
+    esac
+    [ -n "$rr_a" ] || rr_a=HEAD
+    [ -n "$rr_b" ] || rr_b=HEAD
+    rr_sa=$(gitr rev-parse --verify --quiet "$rr_a^{commit}") || { RANGE_ERR="range side '$rr_a' does not resolve to a commit"; return 1; }
+    rr_sb=$(gitr rev-parse --verify --quiet "$rr_b^{commit}") || { RANGE_ERR="range side '$rr_b' does not resolve to a commit"; return 1; }
+    if [ "$rr_three" -eq 1 ]; then
+        RANGE_BASE=$(gitr merge-base "$rr_sa" "$rr_sb") || { RANGE_ERR="no merge base for '$rr'"; return 1; }
+    else
+        RANGE_BASE="$rr_sa"
+    fi
+    RANGE_TIP="$rr_sb"
+    rr_n=$(gitr rev-list --count "$RANGE_BASE..$RANGE_TIP") || { RANGE_ERR="git rev-list failed for '$rr'"; return 1; }
+    [ "$rr_n" -gt 0 ] 2>/dev/null || { RANGE_ERR="range '$rr' contains zero commits, nothing is changed"; return 1; }
+    return 0
+}
+
+# changed_rows <module>: "<module> W" when the module is NEW in the range (whole-file
+# gate), else one "<module> R <first> <last>" per changed hunk (new-side lines of
+# `git diff -U0`); nothing when unchanged. Non-zero when git itself fails.
+changed_rows() {
+    cr_added=$(gitr diff --diff-filter=A --name-only "$RANGE_BASE" "$RANGE_TIP" -- "$1") || return 1
+    if [ -n "$cr_added" ]; then echo "$1 W"; return 0; fi
+    cr_diff=$(gitr diff -U0 --no-color "$RANGE_BASE" "$RANGE_TIP" -- "$1") || return 1
+    [ -n "$cr_diff" ] || return 0
+    printf '%s\n' "$cr_diff" | awk -v m="$1" '
+        /^@@/ { s = $3; sub(/^\+/, "", s); n = split(s, q, ","); first = q[1] + 0; cnt = (n > 1 ? q[2] + 0 : 1)
+                if (cnt == 0) cnt = 1; print m, "R", first, first + cnt - 1 }'
+}
+
+# gate_set <set>: reads $WORK/cfg.rows; prints a table; sets SET_RC (0 pass / 1 fail / 2 error), SET_MSG, SET_NMOD.
+gate_set() {
+    set_name="$1"
+    SET_RC=0; SET_MSG=""; SET_NMOD=0
+    unit_pct=""; set_pct=""; SSPEC_MIN=""; SSPEC_DENY=""; have_sspec=0; mods=""; : >"$WORK/$set_name.mods"; : >"$WORK/$set_name.specs"
+    while read -r tag a b c; do
+        case "$tag $a" in
+            "T unit_pct") unit_pct="$b" ;;
+            "T set_pct") set_pct="$b" ;;
+            "S $set_name") SSPEC_MIN="$b"; SSPEC_DENY="$c"; have_sspec=1 ;;
+            "M $set_name") mods="$mods $b"; echo "$b $c" >>"$WORK/$set_name.mods" ;;
+            "P $set_name") echo "$b $c" >>"$WORK/$set_name.specs" ;;
+        esac
+    done <"$WORK/cfg.rows"
+    [ -n "$unit_pct" ] && [ -n "$set_pct" ] || { SET_RC=2; SET_MSG="$set_name: unit_pct/set_pct missing in config"; return; }
+    [ -n "$mods" ] || { SET_RC=2; SET_MSG="$set_name: set has 0 modules"; return; }
+    while read -r gm gt; do
+        case "$gt" in true|false) ;; *) SET_RC=2; SET_MSG="$set_name: module $gm has touched='$gt' (must be exactly true or false)"; return ;; esac
+    done <"$WORK/$set_name.mods"
+    [ "$have_sspec" -eq 1 ] && [ -n "$SSPEC_MIN" ] && [ -n "$SSPEC_DENY" ] || { SET_RC=2; SET_MSG="$set_name: no sspec policy row (min_score and deny_severity required)"; return; }
+    have_unit=0; unit_list=""; all_list=""; n=0; red=""
+    while read -r kind spec; do
+        if [ ! -f "$ROOT/$spec" ]; then
+            gone=""
+            while read -r _k s2; do [ -f "$ROOT/$s2" ] || gone="$gone $s2"; done <"$WORK/$set_name.specs"
+            SET_RC=2; SET_MSG="$set_name: spec not on this tree (merge the lane that adds it, or drop its row):$gone"; return
+        fi
+        case "$kind" in unit|integration|system) ;; *) SET_RC=2; SET_MSG="$set_name: bad spec kind '$kind'"; return ;; esac
+        n=$((n + 1)); out="$WORK/$set_name.run$n.sdn"
+        cov_run "$out" "$ROOT/$spec"; rc=$?
+        if [ "$rc" -ne 0 ]; then red="$red $spec(rc=$rc)"; continue; fi
+        [ -s "$out" ] || { SET_RC=2; SET_MSG="$set_name: no coverage report written for $spec"; return; }
+        all_list="$all_list $out"
+        [ "$kind" = unit ] && { unit_list="$unit_list $out"; have_unit=1; }
+    done <"$WORK/$set_name.specs"
+    [ "$n" -gt 0 ] || { SET_RC=2; SET_MSG="$set_name: set has 0 specs"; return; }
+    [ -z "$red" ] || { SET_RC=2; SET_MSG="$set_name: red spec(s), coverage cannot be trusted:$red"; return; }
+    [ "$have_unit" -eq 1 ] || { SET_RC=2; SET_MSG="$set_name: no unit spec configured"; return; }
+
+    : >"$WORK/$set_name.chg"
+    if [ -n "$CHANGED_RANGE" ]; then
+        while read -r cmod ctouched; do
+            [ "$ctouched" = true ] || continue
+            gitr cat-file -e "$RANGE_TIP:$cmod" 2>/dev/null || { SET_RC=2; SET_MSG="$set_name: $cmod does not exist at the range tip"; return; }
+            gitr diff --quiet "$RANGE_TIP" -- "$cmod"; drc=$?
+            [ "$drc" -eq 0 ] || { SET_RC=2; SET_MSG="$set_name: working-tree $cmod differs from the range tip (rc=$drc); line numbers would not match, check out the tip"; return; }
+            changed_rows "$cmod" >>"$WORK/$set_name.chg" || { SET_RC=2; SET_MSG="$set_name: git diff failed for $cmod in $CHANGED_RANGE"; return; }
+        done <"$WORK/$set_name.mods"
+    fi
+
+    # shellcheck disable=SC2086
+    awk -v top="$NORM_TOP" -v mods="$mods" -f "$WORK/stats.awk" $unit_list >"$WORK/$set_name.su"
+    # shellcheck disable=SC2086
+    awk -v top="$NORM_TOP" -v mods="$mods" -f "$WORK/stats.awk" $all_list >"$WORK/$set_name.sa"
+    awk -v setn="$set_name" -v unit_pct="$unit_pct" -v set_pct="$set_pct" -v root="$ROOT" \
+        -v changed_mode="$CHANGED_RANGE" -v chgf="$WORK/$set_name.chg" \
+        -v modf="$WORK/$set_name.mods" -v suf="$WORK/$set_name.su" -v saf="$WORK/$set_name.sa" \
+        -f "$WORK/judge.awk" "$WORK/$set_name.mods" "$WORK/$set_name.su" "$WORK/$set_name.sa" \
+        "$WORK/$set_name.chg" >"$WORK/$set_name.verdict"
+    fails=""; nmod=0; denom=-1; nl=0; nfail=0
+    while IFS= read -r line; do
+        case "$line" in
+            "T "*) echo "${line#T }" ;;
+            "F "*) fails="$fails ${line#F }"; nfail=$((nfail + 1)); case "$line" in *"(not-loaded"*) nl=1 ;; esac ;;
+            "E "*) SET_RC=2; SET_MSG="$set_name: ${line#E }"; return ;;
+            "N "*) set -- $line; nmod=$2; denom=$3 ;;
+        esac
+    done <"$WORK/$set_name.verdict"
+    SET_NMOD=$nmod
+    if [ "$denom" -le 0 ] && [ "$nl" -eq 0 ]; then
+        SET_RC=2; SET_MSG="$set_name: empty denominator (0 decisions and conditions across $nmod module(s))"; return
+    fi
+
+    # Spec-as-document step: required, never silently off.
+    if [ "$NO_SSPEC" -eq 1 ]; then
+        fails="$fails sspec-step-skipped(--no-sspec)"; nfail=$((nfail + 1))
+    else
+        while read -r kind spec; do
+            sspec_scan "$ROOT/$spec"; src=$?
+            case "$src" in
+                0) ;;
+                1) fails="$fails $spec(sspec-quality)"; nfail=$((nfail + 1)) ;;
+                *) SET_RC=2; SET_MSG="$set_name: sspec scanner operational failure rc=$src on $spec"; return ;;
+            esac
+        done <"$WORK/$set_name.specs"
+    fi
+    if [ -n "$fails" ]; then SET_RC=1; SET_MSG="$set_name: $nfail failure(s):$fails"; else SET_MSG="$set_name: $nmod module(s) ok"; fi
+}
+
+# gate_all <config>: prints; the last line is the verdict; returns its exit code.
+gate_all() {
+    cfg="$1"
+    [ -f "$cfg" ] || { echo "ERROR — nothing was checked (config missing: $cfg)"; return 2; }
+    if [ -n "$CHANGED_RANGE" ]; then
+        resolve_range "$CHANGED_RANGE" || { echo "ERROR — nothing was checked (--changed: $RANGE_ERR)"; return 2; }
+    fi
+    awk -f "$WORK/cfg.awk" "$cfg" >"$WORK/cfg.rows"
+    sets=""
+    while read -r tag s _; do
+        [ "$tag" = M ] || continue
+        case " $sets " in *" $s "*) ;; *) sets="$sets $s" ;; esac
+    done <"$WORK/cfg.rows"
+    [ -z "$ONLY_SET" ] || sets="$ONLY_SET"
+    [ -n "$sets" ] || { echo "ERROR — nothing was checked (config lists 0 module sets)"; return 2; }
+    worst=0; msgs=""; nsets=0; nmods=0
+    for s in $sets; do
+        nsets=$((nsets + 1))
+        gate_set "$s"
+        echo "set $s: rc=$SET_RC $SET_MSG"
+        [ "$SET_RC" -gt "$worst" ] && worst=$SET_RC
+        msgs="$msgs $SET_MSG;"
+        nmods=$((nmods + SET_NMOD))
+    done
+    case "$worst" in
+        0) echo "PASS — $nsets set(s), $nmods module(s) checked:$msgs"; return 0 ;;
+        1) echo "FAIL — $nsets set(s), $nmods module(s) checked:$msgs"; return 1 ;;
+        *) echo "ERROR — nothing was checked ($msgs )"; return 2 ;;
+    esac
+}
+
+# ---------------------------------------------------------------- selftest --
+# Hermetic: a stand-in for the interpreter replays hand-written reports, so the
+# numbers are exact (95/100 passes, 94/100 fails). The --changed fixtures run
+# against a real scratch git repository. Fixture options are globals reset by
+# mkall (MR_FIRST first covered decision line, MR_CC covered conditions of 20,
+# MR_ONESIDE=1 covered decisions take one outcome only, MR_TAILCALLS / MR_TAILROWS
+# the functions-table entry of the tail-expression fn, MR_EXTRA extra loaded source).
+MR_FIRST=1; MR_CC=20; MR_ONESIDE=0; MR_TAILCALLS=5; MR_TAILROWS=1; MR_EXTRA=""
+
+# mkreport <file> <path> <decisions covered up to line N of 100> <calls of fn b> [<second module path> [<its covered up to line, default 0; -1 = loaded, no sites>]]
+mkreport() {
+    printf '%s\n%s\n%s\n' "$2" "$5" "$MR_EXTRA" >"$1.paths"
+    awk -v pf="$1.paths" -v c="$3" -v b="$4" -v gc="${6:-0}" -v first="$MR_FIRST" -v cc="$MR_CC" \
+        -v one="$MR_ONESIDE" -v tc="$MR_TAILCALLS" -v tr="$MR_TAILROWS" 'BEGIN {
+        getline f < pf; getline g < pf; getline x < pf
+        print "# Coverage Report"; print "version: 1.0"; print ""
+        print "functions |name, call_count|"; print "    a, 3"; print "    b, " b
+        for (i = 1; i <= tr; i++) print "    tail, " tc
+        print "    tail_m, 5"; print "    tail2, 5"; print "    zfn, 4"; print ""
+        print "lines |file, line, hit_count|"; print "    " f ", 2, 3"; if (b + 0 > 0) print "    " f ", 4, " b; print ""
+        print "decisions |id, file, line, column, true_count, false_count|"
+        for (i = 1; i <= 100; i++) { cov = (i >= first && i <= c); printf "    %d, %s, %d, 1, %d, %d\n", i, f, i, (cov ? 1 : 0), (cov ? (one == 1 ? 0 : 1) : 0) }
+        if (g != "" && gc >= 0) for (i = 1; i <= 100; i++) printf "    %d, %s, %d, 1, %d, %d\n", 1000 + i, g, i, (i <= gc ? 1 : 0), (i <= gc ? 1 : 0)
+        print ""; print "conditions |decision_id, condition_id, file, line, column, true_count, false_count|"
+        for (i = 1; i <= 20; i++) printf "    1, %d, %s, 1, 1, %d, %d\n", i, f, (i <= cc ? 1 : 0), (i <= cc ? 1 : 0)
+        print ""; print "sources |file, crc32|"; print "    " f ", 00000000"
+        if (g != "") print "    " g ", 00000000"
+        if (x != "") print "    " x ", 00000000" }' >"$1"
+}
+
+# mkall <path> <covered> <b calls> [<second module> [<its covered>]]: the same report for the three specs
+mkall() {
+    mkreport "$st/rep/u_spec.sdn" "$@"; cp "$st/rep/u_spec.sdn" "$st/rep/i_spec.sdn"; cp "$st/rep/u_spec.sdn" "$st/rep/s_spec.sdn"
+    MR_FIRST=1; MR_CC=20; MR_ONESIDE=0; MR_TAILCALLS=5; MR_TAILROWS=1; MR_EXTRA=""
+}
+
+# expect <name> <rc> <verdict prefix> <config> [<text the verdict line must contain>]
+expect() {
+    echo . >>"$WORK/nfix"; [ -z "$SELFTEST_VERBOSE" ] || echo "selftest: $1" >&2
+    gate_all "$4" >"$st/out" 2>/dev/null; rc=$?
+    last=""; while IFS= read -r l; do last=$l; done <"$st/out"
+    case "$last" in
+        "$3"*) [ "$rc" -eq "$2" ] || { echo "$SELF: selftest '$1': rc $rc, expected $2 ($last)" >&2; return 1; } ;;
+        *) echo "$SELF: selftest '$1': expected '$3...', got '$last'" >&2; return 1 ;;
+    esac
+    if [ -n "$5" ]; then
+        case "$last" in *"$5"*) ;; *) echo "$SELF: selftest '$1': verdict lacks '$5': $last" >&2; return 1 ;; esac
+    fi
+    if [ -n "$6" ]; then
+        case "$last" in *"$6"*) echo "$SELF: selftest '$1': verdict must not contain '$6': $last" >&2; return 1 ;; esac
+    fi
+}
+
+selftest() {
+    st="$WORK/st"; mkdir -p "$st/root/src" "$st/root/t" "$st/rep" || return 1
+    # Runs in a subshell (see the call below): every override and variable change stays here.
+    CHANGED_RANGE=""; ROOT="$st/root"; NORM_TOP="c:/fix/root"; ONLY_SET=""; NO_SSPEC=0
+    printf 'pub fn a() -> i64:\n    return 1\npub fn b() -> i64:\n    return 2\nfn priv() -> i64:\n    return 3\npub fn tail() -> i64:\n    7\n' >"$ROOT/src/m.spl"
+    printf 'pub fn z() -> i64:\n    return 1\n' >"$ROOT/src/n.spl"
+    printf 'pub fn tail() -> i64:\n    9\n' >"$ROOT/src/other.spl"
+    printf 'pub struct S:\n    x: i64\n\nimpl S:\n    me tail_m() -> i64:\n        7\n' >"$ROOT/src/meth.spl"
+    for s in u i s; do echo "# spec" >"$ROOT/t/${s}_spec.spl"; done
+    FAKE_DIR="$st/rep"
+    # Replay hand-written reports instead of running an interpreter (no process spawns).
+    cov_run() { b=${2##*/}; b=${b%.spl}; if [ -f "$FAKE_DIR/$b.rc" ]; then read -r rc <"$FAKE_DIR/$b.rc"; return "$rc"; fi; while IFS= read -r l; do printf '%s\n' "$l"; done <"$FAKE_DIR/$b.sdn" >"$1"; }
+    sspec_scan() { read -r rc <"$FAKE_DIR/scan.rc"; return "$rc"; }
+    head5='thresholds |key, value|
+    unit_pct, 95
+    set_pct, 70
+'
+    specs5='
+specs |set, kind, spec|
+    fx, unit, t/u_spec.spl
+    fx, integration, t/i_spec.spl
+    fx, system, t/s_spec.spl
+'
+    sspec5='
+sspec |set, min_score, deny_severity|
+    fx, 80, warning
+'
+    cfg() { # <file> <module rows...>: set fx with the given "<path>, <touched>" rows
+        cf="$1"; shift
+        { printf '%s\nmodules |set, module, touched|\n' "$head5"; for mr in "$@"; do printf '    fx, %s\n' "$mr"; done; printf '%s%s' "$specs5" "$sspec5"; } >"$cf"
+    }
+    cfg "$st/ok.sdn" "src/m.spl, true"
+    cfg "$st/two.sdn" "src/m.spl, true" "src/n.spl, false"
+    cfg "$st/twot.sdn" "src/m.spl, true" "src/n.spl, true"
+    cfg "$st/zero.sdn" "src/m.spl, true" "src/z0.spl, true"
+    cfg "$st/zeroset.sdn" "src/z0.spl, true"
+    cfg "$st/meth.sdn" "src/m.spl, true" "src/meth.spl, true"
+    cfg "$st/badtouch.sdn" "src/m.spl, True"
+    cp "$st/ok.sdn" "$st/doc.sdn"
+    printf '%s\nmodules |set, module, touched|\n    fx, src/m.spl, true\n%s' "$head5" "$specs5" >"$st/nopol.sdn"
+    W='\\?\C:\fix\root\src\m.spl'      # Windows extended-length spelling, mixed drive case vs NORM_TOP
+    WN=$(printf '%s' "$W" | sed 's/m\.spl$/n.spl/'); WZ=$(printf '%s' "$W" | sed 's/m\.spl$/z0.spl/')
+    WO=$(printf '%s' "$W" | sed 's/m\.spl$/other.spl/'); WM=$(printf '%s' "$W" | sed 's/m\.spl$/meth.spl/')
+    echo 0 >"$FAKE_DIR/scan.rc"
+
+    mkall "$W" 95 3
+    expect "pass at 95% (and \\\\?\\C:\\ path normalised)" 0 PASS "$st/ok.sdn" || return 1
+    mkall "C:/FIX/root/src/m.spl" 95 3
+    expect "forward-slash upper-case spelling" 0 PASS "$st/ok.sdn" || return 1
+    mkall "$W" 94 3
+    expect "94% decisions fails" 1 FAIL "$st/ok.sdn" || return 1
+    MR_CC=18; mkall "$W" 100 3
+    expect "condition coverage below 95% fails" 1 FAIL "$st/ok.sdn" "conditions" || return 1
+    MR_ONESIDE=1; mkall "$W" 100 3
+    expect "decisions that took one outcome only are not covered" 1 FAIL "$st/ok.sdn" "decisions<95" || return 1
+    mkall "$W" 100 0
+    expect "exported fn never entered fails at 100%" 1 FAIL "$st/ok.sdn" "b(fn-not-entered" || return 1
+    mkall '\\?\C:\fix\root\src\other.spl' 100 3
+    expect "module absent from report is not a pass" 1 FAIL "$st/ok.sdn" || return 1
+    mkall "$W" 100 3 "$WN" 0
+    expect "set-level 50% < 70% (untouched module)" 1 FAIL "$st/two.sdn" "set-decisions" || return 1
+    # Unit specs alone leave n at 0%; the integration spec covers it: set gate uses ALL specs, unit gate unit only.
+    mkreport "$st/rep/u_spec.sdn" "$W" 100 3 "$WN" 0
+    mkreport "$st/rep/i_spec.sdn" "$W" 0 3 "$WN" 100
+    cp "$st/rep/i_spec.sdn" "$st/rep/s_spec.sdn"
+    expect "unit and integration reports are merged for the set gate only" 0 PASS "$st/two.sdn" || return 1
+    mkreport "$st/rep/u_spec.sdn" "$W" 94 3 "$WN" 100
+    mkreport "$st/rep/i_spec.sdn" "$W" 100 3 "$WN" 100
+    cp "$st/rep/i_spec.sdn" "$st/rep/s_spec.sdn"
+    expect "the unit gate ignores integration coverage" 1 FAIL "$st/two.sdn" "m.spl(decisions<95" || return 1
+    printf '%s' "$head5" >"$st/empty.sdn"
+    expect "empty config" 2 ERROR "$st/empty.sdn" || return 1
+    printf '%s\nmodules |set, module, touched|\n    fx, src/m.spl, true\n' "$head5" >"$st/nospec.sdn"
+    expect "set without specs" 2 ERROR "$st/nospec.sdn" || return 1
+    expect "touched=True is not silently skipped" 2 ERROR "$st/badtouch.sdn" "touched" || return 1
+    mkall "$W" 100 3
+    echo 1 >"$st/rep/s_spec.rc"
+    expect "red spec" 2 ERROR "$st/ok.sdn" || return 1
+    rm -f "$st/rep/s_spec.rc"
+    : >"$st/rep/u_spec.sdn"
+    expect "empty report" 2 ERROR "$st/ok.sdn" || return 1
+    printf '# Coverage Report\nsources |file, crc32|\n    %s, 0\n' "$W" >"$st/rep/u_spec.sdn"
+    cp "$st/rep/u_spec.sdn" "$st/rep/i_spec.sdn"; cp "$st/rep/u_spec.sdn" "$st/rep/s_spec.sdn"
+    expect "empty denominator" 2 ERROR "$st/ok.sdn" || return 1
+    mkall "$W" 100 3
+    echo 0 >"$st/rep/scan.rc"; expect "sspec clean" 0 PASS "$st/doc.sdn" || return 1
+    echo 1 >"$st/rep/scan.rc"; expect "sspec quality failure" 1 FAIL "$st/doc.sdn" || return 1
+    echo 3 >"$st/rep/scan.rc"; expect "sspec scanner crash" 2 ERROR "$st/doc.sdn" || return 1
+    expect "set without sspec policy row" 2 ERROR "$st/nopol.sdn" || return 1
+    sed 's|t/s_spec.spl|t/absent_spec.spl|' "$st/ok.sdn" >"$st/gone.sdn"
+    expect "missing spec is a clear ERROR" 2 ERROR "$st/gone.sdn" "not on this tree" || return 1
+    echo 0 >"$st/rep/scan.rc"; NO_SSPEC=1; expect "--no-sspec cannot pass" 1 FAIL "$st/ok.sdn" || return 1; NO_SSPEC=0
+
+    # Tail-expression body: no line hit; the functions table may vouch only when unambiguous.
+    mkall "$W" 100 3
+    expect "tail-expression fn entered via the functions table" 0 PASS "$st/ok.sdn" || return 1
+    MR_TAILCALLS=0; mkall "$W" 100 3
+    expect "tail-expression fn with 0 calls is not entered" 1 FAIL "$st/ok.sdn" "tail(fn-not-entered" || return 1
+    MR_TAILROWS=2; mkall "$W" 100 3
+    expect "name in several table rows is ambiguous" 1 FAIL "$st/ok.sdn" "name-has-several-table-rows" || return 1
+    printf 'pub fn tail() -> i64:\n    8\n' >"$ROOT/src/n.spl"
+    mkall "$W" 100 3 "$WN" 100
+    expect "same fn name in another module of the set" 1 FAIL "$st/twot.sdn" "name-defined-in-another-source" || return 1
+    printf 'pub fn zfn() -> i64:\n    1\n' >"$ROOT/src/n.spl"
+    mkall "$W" 100 3 "$WN" 100
+    expect "no shared name: control passes" 0 PASS "$st/twot.sdn" || return 1
+    printf 'pub fn z() -> i64:\n    return 1\n' >"$ROOT/src/n.spl"
+    MR_EXTRA="$WO"; mkall "$W" 100 3
+    expect "same fn name in a loaded module outside the set" 1 FAIL "$st/ok.sdn" "name-defined-in-another-source" || return 1
+    mkall "$W" 100 3 "$WM" 100
+    expect "a method is never vouched for by the table" 1 FAIL "$st/meth.sdn" "tail_m(fn-not-entered" || return 1
+    # Exports without `pub`, fn modifiers, extern declarations, CRLF sources.
+    printf 'fn helper() -> i64:\n    return 1\nfn hidden() -> i64:\n    return 2\npub async fn amod() -> i64:\n    return 3\npub extern fn ext() -> i64\nexport helper\n' >"$ROOT/src/ex.spl"
+    printf 'pub fn zfn() -> i64:\r\n    5\r\n' >"$ROOT/src/crlf.spl"
+    WX=$(printf '%s' "$W" | sed 's/m\.spl$/ex.spl/'); WC=$(printf '%s' "$W" | sed 's/m\.spl$/crlf.spl/')
+    cfg "$st/ex.sdn" "src/m.spl, true" "src/ex.spl, true"
+    cfg "$st/crlf.sdn" "src/m.spl, true" "src/crlf.spl, true"
+    mkall "$W" 100 3 "$WX" 100
+    expect "a function exported through an export list is gated" 1 FAIL "$st/ex.sdn" "helper(fn-not-entered" || return 1
+    expect "an async fn is recognised" 1 FAIL "$st/ex.sdn" "amod(fn-not-entered" || return 1
+    expect "unexported and extern functions are not gated" 1 FAIL "$st/ex.sdn" "" "hidden(fn-not-entered" || return 1
+    expect "an extern declaration is not gated" 1 FAIL "$st/ex.sdn" "" "ext(fn-not-entered" || return 1
+    mkall "$W" 100 3 "$WC" 100
+    expect "CRLF sources parse like LF sources" 0 PASS "$st/crlf.sdn" || return 1
+
+    # A closing bracket at the margin continues a multi-line signature; a tail
+    # expression may continue on deeper lines. Both used to hide a real body.
+    cp "$ROOT/src/m.spl" "$st/m.keep"
+    printf 'pub fn b(\n) -> i64:\n    val v = 2\n    return v\n' >"$ROOT/src/m.spl"
+    mkall "$W" 100 3
+    expect "a multi-line signature does not end the fn at its closing bracket" 0 PASS "$st/ok.sdn" || return 1
+    cp "$st/m.keep" "$ROOT/src/m.spl"
+    printf 'pub fn tail2() -> i64:\n    wrap(7,\n        0)\n' >"$ROOT/src/tl.spl"
+    WT=$(printf '%s' "$W" | sed 's/m\.spl$/tl.spl/')
+    cfg "$st/tl.sdn" "src/m.spl, true" "src/tl.spl, true"
+    mkall "$W" 100 3 "$WT" 100
+    expect "a tail expression continued on deeper lines is still one tail expression" 0 PASS "$st/tl.sdn" || return 1
+
+    # Zero-decision modules.
+    printf 'pub fn zfn() -> i64:\n    5\n' >"$ROOT/src/z0.spl"
+    mkall "$W" 100 3 "$WZ" -1
+    expect "zero-decision module passes vacuously" 0 PASS "$st/zero.sdn" || return 1
+    for r in u i s; do printf '# Coverage Report\nfunctions |name, call_count|\n    zfn, 4\n\nsources |file, crc32|\n    %s, 0\n' "$WZ" >"$st/rep/${r}_spec.sdn"; done
+    expect "set with no denominator is ERROR" 2 ERROR "$st/zeroset.sdn" || return 1
+    # Declaration-only modules: the collector never lists them (no executable rows).
+    printf '# types only\nuse x.{A}\n\npub struct D:\n    """doc: if this or that"""\n    a: i64\n    b: [text] = []\n' >"$ROOT/src/d0.spl"
+    printf 'pub struct D:\n    a: i64\n\nval K = if true: 1 else: 2\n' >"$ROOT/src/dv.spl"
+    printf 'pub struct D:\n    a: i64\n\nimpl D:\n    me get() -> i64:\n        self.a\n' >"$ROOT/src/dm.spl"
+    cfg "$st/decl.sdn" "src/m.spl, true" "src/d0.spl, true"
+    cfg "$st/declv.sdn" "src/m.spl, true" "src/dv.spl, true"
+    cfg "$st/declm.sdn" "src/m.spl, true" "src/dm.spl, true"
+    mkall "$W" 100 3
+    expect "an unlisted declaration-only module has nothing to record" 0 PASS "$st/decl.sdn" || return 1
+    expect "an unlisted module with a top-level decision is not loaded" 1 FAIL "$st/declv.sdn" "dv.spl(not-loaded" || return 1
+    expect "an unlisted module with a method is not loaded" 1 FAIL "$st/declm.sdn" "dm.spl(not-loaded" || return 1
+
+    # --changed against a real scratch repository.
+    gitr init -q 2>/dev/null || return 1
+    gitr config user.name selftest; gitr config user.email selftest@example.invalid
+    gitr config core.autocrlf false; gitr config commit.gpgsign false
+    printf 'pub fn z() -> i64:\n    return 1\n' >"$ROOT/src/n.spl"
+    gitr add src/m.spl src/n.spl >/dev/null 2>&1; gitr commit -q -m c0 || return 1
+    c0=$(gitr rev-parse HEAD)
+    printf 'pub fn a() -> i64:\n    return 11\npub fn b() -> i64:\n    return 2\nfn priv() -> i64:\n    return 3\npub fn tail() -> i64:\n    7\n' >"$ROOT/src/m.spl"
+    gitr commit -q -am c1 || return 1
+    c1=$(gitr rev-parse HEAD)
+    printf 'pub fn zfn() -> i64:\n    4\n' >"$ROOT/src/p.spl"
+    gitr add src/p.spl >/dev/null 2>&1; gitr commit -q -m c2 || return 1
+    c2=$(gitr rev-parse HEAD)
+    printf 'val K = 1\n' >>"$ROOT/src/m.spl"
+    gitr commit -q -am c3 || return 1
+    c3=$(gitr rev-parse HEAD)
+    WP=$(printf '%s' "$W" | sed 's/m\.spl$/p.spl/')
+    cfg "$st/chp.sdn" "src/m.spl, true" "src/p.spl, true"
+    # The working tree must equal the range tip, so check each tip out in turn.
+    CHANGED_RANGE="$c0..$c1"
+    gitr checkout -q "$c1" 2>/dev/null || return 1
+    mkall "$W" 94 3 "$WN" 100
+    expect "changed fn covered although the file is at 94%" 0 PASS "$st/two.sdn" || return 1
+    MR_FIRST=3; mkall "$W" 100 3 "$WN" 100
+    expect "changed fn uncovered although the file is at 98%" 1 FAIL "$st/two.sdn" "changed-decisions" || return 1
+    CHANGED_RANGE="$c1..$c2"
+    gitr checkout -q "$c2" 2>/dev/null || return 1
+    mkall "$W" 94 3 "$WP" 100
+    expect "unchanged module skips the unit gate, new covered module passes" 0 PASS "$st/chp.sdn" || return 1
+    mkall "$W" 94 3 "$WP" 94
+    expect "a NEW module is gated whole" 1 FAIL "$st/chp.sdn" "p.spl(decisions<95" || return 1
+    CHANGED_RANGE="$c2..$c3"
+    gitr checkout -q "$c3" 2>/dev/null || return 1
+    mkall "$W" 94 3 "$WP" 100
+    expect "a hunk outside every function gates the whole file" 1 FAIL "$st/chp.sdn" "m.spl(decisions<95" || return 1
+    # A hunk that straddles a function end: its outside part carries sites, so the whole file is gated.
+    printf 'pub fn a() -> i64:\n    return 11\npub fn b() -> i64:\n    return 2\nfn priv() -> i64:\n    return 3\npub fn tail() -> i64:\n    77\nval K = 2\n' >"$ROOT/src/m.spl"
+    gitr commit -q -am c4 || return 1
+    c4=$(gitr rev-parse HEAD)
+    CHANGED_RANGE="$c3..$c4"
+    mkall "$W" 94 3 "$WP" 100
+    expect "a hunk straddling a function end gates the whole file" 1 FAIL "$st/chp.sdn" "m.spl(decisions<95" || return 1
+    CHANGED_RANGE=""
+    CHANGED_RANGE="$c0..$c1"
+    expect "working tree must equal the range tip" 2 ERROR "$st/two.sdn" "differs from the range tip" || return 1
+    CHANGED_RANGE="$c0..nonexistent-ref"
+    expect "unresolvable range is ERROR" 2 ERROR "$st/two.sdn" "does not resolve" || return 1
+    CHANGED_RANGE="$c3..$c3"
+    expect "zero-commit range is ERROR" 2 ERROR "$st/two.sdn" "zero commits" || return 1
+    CHANGED_RANGE="not-a-range"
+    expect "malformed range is ERROR" 2 ERROR "$st/two.sdn" "must look like" || return 1
+    CHANGED_RANGE=""
+    gitr checkout -q "$c3" 2>/dev/null
+
+    return 0
+}
+
+# The function overrides live in the selftest subshell; the real ones are
+# redefined above this point and stay untouched in the parent shell.
+: >"$WORK/nfix"
+( selftest ) || {
+    echo "FAIL — selftest failed; coverage verdicts from this gate cannot be trusted"
+    exit 1
+}
+NFIX=$(wc -l <"$WORK/nfix" | tr -d ' ')
+if [ "$SELFTEST_ONLY" -eq 1 ]; then
+    echo "PASS — selftest: $NFIX fixture checks passed"
+    exit 0
+fi
+
+# -------------------------------------------------------------------- scan --
+NORM_TOP=$(normpath "$toplevel")
+[ -x "$BIN" ] || err "interpreter binary not executable: $BIN"
+gate_all "$CONFIG"
+exit $?

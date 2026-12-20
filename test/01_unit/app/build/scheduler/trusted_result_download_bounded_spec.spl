@@ -1,0 +1,274 @@
+use app.build.scheduler.trusted_result_download.{
+    BuildResultTransferLimitsV1, fetch_build_result_sftp_limited_v1,
+    fetch_build_failure_sftp_limited_v1, fetch_build_result_sftp_v1,
+    fetch_build_failure_sftp_v1}
+use app.build.scheduler.trusted_ssh.{TrustedSshNodeV1}
+use app.build.scheduler.trusted_sftp.{TrustedSftpConfigV1}
+use app.build.scheduler.worker_request.{BuildWorkerRequestV1,
+    encode_build_worker_request_v1}
+use app.build.scheduler.dispatch_wire.{encode_build_result_v1}
+use app.build.scheduler.worker_failure_proof.{
+    encode_build_worker_failure_proof_v1}
+use app.build.scheduler.worker_ready.{BUILD_WORKER_CONTROL_DIRECTORY_V1}
+use app.io.mod.{cwd, dir_create_all, dir_remove_all, file_atomic_write,
+    file_exists, file_hash_sha256, file_read, file_size_raw, getpid, shell,
+    time_now_unix_micros}
+use compiler.common.build_contract.{ActionResultCandidate, BuildInputRef,
+    SnapshotManifest, ToolchainManifest, InputManifest, ActionSpec,
+    AttemptSpec, action_spec_digest_v1}
+use std.common.crypto.sha256.{sha256_text}
+use std.spec.*
+
+fn _fixture_sftp_script(log_dir: text) -> text:
+    "#!/bin/sh\n" +
+    "set -eu\n" +
+    "batch=\"\"\n" +
+    "while [ \"$#\" -gt 0 ]; do\n" +
+    "  case \"$1\" in\n" +
+    "    -b) batch=\"$2\"; shift 2;;\n" +
+    "    -o|-P|-i|-S|-F) shift 2;;\n" +
+    "    *) shift;;\n" +
+    "  esac\n" +
+    "done\n" +
+    "[ -n \"$batch\" ]\n" +
+    "seq=0\n" +
+    "while [ -e '" + log_dir + "/call-'\"$seq\"'.log' ]; do seq=$((seq + 1)); done\n" +
+    "call_log='" + log_dir + "/call-'\"$seq\"'.log'\n" +
+    ": > \"$call_log\"\n" +
+    "while IFS= read -r line; do\n" +
+    "  printf '%s\\n' \"$line\" >> \"$call_log\"\n" +
+    "  set -- $line\n" +
+    "  if [ \"${1:-}\" = \"get\" ]; then\n" +
+    "    cp \"$2\" \"$3\"\n" +
+    "  fi\n" +
+    "done < \"$batch\"\n"
+
+fn _read_sftp_logs(log_dir: text) -> text:
+    val res = shell("cat '" + log_dir + "'/call-*.log 2>/dev/null || true")
+    res.stdout
+
+fn _clear_sftp_logs(log_dir: text):
+    val _ = shell("rm -f '" + log_dir + "'/call-*.log")
+
+fn _bounded_fixture_setup(tag: text, outputs: [text]) -> (text, TrustedSftpConfigV1, BuildWorkerRequestV1, text, text):
+    val root = cwd() + "/build/test/bounded-dl-" + tag + "-" +
+        getpid().to_text() + "-" + time_now_unix_micros().to_text()
+    val remote_inbox = root + "/inbox"
+    val state_dir = root + "/state"
+    val log_dir = root + "/sftp-logs"
+    expect(dir_create_all(remote_inbox)).to_be(true)
+    expect(dir_create_all(state_dir)).to_be(true)
+    expect(dir_create_all(log_dir)).to_be(true)
+    val ssh = root + "/ssh"
+    val sftp = root + "/sftp"
+    val hosts = root + "/known_hosts"
+    val key = root + "/identity"
+    expect(file_atomic_write(ssh, "#!/bin/sh\nexit 0\n")).to_be(true)
+    expect(file_atomic_write(sftp, _fixture_sftp_script(log_dir))).to_be(true)
+    val _ = shell("chmod 755 '" + ssh + "' '" + sftp + "'")
+    expect(file_atomic_write(hosts,
+        "node-a ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakeTestOnly\n"))
+        .to_be(true)
+    expect(file_atomic_write(key, "fake key\n")).to_be(true)
+    val node = TrustedSshNodeV1("node-a", "127.0.0.1", "builder", 2222,
+        ssh, file_hash_sha256(ssh).unwrap(), hosts,
+        file_hash_sha256(hosts).unwrap(), key, file_hash_sha256(key).unwrap())
+    val config = TrustedSftpConfigV1(node, sftp, file_hash_sha256(sftp).unwrap(),
+        remote_inbox)
+    val snapshot = sha256_text("bounded download snapshot")
+    val action = ActionSpec(1, "compile",
+        SnapshotManifest(1, snapshot, sha256_text("source"),
+            sha256_text("submodules")),
+        ToolchainManifest(1, sha256_text("compiler"), sha256_text("behavior"),
+            sha256_text("abi"), sha256_text("runtime"),
+            sha256_text("sysroot"), "x86_64-unknown-linux-gnu"),
+        InputManifest(1, snapshot,
+            [BuildInputRef("src/answer.c", sha256_text("source bytes"))],
+            [], [], [], [], [], sha256_text("context"), true, false),
+        ["cc", "-c"], "src", sha256_text("sandbox"),
+        outputs, sha256_text("resources"))
+    val attempt = AttemptSpec(1, action_spec_digest_v1(action),
+        "try-1", "node-a", 0, 0, 4096)
+    val request = BuildWorkerRequestV1(action, attempt, 7, 1, 8)
+    val remote_results = remote_inbox + "/" + attempt.attempt_id + "/" +
+        BUILD_WORKER_CONTROL_DIRECTORY_V1 + "/results"
+    expect(dir_create_all(remote_results)).to_be(true)
+    (root, config, request, remote_results, log_dir)
+
+describe "bounded child result download application transfer":
+    it "accepts exact byte budget and rejects one byte short before output SFTP":
+        val (root, config, request, remote_results, log_dir) =
+            _bounded_fixture_setup("exact", ["answer.o"])
+        val payload = "ELF-OBJECT-PAYLOAD-".repeat(25) + "0123456789abcdef"
+        val diagnostics = "compile-ok\n"
+        val manifest = "simple-build-output-manifest-v1\n" +
+            "action=" + request.attempt.action_digest + "\n" +
+            "attempt=" + request.attempt.attempt_id + "\n" +
+            "worker=" + request.attempt.worker_id + "\n" +
+            "fence=" + request.fence.to_text() + "\n" +
+            "diagnostics=" + sha256_text(diagnostics) + "\n" +
+            "count=1\nanswer.o|" + payload.bytes().len().to_text() + "|" +
+            sha256_text(payload) + "\n"
+        val candidate = ActionResultCandidate(1, request.attempt.action_digest,
+            request.attempt.attempt_id, request.attempt.worker_id,
+            sha256_text(manifest), sha256_text(diagnostics), true)
+        val result_wire = encode_build_result_v1(candidate, request.fence)
+        expect(file_atomic_write(remote_results + "/result.wire", result_wire)).to_be(true)
+        expect(file_atomic_write(remote_results + "/manifest.wire", manifest)).to_be(true)
+        expect(file_atomic_write(remote_results + "/diagnostics", diagnostics)).to_be(true)
+        expect(file_atomic_write(remote_results + "/answer.o", payload)).to_be(true)
+
+        val meta_bytes = result_wire.bytes().len() + manifest.bytes().len() +
+            diagnostics.bytes().len()
+        val out_bytes = payload.bytes().len()
+        val exact_limits = BuildResultTransferLimitsV1(meta_bytes + out_bytes,
+            out_bytes, 4)
+        val fetched = fetch_build_result_sftp_limited_v1(config, request,
+            root + "/state", result_wire, exact_limits)
+        expect(fetched.verified).to_be(true)
+        expect(fetched.success).to_be(true)
+        expect(fetched.verified_manifest_digest).to_equal(sha256_text(manifest))
+        expect(file_size_raw(fetched.output_root + "/answer.o")).to_equal(out_bytes)
+        expect(file_read(fetched.output_root + "/answer.o") ?? "").to_equal(payload)
+        expect(dir_remove_all(fetched.stage_root)).to_be(true)
+
+        val _ = _clear_sftp_logs(log_dir)
+        val short_limits = BuildResultTransferLimitsV1(meta_bytes + out_bytes - 1,
+            out_bytes, 4)
+        val rejected = fetch_build_result_sftp_limited_v1(config, request,
+            root + "/state", result_wire, short_limits)
+        expect(rejected.verified).to_be(false)
+        expect(rejected.reason).to_equal("transfer-byte-limit")
+        val log_text = _read_sftp_logs(log_dir)
+        expect(log_text.contains("answer.o")).to_be(false)
+        expect(dir_remove_all(root)).to_be(true)
+
+    it "rejects file count and per-file excess before invoking SFTP output transfer":
+        val (root, config, request, remote_results, log_dir) =
+            _bounded_fixture_setup("preflight", ["answer.o"])
+        val count_tight = BuildResultTransferLimitsV1(65536, 4096, 3)
+        val count_rej = fetch_build_result_sftp_limited_v1(config, request,
+            root + "/state", "unused", count_tight)
+        expect(count_rej.verified).to_be(false)
+        expect(count_rej.reason).to_equal("local-state-invalid")
+        expect(_read_sftp_logs(log_dir)).to_equal("")
+
+        val payload = "A".repeat(512)
+        val diagnostics = ""
+        val manifest = "simple-build-output-manifest-v1\n" +
+            "action=" + request.attempt.action_digest + "\n" +
+            "attempt=" + request.attempt.attempt_id + "\n" +
+            "worker=" + request.attempt.worker_id + "\n" +
+            "fence=" + request.fence.to_text() + "\n" +
+            "diagnostics=" + sha256_text(diagnostics) + "\n" +
+            "count=1\nanswer.o|512|" + sha256_text(payload) + "\n"
+        val candidate = ActionResultCandidate(1, request.attempt.action_digest,
+            request.attempt.attempt_id, request.attempt.worker_id,
+            sha256_text(manifest), sha256_text(diagnostics), true)
+        val result_wire = encode_build_result_v1(candidate, request.fence)
+        expect(file_atomic_write(remote_results + "/result.wire", result_wire)).to_be(true)
+        expect(file_atomic_write(remote_results + "/manifest.wire", manifest)).to_be(true)
+        expect(file_atomic_write(remote_results + "/diagnostics", diagnostics)).to_be(true)
+        expect(file_atomic_write(remote_results + "/answer.o", payload)).to_be(true)
+
+        val per_file_tight = BuildResultTransferLimitsV1(65536, 511, 4)
+        val small_file_rej = fetch_build_result_sftp_limited_v1(config, request,
+            root + "/state", result_wire, per_file_tight)
+        expect(small_file_rej.verified).to_be(false)
+        expect(small_file_rej.reason).to_equal("transfer-byte-limit")
+        val log_text = _read_sftp_logs(log_dir)
+        expect(log_text.contains("answer.o")).to_be(false)
+        expect(dir_remove_all(root)).to_be(true)
+
+    it "rejects actual transferred byte mismatch on disk":
+        val (root, config, request, remote_results, log_path) =
+            _bounded_fixture_setup("mismatch", ["answer.o"])
+        val declared_payload = "0123456789"
+        val actual_payload = "0123456789EXTRA"
+        val diagnostics = "ok\n"
+        val manifest = "simple-build-output-manifest-v1\n" +
+            "action=" + request.attempt.action_digest + "\n" +
+            "attempt=" + request.attempt.attempt_id + "\n" +
+            "worker=" + request.attempt.worker_id + "\n" +
+            "fence=" + request.fence.to_text() + "\n" +
+            "diagnostics=" + sha256_text(diagnostics) + "\n" +
+            "count=1\nanswer.o|10|" + sha256_text(declared_payload) + "\n"
+        val candidate = ActionResultCandidate(1, request.attempt.action_digest,
+            request.attempt.attempt_id, request.attempt.worker_id,
+            sha256_text(manifest), sha256_text(diagnostics), true)
+        val result_wire = encode_build_result_v1(candidate, request.fence)
+        expect(file_atomic_write(remote_results + "/result.wire", result_wire)).to_be(true)
+        expect(file_atomic_write(remote_results + "/manifest.wire", manifest)).to_be(true)
+        expect(file_atomic_write(remote_results + "/diagnostics", diagnostics)).to_be(true)
+        expect(file_atomic_write(remote_results + "/answer.o", actual_payload)).to_be(true)
+
+        val limits = BuildResultTransferLimitsV1(65536, 4096, 4)
+        val rejected = fetch_build_result_sftp_limited_v1(config, request,
+            root + "/state", result_wire, limits)
+        expect(rejected.verified).to_be(false)
+        expect(rejected.reason).to_equal("output-download-failed")
+        expect(dir_remove_all(root)).to_be(true)
+
+    it "verifies failure download with empty manifest and proof and supports legacy wrappers":
+        val (root, config, request, remote_results, log_path) =
+            _bounded_fixture_setup("failure-legacy", ["answer.o"])
+        val diagnostics = "compile failed: syntax error\n"
+        val candidate = ActionResultCandidate(1, request.attempt.action_digest,
+            request.attempt.attempt_id, request.attempt.worker_id,
+            "", sha256_text(diagnostics), false)
+        val result_wire = encode_build_result_v1(candidate, request.fence)
+        val req_digest = sha256_text(encode_build_worker_request_v1(request))
+        val proof_wire = encode_build_worker_failure_proof_v1(
+            req_digest, sha256_text("binding"), request.attempt.attempt_id,
+            request.fence, 1, sha256_text(result_wire))
+        expect(proof_wire != "").to_be(true)
+        expect(file_atomic_write(remote_results + "/result.wire", result_wire)).to_be(true)
+        expect(file_atomic_write(remote_results + "/manifest.wire", "")).to_be(true)
+        expect(file_atomic_write(remote_results + "/diagnostics", diagnostics)).to_be(true)
+        expect(file_atomic_write(remote_results + "/failure-proof.wire", proof_wire)).to_be(true)
+
+        val limits = BuildResultTransferLimitsV1(4096, 1024, 4)
+        val limited_fail = fetch_build_failure_sftp_limited_v1(config, request,
+            root + "/state", result_wire, limits)
+        expect(limited_fail.verified).to_be(true)
+        expect(limited_fail.success).to_be(false)
+        expect(limited_fail.output_root).to_equal("")
+        expect(dir_remove_all(limited_fail.stage_root)).to_be(true)
+
+        val legacy_fail = fetch_build_failure_sftp_v1(config, request,
+            root + "/state", result_wire)
+        expect(legacy_fail.verified).to_be(true)
+        expect(legacy_fail.success).to_be(false)
+        expect(dir_remove_all(legacy_fail.stage_root)).to_be(true)
+
+        # Reject non-empty manifest on failure path
+        expect(file_atomic_write(remote_results + "/manifest.wire", "nonempty\n")).to_be(true)
+        val bad_fail = fetch_build_failure_sftp_limited_v1(config, request,
+            root + "/state", result_wire, limits)
+        expect(bad_fail.verified).to_be(false)
+        expect(bad_fail.reason).to_equal("failure-candidate-invalid")
+
+        # Legacy success wrapper
+        val payload = "legacy-object-bytes"
+        val manifest = "simple-build-output-manifest-v1\n" +
+            "action=" + request.attempt.action_digest + "\n" +
+            "attempt=" + request.attempt.attempt_id + "\n" +
+            "worker=" + request.attempt.worker_id + "\n" +
+            "fence=" + request.fence.to_text() + "\n" +
+            "diagnostics=" + sha256_text(diagnostics) + "\n" +
+            "count=1\nanswer.o|" + payload.bytes().len().to_text() + "|" +
+            sha256_text(payload) + "\n"
+        val ok_cand = ActionResultCandidate(1, request.attempt.action_digest,
+            request.attempt.attempt_id, request.attempt.worker_id,
+            sha256_text(manifest), sha256_text(diagnostics), true)
+        val ok_wire = encode_build_result_v1(ok_cand, request.fence)
+        expect(file_atomic_write(remote_results + "/result.wire", ok_wire)).to_be(true)
+        expect(file_atomic_write(remote_results + "/manifest.wire", manifest)).to_be(true)
+        expect(file_atomic_write(remote_results + "/answer.o", payload)).to_be(true)
+        val legacy_ok = fetch_build_result_sftp_v1(config, request,
+            root + "/state", ok_wire)
+        expect(legacy_ok.verified).to_be(true)
+        expect(legacy_ok.success).to_be(true)
+        expect(file_read(legacy_ok.output_root + "/answer.o") ?? "").to_equal(payload)
+        expect(dir_remove_all(legacy_ok.stage_root)).to_be(true)
+        expect(dir_remove_all(root)).to_be(true)

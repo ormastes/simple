@@ -1,0 +1,76 @@
+# Prevention spec for doc/08_tracking/bug/native_build_cache_scope_key_renders_corrupt_persistent_cache_2026-08-08.md
+# Pins deterministic, well-formed scope-key rendering, stale BuildCache row
+# pruning on load/save, and bounded cache-dir retention via disk_bound.
+
+use std.spec.*
+use std.io_runtime.{cwd, dir_create, dir_exists, dir_remove_all, file_delete, file_exists, file_read, file_write, getpid, time_now_unix_micros}
+use std.nogc_sync_mut.io.disk_bound.{disk_bound_keep_newest_dirs, disk_bound_keep_newest_prefix_dirs}
+use compiler.driver.driver_build.incremental.{
+    native_build_cache_scope_key,
+    native_build_compiler_identity,
+    build_cache_open,
+    build_cache_record_entry,
+    build_cache_persist,
+    build_cache_entry_is_valid_at
+}
+
+describe "native-build cache scope key and persistent pruning prevention":
+    it "renders deterministic, uncorrupted scope keys across repeated invocations":
+        val id = native_build_compiler_identity()
+        expect(id.len()).to_be_greater_than(0)
+        expect(id.contains("<value:")).to_equal(false)
+
+        val k1 = native_build_cache_scope_key(Some("llvm"), nil, [], 3 as i32, id)
+        val k2 = native_build_cache_scope_key(Some("llvm"), nil, [], 3 as i32, id)
+        expect(k1).to_equal(k2)
+        expect(k1).to_contain("backend=")
+        expect(k1).to_contain("cpu=")
+        expect(k1).to_contain("opt=")
+        expect(k1).to_contain("compiler=")
+        expect(k1.contains("<value:")).to_equal(false)
+        expect(k1.contains("+srcn0")).to_equal(false)
+        expect(k1.contains("cpu=nil")).to_equal(false)
+
+    it "prunes stale BuildCache entries with missing outputs and bounds prefix/scope dirs":
+        val root = cwd() + "/build/cache_scope_pruning_prev_{getpid()}_{time_now_unix_micros()}"
+        expect(dir_create(root, true)).to_equal(true)
+        val cache_path = root + "/build_cache.sdn"
+        val src_live = root + "/live.spl"
+        val out_live = root + "/live.o"
+        val src_stale = root + "/stale.spl"
+        val out_stale = root + "/stale.o"
+
+        expect(file_write(src_live, "pub fn live() -> i64: 1\n")).to_equal(true)
+        expect(file_write(out_live, "live-obj")).to_equal(true)
+        expect(file_write(src_stale, "pub fn stale() -> i64: 2\n")).to_equal(true)
+        expect(file_write(out_stale, "stale-obj")).to_equal(true)
+
+        val cache = build_cache_open(cache_path)
+        expect(build_cache_record_entry(cache, src_live, [], [out_live])).to_equal(true)
+        expect(build_cache_record_entry(cache, src_stale, [], [out_stale])).to_equal(true)
+        expect(build_cache_persist(cache)).to_equal(true)
+
+        expect(file_delete(out_stale)).to_equal(true)
+        expect(build_cache_persist(cache)).to_equal(true)
+        val persisted = file_read(cache_path)
+        expect(persisted).to_contain("live.spl")
+        expect(persisted.contains("stale.spl")).to_equal(false)
+        expect(build_cache_entry_is_valid_at(cache_path, src_live)).to_equal(true)
+        expect(build_cache_entry_is_valid_at(cache_path, src_stale)).to_equal(false)
+
+        for name in ["s0001", "s0002", "s0003", "s0004"]:
+            expect(dir_create(root + "/scopes/" + name, true)).to_equal(true)
+            expect(file_write(root + "/scopes/" + name + "/obj.o", "x")).to_equal(true)
+        expect(disk_bound_keep_newest_dirs(root + "/scopes", "s0001", "s", 5, 2, 0)).to_equal(2)
+        expect(dir_exists(root + "/scopes/s0001")).to_equal(true)
+        expect(dir_exists(root + "/scopes/s0004")).to_equal(true)
+        expect(dir_exists(root + "/scopes/s0002")).to_equal(false)
+        expect(dir_exists(root + "/scopes/s0003")).to_equal(false)
+
+        for name in ["closure-request-1-1", "closure-request-2-2", "closure-request-3-3"]:
+            expect(dir_create(root + "/fe/" + name, true)).to_equal(true)
+        expect(disk_bound_keep_newest_prefix_dirs(root + "/fe", "closure-request-", 1, 0)).to_equal(2)
+        expect(dir_exists(root + "/fe/closure-request-3-3")).to_equal(true)
+        expect(dir_exists(root + "/fe/closure-request-1-1")).to_equal(false)
+        expect(file_exists(out_live)).to_equal(true)
+        dir_remove_all(root)

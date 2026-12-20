@@ -1,0 +1,91 @@
+# @req MBH-REQ-002
+# A dynlib compiler (thin exe + libsimple-*.so via $ORIGIN RUNPATH) keeps its
+# compiler code in the shared libraries. The producer identity must bind the
+# loaded libraries' bytes, not only the thin executable's, or swapping a .so
+# under an unchanged exe reuses stale caches.
+# Bug: doc/08_tracking/bug/dynlib_compiler_cache_identity_ignores_loaded_so_2026-11-29.md
+use std.spec
+use std.io_runtime.{file_read_nullable, file_exists}
+use compiler.driver.driver_build.incremental.{
+    native_build_dynlib_closure_paths_from_maps_v1,
+    native_build_dynlib_closure_term_from_v1,
+    native_build_exe_identity_with_dynlibs_v1,
+    native_build_producer_identity}
+
+val EXE = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+val LIB_A = "1111111111111111111111111111111111111111111111111111111111111111"
+val LIB_B = "2222222222222222222222222222222222222222222222222222222222222222"
+val LIB_C = "3333333333333333333333333333333333333333333333333333333333333333"
+
+# Shape of /proc/<pid>/maps for the phase3-a dynlib compiler (aarch64 Linux):
+# four libsimple-*.so resolved through $ORIGIN/lib, plus system libraries.
+val MAPS = "aaaab0000000-aaaab0010000 r--p 00000000 103:02 11 /w/phase3-a/simple\n" +
+    "ffff80000000-ffff80100000 r-xp 00000000 103:02 21 /w/phase3-a/lib/libsimple-compiler.so\n" +
+    "ffff80100000-ffff80110000 rw-p 00100000 103:02 21 /w/phase3-a/lib/libsimple-compiler.so\n" +
+    "ffff81000000-ffff81010000 r-xp 00000000 103:02 22 /w/phase3-a/lib/libsimple-std.so\n" +
+    "ffff82000000-ffff82010000 r-xp 00000000 103:02 23 /w/phase3-a/lib/libsimple-app.so\n" +
+    "ffff83000000-ffff83010000 r-xp 00000000 103:02 24 /w/phase3-a/lib/libsimple-compiler-common.so\n" +
+    "ffff84000000-ffff84010000 r-xp 00000000 103:02 31 /usr/lib/aarch64-linux-gnu/libc.so.6\n" +
+    "ffff85000000-ffff85001000 rw-p 00000000 00:00 0 \n" +
+    "ffffc0000000-ffffc0021000 rw-p 00000000 00:00 0                          [stack]\n"
+
+describe "dynlib compiler closure identity":
+    it "can read the live procfs maps the closure is taken from":
+        # procfs files report size 0; a size-driven reader would read "" and
+        # silently drop the closure (fail open).
+        if file_exists("/proc/self/maps"):
+            val maps = file_read_nullable("/proc/self/maps") ?? ""
+            expect(maps.contains(" r")).to_equal(true)
+
+
+    it "collects each loaded libsimple library once, sorted, ignoring system libs":
+        val paths = native_build_dynlib_closure_paths_from_maps_v1(MAPS)
+        expect(paths.len()).to_equal(4)
+        expect(paths[0]).to_equal("/w/phase3-a/lib/libsimple-app.so")
+        expect(paths[1]).to_equal("/w/phase3-a/lib/libsimple-compiler-common.so")
+        expect(paths[2]).to_equal("/w/phase3-a/lib/libsimple-compiler.so")
+        expect(paths[3]).to_equal("/w/phase3-a/lib/libsimple-std.so")
+
+    it "finds nothing for a one-binary compiler":
+        val one = "aaaab0000000-aaaab0010000 r-xp 00000000 103:02 11 /w/p3/simple\n" +
+            "ffff84000000-ffff84010000 r-xp 00000000 103:02 31 /usr/lib/libc.so.6\n"
+        expect(native_build_dynlib_closure_paths_from_maps_v1(one).len()).to_equal(0)
+        expect(native_build_dynlib_closure_paths_from_maps_v1("").len()).to_equal(0)
+
+    it "keeps the identity of a compiler with no loaded libsimple library byte-for-byte":
+        val term = native_build_dynlib_closure_term_from_v1([], [])
+        expect(term).to_equal("")
+        expect(native_build_exe_identity_with_dynlibs_v1(EXE, term)).to_equal(EXE)
+
+    it "changes the producer identity when a .so changes under an unchanged exe":
+        val paths = ["/w/lib/libsimple-compiler.so", "/w/lib/libsimple-std.so"]
+        val first = native_build_dynlib_closure_term_from_v1(paths, [LIB_A, LIB_B])
+        val swapped = native_build_dynlib_closure_term_from_v1(paths, [LIB_C, LIB_B])
+        expect(first == "").to_equal(false)
+        expect(first == swapped).to_equal(false)
+        val id_first = native_build_producer_identity(
+            native_build_exe_identity_with_dynlibs_v1(EXE, first),
+            "embedded", "rt", "", 1, false, "", "unadmitted-v1")
+        val id_swapped = native_build_producer_identity(
+            native_build_exe_identity_with_dynlibs_v1(EXE, swapped),
+            "embedded", "rt", "", 1, false, "", "unadmitted-v1")
+        val id_static = native_build_producer_identity(
+            EXE, "embedded", "rt", "", 1, false, "", "unadmitted-v1")
+        expect(id_first == id_swapped).to_equal(false)
+        expect(id_first == id_static).to_equal(false)
+
+    it "is independent of the directory the lane was copied to":
+        val here = native_build_dynlib_closure_term_from_v1(
+            ["/a/lib/libsimple-compiler.so"], [LIB_A])
+        val there = native_build_dynlib_closure_term_from_v1(
+            ["/b/other/lib/libsimple-compiler.so"], [LIB_A])
+        expect(here).to_equal(there)
+
+    it "fails closed when a library digest is unavailable or the mapping was replaced":
+        val paths = ["/w/lib/libsimple-compiler.so"]
+        expect(native_build_dynlib_closure_term_from_v1(paths, [""])).to_equal("@unavailable")
+        expect(native_build_dynlib_closure_term_from_v1(paths, [])).to_equal("@unavailable")
+        val deleted = "ffff80000000-ffff80100000 r-xp 00000000 103:02 21 /w/lib/libsimple-compiler.so (deleted)\n"
+        val dpaths = native_build_dynlib_closure_paths_from_maps_v1(deleted)
+        expect(dpaths.len()).to_equal(1)
+        expect(native_build_dynlib_closure_term_from_v1(dpaths, [LIB_A])).to_equal("@unavailable")

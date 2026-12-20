@@ -1,0 +1,118 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-UNIT
+# research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
+
+
+
+# Enum f64 Payload Precision Regression Spec
+#
+# Regression coverage for the 2026-07-19 tagged-float mask leak: an `f64`
+# carried as an enum / Option / Result single-field payload was corrupted on
+# extraction because MIR lowering of the `rt_enum_payload` builtin emitted
+# `UnboxFloat` — the tagged-float mask `(bits >> 3) << 3` — which zeroes the
+# low 3 mantissa bits. Enum payloads are stored RAW (no BoxFloat at the
+# construct site), so masking on extract corrupted any f64 with nonzero low
+# bits (e.g. 0.1 read back as a slightly different value).
+#
+# Fix (src/compiler_rust/compiler/src/mir/lower/lowering_expr_builtin.rs):
+# the `rt_enum_payload` arm now, for `expr_ty == F64`, emits an F64->F64
+# `Cast` (a lossless bit reinterpret) instead of `UnboxFloat`. UnboxFloat is
+# kept for F32 enum payloads and for genuinely BoxFloat'd array/dict f64
+# (a disjoint lowering path — `name == "rt_enum_payload"` gates this arm).
+#
+# The corresponding LLVM native-build fixture is at
+# test/03_system/native/enum_f64_payload_precision.spl.
+
+use std.spec.step
+
+use std.spec.*
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.mir.mir_data.*
+use compiler.mir.mir_instructions.*
+
+
+extern fn rt_file_read_text(path: text) -> text?
+
+enum FBoxF64Prec:
+    V(f64)
+
+fn enum_runtime_ref(name: text, params: [MirType], ret: MirType) -> MirOperand:
+    MirOperand(call_origin: MirCallOrigin.Runtime, kind: MirOperandKind.Const(
+        MirConstValue.Str(name),
+        MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: params, return_type: ret, is_variadic: false)))
+    ))
+
+fn enum_payload_ir() -> text:
+    val i32t = MirType(kind: MirTypeKind.I32)
+    val f64t = MirType.f64()
+    val i64t = MirType.i64()
+    var llvm = MirToLlvm.create("test.enum.f64", CodegenTarget.X86_64, nil)
+    # Model a defined payload and the actual runtime declaration. With no
+    # declaration the call translator cannot apply the i64 argument ABI.
+    llvm.local_types[0] = "double"
+    llvm.defined_locals[0] = true
+    llvm.function_param_types["@rt_enum_new"] = ["i32", "i32", "i64"]
+    val zero32 = MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(0), i32t))
+    val insts = [
+        MirInst(kind: MirInstKind.Call(
+            Some(LocalId(id: 1)),
+            enum_runtime_ref("rt_enum_new", [i32t, i32t, i64t], i64t),
+            [zero32, zero32, mir_operand_copy(LocalId(id: 0))]
+        ), span: nil)
+    ]
+    llvm.translate_call_at(insts, 0, -1)
+    # Separate incoming i64 words make the raw and numeric paths observable.
+    llvm.local_types[2] = "i64"
+    llvm.defined_locals[2] = true
+    llvm.llvm_bitcast_impl(LocalId(id: 3), mir_operand_copy(LocalId(id: 2)), f64t)
+    llvm.local_types[4] = "i64"
+    llvm.defined_locals[4] = true
+    llvm.translate_cast_dispatch(LocalId(id: 5), mir_operand_copy(LocalId(id: 4)), f64t)
+    llvm.builder.build()
+
+describe "enum f64 payload precision":
+    # @manual scenario evidence
+    it "round-trips a fractional f64 payload (0.1) without the tagged-float mask":
+        # @req REQ-SSPEC-UNIT
+        step("round-trips a fractional f64 payload (0.1) without the tagged-float mask")
+        val b = FBoxF64Prec.V(0.1)
+        var got = 0.0
+        match b:
+            case FBoxF64Prec.V(x):
+                got = x
+        expect(got == 0.1).to_equal(true)
+
+    it "round-trips a whole-number f64 payload (2.0)":
+        # @req REQ-SSPEC-UNIT
+        step("round-trips a whole-number f64 payload (2.0)")
+        val b = FBoxF64Prec.V(2.0)
+        var got = 0.0
+        match b:
+            case FBoxF64Prec.V(x):
+                got = x
+        expect(got == 2.0).to_equal(true)
+
+    it "bit-preserves the LLVM runtime payload word in both directions":
+        # @req REQ-SSPEC-UNIT
+        step("bit-preserves the LLVM runtime payload word in both directions")
+        val llvm = enum_payload_ir()
+        expect(llvm).to_contain("@rt_enum_new(")
+        expect(llvm).to_contain("bitcast double %l0 to i64")
+        expect(llvm).to_contain("bitcast i64 %l2 to double")
+        expect(llvm).to_contain("sitofp i64 %l4 to double")
+        expect(llvm.contains("fptosi double %l0 to i64")).to_equal(false)
+        expect(llvm.contains("sitofp i64 %l2 to double")).to_equal(false)
+
+    it "wires semantic f64 payload decoding into enum, Result, and Option lowering":
+        # @req REQ-SSPEC-UNIT
+        step("wires semantic f64 payload decoding into enum, Result, and Option lowering")
+        val switches = rt_file_read_text("src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl") ?? ""
+        val methods = rt_file_read_text("src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl") ?? ""
+        val expressions = rt_file_read_text("src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl") ?? ""
+        val payloads = rt_file_read_text("src/compiler/50.mir/_MirLoweringExpr/enum_constructor_payload.spl") ?? ""
+        expect(switches).to_contain("self.decode_declared_enum_payload_slot(pl, found_payload_type)")
+        expect(payloads).to_contain("self.enum_payload_value(raw, target)")
+        expect(methods).to_contain("payload_value = self.enum_payload_value(payload_value, result_type)")
+        expect(expressions).to_contain("left_value = self.option_payload_or_self(left_local)")
+        expect(expressions).to_contain("left_value = self.enum_payload_value(left_value, result_type)")

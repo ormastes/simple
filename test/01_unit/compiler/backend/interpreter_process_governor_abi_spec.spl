@@ -1,0 +1,97 @@
+# @req REQ-SSPEC-COMPILER
+# The governor's native atomic handles intentionally live until process exit.
+# These are adapter/state-transition tests, not package-manager acceptance.
+use std.spec.{describe, it, expect, fail, step}
+use compiler.backend.backend_types.{Value, BackendError}
+use compiler.backend.interpreter_run_abi.{interpreter_run_abi}
+
+val GOVERNOR_ABI_OWNER = "lib.nogc_sync_mut.io.process_governor"
+
+fn governor_abi_handle(initial: i64) -> Result<i64, text>:
+    match interpreter_run_abi("rt_atomic_int_new", GOVERNOR_ABI_OWNER, true, [Value.Int(initial)], []):
+        case Some(Ok(Value.Int(handle))): Ok(handle)
+        case _: Err("The real governor atomic allocator did not return an integer handle")
+
+fn governor_abi_error(result: Result<Value, BackendError>?) -> text:
+    match result:
+        case Some(Err(error)): error.message
+        case _: ""
+
+describe "Canonical interpreter process-governor ABI":
+    it "should return an actual positive CPU count instead of an unhandled extern nil":
+        step("Query the native CPU-count provider through the canonical owner")
+        val result = interpreter_run_abi("spl_thread_cpu_count", GOVERNOR_ABI_OWNER, true, [], [])
+        val count = match result:
+            case Some(Ok(Value.Int(value))): value
+            case _:
+                fail("CPU-count ABI did not return a typed integer")
+                return
+        expect(count).to_be_greater_than(0)
+
+    it "should preserve real atomic load and successful or unsuccessful compare exchange":
+        val handle = match governor_abi_handle(7):
+            case Ok(value): value
+            case Err(message):
+                fail(message)
+                return
+        step("Load the initial process-governor atomic state")
+        expect(interpreter_run_abi("rt_atomic_int_load", GOVERNOR_ABI_OWNER, true,
+            [Value.Int(handle)], [])).to_equal(Some(Ok(Value.Int(7))))
+        step("Refuse a compare exchange whose expected value does not match")
+        expect(interpreter_run_abi("rt_atomic_int_compare_exchange", GOVERNOR_ABI_OWNER, true,
+            [Value.Int(handle), Value.Int(6), Value.Int(11)], [])).to_equal(Some(Ok(Value.Bool(false))))
+        expect(interpreter_run_abi("rt_atomic_int_load", GOVERNOR_ABI_OWNER, true,
+            [Value.Int(handle)], [])).to_equal(Some(Ok(Value.Int(7))))
+        step("Commit a compare exchange whose expected value matches")
+        expect(interpreter_run_abi("rt_atomic_int_compare_exchange", GOVERNOR_ABI_OWNER, true,
+            [Value.Int(handle), Value.Int(7), Value.Int(11)], [])).to_equal(Some(Ok(Value.Bool(true))))
+        expect(interpreter_run_abi("rt_atomic_int_load", GOVERNOR_ABI_OWNER, true,
+            [Value.Int(handle)], [])).to_equal(Some(Ok(Value.Int(11))))
+
+    it "should keep the route restricted to the external canonical owner":
+        val symbols = ["rt_atomic_int_new", "rt_atomic_int_load", "rt_atomic_int_compare_exchange", "spl_thread_cpu_count"]
+        for name in symbols:
+            # Another owner never reaches the native governor route. Since #13194 the
+            # rt_atomic_int_* names fall to the interpreter-local emulation instead,
+            # which touches no native memory and refuses the empty argument list.
+            val foreign = interpreter_run_abi(name, "lib.untrusted.process_governor", true, [], [])
+            if name.starts_with("rt_atomic_int_"):
+                expect(governor_abi_error(foreign)).to_contain("argument(s)")
+                expect(governor_abi_error(foreign)).not_to_contain("native")
+            else:
+                expect(foreign).to_equal(None)
+            expect(interpreter_run_abi(name, GOVERNOR_ABI_OWNER, false, [], [])).to_equal(None)
+        expect(interpreter_run_abi("unknown_governor_operation", GOVERNOR_ABI_OWNER, true, [], [])).to_equal(None)
+        step("Accept only the equivalent std namespace spelling of the same owner")
+        val result = interpreter_run_abi("spl_thread_cpu_count", "std.nogc_sync_mut.io.process_governor", true, [], [])
+        match result:
+            case Some(Ok(Value.Int(count))): expect(count).to_be_greater_than(0)
+            case _: fail("The canonical std alias did not reach the native CPU provider")
+
+    it "should reject wrong argument counts and value kinds before native operations":
+        expect(governor_abi_error(interpreter_run_abi("spl_thread_cpu_count", GOVERNOR_ABI_OWNER, true,
+            [Value.Int(0)], []))).to_contain("takes no arguments")
+        expect(governor_abi_error(interpreter_run_abi("rt_atomic_int_new", GOVERNOR_ABI_OWNER, true,
+            [], []))).to_contain("requires 1 integer")
+        expect(governor_abi_error(interpreter_run_abi("rt_atomic_int_new", GOVERNOR_ABI_OWNER, true,
+            [Value.Bool(false)], []))).to_contain("must be an integer")
+        expect(governor_abi_error(interpreter_run_abi("rt_atomic_int_load", GOVERNOR_ABI_OWNER, true,
+            [Value.String("not-a-handle")], []))).to_contain("must be an integer")
+        expect(governor_abi_error(interpreter_run_abi("rt_atomic_int_compare_exchange", GOVERNOR_ABI_OWNER, true,
+            [Value.Int(0), Value.Int(0)], []))).to_contain("requires 3 integer")
+
+    it "should reject unissued handles before dereferencing native atomic memory":
+        step("Refuse a caller-fabricated raw integer handle")
+        expect(governor_abi_error(interpreter_run_abi("rt_atomic_int_load", GOVERNOR_ABI_OWNER, true,
+            [Value.Int(0)], []))).to_contain("was not issued by this interpreter")
+        expect(governor_abi_error(interpreter_run_abi("rt_atomic_int_compare_exchange", GOVERNOR_ABI_OWNER, true,
+            [Value.Int(1), Value.Int(0), Value.Int(1)], []))).to_contain("was not issued by this interpreter")
+        val handle = match governor_abi_handle(0):
+            case Ok(value): value
+            case Err(message):
+                fail(message)
+                return
+        expect(governor_abi_error(interpreter_run_abi("rt_atomic_int_compare_exchange", GOVERNOR_ABI_OWNER, true,
+            [Value.Int(handle), Value.Bool(false), Value.Int(1)], []))).to_contain("argument 1 must be an integer")
+        expect(governor_abi_error(interpreter_run_abi("rt_atomic_int_compare_exchange", GOVERNOR_ABI_OWNER, true,
+            [Value.Int(handle), Value.Int(0), Value.String("one")], []))).to_contain("argument 2 must be an integer")

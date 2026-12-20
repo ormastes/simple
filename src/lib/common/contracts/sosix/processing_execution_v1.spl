@@ -1,0 +1,117 @@
+"""SOSIX identities shared by prepared processing operations and provider adapters.
+
+The provider owns its queue, bindings, and leases. These functions validate the
+binding and interpret the canonical SOSIX operation record without advancing
+device work or inferring retirement from terminal status.
+"""
+
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef, sosix_capability_ref_is_valid}
+use std.common.contracts.sosix.completion_v1.{SosixCompletion, sosix_completion_from_slot}
+use std.common.contracts.sosix.operation_v1.{SOSIX_OPERATION_PENDING, SosixOperationId, SosixOperationSlot, sosix_operation_is_terminal}
+use std.common.contracts.sosix.service_ids_v1.{SOSIX_ID_PROCESSING_EXECUTE}
+
+# @allow(primitive_api) provider generation uses the canonical generation counter width.
+pub struct ProcessingBinding:
+    session: SosixCapabilityRef
+    provider_generation: u64
+
+# @allow(primitive_api) api_id retains the canonical SOSIX service ID representation.
+pub struct ProcessingTicket:
+    binding: ProcessingBinding
+    operation: SosixOperationId
+    api_id: u32
+
+pub struct ProcessingCompletion:
+    ticket: ProcessingTicket
+    completion: SosixCompletion
+
+pub enum ProcessingObservation:
+    Pending
+    Unknown
+    Terminal(ProcessingCompletion)
+
+# A provider failure can be a consumed terminal result. A retained ticket
+# keeps its provider authority even when the ordinary Result reports an error.
+pub enum ProcessingTakeDisposition<T>:
+    Retained(text)
+    Consumed(Result<T, text>)
+
+pub fn processing_take_as_result<T>(disposition: ProcessingTakeDisposition<T>) -> Result<T, text>:
+    match disposition:
+        case ProcessingTakeDisposition.Retained(reason): Err(reason)
+        case ProcessingTakeDisposition.Consumed(result): result
+
+pub fn processing_binding_snapshot(binding: ProcessingBinding) -> ProcessingBinding:
+    ProcessingBinding(session: SosixCapabilityRef(slot: binding.session.slot,
+        generation: binding.session.generation), provider_generation: binding.provider_generation)
+
+fn _operation_snapshot(operation: SosixOperationId) -> SosixOperationId:
+    SosixOperationId(slot: operation.slot, generation: operation.generation)
+
+pub fn processing_ticket_snapshot(ticket: ProcessingTicket) -> ProcessingTicket:
+    ProcessingTicket(binding: processing_binding_snapshot(ticket.binding),
+        operation: _operation_snapshot(ticket.operation), api_id: ticket.api_id)
+
+pub fn processing_completion_snapshot(receipt: ProcessingCompletion) -> ProcessingCompletion:
+    val completion = receipt.completion
+    ProcessingCompletion(ticket: processing_ticket_snapshot(receipt.ticket),
+        completion: SosixCompletion(operation: _operation_snapshot(completion.operation),
+            api_id: completion.api_id, status: completion.status, transferred: completion.transferred,
+            partial_progress: completion.partial_progress, terminal_state: completion.terminal_state))
+
+pub fn processing_slot_snapshot(slot: SosixOperationSlot) -> SosixOperationSlot:
+    SosixOperationSlot(generation: slot.generation, state: slot.state, status: slot.status,
+        transferred: slot.transferred, partial_progress: slot.partial_progress,
+        cancellation_requested: slot.cancellation_requested, deadline_ns: slot.deadline_ns)
+
+# @allow(primitive_api) predicate over a typed binding.
+pub fn processing_binding_is_valid(binding: ProcessingBinding) -> bool:
+    sosix_capability_ref_is_valid(binding.session) and binding.provider_generation != 0
+
+# @allow(primitive_api) predicate over two canonical processing bindings.
+pub fn processing_bindings_match(a: ProcessingBinding, b: ProcessingBinding) -> bool:
+    (a.session.slot == b.session.slot and
+        a.session.generation == b.session.generation and
+        a.provider_generation == b.provider_generation)
+
+# @allow(primitive_api) predicate over two canonical processing tickets.
+pub fn processing_tickets_match(a: ProcessingTicket, b: ProcessingTicket) -> bool:
+    (a.api_id == SOSIX_ID_PROCESSING_EXECUTE and b.api_id == a.api_id and
+        processing_binding_is_valid(a.binding) and processing_bindings_match(a.binding, b.binding) and
+        a.operation.generation != 0 and a.operation.generation == b.operation.generation and
+        a.operation.slot == b.operation.slot)
+
+fn _ticket_matches_slot(
+    ticket: ProcessingTicket, binding: ProcessingBinding, slot_index: u32,
+    slot: SosixOperationSlot
+) -> bool:
+    (processing_binding_is_valid(binding) and processing_bindings_match(ticket.binding, binding) and
+        ticket.api_id == SOSIX_ID_PROCESSING_EXECUTE and ticket.operation.generation != 0 and
+        ticket.operation.slot == slot_index and ticket.operation.generation == slot.generation)
+
+# @allow(primitive_api) mirrors the SOSIX slot index and the adapter's acceptance predicate.
+pub fn processing_observe_owned_slot(
+    ticket: ProcessingTicket, binding: ProcessingBinding, slot_index: u32,
+    slot: SosixOperationSlot, acceptance_known: bool
+) -> Result<ProcessingObservation, text>:
+    # The provider must look up the slot in its own session table before
+    # calling this decoder. A caller-supplied snapshot conveys no authority.
+    if not _ticket_matches_slot(ticket, binding, slot_index, slot):
+        return Err("processing-ticket-mismatch")
+    if sosix_operation_is_terminal(slot):
+        val typed = sosix_completion_from_slot(ticket.operation, ticket.api_id, slot)
+        if not typed.accepted:
+            return Err(typed.reason)
+        val terminal = processing_completion_snapshot(
+            ProcessingCompletion(ticket: ticket, completion: typed.completion))
+        return Ok(ProcessingObservation.Terminal(terminal))
+    if slot.state != SOSIX_OPERATION_PENDING:
+        return Err("processing-operation-not-active")
+    if acceptance_known:
+        return Ok(ProcessingObservation.Pending)
+    Ok(ProcessingObservation.Unknown)
+
+export ProcessingBinding, ProcessingTicket, ProcessingCompletion, ProcessingObservation
+export processing_binding_snapshot, processing_ticket_snapshot, processing_completion_snapshot, processing_slot_snapshot
+export processing_binding_is_valid, processing_bindings_match, processing_observe_owned_slot, processing_tickets_match
+export ProcessingTakeDisposition, processing_take_as_result

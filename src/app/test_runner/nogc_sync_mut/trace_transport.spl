@@ -1,0 +1,30 @@
+# Trace-requested runner transport must not pass on absent, partial or cached
+# observations. This validates transport presence only, not case qualification.
+use std.common.traceability.case_events.{decode_trace_case_events}
+use std.nogc_sync_mut.test_runner.test_runner_types.{TestFileResult}
+
+pub fn validate_requested_trace_transport(results: [TestFileResult]) -> Result<(), text>:
+    if results.len() == 0:
+        return Err("trace event mode produced no per-file observations")
+    var missing: [text] = []
+    for result in results:
+        # Cached data describes an earlier execution and cannot satisfy this run.
+        if result.cached:
+            missing.push("{result.path} (cached result has no current-run transport)")
+            continue
+        val no_execution = result.passed == 0 and result.failed == 0 and result.pending == 0 and not result.timed_out
+        if result.trace_case_events_sdn == "":
+            if no_execution and result.error == "" and (result.feature_gated != "" or result.skipped > 0 or result.in_development > 0):
+                continue
+            missing.push(result.path)
+            continue
+        # A nonempty string can still encode no observations. Keep started-only
+        # crash evidence for reconciliation against the plan in the DB lane.
+        match decode_trace_case_events(result.trace_case_events_sdn):
+            case Err(_): missing.push("{result.path} (invalid event transport)")
+            case Ok(events):
+                if events.len() == 0:
+                    missing.push("{result.path} (empty event transport)")
+    if missing.len() > 0:
+        return Err("trace observations are missing for: " + missing.join(", "))
+    Ok(())

@@ -1,0 +1,37 @@
+# @req REQ-SSPEC-INTEGRATION
+use std.spec.*
+use std.fs_driver.mem_block_device.{MemBlockDevice}
+use std.fs_driver.types.{Path, OpenFlags}
+use std.fs_driver.error.{FsError}
+use std.fs_driver.direct_io.{direct_io_nvme_filesystem_extension}
+use std.db.dbfs_driver.{DbFsDriver}
+
+describe "DBFS namespace import order":
+    it "loads the transaction owner and namespace extension through the package":
+        step("Open a memory device and resolve an absent path through the namespace")
+        val opened = DbFsDriver.open_on_device(MemBlockDevice.new(256u64, 512u32), 0i64, 128i64)
+        expect(opened.is_ok()).to_equal(true)
+        val driver = opened.unwrap()
+        val instance = driver.device_instance_id()
+        expect(instance).to_be_greater_than(0)
+        expect(driver.open_path(Path(raw: "/missing"), OpenFlags.read_write()).is_err()).to_equal(true)
+        expect(driver.close_device_backing(instance).unwrap()).to_equal(true)
+
+    it "shares namespace edits with extent lookup and device teardown":
+        step("Distinguish empty files from requests past committed data")
+        val direct = direct_io_nvme_filesystem_extension("dbfs", 512u32)
+        val driver = DbFsDriver.open_on_device_with_direct_io(MemBlockDevice.new(1024u64, 512u32), 256i64, 128i64, direct).unwrap()
+        val handle = driver.open_path(Path(raw: "/extent.db"), OpenFlags.read_write().with_create()).unwrap()
+        expect(driver.direct_io_extent_for_handle(handle, 0i64, 512u64).unwrap_err()).to_equal(FsError.Unsupported)
+        expect(driver.write_bytes_handle(handle, [0x41u8]).is_ok()).to_equal(true)
+        expect(driver.direct_io_extent_for_handle(handle, 0i64, 512u64).unwrap_err()).to_equal(FsError.TooLarge)
+        expect(driver.close_handle(handle).is_ok()).to_equal(true)
+        expect(driver.close_device_backing(driver.device_instance_id()).unwrap()).to_equal(true)
+
+    it "publishes directory close before device teardown":
+        step("Close the root descriptor once and reject a repeated close")
+        val driver = DbFsDriver.open_on_device(MemBlockDevice.new(256u64, 512u32), 0i64, 128i64).unwrap()
+        val handle = driver.opendir_path(Path(raw: "/")).unwrap()
+        expect(driver.close_dir_handle(handle).is_ok()).to_equal(true)
+        expect(driver.close_dir_handle(handle).unwrap_err()).to_equal(FsError.StaleHandle)
+        expect(driver.close_device_backing(driver.device_instance_id()).unwrap()).to_equal(true)

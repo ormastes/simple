@@ -1,0 +1,141 @@
+#!/bin/sh
+# D5 LLM acceptance trial validity checker (ecosystem presentation plan, lane L12).
+#
+# Rejects a trial record unless it carries REAL evidence of: a Simple run, a real
+# import, a passing baseline, a mutant that FAILS and a restore that PASSES
+# (exit 0 -> nonzero -> 0), plus a nonzero test-discovery count. A record whose
+# sdk_host is `repo-seed` (this host's bin/simple is the Rust seed) is rejected
+# when status is `recorded`. This script never runs a model and never claims a
+# result; it only judges a record someone else produced.
+#
+# Usage: sh scripts/check/check-llm-acceptance-trial.shs <trial.sdn> [...]
+#        sh scripts/check/check-llm-acceptance-trial.shs --selftest
+# Schema: test/fixtures/llm_acceptance/trial_schema.sdn
+# Verdict (last stdout line): PASS — ... exit 0 / FAIL — ... exit 1 / ERROR — ... exit 2.
+# status `blocked` is accepted only with a blocked_on reason and is reported as
+# NOT COUNTABLE; `example` (selftest) is validated but never countable.
+set -u
+
+script_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
+ROOT_DIR=${ROOT_DIR:-$script_root}
+FIX=${LLM_ACCEPTANCE_FIXTURES:-$ROOT_DIR/test/fixtures/llm_acceptance}
+
+verdict() { printf '%s\n' "$1"; exit "$2"; }
+
+# check_one <file>: prints reasons to stdout, returns 0 valid / 1 invalid / 2 error.
+check_one() {
+  [ -f "$1" ] && [ -r "$1" ] || return 2
+  awk '
+    function f(k) { return (k in v) ? v[k] : "" }
+    function isint(s) { return s ~ /^[0-9]+$/ }
+    function bad(m) { print m; n++ }
+    /^[ \t]*#/ { next }
+    /^[ \t]*cmd:[ \t]/ {
+      line=$0; sub(/^[ \t]*cmd:[ \t]*/, "", line)
+      split(line, p, " "); nc++; st[nc]=p[1]; ex[nc]=p[2]
+      rest=line; sub(/^[^ ]+ +[^ ]+ */, "", rest); tx[nc]=rest; next }
+    /^  [a-z_]+:/ { k=$0; sub(/^  /, "", k); val=k; sub(/:.*/, "", k); sub(/^[a-z_]+:[ \t]*/, "", val); v[k]=val }
+    END {
+      if (!("id" in v)) bad("missing field: id")
+      s=f("status")
+      if (s != "recorded" && s != "blocked" && s != "example") bad("status must be recorded|blocked|example, got \"" s "\"")
+      if (s == "blocked") {
+        if (f("blocked_on") == "") bad("blocked trial needs blocked_on reason")
+        if (n == 0) print "NOTE: blocked trial, NOT COUNTABLE"
+        exit (n > 0 ? 1 : 0)
+      }
+      split("task_id model model_version project_revision sdk_revision retrieved_pages import_evidence", req, " ")
+      for (i in req) if (f(req[i]) == "") bad("missing field: " req[i])
+      if (f("sdk_host") != "hosted" && f("sdk_host") != "repo-seed") bad("sdk_host must be hosted|repo-seed")
+      if (s == "recorded" && f("sdk_host") != "hosted") bad("recorded trial must run on a hosted SDK, not the in-repo seed")
+      if (f("failure_class") != "none" && f("failure_class") != "env" && f("failure_class") != "agent") bad("failure_class must be none|env|agent")
+      split("run_number test_discovery_count time_to_first_passing_change_s retries invented_apis maintainer_interventions", num, " ")
+      for (i in num) if (!isint(f(num[i]))) bad("field not an integer: " num[i])
+      if (isint(f("test_discovery_count")) && f("test_discovery_count") + 0 < 1) bad("test_discovery_count must be > 0 (no tests discovered)")
+      if (isint(f("run_number")) && f("run_number") + 0 < 1) bad("run_number must be >= 1")
+      if (f("import_evidence") !~ /^use / ) bad("import_evidence must be a real `use ...` line")
+      for (i = 1; i <= nc; i++) {
+        if (ex[i] !~ /^[0-9]+$/) { bad("cmd " i ": exit code not an integer"); continue }
+        if (tx[i] == "") bad("cmd " i ": empty command text")
+        if (st[i] == "run" && !r && ex[i] == 0 && tx[i] ~ /simple/) r = i
+        if (st[i] == "import" && !im && ex[i] == 0) im = i
+        if (st[i] == "baseline" && !b && ex[i] == 0) b = i
+        if (st[i] == "mutant" && !m && b && i > b && ex[i] != 0) m = i
+        if (st[i] == "restore" && !rs && m && i > m && ex[i] == 0) rs = i
+      }
+      if (!r)  bad("no real Simple run (step run, exit 0, command mentions simple)")
+      if (!im) bad("no real import evidence (step import, exit 0)")
+      if (!b)  bad("no baseline pass (step baseline, exit 0)")
+      if (!m)  bad("no mutant-fail after baseline (step mutant, nonzero exit)")
+      if (!rs) bad("no restore-pass after mutant (step restore, exit 0)")
+      exit (n > 0 ? 1 : 0)
+    }' "$1"
+}
+
+run_files() {
+  [ "$#" -gt 0 ] || verdict "ERROR — nothing was checked: no trial files given" 2
+  total=0; ok=0; badn=0
+  for f in "$@"; do
+    [ -n "$f" ] && [ -f "$f" ] && [ -r "$f" ] || verdict "ERROR — nothing was checked: missing or unreadable trial file '$f'" 2
+    total=$((total + 1))
+    out=$(check_one "$f"); rc=$?
+    if [ "$rc" -ge 2 ]; then
+      verdict "ERROR — nothing was checked: failed to parse trial file '$f' (rc=$rc)" 2
+    elif [ "$rc" -eq 0 ]; then
+      ok=$((ok + 1)); echo "valid: $f"; [ -n "$out" ] && echo "$out"
+    else
+      badn=$((badn + 1)); echo "INVALID: $f"; printf '%s\n' "$out" | sed 's/^/  - /'
+    fi
+  done
+  [ "$total" -gt 0 ] || verdict "ERROR — nothing was checked: no trial files given" 2
+  if [ "$badn" -gt 0 ]; then verdict "FAIL — $total trial(s) checked, $badn invalid" 1; fi
+  verdict "PASS — $total trial(s) checked, 0 invalid" 0
+}
+
+selftest() {
+  V=$FIX/selftest/valid_trial.sdn
+  INV=$FIX/selftest/invalid_trial.sdn
+  [ -f "$V" ] && [ -r "$V" ] || verdict "ERROR — nothing was checked: missing selftest fixture $V" 2
+  [ -f "$INV" ] && [ -r "$INV" ] || verdict "ERROR — nothing was checked: missing selftest fixture $INV" 2
+  tmp=$(mktemp -d) || verdict "ERROR — nothing was checked: mktemp failed" 2
+  trap 'rm -rf "$tmp"' EXIT HUP INT TERM
+  fails=0; cases=0
+  expect() { # expect <0|1> <label> <file>
+    cases=$((cases + 1)); check_one "$3" >/dev/null; rc=$?
+    if [ "$rc" -ge 2 ]; then verdict "ERROR — nothing was checked: selftest check_one errored on $2 (rc=$rc)" 2; fi
+    if [ "$rc" -eq "$1" ]; then echo "selftest ok: $2 (rc=$rc)"; else echo "selftest BAD: $2 (rc=$rc, want $1)"; fails=$((fails + 1)); fi
+  }
+  mut_sed() { # mut_sed <out> <sed args...>
+    _out=$1; shift
+    sed "$@" "$V" > "$_out" || verdict "ERROR — nothing was checked: selftest sed mutation failed" 2
+    [ -s "$_out" ] || verdict "ERROR — nothing was checked: selftest sed mutation produced empty file $_out" 2
+  }
+  expect 0 "valid fixture accepted" "$V"
+  expect 1 "invalid fixture rejected" "$INV"
+  mut_sed "$tmp/rec" 's/^  status: example/  status: recorded/'; expect 0 "recorded on hosted sdk accepted" "$tmp/rec"
+  mut_sed "$tmp/seed" -e 's/^  status: example/  status: recorded/' -e 's/sdk_host: hosted/sdk_host: repo-seed/'; expect 1 "recorded on repo seed rejected" "$tmp/seed"
+  mut_sed "$tmp/m0" 's/^  cmd: mutant 1/  cmd: mutant 0/'; expect 1 "mutant that passes rejected" "$tmp/m0"
+  mut_sed "$tmp/r1" 's/^  cmd: restore 0/  cmd: restore 1/'; expect 1 "restore that fails rejected" "$tmp/r1"
+  mut_sed "$tmp/noimp" '/cmd: import/d'; expect 1 "missing import rejected" "$tmp/noimp"
+  mut_sed "$tmp/norun" 's/^  cmd: run 0 simple/  cmd: run 0 echo/'; expect 1 "run not a Simple run rejected" "$tmp/norun"
+  awk '/cmd: mutant/ { mut = $0; next } { print } /cmd: restore/ { print mut }' "$V" > "$tmp/order" && [ -s "$tmp/order" ] ||
+    verdict "ERROR — nothing was checked: selftest awk mutation failed" 2
+  expect 1 "mutant after restore (wrong order) rejected" "$tmp/order"
+  mut_sed "$tmp/blk0" -e 's/^  status: example/  status: blocked/' -e '/^  cmd:/d'; expect 1 "blocked without reason rejected" "$tmp/blk0"
+  { cat "$tmp/blk0" && echo "  blocked_on: hosted SDK that runs spm create/build/SSpec outside the repo"; } > "$tmp/blk1" ||
+    verdict "ERROR — nothing was checked: selftest blk1 setup failed" 2
+  expect 0 "blocked with reason accepted (not countable)" "$tmp/blk1"
+  : > "$tmp/empty"; expect 1 "empty record rejected" "$tmp/empty"
+  [ "$cases" -gt 0 ] || verdict "ERROR — nothing was checked: 0 selftest cases ran" 2
+  if [ "$fails" -gt 0 ]; then verdict "FAIL — selftest $cases case(s), $fails wrong" 1; fi
+  verdict "PASS — selftest $cases case(s), all verdicts as expected" 0
+}
+
+case "${1:-}" in
+  --selftest)
+    [ "$#" -eq 1 ] || verdict "ERROR — nothing was checked: --selftest takes no extra arguments" 2
+    selftest ;;
+  "") verdict "ERROR — nothing was checked: usage: $0 <trial.sdn>... | --selftest" 2 ;;
+  -*) verdict "ERROR — nothing was checked: unknown option '$1'" 2 ;;
+  *) run_files "$@" ;;
+esac

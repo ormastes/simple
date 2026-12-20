@@ -1,0 +1,43 @@
+# Package-layer binding for the public GitHub Releases artifact provider. This
+# classifier consumes an already verified release reference and exact selection;
+# it does not authenticate raw structs, admit releases, refresh policy or resolve
+# publisher ownership. A CDN redirect never changes the selected byte identity.
+use app.pkg.archive_selection.{PackageArchiveSelection}
+use app.pkg.registry_release_shard.{PackageReleaseShardReference, package_release_archive_endpoint}
+use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
+use std.nogc_sync_mut.http_client.github_artifact_endpoint_v1.{GithubArtifactHttpTargetV1,
+    github_release_origin_target_v1, github_release_redirect_target_v1}
+
+pub struct PackageGithubReleaseArtifactV1:
+    selection: PackageArchiveSelection
+    shard_sha256: text
+    snapshot_sha256: text
+    origin: GithubArtifactHttpTargetV1
+
+pub fn classify_signed_github_release_artifact_v1(release: PackageReleaseShardReference,
+        selection: PackageArchiveSelection, address: text) -> Result<PackageGithubReleaseArtifactV1, text>:
+    if not sha256_lower_hex_valid(selection.artifact.sha256) or not sha256_lower_hex_valid(selection.sidecar_sha256) or
+            not sha256_lower_hex_valid(release.shard_sha256) or not sha256_lower_hex_valid(release.snapshot_sha256) or
+            selection.artifact.length < 18 or selection.artifact.length > 1099511627776:
+        return Err("github_artifact_binding_refused")
+    val expected = selection.identity
+    val actual = release.sidecar.identity
+    if actual.registry != expected.registry or actual.name != expected.name or actual.version != expected.version or actual.kind != expected.kind:
+        return Err("github_artifact_release_identity_refused")
+    # Existing owner checks the exact selected archive digest/length and sidecar
+    # binding. Its errors contain no Location or signed CDN query value.
+    val endpoint = package_release_archive_endpoint(release, selection)?
+    val origin = github_release_origin_target_v1(endpoint, address)?
+    Ok(PackageGithubReleaseArtifactV1(selection: selection, shard_sha256: release.shard_sha256,
+        snapshot_sha256: release.snapshot_sha256, origin: origin))
+
+pub fn validate_github_artifact_redirect_v1(artifact: PackageGithubReleaseArtifactV1,
+        location: text, address: text) -> Result<GithubArtifactHttpTargetV1, text>:
+    # Revalidate canonical origin rather than trusting a forged mutable target.
+    val canonical = "https://github.com" + artifact.origin.request_target
+    val origin = github_release_origin_target_v1(canonical, artifact.origin.address)?
+    if artifact.origin.host != origin.host or artifact.origin.role != origin.role or
+            not sha256_lower_hex_valid(artifact.selection.artifact.sha256) or
+            artifact.selection.artifact.length < 18 or artifact.selection.artifact.length > 1099511627776:
+        return Err("github_artifact_binding_refused")
+    github_release_redirect_target_v1(location, address)

@@ -1,0 +1,249 @@
+# @cover src/lib/nogc_sync_mut/io//__init__.spl 0%
+# GdbMiClient real-subprocess-pipe transport system test.
+#
+# Spawns a real `gdb --interpreter=mi3` subprocess through the same
+# process_spawn_piped/process_write_stdin/process_read_stdout facade
+# GdbMiClient now uses (no fifos, no `sh -c`, no `timeout grep`), sets a
+# conditional breakpoint through GDB MI, and asserts we get back a
+# token-matched ^done result whose bkpt={...} fields were NOT thrown away
+# (condition + hit count survive parsing into GdbBreakpoint).
+#
+# Skips cleanly (prints a reason, does not fail) if `gdb`/a C compiler
+# isn't on PATH, or if this binary's interpreter doesn't have the
+# rt_process_spawn_piped family of externs registered — see
+# doc/08_tracking/bug/interpreter_sffi_missing_piped_process_externs_2026-07-29.md.
+# That capability can't be probed in-process: Simple has no try/catch (by
+# design — see .claude/rules/language.md), and on the affected binary
+# calling process_spawn_piped() directly is a hard "unknown extern
+# function" semantic error that aborts the whole `it`, not a catchable
+# Result. So the probe below runs a throwaway child `bin/simple run`
+# process instead — under `run` (unlike `test`) that same failure is
+# logged and degrades to a soft pid=0 return, which the child script
+# reports back over stdout for us to check safely from here.
+
+use std.io.{shell, shell_bool, shell_output_trimmed, file_write, file_delete, file_exists}
+use std.nogc_sync_mut.io.{process_spawn_piped}
+use app.io.mod.{cwd, env_get}
+use app.debug.remote.protocol.gdb_mi.GdbMiClient
+use app.debug.remote.protocol.gdb_mi_parser.{GdbBreakpoint, GdbMiParser}
+use app.dap.adapter.gdb_mi.GdbMiAdapter
+use app.dap.nogc_sync_mut.adapter.mod.{AdapterConfig, AdapterCapabilities}
+use std.spec.step
+
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+val TMP_ROOT: text = get_temp_dir().replace("\\", "/")
+
+# NOTE: uses shell_bool(), not shell(...).exit_code — under `bin/simple
+# test`'s interpreter/module graph, ProcessResult field access on a
+# std.io.shell() result resolves to the wrong `shell` overload (a name
+# collision with other `fn shell(...)` definitions elsewhere in the tree)
+# and throws "unknown property or method 'exit_code' on Tuple". This is a
+# pre-existing test-runner-only defect (bin/simple run is unaffected);
+# shell_bool() sidesteps it since it never exposes struct field access.
+fn _gdb_available() -> bool:
+    shell_bool("which gdb")
+
+fn _gcc_available() -> bool:
+    shell_bool("which gcc")
+
+fn _repo_root() -> text:
+    val configured = env_get("SIMPLE_PROJECT_ROOT") ?? ""
+    if configured != "":
+        return configured
+    val simple_lib = env_get("SIMPLE_LIB") ?? ""
+    if simple_lib.ends_with("/src"):
+        return simple_lib[0 : simple_lib.len() - 4]
+    cwd()
+
+fn _repo_simple_bin(repo_root: text) -> text:
+    "{repo_root}/bin/simple"
+
+fn _shell_quote(value: text) -> text:
+    "'" + value.replace("'", "'\\''") + "'"
+
+fn _piped_process_probe_status() -> text:
+    val probe_path = "{TMP_ROOT}/ds6_piped_capability_probe.spl"
+    val probe_src = "use std.nogc_sync_mut.io.\{process_spawn_piped}\n\nfn main():\n    val pid = process_spawn_piped(\"true\", [])\n    if pid > 0:\n        print \"PIPED_OK\"\n    else:\n        print \"PIPED_FAIL\"\n"
+    file_write(probe_path, probe_src)
+    val simple_bin = _repo_simple_bin(_repo_root())
+    if not file_exists(simple_bin):
+        file_delete(probe_path)
+        return "RUNNER_MISSING"
+    val output = shell_output_trimmed("{_shell_quote(simple_bin)} run {_shell_quote(probe_path)} 2>/dev/null", "")
+    file_delete(probe_path)
+    if output.contains("PIPED_OK"):
+        return "PIPED_OK"
+    if output.contains("PIPED_FAIL"):
+        return "PIPED_EXTERN_MISSING"
+    "RUNNER_FAILED"
+
+describe "GdbMiClient over a real gdb subprocess pipe":
+    it "encodes one MI C-string argument without command delimiters":
+        expect(GdbMiClient.quote_mi_argument("a b.c:3")).to_equal("\"a b.c:3\"")
+        expect(GdbMiClient.quote_mi_argument("\"\\\n\r\t")).to_equal("\"\\\"\\\\\\n\\r\\t\"")
+        val controls = "\"\\\n\r\t"
+        val quoted = GdbMiClient.quote_mi_argument(controls)
+        expect(GdbMiParser.unescape_string(quoted)).to_equal(controls)
+        expect(GdbMiParser.unescape_mi_string("\\\\n\\\\t")).to_equal("\\n\\t")
+
+    it "decodes the real wrapped MI breakpoint tuple and rejects missing or invalid ids":
+        val parsed = GdbMiClient.parse_breakpoint_result({"bkpt": '{number="7",cond="x == 1",line="3"}'}).unwrap()
+        expect(parsed.id).to_equal(7)
+        expect(parsed.condition).to_equal("x == 1")
+        expect(parsed.line).to_equal(3)
+        expect(GdbMiClient.parse_breakpoint_result({}).is_err()).to_equal(true)
+        expect(GdbMiClient.parse_breakpoint_result({"bkpt": '{}'}).is_err()).to_equal(true)
+        expect(GdbMiClient.parse_breakpoint_result({"bkpt": '{number="0"}'}).is_err()).to_equal(true)
+        expect(GdbMiClient.parse_breakpoint_result({"bkpt": '{number="bad"}'}).is_err()).to_equal(true)
+        expect(GdbMiClient.parse_breakpoint_result({"bkpt": '{number="7"'}).is_err()).to_equal(true)
+        expect(GdbMiClient.parse_breakpoint_result({"bkpt": '{number="7"},{}'}).is_err()).to_equal(true)
+        expect(GdbMiClient.parse_breakpoint_result({"bkpt": '{number="7",cond="unterminated}'}).is_err()).to_equal(true)
+        expect(GdbMiClient.parse_breakpoint_result({"bkpt": '{number="7",nested={}'}).is_err()).to_equal(true)
+
+    it "preserves disconnected breakpoint errors and rejects unknown architecture before spawning":
+        step("Create a disconnected GDB adapter")
+        val config = AdapterConfig.gdb("localhost", 1234, "")
+        var adapter = GdbMiAdapter(client: nil, config: config, attached: false, capabilities: AdapterCapabilities.basic())
+        expect(adapter.set_breakpoint("missing.c", 3)).to_equal(Err("GDB client not connected"))
+        expect(adapter.set_breakpoint_rich("missing.c", 3, Some("x > 0"), nil, nil)).to_equal(Err("GDB client not connected"))
+        step("Reject an architecture absent from the canonical DebugConfig target enum")
+        var unknown = config
+        unknown.architecture = "unknown-target"
+        expect(GdbMiAdapter.connect(unknown)).to_equal(Err("unsupported GDB architecture: unknown-target"))
+
+    it "quotes repository and probe paths containing spaces and apostrophes":
+        expect(_repo_simple_bin("/tmp/simple repo")).to_equal("/tmp/simple repo/bin/simple")
+        expect(_shell_quote("/tmp/simple repo/owner's probe.spl")).to_equal("'/tmp/simple repo/owner'\\''s probe.spl'")
+
+    it "sets a conditional breakpoint via MI and gets a token-matched ^done with condition/hit-count preserved":
+        if not _gdb_available():
+            print "SKIP: gdb not available on PATH"
+            return
+
+        if not _gcc_available():
+            print "SKIP: gcc not available on PATH (needed to build the MI fixture binary)"
+            return
+
+        val piped_probe = _piped_process_probe_status()
+        if piped_probe == "RUNNER_MISSING" or piped_probe == "RUNNER_FAILED":
+            expect(piped_probe).to_equal("PIPED_OK")
+            return
+
+        if piped_probe == "PIPED_EXTERN_MISSING":
+            print "SKIP: rt_process_spawn_piped is not registered in this interpreter build's extern dispatch table (pre-existing gap, not caused by this change — see doc/08_tracking/bug/interpreter_sffi_missing_piped_process_externs_2026-07-29.md)"
+            return
+
+        val c_path = "{TMP_ROOT}/ds6 gdb_mi_fixture.c"
+        val bin_path = "{TMP_ROOT}/ds6_gdb_mi_fixture"
+        file_write(c_path, "int main(void) {\n    int x = 1;\n    return x;\n}\n")
+        val compiled = shell_bool("gcc -g -o {_shell_quote(bin_path)} {_shell_quote(c_path)}")
+        if not compiled:
+            file_delete(c_path)
+        expect(compiled).to_equal(true)
+
+        # Spawn gdb directly over the piped-subprocess facade, bypassing
+        # GdbMiClient.connect()'s "target-select remote host:port" step —
+        # this spec exercises the local MI transport/parser, not a live
+        # remote-target connection (which needs a running gdbstub).
+        val pid = process_spawn_piped("gdb", ["--interpreter=mi3", "-nx"])
+        expect(pid).to_be_greater_than(0)
+
+        var client = GdbMiClient(
+            pid: pid,
+            token_counter: 1,
+            connected: false,
+            program: bin_path,
+            read_buf: "",
+            pending_results: [],
+            last_stop_data: {},
+            saw_prompt: false,
+            breakpoints: []
+        )
+        client.read_until_prompt()
+
+        val exec_result = client.send_command("file-exec-and-symbols {bin_path}")
+        match exec_result:
+            Err(_):
+                expect(true).to_equal(false)
+            Ok(_):
+                pass
+
+        val bp_result = client.set_breakpoint_full("main", "x == 1", -1)
+        match bp_result:
+            Err(_):
+                expect(true).to_equal(false)
+            Ok(bp):
+                # The token-matched ^done result decoded into a real
+                # GdbBreakpoint — this is the "rich breakpoint fields no
+                # longer discarded" assertion: condition and location
+                # both survived the parse instead of only `number`.
+                expect(bp.id).to_be_greater_than(0)
+                expect(bp.func_name).to_equal("main")
+                expect(bp.condition).to_equal("x == 1")
+                expect(bp.enabled).to_equal(true)
+                expect(bp.line).to_be_greater_than(0)
+
+                val cached = client.get_breakpoint_info(bp.id)
+                match cached:
+                    Err(_):
+                        expect(true).to_equal(false)
+                    Ok(info):
+                        expect(info.condition).to_equal("x == 1")
+
+        step("Pass the live pipe client into the actual DAP adapter")
+        var adapter = GdbMiAdapter.from_client(client, AdapterConfig.gdb("localhost", 1234, bin_path))
+        val condition = "x == 1 && sizeof(\"a\\\\b\\\"c\") > 0\n && sizeof(\"\\n\\t\") > 0"
+        step("Set a condition containing quotes, backslashes and a newline at a spaced source path")
+        val rich_result = adapter.set_breakpoint_rich(c_path, 3, Some(condition), nil, nil)
+        expect(rich_result.is_ok()).to_equal(true)
+        val rich_id = rich_result.unwrap()
+        match adapter.client:
+            Some(live):
+                val info = live.get_breakpoint_info(rich_id).unwrap()
+                expect(info.condition).to_equal(condition)
+                expect(info.line).to_equal(3)
+                expect(live.token_counter).to_equal(4)
+            nil: fail("adapter lost its owning GDB client")
+
+        step("Follow the conditional command with None, empty and basic breakpoints")
+        val plain_id = adapter.set_breakpoint_rich(c_path, 3, nil, nil, nil).unwrap()
+        val empty_id = adapter.set_breakpoint_rich(c_path, 3, Some(""), nil, nil).unwrap()
+        val basic_id = adapter.set_breakpoint(c_path, 3).unwrap()
+        expect(plain_id).to_be_greater_than(rich_id)
+        expect(empty_id).to_be_greater_than(plain_id)
+        expect(basic_id).to_be_greater_than(empty_id)
+        match adapter.client:
+            Some(live):
+                expect(live.get_breakpoint_info(rich_id).unwrap().condition).to_equal(condition)
+                expect(live.get_breakpoint_info(plain_id).unwrap().condition).to_equal("")
+                expect(live.get_breakpoint_info(empty_id).unwrap().condition).to_equal("")
+                expect(live.get_breakpoint_info(basic_id).unwrap().condition).to_equal("")
+            nil: fail("adapter lost sequential breakpoint state")
+
+        step("Propagate a GDB condition error and keep the next command usable")
+        val invalid = adapter.set_breakpoint_rich(c_path, 3, Some("unknown_ds6_symbol == 1"), nil, nil)
+        expect(invalid.is_err()).to_equal(true)
+        expect(invalid.unwrap_err()).to_start_with("GDB error:")
+        val after_error = adapter.set_breakpoint(c_path, 3).unwrap()
+        expect(after_error).to_be_greater_than(basic_id)
+        match adapter.client:
+            Some(live):
+                expect(live.token_counter).to_equal(9)
+                expect(live.breakpoints.len()).to_equal(6)
+                val recovered = live.get_breakpoint_info(after_error).unwrap()
+                expect(recovered.condition).to_equal("")
+            nil: fail("adapter lost the client after a GDB error")
+
+        step("Disconnect through the adapter that owns the pipe")
+        expect(adapter.detach()).to_equal(Ok("detached"))
+        expect(adapter.is_attached()).to_equal(false)
+
+        step("Exercise the real AdapterConfig to DebugConfig bridge on a startup failure")
+        var missing_config = AdapterConfig.gdb("localhost", 1234, "/tmp/ds6_nonexistent_program")
+        missing_config.architecture = "x86_64"
+        val missing = GdbMiAdapter.connect(missing_config)
+        expect(missing.is_err()).to_equal(true)
+        expect(missing.unwrap_err()).to_start_with("GDB error:")
+        file_delete(c_path)
+        if file_exists(bin_path):
+            shell("rm -f {bin_path}")

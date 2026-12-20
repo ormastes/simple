@@ -1,0 +1,361 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-INTEGRATION
+# research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
+
+# @cover src/app/ui.web/ws_handler.spl 80%
+# @cover src/app/ui.web/origin_guard.spl 80%
+"""
+# WebSocket E2E Protocol Specification
+
+**Feature IDs:** #WSS-E2E
+**Category:** Infrastructure
+**Difficulty:** 3/5
+**Status:** Implemented
+
+## Overview
+
+End-to-end WebSocket upgrade and frame emission over a real kernel loopback
+socket (127.0.0.1, ephemeral port). The server half is the production
+`app.ui.web.ws_handler` writing through `ConnStream.from_tcp`; the client half
+reads the raw bytes that crossed the socket and judges them against RFC 6455
+absolute oracles (the RFC 4.2.2 accept example, exact status lines, exact
+frame bytes) and against the independent std frame parser.
+
+Frame writer/parser byte-level behaviour is owned by
+`test/01_unit/lib/http/ws/` (round trip, opcode dispatch, opcode emission);
+this file does not repeat it. It previously asserted substrings of the
+source text; see
+`doc/08_tracking/bug/network_coverage_illusion_and_spec_tree_duplication_2026-08-05.md`.
+"""
+
+use std.spec
+use std.spec.step
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+use std.common.string_core.{text_to_bytes}
+use std.nogc_sync_mut.http.ws.ws_frame.{
+    WsFrame,
+    WS_OPCODE_CONTINUATION, WS_OPCODE_TEXT, WS_OPCODE_BINARY,
+    WS_OPCODE_CLOSE, WS_OPCODE_PING, WS_OPCODE_PONG,
+    WS_FIN_BIT, WS_RSV1_BIT, WS_MASK_BIT, WS_OPCODE_MASK, WS_PAYLOAD_LEN_MASK,
+    WS_LEN_EXT_16, WS_LEN_EXT_64, WS_LEN_THRESH_16, WS_LEN_THRESH_64,
+    WS_MAX_CONTROL_PAYLOAD, WS_MASK_KEY_LEN,
+    WS_CLOSE_NORMAL, WS_CLOSE_GOING_AWAY, WS_CLOSE_PROTOCOL_ERROR,
+    WS_CLOSE_INVALID_PAYLOAD, WS_CLOSE_INTERNAL_ERROR,
+    ws_is_control_opcode, ws_is_data_opcode
+}
+use std.nogc_sync_mut.http.ws.ws_parser.{ws_parse_frame}
+use app.ui.web.tls_serve_loop.{ConnStream}
+use app.ui.web.origin_guard.{OriginGuard}
+use app.ui.web.session_token.{SessionToken}
+use app.ui.web.ws_handler.{handle_ws_upgrade, send_ws_text, send_ws_close}
+
+# ============================================================================
+# Loopback harness
+# ============================================================================
+
+val WS_SECRET = "ws-e2e-loopback-secret"
+val WS_ORIGIN = "http://localhost"
+# RFC 6455 section 4.2.2 worked example.
+val RFC_KEY = "dGhlIHNhbXBsZSBub25jZQ=="
+val RFC_ACCEPT = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+val FORBIDDEN_RESPONSE = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"
+
+fn ws_bearer(origin: text, secret: text) -> text:
+    val tok = SessionToken.issue("grant-ws-e2e", origin, 600000u64, secret)
+    if tok.is_none():
+        panic("SessionToken.issue failed (CSPRNG)")
+    tok!.serialize()
+
+fn ws_upgrade_headers(origin_line: text, auth_line: text, path: text) -> text:
+    var h = "GET {path} HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+    if origin_line != "":
+        h = "{h}{origin_line}\r\n"
+    if auth_line != "":
+        h = "{h}{auth_line}\r\n"
+    "{h}Sec-WebSocket-Key: {RFC_KEY}\r\nSec-WebSocket-Version: 13\r\n"
+
+fn ws_loopback(action: text, path: text, headers: text, message: text, code: i64) -> [u8]:
+    """Run one server action over a real loopback socket; return every byte the client received."""
+    var listener = match TcpListener.bind("127.0.0.1:0"):
+        Err(e): panic("bind failed: {e.message}")
+        Ok(l): l
+    val addr = match listener.local_addr():
+        Err(e): panic("local_addr failed: {e.message}")
+        Ok(a): a
+    # Connect before accept: the kernel queues it in the backlog.
+    var client = match TcpStream.connect(addr):
+        Err(e): panic("connect failed: {e.message}")
+        Ok(c): c
+    val server = match listener.accept():
+        Err(e): panic("accept failed: {e.message}")
+        Ok(s): s
+    var conn = ConnStream.from_tcp(server)
+    if action == "upgrade":
+        handle_ws_upgrade(conn, path, headers, OriginGuard.from_env_value(""), WS_SECRET)
+    elif action == "text":
+        expect(send_ws_text(conn, message)).to_equal(true)
+    elif action == "close":
+        expect(send_ws_close(conn, code, message)).to_equal(true)
+    else:
+        panic("unknown loopback action {action}")
+    # Server closes its half so the client's read_all sees EOF.
+    conn.close()
+    val got = match client.read_all():
+        Err(e): panic("client read_all failed: {e.message}")
+        Ok(d): d
+    val _ = client.close()
+    val _ = listener.close()
+    got
+
+fn repeat_char(ch: text, n: i64) -> text:
+    var out = ""
+    var chunk = ch
+    var rem = n
+    while rem > 0:
+        if (rem % 2) == 1:
+            out = out + chunk
+        rem = rem / 2
+        if rem > 0:
+            chunk = chunk + chunk
+    out
+
+# ============================================================================
+# 1. RFC 6455 constants (absolute values, not names)
+# ============================================================================
+
+# Known binding defect: under `bin/simple test` these imported vals currently bind the
+# nogc_async_mut tier copy, not the module named in the import (functions bind
+# correctly); see doc/08_tracking/bug/db/imported_module_val_binds_other_tier_copy_2026-12-15.sdn.
+# Both copies must carry the RFC values, so the assertions stand.
+describe "RFC 6455 wire constants":
+    # @manual scenario evidence
+    it "uses the RFC 6455 section 5.2 opcode values":
+        # @req REQ-SSPEC-INTEGRATION
+        step("compare each opcode constant to its RFC value")
+        expect(WS_OPCODE_CONTINUATION).to_equal(0x0)
+        expect(WS_OPCODE_TEXT).to_equal(0x1)
+        expect(WS_OPCODE_BINARY).to_equal(0x2)
+        expect(WS_OPCODE_CLOSE).to_equal(0x8)
+        expect(WS_OPCODE_PING).to_equal(0x9)
+        expect(WS_OPCODE_PONG).to_equal(0xa)
+
+    it "uses the RFC 6455 section 5.2 header bits and length sentinels":
+        # @req REQ-SSPEC-INTEGRATION
+        step("compare header masks and length thresholds to RFC values")
+        expect(WS_FIN_BIT).to_equal(0x80)
+        expect(WS_RSV1_BIT).to_equal(0x40)
+        expect(WS_MASK_BIT).to_equal(0x80)
+        expect(WS_OPCODE_MASK).to_equal(0x0f)
+        expect(WS_PAYLOAD_LEN_MASK).to_equal(0x7f)
+        expect(WS_LEN_EXT_16).to_equal(126)
+        expect(WS_LEN_EXT_64).to_equal(127)
+        expect(WS_LEN_THRESH_16).to_equal(126)
+        expect(WS_LEN_THRESH_64).to_equal(65536)
+        expect(WS_MAX_CONTROL_PAYLOAD).to_equal(125)
+        expect(WS_MASK_KEY_LEN).to_equal(4)
+
+    it "uses the RFC 6455 section 7.4.1 close status codes":
+        # @req REQ-SSPEC-INTEGRATION
+        step("compare close status constants to RFC values")
+        expect(WS_CLOSE_NORMAL).to_equal(1000)
+        expect(WS_CLOSE_GOING_AWAY).to_equal(1001)
+        expect(WS_CLOSE_PROTOCOL_ERROR).to_equal(1002)
+        expect(WS_CLOSE_INVALID_PAYLOAD).to_equal(1007)
+        expect(WS_CLOSE_INTERNAL_ERROR).to_equal(1011)
+
+    it "classifies control and data opcodes":
+        # @req REQ-SSPEC-INTEGRATION
+        step("call the opcode classification helpers")
+        expect(ws_is_control_opcode(0x8)).to_equal(true)
+        expect(ws_is_control_opcode(0x9)).to_equal(true)
+        expect(ws_is_control_opcode(0xa)).to_equal(true)
+        expect(ws_is_control_opcode(0x1)).to_equal(false)
+        expect(ws_is_data_opcode(0x0)).to_equal(true)
+        expect(ws_is_data_opcode(0x1)).to_equal(true)
+        expect(ws_is_data_opcode(0x2)).to_equal(true)
+        expect(ws_is_data_opcode(0x8)).to_equal(false)
+
+# ============================================================================
+# 2. Upgrade handshake over loopback
+# ============================================================================
+
+describe "WebSocket upgrade over loopback":
+    # @manual scenario evidence
+    it "answers 101 with the RFC 4.2.2 accept for an allowed origin and valid bearer":
+        # @req REQ-SSPEC-INTEGRATION
+        step("client sends a guarded upgrade; server runs handle_ws_upgrade")
+        val bearer = ws_bearer(WS_ORIGIN, WS_SECRET)
+        val headers = ws_upgrade_headers("Origin: {WS_ORIGIN}", "Authorization: Bearer {bearer}", "/ui/ws")
+        val got = ws_loopback("upgrade", "/ui/ws", headers, "", 0)
+        step("judge the exact bytes received by the client")
+        val expected = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {RFC_ACCEPT}\r\n\r\n"
+        expect(got).to_equal(text_to_bytes(expected))
+
+    it "refuses an upgrade with no Origin header":
+        # @req REQ-SSPEC-INTEGRATION
+        step("upgrade without Origin")
+        val bearer = ws_bearer(WS_ORIGIN, WS_SECRET)
+        val headers = ws_upgrade_headers("", "Authorization: Bearer {bearer}", "/ui/ws")
+        val got = ws_loopback("upgrade", "/ui/ws", headers, "", 0)
+        expect(got).to_equal(text_to_bytes(FORBIDDEN_RESPONSE))
+
+    it "refuses an upgrade from a disallowed origin":
+        # @req REQ-SSPEC-INTEGRATION
+        step("upgrade from https://evil.example with a token minted for that origin")
+        val evil = "https://evil.example"
+        val bearer = ws_bearer(evil, WS_SECRET)
+        val headers = ws_upgrade_headers("Origin: {evil}", "Authorization: Bearer {bearer}", "/ui/ws")
+        val got = ws_loopback("upgrade", "/ui/ws", headers, "", 0)
+        expect(got).to_equal(text_to_bytes(FORBIDDEN_RESPONSE))
+
+    it "refuses an upgrade with no bearer token":
+        # @req REQ-SSPEC-INTEGRATION
+        step("upgrade with Origin but no credentials")
+        val headers = ws_upgrade_headers("Origin: {WS_ORIGIN}", "", "/ui/ws")
+        val got = ws_loopback("upgrade", "/ui/ws", headers, "", 0)
+        expect(got).to_equal(text_to_bytes(FORBIDDEN_RESPONSE))
+
+    it "refuses a bearer signed with a different secret":
+        # @req REQ-SSPEC-INTEGRATION
+        step("upgrade with a token minted under another HMAC secret")
+        val forged = ws_bearer(WS_ORIGIN, "attacker-secret")
+        val headers = ws_upgrade_headers("Origin: {WS_ORIGIN}", "Authorization: Bearer {forged}", "/ui/ws")
+        val got = ws_loopback("upgrade", "/ui/ws", headers, "", 0)
+        expect(got).to_equal(text_to_bytes(FORBIDDEN_RESPONSE))
+
+    it "refuses a bearer bound to a different origin":
+        # @req REQ-SSPEC-INTEGRATION
+        step("upgrade from localhost with a token minted for another origin")
+        val other = ws_bearer("http://127.0.0.1:9", WS_SECRET)
+        val headers = ws_upgrade_headers("Origin: {WS_ORIGIN}", "Authorization: Bearer {other}", "/ui/ws")
+        val got = ws_loopback("upgrade", "/ui/ws", headers, "", 0)
+        expect(got).to_equal(text_to_bytes(FORBIDDEN_RESPONSE))
+
+    it "refuses a query-string bearer when query compatibility is off":
+        # @req REQ-SSPEC-INTEGRATION
+        step("upgrade carrying the valid token only as ?token=")
+        val bearer = ws_bearer(WS_ORIGIN, WS_SECRET)
+        val path = "/ui/ws?token={bearer}"
+        val headers = ws_upgrade_headers("Origin: {WS_ORIGIN}", "", path)
+        val got = ws_loopback("upgrade", path, headers, "", 0)
+        expect(got).to_equal(text_to_bytes(FORBIDDEN_RESPONSE))
+
+    it "echoes Sec-WebSocket-Protocol simple-ui for subprotocol-bearer upgrades without leaking the token":
+        # @req REQ-SSPEC-INTEGRATION
+        step("upgrade carrying simple-ui and bearer.<token> in Sec-WebSocket-Protocol only")
+        val bearer = ws_bearer(WS_ORIGIN, WS_SECRET)
+        val headers = ws_upgrade_headers("Origin: {WS_ORIGIN}", "Sec-WebSocket-Protocol: simple-ui, bearer.{bearer}", "/ui/ws")
+        val got = ws_loopback("upgrade", "/ui/ws", headers, "", 0)
+        step("judge exact 101 lines and verify the bearer subprotocol is not echoed back")
+        val expected = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {RFC_ACCEPT}\r\nSec-WebSocket-Protocol: simple-ui\r\n\r\n"
+        expect(got).to_equal(text_to_bytes(expected))
+
+# ============================================================================
+# 3. Server frame emission over loopback, judged by the std parser
+# ============================================================================
+
+describe "WebSocket server frames over loopback":
+    # @manual scenario evidence
+    it "sends a short text frame as FIN|TEXT with a 7-bit length":
+        # @req REQ-SSPEC-INTEGRATION
+        step("server send_ws_text(\"hello\"); client reads the raw frame")
+        val got = ws_loopback("text", "", "", "hello", 0)
+        val expected: [u8] = [0x81, 0x05, 0x68, 0x65, 0x6c, 0x6c, 0x6f]
+        expect(got).to_equal(expected)
+        step("the independent std parser decodes it as Text(\"hello\")")
+        match ws_parse_frame(got, 0):
+            case Some(frame):
+                match frame:
+                    case Text(t):
+                        expect(t.fin).to_equal(true)
+                        expect(t.payload).to_equal(text_to_bytes("hello"))
+                    case _:
+                        expect("wrong-variant").to_equal("Text")
+            case _:
+                expect("no-parse").to_equal("Some(Text)")
+
+    it "sends a 200-byte text frame with a 16-bit extended length":
+        # @req REQ-SSPEC-INTEGRATION
+        step("server sends 200 ASCII bytes")
+        val message = repeat_char("a", 200)
+        val got = ws_loopback("text", "", "", message, 0)
+        expect(got.len()).to_equal(4 + 200)
+        expect(got[0]).to_equal(0x81)
+        expect(got[1]).to_equal(126)
+        expect(got[2]).to_equal(0x00)
+        expect(got[3]).to_equal(0xc8)
+        match ws_parse_frame(got, 0):
+            case Some(frame):
+                match frame:
+                    case Text(t):
+                        expect(t.payload).to_equal(text_to_bytes(message))
+                    case _:
+                        expect("wrong-variant").to_equal("Text")
+            case _:
+                expect("no-parse").to_equal("Some(Text)")
+
+    it "sends a 65536-byte text frame with a 64-bit extended length":
+        # @req REQ-SSPEC-INTEGRATION
+        step("server sends 65536 ASCII bytes")
+        val message = repeat_char("x", 65536)
+        val got = ws_loopback("text", "", "", message, 0)
+        expect(got.len()).to_equal(10 + 65536)
+        expect(got[0]).to_equal(0x81)
+        expect(got[1]).to_equal(127)
+        expect(got[2]).to_equal(0)
+        expect(got[3]).to_equal(0)
+        expect(got[4]).to_equal(0)
+        expect(got[5]).to_equal(0)
+        expect(got[6]).to_equal(0)
+        expect(got[7]).to_equal(1)
+        expect(got[8]).to_equal(0)
+        expect(got[9]).to_equal(0)
+        match ws_parse_frame(got, 0):
+            case Some(frame):
+                match frame:
+                    case Text(t):
+                        expect(t.payload).to_equal(text_to_bytes(message))
+                    case _:
+                        expect("wrong-variant").to_equal("Text")
+            case _:
+                expect("no-parse").to_equal("Some(Text)")
+
+    it "sends a close frame with a big-endian status code and reason":
+        # @req REQ-SSPEC-INTEGRATION
+        step("server send_ws_close(1001, \"bye\")")
+        val got = ws_loopback("close", "", "", "bye", 1001)
+        val expected: [u8] = [0x88, 0x05, 0x03, 0xe9, 0x62, 0x79, 0x65]
+        expect(got).to_equal(expected)
+        match ws_parse_frame(got, 0):
+            case Some(frame):
+                match frame:
+                    case Close(c):
+                        expect(c.has_status).to_equal(true)
+                        expect(c.code).to_equal(1001)
+                        expect(c.reason).to_equal(text_to_bytes("bye"))
+                    case _:
+                        expect("wrong-variant").to_equal("Close")
+            case _:
+                expect("no-parse").to_equal("Some(Close)")
+
+    it "caps a close frame reason at 123 bytes per RFC 6455 section 5.5 instead of emitting 126+":
+        # @req REQ-SSPEC-INTEGRATION
+        step("server send_ws_close(1001, 130-byte reason)")
+        val long_reason = repeat_char("r", 130)
+        val got = ws_loopback("close", "", "", long_reason, 1001)
+        expect(got.len()).to_equal(2 + 125)
+        expect(got[0]).to_equal(0x88)
+        expect(got[1]).to_equal(125)
+        expect(got[2]).to_equal(0x03)
+        expect(got[3]).to_equal(0xe9)
+        match ws_parse_frame(got, 0):
+            case Some(frame):
+                match frame:
+                    case Close(c):
+                        expect(c.has_status).to_equal(true)
+                        expect(c.code).to_equal(1001)
+                        expect(c.reason).to_equal(text_to_bytes(repeat_char("r", 123)))
+                    case _:
+                        expect("wrong-variant").to_equal("Close")
+            case _:
+                expect("no-parse").to_equal("Some(Close)")

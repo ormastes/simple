@@ -1,0 +1,95 @@
+#!/bin/sh
+# Registration parity for the raw rt_* provider externs used by the dynamic-Torch facade
+# (src/lib/*/torch/dyn_sffi*.spl, dyn_ffi.spl, common/torch/*.spl). Todo 911 part (2); sibling of
+# check-torch-dyn-facade-lexical-owner.shs. Bug: doc/08_tracking/bug/sffi_torch_dynamic_facade_lexical_owner_gap_2026-08-27.md
+# Each facade symbol must be registered in all three lanes:
+#   interp : src/compiler_rust/compiler/src/interpreter_extern/** + interpreter_sffi.rs
+#   jit    : src/compiler_rust/common/src/runtime_symbols.rs + compiler/src/codegen/runtime_sffi.rs
+#   native : src/runtime/*.c|*.cpp|platform/** + src/compiler_rust/runtime/src/**
+# Identity = lane:symbol. A gap not in scripts/check/torch_dyn_facade_registration_baseline.txt FAILs;
+# a baseline entry that is now registered (or no longer used) is STALE and FAILs. Baseline may only shrink.
+# Verdict is the last stdout line: PASS (0) / FAIL (1) / ERROR - nothing was checked (2).
+set -u
+repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+ROOT=$repo_root
+BASELINE="$repo_root/scripts/check/torch_dyn_facade_registration_baseline.txt"
+MODE=scan
+SKIP_SELFTEST=0
+W=$(mktemp -d)
+trap 'rm -rf "$W"' EXIT INT TERM
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --root) shift; ROOT=${1:-} ;;
+        --baseline) shift; BASELINE=${1:-} ;;
+        --selftest) MODE=selftest ;;
+        --no-selftest) SKIP_SELFTEST=1 ;;
+        *) echo "ERROR - nothing was checked (unknown argument: $1)"; exit 2 ;;
+    esac
+    shift
+done
+
+syms() { grep -hoE '\brt_[a-z0-9_]+' "$@" 2>/dev/null | sort -u; }
+
+# gaps_for_root ROOT OUT -> writes "lane:symbol" lines to OUT; echoes facade symbol count
+gaps_for_root() {
+    r=$1; out=$2; : > "$W/facade"
+    ( cd "$r" || exit 0
+      fl=""; for p in src/lib/*/torch/dyn_sffi*.spl src/lib/*/torch/dyn_ffi.spl src/lib/common/torch/*.spl; do [ -f "$p" ] && fl="$fl $p"; done
+      [ -n "$fl" ] || exit 0
+      # comment lines carry prose names, not uses
+      for f in $fl; do grep -vE '^[[:space:]]*#' "$f"; done | grep -oE '\brt_[a-z0-9_]+' | sort -u > "$W/facade"
+      syms $(find src/compiler_rust/compiler/src/interpreter_extern -name '*.rs' 2>/dev/null) src/compiler_rust/compiler/src/interpreter_sffi.rs > "$W/interp"
+      syms src/compiler_rust/common/src/runtime_symbols.rs src/compiler_rust/compiler/src/codegen/runtime_sffi.rs > "$W/jit"
+      syms $(find src/runtime -maxdepth 2 \( -name '*.c' -o -name '*.cpp' \) 2>/dev/null) $(find src/compiler_rust/runtime/src -name '*.rs' 2>/dev/null) > "$W/native"
+      : > "$out"
+      for lane in interp jit native; do comm -23 "$W/facade" "$W/$lane" | sed "s/^/$lane:/" >> "$out"; done
+      sort -o "$out" "$out" )
+    wc -l < "$W/facade" 2>/dev/null | tr -d ' '
+}
+
+run_scan() {
+    nsyms=$(gaps_for_root "$ROOT" "$W/found")
+    if [ -z "$nsyms" ] || [ "$nsyms" -eq 0 ]; then echo "ERROR - nothing was checked (no facade rt_* symbols under $ROOT)"; return 2; fi
+    grep -v '^#' "$BASELINE" 2>/dev/null | grep -v '^$' | sort > "$W/base" || true
+    new=$(comm -23 "$W/found" "$W/base")
+    stale=$(comm -13 "$W/found" "$W/base")
+    if [ -n "$new" ] || [ -n "$stale" ]; then
+        [ -z "$new" ] || { echo "unregistered facade extern(s):"; echo "$new" | sed 's/^/  /'; }
+        [ -z "$stale" ] || { echo "stale baseline entries (now registered or unused):"; echo "$stale" | sed 's/^/  /'; }
+        echo "FAIL - $nsyms facade symbol(s) x 3 lanes checked, $(printf '%s\n' "$new" | grep -c . || true) new gap(s), $(printf '%s\n' "$stale" | grep -c . || true) stale"
+        return 1
+    fi
+    echo "PASS - $nsyms facade symbol(s) x 3 lanes checked, $(wc -l < "$W/found" | tr -d ' ') baselined gap(s), 0 new, 0 stale"
+}
+
+mkfx() { # dir, interp-symbols, jit-symbols, native-symbols  (space separated)
+    d=$1; mkdir -p "$d/src/lib/nogc_sync_mut/torch" "$d/src/compiler_rust/compiler/src/interpreter_extern" "$d/src/compiler_rust/common/src" "$d/src/compiler_rust/compiler/src/codegen" "$d/src/compiler_rust/runtime/src" "$d/src/runtime"
+    printf 'extern fn rt_fx_one(a: i64) -> i64\nextern fn rt_fx_two(a: i64) -> i64\n# rt_fx_comment_only is prose\nfn f(h: i64) -> i64:\n    rt_fx_one(h)\n' > "$d/src/lib/nogc_sync_mut/torch/dyn_sffi.spl"
+    : > "$d/src/compiler_rust/compiler/src/interpreter_extern/mod.rs"; : > "$d/src/compiler_rust/common/src/runtime_symbols.rs"; : > "$d/src/compiler_rust/compiler/src/codegen/runtime_sffi.rs"; : > "$d/src/compiler_rust/compiler/src/interpreter_sffi.rs"; : > "$d/src/runtime/fx.c"
+    for s in $2; do echo "\"$s\"" >> "$d/src/compiler_rust/compiler/src/interpreter_extern/mod.rs"; done
+    for s in $3; do echo "\"$s\"" >> "$d/src/compiler_rust/common/src/runtime_symbols.rs"; done
+    for s in $4; do echo "int64_t $s(int64_t a) { return a; }" >> "$d/src/runtime/fx.c"; done
+}
+
+if [ "$MODE" = selftest ]; then
+    both="rt_fx_one rt_fx_two"; fail=""
+    t() { # name expected-substring-of-verdict dir baseline-content
+        printf '%s' "$4" > "$W/bl"
+        got=$(sh "$0" --no-selftest --root "$3" --baseline "$W/bl" | tail -1)
+        case "$got" in "$2"*) ;; *) fail="$fail [$1: want $2, got $got]" ;; esac
+    }
+    mkfx "$W/ok" "$both" "$both" "$both";            t all-registered PASS "$W/ok" ""
+    mkfx "$W/gi" "rt_fx_one" "$both" "$both";        t interp-gap-must-fail FAIL "$W/gi" ""
+    mkfx "$W/gj" "$both" "rt_fx_two" "$both";        t jit-gap-must-fail FAIL "$W/gj" ""
+    mkfx "$W/gn" "$both" "$both" "rt_fx_one";        t native-gap-must-fail FAIL "$W/gn" ""
+    t baselined-gap-passes PASS "$W/gi" "interp:rt_fx_two
+"
+    t stale-baseline-must-fail FAIL "$W/ok" "interp:rt_fx_two
+"
+    mkdir -p "$W/empty"; t empty-must-error ERROR "$W/empty" ""
+    [ -z "$fail" ] || { echo "ERROR - nothing was checked (selftest:$fail)"; exit 2; }
+    echo "selftest ok"; exit 0
+fi
+
+[ "$SKIP_SELFTEST" -eq 1 ] || sh "$0" --selftest > /dev/null || { echo "ERROR - nothing was checked (selftest failed)"; exit 2; }
+run_scan

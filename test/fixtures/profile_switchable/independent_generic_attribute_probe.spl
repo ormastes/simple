@@ -1,0 +1,77 @@
+# Item07 AC01: two independently attributed generic maps (typed local and field
+# factory) replay one operation list against a parallel-array reference model.
+# Prints observer lines; the spec asserts them. Meant to run compiled (JIT).
+use std.nogc_sync_mut.src.collections.adaptive_map.AdaptiveMap
+use std.nogc_sync_mut.src.collections.adaptive_text_set.{AdaptiveSetAlgorithm, AdaptiveSetAttribute}
+
+extern fn rt_is_interpreter_runtime() -> bool
+
+fn make_map() -> AdaptiveMap<i64, i64>:
+    AdaptiveMap.new()
+
+class Holder:
+    @collection_algorithm("ordered")
+    items: AdaptiveMap<i64, i64> = make_map()
+
+fn algorithm_name(algorithm: AdaptiveSetAlgorithm) -> text:
+    if algorithm == AdaptiveSetAlgorithm.Linear: return "linear"
+    if algorithm == AdaptiveSetAlgorithm.Hash: return "hash"
+    if algorithm == AdaptiveSetAlgorithm.Ordered: return "ordered"
+    "unknown"
+
+fn find(keys: [i64], key: i64) -> i64:
+    for i in 0..keys.len():
+        if keys[i] == key:
+            return i
+    -1
+
+# Lookup, miss, length, key order and iteration (values by key) against the model.
+fn agrees(map: AdaptiveMap<i64, i64>, keys: [i64], values: [i64]) -> bool:
+    var probe = map
+    var sorted: [i64] = []
+    for k in keys:
+        sorted.push(k)
+    sorted.sort()
+    if probe.len() != keys.len() or probe.keys() != sorted:
+        return false
+    for i in 0..keys.len():
+        if (probe.get(keys[i]) ?? -1) != values[i]:
+            return false
+    probe.get(-777) == nil
+
+fn main():
+    print "COMPILED:{not rt_is_interpreter_runtime()}"
+    @collection_algorithm("hash")
+    var chosen: AdaptiveMap<i64, i64> = make_map()
+    var holder = Holder()
+    print "CHOSEN_INITIAL:{algorithm_name(chosen.selected_algorithm())}"
+    print "FIELD_INITIAL:{algorithm_name(holder.items.selected_algorithm())}"
+    var ok = true
+    var keys: [i64] = []
+    var values: [i64] = []
+    # Insert (with one duplicate) into both instances in non-ascending order.
+    val inputs = [7, 3, 11, 1, 3]
+    for i in 0..inputs.len():
+        val at = find(keys, inputs[i])
+        ok = ok and chosen.put(inputs[i], i * 10) == (at < 0)
+        ok = ok and holder.items.put(inputs[i], i * 10) == (at < 0)
+        if at < 0:
+            keys.push(inputs[i])
+            values.push(i * 10)
+        else:
+            values[at] = i * 10
+    ok = ok and agrees(chosen, keys, values) and agrees(holder.items, keys, values)
+    # Missing-key removal is the error case; both report it as nil.
+    ok = ok and chosen.remove(999) == nil and holder.items.remove(999) == nil
+    chosen.set_attribute(AdaptiveSetAttribute.Linear)
+    print "CHOSEN_CHANGED:{algorithm_name(chosen.selected_algorithm())}"
+    print "FIELD_AFTER_CHANGE:{algorithm_name(holder.items.selected_algorithm())}"
+    ok = ok and agrees(chosen, keys, values) and agrees(holder.items, keys, values)
+    # Removing from the changed instance leaves the other one untouched.
+    val removed = chosen.remove(7) ?? -1
+    ok = ok and removed == values[find(keys, 7)]
+    ok = ok and agrees(holder.items, keys, values)
+    ok = ok and chosen.len() == keys.len() - 1 and not chosen.contains_key(7)
+    chosen.clear()
+    ok = ok and agrees(chosen, [], []) and agrees(holder.items, keys, values)
+    print "REFERENCE:{ok}"

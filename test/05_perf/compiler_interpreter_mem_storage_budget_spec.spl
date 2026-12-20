@@ -1,0 +1,82 @@
+# @req REQ-SSPEC-PERF SLP-A01 SLP-A04
+# @tag: perf, compiler, interpreter, memory, storage, startup
+# @manual_section: Compiler & Interpreter Memory/Storage Budget Contract
+"""
+# Compiler & Interpreter Memory, Storage & Startup Budget Specification
+
+Verifies that:
+1. `scripts/check/profile-cross-language-compile.shs` and
+   `scripts/check/profile-cross-language-full-matrix.shs` cover all 7 axes
+   (compile speed/RAM/storage, run speed/RAM/storage, interpreter perf/mem/storage,
+   and binary + interpreter startup/response time).
+2. `doc/06_spec` contains only Markdown manuals (zero executable `.spl` files).
+3. Compiler/interpreter/cache retention limits and `perf_joint_compare_v1` gate
+   logic behave deterministically.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_exists, file_read, dir_walk}
+use std.common.spec.evidence.format.simulation_profile.{
+    PerfJointCohortV1, perf_joint_compare_v1
+}
+use std.common.perf.crosslang_result_shape.{crosslang_canonical_keys}
+
+describe "Compiler & Interpreter perf/memory/storage contracts":
+    it "verifies cross-language profile scripts cover all 7 axes and fail-closed semantics":
+        step("Inspect profile-cross-language-compile.shs and profile-cross-language-full-matrix.shs")
+        val compile_script = file_read("scripts/check/profile-cross-language-compile.shs")
+        val full_script = file_read("scripts/check/profile-cross-language-full-matrix.shs")
+        expect(compile_script.contains("bun java")).to_equal(true)
+        expect(compile_script.contains("artifact_bytes")).to_equal(true)
+        val simple_fixture = "test/03_system/app/compiler/feature/fixtures/minimal_native_compile_main.spl"
+        expect(compile_script.contains("SIMPLE_FIXTURE=" + simple_fixture)).to_equal(true)
+        expect(compile_script.contains("native-build '$SIMPLE_FIXTURE'")).to_equal(true)
+        expect(file_read(simple_fixture)).to_contain("fn main() -> i64:")
+        expect(full_script.contains("startup_noop")).to_equal(true)
+        expect(full_script.contains("compile_medium")).to_equal(true)
+        expect(full_script.contains("run_int_loop")).to_equal(true)
+        expect(full_script.contains("run_string_build")).to_equal(true)
+        expect(full_script.contains("simple_interp")).to_equal(true)
+        expect(full_script.contains("--opt-level=$_exec_opt")).to_equal(true)
+        expect(full_script.contains("--opt-level=$_compile_opt")).to_equal(true)
+        expect(full_script.contains("Throughput codegen: Simple --opt-level=2, C -O2, rustc -C opt-level=2.")).to_equal(true)
+
+    it "keeps doc/06_spec strictly free of executable _spec.spl files":
+        val files = dir_walk("doc/06_spec")
+        var spec_spl_count: i64 = 0
+        for f in files:
+            if f.ends_with("_spec.spl"):
+                spec_spl_count = spec_spl_count + 1
+        expect(spec_spl_count).to_equal(0)
+
+    it "exposes bounded default cache retention limits and canonical crosslang keys":
+        val cache_src = file_read("src/compiler/80.driver/cache/metadata/cache_limits.spl")
+        expect(cache_src.contains("CacheRetentionLimitsV1")).to_equal(true)
+        expect(cache_src.contains("per_source_max_disk_bytes")).to_equal(true)
+        val keys = crosslang_canonical_keys()
+        expect(keys.len()).to_equal(8)
+        expect(keys[0]).to_equal("fixture_id")
+        expect(keys[6]).to_equal("output_checksum")
+
+    it "computes joint time+memory improvement verdicts accurately via perf_joint_compare_v1":
+        val h = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        val b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        val c = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        val base = PerfJointCohortV1(
+            workload_id: "compile_tiny:simple_native", host_id: "win64",
+            cohort_kind: "compile", fixture_digest: h, binary_digest: b,
+            output_digest: h, warmup_count: 1,
+            elapsed_us: [100000, 110000, 120000],
+            peak_rss_kib: [400000, 410000, 420000],
+        )
+        val improved = PerfJointCohortV1(
+            workload_id: "compile_tiny:simple_native", host_id: "win64",
+            cohort_kind: "compile", fixture_digest: h, binary_digest: c,
+            output_digest: h, warmup_count: 1,
+            elapsed_us: [50000, 55000, 60000],
+            peak_rss_kib: [200000, 205000, 210000],
+        )
+        val verdict = perf_joint_compare_v1(base, improved, 500000, 1000000, 20)
+        expect(verdict.valid).to_equal(true)
+        expect(verdict.improved).to_equal(true)
+        expect(verdict.ratio_sum_permille).to_be_less_than(1500)

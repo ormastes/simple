@@ -1,0 +1,291 @@
+# @cover src/compiler/00.common/data/data_schema_resolver.spl 80%
+# @cover src/compiler/00.common/data/node_lifecycle_contracts.spl 80%
+# @cover src/compiler/00.common/data/stable_attr_store_v2.spl 80%
+# @cover src/compiler/00.common/data/representation_migration.spl 80%
+# @cover src/app/compiler_schema/node_view_gen.spl 75%
+# @cover src/compiler/20.hir/hir_lowering/attr_access_sites.spl 75%
+# @cover src/compiler/20.hir/hir_lowering/required_field_init_v1.spl 75%
+# @req REQ-001 REQ-002 REQ-003 REQ-004 REQ-006 REQ-007 REQ-008 REQ-009 REQ-010 REQ-011 REQ-012 REQ-014 REQ-015
+"""
+## Purpose and audience
+End-to-end system specification for node attributes covering the canonical
+scenario flows in `doc/03_plan/sys_test/node_attributes.md`: schema resolution
+from SPL and SDN, typed node build/finalize lifecycle, ordinary field reads and
+updates across placements, stale/unauthorized access refusal, bounded logical
+observation, Simple AST/HIR managed-node compilation, and disabled/enabled plus
+migration baseline comparison.
+Category: System / Compiler Node Attributes.
+## Operator workflow
+SIMPLE_LIB=src bin/simple test test/03_system/app/compiler/feature/node_attributes_spec.spl --mode=interpreter
+## Compatibility and limitations
+Exercises the pure-Simple schema resolver, view generator, lifecycle/storage
+contracts, XRay data observation aggregator, HIR frontend/lowering passes, and
+representation migration coordinator via the interpreter lane.
+## Verification guidance and troubleshooting
+A failure in schema resolution or view generation means SPL/SDN descriptors or
+physical plans diverged. A failure in HIR compilation or observation means
+access sites, required-init checks, or logical op counters misclassified reads,
+writes, or backing conversions.
+"""
+# Lifecycle: doc/01_research/local/node_attributes.md ;
+# doc/03_plan/sys_test/node_attributes.md ;
+# doc/04_architecture/compiler/node_attributes.md ;
+# doc/05_design/compiler/node_attributes.md
+# @manual_section: node-attributes-system-flows
+
+use std.spec.*
+use std.nogc_sync_mut.io.file.{file_read}
+use std.common.trace.observer_contract_v1.*
+use std.common.trace.data.data_observation_contracts.*
+use std.common.trace.data.data_observation_aggregator_v1.*
+use std.nogc_sync_mut.trace.xray_data_profiling_v1.{
+    XrayDataProfilingV1, xray_merge_worker_drains_v1, xray_export_sprof_data_lines_v1
+}
+use std.common.plugin.aspect_params.{AspectParamsV1}
+use compiler.common.config.{Logger}
+use compiler.common.data.data_schema_contracts.*
+use compiler.common.data.data_schema_resolver.*
+use compiler.common.data.attribute_schema_v1.*
+use compiler.common.data.node_lifecycle_contracts.*
+use compiler.common.data.async_init_registry_v1.*
+use compiler.common.data.representation_migration.*
+use compiler.common.data.collection_site_select_v1.{
+    collection_site_select_clear_v1, collection_site_selected_count_v1, collection_site_token_v1
+}
+use compiler.common.data.stable_attr_store_v2.{
+    HandleAccessErrorV2, handle_access_error_token_v2,
+    stable_attr_i64_store_with_owner_v2
+}
+use compiler.core.ast.{expr_attr_op_placement, expr_attr_op_present}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.generated.binary_expr_view.{
+    BinaryExprView, BinaryExprViewBuilder, BinaryExprOpColumn,
+    BinaryExprLeftStore, BinaryExprInferredTypeStore
+}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.attr_access_sites.{HirAttrAccessKindV1}
+use compiler.hir.hir_lowering.required_field_init_v1.{
+    hir_required_field_init_check_v1, hir_async_immutable_attr_v1, required_init_effective_mode_v1
+}
+use app.compiler_schema.node_view_gen.{
+    NODE_VIEW_SCHEMA_PATH, node_view_generate_with_source_text
+}
+
+fn node_attribute_fixture_sdn() -> text:
+    file_read(NODE_VIEW_SCHEMA_PATH)
+
+fn node_attribute_fixture_spl() -> text:
+    "@node_tree(\"compiler.ast\")\n" +
+    "@attr_storage(\"direct\")\n" +
+    "class BinaryExprView:\n" +
+    "    source_span: i64\n" +
+    "    left: i64\n" +
+    "    op: i64\n" +
+    "    inferred_type: text?\n"
+
+fn node_attribute_compile_source() -> text:
+    "@node_tree(\"compiler.ast\")\n" +
+    "@support_async_immutable(\"inferred_type\")\n" +
+    "class ManagedExprNode:\n" +
+    "    op: i64\n" +
+    "    inferred_type: text\n" +
+    "\n" +
+    "fn build_and_touch(n: ManagedExprNode) -> i64:\n" +
+    "    n.op = 2\n" +
+    "    n.op += 3\n" +
+    "    n.op\n"
+
+describe "Node attributes end-to-end system scenarios":
+    it "resolves SPL and SDN schemas, builds and finalizes a typed node, and reads/updates fields":
+        # @req REQ-001 REQ-003 REQ-006 REQ-014
+        step("Resolve one schema from source and configuration")
+        val sdn_text = node_attribute_fixture_sdn()
+        val spl_text = node_attribute_fixture_spl()
+        val generated = node_view_generate_with_source_text(sdn_text, NODE_VIEW_SCHEMA_PATH, spl_text, "src/compiler/10.frontend/ast_views.spl").unwrap()
+        expect(generated).to_contain("@semantic_artifact node_tree compiler.ast view BinaryExprView")
+        expect(generated).to_contain("schema_digest")
+        expect(generated).to_contain("physical_plan_digest")
+        expect(generated).to_contain("op: i64 required -> column BinaryExprOpColumn")
+        expect(generated).to_contain("left: i64 required -> sparse_hash BinaryExprLeftStore")
+
+        val sdn_decls = data_schema_decls_from_sdn_v1(sdn_text, NODE_VIEW_SCHEMA_PATH, "compiler.ast").unwrap()
+        val surface = data_schema_resolve_v1(data_schema_authority_v1("compiler.ast", ["compiler.ast"]), sdn_decls, []).unwrap()
+        expect(surface.attrs.len()).to_equal(4)
+        expect(generated).to_contain(surface.schema_digest)
+
+        step("Build and finalize a typed node")
+        var builder = BinaryExprViewBuilder.begin()
+        expect(builder.missing_attrs()).to_equal(["left", "op", "source_span"])
+        expect(builder.try_finish(10).is_err()).to_equal(true)
+        expect(builder.set_attr("left").unwrap()).to_equal(true)
+        expect(builder.set_attr("op").unwrap()).to_equal(true)
+        expect(builder.try_finish(10).is_err()).to_equal(true)
+        expect(builder.set_attr("source_span").unwrap()).to_equal(true)
+        val view = builder.try_finish(10).unwrap()
+        expect(view.node).to_equal(10)
+        expect(builder.check_scope_exit().unwrap()).to_equal(true)
+
+        step("Read and update ordinary fields")
+        var op_col = BinaryExprOpColumn.create()
+        var left_store = BinaryExprLeftStore.create()
+        var inferred_store = BinaryExprInferredTypeStore.create()
+        expect(op_col.get(view.node).is_err()).to_equal(true)
+        expect(inferred_store.get(view.node).is_err()).to_equal(true)
+
+        expect(op_col.set(view.node, 0).unwrap()).to_equal(true)
+        left_store.set(view.node, 7)
+        inferred_store.set(view.node, None)
+        expect(op_col.get(view.node).unwrap()).to_equal(0)
+        expect(left_store.get(view.node).unwrap()).to_equal(7)
+        expect(inferred_store.get(view.node).unwrap()).to_equal(None)
+        inferred_store.set(view.node, Some("i64"))
+        expect(inferred_store.get(view.node).unwrap()).to_equal(Some("i64"))
+
+        var grp_aos = attr_group_store_v1<i64>("coords", AttrPlacementV1.Column, 2, AttrLayoutV1.Aos).unwrap()
+        var grp_soa = attr_group_store_v1<i64>("coords", AttrPlacementV1.ArrayIndex, 2, AttrLayoutV1.Soa).unwrap()
+        expect(grp_aos.set(view.node, 0, 11).is_ok()).to_equal(true)
+        expect(grp_soa.set(view.node, 0, 11).is_ok()).to_equal(true)
+        expect(grp_aos.get(view.node, 0).unwrap()).to_equal(grp_soa.get(view.node, 0).unwrap())
+
+    it "rejects stale and unauthorized access across schema, region handles, async cells, and snapshots":
+        # @req REQ-001 REQ-004 REQ-015
+        step("Reject stale and unauthorized access")
+        val rogue_decl = data_attr_decl_v1("compiler.ast", "compiler.ast.BinaryExprView", "rogue",
+            data_type_ref_v1("i64", []), DataRequirednessV1.Required, "",
+            data_decl_provenance_v1(DataDeclOriginV1.Sdn, "plugin/override.sdn", 3, "rogue.plugin"))
+        val unauth = data_schema_resolve_v1(data_schema_authority_v1("compiler.ast", ["compiler.ast"]), [rogue_decl], [])
+        expect(unauth.is_err()).to_equal(true)
+        expect(unauth.unwrap_err()[0].kind == DataSchemaErrorKindV1.UnauthorizedInjection).to_equal(true)
+
+        var region_table = NodeRegionTableV1.create(1)
+        val reg_id = region_table.alloc_region()
+        val node_handle = region_table.alloc_node(reg_id, 100).unwrap()
+        val async0 = async_init_registry_new_v1(1)
+        val claimed = async_init_claim_v1(async0, region_table, node_handle, "inferred_type", "text", "text", 1).unwrap()
+        val retired_async = async_init_retire_node_v1(claimed.0, region_table, node_handle).unwrap()
+        expect(retired_async.owner.validate_handle(node_handle).is_err()).to_equal(true)
+        expect(async_init_publish_claimed_v1(retired_async.registry, retired_async.owner, claimed.1, "i64").unwrap_err()).to_start_with("E_ASYNC_INIT_STALE")
+
+        var store = stable_attr_i64_store_with_owner_v2("op", 1, AttrPlacementV1.ArrayPointer, 2)
+        val h1 = store.set(1, 55).unwrap()
+        val snap = store.acquire_snapshot_lease()
+        expect(store.switch_backing_v2(AttrPlacementV1.HashPointer, false, false, false).is_ok()).to_equal(true)
+        expect(store.set_handle(h1, 88).unwrap()).to_equal(true)
+        expect(store.read_snapshot_v2(snap, 1).unwrap()).to_equal(55)
+        expect(store.release_snapshot_lease(snap.lease_id)).to_equal(true)
+        match store.read_snapshot_v2(snap, 1):
+            case Ok(_): fail("expired snapshot lease unexpectedly read value")
+            case Err(err): expect(handle_access_error_token_v2(err)).to_equal("snapshot_expired")
+
+        expect(store.retire(1).unwrap()).to_equal(true)
+        match store.get_handle(h1):
+            case Ok(_): fail("retired handle unexpectedly succeeded")
+            case Err(err): expect(handle_access_error_token_v2(err)).to_equal("stale")
+
+    it "observes one logical operation without backing double-counting and compiles managed Simple nodes":
+        # @req REQ-002 REQ-008 REQ-009 REQ-010 REQ-011
+        step("Observe one logical operation")
+        val manifest = DataSiteManifestV1(module_instance: 1, manifest_incarnation: 1, sites: [
+            DataSiteV1(site_id: 101, kind: DataObservationKindV1.FieldRead, schema_index: 1, attr_ordinal: 1, op: DataCollectionOpV1.None)
+        ])
+        val cfg = TraceConfigV1(instrumentation: TraceInstrumentationV1.Dynamic, backend: TraceBackendV1.Simple,
+            consistency: TraceConsistencyV1.RawEdges, patch_mode: TracePatchModeV1.Quiescent,
+            abi_profile: "", event_mask: 7, buffer_bytes: 1024, max_contexts: 2, max_depth: 4,
+            max_resident_generations: 2)
+        val sel = TraceSelectionV1(manifest_incarnation: 1, sites: [TraceSiteV1(module_instance: 1, site_id: 101)])
+        var agg = DataObservationAggregatorV1.create(manifest).unwrap()
+        agg.prepare(cfg, sel).unwrap()
+        agg.start(1).unwrap()
+        agg.record(101, 1u64)
+        val policy = XrayDataProfilingV1.from_aspect(AspectParamsV1.defaults())
+        val merged = xray_merge_worker_drains_v1(policy, [agg.drain().unwrap()]).unwrap()
+        val sprof = xray_export_sprof_data_lines_v1("compiler_ast", "node_attr_sys", merged.records).unwrap()
+        expect(sprof).to_contain("node_attr_sys")
+
+        var v2 = stable_attr_i64_store_with_owner_v2("op", 2, AttrPlacementV1.Column, 10)
+        val _h = v2.set(3, 12).unwrap()
+        expect(v2.user_setter_calls).to_equal(1)
+        expect(v2.semantic_revision).to_equal(1)
+        expect(v2.switch_backing_v2(AttrPlacementV1.SparseHash, false, false, false).is_ok()).to_equal(true)
+        expect(v2.user_setter_calls).to_equal(1)
+        expect(v2.semantic_revision).to_equal(1)
+        expect(v2.representation_epoch).to_equal(2)
+
+        step("Compile Simple with managed nodes")
+        val src = node_attribute_compile_source()
+        val filename = "testdata/node_attr_sys_compile.spl"
+        val parsed = parse_full_frontend(src, filename, "node_attr_sys_compile", Logger(level: 0))
+        var lowering = HirLowering.with_filename(filename)
+        val hir = lowering.lower_module(parsed)
+
+        var kinds: [text] = []
+        for site in hir.attr_sites:
+            val kind_label = match site.kind:
+                case HirAttrAccessKindV1.Init: "Init"
+                case HirAttrAccessKindV1.Read: "Read"
+                case HirAttrAccessKindV1.Write: "Write"
+                case HirAttrAccessKindV1.ReadModifyWrite: "RMW"
+            kinds.push(kind_label + ":" + site.attr)
+        expect(kinds.contains("Write:op")).to_equal(true)
+        expect(kinds.contains("RMW:op")).to_equal(true)
+        expect(kinds.contains("Read:op")).to_equal(true)
+
+        val managed_async = hir_async_immutable_attr_v1(parsed.classes["ManagedExprNode"].attributes)
+        expect(managed_async.0).to_equal(true)
+        expect(managed_async.1).to_equal(["inferred_type"])
+
+        val tree_conflict_src =
+            "@node_tree(\"compiler.ast\")\n" +
+            "class ManagedExprA:\n" +
+            "    op: i64\n" +
+            "\n" +
+            "@node_tree(\"compiler.ast\")\n" +
+            "class ManagedExprB:\n" +
+            "    op: text\n"
+        val tc_file = "testdata/node_attr_sys_conflict.spl"
+        val tc_parsed = parse_full_frontend(tree_conflict_src, tc_file, "node_attr_sys_conflict", Logger(level: 0))
+        var tc_lowering = HirLowering.with_filename(tc_file)
+        val tc_hir = tc_lowering.lower_module(tc_parsed)
+        val init_report = hir_required_field_init_check_v1(tc_hir.name, tc_hir.path, tc_hir.symbols,
+            tc_parsed.classes, tc_hir.classes, tc_hir.structs, tc_hir.functions)
+        expect(init_report.rows.len() > 0).to_equal(true)
+        expect(init_report.rows[0].code).to_equal("E_ATTR_TYPE_CONFLICT")
+
+    it "compares disabled baseline and enabled managed builds plus lease-safe migration":
+        # @req REQ-012 REQ-015
+        step("Compare disabled and enabled builds")
+        collection_site_select_clear_v1()
+        expect(collection_site_selected_count_v1()).to_equal(0)
+        expect(collection_site_token_v1("ast://compiler/50.mir/mir_lowering_types.spl/label/extern_fn_symbols")).to_equal("")
+        expect(required_init_effective_mode_v1("")).to_equal("off")
+        expect(required_init_effective_mode_v1("error")).to_equal("error")
+        expect(expr_attr_op_placement()).to_equal("direct")
+        expect(expr_attr_op_present()).to_equal(-1)
+
+        val plain_src =
+            "class PlainNode:\n" +
+            "    value: i64\n" +
+            "\n" +
+            "fn use_plain(p: PlainNode) -> i64:\n" +
+            "    p.value\n"
+        val plain_file = "testdata/node_attr_plain_baseline.spl"
+        val plain_parsed = parse_full_frontend(plain_src, plain_file, "node_attr_plain_baseline", Logger(level: 0))
+        var plain_lowering = HirLowering.with_filename(plain_file)
+        val plain_hir = plain_lowering.lower_module(plain_parsed)
+        expect(plain_hir.attr_sites.len()).to_equal(0)
+        val plain_decl_parsed = parse_full_frontend("class PlainDecl:\n    value: i64\n", "testdata/node_attr_plain_decl.spl", "node_attr_plain_decl", Logger(level: 0))
+        var plain_decl_lowering = HirLowering.with_filename("testdata/node_attr_plain_decl.spl")
+        val plain_decl_hir = plain_decl_lowering.lower_module(plain_decl_parsed)
+        val plain_report = hir_required_field_init_check_v1(plain_decl_hir.name, plain_decl_hir.path, plain_decl_hir.symbols,
+            plain_decl_parsed.classes, plain_decl_hir.classes, plain_decl_hir.structs, plain_decl_hir.functions)
+        expect(plain_report.rows.len()).to_equal(0)
+
+        val coord = migration_coordinator_new_v1("column", 4, 8080)
+        val reader = migration_acquire_lease_v1(coord, false)
+        expect(migration_stage_v1(coord, 1, "sparse_hash", 4, 8080, false, false).is_ok()).to_equal(true)
+        expect(migration_validate_v1(coord).is_ok()).to_equal(true)
+        val next_root = migration_commit_v1(coord).unwrap()
+        expect(next_root.epoch).to_equal(2)
+        expect(next_root.representation).to_equal("sparse_hash")
+        expect(migration_release_lease_v1(coord, reader.lease_id)).to_equal(true)
+        expect(coord.retired_epochs).to_equal([1])

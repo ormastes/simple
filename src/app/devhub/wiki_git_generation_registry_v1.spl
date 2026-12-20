@@ -1,0 +1,143 @@
+# Operator-installed local Git binding for a SPipe project mount. The only
+# request operation observes a commit. No checkout path or ref comes from it.
+use app.devhub.project_binding_registry_v1.{DevHubProjectBindingResolverV1, DevHubResolvedProjectV1}
+use app.devhub.project_authority_v1.DevHubProjectScopeV1
+use app.devhub.wiki_scope_authority_v1.devhub_wiki_project_scope_lookup_v1
+use app.spipe.knowledge_scope_resolver_v1.{KnowledgeScopeKeyV1, KnowledgeScopeKindV1, KnowledgeScopePolicyRevisionV1, KnowledgeScopeMountV1, KnowledgeScopeMountErrorV1}
+use std.common.contracts.security.authority_v1.{AuthenticatedSessionV1, ExecutionPermitV1}
+use std.nogc_sync_mut.security.ssod.authority_store_v1.AuthorityStoreV1
+use std.nogc_sync_mut.io.dir_ops.dir_is_real_no_follow
+use std.nogc_sync_mut.io.path_identity.path_final_existing
+use app.build.trusted_git_process.run_isolated_build_git_v1
+
+pub struct DevHubWikiGitRegistrationV1:
+    realm: text
+    project_id: text
+    repository_id: text
+    wiki_owner_id: text
+    wiki_root: text
+    bare_repository: text
+    target_ref: text
+
+pub struct DevHubWikiGitGenerationV1:
+    scope: DevHubProjectScopeV1
+    repository_id: text
+    wiki_owner_id: text
+    target_ref: text
+    object_format: text
+    commit_oid: text
+
+pub struct DevHubWikiGitRegistryV1:
+    _projects: DevHubProjectBindingResolverV1
+    _mount: fn(DevHubProjectScopeV1, KnowledgeScopeKeyV1) -> Result<KnowledgeScopeMountV1, KnowledgeScopeMountErrorV1>
+    _observe: fn(DevHubResolvedProjectV1, KnowledgeScopeMountV1) -> Result<DevHubWikiGitGenerationV1, text>
+
+    @allow(primitive_api)  # The current authority owner supplies its millisecond clock.
+    pub fn observe(self, store: AuthorityStoreV1, caller: AuthenticatedSessionV1, selector: text,
+            permit: ExecutionPermitV1, now_ms: i64) -> Result<DevHubWikiGitGenerationV1, text>:
+        val resolved = self._projects.resolve(store, selector)
+        if resolved.is_err(): return Err("wiki_generation_unavailable")
+        val project = resolved.unwrap()
+        val key = KnowledgeScopeKeyV1(kind: KnowledgeScopeKindV1.Project, id: project.scope.project_id)
+        val policy = KnowledgeScopePolicyRevisionV1(value: project.scope.policy_revision)
+        val lookup = self._mount
+        val mount = devhub_wiki_project_scope_lookup_v1(store, caller, project.scope, key, policy, permit, now_ms, lookup)
+        if mount.is_err(): return Err("wiki_generation_unavailable")
+        val observe_bound = self._observe
+        observe_bound(project, mount.unwrap())
+
+fn _wiki_registration_key(realm: text, project: text) -> text:
+    "{realm.byte_len()}:{realm}{project.byte_len()}:{project}"
+
+fn _wiki_binding_text(value: text, limit: i64) -> bool:
+    if value.byte_len() < 1 or value.byte_len() > limit or value.trim() != value: return false
+    for b in value.bytes():
+        if b < 32 or b == 127: return false
+    true
+
+fn _wiki_canonical_dir(path: text) -> bool:
+    if not _wiki_binding_text(path, 4096) or not path.starts_with("/") or not dir_is_real_no_follow(path): return false
+    val final_path = path_final_existing(path)
+    final_path.is_ok() and final_path.unwrap().path == path
+
+fn _wiki_git_oid(oid: text, format: text) -> bool:
+    val width = if format == "sha1": 40 else: if format == "sha256": 64 else: 0
+    if width == 0 or oid.byte_len() != width: return false
+    for b in oid.bytes():
+        if not ((b >= 48 and b <= 57) or (b >= 97 and b <= 102)): return false
+    true
+
+fn _wiki_git_read(repo: text, arguments: [text]) -> Result<text, text>:
+    val fixed = ["--no-pager", "--no-optional-locks", "--no-lazy-fetch", "--no-replace-objects",
+        "--git-dir=" + repo, "-c", "core.hooksPath=/dev/null", "-c", "protocol.allow=never"]
+    val (out, _, status) = run_isolated_build_git_v1(fixed + arguments, 5000, 8192)
+    if status != 0 or out.byte_len() >= 8192: return Err("wiki_generation_git_unavailable")
+    Ok(out.trim())
+
+fn _wiki_bare_format(repo: text) -> Result<text, text>:
+    # Git can keep refs and objects in another common directory, even with
+    # an explicit --git-dir. The configured canonical directory must own them.
+    val info = _wiki_git_read(repo, ["rev-parse", "--is-bare-repository", "--path-format=absolute",
+        "--git-common-dir", "--show-object-format=storage"])?
+    val parts = info.split("\n")
+    if parts.len() != 3:
+        return Err("wiki_generation_git_unavailable")
+    if not _wiki_binding_text(parts[1], 4096) or not parts[1].starts_with("/"):
+        return Err("wiki_generation_repository_redirected")
+    val common = path_final_existing(parts[1])
+    if common.is_err() or common.unwrap().path != repo: return Err("wiki_generation_repository_redirected")
+    if parts[0] != "true" or (parts[2] != "sha1" and parts[2] != "sha256"):
+        return Err("wiki_generation_git_unavailable")
+    Ok(parts[2])
+
+fn _wiki_observe_registered(index: Dict<text, DevHubWikiGitRegistrationV1>, project: DevHubResolvedProjectV1,
+        mount: KnowledgeScopeMountV1) -> Result<DevHubWikiGitGenerationV1, text>:
+    val key = _wiki_registration_key(project.scope.realm.value, project.scope.project_id)
+    if not index.contains_key(key): return Err("wiki_generation_unavailable")
+    val row = index[key]
+    if row.wiki_owner_id != project.wiki_owner_id or row.repository_id != project.repository_id or
+            mount.owner_id != row.wiki_owner_id or mount.wiki_root != row.wiki_root:
+        return Err("wiki_generation_unavailable")
+    if not _wiki_canonical_dir(row.bare_repository) or not _wiki_canonical_dir(row.wiki_root):
+        return Err("wiki_generation_unavailable")
+    val format = _wiki_bare_format(row.bare_repository)?
+    # The single ref enumeration yields its own name, type, OID and symbolic
+    # target together. Reject prefix matches, symbolic refs and non-commits.
+    val line = _wiki_git_read(row.bare_repository, ["for-each-ref", "--count=1",
+        "--format=%(refname)%09%(objecttype)%09%(objectname)%09direct:%(symref)", "--", row.target_ref])?
+    val fields = line.split("\t")
+    if fields.len() != 4 or fields[3] != "direct:" or fields[0] != row.target_ref or fields[1] != "commit" or not _wiki_git_oid(fields[2], format):
+        return Err("wiki_generation_git_unavailable")
+    if fields[2] != mount.revision: return Err("wiki_generation_revision_conflict")
+    Ok(DevHubWikiGitGenerationV1(scope: project.scope, repository_id: row.repository_id,
+        wiki_owner_id: row.wiki_owner_id, target_ref: row.target_ref, object_format: format, commit_oid: fields[2]))
+
+pub fn devhub_wiki_git_registry_v1(projects: DevHubProjectBindingResolverV1,
+        rows: [DevHubWikiGitRegistrationV1],
+        lookup: fn(DevHubProjectScopeV1, KnowledgeScopeKeyV1) -> Result<KnowledgeScopeMountV1, KnowledgeScopeMountErrorV1>) -> Result<DevHubWikiGitRegistryV1, text>:
+    if rows.len() > 256: return Err("wiki_generation_registry_bound")
+    var index: Dict<text, DevHubWikiGitRegistrationV1> = {}
+    var owners: Dict<text, bool> = {}
+    for row in rows:
+        if not _wiki_binding_text(row.realm, 128) or not _wiki_binding_text(row.project_id, 128) or
+                not _wiki_binding_text(row.repository_id, 128) or not _wiki_binding_text(row.wiki_owner_id, 128):
+            return Err("wiki_generation_registry_id")
+        if not _wiki_canonical_dir(row.bare_repository) or not _wiki_canonical_dir(row.wiki_root) or row.bare_repository == row.wiki_root:
+            return Err("wiki_generation_registry_directory")
+        if not _wiki_binding_text(row.target_ref, 256) or not row.target_ref.starts_with("refs/heads/"):
+            return Err("wiki_generation_registry_ref")
+        if _wiki_bare_format(row.bare_repository).is_err(): return Err("wiki_generation_registry_repository")
+        val validated = _wiki_git_read(row.bare_repository, ["check-ref-format", row.target_ref])
+        if validated.is_err(): return Err("wiki_generation_registry_ref")
+        val key = _wiki_registration_key(row.realm, row.project_id)
+        if index.contains_key(key): return Err("wiki_generation_registry_duplicate")
+        # A project registration cannot alias another project's physical ref,
+        # logical domain owner IDs or compatibility mount directory.
+        for owner in ["repo:" + row.repository_id, "wiki:" + row.wiki_owner_id, "root:" + row.wiki_root,
+                "ref:" + _wiki_registration_key(row.bare_repository, row.target_ref)]:
+            if owners.contains_key(owner): return Err("wiki_generation_registry_duplicate")
+            owners[owner] = true
+        index[key] = row
+    val observe = fn(project: DevHubResolvedProjectV1, mount: KnowledgeScopeMountV1) -> Result<DevHubWikiGitGenerationV1, text>:
+        _wiki_observe_registered(index, project, mount)
+    Ok(DevHubWikiGitRegistryV1(_projects: projects, _mount: lookup, _observe: observe))

@@ -1,0 +1,34 @@
+# @req REQ-01
+# Direct script argv matches the Rust seed
+# (stage2_interpreted_script_get_args_empty_2026-12-09). Seed rules:
+# driver/src/cli/commands/arg_parsing.rs filter_internal_flags, then
+# driver/src/main.rs parse_file_execution_options.
+use std.spec.{describe, it, expect}
+use app.cli._CliMain.script_argv.{cli_script_argv_v1}
+
+fn argv_of(args: [text], script: text) -> text:
+    val plan = cli_script_argv_v1(args, script)
+    if plan.error != "": return "error: " + plan.error
+    plan.program_args.join(" ")
+
+describe "direct script argv (seed parity)":
+    it "passes plain arguments through in order":
+        expect(argv_of(["f.spl", "one", "two"], "f.spl")).to_equal("one two")
+        expect(argv_of(["f.spl"], "f.spl")).to_equal("")
+
+    it "drops the first -- and keeps everything after it":
+        expect(argv_of(["f.spl", "--", "a", "b"], "f.spl")).to_equal("a b")
+        expect(argv_of(["f.spl", "a", "--", "--gc-log", "--", "b"], "f.spl")).to_equal("a -- b")
+
+    it "keeps flags the seed driver does not own and drops the ones it does":
+        expect(argv_of(["f.spl", "a", "--gc-log", "--timeout", "5", "b", "--foo"], "f.spl")).to_equal("a --timeout 5 b --foo")
+        expect(argv_of(["f.spl", "--debug", "--lang", "ko", "--fix", "x"], "f.spl")).to_equal("x")
+        expect(argv_of(["--gc-off", "f.spl", "--interpret", "y"], "f.spl")).to_equal("--interpret y")
+
+    it "consumes --link and --target before -- and reports the libraries":
+        val plan = cli_script_argv_v1(["f.spl", "--link", "libx.so", "--target=x86_64-unknown-linux-gnu", "z", "--", "--link", "w"], "f.spl")
+        expect(plan.program_args.join(" ")).to_equal("z --link w")
+        expect(plan.link_libs.join(" ")).to_equal("libx.so")
+        expect(plan.target).to_equal("x86_64-unknown-linux-gnu")
+        expect(argv_of(["f.spl", "--link"], "f.spl")).to_equal("error: --link requires a value")
+        expect(argv_of(["f.spl", "--link="], "f.spl")).to_equal("error: --link= requires a non-empty shared library path")

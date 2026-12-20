@@ -1,0 +1,178 @@
+# Mobile Security Lifecycle, App-Scoped Custody & Binder Caller Gate (Phase 3)
+#
+# Models iOS (`ASWebAuthenticationSession` + Keychain / Secure Enclave P-256)
+# and Android (Auth Tab + Keystore / TEE / StrongBox + Binder caller UID check)
+# without an unrestricted resident daemon.
+
+use std.common.contracts.security.provider_v1.{
+    AssuranceLevel,
+    CryptoAlgorithmId,
+    KeyPurpose,
+    ProviderCapabilitiesV1,
+    ProviderErrorCode,
+    ProviderErrorV1
+}
+
+pub enum MobileLifecycleStateV1:
+    Active
+    Suspended
+    Locked
+    UserInteractionRequired
+    ProviderUnavailable
+    Expired
+    Revoked
+
+pub enum MobileRecoveryActionV1:
+    Ready
+    RequireReauthentication(reason: text)
+    RequireDeviceReenrollment(reason: text)
+
+pub struct AndroidBinderTransactionV1:
+    calling_uid: i64
+    calling_pid: i64
+    expected_uid: i64
+    has_signature_permission: bool
+    claimed_package_name: text
+
+pub fn ios_secure_enclave_capabilities(enclave_available: bool) -> ProviderCapabilitiesV1:
+    ProviderCapabilitiesV1(
+        provider_id: "ios.secure_enclave_app_scoped",
+        platform: "ios",
+        supported_algorithms: [
+            CryptoAlgorithmId.EcdsaP256,
+            CryptoAlgorithmId.Sha256
+        ],
+        supported_purposes: [
+            KeyPurpose.DeviceEnrollment,
+            KeyPurpose.OidcSigning
+        ],
+        achieved_assurance: if enclave_available: AssuranceLevel.UserVerifiedHardware else: AssuranceLevel.SoftwareProtected,
+        hardware_nonexportable: enclave_available,
+        user_verification_supported: enclave_available,
+        app_isolated: true,
+        attestation_supported: enclave_available,
+        available_when_locked: false,
+        pq_hybrid_supported: false,
+        fips_validated_module: false,
+        max_concurrency: 4,
+        crash_consistent_durability: true
+    )
+
+pub fn android_keystore_capabilities(strongbox_available: bool) -> ProviderCapabilitiesV1:
+    ProviderCapabilitiesV1(
+        provider_id: if strongbox_available: "android.keystore_strongbox" else: "android.keystore_tee",
+        platform: "android",
+        supported_algorithms: [
+            CryptoAlgorithmId.EcdsaP256,
+            CryptoAlgorithmId.Aes256Gcm,
+            CryptoAlgorithmId.Sha256
+        ],
+        supported_purposes: [
+            KeyPurpose.DeviceEnrollment,
+            KeyPurpose.VaultMasterWrap
+        ],
+        achieved_assurance: if strongbox_available: AssuranceLevel.UserVerifiedHardware else: AssuranceLevel.HardwareKeyCustody,
+        hardware_nonexportable: true,
+        user_verification_supported: true,
+        app_isolated: true,
+        attestation_supported: true,
+        available_when_locked: false,
+        pq_hybrid_supported: false,
+        fips_validated_module: false,
+        max_concurrency: if strongbox_available: 2 else: 4,
+        crash_consistent_durability: true
+    )
+
+# Capture and verify Android Binder caller identity inside the active IPC transaction
+# before queueing work or clearing calling identity; never trust claimed package name.
+pub fn verify_android_binder_caller(tx: AndroidBinderTransactionV1) -> Result<i64, ProviderErrorV1>:
+    if tx.calling_uid <= 0 or tx.calling_pid <= 0:
+        return Err(ProviderErrorV1.new(
+            ProviderErrorCode.AccessDenied,
+            "android.binder",
+            "missing Binder calling UID/PID"
+        ))
+    if not tx.has_signature_permission:
+        return Err(ProviderErrorV1.new(
+            ProviderErrorCode.AccessDenied,
+            "android.binder",
+            "caller lacks required signature permission"
+        ))
+    if tx.calling_uid != tx.expected_uid:
+        return Err(ProviderErrorV1.new(
+            ProviderErrorCode.AccessDenied,
+            "android.binder",
+            "Binder calling UID {tx.calling_uid} != expected UID {tx.expected_uid}"
+        ))
+    Ok(tx.calling_uid)
+
+pub class MobileSessionControllerV1:
+    app_id: text
+    platform: text
+    state: MobileLifecycleStateV1
+    achieved_assurance: AssuranceLevel
+    hardware_key_valid: bool
+    device_binding_intact: bool
+    session_generation: i64
+    authority_session_generation: i64
+    expires_at_sec: i64
+
+    pub static fn new(
+        app_id: text,
+        platform: text,
+        achieved_assurance: AssuranceLevel,
+        session_generation: i64,
+        expires_at_sec: i64
+    ) -> MobileSessionControllerV1:
+        MobileSessionControllerV1(
+            app_id: app_id,
+            platform: platform,
+            state: MobileLifecycleStateV1.Active,
+            achieved_assurance: achieved_assurance,
+            hardware_key_valid: true,
+            device_binding_intact: true,
+            session_generation: session_generation,
+            authority_session_generation: session_generation,
+            expires_at_sec: expires_at_sec
+        )
+
+    pub me on_background():
+        self.state = MobileLifecycleStateV1.Suspended
+
+    pub me on_device_locked():
+        self.state = MobileLifecycleStateV1.Locked
+
+    pub me on_key_invalidated():
+        self.hardware_key_valid = false
+        self.state = MobileLifecycleStateV1.ProviderUnavailable
+
+    pub me on_backup_restored_on_new_device():
+        # Restored ciphertext cannot silently inherit old device hardware binding or assurance.
+        self.device_binding_intact = false
+        self.hardware_key_valid = false
+        self.achieved_assurance = AssuranceLevel.SoftwareProtected
+        self.state = MobileLifecycleStateV1.Revoked
+
+    pub me on_authority_revoked(new_authority_gen: i64):
+        self.authority_session_generation = new_authority_gen
+        self.state = MobileLifecycleStateV1.Revoked
+
+    pub me resume_and_revalidate(now_sec: i64, current_authority_gen: i64, device_unlocked: bool) -> MobileRecoveryActionV1:
+        self.authority_session_generation = current_authority_gen
+        if not self.device_binding_intact:
+            self.state = MobileLifecycleStateV1.Revoked
+            return MobileRecoveryActionV1.RequireDeviceReenrollment("device migration or restored backup broke hardware binding; never downgrade silently")
+        if not self.hardware_key_valid:
+            self.state = MobileLifecycleStateV1.ProviderUnavailable
+            return MobileRecoveryActionV1.RequireDeviceReenrollment("hardware provider key invalidated")
+        if current_authority_gen != self.session_generation:
+            self.state = MobileLifecycleStateV1.Revoked
+            return MobileRecoveryActionV1.RequireReauthentication("session revoked on authority (generation mismatch)")
+        if now_sec >= self.expires_at_sec:
+            self.state = MobileLifecycleStateV1.Expired
+            return MobileRecoveryActionV1.RequireReauthentication("mobile session expired")
+        if not device_unlocked:
+            self.state = MobileLifecycleStateV1.Locked
+            return MobileRecoveryActionV1.RequireReauthentication("device locked; UserInteractionRequired")
+        self.state = MobileLifecycleStateV1.Active
+        MobileRecoveryActionV1.Ready

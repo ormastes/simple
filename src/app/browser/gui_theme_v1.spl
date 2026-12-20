@@ -1,0 +1,539 @@
+# Unified Browser & Hosted WM GUI Theme Authority (v1)
+#
+# Resolves canonical Simple OS / Glass / Aqua themes (`fluid_light`,
+# `fluid_dark`, `aetheric_dark`, `aqua_light`) from immutable
+# `ThemeRenderSnapshot` / `WmChromeColors` owners into:
+#   1. `BrowserChromePaletteV1` for 2D `interactive_shell.spl` chrome painting,
+#   2. Root HTML `data-wm-theme-*` attrs + CSS variables for `render_adapter.spl`,
+#   3. CSS Media Queries Level 5 (`prefers-color-scheme`, `prefers-reduced-motion`),
+#   4. Hosted worker `hosted-theme-init-v1` / `hosted-theme-ready-v1` handshake.
+#
+# Kept completely outside `gui_window.spl` and `browser_types.spl` so the
+# native event/blit window preserves JIT immunity.
+
+use common.ui.generated.aetheric_dark_theme_snapshot.{aetheric_dark_theme_render_snapshot}
+use common.ui.generated.fluid_dark_theme_snapshot.{fluid_dark_theme_render_snapshot}
+use common.ui.generated.fluid_light_theme_snapshot.{fluid_light_theme_render_snapshot}
+use common.ui.generated.liquid_light_theme_snapshot.{liquid_light_theme_render_snapshot}
+use common.ui.generated.liquid_dark_theme_snapshot.{liquid_dark_theme_render_snapshot}
+use common.ui.generated.aqua_light_theme_snapshot.{aqua_light_theme_render_snapshot}
+use common.ui.generated.aqua_dark_theme_snapshot.{aqua_dark_theme_render_snapshot}
+use common.ui.theme_render_snapshot.{
+    ThemeShadowLayer, ThemeMaterialSemantics, ThemeSemanticColors,
+    ThemeRenderSnapshot, theme_material_sha256
+}
+use common.ui.theme_package_wire.{theme_package_install_wire_v1_encode}
+use common.ui.wm_chrome_theme.{
+    WmChromeColors, wm_chrome_theme_defaults, wm_chrome_colors_css_override,
+    apply_theme_render_snapshot_to_wm_chrome,
+    active_wm_theme_snapshot_present, active_wm_theme_snapshot_unchecked
+}
+use std.common.crypto.sha256.{sha256_text}
+use os.hosted.hosted_theme_runtime.{
+    hosted_theme_init_encode, hosted_theme_ready_encode,
+    hosted_theme_ready_payload_matches
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core_css_rules.{
+    simple_web_configure_media_preferences
+}
+use app.browser.browser_types.{
+    BrowserColorArgb, BrowserContrastMilli, BrowserFlag, BrowserFrameRevision
+}
+
+pub val BROWSER_DEFAULT_THEME_ID: text = "liquid_dark"
+
+pub struct BrowserChromePaletteV1:
+    chrome_bg: BrowserColorArgb
+    border: BrowserColorArgb
+    btn_bg: BrowserColorArgb
+    btn_hover: BrowserColorArgb
+    btn_disabled: BrowserColorArgb
+    addr_bg: BrowserColorArgb
+    addr_focused_border: BrowserColorArgb
+    text_primary: BrowserColorArgb
+    text_dim: BrowserColorArgb
+    badge_internal: BrowserColorArgb
+    badge_secure: BrowserColorArgb
+    badge_insecure: BrowserColorArgb
+    badge_blocked: BrowserColorArgb
+    bookmark_bar_bg: BrowserColorArgb
+    bookmark_pill_bg: BrowserColorArgb
+    bookmark_star_active: BrowserColorArgb
+    content_fallback_bg: BrowserColorArgb
+
+pub struct BrowserGuiThemeProfileV1:
+    theme_id: text
+    family_id: text
+    color_scheme: text
+    material_mode: text
+    reduced_motion: BrowserFlag
+    source_manifest_sha256: text
+    material_sha256: text
+    contrast_milli: BrowserContrastMilli
+    chrome_palette: BrowserChromePaletteV1
+    composed_chrome_css: text
+    root_theme_attrs: text
+    snapshot: ThemeRenderSnapshot
+
+fn _c(argb: u32) -> BrowserColorArgb:
+    BrowserColorArgb(value: argb)
+
+fn _hex_digit_upper(v: u32) -> text:
+    val digits = "0123456789ABCDEF"
+    digits.char_at((v & 0xFu32).to_i64())
+
+fn _argb_to_rgb_hex(argb: u32) -> text:
+    val r = (argb >> 16) & 0xFFu32
+    val g = (argb >> 8) & 0xFFu32
+    val b = argb & 0xFFu32
+    "#" + _hex_digit_upper(r >> 4) + _hex_digit_upper(r & 0xFu32) +
+        _hex_digit_upper(g >> 4) + _hex_digit_upper(g & 0xFu32) +
+        _hex_digit_upper(b >> 4) + _hex_digit_upper(b & 0xFu32)
+
+fn _canonical_theme_id(raw_id: text) -> text:
+    val lo = raw_id.trim().lower()
+    if lo == "" or lo == "auto":
+        if active_wm_theme_snapshot_present():
+            val active = active_wm_theme_snapshot_unchecked()
+            if active.id != "":
+                return active.id
+        return BROWSER_DEFAULT_THEME_ID
+    if lo == "liquid" or lo == "liquid_dark" or lo == "simple_liquid_dark":
+        return "liquid_dark"
+    if lo == "liquid_light" or lo == "simple_liquid_light":
+        return "liquid_light"
+    if lo == "fluid_light" or lo == "fluid" or lo == "light" or lo == "glass_light":
+        return "fluid_light"
+    if lo == "fluid_dark":
+        return "fluid_dark"
+    if lo == "aqua" or lo == "aqua_light" or lo == "simple_aqua_light":
+        return "aqua_light"
+    if lo == "aqua_dark" or lo == "simple_aqua_dark":
+        return "aqua_dark"
+    if lo == "aetheric_dark" or lo == "aetheric" or lo == "dark" or lo == "glass_dark" or lo == "obsidian_dark" or lo == "glass_obsidian_dark":
+        return "aetheric_dark"
+    BROWSER_DEFAULT_THEME_ID
+
+fn _aqua_light_render_snapshot() -> ThemeRenderSnapshot:
+    val colors = wm_chrome_theme_defaults()
+    val material = ThemeMaterialSemantics(
+        desktop_fill_rgba: 0xFFC6DBF0u32,
+        window_fill_rgba: 0xFFF4F7FCu32,
+        active_title_fill_rgba: 0xFFECF3FCu32,
+        inactive_title_fill_rgba: 0xFFE6ECF4u32,
+        surface_alpha_milli: 880,
+        backdrop_blur_px: 20,
+        backdrop_saturation_milli: 1400,
+        border_width_px: 1,
+        border_rgba: 0xFFB8C7DBu32,
+        corner_radius_px: 12,
+        active_shadows: [ThemeShadowLayer(offset_x_px: 0, offset_y_px: 12, blur_radius_px: 28, spread_radius_px: 0, rgba: 0x26000000u32, inset: false)],
+        inactive_shadows: [ThemeShadowLayer(offset_x_px: 0, offset_y_px: 6, blur_radius_px: 16, spread_radius_px: 0, rgba: 0x16000000u32, inset: false)],
+        font_family: "\"Inter\", \"Plus Jakarta Sans\", \"Nunito\", system-ui, sans-serif",
+        font_size_px: 13,
+        font_weight: 400,
+        text_rgba: 0xFF0F1726u32,
+        secondary_text_rgba: 0xFF3E4C62u32,
+        solid_fallback_rgba: 0xFFFFFFFFu32,
+        fallback_contrast_milli: 8500,
+        window_gradient_available: true,
+        window_gradient_start_rgba: 0xFFFAFCFFu32,
+        window_gradient_end_rgba: 0xFFEDF3FAu32,
+        window_gradient_source_css: "linear-gradient(180deg, #FAFCFF, #EDF3FA)"
+    )
+    val mat_sha = theme_material_sha256(material)
+    val src_sha = sha256_text("simple.browser.aqua_light/v2|" + mat_sha)
+    val css = [
+        ":root {\n",
+        "  --bg: #F4F7FC;\n",
+        "  --bg-card: #FFFFFF;\n",
+        "  --bg-card-hover: #E6F0FC;\n",
+        "  --text: #0F1726;\n",
+        "  --text-dim: #3E4C62;\n",
+        "  --border: #B8C7DB;\n",
+        "  --blue: #1C6CE0;\n",
+        "}\n"
+    ].join("")
+    ThemeRenderSnapshot(
+        id: "aqua_light",
+        family_id: "aqua",
+        source_reference: "config/themes/aqua_light/theme.sdn",
+        source_manifest_sha256: src_sha,
+        material_sha256: mat_sha,
+        composed_css: css,
+        background_rgba: colors.desktop_bg,
+        foreground_rgba: 0xFF0F1726u32,
+        accent_rgba: 0xFF1C6CE0u32,
+        material: material,
+        semantic: ThemeSemanticColors()
+    )
+
+fn _aqua_dark_render_snapshot() -> ThemeRenderSnapshot:
+    val material = ThemeMaterialSemantics(
+        desktop_fill_rgba: 0xFF1A1B1Fu32,
+        window_fill_rgba: 0xFF222328u32,
+        active_title_fill_rgba: 0xFF2C2E35u32,
+        inactive_title_fill_rgba: 0xFF202126u32,
+        surface_alpha_milli: 880,
+        backdrop_blur_px: 20,
+        backdrop_saturation_milli: 1200,
+        border_width_px: 1,
+        border_rgba: 0xFF3E4049u32,
+        corner_radius_px: 12,
+        active_shadows: [ThemeShadowLayer(offset_x_px: 0, offset_y_px: 14, blur_radius_px: 30, spread_radius_px: 0, rgba: 0x58000000u32, inset: false)],
+        inactive_shadows: [ThemeShadowLayer(offset_x_px: 0, offset_y_px: 6, blur_radius_px: 16, spread_radius_px: 0, rgba: 0x30000000u32, inset: false)],
+        font_family: "\"Inter\", \"Plus Jakarta Sans\", \"Nunito\", system-ui, sans-serif",
+        font_size_px: 13,
+        font_weight: 400,
+        text_rgba: 0xFFF5F6F8u32,
+        secondary_text_rgba: 0xFFB4B8C4u32,
+        solid_fallback_rgba: 0xFF16171Bu32,
+        fallback_contrast_milli: 8500,
+        window_gradient_available: true,
+        window_gradient_start_rgba: 0xFF2B2D34u32,
+        window_gradient_end_rgba: 0xFF202126u32,
+        window_gradient_source_css: "linear-gradient(180deg, #2B2D34, #202126)"
+    )
+    val mat_sha = theme_material_sha256(material)
+    val src_sha = sha256_text("simple.browser.aqua_dark/v2|" + mat_sha)
+    val css = [
+        ":root {\n",
+        "  --bg: #16171B;\n",
+        "  --bg-card: #222328;\n",
+        "  --bg-card-hover: #30323A;\n",
+        "  --text: #F5F6F8;\n",
+        "  --text-dim: #B4B8C4;\n",
+        "  --border: #3E4049;\n",
+        "  --blue: #0A84FF;\n",
+        "}\n"
+    ].join("")
+    ThemeRenderSnapshot(
+        id: "aqua_dark",
+        family_id: "aqua",
+        source_reference: "config/themes/aqua_dark/theme.sdn",
+        source_manifest_sha256: src_sha,
+        material_sha256: mat_sha,
+        composed_css: css,
+        background_rgba: 0xFF1A1B1Fu32,
+        foreground_rgba: 0xFFF5F6F8u32,
+        accent_rgba: 0xFF0A84FFu32,
+        material: material,
+        semantic: ThemeSemanticColors()
+    )
+
+fn _liquid_dark_render_snapshot() -> ThemeRenderSnapshot:
+    val material = ThemeMaterialSemantics(
+        desktop_fill_rgba: 0xFF080D1Au32,
+        window_fill_rgba: 0xFF10192Du32,
+        active_title_fill_rgba: 0xFF16233Eu32,
+        inactive_title_fill_rgba: 0xFF10192Cu32,
+        surface_alpha_milli: 740,
+        backdrop_blur_px: 28,
+        backdrop_saturation_milli: 1900,
+        border_width_px: 1,
+        border_rgba: 0xFF2D4266u32,
+        corner_radius_px: 22,
+        active_shadows: [ThemeShadowLayer(offset_x_px: 0, offset_y_px: 16, blur_radius_px: 34, spread_radius_px: 0, rgba: 0x62000000u32, inset: false)],
+        inactive_shadows: [ThemeShadowLayer(offset_x_px: 0, offset_y_px: 6, blur_radius_px: 18, spread_radius_px: 0, rgba: 0x34000000u32, inset: false)],
+        font_family: "\"Inter\", \"Plus Jakarta Sans\", \"Nunito\", system-ui, sans-serif",
+        font_size_px: 13,
+        font_weight: 400,
+        text_rgba: 0xFFF4F8FFu32,
+        secondary_text_rgba: 0xFFA8BAD6u32,
+        solid_fallback_rgba: 0xFF0D1322u32,
+        fallback_contrast_milli: 9200,
+        window_gradient_available: true,
+        window_gradient_start_rgba: 0xFF182644u32,
+        window_gradient_end_rgba: 0xFF0E172Au32,
+        window_gradient_source_css: "linear-gradient(180deg, #182644, #0E172A)"
+    )
+    val mat_sha = theme_material_sha256(material)
+    val src_sha = sha256_text("simple.browser.liquid_dark/v2|" + mat_sha)
+    val css = [
+        ":root {\n",
+        "  --bg: #0D1322;\n",
+        "  --bg-card: #141E34;\n",
+        "  --bg-card-hover: #1E2E4E;\n",
+        "  --text: #F4F8FF;\n",
+        "  --text-dim: #A8BAD6;\n",
+        "  --border: #2D4266;\n",
+        "  --blue: #54B2FF;\n",
+        "}\n"
+    ].join("")
+    ThemeRenderSnapshot(
+        id: "liquid_dark",
+        family_id: "liquid",
+        source_reference: "config/themes/liquid_dark/theme.sdn",
+        source_manifest_sha256: src_sha,
+        material_sha256: mat_sha,
+        composed_css: css,
+        background_rgba: 0xFF080D1Au32,
+        foreground_rgba: 0xFFF4F8FFu32,
+        accent_rgba: 0xFF54B2FFu32,
+        material: material,
+        semantic: ThemeSemanticColors()
+    )
+
+fn _liquid_light_render_snapshot() -> ThemeRenderSnapshot:
+    val material = ThemeMaterialSemantics(
+        desktop_fill_rgba: 0xFFE0EBFAu32,
+        window_fill_rgba: 0xFFF5F8FEu32,
+        active_title_fill_rgba: 0xFFFFFFFFu32,
+        inactive_title_fill_rgba: 0xFFEBF1FAu32,
+        surface_alpha_milli: 780,
+        backdrop_blur_px: 28,
+        backdrop_saturation_milli: 1850,
+        border_width_px: 1,
+        border_rgba: 0xFFC2D2E8u32,
+        corner_radius_px: 22,
+        active_shadows: [ThemeShadowLayer(offset_x_px: 0, offset_y_px: 14, blur_radius_px: 30, spread_radius_px: 0, rgba: 0x26000000u32, inset: false)],
+        inactive_shadows: [ThemeShadowLayer(offset_x_px: 0, offset_y_px: 6, blur_radius_px: 16, spread_radius_px: 0, rgba: 0x14000000u32, inset: false)],
+        font_family: "\"Inter\", \"Plus Jakarta Sans\", \"Nunito\", system-ui, sans-serif",
+        font_size_px: 13,
+        font_weight: 400,
+        text_rgba: 0xFF0B1222u32,
+        secondary_text_rgba: 0xFF3A4760u32,
+        solid_fallback_rgba: 0xFFFCFDFEu32,
+        fallback_contrast_milli: 9100,
+        window_gradient_available: true,
+        window_gradient_start_rgba: 0xFFFFFFFFu32,
+        window_gradient_end_rgba: 0xFFEEF4FCu32,
+        window_gradient_source_css: "linear-gradient(180deg, #FFFFFF, #EEF4FC)"
+    )
+    val mat_sha = theme_material_sha256(material)
+    val src_sha = sha256_text("simple.browser.liquid_light/v2|" + mat_sha)
+    val css = [
+        ":root {\n",
+        "  --bg: #FCFDFE;\n",
+        "  --bg-card: #F5F8FE;\n",
+        "  --bg-card-hover: #E6F0FC;\n",
+        "  --text: #0B1222;\n",
+        "  --text-dim: #3A4760;\n",
+        "  --border: #C2D2E8;\n",
+        "  --blue: #0062D6;\n",
+        "}\n"
+    ].join("")
+    ThemeRenderSnapshot(
+        id: "liquid_light",
+        family_id: "liquid",
+        source_reference: "config/themes/liquid_light/theme.sdn",
+        source_manifest_sha256: src_sha,
+        material_sha256: mat_sha,
+        composed_css: css,
+        background_rgba: 0xFFE0EBFAu32,
+        foreground_rgba: 0xFF0B1222u32,
+        accent_rgba: 0xFF0062D6u32,
+        material: material,
+        semantic: ThemeSemanticColors()
+    )
+
+fn _snapshot_for_canonical_id(canonical_id: text) -> ThemeRenderSnapshot:
+    if canonical_id == "liquid_dark":
+        return liquid_dark_theme_render_snapshot()
+    if canonical_id == "liquid_light":
+        return liquid_light_theme_render_snapshot()
+    if canonical_id == "fluid_light":
+        return fluid_light_theme_render_snapshot()
+    if canonical_id == "fluid_dark":
+        return fluid_dark_theme_render_snapshot()
+    if canonical_id == "aqua_light":
+        return aqua_light_theme_render_snapshot()
+    if canonical_id == "aqua_dark":
+        return aqua_dark_theme_render_snapshot()
+    aetheric_dark_theme_render_snapshot()
+
+fn _scheme_for_id(canonical_id: text) -> text:
+    if canonical_id == "fluid_light" or canonical_id == "liquid_light" or canonical_id == "aqua_light":
+        return "light"
+    "dark"
+
+fn _chrome_palette_for_snapshot(canonical_id: text, snapshot: ThemeRenderSnapshot) -> BrowserChromePaletteV1:
+    val mat = snapshot.material
+    val sem = snapshot.semantic
+    if _scheme_for_id(canonical_id) == "light":
+        # Pearl Silver (aqua_light) vs Frosted Sky-Ice (liquid_light) vs neutral Fluid
+        val surface = if canonical_id == "aqua_light": 0xFFECEEF3u32 elif canonical_id == "liquid_light": 0xFFE4EFFCu32 else: 0xFFF5F8FDu32
+        val btn_bg = if canonical_id == "aqua_light": 0xFFDFE2EAu32 elif canonical_id == "liquid_light": 0xFFD2E4FAu32 else: 0xFFE8F0FCu32
+        val btn_hover = if canonical_id == "aqua_light": 0xFFD0E0F8u32 elif canonical_id == "liquid_light": 0xFFBDD8F8u32 else: 0xFFD4E4FAu32
+        val border = if canonical_id == "aqua_light": 0xFFBFC4D0u32 elif canonical_id == "liquid_light": 0xFFA4C3E6u32 else: 0xFFC2D2E8u32
+        val bbar_bg = if canonical_id == "aqua_light": 0xFFE4E7EEu32 elif canonical_id == "liquid_light": 0xFFDBEAF9u32 else: 0xFFEEF4FCu32
+        val well_bg = if canonical_id == "liquid_light": 0xFFFBFDFFu32 else: 0xFFFFFFFFu32
+        val accent = if canonical_id == "aqua_light": 0xFF007AFFu32 elif canonical_id == "liquid_light": 0xFF0284C7u32 else: snapshot.accent_rgba
+        return BrowserChromePaletteV1(
+            chrome_bg: _c(surface),
+            border: _c(border),
+            btn_bg: _c(btn_bg),
+            btn_hover: _c(btn_hover),
+            btn_disabled: _c(surface),
+            addr_bg: _c(0xFFFFFFFFu32),
+            addr_focused_border: _c(accent),
+            text_primary: _c(mat.text_rgba),
+            text_dim: _c(0xFF3A4760u32),
+            badge_internal: _c(0xFFDCEAFBu32),
+            badge_secure: _c(0xFFDDF4E4u32),
+            badge_insecure: _c(0xFFFEF3C7u32),
+            badge_blocked: _c(0xFFFEE2E2u32),
+            bookmark_bar_bg: _c(bbar_bg),
+            bookmark_pill_bg: _c(0xFFFFFFFFu32),
+            bookmark_star_active: _c(0xFFD97706u32),
+            content_fallback_bg: _c(well_bg)
+        )
+    # Dark palettes: Graphite Charcoal (`aqua_dark`) vs Obsidian-Sapphire Glass (`liquid_dark`) vs Fluid/Aetheric
+    val is_liquid_dark = canonical_id == "liquid_dark"
+    val is_aqua_dark = canonical_id == "aqua_dark"
+    val is_fluid_dark = canonical_id == "fluid_dark"
+    val chrome_bg = if is_liquid_dark: 0xFF0B1426u32 elif is_aqua_dark: 0xFF222328u32 elif is_fluid_dark: 0xFF101828u32 else: 0xFF161B22u32
+    val border = if is_liquid_dark: 0xFF284573u32 elif is_aqua_dark: 0xFF3E4049u32 elif is_fluid_dark: 0xFF283A56u32 else: 0xFF30363Du32
+    val btn_bg = if is_liquid_dark: 0xFF152646u32 elif is_aqua_dark: 0xFF30323Au32 elif is_fluid_dark: 0xFF1B273Bu32 else: 0xFF21262Du32
+    val btn_hover = if is_liquid_dark: 0xFF1F3662u32 elif is_aqua_dark: 0xFF3E414Cu32 elif is_fluid_dark: 0xFF263752u32 else: 0xFF30363Du32
+    val addr_bg = if is_liquid_dark: 0xFF060B16u32 elif is_aqua_dark: 0xFF16171Bu32 elif is_fluid_dark: 0xFF0A101Au32 else: 0xFF0D1117u32
+    val bbar_bg = if is_liquid_dark: 0xFF081020u32 elif is_aqua_dark: 0xFF1C1D22u32 elif is_fluid_dark: 0xFF0D1524u32 else: 0xFF12171Eu32
+    val dim_txt = if is_liquid_dark: 0xFF9EC2E6u32 elif is_aqua_dark: 0xFFB4B8C4u32 else: 0xFFA8BAD6u32
+    val dark_accent = if is_liquid_dark: 0xFF38BDF8u32 elif is_aqua_dark: 0xFF0A84FFu32 else: snapshot.accent_rgba
+    BrowserChromePaletteV1(
+        chrome_bg: _c(chrome_bg),
+        border: _c(border),
+        btn_bg: _c(btn_bg),
+        btn_hover: _c(btn_hover),
+        btn_disabled: _c(chrome_bg),
+        addr_bg: _c(addr_bg),
+        addr_focused_border: _c(dark_accent),
+        text_primary: _c(mat.text_rgba),
+        text_dim: _c(dim_txt),
+        badge_internal: _c(0xFF1E3A5Fu32),
+        badge_secure: _c(0xFF166534u32),
+        badge_insecure: _c(0xFF92400Eu32),
+        badge_blocked: _c(0xFF991B1Bu32),
+        bookmark_bar_bg: _c(bbar_bg),
+        bookmark_pill_bg: _c(btn_bg),
+        bookmark_star_active: _c(sem.warning_rgba),
+        content_fallback_bg: _c(mat.solid_fallback_rgba)
+    )
+
+fn _build_composed_chrome_css(
+    canonical_id: text,
+    scheme: text,
+    palette: BrowserChromePaletteV1,
+    snapshot: ThemeRenderSnapshot
+) -> text:
+    val bg = _argb_to_rgb_hex(palette.addr_bg.value)
+    val card = _argb_to_rgb_hex(palette.chrome_bg.value)
+    val card_hover = _argb_to_rgb_hex(palette.btn_hover.value)
+    val border = _argb_to_rgb_hex(palette.border.value)
+    val fg = _argb_to_rgb_hex(palette.text_primary.value)
+    val dim = _argb_to_rgb_hex(palette.text_dim.value)
+    val accent = _argb_to_rgb_hex(palette.addr_focused_border.value)
+    val content_bg = _argb_to_rgb_hex(palette.content_fallback_bg.value)
+    val content_fg = if scheme == "light": "#0B1F33" else: "#F0F6FC"
+    val content_lede = if scheme == "light": "#33475B" else: "#CBD5E1"
+    val wm_colors = WmChromeColors(
+        desktop_bg: snapshot.material.desktop_fill_rgba,
+        compositor_bg: snapshot.material.desktop_fill_rgba,
+        command_lane: palette.chrome_bg.value,
+        taskbar: palette.bookmark_bar_bg.value,
+        text_primary: palette.text_primary.value,
+        title_focused: palette.btn_hover.value,
+        title_unfocused: palette.btn_bg.value,
+        window_shadow: 0x28000000u32,
+        window_body: palette.content_fallback_bg.value,
+        host_window_body: palette.content_fallback_bg.value,
+        accent: palette.addr_focused_border.value,
+        close_button: snapshot.semantic.error_rgba,
+        background_hex: bg
+    )
+    val base_vars = [
+        ":root {\n",
+        "  color-scheme: " + scheme + ";\n",
+        "  --bg: " + bg + ";\n",
+        "  --bg-card: " + card + ";\n",
+        "  --bg-card-hover: " + card_hover + ";\n",
+        "  --text: " + fg + ";\n",
+        "  --text-dim: " + dim + ";\n",
+        "  --border: " + border + ";\n",
+        "  --blue: " + accent + ";\n",
+        "  --browser-content-bg: " + content_bg + ";\n",
+        "  --browser-content-fg: " + content_fg + ";\n",
+        "  --browser-content-lede: " + content_lede + ";\n",
+        "  --browser-theme-id: " + canonical_id + ";\n",
+        "}\n",
+        "body {\n",
+        "  background: var(--bg);\n",
+        "  color: var(--text);\n",
+        "  min-height: 100vh;\n",
+        "  padding: 20px;\n",
+        "}\n"
+    ].join("")
+    base_vars + wm_chrome_colors_css_override(wm_colors)
+
+fn _build_root_attrs(
+    canonical_id: text,
+    scheme: text,
+    palette: BrowserChromePaletteV1,
+    snapshot: ThemeRenderSnapshot
+) -> text:
+    val bg_hex = _argb_to_rgb_hex(palette.chrome_bg.value)
+    val fg_hex = _argb_to_rgb_hex(palette.text_primary.value)
+    val fb_hex = _argb_to_rgb_hex(palette.content_fallback_bg.value)
+    val mat_mode = if snapshot.material.backdrop_blur_px > 0: "glass" else: "solid"
+    "data-wm-theme=\"" + canonical_id + "\" data-wm-theme-bg=\"" + bg_hex +
+        "\" data-wm-theme-fg=\"" + fg_hex + "\" data-wm-theme-fallback=\"" + fb_hex +
+        "\" data-wm-theme-material-mode=\"" + mat_mode + "\" data-color-scheme=\"" + scheme + "\""
+
+pub fn resolve_browser_gui_theme_v1(requested_theme_id: text, reduced_motion: BrowserFlag) -> BrowserGuiThemeProfileV1:
+    """Resolve a requested theme id (`fluid_light`, `fluid_dark`, `aetheric_dark`,
+    `aqua_light`, aliases, or `auto`) into a deterministic GUI theme profile."""
+    val canonical_id = _canonical_theme_id(requested_theme_id)
+    val snapshot = _snapshot_for_canonical_id(canonical_id)
+    val scheme = _scheme_for_id(canonical_id)
+    val palette = _chrome_palette_for_snapshot(canonical_id, snapshot)
+    val mat_mode = if snapshot.material.backdrop_blur_px > 0: "glass" else: "solid"
+    val contrast = snapshot.material.fallback_contrast_milli.to_i64()
+    val css = _build_composed_chrome_css(canonical_id, scheme, palette, snapshot)
+    val root_attrs = _build_root_attrs(canonical_id, scheme, palette, snapshot)
+    BrowserGuiThemeProfileV1(
+        theme_id: canonical_id,
+        family_id: snapshot.family_id,
+        color_scheme: scheme,
+        material_mode: mat_mode,
+        reduced_motion: reduced_motion,
+        source_manifest_sha256: snapshot.source_manifest_sha256,
+        material_sha256: snapshot.material_sha256,
+        contrast_milli: BrowserContrastMilli(value: contrast),
+        chrome_palette: palette,
+        composed_chrome_css: css,
+        root_theme_attrs: root_attrs,
+        snapshot: snapshot
+    )
+
+pub fn apply_browser_gui_theme_to_engine_and_wm_v1(
+    requested_theme_id: text,
+    reduced_motion: BrowserFlag,
+    sync_wm: BrowserFlag
+) -> BrowserGuiThemeProfileV1:
+    """Apply the resolved GUI theme to the browser engine's CSS media
+    preferences (`prefers-color-scheme`, `prefers-reduced-motion`) and, when
+    requested, install its immutable `ThemeRenderSnapshot` on `wm_chrome_theme`."""
+    val profile = resolve_browser_gui_theme_v1(requested_theme_id, reduced_motion)
+    val motion_str = if reduced_motion == BrowserFlag.On: "reduce" else: "no-preference"
+    val _ = simple_web_configure_media_preferences(profile.color_scheme, motion_str)
+    if sync_wm == BrowserFlag.On:
+        apply_theme_render_snapshot_to_wm_chrome(profile.snapshot)
+    profile
+
+pub fn verify_browser_worker_theme_wire_v1(
+    revision: BrowserFrameRevision,
+    profile: BrowserGuiThemeProfileV1
+) -> Result<text, text>:
+    """Encode, validate, and verify a `hosted-theme-init-v1` / `hosted-theme-ready-v1`
+    worker theme handshake for `profile`."""
+    val wire_text = theme_package_install_wire_v1_encode(
+        profile.theme_id,
+        BROWSER_DEFAULT_THEME_ID,
+        "config/ui/browser_production_compat_policy_v1.sdn",
+        profile.snapshot
+    )?
+    val _init_payload = hosted_theme_init_encode(revision.value, wire_text)?
+    val ready_payload = hosted_theme_ready_encode(revision.value, wire_text)?
+    if not hosted_theme_ready_payload_matches(revision.value, wire_text, ready_payload):
+        return Err("worker-theme-ready-mismatch")
+    Ok(ready_payload)

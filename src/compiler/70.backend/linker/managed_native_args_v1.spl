@@ -1,0 +1,98 @@
+# Managed suite linking needs its generated origin rpath plus the host-library
+# groups the compiler itself appends (closed set, see below).
+# Keep this closed vocabulary: response files and driver config/forwarding
+# options can hide executable or runtime-provider substitutions.
+pub fn managed_native_extra_args_error_v1(args: [text]) -> text:
+    var index = 0
+    while index < args.len():
+        # macOS hosted links carry their origin rpath as @loader_path
+        # (llvm_native_link_stage4_projection emits `-rpath @loader_path` on
+        # darwin) -- the same origin-rpath semantics as $ORIGIN, which mach-o
+        # does not spell. The provider directories that follow are repeated
+        # `-rpath <dir>` pairs pointing into the admitted runtime authority;
+        # a directory value is admitted under the same hygiene bar the input
+        # checker applies (absolute, no indirect/option/hostile characters).
+        # This is what lets the stage2 phase-C rows (managed tools + runtime
+        # authority on a darwin host) reach the link at all; the row never
+        # got this far before the source-authority fallback because the
+        # authority error fired first.
+        if args[index] == "-rpath" and index + 1 < args.len() and
+                (args[index + 1] == "$ORIGIN" or args[index + 1] == "$ORIGIN/lib" or
+                    args[index + 1] == "@loader_path" or args[index + 1] == "@loader_path/lib" or
+                    args[index + 1] == "@executable_path" or args[index + 1] == "@executable_path/lib" or
+                    managed_native_rpath_dir_admitted_v1(args[index + 1])):
+            index = index + 2
+        elif (args[index] == "-Wl,-rpath,$ORIGIN" or args[index] == "-Wl,-rpath,$ORIGIN/lib" or
+                args[index] == "-Wl,-rpath,@loader_path" or args[index] == "-Wl,-rpath,@loader_path/lib" or
+                args[index] == "-Wl,-rpath,@executable_path" or args[index] == "-Wl,-rpath,@executable_path/lib" or
+                args[index] == "-Wl,-export_dynamic" or args[index] == "-Wl,--export-dynamic" or
+                args[index] == "-Wl,--no-gc-sections" or args[index] == "-export_dynamic" or
+                args[index] == "--export-dynamic" or args[index] == "--no-gc-sections"):
+            index = index + 1
+        elif args[index] == "-Wl,--as-needed":
+            # The compiler's own host-library groups (runtime_compiler.spl:
+            # core-C TLS -lssl/-lcrypto, B9; -l:libsystemd.so.0, B10). Only a
+            # balanced group of closed-set libraries is admitted: an unclosed
+            # --as-needed would change how every later provider links.
+            var end = index + 1
+            while end < args.len() and managed_native_host_library_flag_admitted_v1(args[end]):
+                end = end + 1
+            if end == index + 1 or end >= args.len() or args[end] != "-Wl,--no-as-needed":
+                val offending = if end < args.len() and args[end] != "-Wl,--no-as-needed": args[end] else: args[index]
+                return "managed native extra flag is not admitted: " + offending
+            index = end + 1
+        elif args[index] == "-lssl" or args[index] == "-lcrypto":
+            # macOS links the TLS pair bare (Apple ld has no --as-needed).
+            index = index + 1
+        else:
+            return "managed native extra flag is not admitted: " + args[index]
+    ""
+
+# Host system libraries the compiler itself links by name. Exact spellings
+# only: a `-l:` prefix can name any file, so it is never admitted as a pattern.
+fn managed_native_host_library_flag_admitted_v1(flag: text) -> bool:
+    flag == "-lssl" or flag == "-lcrypto" or flag == "-l:libsystemd.so.0"
+
+fn _managed_native_has_windows_drive_prefix_v1(dir: text) -> bool:
+    if dir.byte_len() < 3:
+        return false
+    val drive = dir.byte_at(0)
+    val is_upper = drive >= 65 and drive <= 90
+    val is_lower = drive >= 97 and drive <= 122
+    (is_upper or is_lower) and dir.byte_at(1) == 58 and dir.byte_at(2) == 47
+
+fn managed_native_rpath_dir_admitted_v1(dir: text) -> bool:
+    val has_abs_root = dir.starts_with("/") or _managed_native_has_windows_drive_prefix_v1(dir)
+    has_abs_root and not dir.contains("\0") and not dir.contains("\r") and
+        not dir.contains("\n") and not dir.contains("|") and not dir.starts_with("//") and
+        not dir.contains("/../") and not dir.ends_with("/..")
+
+pub fn managed_native_input_args_error_v1(inputs: [text]) -> text:
+    for input in inputs:
+        if input.starts_with("@") or input.starts_with("-") or
+                (input.starts_with("/") and input.contains(":")) or
+                input.contains("\0") or input.contains("\r") or input.contains("\n"):
+            return "managed native input is an indirect argument or option: " + input
+    ""
+
+# Hosts whose managed C-driver link pins BOTH admitted tools: the clang driver
+# (`cc` role, run by absolute path) and the linker it invokes (`linker` role,
+# passed by absolute path). Linux/Windows pass it as `-fuse-ld=<path>`; Darwin
+# as `--ld-path=<path>` (ld64 has no -fuse-ld= flavor name, and an absolute
+# --ld-path is the clang driver's documented exact-linker selector). FreeBSD
+# is not admitted: its arm would work the same way, but no FreeBSD managed
+# authority has been minted and linked under strict mode yet.
+pub fn managed_native_cc_link_host_admitted_v1(os: text) -> bool:
+    os == "linux" or os == "windows" or os == "macos" or os == "darwin"
+
+# The driver flag that pins the admitted linker for a managed C-driver link.
+# Linux/Windows keep their existing `-fuse-ld=<path>` unchanged.
+pub fn managed_native_linker_selector_v1(os: text, linker_path: text) -> Result<text, text>:
+    if os != "macos" and os != "darwin":
+        return Ok("-fuse-ld=" + linker_path)
+    if not linker_path.starts_with("/") or managed_native_input_args_error_v1([linker_path]) != "":
+        return Err("managed native darwin linker path is not an admitted absolute path: " + linker_path)
+    if linker_path.starts_with("/usr/bin/"):
+        # /usr/bin/ld is the xcrun trampoline; pinning it pins no linker.
+        return Err("managed native darwin linker is the xcrun trampoline, not a toolchain linker: " + linker_path)
+    Ok("--ld-path=" + linker_path)

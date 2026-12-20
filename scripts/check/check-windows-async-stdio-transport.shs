@@ -1,0 +1,158 @@
+#!/bin/sh
+# Static contract for the Windows async stdio transport half of
+# BUG-WIN-HIR-WORKER-DIAGNOSTICS-20261010 (HIR shard workers are started by
+# rt_process_spawn_async; a child launched with bInheritHandles=FALSE and no
+# STARTF_USESTDHANDLES has no stdio, so its failure cause never reaches the
+# parent). Every Windows definition of rt_process_spawn_async under
+# src/runtime must either delegate to rt_process_spawn_async_owned_windows or
+# itself launch with explicit std handles, a PROC_THREAD_ATTRIBUTE_HANDLE_LIST
+# allowlist and bInheritHandles=TRUE; and the owned launcher must do the same.
+# FAILS while any definition is a bare CreateProcessW(..., FALSE, ...) spawn.
+# Limits: a delegating definition is accepted without inspecting the delegate's
+# launch code (the owned launcher forwards to win_process_spawn_async_owned_*),
+# and CreateProcess is matched per line. A native Windows run with SIMPLE_HIR_SHARDING=1 and a forced
+# child failure is still needed for end-to-end proof (see the bug record).
+#
+#   sh scripts/check/check-windows-async-stdio-transport.shs [--root DIR]
+#   sh scripts/check/check-windows-async-stdio-transport.shs --selftest
+# Verdict (last stdout line): PASS|FAIL|ERROR; exit 0|1|2.
+set -u
+verdict() { printf '%s\n' "$1"; exit "$2"; }
+
+# body_of FILE FUNC_REGEX: text of the top-level C function whose header matches.
+body_of() {
+  awk -v re="$2" '
+    !on && $0 ~ re && $0 !~ /;[ \t]*$/ { on = 1 }
+    on { print }
+    on && /^}/ { on = 0 }' "$1"
+}
+
+# A body is sound if it delegates to the owned launcher, or carries the full
+# explicit-handle contract. Return: 0 sound, 1 unsound, 2 grep error.
+body_sound() {
+  # Delegation is a CALL on a non-header line (the header names the function itself).
+  rest=$(printf '%s\n' "$1" | sed '1d')
+  case "$rest" in *rt_process_spawn_async_owned_windows*|*win_process_spawn_async_owned_*) return 0 ;; esac
+  set -- "$rest"
+  case "$1" in *STARTF_USESTDHANDLES*) ;; *) return 1 ;; esac
+  case "$1" in *PROC_THREAD_ATTRIBUTE_HANDLE_LIST*) ;; *) return 1 ;; esac
+  printf '%s\n' "$1" | grep -Eq 'CreateProcess[AW]?\([^;]*(,|[[:space:]])TRUE,'
+  _bs_rc=$?
+  [ "$_bs_rc" -le 1 ] || return 2
+  return "$_bs_rc"
+}
+
+scan() {
+  root=$1; checked=0; bad=''
+  list_file=$(mktemp) || verdict "ERROR — nothing was checked: mktemp failed" 2
+  trap 'rm -f "$list_file"' EXIT HUP INT TERM
+  if ! find "$root/src/runtime" -type f \( -name '*.c' -o -name '*.h' \) \
+      ! -path '*/vendor/*' ! -path '*/test/*' >"$list_file" 2>/dev/null; then
+    rm -f "$list_file"
+    verdict "ERROR — nothing was checked: failed to enumerate C/H sources under $root/src/runtime" 2
+  fi
+  if [ ! -s "$list_file" ]; then
+    rm -f "$list_file"
+    verdict "ERROR — nothing was checked: no C/H sources under $root/src/runtime" 2
+  fi
+  while IFS= read -r f || [ -n "$f" ]; do
+    [ -n "$f" ] || continue
+    [ -r "$f" ] || { rm -f "$list_file"; verdict "ERROR — nothing was checked: unreadable source file $f" 2; }
+    grep -Eq 'int64_t[[:space:]]+rt_process_spawn_async(_owned_windows)?[[:space:]]*\(' "$f"
+    grc=$?
+    if [ "$grc" -gt 1 ]; then
+      rm -f "$list_file"
+      verdict "ERROR — nothing was checked: grep failed reading $f (rc=$grc)" 2
+    fi
+    [ "$grc" -eq 0 ] || continue
+    # Only definitions that are Windows-reachable: the platform_win.h one is
+    # always Windows; others count when the body names Windows launch APIs.
+    for fn in 'rt_process_spawn_async' 'rt_process_spawn_async_owned_windows'; do
+      b=$(body_of "$f" "^int64_t[[:space:]]+$fn[[:space:]]*[(]")
+      arc=$?
+      [ "$arc" -eq 0 ] || { rm -f "$list_file"; verdict "ERROR — nothing was checked: awk failed reading $f (rc=$arc)" 2; }
+      [ -n "$b" ] || continue
+      case "$f:$b" in
+        *platform_win.h:*|*CreateProcess*|*_owned_windows*) ;;
+        *) continue ;;
+      esac
+      checked=$((checked + 1))
+      body_sound "$b"
+      brc=$?
+      if [ "$brc" -eq 2 ]; then
+        rm -f "$list_file"
+        verdict "ERROR — nothing was checked: grep failed inspecting $fn in $f" 2
+      elif [ "$brc" -ne 0 ]; then
+        bad="$bad ${f#$root/}:$fn"
+      fi
+    done
+  done <"$list_file"
+  rm -f "$list_file"
+  trap - EXIT HUP INT TERM
+  [ "$checked" -gt 0 ] || verdict "ERROR — nothing was checked: 0 Windows spawn definitions found under $root/src/runtime" 2
+  [ -z "$bad" ] || verdict "FAIL — $checked Windows spawn definition(s) checked, unsound (no std handles / handle allowlist / inheritance):$bad" 1
+  verdict "PASS — $checked Windows spawn definition(s) checked, explicit std handles + handle allowlist" 0
+}
+
+if [ "${1:-}" = "--selftest" ]; then
+  [ "$#" -eq 1 ] || verdict "ERROR — nothing was checked: --selftest takes no extra arguments" 2
+  tmp=$(mktemp -d) || verdict "ERROR — nothing was checked: mktemp failed" 2
+  trap 'rm -rf "$tmp"' EXIT HUP INT TERM
+  mk() { mkdir -p "$tmp/$1/src/runtime/platform" && cat >"$tmp/$1/src/runtime/platform/platform_win.h"; }
+  mk bare <<'C'
+int64_t rt_process_spawn_async(const char* cmd, const char** args, int64_t n) {
+    BOOL started = CreateProcessW(a, l, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+    return 1;
+}
+C
+  mk deleg <<'C'
+int64_t rt_process_spawn_async(const char* cmd, const char** args, int64_t n) {
+    return rt_process_spawn_async_owned_windows(cmd, args, n);
+}
+C
+  mk full <<'C'
+int64_t rt_process_spawn_async(const char* cmd, const char** args, int64_t n) {
+    UpdateProcThreadAttribute(at, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, s, sizeof(s), NULL, NULL);
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    BOOL ok = CreateProcessW(a, l, NULL, NULL, TRUE, EXTENDED_STARTUPINFO_PRESENT, NULL, NULL, &startup.StartupInfo, &pi);
+    return 1;
+}
+C
+  mk handles_no_inherit <<'C'
+int64_t rt_process_spawn_async(const char* cmd, const char** args, int64_t n) {
+    UpdateProcThreadAttribute(at, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, s, sizeof(s), NULL, NULL);
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    BOOL ok = CreateProcessW(a, l, NULL, NULL, FALSE, 0, NULL, NULL, &startup.StartupInfo, &pi);
+    return 1;
+}
+C
+  mk owned_bare <<'C'
+int64_t rt_process_spawn_async_owned_windows(const char* cmd, const char** args, int64_t n) {
+    BOOL started = CreateProcessW(a, l, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+    return 1;
+}
+C
+  mkdir -p "$tmp/empty/src/runtime" || verdict "ERROR — nothing was checked: mkdir failed" 2
+  st_count=0
+  for c in bare:FAIL:1 deleg:PASS:0 full:PASS:0 handles_no_inherit:FAIL:1 owned_bare:FAIL:1 empty:ERROR:2; do
+    n=${c%%:*}; rest=${c#*:}; want=${rest%%:*}; want_rc=${rest#*:}
+    st_count=$((st_count + 1))
+    r=$(sh "$0" --root "$tmp/$n"); got_rc=$?
+    last=$(printf '%s\n' "$r" | tail -n 1)
+    [ "$got_rc" -eq "$want_rc" ] || verdict "FAIL — selftest $n expected rc=$want_rc got rc=$got_rc: $last" 1
+    case "$last" in "$want — "*) ;; *) verdict "FAIL — selftest $n expected '$want — ...' got: $last" 1 ;; esac
+  done
+  verdict "PASS — $st_count selftest fixture(s) checked" 0
+fi
+
+root=${ROOT_DIR:-.}
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --root)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || verdict "ERROR — nothing was checked: missing --root value" 2
+      root=$2; shift 2 ;;
+    *) verdict "ERROR — nothing was checked: unknown argument '$1'" 2 ;;
+  esac
+done
+[ -d "$root/src/runtime" ] && [ -r "$root/src/runtime" ] || verdict "ERROR — nothing was checked: no readable $root/src/runtime" 2
+scan "$root"

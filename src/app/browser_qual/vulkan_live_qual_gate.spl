@@ -1,0 +1,548 @@
+# Dec-14 Vulkan Production & Live-Site Qualification Gate (`src/app/browser_qual/vulkan_live_qual_gate.spl`).
+#
+# Owns:
+#   - Fail-closed parser/loader for `config/ui/browser_vulkan_live_site_qual_policy.sdn`
+#     (15 markets, 1,600 core slots, 7 studio themes, 4 Vulkan tiers, 8 verdicts, 9 negative controls).
+#   - Fail-closed parser/loader & SHA-256 CAS verifier for `config/ui/browser_vulkan_pilot_corpus_manifest.sdn`
+#     (25 deterministic local twin fixtures across all 15 markets, 20 dev / 5 holdout = 80%/20%).
+#   - 4-tier hardware Vulkan release gate (rejects software ICDs, routine readback,
+#     `headless_offscreen`, and GPU-toolbar-over-CPU-page).
+#   - 1,600-slot per-country + equal-country-mean + worst-country ledger (never averages away missing regions).
+#   - All 9 Section 6.5 negative control assertions.
+
+use app.browser.browser_types.{BrowserFlag}
+use app.browser.render_lane.{
+    BROWSER_GPU_TIER_SOFTWARE, BROWSER_GPU_TIER_CPU_UPLOAD,
+    BROWSER_GPU_TIER_GPU_READBACK, BROWSER_GPU_TIER_GPU_DIRECT,
+    browser_vulkan_is_hardware_device_name
+}
+use std.common.crypto.sha256.{sha256_text}
+use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded}
+
+pub val BROWSER_VULKAN_LIVE_QUAL_POLICY_PATH: text = "config/ui/browser_vulkan_live_site_qual_policy.sdn"
+pub val BROWSER_VULKAN_LIVE_QUAL_POLICY_SCHEMA: text = "simple.browser-vulkan-live-qual-policy"
+pub val BROWSER_VULKAN_PILOT_CORPUS_PATH: text = "config/ui/browser_vulkan_pilot_corpus_manifest.sdn"
+pub val BROWSER_VULKAN_PILOT_CORPUS_SCHEMA: text = "simple.browser-vulkan-pilot-corpus"
+
+val MAX_SDN_BYTES: i64 = 1048576
+
+@allow(primitive_api)  # Dec-14 qualification policy summary counts decoded from immutable SDN manifest
+pub struct VulkanLiveQualPolicySummary:
+    ok: bool
+    error: text
+    schema: text
+    plan_date: text
+    global_top_slots: i64
+    ranked_country_count: i64
+    country_top_slots: i64
+    total_core_slots: i64
+    distinct_sites_target: i64
+    page_fixtures_target: i64
+    journeys_target: i64
+    min_evaluable_per_100: i64
+    global_pass_min_bps: i64
+    country_pass_min_bps: i64
+    market_count: i64
+    rtl_market_count: i64
+    tier_count: i64
+    verdict_count: i64
+    negative_control_count: i64
+    studio_theme_count: i64
+
+pub struct VulkanPilotCorpusEntry:
+    fixture_id: text
+    market_id: text
+    locale: text
+    script_direction: text
+    cohort: text
+    route_kind: text
+    sha256: text
+
+@allow(primitive_api)  # 25-fixture 15-market pilot corpus summary counts decoded from immutable SDN manifest
+pub struct VulkanPilotCorpusManifest:
+    ok: bool
+    error: text
+    schema: text
+    entry_count: i64
+    dev_count: i64
+    holdout_count: i64
+    market_count: i64
+    entries: [VulkanPilotCorpusEntry]
+
+@allow(primitive_api)  # Per-country 1,600-slot qualification ledger output metrics in basis points
+pub struct CountrySlotLedgerReport:
+    verdict: text
+    reason: text
+    total_slots: i64
+    country_count: i64
+    global_evaluable: i64
+    global_pass_bps: i64
+    equal_country_mean_bps: i64
+    worst_country_id: text
+    worst_country_pass_bps: i64
+    min_country_evaluable: i64
+
+fn _strip_q(raw: text) -> text:
+    val t = raw.trim()
+    val n = t.byte_len()
+    if n >= 2 and t.starts_with("\"") and t.ends_with("\""):
+        return t.slice(1, n - 1)
+    t
+
+fn _contains_str(xs: [text], target: text) -> bool:
+    for item in xs:
+        if item == target:
+            return true
+    false
+
+fn _is_lower_hex_64(s: text) -> bool:
+    if s.byte_len() != 64:
+        return false
+    var i = 0
+    while i < 64:
+        val ch = s.slice(i, i + 1)
+        val ok = (ch >= "0" and ch <= "9") or (ch >= "a" and ch <= "f")
+        if not ok:
+            return false
+        i = i + 1
+    true
+
+fn _err_policy(msg: text, schema: text) -> VulkanLiveQualPolicySummary:
+    VulkanLiveQualPolicySummary(
+        ok: false, error: msg, schema: schema, plan_date: "",
+        global_top_slots: 0, ranked_country_count: 0, country_top_slots: 0,
+        total_core_slots: 0, distinct_sites_target: 0, page_fixtures_target: 0,
+        journeys_target: 0, min_evaluable_per_100: 0, global_pass_min_bps: 0,
+        country_pass_min_bps: 0, market_count: 0, rtl_market_count: 0,
+        tier_count: 0, verdict_count: 0, negative_control_count: 0,
+        studio_theme_count: 0
+    )
+
+pub fn parse_vulkan_live_qual_policy_sdn(raw: text) -> VulkanLiveQualPolicySummary:
+    if raw.trim() == "":
+        return _err_policy("empty policy sdn", "")
+    var schema = ""
+    var plan_date = ""
+    var global_top_slots: i64 = 0
+    var ranked_country_count: i64 = 0
+    var country_top_slots: i64 = 0
+    var total_core_slots: i64 = 0
+    var distinct_sites_target: i64 = 0
+    var page_fixtures_target: i64 = 0
+    var journeys_target: i64 = 0
+    var min_evaluable_per_100: i64 = 0
+    var global_pass_min_bps: i64 = 0
+    var country_pass_min_bps: i64 = 0
+    var market_count: i64 = 0
+    var rtl_market_count: i64 = 0
+    var tier_count: i64 = 0
+    var verdict_count: i64 = 0
+    var negative_control_count: i64 = 0
+    var studio_theme_count: i64 = 0
+    var active_table = ""
+
+    val lines = raw.split("\n")
+    for raw_line in lines:
+        val line = raw_line.trim()
+        if line == "" or line.starts_with("#"):
+            continue
+        val is_indented = raw_line.starts_with("    ") or raw_line.starts_with("\t")
+        if is_indented and active_table != "":
+            val cols = line.split(",")
+            if active_table == "panel_markets" and cols.len() >= 4:
+                market_count = market_count + 1
+                if _strip_q(cols[2]) == "rtl":
+                    rtl_market_count = rtl_market_count + 1
+            elif active_table == "vulkan_delivery_tiers" and cols.len() >= 4:
+                tier_count = tier_count + 1
+            elif active_table == "verdict_classes" and cols.len() >= 3:
+                verdict_count = verdict_count + 1
+            elif active_table == "negative_controls" and cols.len() >= 3:
+                negative_control_count = negative_control_count + 1
+            elif active_table == "studio_themes" and cols.len() >= 4:
+                studio_theme_count = studio_theme_count + 1
+            continue
+
+        active_table = ""
+        if line.contains("|"):
+            val bar = line.index_of("|") ?? -1
+            if bar > 0:
+                active_table = line.slice(0, bar).trim()
+            continue
+        val colon = line.index_of(":") ?? -1
+        if colon > 0:
+            val key = line.slice(0, colon).trim()
+            val vtxt = _strip_q(line.slice(colon + 1, line.byte_len()))
+            if key == "schema": schema = vtxt
+            elif key == "plan_date": plan_date = vtxt
+            elif key == "global_top_slots": global_top_slots = vtxt.to_int() ?? 0
+            elif key == "ranked_country_count": ranked_country_count = vtxt.to_int() ?? 0
+            elif key == "country_top_slots": country_top_slots = vtxt.to_int() ?? 0
+            elif key == "total_core_slots": total_core_slots = vtxt.to_int() ?? 0
+            elif key == "distinct_sites_target": distinct_sites_target = vtxt.to_int() ?? 0
+            elif key == "page_fixtures_target": page_fixtures_target = vtxt.to_int() ?? 0
+            elif key == "journeys_target": journeys_target = vtxt.to_int() ?? 0
+            elif key == "min_evaluable_per_100": min_evaluable_per_100 = vtxt.to_int() ?? 0
+            elif key == "global_pass_min_bps": global_pass_min_bps = vtxt.to_int() ?? 0
+            elif key == "country_pass_min_bps": country_pass_min_bps = vtxt.to_int() ?? 0
+
+    if schema != BROWSER_VULKAN_LIVE_QUAL_POLICY_SCHEMA:
+        return _err_policy("schema mismatch: {schema}", schema)
+    if total_core_slots != global_top_slots + ranked_country_count * country_top_slots:
+        return _err_policy("total_core_slots formula mismatch", schema)
+    if market_count < 15 or tier_count != 4 or verdict_count != 8 or negative_control_count != 9 or studio_theme_count != 7:
+        return _err_policy("policy table count mismatch", schema)
+
+    VulkanLiveQualPolicySummary(
+        ok: true,
+        error: "",
+        schema: schema,
+        plan_date: plan_date,
+        global_top_slots: global_top_slots,
+        ranked_country_count: ranked_country_count,
+        country_top_slots: country_top_slots,
+        total_core_slots: total_core_slots,
+        distinct_sites_target: distinct_sites_target,
+        page_fixtures_target: page_fixtures_target,
+        journeys_target: journeys_target,
+        min_evaluable_per_100: min_evaluable_per_100,
+        global_pass_min_bps: global_pass_min_bps,
+        country_pass_min_bps: country_pass_min_bps,
+        market_count: market_count,
+        rtl_market_count: rtl_market_count,
+        tier_count: tier_count,
+        verdict_count: verdict_count,
+        negative_control_count: negative_control_count,
+        studio_theme_count: studio_theme_count
+    )
+
+pub fn load_vulkan_live_qual_policy(path: text) -> VulkanLiveQualPolicySummary:
+    match file_read_regular_no_follow_bounded(path, MAX_SDN_BYTES):
+        Ok(content): parse_vulkan_live_qual_policy_sdn(content)
+        Err(reason): _err_policy("read error: {reason}", "")
+
+pub fn synthesize_pilot_twin_fixture_html(
+    fixture_id: text,
+    market_id: text,
+    locale: text,
+    script_direction: text
+) -> text:
+    val sample = if market_id == "KR":
+        "한국어 웹 브라우저 검색 테스트"
+    elif market_id == "JP":
+        "日本語ルビと検索テスト"
+    elif market_id == "TW":
+        "繁體中文排版與字體測試"
+    elif market_id == "SA":
+        "اختبار التصفح باللغة العربية 123"
+    elif market_id == "IN":
+        "हिन्दी वेब ब्राउज़र परीक्षण"
+    elif market_id == "TH":
+        "การทดสอบการตัดคำภาษาไทย"
+    elif market_id == "CN":
+        "简体中文输入与浏览测试"
+    else:
+        "Simple Browser Twin Fixture {locale}"
+    "<html lang=\"{locale}\" dir=\"{script_direction}\"><head><title>{fixture_id}</title></head><body><main id=\"pilot-root\" data-market=\"{market_id}\"><h1>{sample}</h1><form action=\"https://{market_id}.twin.test/search\"><input id=\"q\" name=\"q\" value=\"\" /></form></main></body></html>"
+
+fn _err_pilot(msg: text, schema: text) -> VulkanPilotCorpusManifest:
+    VulkanPilotCorpusManifest(
+        ok: false, error: msg, schema: schema,
+        entry_count: 0, dev_count: 0, holdout_count: 0,
+        market_count: 0, entries: []
+    )
+
+pub fn parse_vulkan_pilot_corpus_manifest_sdn(raw: text) -> VulkanPilotCorpusManifest:
+    if raw.trim() == "":
+        return _err_pilot("empty pilot corpus sdn", "")
+    var schema = ""
+    var entries: [VulkanPilotCorpusEntry] = []
+    var seen_markets: [text] = []
+    var dev_count: i64 = 0
+    var holdout_count: i64 = 0
+    var in_fixtures = false
+
+    val lines = raw.split("\n")
+    for raw_line in lines:
+        val line = raw_line.trim()
+        if line == "" or line.starts_with("#"):
+            continue
+        val is_indented = raw_line.starts_with("    ") or raw_line.starts_with("\t")
+        if is_indented and in_fixtures:
+            val cols = line.split(",")
+            if cols.len() != 7:
+                return _err_pilot("expected 7 columns in fixtures row", schema)
+            val fid = _strip_q(cols[0])
+            val mkt = _strip_q(cols[1])
+            val loc = _strip_q(cols[2])
+            val dir = _strip_q(cols[3])
+            val cohort = _strip_q(cols[4])
+            val rkind = _strip_q(cols[5])
+            val digest = _strip_q(cols[6]).lower()
+            if fid == "" or not _is_lower_hex_64(digest):
+                return _err_pilot("invalid entry or sha256 in '{fid}'", schema)
+            if cohort == "dev":
+                dev_count = dev_count + 1
+            elif cohort == "holdout":
+                holdout_count = holdout_count + 1
+            else:
+                return _err_pilot("invalid cohort '{cohort}' in '{fid}'", schema)
+            if not _contains_str(seen_markets, mkt):
+                seen_markets.push(mkt)
+            entries.push(VulkanPilotCorpusEntry(
+                fixture_id: fid, market_id: mkt, locale: loc,
+                script_direction: dir, cohort: cohort, route_kind: rkind, sha256: digest
+            ))
+            continue
+
+        in_fixtures = false
+        if line.starts_with("fixtures |"):
+            in_fixtures = true
+            continue
+        val colon = line.index_of(":") ?? -1
+        if colon > 0:
+            val key = line.slice(0, colon).trim()
+            val vtxt = _strip_q(line.slice(colon + 1, line.byte_len()))
+            if key == "schema":
+                schema = vtxt
+
+    if schema != BROWSER_VULKAN_PILOT_CORPUS_SCHEMA:
+        return _err_pilot("schema mismatch: {schema}", schema)
+    if entries.len() != 25 or seen_markets.len() != 15:
+        return _err_pilot("expected 25 fixtures across 15 markets, got {entries.len()}/{seen_markets.len()}", schema)
+
+    VulkanPilotCorpusManifest(
+        ok: true,
+        error: "",
+        schema: schema,
+        entry_count: entries.len().to_i64(),
+        dev_count: dev_count,
+        holdout_count: holdout_count,
+        market_count: seen_markets.len().to_i64(),
+        entries: entries
+    )
+
+pub fn load_vulkan_pilot_corpus_manifest(path: text) -> VulkanPilotCorpusManifest:
+    match file_read_regular_no_follow_bounded(path, MAX_SDN_BYTES):
+        Ok(content): parse_vulkan_pilot_corpus_manifest_sdn(content)
+        Err(reason): _err_pilot("read error: {reason}", "")
+
+pub fn verify_vulkan_pilot_corpus_digests(manifest: VulkanPilotCorpusManifest) -> text:
+    if not manifest.ok:
+        return "FAIL_INVALID_MANIFEST:{manifest.error}"
+    if manifest.entry_count != 25 or manifest.market_count != 15:
+        return "FAIL_COUNT_MISMATCH"
+    if manifest.dev_count != 20 or manifest.holdout_count != 5:
+        return "FAIL_COHORT_SPLIT_80_20"
+    for e in manifest.entries:
+        val html = synthesize_pilot_twin_fixture_html(e.fixture_id, e.market_id, e.locale, e.script_direction)
+        val actual = sha256_text(html).lower()
+        if actual != e.sha256:
+            return "FAIL_CAS_DIGEST:{e.fixture_id}"
+    "PASS"
+
+@allow(primitive_api)  # Pure gate predicate checking GPU draw count, fallback pixels, and readback flag
+pub fn evaluate_vulkan_hardware_release_gate(
+    presentation_mode: text,
+    device_name: text,
+    paint_tier: text,
+    routine_full_frame_readback: bool,
+    document_gpu_draw_calls: i64,
+    fallback_area_px: i64
+) -> text:
+    """Enforce Section 4 Vulkan delivery table + Section 6 real-window provenance."""
+    if presentation_mode != "native_os_window":
+        return "FAIL_NOT_NATIVE_WINDOW"
+    if browser_vulkan_is_hardware_device_name(device_name) == BrowserFlag.Off:
+        return "FAIL_SOFTWARE_VULKAN_ICD"
+    if paint_tier == BROWSER_GPU_TIER_SOFTWARE:
+        return "FAIL_SOFTWARE_TIER"
+    if paint_tier == BROWSER_GPU_TIER_CPU_UPLOAD:
+        return "FAIL_CPU_PAINT_UPLOAD_NOT_RELEASE_ELIGIBLE"
+    if paint_tier == BROWSER_GPU_TIER_GPU_READBACK or routine_full_frame_readback:
+        return "FAIL_ROUTINE_READBACK_CORRECTNESS_ONLY"
+    if paint_tier != BROWSER_GPU_TIER_GPU_DIRECT:
+        return "FAIL_UNKNOWN_GPU_TIER"
+    if document_gpu_draw_calls <= 0:
+        return "FAIL_GPU_TOOLBAR_OVER_CPU_PAGE"
+    if fallback_area_px > 0:
+        return "FAIL_UNEXPLAINED_FALLBACK_AREA"
+    "PASS"
+
+@allow(primitive_api)  # Evaluates raw pass/fail/crash/hang slot counts across global + 15 country lists
+pub fn evaluate_country_slot_ledger(
+    global_pass: i64,
+    global_fail: i64,
+    global_crash: i64,
+    global_hang: i64,
+    global_non_eval: i64,
+    country_ids: [text],
+    c_pass: [i64],
+    c_fail: [i64],
+    c_crash: [i64],
+    c_hang: [i64],
+    c_non_eval: [i64]
+) -> CountrySlotLedgerReport:
+    """Evaluate 1,600-slot global + 15-country ledger without averaging away missing regions."""
+    val g_eval = global_pass + global_fail + global_crash + global_hang
+    val g_total = g_eval + global_non_eval
+    val g_bps = if g_eval > 0: (global_pass * 10000) / g_eval else: 0
+
+    if country_ids.len() != 15 or c_pass.len() != 15 or c_fail.len() != 15 or c_crash.len() != 15 or c_hang.len() != 15 or c_non_eval.len() != 15:
+        return CountrySlotLedgerReport(
+            verdict: "FAIL_MISSING_REGIONS",
+            reason: "expected 15 ranked countries, got {country_ids.len()}",
+            total_slots: g_total,
+            country_count: country_ids.len().to_i64(),
+            global_evaluable: g_eval,
+            global_pass_bps: g_bps,
+            equal_country_mean_bps: 0,
+            worst_country_id: "",
+            worst_country_pass_bps: 0,
+            min_country_evaluable: 0
+        )
+
+    var total_slots = g_total
+    var sum_bps: i64 = 0
+    var worst_id = country_ids[0]
+    var worst_bps: i64 = 10001
+    var min_eval: i64 = 1000000
+    var i = 0
+    while i < 15:
+        val cid = country_ids[i]
+        val ceval = c_pass[i] + c_fail[i] + c_crash[i] + c_hang[i]
+        val ctot = ceval + c_non_eval[i]
+        total_slots = total_slots + ctot
+        if ceval < min_eval:
+            min_eval = ceval
+        val cbps = if ceval > 0: (c_pass[i] * 10000) / ceval else: 0
+        sum_bps = sum_bps + cbps
+        if cbps < worst_bps:
+            worst_bps = cbps
+            worst_id = cid
+        i = i + 1
+
+    val mean_bps = sum_bps / 15
+    if total_slots != 1600:
+        return CountrySlotLedgerReport(
+            verdict: "FAIL_CORE_SLOT_COUNT",
+            reason: "expected 1600 core slots, got {total_slots}",
+            total_slots: total_slots,
+            country_count: 15,
+            global_evaluable: g_eval,
+            global_pass_bps: g_bps,
+            equal_country_mean_bps: mean_bps,
+            worst_country_id: worst_id,
+            worst_country_pass_bps: worst_bps,
+            min_country_evaluable: min_eval
+        )
+    if g_eval < 95 or min_eval < 95:
+        return CountrySlotLedgerReport(
+            verdict: "FAIL_EVALUABLE_FLOOR_95",
+            reason: "evaluable below 95/100 floor (global={g_eval}, min_country={min_eval})",
+            total_slots: total_slots,
+            country_count: 15,
+            global_evaluable: g_eval,
+            global_pass_bps: g_bps,
+            equal_country_mean_bps: mean_bps,
+            worst_country_id: worst_id,
+            worst_country_pass_bps: worst_bps,
+            min_country_evaluable: min_eval
+        )
+    if g_bps < 9800:
+        return CountrySlotLedgerReport(
+            verdict: "FAIL_GLOBAL_PASS_FLOOR_98",
+            reason: "global pass_bps {g_bps} < 9800",
+            total_slots: total_slots,
+            country_count: 15,
+            global_evaluable: g_eval,
+            global_pass_bps: g_bps,
+            equal_country_mean_bps: mean_bps,
+            worst_country_id: worst_id,
+            worst_country_pass_bps: worst_bps,
+            min_country_evaluable: min_eval
+        )
+    if worst_bps < 9500:
+        return CountrySlotLedgerReport(
+            verdict: "FAIL_COUNTRY_PASS_FLOOR_95",
+            reason: "worst country {worst_id} pass_bps {worst_bps} < 9500",
+            total_slots: total_slots,
+            country_count: 15,
+            global_evaluable: g_eval,
+            global_pass_bps: g_bps,
+            equal_country_mean_bps: mean_bps,
+            worst_country_id: worst_id,
+            worst_country_pass_bps: worst_bps,
+            min_country_evaluable: min_eval
+        )
+
+    CountrySlotLedgerReport(
+        verdict: "PASS",
+        reason: "",
+        total_slots: total_slots,
+        country_count: 15,
+        global_evaluable: g_eval,
+        global_pass_bps: g_bps,
+        equal_country_mean_bps: mean_bps,
+        worst_country_id: worst_id,
+        worst_country_pass_bps: worst_bps,
+        min_country_evaluable: min_eval
+    )
+
+@allow(primitive_api)  # Evaluates synthetic boolean/count negative-control failure signals
+pub fn evaluate_negative_control_probe(
+    control_id: text,
+    frame_nonblank: bool,
+    style_applied: bool,
+    script_effect: bool,
+    click_effect: bool,
+    action_count: i64,
+    epoch_bound: bool,
+    paint_tier: text,
+    readiness_real: bool,
+    process_alive: bool
+) -> text:
+    """Enforce Section 6.5 negative controls: each defect must fail its assigned assertion."""
+    if not frame_nonblank:
+        return "FAIL_BLANK_FRAME:assert_nonblank_presented_frame"
+    if not style_applied:
+        return "FAIL_MISSING_STYLESHEET:assert_computed_style_applied"
+    if not script_effect:
+        return "FAIL_SKIPPED_SCRIPT:assert_script_side_effect_recorded"
+    if not click_effect:
+        return "FAIL_SWALLOWED_CLICK:assert_click_postcondition_observed"
+    if action_count != 1:
+        return "FAIL_DUPLICATE_HANDLER:assert_single_action_execution"
+    if not epoch_bound:
+        return "FAIL_STALE_FRAME:assert_frame_epoch_bound"
+    if paint_tier != BROWSER_GPU_TIER_GPU_DIRECT:
+        return "FAIL_CPU_UPLOAD:assert_hardware_gpu_paint_tier"
+    if not readiness_real:
+        return "FAIL_FABRICATED_READINESS:assert_semantic_and_visual_readiness"
+    if not process_alive:
+        return "FAIL_RENDERER_CRASH:assert_process_liveness_and_recovery"
+    if control_id != "":
+        return "UNEXPECTED_PASS:{control_id}"
+    "PASS"
+
+pub fn verify_all_nine_negative_controls() -> text:
+    val c1 = evaluate_negative_control_probe("blank_frame", false, true, true, true, 1, true, BROWSER_GPU_TIER_GPU_DIRECT, true, true)
+    val c2 = evaluate_negative_control_probe("missing_stylesheet", true, false, true, true, 1, true, BROWSER_GPU_TIER_GPU_DIRECT, true, true)
+    val c3 = evaluate_negative_control_probe("skipped_script", true, true, false, true, 1, true, BROWSER_GPU_TIER_GPU_DIRECT, true, true)
+    val c4 = evaluate_negative_control_probe("swallowed_click", true, true, true, false, 1, true, BROWSER_GPU_TIER_GPU_DIRECT, true, true)
+    val c5 = evaluate_negative_control_probe("duplicate_handler", true, true, true, true, 2, true, BROWSER_GPU_TIER_GPU_DIRECT, true, true)
+    val c6 = evaluate_negative_control_probe("stale_frame", true, true, true, true, 1, false, BROWSER_GPU_TIER_GPU_DIRECT, true, true)
+    val c7 = evaluate_negative_control_probe("cpu_upload", true, true, true, true, 1, true, BROWSER_GPU_TIER_CPU_UPLOAD, true, true)
+    val c8 = evaluate_negative_control_probe("fabricated_readiness", true, true, true, true, 1, true, BROWSER_GPU_TIER_GPU_DIRECT, false, true)
+    val c9 = evaluate_negative_control_probe("renderer_crash", true, true, true, true, 1, true, BROWSER_GPU_TIER_GPU_DIRECT, true, false)
+
+    if c1 != "FAIL_BLANK_FRAME:assert_nonblank_presented_frame": return "BAD_C1:{c1}"
+    if c2 != "FAIL_MISSING_STYLESHEET:assert_computed_style_applied": return "BAD_C2:{c2}"
+    if c3 != "FAIL_SKIPPED_SCRIPT:assert_script_side_effect_recorded": return "BAD_C3:{c3}"
+    if c4 != "FAIL_SWALLOWED_CLICK:assert_click_postcondition_observed": return "BAD_C4:{c4}"
+    if c5 != "FAIL_DUPLICATE_HANDLER:assert_single_action_execution": return "BAD_C5:{c5}"
+    if c6 != "FAIL_STALE_FRAME:assert_frame_epoch_bound": return "BAD_C6:{c6}"
+    if c7 != "FAIL_CPU_UPLOAD:assert_hardware_gpu_paint_tier": return "BAD_C7:{c7}"
+    if c8 != "FAIL_FABRICATED_READINESS:assert_semantic_and_visual_readiness": return "BAD_C8:{c8}"
+    if c9 != "FAIL_RENDERER_CRASH:assert_process_liveness_and_recovery": return "BAD_C9:{c9}"
+    "PASS"

@@ -1,0 +1,257 @@
+# Bounded TCP protocol and client for Simple Orchestrator <-> Caret Suite sessions.
+#
+# Uses line-count framing over `TcpStream.read_line_bounded` (never unbounded
+# `read_line`) and canonical SDN payloads. Both server and client validate
+# host/server configuration through `server_selection_v1` (`host.sdn` ->
+# `servers.sdn`) for request metadata. The TCP transport is same-host loopback.
+
+use std.nogc_sync_mut.sosix.host.{env_get, sosix_file_exists, file_read_regular_no_follow_bounded,
+    file_atomic_write, dir_create_all, sosix_platform_name}
+use std.nogc_sync_mut.sosix.host.{set_permissions}
+use std.nogc_sync_mut.fs.host_path.{host_path_is_absolute, host_path_canonical_for}
+use std.nogc_sync_mut.io.tcp.{TcpStream}
+use app.orchestrator.validation.OrchestratorValidationReplyV1
+use app.orchestrator.server_command_v1.server_selection_v1
+# The pure field codec lives in a leaf so readers of a reply need not load
+# this module's server/validation closure (774 modules; see caret_session_codec_v1).
+pub use app.orchestrator.caret_session_codec_v1.{orchestrator_caret_parse_dict_v1,
+    orchestrator_caret_str_v1, orchestrator_caret_int_v1, orchestrator_caret_bool_v1,
+    orchestrator_caret_arr_v1}
+use std.common.sdn.value.SdnValue
+use std.common.sdn.encode.sdn_encode_canonical
+
+pub struct OrchestratorCaretServerInfoV1:
+    controller_id: text
+    state_root: text
+    listen_addr: text
+    token: text
+    pid: i64
+    session: text
+    server_name: text
+    context_name: text
+
+# Process exit code matches `OrchestratorValidationReplyV1.exit_code` (`i64`).
+@allow(primitive_api)
+pub fn orchestrator_caret_error_reply_v1(code: text, exit_code: i64) -> OrchestratorValidationReplyV1:
+    val fields: Dict<text, SdnValue> = {
+        "version": SdnValue.Int(1),
+        "kind": SdnValue.String("orchestrator-caret-reply"),
+        "ok": SdnValue.Bool(false),
+        "status": SdnValue.String("error"),
+        "code": SdnValue.String(code)
+    }
+    OrchestratorValidationReplyV1(exit_code: exit_code,
+        output: sdn_encode_canonical(SdnValue.Dict(fields)) + "\n")
+
+pub fn orchestrator_caret_join_path_for_v1(base: text, leaf: text, platform: text) -> text:
+    val plat_low = platform.trim().lower()
+    var norm = host_path_canonical_for(base, plat_low)
+    while norm.byte_len() > 1 and norm.ends_with("/"):
+        if plat_low == "windows" and norm.byte_len() == 3 and norm.ends_with(":/"):
+            break
+        norm = norm.substring(0, norm.byte_len() - 1)
+    if leaf == "":
+        return norm
+    val clean_leaf = if leaf.starts_with("/"): leaf.substring(1, leaf.byte_len()) else: leaf
+    if norm == "" or norm.ends_with("/"):
+        return norm + clean_leaf
+    norm + "/" + clean_leaf
+
+pub fn orchestrator_caret_join_path_v1(base: text, leaf: text) -> text:
+    orchestrator_caret_join_path_for_v1(base, leaf, sosix_platform_name())
+
+pub fn orchestrator_caret_write_frame_v1(stream: TcpStream, payload: text) -> Result<bool, text>:
+    val normalized = if payload.ends_with("\n"): payload else: payload + "\n"
+    var line_count = 0
+    var line_bytes = 0
+    for idx in 0..normalized.byte_len():
+        if normalized.byte_at(idx) == 10u8:
+            if line_bytes + 1 > 65536:
+                return Err("orchestrator-caret-frame-line-too-long")
+            line_count = line_count + 1
+            line_bytes = 0
+        else:
+            line_bytes = line_bytes + 1
+    if line_count <= 0 or line_count > 4096:
+        return Err("orchestrator-caret-frame-lines-invalid")
+    val frame = line_count.to_text() + "\n" + normalized
+    val total = frame.byte_len()
+    var offset: i64 = 0
+    while offset < total:
+        match stream.write_text_partial(frame.substring(offset, total)):
+            case Ok(written):
+                if written <= 0:
+                    return Err("orchestrator-caret-write-failed")
+                offset = offset + written
+            case Err(_):
+                return Err("orchestrator-caret-write-failed")
+    Ok(true)
+
+pub fn orchestrator_caret_read_frame_v1(stream: TcpStream) -> Result<text, text>:
+    val header = match stream.read_line_bounded(64):
+        case Ok(line): line.trim()
+        case Err(_): return Err("orchestrator-caret-read-header-failed")
+    val count = header.to_int() ?? 0
+    if count <= 0 or count > 4096 or header != count.to_text():
+        return Err("orchestrator-caret-frame-count-invalid")
+    var out = ""
+    var total_bytes: i64 = 0
+    var i = 0
+    while i < count:
+        match stream.read_line_bounded(65536):
+            case Ok(line):
+                total_bytes = total_bytes + line.byte_len()
+                if total_bytes > 262144:
+                    return Err("orchestrator-caret-frame-too-large")
+                out = out + line
+            case Err(_): return Err("orchestrator-caret-read-body-failed")
+        i = i + 1
+    Ok(out)
+
+pub fn orchestrator_caret_server_info_save_v1(runtime_dir: text,
+        info: OrchestratorCaretServerInfoV1) -> bool:
+    val clean_dir = orchestrator_caret_join_path_v1(runtime_dir, "")
+    dir_create_all(clean_dir)
+    val _pdir = set_permissions(clean_dir, 0o700)
+    val fields: Dict<text, SdnValue> = {
+        "version": SdnValue.Int(1),
+        "kind": SdnValue.String("orchestrator-caret-server"),
+        "controllerId": SdnValue.String(info.controller_id),
+        "stateRoot": SdnValue.String(info.state_root),
+        "listenAddr": SdnValue.String(info.listen_addr),
+        "token": SdnValue.String(info.token),
+        "pid": SdnValue.Int(info.pid),
+        "session": SdnValue.String(info.session),
+        "serverName": SdnValue.String(info.server_name),
+        "contextName": SdnValue.String(info.context_name)
+    }
+    val path = orchestrator_caret_join_path_v1(clean_dir, "server.sdn")
+    val ok = file_atomic_write(path, sdn_encode_canonical(SdnValue.Dict(fields)) + "\n")
+    val _pfile = set_permissions(path, 0o600)
+    ok
+
+# reason: A listen address is the host:port text that TcpListener.bind and connect_timeout take.
+@allow(primitive_api)
+pub fn orchestrator_caret_loopback_addr_valid_v1(addr: text) -> bool:
+    # caret-serve binds 127.0.0.1:0 and publishes the assigned port.
+    val prefix = "127.0.0.1:"
+    if not addr.starts_with(prefix) or addr.byte_len() > prefix.byte_len() + 5:
+        return false
+    val port_text = addr.substring(prefix.byte_len(), addr.byte_len())
+    val port = port_text.to_int() ?? 0
+    port >= 1 and port <= 65535 and port_text == port.to_text()
+
+pub fn orchestrator_caret_server_info_load_v1(runtime_dir: text) -> Result<OrchestratorCaretServerInfoV1, text>:
+    if not host_path_is_absolute(runtime_dir):
+        return Err("orchestrator-caret-runtime-dir-invalid")
+    val path = orchestrator_caret_join_path_v1(runtime_dir, "server.sdn")
+    if not sosix_file_exists(path):
+        return Err("orchestrator-caret-server-not-running")
+    val raw = file_read_regular_no_follow_bounded(path, 16384)
+    if raw.is_err():
+        return Err("orchestrator-caret-server-info-unreadable")
+    val d = orchestrator_caret_parse_dict_v1(raw.unwrap())?
+    if (orchestrator_caret_int_v1(d, "version", 0) != 1 or
+            orchestrator_caret_str_v1(d, "kind") != "orchestrator-caret-server"):
+        return Err("orchestrator-caret-server-info-invalid")
+    val listen_addr = orchestrator_caret_str_v1(d, "listenAddr")
+    if not orchestrator_caret_loopback_addr_valid_v1(listen_addr):
+        return Err("orchestrator-caret-listen-address-invalid")
+    Ok(OrchestratorCaretServerInfoV1(
+        controller_id: orchestrator_caret_str_v1(d, "controllerId"),
+        state_root: orchestrator_caret_str_v1(d, "stateRoot"),
+        listen_addr: listen_addr,
+        token: orchestrator_caret_str_v1(d, "token"),
+        pid: orchestrator_caret_int_v1(d, "pid", -1),
+        session: orchestrator_caret_str_v1(d, "session"),
+        server_name: orchestrator_caret_str_v1(d, "serverName"),
+        context_name: orchestrator_caret_str_v1(d, "contextName")
+    ))
+
+pub fn orchestrator_caret_client_call_v1(runtime_dir: text, config_arg: text,
+        action: text, target: text, args: [text]) -> Result<text, text>:
+    val cfg = if config_arg == "": "-" else: config_arg
+    val selected = server_selection_v1(["server-resolve", cfg, "caret", "-", "-", "host"])?
+    val info = orchestrator_caret_server_info_load_v1(runtime_dir)?
+    val stream = match TcpStream.connect_timeout(info.listen_addr, 10000):
+        case Ok(s): s
+        case Err(_): return Err("orchestrator-caret-connect-failed")
+    val _rt = stream.set_read_timeout(Some(10000))
+    val _wt = stream.set_write_timeout(Some(10000))
+    var arg_vals: [SdnValue] = []
+    for a in args:
+        arg_vals.push(SdnValue.String(a))
+    val req_fields: Dict<text, SdnValue> = {
+        "version": SdnValue.Int(1),
+        "kind": SdnValue.String("orchestrator-caret-request"),
+        "token": SdnValue.String(info.token),
+        "controllerId": SdnValue.String(info.controller_id),
+        "clientServer": SdnValue.String(selected.record.name),
+        "clientContext": SdnValue.String(selected.context),
+        "action": SdnValue.String(action),
+        "target": SdnValue.String(target),
+        "args": SdnValue.Array(arg_vals)
+    }
+    val payload = sdn_encode_canonical(SdnValue.Dict(req_fields)) + "\n"
+    val wrote = orchestrator_caret_write_frame_v1(stream, payload)
+    if wrote.is_err():
+        val _c = stream.close()
+        return Err(wrote.unwrap_err())
+    val reply = orchestrator_caret_read_frame_v1(stream)
+    val _c = stream.close()
+    reply
+
+pub fn orchestrator_caret_client_command_v1(args: [text]) -> OrchestratorValidationReplyV1:
+    # caret-client <runtime-dir> [--config <path|->] <action> [target_or_args...]
+    if args.len() < 3 or args[0] != "caret-client":
+        return orchestrator_caret_error_reply_v1("usage: caret-client <runtime-dir> [--config <file|->] <status|launch|inspect|send|crashed|relaunch|close|cleanup|shutdown> [args...]\n" +
+            "       caret-client <runtime-dir> [--config <file|->] cleanup-old [--apply]", 2)
+    val runtime_dir = args[1]
+    var config_arg = "-"
+    var idx = 2
+    if idx + 1 < args.len() and args[idx] == "--config":
+        config_arg = args[idx + 1]
+        idx = idx + 2
+    if idx >= args.len():
+        return orchestrator_caret_error_reply_v1("caret-client-action-required", 2)
+    val action = args[idx]
+    idx = idx + 1
+    var target = ""
+    var rest: [text] = []
+    if ["inspect", "close", "cleanup", "relaunch", "send"].contains(action):
+        if idx < args.len():
+            target = args[idx]
+            idx = idx + 1
+        while idx < args.len():
+            rest.push(args[idx])
+            idx = idx + 1
+    else:
+        while idx < args.len():
+            rest.push(args[idx])
+            idx = idx + 1
+    if ["close", "cleanup", "relaunch", "send"].contains(action) and target == "":
+        return orchestrator_caret_error_reply_v1("caret-client-target-required", 2)
+    if action == "cleanup" and rest.len() != 0:
+        return orchestrator_caret_error_reply_v1("caret-client-cleanup-extra-arguments", 2)
+    if action == "cleanup-old" and (rest.len() > 1 or (rest.len() == 1 and rest[0] != "--apply")):
+        return orchestrator_caret_error_reply_v1("usage: caret-client <runtime-dir> cleanup-old [--apply]", 2)
+    if action == "launch" and rest.len() == 0:
+        return orchestrator_caret_error_reply_v1("caret-client-launch-spec-required", 2)
+    match orchestrator_caret_client_call_v1(runtime_dir, config_arg, action, target, rest):
+        case Err(reason): orchestrator_caret_error_reply_v1(reason, 1)
+        case Ok(reply_text):
+            match orchestrator_caret_parse_dict_v1(reply_text):
+                case Err(reason): orchestrator_caret_error_reply_v1(reason, 1)
+                case Ok(d):
+                    val code = if orchestrator_caret_bool_v1(d, "ok"): 0 else: 1
+                    OrchestratorValidationReplyV1(exit_code: code, output: reply_text)
+
+export OrchestratorCaretServerInfoV1
+export orchestrator_caret_error_reply_v1, orchestrator_caret_parse_dict_v1
+export orchestrator_caret_str_v1, orchestrator_caret_int_v1
+export orchestrator_caret_bool_v1, orchestrator_caret_arr_v1
+export orchestrator_caret_join_path_for_v1, orchestrator_caret_join_path_v1
+export orchestrator_caret_write_frame_v1, orchestrator_caret_read_frame_v1
+export orchestrator_caret_server_info_save_v1, orchestrator_caret_server_info_load_v1
+export orchestrator_caret_loopback_addr_valid_v1
+export orchestrator_caret_client_call_v1, orchestrator_caret_client_command_v1

@@ -1,0 +1,697 @@
+# Core Interpreter — Module Path Resolution
+#
+# Resolves `use` statement module names to filesystem paths.
+# Split from module_loader.spl for file-size compliance.
+#
+# Key responsibilities:
+# 1. Resolve dotted module names (std.string → src/lib/text.spl)
+# 2. Handle numbered directory resolution (NN.name pattern)
+# 3. Unit-system path resolution (unit.X → src/unit/org/X.spl)
+# 4. Library subdirectory search (lib/* GC family directories)
+#
+# Module Path Resolution (in order):
+# 1. Local directory (relative to current file)
+# 2. SIMPLE_LIB environment variable path
+# 3. Fallback to src/lib/ (standard library)
+
+use std.common.path_pure.to_slash
+
+@unsafe(reason: "raw platform path-join ABI", capabilities: [ffi])
+extern fn rt_path_join(base: text, rel: text) -> text
+@unsafe(reason: "raw platform dirname ABI", capabilities: [ffi])
+extern fn rt_path_dirname(path: text) -> text
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _sffi_path_join", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+@always_inline
+fn _sffi_path_join(base: text, rel: text) -> text:
+    # rt_path_join (Rust's std::path::Path::join) inserts the PLATFORM
+    # separator between components -- on Windows that is `\`, even when the
+    # inputs already use `/`. Every caller in this module, every test
+    # fixture, and every path literal elsewhere in the tree assume `/`
+    # (interp_module_resolve_windows_backslash_mix_2026-09-20), so a Windows
+    # host silently returns mixed-separator paths ("caller-b\file.spl")
+    # that fail plain `==` comparison against a `/`-built expectation.
+    # Normalize the join result to `/` here so this resolver's output is
+    # platform-independent without touching the native extern.
+    val joined =
+        unsafe(capabilities: [ffi]):
+            rt_path_join(base, rel)
+    to_slash(joined)
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _sffi_path_dirname", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+@always_inline
+fn _sffi_path_dirname(path: text) -> text:
+    unsafe(capabilities: [ffi]):
+        rt_path_dirname(path)
+
+use compiler.common.source_root_resolution.{SOURCE_ROOT_STD_FAMILY_ORDER_ALL_V1, source_root_resolve_git_symlink_dir_v1, source_root_resolve_git_symlink_file_v1}
+use std.io_runtime.{dir_list_or_empty, file_exists, dir_exists}
+use std.io_runtime.{env_get_opt}
+use std.nogc_sync_mut.io.process_ops.{eprint}
+use std.nogc_async_mut.sffi.transient.{transient_promote}
+
+# Failed-existence-probe evidence is owned only by the rt_file_exists facade.
+# The resolver neither increments a local counter nor calls a syscall worker.
+# Native C/Rust providers drain atomic in-flight calls; pure-Simple interpreter
+# parity is explicitly single-thread and fail-closed (negative token errors).
+
+# ===== Module Path Resolution =====
+
+# Cache resolved module paths to avoid repeated filesystem probing.
+# Cache: "len(module_name):module_name|current_file" -> resolved path.
+#
+# There used to also be a module-name-only "fast cache" for std./lib./
+# compiler./app./unit.-prefixed names, on the assumption that those resolve
+# identically regardless of caller. That assumption is false: a caller-local
+# override candidate (e.g. a sibling `io.spl` shadowing `std.io`) is checked
+# ahead of the stdlib fallback in `_resolve_module_path_uncached`, so caching
+# by module name alone let caller A's stdlib hit leak into caller B's lookup
+# even when caller B has its own local override
+# (interp_module_resolve_cache_key_collision_2026-09-20). Removed rather than
+# scoped, since the whole premise of a caller-independent fast path is wrong.
+var _interp_module_cache: {text: text} = {}
+var _interp_module_uncached_count: i64 = 0
+var _simple_lib_cached_ready: bool = false
+var _simple_lib_cached: text = ""
+var _dir_list_cache: Dict<text, [text]> = {}
+var _dir_exists_cache: Dict<text, bool> = {}
+var _numbered_dir_cache: Dict<text, text> = {}
+var _segment_dirs_cache: Dict<text, [text]> = {}
+var _lib_seg_to_families: Dict<text, [text]> = {}
+var _lib_family_index_ready: bool = false
+var _lib_family_index_nonempty: bool = false
+# Set on every memo write. A lookup inside a caller-owned transient scope grows
+# these process-lived memos with scope-born entries; that owner promotes them
+# (module_loader_resolve_promote_transient_owner_v1) before its scope ends.
+var _resolve_owner_dirty_v1: bool = false
+
+# Invalidation contract: `_interp_module_cache`, `_simple_lib_cached`, directory
+# listing caches, and `_lib_seg_to_families` live for one cache epoch. Code
+# that mutates `SIMPLE_LIB` or creates new `std.*`/`lib.*` files mid-process
+# MUST call `module_resolve_cache_reset()` (or `module_loader_init()`).
+pub fn module_resolve_cache_reset():
+    _resolve_owner_dirty_v1 = true
+    _interp_module_cache = {}
+    _interp_module_uncached_count = 0
+    _simple_lib_cached_ready = false
+    _simple_lib_cached = ""
+    _dir_list_cache = {}
+    _dir_exists_cache = {}
+    _numbered_dir_cache = {}
+    _segment_dirs_cache = {}
+    _lib_seg_to_families = {}
+    _lib_family_index_ready = false
+    _lib_family_index_nonempty = false
+
+fn _get_simple_lib_cached() -> text:
+    if not _simple_lib_cached_ready:
+        _resolve_owner_dirty_v1 = true
+        _simple_lib_cached = env_get_opt("SIMPLE_LIB") ?? ""
+        _simple_lib_cached_ready = true
+    _simple_lib_cached
+
+pub fn resolve_simple_lib_cached() -> text:
+    _get_simple_lib_cached()
+
+fn _dir_exists_cached(dir: text) -> bool:
+    if dir == "":
+        return false
+    if _dir_exists_cache.has(dir):
+        return _dir_exists_cache[dir]
+    val ok = dir_exists(dir)
+    _resolve_owner_dirty_v1 = true
+    _dir_exists_cache[dir] = ok
+    ok
+
+fn _dir_list_cached(dir: text) -> [text]:
+    if dir == "":
+        return []
+    if _dir_list_cache.has(dir):
+        return _dir_list_cache[dir]
+    _resolve_owner_dirty_v1 = true
+    if not _dir_exists_cached(dir):
+        val empty: [text] = []
+        _dir_list_cache[dir] = empty
+        return empty
+    val entries = dir_list_or_empty(dir)
+    _dir_list_cache[dir] = entries
+    entries
+
+fn _ensure_lib_family_index(lib_dir: text):
+    if _lib_family_index_ready:
+        return
+    _lib_family_index_ready = true
+    _lib_family_index_nonempty = false
+    _resolve_owner_dirty_v1 = true
+    if not _dir_exists_cached(lib_dir):
+        return
+    for fam in SOURCE_ROOT_STD_FAMILY_ORDER_ALL_V1:
+        val fam_dir = _sffi_path_join(lib_dir, fam)
+        val entries = _dir_list_cached(fam_dir)
+        for entry in entries:
+            var fams = if _lib_seg_to_families.has(entry): _lib_seg_to_families[entry] else: []
+            fams.push(fam)
+            _lib_seg_to_families[entry] = fams
+            _lib_family_index_nonempty = true
+
+fn _resolve_lib_families(lib_dir: text, lib_subpath: text) -> text:
+    if lib_dir == "src/lib":
+        _ensure_lib_family_index(lib_dir)
+        if _lib_family_index_nonempty:
+            val slash_pos = lib_subpath.index_of("/")
+            val top_seg = if slash_pos >= 0: lib_subpath.substring(0, slash_pos) else: lib_subpath
+            if not _lib_seg_to_families.has(top_seg):
+                return ""
+            for fam in _lib_seg_to_families[top_seg]:
+                val cand = _sffi_path_join(lib_dir, _sffi_path_join(fam, lib_subpath))
+                if file_exists(cand):
+                    return cand
+            return ""
+    for fam in SOURCE_ROOT_STD_FAMILY_ORDER_ALL_V1:
+        val cand = _sffi_path_join(lib_dir, _sffi_path_join(fam, lib_subpath))
+        if file_exists(cand):
+            return cand
+    ""
+
+fn module_resolve_uncached_count() -> i64:
+    _interp_module_uncached_count
+
+# Called only by a paused transient-scope owner, before it ends the scope.
+# Retains every memo entry born in that scope. A no-op when nothing was
+# written since the last promotion. Rows a different, already-ended scope left
+# behind are skipped by the runtime (they are no longer registered).
+# reason: runtime promotion success flag, same contract as the other *_promote_transient_owner fns
+@allow(primitive_api)
+pub fn module_loader_resolve_promote_transient_owner_v1() -> bool:
+    if not _resolve_owner_dirty_v1: return true
+    val ok = transient_promote(_interp_module_cache) and
+        transient_promote(_simple_lib_cached) and
+        transient_promote(_dir_list_cache) and
+        transient_promote(_dir_exists_cache) and
+        transient_promote(_numbered_dir_cache) and
+        transient_promote(_segment_dirs_cache) and
+        transient_promote(_lib_seg_to_families)
+    if ok: _resolve_owner_dirty_v1 = false
+    ok
+
+fn resolve_module_path(module_name: text, current_file: text) -> text:
+    # Full path: composite key for relative imports.
+    # NOTE: a bare `module_name + "|" + current_file` join is not injective --
+    # ("left|right", CALLER_A) and ("left", "right|" + CALLER_A) both produce
+    # "left|right|" + CALLER_A, aliasing two distinct lookups onto one cache
+    # entry (interp_module_resolve_cache_key_collision_2026-09-20). Prefixing
+    # with module_name's length pins the split point unambiguously, so no
+    # separator choice can be smuggled across the boundary by either operand.
+    val cache_key = module_name.byte_len().to_text() + ":" + module_name + "|" + current_file
+    if _interp_module_cache.has(cache_key):
+        return _interp_module_cache[cache_key] ?? ""
+    _interp_module_uncached_count = _interp_module_uncached_count + 1
+    _resolve_owner_dirty_v1 = true
+    val result = _resolve_module_path_uncached(module_name, current_file)
+    _interp_module_cache[cache_key] = result
+    result
+
+fn _replace_text(value: text, from: text, to: text) -> text:
+    if from == "":
+        return value
+    if not value.contains(from):
+        return value
+    value.replace(from, to)
+
+fn _domain_to_dir(domain: text) -> text:
+    _replace_text(value: domain, from: "-", to: "_")
+
+fn _interp_path_parent(path: text) -> text:
+    val slash = path.last_index_of("/")
+    if slash <= 0:
+        return path
+    path.substring(0, slash)
+
+fn _resolve_project_relative_path(current_dir: text, relative_path: text) -> text:
+    var probe_dir = current_dir
+    for _unused in 0..10:
+        val candidate = _sffi_path_join(probe_dir, relative_path)
+        if file_exists(candidate):
+            return candidate
+
+        val parent = _interp_path_parent(probe_dir)
+        if parent == probe_dir:
+            break
+        probe_dir = parent
+    val sym_parts = _split_rel_module_parts(relative_path)
+    if sym_parts.len() > 0:
+        var sym_probe = current_dir
+        for _unused in 0..10:
+            val sym_hit = source_root_resolve_git_symlink_file_v1(sym_probe, sym_parts, ".spl")
+            if sym_hit != "":
+                return sym_hit
+            val sym_parent = _interp_path_parent(sym_probe)
+            if sym_parent == sym_probe:
+                break
+            sym_probe = sym_parent
+    ""
+
+fn _split_rel_module_parts(relative_path: text) -> [text]:
+    val stem = if relative_path.ends_with(".spl"):
+        relative_path.substring(0, relative_path.byte_len() - 4)
+    else:
+        relative_path
+    if stem == "":
+        return []
+    stem.split("/")
+
+fn _resolve_git_symlink_fallback(current_dir: text, simple_lib: text, relative_path: text, is_global_namespace: bool) -> text:
+    val rel_parts = _split_rel_module_parts(relative_path)
+    if rel_parts.len() == 0:
+        return ""
+    val local_sym = source_root_resolve_git_symlink_file_v1(current_dir, rel_parts, ".spl")
+    if local_sym != "":
+        return local_sym
+    if simple_lib != "":
+        val lib_sym = source_root_resolve_git_symlink_file_v1(simple_lib, rel_parts, ".spl")
+        if lib_sym != "":
+            return lib_sym
+    val src_sym = source_root_resolve_git_symlink_file_v1("src", rel_parts, ".spl")
+    if src_sym != "":
+        return src_sym
+    if not is_global_namespace:
+        val bare_lib_sym = source_root_resolve_git_symlink_file_v1("src/lib", rel_parts, ".spl")
+        if bare_lib_sym != "":
+            return bare_lib_sym
+    if rel_parts.len() >= 2 and rel_parts[0] == "lib":
+        val sub_parts = rel_parts[1..]
+        for fam in SOURCE_ROOT_STD_FAMILY_ORDER_ALL_V1:
+            val fam_sym = source_root_resolve_git_symlink_file_v1("src/lib/" + fam, sub_parts, ".spl")
+            if fam_sym != "":
+                return fam_sym
+    ""
+
+fn _normalize_type_relative_path(module_name: text) -> text:
+    if module_name.contains("/"):
+        val explicit = module_name.split("/")
+        if explicit.len() >= 2 and explicit[0].contains("-"):
+            return _sffi_path_join(
+                _sffi_path_join("type", _domain_to_dir(explicit[0])),
+                explicit[1..].join("/")
+            ) + ".spl"
+
+    if not module_name.contains("."):
+        return _sffi_path_join(
+            _sffi_path_join("type", _domain_to_dir("simple-lang")),
+            module_name
+        ) + ".spl"
+
+    ""
+
+# Unit library root. "" override = auto: `src/unit` under the cwd (repo root),
+# else derived from $SIMPLE_LIB, the same anchor stdlib resolution uses.
+# Unresolvable -> "" so callers fail closed instead of reading an empty
+# cwd-relative listing. Tests may set an explicit override.
+var unit_library_root_override: text = ""
+
+pub fn unit_library_root_from_simple_lib(simple_lib: text) -> text:
+    """Unit root for a $SIMPLE_LIB value: canonical `<root>/src` -> `<src>/unit`
+    (stdlib joins `lib/...` onto it); secondary `<src>/lib` -> sibling
+    `<src>/unit`. "" when neither exists."""
+    var lib = to_slash(simple_lib)
+    while lib.ends_with("/"):
+        lib = lib.substring(0, lib.byte_len() - 1)
+    if lib == "":
+        return ""
+    val direct = lib + "/unit"
+    if file_exists(direct):
+        return direct
+    if lib.ends_with("/lib"):
+        val sibling = _interp_path_parent(lib) + "/unit"
+        if file_exists(sibling):
+            return sibling
+    ""
+
+fn _unit_library_root_auto() -> text:
+    if file_exists("src/unit"):
+        return "src/unit"
+    unit_library_root_from_simple_lib(_get_simple_lib_cached())
+
+pub fn unit_library_root_get() -> text:
+    """Existing unit library root, or "" when it cannot be found."""
+    if unit_library_root_override != "":
+        if file_exists(unit_library_root_override):
+            return unit_library_root_override
+        return ""
+    _unit_library_root_auto()
+
+pub fn unit_library_root_set(dir: text):
+    """Explicit root (tests); "" restores auto resolution."""
+    unit_library_root_override = dir
+
+fn resolve_unit_path(tail: [text]) -> text:
+    """Resolve `unit.<...>` import tail to a concrete src/unit/ file path.
+
+    Rules (see sstack unit-system-consolidation §2 Import Resolver):
+      * If tail[0] is `simple-lang` or `simple-lang.com` → org = `simple-lang`, drop it.
+      * Else if an org dir exists at `src/unit/<tail[0]>[.com]/` → use that org.
+      * Else → default org `simple-lang`, keep full tail.
+    A mid-path `.com` segment is stripped.
+    Both `src/unit/<org>/` and `src/unit/<org>.com/` are tried.
+    Each final segment is tried as `<name>.spl` then `<name>/__init__.spl`.
+    Returns the first existing path, or "" on miss."""
+    if tail.len() == 0:
+        return ""
+    val unit_root = unit_library_root_get()
+    if unit_root == "":
+        return ""
+    var org: text = "simple-lang"
+    var rest: [text] = tail
+    val first = tail[0]
+    if first == "simple-lang" or first == "simple-lang.com":
+        org = "simple-lang"
+        rest = tail[1..]
+    else:
+        val direct_dir = _sffi_path_join(unit_root, first)
+        val com_dir = _sffi_path_join(unit_root, first + ".com")
+        if file_exists(direct_dir) or file_exists(com_dir):
+            org = first
+            rest = tail[1..]
+    # Strip a leading "com" segment mid-path (tolerates `unit.acme.com.robotics`).
+    if rest.len() >= 1 and rest[0] == "com":
+        rest = rest[1..]
+
+    val hit = _resolve_unit_in_org(unit_root, org, rest)
+    if hit != "" or org == "simple-lang":
+        return hit
+    # An org dir named like a simple-lang family: fall back to the family path
+    # (unit_scope reports the case where both exist as ambiguous).
+    _resolve_unit_in_org(unit_root, "simple-lang", tail)
+
+fn _resolve_unit_in_org(unit_root: text, org: text, rest: [text]) -> text:
+    val org_bare = _sffi_path_join(unit_root, org)
+    val org_com = _sffi_path_join(unit_root, org + ".com")
+    val joined = rest.join("/")
+
+    val cand1 = org_bare + "/" + joined + ".spl"
+    if file_exists(cand1):
+        return cand1
+    val cand2 = org_bare + "/" + joined + "/__init__.spl"
+    if file_exists(cand2):
+        return cand2
+    val cand3 = org_com + "/" + joined + ".spl"
+    if file_exists(cand3):
+        return cand3
+    val cand4 = org_com + "/" + joined + "/__init__.spl"
+    if file_exists(cand4):
+        return cand4
+    ""
+
+fn _resolve_module_path_uncached(module_name: text, current_file: text) -> text:
+    # Convert dotted name to file path
+    # std.string → std/text.spl
+    # app.io.mod → app/io/mod.spl
+    # compiler.frontend.X → compiler/10.frontend/X.spl (numbered dir support)
+    # unit.length.km → src/unit/simple-lang/length/km.spl (unit-system-consolidation)
+
+    val current_dir = _sffi_path_dirname(current_file)
+    # Parser-normalized relative imports retain a leading dot. Resolve the
+    # stripped path from the nearest ancestor of the importing file: `.types`
+    # finds a sibling, while `.string_core` from crypto/types.spl climbs one
+    # package level to common/string_core.spl. Never join the leading slash to
+    # the filesystem root.
+    if module_name.starts_with("."):
+        var relative_name = module_name
+        while relative_name.starts_with("."):
+            relative_name = relative_name[1:relative_name.len()]
+        if relative_name != "":
+            val relative_import = relative_name.split(".").join("/") + ".spl"
+            val relative_resolved = _resolve_project_relative_path(current_dir, relative_import)
+            if relative_resolved != "":
+                return relative_resolved
+    val type_relative_path = _normalize_type_relative_path(module_name)
+    if type_relative_path != "":
+        val type_path = _resolve_project_relative_path(current_dir, type_relative_path)
+        if type_path != "":
+            return type_path
+
+    # Split dotted module name into parts using array+join (avoids O(n²) concat)
+    var path_parts = module_name.split(".")
+
+    # Reject deprecated `std.ffi` — must use `std.sffi` instead
+    if path_parts.len() >= 2 and path_parts[0] == "std" and path_parts[1] == "ffi":
+        eprint("[error] `use std.ffi` is deprecated — use `use std.sffi` instead")
+        eprint("  hint: rename `std.ffi` → `std.sffi` in your import")
+        path_parts[1] = "sffi"
+
+    # Unit-system routing: `unit.<...>` → src/unit/<org>/<...>.spl
+    if path_parts.len() >= 2 and path_parts[0] == "unit":
+        val unit_path = resolve_unit_path(path_parts[1..])
+        if unit_path != "":
+            return unit_path
+
+    # Build relative path with / separator
+    var relative_path = path_parts.join("/") + ".spl"
+
+    # Bare library-internal imports are rooted at the nearest source root of
+    # the importing family. For example, from
+    # `.../nogc_sync_mut/src/testing/mock/prevention.spl`,
+    # `testing.mock.builder` resolves to the sibling source tree's
+    # `src/testing/mock/builder.spl`, not the repository root.
+    val is_global_namespace = relative_path.starts_with("std/") or relative_path.starts_with("lib/") or relative_path.starts_with("compiler/") or relative_path.starts_with("app/") or relative_path.starts_with("unit/")
+    if not is_global_namespace:
+        val family_relative = _resolve_project_relative_path(current_dir, relative_path)
+        if family_relative != "":
+            return family_relative
+
+    # Rewrite std/ → lib/ (std is a package alias, real code is in lib/)
+    if relative_path.starts_with("std/"):
+        relative_path = "lib" + relative_path.substring(3)
+
+    # Try resolution strategies:
+
+    # 1. Local directory (relative to current file)
+    val local_path = _sffi_path_join(current_dir, relative_path)
+    if file_exists(local_path):
+        return local_path
+
+    # 2. SIMPLE_LIB environment variable (memoized per cache epoch)
+    val simple_lib = _get_simple_lib_cached()
+    if simple_lib != "":
+        val lib_path = _sffi_path_join(simple_lib, relative_path)
+        if file_exists(lib_path):
+            return lib_path
+
+    # 3. Fallback to src/ directory
+    val src_path = _sffi_path_join("src", relative_path)
+    if file_exists(src_path):
+        return src_path
+
+    # Legacy bare imports may name a root stdlib facade (`import string`).
+    # Caller-relative/family owners above retain precedence; only a miss may
+    # use the actual root source file. Never synthesize a namespace from a
+    # facade's dependency or redirect explicitly qualified family imports.
+    if not is_global_namespace:
+        val bare_lib_path = _sffi_path_join(_sffi_path_join("src", "lib"), relative_path)
+        if file_exists(bare_lib_path):
+            return bare_lib_path
+
+    # 4. Try lib subdirectory search (lib/*/X for use std.X / use lib.X)
+    #    Uses pre-indexed top-level segment -> family mapping when available
+    #    to avoid probing all 10 families on misses.
+    if relative_path.starts_with("lib/"):
+        val lib_subpath = relative_path.substring(4)
+        val lib_dir = _sffi_path_join("src", "lib")
+        val family_hit = _resolve_lib_families(lib_dir, lib_subpath)
+        if family_hit != "":
+            return family_hit
+
+    # 5. Try numbered directory resolution (NN.name pattern)
+    val numbered_path = resolve_with_numbered_dirs("src", path_parts)
+    if numbered_path != "":
+        if file_exists(numbered_path):
+            return numbered_path
+
+    # 6. `_`-transparent folder fallback (underscore packages). A class file
+    #    moved into a `_ClassName/` folder resolves as if it still sat in the
+    #    parent folder, so siblings keep importing it by the original path. The
+    #    `_` folder is transparent and applies recursively to nested `_` folders.
+    #    ponytail: only runs after every normal strategy misses (rare/error path),
+    #    so it adds no cost to successful imports.
+    val np = path_parts.len()
+    if np >= 1:
+        val t_name = path_parts[np - 1]
+        var rel_parts = relative_path.split("/")
+        var rel_dirs: [text] = []
+        var ri: i64 = 0
+        val rn = rel_parts.len()
+        for rp in rel_parts:
+            if ri < rn - 1:
+                rel_dirs.push(rp)
+            ri = ri + 1
+        # a) relative to the importing file
+        val ta = _resolve_transparent(current_dir, rel_dirs, t_name)
+        if ta != "":
+            return ta
+        # b) under src/
+        val tb = _resolve_transparent("src", rel_dirs, t_name)
+        if tb != "":
+            return tb
+        # c) under src/lib/<family>/ for std./lib. imports
+        if rel_dirs.len() >= 1 and rel_dirs[0] == "lib":
+            var sub: [text] = []
+            var si: i64 = 0
+            for sp in rel_dirs:
+                if si >= 1:
+                    sub.push(sp)
+                si = si + 1
+            for fam in SOURCE_ROOT_STD_FAMILY_ORDER_ALL_V1:
+                var famparts: [text] = ["lib", fam]
+                for sp2 in sub:
+                    famparts.push(sp2)
+                val tc = _resolve_transparent("src", famparts, t_name)
+                if tc != "":
+                    return tc
+
+    val sym_hit = _resolve_git_symlink_fallback(current_dir, simple_lib, relative_path, is_global_namespace)
+    if sym_hit != "":
+        return sym_hit
+
+    # Return attempted path even if not found (will error later)
+    relative_path
+
+fn resolve_with_numbered_dirs(base: text, parts: [text]) -> text:
+    """Resolve dotted `parts` under `base` to an existing `.spl` file.
+
+    Each intermediate segment is tried as a direct child, as an `NN.segment`
+    numbered layer, and as a child nested inside a numbered layer
+    (`compiler.core.lexer` -> `src/compiler/10.frontend/core/lexer.spl`), with
+    backtracking. Returns "" when no candidate chain holds the file."""
+    val last_idx = parts.len() - 1
+    if last_idx < 0:
+        return ""
+    _resolve_dir_chain_leaf(base, parts, 0, last_idx, parts[last_idx], false)
+
+fn _numbered_dir_prefix_len(entry: text) -> i64:
+    """Length of the all-digit `NN` prefix of an `NN.name` entry, else 0."""
+    var dot_pos: i64 = -1
+    var ci: i64 = 0
+    for ch in entry:
+        if ch == "." and dot_pos == -1:
+            dot_pos = ci
+        ci = ci + 1
+    if dot_pos < 1 or dot_pos > 3:
+        return 0
+    for ch in entry.substring(0, dot_pos):
+        if ch < "0" or ch > "9":
+            return 0
+    dot_pos
+
+fn _segment_dirs_in_numbered_layers(parent: text, segment: text) -> [text]:
+    """Every `<parent>/NN.layer/<segment>` directory, sorted by path.
+
+    A package can live inside a numbered layer without being a layer itself:
+    `core` is `src/compiler/10.frontend/core`, not `src/compiler/NN.core`."""
+    val cache_key = parent.byte_len().to_text() + ":" + parent + "|" + segment
+    if _segment_dirs_cache.has(cache_key):
+        return _segment_dirs_cache[cache_key]
+    _resolve_owner_dirty_v1 = true
+    var found: [text] = []
+    if not _dir_exists_cached(parent):
+        _segment_dirs_cache[cache_key] = found
+        return found
+    for entry in _dir_list_cached(parent):
+        if _numbered_dir_prefix_len(entry) > 0:
+            val nested = _sffi_path_join(_sffi_path_join(parent, entry), segment)
+            if _dir_exists_cached(nested):
+                # Insert in sorted position: directory listing order is not
+                # guaranteed, and the first layer must win deterministically.
+                var sorted: [text] = []
+                var placed = false
+                for existing in found:
+                    if not placed and nested < existing:
+                        sorted.push(nested)
+                        placed = true
+                    sorted.push(existing)
+                if not placed:
+                    sorted.push(nested)
+                found = sorted
+    _segment_dirs_cache[cache_key] = found
+    found
+
+fn _resolve_dir_chain_leaf(current: text, parts: [text], depth: i64, dir_count: i64, name: text, transparent: bool) -> text:
+    """Walk `parts[depth..dir_count]` as directories under `current`, then
+    resolve `name` in the reached directory: as `name`.spl, or (when
+    `transparent`) inside its `_`-prefixed descendant folders. A candidate
+    directory whose subtree lacks the leaf is abandoned for the next one.
+    Returns an existing file path or ""."""
+    if depth >= dir_count:
+        if transparent:
+            return _find_transparent_file(current, name)
+        val file_path = _sffi_path_join(current, name + ".spl")
+        if file_exists(file_path):
+            return file_path
+        return ""
+    val part = parts[depth]
+    val direct = _sffi_path_join(current, part)
+    if _dir_exists_cached(direct):
+        val via_direct = _resolve_dir_chain_leaf(direct, parts, depth + 1, dir_count, name, transparent)
+        if via_direct != "":
+            return via_direct
+    elif file_exists(direct):
+        val sym_dir = source_root_resolve_git_symlink_dir_v1(direct)
+        if val Some(target_dir) = sym_dir:
+            val via_sym = _resolve_dir_chain_leaf(target_dir, parts, depth + 1, dir_count, name, transparent)
+            if via_sym != "":
+                return via_sym
+    val numbered = find_numbered_dir_interp(current, part)
+    if numbered != "":
+        val via_numbered = _resolve_dir_chain_leaf(numbered, parts, depth + 1, dir_count, name, transparent)
+        if via_numbered != "":
+            return via_numbered
+    for nested in _segment_dirs_in_numbered_layers(current, part):
+        val via_nested = _resolve_dir_chain_leaf(nested, parts, depth + 1, dir_count, name, transparent)
+        if via_nested != "":
+            return via_nested
+    ""
+
+fn find_numbered_dir_interp(parent: text, segment: text) -> text:
+    """Find NN.segment directory in parent. Returns path or empty string."""
+    val cache_key = parent.byte_len().to_text() + ":" + parent + "|" + segment
+    if _numbered_dir_cache.has(cache_key):
+        return _numbered_dir_cache[cache_key]
+    _resolve_owner_dirty_v1 = true
+    if not _dir_exists_cached(parent):
+        _numbered_dir_cache[cache_key] = ""
+        return ""
+
+    val entries = _dir_list_cached(parent)
+    for entry in entries:
+        val dot_pos = _numbered_dir_prefix_len(entry)
+        if dot_pos > 0 and entry.substring(dot_pos + 1) == segment:
+            val full_path = _sffi_path_join(parent, entry)
+            if _dir_exists_cached(full_path):
+                _numbered_dir_cache[cache_key] = full_path
+                return full_path
+    _numbered_dir_cache[cache_key] = ""
+    ""
+
+fn _find_transparent_file(dir: text, name: text) -> text:
+    """Search `dir`'s `_`-prefixed descendant folders (recursively) for
+    `name`.spl. A `_`-prefixed folder is a transparent package: its files
+    resolve as if they sat directly in `dir`. Returns path or ""."""
+    if not _dir_exists_cached(dir):
+        return ""
+    val entries = _dir_list_cached(dir)
+    for entry in entries:
+        if entry.starts_with("_"):
+            val tdir = _sffi_path_join(dir, entry)
+            if _dir_exists_cached(tdir):
+                val cand = _sffi_path_join(tdir, name + ".spl")
+                if file_exists(cand):
+                    return cand
+                val deeper = _find_transparent_file(tdir, name)
+                if deeper != "":
+                    return deeper
+    ""
+
+fn _resolve_transparent(base: text, dir_parts: [text], name: text) -> text:
+    """Walk `dir_parts` under `base` (same candidate chain as
+    resolve_with_numbered_dirs), then search `_`-transparent descendants for
+    `name`.spl. Empty `dir_parts` searches `base` itself."""
+    _resolve_dir_chain_leaf(base, dir_parts, 0, dir_parts.len(), name, true)

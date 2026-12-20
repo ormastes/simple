@@ -1,0 +1,84 @@
+# @req REQ-TRC-012 REQ-TRC-013
+# @cover src/app/bug/closure_testdb.spl
+use std.spec.{describe, it, expect, fail}
+use std.database.test_extended.source_revision.{TestSourceRevision}
+use test.helpers.closure_worker_fixture.{record_closure_worker_fixture}
+use std.common.traceability.test_query.{TestRunId}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_read, secure_temp_dir}
+use app.test_runner.nogc_sync_mut.test_db_compat.{RunnerTestDb}
+use app.bug.closure_testdb.{bug_closure_load_selected_runs_v1}
+use app.bug.closure_gate.{BackendIdV1, BugClosureCandidateV1, BugClosureDispositionV1,
+    BugClosurePolicyV1, BugClosureVerdictV1, BugIdV1, BugRunEvidenceV1, BugRunOutcomeV1,
+    BugRunPhaseV1, BugTestDbViewV1, ClosureRationaleV1, ReviewerIdV1, SnapshotDigestV1,
+    TestCaseIdV1, bug_closure_evaluate_v1}
+use app.bug.workaround_index.{WorkaroundCompleteness, WorkaroundIndex}
+
+val HEAD = "0123456789abcdef0123456789abcdef01234567"
+val PREVIOUS = "fedcba9876543210fedcba9876543210fedcba98"
+val UNRELATED = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+val REPRO = "test/repro_spec.spl"
+val PREVENTION = "test/prevention_spec.spl"
+val BACKEND = "interpreter"
+
+fn qualifies(runs: [app.bug.closure_gate.BugTestRunV1]) -> bool:
+    val bug = BugIdV1(value: "closure_two_files")
+    val head = SnapshotDigestV1(value: HEAD)
+    val state = SnapshotDigestV1(value: "open")
+    val reproducer = TestCaseIdV1(value: REPRO)
+    val prevention = TestCaseIdV1(value: PREVENTION)
+    val candidate = BugClosureCandidateV1(bug_id: bug, disposition: BugClosureDispositionV1.Fixed,
+        author: ReviewerIdV1(value: "author"), head: head, bug_state: state,
+        rationale: ClosureRationaleV1(value: ""), reproducer: Some(reproducer), prevention: Some(prevention),
+        prevention_exception: None, requirements: [])
+    val view = BugTestDbViewV1(head: head, bug_state: state, known_bugs: [bug],
+        known_cases: [reproducer, prevention], known_requirements: [], runs: runs)
+    val policy = BugClosurePolicyV1(required_backends: [BackendIdV1(value: BACKEND)], run_evidence: BugRunEvidenceV1.Observed)
+    val index = WorkaroundIndex(revision: HEAD, complete: WorkaroundCompleteness.Complete, links: [])
+    bug_closure_evaluate_v1(candidate, bug, policy, view, index).verdict == BugClosureVerdictV1.Allowed
+
+describe "bug closure across distinct post-fix TestDB runs":
+    it "combines separate singleton-file runs and rejects overlapping or different-source evidence":
+        val scratch = secure_temp_dir(get_temp_dir(), "closure-multiple-post").unwrap()
+        val base = scratch + "/test_db"
+        var owner = RunnerTestDb.load_at(base).unwrap()
+        var ids: [TestRunId] = []
+        val rows = [(PREVIOUS, REPRO, "reproduces", "failed"),
+            (HEAD, REPRO, "reproduces", "passed"),
+            (HEAD, PREVENTION, "prevents", "passed"),
+            (HEAD, REPRO, "another test in the same file", "passed"),
+            (UNRELATED, PREVENTION, "prevents", "passed")]
+        for row in rows:
+            val id = owner.start_run(Some(TestSourceRevision(value: row.0)))
+            ids.push(TestRunId(value: id))
+            record_closure_worker_fixture(owner, id, [(row.1, row.2, row.3, BACKEND)])
+        val saved = owner.save()
+        if saved.is_err():
+            dir_remove_all(scratch)
+            fail(saved.unwrap_err())
+            return
+        val bytes = file_read(base + ".sdn")
+        val reopened = RunnerTestDb.load_at(base).unwrap()
+        val pre = Some(ids[0])
+        val combined = bug_closure_load_selected_runs_v1(reopened, pre, [ids[1], ids[2]])
+        val incomplete = bug_closure_load_selected_runs_v1(reopened, pre, [ids[1]])
+        val overlapping = bug_closure_load_selected_runs_v1(reopened, pre, [ids[1], ids[3]])
+        val unrelated = bug_closure_load_selected_runs_v1(reopened, pre, [ids[1], ids[4]])
+        val unchanged = file_read(base + ".sdn") == bytes
+        dir_remove_all(scratch)
+        if combined.is_err():
+            fail(combined.unwrap_err().detail)
+            return
+        val evidence = combined.unwrap().runs
+        var preserved_failure = false
+        for run in evidence:
+            if run.case_id.value == REPRO and run.phase == BugRunPhaseV1.PreFix and
+                    run.outcome == BugRunOutcomeV1.Failed and run.source.value == PREVIOUS:
+                preserved_failure = true
+        expect(preserved_failure).to_equal(true)
+        expect(qualifies(evidence)).to_equal(true)
+        expect(qualifies(incomplete.unwrap().runs)).to_equal(false)
+        expect(overlapping.is_err()).to_equal(true)
+        expect(unrelated.is_err()).to_equal(true)
+        expect(unchanged).to_equal(true)

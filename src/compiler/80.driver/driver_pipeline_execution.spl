@@ -1,0 +1,106 @@
+# CompilerDriver JIT and SMF execution methods.
+#
+# Both routes go through the K1 JIT lane slot (static_jit_lane.spl): the
+# driver never imports compiler.backend.codegen (Cranelift over
+# std.sffi.codegen), so a kernel composition without a JIT backend links with
+# no rt_cranelift_* reference and answers with a nameable refusal.
+
+use compiler.backend.static_jit_lane.{
+    k1_jit_lane_run_modules_v1, k1_jit_lane_execute_smf_v1}
+use compiler.mir.mir_instructions.{MirModule}
+use compiler.common.driver_core_types.{CompileResult}
+use compiler.driver.driver_compiler_type.{CompilerDriver}
+use compiler.driver.driver_pipeline_lowering.*
+use compiler.driver.driver_pipeline_aop.*
+use compiler.driver.driver_log_helpers.{log_debug, log_warn}
+
+# Order lowered MIR modules for K1 JIT execution so the entry module
+# (`source_module_names[0]`) is always placed last, matching
+# `_cranelift_jit_run` (`static_backend_cranelift_jit_lane.spl:35`), which
+# executes `modules[modules.len() - 1]` after checking externs in all modules.
+# reason: source_module_names carries plain module-key text from CompileContext.source_module_names_owner
+@allow(primitive_api)
+pub fn ordered_jit_mir_modules_v1(mir_modules: Dict<text, MirModule>, source_module_names: [text]) -> [MirModule]:
+    if mir_modules.len() == 0:
+        return []
+    if mir_modules.len() == 1 and source_module_names.len() == 1:
+        val only_name = source_module_names[0]
+        if mir_modules.has(only_name):
+            return [mir_modules[only_name]]
+    var modules: [MirModule] = []
+    var seen: Dict<text, bool> = {}
+    val has_entry = source_module_names.len() > 0
+    val entry_name = if has_entry: source_module_names[0] else: ""
+
+    var i = 1
+    while i < source_module_names.len():
+        val name = source_module_names[i]
+        if (not has_entry or name != entry_name) and not seen.has(name):
+            if mir_modules.has(name):
+                seen[name] = true
+                val dep_mod: MirModule = mir_modules[name]
+                modules.push(dep_mod)
+        i = i + 1
+
+    for key in mir_modules.keys():
+        if (not has_entry or key != entry_name) and not seen.has(key):
+            seen[key] = true
+            val extra_mod: MirModule = mir_modules[key]
+            modules.push(extra_mod)
+
+    if has_entry and not seen.has(entry_name):
+        if mir_modules.has(entry_name):
+            seen[entry_name] = true
+            val entry_mod: MirModule = mir_modules[entry_name]
+            modules.push(entry_mod)
+
+    modules
+
+impl CompilerDriver:
+    me jit_compile_and_run() -> CompileResult:
+        if not self.lower_to_mir():
+            # See driver_aot_pipeline.spl's aot_compile() for the full
+            # writeup: builtin `Array.first()` has no MIR method symbol
+            # under native codegen and lowers to a `call 0` placeholder --
+            # a genuine SIGSEGV baked into stage3's own binary, confirmed
+            # via gdb/objdump. Avoid it with a length-guarded index read.
+            val msg = if self.ctx.has_errors(): self.ctx.error_message_at(0) else: "MIR lowering failed"
+            return CompileResult.CodegenError(msg)
+
+        if self.ctx.options.low_memory:
+            self.ctx.evict_hir()
+        if not self.borrow_check():
+            return CompileResult.BorrowError(self.ctx.errors)
+
+        val _async_state_machines = self.process_async()
+        self.optimize_mir_level(self.ctx.options.opt_level ?? 0)
+        self.weave_aop()
+        self.apply_debug_trace()
+        if self.ctx.has_errors():
+            return CompileResult.CodegenError(self.ctx.error_message_at(0))
+
+        val modules = ordered_jit_mir_modules_v1(
+            self.ctx.mir_modules, self.ctx.source_module_names_owner)
+        if self.ctx.options.require_single_module_jit_entry:
+            if modules.len() != 1 or self.ctx.source_module_names_owner.len() != 1:
+                return CompileResult.CodegenError("strict JIT requires exactly one source and MIR module")
+            val execution = k1_jit_lane_run_modules_v1(modules)
+            match execution:
+                case CompileResult.Success(Some(value)):
+                    return CompileResult.Success("native-entry-returned=" + value)
+                case _: return execution
+        k1_jit_lane_run_modules_v1(modules)
+
+    me execute_smf() -> CompileResult:
+        if self.ctx.options.input_files.len() == 0:
+            return CompileResult.RuntimeError("SMF execution failed: missing SMF path")
+        val smf_path = self.ctx.options.input_files[0]
+        log_debug("execute_smf: loading {smf_path}")
+
+        val result = k1_jit_lane_execute_smf_v1(smf_path)
+        match result:
+            case RuntimeError(message):
+                log_warn("SMF exec failed: {message}", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+                result
+            case _:
+                result

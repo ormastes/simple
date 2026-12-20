@@ -1,0 +1,241 @@
+"""Android Vulkan Engine2D / DrawIR surface and GUI host integration tests.
+
+Verifies surface attach/detach/re-attach lifecycle without leaks, rotation and
+resize geometry updates, safe-area inset viewport + integer device-scale
+lowering from UISession through widget_tree_to_draw_ir_with_theme and
+draw_ir_composition_at_device_scale, deterministic pixel checksums on headless
+Linux Lavapipe (or software fallback), and honest AndroidSurfaceProvenance.
+"""
+
+use std.spec.{describe, context, it, expect, step}
+use std.common.ui.android.types.{
+    AndroidDisplayMetrics,
+    AndroidLifecycleEvent,
+    AndroidSurfaceProvenance,
+    AndroidSurfaceRotation,
+    AndroidWindowInsets,
+    android_provenance_label,
+    android_surface_descriptor_new
+}
+use std.common.display_protocol.display_protocol.{DamageRect}
+use std.common.ui.widget.{UITree}
+use std.common.ui.builder.{panel, label, button}
+use std.nogc_sync_mut.ui.session.{UISession}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.android_vulkan_surface.{
+    AndroidVulkanFrameReceipt,
+    AndroidVulkanSurfaceHost
+}
+use std.gc_async_mut.ui.android_vulkan_host.{AndroidVulkanGuiHost}
+use std.gc_async_mut.gpu.engine2d.backend.{engine2d_pixel_checksum}
+
+fn make_android_test_session() -> UISession:
+    val root = panel("android-root", "Android Surface Test", [
+        label("title-lbl", "Carbon Wave L3"),
+        button("ok-btn", "Continue", "action_ok")
+    ])
+    val tree = UITree.new(root).with_theme("glass_dark")
+    UISession.new(tree)
+
+fn provenance_is_honest_for_linux(prov: AndroidSurfaceProvenance, backend_name: text, device_present_used: bool) -> bool:
+    if backend_name == "vulkan":
+        if device_present_used:
+            return prov == AndroidSurfaceProvenance.AndroidVulkanSwapchain
+        return prov == AndroidSurfaceProvenance.HeadlessLavapipeSwapchain
+    if backend_name == "software":
+        return prov == AndroidSurfaceProvenance.SimulatedSurface and not device_present_used
+    false
+
+describe "AndroidVulkanSurfaceHost and AndroidVulkanGuiHost":
+
+    context "surface lifecycle attach, detach, and re-attach":
+        it "rejects invalid surface descriptors cleanly":
+            var host = AndroidVulkanSurfaceHost.create_headless_or_simulated()
+            val invalid_handle = android_surface_descriptor_new(0, 128, 96, AndroidSurfaceRotation.Rot0, "rgba8888")
+            expect(invalid_handle.valid).to_equal(false)
+            expect(host.attach_surface(invalid_handle).is_err()).to_equal(true)
+            expect(host.is_attached()).to_equal(false)
+            val invalid_dims = android_surface_descriptor_new(42, 0, 96, AndroidSurfaceRotation.Rot0, "rgba8888")
+            expect(invalid_dims.valid).to_equal(false)
+            expect(host.attach_surface(invalid_dims).is_err()).to_equal(true)
+            host.shutdown()
+
+        it "skips frames while detached/paused and re-attaches without leaking":
+            var gui = AndroidVulkanGuiHost.create_headless_or_simulated()
+            val session = make_android_test_session()
+
+            step("Attach initial surface and render frame 1")
+            val desc1 = android_surface_descriptor_new(1001, 160, 120, AndroidSurfaceRotation.Rot0, "rgba8888")
+            val attach1 = gui.attach_surface(desc1)
+            expect(attach1.is_ok()).to_equal(true)
+            expect(gui.is_attached()).to_equal(true)
+
+            val r1_res = gui.render_session(session)
+            expect(r1_res.is_ok()).to_equal(true)
+            val r1 = r1_res.unwrap()
+            expect(r1.frame_index).to_equal(1)
+            expect(r1.width).to_equal(160)
+            expect(r1.height).to_equal(120)
+            expect(r1.non_empty).to_equal(true)
+            expect(r1.checksum > 0u64).to_equal(true)
+            expect(provenance_is_honest_for_linux(r1.provenance, r1.backend_name, r1.device_present_used)).to_equal(true)
+
+            step("Detach surface and verify frames are cleanly skipped")
+            gui.detach_surface()
+            expect(gui.is_attached()).to_equal(false)
+            val skip_res = gui.render_if_dirty(session)
+            expect(skip_res.is_ok()).to_equal(true)
+            expect(skip_res.unwrap().is_none()).to_equal(true)
+            expect(gui.skipped_frames).to_equal(1)
+            expect(gui.render_session(session).is_err()).to_equal(true)
+            expect(gui.skipped_frames).to_equal(2)
+
+            step("Re-attach multiple times and confirm monotonic frame index and valid readback")
+            var cycle: i64 = 0
+            while cycle < 3:
+                val d = android_surface_descriptor_new(2000 + cycle, 160, 120, AndroidSurfaceRotation.Rot0, "rgba8888")
+                expect(gui.attach_surface(d).is_ok()).to_equal(true)
+                val rr = gui.render_session(session)
+                expect(rr.is_ok()).to_equal(true)
+                val receipt = rr.unwrap()
+                expect(receipt.frame_index).to_equal(2 + cycle)
+                expect(receipt.non_empty).to_equal(true)
+                expect(receipt.checksum).to_equal(r1.checksum)
+                expect(gui.read_pixels().len().to_i64()).to_equal(160 * 120)
+                gui.detach_surface()
+                cycle = cycle + 1
+            gui.shutdown()
+
+    context "rotation, resize, safe-area insets, and device scale":
+        it "updates geometry on rotation/resize and renders scaled safe-area composition":
+            var gui = AndroidVulkanGuiHost.create_headless_or_simulated()
+            val session = make_android_test_session()
+
+            step("Attach portrait surface 120x200 and render")
+            val portrait = android_surface_descriptor_new(3001, 120, 200, AndroidSurfaceRotation.Rot0, "rgba8888")
+            expect(gui.attach_surface(portrait).is_ok()).to_equal(true)
+            val p_res = gui.render_session(session)
+            expect(p_res.is_ok()).to_equal(true)
+            val p_receipt = p_res.unwrap()
+            expect(p_receipt.width).to_equal(120)
+            expect(p_receipt.height).to_equal(200)
+            expect(gui.read_pixels().len().to_i64()).to_equal(24000)
+
+            step("Rotate to landscape 200x120 via OnSurfaceChanged and verify geometry")
+            val changed = gui.handle_lifecycle_event(
+                AndroidLifecycleEvent.OnSurfaceChanged(200, 120, AndroidSurfaceRotation.Rot90)
+            )
+            expect(changed.is_ok()).to_equal(true)
+            expect(gui.safe_w).to_equal(200)
+            expect(gui.safe_h).to_equal(120)
+            val l_res = gui.render_session(session)
+            expect(l_res.is_ok()).to_equal(true)
+            val l_receipt = l_res.unwrap()
+            expect(l_receipt.width).to_equal(200)
+            expect(l_receipt.height).to_equal(120)
+            expect(gui.read_pixels().len().to_i64()).to_equal(24000)
+
+            step("Apply safe-area insets and 320dpi (2x) device scale")
+            val metrics_2x = AndroidDisplayMetrics(
+                width_px: 200,
+                height_px: 120,
+                density_dpi: 320,
+                refresh_hz: 60
+            )
+            gui.set_display_metrics(metrics_2x)
+            expect(gui.device_scale).to_equal(2)
+            val insets = AndroidWindowInsets(
+                top: 12,
+                bottom: 10,
+                left: 8,
+                right: 8,
+                ime_bottom: 24,
+                cutout_top: 16
+            )
+            gui.set_insets(insets)
+            expect(gui.safe_x).to_equal(8)
+            expect(gui.safe_y).to_equal(16)
+            expect(gui.safe_w).to_equal(184)
+            expect(gui.safe_h).to_equal(80)
+
+            val scaled_res = gui.render_session(session)
+            expect(scaled_res.is_ok()).to_equal(true)
+            val scaled_receipt = scaled_res.unwrap()
+            expect(scaled_receipt.width).to_equal(200)
+            expect(scaled_receipt.height).to_equal(120)
+            expect(scaled_receipt.non_empty).to_equal(true)
+            expect(scaled_receipt.checksum > 0u64).to_equal(true)
+            val pixels = gui.read_pixels()
+            expect(pixels.len().to_i64()).to_equal(24000)
+            val recomputed = engine2d_pixel_checksum(pixels, 200).to_u64()
+            expect(scaled_receipt.checksum).to_equal(recomputed)
+            expect(gui.pixel_checksum()).to_equal(scaled_receipt.checksum)
+            gui.shutdown()
+
+    context "damage tracking and honest provenance":
+        it "tracks dirty/damage rects, skips clean idle frames, and reports honest provenance":
+            var gui = AndroidVulkanGuiHost.create_headless_or_simulated()
+            val session = make_android_test_session()
+            val desc = android_surface_descriptor_new(4001, 160, 120, AndroidSurfaceRotation.Rot0, "rgba8888")
+            expect(gui.attach_surface(desc).is_ok()).to_equal(true)
+
+            step("Initial dirty frame renders")
+            val first = gui.render_if_dirty(session)
+            expect(first.is_ok()).to_equal(true)
+            val first_opt = first.unwrap()
+            expect(first_opt.is_some()).to_equal(true)
+            val first_receipt = first_opt.unwrap()
+            expect(first_receipt.damage_rect_count).to_equal(1)
+            expect(gui.rendered_frames).to_equal(1)
+
+            step("Clean frame is skipped when not dirty")
+            val clean = gui.render_if_dirty(session)
+            expect(clean.is_ok()).to_equal(true)
+            expect(clean.unwrap().is_none()).to_equal(true)
+            expect(gui.rendered_frames).to_equal(1)
+
+            step("Damaged region marks dirty and records damage_rect_count")
+            gui.mark_dirty(DamageRect(x: 12u32, y: 16u32, width: 64u32, height: 32u32))
+            val damaged = gui.render_if_dirty(session)
+            expect(damaged.is_ok()).to_equal(true)
+            val damaged_receipt = damaged.unwrap().unwrap()
+            expect(damaged_receipt.frame_index).to_equal(2)
+            expect(damaged_receipt.damage_rect_count).to_equal(1)
+            expect(damaged_receipt.non_empty).to_equal(true)
+
+            step("Verify honest Linux provenance never fabricates AndroidVulkanSwapchain")
+            expect(damaged_receipt.provenance == AndroidSurfaceProvenance.AndroidVulkanSwapchain).to_equal(false)
+            if damaged_receipt.backend_name == "vulkan":
+                expect(damaged_receipt.provenance).to_equal(AndroidSurfaceProvenance.HeadlessLavapipeSwapchain)
+                expect(android_provenance_label(damaged_receipt.provenance)).to_equal("headless-lavapipe-swapchain")
+            else:
+                expect(damaged_receipt.provenance).to_equal(AndroidSurfaceProvenance.SimulatedSurface)
+                expect(android_provenance_label(damaged_receipt.provenance)).to_equal("simulated-surface")
+            gui.shutdown()
+
+        it "runs strict Vulkan headless path without software fallback when Vulkan is available":
+            var probe_vk = false
+            match Engine2D.create_vulkan_backend(8, 8):
+                Ok(vk):
+                    probe_vk = vk.backend_name() == "vulkan"
+                    vk.shutdown()
+                Err(_):
+                    probe_vk = false
+            if probe_vk:
+                var strict_gui = AndroidVulkanGuiHost.create(false)
+                val session = make_android_test_session()
+                val desc = android_surface_descriptor_new(5001, 160, 120, AndroidSurfaceRotation.Rot0, "rgba8888")
+                val attached = strict_gui.attach_surface(desc)
+                expect(attached.is_ok()).to_equal(true)
+                expect(attached.unwrap()).to_equal(AndroidSurfaceProvenance.HeadlessLavapipeSwapchain)
+                val receipt_res = strict_gui.render_session(session)
+                expect(receipt_res.is_ok()).to_equal(true)
+                val receipt = receipt_res.unwrap()
+                expect(receipt.backend_name).to_equal("vulkan")
+                expect(receipt.provenance).to_equal(AndroidSurfaceProvenance.HeadlessLavapipeSwapchain)
+                expect(receipt.device_present_used).to_equal(false)
+                expect(receipt.non_empty).to_equal(true)
+                expect(receipt.checksum > 0u64).to_equal(true)
+                strict_gui.shutdown()
+            else:
+                expect(probe_vk).to_equal(false)

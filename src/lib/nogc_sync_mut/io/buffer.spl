@@ -1,0 +1,453 @@
+"""
+# Buffered I/O - Sync
+
+BufferedReader and BufferedWriter wrapping any Read/Write implementor.
+Reduces syscall overhead by batching reads/writes through an in-memory buffer.
+
+## Components
+
+| Type | Traits | Description |
+|------|--------|-------------|
+| BufferedReader | Read, Close | Buffered read wrapper (default 8KB) |
+| BufferedWriter | Write, Close | Buffered write wrapper (default 8KB) |
+
+## Buffered Reading
+
+```text
+val raw = FileHandle.read_file("/tmp/io_test_bufread.txt")?
+val reader = BufferedReader.new(raw)
+val line = reader.read_line()?
+reader.close()?
+```
+
+## Buffered Writing
+
+```text
+val raw = FileHandle.create("/tmp/io_test_bufwrite.txt")?
+val writer = BufferedWriter.new(raw)
+writer.write_text("line 1\\n")?
+writer.write_text("line 2\\n")?
+writer.flush()?
+writer.close()?
+
+val content = File.read("/tmp/io_test_bufwrite.txt")?
+expect content == "line 1\\nline 2\\n"
+```
+
+## Custom Buffer Size
+
+```text
+val raw = FileHandle.read_file("/tmp/io_test_bufcap.txt")?
+val reader = BufferedReader.with_capacity(raw, 4096)
+val data = reader.read_all()?
+reader.close()?
+```
+
+## Wrapping a TcpStream
+
+```simple
+# BufferedReader works with any Read implementor:
+# val stream = TcpStream.connect("127.0.0.1:8080")?
+# val reader = BufferedReader.new(stream)
+# val line = reader.read_line()?
+```
+"""
+
+use std.io.traits.{Read, Write, Close}
+use std.io.types.{IoError, IoErrorKind}
+use std.common.string_core.{char_from_code}
+use std.common.encoding.external_text.{bytes_to_text_checked}
+
+val DEFAULT_BUF_SIZE: i64 = 8192
+
+# ============================================================================
+# BufferedReader - Buffered Read Wrapper
+# ============================================================================
+
+class BufferedReader with Read, Close:
+    """Buffered wrapper around any Read implementor.
+
+    Reduces read syscalls by maintaining an in-memory buffer.
+
+    Example:
+        val raw = FileHandle.read_file("data.csv")?
+        val reader = BufferedReader.new(raw)
+        while true:
+            val line = reader.read_line()?
+            if line.is_empty():
+                break
+            process(line)
+    """
+    inner: Read
+    buf: [u8]
+    buf_size: i64
+    pos: i64
+    filled: i64
+
+    static fn new(inner: Read) -> BufferedReader:
+        """Create buffered reader with default 8KB buffer.
+
+        Args:
+            inner: Underlying Read source
+
+        Returns:
+            BufferedReader
+        """
+        BufferedReader(
+            inner: inner,
+            buf: [],
+            buf_size: DEFAULT_BUF_SIZE,
+            pos: 0,
+            filled: 0
+        )
+
+    static fn with_capacity(inner: Read, cap: i64) -> BufferedReader:
+        """Create buffered reader with custom capacity.
+
+        Args:
+            inner: Underlying Read source
+            cap: Buffer capacity in bytes
+
+        Returns:
+            BufferedReader
+        """
+        BufferedReader(
+            inner: inner,
+            buf: [],
+            buf_size: cap,
+            pos: 0,
+            filled: 0
+        )
+
+    # --- Internal ---
+
+    me fill_buf() -> Result<(), IoError>:
+        """Refill buffer from inner reader."""
+        if self.pos >= self.filled:
+            val data = self.inner.read(self.buf_size)?
+            self.buf = data
+            self.pos = 0
+            self.filled = data.len()
+        Ok(())
+
+    fn buffered_bytes() -> i64:
+        """Number of bytes available in buffer."""
+        self.filled - self.pos
+
+    # --- Read trait ---
+
+    me read(size: i64) -> Result<[u8], IoError>:
+        """Read up to size bytes (from buffer, then inner).
+
+        Args:
+            size: Maximum bytes to read
+
+        Returns:
+            Result with bytes
+        """
+        self.fill_buf()?
+        if self.buffered_bytes() == 0:
+            return self.inner.read(size)
+        val avail = self.buffered_bytes()
+        val take = if size < avail: size else: avail
+        val data = self.buf.slice(self.pos, self.pos + take)
+        self.pos = self.pos + take
+        Ok(data)
+
+    me read_exact(size: i64) -> Result<[u8], IoError>:
+        """Read exactly size bytes.
+
+        Args:
+            size: Exact bytes to read
+
+        Returns:
+            Result with bytes, or error if insufficient
+        """
+        var result: [u8] = []
+        var remaining = size
+        while remaining > 0:
+            val chunk = self.read(remaining)?
+            val chunk_len = chunk.len()
+            if chunk_len == 0:
+                return Err(IoError(kind: IoErrorKind.UnexpectedEof, message: "buffered read_exact: got {result.len()} of {size} bytes", source: None))
+            var ci = 0
+            while ci < chunk_len:
+                result.push(chunk[ci])
+                ci = ci + 1
+            remaining = remaining - chunk_len
+        Ok(result)
+
+    me read_all() -> Result<[u8], IoError>:
+        """Read all remaining bytes.
+
+        Returns:
+            Result with all bytes
+        """
+        var result: [u8] = []
+        # Drain buffer first
+        if self.buffered_bytes() > 0:
+            val remaining = self.buf.slice(self.pos, self.filled)
+            result = result + remaining
+            self.pos = self.filled
+        # Then read rest from inner
+        val rest = self.inner.read_all()?
+        result = result + rest
+        Ok(result)
+
+    me read_text() -> Result<text, IoError>:
+        """Read all remaining content as text.
+
+        Returns:
+            Result with text
+        """
+        val bytes = self.read_all()?
+        val s = _bytes_to_text(bytes)
+        Ok(s)
+
+    me read_line() -> Result<text, IoError>:
+        """Read a single line from buffered stream.
+
+        Returns:
+            Result with line including newline
+        """
+        var line: [u8] = []
+        while true:
+            self.fill_buf()?
+            if self.buffered_bytes() == 0:
+                # EOF
+                if line.len() == 0:
+                    return Err(IoError(kind: IoErrorKind.UnexpectedEof, message: "end of stream", source: None))
+                break
+            # Scan buffer for newline
+            var i = self.pos
+            while i < self.filled:
+                if self.buf[i] == 10:  # '\n'
+                    var k = self.pos
+                    while k <= i:
+                        line.push(self.buf[k])
+                        k = k + 1
+                    self.pos = i + 1
+                    return _line_text(line)
+                i = i + 1
+            # No newline found, consume entire buffer
+            var k = self.pos
+            while k < self.filled:
+                line.push(self.buf[k])
+                k = k + 1
+            self.pos = self.filled
+        _line_text(line)
+
+    # --- Close trait ---
+
+    me close() -> Result<(), IoError>:
+        """Close underlying reader."""
+        # WORKAROUND(stage2-optmerge-void): Bug B: if-val-as-Close used as value makes merge void; remove when stage2 rebuilt with fix
+        var closed: Result<(), IoError> = Ok(())
+        if val close_inner = self.inner as Close:
+            closed = close_inner.close()
+        closed
+
+    fn is_open() -> bool:
+        """Check if underlying reader is open."""
+        # WORKAROUND(stage2-optmerge-void): Bug B: if-val-as-Close used as value makes merge void; remove when stage2 rebuilt with fix
+        var open_state: bool = true
+        if val close_inner = self.inner as Close:
+            open_state = close_inner.is_open()
+        open_state
+
+# ============================================================================
+# BufferedWriter - Buffered Write Wrapper
+# ============================================================================
+
+class BufferedWriter with Write, Close:
+    """Buffered wrapper around any Write implementor.
+
+    Reduces write syscalls by batching writes in an in-memory buffer.
+    Flush on close or when buffer is full.
+
+    Example:
+        val raw = FileHandle.create("output.log")?
+        val writer = BufferedWriter.new(raw)
+        writer.write_text("line 1\\n")?
+        writer.write_text("line 2\\n")?
+        writer.flush()?
+        writer.close()?
+    """
+    inner: Write
+    buf: [u8]
+    buf_size: i64
+    pos: i64
+
+    static fn new(inner: Write) -> BufferedWriter:
+        """Create buffered writer with default 8KB buffer.
+
+        Args:
+            inner: Underlying Write destination
+
+        Returns:
+            BufferedWriter
+        """
+        BufferedWriter(
+            inner: inner,
+            buf: [],
+            buf_size: DEFAULT_BUF_SIZE,
+            pos: 0
+        )
+
+    static fn with_capacity(inner: Write, cap: i64) -> BufferedWriter:
+        """Create buffered writer with custom capacity.
+
+        Args:
+            inner: Underlying Write destination
+            cap: Buffer capacity in bytes
+
+        Returns:
+            BufferedWriter
+        """
+        BufferedWriter(
+            inner: inner,
+            buf: [],
+            buf_size: cap,
+            pos: 0
+        )
+
+    # --- Internal ---
+
+    me flush_buf() -> Result<(), IoError>:
+        """Flush internal buffer to inner writer."""
+        if self.pos > 0:
+            val data = self.buf.slice(0, self.pos)
+            self.inner.write_all(data)?
+            self.buf.clear()
+            self.pos = 0
+        Ok(())
+
+    # --- Write trait ---
+
+    fn write(data: [u8]) -> Result<i64, IoError>:
+        """Write bytes (buffers, may not flush immediately).
+
+        Args:
+            data: Bytes to write
+
+        Returns:
+            Result with bytes accepted
+        """
+        val dlen = data.len()
+        # If data is larger than buffer, flush and write directly
+        if dlen >= self.buf_size:
+            self.flush_buf()?
+            return self.inner.write(data)
+        # If data won't fit, flush first
+        if self.pos + dlen > self.buf_size:
+            self.flush_buf()?
+        var i = 0
+        while i < dlen:
+            self.buf.push(data[i])
+            i = i + 1
+        self.pos = self.pos + dlen
+        Ok(dlen)
+
+    fn write_all(data: [u8]) -> Result<(), IoError>:
+        """Write all bytes.
+
+        Args:
+            data: Bytes to write
+
+        Returns:
+            Result or error
+        """
+        self.write(data)?
+        Ok(())
+
+    fn write_text(s: text) -> Result<(), IoError>:
+        """Write text string.
+
+        Args:
+            s: Text to write
+
+        Returns:
+            Result or error
+        """
+        val bytes = _sync_io_buffer_text_to_bytes(s)
+        self.write_all(bytes)
+
+    fn flush() -> Result<(), IoError>:
+        """Flush buffer and inner writer.
+
+        Returns:
+            Result or error
+        """
+        self.flush_buf()?
+        self.inner.flush()
+
+    # --- Close trait ---
+
+    me close() -> Result<(), IoError>:
+        """Flush buffer, then close underlying writer."""
+        self.flush_buf()?
+        # WORKAROUND(stage2-optmerge-void): Bug B: if-val-as-Close used as value makes merge void; remove when stage2 rebuilt with fix
+        var closed: Result<(), IoError> = Ok(())
+        if val close_inner = self.inner as Close:
+            closed = close_inner.close()
+        closed
+
+    fn is_open() -> bool:
+        """Check if underlying writer is open."""
+        # WORKAROUND(stage2-optmerge-void): Bug B: if-val-as-Close used as value makes merge void; remove when stage2 rebuilt with fix
+        var open_state: bool = true
+        if val close_inner = self.inner as Close:
+            open_state = close_inner.is_open()
+        open_state
+
+# ============================================================================
+# Pure text conversion helpers
+# ============================================================================
+
+fn _sync_io_buffer_text_to_bytes(s: text) -> [u8]:
+    val n = s.byte_len()
+    var out: [u8] = []
+    var i = 0
+    while i < n:
+        out.push(s.byte_at(i))
+        i = i + 1
+    out
+
+fn _line_text(line: [u8]) -> Result<text, IoError>:
+    # A whole line ends at 0x0A, never mid-scalar, so a strict decode is exact.
+    match bytes_to_text_checked(line):
+        case Ok(value): Ok(value)
+        case Err(error): Err(IoError(kind: IoErrorKind.InvalidData, message: "invalid UTF-8 at byte {error.byte_offset}", source: None))
+
+fn _bytes_to_text(bytes: [u8]) -> text:
+    val n = bytes.len()
+    if n == 0:
+        return ""
+    var sanitized: [u8] = []
+    var i = 0
+    var has_high = false
+    while i < n:
+        val b = bytes[i] as i64
+        if b >= 128:
+            has_high = true
+            break
+        i = i + 1
+    if not has_high:
+        match bytes_to_text_checked(bytes):
+            case Ok(value): return value
+            case Err(_): pass
+    i = 0
+    while i < n:
+        val b = bytes[i] as i64
+        if b >= 128:
+            sanitized.push(63u8)
+        else:
+            sanitized.push(bytes[i])
+        i = i + 1
+    match bytes_to_text_checked(sanitized):
+        case Ok(value): value
+        case Err(_): ""
+
+# ============================================================================
+# Exports
+# ============================================================================

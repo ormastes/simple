@@ -1,0 +1,272 @@
+"""
+## Purpose and audience
+Purpose: pin that a named call may omit a cross-module parameter whose default
+is the built-in `None`, and that every other non-literal omitted default keeps
+the fail-closed "requires admitted declaration scope" refusal.
+Audience: compiler engineers maintaining MIR named-call lowering.
+"""
+# @req REQ-SSPEC-UNIT
+# Bug: doc/08_tracking/bug/mir_named_default_none_stage2_2026-11-29.md
+#
+# Shape of `gemm(..., output_region: ProcessingTileOutputRegion? = None)`
+# called by name with `output_region` omitted. HIR spells a bare `None` as
+# NamedVar of a module-less Function symbol named `None` in the PROVIDER table
+# (not NilLit), so the literal-default predicate refused it.
+#
+# Tier: MIR lowering helpers run on the interpreter. It checks the slot plan
+# and the relocated default; it does not execute native code.
+use std.spec.*
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.mir.mir_data.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.named_call_arguments_v1.*
+use compiler.mir._MirLowering.resident_default_global_owner.*
+use compiler.mir._MirLowering.provider_metadata.*
+use compiler.hir.hir_definitions.{HirParam, HirExpr, HirExprKind, HirCallArg}
+use compiler.hir.hir_types.{HirType, HirTypeKind, SymbolId, SymbolKind, SymbolTable}
+use compiler.hir.hir_types.{HirModule}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir._MirLowering.function_lowering.*
+use compiler.mir._MirLoweringExpr.switch_operators_calls.*
+use compiler.mir._MirLoweringExpr.expr_dispatch.*
+
+fn ndn_span() -> Span:
+    Span(start: 0, end: 0, line: 0, col: 1, file: "synthetic", length: 0)
+
+fn ndn_int_type() -> HirType:
+    HirType(kind: HirTypeKind.Int(64, true), span: ndn_span())
+
+fn ndn_opt_type() -> HirType:
+    HirType(kind: HirTypeKind.Optional(ndn_int_type()), span: ndn_span())
+
+fn ndn_expr(kind: HirExprKind, type_: HirType) -> HirExpr:
+    HirExpr(kind: kind, has_type_: true, type_: type_, span: ndn_span())
+
+fn ndn_int(v: i64) -> HirExpr:
+    ndn_expr(HirExprKind.IntLit(v, None), ndn_int_type())
+
+fn ndn_required(id: i64, name: text) -> HirParam:
+    HirParam(symbol: SymbolId(id: id), name: name, type_: ndn_int_type(), has_default: false, default: ndn_int(0), span: ndn_span(), is_mutable: false)
+
+fn ndn_defaulted(id: i64, name: text, default: HirExpr) -> HirParam:
+    HirParam(symbol: SymbolId(id: id), name: name, type_: ndn_opt_type(), has_default: true, default: default, span: ndn_span(), is_mutable: false)
+
+fn ndn_arg(name: text) -> HirCallArg:
+    HirCallArg(has_name: true, name: name, value: ndn_int(0), span: ndn_span())
+
+# A provider table shaped as HIR lowering leaves it: a module-owned pad symbol
+# (so a raw provider id is not valid in the consumer by accident), then the
+# built-in `None` exactly as a bare `None` defines it.
+fn ndn_provider() -> SymbolTable:
+    var provider = SymbolTable.new()
+    provider.define("pad", SymbolKind.Function, None, Span.empty(), Visibility.Private, false, Some("ndn.provider"))
+    provider
+
+fn ndn_builtin_none(provider: SymbolTable) -> SymbolId:
+    provider.define("None", SymbolKind.Function, None, Span.empty(), Visibility.Private, false, None)
+
+describe "named call omitting a built-in None default":
+    it "admits an omitted `T? = None` default of a cross-module callee":
+        var provider = ndn_provider()
+        val none_symbol = ndn_builtin_none(provider)
+        bootstrap_default_provider_register("ndn.ok", provider, [])
+        bootstrap_fn_param_defaults_register("ndn.ok.gemm", [ndn_required(1, "a"), ndn_required(2, "b"),
+            ndn_defaulted(3, "output_region", ndn_expr(HirExprKind.NamedVar(none_symbol, "None"), ndn_opt_type()))], "ndn.ok")
+        var lowering = MirLowering.new(SymbolTable.new())
+        expect(lowering.named_call_slots_v1("ndn.ok.gemm", [ndn_arg("a"), ndn_arg("b")])).to_equal(Ok([0, 1]))
+        expect(lowering.errors.len()).to_equal(0)
+
+    it "relocates the admitted default to the consumer's built-in None":
+        var provider = ndn_provider()
+        val none_symbol = ndn_builtin_none(provider)
+        bootstrap_default_provider_register("ndn.bind", provider, [])
+        val default_expr = ndn_expr(HirExprKind.NamedVar(none_symbol, "None"), ndn_opt_type())
+        bootstrap_fn_param_defaults_register("ndn.bind.scaled", [ndn_required(1, "a"), ndn_defaulted(2, "scale", default_expr)], "ndn.bind")
+        var lowering = MirLowering.new(SymbolTable.new())
+        expect(lowering.named_call_slots_v1("ndn.bind.scaled", [ndn_arg("a")])).to_equal(Ok([0]))
+        match lowering.bind_resident_default_global_v1("ndn.bind.scaled", default_expr).kind:
+            case HirExprKind.NamedVar(target, name):
+                expect(name).to_equal("None")
+                expect(lowering.symbols.lookup_or_invalid("None").id).to_equal(target.id)
+                expect(lowering.symbols.symbol_defining_module_scalar_raw(target.id)).to_equal("")
+            case _: fail("built-in None default was not relocated to the consumer")
+        expect(lowering.errors.len()).to_equal(0)
+
+    it "admits the Var spelling of the built-in None":
+        var provider = ndn_provider()
+        val none_symbol = ndn_builtin_none(provider)
+        bootstrap_default_provider_register("ndn.var", provider, [])
+        bootstrap_fn_param_defaults_register("ndn.var.f", [ndn_required(1, "a"),
+            ndn_defaulted(2, "scale", ndn_expr(HirExprKind.Var(none_symbol), ndn_opt_type()))], "ndn.var")
+        var lowering = MirLowering.new(SymbolTable.new())
+        expect(lowering.named_call_slots_v1("ndn.var.f", [ndn_arg("a")])).to_equal(Ok([0]))
+
+    it "admits a symbol-less None exactly as the binder passes it through":
+        bootstrap_default_provider_register("ndn.bare", ndn_provider(), [])
+        val bare_none = ndn_expr(HirExprKind.NamedVar(SymbolId(id: -1), "None"), ndn_opt_type())
+        bootstrap_fn_param_defaults_register("ndn.bare.f", [ndn_required(1, "a"), ndn_defaulted(2, "scale", bare_none)], "ndn.bare")
+        var lowering = MirLowering.new(SymbolTable.new())
+        expect(lowering.named_call_slots_v1("ndn.bare.f", [ndn_arg("a")])).to_equal(Ok([0]))
+        match lowering.bind_resident_default_global_v1("ndn.bare.f", bare_none).kind:
+            case HirExprKind.NamedVar(target, name):
+                expect(name).to_equal("None")
+                expect(target.id).to_equal(-1)
+            case _: fail("a symbol-less None default must pass through the binder unchanged")
+        expect(lowering.errors.len()).to_equal(0)
+
+    it "still refuses a symbol-less default that is not None, and a symbol-less Var":
+        bootstrap_default_provider_register("ndn.barex", ndn_provider(), [])
+        bootstrap_fn_param_defaults_register("ndn.barex.f", [ndn_required(1, "a"),
+            ndn_defaulted(2, "scale", ndn_expr(HirExprKind.NamedVar(SymbolId(id: -1), "Other"), ndn_opt_type()))], "ndn.barex")
+        bootstrap_fn_param_defaults_register("ndn.barex.g", [ndn_required(1, "a"),
+            ndn_defaulted(2, "scale", ndn_expr(HirExprKind.Var(SymbolId(id: -1)), ndn_opt_type()))], "ndn.barex")
+        var lowering = MirLowering.new(SymbolTable.new())
+        expect(lowering.named_call_slots_v1("ndn.barex.f", [ndn_arg("a")]).is_err()).to_equal(true)
+        expect(lowering.named_call_slots_v1("ndn.barex.g", [ndn_arg("a")]).is_err()).to_equal(true)
+
+    it "keeps an explicitly passed value in its declared slot":
+        var provider = ndn_provider()
+        val none_symbol = ndn_builtin_none(provider)
+        bootstrap_default_provider_register("ndn.explicit", provider, [])
+        bootstrap_fn_param_defaults_register("ndn.explicit.f", [ndn_required(1, "a"),
+            ndn_defaulted(2, "scale", ndn_expr(HirExprKind.NamedVar(none_symbol, "None"), ndn_opt_type()))], "ndn.explicit")
+        var lowering = MirLowering.new(SymbolTable.new())
+        expect(lowering.named_call_slots_v1("ndn.explicit.f", [ndn_arg("scale"), ndn_arg("a")])).to_equal(Ok([1, 0]))
+
+    it "still refuses a module-owned symbol that is merely named None":
+        var provider = ndn_provider()
+        val owned_none = provider.define("None", SymbolKind.Function, None, Span.empty(), Visibility.Private, false, Some("ndn.provider"))
+        bootstrap_default_provider_register("ndn.owned", provider, [])
+        bootstrap_fn_param_defaults_register("ndn.owned.f", [ndn_required(1, "a"),
+            ndn_defaulted(2, "scale", ndn_expr(HirExprKind.NamedVar(owned_none, "None"), ndn_opt_type()))], "ndn.owned")
+        var lowering = MirLowering.new(SymbolTable.new())
+        expect(lowering.named_call_slots_v1("ndn.owned.f", [ndn_arg("a")])).to_equal(
+            Err("named default requires admitted declaration scope: ndn.owned.f.scale"))
+
+    it "still refuses a constant that is named None":
+        var provider = ndn_provider()
+        val const_none = provider.define("None", SymbolKind.Const, None, Span.empty(), Visibility.Private, false, None)
+        bootstrap_default_provider_register("ndn.const", provider, [])
+        bootstrap_fn_param_defaults_register("ndn.const.f", [ndn_required(1, "a"),
+            ndn_defaulted(2, "scale", ndn_expr(HirExprKind.NamedVar(const_none, "None"), ndn_opt_type()))], "ndn.const")
+        var lowering = MirLowering.new(SymbolTable.new())
+        expect(lowering.named_call_slots_v1("ndn.const.f", [ndn_arg("a")]).is_err()).to_equal(true)
+
+    it "still refuses None when the provider symbols are not resident":
+        var provider = ndn_provider()
+        val none_symbol = ndn_builtin_none(provider)
+        bootstrap_fn_param_defaults_register("ndn.absent.f", [ndn_required(1, "a"),
+            ndn_defaulted(2, "scale", ndn_expr(HirExprKind.NamedVar(none_symbol, "None"), ndn_opt_type()))], "ndn.absent")
+        var lowering = MirLowering.new(SymbolTable.new())
+        expect(lowering.named_call_slots_v1("ndn.absent.f", [ndn_arg("a")]).is_err()).to_equal(true)
+
+    it "still refuses an omitted default that is another provider symbol":
+        var provider = ndn_provider()
+        val other = provider.define("make_region", SymbolKind.Function, None, Span.empty(), Visibility.Private, false, Some("ndn.provider"))
+        bootstrap_default_provider_register("ndn.other", provider, [])
+        bootstrap_fn_param_defaults_register("ndn.other.f", [ndn_required(1, "a"),
+            ndn_defaulted(2, "scale", ndn_expr(HirExprKind.NamedVar(other, "make_region"), ndn_opt_type()))], "ndn.other")
+        var lowering = MirLowering.new(SymbolTable.new())
+        expect(lowering.named_call_slots_v1("ndn.other.f", [ndn_arg("a")]).is_err()).to_equal(true)
+
+# ---- real source through HIR lowering, the cross-module prescan and MIR ----
+
+val NDN_IR = "pub struct Region:\n    row: i64\n    col: i64\n\nexport Region\n"
+val NDN_TILE = "use ndn.real.ir.\{Region\}\n\npub fn make_region() -> Region?:\n    None\n\npub fn gemm(a: i64, b: i64, output_region: Region? = None) -> i64:\n    a + b\n\npub fn scaled(a: i64, scale: i64? = None) -> i64:\n    a\n\npub fn made(a: i64, output_region: Region? = make_region()) -> i64:\n    a\n\nexport gemm, scaled, made, make_region\n"
+val NDN_HEAD = "use ndn.real.tile.\{gemm, scaled, made\}\nuse ndn.real.ir.\{Region\}\n\n"
+val NDN_OMIT_RECORD = "pub fn caller() -> i64:\n    gemm(1, b: 2)\n"
+val NDN_OMIT_SCALAR = "pub fn caller() -> i64:\n    scaled(a: 3)\n"
+val NDN_EXPLICIT = "pub fn caller() -> i64:\n    gemm(1, b: 2, output_region: Some(Region(row: 0, col: 0))) + scaled(a: 1, scale: Some(2))\n"
+val NDN_OMIT_CALL_DEFAULT = "pub fn caller() -> i64:\n    made(a: 1)\n"
+
+class NdnLowered:
+    errors: text
+    mir: MirModule
+
+fn ndn_lower_real(consumer_body: text) -> NdnLowered:
+    val logger = Logger(level: 0)
+    val names = ["ndn.real.ir", "ndn.real.tile", "ndn.real.app"]
+    val paths = ["ndn/real/ir.spl", "ndn/real/tile.spl", "ndn/real/app.spl"]
+    val srcs = [NDN_IR, NDN_TILE, NDN_HEAD + consumer_body]
+    var modules: Dict<text, Module> = {}
+    var sources: [SourceFile] = []
+    var asts: [Module] = []
+    var i = 0
+    while i < names.len():
+        val ast = parse_full_frontend(srcs[i], paths[i], names[i], logger)
+        modules[names[i]] = ast
+        asts.push(ast)
+        sources.push(SourceFile(path: paths[i], content: srcs[i], module_name: names[i]))
+        i = i + 1
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var hirs: [HirModule] = []
+    var joined = ""
+    i = 0
+    while i < names.len():
+        var hir_lowering = hirlowering_for_module(paths[i], surfaces)
+        hirs.push(hir_lowering.lower_module(asts[i]))
+        for e in hir_lowering.errors: joined = joined + "HIR:" + e.message + "|"
+        i = i + 1
+    var lowering = MirLowering.new(hirs[2].symbols)
+    # The driver's cross-module prescan: it registers every module's parameter
+    # defaults and provider symbols before any module is lowered.
+    var prescan_mods: Dict<text, HirModule> = {}
+    prescan_mods[names[0]] = hirs[0]
+    prescan_mods[names[1]] = hirs[1]
+    prescan_mods[names[2]] = hirs[2]
+    lowering.prescan_module_struct_names(prescan_mods, names[2])
+    lowering.prescan_module_struct_names(prescan_mods, names[0])
+    lowering.prescan_module_struct_names(prescan_mods, names[1])
+    val mir = lowering.lower_module(hirs[2], [hirs[0], hirs[1]])
+    for e in lowering.errors: joined = joined + "MIR:" + e.message + "|"
+    NdnLowered(errors: joined, mir: mir)
+
+# Callee and argument count of each call in `caller`, in order, e.g. "gemm/3;".
+fn ndn_calls(module: MirModule) -> text:
+    var out = ""
+    for symbol in module.functions.keys():
+        val function = module.functions[symbol]
+        if function.name == "caller" or function.name.ends_with(".caller"):
+            for block in function.blocks:
+                for instruction in block.instructions:
+                    match instruction.kind:
+                        case MirInstKind.Call(_, target, args):
+                            var callee = "?"
+                            match target.kind:
+                                case MirOperandKind.Const(value, _):
+                                    match value:
+                                        case MirConstValue.Str(name): callee = name
+                                        case _: ()
+                                case _: ()
+                            out = out + "{callee}/{args.len()};"
+                        case _: ()
+    out
+
+describe "named call omitting a built-in None default, from source":
+    it "passes all three operands when a record-valued None default is omitted":
+        val lowered = ndn_lower_real(NDN_OMIT_RECORD)
+        expect(lowered.errors).to_equal("")
+        # The omitted default is materialized as Option None, then passed.
+        expect(ndn_calls(lowered.mir)).to_equal("rt_enum_new/3;ndn.real.tile.gemm/3;")
+
+    it "passes both operands when a scalar-valued None default is omitted":
+        val lowered = ndn_lower_real(NDN_OMIT_SCALAR)
+        expect(lowered.errors).to_equal("")
+        expect(ndn_calls(lowered.mir)).to_equal("rt_enum_new/3;ndn.real.tile.scaled/2;")
+
+    it "lowers explicitly passed optional values without error":
+        val lowered = ndn_lower_real(NDN_EXPLICIT)
+        expect(lowered.errors).to_equal("")
+
+    it "still refuses an omitted default that is a provider call":
+        val lowered = ndn_lower_real(NDN_OMIT_CALL_DEFAULT)
+        expect(lowered.errors.contains("named default requires admitted declaration scope")).to_equal(true)

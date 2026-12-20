@@ -1,0 +1,99 @@
+"""
+## Purpose and audience
+Purpose: Pin the clip Chrome 159 puts on a `<select>`'s label against Chrome
+pixels at 1x. Blink clips a menulist's children to its control clip: the
+select's content box intersected with the inner block's content box (inner
+start padding 4 px, end padding 16 px for the arrow), pixel-snapped
+(LayoutUnit round, ties up). The label's LCD fringe left of the inner content
+edge and any label ink past its right edge are not drawn. The engine drew the
+label unclipped: the last catalog pixel off Chrome CPU raster (forms-media 1x,
+device (111, 247), blue fringe 0xe0 where Chrome has 0xef) was this fringe.
+A Skia probe (path-route LCD16, light hinting, SkMaskGamma preblend) draws the
+same 0xe0 fringe that the engine draws, so the glyph raster was not the cause.
+Audience: web renderer Draw-IR text producers (form-control labels).
+
+Chrome oracle (Chrome for Testing 159.0.8154.6 aarch64, `--headless=new
+--disable-gpu --hide-scrollbars --disable-prefer-compositing-to-lcd-text
+--force-device-scale-factor=1`, window 400x300). Each select's border box
+starts at x 64.25, so the inner content box starts at 77.25 (clip column 77);
+the 50 px select's inner content box ends at 89.25 (clip column 89).
+Values are device (r,g,b).
+
+| case | row | columns = Chrome rgb |
+|------|-----|----------------------|
+| `Alpha` foot | 29 | 76=(239,239,239) 77=(186,112,44) 78=(29,67,141) |
+| `jAlpha` hook | 75 | 76=(239,239,239) 77=(59,14,7) 78=(37,74,126) |
+| `WWWWWWWW` in 50 px | 107 | 88=(156,82,29) 89=(239,239,239) 90=(239,239,239) 91=(239,239,239) |
+
+Base (e0a759b533e): 76@29 = (239,239,224); 76@75 = (231,201,141);
+89@107 = (28,71,102) (the label ran on past the select's border).
+Tolerance: 8 per channel, the catalog's mismatch threshold.
+"""
+
+"""
+Traceability: REQ-WEB-FORM-CONTROL-SELECT-LABEL-CLIP-001 — a select's label is clipped to the menulist control clip (select content box intersected with the inner block's content box, pixel-snapped).
+"""
+# @tag: unit, browser_engine, text, form_controls, chrome159
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_paint_draw_ir.spl 1%
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale
+}
+
+val CSS_W: i32 = 400
+val CSS_H: i32 = 300
+
+val PAGE: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff;color:#000;font:16px/1.5 'Liberation Sans'}} label{{display:block;margin:8px 0 8px 10px}} select{{padding:8px;border:1px solid #94a3b8;border-radius:5px}}</style></head><body><label>Choice <select><option>Alpha</option></select></label><label>Choice <select><option>jAlpha</option></select></label><label>Choice <select style=\"width:50px\"><option>WWWWWWWW</option></select></label></body></html>"
+
+fn _rgb(p: u32) -> [i32]:
+    [((p >> 16u32) & 0xFFu32) as i32, ((p >> 8u32) & 0xFFu32) as i32, (p & 0xFFu32) as i32]
+
+# "col=(r,g,b)" for each listed column: Chrome's value when every channel is
+# within 8, else ours.
+fn _row_text(px: [u32], y: i32, cols: [i32], chrome: [[i32]]) -> text:
+    var s = ""
+    var i = 0
+    while i < cols.len():
+        val got = _rgb(px[y * CSS_W + cols[i]])
+        var close = true
+        var ch = 0
+        while ch < 3:
+            val d = got[ch] - chrome[i][ch]
+            if d > 8 or d < -8:
+                close = false
+            ch = ch + 1
+        val shown = if close: chrome[i] else: got
+        s = s + "{cols[i]}=({shown[0]},{shown[1]},{shown[2]}) "
+        i = i + 1
+    s
+
+fn _want_text(cols: [i32], chrome: [[i32]]) -> text:
+    var s = ""
+    var i = 0
+    while i < cols.len():
+        s = s + "{cols[i]}=({chrome[i][0]},{chrome[i][1]},{chrome[i][2]}) "
+        i = i + 1
+    s
+
+fn _render() -> [u32]:
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE, CSS_W, CSS_H, 1, "cpu_simd")
+
+describe "A select's label is clipped to the menulist control clip (Chrome 159, 1x)":
+    it "AC-1: the LCD fringe left of the inner content edge is not drawn":
+        val px = _render()
+        expect(px.len()).to_equal((CSS_W * CSS_H) as i64)
+        val cols: [i32] = [76, 77, 78]
+        val chrome: [[i32]] = [[239, 239, 239], [186, 112, 44], [29, 67, 141]]
+        expect(_row_text(px, 29, cols, chrome)).to_equal(_want_text(cols, chrome))
+
+    it "AC-2: glyph ink left of the inner content edge is cut at the snapped column":
+        val px = _render()
+        val cols: [i32] = [76, 77, 78]
+        val chrome: [[i32]] = [[239, 239, 239], [59, 14, 7], [37, 74, 126]]
+        expect(_row_text(px, 75, cols, chrome)).to_equal(_want_text(cols, chrome))
+
+    it "AC-3: a label wider than the select stops at the inner content box's right edge":
+        val px = _render()
+        val cols: [i32] = [88, 89, 90, 91]
+        val chrome: [[i32]] = [[156, 82, 29], [239, 239, 239], [239, 239, 239], [239, 239, 239]]
+        expect(_row_text(px, 107, cols, chrome)).to_equal(_want_text(cols, chrome))

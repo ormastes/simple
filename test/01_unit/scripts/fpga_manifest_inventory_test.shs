@@ -1,0 +1,55 @@
+#!/bin/sh
+# Temporary JSON manifests and text files only. No toolchain or board required.
+set -eu
+cd "$(dirname "$0")/../../.."
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+guard=scripts/check/check-fpga-artifact-provenance.shs
+mkdir -p "$tmp/scripts/check" "$tmp/scripts/lib" "$tmp/bin"
+cp "$guard" "$tmp/$guard"
+cp scripts/lib/host.shs "$tmp/scripts/lib/"
+cd "$tmp"
+cat >bin/find <<'SH'
+#!/bin/sh
+printf 'build/fpga/core manifest.manifest.json\0'
+exit 9
+SH
+chmod +x bin/find
+cases=0
+check() {
+    expected=$1
+    pattern=$2
+    shift 2
+    rc=0
+    bash "$guard" "$@" >report 2>&1 || rc=$?
+    if [ "$rc" -ne "$expected" ] || ! tail -1 report | grep -F "$pattern" >/dev/null; then
+        cat report >&2
+        echo "FAIL expected $expected $pattern got $rc" >&2
+        exit 1
+    fi
+    cases=$((cases + 1))
+}
+check 2 'nothing was checked'
+mkdir -p build/fpga
+check 2 'nothing was checked' --non-strict
+rtl='build/fpga/core manifest.manifest.json'
+printf abc >'build/fpga/core rtl.vhd'
+hash=ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+printf '{"artifact_name":"core rtl.vhd","provenance":{"rtl_hash":"%s"}}\n' "$hash" >"$rtl"
+PATH="$tmp/bin:$PATH" check 2 'manifest enumeration failed'
+check 0 'PASS — 1 FPGA manifest(s) checked'
+check 2 'nothing was checked' --manifest missing
+check 2 'nothing was checked' --manifest
+mkdir -p build/test-board
+printf abc >build/test-board/demo.bit
+bit=build/test-board/demo.manifest.json
+printf '{"artifact_name":"demo.bit","artifact_type":"bitstream","provenance":{"bitstream_hash":"%s","rtl_hash":"none"}}\n' "$hash" >"$bit"
+check 0 'PASS — 2 FPGA manifest(s) checked'
+echo stale >build/test-board/demo.bit
+check 1 'FAIL — 1 of 2'
+check 0 'WARN — 2' --non-strict
+check 0 'PASS — 1' --manifest "$rtl"
+check 1 'FAIL — 1 of 1' --manifest="$bit"
+echo '{"artifact_name":"demo.bit"}' >"$bit"
+check 1 'FAIL — 1 of 1' --manifest "$bit" --non-strict
+echo "PASS — $cases FPGA manifest controls checked"

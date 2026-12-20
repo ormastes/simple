@@ -1,0 +1,64 @@
+# Shebang-aware process spawn
+#
+# `rt_process_run` hands `cmd` to `CreateProcess` on Windows, which can only
+# launch a PE image. A POSIX script carrying a `#!` line is therefore not
+# launchable and the spawn fails silently with exit code -1, empty stdout and
+# empty stderr. On POSIX hosts `execve` honours the shebang itself, so this
+# module is a Windows-only shim and must stay one.
+#
+# See doc/08_tracking/bug/windows_rt_process_run_cannot_exec_shebang_script_fixtures_2026-09-02.md
+
+use std.env.platform.{is_windows}
+use std.nogc_async_mut.env.types.{rt_process_run}
+use std.nogc_sync_mut.shell.shebang_script.{shebang_interpreter_argv, shebang_is_posix_shell, shebang_exec_script}
+
+extern fn rt_file_read_text(path: text) -> text?
+
+# Single runtime-boundary crossing per extern, so this module adds no new
+# direct `rt_*` call sites beyond the two it replaces in its caller
+# (scripts/check/check-no-direct-rt.shs ratchet).
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _shebang_process_run_raw", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+@always_inline
+fn _shebang_process_run_raw(cmd: text, args: [text]) -> (text, text, i64):
+    unsafe(capabilities: [ffi]):
+        return rt_process_run(cmd, args)
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _shebang_read_text_raw", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+@always_inline
+fn _shebang_read_text_raw(path: text) -> text:
+    unsafe(capabilities: [ffi]):
+        val content: text = rt_file_read_text(path) ?? ""
+        return content
+
+pub fn shebang_argv_for_file(path: text) -> [text]:
+    """Read `path` and return its shebang argv prefix, or an empty list."""
+    val content = _shebang_read_text_raw(path)
+    if content == "":
+        return []
+    val first_line = content.split("\n")[0]
+    shebang_interpreter_argv(first_line)
+
+pub fn process_run_script(cmd: text, args: [text]) -> (text, text, i64):
+    """Run `cmd` with `args`, routing a shebang script through its interpreter.
+
+    On POSIX this is exactly `rt_process_run`: the kernel already honours the
+    shebang and re-routing here would change argv[0] for no benefit.
+    """
+    if not is_windows():
+        return _shebang_process_run_raw(cmd, args)
+    val prefix = shebang_argv_for_file(cmd)
+    if prefix.len() == 0:
+        return _shebang_process_run_raw(cmd, args)
+    var spawn_args: [text] = []
+    var index = 1
+    while index < prefix.len():
+        spawn_args = spawn_args + [prefix[index]]
+        index = index + 1
+    spawn_args = spawn_args + [cmd]
+    for arg in args:
+        spawn_args = spawn_args + [arg]
+    if shebang_is_posix_shell(prefix[0]):
+        return _shebang_process_run_raw(prefix[0], ["-c", shebang_exec_script(prefix[0], spawn_args)])
+    _shebang_process_run_raw(prefix[0], spawn_args)
+
+export shebang_interpreter_argv

@@ -1,0 +1,1845 @@
+use compiler.mir.mir_enum_semantic_types.{MirEnumDeclarationIdentityV1}
+use compiler.mir.mir_target_hir_symbol_writes.{MirSymbolWriteLedger}
+use compiler.mir.enum_semantic_capture_types_v1.{MirEnumPendingMatchV1}
+use compiler.hir.hir_definitions.{HirParam}
+use compiler.mir.verification_call_manifest_finalizer.{ResolvedDirectCallCaptureV1}
+use compiler.mir._MirLoweringExpr.optional_record_owner.*
+use compiler.mir._MirLoweringExpr.result_err_record_owner.*
+use compiler.mir.nominal_owner_diagnostics.{mir_nominal_profile_take_receipt}
+# MIR Lowering - Type Definitions
+#
+# Core struct definitions for MIR lowering.
+# This file exists to break circular dependencies between
+# mir_lowering.spl and its split modules (expr, stmts, ml).
+
+use compiler.mir.mir_data.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.hir.return_type_interface_v1.{ReturnTypeInterfaceTable}
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.gpu_target_metadata.{GpuKernelLoweringCaps}
+use compiler.common.mir_target_context.{MirTargetContext}
+use compiler.common.native_layout_trace.{MirExternalLayoutTraceV1}
+use compiler.mir.native_trait_metadata.{NativeTraitLayout, NativeTraitImplementation}
+
+# ============================================================================
+# MIR Lowering Types
+# ============================================================================
+
+use compiler.mir.hir_declaration_types_v1.{MirHirDeclarationRepositoryV1,
+    MirHirCallableDefaultsV1, MirHirFieldDeclarationV1}
+use compiler.mir.mir_frozen_provider_port_v1.{MirFrozenProviderPortV1,
+    MirFrozenProviderLayoutSummaryV1,
+    mir_frozen_provider_port_lookup_layout_v1,
+    mir_frozen_provider_port_module_layout_names_v1}
+use compiler.hir.frozen_provider_table_v1.{FPT_DECL_STRUCT, FPT_DECL_CLASS, FPT_DECL_ENUM}
+
+struct MirAdaptedFileWriteBytesExternReceiptV1:
+    owner: text
+    link_name: text
+    signature: MirSignature
+
+struct MirMutRefArgWriteback:
+    slot: LocalId
+    inner_mir_type: MirType
+    place_kind: i64        # 0 = none, 1 = var/named_var, 2 = field, 3 = runtime_array_index, 4 = runtime_dict_index, 5 = tuple/raw_gep_index
+    symbol_id: i64
+    base_local: LocalId
+    index_local: LocalId
+    field_idx: i64
+    target_span: Span
+
+struct MirMutRefArgPrepared:
+    matched: bool
+    slot: LocalId
+    inner_mir_type: MirType
+    operand: MirOperand
+    has_writeback: bool
+    writeback: MirMutRefArgWriteback
+
+struct MirMethodCallOperands:
+    operands: [MirOperand]
+    writebacks: [MirMutRefArgWriteback]
+
+struct MirLowering:
+    """Lowers HIR to MIR."""
+    builder: MirBuilder
+    symbols: SymbolTable
+    # Native-safe authoritative bindings. Stage4 cannot reliably persist
+    # mutations to a Dict stored inside MirLowering.
+    local_symbol_ids: [i64]
+    local_symbol_values: [LocalId]
+    # Symbol-id -> local_symbol_ids/local_symbol_values slot. A primitive-array
+    # open-address table avoids the staged-native Dict-field mutation failure
+    # while removing linear binding/name lookup from MIR lowering.
+    # -1 is empty; symbol ids and LocalIds are already rejected when negative.
+    local_symbol_index_slots: [i64]
+    # MIR local ID -> declared HIR value type for erased generic call results.
+    # Parallel arrays are authoritative for the same Stage4 reason as
+    # local_symbol_ids/local_symbol_values above.
+    local_hir_type_ids: [i64]
+    local_hir_type_values: [HirType]
+    # Scalar sidecar for staged-native-safe isolation decisions. Kept in
+    # lockstep with local_hir_type_ids/local_hir_type_values so queries never
+    # need to transport or inspect a HirType value.
+    local_hir_type_isolation_states: [i64]
+    # Scalar resource state aligned with the local HIR metadata arrays.
+    # 0 means not-resource or unknown; 1 means declared resource.
+    local_hir_type_resource_states: [i64]
+    # Function symbol ID -> declared HIR return type, recorded straight from
+    # the HirFunction declarations in a lower_module pre-pass. The symbol
+    # table's type_ for fn symbols is NOT reliably a Function(...) kind on
+    # every path (unresolved infer var observed), which collapsed every user
+    # call's return type to the i64 fallback (text returns printed as
+    # decimals under the numeric print coercion).
+    fn_return_types: Dict<i64, HirType>
+    # Symbol ids of `extern fn` declarations (lower_module pre-pass). An
+    # extern's declared scalar return (`-> i64`) is NOT a nil-free contract:
+    # the C/Rust runtime returns the raw nil word for "absent" (e.g.
+    # rt_enum_payload on a payload-less variant), so a result local of such
+    # a call must never be treated as a provably non-nil scalar.
+    extern_fn_symbols: Dict<i64, bool>
+    # Handle of the config-selected alternative map (collection_site_alt_v1);
+    # -1 = not selected, extern_fn_symbols is the store. Default off.
+    extern_fn_symbols_alt: i64 = -1
+    # Locals holding (a copy of) an extern call's result. Consulted by the
+    # `== nil` scalar fold and by ensure_option_handle's static-Some path;
+    # propagated through let/var copies like nil_locals.
+    extern_result_locals: Dict<i64, bool>
+    # Locals produced by an expression that is a NON-optional scalar by
+    # construction, whatever its bits: an integer/float/bool/char literal, an
+    # arithmetic, bitwise or comparison result, a numeric negation, a cast to
+    # a scalar type, or an if/block/`??` whose every result is one of those
+    # (hir_expr_is_static_scalar). Such a value has no nil state, so
+    # ensure_option_handle boxes it as Some without the runtime sentinel
+    # test -- that test reads the integer 3 as nil. Propagated through
+    # let/var copies like extern_result_locals.
+    # doc/08_tracking/bug/optional_scalar_runtime_classified_three_becomes_none_2026-10-11.md
+    static_scalar_locals: Dict<i64, bool>
+    current_function_symbols: [SymbolId]
+    current_function_names: [text]
+    loop_stack: [(BlockId, BlockId)]  # (continue_block, break_block)
+    # Lexical unsafe-block nesting. This prerequisite tracks authority only;
+    # reference/address MIR semantics remain unchanged.
+    unsafe_depth: i64
+    errors: [MirError]
+    current_module_id: text
+    current_module_path: text
+    current_module_path_owner: text
+    native_trait_layouts: [NativeTraitLayout]
+    native_trait_layout_indices: Dict<text, i64> = {}
+    native_trait_implementations: [NativeTraitImplementation]
+    native_trait_impl_pair_indices: Dict<text, [i64]> = {}
+    native_trait_impl_concrete_indices: Dict<text, [i64]> = {}
+    native_trait_impl_indexed_len: i64 = 0
+    native_trait_cast_id_built_len: i64 = 0
+    native_trait_cast_id_first: Dict<i64, text> = {}
+    native_trait_cast_id_second: Dict<i64, text> = {}
+    native_trait_thunks: [MirFunction]
+    composite_layout_digests: Dict<text, text>
+    composite_layout_owner_counts: Dict<text, i64>
+    external_layout_traces: [MirExternalLayoutTraceV1]
+    # Per-lowering-session malformed HirType receipt state. Keeping this on
+    # the owner prevents one compilation's cap from making a later one pass.
+    type_transport_receipts: i64
+    type_transport_owner: text
+    type_transport_context: text
+    type_transport_param_index: i64
+    type_transport_caller_disc: i64
+    # Diagnostic-only HirType transport context. Owner-local state prevents a
+    # nested or future parallel lowerer from misattributing another function.
+    mir_tag_probe_active_function: text
+    mir_tag_probe_pending_site: text
+    mir_tag_probe_pending_caller_disc: i64
+    # MC/DC instrumentation is compiler-owned and entirely absent when mode is
+    # zero.  Modes 1/2 mean static recorder / dynamic-aspect patchpoint.
+    # The active decision fields are compile-time lowering state only; they do
+    # not become program storage and therefore add no runtime allocation.
+    mcdc_mode: i64
+    mcdc_owner_bytes: i64
+    mcdc_global_bytes: i64
+    mcdc_include_csv: text
+    mcdc_exclude_csv: text
+    mcdc_next_runtime_id: i64
+    mcdc_active_decision_id: i64
+    mcdc_active_decision_semantic: text
+    mcdc_next_condition_ordinal: i64
+    mcdc_active_dynamic_token: LocalId
+    mcdc_active_tokens: [LocalId]
+    field_map: Dict<i64, [text]>  # type symbol ID -> ordered field names
+    bitfield_map: Dict<i64, [HirBitfieldField]>  # type symbol ID -> bitfield fields
+    # MIR local ID -> bitfield type symbol ID, for locals holding a value
+    # produced by `BitfieldType(raw)` construction. Needed because this
+    # pipeline has no expression type-inference pass: expr_type_symbol only
+    # works when HIR annotated the expr, which plain `val inst = ...`
+    # bindings never are.
+    bitfield_value_syms: Dict<i64, i64>
+    # Struct NAME -> ordered field names. Keyed by name (not symbol id) because
+    # symbol_id_value's match-destructure returns -1 in the interpreter (same
+    # reason bitfield_map keys by .id), which would collapse every struct to one
+    # key and make the `>= 0` construction guard skip interception entirely.
+    struct_field_order: Dict<text, [text]>
+    # Bare struct/class NAMEs already warned about a conflicting
+    # re-registration (same name, DIFFERENT field list, e.g. two modules each
+    # declaring `class Config` with unrelated fields). Warn-once bookkeeping
+    # for register_composite_field_metadata's collision diagnostic — the
+    # silent last/first-wins overwrite was one leg of the stage3
+    # borrow-checker field-index-collision SIGSEGV (2026-08-07).
+    struct_field_order_conflict_warned: Dict<text, bool>
+    # Struct/class NAME -> per-field "has a declared default value" flags,
+    # parallel to struct_field_order. Bug (native_struct_omitted_field_default_
+    # not_applied / jit 0x890 SIGSEGV): when a constructor OMITS a field that
+    # has a `= <expr>` default (e.g. `vulkan_backend: VulkanBackend? = nil`),
+    # the omitted-field fill in switch_operators_calls.spl used a blanket
+    # `Const(Int(0))`. For an Option field, raw 0 is NOT the nil sentinel (3),
+    # so `if val Some(x) = field` matched on 0 and dereferenced address 0 ->
+    # KERN_INVALID_ADDRESS at the field offset (observed 0x890). These two
+    # parallel maps carry the field's real default expression so an omitted
+    # field is filled with its actual default (`nil`->sentinel 3, `false`->0,
+    # `""`->empty, `[]`->empty array) instead of a wrong raw 0.
+    struct_field_has_default: Dict<text, [bool]>
+    struct_field_default_expr: Dict<text, [HirExpr]>
+    # Named-aggregate (class) NAME -> true, for types declared with `class`
+    # (not `struct`). Populated from `module.classes` alongside
+    # `struct_field_order` (fed from both `module.structs` and
+    # `module.classes` -- see module_lowering.spl's class loop) so a class
+    # instance still gets `struct_value_syms` field/method-dispatch
+    # bookkeeping like a struct does, but function_lowering.spl's param
+    # binding can tell the two apart: a `class` param must keep reference
+    # semantics (mutation visible to the caller) unconditionally, while a
+    # plain (non-`mut`, non-`me`) `struct` param keeps Bug #167's value-copy.
+    # See bug s19_class_free_fn_mutation_dropped_native_2026-07-17.
+    class_type_names: Dict<text, bool>
+    # Struct NAME -> ordered field TYPE OWNERSHIP KEYS (module-qualified
+    # `composite_layout_key`s, parallel to `struct_field_type_name`; "" when
+    # the field's type is not a Named struct/class). A nested field spelled
+    # `Child` can be a value struct in one module and a class in another;
+    # the raw name alone cannot tell them apart, so nested value-copy and
+    # struct-spread decide class ownership from this qualified key and keep
+    # the raw name only for SymbolTable/struct_field_order lookups.
+    struct_field_type_ownership_key: Dict<text, [text]>
+    # Struct NAME -> ordered field TYPE names (parallels struct_field_order;
+    # "" when the field's type is not itself a Named struct/class). Bug #166:
+    # a chained field access `r.origin.y` lowers the inner Field's `base`
+    # (`r.origin`) with no HIR type annotation and no struct_value_syms entry,
+    # so resolve_field_index silently fell back to index 0 for the SECOND
+    # level of nesting no matter which field name was requested (`y` read
+    # `x`'s slot). This map lets a field-access result register itself in
+    # struct_value_syms (see lower_expr's Field arm) so a further `.field`
+    # on that result can resolve correctly.
+    struct_field_type_name: Dict<text, [text]>
+    # Generic structs (BUG-IT-6, stage2 micro_g). Struct NAME -> ordered
+    # field markers: the TYPE PARAMETER name when a field is declared as a
+    # bare type parameter (`struct Pair<A, B>: a: A`), "" otherwise. Such a
+    # field has no declared representation of its own; reading it used to
+    # lower the field as a struct named `A` (and `p.a + p.b` died with
+    # "operator overload for struct A").
+    struct_field_type_param: Dict<text, [text]>
+    # Struct NAME -> its declared type-parameter names in order, so a base
+    # whose HIR type is `Pair<text, i64>` (a parameter or annotated let)
+    # maps a type-param field to the instantiation's argument.
+    struct_type_param_names: Dict<text, [text]>
+    # Construct-result LOCAL id -> per-field MIR type actually stored by
+    # that `Pair(a: "a", b: 7)` (and the nested struct name each field
+    # holds), so a type-param field read off that instance gets the
+    # INSTANCE's type, not the template's. Copied along with
+    # struct_value_syms when a struct value is copied into a new binding.
+    # Struct NAME -> per-field flag: the declared type holds a type parameter
+    # INSIDE a container (`items: [T]`, `first: T?`, `by: Dict<text, T>`).
+    # Such a field is typed by the instance too, but has a shape of its own,
+    # so it is not a `struct_field_type_param` entry.
+    struct_field_over_type_param: Dict<text, [bool]>
+    generic_instance_field_types: Dict<i64, [MirType]>
+    generic_instance_field_struct_names: Dict<i64, [text]>
+    # Call-site record identity of an erased callback binder: `T` ->
+    # struct layout key, bound from the sibling arguments of the call that
+    # passes a lambda into a `fn(T, ..)` slot (generics = one erased body:
+    # the generic callee stays erased, the lambda is the call site's own).
+    erased_callback_record_bindings: Dict<text, text>
+    # Struct NAME -> ordered field representation markers. `"str"` marks a
+    # declared `text` field whose projected MIR local must remain
+    # Opaque("str"); leaving it as the generic i64 fallback breaks native
+    # string equality/interpolation after an otherwise-correct struct load.
+    struct_field_repr_name: Dict<text, [text]>
+    # Struct/class NAME -> full declared field HIR types. Optional fields use
+    # this owner to normalize constructor, projection, and assignment values.
+    struct_field_hir_type: Dict<text, [HirType]>
+    # Bare struct/class NAME -> qualified layout key of the declaration whose
+    # field list currently occupies the bare-name entries (prescan first-wins,
+    # then the module being lowered). register_provider_struct relocates the
+    # bare entry only for that owner, never for another same-named provider.
+    struct_bare_layout_owner: Dict<text, text>
+    # Canonical struct identity (`{dotted owner module}::{Name}`) -> the
+    # qualified layout key its DECLARATION registered. A declaration's
+    # defining_module is a source path and an import's is the dotted module
+    # name, so `composite_layout_key` of an imported struct symbol names no
+    # registered layout; this maps either spelling back to the declared one.
+    struct_identity_layout_key: Dict<text, text>
+    # Struct NAME -> ordered array-element struct names for fields such as
+    # `commands: [DrawIrCommand]`. Field loads use this to preserve both the
+    # runtime-array identity and the decoded element layout.
+    struct_field_array_element_type_name: Dict<text, [text]>
+    # Struct/class NAME -> ordered field ELEMENT types (parallels
+    # struct_field_order; HirTypeKind.Error sentinel when the field itself is
+    # not an Array/Slice). Bug (native_class_array_field_mutation_segfault /
+    # native_bool_array_element_interpolation_special_garbage, 2026-07-17):
+    # struct_field_array_element_type_name above only records a NAME
+    # ("__runtime_array__" sentinel, or a struct/class symbol name) -- enough
+    # to recover a struct-typed element's field layout, but not enough to
+    # distinguish a PRIMITIVE element's own scalar kind (bool vs i64 vs text
+    # vs f64 all collapse to the same sentinel). Without that, a field read's
+    # `field_type` still defaulted to a bare i64 for any primitive-element
+    # array field, so a bool element printed its raw tag int instead of
+    # true/false and a text element printed its raw heap-handle number
+    # instead of the string. This map keeps the field's declared element
+    # HirType (not just its name) so the Field-access lowering can build the
+    # field-read result's MIR type as a real `Array(elem)` with the correct
+    # primitive element type, exactly like the split-array fix
+    # (commit 4539b364955) does for its result local.
+    struct_field_array_elem_type: Dict<text, [HirType]>
+    # MIR local ID -> struct NAME, for locals holding a value produced by struct
+    # construction. Same role as bitfield_value_syms: the pipeline has no expr
+    # type-inference, so a bare `p` Var carries no `.type_` and resolve_field_index
+    # cannot recover the struct's field ordering otherwise.
+    struct_value_syms: Dict<i64, text>
+    # Exact provider-owned Err record layout on a result or its extracted value.
+    # Empty entries are invalidated/conflicting proof and must not fall back.
+    optional_record_owners: Dict<i64, text>
+    # Exact record declaration of a `Some(<record>)` construction. Join-only
+    # agreement witness: never establishes an owner on its own.
+    optional_record_literal_owners: Dict<i64, text>
+    result_err_record_owners: Dict<i64, text>
+    # Semantic field snapshots; only Err-record admission uses this policy.
+    result_err_layout_types: Dict<text, text>
+    # "{struct NAME}::{method name}" -> the method's real SymbolId, built from
+    # module.impls in lower_module. Bug #138/#156: a receiver with no HIR type
+    # inference (receiver.type_ nil) makes MethodResolver return Unresolved for
+    # every user struct instance method on the native-build path, since
+    # try_instance_method requires a typed receiver. struct_value_syms already
+    # recovers the receiver's struct NAME from the lowered local (populated for
+    # locals/params/constructions); this map lets the Unresolved fallback in
+    # method_calls_literals.spl look up the real method symbol by
+    # (struct_name, method_name) and dispatch a direct call instead of failing.
+    # Static methods additionally use "static::{struct NAME}::{method name}" so
+    # an unresolved type receiver is never lowered as an instance value.
+    struct_method_syms: Dict<text, SymbolId>
+    # "{owner}::{method}" rows declared by impl blocks in more than one module
+    # (register_owner_method); the unresolved-receiver dispatch reports them
+    # instead of silently calling whichever module registered last.
+    struct_method_ambiguous: Dict<text, bool>
+    # "{owner}::{method}" -> true when registered by an inherent impl or inline
+    # method (takes precedence over trait impls), false when seen only from a
+    # trait impl (`impl Trait for Struct`).
+    struct_inherent_method_syms: Dict<text, bool>
+    # "{owner}::{method}" -> true when multiple distinct trait impls declare
+    # the same method on `owner` without an inherent override.
+    struct_trait_method_ambiguous: Dict<text, bool>
+    # "{struct NAME}::{method name}" -> the method's declared return type's
+    # struct NAME ("" when not a known Named struct). Methchain lane fix: a
+    # chained `obj.foo().bar()` needs to know foo()'s RESULT is a Pt so the
+    # second hop `bar` can look itself up in struct_method_syms, but
+    # struct_value_syms is only ever seeded for locals/params/constructions,
+    # never for a method call's result. Sourced from HirImpl.
+    # method_return_struct_names (built during HIR lowering, where the
+    # method's `-> Pt` annotation IS resolved regardless of native-vs-
+    # interpreted path) and consumed in method_calls_literals.spl's Unresolved
+    # arm to extend struct_value_syms to the call result local.
+    struct_method_return_names: Dict<text, text>
+    # "{struct NAME}::{method name}" -> true when the method's declared return
+    # type is Array/Slice. Methchain lane construct #5 (`obj.items()[0]`):
+    # sourced from HirImpl.method_return_is_array, consumed in
+    # method_calls_literals.spl's Unresolved arm to register the call result
+    # local into runtime_array_locals so a chained `[idx]` indexes through the
+    # runtime array path instead of misreading the raw boxed handle.
+    struct_method_return_is_array: Dict<text, bool>
+    # "{struct NAME}::{method name}" -> true when the method's declared return
+    # type is Optional(T), for unresolved native-call recovery in
+    # method_calls_literals.spl. Sourced from HirImpl.method_return_is_optional.
+    struct_method_return_is_optional: Dict<text, bool>
+    # Trait-typed receiver dispatch (bug
+    # stage2_trait_typed_receiver_method_unresolved_2026-10-10). Keyed by the
+    # trait's canonical "{owner module}.{Trait}" identity: the implementing
+    # type identities visible in this lowering (local module + providers).
+    trait_impl_owners: Dict<text, [text]>
+    trait_impl_owner_seen: Dict<text, bool> = {}
+    # "{trait identity}::{owner identity}::{method}" -> the impl method's
+    # SymbolId in the ACTIVE module table (providers relocated). Module-local
+    # SymbolIds: reset per module exactly like struct_method_syms.
+    trait_impl_methods: Dict<text, SymbolId>
+    # True only when the driver lowers the WHOLE build closure from HIR in
+    # this process, so every implementor is visible. Demand/package-index
+    # lanes lower only dirty packages and reuse archived MIR for the rest; the
+    # implementor set is unknown there, so trait-object calls fail closed at
+    # compile time. Not reset per module.
+    trait_impl_closure_complete: bool
+    # Running count of trait-object calls this lowering DEVIRTUALIZED (direct
+    # call to the single implementor). Never reset; the driver reads the delta
+    # per module and refuses to archive a module whose delta is non-zero
+    devirtualized_calls: i64 = 0
+    # Registration counters, never reset (bug
+    # mir_in_process_per_consumer_provider_rebuild_quadratic_2026-10-20):
+    # whole-closure walks of provider impl tables, and provider impl methods
+    # relocated into a consumer table. Read by the MIR provider specs.
+    trait_impl_provider_index_builds: i64 = 0
+    trait_impl_provider_relocations: i64 = 0
+    # Closure HIR modules consulted ONLY for trait-implementor registration
+    # when lower_module receives no providers (the stage3 bootstrap-fixed
+    # path lowers bootstrap_main alone; passing it full providers would also
+    # change provider class/method/global registration). Borrowed from the
+    # driver, never mutated.
+    trait_impl_provider_modules: [HirModule]
+    # "{enum NAME}::{variant name}" -> the struct NAME held by that variant's
+    # SINGLE-field payload, when it was constructed from a value already known
+    # to be that struct (see struct_value_syms.get(payload_local.id) at the
+    # construction site in lower_enum_construct_named/lower_enum_lit). Mirrors
+    # struct_method_return_names's role for method-call results: `case
+    # Ok(p): print(p.y)` / `case Circle(p): print(p.y)` binds `p` to the raw
+    # i64 payload word via rt_enum_payload with no HIR type info at all (enum
+    # payloads are untyped generic i64 slots at this layer), so
+    # resolve_field_index's struct_value_syms fallback found nothing and
+    # silently defaulted `p.y` to field 0. Consumed in lower_enum_match's
+    # single-payload bind arm to register struct_value_syms for the bound
+    # local, keyed by the SAME enum_name/variant this map was written under
+    # at construction time.
+    enum_payload_struct_names: Dict<text, text>
+    enum_single_payload_types: Dict<text, HirType>
+    # Full per-variant payload registry (2026-08-21). `enum_single_payload_types`
+    # above records ONLY arity-1 `Tuple` payloads; it is left exactly as it was
+    # so its fast path stays byte-identical, and these three carry every variant
+    # at full arity alongside it. All keyed by "{enum}::{variant}".
+    #   enum_variant_payload_types -- declared payload types in SOURCE ORDER,
+    #     for both Tuple (positional) and Struct (named) variants. Empty list
+    #     for Unit.
+    #   enum_variant_payload_names -- parallel ELEMENT-FOR-ELEMENT to the types
+    #     list. Struct variants carry the declared field names; Tuple variants
+    #     carry "" per slot (positional payloads have no name).
+    #   enum_variant_payload_kind -- "unit" | "tuple" | "struct", so a reader
+    #     can tell an empty Tuple from a Unit without guessing from arity.
+    enum_variant_payload_types: Dict<text, [HirType]>
+    enum_variant_payload_names: Dict<text, [text]>
+    enum_variant_payload_kind: Dict<text, text>
+    generic_enum_constructor_owners: Dict<text, bool>
+    # Declared type-parameter NAMES of each enum (bare and runtime_name
+    # keys), in declaration order, so a generic payload slot `T` can be
+    # substituted with the match subject's type argument (bug
+    # stage2_poll_payload_typeparam_match_2026-11-01).
+    enum_type_param_names: Dict<text, [text]>
+    # "{enum}::{variant}::{slot}" -> true for tuple-payload slots observed
+    # TEXT at the construction site (multi-field retag, agent_enumslots).
+    enum_tuple_text_slots: Dict<text, bool>
+    # MIR local ID -> true, for locals holding a runtime array value. Explicit
+    # id-keyed set (mirrors struct_value_syms) because the native flat-bridge
+    # path does not reliably thread the local's Array/Slice MIR type, so the
+    # type-based local_is_runtime_array scan returns false for `xs`.
+    runtime_array_locals: Dict<i64, bool>
+    # id-keyed set of locals that hold a runtime dict handle (rt_dict_new).
+    # Mirrors runtime_array_locals: dict handles are tagged i64 values, not raw
+    # element pointers, so `d[k]` reads must route to rt_dict_get instead of a
+    # raw getelementptr. The flat-bridge path does not thread a Dict MIR type,
+    # so this id-keyed tag is authoritative.
+    runtime_dict_locals: Dict<i64, bool>
+    collection_literal_operands: Dict<i64, [(LocalId, LocalId)]> = {}
+    collection_literal_ordinals: Dict<text, i64> = {}
+    # Container local id (array OR dict) -> the f64/f32 element MIR type
+    # observed at a store (`d[k] = 0.1`, `a.push(0.1)`, `a[i] = 0.1`). An
+    # empty `{}`/`[]` literal fixes the declared element type at the i64
+    # default and stores never retype the local, so without this the read
+    # side decodes the heap-boxed float via the integer `>>3` arm and leaks
+    # the box POINTER as an int (`var d = {}; d["k"] = 0.1; d["k"]` printed
+    # 13668775811778). Reads consult this map only when their statically
+    # resolved element type is the erased i64 default. Reset wherever
+    # runtime_dict_locals is reset (same local-id-collision lifecycle).
+    runtime_elem_value_type: Dict<i64, MirType>
+    # Array local ID -> element-type inference state for an unannotated
+    # `var c = []`: 1 = element type adopted from the first store, 2 = later
+    # stores disagreed (element type unknown; first/last/get fail loudly).
+    # Same per-function reset lifecycle as runtime_elem_value_type.
+    inferred_array_elem_state: Dict<i64, i64>
+    # MIR local ID of an ARRAY value -> the struct NAME of its elements, when
+    # every element's struct name was known at literal-build time (see
+    # lower_array_lit in method_calls_literals.spl). Bug (array-of-structs
+    # field misread): `pts[i].y` on `[Point(x:1,y:2), Point(x:3,y:4)]` always
+    # read field 0 (x) no matter which field name was requested -- reading an
+    # array element has no HIR type annotation (same erased-type gap as
+    # struct_value_syms elsewhere) AND no existing mechanism registered the
+    # DECODED element local's struct name in struct_value_syms either, so
+    # resolve_field_index's fallback chain found nothing and defaulted to
+    # index 0. This map lets the Index case (expr_dispatch.spl) look up the
+    # ARRAY's element struct name by the array's own local id and register it
+    # on the decoded per-element result, mirroring struct_field_type_name's
+    # existing role for nested single-struct field chains.
+    array_element_struct_syms: Dict<i64, text>
+    # MIR locals whose i64 bits already use the tagged RuntimeValue ABI.
+    runtime_value_local_ids: [i64]
+    # Compiler-only semantic marker for i64 locals returned by rt_raw_*_to_string.
+    # The renderer ABI remains i64 so LLVM preserves the tagged runtime-string
+    # handle; this marker prevents later text lowering from treating that handle
+    # as an ordinary numeric scalar and rendering its address again.
+    tagged_text_locals: Dict<i64, bool>
+    # Compiler-created fresh strings (concat results, scalar renders,
+    # interpolation segments) that a consuming concat may free
+    # (emit_text_temp_free). bug=pure_simple_twin_string_temporaries_never_dropped_2026-12-01
+    fresh_text_temps: Dict<i64, bool>
+    # bug=native_dict_get_text_if_val_double_decode_2026-11-06: locals holding
+    # a `d.get(k)` text result that lower_dict_runtime_read ALREADY decoded
+    # (rt_interp_cstr on a hit, flat nil 3 on a miss). HIR still says
+    # Optional(Str), so a present-edge `if val` must not decode them again.
+    decoded_text_option_locals: Dict<i64, bool>
+    # MIR locals that hold the canonical Option enum handle (enum id 1).
+    # Kept separate from runtime_value_locals so other enum/boxed handles are
+    # never mistaken for Option and an existing Option is not double-wrapped.
+    # Only ExistsCheck-derived payload-or-nil collections may narrow on a present edge.
+    exists_collection_locals: Dict<i64, bool>
+    # ExistsCheck (`.?`) results over a float/bool payload, and the if-val
+    # binders copied from them: a raw payload-or-nil word in an i64 slot.
+    # Only these may be nil despite a scalar HIR type; nil compares on them
+    # must stay runtime compares.
+    exists_scalar_word_locals: Dict<i64, bool>
+    # Payload-or-nil WORD local -> the Bool local that proves its presence
+    # (`rt_is_some` on the `.?` subject, the Result tag of `.ok`/`.err`, the
+    # dict-miss test of `d.get(k)`), and the if-val binders copied from them.
+    # A scalar payload word cannot answer presence by value (a present 3 is
+    # the nil word), so `x != nil` on such a word reads this bit instead.
+    # doc/08_tracking/bug/native_if_val_presence_test_dropped_2026-11-15.md
+    presence_word_locals: Dict<i64, i64>
+    # Value-position builtin `None` constructions: an absence witness for
+    # the T? join of value-position match/if arms (bug
+    # enum_payload_type_mismatch_untyped_option_match_2026-10-24).
+    option_none_locals: Dict<i64, bool>
+    # Context-free `[]` literals: they adopt the Array type of the other
+    # arms in a value-position join (bug
+    # enum_payload_type_mismatch_untyped_match_value_2026-10-24).
+    empty_array_lit_locals: Dict<i64, bool>
+    option_value_locals: Dict<i64, bool>
+    # Generic trait dispatch results whose `T?` was substituted from the
+    # receiver instance: the payload is the impl's raw word, never erased-T
+    # tagged, so `if val` must not re-tag it. Per function.
+    native_trait_concrete_option_locals: Dict<i64, bool> = {}
+    # Raw nil locals (0) that become tagged RuntimeValue nil (3) at collection boundaries.
+    nil_locals: Dict<i64, bool>
+    # Locals produced by an untyped `Ok(..)` / `Err(..)` constructor (no
+    # retained Result HIR type). Lets an if/match merge adopt the Result
+    # type of its typed arms (remember_merged_arm_identity).
+    untyped_result_ctor_locals: Dict<i64, bool>
+    # Untyped `Ok(p)` / `Err(p)` constructor local -> its payload's witnessed
+    # HIR type (retained local type, expression type, declared struct field
+    # type, or a native text word). An if/elif join whose every arm is such a
+    # constructor owns `Result<ok, err>` from these
+    # (remember_all_untyped_result_ctor_join).
+    untyped_ok_ctor_payload_types: Dict<i64, HirType>
+    untyped_err_ctor_payload_types: Dict<i64, HirType>
+    # Enum NAME -> ordered variant names. The variant's index is its runtime
+    # discriminant (rt_enum_new / rt_enum_check_discriminant). Name-keyed for the
+    # same symbol_id_value(-1) interpreter landmine as struct_field_order.
+    enum_variant_index: Dict<text, [text]>
+    # Enum NAME -> runtime discriminants, parallel to enum_variant_index.
+    enum_variant_discriminants: Dict<text, [i64]>
+    # Variant LEAF name -> every bare enum owner currently registered under
+    # `enum_variant_index` that declares that leaf. Maintained incrementally by
+    # `reindex_enum_variant_owners` at each enum registration (including the
+    # divergent bare-name eviction path, so an evicted owner is withdrawn).
+    #
+    # Exists purely as the O(1) inverse of a full-keyspace scan. Dot-qualified
+    # enum construction (`CompileResult.CodegenError(..)`) arrives as a
+    # MethodCall whose receiver payload must NOT be re-matched on the Stage-3
+    # native lane (see the bug record). The conservative recovery therefore
+    # searches by variant leaf instead -- but doing that as a nested loop over
+    # `enum_variant_index.keys()` runs per METHOD CALL and allocates a fresh key
+    # array each time, which is the phase-5 MIR allocation runaway. A unique
+    # owner is exactly a single-element list here, matching the old scan's
+    # `count == 1` acceptance.
+    enum_variant_owners: Dict<text, [text]>
+    # Bare enum NAME -> a description of a DIVERGENT same-bare-name registration
+    # that overwrote an earlier one. enum_variant_index above is keyed by the
+    # BARE enum name and is LAST-WINS, so an enum declared in another module
+    # under the same bare name silently evicts this one's variant set; a later
+    # lookup then misses and used to return a silent -1. Recorded only when the
+    # two variant sets actually DIFFER, so the 192 benign identical
+    # re-registrations stay quiet. Read by `enum_variant_miss_detail` to NAME
+    # the colliding owner in the miss diagnostic. See
+    # doc/08_tracking/bug/enum_bare_name_collision_registry_2026-08-01.md.
+    enum_bare_name_collisions: Dict<text, text>
+    # --- Step (c), 2026-08-02: DUAL KEY by runtime_name --------------------
+    # The three maps above are keyed by the BARE enum name and are last-wins,
+    # so two enums sharing a bare name cannot both be represented. These
+    # parallel maps are keyed by `HirEnum.runtime_name`
+    # ("{owner_module}.{name}", declaration_lowering.spl:755), which is unique
+    # per declaration, so EVERY declaration survives registration -- nothing is
+    # ever evicted here.
+    #
+    # The bare maps are deliberately KEPT and still written exactly as before.
+    # Readers are migrated incrementally: every reader goes through
+    # `enum_variant_discriminant` / `enum_variant_names` / `enum_runtime_id`,
+    # which try the QUALIFIED key first and fall back to the bare key. A caller
+    # that cannot derive a runtime_name therefore behaves exactly as it did
+    # before this change, and a caller that can derive one gets the right enum.
+    # Degrading to the bare key can never be a NEW silent wrong answer -- it is
+    # the pre-existing behaviour -- and when the bare name is contested the
+    # fallback is reported through `enum_bare_ambiguous` below.
+    enum_variant_index_q: Dict<text, [text]>
+    enum_variant_discriminants_q: Dict<text, [i64]>
+    enum_runtime_id_index_q: Dict<text, i64>
+    # runtime_name -> bare name. Lets the owner-search scans iterate the
+    # QUALIFIED keyspace (where owner counts are truthful) while still handing
+    # a bare name back to call sites that key other maps by it.
+    enum_runtime_to_bare: Dict<text, text>
+    # Bare name -> true once two DIVERGENT declarations have claimed it. This is
+    # the ambiguity flag: readers that fell back to the bare key consult it
+    # rather than silently picking the survivor.
+    enum_bare_ambiguous: Dict<text, bool>
+    # Active-module enum name -> runtime ID, plus a shared collision registry.
+    enum_runtime_id_index: Dict<text, i64>
+    enum_runtime_id_names: Dict<text, text>
+    # Let-symbol id -> the bound Lambda HirExpr, for `val f = \x: ...` bindings.
+    # Direct calls `f(args)` are inlined by beta-reduction at the call site
+    # (lambda-lift). Capturing-by-read works incidentally because the body is
+    # lowered in the enclosing scope; lambdas used as first-class values
+    # (passed/stored, not directly called) are a known gap.
+    lambda_bindings: Dict<i64, HirExpr>
+    # Let-symbol id -> a snapshot of `local_map` taken at the exact moment the
+    # lambda was bound (`val f = \x: ...`). Oracle semantics for a capturing
+    # lambda are by-VALUE capture: mutating the captured variable after the
+    # `val f = ...` binding must not change what `f` sees. try_inline_lambda_call
+    # swaps this snapshot in for the duration of the beta-reduced body lowering
+    # so free-variable references resolve to their bind-time LocalId, not the
+    # live (possibly SSA-reassigned) one.
+    lambda_capture_snapshot: Dict<i64, Dict<i64, LocalId>>
+    current_has_vhdl_metadata: bool
+    # Normalized @gpu target while lowering one function body.
+    current_gpu_kernel_target: text
+    # Target-agnostic capability flags cached once per function body.
+    current_gpu_lowering_caps: GpuKernelLoweringCaps
+    # True while lowering the body of a function declared `-> bool`.
+    # lower_return_expr needs the DECLARED return type to put a bare `.?`
+    # in bool position, and resolved_call_hir_return_type only answers for
+    # symbols present in the symbol table -- it returns nil for locally
+    # lowered functions, which silently skipped the coercion. lower_function
+    # has fn_.return_type in hand, so it records the answer here instead.
+    current_fn_returns_bool: bool
+    # True while lowering a method body. A method of a generic class takes its
+    # `T` arguments plain (untyped symbol), a free generic fn takes them
+    # encoded; a `Dict<K, T>` read follows the body's convention.
+    current_fn_is_method: bool
+    # Expected Result/Option wrapper type at an immediate constructor slot
+    # (`return Ok(x)`, `val r: Result<u64, _> = Ok(x)`, or tail `Ok(x)`).
+    expected_enum_construct_hir_type: HirType? = None
+    # Declaration-owned binders of the active callable and exact method owner.
+    # Scoped across nested function lowering; RTI never discovers them from
+    # the explicit argument vector it is trying to validate.
+    current_rti_consumer_params: [text] = []
+    # Compilation-wide identity for named types. HIR SymbolIds are local to
+    # each module, so cross-module Struct/Enum references need one shared key.
+    canonical_type_symbols: Dict<text, i64>
+    # Inverse of the invocation-owned canonical map. Store the full key:
+    # class_type_names may change after a symbol is minted.
+    canonical_type_symbol_names: Dict<i64, text> = {}
+    # Counts only legacy-map fallback rows, for differential work evidence.
+    canonical_type_reverse_scan_rows: i64 = 0
+    # Counts every change of the two id dicts (insert or replacement), and
+    # the count at which the owner promotion last retained them; -1 = never.
+    # Equal counts mean nothing was allocated into them since. Every writer
+    # goes through canonical_type_symbols_touch_v1. See transient_owner.spl.
+    canonical_type_symbols_epoch: i64 = 0
+    canonical_type_symbols_promoted_epoch: i64 = -1
+    # mutglobal2 lane (module-level `var`/`val` mutation end-to-end, see
+    # scratchpad/mutglobal_plan.md + scratchpad/mutglobal2 report). Module
+    # symbol id -> true, for EVERY module-level binding (`var` OR `val`).
+    # Populated once per module (function_lowering.spl's `lower_const`,
+    # called from module_lowering.spl's `lower_module` BEFORE any function
+    # body is lowered -- see the reordering there). i64-keyed bool set
+    # (mirrors `runtime_array_locals`/`nil_locals` above) deliberately, NOT
+    # `Dict<SymbolId, MirType>`/`Dict<SymbolId, MirConstant>`: this file's own
+    # `struct_value_syms`/`bitfield_map` comments already document the
+    # symbol-id-vs-struct-key interpreter landmine, and empirically a
+    # `Dict<i64, MirType>` struct FIELD (as opposed to a local var or a
+    # function parameter of type MirType, both of which are used all over
+    # this compiler already) made the seed interpreter's struct-literal
+    # construction silently leave the field as `Value::Nil` instead of an
+    # empty dict (`MirLowering(..., global_static_ids: {}, ...)` failed at
+    # the first `self.global_static_ids[id] = ...` with "cannot index assign
+    # to field `global_static_ids` of type nil" even though the field WAS
+    # present in the constructor call) -- a plain bool-set sidesteps that
+    # entirely (proven pattern, several other bool-set fields already exist
+    # on this exact struct). The actual MirStatic/MirConstant data for a
+    # member of this set is fetched on demand from the already-populated
+    # `self.builder.module.statics`/`.constants` (Dict<SymbolId, ...>) by
+    # VALUE iteration (`.values()`), matching on `.symbol.id` -- iterating a
+    # dict's values list does not hit the struct-key lookup landmine, only
+    # constructing a fresh key to probe `.has()`/`[]` on that dict would.
+    # Consulted by expr_dispatch.spl's NamedVar/Var read hook (to emit
+    # `LoadGlobal`/inline a `Const` instead of erroring) and
+    # mir_lowering_stmts.spl's `lower_assign_var` write hook (to emit
+    # `StoreGlobal` for the mutable subset).
+    global_symbol_ids: Dict<i64, bool>
+    imported_global_initializers: Dict<i64, text>
+    # O(1), allocation-free hot lookup mirrors for the struct-keyed module
+    # dictionaries. i64 identity avoids the seed's SymbolId-key lookup bug.
+    # CORRECTION 2026-09-02: the paragraph above claims that naming such a
+    # field in the `MirLowering(...)` constructor call STILL leaves it nil, and
+    # on that basis recommends a bool-set workaround. That claim does NOT
+    # reproduce on seed md5 286f66b8615dce0e0da788f0550c4008 for a
+    # struct-valued `Dict<i64, Struct>` field -- measured directly, see
+    # test/01_unit/compiler/50.mir/mir_lowering_global_maps_initialized_spec.spl
+    # (4 examples, 0 failures: `.contains()` on an empty map, index-assign,
+    # read-back, and `.len()` all behave). The two fields below were nil for a
+    # much more ordinary reason: they were simply MISSING from the constructor
+    # call, and no later assignment ever set them. Do not reach for the
+    # bool-set workaround here; initialise the field.
+    # Record: doc/08_tracking/bug/mcp_native_build_post_mono_nil_contains_2026-09-01.md
+    global_statics_by_id: Dict<i64, MirStatic>
+    global_constants_by_id: Dict<i64, MirConstant>
+    # array_global_2026-07-25: companion map, symbol id -> the module-level
+    # `val`/`var` binding's ORIGINAL HIR initializer expression. Populated
+    # alongside `global_symbol_ids` (see `lower_const`, function_lowering.spl).
+    # Consulted only as a fallback by `try_lower_global_read` (expr_dispatch.spl)
+    # for an immutable `val` whose folded MIR constant is a COMPOUND value
+    # (Array/Tuple/Struct/...): neither `emit_const` (only renders a scalar
+    # LLVM literal -- inlining a compound value through it produced a bad
+    # LLVM constant and crashed at runtime, confirmed empirically with
+    # `val SIZES = [10,20,30]`) nor real `MirModule.statics` storage (the
+    # cranelift backend's `declare_module_statics` only accepts scalar
+    # Int/Bool/Zero inits, and the module-init-constructor auto-call wiring
+    # that could otherwise runtime-construct+StoreGlobal it only exists for
+    # the LLVM/C backends -- see `llvm_native_link.spl`) can represent it.
+    # Instead, re-lower the ORIGINAL initializer expression fresh at each
+    # reference site (`self.lower_expr(hir_expr)`), exactly as if the
+    # literal had been written inline at the use site (already proven to
+    # work). Safe because the binding is immutable: every reference
+    # constructs an equal, independent value. i64-keyed (not
+    # `Dict<SymbolId, ...>`) deliberately, matching `global_symbol_ids` --
+    # see its doc comment for the struct-keyed-dict interpreter lookup
+    # landmine this sidesteps.
+    global_const_exprs: Dict<i64, HirExpr>
+    # Bug cranelift_native_aggregate_return_nil_receiver_hosted_wm_2026-07-26:
+    # dedupe set for `report_mutable_array_global` (expr_dispatch.spl) so the
+    # "mutable array global has no backing static" diagnostic is emitted once
+    # per symbol instead of once per reference site.
+    array_global_mutation_warned: Dict<i64, bool>
+    # P6 TargetHIR task overlay ledger for the eight symbol-writer rows
+    # (mir_target_hir_symbol_writes.spl); legacy mode records nothing.
+    symbol_write_ledger: MirSymbolWriteLedger
+    target_context: MirTargetContext
+    # Compiler-owned source compilation must not inherit bootstrap shortcuts
+    # from the process environment. Legacy driver entrypoints leave this true.
+    allow_ambient_bootstrap_policy: bool
+    # WP-E (resource ownership): every MIR local, in the CURRENT function,
+    # that owns an affine `resource`-typed value (an `iso`-wrapped Named
+    # type registered in compiler.frontend.resource_registry -- see
+    # mir_hir_type_is_resource, mir_lowering_stmts.spl) and has not yet been
+    # consumed. Reset per function alongside the other local-id-keyed
+    # tracking maps (reset_function_local_tracking, function_lowering.spl).
+    resource_owned_locals: [LocalId]
+    # Local id -> true once a resource-owned local has been consumed: moved
+    # into another binding, handed back as the function's own return value,
+    # dropped at an earlier `?`/`return` exit, or closed via `.close()`.
+    # Prevents a double Drop for the same local on the same lowered path.
+    consumed_resource_locals: Dict<i64, bool>
+    # Array move-instead-of-copy approvals for the function being lowered
+    # (mir_array_move.spl, keyed by HIR symbol id): Let-bound symbols whose
+    # array place init is moved. Saved/restored around nested lowering.
+    array_move_let_symbols: Dict<i64, bool>
+    # Declaration-owned link names contain no foreign SymbolIds. ABI spelling
+    # is learned from HirFunction attributes, never guessed from an import.
+    callable_link_names: Dict<text, text>
+    # Complete text values at Simple declarations; C declarations retain the
+    # existing pointer adaptation. Keys use the same canonical owner as links.
+    callable_text_value_abi: Dict<text, bool> = {}
+    # Named-call parameter rows for providers held only as module surfaces
+    # (PM3 unit lane). Key: bare callable name and "{owner}.{name}"; value:
+    # "name1,name2|101" (param names, then one default flag char per param).
+    # HIR-prescan registry rows stay authoritative: these are consulted only
+    # when bootstrap_fn_param_defaults_lookup misses. Ambiguous keys (two
+    # surface providers, different shapes) refuse in surface_fn_param_ambig_v1.
+    surface_fn_param_rows_v1: Dict<text, text> = {}
+    surface_fn_param_ambig_v1: Dict<text, bool> = {}
+    # is_entry_module of the lower_module call in progress. Threaded to the
+    # per-function MIR naming fallback instead of relying on its default
+    # argument (see function_lowering.spl).
+    lowering_entry_module: bool
+    # Reset at each module boundary; authority comes from local HirFunction
+    # extern declarations, never a bare name or function-shaped value.
+    exact_extern_signatures: Dict<i64, MirSignature> = {}
+    # Consumer-local symbol -> serialized declaration admission (0 is raw).
+    runtime_value_extern_abis: Dict<i64, i64> = {}
+    # Exact semantic runtime facade declarations that use an adapted tagged
+    # ABI. Kept separate from exact_extern_signatures, whose entries describe
+    # raw fixed C ABI prototypes.
+    adapted_file_write_bytes_externs: Dict<i64, MirAdaptedFileWriteBytesExternReceiptV1> = {}
+    # E-MIR-TYPE-Error advisories already emitted (rate limit; see
+    # lower_type's HirTypeKind.Error arm). Key: "<module id>::<function>".
+    # Reset at each module boundary; unused when the level is `error`.
+    mir_type_error_reports: Dict<text, i64> = {}
+    # Lowering ADVISORIES (E-MIR-TYPE-Error, E-MIR-MATCH-GUARD). Deliberately
+    # NOT `errors`: every non-driver route treats `errors.len() > 0` as fatal
+    # and lowering itself compares `errors.len()` around sub-lowerings
+    # (`errors_before`), so an advisory in `errors` changes behaviour. The
+    # driver reports these as warnings; see `MirLowering.advisory`.
+    mir_advisories: [MirError] = []
+    # SIMPLE_MIR_VERIFY_LEVELS resolved once per lowering (id -> level).
+    mir_advisory_levels: Dict<text, text> = {}
+    mir_advisory_levels_loaded: bool = false
+    # Site-J free-on-exit (native_struct_arg_per_call_leak_2026-12-01): free a
+    # non-escaping struct parameter's entry copy before every Ret. Opt-in:
+    # only a backend whose struct Aggregate is an rt_alloc block (LLVM) may
+    # set it; CodegenPipeline (HIR-JIT/SMF) builds struct aggregates in stack
+    # slots (driver JIT mode's cranelift_codegen_adapter uses rt_alloc).
+    free_param_struct_copies: bool = false
+    # Returned-struct free (native_struct_arg_per_call_leak_2026-12-01, #13447):
+    # free the outer rt_alloc block of a provably fresh struct return when the
+    # caller drops the call statement or only field-reads a `val` binding.
+    # Opt-in: only AOT LLVM (struct Aggregate is an rt_alloc pointer;
+    # CodegenPipeline (HIR-JIT/SMF) uses stack slots; driver JIT mode's
+    # cranelift_codegen_adapter uses rt_alloc).
+    free_returned_structs: bool = false
+    # Set on a lambda-lift child lowering when an ancestor lowering has
+    # free_returned_structs: its own lifts still run native_text_rc_v1 (a
+    # lambda nested in a lambda). Gates nothing else.
+    native_rc_lifts: bool = false
+    fresh_struct_returns: Dict<text, text> = {}
+    fresh_scalar_tuple_returns: Dict<text, i64> = {}
+    # SIMPLE_NATIVE_TEXT_RC=3 only: link name -> arity of a function whose every
+    # result is a tuple literal (any element types). Its block is fresh and
+    # each slot holds one count the callee's RC pass retained, so a caller
+    # that only destructures it releases the slots and frees the block
+    # (rc_text_release_v1).
+    fresh_rc_tuple_returns: Dict<text, i64> = {}
+    # Same fact for EVERY module of the closure, filled by the struct prescan
+    # (prescan_fresh_rc_tuple_returns_v1) before any module lowers, so a
+    # caller sees a callee in another module. Never reset per module. A link
+    # whose analysis failed in any module is poisoned in xmod_rc_tuple_bad.
+    xmod_fresh_rc_tuple_returns: Dict<text, i64> = {}
+    xmod_rc_tuple_bad: Dict<text, bool> = {}
+    # `fresh_struct_returns` members whose literal result holds inline value-struct
+    # literals only it owns: link name -> inner-free tree of field indices (rsf_tree_node_v1 words,
+    # every level; see compute_fresh_inner_fields_v1).
+    fresh_inner_fields: Dict<text, [i64]> = {}
+    # Functions whose every result is a fresh Result/Option around a fresh struct block:
+    # link name -> payload layout, and link name -> "Result" / "Option".
+    fresh_wrapped_returns: Dict<text, text> = {}
+    fresh_wrapped_enum: Dict<text, text> = {}
+    # wrapped link -> inline inner field indices solely held by the Ok/Some payload block
+    fresh_wrapped_inner: Dict<text, [i64]> = {}
+    # Functions whose every result is a fresh Option<[S]> / Result<[S], E> around a fresh array literal of owned
+    # value-struct elements (seed `fresh_wrapped_array_returns` twin): link -> element layout / "Result" / "Option".
+    fresh_wrapped_array_returns: Dict<text, text> = {}
+    fresh_wrapped_array_enum: Dict<text, text> = {}
+    # By-value struct parameters whose incoming block the callee never keeps (compute_entry_copy_params_v1):
+    # link name -> per-position param layout key ("" = not admitted). A fresh struct passed there
+    # (`f(g(x))`) is freed by the caller after the call.
+    entry_copy_params: Dict<text, [text]> = {}
+    # Literal-bound value-struct locals (`val p = Memo(.., inner: Inner(..))`, seed #14093 twin):
+    # set per module by compute_literal_lend_params_v1. `literal_lend_params` is `entry_copy_params`
+    # plus read-only-leaf borrows (link name -> per-position layout key, "" = not a lend position).
+    literal_struct_releases: bool = false
+    literal_lend_params: Dict<text, [text]> = {}
+    xmod_literal_lend_params: Dict<text, [text]> = {}
+    xmod_literal_lend_bad: Dict<text, bool> = {}
+    # Per function (scan_literal_struct_let_v1): admitted literal local sym -> layout key, and its
+    # planned lend count (confirmed at lowering through param_copy_lend_* like an entry copy).
+    literal_struct_release_syms: Dict<i64, text> = {}
+    literal_struct_lend_count: Dict<i64, i64> = {}
+    # Set per function (compute_struct_return_releases_v1): fresh call-argument temporaries may be freed.
+    arg_temp_enabled: bool = false
+    # Set per function (compute_struct_return_releases_v1), native RC stage 3 only: an unbound
+    # value-struct literal argument lent to a `literal_lend_params` position is freed after the call.
+    lit_arg_temp_enabled: bool = false
+    # Site-J entry copies lent bare to a copying parameter (#13963 twin, rsf_param_copy_exit_plan_v1):
+    # param symbol id -> planned lend count / lends confirmed by the plain call arm / layout key;
+    # a lend that lowered any other way marks the param bad and keeps its copy.
+    param_copy_lend_planned: Dict<i64, i64> = {}
+    param_copy_lend_confirmed: Dict<i64, i64> = {}
+    param_copy_lend_layout: Dict<i64, text> = {}
+    param_copy_lend_bad: Dict<i64, bool> = {}
+    last_plain_struct_call_name: text = ""
+    last_plain_struct_call_local: i64 = -1
+    # Parameter bound to a local (`val x = m`, seed #14205 / #14228 twin), per function:
+    # `param_copy_bind_lets` = planned bind Let sym -> entry-copy param sym (each confirmed at lowering
+    # into `param_copy_lend_confirmed[param]`); `literal_bind_params` = admitted bound local `x` -> param
+    # sym (released like a literal local once its Let is confirmed to have copied);
+    # `last_struct_value_copy_local` = the local `maybe_copy_struct_value` last materialised.
+    param_copy_bind_lets: Dict<i64, i64> = {}
+    literal_bind_params: Dict<i64, i64> = {}
+    # By-value struct parameters whose entry copy the returned array literal MOVES (seed `array_param_moves`).
+    array_literal_move_syms: Dict<i64, bool> = {}
+    # Fresh arrays of structs released when they die (seed #14275 twin): `fresh_array_returns` link -> element
+    # layout (every result is a literal of owned value-struct elements); per function `array_release_syms`
+    # sid -> 0 buffer only (class elements) / 1 literal of value structs (elements freed only when lowering
+    # confirms every element is owned, `array_lit_owned`) / 2 plain fresh-array call; `array_release_owned`
+    # = registered sid -> elements freed with the buffer.
+    fresh_array_returns: Dict<text, text> = {}
+    fresh_array_safe_overwrite_params: Dict<text, [bool]> = {}
+    array_release_syms: Dict<i64, i64> = {}
+    array_release_owned: Dict<i64, bool> = {}
+    array_lit_owned: Dict<i64, bool> = {}
+    # fresh-array literal sym -> inner-free tree every element holds alone (freed under each element block)
+    array_release_inner_syms: Dict<i64, [i64]> = {}
+    # primitive-array sym whose plain `x = [..]` statements each free the buffer they replace (seed #14446)
+    array_overwrite_syms: Dict<i64, bool> = {}
+    # Todo 1003 / 898 (a): bound push results (`var s = r.push(x)` / `var u = q.push(a).push(b)`)
+    # owned by the block-end release so lowering binds a private copy and releases it at block end.
+    push_copy_let_syms: Dict<i64, bool> = {}
+    push_chain_copy_depth: i64 = 0
+    push_chain_copied: bool = false
+    last_struct_value_copy_local: i64 = -1
+    last_array_value_copy_local: i64 = -1
+    # True for a struct (possibly wrapped), false for a scalar tuple.
+    returned_struct_release_syms: Dict<i64, bool> = {}
+    returned_struct_bound_locals: Dict<i64, i64> = {}
+    returned_struct_scope_tokens: Dict<i64, i64> = {}
+    # release syms whose callee has fresh_inner_fields (or whose literal has inline inner literals) and
+    # whose every mention is a scalar field chain: sym id -> inner-free tree (rsf_tree_node_v1 words)
+    # freed with the outer block. The fresh_inner_fields / fresh_wrapped_inner plans use the same tree.
+    returned_struct_inner_syms: Dict<i64, [i64]> = {}
+    # release syms holding a wrapped call result: sym -> "Result" / "Option"
+    returned_struct_wrapped_syms: Dict<i64, text> = {}
+    # release syms holding a fresh wrapped-array call result read only by variant tests: sym -> "Result" / "Option"
+    returned_struct_wrapped_array_syms: Dict<i64, text> = {}
+    returned_struct_release_frames: [[i64]] = []
+    # Literal-bound object release (todo 611, slice 1): free the outer rt_alloc
+    # block of `val p = Pt(..)` / `val s = Sv(..)` when every other mention of
+    # the local is a field chain. Opt-in: only the Cranelift JIT lane
+    # (cranelift_codegen_adapter builds a struct Aggregate with rt_alloc).
+    # doc/08_tracking/bug/seed_jit_class_instance_never_freed_2026-12-01.md
+    free_literal_object_locals: bool = false
+    # set per module by compute_fresh_struct_returns_v1 (verification capture,
+    # AOP advice or mocks present): no literal-object release in that module.
+    literal_object_release_blocked: bool = false
+    literal_object_release_syms: Dict<i64, bool> = {}
+    # dest local of the Aggregate(Struct) most recently emitted by
+    # lower_struct_construct_core; -1 when the last construction was not one.
+    last_literal_object_local: i64 = -1
+    # Slice 5 (todo 611): release sym -> field names whose class literal it
+    # owns (scan), and the fields of the last construction that stored a
+    # nested literal's own Aggregate(Struct) dest raw (lowering confirmation).
+    literal_object_owned_field_plan: Dict<i64, [text]> = {}
+    last_literal_object_owned_indices: [i64] = []
+    last_literal_object_owned_names: [text] = []
+    # Slice 2 (todo 611): factory results and lends to borrowing callees.
+    # link name -> struct/class symbol id of every result (a fresh literal).
+    fresh_object_returns: Dict<text, i64> = {}
+    # link name -> per parameter: the struct/class symbol id when every mention
+    # of the parameter in the body is a field chain, else -1.
+    object_borrow_params: Dict<text, [i64]> = {}
+    # release syms bound to a factory call: sym -> factory link name
+    factory_object_release_syms: Dict<i64, text> = {}
+    # release syms with lends: sym -> number of lend sites the HIR scan counted,
+    # and the number the lowering confirmed through the plain direct call arm.
+    object_lend_expected: Dict<i64, i64> = {}
+    object_lend_confirmed: Dict<i64, i64> = {}
+    # release syms whose free was emitted on some edge / revoked before any.
+    object_release_emitted_syms: Dict<i64, bool> = {}
+    object_release_revoked_syms: Dict<i64, bool> = {}
+    # Aggregate(Struct) dests of the function being lowered, and the result
+    # symbol id when that function is in fresh_object_returns (else -1).
+    literal_object_dest_locals: Dict<i64, bool> = {}
+    current_fresh_object_symbol: i64 = -1
+    # loop_stack.len() when each release frame was pushed (break/continue).
+    returned_struct_release_frame_loops: [i64] = []
+    # Slice 3 (todo 611): method lends, transitive lends, forwarding factories.
+    # The direct call the InstanceMethod arm emitted last: callee link name,
+    # operand count (receiver included) and the receiver's symbol id when the
+    # receiver is a bare local (else -1). Consumed by the MethodCall dispatch.
+    last_plain_method_call_name: text = ""
+    last_plain_method_call_argc: i64 = -1
+    last_plain_method_call_receiver: i64 = -1
+    # link name -> flattened (symbol id, lend count) pairs: parameters and
+    # factory result locals whose summary entry relies on lends in that body.
+    object_borrow_proof_lends: Dict<text, [i64]> = {}
+    # those symbols for the function being lowered: an unconfirmed lend is a
+    # hard error, because callers already rely on the summary.
+    object_borrow_proof_syms: Dict<i64, bool> = {}
+    # object symbol of each locally released sym with counted lends, and the
+    # lends of that sym inside unreachable statement suffixes lower_block
+    # dropped (never lowered, so never confirmed; tolerated per symbol only).
+    object_lend_symbol: Dict<i64, i64> = {}
+    object_lend_skipped: Dict<i64, i64> = {}
+    # Slice 4 (todo 611): unbound temporaries and conditional/static/method factories.
+    # Unbound-temporary release enabled for the current function.
+    object_temp_enabled: bool = false
+    # Suppress temporary release for the immediate operand of `&` / `&mut`.
+    object_temp_suppress: bool = false
+    # LocalId.id -> struct/class symbol id for literal constructions in this fn.
+    plain_literal_object_symbols: Dict<i64, i64> = {}
+    # LocalId.id -> normalized link name for plain fresh-object factory calls.
+    plain_object_factory_locals: Dict<i64, text> = {}
+    # Normalized link name -> true for static/instance methods in fresh_object_returns.
+    fresh_object_method_links: Dict<text, bool> = {}
+    # Last plain direct call emitted by InstanceMethod or StaticMethod.
+    last_plain_method_factory_name: text = ""
+    last_plain_method_factory_local: i64 = -1
+    # E-MATCH-NONEXHAUSTIVE-VALUE (35.semantics/value_match_exhaustiveness):
+    # mode ("" = not yet resolved), statement-position match keys (scrutinee
+    # span) and already-reported keys. Accumulated per lowering; keys carry
+    # file:line:col so they never collide across functions.
+    vm_mode: text = ""
+    vm_stmt_match_keys: Dict<text, bool> = {}
+    vm_reported: Dict<text, bool> = {}
+    # 3a guard-count invariant (lower_match_case): guard branches the match
+    # being lowered must emit / has emitted. Saved and restored around nested
+    # matches. Level: advisory id E-MIR-MATCH-GUARD.
+    match_guards_expected: i64 = 0
+    match_guards_lowered: i64 = 0
+    # Loop nesting seen by `lambda_capture_scan_supported`: a `break`/`continue`
+    # is liftable only inside a loop of the same lambda body.
+    lambda_scan_loop_depth: i64 = 0
+    # Only installed by the complete final-archive consumer, never inferred
+    # from environment labels or a partial module graph.
+    declaration_repository: MirHirDeclarationRepositoryV1? = None
+    # ID-free index into the retained body-free declaration repository.
+    declaration_enum_provider_keys: Dict<text, text> = {}
+    declaration_enum_positions: Dict<text, i64> = {}
+    # Bare payload keys belong to the current local shadow, when present.
+    declaration_enum_payload_owner: Dict<text, text> = {}
+    declaration_parameter_defaults: Dict<text, MirHirCallableDefaultsV1> = {}
+    declaration_parameter_defaults_ambiguous: Dict<text, bool> = {}
+    declaration_field_defaults: Dict<text, [MirHirFieldDeclarationV1]> = {}
+    declaration_field_default_owners: Dict<text, text> = {}
+    # Cycle-105: per-module emission scratch for lower_module_emit_all_v1's
+    # function loop. The local-var form hit the cycle-78 unpromoted-capture
+    # class (local references, promotion pins, and log lines all failed --
+    # cycle-104); a struct field with copy-modify-reassign is the proven
+    # transport. Assigned once per module before the loop; NOT cleared after
+    # (the next module's assignment is the reset -- sequential lowering only).
+    lower_emit_fn_values: [HirFunction] = []
+    # Generic free fn per value-struct T (generic_struct_spec_v1.spl): armed per whole-module emission,
+    # `fn symbol|struct layout` -> spec number (-1 = refused), the clones and their link names.
+    generic_spec_active: bool = false
+    generic_spec_keys: Dict<text, i64> = {}
+    generic_spec_fns: [HirFunction] = []
+    generic_spec_call_names: [text] = []
+    # Clones may join fresh_struct_returns / fresh_array_returns (set once the fresh-return analysis ran in full).
+    generic_spec_fresh_ok: bool = false
+    # Provider session index (provider_metadata.spl). A pure function of
+    # the provider HIR list, built ONCE per lowering session (the first
+    # lower_module call with that list) and then read-only until the list
+    # changes, so every consumer module reuses it instead of rebuilding it.
+    # Born inside one module's transient scope and retained by
+    # promote_transient_owner like every other cross-module registry; never
+    # mutated in a later scope (a different provider list REPLACES the whole
+    # set with carriers born in the then-current scope). Holds no consumer
+    # SymbolIds: rows name provider-table ids only.
+    provider_session_names: [text] = []
+    # Immutable ordered-content authority supplied by the closure owner.
+    # provider_session_content_key names the rows currently installed;
+    # provider_session_requested_key names the provider snapshot a caller is
+    # about to lower. An empty requested key never authorizes reuse.
+    provider_session_content_key: text = ""
+    provider_session_requested_key: text = ""
+    # Rebuilding invalidates the promotion proof for the read-only indexes.
+    provider_session_needs_promotion: bool = true
+    # Scalar session accounting (mir_provider_session_reuse_reason_v1 codes),
+    # emitted by the driver through SIMPLE_MEM_SNAPSHOT_FILE. Three i64 writes
+    # per ensure call; no formatting, no allocation.
+    provider_session_build_count: i64 = 0
+    provider_session_hit_count: i64 = 0
+    provider_session_last_reason: i64 = 0
+    provider_session_promotion_count: i64 = 0
+    # Index-aligned with provider_session_names: true where the provider passes
+    # the classes/enums/structs/impls gate, so its link table may be non-empty.
+    provider_session_links_ready: [bool] = []
+    # Per-module demand cache: provider index -> `mir_provider_function_name`
+    # link table, built only for providers this module actually requests
+    # (provider_links_for_v1). The session no longer holds a link table for
+    # every provider (bug mir_shard_staged_batch_rss_growth_2026-12-07).
+    # Reset with provider_method_materialized; emptied before the scope pauses.
+    provider_links_demand_cache: Dict<i64, Dict<i64, text>> = {}
+    # Demand index of provider method dispatch rows: "{owner}::{method}" (and
+    # "static::..." ) -> row ids in the exact order the eager provider loop
+    # used to register them. Rows are materialized into struct_method_* only
+    # when the consumer looks the key up (provider_method_materialize_v1).
+    provider_method_row_keys: Dict<text, [i64]> = {}
+    provider_session_trait_ambiguous_keys: Dict<text, bool> = {}
+    provider_method_row_provider: [i64] = []
+    # 0 = class-method row (register_provider_class), 1 = owner row
+    # (register_provider_method_fields_v1).
+    provider_method_row_kind: [i64] = []
+    provider_method_row_symbol: [i64] = []
+    provider_method_row_class_symbol: [i64] = []
+    provider_method_row_return_type: Dict<i64, HirType> = {}
+    # Current module function symbol id -> declared return type (generic
+    # templates included). Read only by enum_match_expr_type to own bare
+    # match arms over a call whose callee symbol carries no Function type.
+    module_fn_declared_returns: Dict<i64, HirType> = {}
+    module_fn_params: Dict<i64, [HirParam]> = {}
+    # Return-type interface v1 for declared callables, consumed by
+    # enum_match_expr_type before falling back to module_fn_declared_returns.
+    rti: ReturnTypeInterfaceTable = ReturnTypeInterfaceTable.new()
+    # Always-empty stand-in swapped into `rti` while lower_module_transient_scoped
+    # promotes the owner, when the module stored nothing into `rti`: the
+    # accumulated table is then not re-walked once per module.
+    rti_promote_spare_v1: ReturnTypeInterfaceTable = ReturnTypeInterfaceTable.new()
+    # Last RTI error message for enum_match_ambiguity_subject_hint context.
+    rti_last_error: text = ""
+    # Per-module demand state: the borrowed driver HIR list, the consumer
+    # module name, and the keys already materialized. All three are reset by
+    # lower_module and emptied by lower_module_transient_scoped before the
+    # scope pauses, so promotion never walks the borrowed HIR through them.
+    provider_method_modules: [HirModule] = []
+    provider_method_consumer: text = ""
+    provider_method_materialized: Dict<text, bool> = {}
+    # true restores the eager whole-program method relocation (A/B and
+    # determinism checks); SIMPLE_MIR_EAGER_PROVIDER_METHODS=1 does the same.
+    provider_methods_eager: bool = false
+    # A lambda sub-lowering that did not inherit struct_method_ambiguous must
+    # not start recording it while materializing (eager lambdas never saw it).
+    provider_method_record_ambiguity: bool = true
+    # Bare enum name -> runtime_name whose registration is currently installed
+    # in the bare/qualified enum registries (register_enum_variants skip).
+    enum_registration_current: Dict<text, text> = {}
+    # Demand index of provider struct/class layout declarations, part of the
+    # provider session index above (same lifetime, provider-table data only):
+    # declaration leaf name -> row ids in the exact order the eager provider
+    # loop registered them. A row names a provider index, a kind (0 struct,
+    # 1 class) and the declaration's position in that provider's
+    # structs/classes key list. A consumer registers a declaration's layout
+    # rows only once one of its symbols can name that leaf
+    # (provider_layout_demand_v1).
+    provider_layout_rows_by_name: Dict<text, [i64]> = {}
+    provider_layout_row_provider: [i64] = []
+    provider_layout_row_kind: [i64] = []
+    provider_layout_row_position: [i64] = []
+    # Provider trait-impl index, same session/lifetime (provider-table data
+    # only; built by build_provider_trait_impl_index_v1). Owner rows: trait
+    # identity -> row ids naming a provider index and an owner identity.
+    # Method rows: "{trait}::{owner}::{method}" -> row ids naming a provider
+    # index and the impl method's PROVIDER SymbolId, relocated into a consumer
+    # table only when that consumer looks the key up. Scalar rows: trait
+    # identity -> method rows whose implementing type is a scalar (or a
+    # blanket Self), replayed only for traits the consumer can see.
+    provider_trait_owner_rows: Dict<text, [i64]> = {}
+    provider_trait_owner_row_provider: [i64] = []
+    provider_trait_owner_row_owner: [text] = []
+    provider_trait_method_rows: Dict<text, [i64]> = {}
+    provider_trait_scalar_rows: Dict<text, [i64]> = {}
+    provider_trait_method_row_provider: [i64] = []
+    provider_trait_method_row_symbol: [i64] = []
+    provider_trait_method_row_name: [text] = []
+    provider_trait_method_row_scalar_owner: [text] = []
+    provider_trait_method_row_scalar_settled: [bool] = []
+    # Per-module: true while this consumer reads provider trait rows from
+    # the index above instead of the eager per-consumer walk.
+    provider_trait_demand_active: bool = false
+    # Provider enum rows, same session/lifetime: per provider index, the
+    # first row and the row count of its `enums.values()` (imported copies
+    # included); per row, the scalar facts enum_registration_is_current_v1
+    # reads (bare name, runtime_name, static eligibility, variant names).
+    provider_enum_row_start: [i64] = []
+    provider_enum_row_count: [i64] = []
+    provider_enum_row_name: [text] = []
+    provider_enum_row_runtime_name: [text] = []
+    provider_enum_row_eligible: [bool] = []
+    provider_enum_row_variants: [[text]] = []
+    # Rows with identical facts (one declaration re-lowered into many
+    # importers) share a fact id, so one current-check answers them all.
+    provider_enum_row_fact: [i64] = []
+    # Per-module scratch for that sharing: fact id -> registration epoch at
+    # which it was found current; the epoch advances on every registration.
+    provider_enum_fact_current: Dict<i64, i64> = {}
+    provider_enum_epoch: i64 = 0
+    # Per-module layout demand state. Reset by lower_module and emptied by
+    # lower_module_transient_scoped before the scope pauses: none of it may
+    # become a promotion root (the key caches borrow driver HIR keys).
+    # true keeps the eager whole-closure layout pass (A/B and spec checks).
+    provider_layouts_eager: bool = false
+    # Raw ids of the provider class/struct/enum/trait copies
+    # relocate_provider_type_symbol defined in the ACTIVE consumer table during
+    # the current module (reset per lower_module_transient_scoped; a lifted
+    # lambda's nested lowerer hands its ids back). Those copies live in
+    # persistent HIR and outlived the module's scope (~955 KiB/module on the
+    # bootstrap_main closure, stage2_compiler_cli_build_mir_shard_share_unbounded
+    # _2026-11-06 item 1). With retract_provider_type_relocations (or
+    # SIMPLE_MIR_RETRACT_PROVIDER_TYPES=1) they are retracted from the table
+    # AFTER the MirModule is promoted and the scope has ended: MIR is
+    # byte-identical by construction (it already holds the ids), and
+    # next_symbol_id is never rewound, so a retracted id can only resolve to
+    # nil, never to another symbol. Opt-in, default off: the post-lowering
+    # reader audit is static (see the bug record); the flip needs a Stage 2 run.
+    provider_type_relocation_journal: [i64] = []
+    retract_provider_type_relocations: bool = false
+    # True only while a scoped lowering that will retract is running, so the
+    # default-off and unscoped paths journal nothing (no per-process growth).
+    journal_provider_type_relocations: bool = false
+    provider_layout_demand_active: bool = false
+    provider_layout_draining: bool = false
+    provider_layout_materialized: Dict<text, bool> = {}
+    provider_layout_pending: [text] = []
+    provider_layout_consumer_names: Dict<text, bool> = {}
+    # Immutable literal provider constants keyed "<owner>::<name>"
+    # (mir_global_declaration_key); relocate_provider_default inlines them
+    # when a provider field default names one.
+    provider_default_literal_consts_v1: Dict<text, HirExpr> = {}
+    provider_default_literal_owners_v1: Dict<text, bool> = {}
+    provider_layout_struct_keys: Dict<i64, [SymbolId]> = {}
+    provider_layout_class_keys: Dict<i64, [SymbolId]> = {}
+    # Consumer-module ownership policy. Reset on every lower_module call;
+    # provider contracts and ambient compiler policy cannot overwrite it.
+    nogc_strict: bool = false
+    short_call_contracts: Dict<text, [text]> = {}
+
+    # C1 opt-in source producer. Fresh owner, never a process-global registry.
+    enum_semantic_capture_enabled: bool = false
+    enum_semantic_declarations: Dict<i64, MirTypeDef> = {}
+    enum_semantic_source_owners: Dict<i64, i64> = {}
+    enum_semantic_source_declarations: [MirEnumDeclarationIdentityV1] = []
+    enum_semantic_variant_slots: Dict<text, [MirType]> = {}
+    enum_semantic_variant_fields: Dict<text, [text]> = {}
+    enum_semantic_function_work: Dict<i64, i64> = {}
+    enum_semantic_captures: [MirEnumPendingMatchV1] = []
+    enum_semantic_function_counts: Dict<i64, i64> = {}
+    enum_semantic_capture_error: text = ""
+    enum_semantic_depth: i64 = 0
+
+    verification_capture_enabled: bool = false
+    verification_call_declarations: Dict<i64, MirSignature> = {}
+    verification_call_defaults: Dict<i64, [HirParam]> = {}
+    # Active lexical frames exist only while lowering retained defaults. Slots
+    # are cleared on exit and reused; the explicit depth limit is 128.
+    verification_default_frames: [Dict<i64, LocalId>] = []
+    verification_default_symbols: [i64] = []
+    verification_default_indices: [i64] = []
+    verification_default_depth: i64 = 0
+    verification_call_captures: [ResolvedDirectCallCaptureV1] = []
+    verification_capture_error: text = ""
+    # Destructured for-in bindings (`for (i, p) in ps.enumerate()` / `for (k, v) in d`)
+    # whose per-iteration struct copy is elided safely for the enclosing loop body.
+    for_destructure_elided_syms: Dict<i64, bool> = {}
+    # Read-only FPT2 interface-HIR query port injected by driver when SIMPLE_IR_SHM=1.
+    frozen_provider_port: MirFrozenProviderPortV1? = None
+
+impl MirLowering:
+    me install_frozen_provider_port_v1(port: MirFrozenProviderPortV1):
+        self.frozen_provider_port = Some(port)
+
+    fn has_frozen_provider_port_v1() -> bool:
+        match self.frozen_provider_port:
+            case Some(p): p.enabled
+            case None: false
+
+    me query_frozen_provider_layout_v1(module_id: text, type_name: text) -> MirFrozenProviderLayoutSummaryV1:
+        match self.frozen_provider_port:
+            case None:
+                return MirFrozenProviderLayoutSummaryV1(
+                    found: false, module_id: module_id, decl_name: type_name, kind: 0,
+                    field_names: [], field_offsets: [], field_type_indices: [],
+                    header_align: 0, header_size: 0, variant_names: [], variant_tags: [],
+                    vtable_methods: [], vtable_slots: [], type_nodes: [],
+                    inline_body_loads: 0, error: "frozen-provider-port-unset"
+                )
+            case Some(port):
+                val q = mir_frozen_provider_port_lookup_layout_v1(port, module_id, type_name)
+                self.frozen_provider_port = Some(q.port)
+                if q.summary.found:
+                    if q.summary.kind == FPT_DECL_STRUCT or q.summary.kind == FPT_DECL_CLASS or q.summary.field_names.len() > 0:
+                        var fields_bare: [text] = []
+                        var fields_qual: [text] = []
+                        for fn_name in q.summary.field_names:
+                            fields_bare.push(fn_name)
+                            fields_qual.push(fn_name)
+                        val qual_key = module_id + "::" + type_name
+                        if not self.struct_field_order.contains_key(type_name):
+                            self.struct_field_order[type_name] = fields_bare
+                        if not self.struct_bare_layout_owner.contains_key(type_name):
+                            self.struct_bare_layout_owner[type_name] = qual_key
+                        if not self.struct_field_order.contains_key(qual_key):
+                            self.struct_field_order[qual_key] = fields_qual
+                        self.struct_identity_layout_key[qual_key] = qual_key
+                    if q.summary.kind == FPT_DECL_CLASS:
+                        self.class_type_names[type_name] = true
+                    if q.summary.kind == FPT_DECL_ENUM:
+                        var vnames: [text] = []
+                        var vtags: [i64] = []
+                        for vn in q.summary.variant_names:
+                            vnames.push(vn)
+                        for vt in q.summary.variant_tags:
+                            vtags.push(vt)
+                        val qual_enum = module_id + "." + type_name
+                        if not self.enum_variant_index.contains_key(type_name):
+                            self.enum_variant_index[type_name] = vnames
+                            self.enum_variant_discriminants[type_name] = vtags
+                        if not self.enum_variant_index_q.contains_key(qual_enum):
+                            var vnames_q: [text] = []
+                            var vtags_q: [i64] = []
+                            for vn in q.summary.variant_names:
+                                vnames_q.push(vn)
+                            for vt in q.summary.variant_tags:
+                                vtags_q.push(vt)
+                            self.enum_variant_index_q[qual_enum] = vnames_q
+                            self.enum_variant_discriminants_q[qual_enum] = vtags_q
+                            self.enum_runtime_to_bare[qual_enum] = type_name
+                q.summary
+
+    me prescan_frozen_provider_module_v1(module_id: text) -> i64:
+        match self.frozen_provider_port:
+            case None: 0
+            case Some(port):
+                if not port.enabled or module_id == "":
+                    return 0
+                val type_names = mir_frozen_provider_port_module_layout_names_v1(port, module_id)
+                var loaded = 0
+                for tname in type_names:
+                    val s = self.query_frozen_provider_layout_v1(module_id, tname)
+                    if s.found:
+                        loaded = loaded + 1
+                loaded
+
+    me prescan_frozen_provider_modules_v1(module_ids: [text]) -> i64:
+        var total = 0
+        for mid in module_ids:
+            total = total + self.prescan_frozen_provider_module_v1(mid)
+        total
+    fn local_symbol_slot(symbol_id: i64) -> i64:
+        if symbol_id < 0:
+            return -1
+        if self.local_symbol_index_slots.len() == 0:
+            if self.local_symbol_ids.len() > 0:
+                return -2
+            return -1
+        val capacity = self.local_symbol_index_slots.len()
+        var bucket = symbol_id % capacity
+        var probes = 0
+        while probes < capacity:
+            val slot = self.local_symbol_index_slots[bucket]
+            if slot < 0:
+                return -1
+            if slot >= self.local_symbol_ids.len() or slot >= self.local_symbol_values.len():
+                return -2
+            if self.local_symbol_ids[slot] == symbol_id:
+                return slot
+            bucket = (bucket + 1) % capacity
+            probes = probes + 1
+        -1
+
+    fn linear_local_symbol_slot(symbol_id: i64) -> i64:
+        var slot = self.local_symbol_ids.len() - 1
+        while slot >= 0:
+            if self.local_symbol_ids[slot] == symbol_id:
+                return slot
+            slot = slot - 1
+        -1
+
+    me rebuild_local_symbol_index(min_capacity: i64):
+        var capacity = 16
+        while capacity < min_capacity or
+              (self.local_symbol_ids.len() + 1) * 10 >= capacity * 7:
+            capacity = capacity * 2
+        var slots: [i64] = []
+        var fill = 0
+        while fill < capacity:
+            slots.push(-1)
+            fill = fill + 1
+        var slot = 0
+        while slot < self.local_symbol_ids.len():
+            val symbol_id = self.local_symbol_ids[slot]
+            var bucket = symbol_id % capacity
+            while slots[bucket] >= 0:
+                bucket = (bucket + 1) % capacity
+            slots[bucket] = slot
+            slot = slot + 1
+        self.local_symbol_index_slots = slots
+
+    fn local_symbol_free_bucket(symbol_id: i64) -> i64:
+        """First empty bucket on symbol_id's probe chain, or -1 when every
+        bucket is occupied. Bounded by capacity so it always terminates."""
+        val capacity = self.local_symbol_index_slots.len()
+        if capacity == 0:
+            return -1
+        var bucket = symbol_id % capacity
+        var probes = 0
+        while probes < capacity:
+            if self.local_symbol_index_slots[bucket] < 0:
+                return bucket
+            bucket = (bucket + 1) % capacity
+            probes = probes + 1
+        -1
+
+    fn local_is_symbol_bound(local: LocalId) -> bool:
+        """True when some symbol of this function is already bound to `local`.
+        A Let must not alias such a local: the two names would share one slot,
+        so assigning either rebinds the other
+        (stage2_class_var_place_alias_clobbers_source_2026-11-16). Linear in
+        the function's bindings; called only on the record alias path."""
+        if local.id < 0:
+            return false
+        var slot = 0
+        while slot < self.local_symbol_values.len():
+            if self.local_symbol_values[slot].id == local.id:
+                return true
+            slot = slot + 1
+        false
+
+    me bind_local(symbol_id: i64, local: LocalId):
+        # A default parameter is a fresh invocation binding, not the caller's
+        # own parameter even when a recursive call uses the same source ID.
+        var default_frame = self.verification_default_depth - 1
+        while default_frame >= 0:
+            if self.verification_default_frames[default_frame].contains(symbol_id):
+                var bindings = self.verification_default_frames[default_frame]
+                bindings[symbol_id] = local
+                self.verification_default_frames[default_frame] = bindings
+                return
+            default_frame = default_frame - 1
+        if symbol_id < 0 or local.id < 0:
+            return
+        # A `var` bound straight to its initializer's local (struct/array
+        # paths) must not keep that local's presence bit.
+        if self.presence_word_locals.contains(local.id) and self.symbol_is_reassignable(symbol_id):
+            self.presence_word_locals[local.id] = -1
+        if mir_nominal_profile_take_receipt():
+            val binding_name = self.symbols.symbol_name_scalar_raw(symbol_id)
+            val binding_owner = self.struct_value_syms.get(local.id) ?? ""
+            eprint("[nominal-owner] bind symbol={symbol_id} name={binding_name} local={local.id} owner={binding_owner}\n")
+        var existing_slot = self.local_symbol_slot(symbol_id)
+        if existing_slot == -2:
+            self.rebuild_local_symbol_index(self.local_symbol_ids.len() * 2)
+            existing_slot = self.local_symbol_slot(symbol_id)
+        if existing_slot >= 0:
+            self.local_symbol_values[existing_slot] = local
+            return
+        if self.local_symbol_index_slots.len() == 0 or
+           (self.local_symbol_ids.len() + 1) * 10 >= self.local_symbol_index_slots.len() * 7:
+            self.rebuild_local_symbol_index(self.local_symbol_index_slots.len() * 2)
+        var bucket = self.local_symbol_free_bucket(symbol_id)
+        if bucket < 0:
+            # No empty bucket: the index has drifted from local_symbol_ids
+            # (the authoritative store). Rebuild from it rather than probe
+            # forever; a rebuilt table always keeps load below 0.7.
+            self.rebuild_local_symbol_index(self.local_symbol_index_slots.len() * 2)
+            bucket = self.local_symbol_free_bucket(symbol_id)
+        val new_slot = self.local_symbol_ids.len()
+        self.local_symbol_ids.push(symbol_id)
+        self.local_symbol_values.push(local)
+        self.local_symbol_index_slots[bucket] = new_slot
+
+    fn find_local(symbol_id: i64) -> LocalId:
+        var default_frame = self.verification_default_depth - 1
+        while default_frame >= 0:
+            if self.verification_default_frames[default_frame].contains(symbol_id):
+                return self.verification_default_frames[default_frame][symbol_id]
+            default_frame = default_frame - 1
+        val slot = self.local_symbol_slot(symbol_id)
+        if slot >= 0:
+            return self.local_symbol_values[slot]
+        if slot == -2:
+            val authoritative_slot = self.linear_local_symbol_slot(symbol_id)
+            if authoritative_slot >= 0 and authoritative_slot < self.local_symbol_values.len():
+                return self.local_symbol_values[authoritative_slot]
+        LocalId(id: -1)
+
+    fn hir_type_mentions_type_param(ty: HirType, symbols: SymbolTable) -> bool:
+        """True when a type parameter occurs anywhere in `ty`, under either
+        spelling (`TypeParam`, or `Named` of a symbol `symbols` declares as a
+        type parameter)."""
+        if ty == None:
+            return false
+        match ty.kind:
+            case HirTypeKind.TypeParam(_, _): true
+            case HirTypeKind.Named(sym, args):
+                if symbols.symbol_is_type_param_scalar_raw(sym.id):
+                    return true
+                self.any_hir_type_mentions_type_param(args, symbols)
+            case HirTypeKind.Array(elem, _): self.hir_type_mentions_type_param(elem, symbols)
+            case HirTypeKind.Slice(elem): self.hir_type_mentions_type_param(elem, symbols)
+            case HirTypeKind.Optional(inner): self.hir_type_mentions_type_param(inner, symbols)
+            case HirTypeKind.Dict(k, v):
+                self.hir_type_mentions_type_param(k, symbols) or self.hir_type_mentions_type_param(v, symbols)
+            case HirTypeKind.Result(ok, err):
+                self.hir_type_mentions_type_param(ok, symbols) or self.hir_type_mentions_type_param(err, symbols)
+            case HirTypeKind.Tuple(elems): self.any_hir_type_mentions_type_param(elems, symbols)
+            case HirTypeKind.Function(params, ret, _):
+                self.any_hir_type_mentions_type_param(params, symbols) or self.hir_type_mentions_type_param(ret, symbols)
+            case _: false
+
+    fn any_hir_type_mentions_type_param(types: [HirType], symbols: SymbolTable) -> bool:
+        if types == None:
+            return false
+        for raw in types:
+            val t: HirType = raw
+            if self.hir_type_mentions_type_param(t, symbols):
+                return true
+        false
+
+    fn hir_type_param_names_into(ty: HirType, symbols: SymbolTable, names: [text]) -> [text]:
+        """`names` plus every type parameter `ty` mentions (either spelling,
+        same walk as hir_type_mentions_type_param), each once, in first
+        occurrence order."""
+        var out: [text] = names
+        match ty.kind:
+            case HirTypeKind.TypeParam(name, _):
+                if not self.text_list_has(out, name):
+                    out = out.push(name)
+            case HirTypeKind.Named(sym, args):
+                var param_name = ""
+                if val present = symbols.get_symbol_raw(sym.id):
+                    if present.kind == SymbolKind.TypeParam:
+                        param_name = present.name
+                if param_name != "":
+                    if not self.text_list_has(out, param_name):
+                        out = out.push(param_name)
+                else:
+                    out = self.hir_type_param_names_into_all(args, symbols, out)
+            case HirTypeKind.Array(elem, _): out = self.hir_type_param_names_into(elem, symbols, out)
+            case HirTypeKind.Slice(elem): out = self.hir_type_param_names_into(elem, symbols, out)
+            case HirTypeKind.Optional(inner): out = self.hir_type_param_names_into(inner, symbols, out)
+            case HirTypeKind.Dict(k, v):
+                out = self.hir_type_param_names_into(v, symbols, self.hir_type_param_names_into(k, symbols, out))
+            case HirTypeKind.Result(ok, err):
+                out = self.hir_type_param_names_into(err, symbols, self.hir_type_param_names_into(ok, symbols, out))
+            case HirTypeKind.Tuple(elems): out = self.hir_type_param_names_into_all(elems, symbols, out)
+            case HirTypeKind.Function(params, ret, _):
+                out = self.hir_type_param_names_into(ret, symbols, self.hir_type_param_names_into_all(params, symbols, out))
+            case _: ()
+        out
+
+    fn hir_type_param_names_into_all(types: [HirType], symbols: SymbolTable, names: [text]) -> [text]:
+        var out: [text] = names
+        for raw in types:
+            val t: HirType = raw
+            out = self.hir_type_param_names_into(t, symbols, out)
+        out
+
+    fn text_list_has(items: [text], name: text) -> bool:
+        for raw in items:
+            val item: text = raw
+            if item == name:
+                return true
+        false
+
+    me remember_local_hir_type(local_id: i64, type_: HirType, isolation_state: i64, resource_state: i64):
+        val normalized_state = if isolation_state == 1:
+            1
+        elif isolation_state == 2:
+            2
+        else:
+            0
+        val normalized_resource_state = if resource_state == 1 or resource_state == 2 or resource_state == 3:
+            resource_state
+        else:
+            0
+        var i = 0
+        while i < self.local_hir_type_ids.len():
+            if self.local_hir_type_ids[i] == local_id:
+                self.local_hir_type_values[i] = type_
+                self.local_hir_type_isolation_states[i] = normalized_state
+                self.local_hir_type_resource_states[i] = normalized_resource_state
+                return
+            i = i + 1
+        self.local_hir_type_ids.push(local_id)
+        self.local_hir_type_values.push(type_)
+        self.local_hir_type_isolation_states.push(normalized_state)
+        self.local_hir_type_resource_states.push(normalized_resource_state)
+
+    me copy_local_hir_type_metadata(source_local_id: i64, destination_local_id: i64):
+        """Copy aligned HIR metadata without transporting HirType as an ABI arg.
+
+        The admitted Stage 2 native ABI can corrupt an aggregate `HirType`
+        passed from `maybe_copy_array_value` into `remember_local_hir_type`.
+        Keep both method arguments scalar and copy the aggregate only while it
+        remains an element of this owner's aligned local arrays.
+        """
+        if self.exists_collection_locals.contains(source_local_id):
+            self.exists_collection_locals[destination_local_id] = true
+        self.copy_optional_record_owner(source_local_id, destination_local_id)
+        self.copy_result_err_record_owner(source_local_id, destination_local_id)
+        var source_index: i64 = -1
+        var i = self.local_hir_type_ids.len() - 1
+        while i >= 0:
+            if self.local_hir_type_ids[i] == source_local_id:
+                source_index = i
+                break
+            i = i - 1
+        if source_index < 0:
+            return
+
+        val source_type = self.local_hir_type_values[source_index]
+        # Match find_local_hir_type's fail-closed sentinel contract. A raw
+        # staged-native zero is not valid HIR metadata and must not be copied
+        # into a second local.
+        if source_type == None or source_type == 0:
+            return
+        val source_state = self.local_hir_type_isolation_states[source_index]
+        val source_resource_state = self.local_hir_type_resource_states[source_index]
+        var destination_index: i64 = -1
+        i = self.local_hir_type_ids.len() - 1
+        while i >= 0:
+            if self.local_hir_type_ids[i] == destination_local_id:
+                destination_index = i
+                break
+            i = i - 1
+        if destination_index >= 0:
+            self.local_hir_type_values[destination_index] = source_type
+            self.local_hir_type_isolation_states[destination_index] = source_state
+            self.local_hir_type_resource_states[destination_index] = source_resource_state
+        else:
+            self.local_hir_type_ids.push(destination_local_id)
+            self.local_hir_type_values.push(source_type)
+            self.local_hir_type_isolation_states.push(source_state)
+            self.local_hir_type_resource_states.push(source_resource_state)
+
+    fn find_local_hir_type(local_id: i64) -> HirType?:
+        var i = self.local_hir_type_ids.len() - 1
+        while i >= 0:
+            if self.local_hir_type_ids[i] == local_id:
+                val found_type = self.local_hir_type_values[i]
+                # A staged-native raw-zero sentinel is not a valid HirType and
+                # must never escape as Some(0) to consumers that inspect kind.
+                if found_type == None or found_type == 0:
+                    return None
+                return Some(found_type)
+            i = i - 1
+        None
+
+    fn local_hir_type_isolation_state(local_id: i64) -> i64:
+        """Return scalar isolation state for one MIR local.
+
+        State 0 means missing or malformed metadata, state 1 means an
+        isolated HIR type, and state 2 means a present non-isolated type.
+        This deliberately scans only the aligned scalar arrays and never
+        reads or transports a `HirType` value across the staged-native
+        boundary.
+        """
+        var i = self.local_hir_type_ids.len() - 1
+        while i >= 0:
+            if self.local_hir_type_ids[i] == local_id:
+                return self.local_hir_type_isolation_states[i]
+            i = i - 1
+        0
+
+    fn local_hir_type_resource_state(local_id: i64) -> i64:
+        var i = self.local_hir_type_ids.len() - 1
+        while i >= 0:
+            if self.local_hir_type_ids[i] == local_id:
+                return self.local_hir_type_resource_states[i]
+            i = i - 1
+        0
+
+    me forget_local_hir_type(local_id: i64):
+        var ids: [i64] = []
+        var values: [HirType] = []
+        var states: [i64] = []
+        var resource_states: [i64] = []
+        var i = 0
+        while i < self.local_hir_type_ids.len():
+            if self.local_hir_type_ids[i] != local_id:
+                ids.push(self.local_hir_type_ids[i])
+                values.push(self.local_hir_type_values[i])
+                states.push(self.local_hir_type_isolation_states[i])
+                resource_states.push(self.local_hir_type_resource_states[i])
+            i = i + 1
+        self.local_hir_type_ids = ids
+        self.local_hir_type_values = values
+        self.local_hir_type_isolation_states = states
+        self.local_hir_type_resource_states = resource_states
+
+    me mark_runtime_value_local(local_id: i64):
+        if self.is_runtime_value_local(local_id):
+            return
+        self.runtime_value_local_ids.push(local_id)
+
+    me mark_tagged_text_local(local_id: i64):
+        self.tagged_text_locals[local_id] = true
+
+    fn is_tagged_text_local(local_id: i64) -> bool:
+        self.tagged_text_locals.contains(local_id)
+
+    me mark_decoded_text_option_local(local_id: i64):
+        self.decoded_text_option_locals[local_id] = true
+
+    fn is_decoded_text_option_local(local_id: i64) -> bool:
+        self.decoded_text_option_locals.contains(local_id)
+
+    fn presence_word_bit(local_id: i64) -> i64:
+        """Bool local proving `local_id`'s payload-or-nil word present, or -1."""
+        if self.presence_word_locals.contains(local_id):
+            return self.presence_word_locals[local_id]
+        -1
+
+    fn symbol_is_reassignable(symbol_id: i64) -> bool:
+        """A `var` binding. A `var` bound through the Let copy path gets its
+        own bool presence slot that lower_assign_var rewrites on every
+        assignment. A `var` aliased straight to its initializer's local
+        (bind_local) has no such slot, so it must not keep that local's bit:
+        a test lowered before a reassignment in a loop body runs again after
+        it (closures capture by value and cannot assign it)."""
+        if val info = self.symbols.get_symbol_raw(symbol_id):
+            return info.is_mutable
+        false
+
+    fn is_runtime_value_local(local_id: i64) -> bool:
+        var i = self.runtime_value_local_ids.len() - 1
+        while i >= 0:
+            if self.runtime_value_local_ids[i] == local_id:
+                return true
+            i = i - 1
+        false
+
+    fn local_needs_erased_decode(local_id: i64, hir: HirType) -> bool:
+        """A local that holds a TAGGED runtime word and is about to be used
+        as a declared scalar must be decoded (`decode_runtime_value`).
+
+        `Any` keeps its historical gate (the HIR type AND the runtime-value
+        mark, because legacy `Any` locals may still hold a raw literal).
+        An erased generic `T` fires on the HIR type ALONE: every producer
+        of a `T` value boxes (generics = one erased body, 2026-10-31), so a
+        `T`-typed local is tagged by contract and a missing mark must not
+        leak the tag into a scalar slot (the x8 class of PR #5661)."""
+        match hir.kind:
+            case HirTypeKind.TypeParam(_, _): true
+            case HirTypeKind.Any: self.is_runtime_value_local(local_id)
+            case _: false
+
+    me unmark_runtime_value_local(local_id: i64):
+        var ids: [i64] = []
+        for id in self.runtime_value_local_ids:
+            if id != local_id:
+                ids.push(id)
+        self.runtime_value_local_ids = ids
+
+    fn snapshot_tagged_text_locals() -> Dict<i64, bool>:
+        mir_snapshot_bool_marks(self.tagged_text_locals)
+
+    fn snapshot_decoded_text_option_locals() -> Dict<i64, bool>:
+        mir_snapshot_bool_marks(self.decoded_text_option_locals)
+
+    fn snapshot_runtime_value_local_ids() -> [i64]:
+        var copy: [i64] = []
+        for id in self.runtime_value_local_ids:
+            copy.push(id)
+        copy
+
+    me restore_pre_branch_representation_marks(boundary_id: i64, pre_tagged: Dict<i64, bool>, pre_rv: [i64], pre_decoded_text_opt: Dict<i64, bool>):
+        """Restore tagged_text_locals, decoded_text_option_locals, and
+        runtime_value_local_ids for locals allocated before `boundary_id`,
+        keeping arm-local temps (>= boundary_id) intact for branch merges."""
+        self.tagged_text_locals = mir_restore_bool_marks(boundary_id, self.tagged_text_locals, pre_tagged)
+        self.decoded_text_option_locals = mir_restore_bool_marks(boundary_id, self.decoded_text_option_locals, pre_decoded_text_opt)
+
+        var next_rv: [i64] = []
+        for id in self.runtime_value_local_ids:
+            if id >= boundary_id:
+                next_rv.push(id)
+        for id in pre_rv:
+            if id < boundary_id:
+                next_rv.push(id)
+        self.runtime_value_local_ids = next_rv
+
+    me intersect_pre_branch_representation_marks(boundary_id: i64, alt_tagged: Dict<i64, bool>, alt_rv: [i64], alt_decoded_text_opt: Dict<i64, bool>):
+        """Keep a pre-branch local (< boundary_id) marked only when BOTH the
+        current path and the alternate path agree on the representation mark."""
+        self.tagged_text_locals = mir_intersect_bool_marks(boundary_id, self.tagged_text_locals, alt_tagged)
+        self.decoded_text_option_locals = mir_intersect_bool_marks(boundary_id, self.decoded_text_option_locals, alt_decoded_text_opt)
+
+        var next_rv: [i64] = []
+        for id in self.runtime_value_local_ids:
+            if id >= boundary_id or mir_id_list_contains(alt_rv, id):
+                next_rv.push(id)
+        self.runtime_value_local_ids = next_rv
+
+# One severity owner for lifted-body checks and the driver collector: the
+# site's own `fatal` flag or the legacy message-prefix allowlist.
+pub fn mir_legacy_message_is_fatal(message: text) -> bool:
+    message.starts_with("undefined variable") or
+        message.starts_with("unresolved method call:") or
+        message.starts_with("unsupported MIR expression:") or
+        message.starts_with("match guards (case x if cond:) are not supported") or
+        message.starts_with("B5b") or
+        message.starts_with("match default binding has no resolved symbol") or
+        message.starts_with("enum match:") or
+        message.starts_with("enum construction: unregistered enum") or
+        message.starts_with("unsupported struct field initializer") or
+        message.starts_with("unsupported Result unwrap payload type") or
+        message.starts_with("for-in over non-array iterables")
+
+pub fn mir_error_is_fatal(e: MirError) -> bool:
+    e.fatal or mir_legacy_message_is_fatal(e.message)
+
+struct MirError:
+    """MIR lowering error.
+
+    `fatal` is the call site's own declaration that this error must abort the
+    build before codegen. It exists so that fatality is a property the site
+    states explicitly, instead of being re-derived in 80.driver by matching the
+    message text against a prefix allowlist (`_mir_error_is_fatal`). Message
+    text is a display concern; when it was also the control-flow signal, any
+    reworded diagnostic silently changed build semantics -- e.g. the site that
+    emits "unsupported Result {operation} payload type" was fatal for `unwrap`
+    and fail-open for `unwrap_err`, purely because `_err` broke `starts_with`.
+
+    Set it with `self.error_fatal(...)` rather than `self.error(...)`. Sites
+    that record a genuinely advisory diagnostic keep using `self.error(...)`.
+    """
+    message: text
+    span: Span?
+    fatal: bool
+
+# ============================================================================
+# Per-local marker-map removal (lane-portable)
+# ============================================================================
+#
+# `Dict.remove(k)` has DIFFERENT return values on the two lanes that run this
+# compiler: the seed interpreter returns a NEW dict without the key
+# (interpreter_method/collections.rs "remove" | "delete"), while the seed's
+# native codegen lowers `.remove` to `rt_collection_remove` -> `rt_dict_remove`,
+# which mutates in place and returns the REMOVED VALUE (or nil). So the idiom
+# `self.marks = self.marks.remove(id)` is correct interpreted and, natively,
+# replaces the whole marker map with `true`/nil on the first plain assignment
+# in a function. Every later `.contains(id)` then misses: measured on the
+# phase-2 (natively compiled Stage 2) lane, `str(t)` lost its
+# tagged_text_locals mark and was rendered through rt_raw_i64_to_string a
+# second time, printing the tagged string HANDLE (`2083130940001`) instead of
+# `3`; the same clobber blanked runtime_array_locals / option_value_locals /
+# nil_locals / runtime_dict_locals. A bare `self.marks.remove(id)` statement is
+# the mirror-image bug (in place natively, no-op interpreted). Rebuilding the
+# map without the key is the one form both lanes agree on; the contains_key
+# guard keeps the common (unmarked) case O(1). Bug record:
+# doc/08_tracking/bug/dict_remove_return_value_differs_native_vs_interpreter_2026-09-13.md
+
+fn marker_map_without(marks: Dict<i64, bool>, key: i64) -> Dict<i64, bool>:
+    if not marks.contains_key(key):
+        return marks
+    var kept: Dict<i64, bool> = {}
+    for k in marks.keys():
+        if k != key:
+            kept[k] = marks[k]
+    kept
+
+fn mir_id_list_contains(ids: [i64], target: i64) -> bool:
+    for id in ids:
+        if id == target:
+            return true
+    false
+
+fn mir_snapshot_bool_marks(marks: Dict<i64, bool>) -> Dict<i64, bool>:
+    var copy: Dict<i64, bool> = {}
+    for id in marks.keys():
+        copy[id] = marks[id]
+    copy
+
+fn mir_restore_bool_marks(boundary_id: i64, current: Dict<i64, bool>, pre: Dict<i64, bool>) -> Dict<i64, bool>:
+    var next: Dict<i64, bool> = {}
+    for id in current.keys():
+        if id >= boundary_id:
+            next[id] = current[id]
+    for id in pre.keys():
+        if id < boundary_id:
+            next[id] = pre[id]
+    next
+
+fn mir_intersect_bool_marks(boundary_id: i64, current: Dict<i64, bool>, alt: Dict<i64, bool>) -> Dict<i64, bool>:
+    var next: Dict<i64, bool> = {}
+    for id in current.keys():
+        if id >= boundary_id or alt.contains(id):
+            next[id] = current[id]
+    next
+
+fn text_map_without(marks: Dict<i64, text>, key: i64) -> Dict<i64, text>:
+    if not marks.contains_key(key):
+        return marks
+    var kept: Dict<i64, text> = {}
+    for k in marks.keys():
+        if k != key:
+            kept[k] = marks[k]
+    kept
+
+# ============================================================================
+# Exports
+# ============================================================================

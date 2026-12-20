@@ -1,0 +1,188 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl
+"""
+# Bound push copy: `Var` callees through the ambient-bootstrap lowering lane
+
+The bound-push scan (`scan_array_release_let_v1`) decides whether a call that
+receives the pushed place's owner is a print-builtin read or a change. A `Var`
+callee carries no name, so `rsf_ix_print_callees_v1` resolves it from the
+symbol table. This spec drives that resolution end to end through
+`lower_bootstrap_closure_module` under `SIMPLE_BOOTSTRAP=1` (the bootstrap-flat
+MIR lane), not with hand-supplied ids.
+
+The bootstrap-flat HIR lowerer emits a bare `Var(<scope lookup hit>)` for an
+identifier (`lower_bootstrap_flat_expr`, EXPR_IDENT). That lowerer has no entry
+point reachable from source today, so the fixture lowers the source through the
+normal HIR lowerer and rewrites each statement-level call's `NamedVar(sym, _)`
+callee to exactly that `Var(sym)` shape before MIR lowering.
+"""
+
+# @tag: unit, compiler, mir, arrays
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_get, env_set}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile, driver_core_compile_options_default}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_data.*
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+
+struct LaneShape:
+    errors: i64
+    copies: i64
+    frees: i64
+
+struct LaneModule:
+    errors: i64
+    var_callees: i64
+    mir: MirModule
+
+val LANE_CASES = """
+struct SB:
+    items: [i64]
+
+fn sink(a: SB) -> i64:
+    a.items.len()
+
+fn eprint(a: SB) -> i64:
+    a.items.len()
+
+fn builtin_print_alias() -> i64:
+    var sb = SB(items: [1])
+    val pv = sb.items.push(9)
+    print(sb)
+    pv.len()
+
+fn sink_alias() -> i64:
+    var sb = SB(items: [1])
+    val sv = sb.items.push(9)
+    sink(sb)
+    sv.len()
+
+fn user_eprint_alias() -> i64:
+    var sb = SB(items: [1])
+    val ev = sb.items.push(9)
+    eprint(sb)
+    ev.len()
+
+fn param_print_alias(print: fn(SB) -> i64) -> i64:
+    var sb = SB(items: [1])
+    val qv = sb.items.push(9)
+    print(sb)
+    qv.len()
+"""
+
+fn var_callee_stmt(stmt: HirStmt) -> HirStmt?:
+    """`NamedVar(sym, _)(args)` as a statement -> the bootstrap-flat `Var(sym)(args)` shape."""
+    match stmt.kind:
+        case HirStmtKind.Expr(e):
+            match e.kind:
+                case HirExprKind.Call(callee, args, type_args):
+                    match callee.kind:
+                        case HirExprKind.NamedVar(sym, _):
+                            val flat_callee = HirExpr(kind: HirExprKind.Var(sym), has_type_: false, type_: callee.type_, span: callee.span)
+                            val flat_call = HirExpr(kind: HirExprKind.Call(flat_callee, args, type_args), has_type_: e.has_type_, type_: e.type_, span: e.span)
+                            return Some(HirStmt(kind: HirStmtKind.Expr(flat_call), span: stmt.span))
+                        case _: ()
+                case _: ()
+        case _: ()
+    None
+
+fn compile_lane_cases() -> LaneModule:
+    val log = Logger(level: 0)
+    val ast = parse_full_frontend(LANE_CASES, "app/main.spl", "app.main", log)
+    var modules: Dict<text, Module> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: LANE_CASES, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var hir_lowering = hirlowering_for_module("app.main", surfaces)
+    var hir = hir_lowering.lower_module(ast)
+    var rewritten = 0
+    for key in hir.functions.keys():
+        var fn_ = hir.functions[key]
+        var stmts: [HirStmt] = []
+        for st in fn_.body.stmts:
+            if val flat = var_callee_stmt(st):
+                stmts.push(flat)
+                rewritten = rewritten + 1
+            else:
+                stmts.push(st)
+        var body = fn_.body
+        body.stmts = stmts
+        fn_.body = body
+        hir.functions[key] = fn_
+    var hir_modules: Dict<text, HirModule> = {}
+    hir_modules["app.main"] = hir
+    val old_bootstrap = env_get("SIMPLE_BOOTSTRAP")
+    env_set("SIMPLE_BOOTSTRAP", "1")
+    var lowering = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    lowering.free_returned_structs = true
+    lowering.prescan_module_struct_names(hir_modules, "app.main")
+    val lowered = lowering.lower_bootstrap_closure_module(hir, [])
+    env_set("SIMPLE_BOOTSTRAP", old_bootstrap)
+    val errors = lowering.errors.len() + (if lowered.is_err(): 1 else: 0)
+    val mir = if lowered.is_ok(): lowered.unwrap() else: lowering.builder.module
+    LaneModule(errors: errors, var_callees: rewritten, mir: mir)
+
+var _LANE_MOD: LaneModule? = None
+
+fn lane_mod() -> LaneModule:
+    if not _LANE_MOD.?:
+        _LANE_MOD = Some(compile_lane_cases())
+    _LANE_MOD.unwrap()
+
+fn lane_shape(fname: text) -> LaneShape:
+    val m = lane_mod()
+    var copies = 0
+    var frees = 0
+    for function in m.mir.functions.values():
+        if function.name == fname or function.name.ends_with("." + fname) or function.name.ends_with("__." + fname):
+            for block in function.blocks:
+                if (block.label ?? "") == "arrcopy_cond":
+                    copies = copies + 1
+                for instruction in block.instructions:
+                    match instruction.kind:
+                        case MirInstKind.Call(_, callee, _):
+                            match callee.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                    if name == "rt_array_free":
+                                        frees = frees + 1
+                                case _: pass
+                        case _: pass
+    LaneShape(errors: m.errors, copies: copies, frees: frees)
+
+describe "bound push copy over Var callees in the ambient-bootstrap lane":
+    it "rewrites every statement-level call to a Var callee":
+        expect(lane_mod().var_callees).to_equal(4)
+
+    it "resolves a Var callee naming the print builtin as a read":
+        val r = lane_shape("builtin_print_alias")
+        expect(r.errors).to_equal(0)
+        expect(r.copies).to_equal(0)
+        expect(r.frees).to_equal(0)
+
+    it "treats a Var callee naming an ordinary fn as a change":
+        val r = lane_shape("sink_alias")
+        expect(r.errors).to_equal(0)
+        expect(r.copies).to_equal(1)
+        expect(r.frees).to_equal(1)
+
+    it "treats a Var callee naming a user top-level eprint as a change":
+        val r = lane_shape("user_eprint_alias")
+        expect(r.errors).to_equal(0)
+        expect(r.copies).to_equal(1)
+        expect(r.frees).to_equal(1)
+
+    it "treats a Var callee naming a fn-typed parameter print as a change":
+        val r = lane_shape("param_print_alias")
+        expect(r.errors).to_equal(0)
+        expect(r.copies).to_equal(1)
+        expect(r.frees).to_equal(1)

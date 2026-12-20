@@ -1,0 +1,463 @@
+"""
+## Purpose and audience
+Executable specification of the collection-operation registry admission
+boundary for the owners of `src/compiler/35.semantics/perf_facts/registry.spl`
+and `registry_schema.spl`. The registry turns reviewed SDN text into typed
+operation facts that the performance analyzer may trust; everything that is not
+provably well-formed must be refused with a stable error code.
+
+## Operator workflow
+Run `<seed> test test/01_unit/compiler/semantics/perf_facts_registry_admission_spec.spl`.
+Each scenario starts from one valid fixture row (`fixture.array.map`), breaks
+exactly one contract, and observes the exact refusal code, so a failure names
+the guard that stopped working.
+
+## Compatibility and limitations
+The fixture is unit-test evidence only, never production metadata. The bind loop
+needs no post-`register` validity check: the row parser already rejects every
+shape `register` would refuse, and the last scenario pins that.
+
+## Verification guidance and troubleshooting
+A size-guard failure means the 64 KiB, 256-row, or 4096-binding bound moved. A
+field-set failure means the closed schema accepted an unknown or missing field.
+A cross-field failure means the parser accepted contradictory cost, key,
+allocation, or materialization claims.
+"""
+# Lifecycle: doc/02_requirements/feature/simple_compiler_performance_memory_efficiency.md ;
+# doc/03_plan/compiler/performance_analysis_and_collection_refactoring_2026-11-18.md ;
+# doc/04_architecture/compiler/perf/simple_optimization_plugin.md ;
+# doc/01_research/compiler/collection_planner/collection_plan_ir_2026-07-31.md ;
+# doc/05_design/compiler/hardening/critical_completeness_design_2026-08-21.md
+# @manual_section: perf-facts-registry-admission
+
+use std.spec.*
+use compiler.semantics.perf_facts.types.*
+use compiler.semantics.perf_facts.registry.{
+    CollectionRegistrySnapshotV1, CollectionRegistryBindingV1,
+    collection_registry_parse, collection_registry_bind, collection_registry_bind_modules
+}
+use compiler.semantics.perf_facts.registry_schema.{
+    _registry_fields, _registry_text, _registry_row_parse, _registry_row_identity,
+    _registry_operation, _registry_receiver, _registry_cost,
+    _registry_cardinality, _registry_enumeration, _registry_allocation
+}
+use std.common.sdn.value.{SdnValue}
+
+fn ra_source() -> text:
+    """
+schema_version: "simple.collection-operations/v1"
+metadata_version: "fixture-v1"
+operations:
+  - stable_name: "fixture.array.map"
+    operation: "map"
+    receiver: "array"
+    signature_fingerprint: "fixture-array-map-signature"
+    key_contract: "not-keyed"
+    expected_cost: "linear"
+    worst_cost: "linear"
+    cardinality: "same-as-receiver"
+    cardinality_value: -1
+    enumeration: "once"
+    enumeration_count: -1
+    explicit_argument_count: 1
+    reads: true
+    writes: false
+    allocates: true
+    throws: false
+    suspends: false
+    observable: false
+    allocation: "unbounded"
+    preserves_order: true
+    materializes: true
+    backends: ["interpreter", "native"]
+    provenance: "unit-fixture-only"
+    evidence_receipt: "fixture-receipt-not-production-evidence"
+"""
+
+fn ra_second_row() -> text:
+    """
+  - stable_name: "fixture.array.filter"
+    operation: "filter"
+    receiver: "array"
+    signature_fingerprint: "fixture-array-filter-signature"
+    key_contract: "not-keyed"
+    expected_cost: "linear"
+    worst_cost: "linear"
+    cardinality: "at-most-receiver"
+    cardinality_value: -1
+    enumeration: "once"
+    enumeration_count: -1
+    explicit_argument_count: 1
+    reads: true
+    writes: false
+    allocates: true
+    throws: false
+    suspends: false
+    observable: false
+    allocation: "unbounded"
+    preserves_order: true
+    materializes: true
+    backends: ["interpreter"]
+    provenance: "unit-fixture-only"
+    evidence_receipt: "fixture-receipt-filter"
+"""
+
+fn ra_binding(snapshot: CollectionRegistrySnapshotV1) -> CollectionRegistryBindingV1:
+    CollectionRegistryBindingV1(module_path: "fixture/module.spl",
+        symbol_id: 42, stable_name: "fixture.array.map",
+        receiver: HirPerfReceiverKind.Array,
+        signature_fingerprint: "fixture-array-map-signature", backend: "native",
+        evidence_receipt: "fixture-receipt-not-production-evidence",
+        metadata_version: snapshot.metadata_version, source_digest: snapshot.source_digest)
+
+fn ra_error(source: text) -> text:
+    match collection_registry_parse(source):
+        case Ok(_): "accepted"
+        case Err(code): code
+
+fn ra_bind_error(snapshot: CollectionRegistrySnapshotV1, bindings: [CollectionRegistryBindingV1]) -> text:
+    match collection_registry_bind(snapshot, bindings):
+        case Ok(_): "accepted"
+        case Err(code): code
+
+fn ra_modules_error(snapshot: CollectionRegistrySnapshotV1, bindings: [CollectionRegistryBindingV1]) -> text:
+    match collection_registry_bind_modules(snapshot, bindings):
+        case Ok(_): "accepted"
+        case Err(code): code
+
+describe "collection registry admission: size bounds and document shape":
+    it "refuses an empty document and a document over the 64 KiB bound":
+        # @req REQ-009 REQ-012
+        # @capture(statistics): refusal code for empty, oversized, and exactly-at-limit input
+        step("Parse an empty string")
+        expect(ra_error("")).to_equal("collection-registry-source-size-invalid")  # oracle: a zero-length document carries no schema header, so the size guard must name it
+        step("Parse a document one byte over 65536 bytes of padding")
+        val padding = "#".repeat(65537)
+        expect(ra_error(padding)).to_equal("collection-registry-source-size-invalid")  # oracle: 65537 bytes is one past the 65536 limit declared in registry.spl
+        step("Parse a document of exactly 65536 bytes")
+        val at_limit = "#".repeat(65536)
+        expect(ra_error(at_limit)).to_not_equal("collection-registry-source-size-invalid")  # oracle: 65536 bytes is the largest admitted size, so the size guard must not fire
+
+    it "refuses malformed SDN, SDN with parser issues, and a non-object root":
+        # @req REQ-009
+        # @capture(statistics): distinct refusal code per failure class
+        step("Parse text whose brackets never close")
+        expect(ra_error("operations: [")).to_equal("collection-registry-sdn-invalid")  # oracle: an unterminated array cannot be parsed at all
+        step("Parse a document that repeats a key")
+        expect(ra_error(ra_source() + "metadata_version: forged\n")).to_equal("collection-registry-sdn-issues")  # oracle: duplicate keys are reported as parser issues instead of last-wins
+        step("Parse a bare scalar document")
+        expect(ra_error("42")).to_equal("collection-registry-object-required")  # oracle: the root must be an object, a number is not
+
+    it "refuses a root with a missing field even when the field count still matches":
+        # @req REQ-009
+        # @capture(statistics): refusal code for swapped field name
+        step("Rename the operations field so the count stays at three")
+        val swapped = ra_source().replace("operations:", "rows:")
+        expect(ra_error(swapped)).to_equal("collection-registry-field-set-invalid")  # oracle: three keys are present but one is not in the closed set
+        step("Add a fourth field")
+        expect(ra_error(ra_source() + "extra: true\n")).to_equal("collection-registry-field-set-invalid")  # oracle: four keys differ in count from the closed three-key set
+
+    it "refuses an unsupported schema version and an operations value that is not a list":
+        # @req REQ-009
+        # @capture(statistics): refusal codes
+        step("Parse documents whose schema string is v9, whose operations value is a scalar, and whose schema field is a number or blank")
+        expect(ra_error(ra_source().replace("operations/v1", "operations/v9"))).to_equal("collection-registry-schema-unsupported")  # oracle: only the v1 schema string is admitted
+        val scalar = "schema_version: \"simple.collection-operations/v1\"\nmetadata_version: \"fixture-v1\"\noperations: 7\n"
+        expect(ra_error(scalar)).to_equal("collection-registry-operations-invalid")  # oracle: a scalar cannot carry rows
+        val numeric = "schema_version: 5\nmetadata_version: \"fixture-v1\"\noperations: []\n"
+        expect(ra_error(numeric)).to_equal("collection-registry-text-required:schema_version")  # oracle: the schema field must be text
+        val blank = "schema_version: \"  \"\nmetadata_version: \"fixture-v1\"\noperations: []\n"
+        expect(ra_error(blank)).to_equal("collection-registry-empty-text:schema_version")  # oracle: whitespace-only text is treated as empty
+
+    it "refuses more than 256 operation rows before inspecting any row":
+        # @req REQ-009
+        # @capture(statistics): refusal code at 257 rows and at the 256 boundary
+        step("Declare 257 placeholder rows")
+        val header = "schema_version: \"simple.collection-operations/v1\"\nmetadata_version: \"fixture-v1\"\noperations: ["
+        val over = header + "1, ".repeat(256) + "1]\n"
+        expect(ra_error(over)).to_equal("collection-registry-operation-count-invalid")  # oracle: 256 commas plus one tail is 257 rows, one past the limit
+        step("Declare exactly 256 placeholder rows")
+        val at_limit = header + "1, ".repeat(255) + "1]\n"
+        expect(ra_error(at_limit)).to_equal("collection-registry-object-required")  # oracle: 256 rows pass the count guard and then fail on the first non-object row
+
+describe "collection registry admission: closed row contract":
+    it "refuses a row that is not an object, lacks a field, or has an extra field":
+        # @req REQ-012
+        # @capture(statistics): refusal codes
+        step("Parse rows that are a number, miss one field, or carry an unknown field")
+        val header = "schema_version: \"simple.collection-operations/v1\"\nmetadata_version: \"fixture-v1\"\noperations: [5]\n"
+        expect(ra_error(header)).to_equal("collection-registry-object-required")  # oracle: a number is not a row object
+        val source = ra_source()
+        expect(ra_error(source.replace("    materializes: true\n", ""))).to_equal("collection-registry-field-set-invalid")  # oracle: dropping one of 24 fields changes the count
+        expect(ra_error(source.replace("    materializes: true\n", "    mystery: true\n"))).to_equal("collection-registry-field-set-invalid")  # oracle: 24 fields remain but one is outside the closed set
+
+    it "refuses ill-typed backend lists":
+        # @req REQ-012
+        # @capture(statistics): refusal codes per backend shape
+        step("Replace the backends list with a scalar, an empty list, a number, an unknown name, a duplicate, and each admitted name")
+        val source = ra_source()
+        val listed = "backends: [\"interpreter\", \"native\"]"
+        expect(ra_error(source.replace(listed, "backends: 3"))).to_equal("collection-registry-backends-invalid")  # oracle: backends must be a list
+        expect(ra_error(source.replace(listed, "backends: []"))).to_equal("collection-registry-backends-empty")  # oracle: an operation with no backend can never run
+        expect(ra_error(source.replace(listed, "backends: [4]"))).to_equal("collection-registry-backend-unsupported")  # oracle: a number is not a backend name
+        expect(ra_error(source.replace(listed, "backends: [\"gpu\"]"))).to_equal("collection-registry-backend-unsupported")  # oracle: gpu is not one of the five admitted backends
+        expect(ra_error(source.replace(listed, "backends: [\"jit\", \"jit\"]"))).to_equal("collection-registry-backend-duplicate")  # oracle: a backend is listed once
+        for backend in ["interpreter", "jit", "llvm", "native", "bootstrap"]:
+            expect(ra_error(source.replace(listed, "backends: [\"" + backend + "\"]"))).to_equal("accepted")  # oracle: each of the five admitted backends is accepted alone
+
+    it "refuses wrongly typed scalar fields":
+        # @req REQ-012
+        # @capture(statistics): refusal codes naming the field
+        step("Replace one integer, boolean and text field with a value of the wrong type")
+        val source = ra_source()
+        expect(ra_error(source.replace("cardinality_value: -1", "cardinality_value: \"x\""))).to_equal("collection-registry-integer-required:cardinality_value")  # oracle: integer fields reject text
+        expect(ra_error(source.replace("reads: true", "reads: 1"))).to_equal("collection-registry-boolean-required:reads")  # oracle: boolean fields reject numbers
+        expect(ra_error(source.replace("stable_name: \"fixture.array.map\"", "stable_name: 9"))).to_equal("collection-registry-text-required:stable_name")  # oracle: text fields reject numbers
+
+    it "refuses unsupported enum spellings in the row":
+        # @req REQ-012
+        # @capture(statistics): refusal codes per enum column
+        step("Replace each enum column of the valid row with an unsupported spelling")
+        val source = ra_source()
+        expect(ra_error(source.replace("operation: \"map\"", "operation: \"zip\""))).to_equal("collection-registry-operation-unsupported")  # oracle: zip is not an admitted operation
+        expect(ra_error(source.replace("receiver: \"array\"", "receiver: \"set\""))).to_equal("collection-registry-receiver-unsupported")  # oracle: set is not an admitted receiver
+        expect(ra_error(source.replace("expected_cost: \"linear\"", "expected_cost: \"cubic\""))).to_equal("collection-registry-cost-unsupported")  # oracle: cubic is not an admitted cost
+        expect(ra_error(source.replace("cardinality: \"same-as-receiver\"", "cardinality: \"many\""))).to_equal("collection-registry-cardinality-unsupported")  # oracle: many is not an admitted cardinality
+        expect(ra_error(source.replace("enumeration: \"once\"", "enumeration: \"twice\""))).to_equal("collection-registry-enumeration-unsupported")  # oracle: twice is not an admitted enumeration class
+
+    it "refuses cost, key, argument-count, allocation and materialization contradictions":
+        # @req REQ-012
+        # @capture(statistics): refusal code per contradiction, plus one acceptance control
+        step("Break cost, key contract, argument count, allocation and materialization consistency one at a time")
+        val source = ra_source()
+        expect(ra_error(source.replace("worst_cost: \"linear\"", "worst_cost: \"expected-constant\""))).to_equal("collection-registry-worst-cost-unproven")  # oracle: a worst case may not be an expected or amortized claim
+        expect(ra_error(source.replace("worst_cost: \"linear\"", "worst_cost: \"amortized-constant\""))).to_equal("collection-registry-worst-cost-unproven")  # oracle: amortized constant is likewise not a worst-case bound
+        expect(ra_error(source.replace("worst_cost: \"linear\"", "worst_cost: \"constant\""))).to_equal("collection-registry-cost-contradiction")  # oracle: expected linear cannot have a constant worst case
+        val nlogn = source.replace("expected_cost: \"linear\"", "expected_cost: \"n-log-n\"")
+        expect(ra_error(nlogn)).to_equal("collection-registry-cost-contradiction")  # oracle: expected n-log-n with worst linear is below the expectation
+        expect(ra_error(nlogn.replace("worst_cost: \"linear\"", "worst_cost: \"n-log-n\""))).to_equal("accepted")  # oracle: matching n-log-n expectation and worst case is consistent
+        expect(ra_error(source.replace("key_contract: \"not-keyed\"", "key_contract: \"fuzzy\""))).to_equal("collection-registry-key-contract-unsupported")  # oracle: fuzzy is not an admitted key contract
+        expect(ra_error(source.replace("key_contract: \"not-keyed\"", "key_contract: \"equality\""))).to_equal("collection-registry-key-contract-contradiction")  # oracle: a non-keyed map may not claim an equality key
+        expect(ra_error(source.replace("operation: \"map\"", "operation: \"contains-lookup\""))).to_equal("collection-registry-key-contract-contradiction")  # oracle: a keyed lookup must name its key contract
+        expect(ra_error(source.replace("explicit_argument_count: 1", "explicit_argument_count: -2"))).to_equal("collection-registry-argument-count-invalid")  # oracle: a negative argument count is impossible
+        expect(ra_error(source.replace("allocates: true", "allocates: false"))).to_equal("collection-registry-allocation-contradiction")  # oracle: allocation unbounded with allocates false contradicts itself
+        expect(ra_error(source.replace("allocation: \"unbounded\"", "allocation: \"none\""))).to_equal("collection-registry-allocation-contradiction")  # oracle: allocation none with allocates true contradicts itself
+        val quiet = source.replace("allocates: true", "allocates: false").replace("allocation: \"unbounded\"", "allocation: \"none\"")
+        expect(ra_error(quiet)).to_equal("collection-registry-materialization-contradiction")  # oracle: materializing needs allocation, and this row declares none
+        expect(ra_error(quiet.replace("materializes: true", "materializes: false"))).to_equal("accepted")  # oracle: without materialization a non-allocating map row is consistent
+
+describe "collection registry admission: schema decoders":
+    it "decodes every admitted operation, receiver, cost and allocation spelling":
+        # @req REQ-012
+        # @capture(statistics): decoder results for each admitted spelling
+        step("Decode all twelve operation names to their variants")
+        expect(_registry_operation("map").unwrap()).to_equal(HirPerfOperationKind.Map)
+        expect(_registry_operation("filter").unwrap()).to_equal(HirPerfOperationKind.Filter)
+        expect(_registry_operation("flat-map").unwrap()).to_equal(HirPerfOperationKind.FlatMap)
+        expect(_registry_operation("distinct-by").unwrap()).to_equal(HirPerfOperationKind.DistinctBy)
+        expect(_registry_operation("collect-array").unwrap()).to_equal(HirPerfOperationKind.CollectArray)
+        expect(_registry_operation("contains-lookup").unwrap()).to_equal(HirPerfOperationKind.ContainsLookup)
+        expect(_registry_operation("linear-lookup").unwrap()).to_equal(HirPerfOperationKind.LinearLookup)
+        expect(_registry_operation("indexed-lookup").unwrap()).to_equal(HirPerfOperationKind.IndexedLookup)
+        expect(_registry_operation("materialize").unwrap()).to_equal(HirPerfOperationKind.Materialize)
+        expect(_registry_operation("sort").unwrap()).to_equal(HirPerfOperationKind.Sort)
+        expect(_registry_operation("append").unwrap()).to_equal(HirPerfOperationKind.Append)
+        expect(_registry_operation("enumerate").unwrap()).to_equal(HirPerfOperationKind.Enumerate)  # oracle: each of the twelve spellings maps to its own variant
+        step("Decode the five receivers and five costs to their variants")
+        expect(_registry_receiver("array").unwrap()).to_equal(HirPerfReceiverKind.Array)
+        expect(_registry_receiver("slice").unwrap()).to_equal(HirPerfReceiverKind.Slice)
+        expect(_registry_receiver("dict").unwrap()).to_equal(HirPerfReceiverKind.Dict)
+        expect(_registry_receiver("text").unwrap()).to_equal(HirPerfReceiverKind.Text)
+        expect(_registry_receiver("tuple").unwrap()).to_equal(HirPerfReceiverKind.Tuple)  # oracle: five receiver spellings, five variants
+        expect(_registry_cost("constant").unwrap()).to_equal(HirPerfCostClass.Constant)
+        expect(_registry_cost("amortized-constant").unwrap()).to_equal(HirPerfCostClass.AmortizedConstant)
+        expect(_registry_cost("expected-constant").unwrap()).to_equal(HirPerfCostClass.ExpectedConstant)
+        expect(_registry_cost("linear").unwrap()).to_equal(HirPerfCostClass.LinearReceiver)
+        expect(_registry_cost("n-log-n").unwrap()).to_equal(HirPerfCostClass.NLogNReceiver)  # oracle: five cost spellings, five variants
+        step("Decode the four allocation classes to their variants")
+        expect(_registry_allocation("none").unwrap()).to_equal(HirPerfAllocationClass.None)
+        expect(_registry_allocation("init-only").unwrap()).to_equal(HirPerfAllocationClass.InitOnly)
+        expect(_registry_allocation("bounded-pool").unwrap()).to_equal(HirPerfAllocationClass.BoundedPool)
+        expect(_registry_allocation("unbounded").unwrap()).to_equal(HirPerfAllocationClass.Unbounded)  # oracle: four allocation spellings, four variants
+        expect(_registry_operation("zip").unwrap_err()).to_equal("collection-registry-operation-unsupported")
+        expect(_registry_receiver("set").unwrap_err()).to_equal("collection-registry-receiver-unsupported")
+        expect(_registry_cost("cubic").unwrap_err()).to_equal("collection-registry-cost-unsupported")
+        expect(_registry_allocation("heap").unwrap_err()).to_equal("collection-registry-allocation-unsupported")
+
+    it "decodes cardinality and enumeration payloads and refuses mismatched sentinels":
+        # @req REQ-012
+        # @capture(statistics): decoded variants and refusal codes for the -1 sentinel contract
+        step("Decode exact cardinality with a payload")
+        expect(_registry_cardinality("exact", 3).unwrap()).to_equal(HirPerfCardinality.Exact(3))  # oracle: exact carries its own count
+        expect(_registry_cardinality("exact", -4).unwrap_err()).to_equal("collection-registry-cardinality-invalid")  # oracle: an exact cardinality cannot be negative
+        step("Decode relational cardinalities, which must carry the -1 sentinel")
+        expect(_registry_cardinality("same-as-receiver", -1).unwrap()).to_equal(HirPerfCardinality.SameAsReceiver)
+        expect(_registry_cardinality("at-most-receiver", -1).unwrap()).to_equal(HirPerfCardinality.AtMostReceiver)
+        expect(_registry_cardinality("product", -1).unwrap()).to_equal(HirPerfCardinality.Product)
+        expect(_registry_cardinality("product", 2).unwrap_err()).to_equal("collection-registry-cardinality-invalid")  # oracle: a payload on a relational cardinality is invalid
+        step("Decode enumeration classes")
+        expect(_registry_enumeration("repeated", 5).unwrap()).to_equal(HirPerfEnumerationClass.Repeated(5))  # oracle: repeated carries its count
+        expect(_registry_enumeration("repeated", -3).unwrap_err()).to_equal("collection-registry-enumeration-invalid")  # oracle: a repeat count cannot be negative
+        expect(_registry_enumeration("none", -1).unwrap()).to_equal(HirPerfEnumerationClass.None)
+        expect(_registry_enumeration("once", -1).unwrap()).to_equal(HirPerfEnumerationClass.Once)
+        expect(_registry_enumeration("input-dependent", -1).unwrap()).to_equal(HirPerfEnumerationClass.InputDependent)
+        expect(_registry_enumeration("once", 2).unwrap_err()).to_equal("collection-registry-enumeration-invalid")  # oracle: a payload on a non-repeated class is invalid
+
+    it "keeps field readers closed and row identity length-prefixed":
+        # @req REQ-012
+        # @capture(statistics): reader refusal codes and identity strings
+        step("Read fields from a non-object value")
+        expect(_registry_fields(SdnValue.Null, ["a"]).unwrap_err()).to_equal("collection-registry-object-required")  # oracle: only objects have fields
+        step("Compare two rows whose joined text would collide without length prefixes")
+        val snapshot = collection_registry_parse(ra_source()).unwrap()
+        var left = snapshot.rows[0]
+        var right = snapshot.rows[0]
+        left.provenance = "ab"
+        left.evidence_receipt = "c"
+        right.provenance = "a"
+        right.evidence_receipt = "bc"
+        expect(_registry_row_identity(left) == _registry_row_identity(right)).to_equal(false)  # oracle: "ab"+"c" and "a"+"bc" differ only through the length prefixes
+
+describe "collection registry admission: binding rows to resolved symbols":
+    it "refuses bindings beyond 4096 entries in both binding entry points":
+        # @req REQ-009 REQ-012
+        # @capture(statistics): refusal code at 4097 bindings and acceptance at 4096
+        step("Bind 4097 and then 4096 copies of one binding through both entry points")
+        val snapshot = collection_registry_parse(ra_source()).unwrap()
+        val binding = ra_binding(snapshot)
+        var many: [CollectionRegistryBindingV1] = []
+        var index = 0
+        while index < 4097:
+            many.push(binding)
+            index = index + 1
+        expect(ra_bind_error(snapshot, many)).to_equal("collection-registry-binding-count-invalid")  # oracle: 4097 is one past the 4096 limit
+        expect(ra_modules_error(snapshot, many)).to_equal("collection-registry-binding-count-invalid")  # oracle: the module-batch entry applies the same bound
+        many.pop()
+        expect(ra_bind_error(snapshot, many)).to_equal("collection-registry-binding-duplicate")  # oracle: 4096 bindings pass the bound and then collide on the repeated symbol
+
+    it "refuses forged snapshots field by field before consuming any binding":
+        # @req REQ-009 REQ-012
+        # @capture(statistics): refusal codes for each forged snapshot field
+        step("Forge each cached snapshot field in turn and bind")
+        val original = collection_registry_parse(ra_source()).unwrap()
+        val binding = ra_binding(original)
+        var forged = collection_registry_parse(ra_source()).unwrap()
+        forged.schema_version = "other"
+        expect(ra_bind_error(forged, [binding])).to_equal("collection-registry-snapshot-mismatch")  # oracle: the cached schema differs from the reparsed source
+        forged = collection_registry_parse(ra_source()).unwrap()
+        forged.metadata_version = "other"
+        expect(ra_bind_error(forged, [binding])).to_equal("collection-registry-snapshot-mismatch")  # oracle: the cached metadata version differs from the reparsed source
+        forged = collection_registry_parse(ra_source()).unwrap()
+        forged.source_digest = "0000"
+        expect(ra_bind_error(forged, [binding])).to_equal("collection-registry-snapshot-mismatch")  # oracle: the cached digest differs from the sha256 of the source
+        forged = collection_registry_parse(ra_source()).unwrap()
+        forged.rows = []
+        expect(ra_bind_error(forged, [binding])).to_equal("collection-registry-snapshot-mismatch")  # oracle: zero cached rows against one reparsed row
+        forged = collection_registry_parse(ra_source()).unwrap()
+        forged.rows[0].provenance = "tampered"
+        expect(ra_bind_error(forged, [binding])).to_equal("collection-registry-snapshot-row-mismatch")  # oracle: counts match but the row identity differs
+        forged = collection_registry_parse(ra_source()).unwrap()
+        forged.source_text = "schema_version: nope\n"
+        expect(ra_bind_error(forged, [binding])).to_equal("collection-registry-field-set-invalid")  # oracle: a source that no longer parses is refused with the parser's own code
+
+    it "refuses each binding field that disagrees with its registry row":
+        # @req REQ-012
+        # @capture(statistics): refusal code per mismatching binding field
+        step("Corrupt one binding field at a time against the valid row and bind")
+        val snapshot = collection_registry_parse(ra_source()).unwrap()
+        var binding = ra_binding(snapshot)
+        binding.module_path = "   "
+        expect(ra_bind_error(snapshot, [binding])).to_equal("collection-registry-binding-module-missing")  # oracle: a blank module path has no owner
+        binding = ra_binding(snapshot)
+        binding.symbol_id = -5
+        expect(ra_bind_error(snapshot, [binding])).to_equal("collection-registry-binding-symbol-invalid")  # oracle: symbol ids are non-negative
+        binding = ra_binding(snapshot)
+        binding.metadata_version = "old"
+        expect(ra_bind_error(snapshot, [binding])).to_equal("collection-registry-binding-version-mismatch")  # oracle: binding was authored against another metadata version
+        binding = ra_binding(snapshot)
+        binding.source_digest = "forged"
+        expect(ra_bind_error(snapshot, [binding])).to_equal("collection-registry-binding-version-mismatch")  # oracle: binding was authored against another source digest
+        binding = ra_binding(snapshot)
+        binding.stable_name = "fixture.array.unknown"
+        expect(ra_bind_error(snapshot, [binding])).to_equal("collection-registry-binding-operation-unknown")  # oracle: no row has that stable name
+        binding = ra_binding(snapshot)
+        binding.receiver = HirPerfReceiverKind.Dict
+        expect(ra_bind_error(snapshot, [binding])).to_equal("collection-registry-binding-receiver-mismatch")  # oracle: the row declares an array receiver
+        binding = ra_binding(snapshot)
+        binding.signature_fingerprint = "other"
+        expect(ra_bind_error(snapshot, [binding])).to_equal("collection-registry-binding-signature-mismatch")  # oracle: the fingerprint differs from the row
+        binding = ra_binding(snapshot)
+        binding.backend = "llvm"
+        expect(ra_bind_error(snapshot, [binding])).to_equal("collection-registry-binding-backend-mismatch")  # oracle: the row lists only interpreter and native
+        binding = ra_binding(snapshot)
+        binding.evidence_receipt = "forged"
+        expect(ra_bind_error(snapshot, [binding])).to_equal("collection-registry-binding-receipt-mismatch")  # oracle: the receipt differs from the row
+
+    it "refuses a second binding that reuses the symbol or the operation name":
+        # @req REQ-012
+        # @capture(statistics): refusal codes for the two duplicate shapes
+        step("Bind a second operation or a second symbol that collides with the first")
+        val two_rows = ra_source() + ra_second_row()
+        val snapshot = collection_registry_parse(two_rows).unwrap()
+        expect(snapshot.rows.len()).to_equal(2)  # oracle: the fixture holds exactly the map row and the filter row
+        val first = ra_binding(snapshot)
+        var other_name = first
+        other_name.stable_name = "fixture.array.filter"
+        other_name.signature_fingerprint = "fixture-array-filter-signature"
+        other_name.backend = "interpreter"
+        other_name.evidence_receipt = "fixture-receipt-filter"
+        expect(ra_bind_error(snapshot, [first, other_name])).to_equal("collection-registry-binding-duplicate")  # oracle: two different operations may not share symbol 42
+        other_name.symbol_id = 43
+        expect(ra_bind_error(snapshot, [first, other_name])).to_equal("accepted")  # oracle: distinct symbols and operations are admitted together
+        var same_name = first
+        same_name.symbol_id = 43
+        expect(ra_bind_error(snapshot, [first, same_name])).to_equal("collection-registry-binding-duplicate")  # oracle: one operation may not be bound to two symbols
+
+    it "refuses duplicate stable names across two rows that differ only in later fields":
+        # @req REQ-012
+        # @capture(statistics): refusal code
+        step("Parse two well-formed rows that share one stable name")
+        val renamed = ra_second_row().replace("fixture.array.filter", "fixture.array.map")
+        expect(ra_error(ra_source() + renamed)).to_equal("collection-registry-operation-duplicate")  # oracle: two well-formed rows with the same stable name collide in the name index
+
+    it "groups bindings by module and rejects blank module paths in the batch entry":
+        # @req REQ-009 REQ-012
+        # @capture(statistics): module keys and refusal codes
+        step("Bind a blank-owner binding, then bindings from two modules, then a forged snapshot through the batch entry")
+        val snapshot = collection_registry_parse(ra_source()).unwrap()
+        val first = ra_binding(snapshot)
+        var blank = first
+        blank.module_path = ""
+        expect(ra_modules_error(snapshot, [blank])).to_equal("collection-registry-binding-module-missing")  # oracle: an ownerless binding cannot be grouped
+        var elsewhere = first
+        elsewhere.module_path = "other/module.spl"
+        val grouped = collection_registry_bind_modules(snapshot, [first, elsewhere]).unwrap()
+        expect(grouped.len()).to_equal(2)  # oracle: two distinct module paths yield two registries
+        var second_symbol = first
+        second_symbol.symbol_id = 7
+        second_symbol.stable_name = "fixture.array.map"
+        expect(ra_modules_error(snapshot, [first, second_symbol])).to_equal("collection-registry-binding-duplicate")  # oracle: inside one module the operation name may be bound once
+        var forged = collection_registry_parse(ra_source()).unwrap()
+        forged.rows = []
+        expect(ra_modules_error(forged, [first])).to_equal("collection-registry-snapshot-mismatch")  # oracle: the batch entry revalidates the snapshot too
+
+    it "keeps every parser-admitted row registerable without a post-register check":
+        # @req REQ-012
+        # @capture(statistics): a registry built from every shape the parser admits stays structurally valid
+        step("Bind a row of every operation kind and confirm the registry never self-reports an error")
+        val snapshot = collection_registry_parse(ra_source() + ra_second_row()).unwrap()
+        val registry = collection_registry_bind(snapshot, [ra_binding(snapshot)]).unwrap()
+        expect(registry.is_structurally_valid()).to_equal(true)  # oracle: any row the parser admits satisfies register, so bind needs no post-register validity check
+        expect(registry.errors.len()).to_equal(0)  # oracle: a valid registry has recorded no error
+
+describe "collection registry admission: single-owner bind":
+    it "refuses one bind call that mixes two module owners":
+        # @req REQ-012
+        # @capture(statistics): refusal code for mixed module owners
+        step("Bind two bindings from different modules through the single-owner entry")
+        val snapshot = collection_registry_parse(ra_source()).unwrap()
+        val first = ra_binding(snapshot)
+        var other = first
+        other.module_path = "other/module.spl"
+        other.symbol_id = 43
+        expect(ra_bind_error(snapshot, [first, other])).to_equal("collection-registry-binding-module-mismatch")  # oracle: symbol ids are module-local, so one registry may have exactly one owner

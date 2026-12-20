@@ -1,0 +1,36 @@
+"""
+release_stage2_parse_rss_jump_7gb_2026-12-14 prevention pin.
+
+A seed copy-planner argument is a store only when the callee can retain the
+parameter. A callee whose body only reads scalar elements or the length
+(`param_only_scalar_reads`) cannot keep it. A closure or suspended body (generator,
+future, actor, yield, await) or a rebinding of the parameter counts as
+retention, and the exemption holds only when the call passes no other
+non-scalar argument. Removing this check brings
+back a never-freed whole-array copy per call.
+"""
+extern fn rt_file_read_text(path: text) -> text?
+fn read_source(path: text) -> text:
+    rt_file_read_text(path) ?? ""
+
+describe "seed copy planner retention check":
+    it "callee_keeps_param requires a retaining callee":
+        val source = read_source("src/compiler_rust/compiler/src/mir/lower/stored_array_copy.rs").replace("\r\n", "\n")
+        val keeps = source.split("fn callee_keeps_param(")[1].split("fn param_written(")[0]
+        expect(keeps).to_contain("!self.param_written(body, idx) && !(sole_buffer && param_only_scalar_reads(body, idx))")
+
+    it "the exemption needs the call to pass no other buffer (Fable review m1-m9)":
+        val source = read_source("src/compiler_rust/compiler/src/mir/lower/stored_array_copy.rs").replace("\r\n", "\n")
+        expect(source).to_contain("let sole_buffer = args.iter().filter(|a| !is_scalar(a.ty)).count() <= 1;")
+        val tests = read_source("src/compiler_rust/compiler/tests/stored_array_values.rs").replace("\r\n", "\n")
+        expect(tests).to_contain("fn reader_param_does_not_alias_a_buffer_the_same_call_writes()")
+        expect(tests).to_contain("assert_eq!(execute(m1), 302);")
+
+    it "scalar-read scan stays conservative":
+        val source = read_source("src/compiler_rust/compiler/src/mir/lower/stored_array_copy.rs").replace("\r\n", "\n")
+        val scan = source.split("fn expr_scalar_reads(")[1].split("fn stmt_mentions(")[0]
+        expect(scan).to_contain("HirExprKind::Local(x) => *x != r,")
+        expect(scan).to_contain("| HirExprKind::Await(_) => false,")
+        expect(scan).to_contain("is_scalar(e.ty) && expr_scalar_reads(index, r)")
+        val stmt_scan = source.split("fn stmt_scalar_reads(")[1].split("fn expr_scalar_reads(")[0]
+        expect(stmt_scan).to_contain("!matches!(stmt, HirStmt::Let { local_index, .. } if *local_index == r)")

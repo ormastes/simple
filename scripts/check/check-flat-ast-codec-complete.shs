@@ -1,0 +1,590 @@
+#!/bin/sh
+# check-flat-ast-codec-complete.shs — every flat-AST pool must be both encoded
+# and decoded by the per-module front-end cache codec.
+#
+# WHY THIS EXISTS
+# The core parser's AST is held in module-level flat POOLS across four files.
+# The front-end cache dumps those pools and restores them on a hit. A pool that
+# is never dumped comes back EMPTY after a restore, which does not crash and
+# does not warn — it silently produces a different ParserModule, i.e. a SILENT
+# MISCOMPILE of the bootstrap compiler. Review cannot be the control for that:
+# the pools are added by unrelated parser work, one line at a time, in files
+# nobody reads alongside the codec.
+#
+# So the pool list is DERIVED FROM THE SOURCE on every run, never hardcoded. A
+# pool added tomorrow is covered the day it lands: it appears in the derived
+# list, is absent from the codec, and this guard fails.
+#
+# Verdict convention (matches the other scripts/check guards; the verdict line
+# is always the LAST line of stdout):
+#   PASS — <n> pool(s) checked, all encoded and decoded   exit 0
+#   FAIL — ...naming every offending pool                 exit 1
+#   ERROR — nothing was checked                           exit 2
+# A run that checked 0 pools is ERROR, never a pass: absence of a pool list is
+# absence of evidence, and a broken extraction regex would otherwise read as
+# green. --selftest runs before every scan and is fatal.
+
+set -u
+
+ROOT="${ROOT:-$(cd "$(dirname "$0")/../.." && pwd)}"
+CODEC_GLOB_DEFAULT="$ROOT/src/compiler/10.frontend/core/flat_pool_codec.spl
+$ROOT/src/compiler/10.frontend/core/_Ast/decl_nodes.spl
+$ROOT/src/compiler/10.frontend/core/_AstExpr/nodes.spl
+$ROOT/src/compiler/10.frontend/core/ast_stmt.spl
+$ROOT/src/compiler/10.frontend/core/types.spl"
+
+# Every file under frontend/core, because a reset function may live anywhere
+# (parser_reset_extend_enums is in _ParserDecls/, three files away from the
+# pools it clears). Scoping this list by hand is what hid the gap the first time.
+POOL_FILES_DEFAULT="$(find "$ROOT/src/compiler/10.frontend/core" -name '*.spl' 2>/dev/null | sort | tr '\n' ' ')"
+CODEC_GLOB_DEFAULT="$CODEC_GLOB_DEFAULT $POOL_FILES_DEFAULT"
+
+# Pools deliberately NOT round-tripped, each with a stated reason. This list is
+# an allowlist of EXCLUSIONS and is itself checked: an entry naming a pool that
+# no longer exists is a stale allowlist and fails, the same way a stale baseline
+# fails in the divergence guard. Keep it tiny and justified.
+#   decl_empty_* — immutable empty sentinels returned for missing fields; they
+#     are never written, so restoring them is a no-op by construction.
+# NOTE: the lazy env-mode caches (ast_decl_mode_ready/_cached,
+# expr_mode_slots_ready, expr_env_mirror_cached, expr_trace_tags_cached,
+# stmt_mode_ready, stmt_env_mirror_cached) need no entry here — they are
+# SCALARS, and extract_pools only yields array-typed vars. Listing them was the
+# first thing this guard's own stale-exclusion check caught.
+#
+# NOT covered by this guard: `current_scope_depth` (types.spl) is real scalar
+# state that reset_all_pools resets, so the types.spl dump/restore must carry it
+# explicitly. It is scalar, so it cannot appear in an array-derived pool list.
+# One exclusion. Under the reset-function oracle the immutable decl_empty_*
+# sentinels are correctly not state at all (nothing resets them), so the
+# exclusion that listed them became stale the moment the oracle was fixed --
+# which the stale-exclusion check reported, exactly as intended.
+#
+#   ast_reset_seq (_Ast/module_state.spl) -- a MONOTONIC diagnostic counter of
+#     ast_reset() calls (SIMPLE_TRACE_AST_RESET=1). It appears in the derived
+#     set only because ast_reset INCREMENTS it (`ast_reset_seq = ast_reset_seq
+#     + 1`), which the body scan cannot distinguish from a clear. It is
+#     process-lifetime state, not per-parse state, and restoring it would
+#     REWIND the counter -- i.e. restoring it is wrong, not merely unnecessary.
+#     That is the bar for an entry here.
+#   par_prof_enabled_cached (parser.spl) -- a request-policy cache, reset to -1
+#     by parser_init_with_path so each same-process request resamples
+#     SIMPLE_PARSE_PROFILE. Restoring a captured 0/1 would freeze policy from
+#     the cached parse and make later environment changes ineffective.
+#   par_initialization_generation_v1 (parser.spl) -- process-lifetime epoch,
+#     incremented (never cleared) by parser_init_with_path. Driver parse/HIR
+#     paths compare it before/after parsing to decide whether transient parser
+#     owners need promotion. Restoring a cached epoch could hide a real parse
+#     or invent one, invalidating that lifetime decision; it must not rewind.
+#   par_lexical_bindings (parser.spl) -- parser-SESSION lexical scope stack
+#     (enter/leave/bind during parsing). Every reader is a parser internal
+#     (parser_stmts, fn_struct_decls, primary_expr) running before the cache
+#     capture; nothing after the parse (bridge, desugar, HIR) reads it, so a
+#     restored module needs no lexical scope state. packed_binary_ast_v1.md
+#     §1.4 classifies the matching sym_/scope_ state CLEAR for the same reason.
+# lock_level_rank_index is a derived lookup, reconstructed and validated from
+# the independently encoded declaration/rank arrays by the restore owner.
+# named_type_modules (types.spl) tracks per-row declaring module paths in the
+# single-module registry and is transiently rebuilt in flat_type_pools_restore
+# after layout-owner validation (named_type_current_module for owner rows, ""
+# for named_type_apply rows) rather than serialized into shared cache blobs.
+EXCLUDE_RE='^(ast_reset_seq|par_prof_enabled_cached|par_initialization_generation_v1|par_lexical_bindings|lock_level_rank_index|named_type_modules)$'
+
+# Per-parse state is NOT "every array-typed var in four files" -- that framing
+# produced a FALSE GREEN (151/151) while silently omitting the `extend`/enum
+# side-channels the bridge reads. The compiler already defines the set: whatever
+# the per-parse RESET functions clear IS the per-parse state, and anything they
+# do not clear is process-lifetime and must NOT be restored.
+#
+# So the oracle is the reset functions' bodies. Six sites, not four files:
+#   reset_all_pools, ast_reset, stmt_reset, expr_reset, parser_init_with_path,
+#   decl_metadata_pools_reset + macro_facts_reset (macro fact pools),
+#   parser_reset_extend_enums (+ the pending_* resets it sits beside)
+# plus the three names parse_module_body clears inline at its own top.
+# Names are matched case-INSENSITIVELY: EXTEND_TARGETS is uppercase, and the
+# original lowercase-only regex is exactly why it was missed.
+RESET_FNS='reset_all_pools|ast_reset|decl_pools_ensure_v1|decl_pools_clear_v1|decl_metadata_pools_reset|macro_facts_reset|stmt_reset|expr_reset|parser_init_with_path|parser_diagnostic_source_set_v1|parser_reset_extend_enums|parser_reset_pending_vhdl_decorators|parser_reset_pending_sffi|lock_level_metadata_reset'
+
+# Cleared inline at the top of parse_module_body rather than in a named reset
+# function, so the body scan below cannot find them generically.
+INLINE_RESET_NAMES='UNSAFE_ANNOTATIONS ENUM_ATTRIBUTES ENUM_OPEN_REGIONS TOP_LEVEL_VISIBILITY_DECL_IDS_V1 TOP_LEVEL_VISIBILITY_MODIFIERS_V1 TOP_LEVEL_VISIBILITY_OFFSETS_V1 TOP_LEVEL_VISIBILITY_SOURCE_DIGEST_V1 TOP_LEVEL_VISIBILITY_SOURCE_PATH_V1'
+
+extract_pools() {
+    _extract_files="$1"
+    _extract_extra="${2:-}"
+    set --
+    for f in $_extract_files; do
+        [ ! -f "$f" ] || set -- "$@" "$f"
+    done
+    {
+        if [ "$#" -gt 0 ]; then
+            awk -v fns="$RESET_FNS" '
+                FNR == 1 { inbody = 0 }
+                # ParserState owns the formerly module-global par_* pools.
+                # Only the exact canonical owner at an expression boundary is
+                # normalized; other_state.field remains outside this rule.
+                { gsub(/\(par_state\./, "("); gsub(/[ \t]par_state\./, " "); sub(/^par_state\./, "") }
+                /^(pub )?fn [a-zA-Z_0-9]+\(/ {
+                    inbody = 0
+                    name = $0
+                    sub(/^(pub )?fn /, "", name)
+                    sub(/\(.*/, "", name)
+                    if (name ~ ("^(" fns ")$")) inbody = 1
+                    next
+                }
+                /^[^ \t]/ { inbody = 0 }
+                inbody && /^[ \t]+[A-Za-z_0-9]+ *=/ {
+                    line = $0
+                    sub(/^[ \t]+/, "", line)
+                    sub(/ *=.*/, "", line)
+                    if (line ~ /^[A-Za-z_0-9]+$/) print line
+                }
+            ' "$@" 2>/dev/null
+        fi
+        for n in $_extract_extra; do printf '%s\n' "$n"; done
+    } | sort -u
+}
+
+# Pools a reset function clears IN PLACE (`decl_tag.clear()`). Such a pool has
+# one process-lifetime owner, so its restore must refill that owner
+# (`decl_tag = flat_pool_dec_i64_into(decl_tag, r)`) instead of replacing it:
+# a replacement is born inside the driver's per-file transient scope, is freed
+# at scope end, and the next ast_reset() then clears freed memory. That is the
+# warm-cache access violation in HIR of compiler.backend.backend_types.
+extract_inplace_pools() {
+    _extract_files="$1"
+    set --
+    for f in $_extract_files; do
+        [ ! -f "$f" ] || set -- "$@" "$f"
+    done
+    [ "$#" -gt 0 ] || return 0
+    awk -v fns="$RESET_FNS" '
+            FNR == 1 { inbody = 0 }
+                # ParserState owns the formerly module-global par_* pools.
+                # Only the exact canonical owner at an expression boundary is
+                # normalized; other_state.field remains outside this rule.
+                { gsub(/\(par_state\./, "("); gsub(/[ \t]par_state\./, " "); sub(/^par_state\./, "") }
+            /^(pub )?fn [a-zA-Z_0-9]+\(/ {
+                inbody = 0
+                name = $0
+                sub(/^(pub )?fn /, "", name)
+                sub(/\(.*/, "", name)
+                if (name ~ ("^(" fns ")$")) inbody = 1
+                next
+            }
+            /^[^ \t]/ { inbody = 0 }
+            inbody && /^[ \t]+[A-Za-z_0-9]+\.clear\(\)/ {
+                line = $0
+                sub(/^[ \t]+/, "", line)
+                sub(/\.clear.*/, "", line)
+                print line
+            }
+        ' "$@" 2>/dev/null | sort -u
+}
+
+# Every assignment to a pool inside a codec body (flat_*_dump / flat_*_restore).
+# The dump must never replace an owner either: a capture-armed cache MISS runs
+# it inside the transient scope, and `arm_body = arm_body_rebuilt` there is what
+# actually crashed the cold-cache run.
+extract_codec_assignments() {
+    _extract_files="$1"
+    set --
+    for f in $_extract_files; do
+        [ ! -f "$f" ] || set -- "$@" "$f"
+    done
+    [ "$#" -gt 0 ] || return 0
+    awk '
+            FNR == 1 { inbody = 0 }
+                # ParserState owns the formerly module-global par_* pools.
+                # Only the exact canonical owner at an expression boundary is
+                # normalized; other_state.field remains outside this rule.
+                { gsub(/\(par_state\./, "("); gsub(/[ \t]par_state\./, " "); sub(/^par_state\./, "") }
+            /^(pub )?fn [a-zA-Z_0-9]+\(/ {
+                inbody = 0
+                name = $0
+                sub(/^(pub )?fn /, "", name)
+                sub(/\(.*/, "", name)
+                if (name ~ /^flat_[a-z_0-9]*_(dump|restore)$/) inbody = 1
+                next
+            }
+            /^[^ \t]/ { inbody = 0 }
+            inbody && /^[ \t]+[A-Za-z_0-9]+ *=[^=]/ {
+                line = $0
+                sub(/^[ \t]+/, "", line)
+                print line
+            }
+        ' "$@" 2>/dev/null
+}
+
+# Some nested i64 pools have an authoritative text mirror named <pool>_flat.
+# The dumper reconstructs a local [[i64]] from that mirror instead of mutating
+# the live owner. Recognize the complete data-flow sequence, not a pool-name
+# exemption or the mere presence of an encoded temporary. Every step must be
+# in the same dump function; missing/wrong payload or a different iterator
+# fails closed. Both mirrors remain independently subject to the normal scan.
+extract_encoded_pool_aliases() {
+    _extract_files="$1"
+    set --
+    for f in $_extract_files; do
+        [ ! -f "$f" ] || set -- "$@" "$f"
+    done
+    [ "$#" -gt 0 ] || return 0
+    awk '
+            FNR == 1 { in_dump = 0; stage = 0 }
+            { gsub(/\(par_state\./, "("); gsub(/[ \t]par_state\./, " "); sub(/^par_state\./, "") }
+            /^(pub )?fn [a-zA-Z_0-9]+\(/ {
+                in_dump = ($0 ~ /fn flat_[a-z_0-9]*_dump\(/)
+                stage = 0
+                next
+            }
+            !in_dump { next }
+            {
+                line = $0
+                sub(/^[ \t]+/, "", line)
+                sub(/[ \t]+$/, "", line)
+                if (line == "" || line ~ /^#/) next
+                if (stage == 3) {
+                    encoded = "flat_pool_enc_i64_list(" temporary ")"
+                    if (line == "out = " encoded ||
+                        line == "parts = parts.push(" encoded ")") print pool
+                    stage = 0
+                } else if (stage == 2) {
+                    stage = (line == temporary ".push(ast_i64_list_split(" item "))") ? 3 : 0
+                } else if (stage == 1) {
+                    if (line ~ /^for [A-Za-z_0-9]+ in [A-Za-z_0-9]+_flat:$/) {
+                        split(line, words, /[ :]+/)
+                        item = words[2]
+                        pool = words[4]
+                        sub(/_flat$/, "", pool)
+                        stage = 2
+                    } else stage = 0
+                }
+                if (stage == 0 && line ~ /^var [A-Za-z_0-9]+: *\[\[i64\]\] *= *\[\]$/) {
+                    temporary = line
+                    sub(/^var /, "", temporary)
+                    sub(/:.*/, "", temporary)
+                    stage = 1
+                }
+            }
+        ' "$@" 2>/dev/null | sort -u
+}
+
+run_scan() {
+    _pool_files="$1"
+    _codec_files="$2"
+    _pools=$(extract_pools "$_pool_files" "${3:-}")
+    _inplace=$(extract_inplace_pools "$_pool_files")
+    _codec_assigns=$(extract_codec_assignments "$_codec_files")
+    _encoded_aliases=$(extract_encoded_pool_aliases "$_codec_files")
+    set --
+    for f in $_codec_files; do
+        [ ! -f "$f" ] || set -- "$@" "$f"
+    done
+    # Feed tagged records so source backslashes stay literal (awk -v would
+    # interpret escapes). Batch the original regex predicates in one process:
+    # spawning several grep pipelines per pool dominates this guard on Windows.
+    _scan_result=$({
+        printf '%s\n' "$_pools" | sed 's/^/P/'
+        printf '%s\n' "$_inplace" | sed 's/^/I/'
+        printf '%s\n' "$_codec_assigns" | sed 's/^/A/'
+        printf '%s\n' "$_encoded_aliases" | sed 's/^/E/'
+        [ "$#" -eq 0 ] || awk '{
+            gsub(/\(par_state\./, "(")
+            gsub(/[ \t]par_state\./, " ")
+            sub(/^par_state\./, "")
+            print "C" $0
+        }' "$@"
+    } | awk -v exclusions="$EXCLUDE_RE" '
+        {
+            kind = substr($0, 1, 1)
+            value = substr($0, 2)
+            if (kind == "P" && value != "") {
+                pools[++pool_count] = value
+                known[value] = 1
+            } else if (kind == "I" && value != "") {
+                inplace[value] = 1
+            } else if (kind == "A" && value != "") {
+                assignments[++assignment_count] = value
+            } else if (kind == "E" && value != "") {
+                aliases[value] = 1
+            } else if (kind == "C") {
+                codec[++codec_count] = value
+            }
+        }
+        END {
+            checked = 0
+            missing = ""
+            stale = ""
+            count = split(exclusions, excluded, "|")
+            for (i = 1; i <= count; i++) {
+                name = excluded[i]
+                gsub(/[^a-zA-Z_0-9]/, "", name)
+                if (name != "" && name != "__none__" && !(name in known))
+                    stale = stale " " name
+            }
+            for (i = 1; i <= pool_count; i++) {
+                p = pools[i]
+                if (p ~ exclusions) continue
+                checked++
+                enc = (p in aliases)
+                dec = 0
+                repl = 0
+                enc_re = "flat_pool_enc_[a-z_0-9]+\\(" p "\\)|out \\+ \"\\{" p "\\}"
+                dec_re = "^ *" p " *= *(flat_pool_dec_|r\\.next_)"
+                for (j = 1; j <= codec_count && (!enc || !dec); j++) {
+                    if (codec[j] ~ enc_re) enc = 1
+                    if (codec[j] ~ dec_re) dec = 1
+                }
+                if (p in inplace) {
+                    assignment_re = "^" p " *="
+                    owned_re = "^" p " *= *flat_pool_dec_[a-z_0-9]+_into\\(" p ", r\\)$"
+                    for (j = 1; j <= assignment_count; j++) {
+                        if (assignments[j] ~ assignment_re && assignments[j] !~ owned_re) {
+                            repl = 1
+                            break
+                        }
+                    }
+                }
+                if (!enc || !dec || repl) {
+                    why = ""
+                    if (!enc) why = "not-encoded"
+                    if (!dec) why = why (why == "" ? "" : ",") "not-decoded"
+                    if (repl) why = why (why == "" ? "" : ",") "owner-replaced"
+                    missing = missing " " p "(" why ")"
+                }
+            }
+            print checked
+            print "missing:" missing
+            print "stale:" stale
+        }
+    ') || { echo 'ERROR — batched codec scan failed' >&2; exit 2; }
+    # Read in this shell: a pipe-to-read would discard the result in a subshell.
+    {
+        IFS= read -r SCAN_CHECKED
+        IFS= read -r SCAN_MISSING
+        IFS= read -r SCAN_STALE
+    } <<EOF
+$_scan_result
+EOF
+    SCAN_MISSING=${SCAN_MISSING#missing:}
+    SCAN_STALE=${SCAN_STALE#stale:}
+}
+
+selftest() {
+    _tmp=$(mktemp -d)
+    _fail=0
+
+    # Fixture A: one pool, encoded and decoded -> must be clean.
+    mkdir -p "$_tmp/a"
+    printf 'fn ast_reset():\n    good_pool = []\n' > "$_tmp/a/pools.spl"
+    printf 'good_pool = flat_pool_dec_i64(r)\nout = flat_pool_enc_i64(good_pool)\n' > "$_tmp/a/codec.spl"
+    run_scan "$_tmp/a/pools.spl" "$_tmp/a/codec.spl"
+    if [ "$SCAN_CHECKED" -ne 1 ] || [ -n "$SCAN_MISSING" ]; then
+        echo "selftest: clean fixture should pass (checked=$SCAN_CHECKED missing=$SCAN_MISSING)"
+        _fail=1
+    fi
+
+    # Fixture B: a pool that is encoded but never decoded -> must FAIL. This is
+    # the asymmetric case, which is nastier than a wholly-missing pool: the dump
+    # looks complete and only the restore is short.
+    mkdir -p "$_tmp/b"
+    printf 'fn ast_reset():\n    good_pool = []\n    half_pool = []\n' > "$_tmp/b/pools.spl"
+    printf 'good_pool = flat_pool_dec_i64(r)\nout = flat_pool_enc_i64(good_pool)\nout = flat_pool_enc_text(half_pool)\n' > "$_tmp/b/codec.spl"
+    run_scan "$_tmp/b/pools.spl" "$_tmp/b/codec.spl"
+    case "$SCAN_MISSING" in
+        *half_pool*not-decoded*) : ;;
+        *) echo "selftest: encoded-but-not-decoded pool must FAIL (missing=$SCAN_MISSING)"; _fail=1 ;;
+    esac
+
+    # Fixture C: a pool absent from the codec entirely -> must FAIL. This is the
+    # real-world shape: parser work adds a pool and never touches the codec.
+    mkdir -p "$_tmp/c"
+    printf 'fn ast_reset():\n    good_pool = []\n    new_pool = []\n' > "$_tmp/c/pools.spl"
+    printf 'good_pool = flat_pool_dec_i64(r)\nout = flat_pool_enc_i64(good_pool)\n' > "$_tmp/c/codec.spl"
+    run_scan "$_tmp/c/pools.spl" "$_tmp/c/codec.spl"
+    case "$SCAN_MISSING" in
+        *new_pool*) : ;;
+        *) echo "selftest: pool missing from codec must FAIL (missing=$SCAN_MISSING)"; _fail=1 ;;
+    esac
+
+    # Fixture D: a local array var inside a function must NOT be treated as a
+    # pool (it is indented, so the column-0 anchor excludes it).
+    mkdir -p "$_tmp/d"
+    printf 'fn ast_reset():\n    good_pool = []\nfn f():\n    local_tmp = []\n' > "$_tmp/d/pools.spl"
+    printf 'good_pool = flat_pool_dec_i64(r)\nout = flat_pool_enc_i64(good_pool)\n' > "$_tmp/d/codec.spl"
+    run_scan "$_tmp/d/pools.spl" "$_tmp/d/codec.spl"
+    if [ "$SCAN_CHECKED" -ne 1 ]; then
+        echo "selftest: assignment in a non-reset function must not count (checked=$SCAN_CHECKED)"
+        _fail=1
+    fi
+
+    # Fixture E: no pools at all -> must yield 0, forcing the caller to ERROR.
+    mkdir -p "$_tmp/e"
+    printf '# no reset functions here\n' > "$_tmp/e/pools.spl"
+    printf '# nothing\n' > "$_tmp/e/codec.spl"
+    run_scan "$_tmp/e/pools.spl" "$_tmp/e/codec.spl"
+    if [ "$SCAN_CHECKED" -ne 0 ]; then
+        echo "selftest: empty tree must check 0 pools (checked=$SCAN_CHECKED)"
+        _fail=1
+    fi
+
+    # Fixture F: a pool the reset clears in place but the restore REPLACES ->
+    # must FAIL as owner-replaced; the `_into` form of the same pool is clean.
+    mkdir -p "$_tmp/f"
+    printf 'fn ast_reset():\n    live_pool.clear()\n    live_pool = live_pool\n' > "$_tmp/f/pools.spl"
+    printf 'fn flat_f_pools_restore(r):\n    live_pool = flat_pool_dec_i64(r)\nfn flat_f_pools_dump():\n    out = flat_pool_enc_i64(live_pool)\n' > "$_tmp/f/codec.spl"
+    run_scan "$_tmp/f/pools.spl" "$_tmp/f/codec.spl" "live_pool"
+    case "$SCAN_MISSING" in
+        *live_pool*owner-replaced*) : ;;
+        *) echo "selftest: in-place pool restored by replacement must FAIL (missing=$SCAN_MISSING)"; _fail=1 ;;
+    esac
+    # The dump replacing the owner is the same defect (the cold-cache crash).
+    printf 'fn flat_f_pools_restore(r):\n    live_pool = flat_pool_dec_i64_into(live_pool, r)\nfn flat_f_pools_dump():\n    live_pool = rebuilt\n    out = flat_pool_enc_i64(live_pool)\n' > "$_tmp/f/codec.spl"
+    run_scan "$_tmp/f/pools.spl" "$_tmp/f/codec.spl" "live_pool"
+    case "$SCAN_MISSING" in
+        *live_pool*owner-replaced*) : ;;
+        *) echo "selftest: in-place pool replaced by the dump must FAIL (missing=$SCAN_MISSING)"; _fail=1 ;;
+    esac
+    printf 'fn flat_f_pools_restore(r):\n    live_pool = flat_pool_dec_i64_into(live_pool, r)\nfn flat_f_pools_dump():\n    out = flat_pool_enc_i64(live_pool)\n' > "$_tmp/f/codec.spl"
+    run_scan "$_tmp/f/pools.spl" "$_tmp/f/codec.spl" "live_pool"
+    if [ "$SCAN_CHECKED" -ne 1 ] || [ -n "$SCAN_MISSING" ]; then
+        echo "selftest: in-place pool restored with _into should pass (checked=$SCAN_CHECKED missing=$SCAN_MISSING)"
+        _fail=1
+    fi
+
+    # Fixture G: a local reconstruction really carries the mirror payload.
+    # Arbitrary pool/temporary names prevent a hardcoded exemption from passing.
+    mkdir -p "$_tmp/g"
+    printf 'fn ast_reset():\n    payload = []\n    payload_flat = []\n' > "$_tmp/g/pools.spl"
+    cat > "$_tmp/g/codec.spl" <<'ALIAS_FIXTURE'
+fn flat_g_pools_dump():
+    var local_copy: [[i64]] = []
+    for entry in payload_flat:
+        local_copy.push(ast_i64_list_split(entry))
+    parts = parts.push(flat_pool_enc_i64_list(local_copy))
+    parts = parts.push(flat_pool_enc_text(payload_flat))
+fn flat_g_pools_restore(r):
+    payload = flat_pool_dec_i64_list(r)
+    payload_flat = flat_pool_dec_text(r)
+ALIAS_FIXTURE
+    run_scan "$_tmp/g/pools.spl" "$_tmp/g/codec.spl"
+    if [ "$SCAN_CHECKED" -ne 2 ] || [ -n "$SCAN_MISSING" ]; then
+        echo "selftest: reconstructed local payload should pass (checked=$SCAN_CHECKED missing=$SCAN_MISSING)"
+        _fail=1
+    fi
+    # Removing the actual copy, encoding a different local, or splitting the
+    # wrong item must not make an empty/wrong payload look complete.
+    for mutation in missing_copy wrong_local wrong_item; do
+        case "$mutation" in
+            missing_copy) sed '/local_copy.push/d' "$_tmp/g/codec.spl" > "$_tmp/g/bad.spl" ;;
+            wrong_local) sed 's/flat_pool_enc_i64_list(local_copy)/flat_pool_enc_i64_list(other)/' "$_tmp/g/codec.spl" > "$_tmp/g/bad.spl" ;;
+            wrong_item) sed 's/ast_i64_list_split(entry)/ast_i64_list_split(other)/' "$_tmp/g/codec.spl" > "$_tmp/g/bad.spl" ;;
+        esac
+        run_scan "$_tmp/g/pools.spl" "$_tmp/g/bad.spl"
+        case "$SCAN_MISSING" in
+            *payload\(not-encoded\)*) : ;;
+            *) echo "selftest: $mutation must fail payload encoding (missing=$SCAN_MISSING)"; _fail=1 ;;
+        esac
+    done
+    # No association may cross a function boundary with a reused local name.
+    awk 'index($0, "parts = parts.push(flat_pool_enc_i64_list(local_copy))") { print "fn flat_other_pools_dump():" } { print }' "$_tmp/g/codec.spl" > "$_tmp/g/bad.spl"
+    run_scan "$_tmp/g/pools.spl" "$_tmp/g/bad.spl"
+    case "$SCAN_MISSING" in
+        *payload\(not-encoded\)*) : ;;
+        *) echo "selftest: cross-function local must fail payload encoding (missing=$SCAN_MISSING)"; _fail=1 ;;
+    esac
+
+    # Fixture H: batching files must not carry function/alias state across EOF.
+    mkdir -p "$_tmp/h"
+    printf 'fn ast_reset():\n    good_pool = []\n    held = []\n    held.clear()\n' > "$_tmp/h/pools_a.spl"
+    printf '    ghost = []\n    phantom.clear()\n' > "$_tmp/h/pools_b.spl"
+    printf 'fn flat_test_dump():\n    held = flat_pool_dec_i64_into(held, r)\n    var rebuilt: [[i64]] = []\n    for entry in good_pool_flat:\n' > "$_tmp/h/codec_a.spl"
+    printf '        rebuilt.push(ast_i64_list_split(entry))\n    parts = parts.push(flat_pool_enc_i64_list(rebuilt))\n    held = replacement\n' > "$_tmp/h/codec_b.spl"
+    printf 'good_pool = flat_pool_dec_i64(r)\nheld = flat_pool_dec_i64_into(held, r)\nout = flat_pool_enc_i64(held)\n' > "$_tmp/h/codec_c.spl"
+    run_scan "$_tmp/h/pools_a.spl $_tmp/h/pools_b.spl" "$_tmp/h/codec_a.spl $_tmp/h/codec_b.spl $_tmp/h/codec_c.spl"
+    if [ "$SCAN_CHECKED" -ne 2 ] || [ "$SCAN_MISSING" != " good_pool(not-encoded)" ]; then
+        echo "selftest: file boundaries must reset extraction state (checked=$SCAN_CHECKED missing=$SCAN_MISSING)"
+        _fail=1
+    fi
+
+    # Fixture I: ParserState fields remain real pools after owner migration.
+    # The lexical stack is still live and intentionally classified parse-only.
+    mkdir -p "$_tmp/i"
+    printf 'fn parser_init_with_path():\n    par_state.par_lexical_bindings = fresh()\n    par_state.qualified_pool = []\nfn parser_diagnostic_source_set_v1():\n    par_state.source_map = []\n' > "$_tmp/i/pools.spl"
+    printf 'fn flat_parser_state_dump():\n    out = flat_pool_enc_parser_diagnostics_v1(par_state.qualified_pool)\n    out = flat_pool_enc_i64(par_state.source_map)\nfn flat_parser_state_restore():\n    par_state.qualified_pool = flat_pool_dec_parser_diagnostics_v1(r)\n    par_state.source_map = flat_pool_dec_i64(r)\n' > "$_tmp/i/codec.spl"
+    run_scan "$_tmp/i/pools.spl" "$_tmp/i/codec.spl"
+    if [ "$SCAN_CHECKED" -ne 2 ] || [ -n "$SCAN_MISSING" ]; then
+        echo "selftest: qualified ParserState owners must be checked (checked=$SCAN_CHECKED missing=$SCAN_MISSING)"
+        _fail=1
+    fi
+    sed '/out = flat_pool_enc_parser_diagnostics_v1/d' "$_tmp/i/codec.spl" > "$_tmp/i/no_encode.spl"
+    run_scan "$_tmp/i/pools.spl" "$_tmp/i/no_encode.spl"
+    if [ "$SCAN_MISSING" != " qualified_pool(not-encoded)" ]; then
+        echo "selftest: qualified owner missing encoder must fail (missing=$SCAN_MISSING)"
+        _fail=1
+    fi
+    sed '/par_state.qualified_pool = flat_pool_dec_parser_diagnostics_v1/d' "$_tmp/i/codec.spl" > "$_tmp/i/no_decode.spl"
+    run_scan "$_tmp/i/pools.spl" "$_tmp/i/no_decode.spl"
+    if [ "$SCAN_MISSING" != " qualified_pool(not-decoded)" ]; then
+        echo "selftest: qualified owner missing decoder must fail (missing=$SCAN_MISSING)"
+        _fail=1
+    fi
+    sed 's/par_state\./other_state./g' "$_tmp/i/codec.spl" > "$_tmp/i/other_owner.spl"
+    run_scan "$_tmp/i/pools.spl" "$_tmp/i/other_owner.spl"
+    if [ "$SCAN_MISSING" != " qualified_pool(not-encoded,not-decoded) source_map(not-encoded,not-decoded)" ]; then
+        echo "selftest: another owner must not satisfy ParserState codec coverage (missing=$SCAN_MISSING)"
+        _fail=1
+    fi
+
+    # Fixture J: delegated declaration lifecycle owners remain part of the
+    # source-derived oracle after ast_reset moves its concrete pool operations.
+    mkdir -p "$_tmp/j"
+    printf 'fn decl_pools_ensure_v1():\n    role_pool = []\nfn decl_pools_clear_v1():\n    role_pool.clear()\n' > "$_tmp/j/pools.spl"
+    printf 'fn flat_decl_pools_dump():\n    out = flat_pool_enc_text(role_pool)\nfn flat_decl_pools_restore():\n    role_pool = flat_pool_dec_text_into(role_pool, r)\n' > "$_tmp/j/codec.spl"
+    run_scan "$_tmp/j/pools.spl" "$_tmp/j/codec.spl"
+    if [ "$SCAN_CHECKED" -ne 1 ] || [ -n "$SCAN_MISSING" ]; then
+        echo "selftest: delegated declaration owners must be checked (checked=$SCAN_CHECKED missing=$SCAN_MISSING)"
+        _fail=1
+    fi
+    sed 's/flat_pool_dec_text_into(role_pool, r)/flat_pool_dec_text(r)/' "$_tmp/j/codec.spl" > "$_tmp/j/replaced.spl"
+    run_scan "$_tmp/j/pools.spl" "$_tmp/j/replaced.spl"
+    if [ "$SCAN_MISSING" != " role_pool(owner-replaced)" ]; then
+        echo "selftest: replacing delegated role owner must fail (missing=$SCAN_MISSING)"
+        _fail=1
+    fi
+
+    rm -rf "$_tmp"
+    if [ "$_fail" -ne 0 ]; then
+        echo "ERROR — nothing was checked (selftest failed)"
+        exit 2
+    fi
+}
+
+case "${1:-}" in
+    --selftest)
+        selftest
+        echo "PASS — 9 selftest fixture(s) checked, all behaved as specified"
+        exit 0
+        ;;
+esac
+
+selftest
+run_scan "$POOL_FILES_DEFAULT" "$CODEC_GLOB_DEFAULT" "$INLINE_RESET_NAMES"
+
+if [ "$SCAN_CHECKED" -eq 0 ]; then
+    echo "ERROR — nothing was checked (no flat-AST pools found; extraction is broken or the files moved)"
+    exit 2
+fi
+
+if [ -n "$SCAN_STALE" ]; then
+    echo "FAIL — $SCAN_CHECKED pool(s) checked, stale exclusion(s) naming pools that no longer exist:$SCAN_STALE"
+    exit 1
+fi
+
+if [ -n "$SCAN_MISSING" ]; then
+    _n=$(printf '%s\n' "$SCAN_MISSING" | tr ' ' '\n' | grep -c '(')
+    echo "FAIL — $SCAN_CHECKED pool(s) checked, $_n not round-tripped by the codec:$SCAN_MISSING"
+    exit 1
+fi
+
+echo "PASS — $SCAN_CHECKED pool(s) checked, all encoded and decoded"
+exit 0

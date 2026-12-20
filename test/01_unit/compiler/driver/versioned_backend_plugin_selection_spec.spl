@@ -1,0 +1,216 @@
+# Focused REQ-003/REQ-004/REQ-005/REQ-007 evidence for driver-owned backend
+# request projection. The existing compiler/JIT implementations do not yet
+# consume BackendSession operations, so this milestone does not open and then
+# discard a session on their startup paths.
+
+use std.spec
+use std.spec.step
+use compiler.common.backend_plugin.model.*
+use compiler.common.backend_plugin.receipt.{BackendPluginError}
+use compiler.backend.backend_plugin.registry.{BUILTIN_MIR_ABI_DIGEST_V1}
+use compiler.backend.backend_plugin.loader.{load_backend}
+use compiler.backend.backend_plugin.session.{BackendSession}
+use compiler.backend.cuda_backend_policy.{install_cuda_backend_mode_v1}
+use compiler.backend.backend.backend_types.{BackendKind}
+use compiler.backend.codegen_types.{CodegenOutputKind}
+use compiler.backend.static_backend_registry.{
+    BackendLinkClass, install_k1_static_backend_table_v1, static_backend_entry_v1
+}
+use compiler.backend.static_backend_cranelift_port.{cranelift_backend_port_v1}
+use compiler.backend.static_backend_interpreter_port.{interpreter_backend_port_v1}
+use compiler.backend.static_backend_llvm_port.{llvm_backend_port_v1}
+use compiler.driver.driver_backend_plugin_selection.{
+    driver_backend_plugin_request_v1, driver_aot_uses_versioned_backend,
+    driver_aot_backend_plugin_request_v1, driver_backend_plugin_error_text,
+    driver_backend_plugin_target, driver_cuda_plugin_request_error_v1
+}
+
+fn projected_request(
+    role: BackendRole,
+    configured_backend: text = "auto",
+    plugin_path: text = ""
+) -> BackendPluginRequestV1:
+    driver_backend_plugin_request_v1(
+        role,
+        configured_backend,
+        "host",
+        "generic",
+        [],
+        "debug",
+        BUILTIN_MIR_ABI_DIGEST_V1,
+        [],
+        plugin_path
+    )
+
+fn selection_error_code(
+    result: Result<BackendSession, BackendPluginError>
+) -> text:
+    match result:
+        case Err(error): error.code()
+        case Ok(_): "ok"
+
+fn selection_error_text(
+    result: Result<BackendSession, BackendPluginError>
+) -> text:
+    match result:
+        case Err(error): driver_backend_plugin_error_text(error)
+        case Ok(_): "ok"
+
+fn install_plugin_selection_k1_table() -> bool:
+    install_k1_static_backend_table_v1("llvm-cranelift", [
+        static_backend_entry_v1(BackendKind.Cranelift,
+            BackendLinkClass.KernelLinked, cranelift_backend_port_v1(),
+            CodegenOutputKind.ObjectCode),
+        static_backend_entry_v1(BackendKind.Interpreter,
+            BackendLinkClass.KernelLinked, interpreter_backend_port_v1(),
+            CodegenOutputKind.InterpretedResult),
+        static_backend_entry_v1(BackendKind.Llvm,
+            BackendLinkClass.KernelLinked, llvm_backend_port_v1(),
+            CodegenOutputKind.ObjectCode)
+    ])
+
+describe "versioned backend plugin driver selection":
+    it "refuses explicit CUDA dynamic placement without silently using static PTX":
+        step("reject GPU output through the object-only plugin ABI")
+        expect(driver_cuda_plugin_request_error_v1("cuda", "/missing/cuda.so")).to_start_with(
+            "BACKEND_PLUGIN_GPU_ARTIFACT_UNSUPPORTED:")
+        expect(driver_cuda_plugin_request_error_v1("ptx", "/missing/cuda.so")).to_start_with(
+            "BACKEND_PLUGIN_GPU_ARTIFACT_UNSUPPORTED:")
+        expect(driver_aot_uses_versioned_backend("cuda")).to_equal(false)
+
+    it "keeps static CUDA and unrelated admitted providers available":
+        step("preserve static emission and existing object provider admission")
+        expect(install_cuda_backend_mode_v1("static")).to_equal(true)
+        expect(driver_cuda_plugin_request_error_v1("cuda", "")).to_equal("")
+        expect(driver_cuda_plugin_request_error_v1("llvm", "/provider.so")).to_equal("")
+        expect(driver_cuda_plugin_request_error_v1("native", "/provider.so")).to_equal("")
+
+    it "REQ-003 projects the interpreter JIT default to Cranelift":
+        step("project the default driver backend for the interpreter JIT role")
+        val request = projected_request(BackendRole.InterpreterJit)
+        expect(request.backend_name).to_equal("cranelift")
+        expect(request.role).to_equal(BackendRole.InterpreterJit)
+
+    it "REQ-004 projects the compiler AOT default to LLVM":
+        step("project the default driver backend for the compiler AOT role")
+        val request = projected_request(BackendRole.CompilerAot)
+        expect(request.backend_name).to_equal("llvm")
+        expect(request.role).to_equal(BackendRole.CompilerAot)
+
+    it "REQ-005 preserves explicit backend and plugin parameters":
+        step("copy explicit selection into one immutable startup request")
+        val request = projected_request(
+            BackendRole.CompilerAot,
+            "cranelift",
+            "/opt/simple/backend.so"
+        )
+        expect(request.backend_name).to_equal("cranelift")
+        expect(request.plugin_path).to_equal("/opt/simple/backend.so")
+        expect(request.has_plugin_path).to_equal(true)
+        expect(request.target).to_equal("host")
+        expect(request.cpu).to_equal("generic")
+        expect(request.optimization).to_equal("debug")
+
+    it "REQ-007 retains an unknown explicit backend and fails without substitution":
+        step("send the exact explicit provider name to the centralized loader")
+        val request = projected_request(BackendRole.CompilerAot, "missing")
+        expect(request.backend_name).to_equal("missing")
+        expect(selection_error_code(load_backend(request))).to_equal(
+            "BACKEND_PLUGIN_NOT_FOUND"
+        )
+
+    it "projects production AOT target CPU optimization and capability inputs":
+        step("project resolved driver inputs into the immutable AOT request")
+        val request = driver_aot_backend_plugin_request_v1(
+            "auto", "x86_64-unknown-linux-gnu", "znver4", 3)
+        expect(request.backend_name).to_equal("llvm")
+        expect(request.target).to_equal("x86_64")
+        expect(request.cpu).to_equal("znver4")
+        expect(request.optimization).to_equal("o3")
+        expect(request.required_capabilities.len()).to_equal(1)
+        expect(request.required_capabilities[0]).to_equal(
+            BackendCapability.ObjectEmit)
+
+    it "projects RISC-V ISA-suffixed triples to the admitted arch selector":
+        step("riscv64gc/riscv32imac triples must not reach admission verbatim")
+        expect(driver_backend_plugin_target("riscv64gc-unknown-none-elf")).to_equal("riscv64")
+        expect(driver_backend_plugin_target("riscv64gc-unknown-linux-gnu")).to_equal("riscv64")
+        expect(driver_backend_plugin_target("riscv32imac-unknown-none-elf")).to_equal("riscv32")
+        expect(driver_backend_plugin_target("riscv64-unknown-simpleos")).to_equal("riscv64")
+
+    it "preserves non LLVM and Cranelift AOT lanes outside plugin routing":
+        step("classify only the two admitted production providers")
+        expect(driver_aot_uses_versioned_backend("auto")).to_equal(true)
+        expect(driver_aot_uses_versioned_backend("llvm")).to_equal(true)
+        expect(driver_aot_uses_versioned_backend("cranelift")).to_equal(true)
+        expect(driver_aot_uses_versioned_backend("native")).to_equal(false)
+        expect(driver_aot_uses_versioned_backend("wasm")).to_equal(false)
+        expect(driver_aot_uses_versioned_backend("missing")).to_equal(true)
+
+    it "opens the projected AOT provider fail closed and closes exactly once":
+        step("load one retained production session from the projected request")
+        expect(install_plugin_selection_k1_table()).to_equal(true)
+        var session = load_backend(driver_aot_backend_plugin_request_v1(
+            "auto", "", "", 0)).ok().unwrap()
+        expect(session.provider_name()).to_equal("llvm")
+        expect(session.is_open()).to_equal(true)
+        step("close the retained session through its idempotent owner boundary")
+        expect(session.close()).to_equal(true)
+        expect(session.close()).to_equal(true)
+        expect(session.close_count).to_equal(1)
+
+    it "formats explicit provider admission errors without substituting a backend":
+        step("retain the typed loader error in a stable driver diagnostic")
+        expect(selection_error_text(load_backend(
+            driver_aot_backend_plugin_request_v1(
+                "missing", "", "", 0)
+        ))).to_start_with("BACKEND_PLUGIN_NOT_FOUND:")
+
+describe "p2_p3_bug_reproduction":
+    it "admits the exact armv7 Windows AOT request as the existing LLVM ARM target":
+        step("Reproduce the exact failure")
+        val request = driver_aot_backend_plugin_request_v1(
+            "llvm", "armv7-w64-mingw32", "generic", 0)
+        expect(request.target).to_equal("arm")
+        expect(request.backend_name).to_equal("llvm")
+        expect(request.cpu).to_equal("generic")
+        expect(request.optimization).to_equal("o0")
+        step("Exercise the repaired owner")
+        expect(install_plugin_selection_k1_table()).to_equal(true)
+        match load_backend(request):
+            case Ok(session):
+                var admitted = session
+                expect(admitted.request.target).to_equal("arm")
+                expect(admitted.receipt.target).to_equal("arm")
+                expect(admitted.provider_name()).to_equal("llvm")
+                expect(admitted.is_open()).to_equal(true)
+                expect(admitted.close()).to_equal(true)
+            case Err(error):
+                fail("armv7 Windows admission failed: " + error.code() + ": " + error.diagnostic())
+
+describe "p2_p3_adjacent_regression":
+    it "normalizes the armv7 architecture across existing target environments":
+        step("Exercise the repaired owner")
+        expect(driver_backend_plugin_target("armv7")).to_equal("arm")
+        expect(driver_backend_plugin_target("armv7-unknown-linux-gnueabihf")).to_equal("arm")
+        expect(driver_backend_plugin_target("armv7-unknown-none-eabi")).to_equal("arm")
+        expect(driver_backend_plugin_target("armv7-pc-windows-msvc")).to_equal("arm")
+        expect(driver_backend_plugin_target("thumbv7em-none-eabihf")).to_equal("arm")
+        expect(driver_backend_plugin_target("arm")).to_equal("arm")
+        expect(driver_backend_plugin_target("i686-w64-mingw32")).to_equal("x86")
+        expect(driver_backend_plugin_target("aarch64-w64-mingw32")).to_equal("aarch64")
+
+    it "keeps unknown architectures unsupported instead of substituting ARM":
+        step("Reject the adjacent regression")
+        val target = "armv9-w64-mingw32"
+        expect(driver_backend_plugin_target(target)).to_equal(target)
+        val request = driver_aot_backend_plugin_request_v1("llvm", target, "generic", 0)
+        expect(selection_error_code(load_backend(request))).to_equal("BACKEND_PLUGIN_TARGET")
+
+    it "does not give the Cranelift provider unsupported ARM capability":
+        step("Reject the adjacent regression")
+        val request = driver_aot_backend_plugin_request_v1(
+            "cranelift", "armv7-w64-mingw32", "generic", 0)
+        expect(request.target).to_equal("arm")
+        expect(request.backend_name).to_equal("cranelift")
+        expect(selection_error_code(load_backend(request))).to_equal("BACKEND_PLUGIN_TARGET")

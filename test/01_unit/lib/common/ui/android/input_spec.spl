@@ -1,0 +1,174 @@
+# @cover src/lib/common/ui/android/input.spl 90%
+# @tag: unit, ui, android, input, touch, ime
+
+use std.spec.{describe, it, expect, step}
+use common.ui.android.types.{
+    AndroidImeEvent,
+    AndroidMotionAction,
+    android_touch_point_new
+}
+use common.ui.android.input.{
+    AndroidGestureKind,
+    AndroidTouchRecognizer,
+    android_keycode_to_canon,
+    android_touch_recognizer_new,
+    android_ime_to_ui_events,
+    compute_pinch_ratio_permille,
+    touch_distance_px
+}
+use common.ui.key_code.{
+    CANON_UNKNOWN,
+    CANON_BACKSPACE, CANON_TAB, CANON_ENTER, CANON_ESCAPE, CANON_SPACE,
+    CANON_PAGEUP, CANON_PAGEDOWN, CANON_END, CANON_HOME,
+    CANON_LEFT, CANON_UP, CANON_RIGHT, CANON_DOWN,
+    CANON_DELETE, CANON_META,
+    CANON_0, CANON_9, CANON_A, CANON_Z, CANON_F1, CANON_F12
+}
+use common.ui.widget.{UIEvent}
+
+describe "android_keycode_to_canon":
+    it "maps Android navigation, editing, and system AKEYCODE values to CANON_*":
+        step("Verify Back, Dpad, Center, Enter, Del, Escape, Tab, Space, Home/End, PageUp/Down, Menu/Volume")
+        expect(android_keycode_to_canon(4)).to_equal(CANON_ESCAPE)
+        expect(android_keycode_to_canon(19)).to_equal(CANON_UP)
+        expect(android_keycode_to_canon(20)).to_equal(CANON_DOWN)
+        expect(android_keycode_to_canon(21)).to_equal(CANON_LEFT)
+        expect(android_keycode_to_canon(22)).to_equal(CANON_RIGHT)
+        expect(android_keycode_to_canon(23)).to_equal(CANON_ENTER)
+        expect(android_keycode_to_canon(66)).to_equal(CANON_ENTER)
+        expect(android_keycode_to_canon(67)).to_equal(CANON_BACKSPACE)
+        expect(android_keycode_to_canon(111)).to_equal(CANON_ESCAPE)
+        expect(android_keycode_to_canon(61)).to_equal(CANON_TAB)
+        expect(android_keycode_to_canon(62)).to_equal(CANON_SPACE)
+        expect(android_keycode_to_canon(122)).to_equal(CANON_HOME)
+        expect(android_keycode_to_canon(123)).to_equal(CANON_END)
+        expect(android_keycode_to_canon(92)).to_equal(CANON_PAGEUP)
+        expect(android_keycode_to_canon(93)).to_equal(CANON_PAGEDOWN)
+        expect(android_keycode_to_canon(82)).to_equal(CANON_META)
+        expect(android_keycode_to_canon(24)).to_equal(CANON_UNKNOWN)
+        expect(android_keycode_to_canon(25)).to_equal(CANON_UNKNOWN)
+        expect(android_keycode_to_canon(112)).to_equal(CANON_DELETE)
+
+    it "maps Android digits, letters, function keys, and unknown codes":
+        step("Verify alphanumeric and F-key ranges")
+        expect(android_keycode_to_canon(7)).to_equal(CANON_0)
+        expect(android_keycode_to_canon(16)).to_equal(CANON_9)
+        expect(android_keycode_to_canon(29)).to_equal(CANON_A)
+        expect(android_keycode_to_canon(54)).to_equal(CANON_Z)
+        expect(android_keycode_to_canon(131)).to_equal(CANON_F1)
+        expect(android_keycode_to_canon(142)).to_equal(CANON_F12)
+        expect(android_keycode_to_canon(99999)).to_equal(CANON_UNKNOWN)
+
+describe "AndroidTouchRecognizer single and multi-touch gestures":
+    it "recognizes Tap when movement stays under 10px and duration < 500ms":
+        step("Simulate Down -> slight Move -> Up")
+        var rec = android_touch_recognizer_new()
+        val r1 = rec.handle_motion(AndroidMotionAction.Down, [android_touch_point_new(0, 200, 300, 500)], 100)
+        expect(rec.active_pointer_count()).to_equal(1)
+        expect(r1.events.len()).to_equal(1)
+        expect(r1.events[0]).to_equal(UIEvent.TouchPress(x: 200, y: 300))
+
+        val r2 = rec.handle_motion(AndroidMotionAction.Move, [android_touch_point_new(0, 203, 304, 500)], 150)
+        expect(r2.events.len()).to_equal(1)
+        expect(r2.events[0]).to_equal(UIEvent.TouchMove(x: 203, y: 304))
+        expect(r2.gestures.len()).to_equal(0)
+
+        val r3 = rec.handle_motion(AndroidMotionAction.Up, [android_touch_point_new(0, 203, 304, 0)], 220)
+        expect(rec.active_pointer_count()).to_equal(0)
+        expect(r3.events[0]).to_equal(UIEvent.TouchRelease(x: 203, y: 304))
+        expect(r3.gestures.len()).to_equal(1)
+        expect(r3.gestures[0]).to_equal(AndroidGestureKind.Tap)
+
+    it "recognizes LongPress when held >= 500ms within slop":
+        step("Simulate Down -> Move within slop after 550ms")
+        var rec = android_touch_recognizer_new()
+        rec.handle_motion(AndroidMotionAction.Down, [android_touch_point_new(0, 400, 500, 600)], 1000)
+        val r_hold = rec.handle_motion(AndroidMotionAction.Move, [android_touch_point_new(0, 402, 502, 600)], 1550)
+        expect(r_hold.gestures.len()).to_equal(1)
+        expect(r_hold.gestures[0]).to_equal(AndroidGestureKind.LongPress)
+
+        val r_up = rec.handle_motion(AndroidMotionAction.Up, [android_touch_point_new(0, 402, 502, 0)], 1600)
+        expect(r_up.gestures.len()).to_equal(0)
+        expect(rec.active_pointer_count()).to_equal(0)
+
+    it "recognizes Scroll and emits ScrollEvent with dx/dy deltas":
+        step("Simulate Down -> Move >= 10px -> slow Up")
+        var rec = android_touch_recognizer_new()
+        rec.handle_motion(AndroidMotionAction.Down, [android_touch_point_new(0, 100, 200, 500)], 100)
+        val r_move = rec.handle_motion(AndroidMotionAction.Move, [android_touch_point_new(0, 115, 240, 500)], 300)
+        expect(r_move.gestures.len()).to_equal(1)
+        expect(r_move.gestures[0]).to_equal(AndroidGestureKind.Scroll)
+        expect(r_move.events.len()).to_equal(2)
+        expect(r_move.events[0]).to_equal(UIEvent.TouchMove(x: 115, y: 240))
+        expect(r_move.events[1]).to_equal(UIEvent.ScrollEvent(x: 115.0, y: 240.0, dx: 15.0, dy: 40.0))
+
+        val r_up = rec.handle_motion(AndroidMotionAction.Up, [android_touch_point_new(0, 115, 240, 0)], 700)
+        expect(rec.active_pointer_count()).to_equal(0)
+        expect(r_up.events[0]).to_equal(UIEvent.TouchRelease(x: 115, y: 240))
+
+    it "recognizes Fling and BackGesture":
+        step("Verify Fling on rapid swipe and BackGesture on left-edge inward swipe")
+        var rec = android_touch_recognizer_new()
+        rec.handle_motion(AndroidMotionAction.Down, [android_touch_point_new(0, 500, 800, 500)], 100)
+        rec.handle_motion(AndroidMotionAction.Move, [android_touch_point_new(0, 500, 700, 500)], 130)
+        val r_fling = rec.handle_motion(AndroidMotionAction.Up, [android_touch_point_new(0, 500, 620, 0)], 150)
+        expect(r_fling.gestures.len()).to_equal(1)
+        expect(r_fling.gestures[0]).to_equal(AndroidGestureKind.Fling)
+
+        rec.reset()
+        rec.handle_motion(AndroidMotionAction.Down, [android_touch_point_new(0, 10, 600, 500)], 200)
+        val r_back = rec.handle_motion(AndroidMotionAction.Up, [android_touch_point_new(0, 140, 605, 0)], 320)
+        expect(r_back.gestures.len()).to_equal(1)
+        expect(r_back.gestures[0]).to_equal(AndroidGestureKind.BackGesture)
+
+    it "recognizes multi-touch PinchZoom with distance and ratio tracking and handles Cancel":
+        step("Simulate Down -> PointerDown -> Move apart -> PointerUp -> Cancel")
+        val p0_a = android_touch_point_new(0, 100, 100, 500)
+        val p1_a = android_touch_point_new(1, 200, 100, 500)
+        expect(touch_distance_px(p0_a, p1_a)).to_equal(100)
+        expect(compute_pinch_ratio_permille(100, 200)).to_equal(2000)
+
+        var rec = android_touch_recognizer_new()
+        rec.handle_motion(AndroidMotionAction.Down, [p0_a], 100)
+        expect(rec.active_pointer_count()).to_equal(1)
+
+        rec.handle_motion(AndroidMotionAction.PointerDown, [p0_a, p1_a], 120)
+        expect(rec.active_pointer_count()).to_equal(2)
+
+        val p0_b = android_touch_point_new(0, 50, 100, 500)
+        val p1_b = android_touch_point_new(1, 250, 100, 500)
+        val r_pinch = rec.handle_motion(AndroidMotionAction.Move, [p0_b, p1_b], 150)
+        expect(r_pinch.gestures.len()).to_equal(1)
+        expect(r_pinch.gestures[0]).to_equal(AndroidGestureKind.PinchZoom)
+        expect(rec.pinch_ratio_permille).to_equal(2000)
+
+        rec.handle_motion(AndroidMotionAction.PointerUp, [p1_b], 180)
+        expect(rec.active_pointer_count()).to_equal(1)
+
+        val r_cancel = rec.handle_motion(AndroidMotionAction.Cancel, [], 200)
+        expect(rec.active_pointer_count()).to_equal(0)
+        expect(r_cancel.events.len()).to_equal(1)
+        expect(rec.last_gesture).to_equal(AndroidGestureKind.None)
+
+describe "android_ime_to_ui_events":
+    it "translates Preedit, Commit, EditorAction, DeleteSurrounding, and Show/Hide":
+        step("Verify IME event mapping to semantic UIEvents")
+        expect(android_ime_to_ui_events(AndroidImeEvent.Show).len()).to_equal(0)
+        expect(android_ime_to_ui_events(AndroidImeEvent.Hide).len()).to_equal(0)
+
+        val ev_pre = android_ime_to_ui_events(AndroidImeEvent.Preedit(text_val: "han"))
+        expect(ev_pre.len()).to_equal(1)
+        expect(ev_pre[0]).to_equal(UIEvent.CompositionUpdate(text: "han"))
+
+        val ev_com = android_ime_to_ui_events(AndroidImeEvent.Commit(text_val: "한글"))
+        expect(ev_com.len()).to_equal(1)
+        expect(ev_com[0]).to_equal(UIEvent.CompositionCommit(text: "한글"))
+
+        val ev_act = android_ime_to_ui_events(AndroidImeEvent.EditorAction(action_code: 6))
+        expect(ev_act.len()).to_equal(1)
+        expect(ev_act[0]).to_equal(UIEvent.KeyPress(key: "enter"))
+
+        val ev_del = android_ime_to_ui_events(AndroidImeEvent.DeleteSurrounding(before: 2, after: 0))
+        expect(ev_del.len()).to_equal(2)
+        expect(ev_del[0]).to_equal(UIEvent.KeyPress(key: "backspace"))
+        expect(ev_del[1]).to_equal(UIEvent.KeyPress(key: "backspace"))

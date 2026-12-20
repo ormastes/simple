@@ -1,0 +1,61 @@
+# Purpose and audience: MIR lowering companion spec for named enum payload owners and DimExpr.named_range.
+# @req REQ-SSPEC-COMPILER
+# Tracks: doc/08_tracking/bug/a174_named_enum_payload_owner_2026_10_16.md
+"""
+# Named enum payload constructors retain declared owner types through MIR
+
+Companion to `hir_type_named_primitive_payload_spec.spl`. Pins both:
+1. `DimExpr.named_range` / `HirType.named` in `hir_types.spl` preserve their
+   declared `DimExprKind.Named` and `HirTypeKind` payloads.
+2. Declaration-ordered named enum payload construction (`K.Int(bits: 64,
+   signed: true)` and `DimK.Named(name: "batch", lo: Some(1), hi: Some(128))`)
+   lowers through HIR and MIR without fatal errors.
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use compiler.common.config.{Logger}
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.{DimExpr, DimExprKind, HirType, HirTypeKind}
+use compiler.mir.mir.*
+
+fn named_enum_mir_errors(src: text) -> [text]:
+    val parsed = parse_full_frontend(src, "testdata/a174_named_enum.spl", "a174_named_enum", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("testdata/a174_named_enum.spl")
+    val hir = hir_lowering.lower_module(parsed)
+    val target_context = driver_mir_target_context(driver_core_compile_options_default())
+    var lowering = MirLowering.new_for_target(hir.symbols, target_context)
+    val _mir = lowering.lower_module(hir)
+    var out: [text] = []
+    for err in lowering.errors:
+        if err.fatal:
+            out = out.push(err.message)
+    out
+
+describe "named enum payload owners through HIR and MIR":
+    it "preserves DimExpr.named_range option bounds and HirType.named owners":
+        val dim = DimExpr.named_range("batch", 1, 128, Span.empty())
+        match dim.kind:
+            case DimExprKind.Named(name, lo, hi):
+                expect(name).to_equal("batch")
+                expect(lo).to_equal(Some(1))
+                expect(hi).to_equal(Some(128))
+            case _:
+                expect("unexpected DimExprKind").to_equal("Named")
+        val ty = HirType.named("u32")
+        match ty.kind:
+            case HirTypeKind.Int(bits, signed):
+                expect(bits).to_equal(32)
+                expect(signed).to_equal(false)
+            case _:
+                expect("unexpected HirTypeKind").to_equal("Int")
+
+    it "lowers declaration-ordered named enum payload constructors and optional bounds through MIR":
+        step("Lower primitive and optional-payload named enum constructors")
+        val src = "enum K:\n    Int(bits: i64, signed: bool)\n    Unit\n\nenum DimK:\n    Named(name: text, lo: i64?, hi: i64?)\n    Dyn\n\nfn mk_k(is_i64: bool) -> i64:\n    val k = if is_i64: K.Int(bits: 64, signed: true) else: K.Int(bits: 8, signed: false)\n    match k:\n        case K.Int(bits, signed): if signed: bits else: -bits\n        case K.Unit: 0\n\nfn mk_dim() -> i64:\n    val d = DimK.Named(name: \"batch\", lo: Some(1), hi: Some(128))\n    match d:\n        case DimK.Named(name, lo, hi): (lo ?? 0) + (hi ?? 0) + name.len()\n        case DimK.Dyn: -1\n"
+        expect(named_enum_mir_errors(src).join(" | ")).to_equal("")

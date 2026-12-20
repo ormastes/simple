@@ -1,0 +1,140 @@
+# @cover src/lib/gc_async_mut/gpu/engine2d/ios_metal_surface.spl 85%
+# @tag: unit, gpu, metal, ios, surface
+
+use std.spec.{describe, context, it, expect, step}
+use common.ui.ios.types.{
+    IosMetalPresentationMode,
+    IosSurfaceProvenance,
+    ios_provenance_label,
+    ios_surface_descriptor_new,
+    ios_surface_is_native
+}
+use std.common.display_protocol.display_protocol.{DamageRect}
+use std.common.ui.draw_ir.{
+    DRAW_IR_BACKEND_GPU,
+    DrawIrComposition,
+    draw_ir_batch_with_source,
+    draw_ir_composition,
+    draw_ir_embedding_config,
+    draw_ir_rect,
+    draw_ir_source_gui_ast
+}
+use std.nogc_sync_mut.env.platform.{is_apple_metal_platform}
+use std.nogc_sync_mut.gpu.metal_ios.{
+    MTL_PIXEL_FORMAT_BGRA8_UNORM,
+    MTL_PIXEL_FORMAT_RGBA16_FLOAT,
+    MtkViewDrawableLifecycleState
+}
+use std.gc_async_mut.gpu.engine2d.ios_metal_surface.{
+    IosMetalFrameReceipt,
+    IosMetalSurfaceHost
+}
+use std.gc_async_mut.gpu.engine2d.backend.{engine2d_pixel_checksum}
+
+fn _make_test_composition(w: i32, h: i32) -> DrawIrComposition:
+    val emb = draw_ir_embedding_config("ios-root", "root", 0, 0, w, h, 0, 1000, false)
+    val bg = draw_ir_rect("ios-bg", 0, 0, w, h, 0xFF102030u32)
+    val card = draw_ir_rect("ios-card", 12, 16, 48, 32, 0xFF3388FFu32)
+    val src = draw_ir_source_gui_ast("root", "ios-test", "1")
+    val batch = draw_ir_batch_with_source("ios-root", DRAW_IR_BACKEND_GPU, emb, [bg, card], src)
+    draw_ir_composition("ios-comp-1", "ios-scene", DRAW_IR_BACKEND_GPU, [batch])
+
+describe "IosMetalSurfaceHost":
+    context "descriptor validation and strict non-Apple refusal":
+        it "rejects invalid surface descriptors cleanly":
+            step("Reject zero layer handle and non-positive dimensions")
+            var host = IosMetalSurfaceHost.create_simulated_fallback()
+            val invalid_handle = ios_surface_descriptor_new(0, 160, 120, 2, IosMetalPresentationMode.MtkView)
+            expect(invalid_handle.valid).to_equal(false)
+            expect(host.attach_surface(invalid_handle).is_err()).to_equal(true)
+            expect(host.is_attached()).to_equal(false)
+
+            val invalid_dims = ios_surface_descriptor_new(42, 0, 120, 2, IosMetalPresentationMode.MtkView)
+            expect(invalid_dims.valid).to_equal(false)
+            expect(host.attach_surface(invalid_dims).is_err()).to_equal(true)
+            host.shutdown()
+
+        it "fails strictly on non-Apple hosts when software fallback is disabled":
+            step("Ensure strict Metal attach refuses Linux host without fabricating Metal execution")
+            if not is_apple_metal_platform():
+                var strict_host = IosMetalSurfaceHost.create_production_gpu_only()
+                val desc = ios_surface_descriptor_new(5001, 160, 120, 2, IosMetalPresentationMode.CaMetalLayer)
+                val res = strict_host.attach_surface(desc)
+                expect(res.is_err()).to_equal(true)
+                expect(strict_host.is_attached()).to_equal(false)
+                expect(strict_host.is_gpu_backed()).to_equal(false)
+                strict_host.shutdown()
+            else:
+                expect(is_apple_metal_platform()).to_equal(true)
+
+    context "simulated fallback, honest provenance, and lifecycle":
+        it "renders DrawIR deterministically with HostSimulatedNoMetal provenance on Linux":
+            step("Attach simulated fallback surface and render DrawIR composition")
+            var host = IosMetalSurfaceHost.create_simulated_fallback()
+            val desc = ios_surface_descriptor_new(1001, 128, 96, 2, IosMetalPresentationMode.CaMetalLayer)
+            val prov = host.attach_surface(desc).unwrap()
+            if not is_apple_metal_platform():
+                expect(prov == IosSurfaceProvenance.HostSimulatedNoMetal).to_equal(true)
+                expect(ios_provenance_label(prov)).to_equal("host-simulated-no-metal")
+                expect(ios_surface_is_native(prov)).to_equal(false)
+                expect(host.is_gpu_backed()).to_equal(false)
+
+            val comp = _make_test_composition(128, 96)
+            val dmg = [DamageRect(x: 0u32, y: 0u32, width: 128u32, height: 96u32)]
+            val r1 = host.render_composition(comp, dmg, 100000000).unwrap()
+            expect(r1.frame_index).to_equal(1)
+            expect(r1.width_px).to_equal(128)
+            expect(r1.height_px).to_equal(96)
+            expect(r1.scale_factor).to_equal(2)
+            expect(r1.pixel_format).to_equal(MTL_PIXEL_FORMAT_BGRA8_UNORM)
+            expect(r1.drawable_id > 0).to_equal(true)
+            expect(r1.non_empty).to_equal(true)
+            expect(r1.checksum > 0u64).to_equal(true)
+            if not is_apple_metal_platform():
+                expect(r1.native_metal_executed).to_equal(false)
+                expect(r1.backend_name).to_equal("software")
+                expect(r1.provenance == IosSurfaceProvenance.HostSimulatedNoMetal).to_equal(true)
+            val px = host.read_pixels()
+            expect(px.len().to_i64()).to_equal(128 * 96)
+            val recomputed = engine2d_pixel_checksum(px, 128).to_u64()
+            expect(r1.checksum).to_equal(recomputed)
+            host.shutdown()
+
+        it "handles suspend/resume, memory-pressure cache trim, and resize without leaks":
+            step("Attach surface, suspend, resume, trim memory, and resize")
+            var host = IosMetalSurfaceHost.create_simulated_fallback()
+            host.set_prefer_hdr(true)
+            val desc = ios_surface_descriptor_new(2001, 120, 160, 2, IosMetalPresentationMode.MtkView)
+            expect(host.attach_surface(desc).is_ok()).to_equal(true)
+            val cfg_opt = host.layer_config()
+            expect(cfg_opt.is_some()).to_equal(true)
+            expect(cfg_opt.unwrap().pixel_format).to_equal(MTL_PIXEL_FORMAT_RGBA16_FLOAT)
+
+            val comp1 = _make_test_composition(120, 160)
+            expect(host.render_composition(comp1, [], 100000000).is_ok()).to_equal(true)
+
+            host.suspend()
+            expect(host.is_paused()).to_equal(true)
+            expect(host.render_composition(comp1, [], 120000000).is_err()).to_equal(true)
+
+            host.resume()
+            expect(host.is_paused()).to_equal(false)
+            expect(host.render_composition(comp1, [], 140000000).is_ok()).to_equal(true)
+
+            host.handle_memory_pressure()
+            expect(host.memory_pressure_trim_count).to_equal(1)
+            expect(host.read_pixels().len()).to_equal(0)
+            val ds_after_trim = host.drawable_state().unwrap()
+            expect(ds_after_trim.maximum_drawable_count).to_equal(2)
+            expect(ds_after_trim.lifecycle == MtkViewDrawableLifecycleState.MemoryTrimmed).to_equal(true)
+
+            val rotated = ios_surface_descriptor_new(2001, 160, 120, 2, IosMetalPresentationMode.MtkView)
+            expect(host.resize_surface(rotated).is_ok()).to_equal(true)
+            val comp2 = _make_test_composition(160, 120)
+            val r_rot = host.render_composition(comp2, [], 160000000).unwrap()
+            expect(r_rot.width_px).to_equal(160)
+            expect(r_rot.height_px).to_equal(120)
+            expect(host.read_pixels().len().to_i64()).to_equal(160 * 120)
+            host.detach_surface()
+            expect(host.is_attached()).to_equal(false)
+            host.shutdown()

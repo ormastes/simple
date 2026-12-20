@@ -1,0 +1,235 @@
+# @cover src/compiler/35.semantics/perf/collection_plan.spl 95%
+"""
+## Purpose and audience
+The logical CollectionPlan sits between typed HIR and MIR: an acyclic list of nodes
+with backward-only inputs, and a validator that refuses malformed plans and an
+inventory of the proofs a node still lacks. Readers are planner authors who need each
+structural refusal and each missing-proof label pinned.
+Plan: doc/03_plan/compiler/data/adaptive_collections_profiling_switching_2026-09-16.md
+Category: Infrastructure.
+## Operator workflow
+bin/simple test test/01_unit/compiler/35.semantics/coverage/collection_plan_mcdc_spec.spl
+## Compatibility and limitations
+The validator is an evidence check, not an authorisation to rewrite; loop-origin
+matching against a real original region is covered by the existing loop spec.
+## Verification guidance and troubleshooting
+A RED refusal scenario prints the validator message; the node index it names is the
+first node that broke a rule.
+"""
+# Lifecycle: doc/03_plan/compiler/data/adaptive_collections_profiling_switching_2026-09-16.md
+# @manual_section: Collection plan validation
+
+use std.spec.*
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_types.{HirType, HirTypeKind, SymbolId}
+use compiler.hir.hir_definitions.{HirExpr, HirExprKind, HirCallArg}
+use compiler.semantics.perf_facts.types.{HirPerfEffectFacts, HirPerfCostClass, HirPerfCardinality, HirPerfAllocationClass}
+use compiler.semantics.perf.collection_plan.*
+
+fn proven_facts() -> CollectionPlanFacts:
+    CollectionPlanFacts(
+        effects: HirPerfEffectFacts(reads: true, writes: false, allocates: false, throws: false,
+            suspends: false, observable: false, unknown: false),
+        cost: HirPerfCostClass.LinearReceiver, cardinality: HirPerfCardinality.SameAsReceiver,
+        allocation: HirPerfAllocationClass.InitOnly,
+        order: CollectionPlanOrder.PreservesInput, uniqueness: CollectionPlanUniqueness.Unique,
+        equality_proven: true, alias_proven: true, callback_pure: true, escape_proven: true,
+        profitability_proven: true, evidence_receipt: "receipt")
+
+fn node(id: i64, kind: CollectionPlanKind, inputs: [i64]) -> CollectionPlanNode:
+    val output_type = HirType(kind: HirTypeKind.Unit, span: Span.default())
+    var source_expr: HirExpr? = nil
+    var operation_symbol_id: i64? = Some(id + 10)
+    match kind:
+        case CollectionPlanKind.Source:
+            source_expr = Some(HirExpr(kind: HirExprKind.NamedVar(SymbolId(id: id + 20), "items"),
+                has_type_: true, type_: output_type, span: Span.default()))
+            operation_symbol_id = nil
+        case _: ()
+    CollectionPlanNode(id: id, kind: kind, inputs: inputs, source_span: Span.default(),
+        source_expr: source_expr, call_arguments: [], operation_symbol_id: operation_symbol_id,
+        output_type: Some(output_type), key_type: nil, facts: proven_facts())
+
+fn unit_expr() -> HirExpr:
+    HirExpr(kind: HirExprKind.NamedVar(SymbolId(id: 1), "e"), has_type_: true,
+        type_: HirType(kind: HirTypeKind.Unit, span: Span.default()), span: Span.default())
+
+fn arg_placeholder() -> HirCallArg:
+    HirCallArg(has_name: false, name: "", value: unit_expr(), span: Span.default())
+
+fn plan_of(nodes: [CollectionPlanNode], output_id: i64) -> CollectionPlan:
+    CollectionPlan(function_symbol_id: 7, registry_version: "collection-cost-v1", nodes: nodes, output_id: output_id)
+
+fn simple_plan() -> CollectionPlan:
+    plan_of([node(0, CollectionPlanKind.Source, []), node(1, CollectionPlanKind.Filter, [0])], 1)
+
+fn why(plan: CollectionPlan) -> text:
+    validate_collection_plan(plan).unwrap_err()
+
+describe "Collection plan header and shape":
+    it "accepts a source followed by a unary operator":
+        # @req REQ-PSC-005
+        step("Validate the smallest connected plan")
+        val verdict = validate_collection_plan(simple_plan())
+        step("Verify it is accepted")
+        # @capture(exec): validator verdict
+        expect(verdict.is_ok()).to_be(true)
+
+    it "refuses a plan with no function, no registry, no nodes, or a bad output reference":
+        # @req REQ-PSC-005
+        step("Break the header one field at a time")
+        var no_function = simple_plan()
+        no_function.function_symbol_id = -1
+        var no_registry = simple_plan()
+        no_registry.registry_version = ""
+        val empty = plan_of([], 0)
+        val negative_output = plan_of([node(0, CollectionPlanKind.Source, [])], -1)
+        val past_end = plan_of([node(0, CollectionPlanKind.Source, [])], 5)
+        val not_final = plan_of([node(0, CollectionPlanKind.Source, []), node(1, CollectionPlanKind.Filter, [0])], 0)
+        step("Verify each message")
+        # @capture(exec): validator message per broken header
+        expect(why(no_function)).to_contain("valid function symbol")
+        expect(why(no_registry)).to_contain("registry version")
+        expect(why(empty)).to_contain("no nodes")
+        expect(why(negative_output)).to_contain("not a node")
+        expect(why(past_end)).to_contain("not a node")
+        expect(why(not_final)).to_contain("not the final node")
+
+describe "Collection plan nodes":
+    it "refuses a node with the wrong id, input count, output type or input reference":
+        # @req REQ-PSC-005
+        step("Break one node field at a time")
+        val wrong_id = plan_of([node(3, CollectionPlanKind.Source, [])], 0)
+        val wrong_arity = plan_of([node(0, CollectionPlanKind.Source, []), node(1, CollectionPlanKind.JoinBy, [0])], 1)
+        var no_type = node(1, CollectionPlanKind.Filter, [0])
+        no_type.output_type = None
+        val untyped = plan_of([node(0, CollectionPlanKind.Source, []), no_type], 1)
+        val forward = plan_of([node(0, CollectionPlanKind.Source, []), node(1, CollectionPlanKind.Filter, [1])], 1)
+        val negative = plan_of([node(0, CollectionPlanKind.Source, []), node(1, CollectionPlanKind.Filter, [-1])], 1)
+        step("Verify each message")
+        # @capture(exec): validator message per broken node
+        expect(why(wrong_id)).to_contain("differs from its position")
+        expect(why(wrong_arity)).to_contain("wrong input count")
+        expect(why(untyped)).to_contain("no output type")
+        expect(why(forward)).to_contain("forward, cyclic, or invalid input")
+        expect(why(negative)).to_contain("forward, cyclic, or invalid input")
+
+    it "demands the right input count for every two-input operator":
+        # @req REQ-PSC-005
+        step("Offer one input to each operator that needs two and two to a unary one")
+        val binary = [CollectionPlanKind.SemiJoinBy, CollectionPlanKind.AntiJoinBy, CollectionPlanKind.JoinBy,
+            CollectionPlanKind.LeftJoinBy, CollectionPlanKind.IntersectBy, CollectionPlanKind.DifferenceBy,
+            CollectionPlanKind.CartesianProduct, CollectionPlanKind.MergeBy]
+        step("Verify the arity refusal for each")
+        # @capture(exec): refusal per operator kind
+        for kind in binary:
+            expect(why(plan_of([node(0, CollectionPlanKind.Source, []), node(1, kind, [0])], 1))).to_contain("wrong input count")
+        expect(why(plan_of([node(0, CollectionPlanKind.Source, []), node(1, CollectionPlanKind.Source, []),
+            node(2, CollectionPlanKind.Filter, [0, 1])], 2))).to_contain("wrong input count")
+
+    it "refuses a malformed source node":
+        # @req REQ-PSC-005
+        step("Break the source binding one way at a time")
+        var no_expr = node(0, CollectionPlanKind.Source, [])
+        no_expr.source_expr = None
+        var with_symbol = node(0, CollectionPlanKind.Source, [])
+        with_symbol.operation_symbol_id = Some(5)
+        var with_args = node(0, CollectionPlanKind.Source, [])
+        with_args.call_arguments = [arg_placeholder()]
+        var untyped = node(0, CollectionPlanKind.Source, [])
+        var expr = untyped.source_expr.unwrap()
+        expr.has_type_ = false
+        untyped.source_expr = Some(expr)
+        var mismatched = node(0, CollectionPlanKind.Source, [])
+        mismatched.output_type = Some(HirType(kind: HirTypeKind.Bool, span: Span.default()))
+        step("Verify each message")
+        # @capture(exec): message per broken source
+        expect(why(plan_of([no_expr], 0))).to_contain("source has invalid binding")
+        expect(why(plan_of([with_symbol], 0))).to_contain("source has invalid binding")
+        expect(why(plan_of([with_args], 0))).to_contain("source has invalid binding")
+        expect(why(plan_of([untyped], 0))).to_contain("inconsistent type")
+        expect(why(plan_of([mismatched], 0))).to_contain("inconsistent type")
+
+    it "rechecks the literal element count of an exact-cardinality source":
+        # @req REQ-PSC-005
+        step("Offer an array literal with two elements declared exact 2, exact 3, and a non-exact cardinality")
+        val unit = HirType(kind: HirTypeKind.Unit, span: Span.default())
+        val two = HirExpr(kind: HirExprKind.ArrayLit([unit_expr(), unit_expr()], None), has_type_: true, type_: unit, span: Span.default())
+        var matching = node(0, CollectionPlanKind.Source, [])
+        matching.source_expr = Some(two)
+        matching.facts.cardinality = HirPerfCardinality.Exact(2)
+        var mismatching = matching
+        mismatching.facts.cardinality = HirPerfCardinality.Exact(3)
+        var open = matching
+        open.facts.cardinality = HirPerfCardinality.SameAsReceiver
+        step("Verify only the mismatching count is refused")
+        # @capture(exec): verdicts
+        expect(validate_collection_plan(plan_of([matching], 0)).is_ok()).to_be(true)
+        expect(why(plan_of([mismatching], 0))).to_contain("inconsistent literal cardinality")
+        expect(validate_collection_plan(plan_of([open], 0)).is_ok()).to_be(true)
+
+    it "refuses an operation with a retained source, both or neither binding, or a negative symbol":
+        # @req REQ-PSC-005
+        step("Break the operation binding one way at a time")
+        val source = node(0, CollectionPlanKind.Source, [])
+        var with_expr = node(1, CollectionPlanKind.Filter, [0])
+        with_expr.source_expr = source.source_expr
+        var neither = node(1, CollectionPlanKind.Filter, [0])
+        neither.operation_symbol_id = None
+        var negative = node(1, CollectionPlanKind.Filter, [0])
+        negative.operation_symbol_id = Some(-4)
+        step("Verify each message")
+        # @capture(exec): message per broken operation
+        expect(why(plan_of([source, with_expr], 1))).to_contain("operation has invalid binding")
+        expect(why(plan_of([source, neither], 1))).to_contain("operation has invalid binding")
+        expect(why(plan_of([source, negative], 1))).to_contain("invalid symbol")
+
+    it "refuses a plan with an unused node":
+        # @req REQ-PSC-005
+        step("Validate a plan with two sources of which the first is never used")
+        val unused = plan_of([node(0, CollectionPlanKind.Source, []), node(1, CollectionPlanKind.Source, []),
+            node(2, CollectionPlanKind.Filter, [1])], 2)
+        step("Verify the unused-node message")
+        # @capture(exec): message
+        expect(why(unused)).to_contain("unused node")
+
+describe "Collection plan evidence inventory":
+    it "lists nothing for a fully proven node and every gap for an unproven one":
+        # @req REQ-PSC-005
+        step("Inventory a proven filter node and a node with every proof withdrawn")
+        val proven = collection_plan_unproven_facts(node(1, CollectionPlanKind.Filter, [0]))
+        var bare = node(1, CollectionPlanKind.IndexBy, [0])
+        bare.facts = CollectionPlanFacts(
+            effects: HirPerfEffectFacts(reads: false, writes: false, allocates: false, throws: false,
+                suspends: false, observable: false, unknown: true),
+            cost: HirPerfCostClass.Unknown("x"), cardinality: HirPerfCardinality.Unknown("x"),
+            allocation: HirPerfAllocationClass.Unknown,
+            order: CollectionPlanOrder.Unknown(reason: "x"), uniqueness: CollectionPlanUniqueness.Unknown(reason: "x"),
+            equality_proven: false, alias_proven: false, callback_pure: false, escape_proven: false,
+            profitability_proven: false, evidence_receipt: "")
+        bare.output_type = None
+        bare.operation_symbol_id = None
+        val missing = collection_plan_unproven_facts(bare)
+        step("Verify the empty and the full inventory")
+        # @capture(exec): inventory
+        expect(proven.len()).to_equal(0)  # oracle: every proof is present on the proven node
+        expect(missing).to_equal(["effects", "cost", "cardinality", "allocation", "order", "uniqueness", "equality",
+            "output type", "operation symbol", "key type", "alias", "callback purity", "escape", "profitability", "evidence receipt"])
+
+    it "asks for a source binding on a source node and a key type only where the operator joins by key":
+        # @req REQ-PSC-005
+        step("Inventory a source without an expression, and key-requiring operators with and without a key")
+        var no_expr = node(0, CollectionPlanKind.Source, [])
+        no_expr.source_expr = None
+        val keyed = [CollectionPlanKind.DistinctBy, CollectionPlanKind.IndexBy, CollectionPlanKind.GroupBy,
+            CollectionPlanKind.SemiJoinBy, CollectionPlanKind.AntiJoinBy, CollectionPlanKind.JoinBy,
+            CollectionPlanKind.LeftJoinBy, CollectionPlanKind.IntersectBy, CollectionPlanKind.DifferenceBy]
+        step("Verify each result")
+        # @capture(exec): inventory per operator
+        expect(collection_plan_unproven_facts(no_expr)).to_equal(["source binding"])
+        for kind in keyed:
+            expect(collection_plan_unproven_facts(node(1, kind, [0]))).to_equal(["key type"])
+        var with_key = node(1, CollectionPlanKind.JoinBy, [0])
+        with_key.key_type = Some(HirType(kind: HirTypeKind.Unit, span: Span.default()))
+        expect(collection_plan_unproven_facts(with_key).len()).to_equal(0)
+        expect(collection_plan_unproven_facts(node(1, CollectionPlanKind.SortBy, [0])).len()).to_equal(0)  # oracle: sort needs no key type

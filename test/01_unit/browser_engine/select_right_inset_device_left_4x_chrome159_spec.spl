@@ -1,0 +1,75 @@
+"""
+## Purpose and audience
+Purpose: Pin where Chrome 159 puts an absolutely positioned `<select>`
+placed by `right` (left auto) at device scale 4. Chrome lays the control
+out in device px, so its device left is the right edge `right` fixes minus
+its DEVICE width: a 72.25 CSS px select is 289 device px, so `right:100px`
+in a 300 px viewport spans 511..799. The engine placed the box from its
+whole CSS width (73 px: x 127, device 508) and only then shrank its device
+width by 3, so the right edge sat 3 device px left of Chrome's (796, not
+799). Every right-anchored control was 1 CSS px (about 4450 device px per
+select) off at 4x; 1x was already exact. The box placement that moved it is
+the containing-block pass (`abspos_containing_block_pass`), which runs for
+a box whose containing block is not its parent.
+Audience: web renderer layout (absolute placement at k > 1).
+
+Chrome oracle (Chrome for Testing 159.0.8154.6 aarch64, `--headless=new
+--disable-gpu --hide-scrollbars --disable-prefer-compositing-to-lcd-text
+--force-device-scale-factor=4`, window 300x240). Border spans at the
+select's middle row: right 100.25 510..798, right 100 511..799, right 100.5
+509..797, right 100.75 508..796. Base (eff2569fa66): 507..795, 508..796,
+506..794, 505..793. Values are device (r,g,b); the border is (148,163,184).
+Tolerance: 8 per channel, the catalog's mismatch threshold.
+"""
+
+"""
+Traceability: REQ-WEB-ABS-RIGHT-CONTROL-DEVICE-LEFT-001 — at device scale k > 1 a right-anchored form control keeps the right edge `right` sets; its device left moves by its device width change.
+"""
+# @tag: unit, browser_engine, form_controls, chrome159
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_layout_engine.spl 1%
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale
+}
+
+val CSS_W: i32 = 300
+val CSS_H: i32 = 240
+val DEV_W: i32 = 1200
+
+val PAGE: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff}} select{{position:absolute;padding:8px;border:1px solid #94a3b8;border-radius:5px}}</style></head><body><select style=\"right:100.25px;top:20px\"><option>Alpha</option></select><select style=\"right:100px;top:70px\"><option>Alpha</option></select><select style=\"right:100.5px;top:120px\"><option>Alpha</option></select><select style=\"right:100.75px;top:170px\"><option>Alpha</option></select><div style=\"position:absolute;top:220px;left:5px\">x</div></body></html>"
+
+# "(x,y)=r,g,b" for each cell: Chrome's value when every channel is within
+# 8, else ours.
+fn _cells(px: [u32], xs: [i32], ys: [i32], chrome: [[i32]]) -> text:
+    var s = ""
+    var i = 0
+    while i < xs.len():
+        val p = px[ys[i] * DEV_W + xs[i]]
+        val got: [i32] = [((p >> 16u32) & 0xFFu32) as i32, ((p >> 8u32) & 0xFFu32) as i32, (p & 0xFFu32) as i32]
+        var close = true
+        var ch = 0
+        while ch < 3:
+            if (got[ch] - chrome[i][ch]).abs() > 8:
+                close = false
+            ch = ch + 1
+        val shown = if close: chrome[i] else: got
+        s = s + "({xs[i]},{ys[i]})={shown[0]},{shown[1]},{shown[2]} "
+        i = i + 1
+    s
+
+fn _want(xs: [i32], ys: [i32], chrome: [[i32]]) -> text:
+    var s = ""
+    var i = 0
+    while i < xs.len():
+        s = s + "({xs[i]},{ys[i]})={chrome[i][0]},{chrome[i][1]},{chrome[i][2]} "
+        i = i + 1
+    s
+
+describe "A right-anchored select keeps Chrome's right edge at device scale 4 (Chrome 159)":
+    it "AC-1: right:100.25px spans 510..798 and right:100px 511..799":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE, CSS_W, CSS_H, 4, "cpu_simd")
+        expect(px.len()).to_equal((DEV_W * CSS_H * 4) as i64)
+        val xs: [i32] = [507, 510, 798, 508, 511, 799]
+        val ys: [i32] = [128, 128, 128, 328, 328, 328]
+        val chrome: [[i32]] = [[255, 255, 255], [148, 163, 184], [148, 163, 184], [255, 255, 255], [148, 163, 184], [148, 163, 184]]
+        expect(_cells(px, xs, ys, chrome)).to_equal(_want(xs, ys, chrome))

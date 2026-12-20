@@ -1,0 +1,117 @@
+#!/bin/sh
+# Compare the launcher's pre-execution hash with the recorded worker wire format.
+set -eu
+repo=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+. "$repo/scripts/check/lib/bootstrap-stage3/authority.shs"
+. "$repo/scripts/check/lib/bootstrap-stage3/command-snapshot.shs"
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+write() {
+    bootstrap_stage3_write_command_transcript "$work/command" "$repo" "$work/home" "$work/tmp" "$PATH" "$@"
+}
+set -- RUST_LOG=error 'LIBRARY_PATH=/path with space:extra' -- /compiler native-build --source 'src/with space'
+write SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=3145728 "$@"
+want=$(bootstrap_stage3_args_sha256 RUST_LOG=error 'LIBRARY_PATH=/path with space:extra' native-build --source 'src/with space')
+actual=$(bootstrap_stage3_parent_command_hash "$work/command" aarch64-unknown-linux-gnu)
+[ "$actual" = "$want" ]
+sed 's/argv:[0-9]*:src/argv:99:src/' "$work/command" > "$work/malformed"
+if bootstrap_stage3_parent_command_hash "$work/malformed" aarch64-unknown-linux-gnu; then exit 1; fi
+write SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=000 "$@"
+if bootstrap_stage3_parent_command_hash "$work/command" aarch64-unknown-linux-gnu; then exit 1; fi
+write SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=3145728 SIMPLE_SHARD_MEM_CLAMP=1 "$@"
+if bootstrap_stage3_parent_command_hash "$work/command" aarch64-unknown-linux-gnu; then exit 1; fi
+echo 'PASS Stage 3 parent command digest'
+
+# Exercise the complete resume command verifier against the actual launcher
+# hash and env-i worker transcript. The worker fixture emits no compiler output.
+. "$repo/scripts/check/lib/bootstrap-stage3/manifest-verify.shs"
+bootstrap_stage3_root="$work/repo"
+bootstrap_stage3_manifest_output_root="$work/output with spaces"
+bootstrap_stage3_platform=fixture-apple-darwin
+bootstrap_stage3_backend=llvm-lib
+bootstrap_stage3_stage2_output_display=$bootstrap_stage3_manifest_output_root
+bootstrap_stage3_manifest_dir="$bootstrap_stage3_manifest_output_root/stage3/$bootstrap_stage3_platform"
+bootstrap_stage3_expected_output_display="$bootstrap_stage3_manifest_dir/simple"
+bootstrap_stage3_stage2_executable_display=/bin/true
+bootstrap_stage3_manifest="$work/manifest"
+bootstrap_stage3_stage2_transcript="$work/stage2.transcript"
+bootstrap_stage3_stage3_transcript="$work/stage3.transcript"
+resume_active=1
+stage3=$bootstrap_stage3_manifest_dir
+mkdir -p "$bootstrap_stage3_root/scripts/check/lib" "$bootstrap_stage3_root/scripts/resource"     "$bootstrap_stage3_root/scripts/bootstrap/lib" "$stage3/stage2-home" "$stage3/stage2-tmp"     "$stage3/stage3-home" "$stage3/stage3-tmp"
+cp "$repo/scripts/bootstrap/lib/"stage3-source-policy.shs "$repo/scripts/bootstrap/lib/"tree-rss-policy.shs     "$repo/scripts/bootstrap/lib/"stage3-hir-parallelism.shs "$bootstrap_stage3_root/scripts/bootstrap/lib"
+cat > "$bootstrap_stage3_root/scripts/check/lib/bootstrap-stage3-provenance.shs" <<'FACADE'
+. "$RECEIPT_FIXTURE_REPO/scripts/check/lib/bootstrap-stage3/authority.shs"
+. "$RECEIPT_FIXTURE_REPO/scripts/check/lib/bootstrap-stage3/command-snapshot.shs"
+# This fixture checks command transfer only. Full Stage 2 certificate verification
+# is exercised by the bootstrap admission suite.
+bootstrap_stage3_verify_requalification_commit() { return 0; }
+FACADE
+cat > "$bootstrap_stage3_root/scripts/resource/process-tree-rss-watchdog.pl" <<'WATCHDOG'
+shift @ARGV while @ARGV && $ARGV[0] ne '--';
+@ARGV && shift @ARGV;
+exec @ARGV or die "missing command";
+WATCHDOG
+RECEIPT_FIXTURE_REPO=$repo
+export RECEIPT_FIXTURE_REPO
+bootstrap_stage3_map_value() {
+    case "$1" in
+        source_inputs_before_authority) printf "%s\n" "$work/source.snapshot" ;;
+        seed_display) printf '%s\n' /bin/true ;;
+        runtime_path_display) printf '%s\n' "$work/runtime" ;;
+        stage3_native_cache_dir_display) printf '%s\n' "$work/cache" ;;
+        stage2_admission_receipt_authority|stage2_admission_receipt_display) printf '%s\n' "$work/receipt.env" ;;
+        *) return 1 ;;
+    esac
+}
+set -- native-build --source 'src/with spaces' --source src/app --entry-closure
+parent=$(bootstrap_stage3_args_sha256 SIMPLE_ABI_POLICY=v1 "$@")
+bootstrap_stage3_write_command_transcript "$bootstrap_stage3_stage2_transcript" "$bootstrap_stage3_root"    "$stage3/stage2-home" "$stage3/stage2-tmp" "$PATH" SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=3145728    SIMPLE_ABI_POLICY=v1 -- /bin/true "$@"
+printf 'schema=simple-bootstrap-stage2-admission-v2\nstatus=admitted\nsimple_abi_policy=v1\ncandidate_sha256=%s\nbuild_args_sha256=%s\n'     "$(bootstrap_stage3_hash_file /bin/true)" "$parent" > "$work/receipt.env"
+policy_path=scripts/bootstrap/lib/stage3-source-policy.shs
+policy_hex=$(printf '%s' "$policy_path" | od -An -tx1 | tr -d ' \n')
+printf 'file-hex:%s:%s:0:%s\n' "${#policy_path}" "$policy_hex" "$(bootstrap_stage3_hash_file "$bootstrap_stage3_root/$policy_path")" > "$work/source.snapshot"
+printf 'source_snapshot_sha256=%s\n' "$(bootstrap_stage3_hash_file "$work/source.snapshot")" >> "$work/receipt.env"
+platform=$bootstrap_stage3_platform stage2_backend=$bootstrap_stage3_backend
+admitted=/bin/true candidate=$bootstrap_stage3_expected_output_display runtime="$work/runtime" stage3_cache="$work/cache"
+. "$bootstrap_stage3_root/scripts/bootstrap/lib/stage3-source-policy.shs"
+stage3_source_policy=$(bootstrap_stage3_source_policy stage2 "$@")
+set -- --source 'src/with spaces' --source src/app --entry-closure
+stage3_attempt_nonce=20261211T080000Z-1 stage3_threads=1 stage2_admission="$work/receipt.env" resume_abi_policy=v1
+progress="$bootstrap_stage3_manifest_output_root/bootstrap-build-progress.events"
+phase_profile="$stage3/phase-profile.$stage3_attempt_nonce.events" memory_snapshot="$stage3/memory-snapshot-v1.$stage3_attempt_nonce.events"
+evidence_run_id="stage3-$platform-$stage3_attempt_nonce"
+root=$bootstrap_stage3_root stage3_compiler_cap=3145728 stage3_rss_cap_mode=enforce
+stage3_bootstrap_flag= stage3_whole_program_env= stage3_lib_units_env=SIMPLE_LIB_UNITS_ACTIVATE=1
+SIMPLE_LIB_UNITS_ACTIVATE=1 stage3_file_workers=1 stage3_go_to_end=1 stage3_mir_shard_count=9
+export SIMPLE_LIB_UNITS_ACTIVATE
+stage3_per_file_env='SIMPLE_FILE_WORKERS=1 SIMPLE_NATIVE_GO_TO_END=1 SIMPLE_MIR_SHARD_COUNT=9'
+stage3_streaming_surfaces=0 stage3_mir_interface_hir_env= stage3_mir_shard_count_env= stage3_file_worker_batch_env=
+stage3_mir_sharding_env= stage3_frontend_cache=1 stage3_mc_env= stage3_cold_init_env=
+stage3_diagnostic_env= stage3_compiler_ceiling_env= stage3_requested_route=direct stage3_fallback_route=none stage3_timeout_args=
+awk '/^BSTAGE3_INVOCATION_CONTRACT=resume-stage3-v1/{copy=1} copy{print} copy && /src\/app\/cli\/main.spl\)$/{exit}'     "$repo/scripts/bootstrap/resume-stage3-from-admitted.sh" > "$work/launch-plan"
+grep -q "^stage3_args=" "$work/launch-plan"
+run_lane() {
+    lowering=$1
+    shift
+    . "$work/launch-plan"
+printf '%s\nstage3_threads=1\nsource_roots=%s\nstage2_build_args_sha256=%s\nstage3_build_args_sha256=%s\n'     "$BSTAGE3_RESUME_POLICY" "$BSTAGE3_RESUME_SOURCE_ROOTS" "$parent" "$stage3_args" > "$bootstrap_stage3_manifest"
+sh "$repo/scripts/bootstrap/lib/stage3-native-build-worker.sh" "$bootstrap_stage3_stage3_transcript"     "$bootstrap_stage3_root" "$work/build.log" "$stage3/stage3-home" "$stage3/stage3-tmp" "$PATH"     "$admitted" "$platform" "$stage2_backend" 1 '' "$stage3_cache" "$runtime" "$candidate"     "$progress" "$phase_profile" "$memory_snapshot" "$evidence_run_id" direct none 1 '' '' '' 1     v1 "$stage2_admission" "$(bootstrap_stage3_hash_file "$stage2_admission")" ''     '3145728:memory-admission:memory-high' 1000 "$lowering" "$stage3_rss_cap_mode" --stage3-source-policy-v1 "$@"
+    bootstrap_stage3_verify_resume_command
+}
+run_lane per-file:fw=1:gte=1:msc=9 "$@"
+sed 's/resume_go_to_end=1/resume_go_to_end=0/' "$bootstrap_stage3_manifest" > "$work/changed"
+if (bootstrap_stage3_manifest="$work/changed"; bootstrap_stage3_verify_resume_command); then exit 1; fi
+sed 's/SIMPLE_BOOTSTRAP_STAGE3=1/SIMPLE_BOOTSTRAP_STAGE3=0/' "$bootstrap_stage3_stage3_transcript" > "$work/changed-worker"
+if (bootstrap_stage3_stage3_transcript="$work/changed-worker"; bootstrap_stage3_verify_resume_command); then exit 1; fi
+sed 's/argv:7:src\/app/argv:7:src\/lib/' "$bootstrap_stage3_stage3_transcript" > "$work/changed-source"
+if (bootstrap_stage3_stage3_transcript="$work/changed-source"; bootstrap_stage3_verify_resume_command); then exit 1; fi
+unset SIMPLE_LIB_UNITS_ACTIVATE
+resume_active=0 stage3_lib_units_env= stage3_per_file_env= stage3_bootstrap_flag=1
+stage3_whole_program_env=SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 stage3_rss_cap_mode=monitor
+run_lane whole-program "$@"
+printf 'resume_lib_units_activate=0\ninvocation_contract=resume-stage3-v1\n' > "$work/flat"
+bootstrap_stage3_verify_published_resume_bundle "$work/flat" "$candidate"
+printf 'output_unit_bundle_sha256=unexpected\n' >> "$work/flat"
+if bootstrap_stage3_verify_published_resume_bundle "$work/flat" "$candidate"; then exit 1; fi
+echo 'PASS Stage 3 resumed worker command and manifest policy'

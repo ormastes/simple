@@ -1,0 +1,152 @@
+# @req REQ-2D-OFFLOAD-002
+# @cover src/lib/gc_async_mut/ui/gui_content_renderer.spl 80%
+# @tag: system, gui, engine2d, vulkan, gpu_offload
+"""GUI content renderer on the Vulkan Engine2D path (GPU offload Wave 3).
+
+The hosted GUI content producer renders a UISession's widget Draw IR through
+Engine2D. This spec renders three scenes (widgets, text, scroll) on the
+"software" oracle and on "vulkan" and holds the Vulkan lane to the Wave 2
+proof standard: the engine really is Vulkan (no silent CPU fallback), the
+readback came from the device ("device_readback") with a live backend handle
+and device identity, the frame is full, and it matches the software oracle
+pixel for pixel. A host without a viable Vulkan device prints
+`not exercised` for the lane; it never passes silently.
+
+The retained session's full ordered replay is held to the same provenance:
+its readback must carry the backend handle and device identity of the frame
+that produced it.
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.sosix.time.{sosix_time_now_monotonic_ms}
+use common.ui.builder.{build_tree, column, row, label, button, checkbox, text_input, scroll}
+use nogc_sync_mut.ui.session.{UISession}
+use common.ui.render_opt.damage_plan.{DamagePlan, DAMAGE_PLAN_FULL}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.backend_probe.{backend_probe_initialized_or_note}
+use std.gc_async_mut.ui.gui_content_renderer.{
+    GuiRetainedRenderSession, GuiContentBackendFrame,
+    gui_session_content_frame_on_backend
+}
+
+val SCENE_W: i32 = 160
+val SCENE_H: i32 = 120
+
+fn scene_tree(scene: text) -> UISession:
+    if scene == "widgets":
+        return UISession.new(build_tree(column("root", [
+            label("title", "Settings"),
+            row("actions", [button("ok", "OK", "accept"), button("cancel", "Cancel", "reject")]),
+            checkbox("remember", "Remember me", true),
+            text_input("name", "Your name"),
+        ])))
+    if scene == "text":
+        return UISession.new(build_tree(column("root", [
+            label("l1", "The quick brown fox"),
+            label("l2", "jumps over the lazy dog."),
+            label("l3", "0123456789 !?#&()"),
+            label("l4", "Mixed Case Glyph Run"),
+        ])))
+    # scroll: overflowing content with a nonzero scroll offset
+    var children = [label("item0", "Scroll row 0")]
+    var i = 1
+    while i < 12:
+        children.push(label("item{i}", "Scroll row {i}"))
+        i = i + 1
+    val sc = scroll("list", 80, children).set_prop("scroll_offset", "24")
+    UISession.new(build_tree(column("root", [label("header", "List"), sc])))
+
+fn count_pixel_mismatches(a: [u32], b: [u32]) -> i64:
+    if a.len() != b.len():
+        return -1
+    var diff: i64 = 0
+    var i: i64 = 0
+    while i < a.len():
+        if a[i] != b[i]:
+            diff = diff + 1
+        i = i + 1
+    diff
+
+fn distinct_colors_at_least(px: [u32], wanted: i64) -> bool:
+    var seen: [u32] = []
+    for p in px:
+        if not seen.contains(p):
+            seen.push(p)
+            if seen.len() >= wanted:
+                return true
+    false
+
+fn render_scene(scene: text, backend: text) -> GuiContentBackendFrame:
+    var session = scene_tree(scene)
+    gui_session_content_frame_on_backend(
+        session, "w-" + scene, "", 0, 0, SCENE_W, SCENE_H, 1, 1, [], backend)
+
+describe "GUI content renderer Vulkan parity (GPU offload W3)":
+    it "renders widgets, text and scroll scenes on vulkan pixel-exact vs software":
+        # @req REQ-2D-OFFLOAD-002
+        val vk_probe = Engine2D.probe_backend_viable("vulkan")
+        val vk_live = backend_probe_initialized_or_note(vk_probe)
+        if vk_live:
+            step("Warm up: one throwaway vulkan frame (first frame of a process may be a cold-start cpu_mirror)")
+            val _warm = render_scene("widgets", "vulkan")
+        for scene in ["widgets", "text", "scroll"]:
+            step("Render " + scene + " on the software oracle")
+            val t0 = sosix_time_now_monotonic_ms()
+            val sw = render_scene(scene, "software")
+            val sw_ms = sosix_time_now_monotonic_ms() - t0
+            expect(sw.fallback_reason).to_equal("")
+            expect(sw.frame.pixels.len()).to_equal((SCENE_W * SCENE_H).to_i64())
+            expect(distinct_colors_at_least(sw.frame.pixels, 3)).to_equal(true)
+            if not vk_live:
+                print "[lane] gui/{scene} vulkan: not exercised (probe not initialized) software={sw_ms}ms"
+                continue
+            step("Render " + scene + " on vulkan and hold it to device provenance + exact parity")
+            val t1 = sosix_time_now_monotonic_ms()
+            val vk = render_scene(scene, "vulkan")
+            val vk_ms = sosix_time_now_monotonic_ms() - t1
+            expect(vk.fallback_reason).to_equal("")
+            expect(vk.resolved_backend).to_equal("vulkan")
+            expect(vk.readback.source).to_equal("device_readback")
+            expect(vk.readback.backend_handle).to_be_greater_than(0)
+            expect(vk.readback.device_identity).to_be_greater_than(0)
+            expect(vk.frame.pixels.len()).to_equal((SCENE_W * SCENE_H).to_i64())
+            expect(vk.font_identity).to_equal(sw.font_identity)
+            val mismatches = count_pixel_mismatches(vk.frame.pixels, sw.frame.pixels)
+            print "[lane] gui/{scene} vulkan: exercised source={vk.readback.source} handle={vk.readback.backend_handle} identity={vk.readback.device_identity} mismatches={mismatches} software={sw_ms}ms vulkan={vk_ms}ms"
+            expect(mismatches).to_equal(0)
+
+    it "keeps the software oracle identical to the default cpu content frame":
+        # @req REQ-2D-OFFLOAD-002
+        step("The backend-aware variant on cpu reproduces the existing default entry")
+        val sw = render_scene("widgets", "software")
+        val cpu = render_scene("widgets", "cpu")
+        expect(cpu.resolved_backend).to_equal("cpu")
+        expect(count_pixel_mismatches(cpu.frame.pixels, sw.frame.pixels)).to_equal(0)
+
+    it "carries backend handle and device identity through the retained full replay":
+        # @req REQ-2D-OFFLOAD-002
+        val vk_probe = Engine2D.probe_backend_viable("vulkan")
+        if not backend_probe_initialized_or_note(vk_probe):
+            print "[lane] gui/retained-full vulkan: not exercised (probe not initialized)"
+        else:
+            var session = scene_tree("widgets")
+            var retained = GuiRetainedRenderSession.create(SCENE_W, SCENE_H, "vulkan")
+            expect(retained.engine.backend_name()).to_equal("vulkan")
+            step("Warm up: one throwaway full replay (cold-start cpu_mirror is allowed only here)")
+            val comp = session.submit_widget_draw_ir(SCENE_W, SCENE_H, "vulkan")
+            val full_plan = DamagePlan(
+                rects: [0, 0, SCENE_W.to_i64(), SCENE_H.to_i64()], mode: DAMAGE_PLAN_FULL,
+                source_tile_count: 1, output_rect_count: 1, merged_tile_count: 0,
+                dirty_pixels: (SCENE_W * SCENE_H).to_i64(), planned_pixels: (SCENE_W * SCENE_H).to_i64(),
+                full_fallback_count: 1, fallback_reason: 1, tiles_examined: 1)
+            val _warm = retained.render_composition_damage(comp, full_plan, true)
+            step("A full replay readback names the device that produced it")
+            val out = retained.render_composition_damage(comp, full_plan, true)
+            expect(out.unsupported_kinds).to_equal("none")
+            expect(out.readback.source).to_equal("device_readback")
+            expect(out.readback.backend_handle).to_be_greater_than(0)
+            expect(out.readback.device_identity).to_be_greater_than(0)
+            expect(out.readback.pixel_count).to_equal((SCENE_W * SCENE_H).to_i64())
+            print "[lane] gui/retained-full vulkan: exercised source={out.readback.source} handle={out.readback.backend_handle} identity={out.readback.device_identity}"
+            retained.shutdown()

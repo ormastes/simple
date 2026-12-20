@@ -1,0 +1,54 @@
+# JS relational operators on strings, checked against Chromium as the oracle:
+# when both operands are strings they compare by UTF-16 code units; otherwise
+# both are converted to numbers.
+
+use std.spec.*
+use std.js.engine.js_error.{JsLogger, LogLevel}
+use std.js.engine.parser.{JsParser}
+use std.js.engine.interpreter_types.{js_to_string}
+use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.interpreter_exec.*
+
+# Run `source` and return global `r` as text.
+fn run_js(source: text) -> text:
+    val logger = JsLogger.new("js-string-relational-spec", LogLevel.Error)
+    val parser = JsParser.new(source, logger)
+    match parser.parse_program():
+        Ok(statements):
+            val interpreter = JsInterpreter.new(logger)
+            match interpreter.execute(statements):
+                Ok(_):
+                    match interpreter.lookup_global_value("r"):
+                        Some(v): js_to_string(v)
+                        None: "<no r>"
+                Err(error): "ERR: {error.message}"
+        Err(error): "PARSE-ERR: {error.message}"
+
+describe "JS relational operators on strings":
+    it "orders two strings with <":
+        expect(run_js("var r = '' + ('a' < 'b') + ('b' < 'a') + ('a' < 'a') + ('abc' < 'abd') + ('ab' < 'abc') + ('' < 'a');")).to_equal("truefalsefalsetruetruetrue")
+
+    it "orders two strings with >":
+        expect(run_js("var r = '' + ('b' > 'a') + ('a' > 'b') + ('a' > 'a') + ('abd' > 'abc') + ('abc' > 'ab') + ('a' > '');")).to_equal("truefalsefalsetruetruetrue")
+
+    it "orders two strings with <= and >=":
+        expect(run_js("var r = '' + ('a' <= 'a') + ('a' <= 'b') + ('b' <= 'a') + ('a' >= 'a') + ('b' >= 'a') + ('a' >= 'b');")).to_equal("truetruefalsetruetruefalse")
+
+    it "compares code units, not letters or digits as numbers":
+        expect(run_js("var r = '' + ('B' < 'a') + ('Z' < 'a') + ('10' < '9') + ('10' > '9') + ('abc' < 'b');")).to_equal("truetruetruefalsetrue")
+
+    it "compares as numbers when either operand is a number":
+        expect(run_js("var r = '' + ('10' < 9) + (10 < '9') + ('2' > 1) + (1 <= '1') + ('3' >= 4);")).to_equal("falsefalsetruetruefalse")
+
+    it "gives false when a string operand is not a number":
+        expect(run_js("var r = '' + ('a' < 1) + ('a' > 1) + ('a' <= 1) + (1 >= 'a');")).to_equal("falsefalsefalsefalse")
+
+    it "keeps number comparison unchanged":
+        expect(run_js("var r = '' + (1 < 2) + (2 <= 2) + (3 > 4) + (5 >= 5);")).to_equal("truetruefalsetrue")
+
+    it "orders an astral character before a BMP character above the surrogates":
+        # U+1F600 is the units D83D DE00; U+FF61 is one unit FF61.
+        expect(run_js("var r = '' + ('😀' < '｡') + ('｡' > '😀') + ('😀' >= '｡') + ('｡' <= '😀');")).to_equal("truetruefalsefalse")
+
+    it "orders an astral character after a BMP character below the surrogates":
+        expect(run_js("var r = '' + ('z' < '😀') + ('中' < '😀') + ('😀' <= 'z') + ('x😀' < 'x｡');")).to_equal("truetruefalsetrue")

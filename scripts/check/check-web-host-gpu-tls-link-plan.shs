@@ -1,0 +1,152 @@
+#!/bin/sh
+# Focused contract for the admitted-compiler hosted TLS supplement link plan.
+set -eu
+ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+WRAPPER="$ROOT_DIR/scripts/check/build-simple-web-server-native.shs"
+SUPPLEMENT_DIR=${SIMPLE_WEB_TLS_SUPPLEMENT_DIR:-"$ROOT_DIR/build/native_probe/host-gpu-runtime-capsule-current"}
+PROVIDER=${SIMPLE_WEB_TLS_PROVIDER_OBJECT:-"$SUPPLEMENT_DIR/runtime_tls_hosted.o"}
+MANIFEST=${SIMPLE_WEB_TLS_SUPPLEMENT_MANIFEST:-"$SUPPLEMENT_DIR/capsule.manifest"}
+RUNTIME_PATH=${SIMPLE_WEB_RUNTIME_PATH:-"$ROOT_DIR/build/simpleos_gpu_host/x86_64-vulkan-cuda-runtime-target/bootstrap"}
+RUNTIME_ARCHIVE=${SIMPLE_WEB_RUNTIME_ARCHIVE:-"$RUNTIME_PATH/libsimple_runtime.a"}
+TLS_SOURCE=${SIMPLE_WEB_TLS_PROVIDER_SOURCE:-"$ROOT_DIR/src/runtime/runtime_tls_hosted.c"}
+
+oops() { echo "ERROR — nothing was checked ($*)" >&2; exit 2; }
+. "$ROOT_DIR/scripts/check/lib/host-gpu-provider.shs"
+host_gpu_host_init || oops "unsupported host"
+HOST_CC=${CC:-clang}
+HOST_NM=${NM:-nm}
+probe_dir=$(mktemp -d "${TMPDIR:-/tmp}/simple-web-tls-link-plan.XXXXXX") || oops "mktemp failed"
+trap 'rm -rf "$probe_dir"' EXIT
+trap 'exit 2' HUP INT TERM
+
+# Keep the producer's sorted checksum rows byte-for-byte, but verify each
+# stage before hashing the inventory. Never hash a partial Git listing.
+runtime_inventory() (
+    cd "$ROOT_DIR" || exit 2
+    git ls-files --cached --others --exclude-standard -- \
+        src/compiler_rust/runtime src/compiler_rust/common/src/runtime_symbols.rs src/runtime \
+        > "$probe_dir/files" || exit 2
+    LC_ALL=C sort "$probe_dir/files" > "$probe_dir/sorted" || exit 2
+    rust=0; symbols=0; native=0
+    while IFS= read -r source; do
+        case "$source" in
+            src/runtime/vendor/*|src/runtime/.simple/*|*/target/*) continue ;;
+            src/runtime/*.o|src/runtime/*.a|src/runtime/*.so) continue ;;
+            src/runtime/miniaudio.h|src/runtime/stb_image.h|src/runtime/stb_truetype.h) continue ;;
+            src/compiler_rust/runtime/*) rust=1 ;;
+            src/compiler_rust/common/src/runtime_symbols.rs) symbols=1 ;;
+            src/runtime/*) native=1 ;;
+            *) exit 2 ;;
+        esac
+        [ -f "$source" ] || exit 2
+        host_gpu_sha256_rows "$source" || exit 2
+    done < "$probe_dir/sorted" > "$probe_dir/rows" || exit 2
+    [ "$rust$symbols$native" = 111 ] || exit 2
+)
+
+# Read each symbol table once. A tool failure differs from an absent owner.
+inventory_symbols() {
+    "$HOST_NM" -g "$1" > "$probe_dir/nm" || oops "nm failed for $1"
+    awk -v host="$HOST_GPU_OS" '
+        NF >= 2 && $(NF-1) ~ /^[ABCDGIRSTVWabcdgirst]$/ {
+            name = $NF
+            if (host == "Darwin") sub(/^_/, "", name)
+            print name
+        }' "$probe_dir/nm" > "$probe_dir/symbols" || oops "symbol extraction failed"
+    [ -s "$probe_dir/symbols" ] || oops "empty symbol inventory for $1"
+}
+
+[ -f "$PROVIDER" ] || { echo "FAIL: missing TLS supplement object: $PROVIDER" >&2; exit 1; }
+[ -f "$MANIFEST" ] || { echo "FAIL: missing TLS supplement manifest: $MANIFEST" >&2; exit 1; }
+[ -f "$RUNTIME_ARCHIVE" ] || { echo "FAIL: missing host-GPU runtime archive: $RUNTIME_ARCHIVE" >&2; exit 1; }
+[ -f "$TLS_SOURCE" ] || { echo "FAIL: missing hosted TLS source: $TLS_SOURCE" >&2; exit 1; }
+grep -Fxq 'schema=simple-host-gpu-runtime-capsule-v1' "$MANIFEST"
+grep -Fxq 'status=pass' "$MANIFEST"
+grep -Fxq 'gpu_symbol_owner=libsimple_runtime.a' "$MANIFEST" || {
+    echo "FAIL: host-GPU capsule does not declare its GPU symbol ownership" >&2
+    exit 1
+}
+grep -Fq 'gpu_archive_symbols=' "$MANIFEST" || {
+    echo "FAIL: host-GPU capsule omits its GPU symbol receipt" >&2
+    exit 1
+}
+provider_sha=$(host_gpu_hash_file "$PROVIDER") || oops "cannot hash provider"
+grep -Fxq "tls_provider_object_sha256=$provider_sha" "$MANIFEST"
+archive_sha=$(host_gpu_hash_file "$RUNTIME_ARCHIVE") || oops "cannot hash archive"
+grep -Fxq "archive_sha256=$archive_sha" "$MANIFEST"
+runtime_inventory || oops "empty or incomplete runtime source inventory"
+source_count=$(awk 'END {print NR}' "$probe_dir/rows") || oops "cannot count source files"
+[ "$source_count" -gt 0 ] || oops "no source hashes"
+runtime_sources_sha=$(host_gpu_hash_file "$probe_dir/rows") || oops "cannot fingerprint sources"
+grep -Fxq "runtime_source_tree_sha256=$runtime_sources_sha" "$MANIFEST" || {
+    echo "FAIL: host-GPU runtime capsule is stale or lacks its exact source-tree fingerprint" >&2
+    exit 1
+}
+source_sha=$(host_gpu_hash_file "$TLS_SOURCE") || oops "cannot hash source"
+grep -Fxq "tls_provider_source_sha256=$source_sha" "$MANIFEST"
+host_gpu_resolve_crypto || oops "cannot resolve host crypto provider"
+helper_sha=$(host_gpu_hash_file "$ROOT_DIR/scripts/check/lib/host-gpu-provider.shs") || oops "cannot hash provider helper"
+grep -Fxq "host_os=$HOST_GPU_OS" "$MANIFEST"
+grep -Fxq "host_provider_helper_sha256=$helper_sha" "$MANIFEST"
+grep -Fxq "crypto_provider=$CRYPTO_PROVIDER" "$MANIFEST"
+grep -Fxq "crypto_provider_sha256=$CRYPTO_PROVIDER_SHA256" "$MANIFEST"
+symbol_count=0
+inventory_symbols "$RUNTIME_ARCHIVE"
+for symbol in \
+    rt_cuda_available rt_cuda_device_count rt_cuda_init rt_cuda_launch_kernel \
+    rt_vulkan_provider_is_available rt_vulkan_provider_device_count \
+    rt_vulkan_init rt_vulkan_compile_spirv_raw rt_vulkan_create_compute_pipeline
+do
+    grep -Fxq "$symbol" "$probe_dir/symbols" || {
+        echo "FAIL: host-GPU runtime archive is missing $symbol" >&2
+        exit 1
+    }
+    symbol_count=$((symbol_count + 1))
+done
+
+# Retained failed evidence must agree with the diagnosis: the generated core-C
+# plan omitted the provider while the canonical supplement owns every missing
+# TLS hook.  The retained directory is optional on clean checkouts.
+RETAINED="$ROOT_DIR/build/native_probe/web-dfd3-hostgpu-tls-rebuilt-20260812/native-objects-l33jAI"
+if [ -d "$RETAINED" ]; then
+    [ ! -e "$RETAINED/runtime_tls_hosted.o" ] || {
+        echo "FAIL: retained failure unexpectedly already contains runtime_tls_hosted.o" >&2
+        exit 1
+    }
+fi
+
+inventory_symbols "$PROVIDER"
+for symbol in rt_byte_char rt_rsa_decrypt rt_wire_to_hex rt_hex_to_wire rt_random_i64; do
+    grep -Fxq "$symbol" "$probe_dir/symbols" || {
+        echo "FAIL: TLS supplement is missing $symbol" >&2
+        exit 1
+    }
+    symbol_count=$((symbol_count + 1))
+done
+
+grep -Fq 'SIMPLE_LINK_OBJECTS="$WEB_LINK_OBJECTS"' "$WRAPPER"
+grep -Fq 'WEB_LINK_OBJECTS="$TLS_PROVIDER_OBJECT:$CRYPTO_PROVIDER"' "$WRAPPER"
+grep -Fq 'tls_provider_object_sha256=$TLS_PROVIDER_SHA256' "$WRAPPER"
+grep -Fq 'archive_sha256=$RUNTIME_ARCHIVE_SHA256' "$WRAPPER"
+grep -Fq 'runtime_source_tree_sha256=$RUNTIME_SOURCE_TREE_SHA256' "$WRAPPER"
+grep -Fq 'tls_provider_source_sha256=$TLS_PROVIDER_SOURCE_SHA256' "$WRAPPER"
+grep -Fq 'crypto_provider_sha256=$CRYPTO_PROVIDER_SHA256' "$WRAPPER"
+
+# Prove the exact object is sufficient as a direct link-plan input without
+# invoking the expensive Simple web closure.
+cat >"$probe_dir/probe.c" <<'EOF'
+#include <stdint.h>
+extern int64_t rt_byte_char(int64_t);
+extern const char *rt_wire_to_hex(const char *);
+extern const char *rt_hex_to_wire(const char *);
+extern int64_t rt_random_i64(void);
+int main(void) {
+    (void)rt_wire_to_hex("");
+    (void)rt_hex_to_wire("");
+    (void)rt_random_i64();
+    return rt_byte_char(65) == 65 ? 0 : 1;
+}
+EOF
+"$HOST_CC" "$probe_dir/probe.c" "$PROVIDER" "$CRYPTO_PROVIDER" -o "$probe_dir/probe"
+
+echo "PASS — $source_count source file(s), $symbol_count required symbol(s) checked, manifest-bound TLS link succeeded"

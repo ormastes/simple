@@ -1,0 +1,243 @@
+"""Pure Git OID changeset freshness evaluation and Caret worktree overlay resolution."""
+
+use std.common.traceability.model.{trace_sorted_ids}
+
+pub struct GitOidV1:
+    value: text
+
+pub enum GitFileChangeKindV1:
+    Added
+    Modified
+    Deleted
+    Renamed
+
+pub struct GitChangedFileV1:
+    path: text
+    change_kind: GitFileChangeKindV1
+
+pub struct GitChangesetV1:
+    base_oid: GitOidV1
+    head_oid: GitOidV1
+    merge_base_oid: GitOidV1
+    changed_files: [GitChangedFileV1]
+
+pub enum TraceFreshnessStateV1:
+    Fresh
+    StaleChangedInputs
+    StaleBaseMoved
+
+pub struct TraceChangesetFreshnessReportV1:
+    snapshot_oid: GitOidV1
+    head_oid: GitOidV1
+    state: TraceFreshnessStateV1
+    affected_paths: [text]
+
+pub struct CaretWorktreeEntryV1:
+    worktree_id: text
+    root_path: text
+    branch_name: text
+    head_oid: GitOidV1
+    dirty_paths: [text]
+
+pub enum TraceOverlayPathStateV1:
+    InheritedBase
+    OverlaidDirty
+    OverlaidAdded
+
+pub struct TraceWorktreeOverlayEntryV1:
+    path: text
+    state: TraceOverlayPathStateV1
+
+pub struct TraceWorktreeOverlayResolutionV1:
+    worktree_id: text
+    branch_name: text
+    head_oid: GitOidV1
+    entries: [TraceWorktreeOverlayEntryV1]
+    freshness: TraceFreshnessStateV1
+
+pub fn git_file_change_kind_name_v1(kind: GitFileChangeKindV1) -> text:
+    match kind:
+        case GitFileChangeKindV1.Added: "added"
+        case GitFileChangeKindV1.Modified: "modified"
+        case GitFileChangeKindV1.Deleted: "deleted"
+        case GitFileChangeKindV1.Renamed: "renamed"
+
+pub fn trace_freshness_state_name_v1(state: TraceFreshnessStateV1) -> text:
+    match state:
+        case TraceFreshnessStateV1.Fresh: "fresh"
+        case TraceFreshnessStateV1.StaleChangedInputs: "stale_changed_inputs"
+        case TraceFreshnessStateV1.StaleBaseMoved: "stale_base_moved"
+
+pub fn trace_overlay_path_state_name_v1(state: TraceOverlayPathStateV1) -> text:
+    match state:
+        case TraceOverlayPathStateV1.InheritedBase: "inherited_base"
+        case TraceOverlayPathStateV1.OverlaidDirty: "overlaid_dirty"
+        case TraceOverlayPathStateV1.OverlaidAdded: "overlaid_added"
+
+pub fn git_oid_parse_v1(raw: text) -> Result<GitOidV1, text>:
+    """Parse a 40-char (SHA-1) or 64-char (SHA-256) lowercase hex Git OID."""
+    val trimmed = raw.trim()
+    val n = trimmed.byte_len()
+    if n != 40 and n != 64:
+        return Err("GIT_OID_INVALID: " + raw)
+    var i = 0
+    while i < n:
+        val b = trimmed.byte_at(i).to_i64()
+        val is_digit = b >= 48 and b <= 57
+        val is_lower_hex = b >= 97 and b <= 102
+        if not is_digit and not is_lower_hex:
+            return Err("GIT_OID_INVALID: " + raw)
+        i = i + 1
+    Ok(GitOidV1(value: trimmed))
+
+fn _intersect_changed_tracked(changed_files: [GitChangedFileV1], tracked_paths: [text]) -> [text]:
+    var matched: [text] = []
+    for cf in changed_files:
+        if tracked_paths.contains(cf.path) and not matched.contains(cf.path):
+            matched.push(cf.path)
+    trace_sorted_ids(matched)
+
+pub fn trace_evaluate_changeset_freshness_v1(
+    snapshot_oid: GitOidV1,
+    changeset: GitChangesetV1,
+    tracked_paths: [text]
+) -> TraceChangesetFreshnessReportV1:
+    """Evaluate trace snapshot freshness against a Git changeset and tracked input paths."""
+    if snapshot_oid.value == changeset.head_oid.value:
+        return TraceChangesetFreshnessReportV1(
+            snapshot_oid: snapshot_oid,
+            head_oid: changeset.head_oid,
+            state: TraceFreshnessStateV1.Fresh,
+            affected_paths: []
+        )
+
+    val affected = _intersect_changed_tracked(changeset.changed_files, tracked_paths)
+    val at_base = snapshot_oid.value == changeset.base_oid.value or snapshot_oid.value == changeset.merge_base_oid.value
+    if at_base:
+        val state = if affected.len() == 0: TraceFreshnessStateV1.Fresh else: TraceFreshnessStateV1.StaleChangedInputs
+        return TraceChangesetFreshnessReportV1(
+            snapshot_oid: snapshot_oid,
+            head_oid: changeset.head_oid,
+            state: state,
+            affected_paths: affected
+        )
+
+    TraceChangesetFreshnessReportV1(
+        snapshot_oid: snapshot_oid,
+        head_oid: changeset.head_oid,
+        state: TraceFreshnessStateV1.StaleBaseMoved,
+        affected_paths: affected
+    )
+
+fn _is_invalid_worktree_path(path: text) -> bool:
+    val trimmed = path.trim()
+    if trimmed == "":
+        return true
+    val normalized = trimmed.replace("\\", "/")
+    val segments = normalized.split("/")
+    for seg in segments:
+        if seg == "..":
+            return true
+    false
+
+pub fn trace_resolve_worktree_overlay_v1(
+    base_tracked_paths: [text],
+    worktrees: [CaretWorktreeEntryV1],
+    target_worktree_id: text
+) -> Result<TraceWorktreeOverlayResolutionV1, text>:
+    """Resolve sorted Caret worktree overlay entries and freshness for a target worktree."""
+    for bp in base_tracked_paths:
+        if _is_invalid_worktree_path(bp):
+            return Err("WORKTREE_INVALID_PATH: " + bp)
+
+    var seen_ids: [text] = []
+    var target_opt: CaretWorktreeEntryV1? = None
+    for wt in worktrees:
+        if seen_ids.contains(wt.worktree_id):
+            return Err("WORKTREE_DUPLICATE_ID: " + wt.worktree_id)
+        seen_ids.push(wt.worktree_id)
+        if _is_invalid_worktree_path(wt.root_path):
+            return Err("WORKTREE_INVALID_PATH: " + wt.root_path)
+        for dp in wt.dirty_paths:
+            if _is_invalid_worktree_path(dp):
+                return Err("WORKTREE_INVALID_PATH: " + dp)
+        if wt.worktree_id == target_worktree_id:
+            target_opt = Some(wt)
+
+    match target_opt:
+        case None:
+            return Err("WORKTREE_NOT_FOUND: " + target_worktree_id)
+        case Some(target):
+            var all_paths: [text] = []
+            for p in base_tracked_paths:
+                if not all_paths.contains(p):
+                    all_paths.push(p)
+            for p in target.dirty_paths:
+                if not all_paths.contains(p):
+                    all_paths.push(p)
+            val sorted_paths = trace_sorted_ids(all_paths)
+
+            var entries: [TraceWorktreeOverlayEntryV1] = []
+            var has_overlay = false
+            for p in sorted_paths:
+                val in_base = base_tracked_paths.contains(p)
+                val in_dirty = target.dirty_paths.contains(p)
+                var path_state = TraceOverlayPathStateV1.InheritedBase
+                if in_base and in_dirty:
+                    path_state = TraceOverlayPathStateV1.OverlaidDirty
+                    has_overlay = true
+                elif in_dirty:
+                    path_state = TraceOverlayPathStateV1.OverlaidAdded
+                    has_overlay = true
+                entries.push(TraceWorktreeOverlayEntryV1(path: p, state: path_state))
+
+            val freshness = if has_overlay: TraceFreshnessStateV1.StaleChangedInputs else: TraceFreshnessStateV1.Fresh
+            Ok(TraceWorktreeOverlayResolutionV1(
+                worktree_id: target.worktree_id,
+                branch_name: target.branch_name,
+                head_oid: target.head_oid,
+                entries: entries,
+                freshness: freshness
+            ))
+
+fn _freshness_sdn_esc(v: text) -> text:
+    v.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ")
+
+pub fn trace_changeset_freshness_to_sdn_v1(report: TraceChangesetFreshnessReportV1) -> text:
+    """Serialize a TraceChangesetFreshnessReportV1 to deterministic SDN."""
+    val sorted_paths = trace_sorted_ids(report.affected_paths)
+    val state_s = trace_freshness_state_name_v1(report.state)
+    var out = "changeset_freshness:\n"
+    out = out + "  schema: \"simple.trace-changeset-freshness/v1\"\n"
+    out = out + "  snapshot_oid: \"{_freshness_sdn_esc(report.snapshot_oid.value)}\"\n"
+    out = out + "  head_oid: \"{_freshness_sdn_esc(report.head_oid.value)}\"\n"
+    out = out + "  state: \"{_freshness_sdn_esc(state_s)}\"\n"
+    out = out + "  affected_count: {sorted_paths.len()}\n"
+    out = out + "affected_paths |path|\n"
+    for p in sorted_paths:
+        out = out + "  \"{_freshness_sdn_esc(p)}\"\n"
+    out
+
+pub fn trace_worktree_overlay_to_sdn_v1(res: TraceWorktreeOverlayResolutionV1) -> text:
+    """Serialize a TraceWorktreeOverlayResolutionV1 to deterministic SDN."""
+    val freshness_s = trace_freshness_state_name_v1(res.freshness)
+    var out = "worktree_overlay:\n"
+    out = out + "  schema: \"simple.trace-worktree-overlay/v1\"\n"
+    out = out + "  worktree_id: \"{_freshness_sdn_esc(res.worktree_id)}\"\n"
+    out = out + "  branch_name: \"{_freshness_sdn_esc(res.branch_name)}\"\n"
+    out = out + "  head_oid: \"{_freshness_sdn_esc(res.head_oid.value)}\"\n"
+    out = out + "  freshness: \"{_freshness_sdn_esc(freshness_s)}\"\n"
+    out = out + "  entry_count: {res.entries.len()}\n"
+    out = out + "entries |path, state|\n"
+    for entry in res.entries:
+        val state_s = trace_overlay_path_state_name_v1(entry.state)
+        out = out + "  \"{_freshness_sdn_esc(entry.path)}\", \"{_freshness_sdn_esc(state_s)}\"\n"
+    out
+
+export GitOidV1, GitFileChangeKindV1, GitChangedFileV1, GitChangesetV1
+export TraceFreshnessStateV1, TraceChangesetFreshnessReportV1
+export CaretWorktreeEntryV1, TraceOverlayPathStateV1
+export TraceWorktreeOverlayEntryV1, TraceWorktreeOverlayResolutionV1
+export git_file_change_kind_name_v1, trace_freshness_state_name_v1, trace_overlay_path_state_name_v1
+export git_oid_parse_v1, trace_evaluate_changeset_freshness_v1, trace_resolve_worktree_overlay_v1
+export trace_changeset_freshness_to_sdn_v1, trace_worktree_overlay_to_sdn_v1

@@ -1,0 +1,470 @@
+# Versioned frontend/backend pair admission, BackendPortV1 compatibility,
+# and retained-domain-IR dispatch (DSL Plugin Plan M6, §11).
+
+use compiler.common.backend_plugin.model.{
+    BACKEND_PLUGIN_ABI_VERSION_V1, BACKEND_PLUGIN_DESCRIPTOR_MIN_SIZE_V1,
+    BackendRole, BackendCapability, BackendPluginRequestV1, BackendPluginDescriptorV1,
+    backend_plugin_vtable_v1_all_operations, backend_plugin_is_bridge_projected_v2
+}
+use compiler.common.backend_plugin.receipt.{
+    BackendPluginError, backend_plugin_receipt, validate_backend_plugin_request
+}
+use compiler.common.backend_plugin.pairing.{
+    OutputIrRouteKind, FrontendOutputRole, PairAdmissionStage, PairAdmissionMode,
+    RetainedDomainIrRouteV1, BackendDomainIrCapabilityV1,
+    FrontendOutputContractV1, TargetProbeEvidenceV1,
+    PairAdmissionError, FrontendBackendPairReceiptV1,
+    backend_domain_ir_capability_from_v1_descriptor,
+    frontend_output_contract_retained_domain_ir_v1,
+    admit_frontend_backend_pair_v1,
+    verify_pair_receipt_pre_emission_v1
+}
+use compiler.backend.backend.backend_types.{
+    BackendKind, CompileError, compileerror_backend_error
+}
+use compiler.backend.backend_port.{
+    BACKEND_PORT_IFACE_NAME, BACKEND_PORT_IFACE_MAJOR, BACKEND_PORT_IFACE_DIGEST,
+    BackendDescV1, BackendPortV1, CodegenParamsV1
+}
+use compiler.backend.codegen_types.{CodegenOutput}
+use compiler.mir.mir_instructions.{MirModule}
+use compiler.mir.portable_mir_module_codec_v1.{PORTABLE_MIR_ABI_DIGEST_V1}
+use compiler.mir.vhdl_catalog_request_v1.{
+    VhdlCatalogRequestV1, VHDL_CATALOG_REQUEST_SCHEMA_V1, vhdl_catalog_request_encode_v1
+}
+use compiler.backend.backend_plugin.registry.{
+    BUILTIN_MIR_ABI_DIGEST_V1, BUILTIN_SESSION_HANDLE,
+    backend_request_with_default_name, resolve_builtin_backend
+}
+use compiler.backend.backend_plugin.session.{BackendSession}
+use compiler.backend.backend_plugin.dynamic_loader.{
+    DynamicBackendPluginLease, load_dynamic_backend_plugin_lease
+}
+use compiler.backend.backend_plugin.dynamic_adapter.{DynamicBackendAdapter}
+use compiler.backend.backend_plugin.builtin_adapter.{
+    BuiltinBackendCompileAdapter, create_builtin_backend_compile_adapter
+}
+use compiler.backend.backend_plugin.loader.{
+    dynamic_backend_descriptor_v1, dynamic_backend_plugin_error_v1
+}
+use compiler.backend.backend_plugin.target_context_v2.{
+    backend_plugin_attested_target_context_v2,
+    upgrade_builtin_target_context_with_attestation_v2
+}
+
+pub val VHDL_CATALOG_IR_SCHEMA_ID_V1: text = "simple.hwir.vhdl_catalog"
+pub val VHDL_CATALOG_IR_SCHEMA_VERSION_V1: i64 = 1
+pub val VHDL_CATALOG_IR_SCHEMA_DIGEST_V1: text = VHDL_CATALOG_REQUEST_SCHEMA_V1
+pub val VHDL_CATALOG_OP_COMPILE_V1: text = "compile_vhdl_catalog"
+
+@allow(primitive_api)  # reason: retained domain IR envelope carries canonical i64 schema_version matching RetainedDomainIrRouteV1
+pub struct RetainedDomainIrEnvelopeV1:
+    schema_id: text
+    schema_version: i64
+    schema_digest: text
+    domain_op: text
+    payload: [u8]
+    diagnostic_context: text
+
+impl RetainedDomainIrEnvelopeV1:
+    @allow(primitive_api)  # reason: wraps portable VHDL catalog codec error text
+    pub static fn from_vhdl_catalog(
+        catalog: VhdlCatalogRequestV1
+    ) -> Result<RetainedDomainIrEnvelopeV1, text>:
+        val encoded = vhdl_catalog_request_encode_v1(catalog)?
+        Ok(RetainedDomainIrEnvelopeV1(
+            schema_id: VHDL_CATALOG_IR_SCHEMA_ID_V1,
+            schema_version: VHDL_CATALOG_IR_SCHEMA_VERSION_V1,
+            schema_digest: VHDL_CATALOG_IR_SCHEMA_DIGEST_V1,
+            domain_op: VHDL_CATALOG_OP_COMPILE_V1,
+            payload: encoded,
+            diagnostic_context: catalog.design_name))
+
+    @allow(primitive_api)  # reason: returns Result<bool, PairAdmissionError> consistent with verify_pair_receipt_pre_emission_v1
+    pub fn validate_against_contract(
+        contract: FrontendOutputContractV1
+    ) -> Result<bool, PairAdmissionError>:
+        if contract.route_kind.name() != OutputIrRouteKind.RetainedDomainIr.name():
+            return Err(PairAdmissionError.UnsupportedIrRoute(
+                "retained domain IR envelope requires a RetainedDomainIr frontend contract"))
+        if self.schema_id != contract.ir_schema_id or self.schema_digest != contract.ir_schema_digest:
+            return Err(PairAdmissionError.IncompatibleIrSchema(
+                "retained domain IR envelope '" + self.schema_id + ":" + self.schema_digest
+                    + "' differs from contract '" + contract.ir_schema_id + ":" + contract.ir_schema_digest + "'"))
+        if self.schema_version != contract.ir_schema_version:
+            return Err(PairAdmissionError.IncompatibleIrVersion(
+                "retained domain IR envelope version " + self.schema_version.to_string()
+                    + " differs from contract version " + contract.ir_schema_version.to_string()))
+        if self.domain_op == "":
+            return Err(PairAdmissionError.MissingDomainOp(
+                "retained domain IR envelope requires a non-empty domain_op"))
+        if contract.required_domain_ops.len() > 0 and not contract.required_domain_ops.contains(self.domain_op):
+            return Err(PairAdmissionError.MissingDomainOp(
+                "retained domain IR operation '" + self.domain_op
+                    + "' is not in contract required_domain_ops"))
+        if self.payload.len() == 0:
+            return Err(PairAdmissionError.IncompatibleIrSchema(
+                "retained domain IR envelope payload must not be empty"))
+        Ok(true)
+
+@allow(primitive_api)  # reason: probe requirement flag projects the canonical VHDL HWIR retained-domain-IR contract
+@allow(bare_bool)  # reason: requires_environment_probe flag directly configures contract probe policy
+pub fn vhdl_retained_domain_ir_frontend_contract_v1(
+    requires_environment_probe: bool = false
+) -> FrontendOutputContractV1:
+    frontend_output_contract_retained_domain_ir_v1(
+        "simple.domain.vhdl",
+        "1.0.0",
+        "simple.domain.vhdl.hwir",
+        FrontendOutputRole.HardwareArtifact,
+        VHDL_CATALOG_IR_SCHEMA_ID_V1,
+        VHDL_CATALOG_IR_SCHEMA_VERSION_V1,
+        VHDL_CATALOG_IR_SCHEMA_DIGEST_V1,
+        [BackendCapability.SourceEmit],
+        [VHDL_CATALOG_OP_COMPILE_V1],
+        requires_environment_probe)
+
+pub fn vhdl_retained_domain_ir_capability_v1() -> BackendDomainIrCapabilityV1:
+    BackendDomainIrCapabilityV1(
+        supports_normal_mir: true,
+        normal_mir_digests: [PORTABLE_MIR_ABI_DIGEST_V1],
+        retained_ir_routes: [
+            RetainedDomainIrRouteV1(
+                schema_id: VHDL_CATALOG_IR_SCHEMA_ID_V1,
+                schema_version: VHDL_CATALOG_IR_SCHEMA_VERSION_V1,
+                schema_digest: VHDL_CATALOG_IR_SCHEMA_DIGEST_V1,
+                supported_roles: [FrontendOutputRole.HardwareArtifact, FrontendOutputRole.SourceEmit],
+                supported_ops: [VHDL_CATALOG_OP_COMPILE_V1])
+        ],
+        supported_output_roles: [FrontendOutputRole.HardwareArtifact, FrontendOutputRole.SourceEmit])
+
+fn _map_backend_error_to_pair_error(error: BackendPluginError) -> PairAdmissionError:
+    match error:
+        case BackendPluginError.TargetUnsupported(detail):
+            PairAdmissionError.UnsupportedTarget(detail)
+        case BackendPluginError.CapabilityMismatch(detail):
+            PairAdmissionError.MissingCapability(detail)
+        case BackendPluginError.MirDigestMismatch(detail):
+            PairAdmissionError.IncompatibleIrSchema(detail)
+        case BackendPluginError.RoleUnsupported(detail):
+            PairAdmissionError.IncompatibleOutputRole(detail)
+        case _("remaining BackendPluginError variants map directly into BackendRejected"):
+            PairAdmissionError.BackendRejected(error)
+
+fn _has_backend_role(roles: [BackendRole], role: BackendRole) -> bool:
+    for existing in roles:
+        if existing.name() == role.name():
+            return true
+    false
+
+fn _has_backend_cap(caps: [BackendCapability], cap: BackendCapability) -> bool:
+    for existing in caps:
+        if existing.name() == cap.name():
+            return true
+    false
+
+fn _has_output_role_v1(roles: [FrontendOutputRole], role: FrontendOutputRole) -> bool:
+    for existing in roles:
+        if existing.name() == role.name():
+            return true
+    false
+
+pub fn backend_port_v1_capability_v1(
+    port: BackendPortV1
+) -> Result<(BackendPluginDescriptorV1, BackendDomainIrCapabilityV1), PairAdmissionError>:
+    if port.iface.name != BACKEND_PORT_IFACE_NAME:
+        return Err(PairAdmissionError.IncompatibleIrSchema(
+            "BackendPortV1 interface name mismatch: " + port.iface.name))
+    if port.iface.major != BACKEND_PORT_IFACE_MAJOR:
+        return Err(PairAdmissionError.BackendRejected(
+            BackendPluginError.AbiMismatch(
+                "BackendPortV1 major version mismatch: " + port.iface.major.to_string())))
+    if port.iface.abi_digest != BACKEND_PORT_IFACE_DIGEST:
+        return Err(PairAdmissionError.IncompatibleIrSchema(
+            "BackendPortV1 interface digest mismatch"))
+    val desc: BackendDescV1 = port.describe_fn()
+    if desc.name == "":
+        return Err(PairAdmissionError.WrongProviderIdentity(
+            "BackendPortV1 descriptor name must not be empty"))
+    var roles: [BackendRole] = []
+    var caps: [BackendCapability] = []
+    var output_roles: [FrontendOutputRole] = []
+    for cap_name in desc.capabilities:
+        if not port.supports_fn(cap_name):
+            continue
+        match cap_name:
+            case "execute":
+                if not _has_backend_role(roles, BackendRole.InterpreterJit):
+                    roles.push(BackendRole.InterpreterJit)
+                if not _has_backend_cap(caps, BackendCapability.JitExecute):
+                    caps.push(BackendCapability.JitExecute)
+                if not _has_output_role_v1(output_roles, FrontendOutputRole.JitExecute):
+                    output_roles.push(FrontendOutputRole.JitExecute)
+            case "emit-object":
+                if not _has_backend_role(roles, BackendRole.CompilerAot):
+                    roles.push(BackendRole.CompilerAot)
+                if not _has_backend_cap(caps, BackendCapability.ObjectEmit):
+                    caps.push(BackendCapability.ObjectEmit)
+                if not _has_output_role_v1(output_roles, FrontendOutputRole.CodegenObject):
+                    output_roles.push(FrontendOutputRole.CodegenObject)
+            case "emit-source":
+                if not _has_backend_role(roles, BackendRole.CompilerAot):
+                    roles.push(BackendRole.CompilerAot)
+                if not _has_backend_cap(caps, BackendCapability.SourceEmit):
+                    caps.push(BackendCapability.SourceEmit)
+                if not _has_output_role_v1(output_roles, FrontendOutputRole.SourceEmit):
+                    output_roles.push(FrontendOutputRole.SourceEmit)
+            case "emit-gpu":
+                if not _has_backend_role(roles, BackendRole.CompilerAot):
+                    roles.push(BackendRole.CompilerAot)
+                if not _has_backend_cap(caps, BackendCapability.GpuEmit):
+                    caps.push(BackendCapability.GpuEmit)
+                if not _has_output_role_v1(output_roles, FrontendOutputRole.GpuKernelEmit):
+                    output_roles.push(FrontendOutputRole.GpuKernelEmit)
+            case "emit-hdl":
+                if not _has_backend_role(roles, BackendRole.CompilerAot):
+                    roles.push(BackendRole.CompilerAot)
+                if not _has_backend_cap(caps, BackendCapability.SourceEmit):
+                    caps.push(BackendCapability.SourceEmit)
+                if not _has_output_role_v1(output_roles, FrontendOutputRole.HardwareArtifact):
+                    output_roles.push(FrontendOutputRole.HardwareArtifact)
+            case "emit-proof":
+                if not _has_backend_role(roles, BackendRole.CompilerAot):
+                    roles.push(BackendRole.CompilerAot)
+                if not _has_backend_cap(caps, BackendCapability.SourceEmit):
+                    caps.push(BackendCapability.SourceEmit)
+                if not _has_output_role_v1(output_roles, FrontendOutputRole.ProofModelCheck):
+                    output_roles.push(FrontendOutputRole.ProofModelCheck)
+            case _("unknown BackendPortV1 capability string is skipped without error"):
+                val _ignored_cap = true
+    val build_id = if desc.cache_id != "": desc.cache_id else: "port-v1-" + desc.name
+    val descriptor = BackendPluginDescriptorV1(
+        BACKEND_PLUGIN_ABI_VERSION_V1,
+        BACKEND_PLUGIN_DESCRIPTOR_MIN_SIZE_V1,
+        desc.name,
+        "port-v1",
+        build_id,
+        BUILTIN_MIR_ABI_DIGEST_V1,
+        roles,
+        desc.targets,
+        caps,
+        backend_plugin_vtable_v1_all_operations())
+    val domain_caps = BackendDomainIrCapabilityV1(
+        supports_normal_mir: true,
+        normal_mir_digests: [BUILTIN_MIR_ABI_DIGEST_V1, PORTABLE_MIR_ABI_DIGEST_V1],
+        retained_ir_routes: [],
+        supported_output_roles: output_roles)
+    Ok((descriptor, domain_caps))
+
+pub fn admit_backend_pair_for_port_v1(
+    port: BackendPortV1,
+    frontend: FrontendOutputContractV1,
+    request: BackendPluginRequestV1,
+    probe: TargetProbeEvidenceV1,
+    mode: PairAdmissionMode = PairAdmissionMode.RequireFinal
+) -> Result<FrontendBackendPairReceiptV1, PairAdmissionError>:
+    val (descriptor, domain_caps) = backend_port_v1_capability_v1(port)?
+    admit_frontend_backend_pair_v1(
+        frontend, request, descriptor, domain_caps, probe, "static-port-v1", mode)
+
+pub fn run_paired_backend_port_v1(
+    port: BackendPortV1,
+    receipt: FrontendBackendPairReceiptV1,
+    frontend: FrontendOutputContractV1,
+    params: CodegenParamsV1,
+    module: MirModule
+) -> Result<CodegenOutput, CompileError>:
+    val (descriptor, _domain_caps) = match backend_port_v1_capability_v1(port):
+        case Err(error):
+            return Err(compileerror_backend_error(
+                BackendKind.Compiler, error.code() + ": " + error.diagnostic()))
+        case Ok(value):
+            value
+    val _port_verified = verify_pair_receipt_pre_emission_v1(
+        receipt, frontend, descriptor.provider_identity, params.target)
+    match _port_verified:
+        case Err(error):
+            return Err(compileerror_backend_error(
+                BackendKind.Compiler, error.code() + ": " + error.diagnostic()))
+        case Ok(_):
+            val _port_ok = true
+    if receipt.route_kind.name() != OutputIrRouteKind.NormalMir.name():
+        return Err(compileerror_backend_error(
+            BackendKind.Compiler,
+            "PAIR_IR_ROUTE_UNSUPPORTED: BackendPortV1 accepts only normal MIR emission"))
+    port.run_fn(params, module)
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in load_paired_backend_v1", reviewers: ["ormastes", "opus-review"], capabilities: ["raw_ptr", "ffi"])
+pub fn load_paired_backend_v1(
+    frontend: FrontendOutputContractV1,
+    request: BackendPluginRequestV1,
+    backend_caps: BackendDomainIrCapabilityV1?,
+    probe: TargetProbeEvidenceV1,
+    mode: PairAdmissionMode = PairAdmissionMode.RequireFinal
+) -> Result<BackendSession, PairAdmissionError>:
+    val effective_request = backend_request_with_default_name(request)
+    if effective_request.has_plugin_path:
+        match validate_backend_plugin_request(effective_request):
+            case Err(error): return Err(_map_backend_error_to_pair_error(error))
+            case Ok(_): val _req_ok = true
+        if effective_request.features.len() > 0:
+            return Err(PairAdmissionError.BackendRejected(
+                BackendPluginError.ProviderRejected(
+                    "dynamic V1 backend provider has no capability attestation for requested CPU features")))
+        val loaded = unsafe(capabilities: [ffi, raw_ptr]):
+            load_dynamic_backend_plugin_lease(effective_request.plugin_path)
+        var lease = match loaded:
+            case Ok(value): value
+            case Err(error):
+                return Err(PairAdmissionError.BackendRejected(
+                    dynamic_backend_plugin_error_v1(error)))
+        val descriptor = match dynamic_backend_descriptor_v1(effective_request, lease):
+            case Ok(value): value
+            case Err(error):
+                _ = lease.close()
+                return Err(_map_backend_error_to_pair_error(error))
+        val effective_caps = match backend_caps:
+            case Some(explicit_caps): explicit_caps
+            case None: backend_domain_ir_capability_from_v1_descriptor(descriptor)
+        val pair_receipt = match admit_frontend_backend_pair_v1(
+            frontend, effective_request, descriptor, effective_caps,
+            probe, "dynamic-v1", mode):
+            case Ok(value): value
+            case Err(error):
+                _ = lease.close()
+                return Err(error)
+        val backend_receipt = backend_plugin_receipt(descriptor, effective_request)
+        val adapter = DynamicBackendAdapter(
+            provider_path: lease.provider_path, request: effective_request,
+            lease: lease, closed: false)
+        return Ok(BackendSession.dynamic_admitted_paired(
+            descriptor, effective_request, backend_receipt, pair_receipt, adapter, 1))
+    val descriptor = match resolve_builtin_backend(effective_request):
+        case Ok(value): value
+        case Err(error): return Err(_map_backend_error_to_pair_error(error))
+    val effective_caps = match backend_caps:
+        case Some(explicit_caps): explicit_caps
+        case None: backend_domain_ir_capability_from_v1_descriptor(descriptor)
+    val pair_receipt = admit_frontend_backend_pair_v1(
+        frontend, effective_request, descriptor, effective_caps,
+        probe, "static-builtin", mode)?
+    val backend_receipt = backend_plugin_receipt(descriptor, effective_request)
+    val adapter = match create_builtin_backend_compile_adapter(effective_request):
+        case Ok(value): value
+        case Err(error): return Err(_map_backend_error_to_pair_error(error))
+    Ok(BackendSession.admitted_paired(
+        descriptor, effective_request, backend_receipt, pair_receipt,
+        adapter, BUILTIN_SESSION_HANDLE))
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in load_paired_backend_with_descriptor_v2", reviewers: ["ormastes", "opus-review"], capabilities: ["raw_ptr", "ffi"])
+pub fn load_paired_backend_with_descriptor_v2(
+    frontend: FrontendOutputContractV1,
+    request: BackendPluginRequestV1,
+    descriptor: BackendPluginDescriptorV1,
+    backend_caps: BackendDomainIrCapabilityV1?,
+    probe: TargetProbeEvidenceV1,
+    mode: PairAdmissionMode = PairAdmissionMode.RequireFinal
+) -> Result<BackendSession, PairAdmissionError>:
+    val effective_request = backend_request_with_default_name(request)
+    if backend_plugin_is_bridge_projected_v2(descriptor):
+        return Err(PairAdmissionError.BackendRejected(
+            BackendPluginError.ProviderRejected(
+                "synthetic bridge descriptor cannot be admitted as a provider descriptor")))
+    val attested_ctx = match backend_plugin_attested_target_context_v2(
+        effective_request, descriptor):
+        case Err(error): return Err(_map_backend_error_to_pair_error(error))
+        case Ok(value): value
+    val effective_caps = match backend_caps:
+        case Some(explicit_caps): explicit_caps
+        case None: backend_domain_ir_capability_from_v1_descriptor(descriptor)
+    val origin = if effective_request.has_plugin_path: "dynamic-descriptor-v2" else: "static-descriptor-v2"
+    val pair_receipt = admit_frontend_backend_pair_v1(
+        frontend, effective_request, descriptor, effective_caps,
+        probe, origin, mode)?
+    val backend_receipt = backend_plugin_receipt(descriptor, effective_request)
+    if effective_request.has_plugin_path:
+        val loaded = unsafe(capabilities: [ffi, raw_ptr]):
+            load_dynamic_backend_plugin_lease(effective_request.plugin_path)
+        var lease = match loaded:
+            case Ok(value): value
+            case Err(error):
+                return Err(PairAdmissionError.BackendRejected(
+                    dynamic_backend_plugin_error_v1(error)))
+        if lease.build_id != descriptor.build_id:
+            _ = lease.close()
+            return Err(PairAdmissionError.BackendRejected(
+                BackendPluginError.ProviderRejected(
+                    "admitted descriptor build_id does not match staged dynamic provider digest")))
+        val adapter = DynamicBackendAdapter(
+            provider_path: lease.provider_path, request: effective_request,
+            lease: lease, closed: false)
+        return Ok(BackendSession.dynamic_admitted_paired(
+            descriptor, effective_request, backend_receipt, pair_receipt, adapter, 1))
+    val base_request = BackendPluginRequestV1(
+        effective_request.role,
+        effective_request.backend_name,
+        effective_request.target,
+        effective_request.cpu,
+        [],
+        effective_request.optimization,
+        effective_request.mir_abi_digest,
+        effective_request.required_capabilities,
+        effective_request.plugin_path,
+        effective_request.has_plugin_path)
+    val base_adapter = match create_builtin_backend_compile_adapter(base_request):
+        case Ok(value): value
+        case Err(error): return Err(_map_backend_error_to_pair_error(error))
+    val upgraded_context = match upgrade_builtin_target_context_with_attestation_v2(
+        base_adapter.target_context, base_adapter.kind, attested_ctx):
+        case Ok(value): value
+        case Err(error): return Err(_map_backend_error_to_pair_error(error))
+    val adapter = BuiltinBackendCompileAdapter(
+        kind: base_adapter.kind, target_context: upgraded_context)
+    Ok(BackendSession.admitted_paired(
+        descriptor, effective_request, backend_receipt, pair_receipt,
+        adapter, BUILTIN_SESSION_HANDLE))
+
+@representation_boundary(kind: "ffi", reason: "Retained dynamic provider pinned across retained-domain-IR callback", reviewers: ["ormastes", "opus-review"], capabilities: ["raw_ptr", "ffi"])
+pub fn session_compile_retained_domain_ir_v1(
+    session: BackendSession,
+    contract: FrontendOutputContractV1,
+    envelope: RetainedDomainIrEnvelopeV1,
+    handler: fn(RetainedDomainIrEnvelopeV1) -> Result<CodegenOutput, CompileError>
+) -> Result<CodegenOutput, CompileError>:
+    if session.closed:
+        return Err(compileerror_backend_error(BackendKind.Compiler, "backend session is closed"))
+    if session.cancelled:
+        return Err(compileerror_backend_error(BackendKind.Compiler, "backend session is cancelled"))
+    val pair_receipt = match session.pair_receipt:
+        case Some(value): value
+        case None:
+            return Err(compileerror_backend_error(
+                BackendKind.Compiler,
+                "PAIR_IR_ROUTE_UNSUPPORTED: retained domain IR requires an admitted pair receipt"))
+    match verify_pair_receipt_pre_emission_v1(
+        pair_receipt, contract, session.descriptor.provider_identity, session.request.target):
+        case Err(error):
+            return Err(compileerror_backend_error(
+                BackendKind.Compiler, error.code() + ": " + error.diagnostic()))
+        case Ok(_):
+            val _receipt_ok = true
+    match envelope.validate_against_contract(contract):
+        case Err(error):
+            return Err(compileerror_backend_error(
+                BackendKind.Compiler, error.code() + ": " + error.diagnostic()))
+        case Ok(_):
+            val _env_ok = true
+    if val dynamic = session.dynamic_adapter:
+        if dynamic.closed or not dynamic.lease.is_open():
+            return Err(compileerror_backend_error(
+                BackendKind.Compiler, "dynamic backend session is closed"))
+        val handle = unsafe(capabilities: [ffi, raw_ptr]):
+            dynamic.lease.begin_admitted_call()
+        if handle <= 0:
+            return Err(compileerror_backend_error(
+                BackendKind.Compiler, "dynamic backend session is closed"))
+        val emitted = handler(envelope)
+        unsafe(capabilities: [ffi, raw_ptr]):
+            dynamic.lease.end_admitted_call()
+        return emitted
+    handler(envelope)

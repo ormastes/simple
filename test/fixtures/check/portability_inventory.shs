@@ -1,0 +1,72 @@
+#!/bin/sh
+# Isolate hygiene traversal from other gates and from the developer checkout.
+set -eu
+cd "$(dirname "$0")/../../.."
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+mkdir -p "$tmp/scripts/check" "$tmp/scripts/audit" "$tmp/src/lib/one/two" "$tmp/doc/09_report" "$tmp/bin"
+guard=scripts/check/check-repo-hygiene.shs
+cp "$guard" "$tmp/$guard"
+cd "$tmp"
+for script in scripts/check/check-live-kms-security-workflow.shs scripts/check-workspace-root-guard.shs scripts/audit/numbered-artifact-guard.shs; do
+    echo 'exit 0' >"$script"
+done
+: >scripts/check/repo_hygiene_forbidden_extensions_baseline.txt
+: >doc/09_report/.gitkeep
+echo '# TODO fixture' >'src/a file.spl'
+export REAL_FIND=$(command -v find)
+cat >bin/find <<'FIND'
+#!/bin/sh
+"$REAL_FIND" "$@" || exit 7
+case " $* " in
+    *" $FAULT "*) touch hit; exit 9 ;;
+esac
+FIND
+chmod +x bin/find
+cases=0
+check() {
+    rc=0
+    FAULT=$1 PATH="$tmp/bin:$PATH" sh "$guard" >log 2>&1 || rc=$?
+    if [ "$rc" -ne "$2" ] || ! grep -F "$3" log >/dev/null; then
+        cat log >&2
+        echo "FAIL $1 expected $2 $3 got $rc" >&2
+        exit 1
+    fi
+    cases=$((cases + 1))
+}
+for fault in '*.py' '*.bash' '*.smf' '*.md' 'src/lib/' '*.pem' '*.spl'; do
+    check "$fault" 2 'nothing was checked'
+    test -e hit
+    rm hit
+done
+check none 0 'files=1 checked'
+grep -Fq 'TODOs/FIXMEs in src/: 1' log
+mkdir 'src/lib/one/bad Name'
+check none 1 'non-snake_case dir in src/lib/: src/lib/one/bad Name'
+rmdir 'src/lib/one/bad Name'
+packages=src/lib/unit_manifests
+unit=$packages/io-fs
+mkdir -p "$unit" scripts/check/lib_unit_graph
+echo 'order io-fs' >scripts/check/lib_unit_graph/unit_map.txt
+printf 'project:\n  name: std-io-fs\n' >"$unit/simple.sdn"
+check none 0 'files=1 checked'
+mkdir "$packages/bad-name"
+check none 1 'undeclared library unit'
+rmdir "$packages/bad-name"
+echo '  name: std-other' >>"$unit/simple.sdn"
+check none 1 'invalid library unit manifest'
+printf 'project:\n  name: std-io-fs\n' >"$unit/simple.sdn"
+printf 'project:\nother:\n  name: std-io-fs\n' >"$unit/simple.sdn"
+check none 1 'invalid library unit manifest'
+printf 'project:\n  name: std-io-fs\n' >"$unit/simple.sdn"
+echo source >"$unit/hidden.spl"
+check none 1 'unexpected library unit entry'
+rm "$unit/hidden.spl" "$unit/simple.sdn"
+check none 1 'invalid library unit manifest'
+ln -s ../../../../log "$unit/simple.sdn"
+check none 2 'unexpected library package entry type'
+rm "$unit/simple.sdn"
+rmdir "$unit"
+rm 'src/a file.spl'
+check none 2 'nothing was checked'
+echo "PASS — $cases hygiene inventory cases checked"

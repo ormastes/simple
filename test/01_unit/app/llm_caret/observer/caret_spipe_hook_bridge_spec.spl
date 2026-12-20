@@ -1,0 +1,172 @@
+# Purpose: verify Kimi/Antigravity provider adapters, hook_bridge normalization, and diagnostic_hook journal boundary.
+# @req REQ-SUE-011 CU-008
+
+use std.spec.*
+use app.llm_caret.json_helpers.{jo2, jp, js}
+use app.llm_caret.messaging.adapter.store.pure_sql_store.{PureSqlMessagingStore, StoredHookCorrelation}
+use app.llm_caret.messaging.adapter.agent.hook_bridge.{
+    normalize_hook_event, drain_hook_events,
+    kimi_hook_decision, antigravity_hook_decision
+}
+use app.llm_caret.observer.observation_builder.{ObserverEvent, ObserverEventKind}
+use app.llm_caret.observer.provider_adapters.{
+    provider_events, kimi_hook_events, antigravity_hook_events
+}
+use app.llm_caret.observer.observer_log.{
+    observer_reset, OBSERVER_HOOK_GENERATION
+}
+use app.llm_caret.observer.skill_enforcement_journal.{
+    SkillDeliveryState, SkillAccessMode, SkillEvidenceVerdict,
+    SkillAssignmentEntry, skill_journal_record_assignment,
+    skill_journal_live, skill_journal_inspector_rows, skill_journal_summary
+}
+
+fn _kinds(events: [ObserverEvent]) -> [ObserverEventKind]:
+    var out: [ObserverEventKind] = []
+    for e in events:
+        out = out + [e.kind]
+    out
+
+fn _assign(agent: text, provider_name: text, skill_name: text) -> SkillAssignmentEntry:
+    SkillAssignmentEntry(
+        assignment_id: "assign-" + agent,
+        run_id: "r-hook-1",
+        parent_id: "main",
+        agent_id: agent,
+        generation: OBSERVER_HOOK_GENERATION,
+        attempt: 1,
+        provider: provider_name,
+        module_name: "TestDB",
+        skill: skill_name,
+        required: true,
+        access_mode: SkillAccessMode.Managed,
+        delivery: SkillDeliveryState.Bound,
+        policy_rule: "testdb_case_lookup",
+        policy_digest: "d1",
+        superseded: false
+    )
+
+describe "Caret SPipe hook_bridge and provider adapters":
+    it "normalizes kimi hook decisions and keeps antigravity/agy distinct from gemini":
+        val k_pre = normalize_hook_event("kimi", "PreToolUse")
+        expect(k_pre.accepted).to_equal(true)
+        expect(k_pre.lifecycle_state).to_equal("running")
+        expect(kimi_hook_decision("pre_tool").lifecycle_state).to_equal("running")
+        expect(kimi_hook_decision("subagent_start").progress_kind).to_equal("subagent_join")
+        expect(kimi_hook_decision("SubagentStop").progress_kind).to_equal("subagent_stop")
+        expect(kimi_hook_decision("hook_timeout").lifecycle_state).to_equal("blocked")
+        expect(kimi_hook_decision("Stop").lifecycle_state).to_equal("completed")
+        expect(kimi_hook_decision("BogusKimiHook").accepted).to_equal(false)
+
+        val a_pre = normalize_hook_event("antigravity", "pre_tool")
+        expect(a_pre.accepted).to_equal(true)
+        expect(a_pre.lifecycle_state).to_equal("running")
+        val agy_child = normalize_hook_event("agy", "child_start")
+        expect(agy_child.accepted).to_equal(true)
+        expect(agy_child.progress_kind).to_equal("subagent_join")
+        expect(antigravity_hook_decision("child_stop").lifecycle_state).to_equal("idle")
+
+        # Distinct from gemini: antigravity/agy reject Gemini-only names, gemini rejects antigravity names.
+        expect(normalize_hook_event("gemini", "AfterAgent").accepted).to_equal(true)
+        expect(normalize_hook_event("antigravity", "AfterAgent").accepted).to_equal(false)
+        expect(normalize_hook_event("agy", "AfterAgent").accepted).to_equal(false)
+        expect(normalize_hook_event("gemini", "pre_tool").accepted).to_equal(false)
+        expect(normalize_hook_event("gemini", "child_start").accepted).to_equal(false)
+
+    it "maps kimi and antigravity/agy observer events in provider_adapters":
+        val k_pre1 = _kinds(provider_events("kimi", "s1", 1, "op1", 1, 100, "PreToolUse"))
+        expect(k_pre1.len()).to_equal(1)
+        expect(k_pre1[0]).to_equal(ObserverEventKind.ToolStart)
+
+        val k_pre2 = _kinds(kimi_hook_events("s1", 1, "op2", 2, 110, "pre_tool"))
+        expect(k_pre2.len()).to_equal(1)
+        expect(k_pre2[0]).to_equal(ObserverEventKind.ToolStart)
+
+        val k_post = _kinds(provider_events("kimi", "s1", 1, "op3", 3, 120, "post_tool"))
+        expect(k_post.len()).to_equal(2)
+        expect(k_post.contains(ObserverEventKind.ToolEnd)).to_equal(true)
+        expect(k_post.contains(ObserverEventKind.JobHeartbeat)).to_equal(true)
+
+        val k_sub_s = _kinds(provider_events("kimi", "s1", 1, "op4", 4, 130, "SubagentStart"))
+        expect(k_sub_s.len()).to_equal(1)
+        expect(k_sub_s[0]).to_equal(ObserverEventKind.ChildStarted)
+
+        val k_sub_e = _kinds(provider_events("kimi", "s1", 1, "op5", 5, 140, "subagent_stop"))
+        expect(k_sub_e.len()).to_equal(1)
+        expect(k_sub_e[0]).to_equal(ObserverEventKind.ChildFinished)
+
+        val k_to = _kinds(provider_events("kimi", "s1", 1, "op6", 6, 150, "hook_timeout"))
+        expect(k_to.len()).to_equal(1)
+        expect(k_to[0]).to_equal(ObserverEventKind.ToolTimeout)
+
+        val a_pre = _kinds(provider_events("antigravity", "s2", 1, "op7", 7, 160, "pre_tool"))
+        expect(a_pre.len()).to_equal(1)
+        expect(a_pre[0]).to_equal(ObserverEventKind.ToolStart)
+
+        val agy_post = _kinds(provider_events("agy", "s2", 1, "op8", 8, 170, "post_tool"))
+        expect(agy_post.len()).to_equal(2)
+        expect(agy_post.contains(ObserverEventKind.ToolEnd)).to_equal(true)
+        expect(agy_post.contains(ObserverEventKind.JobHeartbeat)).to_equal(true)
+
+        val a_cs = _kinds(antigravity_hook_events("s2", 1, "op9", 9, 180, "child_start"))
+        expect(a_cs.len()).to_equal(1)
+        expect(a_cs[0]).to_equal(ObserverEventKind.ChildStarted)
+
+        val agy_ce = _kinds(provider_events("agy", "s2", 1, "op10", 10, 190, "child_stop"))
+        expect(agy_ce.len()).to_equal(1)
+        expect(agy_ce[0]).to_equal(ObserverEventKind.ChildFinished)
+
+        # Gemini remains separate from antigravity/agy.
+        expect(provider_events("gemini", "s2", 1, "op11", 11, 200, "pre_tool").len()).to_equal(0)
+        expect(provider_events("gemini", "s2", 1, "op12", 12, 210, "child_start").len()).to_equal(0)
+
+    it "drain_hook_events records diagnostic_hook journal events without elevating verdict to Verified":
+        observer_reset()
+        skill_journal_record_assignment(_assign("kimi-agent", "kimi", "verify"))
+        skill_journal_record_assignment(_assign("claude-agent", "claude", "spipe"))
+
+        var store = PureSqlMessagingStore.open_memory().unwrap()
+        val kimi_payload = jo2(jp("run_id", js("r-hook-1")), jp("skill", js("verify")))
+        val claude_payload = jo2(jp("run_id", js("r-hook-1")), jp("skill", js("spipe")))
+
+        expect(store.enqueue_hook_event("hk-kimi-stop", "kimi", "Stop", kimi_payload, 10).ok).to_equal(true)
+        expect(store.put_hook_correlation(StoredHookCorrelation(
+            event_id: "hk-kimi-stop", task_id: "r-hook-1", room_id: "room-1", agent_id: "kimi-agent"
+        )).ok).to_equal(true)
+
+        expect(store.enqueue_hook_event("hk-claude-stop", "claude", "Stop", claude_payload, 11).ok).to_equal(true)
+        expect(store.put_hook_correlation(StoredHookCorrelation(
+            event_id: "hk-claude-stop", task_id: "r-hook-1", room_id: "room-1", agent_id: "claude-agent"
+        )).ok).to_equal(true)
+
+        expect(store.enqueue_hook_event("hk-kimi-rej", "kimi", "UnknownHook", kimi_payload, 12).ok).to_equal(true)
+        expect(store.put_hook_correlation(StoredHookCorrelation(
+            event_id: "hk-kimi-rej", task_id: "r-hook-1", room_id: "room-1", agent_id: "kimi-agent"
+        )).ok).to_equal(true)
+
+        drain_hook_events(store, 10)
+
+        val journal = skill_journal_live()
+        expect(journal.events.len()).to_equal(3)
+        for ev in journal.events:
+            expect(ev.evidence_source).to_equal("diagnostic_hook")
+            expect(ev.generation).to_equal(OBSERVER_HOOK_GENERATION)
+        expect(journal.events[0].agent_id).to_equal("kimi-agent")
+        expect(journal.events[0].decision_or_status).to_equal("completed")
+        expect(journal.events[1].agent_id).to_equal("claude-agent")
+        expect(journal.events[1].decision_or_status).to_equal("completed")
+        expect(journal.events[2].agent_id).to_equal("kimi-agent")
+        expect(journal.events[2].decision_or_status).to_equal("hook_rejected")
+
+        val rows = skill_journal_inspector_rows(journal, "r-hook-1", true)
+        expect(rows.len()).to_equal(2)
+        expect(rows[0].verdict).to_equal(SkillEvidenceVerdict.Pending)
+        expect(rows[1].verdict).to_equal(SkillEvidenceVerdict.Pending)
+
+        val sum = skill_journal_summary(journal, "r-hook-1", true)
+        expect(sum.required_count).to_equal(2)
+        expect(sum.verified_count).to_equal(0)
+        expect(sum.pending_count).to_equal(2)
+
+        store.close()
+        observer_reset()

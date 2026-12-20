@@ -1,0 +1,121 @@
+# Index stores (`xs[i] = v`, `xs[i] += v`, `d[k] = v`) in the pure-Simple HIR
+# interpreter must leave a real value in the written slot.
+#
+# @cover src/compiler/70.backend/backend/interpreter_places.spl
+#
+# Repro for interpreter_index_store_leaves_unknown_value_rc71_2026-12-13: on the
+# rc.71 native binary (source 8d226d6a95bd), every index store left the slot
+# as a non-Int (`{xs[0]}` printed `<unknown>`), so `xs[0] + 1`, `xs[0] - 1`,
+# `xs[0] <= n` failed with "invalid operands for ...". Module globals, locals and
+# top-level arrays were all affected. These cases drive InterpreterBackendImpl
+# from source, so they cover the interpreter code itself on any runner.
+# The first case and the imported-global case also depend on top-level `var`
+# initialisers running under interpret_hir_module; no other spec covers that,
+# so a failure there may come from module init, not the store.
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+
+fn is_lower(src: text, path: text, module_name: text) -> HirModule:
+    val module = parse_full_frontend(src, path, module_name, Logger(level: 0))
+    var lowering = HirLowering.with_filename(path)
+    lowering.lower_module(module)
+
+fn is_render(result: Result<BackendResult, BackendError>) -> text:
+    match result:
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(BackendResult.Value(Value.String(s))): "text:" + s
+        case Ok(_): "other"
+        case Err(e): "error:" + e.message
+
+fn is_run(src: text) -> text:
+    val hir = is_lower(src, "is_main.spl", "is_main")
+    var backend = InterpreterBackendImpl.new()
+    is_render(backend.interpret_hir_module(hir))
+
+fn is_run_importing(entry_src: text, dep_src: text, dep_name: text) -> text:
+    val log = Logger(level: 0)
+    val provider = is_lower(dep_src, dep_name + ".spl", dep_name)
+    val dep_module = parse_full_frontend(dep_src, dep_name + ".spl", dep_name, log)
+    val entry_module = parse_full_frontend(entry_src, "is_main.spl", "is_main", log)
+    var modules: Dict<text, Module> = {}
+    modules[dep_name] = dep_module
+    modules["is_main"] = entry_module
+    val sources = [SourceFile(path: dep_name + ".spl", content: dep_src, module_name: dep_name), SourceFile(path: "is_main.spl", content: entry_src, module_name: "is_main")]
+    var lowering = hirlowering_for_module("is_main.spl", module_surfaces_from_modules(modules, sources).unwrap())
+    val entry = lowering.lower_module(entry_module)
+    var providers: Dict<text, HirModule> = {}
+    providers[dep_name] = provider
+    val no_ownership_providers: Dict<text, HirModule> = {}
+    var backend = InterpreterBackendImpl.new()
+    is_render(backend.interpret_hir_module_with_live_providers(entry, no_ownership_providers, providers))
+
+describe "interpreter index store keeps a real value":
+    it "module-global [i64] read-modify-write then arithmetic (rc.71 repro)":
+        val src = "var slot: [i64] = [0]\n\nfn bump() -> i64:\n    slot[0] = slot[0] + 1\n    slot[0]\n\nfn main() -> i64:\n    bump()\n    bump() - 1\n"
+        expect(is_run(src)).to_equal("int:1")
+
+    it "local array plain store then comparison":
+        val src = "fn main() -> i64:\n    var xs: [i64] = [5, 6]\n    xs[1] = 9\n    if xs[1] <= 9 and xs[1] >= 9: xs[1] else: 0 - 1\n"
+        expect(is_run(src)).to_equal("int:9")
+
+    it "compound += store on a local array":
+        val src = "fn main() -> i64:\n    var xs: [i64] = [40]\n    xs[0] += 2\n    xs[0]\n"
+        expect(is_run(src)).to_equal("int:42")
+
+    it "negative index store (wrap semantics added by 7f051abec475; an out-of-bounds error at 8d226d6a95bd)":
+        val src = "fn main() -> i64:\n    var xs: [i64] = [1, 2, 3]\n    xs[-1] = 30\n    xs[2] + xs[0]\n"
+        expect(is_run(src)).to_equal("int:31")
+
+    it "repeated stores to the same slot (owned in-place path)":
+        val src = "fn main() -> i64:\n    var xs: [i64] = [0]\n    var i = 0\n    while i < 5:\n        xs[0] = xs[0] + 2\n        i = i + 1\n    xs[0]\n"
+        expect(is_run(src)).to_equal("int:10")
+
+    it "text element store":
+        val src = "fn main() -> text:\n    var xs: [text] = [\"a\", \"b\"]\n    xs[0] = \"z\"\n    xs[0] + xs[1]\n"
+        expect(is_run(src)).to_equal("text:zb")
+
+    it "bool element store":
+        val src = "fn main() -> i64:\n    var flags: [bool] = [false]\n    flags[0] = true\n    if flags[0]: 1 else: 0\n"
+        expect(is_run(src)).to_equal("int:1")
+
+    it "f64 element store":
+        val src = "fn main() -> i64:\n    var xs: [f64] = [1.5]\n    xs[0] = xs[0] + 1.0\n    if xs[0] > 2.4 and xs[0] < 2.6: 1 else: 0\n"
+        expect(is_run(src)).to_equal("int:1")
+
+    it "dict store then read":
+        val src = "fn main() -> i64:\n    var d: Dict<text, i64> = {}\n    d[\"k\"] = 4\n    d[\"k\"] = d[\"k\"] + 3\n    d[\"k\"]\n"
+        expect(is_run(src)).to_equal("int:7")
+
+    it "imported module-global array written through the owner's function":
+        val dep_src = "var dep_slot: [i64] = [0]\n\npub fn dep_bump() -> i64:\n    dep_slot[0] = dep_slot[0] + 1\n    dep_slot[0]\n\npub fn dep_read() -> i64:\n    dep_slot[0]\n"
+        val entry_src = "use is_dep.\{dep_bump, dep_read\}\n\nfn main() -> i64:\n    dep_bump()\n    dep_bump()\n    dep_read() - 1\n"
+        expect(is_run_importing(entry_src, dep_src, "is_dep")).to_equal("int:1")
+
+# Prevention: an imported module's function runs under module_context, which
+# must share the caller's Environment. A copied env dropped every write the
+# owner made to its own globals (scalar, element or whole-array) on return.
+describe "imported module globals keep owner writes across calls":
+    it "scalar global":
+        val d = "var dn: i64 = 0\n\npub fn dbump() -> i64:\n    dn = dn + 1\n    dn\n\npub fn dread() -> i64:\n    dn\n"
+        val e = "use is_dep.\{dbump, dread\}\n\nfn main() -> i64:\n    dbump()\n    dbump()\n    dread()\n"
+        expect(is_run_importing(e, d, "is_dep")).to_equal("int:2")
+
+    it "element store seen by the next call":
+        val d = "var ds: [i64] = [0]\n\npub fn dbump() -> i64:\n    ds[0] = ds[0] + 1\n    ds[0]\n"
+        val e = "use is_dep.\{dbump\}\n\nfn main() -> i64:\n    val a = dbump()\n    val b = dbump()\n    a * 10 + b\n"
+        expect(is_run_importing(e, d, "is_dep")).to_equal("int:12")
+
+    it "whole-array rebind":
+        val d = "var ds: [i64] = [0]\n\npub fn dset():\n    ds = [5]\n\npub fn dread() -> i64:\n    ds[0]\n"
+        val e = "use is_dep.\{dset, dread\}\n\nfn main() -> i64:\n    dset()\n    dread()\n"
+        expect(is_run_importing(e, d, "is_dep")).to_equal("int:5")

@@ -1,0 +1,198 @@
+# Private provisional writer. Call accept only AFTER the shared integrity/path
+# consumer accepts the same event. This mechanism grants no package authority.
+# Owned parent/ancestors must remain stable and private throughout the operation.
+use app.pkg.archive_paths.{PackageArchivePathSetV1}
+use app.pkg.archive_stage.{StagedPackageArchive, StagedPackageMember}
+use std.common.archive.ustar_stream.{UstarStreamEvent}
+use std.common.crypto.sha256.{Sha256StreamV1, sha256_stream_v1_new}
+use std.nogc_sync_mut.io.dir_ops.{dir_create, dir_is_real_no_follow}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_apply_staged_mode_under_root}
+use std.nogc_sync_mut.io.retained_file.{RetainedFile, retained_file_open, retained_file_sync, retained_file_read_exact_at}
+use std.nogc_sync_mut.io.sffi_common.{is_absolute_path}
+
+pub enum PackageProvisionalStagePhaseV1:
+    Between
+    Writing
+    Failed
+    Finished
+
+@allow(primitive_api) # reason: exact validated USTAR mode and entry byte count retained for final staged receipt
+struct PackageProvisionalMemberV1:
+    path: text
+    sha256: text
+    mode: i64
+    size: i64
+
+pub class PackageProvisionalStreamStageV1:
+    root: text
+    var phase: PackageProvisionalStagePhaseV1
+    var output: RetainedFile?
+    var input: RetainedFile?
+    var hash: Sha256StreamV1
+    var members: [PackageProvisionalMemberV1]
+    var paths: PackageArchivePathSetV1
+    var current: PackageProvisionalMemberV1?
+    @allow(primitive_api) # reason: exact per-entry USTAR byte budget decremented before each retained write
+    var remaining: i64
+
+    static fn create(owned_parent: text) -> Result<PackageProvisionalStreamStageV1, text>:
+        if not is_absolute_path(owned_parent) or owned_parent == "/" or owned_parent == "\\" or
+                owned_parent.contains("/../") or owned_parent.contains("\\..\\") or not dir_is_real_no_follow(owned_parent):
+            return Err("Stream stage requires a stable owned absolute real parent")
+        val normalized_parent = owned_parent.replace("\\", "/")
+        if normalized_parent.starts_with("//") or (normalized_parent.byte_len() == 3 and normalized_parent.byte_at(1) == 58):
+            return Err("Stream stage parent cannot be a filesystem root or network path")
+        for segment in normalized_parent.split("/"):
+            if segment == "." or segment == "..": return Err("Stream stage parent must be canonical")
+        val root = secure_temp_dir(owned_parent, ".simple-package-stage-")?
+        val normalized_root = root.replace("\\", "/")
+        val parent_prefix = if normalized_parent.ends_with("/"): normalized_parent else: normalized_parent + "/"
+        if not normalized_root.starts_with(parent_prefix + ".simple-package-stage-"):
+            return Err("Temporary package stage escaped owned parent")
+        val child = normalized_root.substring(parent_prefix.byte_len())
+        if child.contains("/") or child.byte_len() > 128 or child.byte_len() <= ".simple-package-stage-".byte_len():
+            return Err("Temporary package stage must be a fresh direct child")
+        if not dir_is_real_no_follow(root): return Err("Cannot verify private package stage: {root}")
+        Ok(PackageProvisionalStreamStageV1(root: root, phase: PackageProvisionalStagePhaseV1.Between,
+            output: None, input: None, hash: sha256_stream_v1_new(), members: [], paths: PackageArchivePathSetV1.create(), current: None, remaining: 0))
+
+    me accept(event: UstarStreamEvent) -> Result<(), text>:
+        if self.phase == PackageProvisionalStagePhaseV1.Failed or self.phase == PackageProvisionalStagePhaseV1.Finished:
+            return Err("Provisional package stage unavailable")
+        match self.consume(event):
+            case Ok(_): Ok(())
+            case Err(reason):
+                self.phase = PackageProvisionalStagePhaseV1.Failed
+                match self.close_handles():
+                    case Ok(_): Err(reason)
+                    case Err(cleanup): Err(reason + "; " + cleanup)
+
+    me consume(event: UstarStreamEvent) -> Result<(), text>:
+        match event:
+            case UstarStreamEvent.Start(header):
+                if self.phase != PackageProvisionalStagePhaseV1.Between or header.mode < 0 or header.mode > 511 or header.size < 0:
+                    return Err("Invalid provisional package member")
+                if self.members.len() >= 8194: return Err("Provisional package member count exceeded")
+                if header.size > 1099511627776: return Err("Provisional member byte limit exceeded")
+                var paths = self.paths
+                val accepted_path = paths.accept(header.path)
+                self.paths = paths
+                accepted_path?
+                # The composition's integrity owner already accepted the path.
+                # Fresh private parents are created componentwise and checked nofollow.
+                var directory = self.root
+                val parts = header.path.split("/")
+                var index = 0
+                while index < parts.len() - 1:
+                    directory = directory + "/" + parts[index]
+                    if not dir_is_real_no_follow(directory):
+                        if not dir_create(directory, false) or not dir_is_real_no_follow(directory):
+                            return Err("Cannot create private package directory")
+                    index = index + 1
+                val writer = retained_file_open(self.root + "/" + header.path, header.size as u64, true)?
+                self.output = Some(writer)
+                self.current = Some(PackageProvisionalMemberV1(path: header.path, sha256: "", mode: header.mode, size: header.size))
+                self.remaining = header.size
+                self.hash = sha256_stream_v1_new()
+                self.phase = PackageProvisionalStagePhaseV1.Writing
+                Ok(())
+            case UstarStreamEvent.Data(bytes):
+                if self.phase != PackageProvisionalStagePhaseV1.Writing or bytes.len() > 8192 or bytes.len() > self.remaining:
+                    return Err("Provisional package write exceeds member budget")
+                var writer = match self.output:
+                    case Some(value): value
+                    case None: return Err("Provisional output unavailable")
+                val written = writer.write(bytes)
+                self.output = Some(writer)
+                match written:
+                    case Ok(accepted):
+                        if not accepted: return Err("Provisional package write refused")
+                    case Err(reason): return Err(reason)
+                var hash = self.hash
+                val hashed = hash.update(bytes)
+                self.hash = hash
+                if not hashed: return Err("Cannot hash provisional package write")
+                self.remaining = self.remaining - bytes.len()
+                Ok(())
+            case UstarStreamEvent.End:
+                if self.phase != PackageProvisionalStagePhaseV1.Writing or self.remaining != 0:
+                    return Err("Incomplete provisional package member")
+                self.finish_member()?
+                self.phase = PackageProvisionalStagePhaseV1.Between
+                Ok(())
+
+    me finish_member() -> Result<(), text>:
+        val member = match self.current:
+            case Some(value): value
+            case None: return Err("Missing provisional package member")
+        val output = match self.output:
+            case Some(value): value
+            case None: return Err("Missing provisional package output")
+        if not retained_file_sync(output): return Err("Cannot sync provisional package member")
+        self.output = None
+        var closing = output
+        if not closing.close(): return Err("Cannot close provisional package output")
+        var expected_hash = self.hash
+        val expected = match expected_hash.finish_hex():
+            case Some(value): value
+            case None: return Err("Cannot finalize provisional package write hash")
+        self.hash = expected_hash
+        val reader = retained_file_open(self.root + "/" + member.path, member.size as u64, false)?
+        self.input = Some(reader)
+        var observed = sha256_stream_v1_new()
+        var offset = 0
+        while offset < member.size:
+            val remaining = member.size - offset
+            val count = if remaining < 8192: remaining else: 8192
+            val bytes = retained_file_read_exact_at(reader, offset as u64, count)?
+            if bytes.len() != count or not observed.update(bytes): return Err("Provisional package readback failed")
+            offset = offset + count
+        val digest = match observed.finish_hex():
+            case Some(value): value
+            case None: return Err("Cannot hash provisional package readback")
+        self.input = None
+        var closing_reader = reader
+        if not closing_reader.close(): return Err("Cannot close provisional package readback")
+        if digest != expected: return Err("Provisional package disk SHA-256 mismatch")
+        self.members.push(PackageProvisionalMemberV1(path: member.path, sha256: digest, mode: member.mode, size: member.size))
+        self.current = None
+        Ok(())
+
+    # Only the composed wrapper calls this AFTER authenticated compressed hash,
+    # full decoder EOF, complete integrity coverage and fresh policy checks.
+    me finish(archive_sha256: text) -> Result<StagedPackageArchive, text>:
+        match self.finish_modes(archive_sha256):
+            case Ok(value): Ok(value)
+            case Err(reason):
+                self.phase = PackageProvisionalStagePhaseV1.Failed
+                match self.close_handles():
+                    case Ok(_): Err(reason)
+                    case Err(cleanup): Err(reason + "; " + cleanup)
+
+    me finish_modes(archive_sha256: text) -> Result<StagedPackageArchive, text>:
+        if self.phase != PackageProvisionalStagePhaseV1.Between or self.current.? or self.output.? or self.input.?:
+            return Err("Provisional package stage incomplete")
+        var members: [StagedPackageMember] = []
+        for member in self.members:
+            val applied = file_apply_staged_mode_under_root(self.root, member.path, member.mode)?
+            members.push(StagedPackageMember(path: member.path, sha256: member.sha256,
+                requested_mode: member.mode, applied_mode: applied, size: member.size))
+        self.phase = PackageProvisionalStagePhaseV1.Finished
+        Ok(StagedPackageArchive(root: self.root, archive_sha256: archive_sha256, members: members))
+
+    me close_handles() -> Result<(), text>:
+        var failure = ""
+        match self.output:
+            case Some(value):
+                self.output = None
+                var writer = value
+                if not writer.close(): failure = "Cannot close provisional output"
+            case None: ()
+        match self.input:
+            case Some(value):
+                self.input = None
+                var reader = value
+                if not reader.close(): failure = failure + "; cannot close provisional input"
+            case None: ()
+        if failure != "": return Err(failure)
+        Ok(())

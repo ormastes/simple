@@ -1,0 +1,70 @@
+"""
+# Reproducer & regression spec for stage2_frontend_smoke_wall_time_120_180s_on_24gb_host_2026-11-17
+
+Verifies the 24 GB host worker-admission math, small-closure shard skip, and
+direct in-process fast-path routing that prevent multi-process spawn overhead
+on single-file smoke probes such as `p2_add.spl`.
+"""
+# @req REQ-SSPEC-UNIT
+use std.spec.*
+use app.cli.shard_mem_clamp.{shard_tree_headroom_kib_for_v1}
+use app.cli.file_worker_pool_refusal.{
+    FILE_WORKER_UNIT_SMALL_CLOSURE_FLOOR_KB_V1,
+    FILE_WORKER_UNIT_WORKER_KB_V1,
+    FileWorkerUnitPriceV1,
+    FileWorkerUnitScaleBoundsV1,
+    file_worker_pool_unit_floor_kb_v1,
+    file_worker_pool_unit_scaled_price_v1,
+    file_worker_pool_refusal_v1
+}
+use app.cli.native_build_shard_admission.{
+    native_build_small_closure_max_v1,
+    native_build_shard_count_for_closure_v1
+}
+use compiler.driver.driver_build.direct_fast_path_v1.{
+    DirectFastPathRequestV1,
+    DIRECT_FAST_PATH_ROUTE_IN_PROCESS_V1,
+    direct_fast_path_default_policy_v1,
+    direct_fast_path_decide_v1
+}
+
+describe "Stage2 frontend smoke 24 GB host and small-closure admission":
+    it "reserves RAM/4 and uses the 2 GiB small-closure unit floor on a 24 GiB host":
+        # @req REQ-SSPEC-UNIT
+        val total_24gb_kib: i64 = 24 * 1024 * 1024
+        val reserve_kib = shard_tree_headroom_kib_for_v1("", 0, total_24gb_kib)
+        expect(reserve_kib).to_equal(6 * 1024 * 1024)
+
+        val floor_1 = file_worker_pool_unit_floor_kb_v1(1)
+        expect(floor_1).to_equal(FILE_WORKER_UNIT_SMALL_CLOSURE_FLOOR_KB_V1)
+        expect(floor_1).to_equal(2097152)
+
+        val usable_kib: i64 = 12 * 1024 * 1024
+        val scaled = file_worker_pool_unit_scaled_price_v1(
+            FileWorkerUnitPriceV1(budget_kb: FILE_WORKER_UNIT_WORKER_KB_V1, explicit: false),
+            FileWorkerUnitScaleBoundsV1(usable_kb: usable_kib, modules: 1))
+        expect(scaled.budget_kb).to_equal(FILE_WORKER_UNIT_SMALL_CLOSURE_FLOOR_KB_V1)
+        expect(file_worker_pool_refusal_v1(2, 2, usable_kib, scaled.budget_kb, scaled.budget_kb, 2)).to_equal("")
+
+    it "skips shard fan-out and routes a 1-module p2_add build directly in process":
+        # @req REQ-SSPEC-UNIT
+        val small_max = native_build_small_closure_max_v1("")
+        expect(native_build_shard_count_for_closure_v1(8, 1, small_max)).to_equal(0)
+
+        val req = DirectFastPathRequestV1(
+            total_modules: 1,
+            reused_modules: 0,
+            dirty_modules: 1,
+            dirty_bytes: 512,
+            cached_output_present: false,
+            explicit_file_workers_env: "",
+            whole_program_env: "",
+            requested_threads: 1,
+            direct_fast_path_env: "",
+            base_args: ["--backend", "llvm", "--entry", "src/compiler/bootstrap_admission/p2_add.spl"],
+            output_path: "build/p2_add"
+        )
+        val dec = direct_fast_path_decide_v1(req, direct_fast_path_default_policy_v1())
+        expect(dec.route).to_equal(DIRECT_FAST_PATH_ROUTE_IN_PROCESS_V1)
+        expect(dec.use_worker_pool).to_equal(false)
+        expect(dec.launch_workers).to_equal(0)

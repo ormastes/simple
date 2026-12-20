@@ -1,0 +1,79 @@
+"""Bounded optional-U32 summary transport shared by strict device providers."""
+
+use std.common.processing.db_reduce_u32_ir.{ProcessingDbReduceU32Result}
+
+pub const PROCESSING_DB_REDUCE_U32_MAX_ROWS: i64 = 65536
+pub const PROCESSING_DB_REDUCE_U32_GROUP_ROWS: i64 = 128
+pub const PROCESSING_DB_REDUCE_U32_OUTPUT_WORDS: i64 = 5
+pub const PROCESSING_DB_REDUCE_U32_LOGICAL_BYTES: u64 = 32u64
+
+pub struct ProcessingDbReduceU32WordLayout:
+    # @allow(primitive_api) reason: Carries the row extent used to size the native workspace.
+    rows: i64
+    # @allow(primitive_api) reason: Sizes the packed presence region in U32 words.
+    presence_words: i64
+    # @allow(primitive_api) reason: Carries the workgroup count for native dispatch geometry.
+    groups: i64
+    # @allow(primitive_api) reason: Indexes the partial reduction results in U32 words.
+    partial_offset: i64
+    # @allow(primitive_api) reason: Indexes the output region in U32 words.
+    output_offset: i64
+    # @allow(primitive_api) reason: Bounds the full native workspace in U32 words.
+    total_words: i64
+
+# All offsets are U32 words. A single buffer holds values, a little-endian
+# bit mask, one five-word state per group, and one final five-word state.
+# @allow(primitive_api) reason: The row extent determines the native mask, partial sums and output footprint.
+pub fn processing_db_reduce_u32_word_layout(rows: i64) -> Result<ProcessingDbReduceU32WordLayout, text>:
+    if rows < 0 or rows > PROCESSING_DB_REDUCE_U32_MAX_ROWS:
+        return Err("db-reduce-u32-device-capacity")
+    val presence_words = (rows + 31) / 32
+    val groups = (rows + PROCESSING_DB_REDUCE_U32_GROUP_ROWS - 1) / PROCESSING_DB_REDUCE_U32_GROUP_ROWS
+    val partial_offset = rows + presence_words
+    val output_offset = partial_offset + groups * PROCESSING_DB_REDUCE_U32_OUTPUT_WORDS
+    val total_words = if rows == 0: 0 else: output_offset + PROCESSING_DB_REDUCE_U32_OUTPUT_WORDS
+    Ok(ProcessingDbReduceU32WordLayout(rows: rows, presence_words: presence_words, groups: groups,
+        partial_offset: partial_offset, output_offset: output_offset, total_words: total_words))
+
+# @allow(primitive_api) reason: The phase selects native reduction or final consolidation in the push packet.
+pub fn processing_db_reduce_u32_push(layout: ProcessingDbReduceU32WordLayout, phase: i64) -> [u32]:
+    if layout.groups == 0 or phase < 0 or phase > 1: return []
+    [layout.rows.to_u32(), layout.groups.to_u32(), layout.partial_offset.to_u32(),
+        layout.output_offset.to_u32(), phase.to_u32()]
+
+# @allow(primitive_api) reason: Returns the uploaded mask's observation count for independent readback validation.
+pub fn processing_db_reduce_u32_count_present(present: [bool]) -> i64:
+    var count: i64 = 0
+    for valid in present:
+        if valid: count = count + 1
+    count
+
+# Presence count is independently known from the frozen mask. Validate both
+# extrema and the exact-sum envelope without computing a CPU value summary.
+# @allow(primitive_api) reason: The submitted row extent and observation count authenticate the native summary fields.
+pub fn processing_db_reduce_u32_decode_words(words: [u32], rows: i64,
+        present_count: i64) -> Result<ProcessingDbReduceU32Result, text>:
+    val bad = "db-reduce-u32-invalid-readback"
+    if rows < 0 or rows > PROCESSING_DB_REDUCE_U32_MAX_ROWS or present_count < 0 or present_count > rows:
+        return Err(bad)
+    if rows == 0:
+        if words.len() != 0: return Err(bad)
+        return Ok(ProcessingDbReduceU32Result(row_count: 0, present_count: 0,
+            sum: None, minimum: None, maximum: None))
+    if words.len() != PROCESSING_DB_REDUCE_U32_OUTPUT_WORDS or words[0].to_i64() != present_count:
+        return Err(bad)
+    if present_count == 0:
+        if words[1] != 0u32 or words[2] != 0u32 or words[3] != 0xffffffffu32 or words[4] != 0u32:
+            return Err(bad)
+        return Ok(ProcessingDbReduceU32Result(row_count: rows, present_count: 0,
+            sum: None, minimum: None, maximum: None))
+    val minimum: u32 = words[3]
+    val maximum: u32 = words[4]
+    if minimum > maximum: return Err(bad)
+    val other = (present_count - 1).to_u64()
+    val sum: u64 = words[2].to_u64() * 4294967296u64 + words[1].to_u64()
+    if sum < minimum.to_u64() * other + maximum.to_u64() or
+       sum > maximum.to_u64() * other + minimum.to_u64():
+        return Err(bad)
+    Ok(ProcessingDbReduceU32Result(row_count: rows, present_count: present_count,
+        sum: Some(sum), minimum: Some(minimum), maximum: Some(maximum)))

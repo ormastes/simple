@@ -1,0 +1,115 @@
+# PERF-ENUM-001: the same deferred sequence enumerated more than once
+#
+# A deferred sequence here is a std iterator or generator value
+# (std.common.iterator `Iterator<T>`, std.nogc_async_mut.generator): a lazy
+# state machine holding its START state and a step function. It is an
+# immutable value, so every enumeration re-runs the step function from the
+# start; enumerating it twice does all of its work twice.
+#
+# WHAT IT FLAGS: inside one function, a local bound to a deferred producer
+# call (`iter_from_function(`, `iter_take(`, `generator(`,
+# `generator_from_step(`, `generator_from_coroutine(`, `generate_range(`,
+# `generate_repeat(`) that is then consumed a second time. A consumption is
+# `for x in NAME:`, `iter_collect(NAME)` or `take(NAME, n)`. The finding is
+# on the second consumption.
+#
+# WHAT IT DOES NOT FLAG:
+#   * an eager array enumerated twice (`val xs = [..]`, `xs.map(..)`): each
+#     pass reads stored elements, nothing is recomputed;
+#   * a deferred local consumed once, or re-bound (`seq = ...`) between two
+#     consumptions;
+#   * consumptions in different functions; text in strings and comments.
+#
+# THE FIX: materialise once and reuse: `val items = iter_collect(seq)`, then
+# iterate `items` as often as needed. If only a prefix is needed each time,
+# `take` it once.
+#
+# UNRESOLVED (source pattern): the binding's type is inferred from the producer
+# NAME only (a local function shadowing a producer name is reported), and
+# whether the step function is cheap or has effects is not known; with
+# effects, the second pass may not even yield the same elements.
+#
+# Severity: warning (owner decision 2026-11-28). One pass over the lines;
+# state resets at every function header.
+
+use compiler.semantics.lint.perf_loop_lines.{
+    PerfLineFinding, perf_line_snapshot, perf_line_code, perf_line_is_fn_header,
+    perf_declared_name, perf_assigned_name, perf_call_sites, perf_call_args_at,
+    perf_find
+}
+
+pub fn multiple_enumeration_producers() -> [text]:
+    ["iter_from_function", "iter_take", "generator", "generator_from_step",
+     "generator_from_coroutine", "generate_range", "generate_repeat"]
+
+# True when the line calls a deferred producer.
+fn multiple_enumeration_calls_producer(code: text) -> bool:
+    for name in multiple_enumeration_producers():
+        if perf_call_sites(code, name).len() > 0:
+            return true
+    false
+
+# True when the line consumes `name` once: `for x in name:`,
+# `iter_collect(name)` or `take(name, ...)`.
+fn multiple_enumeration_consumes(code: text, name: text) -> bool:
+    val t = code.trim()
+    if t.starts_with("for ") and t.ends_with(" in " + name + ":"):
+        return true
+    for site in perf_call_sites(code, "iter_collect"):
+        if perf_call_args_at(code, site + 12) == name:
+            return true
+    for site in perf_call_sites(code, "take"):
+        val args = perf_call_args_at(code, site + 4)
+        val comma = perf_find(args, ",", 0)
+        if comma > 0 and args.substring(0, comma).trim() == name:
+            return true
+    false
+
+fn multiple_enumeration_finding(name: text, line_num: i64) -> PerfLineFinding:
+    PerfLineFinding(
+        "PERF-ENUM-001",
+        "deferred sequence `{name}` is enumerated again: an iterator/generator value restarts from its first state, so this pass repeats all of the previous pass's work (source pattern; type inferred from the producer name, step-function cost and effects unresolved)",
+        "materialise once and reuse: `val items = iter_collect({name})`, then iterate `items`",
+        line_num)
+
+pub fn check_multiple_enumeration(source: text, file_path: text) -> [PerfLineFinding]:
+    """Report PERF-ENUM-001 on the second consumption of a deferred local."""
+    val _ = file_path
+    var findings: [PerfLineFinding] = []
+    var names: [text] = []
+    var uses: [i64] = []
+    for cl in perf_line_snapshot(source).lines:
+        val code = perf_line_code(cl.raw)
+        if code.trim() == "":
+            continue
+        if perf_line_is_fn_header(code):
+            names = []
+            uses = []
+            continue
+        var i = 0
+        while i < names.len():
+            if multiple_enumeration_consumes(code, names[i]):
+                uses[i] = uses[i] + 1
+                if uses[i] == 2:
+                    findings.push(multiple_enumeration_finding(names[i], cl.line_num))
+            i = i + 1
+        # A (re)binding starts the count again: deferred producers are
+        # tracked, anything else stops tracking the name.
+        var bound = perf_declared_name(code)
+        if bound == "":
+            bound = perf_assigned_name(code)
+        if bound != "":
+            var kept_names: [text] = []
+            var kept_uses: [i64] = []
+            var j = 0
+            while j < names.len():
+                if names[j] != bound:
+                    kept_names.push(names[j])
+                    kept_uses.push(uses[j])
+                j = j + 1
+            names = kept_names
+            uses = kept_uses
+            if multiple_enumeration_calls_producer(code):
+                names.push(bound)
+                uses.push(0)
+    findings

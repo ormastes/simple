@@ -1,0 +1,236 @@
+#!/bin/sh
+# Package Simple downloadable library bundles for `spm` and GitHub Releases:
+#   - simple-libs-<version>-noarch.tar.gz (+ .sha256): pure-Simple stdlib & domain libs (`src/lib/**`)
+#   - simple-libs-<version>-<platform>.tar.gz (+ .sha256): `src/lib/**` + platform static archives (`lib/*.a` / `lib/*.lib`)
+#
+# Validated with `scripts/check_release_payload.shs` (no symlinks/hardlinks/traversal)
+# and carries a canonical `lib-manifest.sdn`.
+set -eu
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+DEFAULT_SOURCE_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd -P)
+# shellcheck source=../lib/host.shs
+. "$DEFAULT_SOURCE_ROOT/scripts/lib/host.shs"
+
+SUPPORTED_PLATFORMS="noarch linux-x86_64 linux-aarch64 linux-riscv64 windows-x86_64 windows-aarch64 windows-x86_64-msvc darwin-arm64 darwin-x86_64 freebsd-x86_64 freebsd-aarch64 freebsd-riscv64"
+
+usage() {
+  cat <<'EOF'
+Usage: sh scripts/release/package-libs-rc.shs [OPTIONS]
+
+Package downloadable Simple library archive `simple-libs-<version>-<platform>.tar.gz`
+and its `.sha256` sidecar for `spm install libs` / `spm libs install`.
+
+Options:
+  --version <ver>           Release version (required except --selftest)
+  --platform <name>         Target platform or 'noarch' (default: noarch)
+  --source-root <dir>       Repository root containing src/lib, LICENSE, THIRD_PARTY_NOTICES.md
+  --static-libs-dir <dir>   Optional directory containing compiled static archives (*.a / *.lib)
+  --out-dir <dir>           Destination directory for archive + .sha256 (default: current dir)
+  --commit <sha>            Source commit SHA recorded in lib-manifest.sdn
+  --selftest                Run offline self-tests in mktemp -d and exit
+  --help, -h                Show this help
+EOF
+}
+
+validate_platform() {
+  _vp_plat=$1
+  for _vp_cand in $SUPPORTED_PLATFORMS; do
+    if [ "$_vp_plat" = "$_vp_cand" ]; then
+      return 0
+    fi
+  done
+  echo "package-libs-rc: unsupported platform '$_vp_plat'" >&2
+  return 2
+}
+
+sha256_of() {
+  host_sha256_file "$1" 2>/dev/null | tr 'A-F' 'a-f'
+}
+
+tar_bin() {
+  if [ "$(host_os 2>/dev/null || echo unknown)" = "windows" ] && [ -x "/c/Windows/System32/tar.exe" ]; then
+    printf '%s\n' "/c/Windows/System32/tar.exe"
+  else
+    printf '%s\n' "tar"
+  fi
+}
+
+copy_stdlib_tree() {
+  _cst_src=$1
+  _cst_dst=$2
+  [ -d "$_cst_src" ] || { echo "package-libs-rc: missing src/lib directory: $_cst_src" >&2; return 1; }
+  mkdir -p "$_cst_dst"
+  # Fast bulk copy (avoids thousands of per-file forks on Windows MSYS2), then
+  # strip symlinks and stray build/temp artifacts so payload checks stay strict.
+  cp -R "$_cst_src"/. "$_cst_dst"/
+  find "$_cst_dst" -type l -exec rm -f {} +
+  find "$_cst_dst" -type f \( -name '*.o' -o -name '*.obj' -o -name '*.tmp' -o -name '*.bak' -o -name '.DS_Store' \) -exec rm -f {} +
+}
+
+package_libs_bundle() {
+  _plb_ver=$1
+  _plb_plat=$2
+  _plb_src_root=$3
+  _plb_static_dir=$4
+  _plb_out_dir=$5
+  _plb_commit=$6
+
+  validate_platform "$_plb_plat" || return $?
+  [ -n "$_plb_ver" ] || { echo "package-libs-rc: --version is required" >&2; return 2; }
+  [ -d "$_plb_src_root/src/lib" ] || { echo "package-libs-rc: missing $_plb_src_root/src/lib" >&2; return 1; }
+  mkdir -p "$_plb_out_dir"
+
+  _plb_stage=$(mktemp -d "${TMPDIR:-/tmp}/simple-libs-pkg.XXXXXX")
+  _plb_name="simple-libs-${_plb_ver}-${_plb_plat}"
+  _plb_pkg_dir="$_plb_stage/$_plb_name"
+  mkdir -p "$_plb_pkg_dir"
+
+  for _plb_doc in LICENSE THIRD_PARTY_NOTICES.md; do
+    if [ -f "$_plb_src_root/$_plb_doc" ]; then
+      cp "$_plb_src_root/$_plb_doc" "$_plb_pkg_dir/$_plb_doc"
+    fi
+  done
+
+  copy_stdlib_tree "$_plb_src_root/src/lib" "$_plb_pkg_dir/src/lib"
+
+  _plb_static_count=0
+  _plb_static_rows="$_plb_stage/static_rows.txt"
+  : > "$_plb_static_rows"
+  if [ -n "$_plb_static_dir" ] && [ -d "$_plb_static_dir" ]; then
+    for _plb_lf in "$_plb_static_dir"/*.a "$_plb_static_dir"/*.lib; do
+      [ -f "$_plb_lf" ] && [ ! -L "$_plb_lf" ] || continue
+      _plb_base=$(basename -- "$_plb_lf")
+      mkdir -p "$_plb_pkg_dir/lib"
+      cp "$_plb_lf" "$_plb_pkg_dir/lib/$_plb_base"
+      _plb_lsha=$(sha256_of "$_plb_pkg_dir/lib/$_plb_base")
+      printf '%s  %s\n' "$_plb_lsha" "$_plb_base" > "$_plb_pkg_dir/lib/${_plb_base}.sha256"
+      printf '  - name: %s\n    path: lib/%s\n    sha256: %s\n' "$_plb_base" "$_plb_base" "$_plb_lsha" >> "$_plb_static_rows"
+      _plb_static_count=$((_plb_static_count + 1))
+    done
+  fi
+
+  _plb_mod_count=$(find "$_plb_pkg_dir/src/lib" -type f -name '*.spl' | wc -l | tr -d ' ')
+  _plb_ns_list=$(
+    cd "$_plb_pkg_dir/src/lib"
+    for _d in *; do
+      [ -d "$_d" ] && printf '%s\n' "$_d"
+    done | LC_ALL=C sort
+  )
+
+  {
+    echo "schema: simple-libs-bundle/1"
+    echo "version: $_plb_ver"
+    echo "platform: $_plb_plat"
+    echo "source_revision: ${_plb_commit:-unknown}"
+    echo "stdlib_module_count: $_plb_mod_count"
+    echo "static_lib_count: $_plb_static_count"
+    echo "namespaces:"
+    if [ -n "$_plb_ns_list" ]; then
+      printf '%s\n' "$_plb_ns_list" | while IFS= read -r _ns; do
+        [ -n "$_ns" ] && printf '  - %s\n' "$_ns"
+      done
+    else
+      echo "  []"
+    fi
+    echo "static_libs:"
+    if [ "$_plb_static_count" -gt 0 ]; then
+      cat "$_plb_static_rows"
+    else
+      echo "  []"
+    fi
+  } > "$_plb_pkg_dir/lib-manifest.sdn"
+
+  _plb_payload_check="$_plb_src_root/scripts/check_release_payload.shs"
+  if [ -f "$_plb_payload_check" ]; then
+    bash "$_plb_payload_check" --dir "$_plb_pkg_dir"
+  fi
+
+  _plb_out_abs=$(CDPATH= cd -- "$_plb_out_dir" && pwd -P)
+  _plb_tar_path="$_plb_out_abs/${_plb_name}.tar.gz"
+  _plb_tar_cmd=$(tar_bin)
+  "$_plb_tar_cmd" -czf "$_plb_tar_path" -C "$_plb_stage" "$_plb_name"
+
+  if [ -f "$_plb_payload_check" ]; then
+    bash "$_plb_payload_check" --tar "$_plb_tar_path"
+  fi
+
+  _plb_sha=$(sha256_of "$_plb_tar_path")
+  printf '%s  %s\n' "$_plb_sha" "${_plb_name}.tar.gz" > "${_plb_tar_path}.sha256"
+
+  rm -rf "$_plb_stage"
+  printf 'PACKAGED=%s\n' "${_plb_name}.tar.gz"
+  printf 'SHA256=%s\n' "$_plb_sha"
+  printf 'STDLIB_MODULES=%s\n' "$_plb_mod_count"
+  printf 'STATIC_LIBS=%s\n' "$_plb_static_count"
+}
+
+run_self_tests() {
+  _st_tmp=$(mktemp -d "${TMPDIR:-/tmp}/pkg-libs-rc-st.XXXXXX")
+  trap 'rm -rf "$_st_tmp"' EXIT HUP INT TERM
+
+  mkdir -p "$_st_tmp/repo/src/lib/common" "$_st_tmp/repo/src/lib/nogc_sync_mut" "$_st_tmp/static" "$_st_tmp/out"
+  printf 'MIT\n' > "$_st_tmp/repo/LICENSE"
+  printf 'Notices\n' > "$_st_tmp/repo/THIRD_PARTY_NOTICES.md"
+  printf 'pub fn hello() -> text:\n    "ok"\n' > "$_st_tmp/repo/src/lib/common/hello.spl"
+  printf 'pub fn world() -> text:\n    "ok"\n' > "$_st_tmp/repo/src/lib/nogc_sync_mut/world.spl"
+  printf '!<arch>\n' > "$_st_tmp/static/libsimple_editor.a"
+
+  _out_noarch=$(package_libs_bundle "1.0.0-rc.99" "noarch" "$_st_tmp/repo" "" "$_st_tmp/out" "deadbeef")
+  printf '%s\n' "$_out_noarch" | grep -Fq 'PACKAGED=simple-libs-1.0.0-rc.99-noarch.tar.gz' || { echo "SELFTEST FAIL: noarch name" >&2; exit 1; }
+  printf '%s\n' "$_out_noarch" | grep -Fq 'STDLIB_MODULES=2' || { echo "SELFTEST FAIL: noarch mod count" >&2; exit 1; }
+  [ -f "$_st_tmp/out/simple-libs-1.0.0-rc.99-noarch.tar.gz.sha256" ] || { echo "SELFTEST FAIL: missing noarch sha256" >&2; exit 1; }
+
+  _out_plat=$(package_libs_bundle "1.0.0-rc.99" "linux-x86_64" "$_st_tmp/repo" "$_st_tmp/static" "$_st_tmp/out" "deadbeef")
+  printf '%s\n' "$_out_plat" | grep -Fq 'PACKAGED=simple-libs-1.0.0-rc.99-linux-x86_64.tar.gz' || { echo "SELFTEST FAIL: plat name" >&2; exit 1; }
+  printf '%s\n' "$_out_plat" | grep -Fq 'STATIC_LIBS=1' || { echo "SELFTEST FAIL: static count" >&2; exit 1; }
+  _tb=$(tar_bin)
+  "$_tb" -tzf "$_st_tmp/out/simple-libs-1.0.0-rc.99-linux-x86_64.tar.gz" | grep -Fq 'lib/libsimple_editor.a' || { echo "SELFTEST FAIL: missing static lib in tar" >&2; exit 1; }
+  "$_tb" -tzf "$_st_tmp/out/simple-libs-1.0.0-rc.99-linux-x86_64.tar.gz" | grep -Fq 'lib-manifest.sdn' || { echo "SELFTEST FAIL: missing manifest in tar" >&2; exit 1; }
+
+  if package_libs_bundle "1.0.0-rc.99" "plan9-mips" "$_st_tmp/repo" "" "$_st_tmp/out" "deadbeef" >/dev/null 2>&1; then
+    echo "SELFTEST FAIL: unsupported platform accepted" >&2
+    exit 1
+  fi
+
+  echo "PASS — package-libs-rc selftest (noarch + platform static libs + invalid platform rejection)"
+}
+
+VERSION=""
+PLATFORM="noarch"
+SOURCE_ROOT="$DEFAULT_SOURCE_ROOT"
+STATIC_LIBS_DIR=""
+OUT_DIR="."
+COMMIT=""
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --selftest)
+      run_self_tests
+      exit 0
+      ;;
+    --version) VERSION=${2:?}; shift 2 ;;
+    --version=*) VERSION=${1#*=}; shift ;;
+    --platform) PLATFORM=${2:?}; shift 2 ;;
+    --platform=*) PLATFORM=${1#*=}; shift ;;
+    --source-root) SOURCE_ROOT=${2:?}; shift 2 ;;
+    --source-root=*) SOURCE_ROOT=${1#*=}; shift ;;
+    --static-libs-dir) STATIC_LIBS_DIR=${2:?}; shift 2 ;;
+    --static-libs-dir=*) STATIC_LIBS_DIR=${1#*=}; shift ;;
+    --out-dir) OUT_DIR=${2:?}; shift 2 ;;
+    --out-dir=*) OUT_DIR=${1#*=}; shift ;;
+    --commit) COMMIT=${2:?}; shift 2 ;;
+    --commit=*) COMMIT=${1#*=}; shift ;;
+    --help|-h)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "package-libs-rc: unknown option '$1'" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+package_libs_bundle "$VERSION" "$PLATFORM" "$SOURCE_ROOT" "$STATIC_LIBS_DIR" "$OUT_DIR" "$COMMIT"

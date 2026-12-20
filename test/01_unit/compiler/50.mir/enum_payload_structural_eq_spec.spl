@@ -1,0 +1,185 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/enum_payload_structural_eq_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# Structural equality lowering for enums with struct, text, and nested-enum payloads
+
+Native `rt_native_eq` (`rt_core_enum_eq`) only inspects runtime leaves,
+registered arrays, and registered enums; raw aggregate struct pointers compare
+by heap address and always return 0 for independently constructed struct
+payloads (doc/08_tracking/bug/native_testdb_enum_payload_equality_2026-12-09.md).
+
+This spec verifies that MIR lowering emits a module-local shared structural
+equality helper (`__enum_eq_<Name>_<hash>`) for enums whose variants carry
+struct/class, text, nested-structural-enum, or optional-structural payloads,
+wires both direct enum `==`/`!=` and enclosing struct field equality through
+that helper, supports user `__eq__` and recursive enums, and keeps plain
+unit/scalar enums on `rt_native_eq`.
+"""
+
+# @tag: unit, compiler, mir, enum
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.{HirModule}
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir.*
+
+val PROVIDER_SOURCE = "pub struct CaseId:\n    value: text\n\npub enum PlannedIdentity:\n    Recorded(id: CaseId)\n    Missing\n\npub struct AttemptOrd:\n    value: i64\n\npub enum AttemptIdentity:\n    StreamOrder(ordinal: AttemptOrd)\n    Missing\n\npub enum PairIdentity:\n    Both(id: CaseId, ordinal: AttemptOrd)\n    Empty\n\npub enum OuterIdentity:\n    Wrap(inner: PlannedIdentity)\n    NoneHere\n\npub enum Color:\n    Red\n    Green\n"
+
+val CONSUMER_SOURCE = "use lib.dep.\{CaseId, PlannedIdentity, AttemptOrd, AttemptIdentity, PairIdentity, OuterIdentity, Color\}\n\nstruct IdentityProjection:\n    planned: PlannedIdentity\n    attempt: AttemptIdentity\n\nfn diff_planned(row: IdentityProjection) -> bool:\n    row.planned != PlannedIdentity.Recorded(id: CaseId(value: \"case-adds\"))\n\nfn diff_attempt(row: IdentityProjection) -> bool:\n    row.attempt != AttemptIdentity.StreamOrder(ordinal: AttemptOrd(value: 0))\n\nfn same_projection(a: IdentityProjection, b: IdentityProjection) -> bool:\n    a == b\n\nfn same_pair(a: PairIdentity, b: PairIdentity) -> bool:\n    a == b\n\nfn same_outer(a: OuterIdentity, b: OuterIdentity) -> bool:\n    a == b\n\nfn same_color(a: Color, b: Color) -> bool:\n    a == b\n"
+
+val CUSTOM_EQ_AND_RECURSIVE_SOURCE = "struct ModuloId:\n    value: i64\n\nimpl ModuloId:\n    fn __eq__(other: ModuloId) -> bool:\n        self.value % 10 == other.value % 10\n\nenum CustomWrap:\n    Item(id: ModuloId)\n    Empty\n\nenum Tree:\n    Leaf(id: ModuloId)\n    Node(left: Tree, right: Tree)\n\nfn same_custom(a: CustomWrap, b: CustomWrap) -> bool:\n    a == b\n\nfn same_tree(a: Tree, b: Tree) -> bool:\n    a == b\n"
+
+fn lower_two_modules(provider_src: text, consumer_src: text) -> (MirModule, text):
+    val log = Logger(level: 0)
+    val provider_ast = parse_full_frontend(provider_src, "lib/dep.spl", "lib.dep", log)
+    val consumer_ast = parse_full_frontend(consumer_src, "app/main.spl", "app.main", log)
+    var modules: Dict<text, ParserModule> = {}
+    modules["lib.dep"] = provider_ast
+    val sources = [SourceFile(path: "lib/dep.spl", content: provider_src, module_name: "lib.dep")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var provider_lowering = hirlowering_for_module("lib.dep", surfaces)
+    var consumer_lowering = hirlowering_for_module("app.main", surfaces)
+    val provider_hir = provider_lowering.lower_module(provider_ast)
+    val consumer_hir = consumer_lowering.lower_module(consumer_ast)
+    var mir_lowering = MirLowering.new(consumer_hir.symbols)
+    var prescan_mods: Dict<text, HirModule> = {}
+    prescan_mods["lib.dep"] = provider_hir
+    prescan_mods["app.main"] = consumer_hir
+    mir_lowering.prescan_module_struct_names(prescan_mods, "lib.dep")
+    mir_lowering.prescan_module_struct_names(prescan_mods, "app.main")
+    val consumer_mir = mir_lowering.lower_module(consumer_hir)
+    var errs = ""
+    for e in mir_lowering.errors:
+        errs = errs + e.message + "\n"
+    (consumer_mir, errs)
+
+fn lower_single_module(source: text) -> (MirModule, text):
+    val log = Logger(level: 0)
+    val ast = parse_full_frontend(source, "app/main.spl", "app.main", log)
+    var modules: Dict<text, ParserModule> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: source, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowering = hirlowering_for_module("app.main", surfaces)
+    val hir = lowering.lower_module(ast)
+    var mir_lowering = MirLowering.new(hir.symbols)
+    var prescan_mods: Dict<text, HirModule> = {}
+    prescan_mods["app.main"] = hir
+    mir_lowering.prescan_module_struct_names(prescan_mods, "app.main")
+    val mir = mir_lowering.lower_module(hir)
+    var errs = ""
+    for e in mir_lowering.errors:
+        errs = errs + e.message + "\n"
+    (mir, errs)
+
+fn find_fn_by_name(module: MirModule, name: text) -> MirFunction?:
+    for f in module.functions.values():
+        if f.name == name or f.name.ends_with("." + name):
+            return Some(f)
+    None
+
+fn find_fn_by_prefix(module: MirModule, prefix: text) -> MirFunction?:
+    for f in module.functions.values():
+        if f.name.starts_with(prefix):
+            return Some(f)
+    None
+
+fn fn_call_names(function: MirFunction) -> [text]:
+    var names: [text] = []
+    for block in function.blocks:
+        for inst in block.instructions:
+            match inst.kind:
+                case Call(_, callee, _):
+                    match callee.kind:
+                        case Const(value, _):
+                            match value:
+                                case Str(name): names.push(name)
+                                case _: ()
+                        case _: ()
+                case _: ()
+    names
+
+fn calls_any_with_prefix(function: MirFunction, prefix: text) -> bool:
+    for name in fn_call_names(function):
+        if name.starts_with(prefix):
+            return true
+    false
+
+fn calls_exact(function: MirFunction, target: text) -> bool:
+    for name in fn_call_names(function):
+        if name == target:
+            return true
+    false
+
+fn calls_any_ending_with(function: MirFunction, suffix: text) -> bool:
+    for name in fn_call_names(function):
+        if name.ends_with(suffix):
+            return true
+    false
+
+describe "structural equality lowering for enums with struct payloads":
+    it "routes imported struct-payload enum comparisons through shared __enum_eq helpers":
+        val res = lower_two_modules(PROVIDER_SOURCE, CONSUMER_SOURCE)
+        expect(res.1).to_equal("")
+        val module = res.0
+
+        val diff_planned = find_fn_by_name(module, "diff_planned").unwrap()
+        expect(calls_any_with_prefix(diff_planned, "__enum_eq_PlannedIdentity_")).to_equal(true)
+        expect(calls_exact(diff_planned, "rt_native_eq")).to_equal(false)
+
+        val planned_helper = find_fn_by_prefix(module, "__enum_eq_PlannedIdentity_").unwrap()
+        expect(calls_exact(planned_helper, "rt_enum_id")).to_equal(true)
+        expect(calls_exact(planned_helper, "rt_enum_discriminant")).to_equal(true)
+        expect(calls_exact(planned_helper, "rt_enum_payload")).to_equal(true)
+        expect(calls_exact(planned_helper, "rt_text_eq_any")).to_equal(true)
+
+        val diff_attempt = find_fn_by_name(module, "diff_attempt").unwrap()
+        expect(calls_any_with_prefix(diff_attempt, "__enum_eq_AttemptIdentity_")).to_equal(true)
+        val attempt_helper = find_fn_by_prefix(module, "__enum_eq_AttemptIdentity_").unwrap()
+        expect(calls_exact(attempt_helper, "rt_enum_payload")).to_equal(true)
+
+    it "routes enum fields inside struct structural equality through __enum_eq helpers":
+        val res = lower_two_modules(PROVIDER_SOURCE, CONSUMER_SOURCE)
+        expect(res.1).to_equal("")
+        val same_proj = find_fn_by_name(res.0, "same_projection").unwrap()
+        expect(calls_any_with_prefix(same_proj, "__enum_eq_PlannedIdentity_")).to_equal(true)
+        expect(calls_any_with_prefix(same_proj, "__enum_eq_AttemptIdentity_")).to_equal(true)
+
+    it "compares multi-field struct payload variants slot by slot via rt_tuple_get":
+        val res = lower_two_modules(PROVIDER_SOURCE, CONSUMER_SOURCE)
+        expect(res.1).to_equal("")
+        val same_pair = find_fn_by_name(res.0, "same_pair").unwrap()
+        expect(calls_any_with_prefix(same_pair, "__enum_eq_PairIdentity_")).to_equal(true)
+        val pair_helper = find_fn_by_prefix(res.0, "__enum_eq_PairIdentity_").unwrap()
+        expect(calls_exact(pair_helper, "rt_tuple_get")).to_equal(true)
+        expect(calls_exact(pair_helper, "rt_text_eq_any")).to_equal(true)
+
+    it "recurses into nested structural-equality enums and keeps unit enums on rt_native_eq":
+        val res = lower_two_modules(PROVIDER_SOURCE, CONSUMER_SOURCE)
+        expect(res.1).to_equal("")
+        val outer_helper = find_fn_by_prefix(res.0, "__enum_eq_OuterIdentity_").unwrap()
+        expect(calls_any_with_prefix(outer_helper, "__enum_eq_PlannedIdentity_")).to_equal(true)
+
+        val same_color = find_fn_by_name(res.0, "same_color").unwrap()
+        expect(calls_exact(same_color, "rt_native_eq")).to_equal(true)
+        expect(find_fn_by_prefix(res.0, "__enum_eq_Color_").?).to_equal(false)
+
+    it "dispatches user __eq__ on struct payloads and terminates on recursive enums":
+        val res = lower_single_module(CUSTOM_EQ_AND_RECURSIVE_SOURCE)
+        expect(res.1).to_equal("")
+
+        val custom_helper = find_fn_by_prefix(res.0, "__enum_eq_CustomWrap_").unwrap()
+        expect(calls_any_ending_with(custom_helper, "__eq__")).to_equal(true)
+
+        val tree_helper = find_fn_by_prefix(res.0, "__enum_eq_Tree_").unwrap()
+        expect(calls_any_ending_with(tree_helper, "__eq__")).to_equal(true)
+        expect(calls_exact(tree_helper, tree_helper.name)).to_equal(true)

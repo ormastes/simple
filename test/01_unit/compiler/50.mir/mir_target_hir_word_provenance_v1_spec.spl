@@ -1,0 +1,164 @@
+# @cover src/compiler/20.hir/target_hir/target_word_provenance_v1.spl
+# TargetHIR B2-09: TargetWord 32/64 provenance resolution, cross-target invariance,
+# and typed TargetHIR cutover readiness gate + SDN serialization.
+
+use std.spec.*
+use compiler.common.mir_target_context.{MirTargetContext, mir_target_context_from_explicit}
+use compiler.hir.target_hir.hir_snapshot.{hir_snapshot_id_new, hir_snapshot_id_text}
+use compiler.hir.target_hir.target_hir.{TargetHIR, target_hir_for_explicit, target_hir_for_context, target_hir_target_id}
+use compiler.hir.target_hir.target_word_provenance_v1.{
+    TargetWordKindV1, TargetWordWidthV1, TargetWordProvenanceV1,
+    TargetHirCutoverStatusV1, TargetHirCutoverCheckV1,
+    target_word_kind_from_hir_name_v1, target_word_width_for_context_v1,
+    target_word_resolve_provenance_v1, target_word_verify_cross_target_invariance_v1,
+    target_hir_cutover_readiness_v1, target_hir_cutover_check_to_sdn_v1
+}
+use std.nogc_sync_mut.io.file_ops.{file_read}
+
+fn _view(snap_id, triple: text) -> TargetHIR:
+    target_hir_for_explicit(snap_id, triple, "llvm", 23, "types").unwrap()
+
+describe "TargetHIR TargetWord 32/64 provenance and cutover gate (B2-09)":
+    it "classifies isize, usize, ptr, and fixed scalars into TargetWordKindV1":
+        expect(target_word_kind_from_hir_name_v1("isize")).to_equal(TargetWordKindV1.SignedWord)
+        expect(target_word_kind_from_hir_name_v1("usize")).to_equal(TargetWordKindV1.UnsignedWord)
+        expect(target_word_kind_from_hir_name_v1("ptr")).to_equal(TargetWordKindV1.PointerWord)
+        expect(target_word_kind_from_hir_name_v1("i64")).to_equal(TargetWordKindV1.FixedScalar)
+        expect(target_word_kind_from_hir_name_v1("bool")).to_equal(TargetWordKindV1.FixedScalar)
+
+    it "maps supported 32-bit and 64-bit contexts and rejects unsupported arch":
+        val ctx_i686 = mir_target_context_from_explicit("i686-unknown-linux-gnu", "llvm", 23).unwrap()
+        val ctx_rv32 = mir_target_context_from_explicit("riscv32-unknown-none-elf", "llvm", 23).unwrap()
+        val ctx_arm = mir_target_context_from_explicit("armv7-unknown-linux-gnueabihf", "llvm", 23).unwrap()
+        val ctx_x64 = mir_target_context_from_explicit("x86_64-unknown-linux-gnu", "llvm", 23).unwrap()
+        val ctx_a64 = mir_target_context_from_explicit("aarch64-unknown-linux-gnu", "llvm", 23).unwrap()
+        val ctx_rv64 = mir_target_context_from_explicit("riscv64-unknown-linux-gnu", "llvm", 23).unwrap()
+        expect(target_word_width_for_context_v1(ctx_i686).unwrap()).to_equal(TargetWordWidthV1.Bits32)
+        expect(target_word_width_for_context_v1(ctx_rv32).unwrap()).to_equal(TargetWordWidthV1.Bits32)
+        expect(target_word_width_for_context_v1(ctx_arm).unwrap()).to_equal(TargetWordWidthV1.Bits32)
+        expect(target_word_width_for_context_v1(ctx_x64).unwrap()).to_equal(TargetWordWidthV1.Bits64)
+        expect(target_word_width_for_context_v1(ctx_a64).unwrap()).to_equal(TargetWordWidthV1.Bits64)
+        expect(target_word_width_for_context_v1(ctx_rv64).unwrap()).to_equal(TargetWordWidthV1.Bits64)
+        val bad = MirTargetContext(arch: "mips64", os: "linux", abi: "gnu", backend: "llvm", version: 23)
+        val err = target_word_width_for_context_v1(bad).unwrap_err()
+        expect(err).to_equal("target_word_unsupported_arch: mips64")
+
+    it "resolves 64-bit word provenance across x86_64 Linux, Windows, and aarch64":
+        val snap = hir_snapshot_id_new("app.word64", "digest64", 1).unwrap()
+        for triple in ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc", "aarch64-unknown-linux-gnu"]:
+            val v = _view(snap, triple)
+            for name in ["isize", "usize", "ptr"]:
+                val p = target_word_resolve_provenance_v1(v, snap, name).unwrap()
+                expect(p.type_name).to_equal(name)
+                expect(p.width).to_equal(TargetWordWidthV1.Bits64)
+                expect(p.byte_size).to_equal(8)
+                expect(p.align).to_equal(8)
+                expect(p.snapshot_id).to_equal(hir_snapshot_id_text(snap))
+                expect(p.target_id).to_equal(target_hir_target_id(v))
+
+    it "resolves 32-bit word provenance across i686 Linux, i686 Windows, and riscv32":
+        val snap = hir_snapshot_id_new("app.word32", "digest32", 2).unwrap()
+        for triple in ["i686-unknown-linux-gnu", "i686-pc-windows-msvc", "riscv32-unknown-none-elf"]:
+            val v = _view(snap, triple)
+            for name in ["isize", "usize", "ptr"]:
+                val p = target_word_resolve_provenance_v1(v, snap, name).unwrap()
+                expect(p.width).to_equal(TargetWordWidthV1.Bits32)
+                expect(p.byte_size).to_equal(4)
+                expect(p.align).to_equal(4)
+
+    it "applies x86 64-bit scalar alignment rule and Windows x86 ABI override":
+        val snap = hir_snapshot_id_new("app.align", "digest_align", 0).unwrap()
+        val x86_lin = _view(snap, "i686-unknown-linux-gnu")
+        val x86_win = _view(snap, "i686-pc-windows-msvc")
+        val rv32 = _view(snap, "riscv32-unknown-none-elf")
+        for name in ["i64", "u64", "f64"]:
+            val pl = target_word_resolve_provenance_v1(x86_lin, snap, name).unwrap()
+            val pw = target_word_resolve_provenance_v1(x86_win, snap, name).unwrap()
+            val pr = target_word_resolve_provenance_v1(rv32, snap, name).unwrap()
+            expect(pl.byte_size).to_equal(8)
+            expect(pl.align).to_equal(4)
+            expect(pw.byte_size).to_equal(8)
+            expect(pw.align).to_equal(8)
+            expect(pr.byte_size).to_equal(8)
+            expect(pr.align).to_equal(8)
+
+    it "keeps fixed-width scalars invariant across 32-bit and 64-bit targets":
+        val snap = hir_snapshot_id_new("app.fixed", "digest_fixed", 3).unwrap()
+        val v32 = _view(snap, "riscv32-unknown-none-elf")
+        val v64 = _view(snap, "x86_64-unknown-linux-gnu")
+        val names: [text] = ["bool", "i8", "u8", "i16", "u16", "i32", "u32", "f32", "char", "i64", "u64", "f64"]
+        val sizes: [i64] = [1, 1, 1, 2, 2, 4, 4, 4, 4, 8, 8, 8]
+        for i in 0..names.len():
+            val p32 = target_word_resolve_provenance_v1(v32, snap, names[i]).unwrap()
+            val p64 = target_word_resolve_provenance_v1(v64, snap, names[i]).unwrap()
+            expect(p32.word_kind).to_equal(TargetWordKindV1.FixedScalar)
+            expect(p64.word_kind).to_equal(TargetWordKindV1.FixedScalar)
+            expect(p32.byte_size).to_equal(sizes[i])
+            expect(p64.byte_size).to_equal(sizes[i])
+
+    it "rejects snapshot mismatch with a named target_word_snapshot_mismatch error":
+        val snap_a = hir_snapshot_id_new("app.a", "aaa", 1).unwrap()
+        val snap_b = hir_snapshot_id_new("app.b", "bbb", 1).unwrap()
+        val v = _view(snap_a, "x86_64-unknown-linux-gnu")
+        val err = target_word_resolve_provenance_v1(v, snap_b, "usize").unwrap_err()
+        expect(err).to_start_with("target_word_snapshot_mismatch:")
+
+    it "rejects unknown types with target_word_unresolved_type":
+        val snap = hir_snapshot_id_new("app.unknown", "uuu", 0).unwrap()
+        val v = _view(snap, "x86_64-unknown-linux-gnu")
+        val err = target_word_resolve_provenance_v1(v, snap, "OpaqueStruct").unwrap_err()
+        expect(err).to_equal("target_word_unresolved_type: OpaqueStruct")
+
+    it "rejects unsupported arch in TargetHIR context during provenance resolution":
+        val snap = hir_snapshot_id_new("app.arch", "arch0", 0).unwrap()
+        val bad_ctx = MirTargetContext(arch: "sparc64", os: "linux", abi: "gnu", backend: "llvm", version: 23)
+        val bad_view = target_hir_for_context(snap, bad_ctx, "types").unwrap()
+        val err = target_word_resolve_provenance_v1(bad_view, snap, "ptr").unwrap_err()
+        expect(err).to_equal("target_word_unsupported_arch: sparc64")
+
+    it "verifies cross-target invariance on 32/64 pairs and catches inverted widths":
+        val snap = hir_snapshot_id_new("app.inv", "inv1", 4).unwrap()
+        val v32 = _view(snap, "i686-unknown-linux-gnu")
+        val v64 = _view(snap, "aarch64-unknown-linux-gnu")
+        for ty in ["isize", "usize", "ptr", "bool", "i32", "i64", "f64"]:
+            val st = target_word_verify_cross_target_invariance_v1(snap, ty, v32, v64).unwrap()
+            expect(st).to_equal(TargetHirCutoverStatusV1.Ready)
+        val err_inv = target_word_verify_cross_target_invariance_v1(snap, "usize", v64, v32).unwrap_err()
+        expect(err_inv).to_start_with("target_word_expected_32bit:")
+
+    it "gates cutover readiness strictly on typed mode, zero mismatches, zero raw calls, and Ready provenance":
+        val ready = target_hir_cutover_readiness_v1("typed", 0, 0, TargetHirCutoverStatusV1.Ready)
+        expect(ready.status).to_equal(TargetHirCutoverStatusV1.Ready)
+        expect(ready.reason).to_equal("ready")
+
+        val bad_mode = target_hir_cutover_readiness_v1("shadow", 0, 0, TargetHirCutoverStatusV1.Ready)
+        expect(bad_mode.status).to_equal(TargetHirCutoverStatusV1.Blocked)
+        expect(bad_mode.reason).to_contain("mode_not_typed:shadow")
+
+        val all_blocked = target_hir_cutover_readiness_v1("legacy", 3, 2, TargetHirCutoverStatusV1.Blocked)
+        expect(all_blocked.status).to_equal(TargetHirCutoverStatusV1.Blocked)
+        expect(all_blocked.reason).to_contain("mode_not_typed:legacy")
+        expect(all_blocked.reason).to_contain("shadow_mismatches:3")
+        expect(all_blocked.reason).to_contain("raw_hir_adapter_calls:2")
+        expect(all_blocked.reason).to_contain("provenance_blocked")
+
+    it "serializes cutover readiness check to deterministic SDN":
+        val ready = target_hir_cutover_readiness_v1("typed", 0, 0, TargetHirCutoverStatusV1.Ready)
+        val sdn_ready = target_hir_cutover_check_to_sdn_v1(ready)
+        expect(sdn_ready).to_contain("status: \"ready\"")
+        expect(sdn_ready).to_contain("mode: \"typed\"")
+        expect(sdn_ready).to_contain("shadow_mismatches: 0")
+        expect(sdn_ready).to_contain("raw_hir_adapter_calls: 0")
+        expect(sdn_ready).to_contain("reason: \"ready\"")
+
+        val blocked = target_hir_cutover_readiness_v1("shadow", 1, 4, TargetHirCutoverStatusV1.Blocked)
+        val sdn_blocked = target_hir_cutover_check_to_sdn_v1(blocked)
+        expect(sdn_blocked).to_contain("status: \"blocked\"")
+        expect(sdn_blocked).to_contain("shadow_mismatches: 1")
+        expect(sdn_blocked).to_contain("raw_hir_adapter_calls: 4")
+        expect(sdn_blocked).to_contain("provenance_blocked")
+
+    it "enforces 20.hir layer isolation from compiler.types":
+        val src = file_read("src/compiler/20.hir/target_hir/target_word_provenance_v1.spl")
+        expect(src.contains("use compiler.types")).to_be(false)
+        expect(src.contains("use compiler.common.mir_target_context")).to_be(true)

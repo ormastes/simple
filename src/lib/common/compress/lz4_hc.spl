@@ -1,0 +1,288 @@
+# LZ4 HC (High-Compression) Block & Frame Compressor — Pure Simple
+#
+# Deep 64 KiB sliding-window hash-chain match finder (`head` + `prev` chains),
+# configurable search depth by compression level (4..12), and lazy match
+# selection (checking `pos + 1` for a strictly longer match before emitting).
+#
+# Produces 100% standard-compatible LZ4 blocks and frames (magic 0x184D2204)
+# decoded cleanly by `std.common.compress.lz4.{lz4_decompress_block,
+# lz4_decompress_frame}`.
+
+use std.common.crypto.xxhash.{xxhash32}
+
+# ============================================================================
+# Constants
+# ============================================================================
+
+val LZ4_HC_MIN_MATCH: i64 = 4
+val LZ4_HC_WINDOW_SIZE: i64 = 65536
+val LZ4_HC_WINDOW_MASK: i64 = 65535
+val LZ4_HC_MAX_OFFSET: i64 = 65535
+val LZ4_HC_HASH_SIZE: i64 = 4096
+val LZ4_HC_HASH_MASK: i64 = 4095
+val LZ4_HC_FRAME_MAX_BLOCK: i64 = 65536
+val LZ4_HC_MIN_LEVEL: i64 = 4
+val LZ4_HC_MAX_LEVEL: i64 = 12
+
+# ============================================================================
+# Internal Helpers
+# ============================================================================
+
+pub fn lz4_hc_search_depth(level: i64) -> i64:
+    """Return the hash-chain search depth for LZ4 HC level (clamped to 4..12)."""
+    var lv = level
+    if lv < LZ4_HC_MIN_LEVEL:
+        lv = LZ4_HC_MIN_LEVEL
+    if lv > LZ4_HC_MAX_LEVEL:
+        lv = LZ4_HC_MAX_LEVEL
+    val shift = lv - LZ4_HC_MIN_LEVEL
+    16 << shift
+
+fn _hc_hash4(data: [u8], pos: i64) -> i64:
+    """Compute a 12-bit Knuth multiplicative hash of the 4 bytes at `pos`."""
+    val b0 = data[pos] as i64
+    val b1 = data[pos + 1] as i64
+    val b2 = data[pos + 2] as i64
+    val b3 = data[pos + 3] as i64
+    val v = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+    ((v * 2654435761) >> 20) & LZ4_HC_HASH_MASK
+
+fn _hc_match_len(src: [u8], a: i64, b: i64, max_len: i64) -> i64:
+    """Measure exact match length between `a` and `b` up to `max_len`."""
+    var m: i64 = 0
+    while m < max_len and src[a + m] == src[b + m]:
+        m = m + 1
+    m
+
+fn _hc_emit_sequence(
+    out: [u8],
+    src: [u8],
+    lit_start: i64,
+    lit_len: i64,
+    match_offset: i64,
+    match_len: i64
+) -> [u8]:
+    """Emit one LZ4 sequence: token + lit-ext + literals + LE16 offset + match-ext."""
+    var res = out
+    val ll_nib = if lit_len >= 15: 15 else: lit_len
+    val ml_base = match_len - LZ4_HC_MIN_MATCH
+    val ml_nib = if ml_base >= 15: 15 else: ml_base
+    res.push(((ll_nib << 4) | ml_nib) as u8)
+    if lit_len >= 15:
+        var rem = lit_len - 15
+        while rem >= 255:
+            res.push(255u8)
+            rem = rem - 255
+        res.push(rem as u8)
+    var i: i64 = 0
+    while i < lit_len:
+        res.push(src[lit_start + i])
+        i = i + 1
+    res.push((match_offset & 0xFF) as u8)
+    res.push(((match_offset >> 8) & 0xFF) as u8)
+    if ml_base >= 15:
+        var rem = ml_base - 15
+        while rem >= 255:
+            res.push(255u8)
+            rem = rem - 255
+        res.push(rem as u8)
+    res
+
+fn _hc_emit_last_literals(out: [u8], src: [u8], lit_start: i64, lit_len: i64) -> [u8]:
+    """Emit the final literal-only LZ4 sequence (lower nibble = 0, no match)."""
+    var res = out
+    if lit_len == 0:
+        return res
+    val ll_nib = if lit_len >= 15: 15 else: lit_len
+    res.push((ll_nib << 4) as u8)
+    if lit_len >= 15:
+        var rem = lit_len - 15
+        while rem >= 255:
+            res.push(255u8)
+            rem = rem - 255
+        res.push(rem as u8)
+    var i: i64 = 0
+    while i < lit_len:
+        res.push(src[lit_start + i])
+        i = i + 1
+    res
+
+fn _hc_push_le32_u(out: [u8], v: u32) -> [u8]:
+    var res = out
+    res.push((v & 0xFFu32).to_u8())
+    res.push(((v >> 8u32) & 0xFFu32).to_u8())
+    res.push(((v >> 16u32) & 0xFFu32).to_u8())
+    res.push(((v >> 24u32) & 0xFFu32).to_u8())
+    res
+
+fn _hc_append_bytes(dst: [u8], src: [u8]) -> [u8]:
+    var res = dst
+    var i: i64 = 0
+    while i < src.len():
+        res.push(src[i])
+        i = i + 1
+    res
+
+struct _HcMatch:
+    length: i64
+    offset: i64
+
+fn _hc_find_best_match(
+    src: [u8],
+    pos: i64,
+    max_ml: i64,
+    head: [i64],
+    prev: [i64],
+    max_attempts: i64
+) -> _HcMatch:
+    """Walk the 64 KiB hash chain from `head[h]` to find the longest match at `pos`."""
+    var best_len: i64 = 0
+    var best_off: i64 = 0
+    if max_ml < LZ4_HC_MIN_MATCH:
+        return _HcMatch(length: 0, offset: 0)
+    val h = _hc_hash4(src, pos)
+    val b0 = src[pos]
+    val b1 = src[pos + 1]
+    val b2 = src[pos + 2]
+    val b3 = src[pos + 3]
+    var cand = head[h]
+    var attempts: i64 = 0
+    while cand >= 0 and attempts < max_attempts:
+        val dist = pos - cand
+        if dist <= 0 or dist > LZ4_HC_MAX_OFFSET:
+            break
+        # Reject candidates that cannot beat current best_len on the check byte
+        var may_beat = true
+        if best_len >= LZ4_HC_MIN_MATCH and best_len < max_ml:
+            if src[cand + best_len] != src[pos + best_len]:
+                may_beat = false
+        if may_beat and src[cand] == b0 and src[cand + 1] == b1 and src[cand + 2] == b2 and src[cand + 3] == b3:
+            val ml = 4 + _hc_match_len(src, cand + 4, pos + 4, max_ml - 4)
+            if ml > best_len:
+                best_len = ml
+                best_off = dist
+                if best_len == max_ml:
+                    break
+        val next_cand = prev[cand & LZ4_HC_WINDOW_MASK]
+        if next_cand >= cand:
+            break
+        cand = next_cand
+        attempts = attempts + 1
+    _HcMatch(length: best_len, offset: best_off)
+
+# ============================================================================
+# Public API
+# ============================================================================
+
+pub fn lz4_hc_compress_block(data: [u8], level: i64) -> [u8]:
+    """Compress `data` into a standard raw LZ4 block using LZ4 HC.
+
+    Uses a 64 KiB sliding-window hash chain (`head` + `prev`), level-scaled
+    search depth (level 4..12), and lazy match evaluation at `pos + 1`.
+    Honours all LZ4 block format constraints (min match 4, last 5 bytes are
+    literals, last match starts >= 12 bytes from block end, offset 1..65535).
+    """
+    val n = data.len()
+    if n == 0:
+        return []
+    if n < 13:
+        return _hc_emit_last_literals([], data, 0, n)
+
+    val max_attempts = lz4_hc_search_depth(level)
+    val win_len = if n < LZ4_HC_WINDOW_SIZE: n else: LZ4_HC_WINDOW_SIZE
+    var head: [i64] = [-1; LZ4_HC_HASH_SIZE]
+    var prev: [i64] = [-1; win_len]
+
+    var out: [u8] = []
+    var pos: i64 = 0
+    var lit_start: i64 = 0
+    var next_insert: i64 = 0
+    val match_limit = n - 12
+
+    while pos < match_limit:
+        # Insert all positions strictly before `pos` into the hash chain
+        while next_insert < pos and next_insert + 4 <= n:
+            val ih = _hc_hash4(data, next_insert)
+            prev[next_insert & LZ4_HC_WINDOW_MASK] = head[ih]
+            head[ih] = next_insert
+            next_insert = next_insert + 1
+
+        val max_ml = n - 5 - pos
+        var best = _hc_find_best_match(data, pos, max_ml, head, prev, max_attempts)
+        if best.length < LZ4_HC_MIN_MATCH:
+            pos = pos + 1
+        else:
+            # Lazy match selection: check `pos + 1` for a strictly longer match
+            var lazy_active = true
+            while lazy_active and pos + 1 < match_limit:
+                # Insert `pos` before probing `pos + 1` so offset-1 RLE matches are visible
+                if next_insert == pos and pos + 4 <= n:
+                    val ph = _hc_hash4(data, pos)
+                    prev[pos & LZ4_HC_WINDOW_MASK] = head[ph]
+                    head[ph] = pos
+                    next_insert = pos + 1
+                val next_max_ml = n - 5 - (pos + 1)
+                val next_best = _hc_find_best_match(data, pos + 1, next_max_ml, head, prev, max_attempts)
+                if next_best.length > best.length:
+                    pos = pos + 1
+                    best = next_best
+                else:
+                    lazy_active = false
+
+            val lit_len = pos - lit_start
+            out = _hc_emit_sequence(out, data, lit_start, lit_len, best.offset, best.length)
+            pos = pos + best.length
+            lit_start = pos
+
+    val final_lit_len = n - lit_start
+    out = _hc_emit_last_literals(out, data, lit_start, final_lit_len)
+    out
+
+pub fn lz4_hc_compress_frame(data: [u8], level: i64) -> [u8]:
+    """Compress `data` into a standard LZ4 frame (magic 0x184D2204) using LZ4 HC.
+
+    Emits independent 64 KiB max blocks with a frame content checksum (xxhash32),
+    falling back to raw uncompressed block storage whenever an LZ4 HC block is
+    not strictly smaller than its input chunk. Decoded cleanly by
+    `std.common.compress.lz4.lz4_decompress_frame`.
+    """
+    # FLG = 0x64: version=01 (bits 7:6), B.Indep=1 (bit 5), C.Checksum=1 (bit 2)
+    val flg: u8 = 0x64u8
+    # BD = 0x40: max block size = 64 KiB
+    val bd: u8 = 0x40u8
+    val desc: [u8] = [flg, bd]
+    val hc: u8 = ((xxhash32(desc, 0u32) >> 8u32) & 0xFFu32).to_u8()
+
+    var out: [u8] = [0x04u8, 0x22u8, 0x4Du8, 0x18u8, flg, bd, hc]
+
+    var pos: i64 = 0
+    val total = data.len()
+    while pos < total:
+        var end = pos + LZ4_HC_FRAME_MAX_BLOCK
+        if end > total:
+            end = total
+        var chunk: [u8] = []
+        if pos == 0 and end == total:
+            chunk = data
+        else:
+            var ci = pos
+            while ci < end:
+                chunk.push(data[ci])
+                ci = ci + 1
+        var block_data = lz4_hc_compress_block(chunk, level)
+        var is_uncompressed = false
+        if block_data.len() >= chunk.len():
+            block_data = chunk
+            is_uncompressed = true
+        var size_word: u32 = block_data.len().to_u32()
+        if is_uncompressed:
+            size_word = size_word | 0x80000000u32
+        out = _hc_push_le32_u(out, size_word)
+        out = _hc_append_bytes(out, block_data)
+        pos = end
+
+    # End mark (4 zero bytes) + content checksum (xxhash32)
+    out = _hc_push_le32_u(out, 0u32)
+    val cc = xxhash32(data, 0u32)
+    out = _hc_push_le32_u(out, cc)
+    out

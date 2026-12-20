@@ -1,0 +1,1492 @@
+# Simple Orchestrator Server (`caret-serve`) driving Caret Suite (`cs`) sessions.
+#
+# Resolves `orchestrator` server context from `host.sdn` -> `servers.sdn`,
+# opens a real WAL-backed Orchestrator Controller (`local-init`/`submit`/`inspect`/`cancel`),
+# binds an authenticated loopback TCP listener (`127.0.0.1:0`), and coordinates
+# Caret Suite agent + container + worktree lifecycle (launch, inspect, send,
+# crashed-list, relaunch, clean close, and full shutdown cleanup).
+
+use std.nogc_sync_mut.sosix.host.{sosix_getpid, file_remove, dir_exists, dir_create_all,
+    dir_list, dir_remove, dir_remove_all}
+use std.nogc_sync_mut.sosix.time.sosix_time_now_unix_micros
+use std.nogc_sync_mut.sosix.fs_v1.sosix_fs_host_arch
+use std.nogc_async_mut.sosix.host_facade.{sosix_host_os}
+use std.nogc_sync_mut.sosix.entropy.sosix_random_hex
+use std.nogc_sync_mut.fs.host_path.host_path_is_absolute
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+use std.nogc_sync_mut.io.signal_stubs.{signal_handler_install, signal_dispatch_pending}
+use std.common.build_manager.contracts.builder_identifier_valid_v1
+use std.common.crypto.sha256.sha256_text
+use std.common.sdn.value.SdnValue
+use std.common.sdn.encode.{sdn_encode_canonical, sdn_encoded_text_size_v1}
+use app.orchestrator.validation.OrchestratorValidationReplyV1
+use app.orchestrator.local_controller.orchestrator_local_input_command_v1
+use app.orchestrator.reply_cleanup_v2.orchestrator_reply_cleanup_v2
+use app.orchestrator.server_command_v1.server_selection_v1
+use app.orchestrator.caret_session_codec_v1.{orchestrator_caret_int_v1, orchestrator_caret_bool_v1}
+use app.orchestrator.caret_session_protocol_v1.{OrchestratorCaretServerInfoV1,
+    orchestrator_caret_error_reply_v1, orchestrator_caret_parse_dict_v1,
+    orchestrator_caret_str_v1, orchestrator_caret_arr_v1,
+    orchestrator_caret_join_path_v1,
+    orchestrator_caret_write_frame_v1, orchestrator_caret_read_frame_v1,
+    orchestrator_caret_server_info_save_v1}
+use app.orchestrator.caret_worker_dispatch_v1.{
+    CaretWorkerInventoryRecordV1, CaretLaunchPlanV1, CaretWorkerReceiptV1,
+    CaretSessionAllocationV1, CaretControllerDispatchRegistryV1, CaretHostProbeResultV1,
+    caret_dispatch_registry_new_v1, caret_launch_plan_encode_v1, caret_launch_plan_decode_v1,
+    caret_worker_receipt_encode_v1, caret_worker_receipt_decode_v1,
+    caret_worker_inventory_encode_v1, caret_worker_inventory_decode_v1,
+    caret_registry_register_worker_v1, caret_registry_list_hosts_v1, caret_registry_probe_host_v1,
+    caret_registry_refresh_worker_heartbeat_v1, caret_registry_record_live_probe_v1,
+    caret_worker_listen_addr_check_v1,
+    caret_registry_prepare_launch_v1, caret_registry_apply_receipt_checked_v1,
+    caret_registry_mark_uncertain_v1, caret_registry_mark_dirty_worktree_v1,
+    caret_registry_reconcile_restart_v1, caret_worker_rpc_call_v1, caret_worker_rpc_call_within_v1,
+    caret_registry_auto_place_probe_candidates_v1}
+use app.orchestrator.caret_pane_mux_v1.{
+    CaretPaneMuxRegistryV1, pane_mux_registry_new_v1, pane_mux_active_writer_count_v1,
+    pane_mux_attach_v1, pane_mux_take_control_v1, pane_mux_release_control_v1,
+    pane_mux_push_output_v1, pane_mux_read_output_v1,
+    pane_mux_apply_input_v1, pane_mux_apply_resize_v1,
+    pane_mux_detach_v1, pane_mux_restart_recover_v1, pane_mux_reconcile_recovered_v1}
+use app.llm_caret.cs_dashboard.{CsDashboard, cs_dashboard_new, cs_refresh,
+    cs_handle_command, cs_apply_action, cs_quote_word_if_needed, cs_reap_containers}
+use app.llm_caret.cs_container_lifecycle_v1.{CsContainerSessionRecordV1,
+    cs_container_records_load_v1,
+    cs_container_reconcile_v1, cs_container_crashed_records_v1, cs_container_close_record_v1,
+    cs_container_cleanup_old_v1}
+use app.llm_caret.pane_backend.{pane_list, pane_cleanup_session, pane_send_raw, pane_capture, pane_resize}
+
+const ORCH_CARET_CRASHED_MAX_ITEMS_V1: i64 = 64
+const ORCH_CARET_CLEANUP_MAX_ITEMS_V1: i64 = 128
+const ORCH_CARET_REPLY_BYTE_BUDGET_V1: i64 = 48000
+
+var _caret_serve_signal_stop_v1: bool = false
+
+fn _caret_serve_on_stop_signal_v1():
+    _caret_serve_signal_stop_v1 = true
+
+fn _caret_serve_cleanup_state_root_v1(runtime_dir: text, state_root: text):
+    if state_root != "" and dir_exists(state_root):
+        val _rm_state = dir_remove_all(state_root)
+    if dir_exists(runtime_dir) and dir_list(runtime_dir).len() == 0:
+        val _rm_rt = dir_remove(runtime_dir, false)
+
+fn _orch_caret_provider_v1(spec_arg: text) -> text:
+    val head = spec_arg.split(":")[0].split("/")[0].trim().lower()
+    if ["codex", "claude", "gemini", "kimi", "agy"].contains(head):
+        return head
+    "gemini"
+
+fn _orch_caret_container_arg_v1(launch_args: [text]) -> text:
+    var i = 0
+    while i < launch_args.len():
+        val word = launch_args[i]
+        if word == "--container" and i + 1 < launch_args.len():
+            return launch_args[i + 1].trim()
+        if word.starts_with("--container="):
+            return word.substring(12, word.byte_len()).trim()
+        i = i + 1
+    ""
+
+pub fn orchestrator_caret_os_name_v1(host_os: text) -> text:
+    val lowered = host_os.trim().lower()
+    if lowered == "macos" or lowered == "darwin":
+        return "macos"
+    if lowered == "windows":
+        return "windows"
+    if lowered == "freebsd":
+        return "freebsd"
+    if lowered == "simpleos":
+        return "simpleos"
+    "linux"
+
+pub fn orchestrator_caret_runtime_class_v1(host_os: text, launch_args: [text]) -> text:
+    val os_name = orchestrator_caret_os_name_v1(host_os)
+    val container_arg = _orch_caret_container_arg_v1(launch_args)
+    if container_arg == "host-process" or container_arg == "host-worktree" or container_arg == "native-process":
+        return "native-process"
+    if container_arg == "simple-pure" or container_arg == "simple-pure-process" or container_arg == "pure":
+        return "simple-pure-process"
+    if os_name == "macos":
+        return "macos-seatbelt"
+    if os_name == "windows":
+        return "windows-docker-process"
+    if os_name == "freebsd":
+        return "freebsd-jail"
+    if os_name == "simpleos":
+        return "simple-pure-process"
+    if os_name == "linux":
+        return "podman-rootless"
+    "native-process"
+
+pub fn orchestrator_caret_pod_sdn_for_os_v1(ns: text, name: text, provider_name: text,
+        task_ref: text, host_os: text, launch_args: [text]) -> text:
+    val os_name = orchestrator_caret_os_name_v1(host_os)
+    val runtime_class = orchestrator_caret_runtime_class_v1(os_name, launch_args)
+    ("apiVersion: orchestration.simple/v1alpha1\n" +
+     "kind: AgentSession\n" +
+     "metadata:\n" +
+     "    name: " + name + "\n" +
+     "    namespace: " + ns + "\n" +
+     "spec:\n" +
+     "    resourceProfileRef: agent-cpu\n" +
+     "    hostPoolRef: same-host-pool\n" +
+     "    runtimeClassRef: " + runtime_class + "\n" +
+     "    agent:\n" +
+     "        provider: " + provider_name + "\n" +
+     "        taskRef: " + task_ref + "\n" +
+     "    workspace:\n" +
+     "        repositoryRef: simple-local\n" +
+     "        revisionRef: head\n" +
+     "        isolation: worktree\n" +
+     "        retention: retain-on-failure-or-dirty\n" +
+     "    session:\n" +
+     "        frontend: smux\n" +
+     "        persistent: true\n" +
+     "        disconnectPolicy: retain\n" +
+     "    template:\n" +
+     "        os:\n" +
+     "            name: " + os_name + "\n" +
+     "        containers:\n" +
+     "            - name: agent\n" +
+     "              image: \"local/simple-agent:1.0.0\"\n")
+
+fn _orch_caret_pod_sdn_v1(ns: text, name: text, provider_name: text, task_ref: text,
+        launch_args: [text]) -> text:
+    orchestrator_caret_pod_sdn_for_os_v1(ns, name, provider_name, task_ref, sosix_host_os(), launch_args)
+
+fn _orch_caret_live_pane_ids_v1(session: text) -> [text]:
+    var ids: [text] = []
+    for p in pane_list(session):
+        ids.push(p.pane_id)
+    ids
+
+fn _orch_caret_clamp_text_v1(s: text, max_bytes: i64) -> text:
+    if sdn_encoded_text_size_v1(s) <= max_bytes:
+        return s
+    if max_bytes <= 8:
+        return "..."
+    # Reserve 5 bytes for surrounding SDN quotes and the "..." suffix, and cap raw bytes at half of the remainder so escaping cannot exceed max_bytes.
+    val raw_cap = (max_bytes - 5) / 2
+    val slice_end = if s.byte_len() > raw_cap: raw_cap else: s.byte_len()
+    var cut = slice_end
+    # Avoid splitting multi-byte UTF-8 continuation bytes (0x80..0xBF).
+    while cut > 0:
+        val b = s.byte_at(cut) as i64
+        if b < 128 or b >= 192:
+            break
+        cut = cut - 1
+    s.substring(0, cut) + "..."
+
+pub fn orchestrator_caret_encode_crashed_reply_v1(crashed: [CsContainerSessionRecordV1]) -> text:
+    var items: [SdnValue] = []
+    var names: [SdnValue] = []
+    var approx_bytes = 256
+    for rec in crashed:
+        if items.len() >= ORCH_CARET_CRASHED_MAX_ITEMS_V1:
+            break
+        val wt = _orch_caret_clamp_text_v1(rec.worktree_path, 4096)
+        val sp = _orch_caret_clamp_text_v1(rec.spec, 4096)
+        val agent_id = _orch_caret_clamp_text_v1(rec.agent_id, 512)
+        val cname = _orch_caret_clamp_text_v1(rec.name, 512)
+        val item_bytes = (sdn_encoded_text_size_v1(agent_id) + sdn_encoded_text_size_v1(cname) * 2 +
+            sdn_encoded_text_size_v1(wt) + sdn_encoded_text_size_v1(sp) + 128)
+        if approx_bytes + item_bytes > ORCH_CARET_REPLY_BYTE_BUDGET_V1:
+            break
+        approx_bytes = approx_bytes + item_bytes
+        names.push(SdnValue.String(cname))
+        items.push(SdnValue.Dict({
+            "agentId": SdnValue.String(agent_id),
+            "containerName": SdnValue.String(cname),
+            "exitCode": SdnValue.Int(rec.exit_code),
+            "worktreePath": SdnValue.String(wt),
+            "spec": SdnValue.String(sp)
+        }))
+    _orch_caret_encode_reply_v1({
+        "ok": SdnValue.Bool(true),
+        "status": SdnValue.String("crashed-list"),
+        "crashedCount": SdnValue.Int(crashed.len()),
+        "returnedCount": SdnValue.Int(items.len()),
+        "truncated": SdnValue.Bool(items.len() < crashed.len()),
+        "crashedNames": SdnValue.Array(names),
+        "containers": SdnValue.Array(items)
+    })
+
+fn _orch_caret_bounded_text_array_v1(values: [text], max_items: i64) -> ([SdnValue], bool):
+    var out: [SdnValue] = []
+    var approx_bytes = 0
+    for raw_v in values:
+        if out.len() >= max_items:
+            return (out, true)
+        val v = _orch_caret_clamp_text_v1(raw_v, 4096)
+        val entry_bytes = sdn_encoded_text_size_v1(v) + 8
+        if approx_bytes + entry_bytes > 12000:
+            return (out, true)
+        approx_bytes = approx_bytes + entry_bytes
+        out.push(SdnValue.String(v))
+    (out, false)
+
+fn _orch_caret_encode_reply_v1(fields: Dict<text, SdnValue>) -> text:
+    var out = fields
+    out["version"] = SdnValue.Int(1)
+    out["kind"] = SdnValue.String("orchestrator-caret-reply")
+    sdn_encode_canonical(SdnValue.Dict(out)) + "\n"
+
+struct CaretServiceStateV1:
+    dash: CsDashboard
+    uid_seq: i64
+    dispatch: CaretControllerDispatchRegistryV1
+    mux: CaretPaneMuxRegistryV1
+    worker_id: text
+    direct_local_disabled: bool
+
+fn _caret_now_ms_v1() -> i64:
+    val now_ms = sosix_time_now_unix_micros() / 1000
+    if now_ms > 0: now_ms else: 1
+
+fn _orch_caret_self_worker_inventory_v1(info: OrchestratorCaretServerInfoV1, state: CaretServiceStateV1, now_ms: i64) -> CaretWorkerInventoryRecordV1:
+    val host_os = orchestrator_caret_os_name_v1(sosix_host_os())
+    val host_arch = sosix_fs_host_arch()
+    val runtime_class = orchestrator_caret_runtime_class_v1(host_os, [])
+    CaretWorkerInventoryRecordV1(
+        worker_id: state.worker_id,
+        listen_addr: info.listen_addr,
+        token: info.token,
+        capability_rev: 1,
+        last_heartbeat_ms: now_ms,
+        stale_after_ms: 60000,
+        placement_expires_at_ms: now_ms + 300000,
+        arch: host_arch,
+        os_name: host_os,
+        runtime_class: runtime_class,
+        cpu_capacity_millis: 4000,
+        cpu_reserved_millis: 0,
+        mem_capacity_mib: 8192,
+        mem_reserved_mib: 0,
+        max_concurrent_launches: 2,
+        active_launches: state.dispatch.allocations.len(),
+        provider_checks: {"sh": "ready", "simple": "ready"},
+        draining: false,
+        revoked: false
+    )
+
+fn _orch_caret_probe_to_sdn_v1(p: CaretHostProbeResultV1) -> SdnValue:
+    SdnValue.Dict({
+        "workerId": SdnValue.String(p.worker_id),
+        "listenAddr": SdnValue.String(p.listen_addr),
+        "arch": SdnValue.String(p.arch),
+        "osName": SdnValue.String(p.os_name),
+        "runtimeClass": SdnValue.String(p.runtime_class),
+        "healthy": SdnValue.Bool(p.healthy),
+        "statusReason": SdnValue.String(p.status_reason),
+        "cpuAvailableMillis": SdnValue.Int(p.cpu_available_millis),
+        "memAvailableMib": SdnValue.Int(p.mem_available_mib),
+        "activeLaunches": SdnValue.Int(p.active_launches),
+        "maxConcurrentLaunches": SdnValue.Int(p.max_concurrent_launches),
+        "stale": SdnValue.Bool(p.stale),
+        "placementExpired": SdnValue.Bool(p.placement_expired),
+        "capabilityRev": SdnValue.Int(p.capability_rev)
+    })
+
+# Live `probe-self` RPC to a registered worker in another process. Workers push
+# no heartbeat, so this pull is their only liveness: an ok reply renews the
+# heartbeat and the placement lease, anything else clears the heartbeat.
+# It runs on the single-threaded serve loop, so the whole RPC is bounded by
+# ORCH_CARET_LIVE_PROBE_BUDGET_MS_V1, well under the cs client's 10 s read: a
+# worker that accepts and never answers is not live (reservations survive).
+const ORCH_CARET_LIVE_PROBE_BUDGET_MS_V1: i64 = 3000
+
+fn _orch_caret_live_probe_worker_v1(reg: CaretControllerDispatchRegistryV1,
+        worker_id: text, now_ms: i64, budget_ms: i64) -> CaretControllerDispatchRegistryV1:
+    val w = reg.workers[worker_id]
+    var alive = false
+    match caret_worker_rpc_call_within_v1(w.listen_addr, w.token, w.worker_id, "probe-self", "", [], budget_ms):
+        case Ok(raw_probe):
+            match orchestrator_caret_parse_dict_v1(raw_probe):
+                case Ok(pd): alive = orchestrator_caret_bool_v1(pd, "ok")
+                case Err(_): pass
+        case Err(_): pass
+    caret_registry_record_live_probe_v1(reg, worker_id, alive, now_ms, 300000)
+
+# An autoPlace plan walks its candidates with no probe of its own, so a live
+# second worker unprobed for longer than the stale window would be skipped.
+# Probe on demand (the serve loop is single-threaded; no background loop):
+# remote candidates that fail only on liveness, in placement order, each with
+# min(ORCH_CARET_LIVE_PROBE_BUDGET_MS_V1, time left) and all within
+# ORCH_CARET_AUTO_PLACE_PROBE_CAP_MS_V1, stopping at the first that becomes
+# eligible. A plan that names its worker is probed by launch-plan itself.
+const ORCH_CARET_AUTO_PLACE_PROBE_CAP_MS_V1: i64 = 6000
+
+fn _orch_caret_auto_place_probe_v1(reg: CaretControllerDispatchRegistryV1,
+        plan: CaretLaunchPlanV1, self_addr: text, now_ms: i64) -> CaretControllerDispatchRegistryV1:
+    var out = reg
+    val cap_deadline_us = sosix_time_now_unix_micros() + ORCH_CARET_AUTO_PLACE_PROBE_CAP_MS_V1 * 1000
+    for cid in caret_registry_auto_place_probe_candidates_v1(reg, plan, now_ms):
+        if out.workers[cid].listen_addr == self_addr:
+            continue
+        val left_ms = (cap_deadline_us - sosix_time_now_unix_micros()) / 1000
+        if left_ms <= 0:
+            break
+        val budget_ms = if left_ms < ORCH_CARET_LIVE_PROBE_BUDGET_MS_V1: left_ms else: ORCH_CARET_LIVE_PROBE_BUDGET_MS_V1
+        out = _orch_caret_live_probe_worker_v1(out, cid, now_ms, budget_ms)
+        val after = caret_registry_probe_host_v1(out, cid, now_ms).unwrap()
+        if not after.stale and not after.placement_expired:
+            break
+    out
+
+fn _orch_caret_worker_harness_spec_v1(plan: CaretLaunchPlanV1) -> text:
+    val p = plan.provider.trim()
+    if p == "" or p == "shell": "sh" else: p
+
+fn _orch_caret_execute_worker_plan_v1(info: OrchestratorCaretServerInfoV1, state: CaretServiceStateV1,
+        plan: CaretLaunchPlanV1, generation: i64) -> (CaretServiceStateV1, CaretWorkerReceiptV1, text):
+    var cur = state
+    if plan.worker_id != "" and plan.worker_id != cur.worker_id:
+        val bad = CaretWorkerReceiptV1(
+            request_uid: plan.request_uid, plan_digest: plan.plan_digest,
+            worker_id: cur.worker_id, allocation_id: "", container_id: "",
+            image_digest: plan.image_digest, workspace_digest: "", worktree_path: "",
+            read_only_mount: plan.role == "reviewer", provider_pid: -1,
+            smux_session: cur.dash.session, smux_pane: "", generation: generation,
+            intent_retained: false, process_started: false, provider_answered: false,
+            provider_state: "rejected", error_code: "worker-id-mismatch"
+        )
+        return (cur, bad, "worker-id-mismatch")
+    if plan.environment_kind == "container" and plan.image_arch != "" and plan.image_arch != sosix_fs_host_arch():
+        val arch_bad = CaretWorkerReceiptV1(
+            request_uid: plan.request_uid, plan_digest: plan.plan_digest,
+            worker_id: cur.worker_id, allocation_id: "", container_id: "",
+            image_digest: plan.image_digest, workspace_digest: "", worktree_path: "",
+            read_only_mount: plan.role == "reviewer", provider_pid: -1,
+            smux_session: cur.dash.session, smux_pane: "", generation: generation,
+            intent_retained: true, process_started: false, provider_answered: false,
+            provider_state: "rejected", error_code: "worker-image-arch-mismatch"
+        )
+        return (cur, arch_bad, "worker-image-arch-mismatch")
+    val host_os_now = orchestrator_caret_os_name_v1(sosix_host_os())
+    val pod_launch_args = if plan.environment_kind == "container":
+        ["--container", (if plan.image_ref != "": plan.image_ref else: "local/simple-agent:1.0.0")]
+    else:
+        ["--container", "host-process"]
+    val uid_short = sha256_text(plan.request_uid).substring(0, 12)
+    val pod_name = "agent-" + uid_short
+    val pod_task_ref = "task-" + uid_short
+    val pod_sdn = _orch_caret_pod_sdn_v1("caret", pod_name, _orch_caret_provider_v1(plan.provider), pod_task_ref, pod_launch_args)
+    val sub_res = orchestrator_reply_cleanup_v2(orchestrator_local_input_command_v1(
+        ["submit", info.state_root, info.controller_id, plan.request_uid, "framed-source", "caret", pod_name],
+        Some(pod_sdn)))
+    if sub_res.exit_code != 0:
+        val sub_err = CaretWorkerReceiptV1(
+            request_uid: plan.request_uid, plan_digest: plan.plan_digest,
+            worker_id: cur.worker_id, allocation_id: "", container_id: "",
+            image_digest: plan.image_digest, workspace_digest: "", worktree_path: "",
+            read_only_mount: plan.role == "reviewer", provider_pid: -1,
+            smux_session: cur.dash.session, smux_pane: "", generation: generation,
+            intent_retained: false, process_started: false, provider_answered: false,
+            provider_state: "submit-failed", error_code: "controller-submit-failed"
+        )
+        return (cur, sub_err, "controller-submit-failed")
+    val harness = _orch_caret_worker_harness_spec_v1(plan)
+    var cmd_line = "/launch " + cs_quote_word_if_needed(harness)
+    if plan.environment_kind == "container":
+        val img = if plan.image_ref != "": plan.image_ref
+            elif host_os_now == "macos": "macos-seatbelt"
+            else: ""
+        if img == "":
+            val no_img = CaretWorkerReceiptV1(
+                request_uid: plan.request_uid, plan_digest: plan.plan_digest,
+                worker_id: cur.worker_id, allocation_id: "", container_id: "",
+                image_digest: plan.image_digest, workspace_digest: "", worktree_path: "",
+                read_only_mount: plan.role == "reviewer", provider_pid: -1,
+                smux_session: cur.dash.session, smux_pane: "", generation: generation,
+                intent_retained: true, process_started: false, provider_answered: false,
+                provider_state: "failed", error_code: "container-image-missing"
+            )
+            return (cur, no_img, "container-image-missing")
+        cmd_line = cmd_line + " --container " + cs_quote_word_if_needed(img)
+        if plan.role == "reviewer":
+            cmd_line = cmd_line + " --container-network none"
+    if plan.role == "writer":
+        cmd_line = cmd_line + " --worktree"
+    val (d1, cs_action) = cs_handle_command(cur.dash, cmd_line)
+    if not cs_action.starts_with("launch:"):
+        val rej = CaretWorkerReceiptV1(
+            request_uid: plan.request_uid, plan_digest: plan.plan_digest,
+            worker_id: cur.worker_id, allocation_id: "", container_id: "",
+            image_digest: plan.image_digest, workspace_digest: "", worktree_path: "",
+            read_only_mount: plan.role == "reviewer", provider_pid: -1,
+            smux_session: cur.dash.session, smux_pane: "", generation: generation,
+            intent_retained: true, process_started: false, provider_answered: false,
+            provider_state: "rejected", error_code: "caret-launch-rejected"
+        )
+        return (cur, rej, cs_action)
+    val (d2, outcome) = cs_apply_action(d1, cs_action)
+    cur.dash = cs_refresh(d2)
+    val ok = outcome.starts_with("launched ")
+    if not ok:
+        val fail_rcpt = CaretWorkerReceiptV1(
+            request_uid: plan.request_uid, plan_digest: plan.plan_digest,
+            worker_id: cur.worker_id, allocation_id: "", container_id: "",
+            image_digest: plan.image_digest, workspace_digest: "", worktree_path: "",
+            read_only_mount: plan.role == "reviewer", provider_pid: -1,
+            smux_session: cur.dash.session, smux_pane: "", generation: generation,
+            intent_retained: true, process_started: false, provider_answered: false,
+            provider_state: "launch-failed",
+            error_code: (if plan.environment_kind == "container": "container-start-failed" else: "process-start-failed")
+        )
+        return (cur, fail_rcpt, outcome)
+    val agent_id = if cur.dash.agents.len() > 0: cur.dash.agents[cur.dash.agents.len() - 1].agent_id else: ""
+    var pane_id = ""
+    for a in cur.dash.agents:
+        if a.agent_id == agent_id:
+            pane_id = a.pane_id
+            break
+    var container_id = ""
+    var worktree_path = ""
+    for rec in cs_container_records_load_v1(cur.dash.session):
+        if rec.agent_id == agent_id:
+            container_id = rec.name
+            worktree_path = rec.worktree_path
+    if pane_id != "" and plan.pty_cols > 0 and plan.pty_rows > 0:
+        val _rsz = pane_resize(cur.dash.session, pane_id, plan.pty_cols, plan.pty_rows)
+        val _att = pane_mux_attach_v1(cur.mux, cur.worker_id, plan.request_uid, pane_id,
+            generation, "controller", "controller-" + cur.worker_id, plan.pty_cols, plan.pty_rows)
+        match _att:
+            case Ok(next_mux): cur.mux = next_mux
+            case Err(_): pass
+    val ws_digest = sha256_text(cur.worker_id + ":" + plan.request_uid + ":" + worktree_path + ":" + plan.project_snapshot_digest)
+    val rcpt = CaretWorkerReceiptV1(
+        request_uid: plan.request_uid,
+        plan_digest: plan.plan_digest,
+        worker_id: cur.worker_id,
+        allocation_id: agent_id,
+        container_id: container_id,
+        image_digest: plan.image_digest,
+        workspace_digest: ws_digest,
+        worktree_path: worktree_path,
+        read_only_mount: plan.role == "reviewer",
+        provider_pid: if pane_id != "": 1 else: -1,
+        smux_session: cur.dash.session,
+        smux_pane: pane_id,
+        generation: generation,
+        intent_retained: true,
+        process_started: pane_id != "",
+        provider_answered: false,
+        provider_state: "unprobed",
+        error_code: ""
+    )
+    (cur, rcpt, outcome)
+
+fn _orch_caret_handle_request_v1(info: OrchestratorCaretServerInfoV1, dash: CsDashboard,
+        req_source: text, uid_seq: i64) -> (CsDashboard, i64, bool, text):
+    val initial = CaretServiceStateV1(
+        dash: dash, uid_seq: uid_seq,
+        dispatch: caret_dispatch_registry_new_v1(false),
+        mux: pane_mux_registry_new_v1(),
+        worker_id: "local",
+        direct_local_disabled: false
+    )
+    val (next_state, stop_now, reply_text) = _orch_caret_handle_request_state_v1(info, initial, req_source)
+    (next_state.dash, next_state.uid_seq, stop_now, reply_text)
+
+fn _orch_caret_handle_request_state_v1(info: OrchestratorCaretServerInfoV1, state_in: CaretServiceStateV1,
+        req_source: text) -> (CaretServiceStateV1, bool, text):
+    var st = state_in
+    val parsed = orchestrator_caret_parse_dict_v1(req_source)
+    if parsed.is_err():
+        return (st, false, _orch_caret_encode_reply_v1({
+            "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+            "code": SdnValue.String(parsed.unwrap_err())}))
+    val req = parsed.unwrap()
+    val req_ctrl = orchestrator_caret_str_v1(req, "controllerId")
+    val ctrl_ok = req_ctrl == info.controller_id or (st.worker_id != "" and req_ctrl == st.worker_id)
+    if orchestrator_caret_str_v1(req, "token") != info.token or not ctrl_ok:
+        return (st, false, _orch_caret_encode_reply_v1({
+            "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+            "code": SdnValue.String("orchestrator-caret-unauthorized")}))
+    val action = orchestrator_caret_str_v1(req, "action")
+    val target = orchestrator_caret_str_v1(req, "target")
+    val args = orchestrator_caret_arr_v1(req, "args")
+    var d = cs_refresh(st.dash)
+    st.dash = d
+    val live_ids = _orch_caret_live_pane_ids_v1(d.session)
+    val now_ms = _caret_now_ms_v1()
+    # Deliberately exempts the in-process self worker (the record whose
+    # listen_addr is this server's) from staleness: answering an authorized
+    # request proves it alive. Registered once at serve start with a 60 s stale
+    # window and a 300 s lease, it went stale and refused every launch-plan
+    # after a minute. Only heartbeat and lease move; drain/revoke stay as set.
+    if (not st.direct_local_disabled and st.dispatch.workers.contains_key(st.worker_id) and
+            st.dispatch.workers[st.worker_id].listen_addr == info.listen_addr):
+        st.dispatch = caret_registry_refresh_worker_heartbeat_v1(st.dispatch, st.worker_id, now_ms, 300000)
+
+    if action == "status":
+        val all_recs = cs_container_reconcile_v1(d.session, live_ids)
+        val crashed_recs = cs_container_crashed_records_v1(d.session, live_ids)
+        return (st, false, _orch_caret_encode_reply_v1({
+            "ok": SdnValue.Bool(true),
+            "status": SdnValue.String("running"),
+            "controllerId": SdnValue.String(info.controller_id),
+            "workerId": SdnValue.String(st.worker_id),
+            "directLocalDisabled": SdnValue.Bool(st.direct_local_disabled),
+            "listenAddr": SdnValue.String(info.listen_addr),
+            "stateRoot": SdnValue.String(info.state_root),
+            "session": SdnValue.String(d.session),
+            "serverName": SdnValue.String(info.server_name),
+            "contextName": SdnValue.String(info.context_name),
+            "clientServer": SdnValue.String(orchestrator_caret_str_v1(req, "clientServer")),
+            "agentCount": SdnValue.Int(d.agents.len()),
+            "containerCount": SdnValue.Int(all_recs.len()),
+            "crashedCount": SdnValue.Int(crashed_recs.len()),
+            "workerCount": SdnValue.Int(st.dispatch.workers.len()),
+            "allocationCount": SdnValue.Int(st.dispatch.allocations.len())
+        }))
+
+    if action == "probe-self":
+        val inv = _orch_caret_self_worker_inventory_v1(info, st, now_ms)
+        return (st, false, _orch_caret_encode_reply_v1({
+            "ok": SdnValue.Bool(true),
+            "status": SdnValue.String("worker-self"),
+            "controllerId": SdnValue.String(info.controller_id),
+            "workerId": SdnValue.String(st.worker_id),
+            "listenAddr": SdnValue.String(info.listen_addr),
+            "osName": SdnValue.String(inv.os_name),
+            "arch": SdnValue.String(inv.arch),
+            "runtimeClass": SdnValue.String(inv.runtime_class),
+            "directLocalDisabled": SdnValue.Bool(st.direct_local_disabled),
+            "nowMs": SdnValue.Int(now_ms),
+            "inventorySdn": SdnValue.String(caret_worker_inventory_encode_v1(inv))
+        }))
+
+    if action == "register-worker":
+        var rec_res: Result<CaretWorkerInventoryRecordV1, text> = Err("register-worker-invalid-args")
+        if args.len() >= 1 and args[0].contains("caret-worker-inventory-v1"):
+            match caret_worker_inventory_decode_v1(args[0]):
+                case Err(e): rec_res = Err(e)
+                case Ok(parsed_w):
+                    var w = parsed_w
+                    if w.last_heartbeat_ms <= 0:
+                        w.last_heartbeat_ms = now_ms
+                    if w.stale_after_ms <= 0:
+                        w.stale_after_ms = 60000
+                    if w.placement_expires_at_ms <= 0:
+                        w.placement_expires_at_ms = now_ms + 300000
+                    rec_res = Ok(w)
+        elif target != "" and args.len() >= 2:
+            val os_v = if args.len() >= 3 and args[2] != "": args[2] else: "linux"
+            val arch_v = if args.len() >= 4 and args[3] != "": args[3] else: sosix_fs_host_arch()
+            val rt_v = if args.len() >= 5 and args[4] != "": args[4] else: orchestrator_caret_runtime_class_v1(os_v, [])
+            rec_res = Ok(CaretWorkerInventoryRecordV1(
+                worker_id: target,
+                listen_addr: args[0],
+                token: args[1],
+                capability_rev: 1,
+                last_heartbeat_ms: now_ms,
+                stale_after_ms: 60000,
+                placement_expires_at_ms: now_ms + 300000,
+                arch: arch_v,
+                os_name: os_v,
+                runtime_class: rt_v,
+                cpu_capacity_millis: 4000,
+                cpu_reserved_millis: 0,
+                mem_capacity_mib: 8192,
+                mem_reserved_mib: 0,
+                max_concurrent_launches: 2,
+                active_launches: 0,
+                provider_checks: {"sh": "ready"},
+                draining: false,
+                revoked: false
+            ))
+        if rec_res.is_ok():
+            match caret_worker_listen_addr_check_v1(rec_res.unwrap().listen_addr):
+                case Err(e): rec_res = Err(e)
+                case Ok(_): pass
+        match rec_res:
+            case Err(e):
+                return (st, false, _orch_caret_encode_reply_v1({
+                    "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                    "code": SdnValue.String(e)}))
+            case Ok(w):
+                st.dispatch = caret_registry_register_worker_v1(st.dispatch, w)
+                return (st, false, _orch_caret_encode_reply_v1({
+                    "ok": SdnValue.Bool(true),
+                    "status": SdnValue.String("worker-registered"),
+                    "workerId": SdnValue.String(w.worker_id),
+                    "listenAddr": SdnValue.String(w.listen_addr)}))
+
+    if action == "list-hosts":
+        val probes = caret_registry_list_hosts_v1(st.dispatch, now_ms)
+        var items: [SdnValue] = []
+        for p in probes:
+            items.push(_orch_caret_probe_to_sdn_v1(p))
+        return (st, false, _orch_caret_encode_reply_v1({
+            "ok": SdnValue.Bool(true),
+            "status": SdnValue.String("hosts-listed"),
+            "count": SdnValue.Int(items.len()),
+            "hosts": SdnValue.Array(items)}))
+
+    if action == "probe-host":
+        if target == "":
+            return (st, false, _orch_caret_encode_reply_v1({
+                "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                "code": SdnValue.String("worker-unknown")}))
+        if args.contains("--live") and st.dispatch.workers.contains_key(target):
+            val w_addr = st.dispatch.workers[target].listen_addr
+            if w_addr != "" and w_addr != info.listen_addr:
+                st.dispatch = _orch_caret_live_probe_worker_v1(st.dispatch, target, now_ms, ORCH_CARET_LIVE_PROBE_BUDGET_MS_V1)
+        match caret_registry_probe_host_v1(st.dispatch, target, now_ms):
+            case Err(e):
+                return (st, false, _orch_caret_encode_reply_v1({
+                    "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                    "code": SdnValue.String(e)}))
+            case Ok(p):
+                return (st, false, _orch_caret_encode_reply_v1({
+                    "ok": SdnValue.Bool(true),
+                    "status": SdnValue.String("host-probed"),
+                    "workerId": SdnValue.String(p.worker_id),
+                    "healthy": SdnValue.Bool(p.healthy),
+                    "statusReason": SdnValue.String(p.status_reason),
+                    "arch": SdnValue.String(p.arch),
+                    "osName": SdnValue.String(p.os_name),
+                    "runtimeClass": SdnValue.String(p.runtime_class),
+                    "stale": SdnValue.Bool(p.stale),
+                    "placementExpired": SdnValue.Bool(p.placement_expired),
+                    "activeLaunches": SdnValue.Int(p.active_launches),
+                    "maxConcurrentLaunches": SdnValue.Int(p.max_concurrent_launches)}))
+
+    if action == "drain-worker" or action == "revoke-worker":
+        if target == "" or not st.dispatch.workers.contains_key(target):
+            return (st, false, _orch_caret_encode_reply_v1({
+                "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                "code": SdnValue.String("worker-unknown")}))
+        var w = st.dispatch.workers[target]
+        if action == "drain-worker":
+            w.draining = true
+        else:
+            w.revoked = true
+        st.dispatch = caret_registry_register_worker_v1(st.dispatch, w)
+        return (st, false, _orch_caret_encode_reply_v1({
+            "ok": SdnValue.Bool(true),
+            "status": SdnValue.String(if action == "drain-worker": "worker-draining" else: "worker-revoked"),
+            "workerId": SdnValue.String(target)}))
+
+    if action == "worker-exec-plan":
+        if args.len() == 0:
+            return (st, false, _orch_caret_encode_reply_v1({
+                "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                "code": SdnValue.String("launch-plan-sdn-invalid")}))
+        val plan = match caret_launch_plan_decode_v1(args[0]):
+            case Ok(p): p
+            case Err(e):
+                return (st, false, _orch_caret_encode_reply_v1({
+                    "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                    "code": SdnValue.String(e)}))
+        val gen = if args.len() >= 2: (args[1].to_int() ?? 1) else: 1
+        val (next_st, rcpt, outcome) = _orch_caret_execute_worker_plan_v1(info, st, plan, gen)
+        st = next_st
+        return (st, false, _orch_caret_encode_reply_v1({
+            "ok": SdnValue.Bool(rcpt.error_code == ""),
+            "status": SdnValue.String(if rcpt.error_code == "": "worker-executed" else: "worker-exec-failed"),
+            "code": SdnValue.String(rcpt.error_code),
+            "outcome": SdnValue.String(_orch_caret_clamp_text_v1(outcome, 2048)),
+            "receiptSdn": SdnValue.String(caret_worker_receipt_encode_v1(rcpt))}))
+
+    if action == "launch-plan":
+        if args.len() == 0:
+            return (st, false, _orch_caret_encode_reply_v1({
+                "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                "code": SdnValue.String("launch-plan-sdn-invalid")}))
+        val decoded_plan = match caret_launch_plan_decode_v1(args[0]):
+            case Ok(p): p
+            case Err(e):
+                return (st, false, _orch_caret_encode_reply_v1({
+                    "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                    "code": SdnValue.String(e)}))
+        # A worker in another process is only refreshed by a live probe, so a
+        # stale or lease-expired one is probed here, before placement, instead
+        # of being refused 60 s after its last probe.
+        val plan_wid = decoded_plan.worker_id
+        if plan_wid != "" and st.dispatch.workers.contains_key(plan_wid):
+            val pw = st.dispatch.workers[plan_wid]
+            if pw.listen_addr != "" and pw.listen_addr != info.listen_addr:
+                val pre = caret_registry_probe_host_v1(st.dispatch, plan_wid, now_ms).unwrap()
+                if pre.stale or pre.placement_expired:
+                    st.dispatch = _orch_caret_live_probe_worker_v1(st.dispatch, plan_wid, now_ms, ORCH_CARET_LIVE_PROBE_BUDGET_MS_V1)
+        st.dispatch = _orch_caret_auto_place_probe_v1(st.dispatch, decoded_plan, info.listen_addr, now_ms)
+        val prep_res = caret_registry_prepare_launch_v1(st.dispatch, decoded_plan, now_ms)
+        if prep_res.is_err():
+            return (st, false, _orch_caret_encode_reply_v1({
+                "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                "code": SdnValue.String(prep_res.unwrap_err())}))
+        val (prepped_disp, final_plan) = prep_res.unwrap()
+        st.dispatch = prepped_disp
+        val alloc = st.dispatch.allocations[final_plan.request_uid]
+        if alloc.state == "Running" and alloc.receipt.is_some():
+            val existing_r = alloc.receipt.unwrap()
+            return (st, false, _orch_caret_encode_reply_v1({
+                "ok": SdnValue.Bool(true),
+                "status": SdnValue.String("Running"),
+                "idempotentReuse": SdnValue.Bool(true),
+                "requestUid": SdnValue.String(final_plan.request_uid),
+                "workerId": SdnValue.String(alloc.worker_id),
+                "planDigest": SdnValue.String(final_plan.plan_digest),
+                "allocationId": SdnValue.String(existing_r.allocation_id),
+                "containerId": SdnValue.String(existing_r.container_id),
+                "smuxPane": SdnValue.String(existing_r.smux_pane),
+                "generation": SdnValue.Int(alloc.generation),
+                "receiptSdn": SdnValue.String(caret_worker_receipt_encode_v1(existing_r))}))
+        val target_w = st.dispatch.workers[alloc.worker_id]
+        if target_w.listen_addr == "" or target_w.listen_addr == info.listen_addr:
+            val (next_st, local_rcpt, outcome) = _orch_caret_execute_worker_plan_v1(info, st, final_plan, alloc.generation)
+            st = next_st
+            val (next_disp, applied_res) = caret_registry_apply_receipt_checked_v1(st.dispatch, final_plan.request_uid, local_rcpt)
+            st.dispatch = next_disp
+            match applied_res:
+                case Err(ae):
+                    return (st, false, _orch_caret_encode_reply_v1({
+                        "ok": SdnValue.Bool(false), "status": SdnValue.String("uncertain"),
+                        "code": SdnValue.String(ae), "requestUid": SdnValue.String(final_plan.request_uid)}))
+                case Ok(final_alloc):
+                    return (st, false, _orch_caret_encode_reply_v1({
+                        "ok": SdnValue.Bool(local_rcpt.error_code == ""),
+                        "status": SdnValue.String(final_alloc.state),
+                        "code": SdnValue.String(local_rcpt.error_code),
+                        "requestUid": SdnValue.String(final_plan.request_uid),
+                        "workerId": SdnValue.String(final_alloc.worker_id),
+                        "planDigest": SdnValue.String(final_plan.plan_digest),
+                        "allocationId": SdnValue.String(local_rcpt.allocation_id),
+                        "containerId": SdnValue.String(local_rcpt.container_id),
+                        "smuxPane": SdnValue.String(local_rcpt.smux_pane),
+                        "generation": SdnValue.Int(final_alloc.generation),
+                        "outcome": SdnValue.String(_orch_caret_clamp_text_v1(outcome, 2048)),
+                        "receiptSdn": SdnValue.String(caret_worker_receipt_encode_v1(local_rcpt))}))
+        # Dispatch across framed TCP RPC to explicit target worker BEFORE any local execution.
+        match caret_worker_rpc_call_v1(target_w.listen_addr, target_w.token, target_w.worker_id,
+                "worker-exec-plan", final_plan.request_uid, [caret_launch_plan_encode_v1(final_plan), alloc.generation.to_text()]):
+            case Err(rpc_err):
+                st.dispatch = caret_registry_mark_uncertain_v1(st.dispatch, final_plan.request_uid)
+                return (st, false, _orch_caret_encode_reply_v1({
+                    "ok": SdnValue.Bool(false),
+                    "status": SdnValue.String("uncertain"),
+                    "code": SdnValue.String("worker-dispatch-uncertain:" + rpc_err),
+                    "requestUid": SdnValue.String(final_plan.request_uid),
+                    "workerId": SdnValue.String(alloc.worker_id)}))
+            case Ok(reply_text):
+                val rep_dict = match orchestrator_caret_parse_dict_v1(reply_text):
+                    case Ok(rd): rd
+                    case Err(pe):
+                        st.dispatch = caret_registry_mark_uncertain_v1(st.dispatch, final_plan.request_uid)
+                        return (st, false, _orch_caret_encode_reply_v1({
+                            "ok": SdnValue.Bool(false), "status": SdnValue.String("uncertain"),
+                            "code": SdnValue.String(pe), "requestUid": SdnValue.String(final_plan.request_uid)}))
+                val rcpt_sdn = orchestrator_caret_str_v1(rep_dict, "receiptSdn")
+                val rcpt = match caret_worker_receipt_decode_v1(rcpt_sdn):
+                    case Ok(r): r
+                    case Err(re):
+                        st.dispatch = caret_registry_mark_uncertain_v1(st.dispatch, final_plan.request_uid)
+                        return (st, false, _orch_caret_encode_reply_v1({
+                            "ok": SdnValue.Bool(false), "status": SdnValue.String("uncertain"),
+                            "code": SdnValue.String(re), "requestUid": SdnValue.String(final_plan.request_uid)}))
+                val (next_disp, applied_res) = caret_registry_apply_receipt_checked_v1(st.dispatch, final_plan.request_uid, rcpt)
+                st.dispatch = next_disp
+                match applied_res:
+                    case Err(ae):
+                        return (st, false, _orch_caret_encode_reply_v1({
+                            "ok": SdnValue.Bool(false), "status": SdnValue.String("uncertain"),
+                            "code": SdnValue.String(ae), "requestUid": SdnValue.String(final_plan.request_uid)}))
+                    case Ok(final_alloc):
+                        return (st, false, _orch_caret_encode_reply_v1({
+                            "ok": SdnValue.Bool(rcpt.error_code == ""),
+                            "status": SdnValue.String(final_alloc.state),
+                            "code": SdnValue.String(rcpt.error_code),
+                            "requestUid": SdnValue.String(final_plan.request_uid),
+                            "workerId": SdnValue.String(final_alloc.worker_id),
+                            "planDigest": SdnValue.String(final_plan.plan_digest),
+                            "allocationId": SdnValue.String(rcpt.allocation_id),
+                            "containerId": SdnValue.String(rcpt.container_id),
+                            "workspaceDigest": SdnValue.String(rcpt.workspace_digest),
+                            "worktreePath": SdnValue.String(rcpt.worktree_path),
+                            "smuxPane": SdnValue.String(rcpt.smux_pane),
+                            "generation": SdnValue.Int(final_alloc.generation),
+                            "receiptSdn": SdnValue.String(rcpt_sdn)}))
+
+    if action == "inspect-uid":
+        if target == "" or not st.dispatch.allocations.contains_key(target):
+            return (st, false, _orch_caret_encode_reply_v1({
+                "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                "code": SdnValue.String("launch-allocation-unknown")}))
+        val alloc = st.dispatch.allocations[target]
+        val rcpt_sdn = match alloc.receipt:
+            case Some(r): caret_worker_receipt_encode_v1(r)
+            case None: ""
+        return (st, false, _orch_caret_encode_reply_v1({
+            "ok": SdnValue.Bool(true),
+            "status": SdnValue.String(alloc.state),
+            "requestUid": SdnValue.String(alloc.request_uid),
+            "workerId": SdnValue.String(alloc.worker_id),
+            "generation": SdnValue.Int(alloc.generation),
+            "dirtyWorktree": SdnValue.Bool(alloc.dirty_worktree),
+            "planDigest": SdnValue.String(alloc.plan.plan_digest),
+            "receiptSdn": SdnValue.String(rcpt_sdn)}))
+
+    if action == "mark-uncertain":
+        if target == "" or not st.dispatch.allocations.contains_key(target):
+            return (st, false, _orch_caret_encode_reply_v1({
+                "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                "code": SdnValue.String("launch-allocation-unknown")}))
+        st.dispatch = caret_registry_mark_uncertain_v1(st.dispatch, target)
+        return (st, false, _orch_caret_encode_reply_v1({
+            "ok": SdnValue.Bool(true), "status": SdnValue.String("Uncertain"),
+            "requestUid": SdnValue.String(target)}))
+
+    if action == "reconcile-restart":
+        if target == "":
+            return (st, false, _orch_caret_encode_reply_v1({
+                "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                "code": SdnValue.String("worker-unknown")}))
+        st.dispatch = caret_registry_reconcile_restart_v1(st.dispatch, target, args)
+        for sid in st.mux.sessions.keys():
+            val ms = st.mux.sessions[sid]
+            if ms.worker_id == target:
+                match pane_mux_restart_recover_v1(st.mux, sid, ms.generation + 1):
+                    case Ok(nm): st.mux = nm
+                    case Err(_): pass
+                if args.contains(sid):
+                    match pane_mux_reconcile_recovered_v1(st.mux, sid):
+                        case Ok(nm2): st.mux = nm2
+                        case Err(_): pass
+        return (st, false, _orch_caret_encode_reply_v1({
+            "ok": SdnValue.Bool(true), "status": SdnValue.String("reconciled"),
+            "workerId": SdnValue.String(target)}))
+
+    if action == "pane-attach":
+        if target == "" or args.len() < 7:
+            return (st, false, _orch_caret_encode_reply_v1({
+                "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                "code": SdnValue.String("pane-attach-invalid-args")}))
+        val gen = args[2].to_int() ?? 1
+        val cols = args[5].to_int() ?? 80
+        val rows = args[6].to_int() ?? 24
+        match pane_mux_attach_v1(st.mux, args[0], target, args[1], gen, args[3], args[4], cols, rows):
+            case Err(e):
+                return (st, false, _orch_caret_encode_reply_v1({
+                    "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                    "code": SdnValue.String(e)}))
+            case Ok(next_mux):
+                st.mux = next_mux
+                return (st, false, _orch_caret_encode_reply_v1({
+                    "ok": SdnValue.Bool(true), "status": SdnValue.String("attached"),
+                    "sessionId": SdnValue.String(target), "clientId": SdnValue.String(args[4]),
+                    "permission": SdnValue.String("Viewer")}))
+
+    if action == "pane-take-control":
+        if target == "" or args.len() < 5:
+            return (st, false, _orch_caret_encode_reply_v1({
+                "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                "code": SdnValue.String("writer-lease-invalid-args")}))
+        val gen = args[0].to_int() ?? 1
+        val ttl_ms = args[4].to_int() ?? 30000
+        val force = args.len() >= 6 and (args[5] == "true" or args[5] == "1")
+        match pane_mux_take_control_v1(st.mux, target, gen, args[1], args[2], args[3], now_ms, ttl_ms, force):
+            case Err(e):
+                return (st, false, _orch_caret_encode_reply_v1({
+                    "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                    "code": SdnValue.String(e)}))
+            case Ok((next_mux, lease)):
+                st.mux = next_mux
+                val sess = st.mux.sessions[target]
+                return (st, false, _orch_caret_encode_reply_v1({
+                    "ok": SdnValue.Bool(true), "status": SdnValue.String("writer-granted"),
+                    "sessionId": SdnValue.String(target), "clientId": SdnValue.String(lease.client_id),
+                    "leaseId": SdnValue.String(lease.lease_id), "epoch": SdnValue.Int(lease.epoch),
+                    "generation": SdnValue.Int(lease.generation),
+                    "expiresAtMs": SdnValue.Int(lease.expires_at_ms),
+                    "activeWriterCount": SdnValue.Int(pane_mux_active_writer_count_v1(sess))}))
+
+    if action == "pane-release":
+        if target == "" or args.len() < 2:
+            return (st, false, _orch_caret_encode_reply_v1({
+                "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                "code": SdnValue.String("writer-lease-invalid-args")}))
+        val epoch = args[1].to_int() ?? 0
+        match pane_mux_release_control_v1(st.mux, target, args[0], epoch):
+            case Err(e):
+                return (st, false, _orch_caret_encode_reply_v1({
+                    "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                    "code": SdnValue.String(e)}))
+            case Ok(next_mux):
+                st.mux = next_mux
+                return (st, false, _orch_caret_encode_reply_v1({
+                    "ok": SdnValue.Bool(true), "status": SdnValue.String("writer-released"),
+                    "sessionId": SdnValue.String(target)}))
+
+    if action == "pane-push":
+        if target == "" or args.len() < 1:
+            return (st, false, _orch_caret_encode_reply_v1({
+                "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                "code": SdnValue.String("pane-push-invalid-args")}))
+        val snap = if args.len() >= 2: args[1] else: args[0]
+        match pane_mux_push_output_v1(st.mux, target, args[0], snap):
+            case Err(e):
+                return (st, false, _orch_caret_encode_reply_v1({
+                    "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                    "code": SdnValue.String(e)}))
+            case Ok(next_mux):
+                st.mux = next_mux
+                return (st, false, _orch_caret_encode_reply_v1({
+                    "ok": SdnValue.Bool(true), "status": SdnValue.String("pushed"),
+                    "latestSeq": SdnValue.Int(st.mux.sessions[target].latest_seq)}))
+
+    if action == "pane-output" or action == "pane-snapshot":
+        if target == "" or args.len() < 1:
+            return (st, false, _orch_caret_encode_reply_v1({
+                "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                "code": SdnValue.String("pane-output-invalid-args")}))
+        if st.mux.sessions.contains_key(target):
+            val ms_cur = st.mux.sessions[target]
+            if live_ids.contains(ms_cur.pane_id):
+                val cap = pane_capture(d.session, ms_cur.pane_id, 50).join("\n")
+                if cap != ms_cur.last_snapshot and cap != "":
+                    match pane_mux_push_output_v1(st.mux, target, cap, cap):
+                        case Ok(pm): st.mux = pm
+                        case Err(_): pass
+            elif ms_cur.worker_id != st.worker_id and st.dispatch.workers.contains_key(ms_cur.worker_id):
+                val w_out = st.dispatch.workers[ms_cur.worker_id]
+                if w_out.listen_addr != "" and w_out.listen_addr != info.listen_addr:
+                    match caret_worker_rpc_call_v1(w_out.listen_addr, w_out.token, w_out.worker_id, "worker-pane-capture", ms_cur.pane_id, []):
+                        case Ok(cap_rep):
+                            match orchestrator_caret_parse_dict_v1(cap_rep):
+                                case Ok(cd):
+                                    val wcap = orchestrator_caret_str_v1(cd, "screen")
+                                    if wcap != "" and wcap != ms_cur.last_snapshot:
+                                        match pane_mux_push_output_v1(st.mux, target, wcap, wcap):
+                                            case Ok(pm2): st.mux = pm2
+                                            case Err(_): pass
+                                case Err(_): pass
+                        case Err(_): pass
+        val (next_mux, frames, gap_opt) = pane_mux_read_output_v1(st.mux, target, args[0])
+        st.mux = next_mux
+        var f_vals: [SdnValue] = []
+        for fr in frames:
+            f_vals.push(SdnValue.Dict({
+                "seq": SdnValue.Int(fr.seq), "cols": SdnValue.Int(fr.cols),
+                "rows": SdnValue.Int(fr.rows), "data": SdnValue.String(fr.data)}))
+        val has_snap = gap_opt.is_some()
+        val snap_text = if has_snap: gap_opt.unwrap().data else: ""
+        val snap_seq = if has_snap: gap_opt.unwrap().seq else: 0
+        return (st, false, _orch_caret_encode_reply_v1({
+            "ok": SdnValue.Bool(true),
+            "status": SdnValue.String("output"),
+            "sessionId": SdnValue.String(target),
+            "hasSnapshot": SdnValue.Bool(has_snap),
+            "snapshotSeq": SdnValue.Int(snap_seq),
+            "snapshot": SdnValue.String(_orch_caret_clamp_text_v1(snap_text, 24000)),
+            "frameCount": SdnValue.Int(f_vals.len()),
+            "frames": SdnValue.Array(f_vals)}))
+
+    if action == "pane-input":
+        if target == "" or args.len() < 6:
+            return (st, false, _orch_caret_encode_reply_v1({
+                "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                "code": SdnValue.String("pane-input-invalid-args")}))
+        val gen = args[0].to_int() ?? 0
+        val epoch = args[3].to_int() ?? 0
+        val input_seq = args[4].to_int() ?? 0
+        match pane_mux_apply_input_v1(st.mux, target, gen, args[1], args[2], epoch, input_seq, args[5], now_ms):
+            case Err(e):
+                return (st, false, _orch_caret_encode_reply_v1({
+                    "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                    "code": SdnValue.String(e)}))
+            case Ok((next_mux, outcome)):
+                st.mux = next_mux
+                if outcome == "applied":
+                    val ms_in = st.mux.sessions[target]
+                    if live_ids.contains(ms_in.pane_id):
+                        val _sent = pane_send_raw(d.session, ms_in.pane_id, args[5])
+                    elif ms_in.worker_id != st.worker_id and st.dispatch.workers.contains_key(ms_in.worker_id):
+                        val w_in = st.dispatch.workers[ms_in.worker_id]
+                        if w_in.listen_addr != "" and w_in.listen_addr != info.listen_addr:
+                            val _fwd = caret_worker_rpc_call_v1(w_in.listen_addr, w_in.token, w_in.worker_id, "worker-pane-send", ms_in.pane_id, [args[5]])
+                return (st, false, _orch_caret_encode_reply_v1({
+                    "ok": SdnValue.Bool(true), "status": SdnValue.String(outcome),
+                    "sessionId": SdnValue.String(target), "inputSeq": SdnValue.Int(input_seq)}))
+
+    if action == "pane-resize":
+        if target == "" or args.len() < 6:
+            return (st, false, _orch_caret_encode_reply_v1({
+                "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                "code": SdnValue.String("pane-resize-invalid-args")}))
+        val gen = args[0].to_int() ?? 0
+        val epoch = args[3].to_int() ?? 0
+        val cols = args[4].to_int() ?? 0
+        val rows = args[5].to_int() ?? 0
+        match pane_mux_apply_resize_v1(st.mux, target, gen, args[1], args[2], epoch, cols, rows, now_ms):
+            case Err(e):
+                return (st, false, _orch_caret_encode_reply_v1({
+                    "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                    "code": SdnValue.String(e)}))
+            case Ok(next_mux):
+                st.mux = next_mux
+                val ms_rz = st.mux.sessions[target]
+                if live_ids.contains(ms_rz.pane_id):
+                    val _rsz = pane_resize(d.session, ms_rz.pane_id, cols, rows)
+                elif ms_rz.worker_id != st.worker_id and st.dispatch.workers.contains_key(ms_rz.worker_id):
+                    val w_rz = st.dispatch.workers[ms_rz.worker_id]
+                    if w_rz.listen_addr != "" and w_rz.listen_addr != info.listen_addr:
+                        val _fwd = caret_worker_rpc_call_v1(w_rz.listen_addr, w_rz.token, w_rz.worker_id, "worker-pane-resize", ms_rz.pane_id, [cols.to_text(), rows.to_text()])
+                return (st, false, _orch_caret_encode_reply_v1({
+                    "ok": SdnValue.Bool(true), "status": SdnValue.String("resized"),
+                    "sessionId": SdnValue.String(target), "cols": SdnValue.Int(cols), "rows": SdnValue.Int(rows)}))
+
+    if action == "pane-detach":
+        if target == "" or args.len() < 1:
+            return (st, false, _orch_caret_encode_reply_v1({
+                "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                "code": SdnValue.String("pane-detach-invalid-args")}))
+        match pane_mux_detach_v1(st.mux, target, args[0]):
+            case Err(e):
+                return (st, false, _orch_caret_encode_reply_v1({
+                    "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                    "code": SdnValue.String(e)}))
+            case Ok(next_mux):
+                st.mux = next_mux
+                return (st, false, _orch_caret_encode_reply_v1({
+                    "ok": SdnValue.Bool(true), "status": SdnValue.String("detached"),
+                    "sessionId": SdnValue.String(target)}))
+
+    if action == "pane-recover":
+        if target == "":
+            return (st, false, _orch_caret_encode_reply_v1({
+                "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                "code": SdnValue.String("pane-recover-invalid-args")}))
+        val new_gen = if args.len() >= 1: (args[0].to_int() ?? 0) else: 0
+        if new_gen > 0:
+            match pane_mux_restart_recover_v1(st.mux, target, new_gen):
+                case Err(e):
+                    return (st, false, _orch_caret_encode_reply_v1({
+                        "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                        "code": SdnValue.String(e)}))
+                case Ok(next_mux):
+                    st.mux = next_mux
+        match pane_mux_reconcile_recovered_v1(st.mux, target):
+            case Err(e):
+                return (st, false, _orch_caret_encode_reply_v1({
+                    "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                    "code": SdnValue.String(e)}))
+            case Ok(next_mux2):
+                st.mux = next_mux2
+                return (st, false, _orch_caret_encode_reply_v1({
+                    "ok": SdnValue.Bool(true), "status": SdnValue.String("recovered"),
+                    "sessionId": SdnValue.String(target),
+                    "generation": SdnValue.Int(st.mux.sessions[target].generation)}))
+
+    if action == "worker-pane-send":
+        val ok = if target != "" and args.len() >= 1: pane_send_raw(d.session, target, args[0]) else: false
+        return (st, false, _orch_caret_encode_reply_v1({
+            "ok": SdnValue.Bool(ok), "status": SdnValue.String(if ok: "sent" else: "send-failed")}))
+
+    if action == "worker-pane-resize":
+        val cols = if args.len() >= 1: (args[0].to_int() ?? 0) else: 0
+        val rows = if args.len() >= 2: (args[1].to_int() ?? 0) else: 0
+        val ok = if target != "" and cols > 0 and rows > 0: pane_resize(d.session, target, cols, rows) else: false
+        return (st, false, _orch_caret_encode_reply_v1({
+            "ok": SdnValue.Bool(ok), "status": SdnValue.String(if ok: "resized" else: "resize-failed")}))
+
+    if action == "worker-pane-capture":
+        val cap = if target != "": pane_capture(d.session, target, 50).join("\n") else: ""
+        return (st, false, _orch_caret_encode_reply_v1({
+            "ok": SdnValue.Bool(target != ""), "status": SdnValue.String("captured"),
+            "screen": SdnValue.String(_orch_caret_clamp_text_v1(cap, 24000))}))
+
+    if action == "launch":
+        if st.direct_local_disabled:
+            return (st, false, _orch_caret_encode_reply_v1({
+                "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                "code": SdnValue.String("direct-local-launch-disabled")}))
+        if args.len() == 0:
+            return (st, false, _orch_caret_encode_reply_v1({
+                "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                "code": SdnValue.String("launch-args-empty")}))
+        val next_seq = st.uid_seq + 1
+        st.uid_seq = next_seq
+        val req_uid = "req-agent-" + next_seq.to_text()
+        val pod_name = "agent-" + next_seq.to_text()
+        val provider_name = _orch_caret_provider_v1(args[0])
+        val pod_sdn = _orch_caret_pod_sdn_v1("caret", pod_name, provider_name, "task-" + next_seq.to_text(), args)
+        val submitted = orchestrator_reply_cleanup_v2(orchestrator_local_input_command_v1(
+            ["submit", info.state_root, info.controller_id, req_uid, "framed-source", "caret", pod_name],
+            Some(pod_sdn)))
+        if submitted.exit_code != 0:
+            return (st, false, _orch_caret_encode_reply_v1({
+                "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                "code": SdnValue.String("controller-submit-failed"),
+                "controllerReply": SdnValue.String(_orch_caret_clamp_text_v1(submitted.output, 32768))}))
+        var cmd_line = "/launch"
+        for tok in args:
+            cmd_line = cmd_line + " " + cs_quote_word_if_needed(tok)
+        val (d1, cs_action) = cs_handle_command(d, cmd_line)
+        if not cs_action.starts_with("launch:"):
+            return (st, false, _orch_caret_encode_reply_v1({
+                "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                "code": SdnValue.String("caret-launch-rejected"),
+                "message": SdnValue.String(cs_action)}))
+        val (d2, outcome) = cs_apply_action(d1, cs_action)
+        d = cs_refresh(d2)
+        st.dash = d
+        val ok = outcome.starts_with("launched ")
+        val agent_id = if ok and d.agents.len() > 0: d.agents[d.agents.len() - 1].agent_id else: ""
+        var container_name = ""
+        var worktree_path = ""
+        var attempt_dir = ""
+        for rec in cs_container_records_load_v1(d.session):
+            if rec.agent_id == agent_id:
+                container_name = rec.name
+                worktree_path = rec.worktree_path
+                attempt_dir = rec.attempt_dir
+        return (st, false, _orch_caret_encode_reply_v1({
+            "ok": SdnValue.Bool(ok),
+            "status": SdnValue.String(if ok: "launched" else: "launch-failed"),
+            "requestUid": SdnValue.String(req_uid),
+            "sourceDigest": SdnValue.String(sha256_text(pod_sdn)),
+            "agentId": SdnValue.String(_orch_caret_clamp_text_v1(agent_id, 512)),
+            "containerName": SdnValue.String(_orch_caret_clamp_text_v1(container_name, 512)),
+            "worktreePath": SdnValue.String(_orch_caret_clamp_text_v1(worktree_path, 4096)),
+            "attemptDir": SdnValue.String(_orch_caret_clamp_text_v1(attempt_dir, 4096)),
+            "outcome": SdnValue.String(_orch_caret_clamp_text_v1(outcome, 4096))
+        }))
+
+    if action == "inspect":
+        val pre_recs = cs_container_reconcile_v1(d.session, live_ids)
+        val inspect_key = if target != "": target
+            else: (if d.selected >= 0 and d.selected < d.agents.len(): d.agents[d.selected].agent_id else: "")
+        var resolved_agent_id = inspect_key
+        var container_state = "none"
+        var exit_code = -1
+        var worktree_path = ""
+        for rec in pre_recs:
+            if rec.agent_id == inspect_key or rec.name == inspect_key:
+                resolved_agent_id = rec.agent_id
+                container_state = rec.state
+                exit_code = rec.exit_code
+                worktree_path = rec.worktree_path
+        var agent_status = "not-found"
+        var pane_id = ""
+        var screen_text = ""
+        var idx = 0
+        while idx < d.agents.len():
+            if d.agents[idx].agent_id == resolved_agent_id:
+                agent_status = d.agents[idx].status
+                pane_id = d.agents[idx].pane_id
+                val (ds, _sw) = cs_handle_command(d, "/switch " + resolved_agent_id)
+                d = cs_refresh(ds)
+                st.dash = d
+                screen_text = d.screen.join("\n")
+                break
+            idx = idx + 1
+        for rec in cs_container_reconcile_v1(d.session, _orch_caret_live_pane_ids_v1(d.session)):
+            if rec.agent_id == resolved_agent_id or rec.name == inspect_key:
+                container_state = rec.state
+                exit_code = rec.exit_code
+                worktree_path = rec.worktree_path
+        return (st, false, _orch_caret_encode_reply_v1({
+            "ok": SdnValue.Bool(agent_status != "not-found" or container_state != "none"),
+            "status": SdnValue.String("inspected"),
+            "agentId": SdnValue.String(resolved_agent_id),
+            "agentStatus": SdnValue.String(agent_status),
+            "paneId": SdnValue.String(pane_id),
+            "containerState": SdnValue.String(container_state),
+            "exitCode": SdnValue.Int(exit_code),
+            "worktreePath": SdnValue.String(_orch_caret_clamp_text_v1(worktree_path, 4096)),
+            "screen": SdnValue.String(_orch_caret_clamp_text_v1(screen_text, 32768))
+        }))
+
+    if action == "send":
+        if target.trim() == "":
+            return (st, false, _orch_caret_encode_reply_v1({
+                "ok": SdnValue.Bool(false),
+                "status": SdnValue.String("send-failed"),
+                "agentId": SdnValue.String(""),
+                "outcome": SdnValue.String("no such agent: ")
+            }))
+        val (ds, sw_out) = cs_handle_command(d, "/switch " + target)
+        if sw_out.starts_with("no such agent:") or sw_out.starts_with("ambiguous:"):
+            st.dash = ds
+            return (st, false, _orch_caret_encode_reply_v1({
+                "ok": SdnValue.Bool(false),
+                "status": SdnValue.String("send-failed"),
+                "agentId": SdnValue.String(target),
+                "outcome": SdnValue.String(sw_out)
+            }))
+        val resolved_id = if ds.selected >= 0 and ds.selected < ds.agents.len(): ds.agents[ds.selected].agent_id else: target
+        val msg = args.join(" ")
+        val (da, outcome) = cs_apply_action(ds, "chat:" + resolved_id + " " + msg)
+        d = cs_refresh(da)
+        st.dash = d
+        val ok = outcome.starts_with("sent to ")
+        return (st, false, _orch_caret_encode_reply_v1({
+            "ok": SdnValue.Bool(ok),
+            "status": SdnValue.String(if ok: "sent" else: "send-failed"),
+            "agentId": SdnValue.String(resolved_id),
+            "outcome": SdnValue.String(outcome)
+        }))
+
+    if action == "crashed":
+        val crashed = cs_container_crashed_records_v1(d.session, live_ids)
+        return (st, false, orchestrator_caret_encode_crashed_reply_v1(crashed))
+
+    if action == "relaunch":
+        var cmd_line = "/relaunch " + cs_quote_word_if_needed(target)
+        for tok in args:
+            cmd_line = cmd_line + " " + cs_quote_word_if_needed(tok)
+        val (d1, rl_action) = cs_handle_command(d, cmd_line)
+        val (d2, outcome) = cs_apply_action(d1, rl_action)
+        d = cs_refresh(d2)
+        st.dash = d
+        val ok = outcome.starts_with("relaunched ")
+        var wt_path = ""
+        for rec in cs_container_records_load_v1(d.session):
+            if rec.agent_id == target or rec.name == target:
+                wt_path = rec.worktree_path
+        return (st, false, _orch_caret_encode_reply_v1({
+            "ok": SdnValue.Bool(ok),
+            "status": SdnValue.String(if ok: "relaunched" else: "relaunch-failed"),
+            "target": SdnValue.String(_orch_caret_clamp_text_v1(target, 512)),
+            "worktreePath": SdnValue.String(_orch_caret_clamp_text_v1(wt_path, 4096)),
+            "outcome": SdnValue.String(_orch_caret_clamp_text_v1(outcome, 4096))
+        }))
+
+    if action == "cleanup-old":
+        val apply_changes = args.len() == 1 and args[0] == "--apply"
+        if target != "" or (args.len() != 0 and not apply_changes):
+            return (st, false, _orch_caret_encode_reply_v1({
+                "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                "code": SdnValue.String("cleanup-old-expected-optional-apply")}))
+        val result = cs_container_cleanup_old_v1(d.session, live_ids, apply_changes)
+        val ok = result.failures.len() == 0
+        var status = if apply_changes: "cleanup-complete" else: "cleanup-preview"
+        if not ok:
+            status = "cleanup-failed"
+        val (eligible, elig_trunc) = _orch_caret_bounded_text_array_v1(result.eligible, ORCH_CARET_CLEANUP_MAX_ITEMS_V1)
+        val (removed, rem_trunc) = _orch_caret_bounded_text_array_v1(result.removed, ORCH_CARET_CLEANUP_MAX_ITEMS_V1)
+        val (failures, fail_trunc) = _orch_caret_bounded_text_array_v1(result.failures, ORCH_CARET_CLEANUP_MAX_ITEMS_V1)
+        st.dash = cs_refresh(d)
+        return (st, false, _orch_caret_encode_reply_v1({
+            "ok": SdnValue.Bool(ok), "status": SdnValue.String(status),
+            "eligibleCount": SdnValue.Int(result.eligible.len()),
+            "removedCount": SdnValue.Int(result.removed.len()),
+            "truncated": SdnValue.Bool(elig_trunc or rem_trunc or fail_trunc),
+            "eligible": SdnValue.Array(eligible), "removed": SdnValue.Array(removed),
+            "failures": SdnValue.Array(failures)}))
+
+    if action == "cleanup":
+        if target == "" or args.len() != 0:
+            return (st, false, _orch_caret_encode_reply_v1({
+                "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                "code": SdnValue.String("cleanup-requires-one-target")}))
+        for rec in cs_container_crashed_records_v1(d.session, live_ids):
+            if rec.agent_id == target or rec.name == target:
+                val (removed, outcome) = cs_container_close_record_v1(d.session, rec.agent_id, live_ids, true)
+                val deleted = removed and (rec.attempt_dir == "" or not dir_exists(rec.attempt_dir)) and
+                    (not rec.worktree_owned or rec.worktree_path == "" or not dir_exists(rec.worktree_path))
+                st.dash = cs_refresh(d)
+                return (st, false, _orch_caret_encode_reply_v1({
+                    "ok": SdnValue.Bool(deleted),
+                    "status": SdnValue.String(if deleted: "cleaned" else: "cleanup-failed"),
+                    "target": SdnValue.String(target),
+                    "outcome": SdnValue.String(outcome)}))
+        return (st, false, _orch_caret_encode_reply_v1({
+            "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+            "code": SdnValue.String("no-matching-crashed-session")}))
+
+    if action == "close":
+        if target == "":
+            return (st, false, _orch_caret_encode_reply_v1({
+                "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                "code": SdnValue.String("close-target-required")}))
+        var wt_before = ""
+        var wt_owned_before = false
+        var attempt_before = ""
+        var agent_key = target
+        for rec in cs_container_records_load_v1(d.session):
+            if rec.agent_id == target or rec.name == target:
+                agent_key = rec.agent_id
+                wt_before = rec.worktree_path
+                wt_owned_before = rec.worktree_owned
+                attempt_before = rec.attempt_dir
+        val (d1, cl_action) = cs_handle_command(d, "/close " + agent_key)
+        val (d2, outcome) = cs_apply_action(d1, cl_action)
+        d = cs_refresh(d2)
+        st.dash = d
+        val preserved = outcome.contains("preserved worktree")
+        val wt_deleted = if wt_owned_before and wt_before != "": not dir_exists(wt_before) else: wt_before == ""
+        val wt_ok = (not wt_owned_before) or wt_before == "" or not dir_exists(wt_before)
+        val temp_deleted = attempt_before == "" or not dir_exists(attempt_before)
+        val closed = wt_ok and temp_deleted and not outcome.starts_with("could not close pane ") and not outcome.starts_with("worktree still present:")
+        var status = if closed: "closed" else: "close-failed"
+        if preserved:
+            status = "crashed-preserved"
+        return (st, false, _orch_caret_encode_reply_v1({
+            "ok": SdnValue.Bool(preserved or closed),
+            "status": SdnValue.String(status),
+            "target": SdnValue.String(_orch_caret_clamp_text_v1(target, 512)),
+            "preservedForRelaunch": SdnValue.Bool(preserved),
+            "worktreeDeleted": SdnValue.Bool(wt_deleted),
+            "tempFilesDeleted": SdnValue.Bool(temp_deleted),
+            "outcome": SdnValue.String(_orch_caret_clamp_text_v1(outcome, 4096))
+        }))
+
+    if action == "shutdown":
+        val reap_note = cs_reap_containers(d)
+        pane_cleanup_session(d.session)
+        return (st, true, _orch_caret_encode_reply_v1({
+            "ok": SdnValue.Bool(true),
+            "status": SdnValue.String("stopped"),
+            "note": SdnValue.String(reap_note.trim())
+        }))
+
+    (st, false, _orch_caret_encode_reply_v1({
+        "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+        "code": SdnValue.String("action-unsupported:" + action)}))
+
+pub fn orchestrator_caret_serve_command_v1(args: [text]) -> OrchestratorValidationReplyV1:
+    var runtime_dir = ""
+    var config_arg = "-"
+    var controller_id = "caret-orchestrator"
+    var session_name = "caret-orch"
+    var worker_id = "local"
+    var bind_addr = "127.0.0.1:0"
+    var direct_local_disabled = false
+    var i = 1
+    while i < args.len():
+        if args[i] == "--runtime-dir" and i + 1 < args.len():
+            runtime_dir = args[i + 1]
+            i = i + 2
+            continue
+        if args[i] == "--config" and i + 1 < args.len():
+            config_arg = args[i + 1]
+            i = i + 2
+            continue
+        if args[i] == "--controller-id" and i + 1 < args.len():
+            controller_id = args[i + 1]
+            i = i + 2
+            continue
+        if args[i] == "--session" and i + 1 < args.len():
+            session_name = args[i + 1]
+            i = i + 2
+            continue
+        if args[i] == "--worker-id" and i + 1 < args.len():
+            worker_id = args[i + 1]
+            i = i + 2
+            continue
+        if args[i] == "--listen-addr" and i + 1 < args.len():
+            bind_addr = args[i + 1]
+            i = i + 2
+            continue
+        if args[i] == "--disable-direct-local":
+            direct_local_disabled = true
+            i = i + 1
+            continue
+        return orchestrator_caret_error_reply_v1("caret-serve-argument-invalid:" + args[i], 2)
+    if (not host_path_is_absolute(runtime_dir) or not builder_identifier_valid_v1(controller_id) or
+            not builder_identifier_valid_v1(worker_id) or not bind_addr.starts_with("127.0.0.1:")):
+        return orchestrator_caret_error_reply_v1("usage: caret-serve --runtime-dir <abs-dir> [--config <file|->] [--controller-id <id>] [--session <name>] [--worker-id <id>] [--listen-addr <127.0.0.1:port>] [--disable-direct-local]", 2)
+    runtime_dir = orchestrator_caret_join_path_v1(runtime_dir, "")
+    val selected = match server_selection_v1(["server-resolve", config_arg, "orchestrator", "-", "-", "host"]):
+        case Ok(sel): sel
+        case Err(reason): return orchestrator_caret_error_reply_v1(reason, 1)
+    dir_create_all(runtime_dir)
+    val init_reply = orchestrator_reply_cleanup_v2(
+        orchestrator_local_input_command_v1(["local-init", runtime_dir, controller_id], None))
+    if init_reply.exit_code != 0:
+        return orchestrator_caret_error_reply_v1("caret-serve-local-init-failed", 1)
+    val init_dict = match orchestrator_caret_parse_dict_v1(init_reply.output):
+        case Ok(d): d
+        case Err(reason): return orchestrator_caret_error_reply_v1(reason, 1)
+    val state_root = orchestrator_caret_str_v1(init_dict, "stateRoot")
+    val token_opt = sosix_random_hex(32)
+    if not token_opt.?:
+        _caret_serve_cleanup_state_root_v1(runtime_dir, state_root)
+        return orchestrator_caret_error_reply_v1("caret-serve-entropy-unavailable", 1)
+    val listener = match TcpListener.bind(bind_addr):
+        case Ok(l): l
+        case Err(_):
+            _caret_serve_cleanup_state_root_v1(runtime_dir, state_root)
+            return orchestrator_caret_error_reply_v1("caret-serve-bind-failed", 1)
+    val addr = match listener.local_addr():
+        case Ok(a): a
+        case Err(_):
+            val _c = listener.close()
+            _caret_serve_cleanup_state_root_v1(runtime_dir, state_root)
+            return orchestrator_caret_error_reply_v1("caret-serve-local-addr-failed", 1)
+    val info = OrchestratorCaretServerInfoV1(
+        controller_id: controller_id, state_root: state_root, listen_addr: addr,
+        token: token_opt ?? "", pid: sosix_getpid(), session: session_name,
+        server_name: selected.record.name, context_name: selected.context)
+    if not orchestrator_caret_server_info_save_v1(runtime_dir, info):
+        val _c = listener.close()
+        _caret_serve_cleanup_state_root_v1(runtime_dir, state_root)
+        return orchestrator_caret_error_reply_v1("caret-serve-info-write-failed", 1)
+
+    var dash = cs_refresh(cs_dashboard_new(session_name))
+    var svc_state = CaretServiceStateV1(
+        dash: dash,
+        uid_seq: 0,
+        dispatch: caret_dispatch_registry_new_v1(direct_local_disabled),
+        mux: pane_mux_registry_new_v1(),
+        worker_id: worker_id,
+        direct_local_disabled: direct_local_disabled
+    )
+    if not direct_local_disabled:
+        val self_inv = _orch_caret_self_worker_inventory_v1(info, svc_state, _caret_now_ms_v1())
+        svc_state.dispatch = caret_registry_register_worker_v1(svc_state.dispatch, self_inv)
+    _caret_serve_signal_stop_v1 = false
+    val _sigint_ok = signal_handler_install(2, _caret_serve_on_stop_signal_v1)
+    val _sigterm_ok = signal_handler_install(15, _caret_serve_on_stop_signal_v1)
+    var stopping = false
+    while not stopping:
+        signal_dispatch_pending()
+        if _caret_serve_signal_stop_v1:
+            val _reaped = cs_reap_containers(svc_state.dash)
+            val _pane_clean = pane_cleanup_session(svc_state.dash.session)
+            stopping = true
+            break
+        match listener.accept_timeout(500):
+            case Err(_):
+                signal_dispatch_pending()
+                if _caret_serve_signal_stop_v1:
+                    val _reaped = cs_reap_containers(svc_state.dash)
+                    val _pane_clean = pane_cleanup_session(svc_state.dash.session)
+                    stopping = true
+                    break
+                continue
+            case Ok(stream):
+                val _rt = stream.set_read_timeout(Some(10000))
+                val _wt = stream.set_write_timeout(Some(10000))
+                match orchestrator_caret_read_frame_v1(stream):
+                    case Ok(req_source):
+                        val (next_st, stop_now, reply_text) = _orch_caret_handle_request_state_v1(info, svc_state, req_source)
+                        svc_state = next_st
+                        stopping = stop_now
+                        match orchestrator_caret_write_frame_v1(stream, reply_text):
+                            case Ok(_): pass_do_nothing
+                            case Err(write_err):
+                                if write_err.starts_with("orchestrator-caret-frame-"):
+                                    val _fallback = orchestrator_caret_write_frame_v1(stream, _orch_caret_encode_reply_v1({
+                                        "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                                        "code": SdnValue.String("orchestrator-caret-reply-too-large")}))
+                    case Err(reason):
+                        val _w = orchestrator_caret_write_frame_v1(stream, _orch_caret_encode_reply_v1({
+                            "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                            "code": SdnValue.String(reason)}))
+                val _cs = stream.close()
+    val _cl = listener.close()
+    val _rm_srv = file_remove(orchestrator_caret_join_path_v1(runtime_dir, "server.sdn"))
+    _caret_serve_cleanup_state_root_v1(runtime_dir, state_root)
+    OrchestratorValidationReplyV1(exit_code: 0, output: _orch_caret_encode_reply_v1({
+        "ok": SdnValue.Bool(true), "status": SdnValue.String("stopped"),
+        "controllerId": SdnValue.String(controller_id)}))
+
+export orchestrator_caret_serve_command_v1
+export orchestrator_caret_os_name_v1, orchestrator_caret_runtime_class_v1
+export orchestrator_caret_pod_sdn_for_os_v1, orchestrator_caret_encode_crashed_reply_v1

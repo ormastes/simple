@@ -1,0 +1,178 @@
+"""
+## Purpose and audience
+Unit specification and operator manual proving parity across the executing CLI dispatch chain (`src/app/cli/_CliMain/main_and_help.spl`), the canonical structured registry (`src/app/cli/command_registry.spl`), the compatibility dispatch table (`src/app/cli/dispatch/table.spl`), generated help output (`cli_registry_render_help_v1`), and the SHA-256 identity receipt (`src/app/cli/help_surface_generated_data.spl`).
+Audience: CLI, composition, and release engineers maintaining the root `simple` CLI.
+Requirements covered: REQ-CID-007.
+
+## Operator workflow
+Run `SIMPLE_LIB=src bin/simple test test/01_unit/app/cli_help_alignment_spec.spl` and `SIMPLE_LIB=src bin/simple src/app/cli/help_surface_codegen.spl` (must report `cli_help_surface_codegen=PASS detail=current`).
+
+## Compatibility and limitations
+Reads live CLI sources and evaluates `cli_surface_snapshot_v1()`, `cli_surface_exact_help_dispatch_parity_v1()`, and `cli_surface_generated_sources_current_v1()` directly in-process; binary end-to-end execution is covered separately by deployed Stage-2 CLI checks.
+
+## Verification guidance and troubleshooting
+If any dispatch branch is added or modified in `main_and_help.spl`, `command_registry.spl`, `dispatch/table.spl`, or `args_and_os_commands.spl`, update `command_registry.spl` and regenerate `help_surface_generated_data.spl`.
+"""
+# @req REQ-CID-007
+# Lifecycle: doc/01_research/local/conceptual_interface_sdn_sspec_help_config_carbon.md ; doc/03_plan/release/1.0.0/conceptual_interface_sdn_sspec_help_config_carbon_review_replan_2026-12-10.md ; doc/04_architecture/conceptual_interface_sdn_sspec_help_config_carbon.md ; doc/05_design/conceptual_interface_sdn_sspec_help_config_carbon_design_2026-12-10.md
+# @manual_section: cli-help-alignment
+
+use std.spec.step
+use std.spec
+use std.io_runtime.{file_exists, file_read}
+use app.cli.command_registry.{
+    cli_registry_command_names_v1,
+    cli_registry_render_help_v1,
+    cli_registry_structurally_valid_v1,
+}
+use app.cli.dispatch.table.{get_all_commands}
+use app.cli.help_surface_inventory.{
+    cli_surface_snapshot_v1,
+    cli_surface_command_names_v1,
+    cli_surface_exact_help_dispatch_parity_v1,
+}
+use app.cli.help_surface_generated_data.{
+    CLI_SURFACE_DISPATCH_SOURCE_SHA256_V1,
+    CLI_SURFACE_GENERATION_ID_V1,
+}
+
+val DISPATCH_SRC: text = "src/app/cli/_CliMain/main_and_help.spl"
+val REGISTRY_SRC: text = "src/app/cli/command_registry.spl"
+val TABLE_SRC:    text = "src/app/cli/dispatch/table.spl"
+
+fn is_command_token(tok: text) -> bool:
+    if tok == "":
+        return false
+    if tok.starts_with("-"):
+        return false
+    var i: i64 = 0
+    while i < tok.byte_len():
+        val b = tok.byte_at(i)
+        val ok = (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 45
+        if not ok:
+            return false
+        i = i + 1
+    true
+
+fn push_unique(acc: [text], value: text) -> [text]:
+    if acc.contains(value):
+        return acc
+    var next = acc
+    next.push(value)
+    next
+
+fn source_lines(path: text) -> [text]:
+    if not file_exists(path):
+        return []
+    file_read(path).split("\n")
+
+fn scan_dispatch_needle(acc: [text], needle: text) -> [text]:
+    var out = acc
+    for line in source_lines(DISPATCH_SRC):
+        var rest = line
+        while true:
+            val at = rest.index_of(needle)
+            if at < 0:
+                break
+            rest = rest.substring(at + needle.len(), rest.len())
+            val close = rest.index_of("\"")
+            if close < 0:
+                break
+            val tok = rest.substring(0, close)
+            if is_command_token(tok):
+                out = push_unique(out, tok)
+            rest = rest.substring(close + 1, rest.len())
+    out
+
+# @step: Extract live executing command branches from main_and_help.spl
+fn extract_dispatch_commands() -> [text]:
+    var out: [text] = []
+    out = scan_dispatch_needle(out, "str_eq(first, \"")
+    out = scan_dispatch_needle(out, "str_eq(args[0], \"")
+    out
+
+# @step: Read canonical command list projected through dispatch/table.spl
+fn extract_table_commands() -> [text]:
+    var out: [text] = []
+    for tok in get_all_commands():
+        if is_command_token(tok):
+            out = push_unique(out, tok)
+    out
+
+# @step: Read canonical command list projected through command_registry.spl
+fn extract_help_commands() -> [text]:
+    var out: [text] = []
+    for tok in cli_registry_command_names_v1():
+        if is_command_token(tok):
+            out = push_unique(out, tok)
+    out
+
+fn missing_from(source: [text], reference: [text]) -> [text]:
+    var out: [text] = []
+    for cmd in source:
+        if not reference.contains(cmd):
+            out.push(cmd)
+    out
+
+describe "CLI generated inventory parity":
+    it "matches live dispatch, canonical registry, and table projections with current SHA-256 receipts":
+        # @req REQ-CID-007
+        # @capture(exec): live CLI parity and generated SHA-256 receipt status
+        step("Compute live surface snapshot and validate generated SHA-256 identity receipts")
+        val snapshot = cli_surface_snapshot_v1()
+        val inventory_dispatch = cli_surface_command_names_v1(snapshot, "dispatch")
+        val inventory_help = cli_surface_command_names_v1(snapshot, "help")
+        val inventory_table = cli_surface_command_names_v1(snapshot, "table")
+        val live_dispatch = extract_dispatch_commands()
+        val live_help = extract_help_commands()
+        val live_table = extract_table_commands()
+        expect(cli_registry_structurally_valid_v1()).to_equal(true) # oracle: command registry entries are unique and valid
+        expect(cli_surface_exact_help_dispatch_parity_v1(snapshot)).to_equal(true) # oracle: all rows match across dispatch, help, and table
+        expect(CLI_SURFACE_DISPATCH_SOURCE_SHA256_V1.byte_len()).to_equal(64) # oracle: dispatch source SHA-256 digest present in generated receipt
+        expect(CLI_SURFACE_GENERATION_ID_V1.byte_len()).to_equal(64) # oracle: generation ID SHA-256 present in generated receipt
+        expect(missing_from(live_dispatch, inventory_dispatch)).to_equal([]) # oracle: every dispatch branch is in inventory
+        expect(missing_from(inventory_help, live_help)).to_equal([]) # oracle: inventory help matches command_registry
+        expect(missing_from(inventory_table, live_table)).to_equal([]) # oracle: inventory table matches dispatch/table.spl
+        expect(missing_from(inventory_help, inventory_dispatch)).to_equal([]) # oracle: zero phantom commands in snapshot
+        expect(missing_from(live_dispatch, inventory_help)).to_equal([]) # oracle: zero undocumented dispatch branches
+
+describe "CLI alignment — extraction is real":
+    it "verifies all canonical CLI sources exist and carry realistic command counts":
+        # @req REQ-CID-007
+        step("Verify source files exist and extract non-empty command inventories")
+        expect(file_exists(DISPATCH_SRC)).to_equal(true)
+        expect(file_exists(REGISTRY_SRC)).to_equal(true)
+        expect(file_exists(TABLE_SRC)).to_equal(true)
+        expect(extract_dispatch_commands().len()).to_be_greater_than(20) # oracle: live dispatch exposes >20 commands
+        expect(extract_table_commands().len()).to_be_greater_than(40) # oracle: dispatch table projects >40 commands
+        expect(extract_help_commands().len()).to_be_greater_than(40) # oracle: command registry declares >40 commands
+
+    it "confirms anchor commands appear across dispatch, registry, table, and rendered help":
+        # @req REQ-CID-007
+        step("Check anchor commands compile, build, and check across all surfaces and rendered help")
+        val rendered = cli_registry_render_help_v1("1.0.0-RC")
+        val disp = extract_dispatch_commands()
+        val tbl = extract_table_commands()
+        val hlp = extract_help_commands()
+        for cmd in ["compile", "build", "check"]:
+            expect(disp.contains(cmd)).to_equal(true)
+            expect(tbl.contains(cmd)).to_equal(true)
+            expect(hlp.contains(cmd)).to_equal(true)
+            expect(rendered).to_contain(cmd)
+
+    it "rejects flags and placeholders from command tokens":
+        # @req REQ-CID-007
+        step("Verify --notui, -c, and <file.spl> are excluded from command inventories")
+        val help = extract_help_commands()
+        expect(help.contains("--notui")).to_equal(false)
+        expect(help.contains("-c")).to_equal(false)
+        expect(help.contains("<file.spl>")).to_equal(false)
+
+describe "CLI No Phantom Commands and Coverage":
+    it "ensures every command advertised in help has a dispatch route and vice versa":
+        # @req REQ-CID-007
+        step("Verify zero phantom commands and zero undocumented dispatch branches")
+        val inventory_help = extract_help_commands()
+        val inventory_dispatch = extract_dispatch_commands()
+        expect(missing_from(inventory_help, cli_registry_command_names_v1())).to_equal([]) # oracle: no phantom commands
+        expect(missing_from(inventory_dispatch, inventory_help)).to_equal([]) # oracle: no undocumented dispatch commands

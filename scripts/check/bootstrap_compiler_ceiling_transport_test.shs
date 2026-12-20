@@ -1,0 +1,400 @@
+#!/bin/sh
+# Bounded shell contracts only. No compiler, watchdog workload or memory load.
+# @req BOOTSTRAP-COMPILER-HEADROOM-001
+set -u
+
+SCRIPT_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." 2>/dev/null && pwd -P) || {
+    echo "ERROR — nothing was checked (cannot resolve script root)"
+    exit 2
+}
+root=${ROOT_DIR:-$SCRIPT_ROOT}
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --root)
+            [ "$#" -ge 2 ] || { echo "ERROR — nothing was checked (missing --root value)"; exit 2; }
+            root=$2
+            shift 2
+            ;;
+        *)
+            echo "ERROR — nothing was checked (unknown argument: $1)"
+            exit 2
+            ;;
+    esac
+done
+
+PYTHON3_BIN=${BOOTSTRAP_CEILING_PYTHON3:-$(command -v python3 2>/dev/null || true)}
+[ -n "$PYTHON3_BIN" ] && [ -x "$PYTHON3_BIN" ] || {
+    echo "ERROR — nothing was checked (python3 unavailable)"
+    exit 2
+}
+
+for req in \
+    scripts/check/lib/bootstrap-stage3/authority.shs \
+    scripts/check/lib/bootstrap-stage3/command-snapshot.shs \
+    scripts/bootstrap/lib/stage3-native-build-worker.sh \
+    scripts/bootstrap/resume-stage3-from-admitted.sh \
+    scripts/resource/process-tree-rss-watchdog.pl
+do
+    [ -f "$root/$req" ] || {
+        echo "ERROR — nothing was checked (missing $req under $root)"
+        exit 2
+    }
+done
+
+# Keep clean-env child probes on the same POSIX runtime (MSYS and Git Bash
+# have different /tmp and facade canonical paths on a Windows developer host).
+PATH=/usr/bin:/bin
+export PATH
+
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/compiler-ceiling-transport.XXXXXX" 2>/dev/null) || {
+    echo "ERROR — nothing was checked (mktemp failed)"
+    exit 2
+}
+trap 'rm -rf "$scratch"' EXIT HUP INT TERM
+
+. "$root/scripts/check/lib/bootstrap-stage3/authority.shs" || {
+    echo "ERROR — nothing was checked (failed to load authority.shs)"
+    exit 2
+}
+. "$root/scripts/check/lib/bootstrap-stage3/command-snapshot.shs" || {
+    echo "ERROR — nothing was checked (failed to load command-snapshot.shs)"
+    exit 2
+}
+
+unset SIMPLE_BOOTSTRAP_COMPILER_RSS_CEILING_KIB
+checks=0
+accept() {
+    "$@" >"$scratch/last.out" 2>"$scratch/last.err" || {
+        cat "$scratch/last.err" >&2
+        echo "FAIL — expected acceptance failed: $*"
+        exit 1
+    }
+    checks=$((checks + 1))
+}
+reject() {
+    if ( "$@" ) >"$scratch/last.out" 2>"$scratch/last.err"; then
+        echo "FAIL — unexpected acceptance: $*"
+        exit 1
+    fi
+    checks=$((checks + 1))
+}
+equal() {
+    [ "$1" = "$2" ] || {
+        echo "FAIL — mismatch: $1 != $2"
+        exit 1
+    }
+    checks=$((checks + 1))
+}
+
+accept bootstrap_stage3_compiler_ceiling_valid 12582912
+for invalid in '' 0 01 -1 1x 1000000000000000; do reject bootstrap_stage3_compiler_ceiling_valid "$invalid"; done
+out_env=$(bootstrap_stage3_compiler_ceiling_environment) || {
+    echo "FAIL — bootstrap_stage3_compiler_ceiling_environment failed with unset ceiling"
+    exit 1
+}
+equal "$out_env" ''
+reject sh -c '. "$1"; SIMPLE_BOOTSTRAP_COMPILER_RSS_CEILING_KIB=; bootstrap_stage3_compiler_ceiling_environment' sh "$root/scripts/check/lib/bootstrap-stage3/authority.shs"
+
+: >"$scratch/absent" || { echo "ERROR — nothing was checked (cannot create fixture file)"; exit 2; }
+row=SIMPLE_BOOTSTRAP_COMPILER_RSS_CEILING_KIB=12582912
+printf 'explicit-env:%s:%s\n' "${#row}" "$row" >"$scratch/valid"
+accept bootstrap_stage3_transcript_compiler_ceiling "$scratch/valid"
+equal "$(cat "$scratch/last.out")" 12582912
+cat "$scratch/valid" "$scratch/valid" >"$scratch/duplicate"
+reject bootstrap_stage3_transcript_compiler_ceiling "$scratch/duplicate"
+sed 's/explicit-env:[0-9]*/explicit-env:1/' "$scratch/valid" >"$scratch/length" || {
+    echo "ERROR — nothing was checked (sed failed preparing length fixture)"
+    exit 2
+}
+reject bootstrap_stage3_transcript_compiler_ceiling "$scratch/length"
+tr '[:upper:]' '[:lower:]' <"$scratch/valid" >"$scratch/case" || {
+    echo "ERROR — nothing was checked (tr failed preparing case fixture)"
+    exit 2
+}
+reject bootstrap_stage3_transcript_compiler_ceiling "$scratch/case"
+cat "$scratch/valid" "$scratch/case" >"$scratch/mixed"
+reject bootstrap_stage3_transcript_compiler_ceiling "$scratch/mixed"
+
+# Historical parent reconstruction never imports a new invocation's budget.
+historical_hash=$(bootstrap_stage3_args_sha256 native-build --threads 8) || {
+    echo "ERROR — nothing was checked (args sha256 failed)"
+    exit 2
+}
+SIMPLE_BOOTSTRAP_COMPILER_RSS_CEILING_KIB=12582912
+export SIMPLE_BOOTSTRAP_COMPILER_RSS_CEILING_KIB
+recorded=$(bootstrap_stage3_transcript_compiler_ceiling "$scratch/absent") || {
+    echo "FAIL — absent transcript compiler ceiling check failed"
+    exit 1
+}
+equal "$recorded" ''
+equal "$(bootstrap_stage3_args_sha256 ${recorded:+"SIMPLE_BOOTSTRAP_COMPILER_RSS_CEILING_KIB=$recorded"} native-build --threads 8)" "$historical_hash"
+recorded=$(bootstrap_stage3_transcript_compiler_ceiling "$scratch/valid") || {
+    echo "FAIL — valid transcript compiler ceiling check failed"
+    exit 1
+}
+new_hash=$(bootstrap_stage3_args_sha256 "$row" native-build --threads 8) || {
+    echo "ERROR — nothing was checked (args sha256 failed on ceiling)"
+    exit 2
+}
+[ "$new_hash" != "$historical_hash" ] || {
+    echo "FAIL — historical and ceiling-pinned arg hashes did not differ"
+    exit 1
+}
+checks=$((checks + 1))
+equal "$(bootstrap_stage3_args_sha256 ${recorded:+"SIMPLE_BOOTSTRAP_COMPILER_RSS_CEILING_KIB=$recorded"} native-build --threads 8)" "$new_hash"
+names=$(bootstrap_stage3_stage2_canonical_env_names x86_64-pc-windows-msvc 1 12582912) || {
+    echo "FAIL — canonical env names query failed"
+    exit 1
+}
+case "$names" in
+    *'SIMPLE_SCV_INVENTORY_COLD_INIT SIMPLE_BOOTSTRAP_COMPILER_RSS_CEILING_KIB') checks=$((checks + 1)) ;;
+    *)
+        echo "FAIL — canonical env names missing expected ceiling suffix: $names"
+        exit 1
+        ;;
+esac
+
+# Execute the ACTUAL run_transcribed pre-admission prefix, stopping before
+# policy probing/process creation. This tests duplicate/conflict/missing rows.
+awk '/^bootstrap_stage3_run_transcribed\(\)/ { copying=1 }
+     copying && /# The same finite cap/ { print "    return 0\n}"; exit }
+     copying { print }' "$root/scripts/check/lib/bootstrap-stage3/command-snapshot.shs" >"$scratch/transcribed-prefix.sh" || {
+    echo "ERROR — nothing was checked (awk failed extracting run_transcribed prefix)"
+    exit 2
+}
+[ -s "$scratch/transcribed-prefix.sh" ] || {
+    echo "ERROR — nothing was checked (empty run_transcribed prefix extraction)"
+    exit 2
+}
+. "$scratch/transcribed-prefix.sh" || {
+    echo "ERROR — nothing was checked (failed loading run_transcribed prefix)"
+    exit 2
+}
+accept bootstrap_stage3_run_transcribed t c l h m p "$row" -- child
+reject bootstrap_stage3_run_transcribed t c l h m p -- child
+reject bootstrap_stage3_run_transcribed t c l h m p "$row" "$row" -- child
+reject bootstrap_stage3_run_transcribed t c l h m p SIMPLE_BOOTSTRAP_COMPILER_RSS_CEILING_KIB=12000000 -- child
+reject bootstrap_stage3_run_transcribed t c l h m p simple_bootstrap_compiler_rss_ceiling_kib=12582912 -- child
+unset SIMPLE_BOOTSTRAP_COMPILER_RSS_CEILING_KIB
+accept bootstrap_stage3_run_transcribed t c l h m p -- child
+reject bootstrap_stage3_run_transcribed t c l h m p "$row" -- child
+
+# Actual worker handoff prefix stops before ABI validation or process work.
+# env -i reproduces systemd's loss of the invoking shell's exports.
+awk '/^# The caller fully verified/ { exit } { print }' \
+    "$root/scripts/bootstrap/lib/stage3-native-build-worker.sh" >"$scratch/worker-prefix.sh" || {
+    echo "ERROR — nothing was checked (awk failed extracting worker prefix)"
+    exit 2
+}
+[ -s "$scratch/worker-prefix.sh" ] || {
+    echo "ERROR — nothing was checked (empty worker prefix extraction)"
+    exit 2
+}
+printf '\nprintf "ceiling=%%s cap=%%s\\n" "${SIMPLE_BOOTSTRAP_COMPILER_RSS_CEILING_KIB-unset}" "${SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB-unset}"\n' >>"$scratch/worker-prefix.sh"
+worker_prefix_run() {
+  ceiling=$2 cap=$3 ambient=${4:-}
+  set -- x "$root"
+  while [ "$#" -lt 28 ]; do set -- "$@" x; done
+  set -- "$@" "$ceiling" "$cap" 1000 per-file \
+    enforce --stage3-source-policy-v1 --source src/app --entry-closure
+  if [ -n "$ambient" ]; then
+    env -i PATH="$PATH" "$ambient" sh "$scratch/worker-prefix.sh" "$@"
+  else
+    env -i PATH="$PATH" sh "$scratch/worker-prefix.sh" "$@"
+  fi
+}
+accept worker_prefix_run accept "$row" 10000000
+equal "$(cat "$scratch/last.out")" 'ceiling=12582912 cap=10000000'
+accept worker_prefix_run accept '' ''
+equal "$(cat "$scratch/last.out")" 'ceiling=unset cap=unset'
+# A bare operator cap without a ceiling is transported as-is (Stage 3 resume,
+# resume-stage3-from-admitted.sh): no ceiling to clamp against.
+accept worker_prefix_run accept '' 10000000
+equal "$(cat "$scratch/last.out")" 'ceiling=unset cap=10000000'
+reject worker_prefix_run reject "$row" ''
+reject worker_prefix_run reject "$row" 13000000
+reject worker_prefix_run reject "$row" 10000000 SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB=9000000
+reject worker_prefix_run reject "$row" 10000000 SIMPLE_BOOTSTRAP_COMPILER_RSS_CEILING_KIB=12000000
+reject worker_prefix_run reject '' '' SIMPLE_BOOTSTRAP_COMPILER_RSS_CEILING_KIB=12582912
+
+# The launcher must reject a forbidden caller mode before systemd can lose it.
+awk '/^stage3_compiler_cap=$/ { copying=1 }
+     copying && /^stage3_args=/ { exit }
+     copying { print }' "$root/scripts/bootstrap/resume-stage3-from-admitted.sh" >"$scratch/launcher-prefix.sh" || {
+    echo "ERROR — nothing was checked (awk failed extracting launcher prefix)"
+    exit 2
+}
+[ -s "$scratch/launcher-prefix.sh" ] || {
+    echo "ERROR — nothing was checked (empty launcher prefix extraction)"
+    exit 2
+}
+reject sh -c 'root=$1; stage3_threads=8; stage3_compiler_ceiling_env=$2; bootstrap_stage3_error() { echo "$*" >&2; exit 1; }; SIMPLE_BOOTSTRAP_COMPILER_RSS_CEILING_KIB=12582912; SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB=10000000; SIMPLE_BOOTSTRAP_RSS_CAP_MODE=monitor; . "$3"' sh "$root" "$row" "$scratch/launcher-prefix.sh"
+echo "ceiling_transport_checks=$checks"
+
+# Exercise actual finite observation-budget policy and positional transport.
+printf '%s\n' "$root" > "$scratch/root_posix"
+printf '%s\n' "$scratch" > "$scratch/scratch_posix"
+py_out="$scratch/py_obs.out"
+py_err="$scratch/py_obs.err"
+py_rc=0
+"$PYTHON3_BIN" - "$root" "$scratch" >"$py_out" 2>"$py_err" <<'PY_OBSERVATION' || py_rc=$?
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+root, scratch = map(Path, sys.argv[1:])
+root_posix = (scratch / "root_posix").read_text().strip()
+scratch_posix = (scratch / "scratch_posix").read_text().strip()
+host_bin_posix = f"{scratch_posix}/observation-host-bin"
+prefix_posix = f"{scratch_posix}/observation-worker-prefix.sh"
+bin_dir_posix = f"{scratch_posix}/observation-bin"
+launcher = (root / "scripts/bootstrap/resume-stage3-from-admitted.sh").read_text()
+worker = (root / "scripts/bootstrap/lib/stage3-native-build-worker.sh").read_text()
+try:
+    begin = launcher.index("stage3_observation_host=$(")
+    end = launcher.index("\nBOOTSTRAP_STAGE3_FACADE_PATH=", begin)
+    watchdog = (root / "scripts/resource/process-tree-rss-watchdog.pl").read_text()
+except ValueError as exc:
+    print(f"ERROR_EXTRACT:{exc}", file=sys.stderr)
+    sys.exit(2)
+policy = launcher[begin:end]
+if "$platform eq 'freebsd' ? 5000 : 1000" not in watchdog:
+    print("FAIL_WATCHDOG_DEFAULT", file=sys.stderr)
+    sys.exit(1)
+host_bin = scratch / "observation-host-bin"
+host_bin.mkdir()
+uname = host_bin / "uname"
+uname.write_text('#!/bin/sh\nprintf "%s\\n" "${OBSERVATION_TEST_HOST:?}"\n')
+uname.chmod(0o755)
+base = {"PATH": host_bin_posix + ":/usr/bin:/bin", "OBSERVATION_TEST_HOST": "Linux"}
+def run(code, args=(), env=None, expected=0):
+    result = subprocess.run(["sh", "-c", code, "observation-test", *args],
+        env=env or base, text=True, capture_output=True, timeout=10)
+    if result.returncode != expected:
+        print(f"FAIL_RC:{result.returncode}!={expected}:{result.stderr}", file=sys.stderr)
+        sys.exit(1)
+    return result
+setup = 'bootstrap_stage3_error() { echo "$*" >&2; exit 2; };\n'
+obs_checks = 0
+for value, expected in [(None, "1000"), ("1000", "1000"), ("5000", "5000"), ("60000", "60000")]:
+    env = dict(base)
+    if value is not None: env["SIMPLE_PROCESS_TREE_OBSERVATION_BUDGET_MS"] = value
+    result = run(setup + policy + '\nprintf "%s" "$stage3_observation_budget_ms"', env=env)
+    assert result.stdout == expected
+    obs_checks += 1
+for host, default in [("Linux", "1000"), ("FreeBSD", "5000"), ("Darwin", "1000")]:
+    env = dict(base, OBSERVATION_TEST_HOST=host)
+    result = run(setup + policy + '\nprintf "%s" "$stage3_observation_budget_ms"', env=env)
+    assert result.stdout == default
+    result = run(setup + policy + '\nprintf "%s" "$stage3_observation_budget_ms"',
+        env=dict(env, SIMPLE_PROCESS_TREE_OBSERVATION_BUDGET_MS="60000"))
+    assert result.stdout == "60000"
+    obs_checks += 2
+for value in ("", "0", "999", "60001", "05000", "-1", "5x", "5000 6000", "9"*80):
+    run(setup + policy, env=dict(base, SIMPLE_PROCESS_TREE_OBSERVATION_BUDGET_MS=value), expected=2)
+    obs_checks += 1
+
+if "# The caller fully verified" not in worker:
+    print("ERROR_WORKER_MARKER", file=sys.stderr)
+    sys.exit(2)
+prefix = scratch / "observation-worker-prefix.sh"
+prefix.write_text(worker[:worker.index("# The caller fully verified")] +
+    '\nprintf "budget=%s\\n" "$SIMPLE_PROCESS_TREE_OBSERVATION_BUDGET_MS"\n')
+prefix.chmod(0o755)
+args = ["fixture"] * 32
+args[1] = root_posix
+args[28] = ""
+args[29] = ""
+args[30] = "1000"
+args[31] = "per-file"
+policy_tail = ["monitor", "--stage3-source-policy-v1", "--source", "src/app", "--entry-closure"]
+def worker_argv(budget):
+    selected = list(args)
+    selected[30] = budget
+    return selected + policy_tail
+
+for budget in ("1000", "5000", "60000"):
+    selected = worker_argv(budget)
+    result = run('exec sh "$@"', [prefix_posix, *selected])
+    assert result.stdout == "budget=" + budget + "\n"
+    obs_checks += 1
+for host, default in [("Linux", "1000"), ("FreeBSD", "5000"), ("Darwin", "1000")]:
+    env = dict(base, OBSERVATION_TEST_HOST=host)
+    result = run('exec sh "$@"', [prefix_posix, *worker_argv(default)], env=env)
+    assert result.stdout == "budget=" + default + "\n"
+    result = run('exec sh "$@"', [prefix_posix, *worker_argv(default)],
+        env=dict(env, SIMPLE_PROCESS_TREE_OBSERVATION_BUDGET_MS=default))
+    assert result.stdout == "budget=" + default + "\n"
+    obs_checks += 2
+result = run('exec sh "$@"', [prefix_posix, *worker_argv("5000")],
+    env=dict(base, SIMPLE_PROCESS_TREE_OBSERVATION_BUDGET_MS="60000"))
+assert result.stdout == "budget=5000\n"
+obs_checks += 1
+for bad in ("", "999", "60001", "05000", "-1", "5x", "9"*80):
+    run('exec sh "$@"', [prefix_posix, *worker_argv(bad)], expected=64)
+    obs_checks += 1
+for selected in (args, args + ["extra", *policy_tail],
+                 args + ["monitor", "--stage3-source-policy-v2", *policy_tail[2:]]):
+    run('exec sh "$@"', [prefix_posix, *selected], expected=64)
+    obs_checks += 1
+
+branches = re.findall(r'"\$worker" "\$stage3_transcript".*? &', launcher, re.S)
+if len(branches) != 4:
+    print(f"FAIL_BRANCH_COUNT:{len(branches)}", file=sys.stderr)
+    sys.exit(1)
+source_policy = ["--source", "src/app", "--entry-closure"]
+for branch in branches:
+    env = dict(base)
+    for name in re.findall(r'\$\{?([A-Za-z_][A-Za-z_0-9]*)', branch): env[name] = "fixture"
+    env.update(worker="record", stage3_observation_budget_ms="5000",
+               stage3_lowering_lane="per-file", stage3_rss_cap_mode="monitor")
+    result = run('record() { printf "%s\\n" "$@"; };\n' + branch[:-2], source_policy, env=env)
+    argv = result.stdout.splitlines()
+    assert len(argv) == 37 and argv[30] == "5000", argv
+    assert argv[32] == "monitor" and argv[33] == "--stage3-source-policy-v1", argv
+    assert argv[34:] == source_policy, argv
+    obs_checks += 1
+
+start = launcher.index("  systemd-run --user --quiet --wait")
+stop = launcher.index(" &", start)
+branch = launcher[start:stop]
+bin_dir = scratch / "observation-bin"
+bin_dir.mkdir()
+service = bin_dir / "systemd-run"
+service.write_text('#!/bin/sh\nset -eu\nwhile [ "$#" -gt 0 ]; do case "$1" in --*) shift ;; *) break ;; esac; done\nexec env -i PATH=/usr/bin:/bin "$@"\n')
+service.chmod(0o755)
+env = dict(base, PATH=bin_dir_posix + ":/usr/bin:/bin")
+for name in re.findall(r'\$\{?([A-Za-z_][A-Za-z_0-9]*)', branch):
+    if name.lower() != "path":
+        env[name] = "fixture"
+env.update(root=root_posix, worker=prefix_posix, stage3_compiler_ceiling_env="", stage3_compiler_cap="", stage3_observation_budget_ms="5000", stage3_lowering_lane="per-file", stage3_rss_cap_mode="monitor")
+result = run("path=fixture\n" + branch, source_policy, env=env)
+assert result.stdout == "budget=5000\n", result.stdout
+obs_checks += 1
+print(obs_checks)
+PY_OBSERVATION
+
+if [ "$py_rc" -eq 2 ] || [ "$py_rc" -ge 126 ]; then
+    cat "$py_err" >&2
+    echo "ERROR — nothing was checked (observation python probe failed rc=$py_rc)"
+    exit 2
+elif [ "$py_rc" -ne 0 ]; then
+    cat "$py_err" >&2
+    echo "FAIL — observation budget/transport contract failed (rc=$py_rc)"
+    exit 1
+fi
+
+obs_checks=$(cat "$py_out" 2>/dev/null || true)
+case "$obs_checks" in
+    ''|*[!0-9]*)
+        echo "ERROR — nothing was checked (invalid observation check count)"
+        exit 2
+        ;;
+esac
+[ "$obs_checks" -gt 0 ] && [ "$checks" -gt 0 ] || {
+    echo "ERROR — nothing was checked (zero contract checks executed)"
+    exit 2
+}
+total_checks=$((checks + obs_checks))
+echo "PASS — $total_checks compiler ceiling & observation transport contract(s) checked (no compiler/watchdog workload)"

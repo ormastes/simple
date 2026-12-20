@@ -1,0 +1,335 @@
+# Native Simple mmap Implementation for SMF Files
+#
+# Uses runtime SFFI wrappers around libc mmap/munmap/etc. to provide executable
+# memory and file-backed mappings for the loader. Keeps a thin Simple layer for
+# basic helpers and statistics.
+
+use compiler.loader.smf_mmap_native.{
+    native_alloc_exec_memory as owner_alloc_exec_memory,
+    native_alloc_rw_memory as owner_alloc_rw_memory,
+    native_free_exec_memory as owner_free_exec_memory,
+    native_exec_memory_count as owner_exec_memory_count,
+    native_exec_memory_total as owner_exec_memory_total,
+    native_make_executable as owner_make_executable,
+    native_make_rw as owner_make_rw,
+    native_make_ro as owner_make_ro,
+    native_flush_icache as owner_flush_icache,
+    native_mmap_file as owner_mmap_file,
+    native_munmap as owner_munmap,
+    native_mmap_read_bytes as owner_mmap_read_bytes,
+    native_madvise as owner_madvise,
+    native_msync as owner_msync,
+    native_mlock as owner_mlock,
+    native_munlock as owner_munlock,
+    native_write_exec_memory as owner_write_exec_memory,
+    native_reloc_write_i32 as owner_reloc_write_i32,
+    native_reloc_write_i64 as owner_reloc_write_i64,
+    native_get_function_pointer as owner_get_function_pointer,
+    native_call_function_0 as owner_call_function_0,
+    native_call_function_1 as owner_call_function_1,
+    native_call_function_2 as owner_call_function_2,
+    native_call_function_3 as owner_call_function_3
+}
+
+use std.string_core.{char_from_code}
+use std.common.text_bytes.{bytes_to_text, utf8_bytes_valid}
+
+# ============================================================================
+# Constants (libc values)
+# ============================================================================
+
+val PROT_NONE: i64 = 0x0
+val PROT_READ: i64 = 0x1
+val PROT_WRITE: i64 = 0x2
+val PROT_EXEC: i64 = 0x4
+
+val MAP_SHARED: i64 = 0x1
+val MAP_PRIVATE: i64 = 0x2
+val MAP_ANONYMOUS: i64 = 0x20
+val MAP_FAILED: i64 = -1
+val O_RDONLY: i64 = 0x0
+
+val MADV_NORMAL: i64 = 0
+val MADV_RANDOM: i64 = 1
+val MADV_SEQUENTIAL: i64 = 2
+val MADV_WILLNEED: i64 = 3
+val MADV_DONTNEED: i64 = 4
+
+# ============================================================================
+# Native mmap Implementation (Simple + unsafe)
+# ============================================================================
+
+fn native_mmap_file(path: text, prot: i64, flags: i64, offset: i64, length: i64) -> (i64, i64):
+    """Map file using native Simple unsafe operations.
+
+    val _tv_0 = [address, size]
+    Returns: _tv_0 or (0, 0) on error
+    """
+    val mapped = owner_mmap_file(path, prot, flags, offset, length)
+    (mapped[0], mapped[1])
+
+@unsafe(reason: "caller owns mapped-address extent and release lifetime", capabilities: [raw_ptr])
+fn native_munmap(address: i64, size: i64) -> bool:
+    # Keep the loader's invalid-extent contract local to this adapter.  The
+    # delegated owner is the real unmap authority, but a zero/negative extent
+    # is a failed release and must remain retryable/accounted by SmfCache.
+    if address <= 0 or size <= 0:
+        return false
+    owner_munmap(address, size)
+
+@unsafe(reason: "caller owns mapped-address extent and read lifetime", capabilities: [raw_ptr])
+fn native_mmap_read_bytes(address: i64, offset: i64, length: i64) -> [u8]:
+    owner_mmap_read_bytes(address, offset, length)
+
+@unsafe(reason: "caller owns mapped-address extent and read lifetime", capabilities: [raw_ptr])
+fn native_mmap_read_string(address: i64, offset: i64, max_length: i64) -> text:
+    if address == 0 or offset < 0 or max_length < 0:
+        return ""
+    val max_len = if max_length == 0: 4096 else: max_length
+    val mapped = native_mmap_read_bytes(address, offset, max_len)
+    val n = mapped.len()
+    if n == 0:
+        return ""
+    if not mapped.contains(0u8):
+        return str_from_utf8_lossy(mapped)
+    var nul_pos = 0
+    while nul_pos < n:
+        if mapped[nul_pos] == 0u8:
+            break
+        nul_pos = nul_pos + 1
+    if nul_pos == 0:
+        return ""
+    str_from_utf8_lossy(mapped[0..nul_pos])
+
+@unsafe(reason: "caller owns mapped-address extent and lifetime", capabilities: [raw_ptr])
+fn native_madvise(address: i64, size: i64, advice: i64) -> bool:
+    owner_madvise(address, size, advice)
+
+@unsafe(reason: "caller owns mapped-address extent and lifetime", capabilities: [raw_ptr])
+fn native_msync(address: i64, size: i64, is_async: bool) -> bool:
+    owner_msync(address, size, is_async)
+
+@unsafe(reason: "caller owns mapped-address extent and lifetime", capabilities: [raw_ptr])
+fn native_mlock(address: i64, size: i64) -> bool:
+    owner_mlock(address, size)
+
+@unsafe(reason: "caller owns mapped-address extent and lifetime", capabilities: [raw_ptr])
+fn native_munlock(address: i64, size: i64) -> bool:
+    owner_munlock(address, size)
+
+# ============================================================================
+# Native Executable Memory (Simple + unsafe)
+# ============================================================================
+
+fn native_alloc_exec_memory(size: i64) -> i64:
+    owner_alloc_exec_memory(size)
+
+fn native_alloc_rw_memory(size: i64) -> i64:
+    owner_alloc_rw_memory(size)
+
+@unsafe(reason: "caller owns executable mapping and release extent", capabilities: [raw_ptr])
+fn native_free_exec_memory(address: i64, size: i64) -> bool:
+    owner_free_exec_memory(address, size)
+
+@unsafe(reason: "caller owns executable mapping and write extent", capabilities: [raw_ptr])
+fn native_write_exec_memory(address: i64, code: [u8], offset: i64) -> i64:
+    owner_write_exec_memory(address, code, offset)
+
+@unsafe(reason: "caller owns mapped-address extent and protection state", capabilities: [raw_ptr])
+fn native_make_executable(address: i64, size: i64) -> bool:
+    owner_make_executable(address, size)
+
+@unsafe(reason: "caller owns mapped-address extent and protection state", capabilities: [raw_ptr])
+fn native_make_rw(address: i64, size: i64) -> bool:
+    owner_make_rw(address, size)
+
+@unsafe(reason: "caller owns mapped-address extent and protection state", capabilities: [raw_ptr])
+fn native_make_ro(address: i64, size: i64) -> bool:
+    owner_make_ro(address, size)
+
+fn native_flush_icache(address: i64, size: i64):
+    owner_flush_icache(address, size)
+
+@unsafe(reason: "caller proves executable mapping and eventual function signature", capabilities: [raw_ptr])
+fn native_get_function_pointer(address: i64) -> i64:
+    owner_get_function_pointer(address)
+
+@unsafe(reason: "caller proves function-pointer signature and lifetime", capabilities: [raw_ptr])
+fn native_call_function_0(fn_ptr: i64) -> Result<i64, text>:
+    owner_call_function_0(fn_ptr)
+
+@unsafe(reason: "caller proves function-pointer signature and lifetime", capabilities: [raw_ptr])
+fn native_call_function_1(fn_ptr: i64, arg1: i64) -> Result<i64, text>:
+    owner_call_function_1(fn_ptr, arg1)
+
+@unsafe(reason: "caller proves function-pointer signature and lifetime", capabilities: [raw_ptr])
+fn native_call_function_2(fn_ptr: i64, arg1: i64, arg2: i64) -> Result<i64, text>:
+    owner_call_function_2(fn_ptr, arg1, arg2)
+
+@unsafe(reason: "caller proves function-pointer signature and lifetime", capabilities: [raw_ptr])
+fn native_call_function_3(fn_ptr: i64, arg1: i64, arg2: i64, arg3: i64) -> Result<i64, text>:
+    owner_call_function_3(fn_ptr, arg1, arg2, arg3)
+
+# Explicit legacy adapters retain the old sentinel-returning API without
+# duplicating the executable-call implementation or its ABI validation.
+fn compat_native_mmap_file_tuple(path: text, prot: i64, flags: i64, offset: i64, length: i64) -> (i64, i64):
+    native_mmap_file(path, prot, flags, offset, length)
+
+@unsafe(reason: "legacy adapter preserves the native-call i64 sentinel contract", capabilities: [raw_ptr])
+fn compat_native_call_function_0_i64(fn_ptr: i64) -> i64:
+    match owner_call_function_0(fn_ptr):
+        case Ok(value): value
+        case Err(_): 0
+
+@unsafe(reason: "legacy adapter preserves the native-call i64 sentinel contract", capabilities: [raw_ptr])
+fn compat_native_call_function_1_i64(fn_ptr: i64, arg1: i64) -> i64:
+    match owner_call_function_1(fn_ptr, arg1):
+        case Ok(value): value
+        case Err(_): 0
+
+@unsafe(reason: "legacy adapter preserves the native-call i64 sentinel contract", capabilities: [raw_ptr])
+fn compat_native_call_function_2_i64(fn_ptr: i64, arg1: i64, arg2: i64) -> i64:
+    match owner_call_function_2(fn_ptr, arg1, arg2):
+        case Ok(value): value
+        case Err(_): 0
+
+@unsafe(reason: "legacy adapter preserves the native-call i64 sentinel contract", capabilities: [raw_ptr])
+fn compat_native_call_function_3_i64(fn_ptr: i64, arg1: i64, arg2: i64, arg3: i64) -> i64:
+    match owner_call_function_3(fn_ptr, arg1, arg2, arg3):
+        case Ok(value): value
+        case Err(_): 0
+
+fn native_exec_memory_total() -> i64:
+    owner_exec_memory_total()
+
+fn native_exec_memory_count() -> i64:
+    owner_exec_memory_count()
+
+# ============================================================================
+# Unsafe Syscall Wrappers (Platform-specific)
+# ============================================================================
+#
+# NOTE: legacy unsafe_* stubs removed in favor of runtime SFFI (rt_mmap, etc.).
+
+fn str_from_utf8_lossy_legacy_nul(bytes: [u8]) -> text:
+    # Exact pre-optimization decoder retained only for NUL-containing input.
+    # Native text concatenation currently has engine-specific embedded-NUL
+    # behavior, so this path must remain byte-for-byte unchanged until that
+    # runtime contract is fixed across all engines.
+    var result = ""
+    var i = 0
+    while i < bytes.len():
+        val b = bytes[i] as i64
+        if b < 0x80:
+            result = result + char_from_code(b)
+            i = i + 1
+        elif b >= 0xC2 and b < 0xE0 and i + 1 < bytes.len() and is_utf8_continuation(bytes[i + 1]):
+            val b1 = bytes[i + 1] as i64
+            result = result + char_from_code(((b & 0x1F) << 6) | (b1 & 0x3F))
+            i = i + 2
+        elif b >= 0xE0 and b < 0xF0 and i + 2 < bytes.len() and is_valid_utf8_3(bytes, i):
+            val b1 = bytes[i + 1] as i64
+            val b2 = bytes[i + 2] as i64
+            result = result + char_from_code(((b & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F))
+            i = i + 3
+        elif b >= 0xF0 and b < 0xF5 and i + 3 < bytes.len() and is_valid_utf8_4(bytes, i):
+            val b1 = bytes[i + 1] as i64
+            val b2 = bytes[i + 2] as i64
+            val b3 = bytes[i + 3] as i64
+            result = result + char_from_code(((b & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F))
+            i = i + 4
+        else:
+            result = result + "?"
+            i = i + 1
+    result
+
+pub fn str_from_utf8_lossy(bytes: [u8]) -> text:
+    """Convert bytes to string, replacing invalid UTF-8."""
+    # Fast path for NUL-free valid UTF-8: validate and convert in native code
+    # in O(n) without a per-byte Simple scan or char_from_code concatenation.
+    # Embedded NUL or invalid UTF-8 falls through to the exact legacy/lossy paths.
+    val byte_count = bytes.len()
+    if byte_count == 0:
+        return ""
+    if utf8_bytes_valid(bytes):
+        val converted = bytes_to_text(bytes)
+        if converted.byte_len() == byte_count and not converted.contains("\0"):
+            return converted
+    var scan = 0
+    while scan < byte_count:
+        if bytes[scan] == 0u8:
+            return str_from_utf8_lossy_legacy_nul(bytes)
+        scan = scan + 1
+
+    var chunks: [text] = []
+    var chunk = ""
+    var chunk_scalars = 0
+    var i = 0
+    while i < byte_count:
+        val b = bytes[i] as i64
+        var scalar = "?"
+        var advance = 1
+        if b < 0x80:
+            scalar = char_from_code(b)
+        elif b >= 0xC2 and b < 0xE0 and i + 1 < byte_count and is_utf8_continuation(bytes[i + 1]):
+            val b1 = bytes[i + 1] as i64
+            scalar = char_from_code(((b & 0x1F) << 6) | (b1 & 0x3F))
+            advance = 2
+        elif b >= 0xE0 and b < 0xF0 and i + 2 < byte_count and is_valid_utf8_3(bytes, i):
+            val b1 = bytes[i + 1] as i64
+            val b2 = bytes[i + 2] as i64
+            scalar = char_from_code(((b & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F))
+            advance = 3
+        elif b >= 0xF0 and b < 0xF5 and i + 3 < byte_count and is_valid_utf8_4(bytes, i):
+            val b1 = bytes[i + 1] as i64
+            val b2 = bytes[i + 2] as i64
+            val b3 = bytes[i + 3] as i64
+            scalar = char_from_code(((b & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F))
+            advance = 4
+
+        chunk = chunk + scalar
+        chunk_scalars = chunk_scalars + 1
+        if chunk_scalars == 64:
+            chunks.push(chunk)
+            chunk = ""
+            chunk_scalars = 0
+        i = i + advance
+
+    if chunk_scalars > 0:
+        chunks.push(chunk)
+    chunks.join("")
+
+fn is_utf8_continuation(b: u8) -> bool:
+    val value = b as i64
+    value >= 0x80 and value < 0xC0
+
+fn is_valid_utf8_3(bytes: [u8], i: i64) -> bool:
+    val b = bytes[i] as i64
+    val b1 = bytes[i + 1] as i64
+    is_utf8_continuation(bytes[i + 1]) and is_utf8_continuation(bytes[i + 2]) and not (b == 0xE0 and b1 < 0xA0) and not (b == 0xED and b1 >= 0xA0)
+
+fn is_valid_utf8_4(bytes: [u8], i: i64) -> bool:
+    val b = bytes[i] as i64
+    val b1 = bytes[i + 1] as i64
+    is_utf8_continuation(bytes[i + 1]) and is_utf8_continuation(bytes[i + 2]) and is_utf8_continuation(bytes[i + 3]) and not (b == 0xF0 and b1 < 0x90) and not (b == 0xF4 and b1 >= 0x90)
+
+# ============================================================================
+# Relocation Patching Functions
+# ============================================================================
+
+@unsafe(reason: "caller owns relocation target extent and write lifetime", capabilities: [raw_ptr])
+fn native_reloc_write_i32(address: i64, offset: i64, value: i32):
+    owner_reloc_write_i32(address, offset, value)
+
+@unsafe(reason: "caller owns relocation target extent and write lifetime", capabilities: [raw_ptr])
+fn native_reloc_write_i64(address: i64, offset: i64, value: i64):
+    owner_reloc_write_i64(address, offset, value)
+
+# ============================================================================
+# Exports
+# ============================================================================
+
+
+# Relocation patching
+
+# Constants

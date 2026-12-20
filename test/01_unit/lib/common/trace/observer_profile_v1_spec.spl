@@ -1,0 +1,130 @@
+# @cover src/lib/common/trace/observer_profile_v1.spl
+# @req REQ-XRAY-V1-API-01
+
+## Purpose and audience
+"""
+# Observer profile fold: how raw Entry/Exit edges become a per-function profile
+
+## Purpose and audience
+
+Profile mode is not a second instrumentation path. It folds the same raw-edge
+stream that log mode prints, using one stack per context, and it never guesses:
+an Exit with no open Entry is counted as `unmatched_exits`, and an Entry that
+never closes is counted as `open_entries`. This spec is the reference for the
+fold's arithmetic and for each of those disclosure rules.
+
+Audience: anyone reading a profile and asking whether a number can be trusted.
+Every scenario below states the edge stream it feeds in and the exact numbers
+the fold must report; times are producer ticks; legacy *_ns field names establish no conversion.
+"""
+use std.spec.*
+use std.common.trace.observer_contract_v1.*
+use std.common.trace.observer_profile_v1.*
+
+fn edge(kind: TraceEventKindV1, function_id: u32, context: u64, ts: u64) -> TraceEventV1:
+    TraceEventV1(kind: kind, flags: 0, generation: 1u64, module_instance: 1u64,
+        function_id: function_id, site_id: function_id, context_id: context,
+        sequence: 0u64, timestamp: ts, span_token: 0u64,
+        payload0: 0u64, payload1: 0u64, payload2: 0u64)
+
+fn enter(function_id: u32, context: u64, ts: u64) -> TraceEventV1:
+    edge(TraceEventKindV1.Entry, function_id, context, ts)
+
+fn leave(function_id: u32, context: u64, ts: u64) -> TraceEventV1:
+    edge(TraceEventKindV1.Exit, function_id, context, ts)
+
+fn row_text(profile: TraceProfileV1, function_id: u32) -> text:
+    match trace_profile_function_v1(profile, function_id):
+        case Some(row): "calls={row.calls} incl={row.inclusive_ns} excl={row.exclusive_ns} depth={row.max_depth}"
+        case None: "absent"
+
+fn totals(profile: TraceProfileV1) -> text:
+    "events={profile.events} unmatched={profile.unmatched_exits} open={profile.open_entries}"
+
+describe "fold of well-formed streams":
+    it "charges a callee's time to the caller's inclusive but not exclusive time":
+        # @req REQ-XRAY-V1-API-01
+        # outer 100..300 calls inner 150..170: outer owns 200 total, 180 of it its own.
+        val profile = trace_profile_fold_v1([enter(1u32, 1u64, 100u64), enter(2u32, 1u64, 150u64),
+            leave(2u32, 1u64, 170u64), leave(1u32, 1u64, 300u64)])
+        expect(totals(profile)).to_equal("events=4 unmatched=0 open=0")
+        expect(row_text(profile, 1u32)).to_equal("calls=1 incl=200 excl=180 depth=1")
+        expect(row_text(profile, 2u32)).to_equal("calls=1 incl=20 excl=20 depth=2")
+
+    it "treats a tail exit exactly like an exit":
+        val profile = trace_profile_fold_v1([enter(1u32, 1u64, 10u64),
+            edge(TraceEventKindV1.TailExit, 1u32, 1u64, 40u64)])
+        expect(totals(profile)).to_equal("events=2 unmatched=0 open=0")
+        expect(row_text(profile, 1u32)).to_equal("calls=1 incl=30 excl=30 depth=1")
+
+    it "counts events of other kinds but folds nothing from them":
+        val profile = trace_profile_fold_v1([edge(TraceEventKindV1.Loss, 0u32, 1u64, 5u64),
+            edge(TraceEventKindV1.PairedSpan, 1u32, 1u64, 6u64)])
+        expect(totals(profile)).to_equal("events=2 unmatched=0 open=0")
+        expect(profile.functions.len()).to_equal(0)
+
+    it "tracks recursion depth and keeps the deepest level seen":
+        step("f calls f calls f, then a later shallow call must not lower the depth")
+        val profile = trace_profile_fold_v1([enter(1u32, 1u64, 0u64), enter(1u32, 1u64, 10u64),
+            enter(1u32, 1u64, 20u64), leave(1u32, 1u64, 30u64), leave(1u32, 1u64, 40u64),
+            leave(1u32, 1u64, 50u64), enter(1u32, 1u64, 60u64), leave(1u32, 1u64, 70u64)])
+        expect(totals(profile)).to_equal("events=8 unmatched=0 open=0")
+        expect(row_text(profile, 1u32)).to_equal("calls=4 incl=100 excl=60 depth=3")
+
+    it "keeps one stack per context so interleaved threads do not mix":
+        val profile = trace_profile_fold_v1([enter(1u32, 1u64, 0u64), enter(2u32, 2u64, 5u64),
+            leave(1u32, 1u64, 10u64), leave(2u32, 2u64, 25u64)])
+        expect(totals(profile)).to_equal("events=4 unmatched=0 open=0")
+        expect(row_text(profile, 1u32)).to_equal("calls=1 incl=10 excl=10 depth=1")
+        expect(row_text(profile, 2u32)).to_equal("calls=1 incl=20 excl=20 depth=1")
+
+describe "fold of damaged streams discloses instead of guessing":
+    it "counts an exit that has no entry as unmatched and records no function":
+        val profile = trace_profile_fold_v1([leave(7u32, 1u64, 10u64)])
+        expect(totals(profile)).to_equal("events=1 unmatched=1 open=0")
+        expect(row_text(profile, 7u32)).to_equal("absent")
+
+    it "does not pair an exit with an entry of another context":
+        val profile = trace_profile_fold_v1([enter(1u32, 1u64, 0u64), leave(1u32, 2u64, 10u64)])
+        expect(totals(profile)).to_equal("events=2 unmatched=1 open=1")
+        expect(row_text(profile, 1u32)).to_equal("calls=0 incl=0 excl=0 depth=1")
+
+    it "counts an entry that never exits as open":
+        val profile = trace_profile_fold_v1([enter(1u32, 1u64, 0u64), enter(2u32, 1u64, 10u64),
+            leave(2u32, 1u64, 20u64)])
+        expect(totals(profile)).to_equal("events=3 unmatched=0 open=1")
+        expect(row_text(profile, 1u32)).to_equal("calls=0 incl=0 excl=0 depth=1")
+
+    it "counts the completed outer call but refuses timing after abandoning a child":
+        step("outer exits while inner is still open: count the completed outer call but refuse precise timing")
+        val profile = trace_profile_fold_v1([enter(1u32, 1u64, 0u64), enter(2u32, 1u64, 10u64),
+            leave(1u32, 1u64, 50u64)])
+        expect(totals(profile)).to_equal("events=3 unmatched=0 open=1")
+        expect(row_text(profile, 1u32)).to_equal("calls=1 incl=0 excl=0 depth=1")
+        expect(row_text(profile, 2u32)).to_equal("calls=0 incl=0 excl=0 depth=2")
+
+    it "keeps another context's open frames when one context abandons its own":
+        val profile = trace_profile_fold_v1([enter(1u32, 1u64, 0u64), enter(3u32, 2u64, 5u64),
+            enter(2u32, 1u64, 10u64), leave(1u32, 1u64, 50u64), leave(3u32, 2u64, 60u64)])
+        expect(totals(profile)).to_equal("events=5 unmatched=0 open=1")
+        expect(row_text(profile, 3u32)).to_equal("calls=1 incl=55 excl=55 depth=1")
+
+    it "clamps a backwards clock to zero rather than wrapping the unsigned time":
+        val profile = trace_profile_fold_v1([enter(1u32, 1u64, 100u64), leave(1u32, 1u64, 50u64)])
+        expect(row_text(profile, 1u32)).to_equal("calls=1 incl=0 excl=0 depth=1")
+
+    it "refuses parent timing when a child outlasts its parent":
+        step("child measured 90, parent closes with only 50 on its own clock")
+        val profile = trace_profile_fold_v1([enter(1u32, 1u64, 100u64), enter(2u32, 1u64, 110u64),
+            leave(2u32, 1u64, 200u64), leave(1u32, 1u64, 150u64)])
+        expect(row_text(profile, 1u32)).to_equal("calls=1 incl=0 excl=0 depth=1")
+        expect(row_text(profile, 2u32)).to_equal("calls=1 incl=90 excl=90 depth=2")
+
+describe "profile lookup":
+    it "finds a folded function by id and reports None for an unseen one":
+        val profile = trace_profile_fold_v1([enter(4u32, 1u64, 0u64), leave(4u32, 1u64, 8u64)])
+        expect(trace_profile_function_v1(profile, 4u32).is_some()).to_equal(true)
+        expect(trace_profile_function_v1(profile, 5u32).is_none()).to_equal(true)
+
+    it "folds an empty stream to an empty profile":
+        expect(totals(trace_profile_fold_v1([]))).to_equal("events=0 unmatched=0 open=0")

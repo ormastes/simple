@@ -1,0 +1,2342 @@
+# MIR Interpreter
+#
+# Pure interpreter backend for MIR execution without native compilation.
+# Evaluates MIR instructions directly using virtual register mapping.
+#
+# This enables:
+# - Self-hosting (no SFFI dependencies)
+# - Debugging (compare interpreter vs native results)
+# - Portable execution (no Cranelift/LLVM needed)
+# - Fast iteration (no compilation overhead)
+#
+# Architecture:
+#   MIR Instructions -> Direct Evaluation -> RuntimeValue
+#
+# Port of rust/compiler/src/codegen/mir_interpreter.rs (1,058 lines)
+
+use std.log.{debug, log_get_level, LOG_DEBUG}
+use compiler.mir.mir_data.*
+use compiler.mir.mir_instruction_support.{MirCallOrigin}
+use compiler.interp.mir_interp_runtime.{mir_interp_runtime_arity_v1, mir_interp_integer_collection_arity_v1}
+use compiler.interp.execir.{ExecIrModule, ExecIrArenaCtx, execir_encode_call, execir_binop_code}
+use compiler.interp.mir_simd_interpreter.{MirSimdState, MirSimdShape}
+use std.common.rt_base.semantic_origin_v1.{
+    SemanticBuildIdV1, SemanticOriginV1, MirCheckOpKindV1
+}
+use std.common.rt_base.checked_ops_v1.{checked_op_error_name_v1}
+use std.common.trace.sanitizer_profile_v1.{SanitizerFamilyV1}
+use compiler.interp.spy_checked_dispatch_v1.{
+    SpyInterpPlanSnapshotV1, InterpEngineRouteV1,
+    spy_interp_fn_selected_v1, spy_interp_select_route_v1,
+    spy_interp_family_enabled_for_fn_v1, spy_interp_record_fn_route_v1,
+    spy_interp_check_i64_binop_v1, spy_interp_record_uninit_local_v1,
+    spy_interp_record_bounds_fault_v1, spy_interp_pool_acquire_v1,
+    spy_interp_pool_release_v1, spy_interp_check_pool_read_v1,
+    spy_interp_check_masked_gather_v1
+}
+use compiler.common.diagnostics.span.{Span}
+use std.io_runtime.{env_get_opt}
+use std.nogc_sync_mut.fault_detection.{
+    loop_safety_fast_ok,
+    get_fault_execution_limit,
+    increment_recursion_depth,
+    decrement_recursion_depth,
+    get_max_recursion_depth
+}
+
+@unsafe(reason: "raw enum discriminant used only for corrupt-value diagnostics", capabilities: [ffi])
+extern fn rt_enum_discriminant<T>(value: T) -> i64
+
+@always_inline
+fn _mir_interp_enum_discriminant_raw<T>(value: T) -> i64:
+    unsafe(capabilities: [ffi]):
+        rt_enum_discriminant(value)
+
+# Cohesion split (2026-08-18): class-independent pieces live in sibling
+# modules; re-exported here so the public surface of this module is unchanged.
+export use compiler.interp.mir_interp_error.{InterpError, CallFrame}
+export use compiler.interp.mir_interp_runtime.{mir_interp_call_runtime_fn, f64_to_bits, f64_from_bits, _extract_func_name}
+
+# Miri-mode: dynamic UB checks too expensive for normal runs, gated behind
+# SIMPLE_STRICT_INTERP=1 so default interpreter perf/behavior is untouched.
+# Read once at interpreter creation (see MirInterpreter.strict_mode).
+
+# ============================================================================
+# MIR Interpreter
+# ============================================================================
+
+class ExecIrMemoEntry:
+    """Memo entry caching an ExecIR encoding verdict, module, and arena."""
+    encoded: bool
+    module: ExecIrModule?
+    arena: ExecIrArenaCtx?
+
+class ExecIrFpSlot:
+    """Integer-fingerprint slot for zero-string-alloc ExecIR memo lookup."""
+    name: text
+    h1: i64
+    h2: i64
+    memo: ExecIrMemoEntry
+
+fn _execir_hash_step(h: i64, x: i64, mult: i64) -> i64:
+    """Mix one 64-bit integer into a 31-bit rolling hash without signed overflow."""
+    val lo = x & 0xFFFFFFFF
+    val hi = (x >> 32) & 0xFFFFFFFF
+    val h1 = ((h * mult) + lo + 1) & 0x7FFFFFFF
+    ((h1 * mult) + hi + 17) & 0x7FFFFFFF
+
+fn _execir_hash_text(h: i64, s: text, mult: i64) -> i64:
+    """Mix a string's byte length and byte sequence into a rolling hash."""
+    val blen = s.byte_len()
+    var acc = _execir_hash_step(h, blen, mult)
+    var bi: i64 = 0
+    while bi < blen:
+        acc = _execir_hash_step(acc, s.byte_at(bi) as i64, mult)
+        bi = bi + 1
+    acc
+
+fn _execir_origin_tag(origin: MirCallOrigin) -> i64:
+    """Map MirCallOrigin to a compact integer tag without string allocation."""
+    match origin:
+        case MirCallOrigin.Source: 1
+        case MirCallOrigin.Runtime: 2
+        case MirCallOrigin.Foreign: 3
+        case MirCallOrigin.Unknown: 4
+
+val MIR_DENSE_ID_CAP: i64 = 4096
+
+class MirInterpreter:
+    """
+    MIR instruction interpreter.
+
+    Maintains runtime state:
+    - dense_locals / locals: Flat array for dense non-negative LocalId.id (< 4096), dict fallback for sparse/negative
+    - globals: Global variable storage (name -> value)
+    - dense_block_slots + dense_blocks_list / blocks: Flat array for dense BlockId.id (< 4096), dict fallback for sparse/negative
+    - current_block: Currently executing block
+    - return_value: Return value from function
+    """
+    locals: {i64: i64}       # Sparse/negative LocalId.id fallback -> value
+    globals: {text: i64}     # Global name -> value
+    blocks: {i64: MirBlock}  # Sparse/negative BlockId.id fallback -> block
+    dense_locals: [i64]
+    dense_locals_set: [bool]
+    dense_block_slots: [i64]
+    dense_blocks_list: [MirBlock]
+    dense_locals_stack: [[i64]]
+    dense_locals_set_stack: [[bool]]
+    dense_block_slots_stack: [[i64]]
+    dense_blocks_list_stack: [[MirBlock]]
+    current_block: i64?      # Current block ID
+    previous_block: i64?     # Last block ID before the current block
+    return_value: i64?       # Return value
+    has_returned: bool       # Whether function has returned
+    function_table: {text: MirFunction}  # Function name -> MirFunction
+    call_stack: [CallFrame]  # Stack of saved frames for nested calls
+    next_aggregate_id: i64   # Counter for aggregate base addresses
+    aggregate_sizes: {i64: i64}  # Aggregate base address -> element count
+    heap_cells: {i64: i64}  # Virtual aggregate storage survives call-frame reuse.
+    runtime_arrays: {i64: [i64]}  # Interpreter handles, never native ABI pointers.
+    runtime_dicts: {i64: {i64: i64}}  # Interpreter dict handles for builtin dict calls.
+    membership_runtime_calls: i64  # rt_contains/rt_dict_contains dispatches.
+    integer_collection_model: bool  # Off by default: integer-only membership owners.
+    array_slots: {i64: (i64, i64)}  # Virtual element address -> (array, index).
+    string_table: {i64: text}
+    last_error: InterpError?  # Lane C8: deferred diagnostic from i64-returning helpers (const/intrinsic)
+    next_string_id: i64
+    strict_mode: bool       # Miri-mode: SIMPLE_STRICT_INTERP=1, read once at create()
+    current_function: text  # Name of the function currently executing
+    error_frames: [text]    # Innermost-first frame names captured when an error escapes
+    # Perf (Phase D): log-facade debug() costs an rt_env_get + string compares
+    # per call even when the level gate rejects it. Cache the verdict once at
+    # create() (level-gated, default off) instead of paying the facade on the
+    # execute_function hot path. Toggle via set_debug_log_enabled for tests.
+    debug_enabled: bool
+    # Perf (Phase D): repeated direct calls to the same callee re-do a
+    # contains() + [] pair on function_table per call. Cache the last
+    # resolved (name, function). Invalidated by set_function_table.
+    cached_call_name: text
+    cached_call_fn: MirFunction?
+    # Perf (frame pool): bounded reuse of INNER-call frame storage only. The
+    # top-level locals/blocks set up by execute_function are never pooled --
+    # complex-const behavior relies on top-level locals persisting across
+    # execute_function calls on one instance.
+    frame_locals_pool: [{i64: i64}]
+    frame_blocks_pool: [{i64: MirBlock}]
+    frame_dense_locals_pool: [[i64]]
+    frame_dense_locals_set_pool: [[bool]]
+    frame_dense_block_slots_pool: [[i64]]
+    frame_dense_blocks_list_pool: [[MirBlock]]
+    # ExecIR tier-0.5 (Phase E): memoized flat-code fast path. Keyed by a
+    # shallow fingerprint (name + shape + entry-block kind/const fold) so two
+    # same-name same-shape functions with different consts never collide.
+    # Verdict 1 = encodable (module+arena present), 0 = memoized nil (probe
+    # once, then always tree-walk). Arena is created ONCE per module and
+    # reused across runs (memory efficiency). Kill switch: SIMPLE_EXECIR=0.
+    execir_enabled: bool
+    execir_entries: {text: ExecIrMemoEntry}
+    execir_by_fp: {i64: ExecIrFpSlot}
+    execir_fast_name: text
+    execir_fast_h1: i64
+    execir_fast_h2: i64
+    execir_fast_memo: ExecIrMemoEntry?
+    execir_probe_count: i64
+    simd_state: MirSimdState
+    spy_plan: SpyInterpPlanSnapshotV1?
+    spy_module: text  # Module the Spy plan was attached for; "" until a plan is set
+    spy_unmonitored_pool_gens: {i64: i64}
+    spy_unmonitored_pool_vals: {i64: i64}
+
+impl MirInterpreter:
+    static fn create() -> MirInterpreter:
+        """Create a new interpreter instance."""
+        # Level-gated (default off): read the log level ONCE here; the facade
+        # itself costs an env read + string compares per call, too expensive
+        # for the dispatch hot path.
+        val dbg = log_get_level() <= LOG_DEBUG
+        if dbg:
+            debug("interp", "Creating MIR interpreter instance")
+        MirInterpreter(
+            locals: {},
+            globals: {},
+            blocks: {},
+            dense_locals: [],
+            dense_locals_set: [],
+            dense_block_slots: [],
+            dense_blocks_list: [],
+            dense_locals_stack: [],
+            dense_locals_set_stack: [],
+            dense_block_slots_stack: [],
+            dense_blocks_list_stack: [],
+            current_block: None,
+            previous_block: None,
+            return_value: None,
+            has_returned: false,
+            function_table: {},
+            call_stack: [],
+            next_aggregate_id: 100000,
+            aggregate_sizes: {},
+            heap_cells: {},
+            runtime_arrays: {},
+            runtime_dicts: {},
+            membership_runtime_calls: 0,
+            integer_collection_model: false,
+            array_slots: {},
+            string_table: {},
+            last_error: None,
+            next_string_id: -1,
+            # Read once at startup so default (unset) perf/behavior is untouched;
+            # never re-read per instruction.
+            strict_mode: (env_get_opt("SIMPLE_STRICT_INTERP") ?? "") == "1",
+            current_function: "<toplevel>",
+            error_frames: [],
+            debug_enabled: dbg,
+            cached_call_name: "",
+            cached_call_fn: None,
+            frame_locals_pool: [],
+            frame_blocks_pool: [],
+            frame_dense_locals_pool: [],
+            frame_dense_locals_set_pool: [],
+            frame_dense_block_slots_pool: [],
+            frame_dense_blocks_list_pool: [],
+            # Read once at startup (default ON); never re-read per call.
+            execir_enabled: (env_get_opt("SIMPLE_EXECIR") ?? "") != "0",
+            execir_entries: {},
+            execir_by_fp: {},
+            execir_fast_name: "",
+            execir_fast_h1: 0,
+            execir_fast_h2: 0,
+            execir_fast_memo: None,
+            execir_probe_count: 0,
+            simd_state: MirSimdState.create(),
+            spy_plan: None,
+            spy_module: "",
+            spy_unmonitored_pool_gens: {},
+            spy_unmonitored_pool_vals: {}
+        )
+
+    fn execir_memo_size() -> i64:
+        """Number of memoized ExecIR verdicts (encodable AND nil)."""
+        self.execir_entries.len()
+
+    fn execir_probe_count_value() -> i64:
+        """Number of encode attempts actually performed (memo misses)."""
+        self.execir_probe_count
+
+    fn is_debug_log_enabled() -> bool:
+        """Accessor: is per-run debug logging active? Cached once at create."""
+        self.debug_enabled
+
+    me set_debug_log_enabled(on: bool):
+        """Enable/disable the cached debug-log gate (observability only --
+        never affects execution semantics)."""
+        self.debug_enabled = on
+
+    me _record_error_frame():
+        """Record the currently-executing function as an unwound error frame.
+
+        Called on every error-return path BEFORE the frame is popped -- popping
+        restores caller state and destroys the evidence, which is exactly why
+        the frame stack existed but no trace was ever printable.
+        """
+        self.error_frames.push(self.current_function)
+
+    me call_stack_trace() -> text:
+        """Render the captured error frames as a `Call stack:` section.
+
+        Empty string when no error has unwound, so callers can append it
+        unconditionally without emitting a bare header.
+        """
+        if self.error_frames.len() == 0:
+            return ""
+        var parts: [text] = ["Call stack:"]
+        var i = 0
+        while i < self.error_frames.len():
+            parts.push("\n  #{i} {self.error_frames[i]}")
+            i = i + 1
+        parts.join("")
+
+    me format_error(err: InterpError) -> text:
+        """Format a runtime error together with its call stack section."""
+        val msg = err.message()
+        # InterpError.RuntimeError already carries the "Runtime error: " prefix;
+        # every other variant does not. Prefix only when it is missing so the
+        # header appears exactly once.
+        var head = msg
+        if not msg.starts_with("Runtime error"):
+            head = "Runtime error: {msg}"
+        val trace = self.call_stack_trace()
+        if trace == "":
+            return head
+        "{head}\n{trace}"
+
+    # ========================================================================
+    # Value Management
+    # ========================================================================
+
+    me set_local(dest: LocalId, value: i64):
+        """Store a value in a local variable."""
+        val lid = dest.id
+        if lid >= 0 and lid < MIR_DENSE_ID_CAP:
+            while self.dense_locals.len() <= lid:
+                self.dense_locals.push(0)
+                self.dense_locals_set.push(false)
+            self.dense_locals[lid] = value
+            self.dense_locals_set[lid] = true
+            return
+        if self.locals.contains(lid):
+            self.locals[lid] = value
+        elif self.array_slots.contains(lid):
+            val slot = self.array_slots[lid]
+            val arr_handle = slot[0]
+            val arr_idx = slot[1]
+            if arr_idx < 0 or arr_idx >= self.runtime_arrays[arr_handle].len():
+                self.last_error = Some(InterpError.RuntimeError(message: "E-INTERP-ARRAY-Bounds: invalid element address"))
+                return
+            self.runtime_arrays[arr_handle][arr_idx] = value
+        elif self.heap_cells.contains(lid):
+            self.heap_cells[lid] = value
+        else:
+            self.locals[lid] = value
+
+    fn get_local(local: LocalId) -> i64:
+        """Get a value from a local variable (-1 if not set)."""
+        val lid = local.id
+        if lid >= 0 and lid < self.dense_locals_set.len():
+            if self.dense_locals_set[lid]:
+                return self.dense_locals[lid]
+            return -1
+        if lid >= 0 and lid < MIR_DENSE_ID_CAP:
+            return -1
+        # ponytail: undefined locals fail closed instead of masquerading as zero.
+        # Ordinary register reads keep one lookup; virtual heap lookup is only
+        # needed when the current frame has no local with this address.
+        if val local_value = self.locals[lid]: return local_value
+        if self.array_slots.contains(lid):
+            val slot = self.array_slots[lid]
+            val elements = self.runtime_arrays[slot[0]]
+            if slot[1] < 0 or slot[1] >= elements.len(): return -1
+            return elements[slot[1]]
+        if self.heap_cells.contains(lid):
+            return self.heap_cells[lid]
+        -1
+
+    fn is_local_set(local: LocalId) -> bool:
+        """Miri-mode helper: has this local ever been written?"""
+        val lid = local.id
+        if lid >= 0 and lid < self.dense_locals_set.len():
+            if self.dense_locals_set[lid]:
+                return true
+        self.locals.contains(lid) or self.heap_cells.contains(lid) or self.array_slots.contains(lid)
+
+    me _set_block(block: MirBlock):
+        """Store a basic block in the dense block table or sparse dict fallback."""
+        val bid = block.id.id
+        if bid >= 0 and bid < MIR_DENSE_ID_CAP:
+            while self.dense_block_slots.len() <= bid:
+                self.dense_block_slots.push(-1)
+            val existing = self.dense_block_slots[bid]
+            if existing >= 0:
+                self.dense_blocks_list[existing] = block
+            else:
+                self.dense_block_slots[bid] = self.dense_blocks_list.len()
+                self.dense_blocks_list.push(block)
+        else:
+            self.blocks[bid] = block
+
+    fn _get_block(block_id: i64) -> MirBlock:
+        """Look up a basic block from the dense block table or sparse dict fallback."""
+        if block_id >= 0 and block_id < self.dense_block_slots.len():
+            val slot = self.dense_block_slots[block_id]
+            if slot >= 0:
+                return self.dense_blocks_list[slot]
+        self.blocks[block_id]
+
+    fn _array_slot_valid(address: i64) -> bool:
+        if not self.array_slots.contains(address): return true
+        val slot = self.array_slots[address]
+        val elements = self.runtime_arrays[slot[0]]
+        slot[1] >= 0 and slot[1] < elements.len()
+
+    me set_simd_vector(local: LocalId, type_: MirType, lanes: [i64]) -> InterpError?:
+        """Install an encoded lane vector for focused interpreter tests."""
+        val shape = self.simd_state.shape_for_type(type_)
+        val handle = self.simd_state.put(lanes, shape)
+        self._finish_simd(local, handle)
+
+    fn get_simd_vector(local: LocalId) -> [i64]?:
+        """Read encoded lanes from a SIMD local for parity assertions."""
+        self.simd_state.get(self.get_local(local))
+
+    me _finish_simd(dest: LocalId, handle: i64) -> InterpError?:
+        val error = self.simd_state.take_error()
+        if error.?:
+            return Some(InterpError.UnsupportedOperation(op: "SIMD interpreter: {error.unwrap()}"))
+        self.set_local(dest, handle)
+        None
+
+    me _execute_simd_load(dest: LocalId, ptr: MirOperand, type_: MirType) -> InterpError?:
+        val shape = self.simd_state.shape_for_type(type_)
+        if shape.lanes <= 0:
+            return Some(InterpError.UnsupportedOperation(op: "SIMD interpreter: invalid vector load type"))
+        val base = self.get_operand(ptr)
+        var lanes: [i64] = []
+        var i = 0
+        while i < shape.lanes:
+            lanes.push(self.get_local(LocalId(id: base + (i * 8))))
+            i = i + 1
+        val handle = self.simd_state.put(lanes, shape)
+        self._finish_simd(dest, handle)
+
+    me _execute_simd_store(value: MirOperand, ptr: MirOperand) -> InterpError?:
+        val handle = self.get_operand(value)
+        val lanes_opt = self.simd_state.get(handle)
+        if not lanes_opt.?:
+            return Some(InterpError.UnsupportedOperation(op: "SIMD interpreter: store value is not a vector"))
+        # Snapshot lanes before writing so overlapping input/output spans are
+        # deterministic and cannot observe partially-written results.
+        val lanes = lanes_opt.unwrap()
+        val base = self.get_operand(ptr)
+        var i = 0
+        while i < lanes.len():
+            self.set_local(LocalId(id: base + (i * 8)), lanes[i])
+            i = i + 1
+        None
+
+    me _execute_simd_gather(dest: LocalId, base: MirOperand, indices: MirOperand, type_: MirType) -> InterpError?:
+        val index_handle = self.get_operand(indices)
+        val index_lanes_opt = self.simd_state.get(index_handle)
+        val shape = self.simd_state.shape_for_type(type_)
+        if not index_lanes_opt.? or index_lanes_opt.unwrap().len() != shape.lanes:
+            return Some(InterpError.UnsupportedOperation(op: "SIMD interpreter: gather index shape mismatch"))
+        val index_lanes = index_lanes_opt.unwrap()
+        val base_addr = self.get_operand(base)
+        if spy_interp_family_enabled_for_fn_v1(self.spy_plan, self.spy_module, self.current_function, SanitizerFamilyV1.Address, false):
+            if val plan = self.spy_plan:
+                if self.aggregate_sizes.contains(base_addr):
+                    val extent = self.aggregate_sizes[base_addr] * 8
+                    val full_mask = ((1 << shape.lanes) - 1) as u64
+                    val m_out = spy_interp_check_masked_gather_v1(plan, index_lanes, full_mask, 8, extent, self._spy_origin_v1(MirCheckOpKindV1.MaskedGather, None))
+                    if not m_out.ok and plan.stop_before_effect:
+                        return Some(InterpError.OutOfBounds(index: index_lanes[m_out.first_failing_lane], size: self.aggregate_sizes[base_addr]))
+        var lanes: [i64] = []
+        for index in index_lanes:
+            lanes.push(self.get_local(LocalId(id: base_addr + (index * 8))))
+        self._finish_simd(dest, self.simd_state.put(lanes, shape))
+
+    me _execute_simd_scatter(value: MirOperand, base: MirOperand, indices: MirOperand) -> InterpError?:
+        val lanes_opt = self.simd_state.get(self.get_operand(value))
+        val index_lanes_opt = self.simd_state.get(self.get_operand(indices))
+        if not lanes_opt.? or not index_lanes_opt.? or lanes_opt.unwrap().len() != index_lanes_opt.unwrap().len():
+            return Some(InterpError.UnsupportedOperation(op: "SIMD interpreter: scatter operand shape mismatch"))
+        val lanes = lanes_opt.unwrap()
+        val index_lanes = index_lanes_opt.unwrap()
+        val base_addr = self.get_operand(base)
+        var i = 0
+        while i < lanes.len():
+            self.set_local(LocalId(id: base_addr + (index_lanes[i] * 8)), lanes[i])
+            i = i + 1
+        None
+
+    fn _format_span(span: Span?) -> text:
+        """Miri-mode helper: render a source span for a loud diagnostic, or
+        'unknown location' when the instruction carries no span."""
+        if span.?:
+            val sp = span.unwrap()
+            "{sp.file}:{sp.line}:{sp.col}"
+        else:
+            "unknown location"
+
+    fn get_operand(operand: MirOperand) -> i64:
+        """Evaluate an operand to get its value."""
+        match operand.kind:
+            case Copy(local): self.get_local(local)
+            case Move(local): self.get_local(local)
+            case Const(value, type_):
+                match value:
+                    case Int(v): v
+                    case Float(v): f64_to_bits(v)
+                    case Bool(v): if v: 1 else: 0
+                    case _: self._eval_const(value)  # Lane C8: aggregates/strings materialise like execute_const (was a silent 0)
+
+    me _invalidate_call_caches():
+        """Invalidate cached callee lookup and ExecIR encodings after table change."""
+        # Invalidate the direct-call cache: entries may have changed.
+        self.cached_call_name = ""
+        self.cached_call_fn = None
+        # Invalidate the ExecIR memo: encoded CALL targets bind to a table
+        # snapshot, so a new table must force re-probe.
+        self.execir_entries = {}
+        self.execir_by_fp = {}
+        self.execir_fast_name = ""
+        self.execir_fast_h1 = 0
+        self.execir_fast_h2 = 0
+        self.execir_fast_memo = None
+
+    me set_function_table(table: {text: MirFunction}):
+        """Set the function table for cross-function calls."""
+        if self.debug_enabled:
+            debug("interp", "Setting function table ({table.keys().len()} functions)")
+        self.function_table = table
+        self._invalidate_call_caches()
+
+    me register_function(func: MirFunction):
+        """Register or hot-replace a single function in the canonical index."""
+        self.function_table[func.name] = func
+        self._invalidate_call_caches()
+
+    me replace_function_table_checked(table: {text: MirFunction}, compile_ok: bool) -> bool:
+        """Atomically replace the canonical function table only when compilation succeeded."""
+        if not compile_ok or table.keys().len() == 0:
+            return false
+        self.set_function_table(table)
+        true
+
+    fn has_function(name: text) -> bool:
+        """Check whether a function name is registered in this interpreter's index."""
+        self.function_table.contains(name)
+
+    fn list_functions() -> [text]:
+        """List registered function names in this interpreter's canonical index."""
+        var names: [text] = []
+        for name in self.function_table.keys():
+            names.push(name)
+        names
+
+    fn function_count() -> i64:
+        """Return count of registered functions in this interpreter's canonical index."""
+        self.function_table.keys().len()
+
+    me execute_named(name: text) -> (i64?, InterpError?):
+        """Execute a registered function by name, keeping lookup failures distinct from negative returns."""
+        if not self.function_table.contains(name):
+            return (None, Some(InterpError.RuntimeError(message: "E-INTERP-CALL-Missing: function '{name}' not found")))
+        self.execute_function(self.function_table[name])
+
+    me clear_function_table():
+        """Clear the function index, cached calls, ExecIR memo, and frame state."""
+        self.function_table = {}
+        self._invalidate_call_caches()
+        self.locals = {}
+        self.globals = {}
+        self.blocks = {}
+        self.dense_locals = []
+        self.dense_locals_set = []
+        self.dense_block_slots = []
+        self.dense_blocks_list = []
+        self.call_stack = []
+        self.dense_locals_stack = []
+        self.dense_locals_set_stack = []
+        self.dense_block_slots_stack = []
+        self.dense_blocks_list_stack = []
+        self.current_block = None
+        self.previous_block = None
+        self.return_value = None
+        self.has_returned = false
+        self.last_error = None
+        self.current_function = "<toplevel>"
+        self.error_frames = []
+
+    me _resolve_function(name: text) -> MirFunction?:
+        """Resolve a callee by name with a one-entry cache for repeated
+        direct calls (hot in call-heavy loops). Semantics identical to
+        contains()+[] on function_table; cache invalidated whenever the
+        table is replaced (set_function_table)."""
+        if name == self.cached_call_name and self.cached_call_fn.?:
+            return self.cached_call_fn
+        if self.function_table.contains(name):
+            val f = self.function_table[name]
+            self.cached_call_name = name
+            self.cached_call_fn = Some(f)
+            return Some(f)
+        None
+
+    # ========================================================================
+    # Instruction Execution
+    # ========================================================================
+
+    me execute_instruction(inst: MirInst) -> InterpError?:
+        """Execute a single MIR instruction."""
+        match inst.kind:
+            case Const(dest, value, type_):
+                self.execute_const(dest, value)
+                val const_err = self.last_error
+                self.last_error = None
+                const_err
+
+            case Copy(dest, src):
+                val mem_checked = spy_interp_family_enabled_for_fn_v1(self.spy_plan, self.spy_module, self.current_function, SanitizerFamilyV1.Memory, false)
+                if (self.strict_mode or mem_checked) and not self.is_local_set(src):
+                    if val plan = self.spy_plan:
+                        if mem_checked:
+                            spy_interp_record_uninit_local_v1(plan, src.id, "Copy", self._spy_origin_v1(MirCheckOpKindV1.BufferLoad, inst.span))
+                            if not self.strict_mode and not plan.stop_before_effect:
+                                val value = self.get_local(src)
+                                self.set_local(dest, value)
+                                return None
+                    print "PANIC: strict-interp uninitialized-local-read: Copy reads v{src.id} before any write, at {self._format_span(inst.span)}"
+                    return Some(InterpError.RuntimeError(message: "strict-interp:uninitialized-local-read Copy v{src.id} at {self._format_span(inst.span)}"))
+                val value = self.get_local(src)
+                self.set_local(dest, value)
+                None
+
+            case Move(dest, src):
+                val mem_checked = spy_interp_family_enabled_for_fn_v1(self.spy_plan, self.spy_module, self.current_function, SanitizerFamilyV1.Memory, false)
+                if (self.strict_mode or mem_checked) and not self.is_local_set(src):
+                    if val plan = self.spy_plan:
+                        if mem_checked:
+                            spy_interp_record_uninit_local_v1(plan, src.id, "Move", self._spy_origin_v1(MirCheckOpKindV1.BufferLoad, inst.span))
+                            if not self.strict_mode and not plan.stop_before_effect:
+                                val value = self.get_local(src)
+                                self.set_local(dest, value)
+                                return None
+                    print "PANIC: strict-interp uninitialized-local-read: Move reads v{src.id} before any write, at {self._format_span(inst.span)}"
+                    return Some(InterpError.RuntimeError(message: "strict-interp:uninitialized-local-read Move v{src.id} at {self._format_span(inst.span)}"))
+                val value = self.get_local(src)
+                self.set_local(dest, value)
+                # Note: Move semantics not enforced in interpreter
+                None
+
+            case BinOp(dest, op, left, right):
+                self._spy_check_binop_for_inst(inst.span, dest, op, left, right, false)
+
+            case UnaryOp(dest, op, operand):
+                self.execute_unaryop(dest, op, operand)
+
+            case Cast(dest, operand, target):
+                val value = self.get_operand(operand)
+                # Simple cast - just copy value for now
+                self.set_local(dest, value)
+                None
+
+            case Bitcast(dest, operand, target):
+                val value = self.get_operand(operand)
+                self.set_local(dest, value)
+                None
+
+            case Load(dest, ptr):
+                val addr = self.get_operand(ptr)
+                if not self._array_slot_valid(addr):
+                    self._spy_record_bounds_if_active(inst.span, addr, 0, "Load")
+                    return Some(InterpError.RuntimeError(message: "E-INTERP-ARRAY-Bounds: load through an invalid element address"))
+                # Interpret addr as local ID for now
+                val local_id = LocalId(id: addr)
+                val value = self.get_local(local_id)
+                self.set_local(dest, value)
+                None
+
+            case Store(ptr, value):
+                val addr = self.get_operand(ptr)
+                if not self._array_slot_valid(addr):
+                    self._spy_record_bounds_if_active(inst.span, addr, 0, "Store")
+                    return Some(InterpError.RuntimeError(message: "E-INTERP-ARRAY-Bounds: store through an invalid element address"))
+                val val_to_store = self.get_operand(value)
+                val local_id = LocalId(id: addr)
+                self.set_local(local_id, val_to_store)
+                None
+
+            case Alloc(dest, type_):
+                # Allocate local storage - return local ID
+                self.set_local(dest, dest.id)
+                None
+
+            case GetElementPtr(dest, base, indices):
+                val base_val = self.get_operand(base)
+                if self.runtime_arrays.contains(base_val) or self.array_slots.contains(base_val):
+                    var handle = base_val
+                    var array_index = 0
+                    if self.array_slots.contains(base_val):
+                        val prior = self.array_slots[base_val]
+                        handle = prior[0]
+                        array_index = prior[1]
+                    for index in indices:
+                        array_index = array_index + self.get_operand(index)
+                    val elements = self.runtime_arrays[handle]
+                    # One-past-end is a valid pointer, but cannot be loaded or
+                    # stored. Keep that distinction at the virtual heap boundary.
+                    if array_index < 0 or array_index > elements.len():
+                        self._spy_record_bounds_if_active(inst.span, array_index, elements.len(), "GetElementPtr")
+                        return Some(InterpError.RuntimeError(message: "E-INTERP-ARRAY-Bounds: index {array_index}"))
+                    val address = self.next_aggregate_id
+                    self.next_aggregate_id = address + 8
+                    self.array_slots[address] = (handle, array_index)
+                    self.set_local(dest, address)
+                    return None
+                var offset = base_val
+                for idx in indices:
+                    val idx_val = self.get_operand(idx)
+                    offset = offset + (idx_val * 8)
+                self.set_local(dest, offset)
+                None
+
+            case Aggregate(dest, kind, operands):
+                # Allocate a base address for the aggregate
+                val base_addr = self.next_aggregate_id
+                self.next_aggregate_id = self.next_aggregate_id + (operands.len() * 8) + 8
+                # Store each element at base + index * 8
+                var i = 0
+                var array_values: [i64] = []
+                val is_array = match kind:
+                    case Array(_): true
+                    case _: false
+                for op in operands:
+                    val elem_val = self.get_operand(op)
+                    self.heap_cells[base_addr + (i * 8)] = elem_val
+                    if is_array: array_values.push(elem_val)
+                    i = i + 1
+                self.aggregate_sizes[base_addr] = operands.len()
+                if is_array:
+                    self.runtime_arrays[base_addr] = array_values
+                    for index in 0..array_values.len():
+                        self.array_slots[base_addr + (index * 8)] = (base_addr, index)
+                # dest holds the base address
+                self.set_local(dest, base_addr)
+                None
+
+            case GetField(dest, base, field):
+                val base_val = self.get_operand(base)
+                if self.runtime_arrays.contains(base_val):
+                    val elements = self.runtime_arrays[base_val]
+                    if field < 0 or field >= elements.len():
+                        self._spy_record_bounds_if_active(inst.span, field, elements.len(), "GetField")
+                        return Some(InterpError.RuntimeError(message: "E-INTERP-ARRAY-Bounds: field {field}"))
+                    self.set_local(dest, elements[field])
+                    return None
+                # Read value from base_address + field_offset
+                val field_addr = base_val + (field * 8)
+                val slot = LocalId(id: field_addr)
+                val field_val = self.get_local(slot)
+                self.set_local(dest, field_val)
+                None
+
+            case SetField(base, field, value):
+                val base_val = self.get_operand(base)
+                val val_to_set = self.get_operand(value)
+                if self.runtime_arrays.contains(base_val):
+                    if field < 0 or field >= self.runtime_arrays[base_val].len():
+                        self._spy_record_bounds_if_active(inst.span, field, self.runtime_arrays[base_val].len(), "SetField")
+                        return Some(InterpError.RuntimeError(message: "E-INTERP-ARRAY-Bounds: field {field}"))
+                    self.runtime_arrays[base_val][field] = val_to_set
+                    return None
+                val field_addr = base_val + (field * 8)
+                val slot = LocalId(id: field_addr)
+                self.set_local(slot, val_to_set)
+                None
+
+            case Call(dest, call_target, args):
+                val call_result = self._dispatch_call_operand_at(call_target, args, inst.span)
+                if call_result[1].?: return call_result[1]
+                if dest.?: self.set_local(dest.unwrap(), call_result[0] ?? 0)
+                None
+
+            case CallIndirect(dest, ptr, args, sig):
+                val call_result = self._dispatch_call_operand_at(ptr, args, inst.span)
+                if call_result[1].?: return call_result[1]
+                if dest.?: self.set_local(dest.unwrap(), call_result[0] ?? 0)
+                None
+
+            case Intrinsic(dest, name, args):
+                # bounds_check must trap loudly, mirroring the native path
+                # (__simple_intrinsic_bounds_check in runtime.c: PANIC + exit).
+                # Handled here (not in _execute_intrinsic) because lowering may
+                # discard the dest, so a returned value would be silently lost.
+                if name == "bounds_check":
+                    return self._execute_bounds_check_at(inst.span, dest, args)
+                # abort as an *instruction* was a silent 0-return no-op; the
+                # Abort terminator already errors — keep instruction parity.
+                if name == "abort":
+                    print "PANIC: abort intrinsic executed"
+                    return Some(InterpError.RuntimeError(message: "Abort intrinsic executed"))
+                # `assert COND[, MSG]` desugars to __assert(...) in
+                # parser_stmts.spl. Handled here, not in _execute_intrinsic, for
+                # the same reason as bounds_check: lowering may discard dest, so
+                # a returned value would be silently lost — which is exactly the
+                # failure mode that made every bare `assert` a no-op.
+                if name == "__assert":
+                    if args.len() < 1:
+                        return Some(InterpError.RuntimeError(message: "__assert intrinsic malformed: 0 args"))
+                    if self.get_operand(args[0]) == 0:
+                        print "PANIC: assertion failed"
+                        return Some(InterpError.RuntimeError(message: "assertion failed"))
+                    if dest.?:
+                        self.set_local(dest.unwrap(), 0)
+                    return None
+                val result = self._execute_intrinsic(name, args)
+                if dest.?:
+                    self.set_local(dest.unwrap(), result)
+                val intrinsic_err = self.last_error
+                self.last_error = None
+                intrinsic_err
+
+            case DecisionProbe(_, semantic_id, _, _, _, _):
+                Some(InterpError.UnsupportedOperation(
+                    op: "unlowered DecisionProbe '{semantic_id}'"
+                ))
+
+            case ConditionProbe(_, semantic_id, _, _, _, _, _, _):
+                Some(InterpError.UnsupportedOperation(
+                    op: "unlowered ConditionProbe '{semantic_id}'"
+                ))
+
+            case PipeForward(dest, value, _func):
+                # Stub: Pipeline operators need runtime support
+                val val_res = self.get_operand(value)
+                self.set_local(dest, val_res)
+                None
+
+            case Compose(dest, f, g, forward):
+                # Stub: Function composition
+                self.set_local(dest, 0)
+                None
+
+            case Parallel(dest, funcs):
+                # Stub: Parallel execution
+                self.set_local(dest, 0)
+                None
+
+            case LayerConnect(dest, layer1, layer2):
+                # Stub: Neural network layers
+                self.set_local(dest, 0)
+                None
+
+            case CreatePromise(dest, body, result_type):
+                # Mirrors LLVM: call ptr @__simple_runtime_create_promise(ptr null)
+                val result = mir_interp_call_runtime_fn("__simple_runtime_create_promise", [0])
+                self.set_local(dest, result)
+                None
+
+            case Await(dest, promise):
+                # Mirrors LLVM: call i64 @__simple_runtime_await(ptr promise)
+                val prom_val = self.get_operand(promise)
+                val result = mir_interp_call_runtime_fn("__simple_runtime_await", [prom_val])
+                self.set_local(dest, result)
+                None
+
+            case Yield(value):
+                # Mirrors LLVM: call void @__simple_runtime_yield(i64 value)
+                if value.?:
+                    val val_int = self.get_operand(value.unwrap())
+                    mir_interp_call_runtime_fn("__simple_runtime_yield", [val_int])
+                else:
+                    mir_interp_call_runtime_fn("__simple_runtime_yield", [0])
+                None
+
+            case Spawn(dest, handler, args):
+                # Mirrors LLVM: call ptr @__simple_runtime_spawn(ptr handler)
+                val handler_val = self.get_operand(handler)
+                val result = mir_interp_call_runtime_fn("__simple_runtime_spawn", [handler_val])
+                self.set_local(dest, result)
+                None
+
+            case Send(_, target, message):
+                # Mirrors LLVM: call void @__simple_runtime_send(ptr target, i64 message)
+                val target_val = self.get_operand(target)
+                val msg_val = self.get_operand(message)
+                mir_interp_call_runtime_fn("__simple_runtime_send", [target_val, msg_val])
+                None
+
+            case Receive(dest, timeout):
+                # Mirrors LLVM: call i64 @__simple_runtime_receive(i64 timeout)
+                var timeout_val: i64 = -1
+                if timeout.?:
+                    timeout_val = self.get_operand(timeout.unwrap())
+                val result = mir_interp_call_runtime_fn("__simple_runtime_receive", [timeout_val])
+                self.set_local(dest, result)
+                None
+
+            case Ref(dest, borrow_kind, place):
+                # Borrow checking - return place address
+                self.set_local(dest, place.local.id)
+                None
+
+            case DebugValue(local, name):
+                # Debug - no-op
+                None
+
+            case Nop:
+                # No-op
+                None
+
+            case Drop(local):
+                # WP-I interpreter parity (resource ownership): MirLowering
+                # (shared by every backend, see 50.mir/mir_lowering_stmts.spl
+                # emit_drop/emit_pending_resource_drops) emits this at
+                # implicit scope end, an explicit `return`, a `?` Err/None
+                # early-return, and for a consuming `.close()` call. No
+                # backend wires a real release extern yet -- that is WP-H,
+                # still open -- so today this is a bare marker in EVERY
+                # backend, not just here. Treating it as a no-op keeps this
+                # interpreter able to execute any function WP-E's lowering
+                # now emits Drop into, instead of erroring on the
+                # `case _:` "unknown instruction" fallthrough below.
+                None
+
+            case TransferOut(_, _, _, _, _, _):
+                self._unsupported_inst("TransferOut", inst.span)
+            case TransferIn(_, _, _, _):
+                self._unsupported_inst("TransferIn", inst.span)
+            case FreezeRegion(_):
+                self._unsupported_inst("FreezeRegion", inst.span)
+            case AcquireSnapshot(_, _):
+                self._unsupported_inst("AcquireSnapshot", inst.span)
+            case CommitUpdates(_, _, _):
+                self._unsupported_inst("CommitUpdates", inst.span)
+
+            case CheckedBinOp(dest, op, left, right):
+                # Miri-mode or Spy-selected function: real overflow checking;
+                # unselected ExecIR fast path stays untouched.
+                self._spy_check_binop_for_inst(inst.span, dest, op, left, right, true)
+
+            # ----------------------------------------------------------------
+            # Lane C8 (interpreter coverage, hardening plan 2026-08-21 sections
+            # 11.3-11.6). Every remaining MirInstKind variant gets an EXPLICIT
+            # arm, even the ones this interpreter does not execute. Before this
+            # block all of them reached `case _:` and were reported as the
+            # unnamed "unknown instruction" -- the operator learned that
+            # SOMETHING was unsupported, not WHAT, and could not grep for it.
+            # Each arm now raises a stable, spanned E-INTERP-INST-<Variant>.
+            # Universe: spec/compiler_schema/registry/compiler.mir.MirInstKind.sdn;
+            # table: spec/compiler_schema/transitions/mir_inst_to_interp.sdn.
+            # ----------------------------------------------------------------
+            case GpuAtomicCas(_, _, _, _):
+                self._unsupported_inst("GpuAtomicCas", inst.span)
+            case GpuAtomicOp(_, _, _, _):
+                self._unsupported_inst("GpuAtomicOp", inst.span)
+            case GpuBarrier(_):
+                self._unsupported_inst("GpuBarrier", inst.span)
+            case GpuBlockDim(_, _):
+                self._unsupported_inst("GpuBlockDim", inst.span)
+            case GpuBlockId(_, _):
+                self._unsupported_inst("GpuBlockId", inst.span)
+            case GpuGlobalId(_, _):
+                self._unsupported_inst("GpuGlobalId", inst.span)
+            case GpuGridDim(_, _):
+                self._unsupported_inst("GpuGridDim", inst.span)
+            case GpuKernelDef(_):
+                self._unsupported_inst("GpuKernelDef", inst.span)
+            case GpuLaunch(_):
+                self._unsupported_inst("GpuLaunch", inst.span)
+            case GpuLocalId(_, _):
+                self._unsupported_inst("GpuLocalId", inst.span)
+            case GpuMemFence(_):
+                self._unsupported_inst("GpuMemFence", inst.span)
+            case GpuSharedAlloc(_, _, _):
+                self._unsupported_inst("GpuSharedAlloc", inst.span)
+            case HostGpuLaneBegin(_, _):
+                self._unsupported_inst("HostGpuLaneBegin", inst.span)
+            case HostGpuLaneEnd(_):
+                self._unsupported_inst("HostGpuLaneEnd", inst.span)
+            case InlineAsm(_, _, _, _, _, _, _):
+                self._unsupported_inst("InlineAsm", inst.span)
+            case LoadGlobal(_, _):
+                self._unsupported_inst("LoadGlobal", inst.span)
+            case GlobalAddr(_, _, _):
+                self._unsupported_inst("GlobalAddr", inst.span)
+            case MaskedAdd(_, _, _, _):
+                self._unsupported_inst("MaskedAdd", inst.span)
+            case MaskedFma(_, _, _, _, _):
+                self._unsupported_inst("MaskedFma", inst.span)
+            case MaskedMul(_, _, _, _):
+                self._unsupported_inst("MaskedMul", inst.span)
+            case MaskFromCmp(_, _, _, _):
+                self._unsupported_inst("MaskFromCmp", inst.span)
+            case MirSimdBinop(dest, lhs, rhs, op):
+                self._finish_simd(dest, self.simd_state.binop(self.get_operand(lhs), self.get_operand(rhs), op))
+            case MirSimdCmp(dest, lhs, rhs, op):
+                self._finish_simd(dest, self.simd_state.compare(self.get_operand(lhs), self.get_operand(rhs), op))
+            case MirSimdGather(dest, base, indices, vec_type):
+                self._execute_simd_gather(dest, base, indices, vec_type)
+            case MirSimdLoad(dest, ptr, _, vec_type):
+                self._execute_simd_load(dest, ptr, vec_type)
+            case MirSimdMaskOp(dest, lhs, rhs, op):
+                self._finish_simd(dest, self.simd_state.mask_op(self.get_operand(lhs), self.get_operand(rhs), op))
+            case MirSimdPermute(dest, src, ctrl):
+                self._finish_simd(dest, self.simd_state.permute(self.get_operand(src), self.get_operand(ctrl)))
+            case MirSimdReduce(dest, src, op):
+                self._finish_simd(dest, self.simd_state.reduce(self.get_operand(src), op))
+            case MirSimdScalableVsetvl(dest, requested, elem_type):
+                val lanes = self.simd_state.set_scalable_vl(self.get_operand(requested), elem_type)
+                self._finish_simd(dest, lanes)
+            case MirSimdScatter(value, base, indices):
+                self._execute_simd_scatter(value, base, indices)
+            case MirSimdSelect(dest, mask, t, f):
+                self._finish_simd(dest, self.simd_state.select(self.get_operand(mask), self.get_operand(t), self.get_operand(f)))
+            case MirSimdShuffle(dest, lhs, rhs, kind):
+                self._finish_simd(dest, self.simd_state.shuffle(self.get_operand(lhs), self.get_operand(rhs), kind))
+            case MirSimdSplat(dest, value, vec_type):
+                self._finish_simd(dest, self.simd_state.splat(self.get_operand(value), vec_type))
+            case MirSimdStore(value, ptr, _):
+                self._execute_simd_store(value, ptr)
+            case MirSimdTernop(dest, a, b, c, op):
+                self._finish_simd(dest, self.simd_state.ternop(self.get_operand(a), self.get_operand(b), self.get_operand(c), op))
+            case MirSimdUnop(dest, src, op):
+                self._finish_simd(dest, self.simd_state.unop(self.get_operand(src), op))
+            case MirWarpActivesMask(_):
+                self._unsupported_inst("MirWarpActivesMask", inst.span)
+            case MirWarpBallot(_, _, _):
+                self._unsupported_inst("MirWarpBallot", inst.span)
+            case MirWarpReduce(_, _, _, _):
+                self._unsupported_inst("MirWarpReduce", inst.span)
+            case MirWarpShfl(_, _, _, _, _):
+                self._unsupported_inst("MirWarpShfl", inst.span)
+            case MirWarpSync(_):
+                self._unsupported_inst("MirWarpSync", inst.span)
+            case PredicatedAdd(_, _, _, _, _, _):
+                self._unsupported_inst("PredicatedAdd", inst.span)
+            case PredicatedFma(_, _, _, _, _, _, _):
+                self._unsupported_inst("PredicatedFma", inst.span)
+            case PredicatedMul(_, _, _, _, _, _):
+                self._unsupported_inst("PredicatedMul", inst.span)
+            case ResultMatchSemantic(_, _, _, _, _, _, _):
+                # Verification WITNESS, not an executable instruction. The whole
+                # Result match -- arm blocks, payload binds, result copies, merge
+                # terminator -- is ALREADY emitted before this marker is appended
+                # into the merge block (50.mir/_MirLoweringExpr/
+                # switch_operators_calls.spl:2848). It exists only so the Lean
+                # backend can recover the match shape (lean_mir_translate.spl:280,
+                # witness_count) and for perf_facts; verification_region_effects.spl
+                # :296 already classes it with Nop. Executable backends must skip
+                # it -- rejecting it made every Result-matching module
+                # native-unbuildable (E-BACKEND-LLVM-INST-ResultMatchSemantic).
+                # Explicit None, not a unit fall-through: the interpreter host
+                # coerces a unit arm result into a phantom Some(()) error and
+                # aborts the executed match (linked error contract lane of
+                # mir_result_type_erasure_blocks_execution_linked_error_contracts_2026-08-12).
+                None
+            case ScalableVecFence(_):
+                ()
+            case SimdAddF32x4(dest, a, b) | SimdAddF32x8(dest, a, b) | SimdAddF64x4(dest, a, b) | SimdAddI32x4(dest, a, b) | SimdAddI32x8(dest, a, b):
+                self._finish_simd(dest, self.simd_state.binop(self.get_operand(a), self.get_operand(b), "Add"))
+            case SimdAndI32x4(dest, a, b) | SimdAndI32x8(dest, a, b):
+                self._finish_simd(dest, self.simd_state.binop(self.get_operand(a), self.get_operand(b), "And"))
+            case SimdDivF32x4(dest, a, b) | SimdDivF32x8(dest, a, b) | SimdDivF64x4(dest, a, b):
+                self._finish_simd(dest, self.simd_state.binop(self.get_operand(a), self.get_operand(b), "Div"))
+            case SimdFmaF32x4(_, _, _, _):
+                self._unsupported_inst("SimdFmaF32x4", inst.span)
+            case SimdFmaF32x8(_, _, _, _):
+                self._unsupported_inst("SimdFmaF32x8", inst.span)
+            case SimdFmaF64x4(_, _, _, _):
+                self._unsupported_inst("SimdFmaF64x4", inst.span)
+            case SimdHaddF32x4(_, _):
+                self._unsupported_inst("SimdHaddF32x4", inst.span)
+            case SimdHmaxF32x4(_, _):
+                self._unsupported_inst("SimdHmaxF32x4", inst.span)
+            case SimdHminF32x4(_, _):
+                self._unsupported_inst("SimdHminF32x4", inst.span)
+            case SimdMulF32x4(dest, a, b) | SimdMulF32x8(dest, a, b) | SimdMulF64x4(dest, a, b) | SimdMulI32x4(dest, a, b) | SimdMulI32x8(dest, a, b):
+                self._finish_simd(dest, self.simd_state.binop(self.get_operand(a), self.get_operand(b), "Mul"))
+            case SimdOrI32x4(dest, a, b) | SimdOrI32x8(dest, a, b):
+                self._finish_simd(dest, self.simd_state.binop(self.get_operand(a), self.get_operand(b), "Or"))
+            case SimdShlI32x4(_, _, _):
+                self._unsupported_inst("SimdShlI32x4", inst.span)
+            case SimdShlI32x8(_, _, _):
+                self._unsupported_inst("SimdShlI32x8", inst.span)
+            case SimdShrI32x4(_, _, _):
+                self._unsupported_inst("SimdShrI32x4", inst.span)
+            case SimdShrI32x8(_, _, _):
+                self._unsupported_inst("SimdShrI32x8", inst.span)
+            case SimdSubF32x4(dest, a, b) | SimdSubF32x8(dest, a, b) | SimdSubF64x4(dest, a, b) | SimdSubI32x4(dest, a, b) | SimdSubI32x8(dest, a, b):
+                self._finish_simd(dest, self.simd_state.binop(self.get_operand(a), self.get_operand(b), "Sub"))
+            case SimdXorI32x4(dest, a, b) | SimdXorI32x8(dest, a, b):
+                self._finish_simd(dest, self.simd_state.binop(self.get_operand(a), self.get_operand(b), "Xor"))
+            case StoreGlobal(_, _):
+                self._unsupported_inst("StoreGlobal", inst.span)
+            case VhdlConcat(_, _):
+                self._unsupported_inst("VhdlConcat", inst.span)
+            case VhdlPortMap(_, _, _):
+                self._unsupported_inst("VhdlPortMap", inst.span)
+            case VhdlProcess(_, _):
+                self._unsupported_inst("VhdlProcess", inst.span)
+            case VhdlResize(_, _, _, _):
+                self._unsupported_inst("VhdlResize", inst.span)
+            case VhdlSignalAssign(_, _, _):
+                self._unsupported_inst("VhdlSignalAssign", inst.span)
+            case VhdlSlice(_, _, _, _):
+                self._unsupported_inst("VhdlSlice", inst.span)
+            case VhdlVarAssign(_, _):
+                self._unsupported_inst("VhdlVarAssign", inst.span)
+
+            case _:
+                # Not a variant: every MirInstKind has an arm above, so this is
+                # reachable only by a NEW upstream variant with no arm here, or a
+                # mis-decoded enum handle. Either way it is named and spanned.
+                val unknown_inst_disc = _mir_interp_enum_discriminant_raw(inst.kind)
+                eprint("[mir-interp] E-INTERP-INST-Unknown disc={unknown_inst_disc} at={self._format_span(inst.span)}\n")
+                Some(InterpError.UnsupportedOperation(op: "E-INTERP-INST-Unknown: no interpreter arm for MIR instruction kind (discriminant {unknown_inst_disc}) at {self._format_span(inst.span)}"))
+
+    me _unsupported_inst(variant: text, span: Span?) -> InterpError?:
+        """NAMED, spanned diagnostic for a MirInstKind variant that has an
+        explicit arm but no interpreter implementation (lane C8). The code
+        `E-INTERP-INST-<Variant>` is stable and greppable; the previous shared
+        wildcard only said "unknown instruction"."""
+        val code = "E-INTERP-INST-{variant}"
+        eprint("[mir-interp] {code} at={self._format_span(span)}\n")
+        Some(InterpError.UnsupportedOperation(op: "{code}: MIR interpreter does not execute {variant} at {self._format_span(span)}"))
+
+    # ========================================================================
+    # Helper Methods
+    # ========================================================================
+
+    me execute_const(dest: LocalId, value: MirConstValue):
+        """Execute constant load."""
+        # Hot path first: scalar constants take the same three arms as before,
+        # with zero extra work. Only complex constants fall to _eval_const.
+        val val_int = match value:
+            case Int(v): v
+            case Float(v): f64_to_bits(v)
+            case Bool(v): if v: 1 else: 0
+            case _: self._eval_const(value)
+        self.set_local(dest, val_int)
+
+    me _eval_const(value: MirConstValue) -> i64:
+        """Recursively evaluate a constant, storing complex values in tables.
+
+        Strings register in string_table under a stable negative id
+        (readable back via get_const_string). Array/Tuple/Struct constants
+        materialize as aggregates using the same base-address + slot-per-8
+        layout Aggregate/GetField/GetElementPtr already use, so indexed
+        reads on them just work.
+        """
+        match value:
+            case Int(v): v
+            case Float(v): f64_to_bits(v)
+            case Bool(v): if v: 1 else: 0
+            case Str(v): self._store_string(v)
+            case Array(elements): self._store_const_array(elements)
+            case Tuple(elements): self._store_const_aggregate(elements)
+            case Struct(fields):
+                # Field order follows keys() order, matching GetField's
+                # positional field*8 offsets for lowered struct reads.
+                var elems: [MirConstValue] = []
+                for key in fields.keys():
+                    elems.push(fields[key])
+                self._store_const_aggregate(elems)
+            case Zero: 0
+            case _:
+                # Lane C8: all eight MirConstValue variants have arms above; this
+                # is reachable only by a new upstream variant or a mis-decoded
+                # handle. It used to yield 0 silently.
+                val unknown_const_disc = _mir_interp_enum_discriminant_raw(value)
+                eprint("[mir-interp] E-INTERP-CONST-Unknown disc={unknown_const_disc}\n")
+                self.last_error = Some(InterpError.UnsupportedOperation(op: "E-INTERP-CONST-Unknown: no interpreter arm for MIR constant kind (discriminant {unknown_const_disc})"))
+                0
+
+    me _store_const_aggregate(elements: [MirConstValue]) -> i64:
+        """Materialize a constant aggregate; returns its base address."""
+        val base_addr = self.next_aggregate_id
+        val count = elements.len()
+        self.next_aggregate_id = self.next_aggregate_id + (count * 8) + 8
+        var i = 0
+        for elem in elements:
+            val elem_val = self._eval_const(elem)
+            self.heap_cells[base_addr + (i * 8)] = elem_val
+            i = i + 1
+        self.aggregate_sizes[base_addr] = count
+        base_addr
+
+    me _store_const_array(elements: [MirConstValue]) -> i64:
+        val base_addr = self._store_const_aggregate(elements)
+        var values: [i64] = []
+        for index in 0..elements.len():
+            values.push(self.heap_cells[base_addr + (index * 8)])
+        self.runtime_arrays[base_addr] = values
+        for index in 0..values.len():
+            self.array_slots[base_addr + (index * 8)] = (base_addr, index)
+        base_addr
+
+    me _store_string(s: text) -> i64:
+        """Register a string constant; returns its stable (negative) id.
+
+        Ids grow downward from -1 so they can never collide with aggregate
+        base addresses (>= 100000) or small scalar values used as truthy
+        pointers elsewhere.
+        """
+        val id = self.next_string_id
+        self.next_string_id = self.next_string_id - 1
+        self.string_table[id] = s
+        id
+
+    fn get_const_string(id: i64) -> text?:
+        """Look up a registered string constant by its id."""
+        if self.string_table.contains(id):
+            Some(self.string_table[id])
+        else:
+            None
+
+    me execute_binop(dest: LocalId, op: MirBinOp, left: MirOperand, right: MirOperand) -> InterpError?:
+        """Evaluate binary operation."""
+        val l = self.get_operand(left)
+        val r = self.get_operand(right)
+
+        val result = match op:
+            case Add: l + r
+            case Sub: l - r
+            case Mul: l * r
+            case Div:
+                if r == 0:
+                    return Some(InterpError.DivisionByZero(message: "Integer division"))
+                l / r
+            case Rem:
+                if r == 0:
+                    return Some(InterpError.DivisionByZero(message: "Integer modulo"))
+                l % r
+            case Pow: l ** r
+            case MatMul:
+                # Stub: Matrix multiplication needs runtime support
+                0
+            case Eq: if l == r: 1 else: 0
+            case Ne: if l != r: 1 else: 0
+            case Lt: if l < r: 1 else: 0
+            case Le: if l <= r: 1 else: 0
+            case Gt: if l > r: 1 else: 0
+            case Ge: if l >= r: 1 else: 0
+            case BitAnd: l & r
+            case BitOr: l | r
+            case BitXor: l xor r
+            case Shl: l << (r & 63)  # Mask to avoid overflow
+            case Shr: l >> (r & 63)
+            case BroadcastAdd: l + r  # Stub: Broadcast needs tensor support
+            case BroadcastSub: l - r
+            case BroadcastMul: l * r
+            case BroadcastDiv: if r != 0: l / r else: 0
+            case BroadcastPow: l ** r
+            case Offset: l + r
+            case _:
+                # Lane C8: all 23 MirBinOp variants have arms above; reachable
+                # only by a new upstream variant or a mis-decoded handle.
+                val unknown_binop_disc = _mir_interp_enum_discriminant_raw(op)
+                eprint("[mir-interp] E-INTERP-BINOP-Unknown disc={unknown_binop_disc}\n")
+                return Some(InterpError.UnsupportedOperation(op: "E-INTERP-BINOP-Unknown: no interpreter arm for MIR binop (discriminant {unknown_binop_disc})"))
+
+        self.set_local(dest, result)
+        None
+
+    me _execute_checked_binop(span: Span?, dest: LocalId, op: MirBinOp, left: MirOperand, right: MirOperand) -> InterpError?:
+        """Miri-mode: real i64 overflow detection for Add/Sub/Mul under
+        SIMPLE_STRICT_INTERP. Every other op falls back to plain execute_binop
+        (unchecked, same as default). Too expensive to run unconditionally,
+        hence the env-var gate — see MirInterpreter.strict_mode."""
+        val i64_min = -9223372036854775808
+        match op:
+            case Add:
+                val l = self.get_operand(left)
+                val r = self.get_operand(right)
+                val result = l + r
+                val overflowed = (l > 0 and r > 0 and result <= 0) or (l < 0 and r < 0 and result >= 0)
+                if overflowed:
+                    print "PANIC: strict-interp integer-overflow: {l} + {r} overflows i64, at {self._format_span(span)}"
+                    return Some(InterpError.RuntimeError(message: "strict-interp:integer-overflow Add {l} + {r} at {self._format_span(span)}"))
+                self.set_local(dest, result)
+                None
+            case Sub:
+                val l = self.get_operand(left)
+                val r = self.get_operand(right)
+                val result = l - r
+                val overflowed = (l >= 0 and r < 0 and result < 0) or (l < 0 and r > 0 and result >= 0)
+                if overflowed:
+                    print "PANIC: strict-interp integer-overflow: {l} - {r} overflows i64, at {self._format_span(span)}"
+                    return Some(InterpError.RuntimeError(message: "strict-interp:integer-overflow Sub {l} - {r} at {self._format_span(span)}"))
+                self.set_local(dest, result)
+                None
+            case Mul:
+                val l = self.get_operand(left)
+                val r = self.get_operand(right)
+                val edge_overflow = (l == -1 and r == i64_min) or (r == -1 and l == i64_min)
+                if edge_overflow:
+                    print "PANIC: strict-interp integer-overflow: {l} * {r} overflows i64, at {self._format_span(span)}"
+                    return Some(InterpError.RuntimeError(message: "strict-interp:integer-overflow Mul {l} * {r} at {self._format_span(span)}"))
+                val result = l * r
+                val overflowed = l != 0 and (result / l != r)
+                if overflowed:
+                    print "PANIC: strict-interp integer-overflow: {l} * {r} overflows i64, at {self._format_span(span)}"
+                    return Some(InterpError.RuntimeError(message: "strict-interp:integer-overflow Mul {l} * {r} at {self._format_span(span)}"))
+                self.set_local(dest, result)
+                None
+            case _:
+                self.execute_binop(dest, op, left, right)
+
+    me execute_unaryop(dest: LocalId, op: MirUnaryOp, operand: MirOperand) -> InterpError?:
+        """Evaluate unary operation."""
+        val v = self.get_operand(operand)
+
+        val result = match op:
+            case Neg: -v
+            case Not: if v == 0: 1 else: 0
+            case BitNot: ~v
+            case Transpose:
+                # Lane C8: was a silent identity stub; matrices are not modelled here.
+                eprint("[mir-interp] E-INTERP-UNOP-Transpose\n")
+                return Some(InterpError.UnsupportedOperation(op: "E-INTERP-UNOP-Transpose: MIR interpreter does not execute matrix transpose"))
+
+        self.set_local(dest, result)
+        None
+
+    # ========================================================================
+    # Call Support
+    # ========================================================================
+
+    fn _spy_origin_v1(op_kind: MirCheckOpKindV1, span: Span?) -> SemanticOriginV1:
+        var file_s = "<mir>"
+        var line_u: u32 = 0
+        var col_u: u32 = 0
+        if val sp = span:
+            file_s = sp.file
+            line_u = sp.line as u32
+            col_u = sp.col as u32
+        SemanticOriginV1(
+            build_id: SemanticBuildIdV1(digest: "sha256:mir-interp-v1"),
+            module_name: self.spy_module,
+            canonical_fn: self.current_function,
+            source_file: file_s,
+            line: line_u,
+            column: col_u,
+            inline_parent_sites: [],
+            op_kind: op_kind,
+            discriminator: 1,
+            synthetic: false
+        )
+
+    me _spy_record_bounds_if_active(span: Span?, index: i64, length: i64, op_name: text):
+        # Required language bounds checks cannot be suppressed by @no_sanitize (S23).
+        if spy_interp_family_enabled_for_fn_v1(self.spy_plan, self.spy_module, self.current_function, SanitizerFamilyV1.Address, true):
+            if val plan = self.spy_plan:
+                spy_interp_record_bounds_fault_v1(plan, index, length, op_name, self._spy_origin_v1(MirCheckOpKindV1.BufferLoad, span))
+
+    me _spy_check_binop_for_inst(span: Span?, dest: LocalId, op: MirBinOp, left: MirOperand, right: MirOperand, is_checked_inst: bool) -> InterpError?:
+        if val plan = self.spy_plan:
+            if spy_interp_family_enabled_for_fn_v1(self.spy_plan, self.spy_module, self.current_function, SanitizerFamilyV1.Undefined, false):
+                val op_name = match op:
+                    case Add: "Add"
+                    case Sub: "Sub"
+                    case Mul: "Mul"
+                    case Div: "Div"
+                    case Rem: "Rem"
+                    case Shl: "Shl"
+                    case Shr: "Shr"
+                    case _: ""
+                if op_name != "":
+                    val l = self.get_operand(left)
+                    val r = self.get_operand(right)
+                    val op_kind = match op_name:
+                        case "Add": MirCheckOpKindV1.CheckedAddI64
+                        case "Sub": MirCheckOpKindV1.CheckedSubI64
+                        case "Mul": MirCheckOpKindV1.CheckedMulI64
+                        case "Div" | "Rem": MirCheckOpKindV1.CheckedDivI64
+                        case _: MirCheckOpKindV1.CheckedShiftI64
+                    val out = spy_interp_check_i64_binop_v1(plan, op_name, l, r, self._spy_origin_v1(op_kind, span))
+                    if not out.ok:
+                        if plan.stop_before_effect or self.strict_mode:
+                            return Some(InterpError.RuntimeError(message: "spy-checked-interp:{op_name} {checked_op_error_name_v1(out.error)} at {self._format_span(span)}"))
+                    else:
+                        self.set_local(dest, out.value)
+                        return None
+        if is_checked_inst and (self.strict_mode or spy_interp_fn_selected_v1(self.spy_plan, self.spy_module, self.current_function)):
+            return self._execute_checked_binop(span, dest, op, left, right)
+        self.execute_binop(dest, op, left, right)
+
+    me _dispatch_spy_pool_intrinsic(name: text, args: [MirOperand], span: Span?) -> (i64?, InterpError?)?:
+        if name != "__spy_pool_acquire_v1" and name != "__spy_pool_release_v1" and name != "__spy_pool_read_v1":
+            return None
+        var vals: [i64] = []
+        for a in args:
+            vals.push(self.get_operand(a))
+        val addr_checked = spy_interp_family_enabled_for_fn_v1(self.spy_plan, self.spy_module, self.current_function, SanitizerFamilyV1.Address, false)
+        if addr_checked:
+            if val plan = self.spy_plan:
+                if name == "__spy_pool_acquire_v1":
+                    if vals.len() < 3:
+                        return Some((None, Some(InterpError.RuntimeError(message: "__spy_pool_acquire_v1 expects 3 args"))))
+                    val acq = spy_interp_pool_acquire_v1(plan, vals[0] as u64, vals[1], vals[2])
+                    return Some((Some(acq.0 as i64), None))
+                if name == "__spy_pool_release_v1":
+                    if vals.len() < 2:
+                        return Some((None, Some(InterpError.RuntimeError(message: "__spy_pool_release_v1 expects 2 args"))))
+                    val rel = spy_interp_pool_release_v1(plan, vals[0] as u64, vals[1] as u64)
+                    return Some((Some(if rel: 1 else: 0), None))
+                if name == "__spy_pool_read_v1":
+                    if vals.len() < 4:
+                        return Some((None, Some(InterpError.RuntimeError(message: "__spy_pool_read_v1 expects 4 args"))))
+                    val chk = spy_interp_check_pool_read_v1(plan, vals[0] as u64, vals[1] as u64, vals[2], vals[3], self._spy_origin_v1(MirCheckOpKindV1.PoolHandleRead, span), None)
+                    if chk.0.ok:
+                        return Some((Some(chk.1 ?? 0), None))
+                    if plan.stop_before_effect:
+                        return Some((None, Some(InterpError.RuntimeError(message: "spy-checked-interp:pool-read-fault {checked_op_error_name_v1(chk.0.error)} at {self._format_span(span)}"))))
+                    return Some((Some(0), None))
+        # Unchecked / erased mode: execute minimal slot table without Spy findings
+        if name == "__spy_pool_acquire_v1":
+            if vals.len() < 3:
+                return Some((None, Some(InterpError.RuntimeError(message: "__spy_pool_acquire_v1 expects 3 args"))))
+            val slot_id = vals[0]
+            val next_g = (self.spy_unmonitored_pool_gens.get(slot_id) ?? 0) + 1
+            self.spy_unmonitored_pool_gens[slot_id] = next_g
+            self.spy_unmonitored_pool_vals[slot_id] = vals[1]
+            return Some((Some(next_g), None))
+        if name == "__spy_pool_release_v1":
+            return Some((Some(1), None))
+        if vals.len() < 4:
+            return Some((None, Some(InterpError.RuntimeError(message: "__spy_pool_read_v1 expects 4 args"))))
+        val raw_val = self.spy_unmonitored_pool_vals.get(vals[0]) ?? 0
+        Some((Some(raw_val), None))
+
+    me _dispatch_call_operand(target: MirOperand, args: [MirOperand]) -> (i64?, InterpError?):
+        self._dispatch_call_operand_at(target, args, None)
+
+    me _dispatch_call_operand_at(target: MirOperand, args: [MirOperand], span: Span?) -> (i64?, InterpError?):
+        val name_opt = _extract_func_name(target)
+        if not name_opt.?:
+            return (None, Some(InterpError.UnsupportedOperation(op: "E-INTERP-CALL-Target: callable has no supported direct target")))
+        val name = name_opt.unwrap()
+        if val pool_res = self._dispatch_spy_pool_intrinsic(name, args, span):
+            return pool_res
+        match target.call_origin:
+            case MirCallOrigin.Source:
+                val callee = self._resolve_function(name)
+                if not callee.?:
+                    return (None, Some(InterpError.RuntimeError(message: "E-INTERP-CALL-Source: unresolved function '{name}'")))
+                return self._call_function(callee.unwrap(), args)
+            case MirCallOrigin.Foreign:
+                return (None, Some(InterpError.UnsupportedOperation(op: "E-INTERP-CALL-Foreign: no foreign owner for '{name}'")))
+            case MirCallOrigin.Unknown:
+                return (None, Some(InterpError.UnsupportedOperation(op: "E-INTERP-CALL-Origin: unproved callable authority for '{name}'")))
+            case MirCallOrigin.Runtime:
+                var arity = mir_interp_runtime_arity_v1(name)
+                if arity < 0 and self.integer_collection_model:
+                    arity = mir_interp_integer_collection_arity_v1(name)
+                if arity >= 0:
+                    if args.len() != arity:
+                        return (None, Some(InterpError.RuntimeError(message: "E-INTERP-RUNTIME-Arity: '{name}' expects {arity}, got {args.len()}")))
+                    var values: [i64] = []
+                    for arg in args:
+                        values.push(self.get_operand(arg))
+                        if self.last_error.?:
+                            val error = self.last_error
+                            self.last_error = None
+                            return (None, error)
+                    return self._dispatch_runtime_call(name, values, span)
+                # Built-in interpreter runtime bridge owns the 11 array/async
+                # hooks above unconditionally so source definitions cannot
+                # intercept MirCallOrigin.Runtime calls to them. For runtime
+                # symbols with no built-in owner (e.g. rt_enum_* or rt_res_*
+                # modeled in specs via set_function_table), honor a caller-bound
+                # model before reporting E-INTERP-RUNTIME-Unknown.
+                if val modeled = self._resolve_function(name):
+                    return self._call_function(modeled, args)
+                return (None, Some(InterpError.UnsupportedOperation(op: "E-INTERP-RUNTIME-Unknown: no runtime owner for '{name}'")))
+
+    me _dispatch_runtime_call(name: text, args: [i64], span: Span?) -> (i64?, InterpError?):
+        # Virtual arrays belong to the interpreter, not a callee's pooled local
+        # frame. Never pass these synthetic handles to native runtime FFI.
+        if name == "rt_trap_div_zero":
+            val is_mod = args.len() > 0 and args[0] != 0
+            if spy_interp_family_enabled_for_fn_v1(self.spy_plan, self.spy_module, self.current_function, SanitizerFamilyV1.Undefined, false):
+                if val plan = self.spy_plan:
+                    val op_tag = if is_mod: "Rem" else: "Div"
+                    val _ = spy_interp_check_i64_binop_v1(plan, op_tag, 1, 0, self._spy_origin_v1(MirCheckOpKindV1.CheckedDivI64, span))
+            return (None, Some(InterpError.DivisionByZero(message: if is_mod: "Integer modulo" else: "Integer division")))
+        if name == "rt_array_new":
+            # Match core_array.array_new_with_flags: small/negative capacity
+            # still creates an empty array; excessive capacity is refused.
+            if args[0] > 100000000: return (Some(0), None)
+            val handle = self.next_aggregate_id
+            self.next_aggregate_id = handle + 8
+            self.runtime_arrays[handle] = []
+            return (Some(handle), None)
+        if name == "rt_array_push" or name == "rt_array_len" or name == "rt_array_get" or name == "rt_array_set" or name == "rt_index_get":
+            val handle = args[0]
+            if not self.runtime_arrays.contains(handle):
+                # These are the known ABI's failure values, not an unresolved
+                # call fallback: get returns tagged nil, length/status return 0.
+                return (Some(if name == "rt_array_get" or name == "rt_index_get": 3 else: 0), None)
+            if name == "rt_array_push":
+                self.runtime_arrays[handle].push(args[1])
+                return (Some(1), None)
+            val arr_len = self.runtime_arrays[handle].len()
+            if name == "rt_array_len": return (Some(arr_len), None)
+            val index = if args[1] < 0: arr_len + args[1] else: args[1]
+            if index < 0 or index >= arr_len:
+                self._spy_record_bounds_if_active(span, args[1], arr_len, name)
+                if val plan = self.spy_plan:
+                    if plan.stop_before_effect and spy_interp_family_enabled_for_fn_v1(self.spy_plan, self.spy_module, self.current_function, SanitizerFamilyV1.Address, true):
+                        return (None, Some(InterpError.OutOfBounds(index: args[1], size: arr_len)))
+                return (Some(if name == "rt_array_get" or name == "rt_index_get": 3 else: 0), None)
+            if name == "rt_array_get" or name == "rt_index_get": return (Some(self.runtime_arrays[handle][index]), None)
+            self.runtime_arrays[handle][index] = args[2]
+            return (Some(1), None)
+        # Collection membership owners. Values are already interpreter words,
+        # so boxing is identity; keys compare by that word (integers only).
+        if name == "rt_value_int_wide" or name == "rt_value_as_int_wide" or name == "rt_value_as_u64": return (Some(args[0]), None)
+        if name == "rt_array_free": return (Some(0), None)
+        if name == "rt_contains" or name == "rt_dict_contains":
+            self.membership_runtime_calls = self.membership_runtime_calls + 1
+        if name == "rt_contains":
+            if not self.runtime_arrays.contains(args[0]): return (Some(0), None)
+            for element in self.runtime_arrays[args[0]]:
+                if element == args[1]: return (Some(1), None)
+            return (Some(0), None)
+        if name == "rt_dict_new":
+            val handle = self.next_aggregate_id
+            self.next_aggregate_id = handle + 8
+            self.runtime_dicts[handle] = {}
+            return (Some(handle), None)
+        if name == "rt_dict_set" or name == "rt_dict_contains":
+            if not self.runtime_dicts.contains(args[0]): return (Some(0), None)
+            var entries = self.runtime_dicts[args[0]]
+            if name == "rt_dict_contains":
+                return (Some(if entries.contains(args[1]): 1 else: 0), None)
+            entries[args[1]] = args[2]
+            self.runtime_dicts[args[0]] = entries
+            return (Some(1), None)
+        # Only the exact supported async names reach this helper: dispatch
+        # validates authority and arity before invoking the runtime bridge.
+        (Some(mir_interp_call_runtime_fn(name, args)), None)
+
+    me _take_frame_locals() -> {i64: i64}:
+        """Take a locals dict for an inner call frame: pooled (cleared) or fresh."""
+        val n = self.frame_locals_pool.len()
+        if n == 0:
+            return {}
+        var d = self.frame_locals_pool[n - 1]
+        self.frame_locals_pool.pop()
+        if d.len() > 0:
+            d.clear()
+        d
+
+    me _take_frame_blocks() -> {i64: MirBlock}:
+        """Take a blocks dict for an inner call frame: pooled (cleared) or fresh."""
+        val n = self.frame_blocks_pool.len()
+        if n == 0:
+            return {}
+        var d = self.frame_blocks_pool[n - 1]
+        self.frame_blocks_pool.pop()
+        if d.len() > 0:
+            d.clear()
+        d
+
+    me _take_frame_dense_locals() -> [i64]:
+        val n = self.frame_dense_locals_pool.len()
+        if n == 0:
+            return []
+        var arr = self.frame_dense_locals_pool[n - 1]
+        self.frame_dense_locals_pool.pop()
+        if arr.len() > 0:
+            arr.clear()
+        arr
+
+    me _take_frame_dense_locals_set() -> [bool]:
+        val n = self.frame_dense_locals_set_pool.len()
+        if n == 0:
+            return []
+        var arr = self.frame_dense_locals_set_pool[n - 1]
+        self.frame_dense_locals_set_pool.pop()
+        if arr.len() > 0:
+            arr.clear()
+        arr
+
+    me _take_frame_dense_block_slots() -> [i64]:
+        val n = self.frame_dense_block_slots_pool.len()
+        if n == 0:
+            return []
+        var arr = self.frame_dense_block_slots_pool[n - 1]
+        self.frame_dense_block_slots_pool.pop()
+        if arr.len() > 0:
+            arr.clear()
+        arr
+
+    me _take_frame_dense_blocks_list() -> [MirBlock]:
+        val n = self.frame_dense_blocks_list_pool.len()
+        if n == 0:
+            return []
+        var arr = self.frame_dense_blocks_list_pool[n - 1]
+        self.frame_dense_blocks_list_pool.pop()
+        if arr.len() > 0:
+            arr.clear()
+        arr
+
+    me _release_frame_dicts(locals_dict: {i64: i64}, blocks_dict: {i64: MirBlock}):
+        """Return a finished inner frame's dicts to the bounded pool (max 128 each).
+        Clears non-empty dicts on release so dead MirBlock graphs are never retained,
+        and drops oversized dicts so huge frames do not bloat the pool."""
+        if self.frame_locals_pool.len() < 128 and locals_dict.len() <= 256:
+            var ld = locals_dict
+            if ld.len() > 0:
+                ld.clear()
+            self.frame_locals_pool.push(ld)
+        if self.frame_blocks_pool.len() < 128 and blocks_dict.len() <= 128:
+            var bd = blocks_dict
+            if bd.len() > 0:
+                bd.clear()
+            self.frame_blocks_pool.push(bd)
+
+    me _release_frame_dense(dl: [i64], dls: [bool], dbs: [i64], dbl: [MirBlock]):
+        """Return finished inner dense-frame arrays to the bounded pool (max 128 each).
+        Clears in O(1) on release to drop dead MirBlock references immediately and
+        avoid O(high_water_mark) per-call zeroing on small callees after large frames."""
+        if dl.len() <= 512 and dls.len() <= 512:
+            if self.frame_dense_locals_pool.len() < 128:
+                var dl_buf = dl
+                if dl_buf.len() > 0:
+                    dl_buf.clear()
+                self.frame_dense_locals_pool.push(dl_buf)
+            if self.frame_dense_locals_set_pool.len() < 128:
+                var dls_buf = dls
+                if dls_buf.len() > 0:
+                    dls_buf.clear()
+                self.frame_dense_locals_set_pool.push(dls_buf)
+        if self.frame_dense_block_slots_pool.len() < 128 and dbs.len() <= 256:
+            var dbs_buf = dbs
+            if dbs_buf.len() > 0:
+                dbs_buf.clear()
+            self.frame_dense_block_slots_pool.push(dbs_buf)
+        if self.frame_dense_blocks_list_pool.len() < 128 and dbl.len() <= 256:
+            var dbl_buf = dbl
+            if dbl_buf.len() > 0:
+                dbl_buf.clear()
+            self.frame_dense_blocks_list_pool.push(dbl_buf)
+
+    me _call_function(callee: MirFunction, args: [MirOperand]) -> (i64?, InterpError?):
+        """Call a function by saving state, executing, and restoring."""
+        if not increment_recursion_depth():
+            val depth_limit = get_max_recursion_depth()
+            return (None, Some(InterpError.RuntimeError(message: "Stack overflow: recursion depth exceeded limit ({depth_limit}) in {callee.name}")))
+
+        spy_interp_record_fn_route_v1(self.spy_plan, callee.name, self.spy_route_for_fn_v1(callee.name))
+
+        # Evaluate arguments before saving state
+        var arg_values: [i64] = []
+        for arg in args:
+            val v = self.get_operand(arg)
+            arg_values.push(v)
+
+        # Save current state to call stack
+        val frame = CallFrame(
+            function_name: self.current_function,
+            locals: self.locals,
+            current_block: self.current_block,
+            previous_block: self.previous_block,
+            return_value: self.return_value,
+            has_returned: self.has_returned,
+            blocks: self.blocks
+        )
+        self.call_stack.push(frame)
+        self.dense_locals_stack.push(self.dense_locals)
+        self.dense_locals_set_stack.push(self.dense_locals_set)
+        self.dense_block_slots_stack.push(self.dense_block_slots)
+        self.dense_blocks_list_stack.push(self.dense_blocks_list)
+        self.current_function = callee.name
+
+        # Set up fresh state for callee (pooled dense arrays + fallback dicts)
+        self.locals = self._take_frame_locals()
+        self.blocks = self._take_frame_blocks()
+        self.dense_locals = self._take_frame_dense_locals()
+        self.dense_locals_set = self._take_frame_dense_locals_set()
+        self.dense_block_slots = self._take_frame_dense_block_slots()
+        self.dense_blocks_list = self._take_frame_dense_blocks_list()
+        self.has_returned = false
+        self.return_value = None
+        self.previous_block = None
+
+        # Initialize callee blocks
+        for block in callee.blocks:
+            self._set_block(block)
+
+        # Initialize callee locals and bind arguments in one pass
+        for local in callee.locals:
+            var init_val: i64 = 0
+            match local.kind:
+                case Arg(index):
+                    if index < arg_values.len():
+                        init_val = arg_values[index]
+                case Var: pass    # Lane C8: explicit -- zero-initialised
+                case Temp: pass
+                case Return: pass
+            val lid = local.id.id
+            if lid >= 0 and lid < MIR_DENSE_ID_CAP:
+                while self.dense_locals.len() <= lid:
+                    self.dense_locals.push(0)
+                    self.dense_locals_set.push(false)
+                self.dense_locals[lid] = init_val
+                self.dense_locals_set[lid] = true
+            else:
+                self.locals[local.id.id] = init_val
+
+        # Start at entry block
+        self.current_block = Some(callee.entry_block.id)
+
+        # Execute blocks until return
+        # NOTE: driven by an explicit `match self.current_block` (not
+        # `while self.current_block.?:`) -- block id 0 is the conventional
+        # entry-block id, and `.?` truthiness on a boxed `i64?` collapses
+        # `Some(0)` to falsy in the bootstrap seed interpreter (same class
+        # of bug as the landed var_reassign_written_local fix), which would
+        # make this loop exit immediately whenever the current block is 0.
+        var step_count: i64 = 0
+        val exec_limit = get_fault_execution_limit()
+        var has_block = true
+        while has_block and not self.has_returned:
+            if exec_limit > 0 and step_count >= exec_limit:
+                self._record_error_frame()
+                self._pop_call_stack()
+                decrement_recursion_depth()
+                return (None, Some(InterpError.RuntimeError(message: "Execution limit ({exec_limit}) exceeded")))
+            if (step_count & 63) == 0 and not loop_safety_fast_ok():
+                self._record_error_frame()
+                self._pop_call_stack()
+                decrement_recursion_depth()
+                return (None, Some(InterpError.RuntimeError(message: "Execution timeout exceeded")))
+            match self.current_block:
+                case Some(block_id):
+                    val block = self._get_block(block_id)
+
+                    for inst in block.instructions:
+                        val error = self.execute_instruction(inst)
+                        if error.?:
+                            # Restore state on error -- but capture the frame
+                            # name FIRST; the pop destroys it.
+                            self._record_error_frame()
+                            self._pop_call_stack()
+                            decrement_recursion_depth()
+                            return (None, error)
+                        if self.has_returned:
+                            break
+
+                    if not self.has_returned:
+                        val error = self.execute_terminator(block.terminator)
+                        if error.?:
+                            self._record_error_frame()
+                            self._pop_call_stack()
+                            decrement_recursion_depth()
+                            return (None, error)
+
+                    step_count = step_count + 1
+                case None:
+                    has_block = false
+
+        # Capture return value
+        val ret_val = self.return_value
+
+        # Restore caller state from call stack
+        self._pop_call_stack()
+        decrement_recursion_depth()
+
+        (ret_val, None)
+
+    me _pop_call_stack():
+        """Pop the top frame from call stack and restore state."""
+        val stack_len = self.call_stack.len()
+        if stack_len > 0:
+            # Recycle the finished callee's frame storage (top-level
+            # execute_function state is never pooled).
+            self._release_frame_dicts(self.locals, self.blocks)
+            self._release_frame_dense(
+                self.dense_locals, self.dense_locals_set,
+                self.dense_block_slots, self.dense_blocks_list
+            )
+            val frame = self.call_stack[stack_len - 1]
+            self.current_function = frame.function_name
+            self.locals = frame.locals
+            self.current_block = frame.current_block
+            self.previous_block = frame.previous_block
+            self.return_value = frame.return_value
+            self.has_returned = frame.has_returned
+            self.blocks = frame.blocks
+            self.call_stack.pop()
+            val d_top = self.dense_locals_stack.len() - 1
+            self.dense_locals = self.dense_locals_stack[d_top]
+            self.dense_locals_set = self.dense_locals_set_stack[d_top]
+            self.dense_block_slots = self.dense_block_slots_stack[d_top]
+            self.dense_blocks_list = self.dense_blocks_list_stack[d_top]
+            self.dense_locals_stack.pop()
+            self.dense_locals_set_stack.pop()
+            self.dense_block_slots_stack.pop()
+            self.dense_blocks_list_stack.pop()
+
+    me set_previous_block_for_phi(block_id: i64):
+        """Set predecessor metadata for testing/interpreter pseudo-phi fallback."""
+        self.previous_block = Some(block_id)
+
+    me _execute_intrinsic(name: text, args: [MirOperand]) -> i64:
+        """Execute a built-in intrinsic by name and return result."""
+        match name:
+            case "__simple_ssa_phi":
+                # Pseudo-phi args are either plain values or predecessor/value pairs.
+                if args.len() >= 4:
+                    # NOTE: explicit match, not `if self.previous_block.?:` --
+                    # predecessor block id 0 landmine, see the entry-block
+                    # loop note above. A falsy collapse here silently drops
+                    # straight to the arg[1] fallback value instead of the
+                    # value actually paired with predecessor block 0.
+                    match self.previous_block:
+                        case Some(pred):
+                            var i = 0
+                            while i + 1 < args.len():
+                                if self.get_operand(args[i]) == pred:
+                                    return self.get_operand(args[i + 1])
+                                i = i + 2
+                        case None:
+                            pass_do_nothing
+                    self.get_operand(args[1])
+                elif args.len() > 0:
+                    self.get_operand(args[0])
+                else:
+                    self._intrinsic_arity_error(name, args.len())
+            case "print":
+                if args.len() > 0:
+                    val v = self.get_operand(args[0])
+                    print "{v}"
+                0
+            case "println":
+                if args.len() > 0:
+                    val v = self.get_operand(args[0])
+                    print "{v}"
+                else:
+                    print ""
+                0
+            case "len":
+                if args.len() > 0:
+                    val v = self.get_operand(args[0])
+                    v  # Length stored as value
+                else:
+                    self._intrinsic_arity_error(name, args.len())
+            case "sizeof":
+                if args.len() > 0:
+                    8  # Default word size
+                else:
+                    self._intrinsic_arity_error(name, args.len())
+            case "typeof":
+                0  # Type info not available at interpreter level
+            case "abort":
+                0  # Abort is handled as error elsewhere
+            case "min":
+                if args.len() >= 2:
+                    val a = self.get_operand(args[0])
+                    val b = self.get_operand(args[1])
+                    if a < b: a else: b
+                else:
+                    self._intrinsic_arity_error(name, args.len())
+            case "max":
+                if args.len() >= 2:
+                    val a = self.get_operand(args[0])
+                    val b = self.get_operand(args[1])
+                    if a > b: a else: b
+                else:
+                    self._intrinsic_arity_error(name, args.len())
+            case "abs":
+                if args.len() > 0:
+                    val v = self.get_operand(args[0])
+                    if v < 0: -v else: v
+                else:
+                    self._intrinsic_arity_error(name, args.len())
+            # NOTE: "bounds_check" is intercepted in execute_instruction's
+            # Intrinsic case (_execute_bounds_check) so OOB traps loudly
+            # instead of returning a value lowering may discard.
+            case _:
+                # Lane C8: an unknown intrinsic used to return 0 silently.
+                eprint("[mir-interp] E-INTERP-INTRINSIC-Unknown name={name}\n")
+                self.last_error = Some(InterpError.UnsupportedOperation(op: "E-INTERP-INTRINSIC-Unknown: MIR interpreter has no implementation for intrinsic '{name}'"))
+                0
+
+    me _intrinsic_arity_error(name: text, got: i64) -> i64:
+        """Lane C8: an intrinsic invoked with too few operands used to yield a
+        silent 0. Records a deferred, named diagnostic and returns 0 so the
+        i64-returning evaluator keeps its shape; execute_instruction raises it."""
+        eprint("[mir-interp] E-INTERP-INTRINSIC-Arity name={name} got={got}\n")
+        self.last_error = Some(InterpError.UnsupportedOperation(op: "E-INTERP-INTRINSIC-Arity: intrinsic '{name}' received {got} operand(s), fewer than it requires"))
+        0
+
+    me _execute_bounds_check(dest: LocalId?, args: [MirOperand]) -> InterpError?:
+        self._execute_bounds_check_at(None, dest, args)
+
+    me _execute_bounds_check_at(span: Span?, dest: LocalId?, args: [MirOperand]) -> InterpError?:
+        """Loud OOB trap — parity with runtime.c __simple_intrinsic_bounds_check
+        (PANIC + exit(1)) and the tree-walk interpreter's index checks."""
+        if args.len() < 2:
+            print "PANIC: bounds_check intrinsic malformed (got {args.len()} args, need 2)"
+            return Some(InterpError.RuntimeError(message: "bounds_check intrinsic malformed: {args.len()} args"))
+        val index = self.get_operand(args[0])
+        val len = self.get_operand(args[1])
+        if index < 0 or index >= len:
+            self._spy_record_bounds_if_active(span, index, len, "bounds_check")
+            print "error: semantic: array index out of bounds: index is {index} but length is {len}"
+            return Some(InterpError.OutOfBounds(index: index, size: len))
+        if dest.?:
+            self.set_local(dest.unwrap(), 0)
+        None
+
+    # ========================================================================
+    # Function Execution
+    # ========================================================================
+
+    me set_spy_plan_v1(plan: SpyInterpPlanSnapshotV1?, module_name: text):
+        self.spy_plan = plan
+        self.spy_module = module_name
+
+    fn spy_route_for_fn_v1(fn_name: text) -> InterpEngineRouteV1:
+        spy_interp_select_route_v1(self.execir_enabled, self.strict_mode, self.spy_plan, self.spy_module, fn_name)
+
+    fn _should_use_execir_v1(fn_name: text) -> bool:
+        match spy_interp_select_route_v1(self.execir_enabled, self.strict_mode, self.spy_plan, self.spy_module, fn_name):
+            case InterpEngineRouteV1.ExecIrFastPath: true
+            case InterpEngineRouteV1.CheckedTreeWalk: false
+
+    fn _execir_fingerprint(func: MirFunction) -> (i64, i64):
+        """Zero-string-allocation structural fingerprint for ExecIR caching."""
+        val entry_id = func.entry_block.id
+        val blocks = func.blocks
+        val nblocks = blocks.len()
+        var h1: i64 = (nblocks * 131 + func.locals.len() * 17 + entry_id * 7) & 0x7FFFFFFF
+        var h2: i64 = (entry_id * 977 + nblocks * 31 + func.locals.len()) & 0x7FFFFFFF
+        val m1: i64 = 16777619
+        val m2: i64 = 65599
+        var entry_idx: i64 = -1
+        if entry_id >= 0 and entry_id < nblocks and blocks[entry_id].id.id == entry_id:
+            entry_idx = entry_id
+        else:
+            var si: i64 = 0
+            while si < nblocks:
+                if blocks[si].id.id == entry_id:
+                    entry_idx = si
+                    break
+                si = si + 1
+        if entry_idx >= 0:
+            val eblk = blocks[entry_idx]
+            h1 = _execir_hash_step(h1, entry_id, m1)
+            h2 = _execir_hash_step(h2, entry_id, m2)
+            for inst in eblk.instructions:
+                match inst.kind:
+                    case Call(_, target, _):
+                        val cname = _extract_func_name(target) ?? ""
+                        val otag = _execir_origin_tag(target.call_origin)
+                        h1 = _execir_hash_text(_execir_hash_step(_execir_hash_step(_execir_hash_step(h1, 101, m1), entry_id, m1), otag, m1), cname, m1)
+                        h2 = _execir_hash_text(_execir_hash_step(_execir_hash_step(_execir_hash_step(h2, 101, m2), entry_id, m2), otag, m2), cname, m2)
+                    case CallIndirect(_, target, _, _):
+                        val otag = _execir_origin_tag(target.call_origin)
+                        h1 = _execir_hash_step(_execir_hash_step(_execir_hash_step(h1, 102, m1), entry_id, m1), otag, m1)
+                        h2 = _execir_hash_step(_execir_hash_step(_execir_hash_step(h2, 102, m2), entry_id, m2), otag, m2)
+                    case Const(_, value, _):
+                        match value:
+                            case Int(v):
+                                h1 = _execir_hash_step(_execir_hash_step(h1, 11, m1), v, m1)
+                                h2 = _execir_hash_step(_execir_hash_step(h2, 11, m2), v, m2)
+                            case Bool(b):
+                                val bv = if b: 1 else: 0
+                                h1 = _execir_hash_step(_execir_hash_step(h1, 12, m1), bv, m1)
+                                h2 = _execir_hash_step(_execir_hash_step(h2, 12, m2), bv, m2)
+                            case Float(_):
+                                h1 = _execir_hash_step(h1, 13, m1)
+                                h2 = _execir_hash_step(h2, 13, m2)
+                            case Str(sv):
+                                h1 = _execir_hash_text(_execir_hash_step(h1, 14, m1), sv, m1)
+                                h2 = _execir_hash_text(_execir_hash_step(h2, 14, m2), sv, m2)
+                            case Array(elems):
+                                h1 = _execir_hash_step(_execir_hash_step(h1, 15, m1), elems.len(), m1)
+                                h2 = _execir_hash_step(_execir_hash_step(h2, 15, m2), elems.len(), m2)
+                            case Tuple(elems):
+                                h1 = _execir_hash_step(_execir_hash_step(h1, 16, m1), elems.len(), m1)
+                                h2 = _execir_hash_step(_execir_hash_step(h2, 16, m2), elems.len(), m2)
+                            case Struct(flds):
+                                h1 = _execir_hash_step(_execir_hash_step(h1, 17, m1), flds.len(), m1)
+                                h2 = _execir_hash_step(_execir_hash_step(h2, 17, m2), flds.len(), m2)
+                            case Zero:
+                                h1 = _execir_hash_step(h1, 18, m1)
+                                h2 = _execir_hash_step(h2, 18, m2)
+                            case _:
+                                h1 = _execir_hash_step(h1, 19, m1)
+                                h2 = _execir_hash_step(h2, 19, m2)
+                    case Copy(_, _):
+                        h1 = _execir_hash_step(h1, 21, m1)
+                        h2 = _execir_hash_step(h2, 21, m2)
+                    case Move(_, _):
+                        h1 = _execir_hash_step(h1, 22, m1)
+                        h2 = _execir_hash_step(h2, 22, m2)
+                    case BinOp(_, op, _, _):
+                        val bcode = execir_binop_code(op)
+                        h1 = _execir_hash_step(_execir_hash_step(h1, 31, m1), bcode, m1)
+                        h2 = _execir_hash_step(_execir_hash_step(h2, 31, m2), bcode, m2)
+                    case UnaryOp(_, _, _):
+                        h1 = _execir_hash_step(h1, 41, m1)
+                        h2 = _execir_hash_step(h2, 41, m2)
+                    case Intrinsic(idest, iname, iargs):
+                        h1 = _execir_hash_text(_execir_hash_step(h1, 61, m1), iname, m1)
+                        h2 = _execir_hash_text(_execir_hash_step(h2, 61, m2), iname, m2)
+                        h1 = _execir_hash_step(_execir_hash_step(h1, if idest.?: 1 else: 0, m1), iargs.len(), m1)
+                        h2 = _execir_hash_step(_execir_hash_step(h2, if idest.?: 1 else: 0, m2), iargs.len(), m2)
+                        for iarg in iargs:
+                            match iarg.kind:
+                                case Const(cv, _):
+                                    match cv:
+                                        case Int(iv):
+                                            h1 = _execir_hash_step(_execir_hash_step(h1, 62, m1), iv, m1)
+                                            h2 = _execir_hash_step(_execir_hash_step(h2, 62, m2), iv, m2)
+                                        case Bool(ib):
+                                            val ibv = if ib: 1 else: 0
+                                            h1 = _execir_hash_step(_execir_hash_step(h1, 63, m1), ibv, m1)
+                                            h2 = _execir_hash_step(_execir_hash_step(h2, 63, m2), ibv, m2)
+                                        case _: pass
+                                case _: pass
+                    case _:
+                        h1 = _execir_hash_step(h1, 51, m1)
+                        h2 = _execir_hash_step(h2, 51, m2)
+            match eblk.terminator:
+                case Switch(_, cases, def_id):
+                    h1 = _execir_hash_step(_execir_hash_step(h1, 104, m1), def_id.id, m1)
+                    h2 = _execir_hash_step(_execir_hash_step(h2, 104, m2), def_id.id, m2)
+                    for sc in cases:
+                        h1 = _execir_hash_step(_execir_hash_step(h1, sc.value, m1), sc.target.id, m1)
+                        h2 = _execir_hash_step(_execir_hash_step(h2, sc.value, m2), sc.target.id, m2)
+                case CallTerminator(_, target, _, _, _, _, _):
+                    val tname = _extract_func_name(target) ?? ""
+                    val otag = _execir_origin_tag(target.call_origin)
+                    h1 = _execir_hash_text(_execir_hash_step(_execir_hash_step(_execir_hash_step(h1, 103, m1), entry_id, m1), otag, m1), tname, m1)
+                    h2 = _execir_hash_text(_execir_hash_step(_execir_hash_step(_execir_hash_step(h2, 103, m2), entry_id, m2), otag, m2), tname, m2)
+                case _: pass
+        if nblocks > 1:
+            var bi: i64 = 0
+            while bi < nblocks:
+                if bi != entry_idx:
+                    val blk = blocks[bi]
+                    val bid = blk.id.id
+                    h1 = _execir_hash_step(_execir_hash_step(h1, bid, m1), blk.instructions.len(), m1)
+                    h2 = _execir_hash_step(_execir_hash_step(h2, bid, m2), blk.instructions.len(), m2)
+                    for inst in blk.instructions:
+                        match inst.kind:
+                            case Call(_, target, _):
+                                val cname = _extract_func_name(target) ?? ""
+                                val otag = _execir_origin_tag(target.call_origin)
+                                h1 = _execir_hash_text(_execir_hash_step(_execir_hash_step(_execir_hash_step(h1, 101, m1), bid, m1), otag, m1), cname, m1)
+                                h2 = _execir_hash_text(_execir_hash_step(_execir_hash_step(_execir_hash_step(h2, 101, m2), bid, m2), otag, m2), cname, m2)
+                            case CallIndirect(_, target, _, _):
+                                val otag = _execir_origin_tag(target.call_origin)
+                                h1 = _execir_hash_step(_execir_hash_step(_execir_hash_step(h1, 102, m1), bid, m1), otag, m1)
+                                h2 = _execir_hash_step(_execir_hash_step(_execir_hash_step(h2, 102, m2), bid, m2), otag, m2)
+                            case Const(_, cv, _):
+                                match cv:
+                                    case Int(iv):
+                                        h1 = _execir_hash_step(_execir_hash_step(h1, 11, m1), iv, m1)
+                                        h2 = _execir_hash_step(_execir_hash_step(h2, 11, m2), iv, m2)
+                                    case Bool(ib):
+                                        val ibv = if ib: 1 else: 0
+                                        h1 = _execir_hash_step(_execir_hash_step(h1, 12, m1), ibv, m1)
+                                        h2 = _execir_hash_step(_execir_hash_step(h2, 12, m2), ibv, m2)
+                                    case _: pass
+                            case Intrinsic(idest, iname, iargs):
+                                h1 = _execir_hash_text(_execir_hash_step(h1, 61, m1), iname, m1)
+                                h2 = _execir_hash_text(_execir_hash_step(h2, 61, m2), iname, m2)
+                                h1 = _execir_hash_step(_execir_hash_step(h1, if idest.?: 1 else: 0, m1), iargs.len(), m1)
+                                h2 = _execir_hash_step(_execir_hash_step(h2, if idest.?: 1 else: 0, m2), iargs.len(), m2)
+                                for iarg in iargs:
+                                    match iarg.kind:
+                                        case Const(cv, _):
+                                            match cv:
+                                                case Int(iv):
+                                                    h1 = _execir_hash_step(_execir_hash_step(h1, 62, m1), iv, m1)
+                                                    h2 = _execir_hash_step(_execir_hash_step(h2, 62, m2), iv, m2)
+                                                case Bool(ib):
+                                                    val ibv = if ib: 1 else: 0
+                                                    h1 = _execir_hash_step(_execir_hash_step(h1, 63, m1), ibv, m1)
+                                                    h2 = _execir_hash_step(_execir_hash_step(h2, 63, m2), ibv, m2)
+                                                case _: pass
+                                        case _: pass
+                            case _: pass
+                    match blk.terminator:
+                        case Switch(_, cases, def_id):
+                            h1 = _execir_hash_step(_execir_hash_step(h1, 104, m1), def_id.id, m1)
+                            h2 = _execir_hash_step(_execir_hash_step(h2, 104, m2), def_id.id, m2)
+                            for sc in cases:
+                                h1 = _execir_hash_step(_execir_hash_step(h1, sc.value, m1), sc.target.id, m1)
+                                h2 = _execir_hash_step(_execir_hash_step(h2, sc.value, m2), sc.target.id, m2)
+                        case CallTerminator(_, target, _, _, _, _, _):
+                            val tname = _extract_func_name(target) ?? ""
+                            val otag = _execir_origin_tag(target.call_origin)
+                            h1 = _execir_hash_text(_execir_hash_step(_execir_hash_step(_execir_hash_step(h1, 103, m1), bid, m1), otag, m1), tname, m1)
+                            h2 = _execir_hash_text(_execir_hash_step(_execir_hash_step(_execir_hash_step(h2, 103, m2), bid, m2), otag, m2), tname, m2)
+                        case _: pass
+                bi = bi + 1
+        (h1, h2)
+
+    fn _execir_key(func: MirFunction) -> text:
+        """String memo key delegating to the zero-alloc structural fingerprint."""
+        val fp = self._execir_fingerprint(func)
+        "{func.name}#{func.blocks.len()}#{func.locals.len()}#{fp.0}_{fp.1}"
+
+    me execute_function_with_args(func: MirFunction, arg_values: [i64]) -> (i64?, InterpError?):
+        """Execute a MIR function with explicit integer argument values."""
+        if arg_values.len() == 0:
+            return self.execute_function(func)
+        spy_interp_record_fn_route_v1(self.spy_plan, func.name, self.spy_route_for_fn_v1(func.name))
+        if self.debug_enabled:
+            debug("interp", "Executing function with args: {func.name} ({func.blocks.len()} blocks, {func.locals.len()} locals)")
+        self.current_function = func.name
+        self.error_frames = []
+        for block in func.blocks:
+            self._set_block(block)
+        for local in func.locals:
+            var init_val: i64 = 0
+            match local.kind:
+                case Arg(index):
+                    if index < arg_values.len():
+                        init_val = arg_values[index]
+                case _: ()
+            val lid = local.id.id
+            if lid >= 0 and lid < MIR_DENSE_ID_CAP:
+                while self.dense_locals.len() <= lid:
+                    self.dense_locals.push(0)
+                    self.dense_locals_set.push(false)
+                self.dense_locals[lid] = init_val
+                self.dense_locals_set[lid] = true
+            else:
+                self.locals[lid] = init_val
+        self.current_block = Some(func.entry_block.id)
+        self.previous_block = None
+        self.has_returned = false
+        self.return_value = None
+        var step_count: i64 = 0
+        val exec_limit = get_fault_execution_limit()
+        var has_block = true
+        while has_block and not self.has_returned:
+            if exec_limit > 0 and step_count >= exec_limit:
+                self._record_error_frame()
+                return (None, Some(InterpError.RuntimeError(message: "Execution limit ({exec_limit}) exceeded")))
+            if (step_count & 63) == 0 and not loop_safety_fast_ok():
+                self._record_error_frame()
+                return (None, Some(InterpError.RuntimeError(message: "Execution timeout exceeded")))
+            match self.current_block:
+                case Some(block_id):
+                    val block = self._get_block(block_id)
+                    for inst in block.instructions:
+                        val error = self.execute_instruction(inst)
+                        if error.?:
+                            self._record_error_frame()
+                            return (None, error)
+                        if self.has_returned:
+                            break
+                    if not self.has_returned:
+                        val error = self.execute_terminator(block.terminator)
+                        if error.?:
+                            self._record_error_frame()
+                            return (None, error)
+                    step_count = step_count + 1
+                case None:
+                    has_block = false
+        (self.return_value, None)
+
+    me execute_function(func: MirFunction) -> (i64?, InterpError?):
+        """Execute a MIR function and return result.
+
+        Tier 0.5: if ExecIR can encode this function (memoized, including nil
+        verdicts so unencodable functions are probed exactly once), run it in
+        the create-once arena and return the identical (result, error) tuple.
+        Otherwise fall through to the tree-walk unchanged. SIMPLE_EXECIR=0
+        disables the tier entirely (env read once at create)."""
+        val use_execir = self._should_use_execir_v1(func.name)
+        spy_interp_record_fn_route_v1(self.spy_plan, func.name, if use_execir: InterpEngineRouteV1.ExecIrFastPath else: InterpEngineRouteV1.CheckedTreeWalk)
+        if use_execir:
+            val fp = self._execir_fingerprint(func)
+            val h1 = fp.0
+            val h2 = fp.1
+            var memo_opt: ExecIrMemoEntry? = None
+            if self.execir_fast_memo.? and self.execir_fast_h1 == h1 and self.execir_fast_h2 == h2 and self.execir_fast_name == func.name:
+                memo_opt = self.execir_fast_memo
+            else:
+                val fp_key = (h1 * 2147483647) + h2
+                if val slot = self.execir_by_fp.get(fp_key):
+                    if slot.name == func.name and slot.h1 == h1 and slot.h2 == h2:
+                        memo_opt = Some(slot.memo)
+                        self.execir_fast_name = func.name
+                        self.execir_fast_h1 = h1
+                        self.execir_fast_h2 = h2
+                        self.execir_fast_memo = memo_opt
+                if memo_opt.is_none():
+                    val ekey = "{func.name}#{func.blocks.len()}#{func.locals.len()}#{h1}_{h2}"
+                    var entry_opt = self.execir_entries.get(ekey)
+                    if entry_opt.is_none():
+                        self.execir_probe_count = self.execir_probe_count + 1
+                        val em = execir_encode_call(func, self.function_table)
+                        val built = if em.?:
+                            val m = em.unwrap()
+                            ExecIrMemoEntry(encoded: true, module: Some(m), arena: Some(ExecIrArenaCtx.create(m)))
+                        else:
+                            ExecIrMemoEntry(encoded: false, module: None, arena: None)
+                        self.execir_entries[ekey] = built
+                        entry_opt = Some(built)
+                    val resolved = entry_opt.unwrap()
+                    self.execir_by_fp[fp_key] = ExecIrFpSlot(name: func.name, h1: h1, h2: h2, memo: resolved)
+                    self.execir_fast_name = func.name
+                    self.execir_fast_h1 = h1
+                    self.execir_fast_h2 = h2
+                    self.execir_fast_memo = Some(resolved)
+                    memo_opt = Some(resolved)
+            val memo = memo_opt.unwrap()
+            if memo.encoded:
+                self.current_function = func.name
+                self.error_frames = []
+                val m = memo.module.unwrap()
+                var ctx = memo.arena.unwrap()
+                val r = ctx.run(m)
+                if (r[1]).?:
+                    self._record_error_frame()
+                    return (None, r[1])
+                self.return_value = r[0]
+                self.has_returned = true
+                self.current_block = None
+                return (r[0], None)
+        if self.debug_enabled:
+            debug("interp", "Executing function: {func.name} ({func.blocks.len()} blocks, {func.locals.len()} locals)")
+        self.current_function = func.name
+        self.error_frames = []
+        # Initialize blocks
+        for block in func.blocks:
+            self._set_block(block)
+
+        # Initialize locals
+        for local in func.locals:
+            val lid = local.id.id
+            if lid >= 0 and lid < MIR_DENSE_ID_CAP:
+                while self.dense_locals.len() <= lid:
+                    self.dense_locals.push(0)
+                    self.dense_locals_set.push(false)
+                self.dense_locals[lid] = 0
+                self.dense_locals_set[lid] = true
+            else:
+                self.locals[lid] = 0
+
+        # Start at entry block
+        self.current_block = Some(func.entry_block.id)
+        self.previous_block = None
+        self.has_returned = false
+        self.return_value = None
+
+        # Execute blocks until return
+        var step_count: i64 = 0
+        val exec_limit = get_fault_execution_limit()
+        while self.current_block.? and not self.has_returned:
+            if exec_limit > 0 and step_count >= exec_limit:
+                self._record_error_frame()
+                return (None, Some(InterpError.RuntimeError(message: "Execution limit ({exec_limit}) exceeded")))
+            if (step_count & 63) == 0 and not loop_safety_fast_ok():
+                self._record_error_frame()
+                return (None, Some(InterpError.RuntimeError(message: "Execution timeout exceeded")))
+            val block_id = self.current_block.unwrap()
+            val block = self._get_block(block_id)
+
+            # Execute all instructions in block
+            for inst in block.instructions:
+                val error = self.execute_instruction(inst)
+                if error.?:
+                    self._record_error_frame()
+                    return (None, error)
+                if self.has_returned:
+                    break
+
+            # Execute terminator if not returned
+            if not self.has_returned:
+                val error = self.execute_terminator(block.terminator)
+                if error.?:
+                    self._record_error_frame()
+                    return (None, error)
+
+            step_count = step_count + 1
+
+        # Return value from return instruction
+        (self.return_value, None)
+
+    me execute_terminator(term: MirTerminator) -> InterpError?:
+        """Execute a block terminator."""
+        match term:
+            case Goto(target):
+                self.previous_block = self.current_block
+                self.current_block = Some(target.id)
+                None
+
+            case Ret(value):
+                if value.?:
+                    self.return_value = Some(self.get_operand(value.unwrap()))
+                else:
+                    self.return_value = Some(0)
+                self.has_returned = true
+                self.current_block = None
+                None
+
+            case If(cond, then_, else_):
+                val cond_val = self.get_operand(cond)
+                self.previous_block = self.current_block
+                self.current_block = Some(if cond_val != 0: then_.id else: else_.id)
+                None
+
+            case Switch(value, targets, default):
+                val v = self.get_operand(value)
+                var target = default.id
+                for case_ in targets:
+                    if v == case_.value:
+                        target = case_.target.id
+                        break
+                self.previous_block = self.current_block
+                self.current_block = Some(target)
+                None
+
+            case Unreachable:
+                self.has_returned = true
+                Some(InterpError.RuntimeError(message: "Unreachable code executed"))
+
+            case Abort(message):
+                self.has_returned = true
+                Some(InterpError.RuntimeError(message: "Abort: {message}"))
+
+            case Throw(_, _):
+                Some(InterpError.UnsupportedOperation(op: "Simple does not support exceptions (MirTerminator.Throw)"))
+
+            case Resume(_, _):
+                Some(InterpError.UnsupportedOperation(op: "Simple does not support exceptions (MirTerminator.Resume)"))
+
+            case CallTerminator(dest, call_target, args, normal, unwind, _, _):
+                if unwind.?:
+                    return Some(InterpError.UnsupportedOperation(op: "Simple does not support exceptions (CallTerminator.unwind)"))
+                val call_result = self._dispatch_call_operand(call_target, args)
+                if call_result[1].?:
+                    return Some(call_result[1].unwrap())
+                if dest.?: self.set_local(dest.unwrap(), call_result[0] ?? 0)
+                self.previous_block = self.current_block
+                self.current_block = Some(normal.id)
+                None
+
+# Helper functions (f64_to_bits, f64_from_bits, _extract_func_name) moved to
+# mir_interp_runtime.spl and re-exported at the top of this file.

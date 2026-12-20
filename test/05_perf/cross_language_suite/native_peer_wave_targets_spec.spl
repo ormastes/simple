@@ -1,0 +1,64 @@
+# @tag:in-development
+"""
+## Purpose and audience
+Wave targets for Simple native code speed that are red on 2026-11-30. Each
+scenario names the lane it waits on. When that lane lands, the scenario moves
+into `native_peer_ratio_spec.spl`, the matching `cpython_exceptions` row in
+`peer_ratio_budgets.sdn` is removed, and the ratchet rows are lowered.
+Category: Testing. Audience: runtime and codegen maintainers.
+
+Waiting on:
+- Unowned (file I/O path, no lane yet): file_mmap_vs_read not slower than
+  CPython (measured 1725 / 822 / 1475 permille on 2026-11-30).
+- P2, class/Option allocation path: the binary_trees target is set by that lane
+  after it profiles; no number is promised here before the profile.
+
+## Operator workflow
+`PERF_SUITE_RECEIPT=<receipt> SIMPLE_LIB=$PWD/src <simple> test test/05_perf/cross_language_suite/native_peer_wave_targets_spec.spl`
+(receipt from `sh test/05_perf/cross_language_suite/run_suite.shs`).
+
+## Compatibility and limitations
+Whole-suite runs skip this file by its line-1 tag and count it as pending.
+
+## Verification guidance and troubleshooting
+The nbody and matmul targets (faster than CPython, nbody <= 40x C and <= 250 MB,
+matmul <= 25x C) were met on 2026-12-01 by packed [f64] array storage and are
+now held by the nbody / matmul rows of `peer_ratio_budgets.sdn`.
+"""
+# @manual_section: Native wave targets
+
+use std.spec.*
+use std.io_runtime.{file_exists, file_read, env_get}
+use std.common.spec.evidence.format.peer_receipt.{
+    PeerReceipt, peer_receipt_parse, peer_ratio_p50
+}
+
+val DEFAULT_RECEIPT = "build/test-artifacts/05_perf/cross_language_suite/receipt.sdn"
+
+fn receipt() -> PeerReceipt:
+    var path = env_get("PERF_SUITE_RECEIPT")
+    if path == "":
+        path = DEFAULT_RECEIPT
+    if not file_exists(path):
+        return peer_receipt_parse("")
+    peer_receipt_parse(file_read(path))
+
+fn permille_vs(workload: text, peer: text) -> i64:
+    val ratio = peer_ratio_p50(receipt(), workload, "simple_native", peer, "")
+    if ratio.error != "":
+        return -1
+    ratio.permille
+
+# "" when 0 <= value <= max, else a message naming the measured value; the
+# readers return -1 for a missing or unusable row.
+fn at_most(name: text, value: i64, max: i64) -> text:
+    if value < 0:
+        return name + ": no usable sample in the receipt"
+    if value > max:
+        return name + "=" + value.to_string() + " exceeds target " + max.to_string()
+    ""
+
+describe "Native wave targets waiting on the runtime allocation lanes":
+    it "runs file_mmap_vs_read not slower than CPython (file I/O)":
+        val p = permille_vs("file_mmap_vs_read", "python")
+        expect(at_most("file_mmap_vs_read vs python permille", p, 1000)).to_equal("")

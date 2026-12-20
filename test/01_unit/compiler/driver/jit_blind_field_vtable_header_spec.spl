@@ -1,0 +1,42 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# bug: doc/08_tracking/bug/seed_jit_blind_field_load_ignores_vtable_header_2026-12-01.md
+#
+# `fn blind_wide(b): b.zq_wide` reads a field of an untyped receiver whose only
+# candidate owner implements a trait. Trait implementors carry an 8-byte vtable
+# header before field 0; the receiver-blind JIT load had no owner to key that
+# shift on and read the PREVIOUS field (`wide=5`, the interpreter says 42).
+# The load now fails closed, so the JIT and the interpreter agree.
+#
+# The fixture is test/fixtures/jit_blind_field_vtable_header/main.spl.
+#
+# @cover src/compiler_rust/compiler/src/hir/lower/type_resolver.rs
+
+use std.spec
+use std.spec.step
+use std.io_runtime.{shell, env_get}
+
+extern fn rt_path_absolute(path: text) -> text?
+
+fn _blind_field_seed_bin() -> text:
+    # SIMPLE_BIN lets a lane point this at a freshly built candidate.
+    val override_bin = env_get("SIMPLE_BIN") ?? ""
+    if override_bin != "":
+        return override_bin
+    rt_path_absolute("bin/simple") ?? ""
+
+fn _blind_field_run(mode_env: text) -> text:
+    val seed = _blind_field_seed_bin()
+    val dir = rt_path_absolute("test/fixtures/jit_blind_field_vtable_header") ?? ""
+    shell("cd {dir} && SIMPLE_RUST_SEED_WARNING=0 {mode_env} {seed} run main.spl 2>&1").stdout
+
+describe "receiver-blind field load past a vtable header":
+    it "refuses the blind load under the JIT and falls back to the right value":
+        step("Run the fixture on the JIT lane")
+        val out = _blind_field_run("SIMPLE_EXECUTION_MODE=jit")
+        expect(out).to_contain("cannot infer field type while lowering blind_wide")
+        expect(out).to_contain("wide=42 size=42")
+
+    it "agrees with the interpreter":
+        step("Run the same fixture interpreted")
+        val out = _blind_field_run("SIMPLE_EXECUTION_MODE=interpret")
+        expect(out).to_contain("wide=42 size=42")

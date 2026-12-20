@@ -1,0 +1,130 @@
+use std.spec.*
+use std.common.base_encoding.base64.{base64url_decode_strict, base64url_encode}
+use app.cli.environment_variant_policy_handoff_owner_v1.*
+use app.cli.environment_variant_policy_sources_v1.{EnvironmentVariantConfigSourceV1}
+use compiler.common.structural_contracts.environment_variant_policy_handoff_v1.{
+    EnvironmentVariantPolicyHandoffErrorV1,
+    environment_variant_policy_handoff_decode_v1}
+
+fn source(content: text, identity: text) -> EnvironmentVariantConfigSourceV1:
+    EnvironmentVariantConfigSourceV1(present: true, source_identity: identity, content: content)
+
+fn absent() -> EnvironmentVariantConfigSourceV1:
+    EnvironmentVariantConfigSourceV1(present: false, source_identity: "", content: "")
+
+describe "environment variant policy handoff app owner V1":
+    it "distinguishes construction and wire encoding failures without losing the inner reason":
+        expect(environment_variant_policy_handoff_owner_error_label_v1(
+            EnvironmentVariantPolicyHandoffOwnerErrorV1.PolicyConstructionFailed(
+                EnvironmentVariantPolicyHandoffErrorV1.InvalidPolicy))).to_equal(
+                    "policy-construction-failed:invalid-policy")
+        expect(environment_variant_policy_handoff_owner_error_label_v1(
+            EnvironmentVariantPolicyHandoffOwnerErrorV1.PolicyEncodingFailed(
+                EnvironmentVariantPolicyHandoffErrorV1.NonCanonical))).to_equal(
+                    "policy-encoding-failed:non-canonical")
+
+    it "appends and extracts exactly one internal argument without rewriting user flags":
+        val prepared = environment_variant_policy_handoff_prepare_from_snapshot_v1(
+            ["--cpu", "znver4", "--frontend-offload=on", "--source", "src"],
+            [("SIMPLE_CPU_FEATURES", "+avx2")], absent(), absent()).unwrap()
+        val attached = environment_variant_policy_handoff_attach_v1(
+            ["--cpu", "znver4", "--frontend-offload=on", "--source", "src"],
+            prepared.encoded_payload).unwrap()
+        expect(attached.len()).to_equal(6)
+        val opened = environment_variant_policy_handoff_extract_v1(attached).unwrap()
+        expect(opened.user_args).to_equal(
+            ["--cpu", "znver4", "--frontend-offload=on", "--source", "src"])
+        expect(opened.handoff.collection.target_cpu).to_equal("znver4")
+        expect(opened.handoff.collection.target_cpu_features).to_equal("+avx2")
+        expect(opened.handoff.collection.receipt.target_cpu_source).to_equal("cli")
+        expect(opened.handoff.collection.receipt.target_cpu_features_source).to_equal("env")
+        expect(opened.handoff.policy_digest).to_equal(prepared.handoff.policy_digest)
+        expect(opened.handoff.cache_identity).to_equal(prepared.handoff.cache_identity)
+        expect(opened.handoff.integrity_digest).to_equal(prepared.handoff.integrity_digest)
+
+    it "preserves distinct typed corrupt decoder reasons at attach and extract boundaries":
+        val attached = environment_variant_policy_handoff_attach_v1([], "!")
+        val attach_reason = match attached:
+            case Err(EnvironmentVariantPolicyHandoffOwnerErrorV1.InvalidInternalArgument(reason)): reason
+            case _: fail("expected typed attach decoder failure")
+        expect(attach_reason).to_equal(EnvironmentVariantPolicyHandoffErrorV1.CorruptBase64)
+        val extracted = environment_variant_policy_handoff_extract_v1(
+            [ENVIRONMENT_VARIANT_POLICY_HANDOFF_ARG_PREFIX_V1 + "!"])
+        val extract_reason = match extracted:
+            case Err(EnvironmentVariantPolicyHandoffOwnerErrorV1.InvalidInternalArgument(reason)): reason
+            case _: fail("expected typed extract decoder failure")
+        expect(extract_reason).to_equal(EnvironmentVariantPolicyHandoffErrorV1.CorruptBase64)
+        expect(environment_variant_policy_handoff_owner_error_label_v1(
+            EnvironmentVariantPolicyHandoffOwnerErrorV1.InvalidInternalArgument(attach_reason))).to_equal(
+                "invalid-internal-argument:corrupt-base64")
+
+        val prepared = environment_variant_policy_handoff_prepare_from_snapshot_v1(
+            [], [], absent(), absent()).unwrap()
+        val wire = base64url_decode_strict(prepared.encoded_payload).unwrap()
+        val bad_fmt_digest = prepared.handoff.integrity_digest.substring(0, 63) + "Z"
+        val bad_fmt_encoded = base64url_encode(wire.replace(
+            "integrity_digest={prepared.handoff.integrity_digest}",
+            "integrity_digest={bad_fmt_digest}"))
+        val fmt_attach_reason = match environment_variant_policy_handoff_attach_v1([], bad_fmt_encoded):
+            case Err(EnvironmentVariantPolicyHandoffOwnerErrorV1.InvalidInternalArgument(reason)): reason
+            case _: fail("expected typed attach digest-format failure")
+        expect(fmt_attach_reason).to_equal(EnvironmentVariantPolicyHandoffErrorV1.CorruptDigestFormat)
+        val fmt_extract_reason = match environment_variant_policy_handoff_extract_v1(
+            [ENVIRONMENT_VARIANT_POLICY_HANDOFF_ARG_PREFIX_V1 + bad_fmt_encoded]):
+            case Err(EnvironmentVariantPolicyHandoffOwnerErrorV1.InvalidInternalArgument(reason)): reason
+            case _: fail("expected typed extract digest-format failure")
+        expect(fmt_extract_reason).to_equal(EnvironmentVariantPolicyHandoffErrorV1.CorruptDigestFormat)
+        expect(environment_variant_policy_handoff_owner_error_label_v1(
+            EnvironmentVariantPolicyHandoffOwnerErrorV1.InvalidInternalArgument(fmt_attach_reason))).to_equal(
+                "invalid-internal-argument:corrupt-digest-format")
+
+        val flipped = if prepared.handoff.integrity_digest.ends_with("0"): "1" else: "0"
+        val mismatch_digest = prepared.handoff.integrity_digest.substring(0, 63) + flipped
+        val mismatch_encoded = base64url_encode(wire.replace(
+            "integrity_digest={prepared.handoff.integrity_digest}",
+            "integrity_digest={mismatch_digest}"))
+        val mismatch_attach_reason = match environment_variant_policy_handoff_attach_v1([], mismatch_encoded):
+            case Err(EnvironmentVariantPolicyHandoffOwnerErrorV1.InvalidInternalArgument(reason)): reason
+            case _: fail("expected typed attach digest-mismatch failure")
+        expect(mismatch_attach_reason).to_equal(EnvironmentVariantPolicyHandoffErrorV1.CorruptDigestMismatch)
+        val mismatch_extract_reason = match environment_variant_policy_handoff_extract_v1(
+            [ENVIRONMENT_VARIANT_POLICY_HANDOFF_ARG_PREFIX_V1 + mismatch_encoded]):
+            case Err(EnvironmentVariantPolicyHandoffOwnerErrorV1.InvalidInternalArgument(reason)): reason
+            case _: fail("expected typed extract digest-mismatch failure")
+        expect(mismatch_extract_reason).to_equal(EnvironmentVariantPolicyHandoffErrorV1.CorruptDigestMismatch)
+        expect(environment_variant_policy_handoff_owner_error_label_v1(
+            EnvironmentVariantPolicyHandoffOwnerErrorV1.InvalidInternalArgument(mismatch_attach_reason))).to_equal(
+                "invalid-internal-argument:corrupt-digest-mismatch")
+
+    it "keeps an empty payload rejection distinct from corrupt encoding":
+        val attached = environment_variant_policy_handoff_attach_v1([], "")
+        val reason = match attached:
+            case Err(EnvironmentVariantPolicyHandoffOwnerErrorV1.InvalidInternalArgument(value)): value
+            case _: fail("expected typed empty payload failure")
+        expect(reason).to_equal(EnvironmentVariantPolicyHandoffErrorV1.InvalidValue)
+        expect(environment_variant_policy_handoff_owner_error_label_v1(
+            EnvironmentVariantPolicyHandoffOwnerErrorV1.InvalidInternalArgument(reason))).to_equal(
+                "invalid-internal-argument:invalid-value")
+
+    it "rejects missing duplicate corrupt and caller-supplied internal arguments":
+        val prepared = environment_variant_policy_handoff_prepare_from_snapshot_v1(
+            [], [], absent(), absent()).unwrap()
+        val internal = ENVIRONMENT_VARIANT_POLICY_HANDOFF_ARG_PREFIX_V1 + prepared.encoded_payload
+        expect(environment_variant_policy_handoff_extract_v1([]).is_err()).to_equal(true)
+        expect(environment_variant_policy_handoff_extract_v1([internal, internal]).is_err()).to_equal(true)
+        expect(environment_variant_policy_handoff_extract_v1(
+            [ENVIRONMENT_VARIANT_POLICY_HANDOFF_ARG_PREFIX_V1 + "corrupt"]).is_err()).to_equal(true)
+        expect(environment_variant_policy_handoff_attach_v1([internal], prepared.encoded_payload).is_err()).to_equal(true)
+
+    it "uses project then explicit new user policy while retaining CLI precedence":
+        val project = source(
+            "environment_variants:\n  parser_prefer: scalar\n  host_cpu_max: x86-64-v2\n",
+            "project/simple.sdn")
+        val user = source(
+            "environment_variants:\n  parser_prefer: simd\n  frontend_offload: resident\n",
+            "~/.config/simple/config.sdn")
+        val prepared = environment_variant_policy_handoff_prepare_from_snapshot_v1(
+            ["--host-cpu-max=x86-64-v3"], [], project, user).unwrap()
+        expect(prepared.handoff.collection.policy_inputs.cli.host_cpu_max).to_equal("x86-64-v3")
+        expect(prepared.handoff.collection.policy_inputs.project.parser_prefer).to_equal("scalar")
+        expect(prepared.handoff.collection.policy_inputs.user.parser_prefer).to_equal("simd")

@@ -1,0 +1,492 @@
+"""Synchronous host provider binding for supported ProcessingIR operations.
+
+The caller owns one SOSIX operation slot and serializes updates to that slot.
+Host execution has returned before release and writes only privately owned
+result buffers. Device providers use their own queue and retirement authority.
+"""
+
+use std.common.contracts.sosix.operation_v1.{
+    SosixOperationSlot, sosix_operation_begin, sosix_operation_complete,
+    sosix_operation_release
+}
+use std.common.contracts.sosix.processing_execution_v1.{
+    ProcessingBinding, ProcessingCompletion, ProcessingObservation, processing_binding_snapshot,
+    ProcessingTicket, processing_binding_is_valid,
+    processing_observe_owned_slot
+}
+use std.common.contracts.sosix.service_ids_v1.{SOSIX_ID_PROCESSING_EXECUTE}
+use std.common.processing.db_filter_u32_ir.{
+    ProcessingDbFilterU32Ir, processing_db_filter_u32_validate_plan,
+    processing_db_filter_u32_cpu_row_ids
+}
+use std.common.processing.processing_ir.{
+    ProcessingIr, processing_ir_cpu_execute, processing_ir_validate
+}
+use std.common.processing.tile_ir.{
+    ProcessingTileF16View, ProcessingTileGemmIr, ProcessingTileGemmResult, processing_tile_gemm_validate,
+    processing_tile_gemm_cpu_execute, ProcessingTileLoadedF16, ProcessingTileValidityMask,
+    ProcessingTileRowReductionIr, ProcessingTileRowReductionResult,
+    processing_tile_row_reduction_validation_reason, processing_tile_row_reduction_cpu_execute,
+    ProcessingTileRowPrefixIr, ProcessingTileF32RowPrefix, processing_tile_row_prefix_validation_reason,
+    ProcessingTileF32OutputView, ProcessingTileF32Accumulator, ProcessingTileOutputRegion,
+    ProcessingTileStoreIr, ProcessingTileStoreResult, processing_tile_store_validation_reason,
+    processing_tile_store_target_validation, processing_tile_store_cpu_execute
+}
+use std.common.processing.tile_panel_pipeline_cpu.{
+    processing_tile_panel_pipeline_validation_reason, processing_tile_panel_pipeline_cpu_execute
+}
+
+pub struct ProcessingTileGemmTwoSlotStoreIr:
+    gemm: ProcessingTileGemmIr
+    destination: ProcessingTileF32OutputView
+    region: ProcessingTileOutputRegion
+
+use std.common.processing.db_distinct_u32_ir.{
+    ProcessingDbDistinctU32Ir, processing_db_distinct_u32_validation_reason, processing_db_distinct_u32_cpu
+}
+use std.common.processing.db_group_u32_ir.{ProcessingDbGroupU32CountIr, ProcessingDbGroupU32Count,
+    processing_db_group_u32_count_cpu}
+use std.common.processing.db_group_u32_word_abi.{processing_db_group_u32_freeze_and_preflight}
+use std.common.processing.db_join_u32_ir.{
+    ProcessingDbJoinU32Column, ProcessingDbJoinU32Ir, ProcessingDbJoinPair,
+    processing_db_join_u32_validation_reason, processing_db_join_u32_cpu
+}
+use std.common.processing.db_sort_u32_ir.{ProcessingDbSortU32Ir,
+    processing_db_sort_u32_validation_reason, processing_db_sort_u32_cpu}
+use std.common.processing.db_top_k_u32_ir.{ProcessingDbTopKU32Ir,
+    processing_db_top_k_u32_validation_reason, processing_db_top_k_u32_cpu}
+use std.common.processing.db_reduce_u32_ir.{
+    ProcessingDbReduceU32Ir, ProcessingDbReduceU32Result,
+    processing_db_reduce_u32_validation_reason, processing_db_reduce_u32_cpu
+}
+use std.common.processing.db_window_u32_ir.{ProcessingDbWindowU32SumIr, ProcessingDbWindowU32Sum,
+    processing_db_window_u32_sum_validation_reason, processing_db_window_u32_sum_cpu}
+use std.common.processing.selection_tile_ir.{
+    ProcessingSelectionTileIr, ProcessingSelectionTileOutput, processing_selection_tile_cpu_copy,
+    processing_selection_tile_logical_bytes, processing_selection_tile_validate_inputs,
+    ProcessingSelectionTilePresenceIrV2, processing_selection_tile_presence_snapshot_v2,
+    processing_selection_tile_presence_cpu_v2, processing_selection_tile_validate_presence_v2
+}
+
+pub enum ProcessingCpuOperation:
+    Legacy(ProcessingIr)
+    FilterU32(ProcessingDbFilterU32Ir)
+    TileGemm(ProcessingTileGemmIr)
+    TileGemmTwoSlot(ProcessingTileGemmIr)
+    TileGemmTwoSlotStore(ProcessingTileGemmTwoSlotStoreIr)
+    TileStore(ProcessingTileStoreIr)
+    TileRowReduction(ProcessingTileRowReductionIr)
+    TileRowPrefix(ProcessingTileRowPrefixIr)
+    SelectionTile(ProcessingSelectionTileIr)
+    SelectionTilePresenceV2(ProcessingSelectionTilePresenceIrV2)
+    GroupU32Count(ProcessingDbGroupU32CountIr)
+    WindowU32Sum(ProcessingDbWindowU32SumIr)
+    ReduceU32(ProcessingDbReduceU32Ir)
+    SortU32(ProcessingDbSortU32Ir)
+    TopKU32(ProcessingDbTopKU32Ir)
+    JoinU32(ProcessingDbJoinU32Ir)
+    DistinctU32(ProcessingDbDistinctU32Ir)
+
+fn _freeze_selection_tile(ir: ProcessingSelectionTileIr) -> ProcessingSelectionTileIr:
+    var keys: [u32] = []
+    var left: [u16] = []
+    var right: [u16] = []
+    for key in ir.scan.values:
+        keys.push(key)
+    for value in ir.left:
+        left.push(value)
+    for value in ir.right:
+        right.push(value)
+    ProcessingSelectionTileIr(scan: ProcessingDbFilterU32Ir(values: keys, minimum: ir.scan.minimum,
+        maximum: ir.scan.maximum), left: left, right: right, relu: ir.relu)
+
+pub fn processing_tile_cpu_only_reason(operation: ProcessingCpuOperation) -> text:
+    match operation:
+        case ProcessingCpuOperation.TileGemmTwoSlot(_) | ProcessingCpuOperation.TileGemmTwoSlotStore(_):
+            "processing-tile-two-slot-cpu-reference-required"
+        case ProcessingCpuOperation.TileStore(_):
+            "processing-tile-store-cpu-reference-required"
+        case ProcessingCpuOperation.SelectionTilePresenceV2(_):
+            "processing-selection-tile-presence-v2-cpu-reference-required"
+        case _: ""
+
+pub fn processing_group_window_strict_reason(operation: ProcessingCpuOperation) -> text:
+    match operation:
+        case ProcessingCpuOperation.GroupU32Count(_): "processing-group-u32-count-profile-unsupported"
+        case ProcessingCpuOperation.WindowU32Sum(_): "processing-window-u32-sum-profile-unsupported"
+        case ProcessingCpuOperation.DistinctU32(_): "processing-distinct-u32-profile-unsupported"
+        case _: ""
+
+pub fn processing_join_cpu_only_reason(operation: ProcessingCpuOperation) -> text:
+    match operation:
+        case ProcessingCpuOperation.JoinU32(_): "processing-join-u32-profile-unsupported"
+        case _: ""
+
+fn _snapshot_db_u32_column(column: ProcessingDbJoinU32Column, freeze: bool) -> ProcessingDbJoinU32Column:
+    if not freeze:
+        return ProcessingDbJoinU32Column(values: column.values, present: column.present)
+    var values: [u32] = []
+    var present: [bool] = []
+    for value in column.values:
+        values.push(value)
+    for available in column.present:
+        present.push(available)
+    ProcessingDbJoinU32Column(values: values, present: present)
+
+fn _snapshot_join(ir: ProcessingDbJoinU32Ir, freeze: bool) -> ProcessingDbJoinU32Ir:
+    ProcessingDbJoinU32Ir(left: _snapshot_db_u32_column(ir.left, freeze),
+        right: _snapshot_db_u32_column(ir.right, freeze), kind: ir.kind,
+        match_missing: ir.match_missing, max_pairs: ir.max_pairs)
+
+fn _snapshot_distinct(ir: ProcessingDbDistinctU32Ir, freeze: bool) -> ProcessingDbDistinctU32Ir:
+    ProcessingDbDistinctU32Ir(keys: _snapshot_db_u32_column(ir.keys, freeze),
+        include_missing: ir.include_missing, max_rows: ir.max_rows)
+
+fn _snapshot_sort(ir: ProcessingDbSortU32Ir, freeze: bool) -> ProcessingDbSortU32Ir:
+    ProcessingDbSortU32Ir(keys: _snapshot_db_u32_column(ir.keys, freeze),
+        descending: ir.descending, missing_last: ir.missing_last)
+
+fn _snapshot_top_k(ir: ProcessingDbTopKU32Ir, freeze: bool) -> ProcessingDbTopKU32Ir:
+    ProcessingDbTopKU32Ir(keys: _snapshot_db_u32_column(ir.keys, freeze),
+        k: ir.k, descending: ir.descending, missing_last: ir.missing_last)
+
+fn _snapshot_reduce(ir: ProcessingDbReduceU32Ir, freeze: bool) -> ProcessingDbReduceU32Ir:
+    ProcessingDbReduceU32Ir(column: _snapshot_db_u32_column(ir.column, freeze))
+
+fn _snapshot_window(ir: ProcessingDbWindowU32SumIr, freeze: bool) -> ProcessingDbWindowU32SumIr:
+    ProcessingDbWindowU32SumIr(column: _snapshot_db_u32_column(ir.column, freeze),
+        width: ir.width, min_observations: ir.min_observations)
+
+fn _snapshot_tile_view(view: ProcessingTileF16View) -> ProcessingTileF16View:
+    ProcessingTileF16View(values: view.values, rows: view.rows, cols: view.cols,
+        offset: view.offset, row_stride: view.row_stride, column_stride: view.column_stride)
+
+fn _snapshot_tile_gemm(ir: ProcessingTileGemmIr, freeze: bool) -> ProcessingTileGemmIr:
+    var left = _snapshot_tile_view(ir.left)
+    var right = _snapshot_tile_view(ir.right)
+    if freeze:
+        left.values = ir.left.values.copy()
+        right.values = ir.right.values.copy()
+    ProcessingTileGemmIr(left: left, right: right, tile_rows: ir.tile_rows,
+        tile_cols: ir.tile_cols, inner_step: ir.inner_step, relu: ir.relu)
+
+fn _snapshot_tile_region(region: ProcessingTileOutputRegion) -> ProcessingTileOutputRegion:
+    ProcessingTileOutputRegion(row: region.row, col: region.col, rows: region.rows, cols: region.cols)
+
+fn _snapshot_tile_output(output: ProcessingTileF32OutputView, freeze: bool) -> ProcessingTileF32OutputView:
+    val values = if freeze: output.values.copy() else: output.values
+    ProcessingTileF32OutputView(values: values, rows: output.rows, cols: output.cols,
+        offset: output.offset, row_stride: output.row_stride)
+
+fn _snapshot_tile_store(ir: ProcessingTileStoreIr, freeze: bool) -> ProcessingTileStoreIr:
+    val values = if freeze: ir.fragment.values.copy() else: ir.fragment.values
+    val fragment = ProcessingTileF32Accumulator(rows: ir.fragment.rows, cols: ir.fragment.cols, values: values)
+    ProcessingTileStoreIr(destination: _snapshot_tile_output(ir.destination, freeze),
+        fragment: fragment, region: _snapshot_tile_region(ir.region))
+
+fn _snapshot_tile_two_slot_store(ir: ProcessingTileGemmTwoSlotStoreIr, freeze: bool) -> ProcessingTileGemmTwoSlotStoreIr:
+    ProcessingTileGemmTwoSlotStoreIr(gemm: _snapshot_tile_gemm(ir.gemm, freeze),
+        destination: _snapshot_tile_output(ir.destination, freeze), region: _snapshot_tile_region(ir.region))
+
+fn _snapshot_loaded_tile(tile: ProcessingTileLoadedF16, values: [u16]) -> ProcessingTileLoadedF16:
+    val mask = tile.validity
+    ProcessingTileLoadedF16(values: values, validity: ProcessingTileValidityMask(
+        rows: mask.rows, cols: mask.cols, valid_rows: mask.valid_rows, valid_cols: mask.valid_cols))
+
+fn _freeze_loaded_tile(tile: ProcessingTileLoadedF16) -> ProcessingTileLoadedF16:
+    var values: [u16] = []
+    for value in tile.values:
+        values.push(value)
+    _snapshot_loaded_tile(tile, values)
+
+fn _freeze_tile_participation(participating: [bool]?) -> [bool]?:
+    if val original = participating:
+        var mask: [bool] = []
+        for selected in original:
+            mask.push(selected)
+        return Some(mask)
+    None
+
+pub fn processing_operation_metadata_snapshot(operation: ProcessingCpuOperation) -> ProcessingCpuOperation:
+    """Detach the prepared descriptor and retain its original payload buffers for submission."""
+    match operation:
+        case ProcessingCpuOperation.Legacy(ir):
+            ProcessingCpuOperation.Legacy(ProcessingIr(op: ir.op, element_count: ir.element_count,
+                value: ir.value, width: ir.width, height: ir.height, stride: ir.stride,
+                x: ir.x, y: ir.y, rect_width: ir.rect_width, rect_height: ir.rect_height))
+        case ProcessingCpuOperation.FilterU32(ir):
+            ProcessingCpuOperation.FilterU32(ProcessingDbFilterU32Ir(values: ir.values,
+                minimum: ir.minimum, maximum: ir.maximum))
+        case ProcessingCpuOperation.SelectionTile(ir):
+            ProcessingCpuOperation.SelectionTile(ProcessingSelectionTileIr(
+                scan: ProcessingDbFilterU32Ir(values: ir.scan.values, minimum: ir.scan.minimum, maximum: ir.scan.maximum),
+                left: ir.left, right: ir.right, relu: ir.relu))
+        case ProcessingCpuOperation.SelectionTilePresenceV2(ir):
+            ProcessingCpuOperation.SelectionTilePresenceV2(ProcessingSelectionTilePresenceIrV2(
+                keys: ProcessingDbJoinU32Column(values: ir.keys.values, present: ir.keys.present),
+                minimum: ir.minimum, maximum: ir.maximum, left: ir.left, right: ir.right,
+                relu: ir.relu, left_present: ir.left_present))
+        case ProcessingCpuOperation.GroupU32Count(ir):
+            ProcessingCpuOperation.GroupU32Count(ProcessingDbGroupU32CountIr(
+                keys: _snapshot_db_u32_column(ir.keys, false), values_present: ir.values_present,
+                include_missing_keys: ir.include_missing_keys, max_groups: ir.max_groups))
+        case ProcessingCpuOperation.SortU32(ir):
+            ProcessingCpuOperation.SortU32(_snapshot_sort(ir, false))
+        case ProcessingCpuOperation.TopKU32(ir):
+            ProcessingCpuOperation.TopKU32(_snapshot_top_k(ir, false))
+        case ProcessingCpuOperation.WindowU32Sum(ir):
+            ProcessingCpuOperation.WindowU32Sum(_snapshot_window(ir, false))
+        case ProcessingCpuOperation.ReduceU32(ir):
+            ProcessingCpuOperation.ReduceU32(_snapshot_reduce(ir, false))
+        case ProcessingCpuOperation.DistinctU32(ir):
+            ProcessingCpuOperation.DistinctU32(_snapshot_distinct(ir, false))
+        case ProcessingCpuOperation.JoinU32(ir):
+            ProcessingCpuOperation.JoinU32(_snapshot_join(ir, false))
+        case ProcessingCpuOperation.TileGemm(ir):
+            ProcessingCpuOperation.TileGemm(_snapshot_tile_gemm(ir, false))
+        case ProcessingCpuOperation.TileGemmTwoSlot(ir):
+            ProcessingCpuOperation.TileGemmTwoSlot(_snapshot_tile_gemm(ir, false))
+        case ProcessingCpuOperation.TileGemmTwoSlotStore(ir):
+            ProcessingCpuOperation.TileGemmTwoSlotStore(_snapshot_tile_two_slot_store(ir, false))
+        case ProcessingCpuOperation.TileStore(ir):
+            ProcessingCpuOperation.TileStore(_snapshot_tile_store(ir, false))
+        case ProcessingCpuOperation.TileRowReduction(ir):
+            ProcessingCpuOperation.TileRowReduction(ProcessingTileRowReductionIr(
+                tile: _snapshot_loaded_tile(ir.tile, ir.tile.values), kind: ir.kind, min_observations: ir.min_observations))
+        case ProcessingCpuOperation.TileRowPrefix(ir):
+            ProcessingCpuOperation.TileRowPrefix(ProcessingTileRowPrefixIr(
+                tile: _snapshot_loaded_tile(ir.tile, ir.tile.values), participating: ir.participating, kind: ir.kind,
+                segment_starts: ir.segment_starts))
+
+pub enum ProcessingCpuOutput:
+    Legacy([u32])
+    FilterU32([i64])
+    TileGemm(ProcessingTileGemmResult)
+    TileStore(ProcessingTileStoreResult)
+    TileRowReduction(ProcessingTileRowReductionResult)
+    TileRowPrefix(ProcessingTileF32RowPrefix)
+    SelectionTile(ProcessingSelectionTileOutput)
+    SelectionTilePresenceV2(ProcessingSelectionTileOutput)
+    GroupU32Count([ProcessingDbGroupU32Count])
+    WindowU32Sum([ProcessingDbWindowU32Sum])
+    ReduceU32(ProcessingDbReduceU32Result)
+    SortU32([i64])
+    TopKU32([i64])
+    JoinU32([ProcessingDbJoinPair])
+    DistinctU32([i64])
+
+pub struct PreparedProcessingCpuPlan:
+    binding: ProcessingBinding
+    operation: ProcessingCpuOperation
+
+pub struct ProcessingCpuSubmission:
+    slot: SosixOperationSlot
+    completion: ProcessingCompletion
+    output: ProcessingCpuOutput
+
+fn _tile_two_slot_store_validation(ir: ProcessingTileGemmTwoSlotStoreIr) -> text:
+    val reason = processing_tile_panel_pipeline_validation_reason(ir.gemm)
+    if reason != "ok": return reason
+    if ir.gemm.left.rows != ir.region.rows or ir.gemm.right.cols != ir.region.cols:
+        return "tile-panel-store-shape-mismatch"
+    processing_tile_store_target_validation(ir.destination, ir.region, ir.region.rows, ir.region.cols)
+
+pub fn processing_prepare_cpu(
+    binding: ProcessingBinding, operation: ProcessingCpuOperation
+) -> Result<PreparedProcessingCpuPlan, text>:
+    if not processing_binding_is_valid(binding):
+        return Err("invalid-processing-binding")
+    val reason = match operation:
+        ProcessingCpuOperation.Legacy(ir): processing_ir_validate(ir).reason
+        ProcessingCpuOperation.FilterU32(ir): processing_db_filter_u32_validate_plan(ir).reason
+        ProcessingCpuOperation.TileGemm(ir): processing_tile_gemm_validate(ir).reason
+        ProcessingCpuOperation.TileGemmTwoSlot(ir): processing_tile_panel_pipeline_validation_reason(ir)
+        ProcessingCpuOperation.TileGemmTwoSlotStore(ir): _tile_two_slot_store_validation(ir)
+        ProcessingCpuOperation.TileStore(ir): processing_tile_store_validation_reason(ir)
+        ProcessingCpuOperation.TileRowReduction(ir): processing_tile_row_reduction_validation_reason(ir)
+        ProcessingCpuOperation.TileRowPrefix(ir): processing_tile_row_prefix_validation_reason(ir)
+        ProcessingCpuOperation.SelectionTile(ir):
+            match processing_selection_tile_validate_inputs(ir.scan, ir.left):
+                case Ok(_): "ok"
+                case Err(reason): reason
+        # The V2 branch validates while freezing the owned payload below.
+        ProcessingCpuOperation.SelectionTilePresenceV2(_): "ok"
+        # Group checks shape and capacity while freezing the same payload.
+        ProcessingCpuOperation.GroupU32Count(_): "ok"
+        ProcessingCpuOperation.SortU32(ir): processing_db_sort_u32_validation_reason(ir)
+        ProcessingCpuOperation.TopKU32(ir): processing_db_top_k_u32_validation_reason(ir)
+        ProcessingCpuOperation.WindowU32Sum(ir): processing_db_window_u32_sum_validation_reason(ir)
+        ProcessingCpuOperation.ReduceU32(ir): processing_db_reduce_u32_validation_reason(ir)
+        ProcessingCpuOperation.DistinctU32(ir): processing_db_distinct_u32_validation_reason(ir)
+        ProcessingCpuOperation.JoinU32(ir): processing_db_join_u32_validation_reason(ir)
+    if reason != "ok":
+        return Err(reason)
+    val snapshot = match operation:
+        case ProcessingCpuOperation.GroupU32Count(ir):
+            ProcessingCpuOperation.GroupU32Count(processing_db_group_u32_freeze_and_preflight(ir)?)
+        case ProcessingCpuOperation.SortU32(ir):
+            ProcessingCpuOperation.SortU32(_snapshot_sort(ir, true))
+        case ProcessingCpuOperation.TopKU32(ir):
+            ProcessingCpuOperation.TopKU32(_snapshot_top_k(ir, true))
+        case ProcessingCpuOperation.WindowU32Sum(ir):
+            ProcessingCpuOperation.WindowU32Sum(_snapshot_window(ir, true))
+        case ProcessingCpuOperation.ReduceU32(ir):
+            ProcessingCpuOperation.ReduceU32(_snapshot_reduce(ir, true))
+        case ProcessingCpuOperation.DistinctU32(ir):
+            ProcessingCpuOperation.DistinctU32(_snapshot_distinct(ir, true))
+        case ProcessingCpuOperation.JoinU32(ir):
+            ProcessingCpuOperation.JoinU32(_snapshot_join(ir, true))
+        case ProcessingCpuOperation.SelectionTilePresenceV2(ir):
+            ProcessingCpuOperation.SelectionTilePresenceV2(processing_selection_tile_presence_snapshot_v2(ir)?)
+        case ProcessingCpuOperation.SelectionTile(ir):
+            ProcessingCpuOperation.SelectionTile(_freeze_selection_tile(ir))
+        case ProcessingCpuOperation.TileGemmTwoSlot(ir):
+            ProcessingCpuOperation.TileGemmTwoSlot(_snapshot_tile_gemm(ir, true))
+        case ProcessingCpuOperation.TileGemmTwoSlotStore(ir):
+            ProcessingCpuOperation.TileGemmTwoSlotStore(_snapshot_tile_two_slot_store(ir, true))
+        case ProcessingCpuOperation.TileStore(ir):
+            ProcessingCpuOperation.TileStore(_snapshot_tile_store(ir, true))
+        case ProcessingCpuOperation.TileRowReduction(ir):
+            ProcessingCpuOperation.TileRowReduction(ProcessingTileRowReductionIr(
+                tile: _freeze_loaded_tile(ir.tile), kind: ir.kind, min_observations: ir.min_observations))
+        case ProcessingCpuOperation.TileRowPrefix(ir):
+            ProcessingCpuOperation.TileRowPrefix(ProcessingTileRowPrefixIr(
+                tile: _freeze_loaded_tile(ir.tile), participating: _freeze_tile_participation(ir.participating),
+                kind: ir.kind, segment_starts: _freeze_tile_participation(ir.segment_starts)))
+        case _: processing_operation_metadata_snapshot(operation)
+    Ok(PreparedProcessingCpuPlan(binding: processing_binding_snapshot(binding), operation: snapshot))
+
+
+# @allow(primitive_api) slot_index is the index passed to the canonical SOSIX operation owner.
+pub fn processing_complete_cpu(
+    plan: PreparedProcessingCpuPlan, active_binding: ProcessingBinding,
+    slot_index: u32, slot: SosixOperationSlot
+) -> Result<ProcessingCpuSubmission, text>:
+    match plan.operation:
+        case ProcessingCpuOperation.SelectionTilePresenceV2(ir):
+            processing_selection_tile_validate_presence_v2(ir)?
+        case _: pass
+    val begun = sosix_operation_begin(slot_index, slot, 0)
+    if not begun.accepted:
+        return Err(begun.reason)
+    val ticket = ProcessingTicket(
+        binding: plan.binding, operation: begun.operation, api_id: SOSIX_ID_PROCESSING_EXECUTE)
+    match processing_observe_owned_slot(ticket, active_binding, slot_index, begun.slot, true):
+        Err(reason): return Err(reason)
+        Ok(_): pass
+
+    var length: u64 = 0
+    val output = match plan.operation:
+        ProcessingCpuOperation.Legacy(ir):
+            val validation = processing_ir_validate(ir)
+            if not validation.valid:
+                return Err(validation.reason)
+            val values = processing_ir_cpu_execute(ir)
+            length = values.len().to_u64() * 4u64
+            ProcessingCpuOutput.Legacy(values)
+        ProcessingCpuOperation.FilterU32(ir):
+            val validation = processing_db_filter_u32_validate_plan(ir)
+            if not validation.valid:
+                return Err(validation.reason)
+            val rows = processing_db_filter_u32_cpu_row_ids(ir)
+            length = rows.len().to_u64() * 8u64
+            ProcessingCpuOutput.FilterU32(rows)
+        ProcessingCpuOperation.TileGemm(ir):
+            val result = processing_tile_gemm_cpu_execute(ir)
+            if not result.valid:
+                return Err(result.reason)
+            length = result.values.len().to_u64() * 4u64
+            ProcessingCpuOutput.TileGemm(result)
+        ProcessingCpuOperation.TileGemmTwoSlot(ir):
+            val executed = processing_tile_panel_pipeline_cpu_execute(ir)?
+            length = executed.gemm.values.len().to_u64() * 4u64
+            ProcessingCpuOutput.TileGemm(executed.gemm)
+        ProcessingCpuOperation.TileGemmTwoSlotStore(ir):
+            val reason = _tile_two_slot_store_validation(ir)
+            if reason != "ok": return Err(reason)
+            val executed = processing_tile_panel_pipeline_cpu_execute(ir.gemm)?
+            val fragment = ProcessingTileF32Accumulator(rows: executed.gemm.rows, cols: executed.gemm.cols,
+                values: executed.gemm.values)
+            val stored = processing_tile_store_cpu_execute(ProcessingTileStoreIr(
+                destination: ir.destination, fragment: fragment, region: ir.region))?
+            length = stored.region.rows.to_u64() * stored.region.cols.to_u64() * 4u64
+            ProcessingCpuOutput.TileStore(stored)
+        ProcessingCpuOperation.TileStore(ir):
+            val result = processing_tile_store_cpu_execute(ir)?
+            length = result.region.rows.to_u64() * result.region.cols.to_u64() * 4u64
+            ProcessingCpuOutput.TileStore(result)
+        ProcessingCpuOperation.TileRowReduction(ir):
+            val result = processing_tile_row_reduction_cpu_execute(ir)?
+            # An i64 count and optional FP32 value lane per nominal row.
+            length = ir.tile.validity.rows.to_u64() * 12u64
+            ProcessingCpuOutput.TileRowReduction(result)
+        ProcessingCpuOperation.TileRowPrefix(ir):
+            val prefix = match ir.tile.row_prefix_segmented_cpu(ir.participating, ir.kind, ir.segment_starts):
+                case Ok(value): value
+                case Err(reason): return Err(reason)
+            # Logical output uses one FP32 lane and one validity byte per
+            # nominal position. Padding and holes still have output positions.
+            length = prefix.values.len().to_u64() * 5u64
+            ProcessingCpuOutput.TileRowPrefix(prefix)
+        ProcessingCpuOperation.SelectionTile(ir):
+            val output = processing_selection_tile_cpu_copy(ir.scan, ir.left, ir.right, ir.relu)?
+            length = processing_selection_tile_logical_bytes(output)
+            ProcessingCpuOutput.SelectionTile(output)
+        ProcessingCpuOperation.SelectionTilePresenceV2(ir):
+            val output = processing_selection_tile_presence_cpu_v2(ir)?
+            length = processing_selection_tile_logical_bytes(output)
+            ProcessingCpuOutput.SelectionTilePresenceV2(output)
+        ProcessingCpuOperation.GroupU32Count(ir):
+            val groups = processing_db_group_u32_count_cpu(ir)?
+            length = groups.len().to_u64() * 28u64
+            ProcessingCpuOutput.GroupU32Count(groups)
+        ProcessingCpuOperation.WindowU32Sum(ir):
+            val sums = processing_db_window_u32_sum_cpu(ir)?
+            length = sums.len().to_u64() * 16u64
+            ProcessingCpuOutput.WindowU32Sum(sums)
+        ProcessingCpuOperation.ReduceU32(ir):
+            val summary = processing_db_reduce_u32_cpu(ir)?
+            # Two i64 counts, one u64 sum and two u32 extrema.
+            length = 32u64
+            ProcessingCpuOutput.ReduceU32(summary)
+        ProcessingCpuOperation.DistinctU32(ir):
+            val rows = processing_db_distinct_u32_cpu(ir)?
+            length = rows.len().to_u64() * 8u64
+            ProcessingCpuOutput.DistinctU32(rows)
+        ProcessingCpuOperation.JoinU32(ir):
+            # This candidate slot is local until completion; output-cap failure publishes no ticket.
+            val pairs = processing_db_join_u32_cpu(ir)?
+            length = pairs.len().to_u64() * 16u64
+            ProcessingCpuOutput.JoinU32(pairs)
+        ProcessingCpuOperation.SortU32(ir):
+            val rows = processing_db_sort_u32_cpu(ir)?
+            length = rows.len().to_u64() * 8u64
+            ProcessingCpuOutput.SortU32(rows)
+        ProcessingCpuOperation.TopKU32(ir):
+            val rows = processing_db_top_k_u32_cpu(ir)?
+            length = rows.len().to_u64() * 8u64
+            ProcessingCpuOutput.TopKU32(rows)
+    val finished = sosix_operation_complete(begun.slot, ticket.operation, 0, length, length)
+    if not finished.accepted:
+        return Err(finished.reason)
+    match processing_observe_owned_slot(ticket, active_binding, slot_index, finished.slot, true):
+        Ok(ProcessingObservation.Terminal(completion)):
+            Ok(ProcessingCpuSubmission(slot: finished.slot, completion: completion, output: output))
+        Ok(_): Err("processing-cpu-did-not-complete")
+        Err(reason): Err(reason)
+
+# @allow(primitive_api) slot_index is the index passed to the canonical SOSIX operation owner.
+pub fn processing_submit_cpu(
+    plan: PreparedProcessingCpuPlan, active_binding: ProcessingBinding,
+    slot_index: u32, slot: SosixOperationSlot
+) -> Result<ProcessingCpuSubmission, text>:
+    match processing_complete_cpu(plan, active_binding, slot_index, slot):
+        case Ok(result):
+            val released = sosix_operation_release(result.slot, result.completion.ticket.operation)
+            # SOSIX retains a terminal slot when its generation is exhausted.
+            Ok(ProcessingCpuSubmission(
+                slot: released.slot, completion: result.completion, output: result.output))
+        case Err(reason): Err(reason)
+
+export ProcessingCpuOperation, ProcessingCpuOutput, PreparedProcessingCpuPlan, ProcessingCpuSubmission
+export processing_prepare_cpu, processing_complete_cpu, processing_submit_cpu

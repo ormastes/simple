@@ -1,0 +1,65 @@
+"""Stable reference grouping with row and present-value counts."""
+
+use std.common.processing.db_join_u32_ir.{ProcessingDbJoinU32Column}
+
+pub struct ProcessingDbGroupU32CountIr:
+    keys: ProcessingDbJoinU32Column
+    values_present: [bool]
+    # @allow(primitive_api) reason: Controls whether missing keys form a group in CPU and native dispatch.
+    include_missing_keys: bool
+    # @allow(primitive_api) reason: Caps the number of grouping records admitted for output.
+    max_groups: i64
+
+pub struct ProcessingDbGroupU32Count:
+    # @allow(primitive_api) reason: Preserves the original optional U32 group key.
+    key: u32?
+    # @allow(primitive_api) reason: Preserves the first source ordinal for stable group ordering.
+    first_row: i64
+    # @allow(primitive_api) reason: Reports the exact number of source rows in the group.
+    row_count: i64
+    # @allow(primitive_api) reason: Reports the exact count of present values in the group.
+    value_count: i64
+
+pub const PROCESSING_DB_GROUP_U32_MAX_ROWS: i64 = 16777216
+
+pub fn processing_db_group_u32_count_validation_reason(ir: ProcessingDbGroupU32CountIr) -> text:
+    val rows = ir.keys.values.len()
+    if rows != ir.keys.present.len() or rows != ir.values_present.len():
+        return "db-group-validity-length-mismatch"
+    if rows > PROCESSING_DB_GROUP_U32_MAX_ROWS:
+        return "db-group-input-limit"
+    if ir.max_groups < 0 or ir.max_groups > PROCESSING_DB_GROUP_U32_MAX_ROWS:
+        return "db-group-invalid-output-limit"
+    "ok"
+
+pub fn processing_db_group_u32_count_cpu(ir: ProcessingDbGroupU32CountIr) -> Result<[ProcessingDbGroupU32Count], text>:
+    val validation = processing_db_group_u32_count_validation_reason(ir)
+    if validation != "ok": return Err(validation)
+
+    var positions: Dict<i64, i64> = {}
+    var missing_position: i64 = -1
+    var groups: [ProcessingDbGroupU32Count] = []
+    for row in 0..ir.keys.values.len():
+        val key_present = ir.keys.present[row]
+        if not key_present and not ir.include_missing_keys: continue
+        val key = ir.keys.values[row]
+        val position = if not key_present:
+            missing_position
+        elif positions.has(key.to_i64()):
+            positions[key.to_i64()]
+        else:
+            -1
+        val count = if ir.values_present[row]: 1 else: 0
+        if position >= 0:
+            val previous = groups[position]
+            groups[position] = ProcessingDbGroupU32Count(key: previous.key, first_row: previous.first_row,
+                row_count: previous.row_count + 1, value_count: previous.value_count + count)
+        else:
+            if groups.len() == ir.max_groups: return Err("db-group-output-limit")
+            if key_present:
+                positions[key.to_i64()] = groups.len()
+            else:
+                missing_position = groups.len()
+            val output_key: u32? = if key_present: Some(key) else: None
+            groups.push(ProcessingDbGroupU32Count(key: output_key, first_row: row, row_count: 1, value_count: count))
+    Ok(groups)

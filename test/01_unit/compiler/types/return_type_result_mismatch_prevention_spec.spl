@@ -1,0 +1,225 @@
+# Purpose and audience: regression prevention and whole-tree census spec for
+# doc/08_tracking/bug/return_type_result_mismatch_class_audit_2026-08-08.md.
+# @req REQ-TYPES-RESULT-RETURN-CONTRACT
+
+use std.spec.step
+use std.spec.{describe, it, expect}
+use std.io_runtime.{dir_walk, file_read}
+use compiler.backend.arch_rules.{TokenKind, Token, parse_arch_rules_block}
+use compiler.semantics.macro_contracts.{
+    MacroContractItem, SymbolScope, process_macro_contract, symbolscope_empty
+}
+
+fn _indent_of(line: text) -> i64:
+    var i = 0
+    while i < line.len() and line[i:i + 1] == " ":
+        i = i + 1
+    i
+
+fn _has_triple_quote_toggle(line: text) -> bool:
+    val pieces = line.split("\"\"\"")
+    ((pieces.len() - 1) % 2) == 1
+
+fn _fn_return_suffix(trimmed: text) -> text:
+    if not (trimmed.contains("-> Result<") or trimmed.contains("-> Result[")):
+        return ""
+    if not trimmed.ends_with(":"):
+        return ""
+    if trimmed.starts_with("#") or trimmed.starts_with("extern fn ") or trimmed.starts_with("@"):
+        return ""
+    val is_decl = (trimmed.starts_with("fn ") or trimmed.starts_with("pub fn ") or
+        trimmed.starts_with("static fn ") or trimmed.starts_with("pub static fn ") or
+        trimmed.starts_with("me ") or trimmed.starts_with("pub me "))
+    if not is_decl:
+        return ""
+    val lp = trimmed.index_of("(") ?? -1
+    if lp < 0:
+        return ""
+    var depth = 0
+    var idx = lp
+    while idx < trimmed.len():
+        val ch = trimmed[idx:idx + 1]
+        if ch == "(":
+            depth = depth + 1
+        elif ch == ")":
+            depth = depth - 1
+            if depth == 0:
+                return trimmed[idx + 1:trimmed.len()].trim()
+        idx = idx + 1
+    ""
+
+fn _is_result_fn_header(trimmed: text) -> bool:
+    val ret = _fn_return_suffix(trimmed)
+    ret.starts_with("-> Result<") or ret.starts_with("-> Result[")
+
+fn _is_digits_only(raw: text) -> bool:
+    val s = raw.trim()
+    if s.len() == 0:
+        return false
+    var i = 0
+    while i < s.len():
+        val ch = s[i:i + 1]
+        if ch < "0" or ch > "9":
+            return false
+        i = i + 1
+    true
+
+fn _is_bare_mismatch_literal(s: text) -> bool:
+    s == "true" or s == "false" or s == "()" or s == "nil" or s == "[]" or s == r"{}"
+
+fn _is_nested_scope_start(btr: text) -> bool:
+    (btr.starts_with("fn ") or btr.starts_with("pub fn ") or btr.starts_with("me ") or
+        btr.starts_with("extern fn ") or btr.starts_with("@extern") or
+        btr.contains("= fn(") or btr.contains("-> Result<") or
+        btr.contains(": \\") or btr.contains("= \\"))
+
+fn _scan_result_mismatch(src: text, rel: text) -> [text]:
+    if not src.contains("-> Result"):
+        return []
+    var hits: [text] = []
+    val lines = src.split("\n")
+    var in_doc = false
+    var i = 0
+    while i < lines.len():
+        val raw = lines[i]
+        val tr = raw.trim()
+        if _has_triple_quote_toggle(tr):
+            in_doc = not in_doc
+            i = i + 1
+            continue
+        if in_doc:
+            i = i + 1
+            continue
+        if _is_result_fn_header(tr):
+            val fn_ind = _indent_of(raw)
+            var body_indents: [i64] = []
+            var body_lines: [text] = []
+            var body_line_nums: [i64] = []
+            var j = i + 1
+            var skip_ind = -1
+            var fn_doc = false
+            while j < lines.len():
+                val braw = lines[j]
+                val btr = braw.trim()
+                if _has_triple_quote_toggle(btr):
+                    fn_doc = not fn_doc
+                    j = j + 1
+                    continue
+                if fn_doc or btr == "" or btr.starts_with("#"):
+                    j = j + 1
+                    continue
+                val bind = _indent_of(braw)
+                if bind <= fn_ind:
+                    break
+                if skip_ind >= 0:
+                    if bind > skip_ind:
+                        j = j + 1
+                        continue
+                    skip_ind = -1
+                if _is_nested_scope_start(btr):
+                    skip_ind = bind
+                    j = j + 1
+                    continue
+                body_indents.push(bind)
+                body_lines.push(btr)
+                body_line_nums.push(j + 1)
+                j = j + 1
+
+            var k = 0
+            while k < body_lines.len():
+                val btr = body_lines[k]
+                val ln = body_line_nums[k]
+                val is_ret_lit = (btr == "return true" or btr == "return false" or
+                    btr == "return ()" or btr == "return nil" or
+                    btr == "return []" or btr == r"return {}" or
+                    (btr.starts_with("return ") and _is_digits_only(btr[7:btr.len()])))
+                if is_ret_lit:
+                    hits.push("{rel}:{ln}:{btr}")
+                k = k + 1
+
+            if body_lines.len() > 0:
+                var min_ind = body_indents[0]
+                for ind in body_indents:
+                    if ind < min_ind:
+                        min_ind = ind
+                val last_idx = body_lines.len() - 1
+                if body_indents[last_idx] == min_ind and _is_bare_mismatch_literal(body_lines[last_idx]):
+                    hits.push("{rel}:{body_line_nums[last_idx]}:tail:{body_lines[last_idx]}")
+            i = j
+            continue
+        i = i + 1
+    hits
+
+describe "Return-type Result mismatch prevention and owner contracts":
+    # @manual scenario evidence
+
+    it "returns real Result values on arch_rules parse paths":
+        # @req REQ-TYPES-RESULT-RETURN-CONTRACT
+        step("Verify parse_arch_rules_block returns Ok/Err Result rather than bare unit or bool")
+        val ok_tokens = [
+            Token(kind: TokenKind.Identifier, text: "arch_rules", line: 1, column: 1),
+            Token(kind: TokenKind.Colon, text: ":", line: 1, column: 11),
+            Token(kind: TokenKind.Indent, text: "", line: 2, column: 1),
+            Token(kind: TokenKind.Dedent, text: "", line: 2, column: 1)
+        ]
+        val ok_res = parse_arch_rules_block(ok_tokens)
+        expect(ok_res.is_ok()).to_equal(true)
+        expect(ok_res.unwrap().len()).to_equal(0)
+
+        val bad_tokens = [Token(kind: TokenKind.Identifier, text: "bogus", line: 1, column: 1)]
+        val err_res = parse_arch_rules_block(bad_tokens)
+        expect(err_res.is_err()).to_equal(true)
+        expect(err_res.unwrap_err()).to_contain("Expected 'arch_rules' keyword")
+
+        val bad_action_tokens = [
+            Token(kind: TokenKind.Identifier, text: "arch_rules", line: 1, column: 1),
+            Token(kind: TokenKind.Colon, text: ":", line: 1, column: 11),
+            Token(kind: TokenKind.Indent, text: "", line: 2, column: 1),
+            Token(kind: TokenKind.Identifier, text: "bogus", line: 2, column: 5),
+            Token(kind: TokenKind.Dedent, text: "", line: 3, column: 1)
+        ]
+        val bad_action_res = parse_arch_rules_block(bad_action_tokens)
+        expect(bad_action_res.is_err()).to_equal(true)
+        expect(bad_action_res.unwrap_err()).to_contain("Expected 'forbid' or 'allow'")
+
+    it "returns real Result values on macro contract validation":
+        # @req REQ-TYPES-RESULT-RETURN-CONTRACT
+        step("Verify process_macro_contract returns Ok on valid contract and Err on symbol shadow")
+        val ret_item = MacroContractItem(kind: "returns", type_name: Some("i64"))
+        val ok_contract = process_macro_contract([ret_item], {}, symbolscope_empty())
+        expect(ok_contract.is_ok()).to_equal(true)
+        expect(ok_contract.unwrap().return_type).to_equal(Some("i64"))
+
+        val shadow_scope = SymbolScope(functions: ["taken_fn"], classes: [], variables: [], types: [])
+        val bad_item = MacroContractItem(kind: "intro", name: Some("taken_fn"))
+        val err_contract = process_macro_contract([bad_item], {}, shadow_scope)
+        expect(err_contract.is_err()).to_equal(true)
+        expect(err_contract.unwrap_err()).to_contain("shadows existing symbol")
+
+    it "rejects injected bare literal and return mismatches without false positives":
+        # @req REQ-TYPES-RESULT-RETURN-CONTRACT
+        step("Self-test census detector on synthetic broken Result functions and fn-param false positive")
+        val broken = "fn bad_ret() -> Result<bool, text>:\n    return true\nfn bad_tail() -> Result<i64, text>:\n    ()\n"
+        val syn_hits = _scan_result_mismatch(broken, "<synthetic>")
+        expect(syn_hits.len()).to_equal(2)
+        expect(syn_hits[0]).to_contain("return true")
+        expect(syn_hits[1]).to_contain("tail:()")
+
+        val clean_fn_param = "fn reg(op: fn(text) -> Result<bool, text>) -> bool:\n    true\n"
+        expect(_scan_result_mismatch(clean_fn_param, "<clean-param>").len()).to_equal(0)
+
+    it "finds zero unwrapped bare literal Result mismatches across src/compiler":
+        # @req REQ-TYPES-RESULT-RETURN-CONTRACT
+        step("Walk src/compiler checking all -> Result functions")
+        var all_hits: [text] = []
+        var scanned = 0
+        for root in ["src/compiler"]:
+            val paths = dir_walk(root)
+            for p in paths:
+                if p.ends_with(".spl"):
+                    scanned = scanned + 1
+                    val src = file_read(p)
+                    for h in _scan_result_mismatch(src, p):
+                        all_hits.push(h)
+        expect(scanned).to_be_greater_than(500)
+        expect(all_hits).to_equal([])

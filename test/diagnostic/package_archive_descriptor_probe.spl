@@ -1,0 +1,124 @@
+use app.pkg.archive_descriptor.{PackageDescriptorIdentity, PackageDescriptorPhase, PackageDescriptorVariant,
+    validate_package_archive_descriptor, _validate_package_descriptor_identity, _validate_package_descriptor_variant}
+use std.common.archive.ustar.{UstarFile}
+use std.common.base_encoding.utilities.{validate_utf8_bytes_located_v1, validated_utf8_bytes_to_text_located_v1}
+use std.common.sdn.value.{SdnValue}
+
+fn main() -> i64:
+    if not _probe_variant_fields():
+        return 1
+    val identity = PackageDescriptorIdentity(registry: "simple.official", name: "@alice/editor", version: "1.2.0", kind: "app")
+    val variant = _probe_package_variant("x86_64-pc-windows-msvc", None, None)
+    val source = "package:\n    schema: \"simple-package/1\"\n    registry: \"simple.official\"\n    name: \"@alice/editor\"\n    version: \"1.2.0\"\n    kind: \"app\"\narchive:\n    format: \"simple-spk-archive/1\"\n    container: \"tar\"\n    compression: \"gzip\"\n" +
+        "artifact:\n    role: distribution\nplatform:\n    host: x86_64-pc-windows-msvc\n    profile: release\ncompatibility:\n    package_epoch: 3\n"
+    val descriptor = UstarFile(path: "metadata/package.sdn", mode: 420, data: _descriptor_fixture_bytes(source))
+    val payload = UstarFile(path: "bin/editor", mode: 493, data: [128u8, 255u8])
+    if not _expect_descriptor_error([payload, descriptor], identity, variant, "Package archive must begin"):
+        return 1
+    print "PASS descriptor must precede payload"
+    val wrong_version = PackageDescriptorIdentity(registry: "simple.official", name: "@alice/editor", version: "1.2.1", kind: "app")
+    val fields = SdnValue.Dict({
+        "package": SdnValue.Dict({"schema": SdnValue.String("simple-package/1"),
+            "registry": SdnValue.String("simple.official"), "name": SdnValue.String("@alice/editor"),
+            "version": SdnValue.String("1.2.0"), "kind": SdnValue.String("app")}),
+        "archive": SdnValue.Dict({"format": SdnValue.String("simple-spk-archive/1"),
+            "container": SdnValue.String("tar"), "compression": SdnValue.String("gzip")})})
+    match _validate_package_descriptor_identity(fields, identity):
+        case Ok(_): ()
+        case Err(reason):
+            print "FAIL valid descriptor fields: {reason}"
+            return 1
+    match _validate_package_descriptor_identity(fields, wrong_version):
+        case Ok(_):
+            print "FAIL accepted descriptor with mismatched version"
+            return 1
+        case Err(reason):
+            if not reason.starts_with("Package descriptor 'package.version' differs"):
+                print "FAIL unexpected identity verdict: {reason}"
+                return 1
+    print "PASS descriptor fields agree with expected identity and profile"
+    match validate_utf8_bytes_located_v1(descriptor.data):
+        case Ok(_): print "PASS descriptor fixture UTF-8 validation"
+        case Err(issue):
+            print "FAIL descriptor fixture UTF-8 validation: {issue.message}"
+            return 1
+    match validated_utf8_bytes_to_text_located_v1(descriptor.data):
+        case Ok(converted):
+            if converted != source:
+                print "FAIL descriptor fixture UTF-8 conversion changed text"
+                return 1
+        case Err(issue):
+            print "FAIL descriptor fixture UTF-8 conversion: {issue.message}"
+            return 1
+    print "PASS descriptor fixture UTF-8 conversion"
+    match validate_package_archive_descriptor([descriptor, payload], identity, variant):
+        case Ok(_): ()
+        case Err(reason):
+            print "FAIL valid package descriptor: {reason}"
+            return 1
+    if not _expect_descriptor_error([descriptor], wrong_version, variant, "Package descriptor 'package.version' differs"):
+        return 1
+    val duplicate = source.replace("    kind: \"app\"", "    kind: \"app\"\n    kind: \"app\"")
+    val duplicate_descriptor = UstarFile(path: "metadata/package.sdn", mode: 420, data: _descriptor_fixture_bytes(duplicate))
+    if not _expect_descriptor_error([duplicate_descriptor], identity, variant, "Invalid package descriptor (duplicate"):
+        return 1
+    print "PASS valid descriptor, identity mismatch and duplicate key checks"
+    0
+
+fn _descriptor_fixture_bytes(source: text) -> [u8]:
+    var bytes: [u8] = []
+    var index = 0
+    while index < source.byte_len():
+        bytes.push(source.byte_at(index) as u8)
+        index = index + 1
+    bytes
+
+fn _expect_descriptor_error(files: [UstarFile], identity: PackageDescriptorIdentity, variant: PackageDescriptorVariant, prefix: text) -> bool:
+    match validate_package_archive_descriptor(files, identity, variant):
+        case Ok(_):
+            print "FAIL expected descriptor error: {prefix}"
+        case Err(reason):
+            if reason.starts_with(prefix):
+                return true
+            print "FAIL unexpected descriptor error: {reason}"
+    false
+
+fn _probe_variant_fields() -> bool:
+    val host = "x86_64-pc-windows-msvc"
+    val phase = PackageDescriptorPhase(schema: "simple-bootstrap-phase/1", number: 4)
+    val fields = SdnValue.Dict({
+        "artifact": SdnValue.Dict({"role": SdnValue.String("distribution"),
+            "phase_schema": SdnValue.String(phase.schema), "phase": SdnValue.Int(4)}),
+        "platform": SdnValue.Dict({"host": SdnValue.String(host), "profile": SdnValue.String("release")}),
+        "compatibility": SdnValue.Dict({"package_epoch": SdnValue.Int(3), "compiler_abi": SdnValue.Int(7)})})
+    val exact = _probe_package_variant(host, Some(7), Some(phase))
+    match _validate_package_descriptor_variant(fields, "compiler", exact):
+        case Ok(_): ()
+        case Err(reason):
+            print "FAIL valid compiler variant: {reason}"
+            return false
+    val other_host = _probe_package_variant("x86_64-pc-windows-gnu", Some(7), Some(phase))
+    val other_abi = _probe_package_variant(host, Some(8), Some(phase))
+    val other_phase = _probe_package_variant(host, Some(7), Some(PackageDescriptorPhase(schema: phase.schema, number: 3)))
+    if not _probe_variant_refusal(fields, other_host, "'platform.host'"):
+        return false
+    if not _probe_variant_refusal(fields, other_abi, "'compatibility.compiler_abi'"):
+        return false
+    if not _probe_variant_refusal(fields, other_phase, "'artifact.phase'"):
+        return false
+    print "PASS variant binds host ABI, compiler ABI and phase"
+    true
+
+fn _probe_package_variant(host: text, compiler_abi: i64?, phase: PackageDescriptorPhase?) -> PackageDescriptorVariant:
+    PackageDescriptorVariant(role: "distribution", host: host, profile: "release", package_epoch: 3,
+        cpu_baseline: None, libc: None, minimum_libc: None, compiler_abi: compiler_abi,
+        runtime_abi: None, plugin_abi: None, phase: phase)
+
+fn _probe_variant_refusal(fields: SdnValue, variant: PackageDescriptorVariant, field: text) -> bool:
+    match _validate_package_descriptor_variant(fields, "compiler", variant):
+        case Ok(_): print "FAIL accepted mismatched variant field {field}"
+        case Err(reason):
+            if reason.contains(field):
+                return true
+            print "FAIL unexpected variant refusal: {reason}"
+    false

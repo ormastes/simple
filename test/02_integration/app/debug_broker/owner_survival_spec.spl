@@ -1,0 +1,59 @@
+# @req REQ-SSPEC-APP
+# Job Object / process-tree teardown survival: see owner_survival_teardown_spec.spl (todo 1120, closed); owner is spawned via app.debug_broker.spawn.
+# design: impl_brief.md open question 1 / item E. Real processes, no fakes.
+# Proves: an owner spawned by a launcher process stays alive, and keeps the lock,
+# after that launcher has exited (plain parent exit; NOT Job-Object teardown).
+use std.spec.{describe, it, expect}
+use std.io_runtime.{host_os, cwd, file_write, file_exists, dir_remove_all, process_spawn_async, process_is_running, process_kill, thread_sleep, read_file_text, env_get}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
+use std.nogc_sync_mut.io.process_ops.{process_wait}
+use std.daemon_sdk.lock.{read_daemon_pid, is_daemon_running}
+extern fn rt_process_exists(pid: i64) -> bool
+use app.debug_broker.transport.{broker_config}
+
+val ROOT: text = "build/tmp/broker_survival_spec"
+
+fn simple_bin() -> text:
+    val e = env_get("SIMPLE_BIN") ?? ""
+    if e != "":
+        return e
+    # repo-relative Windows binary first when on Windows, else the running binary.
+    if host_os() == "windows":
+        val local = "{cwd()}/bin/simple.exe"
+        if file_exists(local):
+            return local
+    self_exe_path() ?? "bin/simple"
+
+describe "debug broker owner survival":
+    it "keeps the owner alive and holding the lock after the launcher exits":
+        dir_remove_all(ROOT)
+        val cfg = broker_config(ROOT, "surv")
+        val fx = "test/02_integration/app/debug_broker/fixtures"
+        val launcher = process_spawn_async(simple_bin(), ["run", "{fx}/survival_launcher.spl", simple_bin(), "{fx}/survival_owner.spl", ROOT, "surv"])
+        expect(launcher > 0).to_equal(true)
+        # wait for the owner to claim the lock (up to ~60 s: two interpreter start-ups)
+        var waited = 0
+        while waited < 600 and not file_exists(cfg.lock_path):
+            thread_sleep(100)
+            waited = waited + 1
+        expect(file_exists(cfg.lock_path)).to_equal(true)
+        val owner = read_daemon_pid(cfg.lock_path)
+        expect(owner > 0).to_equal(true)
+        expect(owner != launcher).to_equal(true)
+        # reap and wait for the launcher to be gone (avoids unreaped POSIX zombie)
+        val _reaped = process_wait(launcher, 30000)
+        waited = 0
+        while waited < 300 and rt_process_exists(launcher):
+            thread_sleep(100)
+            waited = waited + 1
+        expect(rt_process_exists(launcher)).to_equal(false)
+        # give any exit-time cleanup a chance to (wrongly) kill the owner
+        thread_sleep(3000)
+        val alive = is_daemon_running(cfg.lock_path)
+        val still_locked = file_exists(cfg.lock_path)
+        file_write("{ROOT}/surv/stop", "1")
+        thread_sleep(500)
+        if is_daemon_running(cfg.lock_path):
+            process_kill(owner)
+        expect(alive).to_equal(true)
+        expect(still_locked).to_equal(true)

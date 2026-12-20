@@ -1,0 +1,137 @@
+"""
+## Purpose and audience
+Purpose: Prove structured evidence and uncertainty survive lint formatting.
+Audience: lint CLI, LSP, and machine-output maintainers.
+"""
+# @req: REQ-009, REQ-010
+
+use std.spec.*
+use compiler.tools.lint._LintMain.config_and_model.{
+    LintDiag, LintRunResult, LintLevel, LintCategory, LintEvidenceTier,
+    LintConfig, LintProfile, apply_config_level_for_evidence,
+    lint_diag_effective_level, lint_run_result_apply_cli_policy,
+    lint_policy_decision, map_lint_code_to_config_name
+}
+use compiler.tools.lint._LintMain.lint_checks.{lint_rule_code_from_easyfix_id}
+use compiler.tools.fix.rules.impl_.lint_annotation.{check_unknown_annotation}
+use compiler.tools.fix.rules.impl_.lint_wide_public.{
+    check_wide_public_text_with_lines}
+
+describe "performance diagnostic records":
+    it "uses one honest text fallback for unknown annotations":
+        step("Avoid decorator-versus-attribute false positives and duplicate warnings")
+        expect(check_unknown_annotation("@extern(c)\nfn f(): pass\n", "sample.spl").len()).to_equal(0)
+        expect(check_unknown_annotation("@allow(todo_format)\nfn f(): pass\n", "sample.spl").len()).to_equal(0)
+        expect(check_unknown_annotation("@not_a_real_annotation\nfn f(): pass\n", "sample.spl").len()).to_equal(1)
+
+    it "extracts EasyFix lint codes without array splitting":
+        step("Preserve prefixed and direct EasyFix code formats")
+        expect(lint_rule_code_from_easyfix_id("L:primitive_api:9")).to_equal("primitive_api")
+        expect(lint_rule_code_from_easyfix_id("E:parser_contextual_keyword:4")).to_equal(
+            "parser_contextual_keyword")
+        expect(lint_rule_code_from_easyfix_id("W0406:17")).to_equal("W0406")
+        expect(lint_rule_code_from_easyfix_id("malformed")).to_equal("malformed")
+        expect(map_lint_code_to_config_name("W0406")).to_equal("visibility_boundary")
+        expect(map_lint_code_to_config_name("export_outside_init")).to_equal(
+            "export_outside_init")
+        expect(map_lint_code_to_config_name("spipe_no_print_based_tests")).to_equal(
+            "spipe_no_print_based_tests")
+        expect(map_lint_code_to_config_name("resource_leak")).to_equal("resource_leak")
+        expect(map_lint_code_to_config_name("unknown_annotation")).to_equal(
+            "unknown_annotation")
+        expect(map_lint_code_to_config_name("parser_contextual_keyword")).to_equal(
+            "parser_contextual_keyword")
+        expect(map_lint_code_to_config_name("deprecated_if_let")).to_equal(
+            "deprecated_if_let")
+        expect(map_lint_code_to_config_name("struct_construction_parens")).to_equal(
+            "struct_construction_parens")
+        expect(map_lint_code_to_config_name("short_grammar_method_ref")).to_equal(
+            "short_grammar_refactor")
+        expect(map_lint_code_to_config_name("raw_unit_postfix")).to_equal(
+            "raw_unit_postfix")
+        expect(map_lint_code_to_config_name("simd_opportunity")).to_equal(
+            "simd_opportunity")
+        var easyfix_policy = LintConfig.new()
+        val denied_export = lint_policy_decision(
+            easyfix_policy, "export_outside_init", LintLevel.Warn,
+            LintEvidenceTier.LegacyCompatible)
+        expect(denied_export.keep).to_equal(true)
+        expect(denied_export.level).to_equal(LintLevel.Deny)
+        easyfix_policy.set_level("export_outside_init", LintLevel.Allow)
+        expect(lint_policy_decision(
+            easyfix_policy, "export_outside_init", LintLevel.Warn,
+            LintEvidenceTier.LegacyCompatible).keep).to_equal(false)
+        easyfix_policy.set_level("short_grammar_refactor", LintLevel.Allow)
+        expect(lint_policy_decision(
+            easyfix_policy, "short_grammar_placeholder", LintLevel.Warn,
+            LintEvidenceTier.LegacyCompatible).keep).to_equal(false)
+        easyfix_policy.set_level("unknown_decorator", LintLevel.Allow)
+        expect(lint_policy_decision(
+            easyfix_policy, "unknown_annotation", LintLevel.Warn,
+            LintEvidenceTier.LegacyCompatible).keep).to_equal(false)
+
+    # PENDING (seed interpreter skips; compiled lanes still run and fail): doc/08_tracking/bug/lint_0824_series_source_dropped_by_snapshot_4edef8fab8e_2026-10-30.md
+    pending("renders stable evidence and uncertainty without claiming a proven fix [blocked: lint 08-24 series dropped by 4edef8fab8e]")
+    skip_it "renders stable evidence and uncertainty without claiming a proven fix":
+        step("Report actionable performance and memory diagnostics")
+        val lint = LintDiag.new(
+            "COLL010", LintLevel.Warn, LintCategory.Warning,
+            "repeated linear lookup inside a dynamic loop"
+        ).with_fix("consider building an index")
+         .with_evidence(["outer=orders.len", "lookup=users.len", "cost=O(orders.len*users.len)"])
+         .with_uncertainty("receiver mutation summary unavailable")
+         .with_evidence_tier(LintEvidenceTier.SourcePattern)
+        val rendered = LintRunResult.new("fixture.spl", 7, 3, lint).format()
+        expect(rendered).to_equal(
+            "fixture.spl:7:3: warning[COLL010]: repeated linear lookup inside a dynamic loop\n" +
+            "  hint: consider building an index\n" +
+            "  evidence: outer=orders.len\n" +
+            "  evidence: lookup=users.len\n" +
+            "  evidence: cost=O(orders.len*users.len)\n" +
+            "  confidence: source-pattern\n" +
+            "  uncertainty: receiver mutation summary unavailable")
+        expect(lint.easy_fix).to_be_nil()
+
+    it "deduplicates wide-public exports with indexed membership":
+        step("Keep export counting linear and exact")
+        var distinct: [text] = []
+        var index = 0
+        while index < 31:
+            distinct.push("export public_name_{index}")
+            index = index + 1
+        val over = check_wide_public_text_with_lines("regular.spl", distinct)
+        expect(over.len()).to_equal(1)
+        expect(over[0].description).to_contain("exports 31 public symbols")
+        var duplicates: [text] = []
+        index = 0
+        while index < 31:
+            duplicates.push("export repeated_name")
+            index = index + 1
+        expect(check_wide_public_text_with_lines(
+            "regular.spl", duplicates).len()).to_equal(0)
+
+    it "keeps uncertain performance advice non-deniable":
+        step("Apply one evidence-aware CLI severity policy")
+        val uncertain = LintDiag.new(
+            "COLL010", LintLevel.Warn, LintCategory.Warning,
+            "source-shape lookup candidate"
+        ).with_uncertainty("receiver type unavailable")
+         .with_evidence_tier(LintEvidenceTier.SourcePattern)
+        val proven = LintDiag.new(
+            "COLL010", LintLevel.Warn, LintCategory.Warning,
+            "typed repeated linear lookup"
+        ).with_evidence(["receiver=Array<User>", "lookup_cost=linear"])
+         .with_evidence_tier(LintEvidenceTier.TypedProven)
+        expect(lint_diag_effective_level(uncertain, true)).to_equal(LintLevel.Warn)
+        expect(lint_diag_effective_level(proven, true)).to_equal(LintLevel.Deny)
+        val robust = LintConfig.new()
+        robust.set_profile(LintProfile.Robust)
+        expect(apply_config_level_for_evidence(
+            robust, "COLL010", LintLevel.Warn,
+            LintEvidenceTier.SourcePattern)).to_equal(LintLevel.Warn)
+        expect(apply_config_level_for_evidence(
+            robust, "COLL010", LintLevel.Warn,
+            LintEvidenceTier.TypedProven)).to_equal(LintLevel.Deny)
+        val rendered = lint_run_result_apply_cli_policy(
+            LintRunResult.new("fixture.spl", 9, 1, uncertain), true).format()
+        expect(rendered).to_contain("warning[COLL010]")

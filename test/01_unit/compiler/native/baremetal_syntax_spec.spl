@@ -1,0 +1,256 @@
+"""Baremetal syntax contracts against the self-hosted frontend.
+
+Each snippet is parsed by the same core frontend used by native-build. The
+scenarios inspect AST facts and parser outcomes. Missing support is a failing
+assertion, including features previously claimed by literal-only checks.
+"""
+# codex-system-test
+# @cover src/compiler/10.frontend/core/_ParserDecls/enum_module_body.spl
+# @cover src/compiler/10.frontend/core/parser_stmts.spl
+# @cover src/compiler/10.frontend/_FlatAstBridge/module_assembly.spl
+
+use std.spec.{describe, it, expect, step}
+use compiler.frontend.core.frontend.{core_frontend_parse_reset}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module}
+use compiler.core.parser.{parser_has_errors}
+use compiler.common.attributes.{parse_layout_attrs}
+use compiler.types.type_layout.{TypeLayoutKind}
+use compiler.core.ast.{
+    module_get_decls, decl_get_name, decl_get_asm_placement,
+    decl_get_is_comptime, decl_get_field_bits, decl_is_packed_at
+}
+use compiler.core.ast_expr.{expr_owner_tag, expr_owner_stmts, expr_owner_len, EXPR_UNSAFE_BLOCK}
+
+fn parse_named_decl(source: text, path: text, name: text) -> i64:
+    if not core_frontend_parse_reset(source, path):
+        return -1
+    for decl in module_get_decls():
+        if decl_get_name(decl) == name:
+            return decl
+    -1
+
+fn unsafe_expr_index() -> i64:
+    var i = 0
+    while i < expr_owner_len():
+        if expr_owner_tag(i) == EXPR_UNSAFE_BLOCK:
+            return i
+        i = i + 1
+    -1
+
+describe "Volatile Syntax":
+    it "preserves @volatile on a parsed register field":
+        step("Parse a register field and inspect its volatility flag")
+        val module = parse_and_build_module("struct Mmio:\n    @volatile reg: u32\n", "volatile_field.spl")
+        expect(parser_has_errors()).to_equal(false)
+        expect(module.structs.contains("Mmio")).to_equal(true)
+        if module.structs.contains("Mmio"):
+            expect(module.structs["Mmio"].fields.len()).to_equal(1)
+            if module.structs["Mmio"].fields.len() == 1:
+                expect(module.structs["Mmio"].fields[0].is_volatile).to_equal(true)
+
+    it "preserves @volatile on a module variable":
+        step("Parse a volatile binding and inspect the constant AST")
+        val module = parse_and_build_module("@volatile\nval reg: u32 = 1\n", "volatile_binding.spl")
+        expect(parser_has_errors()).to_equal(false)
+        expect(module.constants.contains("reg")).to_equal(true)
+        if module.constants.contains("reg"):
+            expect(module.constants["reg"].is_volatile).to_equal(true)
+
+    it "parses volatile variable declaration":
+        val module = parse_and_build_module("@volatile\nval reg: u32 = 7\n", "volatile_decl_check.spl")
+        expect(parser_has_errors()).to_equal(false)
+        expect(module.constants.contains("reg")).to_equal(true)
+        if module.constants.contains("reg"):
+            expect(module.constants["reg"].is_volatile).to_equal(true)
+
+    it "recognizes @volatile attribute on non-volatile control":
+        val module = parse_and_build_module("val plain: u32 = 7\n", "non_volatile_check.spl")
+        expect(parser_has_errors()).to_equal(false)
+        expect(module.constants.contains("plain")).to_equal(true)
+        if module.constants.contains("plain"):
+            expect(module.constants["plain"].is_volatile).to_equal(false)
+
+describe "Unsafe Syntax":
+    it "lowers the unsafe keyword to its own expression tag":
+        step("Parse an unsafe block through the core frontend")
+        val decl = parse_named_decl("fn access():\n    unsafe:\n        pass\n", "unsafe_keyword.spl", "access")
+        expect(decl).to_be_greater_than(-1)
+        expect(unsafe_expr_index()).to_be_greater_than(-1)
+
+    it "retains statements inside an unsafe block":
+        step("Inspect the unsafe block body in the expression arena")
+        val decl = parse_named_decl("fn access():\n    unsafe:\n        val mask = 3\n", "unsafe_body.spl", "access")
+        expect(decl).to_be_greater_than(-1)
+        val unsafe_idx = unsafe_expr_index()
+        expect(unsafe_idx).to_be_greater_than(-1)
+        if unsafe_idx >= 0:
+            expect(expr_owner_stmts(unsafe_idx).len()).to_equal(1)
+
+    it "parses unsafe block structure":
+        val decl = parse_named_decl("fn guard():\n    unsafe:\n        val x = 1\n", "unsafe_struct_check.spl", "guard")
+        expect(decl).to_be_greater_than(-1)
+        expect(unsafe_expr_index()).to_be_greater_than(-1)
+
+    it "does not emit unsafe expression tag for plain function":
+        val decl = parse_named_decl("fn plain_fn():\n    val x = 1\n", "plain_fn_check.spl", "plain_fn")
+        expect(decl).to_be_greater_than(-1)
+        expect(unsafe_expr_index()).to_equal(-1)
+
+describe "Interrupt Syntax":
+    it "records a bare @interrupt handler attribute":
+        step("Parse an interrupt function and inspect placement metadata")
+        val decl = parse_named_decl("@interrupt\nfn irq():\n    pass\n", "interrupt_bare.spl", "irq")
+        expect(decl).to_be_greater_than(-1)
+        if decl >= 0:
+            expect(decl_get_asm_placement(decl)).to_equal("interrupt")
+
+    it "retains the authored interrupt vector argument":
+        step("Parse @interrupt(32) and inspect the AST spelling")
+        val decl = parse_named_decl("@interrupt(32)\nfn timer_handler():\n    pass\n", "interrupt_vector.spl", "timer_handler")
+        expect(decl).to_be_greater_than(-1)
+        if decl >= 0:
+            expect(decl_get_asm_placement(decl)).to_equal("interrupt(32)")
+
+    it "selects the nil arm of an option match":
+        step("Execute a nil match as a control case")
+        val opt = nil
+        var chosen = 1
+        match opt:
+            Some(x): chosen = x
+            nil: chosen = -1
+        expect(chosen).to_equal(-1)
+
+    it "parses interrupt handler declaration":
+        val decl = parse_named_decl("@interrupt(16)\nfn uart_irq():\n    pass\n", "interrupt_decl_check.spl", "uart_irq")
+        expect(decl).to_be_greater_than(-1)
+        if decl >= 0:
+            expect(decl_get_asm_placement(decl)).to_equal("interrupt(16)")
+
+    it "recognizes plain function has no interrupt placement":
+        val decl = parse_named_decl("fn regular():\n    pass\n", "plain_irq_check.spl", "regular")
+        expect(decl).to_be_greater_than(-1)
+        if decl >= 0:
+            expect(decl_get_asm_placement(decl)).to_equal("")
+
+describe "Memory Layout Attributes":
+    it "retains @repr(C) on a parsed struct":
+        step("Parse a C representation decorator and inspect struct attributes")
+        val module = parse_and_build_module("@repr(C)\nstruct Register:\n    value: u32\n", "repr_c.spl")
+        expect(parser_has_errors()).to_equal(false)
+        expect(module.structs.contains("Register")).to_equal(true)
+        if module.structs.contains("Register"):
+            val layout = parse_layout_attrs(module.structs["Register"].attributes)
+            expect(layout.layout_kind).to_equal(TypeLayoutKind.C)
+
+    it "marks a packed struct in the flat declaration arena":
+        step("Parse width-annotated fields under @packed")
+        val decl = parse_named_decl("@packed\nstruct Flags:\n    ready: u32:1\n    reserved: u32:31\n", "packed_flags.spl", "Flags")
+        expect(decl).to_be_greater_than(-1)
+        if decl >= 0:
+            expect(decl_is_packed_at(decl)).to_equal(1)
+            expect(decl_get_field_bits(decl)).to_equal([1, 31])
+
+    it "records @align(16) on a function declaration":
+        step("Inspect the parsed function placement metadata")
+        val decl = parse_named_decl("@align(16)\nfn aligned():\n    pass\n", "aligned_fn.spl", "aligned")
+        expect(decl).to_be_greater_than(-1)
+        if decl >= 0:
+            expect(decl_get_asm_placement(decl)).to_equal("align(16)")
+
+    it "executes bitwise operators as a control case":
+        step("Compare each operator with its fixed arithmetic result")
+        expect(6 & 3).to_equal(2)
+        expect(6 | 3).to_equal(7)
+        expect(6 ^ 3).to_equal(5)
+        expect(1 << 4).to_equal(16)
+        expect(-8 >> 1).to_equal(-4)
+
+    it "recognizes @align attribute":
+        val decl = parse_named_decl("@align(32)\nfn aligned32():\n    pass\n", "align32_check.spl", "aligned32")
+        expect(decl).to_be_greater_than(-1)
+        if decl >= 0:
+            expect(decl_get_asm_placement(decl)).to_equal("align(32)")
+
+    it "recognizes @packed attribute":
+        val decl = parse_named_decl("@packed\nstruct Header:\n    tag: u32:8\n    len: u32:24\n", "packed_header_check.spl", "Header")
+        expect(decl).to_be_greater_than(-1)
+        if decl >= 0:
+            expect(decl_is_packed_at(decl)).to_equal(1)
+            expect(decl_get_field_bits(decl)).to_equal([8, 24])
+
+    it "recognizes @repr attribute":
+        val module = parse_and_build_module("@repr(C)\nstruct CReg:\n    data: u32\n", "repr_c_check.spl")
+        expect(parser_has_errors()).to_equal(false)
+        expect(module.structs.contains("CReg")).to_equal(true)
+        if module.structs.contains("CReg"):
+            val layout = parse_layout_attrs(module.structs["CReg"].attributes)
+            expect(layout.layout_kind).to_equal(TypeLayoutKind.C)
+
+describe "Bitfield Syntax":
+    it "recognizes the bitfield declaration in the module AST":
+        step("Parse a bitfield with an explicit backing type")
+        val module = parse_and_build_module("bitfield ControlReg(u32):\n    ready: u1\n    mode: u3\n", "bitfield_decl.spl")
+        expect(parser_has_errors()).to_equal(false)
+        expect(module.bitfields.contains("ControlReg")).to_equal(true)
+
+    it "retains the bit widths of bitfield members":
+        step("Inspect the flat declaration field-width vector")
+        val decl = parse_named_decl("bitfield ControlReg(u32):\n    ready: u1\n    mode: u3\n", "bitfield_widths.spl", "ControlReg")
+        expect(decl).to_be_greater_than(-1)
+        if decl >= 0:
+            expect(decl_get_field_bits(decl)).to_equal([-1, 1, 3])
+
+    it "parses bitfield structure":
+        val module = parse_and_build_module("bitfield StatusReg(u16):\n    busy: u1\n    err: u1\n", "bitfield_struct_check.spl")
+        expect(parser_has_errors()).to_equal(false)
+        expect(module.bitfields.contains("StatusReg")).to_equal(true)
+
+    it "recognizes bitfield field widths":
+        val decl = parse_named_decl("bitfield StatusReg(u16):\n    busy: u1\n    err: u1\n", "bitfield_kw_check.spl", "StatusReg")
+        expect(decl).to_be_greater_than(-1)
+        if decl >= 0:
+            expect(decl_get_field_bits(decl)).to_equal([-1, 1, 1])
+
+describe "Address Syntax":
+    it "retains a fixed address on a register declaration":
+        step("Parse a fixed-address binding and inspect the address fact")
+        val module = parse_and_build_module("val REG: u32 @ 0x40000000 = 0\n", "fixed_address.spl")
+        expect(parser_has_errors()).to_equal(false)
+        expect(module.constants.contains("REG")).to_equal(true)
+        if module.constants.contains("REG"):
+            expect(module.constants["REG"].has_fixed_address).to_equal(true)
+            expect(module.constants["REG"].fixed_address).to_equal(0x40000000)
+
+    it "parses @ address syntax":
+        val module = parse_and_build_module("val UART0: u32 @ 0x10000000 = 0\n", "uart0_addr_check.spl")
+        expect(parser_has_errors()).to_equal(false)
+        expect(module.constants.contains("UART0")).to_equal(true)
+        if module.constants.contains("UART0"):
+            expect(module.constants["UART0"].has_fixed_address).to_equal(true)
+            expect(module.constants["UART0"].fixed_address).to_equal(0x10000000)
+
+describe "Static Assert":
+    it "records the authored static assertion as a compile-time node":
+        step("Parse static assert and inspect the module assertion list")
+        val module = parse_and_build_module("static assert 4 == 4\n", "static_assert.spl")
+        expect(parser_has_errors()).to_equal(false)
+        expect(module.static_asserts.len()).to_equal(1)
+
+    it "recognizes static assert":
+        val module = parse_and_build_module("static assert 8 == 8\n", "static_assert_check.spl")
+        expect(parser_has_errors()).to_equal(false)
+        expect(module.static_asserts.len()).to_equal(1)
+
+describe "Const Functions":
+    it "marks a parsed const fn as compile-time callable":
+        step("Parse a const function and inspect its declaration flag")
+        val decl = parse_named_decl("const fn compute() -> i64:\n    4\n", "const_fn.spl", "compute")
+        expect(decl).to_be_greater_than(-1)
+        if decl >= 0:
+            expect(decl_get_is_comptime(decl)).to_equal(true)
+
+    it "recognizes non-const fn is not compile-time callable":
+        val decl = parse_named_decl("fn normal() -> i64:\n    4\n", "normal_fn.spl", "normal")
+        expect(decl).to_be_greater_than(-1)
+        if decl >= 0:
+            expect(decl_get_is_comptime(decl)).to_equal(false)

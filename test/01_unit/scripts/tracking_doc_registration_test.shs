@@ -1,0 +1,228 @@
+#!/bin/sh
+# Filesystem fixtures exercise the production registration owner, never a copy.
+set -eu
+repo=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+guard=$repo/scripts/check/check-tracking-doc-registration.shs
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT HUP INT TERM
+bug=$tmp/doc/08_tracking/bug
+todo=$tmp/doc/08_tracking/todo
+mkdir -p "$bug/nested" "$todo"
+cat > "$bug/bug_db.sdn" <<'EOF'
+bugs |id, severity, status, title, file, line, reproducible_by, created_at, updated_at, valid|
+    registered, P2, open, "fixture, with comma", src/fixture.spl, 1, NONE, 2026-09-21, 2026-09-21, true
+EOF
+cat > "$todo/todo_db.sdn" <<'EOF'
+todos |id, keyword, area, priority, description, file, line, issue, blocked, status, valid|
+    7, TODO, test, P2, "source-only task", src/fixture.spl, 5, , "", open, true
+EOF
+printf '# Registered fixture\nStatus: OPEN\n' > "$bug/registered.md"
+passed=0
+expect() {
+    label=$1; want=$2; token=$3
+    rc=0; sh "$guard" --root "$tmp" > "$tmp/out" 2>&1 || rc=$?
+    [ "$rc" -eq "$want" ] && grep -F "$token" "$tmp/out" >/dev/null || {
+        echo "FAIL $label expected=$want actual=$rc token=$token"; cat "$tmp/out"; exit 1;
+    }
+    passed=$((passed+1))
+}
+expect source-only-todo-valid 0 'PASS — rows=2'
+printf '# Plain open\nStatus: open\n' > "$bug/nested/missing.md"
+expect recursive-plain-open 1 'unregistered-bug-document'
+printf '# Blocked\nStatus: BLOCKED pending host\n' > "$bug/nested/missing.md"
+expect blocked-is-unresolved 1 'unregistered-bug-document'
+printf '# Not a lifecycle record\nStatus: opened input handle\n' > "$bug/nested/missing.md"
+expect token-boundary 0 'PASS — rows=2'
+printf '# Tutorial\n```text\nStatus: OPEN\n```\n' > "$bug/nested/missing.md"
+expect fenced-example-ignored 0 'PASS — rows=2'
+printf '# Pending task\nStatus: in-progress\n' > "$todo/pending.md"
+expect todo-orphan 1 'unregistered-todo-document'
+printf '    8, TODO, test, P2, "curated task", doc/08_tracking/todo/pending.md, 1, , "", blocked, true\n' >> "$todo/todo_db.sdn"
+expect curated-todo-registered 0 'PASS — rows=3'
+printf '# Blocked task\nStatus: BLOCKED pending hardware\n' > "$todo/blocked.md"
+printf '    10, TODO, test, P2, "blocked task", doc/08_tracking/todo/blocked.md, 1, , "", open, true\n' >> "$todo/todo_db.sdn"
+expect blocked-todo-status-mismatch 1 'todo-status-mismatch'
+awk 'index($0,"    10, TODO,")==1 { print "    10, TODO, test, P2, \"blocked task\", doc/08_tracking/todo/blocked.md, 1, , \"\", blocked, true"; next } { print }' "$todo/todo_db.sdn" > "$todo/todo_db.tmp"
+mv "$todo/todo_db.tmp" "$todo/todo_db.sdn"
+expect blocked-todo-needs-blocker 1 'todo-blocker-missing'
+awk 'index($0,"    10, TODO,")==1 { print "    10, TODO, test, P2, \"blocked task\", doc/08_tracking/todo/blocked.md, 1, , \"pending-hardware\", blocked, true"; next } { print }' "$todo/todo_db.sdn" > "$todo/todo_db.tmp"
+mv "$todo/todo_db.tmp" "$todo/todo_db.sdn"
+expect blocked-todo-registered 0 'PASS — rows=4'
+printf '# Marker-only task\n# TODO: execute retained fixture\n' > "$todo/marker.md"
+expect marker-needs-triage 1 'todo-marker-without-row'
+printf '# Historical note without lifecycle or marker\n' > "$todo/marker.md"
+printf '    missing_doc, P2, open, fixture, src/fixture.spl, 1, NONE, 2026-09-21, 2026-09-21, true\n' >> "$bug/bug_db.sdn"
+expect reverse-document-link 1 'bug-row-without-exact-document'
+printf '# Missing doc\nStatus: OPEN\n' > "$bug/missing_doc.md"
+expect reverse-link-repaired 0 'PASS — rows=5'
+printf '    alias_2026_09_21, P2, open, alias, src/fixture.spl, 1, NONE, 2026-09-21, 2026-09-21, true\n' >> "$bug/bug_db.sdn"
+printf '# Date spelling\nStatus: OPEN\n' > "$bug/alias_2026-09-21.md"
+expect date-spelling-does-not-register 1 'candidate-id=alias_2026_09_21'
+mv "$bug/alias_2026-09-21.md" "$bug/alias_2026_09_21.md"
+expect exact-date-identity 0 'PASS — rows=6'
+printf '    check_stage3_recovery_authority_arity_drift_2026_09_17, P1, fixed, canonical, src/fixture.spl, 1, NONE, 2026-09-17, 2026-09-18, true\n' >> "$bug/bug_db.sdn"
+printf '# Reviewed alias\nStatus: OPEN\n' > "$bug/check_stage3_recovery_authority_arity_drift_2026-09-17.md"
+expect explicit-semantic-alias 0 'PASS — rows=7'
+# Explicit release-maintenance aliases require exact reviewed pairs (not date normalization).
+printf '    cold_hir_diagnostic_helper_closure_2026_10_11, P1, open, reviewed, src/fixture.spl, 1, NONE, 2026-09-21, 2026-09-21, true\n' >> "$bug/bug_db.sdn"
+printf '# Reviewed release alias\nStatus: OPEN\n' > "$bug/cold_hir_diagnostic_helper_closure_2026-10-11.md"
+printf '    hir_shard_worker_alloc_failure_2026_10_27, P0, open, reviewed, src/fixture.spl, 1, NONE, 2026-09-21, 2026-09-21, true\n' >> "$bug/bug_db.sdn"
+printf '# Reviewed release alias\nStatus: OPEN\n' > "$bug/hir_shard_worker_alloc_failure_2026-10-27.md"
+printf '    jit_silent_interpreter_fallback_on_unresolved_extern_2026_11_03, P1, open, reviewed, src/fixture.spl, 1, NONE, 2026-09-21, 2026-09-21, true\n' >> "$bug/bug_db.sdn"
+printf '# Reviewed release alias\nStatus: OPEN\n' > "$bug/jit_silent_interpreter_fallback_on_unresolved_extern_2026-11-03.md"
+printf '    object_format_from_host_not_target_2026_10_26, P1, open, reviewed, src/fixture.spl, 1, NONE, 2026-09-21, 2026-09-21, true\n' >> "$bug/bug_db.sdn"
+printf '# Reviewed release alias\nStatus: OPEN\n' > "$bug/object_format_from_host_not_target_2026-10-26.md"
+printf '    BUG-RELEASE-PHASE3-ROUTE-CONTRACT-20261011, P1, open, reviewed, src/fixture.spl, 1, NONE, 2026-09-21, 2026-09-21, true\n' >> "$bug/bug_db.sdn"
+printf '# Reviewed release alias\nStatus: OPEN\n' > "$bug/release_phase3_route_contract_2026-10-11.md"
+printf '    BUG-STAGE3-RESUME-SOURCE-POLICY-20261011, P1, open, reviewed, src/fixture.spl, 1, NONE, 2026-09-21, 2026-09-21, true\n' >> "$bug/bug_db.sdn"
+printf '# Reviewed release alias\nStatus: OPEN\n' > "$bug/stage3_resume_source_policy_2026-10-11.md"
+expect release-reviewed-semantic-aliases 0 'PASS — rows=13'
+  printf '    BUG-BOOTSTRAP-FROZEN-PLUGIN-SCOPE-20261011, P1, open, reviewed, src/fixture.spl, 1, NONE, 2026-09-21, 2026-09-21, true\n' >> "$bug/bug_db.sdn"
+  printf '# Reviewed release alias\nStatus: OPEN\n' > "$bug/bootstrap_frozen_plugin_source_scope_2026-10-11.md"
+  printf '    BUG-GNU-PHASE2-HOST-ALIAS-LINK-20261027, P2, open, reviewed, src/fixture.spl, 1, NONE, 2026-09-21, 2026-09-21, true\n' >> "$bug/bug_db.sdn"
+  printf '# Reviewed release alias\nStatus: OPEN\n' > "$bug/gnu_phase2_host_alias_coff_link_2026_10_27.md"
+  printf '    BUG-HIR-FORWARDING-EXTRACTOR-20261011, P2, open, reviewed, src/fixture.spl, 1, NONE, 2026-09-21, 2026-09-21, true\n' >> "$bug/bug_db.sdn"
+  printf '# Reviewed release alias\nStatus: OPEN\n' > "$bug/cache_hir_stage3_extraction_boundary_2026-10-11.md"
+  printf '    BUG-MIR-ENUM-FIELD-RECEIVER-20261010, P1, open, reviewed, src/fixture.spl, 1, NONE, 2026-09-21, 2026-09-21, true\n' >> "$bug/bug_db.sdn"
+  printf '# Reviewed release alias\nStatus: OPEN\n' > "$bug/enum_field_receiver_80030_2026-10-10.md"
+  printf '    BUG-MIR-OPTION-NIL-ARM-STALE-PRODUCER-20261010, P1, open, reviewed, src/fixture.spl, 1, NONE, 2026-09-21, 2026-09-21, true\n' >> "$bug/bug_db.sdn"
+  printf '# Reviewed release alias\nStatus: OPEN\n' > "$bug/optional_nil_arm_stale_producer_2026-10-10.md"
+  printf '    BUG-MODULE-STATIC-REGISTER-ARRAY-INFERENCE-20261011, P1, open, reviewed, src/fixture.spl, 1, NONE, 2026-09-21, 2026-09-21, true\n' >> "$bug/bug_db.sdn"
+  printf '# Reviewed release alias\nStatus: OPEN\n' > "$bug/module_static_register_array_inference_2026-10-11.md"
+  printf '    BUG-NATIVE-NESTED-STRUCT-NIL-COPY-20261016, P2, open, reviewed, src/fixture.spl, 1, NONE, 2026-09-21, 2026-09-21, true\n' >> "$bug/bug_db.sdn"
+  printf '# Reviewed release alias\nStatus: OPEN\n' > "$bug/native_nested_struct_nil_copy_2026_10_16.md"
+  printf '    BUG-NATIVE-RESULT-CHAR-UNWRAP-20261017, P2, open, reviewed, src/fixture.spl, 1, NONE, 2026-09-21, 2026-09-21, true\n' >> "$bug/bug_db.sdn"
+  printf '# Reviewed release alias\nStatus: OPEN\n' > "$bug/native_result_char_unwrap_2026_10_17.md"
+  printf '    BUG-NATIVE-U8-TO-I64-TEXT-DISPATCH-20261017, P2, open, reviewed, src/fixture.spl, 1, NONE, 2026-09-21, 2026-09-21, true\n' >> "$bug/bug_db.sdn"
+  printf '# Reviewed release alias\nStatus: OPEN\n' > "$bug/native_u8_to_i64_text_dispatch_2026_10_17.md"
+  printf '    BUG-PHASE1-BDD-NEGATED-MATCHERS-20261011, P2, open, reviewed, src/fixture.spl, 1, NONE, 2026-09-21, 2026-09-21, true\n' >> "$bug/bug_db.sdn"
+  printf '# Reviewed release alias\nStatus: OPEN\n' > "$bug/phase1_bdd_negated_matcher_cached_producer_20261011.md"
+  printf '    BUG-RT-TUPLE-LEN-UNBACKED-SEED-20261102, P2, open, reviewed, src/fixture.spl, 1, NONE, 2026-09-21, 2026-09-21, true\n' >> "$bug/bug_db.sdn"
+  printf '# Reviewed release alias\nStatus: OPEN\n' > "$bug/rt_tuple_len_unbacked_seed_2026-11-02.md"
+  printf '    BUG-SCV-BOOTSTRAP-COMPOSITION-SCOPE-20261011, P1, open, reviewed, src/fixture.spl, 1, NONE, 2026-09-21, 2026-09-21, true\n' >> "$bug/bug_db.sdn"
+  printf '# Reviewed release alias\nStatus: OPEN\n' > "$bug/scv_bootstrap_composition_scope_2026-10-11.md"
+  printf '    BUG-WIN-HIR-WORKER-DIAGNOSTICS-20261010, P1, open, reviewed, src/fixture.spl, 1, NONE, 2026-09-21, 2026-09-21, true\n' >> "$bug/bug_db.sdn"
+  printf '# Reviewed release alias\nStatus: OPEN\n' > "$bug/windows_hir_worker_diagnostics_2026-10-10.md"
+  printf '    llvm_loader_optional_receiver_2026_11_03, P1, open, reviewed, src/fixture.spl, 1, NONE, 2026-09-21, 2026-09-21, true\n' >> "$bug/bug_db.sdn"
+  printf '# Reviewed release alias\nStatus: OPEN\n' > "$bug/llvm_loader_optional_receiver_2026-11-03.md"
+  printf '    mir_unannotated_collection_element_type_lost_2026_10_20, P2, open, reviewed, src/fixture.spl, 1, NONE, 2026-09-21, 2026-09-21, true\n' >> "$bug/bug_db.sdn"
+  printf '# Reviewed release alias\nStatus: OPEN\n' > "$bug/mir_unannotated_collection_element_type_lost_2026-10-20.md"
+  printf '    native-result-ok-record-inference-20261018, P2, open, reviewed, src/fixture.spl, 1, NONE, 2026-09-21, 2026-09-21, true\n' >> "$bug/bug_db.sdn"
+  printf '# Reviewed release alias\nStatus: OPEN\n' > "$bug/native_result_ok_record_inference_2026-10-18.md"
+  printf '    native_raw_integer_optional_presence_2026_10_26, P2, open, reviewed, src/fixture.spl, 1, NONE, 2026-09-21, 2026-09-21, true\n' >> "$bug/bug_db.sdn"
+  printf '# Reviewed release alias\nStatus: OPEN\n' > "$bug/native_inventory_decimal_optional_2026_10_26.md"
+  printf '    option_generic_inner_collapses_below_named_base_2026_10_20, P2, open, reviewed, src/fixture.spl, 1, NONE, 2026-09-21, 2026-09-21, true\n' >> "$bug/bug_db.sdn"
+  printf '# Reviewed release alias\nStatus: OPEN\n' > "$bug/option_generic_inner_collapses_below_named_base_2026-10-20.md"
+  printf '    positional_brace_dict_payload_parsed_as_struct_field_2026_10_20, P2, open, reviewed, src/fixture.spl, 1, NONE, 2026-09-21, 2026-09-21, true\n' >> "$bug/bug_db.sdn"
+  printf '# Reviewed release alias\nStatus: OPEN\n' > "$bug/positional_brace_dict_payload_parsed_as_struct_field_2026-10-20.md"
+  printf '    query-native-array-tail-range-20261016, P2, open, reviewed, src/fixture.spl, 1, NONE, 2026-09-21, 2026-09-21, true\n' >> "$bug/bug_db.sdn"
+  printf '# Reviewed release alias\nStatus: OPEN\n' > "$bug/query_native_array_tail_range_2026_10_16.md"
+  printf '    query-native-trim-end-dot-20261016, P2, open, reviewed, src/fixture.spl, 1, NONE, 2026-09-21, 2026-09-21, true\n' >> "$bug/bug_db.sdn"
+  printf '# Reviewed release alias\nStatus: OPEN\n' > "$bug/query_native_trim_end_dot_2026_10_16.md"
+  printf '    release_stage1_native_build_worker_sigsegv_2026_10_20, P1, open, reviewed, src/fixture.spl, 1, NONE, 2026-09-21, 2026-09-21, true\n' >> "$bug/bug_db.sdn"
+  printf '# Reviewed release alias\nStatus: OPEN\n' > "$bug/release_stage1_native_build_worker_sigsegv_2026-10-20.md"
+  printf '    retained_manual_system_link_old_seed_abi_2026_10_25, P2, open, reviewed, src/fixture.spl, 1, NONE, 2026-09-21, 2026-09-21, true\n' >> "$bug/bug_db.sdn"
+  printf '# Reviewed release alias\nStatus: OPEN\n' > "$bug/p4_retained_manual_route_2026_10_25.md"
+  printf '    source_manifest_membership_unicode_byte_slice_2026_11_14, P2, open, reviewed, src/fixture.spl, 1, NONE, 2026-09-21, 2026-09-21, true\n' >> "$bug/bug_db.sdn"
+  printf '# Reviewed release alias\nStatus: OPEN\n' > "$bug/source_manifest_membership_unicode_byte_slice_2026-11-14.md"
+  printf '    ssa_write_count_quadratic_scan_2026_10_25, P2, open, reviewed, src/fixture.spl, 1, NONE, 2026-09-21, 2026-09-21, true\n' >> "$bug/bug_db.sdn"
+  printf '# Reviewed release alias\nStatus: OPEN\n' > "$bug/ssa_write_count_quadratic_scan_2026-10-25.md"
+  printf '    strict-field-forwarding-opt-in-20261027, P2, open, reviewed, src/fixture.spl, 1, NONE, 2026-09-21, 2026-09-21, true\n' >> "$bug/bug_db.sdn"
+  printf '# Reviewed release alias\nStatus: OPEN\n' > "$bug/strict_field_forwarding_opt_in_workaround_2026-10-27.md"
+  expect release-explicit-header-aliases 0 'PASS — rows=39'
+  printf '    armv7_windows_backend_plugin_target_rejected_2026_10_26, P2, open, reviewed, src/fixture.spl, 1, NONE, 2026-09-21, 2026-09-21, true\n' >> "$bug/bug_db.sdn"
+  printf '# Reviewed release alias\nStatus: OPEN\n' > "$bug/armv7_windows_backend_plugin_target_rejected_2026-10-26.md"
+  printf '    bootstrap_full_inventory_truncated_after_tool_failure_2026_10_12, P1, open, reviewed, src/fixture.spl, 1, NONE, 2026-09-21, 2026-09-21, true\n' >> "$bug/bug_db.sdn"
+  printf '# Reviewed release alias\nStatus: OPEN\n' > "$bug/bootstrap_full_inventory_truncated_after_tool_failure_2026-10-12.md"
+  printf '    bootstrap_preflight_pass_not_retained_or_resume_bound_2026_09_21, P0, open, reviewed, src/fixture.spl, 1, NONE, 2026-09-21, 2026-09-21, true\n' >> "$bug/bug_db.sdn"
+  printf '# Reviewed release alias\nStatus: OPEN\n' > "$bug/bootstrap_preflight_pass_not_retained_or_resume_bound_2026-09-21.md"
+  printf '    bootstrap_repository_full_tests_json_false_pass_2026_09_21, P1, open, reviewed, src/fixture.spl, 1, NONE, 2026-09-21, 2026-09-21, true\n' >> "$bug/bug_db.sdn"
+  printf '# Reviewed release alias\nStatus: OPEN\n' > "$bug/bootstrap_repository_full_tests_json_false_pass_2026-09-21.md"
+  printf '    convnodes_retained_file_result_tuple_u64_2026_10_25, P2, open, reviewed, src/fixture.spl, 1, NONE, 2026-09-21, 2026-09-21, true\n' >> "$bug/bug_db.sdn"
+  printf '# Reviewed release alias\nStatus: OPEN\n' > "$bug/convnodes_retained_file_result_tuple_u64_2026-10-25.md"
+  printf '    core_c_archive_failure_diagnostics_2026_10_12, P1, open, reviewed, src/fixture.spl, 1, NONE, 2026-09-21, 2026-09-21, true\n' >> "$bug/bug_db.sdn"
+  printf '# Reviewed release alias\nStatus: OPEN\n' > "$bug/core_c_archive_failure_diagnostics_2026-10-12.md"
+  printf '    cross_target_link_no_runtime_2026_10_26, P2, open, reviewed, src/fixture.spl, 1, NONE, 2026-09-21, 2026-09-21, true\n' >> "$bug/bug_db.sdn"
+  printf '# Reviewed release alias\nStatus: OPEN\n' > "$bug/cross_target_link_no_runtime_2026-10-26.md"
+  printf '    hir_cache_never_hits_header_rejected_2026_10_26, P2, open, reviewed, src/fixture.spl, 1, NONE, 2026-09-21, 2026-09-21, true\n' >> "$bug/bug_db.sdn"
+  printf '# Reviewed release alias\nStatus: OPEN\n' > "$bug/hir_cache_never_hits_header_rejected_2026-10-26.md"
+  printf '    hir_shard_claim_failure_blocks_ledger_2026_10_27, P0, open, reviewed, src/fixture.spl, 1, NONE, 2026-09-21, 2026-09-21, true\n' >> "$bug/bug_db.sdn"
+  printf '# Reviewed release alias\nStatus: OPEN\n' > "$bug/hir_shard_claim_failure_blocks_ledger_2026-10-27.md"
+  printf '    indcall_try_then_member_2026_10_25, P2, open, reviewed, src/fixture.spl, 1, NONE, 2026-09-21, 2026-09-21, true\n' >> "$bug/bug_db.sdn"
+  printf '# Reviewed release alias\nStatus: OPEN\n' > "$bug/indcall_try_then_member_2026-10-25.md"
+  printf '    mir_json_quadratic_identity_allocation_2026_10_12, P1, open, reviewed, src/fixture.spl, 1, NONE, 2026-09-21, 2026-09-21, true\n' >> "$bug/bug_db.sdn"
+  printf '# Reviewed release alias\nStatus: OPEN\n' > "$bug/mir_json_quadratic_identity_allocation_2026-10-12.md"
+  printf '    mono_preflight_schema_pin_and_mirror_drift_2026_10_27, P2, open, reviewed, src/fixture.spl, 1, NONE, 2026-09-21, 2026-09-21, true\n' >> "$bug/bug_db.sdn"
+  printf '# Reviewed release alias\nStatus: OPEN\n' > "$bug/mono_preflight_schema_pin_and_mirror_drift_2026-10-27.md"
+  printf '    native_optional_payload_owner_dispatch_2026_10_26, P2, open, reviewed, src/fixture.spl, 1, NONE, 2026-09-21, 2026-09-21, true\n' >> "$bug/bug_db.sdn"
+  printf '# Reviewed release alias\nStatus: OPEN\n' > "$bug/native_optional_payload_owner_dispatch_2026-10-26.md"
+  printf '    native_u8_array_ne_compares_reference_2026_10_25, P2, open, reviewed, src/fixture.spl, 1, NONE, 2026-09-21, 2026-09-21, true\n' >> "$bug/bug_db.sdn"
+  printf '# Reviewed release alias\nStatus: OPEN\n' > "$bug/native_u8_array_ne_compares_reference_2026-10-25.md"
+  printf '    parse_fibers_every_file_errors_2026_10_27, P1, open, reviewed, src/fixture.spl, 1, NONE, 2026-09-21, 2026-09-21, true\n' >> "$bug/bug_db.sdn"
+  printf '# Reviewed release alias\nStatus: OPEN\n' > "$bug/parse_fibers_every_file_errors_2026-10-27.md"
+  printf '    puresql_native_mir_failures_2026_10_25, P2, open, reviewed, src/fixture.spl, 1, NONE, 2026-09-21, 2026-09-21, true\n' >> "$bug/bug_db.sdn"
+  printf '# Reviewed release alias\nStatus: OPEN\n' > "$bug/puresql_native_mir_failures_2026-10-25.md"
+  printf '    rt_text_slice_cp_index_quadratic_scv_prime_hang_2026_11_12, P0, open, reviewed, src/fixture.spl, 1, NONE, 2026-09-21, 2026-09-21, true\n' >> "$bug/bug_db.sdn"
+  printf '# Reviewed release alias\nStatus: OPEN\n' > "$bug/rt_text_slice_cp_index_quadratic_scv_prime_hang_2026-11-12.md"
+  printf '    seed_hir_getter_setter_forwarding_dejit_2026_10_26, P1, open, reviewed, src/fixture.spl, 1, NONE, 2026-09-21, 2026-09-21, true\n' >> "$bug/bug_db.sdn"
+  printf '# Reviewed release alias\nStatus: OPEN\n' > "$bug/seed_hir_getter_setter_forwarding_dejit_2026-10-26.md"
+  printf '    seed_setter_forwarding_silent_noop_2026_10_26, P0, open, reviewed, src/fixture.spl, 1, NONE, 2026-09-21, 2026-09-21, true\n' >> "$bug/bug_db.sdn"
+  printf '# Reviewed release alias\nStatus: OPEN\n' > "$bug/seed_setter_forwarding_silent_noop_2026-10-26.md"
+  printf '    seed_trait_alias_forwarding_unsupported_2026_10_26, P1, open, reviewed, src/fixture.spl, 1, NONE, 2026-09-21, 2026-09-21, true\n' >> "$bug/bug_db.sdn"
+  printf '# Reviewed release alias\nStatus: OPEN\n' > "$bug/seed_trait_alias_forwarding_unsupported_2026-10-26.md"
+  printf '    self_hosted_rc1_hir_codec_segv_native_build_2026_10_11, P1, open, reviewed, src/fixture.spl, 1, NONE, 2026-09-21, 2026-09-21, true\n' >> "$bug/bug_db.sdn"
+  printf '# Reviewed release alias\nStatus: OPEN\n' > "$bug/self_hosted_rc1_hir_codec_segv_native_build_2026-10-11.md"
+  printf '    stage2_compiler_mcp_entry_native_build_blocked_2026_11_11, P1, open, reviewed, src/fixture.spl, 1, NONE, 2026-09-21, 2026-09-21, true\n' >> "$bug/bug_db.sdn"
+  printf '# Reviewed release alias\nStatus: OPEN\n' > "$bug/stage2_compiler_mcp_entry_native_build_blocked_2026-11-11.md"
+  printf '    stage2_exit127_llvm_mingw_path_dll_clash_2026_10_26, P2, open, reviewed, src/fixture.spl, 1, NONE, 2026-09-21, 2026-09-21, true\n' >> "$bug/bug_db.sdn"
+  printf '# Reviewed release alias\nStatus: OPEN\n' > "$bug/stage2_exit127_llvm_mingw_path_dll_clash_2026-10-26.md"
+  printf '    stage2_mir_shard_flat_pool_text_len_minus1_2026_10_22, P2, open, reviewed, src/fixture.spl, 1, NONE, 2026-09-21, 2026-09-21, true\n' >> "$bug/bug_db.sdn"
+  printf '# Reviewed release alias\nStatus: OPEN\n' > "$bug/stage2_mir_shard_flat_pool_text_len_minus1_2026-10-22.md"
+  printf '    stage2_module_global_assign_no_binding_2026_11_01, P1, open, reviewed, src/fixture.spl, 1, NONE, 2026-09-21, 2026-09-21, true\n' >> "$bug/bug_db.sdn"
+  printf '# Reviewed release alias\nStatus: OPEN\n' > "$bug/stage2_module_global_assign_no_binding_2026-11-01.md"
+  printf '    workaround_annotation_malformed_refresh_fails_2026_10_27, P1, open, reviewed, src/fixture.spl, 1, NONE, 2026-09-21, 2026-09-21, true\n' >> "$bug/bug_db.sdn"
+  printf '# Reviewed release alias\nStatus: OPEN\n' > "$bug/workaround_annotation_malformed_refresh_fails_2026-10-27.md"
+expect release-reviewed-normalized-aliases 0 'PASS — rows=65'
+printf '    check_stage3_recovery_authority_arity_drift_2026-09-17, P3, open, duplicate, src/fixture.spl, 1, NONE, 2026-09-17, 2026-09-21, true\n' >> "$bug/bug_db.sdn"
+expect semantic-alias-duplicate 1 'duplicate-bug-semantic-id'
+printf '    9, TODO, test, P2, broken, unquoted, comma, src/fixture.spl, 1, , "", open, true\n' >> "$todo/todo_db.sdn"
+expect malformed-width 1 'malformed-row'
+printf '\nbugs_active |id, severity, status, title, file, line, reproducible_by, created_at, updated_at, valid|\n    registered, P2, open, duplicate, src/fixture.spl, 1, NONE, 2026-09-21, 2026-09-21, true\n' >> "$bug/bug_db.sdn"
+expect cross-table-duplicate 1 'duplicate-bug-id'
+mv "$todo/todo_db.sdn" "$todo/missing.sdn"
+expect missing-db-is-error 2 'ERROR — nothing was checked (missing db'
+# Anchored by the reviewed blocker text rather than a numeric TODO id: the id
+# a row lands on shifts by +/-N every time an earlier row is inserted or
+# removed by an unrelated rebase (measured drift 322->323 after one main
+# rebase), so pinning to an id here is brittle and unrelated to what this
+# fixture actually verifies -- that a specific, known-blocked TODO carries
+# its reviewed blocker text and status. Matching on the blocker text keeps
+# the same guarantee (row exists, is TODO, is blocked=true with that exact
+# blocker) without depending on row order.
+expect_repo_todo_blocked() {
+    label=$1; blocker=$2
+    line=$(grep -F ", \"$blocker\", blocked, true" "$repo/doc/08_tracking/todo/todo_db.sdn") || {
+        echo "FAIL $label missing a blocked TODO with blocker: $blocker"; exit 1;
+    }
+    printf '%s\n' "$line" | grep -Eq '^    [0-9]+, TODO,' || {
+        echo "FAIL $label row with blocker '$blocker' is not a TODO row: $line"; exit 1;
+    }
+    passed=$((passed+1))
+}
+expect_repo_todo_closed() {
+    label=$1; note=$2
+    line=$(grep -F "$note" "$repo/doc/08_tracking/todo/todo_db.sdn" | grep -F ", closed, true") || {
+        echo "FAIL $label missing a closed TODO with evidence: $note"; exit 1;
+    }
+    printf '%s\n' "$line" | grep -Eq '^    [0-9]+, TODO,' || {
+        echo "FAIL $label row with evidence '$note' is not a TODO row: $line"; exit 1;
+    }
+    passed=$((passed+1))
+}
+expect_repo_todo_blocked image-markdown-blocked 'release admission pending an admitted self-hosted runtime and retained verification/performance receipts'
+expect_repo_todo_blocked qrb2210-drm-kms-blocked 'physical QRB2210 display-controller kernel owner is absent'
+expect_repo_todo_blocked qrb2210-physical-blocked 'physical QRB2210 SimpleOS driver bring-up and an attached UNO Q are unavailable'
+expect_repo_todo_closed macos-receipt-closed 'DARWIN_RESOURCE_SCOPE_PASS'
+expect_repo_todo_blocked windows-receipt-blocked 'prepared Windows qualification host is unavailable'
+expect_repo_todo_blocked three-arch-qemu-blocked 'structural admission exists but no live three-architecture QEMU run was authorized'
+echo "PASS tracking registration: $passed fixtures"

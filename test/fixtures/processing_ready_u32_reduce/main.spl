@@ -1,0 +1,89 @@
+"""Host profile control for typed optional projection and one ready reduction ticket."""
+
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.processing_execution_v1.{
+    ProcessingObservation, ProcessingTakeDisposition, processing_tickets_match
+}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.common.processing.db_join_u32_ir.{ProcessingDbJoinU32Column}
+use std.common.processing.prepared_cpu.{ProcessingCpuOutput}
+use std.gc_async_mut.io.vulkan_sffi.{vulkan_init, vulkan_shutdown}
+use std.gc_async_mut.processing.configured_sosix.{ConfiguredSosixProcessingExecutor, ProcessingDeviceEvidence}
+use std.gc_async_mut.processing.dataframe_u32_reduce.{
+    processing_submit_u32_reduce_by_ready, processing_submit_u32_reduce_ready
+}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+use std.gc_async_mut.processing.ready_sosix_v1.{processing_ready_direct_v1}
+use std.nogc_sync_mut.io_runtime.{get_args}
+
+struct Quote:
+    ordinal: i64
+    offer: u32?
+
+var projected_order: i64 = 0
+
+fn project(quote: Quote) -> u32?:
+    projected_order = projected_order * 10 + quote.ordinal
+    quote.offer
+
+fn main() -> i64:
+    val session = SosixCapabilityRef(slot: 31u32, generation: 1u32)
+    val arguments = get_args()
+    if arguments.contains("--expect-cuda_hybrid") and arguments.contains("--expect-vulkan_hybrid"):
+        return 21
+    val profile = if arguments.contains("--expect-cuda_hybrid"): ProcessingBackendProfile.CudaHybrid
+        elif arguments.contains("--expect-vulkan_hybrid"): ProcessingBackendProfile.VulkanHybrid
+        else: ProcessingBackendProfile.CpuReference
+    val vulkan = profile == ProcessingBackendProfile.VulkanHybrid
+    if vulkan and not vulkan_init(): return 22
+    var owner = ConfiguredSosixProcessingExecutor.open(session, profile, 5u32).unwrap()
+    val scope = processing_ready_direct_v1(owner).unwrap()
+    val operations = scope.operations
+    val maximum = 0xffffffffu32
+    val invalid = ProcessingDbJoinU32Column(values: [maximum], present: [])
+    match processing_submit_u32_reduce_ready(operations, invalid):
+        case Err(reason):
+            if reason != "db-reduce-validity-length-mismatch": return 1
+        case Ok(_): return 2
+
+    val quotes = [Quote(ordinal: 1, offer: Some(maximum)), Quote(ordinal: 2, offer: None),
+        Quote(ordinal: 3, offer: Some(maximum)), Quote(ordinal: 4, offer: Some(0u32))]
+    var stage = processing_submit_u32_reduce_by_ready(operations, quotes, project).unwrap()
+    if projected_order != 1234: return 3
+    val ticket = stage.ticket()
+    if ticket.operation.generation != 1u32: return 4
+    match stage.observe():
+        case Ok(ProcessingObservation.Terminal(receipt)):
+            if not processing_tickets_match(receipt.ticket, ticket): return 5
+        case _: return 5
+    val reduced = stage.take().unwrap()
+    if not processing_tickets_match(reduced.completion.ticket, ticket): return 6
+    if reduced.origin != ProcessingBackendOrigin.Host or reduced.completion.completion.transferred != 32u64:
+        return 7
+    match reduced.device:
+        case ProcessingDeviceEvidence.NoDevice: pass
+        case _: return 8
+    if reduced.device_readback_bytes.unwrap() != 0u64: return 9
+    val summary = reduced.summary
+    if summary.row_count != 4 or summary.present_count != 3 or summary.sum.unwrap() != 8589934590u64:
+        return 10
+    if summary.minimum.unwrap() != 0u32 or summary.maximum.unwrap() != maximum: return 11
+    if projected_order != 1234 or stage.take().is_ok() or stage.observe().is_ok(): return 12
+
+    val missing = ProcessingDbJoinU32Column(values: [maximum], present: [false])
+    var revoked = processing_submit_u32_reduce_ready(operations, missing).unwrap()
+    val revoked_ticket = revoked.ticket()
+    if revoked_ticket.operation.generation != 2u32 or not scope.revoke(): return 13
+    match revoked.take_with_disposition():
+        case ProcessingTakeDisposition.Retained(reason):
+            if reason != "processing-ready-access-revoked": return 14
+        case _: return 15
+    val retired = owner.take_result(revoked_ticket).unwrap()
+    match retired.output:
+        case ProcessingCpuOutput.ReduceU32(absent):
+            if absent.row_count != 1 or absent.present_count != 0 or absent.sum.?: return 16
+        case _: return 17
+    if not owner.shutdown(): return 18
+    if vulkan and not vulkan_shutdown(): return 23
+    print("PASS ready optional U32 projection, typed reduction receipts, and supervisor retirement")
+    0

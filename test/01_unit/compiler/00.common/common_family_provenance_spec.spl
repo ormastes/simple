@@ -1,0 +1,63 @@
+"""
+## Overview
+
+Common modules inherit pointer defaults without selecting an allocating GC
+runtime family. The symmetric boundary warning example matches enforcement.
+
+## Purpose and audience
+
+Compiler maintainers checking family classification and source examples.
+Requirements: REQ-COMMON-GC-DIAG-001, reused from the existing GC diagnostics
+specification. Design: preserve Gc pointer mode and correct inherited provenance.
+
+## Preconditions
+
+Use the selected pure-Simple runtime and this source tree in interpreter mode.
+No external service or GC backend is required; all calls use real compiler APIs.
+
+## Operator workflow
+
+Run this spec with --mode=interpreter --no-db. Require three executed examples
+with no failures, skips, blocked cases, or dropped cases. Inspect the inherited
+config, then direct and prefixed family predicates, then the actual warning.
+
+## Expected results and troubleshooting
+
+Common retains Gc mode but has source default and explicit false. It belongs
+to neither GC nor NoGC runtime families and is not an allocating family.
+GC-to-NoGC import reports one symmetric boundary warning. A failure of that
+warning does not authorize relaxing the boundary policy or tagging the case.
+
+## Evidence limits
+
+The P1 diagnostic reports MC/DC absent; focused results do not qualify native
+production or the whole suite. The accepted runtime-family tier-defaults ADR
+defines common as tier-neutral with no allocation policy.
+"""
+use std.spec.{describe, it, expect, step}
+use compiler.common.gc_config.{gc_mode_from_family_prefix, is_gc_family, is_nogc_family, is_allocating_family}
+use compiler.semantics.gc_boundary_check.{check_gc_boundary_imports}
+
+# @req REQ-COMMON-GC-DIAG-001
+# @manual-file: folded
+describe "Neutral common family provenance":
+    it "inherits the GC pointer default without explicit module provenance":
+        # @req REQ-COMMON-GC-DIAG-001
+        step("Read actual common family configuration")
+        val config = gc_mode_from_family_prefix("common.text")
+        expect(config.is_gc()).to_equal(true)
+        expect(config.explicit).to_equal(false)
+        expect(config.source).to_equal("default")
+    it "keeps direct and prefixed common modules outside allocating families":
+        # @req REQ-COMMON-GC-DIAG-001
+        step("Classify the direct, std, and lib common module paths")
+        for path in ["common.text", "std.common.text", "lib.common.text"]:
+            expect(is_gc_family(path)).to_equal(false)
+            expect(is_nogc_family(path)).to_equal(false)
+            expect(is_allocating_family(path)).to_equal(false)
+    it "retains the symmetric GC to NoGC boundary warning from the source example":
+        # @req REQ-COMMON-GC-DIAG-001
+        step("Run the actual semantic checker on the previously stale example")
+        val warnings = check_gc_boundary_imports("gc_async_mut.task", ["nogc_sync_mut.fs"])
+        expect(warnings.len()).to_equal(1)
+        expect(warnings[0].message).to_contain("imports no-gc family")

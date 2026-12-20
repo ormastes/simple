@@ -1,0 +1,39 @@
+"""
+## Purpose and audience
+Purpose: Reproducer for bug process_session_enumeration_errors_report_empty_2026_11_15.
+Session enumeration used to skip EVERY failed getsid and treat any readdir NULL
+as end-of-directory, so EACCES/EIO produced a "successful" empty member count.
+Only ESRCH (entry vanished) is benign. This spec pins the fixed source shape in
+src/runtime/runtime_process_tree.c; it goes red if the blanket skip returns.
+Native acceptance (src/runtime/test/process_enumeration_failure_selfcheck.c
+with injected EACCES/EIO, plus macOS/FreeBSD native runs) remains the real criterion.
+Audience: runtime/process maintainers.
+"""
+# @cover src/runtime/runtime_process_tree.c
+
+use std.spec.*
+
+extern fn rt_file_read_text(path: text) -> text?
+
+fn read_source_text(path: text) -> text:
+    match rt_file_read_text(path):
+        case Some(content): content
+        case None: ""
+
+describe "Process session enumeration propagates inspection errors":
+    it "resets errno before readdir and returns a NULL-with-errno as an error":
+        step("Verify Linux readdir loop distinguishes end-of-directory from failure")
+        val src = read_source_text("src/runtime/runtime_process_tree.c")
+        expect(src.len() > 0).to_equal(true)
+        expect(src).to_contain("errno = 0;\n        entry = readdir(proc);")
+        expect(src).to_contain("if (saved) {\n                free(list);\n                closedir(proc);\n                return -(int64_t)saved;")
+
+    it "skips only ESRCH from getsid and fails on every other errno (Linux and macOS)":
+        step("Verify both getsid sites continue only on ESRCH and propagate otherwise")
+        val src = read_source_text("src/runtime/runtime_process_tree.c")
+        val linux_parts = src.split("pid_t sid = getsid(pid);")
+        expect(linux_parts.len()).to_equal(2)
+        expect(linux_parts[1]).to_contain("if (saved == ESRCH) continue;\n            free(list);\n            closedir(proc);\n            return ptree_errno_result(saved);")
+        val mac_parts = src.split("pid_t sid = getsid(pids[i]);")
+        expect(mac_parts.len()).to_equal(2)
+        expect(mac_parts[1]).to_contain("if (saved == ESRCH) continue;\n                free(list);\n                free(pids);\n                return ptree_errno_result(saved);")

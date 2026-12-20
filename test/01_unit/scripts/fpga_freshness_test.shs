@@ -1,0 +1,53 @@
+#!/bin/sh
+# Run only the production freshness calls, without probing tools or hardware.
+set -eu
+cd "$(dirname "$0")/../../.."
+. scripts/check/riscv-fpga-preflight-common.shs
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+pass() { echo "PASS $1"; }
+fail() { echo "FAIL $1"; failures=$((failures + 1)); }
+info() { echo "$1"; }
+checks=0
+check() {
+    failures=0
+    . "$scratch/call" >"$scratch/output"
+    if [ "$failures" -ne "$1" ] || ! grep -Fxq "$2" "$scratch/output"; then
+        cat "$scratch/output" >&2
+        exit 1
+    fi
+    checks=$((checks+1))
+}
+for arch in rv32 rv64; do
+    script=scripts/check/check-riscv-fpga-simpleos-preflight.shs
+    if [ "$arch" = rv64 ]; then script=scripts/check/check-riscv64-fpga-simpleos-preflight.shs; fi
+    sed -n '/^preflight_bitstream_freshness /,/^[^\\]*$/p' "$script" >"$scratch/call"
+    bit="$scratch/$arch test.bit"
+    export "${arch}_bit=$bit"
+    echo test >"$bit"
+    touch -t 202501010000 "$bit"
+    inputs='product_core product_wb external_ddr k26_pl wb64_axi'
+    for key in $inputs; do
+        path="$scratch/$arch $key.vhd"
+        export "${arch}_${key}_vhdl=$path"
+        echo test >"$path"
+        touch -r "$bit" "$path"
+    done
+    check 0 "${arch}_fpga_dependencies_checked=5"
+    for key in $inputs; do
+        path="$scratch/$arch $key.vhd"
+        touch -t 202501010001 "$path"
+        check 1 "${arch}_fpga_newer_input=$path"
+        touch -t 202412312359 "$path"
+    done
+    check 0 "PASS ${arch}_fpga_bitstream_freshness"
+    : >"$path"
+    check 1 "${arch}_fpga_missing_input=$path"
+    rm "$path"
+    check 1 "${arch}_fpga_bitstream_reason=missing-or-empty-input"
+    mkdir "$path"
+    check 1 "${arch}_fpga_missing_input=$path"
+    rm "$bit"
+    check 1 "${arch}_fpga_bitstream_reason=missing-or-empty-bitstream"
+done
+echo "PASS $checks FPGA freshness controls"

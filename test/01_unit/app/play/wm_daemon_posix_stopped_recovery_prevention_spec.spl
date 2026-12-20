@@ -1,0 +1,36 @@
+"""
+## Purpose and audience
+Purpose: Prevention checks for `wm_daemon_posix_stopped_recovery_2026-11-30`
+ensuring standalone core-C `rt_process_kill` retains SIGKILL escalation,
+reap-on-kill, and ESRCH false return, and `wm_daemon_decide_kill_recovery`
+never unlinks a live lock if a kill fails to terminate the PID.
+Audience: hosted compositor, daemon SDK, and runtime maintainers.
+"""
+
+use std.spec.*
+use app.play.wm_daemon_ensure.{
+    wm_daemon_decide_kill_recovery, WmKillRecoveryCheck
+}
+use std.nogc_sync_mut.io.file_ops.{file_read}
+
+describe "WM daemon POSIX SIGSTOP recovery prevention":
+    it "preserves SIGKILL escalation and waitpid reap in standalone core-C rt_process_kill":
+        val src = file_read("src/runtime/runtime_process.c") ?? ""
+        expect(src).to_contain("bool rt_process_kill(int64_t pid)")
+        expect(src).to_contain("kill((pid_t)pid, SIGTERM)")
+        expect(src).to_contain("kill((pid_t)pid, SIGKILL)")
+        expect(src).to_contain("waitpid((pid_t)pid, &status, 0)")
+
+    it "keeps runtime_c_twin_allowlist synchronized with benign rt_process_kill contract":
+        val allowlist = file_read("scripts/check/runtime_c_twin_allowlist.txt") ?? ""
+        expect(allowlist).to_contain("rt_process_kill\truntime,runtime_process\truntime\tbenign\t")
+
+    it "guards lock removal when pid stays alive after kill attempt":
+        val d = wm_daemon_decide_kill_recovery(WmKillRecoveryCheck(
+            pid_alive_before: true,
+            kill_ok: false,
+            pid_alive_after: true
+        ))
+        expect(d.allow_unlink_lock).to_equal(false)
+        expect(d.allow_relaunch).to_equal(false)
+        expect(d.status_marker).to_equal("unhealthy-kill-still-alive")

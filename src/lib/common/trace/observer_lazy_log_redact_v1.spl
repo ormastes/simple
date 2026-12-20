@@ -1,0 +1,684 @@
+# MDSOC: feature dimension
+# D9 lazy log payload descriptor + D14 4-layer redaction pipeline (OBS plan).
+#
+# Provides:
+# - D9 LazyLogDescriptorV1 with fail-closed purity validation (rejects io/mut/ffi)
+#   and lazy materialization gated by log mask enablement
+# - D14 4-layer redaction pipeline:
+#     Layer 1: FieldName
+#     Layer 2: SecretTokenPattern
+#     Layer 3: BoundaryTier (InternalTrace / ProcessBoundary / ExternalExport)
+#     Layer 4: EmergencyFallback
+# - Deterministic sorted SDN export (redacted_log_record_to_sdn / redacted_log_records_to_sdn)
+
+use std.common.trace.observer_contract_v1.{TraceFailureV1}
+use std.common.trace.observer_memory_aspect_v1.{D6_REDACTED_MARKER_V1}
+
+pub const LAZY_LOG_REDACT_SCHEMA_V1: i64 = 1
+pub const MAX_LOG_FIELDS_V1: i64 = 128
+pub const DEFAULT_MAX_SAFE_PAYLOAD_BYTES_V1: i64 = 4096
+pub const D14_REDACTED_MARKER_V1: text = D6_REDACTED_MARKER_V1
+pub const D14_EMERGENCY_MARKER_V1: text = "[REDACTED:EMERGENCY_FALLBACK]"
+
+pub enum LogEffectKindV1:
+    Pure
+    Io
+    Mut
+    Ffi
+
+pub enum LazyLogLevelV1:
+    Trace
+    Debug
+    Info
+    Warn
+    Error
+    Fatal
+    Off
+
+pub enum LogPayloadStateV1:
+    Deferred
+    Materialized
+    Skipped
+    Rejected
+
+pub enum RedactionLayerV1:
+    FieldName
+    SecretTokenPattern
+    BoundaryTier
+    EmergencyFallback
+
+pub enum RedactionBoundaryTierV1:
+    InternalTrace
+    ProcessBoundary
+    ExternalExport
+
+pub fn log_effect_kind_name_v1(kind: LogEffectKindV1) -> text:
+    match kind:
+        case LogEffectKindV1.Pure: "pure"
+        case LogEffectKindV1.Io: "io"
+        case LogEffectKindV1.Mut: "mut"
+        case LogEffectKindV1.Ffi: "ffi"
+
+pub fn lazy_log_level_name_v1(level: LazyLogLevelV1) -> text:
+    match level:
+        case LazyLogLevelV1.Trace: "trace"
+        case LazyLogLevelV1.Debug: "debug"
+        case LazyLogLevelV1.Info: "info"
+        case LazyLogLevelV1.Warn: "warn"
+        case LazyLogLevelV1.Error: "error"
+        case LazyLogLevelV1.Fatal: "fatal"
+        case LazyLogLevelV1.Off: "off"
+
+pub fn log_payload_state_name_v1(state: LogPayloadStateV1) -> text:
+    match state:
+        case LogPayloadStateV1.Deferred: "deferred"
+        case LogPayloadStateV1.Materialized: "materialized"
+        case LogPayloadStateV1.Skipped: "skipped"
+        case LogPayloadStateV1.Rejected: "rejected"
+
+pub fn redaction_layer_name_v1(layer: RedactionLayerV1) -> text:
+    match layer:
+        case RedactionLayerV1.FieldName: "field_name"
+        case RedactionLayerV1.SecretTokenPattern: "secret_token_pattern"
+        case RedactionLayerV1.BoundaryTier: "boundary_tier"
+        case RedactionLayerV1.EmergencyFallback: "emergency_fallback"
+
+pub fn boundary_tier_name_v1(tier: RedactionBoundaryTierV1) -> text:
+    match tier:
+        case RedactionBoundaryTierV1.InternalTrace: "internal_trace"
+        case RedactionBoundaryTierV1.ProcessBoundary: "process_boundary"
+        case RedactionBoundaryTierV1.ExternalExport: "external_export"
+
+pub struct LogFieldV1:
+    field_name: text
+    field_value: text
+
+# @allow(primitive_api): D9 lazy log descriptor exposes u64 log_id alongside domain enums and text fields
+pub struct LazyLogDescriptorV1:
+    log_id: u64
+    subsystem: text
+    level: LazyLogLevelV1
+    payload_expr: text
+    effect_markers: [text]
+    declared_effects: [LogEffectKindV1]
+    fields: [LogFieldV1]
+    state: LogPayloadStateV1
+
+# @allow(primitive_api): D14 redaction policy configures case_insensitive, max_safe_payload_bytes, and force_emergency_fallback
+pub struct FourLayerRedactionPolicyV1:
+    sensitive_field_fragments: [text]
+    boundary_pii_fragments: [text]
+    external_allowlisted_fields: [text]
+    token_prefixes: [text]
+    emergency_markers: [text]
+    replacement: text
+    emergency_replacement: text
+    max_safe_payload_bytes: i64
+    case_insensitive: bool
+    force_emergency_fallback: bool
+
+# @allow(primitive_api): D14 redaction result exposes u64 redaction_count alongside redacted text/fields and triggered layers
+pub struct RedactionResultV1:
+    redacted_text: text
+    redacted_fields: [LogFieldV1]
+    triggered_layers: [RedactionLayerV1]
+    redaction_count: u64
+
+# @allow(primitive_api): D9/D14 redacted log record exposes u64 log_id and redaction_count for boundary emission
+pub struct RedactedLogRecordV1:
+    log_id: u64
+    subsystem: text
+    level: LazyLogLevelV1
+    state: LogPayloadStateV1
+    boundary_tier: RedactionBoundaryTierV1
+    payload: text
+    fields: [LogFieldV1]
+    triggered_layers: [RedactionLayerV1]
+    redaction_count: u64
+
+# ---------------------------------------------------------------------------
+# Pure ASCII byte helpers (strictly byte-family: byte_len/byte_at/substring)
+# ---------------------------------------------------------------------------
+
+fn _ascii_lower_byte_v1(b: i64) -> i64:
+    if b >= 65 and b <= 90:
+        return b + 32
+    b
+
+fn _ascii_lower_text_v1(s: text) -> text:
+    val n = s.byte_len()
+    var out = ""
+    var seg_start = 0
+    var i = 0
+    while i < n:
+        val b = s.byte_at(i) as i64
+        if b >= 65 and b <= 90:
+            if i > seg_start:
+                out = out + s.substring(seg_start, i)
+            out = out + _lower_ascii_char_v1(b + 32)
+            seg_start = i + 1
+        i = i + 1
+    if seg_start < n:
+        out = out + s.substring(seg_start, n)
+    out
+
+fn _lower_ascii_char_v1(b: i64) -> text:
+    val table = "abcdefghijklmnopqrstuvwxyz"
+    val idx = b - 97
+    if idx >= 0 and idx < 26:
+        return table.substring(idx, idx + 1)
+    ""
+
+fn _bytes_match_at_v1(haystack: text, offset: i64, needle: text, case_insensitive: bool) -> bool:
+    val h_len = haystack.byte_len()
+    val n_len = needle.byte_len()
+    if n_len == 0 or offset < 0 or offset + n_len > h_len:
+        return false
+    var j = 0
+    while j < n_len:
+        val hb = haystack.byte_at(offset + j) as i64
+        val nb = needle.byte_at(j) as i64
+        val left = if case_insensitive: _ascii_lower_byte_v1(hb) else: hb
+        val right = if case_insensitive: _ascii_lower_byte_v1(nb) else: nb
+        if left != right:
+            return false
+        j = j + 1
+    true
+
+fn _find_bytes_from_v1(haystack: text, needle: text, start_offset: i64, case_insensitive: bool) -> i64:
+    val h_len = haystack.byte_len()
+    val n_len = needle.byte_len()
+    if n_len == 0 or n_len > h_len or start_offset < 0:
+        return -1
+    var i = start_offset
+    while i <= h_len - n_len:
+        if _bytes_match_at_v1(haystack, i, needle, case_insensitive):
+            return i
+        i = i + 1
+    -1
+
+fn _contains_bytes_v1(haystack: text, needle: text, case_insensitive: bool) -> bool:
+    _find_bytes_from_v1(haystack, needle, 0, case_insensitive) >= 0
+
+fn _text_cmp_bytes_v1(left: text, right: text) -> i64:
+    val l_len = left.byte_len()
+    val r_len = right.byte_len()
+    val min_len = if l_len < r_len: l_len else: r_len
+    var i = 0
+    while i < min_len:
+        val lb = left.byte_at(i) as i64
+        val rb = right.byte_at(i) as i64
+        if lb < rb: return -1
+        if lb > rb: return 1
+        i = i + 1
+    if l_len < r_len: return -1
+    if l_len > r_len: return 1
+    0
+
+fn _is_delim_byte_v1(b: i64) -> bool:
+    b == 32 or b == 9 or b == 10 or b == 13 or b == 44 or b == 59 or b == 34 or b == 39 or b == 41 or b == 93 or b == 125
+
+fn _is_hex_byte_v1(b: i64) -> bool:
+    (b >= 48 and b <= 57) or (b >= 65 and b <= 70) or (b >= 97 and b <= 102)
+
+fn _is_ident_byte_v1(b: i64) -> bool:
+    (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95 or b == 45 or b == 46
+
+fn _sort_fields_v1(fields: [LogFieldV1]) -> [LogFieldV1]:
+    var sorted: [LogFieldV1] = []
+    for item in fields:
+        sorted.push(item)
+    var i = 1
+    while i < sorted.len():
+        val current = sorted[i]
+        var j = i - 1
+        while j >= 0 and _text_cmp_bytes_v1(sorted[j].field_name, current.field_name) > 0:
+            sorted[j + 1] = sorted[j]
+            j = j - 1
+        sorted[j + 1] = current
+        i = i + 1
+    sorted
+
+fn _sort_records_v1(records: [RedactedLogRecordV1]) -> [RedactedLogRecordV1]:
+    var sorted: [RedactedLogRecordV1] = []
+    for item in records:
+        sorted.push(item)
+    var i = 1
+    while i < sorted.len():
+        val current = sorted[i]
+        var j = i - 1
+        while j >= 0 and sorted[j].log_id > current.log_id:
+            sorted[j + 1] = sorted[j]
+            j = j - 1
+        sorted[j + 1] = current
+        i = i + 1
+    sorted
+
+fn _push_unique_layer_v1(layers: [RedactionLayerV1], layer: RedactionLayerV1) -> [RedactionLayerV1]:
+    for existing in layers:
+        if existing == layer:
+            return layers
+    var next = layers
+    next.push(layer)
+    next
+
+fn _list_contains_fragment_v1(haystack: text, fragments: [text], case_insensitive: bool) -> bool:
+    for frag in fragments:
+        if frag != "" and _contains_bytes_v1(haystack, frag, case_insensitive):
+            return true
+    false
+
+fn _list_has_exact_v1(items: [text], target: text, case_insensitive: bool) -> bool:
+    val t_cmp = if case_insensitive: _ascii_lower_text_v1(target) else: target
+    for item in items:
+        val i_cmp = if case_insensitive: _ascii_lower_text_v1(item) else: item
+        if i_cmp == t_cmp:
+            return true
+    false
+
+# ---------------------------------------------------------------------------
+# D9 Lazy Log Descriptor & Fail-Closed Purity Validation
+# ---------------------------------------------------------------------------
+
+fn _is_pure_marker_text_v1(marker: text) -> bool:
+    val lowered = _ascii_lower_text_v1(marker)
+    lowered == "pure" or lowered == "effect:pure"
+
+fn _expr_contains_impure_marker_v1(expr: text) -> bool:
+    val impure_tokens = [
+        "@io", "@mut", "@ffi",
+        "[io]", "[mut]", "[ffi]",
+        "io:", "mut:", "ffi:",
+        "effect:io", "effect:mut", "effect:ffi",
+        "impure(", "extern ", "rt_"
+    ]
+    for tok in impure_tokens:
+        if _contains_bytes_v1(expr, tok, true):
+            return true
+    false
+
+pub fn validate_lazy_log_purity_v1(desc: LazyLogDescriptorV1) -> Result<LogEffectKindV1, TraceFailureV1>:
+    if desc.log_id == 0u64 or desc.subsystem == "" or desc.payload_expr == "":
+        return Err(TraceFailureV1.InvalidArgument)
+    if desc.fields.len() > MAX_LOG_FIELDS_V1:
+        return Err(TraceFailureV1.ResourceExhausted)
+    if desc.state == LogPayloadStateV1.Rejected:
+        return Err(TraceFailureV1.UnsupportedProfile)
+    for eff in desc.declared_effects:
+        match eff:
+            case LogEffectKindV1.Pure: ()
+            case LogEffectKindV1.Io: return Err(TraceFailureV1.UnsupportedProfile)
+            case LogEffectKindV1.Mut: return Err(TraceFailureV1.UnsupportedProfile)
+            case LogEffectKindV1.Ffi: return Err(TraceFailureV1.UnsupportedProfile)
+    for marker in desc.effect_markers:
+        if marker != "" and not _is_pure_marker_text_v1(marker):
+            return Err(TraceFailureV1.UnsupportedProfile)
+    if _expr_contains_impure_marker_v1(desc.payload_expr):
+        return Err(TraceFailureV1.UnsupportedProfile)
+    for f in desc.fields:
+        if f.field_name == "":
+            return Err(TraceFailureV1.InvalidArgument)
+        if _expr_contains_impure_marker_v1(f.field_value):
+            return Err(TraceFailureV1.UnsupportedProfile)
+    Ok(LogEffectKindV1.Pure)
+
+# @allow(primitive_api): constructor accepts u64 log_id for D9 lazy log descriptor creation
+pub fn create_lazy_log_descriptor_v1(
+    log_id: u64,
+    subsystem: text,
+    level: LazyLogLevelV1,
+    payload_expr: text,
+    effect_markers: [text],
+    declared_effects: [LogEffectKindV1],
+    fields: [LogFieldV1]
+) -> Result<LazyLogDescriptorV1, TraceFailureV1>:
+    val candidate = LazyLogDescriptorV1(
+        log_id: log_id,
+        subsystem: subsystem,
+        level: level,
+        payload_expr: payload_expr,
+        effect_markers: effect_markers,
+        declared_effects: declared_effects,
+        fields: fields,
+        state: LogPayloadStateV1.Deferred
+    )
+    validate_lazy_log_purity_v1(candidate)?
+    Ok(candidate)
+
+# ---------------------------------------------------------------------------
+# D14 4-Layer Redaction Policy & Pipeline
+# ---------------------------------------------------------------------------
+
+pub fn default_d14_redaction_policy_v1() -> FourLayerRedactionPolicyV1:
+    FourLayerRedactionPolicyV1(
+        sensitive_field_fragments: [
+            "token", "secret", "password", "passwd", "api_key", "apikey",
+            "auth", "credential", "private_key", "key"
+        ],
+        boundary_pii_fragments: [
+            "email", "session", "cookie", "address", "user_id", "ip"
+        ],
+        external_allowlisted_fields: [
+            "subsystem", "status", "code", "kind", "domain", "count", "duration_ms"
+        ],
+        token_prefixes: [
+            "Bearer ", "Basic ", "sk-", "sk_live_", "sk_test_", "pk_live_",
+            "ghp_", "gho_", "github_pat_", "AKIA", "xoxb-", "xoxp_", "eyJ",
+            "-----BEGIN "
+        ],
+        emergency_markers: [
+            "bearer ", "password", "secret", "-----begin", "ghp_",
+            "github_pat_", "sk_live_", "sk_test_", "akia", "eyj"
+        ],
+        replacement: D14_REDACTED_MARKER_V1,
+        emergency_replacement: D14_EMERGENCY_MARKER_V1,
+        max_safe_payload_bytes: DEFAULT_MAX_SAFE_PAYLOAD_BYTES_V1,
+        case_insensitive: true,
+        force_emergency_fallback: false
+    )
+
+fn _scrub_inline_key_values_v1(input: text, fragments: [text], replacement: text, case_insensitive: bool) -> (text, i64):
+    val n = input.byte_len()
+    var out = ""
+    var seg_start = 0
+    var hits = 0
+    var i = 0
+    while i < n:
+        val b = input.byte_at(i) as i64
+        if b == 61 or b == 58:
+            # Find preceding identifier start
+            var k_start = i - 1
+            while k_start >= 0 and _is_ident_byte_v1(input.byte_at(k_start) as i64):
+                k_start = k_start - 1
+            k_start = k_start + 1
+            if k_start < i:
+                val key_slice = input.substring(k_start, i)
+                if _list_contains_fragment_v1(key_slice, fragments, case_insensitive):
+                    var v_start = i + 1
+                    while v_start < n and (input.byte_at(v_start) as i64) == 32:
+                        v_start = v_start + 1
+                    var v_end = v_start
+                    while v_end < n and not _is_delim_byte_v1(input.byte_at(v_end) as i64):
+                        v_end = v_end + 1
+                    if v_end > v_start:
+                        out = out + input.substring(seg_start, v_start) + replacement
+                        seg_start = v_end
+                        hits = hits + 1
+                        i = v_end
+                        continue
+        i = i + 1
+    if seg_start < n:
+        out = out + input.substring(seg_start, n)
+    (out, hits)
+
+fn _scrub_token_patterns_v1(input: text, prefixes: [text], replacement: text) -> (text, i64):
+    var current = input
+    var hits = 0
+    for prefix in prefixes:
+        val p_len = prefix.byte_len()
+        if p_len == 0:
+            continue
+        var rebuilt = ""
+        var pos = 0
+        val c_len = current.byte_len()
+        while pos < c_len:
+            val found = _find_bytes_from_v1(current, prefix, pos, false)
+            if found < 0:
+                rebuilt = rebuilt + current.substring(pos, c_len)
+                break
+            rebuilt = rebuilt + current.substring(pos, found)
+            var tok_end = found + p_len
+            while tok_end < c_len and not _is_delim_byte_v1(current.byte_at(tok_end) as i64):
+                tok_end = tok_end + 1
+            rebuilt = rebuilt + replacement
+            hits = hits + 1
+            pos = tok_end
+        current = rebuilt
+    (current, hits)
+
+fn _scrub_long_hex_and_paths_v1(input: text, scrub_paths: bool, scrub_emails: bool, replacement: text) -> (text, i64):
+    var current = input
+    var hits = 0
+
+    if scrub_paths:
+        val path_prefixes = ["/home/", "/Users/", "C:\\Users\\"]
+        val res_p = _scrub_token_patterns_v1(current, path_prefixes, replacement)
+        current = res_p.0
+        hits = hits + res_p.1
+
+    if scrub_emails:
+        val n_e = current.byte_len()
+        var out_e = ""
+        var seg_e = 0
+        var i = 0
+        while i < n_e:
+            if (current.byte_at(i) as i64) == 64:
+                var left = i - 1
+                while left >= 0 and _is_ident_byte_v1(current.byte_at(left) as i64):
+                    left = left - 1
+                left = left + 1
+                var right = i + 1
+                while right < n_e and _is_ident_byte_v1(current.byte_at(right) as i64):
+                    right = right + 1
+                if left < i and right > i + 1:
+                    out_e = out_e + current.substring(seg_e, left) + replacement
+                    seg_e = right
+                    hits = hits + 1
+                    i = right
+                    continue
+            i = i + 1
+        if seg_e < n_e:
+            out_e = out_e + current.substring(seg_e, n_e)
+        current = out_e
+
+    # Scrub high-entropy hex strings >= 32 hex bytes
+    val n_h = current.byte_len()
+    var out_h = ""
+    var seg_h = 0
+    var idx = 0
+    while idx < n_h:
+        if _is_hex_byte_v1(current.byte_at(idx) as i64):
+            var end_h = idx
+            while end_h < n_h and _is_hex_byte_v1(current.byte_at(end_h) as i64):
+                end_h = end_h + 1
+            if end_h - idx >= 32:
+                out_h = out_h + current.substring(seg_h, idx) + replacement
+                seg_h = end_h
+                hits = hits + 1
+            idx = end_h
+        else:
+            idx = idx + 1
+    if seg_h < n_h:
+        out_h = out_h + current.substring(seg_h, n_h)
+    (out_h, hits)
+
+fn _emergency_check_triggered_v1(text_val: text, policy: FourLayerRedactionPolicyV1) -> bool:
+    if policy.force_emergency_fallback:
+        return true
+    if policy.replacement == "" or policy.emergency_replacement == "":
+        return true
+    if policy.max_safe_payload_bytes <= 0 or text_val.byte_len() > policy.max_safe_payload_bytes:
+        return true
+    if _list_contains_fragment_v1(text_val, policy.emergency_markers, true):
+        return true
+    false
+
+pub fn apply_four_layer_redaction_v1(
+    raw_text: text,
+    fields: [LogFieldV1],
+    policy: FourLayerRedactionPolicyV1,
+    tier: RedactionBoundaryTierV1
+) -> RedactionResultV1:
+    val replacement = if policy.replacement == "": D14_REDACTED_MARKER_V1 else: policy.replacement
+    val emergency_rep = if policy.emergency_replacement == "": D14_EMERGENCY_MARKER_V1 else: policy.emergency_replacement
+    var layers: [RedactionLayerV1] = []
+    var total_hits: i64 = 0
+
+    # Layer 1: FieldName
+    var l1_fields: [LogFieldV1] = []
+    for f in fields:
+        if _list_contains_fragment_v1(f.field_name, policy.sensitive_field_fragments, policy.case_insensitive):
+            l1_fields.push(LogFieldV1(field_name: f.field_name, field_value: replacement))
+            layers = _push_unique_layer_v1(layers, RedactionLayerV1.FieldName)
+            total_hits = total_hits + 1
+        else:
+            l1_fields.push(f)
+    val l1_text_res = _scrub_inline_key_values_v1(raw_text, policy.sensitive_field_fragments, replacement, policy.case_insensitive)
+    var cur_text = l1_text_res.0
+    if l1_text_res.1 > 0:
+        layers = _push_unique_layer_v1(layers, RedactionLayerV1.FieldName)
+        total_hits = total_hits + l1_text_res.1
+
+    # Layer 2: SecretTokenPattern
+    val l2_text_res = _scrub_token_patterns_v1(cur_text, policy.token_prefixes, replacement)
+    cur_text = l2_text_res.0
+    if l2_text_res.1 > 0:
+        layers = _push_unique_layer_v1(layers, RedactionLayerV1.SecretTokenPattern)
+        total_hits = total_hits + l2_text_res.1
+    var l2_fields: [LogFieldV1] = []
+    for f in l1_fields:
+        val f_res = _scrub_token_patterns_v1(f.field_value, policy.token_prefixes, replacement)
+        if f_res.1 > 0:
+            layers = _push_unique_layer_v1(layers, RedactionLayerV1.SecretTokenPattern)
+            total_hits = total_hits + f_res.1
+        l2_fields.push(LogFieldV1(field_name: f.field_name, field_value: f_res.0))
+
+    # Layer 3: BoundaryTier
+    var l3_fields: [LogFieldV1] = []
+    match tier:
+        case RedactionBoundaryTierV1.InternalTrace:
+            l3_fields = l2_fields
+        case RedactionBoundaryTierV1.ProcessBoundary:
+            val l3_t = _scrub_long_hex_and_paths_v1(cur_text, false, true, replacement)
+            cur_text = l3_t.0
+            if l3_t.1 > 0:
+                layers = _push_unique_layer_v1(layers, RedactionLayerV1.BoundaryTier)
+                total_hits = total_hits + l3_t.1
+            for f in l2_fields:
+                if _list_contains_fragment_v1(f.field_name, policy.boundary_pii_fragments, policy.case_insensitive):
+                    l3_fields.push(LogFieldV1(field_name: f.field_name, field_value: replacement))
+                    layers = _push_unique_layer_v1(layers, RedactionLayerV1.BoundaryTier)
+                    total_hits = total_hits + 1
+                else:
+                    val f_h = _scrub_long_hex_and_paths_v1(f.field_value, false, true, replacement)
+                    if f_h.1 > 0:
+                        layers = _push_unique_layer_v1(layers, RedactionLayerV1.BoundaryTier)
+                        total_hits = total_hits + f_h.1
+                    l3_fields.push(LogFieldV1(field_name: f.field_name, field_value: f_h.0))
+        case RedactionBoundaryTierV1.ExternalExport:
+            val l3_t = _scrub_long_hex_and_paths_v1(cur_text, true, true, replacement)
+            cur_text = l3_t.0
+            if l3_t.1 > 0:
+                layers = _push_unique_layer_v1(layers, RedactionLayerV1.BoundaryTier)
+                total_hits = total_hits + l3_t.1
+            for f in l2_fields:
+                val allowlisted = _list_has_exact_v1(policy.external_allowlisted_fields, f.field_name, policy.case_insensitive)
+                if not allowlisted:
+                    l3_fields.push(LogFieldV1(field_name: f.field_name, field_value: replacement))
+                    layers = _push_unique_layer_v1(layers, RedactionLayerV1.BoundaryTier)
+                    total_hits = total_hits + 1
+                else:
+                    val f_h = _scrub_long_hex_and_paths_v1(f.field_value, true, true, replacement)
+                    if f_h.1 > 0:
+                        layers = _push_unique_layer_v1(layers, RedactionLayerV1.BoundaryTier)
+                        total_hits = total_hits + f_h.1
+                    l3_fields.push(LogFieldV1(field_name: f.field_name, field_value: f_h.0))
+
+    # Layer 4: EmergencyFallback
+    var l4_fields: [LogFieldV1] = []
+    if _emergency_check_triggered_v1(cur_text, policy):
+        cur_text = emergency_rep
+        layers = _push_unique_layer_v1(layers, RedactionLayerV1.EmergencyFallback)
+        total_hits = total_hits + 1
+    for f in l3_fields:
+        if _emergency_check_triggered_v1(f.field_value, policy):
+            l4_fields.push(LogFieldV1(field_name: f.field_name, field_value: emergency_rep))
+            layers = _push_unique_layer_v1(layers, RedactionLayerV1.EmergencyFallback)
+            total_hits = total_hits + 1
+        else:
+            l4_fields.push(f)
+
+    RedactionResultV1(
+        redacted_text: cur_text,
+        redacted_fields: _sort_fields_v1(l4_fields),
+        triggered_layers: layers,
+        redaction_count: total_hits as u64
+    )
+
+# @allow(primitive_api): mask_enabled bool gates D9 lazy payload evaluation
+pub fn evaluate_lazy_log_v1(
+    desc: LazyLogDescriptorV1,
+    mask_enabled: bool,
+    policy: FourLayerRedactionPolicyV1,
+    tier: RedactionBoundaryTierV1
+) -> Result<RedactedLogRecordV1, TraceFailureV1>:
+    validate_lazy_log_purity_v1(desc)?
+    if not mask_enabled:
+        return Ok(RedactedLogRecordV1(
+            log_id: desc.log_id,
+            subsystem: desc.subsystem,
+            level: desc.level,
+            state: LogPayloadStateV1.Skipped,
+            boundary_tier: tier,
+            payload: "",
+            fields: [],
+            triggered_layers: [],
+            redaction_count: 0u64
+        ))
+    val redaction = apply_four_layer_redaction_v1(desc.payload_expr, desc.fields, policy, tier)
+    Ok(RedactedLogRecordV1(
+        log_id: desc.log_id,
+        subsystem: desc.subsystem,
+        level: desc.level,
+        state: LogPayloadStateV1.Materialized,
+        boundary_tier: tier,
+        payload: redaction.redacted_text,
+        fields: redaction.redacted_fields,
+        triggered_layers: redaction.triggered_layers,
+        redaction_count: redaction.redaction_count
+    ))
+
+# ---------------------------------------------------------------------------
+# Deterministic Sorted SDN Export
+# ---------------------------------------------------------------------------
+
+fn _render_single_log_record_sdn_v1(record: RedactedLogRecordV1, indent: text) -> text:
+    # Defense in depth: re-run 4-layer redaction at boundary serialization time.
+    val policy = default_d14_redaction_policy_v1()
+    val safe = if record.state == LogPayloadStateV1.Skipped:
+        RedactionResultV1(redacted_text: "", redacted_fields: [], triggered_layers: record.triggered_layers, redaction_count: record.redaction_count)
+    else:
+        apply_four_layer_redaction_v1(record.payload, record.fields, policy, record.boundary_tier)
+    val sorted_fields = _sort_fields_v1(safe.redacted_fields)
+    var out = indent + "log_id: " + record.log_id.to_string() + "\n" +
+        indent + "subsystem: " + record.subsystem + "\n" +
+        indent + "level: " + lazy_log_level_name_v1(record.level) + "\n" +
+        indent + "state: " + log_payload_state_name_v1(record.state) + "\n" +
+        indent + "boundary_tier: " + boundary_tier_name_v1(record.boundary_tier) + "\n" +
+        indent + "redaction_count: " + record.redaction_count.to_string() + "\n" +
+        indent + "payload: " + safe.redacted_text + "\n" +
+        indent + "triggered_layers:\n"
+    for layer in record.triggered_layers:
+        out = out + indent + "  - " + redaction_layer_name_v1(layer) + "\n"
+    out = out + indent + "fields:\n"
+    for f in sorted_fields:
+        out = out +
+            indent + "  - name: " + f.field_name + "\n" +
+            indent + "    value: " + f.field_value + "\n"
+    out
+
+pub fn redacted_log_record_to_sdn(record: RedactedLogRecordV1) -> text:
+    "redacted_log_record:\n" +
+        "  schema: " + LAZY_LOG_REDACT_SCHEMA_V1.to_string() + "\n" +
+        _render_single_log_record_sdn_v1(record, "  ")
+
+pub fn redacted_log_records_to_sdn(records: [RedactedLogRecordV1]) -> text:
+    val sorted = _sort_records_v1(records)
+    var out = "redacted_log_records:\n" +
+        "  schema: " + LAZY_LOG_REDACT_SCHEMA_V1.to_string() + "\n" +
+        "  record_count: " + sorted.len().to_string() + "\n" +
+        "  records:\n"
+    for rec in sorted:
+        val rendered = _render_single_log_record_sdn_v1(rec, "      ")
+        out = out + "    - " + rendered.substring(6, rendered.byte_len())
+    out

@@ -1,0 +1,50 @@
+use std.spec.{describe, it, expect}
+use common.c_parser.{parse_c_header, parse_c_header_with_defines}
+use common.c_parser.c_struct_parser.{c_integer_literal}
+
+describe "C header analysis":
+    it "forwards configuration into fields and retains numeric defines":
+        val header = "#ifdef DEVICE\n#define SIZE 0x10\ntypedef struct Packet {{ unsigned int kind:3; char *name; int samples[SIZE]; }} PacketAlias;\n#endif"
+        val parsed = parse_c_header_with_defines(header, {"DEVICE": "1"})
+        expect(parsed.errors.join(",")).to_equal("")
+        expect(parsed.defines.len()).to_equal(2)
+        expect(parsed.structs[0].name).to_equal("Packet")
+        val fields = parsed.structs[0].fields
+        expect(fields[0].c_type).to_equal("unsigned int")
+        expect(fields[0].bit_width).to_equal(3)
+        expect(fields[1].is_pointer).to_equal(true)
+        expect(fields[2].array_size).to_equal(16)
+        expect(parsed.typedefs[0].target_type).to_equal("struct Packet")
+        expect(parse_c_header(header).structs.len()).to_equal(0)
+    it "supports explicit enum values and automatic numbering":
+        val parsed = parse_c_header("typedef enum {{ NONE = -1, START, MASK = 0x20, NEXT }} State;")
+        expect(parsed.errors.join(",")).to_equal("")
+        expect(parsed.enums[0].name).to_equal("State")
+        expect(parsed.enums[0].values[1].value).to_equal(0)
+        expect(parsed.enums[0].values[3].value).to_equal(33)
+    it "distinguishes union and class declarations and access labels":
+        val parsed = parse_c_header("union Word {{ int i; float f; }}; class Item {{ public: int x, y; private: unsigned char z; }};")
+        expect(parsed.errors.join(",")).to_equal("")
+        expect(parsed.structs[0].is_union).to_equal(true)
+        expect(parsed.structs[1].is_class).to_equal(true)
+        expect(parsed.structs[1].fields[1].name).to_equal("y")
+        expect(parsed.structs[1].fields[2].c_type).to_equal("unsigned char")
+    it "reports malformed input instead of inventing a field layout":
+        expect(parse_c_header("struct X {{ int x;").errors.len()).to_be_greater_than(0)
+        expect(parse_c_header("struct Y {{ int x[unknown]; }};").errors.len()).to_be_greater_than(0)
+        expect(parse_c_header("typedef unsigned long Count;").typedefs[0].target_type).to_equal("unsigned long")
+
+describe "C integer suffix case":
+    it "rejects mixed long-long spelling even with unsigned modifiers":
+        for spelling in ["1lL", "1Ll", "0x1UlL", "02Llu", "3uLl", "4lLU"]:
+            val (valid, _) = c_integer_literal(spelling)
+            expect(valid).to_equal(false)
+
+    it "reports mixed suffixes in fields and enumerators":
+        expect(parse_c_header("struct X {{ int items[4lL]; }};").errors.len()).to_be_greater_than(0)
+        expect(parse_c_header("enum Y {{ VALUE = 0x1ULl }};").errors.len()).to_be_greater_than(0)
+
+    it "accepts unsigned in either case on either side of a matching pair":
+        val header = parse_c_header("enum Z {{ A = 1uLL, B = 02llU, C = 0x3Ull, D = 4LLu }};")
+        expect(header.errors.join(",")).to_equal("")
+        expect(header.enums[0].values[3].value).to_equal(4)

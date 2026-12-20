@@ -1,0 +1,39 @@
+# Parent-death watch for the simple-mcp serve loop.
+#
+# Bug 2026-12-16_orphaned_simple_mcp_servers_survive_dead_parent_windows:
+# the serve loop blocks in a stdin read that never sees EOF when the pipe's
+# write end is still inherited by another process, so servers outlived their
+# dead parent (~22 orphans, ~3.9 GB each). A check between requests never runs
+# while the read is blocked, so the periodic liveness check runs in a native
+# runtime thread (rt_parent_watchdog_start): POSIX polls getppid(); Windows
+# waits on a handle to the parent opened once at startup (the handle pins the
+# PID; a "parent" younger than us is rejected as a reused PID).
+# Opt out with SIMPLE_MCP_PARENT_WATCH=0.
+
+use std.nogc_sync_mut.sffi.system.{getppid, parent_watchdog_start}
+
+val MCP_PARENT_WATCH_INTERVAL_MS: i64 = 2000
+
+# Pure: watch unless explicitly disabled with "0".
+@allow(primitive_api)  # reason: raw env-var text decision, mirrors env_get
+pub fn mcp_parent_watch_enabled(env_value: text) -> bool:
+    env_value != "0"
+
+# Pure: map rt_parent_watchdog_start's status to the serve-loop action.
+@allow(primitive_api)  # reason: maps the raw rt_parent_watchdog_start i64 status
+pub fn mcp_parent_watch_action(start_status: i64) -> text:
+    if start_status < 0:
+        return "exit"
+    if start_status > 0:
+        return "watching"
+    "unwatched"
+
+# Effectful: capture the parent and arm the watchdog. Returns the action.
+@allow(primitive_api)  # reason: raw env-var text in, serve-loop action text out
+pub fn mcp_parent_watch_install(env_value: text) -> text:
+    if not mcp_parent_watch_enabled(env_value):
+        return "disabled"
+    val ppid = getppid()
+    if ppid <= 1:
+        return "unwatched"
+    mcp_parent_watch_action(parent_watchdog_start(ppid, MCP_PARENT_WATCH_INTERVAL_MS))

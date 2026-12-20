@@ -1,0 +1,135 @@
+# @req REQ-TRC-V2-001 REQ-TRC-V2-003 REQ-CARET-TRC-V2-001
+# @cover src/lib/common/traceability/model_v2.spl
+# @cover src/lib/common/traceability/selection_v1.spl
+# @cover src/lib/common/traceability/coverage_v1.spl
+"""
+# Traceability v2 Core Contracts, Selection Isolation & Coverage Denominators
+
+Verifies the frozen Wave 0 pure-common contracts:
+- Generated manuals cannot claim independent acceptance credit.
+- Caret `TraceSelectionV1` isolates late attempts from other agents/revisions and preserves pinned snapshots.
+- Coverage records preserve `Unknown` for missing inventories and compute exact FSM value/state/pair denominators.
+"""
+
+use std.spec.*
+use std.common.traceability.model.{TraceNodeKind}
+use std.common.traceability.model_v2.{
+    GeneratedManualBindingV1, generated_manual_valid_v1,
+    TraceCaptureCompletenessV2, TraceExclusionV2, TraceTestLevelV2
+}
+use std.common.traceability.selection_v1.{
+    TraceRevisionPinModeV1, trace_selection_new_v1, trace_selection_push_frame_v1,
+    trace_selection_pop_frame_v1, trace_selection_switch_agent_v1, trace_selection_accepts_attempt_v1
+}
+use std.common.traceability.coverage_v1.{
+    TraceCoverageRecordV1, TraceCoverageStatusV1, trace_coverage_status_v1,
+    trace_coverage_format_v1, trace_fsm_coverage_v1, trace_public_surface_coverage_v1
+}
+use std.common.traceability.enforce_types_v1.{
+    TraceEnforceDiagnosticV1, TraceEnforceVerdictV1, trace_enforce_diagnostics_sdn_v1
+}
+
+describe "Traceability v2 generated manual contract":
+    it "rejects a generated manual claiming acceptance credit":
+        val bad = GeneratedManualBindingV1(
+            manual_path: "doc/06_spec/03_system/app/traceability/feature/x_spec.md",
+            anchor: "#s1",
+            source_spec_path: "test/03_system/app/traceability/feature/x_spec.spl",
+            source_spec_digest: "sha256:abc",
+            generator_id: "spipe-docgen",
+            generator_version: "1.0.0",
+            generated_digest: "sha256:def",
+            grants_acceptance_credit: true
+        )
+        expect(generated_manual_valid_v1(bad).is_err()).to_be(true)
+
+    it "accepts a valid generated manual binding with zero acceptance credit":
+        val good = GeneratedManualBindingV1(
+            manual_path: "doc/06_spec/03_system/app/traceability/feature/x_spec.md",
+            anchor: "#s1",
+            source_spec_path: "test/03_system/app/traceability/feature/x_spec.spl",
+            source_spec_digest: "sha256:abc",
+            generator_id: "spipe-docgen",
+            generator_version: "1.0.0",
+            generated_digest: "sha256:def",
+            grants_acceptance_credit: false
+        )
+        expect(generated_manual_valid_v1(good).is_ok()).to_be(true)
+
+describe "TraceSelectionV1 navigation and attempt isolation":
+    it "preserves pinned revision when switching agents and restores back stack":
+        var sel = trace_selection_new_v1("simple", "rev:head", "gen-19", "REQ-QUEUE-0042", TraceNodeKind.Requirement, "agt-1")
+        sel = trace_selection_push_frame_v1(sel, "S1", TraceNodeKind.TestCase, Some("att-41"), Some(2))
+        expect(sel.entity_id).to_equal("S1")
+        expect(sel.back_stack.len()).to_equal(1)
+
+        sel.pin_mode = TraceRevisionPinModeV1.PinnedSnapshot
+        val switched = trace_selection_switch_agent_v1(sel, "agt-2", "rev:other")
+        expect(switched.snapshot_id).to_equal("rev:head")
+        expect(trace_selection_accepts_attempt_v1(switched, "agt-1", "rev:old")).to_be(false)
+        expect(trace_selection_accepts_attempt_v1(switched, "agt-2", "rev:head")).to_be(true)
+
+        val popped = trace_selection_pop_frame_v1(switched)
+        expect(popped.entity_id).to_equal("REQ-QUEUE-0042")
+        expect(popped.attempt_id).to_be_nil()
+
+describe "Coverage denominators and FSM worked math":
+    it "computes 4/4 values, 1/3 states, 4/12 pairs for 2-bit command in Idle":
+        val fsm = trace_fsm_coverage_v1(2, 4, 3, 1, 4, "rev:f289", TraceCaptureCompletenessV2.Complete, "")
+        expect(fsm.values_record.observed_numerator).to_equal(4)
+        expect(fsm.values_record.eligible_denominator).to_equal(4)
+        expect(trace_coverage_status_v1(fsm.values_record)).to_equal(TraceCoverageStatusV1.Met)
+        expect(fsm.states_record.observed_numerator).to_equal(1)
+        expect(fsm.states_record.eligible_denominator).to_equal(3)
+        expect(trace_coverage_status_v1(fsm.states_record)).to_equal(TraceCoverageStatusV1.Gap)
+        expect(fsm.pairs_record.observed_numerator).to_equal(4)
+        expect(fsm.pairs_record.eligible_denominator).to_equal(12)
+        expect(trace_coverage_format_v1(fsm.pairs_record)).to_contain("4/12")
+
+    it "reports Unknown when inventory is missing or capture is incomplete":
+        val unknown_rec = TraceCoverageRecordV1(
+            level: TraceTestLevelV2.UnitBranch,
+            metric_name: "branch_hit",
+            target_ratio_permille: 800,
+            eligible_denominator: -1,
+            observed_numerator: 0,
+            excluded_count: 0,
+            exclusions: [],
+            source_revision: "rev:f289",
+            completeness: TraceCaptureCompletenessV2.Off,
+            reduced_domain_note: ""
+        )
+        expect(trace_coverage_status_v1(unknown_rec)).to_equal(TraceCoverageStatusV1.Unknown)
+        expect(trace_coverage_format_v1(unknown_rec)).to_contain("Unknown")
+
+    it "isolates public-surface backend denominators and emits SDN diagnostics":
+        val linux = trace_public_surface_coverage_v1("linux", ["cmd_submit", "cmd_reset", "err_timeout"], ["cmd_submit", "cmd_reset"], "rev:1", TraceCaptureCompletenessV2.Complete)
+        val freebsd = trace_public_surface_coverage_v1("freebsd", ["cmd_submit", "cmd_reset"], ["cmd_submit", "cmd_reset"], "rev:1", TraceCaptureCompletenessV2.Complete)
+        expect(linux.eligible_denominator).to_equal(3)
+        expect(trace_coverage_status_v1(linux)).to_equal(TraceCoverageStatusV1.Gap)
+        expect(freebsd.eligible_denominator).to_equal(2)
+        expect(trace_coverage_status_v1(freebsd)).to_equal(TraceCoverageStatusV1.Met)
+
+        val verdict = TraceEnforceVerdictV1(
+            exit_code: 1,
+            status: "violation",
+            fast_path_skipped: false,
+            docs_opened: 1,
+            processes_spawned: 0,
+            diagnostics: [
+                TraceEnforceDiagnosticV1(
+                    code: "TRACE-PATH",
+                    severity: "error",
+                    path: "doc/05_design/reset2.md",
+                    entity_id: "queue_ctrl",
+                    rule_id: "R-UNIQUE-OWNER",
+                    message: "duplicate reset design doc",
+                    repair_target: "doc/05_design/queue_ctrl.md",
+                    repair_action: "open_existing"
+                )
+            ],
+            cache_key: None
+        )
+        val sdn = trace_enforce_diagnostics_sdn_v1(verdict)
+        expect(sdn).to_contain("simple.trace-enforce-verdict/v1")
+        expect(sdn).to_contain("TRACE-PATH")

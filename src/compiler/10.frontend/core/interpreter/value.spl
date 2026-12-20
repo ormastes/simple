@@ -1,0 +1,909 @@
+# Core Interpreter — Arena-Based Value Representation
+#
+# Seed-compilable value types for the core interpreter.
+# Uses parallel arrays (arena pattern) — no generics, no enums with data.
+#
+# Value kinds: nil, bool, int, float, text, array, struct, function
+
+# ===== Value Kind Tags =====
+pub val VAL_NIL: i64 = 0
+pub val VAL_BOOL: i64 = 1
+pub val VAL_INT: i64 = 2
+pub val VAL_FLOAT: i64 = 3
+pub val VAL_TEXT: i64 = 4
+pub val VAL_ARRAY: i64 = 5
+pub val VAL_STRUCT: i64 = 6
+val VAL_FUNCTION: i64 = 7
+val VAL_THUNK: i64 = 8    # Unevaluated lazy expression (forced on first access)
+
+# ===== Value Arena Pools =====
+# Each value has a kind + per-kind data stored in parallel arrays.
+var val_kinds: [i64] = []
+var val_ints: [i64] = []
+var val_floats: [f64] = []
+var val_texts: [text] = []
+var val_array_backings: [i64] = []
+# Array ValueIds own descriptors, not their element storage. Sharing a
+# descriptor copies one integer; only a writer copies its backing row.
+var array_storage: [[i64]] = []
+var array_storage_refs: [i64] = []
+var array_storage_epochs: [i64] = []
+var array_storage_owned: [{i64: i64}] = []
+var array_storage_free: [i64] = []
+var array_cow_copies: i64 = 0
+var array_cow_slots: i64 = 0
+var val_struct_names: [text] = []   # struct type name
+# Struct rows are SPARSE: a value slot holds only a row id (-1 = no row), and
+# a row is minted when a struct value is actually created (val_make_struct) or
+# first upserted. Giving every value slot its own two empty rows leaked two
+# arrays per fresh int/text/bool on the seed JIT, which never frees arrays
+# (doc/08_tracking/bug/core_interp_per_iteration_array_leak_2026-11-14.md).
+var val_struct_rows: [i64] = []       # value slot -> struct row id, -1 = none
+var struct_row_shape_ids: [i64] = []  # struct shape id, by row id
+var struct_row_values: [[i64]] = []   # struct field value_ids, by row id
+var struct_row_free: [i64] = []       # released row ids (contents stale until reuse)
+# Shared StructShape descriptors: deduplicate field-name [text] lists and
+# field-offset Dict<text, i64> across struct/dict instances with identical layouts.
+var shape_fields: [[text]] = []               # shape_id -> ordered field names
+var shape_field_maps: [Dict<text, i64>] = []  # shape_id -> field_name -> field index
+var shape_map_valid: [bool] = []              # shape_id -> whether shape_field_maps is built
+var shape_transitions: [Dict<text, i64>] = [] # shape_id -> new_field -> next shared shape_id
+var shape_is_shared: [bool] = []              # true for canonical shared shapes; false for private dynamic shapes
+var shape_free: [i64] = []                    # released private shape ids
+var shape_root_id: i64 = -1                   # canonical empty shape [] (0)
+var val_func_names: [text] = []     # function name (for VAL_FUNCTION → decl lookup)
+var val_func_decls: [i64] = []      # function decl_id
+var val_thunk_expr_ids: [i64] = []  # expression id for VAL_THUNK (deferred eval)
+
+# ===== Sentinel =====
+pub val VAL_NONE: i64 = -1
+
+# ===== Immediate Tagged Integers =====
+# 50-bit safe encoding (>= 0, never collides with VAL_NONE == -1 or arena slots):
+#   vid = VAL_IMM_INT_ZERO + n   for n in [VAL_IMM_INT_MIN, VAL_IMM_INT_MAX]
+# Fits inside both the 61-bit Rust seed RuntimeValue and 64-bit native i64.
+pub val VAL_IMM_INT_BASE: i64 = 281474976710656   # 1 << 48
+pub val VAL_IMM_INT_BIAS: i64 = 140737488355328   # 1 << 47
+pub val VAL_IMM_INT_ZERO: i64 = 422212465065984   # (1 << 48) + (1 << 47)
+pub val VAL_IMM_INT_MIN: i64 = -140737488355328   # -(1 << 47)
+pub val VAL_IMM_INT_MAX: i64 = 140737488355327    # (1 << 47) - 1
+
+# ===== Free List for Value Recycling =====
+# When values are no longer needed, their slots can be reused instead of growing the arena.
+var val_free_list: [i64] = []
+
+# ===== Value Cache =====
+# Pre-allocated singletons for frequently created values.
+# Avoids arena allocation for nil, true, false, small ints 0..255, empty text.
+var cache_nil: i64 = -1
+var cache_true: i64 = -1
+var cache_false: i64 = -1
+var cache_empty_text: i64 = -1
+var cache_ints: [i64] = []
+var cache_initialized: bool = false
+# Interned common text literals
+var cache_text_nil: i64 = -1
+var cache_text_true: i64 = -1
+var cache_text_false: i64 = -1
+
+# ===== Value Arena Management =====
+
+# Only constructed generic nominal values with a proved single record argument
+# have entries. Arrays and primitive values never consult this table.
+var ordered_row_types_v1: Dict<i64,i64> = {}
+
+pub fn val_ordered_row_decl_v1(value: i64) -> i64:
+    if ordered_row_types_v1.has(value):
+        return ordered_row_types_v1[value] ?? -1
+    -1
+
+pub fn val_record_ordered_construction_v1(value: i64, row: i64):
+    if row >= 0 and val_get_struct_decl(value) >= 0 and not ordered_row_types_v1.has(value):
+        ordered_row_types_v1[value] = row
+
+# @allow(primitive_api) Returns the value arena allocation floor used by freshness checks.
+pub fn val_count() -> i64:
+    val_kinds.len()
+
+fn val_reset():
+    ordered_row_types_v1 = {}
+    val_kinds = []
+    val_ints = []
+    val_floats = []
+    val_texts = []
+    val_array_backings = []
+    array_storage = []
+    array_storage_refs = []
+    array_storage_epochs = []
+    array_storage_owned = []
+    array_storage_free = []
+    array_cow_copies = 0
+    array_cow_slots = 0
+    val_struct_names = []
+    val_struct_rows = []
+    struct_row_shape_ids = []
+    struct_row_values = []
+    struct_row_free = []
+    shape_fields = []
+    shape_field_maps = []
+    shape_map_valid = []
+    shape_transitions = []
+    shape_is_shared = []
+    shape_free = []
+    shape_root_id = -1
+    val_func_names = []
+    val_func_decls = []
+    val_thunk_expr_ids = []
+    val_free_list = []
+    cache_initialized = false
+    val_init_cache()
+
+fn val_init_cache():
+    if cache_initialized: return
+    # Allocate cached nil
+    cache_nil = val_alloc(VAL_NIL)
+    # Allocate cached booleans
+    cache_true = val_alloc(VAL_BOOL)
+    val_ints[cache_true] = 1
+    cache_false = val_alloc(VAL_BOOL)
+    val_ints[cache_false] = 0
+    # Allocate cached empty text
+    cache_empty_text = val_alloc(VAL_TEXT)
+    val_texts[cache_empty_text] = ""
+    # Allocate cached common text literals
+    cache_text_nil = val_alloc(VAL_TEXT)
+    val_texts[cache_text_nil] = "nil"
+    cache_text_true = val_alloc(VAL_TEXT)
+    val_texts[cache_text_true] = "true"
+    cache_text_false = val_alloc(VAL_TEXT)
+    val_texts[cache_text_false] = "false"
+    # Allocate cached small integers 0..255
+    cache_ints = []
+    var i: i64 = 0
+    while i < 256:
+        val idx = val_alloc(VAL_INT)
+        val_ints[idx] = i
+        cache_ints.push(idx)
+        i = i + 1
+    cache_initialized = true
+
+fn val_alloc(kind: i64) -> i64:
+    # Reuse a recycled slot if available — avoids growing all 11 arrays
+    if val_free_list.len() > 0:
+        val idx = val_free_list[val_free_list.len() - 1]
+        val_free_list.pop()
+        val_kinds[idx] = kind
+        val_ints[idx] = 0
+        val_floats[idx] = 0.0
+        val_texts[idx] = ""
+        val_array_backings[idx] = -1
+        val_struct_names[idx] = ""
+        val_struct_row_release(idx)
+        val_func_names[idx] = ""
+        val_func_decls[idx] = -1
+        val_thunk_expr_ids[idx] = -1
+        return idx
+    val idx = val_kinds.len()
+    val_kinds.push(kind)
+    val_ints.push(0)
+    val_floats.push(0.0)
+    val_texts.push("")
+    val_array_backings.push(-1)
+    val_struct_names.push("")
+    val_struct_rows.push(-1)
+    val_func_names.push("")
+    val_func_decls.push(-1)
+    val_thunk_expr_ids.push(-1)
+    idx
+
+# ===== Value Recycling =====
+# Release a value slot back to the free list for reuse.
+# Do NOT free cached singletons (nil, true, false, small ints, empty text).
+pub fn val_free(vid: i64):
+    if vid < 0 or vid >= VAL_IMM_INT_BASE or vid >= val_kinds.len(): return
+    # The cache includes common text literals as well as the small integers.
+    if cache_initialized and cache_ints.len() > 0 and vid <= cache_ints[cache_ints.len() - 1]: return
+    if val_kinds[vid] == VAL_NIL: return
+    if val_kinds[vid] == VAL_ARRAY:
+        val_array_storage_release(val_array_backings[vid])
+    val_kinds[vid] = VAL_NIL
+    val_texts[vid] = ""
+    val_array_backings[vid] = -1
+    val_struct_names[vid] = ""
+    val_struct_row_release(vid)
+    val_func_names[vid] = ""
+    val_free_list.push(vid)
+
+# ===== Shared StructShape Descriptors & Sparse Struct Rows =====
+# All row and shape access stays in this file. Shared shapes are immutable;
+# dynamic insertion transitions via `shape_transitions` or clones to a private
+# shape when >= 16 fields so existing instances keep their layout untouched.
+
+fn _shape_alloc(fields: [text], shared: bool) -> i64:
+    if shape_free.len() > 0:
+        val sid = shape_free[shape_free.len() - 1]
+        shape_free.pop()
+        shape_fields[sid] = fields
+        shape_field_maps[sid] = {}
+        shape_map_valid[sid] = false
+        shape_transitions[sid] = {}
+        shape_is_shared[sid] = shared
+        return sid
+    val sid = shape_fields.len()
+    shape_fields.push(fields)
+    shape_field_maps.push({})
+    shape_map_valid.push(false)
+    shape_transitions.push({})
+    shape_is_shared.push(shared)
+    sid
+
+fn _shape_ensure_root() -> i64:
+    if shape_root_id < 0:
+        shape_root_id = _shape_alloc([], true)
+        shape_map_valid[shape_root_id] = true
+    shape_root_id
+
+fn _shape_find_field_in_shape(sid: i64, field_name: text) -> i64:
+    if sid < 0 or sid >= shape_fields.len(): return -1
+    val count = shape_fields[sid].len()
+    if count >= 16:
+        if not shape_map_valid[sid]:
+            var built: Dict<text, i64> = {}
+            var bi: i64 = 0
+            while bi < count:
+                val fname = shape_fields[sid][bi]
+                if not built.contains_key(fname):
+                    built[fname] = bi
+                bi = bi + 1
+            shape_field_maps[sid] = built
+            shape_map_valid[sid] = true
+        if shape_field_maps[sid].contains_key(field_name):
+            return shape_field_maps[sid][field_name]
+        return -1
+    var i: i64 = 0
+    while i < count:
+        if shape_fields[sid][i] == field_name:
+            return i
+        i = i + 1
+    -1
+
+fn _shape_advance(sid: i64, field_name: text) -> i64:
+    if shape_transitions[sid].contains_key(field_name):
+        return shape_transitions[sid][field_name]
+    var next_fields: [text] = []
+    val count = shape_fields[sid].len()
+    var fi: i64 = 0
+    while fi < count:
+        next_fields.push(shape_fields[sid][fi])
+        fi = fi + 1
+    next_fields.push(field_name)
+    val next_sid = _shape_alloc(next_fields, true)
+    shape_transitions[sid][field_name] = next_sid
+    next_sid
+
+fn _shape_intern(field_names: [text]) -> i64:
+    var sid = _shape_ensure_root()
+    val count = field_names.len()
+    if count == 0:
+        return sid
+    var i: i64 = 0
+    while i < count:
+        val fname = field_names[i]
+        if shape_transitions[sid].contains_key(fname):
+            sid = shape_transitions[sid][fname]
+        else:
+            if _shape_find_field_in_shape(sid, fname) >= 0:
+                var dup_fields: [text] = []
+                var di: i64 = 0
+                while di < count:
+                    dup_fields.push(field_names[di])
+                    di = di + 1
+                return _shape_alloc(dup_fields, false)
+            sid = _shape_advance(sid, fname)
+        i = i + 1
+    sid
+
+fn _shape_clone_private_with(sid: i64, extra_field: text) -> i64:
+    var next_fields: [text] = []
+    var built: Dict<text, i64> = {}
+    val count = shape_fields[sid].len()
+    var i: i64 = 0
+    while i < count:
+        val fname = shape_fields[sid][i]
+        next_fields.push(fname)
+        if not built.contains_key(fname):
+            built[fname] = i
+        i = i + 1
+    if not built.contains_key(extra_field):
+        built[extra_field] = count
+    next_fields.push(extra_field)
+    val priv_sid = _shape_alloc(next_fields, false)
+    shape_field_maps[priv_sid] = built
+    shape_map_valid[priv_sid] = true
+    priv_sid
+
+# An out-of-range vid has no row. Indexing val_struct_rows with it instead could
+# yield a row id that belongs to another struct on an engine that does not trap.
+fn val_struct_row(vid: i64) -> i64:
+    if vid < 0 or vid >= VAL_IMM_INT_BASE or vid >= val_struct_rows.len(): return -1
+    val_struct_rows[vid]
+
+fn val_struct_row_attach_shape(vid: i64, shape_id: i64, field_values: [i64]):
+    if struct_row_free.len() > 0:
+        val row = struct_row_free[struct_row_free.len() - 1]
+        struct_row_free.pop()
+        struct_row_shape_ids[row] = shape_id
+        struct_row_values[row] = field_values
+        val_struct_rows[vid] = row
+        return
+    val fresh = struct_row_shape_ids.len()
+    struct_row_shape_ids.push(shape_id)
+    struct_row_values.push(field_values)
+    val_struct_rows[vid] = fresh
+
+fn val_struct_row_attach(vid: i64, field_names: [text], field_values: [i64]):
+    val shape_id = _shape_intern(field_names)
+    val_struct_row_attach_shape(vid, shape_id, field_values)
+
+fn val_struct_row_release(vid: i64):
+    val row = val_struct_rows[vid]
+    if row < 0: return
+    val sid = struct_row_shape_ids[row]
+    if sid >= 0 and sid < shape_is_shared.len() and not shape_is_shared[sid]:
+        shape_fields[sid] = []
+        shape_field_maps[sid] = {}
+        shape_map_valid[sid] = false
+        shape_transitions[sid] = {}
+        shape_free.push(sid)
+    struct_row_shape_ids[row] = -1
+    struct_row_values[row] = []
+    struct_row_free.push(row)
+    val_struct_rows[vid] = -1
+
+
+# ===== Value Constructors =====
+
+pub fn val_make_nil() -> i64:
+    if cache_initialized: return cache_nil
+    val_alloc(VAL_NIL)
+
+pub fn val_make_bool(b: bool) -> i64:
+    if cache_initialized:
+        if b: return cache_true
+        return cache_false
+    val idx = val_alloc(VAL_BOOL)
+    if b:
+        val_ints[idx] = 1
+    else:
+        val_ints[idx] = 0
+    idx
+
+fn val_make_int(n: i64) -> i64:
+    if cache_initialized and n >= 0 and n < 256:
+        return cache_ints[n]
+    if n >= VAL_IMM_INT_MIN and n <= VAL_IMM_INT_MAX:
+        return VAL_IMM_INT_ZERO + n
+    val idx = val_alloc(VAL_INT)
+    val_ints[idx] = n
+    idx
+
+pub fn val_make_float(f: f64) -> i64:
+    val idx = val_alloc(VAL_FLOAT)
+    val_floats[idx] = f
+    idx
+
+pub fn val_make_text(s: text) -> i64:
+    if cache_initialized:
+        if s == "": return cache_empty_text
+        if s == "nil": return cache_text_nil
+        if s == "true": return cache_text_true
+        if s == "false": return cache_text_false
+    val idx = val_alloc(VAL_TEXT)
+    val_texts[idx] = s
+    idx
+
+pub fn val_make_array(elements: [i64]) -> i64:
+    # The caller transfers owned guest elements. Copy the host ID vector so
+    # later edits of a construction buffer cannot mutate this backing.
+    var owned: [i64] = []
+    for element in elements: owned.push(element)
+    val idx = val_alloc(VAL_ARRAY)
+    val_array_backings[idx] = val_array_storage_new(owned, 0)
+    idx
+
+fn val_array_storage_new(elements: [i64], epoch: i64) -> i64:
+    if array_storage_free.len() > 0:
+        val slot = array_storage_free[array_storage_free.len() - 1]
+        array_storage_free.pop()
+        array_storage[slot] = elements
+        array_storage_refs[slot] = 1
+        array_storage_epochs[slot] = epoch
+        array_storage_owned[slot] = {}
+        return slot
+    val slot = array_storage.len()
+    array_storage.push(elements)
+    array_storage_refs.push(1)
+    array_storage_epochs.push(epoch)
+    array_storage_owned.push({})
+    slot
+
+fn val_array_storage_release(slot: i64):
+    if slot < 0 or slot >= array_storage_refs.len(): return
+    array_storage_refs[slot] = array_storage_refs[slot] - 1
+    if array_storage_refs[slot] == 0:
+        # Child ValueIds belong to the value arena, including class identities.
+        # Releasing a backing does not recursively release its guest values.
+        array_storage[slot] = []
+        array_storage_owned[slot] = {}
+        array_storage_free.push(slot)
+
+fn val_array_storage_id(vid: i64) -> i64:
+    if vid < 0 or vid >= VAL_IMM_INT_BASE or vid >= val_array_backings.len(): return -1
+    if val_kinds[vid] != VAL_ARRAY: return -1
+    val_array_backings[vid]
+
+fn val_array_storage_count() -> i64: array_storage.len()
+fn val_array_cow_copy_count() -> i64: array_cow_copies
+fn val_array_cow_copied_slots() -> i64: array_cow_slots
+
+fn val_array_copy(vid: i64) -> i64:
+    val_array_share(vid, true)
+
+# Internal readonly traversal lease. Its caller must snapshot any escaping
+# value children, never mutate this descriptor, and release it on every exit.
+pub fn val_array_read_lease(vid: i64) -> i64:
+    val_array_share(vid, false)
+
+fn val_array_share(vid: i64, snapshot: bool) -> i64:
+    val slot = val_array_storage_id(vid)
+    if slot < 0: return vid
+    val copied = val_alloc(VAL_ARRAY)
+    val_array_backings[copied] = slot
+    array_storage_refs[slot] = array_storage_refs[slot] + 1
+    if not snapshot: return copied
+    # Invalidate sparse child-ownership witnesses for both descriptors in O(1).
+    # Zero denotes a fresh row whose incoming values were already snapshots.
+    if array_storage_epochs[slot] == 9223372036854775807:
+        array_storage_epochs[slot] = 1
+        array_storage_owned[slot] = {}
+    else:
+        array_storage_epochs[slot] = array_storage_epochs[slot] + 1
+    copied
+
+fn val_array_ensure_unique(vid: i64) -> bool:
+    val slot = val_array_storage_id(vid)
+    if slot < 0: return false
+    if array_storage_refs[slot] == 1: return true
+    var copied: [i64] = []
+    var index: i64 = 0
+    while index < array_storage[slot].len():
+        val element = array_storage[slot][index]
+        # Nested arrays get distinct descriptors; their backing stays shared.
+        # Value structs are cloned lazily by mutable-place traversal.
+        copied.push(if val_is_array(element): val_array_copy(element) else: element)
+        index = index + 1
+    val replacement = val_array_storage_new(copied, 1)
+    array_cow_copies = array_cow_copies + 1
+    array_cow_slots = array_cow_slots + index
+    val_array_storage_release(slot)
+    val_array_backings[vid] = replacement
+    true
+
+fn val_array_element_owned(vid: i64, index: i64) -> bool:
+    val slot = val_array_storage_id(vid)
+    if slot < 0: return false
+    val epoch = array_storage_epochs[slot]
+    epoch == 0 or (array_storage_owned[slot].get(index) ?? -1) == epoch
+
+fn val_array_mark_element_owned(vid: i64, index: i64):
+    val slot = val_array_storage_id(vid)
+    if slot >= 0 and array_storage_epochs[slot] != 0:
+        array_storage_owned[slot][index] = array_storage_epochs[slot]
+
+pub fn val_array_len(vid: i64) -> i64:
+    val slot = val_array_storage_id(vid)
+    if slot < 0: return 0
+    array_storage[slot].len()
+
+pub fn val_array_at(vid: i64, index: i64) -> i64:
+    val slot = val_array_storage_id(vid)
+    if slot < 0 or index < 0: return -1
+    if index >= array_storage[slot].len(): return -1
+    array_storage[slot][index]
+
+pub fn val_make_struct(type_name: text, field_names: [text], field_values: [i64]) -> i64:
+    val idx = val_alloc(VAL_STRUCT)
+    val_struct_names[idx] = type_name
+    val_struct_row_attach(idx, field_names, field_values)
+    idx
+
+pub fn val_make_function(name: text, decl_id: i64) -> i64:
+    val idx = val_alloc(VAL_FUNCTION)
+    val_func_names[idx] = name
+    val_func_decls[idx] = decl_id
+    idx
+
+fn val_make_thunk(expr_id: i64) -> i64:
+    val idx = val_alloc(VAL_THUNK)
+    val_thunk_expr_ids[idx] = expr_id
+    idx
+
+fn val_is_thunk(vid: i64) -> bool:
+    if vid < 0 or vid >= VAL_IMM_INT_BASE or vid >= val_kinds.len(): return false
+    val_kinds[vid] == VAL_THUNK
+
+fn val_thunk_get_expr(vid: i64) -> i64:
+    if vid < 0 or vid >= VAL_IMM_INT_BASE or vid >= val_thunk_expr_ids.len(): return -1
+    val_thunk_expr_ids[vid]
+
+# ===== Value Accessors =====
+
+pub fn val_get_kind(vid: i64) -> i64:
+    if vid < 0: return VAL_NIL
+    if vid >= VAL_IMM_INT_BASE: return VAL_INT
+    val_kinds[vid]
+
+fn val_get_int(vid: i64) -> i64:
+    if vid >= VAL_IMM_INT_BASE:
+        return vid - VAL_IMM_INT_ZERO
+    if vid < 0: return 0
+    val_ints[vid]
+
+fn val_get_bool(vid: i64) -> bool:
+    if vid < 0: return false
+    if vid >= VAL_IMM_INT_BASE:
+        return vid != VAL_IMM_INT_ZERO
+    val_ints[vid] != 0
+
+pub fn val_get_float(vid: i64) -> f64:
+    if vid < 0 or vid >= VAL_IMM_INT_BASE: return 0.0
+    val_floats[vid]
+
+fn val_get_text(vid: i64) -> text:
+    if vid < 0 or vid >= VAL_IMM_INT_BASE: return ""
+    val_texts[vid]
+
+pub fn val_get_array(vid: i64) -> [i64]:
+    val slot = val_array_storage_id(vid)
+    if slot < 0: return []
+    array_storage[slot]
+
+# Owner-scoped mutation helpers keep the arena storage private when evaluator
+# operations are compiled as separate native modules.
+pub fn val_array_set(vid: i64, index: i64, value: i64) -> bool:
+    if index < 0 or index >= val_array_len(vid): return false
+    if not val_array_ensure_unique(vid): return false
+    val slot = val_array_storage_id(vid)
+    array_storage[slot][index] = value
+    val_array_mark_element_owned(vid, index)
+    true
+
+pub fn val_array_push(vid: i64, value: i64) -> bool:
+    if not val_array_ensure_unique(vid): return false
+    val slot = val_array_storage_id(vid)
+    val index = array_storage[slot].len()
+    array_storage[slot].push(value)
+    val_array_mark_element_owned(vid, index)
+    true
+
+pub fn val_array_clear(vid: i64) -> bool:
+    val slot = val_array_storage_id(vid)
+    if slot < 0: return false
+    # Discarding a shared row needs no element copies.
+    val replacement = val_array_storage_new([], 0)
+    val_array_storage_release(slot)
+    val_array_backings[vid] = replacement
+    true
+
+pub fn val_array_pop(vid: i64) -> i64:
+    val count = val_array_len(vid)
+    if count == 0:
+        return val_make_nil()
+    if not val_array_ensure_unique(vid): return val_make_nil()
+    val slot = val_array_storage_id(vid)
+    val result = array_storage[slot][count - 1]
+    array_storage[slot].pop()
+    result
+
+pub fn val_get_struct_name(vid: i64) -> text:
+    if vid < 0 or vid >= VAL_IMM_INT_BASE: return ""
+    val_struct_names[vid]
+
+# Struct/class identity beside the bare display name (owner decision
+# 2026-11-27): the declaring struct decl_id of a VAL_STRUCT, -1 when unknown.
+# Stored in the decl slot that VAL_FUNCTION uses for its function decl, which
+# a struct value never uses, so identity costs no extra per-value array.
+# reason: core-interpreter dense value-arena index and decl_id slot write
+@allow(primitive_api) # reason: core-interpreter dense value-arena index and decl_id slot write
+pub fn val_set_struct_decl(vid: i64, decl_id: i64):
+    if vid < 0 or vid >= VAL_IMM_INT_BASE or vid >= val_kinds.len(): return
+    if val_kinds[vid] != VAL_STRUCT: return
+    val_func_decls[vid] = decl_id
+
+# reason: core-interpreter dense value-arena index and decl_id slot read
+@allow(primitive_api) # reason: core-interpreter dense value-arena index and decl_id slot read
+pub fn val_get_struct_decl(vid: i64) -> i64:
+    if vid < 0 or vid >= VAL_IMM_INT_BASE or vid >= val_kinds.len(): return -1
+    if val_kinds[vid] != VAL_STRUCT: return -1
+    val_func_decls[vid]
+
+pub fn val_get_struct_fields(vid: i64) -> [text]:
+    val row = val_struct_row(vid)
+    if row < 0: return []
+    val sid = struct_row_shape_ids[row]
+    if sid < 0: return []
+    shape_fields[sid]
+
+# reason: core-interpreter dense value-arena index accessor for struct field names
+@allow(primitive_api)
+pub fn val_struct_get_fields(vid: i64) -> [text]:
+    val_get_struct_fields(vid)
+
+# reason: core-interpreter value-arena shape id accessor for layout sharing verification
+@allow(primitive_api)
+pub fn val_struct_shape_id(vid: i64) -> i64:
+    val row = val_struct_row(vid)
+    if row < 0: return -1
+    struct_row_shape_ids[row]
+
+# reason: core-interpreter shape-table count diagnostic for layout deduplication tests
+@allow(primitive_api)
+pub fn val_struct_shape_count() -> i64:
+    shape_fields.len()
+
+pub fn val_get_struct_values(vid: i64) -> [i64]:
+    val row = val_struct_row(vid)
+    if row < 0: return []
+    struct_row_values[row]
+
+fn val_get_func_name(vid: i64) -> text:
+    if vid < 0 or vid >= VAL_IMM_INT_BASE: return ""
+    val_func_names[vid]
+
+pub fn val_get_func_decl(vid: i64) -> i64:
+    if vid < 0 or vid >= VAL_IMM_INT_BASE: return -1
+    val_func_decls[vid]
+
+# ===== Struct Field Access =====
+
+pub fn val_struct_get_field(vid: i64, field_name: text) -> i64:
+    val row = val_struct_row(vid)
+    if row < 0: return VAL_NONE
+    val sid = struct_row_shape_ids[row]
+    val idx = _shape_find_field_in_shape(sid, field_name)
+    if idx >= 0 and idx < struct_row_values[row].len():
+        return struct_row_values[row][idx]
+    VAL_NONE
+
+pub fn val_iterable_array(vid: i64) -> i64:
+    if val_is_array(vid):
+        return vid
+    if val_is_struct(vid) and val_get_struct_name(vid) == "List":
+        val items = val_struct_get_field(vid, "items")
+        if items >= 0 and val_is_array(items):
+            return items
+    VAL_NONE
+
+fn val_struct_set_field(vid: i64, field_name: text, new_val: i64):
+    # Mutate through the owner (struct_row_values[row][i] = ...): a temp alias
+    # deep-copies the whole values array per write under COW value semantics.
+    val row = val_struct_row(vid)
+    if row < 0: return
+    val sid = struct_row_shape_ids[row]
+    val idx = _shape_find_field_in_shape(sid, field_name)
+    if idx >= 0 and idx < struct_row_values[row].len():
+        struct_row_values[row][idx] = new_val
+
+pub fn val_struct_upsert_field(vid: i64, field_name: text, new_val: i64):
+    var row = val_struct_row(vid)
+    if row < 0:
+        # First field on a slot that has no row yet: mint an empty shared-root row.
+        val_struct_row_attach_shape(vid, _shape_ensure_root(), [])
+        row = val_struct_row(vid)
+    val sid = struct_row_shape_ids[row]
+    if sid < 0:
+        val root = _shape_ensure_root()
+        struct_row_shape_ids[row] = _shape_advance(root, field_name)
+        struct_row_values[row].push(new_val)
+        return
+    val idx = _shape_find_field_in_shape(sid, field_name)
+    if idx >= 0:
+        if idx < struct_row_values[row].len():
+            struct_row_values[row][idx] = new_val
+        return
+    # Dynamic insertion: never mutate a shared shape in place.
+    if not shape_is_shared[sid]:
+        val new_idx = shape_fields[sid].len()
+        shape_fields[sid].push(field_name)
+        if shape_map_valid[sid]:
+            shape_field_maps[sid][field_name] = new_idx
+        struct_row_values[row].push(new_val)
+        return
+    if shape_transitions[sid].contains_key(field_name):
+        struct_row_shape_ids[row] = shape_transitions[sid][field_name]
+        struct_row_values[row].push(new_val)
+        return
+    if shape_fields[sid].len() < 16:
+        struct_row_shape_ids[row] = _shape_advance(sid, field_name)
+        struct_row_values[row].push(new_val)
+        return
+    struct_row_shape_ids[row] = _shape_clone_private_with(sid, field_name)
+    struct_row_values[row].push(new_val)
+
+# ===== Indexed Struct Field Access (inline cache) =====
+
+pub fn val_struct_get_field_idx(vid: i64, idx: i64) -> i64:
+    if idx < 0: return VAL_NONE
+    val row = val_struct_row(vid)
+    if row < 0: return VAL_NONE
+    if idx < struct_row_values[row].len():
+        return struct_row_values[row][idx]
+    VAL_NONE
+
+pub fn val_struct_set_field_idx(vid: i64, idx: i64, new_val: i64):
+    if idx < 0: return
+    val row = val_struct_row(vid)
+    if row < 0: return
+    if idx < struct_row_values[row].len():
+        struct_row_values[row][idx] = new_val
+
+pub fn val_struct_check_field_idx(vid: i64, idx: i64, expected_name: text) -> bool:
+    if idx < 0: return false
+    val row = val_struct_row(vid)
+    if row < 0: return false
+    val sid = struct_row_shape_ids[row]
+    if sid < 0 or idx >= shape_fields[sid].len(): return false
+    shape_fields[sid][idx] == expected_name
+
+pub fn val_struct_find_field_idx(vid: i64, field_name: text) -> i64:
+    val row = val_struct_row(vid)
+    if row < 0: return -1
+    _shape_find_field_in_shape(struct_row_shape_ids[row], field_name)
+
+# ===== Value Predicates =====
+
+pub fn val_is_nil(vid: i64) -> bool:
+    if vid < 0: return true
+    if vid >= VAL_IMM_INT_BASE: return false
+    val_kinds[vid] == VAL_NIL
+
+fn val_is_bool(vid: i64) -> bool:
+    if vid < 0 or vid >= VAL_IMM_INT_BASE: return false
+    val_kinds[vid] == VAL_BOOL
+
+pub fn val_is_int(vid: i64) -> bool:
+    if vid < 0: return false
+    if vid >= VAL_IMM_INT_BASE: return true
+    val_kinds[vid] == VAL_INT
+
+fn val_is_float(vid: i64) -> bool:
+    if vid < 0 or vid >= VAL_IMM_INT_BASE: return false
+    val_kinds[vid] == VAL_FLOAT
+
+pub fn val_is_text(vid: i64) -> bool:
+    if vid < 0 or vid >= VAL_IMM_INT_BASE: return false
+    val_kinds[vid] == VAL_TEXT
+
+pub fn val_is_array(vid: i64) -> bool:
+    if vid < 0 or vid >= VAL_IMM_INT_BASE: return false
+    val_kinds[vid] == VAL_ARRAY
+
+pub fn val_is_struct(vid: i64) -> bool:
+    if vid < 0 or vid >= VAL_IMM_INT_BASE: return false
+    val_kinds[vid] == VAL_STRUCT
+
+pub fn val_is_function(vid: i64) -> bool:
+    if vid < 0 or vid >= VAL_IMM_INT_BASE: return false
+    val_kinds[vid] == VAL_FUNCTION
+
+# ===== Truthiness =====
+
+pub fn val_is_truthy(vid: i64) -> bool:
+    if vid < 0: return false
+    if vid >= VAL_IMM_INT_BASE: return vid != VAL_IMM_INT_ZERO
+    val kind = val_kinds[vid]
+    if kind == VAL_NIL: return false
+    if kind == VAL_BOOL: return val_ints[vid] != 0
+    if kind == VAL_INT: return val_ints[vid] != 0
+    if kind == VAL_FLOAT: return val_floats[vid] != 0.0
+    if kind == VAL_TEXT: return val_texts[vid] != ""
+    if kind == VAL_ARRAY: return val_array_len(vid) > 0
+    true
+
+fn val_exists(vid: i64) -> bool:
+    """Check if value is 'present' (.? existence semantics).
+    nil/None, empty text, empty arrays and empty dictionaries are absent.
+    All others (including 0, false) -> true."""
+    if vid < 0: return false
+    if vid >= VAL_IMM_INT_BASE: return true
+    val kind = val_kinds[vid]
+    if kind == VAL_NIL: return false
+    if kind == VAL_TEXT: return val_texts[vid] != ""
+    if kind == VAL_ARRAY: return val_array_len(vid) > 0
+    if kind == VAL_STRUCT and val_get_struct_name(vid) == "__dict":
+        return val_get_struct_fields(vid).len() > 0
+    true
+
+# ===== String Conversion =====
+
+pub fn val_to_text(vid: i64) -> text:
+    if vid < 0: return "nil"
+    if vid >= VAL_IMM_INT_BASE: return "{vid - VAL_IMM_INT_ZERO}"
+    val kind = val_kinds[vid]
+    if kind == VAL_NIL: return "nil"
+    if kind == VAL_BOOL:
+        if val_ints[vid] != 0: return "true"
+        return "false"
+    if kind == VAL_INT: return "{val_ints[vid]}"
+    if kind == VAL_FLOAT: return "{val_floats[vid]}"
+    if kind == VAL_TEXT: return val_texts[vid]
+    if kind == VAL_ARRAY:
+        val elems = val_get_array(vid)
+        var parts: [text] = []
+        for eid in elems:
+            parts.push(val_to_text(eid))
+        return "[" + parts.join(", ") + "]"
+    if kind == VAL_STRUCT:
+        return val_struct_names[vid] + "(...)"
+    if kind == VAL_FUNCTION:
+        return "<fn " + val_func_names[vid] + ">"
+    if kind == VAL_THUNK: return "<thunk>"
+    "unknown"
+
+# ===== Value Kind Name =====
+
+pub fn val_kind_name(kind: i64) -> text:
+    if kind == VAL_NIL: return "nil"
+    if kind == VAL_BOOL: return "bool"
+    if kind == VAL_INT: return "i64"
+    if kind == VAL_FLOAT: return "f64"
+    if kind == VAL_TEXT: return "text"
+    if kind == VAL_ARRAY: return "array"
+    if kind == VAL_STRUCT: return "struct"
+    if kind == VAL_FUNCTION: return "function"
+    if kind == VAL_THUNK: return "thunk"
+    "unknown"
+
+# ===== Equality =====
+
+pub fn val_equals(a: i64, b: i64) -> bool:
+    if a >= VAL_IMM_INT_BASE and b >= VAL_IMM_INT_BASE:
+        return a == b
+    val ka = val_get_kind(a)
+    val kb = val_get_kind(b)
+    if ka != kb: return false
+    if ka == VAL_NIL: return true
+    if ka == VAL_BOOL: return val_ints[a] == val_ints[b]
+    if ka == VAL_INT: return val_get_int(a) == val_get_int(b)
+    if ka == VAL_FLOAT: return val_floats[a] == val_floats[b]
+    if ka == VAL_TEXT: return val_texts[a] == val_texts[b]
+    false
+
+# ===== JIT Bridge Accessors =====
+# Integer-based accessors for JIT interop (value_id → primitive)
+
+fn core_val_make_int(n: i64) -> i64:
+    val_make_int(n)
+
+fn core_val_make_string(s: text) -> i64:
+    val_make_text(s)
+
+fn core_val_get_int(vid: i64) -> i64:
+    if vid < 0: return 0
+    if vid >= VAL_IMM_INT_BASE: return vid - VAL_IMM_INT_ZERO
+    if val_kinds[vid] != VAL_INT: return 0
+    val_ints[vid]
+
+fn core_val_get_string(vid: i64) -> text:
+    if vid < 0 or vid >= VAL_IMM_INT_BASE: return ""
+    if val_kinds[vid] != VAL_TEXT: return ""
+    val_texts[vid]
+
+fn core_val_type_tag(vid: i64) -> i64:
+    if vid < 0: return VAL_NIL
+    if vid >= VAL_IMM_INT_BASE: return VAL_INT
+    val_kinds[vid]
+
+fn core_val_is_truthy_i(vid: i64) -> i64:
+    if val_is_truthy(vid): return 1
+    0

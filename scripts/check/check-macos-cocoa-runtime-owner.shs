@@ -1,0 +1,48 @@
+#!/bin/sh
+# Verify real artifacts: Cocoa is dynamically provided, never embedded in native-all.
+set -eu
+_hs_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$_hs_root/scripts/lib/host.shs"
+if [ "$(host_os 2>/dev/null)" != macos ]; then
+    echo 'macOS required' >&2
+    exit 2
+fi
+if [ "$#" -ne 2 ]; then
+    echo "usage: $0 <libsimple_runtime.dylib> <libsimple_native_all.a>" >&2
+    exit 2
+fi
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+[ -r "$root/scripts/lib/resolve-llvm-nm.shs" ] && . "$root/scripts/lib/resolve-llvm-nm.shs"
+runtime=$1
+archive=$2
+test_out=$(mktemp -d "${TMPDIR:-/tmp}/simple-cocoa-owner.XXXXXXXX")
+echo "Cocoa ownership evidence: $test_out"
+nm_bin=${NM:-}
+if [ -z "$nm_bin" ] && command -v resolve_llvm_nm >/dev/null 2>&1; then
+    nm_bin=$(LLVM_NM_HOST_ENV="$root/scripts/setup/host-env.shs" resolve_llvm_nm 2>/dev/null || true)
+fi
+if [ -z "$nm_bin" ]; then
+    nm_bin="nm"
+fi
+"$nm_bin" -gU "$runtime" > "$test_out/runtime.symbols"
+"$nm_bin" -gU "$archive" > "$test_out/archive.symbols" 2> "$test_out/archive-nm.stderr"
+[ -s "$test_out/runtime.symbols" ] || { echo "empty runtime symbol scan from $nm_bin" >&2; exit 1; }
+[ -s "$test_out/archive.symbols" ] || { echo "empty archive symbol scan from $nm_bin" >&2; exit 1; }
+failed=0
+for name in window_new window_resize window_close layer_create layer_fill_rect layer_present layer_free layer_read_pixel layer_blend_rect layer_blur layer_gradient_v event_pump; do
+    symbol="_rt_cocoa_$name"
+    if ! awk -v name="$symbol" '$NF == name { found++ } END { exit found != 1 }' "$test_out/runtime.symbols"; then
+        echo "runtime dylib must export exactly one $symbol" >&2
+        failed=1
+    fi
+    if awk -v name="$symbol" '$NF == name { found=1 } END { exit !found }' "$test_out/archive.symbols"; then
+        echo "native archive must not define $symbol" >&2
+        failed=1
+    fi
+done
+[ "$failed" -eq 0 ] || exit 1
+"${CC:-clang}" -std=c11 -Wall -Wextra -Werror \
+    "$root/src/runtime/test/cocoa_dynload_owner_selfcheck.c" \
+    -o "$test_out/cocoa-owner"
+"$test_out/cocoa-owner" "$runtime"
+echo 'macOS Cocoa runtime ownership: PASS'

@@ -1,0 +1,133 @@
+# Purpose and audience: executable regression spec for compiler HIR/method resolution.
+# @req REQ-COMPILER-HIR-001
+#
+# Regression for doc/08_tracking/bug/x64_freestanding_push_byte_reassign_byte_packed.md:
+# When a module defines or imports `VfsFileSize.to_i64()` alongside `u8.to_i64()` calls,
+# method resolution must bind `VfsFileSize.to_i64()` to its InstanceMethod without
+# hijacking `u8` receiver `.to_i64()` calls (direct `u8` or `[u8]` index reads).
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_definitions.{HirBlock, HirExpr, HirExprKind, HirStmtKind}
+use compiler.hir.hir_types.{HirModule, MethodResolution}
+use compiler.semantics.resolve.{resolve_methods, resolve_methods_quiet}
+
+class VfsFileSize:
+    bytes: i64
+
+    fn to_i64() -> i64:
+        self.bytes
+
+fn _byte_param_to_i64(b: u8) -> i64:
+    b.to_i64()
+
+fn _byte_array_to_i64(buf: [u8], idx: i64) -> i64:
+    buf[idx].to_i64()
+
+fn _collect_to_i64_resolutions(expr: HirExpr, mut out: [text]):
+    if expr == nil:
+        return
+    match expr.kind:
+        case HirExprKind.MethodCall(recv, method, _, res):
+            if method == "to_i64":
+                val tag = match res:
+                    case MethodResolution.InstanceMethod(_, msym): "instance:{msym.id}"
+                    case MethodResolution.TraitMethod(_, msym): "trait:{msym.id}"
+                    case MethodResolution.StaticMethod(_, msym): "static:{msym.id}"
+                    case MethodResolution.FreeFunction(fsym): "free:{fsym.id}"
+                    case MethodResolution.BuiltinCollection(_): "builtin"
+                    case MethodResolution.Unresolved: "unresolved"
+                out.push(tag)
+            _collect_to_i64_resolutions(recv, out)
+        case HirExprKind.Call(callee, _, _):
+            _collect_to_i64_resolutions(callee, out)
+        case HirExprKind.Index(base, index):
+            _collect_to_i64_resolutions(base, out)
+            _collect_to_i64_resolutions(index, out)
+        case _: ()
+
+fn _scan_block_to_i64(block: HirBlock, mut out: [text]):
+    for s in block.stmts:
+        match s.kind:
+            case HirStmtKind.Expr(e): _collect_to_i64_resolutions(e, out)
+            case HirStmtKind.Let(_, _, init): _collect_to_i64_resolutions(init, out)
+            case HirStmtKind.Assign(t, _, v):
+                _collect_to_i64_resolutions(t, out)
+                _collect_to_i64_resolutions(v, out)
+            case HirStmtKind.Return(v):
+                if v.?:
+                    _collect_to_i64_resolutions(v.unwrap(), out)
+            case HirStmtKind.Block(inner): _scan_block_to_i64(inner, out)
+            case _: ()
+    if block.has:
+        _collect_to_i64_resolutions(block.value, out)
+
+fn _fn_resolutions(m: HirModule, fn_name: text) -> [text]:
+    var out: [text] = []
+    for f in m.functions.values():
+        if f.name == fn_name:
+            _scan_block_to_i64(f.body, out)
+    out
+
+fn _collision_source() -> text:
+    ("class VfsFileSize:\n" +
+     "    bytes: i64\n" +
+     "    fn to_i64() -> i64:\n" +
+     "        self.bytes\n" +
+     "\n" +
+     "fn vfs_size_i64(sz: VfsFileSize) -> i64:\n" +
+     "    sz.to_i64()\n" +
+     "\n" +
+     "fn u8_param_i64(b: u8) -> i64:\n" +
+     "    b.to_i64()\n" +
+     "\n" +
+     "fn u8_index_i64(buf: [u8]) -> i64:\n" +
+     "    buf[0].to_i64()\n")
+
+describe "u8.to_i64 vs VfsFileSize.to_i64 method resolution":
+    it "resolves VfsFileSize.to_i64 without binding u8 receivers in quiet and loud modes":
+        step("Lower and resolve module with both VfsFileSize.to_i64 and u8.to_i64")
+        val parsed = parse_full_frontend(
+            _collision_source(), "u8_vfs_collision", "u8_vfs_collision", Logger(level: 0))
+        var lowering = HirLowering.with_filename("u8_vfs_collision.spl")
+        val hir = lowering.lower_module(parsed)
+        expect(lowering.lowering_error_count()).to_equal(0)
+
+        val (quiet_mod, quiet_errs) = resolve_methods_quiet(hir)
+        expect(quiet_errs.len()).to_equal(0)
+        val q_vfs = _fn_resolutions(quiet_mod, "vfs_size_i64")
+        val q_param = _fn_resolutions(quiet_mod, "u8_param_i64")
+        val q_index = _fn_resolutions(quiet_mod, "u8_index_i64")
+        expect(q_vfs.len()).to_equal(1)
+        expect(q_vfs[0]).to_start_with("instance:")
+        expect(q_param).to_equal(["unresolved"])
+        expect(q_index).to_equal(["unresolved"])
+
+        val hir2 = lowering.lower_module(parsed)
+        val (loud_mod, loud_errs) = resolve_methods(hir2)
+        expect(loud_errs.len()).to_equal(2)
+        val l_vfs = _fn_resolutions(loud_mod, "vfs_size_i64")
+        val l_param = _fn_resolutions(loud_mod, "u8_param_i64")
+        val l_index = _fn_resolutions(loud_mod, "u8_index_i64")
+        expect(l_vfs.len()).to_equal(1)
+        expect(l_vfs[0]).to_start_with("instance:")
+        expect(l_param).to_equal(["unresolved"])
+        expect(l_index).to_equal(["unresolved"])
+
+    it "preserves distinct runtime values when both VfsFileSize and u8.to_i64 are in scope":
+        step("Execute u8.to_i64 and VfsFileSize.to_i64 in the same module")
+        val sz = VfsFileSize(bytes: 4096)
+        expect(sz.to_i64()).to_equal(4096)
+        var packed: [u8] = []
+        packed.push(0x00u8)
+        packed.push(0x41u8)
+        packed.push(0xADu8)
+        packed.push(0xFFu8)
+        expect(_byte_param_to_i64(0xADu8)).to_equal(173)
+        expect(_byte_array_to_i64(packed, 0)).to_equal(0)
+        expect(_byte_array_to_i64(packed, 1)).to_equal(65)
+        expect(_byte_array_to_i64(packed, 2)).to_equal(173)
+        expect(_byte_array_to_i64(packed, 3)).to_equal(255)

@@ -1,0 +1,502 @@
+# Link Pipeline - Main linker orchestration.
+#
+# This module provides the main link pipeline that:
+# 1. Loads input SMF files
+# 2. Collects deferred type hints across modules
+# 3. Resolves cross-module types using HM inference
+# 4. Generates required specializations via ObjTaker
+# 5. Outputs SMF or native binary (via mold)
+#
+# Uses:
+# - compiler.types.type_infer.HmInferContext for cross-module type unification
+# - ObjTaker for object extraction and instantiation
+# - SmfReaderImpl for reading input files
+# - MoldBackend for native binary generation
+
+use compiler.types.type_infer.*
+use compiler.backend.linker.obj_taker.*
+use compiler.backend.linker.smf_reader.*
+use compiler.backend.linker.mold.*
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write_bytes}
+use std.nogc_sync_mut.io.process_ops.{shell}
+use std.nogc_async_mut.io.env_ops.{host_os}
+use compiler.backend.linker.smf_header.{u32_to_bytes}
+use std.common.target.{TargetOS}
+@when(os = "windows" or feature = "coff"):
+use compiler.backend.linker.msvc.{is_lld_link_available, is_msvc_available}
+@end
+
+fn _linker_remove_text(items: [text], value: text) -> [text]:
+    var kept: [text] = []
+    for item in items:
+        if item != value:
+            kept = kept.push(item)
+    kept
+
+export use compiler.backend.linker.link_types.{LinkConfig, LinkResult, LinkStats, LinkError, LinkErrorKind}
+export use compiler.common.driver_core_modes.{OutputFormat}
+
+# ============================================================================
+# Linker
+# ============================================================================
+
+struct Linker:
+    """Main linker that orchestrates the link pipeline."""
+    # Shared inference context for cross-module type unification
+    infer_ctx: HmInferContext
+    # ObjTaker for object extraction
+    obj_taker: ObjTaker
+    # Loaded SMF readers
+    readers: [SmfReaderImpl]
+    # Collected symbols (name -> (reader_index, symbol))
+    symbols: Dict<text, (i32, SmfSymbol)>
+    # Unresolved symbols
+    unresolved: [text]
+    # Errors accumulated during linking
+    errors: [LinkError]
+    # Configuration
+    config: LinkConfig
+
+impl Linker:
+    static fn new(config: LinkConfig) -> Linker:
+        """Create a new linker with the given configuration."""
+        val infer_ctx = HmInferContext.with_builtins()
+        val obj_taker_config = ObjTakerConfig(
+            enable_caching: true,
+            max_cache_size: 10000,
+            verbose: config.verbose,
+            allow_deferred: config.allow_deferred
+        )
+
+        Linker(
+            infer_ctx: infer_ctx,
+            obj_taker: ObjTaker.new(obj_taker_config),
+            readers: [],
+            symbols: {},
+            unresolved: [],
+            errors: [],
+            config: config
+        )
+
+    # ========================================================================
+    # Main Link Entry Point
+    # ========================================================================
+
+    me link(input_paths: [text]) -> LinkResult:
+        """Link multiple SMF files into output.
+
+        Pipeline:
+        1. Load all input SMF files
+        2. Collect symbols and identify unresolved references
+        3. Collect deferred type hints
+        4. Resolve cross-module types
+        5. Generate required instantiations
+        6. Write output (SMF or native)
+        """
+        if self.config.verbose:
+            print "[linker] Starting link of {input_paths.len()} inputs"
+
+        # 1. Load all inputs
+        val load_result = self.load_inputs(input_paths)
+        if load_result.is_err():
+            return LinkResult.Error(
+                message: "Failed to load inputs",
+                errors: self.errors
+            )
+
+        # 2. Collect symbols
+        self.collect_symbols()
+
+        # 3. Identify unresolved symbols
+        self.find_unresolved()
+
+        if self.config.verbose:
+            print "[linker] Found {self.unresolved.len()} unresolved symbols"
+
+        # 4. Collect deferred hints from all modules
+        val all_hints = self.collect_deferred_hints()
+
+        # 5. Resolve cross-module types
+        val resolve_result = self.resolve_cross_module(all_hints)
+        if resolve_result.is_err():
+            return LinkResult.Error(
+                message: "Type resolution failed",
+                errors: self.errors
+            )
+
+        # 6. Check for remaining unresolved. Generics are erased, so an unresolved
+        # symbol is a plain link error, never a template to specialize.
+        if not self.unresolved.is_empty() and not self.config.allow_deferred:
+            for sym in self.unresolved:
+                self.errors = self.errors.push(LinkError(
+                    kind: LinkErrorKind.SymbolNotFound,
+                    message: "Undefined symbol: {sym}",
+                    symbol: Some(sym),
+                    location: None
+                ))
+            return LinkResult.Error(
+                message: "Unresolved symbols",
+                errors: self.errors
+            )
+
+        # 8. Write output
+        val write_result = self.write_output()
+        if write_result.is_err():
+            return LinkResult.Error(
+                message: "Output failed",
+                errors: self.errors
+            )
+        val output_size = write_result.unwrap()
+
+        val stats = LinkStats(
+            input_count: self.readers.len() as i32,
+            symbol_count: self.symbols.keys().len() as i32,
+            deferred_count: self.unresolved.len() as i32,
+            output_size: output_size
+        )
+
+        LinkResult.Success(
+            output_path: self.config.output_path,
+            stats: stats
+        )
+
+    # ========================================================================
+    # Pipeline Steps
+    # ========================================================================
+
+    me load_inputs(paths: [text]) -> Result<(), text>:
+        """Load all input SMF files."""
+        for path in paths:
+            if self.config.verbose:
+                print "[linker] Loading: {path}"
+
+            match SmfReaderImpl.open(path):
+                case Ok(reader):
+                    self.readers = self.readers.push(reader)
+                case Err(open_err):
+                    self.errors = self.errors.push(LinkError(
+                        kind: LinkErrorKind.InternalError,
+                        message: "Failed to open: {path}: {open_err}",
+                        symbol: None,
+                        location: Some(path)
+                    ))
+                    return Err("Failed to open {path}")
+
+        Ok(())
+
+    me collect_symbols():
+        """Collect all exported symbols from inputs."""
+        for (idx, reader) in self.readers.enumerate():
+            val smf_reader: SmfReaderImpl = reader
+            for symbol in smf_reader.exported_symbols():
+                if self.symbols.has(symbol.name):
+                    # Duplicate symbol - check binding
+                    val (existing_idx, existing) = self.symbols[symbol.name]
+                    if existing.binding == SymbolBinding.Global and symbol.binding == SymbolBinding.Global:
+                        self.errors = self.errors.push(LinkError(
+                            kind: LinkErrorKind.DuplicateSymbol,
+                            message: "Duplicate symbol: {symbol.name}",
+                            symbol: Some(symbol.name),
+                            location: None
+                        ))
+                    # Keep first definition (or prefer Global over Weak)
+                else:
+                    self.symbols[symbol.name] = (idx as i32, symbol)
+
+    me find_unresolved():
+        """Find all unresolved symbol references."""
+        # Track already-recorded unresolved names in a Dict for O(1) dedup
+        # instead of scanning self.unresolved linearly on every symbol.
+        var seen_unresolved: Dict<text, bool> = {}
+        for existing in self.unresolved:
+            seen_unresolved[existing] = true
+        # Scan all readers for undefined symbols (referenced but not defined)
+        for reader in self.readers:
+            val symbols = reader.symbols.values()
+            for symbol in symbols:
+                if symbol.section_index < 0:
+                    # Check if this symbol is defined in our merged table
+                    if not self.symbols.has(symbol.name) and not seen_unresolved.has(symbol.name):
+                        seen_unresolved[symbol.name] = true
+                        self.unresolved = self.unresolved.push(symbol.name)
+
+    fn collect_deferred_hints() -> [DeferredHints]:
+        """Collect deferred type hints from all modules.
+
+        The note.sdn `type_inferences` table that used to feed this was
+        written by a removed pass; SMF inputs no
+        longer carry it, so there are no cross-module hints to collect."""
+        []
+
+    me resolve_cross_module(hints: [DeferredHints]) -> Result<(), text>:
+        """Resolve cross-module type unifications."""
+        if self.config.verbose:
+            print "[linker] Resolving {hints.len()} type hints"
+
+        # Group hints by symbol
+        var by_symbol: Dict<text, [DeferredHints]> = {}
+        for hint in hints:
+            if not by_symbol.has(hint.symbol):
+                by_symbol[hint.symbol] = []
+            var symbol_hint_list: [DeferredHints] = by_symbol[hint.symbol]
+            symbol_hint_list = symbol_hint_list.push(hint)
+            by_symbol[hint.symbol] = symbol_hint_list
+
+        # For each symbol with multiple hints, unify across modules
+        for (symbol, symbol_hints) in by_symbol:
+            if symbol_hints.len() > 1:
+                match self.unify_hints(symbol, symbol_hints):
+                    case Ok(_):
+                        pass
+                    case Err(unify_err):
+                        self.errors = self.errors.push(LinkError(
+                            kind: LinkErrorKind.TypeMismatch,
+                            message: unify_err,
+                            symbol: Some(symbol),
+                            location: None
+                        ))
+
+        # `self.errors.any(_.kind == ...)` desugars to a placeholder lambda
+        # (10.frontend/desugar/placeholder_lambda.spl) whose parameter type
+        # the seed did not infer from `[LinkError]` here, leaving `_`
+        # receiver-typed as a bare `i64` and `.kind` unresolvable. A plain
+        # loop with an explicitly typed rebind is the idiom proven elsewhere
+        # in this stage-2 pass.
+        var has_type_mismatch = false
+        for e in self.errors:
+            val err: LinkError = e
+            if err.kind == LinkErrorKind.TypeMismatch:
+                has_type_mismatch = true
+                break
+        if has_type_mismatch:
+            Err("Type unification failed")
+        else:
+            Ok(())
+
+    me unify_hints(symbol: text, hints: [DeferredHints]) -> Result<(), text>:
+        """Unify type hints for a single symbol across modules."""
+        # Collect all context types from hints. `UsageSite.context_type` is an
+        # optional (`InstantiationTypeInfoV1? = None`, PR #15613 replaced the
+        # old `has_context_type` presence flag), so presence is checked with
+        # `if val`. No constructor sets it today, so this loop still pushes
+        # nothing, keeping the observed no-op behavior exactly.
+        var context_types: [HirType] = []
+        for hint in hints:
+            for site in hint.usage_sites:
+                if val ctx_ty = site.context_type:
+                    context_types = context_types.push(ctx_ty)
+
+        # Unify all context types
+        if context_types.len() >= 2:
+            val first = context_types[0]
+            for ty in context_types[1..]:
+                self.infer_ctx.unify(first, ty)
+
+        Ok(())
+
+    me write_output() -> Result<i64, text>:
+        """Write the linked output."""
+        match self.config.output_format:
+            case Smf:
+                self.write_smf_output()
+            case Native:
+                self.write_native_output()
+            case Both:
+                Err("linker write_output: OutputFormat.Both is not supported by link.Linker; link SMF and native outputs separately")
+            case SelfContained:
+                Err("linker write_output: OutputFormat.SelfContained requires the self-contained pipeline (linker_wrapper link_to_self_contained), not link.Linker")
+            case SharedLib:
+                Err("linker write_output: OutputFormat.SharedLib requires the shared-linking pipeline (_LinkerWrapper shared_linking), not link.Linker")
+
+    me write_smf_output() -> Result<i64, text>:
+        """Write SMF format output."""
+        if self.config.verbose:
+            print "[linker] Writing SMF output: {self.config.output_path}"
+
+        # Serialize symbols and sections to SMF format
+        var buf: [u8] = []
+        # SMF magic: "SMF\0"
+        buf.push(0x53)
+        buf.push(0x4D)
+        buf.push(0x46)
+        buf.push(0x00)
+        # Version
+        buf.push(0x01)
+        buf.push(0x00)
+        # Symbol count
+        val sym_count = self.symbols.keys().len()
+        for b in u32_to_bytes(sym_count):
+            buf.push(b)
+        # Write symbol table entries
+        for sym_key in self.symbols.keys():
+            val sym_name: text = sym_key
+            val name_bytes: [u8] = sym_name.to_bytes()
+            for b in u32_to_bytes(name_bytes.len()):
+                buf.push(b)
+            for b in name_bytes:
+                buf.push(b)
+
+        # Write output file
+        file_atomic_write_bytes(self.config.output_path, buf)
+        Ok(buf.len())
+
+    me write_native_output() -> Result<i64, text>:
+        """Write native binary output via mold."""
+        if self.config.verbose:
+            print "[linker] Writing native output: {self.config.output_path}"
+
+        val backend = MoldBackend.create(self.config)?
+
+        # Collect all objects to link
+        var objects: [ResolvedObject] = []
+        for symbol_name in self.symbols.keys():
+            val symbol_entry = self.symbols[symbol_name]
+            val reader_idx = symbol_entry[0]
+            val symbol = symbol_entry[1]
+            if reader_idx >= 0:
+                val reader = self.readers[reader_idx as i32]
+                match reader.read_code(symbol):
+                    case Ok(code_bytes):
+                        objects = objects.push(ResolvedObject(
+                            name: symbol.name,
+                            code: code_bytes,
+                            symbol_type: symbol.ty
+                        ))
+                    case Err(_):
+                        pass
+
+        # Link via mold
+        backend.link(objects, self.config.output_path)?
+
+        # Get output size
+        val size = get_file_size(self.config.output_path)
+        Ok(size)
+
+    # ========================================================================
+    # Cleanup
+    # ========================================================================
+
+    me close():
+        """Close all readers and clean up resources."""
+        for reader in self.readers:
+            reader.close()
+
+# ============================================================================
+# Convenience Functions
+# ============================================================================
+
+fn link(inputs: [text], output: text) -> LinkResult:
+    """Link SMF files to SMF output."""
+    var linker = Linker.new(LinkConfig.smf(output))
+    linker.link(inputs)
+
+fn link_native(inputs: [text], output: text) -> LinkResult:
+    """Link SMF files to native binary."""
+    var linker = Linker.new(LinkConfig.native(output))
+    linker.link(inputs)
+
+fn link_with_config(inputs: [text], config: LinkConfig) -> LinkResult:
+    """Link SMF files with custom configuration."""
+    var linker = Linker.new(config)
+    linker.link(inputs)
+
+# ============================================================================
+# Helper
+# ============================================================================
+
+fn get_file_size(path: text) -> i64:
+    """Get file size in bytes using stat."""
+    linker_file_size(path)
+
+# ============================================================================
+# Linker Auto-Detection
+# ============================================================================
+
+enum BackendSystemLinker:
+    """Supported system linkers across all platforms."""
+    Mold        # mold (Linux - fastest)
+    Lld         # lld (LLVM linker - cross-platform)
+    LldLink     # lld-link (Windows MSVC-compatible)
+    Msvc        # Microsoft link.exe (Windows)
+    Ld          # GNU ld (Linux/Unix)
+    Ld64        # Apple ld64 (macOS)
+
+impl BackendSystemLinker:
+    fn name() -> text:
+        match self:
+            case BackendSystemLinker.Mold: "mold"
+            case BackendSystemLinker.Lld: "lld"
+            case BackendSystemLinker.LldLink: "lld-link"
+            case BackendSystemLinker.Msvc: "MSVC link.exe"
+            case BackendSystemLinker.Ld: "ld"
+            case BackendSystemLinker.Ld64: "ld64"
+
+    fn command() -> text:
+        match self:
+            case BackendSystemLinker.Mold: "mold"
+            case BackendSystemLinker.Lld: "lld"
+            case BackendSystemLinker.LldLink: "lld-link"
+            case BackendSystemLinker.Msvc: "link"
+            case BackendSystemLinker.Ld: "ld"
+            case BackendSystemLinker.Ld64: "ld"
+
+fn auto_detect_backend_linker() -> BackendSystemLinker:
+    """Auto-detect best available linker for current platform."""
+    val os = TargetOS.host()
+
+    match os:
+        case TargetOS.Linux:
+            # Prefer mold > lld > ld
+            if command_exists("mold"):
+                BackendSystemLinker.Mold
+            elif command_exists("lld"):
+                BackendSystemLinker.Lld
+            else:
+                BackendSystemLinker.Ld
+
+        case TargetOS.Windows:
+            @when(os = "windows" or feature = "coff"):
+            # Prefer lld-link > MSVC link.exe
+            if is_lld_link_available():
+                BackendSystemLinker.LldLink
+            elif is_msvc_available():
+                BackendSystemLinker.Msvc
+            else:
+                BackendSystemLinker.Lld  # Fallback (may not work)
+            @else:
+            BackendSystemLinker.Lld
+            @end
+
+        case TargetOS.MacOS:
+            # macOS uses ld64
+            BackendSystemLinker.Ld64
+
+        case TargetOS.FreeBSD:
+            # FreeBSD prefers lld
+            if command_exists("lld"):
+                BackendSystemLinker.Lld
+            else:
+                BackendSystemLinker.Ld
+
+        case _:
+            # Default to LLD for other platforms
+            BackendSystemLinker.Lld
+
+fn command_exists(cmd: text) -> bool:
+    """Check if command exists in PATH."""
+    # Platform-specific command check
+    if (host_os() == "windows"):
+        val result = shell("where {cmd} 2>nul")
+        result.exit_code == 0
+    else:
+        val result = shell("which {cmd} 2>/dev/null")
+        result.exit_code == 0
+
+fn get_linker_info() -> text:
+    """Get information about the detected linker."""
+    val linker = auto_detect_backend_linker()
+    "Detected linker: {linker.name()} (command: {linker.command()})"
+
+# ============================================================================
+# Exports
+# ============================================================================

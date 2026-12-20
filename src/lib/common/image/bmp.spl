@@ -1,0 +1,179 @@
+# BMP (Windows DIB) Encoder & Decoder — Pure Simple
+#
+# Supports uncompressed BI_RGB (0) 24-bit BGR and 32-bit BGRA bitmaps,
+# both bottom-up (height > 0) and top-down (height < 0), with strict 4-byte
+# row stride padding and upfront `max_pixels` budget enforcement.
+
+pub struct BmpImage:
+    width: i32
+    height: i32
+    bits_per_pixel: u16
+    pixels: [u32]       # row-major top-to-bottom 0xAARRGGBB
+
+fn _push_u16_le(buf: [u8], v: i64) -> [u8]:
+    var out = buf
+    out.push((v & 0xFF) as u8)
+    out.push(((v >> 8) & 0xFF) as u8)
+    out
+
+fn _push_u32_le(buf: [u8], v: i64) -> [u8]:
+    var out = buf
+    out.push((v & 0xFF) as u8)
+    out.push(((v >> 8) & 0xFF) as u8)
+    out.push(((v >> 16) & 0xFF) as u8)
+    out.push(((v >> 24) & 0xFF) as u8)
+    out
+
+fn _read_u16_le(data: [u8], off: i64) -> i64:
+    (data[off] as i64) | ((data[off + 1] as i64) << 8)
+
+fn _read_u32_le(data: [u8], off: i64) -> i64:
+    (data[off] as i64) | ((data[off + 1] as i64) << 8) |
+        ((data[off + 2] as i64) << 16) | ((data[off + 3] as i64) << 24)
+
+fn _read_i32_le(data: [u8], off: i64) -> i64:
+    val u = _read_u32_le(data, off)
+    if u >= 2147483648: u - 4294967296 else: u
+
+pub fn bmp_signature_valid(bytes: [u8]) -> bool:
+    bytes.len() >= 54 and bytes[0] == 66u8 and bytes[1] == 77u8  # "BM"
+
+pub fn encode_bmp_24(pixels: [u32], width: i32, height: i32) -> Result<[u8], text>:
+    """Encode row-major ARGB pixels as standard bottom-up 24-bit BGR BMP."""
+    val w = width as i64
+    val h = height as i64
+    if w <= 0 or h <= 0:
+        return Err("bmp: invalid dimensions {w}x{h}")
+    if pixels.len() != w * h:
+        return Err("bmp: pixel buffer length {pixels.len()} != {w * h}")
+
+    val row_raw = w * 3
+    val row_stride = (row_raw + 3) & (~3)
+    val pad = row_stride - row_raw
+    val image_size = row_stride * h
+    val file_size = 54 + image_size
+
+    var out: [u8] = [66u8, 77u8]        # "BM"
+    out = _push_u32_le(out, file_size)
+    out = _push_u32_le(out, 0)          # reserved
+    out = _push_u32_le(out, 54)         # pixel data offset
+    # BITMAPINFOHEADER (40 bytes)
+    out = _push_u32_le(out, 40)         # header size
+    out = _push_u32_le(out, w)
+    out = _push_u32_le(out, h)          # positive = bottom-up
+    out = _push_u16_le(out, 1)          # planes
+    out = _push_u16_le(out, 24)         # bpp
+    out = _push_u32_le(out, 0)          # BI_RGB
+    out = _push_u32_le(out, image_size)
+    out = _push_u32_le(out, 2835)       # 72 DPI X
+    out = _push_u32_le(out, 2835)       # 72 DPI Y
+    out = _push_u32_le(out, 0)
+    out = _push_u32_le(out, 0)
+
+    var y = h - 1
+    while y >= 0:
+        var x: i64 = 0
+        while x < w:
+            val px = (pixels[y * w + x] as i64) & 0xFFFFFFFF
+            out.push((px & 0xFF) as u8)          # B
+            out.push(((px >> 8) & 0xFF) as u8)   # G
+            out.push(((px >> 16) & 0xFF) as u8)  # R
+            x = x + 1
+        var p: i64 = 0
+        while p < pad:
+            out.push(0u8)
+            p = p + 1
+        y = y - 1
+    Ok(out)
+
+pub fn encode_bmp_32(pixels: [u32], width: i32, height: i32) -> Result<[u8], text>:
+    """Encode row-major ARGB pixels as standard bottom-up 32-bit BGRA BMP."""
+    val w = width as i64
+    val h = height as i64
+    if w <= 0 or h <= 0:
+        return Err("bmp: invalid dimensions {w}x{h}")
+    if pixels.len() != w * h:
+        return Err("bmp: pixel buffer length {pixels.len()} != {w * h}")
+
+    val image_size = w * h * 4
+    val file_size = 54 + image_size
+
+    var out: [u8] = [66u8, 77u8]        # "BM"
+    out = _push_u32_le(out, file_size)
+    out = _push_u32_le(out, 0)
+    out = _push_u32_le(out, 54)
+    out = _push_u32_le(out, 40)
+    out = _push_u32_le(out, w)
+    out = _push_u32_le(out, h)
+    out = _push_u16_le(out, 1)
+    out = _push_u16_le(out, 32)
+    out = _push_u32_le(out, 0)
+    out = _push_u32_le(out, image_size)
+    out = _push_u32_le(out, 2835)
+    out = _push_u32_le(out, 2835)
+    out = _push_u32_le(out, 0)
+    out = _push_u32_le(out, 0)
+
+    var y = h - 1
+    while y >= 0:
+        var x: i64 = 0
+        while x < w:
+            val px = (pixels[y * w + x] as i64) & 0xFFFFFFFF
+            out.push((px & 0xFF) as u8)          # B
+            out.push(((px >> 8) & 0xFF) as u8)   # G
+            out.push(((px >> 16) & 0xFF) as u8)  # R
+            out.push(((px >> 24) & 0xFF) as u8)  # A
+            x = x + 1
+        y = y - 1
+    Ok(out)
+
+pub fn decode_bmp_to_argb_bounded(data: [u8], max_pixels: i64) -> Result<BmpImage, text>:
+    """Decode uncompressed 24-bit or 32-bit BMP into top-to-bottom ARGB within `max_pixels`."""
+    if not bmp_signature_valid(data):
+        return Err("bmp: invalid header or truncated file")
+    val pixel_offset = _read_u32_le(data, 10)
+    val dib_size = _read_u32_le(data, 14)
+    if dib_size < 40 or pixel_offset < 14 + dib_size or pixel_offset > data.len():
+        return Err("bmp: invalid DIB header size or pixel offset")
+
+    val w = _read_i32_le(data, 18)
+    val raw_h = _read_i32_le(data, 22)
+    val top_down = raw_h < 0
+    val h = if top_down: -raw_h else: raw_h
+    val planes = _read_u16_le(data, 26)
+    val bpp = _read_u16_le(data, 28)
+    val compression = _read_u32_le(data, 30)
+
+    if w <= 0 or h <= 0:
+        return Err("bmp: invalid dimensions {w}x{h}")
+    if max_pixels <= 0 or w > max_pixels or h > max_pixels or w > max_pixels / h:
+        return Err("bmp: dimensions {w}x{h} exceed pixel budget {max_pixels}")
+    if planes != 1:
+        return Err("bmp: invalid planes {planes}")
+    if compression != 0:
+        return Err("bmp: unsupported compression {compression} (only BI_RGB=0 supported)")
+    if bpp != 24 and bpp != 32:
+        return Err("bmp: unsupported bpp {bpp} (only 24 and 32 supported)")
+
+    val bytes_per_pixel = bpp / 8
+    val row_stride = ((w * bytes_per_pixel) + 3) & (~3)
+    if pixel_offset + row_stride * h > data.len():
+        return Err("bmp: pixel payload truncated")
+
+    var pixels: [u32] = [0u32; w * h]
+    var row: i64 = 0
+    while row < h:
+        val dst_y = if top_down: row else: (h - 1 - row)
+        val src_row = pixel_offset + row * row_stride
+        var x: i64 = 0
+        while x < w:
+            val off = src_row + x * bytes_per_pixel
+            val b = data[off] as i64
+            val g = data[off + 1] as i64
+            val r = data[off + 2] as i64
+            val a = if bpp == 32: data[off + 3] as i64 else: 255
+            pixels[dst_y * w + x] = (((a & 0xFF) << 24) | ((r & 0xFF) << 16) | ((g & 0xFF) << 8) | (b & 0xFF)) as u32
+            x = x + 1
+        row = row + 1
+
+    Ok(BmpImage(width: w as i32, height: h as i32, bits_per_pixel: bpp as u16, pixels: pixels))

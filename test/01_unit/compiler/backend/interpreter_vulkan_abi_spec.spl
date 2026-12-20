@@ -1,0 +1,64 @@
+# @bug pure_simple_interpreter_has_no_rt_vulkan_binding_2026-12-11
+# @req REQ-GPU-VULKAN-INTERPRETER-ABI
+# Reproducer spec for rt_vulkan_* extern dispatch in the pure-Simple HIR
+# interpreter ABI (`interpreter_run_abi`). Exercises scalar, buffer, and
+# error-handling paths without relying on Result equality inside std.spec.
+
+use std.spec.{describe, it, expect}
+use compiler.backend.backend_types.{Value, BackendError}
+use compiler.backend.interpreter_run_abi.{interpreter_run_abi}
+
+fn _vk_call(name: text, args: [Value]) -> Result<Value, BackendError>?:
+    interpreter_run_abi(name, "std.nogc_sync_mut.gpu.engine2d.sffi_vulkan", true, args, [])
+
+fn _vk_outcome(name: text, args: [Value]) -> text:
+    match _vk_call(name, args):
+        case Some(Err(error)): return "err:" + error.message
+        case Some(Ok(Value.Bool(b))): return "bool=" + (if b: "true" else: "false")
+        case Some(Ok(Value.Int(n))): return "int=" + n.to_text()
+        case Some(Ok(Value.String(s))): return "str:" + s
+        case Some(Ok(Value.Array(items))): return "arr=" + items.len().to_text()
+        case Some(Ok(Value.Unit)): return "unit"
+        case Some(Ok(_)): return "ok"
+        case _: return "unhandled"
+
+describe "Pure-Simple HIR interpreter rt_vulkan_* ABI dispatch":
+    it "dispatches availability, device count, and init without returning unhandled":
+        val avail = _vk_outcome("rt_vulkan_is_available", [])
+        expect(avail).to_start_with("bool=")
+        val count = _vk_outcome("rt_vulkan_device_count", [])
+        expect(count).to_start_with("int=")
+        val init_res = _vk_outcome("rt_vulkan_init", [])
+        expect(init_res).to_start_with("bool=")
+        val err_str = _vk_outcome("rt_vulkan_get_last_error", [])
+        expect(err_str).to_start_with("str:")
+        if init_res == "bool=true":
+            val buf = _vk_call("rt_vulkan_alloc_buffer", [Value.Int(16), Value.Int(0x80)])
+            match buf:
+                case Some(Ok(Value.Int(handle))):
+                    expect(handle).to_be_greater_than(0)
+                    val upload = _vk_outcome("rt_vulkan_copy_to_buffer", [
+                        Value.Int(handle),
+                        Value.Array([Value.Int(0x11), Value.Int(0x22), Value.Int(0x33), Value.Int(0x44)]),
+                        Value.Int(0)
+                    ])
+                    expect(upload).to_equal("bool=true")
+                    val readback = _vk_call("rt_vulkan_read_buffer_bytes", [
+                        Value.Int(handle), Value.Int(4), Value.Int(0)
+                    ])
+                    match readback:
+                        case Some(Ok(Value.Array(bytes))):
+                            expect(bytes.len()).to_equal(4)
+                        case _:
+                            expect("readback array").to_equal("failed")
+                    expect(_vk_outcome("rt_vulkan_free_buffer", [Value.Int(handle)])).to_equal("bool=true")
+                case _:
+                    expect("buffer handle").to_equal("failed")
+            expect(_vk_outcome("rt_vulkan_shutdown", [])).to_equal("bool=true")
+
+    it "validates argument counts and types instead of falling through":
+        expect(_vk_outcome("rt_vulkan_is_available", [Value.Int(123)])).to_start_with("err:")
+        expect(_vk_outcome("rt_vulkan_select_device", [])).to_start_with("err:")
+        expect(_vk_outcome("rt_vulkan_alloc_buffer", [Value.Int(64)])).to_start_with("err:")
+        expect(_vk_outcome("rt_vulkan_select_device", [Value.String("bad")])).to_start_with("err:")
+        expect(_vk_outcome("rt_vulkan_unknown_symbol_xyz", [])).to_equal("unhandled")

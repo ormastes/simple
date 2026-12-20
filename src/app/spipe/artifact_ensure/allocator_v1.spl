@@ -1,0 +1,272 @@
+#![allow(primitive_api)] # Artifact ensure allocator tracks sequence counters and settlement flags
+"""Idempotent SPipe artifact reservation, leased blocks, provisional settlement, and tombstones."""
+# @req REQ-TRC-ENSURE-001
+
+use std.common.traceability.model_v2.{TraceArtifactKindV2, trace_artifact_kind_name_v2}
+use std.common.traceability.enforce_types_v1.{
+    TraceArtifactEnsureRequestV1, TraceArtifactEnsureResultV1
+}
+
+pub struct TraceLeaseBlockV1:
+    agent_id: text
+    namespace_prefix: text
+    next_num: i64
+    end_num: i64
+
+pub struct TraceAllocatorEntryV1:
+    request_key: text
+    stable_id: text
+    human_id: text
+    feature: text
+    kind: TraceArtifactKindV2
+    owner: text
+    purpose: text
+    canonical_path: text
+    section_anchor: text
+    template_id: text
+    alias_of: text?
+    retired: bool
+
+pub struct TraceAllocatorStateV1:
+    namespace_prefix: text
+    next_online_num: i64
+    next_prov_seq: i64
+    entries: [TraceAllocatorEntryV1]
+    leases: [TraceLeaseBlockV1]
+    tombstones: [text]
+    feature_owner_docs: Dict<text, text>
+
+pub fn spipe_allocator_new_v1(namespace_prefix: text, start_num: i64) -> TraceAllocatorStateV1:
+    TraceAllocatorStateV1(
+        namespace_prefix: namespace_prefix,
+        next_online_num: start_num,
+        next_prov_seq: 1,
+        entries: [],
+        leases: [],
+        tombstones: [],
+        feature_owner_docs: {}
+    )
+
+fn _pad4(n: i64) -> text:
+    if n < 10:
+        return "000" + n.to_text()
+    if n < 100:
+        return "00" + n.to_text()
+    if n < 1000:
+        return "0" + n.to_text()
+    n.to_text()
+
+fn _slug_anchor(s: text) -> text:
+    var out = ""
+    for ch in s.to_lower():
+        if (ch >= "a" and ch <= "z") or (ch >= "0" and ch <= "9"):
+            out = out + ch
+        elif ch == " " or ch == "-" or ch == "_":
+            out = out + "-"
+    "#" + out
+
+fn _canonical_path_for(state: TraceAllocatorStateV1, req: TraceArtifactEnsureRequestV1) -> (text, text):
+    val kname = trace_artifact_kind_name_v2(req.kind)
+    val owner_key = req.feature + "::" + kname
+    if state.feature_owner_docs.contains_key(owner_key):
+        val existing = state.feature_owner_docs[owner_key]
+        return (existing, _slug_anchor(req.purpose))
+    if req.kind == TraceArtifactKindV2.ArchitectureDecision:
+        return ("doc/04_architecture/" + req.feature + ".md", _slug_anchor(req.purpose))
+    if req.kind == TraceArtifactKindV2.DesignDoc:
+        return ("doc/05_design/" + req.feature + ".md", _slug_anchor(req.purpose))
+    if req.kind == TraceArtifactKindV2.ResearchFinding:
+        return ("doc/01_research/local/" + req.feature + ".md", _slug_anchor(req.purpose))
+    if req.kind == TraceArtifactKindV2.AcceptanceSpec:
+        return ("test/03_system/app/" + req.feature + "/feature/" + req.feature + "_spec.spl", _slug_anchor(req.purpose))
+    ("doc/02_requirements/feature/" + req.feature + ".md", _slug_anchor(req.purpose))
+
+fn _template_for(kind: TraceArtifactKindV2) -> text:
+    "tmpl:" + trace_artifact_kind_name_v2(kind) + "/v2"
+
+pub fn spipe_allocator_with_lease_v1(
+    state: TraceAllocatorStateV1,
+    agent_id: text,
+    start_num: i64,
+    end_num: i64
+) -> TraceAllocatorStateV1:
+    var next_leases = state.leases
+    next_leases.push(TraceLeaseBlockV1(
+        agent_id: agent_id,
+        namespace_prefix: state.namespace_prefix,
+        next_num: start_num,
+        end_num: end_num
+    ))
+    TraceAllocatorStateV1(..state, leases: next_leases)
+
+pub fn spipe_artifact_ensure_v1(
+    state: TraceAllocatorStateV1,
+    req: TraceArtifactEnsureRequestV1
+) -> Result<(TraceAllocatorStateV1, TraceArtifactEnsureResultV1), text>:
+    if req.feature == "" or req.owner == "" or req.purpose == "" or req.request_key == "":
+        return Err("TRACE-ID: spipe artifact ensure requires feature, owner, purpose, and request_key")
+
+    for e in state.entries:
+        if e.feature == req.feature and e.kind == req.kind and e.request_key == req.request_key and not e.retired:
+            return Ok((state, TraceArtifactEnsureResultV1(
+                status: "existing",
+                stable_id: e.stable_id,
+                human_id: e.human_id,
+                canonical_path: e.canonical_path,
+                section_anchor: e.section_anchor,
+                template_id: e.template_id,
+                alias_of: e.alias_of
+            )))
+
+    var next_online = state.next_online_num
+    var next_prov = state.next_prov_seq
+    var next_leases = state.leases
+    var human_id = ""
+    var res_status = "reserved"
+
+    if req.mode == "provisional":
+        human_id = "PROV-" + req.owner + "-" + _pad4(next_prov)
+        next_prov = next_prov + 1
+        res_status = "provisional"
+    elif req.mode == "leased":
+        var leased = false
+        var li = 0
+        while li < next_leases.len():
+            val lb = next_leases[li]
+            if lb.agent_id == req.owner and lb.next_num <= lb.end_num:
+                var candidate = "REQ-" + lb.namespace_prefix + "-" + _pad4(lb.next_num)
+                var num = lb.next_num
+                while state.tombstones.contains(candidate) and num < lb.end_num:
+                    num = num + 1
+                    candidate = "REQ-" + lb.namespace_prefix + "-" + _pad4(num)
+                if not state.tombstones.contains(candidate):
+                    human_id = candidate
+                    next_leases[li] = TraceLeaseBlockV1(
+                        agent_id: lb.agent_id,
+                        namespace_prefix: lb.namespace_prefix,
+                        next_num: num + 1,
+                        end_num: lb.end_num
+                    )
+                    leased = true
+                    break
+            li = li + 1
+        if not leased:
+            return Err("TRACE-ID: no available leased ID block for owner " + req.owner)
+    else:
+        var candidate = "REQ-" + state.namespace_prefix + "-" + _pad4(next_online)
+        while state.tombstones.contains(candidate):
+            next_online = next_online + 1
+            candidate = "REQ-" + state.namespace_prefix + "-" + _pad4(next_online)
+        human_id = candidate
+        next_online = next_online + 1
+
+    val stable_id = "ART-" + state.namespace_prefix + "-" + _pad4(state.entries.len() + 1)
+    val loc = _canonical_path_for(state, req)
+    val cpath = loc.0
+    val anchor = loc.1
+    val tmpl = _template_for(req.kind)
+
+    var next_owners = state.feature_owner_docs
+    val owner_key = req.feature + "::" + trace_artifact_kind_name_v2(req.kind)
+    if not next_owners.contains_key(owner_key):
+        next_owners[owner_key] = cpath
+
+    var next_entries = state.entries
+    next_entries.push(TraceAllocatorEntryV1(
+        request_key: req.request_key,
+        stable_id: stable_id,
+        human_id: human_id,
+        feature: req.feature,
+        kind: req.kind,
+        owner: req.owner,
+        purpose: req.purpose,
+        canonical_path: cpath,
+        section_anchor: anchor,
+        template_id: tmpl,
+        alias_of: None,
+        retired: false
+    ))
+
+    val next_state = TraceAllocatorStateV1(
+        namespace_prefix: state.namespace_prefix,
+        next_online_num: next_online,
+        next_prov_seq: next_prov,
+        entries: next_entries,
+        leases: next_leases,
+        tombstones: state.tombstones,
+        feature_owner_docs: next_owners
+    )
+    val result = TraceArtifactEnsureResultV1(
+        status: res_status,
+        stable_id: stable_id,
+        human_id: human_id,
+        canonical_path: cpath,
+        section_anchor: anchor,
+        template_id: tmpl,
+        alias_of: None
+    )
+    Ok((next_state, result))
+
+pub fn spipe_settle_provisional_v1(
+    state: TraceAllocatorStateV1,
+    prov_id: text
+) -> Result<(TraceAllocatorStateV1, TraceArtifactEnsureResultV1), text>:
+    var target_idx = -1
+    var i = 0
+    while i < state.entries.len():
+        if state.entries[i].human_id == prov_id and not state.entries[i].retired:
+            target_idx = i
+            break
+        i = i + 1
+    if target_idx < 0:
+        return Err("TRACE-ID: unknown provisional ID " + prov_id)
+    var next_online = state.next_online_num
+    var settled_id = "REQ-" + state.namespace_prefix + "-" + _pad4(next_online)
+    while state.tombstones.contains(settled_id):
+        next_online = next_online + 1
+        settled_id = "REQ-" + state.namespace_prefix + "-" + _pad4(next_online)
+    next_online = next_online + 1
+
+    var next_entries = state.entries
+    val old = next_entries[target_idx]
+    next_entries[target_idx] = TraceAllocatorEntryV1(
+        request_key: old.request_key,
+        stable_id: old.stable_id,
+        human_id: settled_id,
+        feature: old.feature,
+        kind: old.kind,
+        owner: old.owner,
+        purpose: old.purpose,
+        canonical_path: old.canonical_path,
+        section_anchor: old.section_anchor,
+        template_id: old.template_id,
+        alias_of: Some(prov_id),
+        retired: false
+    )
+    val next_state = TraceAllocatorStateV1(..state, next_online_num: next_online, entries: next_entries)
+    val res = TraceArtifactEnsureResultV1(
+        status: "settled",
+        stable_id: old.stable_id,
+        human_id: settled_id,
+        canonical_path: old.canonical_path,
+        section_anchor: old.section_anchor,
+        template_id: old.template_id,
+        alias_of: Some(prov_id)
+    )
+    Ok((next_state, res))
+
+pub fn spipe_retire_id_v1(state: TraceAllocatorStateV1, human_id: text) -> TraceAllocatorStateV1:
+    var next_tombs = state.tombstones
+    if not next_tombs.contains(human_id):
+        next_tombs.push(human_id)
+    var next_entries: [TraceAllocatorEntryV1] = []
+    for e in state.entries:
+        if e.human_id == human_id:
+            next_entries.push(TraceAllocatorEntryV1(..e, retired: true))
+        else:
+            next_entries.push(e)
+    TraceAllocatorStateV1(..state, entries: next_entries, tombstones: next_tombs)
+
+export TraceLeaseBlockV1, TraceAllocatorEntryV1, TraceAllocatorStateV1
+export spipe_allocator_new_v1, spipe_allocator_with_lease_v1
+export spipe_artifact_ensure_v1, spipe_settle_provisional_v1, spipe_retire_id_v1

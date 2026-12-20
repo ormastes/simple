@@ -1,0 +1,334 @@
+use std.spec.*
+use compiler.backend.runtime_compiler.{c_compiler_override, find_c_compiler, find_runtime_source_dir, runtime_abi_policy_v1, runtime_abi_define_args_v1, runtime_c_windows_parallel_uncached_v1, runtime_core_c_sources_v1, runtime_object_paths_v1, runtime_posix_cache_prune_v1, runtime_thread_rust_owner_v1, _is_mingw, _is_msvc_cc, _runtime_dir_walk_up, _runtime_dir_not_found_message, _runtime_posix_cache_keep_v1, _runtime_posix_cache_min_age_s_v1}
+use compiler.backend.llvm_native_link_runtime_owner.{llvm_runtime_owner_compile_owner_v1}
+use app.io.mod.{cwd}
+use std.io_runtime.{dir_create, dir_exists, dir_remove_all, file_exists, file_read_nullable, file_write, getpid, process_run}
+
+extern fn rt_env_get(key: text) -> text?
+extern fn rt_env_set(key: text, value: text)
+
+fn with_env(key: text, value: text, block: fn()):
+    val previous = rt_env_get(key) ?? ""
+    rt_env_set(key, value)
+    block()
+    rt_env_set(key, previous)
+
+describe "Runtime Compiler":
+    it "defaults the production runtime ABI policy to selected v1":
+        with_env("SIMPLE_ABI_POLICY", "", fn():
+            val policy = runtime_abi_policy_v1()
+            expect(policy.is_ok()).to_be(true)
+            expect(policy.unwrap()).to_equal("v1")
+        )
+
+    it "rejects deferred and maps selected v1 to both canonical C defines":
+        with_env("SIMPLE_ABI_POLICY", "deferred", fn():
+            val policy = runtime_abi_policy_v1()
+            expect(policy.is_err()).to_be(true)
+            expect(policy.unwrap_err()).to_contain("selected policy is v1")
+        )
+        with_env("SIMPLE_ABI_POLICY", "v1", fn():
+            val policy = runtime_abi_policy_v1()
+            expect(policy.is_ok()).to_be(true)
+            expect(runtime_abi_define_args_v1(policy.unwrap(), true)).to_equal([
+                "/DSIMPLE_ABI_VERSION=1", "/DSIMPLE_ABI_VERSION_DEFERRED=0"])
+        )
+
+    it "rejects an unknown runtime ABI policy before producing defines":
+        with_env("SIMPLE_ABI_POLICY", "automatic", fn():
+            val policy = runtime_abi_policy_v1()
+            expect(policy.is_err()).to_be(true)
+            expect(policy.unwrap_err()).to_contain("selected policy is v1")
+        )
+
+    it "recognizes MSVC-compatible driver spellings without classifying GNU clang":
+        expect(_is_msvc_cc("cl")).to_be(true)
+        expect(_is_msvc_cc("C:\\VS\\BIN\\CL.EXE")).to_be(true)
+        expect(_is_msvc_cc("C:/VS/bin/cl")).to_be(true)
+        expect(_is_msvc_cc("C:/LLVM/bin/clang-cl.exe")).to_be(true)
+        expect(_is_msvc_cc("C:\\LLVM\\bin\\clang-cl")).to_be(true)
+        expect(_is_msvc_cc("clang-cl")).to_be(true)
+        expect(_is_msvc_cc("clang.exe")).to_be(false)
+        expect(_is_msvc_cc("gcc.exe")).to_be(false)
+
+    it "honors SIMPLE_CC override":
+        with_env("SIMPLE_NATIVE_BUILD_TARGET", "aarch64-unknown-linux-gnu", fn():
+            with_env("SIMPLE_CC", "/custom/toolchain/cc", fn():
+                expect(find_c_compiler()).to_equal("/custom/toolchain/cc")
+            )
+        )
+
+    it "uses the GNU link driver for runtime and entry compilation":
+        with_env("CC", "/pinned/llvm-mingw/clang.exe", fn():
+            with_env("SIMPLE_CC", "/ambient/clang.exe", fn():
+                expect(c_compiler_override(true, false, "host")).to_equal("/pinned/llvm-mingw/clang.exe")
+            )
+        )
+
+    it "falls back to SIMPLE_CC when Windows GNU CC is empty":
+        with_env("CC", "", fn():
+            with_env("SIMPLE_CC", "/fallback/llvm-mingw/clang.exe", fn():
+                expect(c_compiler_override(true, false, "host")).to_equal("/fallback/llvm-mingw/clang.exe")
+            )
+        )
+
+    it "rejects a non-Clang CC on the unqualified Windows GNU lane":
+        with_env("CC", "C:/VS/cl.exe", fn():
+            expect(c_compiler_override(true, false, "host")).to_equal("")
+        )
+
+    it "fails closed after a rejected override instead of rediscovering":
+        with_env("SIMPLE_NATIVE_BUILD_TARGET", "x86_64-pc-windows-gnu", fn():
+            with_env("CC", "", fn():
+                with_env("SIMPLE_CC", "C:/VS/cl.exe", fn():
+                    expect(find_c_compiler()).to_equal("")
+                )
+            )
+        )
+
+    it "keeps SIMPLE_CC as the cross driver on a Windows GNU host":
+        with_env("CC", "/pinned/llvm-mingw/clang.exe", fn():
+            with_env("SIMPLE_CC", "/cross/clang", fn():
+                expect(c_compiler_override(true, true, "aarch64-unknown-linux-gnu")).to_equal("/cross/clang")
+            )
+        )
+
+    it "reuses the llvm-mingw CC for a Windows GNU cross architecture":
+        # Repro: x86_64 Windows host -> aarch64-pc-windows-gnu found no C
+        # compiler unless SIMPLE_CC was set; llvm-mingw clang is multi-target.
+        with_env("CC", "/pinned/llvm-mingw/clang.exe", fn():
+            with_env("SIMPLE_CC", "", fn():
+                expect(c_compiler_override(true, true, "aarch64-pc-windows-gnu")).to_equal("/pinned/llvm-mingw/clang.exe")
+            )
+            with_env("SIMPLE_CC", "/explicit/clang.exe", fn():
+                expect(c_compiler_override(true, true, "aarch64-pc-windows-gnu")).to_equal("/explicit/clang.exe")
+            )
+        )
+
+    it "accepts a non-Clang cross driver on a Windows GNU host":
+        with_env("CC", "/pinned/llvm-mingw/clang.exe", fn():
+            with_env("SIMPLE_CC", "/cross/gcc", fn():
+                expect(c_compiler_override(true, true, "aarch64-unknown-linux-gnu")).to_equal("/cross/gcc")
+            )
+        )
+
+    it "honors the explicit Windows ABI outside MSYS":
+        with_env("SIMPLE_LINKER_FLAVOR", "", fn():
+            with_env("MSYSTEM", "", fn():
+                with_env("SIMPLE_WINDOWS_ABI", "gnu", fn():
+                    expect(_is_mingw()).to_be(true)
+                )
+                with_env("SIMPLE_WINDOWS_ABI", "msvc", fn():
+                    expect(_is_mingw()).to_be(false)
+                )
+            )
+        )
+
+    it "fails closed before host compiler discovery when a cross driver is missing":
+        val source = file_read_nullable("src/compiler/70.backend/backend/runtime_compiler.spl") ?? ""
+        val finder_pos = source.find("fn find_c_compiler()")
+        val discovery_pos = source.find("# Runtime Source Discovery")
+        val finder_source = source.substring(finder_pos, discovery_pos)
+        val cross_pos = finder_source.find("val plan = hosted_c_compiler_plan")
+        val lookup_pos = finder_source.find(r"command -v {plan.command}")
+        val windows_pos = finder_source.find("if _is_windows()")
+        val guarded = finder_source.substring(cross_pos, windows_pos)
+        expect(cross_pos).to_be_greater_than(-1)
+        expect(lookup_pos).to_be_greater_than(cross_pos)
+        expect(windows_pos).to_be_greater_than(lookup_pos)
+        expect(guarded).to_contain("return \"\"")
+
+    it "cleans every planned runtime object on post-plan failure":
+        val source = file_read_nullable("src/compiler/70.backend/backend/runtime_compiler.spl") ?? ""
+        val compile_pos = source.find("fn compile_runtime_objects(")
+        val cleanup_fn_pos = source.find("fn cleanup_runtime_objects(")
+        val compile_source = source.substring(compile_pos, cleanup_fn_pos)
+        expect(compile_source.split("cleanup_runtime_objects(objects)").len() - 1).to_equal(4)
+        expect(compile_source).to_contain("if not file_exists(src_path):\n            cleanup_runtime_objects(objects)\n            return Err(\"Required runtime source not found")
+        val failure_pos = compile_source.find("if comp_code != 0:")
+        val failure_end = compile_source.find("object_count = object_count + 1")
+        expect(failure_pos).to_be_greater_than(-1)
+        expect(failure_end).to_be_greater_than(failure_pos)
+        val failure_source = compile_source.substring(failure_pos, failure_end)
+        val cleanup_pos = failure_source.find("cleanup_runtime_objects(objects)")
+        val return_pos = failure_source.find("return Err(")
+        expect(cleanup_pos).to_be_greater_than(-1)
+        expect(return_pos).to_be_greater_than(cleanup_pos)
+        expect(compile_source).to_contain("if object_count == 0:\n        cleanup_runtime_objects(objects)\n        return Err(\"No runtime source files were compiled\")")
+        expect(compile_source).to_contain("if object_count < sources.len():\n        cleanup_runtime_objects(objects)\n        return Err(\"Expected ")
+
+    it "routes runtime compilation through exact canonical I/O owners":
+        step("Verify: canonical facades preserve nullable env and direct process semantics")
+        val source = file_read_nullable("src/compiler/70.backend/backend/runtime_compiler.spl") ?? ""
+        expect(source).to_contain("use std.io_runtime.{host_arch, host_os, env_get_nullable, file_exists, file_delete, process_run}")
+        expect(source).to_contain("use std.nogc_sync_mut.io.sysinfo_ops.\{getpid}")
+        expect(source.contains("extern fn rt_env_get")).to_be(false)
+        expect(source.contains("extern fn rt_file_exists")).to_be(false)
+        expect(source.contains("extern fn rt_file_delete")).to_be(false)
+        expect(source.contains("extern fn rt_process_run")).to_be(false)
+        expect(source.contains("extern fn rt_getpid")).to_be(false)
+        expect(source.split("env_get_nullable(").len() - 1).to_equal(19)
+        expect(source.split("file_exists(").len() - 1).to_equal(8)
+        expect(source.split("process_run(cc, comp_args)").len() - 1).to_equal(1)
+        expect(source.split("val pid = getpid()").len() - 1).to_equal(1)
+        expect(source.split("val compile_pid = getpid()").len() - 1).to_equal(1)
+        # rt_path_absolute remains direct until a nullable facade preserves its
+        # failure sentinel instead of narrowing it to non-nullable text.
+        expect(source.split("extern fn rt_path_absolute(path: text) -> text?").len() - 1).to_equal(1)
+        expect(source.split("file_delete(obj)").len() - 1).to_equal(1)
+
+    it "includes the contract ABI owner in every fresh hosted runtime bundle":
+        val source = file_read_nullable("src/compiler/70.backend/backend/runtime_compiler.spl") ?? ""
+        val compile_pos = source.find("fn compile_runtime_objects(")
+        val cleanup_fn_pos = source.find("fn cleanup_runtime_objects(")
+        val compile_source = source.substring(compile_pos, cleanup_fn_pos)
+        # Ordinary and Stage4 profiles retain the initial owner list; core-C
+        # selects the shared source plan and uses the same object mapper.
+        expect(compile_source.split("\"runtime_contracts\"").len() - 1).to_equal(1)
+        expect(compile_source).to_contain("sources = runtime_core_c_sources_v1()")
+        expect(compile_source).to_contain("val objects = runtime_object_paths_v1(sources, object_prefix, ext)")
+        val core_sources = runtime_core_c_sources_v1()
+        var contract_count = 0
+        for name in core_sources:
+            if name == "runtime_contracts":
+                contract_count = contract_count + 1
+        expect(contract_count).to_equal(1)
+        val objects = runtime_object_paths_v1(core_sources, "build/core/", ".o")
+        expect(objects.len()).to_equal(core_sources.len())
+        expect(objects).to_contain("build/core/runtime_contracts.o")
+
+    it "selects the Rust thread-handle owner only for runtime owner rust on COFF native-all":
+        # owner=rust, native-all (include_dynload=false) on COFF: Rust owns rt_thread_*.
+        expect(runtime_thread_rust_owner_v1("rust", false, false, true, "host")).to_equal(true)
+        expect(runtime_thread_rust_owner_v1("rust", false, false, false, "x86_64-pc-windows-gnu")).to_equal(true)
+        # ELF native-all, dynload, and core-C compositions keep the C owner.
+        expect(runtime_thread_rust_owner_v1("rust", false, false, false, "x86_64-unknown-linux-gnu")).to_equal(false)
+        expect(runtime_thread_rust_owner_v1("rust", true, false, true, "host")).to_equal(false)
+        expect(runtime_thread_rust_owner_v1("rust", false, true, true, "host")).to_equal(false)
+        # The default owner c never renames the C thread family itself...
+        expect(runtime_thread_rust_owner_v1("c", false, false, true, "host")).to_equal(false)
+        # ...but a native-all link that ceding does not cover (windows-gnu)
+        # compiles for the rust thread owner, keeping eff83aaa8b4's fix.
+        val gnu_owner = llvm_runtime_owner_compile_owner_v1("c", "r/libsimple_native_all.a", false)
+        expect(gnu_owner).to_equal("rust")
+        expect(runtime_thread_rust_owner_v1(gnu_owner, false, false, false, "x86_64-pc-windows-gnu")).to_equal(true)
+        expect(llvm_runtime_owner_compile_owner_v1("c", "r/simple_native_all.lib", true)).to_equal("c")
+
+    it "honors SIMPLE_PROJECT_ROOT override before cwd fallback":
+        val project_root = cwd()
+        with_env("SIMPLE_PROJECT_ROOT", project_root, fn():
+            expect(find_runtime_source_dir()).to_equal("{project_root}/src/runtime")
+        )
+
+    it "finds runtime sources from cwd when no override is set":
+        with_env("SIMPLE_PROJECT_ROOT", "", fn():
+            expect(find_runtime_source_dir()).to_equal("src/runtime")
+        )
+
+    # bug native_build_inprocess_link_access_violation_2026-11-05
+    it "renders the missing-runtime diagnostic as text when SIMPLE_PROJECT_ROOT is unset":
+        with_env("SIMPLE_PROJECT_ROOT", "", fn():
+            val msg = _runtime_dir_not_found_message()
+            expect(msg).to_start_with("Runtime source directory not found")
+            expect(msg).to_contain("SIMPLE_PROJECT_ROOT=<unset>")
+            expect(msg).to_contain("running executable (")
+        )
+
+    it "renders the missing-runtime diagnostic with the configured project root":
+        with_env("SIMPLE_PROJECT_ROOT", "/w1/probe/root", fn():
+            val msg = _runtime_dir_not_found_message()
+            expect(msg).to_contain("SIMPLE_PROJECT_ROOT=/w1/probe/root")
+            expect(msg).to_contain("under the current directory (")
+        )
+
+    it "marks POSIX runtime cache subdirs used and prunes stale keyed siblings on publish":
+        val base = "build/test-artifacts/rt-objcache-prune-{getpid()}"
+        dir_remove_all(base)
+        val k1 = "0000000000000000000000000000000000000001"
+        val k2 = "0000000000000000000000000000000000000002"
+        val k3 = "0000000000000000000000000000000000000003"
+        val k4 = "0000000000000000000000000000000000000004"
+        for k in [k1, k2, k3, k4, "foreign-dir"]:
+            expect(dir_create(base + "/" + k, true)).to_equal(true)
+            expect(file_write(base + "/" + k + "/runtime.o", "obj")).to_equal(true)
+        with_env("SIMPLE_RT_OBJ_CACHE_KEEP", "2", fn():
+            with_env("SIMPLE_RT_OBJ_CACHE_MIN_AGE_S", "0", fn():
+                expect(runtime_posix_cache_prune_v1(base + "/" + k1, false)).to_equal(0)
+                expect(file_exists(base + "/" + k1 + "/.last-use")).to_equal(true)
+                expect(dir_exists(base + "/" + k2)).to_equal(true)
+                expect(runtime_posix_cache_prune_v1(base + "/" + k1, true)).to_equal(2)
+                expect(dir_exists(base + "/" + k1)).to_equal(true)
+                expect(dir_exists(base + "/foreign-dir")).to_equal(true)
+                var remaining_keys = 0
+                for k in [k1, k2, k3, k4]:
+                    if dir_exists(base + "/" + k):
+                        remaining_keys = remaining_keys + 1
+                expect(remaining_keys).to_equal(2)
+            )
+        )
+        dir_remove_all(base)
+
+    it "falls back to defaults on invalid or single-char POSIX cache env values":
+        with_env("SIMPLE_RT_OBJ_CACHE_KEEP", "invalid", fn():
+            expect(_runtime_posix_cache_keep_v1()).to_equal(4)
+        )
+        with_env("SIMPLE_RT_OBJ_CACHE_KEEP", "a", fn():
+            expect(_runtime_posix_cache_keep_v1()).to_equal(4)
+        )
+        with_env("SIMPLE_RT_OBJ_CACHE_KEEP", "0", fn():
+            expect(_runtime_posix_cache_keep_v1()).to_equal(4)
+        )
+        with_env("SIMPLE_RT_OBJ_CACHE_KEEP", "7", fn():
+            expect(_runtime_posix_cache_keep_v1()).to_equal(7)
+        )
+        with_env("SIMPLE_RT_OBJ_CACHE_MIN_AGE_S", "invalid", fn():
+            expect(_runtime_posix_cache_min_age_s_v1()).to_equal(3600)
+        )
+        with_env("SIMPLE_RT_OBJ_CACHE_MIN_AGE_S", "a", fn():
+            expect(_runtime_posix_cache_min_age_s_v1()).to_equal(3600)
+        )
+        with_env("SIMPLE_RT_OBJ_CACHE_MIN_AGE_S", "-1", fn():
+            expect(_runtime_posix_cache_min_age_s_v1()).to_equal(3600)
+        )
+        with_env("SIMPLE_RT_OBJ_CACHE_MIN_AGE_S", "0", fn():
+            expect(_runtime_posix_cache_min_age_s_v1()).to_equal(0)
+        )
+
+    it "admits parallel uncached runtime C compilation when CL overrides Windows content cache":
+        expect(runtime_c_windows_parallel_uncached_v1(8, false, "abc123", "/TC", "", "")).to_equal(true)
+        expect(runtime_c_windows_parallel_uncached_v1(8, false, "abc123", "", "", "")).to_equal(false)
+        expect(runtime_c_windows_parallel_uncached_v1(8, true, "abc123", "/TC", "", "")).to_equal(false)
+        expect(runtime_c_windows_parallel_uncached_v1(1, false, "abc123", "/TC", "", "")).to_equal(false)
+        expect(runtime_c_windows_parallel_uncached_v1(4, false, "", "", "", "")).to_equal(true)
+
+# # Runtime Compiler Unit Tests
+# #
+# # Tests for the runtime_compiler module that compiles C runtime
+# # sources to object files for native linking.
+# 
+# use std.spec
+# use compiler.backend.runtime_compiler.{find_c_compiler, find_runtime_source_dir}
+# 
+# describe "Runtime Compiler":
+#     context "C compiler discovery":
+#         it "finds a C compiler":
+#             val cc = find_c_compiler()
+#             # Should find clang or gcc on most systems
+#             if cc != "":
+#                 val is_valid = (cc.starts_with("clang") or
+#                     cc.starts_with("gcc") or
+#                     cc == "cc")
+#                 expect(is_valid).to_equal(true)
+#             else:
+#                 # No C compiler installed - skip
+#                 expect(true).to_equal(true)
+# 
+#     context "runtime source discovery":
+#         it "finds runtime source directory":
+#             val rt_dir = find_runtime_source_dir()
+#             # When run from project root, should find src/runtime
+#             if rt_dir != "":
+#                 expect(rt_dir).to_end_with("runtime")
+#             else:
+#                 # May not find if run from different directory
+#                 expect(true).to_equal(true)

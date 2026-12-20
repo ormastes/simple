@@ -1,0 +1,262 @@
+"""
+## Purpose and audience
+Purpose: pin the sales-quote owner (`enterprise_sale/quote.spl`): a quote's
+totals are exactly the totals of the order its acceptance books through the
+existing order owner, its state machine refuses the transitions it must, a
+sent quote is changed only by a new revision, and every command is replay-safe
+and tenant-scoped.
+Audience: whoever changes `enterprise_sale/quote.spl`, the order booking in
+`enterprise_sale/goods_sale.spl`, or the tax rounding rule.
+
+# Quote to invoice — quote records (WP-17)
+
+| Step | Oracle |
+|------|--------|
+| quote 3 x 1999 at 825 bp, accept | quote 5997 + 495 = 6492 == AR of order `Q-1-R1` |
+| two lines 3 x 1999 @825 bp + 7 x 1250 @650 bp | net 14747, tax 495 + 569 = 1064, gross 15811 |
+| accept draft / rejected / expired, add a line to a sent quote, overflowing line | refused; no order, empty journal |
+| revise a sent quote | r1 superseded with its one line untouched; r2 draft with a copy; accept books `Q-1-R2` |
+| accept twice (same key, new key) | same order id; one receivable, one stock reservation |
+| another tenant accepts the quote id | `not-found` (own tenant) / `invalid-session` (foreign tenant context) |
+
+Rounding is the tax owner's: round-half-up on the minor unit, per line
+(`tax_round_half_up`, tax.spl). Still open: accepting a multi-line quote
+(`enterprise_quote_multiline_accept_spec.spl`, in development).
+
+## Operator workflow
+`SIMPLE_TIMEOUT_SECONDS=900 src/compiler_rust/target/bootstrap/simple run test/01_unit/lib/nogc_sync_mut/enterprise_quote_spec.spl`
+and read the `SPEC FILE VERDICT` line.
+"""
+# Lifecycle: doc/08_tracking/bug/wp17_quote_invoice_owner_gaps_2026-12-09.md
+
+use std.spec.*
+use std.io_runtime.{file_exists, file_delete, dir_create_all}
+use std.nogc_sync_mut.enterprise_store.store.{EnterpriseStore, store_open, store_close}
+use std.nogc_sync_mut.enterprise_sale.foundation.{
+    TenantContext, ActorContext, SessionContext, CommandEnvelope, Money
+}
+use std.nogc_sync_mut.enterprise_sale.goods_sale.{
+    sale_setup, sale_add_product, sale_receive_stock, sale_order_status, sale_available_stock
+}
+use std.nogc_sync_mut.enterprise_sale.quote.{
+    quote_setup, quote_status, quote_history, quote_lines_of, quote_totals,
+    quote_create, quote_add_line, quote_send, quote_revise, quote_reject, quote_accept
+}
+use std.nogc_sync_mut.enterprise_tax.tax.{tax_setup, tax_rate_set}
+use std.nogc_sync_mut.enterprise_gl.gl.{gl_setup, gl_account_balance_of, gl_trial_balance_of}
+
+fn db_path(name: text) -> text:
+    "build/test-artifacts/wp17_quote_" + name + ".db"
+
+fn tenant_a() -> TenantContext:
+    TenantContext(tenant_id: "tenant-a", name: "Alpha Trading")
+
+fn tenant_b() -> TenantContext:
+    TenantContext(tenant_id: "tenant-b", name: "Beta Supply")
+
+fn actor(id: text, role: text) -> ActorContext:
+    ActorContext(actor_id: id, role: role)
+
+fn session_for(who: ActorContext, tenant: TenantContext) -> SessionContext:
+    SessionContext(token: "tok-" + who.actor_id, actor_id: who.actor_id, tenant_id: tenant.tenant_id, active: true)
+
+fn envelope(key: text) -> CommandEnvelope:
+    CommandEnvelope(request_id: "req-" + key, idempotency_key: key, action: "sale.quote", payload: "")
+
+# fresh_store: tenant-a sells SKU-A at 1999 and SKU-B at 1250 (10 of each in
+# stock) with goods tax 825 bp in US-TX and 650 bp in US-CA.
+fn fresh_store(name: text) -> EnterpriseStore:
+    dir_create_all("build/test-artifacts")
+    if file_exists(db_path(name)):
+        file_delete(db_path(name))
+    val store = store_open(db_path(name))
+    sale_setup(store)
+    gl_setup(store)
+    tax_setup(store)
+    quote_setup(store)
+    val t = tenant_a()
+    val admin = actor("admin-1", "admin")
+    val cfo = actor("cfo-1", "finance")
+    sale_add_product(store, session_for(admin, t), t, admin, "SKU-A", "Widget", Money(amount_cents: 1999, currency: "USD"))
+    sale_add_product(store, session_for(admin, t), t, admin, "SKU-B", "Gadget", Money(amount_cents: 1250, currency: "USD"))
+    sale_receive_stock(store, session_for(admin, t), t, admin, "SKU-A", 10)
+    sale_receive_stock(store, session_for(admin, t), t, admin, "SKU-B", 10)
+    tax_rate_set(store, session_for(cfo, t), t, cfo, CommandEnvelope(request_id: "r-tx", idempotency_key: "tax-tx", action: "tax.rate.set", payload: ""), "US-TX", "goods", 825)
+    tax_rate_set(store, session_for(cfo, t), t, cfo, CommandEnvelope(request_id: "r-ca", idempotency_key: "tax-ca", action: "tax.rate.set", payload: ""), "US-CA", "goods", 650)
+    store
+
+# sent_quote drafts quote `qid` (valid until epoch 2000) with one line
+# qty x `sku` in `jurisdiction` and sends it.
+fn sent_quote(store: EnterpriseStore, qid: text, sku: text, qty: i64, jurisdiction: text) -> bool:
+    val t = tenant_a()
+    val rep = actor("rep-1", "sales")
+    val s = session_for(rep, t)
+    val a = quote_create(store, s, t, rep, envelope(qid + "-c"), qid, 2000).ok
+    val b = quote_add_line(store, s, t, rep, envelope(qid + "-l1"), qid, sku, qty, jurisdiction).ok
+    val c = quote_send(store, s, t, rep, envelope(qid + "-s"), qid).ok
+    a and b and c
+
+# @manual_section: quote to invoice — quote records
+describe "WP-17 quote records — a quote converts to an order with the same money":
+    it "an accepted quote books an order whose receivable equals the quote total":
+        # @req REQ-WP17-011
+        val store = fresh_store("totals")
+        val t = tenant_a()
+        val rep = actor("rep-1", "sales")
+        step("Quote 3 x SKU-A (1999) in US-TX and send it")
+        expect(sent_quote(store, "Q-1", "SKU-A", 3, "US-TX")).to_equal(true)
+        val totals = quote_totals(store, "tenant-a", "Q-1")
+        expect(totals.net_cents).to_equal(5997)  # oracle: 3 x 1999
+        expect(totals.tax_cents).to_equal(495)  # oracle: round_half_up(5997 x 825 / 10000 = 494.7525)
+        expect(totals.gross_cents).to_equal(6492)  # oracle: 5997 + 495
+
+        step("Accept before expiry: the order is booked through the order owner")
+        val r = quote_accept(store, session_for(rep, t), t, rep, envelope("acc-1"), "Q-1", 1500)
+        expect(r.ok).to_equal(true)
+        expect(r.detail).to_equal("Q-1-R1")  # oracle: order id = <quote>-R<revision>
+        expect(quote_status(store, "tenant-a", "Q-1", 1500)).to_equal("accepted")
+        expect(sale_order_status(store, "tenant-a", "Q-1-R1")).to_equal("created")
+        # @capture(statistics): quote totals vs the order's GL balances
+        expect(gl_account_balance_of(store, "tenant-a", "accounts_receivable")).to_equal(totals.gross_cents)  # oracle: AR = quote gross 6492
+        expect(gl_account_balance_of(store, "tenant-a", "sales_revenue")).to_equal(0 - totals.net_cents)  # oracle: revenue credit = quote net 5997
+        expect(gl_account_balance_of(store, "tenant-a", "tax_payable")).to_equal(0 - totals.tax_cents)  # oracle: tax credit = quote tax 495
+        store_close(store)
+
+    it "a quote at another rate and a two-line quote total per line with half-up rounding":
+        # @req REQ-WP17-012
+        val store = fresh_store("general")
+        val t = tenant_a()
+        val rep = actor("rep-1", "sales")
+        val s = session_for(rep, t)
+        step("Quote 7 x SKU-B (1250) in US-CA and accept it")
+        expect(sent_quote(store, "Q-2", "SKU-B", 7, "US-CA")).to_equal(true)
+        expect(quote_totals(store, "tenant-a", "Q-2").gross_cents).to_equal(9319)  # oracle: 8750 + round_half_up(8750 x 0.065 = 568.75) = 8750 + 569
+        expect(quote_accept(store, s, t, rep, envelope("acc-2"), "Q-2", 2000).ok).to_equal(true)  # oracle: valid_until 2000 is inclusive
+        expect(gl_account_balance_of(store, "tenant-a", "accounts_receivable")).to_equal(9319)
+        expect(sale_available_stock(store, "tenant-a", "SKU-B")).to_equal(3)  # oracle: 10 - 7 reserved
+
+        step("A two-line quote totals each line's tax separately")
+        quote_create(store, s, t, rep, envelope("q3-c"), "Q-3", 2000)
+        quote_add_line(store, s, t, rep, envelope("q3-l1"), "Q-3", "SKU-A", 3, "US-TX")
+        quote_add_line(store, s, t, rep, envelope("q3-l2"), "Q-3", "SKU-B", 7, "US-CA")
+        val two = quote_totals(store, "tenant-a", "Q-3")
+        # @capture(statistics): two-line quote totals
+        expect(two.net_cents).to_equal(14747)  # oracle: 5997 + 8750
+        expect(two.tax_cents).to_equal(1064)  # oracle: 495 + 569, per-line half-up
+        expect(two.gross_cents).to_equal(15811)  # oracle: 14747 + 1064
+        store_close(store)
+
+    it "a draft, rejected or expired quote is never converted and a sent quote takes no edits":
+        # @req REQ-WP17-013
+        val store = fresh_store("refusals")
+        val t = tenant_a()
+        val rep = actor("rep-1", "sales")
+        val s = session_for(rep, t)
+        step("A draft quote cannot be accepted")
+        quote_create(store, s, t, rep, envelope("d-c"), "Q-D", 2000)
+        quote_add_line(store, s, t, rep, envelope("d-l"), "Q-D", "SKU-A", 1, "US-TX")
+        expect(quote_accept(store, s, t, rep, envelope("d-a"), "Q-D", 1500).reason).to_equal("invalid-transition")
+
+        step("A sent quote refuses a new line")
+        expect(sent_quote(store, "Q-S", "SKU-A", 2, "US-TX")).to_equal(true)
+        expect(quote_add_line(store, s, t, rep, envelope("s-l2"), "Q-S", "SKU-B", 1, "US-CA").reason).to_equal("invalid-transition")
+        expect(quote_lines_of(store, "tenant-a", "Q-S", 1).len()).to_equal(1)  # oracle: the sent revision is unchanged
+
+        step("A rejected quote cannot be accepted")
+        expect(quote_reject(store, s, t, rep, envelope("s-rej"), "Q-S").ok).to_equal(true)
+        expect(quote_accept(store, s, t, rep, envelope("s-a"), "Q-S", 1500).reason).to_equal("invalid-transition")
+
+        step("A sent quote past its validity epoch is expired and refused")
+        expect(sent_quote(store, "Q-E", "SKU-A", 1, "US-TX")).to_equal(true)
+        expect(quote_status(store, "tenant-a", "Q-E", 2001)).to_equal("expired")  # oracle: 2001 > valid_until 2000
+        expect(quote_accept(store, s, t, rep, envelope("e-a"), "Q-E", 2001).reason).to_equal("invalid-transition")
+
+        step("A line whose net would overflow i64 is refused, not wrapped")
+        quote_create(store, s, t, rep, envelope("o-c"), "Q-O", 2000)
+        expect(quote_add_line(store, s, t, rep, envelope("o-l"), "Q-O", "SKU-A", 5000000000000000, "US-TX").reason).to_equal("invalid-record")  # oracle: 5e15 x 1999 > 2^63 - 1
+        expect(quote_add_line(store, s, t, rep, envelope("o-l2"), "Q-O", "SKU-A", 1000000000000000, "").reason).to_equal("invalid-record")  # oracle: 1e15 x 1999 = 1.999e18 fits i64 but > 2^60 - 1 ceiling
+
+        step("Nothing was booked")
+        # @capture(statistics): journal and stock after the refusals
+        expect(gl_trial_balance_of(store, "tenant-a").debit_total).to_equal(0)  # oracle: empty journal
+        expect(sale_available_stock(store, "tenant-a", "SKU-A")).to_equal(10)  # oracle: no reservation
+        store_close(store)
+
+    it "a revision supersedes the sent quote, keeps its lines, and accepts as its own order":
+        # @req REQ-WP17-014
+        val store = fresh_store("revision")
+        val t = tenant_a()
+        val rep = actor("rep-1", "sales")
+        val s = session_for(rep, t)
+        expect(sent_quote(store, "Q-R", "SKU-A", 2, "US-TX")).to_equal(true)
+        step("Revise the sent quote and change the draft")
+        val rv = quote_revise(store, s, t, rep, envelope("r-rev"), "Q-R", 3000)
+        expect(rv.ok).to_equal(true)
+        expect(rv.detail).to_equal("Q-R:r2")
+        expect(quote_add_line(store, s, t, rep, envelope("r-l2"), "Q-R", "SKU-A", 1, "US-TX").reason).to_equal("accepted")
+
+        step("History keeps revision 1 as it was sent")
+        val hist = quote_history(store, "tenant-a", "Q-R")
+        # @capture(statistics): revision history
+        expect(hist.len()).to_equal(2)
+        expect(hist[0].1).to_equal("superseded")
+        expect(hist[1].1).to_equal("draft")
+        expect(quote_lines_of(store, "tenant-a", "Q-R", 1).len()).to_equal(1)  # oracle: r1 untouched
+        expect(quote_lines_of(store, "tenant-a", "Q-R", 2).len()).to_equal(2)  # oracle: copy + new line
+        expect(quote_revise(store, s, t, rep, envelope("r-rev2"), "Q-R", 3000).reason).to_equal("invalid-transition")  # oracle: a draft is edited, not revised
+        store_close(store)
+
+    it "accepting twice returns the same order and books it once":
+        # @req REQ-WP17-015
+        val store = fresh_store("replay")
+        val t = tenant_a()
+        val rep = actor("rep-1", "sales")
+        val s = session_for(rep, t)
+        expect(sent_quote(store, "Q-1", "SKU-A", 3, "US-TX")).to_equal(true)
+        expect(quote_accept(store, s, t, rep, envelope("acc-1"), "Q-1", 1500).detail).to_equal("Q-1-R1")
+        step("Replay the same key, then accept again under a new key")
+        val again = quote_accept(store, s, t, rep, envelope("acc-1"), "Q-1", 1500)
+        expect(again.reason).to_equal("duplicate-key")
+        expect(again.detail).to_equal("Q-1-R1")
+        val other = quote_accept(store, s, t, rep, envelope("acc-2"), "Q-1", 1500)
+        expect(other.ok).to_equal(true)
+        expect(other.detail).to_equal("Q-1-R1")
+        # @capture(statistics): receivable and stock after three accepts
+        expect(gl_account_balance_of(store, "tenant-a", "accounts_receivable")).to_equal(6492)  # oracle: one order, 5997 + 495
+        expect(sale_available_stock(store, "tenant-a", "SKU-A")).to_equal(7)  # oracle: 10 - 3, reserved once
+        store_close(store)
+
+    it "an accept whose order key was already used elsewhere books nothing and leaves the quote sent":
+        # @req REQ-WP17-018
+        val store = fresh_store("squat")
+        val t = tenant_a()
+        val rep = actor("rep-1", "sales")
+        val s = session_for(rep, t)
+        expect(sent_quote(store, "Q-1", "SKU-A", 3, "US-TX")).to_equal(true)
+        step("An earlier command used the key the accept derives for its order")
+        expect(quote_create(store, s, t, rep, envelope("quote-accept:Q-1:r1"), "Q-X", 2000).ok).to_equal(true)
+        step("Accept: the order path would replay that command instead of booking")
+        val r = quote_accept(store, s, t, rep, envelope("acc-1"), "Q-1", 1500)
+        # @capture(statistics): accept verdict, quote status and books
+        expect(r.ok).to_equal(false)
+        expect(r.reason).to_equal("conflict")  # oracle: the replayed result names Q-X, not order Q-1-R1
+        expect(quote_status(store, "tenant-a", "Q-1", 1500)).to_equal("sent")  # oracle: never accepted without an order
+        expect(sale_order_status(store, "tenant-a", "Q-1-R1")).to_equal("")  # oracle: no order row
+        expect(gl_account_balance_of(store, "tenant-a", "accounts_receivable")).to_equal(0)  # oracle: no receivable
+        expect(sale_available_stock(store, "tenant-a", "SKU-A")).to_equal(10)  # oracle: no reservation
+        store_close(store)
+
+    it "another tenant cannot see or accept the quote":
+        # @req REQ-WP17-016
+        val store = fresh_store("tenant")
+        expect(sent_quote(store, "Q-1", "SKU-A", 3, "US-TX")).to_equal(true)
+        val tb = tenant_b()
+        val intruder = actor("rep-b", "sales")
+        step("Tenant B's own session finds no such quote")
+        expect(quote_accept(store, session_for(intruder, tb), tb, intruder, envelope("b-acc"), "Q-1", 1500).reason).to_equal("not-found")
+        step("Tenant B's session cannot act in tenant A's context")
+        expect(quote_accept(store, session_for(intruder, tb), tenant_a(), intruder, envelope("b-acc2"), "Q-1", 1500).reason).to_equal("invalid-session")
+        # @capture(statistics): tenant A's quote after the attempts
+        expect(quote_status(store, "tenant-a", "Q-1", 1500)).to_equal("sent")
+        expect(gl_trial_balance_of(store, "tenant-a").debit_total).to_equal(0)
+        store_close(store)

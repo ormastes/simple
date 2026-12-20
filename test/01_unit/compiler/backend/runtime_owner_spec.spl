@@ -1,0 +1,217 @@
+use std.spec.*
+use compiler.backend.linker.coff.coff_runtime_owner.{runtime_owner_select_v1, runtime_owner_object_definitions_v1, runtime_owner_cede_archive_file_v1, runtime_owner_cede_archive_file_for_machine_v1, runtime_owner_write_bytes_v1}
+use compiler.backend.llvm_native_link_runtime_owner.{llvm_runtime_owner_compile_owner_v1, llvm_runtime_owner_coff_flavor_v1, llvm_runtime_owner_gnu_machine_v1, llvm_runtime_owner_c_archive_v1, llvm_runtime_owner_mode_v2, llvm_runtime_owner_policy_resolved_archives_v2}
+use compiler.backend.llvm_native_link_runtime_owner_v2.{llvm_runtime_owner_resolve_family_v2, llvm_runtime_owner_ceded_symbols_v2}
+use std.nogc_sync_mut.io_runtime.{dir_create_all, file_read, file_write, file_delete, env_get, env_set}
+
+# Hand-built AMD64 COFF member in an ar archive (374 bytes):
+#   section 1 .text  COMDAT: rt_x (ceded) + alias_y at the same offset (kept)
+#   section 2 .pdata COMDAT associative to section 1
+#   section 3 .text  COMDAT: rt_z only (ceded -> left symbol-less -> demoted)
+# Ops are "width:decimal", "n:<8-byte name>" or "s:<raw text>".
+fn owner_fixture_ops() -> [text]:
+    val text_chars = "1610616864"
+    val pdata_chars = "1076891712"
+    var ops: [text] = ["s:!<arch>\n", "s:fix.obj/        ", "s:0           ", "s:0     ", "s:0     ", "s:644     ", "s:306       ", "s:`\n"]
+    for op in ["2:34404", "2:3", "4:0", "4:140", "4:9", "2:0", "2:0"]: ops.push(op)
+    for section in [["n:.text", text_chars], ["n:.pdata", pdata_chars], ["n:.text", text_chars]]:
+        ops.push(section[0])
+        for op in ["4:0", "4:0", "4:0", "4:0", "4:0", "4:0", "2:0", "2:0"]: ops.push(op)
+        ops.push("4:" + section[1])
+    # section definition symbols, each with a section-definition aux record
+    for definition in [["n:.text", "2:1", "2:0", "1:2"], ["n:.pdata", "2:2", "2:1", "1:5"], ["n:.text", "2:3", "2:0", "1:2"]]:
+        for op in [definition[0], "4:0", definition[1], "2:0", "1:3", "1:1"]: ops.push(op)
+        for op in ["4:0", "2:0", "2:0", "4:0", definition[2], definition[3], "1:0", "2:0"]: ops.push(op)
+    for external in [["n:rt_x", "2:1"], ["n:alias_y", "2:1"], ["n:rt_z", "2:3"]]:
+        for op in [external[0], "4:0", external[1], "2:32", "1:2", "1:0"]: ops.push(op)
+    ops.push("4:4")
+    ops
+
+fn owner_fixture_bytes() -> [u8]:
+    var bytes: [u8] = []
+    for op in owner_fixture_ops():
+        if op.starts_with("s:") or op.starts_with("n:"):
+            val raw = op.substring(2)
+            var i: i64 = 0
+            while i < raw.len():
+                bytes.push(raw.char_code_at(i) as u8)
+                i = i + 1
+            if op.starts_with("n:"):
+                while i < 8:
+                    bytes.push(0 as u8)
+                    i = i + 1
+        else:
+            val parts = op.split(":")
+            val width = parts[0].to_int() ?? 0
+            val value = parts[1].to_int() ?? 0
+            var k: i64 = 0
+            while k < width:
+                bytes.push(((value >> (k * 8)) & 0xff) as u8)
+                k = k + 1
+    bytes
+
+use compiler.backend.llvm_native_link_runtime_owner.{llvm_runtime_owner_compile_bundle_v1}
+use compiler.backend.linker._LinkerWrapper.native_all_support.{native_all_input_dir}
+
+describe "Runtime symbol owner switch":
+    it "uses explicit Windows target ABI instead of the ambient host driver":
+        for host in ["windows", "linux", "macos"]:
+            expect(llvm_runtime_owner_coff_flavor_v1(host, "x86_64-pc-windows-gnu", false)).to_equal("windows-gnu")
+            expect(llvm_runtime_owner_coff_flavor_v1(host, "aarch64-pc-windows-gnullvm", false)).to_equal("windows-gnu")
+            expect(llvm_runtime_owner_coff_flavor_v1(host, "x86_64-pc-windows-msvc", true)).to_equal("windows-msvc")
+            expect(llvm_runtime_owner_coff_flavor_v1(host, "x86_64-unknown-linux-gnu", true)).to_equal("")
+        expect(llvm_runtime_owner_coff_flavor_v1("windows", "host", true)).to_equal("windows-gnu")
+        expect(llvm_runtime_owner_coff_flavor_v1("windows", "", false)).to_equal("windows-msvc")
+        expect(llvm_runtime_owner_gnu_machine_v1("x86_64-pc-windows-gnu")).to_equal(34404)
+        expect(llvm_runtime_owner_gnu_machine_v1("aarch64-pc-windows-gnullvm")).to_equal(43620)
+        expect(llvm_runtime_owner_gnu_machine_v1("i686-pc-windows-gnu")).to_equal(0)
+        expect(llvm_runtime_owner_gnu_machine_v1("x86_64-pc-windows-msvc")).to_equal(0)
+
+    it "rejects a real COFF member with a different target machine before ceding":
+        val path = "build/test_tmp/runtime_owner/machine-mismatch.a"
+        expect(dir_create_all("build/test_tmp/runtime_owner")).to_equal(true)
+        expect(runtime_owner_write_bytes_v1(path, owner_fixture_bytes())).to_equal(true)
+        expect(runtime_owner_cede_archive_file_for_machine_v1(path, {"rt_x": true}, 43620).is_err()).to_equal(true)
+        expect(runtime_owner_cede_archive_file_for_machine_v1(path, {"rt_x": true}, 34404).unwrap().undefined).to_equal(1)
+
+    it "defaults to c and lets the flag win over SIMPLE_RUNTIME_OWNER":
+        expect(runtime_owner_select_v1("", "").unwrap()).to_equal("c")
+        expect(runtime_owner_select_v1("", "rust").unwrap()).to_equal("rust")
+        expect(runtime_owner_select_v1("C", "rust").unwrap()).to_equal("c")
+
+    it "fails closed for simple and for unknown owners":
+        expect(runtime_owner_select_v1("simple", "").is_err()).to_equal(true)
+        expect(runtime_owner_select_v1("simple", "").unwrap_err()).to_contain("unsupported runtime owner 'simple'")
+        expect(runtime_owner_select_v1("go", "").unwrap_err()).to_contain("unknown runtime owner 'go'")
+
+    it "compiles core-C only for owner c on a COFF native-all link":
+        expect(llvm_runtime_owner_compile_bundle_v1("c", "auto", "r/simple_native_all.lib", true)).to_equal("core-c")
+        expect(llvm_runtime_owner_compile_bundle_v1("rust", "auto", "r/simple_native_all.lib", true)).to_equal("auto")
+        expect(llvm_runtime_owner_compile_bundle_v1("c", "auto", "r/libsimple_native_all.a", false)).to_equal("auto")
+        expect(llvm_runtime_owner_compile_bundle_v1("c", "auto", "", true)).to_equal("auto")
+
+    it "takes the MSVC native-all authority from the archive's own directory":
+        expect(native_all_input_dir(["a.obj", "C:/r/x/simple_native_all.lib"])).to_equal("C:/r/x")
+        expect(native_all_input_dir(["a.obj"])).to_equal("")
+
+    it "keeps the rust thread owner for native-all links ceding does not cover":
+        expect(llvm_runtime_owner_compile_owner_v1("c", "r/libsimple_native_all.a", false)).to_equal("rust")
+        expect(llvm_runtime_owner_compile_owner_v1("c", "r/simple_native_all.lib", true)).to_equal("c")
+        expect(llvm_runtime_owner_compile_owner_v1("c", "", false)).to_equal("c")
+        expect(llvm_runtime_owner_compile_owner_v1("rust", "r/simple_native_all.lib", true)).to_equal("rust")
+
+    it "cedes owned definitions in a hand-built COFF member, size-preserving and idempotent":
+        val fixture = owner_fixture_bytes()
+        expect(fixture.len()).to_equal(374)
+        dir_create_all("build/test_tmp/runtime_owner")
+        val path = "build/test_tmp/runtime_owner/fixture.lib"
+        expect(runtime_owner_write_bytes_v1(path, fixture)).to_equal(true)
+        val owned: {text: bool} = {"rt_x": true, "rt_z": true, "absent": true}
+        val first = runtime_owner_cede_archive_file_v1(path, owned).unwrap()
+        expect(first.parsed).to_equal(1)
+        expect(first.members).to_equal(1)
+        expect(first.undefined).to_equal(2)
+        expect(first.demoted).to_equal(1)
+        val out = first.bytes
+        expect(out.len()).to_equal(374)
+        # rt_x (symbol 6) and rt_z (symbol 8): Value/SectionNumber 0, class kept.
+        for record in [316, 352]:
+            expect(out[record + 8] as i64 + out[record + 12] as i64 + out[record + 13] as i64).to_equal(0)
+            expect(out[record + 16] as i64).to_equal(2)
+        # alias_y (symbol 7) keeps section 1.
+        expect(out[334 + 12] as i64).to_equal(1)
+        # LNK_COMDAT (byte +37, bit 4): section 3 demoted; 1 (still led by
+        # alias_y) and 2 (associative) untouched.
+        expect(out[205] as i64).to_equal(0)
+        expect(out[125] as i64).to_equal(16)
+        expect(out[165] as i64).to_equal(16)
+        val again_path = "build/test_tmp/runtime_owner/fixture.ceded.lib"
+        expect(runtime_owner_write_bytes_v1(again_path, out)).to_equal(true)
+        val second = runtime_owner_cede_archive_file_v1(again_path, owned).unwrap()
+        expect(second.parsed).to_equal(1)
+        expect(second.undefined).to_equal(0)
+
+    it "reads no definitions from non-COFF input":
+        val defined = runtime_owner_object_definitions_v1([[0 as u8, 1 as u8, 2 as u8]])
+        expect(defined.len()).to_equal(0)
+
+    it "fails closed before caching when any input digest is unavailable":
+        val cache = "build/test_tmp/runtime_owner/cache"
+        val missing = llvm_runtime_owner_c_archive_v1(
+            "build/test_tmp/runtime_owner/absent.lib", [], cache)
+        expect(missing.is_err()).to_equal(true)
+        expect(missing.unwrap_err()).to_contain("cannot hash native archive")
+
+        val native_all = "build/test_tmp/runtime_owner/present.lib"
+        expect(runtime_owner_write_bytes_v1(native_all, owner_fixture_bytes())).to_equal(true)
+        val missing_object = llvm_runtime_owner_c_archive_v1(
+            native_all, ["build/test_tmp/runtime_owner/absent.obj"], cache)
+        expect(missing_object.is_err()).to_equal(true)
+        expect(missing_object.unwrap_err()).to_contain("cannot hash C object")
+
+    it "resolves verified pure-Simple runtime families and cedes symbols via v2 policy":
+        val policy_sdn = file_read("config/policy/runtime_owner_policy_v1.sdn")
+        expect(llvm_runtime_owner_resolve_family_v2("simple", policy_sdn, "pure_array").unwrap()).to_equal("simple")
+        expect(llvm_runtime_owner_resolve_family_v2("simple", policy_sdn, "pure_values").unwrap()).to_equal("simple")
+        expect(llvm_runtime_owner_resolve_family_v2("simple", policy_sdn, "pure_string_utf8").unwrap()).to_equal("simple")
+        expect(llvm_runtime_owner_resolve_family_v2("simple", policy_sdn, "pure_hash_crypto").unwrap()).to_equal("simple")
+        expect(llvm_runtime_owner_resolve_family_v2("simple", policy_sdn, "pure_concurrency_sync").unwrap()).to_equal("simple")
+        expect(llvm_runtime_owner_ceded_symbols_v2(policy_sdn, "pure_array").unwrap().len()).to_equal(3)
+        expect(llvm_runtime_owner_resolve_family_v2("simple", policy_sdn, "ownership_mem").is_err()).to_equal(true)
+
+    it "resolves family provider archives for hybrid and fails closed on unqualified simple or mixed ownership groups":
+        val prev_owner = env_get("SIMPLE_RUNTIME_OWNER") ?? ""
+        val prev_policy = env_get("SIMPLE_RUNTIME_OWNER_POLICY") ?? ""
+        val prev_dir = env_get("SIMPLE_RUNTIME_FAMILY_ARCHIVE_DIR") ?? ""
+        val prev_req = env_get("SIMPLE_RUNTIME_OWNER_REQUIRE_ARCHIVES") ?? ""
+
+        expect(llvm_runtime_owner_policy_resolved_archives_v2("c").unwrap().len()).to_equal(0)
+        expect(llvm_runtime_owner_policy_resolved_archives_v2("rust").unwrap().len()).to_equal(0)
+
+        env_set("SIMPLE_RUNTIME_OWNER", "hybrid")
+        env_set("SIMPLE_RUNTIME_OWNER_POLICY", "config/policy/runtime_owner_policy_v1.sdn")
+        env_set("SIMPLE_RUNTIME_FAMILY_ARCHIVE_DIR", "")
+        env_set("SIMPLE_RUNTIME_OWNER_REQUIRE_ARCHIVES", "")
+        expect(llvm_runtime_owner_mode_v2().unwrap()).to_equal("hybrid")
+        val hybrid_archives = llvm_runtime_owner_policy_resolved_archives_v2("hybrid").unwrap()
+        expect(hybrid_archives.len()).to_equal(1)
+        expect(hybrid_archives[0]).to_equal("libsimple_common.a")
+
+        # Require-archives fails closed when absent and succeeds when archive exists in archive dir
+        expect(dir_create_all("build/test_tmp/runtime_owner/archives")).to_equal(true)
+        val archive_stub = "build/test_tmp/runtime_owner/archives/libsimple_common.a"
+        val _del_before = file_delete(archive_stub)
+        env_set("SIMPLE_RUNTIME_FAMILY_ARCHIVE_DIR", "build/test_tmp/runtime_owner/archives")
+        env_set("SIMPLE_RUNTIME_OWNER_REQUIRE_ARCHIVES", "1")
+        expect(llvm_runtime_owner_policy_resolved_archives_v2("hybrid").unwrap_err()).to_contain("ERR_MISSING_FAMILY_ARCHIVE")
+        expect(file_write(archive_stub, "!<arch>\n")).to_equal(true)
+        val resolved_with_dir = llvm_runtime_owner_policy_resolved_archives_v2("hybrid").unwrap()
+        expect(resolved_with_dir.len()).to_equal(1)
+        expect(resolved_with_dir[0]).to_equal(archive_stub)
+
+        # Policy with C-owned families fails closed under owner=simple
+        expect(llvm_runtime_owner_policy_resolved_archives_v2("simple").unwrap_err()).to_contain("ERR_UNQUALIFIED_SIMPLE_OWNER_FAMILY")
+
+        # Mixed ownership group rejected in both hybrid and simple
+        val mixed_policy = "schema: \"simple-runtime-owner-policy/v1\"\nabi_gen: \"v1-legacy-rt\"\ndefault_owner: \"c\"\n\nfamilies |family_id, owner, abi_gen, provider_archive, receipt_sha256, ceded_symbols, ownership_group|\n    ownership_mem, simple, v1-legacy-rt, libsimple_common.a, 0968ca0f8ba3758a12111e1f10c2121c6ae282c2f1a5921e4c78fc5805995025, rt_alloc, ownership_mem\n    ownership_gc, c, v1-legacy-rt, libsimple_native_all.a, \"\", rt_gc_alloc, ownership_mem\n"
+        val mixed_path = "build/test_tmp/runtime_owner/mixed_group_policy.sdn"
+        expect(file_write(mixed_path, mixed_policy)).to_equal(true)
+        env_set("SIMPLE_RUNTIME_OWNER_POLICY", mixed_path)
+        expect(llvm_runtime_owner_policy_resolved_archives_v2("hybrid").unwrap_err()).to_contain("ERR_MIXED_OWNERSHIP_GROUP")
+
+        # Valid simple-only policy succeeds under owner=simple
+        val simple_only_policy = "schema: \"simple-runtime-owner-policy/v1\"\nabi_gen: \"v1-legacy-rt\"\ndefault_owner: \"simple\"\n\nfamilies |family_id, owner, abi_gen, provider_archive, receipt_sha256, ceded_symbols, ownership_group|\n    pure_array, simple, v1-legacy-rt, libsimple_common.a, 0968ca0f8ba3758a12111e1f10c2121c6ae282c2f1a5921e4c78fc5805995025, rt_array_len, none\n    pure_values, simple, v1-legacy-rt, libsimple_common.a, 0968ca0f8ba3758a12111e1f10c2121c6ae282c2f1a5921e4c78fc5805995025, rt_value_int, none\n"
+        val simple_path = "build/test_tmp/runtime_owner/simple_only_policy.sdn"
+        expect(file_write(simple_path, simple_only_policy)).to_equal(true)
+        env_set("SIMPLE_RUNTIME_OWNER", "simple")
+        env_set("SIMPLE_RUNTIME_OWNER_POLICY", simple_path)
+        expect(llvm_runtime_owner_mode_v2().unwrap()).to_equal("simple")
+        val simple_archives = llvm_runtime_owner_policy_resolved_archives_v2("simple").unwrap()
+        expect(simple_archives.len()).to_equal(1)
+        expect(simple_archives[0]).to_equal("build/test_tmp/runtime_owner/archives/libsimple_common.a")
+
+        env_set("SIMPLE_RUNTIME_OWNER", prev_owner)
+        env_set("SIMPLE_RUNTIME_OWNER_POLICY", prev_policy)
+        env_set("SIMPLE_RUNTIME_FAMILY_ARCHIVE_DIR", prev_dir)
+        env_set("SIMPLE_RUNTIME_OWNER_REQUIRE_ARCHIVES", prev_req)
+        val _del_after = file_delete(archive_stub)

@@ -1,0 +1,124 @@
+# Canvas 2D fillText / textAlign / textBaseline / measureText vs Chrome 159 CPU raster.
+# Probe: test/01_unit/browser/script/canvas_chrome/canvas_text_probe.html (1200x80 canvas, DPR 1,
+# 200x80 cells, 64px = 16 css px at x4, "sans-serif" = Liberation Sans). Glyph anti-aliasing is
+# a known gap owned elsewhere, so placement is judged by the ink bounding box (alpha >= 64) and
+# the total ink; the numbers below are Chrome's.
+
+use std.spec.{describe, it, expect}
+use std.gc_async_mut.gpu.browser_engine.script.canvas_api.{CanvasContext2D, canvas_create, canvas_measure_text}
+
+# [x0, y0, x1, y1, ink sum] per cell, from Chrome 159.
+val CH_ALPHABETIC: [i32] = [13, 13, 150, 60, 546690]
+val CH_CENTER: [i32] = [32, 13, 169, 60, 546690]
+val CH_TOP: [i32] = [13, 11, 150, 58, 546690]
+val CH_MIDDLE: [i32] = [13, 11, 150, 58, 546690]
+val CH_BOTTOM: [i32] = [13, 11, 150, 58, 546690]
+val CH_BOLD: [i32] = [12, 13, 161, 60, 794632]
+
+fn draw_cell(cell: i32) -> CanvasContext2D:
+    val ctx = canvas_create(1200, 80)
+    val ox = (cell * 200) as f64
+    ctx.set_fill_style("#000000")
+    ctx.set_font("64px sans-serif")
+    if cell == 0:
+        ctx.fill_text("Hello", ox + 8.0, 60.0)
+    elif cell == 1:
+        ctx.set_text_align("center")
+        ctx.fill_text("Hello", ox + 100.0, 60.0)
+    elif cell == 2:
+        ctx.set_text_baseline("top")
+        ctx.fill_text("Hello", ox + 8.0, 8.0)
+    elif cell == 3:
+        ctx.set_text_baseline("middle")
+        ctx.fill_text("Hello", ox + 8.0, 40.0)
+    elif cell == 4:
+        ctx.set_text_baseline("bottom")
+        ctx.fill_text("Hello", ox + 8.0, 72.0)
+    else:
+        ctx.set_font("bold 64px sans-serif")
+        ctx.fill_text("Hello", ox + 8.0, 60.0)
+    ctx
+
+# [x0, y0, x1, y1, ink sum] of one rendered cell, read from the sparse store directly
+# (get_image_data is a linear scan per pixel).
+fn ink(cell: i32) -> [i32]:
+    val ctx = draw_cell(cell)
+    var x0 = 999
+    var y0 = 999
+    var x1 = -1
+    var y1 = -1
+    var sum = 0
+    var k = 0
+    while k < ctx._pixel_xs.len():
+        val x = ctx._pixel_xs[k] - cell * 200
+        val y = ctx._pixel_ys[k]
+        val a = ctx._pixel_data[k * 4 + 3] as i32
+        if x >= 0 and x < 200:
+            sum = sum + a
+            if a >= 64:
+                if x < x0:
+                    x0 = x
+                if x > x1:
+                    x1 = x
+                if y < y0:
+                    y0 = y
+                if y > y1:
+                    y1 = y
+        k = k + 1
+    [x0, y0, x1, y1, sum]
+
+fn abs_i(v: i32) -> i32:
+    if v < 0: 0 - v else: v
+
+# Ink box within `tol` px on every edge (0 = pixel-exact) and total ink within 3% of Chrome's.
+fn placed(cell: i32, want: [i32], tol: i32) -> bool:
+    val got = ink(cell)
+    var ok = true
+    var k = 0
+    while k < 4:
+        if abs_i(got[k] - want[k]) > tol:
+            ok = false
+        k = k + 1
+    val ds = abs_i(got[4] - want[4])
+    if ds * 30 > want[4]:
+        ok = false
+    ok
+
+describe "canvas 2D text vs Chrome 159 CPU raster":
+    it "Hello 64px sans alphabetic baseline":
+        expect(placed(0, CH_ALPHABETIC, 0)).to_equal(true)
+    it "textAlign center":
+        expect(placed(1, CH_CENTER, 0)).to_equal(true)
+    it "textBaseline top":
+        expect(placed(2, CH_TOP, 0)).to_equal(true)
+    it "textBaseline middle":
+        expect(placed(3, CH_MIDDLE, 0)).to_equal(true)
+    it "textBaseline bottom":
+        expect(placed(4, CH_BOTTOM, 0)).to_equal(true)
+    it "bold weight uses the bold face":
+        expect(placed(5, CH_BOLD, 0)).to_equal(true)
+    it "measureText widths match Chrome":
+        val ctx = canvas_create(8, 8)
+        ctx.set_font("64px sans-serif")
+        val w64 = canvas_measure_text(ctx, "Hello")
+        ctx.set_font("16px sans-serif")
+        val w16 = canvas_measure_text(ctx, "Hello")
+        ctx.set_font("bold 64px sans-serif")
+        val wb = canvas_measure_text(ctx, "Hello")
+        expect((w64 - 145.84375).abs() < 0.01).to_equal(true)
+        expect((w16 - 36.4609375).abs() < 0.01).to_equal(true)
+        expect((wb - 156.46875).abs() < 0.01).to_equal(true)
+    it "save and restore keep textBaseline, dash and offset":
+        val ctx = canvas_create(8, 8)
+        ctx.set_text_baseline("top")
+        ctx.set_line_dash([4.0, 2.0])
+        ctx.set_line_dash_offset(3.0)
+        ctx.save()
+        ctx.set_text_baseline("bottom")
+        ctx.set_line_dash([9.0])
+        ctx.set_line_dash_offset(1.0)
+        ctx.restore()
+        expect(ctx.text_baseline).to_equal("top")
+        expect(ctx.get_line_dash().len()).to_equal(2)
+        expect(ctx.get_line_dash()[0]).to_equal(4.0)
+        expect(ctx.line_dash_offset).to_equal(3.0)

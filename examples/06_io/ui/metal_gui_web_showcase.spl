@@ -1,0 +1,1121 @@
+# Simple GUI + Web Metal Showcase App
+#
+# Unified showcase rendering:
+#   1. Web mode (--mode=web): Interactive JS + SimpleScript Liquid Glass Web Browser
+#      (HTML5 -> BeDomNode JS/SimpleScript DOM mutation -> Draw IR -> Engine2D/Metal).
+#   2. GUI mode (--mode=gui): Simple GUI / IDE Kitchen-Sink panel showcase
+#      (MenuBar, Tabs, Sidebar + FileTree, Kitchen-Sink Widgets, Code Editor,
+#      StatusBar, and Backend Telemetry Badges rendered on Engine2D/Metal).
+#   3. Combined mode (--mode=combined, default): Interactive split-screen OS window
+#      (or both _web.png and _gui.png in --headless-capture mode).
+#
+# CLI Flags:
+#   --mode=web|gui|combined                 (default: combined)
+#   --backend=metal|pure_simple|software|directx|auto  (default: metal on macOS, else auto)
+#   --headless-capture=<dir-or-prefix>      Write deterministic _web.png / _gui.png and exit
+#   --control-file=<path>                   Optional screen-lock-safe command file hook
+#   --theme=fluid_dark|glass_obsidian_dark|fluid_light (default: fluid_dark)
+#   --width=<px>                            Viewport width (default: 960 headless, 1280 combined window)
+#   --height=<px>                           Viewport height (default: 640 headless, 740 combined window)
+
+use std.io_runtime.{env_get, get_args, file_read, file_exists, file_write, file_delete, file_write_bytes, dir_create, time_now_unix_micros}
+use std.nogc_sync_mut.env.platform.{is_macos}
+use std.nogc_sync_mut.concurrent.thread.{thread_sleep}
+use std.common.image.png_encode.{encode_argb_to_png_rgb}
+use std.nogc_sync_mut.ui.gui_renderer.{
+    GuiRenderer, GUI_EVT_NONE, GUI_EVT_RESIZED, GUI_EVT_CLOSE,
+    GUI_EVT_KEYBOARD, GUI_EVT_TEXT_INPUT,
+    GUI_EVT_MOUSE_BUTTON, GUI_EVT_MOUSE_MOVED, GUI_EVT_MOUSE_WHEEL
+}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.backend.{Engine2DReadback, engine2d_pixel_checksum}
+use std.gc_async_mut.gpu.engine2d.backend_probe.{BackendStatus, backend_status_text}
+use std.gc_async_mut.gpu.engine2d.color.{rgb, rgba}
+use std.gc_async_mut.gpu.browser_engine.web_multi_script_engine.{
+    web_multi_script_run_and_render_html, WebMultiScriptRenderResult
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_readback_engine2d_result, SimpleWebLayoutEngine2DReadbackResult
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_engine2d_renderer.{
+    simple_web_engine2d_resolved_backend_name_with_reason
+}
+use std.editor.core.session.{EditSession}
+use nogc_sync_mut.ui.parse.sdn_tree.{parse_ui_to_tree}
+use common.ui.widget.{UIEvent}
+use nogc_sync_mut.ui.session.{UISession}
+
+class ShowcaseConfig:
+    mode: text
+    requested_backend: text
+    headless_capture: text
+    control_file: text
+    theme: text
+    width: i32
+    height: i32
+    has_custom_size: bool
+    show_help: bool
+
+class ShowcaseProvenance:
+    lane: text
+    requested_backend: text
+    resolved_backend: text
+    readback_source: text
+    device_identity: i64
+    render_ms: i64
+    checksum: i64
+    fallback_reason: text
+    pixel_count: i64
+    non_bg_pixels: i64
+    scripts_executed: i64
+    js_scripts_run: i64
+    simple_scripts_run: i64
+    ok: bool
+
+class ShowcaseState:
+    active_view: text
+    theme_idx: i64
+    clicks: i64
+    scroll_y: i64
+    float_x: i64
+    float_y: i64
+    dragging: bool
+    drag_dx: i64
+    drag_dy: i64
+    cur_mx: i64
+    cur_my: i64
+    gui_tab_idx: i64
+    option_a: bool
+    option_b: bool
+    progress_pct: i32
+    search_focused: bool
+    doc_idx: i64
+    typed_input: text
+    last_web_prov: ShowcaseProvenance
+    last_gui_prov: ShowcaseProvenance
+
+fn _empty_provenance(lane: text, requested: text) -> ShowcaseProvenance:
+    ShowcaseProvenance(
+        lane: lane,
+        requested_backend: requested,
+        resolved_backend: "pending",
+        readback_source: "pending",
+        device_identity: 0,
+        render_ms: 0,
+        checksum: 0,
+        fallback_reason: "",
+        pixel_count: 0,
+        non_bg_pixels: 0,
+        scripts_executed: 0,
+        js_scripts_run: 0,
+        simple_scripts_run: 0,
+        ok: false
+    )
+
+fn _default_backend() -> text:
+    if is_macos():
+        return "metal"
+    "auto"
+
+fn _theme_name(idx: i64) -> text:
+    val themes = ["fluid_dark", "glass_obsidian_dark", "fluid_light"]
+    val safe_idx = if idx < 0: 0 else: idx % 3
+    themes[safe_idx]
+
+fn _theme_index_for_name(name: text) -> i64:
+    val n = name.trim().lower()
+    if n == "glass_obsidian_dark":
+        return 1
+    if n == "fluid_light":
+        return 2
+    0
+
+fn _print_usage():
+    print "Simple GUI + Web Metal Showcase"
+    print "Usage: metal_gui_web_showcase [options]"
+    print "  --mode=web|gui|combined                  Showcase mode (default: combined)"
+    print "  --backend=metal|pure_simple|software|directx|auto  Backend (default: metal on macOS)"
+    print "  --headless-capture=<dir-or-prefix>       Write deterministic _web.png/_gui.png and exit"
+    print "  --control-file=<path>                    Screen-lock-safe command/state control hook"
+    print "  --theme=fluid_dark|glass_obsidian_dark|fluid_light  Initial Liquid Glass theme"
+    print "  --width=<px> --height=<px>               Custom viewport dimensions"
+
+fn _parse_flag_value(args: [text], idx: i64, flag_name: text) -> (bool, text, i64):
+    val arg = args[idx]
+    val eq_prefix = "--" + flag_name + "="
+    if arg.starts_with(eq_prefix):
+        return (true, arg[eq_prefix.len():], idx)
+    if arg == "--" + flag_name and idx + 1 < args.len():
+        return (true, args[idx + 1], idx + 1)
+    (false, "", idx)
+
+fn _parse_config(args: [text]) -> Result<ShowcaseConfig, text>:
+    var mode = "combined"
+    var backend = _default_backend()
+    var headless = ""
+    var control_file = ""
+    var theme = "fluid_dark"
+    var width: i32 = 960
+    var height: i32 = 640
+    var has_custom_size = false
+    var show_help = false
+
+    var i: i64 = 1
+    while i < args.len():
+        val a = args[i]
+        if a == "-h" or a == "--help":
+            show_help = true
+            i = i + 1
+            continue
+
+        val m = _parse_flag_value(args, i, "mode")
+        if m.0:
+            mode = m.1.trim().lower()
+            i = m.2 + 1
+            continue
+
+        val b = _parse_flag_value(args, i, "backend")
+        if b.0:
+            backend = b.1.trim().lower()
+            i = b.2 + 1
+            continue
+
+        val hc = _parse_flag_value(args, i, "headless-capture")
+        if hc.0:
+            headless = hc.1.trim()
+            i = hc.2 + 1
+            continue
+
+        val cf = _parse_flag_value(args, i, "control-file")
+        if cf.0:
+            control_file = cf.1.trim()
+            i = cf.2 + 1
+            continue
+
+        val th = _parse_flag_value(args, i, "theme")
+        if th.0:
+            theme = th.1.trim().lower()
+            i = th.2 + 1
+            continue
+
+        val w_flag = _parse_flag_value(args, i, "width")
+        if w_flag.0:
+            val parsed_w = w_flag.1.trim().to_i64() ?? 0
+            if parsed_w >= 320 and parsed_w <= 3840:
+                width = parsed_w.to_i32()
+                has_custom_size = true
+            i = w_flag.2 + 1
+            continue
+
+        val h_flag = _parse_flag_value(args, i, "height")
+        if h_flag.0:
+            val parsed_h = h_flag.1.trim().to_i64() ?? 0
+            if parsed_h >= 240 and parsed_h <= 2160:
+                height = parsed_h.to_i32()
+                has_custom_size = true
+            i = h_flag.2 + 1
+            continue
+
+        i = i + 1
+
+    if mode != "web" and mode != "gui" and mode != "combined":
+        return Err("invalid --mode='{mode}' (expected web, gui, or combined)")
+    if backend != "metal" and backend != "pure_simple" and backend != "software" and backend != "directx" and backend != "auto":
+        return Err("invalid --backend='{backend}' (expected metal, pure_simple, software, directx, or auto)")
+
+    if mode == "combined" and headless == "" and not has_custom_size:
+        width = 1280
+        height = 740
+
+    Ok(ShowcaseConfig(
+        mode: mode,
+        requested_backend: backend,
+        headless_capture: headless,
+        control_file: control_file,
+        theme: theme,
+        width: width,
+        height: height,
+        has_custom_size: has_custom_size,
+        show_help: show_help
+    ))
+
+fn _engine2d_request_key(requested_backend: text) -> text:
+    if requested_backend == "pure_simple":
+        return "auto"
+    requested_backend
+
+fn _resolve_backend_plan(requested_backend: text, w: i32, h: i32) -> (text, text):
+    val engine_key = _engine2d_request_key(requested_backend)
+    if engine_key == "directx":
+        val probe = Engine2D.probe_backend(w, h, "directx")
+        if probe.status != BackendStatus.Initialized or not probe.is_hardware():
+            val reason = if probe.reason != "": probe.reason else: "directx backend resolved to non-hardware (" + probe.selected_name + ")"
+            return ("software", reason)
+    simple_web_engine2d_resolved_backend_name_with_reason(w, h, engine_key)
+
+fn _count_non_bg(pixels: [u32]) -> i64:
+    if pixels.len() == 0:
+        return 0
+    val bg = pixels[0]
+    var count: i64 = 0
+    var i: i64 = 0
+    while i < pixels.len():
+        if pixels[i] != bg:
+            count = count + 1
+        i = i + 1
+    count
+
+fn _format_provenance_line(p: ShowcaseProvenance) -> text:
+    "provenance lane={p.lane} requested_backend={p.requested_backend} resolved_backend={p.resolved_backend} readback_source={p.readback_source} device_identity={p.device_identity} render_ms={p.render_ms} checksum={p.checksum} pixels={p.pixel_count} non_bg={p.non_bg_pixels} ok={p.ok} fallback_reason=\"{p.fallback_reason}\""
+
+fn _build_web_showcase_html(state: ShowcaseState, w: i32, h: i32, requested: text, resolved: text, prev_prov: ShowcaseProvenance) -> text:
+    val cur_theme = _theme_name(state.theme_idx)
+    val is_light = (state.theme_idx % 3) == 2
+    val bg_css = if is_light:
+        "radial-gradient(circle at 18% 18%,rgba(56,189,248,0.28),transparent 42%),linear-gradient(155deg,#f4f7ff 0%,#e4e9fb 100%)"
+    elif (state.theme_idx % 3) == 1:
+        "radial-gradient(circle at 75% 15%,rgba(139,92,246,0.28),transparent 42%),linear-gradient(180deg,#060612 0%,#1a0830 100%)"
+    else:
+        "radial-gradient(circle at 16% 18%,rgba(56,189,248,0.26),transparent 40%),radial-gradient(circle at 82% 20%,rgba(168,85,247,0.22),transparent 42%),linear-gradient(145deg,#060912 0%,#0b1324 55%,#10162b 100%)"
+    val fg_col = if is_light: "#0f172a" else: "#eef4ff"
+    val sub_col = if is_light: "#475569" else: "#94a3b8"
+    val panel_bg = if is_light: "rgba(255,255,255,0.84)" else: "rgba(16,24,40,0.80)"
+    val card_bg = if is_light: "rgba(241,245,249,0.88)" else: "rgba(30,41,59,0.58)"
+    val border_col = if is_light: "rgba(148,163,184,0.45)" else: "rgba(148,184,255,0.24)"
+    val url_bg = if is_light: "rgba(226,232,240,0.85)" else: "rgba(15,23,42,0.55)"
+    val log_fg = if is_light: "#0f766e" else: "#5eead4"
+
+    val backend_pill_bg = if resolved == "metal": "#065f46" elif resolved == requested or requested == "pure_simple" or requested == "auto": "#1e3a8a" else: "#7c2d12"
+    val backend_pill_border = if resolved == "metal": "#10b981" elif resolved == requested or requested == "pure_simple" or requested == "auto": "#60a5fa" else: "#f97316"
+    val backend_badge_txt = "gpu=" + resolved + " " + prev_prov.readback_source + " #" + prev_prov.device_identity.to_text()
+
+    val fx = if state.float_x > (w - 252).to_i64(): (w - 252).to_i64() else: state.float_x
+    val fy = if state.float_y > (h - 110).to_i64(): (h - 110).to_i64() else: state.float_y
+
+    val html = "<!doctype html><html><head><meta charset=\"utf-8\"><style>" +
+        "html,body{margin:0;padding:0;width:" + w.to_text() + "px;height:" + h.to_text() + "px;overflow:hidden;box-sizing:border-box;" +
+        "font-family:Helvetica,Arial,sans-serif;color:" + fg_col + ";background:" + bg_css + ";}" +
+        "*{box-sizing:border-box;}" +
+        ".shell{position:relative;padding:10px 12px;}" +
+        ".nav{display:flex;align-items:center;gap:6px;padding:7px 10px;margin-bottom:8px;border-radius:12px;background:" + panel_bg + ";border:1px solid " + border_col + ";}" +
+        ".badge-js{padding:3px 8px;border-radius:999px;font-size:10px;font-weight:700;background:#065f46;border:1px solid #10b981;color:#ecfdf5;}" +
+        ".badge-ss{padding:3px 8px;border-radius:999px;font-size:10px;font-weight:700;background:#1e3a8a;border:1px solid #60a5fa;color:#dbeafe;}" +
+        ".badge-gpu{padding:3px 8px;border-radius:999px;font-size:10px;font-weight:700;background:" + backend_pill_bg + ";border:1px solid " + backend_pill_border + ";color:#ffffff;}" +
+        ".url{flex:1;padding:4px 8px;border-radius:8px;background:" + url_bg + ";border:1px solid " + border_col + ";font-size:11px;color:" + fg_col + ";}" +
+        ".toolbar{display:flex;gap:8px;align-items:center;margin-bottom:8px;}" +
+        ".btn{padding:5px 10px;border-radius:8px;background:#2563eb;border:1px solid #60a5fa;color:#ffffff;font-size:11px;font-weight:700;}" +
+        ".btn-alt{padding:5px 10px;border-radius:8px;background:" + panel_bg + ";border:1px solid " + border_col + ";color:" + fg_col + ";font-size:11px;font-weight:700;}" +
+        ".hero{padding:10px 14px;margin-bottom:8px;border-radius:12px;border:1px solid #6366f1;background:linear-gradient(120deg,#1d4ed8,#6d28d9);}" +
+        ".hero-title{font-size:16px;font-weight:700;color:#ffffff;margin:0 0 3px 0;}" +
+        ".hero-sub{font-size:11px;color:#dbeafe;margin:0;}" +
+        ".card{padding:10px 12px;border-radius:14px;background:" + panel_bg + ";border:1px solid " + border_col + ";}" +
+        ".kpi-row{display:flex;gap:8px;margin-top:8px;margin-bottom:8px;}" +
+        ".kpi{flex:1;padding:8px 10px;border-radius:10px;background:" + card_bg + ";border:1px solid " + border_col + ";font-size:11px;font-weight:700;}" +
+        ".feat-grid{display:flex;gap:8px;margin-bottom:8px;}" +
+        ".feat{flex:1;padding:8px 10px;border-radius:10px;background:" + card_bg + ";border:1px solid " + border_col + ";border-left:4px solid #38bdf8;font-size:11px;}" +
+        ".log-box{padding:7px 10px;border-radius:8px;background:" + url_bg + ";border:1px solid " + border_col + ";font-family:monospace;font-size:11px;color:" + log_fg + ";}" +
+        ".float-win{position:absolute;left:" + fx.to_text() + "px;top:" + fy.to_text() + "px;width:236px;border-radius:12px;" +
+        "background:" + panel_bg + ";border:1px solid #38bdf8;z-index:10;overflow:hidden;}" +
+        ".fw-hdr{padding:6px 10px;background:#1e3a8a;color:#ffffff;font-size:11px;font-weight:700;border-bottom:1px solid #38bdf8;}" +
+        ".fw-body{padding:8px 10px;font-size:11px;color:" + fg_col + ";line-height:1.4;}" +
+        "</style></head><body>" +
+        "<div class=\"shell\">" +
+        "  <div class=\"nav\">" +
+        "    <strong>Simple Web</strong>" +
+        "    <div class=\"url\">simple://metal-web?theme=" + cur_theme + "&amp;backend=" + resolved + (if state.typed_input != "": "&amp;q=" + state.typed_input else: "") + "</div>" +
+        "    <span class=\"badge-js\" id=\"js-pill\">JS: Booting...</span>" +
+        "    <span class=\"badge-ss\" id=\"ss-pill\">SimpleScript</span>" +
+        "    <span class=\"badge-gpu\" id=\"gpu-pill\">" + backend_badge_txt + "</span>" +
+        "  </div>" +
+        "  <div class=\"toolbar\">" +
+        "    <div class=\"btn\">Click +1 (" + state.clicks.to_text() + ")</div>" +
+        "    <div class=\"btn-alt\">Theme: " + cur_theme + "</div>" +
+        "    <div class=\"btn-alt\">Scroll Y: " + state.scroll_y.to_text() + "px</div>" +
+        "    <span style=\"font-size:11px;color:" + sub_col + ";\">HTML5 -> BeDomNode (JS + SimpleScript) -> Draw IR -> Engine2D (" + resolved + ")</span>" +
+        "  </div>" +
+        "  <div class=\"hero\">" +
+        "    <div class=\"hero-title\">Simple Web Browser - Liquid Glass + Metal GPU Showcase</div>" +
+        "    <div class=\"hero-sub\">Live JS VM + SimpleScript DOM mutations rasterized through Engine2D (" + resolved + ")</div>" +
+        "  </div>" +
+        "  <div class=\"card\">" +
+        "    <div style=\"font-size:12px;font-weight:700;margin-bottom:4px;\">Live Multi-Script DOM Execution + Telemetry</div>" +
+        "    <div id=\"js-summary\" style=\"font-size:11px;color:" + sub_col + ";\">Waiting for JS VM...</div>" +
+        "    <div class=\"kpi-row\" id=\"kpi-grid\"></div>" +
+        "    <div class=\"feat-grid\">" +
+        "      <div class=\"feat\"><strong>1. Liquid Glass CSS</strong><br>Radial &amp; linear gradients, rounded borders, alpha glass cards.</div>" +
+        "      <div class=\"feat\" style=\"border-left-color:#a855f7;\"><strong>2. Dual Script DOM</strong><br>JS &lt;script&gt; + SimpleScript DOM ops in one BeDomNode tree.</div>" +
+        "      <div class=\"feat\" style=\"border-left-color:#10b981;\"><strong>3. Honest Provenance</strong><br>req=" + requested + " / res=" + resolved + " / " + prev_prov.render_ms.to_text() + "ms / cksum=" + prev_prov.checksum.to_text() + "</div>" +
+        "    </div>" +
+        "    <div class=\"log-box\" id=\"js-log\">JS console pending...</div>" +
+        "  </div>" +
+        "  <div class=\"float-win\">" +
+        "    <div class=\"fw-hdr\">JS + Metal Inspector (Drag Me)</div>" +
+        "    <div class=\"fw-body\" id=\"fw-body\">Window at (" + fx.to_text() + ", " + fy.to_text() + ")</div>" +
+        "  </div>" +
+        "</div>" +
+        "<script>\n" +
+        "var clicks = " + state.clicks.to_text() + ";\n" +
+        "var baseVal = 2.6 * 4 + clicks;\n" +
+        "document.getElementById('js-pill').textContent = 'JS ON (pure_simple)';\n" +
+        "document.getElementById('js-summary').textContent = 'JS DOM live: clicks=' + clicks + ', 2.6*4+clicks=' + baseVal + ', scroll=' + " + state.scroll_y.to_text() + " + 'px, backend=" + resolved + "';\n" +
+        "var items = [ ['Backend', '" + resolved + "'], ['Source', '" + prev_prov.readback_source + "'], ['Clicks', '' + clicks], ['Theme', '" + cur_theme + "'] ];\n" +
+        "var grid = document.getElementById('kpi-grid');\n" +
+        "for (var i = 0; i < items.length; i = i + 1) {\n" +
+        "  var d = document.createElement('div');\n" +
+        "  d.className = 'kpi';\n" +
+        "  d.textContent = items[i][0] + ': ' + items[i][1];\n" +
+        "  grid.appendChild(d);\n" +
+        "}\n" +
+        "document.getElementById('js-log').textContent = '[JS VM] appendChild x4 OK | req=" + requested + " res=" + resolved + " | dev=" + prev_prov.device_identity.to_text() + "';\n" +
+        "</script>\n" +
+        "<script type=\"text/simple\">\n" +
+        "set_text #ss-pill \"SimpleScript + JS OK\"\n" +
+        "set_text #fw-body \"Win: (" + fx.to_text() + ", " + fy.to_text() + ") | clicks=" + state.clicks.to_text() + " | " + resolved + "\"\n" +
+        "</script>\n" +
+        "</body></html>"
+    html
+
+fn _render_web_showcase(state: ShowcaseState, w: i32, h: i32, requested: text, prev_prov: ShowcaseProvenance) -> ([u32], ShowcaseProvenance):
+    val (resolved_hint, probe_reason) = _resolve_backend_plan(requested, w, h)
+    val display_resolved = if prev_prov.resolved_backend != "" and prev_prov.resolved_backend != "pending": prev_prov.resolved_backend else: resolved_hint
+    val t0 = time_now_unix_micros()
+    val html = _build_web_showcase_html(state, w, h, requested, display_resolved, prev_prov)
+    val ms_res = web_multi_script_run_and_render_html(html, 16, 16, [])
+    val rb_res = simple_web_layout_render_html_readback_engine2d_result(ms_res.render_html, w, h, resolved_hint)
+    val t1 = time_now_unix_micros()
+    val elapsed_ms = (t1 - t0) / 1000
+    val px = rb_res.readback.pixels
+    val actual_resolved = if rb_res.resolved_backend != "": rb_res.resolved_backend else: resolved_hint
+    val gpu_fallback = (resolved_hint == "metal" or resolved_hint == "vulkan") and (actual_resolved != resolved_hint or rb_res.readback.source.starts_with("cpu_") or rb_res.readback.source == "software")
+    val actual_fallback_reason = if probe_reason != "":
+        probe_reason
+    elif rb_res.render_degraded:
+        "web render degraded (resolved=" + actual_resolved + ", readback=" + rb_res.readback.source + ")"
+    elif gpu_fallback:
+        "post-probe fallback from " + resolved_hint + " to " + actual_resolved + " (" + rb_res.readback.source + ")"
+    else:
+        ""
+    val non_bg = _count_non_bg(px)
+    val ok = ms_res.ok and px.len() == (w * h).to_i64() and non_bg > 0
+    val prov = ShowcaseProvenance(
+        lane: "web",
+        requested_backend: requested,
+        resolved_backend: actual_resolved,
+        readback_source: rb_res.readback.source,
+        device_identity: rb_res.readback.device_identity,
+        render_ms: elapsed_ms,
+        checksum: rb_res.readback.checksum,
+        fallback_reason: actual_fallback_reason,
+        pixel_count: px.len().to_i64(),
+        non_bg_pixels: non_bg,
+        scripts_executed: ms_res.scripts_executed,
+        js_scripts_run: ms_res.js_scripts_run,
+        simple_scripts_run: ms_res.simple_scripts_run,
+        ok: ok
+    )
+    (px, prov)
+
+fn _fit_str(s: text, max_chars: i64) -> text:
+    if max_chars <= 0:
+        return ""
+    if s.len() <= max_chars:
+        return s
+    if max_chars <= 3:
+        return s[0:max_chars]
+    s[0:max_chars - 3] + "..."
+
+fn _resolve_showcase_asset(rel: text) -> text:
+    if file_exists(rel):
+        return rel
+    val asset_root = env_get("SIMPLE_ASSET_ROOT") ?? ""
+    if asset_root != "":
+        val p1 = asset_root + "/" + rel
+        if file_exists(p1):
+            return p1
+    val proj_root = env_get("SIMPLE_PROJECT_ROOT") ?? ""
+    if proj_root != "":
+        val p2 = proj_root + "/" + rel
+        if file_exists(p2):
+            return p2
+    rel
+
+fn _build_showcase_session() -> EditSession:
+    var session = EditSession.new()
+    val candidates = [
+        _resolve_showcase_asset("examples/06_io/ui/metal_gui_web_showcase.spl"),
+        _resolve_showcase_asset("examples/06_io/ui/demo_kitchen_sink.ui.sdn"),
+        _resolve_showcase_asset("test/03_system/app/ui/feature/metal_showcase_app_spec.spl")
+    ]
+    for path in candidates:
+        if file_exists(path):
+            session.open_file(path)
+    if session.documents.len() == 0:
+        session.open_file(_resolve_showcase_asset("examples/06_io/ui/demo_kitchen_sink.ui.sdn"))
+    session.switch_to_index(0)
+    session
+
+fn _load_kitchen_sink_summary() -> (text, text, i64):
+    val sdn_path = _resolve_showcase_asset("examples/06_io/ui/demo_kitchen_sink.ui.sdn")
+    if file_exists(sdn_path):
+        match parse_ui_to_tree(sdn_path):
+            case Ok(tree):
+                var ui_session = UISession.new(tree)
+                val st = ui_session.current_state()
+                val root_node = st.tree.root_node()
+                return (st.tree.title_text(), st.tree.theme_name(), root_node.children().len().to_i64())
+            case Err(_):
+                pass_do_nothing
+    ("Kitchen Sink - All Widgets", "glass_dark", 5)
+
+fn _render_gui_showcase_once(state: ShowcaseState, session: EditSession, w: i32, h: i32, requested: text, resolved_hint: text, probe_reason: text, prev_prov: ShowcaseProvenance) -> ([u32], ShowcaseProvenance):
+    val (ks_title, ks_theme, ks_roots) = _load_kitchen_sink_summary()
+    val t0 = time_now_unix_micros()
+    var eng = Engine2D.create_with_backend_fast(w, h, resolved_hint)
+    val actual_backend = actual_resolved_name(eng.backend_name(), resolved_hint)
+
+    val is_light = (state.theme_idx % 3) == 2
+    val is_obs = (state.theme_idx % 3) == 1
+    val bg_top = if is_light: rgb(244, 247, 255) elif is_obs: rgb(8, 10, 22) else: rgb(10, 15, 28)
+    val bg_bot = if is_light: rgb(224, 232, 251) elif is_obs: rgb(24, 12, 44) else: rgb(18, 25, 44)
+    val surface = if is_light: rgba(255, 255, 255, 235) else: rgba(22, 30, 48, 235)
+    val surface_alt = if is_light: rgb(238, 242, 250) else: rgb(30, 41, 62)
+    val border = if is_light: rgb(180, 194, 218) else: rgb(58, 76, 110)
+    val fg = if is_light: rgb(15, 23, 42) else: rgb(236, 242, 255)
+    val muted = if is_light: rgb(90, 104, 128) else: rgb(148, 163, 184)
+    val accent = rgb(59, 130, 246)
+    val accent_dark = rgb(29, 78, 216)
+    val green = rgb(16, 185, 129)
+    val amber = rgb(245, 158, 11)
+    val purple = rgb(139, 92, 246)
+    val white = rgb(255, 255, 255)
+
+    # 1. Ambient background gradient (clear() first so Metal gpu_frame_complete arms)
+    eng.clear(bg_top)
+    eng.draw_gradient_rect(0, 0, w, h, bg_top, bg_bot)
+
+    # 2. Top MenuBar + Backend Telemetry Badges (y=0..34)
+    eng.draw_rect_filled(0, 0, w, 34, surface)
+    eng.draw_line(0, 34, w, 34, border, 1)
+    eng.draw_text(14, 10, "File   Edit   View   Backend", fg, 10)
+    val badge_col = if actual_backend == "metal": green elif actual_backend == requested or requested == "pure_simple" or requested == "auto": accent else: amber
+    val badge_w: i32 = 390
+    val badge_x: i32 = w - badge_w - 12
+    eng.draw_rounded_rect(badge_x, 5, badge_w, 24, 6, badge_col)
+    val badge_str = "req=" + requested + " res=" + actual_backend + " src=" + prev_prov.readback_source + " dev=" + prev_prov.device_identity.to_text() + " " + prev_prov.render_ms.to_text() + "ms"
+    eng.draw_text(badge_x + 10, 11, _fit_str(badge_str, 60), white, 9)
+
+    # 3. Tabs Strip (y=38..68)
+    val tab_y: i32 = 38
+    eng.draw_rect_filled(0, tab_y, w, 30, surface_alt)
+    eng.draw_line(0, tab_y + 30, w, tab_y + 30, border, 1)
+    val tab_labels = ["Overview (Kitchen Sink)", "IDE Editor", "Metal Telemetry"]
+    var ti: i64 = 0
+    while ti < 3:
+        val tx: i32 = 12 + (ti as i32) * 180
+        val active_tab = ti == (state.gui_tab_idx % 3)
+        if active_tab:
+            eng.draw_rounded_rect(tx, tab_y + 3, 170, 24, 5, accent)
+            eng.draw_text(tx + 10, tab_y + 10, tab_labels[ti], white, 9)
+        else:
+            eng.draw_rounded_rect_outline(tx, tab_y + 3, 170, 24, 5, border, 1)
+            eng.draw_text(tx + 10, tab_y + 10, tab_labels[ti], muted, 9)
+        ti = ti + 1
+    eng.draw_text(w - 250, tab_y + 10, "Theme: " + _theme_name(state.theme_idx) + " (" + ks_theme + ")", muted, 9)
+
+    # 4. Left Sidebar: List + File Tree + Action Button (x=12..240)
+    val body_y: i32 = 76
+    val status_h: i32 = 26
+    val body_h: i32 = h - body_y - status_h - 10
+    val side_w: i32 = 228
+    eng.draw_rounded_rect(12, body_y, side_w, body_h, 10, surface)
+    eng.draw_rounded_rect_outline(12, body_y, side_w, body_h, 10, border, 1)
+    eng.draw_text(24, body_y + 12, "SIDEBAR & TREE", muted, 9)
+    eng.draw_line(22, body_y + 28, 12 + side_w - 10, body_y + 28, border, 1)
+
+    val nav_items = ["Home", "Reports", "Settings", "Help"]
+    var ni: i64 = 0
+    while ni < nav_items.len():
+        val ry: i32 = body_y + 36 + (ni as i32) * 24
+        if ni == 0:
+            eng.draw_rounded_rect(20, ry - 3, side_w - 16, 20, 4, surface_alt)
+            eng.draw_rect_filled(20, ry, 3, 14, accent)
+        eng.draw_text(30, ry + 2, nav_items[ni], if ni == 0: fg else: muted, 9)
+        ni = ni + 1
+
+    eng.draw_line(22, body_y + 136, 12 + side_w - 10, body_y + 136, border, 1)
+    eng.draw_text(24, body_y + 146, "OPEN BUFFERS (" + session.documents.len().to_text() + ")", muted, 9)
+    var di: i64 = 0
+    while di < session.documents.len() and di < 4:
+        val dy: i32 = body_y + 166 + (di as i32) * 24
+        val doc_sel = di == (state.doc_idx % session.documents.len())
+        if doc_sel:
+            eng.draw_rounded_rect(20, dy - 3, side_w - 16, 20, 4, accent_dark)
+        val doc_name = session.documents[di].display_name()
+        eng.draw_text(28, dy + 2, _fit_str(doc_name, 26), if doc_sel: white else: fg, 9)
+        di = di + 1
+
+    # Tree section
+    val tree_y: i32 = body_y + 272
+    eng.draw_line(22, tree_y - 8, 12 + side_w - 10, tree_y - 8, border, 1)
+    eng.draw_triangle_filled(24, tree_y + 2, 32, tree_y + 2, 28, tree_y + 8, fg)
+    eng.draw_text(38, tree_y + 1, "src / examples", fg, 9)
+    eng.draw_text(44, tree_y + 20, "metal_gui_web_showcase.spl", accent, 8)
+    eng.draw_text(44, tree_y + 38, "demo_kitchen_sink.ui.sdn", muted, 8)
+
+    # Sidebar Action Button
+    val act_y: i32 = body_y + body_h - 42
+    eng.draw_rounded_rect(24, act_y, side_w - 24, 28, 6, accent)
+    eng.draw_text(62, act_y + 9, "Action (" + state.clicks.to_text() + ")", white, 9)
+
+    # 5. Main Content Area (Kitchen Sink Widgets + IDE Code Editor)
+    val main_x: i32 = 12 + side_w + 12
+    val main_w: i32 = w - main_x - 12
+    val top_card_h: i32 = (body_h * 56) / 100
+    eng.draw_rounded_rect(main_x, body_y, main_w, top_card_h, 10, surface)
+    eng.draw_rounded_rect_outline(main_x, body_y, main_w, top_card_h, 10, border, 1)
+    eng.draw_text(main_x + 14, body_y + 12, "Kitchen Sink Demo - " + ks_title + " (roots=" + ks_roots.to_text() + ")", fg, 10)
+
+    # Left column of Kitchen Sink: Inputs, Checkboxes, Dropdown, Progress
+    val col1_x: i32 = main_x + 16
+    val col_w: i32 = (main_w - 48) / 2
+    val row1_y: i32 = body_y + 38
+
+    # Search input
+    eng.draw_text(col1_x, row1_y, "Search Input", muted, 8)
+    eng.draw_rounded_rect(col1_x, row1_y + 12, col_w, 24, 5, surface_alt)
+    val inp_border = if state.search_focused: accent else: border
+    eng.draw_rounded_rect_outline(col1_x, row1_y + 12, col_w, 24, 5, inp_border, 1)
+    val search_label = if state.typed_input != "": _fit_str(state.typed_input, 32) else: "Search widgets or symbols..."
+    eng.draw_text(col1_x + 8, row1_y + 19, search_label, if state.typed_input != "": fg else: muted, 9)
+
+    # TextField
+    val row2_y: i32 = row1_y + 44
+    eng.draw_text(col1_x, row2_y, "TextField", muted, 8)
+    eng.draw_rounded_rect(col1_x, row2_y + 12, col_w, 24, 5, surface_alt)
+    eng.draw_rounded_rect_outline(col1_x, row2_y + 12, col_w, 24, 5, border, 1)
+    eng.draw_text(col1_x + 8, row2_y + 19, "Editable text (Metal GPU)", fg, 9)
+
+    # Checkboxes + Toggle
+    val row3_y: i32 = row2_y + 46
+    eng.draw_rect_filled(col1_x, row3_y, 14, 14, if state.option_a: green else: surface_alt)
+    eng.draw_rect(col1_x, row3_y, 14, 14, border)
+    eng.draw_text(col1_x + 20, row3_y + 2, "Option A", fg, 9)
+
+    eng.draw_rect_filled(col1_x + 100, row3_y, 14, 14, if state.option_b: green else: surface_alt)
+    eng.draw_rect(col1_x + 100, row3_y, 14, 14, border)
+    eng.draw_text(col1_x + 120, row3_y + 2, "Option B", muted, 9)
+
+    # Toggle switch
+    eng.draw_rounded_rect(col1_x + 204, row3_y - 1, 34, 16, 8, if state.option_a: green else: surface_alt)
+    val knob_x = if state.option_a: col1_x + 228 else: col1_x + 212
+    eng.draw_circle_filled(knob_x, row3_y + 7, 6, white)
+
+    # Progress bar
+    val row4_y: i32 = row3_y + 28
+    eng.draw_text(col1_x, row4_y, "Pipeline Progress: " + state.progress_pct.to_text() + "%", muted, 8)
+    eng.draw_rounded_rect(col1_x, row4_y + 14, col_w, 12, 6, surface_alt)
+    val fill_w: i32 = (col_w * state.progress_pct) / 100
+    if fill_w > 4:
+        eng.draw_rounded_rect(col1_x, row4_y + 14, fill_w, 12, 6, accent)
+
+    # Right column of Kitchen Sink: Dropdown + Data Table + Scroll Area
+    val col2_x: i32 = col1_x + col_w + 16
+    eng.draw_text(col2_x, row1_y, "Dropdown Mode", muted, 8)
+    eng.draw_rounded_rect(col2_x, row1_y + 12, col_w, 24, 5, surface_alt)
+    eng.draw_rounded_rect_outline(col2_x, row1_y + 12, col_w, 24, 5, border, 1)
+    eng.draw_text(col2_x + 8, row1_y + 19, _theme_name(state.theme_idx), fg, 9)
+    eng.draw_triangle_filled(col2_x + col_w - 18, row1_y + 21, col2_x + col_w - 10, row1_y + 21, col2_x + col_w - 14, row1_y + 27, fg)
+
+    # Data Table
+    val tbl_y: i32 = row1_y + 48
+    eng.draw_text(col2_x, tbl_y, "Data Table (Col A / Col B / Col C)", muted, 8)
+    eng.draw_rect_filled(col2_x, tbl_y + 14, col_w, 20, surface_alt)
+    eng.draw_text(col2_x + 8, tbl_y + 19, "Col A        Col B        Col C", accent, 8)
+    eng.draw_rect(col2_x, tbl_y + 14, col_w, 60, border)
+    eng.draw_line(col2_x, tbl_y + 34, col2_x + col_w, tbl_y + 34, border, 1)
+    eng.draw_line(col2_x, tbl_y + 54, col2_x + col_w, tbl_y + 54, border, 1)
+    eng.draw_text(col2_x + 8, tbl_y + 39, "A1           B1           C1", fg, 8)
+    eng.draw_text(col2_x + 8, tbl_y + 59, "A2           B2           C2", muted, 8)
+
+    # Scroll Area indicator
+    val scr_y: i32 = tbl_y + 82
+    eng.draw_rounded_rect(col2_x, scr_y, col_w, 28, 5, surface_alt)
+    eng.draw_text(col2_x + 8, scr_y + 9, "Scroll Items 1..8 - offset=" + state.scroll_y.to_text() + "px", muted, 8)
+    eng.draw_rounded_rect(col2_x + col_w - 10, scr_y + 4, 6, 20, 3, purple)
+
+    # 6. Bottom IDE Code Editor Card (EditSession live code preview)
+    val ed_y: i32 = body_y + top_card_h + 10
+    val ed_h: i32 = body_h - top_card_h - 10
+    eng.draw_rounded_rect(main_x, ed_y, main_w, ed_h, 10, surface)
+    eng.draw_rounded_rect_outline(main_x, ed_y, main_w, ed_h, 10, border, 1)
+    val active_doc = session.active_document()
+    eng.draw_text(main_x + 14, ed_y + 10, "IDE Buffer: " + active_doc.display_name() + " (" + active_doc.language_id + ")", accent, 9)
+    eng.draw_line(main_x + 10, ed_y + 26, main_x + main_w - 10, ed_y + 26, border, 1)
+
+    val buf = session.active_buffer()
+    var code_lines: [text] = []
+    val lc = buf.line_count()
+    var li: i64 = 0
+    while li < lc and code_lines.len() < 7:
+        code_lines.push(buf.line_at(li))
+        li = li + 1
+    if code_lines.len() == 0:
+        code_lines = [
+            "# Simple GUI + Web Metal Showcase",
+            "fn main() -> i64:",
+            "    val engine = Engine2D.create_with_backend_fast(w, h, \"metal\")",
+            "    0"
+        ]
+    var cy: i32 = ed_y + 34
+    var row_i: i64 = 0
+    for cl in code_lines:
+        if cy + 18 > ed_y + ed_h - 8:
+            break
+        val num_s = (row_i + 1).to_text()
+        eng.draw_text(main_x + 16, cy, num_s, muted, 8)
+        val line_col = if cl.trim().starts_with("#"): accent else: fg
+        eng.draw_text(main_x + 42, cy, _fit_str(cl, 74), line_col, 9)
+        cy = cy + 20
+        row_i = row_i + 1
+
+    # 7. Bottom Status Bar
+    val stat_y: i32 = h - status_h
+    eng.draw_rect_filled(0, stat_y, w, status_h, accent_dark)
+    val left_stat = "ALL WIDGETS - Simple IDE + Kitchen Sink - cksum=" + prev_prov.checksum.to_text()
+    eng.draw_text(14, stat_y + 7, left_stat, white, 9)
+    eng.draw_text(w - 220, stat_y + 7, "backend=" + actual_backend + " src=" + prev_prov.readback_source, white, 9)
+
+    eng.present()
+    val rb = eng.read_pixels_with_source()
+    val post_backend = actual_resolved_name(eng.backend_name(), actual_backend)
+    eng.shutdown()
+    val t1 = time_now_unix_micros()
+    val elapsed_ms = (t1 - t0) / 1000
+    val gpu_fallback = (resolved_hint == "metal" or resolved_hint == "vulkan") and (post_backend != resolved_hint or rb.source.starts_with("cpu_") or rb.source == "software")
+    val actual_fallback_reason = if probe_reason != "":
+        probe_reason
+    elif gpu_fallback:
+        "post-probe fallback from " + resolved_hint + " to " + post_backend + " (" + rb.source + ")"
+    else:
+        ""
+    val non_bg = _count_non_bg(rb.pixels)
+    val ok = rb.pixels.len() == (w * h).to_i64() and non_bg > 0
+    val prov = ShowcaseProvenance(
+        lane: "gui",
+        requested_backend: requested,
+        resolved_backend: post_backend,
+        readback_source: rb.source,
+        device_identity: rb.device_identity,
+        render_ms: elapsed_ms,
+        checksum: rb.checksum,
+        fallback_reason: actual_fallback_reason,
+        pixel_count: rb.pixels.len().to_i64(),
+        non_bg_pixels: non_bg,
+        scripts_executed: 0,
+        js_scripts_run: 0,
+        simple_scripts_run: 0,
+        ok: ok
+    )
+    (rb.pixels, prov)
+
+fn actual_resolved_name(engine_name: text, hint: text) -> text:
+    if engine_name != "":
+        return engine_name
+    hint
+
+fn _render_gui_showcase(state: ShowcaseState, session: EditSession, w: i32, h: i32, requested: text, prev_prov: ShowcaseProvenance) -> ([u32], ShowcaseProvenance):
+    val (resolved_hint, probe_reason) = _resolve_backend_plan(requested, w, h)
+    _render_gui_showcase_once(state, session, w, h, requested, resolved_hint, probe_reason, prev_prov)
+
+fn _blit_pane(mut dst: [u32], dst_w: i32, dst_h: i32, src: [u32], src_w: i32, src_h: i32, dx: i32, dy: i32):
+    var y: i32 = 0
+    while y < src_h and (dy + y) < dst_h:
+        if dy + y >= 0:
+            var x: i32 = 0
+            while x < src_w and (dx + x) < dst_w:
+                if dx + x >= 0:
+                    val si = (y * src_w + x).to_i64()
+                    val di = ((dy + y) * dst_w + (dx + x)).to_i64()
+                    if si < src.len() and di < dst.len():
+                        dst[di] = src[si]
+                x = x + 1
+        y = y + 1
+
+fn _render_combined_window_frame(state: ShowcaseState, session: EditSession, w: i32, h: i32, requested: text) -> ([u32], ShowcaseProvenance, ShowcaseProvenance):
+    val header_h: i32 = 38
+    val pane_h: i32 = if h > header_h + 120: h - header_h else: 240
+    val left_w: i32 = w / 2
+    val right_w: i32 = w - left_w
+
+    val (resolved_hint, probe_reason) = _resolve_backend_plan(requested, w, header_h)
+    var hdr_eng = Engine2D.create_with_backend_fast(w, header_h, resolved_hint)
+    val hdr_actual = actual_resolved_name(hdr_eng.backend_name(), resolved_hint)
+    hdr_eng.clear(rgb(14, 20, 36))
+    hdr_eng.draw_rect_filled(0, 0, w, header_h, rgb(16, 24, 42))
+    hdr_eng.draw_line(0, header_h - 1, w, header_h - 1, rgb(56, 78, 120), 1)
+    hdr_eng.draw_text(14, 12, "CARBON METAL SHOWCASE", rgb(236, 242, 255), 10)
+
+    val tabs = ["Combined", "Web Browser", "Simple GUI"]
+    val tab_keys = ["combined", "web", "gui"]
+    var ti: i64 = 0
+    while ti < 3:
+        val tx: i32 = 210 + (ti as i32) * 116
+        val active = tab_keys[ti] == state.active_view
+        if active:
+            hdr_eng.draw_rounded_rect(tx, 6, 108, 26, 6, rgb(37, 99, 235))
+        else:
+            hdr_eng.draw_rounded_rect_outline(tx, 6, 108, 26, 6, rgb(71, 85, 105), 1)
+        hdr_eng.draw_text(tx + 12, 13, tabs[ti], rgb(255, 255, 255), 9)
+        ti = ti + 1
+
+    val hdr_badge = "req=" + requested + " res=" + hdr_actual + " web=" + state.last_web_prov.readback_source + " gui=" + state.last_gui_prov.readback_source
+    hdr_eng.draw_text(w - 430, 13, _fit_str(hdr_badge, 68), rgb(110, 231, 183), 9)
+    hdr_eng.present()
+    val hdr_rb = hdr_eng.read_pixels_with_source()
+    hdr_eng.shutdown()
+
+    var canvas: [u32] = [0xFF0A0F1Cu32; (w * h).to_i64()]
+    _blit_pane(canvas, w, h, hdr_rb.pixels, w, header_h, 0, 0)
+
+    if state.active_view == "web":
+        val (web_px, web_prov) = _render_web_showcase(state, w, pane_h, requested, state.last_web_prov)
+        _blit_pane(canvas, w, h, web_px, w, pane_h, 0, header_h)
+        return (canvas, web_prov, state.last_gui_prov)
+    if state.active_view == "gui":
+        val (gui_px, gui_prov) = _render_gui_showcase(state, session, w, pane_h, requested, state.last_gui_prov)
+        _blit_pane(canvas, w, h, gui_px, w, pane_h, 0, header_h)
+        return (canvas, state.last_web_prov, gui_prov)
+
+    val (web_px, web_prov) = _render_web_showcase(state, left_w, pane_h, requested, state.last_web_prov)
+    val (gui_px, gui_prov) = _render_gui_showcase(state, session, right_w, pane_h, requested, state.last_gui_prov)
+    _blit_pane(canvas, w, h, web_px, left_w, pane_h, 0, header_h)
+    _blit_pane(canvas, w, h, gui_px, right_w, pane_h, left_w, header_h)
+    (canvas, web_prov, gui_prov)
+
+fn _headless_prefix(raw: text) -> text:
+    if raw.ends_with("/") or raw.ends_with("\\"):
+        _ = dir_create(raw, true)
+        return raw + "showcase"
+    val slash = raw.last_index_of("/") ?? -1
+    if slash > 0:
+        val parent = raw[0:slash]
+        _ = dir_create(parent, true)
+    raw
+
+fn _write_png(path: text, pixels: [u32], w: i32, h: i32) -> bool:
+    if pixels.len() != (w * h).to_i64():
+        print "[metal-showcase] ERROR: pixel count mismatch for {path}: got={pixels.len()} expected={w * h}"
+        return false
+    val png_bytes = encode_argb_to_png_rgb(pixels, w, h)
+    if png_bytes.len() == 0:
+        print "[metal-showcase] ERROR: encode_argb_to_png_rgb returned empty bytes for {path}"
+        return false
+    if not file_write_bytes(path, png_bytes):
+        print "[metal-showcase] ERROR: file_write_bytes failed for {path}"
+        return false
+    print "[metal-showcase] wrote png={path} size={w}x{h} bytes={png_bytes.len()}"
+    true
+
+fn _run_headless_capture(cfg: ShowcaseConfig) -> i64:
+    val prefix = _headless_prefix(cfg.headless_capture)
+    val state = ShowcaseState(
+        active_view: cfg.mode,
+        theme_idx: _theme_index_for_name(cfg.theme),
+        clicks: 2,
+        scroll_y: 40,
+        float_x: (cfg.width - 252).to_i64(),
+        float_y: 170,
+        dragging: false,
+        drag_dx: 0,
+        drag_dy: 0,
+        cur_mx: 0,
+        cur_my: 0,
+        gui_tab_idx: 0,
+        option_a: true,
+        option_b: false,
+        progress_pct: 68,
+        search_focused: true,
+        doc_idx: 0,
+        typed_input: "",
+        last_web_prov: _empty_provenance("web", cfg.requested_backend),
+        last_gui_prov: _empty_provenance("gui", cfg.requested_backend)
+    )
+    var all_ok = true
+
+    if cfg.mode == "web" or cfg.mode == "combined":
+        # Pass 1 measures live backend provenance & render_ms; pass 2 stamps exact telemetry into the captured image.
+        val (_, warm_prov) = _render_web_showcase(state, cfg.width, cfg.height, cfg.requested_backend, state.last_web_prov)
+        val (web_px, web_prov) = _render_web_showcase(state, cfg.width, cfg.height, cfg.requested_backend, warm_prov)
+        print "[metal-showcase] " + _format_provenance_line(web_prov) + " scripts=" + web_prov.scripts_executed.to_text() + " js=" + web_prov.js_scripts_run.to_text() + " ss=" + web_prov.simple_scripts_run.to_text()
+        if not web_prov.ok:
+            all_ok = false
+        val web_path = prefix + "_web.png"
+        if not _write_png(web_path, web_px, cfg.width, cfg.height):
+            all_ok = false
+
+    if cfg.mode == "gui" or cfg.mode == "combined":
+        val session = _build_showcase_session()
+        val (_, warm_gui) = _render_gui_showcase(state, session, cfg.width, cfg.height, cfg.requested_backend, state.last_gui_prov)
+        val (gui_px, gui_prov) = _render_gui_showcase(state, session, cfg.width, cfg.height, cfg.requested_backend, warm_gui)
+        print "[metal-showcase] " + _format_provenance_line(gui_prov)
+        if not gui_prov.ok:
+            all_ok = false
+        val gui_path = prefix + "_gui.png"
+        if not _write_png(gui_path, gui_px, cfg.width, cfg.height):
+            all_ok = false
+
+    if all_ok:
+        return 0
+    1
+
+impl ShowcaseState:
+    me apply_text(txt: text) -> bool:
+        if txt == "" or txt == "\r" or txt == "\n" or txt == "\t" or txt == "\x08" or txt == "\x7f":
+            return false
+        val next_txt = self.typed_input + txt
+        self.typed_input = if next_txt.len() > 28: next_txt[next_txt.len() - 28:] else: next_txt
+        if txt != " ":
+            self.clicks = self.clicks + 1
+        true
+
+    me apply_click(mode: text, mx: i64, my: i64) -> bool:
+        self.cur_mx = mx
+        self.cur_my = my
+        if mode == "combined" and my < 38:
+            if mx >= 210 and mx < 320:
+                self.active_view = "combined"
+                return true
+            elif mx >= 326 and mx < 436:
+                self.active_view = "web"
+                return true
+            elif mx >= 442 and mx < 552:
+                self.active_view = "gui"
+                return true
+        if mx >= self.float_x and mx <= self.float_x + 236 and my >= self.float_y and my <= self.float_y + 32:
+            self.dragging = true
+            self.drag_dx = mx - self.float_x
+            self.drag_dy = my - self.float_y
+            return false
+        if my >= 52 and my <= 116:
+            if mx < 220:
+                self.clicks = self.clicks + 1
+                return true
+            elif mx < 420:
+                self.theme_idx = self.theme_idx + 1
+                return true
+            self.gui_tab_idx = (self.gui_tab_idx + 1) % 3
+            self.option_a = not self.option_a
+            self.progress_pct = (self.progress_pct + 12) % 100
+            if self.progress_pct < 15:
+                self.progress_pct = 20
+            return true
+        self.clicks = self.clicks + 1
+        self.doc_idx = self.doc_idx + 1
+        true
+
+fn _write_control_state(cfg: ShowcaseConfig, state: ShowcaseState, gen: i64):
+    if cfg.control_file == "":
+        return
+    val txt = "gen=" + gen.to_text() +
+        " view=" + state.active_view +
+        " clicks=" + state.clicks.to_text() +
+        " theme=" + _theme_name(state.theme_idx) +
+        " tab=" + state.gui_tab_idx.to_text() +
+        " typed=" + state.typed_input +
+        " web_backend=" + state.last_web_prov.resolved_backend +
+        " web_source=" + state.last_web_prov.readback_source +
+        " gui_backend=" + state.last_gui_prov.resolved_backend +
+        " gui_source=" + state.last_gui_prov.readback_source + "\n"
+    _ = file_write(cfg.control_file + ".state", txt)
+
+fn _f64_to_i64(v: f64) -> i64:
+    v.to_i64()
+
+fn _gui_engine_request_for_backend(requested: text) -> text:
+    if requested == "metal":
+        return "metal"
+    if requested == "software" or requested == "cpu" or requested == "directx":
+        return "winit"
+    "auto"
+
+fn _run_interactive_window(cfg: ShowcaseConfig) -> i64:
+    val title = "Simple GUI + Web Metal Showcase — mode=" + cfg.mode + " backend=" + cfg.requested_backend
+    val gui_engine = _gui_engine_request_for_backend(cfg.requested_backend)
+    val created = GuiRenderer.create(gui_engine, cfg.width, cfg.height, title)
+    if not created.?:
+        print "[metal-showcase] ERROR: GuiRenderer.create({gui_engine}) failed (run with SIMPLE_GUI=1 and build/sffi/libspl_winit.dylib)"
+        return 1
+    val gui = created ?? GuiRenderer.empty()
+    print "[metal-showcase] window_open mode={cfg.mode} requested_backend={cfg.requested_backend} gui_engine={gui.engine_label()}"
+    var session = _build_showcase_session()
+    var w: i32 = cfg.width
+    var h: i32 = cfg.height
+    var state = ShowcaseState(
+        active_view: cfg.mode,
+        theme_idx: _theme_index_for_name(cfg.theme),
+        clicks: 0,
+        scroll_y: 0,
+        float_x: 300,
+        float_y: 310,
+        dragging: false,
+        drag_dx: 0,
+        drag_dy: 0,
+        cur_mx: 0,
+        cur_my: 0,
+        gui_tab_idx: 0,
+        option_a: true,
+        option_b: false,
+        progress_pct: 68,
+        search_focused: true,
+        doc_idx: 0,
+        typed_input: "",
+        last_web_prov: _empty_provenance("web", cfg.requested_backend),
+        last_gui_prov: _empty_provenance("gui", cfg.requested_backend)
+    )
+
+    var dirty = true
+    var first_frame = true
+    var running = true
+    var frame_gen: i64 = 0
+    var last_frame_px: [u32] = []
+    while running:
+        if dirty:
+            var frame_px: [u32] = []
+            if cfg.mode == "combined" or state.active_view == "combined":
+                val res = _render_combined_window_frame(state, session, w, h, cfg.requested_backend)
+                frame_px = res.0
+                state.last_web_prov = res.1
+                state.last_gui_prov = res.2
+            elif state.active_view == "web":
+                val res = _render_web_showcase(state, w, h, cfg.requested_backend, state.last_web_prov)
+                frame_px = res.0
+                state.last_web_prov = res.1
+            else:
+                val res = _render_gui_showcase(state, session, w, h, cfg.requested_backend, state.last_gui_prov)
+                frame_px = res.0
+                state.last_gui_prov = res.1
+
+            if first_frame:
+                if state.active_view == "web" or state.active_view == "combined":
+                    print "[metal-showcase] " + _format_provenance_line(state.last_web_prov)
+                if state.active_view == "gui" or state.active_view == "combined":
+                    print "[metal-showcase] " + _format_provenance_line(state.last_gui_prov)
+                first_frame = false
+            if frame_px.len() == (w * h).to_i64():
+                _ = gui.present_argb_u32(w.to_i64(), h.to_i64(), frame_px)
+                last_frame_px = frame_px
+            frame_gen = frame_gen + 1
+            _write_control_state(cfg, state, frame_gen)
+            dirty = false
+
+        if cfg.control_file != "" and file_exists(cfg.control_file):
+            val cmd_txt = file_read(cfg.control_file)
+            _ = file_delete(cfg.control_file)
+            val lines = cmd_txt.split("\n")
+            for raw_line in lines:
+                val line = raw_line.trim()
+                if line == "":
+                    continue
+                if line == "quit":
+                    running = false
+                elif line.starts_with("view "):
+                    val next_view = line[5:].trim().lower()
+                    if next_view == "web" or next_view == "gui" or next_view == "combined":
+                        state.active_view = next_view
+                        dirty = true
+                elif line.starts_with("theme "):
+                    state.theme_idx = _theme_index_for_name(line[6:].trim())
+                    dirty = true
+                elif line.starts_with("type "):
+                    if state.apply_text(line[5:]):
+                        dirty = true
+                elif line.starts_with("click "):
+                    var clean_parts: [text] = []
+                    for part in line[6:].trim().split(" "):
+                        val p = part.trim()
+                        if p != "":
+                            clean_parts.push(p)
+                    if clean_parts.len() >= 2:
+                        val cx = clean_parts[0].to_i64() ?? 0
+                        val cy = clean_parts[1].to_i64() ?? 0
+                        val click_mode = if cfg.mode == "combined": "combined" else: state.active_view
+                        if state.apply_click(click_mode, cx, cy):
+                            dirty = true
+                elif line.starts_with("capture "):
+                    val cap_path = line[8:].trim()
+                    if cap_path != "" and last_frame_px.len() == (w * h).to_i64():
+                        _ = _write_png(cap_path, last_frame_px, w, h)
+                elif line == "ping":
+                    _write_control_state(cfg, state, frame_gen)
+
+        val ev = gui.poll_event()
+        if ev.kind == GUI_EVT_CLOSE:
+            running = false
+        elif ev.kind == GUI_EVT_RESIZED:
+            val nw = _f64_to_i64(ev.x).to_i32()
+            val nh = _f64_to_i64(ev.y).to_i32()
+            if nw > 200 and nh > 200 and (nw != w or nh != h):
+                w = nw
+                h = nh
+                dirty = true
+        elif ev.kind == GUI_EVT_MOUSE_MOVED:
+            state.cur_mx = _f64_to_i64(ev.x)
+            state.cur_my = _f64_to_i64(ev.y)
+            if state.dragging:
+                state.float_x = state.cur_mx - state.drag_dx
+                state.float_y = state.cur_my - state.drag_dy
+                dirty = true
+        elif ev.kind == GUI_EVT_MOUSE_BUTTON:
+            val evx = _f64_to_i64(ev.x)
+            val evy = _f64_to_i64(ev.y)
+            if evx != 0 or evy != 0:
+                state.cur_mx = evx
+                state.cur_my = evy
+            if ev.pressed and ev.btn == 0:
+                val click_mode = if cfg.mode == "combined": "combined" else: state.active_view
+                if state.apply_click(click_mode, state.cur_mx, state.cur_my):
+                    dirty = true
+            else:
+                state.dragging = false
+        elif ev.kind == GUI_EVT_TEXT_INPUT:
+            if state.apply_text(ev.text_ch):
+                dirty = true
+        elif ev.kind == GUI_EVT_KEYBOARD:
+            if ev.pressed:
+                if ev.keycode == 13 or ev.keycode == 32:
+                    state.clicks = state.clicks + 1
+                    state.progress_pct = (state.progress_pct + 10) % 100
+                    if state.progress_pct < 15:
+                        state.progress_pct = 20
+                    dirty = true
+                elif ev.keycode == 8 and state.typed_input.len() > 0:
+                    state.typed_input = state.typed_input[0:state.typed_input.len() - 1]
+                    dirty = true
+        elif ev.kind == GUI_EVT_MOUSE_WHEEL:
+            val dy = _f64_to_i64(ev.y)
+            if dy != 0:
+                val next_scroll = if state.scroll_y - dy < 0: 0 else: state.scroll_y - dy
+                if next_scroll != state.scroll_y:
+                    state.scroll_y = next_scroll
+                    dirty = true
+        elif ev.kind == GUI_EVT_NONE:
+            thread_sleep(16)
+
+    _ = gui.close()
+    0
+
+fn main() -> i64:
+    val args = get_args()
+    val parsed = _parse_config(args)
+    match parsed:
+        case Err(msg):
+            print "[metal-showcase] ERROR: {msg}"
+            _print_usage()
+            return 2
+        case Ok(cfg):
+            if cfg.show_help:
+                _print_usage()
+                return 0
+            if cfg.headless_capture != "":
+                return _run_headless_capture(cfg)
+            return _run_interactive_window(cfg)

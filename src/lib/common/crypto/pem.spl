@@ -1,0 +1,207 @@
+# PEM Parser Module
+#
+# Parses PEM-encoded certificates and private keys into DER bytes.
+# PEM format wraps base64-encoded DER data between BEGIN/END markers.
+#
+# Example PEM block:
+#   -----BEGIN CERTIFICATE-----
+#   MIIDXTCCAkWgAwIBAgIJAJC1HiIAZAiUMA0G...
+#   -----END CERTIFICATE-----
+
+# ============================================================================
+# PemBlock — one parsed PEM section
+# ============================================================================
+
+class PemBlock:
+    """A single PEM-encoded block with its label and decoded DER bytes."""
+    label: text       # e.g. "CERTIFICATE", "PRIVATE KEY", "RSA PRIVATE KEY"
+    der_bytes: [u8]   # decoded DER binary data
+
+# ============================================================================
+# Internal helpers
+# ============================================================================
+
+fn _b64_decode_to_u8(b64_text: text) -> [u8]:
+    """Decode base64 text to [u8] bytes.
+
+    Inline implementation to produce [u8] directly without text-byte-cliff.
+    Mirrors the proven pattern from x509_typed.spl.
+    """
+    # Scan UTF-8 bytes once: indexed char_at rescans the prefix of the text.
+    # Non-ASCII bytes cannot belong to the base64 alphabet and are ignored,
+    # just like the old character filter. Keep only one quartet of state.
+    var result: [u8] = []
+    var count: i64 = 0
+    var v0: i64 = 0
+    var v1: i64 = 0
+    var v2: i64 = 0
+    for byte in b64_text.bytes():
+        val code = byte.to_i64()
+        var value: i64 = -2
+        if code >= 65 and code <= 90:
+            value = code - 65
+        elif code >= 97 and code <= 122:
+            value = code - 97 + 26
+        elif code >= 48 and code <= 57:
+            value = code - 48 + 52
+        elif code == 43:
+            value = 62
+        elif code == 47:
+            value = 63
+        elif code == 61:
+            value = -1
+        if value == -2:
+            continue
+        if count == 0:
+            v0 = value
+        elif count == 1:
+            v1 = value
+        elif count == 2:
+            v2 = value
+        else:
+            # Preserve permissive historical padding behavior, including
+            # complete quartets after padding and ignored trailing fragments.
+            val third = if v2 == -1: 0 else: v2
+            val fourth = if value == -1: 0 else: value
+            result.push(((v0 << 2) | (v1 >> 4)).to_u8())
+            if v2 != -1:
+                result.push((((v1 & 0x0F) << 4) | (third >> 2)).to_u8())
+            if value != -1:
+                result.push((((third & 0x03) << 6) | fourth).to_u8())
+            count = -1
+        count = count + 1
+    result
+
+fn _find_begin_marker(text_content: text, start_pos: i64) -> i64:
+    """Find the next '-----BEGIN ' marker starting from start_pos.
+
+    Returns the index or -1 if not found.
+    """
+    val marker = "-----BEGIN "
+    val sub = text_content.substring(start_pos, text_content.byte_len())
+    val idx = sub.index_of(marker)
+    if idx < 0:
+        return -1
+    start_pos + idx
+
+fn _extract_label(text_content: text, begin_pos: i64) -> text:
+    """Extract the label from a BEGIN marker line.
+
+    Given '-----BEGIN CERTIFICATE-----', returns 'CERTIFICATE'.
+    """
+    val prefix = "-----BEGIN "
+    val suffix = "-----"
+    val after_prefix = begin_pos + prefix.byte_len()
+    val rest = text_content.substring(after_prefix, text_content.byte_len())
+    val suffix_pos = rest.index_of(suffix)
+    if suffix_pos < 0:
+        return ""
+    rest.substring(0, suffix_pos)
+
+fn _find_end_marker(text_content: text, label: text, start_pos: i64) -> i64:
+    """Find the matching END marker for a given label.
+
+    Returns the index or -1 if not found.
+    """
+    val marker = "-----END " + label + "-----"
+    val sub = text_content.substring(start_pos, text_content.byte_len())
+    val idx = sub.index_of(marker)
+    if idx < 0:
+        return -1
+    start_pos + idx
+
+# ============================================================================
+# Public API
+# ============================================================================
+
+fn parse_pem(pem_text: text) -> [PemBlock]:
+    """Parse PEM text and return all PEM blocks found.
+
+    Handles multiple blocks (e.g. certificate chains).
+    Each block is decoded from base64 to DER bytes.
+
+    Example:
+        val blocks = parse_pem(pem_string)
+        for block in blocks:
+            print(block.label)        # "CERTIFICATE"
+            print(block.der_bytes.len())  # DER byte count
+    """
+    var blocks: [PemBlock] = []
+    var pos: i64 = 0
+    val total_len = pem_text.byte_len()
+
+    while pos < total_len:
+        val begin_pos = _find_begin_marker(pem_text, pos)
+        if begin_pos < 0:
+            break
+
+        val label = _extract_label(pem_text, begin_pos)
+        if label == "":
+            break
+
+        val header_line = "-----BEGIN " + label + "-----"
+        val body_start = begin_pos + header_line.byte_len()
+
+        val end_pos = _find_end_marker(pem_text, label, body_start)
+        if end_pos < 0:
+            break
+
+        val b64_body = pem_text.substring(body_start, end_pos)
+        val der = _b64_decode_to_u8(b64_body)
+
+        val footer_line = "-----END " + label + "-----"
+        blocks.push(PemBlock(label: label, der_bytes: der))
+
+        pos = end_pos + footer_line.byte_len()
+
+    blocks
+
+fn parse_pem_certs(pem_text: text) -> [PemBlock]:
+    """Parse PEM text and return only CERTIFICATE blocks.
+
+    Filters out private keys and other block types.
+
+    Example:
+        val certs = parse_pem_certs(chain_pem)
+        # Returns only blocks with label "CERTIFICATE"
+    """
+    val all_blocks = parse_pem(pem_text)
+    var certs: [PemBlock] = []
+    for block in all_blocks:
+        if block.label == "CERTIFICATE":
+            certs.push(block)
+    certs
+
+fn parse_pem_key(pem_text: text) -> PemBlock:
+    """Parse PEM text and return the first private key block.
+
+    Recognizes: PRIVATE KEY, RSA PRIVATE KEY, EC PRIVATE KEY.
+    Returns an empty PemBlock (label="", der_bytes=[]) if no key is found.
+
+    Example:
+        val key = parse_pem_key(key_pem)
+        if key.label != "":
+            # key.der_bytes contains the DER-encoded key
+    """
+    val all_blocks = parse_pem(pem_text)
+    for block in all_blocks:
+        if block.label == "PRIVATE KEY":
+            return block
+        if block.label == "RSA PRIVATE KEY":
+            return block
+        if block.label == "EC PRIVATE KEY":
+            return block
+    # No key found — return empty sentinel
+    PemBlock(label: "", der_bytes: [])
+
+fn is_pem(text_content: text) -> bool:
+    """Check if text looks like PEM-encoded data.
+
+    Returns true if the text contains at least one -----BEGIN ... ----- marker.
+
+    Example:
+        is_pem("-----BEGIN CERTIFICATE-----\\n...")  # true
+        is_pem("not pem data")                       # false
+    """
+    val idx = text_content.index_of("-----BEGIN ")
+    idx >= 0

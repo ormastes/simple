@@ -1,0 +1,218 @@
+"""
+## Purpose and audience
+Acceptance oracles for WP-26 of the universal software plan (additional
+application families, §15 "Personal finance"): a personal-finance vertical —
+budgets, categorized transactions and a monthly reconciliation report — is
+assembled from the registered journal owner without copying it. Audience: an
+engineer building a finance-shaped domain pack, and the WP-26 reviewer who must
+trust that every amount is integer minor units, every transaction is a
+balanced journal entry, and the reconciliation report is exact.
+## Operator workflow
+bin/simple test test/01_unit/app/universal_platform/personal_finance_pack_spec.spl
+## Compatibility and limitations
+The journal owner (`enterprise_gl`) stores no posting date, so the report is
+as-of-now: reconciling a past month after later entries exist is the red
+scenario in personal_finance_month_end_spec.spl (in-development) — see
+doc/08_tracking/bug/wp26_app_family_gaps_2026-12-09.md.
+## Verification guidance and troubleshooting
+All oracles are hand-computed sums in cents written next to each expectation.
+"""
+# doc-path: doc/03_plan/app/universal_platform/simple_universal_software_infrastructure_plan_2026-12-08.md
+# @manual_section: domain-pack-personal-finance
+
+use std.spec.*
+use std.io_runtime.{file_read, file_exists, file_delete, dir_create_all}
+use std.nogc_sync_mut.domain_pack.manifest.{DomainPack, domain_pack_load_and_validate}
+use std.nogc_sync_mut.enterprise_store.store.{store_open}
+use std.nogc_sync_mut.enterprise_sale.foundation.{
+    TenantContext, ActorContext, SessionContext, CommandEnvelope
+}
+use std.nogc_sync_mut.enterprise_gl.gl.{gl_trial_balance_of}
+use app.domain_packs.personal_finance.finance.{
+    Budget, StatementLine, Statement, finance_setup, record_expense, record_income,
+    record_opening_balance, reconcile_month, category_line
+}
+
+val registry_path = "config/api/capability_owners.sdn"
+val pack_path = "src/app/domain_packs/personal_finance/pack.sdn"
+
+fn tenant() -> TenantContext:
+    TenantContext(tenant_id: "home-1", name: "Household")
+
+fn owner() -> ActorContext:
+    ActorContext(actor_id: "owner-1", role: "admin")
+
+fn session_for(who: ActorContext) -> SessionContext:
+    SessionContext(token: "tok-" + who.actor_id, actor_id: who.actor_id, tenant_id: "home-1", active: true)
+
+fn envelope(key: text) -> CommandEnvelope:
+    CommandEnvelope(request_id: "req-" + key, idempotency_key: key, action: "gl.journal.post", payload: "")
+
+fn fresh_store(name: text):
+    dir_create_all("build/test-artifacts")
+    val p = "build/test-artifacts/wp26_finance_" + name + ".db"
+    if file_exists(p):
+        file_delete(p)
+    val store = store_open(p)
+    finance_setup(store)
+    store
+
+fn budgets() -> [Budget]:
+    [Budget(category: "groceries", limit_cents: 20000),
+     Budget(category: "rent", limit_cents: 90000),
+     Budget(category: "dining", limit_cents: 4000)]
+
+# November: opening 1000.00, salary +2500.00, groceries -123.45 and -67.89,
+# rent -900.00, dining -45.00.
+fn post_november(store) -> bool:
+    val t = tenant()
+    val who = owner()
+    val s = session_for(who)
+    var ok = record_opening_balance(store, s, t, who, envelope("open"), "open", 100000).reason == "accepted"
+    ok = ok and record_income(store, s, t, who, envelope("nov-salary"), "nov-salary", "salary", 250000).reason == "accepted"
+    ok = ok and record_expense(store, s, t, who, envelope("nov-groc-1"), "nov-groc-1", "groceries", 12345).reason == "accepted"
+    ok = ok and record_expense(store, s, t, who, envelope("nov-groc-2"), "nov-groc-2", "groceries", 6789).reason == "accepted"
+    ok = ok and record_expense(store, s, t, who, envelope("nov-rent"), "nov-rent", "rent", 90000).reason == "accepted"
+    ok and record_expense(store, s, t, who, envelope("nov-dining"), "nov-dining", "dining", 4500).reason == "accepted"
+
+fn november_lines() -> [StatementLine]:
+    [StatementLine(txn_id: "nov-salary", amount_cents: 250000),
+     StatementLine(txn_id: "nov-groc-1", amount_cents: -12345),
+     StatementLine(txn_id: "nov-groc-2", amount_cents: -6789),
+     StatementLine(txn_id: "nov-rent", amount_cents: -90000),
+     StatementLine(txn_id: "nov-dining", amount_cents: -4500)]
+
+describe "Personal-finance domain pack (WP-26)":
+
+    it "validates the personal-finance pack against the live registry":
+        # @req REQ-WP26-001
+        step("Load and validate the personal-finance manifest against the live capability-owner registry")
+        val loaded = domain_pack_load_and_validate(file_read(pack_path), file_read(registry_path))
+        # @capture(statistics): parse + validation problems (expected none)
+        expect(loaded.1).to_equal([])
+        step("Verify the pack requires only the registered journal owner and provides only pack-local policy")
+        expect(loaded.0.name).to_equal("personal_finance")
+        expect(loaded.0.workflows).to_equal(["record_transaction", "monthly_reconciliation_report"])
+        expect(loaded.0.required_caps).to_equal(["business_journal"])
+        expect(loaded.0.provided_caps).to_equal(["budget_policy"])
+
+    it "reconciles a November statement exactly and reports budget versus actual":
+        # @req REQ-WP26-002
+        val store = fresh_store("nov")
+        step("Record the opening balance and five categorized November transactions")
+        expect(post_november(store)).to_equal(true)
+        # oracle: double-entry — every posting is balanced, so the trial balance is.
+        # debits = 100000 + 250000 + 12345 + 6789 + 90000 + 4500 = 463634
+        val tb = gl_trial_balance_of(store, "home-1")
+        expect(tb.debit_total).to_equal(463634)
+        expect(tb.credit_total).to_equal(463634)
+
+        step("Run the monthly reconciliation report for the November statement")
+        # oracle: closing = 100000 + 250000 - 12345 - 6789 - 90000 - 4500 = 236366
+        val stmt = Statement(month: "2026-11", opening_cents: 100000, closing_cents: 236366, lines: november_lines())
+        val rep = reconcile_month(store, session_for(owner()), tenant(), owner(), stmt, budgets())
+        # @capture(statistics): reconciliation totals and per-category budget lines
+        expect(rep.ok).to_equal(true)
+        expect(rep.statement_consistent).to_equal(true)
+        expect(rep.duplicate_lines).to_equal([])
+        expect(rep.matched).to_equal(5)
+        expect(rep.missing_in_ledger).to_equal([])
+        expect(rep.amount_mismatch).to_equal([])
+        expect(rep.ledger_balance_cents).to_equal(236366)
+        expect(rep.difference_cents).to_equal(0)
+        expect(rep.reconciled).to_equal(true)
+
+        step("Verify budget versus actual per category")
+        # oracle: groceries 12345 + 6789 = 19134 of 20000 -> remaining 866, not over
+        val groc = category_line(rep, "groceries")
+        expect(groc.actual_cents).to_equal(19134)
+        expect(groc.remaining_cents).to_equal(866)
+        expect(groc.over_budget).to_equal(false)
+        # oracle: rent 90000 of 90000 -> remaining 0, exactly at budget is not over
+        expect(category_line(rep, "rent").remaining_cents).to_equal(0)
+        expect(category_line(rep, "rent").over_budget).to_equal(false)
+        # oracle: dining 4500 of 4000 -> remaining -500, over
+        expect(category_line(rep, "dining").remaining_cents).to_equal(-500)
+        expect(category_line(rep, "dining").over_budget).to_equal(true)
+        expect(rep.categories.len()).to_equal(3)
+
+    it "names missing and mismatched statement lines and the exact difference":
+        # @req REQ-WP26-003
+        val store = fresh_store("mismatch")
+        expect(post_november(store)).to_equal(true)
+        step("Reconcile a statement whose first grocery line disagrees and which carries an unposted bank fee")
+        var lines = november_lines()
+        lines[1] = StatementLine(txn_id: "nov-groc-1", amount_cents: -12000)
+        lines.push(StatementLine(txn_id: "nov-fee", amount_cents: -300))
+        # oracle: bank closing = 236366 + 345 (groceries charged 120.00 not 123.45) - 300 = 236411
+        val stmt = Statement(month: "2026-11", opening_cents: 100000, closing_cents: 236411, lines: lines)
+        val rep = reconcile_month(store, session_for(owner()), tenant(), owner(), stmt, budgets())
+        # @capture(statistics): unreconciled items and the ledger/bank difference
+        expect(rep.matched).to_equal(4)
+        expect(rep.amount_mismatch).to_equal(["nov-groc-1"])
+        expect(rep.missing_in_ledger).to_equal(["nov-fee"])
+        # oracle: statement arithmetic 100000 + 136411 = 236411 holds
+        expect(rep.statement_consistent).to_equal(true)
+        # oracle: difference = ledger 236366 - bank 236411 = -45
+        expect(rep.difference_cents).to_equal(-45)
+        expect(rep.reconciled).to_equal(false)
+
+    it "counts a repeated statement line once and flags an inconsistent statement":
+        # @req REQ-WP26-006
+        val store = fresh_store("dup")
+        expect(post_november(store)).to_equal(true)
+        step("Reconcile a statement that lists the rent line twice")
+        var lines = november_lines()
+        lines.push(StatementLine(txn_id: "nov-rent", amount_cents: -90000))
+        # oracle: the bank's own arithmetic, 100000 + 136366 - 90000 = 146366
+        val stmt = Statement(month: "2026-11", opening_cents: 100000, closing_cents: 146366, lines: lines)
+        val rep = reconcile_month(store, session_for(owner()), tenant(), owner(), stmt, budgets())
+        # @capture(statistics): duplicate line and per-category totals
+        expect(rep.duplicate_lines).to_equal(["nov-rent"])
+        expect(rep.matched).to_equal(5)
+        # oracle: rent counted once -> 90000, not 180000
+        expect(category_line(rep, "rent").actual_cents).to_equal(90000)
+        expect(rep.reconciled).to_equal(false)
+        step("A statement whose opening plus lines does not equal its closing is not consistent")
+        # oracle: 100000 + 136366 = 236366 != 236000
+        val bad = Statement(month: "2026-11", opening_cents: 100000, closing_cents: 236000, lines: november_lines())
+        val rep2 = reconcile_month(store, session_for(owner()), tenant(), owner(), bad, budgets())
+        expect(rep2.statement_consistent).to_equal(false)
+        expect(rep2.reconciled).to_equal(false)
+
+    it "refuses the report to a viewer and to a session of another tenant":
+        # @req REQ-WP26-007
+        val store = fresh_store("read-authz")
+        expect(post_november(store)).to_equal(true)
+        val stmt = Statement(month: "2026-11", opening_cents: 100000, closing_cents: 236366, lines: november_lines())
+        step("A viewer with a valid session is forbidden and sees no balance")
+        val viewer = ActorContext(actor_id: "viewer-1", role: "viewer")
+        val vr = reconcile_month(store, session_for(viewer), tenant(), viewer, stmt, budgets())
+        # @capture(statistics): denied reports carry no data
+        expect(vr.ok).to_equal(false)
+        expect(vr.reason).to_equal("forbidden")
+        expect(vr.ledger_balance_cents).to_equal(0)
+        expect(vr.categories.len()).to_equal(0)
+        step("An admin session issued for another household cannot read this one")
+        val foreign = SessionContext(token: "tok-owner-1", actor_id: "owner-1", tenant_id: "home-2", active: true)
+        val fr = reconcile_month(store, foreign, tenant(), owner(), stmt, budgets())
+        expect(fr.ok).to_equal(false)
+        expect(fr.reason).to_equal("invalid-session")
+        expect(fr.ledger_balance_cents).to_equal(0)
+        step("The owner's own report is unchanged")
+        expect(reconcile_month(store, session_for(owner()), tenant(), owner(), stmt, budgets()).ledger_balance_cents).to_equal(236366)
+
+    it "refuses zero, negative and unauthorized transactions before any write":
+        # @req REQ-WP26-004
+        val store = fresh_store("refuse")
+        val t = tenant()
+        val who = owner()
+        val s = session_for(who)
+        step("A zero and a negative expense are refused by the journal owner")
+        expect(record_expense(store, s, t, who, envelope("z"), "z", "groceries", 0).reason).to_equal("invalid-record")
+        expect(record_expense(store, s, t, who, envelope("n"), "n", "groceries", -100).reason).to_equal("invalid-record")
+        step("A viewer cannot post a transaction")
+        val viewer = ActorContext(actor_id: "viewer-1", role: "viewer")
+        expect(record_expense(store, session_for(viewer), t, viewer, envelope("v"), "v", "groceries", 100).reason).to_equal("forbidden")
+        # @capture(statistics): journal totals after the refused postings (expected empty)
+        expect(gl_trial_balance_of(store, "home-1").debit_total).to_equal(0)

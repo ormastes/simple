@@ -1,0 +1,171 @@
+# Mail-owner admission only. Trusted installed spool directory; no untrusted
+# path components are accepted. SMTP authorization and delivery transitions
+# are separate owners. Stable message identity binds one ordered envelope.
+use app.mail_server.delivery_state_v1.{MailMessageIdV1, MailDeliveryIdV1, MailRecipientV1, MailPayloadDigestV1, MailDeliveryClockV1, MailDeliveryRecordV1, mail_delivery_admit_v1}
+use std.common.base_encoding.base64.{base64_encode_bytes, base64_decode_bytes}
+use std.common.crypto.sha256.{sha256_bytes, sha256_text}
+use std.common.binary_inspect.bytes_to_hex_canonical
+use std.common.sdn.value.SdnValue
+use std.common.sdn.strict_v1.sdn_parse_strict_bytes_v1
+use std.common.sdn.strict_types_v1.SdnStrictLimitsV1
+use std.common.sdn.encode.sdn_encode_canonical
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_create_exclusive, file_fsync, directory_fsync, file_publish_noreplace, file_read_regular_no_follow_bounded_bytes}
+use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow, dir_remove}
+
+val MAIL_SPOOL_PAYLOAD_MAX_V1: i64 = 1048576
+val MAIL_SPOOL_RECIPIENT_MAX_V1: i64 = 64
+val MAIL_SPOOL_WIRE_MAX_V1: i64 = 2097152
+
+pub struct MailSpoolRecipientV1:
+    delivery_id: MailDeliveryIdV1
+    recipient: MailRecipientV1
+
+pub struct MailSpoolAdmissionV1:
+    message_id: MailMessageIdV1
+    raw_message: [u8]
+    envelope_sender: text
+    submission_identity: text
+    recipients: [MailSpoolRecipientV1]
+    admitted_at: MailDeliveryClockV1
+
+pub struct MailSpoolLoadedV1:
+    admission: MailSpoolAdmissionV1
+    deliveries: [MailDeliveryRecordV1]
+    payload_digest: MailPayloadDigestV1
+
+@allow(primitive_api) # durable is the observed fsync barrier predicate, not a lifecycle state
+pub struct MailSpoolPublishV1:
+    durable: bool
+    disposition: text
+
+fn _identity_valid(value: text, limit: i64) -> bool:
+    if value.byte_len() < 1 or value.byte_len() > limit or value.trim() == "": return false
+    for i in 0..value.byte_len():
+        val b = value.byte_at(i)
+        if b < 32 or b == 127: return false
+    true
+
+fn _payload_digest(raw: [u8]) -> MailPayloadDigestV1:
+    val digest = sha256_bytes(raw)
+    var words: [i64] = []
+    for b in digest: words.push(b.to_i64())
+    MailPayloadDigestV1(value: "sha256:" + bytes_to_hex_canonical(words))
+
+fn _verify(admission: MailSpoolAdmissionV1) -> Result<MailSpoolLoadedV1, text>:
+    if not _identity_valid(admission.message_id.value, 256) or admission.raw_message.len() < 1 or admission.raw_message.len() > MAIL_SPOOL_PAYLOAD_MAX_V1 or admission.recipients.len() < 1 or admission.recipients.len() > MAIL_SPOOL_RECIPIENT_MAX_V1 or admission.admitted_at.value < 0:
+        return Err("admission bounds")
+    # Empty reverse path is valid for an SMTP bounce. Authentication and
+    # envelope normalization belong to the submitting transport.
+    if (admission.envelope_sender != "" and not _identity_valid(admission.envelope_sender, 512)) or not _identity_valid(admission.submission_identity, 256):
+        return Err("invalid submission identity or reverse path")
+    val digest = _payload_digest(admission.raw_message)
+    var deliveries: [MailDeliveryRecordV1] = []
+    var seen: [text] = []
+    for row in admission.recipients:
+        if not _identity_valid(row.delivery_id.value, 256) or not _identity_valid(row.recipient.value, 512) or seen.contains(row.delivery_id.value):
+            return Err("invalid or duplicate delivery identity")
+        seen.push(row.delivery_id.value)
+        val record = mail_delivery_admit_v1(row.delivery_id, admission.message_id, row.recipient, digest, admission.admitted_at)?
+        deliveries.push(record)
+    Ok(MailSpoolLoadedV1(admission: admission, deliveries: deliveries, payload_digest: digest))
+
+fn _encode(loaded: MailSpoolLoadedV1) -> text:
+    var rows: [SdnValue] = []
+    for row in loaded.admission.recipients:
+        val fields: Dict<text, SdnValue> = {"deliveryId": SdnValue.String(row.delivery_id.value), "recipient": SdnValue.String(row.recipient.value)}
+        rows.push(SdnValue.Dict(fields))
+    val fields: Dict<text, SdnValue> = {"version": SdnValue.Int(1),
+        "messageId": SdnValue.String(loaded.admission.message_id.value),
+        "admittedAt": SdnValue.Int(loaded.admission.admitted_at.value),
+        "envelopeSender": SdnValue.String(loaded.admission.envelope_sender),
+        "submissionIdentity": SdnValue.String(loaded.admission.submission_identity),
+        "payloadDigest": SdnValue.String(loaded.payload_digest.value),
+        "rawBase64": SdnValue.String(base64_encode_bytes(loaded.admission.raw_message)),
+        "recipients": SdnValue.Array(rows)}
+    sdn_encode_canonical(SdnValue.Dict(fields)) + "\n"
+
+fn _wire_equal(raw: [u8], wire: text) -> bool:
+    if raw.len() != wire.byte_len(): return false
+    for i in 0..raw.len():
+        if raw[i].to_i64() != wire.byte_at(i): return false
+    true
+
+fn _decode(wire: [u8]) -> Result<MailSpoolLoadedV1, text>:
+    val parsed = sdn_parse_strict_bytes_v1(wire, SdnStrictLimitsV1(max_source_bytes: MAIL_SPOOL_WIRE_MAX_V1,
+        max_depth: 4, max_nodes: 17 + 5 * MAIL_SPOOL_RECIPIENT_MAX_V1, max_rows: 0, max_cells: 0, max_columns: 16))
+    if parsed.is_err(): return Err("invalid or excessive SDN")
+    val root: SdnValue = parsed.unwrap().value
+    val id = match root.get("messageId"):
+        case Some(SdnValue.String(value)): value
+        case _: return Err("message identity absent")
+    val clock = match root.get("admittedAt"):
+        case Some(SdnValue.Int(value)): value
+        case _: return Err("admission clock absent")
+    val sender = match root.get("envelopeSender"):
+        case Some(SdnValue.String(value)): value
+        case _: return Err("reverse path absent")
+    val submission = match root.get("submissionIdentity"):
+        case Some(SdnValue.String(value)): value
+        case _: return Err("submission identity absent")
+    val raw = match root.get("rawBase64"):
+        case Some(SdnValue.String(value)): base64_decode_bytes(value)
+        case _: return Err("payload absent")
+    val rows = match root.get("recipients"):
+        case Some(SdnValue.Array(values)): values
+        case _: return Err("recipients absent")
+    if rows.len() < 1 or rows.len() > MAIL_SPOOL_RECIPIENT_MAX_V1: return Err("recipient count bound")
+    var recipients: [MailSpoolRecipientV1] = []
+    for row in rows:
+        val did = match row.get("deliveryId"):
+            case Some(SdnValue.String(value)): value
+            case _: return Err("delivery identity absent")
+        val recipient = match row.get("recipient"):
+            case Some(SdnValue.String(value)): value
+            case _: return Err("recipient absent")
+        recipients.push(MailSpoolRecipientV1(delivery_id: MailDeliveryIdV1(value: did), recipient: MailRecipientV1(value: recipient)))
+    val loaded = _verify(MailSpoolAdmissionV1(message_id: MailMessageIdV1(value: id), raw_message: raw, envelope_sender: sender, submission_identity: submission, recipients: recipients, admitted_at: MailDeliveryClockV1(value: clock)))?
+    # Exact canonical replay checks version, digest, strict base64, duplicate
+    # keys and unknown fields together. Never reinterpret corrupt admission.
+    if not _wire_equal(wire, _encode(loaded)): return Err("noncanonical or corrupt admission")
+    Ok(loaded)
+
+fn _path(root: text, id: MailMessageIdV1) -> text:
+    root + "/" + sha256_text(id.value) + ".sdn"
+
+pub fn mail_spool_load_admission_v1(root: text, id: MailMessageIdV1) -> Result<MailSpoolLoadedV1, text>:
+    if not dir_is_real_no_follow(root) or not _identity_valid(id.value, 256): return Err("invalid spool lookup")
+    val wire = file_read_regular_no_follow_bounded_bytes(_path(root, id), MAIL_SPOOL_WIRE_MAX_V1)?
+    val loaded = _decode(wire)?
+    if loaded.admission.message_id.value != id.value: return Err("message identity mismatch")
+    Ok(loaded)
+
+fn _existing(root: text, destination: text, wire: text) -> MailSpoolPublishV1:
+    val retained = file_read_regular_no_follow_bounded_bytes(destination, MAIL_SPOOL_WIRE_MAX_V1)
+    if retained.is_err(): return MailSpoolPublishV1(durable: false, disposition: "existing-unreadable")
+    if not _wire_equal(retained.unwrap(), wire): return MailSpoolPublishV1(durable: false, disposition: "identity-conflict")
+    val durable = file_fsync(destination) and directory_fsync(root)
+    MailSpoolPublishV1(durable: durable, disposition: if durable: "replayed" else: "durability-uncertain")
+
+pub fn mail_spool_admit_v1(root: text, admission: MailSpoolAdmissionV1) -> MailSpoolPublishV1:
+    # Caller supplies an already installed private, trusted directory. Its
+    # ancestors and contents must not be mutable by untrusted users. This is
+    # not an authorization check; no untrusted root or relay access is granted.
+    if not dir_is_real_no_follow(root): return MailSpoolPublishV1(durable: false, disposition: "invalid-spool-root")
+    val checked = _verify(admission)
+    if checked.is_err(): return MailSpoolPublishV1(durable: false, disposition: checked.unwrap_err())
+    val wire = _encode(checked.unwrap())
+    if wire.byte_len() > MAIL_SPOOL_WIRE_MAX_V1: return MailSpoolPublishV1(durable: false, disposition: "wire-bound")
+    val stage = match secure_temp_dir(root, "mail-spool-stage-"):
+        case Ok(path): path
+        case Err(_): return MailSpoolPublishV1(durable: false, disposition: "staging-failed")
+    val staged = stage + "/admission.sdn"
+    if not file_create_exclusive(staged, wire) or not file_fsync(staged):
+        dir_remove(stage, true)
+        return MailSpoolPublishV1(durable: false, disposition: "stage-not-durable")
+    val destination = _path(root, admission.message_id)
+    val published = file_publish_noreplace(staged, destination)
+    dir_remove(stage, true)
+    if published.is_err(): return MailSpoolPublishV1(durable: false, disposition: "publication-uncertain")
+    if not published.unwrap(): return _existing(root, destination, wire)
+    val durable = directory_fsync(root)
+    MailSpoolPublishV1(durable: durable, disposition: if durable: "admitted" else: "durability-uncertain")

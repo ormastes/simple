@@ -1,0 +1,76 @@
+# Native-library adapters — uses the shared driver registry so native
+# libs (CUDA runtime, LLD linker, future vulkan / dx12 runtimes) are
+# discoverable and lifecycle-managed the same way hardware drivers are.
+#
+# A NativeLib differs from a Driver only in the manifest kind and in
+# that probe/attach are always no-op: the lib is its own resource, not
+# bound to a device. The shared DriverOps record makes the distinction
+# uniform: a native lib simply returns ProbeResult.Reject from every
+# probe and does useful work only in init.
+#
+# This file carries the generic native-lib stubs and the adapters whose
+# backing lib lives in this unit (LLD). The CUDA native-lib adapter lives
+# beside its backing lib in gpu_driver/driver_adapter.spl and reuses the
+# exported nativelib_* stubs below.
+
+use std.driver.error.{DriverError}
+use std.driver.manifest.{DriverManifest, DRVS_ABI_REV}
+use std.driver.registry.{DriverOps}
+use std.driver.static_table.{register_static_driver}
+use std.driver.types.{DriverClass, DriverHandle, DriverContext, DeviceId,
+                      IoctlCmd, PowerState, ProbeResult}
+
+# --- Generic native-lib stubs (used by every NativeLib adapter) ---
+
+# reason: DriverOps.manifest_abi slot signature (ABI revision as i32)
+@allow(primitive_api)
+pub fn nativelib_abi_rev() -> i32:
+    return DRVS_ABI_REV
+
+pub fn nativelib_probe(dev: DeviceId) -> Result<ProbeResult, DriverError>:
+    return Ok(ProbeResult.Reject)
+
+pub fn nativelib_attach(dev: DeviceId) -> Result<DriverHandle, DriverError>:
+    return Err(DriverError.NotSupported)
+
+pub fn nativelib_detach(h: DriverHandle) -> Result<(), DriverError>:
+    return Ok(())
+
+pub fn nativelib_suspend(h: DriverHandle, s: PowerState) -> Result<(), DriverError>:
+    return Ok(())
+
+pub fn nativelib_resume(h: DriverHandle) -> Result<(), DriverError>:
+    return Ok(())
+
+# reason: DriverOps.ioctl_fn slot signature (raw ioctl result)
+@allow(primitive_api)
+pub fn nativelib_ioctl(h: DriverHandle, cmd: IoctlCmd) -> Result<i64, DriverError>:
+    return Err(DriverError.NotSupported)
+
+# --- Per-lib init glue ---
+#
+# Each native lib gets a dedicated init function that forwards to the
+# lib's own startup. Keeping the adapters thin means changing a lib
+# later (e.g. CUDA runtime version bump) never touches the registry.
+
+fn lld_sffi_init(ctx: DriverContext) -> Result<(), DriverError>:
+    # Real integration: call lld_init() / probe for simple_lld_elf_link.
+    # Current adapter succeeds trivially.
+    return Ok(())
+
+# --- Registration helpers — kernel boot calls each once at startup ---
+
+fn register_lld_sffi_native_lib() -> Result<i32, DriverError>:
+    val m: DriverManifest = DriverManifest.for_native_lib("lld_sffi", "1.0")
+    val ops: DriverOps = DriverOps(
+        self_ptr: 0,
+        manifest_abi: nativelib_abi_rev,
+        init_fn:   lld_sffi_init,
+        probe_fn:  nativelib_probe,
+        attach_fn: nativelib_attach,
+        detach_fn: nativelib_detach,
+        suspend_fn: nativelib_suspend,
+        resume_fn:  nativelib_resume,
+        ioctl_fn:   nativelib_ioctl,
+    )
+    return register_static_driver(m, ops)

@@ -1,0 +1,280 @@
+"""
+## Purpose and audience
+WP-21 geometry/3D authoring core contract on the existing owners:
+`std.common.engine.math3d` (Vec3/Mat3/Mat4/Quaternion/Transform3D) and
+`std.nogc_async_mut.engine.component.mesh` (MeshData, primitive generators,
+edit gaps tracked separately). Audience: engineers maintaining the 3D math and mesh owners,
+and the Studio/3D authoring lane that builds modeling tools on top of them.
+## Operator workflow
+bin/simple test test/01_unit/lib/engine/geometry_authoring_contract_spec.spl
+## Compatibility and limitations
+Transform compose order is pinned as TRS: `Transform3D.to_mat4()` equals
+`T * R * S` (column vectors, row-major storage), so a point is scaled, then
+rotated, then translated. OBJ export/import is not covered here: the owner has
+no mesh file format yet (see geometry_authoring_gaps_spec.spl, tagged
+in-development).
+## Verification guidance and troubleshooting
+Floating tolerances are 1e-12: every checked entry is a sum of at most four
+products of unit-magnitude doubles (eps 2.2e-16) plus runtime sin/cos/sqrt
+(each <= 1 ulp), so the honest error bound is ~1e-15; 1e-12 leaves headroom
+without hiding a wrong formula (a wrong sign or a transposed matrix errs by
+>= 1e-2 on the chosen fixtures). Mesh topology, winding and undo oracles are
+exact (integer counts, exact dyadic coordinates). Vertex-edit undo and OBJ
+round-trip are pinned in geometry_authoring_gaps_spec.spl (in-development).
+"""
+# @manual_section: geometry-authoring-contract
+
+use std.spec.{describe, it, expect}
+use std.common.engine.math3d.{Vec3, Mat3, Mat4, Quaternion, Transform3D}
+use std.common.engine.units.{Angle}
+use std.nogc_async_mut.engine.component.mesh.{MeshData, create_cube, create_sphere}
+
+val TOL = 0.000000000001
+
+fn _abs(x: f64) -> f64:
+    if x < 0.0:
+        0.0 - x
+    else:
+        x
+
+fn _mat3_max_rrt_error(m: Mat3) -> f64:
+    # oracle: R in SO(3) <=> R * R^T == I (orthonormal rows)
+    var worst = 0.0
+    var i = 0
+    while i < 3:
+        var j = 0
+        while j < 3:
+            var s = 0.0
+            var k = 0
+            while k < 3:
+                s = s + m.get(i, k) * m.get(j, k)
+                k = k + 1
+            var want = 0.0
+            if i == j:
+                want = 1.0
+            val e = _abs(s - want)
+            if e > worst:
+                worst = e
+            j = j + 1
+        i = i + 1
+    worst
+
+fn _mat3_det(m: Mat3) -> f64:
+    m.get(0, 0) * (m.get(1, 1) * m.get(2, 2) - m.get(1, 2) * m.get(2, 1)) - m.get(0, 1) * (m.get(1, 0) * m.get(2, 2) - m.get(1, 2) * m.get(2, 0)) + m.get(0, 2) * (m.get(1, 0) * m.get(2, 1) - m.get(1, 1) * m.get(2, 0))
+
+fn _mat4_max_diff(a: Mat4, b: Mat4) -> f64:
+    var worst = 0.0
+    var i = 0
+    while i < 16:
+        val e = _abs(a.data[i] - b.data[i])
+        if e > worst:
+            worst = e
+        i = i + 1
+    worst
+
+fn _quat_sign_free_diff(a: Quaternion, b: Quaternion) -> f64:
+    # oracle: q and -q encode the same rotation (double cover of SO(3))
+    val dp = _abs(a.x - b.x) + _abs(a.y - b.y) + _abs(a.z - b.z) + _abs(a.w - b.w)
+    val dn = _abs(a.x + b.x) + _abs(a.y + b.y) + _abs(a.z + b.z) + _abs(a.w + b.w)
+    if dp < dn:
+        dp
+    else:
+        dn
+
+fn _rot(ax: f64, ay: f64, az: f64, rad: f64) -> Quaternion:
+    Quaternion.from_axis_angle(Vec3(x: ax, y: ay, z: az), Angle(radians: rad))
+
+fn _rot_mat3(q: Quaternion) -> Mat3:
+    Transform3D(position: Vec3.zero(), rotation: q, scale: Vec3.one()).to_mat4().to_mat3()
+
+fn _weld_ids(mesh: MeshData) -> [i64]:
+    # Map each vertex slot to the first slot with a bit-identical position.
+    var ids: [i64] = []
+    var i = 0
+    while i < mesh.vertices.len():
+        val p = mesh.vertices[i].position
+        var found = i
+        var j = 0
+        while j < i:
+            val q = mesh.vertices[j].position
+            if q.x == p.x and q.y == p.y and q.z == p.z:
+                found = ids[j]
+                j = i
+            else:
+                j = j + 1
+        ids.push(found)
+        i = i + 1
+    ids
+
+fn _count_distinct(xs: [i64]) -> i64:
+    var seen: [i64] = []
+    for x in xs:
+        var hit = false
+        for s in seen:
+            if s == x:
+                hit = true
+        if not hit:
+            seen.push(x)
+    seen.len()
+
+fn _directed_edges(mesh: MeshData) -> [i64]:
+    val w = _weld_ids(mesh)
+    var out: [i64] = []
+    var t = 0
+    while t < mesh.indices.len():
+        val a = w[mesh.indices[t]]
+        val b = w[mesh.indices[t + 1]]
+        val c = w[mesh.indices[t + 2]]
+        out.push(a * 1000 + b)
+        out.push(b * 1000 + c)
+        out.push(c * 1000 + a)
+        t = t + 3
+    out
+
+fn _undirected(edges: [i64]) -> [i64]:
+    var out: [i64] = []
+    for e in edges:
+        val a = e / 1000
+        val b = e % 1000
+        if a < b:
+            out.push(a * 1000 + b)
+        else:
+            out.push(b * 1000 + a)
+    out
+
+fn _occurrences(xs: [i64], x: i64) -> i64:
+    var n = 0
+    for v in xs:
+        if v == x:
+            n = n + 1
+    n
+
+fn _signed_volume(mesh: MeshData) -> f64:
+    # oracle: divergence theorem, V = (1/6) * sum over triangles of v0 . (v1 x v2)
+    var six_v = 0.0
+    var t = 0
+    while t < mesh.indices.len():
+        val a = mesh.vertices[mesh.indices[t]].position
+        val b = mesh.vertices[mesh.indices[t + 1]].position
+        val c = mesh.vertices[mesh.indices[t + 2]].position
+        six_v = six_v + a.dot(b.cross(c))
+        t = t + 3
+    six_v / 6.0
+
+describe "WP-21 transform math":
+    it "rotation matrices from quaternions are orthonormal with determinant +1":
+        # @req REQ-WP21-001
+        step("Build rotation matrices for several axis/angle pairs, including a half turn")
+        val qs = [_rot(1.0, 2.0, 3.0, 0.7), _rot(0.0, 0.0, 1.0, 3.141592653589793), _rot(-2.0, 0.5, 1.0, 2.9), _rot(1.0, 0.0, 0.0, 0.0001)]
+        var worst = 0.0
+        var worst_det = 0.0
+        for q in qs:
+            val m = _rot_mat3(q)
+            val e = _mat3_max_rrt_error(m)
+            if e > worst:
+                worst = e
+            val d = _abs(_mat3_det(m) - 1.0)
+            if d > worst_det:
+                worst_det = d
+        # @capture(statistics): worst |R*R^T - I| entry and worst |det R - 1| across fixtures
+        step("Check R*R^T == I and det R == 1 within 1e-12")
+        expect(worst).to_be_less_than(TOL)  # oracle: R*R^T = I for R in SO(3)
+        expect(worst_det).to_be_less_than(TOL)  # oracle: det R = +1 (proper rotation, no reflection)
+
+    it "quaternion to matrix and back recovers the same rotation":
+        # @req REQ-WP21-002
+        step("Round-trip q -> to_mat4 -> to_mat3 -> Quaternion.from_mat3 for every Shepperd branch")
+        # Fixtures chosen so each of the four largest-component branches is taken:
+        # w dominant (small angle), x/y/z dominant (half turns about each axis).
+        val qs = [_rot(1.0, 2.0, 3.0, 0.7), _rot(1.0, 0.1, 0.2, 3.1), _rot(0.1, 1.0, 0.2, 3.1), _rot(0.2, 0.1, 1.0, 3.1), _rot(0.0, 0.0, 1.0, 3.141592653589793)]
+        var worst = 0.0
+        for q in qs:
+            val back = Quaternion.from_mat3(_rot_mat3(q))
+            val e = _quat_sign_free_diff(q, back)
+            if e > worst:
+                worst = e
+        # @capture(statistics): worst sign-free |q - q'| L1 distance across fixtures
+        expect(worst).to_be_less_than(TOL)  # oracle: Shepperd (1978) matrix->quaternion inverts the standard q->R map up to sign
+
+    it "Transform3D.to_mat4 composes as T * R * S":
+        # @req REQ-WP21-003
+        step("Compare to_mat4 against explicit translation * rotation * scaling")
+        val q = _rot(1.0, -1.0, 2.0, 1.1)
+        val t = Transform3D(position: Vec3(x: 3.0, y: -2.0, z: 0.5), rotation: q, scale: Vec3(x: 2.0, y: 0.5, z: 3.0))
+        val r = Transform3D(position: Vec3.zero(), rotation: q, scale: Vec3.one()).to_mat4()
+        val trs = Mat4.translation(3.0, -2.0, 0.5).mul(r).mul(Mat4.scaling(2.0, 0.5, 3.0))
+        # @capture(statistics): max entry difference between to_mat4 and T*R*S
+        expect(_mat4_max_diff(t.to_mat4(), trs)).to_be_less_than(TOL)  # oracle: TRS order, p' = T(R(S p))
+        step("transform_point agrees with the matrix form")
+        val p = Vec3(x: 0.25, y: -1.5, z: 2.0)
+        val a = t.transform_point(p)
+        val b = t.to_mat4().transform_point(p)
+        expect(_abs(a.x - b.x) + _abs(a.y - b.y) + _abs(a.z - b.z)).to_be_less_than(TOL)  # oracle: same affine map, two evaluation orders
+
+    it "parent.compose(child) equals the matrix product parent * child":
+        # @req REQ-WP21-004
+        step("Compose a uniformly scaled parent with a non-uniformly scaled child")
+        # Uniform parent scale: TRS is closed under composition only then.
+        val parent = Transform3D(position: Vec3(x: 1.0, y: 2.0, z: 3.0), rotation: _rot(0.0, 1.0, 0.0, 0.9), scale: Vec3(x: 2.0, y: 2.0, z: 2.0))
+        val child = Transform3D(position: Vec3(x: -0.5, y: 0.25, z: 4.0), rotation: _rot(1.0, 1.0, 0.0, -0.4), scale: Vec3(x: 1.0, y: 3.0, z: 0.5))
+        # @capture(statistics): max entry difference between compose and matrix product
+        expect(_mat4_max_diff(parent.compose(child).to_mat4(), parent.to_mat4().mul(child.to_mat4()))).to_be_less_than(TOL)  # oracle: world = parent_world * child_local
+
+describe "WP-21 cube mesh integrity":
+    it "welded unit cube has 8 vertices, 12 triangles and Euler characteristic 2":
+        # @req REQ-WP21-005
+        step("Weld bit-identical positions and count V, E, F")
+        val cube = create_cube(1.0)
+        val v = _count_distinct(_weld_ids(cube))
+        val f = cube.indices.len() / 3
+        val e = _count_distinct(_undirected(_directed_edges(cube)))
+        # @capture(statistics): welded V, E, F counts
+        expect(v).to_equal(8)  # oracle: a cube has 8 corners
+        expect(f).to_equal(12)  # oracle: 6 quads, 2 triangles each
+        expect(e).to_equal(18)  # oracle: 12 cube edges + 6 quad diagonals
+        expect(v - e + f).to_equal(2)  # oracle: Euler characteristic of a genus-0 closed surface
+
+    it "every welded edge is shared by exactly two triangles in opposite directions":
+        # @req REQ-WP21-006
+        step("Count each directed edge and its reverse")
+        val directed = _directed_edges(create_cube(1.0))
+        var bad = 0
+        for d in directed:
+            val rev = (d % 1000) * 1000 + d / 1000
+            if _occurrences(directed, d) != 1 or _occurrences(directed, rev) != 1:
+                bad = bad + 1
+        # @capture(statistics): number of directed edges violating the manifold/orientation rule
+        expect(bad).to_equal(0)  # oracle: closed oriented 2-manifold => each edge (a,b) appears once and (b,a) once
+
+    it "unit cube winding is outward: signed volume is exactly +1":
+        # @req REQ-WP21-007
+        step("Sum v0 . (v1 x v2) / 6 over all triangles")
+        # Coordinates are +-0.5 (dyadic) so every product and sum is exact in f64.
+        # @capture(statistics): signed volume of create_cube(1.0)
+        expect(_signed_volume(create_cube(1.0))).to_equal(1.0)  # oracle: divergence theorem, CCW-outward => +V
+
+    it "normals are unit length and point the same way as triangle winding":
+        # @req REQ-WP21-008
+        step("Check |n| == 1 and n . ((b-a) x (c-a)) > 0 for every cube triangle")
+        val cube = create_cube(1.0)
+        var bad = 0
+        var t = 0
+        while t < cube.indices.len():
+            val va = cube.vertices[cube.indices[t]]
+            val a = va.position
+            val b = cube.vertices[cube.indices[t + 1]].position
+            val c = cube.vertices[cube.indices[t + 2]].position
+            val geo = b.sub(a).cross(c.sub(a))
+            if va.normal.length_squared() != 1.0 or va.normal.dot(geo) <= 0.0:
+                bad = bad + 1
+            t = t + 3
+        expect(bad).to_equal(0)  # oracle: axis-aligned unit normals are exact; outward winding => positive dot
+        step("Sphere normals are unit within 1e-12")
+        val sphere = create_sphere(1.0, 12, 6)
+        var worst = 0.0
+        for vx in sphere.vertices:
+            val e = _abs(vx.normal.length() - 1.0)
+            if e > worst:
+                worst = e
+        # @capture(statistics): worst |  |n| - 1 | over sphere vertices
+        expect(worst).to_be_less_than(TOL)  # oracle: normalized(sin/cos) vector, error ~ few ulp

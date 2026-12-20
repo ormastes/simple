@@ -1,0 +1,878 @@
+# Office File Formats
+#
+# Real open/save round-trip for the office surfaces, targeting the *current*
+# document models the HTML renderers consume:
+#   - Writer  <-> Markdown  (attributed_text.RichDocument, BlockKind enum)
+#   - Calc    <-> CSV        (spreadsheet.Sheet)
+#
+# These turn the suite's demos into genuine documents: open a file from disk,
+# edit/render it, save it back. Parsers mirror the markdown subset the WYSIWYG
+# and word surfaces already speak, but produce the BlockKind model (not the
+# stale word_app DocBlock variant), so parsed docs feed render_document_html.
+
+use common.rich_text.attributed_text.{RichDocument, DocBlock, BlockKind, TextSpan, InlineStyle, CommentDef, spans_to_plain_text, comment_def_for}
+use app.office.sheets.spreadsheet.{Sheet}
+use app.office.sheets.cell.{Cell, CellStyle, CellValue, CellRef, cell_display_text, col_to_letter, cell_ref_to_string, parse_cell_ref, default_style}
+use app.office.sheets.formula.{evaluate_formula, evaluate_formula_array, set_formula_origin, reset_let_bindings, add_parked_formula, clear_parked_formulas}
+use app.office.sheets.cell_ref.{parse_range, expand_range_refs}
+use common.office.number.{office_parse_signed_decimal_f64}
+
+# =========================================================================
+# Markdown <-> RichDocument (Writer)
+# =========================================================================
+
+fn _span(s: text) -> TextSpan:
+    TextSpan(text: s, style: InlineStyle.Normal, link_url: "", footnote_id: "", comment_id: "", revision_id: "")
+
+fn _inline_marker_at(s: text, pos: i32, marker: text) -> bool:
+    if pos + marker.byte_len() > s.byte_len():
+        return false
+    var j = 0
+    while j < marker.byte_len():
+        if s.byte_at(pos + j) != marker.byte_at(j):
+            return false
+        j = j + 1
+    true
+
+fn _find_marker(s: text, marker: text, from: i32) -> i32:
+    """Index of the next occurrence of marker at or after `from`, or -1."""
+    var i = from
+    val mlen = marker.byte_len()
+    while i + mlen <= s.byte_len():
+        if _inline_marker_at(s, i, marker):
+            return i
+        i = i + 1
+    -1
+
+fn _replace_last_span(spans: [TextSpan], updated: TextSpan) -> [TextSpan]:
+    """Copy `spans` with its last element replaced by `updated`. Rebuilds via
+    push rather than index-assigning a local array element (the established
+    copy-return idiom elsewhere in this codebase — see `recalculate_formula_cells`
+    in this same file — used here for reliability under this interpreter)."""
+    var out: [TextSpan] = []
+    var j = 0
+    while j < spans.len() - 1:
+        out.push(spans[j])
+        j = j + 1
+    out.push(updated)
+    out
+
+struct InlineSpanParseResult:
+    spans: [TextSpan]
+    comments: [CommentDef]
+
+struct MdBlockResult:
+    block: DocBlock
+    comments: [CommentDef]
+
+fn parse_inline_spans(s: text, comment_start: i32) -> InlineSpanParseResult:
+    """Parse markdown inline styling — **bold**, *italic*, `code`,
+    [text](url) links, `[^id]` footnote references, and `[>>author: text<<]`
+    word comments — into styled spans. A link span carries style=Normal plus
+    a non-empty link_url; a footnote reference span carries an empty visible
+    text plus a non-empty footnote_id (there is no inline text to preserve —
+    the marker is replaced by an auto-numbered superscript on render, same
+    idea as a link carrying its url separately from its visible text).
+
+    A `[>>author: text<<]` comment token ATTACHES to the immediately
+    preceding span (mutating a copy of it to carry a fresh numeric
+    comment_id, via `_replace_last_span`) rather than becoming its own
+    marker span — unlike a footnote, a comment's author/text live inline at
+    the point of use, with no separate `[^id]:`-style definition line
+    elsewhere in the document, so there is no "reference" to point at
+    anything but the commented span itself. `comment_start` is the next free
+    numeric comment id: unlike `[^id]` (user-chosen, so never collides), a
+    comment token carries no id at all in the source, so the CALLER
+    (`_md_block` / `parse_markdown_document`) must hand out document-wide
+    unique ids across every line — the returned `comments` list holds one
+    CommentDef per token found here, in order, numbered
+    `comment_start, comment_start + 1, ...`. A comment token with no
+    preceding span/text to attach to, or a malformed body (no ": " author
+    separator), is left as literal text, same as any other unterminated
+    marker here.
+
+    A leading `!` before `[` (image markdown, `![alt](src)`) is left as
+    literal text here — images stay a whole-block convention handled by the
+    html renderer / docx writer, not an inline span kind. Unterminated
+    markers/links/references stay literal text."""
+    var spans: [TextSpan] = []
+    var comments: [CommentDef] = []
+    # Slice complete plain runs only at ASCII delimiters or end of input.
+    var plain_start = 0
+    var i = 0
+    while i < s.byte_len():
+        val b = s.byte_at(i)
+        if b != 91 and b != 42 and b != 96:  # [, * or backtick
+            i = i + 1
+            continue
+        if _inline_marker_at(s, i, "[^"):
+            val close_bracket = _find_marker(s, "]", i + 2)
+            if close_bracket > i + 1:
+                if i > plain_start:
+                    spans.push(_span(s.slice(plain_start, i)))
+
+                val fn_id = s.slice(i + 2, close_bracket)
+                spans.push(TextSpan(text: "", style: InlineStyle.Normal, link_url: "", footnote_id: fn_id, comment_id: "", revision_id: ""))
+                i = close_bracket + 1
+                plain_start = i
+                continue
+        if _inline_marker_at(s, i, "[>>"):
+            val close_marker = _find_marker(s, "<<]", i + 3)
+            if close_marker > i + 2:
+                val inner = s.slice(i + 3, close_marker)
+                val colon = _find_marker(inner, ": ", 0)
+                if colon > 0:
+                    if i > plain_start:
+                        spans.push(_span(s.slice(plain_start, i)))
+
+                    if spans.len() > 0:
+                        val author = inner.slice(0, colon)
+                        val ctext = inner.slice(colon + 2, inner.byte_len())
+                        val cid = "{comment_start + comments.len()}"
+                        val target = spans[spans.len() - 1]
+                        spans = _replace_last_span(spans, TextSpan(text: target.text, style: target.style, link_url: target.link_url, footnote_id: target.footnote_id, comment_id: cid, revision_id: target.revision_id))
+                        comments.push(CommentDef(id: cid, author: author, text: ctext))
+                        i = close_marker + 3
+                        plain_start = i
+                        continue
+        if _inline_marker_at(s, i, "[") and not (i > 0 and _inline_marker_at(s, i - 1, "!")):
+            val close_bracket = _find_marker(s, "]", i + 1)
+            if close_bracket > i and close_bracket + 1 < s.byte_len() and _inline_marker_at(s, close_bracket + 1, "("):
+                val close_paren = _find_marker(s, ")", close_bracket + 2)
+                if close_paren > close_bracket + 1:
+                    if i > plain_start:
+                        spans.push(_span(s.slice(plain_start, i)))
+
+                    val link_text = s.slice(i + 1, close_bracket)
+                    val url = s.slice(close_bracket + 2, close_paren)
+                    spans.push(TextSpan(text: link_text, style: InlineStyle.Normal, link_url: url, footnote_id: "", comment_id: "", revision_id: ""))
+                    i = close_paren + 1
+                    plain_start = i
+                    continue
+        var marker = ""
+        var style = InlineStyle.Normal
+        if i + 2 <= s.byte_len() and _inline_marker_at(s, i, "**"):
+            marker = "**"
+            style = InlineStyle.Bold
+        elif _inline_marker_at(s, i, "*"):
+            marker = "*"
+            style = InlineStyle.Italic
+        elif _inline_marker_at(s, i, "`"):
+            marker = "`"
+            style = InlineStyle.Code
+        if marker != "":
+            val close = _find_marker(s, marker, i + marker.byte_len())
+            if close > i + marker.byte_len() - 1:
+                if i > plain_start:
+                    spans.push(_span(s.slice(plain_start, i)))
+
+                spans.push(TextSpan(text: s.slice(i + marker.byte_len(), close), style: style, link_url: "", footnote_id: "", comment_id: "", revision_id: ""))
+                i = close + marker.byte_len()
+                plain_start = i
+                continue
+
+        i = i + 1
+    if i > plain_start:
+        spans.push(_span(s.slice(plain_start, i)))
+    if spans.len() == 0:
+        spans.push(_span(""))
+    InlineSpanParseResult(spans: spans, comments: comments)
+
+fn _ff_is_digit(c: text) -> bool:
+    (c == "0" or c == "1" or c == "2" or c == "3" or c == "4" or
+     c == "5" or c == "6" or c == "7" or c == "8" or c == "9")
+
+fn _ordered_marker_len(line: text) -> i32:
+    """Length of a leading `<digits>. ` ordered-list marker (e.g. "1. ",
+    "10. "), or -1 if the line doesn't start with one."""
+    var i = 0
+    while i < line.len() and _ff_is_digit(line.slice(i, i + 1)):
+        i = i + 1
+    if i == 0:
+        return -1
+    if i + 1 < line.len() and line.slice(i, i + 1) == "." and line.slice(i + 1, i + 2) == " ":
+        return i + 2
+    -1
+
+fn _footnote_def_parts(line: text) -> (bool, text, text):
+    """Match a `[^id]: note text` footnote definition line. The standard form
+    has exactly one space after the colon; that single space is consumed
+    (not part of the content) so round-tripping reproduces it exactly."""
+    if not line.starts_with("[^"):
+        return (false, "", "")
+    val close = _find_marker(line, "]", 2)
+    if close < 2:
+        return (false, "", "")
+    if not _inline_marker_at(line, close + 1, ":"):
+        return (false, "", "")
+    val fn_id = line.slice(2, close)
+    var rest = line.slice(close + 2, line.byte_len())
+    if rest.starts_with(" "):
+        rest = rest.slice(1, rest.byte_len())
+    (true, fn_id, rest)
+
+fn _md_block(line: text, comment_start: i32) -> MdBlockResult:
+    """Classify a single non-fence, non-blank markdown line into a DocBlock.
+    `comment_start` is the next free numeric comment id, threaded document-
+    wide by `parse_markdown_document` (see `parse_inline_spans`)."""
+    val fd = _footnote_def_parts(line)
+    if fd.0:
+        return MdBlockResult(block: DocBlock(kind: BlockKind.FootnoteDef, spans: [TextSpan(text: fd.2, style: InlineStyle.Normal, link_url: "", footnote_id: fd.1, comment_id: "", revision_id: "")]), comments: [])
+    if line.starts_with("### "):
+        val r = parse_inline_spans(line.slice(4, line.byte_len()), comment_start)
+        return MdBlockResult(block: DocBlock(kind: BlockKind.Heading3, spans: r.spans), comments: r.comments)
+    if line.starts_with("## "):
+        val r = parse_inline_spans(line.slice(3, line.byte_len()), comment_start)
+        return MdBlockResult(block: DocBlock(kind: BlockKind.Heading2, spans: r.spans), comments: r.comments)
+    if line.starts_with("# "):
+        val r = parse_inline_spans(line.slice(2, line.byte_len()), comment_start)
+        return MdBlockResult(block: DocBlock(kind: BlockKind.Heading1, spans: r.spans), comments: r.comments)
+    val ordered_len = _ordered_marker_len(line)
+    if ordered_len > 0:
+        val r = parse_inline_spans(line.slice(ordered_len, line.byte_len()), comment_start)
+        return MdBlockResult(block: DocBlock(kind: BlockKind.OrderedItem, spans: r.spans), comments: r.comments)
+    if line.starts_with("- ") or line.starts_with("* "):
+        val r = parse_inline_spans(line.slice(2, line.byte_len()), comment_start)
+        return MdBlockResult(block: DocBlock(kind: BlockKind.BulletItem, spans: r.spans), comments: r.comments)
+    if line.starts_with("> "):
+        val r = parse_inline_spans(line.slice(2, line.byte_len()), comment_start)
+        return MdBlockResult(block: DocBlock(kind: BlockKind.Quote, spans: r.spans), comments: r.comments)
+    val r = parse_inline_spans(line.trim(), comment_start)
+    MdBlockResult(block: DocBlock(kind: BlockKind.Paragraph, spans: r.spans), comments: r.comments)
+
+fn parse_markdown_document(content: text, title: text) -> RichDocument:
+    """Parse a markdown subset (#/##/### headings, -/* bullets, > quote, ``` code
+    fences, paragraphs) into a RichDocument the HTML renderer can style."""
+    var doc = RichDocument.new(title)
+    val lines = content.split("\n")
+    var in_code = false
+    var code_buf = ""
+    for line in lines:
+        val trimmed = line.trim()
+        if trimmed.starts_with("```"):
+            if in_code:
+                doc.blocks.push(DocBlock(kind: BlockKind.CodeBlock, spans: [_span(code_buf)]))
+                code_buf = ""
+                in_code = false
+            else:
+                in_code = true
+            continue
+        if in_code:
+            code_buf = if code_buf == "": line else: "{code_buf}\n{line}"
+            continue
+        if trimmed == "":
+            continue
+        val r = _md_block(trimmed, doc.comments.len() + 1)
+        doc.blocks.push(r.block)
+        for c in r.comments:
+            doc.comments.push(c)
+    if in_code:
+        doc.blocks.push(DocBlock(kind: BlockKind.CodeBlock, spans: [_span(code_buf)]))
+    doc
+
+fn _span_to_markdown(span: TextSpan, comments: [CommentDef]) -> text:
+    var out = ""
+    if span.footnote_id != "":
+        out = "[^{span.footnote_id}]"
+    elif span.link_url != "":
+        out = "[{span.text}]({span.link_url})"
+    else:
+        match span.style:
+            case Bold: out = "**{span.text}**"
+            case Italic: out = "*{span.text}*"
+            case Code: out = "`{span.text}`"
+            _: out = span.text
+    if span.comment_id != "":
+        val cd = comment_def_for(comments, span.comment_id)
+        out = "{out}[>>{cd.author}: {cd.text}<<]"
+    out
+
+fn _spans_to_markdown(spans: [TextSpan], comments: [CommentDef]) -> text:
+    var out = ""
+    for span in spans:
+        out = "{out}{_span_to_markdown(span, comments)}"
+    out
+
+fn _tight_run_tag(block: DocBlock) -> text:
+    """Blocks of the same non-empty tag stay on adjacent lines instead of being
+    separated by a blank line — markdown keeps ordered-list items and footnote
+    definitions tight."""
+    match block.kind:
+        case OrderedItem: return "ordered"
+        case FootnoteDef: return "footnote"
+        _: return ""
+
+fn _block_to_markdown(block: DocBlock, comments: [CommentDef], ordinal: i64) -> text:
+    """Serialize one block. `ordinal` is the 1-based position of this block
+    inside the current run of consecutive OrderedItem blocks (0 for every
+    other kind), so `1. / 2. / 3.` numbering survives a round trip."""
+    val content = _spans_to_markdown(block.spans, comments)
+    match block.kind:
+        case Heading1: return "# {content}"
+        case Heading2: return "## {content}"
+        case Heading3: return "### {content}"
+        case BulletItem: return "- {content}"
+        case OrderedItem: return "{ordinal}. {content}"
+        case Quote: return "> {content}"
+        case CodeBlock: return "```\n{spans_to_plain_text(block.spans)}\n```"
+        case FootnoteDef:
+            # The definition's own text, not the `[^id]` reference marker that
+            # `_span_to_markdown` would emit for a span carrying a footnote id.
+            val fid = if block.spans.len() > 0: block.spans[0].footnote_id else: ""
+            return "[^{fid}]: {spans_to_plain_text(block.spans)}"
+        case Paragraph: return content
+
+fn document_to_markdown(doc: RichDocument) -> text:
+    """Serialize a RichDocument back to markdown text for saving.
+    Blocks are separated by a blank line, except consecutive ordered-list
+    items, which markdown keeps on adjacent lines."""
+    var out = ""
+    var first = true
+    var ordinal = 0
+    var prev_tag = ""
+    for block in doc.blocks:
+        val tag = _tight_run_tag(block)
+        ordinal = if tag == "ordered": ordinal + 1 else: 0
+        val line = _block_to_markdown(block, doc.comments, ordinal)
+        val sep = if tag != "" and tag == prev_tag: "\n" else: "\n\n"
+        out = if first: line else: "{out}{sep}{line}"
+        first = false
+        prev_tag = tag
+    out
+
+fn document_to_txt(doc: RichDocument) -> text:
+    """Serialize a RichDocument as plain text: each block's visible text,
+    blocks separated by a blank line. Carries no styling, links, notes,
+    comments or revisions — callers go through `writer_save_as` so those
+    losses are refused or reported, never silent."""
+    var out = ""
+    var first = true
+    for block in doc.blocks:
+        val line = spans_to_plain_text(block.spans)
+        out = if first: line else: "{out}\n\n{line}"
+        first = false
+    out
+
+# =========================================================================
+# CSV <-> Sheet (Calc)
+# =========================================================================
+
+fn _csv_store_field(sheet: Sheet, col: i32, row: i32, field: text, quoted: bool) -> Sheet:
+    """Set one parsed field: quoted fields keep their exact text, unquoted
+    fields are trimmed; empty fields leave the cell empty."""
+    var s = sheet
+    val value = if quoted: field else: field.trim()
+    if value != "":
+        s.set_value("{col_to_letter(col)}{row + 1}", value)
+    s
+
+fn parse_csv_sheet(content: text, name: text) -> Sheet:
+    """Parse RFC 4180 CSV text into a Sheet, records top-to-bottom, fields
+    left-to-right from A1. A field that STARTS with a double quote is quoted:
+    it may hold commas, line breaks and `""` (one literal quote). A quote
+    elsewhere in an unquoted field is literal. Outside quotes a CR is dropped
+    only as part of a CRLF record break (or at end of input); a bare CR is
+    field data. A leading UTF-8 BOM (EF BB BF) is skipped.
+    Scans bytes (the structural characters are ASCII, so a multi-byte UTF-8
+    sequence never matches one) and copies runs with byte-offset slices."""
+    var sheet = Sheet.new(name)
+    var row = 0
+    var col = 0
+    var cur = ""
+    var quoted = false
+    var in_quotes = false
+    val n = content.byte_len()
+    var i = 0
+    if n >= 3 and content.byte_at(0) == 239 and content.byte_at(1) == 187 and content.byte_at(2) == 191:
+        i = 3
+    var run = i
+    while i < n:
+        val b = content.byte_at(i)
+        if in_quotes:
+            if b == 34:
+                cur = "{cur}{content.slice(run, i)}"
+                if i + 1 < n and content.byte_at(i + 1) == 34:
+                    cur = "{cur}\""
+                    i = i + 2
+                else:
+                    in_quotes = false
+                    i = i + 1
+                run = i
+            else:
+                i = i + 1
+        elif b == 34 and not quoted and cur == "" and run == i:
+            in_quotes = true
+            quoted = true
+            i = i + 1
+            run = i
+        elif b == 44 or b == 10:
+            cur = "{cur}{content.slice(run, i)}"
+            sheet = _csv_store_field(sheet, col, row, cur, quoted)
+            cur = ""
+            quoted = false
+            if b == 44:
+                col = col + 1
+            else:
+                col = 0
+                row = row + 1
+            i = i + 1
+            run = i
+        elif b == 13 and (i + 1 >= n or content.byte_at(i + 1) == 10):
+            cur = "{cur}{content.slice(run, i)}"
+            i = i + 1
+            run = i
+        else:
+            i = i + 1
+    cur = "{cur}{content.slice(run, n)}"
+    sheet = _csv_store_field(sheet, col, row, cur, quoted)
+    recalculate_formula_cells(sheet)
+
+struct SpillSpec:
+    origin: text          # origin cell key, e.g. "A1"
+    agrid: [[text]]        # row-major display strings
+    blocked: bool         # true -> origin shows #SPILL!, nothing spills
+
+fn _scalar_display(result: CellValue) -> text:
+    """Render a scalar formula result to its cached display string."""
+    match result:
+        CellValue.NumberVal(value):
+            val int_val = value.to_i64()
+            if value - int_val.to_f64() == 0.0:
+                return "{int_val}"
+            return "{value}"
+        CellValue.BoolVal(value):
+            return if value: "TRUE" else: "FALSE"
+        CellValue.TextVal(value):
+            return value
+        CellValue.ErrorVal(message):
+            return "#ERR: {message}"
+        _:
+            return ""
+
+fn _ff_is_digit(c: text) -> bool:
+    (c == "0" or c == "1" or c == "2" or c == "3" or c == "4" or
+     c == "5" or c == "6" or c == "7" or c == "8" or c == "9")
+
+fn _ff_text_is_number(s: text) -> bool:
+    """Whether a display string is a plain (optionally signed/decimal) number."""
+    if s.len() == 0:
+        return false
+    var i = 0
+    if s.char_at(0) == "-":
+        if s.len() == 1:
+            return false
+        i = 1
+    var has_digit = false
+    var has_dot = false
+    while i < s.len():
+        val c = s.char_at(i)
+        if c == ".":
+            if has_dot:
+                return false
+            has_dot = true
+        elif _ff_is_digit(c):
+            has_digit = true
+        else:
+            return false
+        i = i + 1
+    has_digit
+
+fn _spill_cell_value(display: text) -> CellValue:
+    """Wrap a spilled display string as a numeric cell when it parses as a
+    number, else as text, so downstream numeric formulas still see numbers."""
+    if _ff_text_is_number(display):
+        return CellValue.NumberVal(value: office_parse_signed_decimal_f64(display))
+    CellValue.TextVal(value: display)
+
+fn _spill_blocked(sheet: Sheet, origin_key: text, agrid: [[text]]) -> bool:
+    """A spill is blocked when any target cell (other than the origin) is
+    non-empty AND its current display differs from the value about to be
+    written there. Because a prior spill of the *same* origin writes exactly
+    those values, re-running recalc never blocks a spill against itself — this
+    is what makes recalculation idempotent without persistent provenance."""
+    val origin = parse_cell_ref(origin_key)
+    if origin.is_none():
+        return false
+    val rows = agrid.len()
+    if rows == 0:
+        return false
+    val cols = agrid[0].len()
+    var i = 0
+    while i < rows:
+        var j = 0
+        while j < cols:
+            if not (i == 0 and j == 0):
+                val ref_str = cell_ref_to_string(CellRef(col: origin.col + j, row: origin.row + i))
+                val cur = cell_display_text(sheet.get_cell(ref_str))
+                if cur != "" and cur != agrid[i][j]:
+                    return true
+            j = j + 1
+        i = i + 1
+    false
+
+fn _write_spill(sheet: Sheet, origin_key: text, expr: text, agrid: [[text]], style: CellStyle) -> Sheet:
+    """Write the top-left value into the origin (kept as a formula, caching the
+    value) and spill the remaining values into the adjacent rectangle."""
+    var work = sheet
+    val origin = parse_cell_ref(origin_key)
+    if origin.is_none():
+        return work
+    val rows = agrid.len()
+    val cols = agrid[0].len()
+    var i = 0
+    while i < rows:
+        var j = 0
+        while j < cols:
+            val disp = agrid[i][j]
+            if i == 0 and j == 0:
+                work.set_cell(origin_key, Cell(
+                    value: CellValue.FormulaVal(expr: expr, cached_display: disp),
+                    style: style
+                ))
+            else:
+                val ref_str = cell_ref_to_string(CellRef(col: origin.col + j, row: origin.row + i))
+                work.set_cell(ref_str, Cell(value: _spill_cell_value(disp), style: default_style()))
+            j = j + 1
+        i = i + 1
+    work
+
+fn _ff_is_alpha(c: text) -> bool:
+    """Whether a single character is an ASCII letter."""
+    (c >= "A" and c <= "Z") or (c >= "a" and c <= "z")
+
+fn _ff_is_digit_ch(c: text) -> bool:
+    """Whether a single character is an ASCII digit."""
+    c >= "0" and c <= "9"
+
+fn _ff_strip_dollars(s: text) -> text:
+    """Drop `$` absolute-reference markers so `$A$1` scans as `A1`."""
+    var out = ""
+    var i = 0
+    while i < s.len():
+        val c = s.slice(i, i + 1)
+        if c != "$":
+            out = out + c
+        i = i + 1
+    out
+
+fn _ff_formula_ref_tokens(expr: text) -> [text]:
+    """Every A1-style cell reference a formula expression mentions directly,
+    with `A1:C3` ranges expanded to their member cells.
+
+    This is a lexical scan, not a parse: text inside double quotes is skipped,
+    and a letters+digits run immediately followed by `(` is a function name
+    (LOG10(...), T1(...)) rather than a reference. Over-detection is harmless
+    for the only caller — `_ff_dep_plan` keeps an edge only when the
+    named cell actually exists AND holds a formula."""
+    val src = _ff_strip_dollars(expr)
+    val n = src.len()
+    var out: [text] = []
+    var in_str = false
+    var i = 0
+    while i < n:
+        val c = src.slice(i, i + 1)
+        if c == "\"":
+            in_str = not in_str
+            i = i + 1
+        elif in_str:
+            i = i + 1
+        elif _ff_is_alpha(c):
+            var j = i
+            while j < n and _ff_is_alpha(src.slice(j, j + 1)):
+                j = j + 1
+            var k = j
+            while k < n and _ff_is_digit_ch(src.slice(k, k + 1)):
+                k = k + 1
+            var next_i = k
+            if k > j:
+                val prev_is_body = i > 0 and (_ff_is_alpha(src.slice(i - 1, i)) or _ff_is_digit_ch(src.slice(i - 1, i)))
+                val is_call = k < n and src.slice(k, k + 1) == "("
+                if not prev_is_body and not is_call:
+                    val first_ref = src.slice(i, k).upper()
+                    var handled_range = false
+                    if k < n and src.slice(k, k + 1) == ":":
+                        var p = k + 1
+                        while p < n and _ff_is_alpha(src.slice(p, p + 1)):
+                            p = p + 1
+                        var q = p
+                        while q < n and _ff_is_digit_ch(src.slice(q, q + 1)):
+                            q = q + 1
+                        if p > k + 1 and q > p:
+                            val second_ref = src.slice(k + 1, q).upper()
+                            val rng = parse_range("{first_ref}:{second_ref}")
+                            if rng.is_some():
+                                for member in expand_range_refs(rng):
+                                    out.push(member)
+                                handled_range = true
+                                next_i = q
+                    if not handled_range:
+                        out.push(first_ref)
+            i = next_i
+        else:
+            i = i + 1
+    out
+
+struct FfDepPlan:
+    """Both products of the one dependency-graph pass over a sheet's formula
+    cells: the evaluation `order` (dependencies strictly before dependents) and
+    the `circular` set (cells on, or reaching, a cycle)."""
+    order: [text]
+    circular: [text]
+
+fn _ff_is_numeric_display(s: text) -> bool:
+    """Whether a cached display is a plain number, so it can stand in for the
+    formula during this pass. Error strings (`#CIRC!`, `#SPILL!`, `#DIV/0!`) and
+    text results deliberately fail this test and are left as formulas."""
+    if s.len() == 0:
+        return false
+    var i = 0
+    var digits = 0
+    while i < s.len():
+        val c = s.slice(i, i + 1)
+        if _ff_is_digit_ch(c):
+            digits = digits + 1
+        elif c != "-" and c != "+" and c != "." and c != "e" and c != "E":
+            return false
+        i = i + 1
+    digits > 0
+
+fn _ff_dep_plan(sheet: Sheet, keys: [text]) -> FfDepPlan:
+    """Evaluation order and circular-reference set for a sheet's formula cells.
+
+    Depth-bounded recursive evaluation (`formula._resolve_cell_value`) makes a
+    cycle TERMINATE, but it terminates by returning 0.0 sixty-four frames down,
+    so `A1 = B1+1` / `B1 = A1+1` silently cached `33` instead of reporting the
+    cycle. Resolving the dependency graph up front is what turns that into a
+    real `#CIRC!`.
+
+    Method is Kahn peeling on the *outgoing* edges: a formula cell whose every
+    formula dependency is already resolved is itself resolvable, repeated to a
+    fixpoint. Whatever never resolves is exactly the set of cells in a cycle
+    plus the cells that reach one — which is also what Excel errors out.
+
+    The peel order IS a topological order, so it is recorded rather than thrown
+    away: a cell is appended only once every cell it references has already been
+    appended. Evaluating in that order is what lets a chain settle in one pass
+    (see `recalculate_formula_cells`)."""
+    var fkeys: [text] = []
+    for key in keys:
+        match sheet.get_cell(key).value:
+            CellValue.FormulaVal(expr, cached_display):
+                fkeys.push(key)
+            _:
+                pass_do_nothing("only formula cells can take part in a cycle")
+
+    var deps: [[i32]] = []
+    for key in fkeys:
+        var edges: [i32] = []
+        match sheet.get_cell(key).value:
+            CellValue.FormulaVal(expr, cached_display):
+                for ref_str in _ff_formula_ref_tokens(expr):
+                    var t = 0
+                    while t < fkeys.len():
+                        if fkeys[t] == ref_str:
+                            edges.push(t)
+                        t = t + 1
+            _:
+                pass_do_nothing("non-formula cells were filtered out above")
+        deps.push(edges)
+
+    var resolved: [bool] = []
+    var r = 0
+    while r < fkeys.len():
+        resolved.push(false)
+        r = r + 1
+
+    var order: [text] = []
+    var changed = true
+    while changed:
+        changed = false
+        var i = 0
+        while i < fkeys.len():
+            if not resolved[i]:
+                var all_ready = true
+                for d in deps[i]:
+                    if not resolved[d]:
+                        all_ready = false
+                if all_ready:
+                    resolved[i] = true
+                    order.push(fkeys[i])
+                    changed = true
+            i = i + 1
+
+    var bad: [text] = []
+    var b = 0
+    while b < fkeys.len():
+        if not resolved[b]:
+            bad.push(fkeys[b])
+        b = b + 1
+    FfDepPlan(order: order, circular: bad)
+
+fn recalculate_formula_cells(sheet: Sheet) -> Sheet:
+    """Recalculate every formula cell, caching its display value, so `=A1+B1`
+    shows its computed result instead of the raw formula text. Returns the
+    recalculated sheet — callers must use the return value, because the
+    interpreter can pass aggregates by copy, silently dropping mutations made
+    through a parameter. Keys are snapshotted first because set_cell mutates
+    the Dict being iterated.
+
+    Dynamic-array formulas (SEQUENCE/TRANSPOSE/UNIQUE/SORT/FILTER) evaluate to a
+    2D grid: the top-left value stays in the formula's own cell and the rest
+    spills into the adjacent rectangle. If any target cell is occupied by a
+    value that is not the one about to be written, the origin shows #SPILL! and
+    nothing spills. Blockage is decided against the sheet as it stands before
+    any spills are written in this pass, so overlapping spills and the
+    intended-value rule together keep a second recalculation identical to the
+    first (idempotent).
+
+    Cells on (or depending on) a circular reference are found up front by
+    `_ff_dep_plan` and cache `#CIRC!` without being evaluated at all —
+    depth-bounded evaluation alone terminated but produced a silent bogus
+    number.
+
+    The same graph pass yields the evaluation ORDER for the acyclic cells, and
+    that order is a correctness fix, not only a speed-up: each cell's numeric
+    result is parked in the sheet as a plain number for the remainder of the
+    pass, so a dependent reads a value instead of recursively re-evaluating its
+    dependency's expression. Without it, `_resolve_cell_value`'s
+    MAX_EVAL_DEPTH=64 bound truncated any chain longer than ~33 hops and cached
+    a silent wrong number (a 60-cell `=A(n-1)+1` chain cached 33 from A34 on).
+    Parked cells are restored to `FormulaVal` with their cached display in
+    Phase 3, so the returned sheet is shaped exactly as before."""
+    var work = sheet
+    clear_parked_formulas()
+    var keys: [text] = []
+    for key in work.cells.keys():
+        keys.push(key)
+
+    # Phase 0: one dependency-graph pass — circular set AND evaluation order.
+    val plan = _ff_dep_plan(work, keys)
+    val circular = plan.circular
+
+    # Phase 1: compute array grids and blockage against the pre-spill sheet.
+    var specs: [SpillSpec] = []
+    for key in keys:
+        val cell = work.get_cell(key)
+        match cell.value:
+            CellValue.FormulaVal(expr, cached_display):
+                if not circular.contains(key):
+                    set_formula_origin(key)
+                    reset_let_bindings()
+                    val agrid = evaluate_formula_array(expr, work)
+                    if agrid.len() > 0 and agrid[0].len() > 0:
+                        val is_blocked = _spill_blocked(work, key, agrid)
+                        specs.push(SpillSpec(origin: key, agrid: agrid, blocked: is_blocked))
+            _:
+                pass_do_nothing("non-formula cells are not array origins")
+
+    # Phase 2a: cells on or reaching a cycle cache #CIRC! without evaluating.
+    for key in circular:
+        val ccell = work.get_cell(key)
+        match ccell.value:
+            CellValue.FormulaVal(expr, cached_display):
+                work.set_cell(key, Cell(
+                    value: CellValue.FormulaVal(expr: expr, cached_display: "#CIRC!"),
+                    style: ccell.style
+                ))
+            _:
+                pass_do_nothing("only formula cells are ever reported circular")
+
+    # Phase 2b: the acyclic cells, in dependency order (dependencies first).
+    #
+    # A cell whose scalar result is a plain number is parked in the sheet AS
+    # that number for the rest of the pass, and restored to its formula in
+    # Phase 3. That is what makes the order load-bearing: a dependent then reads
+    # a NumberVal instead of re-entering `_resolve_cell_value` on its
+    # dependency's expression, so a chain settles in one pass and no longer runs
+    # into the MAX_EVAL_DEPTH=64 recursion bound. Measured before this change,
+    # a 60-long `=A(n-1)+1` chain silently cached 33 for every cell from A34 on.
+    var sub_keys: [text] = []
+    var sub_exprs: [text] = []
+    var sub_disps: [text] = []
+    for key in plan.order:
+        val cell = work.get_cell(key)
+        match cell.value:
+            CellValue.FormulaVal(expr, cached_display):
+                var spec_idx = -1
+                var si = 0
+                while si < specs.len():
+                    if specs[si].origin == key:
+                        spec_idx = si
+                    si = si + 1
+                if spec_idx >= 0:
+                    val spec = specs[spec_idx]
+                    if spec.blocked:
+                        work.set_cell(key, Cell(
+                            value: CellValue.FormulaVal(expr: expr, cached_display: "#SPILL!"),
+                            style: cell.style
+                        ))
+                    else:
+                        work = _write_spill(work, key, expr, spec.agrid, cell.style)
+                else:
+                    set_formula_origin(key)
+                    reset_let_bindings()
+                    val result = evaluate_formula(expr, work)
+                    val disp = _scalar_display(result)
+                    if _ff_is_numeric_display(disp):
+                        work.set_cell(key, Cell(
+                            value: CellValue.NumberVal(value: disp.to_f64()),
+                            style: cell.style
+                        ))
+                        add_parked_formula(key, expr)
+                        sub_keys.push(key)
+                        sub_exprs.push(expr)
+                        sub_disps.push(disp)
+                    else:
+                        work.set_cell(key, Cell(
+                            value: CellValue.FormulaVal(expr: expr, cached_display: disp),
+                            style: cell.style
+                        ))
+            _:
+                pass_do_nothing("non-formula cells keep their value")
+
+    # Phase 3: put the parked formulas back, carrying their cached displays.
+    var sk = 0
+    while sk < sub_keys.len():
+        val pcell = work.get_cell(sub_keys[sk])
+        work.set_cell(sub_keys[sk], Cell(
+            value: CellValue.FormulaVal(expr: sub_exprs[sk], cached_display: sub_disps[sk]),
+            style: pcell.style
+        ))
+        sk = sk + 1
+    set_formula_origin("")
+    reset_let_bindings()
+    clear_parked_formulas()
+    work
+
+fn _csv_field(value: text) -> text:
+    """RFC 4180 field: wrap in quotes (inner quotes doubled) when the value
+    holds a comma, quote or line break, or edge whitespace the reader would
+    trim from an unquoted field."""
+    val needs = value.contains(",") or value.contains("\"") or value.contains("\n") or value.contains("\r") or value != value.trim()
+    if not needs:
+        return value
+    val q = "\""
+    val escaped = value.replace(q, "{q}{q}")
+    "{q}{escaped}{q}"
+
+fn sheet_to_csv(sheet: Sheet) -> text:
+    """Serialize a Sheet to CSV text from A1 through the used range's
+    bottom-right corner, so leading empty rows/columns keep cell positions
+    on reload. Fields are quoted per RFC 4180."""
+    val range_str = sheet.used_range()
+    val parts = range_str.split(":")
+    val end_ref = parse_cell_ref(parts[1])
+    if end_ref.is_none():
+        return ""
+    var lines: [text] = []
+    var r = 0
+    while r <= end_ref.row:
+        var cells: [text] = []
+        var c = 0
+        while c <= end_ref.col:
+            val ref_str = cell_ref_to_string(CellRef(col: c, row: r))
+            cells.push(_csv_field(cell_display_text(sheet.get_cell(ref_str))))
+            c = c + 1
+        lines.push(cells.join(","))
+        r = r + 1
+    lines.join("\n")

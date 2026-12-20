@@ -1,0 +1,49 @@
+"""Single-pass reference summary over projected optional U32 values."""
+
+use std.common.processing.db_join_u32_ir.{ProcessingDbJoinU32Column}
+
+pub struct ProcessingDbReduceU32Ir:
+    column: ProcessingDbJoinU32Column
+
+pub struct ProcessingDbReduceU32Result:
+    # @allow(primitive_api) reason: Reports the exact source row count.
+    row_count: i64
+    # @allow(primitive_api) reason: Reports the exact cardinality checked against the uploaded presence mask.
+    present_count: i64
+    # @allow(primitive_api) reason: Preserves the optional exact U64 aggregate reconstructed from two native words.
+    sum: u64?
+    # @allow(primitive_api) reason: Preserves the optional exact U32 minimum decoded from the native result.
+    minimum: u32?
+    # @allow(primitive_api) reason: Preserves the optional exact U32 maximum decoded from the native result.
+    maximum: u32?
+
+val _REDUCE_MAX_ROWS: i64 = 16777216
+
+pub fn processing_db_reduce_u32_validation_reason(ir: ProcessingDbReduceU32Ir) -> text:
+    val rows = ir.column.values.len()
+    if rows != ir.column.present.len(): return "db-reduce-validity-length-mismatch"
+    if rows > _REDUCE_MAX_ROWS: return "db-reduce-input-limit"
+    "ok"
+
+pub fn processing_db_reduce_u32_cpu(ir: ProcessingDbReduceU32Ir) -> Result<ProcessingDbReduceU32Result, text>:
+    """Missing values affect only the row count. An empty present set has absent aggregates."""
+    val validation = processing_db_reduce_u32_validation_reason(ir)
+    if validation != "ok": return Err(validation)
+    val row_count = ir.column.values.len()
+    var present_count: i64 = 0
+    var sum: u64 = 0u64
+    var minimum: u32 = 0xffffffffu32
+    var maximum: u32 = 0u32
+    for row in 0..row_count:
+        if not ir.column.present[row]: continue
+        val value = ir.column.values[row]
+        present_count = present_count + 1
+        # At most 2^24 elements of at most 2^32 - 1 fit exactly in U64.
+        sum = sum + value.to_u64()
+        if value < minimum: minimum = value
+        if value > maximum: maximum = value
+    if present_count == 0:
+        return Ok(ProcessingDbReduceU32Result(row_count: row_count, present_count: 0,
+            sum: None, minimum: None, maximum: None))
+    Ok(ProcessingDbReduceU32Result(row_count: row_count, present_count: present_count,
+        sum: Some(sum), minimum: Some(minimum), maximum: Some(maximum)))

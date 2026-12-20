@@ -1,0 +1,68 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-SYSTEM
+# research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
+
+# @cover src/app/llm_caret/multi_caret_manager.spl 80%
+# @req REQ-SSPEC-SYSTEM
+
+use std.spec.step
+
+use std.spec.*
+use app.llm_caret.agent_plan.{AgentLaunchRequest}
+use app.llm_caret.multi_caret_manager.{launch_multi_caret_manager,
+    poll_multi_caret_manager, stop_multi_caret_manager}
+
+fn backend_request(provider: text, agent_id: text) -> AgentLaunchRequest:
+    AgentLaunchRequest(provider: provider, agent_md_path: agent_id,
+        skill_path: "skills/sys.md", task_desc: "multi-Caret system check",
+        model: "", session_id: "", extra_args: [])
+
+describe "bounded parent-owned multi-Caret manager":
+    # @manual scenario evidence
+    it "launches supported provider wrappers into derived panes and rolls back an unsupported batch":
+        # @req REQ-SSPEC-SYSTEM
+        # @req REQ-CARET-LAUNCH-002
+        step("launches supported provider wrappers into derived panes and rolls back an unsupported batch")
+        step("Build one bounded parent-owned batch of the supported Claude and Codex wrappers")
+        val requests = [backend_request("claude_cli", "claude"),
+            backend_request("codex", "codex")]
+        val manager = launch_multi_caret_manager("system-team", requests, 4,
+            "/bin/echo", "/bin/echo", "", "", "")
+        expect(manager.status).to_equal("running")
+        expect(manager.team.processes.len()).to_equal(2)
+        expect(manager.terminal_view.session.windows[0].panes.len()).to_equal(2)
+        step("Poll through the parent and perform one terminal cleanup")
+        val polled = poll_multi_caret_manager(manager)
+        val stopped = stop_multi_caret_manager(polled)
+        expect(stopped.status).to_equal("stopped")
+        step("A batch that adds Gemini and Kimi (no adapter yet) is rolled back with no live child")
+        val mixed = [backend_request("claude_cli", "claude"),
+            backend_request("codex", "codex"), backend_request("gemini", "gemini"),
+            backend_request("kimi", "kimi")]
+        val refused = launch_multi_caret_manager("mixed-team", mixed, 4,
+            "/bin/echo", "/bin/echo", "/bin/echo", "/bin/echo", "")
+        expect(refused.status).to_equal("not_started")
+        expect(refused.reason).to_equal("launch_rolled_back")
+
+    it "rejects an over-capacity batch before spawning any process":
+        # @req REQ-SSPEC-SYSTEM
+        step("rejects an over-capacity batch before spawning any process")
+        step("Submit two requests to a one-slot manager")
+        val requests = [backend_request("claude_cli", "claude"),
+            backend_request("codex", "codex")]
+        val manager = launch_multi_caret_manager("bounded-team", requests, 1,
+            "/bin/echo", "/bin/echo", "", "", "")
+        expect(manager.status).to_equal("not_started")
+        expect(manager.reason).to_equal("capacity_exceeded")
+        expect(manager.team.processes.len()).to_equal(0)
+
+    it "keeps terminal stop idempotent at the parent boundary":
+        # @req REQ-SSPEC-SYSTEM
+        step("keeps terminal stop idempotent at the parent boundary")
+        step("Stop an unstarted manager twice")
+        val manager = launch_multi_caret_manager("empty-team", [], 4,
+            "", "", "", "", "")
+        val stopped = stop_multi_caret_manager(manager)
+        val stopped_again = stop_multi_caret_manager(stopped)
+        expect(stopped_again.status).to_equal("stopped")
+        expect(stopped_again.reason).to_equal("no_processes")

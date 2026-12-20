@@ -1,0 +1,93 @@
+"""Opt-in native capacity probe for the configured VulkanStrict DataFrame adapter."""
+
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingObservation}
+use std.gc_async_mut.io.vulkan_sffi.{vulkan_init, vulkan_shutdown}
+use std.gc_async_mut.processing.configured_sosix.{
+    ConfiguredSosixProcessingExecutor, ProcessingDeviceEvidence, processing_open_configured_sosix
+}
+use std.gc_async_mut.processing.dataframe_u32_scan.{ProcessingU32ColumnScanOwner}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+
+val FIRST_TWO_ROW_GRID: i64 = 8388481
+val CHECKED_CAPACITY: i64 = 16647159
+val MATCH_VALUE: u32 = 0xffffffffu32
+
+fn verify_batch(column: ProcessingU32ColumnScanOwner, values: [u32], offsets: [i64],
+                first_row: i64, generation: u32) -> bool:
+    val snapshot = column.publish(first_row, values).unwrap()
+    val plan = column.prepare(snapshot, MATCH_VALUE, MATCH_VALUE).unwrap()
+    val ticket = column.submit(plan).unwrap()
+    if ticket.operation.generation != generation or column.take_rows(ticket).is_ok():
+        return false
+    for attempt in 0..200000:
+        match column.observe(ticket).unwrap():
+            case ProcessingObservation.Pending: pass
+            case ProcessingObservation.Unknown: return false
+            case ProcessingObservation.Terminal(_):
+                val result = column.take_rows(ticket).unwrap()
+                if result.origin != ProcessingBackendOrigin.Vulkan:
+                    return false
+                match result.device:
+                    case ProcessingDeviceEvidence.Vulkan(identity):
+                        if identity.device_uuid.len() != 32 or identity.driver_uuid.len() != 32:
+                            return false
+                    case _: return false
+                val matches = offsets.len().to_u64()
+                if result.snapshot.first_row != first_row or result.snapshot.row_count != values.len().to_i64():
+                    return false
+                if result.rows.len() != offsets.len() or result.completion.completion.transferred != matches * 8u64:
+                    return false
+                if not result.device_readback_bytes.is_some() or result.device_readback_bytes.unwrap() != (matches + 1u64) * 4u64:
+                    return false
+                for i in 0..offsets.len():
+                    if result.rows[i] != first_row + offsets[i]:
+                        return false
+                return column.observe(ticket).is_err() and column.take_rows(ticket).is_err()
+    false
+
+fn exercise(executor: ConfiguredSosixProcessingExecutor) -> i32:
+    var column = ProcessingU32ColumnScanOwner.attach(executor, "CapacityRows", "key").unwrap()
+    var values: [u32] = []
+    for row in 0..FIRST_TWO_ROW_GRID:
+        values.push(0u32)
+    val split_offsets: [i64] = [0, 127, 128, 8388478, 8388479, 8388480]
+    for offset in split_offsets:
+        values[offset] = MATCH_VALUE
+    if not verify_batch(column, values, split_offsets, 9000000000i64, 1u32):
+        return 2
+    print("PASS configured 8,388,481-row grid split")
+
+    for row in FIRST_TWO_ROW_GRID..CHECKED_CAPACITY:
+        values.push(0u32)
+    values[8388478] = 0u32
+    val cap_offsets: [i64] = [0, 127, 128, 8388479, 8388480, 8388607, 8388608, 16647030, 16647158]
+    for offset in cap_offsets:
+        values[offset] = MATCH_VALUE
+    if not verify_batch(column, values, cap_offsets, 18000000000i64, 2u32):
+        return 3
+    print("PASS configured 16,647,159-row capacity")
+
+    values.push(MATCH_VALUE)
+    val beyond = column.publish(0, values).unwrap()
+    if beyond.row_count != CHECKED_CAPACITY + 1:
+        return 4
+    if column.prepare(beyond, MATCH_VALUE, MATCH_VALUE).unwrap_err() != "vulkan-strict-scan-capacity":
+        return 5
+    if not verify_batch(column, [0u32, MATCH_VALUE], [1], 27000000000i64, 3u32):
+        return 6
+    if not column.shutdown():
+        return 7
+    print("PASS configured first over-capacity refusal and ticket reuse")
+    0
+
+fn main() -> i32:
+    if not vulkan_init():
+        return 1
+    val session = SosixCapabilityRef(slot: 56, generation: 1)
+    var executor = processing_open_configured_sosix(session, 7).unwrap()
+    val status = exercise(executor)
+    val retired = executor.shutdown()
+    if not vulkan_shutdown() or not retired:
+        return 8
+    status

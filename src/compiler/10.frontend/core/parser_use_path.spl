@@ -1,0 +1,291 @@
+# Shared use-path parser: module and lexical imports retain identical syntax.
+# This owner does not import statement/block parsing, avoiding a dependency cycle.
+use compiler.core.tokens.{tok_kind_name, keyword_lookup, TOK_DOT, TOK_DOTDOT, TOK_DOTDOTDOT, TOK_MINUS, TOK_SLASH, TOK_KW_AS, TOK_IDENT, TOK_INT_LIT, TOK_FLOAT_LIT, TOK_SUFFIXED_INT, TOK_SUFFIXED_FLOAT, TOK_ERROR}
+use compiler.core.parser.{par_kind_get, par_text_get, par_line_get, par_col_get, parser_advance, parser_expect, parser_note_use_import}
+use compiler.frontend.core.lexer.{lex_token_start_get, lex_token_end_get, lex_source_byte_offset, lex_source_slice}
+use compiler.core.lexer_chars.{is_digit, is_ident_char}
+use compiler.core.types.{flat_span_new}
+use compiler.core.ast.{decl_use_import, decl_set_lazy}
+
+var _parser_last_use_was_wildcard: bool = false
+var _last_use_segment_end: i64 = 0
+
+fn last_use_was_wildcard() -> bool:
+    _parser_last_use_was_wildcard
+
+fn last_use_segment_end() -> i64:
+    _last_use_segment_end
+
+fn use_kw_segment_text(kind: i64) -> text:
+    if kind == 6:
+        return ""
+    val kn: text = tok_kind_name(kind)
+    if keyword_lookup(kn) == kind:
+        return kn
+    return ""
+
+fn _is_digit_led_path_segment_lexeme(lexeme: text) -> bool:
+    if lexeme.len() == 0:
+        return false
+    if not is_digit(lexeme[0:1]):
+        return false
+    var i: i64 = 1
+    while i < lexeme.len():
+        if not is_ident_char(lexeme[i:i + 1]):
+            return false
+        i = i + 1
+    true
+
+fn _is_adjacent_path_segment_continuation(lexeme: text) -> bool:
+    if lexeme.len() == 0:
+        return false
+    var i: i64 = 0
+    while i < lexeme.len():
+        if not is_ident_char(lexeme[i:i + 1]):
+            return false
+        i = i + 1
+    true
+
+fn _is_digit_led_dotted_lexeme(lexeme: text) -> bool:
+    if lexeme.len() == 0:
+        return false
+    var part_len: i64 = 0
+    var i: i64 = 0
+    while i < lexeme.len():
+        val ch = lexeme[i:i + 1]
+        if ch == ".":
+            if part_len == 0:
+                return false
+            part_len = 0
+        elif part_len == 0:
+            if not is_digit(ch):
+                return false
+            part_len = 1
+        else:
+            if not is_ident_char(ch):
+                return false
+            part_len = part_len + 1
+        i = i + 1
+    part_len > 0
+
+fn consume_use_path_segment() -> text:
+    """Consume one identifier, keyword, or digit-led module-path segment.
+
+    Preserves exact source spelling (including leading zeros) for numeric-led
+    directories such as `03_system`, `00`, `03.04_system`, and `1e_exp`.
+    """
+    val kind = par_kind_get()
+    if kind == TOK_IDENT:
+        val seg = par_text_get()
+        _last_use_segment_end = lex_token_end_get()
+        parser_advance()
+        return seg
+    val kw: text = use_kw_segment_text(kind)
+    if kw != "":
+        _last_use_segment_end = lex_token_end_get()
+        parser_advance()
+        return kw
+    val is_num_or_err = (kind == TOK_INT_LIT or kind == TOK_SUFFIXED_INT or
+        kind == TOK_FLOAT_LIT or kind == TOK_SUFFIXED_FLOAT or kind == TOK_ERROR)
+    if not is_num_or_err:
+        return ""
+    val raw = lex_source_slice(lex_token_start_get(), lex_token_end_get())
+    val valid_start = if kind == TOK_FLOAT_LIT or kind == TOK_SUFFIXED_FLOAT:
+        _is_digit_led_dotted_lexeme(raw)
+    else:
+        _is_digit_led_path_segment_lexeme(raw)
+    if not valid_start:
+        return ""
+    var seg = raw
+    var last_end = lex_token_end_get()
+    _last_use_segment_end = last_end
+    parser_advance()
+    while lex_token_start_get() == last_end:
+        val next_k = par_kind_get()
+        val next_allowed = (next_k == TOK_IDENT or next_k == TOK_INT_LIT or
+            next_k == TOK_SUFFIXED_INT or next_k == TOK_ERROR or
+            use_kw_segment_text(next_k) != "")
+        if not next_allowed:
+            break
+        val next_raw = lex_source_slice(lex_token_start_get(), lex_token_end_get())
+        if not _is_adjacent_path_segment_continuation(next_raw):
+            break
+        seg = seg + next_raw
+        last_end = lex_token_end_get()
+        _last_use_segment_end = last_end
+        parser_advance()
+    seg
+
+fn parse_use_decl() -> i64:
+    _parser_last_use_was_wildcard = false
+    # Keep original source provenance through every return route. Lexer
+    # offsets are char indexes; decl spans are BYTE offsets (lex_source_byte_offset)
+    # like every other module-level declaration span.
+    # The following token may already be lexed after parser_advance; its end
+    # must never become the import's editable boundary.
+    val import_start = lex_token_start_get()
+    val import_line = par_line_get()
+    val import_column = par_col_get()
+    var import_end = lex_token_end_get()
+    parser_advance()
+    # Check for 'use lazy' modifier
+    var is_lazy = 0
+    if par_kind_get() == 194:
+        is_lazy = 1
+        import_end = lex_token_end_get()
+        parser_advance()
+    # Handle relative imports: use .X or use ..X
+    var module_path: text = ""
+    if par_kind_get() == TOK_DOTDOTDOT:
+        import_end = lex_token_end_get()
+        parser_advance()
+        module_path = "..."
+    elif par_kind_get() == 165:
+        import_end = lex_token_end_get()
+        parser_advance()
+        module_path = ".."
+        if par_kind_get() == 164:
+            import_end = lex_token_end_get()
+            parser_advance()
+            module_path = "..."
+    elif par_kind_get() == 164:
+        import_end = lex_token_end_get()
+        parser_advance()
+        module_path = "."
+
+    # Parse module path: a.b.c
+    val first_seg = consume_use_path_segment()
+    if first_seg != "":
+        if module_path != "":
+            module_path = module_path + first_seg
+        else:
+            module_path = first_seg
+        import_end = _last_use_segment_end
+    elif module_path == "":
+        module_path = par_text_get()
+        import_end = lex_token_end_get()
+        parser_expect(TOK_IDENT)
+    while true:
+        val sep_kind = par_kind_get()
+        val is_dot_sep: bool = sep_kind == TOK_DOT
+        val is_domain_sep: bool = sep_kind == TOK_MINUS or sep_kind == TOK_SLASH
+        if not (is_dot_sep or is_domain_sep):
+            break
+        import_end = lex_token_end_get()
+        parser_advance()
+        var sep_text = "."
+        if sep_kind == TOK_MINUS:
+            sep_text = "-"
+        elif sep_kind == TOK_SLASH:
+            sep_text = "/"
+        if is_dot_sep:
+            # Check for {name1, name2} import list
+            if par_kind_get() == 142:
+                break
+            if par_kind_get() == 140:
+                break
+            # Wildcard import: use X.*
+            if par_kind_get() == 62:
+                _parser_last_use_was_wildcard = true
+                import_end = lex_token_end_get()
+                parser_advance()
+                parser_note_use_import(module_path, [], true)
+                val wc_result = decl_use_import(module_path, [], flat_span_new(lex_source_byte_offset(import_start), lex_source_byte_offset(import_end), import_line, import_column))
+                if is_lazy == 1:
+                    decl_set_lazy(wc_result)
+                return wc_result
+        val next_seg = consume_use_path_segment()
+        if next_seg != "":
+            module_path = module_path + sep_text + next_seg
+            import_end = _last_use_segment_end
+        else:
+            module_path = module_path + sep_text + par_text_get()
+            import_end = lex_token_end_get()
+            parser_expect(TOK_IDENT)
+        # Check for trailing * without dot: use ffi.io*
+        if par_kind_get() == 62:
+            _parser_last_use_was_wildcard = true
+            import_end = lex_token_end_get()
+            parser_advance()
+            parser_note_use_import(module_path, [], true)
+            val wc2_result = decl_use_import(module_path, [], flat_span_new(lex_source_byte_offset(import_start), lex_source_byte_offset(import_end), import_line, import_column))
+            if is_lazy == 1:
+                decl_set_lazy(wc2_result)
+            return wc2_result
+
+    # Optional import list: .{name1, name2} or .(name1, name2)
+    var imported_names: [text] = []
+    val has_brace: bool = par_kind_get() == 142
+    val has_paren: bool = par_kind_get() == 140
+    val has_import_list: bool = has_brace or has_paren
+    if has_import_list:
+        import_end = lex_token_end_get()
+        parser_advance()
+        while true:
+            val at_c1: bool = par_kind_get() == 143
+            val at_c2: bool = par_kind_get() == 141
+            val at_c: bool = at_c1 or at_c2
+            if at_c:
+                break
+            if par_kind_get() == 190:
+                break
+            val kw_name: text = use_kw_segment_text(par_kind_get())
+            val is_name_tok: bool = par_kind_get() == 6 or kw_name != ""
+            if is_name_tok:
+                var orig_name = par_text_get()
+                if kw_name != "":
+                    orig_name = kw_name
+                import_end = lex_token_end_get()
+                parser_advance()
+                # Support aliasing: name as alias
+                val is_as: bool = par_kind_get() == TOK_KW_AS
+                val as_text: bool = true
+                val has_as: bool = is_as and as_text
+                if has_as:
+                    import_end = lex_token_end_get()
+                    parser_advance()  # consume "as"
+                    val alias_name = par_text_get()
+                    import_end = lex_token_end_get()
+                    parser_advance()  # consume alias
+                    imported_names.push(orig_name + ":" + alias_name)
+                else:
+                    imported_names.push(orig_name)
+            if par_kind_get() == 160:
+                import_end = lex_token_end_get()
+                parser_advance()
+            elif not is_name_tok:
+                # Termination witness. The loop above is unbounded (it used to
+                # be `for i in 0..10000`, which capped an import list at 10000
+                # commas), so every pass must retire at least one token or the
+                # parser hangs. The break guards cover `}`, `)` and EOF, and
+                # the is_name_tok arm consumes the name; this arm covers
+                # everything else -- e.g. `use a.{*}` -- by consuming the
+                # unexpected token as error recovery. Under the old counted
+                # form the same input silently span out the bound instead.
+                import_end = lex_token_end_get()
+                parser_advance()
+        # Consume closing ) or }
+        val is_rb: bool = par_kind_get() == 143
+        val is_rp: bool = par_kind_get() == 141
+        val is_close: bool = is_rb or is_rp
+        if is_close:
+            import_end = lex_token_end_get()
+            parser_advance()
+
+    # Support module-level alias: use foo.bar as baz  (no import list)
+    if imported_names.len() == 0 and par_kind_get() == TOK_KW_AS:
+        import_end = lex_token_end_get()
+        parser_advance()  # consume "as"
+        val mod_alias = par_text_get()
+        import_end = lex_token_end_get()
+        parser_advance()  # consume alias name
+        imported_names.push(module_path + ":" + mod_alias)
+        module_path = module_path
+
+    parser_note_use_import(module_path, imported_names, false)
+    val use_result = decl_use_import(module_path, imported_names, flat_span_new(lex_source_byte_offset(import_start), lex_source_byte_offset(import_end), import_line, import_column))
+    if is_lazy == 1:
+        decl_set_lazy(use_result)
+    use_result
+
+export parse_use_decl, use_kw_segment_text, last_use_was_wildcard, consume_use_path_segment

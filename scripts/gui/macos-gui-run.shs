@@ -1,0 +1,93 @@
+#!/bin/sh
+set -eu
+
+_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+_hs_root=$(CDPATH= cd -- "$_dir/../.." && pwd)
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$_hs_root/scripts/lib/host.shs"
+
+_root=$_hs_root
+_root_override=0
+_mode=run
+
+_usage() {
+  cat <<'EOF'
+Usage: scripts/gui/macos-gui-run.shs [--help|-h] [--root <dir>] [--self-test] [<app.spl|app.smf> [args...]]
+
+Options:
+  --help, -h     Show this help message and exit 0 (cross-platform)
+  --root <dir>   Override repository root used to locate scripts/gui/gui-run.shs
+  --self-test    Verify the macOS .app bundle / Aqua WindowServer launcher contract (cross-platform)
+EOF
+}
+
+_self_test() {
+  _gui_run="$_root/scripts/gui/gui-run.shs"
+  if [ ! -f "$_gui_run" ] || [ ! -s "$_gui_run" ]; then
+    printf 'FAIL — macos-gui-run.shs contract self-test: missing or empty gui-run.shs (%s)\n' "$_gui_run"
+    return 1
+  fi
+  for _pattern in \
+    'SimpleGui.app' \
+    'Info.plist' \
+    'CFBundleExecutable' \
+    'CFBundlePackageType' \
+    'LSEnvironment' \
+    'open -n' \
+    'find_window_owner_pid' \
+    'System Events' \
+    'strict_evidence' \
+    'window_owner_pid'
+  do
+    if ! grep -Fq "$_pattern" "$_gui_run"; then
+      printf 'FAIL — macos-gui-run.shs contract self-test: missing contract marker %s (%s)\n' "$_pattern" "$_gui_run"
+      return 1
+    fi
+  done
+  printf 'PASS — macos-gui-run.shs contract self-test (%s)\n' "$_gui_run"
+  return 0
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --help|-h)
+      _usage
+      exit 0
+      ;;
+    --root)
+      if [ $# -lt 2 ] || [ -z "${2:-}" ]; then
+        printf 'ERROR — macos-gui-run.shs: --root requires a directory argument\n' >&2
+        exit 2
+      fi
+      _root=$2
+      _root_override=1
+      shift 2
+      ;;
+    --self-test)
+      _mode=self_test
+      shift
+      ;;
+    --)
+      shift
+      break
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+
+if [ "$_mode" = self_test ]; then
+  _self_test
+  exit $?
+fi
+
+_host_os=$(host_os) || _host_os=unknown
+if [ "$_host_os" != macos ]; then
+  printf 'ERROR — macos-gui-run.shs requires host_os=macos (got %s)\n' "$_host_os" >&2
+  exit 2
+fi
+
+if [ "$_root_override" = 1 ]; then
+  exec bash "$_root/scripts/gui/gui-run.shs" "$@"
+fi
+exec bash "$_dir/gui-run.shs" "$@"

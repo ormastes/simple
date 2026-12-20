@@ -1,0 +1,163 @@
+# @cover src/lib/nogc_sync_mut/io/file_ops.spl 60%
+"""# SCV and Rendering File-Read Byte Contract
+
+## Overview
+
+This executable system specification pins the byte-level contract of the two
+canonical file-read entry points in `src/lib/nogc_sync_mut/io/file_ops.spl`:
+`file_read_bytes` returns `[u8]` and `file_read_bytes_i64` returns the same
+bytes in `[i64]` form without sign extension above `0x7F`. Both SCV content
+hashing and TrueType font rendering rely on exact agreement across all byte
+values `0..255`.
+
+**Requirements:** doc/03_plan/sys_test/scv_render_file_read_coverage.md
+**Plan:** doc/03_plan/sys_test/scv_render_file_read_coverage.md
+**Design:** doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
+**Research:** doc/01_research/infra/sspec/modern_sspec_typed_evidence_research_2026-08-08.md
+
+## Examples
+
+```simple
+val bytes = file_read_bytes(path)
+val raw = file_read_bytes_i64(path)
+```
+
+## Verification and Troubleshooting
+
+- All scenarios write isolated scratch fixtures under `get_temp_dir()` via
+  `secure_temp_dir` (and read the in-repo `Bungee-Regular.ttf` font asset),
+  comparing real byte captures through `capture_file` and closed `oracle_spec`.
+- A failure for byte values above `0x7F` indicates sign extension in the `[i64]`
+  read path.
+"""
+
+use std.spec.{describe, it, expect, step, fail}
+use std.common.spec.evidence.model.{
+    check_exact, oracle_spec, EvidenceStatus, canonical_evidence, evidence_node_at
+}
+use std.common.spec.evidence.evidence_comparator.{compare_evidence}
+use std.common.spec.evidence.format.file_capture.{file_capture_to_evidence}
+use std.nogc_sync_mut.spec.evidence.format.file_capture_io.{capture_file}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.file_ops.{
+    file_read_bytes, file_read_bytes_i64, file_write_bytes, file_read_text,
+    file_exists, secure_temp_dir
+}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+
+fn font_asset() -> text:
+    "assets/fonts/google-fonts/ofl/bungee/Bungee-Regular.ttf"
+
+fn all_byte_values() -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < 256:
+        out.push((i & 0xFF).to_u8())
+        i = i + 1
+    out
+
+fn prepare_scratch_bytes() -> (text, text, [u8]):
+    val dir = secure_temp_dir(get_temp_dir(), "scv-ioread-").unwrap()
+    val path = "{dir}/bytes.bin"
+    val payload = all_byte_values()
+    if not file_write_bytes(path, payload):
+        fail("precondition failed: could not write scratch fixture {path}")
+    (dir, path, payload)
+
+# @manual_section: Byte Contract
+describe "stdlib file-read byte contract":
+    # @manual: show
+    # @req REQ-IOREAD-001
+    # @capture(binary)
+    # @troubleshooting(symptom: "bytes 0..255 fixture fails to write or loses high-bit bytes", fix: "check file_write_bytes and file_read_bytes in src/lib/nogc_sync_mut/io/file_ops.spl")
+    it "should return identical unsigned and i64 bytes without sign extension across 0..255":
+        step("Write all 256 byte values 0..255 into an isolated scratch file")
+        val (dir, path, payload) = prepare_scratch_bytes()
+        expect(payload.len()).to_equal(256)
+
+        step("Read the fixture via file_read_bytes and file_read_bytes_i64 and verify exact agreement")
+        val bytes = file_read_bytes(path)
+        val raw = file_read_bytes_i64(path)
+        var mismatches = 0
+        var negatives = 0
+        var disagreements = 0
+        var i = 0
+        while i < 256:
+            if bytes[i].to_i64() != i:
+                mismatches = mismatches + 1
+            if raw[i] < 0:
+                negatives = negatives + 1
+            if bytes[i].to_i64() != (raw[i] & 0xFF):
+                disagreements = disagreements + 1
+            i = i + 1
+
+        val cap = capture_file(path)
+        val ev = canonical_evidence("file_read_contract", "scv.ioread.bytes", [
+            evidence_node_at("scv.ioread.bytes.exists", if cap.exists: "true" else: "false", 0),
+            evidence_node_at("scv.ioread.bytes.size", "{cap.size_bytes}", 1),
+            evidence_node_at("scv.ioread.bytes.mismatches", "{mismatches}", 2),
+            evidence_node_at("scv.ioread.bytes.negatives", "{negatives}", 3),
+            evidence_node_at("scv.ioread.bytes.disagreements", "{disagreements}", 4)
+        ])
+        expect(compare_evidence(ev, oracle_spec("scv.ioread.bytes", [
+            check_exact("scv.ioread.bytes.exists", "true"),
+            check_exact("scv.ioread.bytes.size", "256"),
+            check_exact("scv.ioread.bytes.mismatches", "0"),
+            check_exact("scv.ioread.bytes.negatives", "0"),
+            check_exact("scv.ioread.bytes.disagreements", "0")
+        ])).status).to_equal(EvidenceStatus.passed)
+        dir_remove_all(dir)
+
+# @manual_section: Rendering Read Path
+describe "rendering font read byte contract":
+    # @manual: show
+    # @req REQ-IOREAD-004
+    # @capture(binary)
+    # @troubleshooting(symptom: "font asset missing or leading sfnt header corrupted", fix: "verify assets/fonts/google-fonts/ofl/bungee/Bungee-Regular.ttf exists and file_read_bytes preserves leading bytes")
+    it "should preserve the sfnt version bytes of a real font":
+        step("Confirm the in-repo TrueType font asset exists and read its leading sfnt bytes")
+        if not file_exists(font_asset()):
+            fail("precondition failed: missing font asset " + font_asset())
+        val font = file_read_bytes(font_asset())
+        expect(font.len()).to_be_greater_than(4)
+
+        val ev = canonical_evidence("font_read_contract", "scv.ioread.sfnt", [
+            evidence_node_at("scv.ioread.sfnt.b0", "{font[0].to_i64()}", 0),
+            evidence_node_at("scv.ioread.sfnt.b1", "{font[1].to_i64()}", 1),
+            evidence_node_at("scv.ioread.sfnt.b2", "{font[2].to_i64()}", 2),
+            evidence_node_at("scv.ioread.sfnt.b3", "{font[3].to_i64()}", 3)
+        ])
+        expect(compare_evidence(ev, oracle_spec("scv.ioread.sfnt", [
+            check_exact("scv.ioread.sfnt.b0", "0"),
+            check_exact("scv.ioread.sfnt.b1", "1"),
+            check_exact("scv.ioread.sfnt.b2", "0"),
+            check_exact("scv.ioread.sfnt.b3", "0")
+        ])).status).to_equal(EvidenceStatus.passed)
+
+# @manual_section: Cross-API Agreement
+describe "text and byte read agreement":
+    # @manual: show
+    # @req REQ-IOREAD-006
+    # @capture(text)
+    # @troubleshooting(symptom: "text and byte read families disagree on ASCII payload", fix: "check file_read_text and file_read_bytes")
+    it "should report the same ASCII content through both read families":
+        step("Write ASCII bytes SCV and read back through both text and byte APIs")
+        val dir = secure_temp_dir(get_temp_dir(), "scv-ioread-ascii-").unwrap()
+        val ascii_path = "{dir}/ascii.txt"
+        var ascii: [u8] = [83u8, 67u8, 86u8]
+        if not file_write_bytes(ascii_path, ascii):
+            fail("precondition failed: could not write " + ascii_path)
+        val as_text = file_read_text(ascii_path)
+        val as_bytes = file_read_bytes(ascii_path)
+
+        val ev = canonical_evidence("ascii_read_agreement", "scv.ioread.ascii", [
+            evidence_node_at("scv.ioread.ascii.text", as_text, 0),
+            evidence_node_at("scv.ioread.ascii.len", "{as_bytes.len()}", 1),
+            evidence_node_at("scv.ioread.ascii.b0", "{as_bytes[0].to_i64()}", 2)
+        ])
+        expect(compare_evidence(ev, oracle_spec("scv.ioread.ascii", [
+            check_exact("scv.ioread.ascii.text", "SCV"),
+            check_exact("scv.ioread.ascii.len", "3"),
+            check_exact("scv.ioread.ascii.b0", "83")
+        ])).status).to_equal(EvidenceStatus.passed)
+        dir_remove_all(dir)

@@ -1,0 +1,76 @@
+"""
+# Physics2 World3D Capsule-OBB, Plane, Raycast & Capsule Sweep Unit Tests
+
+Verifies quaternion-rotated OBB narrowphase (`collide_capsule_obb_3d`),
+infinite plane narrowphase (`collide_capsule_plane_3d`), dynamic OBB raycast
+(`raycast_world3d`), and capsule sweep (`sweep_capsule_world3d`) on PhysicsWorld3D.
+"""
+
+use std.spec.{describe, it, expect}
+use std.common.engine.ids.{NodeId, RawHandle}
+use std.common.math.{math_abs, math_sqrt}
+use std.nogc_sync_mut.engine.physics.config.{default_physics_config_3d}
+use std.nogc_sync_mut.engine.physics.world3d.{PhysicsWorld3D}
+use std.nogc_sync_mut.engine.physics.narrowphase.capsule3d.{collide_capsule_obb_3d, collide_capsule_plane_3d}
+use std.nogc_sync_mut.engine.physics.world3d_queries.{raycast_world3d, sweep_capsule_world3d}
+
+fn _nid(i: i64) -> NodeId:
+    NodeId(raw: RawHandle.new(i, 1))
+
+describe "PhysicsWorld3D capsule narrowphase and queries":
+    it "detects capsule contact against a 45-degree rotated OBB ramp and separates cleanly":
+        # 45 deg rotation around Z: q = (cos(pi/8), 0, 0, sin(pi/8)) = (0.9238795, 0, 0, 0.3826834)
+        val qw = 0.9238795325
+        val qz = 0.3826834324
+        # Ramp centered at (0, 0, 0), half_extents (2.0, 0.25, 1.0)
+        # Top surface along local +Y normal is rotated (-sin(45), cos(45), 0) = (-0.7071, 0.7071, 0)
+        # Distance from box center to top face = 0.25; capsule (r=0.35, hh=0.5) bottom at (0, 0.5, 0) - 0.5 = 0.0 -> touches ramp
+        val c = collide_capsule_obb_3d(
+            0.0, 0.85, 0.0, 0.35, 0.5,
+            0.0, 0.0, 0.0, 2.0, 0.25, 1.0,
+            qw, 0.0, 0.0, qz
+        )
+        expect(c.has_contact).to_equal(true)
+        expect(c.penetration > 0.0).to_equal(true)
+        # Normal should point up and left roughly (-0.707, +0.707, 0)
+        expect(c.normal_y > 0.5).to_equal(true)
+        expect(c.normal_x < -0.5).to_equal(true)
+
+    it "detects capsule-vs-plane contact and ignores separated capsules":
+        val miss = collide_capsule_plane_3d(0.0, 2.0, 0.0, 0.35, 0.5, 0.0, 1.0, 0.0, 0.0)
+        expect(miss.has_contact).to_equal(false)
+
+        val hit = collide_capsule_plane_3d(0.0, 0.7, 0.0, 0.35, 0.5, 0.0, 1.0, 0.0, 0.0)
+        expect(hit.has_contact).to_equal(true)
+        # bottom center y = 0.7 - 0.5 = 0.2, radius 0.35 -> penetration = 0.15
+        expect(math_abs(hit.penetration - 0.15) < 0.001).to_equal(true)
+        expect(math_abs(hit.normal_y - 1.0) < 0.001).to_equal(true)
+
+    it "updates world raycast bounds when resize_box_collider mutates an authoritative collider":
+        var w = PhysicsWorld3D.create(default_physics_config_3d())
+        val deck = _nid(1)
+        val _ = w.add_static_body(deck, 0.0, 0.25, -9.0)
+        val _ = w.add_box_collider(deck, 2.5, 0.5, 1.5) # 5m wide (x in [-2.5, 2.5])
+
+        val before_hit = raycast_world3d(w, 3.2, 5.0, -9.0, 0.0, -1.0, 0.0, 10.0, NodeId.invalid())
+        expect(before_hit.has_hit).to_equal(false)
+
+        val resized = w.resize_box_collider(deck, 3.5, 0.5, 1.5) # 7m wide (x in [-3.5, 3.5])
+        expect(resized).to_equal(true)
+
+        val after_hit = raycast_world3d(w, 3.2, 5.0, -9.0, 0.0, -1.0, 0.0, 10.0, NodeId.invalid())
+        expect(after_hit.has_hit).to_equal(true)
+        expect(after_hit.node_id.to_index()).to_equal(1)
+        expect(math_abs(after_hit.point_y - 0.75) < 0.01).to_equal(true)
+
+    it "sweeps a capsule cleanly down onto a static platform":
+        var w = PhysicsWorld3D.create(default_physics_config_3d())
+        val floor_id = _nid(2)
+        val _ = w.add_static_body(floor_id, 0.0, -0.5, 0.0)
+        val _ = w.add_box_collider(floor_id, 5.0, 0.5, 5.0) # top y = 0.0
+
+        # Capsule r=0.35, hh=0.5 -> bottom of capsule starts at y = 3.0 - 0.85 = 2.15 above y=0
+        val sweep = sweep_capsule_world3d(w, 0.0, 3.0, 0.0, 0.35, 0.5, 0.0, -1.0, 0.0, 5.0, NodeId.invalid())
+        expect(sweep.has_hit).to_equal(true)
+        expect(sweep.node_id.to_index()).to_equal(2)
+        expect(math_abs(sweep.distance - 2.15) < 0.05).to_equal(true)

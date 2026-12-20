@@ -1,0 +1,49 @@
+#!/bin/sh
+# Pins the Windows branch of scripts/setup/llvm-toolchain-env.shs: after
+# activation the llvm-mingw (GNU-target) bin dir must precede the MSVC-target
+# LLVM bin dir on PATH, so a bare `clang` targets windows-gnu while CC stays
+# clang-cl. Bug: windows_llvm_activation_msvc_clang_shadows_llvm_mingw_i686_2026-11-22.
+#
+#   sh scripts/check/check-llvm-env-mingw-precedence.shs --selftest
+#
+# Fixtures use stub compilers in a temp dir; no real toolchain is touched.
+# Verdict is the last stdout line: PASS (0) / FAIL (1) / ERROR (2).
+set -u
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd) || { echo "ERROR - cannot resolve repo root"; exit 2; }
+[ "${1:-}" = --selftest ] || { echo "usage: $0 --selftest"; echo "ERROR - nothing was checked"; exit 2; }
+
+tmp=$(mktemp -d) || { echo "ERROR - mktemp failed"; exit 2; }
+trap 'rm -rf "$tmp"' EXIT INT TERM
+mkstub() { mkdir -p "$1/bin"; printf '#!/bin/sh\necho "%s"\n' "$3" >"$1/bin/$2"; chmod 755 "$1/bin/$2"; }
+msvc="$tmp/msvc"; mingw="$tmp/home/.simple/toolchains/llvm-mingw-20260922-ucrt-x86_64"
+mkstub "$msvc" clang-cl.exe "clang version 23.1.1"
+mkstub "$msvc" clang "x86_64-pc-windows-msvc"
+mkstub "$mingw" clang "x86_64-w64-windows-gnu"
+
+checked=0; failed=0
+# activate <label> <expected-substring> [ENV=VAL ...]; reports bare `clang -dumpmachine`.
+activate() {
+  label=$1; want=$2; shift 2
+  got=$(env -i PATH=/usr/bin:/bin HOME="$tmp/home" SIMPLE_LLVM_WIN_ROOT_23="$msvc" "$@" \
+    sh -c '
+      host_os() { echo windows; }
+      host_path_native() { echo "$1"; }
+      host_path_posix() { echo "$1"; }
+      . "'"$root"'/scripts/setup/llvm-toolchain-env.shs" || exit 9
+      clang -dumpmachine') || { echo "FAIL - $label: activation exited nonzero"; failed=$((failed+1)); checked=$((checked+1)); return; }
+  checked=$((checked+1))
+  case "$got" in
+    *"$want"*) echo "ok   - $label -> $got" ;;
+    *) echo "FAIL - $label: wanted *$want*, got '$got'"; failed=$((failed+1)) ;;
+  esac
+}
+activate "auto-discovery under HOME" windows-gnu
+activate "SIMPLE_LLVM_MINGW_ROOT override" windows-gnu SIMPLE_LLVM_MINGW_ROOT="$mingw"
+activate "LLVM_MINGW_ROOT override" windows-gnu LLVM_MINGW_ROOT="$mingw"
+# Negative control: with no llvm-mingw anywhere the MSVC clang is all there is,
+# proving the fixture can tell the two apart.
+activate "control: no llvm-mingw" windows-msvc HOME="$tmp/empty"
+
+[ "$checked" -gt 0 ] || { echo "ERROR - nothing was checked"; exit 2; }
+if [ "$failed" -eq 0 ]; then echo "PASS - $checked fixture(s) checked, 0 failed"; exit 0; fi
+echo "FAIL - $checked fixture(s) checked, $failed failed"; exit 1
