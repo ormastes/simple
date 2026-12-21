@@ -78,6 +78,15 @@ fixture. Its [hosted required check](https://github.com/ormastes/simple/actions/
 passed structural trace enforcement, then exited `1` with 27 passing controls
 and one failing zero-execution refusal. The correct verifier passed all 28
 controls with the same fixture. The deliberate PR closed without merging.
+The [rename-only J03 control](https://github.com/ormastes/simple/pull/19004)
+kept the queue trace declaration unchanged and moved one governed architecture
+document without changing its bytes. The [hosted required check](https://github.com/ormastes/simple/actions/runs/50699830825)
+at `9ea791aa8e0f02bd8651dc927824310d32d38b45` exited `1` with `TRACE-REF`
+and `R-DANGLING-REF`, naming the old path and the existing declaration. The
+draft closed unmerged. The [release fix](https://github.com/ormastes/simple/pull/19003)
+passed its separate healthy run on the same base. Release has no GitHub merge
+queue configured. The combined `merge_group` candidate still has offline
+fixture coverage.
 The [integration required check](https://github.com/ormastes/simple/actions/runs/50690451139)
 passed all 28 controls at `de1d9a9cc3c8`. Its final freshness check refused the
 candidate because the release base advanced during validation. The separate
@@ -418,6 +427,17 @@ sources. Choose a new evidence directory to retain toolchain, source and
 binary hashes, harnesses, shared libraries and raw logs. The run tested an
 evidence path containing a space and rejected paths containing line breaks
 before creating output.
+
+The full phase-2 GPU loader ABI fixture also passed on integration revision
+`35898081b0ea58f67a5124bf7ba122197d422f25` with Ubuntu Clang 18.1.3 on WSL
+`x86_64-pc-linux-gnu`. Run `CC=clang sh scripts/check/check-phase2-gpu-loader-abi.shs "$fresh_evidence_dir"`
+with a writable `TMPDIR`. The fixture linked the C runtime owners and verified
+CUDA and Vulkan provider forwarding and unavailable-provider behavior. The
+`loader-check` SHA-256 was
+`c0da16b59d6dda90ba1b3d26bd24e6d1c7cdfb5ce742a3bdfae65f31977f6939`.
+The log SHA-256 was `e36bc056da5e1982805240b05d6ccfec0b0e5c475d1690b192f45d0794b80844`.
+The providers were fixture libraries. Live GPU execution and Simple hot-swap
+qualification remain pending.
 
 ```sh
 CC=clang-18 TMPDIR=/dev/shm sh scripts/check/check-gpu-provider-unload-load-race.shs "$new_evidence_dir"
