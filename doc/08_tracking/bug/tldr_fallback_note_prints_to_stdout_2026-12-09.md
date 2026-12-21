@@ -66,3 +66,11 @@ base tree 1/3 (tag on stdout ahead of `USER-FIRST`), fixed tree 3/3, on both
 
 Not done: a Stage 2 run. Stage 2 bakes the compiler in, so checking it needs
 a fresh Stage 2 built from this tree; none was built for this change.
+
+## Wave N2 verification (2026-12-21, HELD `verification_pending`)
+
+- Source check confirms all three `[tldr-fallback]` diagnostic sites use `eprint` (`tldr_summary_v1.spl:83`, `driver_unit_tldr_imports_v1.spl:445`, `driver_tldr_import_route_v1.spl:539`).
+- `test/01_unit/compiler/driver/module_tldr_lexical_sections_spec.spl`: 11/11 PASS (rc=0, interpreter).
+- Direct run of `test/fixtures/tldr_fallback_stderr/probe.spl`: rc=0; stdout `USER-FIRST row=true counted=1` (no tag); stderr `[tldr-fallback] module=probe.fallback_mod reason=unsupported:print("x")`.
+- `test/01_unit/compiler/driver/tldr_fallback_note_stderr_spec.spl`: 0/3 FAIL (rc=1) — `semantic: ambiguous call to 'env_get': 4 co-compiled definitions` under frozen seed (harness ambiguity, not stdout fallback regression).
+- Held pending rebuilt Stage 2/3/4 interpret CLI verification of `test/04_smoke/selfhosted_interp_seek_argv_probe.spl` and resolution of the `env_get` ambiguity in the spec. Evidence: `doc/08_tracking/evidence/wave_n2_p2_p3_seed_vp_2026-12-21.md`.
