@@ -385,6 +385,46 @@ and its transcript. Retain the ELF digest, simulator version, exact
 `sim.status` and raw log for each run. The simulator must exit zero and supply
 consistent acceptance markers.
 
+### Live QEMU and GDB read and detach on an RV32 fixture
+
+The [QEMU probe fix](https://github.com/ormastes/simple/pull/19322)
+checks the full GDB batch status, exact address and word, and ordered
+detach marker before accepting a read. Its 15 offline controls include a
+valid-looking result followed by GDB exit 37. Replay them on Linux with a
+fresh directory.
+
+```sh
+sh scripts/check/tests/rv32-nvme-fw-in-loop-receipt-test.shs \
+  --qemu-probes "$fresh_absolute_evidence_dir"
+```
+
+A separate live run at source `441691619e8d03fffd4b5fdcc644e70437c5d3c2`
+used the landed shell helper and its unedited GDB command function on
+Ubuntu WSL2 Linux x86-64. QEMU 8.2.2 loaded an ELF32 RV32IMA ILP32 assembly
+fixture built by LLVM 18.1.3. GNU GDB multiarch 15.1 read
+`0x13579bdf` at `0x80100050 <fixture_word>` and explicitly detached from
+the target. The GDB batch, shell probe and QEMU teardown all returned
+zero. There were zero listeners before and after the run in its private
+network namespace. The isolated read and teardown took 0.72 s and peaked at
+50,368 KiB RSS. Preparation used private writable scratch under `/dev/shm`.
+
+The retained replay, fixture, tool fingerprints and transcripts are under
+`C:/dev/wt/langref-probes/astra-qemu-gdb-live-44169161`. Start with its
+`REPLAY.md`, which pins the source archive and available private GDB
+launcher. The fixture ELF SHA-256 is
+`bdb1e7f57571bb3e5c95656c70578dbb02a5f755b75f366ad0fa1cfdf5f65a07`.
+The manifest SHA-256 is
+`63099cc53f02f41aaa1fdab284b521ab0290737186cbddb60fc5600d33ea8bb4`.
+
+This accepts the GDB transport and transcript for the assembly fixture.
+For actual NVMe commands, run the landed firmware gate with a separately
+source-admitted QEMU-host ELF and the matching pinned GNU GDB launcher.
+
+```sh
+FW_ELF="$admitted_qemu_host_elf" NM=/usr/lib/llvm-18/bin/llvm-nm \
+  GDB="$admitted_gdb" sh scripts/qemu/qemu_rv32_nvme_fw_in_loop.shs
+```
+
 ### Linux RV32 NVMe host AXI fault and reset simulation
 
 At release source `313a25ede67b75781995b9f66cf900d0af60995a`, the stock RV32
