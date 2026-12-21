@@ -29,6 +29,7 @@ power-cut evidence remains in the system spec and may not be inferred here.
 """
 
 use std.spec.*
+use std.fs_driver.block_device.{BlockDevice}
 use os.kernel.fs.fat32_atomic_replace.*
 use std.common.crypto.crc32.{crc32c}
 
@@ -77,6 +78,52 @@ fn _payload(images: [Fat32ReplaceImage]) -> [u8]:
     out
 
 use std.spec.step
+
+var g_journal_fault_seen: bool = false
+var g_journal_writes: i64 = 0
+
+class JournalReadFault:
+    newer: i64
+    fault_lba: u64
+    short_read: bool
+
+impl BlockDevice for JournalReadFault:
+    fn sector_size() -> u32:
+        512u32
+
+    me fn read_sector(lba: u64) -> Result<[u8], text>:
+        if lba == self.fault_lba:
+            g_journal_fault_seen = true
+            if self.short_read:
+                return Ok([0u8])
+            return Err("journal read fault")
+        if lba == 2u64:
+            return Ok(fat32_atomic_replace_provisioned_descriptor())
+        val payload = _sector(5u8)
+        if lba == 17u64 or lba == 25u64:
+            return Ok(payload)
+        if lba == 16u64 or lba == 24u64:
+            val bank = if lba == 16u64: 0 else: 1
+            val state = if bank == self.newer: Fat32ReplaceState.Committed else: Fat32ReplaceState.Done
+            val generation = if bank == self.newer: 10u64 else: 9u64
+            val image = fat32_replace_image(100u64, payload).unwrap()
+            val record = _record(bank, generation, [image], state)
+            return Ok(fat32_replace_encode_header(record, crc32c(payload)).unwrap())
+        Err("unexpected journal access")
+
+    me fn write_sector(lba: u64, data: [u8]) -> Result<bool, text>:
+        g_journal_writes = g_journal_writes + 1
+        Err("unexpected journal write")
+
+fn _expect_journal_io(newer: i64, fault_lba: u64, short_read: bool):
+    g_journal_fault_seen = false
+    g_journal_writes = 0
+    val dev: BlockDevice = JournalReadFault(newer: newer, fault_lba: fault_lba, short_read: short_read)
+    val result = fat32_atomic_replace_recover_device(dev, 4096u32, 32u32, 32u32, 32u32, 2u32, 4000u32, 96u32, 1u32, 2u32)
+    expect(g_journal_fault_seen).to_equal(true)
+    expect(result.is_err()).to_equal(true)
+    expect(result.unwrap_err()).to_equal(Fat32ReplaceError.Io)
+    expect(g_journal_writes).to_equal(0)
 
 describe "FAT32 RecoverableReplaceV1":
     describe "FAR-001: same-sector coalescing":
@@ -216,3 +263,17 @@ describe "FAT32 RecoverableReplaceV1":
             val caps = Given_provisioned_replace_journal()
             expect(caps.level).to_equal(AtomicReplaceRecoveryLevel.RecoverableReplaceV1)
             expect(caps.same_volume_only).to_equal(true)
+
+    describe "FAR-003 journal read errors":
+        it "an unreadable committed payload blocks fallback to the older DONE bank":
+            # @req: REQ-OS-KERNEL-001
+            step("Fail the newest payload in each bank position")
+            _expect_journal_io(0, 17u64, false)
+            _expect_journal_io(1, 25u64, true)
+
+        it "descriptor and header failures stop recovery before publication":
+            # @req: REQ-OS-KERNEL-001
+            step("Reject descriptor I/O errors and truncated bank headers")
+            _expect_journal_io(0, 2u64, false)
+            _expect_journal_io(0, 16u64, true)
+            _expect_journal_io(1, 24u64, true)
