@@ -142,21 +142,27 @@ test('dispatcher receipt pins the reviewed submodule and grants no acceptance cr
     assert(fields.includes('dispatcher_sha256: "' + digest + '"'));
 });
 
-test('dispatcher TAP requires exactly three unskipped cases', () => {
-    const preamble = 'TAP version 13\n# Verified native CLI synthetic format fixture\n' +
-        '# Subtest: first\nok 1 - first\n  ---\n  duration_ms: 1\n  ...\n' +
-        '# Subtest: second\nok 2 - second\n# Subtest: third\nok 3 - third\n1..3\n';
+test('dispatcher TAP requires the three pinned unskipped cases in order', () => {
+    const first = 'native artifact dispatch preserves argv, cwd, streams and status for one hop';
+    const second = 'native artifact dispatch requires an explicit absolute host';
+    const third = 'native artifact dispatch checks the operation before the host';
     const footer = '# tests 3\n# pass 3\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n';
-    const passing = preamble + footer;
+    const transcript = names => 'TAP version 13\n# Verified native CLI synthetic format fixture\n' +
+        names.map((name, index) => '# Subtest: ' + name + '\nok ' + (index + 1) + ' - ' + name +
+            '\n  ---\n  duration_ms: 1\n  ...\n').join('') + '1..3\n' + footer;
+    const passing = transcript([first, second, third]);
     assert.equal(adapter.transportPassed(0, passing), true);
     assert.equal(adapter.transportPassed(1, passing), false);
     for (const invalid of ['', footer, passing.replace('TAP version 13', 'TAP version 12'),
         passing.replace('1..3\n', ''), passing.replace('1..3\n', '1..3\n1..3\n'),
-        passing.replace('ok 2 - second', 'not ok 2 - second'),
-        passing.replace('ok 3 - third', 'ok 3 - third\nnot ok 4 - unexpected'),
-        passing.replace('ok 2 - second', 'ok 1 - second'),
-        passing.replace('ok 1 - first', 'ok 1 - first # SKIP'),
-        passing.replace('ok 2 - second', 'ok 2 - second # TODO later'),
+        passing.replace('ok 2 - ' + second, 'not ok 2 - ' + second),
+        passing.replace('ok 3 - ' + third, 'ok 3 - ' + third + '\nnot ok 4 - unexpected'),
+        passing.replace('ok 2 - ' + second, 'ok 1 - ' + second),
+        transcript([first + ' # SKIP', second, third]),
+        transcript([first, second + ' # TODO later', third]),
+        transcript([first, 'native artifact dispatch checks an unrelated operation', third]),
+        transcript([second, first, third]),
+        transcript([first, first, third]),
         passing.replace('tests 3', 'tests 0'), passing.replace('skipped 0', 'skipped 1'),
         passing.replace('todo 0', 'todo 1'), passing + '# pass 3\n', passing + '# pass invalid\n',
         passing.replace('# cancelled 0\n', '')]) {
