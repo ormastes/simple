@@ -21,8 +21,14 @@ use nogc_sync_mut.database.core.{
 use std.io_runtime.{dir_list_or_empty, is_dir, dir_create_all}
 use nogc_sync_mut.database.query
 use std.convert (try_parse_int)
+use std.common.bug.closure_gate_v1.{BackendIdV1, BugClosureDispositionV1, BugClosureKindV1, BugClosureReceiptV1, BugClosureVerdictV1,
+    BugIdV1, BugRunEvidenceV1, SnapshotDigestV1, TestCaseIdV1, bug_closure_disposition_kind_v1,
+    bug_closure_disposition_parse_v1, bug_closure_disposition_text_v1}
+use std.common.traceability.git_changeset_freshness_v1.{git_oid_parse_v1}
+use std.common.traceability.test_query.{TestRunId}
 use nogc_sync_mut.database.atomic.{FileLock}
-use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_exists}
+use nogc_sync_mut.database.wal.{WalEntryType, wal_entry_from_line, wal_entry_to_line}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_exists, file_read_regular_no_follow_bounded}
 use std.io_runtime.{read_file_text_result}
 use std.nogc_sync_mut.database.csm_seal.{csm_verify, csm_load_body, csm_strip_legacy_header, csm_seal_add, csm_seal_prune, csm_writer_algo, CSM_MISSING, CSM_CORRUPT}
 use nogc_sync_mut.database.checker.{DbIssue, check_duplicate_ids, check_valid_column,
@@ -65,6 +71,7 @@ use nogc_sync_mut.database.tracking_classification.{
 }
 export BugSeverity, BugStatus, Bug, BugStats, BugDatabase
 export BugFixClaim, bug_fix_claim_columns
+export BugVerifiedFixEvidenceV1, BugVerifiedFixOrdinalV1, BugVerifiedFixHistoryV1, bug_lifecycle_snapshot_v1
 export load_bug_database, load_bug_database_checked
 export merge_bug_database_shards_checked, bug_database_from_sdn
 export bug_shard_dir, create_bug_database
@@ -167,12 +174,15 @@ fn _bug_is_misplaced_log_row(cur_table: text, trimmed: text) -> bool:
 # `bug_scope`, or `bug_fix_claims`, relocate ONLY those 3-column log rows into
 # `bug_investigation_logs` after `.csm` verification so the frozen file stays
 # untouched on disk.
-fn _bug_load_sdn_checked(path: text) -> SdnDatabase?:
-    if val Some(fast) = SdnDatabase.load(path):
+fn _bug_load_sdn_checked(path: text, retain: bool = false) -> SdnDatabase?:
+    if val Some(fast) = SdnDatabase.load_snapshot(path, retain):
         return Some(fast)
     if not file_exists(path):
         return None
-    val raw_res = read_file_text_result(path)
+    val raw_res = if retain:
+        file_read_regular_no_follow_bounded(path, 500 * 1024 * 1024)
+    else:
+        read_file_text_result(path)
     val raw_content = match raw_res:
         case Ok(content): content
         case Err(_): return None
@@ -239,6 +249,18 @@ fn _bug_load_sdn_checked(path: text) -> SdnDatabase?:
             db.tables["bug_investigation_logs"] = reloc_table
     else:
         return None
+    # The historical parser doesn't replay a WAL. Only record an eligible
+    # snapshot when it can bind the original parsed bytes and journal.
+    if retain:
+        val journal_path = path + ".wal"
+        if not file_exists(journal_path):
+            db._published_snapshot = Some(raw_content)
+        else:
+            match file_read_regular_no_follow_bounded(journal_path, 1048576):
+                case Ok(journal):
+                    db._published_snapshot = Some(raw_content)
+                    db._snapshot_wal = Some(journal)
+                case Err(_): pass
     db.modified = false
     Some(db)
 
@@ -259,14 +281,12 @@ pub fn merge_bug_database_shards_checked(mut db: SdnDatabase, path: text) -> Res
     val shard_dir = bug_shard_dir(path)
     if not is_dir(shard_dir):
         return Ok(bug_database_from_sdn(db))
-    val merge_error = _bug_merge_shards(db, shard_dir)
-    if merge_error != "":
-        return Err(merge_error)
-    Ok(BugDatabase(db: db, shard_dir: shard_dir, shard_baseline: _bug_shard_contents(db, shard_dir)))
+    val observed = _bug_merge_shards(db, shard_dir)?
+    Ok(BugDatabase(db: db, shard_dir: shard_dir, shard_baseline: _bug_shard_contents(db, shard_dir), shard_observed: observed))
 
 # Wrap an in-memory SdnDatabase in single-file mode (fixtures, snapshots).
 pub fn bug_database_from_sdn(db: SdnDatabase) -> BugDatabase:
-    BugDatabase(db: db, shard_dir: "", shard_baseline: {})
+    BugDatabase(db: db, shard_dir: "", shard_baseline: {}, shard_observed: {})
 
 # ============================================================================
 # Per-bug shards — doc/05_design/infra/tracking/bug_db_shards.md
@@ -282,7 +302,7 @@ fn bug_shard_tables() -> [text]:
      "bug_environments", "bug_token_usage", "bug_closure",
      "bug_classification", "bug_scope_selectors", "bug_affected_components",
      "bug_acceptance", "bug_effort", "bug_acceptance_receipts",
-     "bug_disposition", "bug_blockers"]
+     "bug_disposition", "bug_blockers", "bug_verified_fix_history"]
 
 fn bug_shard_dir(path: text) -> text:
     val parts = path.replace("\\", "/").split("/")
@@ -297,6 +317,89 @@ fn bug_shard_dir(path: text) -> text:
 
 fn bug_shard_path(shard_dir: text, id: text) -> text:
     shard_dir + "/" + id + ".sdn"
+
+pub struct BugVerifiedFixEvidenceV1:
+    receipt: BugClosureReceiptV1
+    previous_state: SnapshotDigestV1
+    closed_at: text
+    reproducer: TestCaseIdV1
+    prevention: TestCaseIdV1
+    pre_fix_run: TestRunId
+    post_fix_runs: [TestRunId]
+    required_backends: [BackendIdV1]
+
+pub struct BugVerifiedFixOrdinalV1:
+    value: i64
+
+pub struct BugVerifiedFixHistoryV1:
+    ordinal: BugVerifiedFixOrdinalV1
+    evidence: BugVerifiedFixEvidenceV1
+
+val BUG_VERIFIED_FIX_HISTORY = "bug_verified_fix_history"
+
+fn _bug_verified_fix_columns() -> [text]:
+    ["bug_id", "close_ordinal", "previous_state", "closed_at", "fix_revision", "disposition",
+     "reproducer", "prevention", "pre_fix_run", "post_fix_runs", "required_backends"]
+
+pub fn bug_lifecycle_snapshot_v1(bug: Bug) -> SnapshotDigestV1:
+    val status = status_to_storage_string(bug.status)
+    SnapshotDigestV1(value: "{status}:{bug.updated_at}")
+
+fn _bug_fix_list_item(value: text) -> bool:
+    value != "" and _bug_append_field_safe(value) and not value.contains("\t")
+
+fn _bug_verified_fix_row(evidence: BugVerifiedFixEvidenceV1, ordinal: i64) -> Result<SdnRow, text>:
+    val receipt = evidence.receipt
+    if receipt.verdict != BugClosureVerdictV1.Allowed or receipt.kind != BugClosureKindV1.VerifiedFix or
+            receipt.run_evidence != BugRunEvidenceV1.Observed or receipt.findings.len() != 0 or
+            bug_closure_disposition_kind_v1(receipt.disposition) != BugClosureKindV1.VerifiedFix:
+        return Err("closure receipt is not an allowed observed fix")
+    if git_oid_parse_v1(receipt.head.value).is_err() or evidence.reproducer.value == evidence.prevention.value:
+        return Err("invalid verified fix source revision or case selection")
+    if not _bug_fix_list_item(evidence.pre_fix_run.value) or evidence.post_fix_runs.len() == 0 or evidence.required_backends.len() == 0:
+        return Err("verified fix requires pre-fix and post-fix runs and backends")
+    var post_runs: [text] = []
+    for run in evidence.post_fix_runs:
+        if not _bug_fix_list_item(run.value) or run.value == evidence.pre_fix_run.value or post_runs.contains(run.value):
+            return Err("invalid verified fix post-fix run identity")
+        post_runs.push(run.value)
+    var backends: [text] = []
+    for backend in evidence.required_backends:
+        if not _bug_fix_list_item(backend.value):
+            return Err("invalid verified fix backend identity")
+        backends.push(backend.value)
+    val columns = _bug_verified_fix_columns()
+    val values = [receipt.bug_id.value, ordinal.to_text(), evidence.previous_state.value, evidence.closed_at,
+        receipt.head.value, bug_closure_disposition_text_v1(receipt.disposition), evidence.reproducer.value,
+        evidence.prevention.value, evidence.pre_fix_run.value, post_runs.join("\t"), backends.join("\t")]
+    val row = SdnRow.empty()
+    for i in 0..columns.len():
+        if values[i] == "" or not _bug_append_field_safe(values[i]):
+            return Err("verified fix history cannot represent " + columns[i])
+        row.set(columns[i], values[i])
+    Ok(row)
+
+fn _bug_verified_fix_record(row: SdnRow, ordinal: i64) -> Result<BugVerifiedFixHistoryV1, text>:
+    if (row.get("close_ordinal") ?? "") != ordinal.to_text():
+        return Err("invalid verified fix history ordinal")
+    val disposition = match bug_closure_disposition_parse_v1(row.get("disposition") ?? ""):
+        case Some(found): found
+        case None: return Err("invalid verified fix history disposition")
+    val receipt = BugClosureReceiptV1(bug_id: BugIdV1(value: row.get("bug_id") ?? ""), disposition: disposition,
+        verdict: BugClosureVerdictV1.Allowed, kind: BugClosureKindV1.VerifiedFix, run_evidence: BugRunEvidenceV1.Observed,
+        head: SnapshotDigestV1(value: row.get("fix_revision") ?? ""), findings: [])
+    var runs: [TestRunId] = []
+    for id in (row.get("post_fix_runs") ?? "").split("\t"):
+        runs.push(TestRunId(value: id))
+    var backends: [BackendIdV1] = []
+    for name in (row.get("required_backends") ?? "").split("\t"):
+        backends.push(BackendIdV1(value: name))
+    val evidence = BugVerifiedFixEvidenceV1(receipt: receipt, previous_state: SnapshotDigestV1(value: row.get("previous_state") ?? ""),
+        closed_at: row.get("closed_at") ?? "", reproducer: TestCaseIdV1(value: row.get("reproducer") ?? ""),
+        prevention: TestCaseIdV1(value: row.get("prevention") ?? ""), pre_fix_run: TestRunId(value: row.get("pre_fix_run") ?? ""),
+        post_fix_runs: runs, required_backends: backends)
+    val _valid = _bug_verified_fix_row(evidence, ordinal)?
+    Ok(BugVerifiedFixHistoryV1(ordinal: BugVerifiedFixOrdinalV1(value: ordinal), evidence: evidence))
 
 fn _bug_row_id(row: SdnRow) -> text:
     match row.get("id"):
@@ -344,10 +447,14 @@ fn _bug_remove_rows_batch(mut db: SdnDatabase, ids: Dict<text, bool>):
             table.rows = kept
             db.tables[name] = table
 
-# Merge every shard into `db`, shards in C-sorted filename order so the merged
-# view (and every report generated from it) is deterministic. Returns "" on
-# success, else the reason (fail-closed).
-fn _bug_merge_shards(mut db: SdnDatabase, shard_dir: text) -> text:
+struct _BugShardSnapshot:
+    sdn: text?
+    wal: text?
+
+# Keep the physical snapshot that produced each shard's rows, alongside
+# the separate logical baseline used to decide which bugs are dirty.
+fn _bug_merge_shards(mut db: SdnDatabase, shard_dir: text) -> Result<Dict<text, _BugShardSnapshot>, text>:
+    var observed: Dict<text, _BugShardSnapshot> = {}
     var names: [text] = []
     for entry in dir_list_or_empty(shard_dir):
         val base = _bug_basename(entry)
@@ -362,21 +469,22 @@ fn _bug_merge_shards(mut db: SdnDatabase, shard_dir: text) -> text:
     _bug_remove_rows_batch(db, shard_ids)
     for name in names:
         val id = name.slice(0, name.byte_len() - 4)
-        val shard_opt = _bug_load_sdn_checked(bug_shard_path(shard_dir, id))
+        val shard_opt = _bug_load_sdn_checked(bug_shard_path(shard_dir, id), true)
         val shard = match shard_opt:
             case Some(value): value
-            case None: return "bug shard {name}: unreadable, corrupt or stale #sdn-crc32 seal"
+            case None: return Err("bug shard {name}: unreadable, corrupt or stale #sdn-crc32 seal")
+        observed[id] = _BugShardSnapshot(sdn: shard._published_snapshot, wal: shard._snapshot_wal)
         for (tname, t) in shard.tables:
             val typed: SdnTable = t
             if not allowed_tables.contains(tname):
-                return "bug shard {name}: unknown table {tname}"
+                return Err("bug shard {name}: unknown table {tname}")
             for row in typed.rows:
                 val rid = _bug_row_id(row)
                 if rid != id:
-                    return "bug shard {name}: row id '{rid}' does not match the shard id (duplicate or misplaced bug row)"
+                    return Err("bug shard {name}: row id '{rid}' does not match the shard id (duplicate or misplaced bug row)")
             var target: SdnTable = if db.tables.contains_key(tname): db.tables[tname] else: SdnTable.new(tname, typed.columns)
             if target.columns != typed.columns:
-                return "bug shard {name}: columns of {tname} differ from the legacy table"
+                return Err("bug shard {name}: columns of {tname} differ from the legacy table")
             var rows = target.rows
             for row in typed.rows:
                 rows.push(row)
@@ -387,7 +495,7 @@ fn _bug_merge_shards(mut db: SdnDatabase, shard_dir: text) -> text:
             var table: SdnTable = db.tables[name]
             table.rebuild_index()
             db.tables[name] = table
-    ""
+    Ok(observed)
 
 # One in-memory shard database per bug id (one pass over all tables).
 fn _bug_shard_dbs(db: SdnDatabase, shard_dir: text) -> Dict<text, SdnDatabase>:
@@ -474,10 +582,61 @@ pub fn create_bug_database(path: text) -> BugDatabase:
 
     bug_database_from_sdn(db)
 
+fn _bug_wal_is_idle(journal: text) -> bool:
+    if journal.trim() == "":
+        return true
+    val normalized = journal.replace("\r\n", "\n")
+    val lines = normalized.split("\n")
+    if lines.len() < 2 or lines[0] != "#wal-version:2":
+        return false
+    match wal_entry_from_line(lines[1]):
+        case Some(entry):
+            entry.entry_type == WalEntryType.Checkpoint and entry.table_name == "" and entry.row_key == "" and
+                entry.data == "" and normalized == "#wal-version:2\n" + wal_entry_to_line(entry)
+        case None: false
+
+fn _bug_publish_shard(mut shard: SdnDatabase, observed: _BugShardSnapshot?) -> _BugShardSnapshot?:
+    if val previous = observed:
+        if previous.sdn.is_none() or not _bug_wal_is_idle(previous.wal ?? ""):
+            return None
+        shard._published_snapshot = previous.sdn
+        shard._snapshot_wal = previous.wal
+    val body = shard.serialized_content()
+    var data_lock = FileLock.for_file(shard.path)
+    if not data_lock.try_acquire(5000):
+        return None
+    var journal_lock = FileLock.for_file(shard.path + ".wal")
+    if not journal_lock.try_acquire(5000):
+        data_lock.release()
+        return None
+    # Fresh shard objects have no WAL writer. The owner compares the
+    # original bytes and seals the replacement under both leases.
+    val published = shard.publish_snapshot_locked(body)
+    journal_lock.release()
+    data_lock.release()
+    if not published:
+        return None
+    Some(_BugShardSnapshot(sdn: Some(body), wal: shard._snapshot_wal))
+
+fn _bug_close_edit_table(table: SdnTable, id: BugIdV1) -> SdnTable:
+    var rows: [SdnRow] = []
+    for raw in table.rows:
+        val row: SdnRow = raw
+        if _bug_row_id(row) == id.value:
+            var detached = row.copy()
+            detached._version = row._version
+            rows.push(detached)
+        else:
+            rows.push(row)
+    var editable = SdnTable(name: table.name, columns: table.columns, rows: rows, index: {})
+    editable.rebuild_index()
+    editable
+
 class BugDatabase:
     db: SdnDatabase
     shard_dir: text                    # "" => single-file mode
-    shard_baseline: Dict<text, text>   # bug id -> sealed shard payload at load
+    shard_baseline: Dict<text, text>   # bug id -> logical rows at load
+    shard_observed: Dict<text, _BugShardSnapshot>
 
     fn available_bug_tables() -> [text]:
         var tables: [text] = []
@@ -1021,14 +1180,83 @@ class BugDatabase:
         )
         self.update_bug(id, resolved)
 
+    fn verified_fix_history(id: BugIdV1) -> Result<[BugVerifiedFixHistoryV1], text>:
+        val table = match self.db.get_table(BUG_VERIFIED_FIX_HISTORY):
+            case Some(found): found
+            case None: return Ok([])
+        if table.columns != _bug_verified_fix_columns():
+            return Err("invalid verified fix history columns")
+        var history: [BugVerifiedFixHistoryV1] = []
+        for row in table.rows:
+            if _bug_row_id(row) == id.value:
+                val record = _bug_verified_fix_record(row, history.len() + 1)?
+                history.push(record)
+        Ok(history)
+
+    # Stage a verified receipt and Closed state, then publish them in one file.
+    me resolve_verified_fix(evidence: BugVerifiedFixEvidenceV1) -> Result<(), text>:
+        val id = evidence.receipt.bug_id
+        val bug = match self.get_bug(id.value):
+            case Some(found): found
+            case None: return Err("verified fix bug is absent")
+        if not bug.valid or self.has_valid_closed_row(id.value):
+            return Err("verified fix target is no longer an active bug")
+        if bug_lifecycle_snapshot_v1(bug).value != evidence.previous_state.value:
+            return Err("verified fix bug state changed")
+        val history = self.verified_fix_history(id)?
+        val row = _bug_verified_fix_row(evidence, history.len() + 1)?
+
+        val current_table = self.find_bug_table_name(id.value)
+        val closed_table = self.target_table_name(BugStatus.Closed)
+        var changed_tables = [current_table, BUG_VERIFIED_FIX_HISTORY]
+        if closed_table != current_table:
+            changed_tables.push(closed_table)
+        val was_modified = self.db.modified
+        var originals: Dict<text, SdnTable> = {}
+        # Stage only the affected tables in independent containers.
+        for name in changed_tables:
+            if val original = self.db.get_table(name):
+                originals[name] = original
+                self.db.tables[name] = _bug_close_edit_table(original, id)
+
+        var table = self.db.get_table(BUG_VERIFIED_FIX_HISTORY) ?? SdnTable.new(BUG_VERIFIED_FIX_HISTORY, _bug_verified_fix_columns())
+        val result: Result<(), text> = if not table.add_row(row):
+            Err("could not stage verified fix history")
+        elif not self.resolve_bug(id.value, evidence.closed_at):
+            Err("could not stage verified fix status")
+        else:
+            self.db.set_table(BUG_VERIFIED_FIX_HISTORY, table)
+            if self._save(Some(id)): Ok(()) else: Err("could not publish verified fix status and history")
+        if result.is_err():
+            for name in changed_tables:
+                if val original = originals.get(name):
+                    self.db.tables[name] = original
+                else:
+                    self.db.tables.remove(name)
+            self.db.modified = was_modified
+        result
+
     # Save to disk. Single-file mode rewrites the file; shard mode leaves the
     # legacy file frozen and publishes one sealed shard per bug whose rows
     # changed since load, so parallel branches editing different bugs never
     # touch the same file. A bug deleted in memory gets a tombstone shard
     # (strings table only), which the loader reads as "no rows for this id".
     me save() -> bool:
+        self._save(None)
+
+    me _save(only_bug: BugIdV1?) -> bool:
         if self.shard_dir == "":
-            return self.db.save()
+            if only_bug.is_none():
+                return self.db.save()
+            if not _bug_fix_wal_is_checkpointed(self.db.path):
+                return false
+            # Keep the save verdict tied to publication. An unnecessary WAL
+            # checkpoint after success could make a committed fix look failed.
+            val journal = self.db.wal
+            self.db.wal = None
+            val published = self.db.save()
+            self.db.wal = journal
+            return published
         if not dir_create_all(self.shard_dir):
             return false
         val shards = _bug_shard_dbs(self.db, self.shard_dir)
@@ -1041,13 +1269,19 @@ class BugDatabase:
         for (id, _before) in self.shard_baseline:
             if not shards.contains_key(id):
                 touched.push(id)
-        for id in touched:
-            # SdnDatabase.save() seals the shard with its .csm sidecar exactly
-            # like the legacy file (config/check/sdn_seal_policy.sdn lists db/*.sdn).
-            var shard: SdnDatabase = if shards.contains_key(id): shards[id] else: SdnDatabase.new(bug_shard_path(self.shard_dir, id))
-            if not shard.save():
+        if val selected = only_bug:
+            if touched.len() != 1 or touched[0] != selected.value:
                 return false
-            self.shard_baseline[id] = shard.serialized_content()
+        for id in touched:
+            var shard: SdnDatabase = if shards.contains_key(id): shards[id] else: SdnDatabase.new(bug_shard_path(self.shard_dir, id))
+            val committed = match _bug_publish_shard(shard, self.shard_observed.get(id)):
+                case Some(value): value
+                case None: return false
+            self.shard_observed[id] = committed
+            if shards.contains_key(id):
+                self.shard_baseline[id] = committed.sdn ?? ""
+            else:
+                self.shard_baseline.remove(id)
         self.db.modified = false
         true
 
@@ -1397,6 +1631,14 @@ fn _bug_append_id_safe(value: text) -> bool:
     for character in value.chars():
         if not allowed.contains(character): return false
     true
+
+fn _bug_fix_wal_is_checkpointed(path: text) -> bool:
+    val journal_path = path + ".wal"
+    if not file_exists(journal_path):
+        return true
+    match read_file_text_result(journal_path):
+        case Ok(journal): _bug_wal_is_idle(journal)
+        case Err(_): false
 
 fn _bug_append_open_locked(path: text, records: [Bug]) -> bool:
     if records.len() == 0: return false

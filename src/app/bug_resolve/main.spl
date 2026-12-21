@@ -3,12 +3,12 @@
 
 use std.cli.cli_util (get_cli_args)
 use std.cli.log_modes.{parse_log_options, log_options_help, render_progress}
-use nogc_sync_mut.database.bug.{load_bug_database, BugTokenReading, BugTokenCount, BugTokenUsage,
+use nogc_sync_mut.database.bug.{load_bug_database, BugVerifiedFixEvidenceV1, BugTokenReading, BugTokenCount, BugTokenUsage,
     BugTokenProvider, BugTokenSource, BugKnowledgeLink, bug_token_total, bug_token_reading_text,
     bug_token_category_to_string}
 use std.nogc_sync_mut.io.file_ops.{file_exists}
 use std.log.{error}
-use app.bug_resolve.closure_cli.{BugDbPathV1, BugClosureRequestV1, bug_closure_state_of_v1, bug_closure_cli_evaluate, bug_closure_argument_problem_v1, bug_closure_render_v1, bug_closure_parse_required_backends, bug_closure_parse_runs_v1}
+use app.bug_resolve.closure_cli.{BugDbPathV1, BugClosureRequestV1, bug_closure_state_of_v1, bug_closure_cli_evaluate, bug_closure_argument_problem_v1, bug_closure_render_v1, bug_closure_parse_required_backends, bug_closure_parse_runs_v1, bug_closure_verified_fix_evidence_v1}
 use app.bug.closure_gate.{BugIdV1, SnapshotDigestV1, TestCaseIdV1, ClosureRationaleV1, BugClosureDispositionV1, BugClosureKindV1, BugClosureVerdictV1, bug_closure_disposition_parse_v1, bug_closure_disposition_text_v1, bug_closure_disposition_kind_v1, bug_closure_run_evidence_text_v1}
 use app.test_runner_new.test_query_cli.{TestDbFilePath}
 use app.bug.workaround_autoretire.{AutoRetireVerdictV1}
@@ -258,14 +258,22 @@ fn main() -> i64:
         for line in bug_closure_render_v1(evaluation):
             print line
         return 1
+    var fix_evidence: BugVerifiedFixEvidenceV1? = None
     if verified_fix:
+        match bug_closure_verified_fix_evidence_v1(request, evaluation.receipt, timestamp):
+            case Ok(evidence): fix_evidence = Some(evidence)
+            case Err(reason):
+                print "Error: close rejected: {reason}"
+                return 1
         var evidence_log = "close_evidence reproducer={reproducer} prevention={prevention} run_evidence={bug_closure_run_evidence_text_v1(evaluation.receipt.run_evidence)} head={evaluation.receipt.head.value}"
         match selected.pre:
             case Some(before): evidence_log = evidence_log + " pre_fix_run=" + before.value
             case None: pass
         for after in selected.post:
             evidence_log = evidence_log + " post_fix_run=" + after.value
-        db.add_investigation_log(id, evidence_log)
+        if not db.add_investigation_log(id, evidence_log):
+            print "Error: failed to record the verified fix evidence log"
+            return 1
     else:
         db.add_investigation_log(id, "close_disposition disposition={bug_closure_disposition_text_v1(disposition)} kind=non_fix_disposition not_a_verified_fix rationale={rationale}")
 
@@ -290,12 +298,20 @@ fn main() -> i64:
         print "Error: failed to store structured bug token usage"
         return 1
 
-    if not db.resolve_bug(id, timestamp):
-        print "Error: bug '{id}' could not be resolved atomically"
-        return 1
-    if not db.save():
-        print "Error: failed to save bug database"
-        return 1
+    match fix_evidence:
+        case Some(evidence):
+            match db.resolve_verified_fix(evidence):
+                case Ok(_): pass
+                case Err(reason):
+                    print "Error: {reason}"
+                    return 1
+        case None:
+            if not db.resolve_bug(id, timestamp):
+                print "Error: bug '{id}' could not be resolved atomically"
+                return 1
+            if not db.save():
+                print "Error: failed to save bug database"
+                return 1
 
     if log_opts.progress != "summary":
         val progress_line = render_progress(log_opts.progress, 1, 1, "bug-resolve")
