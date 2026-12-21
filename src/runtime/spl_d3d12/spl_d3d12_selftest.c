@@ -136,6 +136,9 @@ int main(void) {
     CHECK(sub_id > 0, "submit_batch failed");
     CHECK(spl_d3d12_wait_submission(sub_id) == SPL_D3D12_SUBMISSION_COMPLETED, "wait_submission failed");
     CHECK(spl_d3d12_retire_submission(sub_id) == SPL_D3D12_SUBMISSION_RETIRED, "retire_submission failed");
+    CHECK(spl_d3d12_poll_submission(sub_id) == SPL_D3D12_SUBMISSION_RETIRED, "retired submission poll failed");
+    CHECK(spl_d3d12_wait_submission(sub_id) == SPL_D3D12_SUBMISSION_RETIRED, "retired submission wait failed");
+    CHECK(spl_d3d12_retire_submission(sub_id) == SPL_D3D12_SUBMISSION_RETIRED, "repeated retire failed");
     printf("[d3d12-selftest] submission lifecycle PASSED\n");
 
     /* Compute PSO + Dispatch (u0 RWStructuredBuffer<uint> + b0 DrawParams) */
