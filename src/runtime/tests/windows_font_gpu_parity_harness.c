@@ -232,12 +232,17 @@ static uint32_t reference_pixel(const Draw *draw, int x, int y, uint32_t dst) {
 
 static int compare(const char *opencl, size_t cl_length, const char *hlsl, size_t dx_length) {
     cl_device_id device = NULL;
+    unsigned transparent_destinations = 0, opaque_destinations = 0;
     CHECK(physical_dxgi() && opencl_init(&device));
     CHECK(report_module(L"OpenCL.dll") && report_module(L"nvopencl.dll") && report_module(L"spl_directx.dll"));
     for (size_t c = 0; c < sizeof(draws) / sizeof(draws[0]); c++) {
         uint32_t initial[DW * DH], cl_pixels[DW * DH] = {0}, dx_pixels[DW * DH] = {0};
         unsigned changed = 0, untouched = 0, visible = 0, transparent = 0, partial = 0;
         for (unsigned i = 0; i < DW * DH; ++i) initial[i] = UINT32_C(0x10303030) + i * UINT32_C(0x05070302);
+        if (c == 0) {
+            initial[2 * DW] |= UINT32_C(0xff000000);
+            initial[2 * DW + 1] &= UINT32_C(0x00ffffff);
+        }
         CHECK(run_opencl(device, opencl, cl_length, &draws[c], initial, cl_pixels));
         CHECK(run_directx(hlsl, dx_length, &draws[c], initial, dx_pixels));
         for (int y = 0; y < DH; y++) {
@@ -253,7 +258,13 @@ static int compare(const char *opencl, size_t cl_length, const char *hlsl, size_
                     }
                     if (expected != initial[i] && (expected >> 24) < 255u) partial++;
                 }
-                if (expected != initial[i]) ++changed; else ++untouched;
+                if (expected != initial[i]) {
+                    changed++;
+                    if ((initial[i] >> 24) == 0u) transparent_destinations++;
+                    if ((initial[i] >> 24) == 255u) opaque_destinations++;
+                } else {
+                    untouched++;
+                }
                 printf("pixel=%s,%d,%d,%08x,%08x,%08x\n", draws[c].name, x, y, expected, cl_pixels[i], dx_pixels[i]);
                 CHECK(cl_pixels[i] == expected && dx_pixels[i] == expected);
             }
@@ -263,6 +274,8 @@ static int compare(const char *opencl, size_t cl_length, const char *hlsl, size_
         printf("font_coverage=%s clipped=%u transparent=%u partial=%u\n",
                draws[c].name, QW * QH - visible, transparent, partial);
     }
+    CHECK(transparent_destinations > 0 && opaque_destinations > 0);
+    printf("font_destination_alpha=transparent:%u opaque:%u\n", transparent_destinations, opaque_destinations);
     CHECK(report_module(L"d3d11.dll") && report_module(L"dxgi.dll") && report_module(L"d3dcompiler_47.dll"));
     CHECK(FreeLibrary(opencl_module));
     return 1;
