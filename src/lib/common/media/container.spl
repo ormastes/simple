@@ -900,6 +900,101 @@ pub fn bmff_decode_tfdt(box: BmffBox) -> Result<BmffDecodeTime, text>:
         return Ok(BmffDecodeTime(track_ticks: _read_u64_be(data, 4)))
     Err("bmff: unsupported tfdt version")
 
+pub struct BmffRunSampleLimit:
+    value: i64
+
+pub struct BmffRunDataOffset:
+    bytes: i64
+
+pub struct BmffCompositionOffset:
+    track_ticks: i64
+
+pub struct BmffRunSample:
+    duration: Option<BmffSampleDuration>
+    size: Option<BmffSampleSize>
+    flags: Option<BmffSampleFlags>
+    composition_offset: Option<BmffCompositionOffset>
+
+pub struct BmffTrackRun:
+    data_offset: Option<BmffRunDataOffset>
+    first_sample_flags: Option<BmffSampleFlags>
+    samples: [BmffRunSample]
+
+fn _bmff_sign_extend_i32(value: i64) -> i64:
+    if value >= 2147483648:
+        return value - 4294967296
+    value
+
+pub fn bmff_decode_trun(box: BmffBox, limit: BmffRunSampleLimit) -> Result<BmffTrackRun, text>:
+    """Read a bounded run without resolving track defaults or absolute sample offsets."""
+    val data = box.payload
+    if box.box_type != "trun" or data.len() < 8:
+        return Err("bmff: expected a complete trun header")
+    val version = data[0]
+    if version > 1u8:
+        return Err("bmff: unsupported trun version")
+    val flags = _read_u32_be(data, 0) & 0xFFFFFF
+    if (flags & 0xFFF0FA) != 0:
+        return Err("bmff: unsupported trun flags")
+    val count = _read_u32_be(data, 4)
+    if count > limit.value:
+        return Err("bmff: trun sample count exceeds budget")
+    val has_data_offset = (flags & 1) != 0
+    val has_first_flags = (flags & 4) != 0
+    val has_duration = (flags & 0x100) != 0
+    val has_size = (flags & 0x200) != 0
+    val has_flags = (flags & 0x400) != 0
+    val has_composition = (flags & 0x800) != 0
+    if has_first_flags and (has_flags or count == 0):
+        return Err("bmff: invalid trun first-sample flags")
+
+    var header_size: i64 = 8
+    if has_data_offset:
+        header_size = header_size + 4
+    if has_first_flags:
+        header_size = header_size + 4
+    var sample_width: i64 = 0
+    for present in [has_duration, has_size, has_flags, has_composition]:
+        if present:
+            sample_width = sample_width + 4
+    if data.len() != header_size + count * sample_width:
+        return Err("bmff: invalid trun payload size for its flags and sample count")
+
+    var cursor: i64 = 8
+    var offset: Option<BmffRunDataOffset> = None
+    var first_flags: Option<BmffSampleFlags> = None
+    if has_data_offset:
+        offset = Some(BmffRunDataOffset(bytes: _bmff_sign_extend_i32(_read_u32_be(data, cursor))))
+        cursor = cursor + 4
+    if has_first_flags:
+        first_flags = Some(BmffSampleFlags(bits: _read_u32_be(data, cursor)))
+        cursor = cursor + 4
+    var samples: [BmffRunSample] = []
+    var index: i64 = 0
+    while index < count:
+        var duration: Option<BmffSampleDuration> = None
+        var size: Option<BmffSampleSize> = None
+        var sample_flags: Option<BmffSampleFlags> = None
+        var composition: Option<BmffCompositionOffset> = None
+        if has_duration:
+            duration = Some(BmffSampleDuration(track_ticks: _read_u32_be(data, cursor)))
+            cursor = cursor + 4
+        if has_size:
+            size = Some(BmffSampleSize(bytes: _read_u32_be(data, cursor)))
+            cursor = cursor + 4
+        if has_flags:
+            sample_flags = Some(BmffSampleFlags(bits: _read_u32_be(data, cursor)))
+            cursor = cursor + 4
+        if has_composition:
+            var ticks = _read_u32_be(data, cursor)
+            if version == 1u8:
+                ticks = _bmff_sign_extend_i32(ticks)
+            composition = Some(BmffCompositionOffset(track_ticks: ticks))
+            cursor = cursor + 4
+        samples.push(BmffRunSample(duration: duration, size: size, flags: sample_flags, composition_offset: composition))
+        index = index + 1
+    Ok(BmffTrackRun(data_offset: offset, first_sample_flags: first_flags, samples: samples))
+
 pub fn bmff_encode_box(
     box_type: text,
     payload: [u8],
