@@ -1757,28 +1757,29 @@ trait Resource:
 
 ### defer Statement
 
-Schedule cleanup to run at scope exit:
+Single-line `defer expression` schedules an action for scope exit. In this
+interpreter example, two actions run in reverse registration order when the
+function finishes normally. [Interpreter defer SSpec](../../../test/01_unit/compiler/interpreter/defer_question_mark_prevention_spec.spl)
+
+```sdoctest:tag=example-defer-lifo
+>>> fn record_event(message: text):
+...     print message
+>>> fn leave_scope():
+...     defer record_event("first")
+...     defer record_event("second")
+...     record_event("body")
+>>> leave_scope()
+body
+second
+first
+```
+
+This illustrative file-cleanup pattern uses the same single-line form.
 
 ```text
 val file = File.open("data.txt")?
-defer file.close()           # Runs when scope exits
+defer file.close()
 # ... use file ...
-# close() called automatically here
-```
-
-Multiple defers run in LIFO order:
-
-```text
-val a = open_a()
-defer close_a()  # Third
-
-val b = open_b()
-defer close_b()  # Second
-
-val c = open_c()
-defer close_c()  # First
-
-# Order: close_c, close_b, close_a
 ```
 
 ### with Statement for Resources
