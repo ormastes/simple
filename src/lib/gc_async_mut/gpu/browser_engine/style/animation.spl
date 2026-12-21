@@ -28,6 +28,121 @@ class BrowserCssAnimationInstance:
     timing: TimingFunction
     # Finite CSS <number> counts retain their f64 value; -1.0 is infinite.
     iteration_count: f64
+    # `animation-name`, reported as AnimationEvent.animationName.
+    name: text = ""
+
+# Active duration in ms (delay excluded); -1 when the animation is infinite.
+# reason: ms clock values and CSS names mirror the DOM AnimationEvent/TransitionEvent fields (elapsedTime, animationName); engine-internal, no domain type exists
+# @allow(primitive_api)
+pub fn browser_css_animation_total_ms(inst: BrowserCssAnimationInstance) -> i64:
+    if inst.iteration_count < 0.0:
+        return -1
+    (inst.duration_ms.to_f64() * inst.iteration_count).round().to_i64()
+
+# Document-clock time (ms) at which a running finite animation ends; -1 when
+# it never ends on its own (infinite, paused, or zero duration).
+# reason: ms clock values and CSS names mirror the DOM AnimationEvent/TransitionEvent fields (elapsedTime, animationName); engine-internal, no domain type exists
+# @allow(primitive_api)
+pub fn browser_css_animation_end_mono_ms(inst: BrowserCssAnimationInstance, epoch_ms: i64) -> i64:
+    if inst.paused or inst.duration_ms <= 0:
+        return -1
+    val total_ms = browser_css_animation_total_ms(inst)
+    if total_ms < 0:
+        return -1
+    epoch_ms + inst.start_time_ms + inst.delay_ms + total_ms
+
+# One queued CSS animation/transition DOM event. Animations carry the
+# `target_key` (resolved to a node at dispatch); transitions carry `node_id`.
+# reason: ms clock values and CSS names mirror the DOM AnimationEvent/TransitionEvent fields (elapsedTime, animationName); engine-internal, no domain type exists
+# @allow(primitive_api)
+pub class CssFxEvent:
+    target_key: text
+    node_id: i64
+    event_type: text
+    # animationName or propertyName.
+    name: text
+    elapsed_ms: i64
+
+# Event phase of one CSS animation (keyed by target + animation-name, so a
+# pause/resume that moves `start_time_ms` keeps its history).
+# phase: -1 before (no animationstart yet), k >= 0 last reported iteration,
+# -2 after (end reached; animationend is fired by the end-deadline path).
+# reason: ms clock values and CSS names mirror the DOM AnimationEvent/TransitionEvent fields (elapsedTime, animationName); engine-internal, no domain type exists
+# @allow(primitive_api)
+pub class CssAnimEventTrack:
+    key: text
+    target_key: text
+    name: text
+    phase: i64
+    active_ms: i64
+
+# reason: ms clock values and CSS names mirror the DOM AnimationEvent/TransitionEvent fields (elapsedTime, animationName); engine-internal, no domain type exists
+# @allow(primitive_api)
+pub class CssAnimEventStep:
+    events: [CssFxEvent]
+    tracks: [CssAnimEventTrack]
+
+fn _css_anim_event(target_key: text, event_type: text, name: text, elapsed_ms: i64) -> CssFxEvent:
+    CssFxEvent(target_key: target_key, node_id: -1, event_type: event_type, name: name, elapsed_ms: elapsed_ms)
+
+# Sample every instance once at `now_ms` and report animationstart /
+# animationiteration / animationcancel (CSS Animations 2, "event dispatch").
+# At most one iteration event per instance per sample; no iteration event when
+# the sample also reaches the end. Allocation is bounded by instance count.
+# reason: ms clock values and CSS names mirror the DOM AnimationEvent/TransitionEvent fields (elapsedTime, animationName); engine-internal, no domain type exists
+# @allow(primitive_api)
+pub fn browser_css_animation_event_step(
+    instances: [BrowserCssAnimationInstance], tracks: [CssAnimEventTrack],
+    epoch_ms: i64, now_ms: i64
+) -> CssAnimEventStep:
+    var events: [CssFxEvent] = []
+    var next_tracks: [CssAnimEventTrack] = []
+    var seen: Dict<text, bool> = {}
+    var prev_by_key: Dict<text, i64> = {}
+    var ti: i64 = 0
+    while ti < tracks.len():
+        prev_by_key[tracks[ti].key] = ti
+        ti = ti + 1
+    for inst in instances:
+        if inst.name == "" or inst.duration_ms <= 0:
+            continue
+        val key = inst.target_key + "\u001f" + inst.name
+        if seen.contains_key(key):
+            continue
+        seen[key] = true
+        var phase: i64 = -1
+        val prev_index = prev_by_key.get(key) ?? -1
+        if prev_index >= 0:
+            phase = tracks[prev_index].phase
+        val local_ms = if inst.paused: inst.paused_elapsed_ms else: now_ms - (epoch_ms + inst.start_time_ms)
+        val active = local_ms - inst.delay_ms
+        val total_ms = browser_css_animation_total_ms(inst)
+        var active_ms: i64 = if active > 0: active else: 0
+        if total_ms >= 0 and active_ms > total_ms:
+            active_ms = total_ms
+        if active >= 0 and phase != -2:
+            val start_elapsed = if inst.delay_ms < 0: 0 - inst.delay_ms else: 0
+            if total_ms >= 0 and active >= total_ms:
+                if phase == -1:
+                    val clamped = if start_elapsed > total_ms: total_ms else: start_elapsed
+                    events.push(_css_anim_event(inst.target_key, "animationstart", inst.name, clamped))
+                phase = -2
+            else:
+                val iter = active / inst.duration_ms
+                if phase == -1:
+                    events.push(_css_anim_event(inst.target_key, "animationstart", inst.name, start_elapsed))
+                    phase = iter
+                elif iter > phase:
+                    events.push(_css_anim_event(inst.target_key, "animationiteration", inst.name, iter * inst.duration_ms))
+                    phase = iter
+        next_tracks.push(CssAnimEventTrack(
+            key: key, target_key: inst.target_key, name: inst.name,
+            phase: phase, active_ms: active_ms
+        ))
+    for tr in tracks:
+        if not seen.contains_key(tr.key) and tr.phase != -2:
+            events.push(_css_anim_event(tr.target_key, "animationcancel", tr.name, tr.active_ms))
+    CssAnimEventStep(events: events, tracks: next_tracks)
 
 # ---------------------------------------------------------------------------
 # CSS value type — enum matching the examples/browser css_types definition.

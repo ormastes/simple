@@ -1,0 +1,96 @@
+# @cover src/lib/gc_async_mut/web/browser_session_runtime.spl
+# @cover src/lib/gc_async_mut/gpu/browser_engine/style/animation.spl
+"""
+## Purpose and audience
+CSS animation and transition DOM events fired from the one session clock
+(`BrowserSession._tick_css_effects_to`): `animationstart`,
+`animationiteration`, `animationend`, `animationcancel`, `transitionrun`,
+`transitionstart`, `transitionend`, `transitioncancel`, each with
+`animationName`/`propertyName` and `elapsedTime` in seconds. Readers: web
+platform maintainers changing the animation clock or event dispatch.
+## Operator workflow
+bin/simple test test/01_unit/browser_engine/css_animation_events_spec.spl
+## Compatibility and limitations
+Time is virtual: "adv:N" advances N ms in 16 ms frames, "jump:N" advances N ms
+in one `advance_time` call. Listeners registered from page JS only; the
+Simple-script VM listener path does not receive the payload.
+"""
+use std.spec
+use std.gc_async_mut.web.browser_session.{BrowserSession}
+use std.gc_async_mut.web.browser_session_runtime.*
+use std.gc_async_mut.web.browser_session_loading.*
+use std.js.types.js_types.{JsValue}
+
+fn _value_text(v: JsValue) -> text:
+    match v:
+        JsValue.String(s): s
+        JsValue.Number(n): "{n}"
+        JsValue.Undefined: "undefined"
+        _: "[object]"
+
+# @step: Open the page, run each step: a script, "adv:N" (16 ms frames) or "jump:N" (one advance).
+fn run_fx(html: text, steps: [text]) -> text:
+    var session = BrowserSession.new()
+    if val Err(e) = session.open_html("https://fx.test/index.html", html):
+        return "OpenError: {e}"
+    var last = ""
+    var now: i64 = 0
+    for step_src in steps:
+        if step_src.starts_with("adv:"):
+            val target = now + step_src.slice(4, step_src.len()).to_int() ?? 0
+            while now < target:
+                now = now + 16
+                session.advance_time(now)
+        elif step_src.starts_with("jump:"):
+            now = now + step_src.slice(5, step_src.len()).to_int() ?? 0
+            session.advance_time(now)
+        else:
+            match session.eval_script(step_src):
+                Ok(v): last = _value_text(v)
+                Err(e): return "Error: {e}"
+    last
+
+val _ANIM_LOG = r"var a = document.getElementById('a'); var log = []; ['animationstart','animationiteration','animationend','animationcancel'].forEach(function (t) { a.addEventListener(t, function (e) { log.push(e.type + ':' + e.animationName + ':' + e.elapsedTime); }); }); 'set'"
+val _TR_LOG = r"var b = document.getElementById('b'); var log = []; ['transitionrun','transitionstart','transitionend','transitioncancel'].forEach(function (t) { b.addEventListener(t, function (e) { log.push(e.type + ':' + e.propertyName + ':' + e.elapsedTime); }); }); 'set'"
+
+describe "CSS animation events":
+    it "fires start, one iteration and end with elapsedTime per frame":
+        step("Run a 100 ms x2 animation in 16 ms frames")
+        val got = run_fx(r"<style>@keyframes g { from { opacity: 0 } to { opacity: 1 } } #a { animation: g 100ms 2 }</style><div id='a'>x</div>", [
+            _ANIM_LOG, "adv:400", r"log.join(',')"
+        ])
+        expect(got).to_equal("animationstart:g:0,animationiteration:g:0.1,animationend:g:0.2")
+
+    it "fires start then end, no iteration, when one advance skips the whole animation":
+        step("Advance 400 ms in a single call")
+        val got = run_fx(r"<style>@keyframes g { from { opacity: 0 } to { opacity: 1 } } #a { animation: g 100ms 2 }</style><div id='a'>x</div>", [
+            _ANIM_LOG, "jump:400", r"log.join(',')"
+        ])
+        expect(got).to_equal("animationstart:g:0,animationend:g:0.2")
+
+    it "fires animationcancel when the animation is removed while running":
+        step("Remove the animating class after 50 ms")
+        val got = run_fx(r"<style>@keyframes g { from { opacity: 0 } to { opacity: 1 } } .on { animation: g 100ms infinite }</style><div id='a' class='on'>x</div>", [
+            _ANIM_LOG, "adv:48", r"a.className = ''; 'off'", "adv:32",
+            r"log.map(function (s) { return s.split(':').slice(0, 2).join(':'); }).join(',')"
+        ])
+        expect(got).to_equal("animationstart:g,animationcancel:g")
+
+describe "CSS transition events":
+    it "fires run, start and end with propertyName and elapsedTime":
+        step("Change width under a 200 ms transition with a 50 ms delay")
+        val got = run_fx(r"<div id='b' style='width:10px;height:10px;transition:width 200ms linear 50ms'></div>", [
+            _TR_LOG, r"getComputedStyle(b).width; b.style.width = '100px'; 'set'",
+            "adv:400", r"log.join(',')"
+        ])
+        expect(got).to_equal("transitionrun:width:0,transitionstart:width:0,transitionend:width:0.2")
+
+    it "fires transitioncancel when a running transition is retargeted":
+        step("Retarget the width transition halfway through")
+        val got = run_fx(r"<div id='b' style='width:10px;height:10px;transition:width 200ms linear'></div>", [
+            _TR_LOG, r"getComputedStyle(b).width; b.style.width = '100px'; 'set'",
+            "adv:96", r"getComputedStyle(b).width; b.style.width = '50px'; getComputedStyle(b).width; 'retarget'",
+            "adv:400",
+            r"log.map(function (s) { return s.split(':').slice(0, 2).join(':'); }).join(',')"
+        ])
+        expect(got).to_equal("transitionrun:width,transitionstart:width,transitioncancel:width,transitionrun:width,transitionstart:width,transitionend:width")
