@@ -1498,6 +1498,7 @@ RuntimeValue rt_bytes_from_raw(RuntimeValue ptr, RuntimeValue len) {
     return arr;
 }
 
+extern int64_t rt_array_bytes_copy_checked(RuntimeValue v, uint8_t *out, int64_t capacity);
 RuntimeValue rt_bytes_to_text(RuntimeValue arr_rv) {
     RuntimeArray *a = _decode_arr(arr_rv);
     if (!a || a->len == 0) return rt_string_from_cstr("");
@@ -1506,8 +1507,14 @@ RuntimeValue rt_bytes_to_text(RuntimeValue arr_rv) {
     runtime_heap_header_init(&s->hdr, HEAP_STRING);
     s->hdr.size = (uint32_t)(sizeof(RuntimeString) + a->len + 1);
     s->len = a->len;
-    for (uint32_t i = 0; i < a->len; i++) {
-        s->data[i] = (char)(int64_t)DECODE_INT(a->items[i]);
+    /* Packed [u8] stores 1 byte per element; reading it as tagged 8-byte
+     * slots turned every sha256 hex digest into garbage (fonts rejected
+     * reason=sha256, 2026-12-21). The checked copy handles both layouts. */
+    if (a->hdr.gc_flags & 0x08 /* BYTE_PACKED */) {
+        if (rt_array_bytes_copy_checked(arr_rv, (uint8_t *)s->data, (int64_t)a->len) != (int64_t)a->len) return NIL_VALUE;
+    } else {
+        for (uint32_t i = 0; i < a->len; i++)
+            s->data[i] = (char)(int64_t)DECODE_INT(a->items[i]);
     }
     s->data[a->len] = '\0';
     return ENCODE_PTR(s);
