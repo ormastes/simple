@@ -578,7 +578,11 @@ jobs:
               _exp=$(awk 'NR == 1 { print tolower($1) }' "$host_work/dl/${host_asset}.sha256")
               _act=$(host_sha256_file "$host_work/dl/$host_asset" | tr 'A-F' 'a-f')
               [ -n "$_exp" ] && [ "$_act" = "$_exp" ] || { echo "Host compiler SHA mismatch" >&2; exit 1; }
-              tar -xzf "$host_work/dl/$host_asset" -C "$host_work/extract"
+              tar_cmd="tar"
+              if [ "$(host_os 2>/dev/null || echo unknown)" = "windows" ] && [ -x "/c/Windows/System32/tar.exe" ]; then
+                tar_cmd="/c/Windows/System32/tar.exe"
+              fi
+              "$tar_cmd" -xzf "$host_work/dl/$host_asset" -C "$host_work/extract"
               host_bin=$(find_bin_in_dir "$host_work/extract")
               ;;
           esac
@@ -841,6 +845,119 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
+  windows-installers:
+    name: Build Windows SDK and standalone SPM MSI installer candidates
+    needs: [select, assemble, install-and-qualify]
+    if: >-
+      ${{ !cancelled() && needs.select.result == 'success' &&
+          needs.assemble.result == 'success' && needs.install-and-qualify.result == 'success' &&
+          needs.select.outputs.variant == 'release' &&
+          (contains(needs.select.outputs.platforms_csv, 'windows-x86_64-msvc') || contains(needs.select.outputs.platforms_csv, 'windows-x86_64')) }}
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.select.outputs.target_commit }}
+          persist-credentials: false
+      - name: Download assembled Windows SDKs
+        uses: actions/download-artifact@v7
+        with:
+          pattern: sdk-spk-windows-*
+          path: build/sdk/windows-inputs
+      - name: Download Windows SDK qualification evidence
+        uses: actions/download-artifact@v7
+        with:
+          pattern: sdk-qualify-windows-*
+          path: build/sdk/windows-inputs
+      - name: Ensure WiX CLI is installed
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Get-Command wix -ErrorAction SilentlyContinue)) {
+            dotnet tool install --global wix --version 5.0.2
+            $toolsDir = Join-Path $HOME '.dotnet\tools'
+            $toolsDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            $env:PATH = "$toolsDir;$env:PATH"
+          }
+          wix --version
+      - name: Assemble Windows MSI installer candidates
+        shell: pwsh
+        env:
+          PLATFORMS: ${{ needs.select.outputs.platforms_csv }}
+          SDK_VERSION: ${{ needs.select.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:SDK_VERSION -notmatch '^([0-9]+\.[0-9]+\.[0-9]+)') {
+            throw "Cannot derive 3-part MSI ProductVersion from SDK_VERSION='$($env:SDK_VERSION)'"
+          }
+          $msiVersion = $Matches[1]
+          $utf8NoBom = [Text.UTF8Encoding]::new($false)
+          $selected = @($env:PLATFORMS.Split(',') | ForEach-Object { $_.Trim() })
+          $builtCount = 0
+          foreach ($platform in @('windows-x86_64-msvc', 'windows-x86_64')) {
+            if ($selected -notcontains $platform) { continue }
+            $archiveDir = Join-Path $PWD "build\sdk\windows-inputs\sdk-spk-$platform"
+            $summary = Join-Path $PWD "build\sdk\windows-inputs\sdk-qualify-$platform\qualification_summary.sdn"
+            if (-not (Test-Path -LiteralPath $archiveDir -PathType Container)) {
+              throw "Missing assembled SDK artifact directory '$archiveDir' for platform '$platform'"
+            }
+            $archive = Get-ChildItem -LiteralPath $archiveDir -Filter 'simple-sdk-*.spk' -File | Select-Object -First 1
+            if (-not $archive) {
+              throw "Missing simple-sdk-*.spk archive in '$archiveDir' for platform '$platform'"
+            }
+            if (-not (Test-Path -LiteralPath $summary -PathType Leaf)) {
+              throw "Missing qualification summary '$summary' for platform '$platform'"
+            }
+            $summaryText = Get-Content -LiteralPath $summary -Raw
+            if ($summaryText -notmatch '(?m)^state:[ \t]+qualified[ \t]*\r?$' -or
+                $summaryText -notmatch '(?m)^gates_passed:[ \t]+6[ \t]*\r?$' -or
+                $summaryText -notmatch '(?m)^gates_failed:[ \t]+0[ \t]*\r?$') {
+              throw "Qualification summary did not pass all 6 gates for $platform"
+            }
+            $outDir = Join-Path $PWD "build\sdk\windows-installers\$platform"
+            New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+            $extractDir = Join-Path ([IO.Path]::GetTempPath()) ("simple-sdk-msi-" + [guid]::NewGuid())
+            New-Item -ItemType Directory -Force -Path $extractDir | Out-Null
+            try {
+              & 'C:\Windows\System32\tar.exe' -xzf $archive.FullName -C $extractDir
+              if ($LASTEXITCODE -ne 0) {
+                throw "tar.exe extraction failed for $($archive.FullName): exit $LASTEXITCODE"
+              }
+              $inv = Get-ChildItem -LiteralPath $extractDir -Filter 'SDK_INVENTORY.sdn' -Recurse -File | Select-Object -First 1
+              if (-not $inv) {
+                throw "Extracted SDK archive missing SDK_INVENTORY.sdn for $platform"
+              }
+              $sdkRoot = $inv.Directory.FullName
+              $product = if ($platform -eq 'windows-x86_64-msvc') { 'sdk-msvc' } else { 'sdk-gnu' }
+              $sdkMsi = Join-Path $outDir "simple-sdk-$($env:SDK_VERSION)-$platform.msi"
+              $spmMsi = Join-Path $outDir "simple-spm-$($env:SDK_VERSION)-$platform.msi"
+              & scripts\release\build-windows-simple-msi.ps1 -Product $product -Version $msiVersion -Payload $sdkRoot -Output $sdkMsi
+              & scripts\release\build-windows-simple-msi.ps1 -Product spm -Version $msiVersion -Payload (Join-Path $sdkRoot 'bin\spm.exe') -Output $spmMsi
+              foreach ($msi in @($sdkMsi, $spmMsi)) {
+                $hash = (Get-FileHash -LiteralPath $msi -Algorithm SHA256).Hash.ToLowerInvariant()
+                $name = [IO.Path]::GetFileName($msi)
+                [IO.File]::WriteAllText("$msi.sha256", "$hash  $name`n", $utf8NoBom)
+              }
+              Copy-Item -LiteralPath $summary -Destination (Join-Path $outDir 'qualification_summary.sdn') -Force
+              $builtCount++
+            } finally {
+              if (Test-Path -LiteralPath $extractDir) {
+                Remove-Item -LiteralPath $extractDir -Recurse -Force -ErrorAction SilentlyContinue
+              }
+            }
+          }
+          if ($builtCount -eq 0) {
+            throw "No Windows MSI installer candidates were built for PLATFORMS='$($env:PLATFORMS)'"
+          }
+      - name: Upload Windows MSI installer candidates
+        uses: actions/upload-artifact@v6
+        with:
+          name: windows-sdk-and-spm-msi-candidates
+          path: build/sdk/windows-installers
+          retention-days: 14
+          if-no-files-found: error
+
   build-manifest:
     name: Build & Validate Downloads Manifest
     needs: [select, assemble, install-and-qualify]
@@ -895,7 +1012,7 @@ jobs:
             --channel "$CHANNEL" \
             --variant "$VARIANT" \
             --source-revision "$SOURCE_REVISION" \
-            --platforms "$PLATFORMS_CSV" \
+            --platforms all \
             --sdk-dir build/sdk/archives \
             --sdk-receipts-dir build/sdk/receipts \
             --optional-tools-pin "${TOOLS_RC_TAG:-none}" \
@@ -922,8 +1039,11 @@ jobs:
 
   promote:
     name: Promote Immutable SDK Release & Verify Read-Back
-    needs: [select, assemble, install-and-qualify, build-manifest]
-    if: inputs.publish == true && needs.select.result == 'success' && needs.build-manifest.result == 'success'
+    needs: [select, assemble, install-and-qualify, build-manifest, windows-installers]
+    if: >-
+      ${{ always() && inputs.publish == true &&
+          needs.select.result == 'success' && needs.build-manifest.result == 'success' &&
+          (needs.windows-installers.result == 'success' || needs.windows-installers.result == 'skipped') }}
     environment: release-approval
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -942,6 +1062,11 @@ jobs:
         with:
           pattern: sdk-spk-*
           path: build/sdk/archives
+      - uses: actions/download-artifact@v7
+        with:
+          name: windows-sdk-and-spm-msi-candidates
+          path: build/sdk/windows-installers
+          if-no-files-found: ignore
       - uses: actions/download-artifact@v7
         with:
           name: sdk-downloads-manifest
@@ -973,7 +1098,7 @@ jobs:
             exit 1
           fi
 
-          # Collect ONLY qualified SDK assets listed in manifest
+          # Collect ONLY qualified SDK assets listed in manifest (and matching Windows MSIs)
           mkdir -p build/sdk/stage
           cp "$manifest" "$json_manifest" build/sdk/stage/
           qualified_assets=$(awk '
@@ -989,10 +1114,37 @@ jobs:
             }
           ' "$manifest")
           [ -n "$qualified_assets" ] || { echo "Refusing to promote 0 qualified SDK assets" >&2; exit 1; }
+          qualified_msis=""
           for asset in $qualified_assets; do
             found=$(find build/sdk/archives -type f -name "$asset" | head -n 1 || true)
             [ -n "$found" ] && [ -f "${found}.sha256" ] || { echo "Missing qualified archive or sidecar: $asset" >&2; exit 1; }
             cp "$found" "${found}.sha256" build/sdk/stage/
+            case "$asset" in
+              simple-sdk-*-windows-x86_64-msvc.spk)
+                msi_plat="windows-x86_64-msvc"
+                msi_ver="${asset#simple-sdk-}"
+                msi_ver="${msi_ver%-windows-x86_64-msvc.spk}"
+                ;;
+              simple-sdk-*-windows-x86_64.spk)
+                msi_plat="windows-x86_64"
+                msi_ver="${asset#simple-sdk-}"
+                msi_ver="${msi_ver%-windows-x86_64.spk}"
+                ;;
+              *)
+                msi_plat=""
+                msi_ver=""
+                ;;
+            esac
+            if [ -n "$msi_plat" ]; then
+              msi_dir="build/sdk/windows-installers/$msi_plat"
+              for msi_name in "simple-sdk-${msi_ver}-${msi_plat}.msi" "simple-spm-${msi_ver}-${msi_plat}.msi"; do
+                if [ -f "$msi_dir/$msi_name" ] && [ -f "$msi_dir/${msi_name}.sha256" ]; then
+                  (cd "$msi_dir" && sha256sum -c "${msi_name}.sha256")
+                  cp "$msi_dir/$msi_name" "$msi_dir/${msi_name}.sha256" build/sdk/stage/
+                  qualified_msis="${qualified_msis:+$qualified_msis }$msi_name"
+                fi
+              done
+            fi
           done
 
           prerelease_flag=""
@@ -1006,7 +1158,7 @@ jobs:
           # Read back uploaded assets from GitHub release and verify SHA-256 before advancing index
           mkdir -p build/sdk/readback
           gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" -D build/sdk/readback
-          for asset in $qualified_assets; do
+          for asset in $qualified_assets $qualified_msis; do
             (cd build/sdk/readback && sha256sum -c "${asset}.sha256")
           done
           sh scripts/release/validate-downloads-manifest.shs \
