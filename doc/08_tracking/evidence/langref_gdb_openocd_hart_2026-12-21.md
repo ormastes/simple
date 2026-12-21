@@ -81,12 +81,14 @@ timeout -k 10 620 unshare --user --map-root-user --net --pid --fork --mount-proc
 
 The monitor-only invocation above retains its existing scope. To qualify native
 RSP stepping, use the same pinned clients and isolated replay with
-`rev=aecf8cc059ddc38fe24ced22c7a5ad136ed1de19`. Pass the strict option before
-the fresh absolute directory argument.
+`rev=aecf8cc059ddc38fe24ced22c7a5ad136ed1de19`. Replace the runner command
+inside the isolated namespace with the invocation below. Leave
+`$run/native-fixture` absent so strict mode can create it exclusively.
 
 ```sh
-sh "$run/source/src/lib/hardware/debug/run_native_gdb_hart.shs" \
-  --require-native "$run/fixture"
+/usr/bin/time -v -o "$run/stock.time" sh \
+  "$run/source/src/lib/hardware/debug/run_native_gdb_hart.shs" \
+  --require-native "$run/native-fixture"
 ```
 
 The strict gate requires an exact reset PC of `0x80000000`, zero GDB exit
