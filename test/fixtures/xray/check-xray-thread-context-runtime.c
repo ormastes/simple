@@ -16,6 +16,7 @@
 #include <time.h>
 
 #include "runtime_thread.h"
+#include "xray_channel_producer_v1.h"
 #include "xray_resident_descriptor_v1.h"
 
 enum XRayEntryType { XRAY_ENTRY = 0, XRAY_EXIT = 1, XRAY_TAIL = 2 };
@@ -287,7 +288,39 @@ static void *unattached_probe(void *raw) {
     return NULL;
 }
 
-int main(void) {
+/* The owner is the only producer for slot zero. Preserve the four raw edges
+ * around a full-ring drop, without turning the channel loss count into an
+ * extra record. Spy sees the gap in the attempted sequence on the wire. */
+static int capture_resident_gap(int64_t *arena, const char *path) {
+    int64_t records[4][CH_RECORD_WORDS];
+    int64_t *slots = arena + CH_HEADER_WORDS;
+    if (!g_handler || arena[CH_WRITE] != 1 || arena[CH_READ] != 0) return 0;
+    /* The initial transition occupies one slot. Fill through the last entry. */
+    for (int i = 1; i < TEST_CAPACITY; ++i)
+        g_handler(1, (i & 1) ? XRAY_ENTRY : XRAY_EXIT);
+    g_handler(1, XRAY_ENTRY);
+    if (arena[CH_WRITE] != TEST_CAPACITY || arena[CH_LOST] != 1) return 0;
+    memcpy(records[0], slots + (TEST_CAPACITY - 1) * CH_RECORD_WORDS, sizeof records[0]);
+    __atomic_store_n(&arena[CH_READ], TEST_CAPACITY, __ATOMIC_RELEASE);
+    g_handler(1, XRAY_EXIT);
+    g_handler(1, XRAY_ENTRY);
+    g_handler(1, XRAY_EXIT);
+    if (arena[CH_WRITE] != TEST_CAPACITY + 3 || arena[CH_LOST] != 1) return 0;
+    memcpy(&records[1], slots, sizeof records - sizeof records[0]);
+    for (int i = 0; i < 4; ++i) {
+        const int64_t kind = (i & 1) ? 2 : 1;
+        if (records[i][0] != (CH_RECORD_HEADER | (kind << 32)) ||
+            records[i][4] != arena[CH_CONTEXT] ||
+            records[i][5] != TEST_CAPACITY + (i ? i + 1 : 0)) return 0;
+    }
+    if (!path) return 1;
+    FILE *out = fopen(path, "wb");
+    if (!out) return 0;
+    size_t bytes = fwrite(records, 1, sizeof records, out);
+    return fclose(out) == 0 && bytes == sizeof records;
+}
+
+int main(int argc, char **argv) {
     simple_xray_resident_runtime_ready_v1();
     REQUIRE(rt_pool_set_parallelism(2) == 2, "configure two persistent runtime_thread workers");
     int64_t state = rt_pool_state_create_v1(32);
@@ -303,6 +336,8 @@ int main(void) {
     session_init(&first, 1);
     REQUIRE(publish_session(&first), "publish generation one through real adapter");
     REQUIRE(simple_xray_thread_attach_v1() == 1, "session owner attaches its thread context");
+    REQUIRE(capture_resident_gap(first.arenas[0], argc > 1 ? argv[1] : NULL),
+            "resident ring drop leaves entry/exit sequences 16,18,19,20 for Spy");
     REQUIRE(submit_pair(state, 1), "pre-created workers attach at task roots and emit events");
     REQUIRE(submit_pair(state, 1), "later task roots reuse the same thread slots");
     CHECK(first.pool->slots[0].state == 1 && first.pool->slots[1].state == 1 &&
