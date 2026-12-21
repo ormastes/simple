@@ -10,14 +10,17 @@ OUTPUT_FORMAT("elf64-littleaarch64")
 ENTRY(_start)
 
 MEMORY {
-    /* 768 MiB: the entry-closure image is ~236 MiB of text/rodata/data plus a
-     * 512 MiB C heap (see baremetal_stubs.c _heap) and the 8 MiB stack — the
-     * old 254 MiB cap overflowed the moment the heap grew (linker would place
-     * sections past the region end and ld.lld rejects the overflow). QEMU
-     * gives this guest 2 GiB, so 0x40200000+768 MiB = 0x70200000 stays well
-     * inside RAM. */
-    RAM (rwx) : ORIGIN = 0x40200000, LENGTH = 768M
+    /* QEMU virt supplies 2 GiB at 0x40000000. Leave 2 MiB for the DTB. */
+    RAM (rwx) : ORIGIN = 0x40200000, LENGTH = 2046M
 }
+
+PHDRS {
+    code PT_LOAD FLAGS(5);
+    constants PT_LOAD FLAGS(4);
+    storage PT_LOAD FLAGS(6);
+}
+
+__arm64_ram_end = ORIGIN(RAM) + LENGTH(RAM);
 
 SECTIONS {
     .text : ALIGN(4K) {
@@ -25,22 +28,25 @@ SECTIONS {
         . = ALIGN(2K);
         *(.text.vectors)
         *(.text*)
-    } > RAM
+    } > RAM :code
 
     .rodata : ALIGN(4K) {
+        __arm64_rodata_start = .;
         *(.rodata*)
-    } > RAM
+    } > RAM :constants
 
     .simple_sandbox : ALIGN(4K) {
         __simple_sandbox_start = .;
         KEEP(*(.simple.sandbox*))
         KEEP(*(.simple.mpu*))
         __simple_sandbox_end = .;
-    } > RAM
+    } > RAM :constants
 
     .data : ALIGN(4K) {
+        __arm64_data_start = .;
         *(.data*)
-    } > RAM
+        *(.got*)
+    } > RAM :storage
 
     /* End of the LOADED image: crt0.S's self-relocation stub moves exactly
      * [_start, _kernel_load_end). Everything below is NOLOAD. */
@@ -51,19 +57,19 @@ SECTIONS {
         *(.bss*)
         *(COMMON)
         _ebss = .;
-    } > RAM
+    } > RAM :storage
 
     .stack (NOLOAD) : ALIGN(16) {
         _stack_bottom = .;
         . += 8M;
         _stack_top = .;
-    } > RAM
+    } > RAM :storage
 
     .heap (NOLOAD) : ALIGN(4K) {
         __heap_start = .;
         . += 64M;
         __heap_end = .;
-    } > RAM
+    } > RAM :storage
 
 INCLUDE "examples/09_embedded/simple_os/arch/common/linker_arm_common.ld"
 

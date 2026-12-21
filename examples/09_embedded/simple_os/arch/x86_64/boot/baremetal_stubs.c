@@ -1168,6 +1168,36 @@ static int _is_heap_string_val(RuntimeValue v)
 extern char _kernel_start[];
 extern char _kernel_end[];
 
+/* Ring-0 syscall caller detection (simpleos_x86_64_wm_ipc_port_error14).
+ * The in-kernel desktop shell/WM issues `syscall` from ring 0 with name
+ * buffers on the kernel heap; the user copy-in path rejects those as -EFAULT.
+ * syscall_entry.s publishes the caller RIP in _kernel_syscall_caller_rip only
+ * while a syscall is being dispatched; a RIP inside the kernel TEXT window is
+ * ring 0 by the same rule the trampoline uses to pick jmp vs sysretq. */
+extern uint64_t _kernel_syscall_caller_rip __attribute__((weak));
+extern char _kernel_text_end[] __attribute__((weak));
+
+int64_t rt_x86_syscall_caller_is_kernel(void)
+{
+    if (&_kernel_syscall_caller_rip == 0) return 0;
+    uint64_t rip = _kernel_syscall_caller_rip;
+    if (rip == 0) return 0;
+    uint64_t lo = (uint64_t)(uintptr_t)_kernel_start;
+    if (lo == 0) lo = 0x100000ULL;
+    uint64_t hi = (uint64_t)(uintptr_t)_kernel_text_end;
+    if (hi == 0) hi = (uint64_t)(uintptr_t)_kernel_end;
+    return (rip >= lo && rip < hi) ? 1 : 0;
+}
+
+/* Read one byte of a ring-0 caller's buffer. Returns the byte (0..255), or
+ * -14 (-EFAULT) when the current syscall did not come from ring 0 or the
+ * address is null — a ring-3 caller can never use this to read kernel memory. */
+int64_t rt_x86_kernel_caller_read_byte(uint64_t addr)
+{
+    if (addr == 0 || !rt_x86_syscall_caller_is_kernel()) return -14;
+    return (int64_t)*(volatile const uint8_t *)(uintptr_t)addr;
+}
+
 static int _is_valid_raw_cstr_val(RuntimeValue v)
 {
     int64_t sv = (int64_t)v;
@@ -10092,6 +10122,40 @@ RuntimeValue rt_array_new(RuntimeValue cap_val)
     /* Zero-init items */
     for (int64_t i = 0; i < cap; i++) a->items[i] = NIL_VALUE;
     return ENCODE_PTR(a);
+}
+
+/* rt_array_copy: value-semantics copy of an array (codegen's
+ * spl_copy_container_* helpers call it for `var x = s`, typed `val xs: [T] =
+ * s.field`, and struct values placed into array literals). Until 2026-12-21
+ * x86_64 had no definition and the kernel build fabricated a `return 0` stub,
+ * so every such copy produced an EMPTY array: the desktop WM composition lost
+ * all its batches/commands and production readiness failed
+ * (simpleos_x86_64_desktop_draw_ir_rejected_2026-12-20). Shallow element copy,
+ * storage layout (BYTE_PACKED bytes vs 8-byte slots) and gc_flags preserved,
+ * like the hosted runtime and the arm64 port. Non-arrays pass through. */
+RuntimeValue rt_array_copy(RuntimeValue arr)
+{
+    RuntimeArray *src = runtime_array_from_abi(arr);
+    if (!src) return arr;
+    uint64_t len = src->len;
+    if (len > src->cap || len > 0x100000ULL) return arr;
+    int packed = (src->hdr.gc_flags & BYTE_PACKED) != 0;
+    uint64_t cap = len ? len : 1;
+    size_t payload = packed ? (size_t)cap : (size_t)cap * sizeof(RuntimeValue);
+    size_t bytes = sizeof(RuntimeArray) + payload;
+    RuntimeArray *dst = (RuntimeArray *)malloc(bytes);
+    if (!dst) return NIL_VALUE;
+    dst->hdr = src->hdr;
+    dst->hdr.size = (uint32_t)bytes;
+    dst->len = len;
+    dst->cap = cap;
+    dst->items = runtime_array_inline_items(dst);
+    const uint8_t *from = (const uint8_t *)runtime_array_items(src);
+    uint8_t *to = (uint8_t *)dst->items;
+    size_t n = packed ? (size_t)len : (size_t)len * sizeof(RuntimeValue);
+    for (size_t i = 0; i < n; i++) to[i] = from[i];
+    if (!packed && len == 0) dst->items[0] = NIL_VALUE;
+    return ENCODE_PTR(dst);
 }
 
 /* Internal helper for baremetal C code that still expects the mutated array

@@ -912,19 +912,82 @@ mod win_excl {
         byte_count: i64,
     }
 
+    fn volume_cluster_size(file: &std::fs::File, path: &Path) -> Option<u64> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetDiskFreeSpaceW, GetFinalPathNameByHandleW, GetVolumePathNameW,
+        };
+        let handle = file.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
+        let needed = unsafe { GetFinalPathNameByHandleW(handle, std::ptr::null_mut(), 0, 0) };
+        let wide: Vec<u16> = if needed > 0 {
+            let mut buf = vec![0u16; needed as usize + 1];
+            let got = unsafe {
+                GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, 0)
+            };
+            if got > 0 && got <= needed {
+                buf.truncate(got as usize + 1);
+                buf
+            } else if let Some(w) = path.to_str().and_then(super::win_widen_long_path) {
+                w
+            } else {
+                let mut w: Vec<u16> = path.as_os_str().encode_wide().collect();
+                w.push(0);
+                w
+            }
+        } else if let Some(w) = path.to_str().and_then(super::win_widen_long_path) {
+            w
+        } else {
+            let mut w: Vec<u16> = path.as_os_str().encode_wide().collect();
+            w.push(0);
+            w
+        };
+        let cap = wide.len().max(260) + 2;
+        let mut vol = vec![0u16; cap];
+        let mut spc: u32 = 0;
+        let mut bps: u32 = 0;
+        let ok = unsafe {
+            GetVolumePathNameW(wide.as_ptr(), vol.as_mut_ptr(), vol.len() as u32) != 0
+                && GetDiskFreeSpaceW(
+                    vol.as_ptr(),
+                    &mut spc,
+                    &mut bps,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                ) != 0
+        };
+        if !ok || spc == 0 || bps == 0 {
+            return None;
+        }
+        (spc as u64).checked_mul(bps as u64)
+    }
+
     /// Block-clone `src` into the not-yet-existing `dst` (ReFS / Dev Drive
-    /// copy-on-write). True only when every source byte is cloned; a volume
-    /// without block-clone support, a cross-volume pair, or a special source
-    /// answers false with no destination left behind, so callers fall back to
-    /// a byte copy. An empty source clones to the empty destination without
-    /// the ioctl; the whole file [0, size) is cloned, the cluster-alignment
-    /// exemption case.
+    /// copy-on-write). Sparse, compressed, and encrypted sources are rejected
+    /// upfront. True only when every source byte is cloned; a volume without
+    /// block-clone support, a cross-volume pair, or any other refusal answers
+    /// false with no destination left behind, so callers fall back to a byte
+    /// copy. An empty source clones to the empty destination without the
+    /// ioctl. For non-empty sources, ReFS requires destination `EndOfFile` to
+    /// be set before `FSCTL_DUPLICATE_EXTENTS_TO_FILE` and `ByteCount` to be a
+    /// multiple of the volume cluster size, so the destination is extended to
+    /// `align_up(len, cluster)`, cloned, and truncated back to `len` when
+    /// `rounded != len`.
     pub fn clone_extents(src: &Path, dst: &Path) -> bool {
+        use std::os::windows::fs::MetadataExt;
         use windows_sys::Win32::System::IO::DeviceIoControl;
+        const UNSUPPORTED_ATTRS: u32 = 0x200 | 0x800 | 0x4000; // SPARSE | COMPRESSED | ENCRYPTED
         let input = match open_regular_no_follow(src) {
             Some(f) => f,
             None => return false,
         };
+        let meta = match input.metadata() {
+            Ok(m) => m,
+            Err(_) => return false,
+        };
+        if (meta.file_attributes() & UNSUPPORTED_ATTRS) != 0 {
+            return false;
+        }
+        let len = meta.len();
         let output = match OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -935,31 +998,49 @@ mod win_excl {
             Ok(f) => f,
             Err(_) => return false,
         };
-        let len = match input.metadata() {
-            Ok(m) => m.len(),
-            Err(_) => u64::MAX,
-        };
-        let mut ok = len != u64::MAX;
-        if ok && len > 0 {
-            let dup = DupeExtentsData {
-                source_file_handle: input.as_raw_handle() as _,
-                source_start_offset: 0,
-                target_start_offset: 0,
-                byte_count: len as i64,
+        let mut ok = true;
+        if len > 0 {
+            let rounded = match volume_cluster_size(&output, dst) {
+                Some(cluster) if cluster > 0 => {
+                    let rem = len % cluster;
+                    if rem == 0 {
+                        Some(len)
+                    } else {
+                        len.checked_add(cluster - rem)
+                    }
+                }
+                _ => None,
             };
-            let mut returned: u32 = 0;
-            ok = unsafe {
-                DeviceIoControl(
-                    output.as_raw_handle() as _,
-                    FSCTL_DUPLICATE_EXTENTS_TO_FILE,
-                    &dup as *const DupeExtentsData as *const core::ffi::c_void,
-                    std::mem::size_of::<DupeExtentsData>() as u32,
-                    std::ptr::null_mut(),
-                    0,
-                    &mut returned,
-                    std::ptr::null_mut(),
-                ) != 0
-            };
+            match rounded {
+                Some(r) if r <= i64::MAX as u64 => {
+                    ok = output.set_len(r).is_ok();
+                    if ok {
+                        let dup = DupeExtentsData {
+                            source_file_handle: input.as_raw_handle() as _,
+                            source_start_offset: 0,
+                            target_start_offset: 0,
+                            byte_count: r as i64,
+                        };
+                        let mut returned: u32 = 0;
+                        ok = unsafe {
+                            DeviceIoControl(
+                                output.as_raw_handle() as _,
+                                FSCTL_DUPLICATE_EXTENTS_TO_FILE,
+                                &dup as *const DupeExtentsData as *const core::ffi::c_void,
+                                std::mem::size_of::<DupeExtentsData>() as u32,
+                                std::ptr::null_mut(),
+                                0,
+                                &mut returned,
+                                std::ptr::null_mut(),
+                            ) != 0
+                        };
+                    }
+                    if ok && r != len {
+                        ok = output.set_len(len).is_ok();
+                    }
+                }
+                _ => ok = false,
+            }
         }
         ok = ok && output.sync_all().is_ok();
         drop(output);
@@ -3495,6 +3576,27 @@ mod tests {
             assert_eq!(fs::read(&dest_path).unwrap(), b"clone me");
         } else {
             assert!(!dest_path.exists());
+        }
+
+        // Also exercise 0 B, cluster-aligned (4096 B), and multi-cluster
+        // unaligned (4117 B) payloads to catch silent 0-byte truncation or
+        // missing cluster rounding on ReFS.
+        for sz in [0usize, 4096usize, 4117usize] {
+            let payload: Vec<u8> = (0..sz).map(|i| ((i * 31 + 7) & 0xFF) as u8).collect();
+            let s_sz = temp_dir.path().join(format!("src_{sz}.bin"));
+            let d_sz = temp_dir.path().join(format!("dst_{sz}.bin"));
+            fs::write(&s_sz, &payload).unwrap();
+            let (s_p, s_l) = str_to_ptr(s_sz.to_str().unwrap());
+            let (d_p, d_l) = str_to_ptr(d_sz.to_str().unwrap());
+            let cloned = unsafe { rt_file_clone_extents(s_p, s_l, d_p, d_l) };
+            if cfg!(windows) && sz == 0 {
+                assert!(cloned);
+                assert_eq!(fs::read(&d_sz).unwrap(), payload);
+            } else if cloned {
+                assert_eq!(fs::read(&d_sz).unwrap(), payload);
+            } else {
+                assert!(!d_sz.exists());
+            }
         }
 
         // Refuses and never overwrites an existing destination.

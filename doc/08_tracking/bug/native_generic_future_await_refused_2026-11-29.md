@@ -137,3 +137,17 @@ Then make `Awaited` the native default and delete `StageAwaitLaneV1`.
 - `test/01_unit/compiler/driver/native_generic_future_await_prevention_spec.spl`: `3 total, 3 passed, 0 failed` (`RC=0`).
 - `test/01_unit/compiler/driver/stage_async_v1_spec.spl`: `14 total, 14 passed, 0 failed` (`RC=0`).
 - **Reason kept `verification_pending`:** Native AOT verification with `SIMPLE_STAGE_FUTURES=1 SIMPLE_STAGE_FUTURES_NATIVE_VERIFY=1` remains pending.
+
+## 2026-12-21 Verification Check (`wave-e2`, `linux_aarch64`)
+
+- **Verdict:** `verification_pending` (held at base `33830126f46bca03c42c22ff38d9a3f9bab297e7`, tip Rust seed `sha256: b85c5cfd21cb5af6d010806dcedfbfe85bd34b2d4868b7bc4d04e74952c36d6e`).
+- **Phase 0 Cargo:** `cargo test -p simple-compiler --lib -- compilability::tests`: `32 passed; 0 failed`.
+- **Interpreter specs (`--no-db --mode=interpreter`):**
+  - `test/01_unit/compiler/driver/native_generic_future_await_prevention_spec.spl`: `3 total, 3 passed, 0 failed` (`RC=0`).
+  - `test/01_unit/compiler/driver/stage_async_v1_spec.spl`: `14 total, 14 passed, 0 failed` (`RC=0`).
+  - `test/01_unit/compiler/driver/driver_stage_async_v1_spec.spl`: `5 total, 5 passed, 0 failed` (`RC=0`).
+- **Live native AOT probes:**
+  - `<scratch>/future_value_probe.spl` (`Future<i64>.from_value(41).poll()`): `BUILD_RC=0` (3436344 bytes), stdout `ready=41`, `RUN_RC=30` (Exit criterion 2: PASS).
+  - `<scratch>/await_local_probe.spl` (local `await_polls<T>`/`await_now<T>` over `std.async.future.Future`, built and run with `SIMPLE_STAGE_FUTURES=1 SIMPLE_STAGE_FUTURES_NATIVE_VERIFY=1`): `BUILD_RC=0` (3436472 bytes), stdout `direct=41 awaited=41`, `RUN_RC=0` (Exit criterion 1: PASS).
+  - `<scratch>/await_probe.spl` (importing `compiler.driver.cache.stage_async_v1.await_now`): `BUILD_RC=1` (`E1034: cannot resolve import: module path segment 'compiler' not found` when compiled from outside the repo root).
+- **Reason kept `verification_pending`:** Exit criterion 3 (running a natively built pure-Simple compiler with `SIMPLE_STAGE_FUTURES=1 SIMPLE_STAGE_FUTURES_NATIVE_VERIFY=1` vs `SIMPLE_STAGE_FUTURES=0` across the three seams and confirming equal parse/check-mode results, then making `Awaited` the native default and deleting `StageAwaitLaneV1`) remains unmet in this seed-only lane. Evidence: `doc/08_tracking/evidence/wave_e2_hir_interp_vp_closures_2026-12-21.md`.
