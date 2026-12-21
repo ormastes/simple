@@ -584,6 +584,22 @@ The retained `directx-d3d12-3b4e/receipt.sdn` binds the source archive,
 toolchain, native DLL, adapter, and result with SHA-256
 `c5f962b91b559b8b636ba38c128cccc3886fa08e704ceb987182d7fe49355894`.
 
+The Windows OpenCL C source lane at release commit
+`f557eff7d8d13de85b9f7ed9c075b69b8a820a4b` matched all 256 pixels across fill,
+copy, alpha, and scroll on the GT 705 with driver 391.35 and OpenCL C 1.1.
+Run `sh scripts/check/check-opencl-generated-2d-readback.shs --windows-source /c/temp/opencl-source-run`
+with a fresh absolute output directory and an x64 clang 23.1.2 Visual Studio
+environment. The same executable reported one mismatched pixel and exited 4
+after flipping bit 0 of fill output pixel 0. A missing C compiler exited 2
+before writing execution evidence. Font, SPIR-V, and the Simple CLI remain
+outside this run.
+
+The `opencl-gt705-f557/receipt.sdn` SHA-256
+`528be1478ef837745dbb8e86bbb602b33ae530364c09cdb1e9ab2977cfeca563`
+binds exact release inputs, device, toolchain, executable, and pixel artifacts.
+The executable SHA-256 was
+`d2765c6d588ceeb6ce79ccab761c0f6461002f5485b546483795c243bb2f15ab`.
+
 Windows `vulkaninfo --summary` still returned `ERROR_INITIALIZATION_FAILED`
 from `vkEnumeratePhysicalDevices`. The WSL probe enumerated only the CPU
 llvmpipe device. The Windows CUDA driver API (`9010`) enumerated the GT 705
