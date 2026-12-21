@@ -5,9 +5,10 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
+const { createHash } = require('node:crypto');
 const { execFileSync } = require('node:child_process');
 const { gitEnvironment } = require('./git-input-verifier.cjs');
-const { phase3Origin, verifyTerminalTrace, writeTerminal, verifyExpectedSnapshot, verifyInputIndex, verifyX64Pe, processEnvironment } = require('./run-windows-p4-producer-witness.cjs');
+const { phase3Origin, verifyTerminalTrace, writeTerminal, verifyExpectedSnapshot, verifyInputIndex, verifyX64Pe, processEnvironment, verifyProductLinkEvidence } = require('./run-windows-p4-producer-witness.cjs');
 
 test('strips STAGE3_* and LLVM_* environment overrides while preserving MSVC developer vars', () => {
     const cleaned = processEnvironment({
@@ -168,4 +169,37 @@ test('requires the stock products to be Windows x64 PE32+ executables', t => {
     bytes.writeUInt16LE(0x10b, 152);
     fs.writeFileSync(file, bytes);
     assert.throws(() => verifyX64Pe(file), /not a Windows x64 PE/);
+});
+
+test('the Windows link capsule binds the actual archive, map, PE and selected lld', t => {
+    const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'p4-link-proof.'));
+    const release = path.join(scratch, 'simple.exe');
+    const archive = path.join(scratch, 'simple.tar');
+    const map = archive + '.map';
+    const receipt = archive + '.receipt';
+    t.after(() => {
+        for (const file of [release, archive, map, receipt]) {
+            if (fs.existsSync(file)) fs.unlinkSync(file);
+        }
+        fs.rmdirSync(scratch);
+    });
+    fs.writeFileSync(release, 'simulated release bytes');
+    fs.writeFileSync(archive, 'simulated reproduce archive bytes');
+    fs.writeFileSync(map, 'simulated selected link map');
+    const hash = value => createHash('sha256').update(fs.readFileSync(value)).digest('hex');
+    const originalMap = fs.readFileSync(map);
+    const outputSha = hash(release);
+    const linkerSha = 'a'.repeat(64);
+    fs.writeFileSync(receipt, ['simple-native-link-reproduce-v1', 'archive_sha256=' + hash(archive),
+        'output_sha256=' + outputSha, 'linker_sha256=' + linkerSha, 'map_sha256=' + hash(map), ''].join('\n'));
+    const capsule = verifyProductLinkEvidence(scratch, 'simple', release, outputSha, linkerSha);
+    assert.equal(capsule.map_sha256, hash(map));
+    assert.equal(capsule.receipt_sha256, hash(receipt));
+    assert.throws(() => verifyProductLinkEvidence(scratch, 'simple_test_runner', release, outputSha, linkerSha));
+    assert.throws(() => verifyProductLinkEvidence(scratch, 'simple', release, outputSha, 'b'.repeat(64)), /does not bind/);
+    fs.appendFileSync(map, ' changed');
+    assert.throws(() => verifyProductLinkEvidence(scratch, 'simple', release, outputSha, linkerSha), /does not bind/);
+    fs.writeFileSync(map, originalMap);
+    fs.appendFileSync(release, ' changed');
+    assert.throws(() => verifyProductLinkEvidence(scratch, 'simple', release, outputSha, linkerSha), /identity changed/);
 });
