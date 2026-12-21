@@ -6,7 +6,7 @@ use common.ui.glyph_bitmap_8x16.{get_glyph_8x16}
 use os.compositor.shared_mdi_setup.{shared_mdi_surfaces}
 use os.compositor.simple_web_window_renderer.{render_simple_web_content}
 use common.ui.window_scene.{SharedWmTaskbarRenderInput, SharedWmScene, SharedWmWindow, WM_CHROME_KIND_TITLED, UI_SURFACE_KIND_LEGACY, shared_wm_background_color, simple_gui_internal_window, simple_gui_internal_window_scene}
-use os.compositor.wm_action_lifecycle.{WmLifecycleWindowState}
+use os.compositor.wm_action_lifecycle.{WmLifecycleWindowState, WM_WORK_AREA_BOTTOM}
 use common.ui.wm_chrome_theme.{WmChromeColors, wm_chrome_theme}
 use common.ui.window_scene_draw_ir.{shared_wm_content_frame_for_window, shared_wm_scene_render_taskbar_context_to_backend, _wm_draw_titlebar_gradient, _draw_shared_wm_backend_text_fit, shared_wm_scene_render_to_backend, wm_taskbar_item_width, wm_taskbar_item_x, wm_taskbar_dock_width}
 use common.ui.native_scalar_text.{ui_native_i64_text}
@@ -79,7 +79,7 @@ fn _mdi_close_mark(backend: CompositorBackend, x: i32, y: i32, ink: u32):
         backend.fill_rect(x + 7 - n, y + n, 2, 1, ink)
         n = n + 1
 
-fn _mdi_draw_title(backend: CompositorBackend, x: i32, y: i32, w: i32, title: text, focused: bool, theme: WmChromeColors):
+fn _mdi_draw_title(backend: CompositorBackend, x: i32, y: i32, w: i32, title: text, focused: bool, maximized: bool, theme: WmChromeColors):
     val base = if focused: theme.title_focused else: theme.title_unfocused
     _wm_draw_titlebar_gradient(backend, x, y, w, 28, base)
     val ink = theme.text_primary
@@ -88,10 +88,21 @@ fn _mdi_draw_title(backend: CompositorBackend, x: i32, y: i32, w: i32, title: te
     if w >= 92:
         _mdi_close_mark(backend, x + 13, y + 10, ink)
         backend.fill_rect(x + 33, y + 17, 10, 2, ink)
-        backend.fill_rect(x + 53, y + 9, 10, 2, ink)
-        backend.fill_rect(x + 53, y + 17, 10, 2, ink)
-        backend.fill_rect(x + 53, y + 11, 1, 6, ink)
-        backend.fill_rect(x + 62, y + 11, 1, 6, ink)
+        if maximized:
+            # Two overlapping outlines inside the same 12px restore target.
+            backend.fill_rect(x + 55, y + 9, 8, 1, ink)
+            backend.fill_rect(x + 55, y + 10, 1, 1, ink)
+            backend.fill_rect(x + 62, y + 10, 1, 7, ink)
+            backend.fill_rect(x + 61, y + 16, 1, 1, ink)
+            backend.fill_rect(x + 53, y + 11, 8, 1, ink)
+            backend.fill_rect(x + 53, y + 18, 8, 1, ink)
+            backend.fill_rect(x + 53, y + 12, 1, 6, ink)
+            backend.fill_rect(x + 60, y + 12, 1, 6, ink)
+        else:
+            backend.fill_rect(x + 53, y + 9, 10, 2, ink)
+            backend.fill_rect(x + 53, y + 17, 10, 2, ink)
+            backend.fill_rect(x + 53, y + 11, 1, 6, ink)
+            backend.fill_rect(x + 62, y + 11, 1, 6, ink)
     if w >= 28:
         val edge = if focused: theme.close_button else: base
         backend.fill_rect(x + w - 24, y + 2, 20, 20, edge)
@@ -99,12 +110,19 @@ fn _mdi_draw_title(backend: CompositorBackend, x: i32, y: i32, w: i32, title: te
         _mdi_close_mark(backend, x + w - 18, y + 8, ink)
     _draw_shared_wm_backend_text_fit(backend, x + 74, y + 6, title, ink, base, (w - 106) / 8)
 
-fn draw_shared_mdi_window_chrome(backend: CompositorBackend, window: SharedMdiRenderWindow, theme: WmChromeColors):
+fn draw_shared_mdi_window_chrome(backend: CompositorBackend, window: SharedMdiRenderWindow, theme: WmChromeColors, desktop_height: i32 = 0):
     if window.minimized:
         return
-    backend.fill_rect(window.x + 5, window.y + 6, window.w, window.h, theme.window_shadow)
+    if not window.maximized:
+        var shadow_h = window.h
+        if desktop_height > 0:
+            val remaining = desktop_height - WM_WORK_AREA_BOTTOM - window.y - 6
+            if shadow_h > remaining:
+                shadow_h = remaining
+        if shadow_h > 0:
+            backend.fill_rect(window.x + 5, window.y + 6, window.w, shadow_h, theme.window_shadow)
     backend.fill_rect(window.x, window.y, window.w, window.h, theme.host_window_body)
-    _mdi_draw_title(backend, window.x, window.y, window.w, window.title, window.focused, theme)
+    _mdi_draw_title(backend, window.x, window.y, window.w, window.title, window.focused, window.maximized, theme)
 
 fn draw_shared_mdi_taskbar(backend: CompositorBackend, windows: [SharedMdiRenderWindow], width: i32, height: i32, theme: WmChromeColors):
     val count = windows.len()
@@ -473,7 +491,7 @@ fn render_shared_mdi_qemu_interactive(width: i32, height: i32, windows: [WmLifec
         val win = views[i]
         if not win.minimized:
             visible = visible + 1
-            draw_shared_mdi_window_chrome(backend, win, theme)
+            draw_shared_mdi_window_chrome(backend, win, theme, height)
             if win.id == 3:
                 val layout = qemu_content_controls_layout(win.x + 8, win.y + 34, win.w - 16, win.h - 42)
                 qemu_content_controls_paint(backend, controls, layout, theme)

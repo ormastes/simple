@@ -859,3 +859,34 @@ Run `sh scripts/check/check-simpleos-arm64-el1-permissions.shs` with AArch64-cap
 The check walks the page tables used for an EL0 syscall and return. Kernel code must be privileged read-only and executable. Kernel constants must be read-only and non-executable. Initialized writable data, the return stack and UART must be non-executable. The test also checks user code and stack permissions. The syscall handler temporarily disables translation while running the C dispatcher, so these checks apply to the active user translation tables.
 
 Address-space arenas begin on a 2 MiB boundary after the complete linked kernel footprint. The physical user page pool follows all 16 arenas and is limited to the smaller of 1 GiB and the remaining guest RAM. The fixture checks the last arena, the first and last pool pages and allocation failure at exhaustion.
+
+## ARM64 boot file and allocation checks
+
+Run the following commands from the repository root with an AArch64-capable Clang toolchain and QEMU. The FAT32 check also needs Python 3, mkfs.vfat and mtools.
+
+| Command | What the guest checks |
+|---|---|
+| `sh scripts/check/check-simpleos-arm64-ram-fd.shs` | Access modes, shared file size, zero fill, descriptor width, seek limits, and unlinked files held open |
+| `sh scripts/check/check-simpleos-arm64-ram-fd.shs --open-flags-only` | Exclusive creation, truncation and append after seeking |
+| `sh scripts/check/check-simpleos-arm64-fat32-preopen.shs` | Bounded data write, failed flush and retry, whole-image comparison, grant cleanup and read-only reboot |
+| `sh scripts/check/check-simpleos-arm64-mmap-exhaustion.shs` | Physical and page-table exhaustion followed by a smaller successful allocation at the original address |
+
+### RAM files
+
+The boot file table reserves descriptors 0–2 for standard streams. Creating a file targets the volatile RAM overlay. Exclusive creation checks that overlay only. A new RAM name can shadow a read-only image name. Closing the last descriptor for an unlinked file releases its slot. Other open descriptors see changes to file length and keep independent offsets. RAM writes do not survive reboot.
+
+### Kernel-authorized FAT32 data
+
+Ordinary image opens remain read-only. For an explicit write, a trusted kernel launcher first records the EL0 handoff and calls `arm64_preopen_fat32_sector(root, key, lba, size)`. Supply an independently reserved, exclusive data sector from a trusted image builder. Never use an untrusted guest directory entry as authority. The key is an 11-byte padded uppercase FAT short name. The file must already exist in the root directory, occupy one sector and have a fixed length of 1–512 bytes. The boot driver requires 512-byte sectors, one sector per cluster, mirrored FATs, writable media and negotiated flush support.
+
+Pass the returned descriptor to that address space. Writes cannot extend the file or modify directory entries. SVC 78 returns the device flush result. A successful write alone does not confirm durability. A guest may retry a failed flush on the same descriptor. Close, guest exit and failed recorded entry revoke the grant. A custom launcher abandoning a pending handoff must call `arm64_revoke_fat32_sector(root)`. Only one grant may be live at a time. General mounted filesystem writes and allocation remain separate work.
+
+### Anonymous memory
+
+The single-owner boot allocator checks the entire requested range and remaining page-table space before committing pages. Physical or table exhaustion returns `-12` (ENOMEM) without consuming the available prefix. This guarantee relies on exclusive ownership of the tables during the syscall.
+
+### FAT32 media admission and descriptor flags
+
+Use `sh scripts/check/check-simpleos-arm64-fat32-reject.shs` to exercise six rejection cases on scratch images. The kernel requires both FAT copies to indicate clean shutdown and no recorded hard error. It also checks the BIOS parameter block, conflicting directory entries, writable media and device flush support. Each rejection must leave the next descriptor slot available and the complete disk unchanged. Passing a single case name selects one boot. Supported names are `dirty`, `hard-error`, `alias`, `bpb`, `readonly` and `no-flush`.
+
+Use `sh scripts/check/check-simpleos-arm64-fd-flags.shs` to check descriptor flags through the EL0 syscall vector. The boot table initializes `FD_CLOEXEC` from `O_CLOEXEC`. `F_GETFD` and `F_SETFD` act on one descriptor independently of `F_GETFL`. Close clears the slot. This check covers flag storage only. The standalone boot launcher has no process-image replacement step that consumes the flag.

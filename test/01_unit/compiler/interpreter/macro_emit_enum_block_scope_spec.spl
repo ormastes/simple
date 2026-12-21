@@ -1,0 +1,93 @@
+# @tag: unit, compiler, interpreter
+# @cover src/compiler_rust/compiler/src/macro/expansion.rs
+"""Regression guard for macro_emit_enum_in_function_clobbers_module_statics_2026-12-04.
+
+Verifies that a macro whose `emit` block declares an enum, expanded inside a
+function body or nested `if` block, binds that enum's statics locally and does
+not overwrite a same-named module-level enum's statics (while module-level
+expansion remains module-visible via `Opt__make()`).
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{run_under_engine}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.io_runtime.{file_write, file_delete, dir_create_all, dir_remove_all, getpid, time_now_unix_micros}
+
+fn _write_probe(name: text, body: text) -> (text, text):
+    val dir = get_temp_dir() + "/macro_emit_enum_{getpid()}_{time_now_unix_micros()}"
+    val _ = dir_create_all(dir)
+    val path = dir + "/" + name + ".spl"
+    val _ = file_write(path, body)
+    (dir, path)
+
+fn _cleanup_probe(dir: text, path: text):
+    val _ = file_delete(path)
+    val _ = dir_remove_all(dir)
+
+describe "macro emit enum block scoping in seed interpreter":
+    it "does not clobber module or enclosing-function enum statics when expanded in a function or nested if":
+        val (dir, probe) = _write_probe("macro_emit_local",
+            "enum Opt:\n" +
+            "    Yes\n" +
+            "    No\n" +
+            "    static fn make() -> i64:\n" +
+            "        7000\n\n" +
+            "macro mk() -> (returns result: i64):\n" +
+            "    emit result:\n" +
+            "        enum Opt:\n" +
+            "            Yes\n" +
+            "            No\n" +
+            "            static fn make() -> i64:\n" +
+            "                7\n\n" +
+            "fn local() -> i64:\n" +
+            "    mk!()\n" +
+            "    Opt.make() * 10 + Opt__make()\n\n" +
+            "fn local_nested() -> i64:\n" +
+            "    enum Opt:\n" +
+            "        Yes\n" +
+            "        No\n" +
+            "        static fn make() -> i64:\n" +
+            "            1\n" +
+            "    var inner = 0\n" +
+            "    if true:\n" +
+            "        mk!()\n" +
+            "        inner = Opt.make()\n" +
+            "    inner * 10 + Opt.make()\n\n" +
+            "fn main():\n" +
+            "    val before = Opt.make()\n" +
+            "    val r = local()\n" +
+            "    val after = Opt.make()\n" +
+            "    val after_dunder = Opt__make()\n" +
+            "    val nested = local_nested()\n" +
+            "    val after_nested = Opt.make()\n" +
+            "    print before\n" +
+            "    print r\n" +
+            "    print after\n" +
+            "    print after_dunder\n" +
+            "    print nested\n" +
+            "    print after_nested\n")
+        val (out_i, err_i, rc_i) = run_under_engine(probe, "interpret")
+        _cleanup_probe(dir, probe)
+        if rc_i != 0:
+            print "interp failed rc={rc_i} out={out_i} err={err_i}"
+        expect(rc_i).to_equal(0)
+        expect(out_i.trim()).to_equal("7000\n77\n7000\n7000\n71\n7000")
+
+    it "keeps module-level macro-emitted enum statics callable via Opt__make()":
+        val (dir, probe) = _write_probe("macro_emit_module",
+            "macro mk() -> (returns result: i64):\n" +
+            "    emit result:\n" +
+            "        enum Opt:\n" +
+            "            Yes\n" +
+            "            No\n" +
+            "            static fn make() -> i64:\n" +
+            "                7\n\n" +
+            "mk!()\n\n" +
+            "fn main():\n" +
+            "    print Opt__make()\n")
+        val (out_i, err_i, rc_i) = run_under_engine(probe, "interpret")
+        _cleanup_probe(dir, probe)
+        if rc_i != 0:
+            print "interp failed rc={rc_i} out={out_i} err={err_i}"
+        expect(rc_i).to_equal(0)
+        expect(out_i.trim()).to_equal("7")

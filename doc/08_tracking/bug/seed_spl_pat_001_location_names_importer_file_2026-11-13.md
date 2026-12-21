@@ -1,7 +1,7 @@
 # Seed: SPL-PAT-001 location names the importing file, not the defining file
 
 - id: seed_spl_pat_001_location_names_importer_file_2026-11-13
-- status: wait-verify (2026-12-08: `src/compiler_rust` fix committed + `cargo test` PASS; awaiting seed rebuild/redeploy of `bin/local/simple`)
+- Status: CLOSED (P3) (2026-12-21: verified on rebuilt tip seed; previously wait-verify 2026-12-08 after `src/compiler_rust` fix)
 - severity: P3 (diagnostic quality)
 - found: 2026-11-13, lane work/option-pattern-shape-20261113
 
@@ -49,3 +49,12 @@ Carry the defining module path on the lowered function (or swap
 - Switched all four SPL-PAT-001 `DiagLocation.file` sites in `src/compiler_rust/compiler/src/hir/lower/expr/control.rs` and `src/compiler_rust/compiler/src/hir/lower/stmt_lowering.rs` to `self.body_diagnostic_file()`.
 - Added `spl_pat_001_location_names_defining_module_not_importer_file` in `src/compiler_rust/compiler/src/hir/lower/tests/option_non_option_tests.rs`.
 - Verified: `cargo test -p simple-compiler --lib option_non_option_tests` (17 passed, 0 failed). Awaiting seed rebuild/redeploy of `bin/local/simple`.
+
+## Update 2026-12-21 (Wave H2, `linux_aarch64`)
+
+- Verified on `<tip-seed>` (SHA-256 `a9bafa3a887e5b404833def296a388fc7d18c2f382d51c12838879195aca476c`) at `0c85b401ff89d60236981a5f0caab5b2d4fdec65`:
+  - All 4 `report_if_never_option_with_owner` `DiagLocation` sites in `src/compiler_rust/compiler/src/hir/lower/expr/control.rs` (`2180`, `2295`) and `stmt_lowering.rs` (`5718`, `5872`) use `self.body_diagnostic_file()`.
+  - Direct strict Cranelift JIT two-file probe emits `error[SPL-PAT-001]: .../def_mod.spl:3:9 (fn bad_match): pattern \`Some(_)\` expects Option<T>, found i64 (statement form)` (`RC=1`), naming the defining file `def_mod.spl`.
+  - `test/01_unit/compiler/hir/match_some_on_plain_i64_is_compile_error_spec.spl --mode=interpreter` -> `5 total, 5 passed, 0 failed` (`RC=0`).
+  - Added CU-015 probe spec `test/01_unit/compiler/hir/spl_pat_001_defining_file_location_spec.spl` -> `2 total, 2 passed, 0 failed` (`RC=0`).
+- Status: CLOSED (P3). Evidence: `doc/08_tracking/evidence/wave_h2_p3_seed_jit_vp_2026-12-21.md`.

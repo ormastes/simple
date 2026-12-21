@@ -287,6 +287,9 @@ pub(super) struct StoredArrayCopyPlanner<'p> {
     owner_low: std::cell::Cell<usize>,
     owner_pending: std::cell::RefCell<Vec<(OwnerKey, usize)>>,
     depth: std::cell::Cell<usize>,
+    /// While planning the value of `x = f(.., x, ..)`: that statement and `x`
+    /// (`self_reassign_call`).
+    rebind: Option<(usize, usize)>,
 }
 
 type OwnerKey = (usize, Option<Vec<Pat>>, Option<(TypeId, Vec<Pat>)>);
@@ -574,6 +577,27 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                         }
                     }
                     self.plan_expr(value, holder, target_place.map(|(_, p)| p), rest, frames);
+                } else if let Some(x) = self_reassign_call(target, value).filter(|_| copy_move_enabled()) {
+                    // `x = f(.., x, ..)` is planned as its two-statement
+                    // spelling `val t = f(.., x, ..); x = t`: the call's holder
+                    // is a fresh `t` and the scans see `x = t` first, so a later
+                    // use of the NEW `x` no longer reads as a use of the buffer
+                    // handed to `f`. Every other rule (a parameter's caller,
+                    // class aliases, an earlier store of `x`, a later write
+                    // through the new `x` while another holder keeps the old
+                    // buffer) applies unchanged. `mir_function = pass(mir_function)`
+                    // copied the whole MirFunction per pass.
+                    let rebind = HirStmt::Assign {
+                        target: target.clone(),
+                        value: HirExpr {
+                            kind: HirExprKind::Local(REBIND_TEMP),
+                            ty: value.ty,
+                        },
+                    };
+                    let rest2: Vec<HirStmt> = std::iter::once(rebind).chain(rest.iter().cloned()).collect();
+                    let outer = self.rebind.replace((stmt as *const HirStmt as usize, x));
+                    self.plan_expr(value, Some(REBIND_TEMP), Some(Vec::new()), &rest2, frames);
+                    self.rebind = outer;
                 } else {
                     let (val_holder, prefix) = match target_place {
                         Some((h, p)) => (Some(h), Some(p)),
@@ -694,7 +718,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                         holder.is_none()
                             || holder.as_ref().is_some_and(|h| {
                                 let slot = prefix.as_deref().unwrap_or(&[]);
-                                holder_names(*h, slot, rest, frames).map_or(true, |names| {
+                                holder_names(*h, slot, rest, frames, self.is_array).map_or(true, |names| {
                                     let mut lists = || {
                                         std::iter::once(rest).chain(
                                             frames.iter().flat_map(|f| {
@@ -1203,7 +1227,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                     // `var al = st`: a shallow copy shares what it holds), is
                     // written below the slot.
                     *h != r
-                        && holder_names(*h, slot, rest, frames).map_or(true, |names| {
+                        && holder_names(*h, slot, rest, frames, self.is_array).map_or(true, |names| {
                             names
                                 .iter()
                                 .any(|(n, s)| self.after(*n, Probe::Changes(s, true, None), rest, frames))
@@ -2511,7 +2535,12 @@ impl<'p> StoredArrayCopyPlanner<'p> {
             let rebinds = match stmt {
                 HirStmt::Let { local_index, .. } => *local_index == r,
                 HirStmt::Assign { target, value } => {
-                    matches!(target.kind, HirExprKind::Local(t) if t == r) && !mentions(value, r)
+                    matches!(target.kind, HirExprKind::Local(t) if t == r)
+                        && (!mentions(value, r)
+                            // The statement being planned as `val t = f(x); x = t`
+                            // (an enclosing loop re-runs it): its value is checked
+                            // by `stmt_hits` below, then `x` is rebound.
+                            || self.rebind == Some((stmt as *const HirStmt as usize, r)))
                 }
                 _ => false,
             };
@@ -3756,6 +3785,7 @@ impl<'a> MirLowerer<'a> {
             owner_low: std::cell::Cell::new(usize::MAX),
             owner_pending: Default::default(),
             depth: Default::default(),
+            rebind: None,
         };
         planner.plan(body);
         (planner.out, planner.out_struct)
@@ -5214,6 +5244,31 @@ fn is_scalar(ty: TypeId) -> bool {
     )
 }
 
+/// `SIMPLE_SEED_COPY_MOVE=1` turns on the two move rules below (`x = f(.., x, ..)`
+/// planned as `val t = f(.., x, ..); x = t`, and an exact array-`push` holder);
+/// unset or any other value keeps the previous planner. Read once per process.
+fn copy_move_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SIMPLE_SEED_COPY_MOVE").as_deref() == Ok("1"))
+}
+
+/// The fresh `t` of `x = f(.., x, ..)` planned as `val t = f(.., x, ..); x = t`.
+/// No real local has this index.
+const REBIND_TEMP: usize = usize::MAX - 1;
+
+/// `x = f(.., x, ..)` / `x = recv.m(.., x, ..)`: the local `x` is passed whole
+/// as an argument of the call it is reassigned from.
+fn self_reassign_call(target: &HirExpr, value: &HirExpr) -> Option<usize> {
+    let HirExprKind::Local(x) = target.kind else {
+        return None;
+    };
+    let args = match &value.kind {
+        HirExprKind::Call { args, .. } | HirExprKind::MethodCall { args, .. } => args,
+        _ => return None,
+    };
+    args.iter().any(|a| is_local(a, x)).then_some(x)
+}
+
 /// Past this many tracked `(local, slot)` names a store is copied instead.
 const MAX_HOLDER_NAMES: usize = 256;
 
@@ -5233,7 +5288,13 @@ const MAX_HOLDER_NAMES: usize = 256;
 /// `self` grew the set without bound and `add` deduped it linearly, so one
 /// 1,745-line function never finished planning (Stage 2 timeout,
 /// doc/08_tracking/bug/seed_stored_array_planner_holder_names_blowup_2026-12-13.md).
-fn holder_names(h: usize, slot: &[Pat], rest: &[HirStmt], frames: &[Frame<'_>]) -> Option<Vec<(usize, Vec<Pat>)>> {
+fn holder_names(
+    h: usize,
+    slot: &[Pat],
+    rest: &[HirStmt],
+    frames: &[Frame<'_>],
+    ia: &dyn Fn(TypeId) -> bool,
+) -> Option<Vec<(usize, Vec<Pat>)>> {
     type Set = Vec<(usize, Vec<Pat>)>;
     fn slots_of(set: &Set, m: usize) -> Vec<Vec<Pat>> {
         set.iter().filter(|(x, _)| *x == m).map(|(_, p)| p.clone()).collect()
@@ -5246,13 +5307,13 @@ fn holder_names(h: usize, slot: &[Pat], rest: &[HirStmt], frames: &[Frame<'_>]) 
     /// Slots a value `v` holds, given the tracked set, without duplicates: a
     /// call yields `p` and `[Any] ++ p`, so nested calls would otherwise
     /// double the list at every level.
-    fn held(v: &HirExpr, set: &Set) -> Vec<Vec<Pat>> {
-        let mut out = held_raw(v, set);
+    fn held(v: &HirExpr, set: &Set, ia: &dyn Fn(TypeId) -> bool) -> Vec<Vec<Pat>> {
+        let mut out = held_raw(v, set, ia);
         let mut uniq = HashSet::new();
         out.retain(|p| uniq.insert(p.clone()));
         out
     }
-    fn held_raw(v: &HirExpr, set: &Set) -> Vec<Vec<Pat>> {
+    fn held_raw(v: &HirExpr, set: &Set, ia: &dyn Fn(TypeId) -> bool) -> Vec<Vec<Pat>> {
         if is_scalar(v.ty) {
             return Vec::new();
         }
@@ -5279,23 +5340,23 @@ fn holder_names(h: usize, slot: &[Pat], rest: &[HirStmt], frames: &[Frame<'_>]) 
             HirExprKind::StructInit { fields, .. } => fields
                 .iter()
                 .enumerate()
-                .flat_map(|(i, f)| held(f, set).into_iter().map(move |p| prepend(Pat::Field(i), &p)))
+                .flat_map(|(i, f)| held(f, set, ia).into_iter().map(move |p| prepend(Pat::Field(i), &p)))
                 .collect(),
             HirExprKind::Array(items) => items
                 .iter()
-                .flat_map(|f| held(f, set).into_iter().map(|p| prepend(Pat::Index, &p)))
+                .flat_map(|f| held(f, set, ia).into_iter().map(|p| prepend(Pat::Index, &p)))
                 .collect(),
             HirExprKind::Dict(pairs) => pairs
                 .iter()
-                .flat_map(|(_, f)| held(f, set).into_iter().map(|p| prepend(Pat::Any, &p)))
+                .flat_map(|(_, f)| held(f, set, ia).into_iter().map(|p| prepend(Pat::Any, &p)))
                 .collect(),
             HirExprKind::Call { func, args } if is_wrap_ctor(func) => args
                 .iter()
-                .flat_map(|f| held(f, set).into_iter().map(|p| prepend(Pat::Any, &p)))
+                .flat_map(|f| held(f, set, ia).into_iter().map(|p| prepend(Pat::Any, &p)))
                 .collect(),
             HirExprKind::Tuple(items) => items
                 .iter()
-                .flat_map(|f| held(f, set).into_iter().map(|p| prepend(Pat::Any, &p)))
+                .flat_map(|f| held(f, set, ia).into_iter().map(|p| prepend(Pat::Any, &p)))
                 .collect(),
             HirExprKind::BuiltinCall { name, args }
                 if matches!(
@@ -5303,7 +5364,7 @@ fn holder_names(h: usize, slot: &[Pat], rest: &[HirStmt], frames: &[Frame<'_>]) 
                     "rt_enum_payload" | "rt_unwrap_or_self" | "rt_unwrap_or_trap" | "rt_tuple_get"
                 ) && !args.is_empty() =>
             {
-                held(&args[0], set)
+                held(&args[0], set, ia)
                     .into_iter()
                     .map(|p| if p.is_empty() { p } else { p[1..].to_vec() })
                     .collect()
@@ -5313,9 +5374,9 @@ fn holder_names(h: usize, slot: &[Pat], rest: &[HirStmt], frames: &[Frame<'_>]) 
                 else_branch,
                 ..
             } => {
-                let mut out = held_raw(then_branch, set);
+                let mut out = held_raw(then_branch, set, ia);
                 if let Some(eb) = else_branch {
-                    out.extend(held_raw(eb, set));
+                    out.extend(held_raw(eb, set, ia));
                 }
                 out
             }
@@ -5324,9 +5385,9 @@ fn holder_names(h: usize, slot: &[Pat], rest: &[HirStmt], frames: &[Frame<'_>]) 
                 value,
                 body,
             } => {
-                let extra = held(value, set);
+                let extra = held(value, set, ia);
                 if extra.is_empty() {
-                    held_raw(body, set)
+                    held_raw(body, set, ia)
                 } else {
                     let mut extended = set.clone();
                     for p in extra {
@@ -5334,23 +5395,36 @@ fn holder_names(h: usize, slot: &[Pat], rest: &[HirStmt], frames: &[Frame<'_>]) 
                             extended.push((*local_idx, p));
                         }
                     }
-                    held_raw(body, &extended)
+                    held_raw(body, &extended, ia)
                 }
             }
             HirExprKind::MethodCall {
                 receiver, method, ..
-            } if matches!(method.as_str(), "unwrap" | "unwrap_or") => held(receiver, set)
+            } if matches!(method.as_str(), "unwrap" | "unwrap_or") => held(receiver, set, ia)
                 .into_iter()
                 .map(|p| if p.is_empty() { p } else { p[1..].to_vec() })
                 .collect(),
+            // `xs.push(v)` on an array is `xs` with `v` as an element: what `xs`
+            // holds stays at its own path, `v` goes one element down. The
+            // generic call rule (`[Any] ++ p` as well) grew `xs = xs.push(v)`
+            // in a loop by one step per round until the set was dropped, and
+            // every such store was copied (`funcs = funcs.push(f)` in
+            // mir_module_functions_sorted: one whole MirFunction per function).
+            HirExprKind::MethodCall {
+                receiver, method, args, ..
+            } if method == "push" && args.len() == 1 && copy_move_enabled() && ia(receiver.ty) => {
+                let mut out = held(receiver, set, ia);
+                out.extend(held(&args[0], set, ia).into_iter().map(|p| prepend(Pat::Index, &p)));
+                out
+            }
             HirExprKind::Call { args, .. } => args
                 .iter()
-                .flat_map(|a| held(a, set))
+                .flat_map(|a| held(a, set, ia))
                 .flat_map(|p| [prepend(Pat::Any, &p), p])
                 .collect(),
             HirExprKind::MethodCall { receiver, args, .. } => std::iter::once(&**receiver)
                 .chain(args.iter())
-                .flat_map(|a| held(a, set))
+                .flat_map(|a| held(a, set, ia))
                 .flat_map(|p| [prepend(Pat::Any, &p), p])
                 .collect(),
             _ => Vec::new(),
@@ -5366,7 +5440,7 @@ fn holder_names(h: usize, slot: &[Pat], rest: &[HirStmt], frames: &[Frame<'_>]) 
             }
         }
     }
-    fn walk(list: &[HirStmt], set: &mut Set, seen: &mut HashSet<(usize, Vec<Pat>)>) {
+    fn walk(list: &[HirStmt], set: &mut Set, seen: &mut HashSet<(usize, Vec<Pat>)>, ia: &dyn Fn(TypeId) -> bool) {
         for s in list {
             if set.len() > MAX_HOLDER_NAMES {
                 return;
@@ -5377,19 +5451,19 @@ fn holder_names(h: usize, slot: &[Pat], rest: &[HirStmt], frames: &[Frame<'_>]) 
                     value: Some(v),
                     ..
                 } => {
-                    let slots = held(v, set);
+                    let slots = held(v, set, ia);
                     add(set, seen, *local_index, slots);
                 }
                 HirStmt::Assign { target, value } => {
                     if let HirExprKind::Local(n) = target.kind {
-                        let slots = held(value, set);
+                        let slots = held(value, set, ia);
                         add(set, seen, n, slots);
                     }
                 }
                 _ => {}
             }
             for l in child_stmt_lists(s) {
-                walk(l, set, seen);
+                walk(l, set, seen, ia);
             }
         }
     }
@@ -5397,11 +5471,11 @@ fn holder_names(h: usize, slot: &[Pat], rest: &[HirStmt], frames: &[Frame<'_>]) 
     let mut seen: HashSet<(usize, Vec<Pat>)> = set.iter().cloned().collect();
     loop {
         let before = set.len();
-        walk(rest, &mut set, &mut seen);
+        walk(rest, &mut set, &mut seen, ia);
         for f in frames {
-            walk(f.rest, &mut set, &mut seen);
+            walk(f.rest, &mut set, &mut seen, ia);
             if let Some(b) = f.loop_body {
-                walk(b, &mut set, &mut seen);
+                walk(b, &mut set, &mut seen, ia);
             }
         }
         if set.len() > MAX_HOLDER_NAMES {

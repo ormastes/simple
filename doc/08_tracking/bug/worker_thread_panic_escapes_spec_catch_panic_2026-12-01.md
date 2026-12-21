@@ -3,7 +3,7 @@
 - **Id:** worker_thread_panic_escapes_spec_catch_panic_2026-12-01
 - **Severity:** P3. Test-only reach: a spec cannot observe state after a worker
   panic, so the async_host "worker body raises" slot-release path is unpinned.
-- **Status:** wait-verify (2026-12-08: `src/compiler_rust` fix committed + `cargo test` PASS; awaiting seed rebuild/redeploy of `bin/local/simple`).
+- **Status:** CLOSED (P3) — verified on `linux_aarch64` tip Rust seed (`2026-12-21`, Wave I1).
 - **Observed:** 2026-12-01, Rust seed `f43f68c218e`, `simple test`
   (interpreter), `release/1.0.0` after #13366.
 
@@ -63,3 +63,10 @@ Simple can change what `spec_catch_panic` observes. Not fixed in this lane.
 - Updated `join_isolated_thread` in `src/compiler_rust/compiler/src/interpreter_extern/concurrency.rs` to extract Rust `&str`/`String` worker panic payloads and propagate them via `CompileError::panic_raised` (`E3017`).
 - Added `join_isolated_thread_propagates_e3017_panic_payload` in `concurrency.rs` and `isolated_worker_thread_panic_is_caught_by_spec_catch_panic` in `src/compiler_rust/compiler/tests/spec_catch_panic_boundary.rs`.
 - Verified: `cargo test -p simple-compiler --lib join_isolated_thread_propagates_e3017_panic_payload` (1 passed, 0 failed), `backend_aware_spawn_tests` (4 passed, 0 failed), and `--test spec_catch_panic_boundary` (11 passed, 0 failed). Awaiting seed rebuild/redeploy of `bin/local/simple`.
+
+## 2026-12-21 — Wave I1 Closure (`CLOSED (P3)`)
+
+- Host: `linux_aarch64`, base `ec3a81ca2d421df1d3d027f71ec4217c8ce04626`, tip Rust seed `<tip-seed>` (SHA-256 `c72b931ea488489cc2d7e59a71ba7650acdd5d572a24d64ab5dee90f9a16fc0e`).
+- Source confirmed: `join_isolated_thread` (`src/compiler_rust/compiler/src/interpreter_extern/concurrency.rs:589-609`) propagates `E3017` panic payloads via `CompileError::panic_raised`.
+- CU-015 specs: `test/01_unit/compiler/interpreter/worker_thread_panic_catch_spec.spl` (2/2 PASS, `RC=0`, covers both `HostRuntime.multi_threaded(1)` + `scheduler.run_one()` and raw `thread_spawn` join under `expect_panic`) and `test/01_unit/compiler/backend/interpreter_backend_spec_catch_panic_spec.spl` (10/10 PASS, `RC=0`).
+- Note: `async_host_shared_scenarios_spec.spl` passed 22/23 (the worker-panic reaping test passed; the lone failure is an unrelated `E1003` on `PackageFuture`). Evidence: `doc/08_tracking/evidence/wave_i1_p3_seed_jit_rt_2026-12-21.md`.

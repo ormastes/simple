@@ -315,6 +315,84 @@ OUT_DIR="$arm_evidence" TMPDIR="$private_tmp" CLANG=/usr/bin/clang \
   sh scripts/check/check-simpleos-arm64-el0-fsync.shs
 ```
 
+### ARM64 EL0 RAM descriptor QEMU evidence
+
+The standalone C and assembly fixture at release commit
+`1ef7109b0e80b2cafacd72ecbf7f16cf506f6941` passed with Clang and LLD 18.1.3
+and QEMU 8.2.2 on the AArch64 `virt` Cortex-A57 target. It checked read,
+write, and truncate visibility across open descriptors, descriptor bounds,
+unlink and recreation with the original descriptor pinned, and close.
+The guest emitted `EL0_RAM_FD_OK` and the gate exited 0. This covers the
+RAM descriptor lifetime contract under QEMU. Media durability, Simple-built
+firmware, and physical board runs require separate evidence.
+
+```sh
+PATH=/usr/lib/llvm-18/bin:/usr/bin:/bin OUT_DIR="$arm_evidence" TMPDIR="$private_tmp" \
+  CLANG=/usr/bin/clang QEMU_SYSTEM_AARCH64=/usr/bin/qemu-system-aarch64 \
+  sh scripts/check/check-simpleos-arm64-ram-fd.shs
+```
+
+The ELF SHA-256 was
+`91cd0b9445b162b0f5329e7ef620da733194ad262241d9a720ac4d91161018d8`.
+The serial log SHA-256 was
+`6f03b07ccfa8776b9ab0a114ef27356b0c8a7a590a472d462767790fed4be828`.
+The `arm64-ram-fd-1ef7/receipt.sdn` SHA-256
+`279e6699073fcea2e0628dc0e1ed0f0a27ffb3d589e2769314b6d82371a5e5f5`
+binds the source archive, toolchain, ELF, serial log, and exit status.
+
+### ARM64 EL0 mapping exhaustion QEMU evidence
+
+The stock C and assembly fixture at release commit
+`f1b0aa8e16fa23995841a4e31bf532fc81039c9a` passed on the AArch64 `virt`
+Cortex-A57 target with Clang and LLD 18.1.3 and QEMU 8.2.2. It issued four
+EL0 `mmap` calls. The two-page allocation returned `-ENOMEM` and preserved
+allocation state under both pool and page-table exhaustion. The immediately
+following one-page request succeeded in each case. The guest emitted
+`ARM64_MMAP_POOL_EXHAUSTION_OK` and `ARM64_MMAP_TABLE_EXHAUSTION_OK`, and the
+gate exited 0. This covers the standalone QEMU fixture.
+
+```sh
+PATH=/usr/lib/llvm-18/bin:/usr/bin:/bin OUT_DIR="$arm_evidence" TMPDIR="$private_tmp" \
+  CLANG=/usr/bin/clang QEMU_SYSTEM_AARCH64=/usr/bin/qemu-system-aarch64 \
+  sh scripts/check/check-simpleos-arm64-mmap-exhaustion.shs
+```
+
+The ELF SHA-256 was
+`61c4fd5d965943b7830b53f704697657767a6a5ee3b50a21f38c4a9b7dbaf369`.
+The serial log SHA-256 was
+`4535b3328130657ab8f9d477053d3ef5422f12e600d9eba650b815892682337e`.
+The `arm64-mmap-f1b0/receipt.sdn` SHA-256
+`e70bedfc464a4db41478f7bc0afadf0f3a8455e2ba055446001e65024cef14f7`
+binds the source archive, toolchain, ELF, serial log, and result.
+
+### ARM64 FAT32 preopen flush and reboot evidence
+
+The stock C and assembly fixture at release commit
+`c68536a8526286945065e5e9cf9265f9ba68a66f` passed on AArch64 QEMU `virt`
+with a VirtIO block device. It used Clang and LLD 18.1.3, QEMU 8.2.2,
+dosfstools 4.2, and GNU mtools 4.0.43. The injected flush failure made the
+first file sync return `-EIO`, and the sync retry returned zero. The
+read-only reboot verified the write. Both guests exited cleanly with
+`EL0_PREOPEN_FLUSH_RETRY_OK` and `READ_ONLY_REBOOT_OK`, and the complete
+64 MiB disk matched the expected image. This is the standalone guest
+loaded through QEMU `-kernel`. UEFI and physical storage qualification
+remain pending.
+
+```sh
+PATH=/usr/lib/llvm-18/bin:/usr/sbin:/usr/bin:/bin OUT_DIR="$arm_evidence" TMPDIR="$private_tmp" \
+  CLANG=/usr/bin/clang QEMU_SYSTEM_AARCH64=/usr/bin/qemu-system-aarch64 \
+  sh scripts/check/check-simpleos-arm64-fat32-preopen.shs
+```
+
+The ELF SHA-256 was
+`1524bb25fd8ae5c852d076cb07b3bcc1bedc86d029632772b43c00c323af2706`.
+The disk SHA-256 was
+`c1fe4b955a7666b0b3b22edf3d28246f7a0597e6d105547c3846135860e7a629`.
+The `arm64-fat32-preopen-c685/receipt.sdn` SHA-256
+`309c444ba49a1da2494be86123b28fb7d9779f06d831c5d40718770256fca6c9`
+binds the source archive, toolchain, fault injection, binary, disk and both
+serial logs.
+
 ### Windows compact callback measurement (v2)
 
 On a quiet Windows host, open a fresh PowerShell session for each admitted Phase 4 full CLI. Check the CLI digest against its admission record before running the harness.
@@ -409,6 +487,32 @@ Each per-page log contains `sdoctest_extract` records with path, phase, logical 
 ### Loader alias fixture on Windows
 
 `sh scripts/check/check-loader-unit-identity.shs --selftest` passed all seven controls under Git Bash once its fixture created a real directory symlink. The previous MSYS default produced a copy, causing the alias control to report zero matches. This verifies the trace analyzer and its fixtures. The qualified loader trace and hot-swap execution are still pending.
+
+### Native LLVM XRay producer evidence
+
+The stock XRay adapter gate at release commit
+`4ed80f204282eb0abd8456daf97f22fdc2dec616` passed 69 checks with Ubuntu Clang,
+LLD and compiler-rt 18.1.3. The `x86_64-unknown-linux-gnu` runtime passed
+40 legacy and 26 resident checks. The saturated ring recorded 256 events,
+reported exactly 144 lost events, and left the inexact count at zero.
+Resident events matched canonical function and site IDs and per-context
+order. The AArch64 path supplied object-level checks. This run qualifies
+the native producer and transport. Complete, lost, and truncated streams
+still need replay through the shipped Spy decoder on the qualified CLI.
+
+```sh
+PATH=/usr/lib/llvm-18/bin:/usr/bin:/bin TMPDIR="$xray_evidence" \
+  CLANG=/usr/lib/llvm-18/bin/clang LLVM_OBJDUMP=/usr/lib/llvm-18/bin/llvm-objdump \
+  LLVM_READELF=/usr/lib/llvm-18/bin/llvm-readelf LLVM_NM=/usr/lib/llvm-18/bin/llvm-nm \
+  sh scripts/check/check-xray-llvm-adapter-e2e.shs --keep
+```
+
+The runtime executable SHA-256 was
+`f89ec268805518da501aedacddb6bca32a8f5ed7b61398d56379c6489df5eb27`.
+The `xray-adapter-4ed8/receipt.sdn` SHA-256
+`e5c9398303c08693f6de92b8b8d3ea593c477ae3a23f17400cc40a64c62134e9`
+binds the release sources, executable, compiler-rt archive, AArch64 object,
+and raw logs.
 
 ### Native C provider rejection and recovery
 
@@ -552,6 +656,53 @@ sentinels intact. `directx-gt705-frame-matrix-60a75d3` contains
 `32d74b012e1ec78509743018fddcfb2c8520294aefae323b5f30874795866c42`.
 These runs qualify the stated hardware C D3D11 replay and readback. Full Simple
 GPU paths and device throughput remain open.
+
+The unmodified `sh scripts/build/build_spl_directx.shs --msvc` self-test passed
+on release `45b8a6a4792d7aaf3cad079659b1ef96be98e6ab`. It used Clang-cl
+23.1.2, MSVC tools 14.44.35207, and Windows SDK 10.0.26100.0 on the physical
+GT 705 above. Three 3840×2160 clear and checksum cycles, fence handling,
+shared-device 3D render and readback, and the native provider round trip
+passed. The timestamp query returned `disjoint=1` and zero elapsed time.
+The self-test executable SHA-256 is
+`afd6986b1cd516b70042c5d1b0db88d8e6fbf3f5a9071a646059edf591375875`.
+`directx-sibling-45b8/receipt.sdn` binds the source, toolchain, adapter, and
+artifacts with SHA-256
+`a9f55052e8f19afa20cfd3def18468a99b193ab5696336da0e7549702fb23be1`.
+
+The Windows D3D12 native C sibling also passed on the physical GT 705. From
+release commit `3b4e4a1b0f263305fbacb79ddc9302675ebfb0a4`, run
+`sh scripts/build/build_spl_d3d12.shs --msvc` in an x64 Visual Studio developer
+environment with LLVM clang-cl 23.1.2, VC 14.44.35207, and SDK 10.0.26100.0.
+On Windows 11 with NVIDIA driver `23.21.13.9135`, the self-test exited 0 after
+verifying buffer upload, copy, download and checksum, native fence operations,
+submission retirement, and compute PSO readback with zero mismatches. The
+timestamp query returned a frequency of 1 GHz and one interval of 858,112 ns.
+This run covers the standalone C sibling on the reported adapter. The Simple
+D3D12 CLI and performance qualification remain pending.
+
+The executable SHA-256 was
+`94b944b37ce16f00efbe67f2659201dba4ee5aebcb174a14c78559974d6521bc`.
+The execution log SHA-256 was
+`abd825928e8585d2d6d6a52faabbc738d9e2a8bf3aed9aa5ab310bb6ed8c4c44`.
+The retained `directx-d3d12-3b4e/receipt.sdn` binds the source archive,
+toolchain, native DLL, adapter, and result with SHA-256
+`c5f962b91b559b8b636ba38c128cccc3886fa08e704ceb987182d7fe49355894`.
+
+The Windows OpenCL C source lane at release commit
+`f557eff7d8d13de85b9f7ed9c075b69b8a820a4b` matched all 256 pixels across fill,
+copy, alpha, and scroll on the GT 705 with driver 391.35 and OpenCL C 1.1.
+Run `sh scripts/check/check-opencl-generated-2d-readback.shs --windows-source /c/temp/opencl-source-run`
+with a fresh absolute output directory and an x64 clang 23.1.2 Visual Studio
+environment. The same executable reported one mismatched pixel and exited 4
+after flipping bit 0 of fill output pixel 0. A missing C compiler exited 2
+before writing execution evidence. Font, SPIR-V, and the Simple CLI remain
+outside this run.
+
+The `opencl-gt705-f557/receipt.sdn` SHA-256
+`528be1478ef837745dbb8e86bbb602b33ae530364c09cdb1e9ab2977cfeca563`
+binds exact release inputs, device, toolchain, executable, and pixel artifacts.
+The executable SHA-256 was
+`d2765c6d588ceeb6ce79ccab761c0f6461002f5485b546483795c243bb2f15ab`.
 
 Windows `vulkaninfo --summary` still returned `ERROR_INITIALIZATION_FAILED`
 from `vkEnumeratePhysicalDevices`. The WSL probe enumerated only the CPU

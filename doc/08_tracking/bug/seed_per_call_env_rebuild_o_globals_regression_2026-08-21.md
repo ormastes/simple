@@ -291,3 +291,16 @@ Not pursued in this lane: structural src/compiler_rust CowEnv follow-up; confirm
 ## 2026-12-08 ARM64 Linux verification (A3-V2)
 
 - **Status:** `wait-verify` — `publish_candidate_entries` verified in `value.rs`, `env_scope_bucket_hoist_contract_spec.spl` 2/2 PASS, scaling probe flat (`n=0` 0.130s, `n=4096` 0.175s); `check-lint-cost-budget.shs --budget 60` on `driver_types.spl` still >60s and reproducer `probe_1024.spl` is not an existing `_spec.spl`.
+
+## Update 2026-12-21 (Wave H3 verification, HELD `verification_pending`)
+
+- Verified on `linux_aarch64` (`<tip-seed>`, SHA-256 `a9bafa3a887e5b404833def296a388fc7d18c2f382d51c12838879195aca476c`, base `0c85b401ff89d60236981a5f0caab5b2d4fdec65`):
+  - **Cross-module 20k-call probe from module top-level STILL scales O(module globals):**
+    - `var g_0..g_{n-1}`: `n=0` `0.243s` (`SCANNED=100000`, 5/call) → `n=1024` `1.585s` (`SCANNED=20580000`, 1029/call) → `n=4096` `6.103s` (`SCANNED=82020000`, 4101/call, `PUBLISHED=0`, **25.1× wall growth**).
+    - `val g_0..g_{n-1}` (immutable): `n=0` `0.250s` → `n=4096` `6.091s` (`SCANNED=82020000`, `PUBLISHED=0`, **24.4× wall growth**).
+  - **Inside `fn main()`:** flat (`n=0` `0.242s`, 2.0/call → `n=4096` `0.279s`, 2.2/call).
+  - **`check-lint-cost-budget.shs --fixture src/compiler/80.driver/driver_types.spl --budget 60`:** **FAIL** (`RC=1`, `load=6.70`, `concurrent simple=1`).
+  - **`env_scope_bucket_hoist_contract_spec.spl`:** `2 total, 2 passed, 0 failed` (`313ms`, `RC=0`).
+  - **`cargo test -p simple-compiler value_tests`:** `not_run` (no Cargo in Wave H).
+- Evidence: [wave_h3_p3_seed_interp_vp_2026-12-21.md](../evidence/wave_h3_p3_seed_interp_vp_2026-12-21.md).
+- Remains `verification_pending`.

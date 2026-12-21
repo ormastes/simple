@@ -1,0 +1,100 @@
+# @tag: unit, compiler, interpreter
+# @cover src/compiler_rust/compiler/src/interpreter/expr/control.rs
+# @cover src/compiler_rust/compiler/src/value.rs
+"""Regression guard for match_arm_rebound_pattern_binding_copies_back_2026-12-05.
+
+Verifies that redeclaring (`val v = ...`) or mutating (`v = ...`) a pattern-bound
+variable in a value-position `match` arm or `if val` branch never copies back to
+a same-named outer variable, while writes to unrelated outer variables still
+copy back.
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{run_under_engine}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.io_runtime.{file_write, file_delete, dir_create_all, dir_remove_all, getpid, time_now_unix_micros}
+
+fn _write_probe(name: text, body: text) -> (text, text):
+    val dir = get_temp_dir() + "/match_rebind_{getpid()}_{time_now_unix_micros()}"
+    val _ = dir_create_all(dir)
+    val path = dir + "/" + name + ".spl"
+    val _ = file_write(path, body)
+    (dir, path)
+
+fn _cleanup_probe(dir: text, path: text):
+    val _ = file_delete(path)
+    val _ = dir_remove_all(dir)
+
+describe "match arm and if val rebound pattern bindings":
+    it "never copies rebound or mutated pattern bindings back to same-named outer vars":
+        val (dir, probe) = _write_probe("rebind_no_copy_back",
+            "enum MyOpt:\n" +
+            "    Some(i64)\n" +
+            "    None\n\n" +
+            "fn main():\n" +
+            "    var v1 = 0\n" +
+            "    val r1 = match MyOpt.Some(5):\n" +
+            "        case MyOpt.Some(v1):\n" +
+            "            val v1 = v1 + 1\n" +
+            "            v1\n" +
+            "        case MyOpt.None:\n" +
+            "            0\n" +
+            "    var v2 = 10\n" +
+            "    val r2 = match MyOpt.Some(5):\n" +
+            "        case MyOpt.Some(v2):\n" +
+            "            v2 = v2 + 2\n" +
+            "            v2\n" +
+            "        case MyOpt.None:\n" +
+            "            0\n" +
+            "    var v3 = 10\n" +
+            "    var out3 = 0\n" +
+            "    val r3 = match MyOpt.Some(5):\n" +
+            "        case MyOpt.Some(v3):\n" +
+            "            val v3 = v3 + 1\n" +
+            "            out3 = v3 + 10\n" +
+            "            v3\n" +
+            "        case MyOpt.None:\n" +
+            "            0\n" +
+            "    var v4 = 10\n" +
+            "    val r4 = if val MyOpt.Some(v4) = MyOpt.Some(5):\n" +
+            "        val v4 = v4 + 1\n" +
+            "        v4\n" +
+            "    else:\n" +
+            "        0\n" +
+            "    print r1\n" +
+            "    print v1\n" +
+            "    print r2\n" +
+            "    print v2\n" +
+            "    print r3\n" +
+            "    print out3\n" +
+            "    print v3\n" +
+            "    print r4\n" +
+            "    print v4\n")
+        val (out_i, err_i, rc_i) = run_under_engine(probe, "interpret")
+        _cleanup_probe(dir, probe)
+        if rc_i != 0:
+            print "interp failed rc={rc_i} out={out_i} err={err_i}"
+        expect(rc_i).to_equal(0)
+        expect(out_i.trim()).to_equal("6\n0\n7\n10\n6\n16\n10\n6\n10")
+
+    it "keeps exact outer variable name v untouched on match arm rebind":
+        val (dir, probe) = _write_probe("exact_var_v",
+            "enum MyOpt:\n" +
+            "    Some(i64)\n" +
+            "    None\n\n" +
+            "fn main():\n" +
+            "    var v = 0\n" +
+            "    val r = match MyOpt.Some(5):\n" +
+            "        case MyOpt.Some(v):\n" +
+            "            val v = v + 1\n" +
+            "            v\n" +
+            "        case MyOpt.None:\n" +
+            "            0\n" +
+            "    print r\n" +
+            "    print v\n")
+        val (out_i, err_i, rc_i) = run_under_engine(probe, "interpret")
+        _cleanup_probe(dir, probe)
+        if rc_i != 0:
+            print "interp failed rc={rc_i} out={out_i} err={err_i}"
+        expect(rc_i).to_equal(0)
+        expect(out_i.trim()).to_equal("6\n0")

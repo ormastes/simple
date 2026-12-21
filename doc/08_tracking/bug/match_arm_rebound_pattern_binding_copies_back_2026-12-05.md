@@ -1,7 +1,7 @@
 # match_arm_rebound_pattern_binding_copies_back_2026-12-05
 
 - Bug ID: `match_arm_rebound_pattern_binding_copies_back_2026-12-05`
-- Status: wait-verify
+- Status: CLOSED (P3)
 - Priority: P3
 - Canonical record: [doc/08_tracking/bug/db/match_arm_rebound_pattern_binding_copies_back_2026-12-05.sdn](db/match_arm_rebound_pattern_binding_copies_back_2026-12-05.sdn) (exact ID `match_arm_rebound_pattern_binding_copies_back_2026-12-05`).
 - Source: [src/compiler_rust/compiler/src/interpreter/expr/control.rs](../../../src/compiler_rust/compiler/src/interpreter/expr/control.rs); historical source line `357`.
@@ -18,3 +18,13 @@ This is a registration index for the existing canonical record, not a new defect
 - Fixed in `src/compiler_rust/compiler/src/value.rs` (`CowEnv::clear_dirty_name`) and `src/compiler_rust/compiler/src/interpreter/expr/control.rs`: clear dirty tracking on pattern-bound / block-shadowed names before `copy_back_block_writes` so redeclaring or mutating a pattern binding never writes back to an outer variable.
 - Verified `cargo test -p simple-compiler --test interpreter_match_arm_pattern_rebind` (`4 passed; 0 failed`) and `--lib interpreter::expr` (`27 passed; 0 failed`).
 - Status set to `wait-verify` awaiting Rust seed rebuild.
+
+## Update 2026-12-21 (Wave H3 verification, CLOSED (P3))
+
+- Verified on `linux_aarch64` (`<tip-seed>`, SHA-256 `a9bafa3a887e5b404833def296a388fc7d18c2f382d51c12838879195aca476c`, base `0c85b401ff89d60236981a5f0caab5b2d4fdec65`, `SIMPLE_EXECUTION_MODE=interpreter`):
+  - Live probe: `r1=6 v1=0 r2=7 v2=10 r3=6 out3=16 v3=10 r4=6 v4=10` (`RC=0`).
+  - `test/01_unit/compiler/interpreter/match_arm_pattern_rebind_no_copy_back_spec.spl`: `2 total, 2 passed, 0 failed` (`337ms`, `RC=0`).
+  - `test/01_unit/compiler/interpreter/match_expr_binding_scope_spec.spl`: `2 total, 2 passed, 0 failed` (`RC=0`).
+  - `test/01_unit/compiler/interpreter/match_binding_dirty_baseline_spec.spl`: `1 total, 1 passed, 0 failed` (`RC=0`).
+- Evidence: [wave_h3_p3_seed_interp_vp_2026-12-21.md](../evidence/wave_h3_p3_seed_interp_vp_2026-12-21.md).
+- Closed (`Status: CLOSED (P3)`).

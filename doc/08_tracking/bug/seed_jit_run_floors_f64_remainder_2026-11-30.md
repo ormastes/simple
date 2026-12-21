@@ -1,6 +1,6 @@
 # Seed `run` (JIT) floors f64 `%`; every `test` mode truncates (2026-11-30)
 
-Status: wait-verify (2026-12-08: `src/compiler_rust` fix committed + `cargo test` PASS; awaiting seed rebuild/redeploy of `bin/local/simple`). Found while reviewing PR #13036 (JS engine `%`).
+Status: CLOSED (P3) (2026-12-21: verified on rebuilt tip seed; previously wait-verify 2026-12-08 after `src/compiler_rust` fix). Found while reviewing PR #13036 (JS engine `%`).
 
 ## Symptom
 
@@ -68,3 +68,11 @@ spec that runs the JIT tier and asserts `rem_of(-17.0, 5.0) == -2.0`.
 - Switched float `BinOp::Mod` lowering in `src/compiler_rust/compiler/src/codegen/instr/core.rs` from `floor(a/b)` to `trunc(a/b)` so the seed Cranelift/JIT backend computes `a - trunc(a/b)*b` (truncated remainder matching C `fmod`, LLVM `frem`, and the interpreter; pure-Simple `cranelift_codegen_adapter.spl` already calls `fmod`).
 - Added `f64_mod_is_truncated_in_jit` in `src/compiler_rust/compiler/src/codegen/jit_tests.rs` checking `rem_of(-17.0, 5.0) == -2.0` and all operand-sign combinations.
 - Verified: `cargo test -p simple-compiler --lib f64_mod_is_truncated_in_jit` (1 passed, 0 failed) and `codegen::jit::tests` (38 passed, 0 failed). Awaiting seed rebuild/redeploy of `bin/local/simple`.
+
+## Update 2026-12-21 (Wave H2, `linux_aarch64`)
+
+- Verified on `<tip-seed>` (SHA-256 `a9bafa3a887e5b404833def296a388fc7d18c2f382d51c12838879195aca476c`) at `0c85b401ff89d60236981a5f0caab5b2d4fdec65`:
+  - Direct strict Cranelift JIT (`SIMPLE_EXECUTION_MODE=jit SIMPLE_JIT_STRICT=1`) and `interpret` probes agree: `r1=-2.0`, `r2=1.0`, `r3=-2.0`, `r4=2.0` (`RC=0`, no demotion).
+  - Added CU-015 probe spec `test/01_unit/compiler/jit/jit_f64_remainder_trunc_spec.spl` -> `2 total, 2 passed, 0 failed` (`RC=0`).
+  - `test/01_unit/lib/nogc_sync_mut/js/engine/js_arith_sort_spec.spl --mode=interpreter` -> `14 total, 14 passed, 0 failed` (`RC=0`).
+- Status: CLOSED (P3). Evidence: `doc/08_tracking/evidence/wave_h2_p3_seed_jit_vp_2026-12-21.md`.

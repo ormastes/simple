@@ -1,6 +1,8 @@
 'use strict';
 
 const fs = require('node:fs');
+const os = require('node:os');
+const { createHash } = require('node:crypto');
 const path = require('node:path');
 const childProcess = require('node:child_process');
 
@@ -119,7 +121,7 @@ function createArchive(bundle, names, cwd) {
         : ['zip', '-q', bundle, ...names];
     checked(argv, { cwd, env: archiveEnvironment(), stdio: 'inherit' });
 }
-function unpackEvidence(bundle, expected, destination) {
+function unpackEvidence(bundle, expected, destination, inspect = null) {
     insist(regular(bundle), 'expected regular queue evidence archive');
     const windows = process.platform === 'win32';
     const listed = windows ? [WINDOWS_TAR, '-tf', bundle] : ['unzip', '-Z1', bundle];
@@ -129,12 +131,71 @@ function unpackEvidence(bundle, expected, destination) {
         // Never let archive metadata create a filesystem path. Stream only a
         // known flat entry to our own freshly opened regular destination.
         const argv = windows ? [WINDOWS_TAR, '-xOf', bundle, name] : ['unzip', '-p', bundle, name];
-        const output = fs.openSync(path.join(destination, name), 'wx');
+        const filename = path.join(destination, name);
+        const output = fs.openSync(filename, 'wx');
         try {
             checked(argv, { env: archiveEnvironment(), stdio: ['ignore', output, 'inherit'] });
         } finally {
             fs.closeSync(output);
         }
+        if (inspect) inspect(name, filename);
+    }
+}
+function verifyProjection(scope, directory) {
+    insist(Object.hasOwn(FOCUS, scope), 'unknown focused queue evidence case');
+    const expected = focusedFiles(scope);
+    const controls = ['job.sdn', 'queue.sdn', BUNDLE];
+    const optional = 'linux-delegated-capacity.sdn';
+    insist(statIfPresent(directory)?.isDirectory(), 'expected regular evidence directory');
+    const allowed = new Set([...expected, ...controls, 'identity.sdn', optional]);
+    const projected = fs.readdirSync(directory);
+    insist(projected.every(name => allowed.has(name) && regular(path.join(directory, name))),
+        'unexpected published queue projection inventory');
+
+    // Hash stock file bytes even when the calling shell selects a dry host.
+    // Use one reusable bounded buffer for large archived executables.
+    const buffer = Buffer.alloc(1024 * 1024);
+    function digest(filename) {
+        const input = fs.openSync(filename, 'r');
+        const hash = createHash('sha256');
+        try {
+            insist(fs.fstatSync(input).isFile(), 'expected regular queue evidence file: ' + filename);
+            let size;
+            while ((size = fs.readSync(input, buffer, 0, buffer.length, null)) !== 0) {
+                hash.update(buffer.subarray(0, size));
+            }
+            return hash.digest('hex');
+        } finally {
+            fs.closeSync(input);
+        }
+    }
+    const controlPaths = controls.map(name => path.join(directory, name));
+    const hashes = controlPaths.map(digest);
+    const capacity = path.join(directory, optional);
+    function capacityDigest() {
+        const entry = statIfPresent(capacity);
+        if (!entry) return '-';
+        insist(entry.isFile(), 'expected regular delegated capacity policy');
+        return digest(capacity);
+    }
+    const policyHash = capacityDigest();
+    const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'typed-queue-projection.'));
+    try {
+        unpackEvidence(controlPaths[2], expected, scratch, (name, extracted) => {
+            const sidecar = path.join(directory, name);
+            insist(regular(sidecar) && digest(sidecar) === digest(extracted),
+                'published queue evidence differs from archive: ' + name);
+            fs.unlinkSync(extracted);
+        });
+        insist(equalLines(controlPaths.map(digest), hashes), 'queue evidence controls changed during projection check');
+        insist(capacityDigest() === policyHash, 'delegated capacity policy changed during projection check');
+        return [...hashes, policyHash];
+    } finally {
+        for (const name of expected) {
+            const filename = path.join(scratch, name);
+            if (statIfPresent(filename)) fs.unlinkSync(filename);
+        }
+        fs.rmdirSync(scratch);
     }
 }
 function workload(fixture, scope) {
@@ -412,7 +473,7 @@ module.exports = {
     API_INPUTS, BUNDLE, CLI, FIXTURE, FOCUS, GUARD, IMPORTED, SCRIPT,
     checkDiagnostic, checkRejection, focusedGuard, focusedStatus, focusedFiles, identities,
     isolateArtifactCache, positive, receipt, runWorker, verifyBundle, verifyFocused, workload,
-    createArchive, unpackEvidence,
+    createArchive, unpackEvidence, verifyProjection,
 };
 
 const gitVerifier = require('./git-input-verifier.cjs');
@@ -607,6 +668,11 @@ function managed(args) {
 }
 
 function main(argv) {
+    if (argv[0] === '--verify-projection') {
+        insist(argv.length === 3, 'usage: --verify-projection CASE DIRECTORY');
+        console.log(verifyProjection(argv[1], argv[2]).join(' '));
+        return;
+    }
     const { parseArgs } = require('node:util');
     const worker = argv[0] === '--worker';
     const options = { case: { type: 'string', default: 'local' } };

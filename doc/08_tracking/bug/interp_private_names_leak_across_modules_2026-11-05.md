@@ -1,6 +1,6 @@
 # Seed interpreter leaks private (non-pub) names across modules
 
-- **Status:** OPEN (verification_pending — aliased dotted import still leaks on seed interpreter, Wave G3 2026-12-21). P2.
+- **Status:** CLOSED (P2) — fixed in Wave H1 (2026-12-21); aliased and single dotted private-fn imports now rejected with `PRIVATE_FN_VISIBILITY_HINT` on both `interpret` and `jit` lanes.
 - **Found:** tree_wipe follow-up work (family I4).
 - **Layer:** Rust seed interpreter, `src/compiler_rust/compiler/src/interpreter_module/module_evaluator/evaluation_helpers.rs` `register_definitions`.
 
@@ -237,3 +237,21 @@ Confirmed `interp_private_names_selfhost_check_2026-11-09` stays `open`:
 - Root-cause note: `src/compiler_rust/compiler/src/interpreter_module/module_evaluator/evaluation_helpers.rs:329` still inserts every non-`main` `Node::Function` into `global_functions` without checking visibility.
 - Evidence: `doc/08_tracking/evidence/wave_g3_seed_jit_interp_vp_2026-12-21.md`.
 - Disposition: **HELD (`verification_pending`)**.
+
+## Wave H1 Fix & Closure (2026-12-21, `linux_aarch64`)
+
+- **Status:** CLOSED (P2).
+- **Base (`H_BASE`):** `0c85b401ff89d60236981a5f0caab5b2d4fdec65`
+- **Rebuilt Seed SHA-256:** `c72b931ea488489cc2d7e59a71ba7650acdd5d572a24d64ab5dee90f9a16fc0e`
+- **Fix (`src/compiler_rust/compiler/src/interpreter_module/module_loader.rs`):**
+  - Added `module_logical_stem` and `requested_private_check_names` (used only inside `check_private_use_names`, leaving `requested_group_import_names` and its 4 other callers undisturbed).
+  - Extracted `check_private_use_name_list` and invoked it in `load_and_merge_module`'s parent-module fallback before extracting `item_name` from `exports_dict`, blocking both `use app.sub.lib_mod.secret_helper as sh` and `use app.sub.lib_mod.secret_helper` (and even same-named `use app.sub.lib_mod.lib_mod as lm`) with `PRIVATE_FN_VISIBILITY_HINT`.
+  - Guarded the two normal-path `check_private_use_names` sites with `matches!(use_stmt.target, ImportTarget::Group(_))` so module aliases (`use app.sub.lib_mod as lm`) never false-positive.
+- **Honest architectural note:** `src/compiler_rust/compiler/src/interpreter_module/module_evaluator/evaluation_helpers.rs:329` still inserts non-`main` `Node::Function` definitions into `global_functions` without visibility filtering; cross-module private visibility is enforced at import and call boundaries (braced, glob, no-import call, dotted single, and dotted aliased).
+- **Verification:**
+  - `cargo test -p simple-compiler --lib private_fn_visibility_tests`: **10/10 PASS** (`0.01s`).
+  - `test/01_unit/compiler/95.interp/interpreter/private_fn_call_visibility_spec.spl --mode=interpreter`: **3/3 PASS** (`RC=0`).
+  - `test/01_unit/compiler/interpreter/private_fn_aliased_import_visibility_spec.spl --mode=interpreter` (uses `std.spec.engine_probe.{run_under_engine}` on both `interpret` and `jit`, temp dirs cleaned up before every `expect(...)`): **5/5 PASS** (`RC=0`).
+  - Smoke checks: `sdn_overwide_row_roundtrip_spec.spl` **4/4 PASS** (`RC=0`); `src/app/mcp/main.spl --help` **RC=0**; `mcp_stdio_integration_spec.spl` had zero visibility errors (12 failures solely `bin/simple_mcp_server: not found` in worktree); `check src/app/mcp` hit 120s timeout (`RC=124`) with zero visibility errors.
+- **CU-015 close evidence:** `close_evidence reproducer=test/01_unit/compiler/interpreter/private_fn_aliased_import_visibility_spec.spl prevention=test/01_unit/compiler/95.interp/interpreter/private_fn_call_visibility_spec.spl`
+- **Evidence:** `doc/08_tracking/evidence/wave_h1_fix_private_alias_2026-12-21.md`.

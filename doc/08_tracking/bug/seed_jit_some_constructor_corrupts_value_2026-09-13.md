@@ -1,7 +1,8 @@
 # Seed JIT: the explicit `Some(x)` optional constructor produces a corrupt value
 
 - **Filed:** 2026-09-13
-- **Status:** PARTIALLY FIXED (pending seed redeploy AND full re-verification)
+- **Status:** CLOSED (P3) — full 11-line repro verified byte-for-byte on `linux_aarch64` tip Rust seed (`2026-12-21`, Wave I1); historical pre-fix status preserved below:
+  PARTIALLY FIXED (pending seed redeploy AND full re-verification)
   — see "Root cause and fix" below. One confirmed contributing defect is fixed:
   `str(x)`/`text(x)` where `x` is an ANY-typed force-unwrap (e.g.
   `val x: i64? = 42` then `str(x!)`, or any `str(y!)` on a declared nullable
@@ -155,3 +156,9 @@ the seed binary is next redeployed from this source.
 
 Do not close this record until step 1 confirms the full original repro is
 clean on a redeployed seed.
+
+## Wave I1 Closure (2026-12-21, `CLOSED (P3)`)
+
+- Host: `linux_aarch64`, base `ec3a81ca2d421df1d3d027f71ec4217c8ce04626`, tip Rust seed `<tip-seed>` (SHA-256 `c72b931ea488489cc2d7e59a71ba7650acdd5d572a24d64ab5dee90f9a16fc0e`).
+- All 11 repro cases (original lines 1–5 + coercion + declared `i64?` + inline `Some(42)!` + struct optional fields + `str(o2!)`) match byte-for-byte between `SIMPLE_EXECUTION_MODE=interpreter` and `SIMPLE_JIT_STRICT=1 SIMPLE_EXECUTION_MODE=jit` (`RC=0`).
+- CU-015 specs: `test/01_unit/compiler/jit/seed_jit_some_constructor_spec.spl` (2/2 PASS, `RC=0`), `test/01_unit/interpreter/optional_unwrap_payload_spec.spl` (11/11 PASS, `RC=0`), and `test/01_unit/compiler/50.mir/if_val_optional_text_array_spec.spl` (4/4 PASS, `RC=0`). Evidence: `doc/08_tracking/evidence/wave_i1_p3_seed_jit_rt_2026-12-21.md`.

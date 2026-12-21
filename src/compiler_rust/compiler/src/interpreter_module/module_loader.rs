@@ -1127,8 +1127,50 @@ pub const FRIEND_SYMBOL_VISIBILITY_HINT: &str =
 /// Test importers are exempt (owner decision 2026-11-13: "test is special, can
 /// access"), using the same `is_test_caller` definition as
 /// `check_private_call_visibility` so the import and call rules agree.
-fn check_private_use_names(
-    use_stmt: &UseStmt,
+fn module_logical_stem(module_path: &Path) -> Option<&str> {
+    let file_name = module_path.file_name()?.to_str()?;
+    let raw = if file_name == "__init__.spl" || file_name == "mod.spl" {
+        module_path.parent()?.file_name()?.to_str()?
+    } else {
+        module_path.file_stem()?.to_str()?
+    };
+    if let Some((prefix, rest)) = raw.split_once('.') {
+        if !prefix.is_empty() && prefix.bytes().all(|b| b.is_ascii_digit()) && !rest.is_empty() {
+            return Some(rest);
+        }
+    }
+    Some(raw)
+}
+
+/// Import names subject to `check_private_use_names`.
+///
+/// Kept separate from `requested_group_import_names` so the other callers of
+/// that helper keep their braced-group-only semantics. For dotted single and
+/// aliased symbol imports (`use m.secret_helper` / `use m.secret_helper as sh`)
+/// the resolved `module_path` is the parent module (`m.spl`, `m/mod.spl`, or
+/// `m/__init__.spl`), whose logical stem differs from `name`. For module
+/// aliases (`use m as alias`), the logical stem matches `name` and no symbol
+/// check is returned.
+fn requested_private_check_names(use_stmt: &UseStmt, module_path: &Path) -> Option<Vec<String>> {
+    match &use_stmt.target {
+        ImportTarget::Group(_) => requested_group_import_names(use_stmt),
+        ImportTarget::Single(name) | ImportTarget::Aliased { name, .. } => {
+            let has_parent_segment = use_stmt
+                .path
+                .segments
+                .iter()
+                .any(|s| s.as_str() != "crate" && s.as_str() != "self" && s.as_str() != ".");
+            if !has_parent_segment || module_logical_stem(module_path) == Some(name.as_str()) {
+                return None;
+            }
+            Some(vec![name.clone()])
+        }
+        ImportTarget::Glob => None,
+    }
+}
+
+fn check_private_use_name_list(
+    requested: &[String],
     current_file: Option<&Path>,
     module_path: &Path,
     module_label: &str,
@@ -1150,9 +1192,6 @@ fn check_private_use_names(
     }
     let dir_of = |p: &Path| p.parent().map(|d| std::fs::canonicalize(d).unwrap_or_else(|_| d.to_path_buf()));
     let same_dir = dir_of(&importer_abs) == dir_of(module_path);
-    let Some(requested) = requested_group_import_names(use_stmt) else {
-        return Ok(());
-    };
     let owner_key = super::module_cache::module_owner_key(module_path);
     let has_policy = lookup_owner_policy(&owner_key).is_some();
     let importer_str = importer.to_string_lossy();
@@ -1163,9 +1202,9 @@ fn check_private_use_names(
             // a zero-length directory boundary (gap 4, export visibility).
             FnVisibilityOutcome::Allowed
         } else if has_policy {
-            fn_visibility_outcome(&name, &owner_key, &importer_str)
-        } else if provided.private_fns.contains(&name) {
-            if private_import_is_baselined(module_path, &name) {
+            fn_visibility_outcome(name, &owner_key, &importer_str)
+        } else if provided.private_fns.contains(name) {
+            if private_import_is_baselined(module_path, name) {
                 FnVisibilityOutcome::Allowed
             } else {
                 FnVisibilityOutcome::Private
@@ -1174,8 +1213,8 @@ fn check_private_use_names(
             FnVisibilityOutcome::Allowed
         };
         if matches!(outcome, FnVisibilityOutcome::Allowed) {
-            if (provided.private_fns.contains(&name) || lookup_owner_policy(&owner_key).is_some_and(|p| p.private_fns.contains(&name)))
-                && private_import_is_baselined(module_path, &name)
+            if (provided.private_fns.contains(name) || lookup_owner_policy(&owner_key).is_some_and(|p| p.private_fns.contains(name)))
+                && private_import_is_baselined(module_path, name)
                 && !simple_common::tool_closure_quiet::tool_closure_quiet()
                 && !use_warning_seen(format!("priv\u{1}{}\u{1}{}\u{1}{}", module_path.display(), name, importer.display()))
             {
@@ -1201,6 +1240,19 @@ fn check_private_use_names(
         )));
     }
     Ok(())
+}
+
+fn check_private_use_names(
+    use_stmt: &UseStmt,
+    current_file: Option<&Path>,
+    module_path: &Path,
+    module_label: &str,
+    provided: &ProvidedNames,
+) -> Result<(), CompileError> {
+    let Some(requested) = requested_private_check_names(use_stmt, module_path) else {
+        return Ok(());
+    };
+    check_private_use_name_list(&requested, current_file, module_path, module_label, provided)
 }
 
 const PRIVATE_IMPORT_BASELINE: &str = "scripts/check/private_import_baseline.txt";
@@ -1655,7 +1707,7 @@ pub fn load_and_merge_module(
                 let item_name = parent_parts.pop().unwrap();
 
                 // Try to resolve the parent path
-                if let Ok(_parent_module_path) =
+                if let Ok(parent_module_path) =
                     super::path_resolution::resolve_module_path_for_importer(&parent_parts, base_dir, current_file)
                 {
                     // Successfully resolved parent module - recursively load it and extract the item
@@ -1686,6 +1738,19 @@ pub fn load_and_merge_module(
 
                     return load_and_merge_module(&modified_use_stmt, current_file, functions, classes, enums)
                         .and_then(|module_value| {
+                            // Enforce private/friend visibility for dotted single and
+                            // aliased symbol imports (`use m.secret` / `use m.secret as s`).
+                            // The recursive call loaded `parent_module_path` with a
+                            // module-level `Single` target and therefore skipped symbol checks.
+                            if let Some(provided) = lookup_provided_names(&parent_module_path) {
+                                check_private_use_name_list(
+                                    std::slice::from_ref(&item_name),
+                                    current_file,
+                                    &parent_module_path,
+                                    &parent_parts.join("."),
+                                    &provided,
+                                )?;
+                            }
                             // Extract the specific item from the loaded module
                             if let Value::Dict(exports_dict) = &module_value {
                                 if let Some(value) = module_dict_get(exports_dict, &item_name) {
@@ -1722,18 +1787,20 @@ pub fn load_and_merge_module(
         loader_trace!("cache-hit", "{}", module_path.display());
         // Use-list check on the cache path BEFORE merging definitions into the
         // caller's maps so a rejected import never leaks private definitions.
-        if let Some(provided) = lookup_provided_names(&module_path) {
-            if let Err(e) = check_private_use_names(use_stmt, current_file, &module_path, &parts.join("."), &provided) {
-                clear_partial_module_exports(&module_path);
-                unmark_module_loading(&module_path);
-                decrement_load_depth();
-                return Err(e);
-            }
-            if let Err(e) = unprovided_use_outcome(check_unprovided_use_names(use_stmt, current_file, &module_path, &parts.join("."), &provided)) {
-                clear_partial_module_exports(&module_path);
-                unmark_module_loading(&module_path);
-                decrement_load_depth();
-                return Err(e);
+        if matches!(use_stmt.target, ImportTarget::Group(_)) {
+            if let Some(provided) = lookup_provided_names(&module_path) {
+                if let Err(e) = check_private_use_names(use_stmt, current_file, &module_path, &parts.join("."), &provided) {
+                    clear_partial_module_exports(&module_path);
+                    unmark_module_loading(&module_path);
+                    decrement_load_depth();
+                    return Err(e);
+                }
+                if let Err(e) = unprovided_use_outcome(check_unprovided_use_names(use_stmt, current_file, &module_path, &parts.join("."), &provided)) {
+                    clear_partial_module_exports(&module_path);
+                    unmark_module_loading(&module_path);
+                    decrement_load_depth();
+                    return Err(e);
+                }
             }
         }
 
@@ -2259,22 +2326,24 @@ pub fn load_and_merge_module(
     // successfully stays loaded, so another importer (or a lazy first use of
     // a different name) never re-runs its initialization; a cache hit runs
     // the same checks for its own importer.
-    if let Err(e) = check_private_use_names(use_stmt, current_file, &module_path, &parts.join("."), &provided_names) {
-        // Release the loading mark exactly like the evaluation-error arm above.
-        // Leaking it made an in-process retry (the driver's JIT -> interpreter
-        // fallback) see this module as a circular import, return its partial
-        // exports WITHOUT re-running this check, and execute the program with
-        // rc 0 (visibility_error_jit_fallback_fail_open_2026-11-13).
-        clear_partial_module_exports(&module_path);
-        unmark_module_loading(&module_path);
-        decrement_load_depth();
-        return Err(e);
-    }
-    if let Err(e) = unprovided_use_outcome(check_unprovided_use_names(use_stmt, current_file, &module_path, &parts.join("."), &provided_names)) {
-        clear_partial_module_exports(&module_path);
-        unmark_module_loading(&module_path);
-        decrement_load_depth();
-        return Err(e);
+    if matches!(use_stmt.target, ImportTarget::Group(_)) {
+        if let Err(e) = check_private_use_names(use_stmt, current_file, &module_path, &parts.join("."), &provided_names) {
+            // Release the loading mark exactly like the evaluation-error arm above.
+            // Leaking it made an in-process retry (the driver's JIT -> interpreter
+            // fallback) see this module as a circular import, return its partial
+            // exports WITHOUT re-running this check, and execute the program with
+            // rc 0 (visibility_error_jit_fallback_fail_open_2026-11-13).
+            clear_partial_module_exports(&module_path);
+            unmark_module_loading(&module_path);
+            decrement_load_depth();
+            return Err(e);
+        }
+        if let Err(e) = unprovided_use_outcome(check_unprovided_use_names(use_stmt, current_file, &module_path, &parts.join("."), &provided_names)) {
+            clear_partial_module_exports(&module_path);
+            unmark_module_loading(&module_path);
+            decrement_load_depth();
+            return Err(e);
+        }
     }
 
     // Merge freshly loaded definitions into caller's scope (same as cache case above).
@@ -3715,6 +3784,100 @@ mod private_fn_visibility_tests {
             &provided_with_private(&[]),
         );
         assert!(public.is_ok());
+    }
+
+    #[test]
+    fn aliased_dotted_import_of_private_fn_is_an_error() {
+        let u = use_of("use app.sub.lib_mod.secret_helper as sh\n");
+        let r = super::check_private_use_names(
+            &u,
+            Some(std::path::Path::new("app/main.spl")),
+            std::path::Path::new("app/sub/lib_mod.spl"),
+            "app.sub.lib_mod",
+            &provided_with_private(&["secret_helper"]),
+        );
+        let msg = r.expect_err("aliased dotted private fn must be rejected").to_string();
+        assert!(msg.contains(super::PRIVATE_FN_VISIBILITY_HINT), "unexpected error: {msg}");
+    }
+
+    #[test]
+    fn single_dotted_import_of_private_fn_is_an_error() {
+        let u = use_of("use app.sub.lib_mod.secret_helper\n");
+        let r = super::check_private_use_names(
+            &u,
+            Some(std::path::Path::new("app/main.spl")),
+            std::path::Path::new("app/sub/lib_mod.spl"),
+            "app.sub.lib_mod",
+            &provided_with_private(&["secret_helper"]),
+        );
+        let msg = r.expect_err("single dotted private fn must be rejected").to_string();
+        assert!(msg.contains(super::PRIVATE_FN_VISIBILITY_HINT), "unexpected error: {msg}");
+    }
+
+    #[test]
+    fn aliased_dotted_import_of_pub_fn_is_allowed() {
+        let u = use_of("use app.sub.lib_mod.open_api as oa\n");
+        let r = super::check_private_use_names(
+            &u,
+            Some(std::path::Path::new("app/main.spl")),
+            std::path::Path::new("app/sub/lib_mod.spl"),
+            "app.sub.lib_mod",
+            &provided_with_private(&["secret_helper"]),
+        );
+        assert!(r.is_ok());
+    }
+
+    #[test]
+    fn aliased_module_import_is_allowed() {
+        let u = use_of("use app.sub.lib_mod as lm\n");
+        for path in [
+            "app/sub/lib_mod.spl",
+            "app/sub/lib_mod/mod.spl",
+            "app/sub/lib_mod/__init__.spl",
+            "app/sub/10.lib_mod/__init__.spl",
+        ] {
+            let r = super::check_private_use_names(
+                &u,
+                Some(std::path::Path::new("app/main.spl")),
+                std::path::Path::new(path),
+                "app.sub.lib_mod",
+                &provided_with_private(&["lib_mod"]),
+            );
+            assert!(r.is_ok(), "module alias must not be rejected for {path}");
+        }
+    }
+
+    #[test]
+    fn load_and_merge_fallback_blocks_dotted_private_symbols_and_allows_pub_and_module_alias() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sub = dir.path().join("app").join("sub");
+        std::fs::create_dir_all(&sub).expect("mkdir sub");
+        std::fs::write(
+            sub.join("lib_mod.spl"),
+            "fn secret_helper() -> i64:\n    42\nfn lib_mod() -> i64:\n    99\npub fn open_api() -> i64:\n    secret_helper()\n",
+        )
+        .expect("write lib_mod");
+        let importer = dir.path().join("app").join("main.spl");
+        std::fs::write(&importer, "").expect("write main");
+
+        let load = |stmt: &str| {
+            let u = use_of(stmt);
+            let mut fns = std::collections::HashMap::new();
+            let mut classes = std::collections::HashMap::new();
+            let mut enums = std::collections::HashMap::new();
+            super::load_and_merge_module(&u, Some(&importer), &mut fns, &mut classes, &mut enums)
+        };
+
+        for denied in [
+            "use app.sub.lib_mod.secret_helper as sh\n",
+            "use app.sub.lib_mod.secret_helper\n",
+            "use app.sub.lib_mod.lib_mod as lm\n",
+        ] {
+            let msg = load(denied).expect_err(denied).to_string();
+            assert!(msg.contains(super::PRIVATE_FN_VISIBILITY_HINT), "for {denied}: {msg}");
+        }
+        assert!(load("use app.sub.lib_mod.open_api as oa\n").is_ok());
+        assert!(load("use app.sub.lib_mod as lm\n").is_ok());
     }
 }
 

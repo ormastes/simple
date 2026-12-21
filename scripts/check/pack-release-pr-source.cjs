@@ -10,7 +10,7 @@ const { spawnSync } = require('node:child_process');
 const { parseArgs } = require('node:util');
 const { ghApi } = require('./fetch-whole-test-actions-handoff.cjs');
 const { sha256File } = require('./git-input-verifier.cjs');
-const { snapshotIdentity, snapshotRecord } = require('./snapshot-release-pr-candidate.cjs');
+const { snapshotIdentity, snapshotRecord, selectFreshCandidate } = require('./snapshot-release-pr-candidate.cjs');
 
 const REPOSITORY = 'ormastes/simple';
 const REPOSITORY_ID = 1175797696;
@@ -66,14 +66,19 @@ function packDigest(file) {
     }
 }
 
+function sourceIdentityOptions(options) {
+    return { repository: REPOSITORY, repositoryId: REPOSITORY_ID, pr: options.pr,
+        controlSha: options.controlSha, candidateSha: options.candidateSha,
+        expectedHeadSha: options.expectedHeadSha, expectedPullId: options.expectedPullId };
+}
+
 function collect(options, { api, runGit = spawnSync }) {
     requireThat(typeof options.git === 'string' && path.isAbsolute(options.git)
         && DIGEST.test(options.gitSha256 || ''), 'expected pinned absolute Git executable');
     requireThat(options.output, 'expected fresh output path');
     const output = path.resolve(options.output);
     requireThat(!fs.lstatSync(output, { throwIfNoEntry: false }), 'source output already exists');
-    const identityOptions = { repository: REPOSITORY, repositoryId: REPOSITORY_ID, pr: options.pr,
-        controlSha: options.controlSha, candidateSha: options.candidateSha };
+    const identityOptions = sourceIdentityOptions(options);
     const selected = snapshotIdentity(api, identityOptions);
     const snapshot = snapshotRecord(identityOptions, selected);
     const scratch = fs.mkdtempSync(path.join(path.dirname(output), '.release-source-'));
@@ -125,18 +130,29 @@ function collect(options, { api, runGit = spawnSync }) {
     }
 }
 
-if (require.main === module) {
+async function collectSelectedSource(options, deps) {
+    requireThat((options.candidateSha === undefined) !== (options.expectedHeadSha === undefined),
+        'select exactly one of --candidate-sha or --expected-head-sha');
+    if (options.expectedHeadSha === undefined) return collect(options, deps);
+    const pinned = await selectFreshCandidate(deps.api, sourceIdentityOptions(options), deps.wait);
+    return collect({ ...options, ...pinned }, deps);
+}
+
+async function main() {
     try {
         const { values } = parseArgs({ options: Object.fromEntries(['pr', 'control-workflow-sha', 'candidate-sha',
-            'git', 'git-sha256', 'output'].map(name => [name, { type: 'string' }])) });
+            'expected-head-sha', 'git', 'git-sha256', 'output'].map(name => [name, { type: 'string' }])) });
         requireThat(/^[1-9][0-9]*$(?![\s\S])/.test(values.pr || ''), 'expected exact pull request number');
-        const api = (endpoint, paginated) => ghApi(endpoint, paginated, 'github.com');
-        process.stdout.write(collect({ pr: Number(values.pr), controlSha: values['control-workflow-sha'],
-            candidateSha: values['candidate-sha'], git: values.git, gitSha256: values['git-sha256'], output: values.output }, { api }));
+        const api = (endpoint, paginated, _hostname, projection) => ghApi(endpoint, paginated, 'github.com', projection);
+        process.stdout.write(await collectSelectedSource({ pr: Number(values.pr), controlSha: values['control-workflow-sha'],
+            candidateSha: values['candidate-sha'], expectedHeadSha: values['expected-head-sha'],
+            git: values.git, gitSha256: values['git-sha256'], output: values.output }, { api }));
     } catch (error) {
         console.error(`release-pr-source: ${error.message}`);
         process.exitCode = 2;
     }
 }
 
-module.exports = { collect };
+if (require.main === module) main();
+
+module.exports = { collect, collectSelectedSource };

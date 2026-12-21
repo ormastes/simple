@@ -1,0 +1,70 @@
+# Bug: interp_private_names_leak_across_modules_2026-11-05 (aliased dotted import leg)
+#
+# Dotted single/aliased symbol imports (`use app.sub.lib_mod.secret_helper` and
+# `use app.sub.lib_mod.secret_helper as sh`) used to hit the parent-module
+# fallback in `module_loader.rs::load_and_merge_module` and extract private fns
+# without running `check_private_use_names`. Verify both `interpret` and `jit`
+# via `std.spec.engine_probe.{run_under_engine}`.
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{run_under_engine}
+use std.io_runtime.{write_file, mkdir_p, getpid}
+use std.nogc_sync_mut.io_runtime.{dir_remove}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+
+fn lib_mod_source() -> text:
+    "fn secret_helper() -> i64:\n    42\nfn lib_mod() -> i64:\n    99\npub fn open_api() -> i64:\n    secret_helper()\n"
+
+fn run_alias_probe(tag: text, main_src: text, engine: text) -> (text, text, i64):
+    val pid = getpid()
+    val root = get_temp_dir().replace("\\", "/") + "/priv_alias_{tag}_{engine}_{pid}"
+    val _d = dir_remove(root, true)
+    val _a = mkdir_p(root + "/app/sub")
+    val _l = write_file(root + "/app/sub/lib_mod.spl", lib_mod_source())
+    val main_path = root + "/app/main.spl"
+    val _m = write_file(main_path, main_src)
+    val result = run_under_engine(main_path, engine)
+    val _c = dir_remove(root, true)
+    result
+
+describe "aliased dotted import private fn visibility":
+    it "rejects aliased dotted import of a private fn on interpret":
+        val main_src = "use app.sub.lib_mod.secret_helper as sh\nfn main() -> i64:\n    print sh()\n    0\n"
+        val (out, err, rc) = run_alias_probe("priv_alias", main_src, "interpret")
+        val combined = out + err
+        expect(rc != 0).to_equal(true)
+        expect(combined.contains("private fn `secret_helper`")).to_equal(true)
+        expect(combined.contains("mark it `pub` or `export` it")).to_equal(true)
+
+    it "rejects aliased dotted import of a private fn on jit":
+        val main_src = "use app.sub.lib_mod.secret_helper as sh\nfn main() -> i64:\n    print sh()\n    0\n"
+        val (out, err, rc) = run_alias_probe("priv_alias", main_src, "jit")
+        val combined = out + err
+        expect(rc != 0).to_equal(true)
+        expect(combined.contains("private fn `secret_helper`")).to_equal(true)
+
+    it "rejects single dotted import of a private fn on interpret and jit":
+        val main_src = "use app.sub.lib_mod.secret_helper\nfn main() -> i64:\n    print secret_helper()\n    0\n"
+        val (i_out, i_err, i_rc) = run_alias_probe("priv_single", main_src, "interpret")
+        val (j_out, j_err, j_rc) = run_alias_probe("priv_single", main_src, "jit")
+        expect(i_rc != 0).to_equal(true)
+        expect((i_out + i_err).contains("private fn `secret_helper`")).to_equal(true)
+        expect(j_rc != 0).to_equal(true)
+        expect((j_out + j_err).contains("private fn `secret_helper`")).to_equal(true)
+
+    it "allows aliased dotted import of a pub fn on interpret and jit":
+        val main_src = "use app.sub.lib_mod.open_api as oa\nfn main() -> i64:\n    print oa()\n    0\n"
+        val (i_out, i_err, i_rc) = run_alias_probe("pub_alias", main_src, "interpret")
+        val (j_out, j_err, j_rc) = run_alias_probe("pub_alias", main_src, "jit")
+        expect(i_rc).to_equal(0)
+        expect(i_out.contains("42")).to_equal(true)
+        expect(j_rc).to_equal(0)
+        expect(j_out.contains("42")).to_equal(true)
+
+    it "allows module alias even when module defines a same-named private fn":
+        val main_src = "use app.sub.lib_mod as lm\nfn main() -> i64:\n    print lm.open_api()\n    0\n"
+        val (i_out, i_err, i_rc) = run_alias_probe("mod_alias", main_src, "interpret")
+        val (j_out, j_err, j_rc) = run_alias_probe("mod_alias", main_src, "jit")
+        expect(i_rc).to_equal(0)
+        expect(i_out.contains("42")).to_equal(true)
+        expect(j_rc).to_equal(0)
+        expect(j_out.contains("42")).to_equal(true)
