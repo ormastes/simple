@@ -12,13 +12,13 @@
 
 ## Root Cause (Corrected from Wave J3)
 
-- Inside `asm:` block bodies (`Parser::parse_asm` sets `self.in_asm_block_body = true` at `src/compiler_rust/parser/src/stmt_parsing/asm.rs:73`), an instruction string (or preceding operand) followed on the next line by unnamed `in(reg) <expr>` hit `Parser::skip_leading_comparison_continuation` (`src/compiler_rust/parser/src/expressions/binary.rs:263-282`).
-- Because `skip_leading_comparison_continuation` admitted `TokenKind::In` after `TokenKind::Newline | TokenKind::Indent` unconditionally, `Parser::parse_equality` (`src/compiler_rust/parser/src/expressions/binary.rs:297`) consumed `in` as `BinOp::In`, attaching `in(reg)` to the preceding instruction string (or previous operand expression) instead of leaving it as an operand constraint statement for `extract_asm_block_contents`.
+- Inside `asm:` block bodies (`Parser::parse_asm` sets `self.in_asm_block_body = true` at `src/compiler_rust/parser/src/stmt_parsing/asm.rs:73`), an instruction string (or preceding operand) followed on the next line by unnamed `in(reg) <expr>` hit `Parser::skip_leading_comparison_continuation` (`src/compiler_rust/parser/src/expressions/binary.rs:263-282` pre-fix, `:263-290` post-fix).
+- Because `skip_leading_comparison_continuation` admitted `TokenKind::In` after `TokenKind::Newline | TokenKind::Indent` unconditionally (`binary.rs:273` pre-fix), `Parser::parse_equality` (`binary.rs:297` pre-fix, `:304` post-fix) consumed `in` as `BinOp::In`, attaching `in(reg)` to the preceding instruction string (or previous operand expression) instead of leaving it as an operand constraint statement for `extract_asm_block_contents`.
 - Note: `src/compiler_rust/parser/src/expressions/no_paren.rs:428` is **not** involved; it lives inside `extend_bare_expect_argument`, which returns early unless the callee is `"expect"`.
 
 ## Minimal Fix
 
-- In `src/compiler_rust/parser/src/expressions/binary.rs` (`skip_leading_comparison_continuation`), skip the leading `TokenKind::In` continuation when `self.in_asm_block_body` is `true`:
+- In `src/compiler_rust/parser/src/expressions/binary.rs` (`skip_leading_comparison_continuation`, guard added at `:271-273` post-fix), skip the leading `TokenKind::In` continuation when `self.in_asm_block_body` is `true`:
   - Preserves unnamed `in(reg) <expr>` operand constraint statements after instruction strings and consecutive unnamed `in(reg)` lines (matching the 7 real baremetal/kernel sites in `src/`).
   - Leaves ordinary multiline `x\n    in arr` membership expressions outside `asm:` blocks untouched.
   - Leaves same-line `in` expressions untouched.
@@ -34,7 +34,7 @@
 - Full `cargo test -p simple-parser --no-fail-fast`:
   - Lib unit tests: `515 passed; 0 failed; 1 ignored`
   - `tests/leading_comparison_continuation.rs`: `8 passed; 0 failed`
-  - Total across crate: `1531 passed; 7 failed; 2 ignored` (all 7 failures pre-existing and unrelated: `error_recovery_test::test_python_def_detection`, `failure_consumers::stage2_failure_consumers_parse_strictly`, `leading_operator_indent_gate` 4 leading-minus tests, `test_decorator_helpers::test_multiple_decorators`)
+  - Total across crate: `1531 passed; 7 failed; 2 ignored` (all 7 failures pre-existing and unrelated: `error_recovery_test::test_python_def_detection`, `src/compiler_rust/parser/tests/kernel_relocation_consumers_strict_parse.rs:24` (`stage2_failure_consumers_parse_strictly`), `leading_operator_indent_gate` 4 leading-minus tests, `test_decorator_helpers::test_multiple_decorators`)
 
 ### 2. Rebuilt Bootstrap Seed Cranelift Probes
 
