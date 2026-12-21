@@ -1356,6 +1356,48 @@ toolchain and output artifacts.
 | Replay script | `04e36ef9e90cedfb682bf94c015405d9daec04c2d3a3a1f97a08c5af65218f50` |
 | Receipt | `1198a96f08fa7a331a55ade0d4b527f74b08681fd7f16a240eda1f17d0cbe92a` |
 
+The opt-in C latency mode ran at candidate `6b65ec6413aa38b730f24f1be98e96a5264c3dcf`
+with source tree `d99b3d649e7cc4619f427ac98b1ad474dd410e9a` on the same
+GT 705 and driver `23.21.13.9135`. It used the x64 MSVC and SDK environment
+and pinned `clang-cl` 23.1.1 above. The retained `run-latency.cmd` initializes
+`vcvars64.bat 10.0.26100.0` and starts Git Bash in the evidence working
+directory. To replay in that Git Bash session, set `$candidate_checkout` to
+the exact source checkout, `$clang_cl` to the absolute compiler executable,
+and `$output_dir` to a fresh absolute output path. Use a working directory
+outside the source checkout for the compiler's intermediate objects.
+
+```sh
+unset HOST_SHS_LOADED CL _CL_ LINK _LINK_
+export MSYS2_ARG_CONV_EXCL='*' MSYS_NO_PATHCONV=1
+checkout=$(cygpath -am "$candidate_checkout")
+ROOT_DIR="$checkout" \
+  DIRECTX_CLANG_CL="$(cygpath -am "$clang_cl")" \
+  DIRECTX_D3D11_LIFECYCLE_EVIDENCE="$(cygpath -am "$output_dir")" \
+  sh "$checkout/scripts/check/check-windows-directx-d3d11-lifecycle.shs" --latency
+```
+
+The wrapper runs the hardware-only C ABI harness with `--latency-csv`. At
+each size it excluded three warmups and verified 30 measured clears with
+varying colors. The host `QueryPerformanceCounter` interval covers the same
+lifecycle at every size, including device creation, render and staging
+allocation, clear, full staging copy, event polling, first-pixel readback,
+completion and retirement.
+
+| Size | Samples | p50 (ms) | p95 (ms) |
+| --- | ---: | ---: | ---: |
+| 64×64 | 30 | 86.30 | 96.31 |
+| 1920×1080 | 30 | 90.69 | 95.06 |
+| 3840×2160 | 30 | 102.98 | 110.47 |
+
+The percentiles use nearest rank. `d3d11-latency-1ccd` retains the replay
+script, driver and toolchain hashes, all raw samples, and the receipt. The
+`stock-run/latency.csv` SHA-256 is
+`6335272454f4a1434add560af75ec149690ffa79160ad7f971880d5ee75f945b`.
+The `receipt.sdn` SHA-256 is
+`29d986e4dd890fee8bf0b5138ef575aa0229dabb189df799fe2ba0d2c048caf`.
+GPU timer throughput, full-image rendering parity and the production Simple
+caller still require separate evidence.
+
 ### Linux x64 native UTF-8 and vector provider evidence
 
 At release source `68d7a1f3a6cc2125dd34667206ae029ef4adb07f`, the stock C runtime
