@@ -1,7 +1,7 @@
 # str.rfind / last_index_of not found in nested call context (seed interpreter)
 
 - id: seed_nested_call_rfind_missing_2026-11-15
-- status: wait-verify (2026-12-08 ARM64: star_import_fix_edit_spec.spl 8/8 PASS, direct chained rfind probe rc=0 in interp+JIT, wa_src_lane3_workarounds_spec.spl timed out at 50s; lint_star_import.spl:481-483 @workaround stays gated until pre-fix frozen Stage-1 seeds are superseded)
+- status: VERIFICATION_PENDING (P2) — 2026-12-21 Wave F2: tip seed passes star_import_fix_edit_spec.spl (8/8), wa_src_lane3_workarounds_spec.spl (7/7), and direct chained rfind/last_index_of probe (2/2); held because lint_star_import.spl:481-483 @workaround stays gated until pre-fix frozen Stage-1 seed binaries are superseded
 - component: seed interpreter (`src/compiler_rust/compiler/src/interpreter_helpers/method_dispatch.rs`, `call_method_on_value`, `Value::Str` arm)
 - found by: `simple lint` on any `src/compiler/**` file dying with
   `error: semantic: src/app/cli/lint_entry.spl:481:9: method 'rfind' not found on value of type str in nested call context`
@@ -71,3 +71,13 @@ Add `"rfind" | "last_index_of"` to the chained `Value::Str` arm, matching
 - **Workaround site:** `src/compiler/90.tools/fix/rules/impl_/lint_star_import.spl:481-483` (`_resolve_numbered`, tagged `# @workaround bug=seed_nested_call_rfind_missing_2026-11-15 recover=8e96296d9e6 reason=ROOT-FIXED+SEED-GATED`).
 - **Verification (`wa3_shared_bin/simple.exe --mode=interpreter`):** `test/01_unit/compiler/lint/star_import_fix_edit_spec.spl` 8/8 PASS, `test/01_unit/compiler/wa_src_lane3_workarounds_spec.spl` 7/7 PASS.
 - **Shard:** `doc/08_tracking/bug/db/seed_nested_call_rfind_missing_2026-11-15.sdn` (`status=fix-implemented-verification-pending`, waiting for pre-fix frozen Stage-1 seed binaries to be superseded before retiring the workaround).
+
+## 2026-12-21 Verification Check (`Wave F2`, `linux_aarch64_gb10`)
+
+- **Verdict:** `verification_pending` (held) on `release/1.0.0` @ `5d24f4bb5adc0b2b5603f99ced9dfc4e1a86f7d1`.
+- **Runner:** `<tip-seed>` (`sha256:a9bafa3a887e5b404833def296a388fc7d18c2f382d51c12838879195aca476c`, `SIMPLE_LIB=<worktree>/src --mode=interpreter`).
+- `test/01_unit/compiler/lint/star_import_fix_edit_spec.spl`: `8/8 PASS` (`449ms`, `rc=0`).
+- `test/01_unit/compiler/wa_src_lane3_workarounds_spec.spl`: `7/7 PASS` (`rc=0`).
+- Direct chained `entry.replace("\\", "/").rfind("/")` and `.last_index_of("/")` probe: `2/2 PASS` (`rc=0`).
+- **Reason kept `verification_pending`:** active `# @workaround bug=seed_nested_call_rfind_missing_2026-11-15` remains at `src/compiler/90.tools/fix/rules/impl_/lint_star_import.spl:481-483` pending supersession of pre-fix frozen Stage-1 seed binaries (`wa_src_lane3_workarounds_spec.spl` item 5 still asserts the hoisted `norm` binding).
+- Evidence report: [doc/08_tracking/evidence/wave_f2_core_seed_vp_2026-12-21.md](../evidence/wave_f2_core_seed_vp_2026-12-21.md).
