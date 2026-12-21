@@ -3,12 +3,13 @@ use app.spm.sdk_cli_args.{
     forward_tools_gh_args,
     inject_bundle_and_profile,
     is_pure_binary_tool_selector,
+    is_tools_gh_binary_flag,
     normalize_install_cli_args,
     should_route_install_to_tools_gh
 }
 
 describe "spm sdk and spm install sdk shortcuts":
-    it "injects simple bundle and sdk profile without duplicating explicit flags":
+    it "injects simple bundle and sdk profile and canonicalizes uppercase flags without duplicates":
         expect(inject_bundle_and_profile([], "simple", "sdk")).to_equal([])
         expect(inject_bundle_and_profile(["--help"], "simple", "sdk")).to_equal(["--help"])
         expect(inject_bundle_and_profile(["help"], "simple", "sdk")).to_equal(["help"])
@@ -20,12 +21,14 @@ describe "spm sdk and spm install sdk shortcuts":
             .to_equal(["status", "--bundle=simple", "--profile=sdk"])
         expect(inject_bundle_and_profile(["--channel=rc"], "simple", "sdk"))
             .to_equal(["install", "--bundle=simple", "--profile=sdk", "--channel=rc"])
+        expect(inject_bundle_and_profile(["--channel", "rc"], "simple", "sdk"))
+            .to_equal(["install", "--bundle=simple", "--profile=sdk", "--channel", "rc"])
         expect(inject_bundle_and_profile(["install", "--profile=bootstrap"], "simple", "sdk"))
             .to_equal(["install", "--bundle=simple", "--profile=bootstrap"])
         expect(inject_bundle_and_profile(["install", "--bundle=simple", "--profile", "bootstrap"], "simple", "sdk"))
             .to_equal(["install", "--bundle=simple", "--profile", "bootstrap"])
         expect(inject_bundle_and_profile(["install", "--PROFILE=bootstrap", "--BUNDLE=simple"], "simple", "sdk"))
-            .to_equal(["install", "--PROFILE=bootstrap", "--BUNDLE=simple"])
+            .to_equal(["install", "--profile=bootstrap", "--bundle=simple"])
         expect(inject_bundle_and_profile(["list", "--channel=rc"], "simple", ""))
             .to_equal(["list", "--bundle=simple", "--channel=rc"])
 
@@ -36,34 +39,56 @@ describe "spm sdk and spm install sdk shortcuts":
         expect(is_pure_binary_tool_selector("simple")).to_equal(true)
         expect(is_pure_binary_tool_selector("simple-caret-suite")).to_equal(false)
 
-    it "normalizes space-separated sdk flags to key=value form":
+    it "does not hijack project package.sdn --channel installs into tools_gh":
+        expect(is_tools_gh_binary_flag("--channel=rc")).to_equal(false)
+        expect(is_tools_gh_binary_flag("--channel=stable")).to_equal(false)
+        expect(is_tools_gh_binary_flag("--abi=msvc")).to_equal(false)
+        expect(is_tools_gh_binary_flag("--manifest=m.sdn")).to_equal(false)
+        expect(is_tools_gh_binary_flag("--index=i.sdn")).to_equal(false)
+        expect(is_tools_gh_binary_flag("--profile=sdk")).to_equal(true)
+        expect(is_tools_gh_binary_flag("--bundle=simple")).to_equal(true)
+
+    it "normalizes space-separated flags case-insensitively while preserving value case":
         val normalized = normalize_install_cli_args([
             "sdk", "--channel", "rc", "--abi", "msvc",
-            "--profile", "sdk", "--manifest", "m.sdn", "--index", "i.sdn"
+            "--PROFILE", "sdk", "--CHANNEL", "RC",
+            "--manifest", "MyDir/m.sdn", "--index", "MyDir/i.sdn"
         ])
         expect(normalized).to_equal([
             "sdk", "--channel=rc", "--abi=msvc",
-            "--profile=sdk", "--manifest=m.sdn", "--index=i.sdn"
+            "--profile=sdk", "--channel=RC",
+            "--manifest=MyDir/m.sdn", "--index=MyDir/i.sdn"
         ])
+        expect(normalize_install_cli_args(["sdk", "--channel"])).to_equal(["sdk", "--channel"])
 
-    it "forwards sdk selectors as --bundle=simple --profile=sdk without duplicating or passing literal token":
+    it "forwards sdk and --profile selectors cleanly with --bundle=simple and canonical keys":
         expect(forward_tools_gh_args(["sdk", "--channel=rc"]))
+            .to_equal(["--bundle=simple", "--profile=sdk", "--channel=rc"])
+        expect(forward_tools_gh_args(["--profile=sdk", "--channel=rc"]))
+            .to_equal(["--bundle=simple", "--profile=sdk", "--channel=rc"])
+        expect(forward_tools_gh_args(["--PROFILE=sdk", "--channel=rc"]))
             .to_equal(["--bundle=simple", "--profile=sdk", "--channel=rc"])
         expect(forward_tools_gh_args(["simple-sdk", "--rc", "--abi=msvc", "--tag=sdk-1.0.0-rc.1"]))
             .to_equal(["--bundle=simple", "--profile=sdk", "--rc", "--abi=msvc", "--tag=sdk-1.0.0-rc.1"])
         expect(forward_tools_gh_args(["sdk", "--profile=bootstrap"]))
             .to_equal(["--bundle=simple", "--profile=bootstrap"])
-        expect(forward_tools_gh_args(["--profile=sdk", "sdk", "--bundle=simple"]))
+        expect(forward_tools_gh_args(["--PROFILE=sdk", "sdk", "--BUNDLE=simple"]))
             .to_equal(["--profile=sdk", "--bundle=simple"])
+        expect(forward_tools_gh_args(["sdk", "--bundle=tools"]))
+            .to_equal(["--profile=sdk", "--bundle=tools"])
+        expect(forward_tools_gh_args(["sdk", "sdk", "--binary-only", "--source"]))
+            .to_equal(["--bundle=simple", "--profile=sdk"])
         expect(forward_tools_gh_args(["simple", "--profile=sdk", "--channel=rc"]))
             .to_equal(["--bundle=simple", "--profile=sdk", "--channel=rc"])
         expect(forward_tools_gh_args(["simple", "--channel=rc"]))
             .to_equal(["--bundle=simple", "--channel=rc"])
 
-    it "routes sdk, simple, --bundle, and --profile=sdk directly while preserving git and ecosystem installs":
+    it "routes sdk, simple, --bundle, and --profile directly while preserving git, registry, channel, and ecosystem installs":
         expect(should_route_install_to_tools_gh(["sdk", "--channel=rc"])).to_equal(true)
         expect(should_route_install_to_tools_gh(["--profile=sdk", "--channel=rc"])).to_equal(true)
         expect(should_route_install_to_tools_gh(["--bundle=simple", "--rc"])).to_equal(true)
         expect(should_route_install_to_tools_gh(["simple"])).to_equal(true)
+        expect(should_route_install_to_tools_gh(["--channel=rc"])).to_equal(false)
         expect(should_route_install_to_tools_gh(["--git=https://github.com/ormastes/simple-payment.git", "--tag=v0.1.0"])).to_equal(false)
         expect(should_route_install_to_tools_gh(["simple-caret-suite", "--channel=rc"])).to_equal(false)
+        expect(should_route_install_to_tools_gh(["@ormastes/demo@1.0.0"])).to_equal(false)
