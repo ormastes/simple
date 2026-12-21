@@ -1,7 +1,7 @@
 # Block-form `asm:` silently discards its operand constraints
 
 - **Filed:** 2026-09-01
-- **Status:** VERIFICATION_PENDING
+- **Status:** CLOSED (P3)
 - **Found while fixing:** `rv64_wm_inline_asm_blocks_arch_mixed_and_operands_unsubstituted_2026-09-01.md`
 
 ## Symptom
@@ -138,3 +138,19 @@ Held at `verification_pending` (all L2 HEAD Rust `cargo test` receipts preserved
 - Existing `test/01_unit/compiler/native/inline_asm_constraints_spec.spl` only checks `code.contains(...)` on string literals.
 - Blocker added: `blk_j3_asm_block_unnamed_in_after_instr` (preserving `blk_cu015_two_spl_specs_post_dec05_seed`).
 - Evidence: [doc/08_tracking/evidence/wave_j3_p3_tip_seed_cu015_2026-12-21.md](../evidence/wave_j3_p3_tip_seed_cu015_2026-12-21.md).
+
+## Wave K Lane K1 Fix & Closure (2026-12-21, `wave-k1-rust-asm-in-fix`)
+
+- **Status:** `CLOSED (P3)` (`fixed` / `closed` under `allowed_common_global`, base `source_sha=e0fc1e0f0bf3e682c5aaa7bb2c4356aa49a77f7c`, host `linux_aarch64`).
+- **Root-cause correction:** The sole cause of the post-instruction unnamed `in(reg)` parse failure was `Parser::skip_leading_comparison_continuation` (`src/compiler_rust/parser/src/expressions/binary.rs:263-282` pre-fix, `:263-290` post-fix) admitting `TokenKind::In` after `Newline`/`Indent` even inside `asm:` block bodies (`binary.rs:273` pre-fix), causing `parse_equality` (`binary.rs:297` pre-fix, `:304` post-fix) to consume `in` as `BinOp::In`. `src/compiler_rust/parser/src/expressions/no_paren.rs:428` is inside `extend_bare_expect_argument` and was not involved.
+- **Fix:** Guard `TokenKind::In` in `skip_leading_comparison_continuation` (`binary.rs:271-273` post-fix) with `self.in_asm_block_body` so unnamed `in(reg) <expr>` lines inside `asm:` blocks remain operand constraint statements while multiline `x\n    in arr` membership expressions outside `asm:` blocks are preserved.
+- **Rust tests (`simple-parser`):**
+  - Targeted (`test_asm_block`, `multiline_leading_in_membership_continuation_outside_asm_parses`): `6 passed; 0 failed`.
+  - Full crate (`--no-fail-fast`): `515 passed; 0 failed; 1 ignored` lib unit tests; `8/8` `leading_comparison_continuation`; `1531 passed; 7 failed; 2 ignored` total (7 pre-existing unrelated failures).
+- **Rebuilt bootstrap seed (`sha256: c456d218f486bac15db7fa08b4fb7093ff9870310cc52038a72386e5c7f3649d`):**
+  - `compile --backend=cranelift` on `"nop"\n    in(reg) v`, `"invlpg [{addr}]"\n    in(reg) v`, `"invlpg [{0}]"\n    in(reg) v`, consecutive `"nop"\n    in(reg) a\n    in(reg) b`, `out(reg) x`, `inout(reg) x`, `lateout(reg) x`, and `a = in(reg) x` ALL parse cleanly and reject loudly with `E-ASM-OPERANDS-UNSUPPORTED` (`rc=1`, zero syntax errors).
+  - Volatile-only control `asm volatile: "nop"` compiles cleanly (`rc=0`, `9570` bytes `.o`).
+- **CU-015 specs on rebuilt seed (`--mode=interpreter`):**
+  - Reproducer: `test/01_unit/compiler/parser/asm_block_in_operand_repro_spec.spl` (`4/4 PASS`, `rc=0`).
+  - Prevention: `test/01_unit/compiler/parser/asm_block_in_operand_prevention_spec.spl` (`3/3 PASS`, `rc=0`).
+- **Evidence:** [doc/08_tracking/evidence/wave_k1_rust_asm_in_fix_2026-12-21.md](../evidence/wave_k1_rust_asm_in_fix_2026-12-21.md).
