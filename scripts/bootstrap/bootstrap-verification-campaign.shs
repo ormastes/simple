@@ -35,6 +35,25 @@ bootstrap_verification_campaign_child() {
     kill -0 "$bcc_pid" 2>/dev/null
 }
 
+bootstrap_verification_campaign_task_name() {
+  case "$1" in ''|*[!a-zA-Z0-9_.-]*) return 1 ;; esac
+  [ "${#1}" -le 128 ]
+}
+
+bootstrap_verification_campaign_note_dispatch() (
+  bootstrap_verification_campaign_task_name "$1" || exit 1
+  dispatch_token=${BOOTSTRAP_VERIFY_CAMPAIGN_TOKEN:-}
+  [ -n "$dispatch_token" ] && [ -f "${dispatch_token%/*}/active" ] || exit 1
+  dispatch_dir=${dispatch_token%/*}
+  dispatch_temp=$(mktemp "$dispatch_dir/dispatch.XXXXXX") || exit 1
+  # Publish one complete record. Parallel workers can replace it atomically.
+  if ! { printf '%s\n' "$1" >"$dispatch_temp" &&
+         mv -f "$dispatch_temp" "$dispatch_dir/last-task-dispatch"; }; then
+    rm -f "$dispatch_temp"
+    exit 1
+  fi
+)
+
 # bootstrap_verification_campaign_record_cap_kill STATUS ATTEMPT WORK
 # W21 (2026-11-22): the campaign cap killed the phase tree and the only trace
 # was exit 88 plus timeout_signal=job-terminate in a 100-line receipt body.
@@ -169,6 +188,12 @@ bootstrap_verification_campaign_run() {
   if [ "$bc_reason" = timeout ]; then
     printf 'task=campaign_deadline|result=TIMEOUT|status=124|log=%s\noverall=FAIL\n' \
       "$bc_attempt/process.env" >>"$bc_work/summary.env"
+    if [ -f "$bc_attempt/last-task-dispatch" ] &&
+       IFS= read -r bc_last_task <"$bc_attempt/last-task-dispatch" &&
+       bootstrap_verification_campaign_task_name "$bc_last_task"; then
+      printf 'campaign_last_dispatched_task=%s\ncampaign_last_dispatched_task_log=logs/%s.log\n' \
+        "$bc_last_task" "$bc_last_task" >>"$bc_work/summary.env" || :
+    fi
     printf 'bootstrap-phase-verification: global campaign deadline reached; evidence preserved: %s\n' "$bc_attempt" >&2
   elif [ "$bc_reason" = interrupted ]; then
     printf 'task=campaign_interrupted|result=FAIL|status=%s|log=%s\noverall=FAIL\n' \

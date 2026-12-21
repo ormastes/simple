@@ -432,12 +432,25 @@ val raw_template = r"""C:\temp\{name}"""
 
 ### Typed String Literals
 
-```text
-val config = "/etc/config.json"_file
-val server = "192.168.1.1"_ip
-val api = "https://api.example.com"_http
-val endpoint = "127.0.0.1:8080"_sock
-val pattern = "[a-z]+"_re           # Regex
+The checked text pilot registers `_ip`, `_ipv4`, `_ipv6`, and `_file`. Other
+text suffixes require registration.
+
+This interpreter example reads the first and last octets of an IPv4 address.
+[Checked text literal SSpec](../../../test/03_system/language/policy/checked_text_literals_spec.spl)
+
+```sdoctest:tag=example-checked-ipv4-literal
+>>> val address = "10.0.0.1"_ipv4
+>>> print address.octets[0]
+10
+>>> print address.octets[3]
+1
+```
+
+This interpreter example inspects the path text stored by a `_file` literal.
+
+```simple:tag=example-checked-file-literal
+val icon = "nonexistent/../assets/icon.png"_file
+assert(icon.path == "nonexistent/../assets/icon.png")
 ```
 
 ### Lazy System Path Templates
@@ -1113,17 +1126,35 @@ Functions may not return repeated same-type anonymous tuple fields such as
 
 ### Default Parameters
 
-```text
-fn connect(host: text, port: i64 = 8080, timeout: i64 = 30):
-    # port defaults to 8080, timeout to 30
-    ...
+In this interpreter example, instance and static methods use the declared
+default when the caller omits the argument. An explicit argument supplies its
+own value. [Default parameter SSpec](../../../test/01_unit/compiler/default_param_method_call_forms_spec.spl)
+
+```sdoctest:tag=example-default-method-parameters
+>>> class DefaultParamCallForms:
+...     fn instance_i64(self, value: i64 = 41) -> i64: value
+...     static fn static_i64(value: i64 = 41) -> i64: value
+>>> val probe = DefaultParamCallForms()
+>>> print probe.instance_i64()
+41
+>>> print probe.instance_i64(73)
+73
+>>> print DefaultParamCallForms.static_i64()
+41
+>>> print DefaultParamCallForms.static_i64(73)
+73
 ```
 
 ### Named Arguments
 
-```text
-connect("localhost", port: 3000)
-connect(host: "example.com", timeout: 60, port: 443)
+In this interpreter example, `machine:` selects the second parameter and leaves
+the first at its default. [Named argument SSpec](../../../test/01_unit/compiler/interpreter/named_arg_skip_default_spec.spl)
+
+```sdoctest:tag=example-named-argument-skips-default
+>>> fn mk(arch: text = "x86", machine: text = "virt") -> text:
+...     arch + "/" + machine
+>>> print mk(machine: "q35")
+x86/q35
 ```
 
 ### Variadic Parameters

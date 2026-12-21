@@ -131,7 +131,10 @@ function compileSimulator(scope, argv, options, compiled) {
         log(check ? rel + ':' + at + ': error[E1003]: ' + message
             : '[file-worker] first-error owner=w [typecheck] queue.' + name + ': ' + at + ': ' + message);
     }
-    if (!check) log('[file-worker] aggregate failure exit=1 failed_modules=1 blocked=; link blocked');
+    if (!check) {
+        const report = '[file-worker] aggregate failure exit=1 failed_modules=1 blocked=; link blocked';
+        log(name === 'sibling_qdepth' ? report + '\r' : report);
+    }
     return { status: 1 };
 }
 const capacityHelper = 'scripts/check/linux-delegated-capacity.cjs';
@@ -167,6 +170,7 @@ function focused(t, scope, delegated = false) {
         };
         args.compilerSha256 = gitGate.sha256File(args.compiler);
         const delegation = path.join(root, 'fixture 30%');
+        args.managerPin = gate.focusedManagerPin(args);
         if (delegated) {
             fs.mkdirSync(delegation);
             args['linux-delegated-cgroup'] = [delegation];
@@ -226,6 +230,24 @@ function focused(t, scope, delegated = false) {
         process.chdir(root);
         try {
             gate.managed(args);
+            if (scope === 'focused-local' && !delegated) {
+                // A replacement between the two matrices must fail before
+                // another manifest writer or runner can see the new inputs.
+                const api = { ...args, case: 'focused-api' };
+                const refused = /focused queue manager inputs changed/;
+                for (const name of ['runner', 'writer', 'template', 'runtime/core.a']) {
+                    localWrite(root, name, 'replacement');
+                    assert.throws(() => gate.managed(api), refused);
+                    localWrite(root, name);
+                }
+                const extra = localWrite(root, 'runtime/extra.o');
+                assert.throws(() => gate.managed(api), refused);
+                fs.unlinkSync(extra);
+                assert.throws(() => gate.managed({ ...api, memoryBytes: '2048' }), refused);
+                assert.throws(() => gate.managed({ ...api, managerPin: '' }), refused);
+                assert.equal(fs.readdirSync(results).length, 1);
+                assert.equal(gate.focusedManagerPin(api), args.managerPin);
+            }
         } finally {
             mock.mock.restore();
         }
@@ -233,6 +255,7 @@ function focused(t, scope, delegated = false) {
         assert.deepEqual(stagedCommands, ['writer', 'run', 'verify']);
         const [evidence] = fs.readdirSync(results).map(folder => path.join(results, folder));
         const identity = fs.readFileSync(path.join(evidence, 'identity.sdn'), 'utf8');
+        assert.ok(identity.includes('manager_inputs_sha256: "' + args.managerPin.split(' ').at(-1) + '"'));
         if (delegated) {
             assert.ok(identity.includes('linux_delegated_capacity_sha256: "' + gitGate.sha256File(path.join(evidence, policyFile)) + '"'));
             assert.ok(identity.includes('capacity_helper_sha256: "' + gitGate.sha256File(capacityHelper) + '"'));
@@ -248,14 +271,22 @@ function focused(t, scope, delegated = false) {
         const expected = gate.focusedFiles(scope);
         const good = 'queue_exports_valid.compile.log';
         const bad = 'sibling_qdepth.compile.log';
+        const badLog = fs.readFileSync(path.join(evidence, bad), 'utf8');
+        const expectedRejection = /expected one native module rejection with no infrastructure blocker/;
         const reExport = 'queue_exports_qdepth.compile.log';
         const mutations = [
             ['sibling_qid.exe', ''], ['sibling_qdepth.entered', 'entered'],
             ['queue_exports_qid.entered', 'entered'],
             [reExport, fs.readFileSync(path.join(evidence, reExport), 'utf8').replace('20:53', '20:34')],
             [good, fs.readFileSync(path.join(evidence, good), 'utf8').replace('worker-unit-reuse', 'other')],
-            [bad, fs.readFileSync(path.join(evidence, bad), 'utf8').replace('link blocked', 'linked')],
-            [bad, fs.readFileSync(path.join(evidence, bad), 'utf8').replace('20:53', '20:34')],
+            [bad, badLog.replace('link blocked', 'linked'), expectedRejection],
+            [bad, badLog.replace('failed_modules=1', 'failed_modules=0'), expectedRejection],
+            [bad, badLog.replace('blocked=;',
+                'blocked=incomplete worker or ledger publication: owner=w exit=1 claimed=1 sealed=1 finished=false;'),
+            expectedRejection],
+            [bad, badLog.replace('aggregate failure exit=1', 'aggregate failure exit=2'), expectedRejection],
+            [bad, badLog + badLog, expectedRejection],
+            [bad, badLog.replace('20:53', '20:34')],
             ['status.log', fs.readFileSync(path.join(evidence, 'status.log'), 'utf8').replace('exit=1', 'exit=0')],
             ['queue_scope_valid.compile.log', fs.readFileSync(path.join(evidence, 'queue_scope_valid.compile.log'), 'utf8')
                 .split('\n').filter(line => !line.includes('queue_scope_completion.spl')).join('\n')],
@@ -263,7 +294,7 @@ function focused(t, scope, delegated = false) {
                 .replace('15:21', '15:22')],
             ['queue_scope_swapped.entered', 'entered'],
         ];
-        mutations.forEach(([name, value], index) => {
+        mutations.forEach(([name, value, error], index) => {
             const contents = path.join(root, 'contents-' + index);
             const destination = path.join(root, 'rejected-' + index);
             fs.mkdirSync(contents);
@@ -272,7 +303,7 @@ function focused(t, scope, delegated = false) {
             fs.writeFileSync(path.join(contents, name), value);
             const bundle = path.join(root, 'bad-' + index + '.zip');
             gate.createArchive(bundle, [...new Set([...expected, name])], contents);
-            assert.throws(() => gate.verifyFocused(bundle, scope, stage, destination));
+            assert.throws(() => gate.verifyFocused(bundle, scope, stage, destination), error);
         });
     });
 }

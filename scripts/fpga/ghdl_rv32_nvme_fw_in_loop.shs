@@ -1,16 +1,79 @@
 #!/bin/sh
 # Run host-issued admin/I/O commands through the real endpoint and resident RV32 firmware.
+# --check-receipt SIM_LOG SIM_STATUS checks only a retained same-checkout receipt.
 set -eu
 
 ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
 RTL_DIR="$ROOT_DIR/examples/09_embedded/fpga_riscv/rtl"
+TESTBENCH="$RTL_DIR/tb_rv32_nvme_fw_in_loop.vhd"
 WORK_DIR="$ROOT_DIR/build/ghdl/rv32_nvme_fw_in_loop"
 FW_ELF="${FW_ELF:-}"
 SIMPLE_BINARY="${SIMPLE_BINARY:-$ROOT_DIR/bin/release/simple}"
 NM="${NM:-riscv64-unknown-elf-nm}"
 OBJCOPY="${OBJCOPY:-riscv64-unknown-elf-objcopy}"
 
+check_service_receipt() {
+  if [ ! -f "$1" ] || [ ! -f "$2" ] ||
+     ! LC_ALL=C awk '{ sub(/\r$/, "") } NR != 1 || $0 != "0" { bad = 1 }
+         END { exit (bad || NR != 1) }' <"$2"; then
+    echo "NVMe service receipt lacks a successful simulator status" >&2
+    return 1
+  fi
+  LC_ALL=C NVME_RECEIPT_TESTBENCH="$TESTBENCH" awk '
+    function source_path(path) {
+      # A Windows GHDL process prints C:/... for the host shell /c/... path.
+      if (path ~ /^[A-Za-z]:[\\/]/) {
+        gsub(/\\/, "/", path)
+        path = "/" tolower(substr(path, 1, 1)) substr(path, 3)
+      }
+      return path
+    }
+    BEGIN {
+      origin = source_path(ENVIRON["NVME_RECEIPT_TESTBENCH"])
+      expected = ":(report note): RV32_NVME_FW_IN_LOOP_PASS recovery=1 refresh=2 remap=1 reads=4"
+    }
+    { sub(/\r$/, "") }
+    /^[[:space:]]*$/ { next }
+    stopped { bad = 1 }
+    /RV32_NVME_FW_IN_LOOP_TIMEOUT|assertion failure|\((assertion error|report (failure|error))\)/ {
+      bad = 1
+    }
+    /RV32_NVME_FW_IN_LOOP_PASS/ {
+      sep = index($0, ":(report note): ")
+      if (sep == 0 || substr($0, sep) != expected) { bad = 1; next }
+      location = substr($0, 1, sep - 1)
+      if (!match(location, /:[1-9][0-9]*:[1-9][0-9]*:@[0-9]+(fs|ps|ns|us|ms|s|sec|min|hr)$/) ||
+          source_path(substr(location, 1, RSTART - 1)) != origin) {
+        bad = 1
+        next
+      }
+      passed++
+    }
+    /simulation stopped/ {
+      if (passed != 1 || $0 !~ /^simulation stopped @[0-9]+(fs|ps|ns|us|ms|s|sec|min|hr) with status 0$/)
+        bad = 1
+      stopped++
+    }
+    END { exit (bad || passed != 1 || stopped != 1) }
+  ' <"$1" || {
+    echo "NVMe service receipt lacks the exact testbench result and explicit successful stop" >&2
+    return 1
+  }
+}
+
+case "$#:${1:-}" in
+  0:) ;;
+  3:--check-receipt)
+    check_service_receipt "$2" "$3"
+    echo "NVMe service receipt format is valid"
+    exit 0
+    ;;
+  *) echo "Usage: sh $0 [--check-receipt SIM_LOG SIM_STATUS]" >&2; exit 2 ;;
+esac
+
 cd "$ROOT_DIR"
+# A failed setup must not leave a previous successful simulation receipt.
+rm -f "$WORK_DIR/sim.log" "$WORK_DIR/sim.status"
 . "$ROOT_DIR/scripts/fpga/rv32-bram-elf.shs"
 command -v ghdl >/dev/null 2>&1 || { echo "ERROR: ghdl not found"; exit 1; }
 command -v "$NM" >/dev/null 2>&1 || { echo "ERROR: $NM not found"; exit 1; }
@@ -41,22 +104,18 @@ out="$(ghdl -a --std=08 --workdir="$WORK_DIR" \
   "$RTL_DIR/rv32_exec_core_axi.vhd" \
   "$RTL_DIR/rv32_axi4_mem_adapter.vhd" \
   "$RTL_DIR/rv32_nvme_axi.vhd" \
-  "$RTL_DIR/tb_rv32_nvme_fw_in_loop.vhd" 2>&1)" || { echo "$out" | tail -40; exit 1; }
+  "$TESTBENCH" 2>&1)" || { echo "$out" | tail -40; exit 1; }
 (cd "$WORK_DIR" && ghdl -e --std=08 --workdir="$WORK_DIR" tb_rv32_nvme_fw_in_loop)
-set +e
+sim_rc=0
 (cd "$WORK_DIR" && ghdl -r --std=08 --workdir="$WORK_DIR" tb_rv32_nvme_fw_in_loop \
-  -gG_NANDRAM_WORD="$nand_word" --stop-time="${STOP_TIME:-55ms}" >sim.log 2>&1)
-sim_rc=$?
-set -e
+  -gG_NANDRAM_WORD="$nand_word" --stop-time="${STOP_TIME:-55ms}" >sim.log 2>&1) || sim_rc=$?
+printf '%s\n' "$sim_rc" >"$WORK_DIR/sim.status"
 
 grep -E "RV32_NVME_FW_IN_LOOP_(PASS|TIMEOUT)|assertion failure" "$WORK_DIR/sim.log" | tail -10 || true
 [ "$sim_rc" -eq 0 ] || {
   echo "STATUS: FAIL rv32-nvme-fw-in-loop simulator-exit=$sim_rc (see $WORK_DIR/sim.log)"; exit 1;
 }
-grep -Fq "RV32_NVME_FW_IN_LOOP_PASS" "$WORK_DIR/sim.log" || {
+check_service_receipt "$WORK_DIR/sim.log" "$WORK_DIR/sim.status" || {
   echo "STATUS: FAIL rv32-nvme-fw-in-loop (see $WORK_DIR/sim.log)"; exit 1;
-}
-! grep -Fq "assertion failure" "$WORK_DIR/sim.log" || {
-  echo "STATUS: FAIL rv32-nvme-fw-in-loop assertion"; exit 1;
 }
 echo "STATUS: PASS rv32-nvme-fw-in-loop firmware=real transport=axi-ram"
