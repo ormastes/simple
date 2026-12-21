@@ -29,10 +29,12 @@ use std.common.traceability.coverage_v1.{
     TraceCoverageStatusV1, trace_coverage_status_v1, trace_fsm_coverage_v1, trace_public_surface_coverage_v1
 }
 use std.common.traceability.model_v2.{TraceCaptureCompletenessV2}
-use std.common.traceability.case_events.{TraceCaptureCompletenessV1}
+use std.common.traceability.case_events.{
+    TraceCaptureCompletenessV1, TraceCaseEvent, TraceCaseFacts, build_attempt_observation_bundles_v1
+}
 use std.common.diagnostics.comment_finding_history_v1.{FindingDispositionV1}
 use app.traceability.query_scenario_matrix_v1.{
-    ScenarioMatrixProjectionV1, FeatureLayerCellV1, MatrixModuleEntryV1, CellHitStatusV1
+    ModuleArchitectureMembershipV1, CellHitStatusV1, query_scenario_matrix_v1
 }
 use app.slop.defect_lifecycle_v1.{DefectLifecycleLedgerV1, DefectClassV1}
 use app.slop.trace_bridge_v1.{
@@ -94,22 +96,37 @@ describe "Caret Traceability View system journeys":
         sel = trace_selection_switch_agent_v1(sel, "agt-2", "rev:stale")
         expect(sel.snapshot_id).to_equal("rev:f289")
 
-        val shared = MatrixModuleEntryV1(canonical_id: "mod:ring_v1", title: "ring", declared: true, changed: true, executed: true, arch_violation: false, failed_check: false, source_locator: "ring.spl")
-        val mat_cur = ScenarioMatrixProjectionV1(
-            scenario_id: "S2", attempt_id: "att-41", revision_id: "rev:f289",
-            backend: "interp", target: "linux", capture_completeness: TraceCaptureCompletenessV1.NotCollected,
-            test_outcome: "pass", formal_status: "passed",
-            features: ["queue_ctrl", "cmd_sched"], layers: ["00.common"],
-            cells: [
-                FeatureLayerCellV1(feature_id: "queue_ctrl", layer_id: "00.common", hit_status: CellHitStatusV1.NotCollected, modules: [shared]),
-                FeatureLayerCellV1(feature_id: "cmd_sched", layer_id: "00.common", hit_status: CellHitStatusV1.NotCollected, modules: [shared])
-            ],
-            unique_executed_ids: ["mod:ring_v1"], transitions: [], page_complete: false, diagnostics: []
-        )
-        val mat_old = ScenarioMatrixProjectionV1(..mat_cur, attempt_id: "att-09", revision_id: "rev:old")
-        val kept = slop_trace_filter_attempts_for_selection_v1(sel, [mat_old, mat_cur], "agt-2")
-        expect(kept.len()).to_equal(1)
-        expect(slop_trace_dedup_executed_modules_v1(kept).len()).to_equal(1)
+        val graph = _view_graph("rev:f289")
+        val memberships = [
+            ModuleArchitectureMembershipV1(module_id: "mod:ring_v1", title: "ring", feature_id: "queue_ctrl", layer_id: "00.common", source_locator: "ring.spl"),
+            ModuleArchitectureMembershipV1(module_id: "mod:ring_v1", title: "ring", feature_id: "cmd_sched", layer_id: "00.common", source_locator: "ring.spl")
+        ]
+        # Exercise the projection using terminal event fixtures with and without module hits.
+        val uncollected = TraceCaseEvent(case_name: "S2", phase: "finished", outcome: "passed",
+            facts: Some(TraceCaseFacts(attempt_id: Some("att-40"))))
+        val collected = TraceCaseEvent(case_name: "S2", phase: "finished", outcome: "passed",
+            facts: Some(TraceCaseFacts(attempt_id: Some("att-41"), module_hits: ["mod:ring_v1", "mod:ring_v1"])))
+        val attempts = build_attempt_observation_bundles_v1([uncollected, collected], "run-current", "rev:f289", "linux")
+        val old_attempts = build_attempt_observation_bundles_v1([collected], "run-old", "rev:old", "linux")
+        val no_hits = query_scenario_matrix_v1(graph, attempts[0], memberships, [], [], [], "not_checked", 1)
+        val shared_hit = query_scenario_matrix_v1(graph, attempts[1], memberships)
+        val mat_old = query_scenario_matrix_v1(_view_graph("rev:old"), old_attempts[0], memberships)
+        val kept = slop_trace_filter_attempts_for_selection_v1(sel, [mat_old, no_hits, shared_hit], "agt-2")
+        expect(kept.len()).to_equal(2)
+        expect(kept[0].attempt_id).to_equal("att-40")
+        expect(kept[0].revision_id).to_equal("rev:f289")
+        expect(kept[1].attempt_id).to_equal("att-41")
+        expect(kept[1].revision_id).to_equal("rev:f289")
+        expect(no_hits.test_outcome).to_equal("passed")
+        expect(no_hits.capture_completeness).to_equal(TraceCaptureCompletenessV1.NotCollected)
+        expect(no_hits.cells[0].hit_status).to_equal(CellHitStatusV1.NotCollected)
+        expect(no_hits.unique_executed_ids.len()).to_equal(0)
+        expect(no_hits.page_complete).to_equal(false)
+        expect(shared_hit.capture_completeness).to_equal(TraceCaptureCompletenessV1.Complete)
+        expect(shared_hit.cell("queue_ctrl", "00.common").executed_ids()).to_equal(["mod:ring_v1"])
+        expect(shared_hit.cell("cmd_sched", "00.common").executed_ids()).to_equal(["mod:ring_v1"])
+        expect(shared_hit.unique_executed_ids).to_equal(["mod:ring_v1"])
+        expect(slop_trace_dedup_executed_modules_v1(kept)).to_equal(["mod:ring_v1"])
 
         var ledger = DefectLifecycleLedgerV1.new()
         ledger = ledger.record_finding("BUG-Q1", "R-INV", DefectClassV1.FormalGap, "mod:ring_v1", "queue-ctrl", "ctrl.spl:72", "uncovered reset", [])
@@ -117,15 +134,22 @@ describe "Caret Traceability View system journeys":
         ledger = ledger.record_finding("BUG-Q1", "R-INV", DefectClassV1.FormalGap, "mod:ring_v1", "queue-ctrl", "ctrl.spl:72", "reopened regression", [])
 
         val bundle = view_host_input_for_selection_v2(
-            sel, _view_graph("rev:f289"), [], [], kept,
+            sel, graph, [], [], kept,
             slop_defect_entries_to_trace_summaries_v1(ledger.entries), [],
             "", TracePageCompletenessV1.Partial, "offset:50", "."
         )
         val host_out = view_host_render_evidence_lines_v2(bundle).join("\n")
+        val tui = render_tui_trace_workbench_v2(
+            compute_layout(120, 40, CompactView.Trace, 1),
+            TuiTraceInputV2(left_tab: WorkbenchLeftTab.Trace, right_tab: WorkbenchRightTab.Evidence, bundle: bundle, tree_rows: ["S2"], selected_row_idx: 0)
+        ).join("\n")
         val sidebar = render_gui_trace_sidebar_v2(bundle, ["S2"])
         val panel = render_gui_evidence_panel_v2(bundle)
         expect(host_out).to_contain("PARTIAL_PAGE cursor=offset:50")
         expect(host_out).to_contain("defects_reopened: 1 (recurrences=1)")
+        expect(tui).to_contain("PARTIAL_PAGE cursor=offset:50")
+        expect(tui).to_contain("not_collected")
         expect(sidebar).to_contain("Partial (offset:50)")
         expect(panel).to_contain("not_collected")
+        expect(panel).to_contain("data-unique-modules='0'")
         expect(panel).to_contain("data-unique-modules='1'")
