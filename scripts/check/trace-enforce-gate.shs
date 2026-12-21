@@ -464,6 +464,7 @@ evaluate_structural_snapshot() {
     _changed_tmp="$_temp_dir/changed"
     _governed_tmp="$_temp_dir/governed"
     trap 'rm -rf "$_temp_dir"' EXIT
+    : > "$_governed_tmp"
 
     _tab=$(printf '\t')
     # A rename is a deletion and an addition. Check references to the previous
@@ -490,6 +491,7 @@ evaluate_structural_snapshot() {
 
     # Triage paths before reading policy, declarations, or documents.
     _gov_count=0
+    _queue_writer_changed=0
     while IFS="$_tab" read -r _st _path; do
         if [ -z "$_base_rev" ]; then
             _path="$_st" # ls-tree --name-only
@@ -499,9 +501,14 @@ evaluate_structural_snapshot() {
             printf '%s\t%s\n' "$_st" "$_path" >> "$_governed_tmp"
             _gov_count=$((_gov_count + 1))
         fi
+        if [ -z "$QUEUE_MODE" ]; then
+            case "$_path" in
+                "$queue_decl"|"$queue_controller") _queue_writer_changed=1 ;;
+            esac
+        fi
     done < "$_changed_tmp"
 
-    if [ "$_gov_count" -eq 0 ]; then
+    if [ "$_gov_count" -eq 0 ] && [ "$_queue_writer_changed" -eq 0 ]; then
         echo "trace-enforce-gate: fast-path skip (0 governed paths, 0 docs read)"
         return 0
     fi
@@ -586,6 +593,32 @@ evaluate_structural_snapshot() {
                 ;;
         esac
     done < "$_governed_tmp"
+
+    # Resolve authored writer links from one candidate when either owner changes.
+    if [ "$_rc" -eq 0 ] && [ "$_queue_writer_changed" -eq 1 ] && blob_exists "$_head_rev" "$queue_decl"; then
+        _formal_decl="$_temp_dir/queue-decl"
+        if [ ! -f "$_formal_decl" ]; then
+            _formal_decl="$_temp_dir/queue-formal-decl"
+            read_blob "$_head_rev" "$queue_decl" > "$_formal_decl" || return 2
+            _docs_read=$((_docs_read + 1))
+        fi
+        _writer_issue=
+        if ! blob_exists "$_head_rev" "$queue_controller"; then
+            _writer_issue="missing controller source $queue_controller"
+        else
+            read_blob "$_head_rev" "$queue_controller" > "$_temp_dir/queue-controller" || return 2
+            _writer_issue=$(queue_formal_writer_issue "$_formal_decl" "$_temp_dir/queue-controller") ||
+                [ -n "$_writer_issue" ] || return 2
+        fi
+        if [ -n "$_writer_issue" ]; then
+            case "$_writer_issue" in
+                "missing controller source "*|"expected one exported controller symbol "*) _writer_repair=$queue_controller ;;
+                *) _writer_repair=$queue_decl ;;
+            esac
+            emit_diag TRACE-REF "$queue_decl" R-QUEUE-FORMAL-WRITERS "$_writer_issue" "$_writer_repair"
+            _rc=1
+        fi
+    fi
 
     # Resolve changed links against the same snapshot and reuse scanned blobs.
     if [ "$_rc" -eq 0 ] && [ -z "$QUEUE_MODE" ] &&
