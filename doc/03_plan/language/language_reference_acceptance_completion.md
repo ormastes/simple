@@ -40,6 +40,55 @@ SIMPLE_BINARY="$candidate" SIMPLE_TEST_BINARY="$candidate" "$candidate" test --s
 
 For a native example use an explicit `--native-backend=llvm` or `--native-backend=cranelift` on the supported example set, with `SIMPLE_NO_STUB_FALLBACK=1`. Record the backend, toolchain, and child completion receipt. For expected compile failure invoke the checker separately. The current whole-lane `--mode=native` label alone does not identify an AOT Markdown child.
 
+### Windows P4a producer failure
+
+The Windows x64 MSVC LLVM file-to-object trial used source
+`b0a7ac27232c56dcddbbae3ddc1d62e347115314` (tree
+`51bcac60c499883256fc9ec4d3fcb84d4da8eba4`). Its Stage 3 bootstrap-only
+RC.75 producer came from `c6a67125d50e955a2d8b9a46ebb64eaf06b487c9`.
+The producer binary matched the launch receipt SHA-256
+`7e957cf7999b891de91709f8f5b3837059bf17a4894a63a462d470315e20386a`.
+The P4a debug CLI build reported `E-BACKEND-LLVM-CONST-TYPE` in
+`CompilerDriver.parse_full_frontend_unscoped_selected_v1` at
+`src/compiler/80.driver/driver_source_parse_selected.spl:369:22`.
+The error named `Const 0:i64` and void destination `_69` at the untyped
+`if`/`match` join. See `p4-cli-debug-xray.log` lines 178582–178592. The
+retained per-module diagnostic has SHA-256
+`7960e3f506bd2cfdb8a6accaebd27fe4346353b4ebf090e92b60f8c2f9070888`.
+Other work continued after the module failure, and the launcher had no terminal
+result when inspected. No full CLI or test execution was qualified.
+
+The affected driver blob matches protected `6a0bc5e6f800d14b2f6dfa4060d4e25ba28982f5`.
+The RC.75 producer source predates the F1 MIR join fix, which is present in
+the protected sources. The failure matches the [tracked F1 defect](../../08_tracking/bug/native_const_type_void_untyped_if_match_value_join_2026-12-03.md).
+The [MIR fix](https://github.com/ormastes/simple/pull/16734) and the [native F1 oracle](../../../test/01_unit/compiler/native/native_untyped_if_match_value_join_spec.spl)
+cover the value-producing join. The current evidence does not identify a new
+regression in the fixed producer.
+
+The [December 14 report](../../09_report/release/rel100_carbon_p3_p4_build_2026-12-14.md)
+records that Phase 3b producer `cf92ec19c9376b85675f75550cb3b7c9f70298caebfc4430ea7087ec802f4965`
+(SHA-256, source `20ef59ee27b4c08dfa79aba9b0d585eb603a12b1`) compiled all
+1,742 modules in strict P4a without this diagnostic. That strict attempt did
+not link the CLI. The separate linked historical Gen4 CLI passed the native
+F1 fixture. Its interpreter failed a `std.spec` field read and timed out on
+a compiler-importing spec. Reuse of the historical producer requires the
+exact retained bytes, provenance, and admission. Its current availability
+has not been verified.
+
+With an admitted full CLI produced by a Phase 3 or later compiler containing
+the fix, run the focused MIR checks in the current candidate checkout.
+
+```sh
+export SIMPLE_TOOL_DIR="$admitted_tool_dir" WHOLE_TEST_RUNNER_SHA256="$test_runner_sha256"
+export SIMPLE_BINARY="$candidate" SIMPLE_TEST_BINARY="$candidate" SIMPLE_NO_STUB_FALLBACK=1
+"$candidate" test test/01_unit/compiler/50.mir/untyped_if_match_value_join_slot_spec.spl --mode=interpreter --no-db
+"$candidate" test test/03_system/compiler/mir/untyped_if_match_value_join_acceptance_spec.spl --mode=interpreter --no-db
+```
+
+Retain the fresh results and use the [focused Markdown receipt command](#markdown-extraction-measurement)
+and [managed native queue commands](../../../test/fixtures/unit_native/typed_queue.md#managed-native-qualification)
+for their separate acceptance claims.
+
 ## 2. Traceability acceptance and lint/CI rollout
 
 Extend the existing [Caret traceability acceptance plan](../sys_test/caret_traceability_enforce_and_view.md) and [extreme typing design](../../05_design/extreme_typing_traceability.md). Start with one real queue requirement and its public symbol. Reuse allocated IDs and stable anchors in both directions. The path is requirement → acceptance criterion → public or internal API → scenario → observed evidence. A configured proof obligation additionally links to its formal evidence and the concrete covered writers. Research/design ancestry stays separately queryable. The denominator is applicable acceptance criteria per subject, profile, and backend. A file, URL, generated manual, or linked but unexecuted scenario contributes zero passing credit.
@@ -117,6 +166,31 @@ commands are recorded with the [hosted stale-base evidence](../../08_tracking/ev
 Native typed API acceptance requires its own evidence. Qualifying a distinct
 PR or merge-group revision still requires a protected control workflow and
 candidate execution without repository credentials.
+
+The bare source observer in [PR #19320](https://github.com/ormastes/simple/pull/19320)
+reads an exact candidate or protected base from the privately held,
+unchanged output of the source materializer. It requires independent
+workspace receipt and Git reader digests and reports the source blob and
+literal path spans. At `aca4cfc01b423a1880c057fb32c8cdb51988ece7`,
+the retained [PR #18997](https://github.com/ormastes/simple/pull/18997)
+candidate and base each produced six verified path spans. Linux Git
+2.43.0 under WSL2 reproduced the Git Bash candidate output byte-for-byte,
+with SHA-256
+`d42061efb5f0743d38e160c15274f8501dd636709df7575f2220a08851e33e2d`.
+
+Run the stock fixture with Git, Node.js and a POSIX shell. It constructs a
+pack, invokes the production materializer, and checks both roles and
+refusal of a wrong receipt pin with zero output.
+
+```sh
+node --test --test-name-pattern='materializes exact shallow bare Git data' \
+  scripts/check/tests/whole-test-actions-handoff-test.cjs
+```
+
+The Git Bash run passed both selected tests with zero skips. The retained TAP
+SHA-256 is `be9eccb4d5eb9c7dfe8fb70e99dd565677ffa0587c872703fce6e85ed710da74`.
+The observation covers selected source paths. J03 still requires the typed
+registry, same-ID path reconciliation and hosted merge-group verdict.
 
 For a direct release PR, the trusted control checkout can sample the official
 GitHub.com merge ref with the identity-only checker. It requires an open,
@@ -310,6 +384,46 @@ The smoke ELF must expose `_rv32_direct_entry` at `0x80000000` and keep
 and its transcript. Retain the ELF digest, simulator version, exact
 `sim.status` and raw log for each run. The simulator must exit zero and supply
 consistent acceptance markers.
+
+### Live QEMU and GDB read and detach on an RV32 fixture
+
+The [QEMU probe fix](https://github.com/ormastes/simple/pull/19322)
+checks the full GDB batch status, exact address and word, and ordered
+detach marker before accepting a read. Its 15 offline controls include a
+valid-looking result followed by GDB exit 37. Replay them on Linux with a
+fresh directory.
+
+```sh
+sh scripts/check/tests/rv32-nvme-fw-in-loop-receipt-test.shs \
+  --qemu-probes "$fresh_absolute_evidence_dir"
+```
+
+A separate live run at source `441691619e8d03fffd4b5fdcc644e70437c5d3c2`
+used the landed shell helper and its unedited GDB command function on
+Ubuntu WSL2 Linux x86-64. QEMU 8.2.2 loaded an ELF32 RV32IMA ILP32 assembly
+fixture built by LLVM 18.1.3. GNU GDB multiarch 15.1 read
+`0x13579bdf` at `0x80100050 <fixture_word>` and explicitly detached from
+the target. The GDB batch, shell probe and QEMU teardown all returned
+zero. There were zero listeners before and after the run in its private
+network namespace. The isolated read and teardown took 0.72 s and peaked at
+50,368 KiB RSS. Preparation used private writable scratch under `/dev/shm`.
+
+The retained replay, fixture, tool fingerprints and transcripts are under
+`C:/dev/wt/langref-probes/astra-qemu-gdb-live-44169161`. Start with its
+`REPLAY.md`, which pins the source archive and available private GDB
+launcher. The fixture ELF SHA-256 is
+`bdb1e7f57571bb3e5c95656c70578dbb02a5f755b75f366ad0fa1cfdf5f65a07`.
+The manifest SHA-256 is
+`63099cc53f02f41aaa1fdab284b521ab0290737186cbddb60fc5600d33ea8bb4`.
+
+This accepts the GDB transport and transcript for the assembly fixture.
+For actual NVMe commands, run the landed firmware gate with a separately
+source-admitted QEMU-host ELF and the matching pinned GNU GDB launcher.
+
+```sh
+FW_ELF="$admitted_qemu_host_elf" NM=/usr/lib/llvm-18/bin/llvm-nm \
+  GDB="$admitted_gdb" sh scripts/qemu/qemu_rv32_nvme_fw_in_loop.shs
+```
 
 ### Linux RV32 NVMe host AXI fault and reset simulation
 
@@ -1176,8 +1290,10 @@ coexisting generic C mappings and the successful snapshot retention
 boundary. Transactional Simple hot-swap, concurrent close, and successful
 in-process snapshot reclamation require separate evidence.
 
-From a checkout containing the replay and fixture sources, run the replay
-with the tested production source revision and a new output directory.
+The original fixture bytes are in commit
+`d36cc5bcd21371ca5c75b7ec0e55f62793a543aa`. Use a checkout at that fixture
+revision to replay the original five-point observation. Pass the tested
+production source revision and a new output directory.
 
 ```sh
 sh scripts/check/replay-dynload-exact-lifecycle.shs \
@@ -1196,6 +1312,32 @@ The output manifest SHA-256 is
 `b231731072aff01783efd951aafa78035d0bd3963b276b956af808c6aec7dd56`.
 The recorded executable SHA-256 is
 `ed77753ead5d11277673fc69a853ae175a2094a26c70bb1a5a9a958988e6937d`.
+
+The [failed-admission replay](https://github.com/ormastes/simple/pull/19319)
+used production source `b37c3faef0b0953315df6420f0b37a7c98f025ee` and
+fixture revision `d5a929b4ed45f4c7ef2a4f5896c0695420eb262f` on Ubuntu
+WSL2 Linux x86-64 with Clang 18.1.3 and GNU ld 2.42. With A's call held
+inside its callback, a digest-matched provider source file reached the
+loader, returned status 5 and cleared the output handle. The failed
+attempt left the tagged snapshot count at 1. B then returned 17 and A
+resumed and returned 42. The six observed descriptor counts were
+`0,1,1,2,2,2`. The native child exited zero with empty stderr, reaching
+1,344 KiB peak RSS. The auxiliary launcher status file contains only a
+newline. Its retained PASS text was emitted after the replay assertions.
+
+From the revised fixture checkout, replay against the pinned production
+source.
+
+```sh
+sh scripts/check/replay-dynload-exact-lifecycle.shs \
+  b37c3faef0b0953315df6420f0b37a7c98f025ee "$fresh_evidence_dir"
+```
+
+The retained output manifest SHA-256 is
+`37b1f7bf8a0587608b967c46a88da68d8187027d13f52e825cd294c28ab6fca5`.
+This control covers failed-admission cleanup and recovery during a live
+generic C call. Transactional Simple hot-swap, concurrent close and
+successful in-process reclamation retain their separate execution gates.
 
 ### Windows engine2d SIMD and device admission
 

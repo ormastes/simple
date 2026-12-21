@@ -2887,6 +2887,7 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_process_last_child_cpu_ms",
     "rt_process_last_child_peak_rss_kib",
     "rt_process_last_child_peak_commit_kib",
+    "rt_process_rss_kib",
     "rt_process_run_tuple",
     "rt_process_run_bounded_tuple",
     "rt_process_run_bounded_observed_tuple_v1",

@@ -90,3 +90,45 @@ CPU and GPU output JSON files, and the raw command logs.
 | Stock CPU expected JSON | `783fc19633d19380e3c344b0805916aa66ea1e9c99791509b5b9c66db561cefd` |
 | SDN receipt | `94112b591d4a1d6a257806bef28d70faa48db5960a5371c3ecfcaf128b9ab48b` |
 | Full raw receipt manifest | `cbacb2c7b636a9eb46d07eefb6fde1a6e5c84cbbc9b4bbbf66f3587ffa6a2f4a` |
+
+## Paired CPU and physical OpenCL fill timing
+
+The opt-in Windows mode ran once from
+`825ddb5e5ebd821671eeaa372c94275873a5ef77` (tree
+`7c9da2b18aa9049caa5a185062b9b2cd79ef4a68`). It used the same NVIDIA GeForce
+GT 705 and driver 391.35, an Intel Xeon E5-2673 v4, and the x64 Clang and Visual
+Studio environment above. Use a fresh absolute evidence directory.
+
+```sh
+CC_TOOL=clang sh scripts/check/check-opencl-generated-2d-readback.shs \
+    --windows-fill-compare "$fresh_absolute_evidence_dir"
+```
+
+The C CPU fill and released OpenCL `simple_2d_fill_u32` used the same word
+count and a different shared 32-bit value per pair. Each size had two warmup
+pairs and twelve measured pairs, alternating CPU and GPU order. Both outputs
+were checked word by word outside the timers. The native program and wrapper
+exited zero after checking 29,147,136 measured words per backend.
+
+| Buffer | CPU fill median (µs) | GPU submit-to-readback median (µs) | GPU kernel event median (µs) |
+| --- | ---: | ---: | ---: |
+| 16 KiB | 0.700 | 210.550 | 4.336 |
+| 256 KiB | 9.950 | 245.350 | 23.216 |
+| 1 MiB | 52.400 | 572.950 | 88.736 |
+| 8 MiB | 479.300 | 3,048.850 | 698.896 |
+
+The host clock was QPC at 10 MHz. GPU host timing starts at kernel submission
+and ends after blocking readback. The completed OpenCL event provides the
+separate device duration at a reported timer resolution of 1,000 ns. Buffers,
+context and kernel setup are outside the sample timers. CPU fill was faster
+than GPU submit-to-readback in all 48 measured pairs. This result covers the
+C fill workload and this device. The Simple caller, other operations, and
+other devices each require separate evidence.
+
+`C:/dev/wt/langref-probes/astra-opencl-fill-6a0bc5e6` retains the replay, source
+archive, device and compiler records, `physical/fill-comparison.csv`, and the
+offline summary. The raw CSV SHA-256 is
+`9f0297661cc266c1ed23ae3ece4cb164c081f0ad57fb05b71de5d15d0f46890f`,
+the receipt is `215e0eec67d9c37af90c04f8d39c23dbf9e0fb7a1a48d9acc593b10279084fdd`,
+and the artifact manifest is
+`0112ca4990c3897456366831ce1fc46f62c43f55922d156cb8724f8bfe0172ca`.

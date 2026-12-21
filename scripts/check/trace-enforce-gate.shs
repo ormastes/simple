@@ -14,6 +14,9 @@ REPO_DIR="."
 QUEUE_MODE=""
 QUEUE_INPUT=""
 HYDRATE_QUEUE_GRAPH=0
+J03_EXPORT=""
+WORKSPACE_RECEIPT_SHA256=""
+READER_GIT_SHA256=""
 . "$(dirname "$0")/trace-queue-anchors.shs"
 
 usage() {
@@ -31,6 +34,11 @@ Options:
   --run-queue <cli>      Run S1/S2 with an admitted CLI in a clean candidate checkout
   --queue-result <file>  Diagnose a saved worker stream only (no acceptance credit)
   --selftest             Run self-contained synthetic enforcement tests
+  --selftest-j03-export DIR  Publish the combined Git fixture in fresh DIR/ready
+  --feature-path-references COMMIT TREE DECLARATION
+                         Read literal feature paths from one pinned Git blob
+  --workspace-receipt-sha256 SHA --reader-git-sha256 SHA
+                         Allow a private materializer ready/repo.git as --repo
   -h, --help             Show this help
 EOF
 }
@@ -311,25 +319,228 @@ EOF
     return "$reference_rc"
 }
 
+# The gate deduplicates paths. The observation API retains every occurrence.
+# A 1-based line and byte column locate the raw target, excluding quotes and fragments.
+feature_path_references() {
+    awk -v output="$1" '
+        function sdn_string(value,    encoded, i, ch) {
+            encoded = "\""
+            for (i = 1; i <= length(value); i++) {
+                ch = substr(value, i, 1)
+                if (ch == "\"" || ch == "\\") encoded = encoded "\\" ch
+                else if (ch == "\t") encoded = encoded "\\t"
+                else if (ch ~ /[[:cntrl:]]/) exit 2
+                else encoded = encoded ch
+            }
+            return encoded "\""
+        }
+        /^[[:space:]]*#/ { next }
+        {
+            consumed = 0
+            while (match($0, /(^|[[:space:]:,[])("(doc|test|config)\/[^"]+"|(doc|test|config)\/[^][:space:],"}]+)/)) {
+                start = RSTART
+                matched = RLENGTH
+                field = substr($0, start, matched)
+                column = consumed + start
+                consumed += start + matched - 1
+                $0 = substr($0, start + matched)
+                column += sub(/^[[:space:]:,[]/, "", field)
+                if (field ~ /^"/) column++
+                gsub(/^"|"$/, "", field)
+                sub(/#.*/, "", field)
+                if (output == "observations") {
+                    if (++observations > 2048) exit 2
+                    printf "    %d, %d, %d, %s\n", NR, column, length(field), sdn_string(field)
+                } else if (!seen[field]++) print field
+            }
+        }
+    ' "$2"
+}
+
+# A materialized checkout is data-only. The operator must keep the ready
+# directory private and unchanged and obtain its receipt pin from the trusted materializer.
+verify_feature_workspace() {
+    case "$WORKSPACE_RECEIPT_SHA256" in
+        *[!0-9a-f]*) fail_observation 'expected the trusted workspace receipt SHA-256' ;;
+    esac
+    [ "${#WORKSPACE_RECEIPT_SHA256}" -eq 64 ] || fail_observation 'expected the trusted workspace receipt SHA-256'
+    case "$_root" in */ready/repo.git) ;; *) fail_observation 'expected the materializer ready/repo.git layout' ;; esac
+    _workspace=${_root%/repo.git}
+    _receipt="$_workspace/workspace.sdn"
+    _snapshot="$_workspace/snapshot.sdn"
+    for _file in "$_receipt" "$_snapshot"; do
+        [ -f "$_file" ] && [ ! -L "$_file" ] || fail_observation 'materializer identity file is not regular'
+        [ "$(wc -c < "$_file")" -le 65536 ] || fail_observation 'materializer identity file exceeds its bound'
+    done
+
+    [ "$(host_sha256_file "$_receipt")" = "$WORKSPACE_RECEIPT_SHA256" ] ||
+        fail_observation 'workspace receipt digest differs'
+    _identities=$(awk '
+        function digest(key, width,    prefix, bytes) {
+            prefix = "  " key ": \""
+            if (index($0, prefix) != 1 || substr($0, length($0), 1) != "\"") exit 2
+            bytes = substr($0, length(prefix) + 1, length($0) - length(prefix) - 1)
+            if (length(bytes) != width || bytes !~ /^[0-9a-f]+$/) exit 2
+            return bytes
+        }
+        NR == 1 && $0 != "release_pr_workspace:" { exit 2 }
+        NR == 2 && $0 != "  schema: simple-release-pr-workspace-v1" { exit 2 }
+        NR == 3 && $0 != "  scope: git-data-only" { exit 2 }
+        NR == 4 && $0 != "  execution: none" { exit 2 }
+        NR == 5 { print digest("candidate_sha", 40) }
+        NR == 6 { print digest("tree_sha", 40) }
+        NR == 7 { print digest("base_sha", 40) }
+        NR == 8 { print digest("head_sha", 40) }
+        NR == 9 { print digest("snapshot_sha256", 64) }
+        NR == 10 { ignored = digest("pack_sha256", 64) }
+        NR == 11 { ignored = digest("git_sha256", 64) }
+        END { if (NR != 11) exit 2 }
+    ' "$_receipt") || fail_observation 'invalid materializer workspace receipt'
+    # Every parsed word is a fixed-width lowercase hex digest.
+    set -- $_identities
+    [ "$#" -eq 5 ] || fail_observation 'incomplete materializer identities'
+    [ "$(host_sha256_file "$_snapshot")" = "$5" ] ||
+        fail_observation 'materialized candidate identity digest differs'
+    [ "$(host_sha256_file "$_receipt")" = "$WORKSPACE_RECEIPT_SHA256" ] ||
+        fail_observation 'workspace receipt changed while reading'
+
+    case "$OBSERVATION_COMMIT" in
+        "$1") [ "$OBSERVATION_TREE" = "$2" ] || fail_observation 'candidate tree differs from the workspace receipt' ;;
+        "$3") ;;
+        *) fail_observation 'observation commit is outside the materialized candidate and base' ;;
+    esac
+    _workspace_head=$(observation_git rev-parse --verify HEAD) ||
+        fail_observation 'materialized candidate has no HEAD'
+    [ "$_workspace_head" = "$1" ] || fail_observation 'bare HEAD differs from the materialized candidate'
+    _candidate_size=$(observation_git cat-file -s "$1") ||
+        fail_observation 'cannot read materialized candidate size'
+    [ "$_candidate_size" -le 65536 ] || fail_observation 'materialized candidate commit exceeds 65536 bytes'
+    _candidate_header=$(observation_git cat-file -p "$1") ||
+        fail_observation 'cannot read materialized candidate'
+    _candidate_ancestry=$(printf '%s\n' "$_candidate_header" | sed -n '/^$/q; /^tree /p; /^parent /p')
+    [ "$_candidate_ancestry" = "$(printf 'tree %s\nparent %s\nparent %s' "$2" "$3" "$4")" ] ||
+        fail_observation 'materialized candidate tree or ordered parents differ'
+
+    _remotes=$(observation_git remote) || fail_observation 'cannot inspect materializer remote state'
+    [ -z "$_remotes" ] && [ ! -e "$_root/hooks" ] && [ ! -L "$_root/hooks" ] ||
+        fail_observation 'materialized repository has remotes or hooks'
+    for _promisor in "$_root"/objects/pack/*.promisor; do
+        if [ -e "$_promisor" ] || [ -L "$_promisor" ]; then
+            fail_observation 'materialized repository has a promisor pack'
+        fi
+    done
+}
+
+observe_feature_path_references() (
+    fail_observation() {
+        printf 'trace-enforce-gate: %s\n' "$1" >&2
+        exit 2
+    }
+    unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_NAMESPACE \
+        GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS
+    export GIT_NO_REPLACE_OBJECTS=1 GIT_NO_LAZY_FETCH=1
+    export LC_ALL=C
+    observation_git() {
+        if [ -n "$_observation_git_dir" ]; then
+            "$_reader_git" --git-dir="$_observation_git_dir" -c protocol.allow=never "$@"
+        else
+            git "$@"
+        fi
+    }
+    _observation_git_dir=""
+    case "$OBSERVATION_COMMIT:$OBSERVATION_TREE" in
+        *[!0-9a-f:]*) fail_observation 'expected exact lowercase commit and tree object IDs' ;;
+    esac
+    case "${#OBSERVATION_COMMIT}:${#OBSERVATION_TREE}" in
+        40:40|64:64) ;;
+        *) fail_observation 'expected full commit and tree object IDs of the same format' ;;
+    esac
+    case "$OBSERVATION_SOURCE" in
+        doc/08_tracking/trace/features/*.sdn) ;;
+        *) fail_observation 'expected one governed feature declaration' ;;
+    esac
+    _leaf=${OBSERVATION_SOURCE#doc/08_tracking/trace/features/}
+    case "$_leaf" in
+        .sdn|*[!a-zA-Z0-9_.-]*) fail_observation 'expected a direct feature declaration file' ;;
+    esac
+
+    if [ -n "$WORKSPACE_RECEIPT_SHA256" ]; then
+        unset GIT_EXEC_PATH GIT_CONFIG GIT_CONFIG_SYSTEM
+        export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+        _observer_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P) ||
+            fail_observation 'cannot locate the trusted host facade'
+        . "$_observer_dir/../lib/host.shs" || fail_observation 'cannot read the trusted host facade'
+    fi
+    _root=$(CDPATH= cd -- "$REPO_DIR" && pwd -P) || fail_observation 'cannot open repository'
+    cd -- "$_root" || fail_observation 'cannot open repository root'
+    if [ -n "$WORKSPACE_RECEIPT_SHA256" ]; then
+        _observation_git_dir="$_root"
+        case "$READER_GIT_SHA256" in *[!0-9a-f]*) fail_observation 'expected the trusted Git reader SHA-256' ;; esac
+        [ "${#READER_GIT_SHA256}" -eq 64 ] || fail_observation 'expected the trusted Git reader SHA-256'
+        _reader_git=$(command -v git) || fail_observation 'cannot find Git reader'
+        case "$_reader_git" in /*|[A-Za-z]:/*) ;; *) fail_observation 'Git reader is not a filesystem executable' ;; esac
+        if [ ! -f "$_reader_git" ] && [ -f "$_reader_git.exe" ]; then _reader_git="$_reader_git.exe"; fi
+        [ -f "$_reader_git" ] && [ -x "$_reader_git" ] &&
+            [ "$(host_sha256_file "$_reader_git")" = "$READER_GIT_SHA256" ] ||
+            fail_observation 'Git reader executable digest differs'
+        _bare_config=$(observation_git config --local --no-includes --list) ||
+            fail_observation 'cannot inspect materializer repository configuration'
+        printf '%s\n' "$_bare_config" | awk '
+            /^(core[.]repositoryformatversion=0|core[.]bare=true|core[.]filemode=(true|false)|core[.]ignorecase=(true|false)|core[.]symlinks=(true|false))$/ { next }
+            { exit 2 }
+        ' || fail_observation 'materialized repository has unexpected local configuration'
+        [ "$(observation_git rev-parse --is-bare-repository)" = true ] ||
+            fail_observation 'workspace receipt requires a bare repository'
+    else
+        _top=$(observation_git rev-parse --show-toplevel) || fail_observation 'could not identify Git worktree'
+        [ "$(CDPATH= cd -- "$_top" && pwd -P)" = "$_root" ] || fail_observation 'expected the physical Git worktree root'
+    fi
+    for _alternate_name in alternates http-alternates; do
+        _alternate=$(observation_git rev-parse --git-path "objects/info/$_alternate_name") ||
+            fail_observation 'cannot inspect Git object view'
+        if [ -e "$_alternate" ] || [ -L "$_alternate" ]; then fail_observation 'repository uses alternate Git objects'; fi
+    done
+    if [ -n "$WORKSPACE_RECEIPT_SHA256" ]; then verify_feature_workspace; fi
+
+    _commit=$(observation_git rev-parse --verify --end-of-options "$OBSERVATION_COMMIT^{commit}") ||
+        fail_observation 'cannot read exact commit'
+    [ "$_commit" = "$OBSERVATION_COMMIT" ] || fail_observation 'expected an exact commit object'
+    _tree=$(observation_git rev-parse --verify --end-of-options "$_commit^{tree}") ||
+        fail_observation 'cannot read exact commit tree'
+    [ "$_tree" = "$OBSERVATION_TREE" ] || fail_observation 'commit tree differs from the supplied tree'
+    _entry=$(observation_git ls-tree "$_tree" -- ":(literal)$OBSERVATION_SOURCE") ||
+        fail_observation 'cannot inspect feature declaration'
+    _blob=$(printf '%s\n' "$_entry" | awk -F '\t' -v source="$OBSERVATION_SOURCE" '
+        $2 == source {
+            split($1, entry, " ")
+            if ((entry[1] == "100644" || entry[1] == "100755") && entry[2] == "blob") print entry[3]
+        }')
+    case "$_blob" in ''|*[!0-9a-f]*) fail_observation 'feature declaration is not a regular tracked blob' ;; esac
+    _size=$(observation_git cat-file -s "$_blob") || fail_observation 'cannot read feature declaration size'
+    [ "$_size" -le 65536 ] || fail_observation 'feature declaration exceeds 65536 bytes'
+    _obs_tmp=$(mktemp -d) || fail_observation 'cannot allocate feature observation scratch'
+    trap 'rm -rf "$_obs_tmp"' EXIT
+    observation_git cat-file blob "$_blob" > "$_obs_tmp/source" || fail_observation 'cannot read feature declaration blob'
+    _actual=$(observation_git hash-object -t blob --stdin < "$_obs_tmp/source") || fail_observation 'cannot verify feature declaration blob'
+    [ "$_actual" = "$_blob" ] || fail_observation 'feature declaration blob identity differs'
+    iconv -f UTF-8 -t UTF-8 < "$_obs_tmp/source" > /dev/null ||
+        fail_observation 'feature declaration is not UTF-8'
+    feature_path_references observations "$_obs_tmp/source" > "$_obs_tmp/rows" ||
+        fail_observation 'feature paths exceed observation limits or contain unsupported control bytes'
+    printf 'schema: "simple.trace-feature-path-references/v1"\nscope: "selected-feature-declaration"\n'
+    printf 'commit: "%s"\ntree: "%s"\nsource_path: "%s"\nsource_blob: "%s"\n' \
+        "$_commit" "$_tree" "$OBSERVATION_SOURCE" "$_blob"
+    printf 'references |line, byte_column, byte_length, target_path|\n'
+    cat "$_obs_tmp/rows"
+)
+
 # A base-side rename is invisible in BASE..merge. Check file fields in
 # changed declarations and registry rows using the candidate blob already read above.
 check_declared_paths() {
     if [ "$2" = config/traceability/namespaces.sdn ]; then
         namespace_declaration_paths "$_temp_dir/blob" > "$_temp_dir/paths" || return 2
     else
-        awk '
-        /^[[:space:]]*#/ { next }
-        {
-            while (match($0, /(^|[[:space:]:,[])("(doc|test|config)\/[^"]+"|(doc|test|config)\/[^][:space:],"}]+)/)) {
-                field = substr($0, RSTART, RLENGTH)
-                $0 = substr($0, RSTART + RLENGTH)
-                sub(/^[[:space:]:,[]/, "", field)
-                gsub(/^"|"$/, "", field)
-                sub(/#.*/, "", field)
-                if (!seen[field]++) print field
-            }
-        }
-        ' "$_temp_dir/blob" > "$_temp_dir/paths" || return 2
+        feature_path_references paths "$_temp_dir/blob" > "$_temp_dir/paths" || return 2
     fi
     _path_rc=0
     while IFS= read -r _decl_target; do
@@ -663,7 +874,100 @@ expect_trace_failure() {
     fi
 }
 
-run_selftest() {
+write_j03_declarations() {
+    # The snapshot facts codec supports this SDN record. The same
+    # authored document IDs survive the move; only their locators change.
+    cat <<EOF
+{
+  "schema": {"name": "simple.trace.declarations", "version": 1},
+  "nodes": [
+    {"id": "document:j03-queue-progress", "kind": "document", "title": "Queue progress"},
+    {"id": "document:j03-queue-progress-compact", "kind": "document", "title": "Compact queue progress"}
+  ],
+  "test_definitions": [],
+  "claims": [],
+  "origins": [],
+  "locators": [
+    {"entity_id": "document:j03-queue-progress", "path": "$1", "locator_kind": "file", "locator": ""},
+    {"entity_id": "document:j03-queue-progress-compact", "path": "$2", "locator_kind": "file", "locator": ""}
+  ]
+}
+EOF
+}
+
+publish_j03_fixture() (
+    _bundle_root="$_tmp/.git/j03-handoff"
+    mkdir -- "$_bundle_root"
+    _consumer_blob=$(git -C "$_tmp" rev-parse --verify "$_decl_sha:$_decl_path")
+    [ "$_consumer_blob" = "$(git -C "$_tmp" rev-parse --verify "$_broken_sha:$_decl_path")" ]
+    [ "$_consumer_blob" = "$(git -C "$_tmp" rev-parse --verify "$_reverse_broken:$_decl_path")" ]
+    _repair_blob=$(git -C "$_tmp" rev-parse --verify "$_fixed_sha:$_decl_path")
+    [ "$_repair_blob" != "$_consumer_blob" ]
+    [ "$_repair_blob" = "$(git -C "$_tmp" rev-parse --verify "$_reverse_repaired:$_decl_path")" ]
+    [ "$(git -C "$_tmp" rev-parse "$_reverse_repaired^{tree}")" = "$(git -C "$_tmp" rev-parse "$_fixed_sha^{tree}")" ]
+    [ "$(git -C "$_tmp" diff --name-only "$_broken_sha" "$_fixed_sha")" = "$_decl_path" ]
+    _base_locator_blob=$(git -C "$_tmp" rev-parse --verify "$_merge_base:$_locator_path")
+    _moved_locator_blob=$(git -C "$_tmp" rev-parse --verify "$_rename_sha:$_locator_path")
+    [ "$_base_locator_blob" != "$_moved_locator_blob" ]
+    [ "$_base_locator_blob" = "$(git -C "$_tmp" rev-parse --verify "$_decl_sha:$_locator_path")" ]
+    for _locator_snapshot in "$_broken_sha" "$_fixed_sha" "$_reverse_broken" "$_reverse_repaired"; do
+        [ "$_moved_locator_blob" = "$(git -C "$_tmp" rev-parse --verify "$_locator_snapshot:$_locator_path")" ]
+    done
+    write_j03_declarations "$_old_design" "$_old_compact" > "$_bundle_root/base-locators.sdn"
+    write_j03_declarations "$_new_design" "$_new_compact" > "$_bundle_root/moved-locators.sdn"
+    git -C "$_tmp" cat-file blob "$_base_locator_blob" > "$_bundle_root/base-actual.sdn"
+    git -C "$_tmp" cat-file blob "$_moved_locator_blob" > "$_bundle_root/moved-actual.sdn"
+    cmp "$_bundle_root/base-locators.sdn" "$_bundle_root/base-actual.sdn"
+    cmp "$_bundle_root/moved-locators.sdn" "$_bundle_root/moved-actual.sdn"
+
+    set --
+    {
+        # v2 extends the v1 Git identity record with authored locator blobs.
+        printf 'schema: "simple.trace-j03-git-fixture/v2"\nscope: "offline-synthetic-git-objects"\n'
+        printf 'object_format: "%s"\n' "$(git -C "$_tmp" rev-parse --show-object-format)"
+        printf 'declaration_path: "%s"\nuntouched_declaration_blob: "%s"\nrepaired_declaration_blob: "%s"\n' \
+            "$_decl_path" "$_consumer_blob" "$_repair_blob"
+        printf 'locator_declaration_path: "%s"\nbase_locator_blob: "%s"\nmoved_locator_blob: "%s"\n' \
+            "$_locator_path" "$_base_locator_blob" "$_moved_locator_blob"
+        printf 'snapshots |role, ref, commit, tree|\n'
+        for _snapshot in base:"$_merge_base" rename:"$_rename_sha" consumer:"$_decl_sha" \
+            broken:"$_broken_sha" repaired:"$_fixed_sha" \
+            reverse_broken:"$_reverse_broken" reverse_repaired:"$_reverse_repaired"; do
+            _role=${_snapshot%%:*}
+            _commit=${_snapshot#*:}
+            _ref=refs/heads/j03/$_role
+            _tree=$(git -C "$_tmp" rev-parse --verify "$_commit^{tree}")
+            git -C "$_tmp" update-ref "$_ref" "$_commit"
+            printf '    "%s", "%s", "%s", "%s"\n' "$_role" "$_ref" "$_commit" "$_tree"
+            set -- "$@" "$_ref"
+        done
+        printf 'renames |old_path, new_path, blob|\n'
+        for _pair in "$_old_design:$_new_design" "$_old_compact:$_new_compact"; do
+            _old=${_pair%%:*}
+            _new=${_pair#*:}
+            _old_blob=$(git -C "$_tmp" rev-parse --verify "$_merge_base:$_old")
+            [ "$_old_blob" = "$(git -C "$_tmp" rev-parse --verify "$_fixed_sha:$_new")" ]
+            [ "$_old_blob" = "$(git -C "$_tmp" rev-parse --verify "$_broken_sha:$_new")" ]
+            printf '    "%s", "%s", "%s"\n' "$_old" "$_new" "$_old_blob"
+        done
+    } > "$_bundle_root/fixture.sdn"
+    git -C "$_tmp" bundle create "$_bundle_root/snapshots.bundle" "$@"
+    export_script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+    . "$export_script_dir/../lib/host.shs"
+    _bundle_sha=$(host_sha256_file "$_bundle_root/snapshots.bundle")
+    _gate_sha=$(host_sha256_file "$0")
+    printf 'bundle_sha256: "%s"\ngate_sha256: "%s"\n' "$_bundle_sha" "$_gate_sha" >> "$_bundle_root/fixture.sdn"
+
+    # Use the caller's private output parent and reserve the destination
+    # exclusively. Publish both files in one same-filesystem rename.
+    mkdir -- "$J03_EXPORT" || return 2
+    mkdir -- "$J03_EXPORT/.pending"
+    cp -- "$_bundle_root/fixture.sdn" "$_bundle_root/snapshots.bundle" "$J03_EXPORT/.pending/"
+    mv -- "$J03_EXPORT/.pending" "$J03_EXPORT/ready"
+    printf 'PASS - J03 synthetic Git fixture exported to %s/ready\n' "$J03_EXPORT"
+)
+
+init_selftest_repo() {
     _tmp="$(mktemp -d)"
     trap 'rm -rf "$_tmp"' EXIT
 
@@ -679,6 +983,9 @@ run_selftest() {
     git -C "$_tmp" commit -q -m "base"
     _base=$(git -C "$_tmp" rev-parse HEAD)
 
+}
+
+run_selftest_basics() {
     # Case 1: Unrelated source edit -> fast-path skip (0 docs read).
     git -C "$_tmp" checkout -q -b unrelated
     printf 'fn main():\n    1\n' > "$_tmp/src/app/cli/main.spl"
@@ -871,6 +1178,54 @@ run_selftest() {
         return 1
     fi
 
+}
+
+run_selftest_queue_hydration() {
+    # Both endpoints alone do not connect a depth-one grouped checkout. The
+    # sanctioned local-origin fetch must restore the actual multi-commit path.
+    check_shallow_queue() (
+        _shallow="$1"
+        _queue_head="$2"
+        git init -q "$_shallow"
+        git -C "$_shallow" remote add origin "$_tmp"
+        git -C "$_shallow" fetch -q --no-tags --depth=1 origin "$_queue_head" "$_merge_base"
+        git -C "$_shallow" checkout -q --detach "$_queue_head"
+        export GITHUB_EVENT_NAME=merge_group GITHUB_SHA="$_queue_head"
+        export QUEUE_BASE_SHA="$_merge_base" QUEUE_HEAD_SHA="$_queue_head"
+        _shallow_rc=0
+        sh "$0" --repo "$_shallow" --github-event >"$_tmp/shallow.log" 2>&1 || _shallow_rc=$?
+        if [ "$_shallow_rc" -ne 2 ] || ! grep -Fq 'merge-group base is not a proven ancestor of candidate' "$_tmp/shallow.log"; then
+            cat "$_tmp/shallow.log" >&2
+            exit 1
+        fi
+        sh "$0" --repo "$_shallow" --github-event --hydrate-merge-group >/dev/null
+    )
+    check_shallow_queue "$_tmp/.git/trace-queue-shallow" "$_fixed_sha"
+
+    # A deeper queue must work too. Build a same-tree history in one Git
+    # process and verify it outgrows the bounded deepen step.
+    (
+        _previous=$_fixed_sha
+        _n=1
+        while [ "$_n" -le 68 ]; do
+            printf 'commit refs/heads/trace_deep_queue\nmark :%s\ncommitter Trace Test <test@example.com> 1700000000 +0000\ndata 9\nqueue hop\nfrom %s\n\n' \
+                "$_n" "$_previous"
+            _previous=":$_n"
+            _n=$((_n + 1))
+        done
+    ) | git -C "$_tmp" fast-import --quiet
+    _deep_head=$(git -C "$_tmp" rev-parse refs/heads/trace_deep_queue)
+    _deep_checkout="$_tmp/.git/trace-queue-deep"
+    check_shallow_queue "$_deep_checkout" "$_deep_head"
+    [ "$(git -C "$_deep_checkout" rev-parse --is-shallow-repository)" = false ]
+}
+
+run_selftest() {
+    init_selftest_repo
+    if [ -z "$J03_EXPORT" ]; then
+        run_selftest_basics
+    fi
+
     # A combined merge can introduce a dangling reference when each PR is clean.
     # The Git trees in this fixture exercise the same base..candidate CLI as CI.
     git -C "$_tmp" checkout -q -b merge_fixture_base "$_base"
@@ -880,7 +1235,9 @@ run_selftest() {
     _new_compact="doc/05_design/queue_progress_moved.md"
     printf '# Progress\n' > "$_tmp/$_old_design"
     printf '# Compact reference\n' > "$_tmp/$_old_compact"
-    git -C "$_tmp" add -- "$_old_design" "$_old_compact"
+    _locator_path="doc/08_tracking/trace/features/progress-identity.sdn"
+    write_j03_declarations "$_old_design" "$_old_compact" > "$_tmp/$_locator_path"
+    git -C "$_tmp" add -- "$_old_design" "$_old_compact" "$_locator_path"
     git -C "$_tmp" commit -q -m "add candidate design"
     _merge_base=$(git -C "$_tmp" rev-parse HEAD)
     git -C "$_tmp" checkout -q -b candidate_decl
@@ -893,6 +1250,8 @@ run_selftest() {
     git -C "$_tmp" checkout -q -b candidate_rename "$_merge_base"
     git -C "$_tmp" mv -- "$_old_design" "$_new_design"
     git -C "$_tmp" mv -- "$_old_compact" "$_new_compact"
+    write_j03_declarations "$_new_design" "$_new_compact" > "$_tmp/$_locator_path"
+    git -C "$_tmp" add -- "$_locator_path"
     git -C "$_tmp" commit -q -m "move candidate design"
     _rename_sha=$(git -C "$_tmp" rev-parse HEAD)
     sh "$0" --repo "$_tmp" --range "$_merge_base..HEAD" >/dev/null
@@ -937,48 +1296,15 @@ run_selftest() {
         QUEUE_BASE_SHA="$_disconnected" QUEUE_HEAD_SHA="$_fixed_sha" \
         expect_trace_failure 2 'merge-group base is not a proven ancestor of candidate' --github-event
 
-    # Both endpoints alone do not connect a depth-one grouped checkout. The
-    # sanctioned local-origin fetch must restore the actual multi-commit path.
-    check_shallow_queue() (
-        _shallow="$1"
-        _queue_head="$2"
-        git init -q "$_shallow"
-        git -C "$_shallow" remote add origin "$_tmp"
-        git -C "$_shallow" fetch -q --no-tags --depth=1 origin "$_queue_head" "$_merge_base"
-        git -C "$_shallow" checkout -q --detach "$_queue_head"
-        export GITHUB_EVENT_NAME=merge_group GITHUB_SHA="$_queue_head"
-        export QUEUE_BASE_SHA="$_merge_base" QUEUE_HEAD_SHA="$_queue_head"
-        _shallow_rc=0
-        sh "$0" --repo "$_shallow" --github-event >"$_tmp/shallow.log" 2>&1 || _shallow_rc=$?
-        if [ "$_shallow_rc" -ne 2 ] || ! grep -Fq 'merge-group base is not a proven ancestor of candidate' "$_tmp/shallow.log"; then
-            cat "$_tmp/shallow.log" >&2
-            exit 1
-        fi
-        sh "$0" --repo "$_shallow" --github-event --hydrate-merge-group >/dev/null
-    )
-    check_shallow_queue "$_tmp/.git/trace-queue-shallow" "$_fixed_sha"
-
-    # A deeper queue must work too. Build a same-tree history in one Git
-    # process and verify it outgrows the bounded deepen step.
-    (
-        _previous=$_fixed_sha
-        _n=1
-        while [ "$_n" -le 68 ]; do
-            printf 'commit refs/heads/trace_deep_queue\nmark :%s\ncommitter Trace Test <test@example.com> 1700000000 +0000\ndata 9\nqueue hop\nfrom %s\n\n' \
-                "$_n" "$_previous"
-            _previous=":$_n"
-            _n=$((_n + 1))
-        done
-    ) | git -C "$_tmp" fast-import --quiet
-    _deep_head=$(git -C "$_tmp" rev-parse refs/heads/trace_deep_queue)
-    _deep_checkout="$_tmp/.git/trace-queue-deep"
-    check_shallow_queue "$_deep_checkout" "$_deep_head"
-    [ "$(git -C "$_deep_checkout" rev-parse --is-shallow-repository)" = false ]
+    if [ -z "$J03_EXPORT" ]; then
+        run_selftest_queue_hydration
+    fi
 
     # Reverse the merge order. The stale declaration now survives unchanged
     # on the base and the PR removes its target.
     git -C "$_tmp" checkout -q -b reverse_merge "$_decl_sha"
     git -C "$_tmp" merge -q --no-ff --no-edit "$_rename_sha"
+    _reverse_broken=$(git -C "$_tmp" rev-parse HEAD)
     GITHUB_EVENT_NAME=pull_request GITHUB_SHA="$(git -C "$_tmp" rev-parse HEAD)" \
         BASE_SHA="$_decl_sha" HEAD_SHA="$_rename_sha" \
         expect_trace_failure 1 "code=TRACE-REF path=$_old_design" --github-event
@@ -986,9 +1312,15 @@ run_selftest() {
         BASE_SHA="$_decl_sha" HEAD_SHA="$_rename_sha" \
         expect_trace_failure 1 "code=TRACE-REF path=$_old_compact" --github-event
     git -C "$_tmp" merge -q --no-ff --no-edit "$_fixed_sha"
+    _reverse_repaired=$(git -C "$_tmp" rev-parse HEAD)
     GITHUB_EVENT_NAME=pull_request GITHUB_SHA="$(git -C "$_tmp" rev-parse HEAD)" \
         BASE_SHA="$(git -C "$_tmp" rev-parse HEAD^1)" HEAD_SHA="$_fixed_sha" \
         sh "$0" --repo "$_tmp" --github-event >/dev/null
+
+    if [ -n "$J03_EXPORT" ]; then
+        publish_j03_fixture
+        return
+    fi
 
     # Staged mode must read the index even if the worktree restores the old file.
     git -C "$_tmp" checkout -q candidate_decl
@@ -1072,6 +1404,44 @@ while [ "$#" -gt 0 ]; do
             MODE="selftest"
             shift
             ;;
+        --workspace-receipt-sha256)
+            if [ "$#" -lt 2 ] || [ -z "$2" ] || [ -n "$WORKSPACE_RECEIPT_SHA256" ]; then usage >&2; exit 2; fi
+            WORKSPACE_RECEIPT_SHA256="$2"
+            shift 2
+            ;;
+        --reader-git-sha256)
+            if [ "$#" -lt 2 ] || [ -z "$2" ] || [ -n "$READER_GIT_SHA256" ]; then usage >&2; exit 2; fi
+            READER_GIT_SHA256="$2"
+            shift 2
+            ;;
+        --feature-path-references)
+            if [ "$#" -lt 4 ]; then usage >&2; exit 2; fi
+            MODE="feature-path-references"
+            OBSERVATION_COMMIT="$2"
+            OBSERVATION_TREE="$3"
+            OBSERVATION_SOURCE="$4"
+            shift 4
+            ;;
+        --selftest-j03-export)
+            if [ "$#" -ne 2 ] || [ -n "$MODE" ]; then
+                echo 'trace-enforce-gate: use --selftest-j03-export with one output directory' >&2
+                exit 2
+            fi
+            unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+            export GIT_NO_REPLACE_OBJECTS=1
+            MODE="selftest"
+            J03_EXPORT="${2:-}"
+            case "$J03_EXPORT" in
+                /|*/|*/.|*/..) echo 'trace-enforce-gate: expected a fresh J03 export directory' >&2; exit 2 ;;
+                /*) ;;
+                *) echo 'trace-enforce-gate: J03 export directory must be absolute' >&2; exit 2 ;;
+            esac
+            if [ -e "$J03_EXPORT" ] || [ -L "$J03_EXPORT" ]; then
+                echo 'trace-enforce-gate: J03 export directory already exists' >&2
+                exit 2
+            fi
+            shift 2
+            ;;
         -h|--help)
             usage
             exit 0
@@ -1083,6 +1453,13 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
+if [ -n "$WORKSPACE_RECEIPT_SHA256$READER_GIT_SHA256" ]; then
+    if [ "$MODE" != feature-path-references ] || [ -z "$WORKSPACE_RECEIPT_SHA256" ] || [ -z "$READER_GIT_SHA256" ]; then
+        echo 'trace-enforce-gate: bare feature observations require both workspace and Git reader digests' >&2
+        exit 2
+    fi
+fi
+
 if [ -n "$QUEUE_MODE" ]; then
     case "$MODE" in
         github-event|range|ref) ;;
@@ -1091,6 +1468,9 @@ if [ -n "$QUEUE_MODE" ]; then
 fi
 
 case "$MODE" in
+    feature-path-references)
+        observe_feature_path_references
+        ;;
     github-event)
         evaluate_github_event
         ;;
