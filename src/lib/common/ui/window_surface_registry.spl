@@ -33,10 +33,41 @@ struct UiWindowSurfaceBinding:
 
 class UiWindowSurfaceRegistry:
     bindings: [UiWindowSurfaceBinding]
+    # WM stacking order, bottom -> top, of surfaces raised by focus. Kept apart
+    # from `bindings` so registration (taskbar) order never shuffles on a click.
+    # Empty until the first raise: until then stacking is registration order.
+    stack: [text]
 
 impl UiWindowSurfaceRegistry:
     static fn new() -> UiWindowSurfaceRegistry:
-        UiWindowSurfaceRegistry(bindings: [])
+        UiWindowSurfaceRegistry(bindings: [], stack: [])
+
+    me raise_surface(surface_id: text):
+        """Move a bound surface to the top of the WM stacking order (focus raise)."""
+        if self.for_surface(surface_id).is_none():
+            return
+        var next: [text] = []
+        for id in self.stack:
+            if id != surface_id:
+                next.push(id)
+        next.push(surface_id)
+        self.stack = next
+
+    fn stack_rank(surface_id: text) -> i32:
+        """1-based position in the raise order (higher = nearer the top); 0 = never raised."""
+        var i = 0
+        while i < self.stack.len():
+            if self.stack[i] == surface_id:
+                return i + 1
+            i = i + 1
+        0
+
+    me _prune_stack():
+        var next: [text] = []
+        for id in self.stack:
+            if self.for_surface(id).is_some():
+                next.push(id)
+        self.stack = next
 
     me bind(window_id: text, surface_id: text, process_id: u64, app_id: text, title: text):
         """Bind with default legacy surface kind — preserves pre-Wave-1 callers."""
@@ -68,6 +99,12 @@ impl UiWindowSurfaceRegistry:
                 write_idx = write_idx + 1
         filtered[keep_count] = new_entry
         self.bindings = filtered
+        if self.stack.len() > 0:
+            # Once focus has raised anything, a newly bound window opens on top;
+            # a rebind of an already-stacked surface keeps its place.
+            self._prune_stack()
+            if self.stack_rank(surface_id) == 0:
+                self.raise_surface(surface_id)
 
     me clear_surface(surface_id: text):
         var keep_count = 0
@@ -78,6 +115,7 @@ impl UiWindowSurfaceRegistry:
                 keep_count = keep_count + 1
         if keep_count == 0:
             self.bindings = []
+            self.stack = []
             return
         var filtered: [UiWindowSurfaceBinding] = [self.bindings[0]; keep_count]
         var write_idx = 0
@@ -88,6 +126,7 @@ impl UiWindowSurfaceRegistry:
                 filtered[write_idx] = entry
                 write_idx = write_idx + 1
         self.bindings = filtered
+        self._prune_stack()
 
     me clear_window(window_id: text):
         var keep_count = 0
@@ -98,6 +137,7 @@ impl UiWindowSurfaceRegistry:
                 keep_count = keep_count + 1
         if keep_count == 0:
             self.bindings = []
+            self.stack = []
             return
         var filtered: [UiWindowSurfaceBinding] = [self.bindings[0]; keep_count]
         var write_idx = 0
@@ -108,6 +148,7 @@ impl UiWindowSurfaceRegistry:
                 filtered[write_idx] = entry
                 write_idx = write_idx + 1
         self.bindings = filtered
+        self._prune_stack()
 
     fn for_surface(surface_id: text) -> UiWindowSurfaceBinding?:
         for entry in self.bindings:
