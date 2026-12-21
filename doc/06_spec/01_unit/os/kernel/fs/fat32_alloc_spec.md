@@ -28,7 +28,7 @@ fat32_alloc_spec -> os
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 9 | 9 | 0 | 0 |
+| 14 | 14 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -68,6 +68,31 @@ Geometry used throughout:
 ### fat32 allocator — wave-4d
 
 ### allocate_cluster
+
+#### Secondary FAT write failure (REQ-SSPEC-OS)
+
+The primary write succeeds and the secondary rejects allocation. Expect EIO, a compensating primary write, a free cluster 2 and the original reserved nibble.
+
+```simple
+it "restores the primary entry when the secondary FAT rejects allocation":
+            # @req REQ-SSPEC-OS
+            step("Reject the secondary FAT write and inspect the primary after rollback")
+            var fs = _make_fs()
+            fs.fat_count = 2u32
+            var dev = MockAllocDev.new()
+            dev.observe_primary = true
+            dev.fault_lba = _fat_lba() + fs.fat_size_sectors.to_u64()
+            g_mirror_primary = _fat_put(_zero_sector(), 2u32, 0xA0000000u32)
+            g_alloc_io_trace = ""
+            val result = fs.allocate_cluster(dev)
+            assert_true(result.is_err())
+            expect(result.unwrap_err()).to_equal(-5)
+            expect(g_alloc_io_trace).to_equal("MFM")
+            expect(_read_fat32_entry(g_mirror_primary, 2u32)).to_equal(_free())
+            expect(g_mirror_primary[11]).to_equal(0xA0u8)
+            g_alloc_io_trace = ""
+            g_mirror_primary = []
+```
 
 #### allocates cluster 2 from an empty FAT and marks it EOC
 
@@ -437,12 +462,100 @@ expect(wr.unwrap_err()).to_equal(-28)
 
 </details>
 
+#### rejects a short allocation before writing any FAT or data sector
+
+```simple
+# @req REQ-SSPEC-OS
+step("Leave only cluster 9 free and forbid sector writes")
+var fat = _zero_sector()
+var ci = 2u32
+while ci < 9u32:
+    fat = _fat_put(fat, ci, _eoc())
+    ci = ci + 1u32
+var dev = MockAllocDev.new()
+dev = dev.with_sector(_fat_lba(), fat)
+dev.reject_writes = true
+val fs = _make_fs()
+val data = _fill_bytes(0xCCu8, 513)
+step("A new file needs two clusters and must not reserve the first")
+val fresh = fs.write(dev, _make_fresh_handle(), data)
+assert_true(fresh.is_err())
+expect(fresh.unwrap_err()).to_equal(-28)
+step("Extending a one-cluster file must not change its existing tail")
+var h = _make_fresh_handle()
+h.start_cluster = 2u32
+h.current_cluster = 2u32
+h.file_size = 512u64
+val extended = fs.write_at(dev, h, 512u64, data)
+assert_true(extended.is_err())
+expect(extended.unwrap_err()).to_equal(-28)
+```
+
+#### keeps allocation metadata untouched when the second data sector fails
+
+```simple
+# @req REQ-SSPEC-OS
+step("Fail the second free cluster of a fresh file")
+val fs = _make_fs()
+var dev = MockAllocDev.new()
+dev = dev.with_sector(_fat_lba(), _zero_sector())
+dev.fault_lba = _cluster_lba(3u32)
+g_alloc_io_trace = ""
+val wr = fs.write_at(dev, _make_fresh_handle(), 0u64, _fill_bytes(0xAAu8, 513))
+assert_true(wr.is_err())
+expect(wr.unwrap_err()).to_equal(-5)
+expect(g_alloc_io_trace).to_equal("WF")
+g_alloc_io_trace = ""
+```
+
+#### requires a positive device acknowledgement before publishing an extension
+
+```simple
+# @req REQ-SSPEC-OS
+step("Refuse the second new sector after an existing noncanonical EOC")
+val fs = _make_fs()
+var dev = MockAllocDev.new()
+dev = dev.with_sector(_fat_lba(), _fat_put(_zero_sector(), 2u32, 0x0FFFFFF8u32))
+dev.fault_lba = _cluster_lba(4u32)
+dev.negative_ack = true
+var h = _make_fresh_handle()
+h.start_cluster = 2u32
+h.current_cluster = 2u32
+h.file_size = 512u64
+g_alloc_io_trace = ""
+val wr = fs.write_at(dev, h, 512u64, _fill_bytes(0xCCu8, 513))
+assert_true(wr.is_err())
+expect(wr.unwrap_err()).to_equal(-5)
+expect(g_alloc_io_trace).to_equal("WF")
+g_alloc_io_trace = ""
+```
+
+#### refuses an existing chain shorter than the recorded file size before writing
+
+```simple
+# @req REQ-SSPEC-OS
+step("A single 512-byte cluster cannot contain 513 bytes")
+val fs = _make_fs()
+var dev = MockAllocDev.new()
+dev = dev.with_sector(_fat_lba(), _fat_put(_zero_sector(), 2u32, _eoc()))
+dev.fault_lba = _cluster_lba(3u32)
+var h = _make_fresh_handle()
+h.start_cluster = 2u32
+h.current_cluster = 2u32
+h.file_size = 513u64
+g_alloc_io_trace = ""
+val wr = fs.write_at(dev, h, 0u64, _fill_bytes(0xDDu8, 1))
+assert_true(wr.is_err())
+expect(wr.unwrap_err()).to_equal(-5)
+expect(g_alloc_io_trace).to_equal("")
+```
+
 ## Scenario Summary
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 9 |
-| Active scenarios | 9 |
+| Total scenarios | 14 |
+| Active scenarios | 14 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
