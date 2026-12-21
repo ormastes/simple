@@ -10,21 +10,38 @@ const { execFileSync } = require('node:child_process');
 const { gitEnvironment } = require('./git-input-verifier.cjs');
 const { phase3Origin, verifyTerminalTrace, writeTerminal, verifyExpectedSnapshot, verifyInputIndex, verifyX64Pe, processEnvironment, verifyProductLinkEvidence } = require('./run-windows-p4-producer-witness.cjs');
 
-test('strips STAGE3_* and LLVM_* environment overrides while preserving MSVC developer vars', () => {
+test('strips STAGE3_*, LLVM_*, .NET, CoreCLR, and PowerShell overrides while preserving MSVC developer vars', () => {
     const cleaned = processEnvironment({
         PATH: 'C:\\Windows\\System32',
         VSCMD_ARG_TGT_ARCH: 'x64',
+        VCTOOLSVERSION: '14.42.34433',
+        INCLUDE: 'C:\\VC\\include',
+        LIB: 'C:\\VC\\lib\\x64',
+        LIBPATH: 'C:\\VC\\lib\\x64',
         STAGE3_SIMULATE_HOST: 'linux-x86_64',
         STAGE3_POLICY_SDN: 'C:\\fake.sdn',
         LLVM_PREFIX: 'C:\\evil-llvm',
         LLVM_SYS_231_PREFIX: 'C:\\evil-llvm-sys',
         SIMPLE_CC: 'C:\\evil-cc.exe',
         BOOTSTRAP_STAGE3_FACADE_PATH: 'C:\\evil.shs',
+        DOTNET_STARTUP_HOOKS: 'C:\\evil\\hook.dll',
+        CORECLR_ENABLE_PROFILING: '1',
+        COMPlus_EnableDiagnostics: '1',
+        COR_PROFILER: '{evil}',
+        PSModulePath: 'C:\\evil\\Modules',
+        POWERSHELL_DISTRIBUTION_CHANNEL: 'evil',
+        PSExecutionPolicyPreference: 'Unrestricted',
     });
     assert.equal(cleaned.PATH, 'C:\\Windows\\System32');
     assert.equal(cleaned.VSCMD_ARG_TGT_ARCH, 'x64');
+    assert.equal(cleaned.VCTOOLSVERSION, '14.42.34433');
+    assert.equal(cleaned.INCLUDE, 'C:\\VC\\include');
+    assert.equal(cleaned.LIB, 'C:\\VC\\lib\\x64');
+    assert.equal(cleaned.LIBPATH, 'C:\\VC\\lib\\x64');
     for (const blocked of ['STAGE3_SIMULATE_HOST', 'STAGE3_POLICY_SDN', 'LLVM_PREFIX', 'LLVM_SYS_231_PREFIX',
-        'SIMPLE_CC', 'BOOTSTRAP_STAGE3_FACADE_PATH']) {
+        'SIMPLE_CC', 'BOOTSTRAP_STAGE3_FACADE_PATH', 'DOTNET_STARTUP_HOOKS', 'CORECLR_ENABLE_PROFILING',
+        'COMPLUS_ENABLEDIAGNOSTICS', 'COR_PROFILER', 'PSMODULEPATH', 'POWERSHELL_DISTRIBUTION_CHANNEL',
+        'PSEXECUTIONPOLICYPREFERENCE']) {
         assert.equal(blocked in cleaned, false, blocked + ' must be stripped');
     }
 });
