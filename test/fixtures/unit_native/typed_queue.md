@@ -28,13 +28,14 @@ report `expected QueueId, found i64` there. Both checker and compiler must exit
 1 without an executable or entry marker. A missing import fails the positive
 control before these cases run.
 
-Two direct-import variants replace only one constructor with its corresponding
-suffix literal. The checker must report E1011 for the unresolved `qid` or
-`qdepth` type. The native compile log must place that error at the literal.
-Both commands must exit 1 and leave the entry marker and executable absent.
+For each import route, two variants replace one constructor with its
+corresponding suffix literal. The checker must report E1011 for the unresolved
+`qid` or `qdepth` type. The native compile log must place that error at the
+literal. Both commands must exit 1 and leave the entry marker and executable
+absent.
 
 Keep the printed `build/typed-queue.*` directory with the candidate identity.
-A complete API pass has 16 check/compile rows and two successful run rows in
+A complete API pass has 24 check/compile rows and three successful run rows in
 `status.log`. The isolated Windows probe with the older deployed
 `v1.0.0-rc.1` CLI stopped at the direct positive control with missing module
 surfaces, including `nvme_queue_config` and `std.io_runtime`. It provides no
