@@ -858,6 +858,37 @@ The verified source archive SHA-256 was
 The artifact manifest SHA-256 was
 `9e0ac3832ee1a022c934d3d47afba6e50d6526a903ecd0d3f0fbdd486454c84d`.
 
+### Windows RV32 debug-module and hart glue simulation
+
+The direct debug-module and hart-glue gate passed on Windows x86-64 with GHDL
+5.1.1 mcode (g91725e47f). The measured source was
+`7d336e2da36ab2dffe007ca62d7fa42b3a4ace12`, tree
+`764ef4371995c557546828231b3f04c832a68fcf`, before this documentation
+update. Run from that checkout with GHDL on PATH and a writable evidence root.
+
+```sh
+run_root=$(mktemp -d "$evidence_dir/hart.XXXXXX")
+HART_E2E_RUN_DIR="$run_root/ghdl" sh src/lib/hardware/debug/run_hart_e2e.shs
+```
+
+GHDL returned zero and reached the terminal marker at 6,215 ns. The six
+ordered checkpoints verified SBA write/readback in fixture memory, a real
+instruction step, resume and re-halt, x10 and x1 readback, full x0–x31
+abstract-command readback, and a second exact instruction step. One startup
+metavalue warning remains in the log. A mocked replay of the passing transcript
+with simulator exit 37 preserved that status and received no PASS credit.
+Zero-exit logs with a missing checkpoint, duplicate terminal marker, or failure
+diagnostic were refused.
+
+The retained evidence under `C:/dev/wt/langref-probes/astra-hart-e2e-2fd4fd92`
+includes the source archive, tool digest and mocked controls. The real log
+SHA-256 is `157702040a8b4f511c15d49496071aa58c2950ea4b62e9864c1645ff00534e45`,
+receipt SHA-256 is `76315866185035c24987c8f6de847521734d2a71e08e03f6563613ed4c0c4e29`,
+and manifest SHA-256 is `2c60b7ea03095dbfbfae2c0c7929dbaa118a6e45973b56a6ac4aa8dc2e00d735`.
+This is direct debug-module and RV32 hart RTL simulation with a deterministic
+instruction fixture. The integrated raw TAP, debugger clients, board, and
+firmware each have separate qualification scope.
+
 ### Linux sealed loader snapshot evidence
 
 The stock private snapshot self-check at release commit
