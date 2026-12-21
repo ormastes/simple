@@ -1089,6 +1089,37 @@ mod tests {
     }
 
     #[test]
+    fn test_asm_block_unnamed_in_after_instruction_string() {
+        for (instr, expected) in [
+            ("\"nop\"", "nop"),
+            ("\"invlpg [{addr}]\"", "invlpg [{addr}]"),
+            ("\"invlpg [{0}]\"", "invlpg [{0}]"),
+        ] {
+            let src = format!("fn test(v: u64):\n    asm volatile:\n        {instr}\n        in(reg) v\n");
+            let asm = parse_first_asm(&src);
+            assert_eq!(asm.instructions, vec![expected.to_string()]);
+            assert_eq!(asm.constraints.len(), 1, "for {src}");
+            assert_eq!(asm.constraints[0].name, None);
+            assert!(matches!(&asm.constraints[0].kind, AsmConstraintKind::In));
+            assert_eq!(asm.constraints[0].reg_class.as_deref(), Some("reg"));
+            assert_eq!(asm.constraints[0].operand, Some(Expr::Identifier("v".to_string())));
+        }
+
+        // Consecutive unnamed `in(reg)` lines must not merge as `a in reg`.
+        let multi = parse_first_asm(
+            "fn test(a: u64, b: u64):\n    asm volatile:\n        \"jmp .Lhalt\"\n        in(reg) a\n        in(reg) b\n",
+        );
+        assert_eq!(multi.instructions, vec!["jmp .Lhalt".to_string()]);
+        assert_eq!(multi.constraints.len(), 2);
+        assert!(matches!(&multi.constraints[0].kind, AsmConstraintKind::In));
+        assert_eq!(multi.constraints[0].name, None);
+        assert_eq!(multi.constraints[0].operand, Some(Expr::Identifier("a".to_string())));
+        assert!(matches!(&multi.constraints[1].kind, AsmConstraintKind::In));
+        assert_eq!(multi.constraints[1].name, None);
+        assert_eq!(multi.constraints[1].operand, Some(Expr::Identifier("b".to_string())));
+    }
+
+    #[test]
     fn test_asm_block_rejects_unrecognized_statements() {
         let mut parser = crate::Parser::new(
             "fn test():\n    asm volatile:\n        \"nop\"\n        do_something()\n",

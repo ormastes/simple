@@ -264,8 +264,15 @@ impl<'a> Parser<'a> {
         if !matches!(self.current.kind, TokenKind::Newline | TokenKind::Indent) {
             return;
         }
+        // Inside an `asm:` block body, a line starting with `in(...)` is an
+        // operand constraint statement, never a multiline `BinOp::In`
+        // continuation of the previous instruction string or operand.
+        let next = self.peek_through_newlines_and_indents();
+        if self.in_asm_block_body && matches!(next, Some(TokenKind::In)) {
+            return;
+        }
         let is_family = matches!(
-            self.peek_through_newlines_and_indents(),
+            next,
             Some(
                 TokenKind::Eq
                     | TokenKind::NotEq
@@ -917,5 +924,29 @@ mod comparison_continuation_tests {
             failures.len(),
             failures.join("\n")
         );
+    }
+
+    #[test]
+    fn multiline_leading_in_membership_continuation_outside_asm_parses() {
+        let src = "fn f(x: i64, arr: [i64]) -> bool:\n    x\n        in arr\n";
+        let mut parser = crate::Parser::new(src);
+        let module = parser
+            .parse()
+            .expect("multiline `x\\n    in arr` outside asm must still parse");
+        let crate::ast::Node::Function(func) = &module.items[0] else {
+            panic!("expected function");
+        };
+        assert_eq!(func.body.statements.len(), 1);
+        match &func.body.statements[0] {
+            crate::ast::Node::Expression(crate::ast::Expr::Binary {
+                op: crate::ast::BinOp::In,
+                left,
+                right,
+            }) => {
+                assert_eq!(left.as_ref(), &crate::ast::Expr::Identifier("x".to_string()));
+                assert_eq!(right.as_ref(), &crate::ast::Expr::Identifier("arr".to_string()));
+            }
+            other => panic!("expected BinOp::In expression, got {other:?}"),
+        }
     }
 }
