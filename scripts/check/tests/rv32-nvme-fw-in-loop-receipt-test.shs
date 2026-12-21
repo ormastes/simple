@@ -1,0 +1,101 @@
+#!/bin/sh
+# Validate the production receipt gate without building or running firmware.
+set -eu
+
+case "$#:${1:-}" in
+  1:/*) ;;
+  *) echo "Usage: sh $0 NEW_ABSOLUTE_EVIDENCE_DIR" >&2; exit 2 ;;
+esac
+evidence=$1
+mkdir "$evidence"
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+runner="$root/scripts/fpga/ghdl_rv32_nvme_fw_in_loop.shs"
+testbench="$root/examples/09_embedded/fpga_riscv/rtl/tb_rv32_nvme_fw_in_loop.vhd"
+report='RV32_NVME_FW_IN_LOOP_PASS recovery=1 refresh=2 remap=1 reads=4'
+success="$testbench:417:5:@100ns:(report note): $report"
+stop='simulation stopped @120ns with status 0'
+timeout="$testbench:428:7:@110ns:(report failure): RV32_NVME_FW_IN_LOOP_TIMEOUT pc=0x80000000 ins=0x00000013"
+ok_status="$evidence/zero.status"
+printf '0\n' >"$ok_status"
+printf '%s\n' "$success" "$stop" >"$evidence/exact.log"
+
+accept() {
+  name=$1
+  sh "$runner" --check-receipt "$evidence/$name.log" "$ok_status" >"$evidence/$name.out"
+  grep -qx 'NVMe service receipt format is valid' "$evidence/$name.out"
+  echo "PASS $name"
+}
+
+refuse() {
+  name=$1
+  log=$2
+  status=${3:-$ok_status}
+  rc=0
+  sh "$runner" --check-receipt "$log" "$status" >"$evidence/$name.out" 2>"$evidence/$name.err" || rc=$?
+  [ "$rc" -eq 1 ]
+  [ ! -s "$evidence/$name.out" ]
+  echo "PASS $name refused"
+}
+
+reject_log() {
+  name=$1
+  shift
+  printf '%s\n' "$@" >"$evidence/$name.log"
+  refuse "$name" "$evidence/$name.log"
+}
+
+accept exact
+case "$testbench" in
+  /[A-Za-z]/*)
+    drive=$(printf '%s' "$testbench" | cut -c2 | tr '[:lower:]' '[:upper:]')
+    nt_path="$drive:/${testbench#/?/}"
+    printf '%s\r\n' "$nt_path:417:5:@100ns:(report note): $report" "$stop" >"$evidence/windows.log"
+    accept windows
+    ;;
+esac
+
+reject_log missing-report "$stop"
+reject_log unqualified-report "$report" "$stop"
+reject_log other-source "/different$testbench:417:5:@100ns:(report note): $report" "$stop"
+reject_log wrong-severity "$testbench:417:5:@100ns:(report warning): $report" "$stop"
+for counter in recovery refresh remap reads; do
+  incorrect=$(printf '%s\n' "$success" | sed "s/$counter=[0-9]/$counter=0/")
+  reject_log "wrong-$counter" "$incorrect" "$stop"
+done
+reject_log missing-counter "${success% reads=4}" "$stop"
+reject_log duplicate-pass "$success" "$success" "$stop"
+reject_log timeout-before-pass "$timeout" "$success" "$stop"
+reject_log timeout-after-pass "$success" "$timeout" "$stop"
+reject_log assertion "$success" "$testbench:415:5:@110ns:(assertion failure): test fixture" "$stop"
+reject_log bare-assertion "$success" 'ghdl:error: assertion failure' "$stop"
+reject_log no-explicit-stop "$success"
+reject_log cutoff "$success" 'ghdl:info: simulation stopped by --stop-time @110ns'
+reject_log truncated-stop "$success" 'simulation stopped @120ns with status'
+reject_log stop-before-pass "$stop" "$success"
+reject_log wrong-stop-status "$success" 'simulation stopped @120ns with status 1'
+reject_log wrong-stop-then-success "$success" 'simulation stopped @120ns with status 1' "$stop"
+reject_log cutoff-then-success "$success" 'ghdl:info: simulation stopped by --stop-time @110ns' "$stop"
+reject_log duplicate-stop "$success" "$stop" "$stop"
+
+printf '37\n' >"$evidence/nonzero.status"
+printf '0\n0\n' >"$evidence/duplicate.status"
+refuse nonzero "$evidence/exact.log" "$evidence/nonzero.status"
+refuse duplicate-status "$evidence/exact.log" "$evidence/duplicate.status"
+refuse missing-status "$evidence/exact.log" "$evidence/absent.status"
+refuse missing-log "$evidence/absent.log"
+
+# Exercise setup failure with recycled receipts in a private runner directory.
+fresh="$evidence/setup-control"
+work="$fresh/build/ghdl/rv32_nvme_fw_in_loop"
+mkdir -p "$fresh/scripts/fpga" "$work"
+cp "$runner" "$root/scripts/fpga/rv32-bram-elf.shs" "$fresh/scripts/fpga/"
+cp "$evidence/exact.log" "$work/sim.log"
+cp "$ok_status" "$work/sim.status"
+rc=0
+NM="$fresh/absent-nm" FW_ELF="$fresh/absent.elf" \
+  sh "$fresh/scripts/fpga/ghdl_rv32_nvme_fw_in_loop.shs" >"$evidence/setup.out" 2>"$evidence/setup.err" || rc=$?
+[ "$rc" -eq 1 ]
+[ ! -e "$work/sim.log" ]
+[ ! -e "$work/sim.status" ]
+grep -Eq '^ERROR: (ghdl not found|.*absent-nm not found in PATH)$' "$evidence/setup.out"
+echo "PASS failed setup removed stale receipts without running a simulator"
