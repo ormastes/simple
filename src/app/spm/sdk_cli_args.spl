@@ -1,0 +1,143 @@
+# Leaf argument-normalization and routing helpers for `spm sdk` and `spm install sdk`.
+#
+# Kept free of network/filesystem/registry imports so unit specs run in seconds.
+
+use std.common.string_core.{str_to_lower}
+
+pub fn inject_bundle_and_profile(cmd_args: [text], bundle: text, profile: text) -> [text]:
+    if cmd_args.len() == 0:
+        return []
+    val first = cmd_args[0]
+    if first == "help" or first == "-h" or first == "--help":
+        return cmd_args
+    var has_bundle = false
+    var has_profile = false
+    for arg in cmd_args:
+        val lower = str_to_lower(arg.trim())
+        if lower == "--bundle" or lower.starts_with("--bundle="):
+            has_bundle = true
+        elif lower == "--profile" or lower.starts_with("--profile="):
+            has_profile = true
+    var injected: [text] = []
+    if not has_bundle:
+        injected.push("--bundle={bundle}")
+    if profile != "" and not has_profile:
+        injected.push("--profile={profile}")
+    if first.starts_with("-"):
+        return ["install"] + injected + cmd_args
+    var rest: [text] = []
+    var idx = 1
+    while idx < cmd_args.len():
+        rest.push(cmd_args[idx])
+        idx = idx + 1
+    [first] + injected + rest
+
+# @allow(primitive_api)
+pub fn is_tools_gh_binary_flag(arg: text) -> bool:
+    val clean = str_to_lower(arg.trim())
+    clean.starts_with("--bundle=") or clean.starts_with("--profile=") or
+        clean.starts_with("--abi=") or clean.starts_with("--channel=") or
+        clean.starts_with("--manifest=") or clean.starts_with("--index=") or
+        clean.starts_with("--version=") or clean.starts_with("--platform=") or
+        clean.starts_with("--repo=") or clean.starts_with("--github-cli=") or
+        clean.starts_with("--cache-dir=") or clean.starts_with("--archive=") or
+        clean.starts_with("--sha256-file=") or clean == "--binary-only"
+
+# @allow(primitive_api)
+pub fn is_pure_binary_tool_selector(arg: text) -> bool:
+    val clean = str_to_lower(arg.trim())
+    if clean == "simple" or clean == "compiler" or clean == "sdk" or clean == "simple-sdk":
+        return true
+    if clean == "libs" or clean == "lib" or clean == "stdlib" or clean == "tools":
+        return true
+    if clean == "plugin" or clean == "plugins" or clean == "backends":
+        return true
+    if clean == "mcp" or clean == "mcp-suite" or clean == "simple_mcp_server" or clean == "simple_lsp_mcp_server":
+        return true
+    if clean == "simple_test_runner" or clean == "simple_build_runner" or clean == "simple_interpreter":
+        return true
+    if clean == "ide-libs" or clean == "ide_libs":
+        return true
+    if clean == "libsimple_editor" or clean == "libsimple_gui" or clean == "libsimple_skia" or clean == "libsimple_tooling_kernel" or clean == "libsimple_smux":
+        return true
+    if clean == "serial_mcp" or clean == "sj" or clean == "cmm_lsp" or clean == "t32_mcp" or clean == "t32_lsp_mcp" or clean == "t32_cli":
+        return true
+    clean == "svim" or clean == "spm"
+
+# @allow(primitive_api)
+pub fn is_install_value_flag_name(arg: text) -> bool:
+    arg == "--bundle" or arg == "--profile" or arg == "--abi" or
+        arg == "--channel" or arg == "--manifest" or arg == "--index" or
+        arg == "--version" or arg == "--platform" or arg == "--variant" or
+        arg == "--repo" or arg == "--github-cli" or arg == "--cache-dir" or
+        arg == "--archive" or arg == "--sha256-file" or arg == "--git" or
+        arg == "--branch" or arg == "--tag" or arg == "--install-dir"
+
+pub fn normalize_install_cli_args(args: [text]) -> [text]:
+    var out: [text] = []
+    var i = 0
+    while i < args.len():
+        val arg = args[i]
+        if is_install_value_flag_name(arg) and i + 1 < args.len():
+            out.push(arg + "=" + args[i + 1])
+            i = i + 2
+        else:
+            out.push(arg)
+            i = i + 1
+    out
+
+pub fn forward_tools_gh_args(args: [text]) -> [text]:
+    var has_bundle_flag = false
+    var has_profile_flag = false
+    for arg in args:
+        val lower = str_to_lower(arg.trim())
+        if lower.starts_with("--bundle="):
+            has_bundle_flag = true
+        elif lower.starts_with("--profile="):
+            has_profile_flag = true
+    var forwarded_args: [text] = []
+    for arg in args:
+        val trimmed = arg.trim()
+        val lower = str_to_lower(trimmed)
+        if lower == "--binary-only" or lower == "--source":
+            continue
+        if lower.starts_with("--bundle="):
+            forwarded_args.push(trimmed)
+        elif lower.starts_with("--profile="):
+            forwarded_args.push(trimmed)
+        elif lower == "sdk" or lower == "simple-sdk":
+            if not has_bundle_flag:
+                forwarded_args.push("--bundle=simple")
+                has_bundle_flag = true
+            if not has_profile_flag:
+                forwarded_args.push("--profile=sdk")
+                has_profile_flag = true
+        elif lower == "plugin" or lower == "plugins" or lower == "backends":
+            if not has_bundle_flag:
+                forwarded_args.push("--bundle=backends")
+                has_bundle_flag = true
+        elif lower == "simple" or lower == "compiler":
+            if not has_bundle_flag:
+                forwarded_args.push("--bundle=simple")
+                has_bundle_flag = true
+        elif lower == "libs" or lower == "lib" or lower == "stdlib":
+            if not has_bundle_flag:
+                forwarded_args.push("--bundle=libs")
+                has_bundle_flag = true
+        elif lower == "tools":
+            if not has_bundle_flag:
+                forwarded_args.push("--bundle=tools")
+                has_bundle_flag = true
+        else:
+            forwarded_args.push(arg)
+    forwarded_args
+
+# @allow(primitive_api)
+pub fn should_route_install_to_tools_gh(norm_args: [text]) -> bool:
+    for arg in norm_args:
+        val lower = str_to_lower(arg.trim())
+        if lower.starts_with("--bundle=") or lower.starts_with("--profile="):
+            return true
+        if is_pure_binary_tool_selector(arg):
+            return true
+    false

@@ -1,0 +1,69 @@
+use std.spec.{describe, it, expect}
+use app.spm.sdk_cli_args.{
+    forward_tools_gh_args,
+    inject_bundle_and_profile,
+    is_pure_binary_tool_selector,
+    normalize_install_cli_args,
+    should_route_install_to_tools_gh
+}
+
+describe "spm sdk and spm install sdk shortcuts":
+    it "injects simple bundle and sdk profile without duplicating explicit flags":
+        expect(inject_bundle_and_profile([], "simple", "sdk")).to_equal([])
+        expect(inject_bundle_and_profile(["--help"], "simple", "sdk")).to_equal(["--help"])
+        expect(inject_bundle_and_profile(["help"], "simple", "sdk")).to_equal(["help"])
+        expect(inject_bundle_and_profile(["list", "--channel=rc"], "simple", "sdk"))
+            .to_equal(["list", "--bundle=simple", "--profile=sdk", "--channel=rc"])
+        expect(inject_bundle_and_profile(["install", "--rc", "--abi=msvc"], "simple", "sdk"))
+            .to_equal(["install", "--bundle=simple", "--profile=sdk", "--rc", "--abi=msvc"])
+        expect(inject_bundle_and_profile(["status"], "simple", "sdk"))
+            .to_equal(["status", "--bundle=simple", "--profile=sdk"])
+        expect(inject_bundle_and_profile(["--channel=rc"], "simple", "sdk"))
+            .to_equal(["install", "--bundle=simple", "--profile=sdk", "--channel=rc"])
+        expect(inject_bundle_and_profile(["install", "--profile=bootstrap"], "simple", "sdk"))
+            .to_equal(["install", "--bundle=simple", "--profile=bootstrap"])
+        expect(inject_bundle_and_profile(["install", "--bundle=simple", "--profile", "bootstrap"], "simple", "sdk"))
+            .to_equal(["install", "--bundle=simple", "--profile", "bootstrap"])
+        expect(inject_bundle_and_profile(["install", "--PROFILE=bootstrap", "--BUNDLE=simple"], "simple", "sdk"))
+            .to_equal(["install", "--PROFILE=bootstrap", "--BUNDLE=simple"])
+        expect(inject_bundle_and_profile(["list", "--channel=rc"], "simple", ""))
+            .to_equal(["list", "--bundle=simple", "--channel=rc"])
+
+    it "recognizes sdk and simple-sdk as pure binary selectors":
+        expect(is_pure_binary_tool_selector("sdk")).to_equal(true)
+        expect(is_pure_binary_tool_selector("SDK")).to_equal(true)
+        expect(is_pure_binary_tool_selector("simple-sdk")).to_equal(true)
+        expect(is_pure_binary_tool_selector("simple")).to_equal(true)
+        expect(is_pure_binary_tool_selector("simple-caret-suite")).to_equal(false)
+
+    it "normalizes space-separated sdk flags to key=value form":
+        val normalized = normalize_install_cli_args([
+            "sdk", "--channel", "rc", "--abi", "msvc",
+            "--profile", "sdk", "--manifest", "m.sdn", "--index", "i.sdn"
+        ])
+        expect(normalized).to_equal([
+            "sdk", "--channel=rc", "--abi=msvc",
+            "--profile=sdk", "--manifest=m.sdn", "--index=i.sdn"
+        ])
+
+    it "forwards sdk selectors as --bundle=simple --profile=sdk without duplicating or passing literal token":
+        expect(forward_tools_gh_args(["sdk", "--channel=rc"]))
+            .to_equal(["--bundle=simple", "--profile=sdk", "--channel=rc"])
+        expect(forward_tools_gh_args(["simple-sdk", "--rc", "--abi=msvc", "--tag=sdk-1.0.0-rc.1"]))
+            .to_equal(["--bundle=simple", "--profile=sdk", "--rc", "--abi=msvc", "--tag=sdk-1.0.0-rc.1"])
+        expect(forward_tools_gh_args(["sdk", "--profile=bootstrap"]))
+            .to_equal(["--bundle=simple", "--profile=bootstrap"])
+        expect(forward_tools_gh_args(["--profile=sdk", "sdk", "--bundle=simple"]))
+            .to_equal(["--profile=sdk", "--bundle=simple"])
+        expect(forward_tools_gh_args(["simple", "--profile=sdk", "--channel=rc"]))
+            .to_equal(["--bundle=simple", "--profile=sdk", "--channel=rc"])
+        expect(forward_tools_gh_args(["simple", "--channel=rc"]))
+            .to_equal(["--bundle=simple", "--channel=rc"])
+
+    it "routes sdk, simple, --bundle, and --profile=sdk directly while preserving git and ecosystem installs":
+        expect(should_route_install_to_tools_gh(["sdk", "--channel=rc"])).to_equal(true)
+        expect(should_route_install_to_tools_gh(["--profile=sdk", "--channel=rc"])).to_equal(true)
+        expect(should_route_install_to_tools_gh(["--bundle=simple", "--rc"])).to_equal(true)
+        expect(should_route_install_to_tools_gh(["simple"])).to_equal(true)
+        expect(should_route_install_to_tools_gh(["--git=https://github.com/ormastes/simple-payment.git", "--tag=v0.1.0"])).to_equal(false)
+        expect(should_route_install_to_tools_gh(["simple-caret-suite", "--channel=rc"])).to_equal(false)
