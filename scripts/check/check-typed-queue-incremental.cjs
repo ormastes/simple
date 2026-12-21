@@ -171,6 +171,14 @@ function verifyProjection(scope, directory) {
     }
     const controlPaths = controls.map(name => path.join(directory, name));
     const hashes = controlPaths.map(digest);
+    const capacity = path.join(directory, optional);
+    function capacityDigest() {
+        const entry = statIfPresent(capacity);
+        if (!entry) return '-';
+        insist(entry.isFile(), 'expected regular delegated capacity policy');
+        return digest(capacity);
+    }
+    const policyHash = capacityDigest();
     const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'typed-queue-projection.'));
     try {
         unpackEvidence(controlPaths[2], expected, scratch, (name, extracted) => {
@@ -180,7 +188,8 @@ function verifyProjection(scope, directory) {
             fs.unlinkSync(extracted);
         });
         insist(equalLines(controlPaths.map(digest), hashes), 'queue evidence controls changed during projection check');
-        return hashes;
+        insist(capacityDigest() === policyHash, 'delegated capacity policy changed during projection check');
+        return [...hashes, policyHash];
     } finally {
         for (const name of expected) {
             const filename = path.join(scratch, name);

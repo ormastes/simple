@@ -514,7 +514,12 @@ test('published queue projection must match the pinned archive bytes and invento
         });
         const accepted = execute();
         assert.equal(accepted.status, 0, accepted.stderr);
-        assert.deepEqual(accepted.stdout.trim().split(' '), hashes);
+        assert.deepEqual(accepted.stdout.trim().split(' '), [...hashes, '-']);
+        const policy = localWrite(root, 'linux-delegated-capacity.sdn', 'fixture policy');
+        const delegated = execute();
+        assert.equal(delegated.status, 0, delegated.stderr);
+        assert.deepEqual(delegated.stdout.trim().split(' '), [...hashes, gitGate.sha256File(policy)]);
+        fs.unlinkSync(policy);
         for (const name of ['swapped.check.log', 'suffix.exe', 'status.log', 'constructors.spl']) {
             const file = path.join(root, name);
             const original = fs.readFileSync(file);
