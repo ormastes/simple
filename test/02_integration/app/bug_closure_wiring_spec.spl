@@ -25,9 +25,12 @@ use std.spec.step
 use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
 use std.nogc_sync_mut.env.platform.{is_windows, get_temp_dir}
 use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
-use std.nogc_sync_mut.io.file_ops.{file_create_exclusive, file_read_text}
+use std.nogc_sync_mut.io.file_ops.{file_create_exclusive, file_read_text, file_remove}
 use std.env.variables.{env_get}
 use std.nogc_sync_mut.io.env_ops.{cwd}
+use nogc_sync_mut.database.bug.{BugStatus, bug_shard_dir, load_bug_database_checked, parse_status}
+use std.common.bug.closure_gate_v1.{BugIdV1}
+use std.nogc_sync_mut.database.wal.{WalEntry, WalEntryType, wal_entry_to_line}
 use std.database.test_extended.database.{TestDatabaseExtended}
 use std.database.test_extended.source_revision.{TestSourceRevision}
 use app.test_runner.nogc_sync_mut.test_db_compat.{RunnerTestDb}
@@ -65,7 +68,8 @@ fn _fixture_exec(command: text, args: [text], work_dir: text) -> (text, text, i6
 
 fn _spawn_cli(run_args: [text], work_dir: text) -> (text, text, i64):
     val repo = _repo_root()
-    val program = if is_windows(): repo + "/bin/simple.exe" else: repo + "/bin/simple"
+    val default_program = if is_windows(): repo + "/bin/simple.exe" else: repo + "/bin/simple"
+    val program = env_get("SIMPLE_BINARY") ?? default_program
     _fixture_exec(program, ["run", repo + "/" + run_args[0]] + run_args[1:], work_dir)
 
 val FIXTURE_DIR = get_temp_dir().replace("\\", "/") + "/simple_bug_closure_wiring_fixture"
@@ -205,6 +209,8 @@ describe "bug closure gate wiring in the CLI":
         val db = file_read_text(DB_PATH)
         expect(db).to_contain("not_a_verified_fix")
         expect(db.contains("close_evidence")).to_equal(false)
+        val persisted = load_bug_database_checked(DB_PATH).unwrap()
+        expect(persisted.verified_fix_history(BugIdV1(value: "wired_dup_001")).unwrap().len()).to_equal(0)
         step("Adverse: a non-fix disposition without a rationale is rejected and writes nothing")
         _setup_fixture([])
         _add_bug("wired_dup_002")
@@ -268,6 +274,35 @@ fn _setup_observed_testdb(pre_repro_outcome: text, post_head: text, split: bool 
         case Err(reason): fail("fixture TestDB save failed: {reason}")
     (pre_run, post_run, db_name, prevention_run)
 
+fn _expect_fix_history(id: text, head: text, pre_run: text, post_runs: [text]):
+    val db = load_bug_database_checked(DB_PATH).unwrap()
+    expect(db.has_valid_closed_row(id)).to_equal(true)
+    var valid_rows = 0
+    for table_name in db.available_bug_tables():
+        val table = db.db.get_table(table_name).unwrap()
+        for row in table.valid_rows():
+            if (row.get("id") ?? "") == id:
+                expect(parse_status(row.get("status") ?? "")).to_equal(BugStatus.Closed)
+                valid_rows = valid_rows + 1
+    expect(valid_rows).to_equal(1)
+    val history = db.verified_fix_history(BugIdV1(value: id)).unwrap()
+    expect(history.len()).to_equal(1)
+    val record = history[0]
+    val fix = record.evidence
+    expect(record.ordinal.value).to_equal(1)
+    expect(fix.receipt.head.value).to_equal(head)
+    expect(fix.previous_state.value).to_start_with("open:")
+    expect(fix.closed_at).to_equal("2026-11-15")
+    expect(fix.reproducer.value).to_equal("test/repro_spec.spl")
+    expect(fix.prevention.value).to_equal("test/prevent_spec.spl")
+    expect(fix.pre_fix_run.value).to_equal(pre_run)
+    var observed_post: [text] = []
+    for run in fix.post_fix_runs:
+        observed_post.push(run.value)
+    expect(observed_post).to_equal(post_runs)
+    expect(fix.required_backends.len()).to_equal(1)
+    expect(fix.required_backends[0].value).to_equal("interpreter")
+
 describe "bug closure gate wiring with TestDB run evidence":
     it "allows check and resolve with pre-fix RED and separate post-fix GREEN runs":
         # @req BUG-001
@@ -275,6 +310,10 @@ describe "bug closure gate wiring with TestDB run evidence":
         # @req BUG-003
         _setup_fixture([])
         _add_bug("wired_obs_001")
+        var checkpointed = load_bug_database_checked(DB_PATH).unwrap()
+        expect(checkpointed.save()).to_equal(true)
+        val journal = file_read_text(DB_PATH + ".wal")
+        expect(journal).to_start_with("#wal-version:2")
         val (pre_run, post_run, test_db_rel, prevention_run) = _setup_observed_testdb("failed", _fixture_head(), split: true)
         val obs_flags = _evidence() + [
             "--pre-fix-run=" + pre_run,
@@ -295,6 +334,81 @@ describe "bug closure gate wiring with TestDB run evidence":
         expect(db).to_contain("pre_fix_run=" + pre_run)
         expect(db).to_contain("post_fix_run=" + post_run)
         expect(db).to_contain("post_fix_run=" + prevention_run)
+        expect(file_read_text(DB_PATH + ".wal")).to_equal(journal)
+        _expect_fix_history("wired_obs_001", _fixture_head(), pre_run, [post_run, prevention_run])
+        val (duplicate_out, _, duplicate_code) = _resolve("wired_obs_001", obs_flags)
+        expect(duplicate_code).to_equal(1)
+        expect(duplicate_out).to_contain("verified fix target is no longer an active bug")
+        expect(file_read_text(DB_PATH)).to_equal(db)
+        expect(file_read_text(DB_PATH + ".wal")).to_equal(journal)
+
+    it "publishes verified fix history with the bug shard or refuses both":
+        _setup_fixture([])
+        val id = "wired_obs_shard_001"
+        _add_bug(id)
+        val shard_dir = bug_shard_dir(DB_PATH)
+        expect(dir_create_all(shard_dir)).to_equal(true)
+        var seeded = load_bug_database_checked(DB_PATH).unwrap()
+        expect(seeded.add_investigation_log(id, "pre-existing evidence")).to_equal(true)
+        expect(seeded.save()).to_equal(true)
+        val shard_path = shard_dir + "/" + id + ".sdn"
+        val prior = file_read_text(shard_path)
+        val legacy = file_read_text(DB_PATH)
+        val (pre_run, post_run, test_db_rel, _) = _setup_observed_testdb("failed", _fixture_head())
+        val flags = _evidence() + ["--pre-fix-run=" + pre_run, "--post-fix-run=" + post_run,
+            "--required-backend=interpreter", "--test-db=" + test_db_rel]
+        # Block the stock atomic writer's staging path with a directory.
+        val stage = shard_path + ".tmp"
+        expect(dir_create_all(stage)).to_equal(true)
+        val (failed_out, _, failed_code) = _resolve(id, flags)
+        expect(dir_remove_all(stage)).to_equal(true)
+        expect(failed_code).to_equal(1)
+        expect(failed_out).to_contain("could not publish verified fix status and history")
+        expect(file_read_text(shard_path)).to_equal(prior)
+        expect(file_read_text(DB_PATH)).to_equal(legacy)
+        val after_refusal = load_bug_database_checked(DB_PATH).unwrap()
+        expect(after_refusal.get_bug(id).unwrap().status).to_equal(BugStatus.Open)
+        expect(after_refusal.verified_fix_history(BugIdV1(value: id)).unwrap().len()).to_equal(0)
+
+        val journal_path = shard_path + ".wal"
+        val entry = WalEntry(sequence: 1, entry_type: WalEntryType.Insert,
+            table_name: "bug_investigation_logs", row_key: id, data: id + ",17,pending shard observation", timestamp: 0)
+        val journal = "#wal-version:2\n" + wal_entry_to_line(entry)
+        expect(file_create_exclusive(journal_path, journal)).to_equal(true)
+        val (journal_out, _, journal_code) = _resolve(id, flags)
+        expect(journal_code).to_equal(1)
+        expect(journal_out).to_contain("could not publish verified fix status and history")
+        expect(file_read_text(shard_path)).to_equal(prior)
+        expect(file_read_text(journal_path)).to_equal(journal)
+        val with_journal = load_bug_database_checked(DB_PATH).unwrap()
+        val recovered_bug = with_journal.get_bug(id).unwrap()
+        expect(recovered_bug.status).to_equal(BugStatus.Open)
+        expect(recovered_bug.investigation_log.join("\n")).to_contain("pending shard observation")
+        expect(with_journal.verified_fix_history(BugIdV1(value: id)).unwrap().len()).to_equal(0)
+        expect(file_remove(journal_path)).to_equal(true)
+
+        val (_, _, ok_code) = _resolve(id, flags)
+        expect(ok_code).to_equal(0)
+        expect(file_read_text(DB_PATH)).to_equal(legacy)
+        expect(file_read_text(shard_path)).to_contain("pre-existing evidence")
+        _expect_fix_history(id, _fixture_head(), pre_run, [post_run])
+
+    it "refuses a verified closure receipt from a stale checkout revision":
+        _setup_fixture([])
+        val id = "wired_obs_moved_head_001"
+        _add_bug(id)
+        val prior = file_read_text(DB_PATH)
+        val old_head = _fixture_head()
+        val (pre_run, post_run, test_db_rel, _) = _setup_observed_testdb("failed", old_head)
+        val flags = _evidence() + ["--pre-fix-run=" + pre_run, "--post-fix-run=" + post_run,
+            "--required-backend=interpreter", "--test-db=" + test_db_rel]
+        _fixture_git(["commit", "--quiet", "--allow-empty", "-m", "Move fixture HEAD"])
+        expect(_fixture_head() == old_head).to_equal(false)
+        val (out, _, code) = _resolve(id, flags)
+        expect(code).to_equal(1)
+        expect(out).to_contain("verified fix revision must match the current Git HEAD")
+        expect(file_read_text(DB_PATH)).to_equal(prior)
+
 
     it "blocks stale post-fix head, missing pre-fix RED, and unknown runs without modifying bug DB":
         # @req BUG-001
