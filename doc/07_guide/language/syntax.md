@@ -230,13 +230,27 @@ prints can omit a return type.
 Hello, Ada!
 ```
 
-This illustrative `Result` excerpt shows an early error return.
+In a function returning `Result`, postfix `?` unwraps an `Ok` value and
+returns an `Err` to the caller before the remaining statements run. The
+[interpreter spec](../../../test/01_unit/bugs/result_interpret_lane_spec.spl)
+checks both paths.
 
-```simple:skip
-fn divide(a: i64, b: i64) -> Result<i64, text>:
-    if b == 0:
-        return Err("division by zero")
-    Ok(a / b)
+```sdoctest:tag=example-result-propagation
+>>> fn half(n: i64) -> Result<i64, text>:
+...     if n % 2 == 0:
+...         return Ok(n / 2)
+...     Err("odd: {n}")
+>>> fn via_try(n: i64) -> Result<i64, text>:
+...     val h = half(n)?
+...     Ok(h + 100)
+>>> fn show_result(result: Result<i64, text>):
+...     match result:
+...         case Ok(value): print "Ok: {value}"
+...         case Err(error): print "Err: {error}"
+>>> show_result(via_try(10))
+Ok: 105
+>>> show_result(via_try(7))
+Err: odd: 7
 ```
 
 ---
