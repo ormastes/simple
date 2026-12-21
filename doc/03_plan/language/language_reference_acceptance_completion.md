@@ -488,6 +488,32 @@ Each per-page log contains `sdoctest_extract` records with path, phase, logical 
 
 `sh scripts/check/check-loader-unit-identity.shs --selftest` passed all seven controls under Git Bash once its fixture created a real directory symlink. The previous MSYS default produced a copy, causing the alias control to report zero matches. This verifies the trace analyzer and its fixtures. The qualified loader trace and hot-swap execution are still pending.
 
+### Native LLVM XRay producer evidence
+
+The stock XRay adapter gate at release commit
+`4ed80f204282eb0abd8456daf97f22fdc2dec616` passed 69 checks with Ubuntu Clang,
+LLD and compiler-rt 18.1.3. The `x86_64-unknown-linux-gnu` runtime passed
+40 legacy and 26 resident checks. The saturated ring recorded 256 events,
+reported exactly 144 lost events, and left the inexact count at zero.
+Resident events matched canonical function and site IDs and per-context
+order. The AArch64 path supplied object-level checks. This run qualifies
+the native producer and transport. Complete, lost, and truncated streams
+still need replay through the shipped Spy decoder on the qualified CLI.
+
+```sh
+PATH=/usr/lib/llvm-18/bin:/usr/bin:/bin TMPDIR="$xray_evidence" \
+  CLANG=/usr/lib/llvm-18/bin/clang LLVM_OBJDUMP=/usr/lib/llvm-18/bin/llvm-objdump \
+  LLVM_READELF=/usr/lib/llvm-18/bin/llvm-readelf LLVM_NM=/usr/lib/llvm-18/bin/llvm-nm \
+  sh scripts/check/check-xray-llvm-adapter-e2e.shs --keep
+```
+
+The runtime executable SHA-256 was
+`f89ec268805518da501aedacddb6bca32a8f5ed7b61398d56379c6489df5eb27`.
+The `xray-adapter-4ed8/receipt.sdn` SHA-256
+`e5c9398303c08693f6de92b8b8d3ea593c477ae3a23f17400cc40a64c62134e9`
+binds the release sources, executable, compiler-rt archive, AArch64 object,
+and raw logs.
+
 ### Native C provider rejection and recovery
 
 On exact fixture revision `4e802a74c06494563b16a30c21eb028d4a259db9`,
