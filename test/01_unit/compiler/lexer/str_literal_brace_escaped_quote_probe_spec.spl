@@ -1,0 +1,119 @@
+# @tag: unit, compiler, lexer
+# @cover src/compiler_rust/parser/src/lexer/strings.rs
+"""Regression guard for str_literal_brace_group_with_escaped_quote_skips_escapes_2026-11-28.
+
+Verifies that escapes after a literal `{...}` group containing escaped quotes
+(`\"`) decode to real control bytes in both strict Cranelift JIT and interpret
+modes via `std.spec.engine_probe.run_under_engine`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{run_under_engine}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.io_runtime.{env_get, env_set, env_remove_process, file_write, file_delete, dir_create_all, dir_remove_all, getpid, time_now_unix_micros}
+
+fn _with_temp_probe(name: text, body: text) -> (text, text):
+    val dir = get_temp_dir() + "/str_brace_esc_{getpid()}_{time_now_unix_micros()}"
+    val _ = dir_create_all(dir)
+    val path = dir + "/" + name + ".spl"
+    val _ = file_write(path, body)
+    (dir, path)
+
+fn _cleanup_probe(dir: text, path: text):
+    val _ = file_delete(path)
+    val _ = dir_remove_all(dir)
+
+fn _run_strict_jit(path: text) -> (text, text, i64):
+    val prev = env_get("SIMPLE_JIT_STRICT") ?? ""
+    env_set("SIMPLE_JIT_STRICT", "1")
+    val res = run_under_engine(path, "jit")
+    if prev == "":
+        val _ = env_remove_process("SIMPLE_JIT_STRICT")
+    else:
+        env_set("SIMPLE_JIT_STRICT", prev)
+    res
+
+describe "string literal escapes after literal brace group with escaped quote":
+    it "decodes newline escapes in minimal #m/#q reproducer in jit and interpret modes":
+        val q = "\""
+        val bs = "\\"
+        val eq = bs + q
+        val bn = bs + "n"
+        val min_lit =
+            "#m{{font-family:" + eq + "x" + bs + bs + eq + "/*y" + eq + ";height:34px}}" + bn +
+            "#q{{font-family:" + eq + "x/*k" + bn + ";height:42px}}" + bn
+        val body =
+            "val S: text = " + q + min_lit + q + "\n" +
+            "fn main():\n" +
+            "    val bs = \"\\\\\"\n" +
+            "    val lit_n = bs + \"n\"\n" +
+            "    print \"len={{S.byte_len()}}\"\n" +
+            "    print \"has_lit_bn={{S.contains(lit_n)}}\"\n"
+        val (dir, probe) = _with_temp_probe("brace_esc_min", body)
+        val (out_j, err_j, rc_j) = _run_strict_jit(probe)
+        val (out_i, err_i, rc_i) = run_under_engine(probe, "interpret")
+        _cleanup_probe(dir, probe)
+        if rc_j != 0:
+            print "jit failed rc={rc_j} out={out_j} err={err_j}"
+        if rc_i != 0:
+            print "interp failed rc={rc_i} out={out_i} err={err_i}"
+        expect(rc_j).to_equal(0)
+        expect(out_j).to_contain("len=72")
+        expect(out_j).to_contain("has_lit_bn=false")
+        expect(err_j.contains("whole module dropped to the interpreter")).to_equal(false)
+        expect(rc_i).to_equal(0)
+        expect(out_i).to_contain("len=72")
+        expect(out_i).to_contain("has_lit_bn=false")
+
+    it "decodes newline escapes across full CSS SHEET literal in jit and interpret modes":
+        val q = "\""
+        val bs = "\\"
+        val eq = bs + q
+        val bn = bs + "n"
+        val sq = "'"
+        val sheet_lit =
+            "body{{margin:0;font:16px/1.5 sans-serif}}.s{{position:relative;width:400px;height:600px;overflow:hidden}}" + bn +
+            "#a{{/* background-color:#d04060;width:40px;height:20px */}}" + bn +
+            "#b{{height:10px;/* width:40px;height:20px */}}" + bn +
+            "#c{{width:50px;/* width:40px;height:20px */ height:12px}}" + bn +
+            "/* #d{{height:30px}} */" + bn +
+            "/* lead */ #e{{height:14px}}" + bn +
+            "#f{{height:16px}}/* #f{{height:31px;width:32px}} */" + bn +
+            "#g /* mid */ {{height:18px}}" + bn +
+            "#h{{width:/* x */60px;height:22px}}" + bn +
+            "#i{{font-family:" + eq + "x/*y" + eq + ";height:26px}}" + bn +
+            "#j{{height:28px}}/* c */" + bn +
+            "#k{{font-family:" + sq + "a*/b/*" + sq + ";height:30px}}" + bn +
+            "#l{{height:32px}}" + bn +
+            "#m{{font-family:" + eq + "x" + bs + bs + eq + "/*y" + eq + ";height:34px}}" + bn +
+            "#n{{height:36px}}/* c */" + bn +
+            "#o{{background:url(x/*a.png);height:38px}}" + bn +
+            "#p{{height:40px}}/* c2 */" + bn +
+            "#q{{font-family:" + eq + "x/*k" + bn + ";height:42px}}" + bn +
+            "#r{{height:44px}}/* z */ #s{{height:46px}}" + bn +
+            "#t{{content:" + eq + bs + bs + eq + eq + ";height:48px}}/* q */" + bn +
+            "#u{{height:50px}}" + bn
+        val body =
+            "val SHEET: text = " + q + sheet_lit + q + "\n" +
+            "fn main():\n" +
+            "    val start = SHEET.index_of(\"#l\") ?? 0\n" +
+            "    val sub = SHEET.substring(start, SHEET.byte_len())\n" +
+            "    val bs = \"\\\\\"\n" +
+            "    val lit_n = bs + \"n\"\n" +
+            "    print \"has_lit_bn={{sub.contains(lit_n)}}\"\n" +
+            "    print \"has_n_line={{sub.contains(\"\\n#n\")}}\"\n"
+        val (dir, probe) = _with_temp_probe("brace_esc_sheet", body)
+        val (out_j, err_j, rc_j) = _run_strict_jit(probe)
+        val (out_i, err_i, rc_i) = run_under_engine(probe, "interpret")
+        _cleanup_probe(dir, probe)
+        if rc_j != 0:
+            print "jit failed rc={rc_j} out={out_j} err={err_j}"
+        if rc_i != 0:
+            print "interp failed rc={rc_i} out={out_i} err={err_i}"
+        expect(rc_j).to_equal(0)
+        expect(out_j).to_contain("has_lit_bn=false")
+        expect(out_j).to_contain("has_n_line=true")
+        expect(err_j.contains("whole module dropped to the interpreter")).to_equal(false)
+        expect(rc_i).to_equal(0)
+        expect(out_i).to_contain("has_lit_bn=false")
+        expect(out_i).to_contain("has_n_line=true")
