@@ -32,10 +32,11 @@
 
 ### 2. `push_runtime_api_gate_rebased_push_stale_base_2026-11-07` (CLOSED `fixed`)
 - `sh scripts/check/check-push-must-pass.shs --self-test-release-base` -> `25/25 PASS` (`exit=0`), including `failed advertised release fetch refuses rebased and new-ref stale bases: PASS` and `unfetched advanced release is fetched and stays the base (not main): PASS`.
-- New CU-015 reproducer spec `test/01_unit/scripts/push_release_base_stale_fetch_repro_spec.spl` (tested with `TMPDIR=/tmp/`):
-  - `outcome=OK declared>=2 executed=2 passed=2 failed=0 skipped=0 blocked=0 dropped=0` (`exit=0`).
-  - Case 1 executes `sh scripts/check/check-push-must-pass.shs --self-test-release-base`, cleans up retained fixture directory before assertions, verifies `rc == 0`, both key PASS lines, and `> 24` PASS lines.
-  - Case 2 copies script to a trimmed `get_temp_dir()` workspace, reverts the two `0d48d24c6e0` guards, runs `--self-test-release-base`, cleans up temp copy and retained fixture before assertions, verifies `rc == 2` and `failed release fetch selected a stale base: FAIL`.
+- New CU-015 reproducer spec `test/01_unit/scripts/push_release_base_stale_fetch_repro_spec.spl` (tested with default `TMPDIR` and `TMPDIR=/tmp/`):
+  - `outcome=OK declared>=2 executed=2 passed=2 failed=0 skipped=0 blocked=0 dropped=0` (`exit=0`, zero `/tmp/tmp.*` leak).
+  - Runs both cases inside a `sh` wrapper with `trap 'rm -rf -- "$d"' EXIT` and `TMPDIR="$d"` so `mktemp -d` fixtures are cleaned unconditionally on exit `0`, exit `2`, or early failure; uses `dir_create_all` and a unique `pid_micros` work directory for the red-control copy; trims lines before matching `: PASS`.
+  - Case 1 verifies `rc == 0`, both key PASS lines, and `> 24` PASS lines.
+  - Case 2 reverts the two `0d48d24c6e0` guards in a disposable copy, runs `--self-test-release-base`, cleans up the temp copy before assertions, and verifies `rc == 2` and `failed release fetch selected a stale base: FAIL`.
 - New CU-015 prevention spec `test/01_unit/scripts/push_release_base_stale_fetch_prevention_spec.spl` (tested with `TMPDIR=/tmp/`):
   - `outcome=OK declared>=3 executed=3 passed=3 failed=0 skipped=0 blocked=0 dropped=0` (`exit=0`).
   - Uses raw `r"..."` and triple-quoted `"""..."""` strings; zero `W-STR-BRACE-001` / `W-STR-BRACE-002` warnings in this file.
