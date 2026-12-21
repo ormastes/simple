@@ -315,6 +315,31 @@ OUT_DIR="$arm_evidence" TMPDIR="$private_tmp" CLANG=/usr/bin/clang \
   sh scripts/check/check-simpleos-arm64-el0-fsync.shs
 ```
 
+### ARM64 EL0 RAM descriptor QEMU evidence
+
+The standalone C and assembly fixture at release commit
+`1ef7109b0e80b2cafacd72ecbf7f16cf506f6941` passed with Clang and LLD 18.1.3
+and QEMU 8.2.2 on the AArch64 `virt` Cortex-A57 target. It checked read,
+write, and truncate visibility across open descriptors, descriptor bounds,
+unlink and recreation with the original descriptor pinned, and close.
+The guest emitted `EL0_RAM_FD_OK` and the gate exited 0. This covers the
+RAM descriptor lifetime contract under QEMU. Media durability, Simple-built
+firmware, and physical board runs require separate evidence.
+
+```sh
+PATH=/usr/lib/llvm-18/bin:/usr/bin:/bin OUT_DIR="$arm_evidence" TMPDIR="$private_tmp" \
+  CLANG=/usr/bin/clang QEMU_SYSTEM_AARCH64=/usr/bin/qemu-system-aarch64 \
+  sh scripts/check/check-simpleos-arm64-ram-fd.shs
+```
+
+The ELF SHA-256 was
+`91cd0b9445b162b0f5329e7ef620da733194ad262241d9a720ac4d91161018d8`.
+The serial log SHA-256 was
+`6f03b07ccfa8776b9ab0a114ef27356b0c8a7a590a472d462767790fed4be828`.
+The `arm64-ram-fd-1ef7/receipt.sdn` SHA-256
+`279e6699073fcea2e0628dc0e1ed0f0a27ffb3d589e2769314b6d82371a5e5f5`
+binds the source archive, toolchain, ELF, serial log, and exit status.
+
 ### Windows compact callback measurement (v2)
 
 On a quiet Windows host, open a fresh PowerShell session for each admitted Phase 4 full CLI. Check the CLI digest against its admission record before running the harness.
