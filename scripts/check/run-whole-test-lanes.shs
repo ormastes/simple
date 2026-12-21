@@ -229,6 +229,17 @@ typed_queue_case_valid() (
     esac
 )
 
+typed_queue_manager_pin() (
+    # Resolve relative paths from the same checkout as the focused adapter.
+    cd "$1" || exit 1
+    node -e '
+        const [reader, runner, writer, template, runtime, memoryBytes] = process.argv.slice(1);
+        process.stdout.write(require(reader).focusedManagerPin({ runner, writer, template, runtime, memoryBytes }));
+    ' "$DEFAULT_ROOT/scripts/check/check-typed-queue-incremental.cjs" \
+        "$TYPED_QUEUE_RUNNER" "$TYPED_QUEUE_WRITER" "$TYPED_QUEUE_TEMPLATE" \
+        "$TYPED_QUEUE_RUNTIME" "$TYPED_QUEUE_MEMORY_BYTES"
+)
+
 typed_queue_identity_valid() (
     dir=$1 focus=$2 count=$3
     for file in identity.sdn job.sdn queue.sdn queue-evidence.zip; do
@@ -248,13 +259,19 @@ typed_queue_identity_valid() (
     done
     case $source$compiler$manifest$receipt$bundle in *[!0-9a-f]*) exit 1 ;; esac
     case $capacity in -) ;; *[!0-9a-f]*) exit 1 ;; esac
-    LC_ALL=C awk -v source="$source" -v compiler="$compiler" -v focus="$focus" \
+    LC_ALL=C awk -v source="$source" -v compiler="$compiler" -v focus="$focus" -v pin="$_rl_queue_manager_pin" \
         -v count="$count" -v manifest="$manifest" -v receipt="$receipt" -v bundle="$bundle" -v capacity="$capacity" '
         BEGIN {
             quote = "\""
             expected["format"] = quote "typed-queue-focused-v1" quote
             expected["source_commit"] = quote source quote
             expected["compiler_sha256"] = quote compiler quote
+            n = split("runner manifest_writer template node hosted_receipt manager_inputs", roles, " ")
+            if (split(pin, digests, " ") != n) exit 1
+            for (i = 1; i <= n; i++) {
+                if (length(digests[i]) != 64 || digests[i] ~ /[^0-9a-f]/) exit 1
+                expected[roles[i] "_sha256"] = quote digests[i] quote
+            }
             expected["case"] = quote focus quote
             expected["mode"] = quote "file-to-object" quote
             expected["backend"] = quote "llvm" quote
@@ -843,6 +860,7 @@ exec_lane_command() (
         export SIMPLE_BIN="$_elc_compiler" SIMPLE_NO_BOOTSTRAP_DELEGATE=1
         export TYPED_QUEUE_RESULTS_ROOT="$_rl_out/$_rl_target"
         export TYPED_QUEUE_SOURCE_COMMIT="$SOURCE_COMMIT" TYPED_QUEUE_COMPILER_SHA256="$RESOLVED_CLI_DIGEST"
+        export TYPED_QUEUE_MANAGER_PIN="$_rl_queue_manager_pin"
         mkdir "$TYPED_QUEUE_RESULTS_ROOT" || exit 2
         CDPATH= cd -- "$_elc_root" && exec "$@"
         exit 2
@@ -1066,6 +1084,12 @@ run_lanes() {
         write_blocked_receipts "$_rl_lane" "$_rl_mode" "$_rl_out" "compiler qualification failed"
         return 2
     }
+    if [ "$_rl_lane" = typed-queue ] && [ "$_rl_dry" -eq 0 ]; then
+        if ! _rl_queue_manager_pin=$(typed_queue_manager_pin "$_rl_root") || [ -z "$_rl_queue_manager_pin" ]; then
+            write_blocked_receipts "$_rl_lane" "$_rl_mode" "$_rl_out" "typed queue manager inputs unavailable"
+            return 2
+        fi
+    fi
 
     mkdir -p "$_rl_out" || {
         echo "ERROR — cannot create results directory: $_rl_out" >&2
@@ -1817,6 +1841,7 @@ EOF
             }
             createArchive(path.join(dir, "queue-evidence.zip"), names, dir);
         ' "$DEFAULT_ROOT/scripts/check/check-typed-queue-incremental.cjs" "$dir" "$focus" || exit 1
+        set -- $_rl_queue_manager_pin
         cat > "$dir/identity.sdn" <<EOF
 format: "typed-queue-focused-v1"
 source_commit: "$SOURCE_COMMIT"
@@ -1829,11 +1854,32 @@ executed_count: $count
 manifest_sha256: "$(file_sha256 "$dir/job.sdn")"
 receipt_sha256: "$(file_sha256 "$dir/queue.sdn")"
 bundle_sha256: "$(file_sha256 "$dir/queue-evidence.zip")"
-runner_sha256: "$RESOLVED_CLI_DIGEST"
+runner_sha256: "$1"
+manifest_writer_sha256: "$2"
+template_sha256: "$3"
+node_sha256: "$4"
+hosted_receipt_sha256: "$5"
+manager_inputs_sha256: "$6"
 EOF
     )
     SOURCE_COMMIT=$_st_compiler_commit
     RESOLVED_CLI_DIGEST=$_st_p4_sha
+    _st_pin_dir="$_st_dir/manager pin"
+    mkdir -p "$_st_pin_dir/runtime/deps" || exit 1
+    for _st_role in runner writer template runtime/deps/libspl_hosted_runtime.rlib; do
+        printf '%s\n' "$_st_role" > "$_st_pin_dir/$_st_role" || exit 1
+    done
+    cat > "$_st_pin_dir/runtime/hosted-runtime.env" <<EOF
+schema=simple-bootstrap-hosted-runtime-authority-v1
+status=frozen
+relative_path=deps/libspl_hosted_runtime.rlib
+sha256=$(file_sha256 "$_st_pin_dir/runtime/deps/libspl_hosted_runtime.rlib")
+EOF
+    _rl_queue_manager_pin=$(
+        TYPED_QUEUE_RUNNER=runner TYPED_QUEUE_WRITER=writer TYPED_QUEUE_TEMPLATE=template
+        TYPED_QUEUE_RUNTIME=runtime TYPED_QUEUE_MEMORY_BYTES=1024
+        typed_queue_manager_pin "$_st_pin_dir"
+    ) || exit 1
     _st_queue="$_st_dir/typed-queue-local/typed-queue.fixture"
     _st_queue_log="$_st_dir/typed-queue-local.log"
     mkdir -p "$_st_queue" || exit 1
@@ -1875,7 +1921,9 @@ EOF
     st_expect_rc "typed-queue-missing-capacity-policy" 1 parse_lane_counts typed-queue-local "$_st_queue_log"
     sed '/^linux_delegated_capacity_sha256:/d' "$_st_queue/identity.sdn" > "$_st_dir/typed-queue-identity.sdn"
     cp "$_st_dir/typed-queue-identity.sdn" "$_st_queue/identity.sdn" || exit 1
-    for _st_row in 'executed_count: 0' 'status: "FAIL"' 'source_commit: "stale"' 'compiler_sha256: "wrong"'; do
+    for _st_row in 'executed_count: 0' 'status: "FAIL"' 'source_commit: "stale"' 'compiler_sha256: "wrong"' \
+            'runner_sha256: "wrong"' 'manifest_writer_sha256: "wrong"' 'template_sha256: "wrong"' \
+            'node_sha256: "wrong"' 'hosted_receipt_sha256: "wrong"' 'manager_inputs_sha256: "wrong"'; do
         _st_key=${_st_row%%:*}
         sed "s/^$_st_key:.*/$_st_row/" "$_st_dir/typed-queue-identity.sdn" > "$_st_queue/identity.sdn"
         st_expect_rc "typed-queue-reject-$_st_key" 1 parse_lane_counts typed-queue-local "$_st_queue_log"

@@ -170,6 +170,7 @@ function focused(t, scope, delegated = false) {
         };
         args.compilerSha256 = gitGate.sha256File(args.compiler);
         const delegation = path.join(root, 'fixture 30%');
+        args.managerPin = gate.focusedManagerPin(args);
         if (delegated) {
             fs.mkdirSync(delegation);
             args['linux-delegated-cgroup'] = [delegation];
@@ -229,6 +230,24 @@ function focused(t, scope, delegated = false) {
         process.chdir(root);
         try {
             gate.managed(args);
+            if (scope === 'focused-local' && !delegated) {
+                // A replacement between the two matrices must fail before
+                // another manifest writer or runner can see the new inputs.
+                const api = { ...args, case: 'focused-api' };
+                const refused = /focused queue manager inputs changed/;
+                for (const name of ['runner', 'writer', 'template', 'runtime/core.a']) {
+                    localWrite(root, name, 'replacement');
+                    assert.throws(() => gate.managed(api), refused);
+                    localWrite(root, name);
+                }
+                const extra = localWrite(root, 'runtime/extra.o');
+                assert.throws(() => gate.managed(api), refused);
+                fs.unlinkSync(extra);
+                assert.throws(() => gate.managed({ ...api, memoryBytes: '2048' }), refused);
+                assert.throws(() => gate.managed({ ...api, managerPin: '' }), refused);
+                assert.equal(fs.readdirSync(results).length, 1);
+                assert.equal(gate.focusedManagerPin(api), args.managerPin);
+            }
         } finally {
             mock.mock.restore();
         }
@@ -236,6 +255,7 @@ function focused(t, scope, delegated = false) {
         assert.deepEqual(stagedCommands, ['writer', 'run', 'verify']);
         const [evidence] = fs.readdirSync(results).map(folder => path.join(results, folder));
         const identity = fs.readFileSync(path.join(evidence, 'identity.sdn'), 'utf8');
+        assert.ok(identity.includes('manager_inputs_sha256: "' + args.managerPin.split(' ').at(-1) + '"'));
         if (delegated) {
             assert.ok(identity.includes('linux_delegated_capacity_sha256: "' + gitGate.sha256File(path.join(evidence, policyFile)) + '"'));
             assert.ok(identity.includes('capacity_helper_sha256: "' + gitGate.sha256File(capacityHelper) + '"'));
