@@ -730,8 +730,49 @@ clang -pthread driver-load-check.o -o driver-load-check.exe
 ./driver-load-check.exe
 ```
 
-The full authenticated Windows C provider fixture still failed to link against
-its runtime dependencies. Provider acceptance and CUDA throughput remain open.
+At that revision the full authenticated Windows C provider fixture failed to
+link against the runtime with the two C objects used by the Linux gate.
+`cuda-gt705-windows-4928c9f/full-link-probe.log` records the undefined runtime
+owners.
+
+The follow-up at `f2f11eddf7a9630a959bcc95b369e94e60b986e6` linked the Windows
+fixture against all 39 canonical C runtime units. The build used the core list
+from `src/compiler/70.backend/backend/runtime_compiler.spl` with the minimal
+console exclusions, font fallback, Windows platform list, and dynload enabled.
+LLVM-MinGW Clang 23.1.2 UCRT compiled one object per source and linked the
+fixture for `x86_64-w64-windows-gnu`. The compiler SHA-256 above also applies to
+this run. The runtime owner source SHA-256 was
+`f7fa786b04309c32318debd7f92a9d9aede447f9c214648989beaa98427a9d1a`.
+
+The provider DLL SHA-256 was
+`343a4aaf5c72373fc7456b21e613a2340e415e33004e05cd8a10d5e7ef5589f8`.
+The fixture executable SHA-256 was
+`467d3d8e47f220e4afeadaacbd36665914cf894319de03011979e4c8fe196885`.
+With an all-zero digest the fixture exited 0 and printed
+`cuda_provider_bad_digest=pass driver_unloaded=true`. With the exact DLL digest
+it exited 1 at `rt_gpu_provider_loaded(1)` before opening the CUDA driver. The
+shipped `simple_gpu_open_with_authentication_v1` in
+`src/runtime/runtime_dynload.c` returns `NULL` on Windows when given an expected
+digest. The generic provider ABI requires an immutable mapped snapshot, and the
+Windows branch lacks that capability.
+
+The local evidence bundle `cuda-provider-f2f11e-auth-run1` contains both exact
+invocations and the input inventory, compile and link arguments, and raw
+verdicts. Its `admission-boundary.sdn` SHA-256 is
+`54a8f43ddeb4799a9e400943f34666c19c044bdd34c9f3347f62d39b22f75f13`.
+Reproduce from a clean Windows checkout of the source revision above with the
+pinned LLVM-MinGW toolchain, the retained evidence bundle, and a fresh absolute
+output directory. Set `$evidence` to the bundle directory, `$toolchainBin` to the
+toolchain's `bin` directory, and `$outputDir` to the new output directory.
+
+```powershell
+git apply "$evidence/windows-fixture.patch"
+& "$evidence/rebuild-auth-probe.ps1" -out $outputDir -cc "$toolchainBin/clang.exe"
+& "$evidence/repro-admission.ps1" -OutputDir $outputDir -ToolchainBin $toolchainBin
+```
+
+These results establish the Windows admission boundary. The authenticated GPU
+launches, maximum-size case, and CUDA throughput remain unverified.
 
 ### Linux ARM64 NVIDIA GB10 Vulkan evidence
 
