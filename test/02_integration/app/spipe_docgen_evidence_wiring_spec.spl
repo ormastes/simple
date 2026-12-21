@@ -10,6 +10,7 @@
 use std.spec.{fail, step}
 
 use app.spipe_docgen.generator.{generate_feature_doc}
+use app.spipe_docgen.spipe_docgen.generator.{render_feature_doc_markdown}
 use app.spipe_docgen.common.{SspecDoc, FeatureMetadata}
 use app.spipe_docgen.parser.{parse_spipe_file}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_exists, file_delete, file_hash_sha256, file_read, secure_temp_dir}
@@ -125,16 +126,18 @@ describe "spipe_docgen typed-evidence wiring":
         val sidecar_path = spec_path + ".evidence.sdn"
         val output = root + "/manual"
 
-        step("Refuse the sibling's sidecar even though its digest matches both specs")
-        expect(file_atomic_write(sidecar_path, encode_evidence_sidecar_v2(sidecar).unwrap())).to_equal(true)
-        match generate_feature_doc(capture, output):
-            case Ok(_): fail("evidence for another spec path was rendered")
-            case Err(reason): expect(reason).to_contain("TRACE-EVIDENCE: sidecar spec path mismatch")
+        step("Refuse the sibling's sidecar and traversal claims even though the digest matches both specs")
+        for wrong_path in [sibling_path, root + "/sibling/../requested/identical_spec.spl"]:
+            val mismatched = EvidenceSidecar(..sidecar, manifest: EvidenceManifest(..manifest, spec_path: wrong_path))
+            expect(file_atomic_write(sidecar_path, encode_evidence_sidecar_v2(mismatched).unwrap())).to_equal(true)
+            match generate_feature_doc(capture, output):
+                case Ok(_): fail("evidence for another or traversal spec path was rendered")
+                case Err(reason): expect(reason).to_contain("TRACE-EVIDENCE: sidecar spec path mismatch")
 
-        step("Attach the same evidence as unverified with either spelling of the actual source")
+        step("Attach the same evidence as unverified with canonical, dotted-relative, or relative spelling")
         val canonical = file_canonicalize(spec_path).unwrap()
         expect(canonical == spec_path).to_equal(false)
-        for actual_path in [canonical, spec_path]:
+        for actual_path in [canonical, "./" + spec_path, spec_path]:
             val corrected = EvidenceSidecar(..sidecar, manifest: EvidenceManifest(..manifest, spec_path: actual_path))
             expect(file_atomic_write(sidecar_path, encode_evidence_sidecar_v2(corrected).unwrap())).to_equal(true)
             val generated = generate_feature_doc(capture, output).unwrap()
@@ -143,7 +146,9 @@ describe "spipe_docgen typed-evidence wiring":
             expect(rendered).to_contain("path fixture")
         # The final sidecar is relative; the generator can start from the canonical path.
         val canonical_capture = parse_spipe_file(canonical).unwrap()
-        expect(generate_feature_doc(canonical_capture, output).is_ok()).to_equal(true)
+        val canonical_rendered = render_feature_doc_markdown(canonical_capture).unwrap()
+        expect(canonical_rendered).to_contain("**Unverified evidence:**")
+        expect(canonical_rendered).to_contain("path fixture")
         expect(dir_remove_all(allocated)).to_equal(true)
 
     it "refuses source-bound sidecar evidence after the expectation changes or source is removed":
