@@ -182,3 +182,60 @@ toolchain digests, raw results and summaries. The raw
 `3ebf05093d49c480478f66db1cc5b9fbfeb98161afdcb4dec92c52c422492fb4`.
 The receipt SHA-256 is
 `fc48c91bdcdf2bae7b3b3def27b6861db2b0be5b36c1e194e4ab74722ad0a001`.
+
+## Windows physical font atlas parity
+
+The C ABI probe at `cceb289f5721941c4776a9fd8b0a4e5b9c3c591b` reproduced a
+one-level blue-channel error on the NVIDIA GeForce GT 705. At `clip-left`
+pixel `(1,1)`, the independent scalar oracle and OpenCL returned
+`0x8ac6537f`. The packed Direct3D11 shader returned `0x8ac65380`, and the
+probe exited 1. The original raw log SHA-256 is
+`edecd547e92e193b2fa98fa4689fb8cd0509a40853b7b6a9f12a822b81dc0697`.
+
+At `b5c667a1feea107facf88e72709616e742a2b21e` the unflagged A8 Direct3D11
+shader uses the same straight-ARGB coverage rule as the unchanged OpenCL
+shader and scalar oracle. Both physical backends returned `0x8ac6537f` at
+that coordinate and matched the oracle at all 60 pixels per backend across
+left and bottom-right clipping. The fixture includes transparent and partial
+coverage, opaque and transparent destinations, and untouched pixels. This
+run covers the C provider ABI and native driver execution for unflagged A8
+glyphs. The gray-preblend, LCD, and trailer paths retain their prior arithmetic.
+
+Both revisions used the GeForce GT 705, DXGI PCI `10de:104c`, LUID
+`00000000:000140c4`, Windows NVIDIA driver `23.21.13.9135` and OpenCL
+driver `391.35`. The probe required a physical OpenCL GPU and hardware
+Direct3D11 device throughout. The replay uses x64 Visual Studio Build Tools
+`14.44.35207`, the Windows SDK `10.0.26100.0`, and `clang-cl` 23.1.2.
+From an exact clean checkout, run the command below in Git Bash with those
+x64 build tools initialized. For the original failure, use the original
+revision and a separate fresh absolute evidence directory.
+
+```sh
+sh scripts/check/check-windows-font-gpu-parity.shs \
+  b5c667a1feea107facf88e72709616e742a2b21e \
+  C:/dev/wt/langref-probes/windows-font-parity-f707/replay
+```
+
+`C:/dev/wt/langref-probes/windows-font-parity-f707` retains both exact
+replay files, source and toolchain hashes, loaded modules, executable and
+provider DLL, and raw pixel logs. The fixed `fixed/probe.log` SHA-256 is
+`b8cb5d9f5f26d7141b5447f5fce269054f775c41e97bc2ea252090ae3468f4d6`.
+The `receipt.sdn` SHA-256 is
+`9d9134550cadcc0a083de4b749b20208f55a8cd9eeb049ea9d2347889188698c`.
+
+Simple emitter and runtime qualification remains pending. The checks below
+require a full Simple CLI from an admitted Phase 3 or later producer for the
+candidate, and the native MCP and LSP MCP smoke checks require matching
+binaries. Run the smoke scripts on a supported shell host with their stock
+tool dependencies.
+
+```sh
+"$runtime" check src/compiler
+"$runtime" check src/lib
+"$runtime" check src/app/mcp
+"$runtime" check src/app/simple_lsp_mcp
+SIMPLE_LIB=src "$runtime" test test/02_integration/app/mcp_stdio_integration_spec.spl --mode=interpreter
+sh scripts/check/check-core-runtime-smoke.shs "$runtime"
+SIMPLE_BINARY="$runtime" MCP_SERVER="$mcp_server" LSP_MCP_SERVER="$lsp_mcp_server" \
+  sh scripts/check/check-mcp-native-smoke.shs
+```
