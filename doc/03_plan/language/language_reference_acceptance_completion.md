@@ -339,6 +339,52 @@ simulator and wrapper exit codes and the two marker lines. The retained
 | `contradictory-gate.log` | `a5a30fc912eed1002b0810efb01540ecb8f68a8010b3556cd2ff491412f8d325` |
 | `contradictory-control.log` | `781f354f4a8aaa74325561d291f1996c602041fa60f868ec71778aa67e1b34a0` |
 
+### Linux RV32 integrated JTAG RTL simulation
+
+At release source `eb480a5d77b472746e518b5df7bddd7bf840646d`, the stock
+`tb_soc_jtag_debug` simulation passed on Linux x86_64 under WSL2
+6.18.58.1 with GHDL 5.1.1, the mcode backend, and GNAT 13.3.0. The raw TAP
+reported IDCODE `0x15350067` and DTMCS version 1 with 7 address bits. Through
+DTM/DMI, the test halted the RV32 hart, read its full-width debug PC
+`0x80000000`, and read reset registers `x10=0` and `x1=0`.
+
+The deterministic ROM payload begins with `addi x10,x0,42` and `addi x1,x0,7`.
+Two single steps advanced the PC by four bytes each and set the respective
+registers to 42 and 7. Resume advanced the PC again, and a second halt request
+halted the hart at `0x80000478`. The simulator emitted
+`SOC JTAG DEBUG: ALL PASS` and finished at 332455 ns. The wrapper returned zero
+after 5.43 s wall time with peak RSS of 464,804 KiB. This receipt covers the
+integrated RTL simulation. Board, firmware, remote JIT upload/run and the
+target-memory interpreter require separate evidence.
+
+The retained `replay.sh` archives 11 stock inputs and verifies the simulator
+and its library inventory before invoking the stock wrapper. Copy the replay
+script to a fresh writable evidence directory to run it. Its simulator
+invocation uses the extracted source and a new run directory. The initial
+preflight stopped at a library inventory formatting mismatch, before starting
+the simulator. The corrected replay ran the stock simulation once.
+
+```sh
+JTAG_DEBUG_RUN_DIR="$run" sh "$source/scripts/fpga/ghdl_validate_jtag_debug.shs"
+```
+
+The evidence directory `C:/dev/wt/langref-probes/rv32-jtag-rtl-eb480a5d` retains
+`inputs.txt`, `source-blobs.txt`, `outputs.sha256`, `wrapper.log`, `run.time`,
+and `jtag-run/tb_soc_jtag_debug.log`. Independent review verified 11 source
+blobs and 95 GHDL library files. The output manifest covers the raw log,
+both memory images, wrapper log and timing record. Its SHA-256 is
+`73b0d4fcf7d56e5d7c6a543e09e3a9f0cb9bf097346b38dd5329579af860cf7b`.
+The source archive SHA-256 is
+`f810c855cf329498c3d20f866878e676c1836e6c3044b5399be0e2cffc22a841`.
+The GHDL binary and library-manifest SHA-256 values are
+`64424554ed3736fb81ff5cebfb33971ca3689d9706450f93c7401048c45f2921` and
+`09dc1b280b21252e65b4fa679d7c50905873db7f68c81587e4b1aae9b96871e0`.
+The raw simulator log SHA-256 is
+`11b18d2a4711ab7109ec37664a5205abfbf8cc0e1af8756991990860d921d88b`.
+The replay script and `receipt.sdn` SHA-256 values are
+`e8e55440be89d90b937c41143c3bd928d69c6e62cba1bc6fddecc3db1fea3e46` and
+`317ea978d9c00d8d229fef8f027afb3ee8c69a6ec731046af1177a8c098d83e0`.
+
 ### ARM64 EL0 fsync QEMU evidence
 
 The ARM64 C and assembly probe passed on source revision
