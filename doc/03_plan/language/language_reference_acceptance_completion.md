@@ -571,9 +571,11 @@ own execution results.
 
 The executable SHA-256 was
 `d67933f48e352cdbc76aa99aec39ee293ef589f31998a83e9b193c9ae7f6993f`.
-The `loader-memfd-032955/receipt.sdn` SHA-256
-`f6370dd0db08dadb5dc80afadf0f3a8455e2ba055446001e65024cef14f7`
-binds the release sources, toolchain, executable and result.
+The `loader-memfd-032955/receipt.sdn` SHA-256 is unverified — a truncated
+60-hex value `f6370dd0db08dadb5dc80afadf0f3a8455e2ba055446001e65024cef14f7`
+was recorded in the original PR `#19073` note, and the full 64-hex digest is
+absent from this repository (the receipt was intended to bind the release
+sources, toolchain, executable and result).
 
 At `5dd1835221a1d2ec9109cf658e9b3724664aaed3`, a deterministic
 size-mismatch fixture checked descriptor reuse on the refusal path. The
