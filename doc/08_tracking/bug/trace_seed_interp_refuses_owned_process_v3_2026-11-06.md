@@ -23,3 +23,16 @@ from a sparse, symlink-less Windows checkout, not the adapter.
 
 **Verification needed:** redeploy the seed (`bin/simple.exe`) and re-run the
 spec on a full checkout.
+
+## Verification 2026-12-21 (`wave-g2-seed-runner-vp`)
+
+- **Disposition:** `HOLD` (`verification_pending` at `c23de26135515b4a9963467718abc1f849deb40d`, host `linux_aarch64_gb10`, `<tip-seed>` `sha256:a9bafa3a887e5b404833def296a388fc7d18c2f382d51c12838879195aca476c`).
+- `src/compiler_rust/compiler/src/interpreter_extern/mod.rs:2212-2239` wires basic opaque lifecycle (`start`, `poll`, `input`, `cancel`, `result`, `collect`, `release`) to `process_owned_v3::*`, so `invalid 4-word receipt` / `OwnedProcessV3 opaque adapter is unavailable` no longer appeared.
+- **Still failing closed (`mod.rs:2241-2274`):** `rt_process_owned_v3_capabilities_value`, `rt_process_owned_v3_set_capture_limits_value`, `rt_process_owned_v3_observation_value`, `rt_process_owned_v3_start_pinned_value`, and the four non-macOS pin helpers still route to `system::rt_process_owned_v3_adapter_unavailable` / `rt_process_owned_v3_capabilities_unavailable`.
+- Live specs on `<tip-seed>` (`--mode=interpreter`):
+  - `test/03_system/app/traceability/feature/trace_query_p0_spec.spl`: `3/12 PASS` (`RC=1`; 8 `TRACE-WORKTREE-CAPTURE`, `git:HEAD` `TRACE-SNAPSHOT-INCOMPLETE`).
+  - `test/03_system/app/traceability/feature/trace_query_authority_spec.spl`: `2/4 PASS` (`RC=1`; `TRACE-WORKTREE-CAPTURE`).
+  - `test/03_system/app/traceability/feature/trace_query_refs_spec.spl`: `0/3 PASS` (`RC=1`; `TRACE-WORKTREE-CAPTURE`).
+  - `run src/app/traceability/query_main.spl list requirements --snapshot=git:HEAD --format=sdn`: `RC=2`, `TRACE-SNAPSHOT-INCOMPLETE: selected path is absent from immutable tree`.
+  - Missing locator: `doc/08_tracking/trace/features/simple_traceability_sdn_slop.sdn` lists `src/lib/nogc_sync_mut/test_runner/test_db_compat.spl` (absent on disk and in `HEAD`).
+- Evidence report: [doc/08_tracking/evidence/wave_g2_seed_runner_vp_2026-12-21.md](../evidence/wave_g2_seed_runner_vp_2026-12-21.md).

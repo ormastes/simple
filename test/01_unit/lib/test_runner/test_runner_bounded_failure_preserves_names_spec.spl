@@ -1,0 +1,85 @@
+# @tag: unit, test_runner, bdd
+# @cover src/compiler_rust/compiler/src/interpreter_call/bdd.rs
+"""Regression guard for test_runner_drops_example_names_after_21_2026_11_10.
+
+Verifies that when an example fails with a huge actual value (~300 KB) inside
+`expect(huge).to_contain(...)`, the BDD failure message is bounded with a
+truncation notice (`failure message truncated: ... bytes omitted`) and all 36
+example names remain present in interpreter output rather than overflowing
+bounded capture and dropping examples after the 21st.
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{run_under_engine}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.io_runtime.{file_write, file_delete, dir_create_all, dir_remove_all, getpid, time_now_unix_micros}
+
+fn _with_temp_probe(name: text, body: text) -> (text, text):
+    val dir = get_temp_dir() + "/bdd_trunc_probe_{getpid()}_{time_now_unix_micros()}"
+    val _ = dir_create_all(dir)
+    val path = dir + "/" + name + ".spl"
+    val _ = file_write(path, body)
+    (dir, path)
+
+fn _cleanup_probe(dir: text, path: text):
+    val _ = file_delete(path)
+    val _ = dir_remove_all(dir)
+
+fn _two_digit(n: i64) -> text:
+    if n < 10:
+        "0{n}"
+    else:
+        "{n}"
+
+fn _build_36_example_probe(chunk: text) -> text:
+    var body = "use std.spec.{describe, it, expect}\n\n"
+    body = body + "fn _huge_value() -> text:\n"
+    body = body + "    var s = \"" + chunk + "\"\n"
+    body = body + "    var i = 0\n"
+    body = body + "    while i < 15:\n"
+    body = body + "        s = s + s\n"
+    body = body + "        i = i + 1\n"
+    body = body + "    s\n\n"
+    body = body + "describe \"bounded failure preserves all 36 names\":\n"
+    body = body + "    it \"example_01_huge_failure\":\n"
+    body = body + "        expect(_huge_value()).to_contain(\"missing_needle_xyz\")\n"
+    var idx = 2
+    while idx <= 36:
+        val tag = _two_digit(idx)
+        body = body + "    it \"example_{tag}_ok\":\n"
+        body = body + "        expect(1).to_equal(1)\n"
+        idx = idx + 1
+    body
+
+describe "BDD failure message bounding":
+    it "truncates a 300KB failure message and preserves all 36 example names":
+        val probe_body = _build_36_example_probe("abcdefghij")
+        val (dir, probe) = _with_temp_probe("ascii_36_examples", probe_body)
+        val (out, err, rc) = run_under_engine(probe, "interpret")
+        _cleanup_probe(dir, probe)
+        val combined = out + "\n" + err
+        expect(rc != 0).to_equal(true)
+        expect(combined).to_contain("failure message truncated:")
+        expect(combined).to_contain("bytes omitted]")
+        expect(combined.len() < 65536).to_equal(true)
+        expect(combined).to_contain("example_01_huge_failure")
+        var missing_names: [text] = []
+        var idx = 2
+        while idx <= 36:
+            val name = "example_" + _two_digit(idx) + "_ok"
+            if not combined.contains(name):
+                missing_names.push(name)
+            idx = idx + 1
+        expect(missing_names.len()).to_equal(0)
+
+    it "truncates a multibyte UTF-8 failure message cleanly on a char boundary":
+        val probe_body = _build_36_example_probe("가나다라마")
+        val (dir, probe) = _with_temp_probe("utf8_36_examples", probe_body)
+        val (out, err, rc) = run_under_engine(probe, "interpret")
+        _cleanup_probe(dir, probe)
+        val combined = out + "\n" + err
+        expect(rc != 0).to_equal(true)
+        expect(combined).to_contain("failure message truncated:")
+        expect(combined).to_contain("bytes omitted]")
+        expect(combined).to_contain("example_22_ok")
+        expect(combined).to_contain("example_36_ok")

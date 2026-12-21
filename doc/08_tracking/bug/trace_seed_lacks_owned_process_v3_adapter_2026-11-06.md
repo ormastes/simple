@@ -23,3 +23,10 @@ from a sparse, symlink-less Windows checkout, not the adapter.
 
 **Verification needed:** redeploy the seed (`bin/simple.exe`) and re-run the
 spec on a full checkout.
+
+## Verification 2026-12-21 (`wave-g2-seed-runner-vp`)
+
+- **Disposition:** `HOLD` (`verification_pending` at `c23de26135515b4a9963467718abc1f849deb40d`, host `linux_aarch64_gb10`, `<tip-seed>` `sha256:a9bafa3a887e5b404833def296a388fc7d18c2f382d51c12838879195aca476c`).
+- Record specifically tracks replacing deployed Windows `bin/simple.exe` with a seed containing PR #7214 `process_owned_v3.rs`. Windows binary replacement and full-checkout rerun cannot be executed on `linux_aarch64_gb10`.
+- On `<tip-seed>` (`linux_aarch64_gb10`), basic `process_owned_v3.rs` marshalling is present (no `invalid 4-word receipt`), but `test/03_system/app/traceability/feature/trace_query_p0_spec.spl` fails `3/12` (`RC=1`) because canonical declaration `doc/08_tracking/trace/features/simple_traceability_sdn_slop.sdn` lists missing locator `src/lib/nogc_sync_mut/test_runner/test_db_compat.spl` (and the index scenario requires `scripts/check/check-trace-query-p0.shs`).
+- Evidence report: [doc/08_tracking/evidence/wave_g2_seed_runner_vp_2026-12-21.md](../evidence/wave_g2_seed_runner_vp_2026-12-21.md).
