@@ -55,8 +55,13 @@ Extend the existing [Caret traceability acceptance plan](../sys_test/caret_trace
 | J12, index integrity | Corrupt or remove an index, interrupt publication, and create a new commit with stale evidence. Check partial/stale UI states and CI exit `2` whenever mandatory inputs are missing. Compare normalized node/edge sets for incremental and full rebuilds. |
 | J13, fast path | Measure cold, warm unrelated, warm related, and queue-merge cases on the real compiler and SCV paths. Warm unrelated builds should introduce zero trace subprocesses and zero Markdown reads. Report SCV capture separately from compilation and linking. |
 
-The public SCV CLI currently marks an empty registry as valid. The missing-index
-fix and preview/freeze dispatch tests are in the [owning Caret suite PR](https://github.com/ormastes/simple-caret-suite/pull/55).
+The paths-only SCV `trace-gate` reports incomplete evidence and exits `2` in
+preview and `--freeze` when it has no verified registry. The dispatcher,
+adapter, and integration spec from [Caret suite PR #59](https://github.com/ormastes/simple-caret-suite/pull/59)
+(merge `0d8bb32d022a`) were backported to Simple in `dc16d8827ec9`. The
+[hosted check](https://github.com/ormastes/simple-caret-suite/actions/runs/50762610541/job/156645472105)
+for Caret head `ae502c9feb86` failed to find an attested Linux x86-64 RC
+`.spk`. Its compile, native probe, and test step was skipped.
 Run both SCV dispatch and typed evaluator specs with the admitted full SDK.
 Corruption and interrupted-publication tests still require a registry publisher
 whose output is bound to the candidate revision.
