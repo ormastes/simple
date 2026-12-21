@@ -703,20 +703,29 @@ Traps:
   edges, taskbar, command lane and desktop are never delivered
   (`content=none`). SimpleWeb/Legacy surfaces are skipped (`content=dom-lane`):
   the web client DOM already sends their input as `input_event` frames.
-- `wm.js` `_sendHostWmPointer` only emits `down`; hover/up/wheel on this path
-  come from non-DOM producers (Headless surfaces, MCP/host loops).
+  Electron/Tauri are skipped too (`content=native-host`): OS input reaches them
+  directly. Only Headless surfaces are delivered.
+- Server-side routing only: the one in-repo producer, `wm.js`
+  `_sendHostWmPointer`, emits `down` without deltas. No in-repo producer sends
+  `move`/`up`/`wheel` yet; that client/host-loop producer is the follow-up.
+  An `up` is not paired with its `down` (a release after a titlebar drag goes
+  to whatever window is under the pointer); `ui_routes` builds a fresh
+  `WmBridge` per frame, so pointer capture cannot live on the bridge.
 - `shared_wm_route_content_pointer` (`common/ui/window_scene.spl`) takes the
   chrome `content_area` and is a plain z-ordered rect scan on purpose: going
   through the Draw IR hit forest cost ~11 ms per hover event in the interpreter.
 - `UISession.dispatch_to_surface` delivers to a background surface without a
   focus change or `surface_focus` access event, and re-syncs the access store.
 - Spec: `test/01_unit/app/ui/host_wm_content_event_routing_spec.spl`.
-- Measured (Windows host, lazyjit seed interpreter, 200 events, Headless):
-  hover 6.7-7.0 ms dropped -> 18.1-18.7 ms delivered; body down 46 -> 64 ms.
+- Measured (Windows host, lazyjit seed interpreter, 200 events): Headless
+  hover 6.7-7.0 ms dropped -> 18.1-18.7 ms delivered, body down 46 -> 64 ms;
+  SimpleWeb (the live `wm.js` lane) unchanged: hover 6.0-6.4, down 43.9-44.5 ms.
   ~11 ms is `UISession.dispatch` itself:
   `doc/08_tracking/bug/ui_session_dispatch_cost_per_pointer_event_2026-12-21.md`.
 - Still open on this host: no key routing in the host loop (keys only via the
   web `handle_input` lane); `_host_wm_scene_from_session` derives z-order from
-  binding order, so "topmost" does not follow focus; window
-  open/close/move/resize animation exists only in frozen
-  `src/os/compositor/animation_controller.spl`.
+  binding order, so "topmost" does not follow focus. Window animation: the
+  web WM has CSS open/close/minimize/restore classes (`wm.js`
+  `_markWindowLifecycle`, `html_css_legacy_wm.spl` motion tokens); the hosted
+  compositor's animation is in frozen `src/os/compositor/animation_controller.spl`;
+  the shared `window_scene` model has none.

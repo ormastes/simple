@@ -16,12 +16,13 @@ Windows 11 host, seed `C:/dev/keep/seeds/simple-local-20261205-lazyjit-beta.exe`
 | host loop `move` (hover) | 6.7-7.0 ms (dropped) | 18.1-18.7 ms (delivered) |
 | host loop `up` | 6.7-7.1 ms (dropped) | 16.1-16.8 ms (delivered) |
 | host loop body `down` | 45.7-46.7 ms | 63.4-64.3 ms |
+| SimpleWeb surfaces (not delivered, `dom-lane`): hover / down | 6.7-7.0 / 45.7-46.7 ms | 6.0-6.4 / 43.9-44.5 ms |
 
 `dispatch` runs `update_state`, a tree diff, lifecycle/access event recording
 and `_sync_access_store_snapshot` on every event. Hover at ~18 ms/event is over
 the 16.7 ms frame budget at 60 Hz.
 
-The body `down` base cost (~46 ms) is mostly the bridge calling
+Hypothesis (not measured): the body `down` base cost (~46 ms) is mostly the bridge calling
 `shared_wm_dispatch_pointer` three times per event
 (`host_wm_pointer_runtime_command`, `..._translation`, `host_wm_apply_pointer`),
 each rebuilding the Draw IR hit forest.
