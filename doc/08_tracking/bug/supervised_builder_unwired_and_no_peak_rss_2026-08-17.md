@@ -195,3 +195,17 @@ cargo build possible) — the redeploy verifies it. Gaps 1, 3, 4 unchanged.
   Job object and report the job's per-process peak
   (`JOBOBJECT_EXTENDED_LIMIT_INFORMATION.PeakProcessMemoryUsed`, which is commit,
   not working set). That is a seed/runtime change that needs a seed rebuild. Owner decision.
+
+## Update 2026-12-21 (Wave G Lane G1 GB10 re-verification)
+
+- Verified at base `c23de26135515b4a9963467718abc1f849deb40d` with `<tip-seed>` (`a9bafa3a887e5b404833def296a388fc7d18c2f382d51c12838879195aca476c`).
+- Gap 1 (front-end wiring): `build_supervised` still has **0 callers** in `src/compiler/80.driver/` and `src/app/` (only definition and comments in `src/compiler/80.driver/driver_build/parallel.spl`).
+- Specs on `<tip-seed>` (`SIMPLE_LIB=src`):
+  - `test/01_unit/lib/nogc_sync_mut/io/process_child_peak_rss_spec.spl`: **2/2 PASS** (`RC=0`)
+  - `test/01_unit/compiler/driver/supervised_build_outcome_class_guard_spec.spl`: **5/5 PASS** (`RC=0`, logged `rss_kb=143400`)
+  - `test/01_unit/compiler/driver/supervised_build_survives_worker_death_spec.spl`: **4/4 PASS** (`RC=0`, logged `rss_kb=164748` for all 4 non-timeout children, `rss_kb=0` for timeout-killed `slow.spl`)
+  - `test/01_unit/compiler/driver/supervised_build_peak_rss_spec.spl` (`@tag:in-development`): **1/2 FAIL** (`RC=1`; example 1 failed `expected false to equal true`, example 2 passed).
+- Diagnosis of `supervised_build_peak_rss_spec.spl` on Linux GB10:
+  1. Host `awk` is `GNU Awk 5.2.1`. `alloc_body` reuses one shared string `s = sprintf("%1000000s", "x")` across `a[i] = s`; GNU Awk shares the buffer (standalone `os.wait4` measured `ru_maxrss_kib=10460` for both `mb=1` and `mb=200`).
+  2. Under `build_supervised()`, `wait4(2)` on a child forked from `<tip-seed>` reports inherited parent `hiwater_rss` (~`164748 KiB` > `150 MiB` bound for the light unit).
+- Held `verification_pending`. Evidence: [doc/08_tracking/evidence/wave_g1_cuda_gb10_vp_2026-12-21.md](../evidence/wave_g1_cuda_gb10_vp_2026-12-21.md).
