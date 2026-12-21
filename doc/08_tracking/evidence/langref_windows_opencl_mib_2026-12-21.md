@@ -132,3 +132,53 @@ offline summary. The raw CSV SHA-256 is
 the receipt is `215e0eec67d9c37af90c04f8d39c23dbf9e0fb7a1a48d9acc593b10279084fdd`,
 and the artifact manifest is
 `0112ca4990c3897456366831ce1fc46f62c43f55922d156cb8724f8bfe0172ca`.
+
+## Windows OpenCL alpha-composite comparison
+
+The opt-in alpha comparison ran at candidate
+`f308c0d2fbf06a34fa79dde02549a34651c6cece` from release base
+`441691619e8d03fffd4b5fdcc644e70437c5d3c2`. The Windows x64 harness used Clang
+23.1.2, MSVC 14.44.35207, Windows SDK 10.0.26100.0 and the physical GeForce
+GT 705 with OpenCL driver 391.35. The released `simple_2d_alpha_u32` OpenCL
+source SHA-256 was
+`bf7df6285eaae01be62b80bcc58c327ec389d9c27ff0ac040ee0a8f8c69439ee`.
+
+```sh
+CC_TOOL=clang sh scripts/check/check-opencl-generated-2d-readback.shs \
+    --windows-alpha-compare "$fresh_absolute_evidence_dir"
+```
+
+Use Git Bash in the x64 developer environment. The retained `run-stock.cmd`
+initializes the SDK and toolchain and runs the command from the exact checkout.
+Each buffer size used two excluded warmup pairs and twelve measured pairs with
+alternating CPU/device order and varied inputs. The measured alpha values
+included 0, 1, 254 and 255. The packed device kernel and the timed CPU output
+matched the scalar RGB channel result for every word, including all 29,147,136
+measured words per backend. The native executable and the wrapper exited zero.
+
+| Bytes per image | CPU median / p95 (µs) | OpenCL host median / p95 (µs) | OpenCL kernel median / p95 (µs) |
+| --- | ---: | ---: | ---: |
+| 16 KiB | 8.70 / 28.20 | 434.50 / 670.80 | 5.25 / 6.75 |
+| 256 KiB | 153.40 / 182.40 | 654.95 / 826.70 | 69.20 / 70.69 |
+| 1 MiB | 534.70 / 715.70 | 1,631.90 / 1,749.30 | 268.56 / 269.31 |
+| 8 MiB | 4,610.50 / 5,228.70 | 9,616.80 / 10,785.30 | 2,127.76 / 2,130.37 |
+
+Medians average samples six and seven after sorting twelve observations. The
+p95 uses nearest rank. The host OpenCL interval starts before both blocking
+input uploads and ends after the blocking output read. Device time comes from
+the completed kernel event and excludes transfers. Context, program, buffer
+and input preparation are outside the timers. The CPU implementation was
+faster than the OpenCL host round trip in all 48 measured pairs.
+
+The native harness peak working set was 71,135,232 bytes for both paths and
+all sizes together. Device memory and compiler memory fall outside that
+measurement. This experiment covers per-call transfer and readback with
+already allocated buffers. Device-resident input workloads, authenticated
+provider dispatch and the shipped Simple caller require separate evidence.
+
+`C:/dev/wt/langref-probes/opencl-alpha-4416` retains the replay, source and
+toolchain digests, raw results and summaries. The raw
+`physical/alpha-comparison.csv` SHA-256 is
+`3ebf05093d49c480478f66db1cc5b9fbfeb98161afdcb4dec92c52c422492fb4`.
+The receipt SHA-256 is
+`fc48c91bdcdf2bae7b3b3def27b6861db2b0be5b36c1e194e4ab74722ad0a001`.

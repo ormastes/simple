@@ -10,9 +10,11 @@
 # focus for hover/wheel. Windows are bound as Headless surfaces: SimpleWeb /
 # Legacy surfaces live in the web client DOM and get content input through
 # input_event frames, so the host loop must not deliver to them a second time.
+# wm.js forwards raw pointer frames only; hover coalescing, press/release
+# pairing and denial reporting are pinned here as Simple behaviour.
 use std.spec
 use std.io_runtime.{read_file}
-use app.ui.web.wm_bridge.{WmBridge}
+use app.ui.web.wm_bridge.{WmBridge, HostWmPointerEvent, HostWmPointerLane, host_wm_pointer_lane_admit, host_wm_pointer_lane_report_denied, host_wm_pointer_lane_mark_ok}
 use app.ui.web.taskbar_runtime.{host_taskbar_runtime_reset, host_taskbar_runtime_enable}
 use common.ui.builder.{column, label, build_tree_with_title}
 use common.ui.access_types.{UiAccessEvent}
@@ -55,6 +57,9 @@ fn _bridge_for(kind: text, win2_y: text) -> WmBridge:
 
 fn _fresh_bridge() -> WmBridge:
     _bridge_for(UI_SURFACE_KIND_HEADLESS, "120")
+
+fn _ev(kind: text, x: i32, y: i32) -> HostWmPointerEvent:
+    HostWmPointerEvent(x: x, y: y, width: 800, height: 600, button: "left", kind: kind, delta_x: 0, delta_y: 0)
 
 describe "host WM content event routing":
     it "routes hover to the topmost window's content without changing focus":
@@ -196,20 +201,73 @@ describe "host WM content event routing":
                 expect(marker).to_contain("content=mouse_up")
         expect(_content_events(bridge.session, "surf2", "mouse_up").len()).to_equal(1)
 
-    it "wm.js sends hover, release and wheel host_wm_pointer frames with the route's field names":
+    it "ignores hover while a chrome press is held and a release with no content press":
+        val bridge = _fresh_bridge()
+        # Titlebar press, then a raw hover over win2's content during the drag.
+        val down = bridge.handle_host_wm_pointer_event(200, 130, "left", "down", 800, 600, 0, 0)
+        expect(down.is_ok()).to_equal(true)
+        val hover = WmBridge.new(bridge.session).handle_host_wm_pointer_event(200, 250, "left", "move", 800, 600, 0, 0)
+        match hover:
+            Err(_):
+                expect(false).to_equal(true)
+            Ok(marker):
+                expect(marker).to_contain("content=none press=chrome")
+        expect(_content_events(bridge.session, "surf2", "mouse_move").len()).to_equal(0)
+        # A raw release with no press seen (e.g. press began off-page).
+        val fresh = _fresh_bridge()
+        val stray_up = fresh.handle_host_wm_pointer_event(200, 250, "left", "up", 800, 600, 0, 0)
+        match stray_up:
+            Err(_):
+                expect(false).to_equal(true)
+            Ok(marker):
+                expect(marker).to_contain("content=none press=none")
+        expect(_content_events(fresh.session, "surf2", "mouse_up").len()).to_equal(0)
+
+    it "coalesces raw hover frames in the Simple pointer lane":
+        var lane = HostWmPointerLane.new()
+        val first = host_wm_pointer_lane_admit(lane, _ev("move", 10, 10), 1000u64)
+        expect(first.len()).to_equal(1)
+        # Same position as the delivered hover: dropped.
+        expect(host_wm_pointer_lane_admit(lane, _ev("move", 10, 10), 1001u64).len()).to_equal(0)
+        # Within the min interval: held as pending (newest wins), not sent.
+        expect(host_wm_pointer_lane_admit(lane, _ev("move", 11, 10), 1002u64).len()).to_equal(0)
+        expect(host_wm_pointer_lane_admit(lane, _ev("move", 12, 10), 1003u64).len()).to_equal(0)
+        # A press flushes the held hover first, so it never acts on stale hover.
+        val press = host_wm_pointer_lane_admit(lane, _ev("down", 12, 10), 1004u64)
+        expect(press.len()).to_equal(2)
+        expect(press[0].kind).to_equal("move")
+        expect(press[0].x).to_equal(12)
+        expect(press[1].kind).to_equal("down")
+        # After the interval a new position is delivered immediately.
+        expect(host_wm_pointer_lane_admit(lane, _ev("move", 30, 10), 1100u64).len()).to_equal(1)
+
+    it "reports one denial per streak in the Simple pointer lane":
+        var lane = HostWmPointerLane.new()
+        expect(host_wm_pointer_lane_report_denied(lane)).to_equal(true)
+        expect(host_wm_pointer_lane_report_denied(lane)).to_equal(false)
+        expect(host_wm_pointer_lane_report_denied(lane)).to_equal(false)
+        host_wm_pointer_lane_mark_ok(lane)
+        expect(host_wm_pointer_lane_report_denied(lane)).to_equal(true)
+
+    it "wm.js only forwards raw host_wm_pointer frames; the pointer logic is Simple":
         val js = read_file("src/app/ui.web/wm.js")
         # Frame shape read by _handle_host_wm_pointer (ui_routes.spl).
         expect(js).to_contain("t: 'host_wm_pointer'")
-        expect(js).to_contain("payload.delta_x = Math.round(e.deltaX || 0);")
-        expect(js).to_contain("payload.delta_y = Math.round(e.deltaY || 0);")
-        expect(js).to_contain("button,\n      kind\n")
-        # Release, wheel, and per-animation-frame hover are all sent.
-        expect(js).to_contain("if (press === 'content') this._sendHostWmPointer(e, 'up');")
-        expect(js).to_contain("this._hostWmPress = onChrome ? 'chrome' : 'content';")
-        expect(js).to_contain("if (this._hostWmPress !== 'chrome' && ")
+        expect(js).to_contain("delta_x: Math.round(e.deltaX || 0),")
+        expect(js).to_contain("delta_y: Math.round(e.deltaY || 0)")
+        # Every raw down / move / up / wheel is forwarded unfiltered.
+        expect(js).to_contain("this._sendHostWmPointer(e, 'move');")
+        expect(js).to_contain("this._sendHostWmPointer(e, 'up');")
         expect(js).to_contain("this._sendHostWmPointer(e, 'wheel');")
-        expect(js).to_contain("this._queueHostWmHover(e);")
-        expect(js).to_contain("this._hostWmHoverFrame = requestAnimationFrame(")
-        expect(js).to_contain("this._sendHostWmPointer(pending, 'move');")
-        # A disabled host loop stops hover/wheel instead of flooding errors.
-        expect(js).to_contain("if (this._hostWmPointerDenied && (kind === 'move' || kind === 'wheel')) return;")
+        # No client-side throttle, press tracking or denial state machine.
+        expect(js).to_not_contain("_queueHostWmHover")
+        expect(js).to_not_contain("_hostWmHoverFrame")
+        expect(js).to_not_contain("_hostWmPress")
+        expect(js).to_not_contain("_hostWmPointerDenied")
+        # The same rules live in Simple.
+        val bridge_src = read_file("src/app/ui.web/wm_bridge.spl")
+        expect(bridge_src).to_contain("fn host_wm_pointer_lane_admit(")
+        expect(bridge_src).to_contain("fn host_wm_pointer_lane_report_denied(")
+        expect(bridge_src).to_contain("content=none press=chrome")
+        val routes_src = read_file("src/app/ui.web/ui_routes.spl")
+        expect(routes_src).to_contain("for ev in host_wm_pointer_lane_admit(lane, event, ui_routes_time_ms()):")

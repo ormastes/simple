@@ -10,16 +10,25 @@
 #
 # Usage: spipe-docgen <spec_files...> [--output <dir>]
 
-use std.io_runtime.{get_args}
+use std.io_runtime.{get_args, getpid, time_now_unix_micros, file_rename}
+use std.common.crypto.sha256.{sha256_text}
 use std.nogc_sync_mut.io.process_ops.{eprint}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write_bytes_durable, file_is_regular_no_follow}
+use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow, is_dir}
+use std.nogc_sync_mut.platform.{is_windows}
+use std.nogc_sync_mut.sffi.fs.{file_canonicalize}
 use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
 
 # Import from split modules
 use app.spipe_docgen.common.*
 use app.spipe_docgen.parser.{parse_spipe_file, extract_metadata, validate_spec}
 use app.spipe_docgen.generator.*
-use app.spipe_docgen.semantic_links.{SemanticDocgenOptionsV1, generate_feature_doc_semantic_v1}
+use app.spipe_docgen.spipe_docgen.evidence_loader.{evidence_sidecar_path}
+use app.spipe_docgen.semantic_links.{SemanticDocgenOptionsV1, generate_feature_doc_semantic_v1, generate_feature_doc_with_hash_v1}
 use app.spipe_docgen.command_help.{spipe_docgen_help_status, print_spipe_docgen_help}
+use app.cli.bootstrap_identity.{bootstrap_version}
+use app.io.cli_ops.{cli_kernel_executable_path}
+use compiler.semantics.symbol_id.semantic_link_source.{semantic_link_read_revision_v1}
 
 # ============================================================================
 # MAIN ENTRY POINT
@@ -60,6 +69,183 @@ fn print_summary(stats: DocStats):
 fn print_usage():
     print_spipe_docgen_help(1)
 
+fn docgen_receipt_value_valid(value: text) -> bool:
+    if value == "":
+        return false
+    for b in value.bytes():
+        if b < 32 or b == 127:
+            return false
+    true
+
+fn _docgen_norm_path_case(path: text) -> text:
+    if is_windows():
+        return path.replace("\\", "/").lower()
+    path
+
+fn _docgen_split_parent_leaf(path: text) -> (text, text):
+    val norm = if is_windows(): path.replace("\\", "/") else: path
+    val is_abs = norm.starts_with("/")
+    val raw_parts = norm.split("/")
+    var end = raw_parts.len()
+    while end > 0 and raw_parts[end - 1] == "":
+        end = end - 1
+    if end == 0:
+        if is_abs:
+            return ("/", "")
+        return (".", "")
+    val leaf = raw_parts[end - 1]
+    var parent_end = end - 1
+    while parent_end > 0 and raw_parts[parent_end - 1] == "":
+        parent_end = parent_end - 1
+    if parent_end == 0:
+        if is_abs:
+            return ("/", leaf)
+        return (".", leaf)
+    var parent_parts: [text] = []
+    var idx = 0
+    while idx < parent_end:
+        val seg = raw_parts[idx]
+        if seg != "":
+            parent_parts.push(seg)
+        idx = idx + 1
+    if parent_parts.len() == 0:
+        if is_abs:
+            return ("/", leaf)
+        return (".", leaf)
+    if is_abs:
+        return ("/" + parent_parts.join("/"), leaf)
+    (parent_parts.join("/"), leaf)
+
+fn docgen_receipt_parent_dir(path: text) -> text:
+    val (parent, _) = _docgen_split_parent_leaf(path)
+    parent
+
+fn _docgen_collapse_segments(raw_path: text) -> text:
+    val norm = if is_windows(): raw_path.replace("\\", "/") else: raw_path
+    val is_abs = norm.starts_with("/")
+    var parts: [text] = []
+    for seg in norm.split("/"):
+        if seg == "" or seg == ".":
+            pass
+        elif seg == "..":
+            if parts.len() > 0 and parts[parts.len() - 1] != "..":
+                parts.pop()
+            elif not is_abs:
+                parts.push("..")
+        else:
+            parts.push(seg)
+    if is_abs:
+        return "/" + parts.join("/")
+    if parts.len() == 0:
+        return "."
+    parts.join("/")
+
+fn docgen_receipt_path_key(path: text) -> text:
+    if path == "":
+        return ""
+    val canonical = file_canonicalize(path) ?? ""
+    if canonical != "":
+        return _docgen_norm_path_case(canonical)
+    # Non-existent path: walk up until an existing ancestor canonicalizes,
+    # then append the normalized remaining segments so aliases (./out, out//,
+    # out/a/../b) match identically before publication creates them.
+    val collapsed = _docgen_collapse_segments(path)
+    var current = collapsed
+    var tail: [text] = []
+    var steps = 0
+    while steps < 256:
+        val anc = file_canonicalize(current) ?? ""
+        if anc != "":
+            var result = anc
+            var k = tail.len() - 1
+            while k >= 0:
+                if result.ends_with("/"):
+                    result = result + tail[k]
+                else:
+                    result = result + "/" + tail[k]
+                k = k - 1
+            return _docgen_norm_path_case(result)
+        val (parent, leaf) = _docgen_split_parent_leaf(current)
+        if parent == current:
+            break
+        if leaf != "" and leaf != ".":
+            tail.push(leaf)
+        current = parent
+        steps = steps + 1
+    _docgen_norm_path_case(collapsed)
+
+fn docgen_receipt_target_valid(receipt_path: text) -> bool:
+    if not docgen_receipt_value_valid(receipt_path):
+        return false
+    if receipt_path.ends_with("/") or (is_windows() and receipt_path.ends_with("\\")):
+        return false
+    val parent = docgen_receipt_parent_dir(receipt_path)
+    if not dir_is_real_no_follow(parent):
+        return false
+    if native_fs_exists(receipt_path) or is_dir(receipt_path):
+        if is_dir(receipt_path) or not file_is_regular_no_follow(receipt_path):
+            return false
+        return true
+    # Nothing stat-visible: reject dangling or looping symlink entries via
+    # self-rename probe (side-effect-free lstat; ENOENT means absent).
+    if file_rename(receipt_path, receipt_path):
+        return false
+    true
+
+fn docgen_receipt_overlaps(path: text, published: [text]) -> bool:
+    if published.contains(path):
+        return true
+    val key = docgen_receipt_path_key(path)
+    if key == "":
+        return false
+    for other in published:
+        if docgen_receipt_path_key(other) == key:
+            return true
+    false
+
+fn write_docgen_provenance_receipt(
+    receipt_path: text,
+    binary_path: text,
+    binary_sha256: text,
+    spec_path: text,
+    spec_sha256: text,
+    manual_path: text,
+    manual_sha256: text,
+    output_dir: text,
+    no_index: bool,
+    semantic_argv: text = ""
+) -> bool:
+    for value in [receipt_path, binary_path, spec_path, manual_path, output_dir]:
+        if not docgen_receipt_value_valid(value):
+            return false
+    if semantic_argv != "" and not docgen_receipt_value_valid(semantic_argv):
+        return false
+    if not sha256_lower_hex_valid(binary_sha256) or not sha256_lower_hex_valid(spec_sha256) or not sha256_lower_hex_valid(manual_sha256):
+        return false
+    val generated_at = time_now_unix_micros()
+    val pid = getpid()
+    if generated_at <= 0 or pid <= 0:
+        return false
+    val index_argv = if no_index: " --no-index" else: ""
+    val command = "simple spipe-docgen {spec_path} --output {output_dir}{index_argv}{semantic_argv}"
+    val receipt = (
+        "schema=mci-spipe-docgen-provenance-v2\n" +
+        "tool_version={bootstrap_version()}\n" +
+        "command={command}\n" +
+        "binary_path={binary_path}\n" +
+        "binary_sha256={binary_sha256}\n" +
+        "spec_path={spec_path}\n" +
+        "spec_sha256={spec_sha256}\n" +
+        "manual_path={manual_path}\n" +
+        "manual_sha256={manual_sha256}\n" +
+        "run_id={pid}-{generated_at}\n" +
+        "generated_at_unix_micros={generated_at}\n" +
+        "exit_code=0\nstub_count=0\nmanual_quality=pass\nresult=PASS\n"
+    )
+    if not docgen_receipt_target_valid(receipt_path):
+        return false
+    file_atomic_write_bytes_durable(receipt_path, receipt.bytes())
+
 fn run_spipe_docgen(raw_args: [text]) -> i64:
     var args = raw_args
     if args.len() > 0 and (args[0] == "spipe-docgen" or args[0] == "spipe_docgen"):
@@ -74,6 +260,8 @@ fn run_spipe_docgen(raw_args: [text]) -> i64:
     var generate_index = true
     var provenance_receipt = ""
     var provenance_receipt_count = 0
+    var output_invalid = false
+    var unknown_flags: [text] = []
     var semantic_values: Dict<text, text> = {}
     var spec_files = []
     var had_error = false
@@ -84,10 +272,11 @@ fn run_spipe_docgen(raw_args: [text]) -> i64:
         if arg == "spipe-docgen" or arg == "spipe_docgen":
             j = j + 1
         elif arg == "--output" or arg == "-o":
-            if j + 1 < args.len():
+            if j + 1 < args.len() and not args[j + 1].starts_with("-"):
                 output_dir = args[j + 1]
                 j = j + 2
             else:
+                output_invalid = true
                 j = j + 1
         elif ["--source-file", "--package", "--module", "--revision"].contains(arg):
             if semantic_values.contains_key(arg) or j + 1 >= args.len() or args[j + 1].starts_with("-"):
@@ -111,6 +300,7 @@ fn run_spipe_docgen(raw_args: [text]) -> i64:
             spec_files.push(arg)
             j = j + 1
         else:
+            unknown_flags.push(arg)
             j = j + 1
 
     if spec_files.len() == 0:
@@ -122,8 +312,19 @@ fn run_spipe_docgen(raw_args: [text]) -> i64:
     if provenance_receipt_count > 1:
         spipe_err("--provenance-receipt may be supplied only once")
         return 1
+    if provenance_receipt_count != 0 and had_error:
+        return 1
+    if provenance_receipt_count != 0 and not docgen_receipt_value_valid(provenance_receipt):
+        spipe_err("--provenance-receipt requires a valid path")
+        return 1
     if provenance_receipt != "" and spec_files.len() != 1:
         spipe_err("--provenance-receipt requires exactly one spec file")
+        return 1
+    if provenance_receipt != "" and output_invalid:
+        spipe_err("--output requires a valid directory path in provenance mode")
+        return 1
+    if provenance_receipt != "" and unknown_flags.len() > 0:
+        spipe_err("unknown flag in provenance mode: {unknown_flags[0]}")
         return 1
 
     var semantic_options = SemanticDocgenOptionsV1.empty()
@@ -136,10 +337,42 @@ fn run_spipe_docgen(raw_args: [text]) -> i64:
     var receipt_binary_path = ""
     var receipt_binary_sha256 = ""
     var receipt_spec_sha256 = ""
+    var receipt_semantic_argv = ""
+    var receipt_manual_path = ""
+    var receipt_manual_sha256 = ""
+    var receipt_inputs: [text] = []
     if provenance_receipt != "":
-        receipt_binary_path = cli_current_exe_path()
+        if not docgen_receipt_value_valid(spec_files[0]) or not docgen_receipt_value_valid(output_dir):
+            spipe_err("invalid path for docgen provenance")
+            return 1
+        for key in ["--source-file", "--package", "--module", "--revision"]:
+            if semantic_values.contains_key(key):
+                val value = semantic_values[key]
+                if not docgen_receipt_value_valid(value):
+                    spipe_err("invalid semantic field for docgen provenance")
+                    return 1
+                receipt_semantic_argv = receipt_semantic_argv + " {key} {value}"
+        receipt_binary_path = cli_kernel_executable_path()
         if receipt_binary_path == "" or not native_fs_exists(receipt_binary_path):
             spipe_err("cannot establish the docgen executable identity")
+            return 1
+        if not docgen_receipt_target_valid(provenance_receipt):
+            spipe_err("docgen provenance receipt target must be a non-symlink regular file path in a real existing directory")
+            return 1
+        receipt_inputs = [receipt_binary_path, spec_files[0]]
+        val sidecar_path = evidence_sidecar_path(spec_files[0])
+        if sidecar_path != "":
+            receipt_inputs.push(sidecar_path)
+        if semantic_options.file != "":
+            receipt_inputs.push(semantic_options.file)
+        if docgen_receipt_overlaps(provenance_receipt, receipt_inputs):
+            spipe_err("docgen provenance receipt path overlaps an input")
+            return 1
+        if semantic_options.file != "" and semantic_link_read_revision_v1(semantic_options.file, semantic_options.revision).is_err():
+            spipe_err("cannot verify the docgen provenance semantic source")
+            return 1
+        if generate_index and docgen_receipt_overlaps(provenance_receipt, [output_dir + "/INDEX.md"]):
+            spipe_err("docgen provenance receipt path overlaps the index")
             return 1
         val binary_sha256_opt = native_fs_hash_sha256(receipt_binary_path)
         val spec_sha256_opt = native_fs_hash_sha256(spec_files[0])
@@ -206,7 +439,24 @@ fn run_spipe_docgen(raw_args: [text]) -> i64:
                 # Generate individual doc
                 val file_name = get_file_stem(file_path)
                 var output_filename = "{file_name}.md"
-                val gen_result = generate_feature_doc_semantic_v1(doc_with_meta, output_dir, semantic_options)
+                val gen_result = if provenance_receipt == "":
+                    generate_feature_doc_semantic_v1(doc_with_meta, output_dir, semantic_options)
+                else:
+                    if sha256_text(parsed.raw_content) != receipt_spec_sha256:
+                        spipe_err("docgen provenance source differs from the parsed snapshot")
+                        return 1
+                    if not validation.docs_present:
+                        spipe_err("docgen provenance requires one successful non-stub manual")
+                        return 1
+                    if docgen_receipt_overlaps(provenance_receipt, [output_path_for_doc(doc_with_meta, output_dir)]):
+                        spipe_err("docgen provenance receipt path overlaps the manual")
+                        return 1
+                    match generate_feature_doc_with_hash_v1(doc_with_meta, output_dir, semantic_options):
+                        case Err(e): Err(e)
+                        case Ok((path, digest)):
+                            receipt_manual_path = path
+                            receipt_manual_sha256 = digest
+                            Ok(path)
                 match gen_result:
                     case Err(e):
                         spipe_warn("Failed to generate doc for {file_path}: {e}")
@@ -269,6 +519,30 @@ fn run_spipe_docgen(raw_args: [text]) -> i64:
                 return 1
             case Ok(_):
                 pass
+
+    if provenance_receipt != "":
+        if had_error or stats.total_specs != 1 or stats.specs_without_docs != 0 or receipt_manual_path == "":
+            spipe_err("docgen provenance requires one successful non-stub manual")
+            return 1
+        val index_path = output_dir + "/INDEX.md"
+        receipt_inputs.push(receipt_manual_path)
+        if (docgen_receipt_overlaps(provenance_receipt, receipt_inputs) or
+                (generate_index and docgen_receipt_overlaps(provenance_receipt, [index_path]))):
+            spipe_err("docgen provenance receipt path overlaps an input or output")
+            return 1
+        if ((native_fs_hash_sha256(receipt_binary_path) ?? "") != receipt_binary_sha256 or
+                (native_fs_hash_sha256(spec_files[0]) ?? "") != receipt_spec_sha256 or
+                (native_fs_hash_sha256(receipt_manual_path) ?? "") != receipt_manual_sha256):
+            spipe_err("docgen provenance input or published manual changed")
+            return 1
+        if semantic_options.file != "" and semantic_link_read_revision_v1(semantic_options.file, semantic_options.revision).is_err():
+            spipe_err("docgen provenance semantic source changed")
+            return 1
+        if not write_docgen_provenance_receipt(provenance_receipt, receipt_binary_path, receipt_binary_sha256,
+                spec_files[0], receipt_spec_sha256, receipt_manual_path, receipt_manual_sha256,
+                output_dir, not generate_index, receipt_semantic_argv):
+            spipe_err("failed to atomically publish docgen provenance receipt")
+            return 1
 
     # Print summary
     print_summary(stats)

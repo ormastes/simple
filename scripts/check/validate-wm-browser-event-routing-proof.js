@@ -78,7 +78,9 @@ function row(key, value) {
 const expectedEventSequence = [
   'host_wm_pointer:down',
   'window_cmd:focus',
+  'host_wm_pointer:move',
   'window_cmd:move',
+  'host_wm_pointer:up',
   'window_cmd:title_command',
   'window_cmd:maximize',
   'input_event:text_input',
