@@ -135,6 +135,10 @@ mktempdir() {
     mktemp -d 2>/dev/null || mktemp -d -t local-ci-receipt
 }
 
+# Portable symlink creation with capability probing (scripts/lib/host.shs).
+_hs_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$_hs_root/scripts/lib/host.shs"
+
 # ---------------------------------------------------------------------------
 # Preconditions. Absence of a tool is ERROR, never a pass.
 # ---------------------------------------------------------------------------
@@ -604,6 +608,16 @@ run_selftest() {
     # shellcheck disable=SC2064
     trap "rm -rf '$T'" EXIT INT TERM
 
+    # Symlink capability probe: hosts without symlink privilege (Windows
+    # without developer mode / SeCreateSymbolicLink) cannot exercise the
+    # symlink-rejection legs; those cases are skipped honestly, never faked.
+    ST_HAVE_SYMLINK=0
+    printf 'probe\n' > "$T/.symlink-probe-target"
+    if host_symlink "$T/.symlink-probe-target" "$T/.symlink-probe-link" 2>/dev/null; then
+        ST_HAVE_SYMLINK=1
+    fi
+    rm -f "$T/.symlink-probe-target" "$T/.symlink-probe-link"
+
     ssh-keygen -q -t ed25519 -N '' -C good -f "$T/good" >/dev/null 2>&1 ||
         { echo "selftest: cannot generate the good key"; return 1; }
     ssh-keygen -q -t ed25519 -N '' -C rogue -f "$T/rogue" >/dev/null 2>&1 ||
@@ -801,9 +815,13 @@ run_selftest() {
     st_expect "(k) missing signature ERRORs" 2 "" $A_ --rev "$C_A" --receipt "$RK"
 
     # (l) a symlinked receipt is rejected, never followed
-    ln -s "$R" "$T/link.txt" 2>/dev/null && cp "$R.sig" "$T/link.txt.sig"
-    # shellcheck disable=SC2086
-    st_expect "(l) symlinked receipt ERRORs" 2 "symlink" $A_ --rev "$C_A" --receipt "$T/link.txt"
+    if [ "$ST_HAVE_SYMLINK" = 1 ]; then
+        host_symlink "$R" "$T/link.txt" && cp "$R.sig" "$T/link.txt.sig"
+        # shellcheck disable=SC2086
+        st_expect "(l) symlinked receipt ERRORs" 2 "symlink" $A_ --rev "$C_A" --receipt "$T/link.txt"
+    else
+        printf 'selftest: skip (l) symlinked receipt ERRORs (host cannot create symlinks)\n'
+    fi
 
     # (m1)/(m2) pin ssh-keygen's ACTUAL exit statuses. Measured 2026-09-06:
     # a tampered payload exits 255, not 1. The verifier must therefore treat
