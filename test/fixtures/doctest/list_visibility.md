@@ -1,6 +1,7 @@
 # Doctest listing control
 
-```simple:ignore
+<!--sdoctest:ignore-next-->
+```simple
 assert(false)
 ```
 
