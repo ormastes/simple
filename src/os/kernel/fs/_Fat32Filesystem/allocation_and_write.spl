@@ -103,6 +103,19 @@ impl Fat32Filesystem:
             return Err(EIO)
         Ok(())
 
+    fn _dirent_matches(self, dev: BlockDevice, h: FileHandle, cluster: u32, length: u64) -> bool:
+        """Check on-disk cluster and size before writing or reclaiming clusters."""
+        val result = dev.read_sector(h.dirent_sector)
+        if result.is_err():
+            return false
+        val sec = result.unwrap()
+        val off = h.dirent_offset
+        if off < 0 or off % 32 != 0 or off.to_i64() + 32 > sec.len():
+            return false
+        val first = sec[off + 26].to_u32() | (sec[off + 27].to_u32() << 8u32) | (sec[off + 20].to_u32() << 16u32) | (sec[off + 21].to_u32() << 24u32)
+        val size = sec[off + 28].to_u32() | (sec[off + 29].to_u32() << 8u32) | (sec[off + 30].to_u32() << 16u32) | (sec[off + 31].to_u32() << 24u32)
+        first == cluster and size.to_u64() == length
+
     fn _update_dirent(self, dev: BlockDevice, h: FileHandle) -> Result<(), i32>:
         """Persist first_cluster and file_size into the on-disk directory entry.
 
@@ -143,7 +156,16 @@ impl Fat32Filesystem:
         sec[do_ + 31] = ((fsz >> 24u32) & 0xFFu32).to_u8()
         val wr = dev.write_sector(h.dirent_sector, sec)
         if wr.is_err() or not wr.unwrap():
+            # Refresh cached ownership on confirmed publication, while still
+            # reporting the device error to the caller.
+            if self._dirent_matches(dev, h, h.start_cluster, h.file_size):
+                self._cache_dirent(h, sec)
             return Err(EIO)
+        self._cache_dirent(h, sec)
+        Ok(())
+
+    fn _cache_dirent(self, h: FileHandle, sec: [u8]):
+        val do_ = h.dirent_offset
         # Keep root_dir_data cache coherent.
         # root_dir_data is laid out as contiguous sectors starting at
         # LBA = data_start_sector + (root_cluster - 2) * sectors_per_cluster.
@@ -160,9 +182,9 @@ impl Fat32Filesystem:
         # starting at root_dir_lba.
         val root_dir_lba = self.data_start_sector.to_u64() + (self.root_cluster - 2u32).to_u64() * self.sectors_per_cluster.to_u64()
         if h.dirent_sector < root_dir_lba:
-            return Ok(())
+            return
         if h.dirent_sector >= root_dir_lba + self.sectors_per_cluster.to_u64():
-            return Ok(())
+            return
         val cache_base = ((h.dirent_sector - root_dir_lba) * self.bytes_per_sector.to_u64()).to_i32() + h.dirent_offset
         if cache_base >= 0 and (cache_base + 31) < self.root_dir_data.len():
             self.root_dir_data[cache_base + 20] = sec[do_ + 20]
@@ -173,7 +195,6 @@ impl Fat32Filesystem:
             self.root_dir_data[cache_base + 29] = sec[do_ + 29]
             self.root_dir_data[cache_base + 30] = sec[do_ + 30]
             self.root_dir_data[cache_base + 31] = sec[do_ + 31]
-        Ok(())
 
     fn _write_zero_range(self, dev: BlockDevice, chain: [u32], offset: u64, count: u64) -> Result<(), i32>:
         """Overwrite exactly count bytes with zero without disturbing adjacent bytes."""
@@ -304,6 +325,21 @@ impl Fat32Filesystem:
             candidate = candidate + 1u32
             remaining = remaining - 1u32
 
+        # A prior write may have committed despite EIO. Even an in-place
+        # overwrite must not republish a stale size or zero through new data.
+        val old_start = h.start_cluster
+        val old_size = h.file_size
+        var old_eoc = 0u32
+        if h.dirent_sector != 0u64:
+            if not self._dirent_matches(dev, h, old_start, old_size):
+                return Err(EIO)
+            if original_count > 0 and full_chain.len() > original_count:
+                # Preserve the exact EOC for rollback.
+                val end_entry = self._read_fat_entry(dev, full_chain[original_count - 1])
+                if end_entry.is_err() or end_entry.unwrap() < 0x0FFFFFF8u32:
+                    return Err(EIO)
+                old_eoc = end_entry.unwrap()
+
         # Stage gap and payload bytes before publishing any FAT links.
         # Data I/O failure leaves free entries and the original tail intact.
         # Positioned overwrites of existing bytes are not transactional.
@@ -347,6 +383,14 @@ impl Fat32Filesystem:
         h.file_size = resulting_size
         val update_result = self._update_dirent(dev, h)
         if update_result.is_err():
+            # A lost acknowledgement can mean the new entry is already live.
+            # Require the old cluster and size on disk before detaching anything.
+            if full_chain.len() > original_count and h.dirent_sector != 0u64 and self._dirent_matches(dev, h, old_start, old_size):
+                if original_count > 0:
+                    val detached = self._write_fat_entry(dev, full_chain[original_count - 1], old_eoc)
+                    if detached.is_err():
+                        return Err(EIO)
+                self._release_detached_suffix(dev, full_chain, original_count)
             return Err(update_result.unwrap_err())
         Ok(h)
 

@@ -28,7 +28,7 @@ fat32_alloc_spec -> os
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 16 | 16 | 0 | 0 |
+| 19 | 19 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -599,12 +599,97 @@ g_alloc_io_trace = ""
 g_mirror_primary = []
 ```
 
+#### releases a detached chain after directory refusal
+
+```simple
+# @req REQ-SSPEC-OS
+step("Fail the directory sector write and check the on-disk reference")
+val fs = _make_fs()
+var dev = MockAllocDev.new()
+dev.observe_primary = true
+dev.fault_lba = 48u64
+dev.commit_dirent = false
+g_mirror_primary = _zero_sector()
+g_dirent_image = _zero_sector()
+g_dirent_image[0] = 65u8
+g_alloc_io_trace = ""
+var h = _make_fresh_handle()
+h.dirent_sector = 48u64
+val wr = fs.write_at(dev, h, 0u64, _fill_bytes(0xAAu8, 1))
+assert_true(wr.is_err())
+expect(wr.unwrap_err()).to_equal(-5)
+expect(g_alloc_io_trace).to_equal("WMFM")
+expect(g_dirent_image[26]).to_equal(0u8)
+expect(g_dirent_image[28]).to_equal(0u8)
+expect(_read_fat32_entry(g_mirror_primary, 2u32)).to_equal(_free())
+g_alloc_io_trace = ""
+g_mirror_primary = []
+g_dirent_image = []
+```
+
+#### keeps a published chain after a lost directory acknowledgement
+
+```simple
+# @req REQ-SSPEC-OS
+step("Fail the directory sector write and check the on-disk reference")
+val fs = _make_fs()
+var dev = MockAllocDev.new()
+dev.observe_primary = true
+dev.fault_lba = 48u64
+dev.commit_dirent = true
+g_mirror_primary = _zero_sector()
+g_dirent_image = _zero_sector()
+g_dirent_image[0] = 65u8
+g_alloc_io_trace = ""
+var h = _make_fresh_handle()
+h.dirent_sector = 48u64
+val wr = fs.write_at(dev, h, 0u64, _fill_bytes(0xAAu8, 1))
+assert_true(wr.is_err())
+expect(wr.unwrap_err()).to_equal(-5)
+expect(g_alloc_io_trace).to_equal("WMF")
+expect(g_dirent_image[26]).to_equal(2u8)
+expect(g_dirent_image[28]).to_equal(1u8)
+expect(_read_fat32_entry(g_mirror_primary, 2u32)).to_equal(_eoc())
+g_alloc_io_trace = ""
+g_mirror_primary = []
+g_dirent_image = []
+```
+
+#### rejects a stale size before overwriting within an existing cluster
+
+```simple
+# @req REQ-SSPEC-OS
+step("Reuse a one-byte handle after the directory grew to two bytes")
+val fs = _make_fs()
+var dev = MockAllocDev.new()
+dev.observe_primary = true
+dev.fault_lba = 48u64
+g_mirror_primary = _fat_put(_zero_sector(), 2u32, _eoc())
+g_dirent_image = _zero_sector()
+g_dirent_image[0] = 65u8
+g_dirent_image[26] = 2u8
+g_dirent_image[28] = 2u8
+g_alloc_io_trace = ""
+var h = _make_fresh_handle()
+h.dirent_sector = 48u64
+h.start_cluster = 2u32
+h.current_cluster = 2u32
+h.file_size = 1u64
+val wr = fs.write_at(dev, h, 0u64, _fill_bytes(0xAAu8, 1))
+assert_true(wr.is_err())
+expect(wr.unwrap_err()).to_equal(-5)
+expect(g_alloc_io_trace).to_equal("")
+expect(g_dirent_image[28]).to_equal(2u8)
+g_mirror_primary = []
+g_dirent_image = []
+```
+
 ## Scenario Summary
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 16 |
-| Active scenarios | 16 |
+| Total scenarios | 19 |
+| Active scenarios | 19 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
