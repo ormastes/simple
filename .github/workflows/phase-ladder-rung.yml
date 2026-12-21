@@ -526,6 +526,8 @@ jobs:
             # supervisor reaps them and retains a receipt on timeout.
             # The existing host memory/disk floors still request early cleanup.
             mem_log=build/ladder/evidence/mem.log
+            progress_window_bytes=2097152
+            hir_progress_pattern='done=[0-9]* total=[0-9]*'
             floor_kb=${LADDER_MEM_FLOOR_KB:-1572864}
             # Root fs floor: leaves room for the artifact steps to stage uploads.
             disk_floor_kb=${LADDER_DISK_FLOOR_KB:-2097152}
@@ -627,8 +629,13 @@ jobs:
                 memp60=$(awk '/^full/{print $3}' /proc/pressure/memory 2>/dev/null | cut -d= -f2)
                 psi60=${memp60%%.*}; psi60=${psi60:-0}
                 swap_used=$((stotal - sfree))
-                unit=$(tail -c 2097152 build/ladder/evidence/step.log 2>/dev/null | grep -ao '^\[unit-tldr\] unit=[^ ]*' | tail -1 | cut -d= -f2)
-                line="$(date -u +%H:%M:%S) root_free_kb=$root_free mnt_free_kb=${mnt_free:-0} swap_used_kb=$swap_used load=$load io_full_avg10=$iop cpu_some_avg10=$cpup mem_full_avg10=$memp10 mem_full_avg60=$memp60 unit=$unit avail_kb=$avail swapfree_kb=$sfree build_rss_kb=$rss build_swap_kb=$swp peak_rss_kb=$peak_rss peak_swap_kb=$peak_swap min_headroom_kb=$min_avail top=[$top] hir=$(grep -o 'done=[0-9]* total=[0-9]*' build/ladder/evidence/step.log 2>/dev/null | tail -1)"
+                unit=$(tail -c "$progress_window_bytes" build/ladder/evidence/step.log 2>/dev/null | grep -ao '^\[unit-tldr\] unit=[^ ]*' | tail -1 | cut -d= -f2)
+                sample_time=$(date -u +%H:%M:%S)
+                # Quiet phases can leave the last HIR progress token before the suffix.
+                if ! hir=$(tail -c "$progress_window_bytes" build/ladder/evidence/step.log 2>/dev/null | grep -o "$hir_progress_pattern" 2>/dev/null | tail -1) || [ -z "$hir" ]; then
+                  hir=$(grep -o "$hir_progress_pattern" build/ladder/evidence/step.log 2>/dev/null | tail -1)
+                fi
+                line="$sample_time root_free_kb=$root_free mnt_free_kb=${mnt_free:-0} swap_used_kb=$swap_used load=$load io_full_avg10=$iop cpu_some_avg10=$cpup mem_full_avg10=$memp10 mem_full_avg60=$memp60 unit=$unit avail_kb=$avail swapfree_kb=$sfree build_rss_kb=$rss build_swap_kb=$swp peak_rss_kb=$peak_rss peak_swap_kb=$peak_swap min_headroom_kb=$min_avail top=[$top] hir=$hir"
                 echo "$line" >> "$mem_log"
                 { echo "=== $(date -u +%H:%M:%S)"; cat /proc/meminfo; df -h / /mnt 2>/dev/null || df -h /; } >> build/ladder/evidence/meminfo.log
                 echo "[mem] $line"
