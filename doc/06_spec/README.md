@@ -16,7 +16,7 @@ Use the guides for the supported language surface and the specification manuals 
 The [executable test tree](../../test/README.md) owns SSpec scenario source. The generated manuals in this directory mirror the test tree by level, including [unit](01_unit), [integration](02_integration), [system](03_system), [smoke](04_smoke), and [performance](05_perf). [Formal verification artifacts](00_formal_verification) describe the specific models and claims they check.
 
 The [reviewed example inventory](../../config/traceability/language-reference-examples.sdn)
-lists 42 authored examples from the quick reference, syntax guide, and type
+lists 43 authored examples from the quick reference, syntax guide, and type
 system guide. Run the [focused interpreter command](../03_plan/language/language_reference_acceptance_completion.md#markdown-extraction-measurement)
 in a clean candidate checkout with its admitted full CLI. The lane requires
 a fresh passing receipt for each listed example on that interpreter.
