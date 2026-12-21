@@ -72,6 +72,101 @@ blob_exists() {
     fi
 }
 
+policy_file_kind() (
+    policy_rev="$1"
+    policy_path="config/traceability/policy.sdn"
+    if [ "$policy_rev" = WORKTREE ]; then
+        policy_file="$REPO_DIR/$policy_path"
+        for policy_parent in "$REPO_DIR/config" "$REPO_DIR/config/traceability"; do
+            if [ -L "$policy_parent" ] || { [ -e "$policy_parent" ] && [ ! -d "$policy_parent" ]; }; then
+                echo other
+                exit 0
+            fi
+        done
+        if [ -L "$policy_file" ]; then
+            echo other
+        elif [ -f "$policy_file" ]; then
+            echo regular
+        elif [ -e "$policy_file" ]; then
+            echo other
+        else
+            echo missing
+        fi
+        exit 0
+    fi
+
+    if [ "$policy_rev" = INDEX ]; then
+        policy_entry=$(git -C "$REPO_DIR" ls-files --stage -- "$policy_path") || exit 1
+        policy_object=":$policy_path"
+    else
+        policy_entry=$(git -C "$REPO_DIR" ls-tree "$policy_rev" -- "$policy_path") || exit 1
+        policy_object="$policy_rev:$policy_path"
+    fi
+    if [ -z "$policy_entry" ]; then
+        if [ "$policy_rev" != INDEX ]; then
+            for policy_parent in config config/traceability; do
+                policy_parent_entry=$(git -C "$REPO_DIR" ls-tree "$policy_rev" -- "$policy_parent") || exit 1
+                case "$policy_parent_entry" in
+                    '') break ;;
+                    '040000 tree '*) ;;
+                    *) echo other; exit 0 ;;
+                esac
+            done
+        fi
+        echo missing
+    elif printf '%s\n' "$policy_entry" | awk -F '\t' -v path="$policy_path" -v rev="$policy_rev" '
+        $2 == path {
+            split($1, meta, " ")
+            if ((meta[1] == "100644" || meta[1] == "100755") &&
+                (rev == "INDEX" ? meta[3] == "0" : meta[2] == "blob")) regular++
+        }
+        END { exit !(NR == 1 && regular == 1) }
+    '; then
+        if [ "$policy_rev" = INDEX ]; then
+            # ls-files also reports intent-to-add entries. Check committable content against an empty tree.
+            policy_empty_tree=$(git -C "$REPO_DIR" hash-object -t tree --stdin < /dev/null) || exit 1
+            policy_staged=$(git -C "$REPO_DIR" diff --cached --ita-invisible-in-index --no-renames --name-only \
+                "$policy_empty_tree" -- "$policy_path") || exit 1
+            if [ "$policy_staged" != "$policy_path" ]; then
+                echo missing
+                exit 0
+            fi
+        fi
+        policy_type=$(git -C "$REPO_DIR" cat-file -t "$policy_object") || exit 1
+        if [ "$policy_type" = blob ]; then
+            echo regular
+        else
+            echo other
+        fi
+    else
+        echo other
+    fi
+)
+
+require_policy_file() {
+    if ! _policy_kind=$(policy_file_kind "$1"); then
+        emit_diag "TRACE-EVIDENCE" "config/traceability/policy.sdn" "R-TRACE-READ" \
+            "Could not inspect $2 policy in $1" "restore access to the policy snapshot"
+        return 2
+    fi
+    case "$_policy_kind" in
+        regular) return 0 ;;
+        missing)
+            if [ "$2" = BASE ]; then
+                echo "trace-enforce-gate: NOTE — BASE lacks config/traceability/policy.sdn (first introduction)"
+                return 0
+            fi
+            emit_diag "TRACE-EVIDENCE" "config/traceability/policy.sdn" "R-POLICY-MISSING" \
+                "Candidate policy config/traceability/policy.sdn is missing" "restore policy.sdn"
+            ;;
+        other)
+            emit_diag "TRACE-EVIDENCE" "config/traceability/policy.sdn" "R-POLICY-KIND" \
+                "$2 policy config/traceability/policy.sdn must be a regular file" "restore policy.sdn as a regular file"
+            ;;
+    esac
+    return 2
+}
+
 emit_diag() {
     _code="$1"
     _path="$2"
@@ -350,13 +445,9 @@ evaluate_structural_snapshot() {
     fi
 
     # Keep the bootstrap case where the candidate first introduces the policy.
-    if ! blob_exists "$_head_rev" "config/traceability/policy.sdn"; then
-        emit_diag "TRACE-EVIDENCE" "config/traceability/policy.sdn" "R-POLICY-MISSING" \
-            "Candidate policy config/traceability/policy.sdn is missing" "restore policy.sdn"
-        return 2
-    fi
-    if [ -n "$_base_rev" ] && ! blob_exists "$_base_rev" "config/traceability/policy.sdn"; then
-        echo "trace-enforce-gate: NOTE — BASE lacks config/traceability/policy.sdn (first introduction)"
+    require_policy_file "$_head_rev" Candidate || return 2
+    if [ -n "$_base_rev" ]; then
+        require_policy_file "$_base_rev" BASE || return 2
     fi
 
     _rc=0
@@ -559,6 +650,9 @@ run_selftest() {
     # Case 5: Missing BASE policy when HEAD also lacks policy.sdn -> exit 2 (incomplete).
     git -C "$_tmp" checkout -q "$_base"
     git -C "$_tmp" rm -q config/traceability/policy.sdn
+    mkdir -p "$_tmp/config/traceability"
+    printf 'fixture: true\n' > "$_tmp/config/traceability/fixture.sdn"
+    git -C "$_tmp" add config/traceability/fixture.sdn
     git -C "$_tmp" commit -q -m "no policy"
     _no_pol=$(git -C "$_tmp" rev-parse HEAD)
     printf '# Clean update\n' > "$_tmp/doc/05_design/queue_ctrl.md"
@@ -582,6 +676,76 @@ run_selftest() {
     _out6=$(sh "$0" --repo "$_tmp" --range "$_no_pol..HEAD")
     echo "$_out6" | grep -q "first introduction"
     echo "$_out6" | grep -q "trace-enforce-gate: PASS"
+
+    # A directory cannot stand in for the mandatory policy in any candidate snapshot.
+    git -C "$_tmp" checkout -q --detach "$_base"
+    _policy_fixture_path=config/traceability/policy.sdn
+    _wrong_policy_diag="rule=R-POLICY-KIND msg=\"Candidate policy $_policy_fixture_path must be a regular file\""
+    rm "$_tmp/$_policy_fixture_path"
+    mkdir "$_tmp/$_policy_fixture_path"
+    printf 'schema: "simple.trace-policy/v1"\n' > "$_tmp/$_policy_fixture_path/member.sdn"
+    expect_trace_failure 2 "$_wrong_policy_diag" --worktree
+    git -C "$_tmp" add -A
+    expect_trace_failure 2 "$_wrong_policy_diag" --staged
+    git -C "$_tmp" commit -qm "replace policy with directory"
+    _wrong_policy=$(git -C "$_tmp" rev-parse HEAD)
+    expect_trace_failure 2 "$_wrong_policy_diag" --range "$_base..$_wrong_policy"
+    expect_trace_failure 2 "$_wrong_policy_diag" --ref "$_wrong_policy"
+
+    git -C "$_tmp" checkout -q --detach "$_base"
+    git -C "$_tmp" merge -q --no-ff --no-edit "$_wrong_policy"
+    _wrong_policy_merge=$(git -C "$_tmp" rev-parse HEAD)
+    (
+        export GITHUB_SHA="$_wrong_policy_merge"
+        export GITHUB_EVENT_NAME=pull_request BASE_SHA="$_base" HEAD_SHA="$_wrong_policy"
+        expect_trace_failure 2 "$_wrong_policy_diag" --github-event
+        export GITHUB_EVENT_NAME=merge_group QUEUE_BASE_SHA="$_base" QUEUE_HEAD_SHA="$_wrong_policy_merge"
+        expect_trace_failure 2 "$_wrong_policy_diag" --github-event
+    )
+
+    printf 'Unrelated fixture\n' > "$_tmp/README.md"
+    _skip_policy=$(sh "$0" --repo "$_tmp" --worktree)
+    printf '%s\n' "$_skip_policy" | grep -Fq 'fast-path skip (0 governed paths, 0 docs read)'
+    rm "$_tmp/README.md"
+    git -C "$_tmp" checkout -q --detach "$_wrong_policy"
+    rm "$_tmp/$_policy_fixture_path/member.sdn"
+    rmdir "$_tmp/$_policy_fixture_path"
+    printf 'schema: "simple.trace-policy/v1"\n' > "$_tmp/$_policy_fixture_path"
+    expect_trace_failure 2 "rule=R-POLICY-KIND msg=\"BASE policy $_policy_fixture_path must be a regular file\"" --worktree
+
+    # Use Git's symlink mode to test the index on hosts without symlink support.
+    git -C "$_tmp" checkout -q --detach -f "$_base"
+    _policy_link=$(printf 'other-policy.sdn' | git -C "$_tmp" hash-object -w --stdin)
+    git -C "$_tmp" update-index --cacheinfo "120000,$_policy_link,$_policy_fixture_path"
+    expect_trace_failure 2 "$_wrong_policy_diag" --staged
+    git -C "$_tmp" reset -q HEAD -- "$_policy_fixture_path"
+
+    # An obstructed BASE path is different from a missing policy under regular directories.
+    _base_policy_diag="rule=R-POLICY-KIND msg=\"BASE policy $_policy_fixture_path must be a regular file\""
+    git -C "$_tmp" rm -q "$_policy_fixture_path"
+    mkdir -p "$_tmp/config"
+    printf 'fixture\n' > "$_tmp/config/traceability"
+    git -C "$_tmp" add config/traceability
+    git -C "$_tmp" commit -qm "replace policy directory with regular file"
+    expect_trace_failure 2 "$_base_policy_diag" --range "HEAD..$_base"
+    git -C "$_tmp" checkout -q --detach "$_base"
+    git -C "$_tmp" rm -q "$_policy_fixture_path"
+    git -C "$_tmp" update-index --add --cacheinfo "120000,$_policy_link,config"
+    git -C "$_tmp" commit -qm "replace configuration directory with symlink"
+    expect_trace_failure 2 "$_base_policy_diag" --range "HEAD..$_base"
+
+    git -C "$_tmp" checkout -q --detach -f "$_no_pol"
+    printf 'schema: "simple.trace-policy/v1"\n' > "$_tmp/$_policy_fixture_path"
+    git -C "$_tmp" add -N "$_policy_fixture_path"
+    printf '# Governed staged change\n' > "$_tmp/doc/05_design/queue_ctrl.md"
+    git -C "$_tmp" add doc/05_design/queue_ctrl.md
+    expect_trace_failure 2 'rule=R-POLICY-MISSING' --staged
+    git -C "$_tmp" add "$_policy_fixture_path"
+    _staged_policy=$(sh "$0" --repo "$_tmp" --staged)
+    printf '%s\n' "$_staged_policy" | grep -Fq 'first introduction'
+    printf '%s\n' "$_staged_policy" | grep -Fq 'trace-enforce-gate: PASS'
+    git -C "$_tmp" commit -qm "introduce staged policy"
+    echo "PASS — mandatory policy kind across worktree, index, commit and event snapshots"
 
     # Case 7: .spl string literal "PROV-fixture-0001" passes, while # @req PROV-agt1-0001 fails (exit 1).
     git -C "$_tmp" checkout -q "$_base"
