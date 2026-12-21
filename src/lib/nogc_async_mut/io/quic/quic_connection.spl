@@ -10,7 +10,7 @@ use std.io.quic.quic_stream.{QuicStream, StreamState, StreamEvent}
 use std.io.quic.quic_crypto.{
     QuicCryptoState, QuicEncryptionLevel, QuicTlsState, QuicPacketKeys,
     derive_initial_secrets, crypto_buffer_append_checked,
-    extract_raw_handshake_messages
+    extract_raw_handshake_messages, quic_pn_replay_check
 }
 use std.io.quic.quic_cert_verify.{QuicUnixTime}
 use std.io.quic.quic_tls13.{
@@ -262,8 +262,8 @@ class QuicConnection:
                 val lh_type = (first >> 4) & 0x03
                 if lh_type == 0x00:
                     level = QuicEncryptionLevel.Initial
-                    # First client Initial may arrive before server knows DCID
-                    if self.is_server and self.crypto.client_initial_keys.is_none():
+                    # First client Initial may arrive before server knows DCID (Initial state only!)
+                    if self.is_server and self.state == QuicConnectionState.Initial and self.crypto.client_initial_keys.is_none():
                         match parse_quic_header(_qconn_slice(data, offset, data.len() - offset)):
                             case Ok(h):
                                 val (ck, sk) = derive_initial_secrets(h.dest_conn_id)
@@ -290,9 +290,21 @@ class QuicConnection:
                 case Err(_):
                     break
                 case Ok(pkt):
+                    val cur_mask = if _qconn_level_is_initial(level):
+                        self.crypto.initial_pn_mask
+                    elif _qconn_level_is_hs(level):
+                        self.crypto.handshake_pn_mask
+                    else:
+                        self.crypto.app_pn_mask
+                    val (pn_ok, new_lpn, new_mask) = quic_pn_replay_check(largest_pn, cur_mask, pkt.packet_number)
+                    if not pn_ok:
+                        if pkt.total_len <= 0:
+                            break
+                        offset = offset + pkt.total_len
+                        continue
                     if _qconn_level_is_initial(level):
-                        if pkt.packet_number > self.crypto.initial_largest_pn:
-                            self.crypto.initial_largest_pn = pkt.packet_number
+                        self.crypto.initial_largest_pn = new_lpn
+                        self.crypto.initial_pn_mask = new_mask
                         if self.remote_conn_id.len() == 0 and pkt.src_conn_id.len() > 0:
                             self.remote_conn_id = pkt.src_conn_id
                         if self.is_server and self.state == QuicConnectionState.Initial:
@@ -304,11 +316,15 @@ class QuicConnection:
                                 tm.cfg.expected_peer_cid = pkt.src_conn_id
                                 self.tls = tm
                     elif _qconn_level_is_hs(level):
-                        if pkt.packet_number > self.crypto.handshake_largest_pn:
-                            self.crypto.handshake_largest_pn = pkt.packet_number
+                        self.crypto.handshake_largest_pn = new_lpn
+                        self.crypto.handshake_pn_mask = new_mask
+                        # RFC 9001 §4.9.1: server discards Initial keys on first authenticated Handshake packet
+                        if self.is_server:
+                            self.crypto.client_initial_keys = None
+                            self.crypto.server_initial_keys = None
                     else:
-                        if pkt.packet_number > self.crypto.app_largest_pn:
-                            self.crypto.app_largest_pn = pkt.packet_number
+                        self.crypto.app_largest_pn = new_lpn
+                        self.crypto.app_pn_mask = new_mask
 
                     if now_ms > 0:
                         self.last_activity_ms = now_ms
@@ -463,6 +479,10 @@ class QuicConnection:
                     self.crypto.handshake_pn = self.crypto.handshake_pn + 1
                     self.outgoing_packets.push(pkt)
                     actions.push(QuicAction.SendPacket(data: pkt, addr: self.peer_addr))
+                    # RFC 9001 §4.9.1: client discards Initial keys when sending first Handshake packet
+                    if not self.is_server:
+                        self.crypto.client_initial_keys = None
+                        self.crypto.server_initial_keys = None
 
     me _process_frames_at_level(level: QuicEncryptionLevel, data: [u8]) -> [QuicAction]:
         var actions: [QuicAction] = []
@@ -487,6 +507,10 @@ class QuicConnection:
                             actions.push(QuicAction.ConnectionClosed(reason: "HANDSHAKE_DONE outside 1-RTT"))
                             break
                         self.handshake_done_recv = true
+                        # RFC 9001 §4.9.2: client discards Handshake keys on HANDSHAKE_DONE
+                        if not self.is_server:
+                            self.crypto.client_handshake_keys = None
+                            self.crypto.server_handshake_keys = None
                     elif ft == QUIC_FRAME_CRYPTO:
                         if _qconn_level_is_app(level):
                             self.cancel()
@@ -635,6 +659,10 @@ class QuicConnection:
                     actions.push(QuicAction.KeysReady(level: QuicEncryptionLevel.Application))
                 if step.handshake_complete:
                     self.state = QuicConnectionState.Connected
+                    if self.is_server:
+                        # RFC 9001 §4.9.2: server discards Handshake keys on handshake confirmation
+                        self.crypto.client_handshake_keys = None
+                        self.crypto.server_handshake_keys = None
                     if self.is_server and not self.handshake_done_sent and self.crypto.server_app_keys.is_some():
                         val done_pkt = protect_quic_short_packet(
                             self.remote_conn_id, self.crypto.app_pn,
@@ -661,10 +689,15 @@ class QuicConnection:
                 self.crypto.handshake_crypto_buf = []
                 self.crypto.initial_crypto_consumed = 0
                 self.crypto.handshake_crypto_consumed = 0
+                self.crypto.client_initial_keys = None
+                self.crypto.server_initial_keys = None
                 self.crypto.client_handshake_keys = None
                 self.crypto.server_handshake_keys = None
                 self.crypto.client_app_keys = None
                 self.crypto.server_app_keys = None
+                self.crypto.handshake_secret = []
+                self.crypto.client_hs_traffic_secret = []
+                self.crypto.server_hs_traffic_secret = []
                 self.tls = None
                 self.outgoing_packets = []
                 true

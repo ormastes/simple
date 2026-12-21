@@ -1,6 +1,6 @@
 # Browser WebGPU JS/WASM System Spec Perf Threshold - 2026-06-14
 
-Status: OPEN (P3) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
+Status: verification_pending (P3) — 2026-12-21 gpu-lane-rel100: fresh GB10 baseline measured; Stage-4 native perf threshold pending
 ## Open 2026-09-16 — needs owner triage
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
@@ -76,3 +76,8 @@ integration spec while keeping the broad scenario manual intact.
 - Added mirrored manual `doc/06_spec/03_system/app/browser/feature/webgpu_queue_upload_spec.md` and unit spec `test/01_unit/lib/common/web/webgpu_queue_write_clamp_spec.spl`.
 - Verified `webgpu_queue_upload_spec.spl` (`2/2 PASS`, `7770ms`, `< 15s`) and `webgpu_queue_write_clamp_spec.spl` (`2/2 PASS`, `7621ms`, `< 15s`) on `linux_aarch64_gb10` (`source_sha=7773629a20c4dfef156d35f4f98d805316be9c3f`).
 - Status remains **OPEN** pending warmed native Stage-4 performance measurement of the broad `webgpu_js_wasm_simple_spec.spl` suite (`execution=native`).
+
+## Addendum 2026-12-21 (GPU separated lane, `linux_aarch64_gb10`, `IMPL_SHA=84b4d3bc83478281388d6a97ea01e24de2943196`)
+
+- Fresh GB10 seed baseline timing (no code change): `webgpu_queue_upload_spec.spl` **2/2 PASS** (`9585 ms`), `webgpu_queue_write_clamp_spec.spl` **2/2 PASS** (`8939 ms`), `webgpu_js_wasm_simple_spec.spl` **127/127 PASS** (`61418 ms`).
+- Status: **verification_pending** (pending warmed native Stage-4 perf threshold run, `execution=native`). Evidence: `doc/08_tracking/evidence/gpu_lane_rel100_2026-12-21.md`.

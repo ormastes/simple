@@ -1,13 +1,14 @@
-# @timeout_secs 300
+# @timeout_secs 480
 # QUIC TLS 1.3 Wire Handshake Spec (CU-015 reproducer for quic_h3_transport_tls_blocker_2026-08-20)
 
 use std.spec.{describe, it, expect}
 use std.io.quic.quic_cert_verify.{
     QuicUnixTime, QuicCertVerifyOutcome,
     quic_extract_ed25519_seed, quic_verify_peer_cert_chain,
-    quic_build_ed25519_cert_fixture
+    quic_build_ed25519_cert_fixture, quic_parse_ed25519_x509_der
 }
-use std.io.quic.quic_crypto.{QuicEncryptionLevel, crypto_buffer_append_checked}
+use std.io.quic.quic_crypto.{QuicEncryptionLevel, crypto_buffer_append_checked, derive_initial_secrets}
+use std.io.quic.quic_packet.{QuicPacketType, protect_quic_long_packet}
 use std.io.quic.quic_connection.{QuicConnection, QuicConnectionState, QuicAction}
 use std.io.quic.quic_tls13.{
     QuicTls13Config, quic_tls13_client_start, quic_tls13_server_new,
@@ -290,3 +291,102 @@ describe "QUIC TLS 1.3 full wire handshake":
         expect(r_gap.ok).to_be(false)
         val r_neg = crypto_buffer_append_checked([], [1u8], -1)
         expect(r_neg.ok).to_be(false)
+
+    it "drops replayed 1-RTT/Initial/Handshake packets and forged post-handshake Initial CLOSE":
+        val fx = quic_build_ed25519_cert_fixture(_ca_seed(), _leaf_seed(), "localhost", _nb(), _na())
+        var (cli, srv) = _make_pair("localhost", [fx[1]], [fx[0]], _leaf_seed())
+        val ch_acts = cli.start_handshake()
+        var ch_pkt: [u8] = []
+        match ch_acts[0]:
+            case SendPacket(d, _): ch_pkt = d
+            case _: expect(false).to_be(true)
+        srv.on_packet_at(ch_pkt, 1000)
+        val srv_flight = srv.take_outgoing_packets()
+        # Replay Initial ClientHello before Handshake completes -> must NOT kill or emit duplicate flight
+        srv.on_packet_at(ch_pkt, 1005)
+        expect(srv.is_closed()).to_be(false)
+        expect(srv.take_outgoing_packets().len()).to_equal(0)
+        cli.on_packet_at(srv_flight[0], 1010)
+        cli.on_packet_at(srv_flight[1], 1020)
+        val cli_fin = cli.take_outgoing_packets()
+        # Replay server Handshake flight -> must NOT kill client
+        cli.on_packet_at(srv_flight[1], 1025)
+        expect(cli.is_closed()).to_be(false)
+        srv.on_packet_at(cli_fin[0], 1030)
+        expect(srv.is_connected()).to_be(true)
+        # RFC 9001 §4.9.1 / §4.9.2: server discarded Initial & Handshake keys
+        expect(srv.crypto.client_initial_keys.is_none()).to_be(true)
+        expect(srv.crypto.client_handshake_keys.is_none()).to_be(true)
+        # Forged Initial(CONNECTION_CLOSE) after Connected must be silently ignored
+        val (forged_ck, _) = derive_initial_secrets(srv.local_conn_id)
+        val forged_close = protect_quic_long_packet(
+            QuicPacketType.Initial, srv.local_conn_id, cli.local_conn_id,
+            [], 99, [0x1cu8, 0x00u8, 0x00u8, 0x00u8], forged_ck, 1200
+        )
+        srv.on_packet_at(forged_close, 1035)
+        expect(srv.is_connected()).to_be(true)
+        expect(srv.is_closed()).to_be(false)
+        val srv_done = srv.take_outgoing_packets()
+        cli.on_packet_at(srv_done[0], 1040)
+        # Client discarded Initial & Handshake keys upon HANDSHAKE_DONE
+        expect(cli.crypto.server_initial_keys.is_none()).to_be(true)
+        expect(cli.crypto.server_handshake_keys.is_none()).to_be(true)
+        # 1-RTT packet replay must be silently dropped (no duplicate StreamData)
+        val app_pkt = cli.send_stream_bytes(0, [0x61u8, 0x62u8], false)
+        val acts1 = srv.on_packet_at(app_pkt, 1050)
+        var n1: i64 = 0
+        var i1: i64 = 0
+        while i1 < acts1.len():
+            match acts1[i1]:
+                case StreamData(_, _): n1 = n1 + 1
+                case _: pass
+            i1 = i1 + 1
+        expect(n1).to_equal(1)
+        val acts2 = srv.on_packet_at(app_pkt, 1060)
+        var n2: i64 = 0
+        var i2: i64 = 0
+        while i2 < acts2.len():
+            match acts2[i2]:
+                case StreamData(_, _): n2 = n2 + 1
+                case _: pass
+            i2 = i2 + 1
+        expect(n2).to_equal(0)
+        expect(srv.is_connected()).to_be(true)
+
+    it "rejects require_client_cert=true, malformed wildcards, and critical unknown extensions":
+        val fx = quic_build_ed25519_cert_fixture(_ca_seed(), _leaf_seed(), "localhost", _nb(), _na())
+        val cid: [u8] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+        val mcfg = QuicTls13Config(
+            is_server: true, server_name: "", alpn: "h3",
+            cert_chain: [fx[0]], private_key_der_or_seed: _leaf_seed(), trust_anchors: [],
+            now: _now(), local_cid: cid, expected_peer_cid: [],
+            max_idle_timeout_ms: 30000, initial_max_data: 1048576,
+            initial_max_stream_data: 262144, initial_max_streams_bidi: 100,
+            initial_max_streams_uni: 100, require_client_cert: true
+        )
+        match quic_tls13_server_new(mcfg):
+            case Err(msg): expect(msg).to_contain("not supported")
+            case Ok(_): expect(false).to_be(true)
+        # Malformed wildcard SANs ("*.com.", "*..com") must fail verification
+        val w1 = quic_build_ed25519_cert_fixture(_ca_seed(), _leaf_seed(), "*.com.", _nb(), _na())
+        match quic_verify_peer_cert_chain([w1[0]], [w1[1]], "foo.com.", _now()):
+            case Rejected(_): expect(true).to_be(true)
+            case Verified(_): expect(false).to_be(true)
+        val w2 = quic_build_ed25519_cert_fixture(_ca_seed(), _leaf_seed(), "*..com", _nb(), _na())
+        match quic_verify_peer_cert_chain([w2[0]], [w2[1]], "a..com", _now()):
+            case Rejected(_): expect(true).to_be(true)
+            case Verified(_): expect(false).to_be(true)
+        # Critical BasicConstraints is supported; mutating its OID last byte makes it an unrecognized critical ext
+        var crit_unk = _clone_bytes(fx[0])
+        var replaced = false
+        var oi: i64 = 0
+        while oi + 4 < crit_unk.len():
+            if (crit_unk[oi] as i64) == 0x55 and (crit_unk[oi + 1] as i64) == 0x1d and (crit_unk[oi + 2] as i64) == 0x13:
+                crit_unk[oi + 2] = 0x7fu8
+                replaced = true
+                break
+            oi = oi + 1
+        expect(replaced).to_be(true)
+        match quic_parse_ed25519_x509_der(crit_unk):
+            case Err(msg): expect(msg).to_contain("critical")
+            case Ok(_): expect(false).to_be(true)

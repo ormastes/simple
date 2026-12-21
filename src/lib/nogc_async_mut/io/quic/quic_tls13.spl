@@ -209,6 +209,7 @@ fn _qtls_fail(machine: QuicTls13Machine, reason: text) -> (QuicTls13Machine, Qui
     m.stage = QTLS_STAGE_FAILED
     m.tls_state = QuicTlsState.Failed
     m.error = reason
+    m.ephemeral_scalar = []
     m.handshake_secret = []
     m.client_hs_traffic = []
     m.server_hs_traffic = []
@@ -412,6 +413,8 @@ pub fn quic_tls13_client_start(cfg: QuicTls13Config) -> (QuicTls13Machine, QuicT
 
 pub fn quic_tls13_server_new(cfg: QuicTls13Config) -> Result<QuicTls13Machine, text>:
     """Validate server Ed25519 cert/key pair and create server TLS 1.3 machine."""
+    if cfg.require_client_cert:
+        return Err("client certificate authentication not supported")
     if cfg.cert_chain.len() == 0 or cfg.alpn.len() == 0:
         return Err("server cert_chain and ALPN must be non-empty")
     var seed: [u8] = []
@@ -643,7 +646,9 @@ fn _qtls_client_on_cert(machine: QuicTls13Machine, body: [u8], raw: [u8]) -> (Qu
     var m = machine
     if body.len() < 4:
         return _qtls_fail(m, "malformed Certificate message")
-    var pos: i64 = 1 + ((body[0] as i64) & 0xff)
+    if ((body[0] as i64) & 0xff) != 0:
+        return _qtls_fail(m, "unexpected non-empty certificate_request_context")
+    var pos: i64 = 1
     if body.len() - pos < 3 or _qtls_u24_be(body, pos) != body.len() - pos - 3:
         return _qtls_fail(m, "Certificate list length mismatch")
     pos = pos + 3
@@ -659,7 +664,11 @@ fn _qtls_client_on_cert(machine: QuicTls13Machine, body: [u8], raw: [u8]) -> (Qu
         pos = pos + clen
         if body.len() - pos < 2:
             return _qtls_fail(m, "Certificate entry extensions truncated")
-        pos = pos + 2 + _qtls_u16_be(body, pos)
+        val exlen = _qtls_u16_be(body, pos)
+        pos = pos + 2
+        if exlen > body.len() - pos:
+            return _qtls_fail(m, "Certificate entry extensions overshoot")
+        pos = pos + exlen
     match quic_verify_peer_cert_chain(chain, m.cfg.trust_anchors, m.cfg.server_name, m.cfg.now):
         case Rejected(reason): return _qtls_fail(m, "peer certificate rejected: {reason}")
         case Verified(leaf_pub): m.peer_leaf_pub = leaf_pub
@@ -706,6 +715,10 @@ fn _qtls_on_finished(machine: QuicTls13Machine, body: [u8], raw: [u8]) -> (QuicT
         val cfin_raw = _qtls_wrap_hs(TLS_HS_FINISHED, _qtls_finished_mac(m.client_hs_traffic, th_sfin))
         _qtls_append(m.transcript, cfin_raw)
         step.outbound = [QuicTls13FlightChunk(level: QuicEncryptionLevel.Handshake, raw_msg: cfin_raw)]
+    m.ephemeral_scalar = []
+    m.handshake_secret = []
+    m.client_hs_traffic = []
+    m.server_hs_traffic = []
     m.stage = QTLS_STAGE_CONNECTED
     m.tls_state = QuicTlsState.Connected
     (m, step)

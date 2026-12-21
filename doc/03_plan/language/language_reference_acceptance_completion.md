@@ -858,6 +858,37 @@ The verified source archive SHA-256 was
 The artifact manifest SHA-256 was
 `9e0ac3832ee1a022c934d3d47afba6e50d6526a903ecd0d3f0fbdd486454c84d`.
 
+### Windows RV32 debug-module and hart glue simulation
+
+The direct debug-module and hart-glue gate passed on Windows x86-64 with GHDL
+5.1.1 mcode (g91725e47f). The measured source was
+`7d336e2da36ab2dffe007ca62d7fa42b3a4ace12`, tree
+`764ef4371995c557546828231b3f04c832a68fcf`, before this documentation
+update. Run from that checkout with GHDL on PATH and a writable evidence root.
+
+```sh
+run_root=$(mktemp -d "$evidence_dir/hart.XXXXXX")
+HART_E2E_RUN_DIR="$run_root/ghdl" sh src/lib/hardware/debug/run_hart_e2e.shs
+```
+
+GHDL returned zero and reached the terminal marker at 6,215 ns. The six
+ordered checkpoints verified SBA write/readback in fixture memory, a real
+instruction step, resume and re-halt, x10 and x1 readback, full x0–x31
+abstract-command readback, and a second exact instruction step. One startup
+metavalue warning remains in the log. A mocked replay of the passing transcript
+with simulator exit 37 preserved that status and received no PASS credit.
+Zero-exit logs with a missing checkpoint, duplicate terminal marker, or failure
+diagnostic were refused.
+
+The retained evidence under `C:/dev/wt/langref-probes/astra-hart-e2e-2fd4fd92`
+includes the source archive, tool digest and mocked controls. The real log
+SHA-256 is `157702040a8b4f511c15d49496071aa58c2950ea4b62e9864c1645ff00534e45`,
+receipt SHA-256 is `76315866185035c24987c8f6de847521734d2a71e08e03f6563613ed4c0c4e29`,
+and manifest SHA-256 is `2c60b7ea03095dbfbfae2c0c7929dbaa118a6e45973b56a6ac4aa8dc2e00d735`.
+This is direct debug-module and RV32 hart RTL simulation with a deterministic
+instruction fixture. The integrated raw TAP, debugger clients, board, and
+firmware each have separate qualification scope.
+
 ### Linux sealed loader snapshot evidence
 
 The stock private snapshot self-check at release commit
@@ -920,6 +951,47 @@ The standalone pre-open constructor test still requires a source-bound
 native `APP_BIN`. Live Simple rebinding, transactional rollback and
 reclamation of successful snapshots still require their own execution
 evidence.
+
+### Linux generic C exact-loader snapshot lifecycle
+
+At release source `288c36f27da0866e351ef42d711643362a5900bc`, the
+production `runtime_dynload.c` exact admission API passed a C lifecycle
+control on Ubuntu WSL2 Linux x86_64 with Clang 18.1.3 and GNU ld 2.42. Two
+generic C exact admissions coexisted. A thread entered the known-good
+fixture A and waited in its callback while the main thread admitted fixture
+B and called it. B returned 17, then A resumed and returned 42. Both
+`spl_dlclose` calls returned zero after the calls completed.
+
+The process counted its own tagged exact snapshot descriptors at five
+points. It observed 0 before admission, 1 after admitting A, 2 after
+admitting B, 2 after closing B and 2 after closing A. The result matches the
+production policy that retains successful exact snapshots for process
+lifetime. The child exited zero with empty stderr. The timed run took 0.02 s
+and reached 1,344 KiB peak RSS. This receipt covers
+coexisting generic C mappings and the successful snapshot retention
+boundary. Transactional Simple hot-swap, concurrent close, and successful
+in-process snapshot reclamation require separate evidence.
+
+From a checkout containing the replay and fixture sources, run the replay
+with the tested production source revision and a new output directory.
+
+```sh
+sh scripts/check/replay-dynload-exact-lifecycle.shs \
+    288c36f27da0866e351ef42d711643362a5900bc "$fresh_evidence_dir"
+```
+
+The replay selects the production source by commit and records the revision
+of its committed fixture inputs. The retained evidence in
+`C:/dev/wt/langref-probes/dynload-lifecycle-288c36f2` includes the original
+`replay.sh`, both fixture sources, the 16-input source archive, executable,
+provider DSOs, raw logs, and manifests. Its `receipt.sdn` SHA-256 is
+`da6ed0d84fa230a145683a12dbb5e6854dfa57b7e5670e443ec06029aee967ef`.
+The source archive SHA-256 is
+`15a27a70853f81a71a93a24c8e613e47113cce522a058a97e1a108e060f5f715`.
+The output manifest SHA-256 is
+`b231731072aff01783efd951aafa78035d0bd3963b276b956af808c6aec7dd56`.
+The recorded executable SHA-256 is
+`ed77753ead5d11277673fc69a853ae175a2094a26c70bb1a5a9a958988e6937d`.
 
 ### Windows engine2d SIMD and device admission
 

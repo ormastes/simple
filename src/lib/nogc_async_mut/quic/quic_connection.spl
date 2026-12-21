@@ -13,7 +13,8 @@ use std.io.quic.quic_packet.{
 use std.io.quic.quic_stream.{QuicStream, StreamEvent}
 use std.io.quic.quic_crypto.{
     QuicCryptoState, QuicEncryptionLevel, QuicPacketKeys,
-    derive_initial_secrets, crypto_buffer_append_checked, extract_raw_handshake_messages
+    derive_initial_secrets, crypto_buffer_append_checked,
+    extract_raw_handshake_messages, quic_pn_replay_check
 }
 use std.io.quic.quic_cert_verify.{QuicUnixTime}
 use std.io.quic.quic_tls13.{
@@ -194,10 +195,15 @@ fn _qfac_cancel(mut s: _QuicLiveSess):
     s.streams = {}
     s.outgoing = []
     s.tls = None
+    s.crypto.client_initial_keys = None
+    s.crypto.server_initial_keys = None
     s.crypto.client_handshake_keys = None
     s.crypto.server_handshake_keys = None
     s.crypto.client_app_keys = None
     s.crypto.server_app_keys = None
+    s.crypto.handshake_secret = []
+    s.crypto.client_hs_traffic_secret = []
+    s.crypto.server_hs_traffic_secret = []
 
 fn _qfac_emit_flight(mut s: _QuicLiveSess, chunks: [QuicTls13FlightChunk]):
     var ip: [u8] = []
@@ -224,6 +230,9 @@ fn _qfac_emit_flight(mut s: _QuicLiveSess, chunks: [QuicTls13FlightChunk]):
             if pkt.len() > 0:
                 s.crypto.handshake_pn = s.crypto.handshake_pn + 1
                 s.outgoing.push(pkt)
+                if not s.is_server:
+                    s.crypto.client_initial_keys = None
+                    s.crypto.server_initial_keys = None
 
 fn _qfac_proc_crypto(mut s: _QuicLiveSess, level: QuicEncryptionLevel, data: [u8], off: i64):
     val res = if _qfac_is_init(level):
@@ -268,6 +277,9 @@ fn _qfac_proc_crypto(mut s: _QuicLiveSess, level: QuicEncryptionLevel, data: [u8
                 s.crypto.server_app_keys = step.server_app_keys
             if step.handshake_complete:
                 s.established = true
+                if s.is_server:
+                    s.crypto.client_handshake_keys = None
+                    s.crypto.server_handshake_keys = None
                 if s.is_server and not s.handshake_done_sent and s.crypto.server_app_keys.is_some():
                     val dp = protect_quic_short_packet(s.remote_cid, s.crypto.app_pn, [0x1eu8], s.crypto.server_app_keys)
                     if dp.len() > 0:
@@ -276,8 +288,11 @@ fn _qfac_proc_crypto(mut s: _QuicLiveSess, level: QuicEncryptionLevel, data: [u8
                         s.outgoing.push(dp)
         i = i + 1
 
-fn _qfac_feed_sess(mut s: _QuicLiveSess, data: [u8]):
+fn _qfac_feed_sess_at(mut s: _QuicLiveSess, data: [u8], now_ms: i64):
     if s.closed or data.len() == 0:
+        return
+    if now_ms > 0 and s.idle_deadline_ms > 0 and now_ms >= s.idle_deadline_ms:
+        _qfac_cancel(s)
         return
     var offset: i64 = 0
     while offset < data.len():
@@ -295,7 +310,7 @@ fn _qfac_feed_sess(mut s: _QuicLiveSess, data: [u8]):
             val lht = (first >> 4) & 0x03
             if lht == 0x00:
                 level = QuicEncryptionLevel.Initial
-                if s.is_server and s.crypto.client_initial_keys.is_none():
+                if s.is_server and not s.established and s.crypto.client_handshake_keys.is_none() and s.crypto.client_initial_keys.is_none():
                     match parse_quic_header(_qfac_slice(data, offset, data.len() - offset)):
                         case Ok(h):
                             val (ck, sk) = derive_initial_secrets(h.dest_conn_id)
@@ -317,8 +332,20 @@ fn _qfac_feed_sess(mut s: _QuicLiveSess, data: [u8]):
         match unprotect_quic_packet(data, offset, s.local_cid.len(), rx_opt, lpn):
             case Err(_): break
             case Ok(pkt):
+                val cmask = if _qfac_is_init(level):
+                    s.crypto.initial_pn_mask
+                elif _qfac_is_hs(level):
+                    s.crypto.handshake_pn_mask
+                else:
+                    s.crypto.app_pn_mask
+                val (pn_ok, nlpn, nmask) = quic_pn_replay_check(lpn, cmask, pkt.packet_number)
+                if not pn_ok:
+                    if pkt.total_len <= 0: break
+                    offset = offset + pkt.total_len
+                    continue
                 if _qfac_is_init(level):
-                    if pkt.packet_number > s.crypto.initial_largest_pn: s.crypto.initial_largest_pn = pkt.packet_number
+                    s.crypto.initial_largest_pn = nlpn
+                    s.crypto.initial_pn_mask = nmask
                     if s.remote_cid.len() == 0 and pkt.src_conn_id.len() > 0: s.remote_cid = pkt.src_conn_id
                     if s.tls.is_some():
                         var tm = s.tls
@@ -326,9 +353,16 @@ fn _qfac_feed_sess(mut s: _QuicLiveSess, data: [u8]):
                             tm.cfg.expected_peer_cid = pkt.src_conn_id
                             s.tls = tm
                 elif _qfac_is_hs(level):
-                    if pkt.packet_number > s.crypto.handshake_largest_pn: s.crypto.handshake_largest_pn = pkt.packet_number
+                    s.crypto.handshake_largest_pn = nlpn
+                    s.crypto.handshake_pn_mask = nmask
+                    if s.is_server:
+                        s.crypto.client_initial_keys = None
+                        s.crypto.server_initial_keys = None
                 else:
-                    if pkt.packet_number > s.crypto.app_largest_pn: s.crypto.app_largest_pn = pkt.packet_number
+                    s.crypto.app_largest_pn = nlpn
+                    s.crypto.app_pn_mask = nmask
+                if now_ms > 0 and s.max_idle_ms > 0:
+                    s.idle_deadline_ms = now_ms + s.max_idle_ms
                 var pos: i64 = 0
                 while pos < pkt.payload.len():
                     match quic_varint_decode(pkt.payload, pos):
@@ -336,8 +370,15 @@ fn _qfac_feed_sess(mut s: _QuicLiveSess, data: [u8]):
                         case Ok(tr):
                             val ft = tr.value
                             pos = pos + tr.consumed
-                            if ft == 0x00 or ft == 0x01 or ft == 0x1e:
+                            if ft == 0x00 or ft == 0x01:
                                 pass
+                            elif ft == 0x1e:
+                                if not _qfac_is_app(level):
+                                    _qfac_cancel(s)
+                                    break
+                                if not s.is_server:
+                                    s.crypto.client_handshake_keys = None
+                                    s.crypto.server_handshake_keys = None
                             elif ft == 0x1c or ft == 0x1d:
                                 _qfac_cancel(s)
                                 break
@@ -385,11 +426,13 @@ fn _qfac_feed_sess(mut s: _QuicLiveSess, data: [u8]):
                                             flen = r.value
                                             pos = pos + r.consumed
                                         case Err(_): break
-                                if flen < 0 or flen > 65536 or flen > pkt.payload.len() - pos:
+                                if flen < 0 or flen > 65536 or flen > pkt.payload.len() - pos or soff > 65536 - flen:
                                     break
                                 val fdata = _qfac_slice(pkt.payload, pos, flen)
                                 pos = pos + flen
                                 if not s.streams.contains(sid):
+                                    if s.streams.len() >= 100:
+                                        break
                                     s.streams[sid] = QuicStream.create(sid, 65536)
                                 var st = s.streams[sid]
                                 st.receive_data(fdata, soff)
@@ -405,8 +448,10 @@ fn _qfac_feed_sess(mut s: _QuicLiveSess, data: [u8]):
                     break
                 offset = offset + pkt.total_len
 
+fn _qfac_feed_sess(mut s: _QuicLiveSess, data: [u8]):
+    _qfac_feed_sess_at(s, data, 0)
+
 fn _qfac_sync(h: i64, s: _QuicLiveSess) -> QuicConnection:
-    _QNEXT = _QNEXT + 1
     _QSESS[h] = s
     QuicConnection { handle: h, is_server: s.is_server, established: s.established, closed: s.closed }
 

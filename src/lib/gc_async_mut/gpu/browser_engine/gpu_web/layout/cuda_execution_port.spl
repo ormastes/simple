@@ -1,4 +1,4 @@
-"""CUDA execution port for the first exact browser layout slice."""
+"""CUDA execution port for the exact browser layout slice."""
 
 use std.common.structural.layout.{
     LAYOUT_LENGTH_AUTO,
@@ -26,25 +26,99 @@ use std.gc_async_mut.cuda.{
     CUDA_SUCCESS, cuda_memcpy_dtoh, cuda_memcpy_htod
 }
 use std.gc_async_mut.gpu.engine2d.cuda_session.{CudaSession}
+use std.nogc_sync_mut.io.time_ops.{time_now_nanos}
 use std.nogc_sync_mut.ptr.raw.{
     raw_alloc, raw_free, raw_read_i32, raw_write_i64,
     raw_write_u32s_checksum
 }
 
 val WEB_CUDA_LAYOUT_BLOCK_SIZE: i64 = 256
-val WEB_CUDA_LAYOUT_INPUT_WORDS: i64 = 13
+val WEB_CUDA_LAYOUT_INPUT_WORDS: i64 = 19
 val WEB_CUDA_LAYOUT_OUTPUT_WORDS: i64 = 5
 val WEB_CUDA_LAYOUT_OVERFLOW_WORDS: i64 = 7
 val WEB_CUDA_LAYOUT_ARG_BYTES: i64 = 40
 
+class _CudaLayoutBuffers:
+    module_loaded: bool
+    device_input: i64
+    device_tracks: i64
+    device_output: i64
+    device_overflow: i64
+    host_input: i64
+    host_tracks: i64
+    host_output: i64
+    host_overflow: i64
+    values_ptr: i64
+    args_ptr: i64
+    input_cap: i64
+    track_cap: i64
+    output_cap: i64
+    overflow_cap: i64
+
 class CudaLayoutExecutionPort:
     oracle_boxes: [LayoutBox]
+    cached: bool
+    session: CudaSession
+    buffers: _CudaLayoutBuffers
+
+    me set_oracle_boxes(oracle_boxes: [LayoutBox]):
+        self.oracle_boxes = oracle_boxes
+
+    me shutdown():
+        _web_cuda_layout_free_buffers(self.session, self.buffers)
+        self.session.shutdown()
+
+fn _web_cuda_layout_empty_buffers() -> _CudaLayoutBuffers:
+    _CudaLayoutBuffers(
+        module_loaded: false,
+        device_input: 0,
+        device_tracks: 0,
+        device_output: 0,
+        device_overflow: 0,
+        host_input: 0,
+        host_tracks: 0,
+        host_output: 0,
+        host_overflow: 0,
+        values_ptr: 0,
+        args_ptr: 0,
+        input_cap: 0,
+        track_cap: 0,
+        output_cap: 0,
+        overflow_cap: 0
+    )
+
+fn _web_cuda_layout_free_buffers(session: CudaSession, buf: _CudaLayoutBuffers):
+    if buf.device_input > 0: session.free(buf.device_input)
+    if buf.device_tracks > 0: session.free(buf.device_tracks)
+    if buf.device_output > 0: session.free(buf.device_output)
+    if buf.device_overflow > 0: session.free(buf.device_overflow)
+    if buf.host_input != 0: raw_free(buf.host_input, buf.input_cap)
+    if buf.host_tracks != 0: raw_free(buf.host_tracks, buf.track_cap)
+    if buf.host_output != 0: raw_free(buf.host_output, buf.output_cap)
+    if buf.host_overflow != 0: raw_free(buf.host_overflow, buf.overflow_cap)
+    if buf.values_ptr != 0: raw_free(buf.values_ptr, WEB_CUDA_LAYOUT_ARG_BYTES)
+    if buf.args_ptr != 0: raw_free(buf.args_ptr, WEB_CUDA_LAYOUT_ARG_BYTES)
+    buf.device_input = 0
+    buf.device_tracks = 0
+    buf.device_output = 0
+    buf.device_overflow = 0
+    buf.host_input = 0
+    buf.host_tracks = 0
+    buf.host_output = 0
+    buf.host_overflow = 0
+    buf.values_ptr = 0
+    buf.args_ptr = 0
+    buf.input_cap = 0
+    buf.track_cap = 0
+    buf.output_cap = 0
+    buf.overflow_cap = 0
+    buf.module_loaded = false
 
 fn _web_cuda_layout_ptx() -> text:
-    ".version 7.0\n.target sm_52\n.address_size 64\n\n.visible .entry web_layout_fixed_children(\n    .param .u64 input,\n    .param .u64 tracks,\n    .param .u64 output,\n    .param .u32 count\n) {\n    .reg .pred %p<8>;\n    .reg .b32 %r<32>;\n    .reg .b64 %rd<12>;\n    mov.u32 %r0, %ctaid.x;\n    mov.u32 %r1, %ntid.x;\n    mov.u32 %r2, %tid.x;\n    mad.lo.u32 %r3, %r0, %r1, %r2;\n    ld.param.u32 %r4, [count];\n    setp.ge.u32 %p0, %r3, %r4;\n    @%p0 bra done;\n    ld.param.u64 %rd0, [input];\n    ld.param.u64 %rd1, [tracks];\n    ld.param.u64 %rd2, [output];\n    mul.wide.u32 %rd3, %r3, 52;\n    add.u64 %rd4, %rd0, %rd3;\n    ld.global.u32 %r5, [%rd4];\n    ld.global.u32 %r6, [%rd4+4];\n    ld.global.u32 %r7, [%rd4+8];\n    ld.global.u32 %r8, [%rd4+12];\n    ld.global.u32 %r9, [%rd4+16];\n    mov.u32 %r20, 0;\n    mov.u32 %r21, 0;\n    mov.u32 %r22, %r8;\n    mov.u32 %r23, %r9;\n    setp.eq.u32 %p1, %r6, 0;\n    @%p1 bra store;\n    setp.eq.u32 %p2, %r7, 4;\n    @%p2 bra grid;\n    mov.u32 %r10, 0;\nsibling_loop:\n    setp.ge.u32 %p3, %r10, %r3;\n    @%p3 bra store;\n    mul.wide.u32 %rd5, %r10, 52;\n    add.u64 %rd6, %rd0, %rd5;\n    ld.global.u32 %r11, [%rd6+4];\n    setp.ne.u32 %p4, %r11, %r6;\n    @%p4 bra sibling_next;\n    setp.eq.u32 %p5, %r7, 2;\n    @%p5 bra sibling_row;\n    ld.global.u32 %r12, [%rd6+16];\n    add.u32 %r21, %r21, %r12;\n    bra sibling_next;\nsibling_row:\n    ld.global.u32 %r12, [%rd6+12];\n    add.u32 %r20, %r20, %r12;\nsibling_next:\n    add.u32 %r10, %r10, 1;\n    bra sibling_loop;\ngrid:\n    ld.global.u32 %r13, [%rd4+20];\n    ld.global.u32 %r14, [%rd4+28];\n    ld.global.u32 %r15, [%rd4+36];\n    ld.global.u32 %r16, [%rd4+40];\n    ld.global.u32 %r17, [%rd4+44];\n    ld.global.u32 %r18, [%rd4+48];\n    mov.u32 %r22, 0;\n    mov.u32 %r23, 0;\n    mov.u32 %r10, 0;\ngrid_x_before:\n    setp.ge.u32 %p3, %r10, %r15;\n    @%p3 bra grid_x_span_start;\n    add.u32 %r19, %r13, %r10;\n    mul.wide.u32 %rd7, %r19, 4;\n    add.u64 %rd8, %rd1, %rd7;\n    ld.global.u32 %r24, [%rd8];\n    add.u32 %r20, %r20, %r24;\n    add.u32 %r10, %r10, 1;\n    bra grid_x_before;\ngrid_x_span_start:\n    mov.u32 %r10, 0;\ngrid_x_span:\n    setp.ge.u32 %p3, %r10, %r16;\n    @%p3 bra grid_y_before_start;\n    add.u32 %r19, %r13, %r15;\n    add.u32 %r19, %r19, %r10;\n    mul.wide.u32 %rd7, %r19, 4;\n    add.u64 %rd8, %rd1, %rd7;\n    ld.global.u32 %r24, [%rd8];\n    add.u32 %r22, %r22, %r24;\n    add.u32 %r10, %r10, 1;\n    bra grid_x_span;\ngrid_y_before_start:\n    mov.u32 %r10, 0;\ngrid_y_before:\n    setp.ge.u32 %p3, %r10, %r17;\n    @%p3 bra grid_y_span_start;\n    add.u32 %r19, %r14, %r10;\n    mul.wide.u32 %rd7, %r19, 4;\n    add.u64 %rd8, %rd1, %rd7;\n    ld.global.u32 %r24, [%rd8];\n    add.u32 %r21, %r21, %r24;\n    add.u32 %r10, %r10, 1;\n    bra grid_y_before;\ngrid_y_span_start:\n    mov.u32 %r10, 0;\ngrid_y_span:\n    setp.ge.u32 %p3, %r10, %r18;\n    @%p3 bra store;\n    add.u32 %r19, %r14, %r17;\n    add.u32 %r19, %r19, %r10;\n    mul.wide.u32 %rd7, %r19, 4;\n    add.u64 %rd8, %rd1, %rd7;\n    ld.global.u32 %r24, [%rd8];\n    add.u32 %r23, %r23, %r24;\n    add.u32 %r10, %r10, 1;\n    bra grid_y_span;\nstore:\n    mul.wide.u32 %rd9, %r3, 20;\n    add.u64 %rd10, %rd2, %rd9;\n    st.global.u32 [%rd10], %r5;\n    st.global.u32 [%rd10+4], %r20;\n    st.global.u32 [%rd10+8], %r21;\n    st.global.u32 [%rd10+12], %r22;\n    st.global.u32 [%rd10+16], %r23;\ndone:\n    ret;\n}\n"
+    ".version 7.0\n.target sm_52\n.address_size 64\n\n.visible .entry web_layout_fixed_children(\n    .param .u64 input,\n    .param .u64 tracks,\n    .param .u64 output,\n    .param .u32 count\n) {\n    .reg .pred %p<10>;\n    .reg .b32 %r<32>;\n    .reg .b64 %rd<12>;\n    mov.u32 %r0, %ctaid.x;\n    mov.u32 %r1, %ntid.x;\n    mov.u32 %r2, %tid.x;\n    mad.lo.u32 %r3, %r0, %r1, %r2;\n    ld.param.u32 %r4, [count];\n    setp.ge.u32 %p0, %r3, %r4;\n    @%p0 bra done;\n    ld.param.u64 %rd0, [input];\n    ld.param.u64 %rd1, [tracks];\n    ld.param.u64 %rd2, [output];\n    mul.wide.u32 %rd3, %r3, 76;\n    add.u64 %rd4, %rd0, %rd3;\n    ld.global.u32 %r5, [%rd4];\n    ld.global.u32 %r6, [%rd4+4];\n    ld.global.u32 %r7, [%rd4+8];\n    ld.global.u32 %r8, [%rd4+12];\n    ld.global.u32 %r9, [%rd4+16];\n    ld.global.u32 %r25, [%rd4+52];\n    ld.global.u32 %r26, [%rd4+56];\n    ld.global.u32 %r27, [%rd4+68];\n    ld.global.u32 %r28, [%rd4+72];\n    mov.u32 %r20, 0;\n    mov.u32 %r21, 0;\n    mov.u32 %r22, %r8;\n    mov.u32 %r23, %r9;\n    setp.eq.u32 %p1, %r6, 0;\n    @%p1 bra store;\n    mov.u32 %r20, %r25;\n    mov.u32 %r21, %r26;\n    setp.eq.u32 %p2, %r7, 4;\n    @%p2 bra grid;\n    mov.u32 %r10, 0;\nsibling_loop:\n    setp.ge.u32 %p3, %r10, %r3;\n    @%p3 bra store;\n    mul.wide.u32 %rd5, %r10, 76;\n    add.u64 %rd6, %rd0, %rd5;\n    ld.global.u32 %r11, [%rd6+4];\n    setp.ne.u32 %p4, %r11, %r6;\n    @%p4 bra sibling_next;\n    setp.eq.u32 %p5, %r7, 2;\n    @%p5 bra sibling_row;\n    ld.global.u32 %r12, [%rd6+16];\n    add.u32 %r21, %r21, %r12;\n    add.u32 %r21, %r21, %r28;\n    bra sibling_next;\nsibling_row:\n    ld.global.u32 %r12, [%rd6+12];\n    add.u32 %r20, %r20, %r12;\n    add.u32 %r20, %r20, %r27;\nsibling_next:\n    add.u32 %r10, %r10, 1;\n    bra sibling_loop;\ngrid:\n    ld.global.u32 %r13, [%rd4+20];\n    ld.global.u32 %r14, [%rd4+28];\n    ld.global.u32 %r15, [%rd4+36];\n    ld.global.u32 %r16, [%rd4+40];\n    ld.global.u32 %r17, [%rd4+44];\n    ld.global.u32 %r18, [%rd4+48];\n    mov.u32 %r22, 0;\n    mov.u32 %r23, 0;\n    mov.u32 %r10, 0;\ngrid_x_before:\n    setp.ge.u32 %p3, %r10, %r15;\n    @%p3 bra grid_x_before_gap;\n    add.u32 %r19, %r13, %r10;\n    mul.wide.u32 %rd7, %r19, 4;\n    add.u64 %rd8, %rd1, %rd7;\n    ld.global.u32 %r24, [%rd8];\n    add.u32 %r20, %r20, %r24;\n    add.u32 %r10, %r10, 1;\n    bra grid_x_before;\ngrid_x_before_gap:\n    mad.lo.u32 %r20, %r15, %r27, %r20;\n    mov.u32 %r10, 0;\ngrid_x_span:\n    setp.ge.u32 %p3, %r10, %r16;\n    @%p3 bra grid_x_span_gap;\n    add.u32 %r19, %r13, %r15;\n    add.u32 %r19, %r19, %r10;\n    mul.wide.u32 %rd7, %r19, 4;\n    add.u64 %rd8, %rd1, %rd7;\n    ld.global.u32 %r24, [%rd8];\n    add.u32 %r22, %r22, %r24;\n    add.u32 %r10, %r10, 1;\n    bra grid_x_span;\ngrid_x_span_gap:\n    setp.gt.u32 %p6, %r16, 1;\n    @!%p6 bra grid_y_before_start;\n    sub.u32 %r29, %r16, 1;\n    mad.lo.u32 %r22, %r29, %r27, %r22;\ngrid_y_before_start:\n    mov.u32 %r10, 0;\ngrid_y_before:\n    setp.ge.u32 %p3, %r10, %r17;\n    @%p3 bra grid_y_before_gap;\n    add.u32 %r19, %r14, %r10;\n    mul.wide.u32 %rd7, %r19, 4;\n    add.u64 %rd8, %rd1, %rd7;\n    ld.global.u32 %r24, [%rd8];\n    add.u32 %r21, %r21, %r24;\n    add.u32 %r10, %r10, 1;\n    bra grid_y_before;\ngrid_y_before_gap:\n    mad.lo.u32 %r21, %r17, %r28, %r21;\n    mov.u32 %r10, 0;\ngrid_y_span:\n    setp.ge.u32 %p3, %r10, %r18;\n    @%p3 bra grid_y_span_gap;\n    add.u32 %r19, %r14, %r17;\n    add.u32 %r19, %r19, %r10;\n    mul.wide.u32 %rd7, %r19, 4;\n    add.u64 %rd8, %rd1, %rd7;\n    ld.global.u32 %r24, [%rd8];\n    add.u32 %r23, %r23, %r24;\n    add.u32 %r10, %r10, 1;\n    bra grid_y_span;\ngrid_y_span_gap:\n    setp.gt.u32 %p7, %r18, 1;\n    @!%p7 bra store;\n    sub.u32 %r29, %r18, 1;\n    mad.lo.u32 %r23, %r29, %r28, %r23;\nstore:\n    mul.wide.u32 %rd9, %r3, 20;\n    add.u64 %rd10, %rd2, %rd9;\n    st.global.u32 [%rd10], %r5;\n    st.global.u32 [%rd10+4], %r20;\n    st.global.u32 [%rd10+8], %r21;\n    st.global.u32 [%rd10+12], %r22;\n    st.global.u32 [%rd10+16], %r23;\ndone:\n    ret;\n}\n"
 
 fn _web_cuda_layout_artifact_ptx() -> text:
-    "\n.visible .entry web_layout_absolute(\n    .param .u64 input,\n    .param .u64 output,\n    .param .u32 count\n) {\n    .reg .pred %p<8>;\n    .reg .b32 %r<32>;\n    .reg .b64 %rd<12>;\n    mov.u32 %r0, %ctaid.x;\n    mov.u32 %r1, %ntid.x;\n    mov.u32 %r2, %tid.x;\n    mad.lo.u32 %r3, %r0, %r1, %r2;\n    ld.param.u32 %r4, [count];\n    setp.ge.u32 %p0, %r3, %r4;\n    @%p0 bra abs_done;\n    ld.param.u64 %rd0, [input];\n    ld.param.u64 %rd1, [output];\n    mul.wide.u32 %rd2, %r3, 52;\n    add.u64 %rd3, %rd0, %rd2;\n    ld.global.u32 %r5, [%rd3+8];\n    setp.ne.u32 %p1, %r5, 5;\n    @%p1 bra abs_done;\n    ld.global.u32 %r6, [%rd3+4];\n    setp.eq.u32 %p2, %r6, 0;\n    @%p2 bra abs_done;\n    mov.u32 %r7, 0;\nabs_parent_loop:\n    setp.ge.u32 %p3, %r7, %r4;\n    @%p3 bra abs_done;\n    mul.wide.u32 %rd4, %r7, 52;\n    add.u64 %rd5, %rd0, %rd4;\n    ld.global.u32 %r8, [%rd5];\n    setp.eq.u32 %p4, %r8, %r6;\n    @%p4 bra abs_parent_found;\n    add.u32 %r7, %r7, 1;\n    bra abs_parent_loop;\nabs_parent_found:\n    mul.wide.u32 %rd6, %r7, 20;\n    add.u64 %rd7, %rd1, %rd6;\n    ld.global.s32 %r9, [%rd7+4];\n    ld.global.s32 %r10, [%rd7+8];\n    ld.global.s32 %r11, [%rd7+12];\n    ld.global.s32 %r12, [%rd7+16];\n    ld.global.s32 %r13, [%rd3+12];\n    ld.global.s32 %r14, [%rd3+16];\n    ld.global.s32 %r15, [%rd3+20];\n    ld.global.u32 %r16, [%rd3+24];\n    ld.global.s32 %r17, [%rd3+28];\n    ld.global.u32 %r18, [%rd3+32];\n    ld.global.s32 %r19, [%rd3+36];\n    ld.global.u32 %r20, [%rd3+40];\n    ld.global.s32 %r21, [%rd3+44];\n    ld.global.u32 %r22, [%rd3+48];\n    add.s32 %r23, %r9, %r15;\n    setp.eq.u32 %p5, %r20, 0;\n    @%p5 bra abs_y;\n    add.s32 %r23, %r9, %r11;\n    sub.s32 %r23, %r23, %r13;\n    sub.s32 %r23, %r23, %r19;\nabs_y:\n    add.s32 %r24, %r10, %r17;\n    setp.eq.u32 %p6, %r22, 0;\n    @%p6 bra abs_store;\n    add.s32 %r24, %r10, %r12;\n    sub.s32 %r24, %r24, %r14;\n    sub.s32 %r24, %r24, %r21;\nabs_store:\n    mul.wide.u32 %rd8, %r3, 20;\n    add.u64 %rd9, %rd1, %rd8;\n    st.global.s32 [%rd9+4], %r23;\n    st.global.s32 [%rd9+8], %r24;\nabs_done:\n    ret;\n}\n\n.visible .entry web_layout_overflow(\n    .param .u64 input,\n    .param .u64 output,\n    .param .u64 overflow,\n    .param .u32 count\n) {\n    .reg .pred %p<5>;\n    .reg .b32 %r<32>;\n    .reg .b64 %rd<12>;\n    mov.u32 %r0, %ctaid.x;\n    mov.u32 %r1, %ntid.x;\n    mov.u32 %r2, %tid.x;\n    mad.lo.u32 %r3, %r0, %r1, %r2;\n    ld.param.u32 %r4, [count];\n    setp.ge.u32 %p0, %r3, %r4;\n    @%p0 bra overflow_done;\n    ld.param.u64 %rd0, [input];\n    ld.param.u64 %rd1, [output];\n    ld.param.u64 %rd2, [overflow];\n    mul.wide.u32 %rd3, %r3, 20;\n    add.u64 %rd4, %rd1, %rd3;\n    ld.global.u32 %r5, [%rd4];\n    ld.global.s32 %r6, [%rd4+4];\n    ld.global.s32 %r7, [%rd4+8];\n    ld.global.s32 %r8, [%rd4+12];\n    ld.global.s32 %r9, [%rd4+16];\n    mov.s32 %r10, %r8;\n    mov.s32 %r11, %r9;\n    mov.u32 %r12, 0;\noverflow_child_loop:\n    setp.ge.u32 %p1, %r12, %r4;\n    @%p1 bra overflow_store;\n    mul.wide.u32 %rd5, %r12, 52;\n    add.u64 %rd6, %rd0, %rd5;\n    ld.global.u32 %r13, [%rd6+4];\n    setp.ne.u32 %p2, %r13, %r5;\n    @%p2 bra overflow_next;\n    mul.wide.u32 %rd7, %r12, 20;\n    add.u64 %rd8, %rd1, %rd7;\n    ld.global.s32 %r14, [%rd8+4];\n    ld.global.s32 %r15, [%rd8+8];\n    ld.global.s32 %r16, [%rd8+12];\n    ld.global.s32 %r17, [%rd8+16];\n    add.s32 %r18, %r14, %r16;\n    sub.s32 %r18, %r18, %r6;\n    add.s32 %r19, %r15, %r17;\n    sub.s32 %r19, %r19, %r7;\n    max.s32 %r10, %r10, %r18;\n    max.s32 %r11, %r11, %r19;\noverflow_next:\n    add.u32 %r12, %r12, 1;\n    bra overflow_child_loop;\noverflow_store:\n    mul.wide.u32 %rd9, %r3, 28;\n    add.u64 %rd10, %rd2, %rd9;\n    st.global.u32 [%rd10], %r5;\n    st.global.s32 [%rd10+4], %r6;\n    st.global.s32 [%rd10+8], %r7;\n    st.global.s32 [%rd10+12], %r8;\n    st.global.s32 [%rd10+16], %r9;\n    st.global.s32 [%rd10+20], %r10;\n    st.global.s32 [%rd10+24], %r11;\noverflow_done:\n    ret;\n}\n"
+    "\n.visible .entry web_layout_absolute(\n    .param .u64 input,\n    .param .u64 output,\n    .param .u32 count\n) {\n    .reg .pred %p<8>;\n    .reg .b32 %r<32>;\n    .reg .b64 %rd<12>;\n    mov.u32 %r0, %ctaid.x;\n    mov.u32 %r1, %ntid.x;\n    mov.u32 %r2, %tid.x;\n    mad.lo.u32 %r3, %r0, %r1, %r2;\n    ld.param.u32 %r4, [count];\n    setp.ge.u32 %p0, %r3, %r4;\n    @%p0 bra abs_done;\n    ld.param.u64 %rd0, [input];\n    ld.param.u64 %rd1, [output];\n    mul.wide.u32 %rd2, %r3, 76;\n    add.u64 %rd3, %rd0, %rd2;\n    ld.global.u32 %r5, [%rd3+8];\n    setp.ne.u32 %p1, %r5, 5;\n    @%p1 bra abs_done;\n    ld.global.u32 %r6, [%rd3+4];\n    setp.eq.u32 %p2, %r6, 0;\n    @%p2 bra abs_done;\n    mov.u32 %r7, 0;\nabs_parent_loop:\n    setp.ge.u32 %p3, %r7, %r4;\n    @%p3 bra abs_done;\n    mul.wide.u32 %rd4, %r7, 76;\n    add.u64 %rd5, %rd0, %rd4;\n    ld.global.u32 %r8, [%rd5];\n    setp.eq.u32 %p4, %r8, %r6;\n    @%p4 bra abs_parent_found;\n    add.u32 %r7, %r7, 1;\n    bra abs_parent_loop;\nabs_parent_found:\n    mul.wide.u32 %rd6, %r7, 20;\n    add.u64 %rd7, %rd1, %rd6;\n    ld.global.s32 %r9, [%rd7+4];\n    ld.global.s32 %r10, [%rd7+8];\n    ld.global.s32 %r11, [%rd7+12];\n    ld.global.s32 %r12, [%rd7+16];\n    ld.global.s32 %r13, [%rd3+12];\n    ld.global.s32 %r14, [%rd3+16];\n    ld.global.s32 %r15, [%rd3+20];\n    ld.global.u32 %r16, [%rd3+24];\n    ld.global.s32 %r17, [%rd3+28];\n    ld.global.u32 %r18, [%rd3+32];\n    ld.global.s32 %r19, [%rd3+36];\n    ld.global.u32 %r20, [%rd3+40];\n    ld.global.s32 %r21, [%rd3+44];\n    ld.global.u32 %r22, [%rd3+48];\n    add.s32 %r23, %r9, %r15;\n    setp.eq.u32 %p5, %r20, 0;\n    @%p5 bra abs_y;\n    add.s32 %r23, %r9, %r11;\n    sub.s32 %r23, %r23, %r13;\n    sub.s32 %r23, %r23, %r19;\nabs_y:\n    add.s32 %r24, %r10, %r17;\n    setp.eq.u32 %p6, %r22, 0;\n    @%p6 bra abs_store;\n    add.s32 %r24, %r10, %r12;\n    sub.s32 %r24, %r24, %r14;\n    sub.s32 %r24, %r24, %r21;\nabs_store:\n    mul.wide.u32 %rd8, %r3, 20;\n    add.u64 %rd9, %rd1, %rd8;\n    st.global.s32 [%rd9+4], %r23;\n    st.global.s32 [%rd9+8], %r24;\nabs_done:\n    ret;\n}\n\n.visible .entry web_layout_overflow(\n    .param .u64 input,\n    .param .u64 output,\n    .param .u64 overflow,\n    .param .u32 count\n) {\n    .reg .pred %p<5>;\n    .reg .b32 %r<32>;\n    .reg .b64 %rd<12>;\n    mov.u32 %r0, %ctaid.x;\n    mov.u32 %r1, %ntid.x;\n    mov.u32 %r2, %tid.x;\n    mad.lo.u32 %r3, %r0, %r1, %r2;\n    ld.param.u32 %r4, [count];\n    setp.ge.u32 %p0, %r3, %r4;\n    @%p0 bra overflow_done;\n    ld.param.u64 %rd0, [input];\n    ld.param.u64 %rd1, [output];\n    ld.param.u64 %rd2, [overflow];\n    mul.wide.u32 %rd3, %r3, 20;\n    add.u64 %rd4, %rd1, %rd3;\n    ld.global.u32 %r5, [%rd4];\n    ld.global.s32 %r6, [%rd4+4];\n    ld.global.s32 %r7, [%rd4+8];\n    ld.global.s32 %r8, [%rd4+12];\n    ld.global.s32 %r9, [%rd4+16];\n    mov.s32 %r10, %r8;\n    mov.s32 %r11, %r9;\n    mov.u32 %r12, 0;\noverflow_child_loop:\n    setp.ge.u32 %p1, %r12, %r4;\n    @%p1 bra overflow_store;\n    mul.wide.u32 %rd5, %r12, 76;\n    add.u64 %rd6, %rd0, %rd5;\n    ld.global.u32 %r13, [%rd6+4];\n    setp.ne.u32 %p2, %r13, %r5;\n    @%p2 bra overflow_next;\n    mul.wide.u32 %rd7, %r12, 20;\n    add.u64 %rd8, %rd1, %rd7;\n    ld.global.s32 %r14, [%rd8+4];\n    ld.global.s32 %r15, [%rd8+8];\n    ld.global.s32 %r16, [%rd8+12];\n    ld.global.s32 %r17, [%rd8+16];\n    add.s32 %r18, %r14, %r16;\n    sub.s32 %r18, %r18, %r6;\n    add.s32 %r19, %r15, %r17;\n    sub.s32 %r19, %r19, %r7;\n    max.s32 %r10, %r10, %r18;\n    max.s32 %r11, %r11, %r19;\noverflow_next:\n    add.u32 %r12, %r12, 1;\n    bra overflow_child_loop;\noverflow_store:\n    mul.wide.u32 %rd9, %r3, 28;\n    add.u64 %rd10, %rd2, %rd9;\n    st.global.u32 [%rd10], %r5;\n    st.global.s32 [%rd10+4], %r6;\n    st.global.s32 [%rd10+8], %r7;\n    st.global.s32 [%rd10+12], %r8;\n    st.global.s32 [%rd10+16], %r9;\n    st.global.s32 [%rd10+20], %r10;\n    st.global.s32 [%rd10+24], %r11;\noverflow_done:\n    ret;\n}\n"
 
 fn _web_cuda_layout_contains(values: [i64], value: i64) -> bool:
     for candidate in values:
@@ -52,14 +126,10 @@ fn _web_cuda_layout_contains(values: [i64], value: i64) -> bool:
             return true
     false
 
-fn _web_cuda_layout_selected(
-    request: LayoutExecutionRequest, node_id: i64
-) -> bool:
+fn _web_cuda_layout_selected(request: LayoutExecutionRequest, node_id: i64) -> bool:
     for island in request.islands:
         if (
-            _web_cuda_layout_contains(
-                request.selected_island_ids, island.root_id
-            ) and
+            _web_cuda_layout_contains(request.selected_island_ids, island.root_id) and
             _web_cuda_layout_contains(island.node_ids, node_id)
         ):
             return true
@@ -69,17 +139,13 @@ fn _web_cuda_layout_profile_supported(profile_id: text) -> bool:
     (profile_id == "block" or profile_id == "flex" or profile_id == "grid" or
         profile_id == "absolute-sticky" or profile_id == "scroll")
 
-fn _web_cuda_layout_node_for(
-    request: LayoutExecutionRequest, id: i64
-) -> LayoutNodeInput:
+fn _web_cuda_layout_node_for(request: LayoutExecutionRequest, id: i64) -> LayoutNodeInput:
     for node in request.input.nodes:
         if node.id == id:
             return node
     request.input.nodes[0]
 
-fn _web_cuda_layout_profile_code(
-    profile_id: text, direction: text
-) -> i64:
+fn _web_cuda_layout_profile_code(profile_id: text, direction: text) -> i64:
     if profile_id == "block": return 1
     if profile_id == "flex": return if direction == "row": 2 else: 3
     if profile_id == "grid": return 4
@@ -88,8 +154,10 @@ fn _web_cuda_layout_profile_code(
 
 fn _web_cuda_layout_offset_supported(length: LayoutLength) -> bool:
     (length.unit == LAYOUT_LENGTH_AUTO or
-        (length.unit == LAYOUT_LENGTH_PX and
-            length.value >= 0 and length.value <= 2147483647))
+        (length.unit == LAYOUT_LENGTH_PX and length.value >= 0 and length.value <= 2147483647))
+
+fn _web_cuda_layout_non_neg_i32(value: i64) -> bool:
+    value >= 0 and value <= 2147483647
 
 fn _web_cuda_layout_absolute_supported(node: LayoutNodeInput) -> bool:
     val position = node.semantics.position
@@ -112,25 +180,35 @@ fn _web_cuda_layout_scroll_supported(node: LayoutNodeInput) -> bool:
 
 fn _web_cuda_layout_fixed_box_supported(node: LayoutNodeInput) -> bool:
     val box = node.semantics.box
-    (box.width.unit == LAYOUT_LENGTH_PX and
-     box.height.unit == LAYOUT_LENGTH_PX and
-     box.width.value > 0 and box.height.value > 0 and
-     box.width.value <= 2147483647 and box.height.value <= 2147483647 and
-     box.min_width_px == 0 and box.max_width_px == 0 and
-     box.min_height_px == 0 and box.max_height_px == 0 and
-     not box.border_box and
-     box.padding.left == 0 and box.padding.top == 0 and
-     box.padding.right == 0 and box.padding.bottom == 0 and
-     box.border.left == 0 and box.border.top == 0 and
-     box.border.right == 0 and box.border.bottom == 0 and
-     box.margin_left.unit == LAYOUT_LENGTH_PX and
-     box.margin_top.unit == LAYOUT_LENGTH_PX and
-     box.margin_right.unit == LAYOUT_LENGTH_PX and
-     box.margin_bottom.unit == LAYOUT_LENGTH_PX and
-     box.margin_left.value == 0 and box.margin_top.value == 0 and
-     box.margin_right.value == 0 and box.margin_bottom.value == 0 and
-     box.margin_auto_bits == 0 and box.gap_px == 0 and
-     box.row_gap_px == 0 and box.column_gap_px == 0)
+    val base_ok = (box.width.unit == LAYOUT_LENGTH_PX and
+        box.height.unit == LAYOUT_LENGTH_PX and
+        box.width.value > 0 and box.height.value > 0 and
+        box.width.value <= 2147483647 and box.height.value <= 2147483647 and
+        box.min_width_px == 0 and box.max_width_px == 0 and
+        box.min_height_px == 0 and box.max_height_px == 0 and
+        not box.border_box and
+        box.border.left == 0 and box.border.top == 0 and
+        box.border.right == 0 and box.border.bottom == 0 and
+        box.margin_left.unit == LAYOUT_LENGTH_PX and
+        box.margin_top.unit == LAYOUT_LENGTH_PX and
+        box.margin_right.unit == LAYOUT_LENGTH_PX and
+        box.margin_bottom.unit == LAYOUT_LENGTH_PX and
+        box.margin_left.value == 0 and box.margin_top.value == 0 and
+        box.margin_right.value == 0 and box.margin_bottom.value == 0 and
+        box.margin_auto_bits == 0)
+    if not base_ok:
+        return false
+    if node.parent_id == 0:
+        return (_web_cuda_layout_non_neg_i32(box.padding.left) and
+            _web_cuda_layout_non_neg_i32(box.padding.top) and
+            _web_cuda_layout_non_neg_i32(box.padding.right) and
+            _web_cuda_layout_non_neg_i32(box.padding.bottom) and
+            _web_cuda_layout_non_neg_i32(box.gap_px) and
+            _web_cuda_layout_non_neg_i32(box.row_gap_px) and
+            _web_cuda_layout_non_neg_i32(box.column_gap_px))
+    (box.padding.left == 0 and box.padding.top == 0 and
+        box.padding.right == 0 and box.padding.bottom == 0 and
+        box.gap_px == 0 and box.row_gap_px == 0 and box.column_gap_px == 0)
 
 fn _web_cuda_layout_flex_supported(node: LayoutNodeInput) -> bool:
     val flex = node.semantics.flex
@@ -138,16 +216,13 @@ fn _web_cuda_layout_flex_supported(node: LayoutNodeInput) -> bool:
         return ((flex.direction == "row" or flex.direction == "column") and
                 flex.wrap == "nowrap" and
                 flex.justify_content == "flex-start" and
-                (flex.align_items == "flex-start" or
-                 flex.align_items == "stretch") and
+                (flex.align_items == "flex-start" or flex.align_items == "stretch") and
                 not flex.direction_rtl)
     ((flex.align_self == "auto" or flex.align_self == "flex-start") and
      flex.grow == 0 and flex.shrink == 0 and flex.order == 0 and
      flex.basis.unit == LAYOUT_LENGTH_AUTO)
 
-fn _web_cuda_layout_grid_root_supported(
-    request: LayoutExecutionRequest, node: LayoutNodeInput
-) -> bool:
+fn _web_cuda_layout_grid_root_supported(request: LayoutExecutionRequest, node: LayoutNodeInput) -> bool:
     val grid = node.semantics.grid
     if (grid.column_track_count <= 0 or grid.row_track_count <= 0 or
         grid.column_track_start < 0 or grid.row_track_start < 0 or
@@ -167,9 +242,7 @@ fn _web_cuda_layout_grid_root_supported(
         index = index + 1
     true
 
-fn _web_cuda_layout_grid_child_supported(
-    parent: LayoutNodeInput, node: LayoutNodeInput
-) -> bool:
+fn _web_cuda_layout_grid_child_supported(parent: LayoutNodeInput, node: LayoutNodeInput) -> bool:
     val grid = node.semantics.grid
     (grid.column_start >= 0 and grid.row_start >= 0 and
      grid.column_span > 0 and grid.row_span > 0 and
@@ -177,15 +250,11 @@ fn _web_cuda_layout_grid_child_supported(
      grid.row_start + grid.row_span <= parent.semantics.grid.row_track_count and
      not grid.align_items_authored)
 
-fn _web_cuda_layout_admission_fault(
-    request: LayoutExecutionRequest
-) -> text:
+fn _web_cuda_layout_admission_fault(request: LayoutExecutionRequest) -> text:
     var profile = ""
     var selected_count: i64 = 0
     for island in request.islands:
-        if _web_cuda_layout_contains(
-            request.selected_island_ids, island.root_id
-        ):
+        if _web_cuda_layout_contains(request.selected_island_ids, island.root_id):
             if not _web_cuda_layout_profile_supported(island.profile_id):
                 return "cuda-layout-profile-unsupported"
             if profile == "":
@@ -223,17 +292,12 @@ fn _web_cuda_layout_admission_fault(
             if node.parent_id == 0:
                 var direct_children: i64 = 0
                 for child in request.input.nodes:
-                    if (_web_cuda_layout_selected(request, child.id) and
-                        child.parent_id == node.id):
+                    if _web_cuda_layout_selected(request, child.id) and child.parent_id == node.id:
                         if child.semantics.child_count != 0:
                             return "cuda-layout-one-level-required"
                         direct_children = direct_children + 1
                 if direct_children != node.semantics.child_count:
                     return "cuda-layout-child-count-mismatch"
-                # A childless grid root is a fixed leaf: the kernel's root
-                # path (parent_id == 0) stores its fixed box directly and
-                # never reads grid tracks, so track validation only applies
-                # when the root actually places children.
                 if (profile == "grid" and node.semantics.child_count > 0 and
                     not _web_cuda_layout_grid_root_supported(request, node)):
                     return "cuda-layout-fixed-grid-required"
@@ -251,17 +315,14 @@ fn _web_cuda_layout_admission_fault(
                 return "cuda-layout-overflow-feature-unsupported"
     ""
 
-fn _web_cuda_layout_oracle_for(
-    oracle_boxes: [LayoutBox], id: i64
-) -> LayoutBox:
+fn _web_cuda_layout_oracle_for(oracle_boxes: [LayoutBox], id: i64) -> LayoutBox:
     for box in oracle_boxes:
         if box.id == id:
             return box
     layout_box(id, 0, 0, 0, 0)
 
-fn _web_cuda_layout_boxes_equal(
-    actual: [LayoutBox], oracle_boxes: [LayoutBox]
-) -> bool:
+fn _web_cuda_layout_mismatch_count(actual: [LayoutBox], oracle_boxes: [LayoutBox]) -> i64:
+    var mismatches: i64 = 0
     for box in actual:
         val oracle = _web_cuda_layout_oracle_for(oracle_boxes, box.id)
         if (
@@ -269,8 +330,24 @@ fn _web_cuda_layout_boxes_equal(
             box.y != oracle.y or box.width != oracle.width or
             box.height != oracle.height
         ):
-            return false
-    true
+            mismatches = mismatches + 1
+    mismatches
+
+fn _web_cuda_layout_boxes_checksum(boxes: [LayoutBox]) -> i64:
+    var h: i64 = 17
+    for box in boxes:
+        h = ((h * 31) + box.id + 1) % 2147483647
+        h = ((h * 31) + box.x + 1000003) % 2147483647
+        h = ((h * 31) + box.y + 1000033) % 2147483647
+        h = ((h * 31) + box.width + 1000037) % 2147483647
+        h = ((h * 31) + box.height + 1000039) % 2147483647
+    if h < 0: 0 - h elif h == 0: 1 else: h
+
+fn _web_cuda_layout_expected_boxes(actual: [LayoutBox], oracle_boxes: [LayoutBox]) -> [LayoutBox]:
+    var expected: [LayoutBox] = []
+    for box in actual:
+        expected.push(_web_cuda_layout_oracle_for(oracle_boxes, box.id))
+    expected
 
 fn _web_cuda_layout_result(
     candidate: text,
@@ -280,16 +357,25 @@ fn _web_cuda_layout_result(
     readback: bool,
     verified: bool,
     fault: text,
-    device_overflows: [LayoutOverflow] = []
+    device_overflows: [LayoutOverflow] = [],
+    backend_handle: i64 = 0,
+    device_identity: i64 = 0,
+    expected_checksum: i64 = 0,
+    actual_checksum: i64 = 0,
+    mismatch_count: i64 = 0,
+    device_time_us: i64 = 0,
+    device_allocation_count: i64 = 0,
+    host_allocation_count: i64 = 0,
+    transfer_bytes: i64 = 0,
+    device_storage_bytes: i64 = 0,
+    host_storage_bytes: i64 = 0
 ) -> LayoutIterationResult:
     var fragments: [LayoutFragment] = []
     var overflows: [LayoutOverflow] = []
     var no_line_boxes: [LayoutLineBox] = []
     if fault == "":
         for box in boxes:
-            fragments.push(layout_fragment(
-                box.id, box.id, box, "principal", 0
-            ))
+            fragments.push(layout_fragment(box.id, box.id, box, "principal", 0))
         overflows = device_overflows
     LayoutIterationResult(
         boxes: boxes,
@@ -304,39 +390,22 @@ fn _web_cuda_layout_result(
             synchronized: synchronized,
             device_readback: readback,
             oracle_verified: verified,
+            backend_handle: backend_handle,
+            device_identity: device_identity,
+            readback_source: if readback: "device_readback" else: "",
+            expected_checksum: expected_checksum,
+            actual_checksum: actual_checksum,
+            mismatch_count: mismatch_count,
+            device_time_us: device_time_us,
+            device_allocation_count: device_allocation_count,
+            host_allocation_count: host_allocation_count,
+            transfer_bytes: transfer_bytes,
+            device_storage_bytes: device_storage_bytes,
+            host_storage_bytes: host_storage_bytes,
             reason: fault
         ),
         fault: fault
     )
-
-fn _web_cuda_layout_cleanup(
-    session: CudaSession,
-    device_input: i64,
-    device_tracks: i64,
-    device_output: i64,
-    device_overflow: i64,
-    host_input: i64,
-    host_tracks: i64,
-    host_output: i64,
-    host_overflow: i64,
-    values_ptr: i64,
-    args_ptr: i64,
-    input_bytes: i64,
-    track_bytes: i64,
-    output_bytes: i64,
-    overflow_bytes: i64
-):
-    if device_input > 0: session.free(device_input)
-    if device_tracks > 0: session.free(device_tracks)
-    if device_output > 0: session.free(device_output)
-    if device_overflow > 0: session.free(device_overflow)
-    if host_input != 0: raw_free(host_input, input_bytes)
-    if host_tracks != 0: raw_free(host_tracks, track_bytes)
-    if host_output != 0: raw_free(host_output, output_bytes)
-    if host_overflow != 0: raw_free(host_overflow, overflow_bytes)
-    if values_ptr != 0: raw_free(values_ptr, WEB_CUDA_LAYOUT_ARG_BYTES)
-    if args_ptr != 0: raw_free(args_ptr, WEB_CUDA_LAYOUT_ARG_BYTES)
-    session.shutdown()
 
 impl LayoutExecutionPort for CudaLayoutExecutionPort:
     fn backend_name() -> text:
@@ -352,15 +421,13 @@ impl LayoutExecutionPort for CudaLayoutExecutionPort:
         var packed: [u32] = []
         for node in request.input.nodes:
             if _web_cuda_layout_selected(request, node.id):
-                val parent = if node.parent_id == 0:
-                    node
-                else:
-                    _web_cuda_layout_node_for(request, node.parent_id)
+                val parent = if node.parent_id == 0: node else: _web_cuda_layout_node_for(request, node.parent_id)
+                val pbox = parent.semantics.box
+                val col_gap = if pbox.column_gap_px > 0: pbox.column_gap_px else: pbox.gap_px
+                val row_gap = if pbox.row_gap_px > 0: pbox.row_gap_px else: pbox.gap_px
                 packed.push(node.id as u32)
                 packed.push(node.parent_id as u32)
-                packed.push(_web_cuda_layout_profile_code(
-                    parent.profile_id, parent.semantics.flex.direction
-                ) as u32)
+                packed.push(_web_cuda_layout_profile_code(parent.profile_id, parent.semantics.flex.direction) as u32)
                 packed.push(node.semantics.box.width.value as u32)
                 packed.push(node.semantics.box.height.value as u32)
                 if parent.profile_id == "absolute-sticky":
@@ -382,6 +449,12 @@ impl LayoutExecutionPort for CudaLayoutExecutionPort:
                     packed.push(node.semantics.grid.column_span as u32)
                     packed.push(node.semantics.grid.row_start as u32)
                     packed.push(node.semantics.grid.row_span as u32)
+                packed.push(pbox.padding.left as u32)
+                packed.push(pbox.padding.top as u32)
+                packed.push(pbox.padding.right as u32)
+                packed.push(pbox.padding.bottom as u32)
+                packed.push(col_gap as u32)
+                packed.push(row_gap as u32)
         val count = packed.len().to_i64() / WEB_CUDA_LAYOUT_INPUT_WORDS
         val input_bytes = packed.len().to_i64() * 4
         var packed_tracks: [u32] = []
@@ -392,91 +465,125 @@ impl LayoutExecutionPort for CudaLayoutExecutionPort:
         val track_bytes = packed_tracks.len().to_i64() * 4
         val output_bytes = count * WEB_CUDA_LAYOUT_OUTPUT_WORDS * 4
         val overflow_bytes = count * WEB_CUDA_LAYOUT_OVERFLOW_WORDS * 4
-        var session = CudaSession.create()
-        if session.init() != CUDA_SUCCESS or session.activate() != CUDA_SUCCESS:
-            session.shutdown()
+
+        val session = if self.cached: self.session else: CudaSession.create()
+        val buf = if self.cached: self.buffers else: _web_cuda_layout_empty_buffers()
+        if not session.is_valid():
+            if session.init_with_retry() != CUDA_SUCCESS or session.activate() != CUDA_SUCCESS:
+                if not self.cached:
+                    session.shutdown()
+                return _web_cuda_layout_result(
+                    request.candidate_backend, [], false, false, false, false,
+                    "cuda-layout-init-failed"
+                )
+        elif session.activate() != CUDA_SUCCESS:
+            if not self.cached:
+                session.shutdown()
             return _web_cuda_layout_result(
                 request.candidate_backend, [], false, false, false, false,
                 "cuda-layout-init-failed"
             )
-        if session.load_module(_web_cuda_layout_ptx() + _web_cuda_layout_artifact_ptx()) <= 0:
-            session.shutdown()
-            return _web_cuda_layout_result(
-                request.candidate_backend, [], false, false, false, false,
-                "cuda-layout-module-load-failed"
-            )
-        val device_input = session.alloc(input_bytes)
-        val device_tracks = session.alloc(track_bytes)
-        val device_output = session.alloc(output_bytes)
-        val device_overflow = session.alloc(overflow_bytes)
-        val host_input = raw_alloc(input_bytes)
-        val host_tracks = raw_alloc(track_bytes)
-        val host_output = raw_alloc(output_bytes)
-        val host_overflow = raw_alloc(overflow_bytes)
-        val values_ptr = raw_alloc(WEB_CUDA_LAYOUT_ARG_BYTES)
-        val args_ptr = raw_alloc(WEB_CUDA_LAYOUT_ARG_BYTES)
+        if not buf.module_loaded or session.module_cache <= 0:
+            if session.load_module(_web_cuda_layout_ptx() + _web_cuda_layout_artifact_ptx()) <= 0:
+                if not self.cached:
+                    session.shutdown()
+                return _web_cuda_layout_result(
+                    request.candidate_backend, [], false, false, false, false,
+                    "cuda-layout-module-load-failed"
+                )
+            buf.module_loaded = true
+
+        var dev_alloc_count: i64 = 0
+        var host_alloc_count: i64 = 0
+        val need_realloc = (
+            buf.device_input <= 0 or buf.device_tracks <= 0 or buf.device_output <= 0 or buf.device_overflow <= 0 or
+            buf.host_input == 0 or buf.host_tracks == 0 or buf.host_output == 0 or buf.host_overflow == 0 or
+            buf.values_ptr == 0 or buf.args_ptr == 0 or
+            input_bytes > buf.input_cap or track_bytes > buf.track_cap or
+            output_bytes > buf.output_cap or overflow_bytes > buf.overflow_cap
+        )
+        if need_realloc:
+            if buf.device_input > 0 or buf.host_input != 0 or buf.values_ptr != 0 or buf.args_ptr != 0:
+                val kept_loaded = buf.module_loaded
+                _web_cuda_layout_free_buffers(session, buf)
+                buf.module_loaded = kept_loaded
+            buf.device_input = session.alloc(input_bytes)
+            buf.device_tracks = session.alloc(track_bytes)
+            buf.device_output = session.alloc(output_bytes)
+            buf.device_overflow = session.alloc(overflow_bytes)
+            buf.host_input = raw_alloc(input_bytes)
+            buf.host_tracks = raw_alloc(track_bytes)
+            buf.host_output = raw_alloc(output_bytes)
+            buf.host_overflow = raw_alloc(overflow_bytes)
+            buf.values_ptr = raw_alloc(WEB_CUDA_LAYOUT_ARG_BYTES)
+            buf.args_ptr = raw_alloc(WEB_CUDA_LAYOUT_ARG_BYTES)
+            buf.input_cap = input_bytes
+            buf.track_cap = track_bytes
+            buf.output_cap = output_bytes
+            buf.overflow_cap = overflow_bytes
+            dev_alloc_count = 1
+            host_alloc_count = 1
         if (
-            device_input <= 0 or device_tracks <= 0 or device_output <= 0 or device_overflow <= 0 or
-            host_input == 0 or host_tracks == 0 or host_output == 0 or host_overflow == 0 or
-            values_ptr == 0 or args_ptr == 0
+            buf.device_input <= 0 or buf.device_tracks <= 0 or buf.device_output <= 0 or buf.device_overflow <= 0 or
+            buf.host_input == 0 or buf.host_tracks == 0 or buf.host_output == 0 or buf.host_overflow == 0 or
+            buf.values_ptr == 0 or buf.args_ptr == 0
         ):
-            _web_cuda_layout_cleanup(
-                session, device_input, device_tracks, device_output, device_overflow,
-                host_input, host_tracks, host_output, host_overflow, values_ptr, args_ptr,
-                input_bytes, track_bytes, output_bytes, overflow_bytes
-            )
+            _web_cuda_layout_free_buffers(session, buf)
+            if not self.cached:
+                session.shutdown()
             return _web_cuda_layout_result(
                 request.candidate_backend, [], false, false, false, false,
                 "cuda-layout-allocation-failed"
             )
-        raw_write_u32s_checksum(host_input, packed, packed.len().to_i64())
-        raw_write_u32s_checksum(
-            host_tracks, packed_tracks, packed_tracks.len().to_i64()
-        )
+
+        val dev_storage = buf.input_cap + buf.track_cap + buf.output_cap + buf.overflow_cap
+        val host_storage = dev_storage + WEB_CUDA_LAYOUT_ARG_BYTES * 2
+        val backend_handle = session.module_cache
+        val device_identity = session.device + 1
+
+        val t_start = time_now_nanos()
+        raw_write_u32s_checksum(buf.host_input, packed, packed.len().to_i64())
+        raw_write_u32s_checksum(buf.host_tracks, packed_tracks, packed_tracks.len().to_i64())
         val uploaded = (
-            cuda_memcpy_htod(device_input, host_input, input_bytes) ==
-            CUDA_SUCCESS and
-            cuda_memcpy_htod(device_tracks, host_tracks, track_bytes) ==
-            CUDA_SUCCESS
+            cuda_memcpy_htod(buf.device_input, buf.host_input, input_bytes) == CUDA_SUCCESS and
+            cuda_memcpy_htod(buf.device_tracks, buf.host_tracks, track_bytes) == CUDA_SUCCESS
         )
-        raw_write_i64(values_ptr, 0, device_input)
-        raw_write_i64(values_ptr, 8, device_tracks)
-        raw_write_i64(values_ptr, 16, device_output)
-        raw_write_i64(values_ptr, 24, count)
-        raw_write_i64(args_ptr, 0, values_ptr)
-        raw_write_i64(args_ptr, 8, values_ptr + 8)
-        raw_write_i64(args_ptr, 16, values_ptr + 16)
-        raw_write_i64(args_ptr, 24, values_ptr + 24)
+        raw_write_i64(buf.values_ptr, 0, buf.device_input)
+        raw_write_i64(buf.values_ptr, 8, buf.device_tracks)
+        raw_write_i64(buf.values_ptr, 16, buf.device_output)
+        raw_write_i64(buf.values_ptr, 24, count)
+        raw_write_i64(buf.args_ptr, 0, buf.values_ptr)
+        raw_write_i64(buf.args_ptr, 8, buf.values_ptr + 8)
+        raw_write_i64(buf.args_ptr, 16, buf.values_ptr + 16)
+        raw_write_i64(buf.args_ptr, 24, buf.values_ptr + 24)
+        val grid_x = (count + WEB_CUDA_LAYOUT_BLOCK_SIZE - 1) / WEB_CUDA_LAYOUT_BLOCK_SIZE
         val geometry_submitted = uploaded and session.launch_kernel_args(
-            "web_layout_fixed_children",
-            (count + WEB_CUDA_LAYOUT_BLOCK_SIZE - 1) /
-                WEB_CUDA_LAYOUT_BLOCK_SIZE,
-            1, 1, WEB_CUDA_LAYOUT_BLOCK_SIZE, 1, 1, args_ptr
+            "web_layout_fixed_children", grid_x, 1, 1, WEB_CUDA_LAYOUT_BLOCK_SIZE, 1, 1, buf.args_ptr
         ) == CUDA_SUCCESS
-        raw_write_i64(args_ptr, 0, values_ptr)
-        raw_write_i64(args_ptr, 8, values_ptr + 16)
-        raw_write_i64(args_ptr, 16, values_ptr + 24)
+        raw_write_i64(buf.args_ptr, 0, buf.values_ptr)
+        raw_write_i64(buf.args_ptr, 8, buf.values_ptr + 16)
+        raw_write_i64(buf.args_ptr, 16, buf.values_ptr + 24)
         val absolute_submitted = geometry_submitted and session.launch_kernel_args(
-            "web_layout_absolute",
-            (count + WEB_CUDA_LAYOUT_BLOCK_SIZE - 1) /
-                WEB_CUDA_LAYOUT_BLOCK_SIZE,
-            1, 1, WEB_CUDA_LAYOUT_BLOCK_SIZE, 1, 1, args_ptr
+            "web_layout_absolute", grid_x, 1, 1, WEB_CUDA_LAYOUT_BLOCK_SIZE, 1, 1, buf.args_ptr
         ) == CUDA_SUCCESS
-        raw_write_i64(values_ptr, 32, device_overflow)
-        raw_write_i64(args_ptr, 0, values_ptr)
-        raw_write_i64(args_ptr, 8, values_ptr + 16)
-        raw_write_i64(args_ptr, 16, values_ptr + 32)
-        raw_write_i64(args_ptr, 24, values_ptr + 24)
+        raw_write_i64(buf.values_ptr, 32, buf.device_overflow)
+        raw_write_i64(buf.args_ptr, 0, buf.values_ptr)
+        raw_write_i64(buf.args_ptr, 8, buf.values_ptr + 16)
+        raw_write_i64(buf.args_ptr, 16, buf.values_ptr + 32)
+        raw_write_i64(buf.args_ptr, 24, buf.values_ptr + 24)
         val submitted = absolute_submitted and session.launch_kernel_args(
-            "web_layout_overflow",
-            (count + WEB_CUDA_LAYOUT_BLOCK_SIZE - 1) /
-                WEB_CUDA_LAYOUT_BLOCK_SIZE,
-            1, 1, WEB_CUDA_LAYOUT_BLOCK_SIZE, 1, 1, args_ptr
+            "web_layout_overflow", grid_x, 1, 1, WEB_CUDA_LAYOUT_BLOCK_SIZE, 1, 1, buf.args_ptr
         ) == CUDA_SUCCESS
         val synchronized = submitted and session.sync() == CUDA_SUCCESS
         val readback = (synchronized and
-            cuda_memcpy_dtoh(host_output, device_output, output_bytes) == CUDA_SUCCESS and
-            cuda_memcpy_dtoh(host_overflow, device_overflow, overflow_bytes) == CUDA_SUCCESS)
+            cuda_memcpy_dtoh(buf.host_output, buf.device_output, output_bytes) == CUDA_SUCCESS and
+            cuda_memcpy_dtoh(buf.host_overflow, buf.device_overflow, overflow_bytes) == CUDA_SUCCESS)
+        val t_end = time_now_nanos()
+        val elapsed_us = if readback:
+            val raw_us = if t_end > t_start: (t_end - t_start + 999) / 1000 else: 0
+            if raw_us > 0: raw_us else: 1
+        else:
+            0
         var boxes: [LayoutBox] = []
         var overflows: [LayoutOverflow] = []
         if readback:
@@ -484,34 +591,34 @@ impl LayoutExecutionPort for CudaLayoutExecutionPort:
             while index < count:
                 val offset = index * WEB_CUDA_LAYOUT_OUTPUT_WORDS * 4
                 boxes.push(layout_box(
-                    raw_read_i32(host_output, offset) as i64,
-                    raw_read_i32(host_output, offset + 4) as i64,
-                    raw_read_i32(host_output, offset + 8) as i64,
-                    raw_read_i32(host_output, offset + 12) as i64,
-                    raw_read_i32(host_output, offset + 16) as i64
+                    raw_read_i32(buf.host_output, offset) as i64,
+                    raw_read_i32(buf.host_output, offset + 4) as i64,
+                    raw_read_i32(buf.host_output, offset + 8) as i64,
+                    raw_read_i32(buf.host_output, offset + 12) as i64,
+                    raw_read_i32(buf.host_output, offset + 16) as i64
                 ))
-                val overflow_offset = index * WEB_CUDA_LAYOUT_OVERFLOW_WORDS * 4
+                val ovf_offset = index * WEB_CUDA_LAYOUT_OVERFLOW_WORDS * 4
                 overflows.push(layout_overflow(
-                    raw_read_i32(host_overflow, overflow_offset) as i64,
+                    raw_read_i32(buf.host_overflow, ovf_offset) as i64,
                     layout_box(
-                        raw_read_i32(host_overflow, overflow_offset) as i64,
-                        raw_read_i32(host_overflow, overflow_offset + 4) as i64,
-                        raw_read_i32(host_overflow, overflow_offset + 8) as i64,
-                        raw_read_i32(host_overflow, overflow_offset + 12) as i64,
-                        raw_read_i32(host_overflow, overflow_offset + 16) as i64
+                        raw_read_i32(buf.host_overflow, ovf_offset) as i64,
+                        raw_read_i32(buf.host_overflow, ovf_offset + 4) as i64,
+                        raw_read_i32(buf.host_overflow, ovf_offset + 8) as i64,
+                        raw_read_i32(buf.host_overflow, ovf_offset + 12) as i64,
+                        raw_read_i32(buf.host_overflow, ovf_offset + 16) as i64
                     ),
-                    raw_read_i32(host_overflow, overflow_offset + 20) as i64,
-                    raw_read_i32(host_overflow, overflow_offset + 24) as i64
+                    raw_read_i32(buf.host_overflow, ovf_offset + 20) as i64,
+                    raw_read_i32(buf.host_overflow, ovf_offset + 24) as i64
                 ))
                 index = index + 1
-        val verified = readback and _web_cuda_layout_boxes_equal(
-            boxes, self.oracle_boxes
-        )
-        _web_cuda_layout_cleanup(
-            session, device_input, device_tracks, device_output, device_overflow,
-            host_input, host_tracks, host_output, host_overflow, values_ptr, args_ptr,
-            input_bytes, track_bytes, output_bytes, overflow_bytes
-        )
+        val mismatch_count = if readback: _web_cuda_layout_mismatch_count(boxes, self.oracle_boxes) else: 0
+        val verified = readback and mismatch_count == 0
+        val expected_checksum = if readback: _web_cuda_layout_boxes_checksum(_web_cuda_layout_expected_boxes(boxes, self.oracle_boxes)) else: 0
+        val actual_checksum = if readback: _web_cuda_layout_boxes_checksum(boxes) else: 0
+        val transfer_bytes = if uploaded: input_bytes + track_bytes + (if readback: output_bytes + overflow_bytes else: 0) else: 0
+        if not self.cached:
+            _web_cuda_layout_free_buffers(session, buf)
+            session.shutdown()
         val fault = if not uploaded:
             "cuda-layout-upload-failed"
         elif not submitted:
@@ -526,12 +633,26 @@ impl LayoutExecutionPort for CudaLayoutExecutionPort:
             ""
         _web_cuda_layout_result(
             request.candidate_backend, boxes, submitted, synchronized,
-            readback, verified, fault, overflows
+            readback, verified, fault, overflows,
+            backend_handle, device_identity, expected_checksum, actual_checksum,
+            mismatch_count, elapsed_us, dev_alloc_count, host_alloc_count,
+            transfer_bytes, dev_storage, host_storage
         )
 
-fn web_cuda_layout_execution_port(
-    oracle_boxes: [LayoutBox]
-) -> CudaLayoutExecutionPort:
-    CudaLayoutExecutionPort(oracle_boxes: oracle_boxes)
+fn web_cuda_layout_execution_port(oracle_boxes: [LayoutBox]) -> CudaLayoutExecutionPort:
+    CudaLayoutExecutionPort(
+        oracle_boxes: oracle_boxes,
+        cached: false,
+        session: CudaSession.create(),
+        buffers: _web_cuda_layout_empty_buffers()
+    )
 
-export CudaLayoutExecutionPort, web_cuda_layout_execution_port
+fn web_cuda_cached_layout_execution_port(oracle_boxes: [LayoutBox]) -> CudaLayoutExecutionPort:
+    CudaLayoutExecutionPort(
+        oracle_boxes: oracle_boxes,
+        cached: true,
+        session: CudaSession.create(),
+        buffers: _web_cuda_layout_empty_buffers()
+    )
+
+export CudaLayoutExecutionPort, web_cuda_layout_execution_port, web_cuda_cached_layout_execution_port

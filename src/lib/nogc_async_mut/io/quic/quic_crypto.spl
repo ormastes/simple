@@ -116,35 +116,27 @@ class QuicCryptoState:
     initial_pn: i64
     handshake_pn: i64
     app_pn: i64
-    # Largest authenticated packet number received (per level, -1 = none)
+    # Largest authenticated packet number received + 62-bit sliding replay bitmap
     initial_largest_pn: i64
     handshake_largest_pn: i64
     app_largest_pn: i64
+    initial_pn_mask: i64
+    handshake_pn_mask: i64
+    app_pn_mask: i64
 
     static fn create() -> QuicCryptoState:
-        """Create a new crypto state in initial (pre-handshake) state."""
         return QuicCryptoState(
             tls_state: QuicTlsState.WaitClientHello,
-            client_initial_keys: None,
-            server_initial_keys: None,
-            client_handshake_keys: None,
-            server_handshake_keys: None,
-            client_app_keys: None,
-            server_app_keys: None,
-            initial_crypto_buf: [],
-            handshake_crypto_buf: [],
-            initial_crypto_consumed: 0,
-            handshake_crypto_consumed: 0,
-            handshake_secret: [],
-            master_secret: [],
-            client_hs_traffic_secret: [],
-            server_hs_traffic_secret: [],
-            initial_pn: 0,
-            handshake_pn: 0,
-            app_pn: 0,
-            initial_largest_pn: -1,
-            handshake_largest_pn: -1,
-            app_largest_pn: -1
+            client_initial_keys: None, server_initial_keys: None,
+            client_handshake_keys: None, server_handshake_keys: None,
+            client_app_keys: None, server_app_keys: None,
+            initial_crypto_buf: [], handshake_crypto_buf: [],
+            initial_crypto_consumed: 0, handshake_crypto_consumed: 0,
+            handshake_secret: [], master_secret: [],
+            client_hs_traffic_secret: [], server_hs_traffic_secret: [],
+            initial_pn: 0, handshake_pn: 0, app_pn: 0,
+            initial_largest_pn: -1, handshake_largest_pn: -1, app_largest_pn: -1,
+            initial_pn_mask: 0, handshake_pn_mask: 0, app_pn_mask: 0
         )
 
 # ============================================================================
@@ -359,30 +351,36 @@ fn derive_application_secrets(handshake_secret: [u8], transcript_hash: [u8]) -> 
 # AAD = QUIC packet header (up to and including the packet number).
 # ============================================================================
 
-fn quic_compute_nonce(iv: [u8], packet_number: i64) -> [u8]:
-    """Compute AEAD nonce by XORing IV with left-padded packet number.
+fn quic_pn_replay_check(largest_pn: i64, seen_mask: i64, pn: i64) -> (bool, i64, i64):
+    """RFC 9000 §13.2.3 62-bit sliding-window packet number replay detector."""
+    if pn < 0:
+        return (false, largest_pn, seen_mask)
+    if largest_pn < 0:
+        return (true, pn, 1)
+    if pn > largest_pn:
+        val delta = pn - largest_pn
+        val nm = if delta >= 62: 1 else: ((seen_mask << delta) | 1) & 0x3fffffffffffffff
+        return (true, pn, nm)
+    val diff = largest_pn - pn
+    if diff >= 62:
+        return (false, largest_pn, seen_mask)
+    if ((seen_mask >> diff) & 1) != 0:
+        return (false, largest_pn, seen_mask)
+    (true, largest_pn, seen_mask | (1 << diff))
 
-    RFC 9001 §5.3: nonce = iv XOR pn (pn zero-extended to iv length).
-    """
+fn quic_compute_nonce(iv: [u8], packet_number: i64) -> [u8]:
+    """Compute AEAD nonce by XORing IV with left-padded 62-bit packet number."""
     var nonce: [u8] = []
-    var i = 0
-    loop:
-        if i >= iv.len():
-            break
+    var i: i64 = 0
+    while i < iv.len():
         nonce.push(iv[i])
         i = i + 1
-
-    # XOR packet number into the rightmost bytes of nonce
     val pn_offset = nonce.len() - 1
-    nonce[pn_offset] = ((nonce[pn_offset] as i64) ^ (packet_number & 0xff)) as u8
-    if pn_offset >= 1:
-        nonce[pn_offset - 1] = ((nonce[pn_offset - 1] as i64) ^ ((packet_number >> 8) & 0xff)) as u8
-    if pn_offset >= 2:
-        nonce[pn_offset - 2] = ((nonce[pn_offset - 2] as i64) ^ ((packet_number >> 16) & 0xff)) as u8
-    if pn_offset >= 3:
-        nonce[pn_offset - 3] = ((nonce[pn_offset - 3] as i64) ^ ((packet_number >> 24) & 0xff)) as u8
-
-    return nonce
+    var bi: i64 = 0
+    while bi < 8 and pn_offset - bi >= 0:
+        nonce[pn_offset - bi] = ((nonce[pn_offset - bi] as i64) ^ ((packet_number >> (bi * 8)) & 0xff)) as u8
+        bi = bi + 1
+    nonce
 
 fn quic_aead_encrypt(keys: QuicPacketKeys, pn: i64, header: [u8], payload: [u8]) -> text:
     """Encrypt a QUIC packet payload with AES-128-GCM.
@@ -499,16 +497,9 @@ fn quic_csprng_bytes(length: i64) -> [u8]:
 # ============================================================================
 
 fn quic_header_protect_mask(hp_key: [u8], sample: [u8]) -> [u8]:
-    """Compute header protection mask from ciphertext sample.
-
-    Uses AES-ECB(hp_key, sample) → first 5 bytes as mask.
-
-    Parameters:
-        hp_key: 16-byte header protection key
-        sample: 16-byte ciphertext sample
-    Returns: 5-byte mask
-    """
-    # RFC 9001 §5.4.3: mask = AES-ECB(hp_key, sample)[0..4] via pure-Simple AES.
+    """Compute 5-byte AES-ECB header protection mask (RFC 9001 §5.4.3)."""
+    if hp_key.len() != QUIC_HP_KEY_LEN or sample.len() != 16:
+        return []
     var key_u8: [u8] = []
     var i: i64 = 0
     while i < 16:
@@ -521,7 +512,7 @@ fn quic_header_protect_mask(hp_key: [u8], sample: [u8]) -> [u8]:
     while j < 5:
         mask.push(block[j])
         j = j + 1
-    return mask
+    mask
 
 fn quic_apply_header_protection(header: [u8], mask: [u8], pn_offset: i64, pn_len: i64) -> [u8]:
     """Apply header protection by XORing mask into header bytes.
@@ -779,7 +770,7 @@ export QuicEncryptionLevel, QuicTlsState, QuicPacketKeys, QuicCryptoState
 export QuicCryptoBufResult, QuicRawHandshakeMsg, QuicRawExtractResult
 export quic_hkdf_expand_label, derive_initial_secret, derive_initial_secrets, derive_quic_keys
 export derive_secret, derive_early_secret, derive_handshake_secrets, derive_application_secrets
-export quic_compute_nonce, quic_aead_encrypt, quic_aead_decrypt
+export quic_compute_nonce, quic_pn_replay_check, quic_aead_encrypt, quic_aead_decrypt
 export quic_aead_seal_bytes, quic_aead_open_bytes, quic_csprng_bytes
 export quic_header_protect_mask, quic_apply_header_protection, crypto_buffer_append, crypto_buffer_append_checked
 export TLS_HS_CLIENT_HELLO, TLS_HS_SERVER_HELLO, TLS_HS_ENCRYPTED_EXTENSIONS

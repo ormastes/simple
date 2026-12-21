@@ -38,9 +38,7 @@ class _QCertTlv:
     val_len: i64
     end_pos: i64
 
-# ============================================================================
 # PKCS#8 v1 Ed25519 Seed Extraction (RFC 8410)
-# ============================================================================
 
 fn _qcert_is_all_zero(data: [u8]) -> bool:
     var i: i64 = 0
@@ -97,9 +95,7 @@ fn quic_extract_ed25519_seed(key_der_or_seed: [u8]) -> Result<[u8], text>:
         return Ok(seed)
     Err("ed25519 key must be 32-byte seed or 48-byte PKCS#8 DER")
 
-# ============================================================================
 # Strict Bounds-Checked DER TLV Walker
-# ============================================================================
 
 fn _qcert_read_tlv(data: [u8], pos: i64, limit: i64) -> Result<_QCertTlv, text>:
     if pos < 0 or limit < pos or limit > data.len():
@@ -132,13 +128,7 @@ fn _qcert_read_tlv(data: [u8], pos: i64, limit: i64) -> Result<_QCertTlv, text>:
         val_start = val_start + num_octets
     if val_len < 0 or val_len > limit - val_start:
         return Err("der: truncated value")
-    Ok(_QCertTlv(
-        tag: tag,
-        start: pos,
-        val_start: val_start,
-        val_len: val_len,
-        end_pos: val_start + val_len
-    ))
+    Ok(_QCertTlv(tag: tag, start: pos, val_start: val_start, val_len: val_len, end_pos: val_start + val_len))
 
 fn _qcert_is_ed25519_alg_id(data: [u8], tlv: _QCertTlv) -> bool:
     if tlv.tag != 0x30:
@@ -153,9 +143,7 @@ fn _qcert_is_ed25519_alg_id(data: [u8], tlv: _QCertTlv) -> bool:
             val ed_oid: [u8] = [0x2bu8, 0x65u8, 0x70u8]
             return _qcert_bytes_eq(oid_bytes, ed_oid)
 
-# ============================================================================
 # ASN.1 Time Parsing (UTCTime / GeneralizedTime -> Unix Epoch Seconds)
-# ============================================================================
 
 fn _qcert_is_leap(year: i64) -> bool:
     ((year % 4) == 0 and (year % 100) != 0) or ((year % 400) == 0)
@@ -231,13 +219,16 @@ fn _qcert_parse_time(data: [u8], tlv: _QCertTlv) -> Result<i64, text>:
     val days = _qcert_days_from_civil(year, month, day)
     Ok(days * 86400 + hour * 3600 + minute * 60 + second)
 
+fn _qcert_is_dns_byte(b: i64) -> bool:
+    (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57) or b == 45 or b == 46 or b == 42 or b == 95
+
 fn _qcert_ascii_bytes_to_lower_text(data: [u8]) -> Result<text, text>:
     var out = ""
     var i: i64 = 0
     while i < data.len():
         val b = (data[i] as i64) & 0xff
-        if b < 0x21 or b > 0x7e:
-            return Err("cert: non-printable ASCII in dNSName")
+        if not _qcert_is_dns_byte(b):
+            return Err("cert: invalid character in dNSName")
         val lb = if b >= 65 and b <= 90: b + 32 else: b
         out = out + _qcert_ascii_char(lb)
         i = i + 1
@@ -246,7 +237,7 @@ fn _qcert_ascii_bytes_to_lower_text(data: [u8]) -> Result<text, text>:
 fn _qcert_ascii_char(code: i64) -> text:
     val tbl = " !\"#$%&'()*+,-./0123456789:;<=>?@abcdefghijklmnopqrstuvwxyz[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
     if code < 32 or code > 126:
-        return "?"
+        return ""
     tbl[code - 32]
 
 fn _qcert_lower_ascii_text(s: text) -> text:
@@ -255,14 +246,14 @@ fn _qcert_lower_ascii_text(s: text) -> text:
     var i: i64 = 0
     while i < bytes.len():
         val b = (bytes[i] as i64) & 0xff
+        if not _qcert_is_dns_byte(b):
+            return ""
         val lb = if b >= 65 and b <= 90: b + 32 else: b
         out = out + _qcert_ascii_char(lb)
         i = i + 1
     out
 
-# ============================================================================
 # X.509 Extensions (BasicConstraints & SAN dNSName)
-# ============================================================================
 
 fn _qcert_parse_basic_constraints(data: [u8], val_start: i64, val_end: i64) -> Result<bool, text>:
     val seq_r = _qcert_read_tlv(data, val_start, val_end)
@@ -312,9 +303,7 @@ fn _qcert_parse_san_dns(data: [u8], val_start: i64, val_end: i64) -> Result<[tex
                         pos = gn.end_pos
     Ok(names)
 
-# ============================================================================
 # X.509 Certificate Parser (Ed25519 Only)
-# ============================================================================
 
 fn quic_parse_ed25519_x509_der(der: [u8]) -> Result<QuicParsedCert, text>:
     """Parse and validate a DER-encoded Ed25519 X.509 certificate."""
@@ -362,20 +351,20 @@ fn quic_parse_ed25519_x509_der(der: [u8]) -> Result<QuicParsedCert, text>:
     match first_r:
         case Err(e): return Err(e)
         case Ok(t): cur = t
-    if cur.tag == 0xa0:
-        val ver_r = _qcert_read_tlv(der, cur.val_start, cur.end_pos)
-        match ver_r:
-            case Err(e): return Err(e)
-            case Ok(vt):
-                if vt.tag != 0x02 or vt.val_len != 1 or vt.end_pos != cur.end_pos:
-                    return Err("cert: invalid version field")
-                val ver_val = (der[vt.val_start] as i64) & 0xff
-                if ver_val != 2:
-                    return Err("cert: only X.509 v3 certificates supported")
-        pos = cur.end_pos
-        match _qcert_read_tlv(der, pos, lim):
-            case Err(e): return Err(e)
-            case Ok(t): cur = t
+    if cur.tag != 0xa0:
+        return Err("cert: X.509 v3 explicit version tag required")
+    val ver_r = _qcert_read_tlv(der, cur.val_start, cur.end_pos)
+    match ver_r:
+        case Err(e): return Err(e)
+        case Ok(vt):
+            if vt.tag != 0x02 or vt.val_len != 1 or vt.end_pos != cur.end_pos:
+                return Err("cert: invalid version field")
+            if ((der[vt.val_start] as i64) & 0xff) != 2:
+                return Err("cert: only X.509 v3 certificates supported")
+    pos = cur.end_pos
+    match _qcert_read_tlv(der, pos, lim):
+        case Err(e): return Err(e)
+        case Ok(t): cur = t
     # serialNumber (INTEGER)
     if cur.tag != 0x02 or cur.val_len < 1:
         return Err("cert: invalid serialNumber")
@@ -499,7 +488,14 @@ fn quic_parse_ed25519_x509_der(der: [u8]) -> Result<QuicParsedCert, text>:
                                         match _qcert_read_tlv(der, xpos, ext.end_pos):
                                             case Err(e): return Err(e)
                                             case Ok(t): x_next = t
+                                        var is_critical = false
                                         if x_next.tag == 0x01:
+                                            if x_next.val_len != 1:
+                                                return Err("cert: invalid extension critical BOOL")
+                                            val cb = (der[x_next.val_start] as i64) & 0xff
+                                            if cb != 0x00 and cb != 0xff:
+                                                return Err("cert: non-DER extension critical BOOL")
+                                            is_critical = cb == 0xff
                                             xpos = x_next.end_pos
                                             match _qcert_read_tlv(der, xpos, ext.end_pos):
                                                 case Err(e): return Err(e)
@@ -518,57 +514,63 @@ fn quic_parse_ed25519_x509_der(der: [u8]) -> Result<QuicParsedCert, text>:
                                                         dns_names.push(found[ni])
                                                         ni = ni + 1
                                                 case Err(e): return Err(e)
+                                        elif is_critical:
+                                            return Err("cert: unrecognized critical extension")
                                         epos = ext.end_pos
                     pos = opt.end_pos
                 else:
                     return Err("cert: unexpected trailing field in tbsCertificate")
 
     Ok(QuicParsedCert(
-        tbs_raw: tbs_raw,
-        issuer_raw: issuer_raw,
-        subject_raw: subject_raw,
-        spki_ed25519_pub: pub_bytes,
-        not_before_unix: not_before,
-        not_after_unix: not_after,
-        is_ca: is_ca,
-        dns_names: dns_names,
-        sig_bytes: sig_bytes
+        tbs_raw: tbs_raw, issuer_raw: issuer_raw, subject_raw: subject_raw,
+        spki_ed25519_pub: pub_bytes, not_before_unix: not_before,
+        not_after_unix: not_after, is_ca: is_ca, dns_names: dns_names, sig_bytes: sig_bytes
     ))
 
-# ============================================================================
 # RFC 6125 Hostname Matching (SAN dNSName only, no CN fallback)
-# ============================================================================
+
+fn _qcert_valid_suffix(s: [u8]) -> bool:
+    if s.len() < 3 or (s[0] as i64) == 46 or (s[s.len() - 1] as i64) == 46:
+        return false
+    var has_dot = false
+    var prev_dot = false
+    var i: i64 = 0
+    while i < s.len():
+        val b = (s[i] as i64) & 0xff
+        if b == 42: return false
+        if b == 46:
+            if prev_dot: return false
+            has_dot = true
+            prev_dot = true
+        else:
+            prev_dot = false
+        i = i + 1
+    has_dot
 
 fn _qcert_dns_match_one(pattern: text, host: text) -> bool:
     val pb = text_to_bytes(pattern)
     val hb = text_to_bytes(host)
-    if _qcert_bytes_eq(pb, hb):
-        return true
     if pb.len() > 2 and (pb[0] as i64) == 42 and (pb[1] as i64) == 46:
         val suffix = _qcert_slice(pb, 2, pb.len() - 2)
-        var has_dot = false
-        var si: i64 = 0
-        while si < suffix.len():
-            if (suffix[si] as i64) == 46:
-                has_dot = true
-            si = si + 1
-        if suffix.len() == 0 or not has_dot:
+        if not _qcert_valid_suffix(suffix) or hb.len() <= suffix.len() + 1:
             return false
-        if hb.len() <= suffix.len() + 1:
+        if (hb[0] as i64) == 46 or (hb[hb.len() - 1] as i64) == 46:
             return false
         val label_len = hb.len() - suffix.len() - 1
         if (hb[label_len] as i64) != 46:
             return false
-        val tail = _qcert_slice(hb, label_len + 1, suffix.len())
-        if not _qcert_bytes_eq(tail, suffix):
+        if not _qcert_bytes_eq(_qcert_slice(hb, label_len + 1, suffix.len()), suffix):
             return false
         var li: i64 = 0
         while li < label_len:
-            if (hb[li] as i64) == 46:
-                return false
+            if (hb[li] as i64) == 46: return false
             li = li + 1
         return true
-    false
+    var si: i64 = 0
+    while si < pb.len():
+        if (pb[si] as i64) == 42: return false
+        si = si + 1
+    _qcert_bytes_eq(pb, hb)
 
 fn _qcert_matches_san(dns_names: [text], expected_host: text) -> bool:
     val host = _qcert_lower_ascii_text(expected_host)
@@ -581,9 +583,7 @@ fn _qcert_matches_san(dns_names: [text], expected_host: text) -> bool:
         i = i + 1
     false
 
-# ============================================================================
 # Chain Verification
-# ============================================================================
 
 pub fn quic_verify_peer_cert_chain(
     chain: [[u8]],
@@ -643,9 +643,7 @@ pub fn quic_verify_peer_cert_chain(
 
     QuicCertVerifyOutcome.Rejected(reason: "no valid trust anchor signed the chain")
 
-# ============================================================================
 # Deterministic DER Ed25519 X.509 Fixture Builder (tests/self-signed servers)
-# ============================================================================
 
 fn _qcert_der_len(length: i64) -> [u8]:
     if length < 128:
@@ -719,14 +717,8 @@ fn _qcert_build_single_cert(
     signer_seed: [u8],
     signer_pub: [u8]
 ) -> [u8]:
-    var tbs_body: [u8] = []
-    # [0] v3
-    _qcert_append(tbs_body, [0xa0u8, 0x03u8, 0x02u8, 0x01u8, 0x02u8])
-    # serialNumber
-    _qcert_append(tbs_body, [0x02u8, 0x01u8, (serial_byte & 0x7f) as u8])
-    # signature algorithm
+    var tbs_body: [u8] = [0xa0u8, 0x03u8, 0x02u8, 0x01u8, 0x02u8, 0x02u8, 0x01u8, (serial_byte & 0x7f) as u8]
     _qcert_append(tbs_body, _qcert_ed25519_alg_der())
-    # issuer
     _qcert_append(tbs_body, issuer_dn)
     # validity
     var val_body: [u8] = []
