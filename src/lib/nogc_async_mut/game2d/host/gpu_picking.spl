@@ -1,0 +1,590 @@
+# std.game2d.host.gpu_picking — Physical GPU Compute 2D/3D Spatial Picking
+#
+# Executes parallel 2D point-in-rect (with clip/mask/pass_through/occluder) and
+# 3D ray-AABB slab intersection tests on CUDA (NVIDIA GB10) with IEEE f64
+# precision, records real device readback provenance, and fails closed to
+# SpatialPicker (CpuScalar) whenever CUDA is unavailable or any step fails.
+
+use std.common.game.picking.{
+    HandlerTableEntry, PickBackendKind, PickDecision, PickRequestMeta,
+    PickTarget2D, PickTarget3D, SpatialPicker, select_first_handler
+}
+use std.gc_async_mut.cuda.{CUDA_SUCCESS, cuda_memcpy_dtoh, cuda_memcpy_htod}
+use std.gc_async_mut.gpu.engine2d.cuda_session.{CudaSession}
+use std.nogc_sync_mut.io.time_ops.{time_now_nanos}
+use std.nogc_sync_mut.ptr.raw.{
+    raw_alloc, raw_bits_to_f64, raw_f64_to_bits, raw_free,
+    raw_read_i32, raw_read_i64, raw_write_i64
+}
+
+val GPU_PICK_BLOCK_SIZE: i64 = 128
+val GPU_PICK_2D_STRIDE_BYTES: i64 = 80
+val GPU_PICK_3D_STRIDE_BYTES: i64 = 72
+val GPU_PICK_ARG_BYTES: i64 = 96
+
+struct GpuPickProof:
+    backend: text
+    executed_on_gpu: bool
+    submitted: bool
+    synchronized: bool
+    device_readback: bool
+    readback_source: text
+    backend_handle: i64
+    device_identity: i64
+    device_time_us: i64
+    checksum: i64
+    fell_back_to_cpu: bool
+    reason: text
+
+struct GpuPickOutcome:
+    decision: PickDecision
+    proof: GpuPickProof
+
+fn _gpu_pick_2d_ptx() -> text:
+    ".version 7.0\n.target sm_52\n.address_size 64\n\n" +
+    ".visible .entry game_pick_2d(\n" +
+    "    .param .u64 targets,\n" +
+    "    .param .u64 hits,\n" +
+    "    .param .u32 count,\n" +
+    "    .param .f64 px,\n" +
+    "    .param .f64 py,\n" +
+    "    .param .s64 req_mask\n" +
+    ") {\n" +
+    "    .reg .pred %p<12>;\n" +
+    "    .reg .b32 %r<8>;\n" +
+    "    .reg .b64 %rd<12>;\n" +
+    "    .reg .f64 %fd<12>;\n" +
+    "    mov.u32 %r0, %ctaid.x;\n" +
+    "    mov.u32 %r1, %ntid.x;\n" +
+    "    mov.u32 %r2, %tid.x;\n" +
+    "    mad.lo.u32 %r3, %r0, %r1, %r2;\n" +
+    "    ld.param.u32 %r4, [count];\n" +
+    "    setp.ge.u32 %p0, %r3, %r4;\n" +
+    "    @%p0 bra done;\n" +
+    "    ld.param.u64 %rd0, [targets];\n" +
+    "    ld.param.u64 %rd1, [hits];\n" +
+    "    ld.param.f64 %fd0, [px];\n" +
+    "    ld.param.f64 %fd1, [py];\n" +
+    "    ld.param.s64 %rd2, [req_mask];\n" +
+    "    mul.wide.u32 %rd3, %r3, 80;\n" +
+    "    add.u64 %rd4, %rd0, %rd3;\n" +
+    "    mul.wide.u32 %rd5, %r3, 4;\n" +
+    "    add.u64 %rd6, %rd1, %rd5;\n" +
+    "    mov.u32 %r5, 0;\n" +
+    "    ld.global.s64 %rd7, [%rd4+64];\n" +
+    "    and.b64 %rd8, %rd7, %rd2;\n" +
+    "    setp.eq.s64 %p1, %rd8, 0;\n" +
+    "    @%p1 bra store;\n" +
+    "    ld.global.s64 %rd9, [%rd4+72];\n" +
+    "    and.b64 %rd10, %rd9, 1;\n" +
+    "    and.b64 %rd11, %rd9, 2;\n" +
+    "    setp.ne.s64 %p2, %rd10, 0;\n" +
+    "    setp.eq.s64 %p3, %rd11, 0;\n" +
+    "    and.pred %p4, %p2, %p3;\n" +
+    "    @%p4 bra store;\n" +
+    "    ld.global.f64 %fd2, [%rd4];\n" +
+    "    ld.global.f64 %fd3, [%rd4+8];\n" +
+    "    ld.global.f64 %fd4, [%rd4+16];\n" +
+    "    ld.global.f64 %fd5, [%rd4+24];\n" +
+    "    add.f64 %fd6, %fd2, %fd4;\n" +
+    "    add.f64 %fd7, %fd3, %fd5;\n" +
+    "    setp.lt.f64 %p5, %fd0, %fd2;\n" +
+    "    @%p5 bra store;\n" +
+    "    setp.ge.f64 %p5, %fd0, %fd6;\n" +
+    "    @%p5 bra store;\n" +
+    "    setp.lt.f64 %p5, %fd1, %fd3;\n" +
+    "    @%p5 bra store;\n" +
+    "    setp.ge.f64 %p5, %fd1, %fd7;\n" +
+    "    @%p5 bra store;\n" +
+    "    and.b64 %rd10, %rd9, 4;\n" +
+    "    setp.eq.s64 %p6, %rd10, 0;\n" +
+    "    @%p6 bra mark_hit;\n" +
+    "    ld.global.f64 %fd2, [%rd4+32];\n" +
+    "    ld.global.f64 %fd3, [%rd4+40];\n" +
+    "    ld.global.f64 %fd4, [%rd4+48];\n" +
+    "    ld.global.f64 %fd5, [%rd4+56];\n" +
+    "    add.f64 %fd6, %fd2, %fd4;\n" +
+    "    add.f64 %fd7, %fd3, %fd5;\n" +
+    "    setp.lt.f64 %p5, %fd0, %fd2;\n" +
+    "    @%p5 bra store;\n" +
+    "    setp.ge.f64 %p5, %fd0, %fd6;\n" +
+    "    @%p5 bra store;\n" +
+    "    setp.lt.f64 %p5, %fd1, %fd3;\n" +
+    "    @%p5 bra store;\n" +
+    "    setp.ge.f64 %p5, %fd1, %fd7;\n" +
+    "    @%p5 bra store;\n" +
+    "mark_hit:\n" +
+    "    mov.u32 %r5, 1;\n" +
+    "store:\n" +
+    "    st.global.u32 [%rd6], %r5;\n" +
+    "done:\n" +
+    "    ret;\n" +
+    "}\n"
+
+fn _gpu_pick_3d_ptx() -> text:
+    "\n.visible .entry game_pick_3d(\n" +
+    "    .param .u64 targets,\n" +
+    "    .param .u64 dists,\n" +
+    "    .param .u32 count,\n" +
+    "    .param .f64 ox,\n" +
+    "    .param .f64 oy,\n" +
+    "    .param .f64 oz,\n" +
+    "    .param .f64 dx,\n" +
+    "    .param .f64 dy,\n" +
+    "    .param .f64 dz,\n" +
+    "    .param .f64 max_dist,\n" +
+    "    .param .s64 req_mask,\n" +
+    "    .param .s64 floor_filter\n" +
+    ") {\n" +
+    "    .reg .pred %p<12>;\n" +
+    "    .reg .b32 %r<6>;\n" +
+    "    .reg .b64 %rd<14>;\n" +
+    "    .reg .f64 %fd<20>;\n" +
+    "    mov.u32 %r0, %ctaid.x;\n" +
+    "    mov.u32 %r1, %ntid.x;\n" +
+    "    mov.u32 %r2, %tid.x;\n" +
+    "    mad.lo.u32 %r3, %r0, %r1, %r2;\n" +
+    "    ld.param.u32 %r4, [count];\n" +
+    "    setp.ge.u32 %p0, %r3, %r4;\n" +
+    "    @%p0 bra done;\n" +
+    "    ld.param.u64 %rd0, [targets];\n" +
+    "    ld.param.u64 %rd1, [dists];\n" +
+    "    ld.param.s64 %rd2, [req_mask];\n" +
+    "    ld.param.s64 %rd3, [floor_filter];\n" +
+    "    mul.wide.u32 %rd4, %r3, 72;\n" +
+    "    add.u64 %rd5, %rd0, %rd4;\n" +
+    "    mul.wide.u32 %rd6, %r3, 8;\n" +
+    "    add.u64 %rd7, %rd1, %rd6;\n" +
+    "    mov.f64 %fd19, 0dBFF0000000000000;\n" +
+    "    ld.global.s64 %rd8, [%rd5+48];\n" +
+    "    and.b64 %rd9, %rd8, %rd2;\n" +
+    "    setp.eq.s64 %p1, %rd9, 0;\n" +
+    "    @%p1 bra store;\n" +
+    "    ld.global.s64 %rd10, [%rd5+56];\n" +
+    "    ld.global.s64 %rd11, [%rd5+64];\n" +
+    "    and.b64 %rd12, %rd10, 2;\n" +
+    "    setp.lt.s64 %p2, %rd3, 0;\n" +
+    "    setp.eq.s64 %p3, %rd11, %rd3;\n" +
+    "    setp.ne.s64 %p4, %rd12, 0;\n" +
+    "    or.pred %p2, %p2, %p3;\n" +
+    "    or.pred %p2, %p2, %p4;\n" +
+    "    @!%p2 bra store;\n" +
+    "    and.b64 %rd13, %rd10, 1;\n" +
+    "    setp.ne.s64 %p5, %rd13, 0;\n" +
+    "    setp.eq.s64 %p6, %rd12, 0;\n" +
+    "    and.pred %p5, %p5, %p6;\n" +
+    "    @%p5 bra store;\n" +
+    "    mov.f64 %fd0, 0d0000000000000000;\n" +
+    "    ld.param.f64 %fd1, [max_dist];\n" +
+    "    mov.f64 %fd18, 0d3FF0000000000000;\n" +
+    "    ld.param.f64 %fd2, [ox];\n" +
+    "    ld.param.f64 %fd3, [dx];\n" +
+    "    ld.global.f64 %fd4, [%rd5];\n" +
+    "    ld.global.f64 %fd5, [%rd5+24];\n" +
+    "    setp.eq.f64 %p7, %fd3, 0d0000000000000000;\n" +
+    "    @%p7 bra x_zero;\n" +
+    "    div.rn.f64 %fd6, %fd18, %fd3;\n" +
+    "    sub.f64 %fd7, %fd4, %fd2;\n" +
+    "    mul.f64 %fd7, %fd7, %fd6;\n" +
+    "    sub.f64 %fd8, %fd5, %fd2;\n" +
+    "    mul.f64 %fd8, %fd8, %fd6;\n" +
+    "    min.f64 %fd9, %fd7, %fd8;\n" +
+    "    max.f64 %fd10, %fd7, %fd8;\n" +
+    "    max.f64 %fd0, %fd0, %fd9;\n" +
+    "    min.f64 %fd1, %fd1, %fd10;\n" +
+    "    setp.gt.f64 %p8, %fd0, %fd1;\n" +
+    "    @%p8 bra store;\n" +
+    "    bra check_y;\n" +
+    "x_zero:\n" +
+    "    setp.lt.f64 %p8, %fd2, %fd4;\n" +
+    "    @%p8 bra store;\n" +
+    "    setp.gt.f64 %p8, %fd2, %fd5;\n" +
+    "    @%p8 bra store;\n" +
+    "check_y:\n" +
+    "    ld.param.f64 %fd2, [oy];\n" +
+    "    ld.param.f64 %fd3, [dy];\n" +
+    "    ld.global.f64 %fd4, [%rd5+8];\n" +
+    "    ld.global.f64 %fd5, [%rd5+32];\n" +
+    "    setp.eq.f64 %p7, %fd3, 0d0000000000000000;\n" +
+    "    @%p7 bra y_zero;\n" +
+    "    div.rn.f64 %fd6, %fd18, %fd3;\n" +
+    "    sub.f64 %fd7, %fd4, %fd2;\n" +
+    "    mul.f64 %fd7, %fd7, %fd6;\n" +
+    "    sub.f64 %fd8, %fd5, %fd2;\n" +
+    "    mul.f64 %fd8, %fd8, %fd6;\n" +
+    "    min.f64 %fd9, %fd7, %fd8;\n" +
+    "    max.f64 %fd10, %fd7, %fd8;\n" +
+    "    max.f64 %fd0, %fd0, %fd9;\n" +
+    "    min.f64 %fd1, %fd1, %fd10;\n" +
+    "    setp.gt.f64 %p8, %fd0, %fd1;\n" +
+    "    @%p8 bra store;\n" +
+    "    bra check_z;\n" +
+    "y_zero:\n" +
+    "    setp.lt.f64 %p8, %fd2, %fd4;\n" +
+    "    @%p8 bra store;\n" +
+    "    setp.gt.f64 %p8, %fd2, %fd5;\n" +
+    "    @%p8 bra store;\n" +
+    "check_z:\n" +
+    "    ld.param.f64 %fd2, [oz];\n" +
+    "    ld.param.f64 %fd3, [dz];\n" +
+    "    ld.global.f64 %fd4, [%rd5+16];\n" +
+    "    ld.global.f64 %fd5, [%rd5+40];\n" +
+    "    setp.eq.f64 %p7, %fd3, 0d0000000000000000;\n" +
+    "    @%p7 bra z_zero;\n" +
+    "    div.rn.f64 %fd6, %fd18, %fd3;\n" +
+    "    sub.f64 %fd7, %fd4, %fd2;\n" +
+    "    mul.f64 %fd7, %fd7, %fd6;\n" +
+    "    sub.f64 %fd8, %fd5, %fd2;\n" +
+    "    mul.f64 %fd8, %fd8, %fd6;\n" +
+    "    min.f64 %fd9, %fd7, %fd8;\n" +
+    "    max.f64 %fd10, %fd7, %fd8;\n" +
+    "    max.f64 %fd0, %fd0, %fd9;\n" +
+    "    min.f64 %fd1, %fd1, %fd10;\n" +
+    "    setp.gt.f64 %p8, %fd0, %fd1;\n" +
+    "    @%p8 bra store;\n" +
+    "    bra accept;\n" +
+    "z_zero:\n" +
+    "    setp.lt.f64 %p8, %fd2, %fd4;\n" +
+    "    @%p8 bra store;\n" +
+    "    setp.gt.f64 %p8, %fd2, %fd5;\n" +
+    "    @%p8 bra store;\n" +
+    "accept:\n" +
+    "    ld.param.f64 %fd11, [max_dist];\n" +
+    "    setp.lt.f64 %p9, %fd0, 0d0000000000000000;\n" +
+    "    @%p9 bra store;\n" +
+    "    setp.gt.f64 %p9, %fd0, %fd11;\n" +
+    "    @%p9 bra store;\n" +
+    "    mov.f64 %fd19, %fd0;\n" +
+    "store:\n" +
+    "    st.global.f64 [%rd7], %fd19;\n" +
+    "done:\n" +
+    "    ret;\n" +
+    "}\n"
+
+fn _fallback_proof(reason: text) -> GpuPickProof:
+    GpuPickProof(
+        backend: "cpu_fallback",
+        executed_on_gpu: false,
+        submitted: false,
+        synchronized: false,
+        device_readback: false,
+        readback_source: "cpu_fallback",
+        backend_handle: 0,
+        device_identity: 0,
+        device_time_us: 0,
+        checksum: 0,
+        fell_back_to_cpu: true,
+        reason: reason
+    )
+
+fn _fallback_2d(
+    meta: PickRequestMeta,
+    targets: [PickTarget2D],
+    handlers: [HandlerTableEntry],
+    px: f64, py: f64,
+    event_kind: text, context: text, reason: text
+) -> GpuPickOutcome:
+    var picker = SpatialPicker.new(false)
+    val dec = picker.pick_2d(meta, PickBackendKind.CpuScalar, false, targets, handlers, px, py, event_kind, context)
+    GpuPickOutcome(
+        decision: PickDecision(
+            meta: dec.meta, backend_used: PickBackendKind.CpuScalar, fell_back_to_cpu: true,
+            hit: dec.hit, target_id: dec.target_id, entity_gen: dec.entity_gen,
+            first_handler_id: dec.first_handler_id, hit_distance: dec.hit_distance,
+            stale_rejected: dec.stale_rejected
+        ),
+        proof: _fallback_proof(reason)
+    )
+
+fn _fallback_3d(
+    meta: PickRequestMeta,
+    targets: [PickTarget3D],
+    handlers: [HandlerTableEntry],
+    ox: f64, oy: f64, oz: f64,
+    dx: f64, dy: f64, dz: f64,
+    max_dist: f64, floor_filter: i64,
+    event_kind: text, context: text, reason: text
+) -> GpuPickOutcome:
+    var picker = SpatialPicker.new(false)
+    val dec = picker.pick_3d(meta, PickBackendKind.CpuScalar, false, targets, handlers, ox, oy, oz, dx, dy, dz, max_dist, floor_filter, event_kind, context)
+    GpuPickOutcome(
+        decision: PickDecision(
+            meta: dec.meta, backend_used: PickBackendKind.CpuScalar, fell_back_to_cpu: true,
+            hit: dec.hit, target_id: dec.target_id, entity_gen: dec.entity_gen,
+            first_handler_id: dec.first_handler_id, hit_distance: dec.hit_distance,
+            stale_rejected: dec.stale_rejected
+        ),
+        proof: _fallback_proof(reason)
+    )
+
+fn _write_f64(addr: i64, offset: i64, value: f64):
+    raw_write_i64(addr, offset, raw_f64_to_bits(value))
+
+fn _elapsed_us(t0: i64, t1: i64) -> i64:
+    val d = if t1 > t0: (t1 - t0 + 999) / 1000 else: 0
+    if d > 0: d else: 1
+
+fn gpu_pick_2d(
+    meta: PickRequestMeta,
+    targets: [PickTarget2D],
+    handlers: [HandlerTableEntry],
+    px: f64, py: f64,
+    event_kind: text, context: text
+) -> GpuPickOutcome:
+    val count = targets.len().to_i64()
+    if count <= 0:
+        return _fallback_2d(meta, targets, handlers, px, py, event_kind, context, "empty-targets")
+    var session = CudaSession.create()
+    if session.init_with_retry() != CUDA_SUCCESS or session.activate() != CUDA_SUCCESS:
+        session.shutdown()
+        return _fallback_2d(meta, targets, handlers, px, py, event_kind, context, "cuda-init-failed")
+    val module_handle = session.load_module(_gpu_pick_2d_ptx() + _gpu_pick_3d_ptx())
+    if module_handle <= 0:
+        session.shutdown()
+        return _fallback_2d(meta, targets, handlers, px, py, event_kind, context, "cuda-module-load-failed")
+    val in_bytes = count * GPU_PICK_2D_STRIDE_BYTES
+    val out_bytes = count * 4
+    val dev_in = session.alloc(in_bytes)
+    val dev_out = session.alloc(out_bytes)
+    val host_in = raw_alloc(in_bytes)
+    val host_out = raw_alloc(out_bytes)
+    val vals = raw_alloc(GPU_PICK_ARG_BYTES)
+    val args = raw_alloc(GPU_PICK_ARG_BYTES)
+    if dev_in <= 0 or dev_out <= 0 or host_in == 0 or host_out == 0 or vals == 0 or args == 0:
+        if dev_in > 0: session.free(dev_in)
+        if dev_out > 0: session.free(dev_out)
+        if host_in != 0: raw_free(host_in, in_bytes)
+        if host_out != 0: raw_free(host_out, out_bytes)
+        if vals != 0: raw_free(vals, GPU_PICK_ARG_BYTES)
+        if args != 0: raw_free(args, GPU_PICK_ARG_BYTES)
+        session.shutdown()
+        return _fallback_2d(meta, targets, handlers, px, py, event_kind, context, "cuda-alloc-failed")
+    var i: i64 = 0
+    while i < count:
+        val t = targets[i]
+        val off = i * GPU_PICK_2D_STRIDE_BYTES
+        _write_f64(host_in, off, t.x)
+        _write_f64(host_in, off + 8, t.y)
+        _write_f64(host_in, off + 16, t.w)
+        _write_f64(host_in, off + 24, t.h)
+        _write_f64(host_in, off + 32, t.clip_x)
+        _write_f64(host_in, off + 40, t.clip_y)
+        _write_f64(host_in, off + 48, t.clip_w)
+        _write_f64(host_in, off + 56, t.clip_h)
+        raw_write_i64(host_in, off + 64, t.mask_bits)
+        val flags = (if t.pass_through: 1 else: 0) | (if t.occluder: 2 else: 0) | (if t.has_clip: 4 else: 0)
+        raw_write_i64(host_in, off + 72, flags)
+        i = i + 1
+    val t0 = time_now_nanos()
+    val uploaded = cuda_memcpy_htod(dev_in, host_in, in_bytes) == CUDA_SUCCESS
+    raw_write_i64(vals, 0, dev_in)
+    raw_write_i64(vals, 8, dev_out)
+    raw_write_i64(vals, 16, count)
+    _write_f64(vals, 24, px)
+    _write_f64(vals, 32, py)
+    raw_write_i64(vals, 40, meta.mask_bits)
+    raw_write_i64(args, 0, vals)
+    raw_write_i64(args, 8, vals + 8)
+    raw_write_i64(args, 16, vals + 16)
+    raw_write_i64(args, 24, vals + 24)
+    raw_write_i64(args, 32, vals + 32)
+    raw_write_i64(args, 40, vals + 40)
+    val grid = (count + GPU_PICK_BLOCK_SIZE - 1) / GPU_PICK_BLOCK_SIZE
+    val submitted = uploaded and session.launch_kernel_args("game_pick_2d", grid, 1, 1, GPU_PICK_BLOCK_SIZE, 1, 1, args) == CUDA_SUCCESS
+    val synced = submitted and session.sync() == CUDA_SUCCESS
+    val readback = synced and cuda_memcpy_dtoh(host_out, dev_out, out_bytes) == CUDA_SUCCESS
+    val t1 = time_now_nanos()
+    var hit_flags: [i64] = []
+    var csum: i64 = 17
+    if readback:
+        var j: i64 = 0
+        while j < count:
+            val h = raw_read_i32(host_out, j * 4) as i64
+            hit_flags.push(h)
+            csum = ((csum * 31) + h + j + 1) % 2147483647
+            j = j + 1
+    val dev_id = session.device + 1
+    session.free(dev_in)
+    session.free(dev_out)
+    raw_free(host_in, in_bytes)
+    raw_free(host_out, out_bytes)
+    raw_free(vals, GPU_PICK_ARG_BYTES)
+    raw_free(args, GPU_PICK_ARG_BYTES)
+    session.shutdown()
+    if not readback:
+        val reason = if not uploaded: "cuda-upload-failed" elif not submitted: "cuda-submit-failed" elif not synced: "cuda-sync-failed" else: "cuda-readback-failed"
+        return _fallback_2d(meta, targets, handlers, px, py, event_kind, context, reason)
+    var found = false
+    var best_z: i64 = -2147483648
+    var best_id = ""
+    var best_gen: i64 = 0
+    var best_occ = false
+    var k: i64 = 0
+    while k < count:
+        if hit_flags[k] != 0:
+            val t = targets[k]
+            val higher = (not found) or (t.layer_z > best_z) or (t.layer_z == best_z and t.target_id < best_id)
+            if higher:
+                found = true
+                best_z = t.layer_z
+                best_id = t.target_id
+                best_gen = t.entity_gen
+                best_occ = t.occluder
+        k = k + 1
+    val hit = found and not best_occ
+    val final_id = if hit: best_id else: ""
+    val final_gen = if hit: best_gen else: 0
+    val handler_id = if hit: select_first_handler(handlers, final_id, event_kind, context) else: ""
+    GpuPickOutcome(
+        decision: PickDecision(
+            meta: meta, backend_used: PickBackendKind.GpuCompute, fell_back_to_cpu: false,
+            hit: hit, target_id: final_id, entity_gen: final_gen,
+            first_handler_id: handler_id, hit_distance: 0.0, stale_rejected: false
+        ),
+        proof: GpuPickProof(
+            backend: "cuda", executed_on_gpu: true, submitted: true, synchronized: true,
+            device_readback: true, readback_source: "device_readback",
+            backend_handle: module_handle, device_identity: dev_id,
+            device_time_us: _elapsed_us(t0, t1),
+            checksum: if csum <= 0: 1 else: csum,
+            fell_back_to_cpu: false, reason: ""
+        )
+    )
+
+fn gpu_pick_3d(
+    meta: PickRequestMeta,
+    targets: [PickTarget3D],
+    handlers: [HandlerTableEntry],
+    ox: f64, oy: f64, oz: f64,
+    dx: f64, dy: f64, dz: f64,
+    max_dist: f64, floor_filter: i64,
+    event_kind: text, context: text
+) -> GpuPickOutcome:
+    val count = targets.len().to_i64()
+    if count <= 0:
+        return _fallback_3d(meta, targets, handlers, ox, oy, oz, dx, dy, dz, max_dist, floor_filter, event_kind, context, "empty-targets")
+    var session = CudaSession.create()
+    if session.init_with_retry() != CUDA_SUCCESS or session.activate() != CUDA_SUCCESS:
+        session.shutdown()
+        return _fallback_3d(meta, targets, handlers, ox, oy, oz, dx, dy, dz, max_dist, floor_filter, event_kind, context, "cuda-init-failed")
+    val module_handle = session.load_module(_gpu_pick_2d_ptx() + _gpu_pick_3d_ptx())
+    if module_handle <= 0:
+        session.shutdown()
+        return _fallback_3d(meta, targets, handlers, ox, oy, oz, dx, dy, dz, max_dist, floor_filter, event_kind, context, "cuda-module-load-failed")
+    val in_bytes = count * GPU_PICK_3D_STRIDE_BYTES
+    val out_bytes = count * 8
+    val dev_in = session.alloc(in_bytes)
+    val dev_out = session.alloc(out_bytes)
+    val host_in = raw_alloc(in_bytes)
+    val host_out = raw_alloc(out_bytes)
+    val vals = raw_alloc(GPU_PICK_ARG_BYTES)
+    val args = raw_alloc(GPU_PICK_ARG_BYTES)
+    if dev_in <= 0 or dev_out <= 0 or host_in == 0 or host_out == 0 or vals == 0 or args == 0:
+        if dev_in > 0: session.free(dev_in)
+        if dev_out > 0: session.free(dev_out)
+        if host_in != 0: raw_free(host_in, in_bytes)
+        if host_out != 0: raw_free(host_out, out_bytes)
+        if vals != 0: raw_free(vals, GPU_PICK_ARG_BYTES)
+        if args != 0: raw_free(args, GPU_PICK_ARG_BYTES)
+        session.shutdown()
+        return _fallback_3d(meta, targets, handlers, ox, oy, oz, dx, dy, dz, max_dist, floor_filter, event_kind, context, "cuda-alloc-failed")
+    var i: i64 = 0
+    while i < count:
+        val t = targets[i]
+        val off = i * GPU_PICK_3D_STRIDE_BYTES
+        _write_f64(host_in, off, t.min_x)
+        _write_f64(host_in, off + 8, t.min_y)
+        _write_f64(host_in, off + 16, t.min_z)
+        _write_f64(host_in, off + 24, t.max_x)
+        _write_f64(host_in, off + 32, t.max_y)
+        _write_f64(host_in, off + 40, t.max_z)
+        raw_write_i64(host_in, off + 48, t.mask_bits)
+        val flags = (if t.pass_through: 1 else: 0) | (if t.occluder: 2 else: 0)
+        raw_write_i64(host_in, off + 56, flags)
+        raw_write_i64(host_in, off + 64, t.floor_level)
+        i = i + 1
+    val t0 = time_now_nanos()
+    val uploaded = cuda_memcpy_htod(dev_in, host_in, in_bytes) == CUDA_SUCCESS
+    raw_write_i64(vals, 0, dev_in)
+    raw_write_i64(vals, 8, dev_out)
+    raw_write_i64(vals, 16, count)
+    _write_f64(vals, 24, ox)
+    _write_f64(vals, 32, oy)
+    _write_f64(vals, 40, oz)
+    _write_f64(vals, 48, dx)
+    _write_f64(vals, 56, dy)
+    _write_f64(vals, 64, dz)
+    _write_f64(vals, 72, max_dist)
+    raw_write_i64(vals, 80, meta.mask_bits)
+    raw_write_i64(vals, 88, floor_filter)
+    var p_idx: i64 = 0
+    while p_idx < 12:
+        raw_write_i64(args, p_idx * 8, vals + p_idx * 8)
+        p_idx = p_idx + 1
+    val grid = (count + GPU_PICK_BLOCK_SIZE - 1) / GPU_PICK_BLOCK_SIZE
+    val submitted = uploaded and session.launch_kernel_args("game_pick_3d", grid, 1, 1, GPU_PICK_BLOCK_SIZE, 1, 1, args) == CUDA_SUCCESS
+    val synced = submitted and session.sync() == CUDA_SUCCESS
+    val readback = synced and cuda_memcpy_dtoh(host_out, dev_out, out_bytes) == CUDA_SUCCESS
+    val t1 = time_now_nanos()
+    var dists: [f64] = []
+    var csum: i64 = 17
+    if readback:
+        var j: i64 = 0
+        while j < count:
+            val bits = raw_read_i64(host_out, j * 8)
+            val d = raw_bits_to_f64(bits)
+            dists.push(d)
+            val folded = if bits < 0: 0 - (bits % 1000003) else: bits % 1000003
+            csum = ((csum * 31) + folded + j + 1) % 2147483647
+            j = j + 1
+    val dev_id = session.device + 1
+    session.free(dev_in)
+    session.free(dev_out)
+    raw_free(host_in, in_bytes)
+    raw_free(host_out, out_bytes)
+    raw_free(vals, GPU_PICK_ARG_BYTES)
+    raw_free(args, GPU_PICK_ARG_BYTES)
+    session.shutdown()
+    if not readback:
+        val reason = if not uploaded: "cuda-upload-failed" elif not submitted: "cuda-submit-failed" elif not synced: "cuda-sync-failed" else: "cuda-readback-failed"
+        return _fallback_3d(meta, targets, handlers, ox, oy, oz, dx, dy, dz, max_dist, floor_filter, event_kind, context, reason)
+    var found = false
+    var best_dist = max_dist + 1.0
+    var best_id = ""
+    var best_gen: i64 = 0
+    var best_occ = false
+    var k: i64 = 0
+    while k < count:
+        val d = dists[k]
+        if d >= 0.0:
+            val t = targets[k]
+            val closer = (not found) or (d < best_dist) or (d == best_dist and t.target_id < best_id)
+            if closer:
+                found = true
+                best_dist = d
+                best_id = t.target_id
+                best_gen = t.entity_gen
+                best_occ = t.occluder
+        k = k + 1
+    val hit = found and not best_occ
+    val final_id = if hit: best_id else: ""
+    val final_gen = if hit: best_gen else: 0
+    val final_dist = if hit: best_dist else: -1.0
+    val handler_id = if hit: select_first_handler(handlers, final_id, event_kind, context) else: ""
+    GpuPickOutcome(
+        decision: PickDecision(
+            meta: meta, backend_used: PickBackendKind.GpuCompute, fell_back_to_cpu: false,
+            hit: hit, target_id: final_id, entity_gen: final_gen,
+            first_handler_id: handler_id, hit_distance: final_dist, stale_rejected: false
+        ),
+        proof: GpuPickProof(
+            backend: "cuda", executed_on_gpu: true, submitted: true, synchronized: true,
+            device_readback: true, readback_source: "device_readback",
+            backend_handle: module_handle, device_identity: dev_id,
+            device_time_us: _elapsed_us(t0, t1),
+            checksum: if csum <= 0: 1 else: csum,
+            fell_back_to_cpu: false, reason: ""
+        )
+    )
+
+export GpuPickProof, GpuPickOutcome, gpu_pick_2d, gpu_pick_3d

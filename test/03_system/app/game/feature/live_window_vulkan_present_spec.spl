@@ -52,9 +52,15 @@ Validates live `Engine2D` Vulkan/software frame composition and provenance; nati
 
 use std.spec.step
 use std.spec.{describe, it, expect}
-use std.game.{ActionFrame}
+use std.game.{ActionFrame, DeviceKind}
 use std.game2d.{Game2D}
 use std.game3d.{Game3D}
+use std.common.game.event_router.{EventRouteOutcome, GameInputEvent, InputEventKind}
+use std.common.game.picking.{
+    HandlerTableEntry, PickBackendKind, PickRequestMeta, PickTarget2D,
+    PickTarget3D, SpatialPicker, verify_pick_parity
+}
+use std.nogc_async_mut.game2d.host.gpu_picking.{gpu_pick_2d, gpu_pick_3d}
 use std.nogc_async_mut.game2d.host.live_window_host.{
     GameLiveWindowConfig, GameLiveWindowHost
 }
@@ -159,3 +165,79 @@ describe "Live Window Compositor & Vulkan Host Presentation":
         expect(r_fb.frame_checksum).to_be_greater_than(0)
         vk_host.close()
         g2.close()
+
+    it "isolates HUD vs viewport input, manages pointer lock, and routes Game2D/Game3D.run() through live host":
+        step("Verify HUD vs viewport pointer isolation and pointer-lock auto-release")
+        var host = GameLiveWindowHost.open(GameLiveWindowConfig.software("Input Isolation", 160, 120))
+        val hud_click = GameInputEvent.pointer("win-live-sw", 0, "mouse-0", DeviceKind.Keyboard, 1, InputEventKind.PointerDown, 20.0, 10.0, 0.0, 0.0, 1)
+        expect(host.enqueue_window_event(hud_click)).to_equal(EventRouteOutcome.ConsumedByWebShell)
+        val vp_click = GameInputEvent.pointer("win-live-sw", 0, "mouse-0", DeviceKind.Keyboard, 1, InputEventKind.PointerDown, 20.0, 60.0, 0.0, 0.0, 1)
+        expect(host.enqueue_window_event(vp_click)).to_equal(EventRouteOutcome.DeliveredToViewport)
+        val key_d = GameInputEvent.key("win-live-sw", 0, "kbd-0", InputEventKind.KeyDown, "KeyD", 1)
+        expect(host.enqueue_window_event(key_d)).to_equal(EventRouteOutcome.DeliveredToViewport)
+        val key_sp = GameInputEvent.key("win-live-sw", 0, "kbd-0", InputEventKind.KeyDown, "Space", 1)
+        expect(host.enqueue_window_event(key_sp)).to_equal(EventRouteOutcome.DeliveredToViewport)
+        val frame = host.next_action_frame()
+        expect(frame.move_x).to_equal(1.0)
+        expect(frame.jump_pressed).to_equal(true)
+
+        expect(host.acquire_pointer_lock(true)).to_equal(true)
+        expect(host.is_pointer_locked()).to_equal(true)
+        val esc = GameInputEvent.key("win-live-sw", 0, "kbd-0", InputEventKind.KeyDown, "Escape", 1)
+        val _ = host.enqueue_window_event(esc)
+        expect(host.is_pointer_locked()).to_equal(false)
+
+        expect(host.acquire_pointer_lock(true)).to_equal(true)
+        val blur = GameInputEvent.key("win-live-sw", 0, "kbd-0", InputEventKind.FocusLost, "", 1)
+        val _ = host.enqueue_window_event(blur)
+        expect(host.is_pointer_locked()).to_equal(false)
+
+        expect(host.acquire_pointer_lock(true)).to_equal(true)
+        host.close()
+        expect(host.is_pointer_locked()).to_equal(false)
+
+        step("Verify Game2D.run() and Game3D.run() default non-headless routing executes cleanly")
+        var g2 = Game2D.open(G1_MANIFEST).unwrap()
+        expect(g2.run().is_ok()).to_equal(true)
+        var g3 = Game3D.open(G4_MANIFEST).unwrap()
+        expect(g3.run().is_ok()).to_equal(true)
+
+    it "matches SpatialPicker CpuScalar and SimdBatch with 0 mismatches via physical GPU compute picking":
+        val meta = PickRequestMeta(epoch: 1, window_id: "w1", slot_id: "primary", event_seq: 1, mask_bits: 1)
+        val handlers = [
+            HandlerTableEntry(handler_id: "h_back", target_id: "btn_a", event_kind: "click", context: "game", priority: 1, reg_order: 2, exclusive: false, enabled: true),
+            HandlerTableEntry(handler_id: "h_top", target_id: "btn_b", event_kind: "click", context: "game", priority: 5, reg_order: 1, exclusive: false, enabled: true)
+        ]
+        val targets2d = [
+            PickTarget2D(target_id: "btn_a", entity_gen: 1, layer_z: 1, x: 0.0, y: 0.0, w: 100.0, h: 100.0, has_clip: false, clip_x: 0.0, clip_y: 0.0, clip_w: 0.0, clip_h: 0.0, pass_through: false, occluder: false, mask_bits: 1),
+            PickTarget2D(target_id: "btn_b", entity_gen: 2, layer_z: 5, x: 10.0, y: 10.0, w: 40.0, h: 40.0, has_clip: true, clip_x: 15.0, clip_y: 15.0, clip_w: 30.0, clip_h: 30.0, pass_through: false, occluder: false, mask_bits: 1),
+            PickTarget2D(target_id: "btn_ghost", entity_gen: 3, layer_z: 9, x: 0.0, y: 0.0, w: 100.0, h: 100.0, has_clip: false, clip_x: 0.0, clip_y: 0.0, clip_w: 0.0, clip_h: 0.0, pass_through: true, occluder: false, mask_bits: 1)
+        ]
+        var picker = SpatialPicker.new(true)
+        val cpu2d = picker.pick_2d(meta, PickBackendKind.CpuScalar, false, targets2d, handlers, 20.0, 20.0, "click", "game")
+        val simd2d = picker.pick_2d(meta, PickBackendKind.SimdBatch, false, targets2d, handlers, 20.0, 20.0, "click", "game")
+        val gpu2d = gpu_pick_2d(meta, targets2d, handlers, 20.0, 20.0, "click", "game")
+        expect(gpu2d.proof.executed_on_gpu).to_equal(true)
+        expect(gpu2d.proof.readback_source).to_equal("device_readback")
+        expect(gpu2d.proof.device_identity).to_be_greater_than(0)
+        expect(gpu2d.proof.backend_handle).to_be_greater_than(0)
+        expect(verify_pick_parity(gpu2d.decision, cpu2d)).to_equal(true)
+        expect(verify_pick_parity(gpu2d.decision, simd2d)).to_equal(true)
+        expect(gpu2d.decision.target_id).to_equal("btn_b")
+        expect(gpu2d.decision.first_handler_id).to_equal("h_top")
+
+        val targets3d = [
+            PickTarget3D(target_id: "far", entity_gen: 1, min_x: -1.0, min_y: -1.0, min_z: 8.0, max_x: 1.0, max_y: 1.0, max_z: 10.0, pass_through: false, occluder: false, mask_bits: 1, floor_level: 0),
+            PickTarget3D(target_id: "near", entity_gen: 2, min_x: -1.0, min_y: -1.0, min_z: 3.0, max_x: 1.0, max_y: 1.0, max_z: 5.0, pass_through: false, occluder: false, mask_bits: 1, floor_level: 0),
+            PickTarget3D(target_id: "btn_b", entity_gen: 3, min_x: -0.5, min_y: -0.5, min_z: 1.5, max_x: 0.5, max_y: 0.5, max_z: 2.5, pass_through: false, occluder: false, mask_bits: 1, floor_level: 0)
+        ]
+        val cpu3d = picker.pick_3d(meta, PickBackendKind.CpuScalar, false, targets3d, handlers, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 50.0, -1, "click", "game")
+        val simd3d = picker.pick_3d(meta, PickBackendKind.SimdBatch, false, targets3d, handlers, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 50.0, -1, "click", "game")
+        val gpu3d = gpu_pick_3d(meta, targets3d, handlers, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 50.0, -1, "click", "game")
+        expect(gpu3d.proof.executed_on_gpu).to_equal(true)
+        expect(gpu3d.proof.readback_source).to_equal("device_readback")
+        expect(gpu3d.proof.device_identity).to_be_greater_than(0)
+        expect(verify_pick_parity(gpu3d.decision, cpu3d)).to_equal(true)
+        expect(verify_pick_parity(gpu3d.decision, simd3d)).to_equal(true)
+        expect(gpu3d.decision.target_id).to_equal("btn_b")
+        expect(gpu3d.decision.hit_distance).to_equal(cpu3d.hit_distance)

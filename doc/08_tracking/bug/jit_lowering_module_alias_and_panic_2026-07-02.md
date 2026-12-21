@@ -42,3 +42,12 @@ cliff is ~100x (one breakout frame: <1 s JIT-target vs >280 s interpreted).
 - `test/01_unit/lib/nogc_async_mut/game2d/time/game2d_time_facade_spec.spl`: `1 total, 1 passed, 0 failed` (`RC=0`).
 - JIT probes (`game2d_time_alias_shadow_repro.spl` and direct `panic("GAME-DET-001")` checks) execute in `--mode=jit` (`ok` `RC=0`, panic `RC=1`).
 - **Reason kept `verification_pending`:** `_det_panic` workaround remains in `src/lib/nogc_async_mut/game2d/time/det_guard.spl:31` (outside lane scope).
+
+## 2026-12-21 Verification Check (`wave-l3-p2-p3-seed-vp`, `linux_aarch64`)
+
+- **Verdict:** `verification_pending` (held) on `release/1.0.0` @ `7657ec53edbfe98dad3e5243d9f4e5ba96b7a18b` (`<tip-seed>` `sha256: c456d218f486bac15db7fa08b4fb7093ff9870310cc52038a72386e5c7f3649d`).
+- `test/01_unit/lib/nogc_async_mut/game2d/time/game2d_time_facade_spec.spl`: `1 total, 1 passed, 0 failed` (`rc=0`, JIT mode).
+- `test/03_system/engine/game2d_deterministic_loop_spec.spl`: `11 total, 11 passed, 0 failed` (`rc=0`, JIT mode).
+- Strict-JIT probes: `game2d_time_alias_shadow_repro.spl` prints `ok` (`rc=0`); direct `panic("GAME-DET-001")` exits `1`; module-alias type+call probe (`use std.nogc_async_mut.game2d.time.det_guard as dg`) prints `alias_ok det=false t=42` **but** emits `[engine-demotion] reason=hybrid-interp-splice detail=rt_time_now`; `game2d_det_panic_repro.spl` exits `1` and emits the same `rt_time_now` demotion.
+- **Reason kept `verification_pending`:** `_det_panic` workaround remains in `src/lib/nogc_async_mut/game2d/time/det_guard.spl:31` (outside this zero-source-edit lane), and `det_guard.now()` still triggers `hybrid-interp-splice` demotion on `rt_time_now` under strict JIT.
+- Evidence: `doc/08_tracking/evidence/wave_l3_p2_p3_seed_vp_2026-12-21.md`.

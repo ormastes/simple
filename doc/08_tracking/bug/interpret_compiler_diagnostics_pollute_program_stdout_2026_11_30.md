@@ -2,7 +2,7 @@
 
 - Date: 2026-11-30
 - Severity: P1
-- Status: Fix implemented, verification pending (source routing in `driver_api_interpret.spl` / `driver_log_helpers.spl` and `interpret_output_policy_spec.spl` 1/1 PASS re-verified on ARM64; awaiting Stage-4 full CLI rebuild + `simple -c "print 6 * 7"` exact stdout qualification).
+- Status: CLOSED (2026-12-21 — Stage-4 `p4/essentials/simple_cli -c 'print 6 * 7'` emits strictly `42` on stdout with 27 diagnostic lines on stderr, `rc=0`; `interpret_output_policy_spec.spl` 1/1 PASS, `interpret_stdout_isolation_prevention_spec.spl` 2/2 PASS; see `doc/08_tracking/evidence/rel100_p4_stage4_bugclose_batch2_2026-12-21.md`).
 - Claim: codex-interpret-output-20261130
 - Source: src/compiler/80.driver/driver_log_helpers.spl
 

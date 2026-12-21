@@ -32,7 +32,7 @@ use super::{
     validate_unit_type, with_effect_context, Dimension, ExternFunctions, ImplMethods, Macros, TraitImplRegistry,
     TraitImpls, Traits, UnitArithmeticRules, UnitFamilies, UnitFamilyInfo, Units, BASE_UNIT_DIMENSIONS, BDD_AFTER_EACH,
     BDD_BEFORE_EACH, BDD_CONTEXT_DEFS, BDD_COUNTS, BDD_INDENT, BDD_LAZY_VALUES, BDD_SHARED_EXAMPLES,
-    BLANKET_IMPL_METHODS, CLASS_OVERLOADS, COMPOUND_UNIT_DIMENSIONS, CONST_NAMES, EXTERN_FUNCTIONS, FUNCTION_OVERLOADS,
+    BLANKET_IMPL_METHODS, CLASS_OVERLOADS, COMPOUND_UNIT_DIMENSIONS, CONST_NAMES, IMMUTABLE_VARS, EXTERN_FUNCTIONS, FUNCTION_OVERLOADS,
     FUNCTION_MODULE_OWNER, tag_function_module_owner, FLATTEN_GLOBAL_OWNER_MARKER_PREFIX,
     FLATTEN_IMPORT_BINDING_MARKER_PREFIX, FLATTEN_MODULE_NAMESPACE_MARKER_PREFIX, FLATTEN_MODULE_OWNER_ATTR_PREFIX, FLATTEN_STATEMENT_OWNER_MARKER_PREFIX, GLOBAL_ENUMS, GLOBAL_IMPL_METHODS,
     MACRO_DEFINITION_ORDER, MIXINS, TRAIT_IMPLS, MODULE_GLOBALS, MODULE_GLOBAL_BINDINGS_BY_OWNER,
@@ -166,6 +166,26 @@ fn entry_view_of_global(name: &str) -> Option<Value> {
     }
     let (owner, source) = crate::interpreter::owner_bindings("<entry>")?.explicit(name).cloned()?;
     crate::interpreter::owned_global(&owner, &source)
+}
+
+/// True when any glob source registered on `<entry>` (transitively, cycle-safe)
+/// exports or binds `name`. Covers flattened glob imports (`CommonUseStmt`,
+/// `ExportUseStmt`, `MultiUse`) that leave no retained `Node::UseStmt`.
+fn entry_glob_exports_name(name: &str) -> bool {
+    let mut visited: std::collections::HashSet<Arc<str>> = std::collections::HashSet::new();
+    let mut stack: Vec<Arc<str>> = crate::interpreter::owner_glob_sources("<entry>");
+    while let Some(src) = stack.pop() {
+        if !visited.insert(Arc::clone(&src)) {
+            continue;
+        }
+        if crate::interpreter::owned_global(&src, name).is_some()
+            || crate::interpreter::owner_bindings(&src).is_some_and(|b| b.get(name).is_some())
+        {
+            return true;
+        }
+        stack.extend(crate::interpreter::owner_glob_sources(&src));
+    }
+    false
 }
 
 /// True when `<entry>` owns `name` itself or explicitly imported `name`
@@ -1121,6 +1141,7 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
             Node::Struct(_) | Node::Enum(_) | Node::Class(_) | Node::Impl(_) | Node::Trait(_) | Node::Mixin(_)
         )
     };
+    let mut entry_imported_names: std::collections::HashSet<String> = std::collections::HashSet::new();
     let ordered = items[..first_expr]
         .iter()
         .chain(items[first_expr..].iter().filter(is_type_decl))
@@ -1930,6 +1951,57 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                 }
                 pending_flattened_global_owner = None;
             }
+            Node::Assignment(assign)
+                if statement_owner.is_none()
+                    && matches!(assign.op, simple_parser::ast::AssignOp::Assign)
+                    && matches!(
+                        &assign.target,
+                        Expr::Identifier(name)
+                            if !name.ends_with('_')
+                                && !crate::pipeline::module_loader::is_all_caps_ident(name)
+                                && !entry_imported_names.contains(name)
+                                && !entry_glob_exports_name(name)
+                                && crate::interpreter::owned_global("<entry>", name).is_none()
+                                && !crate::interpreter::owner_bindings("<entry>")
+                                    .is_some_and(|b| b.get(name).is_some())
+                    ) =>
+            {
+                use super::Control;
+                let Expr::Identifier(name) = &assign.target else { unreachable!() };
+                // Isolate an entry file's first unbound lowercase non-`_` bare
+                // assignment from any foreign module's CONST_NAMES/MODULE_GLOBALS
+                // while preserving IMMUTABLE_VARS tracking in node_exec.rs.
+                let saved_const = CONST_NAMES.with(|cell| cell.borrow_mut().remove(name));
+                let saved_immut = IMMUTABLE_VARS.with(|cell| cell.borrow_mut().remove(name));
+                let saved_global = MODULE_GLOBALS.with(|cell| cell.borrow_mut().remove(name));
+                let saved_env = env.remove(name);
+                match exec_node(item, &mut env, &mut functions, &mut classes, &enums, &impl_methods) {
+                    Ok(Control::Return(val)) => return val.as_int().map(|v| v as i32),
+                    Ok(_) => {
+                        if let Some(value) = env.get(name).cloned() {
+                            if saved_global.is_some() {
+                                global_views.entry_rebound.insert(name.clone());
+                            }
+                            record_flattened_global(None, name.clone(), value);
+                        }
+                    }
+                    Err(err) => {
+                        if saved_const {
+                            CONST_NAMES.with(|cell| cell.borrow_mut().insert(name.clone()));
+                        }
+                        if saved_immut {
+                            IMMUTABLE_VARS.with(|cell| cell.borrow_mut().insert(name.clone()));
+                        }
+                        if let Some(g) = saved_global {
+                            MODULE_GLOBALS.with(|cell| cell.borrow_mut().insert(name.clone(), g));
+                        }
+                        if let Some(v) = saved_env {
+                            env.insert(name.clone(), v);
+                        }
+                        return Err(err);
+                    }
+                }
+            }
             Node::Assignment(_)
             | Node::If(_)
             | Node::For(_)
@@ -2254,6 +2326,7 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                                                     MODULE_GLOBALS.with(|cell| {
                                                         cell.borrow_mut().insert(alias.clone(), export_value.clone());
                                                     });
+                                                    entry_imported_names.insert(alias.clone());
                                                     selected_binding_claims_module_name |= alias == &binding_name;
                                                 }
                                                 continue;
@@ -2275,6 +2348,7 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                                             MODULE_GLOBALS.with(|cell| {
                                                 cell.borrow_mut().insert(item_name.clone(), export_value.clone());
                                             });
+                                            entry_imported_names.insert(item_name.clone());
                                             selected_binding_claims_module_name |= item_name == binding_name;
                                         }
                                     }
@@ -2337,11 +2411,18 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                                         MODULE_GLOBALS.with(|cell| {
                                             cell.borrow_mut().insert(name.clone(), export_value.clone());
                                         });
+                                        entry_imported_names.insert(name.clone());
                                     }
                                 }
                             }
-                            ImportTarget::Single(_) | ImportTarget::Aliased { .. } => {
-                                // Single/Aliased: bind module dict only, do NOT unpack
+                            ImportTarget::Single(name) => {
+                                // Single: bind module dict / symbol, do NOT unpack
+                                entry_imported_names.insert(name.clone());
+                                entry_imported_names.insert(binding_name.clone());
+                            }
+                            ImportTarget::Aliased { alias, .. } => {
+                                // Aliased: bind module dict under alias, do NOT unpack
+                                entry_imported_names.insert(alias.clone());
                             }
                         }
                         // Also keep the module dict under its name for qualified access,

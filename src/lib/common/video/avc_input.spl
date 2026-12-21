@@ -1,0 +1,89 @@
+pub enum AvcNalLengthWidth:
+    OneByte
+    TwoBytes
+    FourBytes
+
+pub struct AvcSampleByteLimit:
+    value: i64
+
+pub struct AvcNalCountLimit:
+    value: i64
+
+pub struct AvcSampleBudget:
+    max_sample_bytes: AvcSampleByteLimit
+    max_nal_units: AvcNalCountLimit
+
+pub struct AvcSampleOffset:
+    value: i64
+
+pub struct AvcNalUnitType:
+    value: i64
+
+pub struct AvcNalReferencePriority:
+    value: i64
+
+pub struct AvcNalUnit:
+    start: AvcSampleOffset
+    end_exclusive: AvcSampleOffset
+    unit_type: AvcNalUnitType
+    reference_priority: AvcNalReferencePriority
+
+pub enum AvcInputError:
+    InvalidBudget
+    SampleByteLimitExceeded
+    NalCountLimitExceeded
+    TruncatedLengthPrefix
+    InvalidNalLength
+    ForbiddenHeaderBit
+    UnsupportedNalUnitType
+
+pub fn avc_parse_length_prefixed_sample(
+    sample: [u8],
+    length_width: AvcNalLengthWidth,
+    budget: AvcSampleBudget
+) -> Result<[AvcNalUnit], AvcInputError>:
+    """Index AVC NAL units in an MP4 sample. Returned spans include the NAL header.
+
+    This validates framing and the byte header. Slice and parameter-set syntax
+    decoding belong to consumers of these spans.
+    """
+    val max_bytes = budget.max_sample_bytes.value
+    val max_nals = budget.max_nal_units.value
+    if max_bytes < 0 or max_nals < 0:
+        return Err(AvcInputError.InvalidBudget)
+    if sample.len() > max_bytes:
+        return Err(AvcInputError.SampleByteLimitExceeded)
+    val width = match length_width:
+        case AvcNalLengthWidth.OneByte: 1
+        case AvcNalLengthWidth.TwoBytes: 2
+        case AvcNalLengthWidth.FourBytes: 4
+    var units: [AvcNalUnit] = []
+    var cursor: i64 = 0
+    while cursor < sample.len():
+        if units.len() >= max_nals:
+            return Err(AvcInputError.NalCountLimitExceeded)
+        if width > sample.len() - cursor:
+            return Err(AvcInputError.TruncatedLengthPrefix)
+        var length: i64 = 0
+        var remaining = width
+        while remaining > 0:
+            length = (length << 8) | (sample[cursor] as i64)
+            cursor = cursor + 1
+            remaining = remaining - 1
+        if length == 0 or length > sample.len() - cursor:
+            return Err(AvcInputError.InvalidNalLength)
+        val header = sample[cursor] as i64
+        val unit_type = header & 31
+        if (header & 128) != 0:
+            return Err(AvcInputError.ForbiddenHeaderBit)
+        if unit_type == 0 or unit_type >= 24:
+            return Err(AvcInputError.UnsupportedNalUnitType)
+        val end = cursor + length
+        units.push(AvcNalUnit(
+            start: AvcSampleOffset(value: cursor),
+            end_exclusive: AvcSampleOffset(value: end),
+            unit_type: AvcNalUnitType(value: unit_type),
+            reference_priority: AvcNalReferencePriority(value: (header >> 5) & 3)
+        ))
+        cursor = end
+    Ok(units)

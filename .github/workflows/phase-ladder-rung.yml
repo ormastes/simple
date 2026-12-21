@@ -20,6 +20,12 @@ on:
         description: "Skip handoffs proven by earlier runs"
         type: boolean
         default: false
+      recover_rung2_cache_run:
+        type: string
+        default: ""
+      cache_recovery_permitted:
+        type: boolean
+        default: false
       windows_crash_capture:
         description: "Opt in to bounded Windows producer crash diagnostics"
         type: boolean
@@ -29,6 +35,11 @@ on:
         type: string
         default: ""
 
+    outputs:
+      recovery_verified:
+        description: "Exact opt-in rung 2 cache restore verified"
+        value: ${{ jobs.native.outputs.recovery_verified }}
+
 permissions:
   contents: read
   actions: read
@@ -37,7 +48,7 @@ jobs:
   # Job conditions run before matrix expansion. Filter here so omitted lanes
   # never request their runners or hold the next rung in the queue.
   select:
-    if: inputs.lanes != 'freebsd-x86_64'
+    if: inputs.lanes != 'freebsd-x86_64' || inputs.recover_rung2_cache_run != ''
     runs-on: ubuntu-24.04
     outputs:
       lanes: ${{ steps.select.outputs.lanes }}
@@ -65,11 +76,24 @@ jobs:
           with open(os.environ["GITHUB_OUTPUT"], "a") as output:
               print("lanes=" + json.dumps(selected), file=output)
 
+      - name: Check explicit cache recovery request
+        if: inputs.recover_rung2_cache_run != ''
+        env:
+          PRIOR_RUN: ${{ inputs.recover_rung2_cache_run }}
+          RECOVERY_PERMITTED: ${{ inputs.cache_recovery_permitted }}
+        run: |
+          if [ "$RECOVERY_PERMITTED" != true ] || ! [[ "$PRIOR_RUN" =~ ^[1-9][0-9]*$ ]]; then
+            echo "Cache recovery requires a protected private first attempt and a prior run ID" >&2
+            exit 2
+          fi
+
   native:
     name: rung ${{ inputs.rung }} ${{ matrix.platform }}
     needs: select
     if: needs.select.outputs.lanes != '' && needs.select.outputs.lanes != '[]'
     runs-on: ${{ matrix.os }}
+    outputs:
+      recovery_verified: ${{ steps.prior_cache_verify.outputs.verified }}
     timeout-minutes: 360
     # Whole-platform CI tier policy (config/ci_platform_tiers.sdn):
     # Stable (blocking): linux-x86_64, linux-aarch64, darwin-arm64,
@@ -174,7 +198,7 @@ jobs:
       # and module content on every hit; this is not a compiler handoff.
       - name: Restore fresh same-run predecessor cache
         id: fresh_build_cache
-        if: steps.sel.outputs.on == 'true' && inputs.fresh && inputs.rung > 1 && inputs.rung <= 4
+        if: steps.sel.outputs.on == 'true' && inputs.fresh && inputs.rung > 1 && inputs.rung <= 4 && (inputs.rung != 2 || inputs.recover_rung2_cache_run == '')
         uses: actions/cache/restore@v4
         with:
           path: build/ladder/cache
@@ -223,6 +247,58 @@ jobs:
         with:
           pattern: bootstrap-ladder-receipts-${{ matrix.platform }}-r*
           path: build/ladder/diagnostics
+      - name: Checkout trusted cache recovery verifier
+        if: steps.sel.outputs.on == 'true' && inputs.rung == 2 && inputs.recover_rung2_cache_run != ''
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          path: build/ladder/cache-recovery-workflow
+          sparse-checkout: |
+            scripts/check/verify-phase-ladder-cache-recovery.cjs
+            scripts/check/fetch-whole-test-actions-handoff.cjs
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Authorize exact prior rung 2 cache
+        id: prior_cache
+        if: steps.sel.outputs.on == 'true' && inputs.rung == 2 && inputs.recover_rung2_cache_run != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRIOR_RUN: ${{ inputs.recover_rung2_cache_run }}
+          RECOVERY_PERMITTED: ${{ inputs.cache_recovery_permitted }}
+          SOURCE: ${{ inputs.commit || github.sha }}
+          COMPILER_INPUT_HASH: ${{ hashFiles('src/**/*.spl', 'src/runtime/**', 'config/bootstrap.sdn', 'config/bootstrap/windows-msvc.sdn') }}
+        run: |
+          set -eu
+          workflow=build/ladder/cache-recovery-workflow
+          [ "$(git -C "$workflow" rev-parse HEAD)" = "$GITHUB_SHA" ] ||
+            { echo "Cache recovery verifier checkout is not the scheduler revision" >&2; exit 2; }
+          [ ! -e build/ladder/cache ] && [ ! -L build/ladder/cache ] ||
+            { echo "Cache recovery would overlap an existing cache" >&2; exit 2; }
+          node "$workflow/scripts/check/verify-phase-ladder-cache-recovery.cjs"
+      - name: Restore exact prior rung 2 cache
+        id: prior_cache_restore
+        if: steps.prior_cache.outputs.key != ''
+        uses: actions/cache/restore@v4
+        with:
+          path: build/ladder/cache
+          key: ${{ steps.prior_cache.outputs.key }}
+          fail-on-cache-miss: true
+      - name: Check exact prior rung 2 cache hit
+        id: prior_cache_verify
+        if: steps.sel.outputs.on == 'true' && inputs.rung == 2 && inputs.recover_rung2_cache_run != ''
+        env:
+          REQUESTED_KEY: ${{ steps.prior_cache.outputs.key }}
+          MATCHED_KEY: ${{ steps.prior_cache_restore.outputs.cache-matched-key }}
+          EXACT_HIT: ${{ steps.prior_cache_restore.outputs.cache-hit }}
+        run: |
+          set -eu
+          [ -n "$REQUESTED_KEY" ] && [ "$EXACT_HIT" = true ] && [ "$MATCHED_KEY" = "$REQUESTED_KEY" ] &&
+            [ ! -L build/ladder/cache ] && [ ! -L build/ladder/cache/phase2 ] &&
+            [ -f build/ladder/cache/phase2/build_cache.sdn ] &&
+            [ -s build/ladder/cache/phase2/build_cache.sdn ] &&
+            [ ! -L build/ladder/cache/phase2/build_cache.sdn ] ||
+            { echo "No exact authorized rung 2 cache hit" >&2; exit 2; }
+          echo verified=true >> "$GITHUB_OUTPUT"
       - name: Rust toolchain (riscv64 cross runtime)
         if: steps.sel.outputs.on == 'true' && matrix.platform == 'linux-riscv64'
         run: |

@@ -33,7 +33,7 @@ export use std.gc_async_mut.gpu.engine2d.backend_vulkan_font_types.{VULKAN_TEXT_
 use std.gc_async_mut.gpu.engine2d.backend_vulkan_font_spirv.{FONT_ATLAS_COMPOSITE_VULKAN_SPIRV_SHA256}
 use std.gc_async_mut.gpu.engine2d.helpers.lcd_s32_tables.{engine2d_lcd_s32_tables, engine2d_gray_preblend, engine2d_gray_preblend_bucket_tables}
 use std.gpu.engine2d.backend_software.{SoftwareBackend}
-use std.gc_async_mut.text_layout.font_renderer.{FontRenderBatch, FontRenderQuad, FontExecutionPolicy, font_render_batch_atlas_owner_identity, font_render_batch_atlas_cache_identity}
+use std.gc_async_mut.text_layout.font_renderer.{FontRenderBatch, font_atlas_pixel_count, font_atlas_pixel_at, FontAtlasPixels, FontRenderQuad, FontExecutionPolicy, font_render_batch_atlas_owner_identity, font_render_batch_atlas_cache_identity}
 use std.gpu.engine2d.helpers_text.{text_metrics}
 use std.gpu.engine2d.glyph.{glyph_data}
 use std.common.string_core.{char_from_code, text_to_utf8_bytes}
@@ -207,14 +207,14 @@ fn _vulkan_font_quad_has_lcd_cell(batch: FontRenderBatch, q: FontRenderQuad) -> 
     val qh = q.height.to_i64()
     if qw <= 0 or qh <= 0 or ax < 0 or ay < 0 or ax + qw > aw or ay + qh > ah:
         return false
-    if batch.atlas_pixels.len() < aw * ah:
+    if font_atlas_pixel_count(batch.atlas) < aw * ah:
         return false
     var row: i64 = 0
     while row < qh:
         val base = (ay + row) * aw + ax
         var col: i64 = 0
         while col < qw:
-            val cell = batch.atlas_pixels[base + col]
+            val cell = font_atlas_pixel_at(batch.atlas, (base + col) as i64)
             if cell != 0u32 and (cell & 0x00FFFFFFu32) != 0x00FFFFFFu32:
                 return true
             col = col + 1
@@ -361,13 +361,13 @@ fn _vulkan_font_oracle_draw_quad(oracle: SoftwareBackend, batch: FontRenderBatch
         val atlas_w = batch.atlas_width.to_i64()
         var has_lcd = false
         if (ax >= 0 and ay >= 0 and ax.to_i64() + cw.to_i64() <= atlas_w and
-                (ay.to_i64() + ch.to_i64()) * atlas_w <= batch.atlas_pixels.len()):
+                (ay.to_i64() + ch.to_i64()) * atlas_w <= font_atlas_pixel_count(batch.atlas)):
             var row = 0
             while row < ch and not has_lcd:
                 val start = (ay + row).to_i64() * atlas_w + ax.to_i64()
                 var col = 0
                 while col < cw:
-                    if (((batch.atlas_pixels[start + col.to_i64()] as i64) + 1) & 0xFFFFFF) > 1:
+                    if (((font_atlas_pixel_at(batch.atlas, (start + col.to_i64()) as i64) as i64) + 1) & 0xFFFFFF) > 1:
                         has_lcd = true
                         break
                     col = col + 1
@@ -393,7 +393,7 @@ fn _vulkan_font_oracle_draw_quad(oracle: SoftwareBackend, batch: FontRenderBatch
                     if ((d >> 24) & 0xFFu32) != 0xFFu32:
                         all_opaque = false
                         break
-                    val cell = batch.atlas_pixels[atlas_row + col.to_i64()]
+                    val cell = font_atlas_pixel_at(batch.atlas, (atlas_row + col.to_i64()) as i64)
                     if cell == 0u32 or cell == 0x00FFFFFFu32:
                         out[i] = d
                     elif cell == 0xFFFFFFFFu32 and solid_ok:
@@ -419,7 +419,7 @@ fn _vulkan_font_oracle_draw_quad(oracle: SoftwareBackend, batch: FontRenderBatch
             if all_opaque:
                 oracle.draw_image(cx0 as i32, cy0 as i32, cw, ch, out)
                 return
-    val glyph_pixels = font_atlas_subrect_pixels_preblended(batch.atlas_pixels, batch.atlas_width, batch.atlas_height,
+    val glyph_pixels = font_atlas_subrect_pixels_preblended(batch.atlas.pixels, batch.atlas_width, batch.atlas_height,
         q.atlas_x, q.atlas_y, q.width, q.height, q.color, coverage_table)
     oracle.draw_image_blend(dst_x, dst_y, q.width, q.height, glyph_pixels)
 
@@ -819,7 +819,7 @@ fn _vulkan_font_batch_with_quads(batch: FontRenderBatch, quads: [FontRenderQuad]
         valid: batch.valid,
         atlas_width: batch.atlas_width,
         atlas_height: batch.atlas_height,
-        atlas_pixels: batch.atlas_pixels,
+        atlas: FontAtlasPixels(pixels: batch.atlas.pixels),
         quads: quads,
         atlas_generation: batch.atlas_generation,
         dirty_rects: dirty_rects,
@@ -1552,7 +1552,7 @@ impl VulkanBackend:
         val atlas_w = batch.atlas_width.to_i64()
         val atlas_h = batch.atlas_height.to_i64()
         val pixel_count = atlas_w * atlas_h
-        if atlas_w <= 0 or atlas_h <= 0 or batch.atlas_pixels.len() != pixel_count:
+        if atlas_w <= 0 or atlas_h <= 0 or font_atlas_pixel_count(batch.atlas) != pixel_count:
             return false
         if self.font_atlas_host_bytes.len().to_i64() != pixel_count * 4:
             return false
@@ -1568,7 +1568,7 @@ impl VulkanBackend:
                 val src_base = (qy + row) * atlas_w + qx
                 var col: i64 = 0
                 while col < qw:
-                    val p = batch.atlas_pixels[src_base + col]
+                    val p = font_atlas_pixel_at(batch.atlas, (src_base + col) as i64)
                     val off = (src_base + col) * 4
                     self.font_atlas_host_bytes[off] = (p & 0xffu32) as u8
                     self.font_atlas_host_bytes[off + 1] = ((p >> 8) & 0xffu32) as u8
@@ -1581,7 +1581,7 @@ impl VulkanBackend:
     me _bitmap_font_atlas_pixels(scale: i32, glyph_height_px: i32) -> [u32]:
         """Host coverage atlas, memoised on the identity the device cache keys on.
 
-        `composite_font_batch` discards `batch.atlas_pixels` unless
+        `composite_font_batch` discards `batch.atlas.pixels` unless
         `font_atlas_generation`/`font_atlas_owner_identity` changed (:820-828),
         and both derive from `scale`, so rebuilding the 95-cell atlas on every
         `draw_text` was pure waste — one raster per text run on a 4K page.
@@ -1654,7 +1654,7 @@ impl VulkanBackend:
             valid: true,
             atlas_width: vulkan_bitmap_font_atlas_width(metrics.scale),
             atlas_height: vulkan_bitmap_font_atlas_height(metrics.scale, metrics.glyph_height_px),
-            atlas_pixels: self._bitmap_font_atlas_pixels(metrics.scale, metrics.glyph_height_px),
+            atlas: FontAtlasPixels(pixels: self._bitmap_font_atlas_pixels(metrics.scale, metrics.glyph_height_px)),
             quads: quads,
             atlas_generation: metrics.scale.to_i64(),
             dirty_rects: no_dirty,
@@ -1987,7 +1987,7 @@ impl VulkanBackend:
         if framebuffer <= 0 or width <= 0 or height <= 0 or dst_count <= 0 or dst_count > 2147483647:
             return _vulkan_font_evidence(pipeline, "rejected", "invalid-destination", self.d_font_atlas, 0, 0, 0, batch.quads.len(), 0, false, false, framebuffer, 0, 0, 0, false)
         val atlas_count = batch.atlas_width.to_i64() * batch.atlas_height.to_i64()
-        if batch.atlas_width <= 0 or batch.atlas_height <= 0 or atlas_count <= 0 or atlas_count > 2147483647 or batch.atlas_pixels.len() != atlas_count:
+        if batch.atlas_width <= 0 or batch.atlas_height <= 0 or atlas_count <= 0 or atlas_count > 2147483647 or font_atlas_pixel_count(batch.atlas) != atlas_count:
             return _vulkan_font_evidence(pipeline, "rejected", "invalid-font-atlas", self.d_font_atlas, 0, 0, 0, batch.quads.len(), 0, false, false, framebuffer, 0, 0, 0, false)
 
         var evidence_overhead_ns: i64 = 0
@@ -2003,7 +2003,7 @@ impl VulkanBackend:
             if vulkan_font_dispatch_groups(total) == 0 or dst_x.is_none() or dst_y.is_none():
                 return _vulkan_font_evidence(pipeline, "rejected", "invalid-font-quad", self.d_font_atlas, self.d_font_params, 0, 0, batch.quads.len(), 0, false, false, framebuffer, 0, 0, 0, false)
             if not _vulkan_font_atlas_composite_params_valid(
-                batch.atlas_width, batch.atlas_height, batch.atlas_pixels.len(),
+                batch.atlas_width, batch.atlas_height, font_atlas_pixel_count(batch.atlas),
                 q.atlas_x, q.atlas_y, q.width, q.height, width, height, dst_count):
                 return _vulkan_font_evidence(pipeline, "rejected", "invalid-font-params", self.d_font_atlas, self.d_font_params, 0, 0, batch.quads.len(), 0, false, false, framebuffer, 0, 0, 0, false)
             checked = checked + 1
@@ -2182,18 +2182,18 @@ impl VulkanBackend:
             # whichever owner last took the upload path.
             self.font_atlas_payload_sha256 = if vulkan_font_payload_digest_full():
                 _vulkan_font_atlas_payload_digest(
-                    batch.atlas_pixels, batch.atlas_width, batch.atlas_height)
+                    batch.atlas.pixels, batch.atlas_width, batch.atlas_height)
             else:
                 vulkan_font_atlas_identity_digest(owner_identity,
                     batch.atlas_generation, batch.atlas_width, batch.atlas_height,
-                    batch.atlas_pixels.len().to_i64())
+                    font_atlas_pixel_count(batch.atlas).to_i64())
         else:
             if slot_plan == VK_FONT_SLOT_WRITE_IN_PLACE:
                 self.font_atlas_slot_inplace_writes = self.font_atlas_slot_inplace_writes + 1
             val dirty_upload_started = clock.now_micros() * 1000
             # TYPED ATLAS UPLOAD (default ON; `SIMPLE_VK_FONT_UPLOAD=bytes` opts out).
             #
-            # `batch.atlas_pixels` is already `[u32]`; the byte lane below only
+            # `batch.atlas.pixels` is already `[u32]`; the byte lane below only
             # exists because `vulkan_sffi_copy_to_buffer` truncates each element
             # to one byte, so a word payload has to be exploded into four host
             # array stores per pixel first. That explosion IS the host pixel
@@ -2239,7 +2239,7 @@ impl VulkanBackend:
                     self.font_atlas_drain_deferred_upload()
                 self.font_atlas_deferred_buffer = self.d_font_atlas
                 self.font_atlas_deferred_slot = target_slot
-                self.font_atlas_deferred_pixels = VulkanFontAtlasUploadPixels(pixels: batch.atlas_pixels)
+                self.font_atlas_deferred_pixels = VulkanFontAtlasUploadPixels(pixels: batch.atlas.pixels)
                 atlas_uploaded = self.d_font_atlas != 0
                 # The device now holds exactly this atlas, so the "mirror" (the
                 # atlas words themselves) is truth by construction.
@@ -2263,7 +2263,7 @@ impl VulkanBackend:
                 # `atlas_owner`, `mirror_coherent` and `continuity` are computed
                 # ONCE above, before the slot plan, because the plan depends on the
                 # continuity verdict. They are keyed on the ATLAS owner, not on
-                # `owner_identity`: the mirror is a copy of `batch.atlas_pixels`, so
+                # `owner_identity`: the mirror is a copy of `batch.atlas.pixels`, so
                 # its validity depends only on which atlas produced those pixels --
                 # the font face. The composite identity additionally folds in device
                 # features, artifact identity and the session's device generation;
@@ -2283,10 +2283,10 @@ impl VulkanBackend:
                         " host_seq={self.font_atlas_host_owner_sequence}" +
                         " continuity={continuity} can_inc={can_increment} ready={mirror_ready}")
                 if not mirror_ready:
-                    self.font_atlas_host_bytes = _vulkan_font_pixels_to_bytes(batch.atlas_pixels)
+                    self.font_atlas_host_bytes = _vulkan_font_pixels_to_bytes(batch.atlas.pixels)
                 elif vulkan_font_selfcheck_enabled():
                     # Ground truth: what a full pack of this same atlas produces.
-                    val truth = _vulkan_font_pixels_to_bytes(batch.atlas_pixels)
+                    val truth = _vulkan_font_pixels_to_bytes(batch.atlas.pixels)
                     var bad: i64 = 0
                     var detail = ""
                     var bi: i64 = 0
@@ -2353,11 +2353,11 @@ impl VulkanBackend:
             val _t_digest = vulkan_timing_now_us()
             self.font_atlas_payload_sha256 = if vulkan_font_payload_digest_full():
                 _vulkan_font_atlas_payload_digest(
-                    batch.atlas_pixels, batch.atlas_width, batch.atlas_height)
+                    batch.atlas.pixels, batch.atlas_width, batch.atlas_height)
             else:
                 vulkan_font_atlas_identity_digest(owner_identity,
                     batch.atlas_generation, batch.atlas_width, batch.atlas_height,
-                    batch.atlas_pixels.len().to_i64())
+                    font_atlas_pixel_count(batch.atlas).to_i64())
             vulkan_timing_add(VK_T_FONT_ATLAS_DIGEST, _t_digest)
             evidence_overhead_ns = evidence_overhead_ns + vulkan_font_elapsed_ns(payload_hash_started, clock.now_micros() * 1000)
             self.font_atlas_generation = batch.atlas_generation
@@ -2630,7 +2630,7 @@ impl VulkanBackend:
             val groups = vulkan_font_dispatch_groups(total)
             val dst_x = font_destination_origin(origin_x, q.dst_x, q.width)
             val dst_y = font_destination_origin(origin_y, q.dst_y, q.height)
-            val packed = vulkan_font_atlas_composite_params(batch.atlas_width, batch.atlas_height, batch.atlas_pixels.len(),
+            val packed = vulkan_font_atlas_composite_params(batch.atlas_width, batch.atlas_height, font_atlas_pixel_count(batch.atlas),
                 q.atlas_x, q.atlas_y, q.width, q.height, width, height, dst_count, dst_x.?, dst_y.?, q.color)
             val pool_index = self.pending_font_params.len() + done
             var params: i64 = 0
@@ -2675,7 +2675,7 @@ impl VulkanBackend:
                     vulkan_sffi_dispatch(command, groups, 1, 1)
             if not prepared: break
             if self.font_oracle_mode:
-                val pixels = font_atlas_subrect_pixels(batch.atlas_pixels, batch.atlas_width, batch.atlas_height,
+                val pixels = font_atlas_subrect_pixels(batch.atlas.pixels, batch.atlas_width, batch.atlas_height,
                     q.atlas_x, q.atlas_y, q.width, q.height, q.color)
                 val oracle_started = clock.now_micros() * 1000
                 oracle.draw_image_blend(dst_x.?, dst_y.?, q.width, q.height, pixels)

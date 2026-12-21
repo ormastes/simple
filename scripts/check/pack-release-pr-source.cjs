@@ -143,7 +143,7 @@ async function main() {
         const { values } = parseArgs({ options: Object.fromEntries(['pr', 'control-workflow-sha', 'candidate-sha',
             'expected-head-sha', 'git', 'git-sha256', 'output'].map(name => [name, { type: 'string' }])) });
         requireThat(/^[1-9][0-9]*$(?![\s\S])/.test(values.pr || ''), 'expected exact pull request number');
-        const api = (endpoint, paginated) => ghApi(endpoint, paginated, 'github.com');
+        const api = (endpoint, paginated, _hostname, projection) => ghApi(endpoint, paginated, 'github.com', projection);
         process.stdout.write(await collectSelectedSource({ pr: Number(values.pr), controlSha: values['control-workflow-sha'],
             candidateSha: values['candidate-sha'], expectedHeadSha: values['expected-head-sha'],
             git: values.git, gitSha256: values['git-sha256'], output: values.output }, { api }));

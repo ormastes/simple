@@ -11,7 +11,7 @@ use std.nogc_async_mut.io.time_ops.{current_time_ms}
 use compiler.driver.scv.store.{scv_repo_exists, scv_i64_bytes_to_u8, scv_hash_text, scv_write_text, scv_content_id_for_u8, scv_write_chunk_u8, scv_text_to_u8}
 use compiler.driver.scv.delta.{scv_delta_encode, scv_delta_decode, scv_delta_crc32, SCV_DELTA_MAX_DEPTH}
 use compiler.driver.scv.alloc_bounds.{scv_bound_object_bytes}
-use compiler.driver.scv.pack.{scv_append_bytes, scv_append_text_bytes, scv_pack_bytes_line, scv_pack_id_from_gzip_path, scv_pack_manifest_for_kind, scv_pack_payload_for_kind, scv_pack_payload_matches_manifest_bytes}
+use compiler.driver.scv.pack.{scv_append_bytes, scv_append_text_bytes, scv_pack_bytes_line, scv_pack_id_from_gzip_path, scv_pack_manifest_for_kind, scv_pack_payload_for_kind, scv_pack_payload_matches_manifest_bytes, scv_pack_payload_object_hash_ok, scv_pack_manifest_has_entry, scv_pack_manifest_entry_count}
 
 
 val SCV_PACK_V2_DELTA_WINDOW: i64 = 4
@@ -144,7 +144,23 @@ pub fn scv_pack_write_v2(root: text) -> text:
     file_write_bytes(gzip_path, compressed)
     "pack-write-v2 {pack_id} manifest={manifest_path} gzip={gzip_path} compression=gzip payload_bytes={payload.len()} compressed_bytes={compressed.len()}\n"
 
-# Verify a v2 payload: check entry-delta base references and chain depths
+# Read a pack's manifest and prove it is the one the pack id names, as v1 does
+# (pack.spl scv_pack_verify_dir). Returns (manifest_text, error).
+fn scv_pack_v2_read_manifest(pack_dir: text, pack_id: text) -> (text, text):
+    val manifest_path = "{pack_dir}/{pack_id}.manifest"
+    if not file_exists(manifest_path):
+        return ("", "ERROR missing pack manifest: {pack_id}\n")
+    val manifest_text = file_read(manifest_path)
+    if not manifest_text.starts_with("format: scv-pack-v1\n"):
+        return ("", "ERROR unsupported pack manifest: {pack_id}\n")
+    if scv_hash_text("pack", manifest_text) != pack_id:
+        return ("", "ERROR pack manifest id mismatch: {pack_id}\n")
+    (manifest_text, "")
+
+# Structural check of a v2 payload: sizes, duplicate entries, entry-delta base
+# references, declared chain depths, and that every delta chain actually reaches
+# a full entry within SCV_DELTA_MAX_DEPTH (so a self-referencing or cyclic base
+# fails closed instead of recursing in scv_pack_resolve_object).
 fn scv_pack_v2_verify_payload(payload: [u8]) -> text:
     val header = "format: scv-pack-payload-v2\n".bytes()
     if payload.len() < header.len() or payload[0:header.len()] != header:
@@ -153,6 +169,7 @@ fn scv_pack_v2_verify_payload(payload: [u8]) -> text:
     # First pass: collect all full-entry ids (these are valid base candidates)
     var full_ids = ""
     var delta_entries_text = ""
+    var seen = ""
     var pos = header.len()
 
     while pos < payload.len():
@@ -172,6 +189,9 @@ fn scv_pack_v2_verify_payload(payload: [u8]) -> text:
             val data_end = data_start + size
             if data_end > payload.len():
                 return "ERROR truncated entry in v2 payload\n"
+            if scv_line_set_contains(seen, "{parts[1]}|{parts[2]}"):
+                return "ERROR duplicate pack entry: {parts[2]}\n"
+            seen = seen + "{parts[1]}|{parts[2]}\n"
             pos = data_end + "\nendentry\n".bytes().len()
         elif trimmed.starts_with("entry-delta "):
             # entry-delta <kind> <id> <base_id> <chain_depth> <delta_byte_size>
@@ -186,6 +206,9 @@ fn scv_pack_v2_verify_payload(payload: [u8]) -> text:
             val data_end = data_start + size
             if data_end > payload.len():
                 return "ERROR truncated entry-delta in v2 payload\n"
+            if scv_line_set_contains(seen, "{parts[1]}|{parts[2]}"):
+                return "ERROR duplicate pack entry: {parts[2]}\n"
+            seen = seen + "{parts[1]}|{parts[2]}\n"
             pos = data_end + "\nendentry\n".bytes().len()
         else:
             pos = line_end + 1
@@ -208,6 +231,68 @@ fn scv_pack_v2_verify_payload(payload: [u8]) -> text:
         if not scv_line_set_contains(full_ids, base_id):
             if not scv_pack_v2_delta_id_exists(delta_entries_text, base_id):
                 return "ERROR entry-delta references unknown base object: {base_id}\n"
+        var hop = base_id
+        var hops = 1
+        while not scv_line_set_contains(full_ids, hop):
+            if hops > SCV_DELTA_MAX_DEPTH:
+                return "ERROR entry-delta chain for {parts[2]} does not reach a full entry within {SCV_DELTA_MAX_DEPTH}\n"
+            hop = scv_pack_v2_delta_base_of(delta_entries_text, hop)
+            hops = hops + 1
+    ""
+
+# Content check of a structurally valid v2 payload against its (already
+# id-checked) manifest, as v1 does in scv_pack_payload_matches_manifest_bytes:
+# every full entry hashes to its id, every delta entry's RECONSTRUCTED object
+# hashes to its id, every entry is listed in the manifest with its size, and the
+# manifest and payload carry the same number of objects.
+fn scv_pack_v2_verify_payload_content(payload: [u8], manifest_text: text) -> text:
+    val header_len = "format: scv-pack-payload-v2\n".bytes().len()
+    val tail_len = "\nendentry\n".bytes().len()
+    var entry_count = 0
+    var pos = header_len
+    while pos < payload.len():
+        val (line, line_end) = scv_pack_bytes_line(payload, pos)
+        val trimmed = line.trim()
+        if trimmed.starts_with("entry "):
+            val parts = trimmed.split(" ")
+            if parts.len() < 4:
+                return "ERROR malformed entry in v2 payload\n"
+            val data_start = line_end + 1
+            val data_end = data_start + (parts[3].to_int() ?? 0)
+            if not scv_pack_payload_object_hash_ok(parts[1], parts[2], payload[data_start:data_end]):
+                return "ERROR pack object hash mismatch: {parts[2]}\n"
+            if not scv_pack_manifest_has_entry(manifest_text, parts[1], parts[2], parts[3]):
+                return "ERROR pack entry not in manifest: {parts[2]}\n"
+            entry_count = entry_count + 1
+            pos = data_end + tail_len
+        elif trimmed.starts_with("entry-delta "):
+            val parts = trimmed.split(" ")
+            val data_start = line_end + 1
+            val data_end = data_start + (parts[5].to_int() ?? 0)
+            val (base_bytes, base_err) = scv_pack_resolve_object(payload, parts[3])
+            if base_err != "":
+                return base_err
+            val (rebuilt, decode_err) = scv_delta_decode(base_bytes, payload[data_start:data_end])
+            if decode_err != "":
+                return decode_err
+            if not scv_pack_payload_object_hash_ok(parts[1], parts[2], rebuilt):
+                return "ERROR pack object hash mismatch: {parts[2]}\n"
+            if not scv_pack_manifest_has_entry(manifest_text, parts[1], parts[2], "{rebuilt.len()}"):
+                return "ERROR pack entry not in manifest: {parts[2]}\n"
+            entry_count = entry_count + 1
+            pos = data_end + tail_len
+        else:
+            pos = line_end + 1
+    val manifest_count = scv_pack_manifest_entry_count(manifest_text)
+    if manifest_count != entry_count:
+        return "ERROR pack manifest payload mismatch: manifest lists {manifest_count} object(s), payload carries {entry_count}\n"
+    ""
+
+fn scv_pack_v2_delta_base_of(delta_entries_text: text, target_id: text) -> text:
+    for other_line in delta_entries_text.split("\n"):
+        val other_parts = other_line.trim().split(" ")
+        if other_parts.len() >= 4 and other_parts[2] == target_id:
+            return other_parts[3]
     ""
 
 fn scv_pack_v2_delta_id_exists(delta_entries_text: text, target_id: text) -> bool:
@@ -237,9 +322,9 @@ pub fn scv_pack_verify_v2(root: text, requested_pack: text) -> text:
         val pack_id = scv_pack_id_from_gzip_path(path)
         if requested_pack != "" and requested_pack != pack_id:
             continue
-        val manifest_path = "{pack_dir}/{pack_id}.manifest"
-        if not file_exists(manifest_path):
-            return "ERROR missing pack manifest: {pack_id}\n"
+        val (manifest_text, manifest_err) = scv_pack_v2_read_manifest(pack_dir, pack_id)
+        if manifest_err != "":
+            return manifest_err
         val compressed = file_read_bytes(path) ?? []
         val payload = gzip_decompress(compressed)
         if payload.len() == 0:
@@ -247,7 +332,9 @@ pub fn scv_pack_verify_v2(root: text, requested_pack: text) -> text:
         val v2_header = "format: scv-pack-payload-v2\n".bytes()
         val v1_header = "format: scv-pack-payload-v1\n".bytes()
         if payload.len() >= v2_header.len() and payload[0:v2_header.len()] == v2_header:
-            val verify_err = scv_pack_v2_verify_payload(payload)
+            var verify_err = scv_pack_v2_verify_payload(payload)
+            if verify_err == "":
+                verify_err = scv_pack_v2_verify_payload_content(payload, manifest_text)
             if verify_err != "":
                 return verify_err
             # Count entries and delta entries
@@ -283,7 +370,6 @@ pub fn scv_pack_verify_v2(root: text, requested_pack: text) -> text:
             compressed_bytes = compressed_bytes + compressed.len()
         elif payload.len() >= v1_header.len() and payload[0:v1_header.len()] == v1_header:
             # Fall back to v1 verify for v1 packs
-            val manifest_text = file_read(manifest_path)
             val (payload_ok, payload_entries, payload_reason) = scv_pack_payload_matches_manifest_bytes(payload, manifest_text)
             if not payload_ok and payload_reason != "":
                 return payload_reason + "\n"
@@ -613,7 +699,12 @@ pub fn scv_pack_verify_v2_reachable(root: text, requested_pack: text) -> text:
     val (payload, pack_id, load_err) = scv_pack_v2_load_payload(root, requested_pack)
     if load_err != "":
         return load_err
-    val verify_err = scv_pack_v2_verify_payload(payload)
+    val (manifest_text, manifest_err) = scv_pack_v2_read_manifest("{scv_objects_dir(root)}/packs", pack_id)
+    if manifest_err != "":
+        return manifest_err
+    var verify_err = scv_pack_v2_verify_payload(payload)
+    if verify_err == "":
+        verify_err = scv_pack_v2_verify_payload_content(payload, manifest_text)
     if verify_err != "":
         return verify_err
     val (checked, lost, names) = scv_pack_v2_reach_check(root, payload)

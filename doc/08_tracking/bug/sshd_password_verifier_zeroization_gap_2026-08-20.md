@@ -50,3 +50,12 @@ open fail-closed production gap (password verifier zeroization); owner: sshd/sec
   (`ssh_session.spl` password branch); the SSH-specific KDF verifier record and
   KAT are still unadmitted, so this record must not be read as enabling
   password authentication.
+
+---
+
+## 2026-12-21 Verification Check (`wave-l3-p2-p3-seed-vp`, `linux_aarch64`)
+
+- **Verdict:** `verification_pending` (held) on `release/1.0.0` @ `7657ec53edbfe98dad3e5243d9f4e5ba96b7a18b` (`<tip-seed>` `sha256: c456d218f486bac15db7fa08b4fb7093ff9870310cc52038a72386e5c7f3649d`).
+- Buffer-wipe fix verified live: `test/01_unit/os/apps/sshd/ssh_auth_password_spec.spl` now executes and passes `7/7` (`rc=0`) in default, interpreter, and strict JIT modes (the prior `@representation_boundary` seed blocker is resolved on `<tip-seed>`), and `test/01_unit/lib/crypto/secure_memory_fill_span_prevention_spec.spl` passes `7/7` (`rc=0`).
+- **Reason kept `verification_pending`:** The SSH-specific KDF verifier record and KAT remain unadmitted, immutable `text` password fields (`SshUser.password`, `password_val`) are not wiped, and `src/os/apps/sshd/ssh_session.spl:437` keeps production daemon password auth fail-closed.
+- Evidence: `doc/08_tracking/evidence/wave_l3_p2_p3_seed_vp_2026-12-21.md`.

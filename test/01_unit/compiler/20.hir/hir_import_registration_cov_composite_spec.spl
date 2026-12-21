@@ -20,10 +20,13 @@ the declaration's identity. These examples pin the edges of that registration:
 """
 
 use std.spec
+use std.io_runtime.{file_read}
 use compiler.common.config.{Logger}
 use compiler.common.driver_core_types.{SourceFile}
 use compiler.common.diagnostics.span.{Span}
 use compiler.common.dependency.visibility.{Visibility}
+use compiler.driver.driver_typecheck_severity.{TypecheckPassSeverity}
+use compiler.driver.hir_typecheck_consumer_v1.{HirTypecheckReceiptV1, collect_module_typecheck_receipt_v1}
 use compiler.frontend.frontend.{parse_full_frontend}
 use compiler.frontend.parser_types.{Module}
 use compiler.hir.hir_types.*
@@ -52,6 +55,39 @@ fn composite_registry() -> ModuleSurfacesByName:
         sources.push(SourceFile(path: path, content: srcs[i], module_name: names[i]))
         i = i + 1
     module_surfaces_from_modules(modules, sources).unwrap()
+
+fn queue_projection_receipt(arguments: text) -> HirTypecheckReceiptV1:
+    val provider = "nvme_queue_config"
+    val consumer = "queue_config_projection"
+    val firmware_dir = "examples/09_embedded/simpleos_nvme_fw/fw/"
+    val consumer_path = "queue_config_projection.spl"
+    val consumer_source = "use nvme_queue_config.\{QueueConfig, configure_queue\}\n\n" +
+        "fn reconfigure(config: QueueConfig) -> QueueConfig:\n" +
+        "    val id = config.id\n" +
+        "    val depth = config.depth\n" +
+        "    configure_queue(" + arguments + ")\n"
+    val log = Logger(level: 0)
+    var sources: [SourceFile] = []
+    var modules: Dict<text, Module> = {}
+    for name in [provider, "nvme_admin", "nvme_admin_types", "nvme_types", "nvme_payload", "hil_queue"]:
+        val path = firmware_dir + name + ".spl"
+        val source = file_read(path)
+        expect(source.len() > 0).to_equal(true)
+        modules[name] = parse_full_frontend(source, path, name, log)
+        sources.push(SourceFile(path: path, content: source, module_name: name))
+    modules[consumer] = parse_full_frontend(consumer_source, consumer_path, consumer, log)
+    sources.push(SourceFile(path: consumer_path, content: consumer_source, module_name: consumer))
+    val registry = module_surfaces_from_modules(modules, sources).unwrap()
+
+    var provider_lowering = hirlowering_for_module(firmware_dir + provider + ".spl", registry)
+    val provider_hir = provider_lowering.lower_module(modules[provider])
+    expect(provider_lowering.errors.len()).to_equal(0)
+    var consumer_lowering = hirlowering_for_module(consumer_path, registry)
+    val consumer_hir = consumer_lowering.lower_module(modules[consumer])
+    expect(consumer_lowering.errors.len()).to_equal(0)
+    var project: Dict<text, HirModule> = {}
+    project[provider] = provider_hir
+    collect_module_typecheck_receipt_v1(consumer, consumer_hir, TypecheckPassSeverity.Deny, false, false, project)
 
 fn odd_composite(name: text, kind: text) -> ModuleSurfaceComposite:
     ModuleSurfaceComposite(
@@ -191,6 +227,16 @@ describe "imported composite field dependencies":
         lowering.materialize_imported_field_dependency(owner_index, "lib.c", "lib.a.Point", Span.empty(), true)
         expect(lowering.symbols.next_symbol_id).to_equal(0)
         expect(lowering.errors.len()).to_equal(0)
+
+describe "nominal fields of the exported NVMe QueueConfig":
+    it "accepts projected id and depth in their matching parameter positions":
+        val checked = queue_projection_receipt("id, depth")
+        expect(checked.errors.len()).to_equal(0)
+
+    it "rejects swapped projected fields at the first configure_queue argument":
+        val checked = queue_projection_receipt("depth, id")
+        expect(checked.errors.join("\n")).to_contain(
+            "[typecheck] queue_config_projection: 6:21: type mismatch: expected QueueId, found QueueDepth")
 
 describe "imported owner type-parameter bounds":
     it "stops a struct registration whose bound names nothing":

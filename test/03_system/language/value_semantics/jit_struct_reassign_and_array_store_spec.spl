@@ -1,0 +1,106 @@
+# Prevention spec for 2026-11-10 lowering_stmt.rs residual cases in:
+# doc/08_tracking/bug/jit_struct_assignment_aliases_not_copies_2026-08-10.md
+# @req REQ-XENGDIFF-002
+
+use std.spec.*
+use std.spec.engine_probe.{run_under_engine}
+use std.nogc_sync_mut.io.file_ops.{file_write}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
+use std.nogc_sync_mut.time_prim.{time_now_unix_micros}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+
+fn _trim_trailing_sep(path: text) -> text:
+    var p = path
+    while p.len() > 1 and (p.ends_with("/") or p.ends_with("\\")):
+        p = p.slice(0, p.len() - 1)
+    p
+
+fn _remove_if_present(path: text):
+    if path != "":
+        dir_remove_all(path)
+
+fn _extract_marker_lines(out: text) -> text:
+    var lines: [text] = []
+    for line in out.split("\n"):
+        val t = line.trim()
+        if (t.starts_with("LOCAL_REASSIGN ") or t.starts_with("NESTED_REASSIGN ") or
+            t.starts_with("ARRAY_STORE ") or t.starts_with("GLOBAL_ASSIGN ") or
+            t.starts_with("CLASS_CTRL ")):
+            lines.push(t)
+    lines.join("\n")
+
+fn _probe_source() -> text:
+    var lines: [text] = []
+    lines.push("struct Inner:")
+    lines.push("    v: i64")
+    lines.push("")
+    lines.push("struct Outer:")
+    lines.push("    inner: Inner")
+    lines.push("    x: i64")
+    lines.push("")
+    lines.push("class Boxed:")
+    lines.push("    x: i64")
+    lines.push("")
+    lines.push("var g_outer = Outer(inner: Inner(v: 0), x: 0)")
+    lines.push("")
+    lines.push("fn main():")
+    lines.push("    var a = Outer(inner: Inner(v: 1), x: 10)")
+    lines.push("    var b = Outer(inner: Inner(v: 2), x: 20)")
+    lines.push("    b = a")
+    lines.push("    b.x = 99")
+    val lbrace = r"{"
+    val rbrace = r"}"
+    lines.push("    print(\"LOCAL_REASSIGN a.x=" + lbrace + "a.x" + rbrace + " b.x=" + lbrace + "b.x" + rbrace + "\")")
+    lines.push("    b.inner.v = 777")
+    lines.push("    print(\"NESTED_REASSIGN a.inner.v=" + lbrace + "a.inner.v" + rbrace + " b.inner.v=" + lbrace + "b.inner.v" + rbrace + "\")")
+    lines.push("    var arr = [Outer(inner: Inner(v: 5), x: 50)]")
+    lines.push("    var c = Outer(inner: Inner(v: 6), x: 60)")
+    lines.push("    arr[0] = c")
+    lines.push("    c.x = 888")
+    lines.push("    c.inner.v = 999")
+    lines.push("    print(\"ARRAY_STORE arr0.x=" + lbrace + "arr[0].x" + rbrace + " c.x=" + lbrace + "c.x" + rbrace + " arr0.inner.v=" + lbrace + "arr[0].inner.v" + rbrace + " c.inner.v=" + lbrace + "c.inner.v" + rbrace + "\")")
+    lines.push("    var d = Outer(inner: Inner(v: 7), x: 70)")
+    lines.push("    g_outer = d")
+    lines.push("    g_outer.x = 333")
+    lines.push("    g_outer.inner.v = 444")
+    lines.push("    print(\"GLOBAL_ASSIGN d.x=" + lbrace + "d.x" + rbrace + " g.x=" + lbrace + "g_outer.x" + rbrace + " d.inner.v=" + lbrace + "d.inner.v" + rbrace + " g.inner.v=" + lbrace + "g_outer.inner.v" + rbrace + "\")")
+    lines.push("    var k1 = Boxed(x: 10)")
+    lines.push("    var k2 = Boxed(x: 20)")
+    lines.push("    k2 = k1")
+    lines.push("    k2.x = 55")
+    lines.push("    print(\"CLASS_CTRL k1.x=" + lbrace + "k1.x" + rbrace + " k2.x=" + lbrace + "k2.x" + rbrace + "\")")
+    lines.push("")
+    lines.push("main()")
+    lines.join("\n") + "\n"
+
+describe "JIT struct reassign, array-store, global-assign, and class control":
+    it "copies value structs on reassign/array/global and aliases classes across interpreter and jit":
+        step("Write unique temporary probe, run on interpreter and jit via engine_probe, clean up before assertions")
+        val tmp_root = _trim_trailing_sep(get_temp_dir())
+        val unique_tag = "{getpid()}_{time_now_unix_micros()}"
+        val work_dir = tmp_root + "/m2_jit_struct_resid_" + unique_tag
+        _remove_if_present(work_dir)
+        val created = dir_create_all(work_dir)
+        val probe_file = work_dir + "/residual_probe.spl"
+        val wrote = file_write(probe_file, _probe_source())
+        val (i_out, i_err, i_rc) = run_under_engine(probe_file, "interpreter")
+        val (j_out, j_err, j_rc) = run_under_engine(probe_file, "jit")
+        _remove_if_present(work_dir)
+
+        val i_lines = _extract_marker_lines(i_out)
+        val j_lines = _extract_marker_lines(j_out)
+        val j_combined = j_out + "\n" + j_err
+
+        expect(created).to_equal(true)
+        expect(wrote).to_equal(true)
+        expect(i_rc).to_equal(0)
+        expect(j_rc).to_equal(0)
+        expect(j_combined.contains("engine-demotion")).to_equal(false)
+        expect(j_combined.contains("falling back to interpreter")).to_equal(false)
+        expect(i_lines).to_contain("LOCAL_REASSIGN a.x=10 b.x=99")
+        expect(i_lines).to_contain("NESTED_REASSIGN a.inner.v=1 b.inner.v=777")
+        expect(i_lines).to_contain("ARRAY_STORE arr0.x=60 c.x=888 arr0.inner.v=6 c.inner.v=999")
+        expect(i_lines).to_contain("GLOBAL_ASSIGN d.x=70 g.x=333 d.inner.v=7 g.inner.v=444")
+        expect(i_lines).to_contain("CLASS_CTRL k1.x=55 k2.x=55")
+        expect(j_lines).to_equal(i_lines)

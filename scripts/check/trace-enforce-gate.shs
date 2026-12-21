@@ -219,7 +219,53 @@ blob_has_provisional_decl() {
     ' "$_temp_dir/blob"
 }
 
-# Check removed paths against candidate declarations, including unchanged ones.
+# Only declaration_path is a file reference. In particular, delegated_roots
+# can name directories and must not be resolved as files.
+namespace_declaration_paths() {
+    awk '
+        function trim(value) {
+            sub(/^[[:blank:]]+/, "", value)
+            sub(/[[:blank:]]+$/, "", value)
+            return value
+        }
+        { sub(/\r$/, "") }
+        /^[[:blank:]]*(#|$)/ { next }
+        /^namespaces[[:blank:]]*[|]/ {
+            if (found++) { bad = 1; exit }
+            split($0, header, /[|]/)
+            fields = split(header[2], names, /,/)
+            for (i = 1; i <= fields; i++) {
+                if (trim(names[i]) != "declaration_path") continue
+                if (column) { bad = 1; exit }
+                column = i
+            }
+            if (!column) { bad = 1; exit }
+            active = 1
+            next
+        }
+        /^[^[:blank:]]/ { active = 0 }
+        active {
+            row = $0
+            for (i = 1; i < column; i++) {
+                if (!sub(/^[[:blank:]]*("([^"\\]|\\.)*"|[^",]*)[[:blank:]]*,/, "", row)) { bad = 1; exit }
+            }
+            match(row, /^[[:blank:]]*("([^"\\]|\\.)*"|[^",]*)[[:blank:]]*/)
+            value = trim(substr(row, 1, RLENGTH))
+            if (substr(row, RLENGTH + 1, 1) != "," && RLENGTH != length(row)) { bad = 1; exit }
+            if (value ~ /^"/) value = substr(value, 2, length(value) - 2)
+            if (value == "" || value ~ /\\/) { bad = 1; exit }
+            if (!seen[value]++) print value
+        }
+        END { exit (bad || !column) }
+    ' "$1" || {
+        emit_diag TRACE-EVIDENCE config/traceability/namespaces.sdn R-TRACE-READ \
+            "Cannot read namespace declaration paths" "restore the registry declaration_path column"
+        return 2
+    }
+}
+
+# Check removed paths against candidate declarations and the namespace registry,
+# including unchanged references in either.
 check_deleted_references() {
     candidate_rev="$1"
     removed_path="$2"
@@ -232,7 +278,8 @@ check_deleted_references() {
         *) set -- "$candidate_rev" ;;
     esac
     refs_rc=0
-    refs=$(git -C "$REPO_DIR" grep -I -l -E -e "$pattern" "$@" -- doc/08_tracking/trace/) || refs_rc=$?
+    refs=$(git -C "$REPO_DIR" grep -I -l -E -e "$pattern" "$@" -- \
+        doc/08_tracking/trace/ config/traceability/namespaces.sdn) || refs_rc=$?
     case "$refs_rc" in
         0) ;;
         1) return 0 ;;
@@ -243,20 +290,34 @@ check_deleted_references() {
             ;;
     esac
 
+    reference_rc=0
     while IFS= read -r declaration; do
         declaration=${declaration#"$candidate_rev":}
+        if [ "$declaration" = config/traceability/namespaces.sdn ]; then
+            if ! read_blob "$candidate_rev" "$declaration" > "$_temp_dir/namespace-registry"; then
+                emit_diag TRACE-EVIDENCE "$declaration" R-TRACE-READ \
+                    "Cannot read the candidate namespace registry" "restore candidate content"
+                return 2
+            fi
+            namespace_declaration_paths "$_temp_dir/namespace-registry" > "$_temp_dir/namespace-paths" || return 2
+            grep -Fxq -- "$removed_path" "$_temp_dir/namespace-paths" || continue
+        fi
         emit_diag "TRACE-REF" "$removed_path" "R-DANGLING-REF" \
             "Removed governed file $removed_path is still referenced by $declaration" "$declaration"
+        reference_rc=1
     done <<EOF
 $refs
 EOF
-    return 1
+    return "$reference_rc"
 }
 
 # A base-side rename is invisible in BASE..merge. Check file fields in
-# changed declarations too, using the candidate blob already read above.
+# changed declarations and registry rows using the candidate blob already read above.
 check_declared_paths() {
-    awk '
+    if [ "$2" = config/traceability/namespaces.sdn ]; then
+        namespace_declaration_paths "$_temp_dir/blob" > "$_temp_dir/paths" || return 2
+    else
+        awk '
         /^[[:space:]]*#/ { next }
         {
             while (match($0, /(^|[[:space:]:,[])("(doc|test|config)\/[^"]+"|(doc|test|config)\/[^][:space:],"}]+)/)) {
@@ -268,7 +329,8 @@ check_declared_paths() {
                 if (!seen[field]++) print field
             }
         }
-    ' "$_temp_dir/blob" > "$_temp_dir/paths" || return 2
+        ' "$_temp_dir/blob" > "$_temp_dir/paths" || return 2
+    fi
     _path_rc=0
     while IFS= read -r _decl_target; do
         if is_governed_path "$_decl_target" && ! blob_exists "$1" "$_decl_target"; then
@@ -402,6 +464,7 @@ evaluate_structural_snapshot() {
     _changed_tmp="$_temp_dir/changed"
     _governed_tmp="$_temp_dir/governed"
     trap 'rm -rf "$_temp_dir"' EXIT
+    : > "$_governed_tmp"
 
     _tab=$(printf '\t')
     # A rename is a deletion and an addition. Check references to the previous
@@ -428,6 +491,7 @@ evaluate_structural_snapshot() {
 
     # Triage paths before reading policy, declarations, or documents.
     _gov_count=0
+    _queue_writer_changed=0
     while IFS="$_tab" read -r _st _path; do
         if [ -z "$_base_rev" ]; then
             _path="$_st" # ls-tree --name-only
@@ -437,9 +501,14 @@ evaluate_structural_snapshot() {
             printf '%s\t%s\n' "$_st" "$_path" >> "$_governed_tmp"
             _gov_count=$((_gov_count + 1))
         fi
+        if [ -z "$QUEUE_MODE" ]; then
+            case "$_path" in
+                "$queue_decl"|"$queue_controller") _queue_writer_changed=1 ;;
+            esac
+        fi
     done < "$_changed_tmp"
 
-    if [ "$_gov_count" -eq 0 ]; then
+    if [ "$_gov_count" -eq 0 ] && [ "$_queue_writer_changed" -eq 0 ]; then
         echo "trace-enforce-gate: fast-path skip (0 governed paths, 0 docs read)"
         return 0
     fi
@@ -503,7 +572,7 @@ evaluate_structural_snapshot() {
             1)
                 _docs_read=$((_docs_read + 1))
                 case "$_target_p" in
-                    doc/08_tracking/trace/*.sdn)
+                    doc/08_tracking/trace/*.sdn|config/traceability/namespaces.sdn)
                         _decl_rc=0
                         check_declared_paths "$_head_rev" "$_target_p" || _decl_rc=$?
                         if [ "$_decl_rc" -gt "$_rc" ]; then
@@ -524,6 +593,32 @@ evaluate_structural_snapshot() {
                 ;;
         esac
     done < "$_governed_tmp"
+
+    # Resolve authored writer links from one candidate when either owner changes.
+    if [ "$_rc" -eq 0 ] && [ "$_queue_writer_changed" -eq 1 ] && blob_exists "$_head_rev" "$queue_decl"; then
+        _formal_decl="$_temp_dir/queue-decl"
+        if [ ! -f "$_formal_decl" ]; then
+            _formal_decl="$_temp_dir/queue-formal-decl"
+            read_blob "$_head_rev" "$queue_decl" > "$_formal_decl" || return 2
+            _docs_read=$((_docs_read + 1))
+        fi
+        _writer_issue=
+        if ! blob_exists "$_head_rev" "$queue_controller"; then
+            _writer_issue="missing controller source $queue_controller"
+        else
+            read_blob "$_head_rev" "$queue_controller" > "$_temp_dir/queue-controller" || return 2
+            _writer_issue=$(queue_formal_writer_issue "$_formal_decl" "$_temp_dir/queue-controller") ||
+                [ -n "$_writer_issue" ] || return 2
+        fi
+        if [ -n "$_writer_issue" ]; then
+            case "$_writer_issue" in
+                "missing controller source "*|"expected one exported controller symbol "*) _writer_repair=$queue_controller ;;
+                *) _writer_repair=$queue_decl ;;
+            esac
+            emit_diag TRACE-REF "$queue_decl" R-QUEUE-FORMAL-WRITERS "$_writer_issue" "$_writer_repair"
+            _rc=1
+        fi
+    fi
 
     # Resolve changed links against the same snapshot and reuse scanned blobs.
     if [ "$_rc" -eq 0 ] && [ -z "$QUEUE_MODE" ] &&

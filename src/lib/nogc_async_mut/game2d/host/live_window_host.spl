@@ -13,7 +13,10 @@ use std.gc_async_mut.gpu.engine2d.backend_probe.{backend_status_text}
 use std.nogc_sync_mut.ui.gui_renderer.{
     GuiRenderer, GuiWindowEvent, GUI_EVT_NONE, GUI_EVT_CLOSE, GUI_EVT_RESIZED
 }
-use std.common.game.actions.{DeviceKind}
+use std.common.game.actions.{Action, ActionFrame, DeviceKind, InputContext}
+use std.common.game.event_router.{
+    EventRouteOutcome, GameEventRouter, GameInputEvent, InputEventKind
+}
 use std.common.game.web_shell.{GameWebShellBridge, GameUiCommand}
 use std.common.ui.viewport_slot.{
     ViewportColorSpace, ViewportRect, ViewportSlotRegistry, ViewportSurfaceMode
@@ -226,6 +229,11 @@ class GameLiveWindowHost:
     presented_frames: i64
     device_lost: bool
     close_requested: bool
+    router: GameEventRouter
+    held_keys: [text]
+    pending_jump_edge: bool
+    pending_interact_edge: bool
+    pending_pause_edge: bool
     last_diagnostic: text
     last_receipt: GameLivePresentReceipt
     active_lease_id: i64
@@ -280,8 +288,111 @@ class GameLiveWindowHost:
             gui: gui, has_gui_window: has_gui, render_backend: outcome.backend_name,
             window_backend: win_backend, fallback_triggered: outcome.fallback_triggered,
             surface_generation: surf_gen, presented_frames: 0, device_lost: false,
-            close_requested: false, last_diagnostic: diag, last_receipt: init_receipt,
+            close_requested: false, router: GameEventRouter.new(64, 32),
+            held_keys: [], pending_jump_edge: false,
+            pending_interact_edge: false, pending_pause_edge: false,
+            last_diagnostic: diag, last_receipt: init_receipt,
             active_lease_id: 0, retired_lease_count: 0, is_closed: false
+        )
+
+    fn _is_key_held(key_code: text) -> bool:
+        var i: i64 = 0
+        while i < self.held_keys.len():
+            if self.held_keys[i] == key_code:
+                return true
+            i = i + 1
+        false
+
+    me _record_key_down(key_code: text):
+        if not self._is_key_held(key_code):
+            self.held_keys.push(key_code)
+
+    me _record_key_up(key_code: text):
+        var next_keys: [text] = []
+        var i: i64 = 0
+        while i < self.held_keys.len():
+            if self.held_keys[i] != key_code:
+                next_keys.push(self.held_keys[i])
+            i = i + 1
+        self.held_keys = next_keys
+
+    me acquire_pointer_lock(deliberate_user_action: bool) -> bool:
+        self.router.acquire_pointer_lock(deliberate_user_action, self.shell.view_model.hud.modal_open)
+
+    me release_pointer_lock():
+        self.router.release_pointer_lock()
+
+    fn is_pointer_locked() -> bool:
+        self.router.pointer_locked
+
+    me enqueue_window_event(ev: GameInputEvent) -> EventRouteOutcome:
+        val hud_h = _effective_hud_height(self.config.height, self.config.hud_height)
+        val is_pointer_ev = (
+            ev.kind == InputEventKind.PointerDown or
+            ev.kind == InputEventKind.PointerMove or
+            ev.kind == InputEventKind.PointerUp or
+            ev.kind == InputEventKind.PointerCancel or
+            ev.kind == InputEventKind.Wheel
+        )
+        val in_hud = is_pointer_ev and ev.y < (hud_h * 1.0)
+        val modal_open = self.shell.view_model.hud.modal_open
+        val shell_consumes = self.shell.consumes_gameplay_input() or in_hud
+        if ev.kind == InputEventKind.FocusLost:
+            self.held_keys = []
+        elif ev.kind == InputEventKind.KeyDown and ev.key_code == "Escape":
+            self.router.release_pointer_lock()
+        val outcome = self.router.admit_event(ev, modal_open, shell_consumes, self.config.slot_id)
+        if outcome != EventRouteOutcome.DeliveredToViewport:
+            if ev.kind == InputEventKind.KeyUp:
+                self._record_key_up(ev.key_code)
+            elif ev.kind == InputEventKind.FocusLost:
+                self.held_keys = []
+            return outcome
+        if ev.kind == InputEventKind.KeyDown:
+            val was_held = self._is_key_held(ev.key_code)
+            self._record_key_down(ev.key_code)
+            if not was_held:
+                if ev.key_code == "Space":
+                    self.pending_jump_edge = true
+                elif ev.key_code == "KeyE":
+                    self.pending_interact_edge = true
+                elif ev.key_code == "Escape":
+                    self.pending_pause_edge = true
+        elif ev.kind == InputEventKind.KeyUp:
+            self._record_key_up(ev.key_code)
+        outcome
+
+    me next_action_frame() -> ActionFrame:
+        val _edges = self.router.queue.drain_edges()
+        val _motion = self.router.queue.drain_motion()
+        var mx: f64 = 0.0
+        var my: f64 = 0.0
+        if self._is_key_held("KeyA") or self._is_key_held("ArrowLeft"):
+            mx = mx - 1.0
+        if self._is_key_held("KeyD") or self._is_key_held("ArrowRight"):
+            mx = mx + 1.0
+        if self._is_key_held("KeyW") or self._is_key_held("ArrowUp"):
+            my = my + 1.0
+        if self._is_key_held("KeyS") or self._is_key_held("ArrowDown"):
+            my = my - 1.0
+        val jump_now = self.pending_jump_edge or self._is_key_held("Space")
+        val interact_held = self.pending_interact_edge or self._is_key_held("KeyE")
+        val jump_edge = self.pending_jump_edge
+        val interact_edge = self.pending_interact_edge
+        val pause_edge = self.pending_pause_edge
+        self.pending_jump_edge = false
+        self.pending_interact_edge = false
+        self.pending_pause_edge = false
+        ActionFrame(
+            move_x: mx,
+            move_y: my,
+            jump_held: jump_now,
+            jump_pressed: jump_edge,
+            interact_held: interact_held,
+            interact_pressed: interact_edge,
+            pause_pressed: pause_edge,
+            context: InputContext.Gameplay,
+            device: DeviceKind.Keyboard
         )
 
     me _compose_and_present(
@@ -346,8 +457,11 @@ class GameLiveWindowHost:
                 else:
                     pumped = pumped + 1
                     if ev.kind == GUI_EVT_CLOSE:
+                        self.router.release_pointer_lock()
+                        self.router.release_pointer_capture()
                         self.close_requested = true
                     elif ev.kind == GUI_EVT_RESIZED and ev.x > 0.0 and ev.y > 0.0:
+                        self.router.bump_coord_gen()
                         val _ = self.resize(ev.x as i64, ev.y as i64)
 
         self.presented_frames = next_frame
@@ -472,6 +586,9 @@ class GameLiveWindowHost:
 
     me close():
         if not self.is_closed:
+            self.router.release_pointer_lock()
+            self.router.release_pointer_capture()
+            self.held_keys = []
             if self.active_lease_id > 0:
                 if self.slots.retire_lease(self.config.slot_id, self.active_lease_id):
                     self.retired_lease_count = self.retired_lease_count + 1

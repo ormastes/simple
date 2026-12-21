@@ -146,3 +146,56 @@ describe "scv pack v2 hardening (SCV-IMPL-B-06)":
         val out = _run(_harness() + ["scv pack-write-v2r >/dev/null", "scv pack-verify-v2"])
         expect(out).to_contain("pack-verify-v2 packs=")
         assert_false(out.contains("ERROR"))
+
+    it "rejects a v2 pack whose entry bytes were altered and then cleanly re-gzipped":
+        # @req REQ-SSPEC-INTEGRATION
+        # @bug scv_pack_v2_verify_skips_manifest_and_entry_hashes_2026-12-21
+        step "rewrite entry content inside a valid gzip stream and re-verify"
+        val out = _run(_harness() + [
+            "scv pack-write-v2 >/dev/null",
+            "P=$(ls .scv/objects/packs/*.pack.gz | head -1)",
+            "gzip -dc < \"$P\" > raw",
+            "LC_ALL=C sed 's/theta/thetX/' raw | gzip -c > \"$P\"",
+            "scv pack-verify-v2 || true"
+        ])
+        expect(out).to_contain("ERROR pack object hash mismatch")
+        assert_false(out.contains("pack-verify-v2 packs="))
+
+    it "rejects a v2 pack whose delta entry decodes to bytes that do not match its id":
+        # @req REQ-SSPEC-INTEGRATION
+        # @bug scv_pack_v2_verify_skips_manifest_and_entry_hashes_2026-12-21
+        step "swap the target ids of two delta entries: each still decodes, CRC intact, but to the other's bytes"
+        val out = _run(_harness() + [
+            "scv pack-write-v2 >/dev/null",
+            "P=$(ls .scv/objects/packs/*.pack.gz | head -1)",
+            "gzip -dc < \"$P\" > raw",
+            "A=$(LC_ALL=C grep -a '^entry-delta chunks ' raw | sed -n 1p | cut -d' ' -f3)",
+            "B=$(LC_ALL=C grep -a '^entry-delta chunks ' raw | sed -n 2p | cut -d' ' -f3)",
+            "[ -n \"$A\" ] && [ -n \"$B\" ] && [ \"$A\" != \"$B\" ] && echo HAS_TWO_DELTAS",
+            "LC_ALL=C sed \"s/^entry-delta chunks $A /entry-delta chunks SWAPTMP /; s/^entry-delta chunks $B /entry-delta chunks $A /; s/^entry-delta chunks SWAPTMP /entry-delta chunks $B /\" raw | gzip -c > \"$P\"",
+            "scv pack-verify-v2 || true"
+        ])
+        expect(out).to_contain("HAS_TWO_DELTAS")
+        expect(out).to_contain("ERROR pack object hash mismatch")
+        assert_false(out.contains("pack-verify-v2 packs="))
+
+    it "rejects a v2 pack whose manifest no longer hashes to the pack id":
+        # @req REQ-SSPEC-INTEGRATION
+        # @bug scv_pack_v2_verify_skips_manifest_and_entry_hashes_2026-12-21
+        step "append a row to the manifest and re-verify"
+        val out = _run(_harness() + [
+            "scv pack-write-v2 >/dev/null",
+            "M=$(ls .scv/objects/packs/*.manifest | head -1)",
+            "printf 'chunks|sha256_x|1|chunks/sha256_x.blob\\n' >> \"$M\"",
+            "scv pack-verify-v2 || true"
+        ])
+        expect(out).to_contain("ERROR pack manifest id mismatch")
+        assert_false(out.contains("pack-verify-v2 packs="))
+
+    it "still passes a clean v2 pack after the hash checks were added":
+        # @req REQ-SSPEC-INTEGRATION
+        # @bug scv_pack_v2_verify_skips_manifest_and_entry_hashes_2026-12-21
+        step "write and verify an untouched v2 pack"
+        val out = _run(_harness() + ["scv pack-write-v2 >/dev/null", "scv pack-verify-v2"])
+        expect(out).to_contain("pack-verify-v2 packs=1")
+        assert_false(out.contains("ERROR"))

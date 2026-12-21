@@ -16,6 +16,7 @@ use ieee.numeric_std.all;
 use std.env.all;
 
 entity tb_rv32_nvme_fw_smoke is
+  generic (G_FULL_NAND : boolean := false);
 end entity tb_rv32_nvme_fw_smoke;
 
 architecture sim of tb_rv32_nvme_fw_smoke is
@@ -82,10 +83,14 @@ begin
     end if;
   end process;
 
-  -- Timeout guard: firmware must reach the marker well within this window.
+  -- The full NAND workload retains a bounded watchdog below the wrapper stop time.
   process
   begin
-    wait for 1 ms;
+    if G_FULL_NAND then
+      wait for 15 ms;
+    else
+      wait for 1 ms;
+    end if;
     if not done then
       report "RV32_NVME_FW_STUCK pc=0x" & to_hstring(debug_pc)
         & " ins=0x" & to_hstring(debug_ins)

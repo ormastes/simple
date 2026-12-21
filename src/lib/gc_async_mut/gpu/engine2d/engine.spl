@@ -80,7 +80,7 @@ use std.gc_async_mut.gpu.engine2d_host_io.{env_get, platform_name, file_exists, 
 use std.nogc_sync_mut.text_layout.font_types.{FONT_RENDER_MAX_SIZE_PX}
 use std.nogc_sync_mut.sffi.host_heap.{heap_release_sole_array, heap_release_sole_u32_array}
 use std.gc_async_mut.text_layout.font_renderer.{
-    FontCacheStats, FontGlyphRun, FontRenderBatch, FontRenderConfig, FontRenderQuad, FontRenderer,
+    FontCacheStats, FontGlyphRun, FontRenderBatch, FontAtlasPixels, font_atlas_pixel_count, font_atlas_pixel_at, FontRenderConfig, FontRenderQuad, FontRenderer,
     FontExecutionPolicy,
     font_execution_plan, font_execution_plan_into, font_render_config_selection_supported,
     font_renderer_registered_selected_bytes_only
@@ -381,7 +381,7 @@ fn engine2d_lcd_quad_has_lcd_cell(atlas_pixels: [u32], atlas_width: i32, atlas_x
 fn _engine2d_font_batch_has_lcd_cell(batch: FontRenderBatch) -> bool:
     for quad in batch.quads:
         if quad.width > 0 and quad.height > 0 and engine2d_lcd_quad_has_lcd_cell(
-                batch.atlas_pixels, batch.atlas_width, quad.atlas_x, quad.atlas_y,
+                batch.atlas.pixels, batch.atlas_width, quad.atlas_x, quad.atlas_y,
                 quad.width, quad.height):
             return true
     false
@@ -3939,7 +3939,7 @@ class Engine2D with DrawIrRenderTarget:
     # staging and every backend receipt reported success), and compositing it
     # paints nothing while claiming cpu:success.
     fn _engine2d_font_quad_atlas_ink(batch: FontRenderBatch, quad: FontRenderQuad) -> i64:
-        if batch.atlas_pixels.len() == 0 or quad.width <= 0 or quad.height <= 0:
+        if font_atlas_pixel_count(batch.atlas) == 0 or quad.width <= 0 or quad.height <= 0:
             return 0
         val aw = batch.atlas_width.to_i64()
         val ah = batch.atlas_height.to_i64()
@@ -3953,7 +3953,7 @@ class Engine2D with DrawIrRenderTarget:
             var col: i64 = 0
             val base = (ay + row) * aw + ax
             while col < quad.width.to_i64():
-                if ((batch.atlas_pixels[base + col] >> 24) & 0xFFu32) > 0u32:
+                if ((font_atlas_pixel_at(batch.atlas, (base + col) as i64) >> 24) & 0xFFu32) > 0u32:
                     ink = ink + 1
                 col = col + 1
             row = row + 1
@@ -4118,7 +4118,7 @@ class Engine2D with DrawIrRenderTarget:
                 dst_y_i64 >= -2147483648 and dst_y_i64 <= 2147483647 and
                 dst_y_end >= -2147483648 and dst_y_end <= 2147483647)
             if dst_in_range and memo_ok and self._draw_glyph_quad_memo(
-                    dst_x_i64 as i32, dst_y_i64 as i32, batch.atlas_pixels,
+                    dst_x_i64 as i32, dst_y_i64 as i32, batch.atlas.pixels,
                     batch.atlas_width, batch.atlas_height, quad, lcd_active):
                 quad_index = quad_index + 1
                 continue
@@ -4133,8 +4133,8 @@ class Engine2D with DrawIrRenderTarget:
                     quad.atlas_x >= 0 and quad.atlas_y >= 0 and
                     quad.atlas_x.to_i64() + quad.width.to_i64() <= batch.atlas_width.to_i64() and
                     quad.atlas_y.to_i64() + quad.height.to_i64() <= batch.atlas_height.to_i64() and
-                    batch.atlas_pixels.len() >= batch.atlas_width.to_i64() * batch.atlas_height.to_i64() and
-                    (memo_ok or engine2d_lcd_quad_has_lcd_cell(batch.atlas_pixels, batch.atlas_width, quad.atlas_x, quad.atlas_y, quad.width, quad.height)):
+                    font_atlas_pixel_count(batch.atlas) >= batch.atlas_width.to_i64() * batch.atlas_height.to_i64() and
+                    (memo_ok or engine2d_lcd_quad_has_lcd_cell(batch.atlas.pixels, batch.atlas_width, quad.atlas_x, quad.atlas_y, quad.width, quad.height)):
                 # The software surfaces answer the rows alone; the readback
                 # identity's checksum is an interpreted pass over the quad.
                 val dst = if memo_ok:
@@ -4142,7 +4142,7 @@ class Engine2D with DrawIrRenderTarget:
                 else:
                     self.read_pixels_region(dst_x_i64 as i32, dst_y_i64 as i32, quad.width, quad.height).pixels
                 val lcd_pixels = engine2d_lcd_quad_composite(
-                    batch.atlas_pixels, batch.atlas_width, quad.atlas_x, quad.atlas_y,
+                    batch.atlas.pixels, batch.atlas_width, quad.atlas_x, quad.atlas_y,
                     quad.width, quad.height, quad.color, dst)
                 if lcd_pixels.len() > 0:
                     # Opaque over an opaque destination: with no mask the
@@ -4160,11 +4160,11 @@ class Engine2D with DrawIrRenderTarget:
                 continue
             val pixels = if self.gray_preblend:
                 engine2d_font_atlas_subrect_pixels(
-                    batch.atlas_pixels, batch.atlas_width, batch.atlas_height,
+                    batch.atlas.pixels, batch.atlas_width, batch.atlas_height,
                     quad.atlas_x, quad.atlas_y, quad.width, quad.height, quad.color)
             else:
                 font_atlas_subrect_pixels(
-                    batch.atlas_pixels, batch.atlas_width, batch.atlas_height,
+                    batch.atlas.pixels, batch.atlas_width, batch.atlas_height,
                     quad.atlas_x, quad.atlas_y, quad.width, quad.height, quad.color)
             if _VEC_TEXT_PROBE and _vec_blit_probe_count < 8:
                 _vec_blit_probe_count = _vec_blit_probe_count + 1
@@ -4247,9 +4247,9 @@ class Engine2D with DrawIrRenderTarget:
             self.last_font_execution_attempts = ["nothing-to-draw:" + staged_reject]
             self.last_font_execution_target = ""
             return false
-        var atlas: [u32] = []
+        var atlas = FontAtlasPixels(pixels: [])
         if not self.font_owner.active[0].staged_atlas_empty:
-            atlas = self.font_owner.active[0].atlas_live.pixels
+            atlas = self.font_owner.active[0].atlas_live
         val batch = FontRenderBatch(
             program_version: self.font_owner.active[0].staged_program_version,
             transform_identity: self.font_owner.active[0].staged_transform_identity,
@@ -4258,7 +4258,7 @@ class Engine2D with DrawIrRenderTarget:
             valid: self.font_owner.active[0].staged_valid,
             atlas_width: self.font_owner.active[0].staged_atlas_width,
             atlas_height: self.font_owner.active[0].staged_atlas_height,
-            atlas_pixels: atlas, quads: self.font_owner.active[0].staged_quads,
+            atlas: atlas, quads: self.font_owner.active[0].staged_quads,
             atlas_generation: self.font_owner.active[0].staged_atlas_generation,
             dirty_rects: self.font_owner.active[0].staged_dirty_rects,
             atlas_owner_generation: self.font_owner.active[0].staged_atlas_owner_generation,
@@ -4311,13 +4311,13 @@ class Engine2D with DrawIrRenderTarget:
                     var col = 0
                     while col < fq.width:
                         val idx = (fq.atlas_y + row) * batch.atlas_width + fq.atlas_x + col
-                        if idx.to_i64() >= 0 and idx.to_i64() < batch.atlas_pixels.len():
-                            val px = batch.atlas_pixels[idx]
+                        if idx.to_i64() >= 0 and idx.to_i64() < font_atlas_pixel_count(batch.atlas):
+                            val px = font_atlas_pixel_at(batch.atlas, (idx) as i64)
                             if ((px >> 24) & 0xFFu32) > 0u32:
                                 nz = nz + 1
                         col = col + 1
                     row = row + 1
-            print("[vec-text-probe] consumer valid={batch.valid} material_supported={material_ok} n_quads={n_quads} atlas_len={batch.atlas_pixels.len()} first_w={first_w} first_h={first_h} first_ax={first_ax} first_ay={first_ay} first_cov_nz={nz} color_a={first_color_a}")
+            print("[vec-text-probe] consumer valid={batch.valid} material_supported={material_ok} n_quads={n_quads} atlas_len={font_atlas_pixel_count(batch.atlas)} first_w={first_w} first_h={first_h} first_ax={first_ax} first_ay={first_ay} first_cov_nz={nz} color_a={first_color_a}")
         if not material_ok or plan.len() == 0:
             return false
         # Fail-CLOSED on a degenerate batch (acceptance item 4). Counted

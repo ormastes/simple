@@ -1,0 +1,52 @@
+# Prevention spec for bug:
+# doc/08_tracking/bug/push_runtime_api_gate_rebased_push_stale_base_2026-11-07.md
+# @req REQ-SSPEC-UNIT
+
+use std.spec.*
+use std.nogc_sync_mut.io.file_ops.{file_read}
+
+fn _extract_fn_body(src: text, header: text) -> text:
+    val start = src.find(header)
+    if start < 0:
+        return ""
+    val rest = src.slice(start, src.len())
+    val end = rest.find("\n}")
+    if end < 0:
+        return ""
+    rest.slice(0, end + 2)
+
+describe "push-runtime-api release-base stale-fetch prevention":
+    it "refuses incomplete protected-line comparisons before returning any fallback base":
+        step("Verify rebased_push_published_base fails closed whenever _rebased_missing is non-empty")
+        val src = file_read("scripts/check/check-push-must-pass.shs")
+        val body = _extract_fn_body(src, r"rebased_push_published_base() {")
+        val missing_guard = """    if [ -n "$_rebased_missing" ]; then
+        echo "push-must-check: remote has newer$_rebased_missing than this clone has fetched; run git fetch first" >&2
+        return 1
+    fi"""
+        val guard_pos = body.find(missing_guard)
+        val best_pos = body.find("""[ -n "$_rebased_best" ] || return 1""")
+        val emit_pos = body.find("""printf '%s\n' "$_rebased_best""" + "\"")
+        expect(body.len()).to_be_greater_than(0)
+        expect(body).to_contain(missing_guard)
+        expect(guard_pos).to_be_greater_than(0)
+        expect(best_pos).to_be_greater_than(guard_pos)
+        expect(emit_pos).to_be_greater_than(best_pos)
+
+    it "keeps new_ref_closest_published_base free of origin/main fallback masking":
+        step("Verify new_ref_closest_published_base propagates rebased_push_published_base failures")
+        val src = file_read("scripts/check/check-push-must-pass.shs")
+        val body = _extract_fn_body(src, r"new_ref_closest_published_base() {")
+        val exact_body = """new_ref_closest_published_base() {
+    rebased_push_published_base "$1"
+}"""
+        expect(body).to_equal(exact_body)
+        expect(body.find("origin/main")).to_equal(-1)
+
+    it "retains live failed-fetch assertions inside --self-test-release-base":
+        step("Verify the self-test exercises both entrypoints under a failing published_line_fetch")
+        val src = file_read("scripts/check/check-push-must-pass.shs")
+        expect(src).to_contain(r"published_line_fetch() { return 1; }")
+        expect(src).to_contain("failed release fetch selected a stale base: FAIL")
+        expect(src).to_contain("new-ref fallback masked failed release fetch: FAIL")
+        expect(src).to_contain("failed advertised release fetch refuses rebased and new-ref stale bases: PASS")

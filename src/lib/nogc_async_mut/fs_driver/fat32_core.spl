@@ -7,6 +7,8 @@
 use std.fs_driver.block_device.{BlockDevice}
 use std.fs_driver.types.{FileHandle, DirEntry, Inode}
 use std.fs_driver.direct_io.{DirectIoExtent}
+use std.common.text_bytes.{text_byte_buffer}
+use std.common.types.{Capacity}
 use std.fs_driver.fat32_parsers.{
     _to_lower_byte, _read_u32_le, _read_u16_le, _parse_short_name, _parse_lfn_slot,
     _lfn_slot_metadata_valid, _lfn_short_name_checksum, _split_path, _lower_text
@@ -70,6 +72,14 @@ fn _fat32_saved_open_files(files: [OpenFile], idx: i32, of: OpenFile) -> [OpenFi
     var updated = files
     updated[idx] = of
     updated
+
+fn _fat32_packed_buffer(capacity: i64) -> [u8]:
+    """Empty byte-packed [u8] with capacity reserved. An empty literal grows by
+    push into 8-byte value slots with doubling, ~10x the data on SimpleOS
+    (font load exhausted the 512MiB kernel heap)."""
+    match text_byte_buffer(Capacity(value: capacity)):
+        Ok(buf): buf
+        Err(_): []
 
 fn _fat32_cluster_bytes_to_i32(bytes_per_sector: u32, sectors_per_cluster: u32) -> i32:
     var total: i32 = 0
@@ -426,7 +436,7 @@ impl Fat32Core:
         if cached.len() > 0:
             return Ok(cached)
         val cluster_bytes = self.bytes_per_sector * self.sectors_per_cluster
-        var data: [u8] = []
+        var data: [u8] = _fat32_packed_buffer(cluster_bytes.to_i64())
         var i: u32 = 0
         while i < cluster_bytes:
             data.push(0)
@@ -446,7 +456,9 @@ impl Fat32Core:
                 data[idx.to_i32()] = sector_buf[j.to_i32()]
                 j = j + 1
             sec = sec + 1
-        self._cluster_cache_put(cluster, data)
+        # Clean clusters are not cached: the cache is unbounded and caching every
+        # read cluster kept whole font files resident (heap exhaustion, 2026-12-21).
+        # Dirty clusters are still cached by the write paths.
         Ok(data)
 
     me fn mark_cluster_dirty(cluster: u32):
@@ -642,5 +654,5 @@ export FAT32_MAX_OPEN_FILES, FAT32_HANDLE_MAX_GENERATION
 export Fat32Bpb, OpenFile, Fat32FileGeneration, Fat32ExecuteObservationV1, Fat32Core
 export _fat32_pack_handle, _fat32_handle_index, _fat32_saved_open_files
 export _fat32_path_valid
-export _fat32_cluster_bytes_to_i32
+export _fat32_cluster_bytes_to_i32, _fat32_packed_buffer
 export fat32_close, fat32_write, fat32_write_4k_overwrite

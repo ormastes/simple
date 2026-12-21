@@ -890,6 +890,15 @@ if absent. For bare text,
 `"Anonymous"`. The standalone Windows rc.71 interpreter printed `true`
 for both inputs. Verify this behavior on your target before relying on it.
 
+```sdoctest:tag=example-bare-text-fallback
+>>> fn display_name(value: text) -> text:
+...     value.? ?? "Anonymous"
+>>> print display_name("Ada")
+Ada
+>>> print display_name("")
+Anonymous
+```
+
 In a control-flow condition, the optional empty string is present and the bare empty
 string is absent.
 
