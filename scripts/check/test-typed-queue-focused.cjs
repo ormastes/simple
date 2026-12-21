@@ -73,7 +73,9 @@ function compileSimulator(scope, argv, options, compiled) {
         'scv-revision-v2-' + 'c'.repeat(64), rel].join('/');
     assert.ok(fs.readFileSync(sourceFile, 'utf8').includes('"' + name + '.entered"'));
     if (scope === 'focused-api') {
-        for (const selected of ['queue_exports.spl', 'nvme_queue_config.spl']) {
+        const providers = name.startsWith('queue_scope_')
+            ? ['queue_scope_submission.spl', 'queue_scope_completion.spl'] : ['queue_exports.spl', 'nvme_queue_config.spl'];
+        for (const selected of providers) {
             assert.equal(fs.statSync(path.join(path.dirname(sourceFile), selected)).isFile(), true);
         }
     }
@@ -99,8 +101,13 @@ function compileSimulator(scope, argv, options, compiled) {
         if (check) log('Semantic check passed with complete syntax and semantic coverage (1 file(s))');
         else {
             fs.writeFileSync(argv.at(-1), 'synthetic');
-            log('[file-workers] 0 reused / 1 rebuilt / link=relinked');
+            const scopeProviders = name === 'queue_scope_valid' ? ['queue_scope_submission', 'queue_scope_completion'] : [];
+            log('[file-workers] 0 reused / ' + (1 + scopeProviders.length) + ' rebuilt / link=relinked');
             log('[file-worker-unit-reuse] unit=' + snapshot + ' action=recompiled cache_key=' + 'a'.repeat(64));
+            for (const provider of scopeProviders) {
+                const unit = snapshot.slice(0, -name.length - '.spl'.length) + provider + '.spl';
+                log('[file-worker-unit-reuse] unit=' + unit + ' action=recompiled cache_key=' + 'b'.repeat(64));
+            }
         }
         return { status: 0 };
     }
@@ -111,8 +118,10 @@ function compileSimulator(scope, argv, options, compiled) {
         log(check ? rel + ':0:0: error[E1011]: ' + message
             : '[hir-fatal] HIR lowering error in ' + name + ' (' + snapshot + ':' + at + '): ' + message);
     } else {
-        const at = scope === 'focused-api' ? '20:34' : '13:21';
-        const message = 'type mismatch: expected QueueId, found ' + (name.endsWith('raw') ? 'i64' : 'QueueDepth');
+        const crossScope = name === 'queue_scope_swapped';
+        const at = crossScope ? '15:21' : scope === 'focused-api' ? '20:34' : '13:21';
+        const found = crossScope ? 'CompletionId' : name.endsWith('raw') ? 'i64' : 'QueueDepth';
+        const message = 'type mismatch: expected QueueId, found ' + found;
         log(check ? rel + ':' + at + ': error[E1003]: ' + message
             : '[file-worker] first-error owner=w [typecheck] queue.' + name + ': ' + at + ': ' + message);
     }
@@ -239,6 +248,11 @@ function focused(t, scope, delegated = false) {
             [bad, fs.readFileSync(path.join(evidence, bad), 'utf8').replace('link blocked', 'linked')],
             [bad, fs.readFileSync(path.join(evidence, bad), 'utf8').replace('20:53', '20:34')],
             ['status.log', fs.readFileSync(path.join(evidence, 'status.log'), 'utf8').replace('exit=1', 'exit=0')],
+            ['queue_scope_valid.compile.log', fs.readFileSync(path.join(evidence, 'queue_scope_valid.compile.log'), 'utf8')
+                .split('\n').filter(line => !line.includes('queue_scope_completion.spl')).join('\n')],
+            ['queue_scope_swapped.check.log', fs.readFileSync(path.join(evidence, 'queue_scope_swapped.check.log'), 'utf8')
+                .replace('15:21', '15:22')],
+            ['queue_scope_swapped.entered', 'entered'],
         ];
         mutations.forEach(([name, value], index) => {
             const contents = path.join(root, 'contents-' + index);
