@@ -1,0 +1,243 @@
+#!/bin/sh
+# Check the freshly exported production comparison against the CQ invariant.
+set -eu
+cd "$(dirname "$0")/../../../../.."
+emu=examples/09_embedded/simpleos_nvme_fw/emu
+source_file=$emu/nvme_cq_guard.spl
+caller=$emu/nvme_device.spl
+worker=src/app/gen_lean/source_model_v1.spl
+model=$emu/proofs/Queue.lean
+harness=$emu/proofs/check-cq-source-model.shs
+target=x86_64-unknown-linux-gnu
+toolchain=+leanprover/lean4:v4.33.0
+: "${CQ_SOURCE_COMMIT:?Set CQ_SOURCE_COMMIT to the admitted candidate source commit}"
+: "${SIMPLE_BIN_SHA256:?Set SIMPLE_BIN_SHA256 to the admitted candidate CLI digest}"
+: "${SIMPLE_BIN:?Set SIMPLE_BIN to the admitted candidate CLI}"
+cli=$SIMPLE_BIN
+if [ ! -f "$cli" ] || [ ! -x "$cli" ]; then
+    echo "Expected an executable Simple CLI at $cli (set SIMPLE_BIN)" >&2
+    exit 1
+fi
+cli=$(realpath "$cli")
+
+command -v sha256sum >/dev/null
+git_bin=$(realpath "$(command -v git)")
+checkout=$(pwd -P)
+sha256_of() {
+    digest_line=$(sha256sum "$1") || return
+    printf '%s\n' "${digest_line%% *}"
+}
+git_digest=$(sha256_of "$git_bin")
+git_safe() {
+    env -i PATH="$PATH" SYSTEMROOT="${SYSTEMROOT:-${SystemRoot:-}}" \
+        "$git_bin" --no-replace-objects "$@"
+}
+refuse_preflight() {
+    echo "CQ source preflight refused: $*" >&2
+    exit 1
+}
+verify_inputs() {
+    case "$CQ_SOURCE_COMMIT$SIMPLE_BIN_SHA256" in
+        *[!0-9a-f]*) refuse_preflight 'expected exact lowercase source and CLI digests' ;;
+    esac
+    [ "${#CQ_SOURCE_COMMIT}" -eq 40 ] && [ "${#SIMPLE_BIN_SHA256}" -eq 64 ] ||
+        refuse_preflight 'expected exact lowercase source and CLI digests'
+    [ "$(sha256_of "$cli")" = "$SIMPLE_BIN_SHA256" ] ||
+        refuse_preflight 'candidate CLI SHA-256 mismatch'
+    [ "$(sha256_of "$git_bin")" = "$git_digest" ] ||
+        refuse_preflight 'Git executable changed'
+    git_root=$(git_safe rev-parse --show-toplevel) ||
+        refuse_preflight 'source root is not a Git checkout root'
+    [ "$(cd "$git_root" && pwd -P)" = "$checkout" ] ||
+        refuse_preflight 'source root is not the Git checkout root'
+    [ "$(git_safe rev-parse --verify 'HEAD^{commit}')" = "$CQ_SOURCE_COMMIT" ] ||
+        refuse_preflight 'checkout differs from source commit'
+    for input in "$source_file" "$caller" "$worker" "$model" "$harness"; do
+        record=$(git_safe ls-tree --full-tree "$CQ_SOURCE_COMMIT" -- "$input") ||
+            refuse_preflight "source inventory unavailable: $input"
+        read -r mode kind oid path <<EOF
+$record
+EOF
+        case "$mode:$kind" in
+            100644:blob|100755:blob) ;;
+            *) refuse_preflight "not a regular Git blob: $input" ;;
+        esac
+        [ "$path" = "$input" ] && [ -f "$input" ] &&
+            [ "$(realpath "$input")" = "$checkout/$input" ] &&
+            [ "$(git_safe hash-object --no-filters -- "$input")" = "$oid" ] ||
+            refuse_preflight "source differs from $CQ_SOURCE_COMMIT: $input"
+    done
+    git_safe diff --no-ext-diff --no-textconv --quiet --ignore-submodules=none "$CQ_SOURCE_COMMIT" -- ||
+        refuse_preflight 'Git reports tracked checkout changes'
+}
+verify_inputs
+if [ "${1:-}" = --preflight ] && [ "$#" -eq 1 ]; then
+    echo "CQ source and CLI digest preflight passed"
+    exit 0
+fi
+if [ "$#" -ne 0 ]; then
+    echo "Usage: sh $0 [--preflight]" >&2
+    exit 2
+fi
+command -v lean >/dev/null
+lean_tool() (
+    unset LEAN_PATH LEAN_SRC_PATH
+    "$@"
+)
+lean_prefix=$(lean_tool lean "$toolchain" --print-prefix)
+lean_bin=$lean_prefix/bin/lean
+if [ -f "$lean_bin.exe" ]; then
+    lean_bin=$lean_bin.exe
+fi
+lean_bin=$(realpath "$lean_bin")
+mkdir -p build
+run=$(mktemp -d build/nvme-cq.XXXXXXXX)
+echo "Retaining CQ export and Lean input in $run"
+raw=$run/Guard.lean
+check=$run/Check.lean
+echo "Model target $target, SIMPLE_NATIVE_BUILD_NO_MANGLE=1"
+sha256sum "$cli" "$worker" > "$run/cli.sha256"
+cat "$run/cli.sha256"
+sha256sum "$model" "$caller" "$harness" "$git_bin" "$lean_bin" > "$run/proof-inputs.sha256"
+lean_tool "$lean_bin" --version > "$run/lean-version.txt"
+grep -F 'Lean (version 4.33.0,' "$run/lean-version.txt"
+sha256sum "$source_file" > "$run/source.sha256"
+read -r digest _ < "$run/source.sha256"
+path_hash=$(printf %s "$source_file" | sha256sum)
+ns=Simple.EeModel_${path_hash%% *}
+
+# Invoke gen-lean's production worker directly. The dispatcher currently
+# re-enters ./bin/simple and writes child diagnostics to standard output.
+# Keep the source name in this single-module export instead of qualifying
+# it with a path containing the numeric directory component 09_embedded.
+(
+    unset SIMPLE_PROJECT_ROOT SIMPLE_RUNTIME_PATH SIMPLE_LIBC_PATH
+    SIMPLE_LIB=src SIMPLE_BINARY="$cli" SIMPLE_TEST_BINARY="$cli" \
+        SIMPLE_NO_BOOTSTRAP_DELEGATE=1 SIMPLE_NATIVE_BUILD_NO_MANGLE=1 \
+        "$cli" run "$worker" "$source_file" "$target"
+) > "$raw"
+verify_inputs
+sha256sum -c "$run/cli.sha256"
+sha256sum -c "$run/source.sha256"
+sha256sum -c "$run/proof-inputs.sha256"
+sha256sum "$raw" > "$run/export.sha256"
+
+# The generated spec refers to this proof by name. Insert it after the
+# definition it checks, in the same namespace, before the generated theorem.
+cat > "$run/ProofRoot.lean" <<'LEAN'
+theorem cqGuardSpec (head count : BitVec 64) :
+    decide (nvme_cq_drained head count = BitVec.sle count head) = true := by
+  apply decide_eq_true
+  rfl
+LEAN
+
+# Preserve the single straight-line definition and its exact postcondition.
+# The two Mathlib imports are unused here. Keep Init.Data.BitVec for Lean core.
+awk -F= -v digest="$digest" -v target="$target" -v ns="$ns" -v root="$run/ProofRoot.lean" '
+function reject() {
+    print "Unexpected source-model output at line " NR > "/dev/stderr"
+    bad = 1
+    exit 1
+}
+{ sub(/\r$/, "") }
+NR == 1 { if ($0 != "-- formal_status=NOT_CHECKED") reject() }
+NR == 2 { if ($0 != "-- source_hash=" digest) reject() }
+NR == 3 { if ($0 != "-- target=" target) reject() }
+NR == 4 { if (!/^-- cfg_preprocessed_hash=[a-f0-9]+$/ || length($2) != 64) reject() }
+NR == 5 { if (!/^-- cfg_decision_hash=[a-f0-9]+$/ || length($2) != 64) reject() }
+NR <= 5 { print; next }
+NR == 6 { if ($0 != "import Mathlib.Data.Int.Basic") reject(); next }
+NR == 7 { if ($0 != "import Mathlib.Data.Array.Basic") reject(); next }
+NR == 8 { if ($0 != "import Init.Data.BitVec") reject(); print; next }
+/^$/ { print; next }
+$0 == "namespace " ns && !state { state = 1; print; next }
+$0 == "/-- Function: nvme_cq_drained -/" && state == 1 { print; next }
+state == 1 && /^def nvme_cq_drained \(_l[0-9]+ : BitVec 64\) \(_l[0-9]+ : BitVec 64\) : Bool :=$/ {
+    split($0, words, " ")
+    head = substr(words[3], 2)
+    count = substr(words[7], 2)
+    if (head == count) reject()
+    spec = "theorem nvme_cq_drained_spec : ∀ (" head " : BitVec 64) (" count " : BitVec 64), "
+    spec = spec "(let result : Bool := nvme_cq_drained " head " " count "; "
+    spec = spec "(decide ((result) = (BitVec.sle (" count ") (" head ")))) = true) := by"
+    state = 2; print; next
+}
+state == 2 && /^  let _l[0-9]+ := (BitVec\.[su]l[et] _l[0-9]+ )?_l[0-9]+$/ { print; next }
+state == 2 && /^  _l[0-9]+$/ { state = 3; print; next }
+state == 3 && $0 == spec {
+    while ((getline line < root) > 0) print line
+    close(root)
+    state = 4; print; next
+}
+state == 4 && $0 == "  exact cqGuardSpec" { state = 5; print; next }
+state >= 1 && state <= 5 && /^ *-- / { print; next }
+state == 5 && $0 == "end " ns { state = 6; print; next }
+{ reject() }
+END { if (!bad && state != 6) reject() }
+' "$raw" > "$check"
+
+cat "$model" >> "$check"
+printf '\nopen %s\n' "$ns" >> "$check"
+cat >> "$check" <<'LEAN'
+theorem cq_guard_signed (head count : BitVec 64) :
+    nvme_cq_drained head count = true ↔ count.toInt ≤ head.toInt := by
+  have same : nvme_cq_drained head count = BitVec.sle count head :=
+    of_decide_eq_true (nvme_cq_drained_spec head count)
+  rw [same]
+  exact BitVec.sle_iff_toInt_le
+
+theorem exported_guard_cq_head_increment (head count : BitVec 64)
+    (ready : nvme_cq_drained head count = false) :
+    (head + 1#64).toInt = head.toInt + 1 ∧ head.toInt + 1 ≤ count.toInt := by
+  have not_drained : ¬ count.toInt ≤ head.toInt := by
+    intro drained
+    have rejects := (cq_guard_signed head count).mpr drained
+    simp [ready] at rejects
+  exact cq_signed_head_increment head count (by omega)
+
+theorem CQ.exported_guard_reap_safe (q : CQ) (h : q.Valid)
+    (head count : BitVec 64) (hh : q.head = head.toInt) (hc : q.cidLen = count.toInt)
+    (ready : nvme_cq_drained head count = false) :
+    0 ≤ q.head ∧ q.head < q.cidLen ∧ q.head < q.statusLen ∧
+    q.head < q.infoLen ∧ q.advance.Valid := by
+  apply q.reap_safe h
+  unfold CQ.drained
+  rw [hh, hc]
+  intro drained
+  have rejected := (cq_guard_signed head count).mpr drained
+  simp [ready] at rejected
+LEAN
+sha256sum "$check" > "$run/check.sha256"
+lean_tool "$lean_bin" -DwarningAsError=true "$check" > "$run/lean.log" 2>&1 || {
+    cat "$run/lean.log" >&2
+    exit 1
+}
+verify_inputs
+for manifest in cli source proof-inputs export check; do
+    sha256sum -c "$run/$manifest.sha256"
+done
+sha256sum "$run/lean-version.txt" "$run/lean.log" > "$run/lean-result.sha256"
+model_digest=$(sha256_of "$model")
+lean_digest=$(sha256_of "$lean_bin")
+lean_version_digest=$(sha256_of "$run/lean-version.txt")
+lean_log_digest=$(sha256_of "$run/lean.log")
+export_digest=$(sha256_of "$raw")
+check_digest=$(sha256_of "$check")
+cat > "$run/source-model.sdn" <<EOF
+schema: "simple.nvme-cq-source-model/1"
+source_commit: "$CQ_SOURCE_COMMIT"
+source_binding: "checkout_head_and_five_git_blobs"
+cli_sha256: "$SIMPLE_BIN_SHA256"
+model_target: "$target"
+model_sha256: "$model_digest"
+caller_sha256: "$(sha256_of "$caller")"
+lean_sha256: "$lean_digest"
+lean_version_sha256: "$lean_version_digest"
+lean_log_sha256: "$lean_log_digest"
+export_sha256: "$export_digest"
+checked_input_sha256: "$check_digest"
+proof_status: "lean_checked_scalar_guard_and_cursor_increment"
+writer_coverage: "not_checked"
+grants_acceptance_credit: false
+EOF
+echo "Lean checked the exported guard for model target $target and its implication for CQ.reap_safe"

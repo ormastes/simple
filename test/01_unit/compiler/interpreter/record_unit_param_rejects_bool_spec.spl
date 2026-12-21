@@ -1,0 +1,53 @@
+# @tag: unit, compiler, interpreter
+# @cover src/compiler_rust/compiler/src/interpreter_unit.rs
+"""Regression guard for seed_interp_ide_interaction_evidence_bool_value_field_2026-11-22.
+
+Verifies that record units (`unit Count: i64`) validate parameter boundaries in
+the seed interpreter: passing a `bool` fails fast with a unit-type diagnostic
+instead of letting `bool` flow into `limit.value`, while passing `Count(value: 7)`
+succeeds.
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{run_under_engine}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.io_runtime.{file_write, file_delete, dir_create_all, dir_remove_all, getpid, time_now_unix_micros}
+
+fn _with_temp_probe(name: text, body: text) -> (text, text):
+    val dir = get_temp_dir() + "/record_unit_param_{getpid()}_{time_now_unix_micros()}"
+    val _ = dir_create_all(dir)
+    val path = dir + "/" + name + ".spl"
+    val _ = file_write(path, body)
+    (dir, path)
+
+fn _cleanup_probe(dir: text, path: text):
+    val _ = file_delete(path)
+    val _ = dir_remove_all(dir)
+
+describe "record unit parameter boundary validation in seed interpreter":
+    it "rejects bool passed to a unit Count parameter at the call boundary":
+        val (dir, probe) = _with_temp_probe("reject_bool",
+            "unit Count: i64\n" +
+            "fn take_count(limit: Count) -> i64:\n" +
+            "    limit.value\n" +
+            "fn main():\n" +
+            "    print take_count(false)\n")
+        val (out_i, err_i, rc_i) = run_under_engine(probe, "interpret")
+        _cleanup_probe(dir, probe)
+        val combined = out_i + "\n" + err_i
+        expect(rc_i != 0).to_be(true)
+        expect(combined).to_contain("expected unit type 'Count', got non-unit value of type 'bool'")
+
+    it "accepts a matching Count value and reads its value field":
+        val (dir, probe) = _with_temp_probe("accept_count",
+            "unit Count: i64\n" +
+            "fn take_count(limit: Count) -> i64:\n" +
+            "    limit.value\n" +
+            "fn main():\n" +
+            "    print take_count(Count(value: 7))\n")
+        val (out_i, err_i, rc_i) = run_under_engine(probe, "interpret")
+        _cleanup_probe(dir, probe)
+        if rc_i != 0:
+            print "interp failed rc={rc_i} out={out_i} err={err_i}"
+        expect(rc_i).to_equal(0)
+        expect(out_i.trim()).to_equal("7")

@@ -17,8 +17,8 @@ fn write_fixture(path: text, bytes: [u8]) -> bool:
 use compiler.driver.smf_writer.{SmfBuildOptions, Target, generate_smf_with_options}
 use compiler.driver.unit_identity.{UnitIdentity, unit_identity_encode}
 use compiler.driver.watcher.smf_manifest.{SmfManifestEntry, smf_manifest_entry_new_with_identity}
-use compiler.loader.module_loader_compat.{ModuleLoader, LoadResult, moduleloader_with_defaults, moduleloader_load, moduleloader_reload, moduleloader_pin_hot_swap, moduleloader_hot_swap_read_begin}
-use compiler.loader.hot_swap_pin.{hot_swap_read_end}
+use compiler.loader.module_loader_compat.{ModuleLoader, LoadResult, moduleloader_with_defaults, moduleloader_load, moduleloader_reload, moduleloader_unload, moduleloader_pin_hot_swap, moduleloader_hot_swap_read_begin}
+use compiler.loader.hot_swap_pin.{hot_swap_read_end, hot_swap_image_live, hot_swap_reclaim}
 
 fn good_identity() -> UnitIdentity:
     UnitIdentity(
@@ -49,28 +49,46 @@ fn error_text(r: LoadResult) -> text:
         case LoadResult.Error(message): message
         case _: ""
 
+fn expect_refused_reload(path: text, replacement: UnitIdentity, diagnostic: text):
+    val v0 = image_with(good_identity(), 0x90)
+    expect(write_fixture(path, v0)).to_equal(true)
+    var loader = moduleloader_with_defaults()
+    step("load and pin generation 0")
+    expect(is_success(moduleloader_load(loader, path))).to_equal(true)
+    expect(moduleloader_pin_hot_swap(loader, path, pinned_row(path)).is_ok()).to_equal(true)
+    step("reload an image with one changed identity field")
+    expect(write_fixture(path, image_with(replacement, 0x91))).to_equal(true)
+    val r = moduleloader_reload(loader, path)
+    expect(error_text(r)).to_equal(diagnostic)
+    step("the module stays loaded and readers still pin the original bytes")
+    expect(loader.modules.has(path)).to_equal(true)
+    val read = moduleloader_hot_swap_read_begin(loader, path).unwrap()
+    expect(read.generation()).to_equal(0)
+    expect(read.image() == v0).to_equal(true)
+    hot_swap_read_end(read)
+    file_delete(path)
+
 describe "RB-LOAD-02: loader hot reload goes through the hot-swap slot":
     it "refuses an ABI-changed reload and keeps the old module and image":
         # @req: REQ-BUILD-SRC-001
-        val path = "build/test_tmp/hs_wiring_refuse.smf"
-        val v0 = image_with(good_identity(), 0x90)
-        expect(write_fixture(path, v0)).to_equal(true)
-        var loader = moduleloader_with_defaults()
-        step("load and pin generation 0")
-        expect(is_success(moduleloader_load(loader, path))).to_equal(true)
-        expect(moduleloader_pin_hot_swap(loader, path, pinned_row(path)).is_ok()).to_equal(true)
-        step("replace the artifact with an ABI-changed image and reload")
         var bad = good_identity()
         bad.abi_digest = "abi-v1-bbbb"
-        expect(write_fixture(path, image_with(bad, 0x91))).to_equal(true)
-        val r = moduleloader_reload(loader, path)
-        expect(error_text(r).contains("SMF-E-UNIT-ABI-MISMATCH")).to_equal(true)
-        expect(loader.modules.has(path)).to_equal(true)
-        val read = moduleloader_hot_swap_read_begin(loader, path).unwrap()
-        expect(read.generation()).to_equal(0)
-        expect(read.image() == v0).to_equal(true)
-        hot_swap_read_end(read)
-        file_delete(path)
+        expect_refused_reload("build/test_tmp/hs_wiring_refuse.smf", bad,
+            "SMF-E-UNIT-ABI-MISMATCH: expected abi digest 'abi-v1-aaaa', module has 'abi-v1-bbbb'")
+
+    it "refuses a changed interface digest and keeps the old module and image":
+        # @req: REQ-BUILD-SRC-001
+        var bad = good_identity()
+        bad.iface_digest = "iface-v1-2222"
+        expect_refused_reload("build/test_tmp/hs_wiring_iface.smf", bad,
+            "SMF-E-UNIT-IFACE-MISMATCH: expected iface digest 'iface-v1-1111', module has 'iface-v1-2222'")
+
+    it "refuses a changed build policy and keeps the old module and image":
+        # @req: REQ-BUILD-SRC-001
+        var bad = good_identity()
+        bad.policy = "debug"
+        expect_refused_reload("build/test_tmp/hs_wiring_policy.smf", bad,
+            "SMF-E-UNIT-POLICY-MISMATCH: expected policy 'release', module has 'debug'")
 
     it "admits a matching reload and readers then use the new image":
         val path = "build/test_tmp/hs_wiring_admit.smf"
@@ -113,24 +131,49 @@ describe "RB-LOAD-02: loader hot reload goes through the hot-swap slot":
         hot_swap_read_end(read)
         file_delete(path)
 
-    it "a good reload after a rolled-back one is admitted, not refused":
+    it "admits a retry after rollback and retains the old image until both readers release it":
+        # @req: REQ-BUILD-SRC-001
         val path = "build/test_tmp/hs_wiring_unwedge.smf"
-        expect(write_fixture(path, image_with(good_identity(), 0x90))).to_equal(true)
+        val v0 = image_with(good_identity(), 0x90)
+        expect(write_fixture(path, v0)).to_equal(true)
         var loader = moduleloader_with_defaults()
         expect(is_success(moduleloader_load(loader, path))).to_equal(true)
         expect(moduleloader_pin_hot_swap(loader, path, pinned_row(path)).is_ok()).to_equal(true)
-        step("fail a reload after the swap was admitted")
+        step("hold two image pins on generation 0 across both reloads")
+        val first = moduleloader_hot_swap_read_begin(loader, path).unwrap()
+        val second = moduleloader_hot_swap_read_begin(loader, path).unwrap()
+        step("admit the identity but roll back when the loader rejects empty code")
         var opts = SmfBuildOptions.create(Target.x86_64_unknown_linux_gnu())
         opts.unit_identity_bytes = unit_identity_encode(good_identity()).bytes()
         expect(write_fixture(path, generate_smf_with_options([], opts))).to_equal(true)
-        expect(is_success(moduleloader_reload(loader, path))).to_equal(false)
-        step("a good reload afterwards is admitted, not refused as FULL")
+        val failed = moduleloader_reload(loader, path)
+        expect(error_text(failed)).to_contain("has no code (size 0)")
+        val slot = loader.hot_swap_slots[path]
+        expect(slot.current_generation()).to_equal(0)
+        expect(hot_swap_image_live(slot, 1)).to_equal(false)
+        expect(first.image() == v0).to_equal(true)
+        step("retry with valid code while the original readers retain generation 0")
         val v2 = image_with(good_identity(), 0x93)
         expect(write_fixture(path, v2)).to_equal(true)
-        val r = moduleloader_reload(loader, path)
-        expect(error_text(r)).to_equal("")
-        val read = moduleloader_hot_swap_read_begin(loader, path).unwrap()
-        expect(read.generation()).to_equal(1)
-        expect(read.image() == v2).to_equal(true)
-        hot_swap_read_end(read)
+        expect(is_success(moduleloader_reload(loader, path))).to_equal(true)
+        val latest = moduleloader_hot_swap_read_begin(loader, path).unwrap()
+        expect(latest.generation()).to_equal(1)
+        expect(latest.image() == v2).to_equal(true)
+        expect(first.generation()).to_equal(0)
+        expect(first.image() == v0).to_equal(true)
+        step("one remaining pin prevents reclamation")
+        hot_swap_read_end(first)
+        expect(hot_swap_reclaim(slot)).to_equal(0)
+        expect(hot_swap_image_live(slot, 0)).to_equal(true)
+        expect(second.generation()).to_equal(0)
+        expect(second.image() == v0).to_equal(true)
+        step("after the last old pin ends only generation 0 is reclaimed")
+        hot_swap_read_end(second)
+        expect(hot_swap_reclaim(slot)).to_equal(1)
+        expect(hot_swap_image_live(slot, 0)).to_equal(false)
+        expect(hot_swap_image_live(slot, 1)).to_equal(true)
+        expect(latest.image() == v2).to_equal(true)
+        hot_swap_read_end(latest)
+        expect(hot_swap_reclaim(slot)).to_equal(0)
+        moduleloader_unload(loader, path)
         file_delete(path)

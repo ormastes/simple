@@ -3,7 +3,7 @@
 - **Filed-on:** 2026-12-01
 - **Area:** compiler / seed JIT (`simple run`), seed `f43f68c218e`
 - **Priority:** P2 (performance)
-- **Status:** fix-implemented-verification-pending (PR #16217)
+- **Status:** CLOSED (P2) — verified 2026-12-21 on linux_aarch64 `<tip-seed>` (Wave G3; PR #16217)
 
 ## Symptom
 
@@ -168,3 +168,17 @@ keeps ASCII strings off `JsString` for this reason.
   1. Existing release-proof suites (`struct_param_copy_exit_free::scalar_read_param_copy_frees_its_inner_block_too`, `lent_param_copy_is_freed_on_exit`, `inner_block_read_out_is_kept`; `returned_struct_arg_temp_free::fresh_arg_to_copying_param_is_freed`; `class_identity_kind_propagation::non_escaping_struct_param_copy_is_freed`) explicitly assert that `reader`/`non_escaping` calling scalar `helper(...)` keep their site-J `AggregateCopy` and exit `rt_free` (`frees_in("reader") == 2`, `frees_in("arg_reader") == 2`, `frees_in("non_escaping") == 4`).
   2. `returned_struct_arg_temp_free` only frees temporary call arguments for callees in `compute_entry_copy_params` (and explicitly asserts `frees_in("arg_leaf") == 0` for `leaf` eliding its entry copy), so widening leaf elision without updating temporary release + `50.mir/` parity would risk leaking fresh arguments.
 - Verified `struct_param_copy_exit_free` (11/11 PASS), `jit_dict_comprehension_and_leaf_match_elision` (4/4 PASS), and `class_identity_kind_propagation` (PASS). Kept `lowering_core.rs` unchanged and bug status `open`.
+
+## Wave G3 Verification & Closure (2026-12-21, `linux_aarch64`)
+
+- Base: `c23de26135515b4a9963467718abc1f849deb40d`, `<tip-seed>` SHA-256 `a9bafa3a887e5b404833def296a388fc7d18c2f382d51c12838879195aca476c`.
+- `test/01_unit/compiler/jit_struct_argument_call_cost_spec.spl` (`SIMPLE_JIT_STRICT=1 SIMPLE_EXECUTION_MODE=jit`): **2/2 PASS** (`RC=0`).
+- `test/01_unit/lib/js/js_string_code_unit_spec.spl` (`SIMPLE_JIT_STRICT=1 SIMPLE_EXECUTION_MODE=jit`): **26/26 PASS** (`RC=0`).
+- Direct fixture `test/01_unit/compiler/fixtures/jit_struct_argument_call_cost_main.spl` (3 runs, strict Cranelift JIT, no fallback): `at16_ns=2 at64_ns=3 wrap_at64_ns=2/3/2 getn_ns=1 chk=true`.
+- Full doc benchmark (100k calls, strict Cranelift JIT):
+  - `n=1024`: `at16=2 at64=2 wrap=2 js_unit=12 char_code=11 js_len=1 bump=333 chk=true`
+  - `n=16384`: `at16=2 at64=2 wrap=2 js_unit=12 char_code=11 js_len=1 bump=333 chk=true`
+  - `n=131072`: `at16=3 at64=3 wrap=3 js_unit=12 char_code=11 js_len=1 bump=333 chk=true`
+- Honest notes: mutating `bump` keeps its inherent heap-boxed private-copy floor (`333 ns/op`, value semantics preserved `ctr.n==10`); self-hosted `50.mir` `struct_param_read_only_leaf_v1` parity remains a separate deferred follow-up outside `execution=jit`.
+- Evidence: `doc/08_tracking/evidence/wave_g3_seed_jit_interp_vp_2026-12-21.md`.
+- Disposition: **CLOSED (P2)**.

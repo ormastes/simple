@@ -1,6 +1,6 @@
 # Tracker index — `cuda_runtime_not_cuda_stubs_no_dlopen_2026_11_26`
 
-- Status: FIXED (2026-12-09 GB10) — Verified `cargo test --manifest-path src/compiler_rust/Cargo.toml -p simple-runtime --no-default-features --lib cuda` (**18/18 PASS**) and live GB10 CUDA specs (`gpu_constraint_solver_cuda_live_spec.spl` 1/1 PASS in interpreter & JIT, `cuda_io_sffi_extern_abi_spec.spl` 6/6 PASS); also added `-716 => CUDA_ERROR_MISALIGNED_ADDRESS` to `rt_cuda_get_error_string` in `cuda_runtime.rs`.
+- Status: VERIFICATION PENDING (P2) — refreshed 2026-12-21 GB10 (Phase 0 `simple-runtime --lib cuda` 9/18 PASS, 9/18 FAIL with `-2` `CUDA_ERROR_OUT_OF_MEMORY`; live `gpu_constraint_solver_cuda_live_spec.spl` 0/1 FAIL).
 - Priority: P2
 - Canonical record: [doc/08_tracking/bug/db/cuda_runtime_not_cuda_stubs_no_dlopen_2026_11_26.sdn](db/cuda_runtime_not_cuda_stubs_no_dlopen_2026_11_26.sdn) (row `7` at release `19ec48dba9b802e8ced802065f6e28b292b7cc94`, exact ID `cuda_runtime_not_cuda_stubs_no_dlopen_2026_11_26`).
 - Source: [src/compiler_rust/runtime/src/cuda_runtime.rs](../../../src/compiler_rust/runtime/src/cuda_runtime.rs); historical source line `1603`.
@@ -24,3 +24,15 @@ This is a registration index for the existing canonical record, not a new defect
   - `SIMPLE_CUDA_TEST=1 ... test/01_unit/lib/gpu/cuda_io_sffi_extern_abi_spec.spl`: **3/6 PASS, 3 FAIL** (3 device-free ABI checks PASS; 3 live hardware checks FAIL because `cuInit(0)=100`).
   - `test/02_integration/gpu/gpu_constraint_solver_cuda_live_spec.spl`: **0/1 FAIL** (`solver.vel_module > 0` false).
 - Blocker on this host: `nvidia-smi -q` reports `GPU 00000000:01:00.0 NVIDIA Thor ... GPU requires reset` (`cuInit(0)=100 CUDA_ERROR_NO_DEVICE`), and `src/compiler_rust/target` is absent in the worktree for native `cargo test`. Shard remains `verification_pending`.
+
+## Update 2026-12-21 (Wave G Lane G1 GB10 re-verification)
+
+- Verified at base `c23de26135515b4a9963467718abc1f849deb40d` with `<tip-seed>` (`a9bafa3a887e5b404833def296a388fc7d18c2f382d51c12838879195aca476c`).
+- Host GPU snapshot (`nvidia-smi -q`): `NVIDIA GB10` (`0000000F:01:00.0`), Driver `580.173.02`, CUDA `13.0`, **`GPU Recovery Action: None`** (NOT `GPU requires reset`). Live Python `ctypes` probe of `libcuda.so.1`: `cuInit(0)=0`, `cuDeviceGetCount=0 (1)`, `cuDeviceGet(0)=0`, `cuDeviceGetAttribute(75)=0 (major=12)`, `cuCtxCreate_v2=0`, `cuMemGetInfo_v2=0 (free=12.88GB / total=130.66GB)`, `cuMemAlloc_v2(32)=0`. Host memory: `Mem: 121Gi total, 87Gi used, 12Gi free, 46Gi shared, 33Gi available; Swap: 15Gi/15Gi (232Ki free); /dev/shm: 57G/61G (93%)`.
+- Phase 0 `cargo test -p simple-runtime --lib cuda`: **9 passed; 9 failed** (`0.26s`, `RC=101`). All 9 failures returned `-2`, which `src/compiler_rust/runtime/src/cuda_runtime.rs:3273` maps to **`CUDA_ERROR_OUT_OF_MEMORY`** (via `ensure_default_context_current()` / `get_or_create_default_context()` / `cuCtxCreate_v2`).
+- Live specs on `<tip-seed>` (`SIMPLE_CUDA_TEST=1`):
+  - `test/01_unit/lib/gpu/cuda_io_sffi_extern_abi_spec.spl`: **6/6 PASS** (`RC=0`)
+  - `test/01_unit/lib/gpu/cuda_host_mapped/cuda_host_mapped_externs_spec.spl`: **7/7 PASS** (`RC=0`)
+  - `test/02_integration/gpu/cuda_host_mapped/cuda_resident_live_watchdog_gate_spec.spl`: **3/3 PASS** (`RC=0`)
+  - `test/02_integration/gpu/gpu_constraint_solver_cuda_live_spec.spl`: **0/1 FAIL** (`RC=1`, `expected false to equal true`)
+- Held `verification_pending`. Evidence: [doc/08_tracking/evidence/wave_g1_cuda_gb10_vp_2026-12-21.md](../evidence/wave_g1_cuda_gb10_vp_2026-12-21.md).

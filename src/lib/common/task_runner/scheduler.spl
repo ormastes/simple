@@ -400,7 +400,7 @@ fn task_runner_encode_v1(state: TaskRunnerV1) -> text:
     if state.error != "": return ""
     task_runner_encode_bound_journal_v1(state, task_runner_journal_manifest_digest_v1(state.run))
 
-fn _task_runner_decode_raw_v1(run: BuildRunV1, content: text) -> Result<TaskRunnerV1, text>:
+fn _task_runner_decode_raw_v1(run: BuildRunV1, content: text, manifest_digest: text) -> Result<TaskRunnerV1, text>:
     var state = _task_runner_start_state_v1(run)
     if state.error != "": return Err(state.error)
     if content.len() > 16777216 or not content.ends_with("\n"):
@@ -408,7 +408,8 @@ fn _task_runner_decode_raw_v1(run: BuildRunV1, content: text) -> Result<TaskRunn
     val lines = content.split("\n")
     if lines.len() != run.tasks.len() + 2:
         return Err("manager journal must contain every task exactly once")
-    val expected_header = "BUILDER_MANAGER_V1\t{sha256_text(builder_encode_run_v1(run))}"
+    if not builder_digest_valid_v1(manifest_digest): return Err("invalid manager journal manifest identity")
+    val expected_header = "BUILDER_MANAGER_V1\t{manifest_digest}"
     if lines[0] != expected_header:
         return Err("manager journal manifest identity differs")
     state.execution_indexed = false
@@ -560,14 +561,20 @@ fn task_runner_apply_journal_event_v1(state: TaskRunnerV1, ev: TaskJournalEventV
 
 fn task_runner_decode_v1(run: BuildRunV1, content: text) -> Result<TaskRunnerV1, text>:
     """Restore reserved slots. Caller must recover every live lease before dispatch."""
-    val state = _task_runner_decode_raw_v1(run, content)?
+    task_runner_decode_bound_v2(run, content, task_runner_journal_manifest_digest_v1(run))
+
+fn task_runner_decode_bound_v2(run: BuildRunV1, content: text, manifest_digest: text) -> Result<TaskRunnerV1, text>:
+    val state = _task_runner_decode_raw_v1(run, content, manifest_digest)?
     _task_runner_finalize_decoded_v1(state)
 
 fn task_runner_decode_with_wal_v1(run: BuildRunV1, content: text, wal_content: text) -> Result<TaskRunnerV1, text>:
     """Restore checkpoint snapshot plus append-only durable WAL batches."""
-    var state = _task_runner_decode_raw_v1(run, content)?
+    task_runner_decode_bound_with_wal_v2(run, content, wal_content, task_runner_journal_manifest_digest_v1(run))
+
+fn task_runner_decode_bound_with_wal_v2(run: BuildRunV1, content: text, wal_content: text,
+        manifest_digest: text) -> Result<TaskRunnerV1, text>:
+    var state = _task_runner_decode_raw_v1(run, content, manifest_digest)?
     if wal_content != "":
-        val manifest_digest = task_runner_journal_manifest_digest_v1(run)
         val replayed = task_journal_replay_wal_v1(manifest_digest, wal_content)
         if replayed.error != "":
             return Err(replayed.error)
@@ -576,6 +583,8 @@ fn task_runner_decode_with_wal_v1(run: BuildRunV1, content: text, wal_content: t
             if state.error != "":
                 return Err(state.error)
     _task_runner_finalize_decoded_v1(state)
+
+export task_runner_decode_bound_v2, task_runner_decode_bound_with_wal_v2
 
 export TaskRunnerV1
 export task_runner_start, task_runner_task_index, task_runner_host_slots

@@ -1,12 +1,18 @@
 use std.spec.{describe, it, expect, after_each}
-use app.bootstrap_builder.transport.{BuilderAttemptV1, builder_transport_collect_v1}
+use app.bootstrap_builder.transport.{BuilderAttemptV1, builder_transport_collect_v1, builder_transport_reaped_v1}
 use app.bootstrap_builder.process_port.{builder_process_portable_v1}
 use app.bootstrap_builder.codec.{builder_write_result_v1}
 use std.common.build_manager.contracts.{BuildHostV1, BuildResultV1, BuildInputV1}
 use std.common.crypto.sha256.{sha256_text}
-use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_write}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_write, file_exists}
 use std.nogc_sync_mut.env.platform.{get_temp_dir}
 use std.nogc_sync_mut.io_runtime.{dir_create_all, dir_remove_all}
+use std.common.build_manager.capacity_request.{BuilderCapacityRequestV1, builder_capacity_request_encode_v1,
+    BuilderLinuxParentReceiptV1, builder_linux_parent_receipt_encode_v1,
+    BuilderCapacitySettlementV1, builder_capacity_settlement_encode_v1,
+    BuilderLinuxDelegatedCapacityRequestV2, builder_linux_delegated_capacity_request_encode_v2,
+    BuilderLinuxDelegatedParentReceiptV2, builder_linux_delegated_parent_receipt_encode_v2,
+    builder_linux_delegated_settlement_encode_v2}
 
 var transport_identity_root = ""
 
@@ -63,3 +69,45 @@ describe "BuildRunner collection binds the immutable task":
         val receipt = builder_transport_collect_v1(attempt).unwrap()
         expect(receipt.identity_digest).to_equal(attempt.identity_digest)
         expect(receipt.outputs[0].digest).to_equal(sha256_text("output"))
+
+    it "keeps a bound delegated attempt out of legacy settlement when the policy sidecar is absent":
+        var attempt = transport_identity_fixture(false, true)
+        val root = transport_identity_root + "/attempts/compile/1/local"
+        attempt.local_root = root
+        expect(dir_create_all(root)).to_equal(true)
+        expect(file_exists(transport_identity_root + "/linux-delegated-capacity.sdn")).to_equal(false)
+        val identity = attempt.identity_digest
+        val host = attempt.host.id
+        val capacity = root + "/capacity.request.sdn"
+        val legacy = builder_capacity_request_encode_v1(BuilderCapacityRequestV1(identity, host, "owned-platform-boundary-v1"))
+        val legacy_parent = builder_linux_parent_receipt_encode_v1(BuilderLinuxParentReceiptV1(
+            identity, host, "/sys/fs/cgroup/simple-parent-" + identity, 24, 16619))
+        val legacy_settled = builder_capacity_settlement_encode_v1(BuilderCapacitySettlementV1(
+            identity, host, "linux-parent-released"))
+        expect(file_write(root + "/compiler.reaped", identity + "\n" + host)).to_equal(true)
+        expect(file_write(capacity, legacy)).to_equal(true)
+        expect(file_write(root + "/capacity.receipt", legacy_parent)).to_equal(true)
+        expect(file_write(root + "/capacity.released", legacy_parent)).to_equal(true)
+        expect(file_write(root + "/capacity.settled", legacy_settled)).to_equal(true)
+        expect(builder_transport_reaped_v1(attempt)).to_equal(true)
+
+        val delegated_root = "/sys/fs/cgroup/user.slice/builder.scope"
+        attempt.expected_delegated_root = delegated_root
+        expect(builder_transport_reaped_v1(attempt)).to_equal(false)
+        expect(file_write(capacity, "bad header\n")).to_equal(true)
+        expect(builder_transport_reaped_v1(attempt)).to_equal(false)
+
+        val parent = BuilderLinuxDelegatedParentReceiptV2(identity, host,
+            delegated_root + "/simple-parent-" + identity, 24, 16619)
+        for worker in [sha256_text("unadmitted worker"), attempt.host.worker_digest]:
+            val request = BuilderLinuxDelegatedCapacityRequestV2(identity, host, delegated_root, worker)
+            val encoded = builder_linux_delegated_capacity_request_encode_v2(request)
+            val receipt = builder_linux_delegated_parent_receipt_encode_v2(parent, request)
+            val settlement = builder_linux_delegated_settlement_encode_v2(request, "linux-parent-released")
+            expect(file_write(capacity, encoded)).to_equal(true)
+            expect(file_write(root + "/capacity.receipt", receipt)).to_equal(true)
+            expect(file_write(root + "/capacity.released", receipt)).to_equal(true)
+            expect(file_write(root + "/capacity.settled", settlement)).to_equal(true)
+            expect(builder_transport_reaped_v1(attempt)).to_equal(worker == attempt.host.worker_digest)
+        attempt.expected_delegated_root = ""
+        expect(builder_transport_reaped_v1(attempt)).to_equal(false)
