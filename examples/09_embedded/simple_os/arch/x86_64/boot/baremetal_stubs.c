@@ -8420,7 +8420,30 @@ RuntimeValue rt_dict_values(RuntimeValue d) { (void)d; return NIL_VALUE; }
 RuntimeValue rt_dict_clear(RuntimeValue d) { (void)d; return NIL_VALUE; }
 RuntimeValue rt_array_first(RuntimeValue a) { (void)a; return NIL_VALUE; }
 RuntimeValue rt_array_last(RuntimeValue a) { (void)a; return NIL_VALUE; }
-RuntimeValue rt_array_repeat(RuntimeValue v, RuntimeValue n) { (void)v; (void)n; return NIL_VALUE; }
+/* `[v; n]` (and any large single-scalar array literal) lowers to
+ * rt_array_repeat. This used to be a NIL stub, so every fill array in the
+ * kernel was nil: the HTML tree builder's open-element stack
+ * (`st_idx: [-1; HTML_MAX_TREE_DEPTH]`) read as length 0, every push_open
+ * overflowed, the arena self-linked, and the projection emitted 65536 empty
+ * nodes until the heap ran out (2026-12-21). Mirrors the Rust runtime. */
+RuntimeValue rt_array_repeat(RuntimeValue v, RuntimeValue n)
+{
+    int64_t count = (int64_t)n; /* raw i64 per the codegen ABI ([I64, I64]), like the Rust runtime */
+    if (count <= 0) return rt_array_new(ENCODE_INT(0));
+    if (count > 0x8000000) return NIL_VALUE;
+    size_t alloc_size = sizeof(RuntimeArray) + (size_t)count * sizeof(RuntimeValue);
+    RuntimeArray *a = (RuntimeArray *)malloc(alloc_size);
+    if (!a) return NIL_VALUE;
+    a->hdr.type = HEAP_ARRAY;
+    a->hdr.gc_flags = 0;
+    a->hdr.reserved = 0;
+    a->hdr.size = (uint32_t)alloc_size;
+    a->cap = (uint32_t)count;
+    a->items = runtime_array_inline_items(a);
+    for (int64_t i = 0; i < count; i++) a->items[i] = v;
+    a->len = (uint32_t)count;
+    return ENCODE_PTR(a);
+}
 RuntimeValue rt_string_find(RuntimeValue s, RuntimeValue sub) { (void)s; (void)sub; return (RuntimeValue)(-1); }
 RuntimeValue rt_string_rfind(RuntimeValue s, RuntimeValue sub) { (void)s; (void)sub; return (RuntimeValue)(-1); }
 RuntimeValue rt_array_join(RuntimeValue arr, RuntimeValue sep);
