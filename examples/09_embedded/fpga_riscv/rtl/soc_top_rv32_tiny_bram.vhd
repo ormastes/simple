@@ -37,7 +37,9 @@ entity soc_top_rv32_tiny_bram is
     G_RDISK_WORDS : natural := 81920;
     G_UARTBUF_WORDS : natural := 2048;
     G_RAM_INIT_FILE   : string := "rv32_flat.mem";
-    G_RDISK_INIT_FILE : string := "rv32_ramdisk.mem"
+    G_RDISK_INIT_FILE : string := "rv32_ramdisk.mem";
+    -- The NAND and tiny SimpleOS bitstreams share this top.
+    G_TINY_SMOKE_MARKERS : boolean := false
   );
   port (
     uart_tx : out std_logic
@@ -45,6 +47,12 @@ entity soc_top_rv32_tiny_bram is
 end entity soc_top_rv32_tiny_bram;
 
 architecture rtl of soc_top_rv32_tiny_bram is
+  function smoke_marker(tiny : boolean; tiny_marker, nand_marker : string) return string is
+  begin
+    if tiny then return tiny_marker; end if;
+    return nand_marker;
+  end function;
+
   signal cfgclk  : std_logic;
   signal cfgmclk : std_logic;
   signal clk_core : std_logic;
@@ -148,7 +156,9 @@ begin
       CLK_FREQ => G_CLK_FREQ, BAUD_RATE => G_BAUD_RATE,
       RAM_WORDS => G_RAM_WORDS, RDISK_WORDS => G_RDISK_WORDS,
       UARTBUF_WORDS => G_UARTBUF_WORDS,
-      RAM_INIT_FILE => G_RAM_INIT_FILE, RDISK_INIT_FILE => G_RDISK_INIT_FILE)
+      RAM_INIT_FILE => G_RAM_INIT_FILE, RDISK_INIT_FILE => G_RDISK_INIT_FILE,
+      PASS_MARKER => smoke_marker(G_TINY_SMOKE_MARKERS, "TEST PASSED", "ALL RV32 NVME FW CHECKS PASS"),
+      FAIL_MARKER => smoke_marker(G_TINY_SMOKE_MARKERS, "TEST FAILED", "RV32 NVME FW FAIL"))
     port map (
       clk => clk_core, rst => rst_q, uart_tx => uart_tx,
       obs_cmd => cmd_reg_q, obs_cmd_valid => obs_cmd_valid, obs_resp => obs_resp,
