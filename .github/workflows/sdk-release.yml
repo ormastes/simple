@@ -103,20 +103,10 @@ jobs:
           printf '%s\n' "$TARGET_COMMIT" | grep -Eq '^[0-9a-f]{40}$'
           git checkout --detach "$TARGET_COMMIT"
 
-          sh scripts/release/assemble-sdk-spk.shs --selftest
-          sh scripts/release/qualify-sdk-install.shs --selftest
-          sh scripts/release/write-downloads-manifest.shs --selftest
-          sh scripts/release/validate-downloads-manifest.shs --selftest
-          sh scripts/release/cross-compile-platform-tools.shs --selftest
-
           ALL_RELEASE_TAGS=""
           if [ -z "$INPUT_SIMPLE_RC_TAG" ] || [ -z "$INPUT_TOOLS_RC_TAG" ]; then
             ALL_RELEASE_TAGS=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
               --jq '.[] | select(.draft != true) | .tag_name')
-            if [ -z "$ALL_RELEASE_TAGS" ]; then
-              echo "No published rc-*/tools-* releases found in $GITHUB_REPOSITORY; run platform-wide-rc.yml with publish=true first" >&2
-              exit 1
-            fi
           fi
 
           SIMPLE_RC_TAG="$INPUT_SIMPLE_RC_TAG"
@@ -139,6 +129,25 @@ jobs:
           if [ -z "$TOOLS_RC_TAG" ]; then
             echo "::warning::No published tools-*/tools-v* release found; assemble will use source fallback for simple_build_runner, simple_test_runner, and spm."
           fi
+
+          require_published_producer() {
+            local kind="$1" tag="$2" draft
+            if ! draft=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft) ||
+               [ "$draft" != false ]; then
+              echo "::error::$kind producer release '$tag' must be published in $GITHUB_REPOSITORY"
+              return 1
+            fi
+          }
+          require_published_producer Compiler "$SIMPLE_RC_TAG"
+          if [ -n "$TOOLS_RC_TAG" ]; then
+            require_published_producer Tools "$TOOLS_RC_TAG"
+          fi
+
+          sh scripts/release/assemble-sdk-spk.shs --selftest
+          sh scripts/release/qualify-sdk-install.shs --selftest
+          sh scripts/release/write-downloads-manifest.shs --selftest
+          sh scripts/release/validate-downloads-manifest.shs --selftest
+          sh scripts/release/cross-compile-platform-tools.shs --selftest
 
           BASE_VER=$(sed 's/-.*$//' VERSION | tr -d ' \r\n')
           BASE_DOTS=$(printf '%s\n' "$BASE_VER" | sed 's/\./\\./g')
