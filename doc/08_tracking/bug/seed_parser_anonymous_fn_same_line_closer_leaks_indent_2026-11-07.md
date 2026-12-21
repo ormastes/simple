@@ -27,3 +27,10 @@ WAIT_VERIFY: new constructor generation, original GDB native-role rediscovery/pr
 - `cargo test -p simple-parser --test anonymous_fn_closer_boundaries`: `6 passed; 0 failed`.
 - Rebuilt HEAD Rust bootstrap seed (`84a3d6579e0acfd7b412b7993f60fc8873661731`, `sha256:6311bf7685c5698809194e3b99a9974a7f277f01b314d0bc2bb60f9cf92c7bc9`): `test/01_unit/compiler/parser/parser_anonymous_fn_block_call_arg_spec.spl --mode=interpreter`: `6 total, 6 passed, 0 failed`.
 - Remaining (`wait-verify`): constructor generation, GDB native-role rediscovery/protocol, deployed runtime qualification, and distinct Rust-seed `_spec.spl` prevention spec.
+
+## Verification Update (2026-12-21, Wave M2, `linux_aarch64`, `M_BASE=de1317e686e168f694df64385c4bd6a212204d8d`)
+
+- **Disposition:** HELD `verification_pending` (zero-cargo lane; no `cargo test` replayed).
+- Frozen seed (`<tip-seed>`, `sha256: a4f0c1cc5eab853aa2946113be84f7b10d85845ef65130a20a3c4b526346436e`): `test/01_unit/compiler/parser/parser_anonymous_fn_block_call_arg_spec.spl --mode=interpreter`: `6 total, 6 passed, 0 failed` (`rc=0`).
+- Unsatisfied criterion `crit_m2_b1_deployed_and_gdb_qualification` remains `not_run` (`unknown_reason=unavailable_host`).
+- Evidence: `doc/08_tracking/evidence/wave_m2_p1_p3_seed_vp_2026-12-21.md`.

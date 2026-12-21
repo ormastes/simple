@@ -185,27 +185,17 @@ the artifacts. From the same candidate checkout, verify the retained output
 before and after running the generated SSpec with the admitted full CLI.
 
 ```sh
-(
-  set -eu
-  verify_wave_spec() {
-    node scripts/fpga/verify-rv32-nvme-wave-spec.cjs --checkout . \
-      --output build/j08-wave --receipt-sha256 "$retained_receipt_sha256"
-  }
-  verify_wave_spec
-  status=0
-  SIMPLE_BINARY="$candidate_cli" SIMPLE_TEST_BINARY="$candidate_cli" \
-    "$candidate_cli" test build/j08-wave/caret_rv32_wave_spec.spl --mode=interpreter --no-db \
-      >build/j08-wave/caret-run.log 2>&1 || status=$?
-  verify_wave_spec
-  exit "$status"
-)
+sh scripts/fpga/run-rv32-nvme-wave-spec.shs build/j08-wave \
+  "$retained_receipt_sha256" "$candidate_cli" "$candidate_cli_sha256"
 ```
 
-The verifier checks the exact clean tracked source revision, receipt digest,
-and SSpec digest. Keep the admitted CLI's SHA-256, checkout revision, receipt
-and SSpec digests, and the command, exit status, and complete test output with
-the SSpec execution receipt. Require a positive executed count and passing
-result for the Caret projection. The GHDL receipt records waveform observations.
+Use the absolute CLI path and SHA-256 from its existing admission receipt.
+The gate checks the clean tracked source revision, waveform receipt, generated
+SSpec and CLI before and after interpreter execution. It requires one passing
+scenario from the generated fixture and publishes its bound result at
+`build/j08-wave/caret-run/receipt.sdn`. Keep that receipt with the original
+GHDL receipt and `caret-run/sspec.log`. Failed attempts retain the SSpec and
+gate logs in the same directory. Use a fresh waveform output for a new attempt.
 
 The host-driven H1 AXI endpoint simulation passed at candidate
 `da431d63a0f55a23d6566067047b505b379c905a` on Windows x86-64 using GHDL
@@ -393,6 +383,28 @@ The `arm64-fat32-preopen-c685/receipt.sdn` SHA-256
 binds the source archive, toolchain, fault injection, binary, disk and both
 serial logs.
 
+### Windows bootstrap bridge module evidence
+
+At `04c6e267497d4f4f3032bb963ea9e6bbb0b69a19`, the Windows bootstrap worker
+reported `E-BACKEND-LLVM-CONST-TYPE` in `native_mir_fork_exit_v1` at
+`src/compiler/80.driver/driver_build/native_mir_fork_v1.spl:429:57`. The bridge
+in `9978afe300a101f4e7608ec8cc23d88ced92a460` passes a typed local text value to
+the snapshot finalizer. The same Windows RC.75 Phase 3 compiler issued both
+attempts as a bootstrap-only producer. Its SHA-256 was
+`7e957cf7999b891de91709f8f5b3837059bf17a4894a63a462d470315e20386a`.
+
+The retained `p4-bootstrap-bridge-0c85/launch.cmd` records a file-to-object
+Phase 4 build with LLVM for `x86_64-pc-windows-msvc` and
+`SIMPLE_NO_STUB_FALLBACK=1`. The `native_mir_fork_v1` module recorded `PASS`
+and `CACHE_STORED` and emitted a 124,861-byte x86-64 COFF object with SHA-256
+`0d4c37d1893dfb0b0270bda52e102a04465d486b7b3f6f49edef0447a07d8446`.
+The `astra-p4-void-9978-pass-evidence/evidence.sdn` SHA-256
+`5aa564a7e80f42945bb42732549a32669e261b5546cfd3831535103cfce9005a`
+binds the failed control, module source, terminal record, receipt and object.
+
+This result qualifies object emission for that module. The full Phase 4 CLI
+link and the generic interpreter and native execution checks remain pending.
+
 ### Windows compact callback measurement (v2)
 
 On a quiet Windows host, open a fresh PowerShell session for each admitted Phase 4 full CLI. Check the CLI digest against its admission record before running the harness.
@@ -551,6 +563,69 @@ The verified source archive SHA-256 was
 `bd70330744e6129d000f573a7fb1e47f4305cf032ee5c5b6dfae163097e298f0`.
 The artifact manifest SHA-256 was
 `9e0ac3832ee1a022c934d3d47afba6e50d6526a903ecd0d3f0fbdd486454c84d`.
+
+### Linux sealed loader snapshot evidence
+
+The stock private snapshot self-check at release commit
+`032955ae829bec1c2588e0299ae5a28fdde65f4a` passed with Clang 18.1.3 on
+`x86_64-pc-linux-gnu` under WSL. The shared Linux helper copied 70,000 bytes
+into a `memfd`. The fixture verified byte equality, a rewound offset, all
+four required seals and write refusal. It also checked directory, missing
+path and symlink refusal and descriptor cleanup. This run covers the private
+snapshot helper. Actual loading, rollback, and reclamation require their
+own execution results.
+
+```sh
+/usr/bin/clang -O1 -I src/runtime src/runtime/test/rt_dynload_snapshot_private_selfcheck.c \
+  -o "$loader_evidence/snapshot-selfcheck"
+"$loader_evidence/snapshot-selfcheck"
+```
+
+The executable SHA-256 was
+`d67933f48e352cdbc76aa99aec39ee293ef589f31998a83e9b193c9ae7f6993f`.
+The retained `loader-memfd-032955/receipt.sdn` SHA-256 is
+`f6370dd0db08dadb5dc80fb4c93a24c96be9ea2bfc61afc85700f7807912d5be`.
+The retained `source.tar` SHA-256 is
+`12781cf03e78653cdcd78a223e7663fe32a8fd7a211ba9db0cc726804a5276c0`.
+The archive identifies release commit `032955ae829bec1c2588e0299ae5a28fdde65f4a`,
+and both the private snapshot header and the C self-check match that
+commit's Git blobs. The receipt also binds the blob inventory, launcher,
+toolchain log, executable and passing test output.
+
+At `5dd1835221a1d2ec9109cf658e9b3724664aaed3`, a deterministic
+size-mismatch fixture checked descriptor reuse on the refusal path. The
+fixture failed on the old helper and passed with the corrected cleanup in
+both normal and ASan/UBSan builds. The
+`loader-memfd-fix-5dd1/receipt.sdn` SHA-256
+`142653ef61e1761b03196729448008a4fbe382644b7e111700736d5532bb2d13`
+binds the baseline, fixed helper, fixture, build and test logs.
+
+The stock production C exact-admission gate passed 23 checks with zero
+failures at `5f0fd92cccbc5a62919f82be4f364d8434cb4205` on WSL2
+`x86_64-pc-linux-gnu` with Ubuntu Clang 18.1.3 and GNU ld 2.42.
+
+```sh
+CLANG=/usr/lib/llvm-18/bin/clang TMPDIR=/dev/shm \
+  sh scripts/check/check-dynload-exact-selfcheck.shs \
+  5f0fd92cccbc5a62919f82be4f364d8434cb4205 "$fresh_evidence_dir"
+```
+
+The gate compiled the production C loader from the archived source and
+checked exact admission, continued execution of an admitted fixture after
+pathname replacement, rejection of the replacement against the old digest,
+and descriptor counts on refusal. The source archive SHA-256 was
+`d033621decb2fb59deef1e584b103e23a441d1200a09d55df3e8f0c61cf5f362`.
+The executable SHA-256 was
+`5c9ce136b61286118de8447b0a86755252e2a7d06932e07cfbe2ad296d048287`,
+and stdout SHA-256 was
+`a19c1f14ade454707d7ec52b929a464bce3663491faa31bcf7671a50c7fd9d2e`.
+The `loader-production-5f0fd92/evidence/evidence.sha256` manifest hash was
+`ced901b316b303640c1ff8482a3bd5efb9bfde91a53df8a21d62928ed036aa68`.
+
+The standalone pre-open constructor test still requires a source-bound
+native `APP_BIN`. Live Simple rebinding, transactional rollback and
+reclamation of successful snapshots still require their own execution
+evidence.
 
 ### Windows engine2d SIMD and device admission
 
@@ -730,8 +805,49 @@ clang -pthread driver-load-check.o -o driver-load-check.exe
 ./driver-load-check.exe
 ```
 
-The full authenticated Windows C provider fixture still failed to link against
-its runtime dependencies. Provider acceptance and CUDA throughput remain open.
+At that revision the full authenticated Windows C provider fixture failed to
+link against the runtime with the two C objects used by the Linux gate.
+`cuda-gt705-windows-4928c9f/full-link-probe.log` records the undefined runtime
+owners.
+
+The follow-up at `f2f11eddf7a9630a959bcc95b369e94e60b986e6` linked the Windows
+fixture against all 39 canonical C runtime units. The build used the core list
+from `src/compiler/70.backend/backend/runtime_compiler.spl` with the minimal
+console exclusions, font fallback, Windows platform list, and dynload enabled.
+LLVM-MinGW Clang 23.1.2 UCRT compiled one object per source and linked the
+fixture for `x86_64-w64-windows-gnu`. The compiler SHA-256 above also applies to
+this run. The runtime owner source SHA-256 was
+`f7fa786b04309c32318debd7f92a9d9aede447f9c214648989beaa98427a9d1a`.
+
+The provider DLL SHA-256 was
+`343a4aaf5c72373fc7456b21e613a2340e415e33004e05cd8a10d5e7ef5589f8`.
+The fixture executable SHA-256 was
+`467d3d8e47f220e4afeadaacbd36665914cf894319de03011979e4c8fe196885`.
+With an all-zero digest the fixture exited 0 and printed
+`cuda_provider_bad_digest=pass driver_unloaded=true`. With the exact DLL digest
+it exited 1 at `rt_gpu_provider_loaded(1)` before opening the CUDA driver. The
+shipped `simple_gpu_open_with_authentication_v1` in
+`src/runtime/runtime_dynload.c` returns `NULL` on Windows when given an expected
+digest. The generic provider ABI requires an immutable mapped snapshot, and the
+Windows branch lacks that capability.
+
+The local evidence bundle `cuda-provider-f2f11e-auth-run1` contains both exact
+invocations and the input inventory, compile and link arguments, and raw
+verdicts. Its `admission-boundary.sdn` SHA-256 is
+`54a8f43ddeb4799a9e400943f34666c19c044bdd34c9f3347f62d39b22f75f13`.
+Reproduce from a clean Windows checkout of the source revision above with the
+pinned LLVM-MinGW toolchain, the retained evidence bundle, and a fresh absolute
+output directory. Set `$evidence` to the bundle directory, `$toolchainBin` to the
+toolchain's `bin` directory, and `$outputDir` to the new output directory.
+
+```powershell
+git apply "$evidence/windows-fixture.patch"
+& "$evidence/rebuild-auth-probe.ps1" -out $outputDir -cc "$toolchainBin/clang.exe"
+& "$evidence/repro-admission.ps1" -OutputDir $outputDir -ToolchainBin $toolchainBin
+```
+
+These results establish the Windows admission boundary. The authenticated GPU
+launches, maximum-size case, and CUDA throughput remain unverified.
 
 ### Linux ARM64 NVIDIA GB10 Vulkan evidence
 
@@ -763,7 +879,12 @@ remains valid. The manager receipt and the separate Phase 3 or later producer re
 the tested CLI establish different inputs. Retain the original admitted runtime authority and tool
 receipt with the focused result. The worker builds the core C runtime from its selected sources.
 Both focused case sets retain direct checker diagnostics, then compile through the managed
-file-to-object LLVM route with stub fallback disabled.
+file-to-object LLVM route with stub fallback disabled. The API lane also
+compiles separate submission and completion modules that both declare _qid.
+The successful client checks both payloads and enters its typed queue function.
+Its cold receipt must identify both providers and the client in one snapshot.
+The paired cross-type call must report QueueId versus CompletionId at the first
+argument and produce neither an executable nor the function-entry marker.
 [Managed bootstrap entry point](../../../scripts/bootstrap/run-managed-from-admitted.shs)
 
 Use the following command on a host carrying those managed inputs. Run it once with

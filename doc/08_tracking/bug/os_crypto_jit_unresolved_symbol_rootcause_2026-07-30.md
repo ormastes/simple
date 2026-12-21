@@ -195,3 +195,10 @@ Verified by inspection; limit stated.
 - `test/01_unit/lib/crypto/hotp_totp_kat_spec.spl` (`--mode=interpreter`): `23 total, 23 passed, 0 failed` (`outcome=OK`).
 - `SIMPLE_JIT_STRICT=1 bin/local/simple run` probing `os.crypto.blake3.{blake3}` exited `0` (`len=32`) with zero unresolved external symbol / JIT fallback (confirming PR #8345 `c8ea5ce9961` on rebuilt seed `f900ca27a82`).
 - Status `wait-verify`: pure-Simple self-hosted binary verification of `os.crypto.*` remains pending (`bin/local/simple` is the Rust bootstrap seed).
+
+## Verification note 2026-12-21 (Wave K2, `wave-k2-p2-compiler-rt-vp`)
+
+- **Disposition:** HOLD `verification_pending` (`source_sha=e0fc1e0f0bf3e682c5aaa7bb2c4356aa49a77f7c`, `<tip-seed>` sha256 `c72b931ea488489cc2d7e59a71ba7650acdd5d572a24d64ab5dee90f9a16fc0e`).
+- Existing crypto specs (`--mode=interpreter`): `cipher_check_spec.spl` 1/1 PASS (`RC=0`), `blake3_kat_spec.spl` 6/6 PASS (`RC=0`), `hotp_totp_kat_spec.spl` 23/23 PASS (`RC=0`).
+- Live strict JIT probe (`SIMPLE_EXECUTION_MODE=jit SIMPLE_JIT_STRICT=1 <tip-seed> run`): `os.crypto.blake3.{blake3}([1, 2, 3])` exited `0` (`blake3_len=32`) with zero unresolved external symbol / JIT fallback messages. Note: `os.crypto.hotp.{hotp_sha1_bytes}` is private on direct external import; `src/lib/common/zzprobe/trivial.spl` no longer exists.
+- Still gated on pure-Simple self-hosted binary verification of `os.crypto.*` per the 2026-12-08 ARM64 audit and 2026-12-19 `w4-lane-A` gate. Evidence: `doc/08_tracking/evidence/wave_k2_p2_compiler_rt_vp_2026-12-21.md`.

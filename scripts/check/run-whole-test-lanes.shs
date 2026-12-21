@@ -10,6 +10,7 @@
 #   sh scripts/check/run-whole-test-lanes.shs --lane <all|md|comment|unit|sspec|typed-queue>
 #       [--compiler <path>] [--mode interpreter|native] [--results-dir <dir>]
 #       [--language-reference] [--root <dir>] [--dry-run] [--selftest] [-h|--help]
+#   sh scripts/check/run-whole-test-lanes.shs --check-single-sspec-result <log>
 #
 # Exit codes:
 #   0  all requested lanes passed (or dry-run / selftest passed)
@@ -101,6 +102,13 @@ including blocked runs. A broad run writes whole-test-lanes.sdn.
 USAGE
 }
 
+# The focused waveform gate reuses the whole-test result grammar.
+SINGLE_SSPEC_LOG=
+if [ "${1:-}" = --check-single-sspec-result ]; then
+    [ "$#" -eq 2 ] && [ -n "$2" ] || exit 2
+    SINGLE_SSPEC_LOG=$2
+    shift 2
+fi
 while [ $# -gt 0 ]; do
     case "$1" in
         --lane)
@@ -221,17 +229,22 @@ typed_queue_identity_valid() (
     for file in identity.sdn job.sdn queue.sdn queue-evidence.zip; do
         [ -f "$dir/$file" ] && [ ! -L "$dir/$file" ] && [ -s "$dir/$file" ] || exit 1
     done
-    manifest=$(file_sha256 "$dir/job.sdn")
-    receipt=$(file_sha256 "$dir/queue.sdn")
-    bundle=$(file_sha256 "$dir/queue-evidence.zip")
+    # Only a byte-for-byte projection of the checked ZIP can earn a verdict.
+    # The Node reader also hashes the optional delegated capacity policy.
+    projection=$(node "$DEFAULT_ROOT/scripts/check/check-typed-queue-incremental.cjs" \
+        --verify-projection "$focus" "$dir") || exit 1
+    set -- $projection
+    [ "$#" -eq 4 ] || exit 1
+    manifest=$1 receipt=$2 bundle=$3 capacity=$4
     source=${SOURCE_COMMIT:-} compiler=${RESOLVED_CLI_DIGEST:-}
     [ "${#source}" -eq 40 ] || exit 1
     for hash in "$compiler" "$manifest" "$receipt" "$bundle"; do
         [ "${#hash}" -eq 64 ] || exit 1
     done
     case $source$compiler$manifest$receipt$bundle in *[!0-9a-f]*) exit 1 ;; esac
+    case $capacity in -) ;; *[!0-9a-f]*) exit 1 ;; esac
     LC_ALL=C awk -v source="$source" -v compiler="$compiler" -v focus="$focus" \
-        -v count="$count" -v manifest="$manifest" -v receipt="$receipt" -v bundle="$bundle" '
+        -v count="$count" -v manifest="$manifest" -v receipt="$receipt" -v bundle="$bundle" -v capacity="$capacity" '
         BEGIN {
             quote = "\""
             expected["format"] = quote "typed-queue-focused-v1" quote
@@ -245,6 +258,7 @@ typed_queue_identity_valid() (
             expected["manifest_sha256"] = quote manifest quote
             expected["receipt_sha256"] = quote receipt quote
             expected["bundle_sha256"] = quote bundle quote
+            if (capacity != "-") expected["linux_delegated_capacity_sha256"] = quote capacity quote
         }
         { sub(/\r$/, "") }
         /^[[:blank:]]*$/ { next }
@@ -254,6 +268,7 @@ typed_queue_identity_valid() (
             value = substr($0, index($0, ":") + 1)
             sub(/^[[:blank:]]+/, "", value)
             if (++seen[key] != 1) exit 1
+            if (capacity == "-" && key == "linux_delegated_capacity_sha256") exit 1
             if (key in expected && "x" value != "x" expected[key]) exit 1
         }
         END { for (key in expected) if (seen[key] != 1) exit 1 }
@@ -279,7 +294,7 @@ parse_lane_counts() {
                 _plc_pass="PASS typed queue semantic check and native LLVM execution"
                 _plc_focus=focused-local
             else
-                _plc_cases="nvme_queue_config_valid nvme_queue_config_swapped nvme_queue_config_raw queue_exports_valid queue_exports_swapped queue_exports_raw sibling_qid sibling_qdepth"
+                _plc_cases="nvme_queue_config_valid nvme_queue_config_swapped nvme_queue_config_raw queue_exports_valid queue_exports_swapped queue_exports_raw sibling_qid sibling_qdepth queue_scope_valid queue_scope_swapped"
                 _plc_pass="PASS NVMe queue constructors, command bounds, imports and re-exports"
                 _plc_focus=focused-api
             fi
@@ -337,12 +352,12 @@ EOF
     # test_runner_main reports file coverage. print_summary in
     # test_runner_output_core counts only passed + failed in Results: total.
     # Keep the example counts even when file coverage or the verdict fails.
-    _plc_counts=$(awk -F '[,[:space:]]+' '
+    _plc_counts=$(awk -F '[,[:space:]]+' -v single="${3:-0}" '
         { sub(/\r$/, "") }
         /^Files:/ {
             files++
             if ($0 ~ /^Files: +[1-9][0-9]* discovered, [1-9][0-9]* executed$/ &&
-                length($2) <= 15 && $2 == $4) complete=1
+                length($2) <= 15 && $2 == $4 && (!single || $2 == 1)) complete=1
         }
         /^Results:/ {
             results++
@@ -361,7 +376,8 @@ EOF
         /^(ABORTED BEFORE EXECUTION|Coverage gate: FAIL|Some tests failed\.|INCONCLUSIVE:|BLOCKED:)/ { adverse=1 }
         END {
             if (results != 1 || !valid) exit 1
-            ok=(files == 1 && complete && !adverse && pass > 0 && fail == 0)
+            ok=(files == 1 && complete && !adverse && pass > 0 && fail == 0 &&
+                (!single || (pass == 1 && skip == 0 && pending == 0)))
             printf "%.0f %.0f %.0f %.0f %.0f %.0f %d\n", total+skip+pending, total, pass, fail, skip, pending, ok
         }' "$_plc_log") || return 1
     read -r LANE_EXPECTED LANE_EXECUTED LANE_PASSED LANE_FAILED LANE_SKIPPED LANE_PENDING _plc_ok <<EOF
@@ -1543,7 +1559,20 @@ EOF
         dir=$1 focus=$2 count=$3
         printf 'fixture manifest\n' > "$dir/job.sdn"
         printf 'fixture receipt\n' > "$dir/queue.sdn"
-        printf 'fixture bundle\n' > "$dir/queue-evidence.zip"
+        rm -f "$dir/queue-evidence.zip"
+        node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const { createArchive, focusedFiles } = require(process.argv[1]);
+            const dir = path.resolve(process.argv[2]);
+            const names = focusedFiles(process.argv[3]);
+            for (const name of names) {
+                if (name === "work.path" || name.endsWith(".spl")) {
+                    fs.writeFileSync(path.join(dir, name), "fixture queue source\n");
+                }
+            }
+            createArchive(path.join(dir, "queue-evidence.zip"), names, dir);
+        ' "$DEFAULT_ROOT/scripts/check/check-typed-queue-incremental.cjs" "$dir" "$focus" || exit 1
         cat > "$dir/identity.sdn" <<EOF
 format: "typed-queue-focused-v1"
 source_commit: "$SOURCE_COMMIT"
@@ -1584,7 +1613,24 @@ EOF
     st_expect_rc "typed-queue-missing-identity" 1 parse_lane_counts typed-queue-local "$_st_queue_log"
     st_typed_queue_identity "$_st_queue" focused-local 5 || exit 1
     st_expect_rc "typed-queue-complete-raw-files" 0 parse_lane_counts typed-queue-local "$_st_queue_log"
-    cp "$_st_queue/identity.sdn" "$_st_dir/typed-queue-identity.sdn" || exit 1
+    for _st_file in swapped.check.log suffix.exe; do
+        cp "$_st_queue/$_st_file" "$_st_dir/original-projection" || exit 1
+        printf 'stale bytes under the correct name\n' > "$_st_queue/$_st_file"
+        st_expect_rc "typed-queue-reject-stale-$_st_file" 1 parse_lane_counts typed-queue-local "$_st_queue_log"
+        cp "$_st_dir/original-projection" "$_st_queue/$_st_file" || exit 1
+    done
+    _st_policy="$_st_queue/linux-delegated-capacity.sdn"
+    printf 'fixture delegated capacity policy\n' > "$_st_policy"
+    st_expect_rc "typed-queue-unbound-capacity-policy" 1 parse_lane_counts typed-queue-local "$_st_queue_log"
+    _st_policy_hash=$(file_sha256 "$_st_policy")
+    printf 'linux_delegated_capacity_sha256: "%s"\n' "$_st_policy_hash" >> "$_st_queue/identity.sdn"
+    st_expect_rc "typed-queue-bound-capacity-policy" 0 parse_lane_counts typed-queue-local "$_st_queue_log"
+    printf 'stale delegated capacity policy\n' > "$_st_policy"
+    st_expect_rc "typed-queue-stale-capacity-policy" 1 parse_lane_counts typed-queue-local "$_st_queue_log"
+    rm "$_st_policy" || exit 1
+    st_expect_rc "typed-queue-missing-capacity-policy" 1 parse_lane_counts typed-queue-local "$_st_queue_log"
+    sed '/^linux_delegated_capacity_sha256:/d' "$_st_queue/identity.sdn" > "$_st_dir/typed-queue-identity.sdn"
+    cp "$_st_dir/typed-queue-identity.sdn" "$_st_queue/identity.sdn" || exit 1
     for _st_row in 'executed_count: 0' 'status: "FAIL"' 'source_commit: "stale"' 'compiler_sha256: "wrong"'; do
         _st_key=${_st_row%%:*}
         sed "s/^$_st_key:.*/$_st_row/" "$_st_dir/typed-queue-identity.sdn" > "$_st_queue/identity.sdn"
@@ -1611,7 +1657,7 @@ EOF
     mkdir -p "$_st_api" || exit 1
     echo 'PASS NVMe queue constructors, command bounds, imports and re-exports' > "$_st_api_log"
     for _st_case in nvme_queue_config_valid nvme_queue_config_swapped nvme_queue_config_raw \
-        queue_exports_valid queue_exports_swapped queue_exports_raw sibling_qid sibling_qdepth; do
+        queue_exports_valid queue_exports_swapped queue_exports_raw sibling_qid sibling_qdepth queue_scope_valid queue_scope_swapped; do
         case $_st_case in
             *_valid)
                 for _st_suffix in check.log compile.log stderr exe entered run.log; do
@@ -1624,9 +1670,9 @@ EOF
                 printf '%s check exit=1\n%s compile exit=1\n' "$_st_case" "$_st_case" ;;
         esac
     done > "$_st_api/status.log"
-    st_typed_queue_identity "$_st_api" focused-api 8 || exit 1
+    st_typed_queue_identity "$_st_api" focused-api 10 || exit 1
     st_expect_rc "typed-queue-api-complete-raw-files" 0 parse_lane_counts typed-queue-api "$_st_api_log"
-    rm "$_st_api/sibling_qdepth.compile.log" || exit 1
+    rm "$_st_api/queue_scope_swapped.compile.log" || exit 1
     st_expect_rc "typed-queue-api-missing-scope-proof" 1 parse_lane_counts typed-queue-api "$_st_api_log"
 
     # A clean reference tree and a stamped CLI probe let the controls prove
@@ -1700,6 +1746,11 @@ EOF
     echo "PASS — run-whole-test-lanes selftest verified ($_st_checks checks including unit and sspec receipt validation)"
     exit 0
 }
+
+if [ -n "$SINGLE_SSPEC_LOG" ]; then
+    parse_lane_counts sspec "$SINGLE_SSPEC_LOG" 1
+    exit $?
+fi
 
 if [ "$SELFTEST" -eq 1 ]; then
     run_selftest

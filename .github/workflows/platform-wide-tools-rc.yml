@@ -64,9 +64,9 @@ on:
         options: ['1', '2', '4']
         default: '2'
       file_workers:
-        description: "Per-file workers: auto (1 on POSIX/cross, 0 on Windows MSVC), 1 (per-file), or 0 (phased fallback)"
+        description: "Per-file workers for hosted file-to-object builds"
         type: choice
-        options: ['auto', '1', '0']
+        options: ['auto', '1']
         default: 'auto'
       library_units:
         description: "Enable static library-unit archive/cache linking (--library-units)"
@@ -128,8 +128,17 @@ jobs:
           INPUT_VARIANT: ${{ inputs.variant || 'release' }}
           INPUT_TOOLS_PER_JOB: ${{ inputs.tools_per_job || '2' }}
           INPUT_PRODUCER_FALLBACK: ${{ inputs.producer_fallback != false }}
+          INPUT_FILE_WORKERS: ${{ inputs.file_workers || 'auto' }}
         run: |
           set -euo pipefail
+          case "$INPUT_FILE_WORKERS" in
+            auto|1) ;;
+            *)
+              echo "Hosted tools RC requires file_workers=auto or 1" >&2
+              echo "For phased-only diagnosis, run locally: SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 sh scripts/bootstrap/build-phase3-phase4.shs --compile-mode=shard" >&2
+              exit 2
+              ;;
+          esac
           tags=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName \
             --jq '.[].tagName | select(test("^(rc-[0-9]+\\.[0-9]+\\.[0-9]+-rc\\.[0-9]+|compiler-v[0-9]+\\.[0-9]+\\.[0-9]+(-rc\\.[0-9]+)?)$"))' \
             | sh scripts/release/fetch-gh-tools-rc.shs --rank-compiler-producers)
@@ -566,9 +575,10 @@ jobs:
           FILE_WORKERS: ${{ inputs.file_workers || 'auto' }}
           LIBRARY_UNITS: ${{ inputs.library_units || '0' }}
           SIMPLE_BUILD_MEMORY_RESERVE_BYTES: "536870912"
-          # TODO 960: macOS runners (~3.1 GB free) cannot fit a 2 GiB MIR worker
-          # beside the coordinator; build MIR in-process on macOS.
-          SIMPLE_MIR_SHARDING: "0"
+          # BUILD_THREADS: 1 uses the 1-worker inline file -> obj pool
+          # (SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY=1, one_worker_inline_pool.spl).
+          # Do not set SIMPLE_MIR_SHARDING=0, which disables the per-file worker
+          # pool in native_build_main.spl:3145.
         run: |
           set -euo pipefail
           set -- \
@@ -737,7 +747,6 @@ jobs:
           INPUT_TOOLS: ${{ matrix.shard.tools }}
           INPUT_VARIANT: ${{ inputs.variant || 'release' }}
           BUILD_THREADS: ${{ inputs.build_threads || '2' }}
-          FILE_WORKERS: ${{ inputs.file_workers || 'auto' }}
           LIBRARY_UNITS: ${{ inputs.library_units || '0' }}
         run: |
           set -euo pipefail
@@ -753,9 +762,7 @@ jobs:
             --stream-log \
             --verify \
             --smoke-host
-          if [ "$FILE_WORKERS" != "auto" ]; then
-            set -- "$@" --file-workers "$FILE_WORKERS"
-          fi
+          set -- "$@" --file-workers 1
           if [ "$LIBRARY_UNITS" = "1" ]; then
             set -- "$@" --library-units
           else

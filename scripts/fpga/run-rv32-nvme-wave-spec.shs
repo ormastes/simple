@@ -1,0 +1,107 @@
+#!/bin/sh
+# Execute the previously verified J08 fixture with a caller-admitted full CLI.
+set -eu
+
+if [ "$#" -ne 4 ]; then
+    echo "Usage: sh scripts/fpga/run-rv32-nvme-wave-spec.shs WAVE_DIR WAVE_RECEIPT_SHA256 ABSOLUTE_CLI CLI_SHA256" >&2
+    exit 2
+fi
+
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+root=$(CDPATH= cd -- "$script_dir/../.." && pwd -P)
+wave=$(CDPATH= cd -- "$1" && pwd -P)
+wave_receipt_sha256=$2
+cli=$3
+cli_sha256=$4
+spec=$wave/caret_rv32_wave_spec.spl
+scenario='projects source-bound reduced RV32 waveform coverage (J08)'
+
+# A prior receipt must never be mistaken for the result of a new attempt.
+umask 077
+results=$wave/caret-run
+mkdir -- "$results" || exit 2
+log=$results/sspec.log
+: >"$log"
+gate_log=$results/gate.log
+
+fail() {
+    printf '%s\n' "FAIL J08 waveform SSpec: $*" | tee -a "$gate_log" >&2
+    exit 1
+}
+
+valid_digest() {
+    [ "${#1}" -eq 64 ] || return 1
+    case "$1" in *[!0-9a-f]*) return 1 ;; esac
+}
+
+check_cli() {
+    [ -f "$cli" ] && [ ! -L "$cli" ] && [ -x "$cli" ] &&
+        actual=$(host_sha256_file "$cli") && [ "$actual" = "$cli_sha256" ]
+}
+
+verify_wave() {
+    node "$script_dir/verify-rv32-nvme-wave-spec.cjs" --checkout "$root" \
+        --output "$wave" --receipt-sha256 "$wave_receipt_sha256" 2>>"$gate_log"
+}
+
+case "$cli" in /* | [A-Za-z]:/*) ;; *) fail "expected an absolute CLI path" ;; esac
+valid_digest "$cli_sha256" && valid_digest "$wave_receipt_sha256" ||
+    fail "expected exact CLI and waveform receipt SHA-256 values"
+HOST_SHS_LOADED=0
+. "$script_dir/../lib/host.shs"
+_host_dry=0
+
+cd "$root"
+check_cli || fail "CLI SHA-256 mismatch before execution"
+before=$(verify_wave) || fail "source or waveform fixture verification failed before execution"
+printf '%s\n' "$before" >>"$gate_log"
+source_revision=${before#* source=}
+source_revision=${source_revision%% *}
+spec_sha256=${before##* fixture_sha256=}
+[ "${#source_revision}" -eq 40 ] && valid_digest "$spec_sha256" ||
+    fail "unexpected waveform verifier result"
+awk -v scenario="$scenario" '
+    { sub(/\r$/, "") }
+    /^[[:blank:]]*it[[:blank:]]/ { declarations++; if ($0 == "    it \"" scenario "\":") exact++ }
+    END { exit !(declarations == 1 && exact == 1) }
+' "$spec" || fail "expected exactly the named J08 scenario in the verified fixture"
+
+# The directory runner reports discovered and executed files. Give it a
+# private directory containing just the verified generated spec.
+spec_dir=$results/spec
+staged=$spec_dir/caret_rv32_wave_spec.spl
+mkdir -- "$spec_dir" && cp -- "$spec" "$staged" || fail "could not stage the verified fixture"
+check_staged() {
+    [ -f "$staged" ] && [ ! -L "$staged" ] &&
+        actual=$(host_sha256_file "$staged") && [ "$actual" = "$spec_sha256" ]
+}
+check_staged || fail "staged fixture SHA-256 mismatch before execution"
+
+status=0
+SIMPLE_BINARY="$cli" SIMPLE_TEST_BINARY="$cli" SIMPLE_LIB="$root/src" \
+    "$cli" test "$spec_dir" --mode=interpreter --no-db >"$log" 2>&1 || status=$?
+after=$(verify_wave) || fail "source or waveform fixture verification failed after execution"
+[ "$after" = "$before" ] || fail "source or waveform fixture changed during execution"
+check_cli || fail "CLI SHA-256 mismatch after execution"
+check_staged || fail "staged fixture SHA-256 mismatch after execution"
+[ "$status" -eq 0 ] || fail "test command exited $status"
+sh "$script_dir/../check/run-whole-test-lanes.shs" --check-single-sspec-result "$log" \
+    >>"$gate_log" 2>&1 || fail "expected exactly one executed and passing SSpec scenario"
+
+log_sha256=$(host_sha256_file "$log") && valid_digest "$log_sha256" ||
+    fail "could not hash the SSpec log"
+cat >"$results/receipt.tmp" <<EOF
+schema: "simple.language-reference-j08-caret-execution/v1"
+source_revision: "$source_revision"
+cli_sha256: "$cli_sha256"
+waveform_receipt_sha256: "$wave_receipt_sha256"
+fixture_sha256: "$spec_sha256"
+log_sha256: "$log_sha256"
+mode: "interpreter"
+scenario: "$scenario"
+executed_count: 1
+passed_count: 1
+status: "PASS"
+EOF
+mv -- "$results/receipt.tmp" "$results/receipt.sdn"
+printf '%s\n' "PASS J08 waveform SSpec: $results/receipt.sdn"

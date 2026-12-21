@@ -310,13 +310,14 @@ CFG
             j=0
             grace=-1
             while [ "$j" -lt "$FRAME_WAIT" ] && kill -0 "$QEMU_PID" 2>/dev/null; do
-                grep -qa -- "$FAIL_MARKER" "$SERIAL_LOG" 2>/dev/null && break
+                frame_wait_timed_out="true"
+                grep -qa -- "$FAIL_MARKER" "$SERIAL_LOG" 2>/dev/null && { frame_wait_timed_out="false"; break; }
                 if [ "$grace" -lt 0 ] && grep -qa -- "$FRAME_MARKER" "$SERIAL_LOG" 2>/dev/null; then
                     grace=$FRAME_GRACE
                     first_frame_s=$((i + j))
                 fi
                 if [ "$grace" -ge 0 ]; then
-                    [ "$grace" -eq 0 ] && break
+                    [ "$grace" -eq 0 ] && { frame_wait_timed_out="false"; break; }
                     grace=$((grace - 1))
                 fi
                 sleep 1
@@ -355,6 +356,13 @@ fi
 # overall status stays a boot gate for existing consumers; a boot that later
 # prints [production-readiness-failed] is NOT valid scanout evidence.
 frame_ready="false"
+# With a data disk the desktop must reach a first frame or a failure verdict.
+# A FRAME_WAIT that expires first (TCG font load alone took >600s) is not
+# readiness evidence, so it fails instead of exiting 0.
+if [ "${frame_wait_timed_out:-false}" = "true" ] && [ "$data_disk" != "none" ] && [ "$first_frame_rendered" = "false" ] && [ "$status" = "ready" ]; then
+    status="not-ready"
+    reason="frame wait expired after ${FRAME_WAIT}s before ${FRAME_MARKER} or ${FAIL_MARKER} (raise SIMPLEOS_WM_FRAME_WAIT; TCG font load alone took >600s)"
+fi
 if [ "$first_frame_rendered" = "true" ] && [ "$production_readiness_failed" = "false" ]; then
     frame_ready="true"
 fi

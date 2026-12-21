@@ -4,6 +4,7 @@
 # finish. Unsupported host owners fail closed, never fall back to path reads.
 use std.nogc_sync_mut.io.volatile_ops.{volatile_read_u8, volatile_read_u16, volatile_read_u32, volatile_read_u64, volatile_write_u8, volatile_write_u16}
 use std.common.base_encoding.utilities.{base_encoding_text_to_bytes}
+use std.nogc_sync_mut.sffi.host_heap.{is_pure_hir_interpreter_runtime}
 @when(os="macos"):
 use std.nogc_sync_mut.io.descriptor_stat_v1.{descriptor_stat_snapshot_into_v1}
 @end
@@ -29,10 +30,6 @@ use std.nogc_sync_mut.io.retained_file_abi.{read as retained_native_read, write 
 # seed and runtime_native.c both back these three on any live native pointer;
 # the pure-HIR interpreter reads raw memory only through rt_volatile_* (its
 # rt_bytes_from_raw is limited to its own mappings), so it keeps the byte loops.
-@unsafe(reason: "raw runtime ABI for rt_atomic_int_new; contract: 0 means allocation failed", capabilities: [ffi])
-extern fn rt_atomic_int_new(initial: i64) -> i64
-@unsafe(reason: "raw runtime ABI for rt_atomic_int_free; contract: total handle teardown, no result", capabilities: [ffi])
-extern fn rt_atomic_int_free(handle: i64)
 @unsafe(reason: "zeroes an owned native scratch buffer of exactly n bytes", capabilities: [ffi, raw_ptr])
 extern fn rt_memset(dest: i64, value: i64, len: i64) -> i64
 @unsafe(reason: "copies a caller-proven live native span into an owned packed byte array", capabilities: [ffi, raw_ptr])
@@ -42,16 +39,11 @@ extern fn rt_array_bytes_copy_checked(source: [u8], output_ptr: i64, capacity: i
 
 var _retained_runtime_mode: i64 = 0
 
-@representation_boundary(kind: "ffi", reason: "classify the runtime lane once for bulk native buffer marshalling", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+# Lane probe is shared with sffi.host_heap (nil-probe handling included); only
+# the cached answer lives here.
 fn _retained_bulk_copy() -> bool:
     if _retained_runtime_mode == 0:
-        val probe = unsafe(capabilities: [ffi]):
-            rt_atomic_int_new(0)
-        val is_hir = probe >= 2097152 and probe < 3145728
-        if probe != 0:
-            unsafe(capabilities: [ffi]):
-                rt_atomic_int_free(probe)
-        _retained_runtime_mode = if is_hir: 2 else: 1
+        _retained_runtime_mode = if is_pure_hir_interpreter_runtime(): 2 else: 1
     _retained_runtime_mode == 1
 
 @unsafe(reason: "copies count bytes out of an owned live native buffer", capabilities: [ffi, raw_ptr])

@@ -1,7 +1,7 @@
 # push-runtime-api-regression charges upstream removals to a rebased force-push (stale base 1dc81da08c2)
 
 - **ID:** `push_runtime_api_gate_rebased_push_stale_base_2026-11-07`
-- **Status:** wait-verify — Repair landed (`0d48d24c6e0`). Verified on Windows (2026-11-10) and on Linux aarch64 (2026-11-27, 2026-12-08).
+- **Status:** CLOSED (P2) — Repair landed (`0d48d24c6e0`). Verified on Windows (2026-11-10) and Linux aarch64 (2026-11-27, 2026-12-08, 2026-12-21); closed with two CU-015 `_spec.spl` files.
 - **Priority:** P2
 - **Area:** `scripts/check/check-push-must-pass.shs` (`rebased_push_published_base`, ~line 1304), which feeds `check-runtime-api-regression-push.shs`
 
@@ -105,3 +105,12 @@ Red control: a temporary copy with only the two product hunks of
 - **Verdict:** `verification_pending` (held) on `release/1.0.0` @ `41218f7ceb05cdf1a53cc475bae8cd2aa8f53686`.
 - `sh scripts/check/check-push-must-pass.shs --self-test-release-base`: `PASS` (`rc=0`, 25/25 assertions passed on Windows Git Bash).
 - **Reason kept `verification_pending`:** Shell push-gate script lacks 2 distinct executable `_spec.spl` files for `close_evidence`.
+
+## 2026-12-21 Verification & Closure (`wave-l3-p2-p3-seed-vp`, `linux_aarch64`)
+
+- **Verdict:** `CLOSED (P2)` (`fixed`) on `release/1.0.0` @ `7657ec53edbfe98dad3e5243d9f4e5ba96b7a18b` (`<tip-seed>` `sha256: c456d218f486bac15db7fa08b4fb7093ff9870310cc52038a72386e5c7f3649d`).
+- `sh scripts/check/check-push-must-pass.shs --self-test-release-base`: `PASS` (`rc=0`, 25/25 assertions).
+- Added 2 distinct lane-unique CU-015 specs (tested with `TMPDIR=/tmp/`):
+  - `test/01_unit/scripts/push_release_base_stale_fetch_repro_spec.spl`: `2 total, 2 passed, 0 failed` (`rc=0`), including red control with the two `0d48d24c6e0` guards reverted (`rc=2`, `failed release fetch selected a stale base: FAIL`).
+  - `test/01_unit/scripts/push_release_base_stale_fetch_prevention_spec.spl`: `3 total, 3 passed, 0 failed` (`rc=0`, zero `W-STR-BRACE-001`/`002` warnings).
+- Evidence: `doc/08_tracking/evidence/wave_l3_p2_p3_seed_vp_2026-12-21.md`.

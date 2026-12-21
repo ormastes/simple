@@ -2600,6 +2600,39 @@ impl SemanticScopeLiveOwnerV2:
             grant_serial: attempt.grant_serial,
             run_serial: run_serial))
 
+    # Re-derive an opaque result handle for a live grant whose compiled
+    # worker result is ready (or publishing).  All owner, pin, byte-accounting,
+    # issuer, and payload-validity checks mirror result projection below.
+    pub me result_handle_for_grant_v2(
+        grant: LiveSemanticCompletenessV2,
+    ) -> Result<VerifiedThreePayloadWorkerResultV2, ThreePayloadFallbackV1>:
+        val index = self._attempt_index_for_grant_v2(grant)
+        if index < 0:
+            if self._retired_grant_known_v2(grant.owner_instance_identity,
+                    grant.slot, grant.session_serial, grant.grant_serial):
+                return Err(ThreePayloadFallbackV1.ScopeGenerationMismatch)
+            return Err(ThreePayloadFallbackV1.AuthorityUnavailable)
+        self._attempt_live_at_v2(index)?
+        _ = self._attempt_accounted_bytes_v2(index)?
+        val attempt = self.attempts[index]
+        if (attempt.attempt_state != SemanticScopeAttemptStateV2.Sealed or
+                (attempt.worker_state != SemanticScopeWorkerStateV2.ResultReady and
+                 attempt.worker_state != SemanticScopeWorkerStateV2.Publishing) or
+                attempt.run_serial == 0u64 or
+                not self._issuer_rows_current_v2(index)):
+            return Err(ThreePayloadFallbackV1.ScopeGenerationMismatch)
+        val result = match attempt.worker_result:
+            case Some(value): value
+            case None: return Err(ThreePayloadFallbackV1.AuthorityUnavailable)
+        if not three_payload_worker_result_valid_v1(result):
+            return Err(ThreePayloadFallbackV1.CorruptPayload)
+        Ok(VerifiedThreePayloadWorkerResultV2(
+            owner_instance_identity: self.owner_instance_identity,
+            slot: attempt.slot,
+            session_serial: attempt.session_serial,
+            grant_serial: attempt.grant_serial,
+            run_serial: attempt.run_serial))
+
     # Result projection is owner-checked and read-only.  It revalidates the
     # reader pin, writer, cancellation epoch and all five issuer revisions;
     # the token itself contains no result DTO.

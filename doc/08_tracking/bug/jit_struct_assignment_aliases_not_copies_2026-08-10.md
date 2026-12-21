@@ -1,6 +1,6 @@
 # BUG: JIT struct assignment ALIASES instead of copying (interpreter copies)
 
-Status: wait-verify (2026-12-08 ARM64 audit; prior mirp2-E3 closure 2026-11-05 predates 2026-11-10 `lowering_stmt.rs` residual fix; cross-engine/AOT harness verification pending)
+Status: CLOSED (P2) (2026-12-21 Wave M2 `linux_aarch64`: all 11/11 value semantics probes p1-p11 and all 5 `lowering_stmt.rs` residual cases agree identically between interpreter and strict JIT with zero engine-demotion; `interp_value_semantics_b35_spec.spl` 14/14 PASS; separate seed AOT lane tracked in `doc/08_tracking/bug/aot_llvm_void_type_struct_probe_2026-08-10.md`)
 Status re-verified 2026-08-17 by source inspection (triage shard 02).
 
 > **MOSTLY RESOLVED 2026-08-10 — stale-binary measurement.** The binary
@@ -273,3 +273,14 @@ header, which still read "OPEN (P2)".
 - `cargo test -p simple-compiler --test compile_and_run`: 5/5 struct reassign/nested/array/let-copy/class-alias tests PASS.
 - `test/03_system/language/value_semantics/probe/p2_nested_struct_field.spl`: identical `PROBE|S2b o.inner.a=99.0 o2.inner.a=33.0` (`RC=0`) in `--mode=interpreter` and `--mode=jit`.
 - **Reason kept `verification_pending`:** AOT / cross-engine `@tag:unix` harness (`cross_engine_value_semantics_spec.spl`) remains gated.
+
+## 2026-12-21 Wave M2 Closure (`wave-m2-p1-p3-seed-vp`, `linux_aarch64`, `M_BASE=de1317e686e168f694df64385c4bd6a212204d8d`)
+
+- **Disposition:** **CLOSED (`fixed`)** on frozen seed (`sha256: a4f0c1cc5eab853aa2946113be84f7b10d85845ef65130a20a3c4b526346436e`).
+- `test/03_system/language/value_semantics/jit_struct_cross_engine_probes_spec.spl`: `11 total, 11 passed, 0 failed` (`rc=0`, `p1`-`p11` incl. `p2` deep copy and `p8` `m[1][0]=9`, zero `engine-demotion`, identical `PROBE|` lines across `interpreter` and `jit`).
+- `test/03_system/language/value_semantics/jit_struct_reassign_and_array_store_spec.spl`: `1 total, 1 passed, 0 failed` (`rc=0`, covers local reassign, nested reassign, array element store, global assign, and class reference-semantics control across `interpreter` and `jit` with zero demotion).
+- `test/03_system/interpreter/interp_value_semantics_b35_spec.spl`: `14 total, 14 passed, 0 failed` (`rc=0`).
+- Positive JIT canary (`rt_get_host_target_code`) confirmed `run_under_engine(..., "jit")` executes Cranelift JIT (`[engine-demotion]` emitted on JIT, absent on interpreter).
+- Seed AOT lane is separate (`doc/08_tracking/bug/aot_llvm_void_type_struct_probe_2026-08-10.md`; `scripts/check/check-aot-smoke.shs` requires a self-hosted binary via `require-self-hosted.shs`).
+- `cross_engine_value_semantics_harness_known_red_2026-08-10` is already closed (`fixed`).
+- Evidence: `doc/08_tracking/evidence/wave_m2_p1_p3_seed_vp_2026-12-21.md`.
