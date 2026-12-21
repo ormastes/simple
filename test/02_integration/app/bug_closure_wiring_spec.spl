@@ -28,7 +28,8 @@ use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
 use std.nogc_sync_mut.io.file_ops.{file_create_exclusive, file_read_text, file_remove}
 use std.env.variables.{env_get}
 use std.nogc_sync_mut.io.env_ops.{cwd}
-use nogc_sync_mut.database.bug.{BugStatus, bug_shard_dir, load_bug_database_checked, parse_status}
+use nogc_sync_mut.database.bug.{BugStatus, BugVerifiedFixEvidenceV1, bug_shard_dir, load_bug_database_checked, parse_status}
+use std.nogc_sync_mut.database.csm_seal.{csm_write_sealed}
 use std.common.bug.closure_gate_v1.{BugIdV1}
 use std.nogc_sync_mut.database.wal.{WalEntry, WalEntryType, wal_entry_to_line}
 use std.database.test_extended.database.{TestDatabaseExtended}
@@ -303,6 +304,45 @@ fn _expect_fix_history(id: text, head: text, pre_run: text, post_runs: [text]):
     expect(fix.required_backends.len()).to_equal(1)
     expect(fix.required_backends[0].value).to_equal("interpreter")
 
+fn _expect_version_survives_refused_legacy_close(original: text, fix: BugVerifiedFixEvidenceV1):
+    val path = FIXTURE_DIR + "/doc/08_tracking/bug/rollback_bug_db.sdn"
+    val stage = path + ".tmp"
+    val id = fix.receipt.bug_id
+    expect(csm_write_sealed(path, original)).to_equal(true)
+    var owner = load_bug_database_checked(path).unwrap()
+    val opened = owner.get_bug(id.value).unwrap()
+    expect(opened.status).to_equal(BugStatus.Open)
+    val table_name = owner.find_bug_table_name(id.value)
+    var current_table = owner.db.get_table(table_name).unwrap()
+    val row = current_table.get_row(id.value).unwrap()
+    expect(current_table.update_row_if(id.value, row, 0).unwrap()).to_equal(true)
+    owner.db.set_table(table_name, current_table)
+    expect(owner.add_investigation_log(id.value, "already staged note")).to_equal(true)
+
+    # A nonempty directory blocks the legacy writer's fixed staging path.
+    expect(dir_create_all(stage)).to_equal(true)
+    expect(file_create_exclusive(stage + "/keeper", "occupied staging path")).to_equal(true)
+    val refused = owner.resolve_verified_fix(fix).unwrap_err()
+    expect(refused).to_equal("could not publish verified fix status and history")
+    expect(file_read_text(path)).to_equal(original)
+    expect(owner.db.modified).to_equal(true)
+    expect(owner.has_valid_closed_row(id.value)).to_equal(false)
+    expect(owner.verified_fix_history(id).unwrap().len()).to_equal(0)
+
+    expect(dir_remove_all(stage)).to_equal(true)
+    var restored_table = owner.db.get_table(table_name).unwrap()
+    val restored_row = restored_table.get_row(id.value).unwrap()
+    expect(restored_table.update_row_if(id.value, restored_row, 1).unwrap()).to_equal(true)
+    owner.db.set_table(table_name, restored_table)
+    expect(owner.save()).to_equal(true)
+    val reloaded = load_bug_database_checked(path).unwrap()
+    val restored = reloaded.get_bug(id.value).unwrap()
+    expect(restored.status).to_equal(BugStatus.Open)
+    expect(restored.updated_at).to_equal(opened.updated_at)
+    expect(restored.investigation_log.contains("already staged note")).to_equal(true)
+    expect(reloaded.has_valid_closed_row(id.value)).to_equal(false)
+    expect(reloaded.verified_fix_history(id).unwrap().len()).to_equal(0)
+
 describe "bug closure gate wiring with TestDB run evidence":
     it "allows check and resolve with pre-fix RED and separate post-fix GREEN runs":
         # @req BUG-001
@@ -326,6 +366,7 @@ describe "bug closure gate wiring with TestDB run evidence":
         expect(check_code).to_equal(0)
         expect(check_out).to_contain("verdict=allowed")
         expect(check_out).to_contain("run_evidence=observed")
+        val before_close = file_read_text(DB_PATH)
         val (res_out, _re, res_code) = _resolve("wired_obs_001", obs_flags)
         expect(res_code).to_equal(0)
         expect(res_out).to_contain("Resolved bug wired_obs_001")
@@ -336,6 +377,9 @@ describe "bug closure gate wiring with TestDB run evidence":
         expect(db).to_contain("post_fix_run=" + prevention_run)
         expect(file_read_text(DB_PATH + ".wal")).to_equal(journal)
         _expect_fix_history("wired_obs_001", _fixture_head(), pre_run, [post_run, prevention_run])
+        val saved = load_bug_database_checked(DB_PATH).unwrap()
+        val records = saved.verified_fix_history(BugIdV1(value: "wired_obs_001")).unwrap()
+        _expect_version_survives_refused_legacy_close(before_close, records[0].evidence)
         val (duplicate_out, _, duplicate_code) = _resolve("wired_obs_001", obs_flags)
         expect(duplicate_code).to_equal(1)
         expect(duplicate_out).to_contain("verified fix target is no longer an active bug")
@@ -357,9 +401,10 @@ describe "bug closure gate wiring with TestDB run evidence":
         val (pre_run, post_run, test_db_rel, _) = _setup_observed_testdb("failed", _fixture_head())
         val flags = _evidence() + ["--pre-fix-run=" + pre_run, "--post-fix-run=" + post_run,
             "--required-backend=interpreter", "--test-db=" + test_db_rel]
-        # Block the shard publication lock path with a directory (publisher times out without writing).
+        # Keep the lock path occupied even if stale-lock cleanup attempts unlink.
         val stage = shard_path + ".lock"
         expect(dir_create_all(stage)).to_equal(true)
+        expect(file_create_exclusive(stage + "/keeper", "occupied lock path")).to_equal(true)
         val (failed_out, _, failed_code) = _resolve(id, flags)
         expect(dir_remove_all(stage)).to_equal(true)
         expect(failed_code).to_equal(1)
