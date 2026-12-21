@@ -19,13 +19,17 @@ use std.io_runtime.{file_read}
 use compiler.frontend.frontend.{parse_full_frontend}
 use compiler.frontend.parser_types.{Module}
 use compiler.common.config.{Logger}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.common.diagnostics.span.{Span}
 use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_definitions.*
 use compiler.hir.hir_lowering.types.{hirlowering_for_module}
 use compiler.hir.hir_lowering.items.*
 use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
 use compiler.hir.hir_types.*
 use compiler.mir.mir.*
 use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir.mir_lowering_stmts.*
 use compiler.mir._MirLowering.module_lowering.*
 use compiler.mir_opt.var_reassign_ssa.{ssa_alloca_transform_blocks}
 use compiler.backend.mir_to_llvm.{MirToLlvm}
@@ -106,6 +110,67 @@ fn void_word_defs(body: text) -> i64:
         return -1
     last_void_word_defs
 
+fn check_unsettled_text_argument(mixed: bool):
+    val span = Span.empty()
+    val text_type = HirType(kind: HirTypeKind.Str, span: span)
+    val unit_type = HirType(kind: HirTypeKind.Unit, span: span)
+    val bool_type = HirType(kind: HirTypeKind.Bool, span: span)
+    var symbols = SymbolTable.new()
+    val complete = symbols.define("complete", SymbolKind.Parameter, Some(text_type), span, Visibility.Private, false, None)
+    val failed = symbols.define("failed", SymbolKind.Parameter, Some(text_type), span, Visibility.Private, false, None)
+    var lowering = MirLowering.new(symbols)
+    var builder = lowering.builder
+    builder.begin_function(SymbolId(id: 100), "text_argument_probe",
+        MirSignature(params: [], return_type: MirType.unit(), is_variadic: false), span)
+    val text_mir_type = MirType(kind: MirTypeKind.Opaque("str"))
+    val complete_local = builder.new_temp(text_mir_type)
+    val failed_local = builder.new_temp(text_mir_type)
+    lowering.builder = builder
+    lowering.bind_local(complete.id, complete_local)
+    lowering.bind_local(failed.id, failed_local)
+    if mixed:
+        lowering.mark_tagged_text_local(failed_local.id)
+    val condition = HirExpr(kind: HirExprKind.BoolLit(true), has_type_: true, type_: bool_type, span: span)
+    val on_complete = HirExpr(kind: HirExprKind.Var(complete), has_type_: true, type_: text_type, span: span)
+    val on_failure = HirExpr(kind: HirExprKind.Var(failed), has_type_: true, type_: text_type, span: span)
+    val then_arm = HirBlock(stmts: [], has: true, value: on_complete, span: span)
+    val else_arm = HirBlock(stmts: [], has: true, value: on_failure, span: span)
+    # A missing HIR expression type must not discard the callee's declared text slot.
+    val conditional = HirExpr(kind: HirExprKind.If(condition, then_arm, Some(else_arm)),
+        has_type_: false, type_: unit_type, span: span)
+    val argument = lowering.lower_expr_for_slot(conditional, text_type)
+    expect(lowering.errors.len()).to_equal(0)
+    if mixed:
+        expect(lowering.is_tagged_text_local(argument.id)).to_equal(true)
+
+    var finished = lowering.builder
+    finished.terminate_return(None)
+    val function = finished.end_function()
+    var complete_dest = -1
+    var failed_dest = -1
+    var default_defs: [i64] = []
+    for block in function.blocks:
+        for instruction in block.instructions:
+            match instruction.kind:
+                case MirInstKind.Copy(dest, source):
+                    if source.id == complete_local.id:
+                        complete_dest = dest.id
+                    if source.id == failed_local.id:
+                        failed_dest = dest.id
+                case MirInstKind.Const(dest, MirConstValue.Int(0), _):
+                    default_defs.push(dest.id)
+                case _: ()
+    expect(complete_dest).to_be_greater_than(-1)
+    expect(complete_dest).to_equal(failed_dest)
+    expect(default_defs.contains(complete_dest)).to_equal(false)
+    var join_is_text = false
+    for local in function.locals:
+        if local.id.id == complete_dest:
+            match local.type_.kind:
+                case MirTypeKind.Opaque(name): join_is_text = name == "str"
+                case _: ()
+    expect(join_is_text).to_equal(true)
+
 describe "unit fn tail if join: no word defined into a void slot":
     it "tail if/elif/else of print arms (print_command_help shape)":
         expect(void_word_defs("fn a(c: text):\n    if c == \"lint\":\n        print \"l\"\n        print \"\"\n    elif c == \"fmt\":\n        print \"f\"\n    elif c == \"fix\":\n        print \"x\"\n    else:\n        print \"u\"\n")).to_equal(0)
@@ -139,6 +204,12 @@ describe "unit fn tail if join: no word defined into a void slot":
         expect(last_void_word_defs).to_equal(0)
         expect(last_call_count >= 3).to_equal(true)
         expect(last_value_ret_count).to_equal(0)
+
+    it "uses the declared text type for an inline if with unsettled HIR":
+        check_unsettled_text_argument(false)
+
+    it "normalizes mixed raw and tagged arms of a text argument":
+        check_unsettled_text_argument(true)
 
     it "tail else-less if of discarded i64 call (v_a_help shape) preserves call with zero void defs":
         expect(void_word_defs("fn a(c: text, flag: bool):\n    if flag:\n        spawn(c)\n")).to_equal(0)
