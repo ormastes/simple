@@ -148,6 +148,25 @@ describe "host WM content event routing":
                 expect(marker).to_contain("content=none")
         expect(_content_events(bridge.session, "surf2", "scroll").len()).to_equal(0)
 
+    it "does not route raw hover over the taskbar to a window extending under it":
+        # wm.js forwards every raw move, including those over the taskbar.
+        val bridge = _bridge_for(UI_SURFACE_KIND_HEADLESS, "400")
+        val result = bridge.handle_host_wm_pointer_event(200, 570, "", "move", 800, 600, 0, 0)
+        match result:
+            Err(_):
+                expect(false).to_equal(true)
+            Ok(marker):
+                expect(marker).to_contain("content=none")
+        expect(_content_events(bridge.session, "surf2", "mouse_move").len()).to_equal(0)
+        # The same window still gets hover above the taskbar line (y=540 < 552).
+        val above = WmBridge.new(bridge.session).handle_host_wm_pointer_event(200, 540, "", "move", 800, 600, 0, 0)
+        match above:
+            Err(_):
+                expect(false).to_equal(true)
+            Ok(marker):
+                expect(marker).to_contain("content=mouse_move")
+        expect(_content_events(bridge.session, "surf2", "mouse_move").len()).to_equal(1)
+
     it "leaves DOM-embedded web surfaces to the input_event lane":
         val bridge = _bridge_for(UI_SURFACE_KIND_SIMPLE_WEB, "120")
         val result = bridge.handle_host_wm_pointer_event(200, 250, "left", "down", 800, 600, 0, 0)
@@ -225,21 +244,25 @@ describe "host WM content event routing":
 
     it "coalesces raw hover frames in the Simple pointer lane":
         var lane = HostWmPointerLane.new()
-        val first = host_wm_pointer_lane_admit(lane, _ev("move", 10, 10), 1000u64)
+        val first = host_wm_pointer_lane_admit(lane, _ev("move", 10, 10))
         expect(first.len()).to_equal(1)
         # Same position as the delivered hover: dropped.
-        expect(host_wm_pointer_lane_admit(lane, _ev("move", 10, 10), 1001u64).len()).to_equal(0)
-        # Within the min interval: held as pending (newest wins), not sent.
-        expect(host_wm_pointer_lane_admit(lane, _ev("move", 11, 10), 1002u64).len()).to_equal(0)
-        expect(host_wm_pointer_lane_admit(lane, _ev("move", 12, 10), 1003u64).len()).to_equal(0)
-        # A press flushes the held hover first, so it never acts on stale hover.
-        val press = host_wm_pointer_lane_admit(lane, _ev("down", 12, 10), 1004u64)
-        expect(press.len()).to_equal(2)
-        expect(press[0].kind).to_equal("move")
-        expect(press[0].x).to_equal(12)
-        expect(press[1].kind).to_equal("down")
-        # After the interval a new position is delivered immediately.
-        expect(host_wm_pointer_lane_admit(lane, _ev("move", 30, 10), 1100u64).len()).to_equal(1)
+        expect(host_wm_pointer_lane_admit(lane, _ev("move", 10, 10)).len()).to_equal(0)
+        # A press is always delivered and clears the dedupe.
+        val press = host_wm_pointer_lane_admit(lane, _ev("down", 10, 10))
+        expect(press.len()).to_equal(1)
+        expect(press[0].kind).to_equal("down")
+        expect(host_wm_pointer_lane_admit(lane, _ev("move", 10, 10)).len()).to_equal(1)
+
+    it "never loses the trailing hover when the pointer stops":
+        var lane = HostWmPointerLane.new()
+        # A burst of fast moves that then stops: every new position, including
+        # the last one, is delivered at once; nothing is held for a later frame.
+        expect(host_wm_pointer_lane_admit(lane, _ev("move", 10, 10)).len()).to_equal(1)
+        expect(host_wm_pointer_lane_admit(lane, _ev("move", 11, 10)).len()).to_equal(1)
+        val last = host_wm_pointer_lane_admit(lane, _ev("move", 12, 10))
+        expect(last.len()).to_equal(1)
+        expect(last[0].x).to_equal(12)
 
     it "reports one denial per streak in the Simple pointer lane":
         var lane = HostWmPointerLane.new()
@@ -270,4 +293,4 @@ describe "host WM content event routing":
         expect(bridge_src).to_contain("fn host_wm_pointer_lane_report_denied(")
         expect(bridge_src).to_contain("content=none press=chrome")
         val routes_src = read_file("src/app/ui.web/ui_routes.spl")
-        expect(routes_src).to_contain("for ev in host_wm_pointer_lane_admit(lane, event, ui_routes_time_ms()):")
+        expect(routes_src).to_contain("for ev in host_wm_pointer_lane_admit(lane, event):")
