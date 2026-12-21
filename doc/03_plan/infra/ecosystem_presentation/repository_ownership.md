@@ -69,4 +69,17 @@ A separate app ran the Payment card consumer using the extracted release archive
 | Browser, IDE and Office, Caret Suite | Reconcile active release fixes upstream. Replace parent CLI dispatch, imports, bootstrap inputs, and P5 jobs with pinned equivalents. Verify browser example pin independently. |
 | SimpleOS | Qualify independent image build, QEMU guest workload, and target-kit consumer with the exact host SDK. Keep compiler target and ABI checks in Simple. |
 
-The [tracking receipt](repo_split_db_migration_receipt_2026-12-16.sdn) records 89 bugs and 89 todos transferred across four repos. Feature record ownership and transfer still need an audit. The [docs and tests receipt](repo_split_docs_tests_migration_receipt_2026-12-16.sdn) records the copy history. Before removing each compatibility copy, satisfy the [Phase 2 gates](two_phase_repository_split_plan_2026-12-16.md#3-phase-2--cut-over-callers-and-remove-the-legacy-source) and land a scoped cutover PR. Optional game and demo destinations remain candidates under the split plan and need independent handoff evidence.
+The [tracking receipt](repo_split_db_migration_receipt_2026-12-16.sdn) records 89 bugs and 89 todos transferred across four repos. The SimpleOS scheduler audit below identifies four feature transfer candidates. The remaining feature records still need an ownership audit. The [docs and tests receipt](repo_split_docs_tests_migration_receipt_2026-12-16.sdn) records the copy history. Before removing each compatibility copy, satisfy the [Phase 2 gates](two_phase_repository_split_plan_2026-12-16.md#3-phase-2--cut-over-callers-and-remove-the-legacy-source) and land a scoped cutover PR. Optional game and demo destinations remain candidates under the split plan and need independent handoff evidence.
+
+### SimpleOS feature handoff audit
+
+At Simple `ce77b07d0eff` and SimpleOS `98e7484ee7c3`, four open records had reviewed `simpleos.scheduler` ownership and a `target_os=simpleos` selector. Their root owner files are present in the standalone checkout. The standalone feature tracker had no feature rows at that revision.
+
+| Feature ID | Standalone owner path | Evidence to carry forward |
+| --- | --- | --- |
+| `FR-SOS-017` | `kernel/scheduler/authority_runtime.spl` | `test/01_unit/os/kernel/scheduler/topology_spec.spl` covers hardware topology. |
+| `FR-SOS-018` | `kernel/scheduler/context_switch.spl` | Carry the scheduler design. Qualification for idle-path balancing and full wakeup preemption remains open. |
+| `FR-SOS-019` | `kernel/scheduler/context_switch.spl` | `test/01_unit/os/kernel/scheduler/scheduler_spec.spl` covers priority inheritance. Bandwidth throttling remains open. |
+| `FR-SOS-020` | `kernel/scheduler/context_switch.spl` | Carry the scheduler design. Deadline budget and tracing qualification remain open. |
+
+Keep the four records open and preserve their IDs, reviewed ownership, selectors, and donor links when transferring them. The parent retains a transfer reference after the destination tracker records the accepted copy. Keep `FR-SOS-023`, the native-build timeout, with its reviewed SDK owner `compiler.driver`.
