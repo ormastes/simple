@@ -1,0 +1,139 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const { spawnSync } = require('node:child_process');
+const { createHash } = require('node:crypto');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { test } = require('node:test');
+const { compilerReceipt, sourceAuthority, verifyNandElf, verifyReceipt } = require('../check-nvme-rv32-managed.cjs');
+
+const OWNER = 'examples/09_embedded/simpleos_nvme_fw/fw_rv32';
+const LINKER = 'examples/09_embedded/fpga_riscv/rtl/nvme_fw_rv32_bram.ld';
+const symbols = Buffer.from('_start T 80000000 4\n_nandram_start B 80000100 0\n' +
+    '_nandram_end B 80000200 0\n_stack_bottom B 80000200 0\n_stack_top B 80002200 0\n');
+
+function syntheticElfForStructureTest() {
+    const data = Buffer.alloc(192);
+    Buffer.from([0x7f, 0x45, 0x4c, 0x46, 1, 1, 1]).copy(data);
+    data.writeUInt16LE(2, 16);
+    data.writeUInt16LE(243, 18);
+    data.writeUInt32LE(1, 20);
+    data.writeUInt32LE(0x80000000, 24);
+    data.writeUInt32LE(52, 28);
+    data.writeUInt32LE(112, 32);
+    data.writeUInt32LE(1, 36);
+    data.writeUInt16LE(52, 40);
+    data.writeUInt16LE(32, 42);
+    data.writeUInt16LE(1, 44);
+    data.writeUInt16LE(40, 46);
+    data.writeUInt16LE(2, 48);
+    data.writeUInt32LE(1, 52);
+    data.writeUInt32LE(0x80000000, 60);
+    data.writeUInt32LE(0x80000000, 64);
+    data.writeUInt32LE(data.length, 68);
+    data.writeUInt32LE(data.length, 72);
+    data.writeUInt32LE(5, 76);
+    return data;
+}
+
+test('NAND ELF rejects artifacts with unrelated or malformed load and reset properties', () => {
+    const valid = syntheticElfForStructureTest();
+    verifyNandElf(valid, symbols);
+    for (const [offset, size, value, failure] of [
+        [16, 2, 1, /type, machine/], [18, 2, 62, /type, machine/],
+        [24, 4, 0x80000004, /reset address/], [36, 4, 5, /soft-float/],
+        [72, 4, 0x10001, /outside its BRAM/], [76, 4, 4, /not in executable/],
+    ]) {
+        const candidate = Buffer.from(valid);
+        if (size === 2) candidate.writeUInt16LE(value, offset);
+        else candidate.writeUInt32LE(value, offset);
+        assert.throws(() => verifyNandElf(candidate, symbols), failure);
+    }
+    for (const [oldName, newName, failure] of [
+        ['_start T 80000000', '_start T 80000008', /does not match _start/],
+        ['_nandram_end B 80000200', '_nandram_end B 800001ff', /RAM or stack/],
+        ['_stack_top B 80002200', '_stack_top B 80012200', /RAM or stack/],
+    ]) {
+        const invalidSymbols = Buffer.from(symbols.toString().replace(oldName, newName));
+        assert.throws(() => verifyNandElf(valid, invalidSymbols), failure);
+    }
+    assert.throws(() => verifyNandElf(valid, Buffer.concat([symbols, symbols])), /duplicate/);
+});
+
+function fixture(t) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'nand-managed-fixture-'));
+    t.after(() => fs.rmSync(root, { recursive: true }));
+    return root;
+}
+
+test('NAND task refuses a successful receipt for the minimal firmware', t => {
+    const root = fixture(t);
+    const archive = path.join(root, 'firmware.zip');
+    const receipt = path.join(root, 'receipt.sdn');
+    const bytes = 'unusable fixture bytes';
+    fs.writeFileSync(archive, bytes);
+    fs.writeFileSync(receipt, [
+        'SIMPLE-BUILD-RESULT-1', 'nvme-rv32', '1', '0'.repeat(64), 'host',
+        'OK', '0', '', '', '', '1', 'firmware.zip', createHash('sha256').update(bytes).digest('hex'),
+    ].join('\n') + '\n');
+    assert.throws(() => verifyReceipt(receipt, archive, 'nvme-rv32-nand-direct'), /does not match/);
+});
+
+test('NAND producer requires an explicit admitted builtins archive even before opening a checkout', () => {
+    const command = path.resolve(__dirname, '..', 'check-nvme-rv32-managed.cjs');
+    const provided = ['compiler', 'tools', 'snapshot', 'ar', 'linker', 'runner', 'writer', 'template',
+        'clang', 'objcopy', 'nm', 'shell', 'sed'].flatMap(key => ['--' + key, 'unused', '--' + key + '-sha', '0'.repeat(64)]);
+    const result = spawnSync(process.execPath, [command, 'qualify-nand', ...provided], { encoding: 'utf8' });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /missing required option --builtins\b/);
+});
+
+function git(root, ...args) {
+    const result = spawnSync('git', ['-C', root, ...args], { encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+}
+
+test('NAND authority rejects checkout bytes altered from tracked entry, startup or linker', t => {
+    const root = fixture(t);
+    git(root, 'init', '-q');
+    const files = ['scripts/check/check-nvme-rv32-managed.cjs', 'scripts/check/git-input-verifier.cjs',
+        'scripts/check/check-nvme-rv32-minimal-live.shs', 'scripts/check/lib/require-self-hosted.shs',
+        'src/os/kernel/arch/riscv32/linker.ld', OWNER + '/logic.spl',
+        OWNER + '/entry.spl', OWNER + '/build.shs', OWNER + '/direct_start.S', LINKER];
+    for (const name of files) {
+        const file = path.join(root, name);
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, name + '\n');
+    }
+    git(root, 'add', '--', '.');
+    git(root, '-c', 'user.name=NAND fixture', '-c', 'user.email=nand@example.invalid',
+        '-c', 'core.hooksPath=' + path.join(root, 'no-hooks'), 'commit', '--quiet', '--no-gpg-sign', '-m', 'fixture');
+    const resolved = fs.realpathSync(root);
+    for (const name of [OWNER + '/entry.spl', OWNER + '/direct_start.S', LINKER]) {
+        const file = path.join(root, name);
+        fs.appendFileSync(file, 'changed\n');
+        assert.throws(() => sourceAuthority(resolved, false, true), /staged source differs/);
+        fs.writeFileSync(file, name + '\n');
+    }
+});
+
+test('compiler receipts are exclusive to the requested entry and exact worker root', () => {
+    const root = '/private/work/root';
+    const minimal = 'src/firmware/nvme_fw_minimal_root.spl';
+    const direct = 'src/firmware/nvme_fw_direct_entry.spl';
+    const digest = '0'.repeat(64);
+    const log = (...entries) => Buffer.from('[file-worker] workers=2 units=4\n' +
+        entries.map(entry => '[file-worker-unit-reuse] unit=' + root +
+            '/build/scv/snapshots/scv-revision-v2-' + digest + '/' + entry +
+            ' action=recompiled cache_key=' + digest + '\n').join(''));
+    for (const requestRoot of [root, undefined]) {
+        compilerReceipt(log(direct), requestRoot, direct);
+        compilerReceipt(log(minimal), requestRoot);
+        assert.throws(() => compilerReceipt(log(minimal), requestRoot, direct), /missing fresh/);
+        assert.throws(() => compilerReceipt(log(direct), requestRoot), /missing fresh/);
+        assert.throws(() => compilerReceipt(log(direct, minimal), requestRoot, direct), /missing fresh/);
+    }
+    assert.throws(() => compilerReceipt(log(direct), '/wrong/work/root', direct), /missing fresh/);
+});
