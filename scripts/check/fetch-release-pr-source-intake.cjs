@@ -52,7 +52,10 @@ function discover(api, request) {
     const branch = api(prefix + '/branches/' + encodeURIComponent(BRANCH));
     requireThat(branch.name === BRANCH && branch.protected === true && SHA.test(branch.commit?.sha || ''),
         'expected the protected release control branch');
-    const comparison = api(prefix + '/compare/' + request.controlSha + '...' + branch.commit.sha);
+    // Filter large compare responses before they reach Node's stdout buffer.
+    const comparison = api(prefix + '/compare/' + request.controlSha + '...' + branch.commit.sha,
+        false, undefined,
+        '{status, base_commit: {sha: (.base_commit.sha? // null)}, merge_base_commit: {sha: (.merge_base_commit.sha? // null)}}');
     requireThat(['identical', 'ahead'].includes(comparison.status)
         && comparison.base_commit?.sha === request.controlSha
         && comparison.merge_base_commit?.sha === request.controlSha,
@@ -191,4 +194,4 @@ if (require.main === module) {
     });
 }
 
-module.exports = { acquire };
+module.exports = { acquire, discover };
