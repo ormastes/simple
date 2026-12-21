@@ -20,12 +20,15 @@ case "$*" in
     --version) echo 'simple 1.0.0'; exit 0 ;;
     'test --help') echo 'usage: simple test'; exit 0 ;;
 esac
-if [ "${MODIFY_SPEC:-clean}" != clean ]; then
-    printf '# modified by broad suite\n' >> test/03_system/fixture_spec.spl
-    if [ "$MODIFY_SPEC" = staged ]; then
-        git add -- test/03_system/fixture_spec.spl || exit 2
-    fi
-fi
+case "${MUTATION:-clean}" in
+    unstaged|staged)
+        printf '# modified by broad suite\n' >> test/03_system/fixture_spec.spl
+        if [ "$MUTATION" = staged ]; then
+            git add -- test/03_system/fixture_spec.spl || exit 2
+        fi ;;
+    missing) rm "$FIXTURE_RESULTS/queue/trace-queue.fixture/result" || exit 2 ;;
+    zero) printf 'simple-bdd-v1\n0\n0\n' > "$FIXTURE_RESULTS/queue/trace-queue.fixture/result" || exit 2 ;;
+esac
 echo 'Files: 1 discovered, 1 executed'
 echo 'Results: 1 total, 1 passed, 0 failed'
 EOF
@@ -38,6 +41,9 @@ set -eu
 [ "$3" = --run-queue ]
 result_dir=$TMPDIR/trace-queue.fixture
 mkdir "$result_dir"
+printf 'simple-bdd-v1\n2\n0\n' > "$result_dir/result"
+printf 'simple-bdd-expectations-v1\n10\n' > "$result_dir/result.expectations"
+printf 'fixture trace events\n' > "$result_dir/result.trace-events.sdnstream"
 printf 'TRACE_QUEUE source_sha=%s executed_count=2 scenarios=S1,S2 result=pass worker_sha256=%s attempt_id=queue_ctrl_pilot:%s:trace-queue.fixture evidence_ref=%s/result.trace-events.sdnstream\n' \
     "$2" "$FIXTURE_CLI_DIGEST" "$2" "$result_dir"
 EOF
@@ -50,7 +56,7 @@ source=$(git -C "$repo" rev-parse HEAD)
 digest=$(host_sha256_file "$cli")
 
 run_lane() {
-    MODIFY_SPEC="$1" FIXTURE_CLI_DIGEST="$digest" sh "$repo/scripts/check/run-whole-test-lanes.shs" \
+    MUTATION="$1" FIXTURE_RESULTS="$tmp/$2" FIXTURE_CLI_DIGEST="$digest" sh "$repo/scripts/check/run-whole-test-lanes.shs" \
         --root "$repo" --lane sspec --mode interpreter --trace-queue \
         --compiler "$cli" --cli-digest "$digest" --producer-phase 4 --producer-digest "$digest" \
         --source-commit "$source" --compiler-source-commit "$source" --producer-source-commit "$source" \
@@ -61,16 +67,22 @@ run_lane clean clean > "$tmp/clean.log" 2>&1 || { cat "$tmp/clean.log"; exit 1; 
 grep -Fxq '  status: pass' "$tmp/clean/sspec.sdn"
 grep -Fxq '  executed: 1' "$tmp/clean/sspec.sdn"
 
-for mutation in unstaged staged; do
+for mutation in unstaged staged missing zero; do
     status=0
     run_lane "$mutation" "$mutation" > "$tmp/$mutation.log" 2>&1 || status=$?
-    if [ "$mutation" = staged ]; then
-        git -C "$repo" diff --cached --name-only | grep -Fxq "$spec"
-    else
-        git -C "$repo" diff --name-only | grep -Fxq "$spec"
-    fi
+    result=$tmp/$mutation/queue/trace-queue.fixture/result
+    case "$mutation" in
+        staged) git -C "$repo" diff --cached --name-only | grep -Fxq "$spec" ;;
+        unstaged) git -C "$repo" diff --name-only | grep -Fxq "$spec" ;;
+        missing)
+            [ -z "$(git -C "$repo" status --porcelain)" ]
+            [ ! -e "$result" ] ;;
+        zero)
+            [ -z "$(git -C "$repo" status --porcelain)" ]
+            printf 'simple-bdd-v1\n0\n0\n' | cmp -s - "$result" ;;
+    esac
     if [ "$status" -ne 2 ]; then
-        printf 'Expected exit 2 for a %s SSpec source change, got %s\n' "$mutation" "$status"
+        printf 'Expected exit 2 for SSpec mutation %s, got %s\n' "$mutation" "$status"
         cat "$tmp/$mutation.log" "$tmp/$mutation/sspec.sdn"
         exit 1
     fi
@@ -79,8 +91,14 @@ for mutation in unstaged staged; do
     grep -Fxq '  exit_code: 2' "$receipt"
     grep -Fxq '  status: blocked' "$tmp/$mutation/whole-test-lanes.sdn"
     grep -Fxq '  executed: 1' "$receipt"
-    grep -Fq 'result=pass' "$tmp/$mutation/queue/gate.log"
+    queue=$(CDPATH= cd -- "$tmp/$mutation/queue" && pwd -P)
+    managed="TRACE_QUEUE source_sha=$source executed_count=2 scenarios=S1,S2 result=pass worker_sha256=$digest attempt_id=queue_ctrl_pilot:$source:trace-queue.fixture"
+    [ "$(cat "$queue/gate.log")" = "$managed evidence_ref=$queue/trace-queue.fixture/result.trace-events.sdnstream" ]
     grep -Fxq 'Results: 1 total, 1 passed, 0 failed' "$tmp/$mutation/sspec.log"
-    git -C "$repo" restore --staged --worktree -- "$spec"
+    case "$mutation" in
+        staged|unstaged) git -C "$repo" restore --staged --worktree -- "$spec" ;;
+        missing|zero) grep -Fxq '  blocked_reason: "managed queue evidence missing or changed during SSpec"' \
+            "$tmp/$mutation/whole-test-lanes.sdn" ;;
+    esac
 done
-echo 'PASS - trace-queue SSpec receipt requires the exact checkout after the broad suite'
+echo 'PASS - trace-queue SSpec receipt requires the exact checkout and queue evidence after the broad suite'
