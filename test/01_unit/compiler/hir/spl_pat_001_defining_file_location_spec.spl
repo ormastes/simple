@@ -1,0 +1,82 @@
+# @tag: unit, compiler, hir
+# @cover src/compiler_rust/compiler/src/hir/lower/expr/control.rs
+# @cover src/compiler_rust/compiler/src/hir/lower/stmt_lowering.rs
+"""Regression guard for seed_spl_pat_001_location_names_importer_file_2026-11-13.
+
+Verifies that `error[SPL-PAT-001]` diagnostics emitted during HIR lowering of
+imported function bodies name the defining module file (via
+`body_diagnostic_file()`), not the importing entry file, in both statement and
+expression match forms via `std.spec.engine_probe.run_under_engine`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{run_under_engine}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.io_runtime.{env_get, env_set, env_remove_process, file_write, file_delete, dir_create_all, dir_remove_all, getpid, time_now_unix_micros}
+
+fn _with_temp_two_file(name: text, def_body: text, main_body: text) -> (text, text, text):
+    val dir = get_temp_dir() + "/spl_pat_001_loc_{name}_{getpid()}_{time_now_unix_micros()}"
+    val _ = dir_create_all(dir)
+    val def_path = dir + "/def_mod.spl"
+    val main_path = dir + "/main.spl"
+    val _ = file_write(def_path, def_body)
+    val _ = file_write(main_path, main_body)
+    (dir, def_path, main_path)
+
+fn _cleanup_two_file(dir: text, def_path: text, main_path: text):
+    val _ = file_delete(def_path)
+    val _ = file_delete(main_path)
+    val _ = dir_remove_all(dir)
+
+fn _run_strict_jit(path: text) -> (text, text, i64):
+    val prev = env_get("SIMPLE_JIT_STRICT") ?? ""
+    env_set("SIMPLE_JIT_STRICT", "1")
+    val res = run_under_engine(path, "jit")
+    if prev == "":
+        val _ = env_remove_process("SIMPLE_JIT_STRICT")
+    else:
+        env_set("SIMPLE_JIT_STRICT", prev)
+    res
+
+describe "seed SPL-PAT-001 diagnostic location attributes defining module":
+    it "names def_mod.spl instead of main.spl for statement-form match":
+        val def_body =
+            "pub fn bad_stmt_match(x: i64) -> i64:\n" +
+            "    match x:\n" +
+            "        case Some(v): v\n" +
+            "        case _: 0\n"
+        val main_body =
+            "use def_mod.{{bad_stmt_match}}\n" +
+            "fn main():\n" +
+            "    print \"{{bad_stmt_match(5)}}\"\n"
+        val (dir, def_path, main_path) = _with_temp_two_file("stmt", def_body, main_body)
+        val (out_j, err_j, rc_j) = _run_strict_jit(main_path)
+        _cleanup_two_file(dir, def_path, main_path)
+        val combined = out_j + "\n" + err_j
+        expect(rc_j != 0).to_be(true)
+        expect(combined).to_contain("error[SPL-PAT-001]:")
+        expect(combined).to_contain("def_mod.spl:3:")
+        expect(combined).to_contain("(fn bad_stmt_match)")
+        expect(combined.contains("main.spl:3:")).to_equal(false)
+
+    it "names def_mod.spl instead of main.spl for expression-form match":
+        val def_body =
+            "pub fn bad_expr_match(x: i64) -> i64:\n" +
+            "    val r = match x:\n" +
+            "        case Some(v): v\n" +
+            "        case _: 0\n" +
+            "    r\n"
+        val main_body =
+            "use def_mod.{{bad_expr_match}}\n" +
+            "fn main():\n" +
+            "    print \"{{bad_expr_match(5)}}\"\n"
+        val (dir, def_path, main_path) = _with_temp_two_file("expr", def_body, main_body)
+        val (out_j, err_j, rc_j) = _run_strict_jit(main_path)
+        _cleanup_two_file(dir, def_path, main_path)
+        val combined = out_j + "\n" + err_j
+        expect(rc_j != 0).to_be(true)
+        expect(combined).to_contain("error[SPL-PAT-001]:")
+        expect(combined).to_contain("def_mod.spl:3:")
+        expect(combined).to_contain("(fn bad_expr_match)")
+        expect(combined).to_contain("(expression form)")
+        expect(combined.contains("main.spl:3:")).to_equal(false)
