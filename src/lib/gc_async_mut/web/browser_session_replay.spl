@@ -1,0 +1,85 @@
+"""
+# Offline replay pump for BrowserSession
+
+BrowserSession never touches the network: it queues `BrowserRequest`s and
+waits for its host to commit a `BrowserResponse` for each. This pump is a host
+that answers every queued request from a replay manifest
+(`browser_engine/net/replay_fetcher.spl`, the same fail-closed source
+`FetchEngine.new_with_replay` uses) and from nothing else, so a page load is
+reproducible:
+
+- a recorded GET is committed with the recorded status, Content-Type and body;
+- an unrecorded URL, a non-GET request, a digest mismatch or an unusable
+  manifest is committed as a failed fetch (status 0, `error` set) and listed
+  in `misses`. There is no network fallback.
+
+Image and wasm bodies cross into the session as lowercase hex, the encoding
+the session's image and wasm loaders decode.
+"""
+
+use std.gc_async_mut.web.browser_session.{BrowserSession, BrowserRequest, BrowserResponse}
+use std.gc_async_mut.web.browser_session_loading.*
+use std.gc_async_mut.web.browser_session_runtime.*
+use std.gc_async_mut.gpu.browser_engine.net.entity.request_types.{FetchRequest, RequestMode}
+use std.gc_async_mut.gpu.browser_engine.net.entity.url_types.{Url}
+use std.gc_async_mut.gpu.browser_engine.net.replay_fetcher.{ReplayManifest}
+use std.common.binary_inspect.{bytes_to_hex}
+
+# Upper bound on requests answered for one load; stops a self-re-queueing page.
+pub val BROWSER_REPLAY_PUMP_LIMIT: i64 = 512
+
+pub class BrowserReplayPump:
+    session: BrowserSession
+    served: i64
+    misses: [text]
+
+fn _replay_response(manifest: ReplayManifest, request: BrowserRequest) -> Result<BrowserResponse, text>:
+    val fetch_request = FetchRequest(
+        method: request.method,
+        url: Url.parse_or_opaque(request.url),
+        headers: "",
+        body: [],
+        mode: if request.kind == "document": RequestMode.Navigate else: RequestMode.NoCors,
+        credentials: "omit"
+    )
+    match manifest.serve(fetch_request):
+        Err(error):
+            Err(error.message)
+        Ok(response):
+            val body = if request.kind == "wasm" or request.kind == "image":
+                bytes_to_hex(response.body)
+            else:
+                match response.body_text():
+                    Ok(text_body): text_body
+                    Err(msg): return Err("replay body is not text: {request.url}: {msg}")
+            Ok(BrowserResponse.create(
+                request_id: request.id, kind: request.kind, url: request.url,
+                status: response.status.to_i32(), headers: response.headers,
+                body: body, error: ""
+            ))
+
+pub fn browser_session_replay_drain(session: BrowserSession, manifest: ReplayManifest) -> BrowserReplayPump:
+    """Answer queued requests from `manifest` until the session stops asking or
+    BROWSER_REPLAY_PUMP_LIMIT is reached. Misses are committed as failed fetches."""
+    var s = session
+    var served: i64 = 0
+    var misses: [text] = []
+    var answered: i64 = 0
+    while answered < BROWSER_REPLAY_PUMP_LIMIT:
+        val next = s.take_pending_request()
+        if next.is_none():
+            break
+        val request = next.unwrap()
+        answered = answered + 1
+        val response = match _replay_response(manifest, request):
+            Ok(recorded):
+                served = served + 1
+                recorded
+            Err(message):
+                misses.push(message)
+                BrowserResponse.create(
+                    request_id: request.id, kind: request.kind, url: request.url,
+                    status: 0, headers: "", body: "", error: message
+                )
+        val _ = s.commit_network_response(response)
+    BrowserReplayPump(session: s, served: served, misses: misses)
