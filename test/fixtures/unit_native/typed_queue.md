@@ -60,8 +60,15 @@ corresponding suffix literal. The checker must report E1011 for the unresolved
 literal. Both commands must exit 1 and leave the entry marker and executable
 absent.
 
+The [generic client](queue_generic_client.spl) passes each field of an imported
+`QueueConfig` through an array and an identity callback. The valid case checks
+the returned ID and depth before printing `queue 7 64`. The other cases swap the
+two callback results or replace only the ID with a raw `7`. Both checker and
+native compiler must reject the first argument of `configure_queue` with the
+corresponding type mismatch and leave no executable or entry marker.
+
 Keep the printed `build/typed-queue.*` directory with the candidate identity.
-A complete API pass has 24 check/compile rows and three successful run rows in
+A complete API pass has 30 check/compile rows and four successful run rows in
 `status.log`. The isolated Windows probe with the older deployed
 `v1.0.0-rc.1` CLI stopped at the direct positive control with missing module
 surfaces, including `nvme_queue_config` and `std.io_runtime`. It provides no

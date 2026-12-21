@@ -22,11 +22,13 @@ const FOCUS = {
     'focused-api': ['nvme_queue_config_valid', 'nvme_queue_config_swapped', 'nvme_queue_config_raw',
         'queue_exports_valid', 'queue_exports_swapped', 'queue_exports_raw', 'sibling_qid', 'sibling_qdepth',
         'queue_exports_qid', 'queue_exports_qdepth',
-        'queue_scope_valid', 'queue_scope_swapped'],
+        'queue_scope_valid', 'queue_scope_swapped',
+        'queue_generic_valid', 'queue_generic_swapped', 'queue_generic_raw'],
 };
 const SCOPE_PROVIDERS = ['queue_scope_submission', 'queue_scope_completion'];
 const API_INPUTS = [
-    ...['queue_client', 'queue_exports', 'queue_scope_client', ...SCOPE_PROVIDERS].map(name => 'test/fixtures/unit_native/' + name + '.spl'),
+    ...['queue_client', 'queue_exports', 'queue_scope_client', ...SCOPE_PROVIDERS, 'queue_generic_client']
+        .map(name => 'test/fixtures/unit_native/' + name + '.spl'),
     ...['nvme_queue_config', 'nvme_admin', 'nvme_admin_types', 'nvme_types', 'nvme_payload', 'hil_queue']
         .map(name => 'examples/09_embedded/simpleos_nvme_fw/fw/' + name + '.spl'),
 ];
@@ -296,7 +298,8 @@ function verifyFocused(bundle, scope, stage, out) {
             insist(!log.includes('[file-worker] aggregate failure'), name + ': contradictory link verdict');
             const folder = 'queue/' + name;
             const source = path.join(work, folder, name + '.spl');
-            const providers = name === 'queue_scope_valid' ? SCOPE_PROVIDERS : [];
+            const providers = name === 'queue_scope_valid' ? SCOPE_PROVIDERS
+                : name === 'queue_generic_valid' ? ['nvme_queue_config'] : [];
             const minimum = 1 + providers.length;
             const [entry] = receipt(log, source, false, minimum, folder);
             for (const provider of providers) {
