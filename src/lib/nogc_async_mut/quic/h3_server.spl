@@ -1,129 +1,264 @@
-# H3 Server capability facade — blocked until authenticated QUIC-TLS is live
+# H3 Server — UDP-backed HTTP/3 server over authenticated pure-Simple QUIC-TLS 1.3
 #
 # Combines:
-#   - QuicConnection (quic_connection.spl) for transport
-#   - H3Frame types (nogc_sync_mut.http.h3.h3_frame) for framing
-#   - UDP socket fd for sending/receiving datagrams
+#   - QuicUdpSocket (native_udp_*) for UDP datagram I/O
+#   - Authenticated QuicConnection (quic_connection.spl) with TLS 1.3
+#   - H3Stream (std.io.quic.h3_stream) & h3_settings_decode_strict (RFC 9114)
 #
-# The public shape is retained for compatibility, but every lifecycle entry
-# fails closed. Framing and a zero native handle are not service readiness.
+# Zero C FFI / zero new extern declarations / zero io.quic.quic_connection import.
 
 use nogc_async_mut.quic.quic_connection.{
-    QuicConfig,
-    QuicConnection
+    QuicConfig, QuicConnection, QuicStreamEventItem,
+    quic_accept,
+    quic_handle_feed, quic_handle_take_outgoing,
+    quic_handle_take_events, quic_handle_send_bytes, quic_handle_close
 }
-
-# ============================================================================
-# Server lifecycle state
-# ============================================================================
+use nogc_async_mut.quic.quic_provider.{quic_provider_check, quic_provider_is_usable}
+use std.io.quic.quic_udp_socket.{QuicUdpSocket, UdpResult}
+use std.io.quic.quic_cert_verify.{QuicUnixTime}
+use std.io.quic.quic_tls13.{QuicTls13Config, quic_tls13_server_new}
+use std.io.quic.quic_packet.{parse_quic_header, QUIC_LONG_HEADER_BIT}
+use std.io.quic.h3_stream.{H3Stream, H3Response, H3_FRAME_SETTINGS, h3_decode_frame}
+use nogc_async_mut.http.h3.h3_frame.{h3_settings_decode_strict}
+use std.common.binary_inspect.{bytes_to_hex}
+use std.common.string_core.{text_to_bytes}
+use std.common.encoding.external_text.{bytes_to_text_checked}
 
 enum H3ServerState:
-    """Lifecycle state of an H3Server instance."""
-    # Bound to UDP port; no QUIC connection yet.
     Listening
-    # QUIC handshake complete; SETTINGS exchanged.
     Connected
-    # GOAWAY sent; draining in-flight streams.
     Draining
-    # QUIC connection closed; server should be dropped.
     Closed
 
-# ============================================================================
-# Events produced by h3_server_process
-# ============================================================================
-
 class H3RequestEvent:
-    """A complete HEADERS frame received on a new request stream."""
     stream_id: i64
     headers: [(text, text)]
 
 class H3DataEvent:
-    """A DATA frame received on an existing stream."""
     stream_id: i64
     data: text
 
 class H3FinishedEvent:
-    """Remote side closed a stream (FIN received)."""
     stream_id: i64
 
 enum H3ServerEvent:
-    """Events emitted by h3_server_process for the application to handle."""
     Request(H3RequestEvent)
     Data(H3DataEvent)
     Finished(H3FinishedEvent)
 
-# ============================================================================
-# Server
-# ============================================================================
-
 class H3Server:
-    """HTTP/3 server: QUIC connection + raw UDP fd + lifecycle state."""
     quic: QuicConnection
     udp_fd: i64
     state: H3ServerState
     bind_addr: text
     port: i64
 
-# ============================================================================
-# Constructor
-# ============================================================================
+class _H3ServerLive:
+    socket: QuicUdpSocket
+    cfg: QuicConfig
+    peer_addr: text
+    h3_streams: Dict<i64, H3Stream>
+    settings_validated: bool
 
-pub fn h3_server_new(bind_addr: text, port: i64, _config: QuicConfig) -> H3Server:
-    """Create an H3Server bound to bind_addr:port.
+var _H3_LIVE: Dict<i64, _H3ServerLive> = {}
+var _NEXT_H3_HANDLE: i64 = 1
 
-    The current provider cannot create authenticated QUIC-TLS state, so the
-    returned compatibility value is terminally Closed and owns no UDP socket.
-    """
-    # Placeholder connection — replaced on first accept.
-    val placeholder = QuicConnection {
-        handle: 0,
-        is_server: true,
-        established: false,
-        closed: false
-    }
+fn _h3_closed_server(bind_addr: text, port: i64) -> H3Server:
     H3Server {
-        quic: placeholder,
+        quic: QuicConnection { handle: 0, is_server: true, established: false, closed: true },
         udp_fd: -1,
         state: H3ServerState.Closed,
         bind_addr: bind_addr,
         port: port
     }
 
-# ============================================================================
-# Accept
-# ============================================================================
+fn _h3_is_closed(state: H3ServerState) -> bool:
+    match state:
+        case Closed: true
+        case _: false
+
+fn _h3_live_ok(server: H3Server) -> bool:
+    if _h3_is_closed(server.state) or server.udp_fd < 0:
+        return false
+    _H3_LIVE.contains(server.udp_fd)
+
+fn _h3_flush_handle(mut live: _H3ServerLive, handle: i64):
+    val pkts = quic_handle_take_outgoing(handle)
+    var i: i64 = 0
+    while i < pkts.len():
+        live.socket.send_to(pkts[i], live.peer_addr)
+        i = i + 1
+
+@allow(primitive_api)
+pub fn h3_server_new(bind_addr: text, port: i64, config: QuicConfig) -> H3Server:
+    if not quic_provider_is_usable(quic_provider_check()):
+        return _h3_closed_server(bind_addr, port)
+    if bind_addr.len() == 0 or port <= 0 or port > 65535:
+        return _h3_closed_server(bind_addr, port)
+    if config.cert_chain.len() == 0 or config.private_key_der_or_seed.len() == 0 or config.now_unix_seconds <= 0:
+        return _h3_closed_server(bind_addr, port)
+    val alpn = if config.alpn.len() > 0: config.alpn else: "h3"
+    val probe_cfg = QuicTls13Config(
+        is_server: true, server_name: "", alpn: alpn,
+        cert_chain: config.cert_chain,
+        private_key_der_or_seed: config.private_key_der_or_seed,
+        trust_anchors: [], now: QuicUnixTime(seconds: config.now_unix_seconds),
+        local_cid: [], expected_peer_cid: [],
+        max_idle_timeout_ms: config.max_idle_timeout,
+        initial_max_data: 1048576, initial_max_stream_data: 262144,
+        initial_max_streams_bidi: config.max_streams_bidi,
+        initial_max_streams_uni: config.max_streams_uni,
+        require_client_cert: false
+    )
+    match quic_tls13_server_new(probe_cfg):
+        case Err(_): return _h3_closed_server(bind_addr, port)
+        case Ok(_): pass
+    val sock_opt = QuicUdpSocket.bind("{bind_addr}:{port}")
+    if sock_opt.is_none():
+        return _h3_closed_server(bind_addr, port)
+    var sock = sock_opt
+    sock.set_read_timeout(100)
+    _H3_LIVE[sock.fd] = _H3ServerLive(socket: sock, cfg: config, peer_addr: "", h3_streams: {}, settings_validated: false)
+    H3Server {
+        quic: QuicConnection { handle: 0, is_server: true, established: false, closed: false },
+        udp_fd: sock.fd,
+        state: H3ServerState.Listening,
+        bind_addr: bind_addr,
+        port: port
+    }
 
 pub fn h3_server_accept(server: H3Server) -> H3Server:
-    """Fail closed; no accept occurs without authenticated provider authority."""
-    server
-
-# ============================================================================
-# Process loop
-# ============================================================================
+    if not _h3_live_ok(server):
+        return _h3_closed_server(server.bind_addr, server.port)
+    var live = _H3_LIVE[server.udp_fd]
+    if live.peer_addr.len() > 0:
+        return server
+    val rx = live.socket.recv_from(65535)
+    match rx:
+        case Received(data, from_addr):
+            if data.len() == 0 or ((data[0] as i64) & QUIC_LONG_HEADER_BIT) == 0:
+                _H3_LIVE[server.udp_fd] = live
+                return server
+            match parse_quic_header(data):
+                case Err(_):
+                    _H3_LIVE[server.udp_fd] = live
+                    return server
+                case Ok(hdr):
+                    var qc = quic_accept(bytes_to_hex(hdr.dest_conn_id), live.cfg)
+                    if qc.handle <= 0:
+                        _H3_LIVE[server.udp_fd] = live
+                        return server
+                    live.peer_addr = from_addr
+                    val (est, closed) = quic_handle_feed(qc.handle, data)
+                    _h3_flush_handle(live, qc.handle)
+                    _H3_LIVE[server.udp_fd] = live
+                    val updated_qc = QuicConnection { handle: qc.handle, is_server: true, established: est, closed: closed }
+                    return H3Server {
+                        quic: updated_qc,
+                        udp_fd: server.udp_fd,
+                        state: if closed: H3ServerState.Closed else: (if est: H3ServerState.Connected else: H3ServerState.Listening),
+                        bind_addr: server.bind_addr,
+                        port: server.port
+                    }
+        case _:
+            _H3_LIVE[server.udp_fd] = live
+            server
 
 pub fn h3_server_process(server: H3Server) -> (H3Server, [H3ServerEvent]):
-    """Return terminal Closed with no fabricated request/data events."""
-    val events: [H3ServerEvent] = []
-    val updated = H3Server {
-        quic: server.quic,
-        udp_fd: server.udp_fd,
-        state: H3ServerState.Closed,
-        bind_addr: server.bind_addr,
-        port: server.port
-    }
-    (updated, events)
+    var events: [H3ServerEvent] = []
+    if not _h3_live_ok(server):
+        return (_h3_closed_server(server.bind_addr, server.port), events)
+    var live = _H3_LIVE[server.udp_fd]
+    if live.peer_addr.len() == 0:
+        return (h3_server_accept(server), events)
+    val handle = server.quic.handle
+    var est = server.quic.established
+    var closed = server.quic.closed
+    val rx = live.socket.recv_from(65535)
+    match rx:
+        case Received(data, _):
+            val (next_est, next_closed) = quic_handle_feed(handle, data)
+            est = next_est
+            closed = next_closed
+            _h3_flush_handle(live, handle)
+            val items = quic_handle_take_events(handle)
+            if est:
+                var ai: i64 = 0
+                while ai < items.len():
+                    val item = items[ai]
+                    if item.data.len() > 0:
+                        if (item.stream_id & 0x03) == 0x02:
+                            val fr = h3_decode_frame(item.data, if item.data[0] == 0: 1 else: 0)
+                            if fr.is_some() and fr.0.frame_type == H3_FRAME_SETTINGS:
+                                match h3_settings_decode_strict(fr.0.payload):
+                                    case Ok(_): live.settings_validated = true
+                                    case Err(_):
+                                        quic_handle_close(handle)
+                                        live.socket.close()
+                                        _H3_LIVE[server.udp_fd] = live
+                                        return (_h3_closed_server(server.bind_addr, server.port), [])
+                        else:
+                            var hs = if live.h3_streams.contains(item.stream_id):
+                                live.h3_streams[item.stream_id]
+                            else:
+                                H3Stream.create(item.stream_id, "h3")
+                            if hs.on_data(item.data):
+                                val req_opt = hs.try_decode_request()
+                                if req_opt.is_some():
+                                    val req = req_opt
+                                    var hdrs: [(text, text)] = [
+                                        (":method", req.method),
+                                        (":path", req.path),
+                                        (":scheme", req.scheme),
+                                        (":authority", req.authority)
+                                    ]
+                                    var hi: i64 = 0
+                                    while hi < req.headers.len():
+                                        hdrs.push(req.headers[hi])
+                                        hi = hi + 1
+                                    events.push(H3ServerEvent.Request(H3RequestEvent { stream_id: item.stream_id, headers: hdrs }))
+                                    if req.body.len() > 0:
+                                        val body_txt = match bytes_to_text_checked(req.body):
+                                            case Ok(t): t
+                                            case Err(_): ""
+                                        events.push(H3ServerEvent.Data(H3DataEvent { stream_id: item.stream_id, data: body_txt }))
+                            live.h3_streams[item.stream_id] = hs
+                    if item.closed:
+                        events.push(H3ServerEvent.Finished(H3FinishedEvent { stream_id: item.stream_id }))
+                    ai = ai + 1
+        case _:
+            pass
+    _H3_LIVE[server.udp_fd] = live
+    val qc = QuicConnection { handle: handle, is_server: true, established: est, closed: closed }
+    val next_state = if closed: H3ServerState.Closed else: (if est: H3ServerState.Connected else: H3ServerState.Listening)
+    (H3Server { quic: qc, udp_fd: server.udp_fd, state: next_state, bind_addr: server.bind_addr, port: server.port }, events)
 
-# ============================================================================
-# Respond
-# ============================================================================
-
+@allow(primitive_api)
 pub fn h3_server_respond(
     server: H3Server,
-    _stream_id: i64,
-    _status: i64,
-    _headers: [(text, text)],
-    _body: text
+    stream_id: i64,
+    status: i64,
+    headers: [(text, text)],
+    body: text
 ) -> H3Server:
-    """Fail closed without writing while authenticated QUIC-TLS is blocked."""
-    # No write occurs while authenticated QUIC-TLS is unavailable.
+    if not _h3_live_ok(server) or not server.quic.established:
+        return server
+    var live = _H3_LIVE[server.udp_fd]
+    var hs = if live.h3_streams.contains(stream_id):
+        live.h3_streams[stream_id]
+    else:
+        H3Stream.create(stream_id, "h3")
+    val resp_bytes = hs.encode_response(H3Response(status: status, headers: headers, body: text_to_bytes(body)))
+    if quic_handle_send_bytes(server.quic.handle, stream_id, resp_bytes, true) > 0:
+        _h3_flush_handle(live, server.quic.handle)
+    live.h3_streams[stream_id] = hs
+    _H3_LIVE[server.udp_fd] = live
     server
+
+pub fn h3_server_close(server: H3Server) -> H3Server:
+    if _H3_LIVE.contains(server.udp_fd) and server.udp_fd >= 0:
+        var live = _H3_LIVE[server.udp_fd]
+        quic_handle_close(server.quic.handle)
+        live.socket.close()
+        _H3_LIVE[server.udp_fd] = live
+    _h3_closed_server(server.bind_addr, server.port)
