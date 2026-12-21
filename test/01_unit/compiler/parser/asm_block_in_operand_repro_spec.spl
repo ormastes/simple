@@ -1,0 +1,94 @@
+# @tag: unit, compiler, parser, asm, cranelift
+# @cover src/compiler_rust/parser/src/expressions/binary.rs
+# @cover src/compiler_rust/parser/src/stmt_parsing/asm.rs
+"""Reproducer spec for asm_block_form_discards_operand_constraints_2026-09-01.
+
+Verifies out of process using `std.spec.engine_probe.simple_binary()` that
+unnamed `in(reg) <expr>` operand constraints following an instruction string
+inside an `asm:` block (including named `{{addr}}`, indexed `{{0}}`, and
+consecutive unnamed `in(reg)` lines) parse cleanly instead of being swallowed
+as `BinOp::In` syntax errors, and reach Cranelift codegen where they are
+loudly rejected with `E-ASM-OPERANDS-UNSUPPORTED`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary, probe_spawn_is_reentrant}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.io_runtime.{file_write, file_delete, dir_create_all, dir_remove_all, getpid, time_now_unix_micros}
+
+val COMPILE_TIMEOUT_MS: i64 = 60000
+val COMPILE_MAX_OUTPUT: i64 = 262144
+
+fn _compile_probe(name: text, source: text) -> (text, text, i64):
+    if probe_spawn_is_reentrant():
+        return ("", "engine_probe: reentrant spawn refused", -1)
+    val dir = get_temp_dir() + "/asm_in_repro_{getpid()}_{time_now_unix_micros()}"
+    val _ = dir_create_all(dir)
+    val src_path = dir + "/" + name + ".spl"
+    val obj_path = dir + "/" + name + ".o"
+    val _ = file_write(src_path, source)
+    val result = process_run_bounded(
+        simple_binary(),
+        ["compile", src_path, "-o", obj_path, "--backend=cranelift"],
+        COMPILE_TIMEOUT_MS,
+        COMPILE_MAX_OUTPUT,
+    )
+    val _ = file_delete(obj_path)
+    val _ = file_delete(src_path)
+    val _ = dir_remove_all(dir)
+    result
+
+describe "block-form asm unnamed in(reg) after instruction string reproducer":
+    it "parses nop followed by unnamed in(reg) and rejects at Cranelift codegen":
+        val src = "fn probe(v: u64):\n" +
+            "    asm volatile:\n" +
+            "        \"nop\"\n" +
+            "        in(reg) v\n" +
+            "fn main() -> i64:\n" +
+            "    probe(1)\n" +
+            "    0\n"
+        val (_out, err, rc) = _compile_probe("nop_in", src)
+        expect(rc).to_be_greater_than(0)
+        expect(err).to_contain("E-ASM-OPERANDS-UNSUPPORTED")
+        expect(err.contains("unsupported statement in inline asm block")).to_equal(false)
+
+    it "parses named placeholder instruction followed by unnamed in(reg)":
+        val src = "fn probe(v: u64):\n" +
+            "    asm volatile:\n" +
+            "        \"invlpg [{{addr}}]\"\n" +
+            "        in(reg) v\n" +
+            "fn main() -> i64:\n" +
+            "    probe(1)\n" +
+            "    0\n"
+        val (_out, err, rc) = _compile_probe("invlpg_named_in", src)
+        expect(rc).to_be_greater_than(0)
+        expect(err).to_contain("E-ASM-OPERANDS-UNSUPPORTED")
+        expect(err.contains("unsupported statement in inline asm block")).to_equal(false)
+
+    it "parses indexed placeholder instruction followed by unnamed in(reg)":
+        val src = "fn probe(v: u64):\n" +
+            "    asm volatile:\n" +
+            "        \"invlpg [{{0}}]\"\n" +
+            "        in(reg) v\n" +
+            "fn main() -> i64:\n" +
+            "    probe(1)\n" +
+            "    0\n"
+        val (_out, err, rc) = _compile_probe("invlpg_idx_in", src)
+        expect(rc).to_be_greater_than(0)
+        expect(err).to_contain("E-ASM-OPERANDS-UNSUPPORTED")
+        expect(err.contains("unsupported statement in inline asm block")).to_equal(false)
+
+    it "parses consecutive unnamed in(reg) constraints without merging as BinOp::In":
+        val src = "fn probe(a: u64, b: u64):\n" +
+            "    asm volatile:\n" +
+            "        \"nop\"\n" +
+            "        in(reg) a\n" +
+            "        in(reg) b\n" +
+            "fn main() -> i64:\n" +
+            "    probe(1, 2)\n" +
+            "    0\n"
+        val (_out, err, rc) = _compile_probe("multi_in", src)
+        expect(rc).to_be_greater_than(0)
+        expect(err).to_contain("E-ASM-OPERANDS-UNSUPPORTED")
+        expect(err.contains("unsupported statement in inline asm block")).to_equal(false)
