@@ -185,27 +185,17 @@ the artifacts. From the same candidate checkout, verify the retained output
 before and after running the generated SSpec with the admitted full CLI.
 
 ```sh
-(
-  set -eu
-  verify_wave_spec() {
-    node scripts/fpga/verify-rv32-nvme-wave-spec.cjs --checkout . \
-      --output build/j08-wave --receipt-sha256 "$retained_receipt_sha256"
-  }
-  verify_wave_spec
-  status=0
-  SIMPLE_BINARY="$candidate_cli" SIMPLE_TEST_BINARY="$candidate_cli" \
-    "$candidate_cli" test build/j08-wave/caret_rv32_wave_spec.spl --mode=interpreter --no-db \
-      >build/j08-wave/caret-run.log 2>&1 || status=$?
-  verify_wave_spec
-  exit "$status"
-)
+sh scripts/fpga/run-rv32-nvme-wave-spec.shs build/j08-wave \
+  "$retained_receipt_sha256" "$candidate_cli" "$candidate_cli_sha256"
 ```
 
-The verifier checks the exact clean tracked source revision, receipt digest,
-and SSpec digest. Keep the admitted CLI's SHA-256, checkout revision, receipt
-and SSpec digests, and the command, exit status, and complete test output with
-the SSpec execution receipt. Require a positive executed count and passing
-result for the Caret projection. The GHDL receipt records waveform observations.
+Use the absolute CLI path and SHA-256 from its existing admission receipt.
+The gate checks the clean tracked source revision, waveform receipt, generated
+SSpec and CLI before and after interpreter execution. It requires one passing
+scenario from the generated fixture and publishes its bound result at
+`build/j08-wave/caret-run/receipt.sdn`. Keep that receipt with the original
+GHDL receipt and `caret-run/sspec.log`. Failed attempts retain the SSpec and
+gate logs in the same directory. Use a fresh waveform output for a new attempt.
 
 The host-driven H1 AXI endpoint simulation passed at candidate
 `da431d63a0f55a23d6566067047b505b379c905a` on Windows x86-64 using GHDL
