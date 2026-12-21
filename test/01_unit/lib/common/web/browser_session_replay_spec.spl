@@ -1,0 +1,94 @@
+# Purpose and audience: executable specification for engineers who run the browser against recorded pages.
+# @req REQ-SSPEC-LIB
+"""
+# Offline replay of a recorded page through BrowserSession
+
+`browser_session_replay_drain` is a host for BrowserSession that answers every
+queued request from a replay manifest and never from the network. A recorded
+page and its stylesheet load from the capture directory; a URL that is not
+recorded is committed as a failed fetch and reported as a miss, even when the
+H1 mock registry (the test stand-in for the network) could answer it.
+
+The capture under `test/fixtures/browser_replay/` is self-authored.
+"""
+
+use std.spec.step
+use std.spec.*
+
+use std.gc_async_mut.web.browser_session.{BrowserSession}
+use std.gc_async_mut.web.browser_session_loading.*
+use std.gc_async_mut.web.browser_session_runtime.*
+use std.gc_async_mut.web.browser_session_replay.{browser_session_replay_drain}
+use std.gc_async_mut.gpu.browser_engine.net.replay_fetcher.{replay_manifest_load}
+use std.gc_async_mut.gpu.browser_engine.net.h1_client.{
+    MockResponseRegistry, set_mock_registry
+}
+
+val _MANIFEST = "test/fixtures/browser_replay/manifest.sdn"
+
+describe "Offline replay of a recorded page through BrowserSession":
+    # @manual_section("Replaying a capture")
+
+    it "loads the recorded page and its stylesheet from the capture":
+        # @req REQ-SSPEC-LIB
+        step("Start a navigation to the recorded page")
+        var session = BrowserSession.new()
+        expect(session.begin_network_navigation(
+            "https://replay.test/index.html", "GET", "", "", ""
+        ).is_ok()).to_equal(true)
+        step("Drain every request from the replay manifest")
+        val pump = browser_session_replay_drain(session, replay_manifest_load(_MANIFEST))
+        step("Both recorded responses were served and nothing missed")
+        expect(pump.misses).to_equal([])
+        expect(pump.served).to_equal(2)
+        expect(pump.session.is_loading).to_equal(false)
+        expect(pump.session.current_title).to_equal("Replay fixture")
+        expect(pump.session.has_pending_requests()).to_equal(false)
+
+    it "fails closed on an unrecorded URL without consulting the network":
+        # @req REQ-SSPEC-LIB
+        step("Register a network answer for a URL the capture does not record")
+        var registry = MockResponseRegistry.create()
+        registry.register("replay.test/missing.html", 200, "<title>network</title>")
+        set_mock_registry(registry)
+        step("Navigate to it and drain from the replay manifest")
+        var session = BrowserSession.new()
+        expect(session.begin_network_navigation(
+            "https://replay.test/missing.html", "GET", "", "", ""
+        ).is_ok()).to_equal(true)
+        val pump = browser_session_replay_drain(session, replay_manifest_load(_MANIFEST))
+        step("The request is a replay miss and the network page never loaded")
+        set_mock_registry(MockResponseRegistry.create())
+        expect(pump.served).to_equal(0)
+        expect(pump.misses.len()).to_equal(1)
+        expect(pump.misses[0]).to_contain("replay miss")
+        expect(pump.session.current_title == "network").to_equal(false)
+
+    it "fails closed on a digest mismatch in the manifest":
+        # @req REQ-SSPEC-LIB
+        step("Drain a recorded URL against a manifest whose digest does not match")
+        var session = BrowserSession.new()
+        expect(session.begin_network_navigation(
+            "https://replay.test/index.html", "GET", "", "", ""
+        ).is_ok()).to_equal(true)
+        val pump = browser_session_replay_drain(
+            session, replay_manifest_load("test/fixtures/browser_replay/manifest_wrong_digest.sdn")
+        )
+        expect(pump.served).to_equal(0)
+        expect(pump.misses.len()).to_equal(1)
+        expect(pump.misses[0]).to_contain("replay hash mismatch")
+        expect(pump.session.current_title == "Replay fixture").to_equal(false)
+
+    it "fails every request when the manifest cannot be read":
+        # @req REQ-SSPEC-LIB
+        step("Drain a recorded URL against a manifest path that does not exist")
+        var session = BrowserSession.new()
+        expect(session.begin_network_navigation(
+            "https://replay.test/index.html", "GET", "", "", ""
+        ).is_ok()).to_equal(true)
+        val pump = browser_session_replay_drain(
+            session, replay_manifest_load("test/fixtures/browser_replay/absent.sdn")
+        )
+        expect(pump.served).to_equal(0)
+        expect(pump.misses.len()).to_equal(1)
+        expect(pump.misses[0]).to_contain("replay manifest unusable")
