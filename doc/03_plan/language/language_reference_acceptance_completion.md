@@ -653,6 +653,24 @@ The `arm64-fat32-preopen-c685/receipt.sdn` SHA-256
 binds the source archive, toolchain, fault injection, binary, disk and both
 serial logs.
 
+### ARM64 VirtIO FAT32 write-admission refusal
+
+At release commit `67516bae4e4c8aa66fe37677790e504cda200499`, the stock
+ARM64 C and assembly fixture ran the production FAT32 preopen path
+against six VirtIO block storage cases in QEMU. A dirty secondary FAT, a
+secondary FAT hard-error flag, a directory alias and an oversized BPB
+each returned `EINVAL`. The read-only device returned `EROFS`, and the
+device without flush support returned `EOPNOTSUPP`. Each rejection
+preserved the next available descriptor slot and every byte of the
+64 MiB disk image.
+
+The stock compile and six QEMU boots completed in 16.30 s with
+912,764 KiB peak RSS. The ELF used the production ARM64 C owner and a
+C/CRT fixture loaded with QEMU `-kernel`. Shipped Simple execution, NVMe
+board firmware and physical storage require separate qualification.
+
+[ARM64 FAT32 rejection commands and recorded outputs](../../08_tracking/evidence/langref_arm64_fat32_reject_2026-12-21.md)
+
 ### ARM64 VirtIO FAT32 raw-sector persistence and flush retry
 
 At release source `8ca80b5c2c62107e0bd5d9266f948afbd7e273fa`, both stock raw-sector
@@ -1460,6 +1478,23 @@ and the UTF-8 executable SHA-256 is
 manifest SHA-256 is `2abf7d2247faf101de04677ba3d564735ef961bc3d1f506b21000e9693dd0719`
 and the text-route log SHA-256 is
 `291d8499a60b89f3b267930c2b7ab948bb7e10b932b593493fb62fa74f5d111a`.
+
+### Linux x64 native Engine2D 8K CPU evidence
+
+A stock native C run at release source
+`262ef8ec453d48ea6e6f51860a087cb3672fa236` exercised 7 full-coverage
+7680 × 4320 samples on an Intel Xeon E5-2673 v4 under WSL2. The harness
+recorded 35 native SIMD hits. The final-buffer checksum across 33,177,600
+pixels matched the separate scalar solid source-over reference.
+
+The stock compile-and-run command took 7.14 s wall time and 519,704 KiB peak
+RSS. The six-call sequence took 394.558 ms p95. The 80 fps budget was not
+met. The checksum establishes parity for the final solid-blend buffer.
+Intermediate fill, copy and image-blend buffers were overwritten. The
+run provides CPU runtime evidence. The Simple caller, GPU execution and
+full rendering performance require their own qualification.
+
+[Engine2D 8K commands and recorded outputs](../../08_tracking/evidence/langref_linux_8k_simd_2026-12-21.md)
 
 ### Linux ARM64 NVIDIA GB10 Vulkan evidence
 

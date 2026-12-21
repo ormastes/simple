@@ -444,18 +444,27 @@ for (const scope of ['local', 'imported-api']) {
     });
 }
 
-test('managed legacy route pins inputs and refuses the other exact scenario archive', t => {
+test('managed incremental routes bind admitted inputs before invoking the mock runner', t => {
     sandbox(t, root => {
+        const requiredInputs = ['src/lib/fixture_selected.spl', 'src/runtime/fixture_selected.c'];
         for (const name of [gate.SCRIPT, gate.FIXTURE, 'scripts/check/git-input-verifier.cjs']) copySource(root, name);
         for (const name of ['examples/09_embedded/simple_os/arch/common/boot/freestanding_value_registry_impl.h',
             'examples/09_embedded/simple_os/arch/common/simpleos_reclaim_heap.h',
             'src/compiler/70.backend/backend_plugin/abi/simple_backend_plugin_v1.h',
             'src/compiler/70.backend/backend_plugin/abi/simple_llvm_ir_object_v1.h',
             'tools/counterpart/sdk/c/simple_counterpart_abi.h', 'src/lib/io_runtime.spl', 'src/runtime/core.c',
-            'compiler.bin', 'runner', 'writer', 'template', 'runtime/core.a']) localWrite(root, name);
+            ...requiredInputs, 'compiler.bin', 'runner', 'writer', 'template', 'runtime/core.a',
+            'runtime/libsimple_native_all.a']) localWrite(root, name);
+        const hosted = localWrite(root, 'runtime/deps/libspl_hosted_runtime.rlib', 'runtime');
+        const runtimeReceipt = localWrite(root, 'runtime/hosted-runtime.env',
+            'schema=simple-bootstrap-hosted-runtime-authority-v1\nstatus=frozen\n'
+            + 'relative_path=deps/libspl_hosted_runtime.rlib\nsha256=' + gitGate.sha256File(hosted) + '\n');
+        gitFixture(root, 'init', '-q', '--object-format=sha1');
+        const revision = commit(root);
         const args = { case: 'local', compiler: path.join(root, 'compiler.bin'), runner: path.join(root, 'runner'),
             writer: path.join(root, 'writer'), template: path.join(root, 'template'), runtime: path.join(root, 'runtime'),
-            memoryBytes: '1024' };
+            memoryBytes: '1024', sourceCommit: revision };
+        args.compilerSha256 = gitGate.sha256File(args.compiler);
         const steps = [];
         const fixture = fs.readFileSync(path.join(root, gate.FIXTURE), 'utf8');
         let changeRunner = false;
@@ -468,6 +477,8 @@ test('managed legacy route pins inputs and refuses the other exact scenario arch
                 const paths = fs.readFileSync(path.join(argv[3], 'inputs.txt'), 'utf8').trim().split('\n');
                 assert.deepEqual(paths, [...paths].sort((a, b) => a.toLowerCase() < b.toLowerCase() ? -1 : 1));
                 assert.ok(paths.includes('runtime/core.a') && paths.includes(gate.CLI));
+                assert.ok(paths.includes('runtime/deps/libspl_hosted_runtime.rlib'));
+                assert.ok(!paths.includes('runtime/libsimple_native_all.a'));
                 fs.writeFileSync(argv[argv.indexOf('--manifest') + 1], 'job');
             } else if (argv[0] === 'run') {
                 const directory = fs.mkdtempSync(path.join(root, 'legacy'));
@@ -498,11 +509,38 @@ test('managed legacy route pins inputs and refuses the other exact scenario arch
         });
         process.chdir(root);
         try {
+            const invalidCompiler = realSpawn(process.execPath, [gate.SCRIPT, '--case', 'local',
+                '--compiler', args.compiler, '--runner', args.runner, '--writer', args.writer,
+                '--template', args.template, '--runtime', args.runtime, '--memory-bytes', args.memoryBytes,
+                '--source-commit', args.sourceCommit, '--compiler-sha256', '0'.repeat(64)], { encoding: 'utf8' });
+            assert.equal(invalidCompiler.status, 1);
+            assert.match(invalidCompiler.stderr, /wrong admitted compiler/);
+            for (const scope of ['local', 'imported-api']) {
+                const current = { ...args, case: scope };
+                assert.throws(() => gate.managed({ ...current, sourceCommit: undefined }), /admitted source or compiler identity/);
+                assert.throws(() => gate.managed({ ...current, compilerSha256: '0'.repeat(64) }), /wrong admitted compiler/);
+                localWrite(root, 'runtime/deps/libspl_hosted_runtime.rlib', 'stale runtime');
+                assert.throws(() => gate.managed(current), /hosted runtime library mismatch/);
+                localWrite(root, 'runtime/deps/libspl_hosted_runtime.rlib', 'runtime');
+                localWrite(root, 'src/lib/io_runtime.spl', 'changed checkout input');
+                assert.throws(() => gate.managed(current), /staged source differs.*src\/lib\/io_runtime\.spl/);
+                localWrite(root, 'src/lib/io_runtime.spl');
+                for (const name of requiredInputs) {
+                    fs.unlinkSync(path.join(root, name));
+                    assert.throws(() => gate.managed(current), { message: 'required Git input missing from staged inventory: ' + name });
+                    localWrite(root, name);
+                }
+            }
+            assert.deepEqual(steps, []);
             gate.managed(args);
             const build = path.join(root, 'build');
-            const first = fs.readdirSync(build);
+            const qualifiedRuns = () => fs.readdirSync(build).filter(name => fs.existsSync(path.join(build, name, 'identity.sdn')));
+            const first = qualifiedRuns();
             assert.equal(first.length, 1);
             const identity = fs.readFileSync(path.join(build, first[0], 'identity.sdn'), 'utf8');
+            assert.ok(identity.includes('source_commit: "' + revision + '"'));
+            assert.ok(identity.includes('compiler_sha256: "' + args.compilerSha256 + '"'));
+            assert.ok(identity.includes('hosted_receipt_sha256: "' + gitGate.sha256File(runtimeReceipt) + '"'));
             for (const name of ['node', 'runner', 'manifest_writer', 'template', 'fixture', 'script', 'manifest']) {
                 assert.match(identity, new RegExp(name + '_sha256: "[a-f0-9]{64}"'));
             }
@@ -511,8 +549,7 @@ test('managed legacy route pins inputs and refuses the other exact scenario arch
             changeRunner = false;
             args.case = 'imported-api';
             assert.throws(() => gate.managed(args), /inventory/);
-            const qualified = fs.readdirSync(build).filter(name => fs.existsSync(path.join(build, name, 'identity.sdn')));
-            assert.deepEqual(qualified, first);
+            assert.deepEqual(qualifiedRuns(), first);
         } finally {
             stub.mock.restore();
         }
