@@ -25,8 +25,10 @@ the no-sidecar manual is unaffected across two more runs.
 
 use std.spec.*
 use app.spipe_docgen.spipe_docgen.*
+use app.io.cli_ops.{cli_kernel_executable_path}
 use std.common.crypto.sha256.{sha256_text}
-use std.nogc_sync_mut.io.file_ops.{file_delete}
+use std.nogc_sync_mut.io.file_ops.{file_delete, file_hash_sha256}
+use std.nogc_sync_mut.io.process_ops.{process_run}
 
 use std.nogc_sync_mut.env.platform.{get_temp_dir}
 val TMP_ROOT: text = get_temp_dir().replace("\\", "/")
@@ -149,43 +151,117 @@ describe "spipe_docgen live regeneration determinism":
 
     # @prev("is unaffected by sidecar absence, byte-for-byte across two runs")
     it "atomically emits the exact binary-bound provenance-v2 shape":
-        step("Remove any prior focused receipt")
+        step("Generate one documented spec with the normal provenance option")
+        setup_dirs()
         if native_fs_exists(receipt_path):
             file_delete(receipt_path)
+        val source = "test/01_unit/app/spipe_docgen/spec_kw_line_spec.spl"
+        val manual = out_dir_d + "/01_unit/app/spipe_docgen/spec_kw_line_spec.md"
+        val binary = cli_kernel_executable_path()
+        expect(run_spipe_docgen([source, "--output", out_dir_d, "--no-index",
+            "--provenance-receipt", receipt_path])).to_equal(0)
 
-        val binary_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-        val spec_sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-        val manual_sha = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
-        val written = write_docgen_provenance_receipt(
-            receipt_path,
-            "/admitted/simple",
-            binary_sha,
-            "test/03_system/example_spec.spl",
-            spec_sha,
-            "doc/06_spec/03_system/example_spec.md",
-            manual_sha,
-            "doc/06_spec",
-            true
-        )
-        expect(written).to_equal(true)
+        step("Verify the complete receipt against the executing CLI and both files")
+        val binary_sha = file_hash_sha256(binary) ?? ""
+        val spec_sha = file_hash_sha256(source) ?? ""
+        val manual_sha = file_hash_sha256(manual) ?? ""
+        expect(binary_sha.len()).to_equal(64)
+        expect(spec_sha.len()).to_equal(64)
+        expect(manual_sha.len()).to_equal(64)
         val receipt = native_fs_read_string(receipt_path)
         expect(receipt.starts_with("schema=mci-spipe-docgen-provenance-v2\ntool_version=")).to_equal(true)
-        expect(receipt).to_contain("\ncommand=simple spipe-docgen test/03_system/example_spec.spl --output doc/06_spec --no-index\n")
-        expect(receipt).to_contain("\nbinary_path=/admitted/simple\nbinary_sha256={binary_sha}\n")
-        expect(receipt).to_contain("\nspec_sha256={spec_sha}\nmanual_path=doc/06_spec/03_system/example_spec.md\nmanual_sha256={manual_sha}\n")
+        expect(receipt).to_contain("\ncommand=simple spipe-docgen {source} --output {out_dir_d} --no-index\n")
+        expect(receipt).to_contain("\nbinary_path={binary}\nbinary_sha256={binary_sha}\n")
+        expect(receipt).to_contain("\nspec_path={source}\nspec_sha256={spec_sha}\nmanual_path={manual}\nmanual_sha256={manual_sha}\n")
         expect(receipt.ends_with("\nexit_code=0\nstub_count=0\nmanual_quality=pass\nresult=PASS\n")).to_equal(true)
+        var found_run_id = ""
+        var found_micros = ""
+        for line in receipt.split("\n"):
+            if line.starts_with("run_id="):
+                found_run_id = line.slice(7, line.len())
+            elif line.starts_with("generated_at_unix_micros="):
+                found_micros = line.slice(25, line.len())
+        expect(found_micros.len() > 0).to_equal(true)
+        expect(found_run_id.ends_with("-{found_micros}")).to_equal(true)
+        expect(found_run_id.len() > found_micros.len() + 1).to_equal(true)
 
-        step("Reject malformed hashes without changing the published receipt")
-        val rejected = write_docgen_provenance_receipt(
-            receipt_path,
-            "/admitted/simple",
-            "bad-hash",
-            "test/03_system/example_spec.spl",
-            spec_sha,
-            "doc/06_spec/03_system/example_spec.md",
-            manual_sha,
-            "doc/06_spec",
-            true
-        )
-        expect(rejected).to_equal(false)
+        step("A stub, output alias, symlink, directory, or malformed invocation cannot replace a receipt or manual")
+        val stub = "test/fixtures/unit_native/typed_queue.spl"
+        expect(run_spipe_docgen([stub, "--output", out_dir_d, "--no-index",
+            "--provenance-receipt", receipt_path])).to_equal(1)
+        expect(run_spipe_docgen([source, "--output", out_dir_d, "--no-index",
+            "--provenance-receipt", manual])).to_equal(1)
+        expect(run_spipe_docgen([source, "--output", out_dir_d, "--no-index",
+            "--provenance-receipt", ""])).to_equal(1)
+        expect(run_spipe_docgen([source, "--output", out_dir_d,
+            "--provenance-receipt", "--no-index"])).to_equal(1)
+        expect(run_spipe_docgen([source, "--output", out_dir_d, "--no-index",
+            "--provenance-receipt", receipt_path, "--provenance-receipt", receipt_path])).to_equal(1)
+        expect(run_spipe_docgen([source, stub, "--output", out_dir_d, "--no-index",
+            "--provenance-receipt", receipt_path])).to_equal(1)
+        expect(run_spipe_docgen([source, "--output", out_dir_d, "--no-index",
+            "--unknown-flag", "--provenance-receipt", receipt_path])).to_equal(1)
+        expect(run_spipe_docgen([source, "--output", out_dir_d, "--no-index",
+            "--provenance-receipt", out_dir_d])).to_equal(1)
+        expect(run_spipe_docgen([source, "--output", out_dir_d, "--no-index",
+            "--provenance-receipt", work_dir + "/missing_parent/receipt.env"])).to_equal(1)
+        expect(run_spipe_docgen([source, "--output", out_dir_d,
+            "--provenance-receipt", out_dir_d + "/INDEX.md"])).to_equal(1)
+        val fresh_out = work_dir + "/out_alias_fresh"
+        val fresh_manual_alias = work_dir + "/out_alias_fresh//01_unit/app/spipe_docgen/./spec_kw_line_spec.md"
+        expect(run_spipe_docgen([source, "--output", fresh_out, "--no-index",
+            "--provenance-receipt", fresh_manual_alias])).to_equal(1)
+        expect(native_fs_exists(fresh_out + "/01_unit/app/spipe_docgen/spec_kw_line_spec.md")).to_equal(false)
+        val sidecar_alias = spec_path + ".evidence.sdn"
+        expect(native_fs_write_string(sidecar_alias, "evidence\n")).to_equal(true)
+        expect(run_spipe_docgen([spec_path, "--output", out_dir_d, "--no-index",
+            "--provenance-receipt", sidecar_alias])).to_equal(1)
+        expect(native_fs_read_string(sidecar_alias)).to_equal("evidence\n")
+        file_delete(sidecar_alias)
+        val link_target = work_dir + "/receipt_target.txt"
+        val link_path = work_dir + "/receipt_link.env"
+        expect(native_fs_write_string(link_target, "keep-me\n")).to_equal(true)
+        if native_fs_exists(link_path):
+            file_delete(link_path)
+        val (_, _, ln_rc) = process_run("/bin/ln", ["-s", link_target, link_path])
+        if ln_rc == 0:
+            expect(run_spipe_docgen([source, "--output", out_dir_d, "--no-index",
+                "--provenance-receipt", link_path])).to_equal(1)
+            expect(native_fs_read_string(link_target)).to_equal("keep-me\n")
         expect(native_fs_read_string(receipt_path)).to_equal(receipt)
+        expect(file_hash_sha256(manual) ?? "").to_equal(manual_sha)
+        val (leftover_staging, _, _) = process_run("/bin/sh", ["-c", "find {work_dir} -name '*.durable-staging-*'"])
+        expect(leftover_staging.trim()).to_equal("")
+
+        step("Bind the explicit semantic source and the revision-prefixed page")
+        val semantic_source = work_dir + "/provenance_symbol.spl"
+        val semantic_body = "fn increment(value: i64) -> i64:\n    value + 1\n"
+        val revision = sha256_text(semantic_body)
+        val semantic_source_args = ["--source-file", semantic_source, "--package", "pkg", "--module", "sample.math"]
+        val semantic_args = semantic_source_args.merge(["--revision", revision])
+        val semantic_receipt_path = receipt_path + ".semantic"
+        val semantic_manual = out_dir_a + "/01_unit/app/spipe_docgen/spec_kw_line_spec.md"
+        if native_fs_exists(semantic_receipt_path):
+            file_delete(semantic_receipt_path)
+        expect(native_fs_write_string(semantic_source, semantic_body)).to_equal(true)
+        expect(run_spipe_docgen([source, "--output", out_dir_a, "--no-index",
+            "--provenance-receipt", semantic_receipt_path].merge(semantic_args))).to_equal(0)
+        val semantic_receipt = native_fs_read_string(semantic_receipt_path)
+        val semantic_manual_sha = file_hash_sha256(semantic_manual) ?? ""
+        expect(native_fs_read_string(semantic_manual)).to_start_with("<!-- semantic-source-revision-sha256: {revision} -->\n")
+        expect(semantic_manual_sha.len()).to_equal(64)
+        expect(semantic_receipt).to_contain(" --source-file {semantic_source} --package pkg --module sample.math --revision {revision}\n")
+        expect(semantic_receipt).to_contain("\nmanual_path={semantic_manual}\nmanual_sha256={semantic_manual_sha}\n")
+
+        step("Refuse a semantic source alias, malformed digest, or stale revision before publishing")
+        expect(run_spipe_docgen([source, "--output", out_dir_a, "--no-index",
+            "--provenance-receipt", semantic_source].merge(semantic_args))).to_equal(1)
+        expect(native_fs_read_string(semantic_source)).to_equal(semantic_body)
+        val malformed_args = semantic_source_args.merge(["--revision", "bad-hash"])
+        expect(run_spipe_docgen([source, "--output", out_dir_a, "--no-index",
+            "--provenance-receipt", semantic_receipt_path].merge(malformed_args))).to_equal(1)
+        expect(native_fs_write_string(semantic_source, semantic_body + "# later edit\n")).to_equal(true)
+        expect(run_spipe_docgen([source, "--output", out_dir_a, "--no-index",
+            "--provenance-receipt", semantic_receipt_path].merge(semantic_args))).to_equal(1)
+        expect(native_fs_read_string(semantic_receipt_path)).to_equal(semantic_receipt)
+        expect(file_hash_sha256(semantic_manual) ?? "").to_equal(semantic_manual_sha)
