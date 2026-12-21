@@ -195,13 +195,23 @@ and `p.move_by(1, 2)` to update a mutable instance.
 
 ## Functions
 
+The last expression can supply the return value. A function that only
+prints can omit a return type.
+
+```sdoctest:tag=example-function-forms
+>>> fn square(x: i64) -> i64:
+...     x * x
+>>> print square(6)
+36
+>>> fn greet(name: text):
+...     print "Hello, {name}!"
+>>> greet("Ada")
+Hello, Ada!
+```
+
+This illustrative `Result` excerpt shows an early error return.
+
 ```simple:skip
-fn square(x: i64) -> i64:
-    x * x                             # Implicit return (last expression)
-
-fn greet(name: text):
-    print "Hello, {name}!"            # No return type = void
-
 fn divide(a: i64, b: i64) -> Result<i64, text>:
     if b == 0:
         return Err("division by zero")
