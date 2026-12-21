@@ -512,7 +512,7 @@ async function main() {
       out.move_payload.window_id_hint === 'win1' &&
       out.move_payload.source === 'native_event' &&
       Array.isArray(out.event_sequence) &&
-      out.event_sequence.join(',') === 'host_wm_pointer:down,window_cmd:focus,window_cmd:move,window_cmd:title_command,window_cmd:maximize,input_event:text_input,input_event:pointer_down,input_event:pointer_up' &&
+      out.event_sequence.join(',') === 'host_wm_pointer:down,window_cmd:focus,host_wm_pointer:move,window_cmd:move,host_wm_pointer:up,window_cmd:title_command,window_cmd:maximize,input_event:text_input,input_event:pointer_down,input_event:pointer_up' &&
       out.move_payload.x === expectedMoveX &&
       out.move_payload.y === expectedMoveY &&
       out.title_text === 'Terminal' &&
