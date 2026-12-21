@@ -29,6 +29,17 @@ cat >"$work/child.sh" <<'CHILD'
 set -eu
 . "$2/scripts/bootstrap/bootstrap-verification-campaign.shs"
 bootstrap_verification_campaign_child "$1" || exit 86
+if [ "${3:-}" = no-dispatch ]; then
+  : >"$1/summary.env"
+  sleep 20
+  exit 0
+fi
+bootstrap_verification_campaign_note_dispatch compiler_cli_build
+printf 'task=compiler_cli_build|result=PASS|status=0\n' >"$1/summary.env"
+bootstrap_verification_campaign_note_dispatch test_runner_build
+if bootstrap_verification_campaign_note_dispatch '../../unsafe'; then exit 87; fi
+# A worker interrupted before publishing cannot displace the last full entry.
+printf 'partial' >"${BOOTSTRAP_VERIFY_CAMPAIGN_TOKEN%/*}/dispatch.incomplete"
 printf 'one\ntwo\nthree\n' >"$1/module-compile-inventory.txt"
 mkdir -p "$1/module-diagnostics/attempt.current/000" "$1/module-diagnostics/attempt.current/001"
 printf 'one\n' >"$1/module-diagnostics/attempt.current/000/entry"
@@ -39,12 +50,25 @@ CHILD
 status=0
 bootstrap_verification_campaign_run 3 "$work/reused" "$work/child.sh" "$repo/scripts/bootstrap" "$work/reused" "$repo" >"$work/campaign.log" 2>&1 || status=$?
 [ "$status" = 124 ] || fail "deadline-status-$status"
-for expected in campaign_module_started=2 campaign_module_terminal=1 campaign_module_interrupted=1 campaign_module_unstarted=1; do
+for expected in campaign_module_started=2 campaign_module_terminal=1 campaign_module_interrupted=1 campaign_module_unstarted=1 \
+    campaign_last_dispatched_task=test_runner_build campaign_last_dispatched_task_log=logs/test_runner_build.log \
+    'task=compiler_cli_build|result=PASS|status=0'; do
   grep -qx "$expected" "$work/reused/summary.env" || fail "$expected"
 done
+awk '
+  /^task=campaign_deadline\|result=TIMEOUT\|status=124\|/ { timeout_row = NR }
+  /^overall=FAIL$/ { overall_row = NR }
+  /^campaign_last_dispatched_task=test_runner_build$/ { diagnostic_row = NR }
+  END { exit !(timeout_row && timeout_row < overall_row && overall_row < diagnostic_row) }
+' "$work/reused/summary.env" || fail optional-dispatch-preceded-timeout-verdict
+if grep -q '^task=test_runner_build|' "$work/reused/summary.env"; then fail dispatch-is-not-terminal; fi
 [ "$(cat "$work/reused/module-diagnostics/attempt.prior/000/row")" = PASS ] || fail retained-evidence-mutated
 if bootstrap_verification_campaign_child "$work/reused"; then fail returned-owner-still-active; fi
+status=0
+bootstrap_verification_campaign_run 3 "$work/reused" "$work/child.sh" "$repo/scripts/bootstrap" "$work/reused" "$repo" no-dispatch >"$work/no-dispatch.log" 2>&1 || status=$?
+[ "$status" = 124 ] || fail "no-dispatch-status-$status"
+if grep -q '^campaign_last_dispatched_task' "$work/reused/summary.env"; then fail inherited-prior-dispatch; fi
 for receipt in "$work/reused"/campaign.*/process.env; do
   grep -qx 'quiescent=1' "$receipt" || fail descendants-not-quiescent
 done
-echo 'PASS: retained attempts excluded; live token admitted; expired, dead and completed owner tokens rejected; deadline descendants quiescent'
+echo 'PASS: retained attempts excluded; live token admitted; expired, dead and completed owner tokens rejected; deadline descendants quiescent; latest dispatch retained without a terminal row'
