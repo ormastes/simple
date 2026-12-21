@@ -29,6 +29,10 @@ function requireThat(condition, message) {
     if (!condition) throw new Error(message);
 }
 
+function portable(filename) {
+    return filename.replaceAll('\\', '/');
+}
+
 function statIfPresent(filename) {
     try {
         return fs.lstatSync(filename);
@@ -278,10 +282,10 @@ function qualify(args) {
     const workerArgs = [SCRIPT, 'worker', '--compiler', COMPILER, '--compiler-sha', args['compiler-sha'],
         '--runtime', path.resolve(args.runtime), '--archiver', archive.archiver, '--archiver-sha', sha256File(archive.archiver)];
     for (const key of ['tools', 'snapshot', 'ar', 'linker']) workerArgs.push(`--${key}`, local[key], `--${key}-sha`, args[`${key}-sha`]);
-    checked([local.writer, '--job-from-inventory', local.template, node, stage, TASK, 'native', BUNDLE, 'inputs.txt',
+    checked([local.writer, '--job-from-inventory', portable(local.template), portable(node), portable(stage), TASK, 'native', BUNDLE, 'inputs.txt',
         '--memory-limit-bytes', args['memory-bytes'], '--links-inventory', 'links.txt', '--work-timeout-ms',
-        String(Number(args['timeout-seconds']) * 1000), '--manifest', manifest, '--', ...workerArgs], { stdio: 'inherit' });
-    const options = ['--manifest', manifest, '--state', state, '--source-root', stage, '--output-root', published];
+        String(Number(args['timeout-seconds']) * 1000), '--manifest', portable(manifest), '--', ...workerArgs], { stdio: 'inherit' });
+    const options = ['--manifest', portable(manifest), '--state', portable(state), '--source-root', portable(stage), '--output-root', portable(published)];
     const manifestDigest = sha256File(regular(manifest));
     if (capacity) options.push(...capacity.options);
     checked([local.runner, 'run', ...options], { stdio: 'inherit' });
