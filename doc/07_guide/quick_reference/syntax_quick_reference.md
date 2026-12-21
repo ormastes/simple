@@ -406,6 +406,18 @@ are never collapsed.
 
 ### Raw Strings (No Interpolation)
 
+In this interpreter example, the raw string keeps the braces and variable name
+literal. [String interpolation SSpec](../../../test/01_unit/compiler/interpreter/string_interpolation_spec.spl)
+
+```sdoctest:tag=example-raw-string-no-interpolation
+>>> val value = 7
+>>> val raw = r"{value}"
+>>> print raw
+{value}
+```
+
+These excerpts show literal backslashes and multiline forms.
+
 ```text
 # Raw text is r"..." (single quotes are char-only, see Text Indexing and ADR-005)
 val regex = r"[a-z]+\d{2,3}"        # No escaping needed

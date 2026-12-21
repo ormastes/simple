@@ -93,6 +93,11 @@ passed all 28 controls at `de1d9a9cc3c8`. Its final freshness check refused the
 candidate because the release base advanced during validation. The separate
 [offline workflow](https://github.com/ormastes/simple/actions/runs/50687036783)
 passed all 11 intake controls at `fa480e5b57aa`.
+Two later hosted release PRs each passed traceability, the full seal step,
+evidence-digest checks and all 120 fast-gate rows. The final freshness step
+exited `1` because the release tip had advanced past the first parent of each
+checked merge. The exact candidates, landed trees, log digests and replay
+commands are recorded with the [hosted stale-base evidence](../../08_tracking/evidence/langref_hosted_stale_base_2026-12-21.md).
 Native typed API acceptance requires its own evidence. Qualifying a distinct
 PR or merge-group revision still requires a protected control workflow and
 candidate execution without repository credentials.
@@ -510,6 +515,42 @@ The raw simulator log SHA-256 is
 The replay script and `receipt.sdn` SHA-256 values are
 `e8e55440be89d90b937c41143c3bd928d69c6e62cba1bc6fddecc3db1fea3e46` and
 `317ea978d9c00d8d229fef8f027afb3ee8c69a6ec731046af1177a8c098d83e0`.
+
+### Linux RV32 BSCANE2 tunnel RTL simulation
+
+The stock VHDL-08 test at release source
+`6d38d5c2f1835695f4c2a88571928c8a16939172` drove a simulated BSCANE2
+USER port through the production tunnel bridge and inner JTAG TAP.
+Its 32-bit IDCODE comparison passed with `0x15350067`, and GHDL
+finished at simulated 23,820 ns. The stock analyze, elaborate and
+simulate command took 4.63 s and 464,708 KiB peak RSS.
+
+The simulated primitive supplies the transport input. This run
+checks the RTL tunnel's IDCODE round trip. OpenOCD/Vivado interop,
+board JTAG, hart debug over this tunnel and firmware remain separate
+qualification gates.
+
+[BSCANE2 replay and recorded outputs](../../08_tracking/evidence/langref_bscane2_rtl_2026-12-21.md)
+
+### Linux GDB hardware-step replay through OpenOCD and GHDL
+
+Real GDB and OpenOCD drove the stock debug path to a simulated
+RV32 execution core at candidate
+`bed0e10466f8fe3d64e126720ac1da1b9facb82f`. The working runner
+uses an explicit loopback address. The hardware step advanced
+the PC from `0x80000004` to `0x80000008`, and the real
+register path returned x10 = 42 and x1 = 7. The stock command
+exited zero in 22.23 s with 464,048 KiB peak RSS.
+
+The stricter evidence wrapper returned 1 because GDB reported
+an initial attach PC of zero. GDB also returned 1 when its native
+RSP single-step could not insert a breakpoint, and the clean
+scripted detach marker was absent. The evidence covers the two
+hardware-monitor steps and register path in this simulation.
+General debugger-session behavior, physical boards and firmware
+require separate qualification.
+
+[GDB/OpenOCD command and both attempt receipts](../../08_tracking/evidence/langref_gdb_openocd_hart_2026-12-21.md)
 
 ### RV64 OpenSBI firmware handover in QEMU
 
@@ -944,6 +985,24 @@ and manifest SHA-256 is `2c60b7ea03095dbfbfae2c0c7929dbaa118a6e45973b56a6ac4aa8d
 This is direct debug-module and RV32 hart RTL simulation with a deterministic
 instruction fixture. The integrated raw TAP, debugger clients, board, and
 firmware each have separate qualification scope.
+
+### Linux RISC-V debug System Bus Access RTL simulation
+
+The stock `tb_sba` fixture at
+`941f11bc56697938409922001af1bf1b3ae734ab` drove the production
+DMI bus and debug-module RTL against a System Bus Access memory
+model. It verified 64-bit reads, isolated 32-bit writes, address
+increments, read-on-data, and sticky errors with write-one-to-clear
+recovery. A write attempted during a busy read was dropped, and
+the fixture verified that the read and memory were unchanged.
+
+All six SBA checkpoints passed. GHDL finished at simulated
+2,675 ns with exit 0. Analysis, elaboration and simulation took
+1.88 s wall time and 12,308 KiB peak RSS. Serial TAP framing,
+debugger clients, physical boards and firmware require separate
+qualification.
+
+[Stage 5 SBA replay and raw outputs](../../08_tracking/evidence/langref_riscv_sba_rtl_2026-12-21.md)
 
 ### Windows tiny RV32 BRAM and ramdisk simulation
 

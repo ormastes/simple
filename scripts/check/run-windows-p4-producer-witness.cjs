@@ -32,11 +32,19 @@ function digest(value) {
 }
 
 function physical(input, directory = false) {
-    demand(/^[a-z]:[\\/]/i.test(input), 'expected a drive-absolute Windows path: ' + input);
+    const isAbsolute = process.platform === 'win32'
+        ? /^[a-z]:[\\/]/i.test(input)
+        : path.isAbsolute(input);
+    demand(isAbsolute, process.platform === 'win32'
+        ? 'expected a drive-absolute Windows path: ' + input
+        : 'expected an absolute path: ' + input);
     const file = fs.realpathSync(input);
     const stat = fs.lstatSync(input);
+    const matches = process.platform === 'win32'
+        ? path.resolve(input).toLowerCase() === file.toLowerCase()
+        : path.resolve(input) === file;
     demand(!stat.isSymbolicLink() && (directory ? stat.isDirectory() : stat.isFile())
-        && path.resolve(input).toLowerCase() === file.toLowerCase(), 'unusable or aliased input: ' + input);
+        && matches, 'unusable or aliased input: ' + input);
     return file;
 }
 
@@ -46,6 +54,10 @@ function pin(file, expected) {
 
 function posix(file) {
     return '/' + file[0].toLowerCase() + file.slice(2).replaceAll('\\', '/');
+}
+
+function nativeSlashes(file) {
+    return file.replaceAll('\\', '/');
 }
 
 function privateSibling(parent, roots) {
@@ -61,7 +73,7 @@ function processEnvironment(sourceEnv = process.env) {
     const env = {};
     for (const [name, value] of Object.entries(sourceEnv)) {
         const key = name.toUpperCase();
-        if (!/^(SIMPLE_|BOOTSTRAP_|NODE_|STAGE3_|LLVM_|DOTNET_|CORECLR_|COMPLUS_|COR_|PSMODULEPATH$|POWERSHELL_|PSEXECUTIONPOLICYPREFERENCE$|BASH_ENV$|BASH_FUNC_|ENV$|BASHOPTS$|SHELLOPTS$|PERL5OPT$|PERL5LIB$|PERLLIB$|CDPATH$|CLANG_CONFIG_|CPATH$|C_INCLUDE_PATH$|CPLUS_INCLUDE_PATH$|OBJC_INCLUDE_PATH$|COMPILER_PATH$|GCC_EXEC_PREFIX$|SDKROOT$|LIBRARY_PATH$|CFLAGS$|CPPFLAGS$|LDFLAGS$|MSYS2_ARG_CONV_EXCL$|MSYS2_ENV_CONV_EXCL$|CL$|_CL_$|CC$|CXX$|LINK$|_LINK_$)/.test(key)
+        if (!/^(SIMPLE_|BOOTSTRAP_|NODE_|STAGE3_|LLVM_|DOTNET_|CORECLR_|COMPLUS_|COR_|PSMODULEPATH$|POWERSHELL_|PSEXECUTIONPOLICYPREFERENCE$|BASH_ENV$|BASH_FUNC_|ENV$|BASHOPTS$|SHELLOPTS$|PERL5OPT$|PERL5LIB$|PERLLIB$|CDPATH$|CLANG_CONFIG_|CPATH$|C_INCLUDE_PATH$|CPLUS_INCLUDE_PATH$|OBJC_INCLUDE_PATH$|COMPILER_PATH$|GCC_EXEC_PREFIX$|SDKROOT$|LIBRARY_PATH$|CFLAGS$|CPPFLAGS$|LDFLAGS$|LLD_REPRODUCE$|MSYS2_ARG_CONV_EXCL$|MSYS2_ENV_CONV_EXCL$|CL$|_CL_$|CC$|CXX$|LINK$|_LINK_$)/.test(key)
             && !/^(GIT_|GIT$)/.test(key)) env[key] = value;
     }
     return env;
@@ -205,14 +217,19 @@ function writeTerminal(file, fields) {
 
 function verifyProductLinkEvidence(root, role, output, outputSha, linkerSha) {
     demand(['simple', 'simple_test_runner', 'simple_build_runner'].includes(role), 'unknown Windows link evidence role');
+    demand(/^[0-9a-f]{64}$/.test(linkerSha), 'invalid linker SHA-256: ' + role);
     const archive = physical(path.join(root, role + '.tar'));
     const map = physical(archive + '.map');
     const receipt = physical(archive + '.receipt');
+    const outputFile = physical(output);
+    const normalize = value => (process.platform === 'win32' ? value.toLowerCase() : value);
+    demand(![archive, map, receipt].some(file => normalize(file) === normalize(outputFile)),
+        'Windows link capsule output overlaps capsule file: ' + role);
     for (const file of [archive, map]) {
         demand(fs.statSync(file).size > 0, 'empty Windows link capsule: ' + file);
     }
     demand(fs.statSync(receipt).size <= 1024, 'oversized Windows link capsule receipt: ' + role);
-    pin(output, outputSha);
+    pin(outputFile, outputSha);
     const archiveSha = sha(archive);
     const mapSha = sha(map);
     const raw = fs.readFileSync(receipt);
@@ -367,7 +384,7 @@ function witness(config) {
             ['SIMPLE_MEM_GUARD_SCRIPT', 'SIMPLE_NATIVE_LINK_REPRODUCE_PATH'].includes(name.toUpperCase())),
         'link capture requires an unused bootstrap guard slot and no global link reproduce path');
         fs.mkdirSync(linkEvidenceRoot);
-        buildEnv.SIMPLE_P4_LINK_CAPTURE_ROOT = posix(physical(linkEvidenceRoot, true));
+        buildEnv.SIMPLE_P4_LINK_CAPTURE_ROOT = nativeSlashes(physical(linkEvidenceRoot, true));
         bootstrapArgs.push('--mem-guard=' + posix(physical(path.join(checkout, linkHook))));
     }
     const scriptPath = posix(path.join(checkout, script));
@@ -535,7 +552,7 @@ function main(argv) {
     witness(values);
 }
 
-module.exports = { phase3Origin, verifyTerminalTrace, writeTerminal, verifyExpectedSnapshot, verifyInputIndex, verifyX64Pe, processEnvironment, verifyProductLinkEvidence };
+module.exports = { phase3Origin, verifyTerminalTrace, writeTerminal, verifyExpectedSnapshot, verifyInputIndex, verifyX64Pe, processEnvironment, verifyProductLinkEvidence, nativeSlashes };
 
 if (require.main === module) {
     try {
