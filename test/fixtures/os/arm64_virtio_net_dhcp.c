@@ -74,6 +74,8 @@ static int exchange(int expected) {
 
 void probe(void) {
     if (rt_arm64_virtio_net_init() != 0) return;
+    if (rt_arm64_virtio_net_recv((long)reply, sizeof(reply)) != 0) return;
+    serial("RX EMPTY\n");
     discover();
     if (!exchange(2)) return;
     serial("DHCP OFFER 10.0.2.15\n");
