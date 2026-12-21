@@ -307,8 +307,12 @@ function verifyFocused(bundle, scope, stage, out) {
                 && read(name + '.entered') === 'entered'
                 && equalLines(lines(read(name + '.run.log')), ['queue 7 64']), name + ': invalid positive control');
         } else {
-            insist(!log.includes('[file-workers]') && log.includes('[file-worker] aggregate failure ')
-                && log.includes('; link blocked'), name + ': expected blocked native link');
+            const failures = log.split('\n').filter(line => line.startsWith('[file-worker] aggregate failure'));
+            // focusedStatus already requires compile exit=1. The pool must
+            // report the same exit for a module failure with no blocker.
+            const rejectedModule = /^\[file-worker\] aggregate failure exit=1 failed_modules=[1-9][0-9]* blocked=; link blocked(?![\s\S])/;
+            insist(!log.includes('[file-workers]') && failures.length === 1 && rejectedModule.test(failures[0]),
+                name + ': expected one native module rejection with no infrastructure blocker');
         }
     }
     focusedGuard(stage, scope, '--audit', forward(out));
