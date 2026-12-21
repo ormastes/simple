@@ -1,0 +1,135 @@
+#!/bin/sh
+# Source-free isolation observation. The caller selects a trusted local image.
+# A writable cgroup control file does not prove delegated BuildRunner capacity.
+set -eu
+
+if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
+    echo "usage: $0 sha256:LOCAL_IMAGE_ID [--fixture-credential]" >&2
+    exit 2
+fi
+image=$1
+mode=observation
+case "${2:-}" in
+    '') ;;
+    --fixture-credential) mode=synthetic_credential ;;
+    *) exit 2 ;;
+esac
+case "$image" in sha256:*) image_hex=${image#sha256:} ;; *) exit 2 ;; esac
+case "$image_hex" in ''|*[!0-9a-f]*) exit 2 ;; esac
+[ "${#image_hex}" -eq 64 ] || exit 2
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
+unset HOST_SHS_LOADED DOCKER_HOST DOCKER_CONTEXT
+source_path=scripts/check/check-release-pr-runner-isolation.shs
+source_commit=$(git --no-replace-objects -C "$root" rev-parse --verify HEAD)
+for input in "$source_path" scripts/lib/host.shs; do
+    blob=$(git --no-replace-objects -C "$root" rev-parse --verify "$source_commit:$input")
+    if [ "$(git -C "$root" hash-object --no-filters "$root/$input")" != "$blob" ]; then
+        echo "runner isolation source differs from HEAD: $input" >&2
+        exit 2
+    fi
+done
+. "$root/scripts/lib/host.shs"
+_host_dry=0
+source_digest=$(host_sha256_file "$root/$source_path")
+engine_version=unavailable
+platform=unavailable
+cgroup_control=not_observed
+
+receipt() {
+    cat <<EOF
+release_pr_runner_isolation:
+  schema: simple-release-pr-runner-isolation-v1
+  scope: source-free
+  probe_mode: $mode
+  source_commit: "$source_commit"
+  source_script_sha256: "$source_digest"
+  runner_engine: docker
+  engine_version: "$engine_version"
+  image_id: "$image"
+  image_platform: "$platform"
+  result: $1
+  reason: $2
+  cgroup_control: $cgroup_control
+  build_execution: none
+  qualification_credit: false
+EOF
+}
+
+if ! endpoint=$(docker context inspect default --format '{{.Endpoints.docker.Host}}' 2>/dev/null); then
+    receipt blocked local_docker_unavailable
+    exit 2
+fi
+case "$endpoint" in
+    unix:///var/run/docker.sock|npipe:////./pipe/docker_engine) ;;
+    *) receipt blocked local_docker_endpoint_required; exit 2 ;;
+esac
+export MSYS2_ARG_CONV_EXCL='*'
+if ! reported=$(docker --host "$endpoint" version --format '{{.Server.Version}}' 2>/dev/null); then
+    receipt blocked local_docker_unavailable
+    exit 2
+fi
+case "$reported" in ''|*[!0-9A-Za-z.+_-]*) receipt blocked invalid_engine_version; exit 2 ;; esac
+engine_version=$reported
+if ! observed=$(docker --host "$endpoint" image inspect "$image" --format '{{.Id}} {{.Os}}/{{.Architecture}}' 2>/dev/null); then
+    receipt blocked pinned_image_missing
+    exit 2
+fi
+case "$observed" in
+    "$image linux/amd64"|"$image linux/arm64") platform=${observed#* } ;;
+    *) receipt blocked pinned_linux_image_required; exit 2 ;;
+esac
+
+# The container has no mounts, external network, supplied credentials, or
+# candidate source. Only this probe is passed to the pinned image's shell.
+probe=$(cat <<'PROBE'
+reject() { printf '%s\n' "$1"; exit 2; }
+environment=$(env) || reject environment_unavailable
+match=0
+printf '%s\n' "$environment" | grep -qE '^(GH_TOKEN|GH_ENTERPRISE_TOKEN|GITHUB_TOKEN|GITHUB_ENTERPRISE_TOKEN|ACTIONS_RUNTIME_TOKEN|ACTIONS_ID_TOKEN_REQUEST_TOKEN|SSH_AUTH_SOCK|GIT_ASKPASS|DOCKER_HOST)=' || match=$?
+case "$match" in
+    0) reject credential_present ;;
+    1) ;;
+    *) reject environment_unavailable ;;
+esac
+for socket in /var/run/docker.sock /run/docker.sock /run/podman/podman.sock /run/user/*/podman/podman.sock; do
+    if [ -e "$socket" ] || [ -L "$socket" ]; then reject host_socket_present; fi
+done
+for directory in /workspace /github/workspace "${GITHUB_WORKSPACE:-/workspace}"; do
+    if [ -w "$directory" ]; then reject workspace_writable; fi
+done
+set -- /sys/class/net/*
+[ "$#" -eq 1 ] && [ "$1" = /sys/class/net/lo ] || reject non_loopback_interface
+case "$(stat -fc %T /sys/fs/cgroup 2>/dev/null)" in
+    cgroup2fs)
+        if [ -w /sys/fs/cgroup/cgroup.subtree_control ]; then
+            echo cgroup2_control_file_writable
+        else
+            echo cgroup2_control_file_unwritable
+        fi ;;
+    *) echo cgroup2_unavailable ;;
+esac
+PROBE
+)
+set -- --rm --pull never --network none --read-only --cap-drop ALL \
+    --security-opt no-new-privileges --user 65534:65534 --entrypoint /bin/sh
+if [ "$mode" = synthetic_credential ]; then
+    set -- "$@" --env GITHUB_TOKEN=release-isolation-synthetic-marker
+fi
+rc=0
+observation=$(docker --host "$endpoint" run "$@" "$image" -ec "$probe" 2>/dev/null) || rc=$?
+case "$rc:$observation" in
+    0:cgroup2_control_file_writable|0:cgroup2_control_file_unwritable|0:cgroup2_unavailable)
+        cgroup_control=$observation
+        if [ "$mode" = synthetic_credential ]; then
+            receipt fail synthetic_credential_admitted
+            exit 2
+        fi
+        receipt pass isolation_observed ;;
+    2:environment_unavailable|2:credential_present|2:host_socket_present|2:workspace_writable|2:non_loopback_interface)
+        receipt fail "$observation"
+        exit 2 ;;
+    *)
+        receipt blocked container_probe_unavailable
+        exit 2 ;;
+esac
