@@ -340,6 +340,31 @@ The `arm64-ram-fd-1ef7/receipt.sdn` SHA-256
 `279e6699073fcea2e0628dc0e1ed0f0a27ffb3d589e2769314b6d82371a5e5f5`
 binds the source archive, toolchain, ELF, serial log, and exit status.
 
+### ARM64 EL0 mapping exhaustion QEMU evidence
+
+The stock C and assembly fixture at release commit
+`f1b0aa8e16fa23995841a4e31bf532fc81039c9a` passed on the AArch64 `virt`
+Cortex-A57 target with Clang and LLD 18.1.3 and QEMU 8.2.2. It issued four
+EL0 `mmap` calls. The two-page allocation returned `-ENOMEM` and preserved
+allocation state under both pool and page-table exhaustion. The immediately
+following one-page request succeeded in each case. The guest emitted
+`ARM64_MMAP_POOL_EXHAUSTION_OK` and `ARM64_MMAP_TABLE_EXHAUSTION_OK`, and the
+gate exited 0. This covers the standalone QEMU fixture.
+
+```sh
+PATH=/usr/lib/llvm-18/bin:/usr/bin:/bin OUT_DIR="$arm_evidence" TMPDIR="$private_tmp" \
+  CLANG=/usr/bin/clang QEMU_SYSTEM_AARCH64=/usr/bin/qemu-system-aarch64 \
+  sh scripts/check/check-simpleos-arm64-mmap-exhaustion.shs
+```
+
+The ELF SHA-256 was
+`61c4fd5d965943b7830b53f704697657767a6a5ee3b50a21f38c4a9b7dbaf369`.
+The serial log SHA-256 was
+`4535b3328130657ab8f9d477053d3ef5422f12e600d9eba650b815892682337e`.
+The `arm64-mmap-f1b0/receipt.sdn` SHA-256
+`e70bedfc464a4db41478f7bc0afadf0f3a8455e2ba055446001e65024cef14f7`
+binds the source archive, toolchain, ELF, serial log, and result.
+
 ### Windows compact callback measurement (v2)
 
 On a quiet Windows host, open a fresh PowerShell session for each admitted Phase 4 full CLI. Check the CLI digest against its admission record before running the harness.
