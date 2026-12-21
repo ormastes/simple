@@ -4,7 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-Status: VERIFICATION_PENDING (P3) — 2026-12-20 rel100-bug-lane-3: all four layout lanes unified onto canonical `common.layout.box_model.BoxModel`
+Status: CLOSED (P3) — 2026-12-21 wave-n2: all four layout lanes unified onto canonical `common.layout.box_model.BoxModel`; 9/9 layout specs (51/51) and 5/5 downstream consumer specs (12/12) passed on frozen seed
 **Severity:** low (no live defect), medium as a defect-hiding surface
 
 ## Symptom
@@ -152,3 +152,13 @@ partially resolved (name collision removed); spacing-record duplication remainde
   - `test/01_unit/lib/blink/block_flow_spec.spl`: 7/7
   - `test/01_unit/app/ui.chromium/text_metrics_spec.spl`: 5/5 `BeLayoutBox`/`layout_text`/`paint_layout_box` examples passed (7 unrelated SFFI TTF/serif font-path failures on Linux aarch64).
 - **Status:** `verification_pending` pending PR merge/Neon review and downstream consumer sweep (`ui.chromium`, `simple_browser_page`, `os/compositor/browser_backend.spl`). Linked TODO `#1423` remains open in `todo_db.sdn`.
+
+---
+
+## 2026-12-21 Wave N2 — Verified and Closed (`CLOSED (P3)`)
+
+- **Base / seed:** `04dc9bed529771fc80356190a9f4af5b0a2c8e00`, frozen seed `sha256: 5b3c5511236a3f60a3caec7f59bf201ce0104e9a53eca1de0ca89ad5de1f602a` (`linux_aarch64`, `--mode=interpreter`).
+- **Layout specs (9/9 specs, 51/51 examples, rc=0):** `box_types_spec` 4/4, `layout_box_spec` 4/4, `layout_core_spec` 2/2, `layoutbox_spacing_guard_spec` 7/7, `layout_box_coverage_closure_spec` 5/5, `layout_box_stored_geometry_spec` 6/6, `layout_box_content_contract_spec` 7/7, `box_model_spec` 9/9, `block_flow_spec` 7/7.
+- **Downstream consumer sweep:** Zero stale `BoxModel`/`LayoutBox` breakages in `src/app/ui.chromium`, `src/app/ui.browser`, `src/os/compositor`, `src/lib/blink`, `src/lib/common/render_scene`, `src/lib/gc_async_mut/gpu/browser_engine`, `src/lib/gc_async_mut/web/simple_browser_page.spl`. Passing downstream specs (12/12, rc=0): `browser_page_loader_spec` 3/3, `browser_backend_css_pixel_route_spec` 1/1, `browser_backend_runtime_queue_spec` 1/1, `simple_browser_page_form_helpers_spec` 3/3, `simple_browser_page_spec` 4/4.
+- **Unrelated pre-existing issues observed:** `text_metrics_spec` 7/14 (host serif font selection / pixel path assertions), `browser_backend_pixel_paths_spec` timeout at 60s (`rc=124`), `ui_browser_log_modes_spec` & `ui_chromium_log_modes_spec` exit 127 (missing `bin/simple` in worktree).
+- **Evidence:** `doc/08_tracking/evidence/wave_n2_p2_p3_seed_vp_2026-12-21.md`. Linked TODO `#1423` is owned by Lane N3 and was not edited here.
