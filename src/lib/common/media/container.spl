@@ -777,6 +777,108 @@ pub struct BmffBox:
 pub struct BmffDecodeTime:
     track_ticks: i64
 
+pub struct BmffTrackId:
+    value: i64
+
+pub struct BmffFileOffset:
+    value: i64
+
+pub struct BmffSampleDescriptionIndex:
+    value: i64
+
+pub struct BmffSampleDuration:
+    track_ticks: i64
+
+pub struct BmffSampleSize:
+    bytes: i64
+
+pub struct BmffSampleFlags:
+    bits: i64
+
+pub enum BmffFragmentDataBase:
+    Implicit
+    MovieFragment
+    Explicit(BmffFileOffset)
+
+pub enum BmffFragmentDuration:
+    FromSamples
+    Empty
+
+pub struct BmffTrackFragmentHeader:
+    track_id: BmffTrackId
+    data_base: BmffFragmentDataBase
+    duration: BmffFragmentDuration
+    sample_description_index: Option<BmffSampleDescriptionIndex>
+    default_sample_duration: Option<BmffSampleDuration>
+    default_sample_size: Option<BmffSampleSize>
+    default_sample_flags: Option<BmffSampleFlags>
+
+pub fn bmff_decode_tfhd(box: BmffBox) -> Result<BmffTrackFragmentHeader, text>:
+    """Decode a version 0 track fragment header without resolving its inherited defaults."""
+    val data = box.payload
+    if box.box_type != "tfhd" or data.len() < 8:
+        return Err("bmff: expected a complete tfhd header")
+    if data[0] != 0u8:
+        return Err("bmff: unsupported tfhd version")
+    val flags = _read_u32_be(data, 0)
+    if (flags & 0xFCFFC4) != 0:
+        return Err("bmff: unsupported tfhd flags")
+    val has_base_offset = (flags & 1) != 0
+    val default_base_is_moof = (flags & 0x020000) != 0
+    if has_base_offset and default_base_is_moof:
+        return Err("bmff: conflicting tfhd data base flags")
+    var expected_size: i64 = 8
+    if has_base_offset:
+        expected_size = expected_size + 8
+    for bit in [2, 8, 16, 32]:
+        if (flags & bit) != 0:
+            expected_size = expected_size + 4
+    if data.len() != expected_size:
+        return Err("bmff: invalid tfhd payload size for its flags")
+    val track_id = _read_u32_be(data, 4)
+    if track_id == 0:
+        return Err("bmff: tfhd track ID must be positive")
+
+    var cursor: i64 = 8
+    var data_base = BmffFragmentDataBase.Implicit
+    if has_base_offset:
+        if data[cursor] >= 128u8:
+            return Err("bmff: tfhd base data offset exceeds signed range")
+        data_base = BmffFragmentDataBase.Explicit(BmffFileOffset(value: _read_u64_be(data, cursor)))
+        cursor = cursor + 8
+    elif default_base_is_moof:
+        data_base = BmffFragmentDataBase.MovieFragment
+    var description: Option<BmffSampleDescriptionIndex> = None
+    var sample_duration: Option<BmffSampleDuration> = None
+    var sample_size: Option<BmffSampleSize> = None
+    var sample_flags: Option<BmffSampleFlags> = None
+    if (flags & 2) != 0:
+        val index = _read_u32_be(data, cursor)
+        if index == 0:
+            return Err("bmff: tfhd sample description index must be positive")
+        description = Some(BmffSampleDescriptionIndex(value: index))
+        cursor = cursor + 4
+    if (flags & 8) != 0:
+        sample_duration = Some(BmffSampleDuration(track_ticks: _read_u32_be(data, cursor)))
+        cursor = cursor + 4
+    if (flags & 16) != 0:
+        sample_size = Some(BmffSampleSize(bytes: _read_u32_be(data, cursor)))
+        cursor = cursor + 4
+    if (flags & 32) != 0:
+        sample_flags = Some(BmffSampleFlags(bits: _read_u32_be(data, cursor)))
+    var duration = BmffFragmentDuration.FromSamples
+    if (flags & 0x010000) != 0:
+        duration = BmffFragmentDuration.Empty
+    Ok(BmffTrackFragmentHeader(
+        track_id: BmffTrackId(value: track_id),
+        data_base: data_base,
+        duration: duration,
+        sample_description_index: description,
+        default_sample_duration: sample_duration,
+        default_sample_size: sample_size,
+        default_sample_flags: sample_flags
+    ))
+
 pub fn bmff_decode_tfdt(box: BmffBox) -> Result<BmffDecodeTime, text>:
     """Decode a track fragment's base decode time in that track's timescale."""
     if box.box_type != "tfdt":
