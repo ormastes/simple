@@ -101,7 +101,7 @@ fn _ledger_safe(value: text) -> bool:
             return false
     true
 
-fn _ledger_update(path: text, ns: text, event: [text]) -> Result<TraceArtifactEnsureResultV1, text>:
+fn _ledger_update(path: text, ns: text, event: [text], expected_path: text) -> Result<TraceArtifactEnsureResultV1, text>:
     if ns == "" or not _ledger_safe(ns):
         return Err("artifact: invalid namespace")
     for field in event:
@@ -132,6 +132,8 @@ fn _ledger_update(path: text, ns: text, event: [text]) -> Result<TraceArtifactEn
                 state = replayed.0
         journal = wire.slice(0, wire.byte_len() - footer.byte_len())
     val applied = _apply_event(state, event)?
+    if expected_path != "" and expected_path != applied.1.canonical_path:
+        return Err("artifact: expected path mismatch")
     if applied.1.status != "existing":
         val next_wire = journal + "    \"" + event.join("\", \"") + "\"\n" + footer
         if next_wire.byte_len() > limit:
@@ -146,6 +148,29 @@ fn _ledger_update(path: text, ns: text, event: [text]) -> Result<TraceArtifactEn
     if not directory_fsync(directory):
         return Err("artifact: directory sync failed, retry the same request")
     Ok(applied.1)
+
+fn _expected_path_option(args: [text]) -> Result<text, text>:
+    val value_options = ["--ledger", "--ns", "--feature", "--kind", "--owner",
+        "--purpose", "--request-key", "--mode", "--id"]
+    var expected = ""
+    var i = 1
+    while i < args.len():
+        val option = args[i]
+        i = i + 1
+        if option.starts_with("--expected-path="):
+            return Err("artifact: use --expected-path PATH")
+        if option == "--expected-path":
+            if expected != "":
+                return Err("artifact: duplicate expected path")
+            if i >= args.len() or args[i] == "" or args[i].starts_with("--"):
+                return Err("artifact: --expected-path requires a path")
+            expected = args[i]
+            i = i + 1
+        elif value_options.contains(option):
+            if i < args.len() and (args[i] == "--expected-path" or args[i].starts_with("--expected-path=")):
+                return Err("artifact: --expected-path cannot be a value for " + option)
+            i = i + 1
+    Ok(expected)
 
 fn _execute_artifact(args: [text]) -> Result<TraceArtifactEnsureResultV1, text>:
     val ns = _flag_value(args, "--ns", "QUEUE")
@@ -169,13 +194,16 @@ fn _execute_artifact(args: [text]) -> Result<TraceArtifactEnsureResultV1, text>:
             path = _flag_value(args, "--ledger", "")
             if path == "" or path.starts_with("--"):
                 return Err("artifact: --ledger requires a path")
+    val expected_path = _expected_path_option(args)?
+    if expected_path != "" and (path == "" or args[0] != "ensure"):
+        return Err("artifact: --expected-path requires ensure with --ledger")
     if path == "":
         val once = _apply_event(spipe_allocator_new_v1(ns, 42), event)?
         return Ok(once.1)
     val lock_path = path + ".lock"
     if not file_create_excl(lock_path, "spipe artifact ledger\n"):
         return Err("artifact: ledger busy or lock unavailable")
-    val result = _ledger_update(path, ns, event)
+    val result = _ledger_update(path, ns, event, expected_path)
     if not file_delete(lock_path):
         return Err("artifact: ledger lock cleanup failed")
     result
@@ -183,6 +211,7 @@ fn _execute_artifact(args: [text]) -> Result<TraceArtifactEnsureResultV1, text>:
 pub fn run_spipe_artifact_ensure_cli_v1(args: [text]) -> i64:
     if args.len() == 0:
         print "Usage: spipe artifact ensure|settle [--ledger PATH] [--ns NS]"
+        print "       ensure with --ledger also accepts [--expected-path PATH]"
         return 1
     match _execute_artifact(args):
         case Ok(res):
