@@ -91,6 +91,43 @@ Both mutations returned exit 1. Changing `q.infoLen + 1` to `q.infoLen` failed `
 
 ### RV32 NVMe BRAM RTL analysis
 
+The J08 reduced-domain projection uses the real RV32 GHDL waveform. From the
+exact source checkout, run `node scripts/fpga/check-rv32-nvme-opcode-wave.cjs
+--output build/j08-wave --ghdl <ghdl> --ghwdump <ghwdump>` using programs from
+the same GHDL installation and a fresh output directory. The receipt pins the
+Git inputs, waveform hashes, CSV, and generated `caret_rv32_wave_spec.spl`.
+The declared domain contains opcodes `0x06` and `0x02` and three mailbox and
+completion states. A single repeated opcode exercises three of six pairs.
+Varying the opcode exercises six of six. These counts describe modeled firmware
+and the named states.
+
+Retain the producer's receipt digest with the GHDL run evidence before moving
+the artifacts. From the same candidate checkout, verify the retained output
+before and after running the generated SSpec with the admitted full CLI.
+
+```sh
+(
+  set -eu
+  verify_wave_spec() {
+    node scripts/fpga/verify-rv32-nvme-wave-spec.cjs --checkout . \
+      --output build/j08-wave --receipt-sha256 "$retained_receipt_sha256"
+  }
+  verify_wave_spec
+  status=0
+  SIMPLE_BINARY="$candidate_cli" SIMPLE_TEST_BINARY="$candidate_cli" \
+    "$candidate_cli" test build/j08-wave/caret_rv32_wave_spec.spl --mode=interpreter --no-db \
+      >build/j08-wave/caret-run.log 2>&1 || status=$?
+  verify_wave_spec
+  exit "$status"
+)
+```
+
+The verifier checks the exact clean tracked source revision, receipt digest,
+and SSpec digest. Keep the admitted CLI's SHA-256, checkout revision, receipt
+and SSpec digests, and the command, exit status, and complete test output with
+the SSpec execution receipt. Require a positive executed count and passing
+result for the Caret projection. The GHDL receipt records waveform observations.
+
 The host-driven H1 AXI endpoint simulation passed at candidate
 `da431d63a0f55a23d6566067047b505b379c905a` on Windows x86-64 using GHDL
 5.1.1 mcode. The RTL tree was `75184a17608ca96effd0bb2d8b736a19b8748ce4`.
