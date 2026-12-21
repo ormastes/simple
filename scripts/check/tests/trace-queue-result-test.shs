@@ -189,6 +189,9 @@ cat > "$tmp/worker" <<'EOF'
 set -eu
 [ "$1 $2 $3" = "run test/03_system/app/traceability/feature/queue_ctrl_reset_spec.spl --mode=interpreter" ]
 [ "$SIMPLE_LIB" = src ] && [ "$SIMPLE_TRACE_CASE_EVENTS" = 1 ]
+[ -z "${GIT_DIR:-}${GIT_WORK_TREE:-}${GIT_INDEX_FILE:-}${GIT_CONFIG_COUNT:-}" ]
+[ "${GIT_NO_REPLACE_OBJECTS:-}" = 1 ]
+printf 'invoked\n' >> "$TMPDIR/worker-invocations"
 cp "$TMPDIR/result" "$SIMPLE_TEST_RESULT_FILE"
 cp "$TMPDIR/result.expectations" "$SIMPLE_TEST_RESULT_FILE.expectations"
 . "$TRACE_FIXTURE_ROOT/scripts/lib/host.shs"
@@ -204,6 +207,47 @@ chmod +x "$tmp/worker"
 mode=--run-queue
 input=$tmp/worker
 check_gate 0 "source_sha=$candidate executed_count=2 scenarios=S1,S2 result=pass"
+
+# A linked checkout with local changes must stay dirty even when the caller
+# points Git at a separate, clean worktree for the same commit.
+linked=$tmp/linked
+git -C "$repo" worktree add --quiet --detach "$linked" "$candidate"
+printf '\n# Dirty linked checkout\n' >> "$linked/$controller"
+invoke_bound_gate() {
+    TMPDIR="$tmp" GIT_DIR="$repo/.git" GIT_WORK_TREE="$repo" GIT_INDEX_FILE="$repo/.git/index" \
+        GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.worktree GIT_CONFIG_VALUE_0="$repo" \
+        sh scripts/check/trace-queue-result.shs "$@" --run-queue "$input"
+}
+invocations=$(wc -l < "$tmp/worker-invocations")
+rc=0
+out=$(invoke_bound_gate "$linked" "$candidate" 2>&1) || rc=$?
+[ "$rc" -eq 2 ] && printf '%s\n' "$out" | grep -Fq 'rule=R-QUEUE-DIRTY' || {
+    printf 'Expected the actual linked checkout to be dirty, got %s\n%s\n' "$rc" "$out" >&2
+    exit 1
+}
+rc=0
+out=$(invoke_bound_gate "$linked/$(dirname "$controller")" "$candidate" 2>&1) || rc=$?
+[ "$rc" -eq 2 ] && printf '%s\n' "$out" | grep -Fq 'rule=R-QUEUE-ROOT' || {
+    printf 'Expected the subdirectory to be refused, got %s\n%s\n' "$rc" "$out" >&2
+    exit 1
+}
+[ "$(wc -l < "$tmp/worker-invocations")" -eq "$invocations" ]
+git -C "$linked" restore -- "$controller"
+out=$(invoke_bound_gate "$linked" "$candidate" 2>&1)
+printf '%s\n' "$out" | grep -Fq "source_sha=$candidate executed_count=2 scenarios=S1,S2 result=pass"
+
+# A symbolic ref must not become the source identity of a plausible replay.
+symbolic=$tmp/symbolic-result
+cp "$result" "$symbolic"
+cp "$result.expectations" "$symbolic.expectations"
+sed "s/queue_ctrl_pilot:$candidate:/queue_ctrl_pilot:HEAD:/" "$tmp/green" > "$symbolic.trace-events.sdnstream"
+rc=0
+out=$(sh scripts/check/trace-queue-result.shs "$repo" HEAD --queue-result "$symbolic" 2>&1) || rc=$?
+[ "$rc" -eq 2 ] && printf '%s\n' "$out" | grep -Fq 'rule=R-QUEUE-SOURCE' || {
+    printf 'Expected a symbolic source to be refused, got %s\n%s\n' "$rc" "$out" >&2
+    exit 1
+}
+
 # Exercise post-green replay plumbing with synthetic worker output only.
 replay_queue=$tmp/replay-queue
 mkdir "$replay_queue"
@@ -213,6 +257,8 @@ TMPDIR="$replay_queue" sh scripts/check/trace-queue-result.shs "$repo" "$candida
 . scripts/lib/host.shs
 fixture_digest=$(host_sha256_file "$input")
 fixture_wrong_digest=0000000000000000000000000000000000000000000000000000000000000000
+out=$(_host_dry=1 invoke_bound_gate "$linked" "$candidate" 2>&1)
+printf '%s\n' "$out" | grep -Fq "result=pass worker_sha256=$fixture_digest"
 if sh scripts/check/check-trace-queue-live-replays.shs "$repo" "$candidate" "$fixture_wrong_digest" "$replay_queue"; then
     echo 'Expected a mismatched managed worker digest to refuse replay' >&2
     exit 1
