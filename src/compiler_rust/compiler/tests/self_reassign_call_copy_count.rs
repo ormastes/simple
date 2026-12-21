@@ -11,6 +11,8 @@
 //! Counts include every copy helper (`rt_array_copy`, `rt_dict_copy`, the
 //! generated `__spl_copy_container_ty_*`). Negative cases run on the JIT: a
 //! value still observable through another holder must keep its own buffer.
+//! The rules are opt-in (`SIMPLE_SEED_COPY_MOVE=1`, set by `module`/`run`);
+//! `self_reassign_call_copy_move_off.rs` pins the default.
 
 mod common;
 
@@ -209,6 +211,7 @@ fn drive_mid_window_peek() -> i64:
 "#;
 
 fn module() -> mir::MirModule {
+    std::env::set_var("SIMPLE_SEED_COPY_MOVE", "1");
     let hir = parse_and_lower(&format!("{DEFS}\nfn main() -> i64:\n    0\n"));
     lower_to_mir(&hir, None).expect("MIR lowering failed")
 }
@@ -234,6 +237,7 @@ fn copies(m: &mir::MirModule, name: &str) -> usize {
 }
 
 fn run(entry: &str) -> i64 {
+    std::env::set_var("SIMPLE_SEED_COPY_MOVE", "1");
     let source = format!("{DEFS}\nfn main() -> i64:\n    {entry}()\n");
     let ast = Parser::new(&source).parse().expect("parse");
     let hir = hir::lower(&ast).expect("HIR");

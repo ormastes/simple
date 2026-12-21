@@ -577,7 +577,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                         }
                     }
                     self.plan_expr(value, holder, target_place.map(|(_, p)| p), rest, frames);
-                } else if let Some(x) = self_reassign_call(target, value) {
+                } else if let Some(x) = self_reassign_call(target, value).filter(|_| copy_move_enabled()) {
                     // `x = f(.., x, ..)` is planned as its two-statement
                     // spelling `val t = f(.., x, ..); x = t`: the call's holder
                     // is a fresh `t` and the scans see `x = t` first, so a later
@@ -5244,6 +5244,14 @@ fn is_scalar(ty: TypeId) -> bool {
     )
 }
 
+/// `SIMPLE_SEED_COPY_MOVE=1` turns on the two move rules below (`x = f(.., x, ..)`
+/// planned as `val t = f(.., x, ..); x = t`, and an exact array-`push` holder);
+/// unset or any other value keeps the previous planner. Read once per process.
+fn copy_move_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SIMPLE_SEED_COPY_MOVE").as_deref() == Ok("1"))
+}
+
 /// The fresh `t` of `x = f(.., x, ..)` planned as `val t = f(.., x, ..); x = t`.
 /// No real local has this index.
 const REBIND_TEMP: usize = usize::MAX - 1;
@@ -5404,7 +5412,7 @@ fn holder_names(
             // mir_module_functions_sorted: one whole MirFunction per function).
             HirExprKind::MethodCall {
                 receiver, method, args, ..
-            } if method == "push" && args.len() == 1 && ia(receiver.ty) => {
+            } if method == "push" && args.len() == 1 && copy_move_enabled() && ia(receiver.ty) => {
                 let mut out = held(receiver, set, ia);
                 out.extend(held(&args[0], set, ia).into_iter().map(|p| prepend(Pat::Index, &p)));
                 out
