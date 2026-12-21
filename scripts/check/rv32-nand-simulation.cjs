@@ -19,7 +19,7 @@ const NAND_MARKERS = [
 ];
 const LANES = [
     {
-        id: 'exact-bram', script: 'ghdl_rv32_nvme_fw.shs', args: ['--full-nand'],
+        id: 'exact-bram', script: 'ghdl_rv32_nvme_fw.shs', args: ['--full-nand'], helper: 'rv32-bram-elf.shs',
         rtl: ['rv32_exec_core.vhd', 'tb_rv32_nvme_fw_smoke.vhd', 'nvme_fw_rv32_bram.ld'],
         log: 'build/ghdl/rv32_nvme_fw/sim.log', status: 'build/ghdl/rv32_nvme_fw/sim.status',
         pass: /^STATUS: PASS ghdl-rv32-nvme-fw /m,
@@ -62,7 +62,8 @@ function lines(text) {
 }
 
 function inventory(lane) {
-    return [FPGA + lane.script, ...(lane.child ? [FPGA + lane.child] : []), ...lane.rtl.map(name => RTL + name)];
+    return [FPGA + lane.script, ...(lane.child ? [FPGA + lane.child] : []),
+        ...(lane.helper ? [FPGA + lane.helper] : []), ...lane.rtl.map(name => RTL + name)];
 }
 
 function simulationInputs() {
