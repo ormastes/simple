@@ -23,6 +23,23 @@ fn reassign_once() -> i64:
     x.names.push("b")
     x.blocks.len() * 100 + x.names.len() * 10 + x.n
 
+struct Mdl:
+    fns: [Fnc]
+
+fn sorted_push(m: Mdl) -> [Fnc]:
+    var funcs: [Fnc] = []
+    var i = 0
+    while i < m.fns.len():
+        val f = m.fns[i]
+        funcs = funcs.push(f)
+        i = i + 1
+    var out: [Fnc] = []
+    var j = funcs.len() - 1
+    while j >= 0:
+        out = out.push(funcs[j])
+        j = j - 1
+    out
+
 fn main() -> i64:
     0
 "#;
@@ -31,8 +48,9 @@ fn main() -> i64:
 fn self_reassign_keeps_copies_when_flag_is_off() {
     assert!(std::env::var("SIMPLE_SEED_COPY_MOVE").is_err(), "run without SIMPLE_SEED_COPY_MOVE");
     let m = lower_to_mir(&parse_and_lower(SRC), None).expect("MIR lowering failed");
-    let f = m.functions.iter().find(|f| f.name.ends_with("reassign_once")).expect("reassign_once");
-    let copies = f
+    let copies = |name: &str| {
+        let f = m.functions.iter().find(|f| f.name.ends_with(name)).expect(name);
+        f
         .blocks
         .iter()
         .flat_map(|b| b.instructions.iter())
@@ -40,6 +58,8 @@ fn self_reassign_keeps_copies_when_flag_is_off() {
             let n = target.name();
             n == "rt_array_copy" || n == "rt_dict_copy" || n.contains("__spl_copy_container_ty_")
         }))
-        .count();
-    assert!(copies > 0, "flag off must keep the previous planner's copies, got {copies}");
+        .count()
+    };
+    assert!(copies("reassign_once") > 0, "flag off: x = f(x) keeps its copies");
+    assert!(copies("sorted_push") > 0, "flag off: array push keeps its copies");
 }
