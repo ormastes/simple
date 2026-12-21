@@ -25,7 +25,21 @@
 #include <linux/memfd.h>
 #include <unistd.h>
 
+static int inject_size_mismatch;
+
+static int snapshot_test_fstat(int fd, struct stat *st)
+{
+    int result = fstat(fd, st);
+    if (result == 0 && inject_size_mismatch) {
+        ++st->st_size;
+        inject_size_mismatch = 0;
+    }
+    return result;
+}
+
+#define fstat snapshot_test_fstat
 #include "runtime_dynload_snapshot_private.h"
+#undef fstat
 
 static int failures = 0;
 
@@ -95,6 +109,24 @@ int main(void)
     int probe_b = open("/dev/null", O_RDONLY);
     expect("rejection paths leak no fd", probe_a == probe_b);
     close(probe_b);
+
+    /* Make only the captured size differ. Check both descriptors from the copy. */
+    int first_free = open("/dev/null", O_RDONLY);
+    int second_free = open("/dev/null", O_RDONLY);
+    expect("size mismatch descriptor probes", first_free >= 0 && second_free >= 0);
+    close(first_free);
+    close(second_free);
+    inject_size_mismatch = 1;
+    int rejected = simple_dynload_snapshot_memfd_linux_v1(path, "simple-selfcheck");
+    expect("size mismatch injected", !inject_size_mismatch);
+    expect("size mismatch rejected", rejected == -1);
+    if (rejected >= 0) close(rejected);
+    int first_reused = open("/dev/null", O_RDONLY);
+    int second_reused = open("/dev/null", O_RDONLY);
+    expect("size mismatch releases source and snapshot descriptors",
+           first_reused == first_free && second_reused == second_free);
+    close(first_reused);
+    close(second_reused);
 
     unlink(link); unlink(path); rmdir(dir); free(payload);
     printf("dynload snapshot private selfcheck: %s\n", failures == 0 ? "PASS" : "FAIL");
