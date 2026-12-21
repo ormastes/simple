@@ -1179,15 +1179,17 @@ run_lanes() {
             _rl_sum_failed=$((_rl_sum_failed + LANE_FAILED))
             _rl_sum_skipped=$((_rl_sum_skipped + LANE_SKIPPED))
             _rl_sum_pending=$((_rl_sum_pending + LANE_PENDING))
-            if [ -n "$RESOLVED_TEST_RUNNER" ] && ! focused_test_runner_current; then
+            if [ -z "$_rl_blocked_reason" ] && [ -n "$RESOLVED_TEST_RUNNER" ] && ! focused_test_runner_current; then
                 _rl_blocked_reason="admitted test runner changed during execution"
             fi
-            # The pilot intake reads sspec.sdn. Bind the passing receipt to the
-            # checkout and to the original managed files it will consume.
-            if [ "$_rl_rc" -eq 0 ] && [ "$TRACE_QUEUE" -eq 1 ]; then
+            # A passing focused receipt can be consumed independently of the
+            # summary. Check the checkout before publishing it.
+            if [ -z "$_rl_blocked_reason" ] && [ "$_rl_rc" -eq 0 ] &&
+                    { [ "$LANGUAGE_REFERENCE" -eq 1 ] || [ "$_rl_lane" = typed-queue ] || [ "$TRACE_QUEUE" -eq 1 ]; }; then
                 if ! reference_checkout_valid "$_rl_root"; then
                     _rl_blocked_reason="focused checkout changed during execution"
-                elif ! _rl_queue_after=$(trace_queue_evidence_snapshot "$_rl_out") || [ "$_rl_queue_after" != "$_rl_queue_snapshot" ]; then
+                elif [ "$TRACE_QUEUE" -eq 1 ] &&
+                        { ! _rl_queue_after=$(trace_queue_evidence_snapshot "$_rl_out") || [ "$_rl_queue_after" != "$_rl_queue_snapshot" ]; }; then
                     _rl_blocked_reason="managed queue evidence missing or changed during SSpec"
                 fi
             fi
@@ -1710,6 +1712,12 @@ EOF
     st_expect_rc "reference-dirty-during-run" 2 env MOCK_DIRTY_PAGE=doc/07_guide/language/syntax.md "$@" --lane md
     st_expect_grep "reference-dirty-after" "$_st_summary_path" "status: blocked"
     st_expect_grep "reference-dirty-actual-count" "$_st_summary_path" "executed: 3"
+    st_expect_grep "reference-dirty-earlier-page" "$_st_ref_out/md-syntax_quick_reference.sdn" "status: pass"
+    for _st_page in syntax type_system; do
+        st_expect_grep "reference-dirty-$_st_page-blocked" "$_st_ref_out/md-$_st_page.sdn" "status: blocked"
+        st_expect_grep "reference-dirty-$_st_page-exit" "$_st_ref_out/md-$_st_page.sdn" "exit_code: 2"
+        st_expect_grep "reference-dirty-$_st_page-observed" "$_st_ref_out/md-$_st_page.sdn" "executed: 1"
+    done
 
     st_expect_rc "live-md-compact-summary" 0 env MOCK_MD_SUMMARY=compact sh "$_st_self" --lane md --compiler "$_st_dir/p4_pkg/bin/simple" --root "$_st_dir/repo_no_00" --results-dir "$_st_dir/out_compact"
     for _st_summary in missing empty all-skipped error accepted inconsistent duplicate interior-cr misleading-zero; do
