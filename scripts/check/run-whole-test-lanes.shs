@@ -847,7 +847,7 @@ exec_lane_command() (
         focused_test_runner_current || exit 2
     fi
     if [ "$LANGUAGE_REFERENCE" -eq 1 ]; then
-        export SIMPLE_SDOCTEST_PROFILE=1 SIMPLE_SDOCTEST_REVIEWED_EVIDENCE=1
+        export SIMPLE_LIB=src SIMPLE_SDOCTEST_PROFILE=1 SIMPLE_SDOCTEST_REVIEWED_EVIDENCE=1
         if [ ! -f "$_elc_root/$_rl_target" ] || [ ! -r "$_elc_root/$_rl_target" ]; then
             echo "ERROR — missing or unreadable language reference: $_rl_target" >&2
             exit 2
@@ -1031,7 +1031,27 @@ reference_checkout_valid() (
         echo "ERROR — focused checkout HEAD must match --source-commit" >&2
         exit 1
     }
-    _ref_changes=$(git status --porcelain --untracked-files=normal --ignore-submodules=none) || exit 1
+    set --
+    if [ "$LANGUAGE_REFERENCE" -eq 1 ]; then
+        _ref_root=$(git rev-parse --show-toplevel) || exit 1
+        _ref_root=$(CDPATH= cd -- "$_ref_root" && pwd -P) || exit 1
+        [ "$(pwd -P)" = "$_ref_root" ] || exit 1
+        # The runner consumes these files and expands imports below src/.
+        _ref_entries=$(git -c core.fsmonitor=false ls-files -v --error-unmatch -- \
+            src config/sdoctest.sdn config/simple.test.sdn \
+            config/traceability/language-reference-examples.sdn $_rl_list) || {
+            echo "ERROR — focused checkout is missing tracked Markdown execution inputs" >&2
+            exit 1
+        }
+        _ref_unchecked=$(printf '%s\n' "$_ref_entries" | LC_ALL=C awk '/^[a-zS] / { print substr($0, 3); exit }') ||
+            exit 1
+        if [ -n "$_ref_unchecked" ]; then
+            echo "ERROR — focused checkout has an unverifiable Markdown input: $_ref_unchecked" >&2
+            exit 1
+        fi
+        set -- -c core.fsmonitor=false -c core.ignoreStat=false -c core.trustctime=true -c core.checkStat=default
+    fi
+    _ref_changes=$(git "$@" status --porcelain --untracked-files=normal --ignore-submodules=none) || exit 1
     [ -z "$_ref_changes" ] || {
         echo "ERROR — focused checkout has tracked or untracked changes" >&2
         exit 1
@@ -1055,6 +1075,14 @@ run_lanes() {
     esac
 
     if [ "$LANGUAGE_REFERENCE" -eq 1 ]; then
+        _rl_git_vars=$(git rev-parse --local-env-vars) || {
+            write_blocked_receipts "$_rl_lane" "$_rl_mode" "$_rl_out" "cannot isolate focused checkout Git inputs"
+            return 2
+        }
+        for _rl_git_var in $_rl_git_vars; do
+            unset "$_rl_git_var"
+        done
+        export GIT_NO_REPLACE_OBJECTS=1
         _rl_lane=md-language-reference
         _rl_list="doc/07_guide/quick_reference/syntax_quick_reference.md
                   doc/07_guide/language/syntax.md
@@ -1460,8 +1488,10 @@ case "$*" in
     *--sdoctest*)
         case "${3:-}" in
             *.md)
-                [ "${SIMPLE_SDOCTEST_PROFILE:-}" = 1 ] &&
-                    [ "${SIMPLE_SDOCTEST_REVIEWED_EVIDENCE:-}" = 1 ] || exit 7
+                [ "${SIMPLE_LIB:-}" = src ] && [ "${SIMPLE_SDOCTEST_PROFILE:-}" = 1 ] &&
+                    [ "${SIMPLE_SDOCTEST_REVIEWED_EVIDENCE:-}" = 1 ] &&
+                    [ -z "${GIT_DIR:-}${GIT_CONFIG_COUNT:-}" ] &&
+                    [ "${GIT_NO_REPLACE_OBJECTS:-}" = 1 ] || exit 7
                 if [ "${MOCK_EXPECT_NO_DELEGATE:-}" = 1 ]; then
                     [ "${SIMPLE_NO_BOOTSTRAP_DELEGATE:-}" = 1 ] &&
                         [ "${SIMPLE_BOOTSTRAP_DRIVER:-}" = fixture-unadmitted ] || exit 8
@@ -1622,7 +1652,11 @@ EOF
     for _st_page in $_st_pages; do
         : > "$_st_ref_root/doc/07_guide/$_st_page.md"
     done
-    mkdir -p "$_st_ref_root/config/traceability"
+    mkdir -p "$_st_ref_root/config/traceability" "$_st_ref_root/src"
+    : > "$_st_ref_root/src/reference_library.spl"
+    : > "$_st_ref_root/config/sdoctest.sdn"
+    : > "$_st_ref_root/config/simple.test.sdn"
+    : > "$_st_ref_root/doc/unrelated.md"
     {
         printf '%s\n' 'examples |path, id, payload_sha256|'
         for _st_page in $_st_pages; do
@@ -1631,7 +1665,7 @@ EOF
     } > "$_st_ref_root/config/traceability/language-reference-examples.sdn"
     unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
     git init -q "$_st_ref_root" &&
-        git -C "$_st_ref_root" add doc config &&
+        git -C "$_st_ref_root" add doc config src &&
         git -C "$_st_ref_root" -c core.hooksPath=/dev/null -c user.name=Fixture \
             -c user.email=fixture@example.invalid commit -q --no-gpg-sign -m "Reference fixture" || exit 2
     _st_ref_commit=$(git -C "$_st_ref_root" rev-parse HEAD) || exit 2
@@ -1697,6 +1731,8 @@ EOF
     set -- env SIMPLE_TOOL_DIR="$_st_tool_dir" WHOLE_TEST_RUNNER_SHA256="$_st_runner_hash" "$@"
     _st_native_tool_dir=$(host_path_native "$(CDPATH= cd -- "$_st_tool_dir" && pwd -P)") || exit 2
     st_expect_rc "reference-pages" 0 env SIMPLE_SDOCTEST_PROFILE=0 OS="$_st_foreign_os" \
+        SIMPLE_LIB=fixture-unbound GIT_DIR="$_st_dir/not-a-repository" \
+        GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.worktree GIT_CONFIG_VALUE_0="$_st_dir/repo_no_00" \
         SIMPLE_NO_BOOTSTRAP_DELEGATE=0 SIMPLE_BOOTSTRAP_DRIVER=fixture-unadmitted \
         MOCK_EXPECT_TEST_TOOL_DIR="$_st_native_tool_dir" MOCK_EXPECT_TEST_TOOL_OS="$_st_test_tool_os" \
         MOCK_EXPECT_NO_DELEGATE=1 MOCK_HELP_MARKER="$_st_help_marker" "$@" --lane md
@@ -1709,6 +1745,24 @@ EOF
         st_expect_grep "reference-no-delegate-$_st_page" "$_st_ref_out/md-${_st_page##*/}.log" \
             "MOCK_NO_BOOTSTRAP_DELEGATE:1"
     done
+    _st_unverified_help="$_st_dir/unverified-help-marker"
+    for _st_input in doc/07_guide/language/syntax.md config/sdoctest.sdn config/simple.test.sdn \
+            config/traceability/language-reference-examples.sdn; do
+        git -C "$_st_ref_root" update-index --assume-unchanged -- "$_st_input" || exit 2
+        st_expect_rc "reference-unverified-$_st_input" 2 env MOCK_HELP_MARKER="$_st_unverified_help" "$@" --lane md
+        st_expect_grep "reference-unverified-diagnostic-$_st_input" "$_st_dir/last.err" \
+            "unverifiable Markdown input: $_st_input"
+        git -C "$_st_ref_root" update-index --no-assume-unchanged -- "$_st_input" || exit 2
+    done
+    git -C "$_st_ref_root" update-index --skip-worktree -- src/reference_library.spl || exit 2
+    st_expect_rc "reference-unverified-library" 2 env MOCK_HELP_MARKER="$_st_unverified_help" "$@" --lane md
+    st_expect_grep "reference-unverified-library-diagnostic" "$_st_dir/last.err" \
+        "unverifiable Markdown input: src/reference_library.spl"
+    git -C "$_st_ref_root" update-index --no-skip-worktree -- src/reference_library.spl || exit 2
+    st_expect_rc "reference-unverified-before-help" 1 test -e "$_st_unverified_help"
+    git -C "$_st_ref_root" update-index --skip-worktree -- doc/unrelated.md || exit 2
+    st_expect_rc "reference-unrelated-sparse" 0 "$@" --lane md
+    git -C "$_st_ref_root" update-index --no-skip-worktree -- doc/unrelated.md || exit 2
     st_expect_rc "reference-crlf-records" 0 env MOCK_DOCTEST_EOL=crlf "$@" --lane md
     st_expect_grep "reference-crlf-pass-count" "$_st_summary_path" "passed: 3"
     _st_crlf_inventory="$_st_dir/reference-crlf.sdn"
