@@ -13686,6 +13686,9 @@ RuntimeValue rt_array_slice(RuntimeValue arr, RuntimeValue start, RuntimeValue e
     if (s < 0) s = 0;
     if (e > (int64_t)a->len) e = (int64_t)a->len;
     if (s >= e) return rt_array_new(ENCODE_INT(1));
+    /* A BYTE_PACKED array stores raw bytes, not RuntimeValue slots: reading
+     * items[i] read 8 bytes per element past the payload (2026-12-21). */
+    if (a->hdr.gc_flags & BYTE_PACKED) return _rt_bytes_new((const uint8_t *)items + s, (uint32_t)(e - s));
     RuntimeValue result = rt_array_new(ENCODE_INT(e - s));
     for (int64_t i = s; i < e; i++) {
         result = rt_array_push_handle(result, items[i]);
