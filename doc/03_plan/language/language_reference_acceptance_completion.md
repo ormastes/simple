@@ -532,6 +532,26 @@ qualification gates.
 
 [BSCANE2 replay and recorded outputs](../../08_tracking/evidence/langref_bscane2_rtl_2026-12-21.md)
 
+### Linux GDB hardware-step replay through OpenOCD and GHDL
+
+Real GDB and OpenOCD drove the stock debug path to a simulated
+RV32 execution core at candidate
+`bed0e10466f8fe3d64e126720ac1da1b9facb82f`. The working runner
+uses an explicit loopback address. The hardware step advanced
+the PC from `0x80000004` to `0x80000008`, and the real
+register path returned x10 = 42 and x1 = 7. The stock command
+exited zero in 22.23 s with 464,048 KiB peak RSS.
+
+The stricter evidence wrapper returned 1 because GDB reported
+an initial attach PC of zero. GDB also returned 1 when its native
+RSP single-step could not insert a breakpoint, and the clean
+scripted detach marker was absent. The evidence covers the two
+hardware-monitor steps and register path in this simulation.
+General debugger-session behavior, physical boards and firmware
+require separate qualification.
+
+[GDB/OpenOCD command and both attempt receipts](../../08_tracking/evidence/langref_gdb_openocd_hart_2026-12-21.md)
+
 ### RV64 OpenSBI firmware handover in QEMU
 
 At release source `564364b0f376f21a9ef49783076782b1ef36bc0c`, the stock RV64
