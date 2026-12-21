@@ -7,7 +7,7 @@ use std.common.gpu.font_atlas_composite.{font_atlas_composite_program_version_va
 use std.gc_async_mut.gpu.engine2d.helpers.lcd_s32_tables.{engine2d_gray_preblend, engine2d_gray_preblend_bucket_tables}
 use std.common.crypto.sha256.{sha256_text}
 use std.common.gpu.metal_font_batch_contract.{metal_font_frame_batch_contract, metal_font_frame_span_contract}
-use std.gc_async_mut.text_layout.font_renderer.{FontRenderBatch, font_render_batch_atlas_owner_identity}
+use std.gc_async_mut.text_layout.font_renderer.{FontRenderBatch, font_atlas_pixel_count, font_render_batch_atlas_owner_identity}
 use std.gpu.engine2d.backend_metal_runtime_ops.{metal_buffer_upload_ptr, metal_set_bytes_ptr, metal_write_u32s_to_ptr}
 use std.gc_async_mut.io.metal_sffi.{
     metal_sffi_alloc_buffer, metal_sffi_free_buffer,
@@ -79,7 +79,7 @@ fn metal_font_packed_params(batch: FontRenderBatch, origin_x: i32, origin_y: i32
     val dst_count = dst_width.to_i64() * dst_height.to_i64()
     if atlas_count <= 0 or atlas_count > 2147483647 or dst_count <= 0 or dst_count > 2147483647:
         return []
-    if batch.atlas_pixels.len().to_i64() < atlas_count:
+    if font_atlas_pixel_count(batch.atlas).to_i64() < atlas_count:
         return []
     var packed: [u32] = [0u32; word_count]
     packed[0] = batch.atlas_width as u32
@@ -303,7 +303,7 @@ class MetalFontBackendState:
         if batch.atlas_width <= 0 or batch.atlas_height <= 0:
             return false
         val count = batch.atlas_width.to_i64() * batch.atlas_height.to_i64()
-        if count <= 0 or count > 2147483647 or batch.atlas_pixels.len() != count:
+        if count <= 0 or count > 2147483647 or font_atlas_pixel_count(batch.atlas) != count:
             return false
         val bytes = count * 4
         val device_features = if session.device > 0: "device=" + session.device.to_string() else: ""
@@ -348,7 +348,7 @@ class MetalFontBackendState:
         # One-call block marshalling (the helper exists precisely for this):
         # the old per-pixel rt_ptr_write_i32 loop costs ~1M FFI round trips
         # for a 1024x1024 atlas.
-        val written = metal_write_u32s_to_ptr(host, batch.atlas_pixels)
+        val written = metal_write_u32s_to_ptr(host, batch.atlas.pixels)
         if written != count:
             rt_free(host)
             return false
@@ -454,7 +454,7 @@ class MetalFontBackendState:
         if mirror_enabled and mirror.width() == width and mirror.height() == height:
             for q in batch.quads:
                 val coverage_table: [i64] = if gray_preblend: engine2d_gray_preblend(q.color) else: []
-                val pixels = font_atlas_subrect_pixels_preblended(batch.atlas_pixels, batch.atlas_width,
+                val pixels = font_atlas_subrect_pixels_preblended(batch.atlas.pixels, batch.atlas_width,
                     batch.atlas_height, q.atlas_x, q.atlas_y, q.width, q.height, q.color, coverage_table)
                 val dst_x = font_destination_origin(origin_x, q.dst_x, q.width)
                 val dst_y = font_destination_origin(origin_y, q.dst_y, q.height)
@@ -496,7 +496,7 @@ class MetalFontBackendState:
         var done: i64 = 0
         while ok and done < batch.quads.len():
             val q = batch.quads[done]
-            val pixels = font_atlas_subrect_pixels(batch.atlas_pixels, batch.atlas_width, batch.atlas_height,
+            val pixels = font_atlas_subrect_pixels(batch.atlas.pixels, batch.atlas_width, batch.atlas_height,
                 q.atlas_x, q.atlas_y, q.width, q.height, q.color)
             val total = q.width.to_i64() * q.height.to_i64()
             if total <= 0 or pixels.len() != total:
@@ -505,7 +505,7 @@ class MetalFontBackendState:
             val dst_y = font_destination_origin(origin_y, q.dst_y, q.height)
             if dst_x.is_none() or dst_y.is_none():
                 break
-            _font_params_into_host(host, batch.atlas_width, batch.atlas_height, batch.atlas_pixels.len(),
+            _font_params_into_host(host, batch.atlas_width, batch.atlas_height, font_atlas_pixel_count(batch.atlas),
                 q.atlas_x, q.atlas_y, q.width, q.height, width, height, dst_count,
                 dst_x.?, dst_y.?, q.color)
             ok = ok and (metal_set_bytes_ptr(encoder, host, 52, 2) != 0)
