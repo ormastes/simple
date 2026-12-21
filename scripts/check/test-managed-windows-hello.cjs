@@ -6,7 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 const { spawnSync } = require('node:child_process');
-const { proof, verifyMemory, checkNativeFiles, resultRecord, verifyRoleReceipt, resolveTemplateWorker, verifyFilePool } = require('./run-managed-windows-hello.cjs');
+const { proof, verifyMemory, checkNativeFiles, resultRecord, verifyRoleReceipt, resolveTemplateWorker, verifyFilePool, portable, managerInvocations } = require('./run-managed-windows-hello.cjs');
 
 const sha = 'a'.repeat(64);
 const output = 'hello-evidence.zip';
@@ -32,7 +32,7 @@ test('requires the exact verified manager artifact and a successful settled Wind
 });
 
 test('requires x64 native artifact shapes and binds the exact Hello bytes', t => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'managed-hello-proof.'));
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'managed-hello-proof.')));
     for (const name of ['hello.obj', 'hello.exe', 'hello.stdout', 'object.log', 'link.log']) {
         t.after(() => fs.unlinkSync(path.join(root, name)));
         fs.writeFileSync(path.join(root, name), 'fixture');
@@ -138,3 +138,42 @@ test('requires absolute, independently pinned Git before accessing the fixture c
         }
         refuses(['--git', process.execPath, '--git-sha256', sha], /input identity changed/);
     });
+
+test('normalizes Windows manager paths to forward slashes for writer and runner', () => {
+    assert.equal(portable('C:\\owner\\work\\job.sdn'), 'C:/owner/work/job.sdn');
+    const { writerArgs, jobArgs } = managerInvocations({
+        roles: {
+            template: 'C:\\owner\\template.sdn',
+            clang: 'C:\\tools\\clang.exe',
+            linker: 'C:\\tools\\lld-link.exe',
+            tar: 'C:\\Windows\\System32\\tar.exe',
+        },
+        node: 'C:\\Program Files\\nodejs\\node.exe',
+        stage: 'C:\\work\\lane\\source',
+        manifest: 'C:\\work\\lane\\job.sdn',
+        state: 'C:\\work\\lane\\state',
+        output: 'C:\\work\\lane\\published',
+        config: {
+            'memory-bytes': '2048',
+            source: 'b'.repeat(40),
+            'compiler-sha256': sha,
+            'runtime-sha256': sha,
+            'clang-sha256': sha,
+            'linker-sha256': sha,
+            'tar-sha256': sha,
+        },
+    });
+    assert.equal(writerArgs[1], 'C:/owner/template.sdn');
+    assert.equal(writerArgs[2], 'C:/Program Files/nodejs/node.exe');
+    assert.equal(writerArgs[3], 'C:/work/lane/source');
+    assert.equal(writerArgs[15], 'C:/work/lane/job.sdn');
+    assert.deepEqual(jobArgs, [
+        '--manifest', 'C:/work/lane/job.sdn',
+        '--state', 'C:/work/lane/state',
+        '--source-root', 'C:/work/lane/source',
+        '--output-root', 'C:/work/lane/published',
+    ]);
+    for (const value of [writerArgs[1], writerArgs[2], writerArgs[3], writerArgs[15], ...jobArgs]) {
+        assert.doesNotMatch(value, /\\/);
+    }
+});

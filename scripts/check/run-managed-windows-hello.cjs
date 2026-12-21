@@ -21,6 +21,23 @@ function requireThat(ok, reason) {
     if (!ok) throw new Error(reason);
 }
 
+function portable(filename) {
+    return filename.replaceAll('\\', '/');
+}
+
+function managerInvocations({ roles, node, stage, manifest, state, output, config }) {
+    return {
+        writerArgs: ['--job-from-inventory', portable(roles.template), portable(node), portable(stage),
+            'hello', 'native-hello', bundle, 'inputs.txt', '--memory-limit-bytes', config['memory-bytes'],
+            '--links-inventory', 'links.txt', '--work-timeout-ms', '900000', '--manifest', portable(manifest),
+            '--', adapter, '--worker', config.source, config['compiler-sha256'], config['runtime-sha256'],
+            roles.clang, config['clang-sha256'], roles.linker, config['linker-sha256'],
+            roles.tar, config['tar-sha256']],
+        jobArgs: ['--manifest', portable(manifest), '--state', portable(state),
+            '--source-root', portable(stage), '--output-root', portable(output)],
+    };
+}
+
 function canonical(input, directory = false) {
     const resolved = fs.realpathSync(input);
     const stat = fs.lstatSync(input);
@@ -208,7 +225,6 @@ function managed(config) {
     const git = canonical(config.git);
     const gitSha256 = config['git-sha256'];
     pin(git, gitSha256);
-    const { runtimeIdentity, queueSourcePath, EXTERNAL_HEADERS } = require('./check-typed-queue-incremental.cjs');
     const checkout = canonical(config.checkout, true);
     const harness = canonical(path.resolve(__dirname, '../..'), true);
     const runtimeRoot = canonical(config.runtime, true);
@@ -246,6 +262,7 @@ function managed(config) {
     verifyClean();
     gitInput.verifyGitInputs({ checkout: harness, revision: config.harness, git, gitSha256,
         requireHead: true, inventory: [adapter, verifier, 'scripts/check/check-typed-queue-incremental.cjs'] });
+    const { runtimeIdentity, queueSourcePath, EXTERNAL_HEADERS } = require('./check-typed-queue-incremental.cjs');
 
     const inputs = gitCommand(checkout, ['ls-tree', '-r', '-z', '--name-only', config.source,
         'src/lib', 'src/runtime']).split('\0').filter(queueSourcePath);
@@ -291,14 +308,9 @@ function managed(config) {
         .map(key => inventory.get(key)).join('\n') + '\n', { flag: 'wx' });
     fs.writeFileSync(path.join(stage, 'links.txt'), '', { flag: 'wx' });
     const manifest = path.join(lane, 'job.sdn');
-    execute(roles.writer, ['--job-from-inventory', roles.template, node, stage, 'hello', 'native-hello',
-        bundle, 'inputs.txt', '--memory-limit-bytes', config['memory-bytes'], '--links-inventory', 'links.txt',
-        '--work-timeout-ms', '900000', '--manifest', manifest, '--', adapter, '--worker',
-        config.source, config['compiler-sha256'], config['runtime-sha256'],
-        roles.clang, config['clang-sha256'], roles.linker, config['linker-sha256'],
-        roles.tar, config['tar-sha256']], { env, stdio: 'inherit' });
+    const { writerArgs, jobArgs: job } = managerInvocations({ roles, node, stage, manifest, state, output, config });
+    execute(roles.writer, writerArgs, { env, stdio: 'inherit' });
     const manifestSha = sha(canonical(manifest));
-    const job = ['--manifest', manifest, '--state', state, '--source-root', stage, '--output-root', output];
     execute(roles.runner, ['run', ...job], { env, timeout: 1200000, stdio: 'inherit' });
     const verified = execute(roles.runner, ['verify', ...job], { env, encoding: 'utf8' });
     requireThat(verified.split(/\r?\n/).includes('builder: verified tasks=1'), 'manager has not verified one Hello job');
@@ -381,7 +393,7 @@ function main(argv) {
     managed(values);
 }
 
-module.exports = { proof, verifyMemory, checkNativeFiles, resultRecord, verifyRoleReceipt, resolveTemplateWorker, verifyFilePool };
+module.exports = { proof, verifyMemory, checkNativeFiles, resultRecord, verifyRoleReceipt, resolveTemplateWorker, verifyFilePool, portable, managerInvocations };
 
 if (require.main === module) {
     try {
