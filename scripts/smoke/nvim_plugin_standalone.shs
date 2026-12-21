@@ -1,0 +1,56 @@
+#!/bin/sh
+# Run the standalone plugin checks at the release precheck's source pin.
+# Set SIMPLE_NVIM_PLUGIN_CHECKOUT to use a local Git source without fetching GitHub.
+set -eu
+
+if ! command -v nvim >/dev/null 2>&1; then
+    echo "SKIP: nvim not found"
+    exit 0
+fi
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
+targets="$root/config/ci/round_robin_targets.sdn"
+pin=$(awk -F, '
+    function trim(value) { gsub(/^[[:space:]]+|[[:space:]]+$/, "", value); return value }
+    trim($2) == "simple.nvim" && trim($3) == "https://github.com/ormastes/simple.nvim" && trim($6) == "test/headless_smoke.lua" {
+        pin = trim($7)
+        count++
+    }
+    END { if (count != 1) exit 1; print pin }
+' "$targets") || { echo "ERROR: no unique standalone Neovim source pin" >&2; exit 1; }
+case "$pin" in
+    *[!0-9a-f]*|"") echo "ERROR: invalid standalone Neovim source pin" >&2; exit 1 ;;
+esac
+if [ "${#pin}" -ne 40 ]; then
+    echo "ERROR: invalid standalone Neovim source pin" >&2
+    exit 1
+fi
+
+source_repo="https://github.com/ormastes/simple.nvim.git"
+if [ -n "${SIMPLE_NVIM_PLUGIN_CHECKOUT:-}" ]; then
+    source_repo=$(CDPATH= cd -- "$SIMPLE_NVIM_PLUGIN_CHECKOUT" && pwd -P)
+fi
+temp_root=$(CDPATH= cd -- "${TMPDIR:-/tmp}" && pwd -P)
+workspace=$(mktemp -d "$temp_root/simple-nvim-standalone.XXXXXX")
+case "$workspace" in
+    "$temp_root"/simple-nvim-standalone.*) ;;
+    *) echo "ERROR: invalid temporary workspace" >&2; exit 1 ;;
+esac
+trap 'rm -rf -- "$workspace"' EXIT
+trap 'exit 1' HUP INT TERM
+
+git -C "$workspace" init --quiet
+git -C "$workspace" fetch --quiet --depth 1 "$source_repo" "$pin"
+git -C "$workspace" -c core.autocrlf=false checkout --quiet --detach FETCH_HEAD
+if [ "$(git -C "$workspace" rev-parse HEAD)" != "$pin" ]; then
+    echo "ERROR: standalone Neovim source pin mismatch" >&2
+    exit 1
+fi
+
+(
+    cd "$workspace"
+    # The standalone product's SDK job owns the live LSP initialization check.
+    unset SIMPLE_NVIM_SDK SIMPLE_NVIM_WORKSPACE
+    echo "Neovim plugin source: $pin"
+    nvim --headless -u NONE -i NONE -l test/headless_smoke.lua
+)
