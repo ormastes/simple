@@ -1,14 +1,99 @@
 #!/bin/sh
-# Validate the production receipt gate without building or running firmware.
+# Validate the production GHDL receipt and QEMU GDB probe without running firmware.
 set -eu
 
 case "$#:${1:-}" in
-  1:/*) ;;
-  *) echo "Usage: sh $0 NEW_ABSOLUTE_EVIDENCE_DIR" >&2; exit 2 ;;
+  1:/*) mode=ghdl; evidence=$1 ;;
+  2:--qemu-probes)
+    case "$2" in /*) mode=qemu; evidence=$2 ;; *) exit 2 ;; esac
+    ;;
+  *) echo "Usage: sh $0 [--qemu-probes] NEW_ABSOLUTE_EVIDENCE_DIR" >&2; exit 2 ;;
 esac
-evidence=$1
 mkdir "$evidence"
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+
+if [ "$mode" = qemu ]; then
+  . "$root/scripts/qemu/rv32-nvme-gdb-probe.shs"
+  GDB_READ_DIR="$evidence/gdb-reads"
+  mkdir "$GDB_READ_DIR"
+  qemu_pid=$$
+  detach=RV32_NVME_GDB_DETACHED
+  word='0x80100050: 0x00000001'
+  wrong='0x80100054: 0x00000001'
+
+  gdb_run() {
+    printf '%s\n' "$1" >>"$evidence/$probe_case.requests"
+    if [ "$probe_case" = waiting ]; then
+      round=$(awk 'END { print NR }' "$evidence/$probe_case.requests")
+      case "$round" in
+        1|2) printf '0x80100050:\t0x00000000\n%s\n' "$detach" ;;
+        3) printf '0x80100050:\t0x00000001\n%s\n' "$detach" ;;
+        *) return 1 ;;
+      esac
+      return 0
+    fi
+    cat "$evidence/$probe_case.log"
+    case "$probe_case" in
+      value-then-failure|failed-poll) echo "GDB failed late" >&2; return 37 ;;
+    esac
+  }
+
+  check_probe() {
+    probe_case=$1
+    expected_rc=$2
+    expected_raw=$3
+    expected_value=$4
+    shift 4
+    printf '%s\n' "$@" >"$evidence/$probe_case.log"
+    rc=0
+    read_word "$((0x80100050))" >"$evidence/$probe_case.out" 2>"$evidence/$probe_case.err" || rc=$?
+    [ "$rc" -eq "$expected_rc" ]
+    [ "$(cat "$evidence/$probe_case.out")" = "$expected_value" ]
+    request=$(cat "$evidence/$probe_case.requests")
+    grep -qx 'x/wx 0x80100050' "$request"
+    [ "$(cat "${request%/*}/gdb.status")" = "$expected_raw" ]
+    echo "PASS $probe_case"
+  }
+
+  check_probe plain 0 0 0x00000001 "$word" "$detach"
+  check_probe annotated 0 0 0x000000f0 '0x80100050 <mailbox base+80>: 0x000000F0' "$detach"
+  check_probe value-then-failure 37 37 '' "$word" "$detach"
+  request=$(cat "$evidence/value-then-failure.requests")
+  grep -qx 'GDB failed late' "${request%/*}/gdb.stderr"
+  check_probe wrong-address 1 0 '' "$wrong" "$detach"
+  check_probe wrong-then-right-address 1 0 '' "$wrong" "$word" "$detach"
+  check_probe duplicate-word 1 0 '' "$word" "$word" "$detach"
+  check_probe no-word 1 0 '' "$detach"
+  check_probe extra-result 1 0 '' "$word 0x00000002" "$detach"
+  check_probe short-word 1 0 '' '0x80100050: 0x0001' "$detach"
+  check_probe no-detach 1 0 '' "$word"
+  check_probe early-detach 1 0 '' "$detach" "$word"
+  check_probe duplicate-detach 1 0 '' "$word" "$detach" "$detach"
+
+  probe_case=waiting
+  wait_for_completion waiting >"$evidence/waiting.out" 2>"$evidence/waiting.err"
+  [ "$(awk 'END { print NR }' "$evidence/waiting.requests")" -eq 3 ]
+  echo "PASS two valid unready values before completion"
+
+  probe_case=failed-poll
+  printf '%s\n' "$word" "$detach" >"$evidence/failed-poll.log"
+  rc=0
+  wait_for_completion failed-poll >"$evidence/failed-poll.out" 2>"$evidence/failed-poll.err" || rc=$?
+  [ "$rc" -eq 37 ]
+  [ "$(awk 'END { print NR }' "$evidence/failed-poll.requests")" -eq 1 ]
+  echo "PASS failed poll stopped without waiting for another value"
+
+  probe_case=invalid-completion
+  printf '%s\n' '0x80100050: 0x00000002' "$detach" >"$evidence/invalid-completion.log"
+  rc=0
+  wait_for_completion invalid-completion >"$evidence/invalid-completion.out" 2>"$evidence/invalid-completion.err" || rc=$?
+  [ "$rc" -eq 1 ]
+  [ "$(awk 'END { print NR }' "$evidence/invalid-completion.requests")" -eq 1 ]
+  grep -qx 'invalid-completion: unexpected completion value 0x00000002' "$evidence/invalid-completion.err"
+  echo "PASS invalid numeric completion refused"
+  exit 0
+fi
+
 runner="$root/scripts/fpga/ghdl_rv32_nvme_fw_in_loop.shs"
 testbench="$root/examples/09_embedded/fpga_riscv/rtl/tb_rv32_nvme_fw_in_loop.vhd"
 report='RV32_NVME_FW_IN_LOOP_PASS recovery=1 refresh=2 remap=1 reads=4'
