@@ -22,6 +22,7 @@ extern "C" {
 #define SPL_D3D12_SUBMISSION_COMPLETED    3
 #define SPL_D3D12_SUBMISSION_RETIRED      4
 #define SPL_D3D12_SUBMISSION_DEVICE_LOST  5
+#define SPL_D3D12_SUBMISSION_UNKNOWN      6
 
 #define SPL_D3D12_CBUF_MAX_BYTES          4096
 
@@ -50,13 +51,17 @@ SPL_D3D12_API int64_t spl_d3d12_free_buffer(int64_t buf);
 SPL_D3D12_API int64_t spl_d3d12_compile_cs(int64_t dev, int64_t code_ptr, int64_t code_len, int64_t entry_ptr, int64_t entry_len);
 SPL_D3D12_API int64_t spl_d3d12_destroy_cs(int64_t cs);
 SPL_D3D12_API int64_t spl_d3d12_dispatch_uav_cbv(int64_t dev, int64_t cs, int64_t uav0_buf, int64_t cbuf_ptr, int64_t cbuf_len, int64_t gx, int64_t gy, int64_t gz);
+/* Returns a positive ticket once submitted, including after a queue signal error.
+ * One compute ticket per device blocks recording and destruction until retirement.
+ * Poll/wait/retire may retry signaling for an UNKNOWN compute ticket. */
+SPL_D3D12_API int64_t spl_d3d12_submit_compute_uav_cbv(int64_t dev, int64_t cs, int64_t uav0_buf, int64_t cbuf_ptr, int64_t cbuf_len, int64_t gx, int64_t gy, int64_t gz);
 
 /* Submission Fence Lifecycle */
 SPL_D3D12_API int64_t spl_d3d12_begin_batch(int64_t dev);
 SPL_D3D12_API int64_t spl_d3d12_submit_batch(int64_t dev);
 SPL_D3D12_API int64_t spl_d3d12_poll_submission(int64_t sub_id);
 SPL_D3D12_API int64_t spl_d3d12_wait_submission(int64_t sub_id);
-/* Returns SUBMITTED while the fence is pending and leaves the ticket live. */
+/* Returns SUBMITTED or UNKNOWN while completion is unproven, leaving the ticket live. */
 SPL_D3D12_API int64_t spl_d3d12_retire_submission(int64_t sub_id);
 
 /* Standalone Fences (ID3D12Fence + Win32 Event HANDLE) */

@@ -157,6 +157,12 @@ int main(void) {
     cbuf.pixel_value = 0xAABBCCDDu;
     CHECK(spl_d3d12_dispatch_uav_cbv(dev, cs, dst_buf, (int64_t)(uintptr_t)&cbuf, sizeof(cbuf), 1, 1, 1) == 1,
           "dispatch_uav_cbv failed");
+    sub_id = spl_d3d12_submit_compute_uav_cbv(dev, cs, dst_buf, (int64_t)(uintptr_t)&cbuf, sizeof(cbuf), 1, 1, 1);
+    CHECK(sub_id > 0, "submit_compute_uav_cbv failed");
+    CHECK(spl_d3d12_destroy_device(dev) == 0, "live compute ticket must pin device");
+    CHECK(spl_d3d12_begin_batch(dev) == 0, "live compute ticket must block batch");
+    CHECK(spl_d3d12_wait_submission(sub_id) == SPL_D3D12_SUBMISSION_COMPLETED, "compute ticket wait failed");
+    CHECK(spl_d3d12_retire_submission(sub_id) == SPL_D3D12_SUBMISSION_RETIRED, "compute ticket retire failed");
     memset(rb_pixels, 0x55, sizeof(rb_pixels));
     CHECK(spl_d3d12_download_buffer(dev, dst_buf, (int64_t)(uintptr_t)rb_pixels, sizeof(rb_pixels)) == 1,
           "compute readback failed");
