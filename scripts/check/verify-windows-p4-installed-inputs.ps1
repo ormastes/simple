@@ -12,6 +12,12 @@ param(
 function Get-PhysicalPath([string] $InputPath) {
     if ($InputPath -notmatch '^[A-Za-z]:[\\/]') { throw "Drive-absolute path required: $InputPath" }
     $full = [IO.Path]::GetFullPath($InputPath)
+    if ($full.Length -gt 3) {
+        $full = $full.TrimEnd('\', '/')
+        if ($full.Length -eq 2 -and $full[1] -eq ':') {
+            $full += '\'
+        }
+    }
     $cursor = $full
     while ($cursor) {
         if ([IO.File]::GetAttributes($cursor) -band [IO.FileAttributes]::ReparsePoint) {
@@ -164,11 +170,45 @@ function Get-ReceiptFields([string] $Stage, [string] $ObservationSha, $Actual, [
 }
 
 function Test-ReceiptPair($Before, $After) {
-    if ($Before.position -cne 'before' -or $After.position -cne 'after' -or $null -ne $Before.before_receipt_sha256 -or
+    if (-not $Before.Contains('before_receipt_sha256') -or -not $After.Contains('before_receipt_sha256') -or
+        $Before.position -cne 'before' -or $After.position -cne 'after' -or
+        $null -ne $Before.before_receipt_sha256 -or
         $After.before_receipt_sha256 -cnotmatch '^[0-9a-f]{64}$') { throw 'Invalid installed-input receipt pair' }
     foreach ($key in @('schema','status','target','observation_manifest_sha256','ordered_environment_sha256',
         'implicit_clang_runtime','admission')) {
         if ($Before[$key] -cne $After[$key]) { throw "Installed-input receipts disagree on $key" }
+    }
+}
+
+function Write-FlatReceipt([string] $Destination, $Fields) {
+    $out = [IO.Path]::GetFullPath($Destination)
+    [void](Get-PhysicalPath ([IO.Path]::GetDirectoryName($out)))
+    $temporary = $out + '.pending'
+    $lines = foreach ($key in $Fields.Keys) { $key + ': ' + (ConvertTo-Json -InputObject $Fields[$key] -Compress) }
+    $bytes = [Text.Encoding]::UTF8.GetBytes(($lines -join [char]10) + [char]10)
+    $moved = $false
+    $writer = [IO.File]::Open($temporary, 'CreateNew', 'Write', 'Read')
+    try {
+        try {
+            $writer.Write($bytes, 0, $bytes.Length)
+            $writer.Flush($true)
+        } finally {
+            $writer.Dispose()
+        }
+        [IO.File]::Move($temporary, $out)
+        $moved = $true
+    } finally {
+        if (-not $moved) {
+            try {
+                if (Test-Path -LiteralPath $temporary) {
+                    [IO.File]::Delete($temporary)
+                }
+            } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] {
+                # Missing pending file is already cleaned up; never mask the original exception.
+            } catch {
+                # Do not mask the original exception when best-effort pending cleanup fails.
+            }
+        }
     }
 }
 
@@ -213,20 +253,12 @@ if ($MyInvocation.InvocationName -ne '.') {
     Test-OrderedRoots $manifest ([IO.Path]::GetDirectoryName($expectedFile)) $actual
     Test-Tool $Clang $roles.clang_cl
     Test-Tool $Linker $roles.lld_link
+    Test-Tool ([Environment]::ProcessPath) $roles.capture_powershell
     [void](Read-PinnedText $expectedFile $ExpectedObservationSha256)
 
     $result = Get-ReceiptFields $Position $ExpectedObservationSha256 $actual $BeforeReceiptSha256
     if ($Position -ceq 'after') {
         Test-ReceiptPair (Read-FlatRecord (Read-PinnedText $BeforeReceipt $BeforeReceiptSha256)) $result
     }
-    $out = [IO.Path]::GetFullPath($Receipt)
-    [void](Get-PhysicalPath ([IO.Path]::GetDirectoryName($out)))
-    $temporary = $out + '.pending'
-    $lines = foreach ($key in $result.Keys) { $key + ': ' + (ConvertTo-Json -InputObject $result[$key] -Compress) }
-    $writer = [IO.File]::Open($temporary, 'CreateNew', 'Write', 'Read')
-    try {
-        $writer.Write([Text.Encoding]::UTF8.GetBytes(($lines -join [char]10) + [char]10))
-        $writer.Flush($true)
-    } finally { $writer.Dispose() }
-    [IO.File]::Move($temporary, $out)
+    Write-FlatReceipt $Receipt $result
 }

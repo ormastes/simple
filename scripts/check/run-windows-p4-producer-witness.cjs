@@ -60,7 +60,7 @@ function processEnvironment(sourceEnv = process.env) {
     const env = {};
     for (const [name, value] of Object.entries(sourceEnv)) {
         const key = name.toUpperCase();
-        if (!/^(SIMPLE_|BOOTSTRAP_|NODE_|STAGE3_|LLVM_|BASH_ENV$|BASH_FUNC_|ENV$|BASHOPTS$|SHELLOPTS$|PERL5OPT$|PERL5LIB$|PERLLIB$|CDPATH$|CLANG_CONFIG_|CPATH$|C_INCLUDE_PATH$|CPLUS_INCLUDE_PATH$|OBJC_INCLUDE_PATH$|COMPILER_PATH$|GCC_EXEC_PREFIX$|SDKROOT$|LIBRARY_PATH$|CFLAGS$|CPPFLAGS$|LDFLAGS$|MSYS2_ARG_CONV_EXCL$|MSYS2_ENV_CONV_EXCL$|CL$|_CL_$|CC$|CXX$|LINK$|_LINK_$)/.test(key)
+        if (!/^(SIMPLE_|BOOTSTRAP_|NODE_|STAGE3_|LLVM_|DOTNET_|CORECLR_|COMPLUS_|COR_|PSMODULEPATH$|POWERSHELL_|PSEXECUTIONPOLICYPREFERENCE$|BASH_ENV$|BASH_FUNC_|ENV$|BASHOPTS$|SHELLOPTS$|PERL5OPT$|PERL5LIB$|PERLLIB$|CDPATH$|CLANG_CONFIG_|CPATH$|C_INCLUDE_PATH$|CPLUS_INCLUDE_PATH$|OBJC_INCLUDE_PATH$|COMPILER_PATH$|GCC_EXEC_PREFIX$|SDKROOT$|LIBRARY_PATH$|CFLAGS$|CPPFLAGS$|LDFLAGS$|MSYS2_ARG_CONV_EXCL$|MSYS2_ENV_CONV_EXCL$|CL$|_CL_$|CC$|CXX$|LINK$|_LINK_$)/.test(key)
             && !/^(GIT_|GIT$)/.test(key)) env[key] = value;
     }
     return env;
@@ -351,7 +351,7 @@ function witness(config) {
         pin(installedVerifier, config['installed-verifier-sha256']);
         pin(installedObservation, config['installed-observation-sha256']);
         const receipt = path.join(output, 'installed-inputs.' + position + '.sdn');
-        const args = ['-NoProfile', '-NonInteractive', '-File', installedVerifier,
+        const args = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', installedVerifier,
             '-ExpectedObservation', installedObservation, '-ExpectedObservationSha256', config['installed-observation-sha256'],
             '-Clang', tools.clang, '-Linker', tools.linker, '-Position', position, '-Receipt', receipt];
         if (previous) {
