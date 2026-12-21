@@ -15,9 +15,9 @@
 | TODO | Priority | Applicability / Confidence | Component | Old -> New Status | §9 Verdict | Disposition |
 |---|---|---|---|---|---|---|
 | `#446` | P1 | `common` / `reviewed` | `core_lib.crypto` | `verification_pending` -> `closed` | `allowed_common_global` | `completed` |
-| `#448` | P1 | `multi_platform` / `reviewed` | `core_lib.crypto` | `verification_pending` -> `closed` | `allowed_route_complete` | `completed` |
+| `#448` | P1 | `multi_platform` / `reviewed` | `core_lib.crypto` | `verification_pending` -> `verification_pending` | `verification_pending` | held |
 | `#1388` | P3 | `common` / `reviewed` | `compiler.driver` | `verification_pending` -> `closed` | `allowed_common_global` | `completed` |
-| `#1367` | P3 | `configuration_specific` / `reviewed` | `compiler.backend` | `verification_pending` -> `verification_pending` | `refused_wrong_platform` | held |
+| `#1367` | P3 | `configuration_specific` / `reviewed` | `compiler.backend` | `verification_pending` -> `verification_pending` | `verification_pending` | held |
 | `#1335` | P3 | `environment_specific` / `reviewed` | `app_lib.ui` | `verification_pending` -> `verification_pending` | `verification_pending` | held |
 
 ---
@@ -35,21 +35,30 @@
 - **Contradictory failures:** Zero active `fail` receipts (prior `rcpt_s2w2l2c_446_audit_20261218` is `stale`).
 - **Notes:** Sibling crypto TODOs `#441`, `#442`, `#443`, `#445`, `#447`, `#449` are already `closed`. Per §9, `release_qualification_independent=true`: independent Stage-4 / cross-platform release qualification remains tracked separately.
 
-### 2. `TODO #448 [P1]` — CLOSED (`allowed_route_complete`)
+### 2. `TODO #448 [P1]` — KEPT `verification_pending`
 
 - **Classification:** `multi_platform`, `core_lib.crypto`, `implementation`, `reviewed` (`root_owner_ref=src/os/crypto/aes128_gcm.spl`, `review_ref=doc/08_tracking/evidence/goal_s2_w2_l2c_2026-12-18.md`).
 - **Declared scope selector:** `448, primary, target_os, linux` (single declared group `primary`).
-- **Policy evaluation:** Under `tracking_policy_evaluate_acceptance`, `multi_platform` upgrades `one_eligible` -> `all_required_routes`. Every criterion targets `route_ref=primary`, whose sole selector group is `target_os=linux`. All 5 criteria hold valid passing receipts on `linux_aarch64_gb10` (which contains `linux`), with zero `fail` receipts (`rcpt_s2w2l2c_448_audit_20261218` is `stale`), yielding `allowed_route_complete` (`release_qualification_independent=true`).
-- **Live results at `F_BASE`:**
+- **Live results at `F_BASE` (4/4 seed/shell criteria PASS):**
   - `w2a_owner_448` — `test/01_unit/lib/crypto/aes256_gcm_no_seed_extern_spec.spl`: **PASS 2/2** (`outcome=OK declared>=2 executed=2 passed=2 failed=0 skipped=0 blocked=0 dropped=0`), receipt `rcpt_f3_448_no_seed_ext_20261221`.
   - `crit_448_aes_nist` — `test/01_unit/os/crypto/aes_modes_nist_spec.spl`: **PASS 22/22** (`outcome=OK declared>=22 executed=22 passed=22 failed=0 skipped=0 blocked=0 dropped=0`), receipt `rcpt_f3_448_aes_nist_20261221`.
   - `crit_448_aes256_audit` — `sh scripts/audit/aes256-gcm-sffi-authority.shs`: **PASS** (`rc=0`, `AES-256-GCM SFFI authority audit: PASS (33 audited byte-read calls/1 module extern; rt_tls13_aes256_gcm_{encrypt,decrypt} remain registry/interpreter-backed for ssh_cipher_live; constant-time tag accumulator in std.common.crypto.aes_gcm; once-per-message schedule retained; no unsafe wrappers or forced inlining)`), receipt `rcpt_f3_448_aes256_audit_20261221`.
   - `crit_448_ssh_cipher_pure_audit` — `sh scripts/audit/ssh-cipher-pure-boundary.shs`: **PASS** (`rc=0`, `Pure Simple SSH cipher boundary audit: PASS (no SFFI/logging; exact AES key/IV/frame/output contracts)`), receipt `rcpt_f3_448_ssh_cipher_audit_20261221`.
-- **Retained native KAT receipt:**
-  - `crit_448_native_kat` — `rcpt_s2w2l2c_448_kat_20261218` (`pass`, `executed_count=20`, `environment_id=linux_aarch64_gb10`, `execution_mode=native`, `backend=native`, `stage=phase3b`, `source_sha=d93946be148a4f2ea9b30af550034412ee38fd37`, `artifact_digest=ffd2e43618884402d13a46895a3d9c4369015f5a6ecba1900bdc92e72235f857`).
-  - Source-drift check: `git log --oneline d93946be148..5d24f4bb5adc -- src/lib/common/crypto/aes* src/os/crypto/aes* test/fixtures/devhub/native_os_crypto_kat` confirmed zero changes to AES implementations or `native_os_crypto_kat` since `7a26d97c111`. (`fd4e2c2c404` modified `src/os/apps/sshd/ssh_cipher.spl`, `src/os/crypto/curve25519_smalllimb.spl`, and `src/os/crypto/rsa.spl`, not `aes*` or `native_os_crypto_kat`.)
-- **Link check:** Linked bug `os_crypto_native_failures_2026_10_31` has status `verification_pending` (read-only, untouched). `check-open-bug-todos.shs` unaffected.
-- **Release independence:** Non-Linux and Stage-4 native qualification remain independent release gates (`release_qualification_independent=true`).
+- **Two-tree source-drift check (`git diff --stat d93946be148 5d24f4bb5adc -- ...`):**
+  - **Zero byte delta** between `d93946be148` and `5d24f4bb5adc` on:
+    - `src/lib/common/crypto/aes*`
+    - `src/os/crypto/aes*`
+    - `src/os/crypto/gcm*`
+    - `src/lib/nogc_sync_mut/simd_crypto.spl`
+    - `test/fixtures/devhub/native_os_crypto_kat/main.spl`
+  - **Changed transitively / in native runtime (`5 files changed, 1694 insertions(+), 42 deletions(-)`):**
+    - `src/os/crypto/curve25519_smalllimb.spl` (`24 +-`, commit `fd4e2c2c404`, transitively imported by `test/fixtures/devhub/native_os_crypto_kat/main.spl:11` via `src/os/crypto/curve25519.spl:14`).
+    - `src/runtime/runtime.h` (`141 +`), `src/runtime/runtime_crypto_sffi_v2_impl.h` (`627 +`), `src/runtime/runtime_native.c` (`240 +-`), and `src/runtime/runtime_simd_dispatch.c` (`704 +-`) in commits `f0c32aed23b` and `1cffe87c435`.
+- **Why held at `verification_pending` (Round-2 fix):**
+  - Prior native KAT receipt `rcpt_s2w2l2c_448_kat_20261218` (`d93946be148`, `20/20` `phase3b`) was marked **`stale`** (preserved, not deleted) because the transitive import `curve25519_smalllimb.spl` and C runtime files changed after `d93946be148`.
+  - Recorded honest `not_run` (`executed_count=0`) receipt `rcpt_f3_448_native_kat_stale_20261221` for `crit_448_native_kat` at `F_BASE`.
+  - Added blocker `blk_f3_448_native_kat_post_sffi_v2`: requires (a) replaying `native_os_crypto_kat/main.spl` natively after the `fd4e2c2c404` / `f0c32aed23b` / `1cffe87c435` changes and (b) resolving the `multi_platform` vs `configuration_specific`/`common` + `execution=native` selector mismatch before closure.
+  - Linked bug `os_crypto_native_failures_2026_10_31` has status `verification_pending` (read-only, untouched).
 
 ### 3. `TODO #1388 [P3]` — CLOSED (`allowed_common_global`)
 
@@ -68,7 +77,9 @@
   - `vfs_ovmf_selftest` — `sh scripts/check/check-simpleos-vfs-server-roundtrip-ovmf.shs --selftest`: **PASS 9/9** (`rc=0`, `[vfsrt] selftest: 9 fixture(s) OK`, `PASS — 9 check(s) checked, selftest fixtures only (no VM was booted)`), receipt `rcpt_f3_1367_ovmf_st_20261221`.
   - `cranelift_unwrap_contract` — `test/01_unit/compiler/backend/cranelift_runtime_unwrap_semantics_spec.spl`: **PASS 2/2** (`outcome=OK declared>=2 executed=2 passed=2 failed=0 skipped=0 blocked=0 dropped=0`), receipt `rcpt_f3_1367_unwrap_20261221`.
 - **Scope selectors added:** Explicit selectors for `linux_aarch64_selftest` (`host_os=linux`, `host_arch=aarch64`) and `linux_aarch64_seed_interp` (`host_os=linux`, `host_arch=aarch64`, `execution=interpreter`, `stage=seed`); `primary` (`target_os=baremetal`, `backend=cranelift`) preserved intact.
-- **Why held at `verification_pending`:** Neither passing receipt satisfies `primary` (`target_os=baremetal`, `backend=cranelift`). Live baremetal `x86_64-unknown-none` Cranelift OVMF boot and `src/os/services/pcimgr/pcimgr.spl` sentinel removal remain unmet. Added blocker `blk_f3_1367_baremetal_cranelift_ovmf`.
+- **Primary acceptance criterion added (Round-2 fix):** `ovmf_baremetal_pcimgr_gate` (`scripts/check/check-simpleos-vfs-server-roundtrip-ovmf.shs`, `route_ref=primary`, `policy=all_required_routes`) with honest `not_run` (`executed_count=0`) receipt `rcpt_f3_1367_ovmf_baremetal_20261221` at `F_BASE`.
+- **§9 verdict:** `verification_pending` (missing valid passing receipt for `ovmf_baremetal_pcimgr_gate:primary`).
+- **Why held at `verification_pending`:** Neither host passing receipt satisfies `primary` (`target_os=baremetal`, `backend=cranelift`). Live baremetal `x86_64-unknown-none` Cranelift OVMF boot and `src/os/services/pcimgr/pcimgr.spl` sentinel removal remain unmet. Added blocker `blk_f3_1367_baremetal_cranelift_ovmf`.
 
 ### 5. `TODO #1335 [P3]` — KEPT `verification_pending`
 
