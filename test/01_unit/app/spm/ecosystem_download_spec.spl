@@ -60,11 +60,16 @@ fn _write_mock_gh_script(script_path: text, releases_json: text, assets_dir: tex
     val (_, _, rc) = process_run("chmod", ["+x", script_path])
     rc == 0
 
-fn _make_split_bin_archive(root: text, archive_prefix: text, ver: text, platform: text, bin_name: text) -> (text, text):
+fn _make_split_bin_archive(root: text, archive_prefix: text, ver: text, platform: text, bin_name: text, lib_names: [text] = []) -> (text, text):
     val folder = "{archive_prefix}-{ver}-{platform}"
     val src_dir = root + "/src/" + folder
     dir_create_all(src_dir + "/bin")
-    file_write(src_dir + "/bin/" + bin_name, "#!/bin/sh\necho ok\n")
+    if bin_name != "":
+        file_write(src_dir + "/bin/" + bin_name, "#!/bin/sh\necho ok\n")
+    if lib_names.len() > 0:
+        dir_create_all(src_dir + "/lib")
+        for lib_name in lib_names:
+            file_write(src_dir + "/lib/" + lib_name, "offline library fixture\n")
     val archive_name = "{folder}.tar.gz"
     val archive_path = root + "/" + archive_name
     val (_, _, rc) = process_run(tools_tar_command(), ["-czf", archive_path, "-C", root + "/src", folder])
@@ -349,6 +354,20 @@ describe "spm ecosystem repository resolution and manifest parsing":
         ], true)
         expect(rc_dev_server).to_equal(0)
         expect(file_exists(server_install_dir + "/" + server_bin)).to_equal(true)
+
+        # Neither spelling of a static library satisfies the Dev Server executable request.
+        val server_lib_dir = root + "/dev-server-library-only"
+        dir_create_all(server_lib_dir + "/assets")
+        val server_lib_pair = _make_split_bin_archive(server_lib_dir + "/assets", "simple-caret-suite", "0.7.0", plat, "", ["simple-dev-server.a", "simple_dev_server.a"])
+        val server_lib_json = "[{\"tag_name\":\"v0.7.0\",\"name\":\"v0.7.0\",\"draft\":false,\"prerelease\":false,\"published_at\":\"2026-12-19T00:00:00Z\",\"assets\":[{\"name\":\"" + server_lib_pair.0 + "\"},{\"name\":\"" + server_lib_pair.0 + ".sha256\"}]}]"
+        val server_lib_gh = server_lib_dir + "/mock-gh.sh"
+        expect(_write_mock_gh_script(server_lib_gh, server_lib_json, server_lib_dir + "/assets", server_lib_dir + "/gh.log")).to_equal(true)
+        val rc_library_only = cmd_install(cfg, [
+            "dev-server", "--binary-only", "--github-cli=" + server_lib_gh,
+            "--install-dir=" + server_lib_dir + "/bin", "--cache-dir=" + server_lib_dir + "/cache"
+        ], true)
+        expect(rc_library_only).to_equal(1)
+        expect(file_exists(server_lib_dir + "/bin/" + server_bin)).to_equal(false)
 
         # 4. Empty releases: --binary-only fails closed; default falls back cleanly to Git source install
         val empty_dir = root + "/empty"
