@@ -13,6 +13,7 @@
 #   4. checks for the SAME determinate marker the QEMU gate checks
 #      ("ALL RV32 NVME FW CHECKS PASS").
 #
+# --full-nand uses the full workload watchdog for an explicitly supplied FW_ELF.
 # NO Vivado. GHDL simulation only.
 set -e
 ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
@@ -24,6 +25,18 @@ LD_SCRIPT="$RTL_DIR/nvme_fw_rv32_bram.ld"
 FW_OBJ="${FW_OBJ:-$ROOT_DIR/build/test-artifacts/nvme_fw_rv32_minimal.o}"
 START_OBJ="${START_OBJ:-$ROOT_DIR/build/test-artifacts/nvme_fw_rv32_minimal_start.o}"
 PREBUILT_FW_ELF="${FW_ELF:-}"
+FULL_NAND=0
+if [ "$#" -ne 0 ]; then
+  if [ "$#" -ne 1 ] || [ "$1" != "--full-nand" ]; then
+    echo "Usage: $0 [--full-nand]" >&2
+    exit 2
+  fi
+  if [ -z "$PREBUILT_FW_ELF" ]; then
+    echo "ERROR: --full-nand requires an explicit FW_ELF" >&2
+    exit 2
+  fi
+  FULL_NAND=1
+fi
 
 command -v ghdl >/dev/null 2>&1 || { echo "ERROR: ghdl not found in PATH"; exit 1; }
 command -v ld.lld >/dev/null 2>&1 || { echo "ERROR: ld.lld not found in PATH"; exit 1; }
@@ -175,8 +188,13 @@ echo "OK"
 # 4. Run from WORK_DIR so the core's relative init_rom open finds rv32_payload.mem.
 printf "  Running simulation (log: %s) ...\n" "$SIM_LOG"
 SIM_STATUS=0
+set --
+if [ "$FULL_NAND" -eq 1 ]; then
+  set -- -gG_FULL_NAND=true
+  echo "  Full NAND testbench watchdog: 15 ms"
+fi
 (cd "$WORK_DIR" && ghdl -r --std=08 --workdir="$WORK_DIR" \
-  tb_rv32_nvme_fw_smoke --stop-time=18ms) > "$SIM_LOG" 2>&1 || SIM_STATUS=$?
+  tb_rv32_nvme_fw_smoke "$@" --stop-time=18ms) > "$SIM_LOG" 2>&1 || SIM_STATUS=$?
 printf '%s\n' "$SIM_STATUS" > "$SIM_STATUS_FILE"
 if [ "$SIM_STATUS" -ne 0 ]; then
   echo "STATUS: FAIL ghdl-rv32-nvme-fw simulator-exit=$SIM_STATUS (see $SIM_LOG)"
