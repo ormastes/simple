@@ -1407,7 +1407,7 @@ RuntimeValue rt_slice(RuntimeValue collection, RuntimeValue start, RuntimeValue 
         }
         RuntimeValue result = rt_array_new(ENCODE_INT(e > s ? e - s : 0));
         for (int64_t i = s; (stride > 0) ? (i < e) : (i > e); i += stride) {
-            rt_array_push(result, a->items[i]);
+            rt_array_push(result, (a->hdr.gc_flags & 0x08 /* BYTE_PACKED */) ? (RuntimeValue)((const uint8_t *)a->items)[i] : a->items[i]);
         }
         return result;
     }
