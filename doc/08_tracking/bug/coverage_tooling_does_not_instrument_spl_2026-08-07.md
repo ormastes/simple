@@ -1,5 +1,7 @@
 # Coverage tooling does not reproduce end-to-end — no `spl-coverage` CLI in the deployed binary, no branch probes emitted by production MIR lowering, and no coverage artifact written by the spipe/.spl test-runner path
-## Status: STALE 2026-11-11 (lane p3-seedA) — premise dead at the lane base for
+Status: CLOSED (P2) — verified end-to-end on tip-rebuilt Rust seed (2026-12-21)
+
+## Prior Status: STALE 2026-11-11 (lane p3-seedA) — premise dead at the lane base for
   the spipe/.spl runner path. The named blockers are cleared (the `spl-coverage`
   CLI is registered in the seed driver; the supporting coverage source is landed
   and tracked), and this lane verified end-to-end that a `--coverage` run emits
@@ -671,3 +673,11 @@ Disposition: STALE. Header flipped Open/P2 → STALE 2026-11-11 (lane p3-seedA).
     - `SIMPLE_COVERAGE=1 compile --emit-mir` emitted `PathProbe`, `ConditionProbe` x2, and `DecisionProbe` with real source path/line/col.
     - `SIMPLE_COVERAGE=1 SIMPLE_COVERAGE_OUTPUT=/tmp/cov_sc2.sdn` running `i < xs.len() and xs[i] == 42` over `[42]` and `[]` exited `SC2_RC=10` (short-circuit prevented OOB trap) and wrote real `decisions` + `conditions` tables to SDN.
 - **Status:** transitioned to `wait-verify` pending Rust seed rebuild (`bin/local/simple`).
+
+## Verification & Closure 2026-12-21 (Wave D2, `linux_aarch64`, `ee6f21705fc44e07cd26ba3d9a89d8d88920fe52`, tip seed `sha256: 49bb6f40161b9c70cd3aa76e5cfc8dfee50010a8c893c711fb147e91601d1b8d`)
+
+- `cargo test -p simple-compiler --lib -- coverage`: **614/614 PASS**.
+- `test/01_unit/app/cli/dispatch/spl_coverage_row_spec.spl`: **2/2 PASS**; `test/01_unit/app/spl_coverage_spec.spl`: **3/3 PASS**.
+- Live `SIMPLE_COVERAGE=1 run`: `COV_RESULT=60`, wrote `cov.sdn` (`1328` bytes) with real `decisions` and short-circuit `conditions`.
+- Live `SIMPLE_COVERAGE=1 compile --emit-mir`: emitted `PathProbe` x2, `ConditionProbe` x4, `DecisionProbe` x4 with exact `file:line:column` spans.
+- Transitioned `verification_pending -> closed` (`doc/08_tracking/evidence/wave_d2_seed_verify_closures_2026-12-21.md`).

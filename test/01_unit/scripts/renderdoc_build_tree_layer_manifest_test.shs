@@ -1,0 +1,724 @@
+#!/bin/sh
+# Unit regression test for RenderDoc build-tree layer manifest staging,
+# dynamic $HOME/toolchains probing, Electron implicit-layer --in-process-gpu
+# capture wiring, and bounded SIGTERM->SIGKILL trap cleanup.
+set -eu
+
+ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)"
+COMMON_SHS="$ROOT_DIR/scripts/lib/renderdoc-evidence-common.shs"
+
+TEST_TMP="$(mktemp -d "${TMPDIR:-/tmp}/rdoc-layer-manifest-test.XXXXXX")"
+
+terminate_test_pid() {
+    _ttp="${1:-}"
+    [ -n "$_ttp" ] || return 0
+    if kill -0 "$_ttp" 2>/dev/null; then
+        kill -TERM "$_ttp" 2>/dev/null || true
+        _tti=0
+        while [ "$_tti" -lt 20 ] && kill -0 "$_ttp" 2>/dev/null; do
+            sleep 0.1
+            _tti=$((_tti + 1))
+        done
+        if kill -0 "$_ttp" 2>/dev/null; then
+            kill -KILL "$_ttp" 2>/dev/null || true
+        fi
+    fi
+    wait "$_ttp" 2>/dev/null || true
+}
+
+BG_PID_1=""
+BG_PID_2=""
+cleanup() {
+    set +e
+    terminate_test_pid "$BG_PID_1"
+    BG_PID_1=""
+    terminate_test_pid "$BG_PID_2"
+    BG_PID_2=""
+    rm -rf "$TEST_TMP"
+}
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+
+fail() {
+    echo "FAIL: $*" >&2
+    exit 1
+}
+
+assert_contains() {
+    _needle="$1"
+    _file="$2"
+    grep -F -- "$_needle" "$_file" >/dev/null 2>&1 || fail "expected '$_needle' in $_file (got: $(cat "$_file" 2>/dev/null || true))"
+}
+
+assert_no_tmp_files() {
+    _dir="$1"
+    if [ -d "$_dir" ]; then
+        _leftovers="$(find "$_dir" -name '.renderdoc_capture.json.tmp.*' 2>/dev/null)"
+        [ -z "$_leftovers" ] || fail "leftover temp manifest files in $_dir: $_leftovers"
+    fi
+}
+
+make_valid_manifest() {
+    _dst="$1"
+    _lib_path="$2"
+    mkdir -p "$(dirname -- "$_dst")"
+    cat >"$_dst" <<EOF
+{
+  "file_format_version" : "1.1.2",
+  "layer" : {
+    "name": "VK_LAYER_RENDERDOC_Capture",
+    "type": "GLOBAL",
+    "library_path": "$_lib_path",
+    "api_version": "1.3.131",
+    "implementation_version": "36",
+    "description": "Debugging capture layer for RenderDoc",
+    "enable_environment": {
+      "ENABLE_VULKAN_RENDERDOC_CAPTURE": "1"
+    }
+  }
+}
+EOF
+}
+
+make_fake_build_tree() {
+    _tree="$1"
+    mkdir -p "$_tree/bin" "$_tree/lib"
+    printf '#!/bin/sh\nexit 0\n' >"$_tree/bin/renderdoccmd"
+    chmod +x "$_tree/bin/renderdoccmd"
+    printf 'ELF_FAKE_LIBRENDERDOC\n' >"$_tree/lib/librenderdoc.so"
+}
+
+# 1. Dynamic $HOME/toolchains/renderdoc/build and xvfb-root probing + set -u safety with unset HOME
+FAKE_HOME="$TEST_TMP/fake-home"
+EMPTY_ROOT="$TEST_TMP/empty-repo"
+mkdir -p "$EMPTY_ROOT" "$FAKE_HOME/toolchains/xvfb-root/root/usr/bin"
+make_fake_build_tree "$FAKE_HOME/toolchains/renderdoc/build"
+printf '#!/bin/sh\nexit 0\n' >"$FAKE_HOME/toolchains/xvfb-root/root/usr/bin/Xvfb"
+printf '#!/bin/sh\nexit 0\n' >"$FAKE_HOME/toolchains/xvfb-root/root/usr/bin/xdpyinfo"
+chmod +x "$FAKE_HOME/toolchains/xvfb-root/root/usr/bin/Xvfb" "$FAKE_HOME/toolchains/xvfb-root/root/usr/bin/xdpyinfo"
+
+(
+    set -eu
+    HOME="$FAKE_HOME"
+    unset RDOC_HOME RDOC_XVFB RDOC_XDPYINFO
+    PATH="/bin:/usr/bin"
+    export HOME PATH
+    . "$COMMON_SHS"
+    found_rdoc="$(rdoc_find_renderdoc_home "$EMPTY_ROOT")"
+    [ "$found_rdoc" = "$FAKE_HOME/toolchains/renderdoc/build" ] || fail "unexpected rdoc_home: $found_rdoc"
+    found_x11_dir="$(rdoc_find_x11_bin_dir)"
+    [ "$found_x11_dir" = "$FAKE_HOME/toolchains/xvfb-root/root/usr/bin" ] || fail "unexpected x11 dir: $found_x11_dir"
+    found_xvfb="$(PATH=/nonexistent rdoc_find_xvfb)"
+    [ "$found_xvfb" = "$FAKE_HOME/toolchains/xvfb-root/root/usr/bin/Xvfb" ] || fail "unexpected xvfb: $found_xvfb"
+)
+
+(
+    set -eu
+    unset HOME RDOC_HOME RDOC_CHROME RDOC_XVFB
+    . "$COMMON_SHS"
+    search_val="$(rdoc_renderdoc_search_paths_value "$EMPTY_ROOT")"
+    case "$search_val" in
+        *HOME_UNSET/toolchains/renderdoc/build*) ;;
+        *) fail "unset HOME search paths missing HOME_UNSET sentinel: $search_val" ;;
+    esac
+    rc_home=0
+    PATH=/nonexistent rdoc_find_renderdoc_home "$EMPTY_ROOT" >/dev/null 2>&1 || rc_home=$?
+    [ "$rc_home" -ne 0 ] || fail "expected rdoc_find_renderdoc_home to fail with unset HOME and empty PATH"
+    rc_xvfb=0
+    PATH=/nonexistent rdoc_find_xvfb >/dev/null 2>&1 || rc_xvfb=$?
+    [ "$rc_xvfb" -ne 0 ] || fail "expected rdoc_find_xvfb to fail with unset HOME and empty PATH"
+)
+
+# 2. Positive: build-tree lib/renderdoc_capture.json staging (rewrites /usr/local/lib/librenderdoc.so)
+BT_HOME="$TEST_TMP/bt-positive"
+BT_OUT="$TEST_TMP/out-bt-positive"
+mkdir -p "$BT_OUT"
+make_fake_build_tree "$BT_HOME"
+make_valid_manifest "$BT_HOME/lib/renderdoc_capture.json" "/usr/local/lib/librenderdoc.so"
+
+(
+    set -eu
+    . "$COMMON_SHS"
+    rdoc_prepare_vulkan_layer_manifest "$EMPTY_ROOT" "$BT_HOME" "$BT_OUT" "$BT_OUT/evidence.env" "rdoc_electron"
+    [ "$rdoc_layer_status" = "pass" ] || fail "expected rdoc_layer_status=pass, got $rdoc_layer_status"
+    [ "$rdoc_layer_manifest" = "$BT_OUT/vulkan-layer.d/renderdoc_capture.json" ] || fail "unexpected manifest path: $rdoc_layer_manifest"
+    [ -f "$rdoc_layer_manifest" ] && [ ! -L "$rdoc_layer_manifest" ] || fail "staged manifest must be regular file"
+)
+assert_contains "\"library_path\": \"$BT_HOME/lib/librenderdoc.so\"" "$BT_OUT/vulkan-layer.d/renderdoc_capture.json"
+assert_contains "rdoc_electron_vulkan_layer_manifest_status=pass" "$BT_OUT/evidence.env"
+assert_contains "rdoc_electron_vulkan_layer_manifest_source=$BT_HOME/lib/renderdoc_capture.json" "$BT_OUT/evidence.env"
+assert_no_tmp_files "$BT_OUT/vulkan-layer.d"
+
+# 3. Positive: installed-tree etc/vulkan/implicit_layer.d/renderdoc_capture.json staging
+INST_HOME="$TEST_TMP/inst-positive"
+INST_OUT="$TEST_TMP/out-inst-positive"
+mkdir -p "$INST_OUT"
+make_fake_build_tree "$INST_HOME"
+make_valid_manifest "$INST_HOME/etc/vulkan/implicit_layer.d/renderdoc_capture.json" "/io/dist/lib/librenderdoc.so"
+
+(
+    set -eu
+    . "$COMMON_SHS"
+    rdoc_prepare_vulkan_layer_manifest "$EMPTY_ROOT" "$INST_HOME" "$INST_OUT" "$INST_OUT/evidence.env" "rdoc_simple"
+)
+assert_contains "\"library_path\": \"$INST_HOME/lib/librenderdoc.so\"" "$INST_OUT/vulkan-layer.d/renderdoc_capture.json"
+assert_contains "rdoc_simple_vulkan_layer_manifest_status=pass" "$INST_OUT/evidence.env"
+assert_no_tmp_files "$INST_OUT/vulkan-layer.d"
+
+# 4. Negative: missing manifest
+MISS_HOME="$TEST_TMP/bt-missing-manifest"
+MISS_OUT="$TEST_TMP/out-missing-manifest"
+mkdir -p "$MISS_OUT"
+make_fake_build_tree "$MISS_HOME"
+
+miss_rc=0
+(
+    set -eu
+    . "$COMMON_SHS"
+    rdoc_prepare_vulkan_layer_manifest "$EMPTY_ROOT" "$MISS_HOME" "$MISS_OUT" "$MISS_OUT/evidence.env" "rdoc_electron"
+) >"$MISS_OUT/stdout.log" 2>"$MISS_OUT/stderr.log" || miss_rc=$?
+[ "$miss_rc" -ne 0 ] || fail "missing manifest must return non-zero"
+assert_contains "missing-renderdoc-layer-manifest" "$MISS_OUT/stderr.log"
+assert_contains "rdoc_electron_vulkan_layer_manifest_status=fail" "$MISS_OUT/evidence.env"
+assert_contains "rdoc_electron_vulkan_layer_manifest_reason=missing-renderdoc-layer-manifest" "$MISS_OUT/evidence.env"
+[ ! -e "$MISS_OUT/vulkan-layer.d/renderdoc_capture.json" ] || fail "missing manifest must not stage output"
+assert_no_tmp_files "$MISS_OUT/vulkan-layer.d"
+
+# 5. Negative: symlinked manifest, symlinked intermediate dir, symlinked target, symlinked library
+SYM_HOME="$TEST_TMP/bt-symlink-manifest"
+SYM_OUT="$TEST_TMP/out-symlink-manifest"
+mkdir -p "$SYM_OUT"
+make_fake_build_tree "$SYM_HOME"
+make_valid_manifest "$TEST_TMP/external_manifest.json" "/usr/local/lib/librenderdoc.so"
+ln -s "$TEST_TMP/external_manifest.json" "$SYM_HOME/lib/renderdoc_capture.json"
+
+sym_rc=0
+(
+    set -eu
+    . "$COMMON_SHS"
+    rdoc_prepare_vulkan_layer_manifest "$EMPTY_ROOT" "$SYM_HOME" "$SYM_OUT" "$SYM_OUT/evidence.env" "rdoc_electron"
+) >"$SYM_OUT/stdout.log" 2>"$SYM_OUT/stderr.log" || sym_rc=$?
+[ "$sym_rc" -ne 0 ] || fail "symlinked manifest must return non-zero"
+assert_contains "symlink-renderdoc-layer-manifest" "$SYM_OUT/stderr.log"
+[ ! -e "$SYM_OUT/vulkan-layer.d/renderdoc_capture.json" ] || fail "symlinked manifest must not stage output"
+
+SYMDIR_HOME="$TEST_TMP/bt-symlink-dir"
+SYMDIR_OUT="$TEST_TMP/out-symlink-dir"
+mkdir -p "$SYMDIR_OUT" "$TEST_TMP/real-etc-dir"
+make_fake_build_tree "$SYMDIR_HOME"
+make_valid_manifest "$SYMDIR_HOME/lib/renderdoc_capture.json" "/usr/local/lib/librenderdoc.so"
+ln -s "$TEST_TMP/real-etc-dir" "$SYMDIR_HOME/etc"
+
+symdir_rc=0
+(
+    set -eu
+    . "$COMMON_SHS"
+    rdoc_prepare_vulkan_layer_manifest "$EMPTY_ROOT" "$SYMDIR_HOME" "$SYMDIR_OUT" "$SYMDIR_OUT/evidence.env" "rdoc_electron"
+) >"$SYMDIR_OUT/stdout.log" 2>"$SYMDIR_OUT/stderr.log" || symdir_rc=$?
+[ "$symdir_rc" -ne 0 ] || fail "symlinked intermediate manifest dir must return non-zero"
+assert_contains "symlink-renderdoc-layer-manifest-dir" "$SYMDIR_OUT/stderr.log"
+
+CANARY="$TEST_TMP/canary.txt"
+printf 'UNTOUCHED\n' >"$CANARY"
+SYMTGT_OUT="$TEST_TMP/out-symlink-target"
+mkdir -p "$SYMTGT_OUT/vulkan-layer.d"
+ln -s "$CANARY" "$SYMTGT_OUT/vulkan-layer.d/renderdoc_capture.json"
+
+symtgt_rc=0
+(
+    set -eu
+    . "$COMMON_SHS"
+    rdoc_prepare_vulkan_layer_manifest "$EMPTY_ROOT" "$BT_HOME" "$SYMTGT_OUT" "$SYMTGT_OUT/evidence.env" "rdoc_electron"
+) >"$SYMTGT_OUT/stdout.log" 2>"$SYMTGT_OUT/stderr.log" || symtgt_rc=$?
+[ "$symtgt_rc" -ne 0 ] || fail "symlinked target manifest must return non-zero"
+[ "$(cat "$CANARY")" = "UNTOUCHED" ] || fail "canary target was overwritten through symlink"
+
+SYMLIB_HOME="$TEST_TMP/bt-symlink-lib"
+SYMLIB_OUT="$TEST_TMP/out-symlink-lib"
+mkdir -p "$SYMLIB_OUT"
+make_fake_build_tree "$SYMLIB_HOME"
+rm -f "$SYMLIB_HOME/lib/librenderdoc.so"
+ln -s "$BT_HOME/lib/librenderdoc.so" "$SYMLIB_HOME/lib/librenderdoc.so"
+make_valid_manifest "$SYMLIB_HOME/lib/renderdoc_capture.json" "/usr/local/lib/librenderdoc.so"
+
+symlib_rc=0
+(
+    set -eu
+    . "$COMMON_SHS"
+    rdoc_prepare_vulkan_layer_manifest "$EMPTY_ROOT" "$SYMLIB_HOME" "$SYMLIB_OUT" "$SYMLIB_OUT/evidence.env" "rdoc_electron"
+) >"$SYMLIB_OUT/stdout.log" 2>"$SYMLIB_OUT/stderr.log" || symlib_rc=$?
+[ "$symlib_rc" -ne 0 ] || fail "symlinked librenderdoc.so must return non-zero"
+assert_contains "symlink-renderdoc-layer-library" "$SYMLIB_OUT/stderr.log"
+
+# 6. Negative: wrong library path in JSON, missing librenderdoc.so, and path traversal
+BADLIB_HOME="$TEST_TMP/bt-wrong-libpath"
+BADLIB_OUT="$TEST_TMP/out-wrong-libpath"
+mkdir -p "$BADLIB_OUT"
+make_fake_build_tree "$BADLIB_HOME"
+make_valid_manifest "$BADLIB_HOME/lib/renderdoc_capture.json" "/usr/local/lib/libwrong_not_renderdoc.so"
+
+badlib_rc=0
+(
+    set -eu
+    . "$COMMON_SHS"
+    rdoc_prepare_vulkan_layer_manifest "$EMPTY_ROOT" "$BADLIB_HOME" "$BADLIB_OUT" "$BADLIB_OUT/evidence.env" "rdoc_electron"
+) >"$BADLIB_OUT/stdout.log" 2>"$BADLIB_OUT/stderr.log" || badlib_rc=$?
+[ "$badlib_rc" -ne 0 ] || fail "wrong library_path in manifest must return non-zero"
+assert_contains "invalid-renderdoc-layer-manifest-library-path" "$BADLIB_OUT/stderr.log"
+assert_contains "rdoc_electron_vulkan_layer_manifest_reason=invalid-renderdoc-layer-manifest-library-path" "$BADLIB_OUT/evidence.env"
+[ ! -e "$BADLIB_OUT/vulkan-layer.d/renderdoc_capture.json" ] || fail "wrong library_path must not leave staged manifest"
+assert_no_tmp_files "$BADLIB_OUT/vulkan-layer.d"
+
+NOLIB_HOME="$TEST_TMP/bt-missing-lib"
+NOLIB_OUT="$TEST_TMP/out-missing-lib"
+mkdir -p "$NOLIB_OUT"
+make_fake_build_tree "$NOLIB_HOME"
+rm -f "$NOLIB_HOME/lib/librenderdoc.so"
+make_valid_manifest "$NOLIB_HOME/lib/renderdoc_capture.json" "/usr/local/lib/librenderdoc.so"
+
+nolib_rc=0
+(
+    set -eu
+    . "$COMMON_SHS"
+    rdoc_prepare_vulkan_layer_manifest "$EMPTY_ROOT" "$NOLIB_HOME" "$NOLIB_OUT" "$NOLIB_OUT/evidence.env" "rdoc_electron"
+) >"$NOLIB_OUT/stdout.log" 2>"$NOLIB_OUT/stderr.log" || nolib_rc=$?
+[ "$nolib_rc" -ne 0 ] || fail "missing librenderdoc.so must return non-zero"
+assert_contains "missing-renderdoc-layer-library" "$NOLIB_OUT/stderr.log"
+
+TRAV_OUT="$TEST_TMP/out-traversal"
+mkdir -p "$TRAV_OUT"
+trav_rc=0
+(
+    set -eu
+    . "$COMMON_SHS"
+    rdoc_prepare_vulkan_layer_manifest "$EMPTY_ROOT" "$BT_HOME" "../escape-attempt" "$TRAV_OUT/evidence.env" "rdoc_electron"
+) >"$TRAV_OUT/stdout.log" 2>"$TRAV_OUT/stderr.log" || trav_rc=$?
+[ "$trav_rc" -ne 0 ] || fail "path traversal out_dir must return non-zero"
+assert_contains "invalid-renderdoc-layer-path" "$TRAV_OUT/stderr.log"
+
+# 7. Electron implicit-layer (--in-process-gpu --use-angle=vulkan) + stubborn Xvfb/electron trap cleanup
+MOCK_DIR="$TEST_TMP/mock-capture"
+mkdir -p "$MOCK_DIR/bin" "$MOCK_DIR/out"
+make_fake_build_tree "$MOCK_DIR/rdoc"
+make_valid_manifest "$MOCK_DIR/rdoc/lib/renderdoc_capture.json" "/usr/local/lib/librenderdoc.so"
+printf '<!doctype html><html><body>widget</body></html>\n' >"$MOCK_DIR/fixture.html"
+printf '// mock display script\n' >"$MOCK_DIR/display.js"
+
+cat >"$MOCK_DIR/rdoc/bin/renderdoccmd" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = "convert" ]; then
+    out=""
+    while [ "$#" -gt 0 ]; do
+        if [ "$1" = "-o" ]; then out="$2"; shift 2; continue; fi
+        shift
+    done
+    cat >"$out" <<'XML'
+<?xml version="1.0"?>
+<rdc>
+  <header><driver>Vulkan</driver></header>
+  <chunks version="1">
+    <chunk id="1" name="vkCmdDraw"/>
+  </chunks>
+</rdc>
+XML
+    exit 0
+fi
+exit 0
+EOF
+chmod +x "$MOCK_DIR/rdoc/bin/renderdoccmd"
+
+# Mock Xvfb intentionally ignores SIGTERM so cleanup MUST escalate to SIGKILL and wait.
+cat >"$MOCK_DIR/bin/Xvfb" <<EOF
+#!/bin/sh
+echo "\$\$" >"$MOCK_DIR/xvfb.pid"
+trap '' TERM
+while :; do
+    sleep 1
+done
+EOF
+cat >"$MOCK_DIR/bin/xdpyinfo" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+cat >"$MOCK_DIR/bin/tc-client" <<'EOF'
+#!/bin/sh
+{
+    echo "rdoc_target_control_status=pass"
+    echo "rdoc_target_control_reason=pass"
+    echo "rdoc_target_control_chosen_pid=${RDOC_TARGET_CONTROL_PID:-0}"
+    echo "rdoc_target_control_capture_api=Vulkan"
+} >"${RDOC_TARGET_CONTROL_OUT}"
+exit 0
+EOF
+cat >"$MOCK_DIR/bin/electron" <<EOF
+#!/bin/sh
+echo "\$\$" >"$MOCK_DIR/electron.pid"
+printf 'args=%s\n' "\$*" >"$MOCK_DIR/electron-invoked.env"
+printf 'vk_implicit=%s\n' "\${VK_IMPLICIT_LAYER_PATH:-}" >>"$MOCK_DIR/electron-invoked.env"
+printf 'enable_rdoc=%s\n' "\${ENABLE_VULKAN_RENDERDOC_CAPTURE:-}" >>"$MOCK_DIR/electron-invoked.env"
+printf 'display=%s\n' "\${DISPLAY:-}" >>"$MOCK_DIR/electron-invoked.env"
+printf 'electron_renderdoc_display_stage=before-hold\n' >"\${ELECTRON_CAPTURE_STAGE_LOG}"
+printf '{"width":2,"height":2,"format":"argb-u32","producer":"electron-chromium-capture","nativeWidth":2,"nativeHeight":2,"pixels":[4294967295,4280513515,4294967295,4294967295]}\n' >"\${ELECTRON_CAPTURE_OUTPUT}"
+printf 'RDOCmock-vulkan-frame' >"\${RENDERDOC_CAPFILE}_frame1.rdc"
+i=0
+while [ "\$i" -lt 50 ]; do
+    if [ -n "\${ELECTRON_RENDERDOC_DONE_FILE:-}" ] && [ -f "\${ELECTRON_RENDERDOC_DONE_FILE}" ]; then
+        break
+    fi
+    sleep 0.1
+    i=\$((i + 1))
+done
+exit 0
+EOF
+chmod +x "$MOCK_DIR/bin/Xvfb" "$MOCK_DIR/bin/xdpyinfo" "$MOCK_DIR/bin/tc-client" "$MOCK_DIR/bin/electron"
+
+(
+    set -eu
+    unset DISPLAY
+    RDOC_XVFB="$MOCK_DIR/bin/Xvfb"
+    RDOC_XDPYINFO="$MOCK_DIR/bin/xdpyinfo"
+    RDOC_XVFB_SERVER_NUM=175
+    RDOC_TARGET_CONTROL_CLIENT_BIN="$MOCK_DIR/bin/tc-client"
+    RDOC_HTML_PATH="$MOCK_DIR/fixture.html"
+    RDOC_ELECTRON_CAPTURE_SCRIPT="$MOCK_DIR/display.js"
+    RDOC_ELECTRON_WIDTH=2
+    RDOC_ELECTRON_HEIGHT=2
+    export RDOC_XVFB RDOC_XDPYINFO RDOC_XVFB_SERVER_NUM RDOC_TARGET_CONTROL_CLIENT_BIN
+    export RDOC_HTML_PATH RDOC_ELECTRON_CAPTURE_SCRIPT RDOC_ELECTRON_WIDTH RDOC_ELECTRON_HEIGHT
+    . "$COMMON_SHS"
+    rdoc_capture_electron_html "$ROOT_DIR" "$MOCK_DIR/rdoc" "$MOCK_DIR/bin/electron" "$MOCK_DIR/out"
+) >"$MOCK_DIR/run.log" 2>&1
+
+assert_contains "--no-sandbox" "$MOCK_DIR/electron-invoked.env"
+assert_contains "--disable-gpu-sandbox" "$MOCK_DIR/electron-invoked.env"
+assert_contains "--in-process-gpu" "$MOCK_DIR/electron-invoked.env"
+assert_contains "--use-angle=vulkan" "$MOCK_DIR/electron-invoked.env"
+assert_contains "vk_implicit=$MOCK_DIR/out/vulkan-layer.d" "$MOCK_DIR/electron-invoked.env"
+assert_contains "enable_rdoc=1" "$MOCK_DIR/electron-invoked.env"
+assert_contains "rdoc_electron_display_mode=implicit-layer-xvfb" "$MOCK_DIR/out/evidence.env"
+assert_contains "rdoc_capture_status=pass" "$MOCK_DIR/out/evidence.env"
+assert_contains "rdoc_capture_rdc_driver=Vulkan" "$MOCK_DIR/out/evidence.env"
+assert_contains "rdoc_electron_argb_status=pass" "$MOCK_DIR/out/evidence.env"
+
+saved_xvfb_pid="$(cat "$MOCK_DIR/xvfb.pid")"
+if kill -0 "$saved_xvfb_pid" 2>/dev/null; then
+    BG_PID_1="$saved_xvfb_pid"
+    fail "stubborn mock Xvfb PID $saved_xvfb_pid survived after rdoc_capture_electron_html EXIT trap"
+fi
+
+# Mid-flight SIGTERM interrupt cleanup verification with SIGTERM-ignoring electron + Xvfb
+INT_DIR="$TEST_TMP/mock-interrupt"
+mkdir -p "$INT_DIR/bin" "$INT_DIR/out"
+cat >"$INT_DIR/bin/electron-hang" <<EOF
+#!/bin/sh
+echo "\$\$" >"$INT_DIR/electron.pid"
+trap '' TERM
+while :; do
+    sleep 1
+done
+EOF
+chmod +x "$INT_DIR/bin/electron-hang"
+
+(
+    set -eu
+    unset DISPLAY
+    RDOC_XVFB="$MOCK_DIR/bin/Xvfb"
+    RDOC_XDPYINFO="$MOCK_DIR/bin/xdpyinfo"
+    RDOC_XVFB_SERVER_NUM=179
+    RDOC_CAPTURE_TIMEOUT_SECS=30
+    export RDOC_XVFB RDOC_XDPYINFO RDOC_XVFB_SERVER_NUM RDOC_CAPTURE_TIMEOUT_SECS
+    . "$COMMON_SHS"
+    rdoc_run_electron_implicit_layer \
+        "$ROOT_DIR" "$MOCK_DIR/rdoc" "$INT_DIR/bin/electron-hang" "$MOCK_DIR/display.js" \
+        "$MOCK_DIR/fixture.html" "$INT_DIR/out" "$INT_DIR/out/evidence.env" 30 \
+        2 2 100 0 1 "" "$MOCK_DIR/rdoc/lib" "$MOCK_DIR/out/vulkan-layer.d"
+) </dev/null >"$INT_DIR/run.log" 2>&1 &
+BG_PID_2=$!
+
+wait_iter=0
+while [ "$wait_iter" -lt 40 ]; do
+    if [ -s "$INT_DIR/electron.pid" ]; then
+        break
+    fi
+    sleep 0.1
+    wait_iter=$((wait_iter + 1))
+done
+[ -s "$INT_DIR/electron.pid" ] || fail "interrupted electron mock never started"
+hang_elec_pid="$(cat "$INT_DIR/electron.pid")"
+hang_xvfb_pid="$(cat "$MOCK_DIR/xvfb.pid")"
+
+kill -TERM "$BG_PID_2" 2>/dev/null || true
+int_rc=0
+wait "$BG_PID_2" || int_rc=$?
+BG_PID_2=""
+[ "$int_rc" -eq 143 ] || fail "expected SIGTERM trap exit code 143, got $int_rc"
+if kill -0 "$hang_elec_pid" 2>/dev/null; then
+    BG_PID_1="$hang_elec_pid"
+    fail "stubborn electron PID $hang_elec_pid survived SIGTERM trap cleanup"
+fi
+if kill -0 "$hang_xvfb_pid" 2>/dev/null; then
+    BG_PID_1="$hang_xvfb_pid"
+    fail "stubborn Xvfb PID $hang_xvfb_pid survived SIGTERM trap cleanup"
+fi
+
+rm -rf "$MOCK_DIR/out"/*.rdc
+
+# 11. Non-subshell caller EXIT/INT/TERM trap preservation across rdoc_run_electron_implicit_layer
+TRAP_DIR="$TEST_TMP/caller-traps"
+mkdir -p "$TRAP_DIR/out"
+sh -eu -c '
+    COMMON_SHS="$1"
+    ROOT_DIR="$2"
+    MOCK_DIR="$3"
+    TRAP_DIR="$4"
+    unset DISPLAY
+    RDOC_XVFB="$MOCK_DIR/bin/Xvfb"
+    RDOC_XDPYINFO="$MOCK_DIR/bin/xdpyinfo"
+    RDOC_XVFB_SERVER_NUM=183
+    export RDOC_XVFB RDOC_XDPYINFO RDOC_XVFB_SERVER_NUM
+    trap "printf CALLER_EXIT\\\\n >>\"$TRAP_DIR/traps.log\"" EXIT
+    trap "printf CALLER_INT\\\\n >>\"$TRAP_DIR/traps.log\"" INT
+    trap "printf CALLER_TERM\\\\n >>\"$TRAP_DIR/traps.log\"" TERM
+    . "$COMMON_SHS"
+    rdoc_run_electron_implicit_layer \
+        "$ROOT_DIR" "$MOCK_DIR/rdoc" "$MOCK_DIR/bin/electron" "$MOCK_DIR/display.js" \
+        "$MOCK_DIR/fixture.html" "$TRAP_DIR/out" "$TRAP_DIR/out/evidence.env" 20 \
+        2 2 100 0 1 "" "$MOCK_DIR/rdoc/lib" "$MOCK_DIR/out/vulkan-layer.d"
+    trap >"$TRAP_DIR/after-traps.txt"
+' _ "$COMMON_SHS" "$ROOT_DIR" "$MOCK_DIR" "$TRAP_DIR"
+assert_contains "CALLER_EXIT" "$TRAP_DIR/after-traps.txt"
+assert_contains "CALLER_INT" "$TRAP_DIR/after-traps.txt"
+assert_contains "CALLER_TERM" "$TRAP_DIR/after-traps.txt"
+assert_contains "CALLER_EXIT" "$TRAP_DIR/traps.log"
+
+# Verify caller TERM trap is chained (and caller EXIT trap fires) on mid-flight SIGTERM
+CHAIN_DIR="$TEST_TMP/caller-trap-chain"
+mkdir -p "$CHAIN_DIR/out"
+sh -eu -c '
+    COMMON_SHS="$1"
+    ROOT_DIR="$2"
+    MOCK_DIR="$3"
+    INT_DIR="$4"
+    CHAIN_DIR="$5"
+    unset DISPLAY
+    RDOC_XVFB="$MOCK_DIR/bin/Xvfb"
+    RDOC_XDPYINFO="$MOCK_DIR/bin/xdpyinfo"
+    RDOC_XVFB_SERVER_NUM=185
+    export RDOC_XVFB RDOC_XDPYINFO RDOC_XVFB_SERVER_NUM
+    trap "printf CHAIN_EXIT\\\\n >>\"$CHAIN_DIR/chain.log\"" EXIT
+    trap "printf CHAIN_TERM\\\\n >>\"$CHAIN_DIR/chain.log\"; exit 143" TERM
+    . "$COMMON_SHS"
+    rdoc_run_electron_implicit_layer \
+        "$ROOT_DIR" "$MOCK_DIR/rdoc" "$INT_DIR/bin/electron-hang" "$MOCK_DIR/display.js" \
+        "$MOCK_DIR/fixture.html" "$CHAIN_DIR/out" "$CHAIN_DIR/out/evidence.env" 30 \
+        2 2 100 0 1 "" "$MOCK_DIR/rdoc/lib" "$MOCK_DIR/out/vulkan-layer.d"
+' _ "$COMMON_SHS" "$ROOT_DIR" "$MOCK_DIR" "$INT_DIR" "$CHAIN_DIR" </dev/null >"$CHAIN_DIR/run.log" 2>&1 &
+BG_PID_2=$!
+rm -f "$INT_DIR/electron.pid"
+wait_iter=0
+while [ "$wait_iter" -lt 40 ]; do
+    if [ -s "$INT_DIR/electron.pid" ]; then
+        break
+    fi
+    sleep 0.1
+    wait_iter=$((wait_iter + 1))
+done
+[ -s "$INT_DIR/electron.pid" ] || fail "chain-trap electron mock never started"
+chain_elec_pid="$(cat "$INT_DIR/electron.pid")"
+kill -TERM "$BG_PID_2" 2>/dev/null || true
+chain_rc=0
+wait "$BG_PID_2" || chain_rc=$?
+BG_PID_2=""
+[ "$chain_rc" -eq 143 ] || fail "expected chained SIGTERM exit code 143, got $chain_rc"
+assert_contains "CHAIN_TERM" "$CHAIN_DIR/chain.log"
+assert_contains "CHAIN_EXIT" "$CHAIN_DIR/chain.log"
+if kill -0 "$chain_elec_pid" 2>/dev/null; then
+    BG_PID_1="$chain_elec_pid"
+    fail "stubborn electron PID $chain_elec_pid survived chained SIGTERM trap cleanup"
+fi
+
+# 11b. Trailing single-quote caller traps in dash (trap prints trailing `" SIG`)
+QUOTED_DIR="$TEST_TMP/caller-traps-quoted"
+mkdir -p "$QUOTED_DIR/out"
+sh -eu -c '
+    COMMON_SHS="$1"
+    ROOT_DIR="$2"
+    MOCK_DIR="$3"
+    QUOTED_DIR="$4"
+    unset DISPLAY
+    RDOC_XVFB="$MOCK_DIR/bin/Xvfb"
+    RDOC_XDPYINFO="$MOCK_DIR/bin/xdpyinfo"
+    RDOC_XVFB_SERVER_NUM=187
+    export RDOC_XVFB RDOC_XDPYINFO RDOC_XVFB_SERVER_NUM
+    trap "printf \"QUOTED='\''ok'\''\\n\" >>\"$QUOTED_DIR/quoted.log\"" EXIT
+    trap "echo '\''quoted'\''" INT
+    . "$COMMON_SHS"
+    rdoc_run_electron_implicit_layer \
+        "$ROOT_DIR" "$MOCK_DIR/rdoc" "$MOCK_DIR/bin/electron" "$MOCK_DIR/display.js" \
+        "$MOCK_DIR/fixture.html" "$QUOTED_DIR/out" "$QUOTED_DIR/out/evidence.env" 20 \
+        2 2 100 0 1 "" "$MOCK_DIR/rdoc/lib" "$MOCK_DIR/out/vulkan-layer.d"
+    trap >"$QUOTED_DIR/after-traps-quoted.txt"
+' _ "$COMMON_SHS" "$ROOT_DIR" "$MOCK_DIR" "$QUOTED_DIR"
+assert_contains "quoted" "$QUOTED_DIR/after-traps-quoted.txt"
+assert_contains "INT" "$QUOTED_DIR/after-traps-quoted.txt"
+assert_contains "EXIT" "$QUOTED_DIR/after-traps-quoted.txt"
+assert_contains "QUOTED='ok'" "$QUOTED_DIR/quoted.log"
+
+# 11c. set -eu non-zero exit inside rdoc_run_electron_implicit_layer runs caller EXIT trap with non-zero $?
+FAIL_TRAP_DIR="$TEST_TMP/caller-trap-fail-exit"
+mkdir -p "$FAIL_TRAP_DIR"
+: >"$FAIL_TRAP_DIR/not-a-dir"
+fail_trap_rc=0
+sh -eu -c '
+    COMMON_SHS="$1"
+    ROOT_DIR="$2"
+    MOCK_DIR="$3"
+    FAIL_TRAP_DIR="$4"
+    trap "rc=\$?; printf \"FAIL_EXIT_RC=%s\\n\" \"\$rc\" >>\"$FAIL_TRAP_DIR/fail-exit.log\"" EXIT
+    . "$COMMON_SHS"
+    rdoc_run_electron_implicit_layer \
+        "$ROOT_DIR" "$MOCK_DIR/rdoc" "$MOCK_DIR/bin/electron" "$MOCK_DIR/display.js" \
+        "$MOCK_DIR/fixture.html" "$FAIL_TRAP_DIR/not-a-dir/out" "$FAIL_TRAP_DIR/evidence.env" 20 \
+        2 2 100 0 1 "" "$MOCK_DIR/rdoc/lib" "$MOCK_DIR/out/vulkan-layer.d"
+' _ "$COMMON_SHS" "$ROOT_DIR" "$MOCK_DIR" "$FAIL_TRAP_DIR" >"$FAIL_TRAP_DIR/run.log" 2>&1 || fail_trap_rc=$?
+[ "$fail_trap_rc" -ne 0 ] || fail "expected set -eu mkdir failure to exit non-zero"
+assert_contains "FAIL_EXIT_RC=$fail_trap_rc" "$FAIL_TRAP_DIR/fail-exit.log"
+
+# 12. Negative: POSIX awk JSON safety rejects backslash, quote, and CR/TAB in library path
+BS_HOME="$TEST_TMP/bt-bs\\dir"
+BS_OUT="$TEST_TMP/out-bs-path"
+mkdir -p "$BS_OUT"
+make_fake_build_tree "$BS_HOME"
+make_valid_manifest "$BS_HOME/lib/renderdoc_capture.json" "/usr/local/lib/librenderdoc.so"
+bs_rc=0
+(
+    set -eu
+    . "$COMMON_SHS"
+    rdoc_prepare_vulkan_layer_manifest "$EMPTY_ROOT" "$BS_HOME" "$BS_OUT" "$BS_OUT/evidence.env" "rdoc_electron"
+) >"$BS_OUT/stdout.log" 2>"$BS_OUT/stderr.log" || bs_rc=$?
+[ "$bs_rc" -ne 0 ] || fail "backslash in renderdoc library path must return non-zero"
+assert_contains "unsafe-renderdoc-layer-library-path" "$BS_OUT/stderr.log"
+[ ! -e "$BS_OUT/vulkan-layer.d/renderdoc_capture.json" ] || fail "backslash library path must not stage manifest"
+
+QUOTE_HOME="$TEST_TMP/bt-q\"dir"
+QUOTE_OUT="$TEST_TMP/out-quote-path"
+mkdir -p "$QUOTE_OUT"
+make_fake_build_tree "$QUOTE_HOME"
+make_valid_manifest "$QUOTE_HOME/lib/renderdoc_capture.json" "/usr/local/lib/librenderdoc.so"
+q_rc=0
+(
+    set -eu
+    . "$COMMON_SHS"
+    rdoc_prepare_vulkan_layer_manifest "$EMPTY_ROOT" "$QUOTE_HOME" "$QUOTE_OUT" "$QUOTE_OUT/evidence.env" "rdoc_electron"
+) >"$QUOTE_OUT/stdout.log" 2>"$QUOTE_OUT/stderr.log" || q_rc=$?
+[ "$q_rc" -ne 0 ] || fail "quote in renderdoc library path must return non-zero"
+assert_contains "unsafe-renderdoc-layer-library-path" "$QUOTE_OUT/stderr.log"
+[ ! -e "$QUOTE_OUT/vulkan-layer.d/renderdoc_capture.json" ] || fail "quote library path must not stage manifest"
+
+TAB_HOME="$(printf '%s/bt-tab\tdir' "$TEST_TMP")"
+TAB_OUT="$TEST_TMP/out-tab-path"
+mkdir -p "$TAB_OUT"
+make_fake_build_tree "$TAB_HOME"
+make_valid_manifest "$TAB_HOME/lib/renderdoc_capture.json" "/usr/local/lib/librenderdoc.so"
+tab_rc=0
+(
+    set -eu
+    . "$COMMON_SHS"
+    rdoc_prepare_vulkan_layer_manifest "$EMPTY_ROOT" "$TAB_HOME" "$TAB_OUT" "$TAB_OUT/evidence.env" "rdoc_electron"
+) >"$TAB_OUT/stdout.log" 2>"$TAB_OUT/stderr.log" || tab_rc=$?
+[ "$tab_rc" -ne 0 ] || fail "TAB control char in renderdoc path must return non-zero"
+assert_contains "invalid-renderdoc-layer-path" "$TAB_OUT/stderr.log"
+
+CR_HOME="$(printf '%s/bt-cr\rdir' "$TEST_TMP")"
+CR_OUT="$TEST_TMP/out-cr-path"
+mkdir -p "$CR_OUT"
+make_fake_build_tree "$CR_HOME"
+make_valid_manifest "$CR_HOME/lib/renderdoc_capture.json" "/usr/local/lib/librenderdoc.so"
+cr_rc=0
+(
+    set -eu
+    . "$COMMON_SHS"
+    rdoc_prepare_vulkan_layer_manifest "$EMPTY_ROOT" "$CR_HOME" "$CR_OUT" "$CR_OUT/evidence.env" "rdoc_electron"
+) >"$CR_OUT/stdout.log" 2>"$CR_OUT/stderr.log" || cr_rc=$?
+[ "$cr_rc" -ne 0 ] || fail "CR control char in renderdoc path must return non-zero"
+assert_contains "invalid-renderdoc-layer-path" "$CR_OUT/stderr.log"
+
+# 13. Negative: single-line minified manifest with duplicate "library_path" keys
+DUP_HOME="$TEST_TMP/bt-dup-libpath"
+DUP_OUT="$TEST_TMP/out-dup-libpath"
+mkdir -p "$DUP_OUT"
+make_fake_build_tree "$DUP_HOME"
+printf '{"file_format_version":"1.1.2","layer":{"name":"VK_LAYER_RENDERDOC_Capture","library_path":"/usr/local/lib/librenderdoc.so","library_path":"/tmp/evil.so"}}\n' >"$DUP_HOME/lib/renderdoc_capture.json"
+dup_rc=0
+(
+    set -eu
+    . "$COMMON_SHS"
+    rdoc_prepare_vulkan_layer_manifest "$EMPTY_ROOT" "$DUP_HOME" "$DUP_OUT" "$DUP_OUT/evidence.env" "rdoc_electron"
+) >"$DUP_OUT/stdout.log" 2>"$DUP_OUT/stderr.log" || dup_rc=$?
+[ "$dup_rc" -ne 0 ] || fail "same-line duplicate library_path manifest must return non-zero"
+assert_contains "invalid-renderdoc-layer-manifest-library-path" "$DUP_OUT/stderr.log"
+[ ! -e "$DUP_OUT/vulkan-layer.d/renderdoc_capture.json" ] || fail "duplicate library_path must not stage manifest"
+
+# 14. Recursive depth >= 2 descendant cleanup (parent -> child -> SIGTERM-ignoring grandchild)
+TREE_DIR="$TEST_TMP/descendant-tree"
+mkdir -p "$TREE_DIR"
+cat >"$TREE_DIR/grandchild.sh" <<EOF
+#!/bin/sh
+trap '' TERM
+echo "\$\$" >"$TREE_DIR/grandchild.pid"
+while :; do
+    sleep 1
+done
+EOF
+cat >"$TREE_DIR/child.sh" <<EOF
+#!/bin/sh
+trap '' TERM
+echo "\$\$" >"$TREE_DIR/child.pid"
+"$TREE_DIR/grandchild.sh" </dev/null >/dev/null 2>&1 &
+wait
+EOF
+cat >"$TREE_DIR/parent.sh" <<EOF
+#!/bin/sh
+trap '' TERM
+echo "\$\$" >"$TREE_DIR/parent.pid"
+"$TREE_DIR/child.sh" </dev/null >/dev/null 2>&1 &
+wait
+EOF
+chmod +x "$TREE_DIR/grandchild.sh" "$TREE_DIR/child.sh" "$TREE_DIR/parent.sh"
+"$TREE_DIR/parent.sh" </dev/null >/dev/null 2>&1 &
+tree_pid=$!
+wait_iter=0
+while [ "$wait_iter" -lt 40 ]; do
+    if [ -s "$TREE_DIR/grandchild.pid" ]; then
+        break
+    fi
+    sleep 0.1
+    wait_iter=$((wait_iter + 1))
+done
+[ -s "$TREE_DIR/grandchild.pid" ] || fail "grandchild process never started"
+gc_pid="$(cat "$TREE_DIR/grandchild.pid")"
+ch_pid="$(cat "$TREE_DIR/child.pid")"
+(
+    set -eu
+    . "$COMMON_SHS"
+    _rdoc_terminate_pid "$tree_pid"
+)
+reap_wait=0
+while [ "$reap_wait" -lt 20 ]; do
+    if ! kill -0 "$gc_pid" 2>/dev/null && ! kill -0 "$ch_pid" 2>/dev/null; then
+        break
+    fi
+    sleep 0.05
+    reap_wait=$((reap_wait + 1))
+done
+if kill -0 "$gc_pid" 2>/dev/null; then
+    BG_PID_1="$gc_pid"
+    fail "depth-2 grandchild PID $gc_pid survived _rdoc_terminate_pid"
+fi
+if kill -0 "$ch_pid" 2>/dev/null; then
+    BG_PID_2="$ch_pid"
+    fail "child PID $ch_pid survived _rdoc_terminate_pid"
+fi
+
+echo "PASS: renderdoc_build_tree_layer_manifest_test (14 scenarios verified)"

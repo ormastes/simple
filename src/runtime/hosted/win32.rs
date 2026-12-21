@@ -122,6 +122,22 @@ mod imp {
     pub fn message_pump(_hwnd: i64) -> i64 {
         0
     }
+    #[inline]
+    pub fn window_raw_hwnd(_hwnd: i64) -> i64 {
+        0
+    }
+    #[inline]
+    pub fn event_poll(_hwnd: i64) -> i64 {
+        0
+    }
+    #[inline]
+    pub fn event_wparam(_hwnd: i64) -> i64 {
+        0
+    }
+    #[inline]
+    pub fn event_lparam(_hwnd: i64) -> i64 {
+        0
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -160,8 +176,9 @@ mod imp {
         AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
         LoadCursorW, PeekMessageW, PostQuitMessage, RegisterClassExW, ShowWindow, TranslateMessage,
         CS_HREDRAW, CS_OWNDC, CS_VREDRAW, CW_USEDEFAULT, IDC_ARROW, MSG, PM_REMOVE, SW_SHOW,
-        WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-        WM_MBUTTONUP, WM_MOUSEMOVE, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WNDCLASSEXW,
+        WM_CHAR, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN,
+        WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT,
+        WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFOCUS, WM_SIZE, WNDCLASSEXW,
         WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
     };
 
@@ -188,6 +205,15 @@ mod imp {
         0,
     ];
 
+    const EVENT_RING_CAP: usize = 256;
+
+    #[derive(Clone, Copy)]
+    struct EventRec {
+        msg: u32,
+        wparam: u64,
+        lparam: i64,
+    }
+
     struct Hwnd {
         hwnd: HWND,
         mem_dc: HDC,
@@ -198,6 +224,9 @@ mod imp {
         h: i64,
         #[allow(dead_code)]
         last_event: i64,
+        ev_ring: std::collections::VecDeque<EventRec>,
+        last_popped_wparam: i64,
+        last_popped_lparam: i64,
         #[allow(dead_code)]
         title: String,
     }
@@ -248,6 +277,24 @@ mod imp {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        match msg {
+            WM_SIZE | WM_SETFOCUS | WM_KILLFOCUS | WM_CLOSE | WM_DESTROY => {
+                if let Ok(mut s) = state().try_lock() {
+                    if let Some(w) = s.hwnds.values_mut().find(|w| w.hwnd == hwnd) {
+                        if w.ev_ring.len() == EVENT_RING_CAP {
+                            w.ev_ring.pop_front();
+                        }
+                        w.ev_ring.push_back(EventRec {
+                            msg,
+                            wparam: wparam as u64,
+                            lparam: lparam as i64,
+                        });
+                        w.last_event = msg as i64;
+                    }
+                }
+            }
+            _ => {}
+        }
         match msg {
             WM_DESTROY => {
                 PostQuitMessage(0);
@@ -405,6 +452,9 @@ mod imp {
                     w,
                     h,
                     last_event: 0,
+                    ev_ring: std::collections::VecDeque::with_capacity(EVENT_RING_CAP),
+                    last_popped_wparam: 0,
+                    last_popped_lparam: 0,
                     title: title_str,
                 },
             );
@@ -450,24 +500,29 @@ mod imp {
     }
 
     pub fn window_close(hwnd_id: i64) -> bool {
-        let mut s = state().lock().unwrap();
-        let Some(wnd) = s.hwnds.remove(&hwnd_id) else {
-            return false;
-        };
-        // Drop any dib_to_hwnd back-references targeting this window.
-        s.dib_to_hwnd.retain(|_, owner| *owner != hwnd_id);
-        unsafe {
-            if wnd.mem_dc != 0 {
-                if wnd.old_obj != 0 {
-                    SelectObject(wnd.mem_dc, wnd.old_obj);
+        let hwnd_to_destroy = {
+            let mut s = state().lock().unwrap();
+            let Some(wnd) = s.hwnds.remove(&hwnd_id) else {
+                return false;
+            };
+            // Drop any dib_to_hwnd back-references targeting this window.
+            s.dib_to_hwnd.retain(|_, owner| *owner != hwnd_id);
+            unsafe {
+                if wnd.mem_dc != 0 {
+                    if wnd.old_obj != 0 {
+                        SelectObject(wnd.mem_dc, wnd.old_obj);
+                    }
+                    if wnd.bitmap != 0 {
+                        DeleteObject(wnd.bitmap as HGDIOBJ);
+                    }
+                    DeleteDC(wnd.mem_dc);
                 }
-                if wnd.bitmap != 0 {
-                    DeleteObject(wnd.bitmap as HGDIOBJ);
-                }
-                DeleteDC(wnd.mem_dc);
             }
-            if wnd.hwnd != 0 {
-                DestroyWindow(wnd.hwnd);
+            wnd.hwnd
+        };
+        if hwnd_to_destroy != 0 {
+            unsafe {
+                DestroyWindow(hwnd_to_destroy);
             }
         }
         true
@@ -818,13 +873,27 @@ mod imp {
             }
         };
         let mut last: i64 = 0;
+        let mut batch: std::collections::VecDeque<EventRec> =
+            std::collections::VecDeque::with_capacity(EVENT_RING_CAP);
         unsafe {
             let mut msg: MSG = std::mem::zeroed();
             while PeekMessageW(&mut msg, hwnd_handle, 0, 0, PM_REMOVE) != 0 {
                 match msg.message {
-                    WM_KEYDOWN | WM_KEYUP | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN
-                    | WM_RBUTTONUP | WM_MBUTTONDOWN | WM_MBUTTONUP | WM_MOUSEMOVE | WM_CLOSE
-                    | WM_DESTROY | WM_QUIT => {
+                    WM_KEYDOWN | WM_KEYUP | WM_CHAR | WM_LBUTTONDOWN | WM_LBUTTONUP
+                    | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN | WM_MBUTTONUP
+                    | WM_MOUSEMOVE | WM_MOUSEWHEEL | WM_QUIT => {
+                        last = msg.message as i64;
+                        if batch.len() == EVENT_RING_CAP {
+                            batch.pop_front();
+                        }
+                        batch.push_back(EventRec {
+                            msg: msg.message,
+                            wparam: msg.wParam as u64,
+                            lparam: msg.lParam as i64,
+                        });
+                    }
+                    WM_SIZE | WM_SETFOCUS | WM_KILLFOCUS | WM_CLOSE | WM_DESTROY => {
+                        // Non-queued sent messages are captured in wnd_proc.
                         last = msg.message as i64;
                     }
                     _ => {}
@@ -833,14 +902,52 @@ mod imp {
                 DispatchMessageW(&msg);
             }
         }
-        if last != 0 {
-            // Cache for callers that want to re-poll without losing the edge.
+        if last != 0 || !batch.is_empty() {
             let mut s = state().lock().unwrap();
             if let Some(w) = s.hwnds.get_mut(&hwnd_id) {
-                w.last_event = last;
+                for rec in batch {
+                    if w.ev_ring.len() == EVENT_RING_CAP {
+                        w.ev_ring.pop_front();
+                    }
+                    w.ev_ring.push_back(rec);
+                }
+                if last != 0 {
+                    w.last_event = last;
+                }
             }
         }
         last
+    }
+
+    pub fn window_raw_hwnd(hwnd_id: i64) -> i64 {
+        let s = state().lock().unwrap();
+        s.hwnds.get(&hwnd_id).map(|w| w.hwnd as usize as i64).unwrap_or(0)
+    }
+
+    pub fn event_poll(hwnd_id: i64) -> i64 {
+        let mut s = state().lock().unwrap();
+        let Some(w) = s.hwnds.get_mut(&hwnd_id) else {
+            return 0;
+        };
+        if let Some(rec) = w.ev_ring.pop_front() {
+            w.last_popped_wparam = rec.wparam as i64;
+            w.last_popped_lparam = rec.lparam;
+            rec.msg as i64
+        } else {
+            w.last_popped_wparam = 0;
+            w.last_popped_lparam = 0;
+            0
+        }
+    }
+
+    pub fn event_wparam(hwnd_id: i64) -> i64 {
+        let s = state().lock().unwrap();
+        s.hwnds.get(&hwnd_id).map(|w| w.last_popped_wparam).unwrap_or(0)
+    }
+
+    pub fn event_lparam(hwnd_id: i64) -> i64 {
+        let s = state().lock().unwrap();
+        s.hwnds.get(&hwnd_id).map(|w| w.last_popped_lparam).unwrap_or(0)
     }
 }
 
@@ -955,6 +1062,26 @@ pub unsafe extern "C" fn rt_win32_message_pump(hwnd: i64) -> i64 {
     imp::message_pump(hwnd)
 }
 
+#[no_mangle]
+pub unsafe extern "C" fn rt_win32_window_raw_hwnd(hwnd: i64) -> i64 {
+    imp::window_raw_hwnd(hwnd)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rt_win32_event_poll(hwnd: i64) -> i64 {
+    imp::event_poll(hwnd)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rt_win32_event_wparam(hwnd: i64) -> i64 {
+    imp::event_wparam(hwnd)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rt_win32_event_lparam(hwnd: i64) -> i64 {
+    imp::event_lparam(hwnd)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -970,12 +1097,20 @@ mod tests {
             assert!(!rt_win32_dib_fill_rect(1, 0, 0, 10, 10, 0));
             assert_eq!(rt_win32_dib_resize(1, 2, 10, 10), WIN32_INVALID_HANDLE);
             assert_eq!(rt_win32_message_pump(0), 0);
+            assert_eq!(rt_win32_window_raw_hwnd(0), 0);
+            assert_eq!(rt_win32_event_poll(0), 0);
+            assert_eq!(rt_win32_event_wparam(0), 0);
+            assert_eq!(rt_win32_event_lparam(0), 0);
         }
     }
 
     #[test]
     fn dib_resize_export_matches_simple_abi() {
         let _: unsafe extern "C" fn(i64, i64, i64, i64) -> i64 = rt_win32_dib_resize;
+        let _: unsafe extern "C" fn(i64) -> i64 = rt_win32_window_raw_hwnd;
+        let _: unsafe extern "C" fn(i64) -> i64 = rt_win32_event_poll;
+        let _: unsafe extern "C" fn(i64) -> i64 = rt_win32_event_wparam;
+        let _: unsafe extern "C" fn(i64) -> i64 = rt_win32_event_lparam;
     }
 
     #[cfg(all(target_os = "windows", feature = "win32-real"))]

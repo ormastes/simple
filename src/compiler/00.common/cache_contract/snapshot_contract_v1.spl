@@ -1,3 +1,7 @@
+use std.common.string_core.{text_to_bytes}
+use std.common.base_encoding.utilities.{validated_utf8_bytes_to_text_linear}
+use std.common.cache_path_policy_v1.{cache_path_policy_v1}
+
 pub enum PathSemanticsV1:
     CaseSensitiveNfc
     CaseFoldedNfc
@@ -127,6 +131,131 @@ fn _lower_hex_digest_valid_v1(value: text) -> bool:
         i = i + 1
     true
 
+fn _utf8_decode_codepoints_checked_v1(raw: [u8]) -> Result<[i64], text>:
+    var out: [i64] = []
+    var index = 0
+    while index < raw.len():
+        val b0 = raw[index] as i64
+        if b0 <= 127:
+            out.push(b0)
+            index = index + 1
+        elif b0 >= 194 and b0 <= 223:
+            if index + 1 >= raw.len():
+                return Err("truncated_utf8")
+            val b1 = raw[index + 1] as i64
+            if (b1 & 192) != 128:
+                return Err("invalid_utf8_continuation")
+            out.push(((b0 & 31) << 6) | (b1 & 63))
+            index = index + 2
+        elif b0 >= 224 and b0 <= 239:
+            if index + 2 >= raw.len():
+                return Err("truncated_utf8")
+            val b1 = raw[index + 1] as i64
+            val b2 = raw[index + 2] as i64
+            if (b1 & 192) != 128 or (b2 & 192) != 128:
+                return Err("invalid_utf8_continuation")
+            if (b0 == 224 and b1 < 160) or (b0 == 237 and b1 > 159):
+                return Err("overlong_or_surrogate_utf8")
+            out.push(((b0 & 15) << 12) | ((b1 & 63) << 6) | (b2 & 63))
+            index = index + 3
+        elif b0 >= 240 and b0 <= 244:
+            if index + 3 >= raw.len():
+                return Err("truncated_utf8")
+            val b1 = raw[index + 1] as i64
+            val b2 = raw[index + 2] as i64
+            val b3 = raw[index + 3] as i64
+            if (b1 & 192) != 128 or (b2 & 192) != 128 or (b3 & 192) != 128:
+                return Err("invalid_utf8_continuation")
+            if (b0 == 240 and b1 < 144) or (b0 == 244 and b1 > 143):
+                return Err("overlong_or_out_of_range_utf8")
+            out.push(((b0 & 7) << 18) | ((b1 & 63) << 12) | ((b2 & 63) << 6) | (b3 & 63))
+            index = index + 4
+        else:
+            return Err("invalid_utf8_lead")
+    Ok(out)
+
+fn _utf8_push_codepoint_v1(buffer: [u8], cp: i64) -> [u8]:
+    var out = buffer
+    if cp <= 127:
+        out.push(cp as u8)
+    elif cp <= 2047:
+        out.push((192 | (cp >> 6)) as u8)
+        out.push((128 | (cp & 63)) as u8)
+    elif cp <= 65535:
+        out.push((224 | (cp >> 12)) as u8)
+        out.push((128 | ((cp >> 6) & 63)) as u8)
+        out.push((128 | (cp & 63)) as u8)
+    else:
+        out.push((240 | (cp >> 18)) as u8)
+        out.push((128 | ((cp >> 12) & 63)) as u8)
+        out.push((128 | ((cp >> 6) & 63)) as u8)
+        out.push((128 | (cp & 63)) as u8)
+    out
+
+fn _codepoint_nfc_path_allowed_v1(cp: i64) -> bool:
+    if cp < 32 or cp == 127 or (cp >= 128 and cp <= 159):
+        return false
+    if cp == 58 or cp == 92:
+        return false
+    if (cp >= 768 and cp <= 879) or (cp >= 4352 and cp <= 4607):
+        return false
+    if (cp >= 6832 and cp <= 6911) or (cp >= 7616 and cp <= 7679):
+        return false
+    if (cp >= 8400 and cp <= 8447) or (cp >= 63744 and cp <= 64255) or (cp >= 65056 and cp <= 65071):
+        return false
+    if cp == 884 or cp == 894 or cp == 903 or cp == 8049 or cp == 8123 or cp == 8486 or cp == 8490 or cp == 8491:
+        return false
+    true
+
+fn _codepoint_case_fold_nfc_v1(cp: i64) -> i64:
+    if cp >= 65 and cp <= 90:
+        return cp + 32
+    if (cp >= 192 and cp <= 214) or (cp >= 216 and cp <= 222):
+        return cp + 32
+    if cp >= 256 and cp <= 302 and (cp % 2) == 0:
+        return cp + 1
+    if cp >= 306 and cp <= 310 and (cp % 2) == 0:
+        return cp + 1
+    if cp >= 313 and cp <= 327 and (cp % 2) == 1:
+        return cp + 1
+    if cp >= 330 and cp <= 374 and (cp % 2) == 0:
+        return cp + 1
+    if cp == 376:
+        return 255
+    if cp >= 377 and cp <= 381 and (cp % 2) == 1:
+        return cp + 1
+    if (cp >= 913 and cp <= 929) or (cp >= 931 and cp <= 939):
+        return cp + 32
+    if cp >= 1040 and cp <= 1071:
+        return cp + 32
+    cp
+
+# reason: boolean predicate validating UTF-8 and NFC path codepoint invariants
+@allow(primitive_api)
+pub fn logical_source_path_nfc_utf8_valid_v1(value: text) -> bool:
+    if value == "":
+        return false
+    val raw = text_to_bytes(value)
+    val decoded = match _utf8_decode_codepoints_checked_v1(raw):
+        case Ok(cps): cps
+        case Err(_): return false
+    for cp in decoded:
+        if not _codepoint_nfc_path_allowed_v1(cp):
+            return false
+    true
+
+pub fn logical_source_path_case_fold_nfc_v1(value: text) -> text:
+    val raw = text_to_bytes(value)
+    val decoded = match _utf8_decode_codepoints_checked_v1(raw):
+        case Ok(cps): cps
+        case Err(_): return value.to_lower()
+    var folded_bytes: [u8] = []
+    for cp in decoded:
+        folded_bytes = _utf8_push_codepoint_v1(folded_bytes, _codepoint_case_fold_nfc_v1(cp))
+    match validated_utf8_bytes_to_text_linear(folded_bytes):
+        case Ok(folded): folded
+        case Err(_): value.to_lower()
+
 pub fn logical_source_path_valid_v1(path: LogicalSourcePathV1) -> bool:
     if not _lower_hex_digest_valid_v1(path.repository_namespace_digest): return false
     val value = path.module_relative_utf8
@@ -134,7 +263,7 @@ pub fn logical_source_path_valid_v1(path: LogicalSourcePathV1) -> bool:
         return false
     if value.contains("\\") or value.contains("\u0000") or value.contains("//"):
         return false
-    for segment in value.split("/"):
-        if segment == "" or segment == "." or segment == "..":
-            return false
-    true
+    val policy = cache_path_policy_v1(value)
+    if not policy.accepted or policy.logical_relative != value:
+        return false
+    logical_source_path_nfc_utf8_valid_v1(value)

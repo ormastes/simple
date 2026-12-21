@@ -1,6 +1,6 @@
 # RSA Signing and Verification — Hosted Simple Wrappers
 #
-# Thin wrappers over the rt_rsa_* SFFI externs declared in
+# Thin wrappers over the checked RSA SFFI facade declared in
 # src/lib/nogc_sync_mut/io/signature_sffi.spl.
 #
 # Key format:
@@ -15,11 +15,8 @@
 # Reference: RFC 3447 (PKCS#1 v2.2, RSASSA-PKCS1-v1_5)
 
 use os.crypto.rsa_fallback.{rsa_sha256_sign_fallback, rsa_sha512_sign_fallback}
-use os.crypto.dual_backend.{DualBackendConfig, dual_backend_default_config, dual_backend_run_bytes}
-use std.nogc_sync_mut.io.signature_sffi.{rsa_sha256_verify_checked, rsa_sha512_verify_checked}
-
-extern fn rt_rsa_sha256_sign(pkcs8: [u8], message: [u8]) -> [u8]
-extern fn rt_rsa_sha512_sign(pkcs8: [u8], message: [u8]) -> [u8]
+use os.crypto.dual_backend.{DualBackendConfig, DualBackendMode, DualBackendPreference, dual_backend_default_config, dual_backend_choose_bytes}
+use std.nogc_sync_mut.io.signature_sffi.{rsa_sha256_sign_checked, rsa_sha512_sign_checked, rsa_sha256_verify_checked, rsa_sha512_verify_checked}
 
 enum RsaSignBackend:
     Auto
@@ -31,31 +28,24 @@ enum RsaSignBackend:
 # ============================================================================
 
 fn rsa_sig_valid(sig: [u8]) -> bool:
-    """Return true iff `sig` is non-empty (i.e. no error during signing).
-
-    Use this to check the result of rsa_sha256_sign / rsa_sha512_sign before
-    transmitting the signature.
-    """
+    """Return true iff `sig` is non-empty (i.e. no error during signing)."""
     sig.len() > 0
 
-fn _unwrap_sig(maybe: [u8]) -> [u8]:
-    """Coerce an Option-wrapped SFFI byte-array return into plain [u8]."""
-    if val bytes = maybe:
-        bytes
-    else:
-        []
+fn _rsa_result_or_empty(result: Result<[u8], text>) -> [u8]:
+    match result:
+        case Ok(sig): sig
+        case Err(_): []
 
-fn _rsa_sha256_sign_hosted(pkcs8: [u8], message: [u8]) -> [u8]:
-    _unwrap_sig(rt_rsa_sha256_sign(pkcs8, message))
-
-fn _rsa_sha512_sign_hosted(pkcs8: [u8], message: [u8]) -> [u8]:
-    _unwrap_sig(rt_rsa_sha512_sign(pkcs8, message))
+fn _rsa_fallback_result(sig: [u8], algorithm: text) -> Result<[u8], text>:
+    if sig.len() == 0:
+        return Err("E-SFFI-017: {algorithm} pure-Simple fallback signing failed")
+    Ok(sig)
 
 # ============================================================================
 # SHA-256 variant
 # ============================================================================
 
-fn rsa_sha256_sign(pkcs8: [u8], message: [u8]) -> [u8]:
+fn rsa_sha256_sign(pkcs8: [u8], message: [u8]) -> Result<[u8], text>:
     """Sign `message` with RSA-PKCS1-SHA256 (RFC 8332 rsa-sha2-256).
 
     Args:
@@ -63,18 +53,28 @@ fn rsa_sha256_sign(pkcs8: [u8], message: [u8]) -> [u8]:
         message: Arbitrary byte sequence to sign.
 
     Returns:
-        Signature bytes (modulus-sized); empty array on any error
-        (malformed PKCS#8, non-RSA key, or runtime failure).
-        Check with rsa_sig_valid() before use.
-
-    Hosted-only: requires SystemRandom in the runtime.
-    Deterministic: identical key + message always yields the same signature.
-    PKCS#1 v1.5 padding is applied internally.
+        Ok(signature bytes) or Err(typed diagnostic).
     """
-    rsa_sha256_sign_with_config(pkcs8, message, dual_backend_default_config())
+    val hosted = rsa_sha256_sign_checked(pkcs8, message)
+    if hosted.is_ok():
+        return hosted
+    val fallback = rsa_sha256_sign_fallback(pkcs8, message)
+    if fallback.len() > 0:
+        return Ok(fallback)
+    hosted
 
-fn rsa_sha256_sign_with_config(pkcs8: [u8], message: [u8], config: DualBackendConfig) -> [u8]:
-    dual_backend_run_bytes(
+fn rsa_sha256_sign_with_config(pkcs8: [u8], message: [u8], config: DualBackendConfig) -> Result<[u8], text>:
+    if config.mode == DualBackendMode.Normal:
+        if config.preference == DualBackendPreference.PureSimpleFirst:
+            val pure_sig = rsa_sha256_sign_fallback(pkcs8, message)
+            if pure_sig.len() > 0:
+                return Ok(pure_sig)
+            return rsa_sha256_sign_checked(pkcs8, message)
+        return rsa_sha256_sign(pkcs8, message)
+
+    val hosted = rsa_sha256_sign_checked(pkcs8, message)
+    val pure_sig = rsa_sha256_sign_fallback(pkcs8, message)
+    val selected = dual_backend_choose_bytes(
         "rsa",
         "sha256_sign",
         config,
@@ -82,9 +82,14 @@ fn rsa_sha256_sign_with_config(pkcs8: [u8], message: [u8], config: DualBackendCo
             "pkcs8_len=" + pkcs8.len().to_text(),
             "msg_len=" + message.len().to_text()
         ],
-        fn(): _rsa_sha256_sign_hosted(pkcs8, message),
-        fn(): rsa_sha256_sign_fallback(pkcs8, message)
+        _rsa_result_or_empty(hosted),
+        pure_sig
     )
+    if selected.len() > 0:
+        return Ok(selected)
+    if hosted.is_err():
+        return hosted
+    _rsa_fallback_result(pure_sig, "RSA SHA-256")
 
 fn rsa_sha256_sign_with_backend(pkcs8: [u8], message: [u8], backend: RsaSignBackend) -> [u8]:
     """Sign with an explicitly selected RSA backend.
@@ -95,16 +100,12 @@ fn rsa_sha256_sign_with_backend(pkcs8: [u8], message: [u8], backend: RsaSignBack
       PureSimple        — pure-Simple fallback only
     """
     if backend == RsaSignBackend.HostedReference:
-        return _rsa_sha256_sign_hosted(pkcs8, message)
+        return _rsa_result_or_empty(rsa_sha256_sign_checked(pkcs8, message))
     if backend == RsaSignBackend.PureSimple:
         return rsa_sha256_sign_fallback(pkcs8, message)
+    _rsa_result_or_empty(rsa_sha256_sign(pkcs8, message))
 
-    val sig = _rsa_sha256_sign_hosted(pkcs8, message)
-    if sig.len() > 0:
-        return sig
-    rsa_sha256_sign_fallback(pkcs8, message)
-
-fn rsa_sha256_verify(spki_der: [u8], message: [u8], signature: [u8]) -> bool:
+fn rsa_sha256_verify(spki_der: [u8], message: [u8], signature: [u8]) -> Result<bool, text>:
     """Verify an RSA-PKCS1-SHA256 signature (RFC 8332 rsa-sha2-256).
 
     Args:
@@ -112,18 +113,15 @@ fn rsa_sha256_verify(spki_der: [u8], message: [u8], signature: [u8]) -> bool:
         message:   Message bytes that were signed.
         signature: Raw PKCS#1 v1.5 signature bytes.
 
-    Returns: true if the signature is valid, false otherwise.
+    Returns: Ok(true) if valid, Ok(false) on mismatch, Err on malformed input or provider failure.
     """
-    # Fail closed: Err (malformed input / provider failure) is a rejection, never an accept.
-    match rsa_sha256_verify_checked(spki_der, message, signature):
-        case Ok(valid): valid
-        case Err(_): false
+    rsa_sha256_verify_checked(spki_der, message, signature)
 
 # ============================================================================
 # SHA-512 variant
 # ============================================================================
 
-fn rsa_sha512_sign(pkcs8: [u8], message: [u8]) -> [u8]:
+fn rsa_sha512_sign(pkcs8: [u8], message: [u8]) -> Result<[u8], text>:
     """Sign `message` with RSA-PKCS1-SHA512 (RFC 8332 rsa-sha2-512).
 
     Args:
@@ -131,17 +129,28 @@ fn rsa_sha512_sign(pkcs8: [u8], message: [u8]) -> [u8]:
         message: Arbitrary byte sequence to sign.
 
     Returns:
-        Signature bytes (modulus-sized); empty array on any error.
-        Check with rsa_sig_valid() before use.
-
-    Hosted-only: requires SystemRandom in the runtime.
-    Deterministic: identical key + message always yields the same signature.
-    PKCS#1 v1.5 padding with SHA-512 digest is applied internally.
+        Ok(signature bytes) or Err(typed diagnostic).
     """
-    rsa_sha512_sign_with_config(pkcs8, message, dual_backend_default_config())
+    val hosted = rsa_sha512_sign_checked(pkcs8, message)
+    if hosted.is_ok():
+        return hosted
+    val fallback = rsa_sha512_sign_fallback(pkcs8, message)
+    if fallback.len() > 0:
+        return Ok(fallback)
+    hosted
 
-fn rsa_sha512_sign_with_config(pkcs8: [u8], message: [u8], config: DualBackendConfig) -> [u8]:
-    dual_backend_run_bytes(
+fn rsa_sha512_sign_with_config(pkcs8: [u8], message: [u8], config: DualBackendConfig) -> Result<[u8], text>:
+    if config.mode == DualBackendMode.Normal:
+        if config.preference == DualBackendPreference.PureSimpleFirst:
+            val pure_sig = rsa_sha512_sign_fallback(pkcs8, message)
+            if pure_sig.len() > 0:
+                return Ok(pure_sig)
+            return rsa_sha512_sign_checked(pkcs8, message)
+        return rsa_sha512_sign(pkcs8, message)
+
+    val hosted = rsa_sha512_sign_checked(pkcs8, message)
+    val pure_sig = rsa_sha512_sign_fallback(pkcs8, message)
+    val selected = dual_backend_choose_bytes(
         "rsa",
         "sha512_sign",
         config,
@@ -149,9 +158,14 @@ fn rsa_sha512_sign_with_config(pkcs8: [u8], message: [u8], config: DualBackendCo
             "pkcs8_len=" + pkcs8.len().to_text(),
             "msg_len=" + message.len().to_text()
         ],
-        fn(): _rsa_sha512_sign_hosted(pkcs8, message),
-        fn(): rsa_sha512_sign_fallback(pkcs8, message)
+        _rsa_result_or_empty(hosted),
+        pure_sig
     )
+    if selected.len() > 0:
+        return Ok(selected)
+    if hosted.is_err():
+        return hosted
+    _rsa_fallback_result(pure_sig, "RSA SHA-512")
 
 fn rsa_sha512_sign_with_backend(pkcs8: [u8], message: [u8], backend: RsaSignBackend) -> [u8]:
     """Sign with an explicitly selected RSA backend.
@@ -162,16 +176,12 @@ fn rsa_sha512_sign_with_backend(pkcs8: [u8], message: [u8], backend: RsaSignBack
       PureSimple        — pure-Simple fallback only
     """
     if backend == RsaSignBackend.HostedReference:
-        return _rsa_sha512_sign_hosted(pkcs8, message)
+        return _rsa_result_or_empty(rsa_sha512_sign_checked(pkcs8, message))
     if backend == RsaSignBackend.PureSimple:
         return rsa_sha512_sign_fallback(pkcs8, message)
+    _rsa_result_or_empty(rsa_sha512_sign(pkcs8, message))
 
-    val sig = _rsa_sha512_sign_hosted(pkcs8, message)
-    if sig.len() > 0:
-        return sig
-    rsa_sha512_sign_fallback(pkcs8, message)
-
-fn rsa_sha512_verify(spki_der: [u8], message: [u8], signature: [u8]) -> bool:
+fn rsa_sha512_verify(spki_der: [u8], message: [u8], signature: [u8]) -> Result<bool, text>:
     """Verify an RSA-PKCS1-SHA512 signature (RFC 8332 rsa-sha2-512).
 
     Args:
@@ -179,9 +189,6 @@ fn rsa_sha512_verify(spki_der: [u8], message: [u8], signature: [u8]) -> bool:
         message:   Message bytes that were signed.
         signature: Raw PKCS#1 v1.5 signature bytes.
 
-    Returns: true if the signature is valid, false otherwise.
+    Returns: Ok(true) if valid, Ok(false) on mismatch, Err on malformed input or provider failure.
     """
-    # Fail closed: Err (malformed input / provider failure) is a rejection, never an accept.
-    match rsa_sha512_verify_checked(spki_der, message, signature):
-        case Ok(valid): valid
-        case Err(_): false
+    rsa_sha512_verify_checked(spki_der, message, signature)

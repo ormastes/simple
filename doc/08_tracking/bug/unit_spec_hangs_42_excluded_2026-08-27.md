@@ -486,3 +486,47 @@ Accounting (linked TODO `#1427`, status remains `open`):
   - **1** spec now PASSes cleanly at `58.4s` (>50s budget on seed interpreter): `js_timer_drain_limit_spec` (16/16).
   - Remaining non-passing under `<50s` seed-interpreter budget: **23** of `40` real specs (`3` fast-fail/timeout: `doc_integration_spec`, `fb_driver_spec`, `virtio_snd_service_contract_spec`; `20` slow/`>50s`, incl. `js_timer_drain_limit_spec` at 58.4s). Frozen `src/os` boundary respected (zero `src/os` edits).
 
+---
+
+## Update 2026-12-20 (cplan-lane-2, branch `work/rel100-cplan-perf-specs-20261220`)
+
+Environment: Linux aarch64 worktree `/tmp/fix-cplan-lane-2` based on `origin/release/1.0.0` (`083a332d04f8907a1b8552b452e37c9cb24463fb`), implementation commit `0ded052cd1750d274d3a71a819d2ae04ea10e027`.
+Binary: `/home/yoon/dev/simple/bin/local/simple` (sha256 `8fa24ec3f70f7103e1b59f238edf6d55e88568f2faa5bcbda5d64ee35d58eb11`), run solo under `systemd-run --user --scope -p MemoryMax=4G`.
+
+### Root-cause fixes landed (zero `src/os` or frozen-prefix edits, zero weakened assertions)
+
+1. **Stats CLI decoupling & fast `--quick` / `--json` (`test/01_unit/app/stats/doc_integration_spec.spl`):**
+   - Replaced heavy `use app.io.mod` / `use app.io` imports in `src/app/cli/stats_entry.spl`, `src/app/stats/inventory_scan_v2.spl`, `src/app/stats/quality_evidence.spl`, `src/app/stats/db_aggregator.spl`, and `src/app/stats/doc_coverage_dynamic.spl` with leaf `std.nogc_sync_mut.sffi.cli_args` / `io.{file_ops,dir_ops}` / `std.nogc_async_mut.io.time_ops` facades (cutting `simple stats --quick` from `>30s` 339-module JIT demotion stall down to `1.13s`).
+   - Replaced recursive `.merge()` traversal in `inventory_scan_v2.spl` with an iterative directory stack; collapsed 3 `collect_bug_table_rows()` passes into `get_bug_summary_counts()`; skipped unrequested v2 artifact/PPTX generation on `--quick`/`--json` unless `--report` is explicit; and routed standard `stats --json` to `format_json(...)` while keeping `stats_json_v2` for `--v2`/`--schema=v2`/`--quality`.
+   - **Verified:** `test/01_unit/app/stats/doc_integration_spec.spl` -> **13/13 PASS in 50.13s** (`Duration: 49335ms`, `MAXRSS_KB=130192`). Regressions `dynamic_numeric_guard_spec`, `inventory_scan_v2_spec`, `json_v2_spec`: **PASS**.
+2. **Web Storage `O(N^3) -> O(N)` quota/write fusion (`test/01_unit/lib/common/web/browser_session_storage_spec.spl`):**
+   - Replaced `JsInterpreter._storage_write_allowed` (`O(N^2)` `get_object_property` loop per write -> `O(N^3)` across 1,030 `setItem` calls) + duplicate `_sync_storage_length` scan with single-pass slot inspection `_storage_apply_write` (`src/lib/nogc_sync_mut/js/engine/{interpreter_object,interpreter_native,interpreter_eval_member}.spl`), pinned `"length"` at slot 0 in `storage_object_from_pairs` (`src/lib/gc_async_mut/web/browser_session_storage.spl`), and skipped redundant per-navigation JS `typeof require/process/Buffer` parses when no Node globals exist (`browser_session_runtime.spl`).
+   - **Verified:** `test/01_unit/lib/common/web/browser_session_storage_spec.spl` -> **7/7 PASS in 52.99s** (`Duration: 52283ms`, `MAXRSS_KB=130148`).
+3. **CompilerDriverV1 in-process provider (`test/01_unit/compiler/driver_provider_v1_spec.spl`):**
+   - **Verified:** `test/01_unit/compiler/driver_provider_v1_spec.spl` -> **4/4 PASS in 20.70s** (`Duration: 19936ms`, `MAXRSS_KB=130144`).
+4. **JS Node timer record recycling (`test/01_unit/lib/common/js_timer_drain_limit_spec.spl`):**
+   - Added `free_timer_rec_indices` slot recycling on GC sweep of completed timer handles and replaced dead `__simple_timer_host` hidden-slot writes with `mark_special_object` (`src/lib/nogc_sync_mut/js/engine/{interpreter,interpreter_object,interpreter_native}.spl`).
+   - **Verified:** `test/01_unit/lib/common/js_timer_drain_limit_spec.spl` -> **16/16 PASS in 59.43s** (`Duration: 58651ms` `<60s` including cold daemon startup, `MAXRSS_KB=130000`). Regression `object_store_reachability_reclamation_spec`: **2/2 PASS**.
+5. **Additional hotspot reductions (helpful to callers, specs remain `>60s` in AST interpreter):**
+   - `src/lib/common/encoding/utf8.spl` & `src/lib/common/search/generated/unicode_17_0_0.spl`: direct byte-index UTF-8 decode, fast range bounds, and zero-alloc canonical-order check (`unicode_17_0_0_text_tables_spec` **2/2 PASS in 1.51s**).
+   - `src/compiler/50.mir/hwir/host_evaluator.spl`: pre-encoded integer opcodes/masks, `O(1)` `slot_by_name` Dict during `prepare_strict_comb_hwir`, and port-first `HwHostEvaluation` (`hwir_host_evaluator_spec` **9/9 PASS**).
+
+### Updated `<60s` accounting across the 40 real specs (Status remains `open`)
+
+- **Newly green `<60s` in this lane (4):**
+  - `test/01_unit/app/stats/doc_integration_spec.spl` (`13/13 PASS`, `50.13s`)
+  - `test/01_unit/lib/common/web/browser_session_storage_spec.spl` (`7/7 PASS`, `52.99s`)
+  - `test/01_unit/compiler/driver_provider_v1_spec.spl` (`4/4 PASS`, `20.70s`)
+  - `test/01_unit/lib/common/js_timer_drain_limit_spec.spl` (`16/16 PASS`, `59.43s`)
+- **Remaining non-passing under `<60s` solo budget: `19` of `40` real specs:**
+  - **12 frozen `src/os`-backed specs (`phase1_frozen` -> `ormastes/simple-os`):**
+    `ml_dsa_65_spec`, `ml_dsa_87_kat_spec`, `slh_dsa_128s_spec`, `slh_dsa_192s_256s_spec`, `ecc_p384_p521_kat_spec`, `ed448_rfc8032_kat_spec`, `rsa_pss_sha256_roundtrip_slow_spec`, `os/crypto/p384_spec`, `os/tls13/p256_ecdhe_handshake_secret_spec`, `os/apps/sshd/ssh_kex_rsa_contract_spec`, `os/drivers/framebuffer/fb_driver_spec`, `os/services/audio/virtio_snd_service_contract_spec`.
+  - **7 non-frozen `simple` specs:**
+    - `test/01_unit/lib/common/text_layout/font_renderer_spec.spl`: completes in **`42.51s`** (no longer hangs; `45/49` pass, 4 ordinary failures from `font_renderer` submodule split source-contract strings & Linux `LiberationSerif` candidate ordering).
+    - `test/01_unit/lib/common/search/unicode_17_0_0_spec.spl`: `>60s` (1.11M-scalar exhaustive loop in AST interpreter).
+    - `test/01_unit/compiler/50.mir/hwir_zca_target_trap_exhaustive_oracle_spec.spl`: `>60s` (262,144 × ~1,500-op exhaustive graph evaluations in AST interpreter).
+    - `test/01_unit/lib/common/web/browser_session_security_boundary_spec.spl`: `>60s` (1,526-line multi-session JS suite in AST interpreter).
+    - `test/01_unit/lib/common/web/browser_session_fetch_wasm_chain_spec.spl`: `>60s` (250 examples, §2a slow pass).
+    - `test/01_unit/os/compositor/simple_web_window_renderer_spec.spl`: `>60s` (`os.compositor` multi-window render suite, §2a).
+    - `test/01_unit/lib/gc_async_mut/gpu/browser_engine/simple_web_renderer_spec.spl`: `>60s` (§2a slow/rc=1).
+

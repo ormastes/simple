@@ -47,6 +47,8 @@ The eight destinations own ongoing product edits. The 15 listed paths are Phase 
 
 The standalone CI jobs need an attested Linux SDK to run qualification. The December 20 jobs stopped during SDK acquisition because they could find no attested Linux x86-64 package in the compiler's GitHub releases. [Browser job](https://github.com/ormastes/simple-browser/actions/runs/50610063417), [Caret Suite job](https://github.com/ormastes/simple-caret-suite/actions/runs/50598093440), [SimpleOS job](https://github.com/ormastes/simple-os/actions/runs/50598093604).
 
+The nonpublishing bootstrap run on `101e9b2609ae` reached Phase 1 on Linux x86-64. Rungs 2–4 rejected the declared optional returns in `unicode_scalar_from_utf8` and `unicode_scalar_to_utf8` during Phase 2 type checking. The compiler draft tracks the fix. When selecting a standalone qualification SDK, check the downloaded `PHASE` and the tool receipts. The older artifact named `ladder-linux-x86_64-r4` from run `50500718062` contains `PHASE=1` and no full CLI, build runner, or test runner. [Failed bootstrap run](https://github.com/ormastes/simple/actions/runs/50618803108), [compiler draft](https://github.com/ormastes/simple/pull/18891), [earlier artifact run](https://github.com/ormastes/simple/actions/runs/50500718062).
+
 The [round-robin precheck](../../../../config/ci/round_robin_targets.sdn) pins the eight fallback Git checkouts and records the fetched commit. This verifies the package and source and test file presence. Standalone runtime qualification still requires executed behavioral tests with the exact SDK.
 
 | Cohort | Required before Phase 2 |

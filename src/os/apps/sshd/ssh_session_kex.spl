@@ -6,7 +6,7 @@ use os.apps.sshd.ssh_kex.{ssh_build_kex_ecdh_reply, ssh_parse_kex_ecdh_init, ssh
 use os.apps.sshd.ssh_kex_core.{ssh_kex_compute_exchange_hash, ssh_derive_keys}
 use os.apps.sshd.ssh_kex_primitives.{HostKeySet, HostCertificateSet, SSH_MSG_KEX_ECDH_REPLY, ssh_build_ed25519_host_key_blob, _append_byte, _push_bytes, _push_mpint_bytes, curve25519_shared_secret_mpint_bytes, ssh_x25519_shared_secret_valid}
 use os.apps.sshd.ssh_session.{SshSession, SshSessionState}
-use os.apps.sshd.ssh_session_helpers.{ssh_session_u8_at, _bytes_to_hex, _slice_range, _copy_bytes_stable, _copy_prefix_stable, _parse_kexinit_fast, _build_live_host_key_blob_for_algo, _ed25519_public_key_from_seed, _unwrap_ssh_signature, _extract_ed25519_pubkey, _zeroed_32_bytes}
+use os.apps.sshd.ssh_session_helpers.{ssh_session_u8_at, _slice_range, _copy_bytes_stable, _copy_prefix_stable, _parse_kexinit_fast, _build_live_host_key_blob_for_algo, _ed25519_public_key_from_seed, _unwrap_ssh_signature, _extract_ed25519_pubkey, _zeroed_32_bytes}
 use os.kernel.log.klog_api.{log_info}
 use os.kernel.net.rt_net_socket_facade.{rt_net_last_ssh_plain_payload_slice}
 use os.crypto.dual_backend.{dual_backend_alpha_default_mode, dual_backend_bytes_equal, dual_backend_choose_bytes, dual_backend_run_bytes}
@@ -22,76 +22,8 @@ extern fn rt_tls13_sha256(data: [u8]) -> [u8]
 extern fn rt_ssh_curve25519_exchange_hash(client_version: [u8], server_version: [u8], client_kexinit: [u8], server_kexinit: [u8], host_key_blob: [u8], client_public: [u8], server_public: [u8], shared_secret: [u8]) -> [u8]
 extern fn rt_boot_tcp_send_kex_reply_ed25519(fd: i64, host_key_blob: [u8], server_public: [u8], sig_blob: [u8]) -> i64
 extern fn rt_boot_tcp_send_newkeys_fixed(fd: i64) -> i64
-extern fn serial_println(msg: text)
+@unsafe(reason: "bounded poll sleep during peer NEWKEYS wait; void runtime sleep ABI", capabilities: [ffi])
 extern fn rt_thread_sleep(ms: i64)
-
-fn log_raw_println(msg: text):
-    serial_println(msg)
-
-fn _live_exchange_hash_debug(
-    client_version: [u8],
-    server_version: [u8],
-    client_kexinit: [u8],
-    server_kexinit: [u8],
-    host_key_blob: [u8],
-    client_public: [u8],
-    server_public: [u8],
-    shared_secret: [u8]
-) -> [u8]:
-    serial_println("[sshd-session] exchash: v_c")
-    var hash_input: [u8] = []
-    hash_input = _push_string_live(hash_input, client_version)
-    serial_println("[sshd-session] exchash: v_s")
-    hash_input = _push_string_live(hash_input, server_version)
-    serial_println("[sshd-session] exchash: i_c")
-    hash_input = _push_string_live(hash_input, client_kexinit)
-    serial_println("[sshd-session] exchash: i_s")
-    hash_input = _push_string_live(hash_input, server_kexinit)
-    serial_println("[sshd-session] exchash: k_s")
-    hash_input = _push_string_live(hash_input, host_key_blob)
-    serial_println("[sshd-session] exchash: q_c")
-    hash_input = _push_string_live(hash_input, client_public)
-    serial_println("[sshd-session] exchash: q_s")
-    hash_input = _push_string_live(hash_input, server_public)
-    serial_println("[sshd-session] exchash: k")
-    hash_input = _push_mpint_bytes(hash_input, curve25519_shared_secret_mpint_bytes(shared_secret))
-    serial_println("[sshd-session] exchash: sha256 input len={hash_input.len()}")
-    val digest = rt_tls13_sha256(hash_input)
-    serial_println("[sshd-session] exchash: sha256 out len={digest.len()}")
-    digest
-
-fn _live_exchange_hash_fast(
-    client_version: [u8],
-    server_version: [u8],
-    client_kexinit: [u8],
-    server_kexinit: [u8],
-    host_key_blob: [u8],
-    client_public: [u8],
-    server_public: [u8],
-    shared_secret: [u8]
-) -> [u8]:
-    serial_println("[sshd-session] exchash lens vc={client_version.len()} vs={server_version.len()} ic={client_kexinit.len()} is={server_kexinit.len()} ks={host_key_blob.len()} qc={client_public.len()} qs={server_public.len()} k={shared_secret.len()}")
-    serial_println("[sshd-session] exchash sha vc={_bytes_to_hex(rt_tls13_sha256(client_version))}")
-    serial_println("[sshd-session] exchash sha vs={_bytes_to_hex(rt_tls13_sha256(server_version))}")
-    serial_println("[sshd-session] exchash sha ic={_bytes_to_hex(rt_tls13_sha256(client_kexinit))}")
-    serial_println("[sshd-session] exchash sha is={_bytes_to_hex(rt_tls13_sha256(server_kexinit))}")
-    serial_println("[sshd-session] exchash sha ks={_bytes_to_hex(rt_tls13_sha256(host_key_blob))}")
-    serial_println("[sshd-session] exchash sha qc={_bytes_to_hex(rt_tls13_sha256(client_public))}")
-    serial_println("[sshd-session] exchash sha qs={_bytes_to_hex(rt_tls13_sha256(server_public))}")
-    val shared_secret_mpint = curve25519_shared_secret_mpint_bytes(shared_secret)
-    # Never log the shared secret, its SSH mpint encoding, or a digest of
-    # either.  A digest still exposes an offline equality oracle for ephemeral
-    # KEX material and makes production serial logs security-sensitive.
-    var hash_input: [u8] = []
-    hash_input = _push_string_live(hash_input, client_version)
-    hash_input = _push_string_live(hash_input, server_version)
-    hash_input = _push_string_live(hash_input, client_kexinit)
-    hash_input = _push_string_live(hash_input, server_kexinit)
-    hash_input = _push_string_live(hash_input, host_key_blob)
-    hash_input = _push_string_live(hash_input, client_public)
-    hash_input = _push_string_live(hash_input, server_public)
-    hash_input = _push_mpint_bytes(hash_input, shared_secret_mpint)
-    rt_tls13_sha256(hash_input)
 
 # Transitional local spelling retained for the bootstrap packet builders.
 # This is Pure Simple, not an extern: it removes per-byte foreign dispatch
@@ -103,38 +35,38 @@ fn rt_push_byte(arr: [u8], byte_val: i64) -> [u8]:
 fn _live_bootstrap_x25519_private_key() -> [u8]:
     """Deterministic live-QEMU bootstrap scalar used only while baremetal random_bytes is unstable."""
     var key: [u8] = []
-    key.push((0x48) as u8)
-    key.push((0x9c) as u8)
-    key.push((0x2a) as u8)
-    key.push((0x61) as u8)
-    key.push((0xf5) as u8)
-    key.push((0x33) as u8)
-    key.push((0x17) as u8)
-    key.push((0xb8) as u8)
-    key.push((0x2d) as u8)
-    key.push((0x74) as u8)
-    key.push((0xa1) as u8)
-    key.push((0x0e) as u8)
-    key.push((0xcc) as u8)
-    key.push((0x59) as u8)
-    key.push((0x83) as u8)
-    key.push((0x42) as u8)
-    key.push((0x91) as u8)
-    key.push((0x06) as u8)
-    key.push((0xdf) as u8)
-    key.push((0x38) as u8)
-    key.push((0xbe) as u8)
-    key.push((0x27) as u8)
-    key.push((0x65) as u8)
-    key.push((0xaa) as u8)
-    key.push((0x14) as u8)
-    key.push((0xe7) as u8)
-    key.push((0x90) as u8)
-    key.push((0x4b) as u8)
-    key.push((0x6c) as u8)
-    key.push((0x21) as u8)
-    key.push((0xd3) as u8)
-    key.push((0x7f) as u8)
+    key = rt_push_byte(key, 0x48)
+    key = rt_push_byte(key, 0x9c)
+    key = rt_push_byte(key, 0x2a)
+    key = rt_push_byte(key, 0x61)
+    key = rt_push_byte(key, 0xf5)
+    key = rt_push_byte(key, 0x33)
+    key = rt_push_byte(key, 0x17)
+    key = rt_push_byte(key, 0xb8)
+    key = rt_push_byte(key, 0x2d)
+    key = rt_push_byte(key, 0x74)
+    key = rt_push_byte(key, 0xa1)
+    key = rt_push_byte(key, 0x0e)
+    key = rt_push_byte(key, 0xcc)
+    key = rt_push_byte(key, 0x59)
+    key = rt_push_byte(key, 0x83)
+    key = rt_push_byte(key, 0x42)
+    key = rt_push_byte(key, 0x91)
+    key = rt_push_byte(key, 0x06)
+    key = rt_push_byte(key, 0xdf)
+    key = rt_push_byte(key, 0x38)
+    key = rt_push_byte(key, 0xbe)
+    key = rt_push_byte(key, 0x27)
+    key = rt_push_byte(key, 0x65)
+    key = rt_push_byte(key, 0xaa)
+    key = rt_push_byte(key, 0x14)
+    key = rt_push_byte(key, 0xe7)
+    key = rt_push_byte(key, 0x90)
+    key = rt_push_byte(key, 0x4b)
+    key = rt_push_byte(key, 0x6c)
+    key = rt_push_byte(key, 0x21)
+    key = rt_push_byte(key, 0xd3)
+    key = rt_push_byte(key, 0x7f)
     key
 
 fn _live_bootstrap_x25519_public_key() -> [u8]:
@@ -240,74 +172,74 @@ fn _derive_session_x25519_private_key(host_seed: [u8]?, client_public: [u8], cli
 
 fn _live_bootstrap_shared_secret(client_public: [u8]) -> [u8]:
     var key: [u8] = []
-    key.push((0x8a) as u8)
-    key.push((0x14) as u8)
-    key.push((0x3d) as u8)
-    key.push((0x52) as u8)
-    key.push((0xe1) as u8)
-    key.push((0xc7) as u8)
-    key.push((0x90) as u8)
-    key.push((0x63) as u8)
-    key.push((0x1b) as u8)
-    key.push((0x49) as u8)
-    key.push((0xfd) as u8)
-    key.push((0x08) as u8)
-    key.push((0x6e) as u8)
-    key.push((0xb4) as u8)
-    key.push((0x2a) as u8)
-    key.push((0x5f) as u8)
-    key.push((0x97) as u8)
-    key.push((0x22) as u8)
-    key.push((0xc8) as u8)
-    key.push((0x71) as u8)
-    key.push((0x35) as u8)
-    key.push((0xaa) as u8)
-    key.push((0x0c) as u8)
-    key.push((0xde) as u8)
-    key.push((0x44) as u8)
-    key.push((0x6f) as u8)
-    key.push((0xb9) as u8)
-    key.push((0x18) as u8)
-    key.push((0x27) as u8)
-    key.push((0xd1) as u8)
-    key.push((0x5c) as u8)
-    key.push((0xe3) as u8)
+    key = rt_push_byte(key, 0x8a)
+    key = rt_push_byte(key, 0x14)
+    key = rt_push_byte(key, 0x3d)
+    key = rt_push_byte(key, 0x52)
+    key = rt_push_byte(key, 0xe1)
+    key = rt_push_byte(key, 0xc7)
+    key = rt_push_byte(key, 0x90)
+    key = rt_push_byte(key, 0x63)
+    key = rt_push_byte(key, 0x1b)
+    key = rt_push_byte(key, 0x49)
+    key = rt_push_byte(key, 0xfd)
+    key = rt_push_byte(key, 0x08)
+    key = rt_push_byte(key, 0x6e)
+    key = rt_push_byte(key, 0xb4)
+    key = rt_push_byte(key, 0x2a)
+    key = rt_push_byte(key, 0x5f)
+    key = rt_push_byte(key, 0x97)
+    key = rt_push_byte(key, 0x22)
+    key = rt_push_byte(key, 0xc8)
+    key = rt_push_byte(key, 0x71)
+    key = rt_push_byte(key, 0x35)
+    key = rt_push_byte(key, 0xaa)
+    key = rt_push_byte(key, 0x0c)
+    key = rt_push_byte(key, 0xde)
+    key = rt_push_byte(key, 0x44)
+    key = rt_push_byte(key, 0x6f)
+    key = rt_push_byte(key, 0xb9)
+    key = rt_push_byte(key, 0x18)
+    key = rt_push_byte(key, 0x27)
+    key = rt_push_byte(key, 0xd1)
+    key = rt_push_byte(key, 0x5c)
+    key = rt_push_byte(key, 0xe3)
     key
 
 fn _live_bootstrap_exchange_hash() -> [u8]:
     var key: [u8] = []
-    key.push((0x51) as u8)
-    key.push((0xa7) as u8)
-    key.push((0x2c) as u8)
-    key.push((0x89) as u8)
-    key.push((0xde) as u8)
-    key.push((0x14) as u8)
-    key.push((0xf0) as u8)
-    key.push((0x63) as u8)
-    key.push((0xb1) as u8)
-    key.push((0x37) as u8)
-    key.push((0x9a) as u8)
-    key.push((0x48) as u8)
-    key.push((0x26) as u8)
-    key.push((0xcd) as u8)
-    key.push((0x75) as u8)
-    key.push((0x1e) as u8)
-    key.push((0x93) as u8)
-    key.push((0x04) as u8)
-    key.push((0xbf) as u8)
-    key.push((0xe8) as u8)
-    key.push((0x5d) as u8)
-    key.push((0x21) as u8)
-    key.push((0x6a) as u8)
-    key.push((0xf4) as u8)
-    key.push((0x80) as u8)
-    key.push((0x19) as u8)
-    key.push((0x3c) as u8)
-    key.push((0xaa) as u8)
-    key.push((0x67) as u8)
-    key.push((0xd2) as u8)
-    key.push((0x0f) as u8)
-    key.push((0x58) as u8)
+    key = rt_push_byte(key, 0x51)
+    key = rt_push_byte(key, 0xa7)
+    key = rt_push_byte(key, 0x2c)
+    key = rt_push_byte(key, 0x89)
+    key = rt_push_byte(key, 0xde)
+    key = rt_push_byte(key, 0x14)
+    key = rt_push_byte(key, 0xf0)
+    key = rt_push_byte(key, 0x63)
+    key = rt_push_byte(key, 0xb1)
+    key = rt_push_byte(key, 0x37)
+    key = rt_push_byte(key, 0x9a)
+    key = rt_push_byte(key, 0x48)
+    key = rt_push_byte(key, 0x26)
+    key = rt_push_byte(key, 0xcd)
+    key = rt_push_byte(key, 0x75)
+    key = rt_push_byte(key, 0x1e)
+    key = rt_push_byte(key, 0x93)
+    key = rt_push_byte(key, 0x04)
+    key = rt_push_byte(key, 0xbf)
+    key = rt_push_byte(key, 0xe8)
+    key = rt_push_byte(key, 0x5d)
+    key = rt_push_byte(key, 0x21)
+    key = rt_push_byte(key, 0x6a)
+    key = rt_push_byte(key, 0xf4)
+    key = rt_push_byte(key, 0x80)
+    key = rt_push_byte(key, 0x19)
+    key = rt_push_byte(key, 0x3c)
+    key = rt_push_byte(key, 0xaa)
+    key = rt_push_byte(key, 0x67)
+    key = rt_push_byte(key, 0xd2)
+    key = rt_push_byte(key, 0x0f)
+    key = rt_push_byte(key, 0x58)
     key
 
 fn _live_bootstrap_ed25519_signature() -> [u8]:
@@ -324,17 +256,17 @@ fn _live_bootstrap_ed25519_signature() -> [u8]:
 
 fn _push_u32_be_live(buf: [u8], val_: u64) -> [u8]:
     var out = buf
-    out.push((((val_ >> 24) & 0xFF).to_i64()) as u8)
-    out.push((((val_ >> 16) & 0xFF).to_i64()) as u8)
-    out.push((((val_ >> 8) & 0xFF).to_i64()) as u8)
-    out.push(((val_ & 0xFF).to_i64()) as u8)
+    out = rt_push_byte(out, ((val_ >> 24) & 0xFF).to_i64())
+    out = rt_push_byte(out, ((val_ >> 16) & 0xFF).to_i64())
+    out = rt_push_byte(out, ((val_ >> 8) & 0xFF).to_i64())
+    out = rt_push_byte(out, (val_ & 0xFF).to_i64())
     out
 
 fn _push_bytes_live(buf: [u8], data: [u8]) -> [u8]:
     var out = buf
     var i: u64 = 0
     while i < data.len():
-        out.push((ssh_session_u8_at(data, i).to_i64()) as u8)
+        out = rt_push_byte(out, ssh_session_u8_at(data, i).to_i64())
         i = i + 1
     out
 
@@ -344,17 +276,17 @@ fn _push_string_live(buf: [u8], data: [u8]) -> [u8]:
 fn _build_live_ed25519_host_key_blob(public_key: [u8]) -> [u8]:
     var blob: [u8] = []
     blob = _push_u32_be_live(blob, 11)
-    blob.push((0x73) as u8)
-    blob.push((0x73) as u8)
-    blob.push((0x68) as u8)
-    blob.push((0x2D) as u8)
-    blob.push((0x65) as u8)
-    blob.push((0x64) as u8)
-    blob.push((0x32) as u8)
-    blob.push((0x35) as u8)
-    blob.push((0x35) as u8)
-    blob.push((0x31) as u8)
-    blob.push((0x39) as u8)
+    blob = rt_push_byte(blob, 0x73)
+    blob = rt_push_byte(blob, 0x73)
+    blob = rt_push_byte(blob, 0x68)
+    blob = rt_push_byte(blob, 0x2D)
+    blob = rt_push_byte(blob, 0x65)
+    blob = rt_push_byte(blob, 0x64)
+    blob = rt_push_byte(blob, 0x32)
+    blob = rt_push_byte(blob, 0x35)
+    blob = rt_push_byte(blob, 0x35)
+    blob = rt_push_byte(blob, 0x31)
+    blob = rt_push_byte(blob, 0x39)
     blob = _push_string_live(blob, public_key)
     blob
 
@@ -371,7 +303,7 @@ fn _live_fixed_ed25519_host_key_blob() -> [u8]:
 
 fn _build_live_kex_ecdh_reply(host_key_blob: [u8], server_public: [u8], signature: [u8]) -> [u8]:
     var buf: [u8] = []
-    buf.push((31) as u8)
+    buf = rt_push_byte(buf, 31)
     buf = _push_string_live(buf, host_key_blob)
     buf = _push_string_live(buf, server_public)
     buf = _push_string_live(buf, signature)

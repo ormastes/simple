@@ -1,0 +1,193 @@
+# spm init/create agent docs: AGENTS.md, CLAUDE.md, doc/plan.md and the Simple primer.
+use std.spec.{describe, it, expect, assert_true, assert_false}
+use std.io_runtime.{file_read, file_write, file_exists, dir_create_all, dir_remove_all}
+use app.spm.config.{default_config}
+use app.spm.cmd_init.{cmd_create_run, cmd_init_run}
+use app.spm.scaffold_docs.{simple_primer_text, simple_primer_link_paths, SIMPLE_DOC_BASE_URL, agents_md_text, plan_md_text}
+
+val _ROOT = "build/tmp/spm_agent_docs_spec"
+
+fn _fresh_create(name: text, extra: [text]) -> i64:
+    val _clean = dir_remove_all("{_ROOT}/{name}")
+    val _mk = dir_create_all(_ROOT)
+    cmd_create_run(default_config(), [name, "--dir", _ROOT] + extra)
+
+fn _line_count(s: text) -> i64:
+    var n = 0
+    for line in s.split("\n"):
+        if line != "":
+            n = n + 1
+    n
+
+fn _link_paths(doc: text) -> [text]:
+    var out: [text] = []
+    for line in doc.split("\n"):
+        if line.contains(SIMPLE_DOC_BASE_URL):
+            val parts = line.split(SIMPLE_DOC_BASE_URL)
+            if parts.len() == 2:
+                out.push(parts[1].trim())
+    out
+
+describe "spm create agent docs":
+    """
+    spm create writes AGENTS.md, CLAUDE.md and doc/plan.md next to the src/test scaffold.
+    """
+    it "generates every scaffold file including AGENTS.md, CLAUDE.md and doc/plan.md":
+        expect(_fresh_create("docpkg", [])).to_equal(0)
+        val p = "{_ROOT}/docpkg"
+        assert_true(file_exists("{p}/package.sdn"))
+        assert_true(file_exists("{p}/src/main.spl"))
+        assert_true(file_exists("{p}/test/main_spec.spl"))
+        assert_true(file_exists("{p}/AGENTS.md"))
+        assert_true(file_exists("{p}/CLAUDE.md"))
+        assert_true(file_exists("{p}/doc/plan.md"))
+
+    it "substitutes the project name and leaves no template placeholder":
+        expect(_fresh_create("namepkg", [])).to_equal(0)
+        val agents = file_read("{_ROOT}/namepkg/AGENTS.md")
+        val claude = file_read("{_ROOT}/namepkg/CLAUDE.md")
+        val plan = file_read("{_ROOT}/namepkg/doc/plan.md")
+        assert_true(agents.starts_with("# namepkg - guide for coding agents"))
+        assert_true(agents.contains("--output ./namepkg"))
+        assert_true(claude.starts_with("# namepkg\n"))
+        assert_true(claude.contains("@AGENTS.md"))
+        assert_true(claude.contains("simple test test/"))
+        assert_true(plan.starts_with("# namepkg plan"))
+        assert_false(agents.contains("{{name}}"))
+        assert_false(plan.contains("TODO"))
+
+    it "embeds the primer in AGENTS.md and records the profile":
+        expect(_fresh_create("libdocs", ["--profile", "lib"])).to_equal(0)
+        val agents = file_read("{_ROOT}/libdocs/AGENTS.md")
+        assert_true(agents.contains(simple_primer_text("lib")))
+        assert_true(agents.contains("spm profile: lib"))
+        assert_true(agents.contains("use src.main.{{library_version}}"))
+
+describe "Simple primer":
+    """
+    The primer embedded in AGENTS.md: length budget, rule coverage and live links.
+    """
+    it "is at most 30 lines":
+        val primer = simple_primer_text("")
+        assert_true(primer.split("\n").len() - 1 <= 30)
+        assert_true(_line_count(primer) > 10)
+
+    it "covers the core rules and commands":
+        val primer = simple_primer_text("")
+        assert_true(primer.contains("`List<T>`"))
+        assert_true(primer.contains("No inheritance"))
+        assert_true(primer.contains("Indentation is syntax"))
+        assert_true(primer.contains("`.spl`"))
+        assert_true(primer.contains("`.shs`"))
+        assert_true(primer.contains("`.sdn`"))
+        assert_true(primer.contains("SSpec"))
+        assert_true(primer.contains("simple run src/main.spl"))
+        assert_true(primer.contains("simple test test/"))
+        assert_true(primer.contains("\"hi {{who}}\""))
+        assert_true(primer.contains("use std.io_runtime.{{file_read}}"))
+
+    it "links install, syntax, type system and testing guides on release/1.0.0":
+        val links = _link_paths(simple_primer_text(""))
+        expect(links.len()).to_equal(4)
+        expect(links).to_equal(simple_primer_link_paths())
+        expect(SIMPLE_DOC_BASE_URL).to_equal("https://github.com/ormastes/simple/blob/release/1.0.0/")
+
+    it "points every link in generated AGENTS.md at a file in this checkout (release/1.0.0 on the release line)":
+        expect(_fresh_create("linkpkg", [])).to_equal(0)
+        val links = _link_paths(file_read("{_ROOT}/linkpkg/AGENTS.md"))
+        expect(links.len()).to_equal(4)
+        for path in links:
+            assert_true(file_exists(path))
+
+describe "spm agent docs never overwrite":
+    """
+    Existing user files are kept byte-identical.
+    """
+    it "keeps pre-existing AGENTS.md, CLAUDE.md and doc/plan.md byte-identical on init":
+        val p = "{_ROOT}/keep"
+        val _clean = dir_remove_all(p)
+        val _mk = dir_create_all("{p}/doc")
+        val _a = file_write("{p}/AGENTS.md", "mine-agents\n")
+        val _c = file_write("{p}/CLAUDE.md", "mine-claude\n")
+        val _pl = file_write("{p}/doc/plan.md", "mine-plan\n")
+        expect(cmd_init_run(default_config(), ["--dir", p, "--name", "keep"])).to_equal(0)
+        expect(file_read("{p}/AGENTS.md")).to_equal("mine-agents\n")
+        expect(file_read("{p}/CLAUDE.md")).to_equal("mine-claude\n")
+        expect(file_read("{p}/doc/plan.md")).to_equal("mine-plan\n")
+        assert_true(file_exists("{p}/package.sdn"))
+
+    it "still refuses init when package.sdn exists and leaves docs untouched":
+        val p = "{_ROOT}/refuse"
+        val _clean = dir_remove_all(p)
+        val _mk = dir_create_all(p)
+        val _m = file_write("{p}/package.sdn", "name: refuse\n")
+        val _a = file_write("{p}/AGENTS.md", "mine-agents\n")
+        expect(cmd_init_run(default_config(), ["--dir", p])).to_equal(1)
+        expect(file_read("{p}/AGENTS.md")).to_equal("mine-agents\n")
+        expect(file_read("{p}/package.sdn")).to_equal("name: refuse\n")
+        assert_false(file_exists("{p}/CLAUDE.md"))
+
+describe "spm agent docs flags":
+    """
+    --no-agent-docs opt-out and init defaults.
+    """
+    it "skips agent docs on create with --no-agent-docs":
+        expect(_fresh_create("nodocs", ["--no-agent-docs"])).to_equal(0)
+        val p = "{_ROOT}/nodocs"
+        assert_true(file_exists("{p}/src/main.spl"))
+        assert_false(file_exists("{p}/AGENTS.md"))
+        assert_false(file_exists("{p}/CLAUDE.md"))
+        assert_false(file_exists("{p}/doc/plan.md"))
+
+    it "skips agent docs on init with --no-agent-docs":
+        val p = "{_ROOT}/initnodocs"
+        val _clean = dir_remove_all(p)
+        expect(cmd_init_run(default_config(), ["--dir", p, "--no-agent-docs"])).to_equal(0)
+        assert_true(file_exists("{p}/package.sdn"))
+        assert_false(file_exists("{p}/AGENTS.md"))
+
+    it "generates agent docs on init by default with the dir basename as name":
+        val p = "{_ROOT}/initdocs"
+        val _clean = dir_remove_all(p)
+        expect(cmd_init_run(default_config(), ["--dir", p])).to_equal(0)
+        assert_true(file_read("{p}/AGENTS.md").starts_with("# initdocs - guide"))
+        assert_true(file_read("{p}/doc/plan.md").starts_with("# initdocs plan"))
+
+    it "still rejects unknown options":
+        expect(cmd_create_run(default_config(), ["x", "--dir", _ROOT, "--bogus"])).to_equal(1)
+        expect(cmd_init_run(default_config(), ["--bogus"])).to_equal(1)
+
+describe "template generators":
+    """
+    Profile-dependent command lines and the plan stub.
+    """
+    it "renders lib commands without a run line and app commands with one":
+        assert_false(agents_md_text("a", "lib").contains("simple run src/main.spl`  (or"))
+        assert_true(agents_md_text("a", "").contains("simple spm start"))
+        assert_true(agents_md_text("a", "").contains("spm profile: hello"))
+        assert_true(plan_md_text("zeta", "").contains("Describe what zeta should do"))
+
+    it "keeps the run line, native-build line and run milestone for the default profile":
+        expect(_fresh_create("apppkg", [])).to_equal(0)
+        val agents = file_read("{_ROOT}/apppkg/AGENTS.md")
+        val plan = file_read("{_ROOT}/apppkg/doc/plan.md")
+        assert_true(agents.contains("- Run `simple run src/main.spl`; test `simple test test/`"))
+        assert_true(agents.contains("own code: `use src.main.{{greeting}}`"))
+        assert_true(agents.contains("simple native-build --entry src/main.spl --output ./apppkg"))
+        assert_true(plan.contains("M1: `simple run src/main.spl` works and `simple test test/` passes"))
+
+    it "never tells a lib project to run or native-build src/main.spl":
+        expect(_fresh_create("libonly", ["--profile", "lib"])).to_equal(0)
+        val agents = file_read("{_ROOT}/libonly/AGENTS.md")
+        val claude = file_read("{_ROOT}/libonly/CLAUDE.md")
+        val plan = file_read("{_ROOT}/libonly/doc/plan.md")
+        assert_false(agents.contains("simple run src/main.spl"))
+        assert_false(agents.contains("native-build"))
+        assert_false(agents.contains("use src.main.{{greeting}}"))
+        assert_true(agents.contains("own code: `use src.main.{{library_version}}`"))
+        assert_true(agents.contains("simple run test/fixtures/consumer.spl"))
+        assert_false(claude.contains("simple run src/main.spl"))
+        assert_false(claude.contains("native-build"))
+        assert_true(claude.contains("simple run test/fixtures/consumer.spl"))
+        assert_false(plan.contains("simple run src/main.spl"))
+        assert_true(plan.contains("M1: `simple test test/` passes and `simple run test/fixtures/consumer.spl` prints `libonly consumer ok`"))

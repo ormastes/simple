@@ -1,4 +1,4 @@
-bootstrap_stage3_provenance_self_test() {
+bootstrap_stage3_provenance_self_test() (
     ! bootstrap_stage3_windows_msvc_candidate_path \
         /c/dev/tool/msys2/mingw64/bin/clang-cl.exe || return 1
     ! bootstrap_stage3_windows_msvc_candidate_path \
@@ -32,9 +32,12 @@ bootstrap_stage3_provenance_self_test() {
     }
     mkdir -p "$bootstrap_stage3_test_root/repo/src/compiler_rust/driver/src" \
         "$bootstrap_stage3_test_root/repo/src/runtime/hosted" \
+        "$bootstrap_stage3_test_root/repo/tools/counterpart/sdk/c" \
         "$bootstrap_stage3_test_root/canonical/real" \
         "$bootstrap_stage3_test_root/env-home" \
         "$bootstrap_stage3_test_root/env-tmp"
+    printf '/* synthetic counterpart abi */\n' \
+        >"$bootstrap_stage3_test_root/repo/tools/counterpart/sdk/c/simple_counterpart_abi.h"
 
     # Comparator binding fixtures. The first one is the macOS regression: a
     # package-manager `cmp` shim is ALWAYS a symlink, and requiring
@@ -213,6 +216,14 @@ bootstrap_stage3_provenance_self_test() {
     ! grep -q '^tool=shasum|' "$bootstrap_stage3_test_tool_stable" || return 1
     cmp -s "$bootstrap_stage3_test_tool_stable" \
         "$bootstrap_stage3_test_tool_nightly" || return 1
+    if SIMPLE_ABI_POLICY="" bootstrap_stage3_seed_inputs_fingerprint \
+        "$bootstrap_stage3_test_root/repo" cranelift none \
+        "$bootstrap_stage3_test_tool_path" \
+        >/dev/null 2>&1; then
+        return 1
+    fi
+    SIMPLE_ABI_POLICY=v1
+    export SIMPLE_ABI_POLICY
     if bootstrap_stage3_seed_inputs_fingerprint \
         "$bootstrap_stage3_test_root/repo" cranelift none \
         >/dev/null 2>&1; then
@@ -224,12 +235,9 @@ bootstrap_stage3_provenance_self_test() {
             "$bootstrap_stage3_test_tool_path"
     ) || return 1
     mkdir -p \
-        "$bootstrap_stage3_test_root/repo/src/compiler_rust/compiler/build/simple-core" \
-        "$bootstrap_stage3_test_root/repo/src/compiler_rust/compiler/.simple/logs"
+        "$bootstrap_stage3_test_root/repo/src/compiler_rust/target/simple-core"
     printf 'generated core runtime\n' >\
-"$bootstrap_stage3_test_root/repo/src/compiler_rust/compiler/build/simple-core/runtime.o"
-    printf 'generated crash log\n' >\
-"$bootstrap_stage3_test_root/repo/src/compiler_rust/compiler/.simple/logs/crash.log"
+"$bootstrap_stage3_test_root/repo/src/compiler_rust/target/simple-core/runtime.o"
     bootstrap_stage3_test_seed_generated=$(
         bootstrap_stage3_seed_inputs_fingerprint \
             "$bootstrap_stage3_test_root/repo" cranelift none \
@@ -537,16 +545,17 @@ bootstrap_stage3_provenance_self_test() {
     [ "$bootstrap_stage3_test_seed_llvm_bytes_changed" != \
         "$bootstrap_stage3_test_seed_producer" ] || return 1
     printf '%s\n' '#!/bin/sh' \
-        'echo simple-cc-version-fixture' \
-        >"$bootstrap_stage3_test_fake_bin/cc"
-    chmod 700 "$bootstrap_stage3_test_fake_bin/cc"
+        'echo "clang version 23.1.0 (fixture)"' \
+        'echo "Target: x86_64-w64-windows-gnu"' \
+        >"$bootstrap_stage3_test_fake_bin/clang"
+    chmod 700 "$bootstrap_stage3_test_fake_bin/clang"
     bootstrap_stage3_test_seed_cc_before=$(
         bootstrap_stage3_seed_inputs_fingerprint \
             "$bootstrap_stage3_test_root/repo" cranelift none \
             "$bootstrap_stage3_test_producer_path"
     ) || return 1
     printf '# same reported version, different executable bytes\n' \
-        >>"$bootstrap_stage3_test_fake_bin/cc"
+        >>"$bootstrap_stage3_test_fake_bin/clang"
     bootstrap_stage3_test_seed_cc_after=$(
         bootstrap_stage3_seed_inputs_fingerprint \
             "$bootstrap_stage3_test_root/repo" cranelift none \
@@ -555,9 +564,12 @@ bootstrap_stage3_provenance_self_test() {
     [ "$bootstrap_stage3_test_seed_cc_before" != \
         "$bootstrap_stage3_test_seed_cc_after" ] || return 1
     printf '%s\n' '#!/bin/sh' \
-        'echo simple-cl-version-fixture' \
-        >"$bootstrap_stage3_test_fake_bin/cl"
-    chmod 700 "$bootstrap_stage3_test_fake_bin/cl"
+        'for arg in "$@"; do' \
+        '    case "$arg" in /Fo*) printf "fixture-obj\n" >"${arg#/Fo}" ;; esac' \
+        'done' \
+        'echo "clang version 23.1.0 (fixture)"' \
+        >"$bootstrap_stage3_test_fake_bin/clang-cl.exe"
+    chmod 700 "$bootstrap_stage3_test_fake_bin/clang-cl.exe"
     bootstrap_stage3_test_seed_msvc_a=$(
         INCLUDE='C:/sdk/include-a' LIB='C:/sdk/lib' \
         LIBPATH='C:/sdk/libpath' SystemRoot='C:/Windows' TEMP='C:/Temp' \
@@ -646,25 +658,39 @@ bootstrap_stage3_provenance_self_test() {
         cp "$bootstrap_stage3_test_transcript" \
             "$bootstrap_stage3_test_procfd_dir/transcript" || exit 1
         chmod 500 "$bootstrap_stage3_test_procfd_dir" || exit 1
-        exec 9<"$bootstrap_stage3_test_procfd_dir/transcript" || exit 1
-        exec 8<"$bootstrap_stage3_test_procfd_dir" || exit 1
         BOOTSTRAP_STAGE3_VERIFIER_SCRATCH_PREFIX=\
 "$bootstrap_stage3_test_root/procfd-verify"
         export BOOTSTRAP_STAGE3_VERIFIER_SCRATCH_PREFIX
-        bootstrap_stage3_verify_command_transcript /proc/$$/fd/9 \
-            "$bootstrap_stage3_test_root" \
-            "RUST_LOG=error" "SIMPLE_BOOTSTRAP=1" -- \
-            /bin/sh -c 'exit 0' || exit 1
-        [ ! -e "${BOOTSTRAP_STAGE3_VERIFIER_SCRATCH_PREFIX}.transcript-expected" ] &&
-            [ ! -e "${BOOTSTRAP_STAGE3_VERIFIER_SCRATCH_PREFIX}.transcript-host" ] || exit 1
-        bootstrap_stage3_verify_command_transcript \
-            /proc/$$/fd/8/transcript "$bootstrap_stage3_test_root" \
-            "RUST_LOG=error" "SIMPLE_BOOTSTRAP=1" -- \
-            /bin/sh -c 'exit 0' || exit 1
+        _stage3_test_fd_anchor="/proc/$$/fd"
+        if host_bind_self_proc_fd_directory; then
+            _stage3_test_fd_anchor="$HOST_PROC_FD_DIRECTORY"
+            exec 9<"$bootstrap_stage3_test_procfd_dir/transcript" || exit 1
+            exec 8<"$bootstrap_stage3_test_procfd_dir" || exit 1
+            bootstrap_stage3_verify_command_transcript "$_stage3_test_fd_anchor/9" \
+                "$bootstrap_stage3_test_root" \
+                "RUST_LOG=error" "SIMPLE_BOOTSTRAP=1" -- \
+                /bin/sh -c 'exit 0' || exit 1
+            [ ! -e "${BOOTSTRAP_STAGE3_VERIFIER_SCRATCH_PREFIX}.transcript-expected" ] &&
+                [ ! -e "${BOOTSTRAP_STAGE3_VERIFIER_SCRATCH_PREFIX}.transcript-host" ] || exit 1
+            bootstrap_stage3_verify_command_transcript \
+                "$_stage3_test_fd_anchor/8/transcript" "$bootstrap_stage3_test_root" \
+                "RUST_LOG=error" "SIMPLE_BOOTSTRAP=1" -- \
+                /bin/sh -c 'exit 0' || exit 1
+            if bootstrap_stage3_verify_command_transcript "$_stage3_test_fd_anchor/9" \
+                "$bootstrap_stage3_test_root" \
+                "RUST_LOG=error" "SIMPLE_BOOTSTRAP=1" -- \
+                /bin/sh -c 'exit 1'; then
+                exit 1
+            fi
+            [ ! -e "${BOOTSTRAP_STAGE3_VERIFIER_SCRATCH_PREFIX}.transcript-expected" ] &&
+                [ ! -e "${BOOTSTRAP_STAGE3_VERIFIER_SCRATCH_PREFIX}.transcript-host" ] || exit 1
+        else
+            [ "$?" -eq 1 ] || exit 1
+        fi
         for bootstrap_stage3_test_bad_procfd_transcript in \
-            /proc/$$/fd/8/a/b /proc/$$/fd/8/../transcript \
-            /proc/$$/fd/8/.hidden /proc/$$/fd/8/bad+leaf \
-            /proc/$$/fd/08/transcript /proc/999999999/fd/1; do
+            "$_stage3_test_fd_anchor/8/a/b" "$_stage3_test_fd_anchor/8/../transcript" \
+            "$_stage3_test_fd_anchor/8/.hidden" "$_stage3_test_fd_anchor/8/bad+leaf" \
+            "$_stage3_test_fd_anchor/08/transcript" /proc/999999999/fd/1; do
             if bootstrap_stage3_verify_command_transcript \
                 "$bootstrap_stage3_test_bad_procfd_transcript" \
                 "$bootstrap_stage3_test_root" \
@@ -675,14 +701,7 @@ bootstrap_stage3_provenance_self_test() {
         done
         [ ! -e "${BOOTSTRAP_STAGE3_VERIFIER_SCRATCH_PREFIX}.transcript-expected" ] &&
             [ ! -e "${BOOTSTRAP_STAGE3_VERIFIER_SCRATCH_PREFIX}.transcript-host" ] || exit 1
-        if bootstrap_stage3_verify_command_transcript /proc/$$/fd/9 \
-            "$bootstrap_stage3_test_root" \
-            "RUST_LOG=error" "SIMPLE_BOOTSTRAP=1" -- \
-            /bin/sh -c 'exit 1'; then
-            exit 1
-        fi
-        [ ! -e "${BOOTSTRAP_STAGE3_VERIFIER_SCRATCH_PREFIX}.transcript-expected" ] &&
-            [ ! -e "${BOOTSTRAP_STAGE3_VERIFIER_SCRATCH_PREFIX}.transcript-host" ] || exit 1
+        chmod 700 "$bootstrap_stage3_test_procfd_dir" || exit 1
     ) || return 1
     if bootstrap_stage3_write_command_transcript \
         "$bootstrap_stage3_test_transcript.duplicate" \
@@ -734,6 +753,16 @@ poison"; then
         /bin/sh -c 'exit 0'; then
         return 1
     fi
+    mkdir -p "$bootstrap_stage3_test_root/scripts/bootstrap/lib" \
+        "$bootstrap_stage3_test_root/scripts/resource" || return 1
+    cp "${BOOTSTRAP_STAGE3_FACADE_PATH%/*}/../../bootstrap/lib/tree-rss-policy.shs" \
+        "$bootstrap_stage3_test_root/scripts/bootstrap/lib/tree-rss-policy.shs" || return 1
+    cp "${BOOTSTRAP_STAGE3_FACADE_PATH%/*}/../../bootstrap/bootstrap-session-exec.c" \
+        "$bootstrap_stage3_test_root/scripts/bootstrap/bootstrap-session-exec.c" || return 1
+    cp "${BOOTSTRAP_STAGE3_FACADE_PATH%/*}/../../resource/process-tree-rss-watchdog.pl" \
+        "${BOOTSTRAP_STAGE3_FACADE_PATH%/*}/../../resource/macos-process-observer.c" \
+        "${BOOTSTRAP_STAGE3_FACADE_PATH%/*}/../../resource/macos-observer-denial-policy.h" \
+        "$bootstrap_stage3_test_root/scripts/resource/" || return 1
     bootstrap_stage3_test_run_log="$bootstrap_stage3_test_root/run.log"
     SIMPLE_PROVENANCE_POISON=ambient
     export SIMPLE_PROVENANCE_POISON
@@ -787,7 +816,7 @@ poison"; then
             {
                 echo schema=simple-bounded-process-log-v1; echo status=complete
                 echo reason=child-exit; echo raw_status=0; echo max_bytes=4194304
-                echo bytes_captured="$(wc -c <"$bootstrap_stage3_test_probe_log")"; echo timeout_seconds="${COMPILER_BUILD_TIMEOUT_SECONDS:-180}"
+                echo bytes_captured="$(wc -c <"$bootstrap_stage3_test_probe_log" | tr -d '[:space:]')"; echo timeout_seconds="${COMPILER_BUILD_TIMEOUT_SECONDS:-180}"
                 echo term_grace_seconds=1; echo combined_stream=stdout-stderr
                 echo process_group=setsid; echo artifact_limit=none
                 echo log_leaf="${bootstrap_stage3_test_probe_log##*/}"; echo log_sha256="$bootstrap_stage3_test_probe_sha"
@@ -1076,4 +1105,4 @@ poison"; then
         bootstrap_stage3_target_c_compiler x86_64-unknown-freebsd)" = \
         "$bootstrap_stage3_test_clangonly_bin/fake-clang" ] || return 1
 
-}
+)

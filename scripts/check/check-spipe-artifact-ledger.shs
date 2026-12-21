@@ -1,0 +1,56 @@
+#!/bin/sh
+# Run each operation in a separate native SPipe process.
+set -eu
+spipe=${1:?pass the native spipe executable}
+d=$(mktemp -d)
+trap 'rm -rf "$d"' EXIT
+ledger=$d/events.sdn
+ensure() {
+    "$spipe" artifact ensure --ledger "$ledger" --ns DEMO --feature desktop \
+        --owner ui --purpose "WM, input" --request-key "$1" --mode "$2"
+}
+settle() {
+    "$spipe" artifact settle --ledger "$ledger" --ns DEMO --id "$1"
+}
+reject() {
+    if "$@" >"$d/error" 2>&1; then
+        echo "unexpected success: $*" >&2
+        exit 1
+    fi
+    test ! -e "$ledger.lock"
+    cmp "$ledger" "$d/snapshot"
+}
+if ensure invalid bogus; then exit 1; fi
+test ! -e "$ledger"
+test ! -e "$ledger.lock"
+ensure first provisional >"$d/first"
+grep -F 'human_id: "PROV-ui-0001"' "$d/first"
+settle PROV-ui-0001 >"$d/settled"
+grep -F 'human_id: "REQ-DEMO-0042"' "$d/settled"
+grep -F 'alias_of: "PROV-ui-0001"' "$d/settled"
+cp "$ledger" "$d/snapshot"
+settle PROV-ui-0001 >"$d/retry"
+grep -F 'status: "existing"' "$d/retry"
+ensure first provisional >"$d/replayed"
+grep -F 'human_id: "REQ-DEMO-0042"' "$d/replayed"
+cmp "$ledger" "$d/snapshot"
+reject settle REQ-DEMO-0042
+reject settle PROV-ui-0002
+reject "$spipe" artifact settle --ledger "$ledger" --ns OTHER --id PROV-ui-0001
+ensure second online >"$d/second"
+grep -F 'human_id: "REQ-DEMO-0043"' "$d/second"
+cp "$ledger" "$d/snapshot"
+echo busy >"$ledger.lock"
+if ensure third online; then exit 1; fi
+grep -Fx busy "$ledger.lock"
+cmp "$ledger" "$d/snapshot"
+rm "$ledger.lock"
+cp "$ledger" "$d/complete"
+awk 'NR==5 { printf "%s", $0; next } { print }' "$d/complete" >"$ledger"
+cp "$ledger" "$d/snapshot"
+reject ensure third online
+cp "$d/complete" "$ledger"
+printf 'incomplete' >>"$ledger"
+cp "$ledger" "$d/snapshot"
+reject ensure third online
+echo 'PASS SPipe cross-process settlement, retry, contention and malformed ledger'

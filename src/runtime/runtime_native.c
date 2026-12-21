@@ -1788,8 +1788,8 @@ SPL_BSS_SECTION("spl_sync_pin") static atomic_flag rt_core_rwlock_registry_lock 
 static int rt_core_register_immortal_ptr(void* ptr);
 static int rt_core_is_registered_immortal_ptr(void* ptr);
 static int rt_core_unregister_immortal_ptr(void* ptr);
-static void rt_core_reclaim_transient_immortal(uint32_t scope_id);
-static void rt_core_reclaim_transient_raw(void);
+static size_t rt_core_reclaim_transient_immortal(uint32_t scope_id);
+static size_t rt_core_reclaim_transient_raw(void);
 static void core_transient_share_forget(uintptr_t ptr);
 static void core_transient_share_reset(void);
 SPL_BSS_SECTION("spl_core_heap") static atomic_flag rt_core_heap_lifecycle_lock = ATOMIC_FLAG_INIT;
@@ -2334,18 +2334,25 @@ int8_t rt_transient_array_scope_end(void) {
     rt_core_transient_array_scope_active = 0;
     rt_core_transient_array_scope_paused = 0;
 
-    rt_core_reclaim_transient_immortal(scope_id);
+    size_t reclaimed = rt_core_reclaim_transient_immortal(scope_id);
 #if defined(SIMPLE_RUNTIME_MEMORY_OWNER)
-    rt_core_reclaim_transient_raw();
+    reclaimed += rt_core_reclaim_transient_raw();
     if (!rt_transient_raw_scope_end()) return 0;
     /* runtime_memory.c owns the bytes, but all owner-mode registrations live
      * in this canonical table. Its scope-end only closes the allocator-side
      * lifecycle; reclaim and clear this table here so a later scope can begin. */
-    rt_core_reclaim_transient_raw();
+    reclaimed += rt_core_reclaim_transient_raw();
 #else
-    rt_core_reclaim_transient_raw();
+    reclaimed += rt_core_reclaim_transient_raw();
 #endif
     atomic_store_explicit(&rt_core_transient_scope_owner, 0, memory_order_release);
+#if defined(__GLIBC__)
+    if (reclaimed >= 4096) {
+        (void)malloc_trim(0);
+    }
+#else
+    (void)reclaimed;
+#endif
     return 1;
 }
 
@@ -2798,24 +2805,26 @@ static void rt_core_transient_raw_clear(void) {
 #define RT_CORE_TRANSIENT_RAW_RECLAIM_BATCH ((size_t)512)
 static void rt_core_transient_raw_reclaim_batch(void** raws, size_t count);
 
-static void rt_core_reclaim_transient_raw(void) {
+static size_t rt_core_reclaim_transient_raw(void) {
     /* Empty scopes must not pay for a prior scope's allocation high water.
      * Erased entries still need clearing before the next scope; the owned,
      * borrowed, and guarded allocation paths below are unchanged. */
     if (rt_core_transient_raw_alloc_len == 0) {
         if (rt_core_transient_raw_alloc_tombs != 0) rt_core_transient_raw_clear();
-        return;
+        return 0;
     }
     /* Batched so the struct-registry write lock is taken once per batch,
      * not once per allocation; reclaiming a batch only tombstones entries
      * already walked and never resizes the table. */
     void* batch[RT_CORE_TRANSIENT_RAW_RECLAIM_BATCH];
     size_t batched = 0;
+    size_t reclaimed = 0;
     for (size_t i = 0; i < rt_core_transient_raw_alloc_cap; i++) {
         RtCoreTransientRawAlloc* entry = &rt_core_transient_raw_allocs[i];
         if (entry->ptr == 0 || entry->ptr == RT_CORE_TRANSIENT_RAW_TOMBSTONE) continue;
         if (entry->bytes & RT_CORE_TRANSIENT_RAW_OWNED_BIT) {
             batch[batched++] = (void*)entry->ptr;
+            reclaimed++;
             if (batched == RT_CORE_TRANSIENT_RAW_RECLAIM_BATCH) {
                 rt_core_transient_raw_reclaim_batch(batch, batched);
                 batched = 0;
@@ -2824,6 +2833,7 @@ static void rt_core_reclaim_transient_raw(void) {
     }
     if (batched != 0) rt_core_transient_raw_reclaim_batch(batch, batched);
     rt_core_transient_raw_clear();
+    return reclaimed;
 }
 
 #if !defined(SIMPLE_RUNTIME_MEMORY_OWNER)
@@ -3530,8 +3540,8 @@ static int rt_core_unregister_immortal_ptr(void* ptr) {
  * `scope_id` (strings: transient, unshared, and session-flagged exactly when
  * `session`). Caller holds the heap lifecycle lock. Shared by module-scope end
  * and rt_session_heap_end (BSM I4). */
-static void core_reclaim_tracked_object_locked(void* ptr, uint32_t scope_id, int session) {
-    if (!rt_core_is_registered_immortal_ptr(ptr)) return;
+static int core_reclaim_tracked_object_locked(void* ptr, uint32_t scope_id, int session) {
+    if (!rt_core_is_registered_immortal_ptr(ptr)) return 0;
     uint32_t kind = rt_core_registered_object_kind(ptr);
     uint32_t* object_scope = NULL;
     int reclaim_string = 0;
@@ -3564,17 +3574,17 @@ static void core_reclaim_tracked_object_locked(void* ptr, uint32_t scope_id, int
         default:
             break;
     }
-    if (!reclaim_string && (!object_scope || *object_scope != scope_id)) return;
+    if (!reclaim_string && (!object_scope || *object_scope != scope_id)) return 0;
     if (kind == RT_VALUE_HEAP_CLOSURE) {
         /* Pinned by a pending consumer: the last rt_closure_release frees it. */
         RtCoreClosurePin* pin = spl_closure_pin_find_locked(ptr);
         if (pin) {
             pin->orphaned = 1;
-            return;
+            return 0;
         }
     }
     int erased = rt_core_immortal_registry_erase((uintptr_t)ptr);
-    if (!erased) return;
+    if (!erased) return 0;
     atomic_fetch_sub_explicit(&rt_core_heap_registry_count, 1, memory_order_relaxed);
     switch (rt_core_registered_object_kind(ptr)) {
         case RT_VALUE_HEAP_ARRAY:
@@ -3587,9 +3597,10 @@ static void core_reclaim_tracked_object_locked(void* ptr, uint32_t scope_id, int
             break;
     }
     core_registered_object_free(ptr);
+    return 1;
 }
 
-static void rt_core_reclaim_transient_immortal(uint32_t scope_id) {
+static size_t rt_core_reclaim_transient_immortal(uint32_t scope_id) {
     rt_core_heap_lifecycle_acquire();
     /* Scope-correct reclaim (doc: stage2_mir_shard_flat_pool_text_len_minus1):
      * each tracked entry carries the id of the scope that created it. Only
@@ -3600,6 +3611,7 @@ static void rt_core_reclaim_transient_immortal(uint32_t scope_id) {
      * every transient-flagged string in the process - the cross-scope kill
      * behind the flat-pool encode refusals. */
     size_t kept = 0;
+    size_t reclaimed = 0;
     for (size_t i = 0; i < rt_core_transient_heap_scope_object_len; i++) {
         void* ptr = rt_core_transient_heap_scope_objects[i];
         const uint32_t entry_scope = rt_core_transient_heap_scope_object_scopes[i];
@@ -3609,7 +3621,7 @@ static void rt_core_reclaim_transient_immortal(uint32_t scope_id) {
             kept++;
             continue;
         }
-        core_reclaim_tracked_object_locked(ptr, scope_id, 0);
+        reclaimed += (size_t)core_reclaim_tracked_object_locked(ptr, scope_id, 0);
     }
     rt_core_transient_heap_scope_object_len = kept;
     /* String-heavy parses can briefly track millions of pointers. Do not pin
@@ -3624,6 +3636,7 @@ static void rt_core_reclaim_transient_immortal(uint32_t scope_id) {
         rt_core_transient_heap_scope_object_cap = 0;
     }
     rt_core_heap_lifecycle_release();
+    return reclaimed;
 }
 
 static int rt_core_unregister_string(RtCoreString* s) {
@@ -25854,6 +25867,143 @@ int64_t rt_event_loop_poll(int64_t kqfd, int64_t max_events, int64_t timeout_ms)
 
 bool rt_event_loop_close(int64_t kqfd) {
     return close((int)kqfd) == 0; /* bool ABI */
+}
+
+#elif defined(_WIN32)
+
+static INIT_ONCE rt_win_ev_init_once = INIT_ONCE_STATIC_INIT;
+
+static BOOL CALLBACK rt_win_ev_init_cb(PINIT_ONCE once, PVOID param, PVOID* context) {
+    (void)once; (void)param; (void)context;
+    WSADATA data;
+    return WSAStartup(MAKEWORD(2, 2), &data) == 0;
+}
+
+typedef struct { SOCKET fd; int64_t mode; int64_t token; } RtWinEvEntry;
+typedef struct { RtWinEvEntry* entries; int64_t len; int64_t cap; } RtWinEvLoop;
+
+static RtWinEvLoop* rt_win_ev_loop(int64_t h) {
+    return h > 0 ? (RtWinEvLoop*)(intptr_t)h : NULL;
+}
+
+int64_t rt_event_loop_create(void) {
+    if (!InitOnceExecuteOnce(&rt_win_ev_init_once, rt_win_ev_init_cb, NULL, NULL)) {
+        return -1;
+    }
+    RtWinEvLoop* lp = (RtWinEvLoop*)calloc(1, sizeof(RtWinEvLoop));
+    if (!lp) return -1;
+    return (int64_t)(intptr_t)lp;
+}
+
+int64_t rt_event_loop_register(int64_t h, int64_t fd, int64_t mode, int64_t token, int64_t edge) {
+    (void)edge;
+    RtWinEvLoop* lp = rt_win_ev_loop(h);
+    if (!lp || fd < 0) return 0;
+    SOCKET sock = (SOCKET)(uintptr_t)fd;
+    if (sock == INVALID_SOCKET) return 0;
+    for (int64_t i = 0; i < lp->len; i++) {
+        if (lp->entries[i].fd == sock) {
+            lp->entries[i].mode = mode;
+            lp->entries[i].token = token;
+            return 1;
+        }
+    }
+    if (lp->len >= lp->cap) {
+        int64_t ncap = lp->cap ? lp->cap * 2 : 16;
+        RtWinEvEntry* grown = (RtWinEvEntry*)realloc(lp->entries, (size_t)ncap * sizeof(RtWinEvEntry));
+        if (!grown) return 0;
+        lp->entries = grown;
+        lp->cap = ncap;
+    }
+    lp->entries[lp->len].fd = sock;
+    lp->entries[lp->len].mode = mode;
+    lp->entries[lp->len].token = token;
+    lp->len++;
+    return 1;
+}
+
+bool rt_event_loop_deregister(int64_t h, int64_t fd) {
+    RtWinEvLoop* lp = rt_win_ev_loop(h);
+    if (!lp) return false;
+    if (fd < 0) return true;
+    SOCKET sock = (SOCKET)(uintptr_t)fd;
+    if (sock == INVALID_SOCKET) return true;
+    for (int64_t i = 0; i < lp->len; i++) {
+        if (lp->entries[i].fd == sock) {
+            if (i + 1 < lp->len) {
+                memmove(&lp->entries[i], &lp->entries[i + 1], (size_t)(lp->len - i - 1) * sizeof(RtWinEvEntry));
+            }
+            lp->len--;
+            return true;
+        }
+    }
+    return true;
+}
+
+#if defined(_MSC_VER) && !defined(__clang__)
+static __declspec(thread) int64_t poll_results[256];
+static __declspec(thread) int64_t poll_ready[256];
+static __declspec(thread) int64_t poll_tokens[256];
+#else
+static _Thread_local int64_t poll_results[256];
+static _Thread_local int64_t poll_ready[256];
+static _Thread_local int64_t poll_tokens[256];
+#endif
+
+int64_t rt_event_loop_poll(int64_t h, int64_t max_events, int64_t timeout_ms) {
+    RtWinEvLoop* lp = rt_win_ev_loop(h);
+    if (!lp || max_events <= 0) return 0;
+    if (max_events > 256) max_events = 256;
+    if (lp->len == 0) {
+        if (timeout_ms > 0) {
+            DWORD wait_ms = timeout_ms > (int64_t)INT_MAX ? (DWORD)INT_MAX : (DWORD)timeout_ms;
+            Sleep(wait_ms);
+        }
+        return 0;
+    }
+    WSAPOLLFD stack_pfds[256];
+    WSAPOLLFD* pfds = stack_pfds;
+    int heap_pfds = 0;
+    if (lp->len > 256) {
+        pfds = (WSAPOLLFD*)malloc((size_t)lp->len * sizeof(WSAPOLLFD));
+        if (!pfds) return 0;
+        heap_pfds = 1;
+    }
+    for (int64_t i = 0; i < lp->len; i++) {
+        short ev = POLLRDNORM;
+        if (lp->entries[i].mode == 1) ev = POLLWRNORM;
+        else if (lp->entries[i].mode == 2) ev = POLLRDNORM | POLLWRNORM;
+        pfds[i].fd = lp->entries[i].fd;
+        pfds[i].events = ev;
+        pfds[i].revents = 0;
+    }
+    INT clamped_timeout = timeout_ms < 0 ? -1 : (timeout_ms > (int64_t)INT_MAX ? INT_MAX : (INT)timeout_ms);
+    int rc = WSAPoll(pfds, (ULONG)lp->len, clamped_timeout);
+    if (rc <= 0) {
+        if (heap_pfds) free(pfds);
+        return 0;
+    }
+    int64_t out = 0;
+    for (int64_t i = 0; i < lp->len && out < max_events; i++) {
+        short rev = pfds[i].revents;
+        if (rev == 0) continue;
+        int readable = (rev & (POLLRDNORM | POLLIN | POLLERR | POLLHUP | POLLNVAL)) != 0;
+        int writable = (rev & (POLLWRNORM | POLLOUT)) != 0;
+        poll_results[out] = (int64_t)(uintptr_t)lp->entries[i].fd;
+        poll_ready[out] = (readable && writable) ? 2 : (writable ? 1 : 0);
+        poll_tokens[out] = lp->entries[i].token;
+        out++;
+    }
+    if (heap_pfds) free(pfds);
+    return out;
+}
+
+bool rt_event_loop_close(int64_t h) {
+    RtWinEvLoop* lp = rt_win_ev_loop(h);
+    if (!lp) return false;
+    free(lp->entries);
+    free(lp);
+    return true;
 }
 
 #else
