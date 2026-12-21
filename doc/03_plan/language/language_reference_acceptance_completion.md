@@ -552,6 +552,37 @@ The verified source archive SHA-256 was
 The artifact manifest SHA-256 was
 `9e0ac3832ee1a022c934d3d47afba6e50d6526a903ecd0d3f0fbdd486454c84d`.
 
+### Linux sealed loader snapshot evidence
+
+The stock private snapshot self-check at release commit
+`032955ae829bec1c2588e0299ae5a28fdde65f4a` passed with Clang 18.1.3 on
+`x86_64-pc-linux-gnu` under WSL. The shared Linux helper copied 70,000 bytes
+into a `memfd`. The fixture verified byte equality, a rewound offset, all
+four required seals and write refusal. It also checked directory, missing
+path and symlink refusal and descriptor cleanup. This run covers the private
+snapshot helper. Actual loading, rollback, and reclamation require their
+own execution results.
+
+```sh
+/usr/bin/clang -O1 -I src/runtime src/runtime/test/rt_dynload_snapshot_private_selfcheck.c \
+  -o "$loader_evidence/snapshot-selfcheck"
+"$loader_evidence/snapshot-selfcheck"
+```
+
+The executable SHA-256 was
+`d67933f48e352cdbc76aa99aec39ee293ef589f31998a83e9b193c9ae7f6993f`.
+The `loader-memfd-032955/receipt.sdn` SHA-256
+`f6370dd0db08dadb5dc80afadf0f3a8455e2ba055446001e65024cef14f7`
+binds the release sources, toolchain, executable and result.
+
+At `5dd1835221a1d2ec9109cf658e9b3724664aaed3`, a deterministic
+size-mismatch fixture checked descriptor reuse on the refusal path. The
+fixture failed on the old helper and passed with the corrected cleanup in
+both normal and ASan/UBSan builds. The
+`loader-memfd-fix-5dd1/receipt.sdn` SHA-256
+`142653ef61e1761b03196729448008a4fbe382644b7e111700736d5532bb2d13`
+binds the baseline, fixed helper, fixture, build and test logs.
+
 ### Windows engine2d SIMD and device admission
 
 The Windows levelled vector provider was tested at candidate
