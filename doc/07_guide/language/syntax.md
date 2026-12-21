@@ -174,8 +174,29 @@ impl Point:
 
 ### Mutable Methods (me)
 
-Use `me` to declare methods that modify `self`. This excerpt assumes a
-mutable point. In an isolated Windows rc.71 interpreter run, calling
+Use `me` to declare methods that modify `self`. This interpreter example
+checks that two calls update a mutable class instance.
+[Class instance resolution SSpec](../../../test/01_unit/compiler/interpreter/class_instance_resolution_class_spec.spl)
+
+```simple:tag=example-mutating-class-method
+class Counter:
+    var count: i64
+
+    static fn new() -> Counter:
+        Counter(count: 0)
+
+    me bump():
+        self.count = self.count + 1
+
+var c = Counter.new()
+assert(c.count == 0)
+c.bump()
+c.bump()
+assert(c.count == 2)
+```
+
+The following illustrative excerpt uses the [Point type](#static-methods-no-self).
+In an isolated Windows rc.71 interpreter run, calling
 `move_by(1, 2)` on a point at the origin failed to resolve `merge` on
 `i64` before the updated coordinates could be read.
 
@@ -189,7 +210,7 @@ impl Point:
 ### Calling Syntax
 
 Use `Point.origin()` for a static method, `p.sum()` to read the instance
-and `p.move_by(1, 2)` to update a mutable instance.
+and `c.bump()` to update a mutable instance.
 
 ---
 
@@ -209,13 +230,27 @@ prints can omit a return type.
 Hello, Ada!
 ```
 
-This illustrative `Result` excerpt shows an early error return.
+In a function returning `Result`, postfix `?` unwraps an `Ok` value and
+returns an `Err` to the caller before the remaining statements run. The
+[interpreter spec](../../../test/01_unit/bugs/result_interpret_lane_spec.spl)
+checks both paths.
 
-```simple:skip
-fn divide(a: i64, b: i64) -> Result<i64, text>:
-    if b == 0:
-        return Err("division by zero")
-    Ok(a / b)
+```sdoctest:tag=example-result-propagation
+>>> fn half(n: i64) -> Result<i64, text>:
+...     if n % 2 == 0:
+...         return Ok(n / 2)
+...     Err("odd: {n}")
+>>> fn via_try(n: i64) -> Result<i64, text>:
+...     val h = half(n)?
+...     Ok(h + 100)
+>>> fn show_result(result: Result<i64, text>):
+...     match result:
+...         case Ok(value): print "Ok: {value}"
+...         case Err(error): print "Err: {error}"
+>>> show_result(via_try(10))
+Ok: 105
+>>> show_result(via_try(7))
+Err: odd: 7
 ```
 
 ---
@@ -664,6 +699,36 @@ pass_dn                               # Alias for pass_do_nothing
 ---
 
 ## Struct, Class, and Type Aliases
+
+In this interpreter example, assigning to a class field through a function
+parameter changes the caller's instance. Assigning to a local struct copy
+leaves the caller's value intact.
+[Class reference and struct copy SSpec](../../../test/01_unit/compiler/interpreter/class_ref/class_ref_alias_shapes_spec.spl)
+
+```simple:tag=example-class-reference-struct-copy
+class Cell:
+    v: i64
+
+struct Pt:
+    x: i64
+
+fn set_v(c: Cell, n: i64):
+    c.v = n
+
+fn set_struct(p: Pt):
+    var q = p
+    q.x = 9
+
+val c = Cell(v: 0)
+set_v(c, 5)
+assert(c.v == 5)
+
+val p = Pt(x: 1)
+set_struct(p)
+assert(p.x == 1)
+```
+
+These illustrative declarations show a struct, a class, and two aliases.
 
 ```simple:skip
 struct Point:                         # Value type

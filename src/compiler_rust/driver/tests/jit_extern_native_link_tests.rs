@@ -64,6 +64,7 @@ extern fn rt_random_uniform(min: f64, max: f64) -> f64
 extern fn rt_print_err(msg: text)
 extern fn rt_shell_exec(cmd: text) -> text
 extern fn rt_process_hwm_kib() -> i64
+extern fn rt_process_rss_kib() -> i64
 extern fn rt_heap_array_capacity_bytes() -> i64
 extern fn rt_mem_attr_enabled() -> i64
 extern fn rt_transient_array_scope_state_v1() -> i64
@@ -97,6 +98,7 @@ fn main():
     rt_print_err("to-stderr\n")
     print "shell=[{rt_shell_exec("echo hi-from-shell")}]"
     print "hwm_pos={rt_process_hwm_kib() > 0}"
+    print "rss_pos={rt_process_rss_kib() > 0}"
     print "heapcap_nonneg={rt_heap_array_capacity_bytes() >= 0} attr={rt_mem_attr_enabled()}"
     print "scope_state={rt_transient_array_scope_state_v1()}"
     print "child_rss_nonneg={rt_process_last_child_peak_rss_kib() >= 0}"

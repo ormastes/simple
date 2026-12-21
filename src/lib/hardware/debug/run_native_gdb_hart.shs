@@ -24,24 +24,31 @@
 #
 # BREAKPOINT / native `stepi` FEASIBILITY (fail-closed, documented):
 #   GDB's riscv single-step is *software* single-step: riscv-tdep plants a
-#   breakpoint (writes ebreak) at the computed next-pc and resumes.  The write
-#   goes out over the DM's SBA to the wrapper-owned sba_test_mem — but the core
-#   fetches instructions from its OWN internal ROM (rv32_payload.mem), which is
-#   a DISTINCT, read-only memory NOT connected to the SBA.  So the planted
-#   ebreak never enters the fetch path; the core free-runs the NOP sled and the
-#   breakpoint (and therefore native `stepi`) never fires.  This is the same
-#   SBA-into-instruction-fetch gap named in hart_core_glue.vhd's header: it
-#   needs the core's ROM to be writable RAM fed by the SBA, i.e. core surgery.
-#   Hardware single-step via the monitor channel is unaffected and IS proven.
+#   breakpoint (writes ebreak) at the computed next PC and resumes. The current
+#   hart glue routes SBA to sba_test_mem, separate from instruction fetch, and
+#   lacks a core-to-DM debug breakpoint cause. Hardware monitor step and native
+#   RSP step therefore have separate verdicts.
 #
-# Usage:  sh run_native_gdb_hart.shs [workdir]   (default /tmp/ghdl-gdb-hart)
-# Exit:   0 = hardware-step + regfile readback PASS, 1 = FAIL, 2 = BLOCKED
+# Usage: sh run_native_gdb_hart.shs [workdir]  (monitor-only; default /tmp/ghdl-gdb-hart)
+#        sh run_native_gdb_hart.shs --require-native <fresh-absolute-workdir>
+# Exit: 0 = selected scope passed, 1 = FAIL, 2 = BLOCKED or invalid invocation
 
 set -u
 DIR=$(cd "$(dirname "$0")" && pwd)
 CORE="$DIR/../../../../examples/09_embedded/fpga_riscv/rtl/rv32_exec_core.vhd"
-W=${1:-/tmp/ghdl-gdb-hart}
-rm -rf "$W"; mkdir -p "$W"
+require_native=0
+if [ "${1:-}" = "--require-native" ]; then
+    case "$#:${2:-}" in
+        2:/*) ;;
+        *) echo "Usage: $0 --require-native <fresh-absolute-workdir>" >&2; exit 2 ;;
+    esac
+    require_native=1
+    W=$2
+    mkdir -- "$W" || exit 2
+else
+    W=${1:-/tmp/ghdl-gdb-hart}
+    rm -rf "$W"; mkdir -p "$W"
+fi
 
 # ---- riscv-capable gdb (fail closed) ----------------------------------------
 GDB=""
@@ -58,6 +65,9 @@ echo "using gdb: $GDB"
 
 # ---- deterministic program (core fetches these from internal ROM) -----------
 printf '02A00513\n00700093\n' > "$W/rv32_payload.mem"
+if [ "$require_native" -eq 1 ]; then
+    printf '00000013\n' >> "$W/rv32_payload.mem" || exit 1
+fi
 printf '00000000\n'           > "$W/rv32_fat32.mem"
 
 # ---- generate the REAL-hart remote_bitbang testbench ------------------------
@@ -245,7 +255,7 @@ until grep -q 'Listening on port 3333' "$W/openocd.log" 2>/dev/null; do
 done
 echo "openocd up (pid $OCD_PID)"
 
-# ---- GDB batch: hardware-step markers FIRST, native stepi attempt LAST -------
+# ---- GDB batch: hardware monitor steps followed by the native RSP step -------
 cat > "$W/gdb_hart.gdb" <<'GDB'
 set pagination off
 set confirm off
@@ -277,7 +287,7 @@ printf "X1_AFTER=0x%lx\n", $x1
 echo \n=== info registers after two real steps ===\n
 info registers
 
-echo \n=== native RSP stepi attempt (software single-step; expected to hang) ===\n
+echo \n=== native RSP stepi attempt ===\n
 echo STEPI_ATTEMPT\n
 stepi
 maintenance flush register-cache
@@ -302,13 +312,19 @@ until grep -q 'STEPI_ATTEMPT' "$W/gdb.log" 2>/dev/null; do
     sleep 1
 done
 sleep 8
-if kill -0 $GPID 2>/dev/null && ! grep -q 'E2E_DONE' "$W/gdb.log" 2>/dev/null; then
+GDB_INTERRUPTED=0
+if kill -0 $GPID 2>/dev/null && ! grep -qx 'E2E_DONE' "$W/gdb.log" 2>/dev/null; then
+    GDB_INTERRUPTED=1
     kill -INT $GPID 2>/dev/null   # native stepi stuck: forward Ctrl-C
     sleep 5
 fi
 ( sleep 60; kill -9 $GPID 2>/dev/null ) & WD=$!
 wait $GPID 2>/dev/null
 GDB_RC=$?
+GDB_STATUS_SAVED=1
+if [ "$require_native" -eq 1 ]; then
+    printf '%s\n' "$GDB_RC" >"$W/gdb.status" || GDB_STATUS_SAVED=0
+fi
 kill $WD 2>/dev/null
 echo "--- gdb transcript ($W/gdb.log, rc=$GDB_RC) ---"
 cat "$W/gdb.log"
@@ -350,13 +366,62 @@ else
 fi
 X10=$(g X10_AFTER); case "$X10" in 0x2a|0x2A|0x0*2a|0x0*2A) echo "PASS hw-step-reg  (x10 0 -> 42 via REAL execution of addi x10,x0,42)";; *) echo "FAIL hw-step-reg  (x10='$X10')"; FAIL=1;; esac
 X1=$(g X1_AFTER);   case "$X1"  in 0x7|0x07|0x0*7) echo "PASS regfile-read (x1=7 real committed value via full abstract-command path)";; *) echo "FAIL regfile-read (x1='$X1')"; FAIL=1;; esac
-# Native stepi is EXPECTED to be blocked (documented). Report its status only.
-if grep -q 'STEPI_RETURNED' "$W/gdb.log" 2>/dev/null && [ -n "$(g PC_STEPI)" ]; then
-    echo "NOTE native-stepi UNEXPECTEDLY returned (pc=$(g PC_STEPI)); investigate SBA<->fetch"
-else
-    echo "NOTE native-stepi BLOCKED as documented (sw single-step breakpoint write via SBA never reaches core ROM fetch; needs ROM-as-RAM/core surgery)"
+
+if [ "$require_native" -eq 1 ]; then
+    if [ "$GDB_RC" -ne 0 ] || [ "$GDB_INTERRUPTED" -ne 0 ] || [ "$GDB_STATUS_SAVED" -ne 1 ]; then
+        echo "FAIL native-rsp (GDB exit=$GDB_RC watchdog-interrupted=$GDB_INTERRUPTED raw-status-saved=$GDB_STATUS_SAVED)"
+        FAIL=1
+    fi
+    # The instruction at 0x80000008 is the 32-bit NOP from the payload ROM.
+    # E2E_DONE is emitted by the GDB script only after its explicit detach.
+    if ! awk '
+        BEGIN {
+            expected[0] = "^PC_ATTACH=0x0*80000000$"
+            expected[1] = "^PC_BEFORE=0x0*80000000$"
+            expected[2] = "^X10_BEFORE=0x0+$"
+            expected[3] = "^PC_AFTER=0x0*80000004$"
+            expected[4] = "^X10_AFTER=0x0*2[aA]$"
+            expected[5] = "^PC_AFTER2=0x0*80000008$"
+            expected[6] = "^X1_AFTER=0x0*7$"
+            expected[7] = "^STEPI_ATTEMPT$"
+            expected[8] = "^PC_STEPI=0x0*8000000[cC]$"
+            expected[9] = "^STEPI_RETURNED$"
+            expected[10] = "^E2E_DONE$"
+        }
+        /^(PC_ATTACH|PC_BEFORE|X10_BEFORE|PC_AFTER|X10_AFTER|PC_AFTER2|X1_AFTER|PC_STEPI)=/ ||
+        /^(STEPI_ATTEMPT|STEPI_RETURNED|E2E_DONE)$/ {
+            if (seen > 10 || $0 !~ expected[seen + 0]) {
+                printf "FAIL native-rsp checkpoint %d: %s\n", seen + 1, $0
+                bad = 1
+            }
+            seen++
+        }
+        /Program (received|terminated with) signal|Cannot (insert breakpoint|access memory)|exited (normally|with code)/ {
+            printf "FAIL native-rsp stop: %s\n", $0
+            bad = 1
+        }
+        END {
+            if (seen != 11) printf "FAIL native-rsp expected 11 ordered checkpoints, got %d (including explicit detach)\n", seen
+            exit (bad || seen != 11)
+        }
+    ' "$W/gdb.log"; then
+        FAIL=1
+    fi
+    if [ "$FAIL" -ne 0 ]; then
+        echo "GDB_HART_NATIVE_RSP: FAILED (see $W/gdb.log)"
+        exit 1
+    fi
+    echo "GDB_HART_NATIVE_RSP: PASS (native stepi and explicit detach)"
+    exit 0
 fi
-grep -q 'E2E_DONE' "$W/gdb.log" 2>/dev/null && echo "PASS session      (clean detach)" || echo "NOTE session      (torn down via watchdog after native-stepi block)"
+
+# The default verdict is limited to the monitor commands and register reads.
+if grep -q 'STEPI_RETURNED' "$W/gdb.log" 2>/dev/null && [ -n "$(g PC_STEPI)" ]; then
+    echo "NOTE native-stepi returned (pc=$(g PC_STEPI); monitor-only verdict)"
+else
+    echo "NOTE native-stepi did not return (monitor-only verdict)"
+fi
+grep -qx 'E2E_DONE' "$W/gdb.log" 2>/dev/null && echo "NOTE session      (explicit detach observed; monitor-only verdict)" || echo "NOTE session      (explicit detach not observed)"
 
 if [ $FAIL -eq 0 ]; then
     echo "GDB_HART: ALL PASS (hardware single-step + real full-regfile readback on the REAL hart)"
