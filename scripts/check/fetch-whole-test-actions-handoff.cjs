@@ -30,9 +30,10 @@ function gh(args, options = {}) {
     return result.stdout;
 }
 
-function ghApi(endpoint, paginated = false, hostname) {
+function ghApi(endpoint, paginated = false, hostname, projection) {
     const args = paginated ? [endpoint, '--paginate', '--slurp'] : [endpoint];
     if (hostname) args.push('--hostname', hostname);
+    if (projection) args.push('--jq', projection);
     return JSON.parse(gh(args));
 }
 
@@ -42,7 +43,8 @@ function protectedWorkflowRevision(api, prefix, workflowSha) {
         if (branch.protected !== true) continue;
         const tip = branch.commit.sha;
         requireThat(COMMIT.test(tip), 'protected branch has no exact revision');
-        const comparison = api(prefix + '/compare/' + workflowSha + '...' + tip);
+        // Filter large compare responses before they reach Node's stdout buffer.
+        const comparison = api(prefix + '/compare/' + workflowSha + '...' + tip, false, undefined, '{status}');
         if (['identical', 'ahead'].includes(comparison.status)) return;
     }
     throw new Refused('producer workflow revision is outside the protected branches');

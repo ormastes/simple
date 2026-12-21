@@ -17,31 +17,52 @@ impl Fat32Filesystem:
         val old = self._read_fat_entry(dev, cluster)
         if old.is_err():
             return Err(old.unwrap_err())
-        val fat_offset = cluster * 4u32
-        val entry_off  = (fat_offset % self.bytes_per_sector).to_i32()
         val masked = value & 0x0FFFFFFFu32
         val first_copy = if self.fat_mirroring_enabled: 0u32 else: self.active_fat_index
         val copy_limit = if self.fat_mirroring_enabled: self.fat_count else: first_copy + 1u32
         var copy = first_copy
+        var acknowledged = true
         while copy < copy_limit:
-            val fat_sector = self.fat_start_sector.to_u64() + copy.to_u64() * self.fat_size_sectors.to_u64() + (fat_offset / self.bytes_per_sector).to_u64()
-            val sec_result = dev.read_sector(fat_sector)
-            if sec_result.is_err():
-                return Err("fat32: failed to read FAT sector for write to cluster {cluster}")
-            var sec = sec_result.unwrap()
-            # Preserve each copy's reserved nibble independently.
-            val existing_top = sec[entry_off + 3].to_u32() & 0xF0u32
-            sec[entry_off]     = (masked & 0xFFu32).to_u8()
-            sec[entry_off + 1] = ((masked >> 8u32)  & 0xFFu32).to_u8()
-            sec[entry_off + 2] = ((masked >> 16u32) & 0xFFu32).to_u8()
-            sec[entry_off + 3] = (existing_top | ((masked >> 24u32) & 0x0Fu32)).to_u8()
-            val wr = dev.write_sector(fat_sector, sec)
-            if wr.is_err() or not wr.unwrap():
-                return Err("fat32: failed to write FAT sector for cluster {cluster}")
+            val written = self._write_fat_entry_copy(dev, copy, cluster, masked)
             copy = copy + 1u32
+            if written.is_err():
+                acknowledged = false
+                break
         val reread = self._read_fat_entry(dev, cluster)
-        if reread.is_err() or reread.unwrap() != masked:
-            return Err("fat32: FAT write did not verify for cluster {cluster}")
+        if copy == copy_limit and reread.is_ok() and reread.unwrap() == masked and acknowledged:
+            return Ok(())
+
+        # A failed acknowledgement can follow a completed sector write.
+        # Restore only this entry, including the uncertain copy. Never stop
+        # recovery of earlier copies just because a later copy is offline.
+        val previous = old.unwrap()
+        while copy > first_copy:
+            copy = copy - 1u32
+            val current = self._read_fat_entry_copy(dev, copy, cluster)
+            if current.is_ok() and current.unwrap() == masked and masked != previous:
+                val restored = self._write_fat_entry_copy(dev, copy, cluster, previous)
+        val verified = self._read_fat_entry(dev, cluster)
+        if verified.is_err() or verified.unwrap() != previous:
+            return Err("fat32: FAT rollback could not be verified for cluster {cluster}")
+        Err("fat32: FAT write failed for cluster {cluster}")
+
+    fn _write_fat_entry_copy(self, dev: BlockDevice, copy: u32, cluster: u32, masked: u32) -> Result<(), text>:
+        val fat_offset = cluster * 4u32
+        val entry_off  = (fat_offset % self.bytes_per_sector).to_i32()
+        val fat_sector = self.fat_start_sector.to_u64() + copy.to_u64() * self.fat_size_sectors.to_u64() + (fat_offset / self.bytes_per_sector).to_u64()
+        val sec_result = dev.read_sector(fat_sector)
+        if sec_result.is_err():
+            return Err("fat32: failed to read FAT sector for write to cluster {cluster}")
+        var sec = sec_result.unwrap()
+        # Preserve each copy's reserved nibble independently.
+        val existing_top = sec[entry_off + 3].to_u32() & 0xF0u32
+        sec[entry_off]     = (masked & 0xFFu32).to_u8()
+        sec[entry_off + 1] = ((masked >> 8u32)  & 0xFFu32).to_u8()
+        sec[entry_off + 2] = ((masked >> 16u32) & 0xFFu32).to_u8()
+        sec[entry_off + 3] = (existing_top | ((masked >> 24u32) & 0x0Fu32)).to_u8()
+        val wr = dev.write_sector(fat_sector, sec)
+        if wr.is_err() or not wr.unwrap():
+            return Err("fat32: failed to write FAT sector for cluster {cluster}")
         Ok(())
 
     fn allocate_cluster(self, dev: BlockDevice) -> Result<u32, i32>:
@@ -303,6 +324,10 @@ impl Fat32Filesystem:
             val cluster = full_chain[index]
             val reserved = self._write_fat_entry(dev, cluster, successor)
             if reserved.is_err():
+                # The failed predecessor must still be free on every mirror.
+                val state = self._read_fat_entry(dev, cluster)
+                if state.is_ok() and state.unwrap() == 0u32:
+                    self._release_detached_suffix(dev, full_chain, index + 1)
                 return Err(EIO)
             successor = cluster
         if full_chain.len() > original_count:
@@ -312,6 +337,11 @@ impl Fat32Filesystem:
             else:
                 val linked = self.append_cluster(dev, full_chain[original_count - 1], successor)
                 if linked.is_err():
+                    # A lost acknowledgement can leave a live link. Only EOC
+                    # consensus proves the extension is safe to release.
+                    val tail = self._read_fat_entry(dev, full_chain[original_count - 1])
+                    if tail.is_ok() and tail.unwrap() >= 0x0FFFFFF8u32:
+                        self._release_detached_suffix(dev, full_chain, original_count)
                     return Err(linked.unwrap_err())
 
         h.file_size = resulting_size
@@ -319,6 +349,23 @@ impl Fat32Filesystem:
         if update_result.is_err():
             return Err(update_result.unwrap_err())
         Ok(h)
+
+    fn _release_detached_suffix(self, dev: BlockDevice, chain: [u32], start: i64):
+        """Best-effort cleanup under the write lock, before dirent publication."""
+        # Free the head first so a failed cleanup never leaves a retained
+        # predecessor pointing at a cluster that we subsequently release.
+        var pos = start
+        while pos < chain.len():
+            var expected = 0x0FFFFFFFu32
+            if pos + 1 < chain.len():
+                expected = chain[pos + 1]
+            val current = self._read_fat_entry(dev, chain[pos])
+            if current.is_err() or current.unwrap() != expected:
+                return
+            val cleared = self._write_fat_entry(dev, chain[pos], 0u32)
+            if cleared.is_err():
+                return
+            pos = pos + 1
 
     fn _write_locked(self, dev: BlockDevice, h: FileHandle, buf: [u8]) -> Result<FileHandle, i32>:
         """Append-only compatibility path implemented through write_at."""

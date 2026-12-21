@@ -52,7 +52,10 @@ function discover(api, request) {
     const branch = api(prefix + '/branches/' + encodeURIComponent(BRANCH));
     requireThat(branch.name === BRANCH && branch.protected === true && SHA.test(branch.commit?.sha || ''),
         'expected the protected release control branch');
-    const comparison = api(prefix + '/compare/' + request.controlSha + '...' + branch.commit.sha);
+    // Filter large compare responses before they reach Node's stdout buffer.
+    const comparison = api(prefix + '/compare/' + request.controlSha + '...' + branch.commit.sha,
+        false, undefined,
+        '{status, base_commit: {sha: (.base_commit.sha? // null)}, merge_base_commit: {sha: (.merge_base_commit.sha? // null)}}');
     requireThat(['identical', 'ahead'].includes(comparison.status)
         && comparison.base_commit?.sha === request.controlSha
         && comparison.merge_base_commit?.sha === request.controlSha,
@@ -180,7 +183,7 @@ if (require.main === module) {
             'control-workflow-sha', 'candidate-sha', 'output'].map(name => [name, { type: 'string' }])) });
         requireThat([values.pr, values.run].every(value => /^[1-9][0-9]*$(?![\s\S])/.test(value || ''))
             && values.attempt === '1', 'expected decimal PR and run IDs and the first attempt');
-        const api = (endpoint, paginated) => ghApi(endpoint, paginated, 'github.com');
+        const api = (endpoint, paginated, _hostname, projection) => ghApi(endpoint, paginated, 'github.com', projection);
         await acquire(api, downloadArchive, {
             pr: Number(values.pr), run: Number(values.run), attempt: 1, controlSha: values['control-workflow-sha'],
             candidateSha: values['candidate-sha'], output: values.output,
@@ -191,4 +194,4 @@ if (require.main === module) {
     });
 }
 
-module.exports = { acquire };
+module.exports = { acquire, discover };
