@@ -25,7 +25,7 @@ unset SIMPLE_BOOTSTRAP_RSS_CAP_MODE SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB \
     SIMPLE_BUILD_MEMORY_RESERVE_BYTES SIMPLE_HOST_MEM_RESERVE_FREE_MIB \
     SIMPLE_BOOTSTRAP_TREE_RSS_PHASE_WORKER_FLOOR_KIB SIMPLE_BOOTSTRAP_TREE_RSS_PHASE_WORKER_MARGIN_PCT \
     SIMPLE_BOOTSTRAP_TREE_RSS_PHASE_BASE_KIB BOOTSTRAP_TREE_RSS_MEMINFO_PATH SIMPLE_MIR_SHARD_WORKER_KB \
-    BOOTSTRAP_TREE_RSS_TEST_FIXTURE || :
+    SIMPLE_FILE_WORKERS BOOTSTRAP_TREE_RSS_TEST_FIXTURE || :
 BOOTSTRAP_VERIFY_TOOL_BUILD_CONCURRENCY=1
 export BOOTSTRAP_VERIFY_TOOL_BUILD_CONCURRENCY
 checks=0
@@ -132,7 +132,7 @@ expect 'plan enforce run-20 unchanged' '1:32505856:0:worker-floor:32505856' "${o
 expect_has 'plan run-20 reason line' 'build-threads floor not applied:' "$out"
 # Idle host, budget fits 2: unchanged plan, no floor text.
 out=$(plan_enforce 127600812 112044352 8)
-expect 'plan enforce fits 2 unchanged' '2:60817408:60817408:worker-floor-elevated:62914560' "${out%%|*}"
+expect 'plan enforce fits 2 unchanged' '2:60817408:60817408:worker-floor-elevated:63500000' "${out%%|*}"
 expect_lacks 'plan fits 2 has no floor text' 'build-threads floor' "$out"
 # Export: 2 workers, the floor cap, no elevated ceiling, no 60 GiB row, and
 # MIR pinned to one worker at the run-11 measured peak (reviewer finding:
@@ -157,8 +157,15 @@ expect 'export floor keeps a caller MIR estimate' "2:$cap2:none:two-worker-guard
     "$(export_enforce 70000000 'SIMPLE_MIR_SHARD_WORKER_KB=30000000; export SIMPLE_MIR_SHARD_WORKER_KB')"
 # (Budget fits 2 is pinned at the plan level above: its export re-admits an
 # elevated ceiling against the REAL /proc/meminfo, so it is not deterministic.)
-# Run 20 shape (44000000 available, see above): one worker as before, MIR untouched.
-expect 'export run-20 unchanged' '1:32505856:none:worker-floor:none:unset' "$(export_enforce 44000000)"
+# Run 20 shape (44000000 available, see above): on the phased route
+# (SIMPLE_FILE_WORKERS=0) one worker as before, MIR untouched; on the default
+# POSIX per-file route (SIMPLE_FILE_WORKERS=1), commit 92a25672426 priced
+# Linux unit workers at 6815744 KiB so headroom 18834176 KiB >= 17825792 KiB
+# activates posix-file-worker-floor at 2 workers.
+expect 'export run-20 unchanged' '1:32505856:none:worker-floor:none:unset' \
+    "$(export_enforce 44000000 'SIMPLE_FILE_WORKERS=0')"
+expect 'export run-20 posix file-worker floor' '2:18834176:none:posix-file-worker-floor:none:unset' \
+    "$(export_enforce 44000000)"
 # A floored export followed by an unfloored one withdraws its own MIR pin.
 out=$(
     bootstrap_tree_rss_probe_host() {
@@ -169,7 +176,7 @@ out=$(
     SIMPLE_BOOTSTRAP_RSS_CAP_MODE=enforce
     ee_avail=70000000; bootstrap_tree_rss_whole_build_export 8 '' || exit 1
     unset SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB SIMPLE_BOOTSTRAP_COMPILER_RSS_CEILING_KIB
-    ee_avail=44000000; bootstrap_tree_rss_whole_build_export 8 '' || exit 1
+    ee_avail=44000000; SIMPLE_FILE_WORKERS=0 bootstrap_tree_rss_whole_build_export 8 '' || exit 1
     printf '%s:%s' "$BOOTSTRAP_VERIFY_BUILD_THREADS" "${SIMPLE_MIR_SHARD_WORKER_KB:-unset}"
 )
 expect 'export withdraws its own MIR pin' '1:unset' "$out"

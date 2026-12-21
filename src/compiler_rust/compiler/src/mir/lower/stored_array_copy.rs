@@ -25,7 +25,7 @@
 //!   a `push`/`append`/`insert`/`unshift` argument is stored too (for value
 //!   structs, `push`/`append`/`insert` are planned when pushed by place); a
 //!   value-struct place (local, field, or index) stored into a local, field,
-//!   index, struct-literal field, repeated array-literal element, or array push
+//!   index, struct-literal field, array-literal element, or array push
 //!   is a store of each of its array fields (`decide_struct`; bounded
 //!   take-and-put-back windows `var b = P .. P = b` keep no copy when sound);
 //! * and either `r` is SYNTACTICALLY written in place after the store in this
@@ -603,6 +603,20 @@ impl<'p> StoredArrayCopyPlanner<'p> {
         rest: &[HirStmt],
         frames: &[Frame<'_>],
     ) {
+        // Pointer-identity / transient-promotion callees (`promote_and_release_transient_owner_roots([self.builder])`,
+        // `rt_transient_heap_promote([owner])`, etc.) inspect or promote the caller's live heap
+        // handles in place, so neither their arguments nor `[owner]` carrier literals may plan
+        // private copies.
+        let pointer_identity_call = match &e.kind {
+            HirExprKind::Call { func, .. } if !is_wrap_ctor(func) && !(self.enum_ctor)(e.ty, func) => {
+                matches!(&func.kind, HirExprKind::Global(callee) if is_pointer_identity_callee(callee))
+            }
+            HirExprKind::MethodCall { method, .. } => is_pointer_identity_callee(method),
+            _ => false,
+        };
+        if pointer_identity_call {
+            return;
+        }
         // Ignore the unused array in both passes. The proof admits only
         // leaf initializers, so there are no nested stores to plan.
         if let HirExprKind::Call { func, args } = &e.kind {
@@ -635,17 +649,15 @@ impl<'p> StoredArrayCopyPlanner<'p> {
             _ => Vec::new(),
         };
         // Lowering copies a value-struct place as a struct-literal field, a
-        // repeated array-literal element (`array_literal_dup_place`), or a
-        // planned multi-element array-literal element; a dict value, wrapper
-        // payload or single-element array keeps the source block.
+        // repeated array-literal element (`array_literal_dup_place`), or any
+        // planned array-literal element (including single-element `[v]`);
+        // a dict value or wrapper payload keeps the source block.
         // A struct-literal field copies as its DECLARED type (`P(o: v)` with
         // `o: V?` copies nothing).
         let struct_copied = |i: usize| match &e.kind {
             HirExprKind::StructInit { ty, fields } => (self.struct_field_ty)(*ty, i)
                 .is_some_and(|d| (self.struct_arrays)(d) == (self.struct_arrays)(fields[i].ty)),
-            HirExprKind::Array(items) => {
-                items.len() > 1 || super::returned_struct_free::array_literal_dup_place(items, i)
-            }
+            HirExprKind::Array(_) => true,
             _ => false,
         };
         let struct_init_origins: Vec<Option<(usize, Vec<Pat>)>> = if matches!(e.kind, HirExprKind::StructInit { .. }) {

@@ -11,7 +11,7 @@
 //! - Rename/Move: Move or rename files
 
 use crate::value::collections::{
-    alloc_runtime_string, rt_array_get, rt_array_len, rt_array_new, rt_array_new_uninit, rt_array_push,
+    rt_array_get, rt_array_len, rt_array_new, rt_array_new_uninit, rt_array_push,
     rt_byte_array_new, rt_string_data, rt_string_len, rt_string_new, rt_string_new_with_len_hash, RuntimeArray,
 };
 use crate::value::{HeapHeader, HeapObjectType, RuntimeValue};
@@ -46,12 +46,6 @@ struct FileStamp {
     modified: Option<SystemTime>,
 }
 
-struct ReadTextCache {
-    path: String,
-    stamp: FileStamp,
-    value: RuntimeValue,
-}
-
 struct MmapLenCache {
     path: String,
     stamp: FileStamp,
@@ -60,11 +54,6 @@ struct MmapLenCache {
 
 thread_local! {
     static WRITE_AT_CACHE: RefCell<Option<WriteAtCache>> = const { RefCell::new(None) };
-}
-
-fn read_text_cache() -> &'static Mutex<Option<ReadTextCache>> {
-    static CACHE: OnceLock<Mutex<Option<ReadTextCache>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(None))
 }
 
 fn mmap_len_cache() -> &'static Mutex<Option<MmapLenCache>> {
@@ -133,11 +122,6 @@ fn invalidate_file_caches(path: &str) {
 }
 
 fn invalidate_read_mmap_caches(path: &str) {
-    if let Ok(mut guard) = read_text_cache().lock() {
-        if guard.as_ref().map(|cached| cached.path.as_str()) == Some(path) {
-            *guard = None;
-        }
-    }
     if let Ok(mut guard) = mmap_len_cache().lock() {
         if guard.as_ref().map(|cached| cached.path.as_str()) == Some(path) {
             *guard = None;
@@ -151,9 +135,6 @@ fn invalidate_read_mmap_caches(path: &str) {
 /// mtime tick. Clearing the read caches after a subprocess runs guarantees the
 /// next read reflects on-disk state. Cheap: these are single-slot caches.
 pub fn invalidate_all_read_caches() {
-    if let Ok(mut guard) = read_text_cache().lock() {
-        *guard = None;
-    }
     if let Ok(mut guard) = mmap_len_cache().lock() {
         *guard = None;
     }
@@ -269,18 +250,6 @@ pub unsafe extern "C" fn rt_file_read_text(path_ptr: *const u8, path_len: u64) -
         Err(_) => return RuntimeValue::NIL,
     };
 
-    if let Ok(guard) = read_text_cache().lock() {
-        if let Some(cached) = guard.as_ref() {
-            // Serve the cached value only when the file on disk is unchanged.
-            // A path-only hit returns stale content after the file was rewritten
-            // out-of-process (e.g. by a subprocess this runtime spawned), which
-            // the in-process write cache never sees. Validate the stamp (len +
-            // mtime) before trusting the cache.
-            if cached.path == path_str && file_stamp(Path::new(path_str)) == Some(cached.stamp) {
-                return cached.value;
-            }
-        }
-    }
     let path = Path::new(path_str);
     let stamp = match file_stamp(path) {
         Some(stamp) => stamp,
@@ -300,25 +269,13 @@ pub unsafe extern "C" fn rt_file_read_text(path_ptr: *const u8, path_len: u64) -
             if file.read_to_end(&mut raw).is_err() || std::str::from_utf8(&raw).is_err() {
                 return RuntimeValue::NIL;
             }
-            let len = raw.len() as u64;
             // Source admission hashes the on-disk bytes. Preserve CRLF and
             // standalone CR just like the C runtime and bounded reader;
             // newline interpretation belongs to the consumer.
-            let Some(ptr) = alloc_runtime_string(len) else {
-                return RuntimeValue::NIL;
-            };
-            let data_ptr = ptr.add(1) as *mut u8;
-            std::ptr::copy_nonoverlapping(raw.as_ptr(), data_ptr, len as usize);
-            (*ptr).hash = len;
-            let value = RuntimeValue::from_heap_ptr(ptr as *mut HeapHeader);
-            if let Ok(mut guard) = read_text_cache().lock() {
-                *guard = Some(ReadTextCache {
-                    path: path_str.to_string(),
-                    stamp,
-                    value,
-                });
-            }
-            value
+            // Allocate via rt_string_new (no process-global cache): sets
+            // STRING_HASH_UNCOMPUTED, tracks transient/session heap scopes, and
+            // avoids returning unflagged shared pointers across drops/writes.
+            rt_string_new(raw.as_ptr(), raw.len() as u64)
         }
         Err(_) => RuntimeValue::NIL,
     }
@@ -955,19 +912,82 @@ mod win_excl {
         byte_count: i64,
     }
 
+    fn volume_cluster_size(file: &std::fs::File, path: &Path) -> Option<u64> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetDiskFreeSpaceW, GetFinalPathNameByHandleW, GetVolumePathNameW,
+        };
+        let handle = file.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
+        let needed = unsafe { GetFinalPathNameByHandleW(handle, std::ptr::null_mut(), 0, 0) };
+        let wide: Vec<u16> = if needed > 0 {
+            let mut buf = vec![0u16; needed as usize + 1];
+            let got = unsafe {
+                GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, 0)
+            };
+            if got > 0 && got <= needed {
+                buf.truncate(got as usize + 1);
+                buf
+            } else if let Some(w) = path.to_str().and_then(super::win_widen_long_path) {
+                w
+            } else {
+                let mut w: Vec<u16> = path.as_os_str().encode_wide().collect();
+                w.push(0);
+                w
+            }
+        } else if let Some(w) = path.to_str().and_then(super::win_widen_long_path) {
+            w
+        } else {
+            let mut w: Vec<u16> = path.as_os_str().encode_wide().collect();
+            w.push(0);
+            w
+        };
+        let cap = wide.len().max(260) + 2;
+        let mut vol = vec![0u16; cap];
+        let mut spc: u32 = 0;
+        let mut bps: u32 = 0;
+        let ok = unsafe {
+            GetVolumePathNameW(wide.as_ptr(), vol.as_mut_ptr(), vol.len() as u32) != 0
+                && GetDiskFreeSpaceW(
+                    vol.as_ptr(),
+                    &mut spc,
+                    &mut bps,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                ) != 0
+        };
+        if !ok || spc == 0 || bps == 0 {
+            return None;
+        }
+        (spc as u64).checked_mul(bps as u64)
+    }
+
     /// Block-clone `src` into the not-yet-existing `dst` (ReFS / Dev Drive
-    /// copy-on-write). True only when every source byte is cloned; a volume
-    /// without block-clone support, a cross-volume pair, or a special source
-    /// answers false with no destination left behind, so callers fall back to
-    /// a byte copy. An empty source clones to the empty destination without
-    /// the ioctl; the whole file [0, size) is cloned, the cluster-alignment
-    /// exemption case.
+    /// copy-on-write). Sparse, compressed, and encrypted sources are rejected
+    /// upfront. True only when every source byte is cloned; a volume without
+    /// block-clone support, a cross-volume pair, or any other refusal answers
+    /// false with no destination left behind, so callers fall back to a byte
+    /// copy. An empty source clones to the empty destination without the
+    /// ioctl. For non-empty sources, ReFS requires destination `EndOfFile` to
+    /// be set before `FSCTL_DUPLICATE_EXTENTS_TO_FILE` and `ByteCount` to be a
+    /// multiple of the volume cluster size, so the destination is extended to
+    /// `align_up(len, cluster)`, cloned, and truncated back to `len` when
+    /// `rounded != len`.
     pub fn clone_extents(src: &Path, dst: &Path) -> bool {
+        use std::os::windows::fs::MetadataExt;
         use windows_sys::Win32::System::IO::DeviceIoControl;
+        const UNSUPPORTED_ATTRS: u32 = 0x200 | 0x800 | 0x4000; // SPARSE | COMPRESSED | ENCRYPTED
         let input = match open_regular_no_follow(src) {
             Some(f) => f,
             None => return false,
         };
+        let meta = match input.metadata() {
+            Ok(m) => m,
+            Err(_) => return false,
+        };
+        if (meta.file_attributes() & UNSUPPORTED_ATTRS) != 0 {
+            return false;
+        }
+        let len = meta.len();
         let output = match OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -978,31 +998,49 @@ mod win_excl {
             Ok(f) => f,
             Err(_) => return false,
         };
-        let len = match input.metadata() {
-            Ok(m) => m.len(),
-            Err(_) => u64::MAX,
-        };
-        let mut ok = len != u64::MAX;
-        if ok && len > 0 {
-            let dup = DupeExtentsData {
-                source_file_handle: input.as_raw_handle() as _,
-                source_start_offset: 0,
-                target_start_offset: 0,
-                byte_count: len as i64,
+        let mut ok = true;
+        if len > 0 {
+            let rounded = match volume_cluster_size(&output, dst) {
+                Some(cluster) if cluster > 0 => {
+                    let rem = len % cluster;
+                    if rem == 0 {
+                        Some(len)
+                    } else {
+                        len.checked_add(cluster - rem)
+                    }
+                }
+                _ => None,
             };
-            let mut returned: u32 = 0;
-            ok = unsafe {
-                DeviceIoControl(
-                    output.as_raw_handle() as _,
-                    FSCTL_DUPLICATE_EXTENTS_TO_FILE,
-                    &dup as *const DupeExtentsData as *const core::ffi::c_void,
-                    std::mem::size_of::<DupeExtentsData>() as u32,
-                    std::ptr::null_mut(),
-                    0,
-                    &mut returned,
-                    std::ptr::null_mut(),
-                ) != 0
-            };
+            match rounded {
+                Some(r) if r <= i64::MAX as u64 => {
+                    ok = output.set_len(r).is_ok();
+                    if ok {
+                        let dup = DupeExtentsData {
+                            source_file_handle: input.as_raw_handle() as _,
+                            source_start_offset: 0,
+                            target_start_offset: 0,
+                            byte_count: r as i64,
+                        };
+                        let mut returned: u32 = 0;
+                        ok = unsafe {
+                            DeviceIoControl(
+                                output.as_raw_handle() as _,
+                                FSCTL_DUPLICATE_EXTENTS_TO_FILE,
+                                &dup as *const DupeExtentsData as *const core::ffi::c_void,
+                                std::mem::size_of::<DupeExtentsData>() as u32,
+                                std::ptr::null_mut(),
+                                0,
+                                &mut returned,
+                                std::ptr::null_mut(),
+                            ) != 0
+                        };
+                    }
+                    if ok && r != len {
+                        ok = output.set_len(len).is_ok();
+                    }
+                }
+                _ => ok = false,
+            }
         }
         ok = ok && output.sync_all().is_ok();
         drop(output);
@@ -3540,6 +3578,27 @@ mod tests {
             assert!(!dest_path.exists());
         }
 
+        // Also exercise 0 B, cluster-aligned (4096 B), and multi-cluster
+        // unaligned (4117 B) payloads to catch silent 0-byte truncation or
+        // missing cluster rounding on ReFS.
+        for sz in [0usize, 4096usize, 4117usize] {
+            let payload: Vec<u8> = (0..sz).map(|i| ((i * 31 + 7) & 0xFF) as u8).collect();
+            let s_sz = temp_dir.path().join(format!("src_{sz}.bin"));
+            let d_sz = temp_dir.path().join(format!("dst_{sz}.bin"));
+            fs::write(&s_sz, &payload).unwrap();
+            let (s_p, s_l) = str_to_ptr(s_sz.to_str().unwrap());
+            let (d_p, d_l) = str_to_ptr(d_sz.to_str().unwrap());
+            let cloned = unsafe { rt_file_clone_extents(s_p, s_l, d_p, d_l) };
+            if cfg!(windows) && sz == 0 {
+                assert!(cloned);
+                assert_eq!(fs::read(&d_sz).unwrap(), payload);
+            } else if cloned {
+                assert_eq!(fs::read(&d_sz).unwrap(), payload);
+            } else {
+                assert!(!d_sz.exists());
+            }
+        }
+
         // Refuses and never overwrites an existing destination.
         let keep_path = temp_dir.path().join("keep.bin");
         fs::write(&keep_path, b"old").unwrap();
@@ -3760,6 +3819,42 @@ mod tests {
             }
             let path_value = rt_string_new_with_len_hash(ptr, len);
             assert_eq!(extract_string(rt_file_read_text_rv(path_value)), content);
+        }
+    }
+
+    #[test]
+    fn test_file_read_text_hash_freshness_and_free_safety() {
+        use crate::value::collections::{rt_string_free, runtime_string_hash, RuntimeString, STRING_HASH_UNCOMPUTED};
+
+        let temp_dir = TempDir::new().unwrap();
+        let file_path = temp_dir.path().join("hash-fresh.txt");
+        let alpha = "alpha_key";
+        let beta = "beta__key";
+        assert_eq!(alpha.len(), beta.len());
+        fs::write(&file_path, alpha.as_bytes()).unwrap();
+        let path = file_path.to_str().unwrap();
+        let (ptr, len) = str_to_ptr(path);
+        unsafe {
+            let v1 = rt_file_read_text(ptr, len);
+            assert!(!v1.is_nil());
+            let v_lit = rt_string_new(alpha.as_ptr(), alpha.len() as u64);
+            let p1 = v1.as_heap_ptr() as *mut RuntimeString;
+            let p_lit = v_lit.as_heap_ptr() as *mut RuntimeString;
+            assert_eq!((*p1).hash, STRING_HASH_UNCOMPUTED);
+            assert_eq!(runtime_string_hash(p1), runtime_string_hash(p_lit));
+
+            let v2 = rt_file_read_text(ptr, len);
+            assert!(!v2.is_nil());
+            assert_ne!(v1.to_raw(), v2.to_raw());
+            rt_string_free(v1);
+
+            let v3 = rt_file_read_text(ptr, len);
+            assert_eq!(extract_string(v3), alpha);
+
+            // Bypass rt_file_write_text with a same-length overwrite.
+            fs::write(&file_path, beta.as_bytes()).unwrap();
+            let v4 = rt_file_read_text(ptr, len);
+            assert_eq!(extract_string(v4), beta);
         }
     }
 

@@ -109,21 +109,37 @@ jobs:
           sh scripts/release/validate-downloads-manifest.shs --selftest
           sh scripts/release/cross-compile-platform-tools.shs --selftest
 
+          ALL_RELEASE_TAGS=""
+          if [ -z "$INPUT_SIMPLE_RC_TAG" ] || [ -z "$INPUT_TOOLS_RC_TAG" ]; then
+            ALL_RELEASE_TAGS=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+              --jq '.[] | select(.draft != true) | .tag_name')
+            if [ -z "$ALL_RELEASE_TAGS" ]; then
+              echo "No published rc-*/tools-* releases found in $GITHUB_REPOSITORY; run platform-wide-rc.yml with publish=true first" >&2
+              exit 1
+            fi
+          fi
+
           SIMPLE_RC_TAG="$INPUT_SIMPLE_RC_TAG"
           if [ -z "$SIMPLE_RC_TAG" ]; then
-            SIMPLE_RC_TAG=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 50 --json tagName \
-              --jq '.[].tagName | select(test("^(rc-[0-9]+\\.[0-9]+\\.[0-9]+-rc\\.[0-9]+|compiler-v[0-9]+\\.[0-9]+\\.[0-9]+(-rc\\.[0-9]+)?)$"))' \
+            SIMPLE_RC_TAG=$(printf '%s\n' "$ALL_RELEASE_TAGS" \
+              | grep -E '^(rc-[0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+|compiler-v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?)$' \
               | sh scripts/release/fetch-gh-tools-rc.shs --rank-compiler-producers | head -n 1 || true)
           fi
-          [ -n "$SIMPLE_RC_TAG" ] || { echo "No published simple RC tag found" >&2; exit 1; }
+          [ -n "$SIMPLE_RC_TAG" ] || {
+            echo "No published rc-*/compiler-v* releases found in $GITHUB_REPOSITORY; run platform-wide-rc.yml with publish=true first" >&2
+            exit 1
+          }
 
           TOOLS_RC_TAG="$INPUT_TOOLS_RC_TAG"
           if [ -z "$TOOLS_RC_TAG" ]; then
-            TOOLS_RC_TAG=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 50 --json tagName \
-              --jq '.[].tagName | select(test("^(tools-[0-9]+\\.[0-9]+\\.[0-9]+-rc\\.[0-9]+(\\.[0-9]+)?|tools-v[0-9]+\\.[0-9]+\\.[0-9]+(-rc\\.[0-9]+)?)$"))' \
+            TOOLS_RC_TAG=$(printf '%s\n' "$ALL_RELEASE_TAGS" \
+              | grep -E '^(tools-[0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+(\.[0-9]+)?|tools-v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?)$' \
               | head -n 1 || true)
           fi
-          [ -n "$TOOLS_RC_TAG" ] || { echo "No published tools RC tag found" >&2; exit 1; }
+          [ -n "$TOOLS_RC_TAG" ] || {
+            echo "No published tools-*/tools-v* releases found in $GITHUB_REPOSITORY; run platform-wide-tools-rc.yml with publish=true first" >&2
+            exit 1
+          }
 
           BASE_VER=$(sed 's/-.*$//' VERSION | tr -d ' \r\n')
           BASE_DOTS=$(printf '%s\n' "$BASE_VER" | sed 's/\./\\./g')
@@ -698,7 +714,9 @@ jobs:
     name: Build Ubuntu SDK and standalone SPM installer candidates
     needs: [select, assemble, install-and-qualify]
     if: >-
-      ${{ !cancelled() && needs.select.result == 'success' && needs.select.outputs.variant == 'release' &&
+      ${{ !cancelled() && needs.select.result == 'success' &&
+          needs.assemble.result == 'success' && needs.install-and-qualify.result == 'success' &&
+          needs.select.outputs.variant == 'release' &&
           (contains(needs.select.outputs.platforms_csv, 'linux-x86_64') || contains(needs.select.outputs.platforms_csv, 'linux-aarch64')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -720,15 +738,28 @@ jobs:
       - name: Assemble Ubuntu installer candidates
         env:
           PLATFORMS: ${{ needs.select.outputs.platforms_csv }}
+          SIMPLE_RC_TAG: ${{ needs.select.outputs.simple_rc_tag }}
+          TOOLS_RC_TAG: ${{ needs.select.outputs.tools_rc_tag }}
         run: |
           set -euo pipefail
           for platform in linux-x86_64 linux-aarch64; do
             case ",$PLATFORMS," in *",$platform,"*) ;; *) continue ;; esac
             archive_dir="build/sdk/ubuntu-inputs/sdk-spk-$platform"
-            archive=$(find "$archive_dir" -maxdepth 1 -type f -name 'simple-sdk-*.spk' -print -quit)
             summary="build/sdk/ubuntu-inputs/sdk-qualify-$platform/qualification_summary.sdn"
             out_dir="build/sdk/ubuntu-installers/$platform"
-            [ -n "$archive" ] && [ -f "$summary" ] || { echo "Missing SDK or qualification summary for $platform" >&2; exit 1; }
+            if [ ! -d "$archive_dir" ]; then
+              echo "Missing assembled SDK artifact directory '$archive_dir' for platform '$platform' (upstream SIMPLE_RC_TAG=${SIMPLE_RC_TAG:-<unset>}, TOOLS_RC_TAG=${TOOLS_RC_TAG:-<unset>})" >&2
+              exit 1
+            fi
+            archive=$(find "$archive_dir" -maxdepth 1 -type f -name 'simple-sdk-*.spk' -print -quit)
+            if [ -z "$archive" ]; then
+              echo "Missing simple-sdk-*.spk archive in '$archive_dir' for platform '$platform' (upstream SIMPLE_RC_TAG=${SIMPLE_RC_TAG:-<unset>}, TOOLS_RC_TAG=${TOOLS_RC_TAG:-<unset>})" >&2
+              exit 1
+            fi
+            if [ ! -f "$summary" ]; then
+              echo "Missing qualification summary '$summary' for platform '$platform' (upstream SIMPLE_RC_TAG=${SIMPLE_RC_TAG:-<unset>}, TOOLS_RC_TAG=${TOOLS_RC_TAG:-<unset>})" >&2
+              exit 1
+            fi
             mkdir -p "$out_dir"
             for product in sdk spm; do
               asset=$(sh scripts/release/build-ubuntu-simple-deb.shs \

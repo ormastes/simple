@@ -426,7 +426,8 @@ impl JsInterpreter:
         var trec_i = 0
         while trec_i < self.timer_records.len():
             val trec = self.timer_records[trec_i]
-            if (trec.handle_id >= 0 and trec.handle_id < self.obj_timer_rec_idx.len() and
+            if (trec.callback_args.len() > 0 and trec.handle_id >= 0 and
+                trec.handle_id < self.obj_timer_rec_idx.len() and
                 self.obj_timer_rec_idx[trec.handle_id] == trec_i):
                 for targ in trec.callback_args:
                     val targ_id = self._gc_root_id_for_value(targ)
@@ -482,10 +483,15 @@ impl JsInterpreter:
             if srec.handle_id >= 0 and srec.handle_id < freed.len() and freed[srec.handle_id]:
                 if srec.handle_id < self.obj_timer_rec_idx.len():
                     self.obj_timer_rec_idx[srec.handle_id] = -1
-                if srec.callback_args.len() > 0:
-                    var cleared_rec = srec
-                    cleared_rec.callback_args = []
-                    self.timer_records[sweep_ti] = cleared_rec
+                var cleared_rec = srec
+                cleared_rec.handle_id = -1
+                cleared_rec.callback_args = []
+                if not srec.active:
+                    if srec.timer_id >= 0 and srec.timer_id < self.timer_id_to_rec_idx.len():
+                        if self.timer_id_to_rec_idx[srec.timer_id] == sweep_ti:
+                            self.timer_id_to_rec_idx[srec.timer_id] = -1
+                    self.free_timer_rec_indices.push(sweep_ti)
+                self.timer_records[sweep_ti] = cleared_rec
             sweep_ti = sweep_ti + 1
         var ci = 0
         while ci < self.coroutines.len():
@@ -534,37 +540,89 @@ impl JsInterpreter:
         key
 
     me _storage_keys(storage_id: i64) -> [text]:
-        val obj = self.object_store.get_object(storage_id)
+        val prefix = self._storage_internal_prefix()
+        val prefix_len = prefix.byte_len()
+        val slots = self.object_store.object_slots(storage_id)
         var keys: [text] = []
-        for prop in obj.properties:
-            if prop.key.starts_with(self._storage_internal_prefix()):
-                keys.push(self._storage_public_key_from_internal(prop.key))
-            elif not self._storage_api_property(prop.key):
-                keys.push(prop.key)
+        var si = 0
+        val sn = slots.len()
+        while si < sn:
+            val pk = self.object_store.prop_keys[slots[si]]
+            if pk.starts_with(prefix):
+                keys.push(pk.slice(prefix_len, pk.byte_len()))
+            elif not self._storage_api_property(pk):
+                keys.push(pk)
+            si = si + 1
         keys
 
-    me _storage_write_allowed(storage_id: i64, key: text, value: text) -> bool:
-        val keys = self._storage_keys(storage_id)
-        var found = false
+    me _storage_apply_write(storage_id: i64, key: text, value: text) -> bool:
+        val prefix = self._storage_internal_prefix()
+        val prefix_len = prefix.byte_len()
+        val target_prop_key = self._storage_property_key(key)
+        self.object_store.sync_prop_slots()
+        val slots = self.object_store.object_slots(storage_id)
+        var found_slot: i64 = -1
+        var length_slot: i64 = -1
+        var entry_count = 0
         var retained_text = 0
-        for existing_key in keys:
-            if existing_key == key:
-                found = true
+        var si = 0
+        val sn = slots.len()
+        while si < sn:
+            val slot = slots[si]
+            val pk = self.object_store.prop_keys[slot]
+            if pk == "length" and length_slot < 0:
+                length_slot = slot
             else:
-                retained_text = retained_text + existing_key.len()
-                retained_text = retained_text + js_to_string(
-                    self.get_object_property(
-                        storage_id, self._storage_property_key(existing_key)
-                    )
-                ).len()
-        if not found and keys.len() >= JS_STORAGE_ENTRY_LIMIT:
+                var is_entry = false
+                var pub_key_len = pk.len()
+                if pk.starts_with(prefix):
+                    is_entry = true
+                    pub_key_len = pk.slice(prefix_len, pk.byte_len()).len()
+                elif not self._storage_api_property(pk):
+                    is_entry = true
+                if is_entry:
+                    entry_count = entry_count + 1
+                    if pk == target_prop_key:
+                        found_slot = slot
+                    else:
+                        val pv = self.object_store.prop_values[slot]
+                        val pv_len = match pv:
+                            JsValue.String(s): s.len()
+                            _: js_to_string(pv).len()
+                        retained_text = retained_text + pub_key_len + pv_len
+            si = si + 1
+        if found_slot < 0 and entry_count >= JS_STORAGE_ENTRY_LIMIT:
             return false
-        retained_text + key.len() + value.len() <= JS_STORAGE_TEXT_LIMIT
+        if retained_text + key.len() + value.len() > JS_STORAGE_TEXT_LIMIT:
+            return false
+        val js_val = JsValue.String(v: value)
+        var next_count = entry_count
+        if found_slot >= 0:
+            self.object_store.update_slot(found_slot, js_val)
+        else:
+            self.object_store.append_slot(storage_id, target_prop_key, js_val)
+            self.object_store.sync_prop_slots()
+            next_count = entry_count + 1
+        val next_len_val = JsValue.Number(v: next_count.to_f64())
+        if length_slot >= 0:
+            self.object_store.update_slot(length_slot, next_len_val)
+        else:
+            self.set_object_property_direct(storage_id, "length", next_len_val)
+        true
 
     me _sync_storage_length(storage_id: i64):
-        val keys = self._storage_keys(storage_id)
+        val prefix = self._storage_internal_prefix()
+        val slots = self.object_store.object_slots(storage_id)
+        var entry_count = 0
+        var si = 0
+        val sn = slots.len()
+        while si < sn:
+            val pk = self.object_store.prop_keys[slots[si]]
+            if pk.starts_with(prefix) or not self._storage_api_property(pk):
+                entry_count = entry_count + 1
+            si = si + 1
         self.set_object_property(
-            storage_id, "length", JsValue.Number(v: keys.len().to_f64())
+            storage_id, "length", JsValue.Number(v: entry_count.to_f64())
         )
 
     me _is_response_body_consumed(response_id: i64) -> bool:

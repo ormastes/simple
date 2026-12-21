@@ -1,7 +1,7 @@
 # Windows: MCP native build reaches HIR entry, then aborts — MIR error count still unobtainable
 
 - **Filed:** 2026-09-01
-Status: OPEN (P3) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
+Status: VERIFICATION_PENDING (P3) — 2026-12-20 wave1-vp: PR #18832 mcp_native_helper_imports_spec 3/3 PASS; awaiting pure-Simple Stage-4 MSVC native-build verification
 - **HEAD:** `da0122d819b` (detached), 18866 dirty paths in a shared worktree
 - **Seed:** `src/compiler_rust/target/release/simple.exe`,
   md5 `286f66b8615dce0e0da788f0550c4008` (carries the COFF `.refptr` ->

@@ -1622,6 +1622,10 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     insert_simple!("rt_win32_dib_free", win32_hosted::rt_win32_dib_free);
     insert_simple!("rt_win32_dib_read_pixel", win32_hosted::rt_win32_dib_read_pixel);
     insert_simple!("rt_win32_message_pump", win32_hosted::rt_win32_message_pump);
+    insert_simple!("rt_win32_window_raw_hwnd", win32_hosted::rt_win32_window_raw_hwnd);
+    insert_simple!("rt_win32_event_poll", win32_hosted::rt_win32_event_poll);
+    insert_simple!("rt_win32_event_wparam", win32_hosted::rt_win32_event_wparam);
+    insert_simple!("rt_win32_event_lparam", win32_hosted::rt_win32_event_lparam);
     insert_simple!("rt_file_append_text", file_io::rt_file_append_text);
     insert_simple!("rt_secure_temp_dir", file_io::rt_secure_temp_dir);
     insert_simple!("rt_secure_temp_dir_set_parent", file_io::rt_secure_temp_dir_set_parent);

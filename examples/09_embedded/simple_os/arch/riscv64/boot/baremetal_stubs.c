@@ -1452,6 +1452,7 @@ struct rv_tcp_socket {
     uint32_t rcv_nxt;
     uint16_t rcv_wnd;
     uint8_t peer_fin;
+    uint8_t discard_version_tail;
     uint8_t rxbuf[RV_TCP_RXBUF_SIZE];
     uint32_t rx_head;
     uint32_t rx_tail;

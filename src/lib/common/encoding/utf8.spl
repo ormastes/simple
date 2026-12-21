@@ -267,8 +267,76 @@ pub fn text_truncate_bytes(s: text, max_bytes: i64) -> text:
 
 pub fn text_codepoints(s: text) -> [i64]:
     """Return array of Unicode codepoints from a text string."""
-    val bytes = s.bytes()
-    utf8_decode_all(bytes)
+    val n = s.byte_len()
+    if n == 0:
+        return []
+    if n == 1:
+        val b0 = s.byte_at(0) as i64
+        if b0 >= 0 and b0 < 0x80:
+            return [b0]
+        return [0xFFFD]
+    var result: [i64] = []
+    var i: i64 = 0
+    while i < n:
+        val b0 = s.byte_at(i) as i64
+        if b0 >= 0 and b0 < 0x80:
+            result.push(b0)
+            i = i + 1
+        elif b0 < 0xC0 or b0 >= 0xF8:
+            result.push(0xFFFD)
+            i = i + 1
+        elif b0 < 0xE0:
+            if i + 2 > n:
+                result.push(0xFFFD)
+                i = i + 1
+            else:
+                val b1 = s.byte_at(i + 1) as i64
+                if b1 < 0x80 or b1 > 0xBF:
+                    result.push(0xFFFD)
+                    i = i + 1
+                else:
+                    val cp = ((b0 & 0x1F) << 6) | (b1 & 0x3F)
+                    if cp < 0x80:
+                        result.push(0xFFFD)
+                    else:
+                        result.push(cp)
+                    i = i + 2
+        elif b0 < 0xF0:
+            if i + 3 > n:
+                result.push(0xFFFD)
+                i = i + 1
+            else:
+                val b1 = s.byte_at(i + 1) as i64
+                val b2 = s.byte_at(i + 2) as i64
+                if b1 < 0x80 or b1 > 0xBF or b2 < 0x80 or b2 > 0xBF:
+                    result.push(0xFFFD)
+                    i = i + 1
+                else:
+                    val cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
+                    if cp < 0x800 or (cp >= 0xD800 and cp <= 0xDFFF):
+                        result.push(0xFFFD)
+                    else:
+                        result.push(cp)
+                    i = i + 3
+        else:
+            if i + 4 > n:
+                result.push(0xFFFD)
+                i = i + 1
+            else:
+                val b1 = s.byte_at(i + 1) as i64
+                val b2 = s.byte_at(i + 2) as i64
+                val b3 = s.byte_at(i + 3) as i64
+                if b1 < 0x80 or b1 > 0xBF or b2 < 0x80 or b2 > 0xBF or b3 < 0x80 or b3 > 0xBF:
+                    result.push(0xFFFD)
+                    i = i + 1
+                else:
+                    val cp = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)
+                    if cp < 0x10000 or cp > 0x10FFFF:
+                        result.push(0xFFFD)
+                    else:
+                        result.push(cp)
+                    i = i + 4
+    result
 
 # A codepoint that extends the preceding grapheme cluster and takes no
 # advance of its own: Combining Diacritical Marks (+ Extended / Supplement /
@@ -339,6 +407,28 @@ fn text_from_codepoints(cps: [i64]) -> text:
     """Create a text string from an array of codepoints.
     Encodes directly into [u8] and converts once via rt_bytes_to_text."""
     val n = cps.len()
+    if n == 0:
+        return ""
+    if n == 1:
+        val cp0 = cps[0]
+        if cp0 >= 0 and cp0 < 0x80:
+            return rt_bytes_to_text([cp0 as u8]) ?? ""
+        if cp0 >= 0x80 and cp0 < 0x800:
+            return rt_bytes_to_text([(0xC0 | (cp0 >> 6)) as u8, (0x80 | (cp0 & 0x3F)) as u8]) ?? ""
+        if cp0 >= 0x800 and cp0 < 0x10000 and (cp0 < 0xD800 or cp0 > 0xDFFF):
+            return rt_bytes_to_text([
+                (0xE0 | (cp0 >> 12)) as u8,
+                (0x80 | ((cp0 >> 6) & 0x3F)) as u8,
+                (0x80 | (cp0 & 0x3F)) as u8
+            ]) ?? ""
+        if cp0 >= 0x10000 and cp0 <= 0x10FFFF:
+            return rt_bytes_to_text([
+                (0xF0 | (cp0 >> 18)) as u8,
+                (0x80 | ((cp0 >> 12) & 0x3F)) as u8,
+                (0x80 | ((cp0 >> 6) & 0x3F)) as u8,
+                (0x80 | (cp0 & 0x3F)) as u8
+            ]) ?? ""
+        return rt_bytes_to_text([0xEFu8, 0xBFu8, 0xBDu8]) ?? ""
     var byte_arr: [u8] = []
     var i: i64 = 0
     while i < n:

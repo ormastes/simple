@@ -607,6 +607,12 @@ if ($SelfTest) {
         throw 'matrix self-test: descriptors must be six and unique'
     }
     foreach ($row in $descriptors) {
+        if ($row.Guest -eq 'arm64') {
+            $memory = [Array]::IndexOf($row.Args, '-m')
+            if ($memory -lt 0 -or $row.Args[$memory + 1] -ne '2G') {
+                throw 'matrix self-test: ARM64 fs-exec requires 2 GiB'
+            }
+        }
         $mediaReferences = @($row.Args | Where-Object { ([string]$_).Contains($row.ImageArg) }).Count
         if ($mediaReferences -ne 1) { throw "matrix self-test: $($row.Guest) must bind exactly one image argument" }
         if ($row.FirmwareStages -notmatch 'guest-entry$') { throw "matrix self-test: $($row.Guest) lacks guest-entry stage" }

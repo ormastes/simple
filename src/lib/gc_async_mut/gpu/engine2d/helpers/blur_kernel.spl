@@ -13,7 +13,25 @@ pub fn engine2d_backdrop_blur_pixels(src: [u32], w: i32, h: i32, sigma_milli: i3
     val n = (w as i64) * (h as i64)
     if w <= 0 or h <= 0 or sigma_milli <= 0 or src.len() != n:
         return src
+    # Fast uniform-region check: mirror-extended Gaussian and SVG triple-box
+    # blurs over a constant field equal the 1x1 blur of that single pixel.
+    if n > 1:
+        val first_px = src[0]
+        var uniform = true
+        var ui: i64 = 1
+        while ui < n:
+            if src[ui] != first_px:
+                uniform = false
+                break
+            ui = ui + 1
+        if uniform:
+            val one = engine2d_backdrop_blur_pixels([first_px], 1, 1, sigma_milli)
+            val fill_px = if one.len() == 1: one[0] else: first_px
+            return [fill_px; n]
     val sigma = sigma_milli.to_f64() / 1000.0
+    val d = (sigma * 3.0 * 2.5066282746310002 / 4.0 + 0.5) as i32
+    if sigma >= 2.0 and d >= 1 and d <= 127:
+        return _e2d_triple_box_swar_u32(src, w, h, d)
     val rad = (sigma * 3.0).ceil() as i32
     var wt: [i64] = []
     var total: i64 = 0
@@ -37,7 +55,6 @@ pub fn engine2d_backdrop_blur_pixels(src: [u32], w: i32, h: i32, sigma_milli: i3
         p = p + 1
     # Skia raster (sigma >= 2): the SVG triple box of size d over 8-bit
     # premultiplied channels; below that a true Gaussian kernel.
-    val d = (sigma * 3.0 * 2.5066282746310002 / 4.0 + 0.5) as i32
     var both: [i64] = []
     if sigma >= 2.0:
         both = _e2d_triple_box(planes, w, h, d)
@@ -62,6 +79,270 @@ pub fn engine2d_backdrop_blur_pixels(src: [u32], w: i32, h: i32, sigma_milli: i3
         p = p + 1
     unsafe(capabilities: [ffi]):
         heap_release_sole_array(both)
+    out
+
+fn _e2d_swar_round_rgb(sum: i64, scale: i64) -> i64:
+    val b = (((sum & 0x7FFF) * scale + 8388608) >> 24)
+    val g = ((((sum >> 15) & 0x7FFF) * scale + 8388608) >> 24)
+    val r = ((((sum >> 30) & 0x7FFF) * scale + 8388608) >> 24)
+    (r << 30) | (g << 15) | b
+
+fn _e2d_swar_round_argb(sum: i64, scale: i64) -> i64:
+    val b = (((sum & 0x7FFF) * scale + 8388608) >> 24)
+    val g = ((((sum >> 15) & 0x7FFF) * scale + 8388608) >> 24)
+    val r = ((((sum >> 30) & 0x7FFF) * scale + 8388608) >> 24)
+    val a = ((((sum >> 45) & 0x7FFF) * scale + 8388608) >> 24)
+    (a << 45) | (r << 30) | (g << 15) | b
+
+fn _e2d_swar_box_range(src_buf: [i64], mut dst_buf: [i64], start_i: i32, end_i: i32, d_pass: i32, lo: i32, opaque: bool) -> [i64]:
+    val scale: i64 = 16777216 / (d_pass as i64)
+    var sum: i64 = 0
+    var j = start_i - lo
+    val j_end = j + d_pass
+    while j < j_end:
+        sum = sum + src_buf[j as i64]
+        j = j + 1
+    var prev_out = if opaque: _e2d_swar_round_rgb(sum, scale) else: _e2d_swar_round_argb(sum, scale)
+    dst_buf[start_i as i64] = prev_out
+    var i = start_i
+    while i < end_i:
+        val leave_v = src_buf[(i - lo) as i64]
+        val enter_v = src_buf[(i - lo + d_pass) as i64]
+        i = i + 1
+        if enter_v != leave_v:
+            sum = (sum - leave_v) + enter_v
+            prev_out = if opaque: _e2d_swar_round_rgb(sum, scale) else: _e2d_swar_round_argb(sum, scale)
+        dst_buf[i as i64] = prev_out
+    dst_buf
+
+fn _e2d_swar_unpremul_u32(v: i64, opaque: bool) -> u32:
+    if opaque:
+        val r = ((v >> 30) & 0xFF) as u32
+        val g = ((v >> 15) & 0xFF) as u32
+        val b = (v & 0xFF) as u32
+        return 0xFF000000u32 | (r << 16) | (g << 8) | b
+    val a = (v >> 45) & 0xFF
+    if a <= 0:
+        return 0u32
+    val r8 = (v >> 30) & 0xFF
+    val g8 = (v >> 15) & 0xFF
+    val b8 = v & 0xFF
+    val half = a / 2
+    val r = (r8 * 255 + half) / a
+    val g = (g8 * 255 + half) / a
+    val b = (b8 * 255 + half) / a
+    ((a as u32) << 24) | (((if r > 255: 255 else: r) as u32) << 16) | (((if g > 255: 255 else: g) as u32) << 8) | ((if b > 255: 255 else: b) as u32)
+
+# Bit-exact SWAR 4x15-bit implementation of Skia's SVG triple-box blur for
+# 1 <= d <= 127 (max lane sum <= 255 * 128 = 32640 < 2^15). Processes all
+# channels simultaneously with reusable scratch buffers and exact constant-row
+# / duplicate-column short-circuits.
+fn _e2d_triple_box_swar_u32(src: [u32], w: i32, h: i32, d: i32) -> [u32]:
+    val w64 = w as i64
+    val h64 = h as i64
+    val n = w64 * h64
+    var all_opaque = true
+    var p: i64 = 0
+    while p < n:
+        if ((src[p] >> 24) & 0xFFu32) != 0xFFu32:
+            all_opaque = false
+            break
+        p = p + 1
+    var packed: [i64] = [0; n]
+    p = 0
+    if all_opaque:
+        while p < n:
+            val c = src[p]
+            val r = ((c >> 16) & 0xFFu32) as i64
+            val g = ((c >> 8) & 0xFFu32) as i64
+            val b = (c & 0xFFu32) as i64
+            packed[p] = (r << 30) | (g << 15) | b
+            p = p + 1
+    else:
+        while p < n:
+            val c = src[p]
+            val a = ((c >> 24) & 0xFFu32) as i64
+            val r8 = ((((c >> 16) & 0xFFu32) as i64) * a + 127) / 255
+            val g8 = ((((c >> 8) & 0xFFu32) as i64) * a + 127) / 255
+            val b8 = (((c & 0xFFu32) as i64) * a + 127) / 255
+            packed[p] = (a << 45) | (r8 << 30) | (g8 << 15) | b8
+            p = p + 1
+
+    val lo_a = if d % 2 == 0: d / 2 else: (d - 1) / 2
+    val lo_b = if d % 2 == 0: d / 2 - 1 else: (d - 1) / 2
+    val d_c = if d % 2 == 0: d + 1 else: d
+    val lo_c = d_c / 2
+    val hi_a = d - 1 - lo_a
+    val hi_b = d - 1 - lo_b
+    val hi_c = d_c - 1 - lo_c
+    val m = lo_a + lo_b + lo_c
+    val right_pad = hi_a + hi_b + hi_c
+    val max_len = if w > h: w else: h
+    val scratch_cap = (max_len + m + right_pad + 2) as i64
+    var buf0: [i64] = [0; scratch_cap]
+    var buf1: [i64] = [0; scratch_cap]
+
+    var horiz: [i64] = [0; n]
+    var all_rows_const = true
+    val hs1 = m - lo_c - lo_b
+    val he1 = m + w - 1 + hi_c + hi_b
+    val hs2 = m - lo_c
+    val he2 = m + w - 1 + hi_c
+    val hs3 = m
+    val he3 = m + w - 1
+    val h_ext = m + w + right_pad
+    var y = 0
+    while y < h:
+        val row_off = (y as i64) * w64
+        val first_v = packed[row_off]
+        var row_const = true
+        buf0[m as i64] = first_v
+        var x = 1
+        while x < w:
+            val v = packed[row_off + (x as i64)]
+            buf0[(m + x) as i64] = v
+            if v != first_v:
+                row_const = false
+            x = x + 1
+        if row_const:
+            x = 0
+            while x < w:
+                horiz[row_off + (x as i64)] = first_v
+                x = x + 1
+        else:
+            all_rows_const = false
+            var i = 0
+            while i < m:
+                buf0[i as i64] = buf0[(m + _e2d_mirror(i - m, w)) as i64]
+                i = i + 1
+            i = m + w
+            while i < h_ext:
+                buf0[i as i64] = buf0[(m + _e2d_mirror(i - m, w)) as i64]
+                i = i + 1
+            buf1 = _e2d_swar_box_range(buf0, buf1, hs1, he1, d, lo_a, all_opaque)
+            buf0 = _e2d_swar_box_range(buf1, buf0, hs2, he2, d, lo_b, all_opaque)
+            buf1 = _e2d_swar_box_range(buf0, buf1, hs3, he3, d_c, lo_c, all_opaque)
+            x = 0
+            while x < w:
+                horiz[row_off + (x as i64)] = buf1[(m + x) as i64]
+                x = x + 1
+        y = y + 1
+
+    unsafe(capabilities: [ffi]):
+        heap_release_sole_array(packed)
+
+    var out: [u32] = [0u32; n]
+    val vs1 = m - lo_c - lo_b
+    val ve1 = m + h - 1 + hi_c + hi_b
+    val vs2 = m - lo_c
+    val ve2 = m + h - 1 + hi_c
+    val vs3 = m
+    val ve3 = m + h - 1
+    val v_ext = m + h + right_pad
+
+    if all_rows_const:
+        val first_cv = horiz[0]
+        var col_const = true
+        buf0[m as i64] = first_cv
+        var ry = 1
+        while ry < h:
+            val v = horiz[(ry as i64) * w64]
+            buf0[(m + ry) as i64] = v
+            if v != first_cv:
+                col_const = false
+            ry = ry + 1
+        if col_const:
+            val px_u32 = _e2d_swar_unpremul_u32(first_cv, all_opaque)
+            unsafe(capabilities: [ffi]):
+                heap_release_sole_array(horiz)
+                heap_release_sole_array(buf0)
+                heap_release_sole_array(buf1)
+            return [px_u32; n]
+        var i = 0
+        while i < m:
+            buf0[i as i64] = buf0[(m + _e2d_mirror(i - m, h)) as i64]
+            i = i + 1
+        i = m + h
+        while i < v_ext:
+            buf0[i as i64] = buf0[(m + _e2d_mirror(i - m, h)) as i64]
+            i = i + 1
+        buf1 = _e2d_swar_box_range(buf0, buf1, vs1, ve1, d, lo_a, all_opaque)
+        buf0 = _e2d_swar_box_range(buf1, buf0, vs2, ve2, d, lo_b, all_opaque)
+        buf1 = _e2d_swar_box_range(buf0, buf1, vs3, ve3, d_c, lo_c, all_opaque)
+        ry = 0
+        while ry < h:
+            val row_px = _e2d_swar_unpremul_u32(buf1[(m + ry) as i64], all_opaque)
+            val row_off = (ry as i64) * w64
+            var cx: i64 = 0
+            while cx < w64:
+                out[row_off + cx] = row_px
+                cx = cx + 1
+            ry = ry + 1
+        unsafe(capabilities: [ffi]):
+            heap_release_sole_array(horiz)
+            heap_release_sole_array(buf0)
+            heap_release_sole_array(buf1)
+        return out
+
+    var prev_col: [i64] = [0; h64]
+    var has_prev_col = false
+    var cx = 0
+    while cx < w:
+        val cx64 = cx as i64
+        val first_cv = horiz[cx64]
+        var col_const = true
+        var same_prev = has_prev_col and (first_cv == prev_col[0])
+        buf0[m as i64] = first_cv
+        var ry = 1
+        while ry < h:
+            val v = horiz[(ry as i64) * w64 + cx64]
+            buf0[(m + ry) as i64] = v
+            if v != first_cv:
+                col_const = false
+            if same_prev and v != prev_col[ry as i64]:
+                same_prev = false
+            ry = ry + 1
+        if same_prev:
+            ry = 0
+            while ry < h:
+                val row_off = (ry as i64) * w64
+                out[row_off + cx64] = out[row_off + cx64 - 1]
+                ry = ry + 1
+        else:
+            ry = 0
+            while ry < h:
+                prev_col[ry as i64] = buf0[(m + ry) as i64]
+                ry = ry + 1
+            has_prev_col = true
+            if col_const:
+                val col_px = _e2d_swar_unpremul_u32(first_cv, all_opaque)
+                ry = 0
+                while ry < h:
+                    out[(ry as i64) * w64 + cx64] = col_px
+                    ry = ry + 1
+            else:
+                var i = 0
+                while i < m:
+                    buf0[i as i64] = buf0[(m + _e2d_mirror(i - m, h)) as i64]
+                    i = i + 1
+                i = m + h
+                while i < v_ext:
+                    buf0[i as i64] = buf0[(m + _e2d_mirror(i - m, h)) as i64]
+                    i = i + 1
+                buf1 = _e2d_swar_box_range(buf0, buf1, vs1, ve1, d, lo_a, all_opaque)
+                buf0 = _e2d_swar_box_range(buf1, buf0, vs2, ve2, d, lo_b, all_opaque)
+                buf1 = _e2d_swar_box_range(buf0, buf1, vs3, ve3, d_c, lo_c, all_opaque)
+                ry = 0
+                while ry < h:
+                    out[(ry as i64) * w64 + cx64] = _e2d_swar_unpremul_u32(buf1[(m + ry) as i64], all_opaque)
+                    ry = ry + 1
+        cx = cx + 1
+
+    unsafe(capabilities: [ffi]):
+        heap_release_sole_array(prev_col)
+        heap_release_sole_array(horiz)
+        heap_release_sole_array(buf0)
+        heap_release_sole_array(buf1)
     out
 
 

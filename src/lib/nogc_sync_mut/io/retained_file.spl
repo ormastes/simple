@@ -23,6 +23,54 @@ use std.nogc_sync_mut.io.retained_file_abi.*
 use std.nogc_sync_mut.io.retained_file_abi.{read as retained_native_read, write as retained_native_write, close as retained_native_close}
 @end
 
+# Bulk buffer marshalling. Copying a 1 MiB chunk one volatile byte at a time
+# cost ~33 s per MiB on the seed interpreter (each byte is an extern call), so a
+# 100 MiB evidence envelope spent hours in read/write/zero-fill alone. The Rust
+# seed and runtime_native.c both back these three on any live native pointer;
+# the pure-HIR interpreter reads raw memory only through rt_volatile_* (its
+# rt_bytes_from_raw is limited to its own mappings), so it keeps the byte loops.
+@unsafe(reason: "raw runtime ABI for rt_atomic_int_new; contract: 0 means allocation failed", capabilities: [ffi])
+extern fn rt_atomic_int_new(initial: i64) -> i64
+@unsafe(reason: "raw runtime ABI for rt_atomic_int_free; contract: total handle teardown, no result", capabilities: [ffi])
+extern fn rt_atomic_int_free(handle: i64)
+@unsafe(reason: "zeroes an owned native scratch buffer of exactly n bytes", capabilities: [ffi, raw_ptr])
+extern fn rt_memset(dest: i64, value: i64, len: i64) -> i64
+@unsafe(reason: "copies a caller-proven live native span into an owned packed byte array", capabilities: [ffi, raw_ptr])
+extern fn rt_bytes_from_raw(ptr: i64, len: i64) -> [u8]
+@unsafe(reason: "validates and copies a generic or packed byte array into caller scratch; returns copied count or negative on error", capabilities: [ffi, raw_ptr])
+extern fn rt_array_bytes_copy_checked(source: [u8], output_ptr: i64, capacity: i64) -> i64
+
+var _retained_runtime_mode: i64 = 0
+
+@representation_boundary(kind: "ffi", reason: "classify the runtime lane once for bulk native buffer marshalling", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn _retained_bulk_copy() -> bool:
+    if _retained_runtime_mode == 0:
+        val probe = unsafe(capabilities: [ffi]):
+            rt_atomic_int_new(0)
+        val is_hir = probe >= 2097152 and probe < 3145728
+        if probe != 0:
+            unsafe(capabilities: [ffi]):
+                rt_atomic_int_free(probe)
+        _retained_runtime_mode = if is_hir: 2 else: 1
+    _retained_runtime_mode == 1
+
+@unsafe(reason: "copies count bytes out of an owned live native buffer", capabilities: [ffi, raw_ptr])
+fn _retained_bytes_from(ptr: i64, count: i64) -> [u8]:
+    if count <= 0: return []
+    if _retained_bulk_copy():
+        val bulk = rt_bytes_from_raw(ptr, count)
+        if bulk.len() == count: return bulk
+    var bytes: [u8] = []
+    for index in 0..count: bytes.push(volatile_read_u8(ptr + index) as u8)
+    bytes
+
+@unsafe(reason: "copies a bounded byte array into an owned native buffer of at least its length", capabilities: [ffi, raw_ptr])
+fn _retained_bytes_into(ptr: i64, bytes: [u8]):
+    val count = bytes.len()
+    if count == 0: return
+    if _retained_bulk_copy() and rt_array_bytes_copy_checked(bytes, ptr, count) == count: return
+    for index in 0..count: volatile_write_u8(ptr + index, bytes[index] as i64)
+
 pub struct RetainedFileSecurityMetadataV1:
     owner_uid: u32
     effective_uid: u32
@@ -91,7 +139,7 @@ class RetainedFile:
         @end
         var bytes: [u8] = []
         if count >= 0 and count <= maximum:
-            for index in 0..count: bytes.push(volatile_read_u8(ptr + index) as u8)
+            bytes = _retained_bytes_from(ptr, count)
         _retained_free(ptr)
         if count < 0 or count > maximum: return Err("SCVDB_FILE_READ")
         self.position = self.position + (count as u64)
@@ -114,7 +162,7 @@ class RetainedFile:
         if self.closed or not self.writable or self.position > self.maximum or bytes.len() > 1048576 or (bytes.len() as u64) > self.maximum - self.position: return Err("SCVDB_FILE_WRITE_QUOTA")
         val ptr = _retained_alloc((bytes.len() + 8) as u64)
         if ptr == 0: return Err("SCVDB_FILE_MEMORY")
-        for index in 0..bytes.len(): volatile_write_u8(ptr + index, bytes[index] as i64)
+        _retained_bytes_into(ptr, bytes)
         var offset = 0
         while offset < bytes.len():
             var count = -1i64
@@ -279,7 +327,10 @@ fn _retained_alloc(size: u64) -> i64:
     @else:
     val ptr = malloc(size)
     if ptr != 0:
-        for index in 0..(size as i64): volatile_write_u8(ptr + index, 0)
+        if _retained_bulk_copy():
+            rt_memset(ptr, 0, size as i64)
+        else:
+            for index in 0..(size as i64): volatile_write_u8(ptr + index, 0)
     ptr
     @end
 
@@ -755,7 +806,7 @@ fn retained_file_read_at(file: RetainedFile, offset: u64, maximum: i64) -> Resul
     @end
     var bytes: [u8] = []
     if count >= 0 and count <= maximum and restored:
-        for index in 0..count: bytes.push(volatile_read_u8(ptr + index) as u8)
+        bytes = _retained_bytes_from(ptr, count)
     _retained_free(ptr)
     if not restored:
         return Err("SCVDB_FILE_CURSOR_RESTORE")

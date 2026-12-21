@@ -5,8 +5,10 @@ use std.spec
 use std.common.crypto.sha256.{sha256_text}
 use std.io_runtime.{dir_create_all, file_exists, file_read, file_write}
 use std.nogc_sync_mut.io_runtime.{getpid, time_now_unix_micros}
+use std.nogc_async_mut.sffi.transient.{transient_array_scope_state_v1}
 use compiler.driver.driver_hir_recovery.{hir_shard_recovery_claim, hir_shard_recovery_terminal,
-    hir_shard_recovery_close_inventory}
+    hir_shard_recovery_close_inventory, hir_shard_recovery_unclaimed_count,
+    hir_shard_recovery_is_drained_v1}
 use compiler.driver.driver_worker_surface_closure_v1.{worker_unit_pick_v1, worker_unit_drained_path_v1,
     worker_unit_pick_seal_v1, worker_unit_pick_lease_v1}
 use compiler.driver.driver_build.native_file_worker_v1.{CompileInvoker,
@@ -58,6 +60,7 @@ describe "per-file unit worker loop":
     it "ends after a compiled unit when the next unit proves the ledger drained":
         val (code, _hir, _mir) = run("one")
         expect(code).to_equal(0)
+        expect(transient_array_scope_state_v1()).to_equal(0)
 
     it "fails when a unit exits 0 with no claim and no drained proof":
         val (code, _hir, _mir) = run("silent")
@@ -113,3 +116,34 @@ describe "unit pick ledger":
         expect(worker_unit_pick_v1(hir, "u0", ["a.spl"], [0], 1).unwrap()).to_equal(["a.spl"])
         expect(hir_shard_recovery_close_inventory(hir, false)).to_equal(1)
         expect(file_read("{hir}/{sha256_text("a.spl")}.terminal").starts_with("BLOCKED\n")).to_equal(true)
+
+    it "checks drained and unclaimed counts accurately inside transient scope":
+        val (hir, _mir) = ledgers()
+        expect(hir_shard_recovery_is_drained_v1(hir)).to_equal(false)
+        expect(transient_array_scope_state_v1()).to_equal(0)
+        expect(hir_shard_recovery_unclaimed_count(hir)).to_equal(-1)
+        expect(transient_array_scope_state_v1()).to_equal(0)
+
+        expect(file_write("{hir}/inventory", "k\na.spl\n\nb.spl")).to_equal(true)
+        expect(hir_shard_recovery_is_drained_v1(hir)).to_equal(false)
+        expect(transient_array_scope_state_v1()).to_equal(0)
+        expect(hir_shard_recovery_unclaimed_count(hir)).to_equal(-1)
+        expect(transient_array_scope_state_v1()).to_equal(0)
+
+        expect(file_write("{hir}/inventory", "k\na.spl\nb.spl")).to_equal(true)
+        expect(hir_shard_recovery_is_drained_v1(hir)).to_equal(false)
+        expect(transient_array_scope_state_v1()).to_equal(0)
+        expect(hir_shard_recovery_unclaimed_count(hir)).to_equal(2)
+        expect(transient_array_scope_state_v1()).to_equal(0)
+
+        expect(hir_shard_recovery_claim(hir, "u0", "a.spl", "k")).to_equal(1)
+        expect(hir_shard_recovery_is_drained_v1(hir)).to_equal(false)
+        expect(transient_array_scope_state_v1()).to_equal(0)
+        expect(hir_shard_recovery_unclaimed_count(hir)).to_equal(1)
+        expect(transient_array_scope_state_v1()).to_equal(0)
+
+        expect(file_write("{hir}/excluded", "k\nb.spl")).to_equal(true)
+        expect(hir_shard_recovery_is_drained_v1(hir)).to_equal(true)
+        expect(transient_array_scope_state_v1()).to_equal(0)
+        expect(hir_shard_recovery_unclaimed_count(hir)).to_equal(0)
+        expect(transient_array_scope_state_v1()).to_equal(0)

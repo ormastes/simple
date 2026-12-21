@@ -1,6 +1,7 @@
 # Filesystem adapter for the pure StatsInventoryV2 aggregator.
 
-use app.io.mod.{dir_list, dir_is_real_no_follow, file_is_regular_no_follow, file_read}
+use std.nogc_sync_mut.io.dir_ops.{dir_list, dir_is_real_no_follow}
+use std.nogc_sync_mut.io.file_ops.{file_is_regular_no_follow, file_read}
 use app.stats.inventory_v2.{StatsFileFactV2, stats_normalize_path, stats_path_is_excluded, stats_is_tldr_markdown, stats_language_for_path, aggregate_stats_inventory_v2}
 use app.stats.types (StatsInventoryV2)
 
@@ -51,39 +52,48 @@ fn stats_comment_test_sloc(content: text) -> i64:
             count = count + 1
     count
 
+fn _stats_scan_root_into(root: text, mut facts: [StatsFileFactV2]) -> [StatsFileFactV2]:
+    if not dir_is_real_no_follow(root):
+        return facts
+    var stack: [text] = [root]
+    while stack.len() > 0:
+        val current = stack.pop() ?? ""
+        if current == "":
+            continue
+        for entry in dir_list(current):
+            val path = stats_normalize_path(current + "/" + entry)
+            if stats_path_is_excluded(path):
+                continue
+            # Project aliases and test fixtures contain directory symlinks back
+            # into src/. Following them double-counts ownership and can recurse.
+            if dir_is_real_no_follow(path):
+                stack.push(path)
+                continue
+            if not file_is_regular_no_follow(path):
+                continue
+            val language = stats_language_for_path(path)
+            if language == "Other" or stats_is_tldr_markdown(path):
+                continue
+            val content = file_read(path)
+            val markdown_sloc = if language == "Markdown": stats_markdown_test_sloc(content) else: 0
+            val comment_sloc = if language == "Simple": stats_comment_test_sloc(content) else: 0
+            facts.push(StatsFileFactV2(
+                path: path,
+                sloc: stats_count_sloc(path, content),
+                markdown_test_sloc: markdown_sloc,
+                comment_test_sloc: comment_sloc
+            ))
+    facts
+
 fn stats_scan_tree(root: text) -> [StatsFileFactV2]:
     var facts: [StatsFileFactV2] = []
-    if not dir_is_real_no_follow(root): return facts
-    for entry in dir_list(root):
-        val path = stats_normalize_path(root + "/" + entry)
-        if stats_path_is_excluded(path):
-            continue
-        # Project aliases and test fixtures contain directory symlinks back
-        # into src/. Following them double-counts ownership and can recurse.
-        if dir_is_real_no_follow(path):
-            facts = facts.merge(stats_scan_tree(path))
-            continue
-        if not file_is_regular_no_follow(path):
-            continue
-        val language = stats_language_for_path(path)
-        if language == "Other" or stats_is_tldr_markdown(path):
-            continue
-        val content = file_read(path)
-        val markdown_sloc = if language == "Markdown": stats_markdown_test_sloc(content) else: 0
-        val comment_sloc = if language == "Simple": stats_comment_test_sloc(content) else: 0
-        facts.push(StatsFileFactV2(
-            path: path,
-            sloc: stats_count_sloc(path, content),
-            markdown_test_sloc: markdown_sloc,
-            comment_test_sloc: comment_sloc
-        ))
-    facts
+    _stats_scan_root_into(root, facts)
 
 fn collect_stats_inventory_v2() -> StatsInventoryV2:
     var facts: [StatsFileFactV2] = []
     for root in ["src", "test", "doc", "examples", "scripts", "tools"]:
         if dir_is_real_no_follow(root):
-            facts = facts.merge(stats_scan_tree(root))
+            facts = _stats_scan_root_into(root, facts)
     aggregate_stats_inventory_v2(facts)
 
 export stats_count_sloc, stats_markdown_test_sloc, stats_comment_test_sloc
