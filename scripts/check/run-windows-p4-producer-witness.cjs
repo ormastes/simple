@@ -13,7 +13,7 @@ const facade = 'scripts/check/lib/bootstrap-stage3-provenance.shs';
 const target = 'x86_64-pc-windows-msvc';
 const productRoot = 'p4-from-p3b';
 const sha = gitInput.sha256File;
-const toolNames = ['git', 'bash', 'clang', 'linker', 'producer'];
+const toolNames = ['git', 'bash', 'clang', 'linker', 'producer', 'powershell'];
 const products = {
     cli: 'bin/simple.exe',
     test_runner: 'essentials/simple_test_runner.exe',
@@ -60,7 +60,7 @@ function processEnvironment(sourceEnv = process.env) {
     const env = {};
     for (const [name, value] of Object.entries(sourceEnv)) {
         const key = name.toUpperCase();
-        if (!/^(SIMPLE_|BOOTSTRAP_|NODE_|STAGE3_|LLVM_|BASH_ENV$|BASH_FUNC_|ENV$|BASHOPTS$|SHELLOPTS$|PERL5OPT$|PERL5LIB$|PERLLIB$|CDPATH$|CLANG_CONFIG_|CPATH$|C_INCLUDE_PATH$|CPLUS_INCLUDE_PATH$|OBJC_INCLUDE_PATH$|COMPILER_PATH$|GCC_EXEC_PREFIX$|SDKROOT$|LIBRARY_PATH$|CFLAGS$|CPPFLAGS$|LDFLAGS$|MSYS2_ARG_CONV_EXCL$|MSYS2_ENV_CONV_EXCL$|CL$|_CL_$|CC$|CXX$|LINK$|_LINK_$)/.test(key)
+        if (!/^(SIMPLE_|BOOTSTRAP_|NODE_|STAGE3_|LLVM_|DOTNET_|CORECLR_|COMPLUS_|COR_|PSMODULEPATH$|POWERSHELL_|PSEXECUTIONPOLICYPREFERENCE$|BASH_ENV$|BASH_FUNC_|ENV$|BASHOPTS$|SHELLOPTS$|PERL5OPT$|PERL5LIB$|PERLLIB$|CDPATH$|CLANG_CONFIG_|CPATH$|C_INCLUDE_PATH$|CPLUS_INCLUDE_PATH$|OBJC_INCLUDE_PATH$|COMPILER_PATH$|GCC_EXEC_PREFIX$|SDKROOT$|LIBRARY_PATH$|CFLAGS$|CPPFLAGS$|LDFLAGS$|MSYS2_ARG_CONV_EXCL$|MSYS2_ENV_CONV_EXCL$|CL$|_CL_$|CC$|CXX$|LINK$|_LINK_$)/.test(key)
             && !/^(GIT_|GIT$)/.test(key)) env[key] = value;
     }
     return env;
@@ -212,6 +212,8 @@ function witness(config) {
     const node = physical(process.execPath);
     const origin = physical(config['producer-provenance']);
     const expectedSource = physical(config['source-snapshot']);
+    const installedObservation = physical(config['installed-observation']);
+    const installedVerifier = physical(path.join(__dirname, 'verify-windows-p4-installed-inputs.ps1'));
     const sourceSnapshotSha = config['source-snapshot-sha256'];
     const checkout = physical(config.checkout, true);
     const runtime = physical(config.runtime, true);
@@ -221,6 +223,8 @@ function witness(config) {
         pin(node, config['node-sha256']);
         pin(origin, config['producer-provenance-sha256']);
         pin(expectedSource, sourceSnapshotSha);
+        pin(installedObservation, config['installed-observation-sha256']);
+        pin(installedVerifier, config['installed-verifier-sha256']);
     }
     checkTools();
     const producerSource = phase3Origin(fs.readFileSync(origin, 'utf8'), config['producer-sha256']);
@@ -342,6 +346,30 @@ function witness(config) {
     fs.copyFileSync(expectedSource, retainedExpectedSource, fs.constants.COPYFILE_EXCL);
     pin(retainedExpectedSource, sourceSnapshotSha);
     verifyExpectedSnapshot(sourceSnapshot('source.before'), sourceSnapshotSha);
+    function installedInputs(position, previous) {
+        pin(tools.powershell, config['powershell-sha256']);
+        pin(installedVerifier, config['installed-verifier-sha256']);
+        pin(installedObservation, config['installed-observation-sha256']);
+        const receipt = path.join(output, 'installed-inputs.' + position + '.sdn');
+        const args = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', installedVerifier,
+            '-ExpectedObservation', installedObservation, '-ExpectedObservationSha256', config['installed-observation-sha256'],
+            '-Clang', tools.clang, '-Linker', tools.linker, '-Position', position, '-Receipt', receipt];
+        if (previous) {
+            pin(previous.receipt, previous.sha256);
+            args.push('-BeforeReceipt', previous.receipt, '-BeforeReceiptSha256', previous.sha256);
+        }
+        const log = path.join(output, 'installed-inputs.' + position + '.log');
+        const logFd = fs.openSync(log, 'wx');
+        try {
+            run(tools.powershell, args, { cwd: checkout, env, stdio: ['ignore', logFd, logFd] });
+        } catch (cause) {
+            throw new Error('installed input replay failed: ' + log, { cause });
+        } finally {
+            fs.closeSync(logFd);
+        }
+        return { receipt, sha256: sha(physical(receipt)) };
+    }
+    const installedBefore = installedInputs('before');
     const started = new Date().toISOString();
     const buildLog = path.join(output, 'stock-p4.log');
     const fd = fs.openSync(buildLog, 'wx');
@@ -354,6 +382,7 @@ function witness(config) {
     const log = fs.readFileSync(physical(buildLog));
     verifyTerminalTrace(log.toString('utf8'));
     const buildLogSha = digest(log);
+    const installedAfter = installedInputs('after', installedBefore);
     verifyCheckout();
     checkTools();
     verifyBashTools();
@@ -380,6 +409,8 @@ function witness(config) {
     fs.writeFileSync(runtimeOutputInventory, productAssets, { flag: 'wx' });
     checkTools();
     pin(buildLog, buildLogSha);
+    pin(installedBefore.receipt, installedBefore.sha256);
+    pin(installedAfter.receipt, installedAfter.sha256);
     pin(runtimeInventory, config['runtime-sha256']);
     pin(retainedExpectedSource, sourceSnapshotSha);
     pin(path.join(output, 'source.before'), sourceSnapshotSha);
@@ -403,7 +434,12 @@ function witness(config) {
         produced_runtime_inventory_sha256: productRuntimeSha,
         produced_runtime_roots: assetRoots, stock_p4_log_sha256: buildLogSha,
         stock_product_log_sha256: stageLogs, stock_arguments: bootstrapArgs,
-        vc_sdk_authority: 'observed-environment-only-header-library-tool-bytes-not-admitted',
+        vc_sdk_authority: 'matched-installed-input-observation-not-admitted',
+        installed_observation_sha256: config['installed-observation-sha256'],
+        installed_verifier_sha256: config['installed-verifier-sha256'],
+        installed_inputs_before_sha256: installedBefore.sha256,
+        installed_inputs_after_sha256: installedAfter.sha256,
+        implicit_clang_runtime: 'unverified-missing-per-product-link-reproduce',
         toolchain_environment: toolchainEnv, tool_paths: tools, node_sha256: config['node-sha256'],
         product_paths: products, product_sha256: productPins,
     };
@@ -414,14 +450,16 @@ function witness(config) {
 function main(argv) {
     const keys = ['checkout', 'source', 'tree', 'spipe', 'runtime', 'runtime-sha256', 'output',
         'threads', 'node-sha256', 'producer-provenance', 'producer-provenance-sha256',
-        'source-snapshot', 'source-snapshot-sha256'];
+        'source-snapshot', 'source-snapshot-sha256', 'installed-observation',
+        'installed-observation-sha256', 'installed-verifier-sha256'];
     for (const name of toolNames) keys.push(name, name + '-sha256');
     if (argv.length === 1 && argv[0] === '--help') {
         console.log('Usage: node scripts/check/run-windows-p4-producer-witness.cjs\n  '
             + keys.map(key => '--' + key + ' VALUE').join('\n  '));
         console.log('Use a clean Windows x64 MSVC shell and independently pinned tools and runtime inputs.');
         console.log('Supply the independent stock bootstrap_stage3_source_snapshot output and its expected SHA-256.');
-        console.log('VC/SDK environment is recorded only; a consumer must independently admit its header/library/tool inputs.');
+        console.log('The independently pinned VC/SDK observation is replayed before and after the stock build.');
+        console.log('A consumer must separately admit implicit Clang runtime input identities.');
         console.log('Runtime inventory is ordinal relative paths with one line per file: SHA-256, two spaces, path, LF.');
         return;
     }
