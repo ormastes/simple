@@ -388,6 +388,18 @@ fn _bug_verified_fix_record(row: SdnRow, ordinal: i64) -> Result<BugVerifiedFixH
     val _valid = _bug_verified_fix_row(evidence, ordinal)?
     Ok(BugVerifiedFixHistoryV1(ordinal: BugVerifiedFixOrdinalV1(value: ordinal), evidence: evidence))
 
+fn _bug_copy_table(table: SdnTable) -> SdnTable:
+    var copied_cols: [text] = []
+    for col in table.columns:
+        copied_cols.push(col)
+    var copied_rows: [SdnRow] = []
+    for r in table.rows:
+        copied_rows.push(r.copy())
+    var copied_index: Dict<text, i64> = {}
+    for (k, v) in table.index:
+        copied_index[k] = v
+    SdnTable(name: table.name, columns: copied_cols, rows: copied_rows, index: copied_index)
+
 fn _bug_row_id(row: SdnRow) -> text:
     match row.get("id"):
         case Some(value): value
@@ -1136,13 +1148,28 @@ class BugDatabase:
             return Err("verified fix bug state changed")
         val history = self.verified_fix_history(id)?
         val row = _bug_verified_fix_row(evidence, history.len() + 1)?
+        val current_table_name = self.find_bug_table_name(id.value)
+        val target_table_name = self.target_table_name(BugStatus.Closed)
+        val prior_modified = self.db.modified
+        var prior_tables: Dict<text, SdnTable> = {}
+        for (name, existing) in self.db.tables:
+            if name == current_table_name or name == target_table_name or name == BUG_VERIFIED_FIX_HISTORY:
+                prior_tables[name] = _bug_copy_table(existing)
+            else:
+                prior_tables[name] = existing
         var table = self.db.get_table(BUG_VERIFIED_FIX_HISTORY) ?? SdnTable.new(BUG_VERIFIED_FIX_HISTORY, _bug_verified_fix_columns())
         if not table.add_row(row):
+            self.db.tables = prior_tables
+            self.db.modified = prior_modified
             return Err("could not stage verified fix history")
         if not self.resolve_bug(id.value, evidence.closed_at):
+            self.db.tables = prior_tables
+            self.db.modified = prior_modified
             return Err("could not stage verified fix status")
         self.db.set_table(BUG_VERIFIED_FIX_HISTORY, table)
         if not self._save(Some(id)):
+            self.db.tables = prior_tables
+            self.db.modified = prior_modified
             return Err("could not publish verified fix status and history")
         Ok(())
 
