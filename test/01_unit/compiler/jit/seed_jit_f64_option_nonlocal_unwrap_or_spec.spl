@@ -1,0 +1,171 @@
+# @tag: unit, compiler, jit
+# @cover src/compiler_rust/compiler/src/hir/lower/expr/mod.rs
+"""Regression guard for seed_jit_f64_option_unwrap_or_expect_try_readers_lossy_2026-11-27.
+
+Verifies via `std.spec.engine_probe.run_under_engine` that under strict
+Cranelift JIT:
+- non-local `f64?` / `Option<f64>` `unwrap_or` receivers (call result
+  `mk(x).unwrap_or(9.0)`, struct field `h.a.unwrap_or(9.0)`) and non-trivial
+  default expressions (`c.unwrap_or(def_fn())`, `mk(x).unwrap_or(def_fn())`,
+  `h.a.unwrap_or(def_fn())`) preserve exact 64-bit IEEE-754 bits including
+  `0.1` (`4591870180066957722`), denormals, the nil-word denormal (`3`),
+  `-0.0`, `+inf`, and `NaN` payloads, matching the interpreter;
+- `None` / `nil` returns the fallback default on every form, receivers are
+  evaluated once, and `def_fn()` is evaluated lazily only when `None`;
+- non-local `f32?` `unwrap_or` forms compare equal to `f32` `0.1` on strict JIT
+  and fall back on `None`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{run_under_engine}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.io_runtime.{env_get, env_set, env_remove_process, file_write, file_delete, dir_create_all, dir_remove_all, getpid, time_now_unix_micros}
+
+fn _trim_trailing_sep(p: text) -> text:
+    var out = p
+    while out.len() > 1 and (out.ends_with("/") or out.ends_with("\\")):
+        out = out.slice(0, out.len() - 1)
+    out
+
+fn _with_temp_probe(name: text, body: text) -> (text, text):
+    val base = _trim_trailing_sep(get_temp_dir())
+    val dir = base + "/jit_f64_opt_nonlocal_unwrap_or_" + str(getpid()) + "_" + str(time_now_unix_micros())
+    val _ = dir_create_all(dir)
+    val path = dir + "/" + name + ".spl"
+    val _ = file_write(path, body)
+    (dir, path)
+
+fn _cleanup_probe(dir: text, path: text):
+    val _ = file_delete(path)
+    val _ = dir_remove_all(dir)
+
+fn _run_strict_jit(path: text) -> (text, text, i64):
+    val prev = env_get("SIMPLE_JIT_STRICT") ?? ""
+    env_set("SIMPLE_JIT_STRICT", "1")
+    val res = run_under_engine(path, "jit")
+    if prev == "":
+        val _ = env_remove_process("SIMPLE_JIT_STRICT")
+    else:
+        env_set("SIMPLE_JIT_STRICT", prev)
+    res
+
+describe "seed JIT non-local f64? unwrap_or":
+    it "preserves exact f64 bits, None fallback, single receiver eval, and lazy default across all 3 forms":
+        val (dir, probe) = _with_temp_probe("f64_opt_nonlocal_unwrap_or",
+            "extern fn spl_f64_to_bits(value: f64) -> i64\n" +
+            "extern fn spl_bits_to_f64(bits: i64) -> f64\n" +
+            "\n" +
+            "struct Holder:\n" +
+            "    a: f64?\n" +
+            "    b: Option<f64>\n" +
+            "\n" +
+            "var g_def_calls = 0\n" +
+            "var g_mk_calls = 0\n" +
+            "\n" +
+            "fn miss(ok: bool) -> i64:\n" +
+            "    if ok:\n" +
+            "        return 0\n" +
+            "    1\n" +
+            "\n" +
+            "fn mk(x: f64) -> f64?:\n" +
+            "    g_mk_calls = g_mk_calls + 1\n" +
+            "    return Some(x)\n" +
+            "\n" +
+            "fn mk_none() -> f64?:\n" +
+            "    g_mk_calls = g_mk_calls + 1\n" +
+            "    return None\n" +
+            "\n" +
+            "fn mko(x: f64) -> Option<f64>:\n" +
+            "    return Some(x)\n" +
+            "\n" +
+            "fn mko_none() -> Option<f64>:\n" +
+            "    return None\n" +
+            "\n" +
+            "fn def_fn() -> f64:\n" +
+            "    g_def_calls = g_def_calls + 1\n" +
+            "    return 9.25\n" +
+            "\n" +
+            "fn chk_bits(bits: i64) -> i64:\n" +
+            "    val x = spl_bits_to_f64(bits)\n" +
+            "    val c: f64? = Some(x)\n" +
+            "    val co: Option<f64> = Some(x)\n" +
+            "    val h = Holder(a: Some(x), b: Some(x))\n" +
+            "    var r = 0\n" +
+            "    val prev_def = g_def_calls\n" +
+            "    val prev_mk = g_mk_calls\n" +
+            "    r = r + miss(spl_f64_to_bits(mk(x).unwrap_or(9.0)) == bits)\n" +
+            "    r = r + miss(spl_f64_to_bits(mko(x).unwrap_or(9.0)) == bits)\n" +
+            "    r = r + miss(spl_f64_to_bits(h.a.unwrap_or(9.0)) == bits)\n" +
+            "    r = r + miss(spl_f64_to_bits(h.b.unwrap_or(9.0)) == bits)\n" +
+            "    r = r + miss(spl_f64_to_bits(c.unwrap_or(def_fn())) == bits)\n" +
+            "    r = r + miss(spl_f64_to_bits(co.unwrap_or(def_fn())) == bits)\n" +
+            "    r = r + miss(spl_f64_to_bits(mk(x).unwrap_or(def_fn())) == bits)\n" +
+            "    r = r + miss(spl_f64_to_bits(h.a.unwrap_or(def_fn())) == bits)\n" +
+            "    r = r + miss(g_def_calls == prev_def)\n" +
+            "    r = r + miss(g_mk_calls == prev_mk + 2)\n" +
+            "    r\n" +
+            "\n" +
+            "fn chk_none() -> i64:\n" +
+            "    val n: f64? = nil\n" +
+            "    val no: Option<f64> = None\n" +
+            "    val hn = Holder(a: nil, b: None)\n" +
+            "    val d_bits = spl_f64_to_bits(9.25)\n" +
+            "    var r = 0\n" +
+            "    val prev_def = g_def_calls\n" +
+            "    val prev_mk = g_mk_calls\n" +
+            "    r = r + miss(mk_none().unwrap_or(9.0) == 9.0)\n" +
+            "    r = r + miss(mko_none().unwrap_or(9.0) == 9.0)\n" +
+            "    r = r + miss(hn.a.unwrap_or(9.0) == 9.0)\n" +
+            "    r = r + miss(hn.b.unwrap_or(9.0) == 9.0)\n" +
+            "    r = r + miss(spl_f64_to_bits(n.unwrap_or(def_fn())) == d_bits)\n" +
+            "    r = r + miss(spl_f64_to_bits(no.unwrap_or(def_fn())) == d_bits)\n" +
+            "    r = r + miss(spl_f64_to_bits(mk_none().unwrap_or(def_fn())) == d_bits)\n" +
+            "    r = r + miss(spl_f64_to_bits(hn.a.unwrap_or(def_fn())) == d_bits)\n" +
+            "    r = r + miss(g_def_calls == prev_def + 4)\n" +
+            "    r = r + miss(g_mk_calls == prev_mk + 2)\n" +
+            "    r\n" +
+            "\n" +
+            "fn main():\n" +
+            "    val b_01 = spl_f64_to_bits(mk(0.1).unwrap_or(9.0))\n" +
+            "    val m = chk_bits(4591870180066957722) + chk_bits(1) + chk_bits(2) + chk_bits(3) + chk_bits(9) + chk_bits(-9223372036854775808) + chk_bits(9218868437227405312) + chk_bits(9221120237041090565) + chk_bits(-2251799813685243)\n" +
+            "    val mn = chk_none()\n" +
+            "    print(\"b01=\" + str(b_01) + \" mismatch=\" + str(m) + \" none_mismatch=\" + str(mn))\n")
+        val (out_j, err_j, rc_j) = _run_strict_jit(probe)
+        val (out_i, err_i, rc_i) = run_under_engine(probe, "interpret")
+        _cleanup_probe(dir, probe)
+        expect(rc_j).to_equal(0)
+        expect(rc_i).to_equal(0)
+        expect(err_j.contains("whole module dropped to the interpreter")).to_equal(false)
+        expect(out_j).to_contain("b01=4591870180066957722 mismatch=0 none_mismatch=0")
+        expect(out_j).to_equal(out_i)
+
+    it "preserves exact f32? non-local unwrap_or and None fallback on strict JIT":
+        val (dir, probe) = _with_temp_probe("f32_opt_nonlocal_unwrap_or",
+            "struct Holder32:\n" +
+            "    a: f32?\n" +
+            "\n" +
+            "fn mk32(x: f32) -> f32?:\n" +
+            "    return Some(x)\n" +
+            "\n" +
+            "fn mk32_none() -> f32?:\n" +
+            "    return None\n" +
+            "\n" +
+            "fn def32() -> f32:\n" +
+            "    return 9.5\n" +
+            "\n" +
+            "fn main():\n" +
+            "    val w: f32 = 0.1\n" +
+            "    val d: f32 = 9.5\n" +
+            "    val c: f32? = Some(w)\n" +
+            "    val h = Holder32(a: Some(w))\n" +
+            "    val hn = Holder32(a: None)\n" +
+            "    val ok_call = mk32(w).unwrap_or(9.0) == w\n" +
+            "    val ok_field = h.a.unwrap_or(9.0) == w\n" +
+            "    val ok_def = c.unwrap_or(def32()) == w\n" +
+            "    val ok_none = (mk32_none().unwrap_or(d) == d) and (hn.a.unwrap_or(def32()) == d)\n" +
+            "    print(\"ok_call=\" + str(ok_call) + \" ok_field=\" + str(ok_field) + \" ok_def=\" + str(ok_def) + \" ok_none=\" + str(ok_none))\n")
+        val (out_j, err_j, rc_j) = _run_strict_jit(probe)
+        _cleanup_probe(dir, probe)
+        expect(rc_j).to_equal(0)
+        expect(err_j.contains("whole module dropped to the interpreter")).to_equal(false)
+        expect(out_j).to_contain("ok_call=true ok_field=true ok_def=true ok_none=true")
