@@ -31,6 +31,7 @@ test('strips STAGE3_*, LLVM_*, .NET, CoreCLR, and PowerShell overrides while pre
         PSModulePath: 'C:\\evil\\Modules',
         POWERSHELL_DISTRIBUTION_CHANNEL: 'evil',
         PSExecutionPolicyPreference: 'Unrestricted',
+        LLD_REPRODUCE: 'C:\\evil\\repro.tar',
     });
     assert.equal(cleaned.PATH, 'C:\\Windows\\System32');
     assert.equal(cleaned.VSCMD_ARG_TGT_ARCH, 'x64');
@@ -41,7 +42,7 @@ test('strips STAGE3_*, LLVM_*, .NET, CoreCLR, and PowerShell overrides while pre
     for (const blocked of ['STAGE3_SIMULATE_HOST', 'STAGE3_POLICY_SDN', 'LLVM_PREFIX', 'LLVM_SYS_231_PREFIX',
         'SIMPLE_CC', 'BOOTSTRAP_STAGE3_FACADE_PATH', 'DOTNET_STARTUP_HOOKS', 'CORECLR_ENABLE_PROFILING',
         'COMPLUS_ENABLEDIAGNOSTICS', 'COR_PROFILER', 'PSMODULEPATH', 'POWERSHELL_DISTRIBUTION_CHANNEL',
-        'PSEXECUTIONPOLICYPREFERENCE']) {
+        'PSEXECUTIONPOLICYPREFERENCE', 'LLD_REPRODUCE']) {
         assert.equal(blocked in cleaned, false, blocked + ' must be stripped');
     }
 });
@@ -189,34 +190,113 @@ test('requires the stock products to be Windows x64 PE32+ executables', t => {
 });
 
 test('the Windows link capsule binds the actual archive, map, PE and selected lld', t => {
-    const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'p4-link-proof.'));
+    const temporary = fs.realpathSync(os.tmpdir());
+    const scratch = fs.realpathSync(fs.mkdtempSync(path.join(temporary, 'p4-link-proof.')));
     const release = path.join(scratch, 'simple.exe');
     const archive = path.join(scratch, 'simple.tar');
     const map = archive + '.map';
     const receipt = archive + '.receipt';
     t.after(() => {
-        for (const file of [release, archive, map, receipt]) {
-            if (fs.existsSync(file)) fs.unlinkSync(file);
-        }
-        fs.rmdirSync(scratch);
+        assert.equal(path.dirname(scratch), temporary);
+        assert.match(path.basename(scratch), /^p4-link-proof\./);
+        fs.rmSync(scratch, { recursive: true, force: true });
     });
-    fs.writeFileSync(release, 'simulated release bytes');
-    fs.writeFileSync(archive, 'simulated reproduce archive bytes');
-    fs.writeFileSync(map, 'simulated selected link map');
+    const originalRelease = Buffer.from('simulated release bytes');
+    const originalArchive = Buffer.from('simulated reproduce archive bytes');
+    const originalMap = Buffer.from('simulated selected link map');
+    fs.writeFileSync(release, originalRelease);
+    fs.writeFileSync(archive, originalArchive);
+    fs.writeFileSync(map, originalMap);
     const hash = value => createHash('sha256').update(fs.readFileSync(value)).digest('hex');
-    const originalMap = fs.readFileSync(map);
     const outputSha = hash(release);
     const linkerSha = 'a'.repeat(64);
-    fs.writeFileSync(receipt, ['simple-native-link-reproduce-v1', 'archive_sha256=' + hash(archive),
-        'output_sha256=' + outputSha, 'linker_sha256=' + linkerSha, 'map_sha256=' + hash(map), ''].join('\n'));
+    const buildReceipt = (archiveHash, outHash, linkHash, mapHash, eol = '\n') => [
+        'simple-native-link-reproduce-v1',
+        'archive_sha256=' + archiveHash,
+        'output_sha256=' + outHash,
+        'linker_sha256=' + linkHash,
+        'map_sha256=' + mapHash,
+        '',
+    ].join(eol);
+    const originalReceipt = buildReceipt(hash(archive), outputSha, linkerSha, hash(map));
+    fs.writeFileSync(receipt, originalReceipt);
+
     const capsule = verifyProductLinkEvidence(scratch, 'simple', release, outputSha, linkerSha);
     assert.equal(capsule.map_sha256, hash(map));
     assert.equal(capsule.receipt_sha256, hash(receipt));
-    assert.throws(() => verifyProductLinkEvidence(scratch, 'simple_test_runner', release, outputSha, linkerSha));
-    assert.throws(() => verifyProductLinkEvidence(scratch, 'simple', release, outputSha, 'b'.repeat(64)), /does not bind/);
+
+    const crlfReceipt = buildReceipt(hash(archive), outputSha, linkerSha, hash(map), '\r\n');
+    fs.writeFileSync(receipt, crlfReceipt);
+    const crlfCapsule = verifyProductLinkEvidence(scratch, 'simple', release, outputSha, linkerSha);
+    assert.equal(crlfCapsule.receipt_sha256, hash(receipt));
+    fs.writeFileSync(receipt, originalReceipt);
+
+    assert.throws(() => verifyProductLinkEvidence(scratch, 'simple_test_runner', release, outputSha, linkerSha),
+        /ENOENT.*simple_test_runner\.tar/);
+    for (const badRole of ['simple_mcp_server', '../simple']) {
+        assert.throws(() => verifyProductLinkEvidence(scratch, badRole, release, outputSha, linkerSha),
+            /unknown Windows link evidence role/);
+    }
+    for (const badLinkerSha of ['not-a-sha', 'A'.repeat(64), 'a'.repeat(63)]) {
+        assert.throws(() => verifyProductLinkEvidence(scratch, 'simple', release, outputSha, badLinkerSha),
+            /invalid linker SHA-256/);
+    }
+    for (const colliding of [archive, map, receipt]) {
+        assert.throws(() => verifyProductLinkEvidence(scratch, 'simple', colliding, hash(colliding), linkerSha),
+            /overlaps capsule file/);
+    }
+    assert.throws(() => verifyProductLinkEvidence(scratch, 'simple', release, outputSha, 'b'.repeat(64)),
+        /does not bind/);
+
+    fs.writeFileSync(receipt, buildReceipt(hash(archive), 'c'.repeat(64), linkerSha, hash(map)));
+    assert.throws(() => verifyProductLinkEvidence(scratch, 'simple', release, outputSha, linkerSha),
+        /does not bind/);
+
+    fs.writeFileSync(receipt, 'native-link-reproduce-pending\n');
+    assert.throws(() => verifyProductLinkEvidence(scratch, 'simple', release, outputSha, linkerSha),
+        /does not bind/);
+
+    fs.writeFileSync(receipt, 'x'.repeat(1025));
+    assert.throws(() => verifyProductLinkEvidence(scratch, 'simple', release, outputSha, linkerSha),
+        /oversized Windows link capsule receipt/);
+
+    fs.unlinkSync(receipt);
+    assert.throws(() => verifyProductLinkEvidence(scratch, 'simple', release, outputSha, linkerSha),
+        /ENOENT.*simple\.tar\.receipt/);
+    fs.writeFileSync(receipt, originalReceipt);
+
+    fs.appendFileSync(archive, ' changed');
+    assert.throws(() => verifyProductLinkEvidence(scratch, 'simple', release, outputSha, linkerSha),
+        /does not bind/);
+    fs.writeFileSync(archive, '');
+    assert.throws(() => verifyProductLinkEvidence(scratch, 'simple', release, outputSha, linkerSha),
+        /empty Windows link capsule/);
+    fs.writeFileSync(archive, originalArchive);
+
     fs.appendFileSync(map, ' changed');
-    assert.throws(() => verifyProductLinkEvidence(scratch, 'simple', release, outputSha, linkerSha), /does not bind/);
+    assert.throws(() => verifyProductLinkEvidence(scratch, 'simple', release, outputSha, linkerSha),
+        /does not bind/);
+    fs.writeFileSync(map, '');
+    assert.throws(() => verifyProductLinkEvidence(scratch, 'simple', release, outputSha, linkerSha),
+        /empty Windows link capsule/);
     fs.writeFileSync(map, originalMap);
+
     fs.appendFileSync(release, ' changed');
-    assert.throws(() => verifyProductLinkEvidence(scratch, 'simple', release, outputSha, linkerSha), /identity changed/);
+    assert.throws(() => verifyProductLinkEvidence(scratch, 'simple', release, outputSha, linkerSha),
+        /identity changed/);
+    fs.writeFileSync(release, originalRelease);
+
+    const realRelease = path.join(scratch, 'real-simple.exe');
+    fs.renameSync(release, realRelease);
+    fs.symlinkSync(realRelease, release);
+    assert.throws(() => verifyProductLinkEvidence(scratch, 'simple', release, outputSha, linkerSha),
+        /unusable or aliased input/);
+    fs.unlinkSync(release);
+    fs.renameSync(realRelease, release);
+
+    const realArchive = path.join(scratch, 'real-simple.tar');
+    fs.renameSync(archive, realArchive);
+    fs.symlinkSync(realArchive, archive);
+    assert.throws(() => verifyProductLinkEvidence(scratch, 'simple', release, outputSha, linkerSha),
+        /unusable or aliased input/);
 });
