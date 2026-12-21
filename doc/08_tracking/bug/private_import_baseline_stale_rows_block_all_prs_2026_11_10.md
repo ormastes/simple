@@ -1,6 +1,6 @@
 # Stale private-import baseline rows blocked release PRs
 
-- **status:** wait-verify
+Status: VERIFICATION_PENDING (P2)
 
 The shell regression passed. Formal closure still requires separate executable
 reproducer and prevention specs.
@@ -36,3 +36,12 @@ unavailable.
 - **Verdict:** `verification_pending` (held) on `release/1.0.0` @ `41218f7ceb05cdf1a53cc475bae8cd2aa8f53686`.
 - `sh scripts/check/check-private-import-baseline.shs --selftest`: `PASS — 4 private-import selftest suite(s) checked, 0 failures` (`rc=0`).
 - **Reason kept `verification_pending`:** Shell gate script lacks 2 distinct executable `_spec.spl` files for `close_evidence`.
+
+## 2026-12-21 Verification Check (`Wave F2`, `linux_aarch64_gb10`)
+
+- **Verdict:** `verification_pending` (held) on `release/1.0.0` @ `5d24f4bb5adc0b2b5603f99ced9dfc4e1a86f7d1`.
+- `sh scripts/check/check-private-import-baseline.shs --selftest`: `PASS — 4 private-import selftest suite(s) checked, 0 failures` (`rc=0`).
+- `sh scripts/check/check-private-import-baseline.shs --range 5d24f4bb5adc0b2b5603f99ced9dfc4e1a86f7d1~1..5d24f4bb5adc0b2b5603f99ced9dfc4e1a86f7d1`: `PASS — 2 changed file(s) checked, 0 of 9431 baseline entries affected, 0 added vs 3f33955ae8de62498605ed8e9b7fcef41e186672` (`rc=0`).
+- `sh scripts/check/check-private-import-baseline.shs --base 5d24f4bb5adc0b2b5603f99ced9dfc4e1a86f7d1`: `PASS — 9431 baseline entries checked, 0 stale, 0 added vs 5d24f4bb5adc0b2b5603f99ced9dfc4e1a86f7d1` (`rc=0`).
+- Audited `scripts/check/check-bug-close-evidence.shs`: no shell-test exemption exists; CU-015 requires two distinct existing `_spec.spl` files.
+- Evidence report: [doc/08_tracking/evidence/wave_f2_core_seed_vp_2026-12-21.md](../evidence/wave_f2_core_seed_vp_2026-12-21.md).

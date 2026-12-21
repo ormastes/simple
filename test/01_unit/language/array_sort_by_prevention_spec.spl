@@ -1,0 +1,62 @@
+# Prevention spec: `[T].sort_by(cmp)` under the seed interpreter.
+# Bug: doc/08_tracking/bug/seed_interpreter_array_sort_by_missing_2026-11-04.md
+# Pairs with test/01_unit/language/array_sort_by_spec.spl for CU-015 closure.
+# Covers duplicate-typed-args candidate sorting (the `lint_code.spl` caller
+# shape), empty/single/negative arrays, and tie stability for int and bool
+# comparators.
+
+use std.spec.*
+
+class SortSpan:
+    start: i64
+
+class SortCandidate:
+    id: text
+    span: SortSpan
+
+describe "array sort_by prevention":
+    it "sorts duplicate-typed-arg candidate structs by nested span.start":
+        var items: [SortCandidate] = [
+            SortCandidate(id: "c", span: SortSpan(start: 30)),
+            SortCandidate(id: "a", span: SortSpan(start: 10)),
+            SortCandidate(id: "b", span: SortSpan(start: 10)),
+            SortCandidate(id: "d", span: SortSpan(start: 20))
+        ]
+        val sorted = items.sort_by(\a, b: a.span.start - b.span.start)
+        val ids = [sorted[0].id, sorted[1].id, sorted[2].id, sorted[3].id]
+        expect(ids).to_equal(["a", "b", "d", "c"])
+
+    it "keeps empty and single-element struct arrays unchanged":
+        var empty: [SortCandidate] = []
+        expect(empty.sort_by(\a, b: a.span.start - b.span.start).len()).to_equal(0)
+        var single: [SortCandidate] = [SortCandidate(id: "only", span: SortSpan(start: 5))]
+        val out = single.sort_by(\a, b: a.span.start - b.span.start)
+        expect(out.len()).to_equal(1)
+        expect(out[0].id).to_equal("only")
+
+    it "preserves input order when all int comparator results tie at zero":
+        var tied: [SortCandidate] = [
+            SortCandidate(id: "first", span: SortSpan(start: 7)),
+            SortCandidate(id: "second", span: SortSpan(start: 7)),
+            SortCandidate(id: "third", span: SortSpan(start: 7))
+        ]
+        val out = tied.sort_by(\a, b: a.span.start - b.span.start)
+        val ids = [out[0].id, out[1].id, out[2].id]
+        expect(ids).to_equal(["first", "second", "third"])
+
+    it "preserves input order on ties with a bool <= comparator (true = a before b)":
+        # In collections.rs:821/846, `Value::Bool(b) => !b` puts right first when
+        # the comparator returns false, so `<=` is the stable bool comparator.
+        var tied: [(i64, text)] = [(2, "first"), (1, "zero"), (2, "second"), (2, "third")]
+        val out = tied.sort_by(\a, b: a.0 <= b.0)
+        expect(out).to_equal([(1, "zero"), (2, "first"), (2, "second"), (2, "third")])
+
+    it "orders distinct keys ascending with a bool < comparator":
+        var items: [(i64, text)] = [(3, "c"), (1, "a"), (2, "b")]
+        val out = items.sort_by(\a, b: a.0 < b.0)
+        expect(out).to_equal([(1, "a"), (2, "b"), (3, "c")])
+
+    it "orders negative and mixed signed keys accurately":
+        var nums: [i64] = [0, -10, 5, -3, 5, -10]
+        val out = nums.sort_by(\a, b: a - b)
+        expect(out).to_equal([-10, -10, -3, 0, 5, 5])
