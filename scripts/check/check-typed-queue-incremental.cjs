@@ -21,6 +21,7 @@ const FOCUS = {
     'focused-local': ['suffix', 'swapped', 'raw', 'constructors', 'swapped_constructors'],
     'focused-api': ['nvme_queue_config_valid', 'nvme_queue_config_swapped', 'nvme_queue_config_raw',
         'queue_exports_valid', 'queue_exports_swapped', 'queue_exports_raw', 'sibling_qid', 'sibling_qdepth',
+        'queue_exports_qid', 'queue_exports_qdepth',
         'queue_scope_valid', 'queue_scope_swapped'],
 };
 const SCOPE_PROVIDERS = ['queue_scope_submission', 'queue_scope_completion'];
