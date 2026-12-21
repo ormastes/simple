@@ -33,6 +33,8 @@ Options:
   --queue-result <file>  Diagnose a saved worker stream only (no acceptance credit)
   --selftest             Run self-contained synthetic enforcement tests
   --selftest-j03-export DIR  Publish the combined Git fixture in fresh DIR/ready
+  --feature-path-references COMMIT TREE DECLARATION
+                         Read literal feature paths from one pinned Git blob
   -h, --help             Show this help
 EOF
 }
@@ -313,25 +315,115 @@ EOF
     return "$reference_rc"
 }
 
+# The gate deduplicates paths. The observation API retains every occurrence.
+# A 1-based line and byte column locate the raw target, excluding quotes and fragments.
+feature_path_references() {
+    awk -v output="$1" '
+        function sdn_string(value,    encoded, i, ch) {
+            encoded = "\""
+            for (i = 1; i <= length(value); i++) {
+                ch = substr(value, i, 1)
+                if (ch == "\"" || ch == "\\") encoded = encoded "\\" ch
+                else if (ch == "\t") encoded = encoded "\\t"
+                else if (ch ~ /[[:cntrl:]]/) exit 2
+                else encoded = encoded ch
+            }
+            return encoded "\""
+        }
+        /^[[:space:]]*#/ { next }
+        {
+            consumed = 0
+            while (match($0, /(^|[[:space:]:,[])("(doc|test|config)\/[^"]+"|(doc|test|config)\/[^][:space:],"}]+)/)) {
+                start = RSTART
+                matched = RLENGTH
+                field = substr($0, start, matched)
+                column = consumed + start
+                consumed += start + matched - 1
+                $0 = substr($0, start + matched)
+                column += sub(/^[[:space:]:,[]/, "", field)
+                if (field ~ /^"/) column++
+                gsub(/^"|"$/, "", field)
+                sub(/#.*/, "", field)
+                if (output == "observations") {
+                    if (++observations > 2048) exit 2
+                    printf "    %d, %d, %d, %s\n", NR, column, length(field), sdn_string(field)
+                } else if (!seen[field]++) print field
+            }
+        }
+    ' "$2"
+}
+
+observe_feature_path_references() (
+    fail_observation() {
+        printf 'trace-enforce-gate: %s\n' "$1" >&2
+        exit 2
+    }
+    unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_NAMESPACE \
+        GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS
+    export GIT_NO_REPLACE_OBJECTS=1 GIT_NO_LAZY_FETCH=1
+    export LC_ALL=C
+    case "$OBSERVATION_COMMIT:$OBSERVATION_TREE" in
+        *[!0-9a-f:]*) fail_observation 'expected exact lowercase commit and tree object IDs' ;;
+    esac
+    case "${#OBSERVATION_COMMIT}:${#OBSERVATION_TREE}" in
+        40:40|64:64) ;;
+        *) fail_observation 'expected full commit and tree object IDs of the same format' ;;
+    esac
+    case "$OBSERVATION_SOURCE" in
+        doc/08_tracking/trace/features/*.sdn) ;;
+        *) fail_observation 'expected one governed feature declaration' ;;
+    esac
+    _leaf=${OBSERVATION_SOURCE#doc/08_tracking/trace/features/}
+    case "$_leaf" in
+        .sdn|*[!a-zA-Z0-9_.-]*) fail_observation 'expected a direct feature declaration file' ;;
+    esac
+
+    _root=$(CDPATH= cd -- "$REPO_DIR" && pwd -P) || fail_observation 'cannot open repository'
+    cd -- "$_root" || fail_observation 'cannot open repository root'
+    _top=$(git rev-parse --show-toplevel) || fail_observation 'could not identify Git worktree'
+    [ "$(CDPATH= cd -- "$_top" && pwd -P)" = "$_root" ] || fail_observation 'expected the physical Git worktree root'
+    _alternates=$(git rev-parse --git-path objects/info/alternates) || fail_observation 'cannot inspect Git object view'
+    if [ -e "$_alternates" ] || [ -L "$_alternates" ]; then fail_observation 'repository uses alternate Git objects'; fi
+
+    _commit=$(git rev-parse --verify --end-of-options "$OBSERVATION_COMMIT^{commit}") ||
+        fail_observation 'cannot read exact commit'
+    [ "$_commit" = "$OBSERVATION_COMMIT" ] || fail_observation 'expected an exact commit object'
+    _tree=$(git rev-parse --verify --end-of-options "$_commit^{tree}") ||
+        fail_observation 'cannot read exact commit tree'
+    [ "$_tree" = "$OBSERVATION_TREE" ] || fail_observation 'commit tree differs from the supplied tree'
+    _entry=$(git ls-tree "$_tree" -- ":(literal)$OBSERVATION_SOURCE") ||
+        fail_observation 'cannot inspect feature declaration'
+    _blob=$(printf '%s\n' "$_entry" | awk -F '\t' -v source="$OBSERVATION_SOURCE" '
+        $2 == source {
+            split($1, entry, " ")
+            if ((entry[1] == "100644" || entry[1] == "100755") && entry[2] == "blob") print entry[3]
+        }')
+    case "$_blob" in ''|*[!0-9a-f]*) fail_observation 'feature declaration is not a regular tracked blob' ;; esac
+    _size=$(git cat-file -s "$_blob") || fail_observation 'cannot read feature declaration size'
+    [ "$_size" -le 65536 ] || fail_observation 'feature declaration exceeds 65536 bytes'
+    _obs_tmp=$(mktemp -d) || fail_observation 'cannot allocate feature observation scratch'
+    trap 'rm -rf "$_obs_tmp"' EXIT
+    git cat-file blob "$_blob" > "$_obs_tmp/source" || fail_observation 'cannot read feature declaration blob'
+    _actual=$(git hash-object -t blob --stdin < "$_obs_tmp/source") || fail_observation 'cannot verify feature declaration blob'
+    [ "$_actual" = "$_blob" ] || fail_observation 'feature declaration blob identity differs'
+    iconv -f UTF-8 -t UTF-8 < "$_obs_tmp/source" > /dev/null ||
+        fail_observation 'feature declaration is not UTF-8'
+    feature_path_references observations "$_obs_tmp/source" > "$_obs_tmp/rows" ||
+        fail_observation 'feature paths exceed observation limits or contain unsupported control bytes'
+    printf 'schema: "simple.trace-feature-path-references/v1"\nscope: "selected-feature-declaration"\n'
+    printf 'commit: "%s"\ntree: "%s"\nsource_path: "%s"\nsource_blob: "%s"\n' \
+        "$_commit" "$_tree" "$OBSERVATION_SOURCE" "$_blob"
+    printf 'references |line, byte_column, byte_length, target_path|\n'
+    cat "$_obs_tmp/rows"
+)
+
 # A base-side rename is invisible in BASE..merge. Check file fields in
 # changed declarations and registry rows using the candidate blob already read above.
 check_declared_paths() {
     if [ "$2" = config/traceability/namespaces.sdn ]; then
         namespace_declaration_paths "$_temp_dir/blob" > "$_temp_dir/paths" || return 2
     else
-        awk '
-        /^[[:space:]]*#/ { next }
-        {
-            while (match($0, /(^|[[:space:]:,[])("(doc|test|config)\/[^"]+"|(doc|test|config)\/[^][:space:],"}]+)/)) {
-                field = substr($0, RSTART, RLENGTH)
-                $0 = substr($0, RSTART + RLENGTH)
-                sub(/^[[:space:]:,[]/, "", field)
-                gsub(/^"|"$/, "", field)
-                sub(/#.*/, "", field)
-                if (!seen[field]++) print field
-            }
-        }
-        ' "$_temp_dir/blob" > "$_temp_dir/paths" || return 2
+        feature_path_references paths "$_temp_dir/blob" > "$_temp_dir/paths" || return 2
     fi
     _path_rc=0
     while IFS= read -r _decl_target; do
@@ -1195,6 +1287,14 @@ while [ "$#" -gt 0 ]; do
             MODE="selftest"
             shift
             ;;
+        --feature-path-references)
+            if [ "$#" -lt 4 ]; then usage >&2; exit 2; fi
+            MODE="feature-path-references"
+            OBSERVATION_COMMIT="$2"
+            OBSERVATION_TREE="$3"
+            OBSERVATION_SOURCE="$4"
+            shift 4
+            ;;
         --selftest-j03-export)
             if [ "$#" -ne 2 ] || [ -n "$MODE" ]; then
                 echo 'trace-enforce-gate: use --selftest-j03-export with one output directory' >&2
@@ -1234,6 +1334,9 @@ if [ -n "$QUEUE_MODE" ]; then
 fi
 
 case "$MODE" in
+    feature-path-references)
+        observe_feature_path_references
+        ;;
     github-event)
         evaluate_github_event
         ;;
