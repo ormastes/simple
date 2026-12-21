@@ -384,18 +384,25 @@ Prefer this over claiming built-in primitive redefinition.
 
 Use enums instead of magic numbers:
 
-```simple:skip
+```simple:tag=example-finite-mode-enum
 pub enum ShutdownMode:
     Read
     Write
     Both
 
 impl ShutdownMode:
-    fn to_i64() -> i64:
+    fn operation_code(self) -> i64:
         match self:
-            case Read: 0
-            case Write: 1
-            case Both: 2
+            case ShutdownMode.Read: 0
+            case ShutdownMode.Write: 1
+            case ShutdownMode.Both: 2
+
+val read_mode = ShutdownMode.Read
+val write_mode = ShutdownMode.Write
+val both_modes = ShutdownMode.Both
+assert(read_mode.operation_code() == 0)
+assert(write_mode.operation_code() == 1)
+assert(both_modes.operation_code() == 2)
 ```
 
 ### Naming Conventions for Newtypes

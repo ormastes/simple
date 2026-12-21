@@ -487,6 +487,57 @@ RuntimeValue rt_bytes_alloc_packed_cap(RuntimeValue cap_val)
     return rv;
 }
 
+/* Compact [u8] SFFI surface (mirrors runtime_native.c). Without these the
+ * link took weak return-0 stubs, so callers fell back to 8-byte value slots
+ * per byte (bug simpleos_x86_64_desktop_degraded_no_disk cause 5). */
+RuntimeValue rt_byte_array_new_len(uint64_t len)
+{
+    if (len > 0x4000000ULL) return NIL_VALUE;
+    return _rt_bytes_new(NULL, (uint32_t)len);
+}
+
+int64_t rt_array_bytes_basis_len(RuntimeValue v)
+{
+    RuntimeArray *a = runtime_array_from_abi(v);
+    if (!a || !(a->hdr.gc_flags & BYTE_PACKED)) return -1;
+    return (int64_t)a->len;
+}
+
+int64_t rt_array_bytes_basis_ptr(RuntimeValue v)
+{
+    RuntimeArray *a = runtime_array_from_abi(v);
+    if (!a || !(a->hdr.gc_flags & BYTE_PACKED)) return 0;
+    return (int64_t)(uintptr_t)runtime_array_items(a);
+}
+
+int64_t rt_array_data_ptr(RuntimeValue v)
+{
+    RuntimeArray *a = runtime_array_from_abi(v);
+    return a ? (int64_t)(uintptr_t)runtime_array_items(a) : 0;
+}
+
+int64_t rt_array_bytes_copy_checked(RuntimeValue v, uint8_t *out, int64_t capacity)
+{
+    RuntimeArray *a = runtime_array_from_abi(v);
+    if (!a) return -22;
+    int64_t len = (int64_t)a->len;
+    if (capacity < len || (len > 0 && !out)) return -22;
+    if (a->hdr.gc_flags & BYTE_PACKED) {
+        const uint8_t *src = (const uint8_t *)runtime_array_items(a);
+        for (int64_t i = 0; i < len; i++) out[i] = src[i];
+        return len;
+    }
+    RuntimeValue *items = runtime_array_items(a);
+    for (int64_t i = 0; i < len; i++) {
+        uint64_t raw = (uint64_t)items[i];
+        if ((raw & TAG_MASK) != TAG_INT) return -22;
+        int64_t b = (int64_t)raw >> 3;
+        if (b < 0 || b > 255) return -22;
+        out[i] = (uint8_t)b;
+    }
+    return len;
+}
+
 /* Defensive single-element write into an existing byte array (honors the
  * representation the array was allocated with). */
 static inline void _rt_bytes_set(RuntimeArray *a, uint32_t i, uint8_t b)
