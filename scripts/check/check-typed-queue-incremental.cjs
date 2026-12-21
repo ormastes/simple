@@ -20,10 +20,12 @@ const PHASES = ['cold', 'warm', 'edited', 'restored'];
 const FOCUS = {
     'focused-local': ['suffix', 'swapped', 'raw', 'constructors', 'swapped_constructors'],
     'focused-api': ['nvme_queue_config_valid', 'nvme_queue_config_swapped', 'nvme_queue_config_raw',
-        'queue_exports_valid', 'queue_exports_swapped', 'queue_exports_raw', 'sibling_qid', 'sibling_qdepth'],
+        'queue_exports_valid', 'queue_exports_swapped', 'queue_exports_raw', 'sibling_qid', 'sibling_qdepth',
+        'queue_scope_valid', 'queue_scope_swapped'],
 };
+const SCOPE_PROVIDERS = ['queue_scope_submission', 'queue_scope_completion'];
 const API_INPUTS = [
-    ...['queue_client', 'queue_exports'].map(name => 'test/fixtures/unit_native/' + name + '.spl'),
+    ...['queue_client', 'queue_exports', 'queue_scope_client', ...SCOPE_PROVIDERS].map(name => 'test/fixtures/unit_native/' + name + '.spl'),
     ...['nvme_queue_config', 'nvme_admin', 'nvme_admin_types', 'nvme_types', 'nvme_payload', 'hil_queue']
         .map(name => 'examples/09_embedded/simpleos_nvme_fw/fw/' + name + '.spl'),
 ];
@@ -291,7 +293,15 @@ function verifyFocused(bundle, scope, stage, out) {
             && /^\[file-worker\] workers=[1-9][0-9]* hir_ledger=/m.test(log), name + ': missing file worker');
         if (positive(name)) {
             insist(!log.includes('[file-worker] aggregate failure'), name + ': contradictory link verdict');
-            receipt(log, path.join(work, 'queue', name, name + '.spl'), false, 1, 'queue/' + name);
+            const folder = 'queue/' + name;
+            const source = path.join(work, folder, name + '.spl');
+            const providers = name === 'queue_scope_valid' ? SCOPE_PROVIDERS : [];
+            const minimum = 1 + providers.length;
+            const [entry] = receipt(log, source, false, minimum, folder);
+            for (const provider of providers) {
+                const [unit] = receipt(log, path.join(work, folder, provider + '.spl'), false, minimum, folder);
+                insist(path.dirname(unit) === path.dirname(entry), name + ': providers came from different snapshots');
+            }
             insist(fs.statSync(path.join(out, name + '.exe')).size > 0
                 && read(name + '.entered') === 'entered'
                 && equalLines(lines(read(name + '.run.log')), ['queue 7 64']), name + ': invalid positive control');
