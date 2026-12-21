@@ -64,8 +64,13 @@ function Read-Measurement([string] $Path, [string] $ReceiptDigest, [string] $Cli
 
     $rows = @{}
     $samples = 0
+    $rowEnd = $lines.Length - 1
+    if ($version -ceq 'v3') {
+        if ($lines[-2] -cne 'complete: true') { throw "${Path}: runtime-count measurement is incomplete" }
+        $rowEnd--
+    }
     $pattern = '\A    ([a-z_]+), ([1-9][0-9]?), (0|128), (0|[1-9][0-9]{0,17}), ([1-9][0-9]{0,17}), pass\z'
-    for ($line = $header.Length; $line -lt ($lines.Length - 1); $line++) {
+    for ($line = $header.Length; $line -lt $rowEnd; $line++) {
         if ($lines[$line] -cnotmatch $pattern -or $Matches[1] -cnotin $cases) {
             throw "${Path}:$($line + 1): invalid or nonpassing measurement row"
         }

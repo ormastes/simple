@@ -78,13 +78,16 @@ fn main():
 
 $forms = [ordered]@{ placeholder = '_1 + 1'; explicit = '\v: v + 1'; named = 'named' }
 $expected = @{ 0 = 0; 128 = 8256 }
+$runtimeSources = @{}
 $cases = foreach ($parameter in 'typed', 'untyped') {
     foreach ($form in $forms.Keys) {
         $name = "${parameter}_$form"
         $code = $template.Replace('APPLY', "apply_$parameter").Replace('CALLBACK', $forms[$form])
         if ($SameSourceRuntimeCount) {
             $program = "$code`n`n$runtimeMain"
-            [IO.File]::WriteAllText("$run/src/$name.spl", $program.Replace("`r`n", "`n") + "`n", [Text.Encoding]::ASCII)
+            $sourceBytes = [Text.Encoding]::ASCII.GetBytes($program.Replace("`r`n", "`n") + "`n")
+            $runtimeSources["$name.spl"] = [Convert]::ToBase64String($sourceBytes)
+            [IO.File]::WriteAllBytes("$run/src/$name.spl", $sourceBytes)
         } else {
             foreach ($calls in 0, 128) {
                 $main = $literalMain.Replace('START', [string](128 - $calls)).Replace('EXPECTED', [string]$expected[$calls])
@@ -105,9 +108,13 @@ git -C $run -c user.name=Benchmark -c user.email=benchmark@example.invalid commi
 if ($LASTEXITCODE -ne 0) { throw 'Could not commit the measurement sources' }
 $source = git -C $run rev-parse 'HEAD^{tree}'
 if ($LASTEXITCODE -ne 0) { throw 'Could not identify the measurement sources' }
+if ($SameSourceRuntimeCount -and $source -cne '33734e708cfc7ccab9b9cd7e8fcfa6920fe198bb') {
+    throw 'The runtime-count fixture tree does not match the measurement schema'
+}
 $digest = (Get-FileHash -LiteralPath $cli -Algorithm SHA256).Hash.ToLowerInvariant()
 $arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
 $results = "$run/results.sdn"
+$runtimeRows = [Collections.Generic.List[string]]::new()
 $schema = if ($SameSourceRuntimeCount) { 'simple-compact-callback-measurement-v3' } else { 'simple-compact-callback-measurement-v2' }
 $pairFields = if ($SameSourceRuntimeCount) {
     ''
@@ -116,7 +123,7 @@ $pairFields = if ($SameSourceRuntimeCount) {
     'pair_stdout: "0=0,128=8256"'
 }
 $pairMetadata = $pairFields -join "`n"
-@"
+$receiptHeader = @"
 schema: $schema
 source_tree: $source
 cli_sha256: $digest
@@ -126,7 +133,8 @@ mode: interpreter
 peak_scope: cli_process_lifetime
 peak_counter: K32GetProcessMemoryInfo.PeakWorkingSetSize$pairMetadata
 samples |case, iteration, calls, wall_ms, peak_working_set_bytes, status|
-"@ | Set-Content -LiteralPath $results -Encoding ascii
+"@
+if (!$SameSourceRuntimeCount) { $receiptHeader | Set-Content -LiteralPath $results -Encoding ascii }
 
 function Invoke-CallbackSample([string]$name, [int]$iteration, [int]$calls) {
     $log = "$run/$name-$calls.$iteration"
@@ -168,7 +176,12 @@ function Invoke-CallbackSample([string]$name, [int]$iteration, [int]$calls) {
             }
         }
         if ($iteration -gt 0) {
-            Add-Content -LiteralPath $results -Encoding ascii -Value "    $name, $iteration, $calls, $($watch.ElapsedMilliseconds), $peak, $status"
+            $row = "    $name, $iteration, $calls, $($watch.ElapsedMilliseconds), $peak, $status"
+            if ($SameSourceRuntimeCount) {
+                $runtimeRows.Add($row)
+            } else {
+                Add-Content -LiteralPath $results -Encoding ascii -Value $row
+            }
         }
         return $status
     } finally {
@@ -190,9 +203,28 @@ for ($iteration = 0; $iteration -le $Samples; $iteration++) {
 }
 
 if ($SameSourceRuntimeCount) {
-    # Compare the bytes used by the run with the source tree recorded in its receipt.
-    git -C $run diff --no-ext-diff --quiet HEAD -- src
-    if ($LASTEXITCODE -ne 0) { throw 'The runtime-count fixture changed during measurement' }
+    if ($failed) { throw "Runtime-count warmup or sample failed. Logs are in $run" }
+    $files = @(Get-ChildItem -LiteralPath "$run/src" -Force)
+    if ($files.Count -ne $runtimeSources.Count) { throw 'The runtime-count fixture inventory changed' }
+    foreach ($file in $files) {
+        if (!$runtimeSources.ContainsKey($file.Name) -or $file.PSIsContainer -or
+            ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw 'The runtime-count fixture inventory changed'
+        }
+        $actual = [Convert]::ToBase64String([IO.File]::ReadAllBytes($file.FullName))
+        if ($actual -cne $runtimeSources[$file.Name]) { throw "Runtime-count fixture changed: $($file.Name)" }
+    }
+    if ((Get-FileHash -LiteralPath $cli -Algorithm SHA256).Hash.ToLowerInvariant() -cne $digest) {
+        throw 'The runtime-count CLI changed during measurement'
+    }
+    # The final receipt appears atomically after every sample and integrity check passes.
+    $pendingReceipt = "$results.pending"
+    @(
+        $receiptHeader
+        $runtimeRows
+        'complete: true'
+    ) | Set-Content -LiteralPath $pendingReceipt -Encoding ascii
+    [IO.File]::Move($pendingReceipt, $results)
 }
 Write-Output $results
 if ($failed) { exit 1 }
