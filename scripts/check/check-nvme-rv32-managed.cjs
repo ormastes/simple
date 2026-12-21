@@ -9,6 +9,7 @@ const { gitEnvironment, resolveExecutable, sha256File, verifyGitInputs } = requi
 
 const SCRIPT = 'scripts/check/check-nvme-rv32-managed.cjs';
 const GIT_VERIFIER = 'scripts/check/git-input-verifier.cjs';
+const CAPACITY_HELPER = 'scripts/check/linux-delegated-capacity.cjs';
 const GENERATOR = 'scripts/check/check-nvme-rv32-minimal-live.shs';
 const FIRMWARE = 'examples/09_embedded/simpleos_nvme_fw/fw_rv32';
 const TARGET = 'riscv32-unknown-none';
@@ -211,7 +212,7 @@ function generatedSources(source) {
     });
 }
 
-function sourceAuthority(checkout) {
+function sourceAuthority(checkout, delegated = false) {
     const git = resolveExecutable('git');
     const gitSha256 = sha256File(git);
     const query = (...args) => checked([git, '--no-replace-objects', '-C', checkout, ...args], { env: gitEnvironment() });
@@ -224,13 +225,18 @@ function sourceAuthority(checkout) {
         'missing or untracked logic inputs could alter the firmware generator');
     const inventory = [SCRIPT, GIT_VERIFIER, GENERATOR, 'scripts/check/lib/require-self-hosted.shs',
         'src/os/kernel/arch/riscv32/linker.ld', ...firmware];
+    if (delegated) inventory.push(CAPACITY_HELPER);
     verifyGitInputs({ checkout, revision, inventory, git, gitSha256, requireHead: true });
     return { checkout, revision, inventory, git, gitSha256, requireHead: true };
 }
 
 function qualify(args) {
     checkEnvironment();
-    const authority = sourceAuthority(fs.realpathSync(process.cwd()));
+    const roots = args['linux-delegated-cgroup'];
+    const authority = sourceAuthority(fs.realpathSync(process.cwd()), roots !== undefined);
+    const helper = path.join(authority.checkout, CAPACITY_HELPER);
+    const helperDigest = roots === undefined ? undefined : sha256File(helper);
+    const capacity = roots === undefined ? undefined : require(helper).delegatedCapacity(roots);
     const local = Object.fromEntries(QUALIFICATION_PINS.map(key => [key, pinned(args[key], args[`${key}-sha`])]));
     requireThat(path.isAbsolute(args.ar) && path.isAbsolute(args.linker),
         'llvm-ar and LLD authorities must use absolute paths to the resolved regular binaries');
@@ -242,6 +248,8 @@ function qualify(args) {
     const source = fs.realpathSync(args.source);
     const work = args.work;
     requireThat(path.isAbsolute(work) && !statIfPresent(work), 'managed work root must be fresh and absolute');
+    if (capacity) requireThat(path.join(fs.realpathSync(path.dirname(work)), path.basename(work)) === work,
+        'delegated manager work root must be canonical');
     requireThat(!statIfPresent(args.output), 'object destination already exists');
     fs.mkdirSync(work);
     const stage = path.join(work, 'source');
@@ -274,6 +282,8 @@ function qualify(args) {
         '--memory-limit-bytes', args['memory-bytes'], '--links-inventory', 'links.txt', '--work-timeout-ms',
         String(Number(args['timeout-seconds']) * 1000), '--manifest', manifest, '--', ...workerArgs], { stdio: 'inherit' });
     const options = ['--manifest', manifest, '--state', state, '--source-root', stage, '--output-root', published];
+    const manifestDigest = sha256File(regular(manifest));
+    if (capacity) options.push(...capacity.options);
     checked([local.runner, 'run', ...options], { stdio: 'inherit' });
     const verification = checked([local.runner, 'verify', ...options], { stdio: ['ignore', 'pipe', 'inherit'] });
     fs.writeFileSync(path.join(work, 'verify.log'), verification, { flag: 'wx' });
@@ -289,17 +299,25 @@ function qualify(args) {
     fs.writeFileSync(path.join(work, LOG), log, { flag: 'wx' });
     for (const [key, filename] of Object.entries(local)) pinned(filename, args[`${key}-sha`]);
     for (const [, filename, digest] of hostPins) pinned(filename, digest);
-    const current = sourceAuthority(authority.checkout);
+    const current = sourceAuthority(authority.checkout, !!capacity);
     requireThat(current.revision === authority.revision && current.gitSha256 === authority.gitSha256 && current.git === authority.git,
         'recipe source or Git authority changed while the managed task ran');
     requireThat(JSON.stringify(generated) === JSON.stringify(generatedSources(source)),
         'generated source changed while the managed task ran');
+    pinned(manifest, manifestDigest);
+    const capacityFields = [];
+    if (capacity) {
+        pinned(helper, helperDigest);
+        const policy = capacity.receipt(state, manifestDigest);
+        capacityFields.push(`capacity_helper_sha256: "${helperDigest}"`,
+            `linux_delegated_capacity_sha256: "${policy.linux_delegated_capacity_sha256}"`);
+    }
     const fields = [
         `recipe_source_sha: "${authority.revision}"`, `target: "${TARGET}"`, 'backend: "llvm"',
         `section_limit: "${args['section-limit']}"`, `real_sections: ${args['real-sections']}`,
         ...QUALIFICATION_PINS.map(key => `${key}_sha256: "${args[`${key}-sha`]}"`),
         ...hostPins.concat([['git', authority.git, authority.gitSha256]]).map(([name, , digest]) => `${name}_sha256: "${digest}"`),
-        `manifest_sha256: "${sha256File(manifest)}"`, `receipt_sha256: "${sha256File(receipt)}"`,
+        `manifest_sha256: "${manifestDigest}"`, `receipt_sha256: "${sha256File(receipt)}"`, ...capacityFields,
         `archive_sha256: "${createHash('sha256').update(nativeArchive).digest('hex')}"`,
         `object_sha256: "${createHash('sha256').update(obj).digest('hex')}"`, 'generated_sources:',
         ...generated.map(([name, digest]) => `  "${FIRMWARE_STAGE}/${name}": "${digest}"`),
@@ -321,7 +339,9 @@ function main([mode, ...argv]) {
     const pins = mode === 'worker' ? [...EXECUTION_PINS, 'archiver'] : QUALIFICATION_PINS;
     const names = [...pins.flatMap(key => [key, `${key}-sha`]), 'runtime'];
     if (mode === 'qualify') names.push('source', 'work', 'output', 'timeout-seconds', 'memory-bytes', 'section-limit', 'real-sections');
-    const { values } = parseArgs({ args: argv, options: Object.fromEntries(names.map(name => [name, { type: 'string' }])) });
+    const options = Object.fromEntries(names.map(name => [name, { type: 'string' }]));
+    if (mode === 'qualify') options['linux-delegated-cgroup'] = { type: 'string', multiple: true };
+    const { values } = parseArgs({ args: argv, options });
     requireThat(names.every(name => name === 'section-limit' ? values[name] !== undefined : values[name]), 'missing required option');
     if (mode === 'worker') {
         runWorker(values);
