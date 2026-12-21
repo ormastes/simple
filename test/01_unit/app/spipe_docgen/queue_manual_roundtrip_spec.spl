@@ -1,10 +1,10 @@
 # @req REQ-TRC-PROVENANCE-001
 # Run with SIMPLE_LIB=src simple test test/01_unit/app/spipe_docgen/queue_manual_roundtrip_spec.spl --mode=interpreter
 """J04 checks freshly generated documentation. Only the worker can prove execution."""
-use std.spec.{describe, it, expect, step}
+use std.spec.{describe, it, expect, fail, step}
 use std.io_runtime.{read_file_text}
 use std.nogc_sync_mut.env.platform.{get_temp_dir}
-use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_delete, file_hash_sha256, secure_temp_dir}
 use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
 use std.common.crypto.sha256.{sha256_text}
 use std.common.traceability.model_v2.{GeneratedManualBindingV1}
@@ -32,7 +32,7 @@ describe "Queue pilot generated manual":
         val relative = "03_system/app/traceability/feature/queue_ctrl_reset_spec.md"
         val pilot = read_file_text("doc/08_tracking/trace/features/queue_ctrl_pilot.sdn")
         val root = secure_temp_dir(get_temp_dir(), "queue-manual-").unwrap()
-        val source_digest = queue_manual_digest(read_file_text(source))
+        val source_digest = "sha256:" + file_hash_sha256(source).unwrap()
         val generated = generate_plain_manual(source, root).unwrap()
         expect(generated).to_equal(root + "/" + relative)
         val page = read_file_text(generated)
@@ -55,11 +55,31 @@ describe "Queue pilot generated manual":
             "REQ-QUEUE-0043", "AC-QUEUE-02", "reset.completed_count equals `3`")
 
         step("Read back the generated page and reject a stale acceptance ID under unchanged headings")
-        expect(queue_manual_digest(read_file_text(source))).to_equal(binding.source_spec_digest)
         # Docgen stamps the date. Both controls must use the same render.
         val stored = queue_manual_digest(read_file_text(generated))
-        expect(dir_remove_all(root)).to_equal(true)
         expect(trace_manual_roundtrip_check_v1(binding, stored).is_ok()).to_equal(true)
+        val uppercase = GeneratedManualBindingV1(..binding,
+            source_spec_digest: "sha256:" + source_digest.substring(7).upper())
+        expect(trace_manual_roundtrip_check_v1(uppercase, stored).is_ok()).to_equal(true)
         val stale = queue_manual_digest(page.replace("AC-QUEUE-02", "AC-QUEUE-01"))
         val stale_binding = GeneratedManualBindingV1(..pending, generated_digest: stale)
         expect(trace_manual_roundtrip_check_v1(stale_binding, stored).is_err()).to_equal(true)
+
+        step("Retain the manual receipt while changing only the source expectation")
+        val copied_source = root + "/queue_ctrl_reset_spec.spl"
+        val original = read_file_text(source)
+        expect(file_atomic_write(copied_source, original)).to_equal(true)
+        val retained = GeneratedManualBindingV1(..binding, source_spec_path: copied_source,
+            source_spec_digest: "sha256:" + file_hash_sha256(copied_source).unwrap())
+        expect(trace_manual_roundtrip_check_v1(retained, stored).is_ok()).to_equal(true)
+        val edited = original.replace("expect(idle.pending_count).to_equal(0)", "expect(idle.pending_count).to_equal(1)")
+        expect(edited == original).to_equal(false)
+        expect(file_atomic_write(copied_source, edited)).to_equal(true)
+        match trace_manual_roundtrip_check_v1(retained, stored):
+            case Ok(_): fail("stale source admitted")
+            case Err(reason): expect(reason).to_contain("stale manual source")
+        expect(file_delete(copied_source)).to_equal(true)
+        match trace_manual_roundtrip_check_v1(retained, stored):
+            case Ok(_): fail("missing source admitted")
+            case Err(reason): expect(reason).to_contain("missing or unreadable manual source")
+        expect(dir_remove_all(root)).to_equal(true)

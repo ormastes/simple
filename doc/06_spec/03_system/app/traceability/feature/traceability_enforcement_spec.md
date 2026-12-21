@@ -148,11 +148,12 @@ val old_c = ExternalClauseProvenanceV1(
 val new_c = ExternalClauseProvenanceV1(..old_c, spec_edition: "2.3", spec_digest: "sha256:22")
 expect(trace_clause_edition_diff_v1([old_c], [new_c])).to_equal(["OBL-Q1"])
 
+val source = "test/03_system/app/traceability/feature/traceability_enforcement_spec.spl"
 val valid_manual = GeneratedManualBindingV1(
     manual_path: "doc/06_spec/03_system/app/traceability/feature/traceability_enforcement_spec.md",
     anchor: "#s1-reset-idle",
-    source_spec_path: "test/03_system/app/traceability/feature/traceability_enforcement_spec.spl",
-    source_spec_digest: "sha256:src",
+    source_spec_path: source,
+    source_spec_digest: "sha256:" + file_hash_sha256(source).unwrap(),
     generator_id: "spipe-docgen",
     generator_version: "1.0.0",
     generated_digest: "sha256:man",
