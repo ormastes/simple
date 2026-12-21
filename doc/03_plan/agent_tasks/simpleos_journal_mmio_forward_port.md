@@ -20,3 +20,10 @@ PCI queue check. Carry the ARM64 guest probe in `virtio_net_probe_entry.spl`
 to the standalone examples tree. Verify an empty receive followed by a real
 ARP reply through the Simple driver. Keep the separate C driver test for an
 empty queue followed by DHCP OFFER and ACK under QEMU user networking.
+
+### Tagged array follow-up
+
+Forward the byte-array methods, netstack call sites and ARM64 queue conversion
+together. Adapt the relative include for `arm64_virtio_net_array.inc.h` to the
+standalone examples layout. Run the tagged-array ARP and packed DHCP cases in
+the [QEMU guide](../../07_guide/platform/simpleos/qemu_system_tests.md).
