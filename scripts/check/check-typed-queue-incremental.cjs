@@ -715,7 +715,7 @@ function main(argv) {
     managed(args);
 }
 
-Object.assign(module.exports, { managed, runtimeIdentity });
+Object.assign(module.exports, { managed, runtimeIdentity, queueSourcePath, EXTERNAL_HEADERS });
 if (require.main === module) {
     try {
         main(process.argv.slice(2));
