@@ -7,8 +7,9 @@ cd "$ROOT_DIR"
 . "$ROOT_DIR/scripts/deps/generated-2d-readback-lib.shs"
 
 windows_source=false
-if [ "${1:-}" = "--windows-source" ]; then
-    [ "$#" -eq 2 ] || { echo 'usage: --windows-source NEW_ABSOLUTE_EVIDENCE_DIR' >&2; exit 2; }
+windows_fill_compare=false
+if [ "${1:-}" = "--windows-source" ] || [ "${1:-}" = "--windows-fill-compare" ]; then
+    [ "$#" -eq 2 ] || { echo 'usage: --windows-source|--windows-fill-compare NEW_ABSOLUTE_EVIDENCE_DIR' >&2; exit 2; }
     unset HOST_SHS_LOADED SIMPLE_HOST_OS SIMPLE_HOST_FIXTURE SIMPLE_HOST_FIXTURE_UNAME_S \
         SIMPLE_HOST_FIXTURE_UNAME_M SIMPLE_HOST_FIXTURE_UNAME_P SIMPLE_HOST_FIXTURE_MSYSTEM \
         SIMPLE_HOST_FIXTURE_HAVE _host_cached_live_os _host_dry
@@ -18,6 +19,9 @@ if [ "${1:-}" = "--windows-source" ]; then
     [ ! -e "$2" ] && [ ! -L "$2" ] || { echo 'evidence directory already exists' >&2; exit 2; }
     BUILD_DIR="$2"
     windows_source=true
+    if [ "$1" = "--windows-fill-compare" ]; then
+        windows_fill_compare=true
+    fi
 fi
 BUILD_DIR="${BUILD_DIR:-build/opencl_generated_2d_readback}"
 REPORT_PATH="${REPORT_PATH:-doc/09_report/opencl_generated_2d_readback_$(date -u +%F).md}"
@@ -110,6 +114,32 @@ opencl_positive_decimal() {
         *[1-9]*) return 0 ;;
         *) return 1 ;;
     esac
+}
+
+opencl_validate_fill_comparison() {
+    [ "$(opencl_env_value opencl_windows_fill_compare_status)" = pass ] &&
+    opencl_positive_decimal "$(opencl_env_value opencl_windows_fill_compare_qpc_hz)" &&
+    opencl_positive_decimal "$(opencl_env_value opencl_windows_fill_compare_device_timer_resolution_ns)" &&
+    [ "$(opencl_env_value opencl_windows_fill_compare_measured_pairs)" = 48 ] &&
+    [ "$(opencl_env_value opencl_windows_fill_compare_warmup_pairs)" = 8 ] &&
+    [ "$(opencl_env_value opencl_windows_fill_compare_measured_words_per_backend)" = 29147136 ] &&
+    awk -F, '
+        BEGIN { bytes[0] = 16384; bytes[1] = 262144; bytes[2] = 1048576; bytes[3] = 8388608 }
+        NR == 1 {
+            if ($0 != "bytes,pair,order,value,cpu_ns,gpu_submit_readback_ns,gpu_kernel_ns,checked_words") bad = 1
+            next
+        }
+        {
+            i = NR - 2
+            slot = i % 4
+            pair = int(i / 4) + 1
+            order = (pair - 1 + slot) % 2 ? "gpu-cpu" : "cpu-gpu"
+            if (NF != 8 || $1 != bytes[slot] || $2 != pair || $3 != order ||
+                $4 != 2166554624 + 8 + i || $8 != bytes[slot] / 4) bad = 1
+            for (j = 5; j <= 7; j++) if ($j !~ /^[1-9][0-9]*$/) bad = 1
+        }
+        END { exit (bad || NR != 49) }
+    ' "$BUILD_DIR/fill-comparison.csv"
 }
 
 opencl_mark_claimed_pass_failed() {
@@ -470,6 +500,9 @@ typedef cl_int (*clEnqueueReadBuffer_fn)(cl_command_queue, cl_mem, cl_uint, size
 typedef cl_int (*clEnqueueNDRangeKernel_fn)(cl_command_queue, cl_kernel, cl_uint, const size_t*, const size_t*, const size_t*, cl_uint, const void*, cl_event*);
 typedef cl_int (*clWaitForEvents_fn)(cl_uint, const cl_event*);
 typedef cl_int (*clReleaseEvent_fn)(cl_event);
+#ifdef OPENCL_WINDOWS_FILL_COMPARE
+typedef cl_int (*clGetEventProfilingInfo_fn)(cl_event, cl_uint, size_t, void*, size_t*);
+#endif
 typedef cl_int (*clReleaseMemObject_fn)(cl_mem);
 typedef cl_int (*clReleaseKernel_fn)(cl_kernel);
 typedef cl_int (*clReleaseProgram_fn)(cl_program);
@@ -495,6 +528,9 @@ typedef struct ClFns {
     clEnqueueNDRangeKernel_fn EnqueueNDRangeKernel;
     clWaitForEvents_fn WaitForEvents;
     clReleaseEvent_fn ReleaseEvent;
+#ifdef OPENCL_WINDOWS_FILL_COMPARE
+    clGetEventProfilingInfo_fn GetEventProfilingInfo;
+#endif
     clReleaseMemObject_fn ReleaseMemObject;
     clReleaseKernel_fn ReleaseKernel;
     clReleaseProgram_fn ReleaseProgram;
@@ -552,6 +588,9 @@ static int cl_load(const char **out_soname, const char **out_missing_symbol) {
     CL_LOAD(EnqueueNDRangeKernel, "clEnqueueNDRangeKernel")
     CL_LOAD(WaitForEvents, "clWaitForEvents")
     CL_LOAD(ReleaseEvent, "clReleaseEvent")
+#ifdef OPENCL_WINDOWS_FILL_COMPARE
+    CL_LOAD(GetEventProfilingInfo, "clGetEventProfilingInfo")
+#endif
     CL_LOAD(ReleaseMemObject, "clReleaseMemObject")
     CL_LOAD(ReleaseKernel, "clReleaseKernel")
     CL_LOAD(ReleaseProgram, "clReleaseProgram")
@@ -726,6 +765,11 @@ static int set3(cl_kernel k, cl_mem a, cl_mem b, cl_uint c) {
     return err == CL_SUCCESS;
 }
 
+#ifdef OPENCL_WINDOWS_FILL_COMPARE
+#define CL_QUEUE_PROFILING_ENABLE (UINT64_C(1) << 1)
+#include "opencl_windows_fill_compare.h"
+#endif
+
 int main(int argc, char **argv) {
 #ifdef _WIN32
     _setmode(_fileno(stdout), _O_BINARY);
@@ -793,7 +837,11 @@ int main(int argc, char **argv) {
     cl_context context = g_fns.CreateContext(NULL, 1, &device, NULL, NULL, &err);
     if (err != CL_SUCCESS) { fail("opencl-create-context", err, 0, 0); return 3; }
 #ifdef _WIN32
-    cl_command_queue queue = g_fns.CreateCommandQueue(context, device, 0, &err);
+    uint64_t queue_properties = 0;
+#ifdef OPENCL_WINDOWS_FILL_COMPARE
+    queue_properties = CL_QUEUE_PROFILING_ENABLE;
+#endif
+    cl_command_queue queue = g_fns.CreateCommandQueue(context, device, queue_properties, &err);
 #else
     cl_command_queue queue = g_fns.CreateCommandQueueWithProperties(context, device, NULL, &err);
 #endif
@@ -813,6 +861,7 @@ int main(int argc, char **argv) {
     if (err != CL_SUCCESS) { fail("opencl-build-program", err, 0, 0); return 3; }
     cl_kernel k_fill = g_fns.CreateKernel(program, "simple_2d_fill_u32", &err);
     if (err != CL_SUCCESS) { fail("opencl-create-fill-kernel", err, 0, 0); return 3; }
+#ifndef OPENCL_WINDOWS_FILL_COMPARE
     cl_kernel k_copy = g_fns.CreateKernel(program, "simple_2d_copy_u32", &err);
     if (err != CL_SUCCESS) { fail("opencl-create-copy-kernel", err, 0, 0); return 3; }
     cl_kernel k_alpha = g_fns.CreateKernel(program, "simple_2d_alpha_u32", &err);
@@ -822,6 +871,7 @@ int main(int argc, char **argv) {
 #ifndef _WIN32
     cl_kernel k_font = g_fns.CreateKernel(program, "simple_font_atlas_composite_v1_u32", &err);
     if (err != CL_SUCCESS || !k_font) { fail("opencl-create-font-kernel", err, 0, 0); return 3; }
+#endif
 #endif
 
     char driver_buf[128];
@@ -835,6 +885,12 @@ int main(int argc, char **argv) {
 #ifdef _WIN32
     printf("opencl_windows_source_driver=%s\n", driver_buf);
 #endif
+#ifdef OPENCL_WINDOWS_FILL_COMPARE
+    int compare_status = compare_windows_fill(device, context, queue, k_fill, expected_pixels_path, driver_buf);
+    if (g_fns.ReleaseKernel(k_fill) != CL_SUCCESS || g_fns.ReleaseProgram(program) != CL_SUCCESS)
+        return 3;
+    return compare_status;
+#else
 
     uint32_t *host = (uint32_t *)calloc(count, sizeof(uint32_t));
     uint32_t *expected_buf = (uint32_t *)calloc(count, sizeof(uint32_t));
@@ -1057,13 +1113,21 @@ int main(int argc, char **argv) {
     }
     fail(wrote_expected && wrote_actual ? "readback-pixel-mismatch" : "readback-artifact-write-failed", 0, expected, actual);
     return 4;
+#endif
 }
 C_EOF
         if [ "$windows_source" = true ]; then
             released_source="$ROOT_DIR/scripts/build/opencl_generated_2d_readback/toolchains/simple_2d_optimization.cl"
             source_digest=$(host_sha256_file "$released_source")
             executable="$BUILD_DIR/opencl_generated_2d_readback.exe"
-            "$CC_TOOL" -O2 -o "$executable" "$BUILD_DIR/opencl_generated_2d_readback.c" -lkernel32 \
+            set --
+            if [ "$windows_fill_compare" = true ]; then
+                set -- -DOPENCL_WINDOWS_FILL_COMPARE "-I$ROOT_DIR/scripts/check/fixtures"
+                OPENCL_ELEMENT_COUNT=64
+                OPENCL_FILL_VALUE=16909060
+                EXPECTED_PIXELS_PATH="$BUILD_DIR/fill-comparison.csv"
+            fi
+            "$CC_TOOL" -O2 "$@" -o "$executable" "$BUILD_DIR/opencl_generated_2d_readback.c" -lkernel32 \
                 >"$BUILD_DIR/cc.out" 2>"$BUILD_DIR/cc.err" || {
                     cat "$BUILD_DIR/cc.err" >&2
                     exit 2
@@ -1077,6 +1141,20 @@ C_EOF
                 echo 'released OpenCL source changed during readback' >&2
                 exit 2
             }
+            if [ "$windows_fill_compare" = true ]; then
+                {
+                    echo 'opencl_windows_fill_compare_input_route=windows-released-opencl-c'
+                    echo "opencl_windows_source_sha256=$source_digest"
+                    echo "opencl_windows_source_native_exit=$native_exit"
+                } >>"$BUILD_DIR/evidence.env"
+                [ "$native_exit" -eq 0 ] || exit "$native_exit"
+                opencl_validate_fill_comparison || {
+                    echo 'opencl_windows_fill_compare_status=invalid-evidence' >&2
+                    exit 1
+                }
+                cat "$BUILD_DIR/evidence.env"
+                exit 0
+            fi
             {
                 echo 'opencl_generated_2d_readback_input_route=windows-released-opencl-c'
                 echo 'opencl_generated_2d_readback_module_verified=false'
