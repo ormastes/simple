@@ -90,9 +90,20 @@ document without changing its bytes. The [hosted required check](https://github.
 at `9ea791aa8e0f02bd8651dc927824310d32d38b45` exited `1` with `TRACE-REF`
 and `R-DANGLING-REF`, naming the old path and the existing declaration. The
 draft closed unmerged. The [release fix](https://github.com/ormastes/simple/pull/19003)
-passed its separate healthy run on the same base. Release has no GitHub merge
-queue configured. The combined `merge_group` candidate still has offline
-fixture coverage.
+passed its separate healthy run on the same base.
+
+`ormastes/simple` is public and owned by a user account. GitHub requires
+organization ownership for a public repository to use its native merge queue.
+At this review, the effective `release/1.0.0` rules had no `merge_queue` rule,
+and the Actions API reported zero `merge_group` runs. The combined
+`merge_group` candidate still has offline fixture coverage. [GitHub merge queue availability](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue)
+
+The source-only broker packs the official `refs/pull/<number>/merge` ref.
+The SPipe self-review broker resolves the live PR head and publishes
+`SPipe Self Review Admission` against that SHA. Before production rollout,
+protected group admission must authenticate complete group membership,
+validate each live PR admission, and bind the required check to the exact
+merge-group SHA.
 The [integration required check](https://github.com/ormastes/simple/actions/runs/50690451139)
 passed all 28 controls at `de1d9a9cc3c8`. Its final freshness check refused the
 candidate because the release base advanced during validation. The separate
