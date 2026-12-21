@@ -124,7 +124,7 @@ if (require.main === module) {
             'control-workflow-sha', 'candidate-sha'].map(name => [name, { type: 'string' }])) });
         requireThat([values['repository-id'], values.pr].every(value => /^[1-9][0-9]*$(?![\s\S])/.test(value || '')),
             'expected decimal repository ID and PR number');
-        const api = (endpoint, paginated) => ghApi(endpoint, paginated, 'github.com');
+        const api = (endpoint, paginated, _hostname, projection) => ghApi(endpoint, paginated, 'github.com', projection);
         process.stdout.write(snapshot(api, {
             repository: values.repository, repositoryId: Number(values['repository-id']), pr: Number(values.pr),
             controlSha: values['control-workflow-sha'], candidateSha: values['candidate-sha'],
