@@ -1169,8 +1169,18 @@ class SimpleWindowManager {
                      payload: { nonce: frame.payload.nonce } });
         break;
 
+      case 'host_wm_loop_step':
+        this._hostWmPointerDenied = false;
+        break;
+
       case 'error':
         console.error('[WM] server error:', frame.payload.code, frame.payload.message);
+        if (frame.payload.message === 'host WM pointer command denied') {
+          // Host WM loop disabled: stop hover/wheel frames (and their error
+          // replies) until a host_wm_loop_step says the loop is back.
+          if (this._hostWmPointerDenied) break;
+          this._hostWmPointerDenied = true;
+        }
         this._showToast(frame.payload.message);
         if (frame.payload.retry_after_ms > 0) {
           this.reconnectDelay = frame.payload.retry_after_ms;
@@ -1235,19 +1245,42 @@ class SimpleWindowManager {
     });
   }
 
+  // host_wm_pointer frame: kind is 'down' | 'up' | 'move' | 'wheel'. Field
+  // names match _handle_host_wm_pointer in ui_routes.spl (x, y, width, height,
+  // button, kind, delta_x, delta_y). Hover and wheel carry no pressed button.
   _sendHostWmPointer(e, kind = 'down') {
+    if (this._hostWmPointerDenied && (kind === 'move' || kind === 'wheel')) return;
     const r = this.desktop ? this.desktop.getBoundingClientRect() : { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight };
-    const button = e.button === 2 ? 'right' : (e.button === 1 ? 'middle' : 'left');
+    const pressed = kind === 'down' || kind === 'up';
+    const button = !pressed ? '' : (e.button === 2 ? 'right' : (e.button === 1 ? 'middle' : 'left'));
+    const payload = {
+      x: Math.round(e.clientX - r.left),
+      y: Math.round(e.clientY - r.top),
+      width: Math.round(r.width || window.innerWidth || 1280),
+      height: Math.round(r.height || window.innerHeight || 720),
+      button,
+      kind
+    };
+    if (kind === 'wheel') {
+      payload.delta_x = Math.round(e.deltaX || 0);
+      payload.delta_y = Math.round(e.deltaY || 0);
+    }
     this._send({
       t: 'host_wm_pointer', v: PROTOCOL_VERSION, s: this.sessionId, seq: null,
-      payload: {
-        x: Math.round(e.clientX - r.left),
-        y: Math.round(e.clientY - r.top),
-        width: Math.round(r.width || window.innerWidth || 1280),
-        height: Math.round(r.height || window.innerHeight || 720),
-        button,
-        kind
-      }
+      payload
+    });
+  }
+
+  // Hover is throttled to at most one host_wm_pointer 'move' per animation
+  // frame; only the latest pointer position in the frame is sent.
+  _queueHostWmHover(e) {
+    this._hostWmHoverEvent = { clientX: e.clientX, clientY: e.clientY };
+    if (this._hostWmHoverFrame) return;
+    this._hostWmHoverFrame = requestAnimationFrame(() => {
+      this._hostWmHoverFrame = 0;
+      const pending = this._hostWmHoverEvent;
+      this._hostWmHoverEvent = null;
+      if (pending) this._sendHostWmPointer(pending, 'move');
     });
   }
 
@@ -14386,12 +14419,24 @@ class SimpleWindowManager {
       this._updateDesktopBackdropPointer(e);
       this._onMousemove(e);
       this._updateHotCornerPreview(e);
+      // No content hover while a chrome press (titlebar drag / resize) is held.
+      if (this._hostWmPress !== 'chrome' && !(this.taskbar && this.taskbar.contains(e.target))) this._queueHostWmHover(e);
     });
-    document.addEventListener('mouseup',   (e) => this._onMouseup(e));
+    document.addEventListener('mouseup',   (e) => {
+      // A release follows its host_wm_pointer press: sent only when the press
+      // was sent and started in window content (a chrome press -- drag,
+      // resize, desktop -- ends as chrome; the server enforces the same rule).
+      const press = this._hostWmPress;
+      this._hostWmPress = null;
+      this._onMouseup(e);
+      if (press === 'content') this._sendHostWmPointer(e, 'up');
+    });
 
     document.addEventListener('mousedown', (e) => {
       if (this.taskbar && this.taskbar.contains(e.target)) return;
       this._sendHostWmPointer(e, 'down');
+      const onChrome = !e.target.closest('.wm-window') || e.target.closest('.wm-titlebar') || e.target.closest('.wm-resize-handle');
+      this._hostWmPress = onChrome ? 'chrome' : 'content';
       const titlebar = e.target.closest('.wm-titlebar');
       if (titlebar) {
         const winEl = titlebar.closest('.wm-window');
@@ -14531,6 +14576,7 @@ class SimpleWindowManager {
 
     document.addEventListener('wheel', (e) => {
       if (this._handleTrackpadGesture(e)) return;
+      if (!(this.taskbar && this.taskbar.contains(e.target))) this._sendHostWmPointer(e, 'wheel');
       const widget = e.target.closest('[data-canonical-id]');
       if (!widget) return;
       const cid = widget.dataset.canonicalId ?? '';

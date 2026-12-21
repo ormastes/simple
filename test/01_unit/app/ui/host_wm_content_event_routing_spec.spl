@@ -11,6 +11,7 @@
 # Legacy surfaces live in the web client DOM and get content input through
 # input_event frames, so the host loop must not deliver to them a second time.
 use std.spec
+use std.io_runtime.{read_file}
 use app.ui.web.wm_bridge.{WmBridge}
 use app.ui.web.taskbar_runtime.{host_taskbar_runtime_reset, host_taskbar_runtime_enable}
 use common.ui.builder.{column, label, build_tree_with_title}
@@ -162,3 +163,53 @@ describe "host WM content event routing":
             Ok(marker):
                 expect(marker).to_contain("content=native-host")
         expect(_content_events(bridge.session, "surf2", "scroll").len()).to_equal(0)
+
+    it "does not deliver the release of a titlebar drag to window content":
+        val bridge = _fresh_bridge()
+        # (200,130) is win2's titlebar: the press starts a drag (chrome).
+        val down = bridge.handle_host_wm_pointer_event(200, 130, "left", "down", 800, 600, 0, 0)
+        match down:
+            Err(_):
+                expect(false).to_equal(true)
+            Ok(marker):
+                expect(marker).to_contain("content=none")
+        expect(bridge.session.host_wm_press_origin).to_equal("chrome")
+        # The /ui route rebuilds the bridge per frame; the press origin must
+        # survive on the session. The release lands over win2's content.
+        val release_bridge = WmBridge.new(bridge.session)
+        val up = release_bridge.handle_host_wm_pointer_event(200, 250, "left", "up", 800, 600, 0, 0)
+        match up:
+            Err(_):
+                expect(false).to_equal(true)
+            Ok(marker):
+                expect(marker).to_contain("content=none press=chrome")
+        expect(_content_events(bridge.session, "surf2", "mouse_up").len()).to_equal(0)
+        expect(bridge.session.host_wm_press_origin).to_equal("")
+        # The next content press/release pair is delivered again.
+        val down2 = WmBridge.new(bridge.session).handle_host_wm_pointer_event(200, 250, "left", "down", 800, 600, 0, 0)
+        expect(down2.is_ok()).to_equal(true)
+        val up2 = WmBridge.new(bridge.session).handle_host_wm_pointer_event(200, 250, "left", "up", 800, 600, 0, 0)
+        match up2:
+            Err(_):
+                expect(false).to_equal(true)
+            Ok(marker):
+                expect(marker).to_contain("content=mouse_up")
+        expect(_content_events(bridge.session, "surf2", "mouse_up").len()).to_equal(1)
+
+    it "wm.js sends hover, release and wheel host_wm_pointer frames with the route's field names":
+        val js = read_file("src/app/ui.web/wm.js")
+        # Frame shape read by _handle_host_wm_pointer (ui_routes.spl).
+        expect(js).to_contain("t: 'host_wm_pointer'")
+        expect(js).to_contain("payload.delta_x = Math.round(e.deltaX || 0);")
+        expect(js).to_contain("payload.delta_y = Math.round(e.deltaY || 0);")
+        expect(js).to_contain("button,\n      kind\n")
+        # Release, wheel, and per-animation-frame hover are all sent.
+        expect(js).to_contain("if (press === 'content') this._sendHostWmPointer(e, 'up');")
+        expect(js).to_contain("this._hostWmPress = onChrome ? 'chrome' : 'content';")
+        expect(js).to_contain("if (this._hostWmPress !== 'chrome' && ")
+        expect(js).to_contain("this._sendHostWmPointer(e, 'wheel');")
+        expect(js).to_contain("this._queueHostWmHover(e);")
+        expect(js).to_contain("this._hostWmHoverFrame = requestAnimationFrame(")
+        expect(js).to_contain("this._sendHostWmPointer(pending, 'move');")
+        # A disabled host loop stops hover/wheel instead of flooding errors.
+        expect(js).to_contain("if (this._hostWmPointerDenied && (kind === 'move' || kind === 'wheel')) return;")
