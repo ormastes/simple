@@ -21,6 +21,7 @@ use compiler.common.config.{Logger}
 use compiler.frontend.frontend.{parse_full_frontend}
 use compiler.hir.hir_lowering.types.{HirLowering}
 use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.{HirModule, HirTypeKind}
 use compiler.types.type_infer_types.{HmInferContext}
 use compiler.types.type_infer.context.*
 use compiler.types.type_infer.core.*
@@ -32,18 +33,30 @@ use compiler.types.type_infer.inference_expr_calls.*
 use compiler.types.type_infer.inference_expr_ops.*
 use compiler.types.type_infer.inference_effects.*
 use compiler.types.type_infer.traits.*
-use compiler.driver.hir_typecheck_consumer_v1.{collect_module_fn_value_receipt_v1}
+use compiler.driver.driver_typecheck_severity.{TypecheckPassSeverity}
+use compiler.driver.hir_typecheck_consumer_v1.{collect_module_fn_value_receipt_v1, collect_module_typecheck_receipt_v1}
 
-fn befr_fn_value_errors(src: text) -> i64:
+fn befr_lower(src: text) -> HirModule:
     val saved = env_get("SIMPLE_BOOTSTRAP") ?? ""
     env_set("SIMPLE_BOOTSTRAP", "1")
     val module = parse_full_frontend(src, "befr.spl", "befr.spl", Logger(level: 0))
     var hl = HirLowering.with_filename("befr.spl")
     val hir = hl.lower_module(module)
     env_set("SIMPLE_BOOTSTRAP", saved)
+    hir
+
+fn befr_fn_value_errors(src: text) -> i64:
+    val hir = befr_lower(src)
     var n = 0
     for e in collect_module_fn_value_receipt_v1("befr", hir).errors:
         if e.contains("E-TYPE-FN-VALUE"):
+            n = n + 1
+    n
+
+fn befr_optional_return_errors(hir: HirModule) -> i64:
+    var n = 0
+    for e in collect_module_typecheck_receipt_v1("befr", hir, TypecheckPassSeverity.Advisory).errors:
+        if e.contains("cannot satisfy the non-optional return type"):
             n = n + 1
     n
 
@@ -63,3 +76,15 @@ describe "bootstrap-erased fn return vs the E-TYPE-FN-VALUE gate":
         # @capture(statistics): E-TYPE-FN-VALUE error count for the written return
         step("Count the gate errors")
         expect(befr_fn_value_errors(src)).to_equal(1)  # oracle: the gate's original incident class
+
+    it "checks explicit optional returns against the declaration while retaining the i64 ABI":
+        val hir = befr_lower("pub fn recover(value: i64) -> i64?:\n    if value < 0:\n        return None\n    return Some(value)\n")
+        val function = hir.functions.values()[0]
+        expect(function.return_type.kind).to_equal(HirTypeKind.Int(64, true))
+        val receipt = collect_module_typecheck_receipt_v1("befr", hir, TypecheckPassSeverity.Advisory)
+        expect(receipt.errors.len()).to_equal(0)
+        expect(hir.functions[function.symbol].return_type.kind).to_equal(HirTypeKind.Int(64, true))
+
+    it "keeps advisory checking mandatory for a genuinely non-optional declaration":
+        val hir = befr_lower("pub fn recover(value: i64) -> i64:\n    if value < 0:\n        return None\n    return value\n")
+        expect(befr_optional_return_errors(hir)).to_equal(1)

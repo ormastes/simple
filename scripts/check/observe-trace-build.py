@@ -20,7 +20,7 @@ SHELLS = {"sh", "bash", "dash", "ash", "ksh", "zsh", "busybox"}
 CALLS = "execve,execveat,open,openat,openat2,creat,clone,clone3,fork,vfork,exit,exit_group"
 CALL_NAMES = frozenset(CALLS.split(","))
 QUOTED = r'"(?:[^"\\]|\\.)*"'
-RETURN = re.compile(r"\) += (-?\d+)(?:<(.+)>)?(?: .*)?$")
+RETURN = re.compile(r"\) += (?:(\d+)(?:<(.+)>)?|(-1) [A-Z][A-Z0-9_]+ \([^()\n]*\))$")
 TERMINAL = re.compile(r"\+\+\+ (?:exited with (\d+)|killed by (SIG[A-Z0-9]+)(?: \(core dumped\))?) \+\+\+")
 RESUMED = re.compile(r"<\.\.\. (\w+) resumed>(.*)")
 
@@ -104,9 +104,10 @@ def scan(path):
         if name in {"exit", "exit_group"}:
             require(line.endswith("= ?"), f"malformed exit: {path.name}")
             continue
-        result = RETURN.search(line)
+        masked = re.sub(QUOTED, lambda m: '"' + " " * (len(m[0]) - 2) + '"', line)
+        result = RETURN.search(masked)
         require(result is not None, f"unknown syscall outcome: {path.name}")
-        value = int(result[1])
+        value = int(result[1] if result[1] is not None else result[3])
         if value < 0:
             continue
         if name in {"clone", "clone3", "fork", "vfork"}:
@@ -117,16 +118,30 @@ def scan(path):
             if initial_exec is None and name == "execve":
                 initial_exec = re.match(r"execve\((" + QUOTED + r"),", line)[1][1:-1]
         elif name != "creat":
-            args = re.sub(QUOTED, '""', line[:result.start()])
-            flags = re.findall(r"(?:,\s*|flags=)O_(RDONLY|RDWR|WRONLY|PATH)\b", args)
-            require(len(flags) == 1, f"ambiguous open flags: {path.name}")
-            if flags[0] in {"RDONLY", "RDWR"}:
-                fd = result[2]
+            head = masked[:result.start()]
+            if name == "open":
+                flag_match = re.match(r'open\(" *",\s*([A-Za-z0-9_|]+)', head)
+            else:
+                flag_match = re.match(
+                    r'openat2?\((?:\d+<[^<>]+>|AT_FDCWD(?:<[^<>]+>)?|[^,()]+),\s*" *",\s*(?:\{flags=)?([A-Za-z0-9_|]+)',
+                    head,
+                )
+            require(flag_match is not None, f"ambiguous open flags: {path.name}")
+            flag_parts = set(flag_match[1].split("|"))
+            access = flag_parts & {"O_RDONLY", "O_RDWR", "O_WRONLY"}
+            require(len(access) == 1 or ("O_PATH" in flag_parts and len(access) <= 1),
+                    f"ambiguous open flags: {path.name}")
+            if "O_PATH" not in flag_parts and access <= {"O_RDONLY", "O_RDWR"}:
+                fd = line[result.start(2):result.end(2)] if result[2] is not None else None
                 require(fd is not None, f"unresolved open descriptor: {path.name}")
                 require("\\" not in fd, f"ambiguous escaped open descriptor: {path.name}")
                 opens += fd.endswith((".md", ".markdown", ".md (deleted)", ".markdown (deleted)"))
     require(pending is None, f"unterminated syscall: {path.name}")
-    status = int(terminal[1]) if terminal[1] is not None else -signal.Signals[terminal[2]].value
+    if terminal[1] is not None:
+        status = int(terminal[1])
+    else:
+        require(terminal[2] in signal.Signals.__members__, f"unknown signal: {path.name}")
+        status = -signal.Signals[terminal[2]].value
     return children, execs, opens, status, initial_exec
 
 

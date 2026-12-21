@@ -47,15 +47,17 @@ be reproduced directly against the temp workspace fixture.
 
 use std.spec.{describe, it, expect, step}
 use std.env.{env_get}
+use std.common.crypto.sha256.{sha256_text}
 use std.io.file_ops.{secure_temp_dir}
 use std.io.dir_ops.{dir_remove_all}
-use std.io_runtime.{file_exists, file_write, read_file_text_result, dir_create_all}
+use std.io_runtime.{file_exists, file_write, read_file_text_result, dir_create_all, dir_list_optional}
 use std.process.{run}
 use std.nogc_sync_mut.database.core.{SdnDatabase}
 use std.nogc_sync_mut.database.csm_seal.{csm_verify, csm_write_sealed, CSM_OK}
 use std.nogc_sync_mut.database.bug.{
     Bug, BugSeverity, BugStatus, create_bug_database, load_bug_database_checked, bug_shard_dir
 }
+use std.common.database.tracking_policy_v2.{TrackingReceiptOutcome}
 use std.common.database.tracking_taxonomy.{
     TrackingKind, tracking_applicability_to_text, tracking_component_to_text,
     tracking_confidence_to_text
@@ -204,9 +206,14 @@ describe "Tracking Database v2 end-to-end CLI workflow":
         expect(dry_bad_out + dry_bad_err).to_contain("refused_wrong_route")
 
         step("Record valid LLVM AOT passing receipt, confirm close --dry-run and close succeed, and inspect explanation")
+        val fix_sha = "8493193ec5f9b9887391ffb03d1f4f155f4096f6"
+        val fix_evidence = root + "/llvm-fix.log"
+        val fix_log = "fixture: four LLVM checks passed\n"
+        val fix_digest = sha256_text(fix_log)
+        expect(file_write(fix_evidence, fix_log)).to_equal(true)
         val (v_ok_code, _vo_out, _vo_err) = run_tracking_cli(
             repo,
-            "verify --root=\"" + root + "\" --tracker=bug bug_sys_common --criterion=crit_llvm --receipt=rec_llvm --result=pass --executed=4 --env=linux-x86_64 --mode=aot --backend=llvm --stage=stage2 --source-sha=abc1234 --evidence=build/llvm.log"
+            "verify --root=\"" + root + "\" --tracker=bug bug_sys_common --criterion=crit_llvm --receipt=rec_llvm --result=pass --executed=4 --env=linux-x86_64 --mode=aot --backend=llvm --stage=stage2 --source-sha=" + fix_sha + " --artifact=" + fix_digest + " --evidence=\"" + fix_evidence + "\""
         )
         expect(v_ok_code).to_equal(0)
 
@@ -252,6 +259,72 @@ describe "Tracking Database v2 end-to-end CLI workflow":
         expect(read_acceptance_in_db(merged_bug.db, TrackingKind.Bug, "bug_sys_common").len()).to_equal(1)
         expect(read_receipts_in_db(merged_bug.db, TrackingKind.Bug, "bug_sys_common").len()).to_equal(2)
         expect(read_disposition_in_db(merged_bug.db, TrackingKind.Bug, "bug_sys_common").unwrap().decision_ref).to_equal("pr-101")
+
+        step("Retain the closed bug's prior fix evidence and refuse closure after a contradictory failure receipt")
+        val failing_sha = "578374c56e9e6de27a218a003737c9ba3317ef67"
+        val counterexample = run("/bin/sh", ["-c", "printf 'fixture: expected 7, observed 8\\n'; test 8 = 7"])
+        expect(counterexample.exit_code).to_equal(1)
+        expect(counterexample.stdout).to_equal("fixture: expected 7, observed 8\n")
+        val failing_evidence = root + "/llvm-counterexample.log"
+        val failing_digest = sha256_text(counterexample.stdout)
+        expect(file_write(failing_evidence, counterexample.stdout)).to_equal(true)
+        val (fail_code, fail_out, fail_err) = run_tracking_cli(
+            repo,
+            "verify --root=\"" + root + "\" --tracker=bug bug_sys_common --criterion=crit_llvm --receipt=rec_llvm_counterexample --result=fail --executed=1 --env=linux-x86_64 --mode=aot --backend=llvm --stage=stage2 --source-sha=" + failing_sha + " --artifact=" + failing_digest + " --evidence=\"" + failing_evidence + "\""
+        )
+        expect(fail_code).to_equal(0)
+        expect(fail_out + fail_err).to_contain("status unchanged")
+        val shard_dir = bug_shard_dir(bug_path)
+        val bug_shard = shard_dir + "/bug_sys_common.sdn"
+        val shard_after_append = read_text(bug_shard)
+        expect(csm_verify(bug_shard, shard_after_append).state).to_equal(CSM_OK)
+        var seal_path = ""
+        for name in dir_list_optional(shard_dir).unwrap():
+            if name.starts_with("bug_sys_common.") and name.ends_with(".csm"):
+                seal_path = shard_dir + "/" + name
+        expect(seal_path != "").to_equal(true)
+        val seal_after_append = read_text(seal_path)
+        expect(seal_after_append != "").to_equal(true)
+
+        val close_args = "close --root=\"" + root + "\" --tracker=bug bug_sys_common --receipt=rec_llvm --format=json"
+        val (refusal_code, refusal_out, refusal_err) = run_tracking_cli(repo, close_args + " --dry-run")
+        expect(refusal_code).to_equal(1)
+        expect(refusal_out + refusal_err).to_contain("refused_contradictory_failure")
+        expect(refusal_out + refusal_err).to_contain("rec_llvm_counterexample")
+        val (close_again_code, close_again_out, close_again_err) = run_tracking_cli(repo, close_args)
+        expect(close_again_code).to_equal(1)
+        expect(close_again_out + close_again_err).to_contain("refused_contradictory_failure")
+        expect(read_text(bug_shard)).to_equal(shard_after_append)
+        expect(read_text(seal_path)).to_equal(seal_after_append)
+        expect(csm_verify(bug_shard, read_text(bug_shard)).state).to_equal(CSM_OK)
+        val after_failure = load_bug_database_checked(bug_path).unwrap()
+        expect(after_failure.get_bug("bug_sys_common").unwrap().status).to_equal(BugStatus.Closed)
+        val disposition = read_disposition_in_db(after_failure.db, TrackingKind.Bug, "bug_sys_common").unwrap()
+        expect(disposition.decision_ref).to_equal("pr-101")
+        expect(disposition.accepted_receipt_set).to_equal("rec_llvm")
+        expect(read_text(bug_path)).to_equal(frozen_bug_before)
+        val receipts = read_receipts_in_db(after_failure.db, TrackingKind.Bug, "bug_sys_common")
+        expect(receipts.len()).to_equal(3)
+        var saw_fix = false
+        var saw_failure = false
+        for receipt in receipts:
+            if receipt.receipt_id == "rec_llvm":
+                saw_fix = true
+                expect(receipt.result).to_equal(TrackingReceiptOutcome.Pass)
+                expect(receipt.source_sha).to_equal(fix_sha)
+                expect(receipt.artifact_digest).to_equal(fix_digest)
+                expect(receipt.evidence_ref).to_equal(fix_evidence)
+                expect(sha256_text(read_text(receipt.evidence_ref))).to_equal(receipt.artifact_digest)
+            elif receipt.receipt_id == "rec_llvm_counterexample":
+                saw_failure = true
+                expect(receipt.result).to_equal(TrackingReceiptOutcome.Fail)
+                expect(receipt.source_sha).to_equal(failing_sha)
+                expect(receipt.artifact_digest).to_equal(failing_digest)
+                expect(receipt.evidence_ref).to_equal(failing_evidence)
+                expect(receipt.executed_count).to_equal(1)
+                expect(sha256_text(read_text(receipt.evidence_ref))).to_equal(receipt.artifact_digest)
+        expect(saw_fix).to_equal(true)
+        expect(saw_failure).to_equal(true)
 
         val loaded_todo = SdnDatabase.load(todo_path).unwrap()
         val todo_cls = effective_classification_in_db(loaded_todo, TODO_CLASSIFICATION_TABLE, "todo_id", "10").unwrap()

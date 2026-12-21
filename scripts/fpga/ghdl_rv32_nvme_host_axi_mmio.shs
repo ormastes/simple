@@ -1,21 +1,92 @@
 #!/bin/sh
 # Host-driven H1 endpoint proof with a testbench-modeled firmware response.
+# NVME_OPCODE_SWEEP=1 selects all 256 opaque opcode bytes on the admin ring.
+# NVME_AXI_FAULTS=1 selects AXI fault and reset-recovery cases.
+# Each opt-in mode saves sim.log and sim.ghw in a separate build/ghdl directory.
 set -eu
 
 ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
 RTL_DIR="$ROOT_DIR/examples/09_embedded/fpga_riscv/rtl"
 WORK_DIR="$ROOT_DIR/build/ghdl/rv32_nvme_host_axi_mmio"
+SWEEP="${NVME_OPCODE_SWEEP:-0}"
+FAULTS="${NVME_AXI_FAULTS:-0}"
+STOP_TIME=5ms
+set --
+case "$SWEEP:$FAULTS" in
+    0:0) ;;
+    1:0)
+        WORK_DIR="${WORK_DIR}_opcode_sweep"
+        STOP_TIME=1ms
+        set -- -gSWEEP_OPCODES=true "--wave=$WORK_DIR/sim.ghw"
+        ;;
+    0:1)
+        WORK_DIR="${WORK_DIR}_axi_faults"
+        STOP_TIME=100us
+        set -- -gAXI_FAULTS=true "--wave=$WORK_DIR/sim.ghw"
+        ;;
+    *) echo "ERROR: select at most one of NVME_OPCODE_SWEEP=1 and NVME_AXI_FAULTS=1"; exit 1 ;;
+esac
 
 command -v ghdl >/dev/null 2>&1 || { echo "FAIL: ghdl not found"; exit 1; }
 mkdir -p "$WORK_DIR"
 rm -f "$WORK_DIR"/*.cf
+if [ "$SWEEP" -eq 1 ] || [ "$FAULTS" -eq 1 ]; then
+    rm -f "$WORK_DIR/sim.log" "$WORK_DIR/sim.ghw"
+fi
 
 ghdl -a --std=08 --workdir="$WORK_DIR" \
     "$RTL_DIR/rv32_nvme_axi.vhd" \
     "$RTL_DIR/tb_rv32_nvme_host_axi_mmio.vhd"
 ghdl -e --std=08 --workdir="$WORK_DIR" tb_rv32_nvme_host_axi_mmio
 ghdl -r --std=08 --workdir="$WORK_DIR" tb_rv32_nvme_host_axi_mmio \
-    --assert-level=error --stop-time=5ms > "$WORK_DIR/sim.log" 2>&1
+    "$@" --assert-level=error "--stop-time=$STOP_TIME" > "$WORK_DIR/sim.log" 2>&1
+
+if [ "$SWEEP" -eq 1 ]; then
+    # Each record follows exact mailbox, completion DMA and IRQ assertions in RTL simulation.
+    awk '
+        /RV32_NVME_OPCODE_TRANSPORT/ {
+            sub(/^.*RV32_NVME_OPCODE_TRANSPORT /, "")
+            if ($0 != sprintf("opcode=%d dw0=%04X00%02X", count, 20480 + count, count)) bad = 1
+            count++
+        }
+        /RV32_NVME_OPCODE_SWEEP_PASS cases=256$/ { complete++ }
+        END { exit (bad || count != 256 || complete != 1) }
+    ' "$WORK_DIR/sim.log" || {
+        echo "STATUS: FAIL rv32-nvme-host-axi-opcode-sweep (incomplete or invalid transport records)"
+        exit 1
+    }
+    echo "STATUS: PASS rv32-nvme-host-axi-opcode-sweep cases=256 firmware=mocked"
+    exit 0
+fi
+
+if [ "$FAULTS" -eq 1 ]; then
+    test -s "$WORK_DIR/sim.ghw" || {
+        echo "STATUS: FAIL rv32-nvme-host-axi-faults (missing waveform)"
+        exit 1
+    }
+    awk '
+        BEGIN {
+            expected[0] = "read_slverr"
+            expected[1] = "read_without_last"
+            expected[2] = "write_slverr"
+        }
+        /RV32_NVME_AXI_FAULT_PASS/ {
+            sub(/^.*RV32_NVME_AXI_FAULT_PASS case=/, "")
+            if (complete || $0 != expected[count + 0]) bad = 1
+            count++
+        }
+        /RV32_NVME_AXI_FAULTS_PASS cases=3$/ {
+            if (count != 3) bad = 1
+            complete++
+        }
+        END { exit (bad || count != 3 || complete != 1) }
+    ' "$WORK_DIR/sim.log" || {
+        echo "STATUS: FAIL rv32-nvme-host-axi-faults (incomplete or invalid fault records)"
+        exit 1
+    }
+    echo "STATUS: PASS rv32-nvme-host-axi-faults cases=3 firmware=mocked"
+    exit 0
+fi
 
 grep -q "RV32_NVME_HOST_AXI_PASS" "$WORK_DIR/sim.log" || {
     tail -40 "$WORK_DIR/sim.log"
