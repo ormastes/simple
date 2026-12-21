@@ -131,6 +131,8 @@ test('rejects absent, prefix-only, wrong-ref, and ambiguous caches', () => {
         data => { data.cache.version = null; },
         data => { data.cache.created_at = '2026-12-21T04:43:53Z'; },
         data => { data.cacheItems.push({ ...data.cache, ref: 'refs/heads/main' }); },
+        data => { data.cacheItems.push({ ...data.cache, key: key.toUpperCase() }); },
+        data => { data.cache.key = key.toUpperCase(); },
     ]) {
         const data = fixture();
         tweak(data);

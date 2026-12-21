@@ -81,13 +81,13 @@ function discover(api, context) {
     const key = 'phase-ladder-cache-v1-' + lane + '-' + inputHash + '-' + runId + '-r2-1';
     const query = new URLSearchParams({ key, per_page: '100' });
     const caches = api(prefix + '/actions/caches?' + query, true).flatMap(page => page.actions_caches);
-    const cache = one(caches, item => item.key === key, 'exact prior rung 2 cache');
+    const cache = one(caches, item => typeof item.key === 'string' && item.key.toLowerCase() === key.toLowerCase(), 'exact prior rung 2 cache');
     const save = one(r2.steps, step => step.name === 'Save incremental build cache', 'prior cache save');
     const start = Date.parse(save.started_at);
     const end = Date.parse(save.completed_at);
     const created = Date.parse(cache.created_at);
     // Job step timestamps have second granularity, unlike cache creation.
-    requireThat(cache.ref === ref && id(cache.id) && sha256(cache.version) && id(cache.size_in_bytes)
+    requireThat(cache.key === key && cache.ref === ref && id(cache.id) && sha256(cache.version) && id(cache.size_in_bytes)
         && created >= start && created < end + 1000, 'invalid prior cache metadata or save time');
     return { ...receiptArtifact(api, prefix, runId, repo.id, run.head_sha), repoId: repo.id, key, cache };
 }
