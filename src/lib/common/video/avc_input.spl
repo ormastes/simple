@@ -36,6 +36,11 @@ pub enum AvcInputError:
     InvalidNalLength
     ForbiddenHeaderBit
     UnsupportedNalUnitType
+    InvalidEmulationPreventionByte
+    MissingEmulationPreventionByte
+    InvalidBitOffset
+    TruncatedGolombCode
+    GolombCodeTooWide
 
 pub fn avc_parse_length_prefixed_sample(
     sample: [u8],
@@ -87,3 +92,79 @@ pub fn avc_parse_length_prefixed_sample(
         ))
         cursor = end
     Ok(units)
+
+pub fn avc_unescape_rbsp(ebsp: [u8], limit: AvcSampleByteLimit) -> Result<[u8], AvcInputError>:
+    """Remove emulation-prevention bytes from an AVC NAL payload after its header."""
+    if limit.value < 0:
+        return Err(AvcInputError.InvalidBudget)
+    if ebsp.len() > limit.value:
+        return Err(AvcInputError.SampleByteLimitExceeded)
+    var rbsp: [u8] = []
+    var zeros: i64 = 0
+    var cursor: i64 = 0
+    while cursor < ebsp.len():
+        val byte = ebsp[cursor]
+        if zeros == 2 and byte <= 3u8:
+            if byte != 3u8:
+                return Err(AvcInputError.MissingEmulationPreventionByte)
+            # A terminal marker can encode the trailing cabac_zero_word.
+            if ebsp.len() - cursor >= 2 and ebsp[cursor + 1] > 3u8:
+                return Err(AvcInputError.InvalidEmulationPreventionByte)
+            zeros = 0
+        else:
+            rbsp.push(byte)
+            if byte == 0u8:
+                zeros = zeros + 1
+            else:
+                zeros = 0
+        cursor = cursor + 1
+    Ok(rbsp)
+
+pub struct AvcRbspBitOffset:
+    value: i64
+
+pub struct AvcUnsignedGolombValue:
+    value: i64
+
+pub struct AvcUnsignedGolomb:
+    code: AvcUnsignedGolombValue
+    next_bit: AvcRbspBitOffset
+
+fn _avc_rbsp_bit(rbsp: [u8], offset: i64) -> Result<i64, AvcInputError>:
+    val byte_index = offset / 8
+    if byte_index >= rbsp.len():
+        return Err(AvcInputError.TruncatedGolombCode)
+    val shift = 7 - offset % 8
+    Ok(((rbsp[byte_index] as i64) >> shift) & 1)
+
+pub fn avc_read_unsigned_golomb(
+    rbsp: [u8],
+    start: AvcRbspBitOffset
+) -> Result<AvcUnsignedGolomb, AvcInputError>:
+    """Read a ue(v) code with at most 31 leading zero bits."""
+    val max_code_bits: i64 = 63
+    if start.value < 0 or start.value > 9223372036854775807 - max_code_bits:
+        return Err(AvcInputError.InvalidBitOffset)
+    var cursor = start.value
+    var leading_zeros: i64 = 0
+    var prefix_done = false
+    while not prefix_done:
+        val bit = _avc_rbsp_bit(rbsp, cursor)
+        if val Err(error) = bit:
+            return Err(error)
+        cursor = cursor + 1
+        prefix_done = bit.unwrap() == 1
+        if not prefix_done:
+            leading_zeros = leading_zeros + 1
+            if leading_zeros > 31:
+                return Err(AvcInputError.GolombCodeTooWide)
+    var code: i64 = 1
+    var remaining = leading_zeros
+    while remaining > 0:
+        val bit = _avc_rbsp_bit(rbsp, cursor)
+        if val Err(error) = bit:
+            return Err(error)
+        code = (code << 1) | bit.unwrap()
+        cursor = cursor + 1
+        remaining = remaining - 1
+    Ok(AvcUnsignedGolomb(code: AvcUnsignedGolombValue(value: code - 1), next_bit: AvcRbspBitOffset(value: cursor)))

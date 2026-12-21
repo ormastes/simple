@@ -1,5 +1,8 @@
 use std.spec.{describe, it, expect}
-use std.common.audio.aac_lc_config.{AacLcChannels, AacLcConfigError, aac_lc_parse_audio_specific_config}
+use std.common.audio.aac_lc_config.{
+    AacLcAdtsError, AacLcChannels, AacLcConfigError,
+    aac_lc_parse_adts_frame, aac_lc_parse_audio_specific_config
+}
 
 describe "AAC-LC AudioSpecificConfig":
     it "reads 44.1 kHz stereo and 48 kHz mono":
@@ -17,3 +20,19 @@ describe "AAC-LC AudioSpecificConfig":
         expect(aac_lc_parse_audio_specific_config([0x12u8, 0u8]).unwrap_err() == AacLcConfigError.UnsupportedChannelLayout).to_equal(true)
         expect(aac_lc_parse_audio_specific_config([0x12u8, 0x14u8]).unwrap_err() == AacLcConfigError.UnsupportedFrameConfig).to_equal(true)
         expect(aac_lc_parse_audio_specific_config([0x12u8, 0x10u8, 0u8]).unwrap_err() == AacLcConfigError.UnsupportedFrameConfig).to_equal(true)
+
+describe "AAC-LC ADTS frame boundaries":
+    it "reads a complete frame without consuming trailing bytes":
+        val bytes: [u8] = [0xffu8, 0xf1u8, 0x50u8, 0x80u8, 1u8, 0x3fu8, 0xfcu8, 0xe0u8, 0u8, 0xffu8]
+        val frame = aac_lc_parse_adts_frame(bytes).unwrap()
+        expect(frame.config.sample_rate.hz).to_equal(44100)
+        expect(frame.config.channels == AacLcChannels.Stereo).to_equal(true)
+        expect(frame.header_length.value).to_equal(7)
+        expect(frame.frame_length.value).to_equal(9)
+
+    it "rejects truncated frames, malformed headers, CRC, and multiple blocks":
+        expect(aac_lc_parse_adts_frame([0xffu8, 0xf1u8, 0x50u8, 0x80u8, 1u8, 0x3fu8, 0xfcu8]).unwrap_err() == AacLcAdtsError.Truncated).to_equal(true)
+        expect(aac_lc_parse_adts_frame([0xffu8, 0xf3u8, 0x50u8, 0x80u8, 1u8, 0x3fu8, 0xfcu8, 0u8, 0u8]).unwrap_err() == AacLcAdtsError.InvalidSyncOrLayer).to_equal(true)
+        expect(aac_lc_parse_adts_frame([0xffu8, 0xf1u8, 0x50u8, 0x80u8, 0u8, 0xffu8, 0xfcu8]).unwrap_err() == AacLcAdtsError.InvalidFrameLength).to_equal(true)
+        expect(aac_lc_parse_adts_frame([0xffu8, 0xf0u8, 0x50u8, 0x80u8, 1u8, 0x3fu8, 0xfcu8, 0u8, 0u8]).unwrap_err() == AacLcAdtsError.UnsupportedTransport).to_equal(true)
+        expect(aac_lc_parse_adts_frame([0xffu8, 0xf1u8, 0x50u8, 0x80u8, 1u8, 0x3fu8, 0xfdu8, 0u8, 0u8]).unwrap_err() == AacLcAdtsError.UnsupportedTransport).to_equal(true)
