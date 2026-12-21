@@ -7,7 +7,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
-const { LANES, createFreshLane, pinSimulationElf, pinSimulationTools, verifyAxiCheckpoints, verifyLaneEvidence, ghdlRuntimeInventory, pinGhdlRuntime, encodeSimulationReceipt } =
+const { LANES, SERVICE_LANE, createFreshLane, pinSimulationElf, pinSimulationTools, verifyAxiCheckpoints, verifyLaneEvidence, ghdlRuntimeInventory, pinGhdlRuntime, encodeSimulationReceipt, encodeResidentServiceReceipt } =
     require('../rv32-nand-simulation.cjs');
 
 function scratch(t) {
@@ -24,6 +24,52 @@ function write(root, name, text) {
 }
 
 const EXACT = LANES[0];
+
+test('managed resident-service evidence binds the staged ELF, explicit wrapper success and raw status', t => {
+    const root = scratch(t);
+    const stagedLocation = path.dirname(SERVICE_LANE.log);
+    const elf = write(root, path.join(stagedLocation, 'firmware.elf'), 'unused fixture bytes');
+    const digest = createHash('sha256').update(fs.readFileSync(elf)).digest('hex');
+    const correct = digest + '  ' + elf + '\n';
+    const marker = 'STATUS: PASS rv32-nvme-fw-in-loop firmware=real transport=axi-ram\n';
+    write(root, 'wrapper.log', marker);
+    write(root, 'wrapper.exit', '0\n');
+    write(root, 'ghdl-phases.txt', '-a 0\n-e 0\n-r 0\n');
+    write(root, SERVICE_LANE.log, 'text fixture; real service terminal validation belongs to the pinned wrapper\n');
+    write(root, SERVICE_LANE.status, '0\n');
+    write(root, path.join(stagedLocation, 'firmware.sha256'), correct);
+    const verify = () => verifyLaneEvidence(SERVICE_LANE, root, 0, undefined, digest);
+    assert.ok(verify().evidence.find(({ file }) => file === SERVICE_LANE.status));
+    assert.ok(verify().evidence.find(({ file }) => file === path.join(stagedLocation, 'firmware.sha256')));
+    assert.throws(() => verifyLaneEvidence(SERVICE_LANE, root, 37, undefined, digest), /nonzero/);
+    write(root, SERVICE_LANE.status, '37\n');
+    assert.throws(verify, /simulator status/);
+    write(root, SERVICE_LANE.status, '0\n');
+    write(root, 'wrapper.log', marker + marker);
+    assert.throws(verify, /repeated resident-service/);
+    write(root, 'wrapper.log', marker);
+    write(root, path.join(stagedLocation, 'firmware.sha256'), correct.replace('firmware.elf', 'different.elf'));
+    assert.throws(verify, /staged firmware/);
+    write(root, path.join(stagedLocation, 'firmware.sha256'), correct);
+    fs.appendFileSync(elf, ' changed');
+    assert.throws(verify, /SHA-256 mismatch/);
+});
+
+test('managed resident-service receipt describes the one verified service lane only', () => {
+    const sha = '1'.repeat(64);
+    const result = {
+        backend: 'GHDL', version_sha256: sha, config_sha256: sha, runtime: { path: '/runtime', digest: sha },
+        launcher_sha256: sha, timeout_seconds_per_lane: 180,
+        rows: [{ lane: SERVICE_LANE.id, wrapper_exit: 0, elf_sha256: sha, argv: [], settings: {}, inputs: [], evidence: [] }],
+    };
+    const output = encodeResidentServiceReceipt('a'.repeat(40), sha, {}, { task_receipt: sha }, result);
+    assert.match(output, /^format: "rv32-resident-service-ghdl-simulation-v1"$/m);
+    assert.match(output, /^executed_count: 1$/m);
+    assert.match(output, /^profile: "resident-service"$/m);
+    assert.match(output, new RegExp('task_receipt: "' + sha + '"'));
+    result.rows[0].lane = LANES[0].id;
+    assert.throws(() => encodeResidentServiceReceipt('a'.repeat(40), sha, {}, {}, result), /one verified resident-service/);
+});
 
 function wrapperTextFixture(root) {
     write(root, 'wrapper.log', '  Full NAND testbench watchdog: 15 ms\nSTATUS: PASS ghdl-rv32-nvme-fw (text fixture)\n');

@@ -642,6 +642,8 @@ assert((absent ?? 0) == 0)
 
 ## Traits
 
+This excerpt illustrates multiple trait bounds.
+
 ```simple:skip
 trait Serializable:
     fn serialize() -> text
@@ -652,6 +654,34 @@ trait Comparable:
 # Multiple trait bounds
 fn process<T: Serializable & Comparable>(item: T):
     val json = item.serialize()
+```
+
+### Default trait methods
+
+The interpreter example calls two inherited defaults and an override on a
+concrete receiver. Execution on the admitted release candidate is pending.
+[Trait default dispatch SSpec](../../../test/01_unit/compiler/traits/default_trait_dispatch_spec.spl)
+
+```simple:tag=example-trait-default-dispatch
+trait ThreeMethods:
+    fn m1() -> text:
+        "default-m1"
+    fn m2() -> text:
+        "default-m2"
+    fn m3() -> text:
+        "default-m3"
+
+struct DispatchTarget:
+    n: i64
+
+impl ThreeMethods for DispatchTarget:
+    fn m3() -> text:
+        "override-m3"
+
+val t = DispatchTarget(n: 1)
+assert(t.m1() == "default-m1")
+assert(t.m2() == "default-m2")
+assert(t.m3() == "override-m3")
 ```
 
 ---

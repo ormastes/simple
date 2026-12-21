@@ -890,3 +890,20 @@ The single-owner boot allocator checks the entire requested range and remaining 
 Use `sh scripts/check/check-simpleos-arm64-fat32-reject.shs` to exercise six rejection cases on scratch images. The kernel requires both FAT copies to indicate clean shutdown and no recorded hard error. It also checks the BIOS parameter block, conflicting directory entries, writable media and device flush support. Each rejection must leave the next descriptor slot available and the complete disk unchanged. Passing a single case name selects one boot. Supported names are `dirty`, `hard-error`, `alias`, `bpb`, `readonly` and `no-flush`.
 
 Use `sh scripts/check/check-simpleos-arm64-fd-flags.shs` to check descriptor flags through the EL0 syscall vector. The boot table initializes `FD_CLOEXEC` from `O_CLOEXEC`. `F_GETFD` and `F_SETFD` act on one descriptor independently of `F_GETFL`. Close clears the slot. This check covers flag storage only. The standalone boot launcher has no process-image replacement step that consumes the flag.
+
+## ARM64 VirtIO network buffers
+
+Run `sh scripts/check/check-simpleos-arm64-virtio-net-dhcp.shs --arp-array`
+to check the Simple runtime array interface. The 1 GiB ARM64 guest creates a
+42-byte request in tagged array slots, polls an empty queue, then checks the
+gateway reply for both Ethernet addresses, ARP reply fields and IPv4 addresses.
+The guest uses QEMU user networking with a guest address of `10.0.2.15` and a
+gateway at `10.0.2.2`. Omit the flag to exercise DHCP with packed C buffers.
+The runner uses Clang when available and otherwise uses AArch64 Linux GCC.
+Set `QEMU_SYSTEM_AARCH64` to select the emulator.
+
+Use `send_frame_bytes` and `recv_frame_bytes_poll` for Simple byte arrays.
+The ARM64 queue copies convert each tagged slot directly to or from a wire byte.
+The raw-address entry points retain their packed buffer contract. The C guests
+exercise the runtime and device. Boot `virtio_net_probe_entry.spl` separately
+to verify the Simple compiler's array calling convention and packet parser.

@@ -124,10 +124,13 @@ selftest() {
     trap 'rm -rf "$fixdir"' EXIT
     mkdir -p "$fixdir/pkg"
     printf 'pub struct A:\n    id: i64\n' > "$fixdir/pkg/types.spl"
-    host_symlink pkg "$fixdir/pkg_alias" && [ -L "$fixdir/pkg_alias" ] || {
-        echo 'selftest ERROR: could not create a real directory symlink'
-        return 1
-    }
+    # The alias case needs a host that can actually create symlinks (Git Bash
+    # without winsymlinks privilege cannot; a bare ln -s would silently copy
+    # and void the case). Skip just that case when unsupported.
+    alias_supported=1
+    if ! host_symlink pkg "$fixdir/pkg_alias" || [ ! -L "$fixdir/pkg_alias" ]; then
+        alias_supported=0
+    fi
 
     # 1. clean: one site, two DIFFERENT files -> PASS
     printf '[read] a.rs:1 %s/pkg/types.spl\n[read] a.rs:1 %s/pkg/other.spl\n' "$fixdir" "$fixdir" > "$fixdir/clean.trace"
@@ -136,9 +139,13 @@ selftest() {
     [ "$SCAN_READS" = "2" ] || { echo "selftest FAIL: clean trace counted $SCAN_READS reads, expected 2"; return 1; }
 
     # 2. symlink alias, one site -> FAIL (the real defect's exact shape)
+    if [ "$alias_supported" = 1 ]; then
     printf '[read] a.rs:1 %s/pkg/types.spl\n[read] a.rs:1 %s/pkg_alias/types.spl\n' "$fixdir" "$fixdir" > "$fixdir/alias.trace"
     scan "$fixdir/alias.trace" "$fixdir" >/dev/null
     [ "$SCAN_OFFENDERS" = "1" ] || { echo "selftest FAIL: symlink alias reported $SCAN_OFFENDERS offender(s), expected 1"; return 1; }
+    else
+    echo 'SKIP: host cannot create symlinks; skipping symlink-alias selftest case'
+    fi
 
     # 3. relative vs absolute spelling of one file, one site -> FAIL
     printf '[read] a.rs:1 %s/pkg/types.spl\n[read] a.rs:1 pkg/types.spl\n' "$fixdir" > "$fixdir/relabs.trace"
@@ -177,7 +184,9 @@ if ! selftest; then
     echo "ERROR — nothing was checked (selftest failed)"
     exit 2
 fi
-[ "${1:-}" = "--selftest" ] && { echo "PASS — 7 selftest fixture(s) checked, 0 failures"; exit 0; }
+_selftest_count=7
+[ "${alias_supported:-1}" = 1 ] || _selftest_count=6
+[ "${1:-}" = "--selftest" ] && { echo "PASS — $_selftest_count selftest fixture(s) checked, 0 failures"; exit 0; }
 
 cd "$repo_root" || { echo "ERROR — nothing was checked (cannot enter $repo_root)"; exit 2; }
 
