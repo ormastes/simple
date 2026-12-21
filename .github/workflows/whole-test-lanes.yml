@@ -43,6 +43,22 @@ on:
         required: false
         default: '3'
         type: string
+      actions_producer_run:
+        description: 'Protected Phase Ladder Actions run ID (optional, all four Actions fields required)'
+        required: false
+        type: string
+      actions_producer_attempt:
+        description: 'Exact Actions run attempt'
+        required: false
+        type: string
+      actions_producer_workflow_sha:
+        description: 'Exact protected Phase Ladder workflow revision'
+        required: false
+        type: string
+      actions_producer_source_sha:
+        description: 'Exact source revision built by the Actions producer'
+        required: false
+        type: string
   push:
     branches: ['release/**']
     paths:
@@ -60,6 +76,8 @@ on:
       - 'scripts/check/trace-queue-result.shs'
       - 'scripts/check/check-trace-queue-live-replays.shs'
       - 'scripts/check/resolve-whole-test-cli.shs'
+      - 'scripts/check/fetch-whole-test-actions-handoff.cjs'
+      - 'scripts/check/tests/whole-test-actions-handoff-test.cjs'
       - 'scripts/check/test-whole-test-cli-resolution.shs'
       - '.github/workflows/whole-test-lanes.yml'
 
@@ -103,6 +121,9 @@ jobs:
     if: ${{ github.event_name != 'workflow_dispatch' || inputs.lanes != 'typed-queue-controls' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
     outputs:
       cli_digest: ${{ steps.resolve.outputs.cli_digest }}
       runtime_digest: ${{ steps.resolve.outputs.runtime_digest }}
@@ -118,15 +139,18 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@v4
+      - name: Set up Node for Actions producer intake
+        uses: actions/setup-node@v4
         with:
           node-version: 20
+
       - name: Check archive tools
         run: command -v zip && command -v unzip
       - name: Check lane verdict and receipt handling
         run: |
           sh scripts/check/run-whole-test-lanes.shs --selftest
           sh scripts/check/test-whole-test-cli-resolution.shs
+          node --test scripts/check/tests/whole-test-actions-handoff-test.cjs
           node --test scripts/check/test-typed-queue-focused.cjs
 
       - name: Resolve or build single attested Phase 4 full CLI (Phase >= 3 floor)
@@ -136,6 +160,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REQUESTED_LANE: ${{ inputs.lanes }}
           COMPILER_PHASE_FLOOR: ${{ inputs.compiler_phase_floor || '3' }}
+          ACTIONS_PRODUCER_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.actions_producer_run || '' }}
+          ACTIONS_PRODUCER_ATTEMPT: ${{ github.event_name == 'workflow_dispatch' && inputs.actions_producer_attempt || '' }}
+          ACTIONS_PRODUCER_WORKFLOW_SHA: ${{ github.event_name == 'workflow_dispatch' && inputs.actions_producer_workflow_sha || '' }}
+          ACTIONS_PRODUCER_SOURCE_SHA: ${{ github.event_name == 'workflow_dispatch' && inputs.actions_producer_source_sha || '' }}
         run: |
           set -eu
           bundle_dir="$PWD/build/whole-test-lanes/p4-cli-bundle"
