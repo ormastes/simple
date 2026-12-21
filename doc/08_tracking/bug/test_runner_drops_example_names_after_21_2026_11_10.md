@@ -1,7 +1,7 @@
 # test_runner_drops_example_names_after_21_2026_11_10
 
 - Bug ID: `test_runner_drops_example_names_after_21_2026_11_10`
-- Status: VERIFICATION_PENDING
+- Status: CLOSED (P2)
 - Priority: P2
 - Canonical record: [doc/08_tracking/bug/db/test_runner_drops_example_names_after_21_2026_11_10.sdn](db/test_runner_drops_example_names_after_21_2026_11_10.sdn) (exact ID `test_runner_drops_example_names_after_21_2026_11_10`).
 - Source: [src/compiler_rust/compiler/src/interpreter_call/bdd.rs](../../../src/compiler_rust/compiler/src/interpreter_call/bdd.rs); historical source line `56`.
@@ -25,3 +25,11 @@ This is a registration index for the existing canonical record, not a new defect
 ## Coordinator CU-015 Gate (2026-12-19)
 
 Held at `verification_pending` (all L2 HEAD Rust `cargo test` receipts preserved): `check-bug-close-evidence.shs` requires two distinct passing `_spec.spl` files (`reproducer` + `prevention`) on a post-Dec-05 seed matching HEAD.
+
+## Verification 2026-12-21 (`wave-g2-seed-runner-vp`)
+
+- **Status:** `CLOSED (P2)` (`fixed` at `c23de26135515b4a9963467718abc1f849deb40d`, host `linux_aarch64_gb10`).
+- Phase 0 `cargo test -p simple-compiler --lib interpreter_call::bdd`: `14/14 PASS` (`0.00s`, `RC=0`), including `two_failing_expects_in_one_example_both_reported`, `huge_failure_message_is_bounded`, `failures_are_bounded_with_more_note`, `totals_accumulate_and_survive_count_reset`, `bdd_dsl_names_cover_builtin_arms`, and `serializes_authoritative_snapshot`.
+- Reproducer on `<tip-seed>` (`sha256:a9bafa3a887e5b404833def296a388fc7d18c2f382d51c12838879195aca476c`): `test/01_unit/compiler/mir/mir_lowering_new_spec.spl` `32/32 PASS` (`RC=0`, `277ms`).
+- Prevention spec added & verified on `<tip-seed>`: `test/01_unit/lib/test_runner/test_runner_bounded_failure_preserves_names_spec.spl` `2/2 PASS` (`RC=0`, `931ms`), verifying 36-example ASCII ~320 KB and multibyte UTF-8 ~491 KB failures truncate cleanly with `failure message truncated: ... bytes omitted]` while preserving all 36 example names.
+- Evidence report: [doc/08_tracking/evidence/wave_g2_seed_runner_vp_2026-12-21.md](../evidence/wave_g2_seed_runner_vp_2026-12-21.md).
