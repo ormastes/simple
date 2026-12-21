@@ -8,10 +8,23 @@
       if nvme_cq_drained(cq_head, cq_cid.length()) then (empty)
       else read at cq_head; cq_head += 1
   The scalar lemmas cover a single count. The CQ model below tracks all three
-  lengths at method boundaries, assuming successful pushes and no i64 overflow.
+  lengths at method boundaries, assuming successful pushes with representable lengths.
+  The signed cursor lemma checks that incrementing a head below its count cannot overflow.
   This is a handwritten model using Lean core and omega.
 -/
 set_option linter.unusedVariables false
+
+theorem cq_signed_head_increment (head count : BitVec 64) (ready : head.toInt < count.toInt) :
+    (head + 1#64).toInt = head.toInt + 1 ∧ head.toInt + 1 ≤ count.toInt := by
+  have next_le : head.toInt + 1 ≤ count.toInt := by omega
+  have lower := BitVec.le_toInt head
+  have upper := BitVec.toInt_lt (x := count)
+  refine ⟨?_, next_le⟩
+  calc
+    (head + 1#64).toInt = (BitVec.ofInt 64 (head.toInt + 1)).toInt := by
+      rw [BitVec.ofInt_add]
+      simp
+    _ = head.toInt + 1 := BitVec.toInt_ofInt_eq_self (by decide) (by omega) (by omega)
 
 -- A fresh head (0) is within [0, count] for any non-negative count.
 theorem head_init_in_range (count : Int) (h : 0 ≤ count) :

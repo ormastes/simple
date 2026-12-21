@@ -119,11 +119,16 @@ function compileSimulator(scope, argv, options, compiled) {
     if (!check) log('[file-worker] aggregate failure exit=1 failed_modules=1 blocked=; link blocked');
     return { status: 1 };
 }
-function focused(t, scope) {
+const capacityHelper = 'scripts/check/linux-delegated-capacity.cjs';
+const policyFile = 'linux-delegated-capacity.sdn';
+const delegatedOption = '--linux-delegated-cgroup';
+
+function focused(t, scope, delegated = false) {
     sandbox(t, root => {
         for (const name of [gate.SCRIPT, gate.GUARD, gate.FIXTURE, 'scripts/check/git-input-verifier.cjs', ...gate.API_INPUTS]) {
             copySource(root, name);
         }
+        if (delegated) copySource(root, capacityHelper);
         const sourceInputs = ['examples/09_embedded/simple_os/arch/common/boot/freestanding_value_registry_impl.h',
             'examples/09_embedded/simple_os/arch/common/simpleos_reclaim_heap.h',
             'src/compiler/70.backend/backend_plugin/abi/simple_backend_plugin_v1.h',
@@ -146,12 +151,19 @@ function focused(t, scope) {
             runtime: path.join(root, 'runtime'), memoryBytes: '1024',
         };
         args.compilerSha256 = gitGate.sha256File(args.compiler);
+        const delegation = path.join(root, 'fixture 30%');
+        if (delegated) {
+            fs.mkdirSync(delegation);
+            args['linux-delegated-cgroup'] = [delegation];
+        }
         let stage;
         const compiled = [];
         const stagedCommands = [];
         const mock = t.mock.method(child, 'spawnSync', (command, argv, options) => {
             if (command === args.writer) {
                 stage = argv[3];
+                assert.ok(!argv.includes(delegatedOption) && !argv.includes(delegation));
+                assert.ok(!fs.existsSync(path.join(stage, capacityHelper)));
                 assert.equal(fs.statSync(path.join(stage, 'runtime/deps/libspl_hosted_runtime.rlib')).isFile(), true);
                 assert.equal(fs.existsSync(path.join(stage, 'runtime/libsimple_native_all.a')), false);
                 assert.deepEqual(argv.slice(-4), [gate.SCRIPT, '--worker', '--case', scope]);
@@ -160,6 +172,9 @@ function focused(t, scope) {
                 fs.writeFileSync(argv[argv.indexOf('--manifest') + 1], 'job');
                 stagedCommands.push('writer');
                 return { status: 0 };
+            }
+            if (command === args.runner) {
+                assert.deepEqual(argv.slice(9), delegated ? [delegatedOption, delegation] : []);
             }
             if (command === args.runner && argv[0] === 'run') {
                 const worker = path.join(root, 'worker');
@@ -175,6 +190,8 @@ function focused(t, scope) {
                 const product = path.join(argv[argv.indexOf('--output-root') + 1], gate.BUNDLE);
                 fs.copyFileSync(path.join(worker, gate.BUNDLE), product);
                 const record = argv[argv.indexOf('--state') + 1];
+                if (delegated) localWrite(record, policyFile, 'SIMPLE-LINUX-DELEGATED-RUN-2\n'
+                    + gitGate.sha256File(argv[2]) + '\n' + delegation.replace('%', '%25') + '\n');
                 localWrite(record, 'receipts/queue.sdn', 'SIMPLE-BUILD-RESULT-1\nqueue\n1\nidentity\nlocal\nOK\n0\n0\n0\n0\n1\n'
                     + gate.BUNDLE + '\n' + gitGate.sha256File(product) + '\n');
                 stagedCommands.push('run');
@@ -201,6 +218,12 @@ function focused(t, scope) {
         assert.deepEqual(stagedCommands, ['writer', 'run', 'verify']);
         const [evidence] = fs.readdirSync(results).map(folder => path.join(results, folder));
         const identity = fs.readFileSync(path.join(evidence, 'identity.sdn'), 'utf8');
+        if (delegated) {
+            assert.ok(identity.includes('linux_delegated_capacity_sha256: "' + gitGate.sha256File(path.join(evidence, policyFile)) + '"'));
+            assert.ok(identity.includes('capacity_helper_sha256: "' + gitGate.sha256File(capacityHelper) + '"'));
+        } else {
+            assert.ok(!fs.existsSync(path.join(evidence, policyFile)) && !identity.includes('capacity_'));
+        }
         assert.ok(identity.includes('case: "' + scope + '"'));
         assert.ok(identity.includes('mode: "file-to-object"'));
         assert.ok(identity.includes('executed_count: ' + compiled.length));
@@ -233,6 +256,38 @@ function focused(t, scope) {
 
 test('exact managed local queue with simulated executor', t => focused(t, 'focused-local'));
 test('exact managed API queue with simulated executor and corrupt artifact controls', t => focused(t, 'focused-api'));
+test('delegated options reach the simulated Linux manager and its independent verifier', { skip: process.platform !== 'linux' },
+    t => focused(t, 'focused-local', true));
+
+test('explicit delegation rejects unsupported hosts, invalid roots and mismatched manager policies', t => {
+    const { delegatedCapacity } = require('./linux-delegated-capacity.cjs');
+    if (process.platform !== 'linux') {
+        assert.throws(() => delegatedCapacity(['/tmp']), /requires Linux/);
+        return;
+    }
+    sandbox(t, root => {
+        const alias = path.join(root, 'alias');
+        fs.symlinkSync(root, alias);
+        for (const invalid of ['', '/', '/sys/fs/cgroup', 'relative', root + '/', root + '/.', root + '/../else',
+            root + '//a', root + '\\b', root + '\n', '/' + 'a'.repeat(4095), alias]) {
+            assert.throws(() => delegatedCapacity([invalid]), /delegated cgroup/);
+        }
+        assert.throws(() => delegatedCapacity([root, root]), /exactly one/);
+        const capacity = delegatedCapacity([root]);
+        const digest = '1'.repeat(64);
+        const wire = 'SIMPLE-LINUX-DELEGATED-RUN-2\n' + digest + '\n' + root + '\n';
+        const check = () => capacity.receipt(root, digest);
+        assert.throws(check, /ENOENT/);
+        for (const payload of [wire.replace(digest, '2'.repeat(64)), wire.replace(root, '/stale'),
+            wire.slice(0, -1), wire + 'extra\n', wire.replace('RUN-2', 'RUN-1')]) {
+            localWrite(root, policyFile, payload);
+            assert.throws(check, /policy differs/);
+        }
+        fs.unlinkSync(path.join(root, policyFile));
+        fs.symlinkSync(localWrite(root, 'elsewhere', wire), path.join(root, policyFile));
+        assert.throws(check, /regular delegated capacity policy/);
+    });
+});
 test('Git helper ignores replacement objects and inherited Git paths', t => {
     sandbox(t, root => {
         gitFixture(root, 'init', '-q', '--object-format=sha1');

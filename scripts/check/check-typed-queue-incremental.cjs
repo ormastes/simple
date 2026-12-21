@@ -5,6 +5,7 @@ const path = require('node:path');
 const childProcess = require('node:child_process');
 
 const SCRIPT = 'scripts/check/check-typed-queue-incremental.cjs';
+const CAPACITY_HELPER = 'scripts/check/linux-delegated-capacity.cjs';
 const FIXTURE = 'test/fixtures/unit_native/typed_queue.spl';
 const GUARD = 'scripts/check/check-typed-queue.shs';
 const CLI = process.platform === 'win32' ? 'compiler.exe' : 'compiler';
@@ -484,8 +485,23 @@ function managed(args) {
         insist(args.sourceCommit && args.compilerSha256, 'missing admitted source or compiler identity');
         inputs.guard = GUARD;
     }
+    const roots = args['linux-delegated-cgroup'];
+    let capacity;
+    let capacitySource;
+    if (roots !== undefined) {
+        // The policy helper belongs to the manager checkout, never to the worker inventory.
+        const git = gitVerifier.resolveExecutable('git');
+        capacitySource = args.sourceCommit ?? checked([git, '--no-replace-objects', 'rev-parse', '--verify', 'HEAD'],
+            { env: gitVerifier.gitEnvironment(), encoding: 'utf8' }).stdout.trim();
+        gitVerifier.verifyGitInputs({
+            checkout: source, revision: capacitySource, inventory: [SCRIPT, inputs.git_input_verifier, CAPACITY_HELPER],
+            git, gitSha256: gitVerifier.sha256File(git), requireHead: true,
+        });
+        inputs.capacity_helper = path.join(source, CAPACITY_HELPER);
+    }
     const hashes = {};
     for (const [name, filename] of Object.entries(inputs)) hashes[name + '_sha256'] = gitVerifier.sha256File(filename);
+    if (roots !== undefined) capacity = require(inputs.capacity_helper).delegatedCapacity(roots);
     if (focused) insist(hashes.compiler_sha256 === args.compilerSha256, 'wrong admitted compiler');
     const runtime = runtimeIdentity(runtimeRoot, focused);
     fs.mkdirSync('build', { recursive: true });
@@ -542,6 +558,7 @@ function managed(args) {
     inputs.manifest = manifest;
     hashes.manifest_sha256 = gitVerifier.sha256File(manifest);
     const options = ['--manifest', manifest, '--state', state, '--source-root', stage, '--output-root', output];
+    if (capacity) options.push(...capacity.options);
     checked([runner, 'run', ...options], { stdio: 'inherit' });
     const result = checked([runner, 'verify', ...options], { encoding: 'utf8' });
     insist(lines(result.stdout).includes('builder: verified tasks=1'), 'manager has not verified the queue job');
@@ -568,6 +585,7 @@ function managed(args) {
             && gitVerifier.sha256File(path.join(published, 'job.sdn')) === hashes.manifest_sha256
             && gitVerifier.sha256File(path.join(published, 'queue.sdn')) === gitVerifier.sha256File(receiptName),
         'published queue evidence changed during projection');
+        if (capacity) Object.assign(hashes, capacity.receipt(state, hashes.manifest_sha256, published));
         writeSdn(path.join(published, 'identity.sdn'), {
             format: 'typed-queue-focused-v1', case: scope, hosted_receipt_sha256: runtime.get('hosted-runtime.env'),
             mode: 'file-to-object', backend: 'llvm', status: 'PASS', source_commit: args.sourceCommit,
@@ -578,6 +596,8 @@ function managed(args) {
         console.log(scope === 'focused-local' ? 'PASS typed queue semantic check and native LLVM execution'
             : 'PASS NVMe queue constructors, command bounds, imports and re-exports');
     } else {
+        if (capacity) Object.assign(hashes, capacity.receipt(state, hashes.manifest_sha256),
+            { capacity_source_commit: capacitySource });
         writeSdn(path.join(lane, 'identity.sdn'), {
             format: 'typed-queue-incremental-v1', ...(scope === IMPORTED ? { case: scope } : {}),
             ...hashes, bundle_sha256: record[12], receipt_sha256: gitVerifier.sha256File(receiptName),
@@ -591,6 +611,7 @@ function main(argv) {
     const worker = argv[0] === '--worker';
     const options = { case: { type: 'string', default: 'local' } };
     if (!worker) {
+        options['linux-delegated-cgroup'] = { type: 'string', multiple: true };
         for (const name of ['compiler', 'runner', 'writer', 'template', 'runtime', 'memory-bytes',
             'compiler-sha256', 'source-commit', 'results-root']) options[name] = { type: 'string' };
     }

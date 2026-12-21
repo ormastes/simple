@@ -10,7 +10,11 @@ use app.bootstrap_builder.link_inputs.{builder_link_inputs_stage_v1,
 use std.common.build_manager.no_child_started.{builder_no_child_started_decode_v1}
 use std.common.build_manager.capacity_request.{BuilderCapacityRequestV1,
     builder_capacity_request_encode_v1, builder_linux_parent_receipt_decode_v1,
-    builder_capacity_settlement_decode_v1}
+    builder_capacity_settlement_decode_v1,
+    BuilderLinuxDelegatedRunPolicyV2, builder_linux_delegated_run_policy_decode_v2,
+    BuilderLinuxDelegatedCapacityRequestV2, builder_linux_delegated_capacity_request_encode_v2,
+    builder_linux_delegated_capacity_request_decode_v2, builder_linux_delegated_settlement_encode_v2,
+    builder_linux_delegated_parent_release_matches_v2}
 use app.io.file_ops.{file_exists, file_is_regular_no_follow, file_hash_sha256,
     file_copy, file_delete, file_create_exclusive, file_atomic_write,
     file_read_regular_no_follow_bounded, path_absolute}
@@ -32,6 +36,7 @@ pub struct BuilderAttemptV1:
     error: text
     identity_digest: text
     process: BuilderProcessPortV1
+    expected_delegated_root: text = ""
 
 struct BuilderTerminalObservationV1:
     root: text
@@ -65,6 +70,16 @@ pub fn builder_transport_parent_v1(path: text) -> text:
         index = index + 1
     parent
 
+pub fn builder_transport_delegated_policy_path_v2(run_root: text) -> text:
+    run_root + "/linux-delegated-capacity.sdn"
+
+pub fn builder_transport_delegated_policy_v2(run_root: text) -> Result<BuilderLinuxDelegatedRunPolicyV2?, text>:
+    val path = builder_transport_delegated_policy_path_v2(run_root)
+    if not file_exists(path): return Ok(None)
+    val payload = file_read_regular_no_follow_bounded(path, 16384)?
+    val policy = builder_linux_delegated_run_policy_decode_v2(payload)?
+    Ok(Some(policy))
+
 pub fn builder_transport_shell_quote_v1(value: text) -> text:
     "'" + value.replace("'", "'\"'\"'") + "'"
 
@@ -97,7 +112,8 @@ fn builder_transport_copy_v1(source: text, destination: text, digest: text) -> t
 # Cache reuse is a copy from a completed prior attempt, never a writable share.
 # Include all task fields (except attempt) in compatibility and require the old
 # worker's exact sealed tree-reaped receipt before even enumerating its cache.
-fn builder_transport_retry_cache_v1(task: BuildTaskV1, host: BuildHostV1, run_root: text, target: text, process: BuilderProcessPortV1) -> text:
+fn builder_transport_retry_cache_v1(task: BuildTaskV1, host: BuildHostV1, run_root: text, target: text,
+        process: BuilderProcessPortV1, expected_delegated_root: text = "") -> text:
     if task.attempt <= 1: return ""
     val prior_root = run_root + "/attempts/" + task.id + "/" + str(task.attempt - 1) + "/" + host.id
     var previous = match builder_read_task_v1(prior_root + "/request.sdn"):
@@ -109,7 +125,7 @@ fn builder_transport_retry_cache_v1(task: BuildTaskV1, host: BuildHostV1, run_ro
     val prior = BuilderAttemptV1(task_id: task.id, attempt: task.attempt - 1,
         host: host, pid: 0, local_root: prior_root,
         remote_root: host.workspace + "/attempts/" + task.id + "/" + str(task.attempt - 1) + "/" + host.id,
-        error: "", identity_digest: old_identity, process: process)
+        error: "", identity_digest: old_identity, process: process, expected_delegated_root: expected_delegated_root)
     if not builder_transport_reaped_v1(prior): return ""
     if host.transport == "ssh":
         # This runs after the fresh remote workspace has been staged.
@@ -133,12 +149,14 @@ fn builder_transport_retry_cache_v1(task: BuildTaskV1, host: BuildHostV1, run_ro
     ""
 
 pub fn builder_transport_start_v1(task: BuildTaskV1, host: BuildHostV1, source_root: text, run_root: text, process: BuilderProcessPortV1,
-        frozen_source_root: text = "", frozen_paths: [text] = [], trace_stages: bool = false) -> BuilderAttemptV1:
+        frozen_source_root: text = "", frozen_paths: [text] = [], trace_stages: bool = false,
+        expected_delegated_root: text = "") -> BuilderAttemptV1:
     val root = run_root + "/attempts/" + task.id + "/" + str(task.attempt) + "/" + host.id
     val remote = host.workspace + "/attempts/" + task.id + "/" + str(task.attempt) + "/" + host.id
     var result = BuilderAttemptV1(task_id: task.id, attempt: task.attempt,
         host: host, pid: -1, local_root: root, remote_root: remote, error: "",
-        identity_digest: builder_task_identity_v1(task), process: process)
+        identity_digest: builder_task_identity_v1(task), process: process,
+        expected_delegated_root: expected_delegated_root)
     result.error = builder_validate_task_v1(task)
     if result.error == "": result.error = builder_validate_host_v1(host)
     if result.error != "": return result
@@ -219,13 +237,30 @@ pub fn builder_transport_start_v1(task: BuildTaskV1, host: BuildHostV1, source_r
     if not builder_write_task_v1(root + "/request.sdn", task):
         result.error = "cannot persist task before launch"
         return result
-    val capacity_request = builder_capacity_request_encode_v1(BuilderCapacityRequestV1(
-        result.identity_digest, host.id, "owned-platform-boundary-v1"))
+    val policy = if expected_delegated_root != "" and host.transport == "local" and host_os() == "linux":
+        match builder_transport_delegated_policy_v2(run_root):
+            Ok(value): value
+            Err(reason):
+                result.error = reason
+                return result
+    else:
+        None
+    val actual_delegated_root = if val delegated = policy: delegated.delegated_root else: ""
+    if actual_delegated_root != expected_delegated_root or
+            (expected_delegated_root != "" and task.memory_policy != "enforce"):
+        result.error = "delegated capacity policy differs from manager dispatch"
+        return result
+    val capacity_request = if val delegated = policy:
+        builder_linux_delegated_capacity_request_encode_v2(BuilderLinuxDelegatedCapacityRequestV2(
+            result.identity_digest, host.id, delegated.delegated_root, host.worker_digest))
+    else:
+        builder_capacity_request_encode_v1(BuilderCapacityRequestV1(
+            result.identity_digest, host.id, "owned-platform-boundary-v1"))
     if capacity_request == "" or not file_create_exclusive(root + "/capacity.request.sdn", capacity_request):
         result.error = "cannot persist owned capacity authority before launch"
         return result
     if host.transport == "local":
-        result.error = builder_transport_retry_cache_v1(task, host, run_root, root, process)
+        result.error = builder_transport_retry_cache_v1(task, host, run_root, root, process, expected_delegated_root)
         if result.error != "": return result
         if host_os() != "windows":
             # BSD chmod stops option parsing at the mode operand; placing --
@@ -239,6 +274,9 @@ pub fn builder_transport_start_v1(task: BuildTaskV1, host: BuildHostV1, source_r
             return result
         var worker_args = ["worker", "--request", root + "/request.sdn", "--attempt-root", root, "--host", host.id]
         if trace_stages: worker_args = worker_args.push("--trace-stages")
+        if expected_delegated_root != "":
+            worker_args = worker_args.push("--linux-delegated-cgroup")
+            worker_args = worker_args.push(expected_delegated_root)
         match process.spawn_operation(host.worker_program, host.worker_digest, worker_args, root + "/work"):
             Ok(token): result.pid = token
             Err(message):
@@ -350,7 +388,29 @@ pub fn builder_transport_reaped_v1(attempt: BuilderAttemptV1) -> bool:
         return false
     builder_transport_capacity_released_v1(attempt)
 
-fn builder_transport_capacity_released_v1(attempt: BuilderAttemptV1) -> bool:
+fn builder_transport_delegated_released_v2(attempt: BuilderAttemptV1,
+        request: BuilderLinuxDelegatedCapacityRequestV2, no_child: bool) -> bool:
+    val settlement = builder_transport_read_control_v1(attempt, "capacity.settled", 16384)
+    if no_child and settlement == builder_linux_delegated_settlement_encode_v2(request, "no-parent-owned"):
+        return not file_exists(attempt.local_root + "/capacity.receipt") and
+            not file_exists(attempt.local_root + "/capacity.released")
+    if settlement != builder_linux_delegated_settlement_encode_v2(request, "linux-parent-released"):
+        return false
+    val acquired = builder_transport_read_control_v1(attempt, "capacity.receipt", 16384)
+    val released = builder_transport_read_control_v1(attempt, "capacity.released", 16384)
+    builder_linux_delegated_parent_release_matches_v2(acquired, released, request)
+
+fn builder_transport_capacity_released_v1(attempt: BuilderAttemptV1, no_child: bool = false) -> bool:
+    if attempt.expected_delegated_root != "":
+        if attempt.host.transport != "local": return false
+        val capacity = builder_transport_read_control_v1(attempt, "capacity.request.sdn", 16384)
+        val request = match builder_linux_delegated_capacity_request_decode_v2(
+            capacity, attempt.identity_digest, attempt.host.id):
+            Ok(value): value
+            Err(_): return false
+        return request.delegated_root == attempt.expected_delegated_root and
+            request.worker_digest == attempt.host.worker_digest and
+            builder_transport_delegated_released_v2(attempt, request, no_child)
     val settlement = match builder_capacity_settlement_decode_v1(
             builder_transport_read_control_v1(attempt, "capacity.settled"),
             attempt.identity_digest, attempt.host.id):
@@ -371,7 +431,7 @@ pub fn builder_transport_no_child_started_v1(attempt: BuilderAttemptV1) -> bool:
         Ok(value): value
         Err(_message): return false
     if proof.identity_digest != attempt.identity_digest or proof.host_id != attempt.host.id: return false
-    if not builder_transport_capacity_released_v1(attempt): return false
+    if not builder_transport_capacity_released_v1(attempt, true): return false
     val result = match builder_transport_collect_v1(attempt):
         Ok(value): value
         Err(_message): return false
@@ -680,7 +740,8 @@ fn builder_transport_control_v1(attempt: BuilderAttemptV1, action: text) -> bool
         poll_iter = poll_iter + 1
     false
 
-pub fn builder_transport_recover_v1(task: BuildTaskV1, host: BuildHostV1, run_root: text, process: BuilderProcessPortV1) -> Result<BuilderAttemptV1, text>:
+pub fn builder_transport_recover_v1(task: BuildTaskV1, host: BuildHostV1, run_root: text,
+        process: BuilderProcessPortV1, expected_delegated_root: text = "") -> Result<BuilderAttemptV1, text>:
     val task_error = builder_validate_task_v1(task)
     if task_error != "": return Err(task_error)
     val host_error = builder_validate_host_v1(host)
@@ -691,7 +752,8 @@ pub fn builder_transport_recover_v1(task: BuildTaskV1, host: BuildHostV1, run_ro
         return Err("invalid remote recovery path")
     val attempt = BuilderAttemptV1(task_id: task.id, attempt: task.attempt,
         host: host, pid: 0, local_root: root, remote_root: remote, error: "",
-        identity_digest: builder_task_identity_v1(task), process: process)
+        identity_digest: builder_task_identity_v1(task), process: process,
+        expected_delegated_root: expected_delegated_root)
     if builder_transport_terminal_v1(attempt):
         val result = builder_transport_collect_v1(attempt)?
         val error = builder_validate_result_v1(task, result)

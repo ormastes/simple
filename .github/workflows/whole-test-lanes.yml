@@ -17,7 +17,7 @@ on:
   workflow_dispatch:
     inputs:
       lanes:
-        description: 'Whole-test lane, language-reference (interpreter), typed-queue (native LLVM), or typed-queue-controls (offline only)'
+        description: 'Whole-test lane, language-reference interpreter or source collection, or typed queue'
         required: false
         default: 'all'
         type: choice
@@ -28,6 +28,7 @@ on:
           - 'unit'
           - 'sspec'
           - 'language-reference'
+          - 'language-reference-source'
           - 'typed-queue'
           - 'typed-queue-controls'
       mode:
@@ -57,6 +58,14 @@ on:
         type: string
       actions_producer_source_sha:
         description: 'Exact source revision built by the Actions producer'
+        required: false
+        type: string
+      source_pr:
+        description: 'Open direct release PR number for language-reference-source'
+        required: false
+        type: string
+      source_candidate_sha:
+        description: 'Exact official PR merge SHA for language-reference-source'
         required: false
         type: string
   push:
@@ -89,10 +98,85 @@ env:
   TEST_MODE: ${{ inputs.mode || 'interpreter' }}
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ inputs.lanes == 'language-reference-source' && format('release-pr-source-{0}-{1}', github.repository_id, github.run_id) || format('{0}-{1}', github.workflow, github.ref) }}
   cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 
 jobs:
+  # Source-only dispatch. No candidate checkout, execution, or acceptance credit.
+  language-reference-source:
+    name: Collect release PR source data
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.lanes == 'language-reference-source' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Require exact protected release control
+        shell: sh
+        run: |
+          set -eu
+          if [ "$GITHUB_EVENT_NAME" != workflow_dispatch ] ||
+             [ "$GITHUB_SERVER_URL" != https://github.com ] ||
+             [ "$GITHUB_REPOSITORY" != ormastes/simple ] ||
+             [ "$GITHUB_REPOSITORY_ID" != 1175797696 ] ||
+             [ "$GITHUB_REF" != refs/heads/release/1.0.0 ] ||
+             [ "$GITHUB_REF_PROTECTED" != true ] ||
+             [ "$GITHUB_WORKFLOW_REF" != ormastes/simple/.github/workflows/whole-test-lanes.yml@refs/heads/release/1.0.0 ] ||
+             [ "$GITHUB_RUN_ATTEMPT" != 1 ] ||
+             [ "$GITHUB_WORKFLOW_SHA" != "$GITHUB_SHA" ]; then
+            echo 'Release source collection requires the first dispatch attempt on the protected release workflow' >&2
+            exit 2
+          fi
+          case "$GITHUB_SHA" in
+            ''|*[!0-9a-f]*) exit 2 ;;
+          esac
+          [ "${#GITHUB_SHA}" -eq 40 ] || exit 2
+
+      - name: Checkout the exact control revision
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          submodules: false
+
+      - name: Collect the candidate as bare Git data
+        shell: sh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_PR: ${{ inputs.source_pr }}
+          SOURCE_CANDIDATE_SHA: ${{ inputs.source_candidate_sha }}
+        run: |
+          set -eu
+          git_bin=/usr/bin/git
+          [ "$("$git_bin" rev-parse --verify HEAD)" = "$GITHUB_WORKFLOW_SHA" ] || exit 2
+          unset HOST_SHS_LOADED
+          . scripts/lib/host.shs
+          _host_dry=0
+          git_pin=$(host_sha256_file "$git_bin")
+          source_out="$RUNNER_TEMP/release-pr-source"
+          node scripts/check/pack-release-pr-source.cjs \
+            --pr "$SOURCE_PR" --control-workflow-sha "$GITHUB_WORKFLOW_SHA" \
+            --candidate-sha "$SOURCE_CANDIDATE_SHA" \
+            --git "$git_bin" --git-sha256 "$git_pin" \
+            --output "$source_out"
+          for file in source.pack snapshot.sdn source.sdn; do
+            [ -f "$source_out/ready/$file" ] && [ -s "$source_out/ready/$file" ] &&
+              [ ! -L "$source_out/ready/$file" ] || exit 2
+          done
+
+      - name: Upload source data only
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-pr-source-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/release-pr-source/ready/source.pack
+            ${{ runner.temp }}/release-pr-source/ready/snapshot.sdn
+            ${{ runner.temp }}/release-pr-source/ready/source.sdn
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
   typed-queue-controls:
     name: Typed Queue Offline Controls
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.lanes == 'typed-queue-controls' }}
@@ -115,10 +199,12 @@ jobs:
         run: sh scripts/check/run-whole-test-lanes.shs --selftest
       - name: Check the managed adapter with simulated workers
         run: node --test scripts/check/test-typed-queue-focused.cjs
+      - name: Check interpreter queue receipt intake with offline controls
+        run: node --test scripts/check/tests/queue-pilot-intake-test.cjs scripts/check/tests/whole-test-actions-handoff-test.cjs
 
   resolve-phase4-cli:
     name: Resolve Attested Phase 4 CLI
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.lanes != 'typed-queue-controls' }}
+    if: ${{ github.event_name != 'workflow_dispatch' || (inputs.lanes != 'typed-queue-controls' && inputs.lanes != 'language-reference-source') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
@@ -139,11 +225,9 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up Node for Actions producer intake
-        uses: actions/setup-node@v4
+      - uses: actions/setup-node@v4
         with:
           node-version: 20
-
       - name: Check archive tools
         run: command -v zip && command -v unzip
       - name: Check lane verdict and receipt handling

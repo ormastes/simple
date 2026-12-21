@@ -1,0 +1,100 @@
+#!/usr/bin/env node
+'use strict';
+
+// Run from a trusted control checkout with a read-only GitHub.com token. Select the
+// repository ID, PR number, control revision, and requested candidate out of
+// band. This verifies the currently published direct release PR merge ref as
+// observed across two consistent API samples. It does not lock that ref,
+// authenticate a job result, infer a merge group, or admit premerge evidence.
+const { parseArgs } = require('node:util');
+const { ghApi, protectedWorkflowRevision, Refused } = require('./fetch-whole-test-actions-handoff.cjs');
+
+const TARGET = 'release/1.0.0';
+const REPOSITORY = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$(?![\s\S])/;
+const SHA = /^[a-f0-9]{40}$(?![\s\S])/;
+
+function requireThat(condition, message) {
+    if (!condition) throw new Refused(message);
+}
+
+function positive(value) {
+    return Number.isSafeInteger(value) && value > 0;
+}
+
+function candidateSample(api, prefix, options) {
+    const pull = api(`${prefix}/pulls/${options.pr}`);
+    requireThat(positive(pull.id) && pull.number === options.pr && pull.state === 'open'
+        && pull.merged === false && pull.mergeable === true,
+    'expected an open, mergeable pull request');
+    requireThat(pull.base?.ref === TARGET && pull.base.repo?.id === options.repositoryId
+        && pull.head?.repo?.id === options.repositoryId,
+    'pull request must target the direct release branch from the same repository');
+    const branch = api(`${prefix}/branches/${encodeURIComponent(TARGET)}`);
+    requireThat(branch.name === TARGET && branch.protected === true && SHA.test(branch.commit?.sha || ''),
+        'expected an exact protected release tip');
+    const base = branch.commit.sha;
+    const head = pull.head.sha;
+    requireThat(pull.base.sha === base && SHA.test(head || '') && head !== base,
+        'pull request base is stale or head is invalid');
+    const ref = api(`${prefix}/git/ref/pull/${options.pr}/merge`);
+    requireThat(ref.ref === `refs/pull/${options.pr}/merge` && ref.object?.type === 'commit'
+        && ref.object.sha === options.candidateSha && pull.merge_commit_sha === options.candidateSha
+        && options.candidateSha !== base && options.candidateSha !== head,
+    'official pull request merge ref does not match the exact requested candidate');
+    return { pullId: pull.id, base, head, candidate: ref.object.sha };
+}
+
+function snapshotIdentity(api, options) {
+    requireThat(REPOSITORY.test(options.repository || '') && positive(options.repositoryId) && positive(options.pr),
+        'expected a repository, repository ID and pull request number');
+    requireThat(SHA.test(options.candidateSha || '') && SHA.test(options.controlSha || '')
+        && options.candidateSha !== options.controlSha, 'expected distinct exact candidate and control workflow SHAs');
+    const prefix = 'repos/' + options.repository;
+    const repository = api(prefix);
+    requireThat(repository.id === options.repositoryId && typeof repository.full_name === 'string'
+        && repository.full_name.toLowerCase() === options.repository.toLowerCase(), 'repository identity mismatch');
+    const first = candidateSample(api, prefix, options);
+    protectedWorkflowRevision(api, prefix, options.controlSha);
+    const commit = api(`${prefix}/git/commits/${first.candidate}`);
+    requireThat(commit.sha === first.candidate && SHA.test(commit.tree?.sha || '')
+        && Array.isArray(commit.parents) && commit.parents.length === 2
+        && commit.parents[0]?.sha === first.base && commit.parents[1]?.sha === first.head,
+    'candidate must be the exact commit with ordered release base and pull request head parents');
+    const last = candidateSample(api, prefix, options);
+    requireThat(last.pullId === first.pullId && last.base === first.base && last.head === first.head
+        && last.candidate === first.candidate, 'pull request candidate changed during verification');
+    return { ...first, tree: commit.tree.sha };
+}
+
+function snapshotRecord(options, identity) {
+    return [
+        'release_pr_candidate:', '  schema: simple-release-pr-candidate-v1', '  scope: identity-only',
+        `  repository: "${options.repository}"`, `  repository_id: ${options.repositoryId}`,
+        `  pull_request: ${options.pr}`, `  pull_request_id: ${identity.pullId}`, `  target_ref: "refs/heads/${TARGET}"`,
+        `  control_workflow_sha: "${options.controlSha}"`, `  base_sha: "${identity.base}"`,
+        `  head_sha: "${identity.head}"`, `  candidate_sha: "${identity.candidate}"`, `  candidate_tree_sha: "${identity.tree}"`,
+    ].join('\n') + '\n';
+}
+
+function snapshot(api, options) {
+    return snapshotRecord(options, snapshotIdentity(api, options));
+}
+
+if (require.main === module) {
+    try {
+        const { values } = parseArgs({ options: Object.fromEntries(['repository', 'repository-id', 'pr',
+            'control-workflow-sha', 'candidate-sha'].map(name => [name, { type: 'string' }])) });
+        requireThat([values['repository-id'], values.pr].every(value => /^[1-9][0-9]*$(?![\s\S])/.test(value || '')),
+            'expected decimal repository ID and PR number');
+        const api = (endpoint, paginated) => ghApi(endpoint, paginated, 'github.com');
+        process.stdout.write(snapshot(api, {
+            repository: values.repository, repositoryId: Number(values['repository-id']), pr: Number(values.pr),
+            controlSha: values['control-workflow-sha'], candidateSha: values['candidate-sha'],
+        }));
+    } catch (error) {
+        console.error(`release-pr-candidate: ${error.message}`);
+        process.exitCode = 2;
+    }
+}
+
+module.exports = { snapshot, snapshotIdentity, snapshotRecord };

@@ -18,7 +18,11 @@ enum {
 #define SIMPLE_GPU_RACE_DEVICE_COUNT 7
 #endif
 
-#ifdef SIMPLE_GPU_RACE_SLOW_CALL
+#ifndef SIMPLE_GPU_RACE_ABI
+#define SIMPLE_GPU_RACE_ABI 1
+#endif
+
+#if defined(SIMPLE_GPU_RACE_SLOW_CALL) || defined(SIMPLE_GPU_RACE_REJECTED_PROVIDER)
 static void touch_marker(const char *environment_name) {
     const char *path = getenv(environment_name);
     FILE *file = path ? fopen(path, "ab") : NULL;
@@ -27,15 +31,24 @@ static void touch_marker(const char *environment_name) {
         fclose(file);
     }
 }
+#endif
 
+#ifdef SIMPLE_GPU_RACE_SLOW_CALL
 __attribute__((destructor))
 static void provider_closed(void) {
     touch_marker("SIMPLE_GPU_RACE_CLOSE_MARKER");
 }
 #endif
 
+#ifdef SIMPLE_GPU_RACE_REJECTED_PROVIDER
+__attribute__((destructor))
+static void rejected_provider_closed(void) {
+    touch_marker("SIMPLE_GPU_RACE_REJECTED_CLOSE_MARKER");
+}
+#endif
+
 __attribute__((visibility("default")))
-int64_t rt_simple_gpu_provider_abi_version(void) { return 1; }
+int64_t rt_simple_gpu_provider_abi_version(void) { return SIMPLE_GPU_RACE_ABI; }
 
 __attribute__((visibility("default")))
 int64_t rt_simple_gpu_provider_backend_bits(void) {
@@ -170,17 +183,20 @@ int main(int argc, char **argv) {
     struct timespec poll = {0, 1000000};
     const char *pinned_path;
     uint64_t first_generation;
+    uint64_t restored_generation;
     uint64_t next_generation;
     int attempts = 0;
 
-    if (argc != 5 ||
-            setenv("SIMPLE_GPU_RACE_ENTER_MARKER", argv[3], 1) != 0 ||
-            setenv("SIMPLE_GPU_RACE_CLOSE_MARKER", argv[4], 1) != 0 ||
+    if (argc != 7 ||
+            setenv("SIMPLE_GPU_RACE_ENTER_MARKER", argv[4], 1) != 0 ||
+            setenv("SIMPLE_GPU_RACE_CLOSE_MARKER", argv[5], 1) != 0 ||
+            setenv("SIMPLE_GPU_RACE_REJECTED_CLOSE_MARKER", argv[6], 1) != 0 ||
             setenv("SIMPLE_VULKAN_PROVIDER_PATH", argv[1], 1) != 0 ||
             setenv("SIMPLE_CUDA_PROVIDER_PATH", argv[2], 1) != 0)
         return 2;
-    unlink(argv[3]);
     unlink(argv[4]);
+    unlink(argv[5]);
+    unlink(argv[6]);
 
     if (rt_gpu_provider_loaded(SIMPLE_GPU_BACKEND_VULKAN) != 1)
         return 3;
@@ -191,24 +207,47 @@ int main(int argc, char **argv) {
             pthread_create(&worker, NULL, call_worker, NULL) != 0)
         return 4;
 
-    while (access(argv[3], F_OK) != 0 && attempts++ < 5000)
+    while (access(argv[4], F_OK) != 0 && attempts++ < 5000)
         nanosleep(&poll, NULL);
-    if (access(argv[3], F_OK) != 0 || marker_size(argv[4]) != 0)
+    if (access(argv[4], F_OK) != 0 || marker_size(argv[5]) != 0)
         return 5;
 
     if (rt_gpu_provider_unload(SIMPLE_GPU_BACKEND_VULKAN) != 0 ||
-            marker_size(argv[4]) != 0 ||
+            marker_size(argv[5]) != 0 ||
             rt_gpu_provider_loaded(SIMPLE_GPU_BACKEND_VULKAN) != 0 ||
             rt_vulkan_device_count() != 0)
         return 6;
 
     if (pthread_join(worker, NULL) != 0 || call_result != 7 ||
-            marker_size(argv[4]) != 0 || strcmp(pinned_path, argv[1]) != 0)
+            marker_size(argv[5]) != 0 || strcmp(pinned_path, argv[1]) != 0)
         return 7;
 
     if (rt_gpu_provider_unload(SIMPLE_GPU_BACKEND_VULKAN) != 1 ||
-            marker_size(argv[4]) != 1 || strcmp(pinned_path, argv[1]) != 0)
+            marker_size(argv[5]) != 1 || strcmp(pinned_path, argv[1]) != 0)
         return 8;
+
+    if (setenv("SIMPLE_VULKAN_PROVIDER_PATH", argv[3], 1) != 0 ||
+            rt_gpu_provider_loaded(SIMPLE_GPU_BACKEND_VULKAN) != 0 ||
+            rt_vulkan_device_count() != 0 ||
+            rt_gpu_provider_path(SIMPLE_GPU_BACKEND_VULKAN)[0] != '\0' ||
+            simple_gpu_test_generation_v1(SIMPLE_GPU_BACKEND_VULKAN) != 0 ||
+            marker_size(argv[5]) != 1 || marker_size(argv[6]) != 1)
+        return 12;
+
+    /* A refused load remains terminal until its owner explicitly clears it. */
+    if (setenv("SIMPLE_VULKAN_PROVIDER_PATH", argv[1], 1) != 0 ||
+            rt_gpu_provider_loaded(SIMPLE_GPU_BACKEND_VULKAN) != 0 ||
+            rt_gpu_provider_unload(SIMPLE_GPU_BACKEND_VULKAN) != 1 ||
+            rt_gpu_provider_loaded(SIMPLE_GPU_BACKEND_VULKAN) != 1)
+        return 13;
+    restored_generation = simple_gpu_test_generation_v1(
+        SIMPLE_GPU_BACKEND_VULKAN);
+    if (restored_generation <= first_generation ||
+            strcmp(rt_gpu_provider_path(SIMPLE_GPU_BACKEND_VULKAN), argv[1]) != 0 ||
+            rt_vulkan_device_count() != 7 ||
+            rt_gpu_provider_unload(SIMPLE_GPU_BACKEND_VULKAN) != 1 ||
+            marker_size(argv[5]) != 2 || marker_size(argv[6]) != 1)
+        return 14;
 
     if (setenv("SIMPLE_VULKAN_PROVIDER_PATH", argv[2], 1) != 0 ||
             rt_gpu_provider_loaded(SIMPLE_GPU_BACKEND_VULKAN) != 1 ||
@@ -216,7 +255,7 @@ int main(int argc, char **argv) {
         return 9;
     next_generation = simple_gpu_test_generation_v1(
         SIMPLE_GPU_BACKEND_VULKAN);
-    if (next_generation <= first_generation ||
+    if (next_generation <= restored_generation ||
             strcmp(rt_gpu_provider_path(SIMPLE_GPU_BACKEND_VULKAN), argv[2]) != 0 ||
             rt_gpu_provider_unload(SIMPLE_GPU_BACKEND_VULKAN) != 1)
         return 10;
@@ -229,6 +268,8 @@ int main(int argc, char **argv) {
 
     puts("gpu_provider_unload_load_race=pass busy_retire=true "
          "closing_admission_rejected=true close_once=true "
+         "wrong_abi_successor_rejected=true rejected_close_once=true "
+         "prior_path_readmitted_after_clear=true "
          "replacement_generation=true handwritten_wrapper_pinned=true "
          "path_copy_lifetime=true");
     return 0;

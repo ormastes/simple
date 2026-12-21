@@ -14,9 +14,12 @@ use app.bootstrap_builder.link_inputs.{builder_link_inputs_match_v1,
 use std.common.build_manager.no_child_started.{BuilderNoChildStartedV1, builder_no_child_started_encode_v1}
 use std.common.build_manager.capacity_request.{builder_capacity_request_decode_v1,
     BuilderLinuxParentReceiptV1, builder_linux_parent_receipt_encode_v1,
-    BuilderCapacitySettlementV1, builder_capacity_settlement_encode_v1}
+    BuilderCapacitySettlementV1, builder_capacity_settlement_encode_v1,
+    BUILDER_LINUX_DELEGATED_CAPACITY_HEADER_V2, BuilderLinuxDelegatedCapacityRequestV2,
+    builder_linux_delegated_capacity_request_decode_v2, BuilderLinuxDelegatedParentReceiptV2,
+    builder_linux_delegated_parent_receipt_encode_v2, builder_linux_delegated_settlement_encode_v2}
 use std.nogc_sync_mut.io.linux_process_owner.{LinuxCgroupParentAdmissionV1,
-    linux_cgroup_parent_admit_v1, linux_cgroup_parent_release_v1}
+    linux_cgroup_parent_admit_v1, linux_cgroup_parent_admit_at_v2, linux_cgroup_parent_release_v1}
 use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
 use std.nogc_sync_mut.io.linux_process_owner.{LinuxProcessInputV1, LinuxProcessRequestV1, LinuxProcessLeaseV1, LinuxProcessPollV1, linux_process_start_with_memory_v1, linux_process_poll_v1, linux_process_cancel_v1, linux_process_collect_v1, linux_available_capacity_v1}
 
@@ -146,45 +149,51 @@ pub fn builder_linux_terminal_outcome_v1(receipt: LinuxProcessPollV1,
     if receipt.exit_code == 0: return Ok(("OK", 0))
     Ok(("ERROR", receipt.exit_code))
 
-fn builder_linux_run_v1(task: BuildTaskV1, root: text, host: text, trace_stages: bool = false) -> Result<(text, i64), text>:
+fn builder_linux_run_v1(task: BuildTaskV1, root: text, host: text,
+        delegated: BuilderLinuxDelegatedCapacityRequestV2?, trace_stages: bool) -> Result<(text, i64), text>:
     val identity = builder_task_identity_v1(task)
-    val payload = match file_read_regular_no_follow_bounded(root + "/capacity.request.sdn", 4096):
-        Ok(value): value
-        Err(reason): return Err(builder_linux_reject_without_parent_v1(task, root, host, reason))
-    match builder_capacity_request_decode_v1(payload, identity, host):
-        Ok(_): pass
-        Err(reason): return Err(builder_linux_reject_without_parent_v1(task, root, host, reason))
     build_runner_stage_trace_v1(trace_stages, "linux-worker", "capacity-admission", "begin", task)
-    val parent = match linux_cgroup_parent_admit_v1(root, identity):
+    val admission = if val request = delegated:
+        linux_cgroup_parent_admit_at_v2(request.delegated_root, root, identity)
+    else:
+        linux_cgroup_parent_admit_v1(root, identity)
+    val parent = match admission:
         LinuxCgroupParentAdmissionV1.Acquired(value): value
         LinuxCgroupParentAdmissionV1.Rejected(reason):
-            return Err(builder_linux_reject_without_parent_v1(task, root, host, reason))
+            return Err(builder_linux_reject_without_parent_v1(task, root, host, reason, delegated))
         LinuxCgroupParentAdmissionV1.CleanupPending(value, reason):
             val _released = linux_cgroup_parent_release_v1(value)?
-            return Err(builder_linux_reject_without_parent_v1(task, root, host, reason))
+            return Err(builder_linux_reject_without_parent_v1(task, root, host, reason, delegated))
         LinuxCgroupParentAdmissionV1.Unknown(reason): return Err(reason)
-    val receipt = builder_linux_parent_receipt_encode_v1(BuilderLinuxParentReceiptV1(
-        identity, host, parent.path, parent.device, parent.inode))
+    val receipt = if val request = delegated:
+        builder_linux_delegated_parent_receipt_encode_v2(BuilderLinuxDelegatedParentReceiptV2(
+            identity, host, parent.path, parent.device, parent.inode), request)
+    else:
+        builder_linux_parent_receipt_encode_v1(BuilderLinuxParentReceiptV1(
+            identity, host, parent.path, parent.device, parent.inode))
     if receipt == "" or not file_atomic_write(root + "/capacity.receipt", receipt):
         val released = linux_cgroup_parent_release_v1(parent)?
-        return Err(builder_linux_reject_without_parent_v1(task, root, host, "cannot persist owned parent receipt"))
+        return Err(builder_linux_reject_without_parent_v1(task, root, host, "cannot persist owned parent receipt", delegated))
     val outcome = builder_linux_run_in_parent_v1(task, root, host, trace_stages)
     val released = linux_cgroup_parent_release_v1(parent)?
     if not file_atomic_write(root + "/capacity.released", receipt):
         return Err("cannot persist owned parent cleanup receipt")
-    if not builder_linux_capacity_settle_v1(task, root, host, "linux-parent-released"):
+    if not builder_linux_capacity_settle_v1(task, root, host, "linux-parent-released", delegated):
         return Err("cannot persist Linux capacity settlement")
     outcome
 
 fn builder_linux_capacity_settle_v1(task: BuildTaskV1, root: text, host: text,
-        disposition: text) -> bool:
-    val proof = builder_capacity_settlement_encode_v1(BuilderCapacitySettlementV1(
-        builder_task_identity_v1(task), host, disposition))
+        disposition: text, delegated: BuilderLinuxDelegatedCapacityRequestV2?) -> bool:
+    val proof = if val request = delegated:
+        builder_linux_delegated_settlement_encode_v2(request, disposition)
+    else:
+        builder_capacity_settlement_encode_v1(BuilderCapacitySettlementV1(
+            builder_task_identity_v1(task), host, disposition))
     proof != "" and file_atomic_write(root + "/capacity.settled", proof)
 
 fn builder_linux_reject_without_parent_v1(task: BuildTaskV1, root: text,
-        host: text, reason: text) -> text:
-    if not builder_linux_capacity_settle_v1(task, root, host, "no-parent-owned"):
+        host: text, reason: text, delegated: BuilderLinuxDelegatedCapacityRequestV2?) -> text:
+    if not builder_linux_capacity_settle_v1(task, root, host, "no-parent-owned", delegated):
         return reason + "; capacity settlement unavailable"
     builder_linux_reject_before_start_v1(task, root, host, reason)
 
@@ -258,7 +267,8 @@ fn builder_linux_run_in_parent_v1(task: BuildTaskV1, root: text, host: text, tra
         sleep_ms(10)
     Err("unreachable Linux owner loop")
 
-pub fn builder_linux_execute_v1(task_path: text, root: text, host: text, trace_stages: bool = false) -> i64:
+pub fn builder_linux_execute_v1(task_path: text, root: text, host: text, trace_stages: bool = false,
+        expected_delegated_root: text = "") -> i64:
     if not builder_linux_absolute_v1(root) or task_path != root + "/request.sdn" or
             not builder_identifier_valid_v1(host): return 2
     val task = match builder_read_task_v1(task_path):
@@ -269,12 +279,41 @@ pub fn builder_linux_execute_v1(task_path: text, root: text, host: text, trace_s
     build_runner_stage_trace_v1(trace_stages, "linux-worker", "input-admission", "begin", task)
     var diagnostic = builder_validate_task_v1(task)
     if diagnostic == "": diagnostic = builder_linux_verify_inputs_v1(task, root)
-    if diagnostic != "": diagnostic = builder_linux_reject_without_parent_v1(task, root, host, diagnostic)
+    val identity = builder_task_identity_v1(task)
+    var delegated: BuilderLinuxDelegatedCapacityRequestV2? = None
+    var can_certify_no_child = expected_delegated_root == ""
+    match file_read_regular_no_follow_bounded(root + "/capacity.request.sdn", 16384):
+        Ok(payload):
+            if expected_delegated_root != "":
+                match builder_linux_delegated_capacity_request_decode_v2(payload, identity, host):
+                    Ok(request):
+                        if request.delegated_root != expected_delegated_root:
+                            diagnostic = "Linux delegated capacity request differs from worker launch root"
+                        elif _linux_worker_sha_mismatch("/proc/self/exe", request.worker_digest):
+                            diagnostic = "running Linux delegated worker differs from manifest digest"
+                        else:
+                            delegated = Some(request)
+                            can_certify_no_child = true
+                            if diagnostic == "" and task.memory_policy != "enforce":
+                                diagnostic = "delegated capacity requires enforced task memory"
+                    Err(reason):
+                        if diagnostic == "": diagnostic = reason
+            elif payload.starts_with(BUILDER_LINUX_DELEGATED_CAPACITY_HEADER_V2 + "\n"):
+                can_certify_no_child = false
+                if diagnostic == "": diagnostic = "Linux delegated request has no matching worker launch option"
+            elif diagnostic == "":
+                match builder_capacity_request_decode_v1(payload, identity, host):
+                    Ok(_): pass
+                    Err(reason): diagnostic = reason
+        Err(reason):
+            if diagnostic == "": diagnostic = reason
+    if diagnostic != "" and can_certify_no_child:
+        diagnostic = builder_linux_reject_without_parent_v1(task, root, host, diagnostic, delegated)
     var status = "ERROR"
     var exit_code: i64 = 2
     var outputs: [BuildInputV1] = []
     if diagnostic == "":
-        match builder_linux_run_v1(task, root, host, trace_stages):
+        match builder_linux_run_v1(task, root, host, delegated, trace_stages):
             Ok(outcome):
                 status = outcome.0
                 exit_code = outcome.1
@@ -302,7 +341,7 @@ fn main() -> i64:
     val raw = get_args()
     var args: [text] = []
     for index in 1..raw.len(): args = args.push(raw[index])
-    val cli = builder_cli_parse_v1(args)
+    val cli = builder_cli_parse_v1(args, true)
     if cli.error != "":
         print "linux worker: {cli.error}"
         return 2
@@ -310,7 +349,7 @@ fn main() -> i64:
         print "bootstrap-builder-linux-worker worker --request FILE --attempt-root DIR --host ID [--trace-stages]"
         return 0
     if cli.command != "worker": return 2
-    builder_linux_execute_v1(cli.request, cli.attempt_root, cli.host, cli.trace_stages)
+    builder_linux_execute_v1(cli.request, cli.attempt_root, cli.host, cli.trace_stages, cli.linux_delegated_cgroup)
 
 export builder_linux_execute_v1, builder_linux_terminal_outcome_v1
 export builder_linux_parse_required_memory_v1, builder_linux_required_memory_v1

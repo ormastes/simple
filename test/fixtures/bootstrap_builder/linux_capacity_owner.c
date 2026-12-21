@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <openssl/sha.h>
 
@@ -38,12 +39,55 @@ static SplArray *owned_adapter_values(const int64_t *values, int64_t count) {
     for (int64_t i = 0; i < count; i++) result->items[i].as_int = values[i];
     return result;
 }
+SplArray *rt_array_new(int64_t capacity) {
+    if (capacity < 0 || (uint64_t)capacity > SIZE_MAX / sizeof(SplValue)) return NULL;
+    SplArray *result = calloc(1, sizeof(*result));
+    if (!result) return NULL;
+    if (capacity > 0) {
+        result->items = calloc((size_t)capacity, sizeof(*result->items));
+        if (!result->items) { free(result); return NULL; }
+    }
+    result->cap = capacity;
+    return result;
+}
+void rt_array_free(SplArray *array) {
+    if (array) { free(array->items); free(array); }
+}
+static int owned_adapter_fill_reserved_values(SplArray *array, const int64_t *values, int64_t count) {
+    if (!array || array->len != 0 || count < 0 || count > array->cap ||
+            (count > 0 && (!values || !array->items))) return 0;
+    for (int64_t i = 0; i < count; i++) array->items[i].as_int = values[i];
+    array->len = count;
+    return 1;
+}
 int64_t rt_array_len(SplArray *array) { return array ? array->len : -1; }
 int64_t rt_array_get(SplArray *array, int64_t index) {
     return array && index >= 0 && index < array->len ? array->items[index].as_int : 0;
 }
+/* The fixture's array adapter stores only inline integer values. */
+int8_t rt_value_is_int(int64_t value) { (void)value; return 1; }
+int64_t rt_value_as_int(int64_t value) { return value; }
 int64_t rt_string_len(int64_t value) { (void)value; return -1; }
 const uint8_t *rt_string_data(int64_t value) { (void)value; return NULL; }
+
+/* These owner modes do not supply a stream broker. */
+int rt_process_stream_claim_launch_v2(int64_t generation, const char *root, int64_t root_len,
+        const char *identity, int64_t identity_len, int *input, int *output, int *root_fd) {
+    (void)generation; (void)root; (void)root_len; (void)identity; (void)identity_len;
+    (void)input; (void)output; (void)root_fd;
+    return ENOTSUP;
+}
+int rt_process_stream_launch_not_started_v2(int64_t generation, const char *root, int64_t root_len,
+        const char *identity, int64_t identity_len) {
+    (void)generation; (void)root; (void)root_len; (void)identity; (void)identity_len;
+    return ENOTSUP;
+}
+int rt_process_stream_publish_broker_v2(int64_t generation, const char *root, int64_t root_len,
+        const char *identity, int64_t identity_len, int64_t broker_pid) {
+    (void)generation; (void)root; (void)root_len; (void)identity; (void)identity_len;
+    (void)broker_pid;
+    return ENOTSUP;
+}
 
 static int fail_delegation, fail_rollback, fail_parent_open, fail_readonly_mkdir;
 static int probe_openat(int fd, const char *name, int flags, ...) {
@@ -236,6 +280,24 @@ static int v2_service_probe(const char *expected_service) {
         "1 0 0:1 / /sys/fs/cgroup rw - cgroup2 cgroup rw\n"
         "2 0 0:1 / /mnt/cgroup rw - cgroup2 cgroup rw\n";
     const char *escaped_mount = "1 0 0:1 / /sys/fs/cgroup\\040x rw - cgroup2 cgroup rw\n";
+    const char *escaping_after =
+        "1 0 0:1 / /sys/fs/cgroup rw - cgroup2 cgroup rw\n"
+        "2 0 0:2 / /mnt/c rw - 9p C:\\134 rw,aname=drvfs;path=C:\\;uid=1000\n";
+    const char *escaping_before =
+        "2 0 0:2 / /mnt/c\\040disk rw - 9p C:\\134 rw\n"
+        "1 0 0:1 / /sys/fs/cgroup rw - cgroup2 cgroup rw\n";
+    const char *escaping_before_bad_cgroup =
+        "2 0 0:2 / /mnt/c\\040disk rw - 9p C:\\134 rw\n"
+        "1 0 0:1 / /sys/fs/cgroup\\040x rw - cgroup2 cgroup rw\n";
+    const char *malformed_other_escape =
+        "1 0 0:1 / /sys/fs/cgroup rw - cgroup2 cgroup rw\n"
+        "2 0 0:2 / /mnt/c rw - 9p C:\\13 rw\n";
+    const char *escaped_fstype =
+        "1 0 0:1 / /sys/fs/cgroup rw - cgroup2 cgroup rw\n"
+        "2 0 0:2 / /other rw - cgroup\\0402 cgroup rw\n";
+    const char *malformed_other_tail =
+        "1 0 0:1 / /sys/fs/cgroup rw - cgroup2 cgroup rw\n"
+        "2 0 0:2 / /mnt/c rw - 9p C:\\134 rw,aname=drvfs;path=C:\\;uid=1000 unexpected\n";
     const char *valid_then_escaped =
         "1 0 0:1 / /sys/fs/cgroup rw - cgroup2 cgroup rw\n"
         "2 0 0:1 / /sys/fs/cgroup\\040x rw - cgroup2 cgroup rw\n";
@@ -247,6 +309,20 @@ static int v2_service_probe(const char *expected_service) {
     assert(!rt_lg_parse_mountinfo(duplicate_mount, strlen(duplicate_mount), parsed_root,
         sizeof(parsed_root), parsed_mount, sizeof(parsed_mount)));
     assert(!rt_lg_parse_mountinfo(escaped_mount, strlen(escaped_mount), parsed_root,
+        sizeof(parsed_root), parsed_mount, sizeof(parsed_mount)));
+    assert(rt_lg_parse_mountinfo(escaping_after, strlen(escaping_after), parsed_root,
+        sizeof(parsed_root), parsed_mount, sizeof(parsed_mount)));
+    assert(strcmp(parsed_root, "/") == 0 && strcmp(parsed_mount, "/sys/fs/cgroup") == 0);
+    assert(rt_lg_parse_mountinfo(escaping_before, strlen(escaping_before), parsed_root,
+        sizeof(parsed_root), parsed_mount, sizeof(parsed_mount)));
+    assert(strcmp(parsed_root, "/") == 0 && strcmp(parsed_mount, "/sys/fs/cgroup") == 0);
+    assert(!rt_lg_parse_mountinfo(escaping_before_bad_cgroup, strlen(escaping_before_bad_cgroup), parsed_root,
+        sizeof(parsed_root), parsed_mount, sizeof(parsed_mount)));
+    assert(!rt_lg_parse_mountinfo(malformed_other_escape, strlen(malformed_other_escape), parsed_root,
+        sizeof(parsed_root), parsed_mount, sizeof(parsed_mount)));
+    assert(!rt_lg_parse_mountinfo(escaped_fstype, strlen(escaped_fstype), parsed_root,
+        sizeof(parsed_root), parsed_mount, sizeof(parsed_mount)));
+    assert(!rt_lg_parse_mountinfo(malformed_other_tail, strlen(malformed_other_tail), parsed_root,
         sizeof(parsed_root), parsed_mount, sizeof(parsed_mount)));
     assert(!rt_lg_parse_mountinfo(valid_then_escaped, strlen(valid_then_escaped), parsed_root,
         sizeof(parsed_root), parsed_mount, sizeof(parsed_mount)));
@@ -275,12 +351,19 @@ static int v2_service_probe(const char *expected_service) {
     assert_v2_rejected("/sys/fs/cgroup/../cgroup", attempt, identities[0]);
     assert_v2_rejected(mount_path, attempt, identities[0]); /* actual cgroup2 mount root */
     assert_v2_rejected("/tmp", attempt, identities[0]); /* wrong filesystem/ancestor */
-    char sibling[4096], symlink_path[4096], temp_dir[] = "/tmp/simple-v2-link-XXXXXX";
+    char sibling[4096], symlink_path[4096], temp_dir[4096];
     assert(snprintf(sibling, sizeof(sibling), "%s-sibling", delegated_path) < (int)sizeof(sibling));
     assert_v2_rejected(sibling, attempt, identities[0]);
     char missing[4096];
     assert(snprintf(missing, sizeof(missing), "%s/missing", delegated_path) < (int)sizeof(missing));
     assert_v2_rejected(missing, attempt, identities[0]); /* missing path */
+    const char *scratch = getenv("TMPDIR");
+    char *scratch_path = realpath(scratch && scratch[0] ? scratch : "/tmp", NULL);
+    assert(scratch_path);
+    int temp_len = snprintf(temp_dir, sizeof(temp_dir), "%s%ssimple-v2-link-XXXXXX",
+        scratch_path, strcmp(scratch_path, "/") == 0 ? "" : "/");
+    free(scratch_path);
+    assert(temp_len >= 0 && (size_t)temp_len < sizeof(temp_dir));
     char *created = mkdtemp(temp_dir); assert(created);
     assert(snprintf(symlink_path, sizeof(symlink_path), "%s/linked", created) < (int)sizeof(symlink_path));
     assert(symlink(delegated_path, symlink_path) == 0);
@@ -321,7 +404,7 @@ static int v2_service_probe(const char *expected_service) {
     /* Exercise the shared V1/V2 transaction's failed-open rollback path using
      * only this service's delegated directory, never the host mount root. */
     fail_parent_open = 1; fail_rollback = 1;
-    SplArray *unknown = rt_lg_parent_acquire_root(dup(parent), attempt, identities[2]);
+    SplArray *unknown = rt_lg_parent_acquire_root(dup(parent), attempt, identities[2], 0);
     assert(field(unknown, 0) == EOWNERDEAD && field(unknown, 1) == -1);
     assert(field(unknown, 2) == 0 && field(unknown, 3) == 0 && !rt_lg_delegation.active);
     snprintf(child_name, sizeof(child_name), "simple-parent-%s", identities[2]);
