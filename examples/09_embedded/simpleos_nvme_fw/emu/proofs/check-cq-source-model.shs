@@ -10,15 +10,11 @@ model=$emu/proofs/Queue.lean
 harness=$emu/proofs/check-cq-source-model.shs
 target=x86_64-unknown-linux-gnu
 toolchain=+leanprover/lean4:v4.33.0
-: "${CQ_SOURCE_COMMIT:?Set CQ_SOURCE_COMMIT to the admitted candidate source commit}"
-: "${SIMPLE_BIN_SHA256:?Set SIMPLE_BIN_SHA256 to the admitted candidate CLI digest}"
-: "${SIMPLE_BIN:?Set SIMPLE_BIN to the admitted candidate CLI}"
-cli=$SIMPLE_BIN
-if [ ! -f "$cli" ] || [ ! -x "$cli" ]; then
-    echo "Expected an executable Simple CLI at $cli (set SIMPLE_BIN)" >&2
-    exit 1
-fi
-cli=$(realpath "$cli")
+: "${CQ_SOURCE_COMMIT:?Set CQ_SOURCE_COMMIT to the exact candidate source commit}"
+case "$#:${1:-}" in
+    0:|1:--preflight|1:--caller-contract) ;;
+    *) echo "Usage: sh $0 [--preflight|--caller-contract]" >&2; exit 2 ;;
+esac
 
 command -v sha256sum >/dev/null
 git_bin=$(realpath "$(command -v git)")
@@ -36,14 +32,12 @@ refuse_preflight() {
     echo "CQ source preflight refused: $*" >&2
     exit 1
 }
-verify_inputs() {
-    case "$CQ_SOURCE_COMMIT$SIMPLE_BIN_SHA256" in
-        *[!0-9a-f]*) refuse_preflight 'expected exact lowercase source and CLI digests' ;;
+verify_sources() {
+    case "$CQ_SOURCE_COMMIT" in
+        *[!0-9a-f]*) refuse_preflight 'expected an exact lowercase source commit' ;;
     esac
-    [ "${#CQ_SOURCE_COMMIT}" -eq 40 ] && [ "${#SIMPLE_BIN_SHA256}" -eq 64 ] ||
-        refuse_preflight 'expected exact lowercase source and CLI digests'
-    [ "$(sha256_of "$cli")" = "$SIMPLE_BIN_SHA256" ] ||
-        refuse_preflight 'candidate CLI SHA-256 mismatch'
+    [ "${#CQ_SOURCE_COMMIT}" -eq 40 ] ||
+        refuse_preflight 'expected an exact lowercase source commit'
     [ "$(sha256_of "$git_bin")" = "$git_digest" ] ||
         refuse_preflight 'Git executable changed'
     git_root=$(git_safe rev-parse --show-toplevel) ||
@@ -70,14 +64,97 @@ EOF
     git_safe diff --no-ext-diff --no-textconv --quiet --ignore-submodules=none "$CQ_SOURCE_COMMIT" -- ||
         refuse_preflight 'Git reports tracked checkout changes'
 }
-verify_inputs
-if [ "${1:-}" = --preflight ] && [ "$#" -eq 1 ]; then
-    echo "CQ source and CLI digest preflight passed"
+verify_inputs() {
+    case "$SIMPLE_BIN_SHA256" in
+        *[!0-9a-f]*) refuse_preflight 'expected an exact lowercase CLI digest' ;;
+    esac
+    [ "${#SIMPLE_BIN_SHA256}" -eq 64 ] ||
+        refuse_preflight 'expected an exact lowercase CLI digest'
+    [ "$(sha256_of "$cli")" = "$SIMPLE_BIN_SHA256" ] ||
+        refuse_preflight 'candidate CLI SHA-256 mismatch'
+    verify_sources
+}
+
+# This is a source-shape check for one method. The generated scalar proof does
+# not check the caller or establish that the compiler lowers this shape faithfully.
+verify_caller_contract() {
+    caller_source=$(git_safe cat-file blob "$CQ_SOURCE_COMMIT:$caller") ||
+        refuse_preflight 'could not read the committed CQ caller'
+    printf '%s\n' "$caller_source" | awk '
+        BEGIN {
+            want[1] = "        if nvme_cq_drained(me.cq_head, me.cq_cid.length()):"
+            want[2] = "            return completion_make(Cid(value: -1), SC_INTERNAL, 0)"
+            want[3] = "        val i = me.cq_head"
+            want[4] = "        val cid = me.cq_cid.get(i)"
+            want[5] = "        val status = me.cq_status.get(i)"
+            want[6] = "        val info = me.cq_info.get(i)"
+            want[7] = "        me.cq_head = me.cq_head + 1"
+            want[8] = "        completion_make(Cid(value: cid), status, info)"
+        }
+        {
+            sub(/\r$/, "")
+            sub(/[ \t]*#.*/, "")
+            sub(/[ \t]+$/, "")
+            if ($0 ~ /^[ \t]*$/) next
+            match($0, /^[ \t]*/)
+            indent = RLENGTH
+            margin = substr($0, 1, indent)
+            text = substr($0, indent + 1)
+            gsub(/[ \t]+/, " ", text)
+            if (in_reap && indent <= 4) in_reap = 0
+            if (text ~ /^(pub )?(fn|me|const|val|var) (fn )?nvme_cq_drained($|[ :(<])/)
+                bad = 1
+            if (indent == 0) {
+                in_emu = (text == "impl NvmeEmu:")
+                in_struct = (text == "struct NvmeEmu:")
+                if (text ~ /^export($| )/) bad = 1
+                if (text ~ /^struct NvmeEmu($|[ :(<])/) {
+                    structs++
+                    if (!in_struct) bad = 1
+                }
+                if (text ~ /^impl NvmeEmu($|[ :(<])/) {
+                    impls++
+                    if (!in_emu) bad = 1
+                }
+                if (text ~ /^use($| )/) {
+                    if (text == "use nvme_cq_guard.{nvme_cq_drained}") imports++
+                    else if (text !~ /^use [a-zA-Z_][a-zA-Z0-9_]*(\.[a-zA-Z_][a-zA-Z0-9_]*)*(\.\*|\.\{[^{}]+\})?$/ ||
+                             text ~ /(^|[^a-zA-Z0-9_])nvme_cq_drained([^a-zA-Z0-9_]|$)/)
+                        bad = 1
+                }
+            }
+            if ((in_emu || in_struct) && margin ~ /\t/) bad = 1
+            if ((in_emu || in_struct) && indent == 4 &&
+                text ~ /^(pub )?(fn|me( fn)?) host_reap($|[ (<])/) {
+                methods++
+                if (!in_emu || margin text != "    me host_reap() -> Completion:") bad = 1
+                in_reap = 1
+                next
+            }
+            if (in_reap && margin text != want[++body]) bad = 1
+        }
+        END { exit (bad || imports != 1 || structs != 1 || impls != 1 || methods != 1 || body != 8) }
+    ' || refuse_preflight 'committed NvmeEmu.host_reap differs from the guarded CQ model'
+}
+
+if [ "${1:-}" = --caller-contract ]; then
+    verify_sources
+    verify_caller_contract
+    echo "CQ caller source contract passed (source structure only)"
     exit 0
 fi
-if [ "$#" -ne 0 ]; then
-    echo "Usage: sh $0 [--preflight]" >&2
-    exit 2
+: "${SIMPLE_BIN_SHA256:?Set SIMPLE_BIN_SHA256 to the admitted candidate CLI digest}"
+: "${SIMPLE_BIN:?Set SIMPLE_BIN to the admitted candidate CLI}"
+if [ ! -f "$SIMPLE_BIN" ] || [ ! -x "$SIMPLE_BIN" ]; then
+    echo "Expected an executable Simple CLI at $SIMPLE_BIN (set SIMPLE_BIN)" >&2
+    exit 1
+fi
+cli=$(realpath "$SIMPLE_BIN")
+verify_inputs
+verify_caller_contract
+if [ "${1:-}" = --preflight ]; then
+    echo "CQ source and CLI digest preflight passed"
+    exit 0
 fi
 command -v lean >/dev/null
 lean_tool() (
@@ -231,6 +308,7 @@ cli_sha256: "$SIMPLE_BIN_SHA256"
 model_target: "$target"
 model_sha256: "$model_digest"
 caller_sha256: "$(sha256_of "$caller")"
+caller_contract: "checked_source_structure"
 lean_sha256: "$lean_digest"
 lean_version_sha256: "$lean_version_digest"
 lean_log_sha256: "$lean_log_digest"
