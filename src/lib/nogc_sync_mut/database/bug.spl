@@ -28,7 +28,7 @@ use std.common.traceability.git_changeset_freshness_v1.{git_oid_parse_v1}
 use std.common.traceability.test_query.{TestRunId}
 use nogc_sync_mut.database.atomic.{FileLock}
 use nogc_sync_mut.database.wal.{WalEntryType, wal_entry_from_line, wal_entry_to_line}
-use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_exists}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_exists, file_read_regular_no_follow_bounded}
 use std.io_runtime.{read_file_text_result}
 use std.nogc_sync_mut.database.csm_seal.{csm_verify, csm_load_body, csm_strip_legacy_header, csm_seal_add, csm_seal_prune, csm_writer_algo, CSM_MISSING, CSM_CORRUPT}
 use nogc_sync_mut.database.checker.{DbIssue, check_duplicate_ids, check_valid_column,
@@ -174,12 +174,15 @@ fn _bug_is_misplaced_log_row(cur_table: text, trimmed: text) -> bool:
 # `bug_scope`, or `bug_fix_claims`, relocate ONLY those 3-column log rows into
 # `bug_investigation_logs` after `.csm` verification so the frozen file stays
 # untouched on disk.
-fn _bug_load_sdn_checked(path: text) -> SdnDatabase?:
-    if val Some(fast) = SdnDatabase.load(path):
+fn _bug_load_sdn_checked(path: text, retain: bool) -> SdnDatabase?:
+    if val Some(fast) = SdnDatabase.load_snapshot(path, retain):
         return Some(fast)
     if not file_exists(path):
         return None
-    val raw_res = read_file_text_result(path)
+    val raw_res = if retain:
+        file_read_regular_no_follow_bounded(path, 500 * 1024 * 1024)
+    else:
+        read_file_text_result(path)
     val raw_content = match raw_res:
         case Ok(content): content
         case Err(_): return None
@@ -246,11 +249,23 @@ fn _bug_load_sdn_checked(path: text) -> SdnDatabase?:
             db.tables["bug_investigation_logs"] = reloc_table
     else:
         return None
+    # The historical parser doesn't replay a WAL. Only record an eligible
+    # snapshot when it can bind the original parsed bytes and journal.
+    if retain:
+        val journal_path = path + ".wal"
+        if not file_exists(journal_path):
+            db._published_snapshot = Some(raw_content)
+        else:
+            match file_read_regular_no_follow_bounded(journal_path, 1048576):
+                case Ok(journal):
+                    db._published_snapshot = Some(raw_content)
+                    db._snapshot_wal = Some(journal)
+                case Err(_): pass
     db.modified = false
     Some(db)
 
 pub fn load_bug_database_checked(path: text) -> Result<BugDatabase, text>:
-    val db_opt = _bug_load_sdn_checked(path)
+    val db_opt = _bug_load_sdn_checked(path, false)
     var db = match db_opt:
         case Some(value): value
         case None: return Err("cannot load {path} (missing, empty, corrupt or stale #sdn-crc32 seal)")
@@ -266,14 +281,12 @@ pub fn merge_bug_database_shards_checked(mut db: SdnDatabase, path: text) -> Res
     val shard_dir = bug_shard_dir(path)
     if not is_dir(shard_dir):
         return Ok(bug_database_from_sdn(db))
-    val merge_error = _bug_merge_shards(db, shard_dir)
-    if merge_error != "":
-        return Err(merge_error)
-    Ok(BugDatabase(db: db, shard_dir: shard_dir, shard_baseline: _bug_shard_contents(db, shard_dir)))
+    val observed = _bug_merge_shards(db, shard_dir)?
+    Ok(BugDatabase(db: db, shard_dir: shard_dir, shard_baseline: _bug_shard_contents(db, shard_dir), shard_observed: observed))
 
 # Wrap an in-memory SdnDatabase in single-file mode (fixtures, snapshots).
 pub fn bug_database_from_sdn(db: SdnDatabase) -> BugDatabase:
-    BugDatabase(db: db, shard_dir: "", shard_baseline: {})
+    BugDatabase(db: db, shard_dir: "", shard_baseline: {}, shard_observed: {})
 
 # ============================================================================
 # Per-bug shards — doc/05_design/infra/tracking/bug_db_shards.md
@@ -446,10 +459,14 @@ fn _bug_remove_rows_batch(mut db: SdnDatabase, ids: Dict<text, bool>):
             table.rows = kept
             db.tables[name] = table
 
-# Merge every shard into `db`, shards in C-sorted filename order so the merged
-# view (and every report generated from it) is deterministic. Returns "" on
-# success, else the reason (fail-closed).
-fn _bug_merge_shards(mut db: SdnDatabase, shard_dir: text) -> text:
+struct _BugShardSnapshot:
+    sdn: text?
+    wal: text?
+
+# Keep the physical snapshot that produced each shard's rows, alongside
+# the separate logical baseline used to decide which bugs are dirty.
+fn _bug_merge_shards(mut db: SdnDatabase, shard_dir: text) -> Result<Dict<text, _BugShardSnapshot>, text>:
+    var observed: Dict<text, _BugShardSnapshot> = {}
     var names: [text] = []
     for entry in dir_list_or_empty(shard_dir):
         val base = _bug_basename(entry)
@@ -464,21 +481,22 @@ fn _bug_merge_shards(mut db: SdnDatabase, shard_dir: text) -> text:
     _bug_remove_rows_batch(db, shard_ids)
     for name in names:
         val id = name.slice(0, name.byte_len() - 4)
-        val shard_opt = _bug_load_sdn_checked(bug_shard_path(shard_dir, id))
+        val shard_opt = _bug_load_sdn_checked(bug_shard_path(shard_dir, id), true)
         val shard = match shard_opt:
             case Some(value): value
-            case None: return "bug shard {name}: unreadable, corrupt or stale #sdn-crc32 seal"
+            case None: return Err("bug shard {name}: unreadable, corrupt or stale #sdn-crc32 seal")
+        observed[id] = _BugShardSnapshot(sdn: shard._published_snapshot, wal: shard._snapshot_wal)
         for (tname, t) in shard.tables:
             val typed: SdnTable = t
             if not allowed_tables.contains(tname):
-                return "bug shard {name}: unknown table {tname}"
+                return Err("bug shard {name}: unknown table {tname}")
             for row in typed.rows:
                 val rid = _bug_row_id(row)
                 if rid != id:
-                    return "bug shard {name}: row id '{rid}' does not match the shard id (duplicate or misplaced bug row)"
+                    return Err("bug shard {name}: row id '{rid}' does not match the shard id (duplicate or misplaced bug row)")
             var target: SdnTable = if db.tables.contains_key(tname): db.tables[tname] else: SdnTable.new(tname, typed.columns)
             if target.columns != typed.columns:
-                return "bug shard {name}: columns of {tname} differ from the legacy table"
+                return Err("bug shard {name}: columns of {tname} differ from the legacy table")
             var rows = target.rows
             for row in typed.rows:
                 rows.push(row)
@@ -489,7 +507,7 @@ fn _bug_merge_shards(mut db: SdnDatabase, shard_dir: text) -> text:
             var table: SdnTable = db.tables[name]
             table.rebuild_index()
             db.tables[name] = table
-    ""
+    Ok(observed)
 
 # One in-memory shard database per bug id (one pass over all tables).
 fn _bug_shard_dbs(db: SdnDatabase, shard_dir: text) -> Dict<text, SdnDatabase>:
@@ -576,10 +594,47 @@ pub fn create_bug_database(path: text) -> BugDatabase:
 
     bug_database_from_sdn(db)
 
+fn _bug_shard_wal_is_idle(journal: text) -> bool:
+    if journal.trim() == "":
+        return true
+    val normalized = journal.replace("\r\n", "\n")
+    val lines = normalized.split("\n")
+    if lines.len() < 2 or lines[0] != "#wal-version:2":
+        return false
+    match wal_entry_from_line(lines[1]):
+        case Some(entry):
+            entry.entry_type == WalEntryType.Checkpoint and entry.table_name == "" and entry.row_key == "" and
+                entry.data == "" and normalized == "#wal-version:2\n" + wal_entry_to_line(entry)
+        case None: false
+
+fn _bug_publish_shard(mut shard: SdnDatabase, observed: _BugShardSnapshot?) -> _BugShardSnapshot?:
+    if val previous = observed:
+        if previous.sdn.is_none() or not _bug_shard_wal_is_idle(previous.wal ?? ""):
+            return None
+        shard._published_snapshot = previous.sdn
+        shard._snapshot_wal = previous.wal
+    val body = shard.serialized_content()
+    var data_lock = FileLock.for_file(shard.path)
+    if not data_lock.try_acquire(5000):
+        return None
+    var journal_lock = FileLock.for_file(shard.path + ".wal")
+    if not journal_lock.try_acquire(5000):
+        data_lock.release()
+        return None
+    # Fresh shard objects have no WAL writer. The owner compares the
+    # original bytes and seals the replacement under both leases.
+    val published = shard.publish_snapshot_locked(body)
+    journal_lock.release()
+    data_lock.release()
+    if not published:
+        return None
+    Some(_BugShardSnapshot(sdn: Some(body), wal: shard._snapshot_wal))
+
 class BugDatabase:
     db: SdnDatabase
     shard_dir: text                    # "" => single-file mode
-    shard_baseline: Dict<text, text>   # bug id -> sealed shard payload at load
+    shard_baseline: Dict<text, text>   # bug id -> logical rows at load
+    shard_observed: Dict<text, _BugShardSnapshot>
 
     fn available_bug_tables() -> [text]:
         var tables: [text] = []
@@ -1212,12 +1267,15 @@ class BugDatabase:
             if not _bug_fix_wal_is_checkpointed(bug_shard_path(self.shard_dir, selected.value)):
                 return false
         for id in touched:
-            # SdnDatabase.save() seals the shard with its .csm sidecar exactly
-            # like the legacy file (config/check/sdn_seal_policy.sdn lists db/*.sdn).
             var shard: SdnDatabase = if shards.contains_key(id): shards[id] else: SdnDatabase.new(bug_shard_path(self.shard_dir, id))
-            if not shard.save():
-                return false
-            self.shard_baseline[id] = shard.serialized_content()
+            val committed = match _bug_publish_shard(shard, self.shard_observed.get(id)):
+                case Some(value): value
+                case None: return false
+            self.shard_observed[id] = committed
+            if shards.contains_key(id):
+                self.shard_baseline[id] = committed.sdn ?? ""
+            else:
+                self.shard_baseline.remove(id)
         self.db.modified = false
         true
 

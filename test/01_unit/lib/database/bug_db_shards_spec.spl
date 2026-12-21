@@ -10,10 +10,11 @@
 
 use std.spec.*
 use std.env.{env_get}
-use std.io.file_ops.{secure_temp_dir}
-use std.io_runtime.{file_exists, read_file_text_result, dir_create_all}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_create_exclusive}
+use std.io_runtime.{file_exists, read_file_text_result, dir_create_all, dir_list_or_empty}
 use std.common.bug.closure_gate_v1.{BugIdV1}
 use std.nogc_sync_mut.database.core.{SdnDatabase, SdnTable, SdnRow}
+use std.nogc_sync_mut.database.wal.{WalEntry, WalEntryType, wal_entry_to_line}
 use std.nogc_sync_mut.database.bug.{Bug, BugSeverity, BugStatus, BugDatabase,
     create_bug_database, load_bug_database, load_bug_database_checked, bug_shard_dir}
 
@@ -116,6 +117,59 @@ describe "Bug database per-bug shards":
         expect(bug_ids(merged)).to_equal(["shard_a", "shard_b", "shard_c"])
         expect(status_of(merged, "shard_a")).to_equal("{BugStatus.Closed}")
         expect(status_of(merged, "shard_b")).to_equal("{BugStatus.Fixed}")
+
+    it "refuses an independently loaded writer after an existing shard was changed":
+        val root = shards_workspace()
+        val path = seed_legacy(root)
+        val legacy = read_text(path)
+        val shard_dir = bug_shard_dir(path)
+        expect(dir_create_all(shard_dir)).to_equal(true)
+        var initial = load_bug_database(path).unwrap()
+        expect(initial.add_investigation_log("shard_a", "original history")).to_equal(true)
+        expect(initial.add_investigation_log("shard_b", "unrelated history")).to_equal(true)
+        expect(initial.save()).to_equal(true)
+        val shard_a = shard_dir + "/shard_a.sdn"
+        val shard_b = shard_dir + "/shard_b.sdn"
+        val other = read_text(shard_b)
+        var first = load_bug_database(path).unwrap()
+        var stale = load_bug_database(path).unwrap()
+        expect(first.add_investigation_log("shard_a", "winning update")).to_equal(true)
+        expect(stale.add_investigation_log("shard_a", "stale update")).to_equal(true)
+        expect(first.save()).to_equal(true)
+        expect(first.add_investigation_log("shard_a", "follow-up update")).to_equal(true)
+        expect(first.save()).to_equal(true)
+        val winner = read_text(shard_a)
+        var entries = dir_list_or_empty(shard_dir)
+        entries.sort()
+        expect(winner).to_contain("original history")
+        expect(winner).to_contain("winning update")
+        expect(winner).to_contain("follow-up update")
+
+        expect(stale.save()).to_equal(false)
+        expect(read_text(shard_a)).to_equal(winner)
+        expect(read_text(shard_b)).to_equal(other)
+        expect(read_text(path)).to_equal(legacy)
+        var after = dir_list_or_empty(shard_dir)
+        after.sort()
+        expect(after).to_equal(entries)
+        val fresh = load_bug_database(path).unwrap()
+        val history = fresh.get_bug("shard_a").unwrap().investigation_log
+        expect(history.contains("stale update")).to_equal(false)
+        expect(history.contains("winning update")).to_equal(true)
+
+        val journal_path = shard_a + ".wal"
+        val pending = WalEntry(sequence: 1, entry_type: WalEntryType.Insert,
+            table_name: "bug_investigation_logs", row_key: "shard_a",
+            data: "shard_a,42,pending observation", timestamp: 0)
+        val journal = "#wal-version:2\n" + wal_entry_to_line(pending)
+        expect(file_create_exclusive(journal_path, journal)).to_equal(true)
+        var with_pending = load_bug_database(path).unwrap()
+        val recovered = with_pending.get_bug("shard_a").unwrap().investigation_log
+        expect(recovered.contains("pending observation")).to_equal(true)
+        expect(with_pending.add_investigation_log("shard_a", "blocked update")).to_equal(true)
+        expect(with_pending.save()).to_equal(false)
+        expect(read_text(shard_a)).to_equal(winner)
+        expect(read_text(journal_path)).to_equal(journal)
 
     it "rejects a shard whose rows carry another bug's id":
         val root = shards_workspace()
