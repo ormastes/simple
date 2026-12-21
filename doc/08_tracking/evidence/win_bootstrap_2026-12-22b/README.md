@@ -15,13 +15,16 @@ at lane budget expiry; P3b/P4 not reached.** No product defect blocked the run;
 one new environment finding (diagnosis_06) cost two fast-abort attempts and is
 fully diagnosed with the exact fix baked into the surviving run command.
 
-At receipt time (06:33 Asia/Seoul) the P3a native-compile phase had produced
-**~222/1789 objects** (~6-7 objects/min with `--threads=6`, cold cache) with
-zero failures; extrapolated P3a compile ETA is on the order of 3-4 more hours
-(the pure-Simple stage-2 producer is ~20x slower per module than the Rust seed
-that did P2 in 13 min — expected, not a regression). The build tree is detached
-and survives session end (same property wb2 relied on); the next lane can
-simply poll `/d/wb/build/phased-selfhost/logs/stage3-a.log`.
+**Continuation check (07:42 Asia/Seoul, ~1h45m into attempt 3): the build is
+still running** (producer pid 21016 alive, spawned batch workers under it, no
+restart by this lane — the same invocation continues). State: **456/1789 cache
+objects, 0 failed, 0 error-count events**; overall rate since 05:57 ≈ 4.3
+objects/min (front-loaded ~6-7/min, ~2.3/min while host shares load with
+batch workers). Extrapolated P3a compile ETA ≈ 5 more hours; the pure-Simple
+stage-2 producer is ~20x slower per module than the Rust seed that did P2 in
+13 min — expected, not a regression. The build tree is detached and survives
+session end (same property wb2 relied on); the next lane can simply poll
+`/d/wb/build/phased-selfhost/logs/stage3-a.log`.
 
 ## New diagnosis this run
 
