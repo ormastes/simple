@@ -71,9 +71,21 @@ struct FdtMockSector:
     lba: u64
     data: [u8]
 
+# Each fat32_mount_dev() may return a fresh device copy. Only the opted-in
+# retry scenario shares its fault schedule and observations across copies.
+var g_fdt_fail_next_dirent: bool = false
+var g_fdt_fail_next_flush: bool = false
+var g_fdt_sync_trace: text = ""
+
+fn _fdt_reset_sync_probe(inject: bool):
+    g_fdt_fail_next_dirent = inject
+    g_fdt_fail_next_flush = inject
+    g_fdt_sync_trace = ""
+
 class FdtMockDev:
     sectors: [FdtMockSector]
     flush_acknowledged: bool
+    observe_sync: bool = false
 
 impl FdtMockDev:
     static fn new() -> FdtMockDev:
@@ -92,6 +104,11 @@ impl FdtMockDev:
         Ok(_fdt_poison_sector())
 
     me write_sector(lba: u64, data: [u8]) -> Result<(), text>:
+        if self.observe_sync and lba == 64u64:
+            g_fdt_sync_trace = g_fdt_sync_trace + "W"
+            if g_fdt_fail_next_dirent:
+                g_fdt_fail_next_dirent = false
+                return Err("injected directory write failure")
         var i = 0
         while i < self.sectors.len():
             if self.sectors[i].lba == lba:
@@ -102,6 +119,11 @@ impl FdtMockDev:
         Ok(())
 
     me flush() -> Result<bool, text>:
+        if self.observe_sync:
+            g_fdt_sync_trace = g_fdt_sync_trace + "F"
+            if g_fdt_fail_next_flush:
+                g_fdt_fail_next_flush = false
+                return Err("injected device flush failure")
         Ok(self.flush_acknowledged)
 
 fn _fdt_zero_sector() -> [u8]:
@@ -430,6 +452,40 @@ describe "fat32_fd_table: durability is generation-bound and fail closed":
         val synced = fat32_fd_sync_object(object_id)
         assert_true(synced.is_ok())
         expect(synced.unwrap()).to_equal(true)
+        fat32_mount_clear()
+
+    it "retries directory and device failures on the same open object":
+        # @req: REQ-OS-KERNEL-001
+        fat32_mount_clear()
+        fat32_fd_clear_for_test()
+        var dev = _fdt_make_dev()
+        _fdt_reset_sync_probe(true)
+        dev.observe_sync = true
+        val fs = _fdt_fs_from(dev)
+        fat32_mount_publish(fs, dev)
+        fat32_fd_register(32u64, 12, _fdt_handle(15u32, 0u64, 11u64))
+        val object_id = fat32_fd_object_id(32u64, 12)
+
+        step("A failed directory write must skip the device flush")
+        val metadata = fat32_fd_sync_object(object_id)
+        assert_true(metadata.is_err())
+        expect(metadata.unwrap_err()).to_equal(-5)
+        expect(g_fdt_sync_trace).to_equal("W")
+
+        step("The next attempt must write metadata before reporting the device error")
+        val durable = fat32_fd_sync_object(object_id)
+        assert_true(durable.is_err())
+        expect(durable.unwrap_err()).to_equal(-5)
+        expect(g_fdt_sync_trace).to_equal("WWF")
+
+        step("Retry without reopening and require an acknowledged flush")
+        val retried = fat32_fd_sync_object(object_id)
+        assert_true(retried.is_ok())
+        expect(retried.unwrap()).to_equal(true)
+        expect(g_fdt_sync_trace).to_equal("WWFWF")
+        expect(fat32_fd_object_id(32u64, 12)).to_equal(object_id)
+        _fdt_reset_sync_probe(false)
+        fat32_fd_clear(32u64, 12)
         fat32_mount_clear()
 
     it "rejects a negative flush acknowledgement and a retired generation":

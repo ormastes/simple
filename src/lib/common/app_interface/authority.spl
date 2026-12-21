@@ -532,6 +532,13 @@ fn _parse_text_array(arr: [SdnValue], label: text) -> Result<[text], text>:
         ai = ai + 1
     Ok(out)
 
+fn _opt_text_field(entry: Dict<text, SdnValue>, key: text, label: text) -> Result<[text], text>:
+    if not entry.contains_key(key):
+        return Ok([])
+    match entry[key]:
+        case SdnValue.Array(a): _parse_text_array(a, label)
+        case _: Err("invalid_" + key + ":" + label)
+
 pub fn authority_parse_policy_sdn(sdn_source: text) -> Result<AuthorityPolicy, text>:
     val limits = sdn_strict_limits_v1()
     val doc = match sdn_parse_strict_v1(sdn_source, limits):
@@ -581,18 +588,22 @@ pub fn authority_parse_policy_sdn(sdn_source: text) -> Result<AuthorityPolicy, t
                 case SdnValue.Array(a): a
                 case _: return Err("invalid_resource_rule_regions:" + resource_id)
             val regs = _parse_text_array(regs_raw, resource_id)?
-            val release = if entry.contains_key("payload_release"):
-                match entry["payload_release"]:
-                    case SdnValue.String("agent"): ReleaseAudience.AgentSurface
-                    case SdnValue.String("public"): ReleaseAudience.PublicExport
-                    case _: ReleaseAudience.HumanSurface
-            else:
-                ReleaseAudience.HumanSurface
+            val nq = _opt_text_field(entry, "named_query_use_fields", resource_id)?
+            val dq = _opt_text_field(entry, "dynamic_query_fields", resource_id)?
+            val rf = _opt_text_field(entry, "release_fields", resource_id)?
+            var audiences: [ReleaseAudience] = [ReleaseAudience.HumanSurface]
+            if entry.contains_key("release_audiences"):
+                audiences = []
+                for name in _opt_text_field(entry, "release_audiences", resource_id)?:
+                    audiences.push(release_audience_from_name(name)?)
             resource_rules.push(ResourcePolicyRule(
                 resource_id: resource_id,
                 operations: ops,
                 regions: regs,
-                payload_release: release
+                named_query_use_fields: nq,
+                dynamic_query_fields: dq,
+                release_fields: rf,
+                release_audiences: audiences
             ))
             ri = ri + 1
     var operation_rules: [OperationPolicyRule] = []
@@ -628,9 +639,8 @@ pub fn authority_parse_policy_sdn(sdn_source: text) -> Result<AuthorityPolicy, t
                     case _: return Err("invalid_input_mode:" + operation_id)
             val release = if entry.contains_key("payload_release"):
                 match entry["payload_release"]:
-                    case SdnValue.String("agent"): ReleaseAudience.AgentSurface
-                    case SdnValue.String("public"): ReleaseAudience.PublicExport
-                    case _: ReleaseAudience.HumanSurface
+                    case SdnValue.String(s): release_audience_from_name(s)?
+                    case _: return Err("invalid_payload_release:" + operation_id)
             else:
                 ReleaseAudience.HumanSurface
             operation_rules.push(OperationPolicyRule(

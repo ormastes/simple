@@ -235,4 +235,117 @@ pub fn verified_cas_verify_portable_hir_bytes_v1(reference: PortableObjectRefV1,
         return _verification_failure_v1(kind, "portable_hir_verification_failed")
     _verification_success_v1(kind, encoded_hir)
 
+# reason: boolean predicate gating full semantic decoder admission across CAS object kinds
+@allow(primitive_api)
+pub fn verified_cas_semantic_kind_admitted_v1(kind: text) -> bool:
+    if kind == "native_object":
+        return true
+    if kind == "portable_hir_object" or kind == "target_artifact":
+        return false
+    verified_cas_kind_known_v1(kind) and verified_cas_kind_available_v1(kind)
+
+pub fn verified_cas_semantic_digest_v1(kind: text, bytes: [u8]) -> text:
+    if kind == "native_object":
+        return canonical_cache_object_digest_v1(bytes)
+    verified_cas_kind_digest_v1(kind, bytes)
+
+fn _semantic_verifier_identity_v1(kind: text) -> text:
+    if kind == "native_object":
+        return sha256_text("simple.verified-cas.cch1-semantic.v1\u0000native_object\u0000schema=1\u0000tag=7\u0000digest=domain-separated-simple.cas.object.v1")
+    val base = verified_cas_kind_verifier_identity_v1(kind)
+    if base == "":
+        return ""
+    sha256_text("simple.verified-cas.semantic.v1\u0000" + kind + "\u0000" + base)
+
+fn _semantic_verification_failure_v1(kind: text, error: text) -> VerifiedCasKindVerificationV1:
+    val schema = if kind == "native_object": 1 else: verified_cas_kind_schema_v1(kind)
+    VerifiedCasKindVerificationV1(
+        ok: false,
+        kind: kind,
+        schema: schema,
+        verifier_identity: _semantic_verifier_identity_v1(kind),
+        canonical_bytes: [],
+        error: error
+    )
+
+fn _semantic_verification_success_v1(kind: text, bytes: [u8]) -> VerifiedCasKindVerificationV1:
+    val schema = if kind == "native_object": 1 else: verified_cas_kind_schema_v1(kind)
+    VerifiedCasKindVerificationV1(
+        ok: true,
+        kind: kind,
+        schema: schema,
+        verifier_identity: _semantic_verifier_identity_v1(kind),
+        canonical_bytes: bytes,
+        error: ""
+    )
+
+pub fn verified_cas_verify_semantic_bytes_v1(
+        kind: text,
+        bytes: [u8]) -> VerifiedCasKindVerificationV1:
+    if kind == "portable_hir_object":
+        return _semantic_verification_failure_v1(kind, "portable_hir_requires_reference_aware_api")
+    if not verified_cas_semantic_kind_admitted_v1(kind):
+        if verified_cas_kind_known_v1(kind):
+            return _semantic_verification_failure_v1(kind, "cas_kind_verifier_unavailable")
+        return _semantic_verification_failure_v1(kind, "unknown_cas_kind")
+    if bytes.len() == 0 or bytes.len() > VERIFIED_CAS_REGISTRY_MAX_BYTES_V1:
+        return _semantic_verification_failure_v1(kind, "cas_kind_bounds_exceeded")
+    if kind == "source_blob":
+        val decoded = canonical_source_blob_decode_bounded_v1(
+            bytes, VERIFIED_CAS_REGISTRY_MAX_BYTES_V1,
+            canonical_cache_max_entries_v1(), canonical_cache_max_text_bytes_v1())
+        if not decoded.ok:
+            return _semantic_verification_failure_v1(kind, decoded.error)
+        val value = match decoded.value:
+            case Some(item): item
+            case None: return _semantic_verification_failure_v1(kind, "missing_source_blob")
+        if canonical_source_blob_encode_v1(value) != bytes:
+            return _semantic_verification_failure_v1(kind, "noncanonical_source_blob_bytes")
+        return _semantic_verification_success_v1(kind, bytes)
+    if kind == "compile_snapshot":
+        val decoded = canonical_compile_snapshot_decode_bounded_v1(
+            bytes, VERIFIED_CAS_REGISTRY_MAX_BYTES_V1,
+            canonical_cache_max_entries_v1(), canonical_cache_max_text_bytes_v1())
+        if not decoded.ok:
+            return _semantic_verification_failure_v1(kind, decoded.error)
+        val value = match decoded.value:
+            case Some(item): item
+            case None: return _semantic_verification_failure_v1(kind, "missing_compile_snapshot")
+        if canonical_compile_snapshot_encode_v1(value) != bytes:
+            return _semantic_verification_failure_v1(kind, "noncanonical_compile_snapshot_bytes")
+        return _semantic_verification_success_v1(kind, bytes)
+    if kind == "public_summary":
+        val decoded = canonical_public_summary_decode_bounded_v1(
+            bytes, VERIFIED_CAS_REGISTRY_MAX_BYTES_V1,
+            canonical_cache_max_entries_v1(), canonical_cache_max_text_bytes_v1())
+        if not decoded.ok:
+            return _semantic_verification_failure_v1(kind, decoded.error)
+        return _semantic_verification_success_v1(kind, bytes)
+    if kind == "file_ast":
+        val decoded = canonical_file_ast_decode_bounded_v1(
+            bytes, VERIFIED_CAS_REGISTRY_MAX_BYTES_V1,
+            canonical_cache_max_entries_v1(), canonical_cache_max_text_bytes_v1())
+        if not decoded.ok:
+            return _semantic_verification_failure_v1(kind, decoded.error)
+        return _semantic_verification_success_v1(kind, bytes)
+    if kind == "semantic_read_set":
+        val decoded = canonical_semantic_read_set_decode_bounded_v1(
+            bytes, VERIFIED_CAS_REGISTRY_MAX_BYTES_V1,
+            canonical_cache_max_entries_v1(), canonical_cache_max_text_bytes_v1())
+        if not decoded.ok:
+            return _semantic_verification_failure_v1(kind, decoded.error)
+        return _semantic_verification_success_v1(kind, bytes)
+    if kind == "native_object":
+        val decoded = canonical_native_object_decode_bounded_v1(
+            bytes, VERIFIED_CAS_REGISTRY_MAX_BYTES_V1,
+            canonical_cache_max_text_bytes_v1())
+        if not decoded.ok:
+            return _semantic_verification_failure_v1(kind, decoded.error)
+        return _semantic_verification_success_v1(kind, bytes)
+    val base_res = verified_cas_verify_kind_bytes_v1(kind, bytes)
+    if not base_res.ok:
+        return _semantic_verification_failure_v1(kind, base_res.error)
+    _semantic_verification_success_v1(kind, bytes)
+
 export VERIFIED_CAS_REGISTRY_MAX_BYTES_V1
+export verified_cas_semantic_kind_admitted_v1, verified_cas_semantic_digest_v1, verified_cas_verify_semantic_bytes_v1

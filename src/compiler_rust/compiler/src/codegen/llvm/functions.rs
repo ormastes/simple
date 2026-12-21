@@ -3393,7 +3393,7 @@ impl LlvmBackend {
                     // dedicated mutating-method channel.
                     "write_span" => Some("rt_array_write_span"),
                     "fill_span" => Some("rt_array_fill_span"),
-                    "clear" => Some("rt_array_clear"),
+                    "clear" => Some("rt_clear"),
                     "reserve" => Some("rt_array_reserve"),
                     "enumerate" => Some("rt_array_enumerate"),
                     "join" => Some("rt_string_join"),
@@ -3613,8 +3613,12 @@ impl LlvmBackend {
                             .build_call(rt_func, &arg_vals, "rtcall")
                             .map_err(|e| crate::error::factory::llvm_build_failed("rt method call", &e))?
                     };
-                    // For in-place mutating methods, return receiver
-                    let in_place = matches!(method, "push" | "clear" | "reverse" | "sort");
+                    // For in-place mutating methods, return receiver.
+                    // `clear` is excluded because `rt_clear` returns the
+                    // receiver for Array/Dict and a new empty text for String;
+                    // discarding its return value would hand back the uncleared
+                    // text receiver.
+                    let in_place = matches!(method, "push" | "reverse" | "sort");
                     if let Some(d) = dest {
                         if in_place {
                             let recv_val = self.get_vreg(receiver, vreg_map)?;

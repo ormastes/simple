@@ -11,6 +11,10 @@ static void say(const char *s)
 static unsigned char sector[512];
 static const char before[] = "SIMPLEOS_PERSIST_BEFORE_8E1376FB";
 static const char after[] = "SIMPLEOS_PERSIST_AFTER__8E1376FB";
+#if TEST_FLUSH_RETRY
+static const char retry[] = "SIMPLEOS_PERSIST_RETRY__8E1376FB";
+_Static_assert(sizeof(retry) == sizeof(before), "retry must preserve directory size");
+#endif
 static void pass(const char *verdict)
 {
     say(verdict);
@@ -59,6 +63,12 @@ void probe(void)
         return;
     }
     const unsigned char *buf = (void *)simpleos_fat32_path_read_buffer_addr();
+#if TEST_FLUSH_RETRY
+    if (equal(buf, retry)) {
+        pass("FAT32_RETRY_REBOOT_OK\n");
+        return;
+    }
+#endif
     if (equal(buf, after)) {
         pass("FAT32_PERSIST_REBOOT_OK\n");
         return;
@@ -89,6 +99,23 @@ void probe(void)
         return;
     }
     int64_t flush_result = simpleos_nvme_flush(0);
+#if TEST_FLUSH_RETRY
+    if (flush_result != -5) {
+        say("FAT32_EXPECTED_FLUSH_EIO\n");
+        return;
+    }
+    say("FAT32_FIRST_FLUSH_EIO\n");
+    /* Distinct payload proves the same live queue accepted a subsequent write. */
+    for (unsigned i = 0; i < sizeof(retry) - 1; i++)
+        sector[i] = (unsigned char)retry[i];
+    if (simpleos_nvme_write_sector(0, TEST_LBA, (uintptr_t)sector) ||
+        simpleos_nvme_flush(0) ||
+        simpleos_fat32_read_path("/PERSIST.TXT", 12) || !equal(buf, retry)) {
+        say("FAT32_FLUSH_RETRY_FAIL\n");
+        return;
+    }
+    pass("FAT32_FLUSH_RETRY_OK\n");
+#else
     if (flush_result == -5) {
         pass("FAT32_FLUSH_IO_ERROR\n");
         return;
@@ -102,4 +129,5 @@ void probe(void)
         return;
     }
     pass("FAT32_PERSIST_FLUSH_OK\n");
+#endif
 }

@@ -5,12 +5,10 @@
 <p align="center">An extremely typed, self-hosted programming language for LLM-assisted development.</p>
 
 <p align="center">
-
-[![Release Support](https://img.shields.io/badge/release-1.0.0--rc.1%20(see%20support%20policy)-blue)](release/support.sdn)
-[![Install Guide](https://img.shields.io/badge/install-1.0%20guide-green)](doc/07_guide/install/simple_1_0_install.md)
-[![License](https://img.shields.io/badge/license-Apache_2.0-blue.svg)](LICENSE)
-[![Docs](https://img.shields.io/badge/docs-guides-informational)](doc/07_guide/README.md)
-
+  <a href="release/support.sdn"><img alt="Release 1.0.0-rc.1" src="https://img.shields.io/badge/release-1.0.0--rc.1-blue"></a>
+  <a href="doc/07_guide/install/simple_1_0_install.md"><img alt="Install guide" src="https://img.shields.io/badge/install-1.0%20guide-green"></a>
+  <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache_2.0-blue.svg"></a>
+  <a href="doc/07_guide/README.md"><img alt="Docs" src="https://img.shields.io/badge/docs-guides-informational"></a>
 </p>
 
 Simple is an extremely typed, self-hosted programming language designed for LLM-assisted development. Its readable, indentation-based syntax and precise type checks give developers and coding agents fast feedback. [Type system](doc/07_guide/language/type_system.md) · [MCP](doc/07_guide/app/mcp/mcp.md)

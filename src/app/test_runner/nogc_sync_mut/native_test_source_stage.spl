@@ -3,15 +3,29 @@ use std.nogc_sync_mut.io.file_ops.{file_exists, file_size_raw,
     file_read_regular_no_follow_bounded_bytes, file_write_bytes, file_delete, secure_temp_dir}
 use std.nogc_sync_mut.io.dir_ops.{dir_remove}
 use std.io_runtime.{dir_exists}
-use compiler.driver.scv.compile_source_inventory_core.{compile_source_inventory_plain_checkout_v1}
 
 struct NativeTestSourceStageV1:
     directory: text
     path: text
 
+fn _plain_checkout_path_v1(path: text) -> text:
+    val slashed: text = if path.starts_with("\\\\") or (path.byte_len() >= 2 and path.substring(1, 2) == ":"): path.replace("\\", "/") else: path
+    val stripped: text = if slashed.starts_with("//?/UNC/"): "//" + slashed.substring(8) elif slashed.starts_with("//?/"): slashed.substring(4) else: slashed
+    if stripped == "": return ""
+    if not stripped.starts_with("/") and not (stripped.byte_len() >= 3 and stripped.substring(1, 3) == ":/"):
+        return ""
+    if stripped.contains("/.") and (stripped.contains("/./") or stripped.contains("/../") or
+            stripped.ends_with("/.") or stripped.ends_with("/..")):
+        return ""
+    val total_bytes = stripped.byte_len()
+    var byte_idx = total_bytes
+    while byte_idx > 1 and stripped.byte_at(byte_idx - 1) == 47:
+        byte_idx = byte_idx - 1
+    if byte_idx == total_bytes: stripped else: stripped.substring(0, byte_idx)
+
 fn native_test_source_checkout_v1(root: text) -> bool:
     root != "" and not root.contains("\0") and not root.contains("\n") and
-        compile_source_inventory_plain_checkout_v1(root) == root and
+        _plain_checkout_path_v1(root) == root and
         (dir_exists(root + "/.git") or file_exists(root + "/.git")) and
         dir_exists(root + "/test")
 
@@ -36,7 +50,7 @@ fn native_test_cleanup_source_v1(stage: NativeTestSourceStageV1, keep_artifacts:
     dir_remove(stage.directory, false)
 
 fn native_test_stage_source_v1(checkout_root: text, source_path: text) -> Result<NativeTestSourceStageV1, text>:
-    val root = compile_source_inventory_plain_checkout_v1(checkout_root)
+    val root = _plain_checkout_path_v1(checkout_root)
     if not native_test_source_checkout_v1(root):
         return Err("native-test-source: canonical checkout root with a test directory is required")
     if source_path == "" or source_path.contains("\0") or not file_exists(source_path):
@@ -47,7 +61,7 @@ fn native_test_stage_source_v1(checkout_root: text, source_path: text) -> Result
         case Ok(value): value
         case Err(reason): return Err("native-test-source: source read failed: " + reason)
     val directory = match secure_temp_dir(root + "/test", "native-generated-"):
-        case Ok(value): compile_source_inventory_plain_checkout_v1(value)
+        case Ok(value): _plain_checkout_path_v1(value)
         case Err(reason): return Err("native-test-source: staging directory failed: " + reason)
     val stage = NativeTestSourceStageV1(directory: directory, path: directory + "/entry.spl")
     if not native_test_source_stage_valid_v1(stage):

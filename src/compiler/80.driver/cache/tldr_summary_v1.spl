@@ -12,7 +12,7 @@
 # Decl identity = (module_id, stable_symbol_id).
 #
 # Wire form:
-#   tldr-summary-v1.4\nmodule: <id>\nsource: sha256:<hex>\ndigest: sha256:<hex>\n
+#   tldr-summary-v1.7\nmodule: <id>\nsource: sha256:<hex>\ndigest: sha256:<hex>\n
 #   <section records, sorted>
 # `digest` is sha256 over the full rendered section body (struct fields,
 # signatures, variants), NOT interface_digest_of_source (under-captures fields).
@@ -43,16 +43,16 @@ use compiler.common.cache_contract.hash_algorithm_registry_v1.{HASH_ALGO_SHA256_
     digest_v1_text, digest_v1_parse, digest_admits_identity_v1}
 use compiler.driver.cache.hash_digest_v1.{digest_v1_of_text}
 use compiler.driver.cache.module_tldr_sections_v1.{module_tldr_sections_of_source_v1,
-    module_tldr_sections_render_v1, module_tldr_sections_parse_v1,
+    module_tldr_sections_render_v1, module_tldr_sections_parse_v1, module_tldr_strip_pub_v1,
     module_tldr_scan_triple_state_v1 as _tldr_scan_triple_state_v1}
 use compiler.driver.cache.tldr_layout_v1.{tldr_publish_v1}
 use compiler.semantics.symbol_id.stable_id.{SymbolComponents, stable_symbol_id}
 
 
-# v1.4: companion sections exclude multiline-string contents. Reject prior
-# same-source summaries whose verified bodies may contain doc-only layouts;
-# the existing publisher regenerates them without deleting unrelated caches.
-val TLDR_SUMMARY_MAGIC_V1: text = "tldr-summary-v1.4"
+# v1.7: recognize `unit Name: T` / `unit Name = A / B` declarations and
+# multi-line trailing-comma `export` lists. Prior v1.6 on-disk summaries
+# regenerate automatically.
+val TLDR_SUMMARY_MAGIC_V1: text = "tldr-summary-v1.7"
 
 var _TLDR_FALLBACKS_V1: i64 = 0
 
@@ -146,26 +146,46 @@ fn _tldr_count_v1(s: text, ch: text) -> i64:
 # Names re-exported by `pub use a.b.{x, y as z}` / `export use a.b.{x}`;
 # nil when the form is not an explicit brace list (glob, bare module).
 fn _tldr_strip_line_comment_v1(raw_line: text) -> text:
-    var in_str = false
+    var in_dq = false
+    var in_sq = false
     var escaped = false
     var i = 0
     val n = raw_line.byte_len()
     while i < n:
         val b = raw_line.byte_at(i)
-        if in_str:
+        if in_dq:
             if escaped:
                 escaped = false
             elif b == 92:
                 escaped = true
             elif b == 34:
-                in_str = false
+                in_dq = false
+        elif in_sq:
+            if escaped:
+                escaped = false
+            elif b == 92:
+                escaped = true
+            elif b == 39:
+                in_sq = false
         else:
             if b == 34:
-                in_str = true
+                in_dq = true
+            elif b == 39:
+                in_sq = true
             elif b == 35:
                 return raw_line.substring(0, i)
         i = i + 1
     raw_line
+
+fn _tldr_header_unbalanced_v1(kind: text, header_scan: text) -> bool:
+    if _tldr_count_v1(header_scan, "(") > _tldr_count_v1(header_scan, ")"):
+        return true
+    if kind == "const":
+        if _tldr_count_v1(header_scan, "[") > _tldr_count_v1(header_scan, "]"):
+            return true
+        if _tldr_count_v1(header_scan, "{") > _tldr_count_v1(header_scan, "}"):
+            return true
+    false
 
 fn _tldr_strip_stmt_comments_v1(stmt: text) -> text:
     var cleaned_lines: [text] = []
@@ -189,10 +209,23 @@ fn _tldr_reexport_names_v1(spec: text) -> [text]?:
     if names.len() == 0: return None
     Some(names)
 
+fn _tldr_is_unit_decl_rest_v1(rest: text) -> bool:
+    if rest == "":
+        return false
+    val b0 = rest.byte_at(0)
+    val valid_start = (b0 >= 65 and b0 <= 90) or (b0 >= 97 and b0 <= 122) or b0 == 95
+    if not valid_start:
+        return false
+    if _tldr_ident_end_v1(rest) <= 0:
+        return false
+    rest.contains(":") or rest.contains("=")
+
 fn _tldr_line_starts_section_v1(word: text, decl: text) -> bool:
     if word == "impl" or word == "extend":
         return true
     if word == "struct" or word == "class" or word == "enum" or word == "bitfield" or word == "type":
+        return true
+    if word == "unit" and decl.byte_len() > 5 and _tldr_is_unit_decl_rest_v1(decl.substring(5).trim()):
         return true
     if word == "trait" or word == "val" or word == "const" or word == "var":
         return true
@@ -261,8 +294,9 @@ pub fn tldr_summary_entries_v1(module_id: text, source: text) -> [text]:
                 continue
             attrs.push(attr_trimmed)
             continue
-        val is_pub = line.starts_with("pub ")
-        var decl = if is_pub: line.substring(4) else: line
+        val is_plain_pub = line.starts_with("pub ")
+        val after_pub = module_tldr_strip_pub_v1(line)
+        var decl = after_pub
         if decl.starts_with("extern "):
             decl = decl.substring(7)
         if decl.starts_with("static "):
@@ -274,10 +308,20 @@ pub fn tldr_summary_entries_v1(module_id: text, source: text) -> [text]:
         if word == "import" or word == "use" or word == "export":
             # Source-ordered statement text: strip `#` comments outside string
             # literals on each line BEFORE counting `{` / `}` so comment braces
-            # never corrupt multiline statement accumulation.
+            # never corrupt multiline statement accumulation. Trailing-comma
+            # `export` lists also continue across indented/blank/comment lines.
             var stmt = _tldr_strip_line_comment_v1(line).trim()
-            while li < lines.len() and not in_triple_str and _tldr_count_v1(stmt, "{") > _tldr_count_v1(stmt, "}"):
+            while li < lines.len() and not in_triple_str:
+                val brace_open = _tldr_count_v1(stmt, "{") > _tldr_count_v1(stmt, "}")
+                val export_cont = word == "export" and stmt.trim().ends_with(",")
+                if not brace_open and not export_cont:
+                    break
                 val cont_raw = lines[li]
+                if not brace_open and export_cont:
+                    val cont_trim = cont_raw.trim()
+                    if cont_trim != "" and not cont_trim.starts_with("#") and
+                            not cont_raw.starts_with(" ") and not cont_raw.starts_with("\t"):
+                        break
                 in_triple_str = _tldr_scan_triple_state_v1(cont_raw, in_triple_str)
                 if in_triple_str:
                     out = _tldr_note_fallback_v1(module_id, "multiline-string", out)
@@ -293,13 +337,12 @@ pub fn tldr_summary_entries_v1(module_id: text, source: text) -> [text]:
             impl_stmts.push(impl_header)
             attrs = []
             continue
-        if word == "import" or (word == "use" and not is_pub):
+        if word == "import" or (word == "use" and not is_plain_pub):
             attrs = []
             continue
         if word == "use" or (word == "export" and rest.starts_with("use ")):
             var full_stmt = use_stmts[use_stmts.len() - 1]
-            if full_stmt.starts_with("pub "):
-                full_stmt = full_stmt.substring(4).trim()
+            full_stmt = module_tldr_strip_pub_v1(full_stmt).trim()
             if full_stmt.starts_with("export "):
                 full_stmt = full_stmt.substring(7).trim()
             val spec = if full_stmt.starts_with("use "): full_stmt.substring(4).trim() else: rest
@@ -313,10 +356,15 @@ pub fn tldr_summary_entries_v1(module_id: text, source: text) -> [text]:
             attrs = []
             continue
         if word == "export":
-            if rest.ends_with("*") or rest.contains(" from "):
-                out = _tldr_note_fallback_v1(module_id, "reexport:" + rest, out)
+            var full_export = use_stmts[use_stmts.len() - 1].trim()
+            full_export = module_tldr_strip_pub_v1(full_export).trim()
+            val export_rest = if full_export.starts_with("export "): full_export.substring(7).trim() else: rest
+            if export_rest.ends_with("*") or export_rest.contains(" from "):
+                out = _tldr_note_fallback_v1(module_id, "reexport:" + export_rest, out)
+            elif export_rest.ends_with(","):
+                out = _tldr_note_fallback_v1(module_id, "unclosed-export", out)
             else:
-                for part in rest.split(","):
+                for part in export_rest.replace("\n", " ").split(","):
                     val name = part.trim()
                     if name != "" and not exported.contains(name):
                         exported.push(name)
@@ -327,6 +375,8 @@ pub fn tldr_summary_entries_v1(module_id: text, source: text) -> [text]:
             kind = "fn"
         if word == "struct" or word == "class" or word == "enum" or word == "bitfield" or word == "type":
             kind = "type"
+        if word == "unit" and _tldr_is_unit_decl_rest_v1(rest):
+            kind = "type"
         if word == "trait":
             kind = "trait"
         if word == "val" or word == "const" or word == "var":
@@ -335,24 +385,33 @@ pub fn tldr_summary_entries_v1(module_id: text, source: text) -> [text]:
             out = _tldr_note_fallback_v1(module_id, "unsupported:" + word, out)
             attrs = []
             continue
-        # A header spans continuation lines until its parentheses balance.
+        # A header spans continuation lines until its parentheses balance (and
+        # for val/const/var initializers, brackets and braces balance too).
         var header = line.trim()
         var header_scan = line.trim()
-        while li < lines.len() and not in_triple_str and _tldr_count_v1(header_scan, "(") > _tldr_count_v1(header_scan, ")"):
+        var header_stripped = false
+        while li < lines.len() and not in_triple_str and _tldr_header_unbalanced_v1(kind, header_scan):
+            if not header_stripped:
+                header = _tldr_strip_line_comment_v1(header).trim()
+                header_stripped = true
             val cont_line = lines[li]
             in_triple_str = _tldr_scan_triple_state_v1(cont_line, in_triple_str)
             if in_triple_str:
                 out = _tldr_note_fallback_v1(module_id, "multiline-string", out)
                 triple_in_section = false
                 triple_fallback_noted = true
-            header = header + " " + cont_line.trim()
+            val cont_clean = _tldr_strip_line_comment_v1(cont_line).trim()
+            if cont_clean != "":
+                header = header + " " + cont_clean
             header_scan = header_scan + "\n" + cont_line.trim()
             li = li + 1
+        if not in_triple_str and _tldr_header_unbalanced_v1(kind, header_scan):
+            out = _tldr_note_fallback_v1(module_id, "unclosed-header", out)
         val name = rest.substring(0, _tldr_ident_end_v1(rest))
         val id = stable_symbol_id(SymbolComponents(package: "simple", module_path: module_id,
             item_kind: kind, owner_id: "", name: name, signature: header))
         out.push("decl|{kind} {name} id={id} cfg={attrs.join(";")} sig={header}")
-        if is_pub and not exported.contains(name):
+        if is_plain_pub and not exported.contains(name):
             exported.push(name)
         attrs = []
     if in_docstring:
@@ -434,7 +493,7 @@ pub fn tldr_summary_ensure_v1(root: text, module_id: text, source: text) -> [tex
 
 pub val TLDRP1_MAGIC_V1: text = "TLDRP1"
 pub val TLDRP1_VERSION_V1: i64 = 1
-pub val TLDRP1_LAYOUT_TAG_V1: i64 = 17039874       # 0x01040202
+pub val TLDRP1_LAYOUT_TAG_V1: i64 = 17039877       # 0x01040205
 pub val TLDRP1_HEADER_BYTES_V1: i64 = 64
 pub val TLDRP1_DIR_ENTRY_BYTES_V1: i64 = 48
 pub val TLDRP1_SECTION_RECORD_BYTES_V1: i64 = 16
@@ -1453,7 +1512,7 @@ pub fn tldr_pack_lookup_v1(
             )
     _tldrp_lookup_miss("module-not-found", module_id)
 
-# Render a TLDRP1 lookup into canonical tldr-summary-v1.4 wire text for TldrTableV1 slots.
+# Render a TLDRP1 lookup into canonical tldr-summary-v1.7 wire text for TldrTableV1 slots.
 pub fn tldr_pack_render_module_v1(lookup: TldrPackLookupResultV1) -> text:
     if not lookup.hit:
         return ""

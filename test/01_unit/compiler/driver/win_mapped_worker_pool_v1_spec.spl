@@ -1057,3 +1057,63 @@ describe "Lane D POSIX Fork COW Calibration & Batch MIR Reclaim":
         hir_cache_ir_shm_memo_reset_v1()
         val _es2 = env_set("SIMPLE_IR_SHM", saved_ir_shm)
         _sim_reset_slabs()
+
+    it "reuses mapped slabs on warm fast path across sweeps and handles partial-miss fallback cleanly":
+        step("seed generation 1 with FPT2 and TLDRP1 slabs and verify zero-open warm reuse across sweeps")
+        _sim_reset_slabs()
+        val hir_w1 = _mk_test_hir("pkg.warm1", "fn_warm1")
+        _sim_fpt2_g1 = frozen_provider_fpt2_encode_pack_v1(
+            [driver_frozen_provider_project_hir_to_fpt2_v1(hir_w1, "x86_64-win32")], 1).unwrap()
+        _sim_tldr_g1 = tldr_pack_encode_v1(
+            [TldrPackModuleInputV1(module_id: "pkg.warm1", source: "pub fn fn_warm1(): pass")], 1).unwrap()
+        _sim_tldr_g2 = tldr_pack_encode_v1(
+            [TldrPackModuleInputV1(module_id: "pkg.warm2", source: "pub fn fn_warm2(): pass")], 1).unwrap()
+        val w_ports = _sim_ports()
+        val noop_run = \t, c: (0, t.module_paths, "")
+        val t_cold = ShmWorkerTaskV1(
+            task_id: "w-cold", generation: 1, snapshot_digest: "sw1", slab_root_dir: ".",
+            fpt2_slab_paths: ["g1.fpt2"], tldr_slab_paths: ["g1.tldrp1"], spab_slab_paths: [],
+            module_paths: ["a.spl"], output_dir: "", mir_queue: "", hir_queue: "",
+            owner: "w0", shutdown: false, worker_args: []
+        )
+        val t_warm = ShmWorkerTaskV1(
+            task_id: "w-warm", generation: 1, snapshot_digest: "sw1", slab_root_dir: ".",
+            fpt2_slab_paths: ["g1.fpt2"], tldr_slab_paths: ["g1.tldrp1"], spab_slab_paths: [],
+            module_paths: ["b.spl"], output_dir: "", mir_queue: "", hir_queue: "",
+            owner: "w0", shutdown: false, worker_args: []
+        )
+        val t_partial = ShmWorkerTaskV1(
+            task_id: "w-partial", generation: 1, snapshot_digest: "sw1", slab_root_dir: ".",
+            fpt2_slab_paths: ["g1.fpt2"], tldr_slab_paths: ["g1.tldrp1", "g2.tldrp1"], spab_slab_paths: [],
+            module_paths: ["c.spl"], output_dir: "", mir_queue: "", hir_queue: "",
+            owner: "w0", shutdown: false, worker_args: []
+        )
+        val wc0 = win_shm_worker_cache_new_v1("w_warm", 8001, ".")
+        val (wc1, wr1) = win_shm_worker_execute_task_v1(wc0, t_cold, w_ports, noop_run)
+        expect(wr1.ok).to_equal(true)
+        expect(wr1.mapped_slabs_opened).to_equal(2)
+        expect(wr1.mapped_slabs_reused).to_equal(0)
+        expect(wc1.tasks_executed).to_equal(1)
+
+        val (wc2, wr2) = win_shm_worker_execute_task_v1(wc1, t_warm, w_ports, noop_run)
+        expect(wr2.ok).to_equal(true)
+        expect(wr2.mapped_slabs_opened).to_equal(0)
+        expect(wr2.mapped_slabs_reused).to_equal(2)
+        expect(wc2.slabs_reused_total).to_equal(2)
+        expect(wc2.tasks_executed).to_equal(2)
+        expect(win_shm_worker_cache_pin_count_v1(wc2)).to_equal(2)
+
+        step("verify partial miss on same generation attaches new slab without dropping prior handles")
+        val (wc3, wr3) = win_shm_worker_execute_task_v1(wc2, t_partial, w_ports, noop_run)
+        expect(wr3.ok).to_equal(true)
+        expect(wr3.mapped_slabs_opened).to_equal(1)
+        expect(wr3.mapped_slabs_reused).to_equal(2)
+        expect(wc3.slabs_opened_total).to_equal(3)
+        expect(wc3.slabs_reused_total).to_equal(4)
+        expect(win_shm_worker_cache_pin_count_v1(wc3)).to_equal(3)
+
+        val wc4 = win_shm_worker_retire_all_v1(wc3, w_ports)
+        expect(win_shm_worker_cache_pin_count_v1(wc4)).to_equal(0)
+        expect(_sim_open_count).to_equal(3)
+        expect(_sim_close_count).to_equal(3)
+        _sim_reset_slabs()

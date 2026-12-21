@@ -1,11 +1,14 @@
 #!/bin/sh
 # Verify both Phase C backends preserve low-memory mode and timeout policy.
 set -eu
-script_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+source_root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+script_root="$source_root/scripts/bootstrap"
 . "$script_root/phase-c-backend-commands.shs"
 . "$script_root/lib/tree-rss-policy.shs"
+. "$script_root/lib/product-frontend-policy.shs"
 . "$script_root/bootstrap-verification-resource-policy.shs"
-unset native_internal_timeout SIMPLE_MIR_SHARD_COUNT SIMPLE_MIR_SHARDING SIMPLE_MIR_RETRACT_PROVIDER_TYPES
+unset native_internal_timeout SIMPLE_ALLOW_PHASED_DEBUG_BUILD SIMPLE_FILE_WORKERS \
+  SIMPLE_MIR_SHARD_COUNT SIMPLE_MIR_SHARDING SIMPLE_MIR_RETRACT_PROVIDER_TYPES
 actual=""
 run_matrix_task() {
   actual="fw=${SIMPLE_FILE_WORKERS:-unset} $*"
@@ -13,11 +16,22 @@ run_matrix_task() {
   mir_sharding="${SIMPLE_MIR_SHARDING:-unset}"
   retract_provider_types="${SIMPLE_MIR_RETRACT_PROVIDER_TYPES:-unset}"
 }
+# Default file -> obj route (SIMPLE_FILE_WORKERS=1) leaves MIR sharding unset.
 bootstrap_phase_c_run_tool_build cranelift cli producer entry.spl output cache 8
-[ "$mir_sharding" = 1 ] || { echo "FAIL tool build MIR sharding is '$mir_sharding'"; exit 1; }
+[ "$mir_sharding" = unset ] || { echo "FAIL default file -> obj tool build MIR sharding is '$mir_sharding'"; exit 1; }
 [ "$retract_provider_types" = 1 ] || { echo "FAIL provider-type retraction is '$retract_provider_types'"; exit 1; }
 [ -z "${SIMPLE_MIR_SHARDING+x}" ] || { echo 'FAIL SIMPLE_MIR_SHARDING leaked past the tool build'; exit 1; }
 [ -z "${SIMPLE_MIR_RETRACT_PROVIDER_TYPES+x}" ] || { echo 'FAIL SIMPLE_MIR_RETRACT_PROVIDER_TYPES leaked past the tool build'; exit 1; }
+# Debug-only phased route (SIMPLE_FILE_WORKERS=0 with explicit opt-in) enables MIR sharding without leaking it.
+# Set/unset explicitly rather than prefixing the function call (POSIX / macOS bash 3.2 persists prefixes on functions).
+SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1
+SIMPLE_FILE_WORKERS=0
+bootstrap_phase_c_run_tool_build cranelift cli producer entry.spl output cache 8
+unset SIMPLE_ALLOW_PHASED_DEBUG_BUILD SIMPLE_FILE_WORKERS
+[ "$mir_sharding" = 1 ] || { echo "FAIL phased tool build MIR sharding is '$mir_sharding'"; exit 1; }
+[ "$retract_provider_types" = 1 ] || { echo "FAIL phased provider-type retraction is '$retract_provider_types'"; exit 1; }
+[ -z "${SIMPLE_MIR_SHARDING+x}" ] || { echo 'FAIL phased SIMPLE_MIR_SHARDING leaked past the tool build'; exit 1; }
+[ -z "${SIMPLE_MIR_RETRACT_PROVIDER_TYPES+x}" ] || { echo 'FAIL phased SIMPLE_MIR_RETRACT_PROVIDER_TYPES leaked past the tool build'; exit 1; }
 SIMPLE_MIR_SHARDING=0
 SIMPLE_MIR_RETRACT_PROVIDER_TYPES=0
 bootstrap_phase_c_run_tool_build cranelift cli producer entry.spl output cache 8
@@ -43,15 +57,32 @@ bootstrap_phase_c_run_tool_build cranelift cli producer entry.spl output cache 8
 [ "$actual" = 'fw=1 cli --verification-expect-executable=output producer native-build --entry entry.spl --backend=cranelift --low-memory --mode dynload --entry-closure --runtime-bundle core-c-bootstrap --cache-dir cache --threads 8 -o output' ]
 bootstrap_phase_c_run_tool_build llvm cli producer entry.spl output cache 8
 [ "$actual" = 'fw=1 cli --verification-expect-executable=output producer native-build --entry entry.spl --backend=llvm --low-memory --mode dynload --entry-closure --runtime-bundle core-c-bootstrap --cache-dir cache --threads 8 -o output' ]
-# Default to the per-file pool when it supports the requested thread count;
-# otherwise use two-pass shards. Both defaults are scoped, and explicit
-# SIMPLE_FILE_WORKERS=0 remains honoured and restored.
+# Default to file -> obj (per-file pool) on every thread count. The phased
+# two-pass shard route (fw=0) is debug-only and requires
+# SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1; without it, both one-thread builds and
+# explicit SIMPLE_FILE_WORKERS=0 are refused without launching.
 [ -z "${SIMPLE_FILE_WORKERS+x}" ] || { echo 'FAIL SIMPLE_FILE_WORKERS leaked past the tool build'; exit 1; }
+actual=not-run
+one_thread_status=0
+bootstrap_phase_c_run_tool_build cranelift cli producer entry.spl output cache 1 2>/dev/null || one_thread_status=$?
+[ "$actual" = not-run ] && [ "$one_thread_status" = 2 ] && [ "$bootstrap_phase_c_policy_refused" = 1 ] && [ -z "${SIMPLE_FILE_WORKERS+x}" ] ||
+  { echo "FAIL one-thread tool build without debug opt-in was not refused (status $one_thread_status, $actual)"; exit 1; }
+SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1
 bootstrap_phase_c_run_tool_build cranelift cli producer entry.spl output cache 1
-[ "${actual%% *}" = fw=0 ] && [ -z "${SIMPLE_FILE_WORKERS+x}" ] || { echo 'FAIL one-thread tool build did not select the two-pass shard route'; exit 1; }
+unset SIMPLE_ALLOW_PHASED_DEBUG_BUILD
+[ "${actual%% *}" = fw=0 ] && [ "$mir_sharding" = 1 ] && [ -z "${SIMPLE_FILE_WORKERS+x}" ] && [ -z "${SIMPLE_MIR_SHARDING+x}" ] ||
+  { echo 'FAIL one-thread debug-opted tool build did not select the two-pass shard route'; exit 1; }
 SIMPLE_FILE_WORKERS=0
+actual=not-run
+phased_status=0
+bootstrap_phase_c_run_tool_build llvm cli producer entry.spl output cache 8 2>/dev/null || phased_status=$?
+[ "$actual" = not-run ] && [ "$phased_status" = 2 ] && [ "$bootstrap_phase_c_policy_refused" = 1 ] && [ "$SIMPLE_FILE_WORKERS" = 0 ] ||
+  { echo "FAIL explicit SIMPLE_FILE_WORKERS=0 without debug opt-in was not refused (status $phased_status, $actual)"; exit 1; }
+SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1
 bootstrap_phase_c_run_tool_build llvm cli producer entry.spl output cache 8
-[ "${actual%% *}" = fw=0 ] && [ "$SIMPLE_FILE_WORKERS" = 0 ] || { echo 'FAIL explicit SIMPLE_FILE_WORKERS=0 not honoured/restored'; exit 1; }
+unset SIMPLE_ALLOW_PHASED_DEBUG_BUILD
+[ "${actual%% *}" = fw=0 ] && [ "$mir_sharding" = 1 ] && [ "$SIMPLE_FILE_WORKERS" = 0 ] && [ -z "${SIMPLE_MIR_SHARDING+x}" ] ||
+  { echo 'FAIL explicit SIMPLE_FILE_WORKERS=0 with debug opt-in not honoured/restored'; exit 1; }
 # Also prove restoration of a distinct caller value after an empty-default fallback:
 SIMPLE_FILE_WORKERS=""
 bootstrap_phase_c_run_tool_build llvm cli producer entry.spl output cache 8
@@ -107,6 +138,7 @@ if bootstrap_phase_c_run_tool_build invalid cli producer entry.spl output cache 
     exit 1
 fi
 work=$(mktemp -d "${TMPDIR:-/tmp}/phase-c-module-target.XXXXXX")
+trap 'rm -rf "$work"' EXIT INT TERM
 run_task() { actual="$*"; }
 for target_c_platform in aarch64-unknown-linux-gnu riscv64-unknown-linux-gnu; do
     bootstrap_phase_c_run_module_build llvm producer entry.spl output "$work" 1
