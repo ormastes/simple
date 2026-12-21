@@ -29,9 +29,10 @@ Baseline reviewed on 2026-12-20 from `release/1.0.0` at
 
 The `config/sdoctest.sdn` defaults exclude `doc/06_spec/**`. Run authored guide examples explicitly. Regenerate generated manuals from the owning SSpec with `--no-index` for incremental work, and check generated links and scenario IDs against source. Run the full index generation separately and record its discovery scope.
 
+Run both typed-queue matrices through the managed native lane with its admitted
+CLI, producer receipt and matching worker inputs. [Typed-queue command](../../../test/fixtures/unit_native/typed_queue.md#managed-native-qualification)
+
 ```sh
-SIMPLE_BIN="$candidate" sh scripts/check/check-typed-queue.shs
-SIMPLE_BIN="$candidate" sh scripts/check/check-typed-queue.shs --api
 SIMPLE_BINARY="$candidate" SIMPLE_TEST_BINARY="$candidate" "$candidate" test --sdoctest doc/07_guide/quick_reference/syntax_quick_reference.md --mode=interpreter --no-db
 SIMPLE_BINARY="$candidate" SIMPLE_TEST_BINARY="$candidate" "$candidate" test --sdoctest doc/07_guide/language/syntax.md --mode=interpreter --no-db
 SIMPLE_BINARY="$candidate" SIMPLE_TEST_BINARY="$candidate" "$candidate" test --sdoctest doc/07_guide/language/type_system.md --mode=interpreter --no-db
