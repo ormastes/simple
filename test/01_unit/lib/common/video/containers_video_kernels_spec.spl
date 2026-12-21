@@ -24,7 +24,11 @@ use std.common.media.container.{
     WebmTracksBudget, webm_decode_tracks_bounded,
     WebmSegmentInfoBudget, WebmSegmentTicks, WebmTimestampScale,
     webm_decode_timestamp_scale_bounded, webm_timestamp_to_nanoseconds,
-    BmffBox, bmff_decode_tfdt, bmff_encode_box, bmff_walk_boxes_bounded, remux_ogg_to_bmff_mdat
+    BmffBox, BmffFragmentDataBase, BmffFragmentDuration, bmff_decode_tfhd,
+    bmff_decode_trex,
+    BmffRunSampleLimit, bmff_decode_trun,
+    BmffDecodeTime, BmffFileOffset, BmffMediaByteRange, bmff_resolve_track_run,
+    bmff_decode_tfdt, bmff_encode_box, bmff_walk_boxes_bounded, remux_ogg_to_bmff_mdat
 }
 use std.common.media.core.{ResourceBudget}
 use std.common.video.kernels.{
@@ -284,6 +288,151 @@ describe "Media containers (Ogg, EBML, ISO BMFF, packet-preserving remux)":
     it "rejects WebM SimpleBlock track zero":
         val block: [u8] = [0x80u8, 0u8, 0u8, 0u8]
         expect(ebml_decode_simple_block(block).is_err()).to_equal(true)
+
+    it "reads the movie-level trex defaults for a fragment track":
+        val input: [u8] = [
+            0u8, 0u8, 0u8, 32u8, 116u8, 114u8, 101u8, 120u8,
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 7u8,
+            0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8, 0u8,
+            0u8, 0u8, 0u8, 9u8, 255u8, 255u8, 255u8, 255u8
+        ]
+        val boxes = bmff_walk_boxes_bounded(input, 1, 24).unwrap()
+        val defaults = bmff_decode_trex(boxes[0]).unwrap()
+        expect(defaults.track_id.value).to_equal(7)
+        expect(defaults.sample_description_index.value).to_equal(2)
+        expect(defaults.sample_duration.track_ticks).to_equal(0)
+        expect(defaults.sample_size.bytes).to_equal(9)
+        expect(defaults.sample_flags.bits).to_equal(4294967295)
+
+    it "rejects truncated trex payloads and invalid FullBox or indexing fields":
+        val box = BmffBox(box_type: "trex", used_largesize: false, payload: [
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8,
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8
+        ])
+        expect(bmff_decode_trex(box).is_err()).to_equal(true)
+        var with_flags = box.payload
+        with_flags[11] = 1u8
+        with_flags[3] = 1u8
+        val flagged = BmffBox(box_type: "trex", used_largesize: false, payload: with_flags)
+        expect(bmff_decode_trex(flagged).is_err()).to_equal(true)
+        val truncated = BmffBox(box_type: "trex", used_largesize: false, payload: [0u8, 0u8, 0u8, 0u8])
+        expect(bmff_decode_trex(truncated).is_err()).to_equal(true)
+
+    it "decodes tfhd base offsets and ordered sample defaults":
+        val box = BmffBox(box_type: "tfhd", used_largesize: false, payload: [
+            0u8, 0u8, 0u8, 0x3bu8, 0u8, 0u8, 0u8, 7u8,
+            0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 2u8,
+            0u8, 0u8, 0u8, 3u8, 0u8, 0u8, 0u8, 4u8,
+            0u8, 0u8, 0u8, 5u8, 0x80u8, 0u8, 0u8, 6u8
+        ])
+        val header = bmff_decode_tfhd(box).unwrap()
+        expect(header.track_id.value).to_equal(7)
+        var offset_value: i64 = -1
+        if val BmffFragmentDataBase.Explicit(offset) = header.data_base:
+            offset_value = offset.value
+        expect(offset_value).to_equal(4294967298)
+        expect(header.duration).to_equal(BmffFragmentDuration.FromSamples)
+        expect(header.sample_description_index.unwrap().value).to_equal(3)
+        expect(header.default_sample_duration.unwrap().track_ticks).to_equal(4)
+        expect(header.default_sample_size.unwrap().bytes).to_equal(5)
+        expect(header.default_sample_flags.unwrap().bits).to_equal(2147483654)
+
+    it "retains inherited tfhd defaults and rejects malformed flag layouts":
+        val implicit_defaults = BmffBox(box_type: "tfhd", used_largesize: false,
+            payload: [0u8, 3u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8])
+        val header = bmff_decode_tfhd(implicit_defaults).unwrap()
+        expect(header.data_base).to_equal(BmffFragmentDataBase.MovieFragment)
+        expect(header.duration).to_equal(BmffFragmentDuration.Empty)
+        expect(header.default_sample_size.is_none()).to_equal(true)
+        val truncated = BmffBox(box_type: "tfhd", used_largesize: false,
+            payload: [0u8, 0u8, 0u8, 8u8, 0u8, 0u8, 0u8, 1u8])
+        val unknown_flag = BmffBox(box_type: "tfhd", used_largesize: false,
+            payload: [0u8, 0u8, 0u8, 4u8, 0u8, 0u8, 0u8, 1u8])
+        val conflicting = BmffBox(box_type: "tfhd", used_largesize: false,
+            payload: [0u8, 2u8, 0u8, 1u8, 0u8, 0u8, 0u8, 1u8])
+        expect(bmff_decode_tfhd(truncated).is_err()).to_equal(true)
+        expect(bmff_decode_tfhd(unknown_flag).is_err()).to_equal(true)
+        expect(bmff_decode_tfhd(conflicting).is_err()).to_equal(true)
+
+    it "reads trun optional sample fields and versioned composition offset signs":
+        val limit = BmffRunSampleLimit(value: 1)
+        val signed_box = BmffBox(box_type: "trun", used_largesize: false, payload: [
+            1u8, 0u8, 15u8, 1u8, 0u8, 0u8, 0u8, 1u8,
+            255u8, 255u8, 255u8, 253u8,
+            0u8, 0u8, 0u8, 4u8, 0u8, 0u8, 0u8, 5u8,
+            0x80u8, 0u8, 0u8, 6u8, 255u8, 255u8, 255u8, 254u8
+        ])
+        val signed_run = bmff_decode_trun(signed_box, limit).unwrap()
+        expect(signed_run.data_offset.unwrap().bytes).to_equal(-3)
+        expect(signed_run.first_sample_flags.is_none()).to_equal(true)
+        expect(signed_run.samples.len()).to_equal(1)
+        expect(signed_run.samples[0].duration.unwrap().track_ticks).to_equal(4)
+        expect(signed_run.samples[0].size.unwrap().bytes).to_equal(5)
+        expect(signed_run.samples[0].flags.unwrap().bits).to_equal(2147483654)
+        expect(signed_run.samples[0].composition_offset.unwrap().track_ticks).to_equal(-2)
+
+        val unsigned_box = BmffBox(box_type: "trun", used_largesize: false, payload: [
+            0u8, 0u8, 8u8, 4u8, 0u8, 0u8, 0u8, 1u8,
+            0u8, 0u8, 0u8, 7u8, 255u8, 255u8, 255u8, 254u8
+        ])
+        val unsigned_run = bmff_decode_trun(unsigned_box, limit).unwrap()
+        expect(unsigned_run.first_sample_flags.unwrap().bits).to_equal(7)
+        expect(unsigned_run.samples[0].flags.is_none()).to_equal(true)
+        expect(unsigned_run.samples[0].composition_offset.unwrap().track_ticks).to_equal(4294967294)
+
+    it "bounds trun rows with implicit defaults and rejects incompatible flags and truncated rows":
+        val limit = BmffRunSampleLimit(value: 1)
+        val defaults = BmffBox(box_type: "trun", used_largesize: false,
+            payload: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 2u8])
+        val conflicting = BmffBox(box_type: "trun", used_largesize: false,
+            payload: [0u8, 0u8, 4u8, 4u8, 0u8, 0u8, 0u8, 1u8])
+        val truncated = BmffBox(box_type: "trun", used_largesize: false,
+            payload: [0u8, 0u8, 2u8, 0u8, 0u8, 0u8, 0u8, 1u8])
+        expect(bmff_decode_trun(defaults, limit).is_err()).to_equal(true)
+        expect(bmff_decode_trun(conflicting, limit).is_err()).to_equal(true)
+        expect(bmff_decode_trun(truncated, limit).is_err()).to_equal(true)
+        val inherited = bmff_decode_trun(defaults, BmffRunSampleLimit(value: 2)).unwrap()
+        expect(inherited.samples.len()).to_equal(2)
+        expect(inherited.samples[1].size.is_none()).to_equal(true)
+
+    it "resolves one fragment run with default precedence and checked half-open ranges":
+        val trex = BmffBox(box_type: "trex", used_largesize: false, payload: [
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 7u8,
+            0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8, 8u8,
+            0u8, 0u8, 0u8, 3u8, 0u8, 0u8, 0u8, 9u8
+        ])
+        val tfhd = BmffBox(box_type: "tfhd", used_largesize: false, payload: [
+            0u8, 0u8, 0u8, 8u8, 0u8, 0u8, 0u8, 7u8, 0u8, 0u8, 0u8, 4u8
+        ])
+        val trun = BmffBox(box_type: "trun", used_largesize: false, payload: [
+            1u8, 0u8, 8u8, 5u8, 0u8, 0u8, 0u8, 2u8,
+            0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8, 5u8,
+            255u8, 255u8, 255u8, 254u8, 0u8, 0u8, 0u8, 1u8
+        ])
+        val fragment = bmff_decode_tfhd(tfhd).unwrap()
+        val defaults = bmff_decode_trex(trex).unwrap()
+        val run = bmff_decode_trun(trun, BmffRunSampleLimit(value: 2)).unwrap()
+        val base = BmffFileOffset(value: 100)
+        val time = BmffDecodeTime(track_ticks: 1)
+        val bounds = BmffMediaByteRange(start: BmffFileOffset(value: 102), end_exclusive: BmffFileOffset(value: 108))
+        val samples = bmff_resolve_track_run(run, fragment, defaults, time, base, bounds).unwrap()
+        expect(samples.len()).to_equal(2)
+        expect(samples[0].media_bytes.start.value).to_equal(102)
+        expect(samples[0].media_bytes.end_exclusive.value).to_equal(105)
+        expect(samples[1].media_bytes.start.value).to_equal(105)
+        expect(samples[1].media_bytes.end_exclusive.value).to_equal(108)
+        expect(samples[0].presentation_time.track_ticks).to_equal(-1)
+        expect(samples[1].decode_time.track_ticks).to_equal(5)
+        expect(samples[1].presentation_time.track_ticks).to_equal(6)
+        expect(samples[1].sample_description_index.value).to_equal(2)
+        expect(samples[0].duration.track_ticks).to_equal(4)
+        expect(samples[0].flags.bits).to_equal(5)
+        expect(samples[1].flags.bits).to_equal(9)
+        val tight = BmffMediaByteRange(start: bounds.start, end_exclusive: BmffFileOffset(value: 107))
+        expect(bmff_resolve_track_run(run, fragment, defaults, time, base, tight).is_err()).to_equal(true)
+        val overflow = BmffDecodeTime(track_ticks: 9223372036854775807)
+        expect(bmff_resolve_track_run(run, fragment, defaults, overflow, base, bounds).is_err()).to_equal(true)
 
     it "reads 32-bit and 64-bit fragmented MP4 decode times in track ticks":
         val input: [u8] = [

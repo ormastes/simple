@@ -1,7 +1,7 @@
 # Phase2 compact RTI drops imported generic Result and Optional declaration owners
 
 - **ID:** BUG-2026-10-27-PHASE2-COMPACT-RTI-IMPORTED-OPTIONAL-RESULT
-- **Status:** `fix-implemented-verification-pending` (MIR deep-binding generic-struct fix in `src/compiler/50.mir/_MirLoweringExpr/enum_constructor_payload.spl`; awaiting Stage-3/4 native binary rebuild & `native_contract.spl` execution).
+- **Status:** CLOSED (2026-12-21 — Stage-4 `p4/simple native-build` of `test/fixtures/lockless_map_i64/native_contract.spl` linked 15/15 objects, SMF-packaged 18/18, and executed `LOCKLESS_MAP_NATIVE_CONTRACT_PASS` `rc=0`; see `doc/08_tracking/evidence/rel100_p4_stage4_bugclose_batch2_2026-12-21.md`).
 - **Severity:** P1 for the lockless-map native acceptance path; broader compiler impact is still being scoped.
 - **Owner:** phase2 compiler RTI/import owner (parent to assign).
 

@@ -2312,6 +2312,10 @@ pub fn rt_cuda_mem_alloc_fn(args: &[Value]) -> Result<Value, CompileError> {
     #[cfg(not(feature = "cuda"))]
     {
         if let Some(fns) = get_cuda_dl() {
+            let ctx_rc = dl_ensure_context(fns);
+            if ctx_rc != 0 {
+                return Ok(Value::Int(ctx_rc));
+            }
             let mut ptr: u64 = 0;
             let r = unsafe { (fns.mem_alloc)(&mut ptr, size as usize) };
             if r == 0 {
@@ -2334,9 +2338,13 @@ pub fn rt_cuda_mem_free_fn(args: &[Value]) -> Result<Value, CompileError> {
     #[cfg(not(feature = "cuda"))]
     {
         if let Some(fns) = get_cuda_dl() {
+            let ctx_rc = dl_ensure_context(fns);
+            if ctx_rc != 0 {
+                return Ok(Value::Int(ctx_rc));
+            }
             note_device_free(ptr as u64);
             let r = unsafe { (fns.mem_free)(ptr as u64) };
-            return Ok(Value::Int(r as i64));
+            return Ok(Value::Int(cuda_driver_status(r)));
         }
         Ok(Value::Int(-3))
     }
@@ -2353,6 +2361,10 @@ pub fn rt_cuda_memcpy_htod_fn(args: &[Value]) -> Result<Value, CompileError> {
     #[cfg(not(feature = "cuda"))]
     {
         if let Some(fns) = get_cuda_dl() {
+            let ctx_rc = dl_ensure_context(fns);
+            if ctx_rc != 0 {
+                return Ok(Value::Int(ctx_rc));
+            }
             let r = unsafe { (fns.memcpy_htod)(dst as u64, src as *const std::os::raw::c_void, size as usize) };
             return Ok(Value::Int(cuda_driver_status(r)));
         }
@@ -2371,6 +2383,10 @@ pub fn rt_cuda_memcpy_dtoh_fn(args: &[Value]) -> Result<Value, CompileError> {
     #[cfg(not(feature = "cuda"))]
     {
         if let Some(fns) = get_cuda_dl() {
+            let ctx_rc = dl_ensure_context(fns);
+            if ctx_rc != 0 {
+                return Ok(Value::Int(ctx_rc));
+            }
             let r = unsafe { (fns.memcpy_dtoh)(dst as *mut std::os::raw::c_void, src as u64, size as usize) };
             return Ok(Value::Int(cuda_driver_status(r)));
         }

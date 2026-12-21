@@ -13,6 +13,7 @@
 #   4. checks for the SAME determinate marker the QEMU gate checks
 #      ("ALL RV32 NVME FW CHECKS PASS").
 #
+# --full-nand uses the full workload watchdog for an explicitly supplied FW_ELF.
 # NO Vivado. GHDL simulation only.
 set -e
 ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
@@ -24,6 +25,18 @@ LD_SCRIPT="$RTL_DIR/nvme_fw_rv32_bram.ld"
 FW_OBJ="${FW_OBJ:-$ROOT_DIR/build/test-artifacts/nvme_fw_rv32_minimal.o}"
 START_OBJ="${START_OBJ:-$ROOT_DIR/build/test-artifacts/nvme_fw_rv32_minimal_start.o}"
 PREBUILT_FW_ELF="${FW_ELF:-}"
+FULL_NAND=0
+if [ "$#" -ne 0 ]; then
+  if [ "$#" -ne 1 ] || [ "$1" != "--full-nand" ]; then
+    echo "Usage: $0 [--full-nand]" >&2
+    exit 2
+  fi
+  if [ -z "$PREBUILT_FW_ELF" ]; then
+    echo "ERROR: --full-nand requires an explicit FW_ELF" >&2
+    exit 2
+  fi
+  FULL_NAND=1
+fi
 
 command -v ghdl >/dev/null 2>&1 || { echo "ERROR: ghdl not found in PATH"; exit 1; }
 command -v ld.lld >/dev/null 2>&1 || { echo "ERROR: ld.lld not found in PATH"; exit 1; }
@@ -47,14 +60,76 @@ echo "=== GHDL RV32 NVMe firmware SoC-sim ==="
 FW_ELF="$WORK_DIR/nvme_fw_rv32_bram.elf"
 if [ -n "$PREBUILT_FW_ELF" ]; then
   [ -f "$PREBUILT_FW_ELF" ] || { echo "ERROR: prebuilt firmware ELF missing: $PREBUILT_FW_ELF"; exit 1; }
-  entry="$(llvm-nm -n "$PREBUILT_FW_ELF" | awk '$3=="_rv32_direct_entry"{print $1}')"
-  stack="$(llvm-nm -n "$PREBUILT_FW_ELF" | awk '$3=="_stack_top"{print $1}')"
-  [ "$entry" = "80000000" ] || { echo "ERROR: prebuilt reset entry is not 0x80000000: $entry"; exit 1; }
-  [ -n "$stack" ] && [ "$((0x$stack))" -le "$((0x80010000))" ] || {
-    echo "ERROR: prebuilt stack is outside 64 KiB BRAM: $stack"; exit 1;
-  }
+  # Inspect the staged bytes that will actually be flattened. This checks ELF
+  # geometry and reset symbols only; source provenance belongs to the caller.
   cp "$PREBUILT_FW_ELF" "$FW_ELF"
-  echo "  Using prebuilt firmware ELF (entry=0x$entry stack=0x$stack)"
+  layout=$(LC_ALL=C llvm-readobj --elf-output-style=GNU --file-header --program-headers "$FW_ELF") || {
+    echo "ERROR: could not read prebuilt ELF header and segments"; exit 1;
+  }
+  printf '%s\n' "$layout" | awk '
+    function hex(text,    digits, i, digit, value) {
+      sub(/^0x/, "", text)
+      if (length(text) < 1 || length(text) > 8 || text ~ /[^[:xdigit:]]/) return -1
+      digits = "0123456789abcdef"
+      text = tolower(text)
+      for (i = 1; i <= length(text); i++) {
+        digit = index(digits, substr(text, i, 1)) - 1
+        value = 16 * value + digit
+      }
+      return value
+    }
+    BEGIN { base = hex("80000000"); limit = hex("80010000") }
+    $1 == "Class:" { is32 = ($2 == "ELF32") }
+    $1 == "Data:" { little = ($0 ~ /little endian[[:space:]]*$/) }
+    $1 == "Type:" { executable = ($2 == "EXEC") }
+    $1 == "Machine:" { risc = ($2 == "RISC-V") }
+    $1 == "Flags:" {
+      sub(/,$/, "", $2)
+      flags = hex($2)
+      ilp32 = (flags == 0 || flags == 1)
+    }
+    $1 == "Entry" && $2 == "point" && $3 == "address:" { entry = hex($4) }
+    $1 == "LOAD" {
+      va = hex($3); pa = hex($4); file = hex($5); mem = hex($6)
+      if (va < base || va >= limit || pa != va ||
+          file < 0 || mem < file || va + mem > limit || pa + mem > limit) bad = 1
+      for (i = 7; i < NF; i++)
+        if ($i ~ /E/ && va == base && pa == base && file > 0) reset_file = 1
+    }
+    END { exit !(is32 && little && executable && risc && ilp32 && entry == base && reset_file && !bad) }
+  ' || {
+    echo "ERROR: expected a little-endian ELF32 RV32 ILP32 executable at 0x80000000 with flat BRAM-bounded LOAD segments"
+    exit 1
+  }
+  symbols=$(LC_ALL=C llvm-nm -n --defined-only "$FW_ELF") || {
+    echo "ERROR: could not read prebuilt ELF symbols"; exit 1;
+  }
+  stack=$(printf '%s\n' "$symbols" | awk '
+    $NF == "_start" || $NF == "_rv32_direct_entry" {
+      reset[$NF]++
+      if (NF != 3 || $2 != "T" || tolower($1) != "80000000" || reset[$NF] != 1) bad = 1
+      starts++
+    }
+    $NF == "_stack_top" {
+      stacks++
+      if (NF != 3 || length($1) != 8 || $1 ~ /[^[:xdigit:]]/) bad = 1
+      stack = tolower($1)
+    }
+    END {
+      if (bad || starts < 1 || stacks != 1) exit 1
+      print stack
+    }
+  ') || {
+    echo "ERROR: expected a unique defined stack top and matching reset symbol(s) at 0x80000000"
+    exit 1
+  }
+  [ "$((0x$stack))" -gt "$((0x80000000))" ] &&
+    [ "$((0x$stack))" -le "$((0x80010000))" ] &&
+    [ "$((0x$stack % 16))" -eq 0 ] || {
+      echo "ERROR: prebuilt stack is outside the 64 KiB BRAM window or misaligned: $stack"
+      exit 1
+    }
+  echo "  Prebuilt ELF layout verified (entry=0x80000000 stack=0x$stack)"
 else
   FW_OBJ_LOCAL="$WORK_DIR/fw.o"
   cp "$FW_OBJ" "$FW_OBJ_LOCAL"
@@ -70,7 +145,15 @@ fi
 
 # 2. Flatten to the core's init_rom file (32-bit little-endian words, hex).
 llvm-objcopy -O binary "$FW_ELF" "$WORK_DIR/fw.bin"
-od -An -v -tx4 -w4 "$WORK_DIR/fw.bin" | awk '{print $1}' > "$WORK_DIR/rv32_payload.mem"
+if [ -n "$PREBUILT_FW_ELF" ]; then
+  image_bytes=$(wc -c < "$WORK_DIR/fw.bin")
+  [ "$image_bytes" -gt 0 ] && [ "$image_bytes" -le 65536 ] || {
+    echo "ERROR: prebuilt flattened image must contain 1 to 65536 bytes: $image_bytes"
+    exit 1
+  }
+fi
+od -An -v -tx4 -w4 "$WORK_DIR/fw.bin" > "$WORK_DIR/fw.hex"
+awk '{print $1}' "$WORK_DIR/fw.hex" > "$WORK_DIR/rv32_payload.mem"
 # The core also opens a data ROM (rv32_fat32.mem); the self-test fw does not use
 # it, so a single zero word is enough to satisfy the file open.
 printf "00000000\n" > "$WORK_DIR/rv32_fat32.mem"
@@ -105,8 +188,13 @@ echo "OK"
 # 4. Run from WORK_DIR so the core's relative init_rom open finds rv32_payload.mem.
 printf "  Running simulation (log: %s) ...\n" "$SIM_LOG"
 SIM_STATUS=0
+set --
+if [ "$FULL_NAND" -eq 1 ]; then
+  set -- -gG_FULL_NAND=true
+  echo "  Full NAND testbench watchdog: 15 ms"
+fi
 (cd "$WORK_DIR" && ghdl -r --std=08 --workdir="$WORK_DIR" \
-  tb_rv32_nvme_fw_smoke --stop-time=18ms) > "$SIM_LOG" 2>&1 || SIM_STATUS=$?
+  tb_rv32_nvme_fw_smoke "$@" --stop-time=18ms) > "$SIM_LOG" 2>&1 || SIM_STATUS=$?
 printf '%s\n' "$SIM_STATUS" > "$SIM_STATUS_FILE"
 if [ "$SIM_STATUS" -ne 0 ]; then
   echo "STATUS: FAIL ghdl-rv32-nvme-fw simulator-exit=$SIM_STATUS (see $SIM_LOG)"

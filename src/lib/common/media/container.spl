@@ -777,6 +777,134 @@ pub struct BmffBox:
 pub struct BmffDecodeTime:
     track_ticks: i64
 
+pub struct BmffTrackId:
+    value: i64
+
+pub struct BmffFileOffset:
+    value: i64
+
+pub struct BmffSampleDescriptionIndex:
+    value: i64
+
+pub struct BmffSampleDuration:
+    track_ticks: i64
+
+pub struct BmffSampleSize:
+    bytes: i64
+
+pub struct BmffSampleFlags:
+    bits: i64
+
+pub enum BmffFragmentDataBase:
+    Implicit
+    MovieFragment
+    Explicit(BmffFileOffset)
+
+pub enum BmffFragmentDuration:
+    FromSamples
+    Empty
+
+pub struct BmffTrackFragmentHeader:
+    track_id: BmffTrackId
+    data_base: BmffFragmentDataBase
+    duration: BmffFragmentDuration
+    sample_description_index: Option<BmffSampleDescriptionIndex>
+    default_sample_duration: Option<BmffSampleDuration>
+    default_sample_size: Option<BmffSampleSize>
+    default_sample_flags: Option<BmffSampleFlags>
+
+pub struct BmffTrackExtendsDefaults:
+    track_id: BmffTrackId
+    sample_description_index: BmffSampleDescriptionIndex
+    sample_duration: BmffSampleDuration
+    sample_size: BmffSampleSize
+    sample_flags: BmffSampleFlags
+
+pub fn bmff_decode_trex(box: BmffBox) -> Result<BmffTrackExtendsDefaults, text>:
+    """Read the movie-level defaults associated with a track's fragments."""
+    val data = box.payload
+    if box.box_type != "trex" or data.len() != 24:
+        return Err("bmff: expected a complete trex box")
+    if _read_u32_be(data, 0) != 0:
+        return Err("bmff: trex version and flags must be zero")
+    val track_id = _read_u32_be(data, 4)
+    val description_index = _read_u32_be(data, 8)
+    if track_id == 0 or description_index == 0:
+        return Err("bmff: trex track ID and sample description index must be positive")
+    Ok(BmffTrackExtendsDefaults(
+        track_id: BmffTrackId(value: track_id),
+        sample_description_index: BmffSampleDescriptionIndex(value: description_index),
+        sample_duration: BmffSampleDuration(track_ticks: _read_u32_be(data, 12)),
+        sample_size: BmffSampleSize(bytes: _read_u32_be(data, 16)),
+        sample_flags: BmffSampleFlags(bits: _read_u32_be(data, 20))
+    ))
+
+pub fn bmff_decode_tfhd(box: BmffBox) -> Result<BmffTrackFragmentHeader, text>:
+    """Decode a version 0 track fragment header without resolving its inherited defaults."""
+    val data = box.payload
+    if box.box_type != "tfhd" or data.len() < 8:
+        return Err("bmff: expected a complete tfhd header")
+    if data[0] != 0u8:
+        return Err("bmff: unsupported tfhd version")
+    val flags = _read_u32_be(data, 0)
+    if (flags & 0xFCFFC4) != 0:
+        return Err("bmff: unsupported tfhd flags")
+    val has_base_offset = (flags & 1) != 0
+    val default_base_is_moof = (flags & 0x020000) != 0
+    if has_base_offset and default_base_is_moof:
+        return Err("bmff: conflicting tfhd data base flags")
+    var expected_size: i64 = 8
+    if has_base_offset:
+        expected_size = expected_size + 8
+    for bit in [2, 8, 16, 32]:
+        if (flags & bit) != 0:
+            expected_size = expected_size + 4
+    if data.len() != expected_size:
+        return Err("bmff: invalid tfhd payload size for its flags")
+    val track_id = _read_u32_be(data, 4)
+    if track_id == 0:
+        return Err("bmff: tfhd track ID must be positive")
+
+    var cursor: i64 = 8
+    var data_base = BmffFragmentDataBase.Implicit
+    if has_base_offset:
+        if data[cursor] >= 128u8:
+            return Err("bmff: tfhd base data offset exceeds signed range")
+        data_base = BmffFragmentDataBase.Explicit(BmffFileOffset(value: _read_u64_be(data, cursor)))
+        cursor = cursor + 8
+    elif default_base_is_moof:
+        data_base = BmffFragmentDataBase.MovieFragment
+    var description: Option<BmffSampleDescriptionIndex> = None
+    var sample_duration: Option<BmffSampleDuration> = None
+    var sample_size: Option<BmffSampleSize> = None
+    var sample_flags: Option<BmffSampleFlags> = None
+    if (flags & 2) != 0:
+        val index = _read_u32_be(data, cursor)
+        if index == 0:
+            return Err("bmff: tfhd sample description index must be positive")
+        description = Some(BmffSampleDescriptionIndex(value: index))
+        cursor = cursor + 4
+    if (flags & 8) != 0:
+        sample_duration = Some(BmffSampleDuration(track_ticks: _read_u32_be(data, cursor)))
+        cursor = cursor + 4
+    if (flags & 16) != 0:
+        sample_size = Some(BmffSampleSize(bytes: _read_u32_be(data, cursor)))
+        cursor = cursor + 4
+    if (flags & 32) != 0:
+        sample_flags = Some(BmffSampleFlags(bits: _read_u32_be(data, cursor)))
+    var duration = BmffFragmentDuration.FromSamples
+    if (flags & 0x010000) != 0:
+        duration = BmffFragmentDuration.Empty
+    Ok(BmffTrackFragmentHeader(
+        track_id: BmffTrackId(value: track_id),
+        data_base: data_base,
+        duration: duration,
+        sample_description_index: description,
+        default_sample_duration: sample_duration,
+        default_sample_size: sample_size,
+        default_sample_flags: sample_flags
+    ))
+
 pub fn bmff_decode_tfdt(box: BmffBox) -> Result<BmffDecodeTime, text>:
     """Decode a track fragment's base decode time in that track's timescale."""
     if box.box_type != "tfdt":
@@ -797,6 +925,183 @@ pub fn bmff_decode_tfdt(box: BmffBox) -> Result<BmffDecodeTime, text>:
             return Err("bmff: tfdt decode time exceeds signed tick range")
         return Ok(BmffDecodeTime(track_ticks: _read_u64_be(data, 4)))
     Err("bmff: unsupported tfdt version")
+
+pub struct BmffRunSampleLimit:
+    value: i64
+
+pub struct BmffRunDataOffset:
+    bytes: i64
+
+pub struct BmffCompositionOffset:
+    track_ticks: i64
+
+pub struct BmffRunSample:
+    duration: Option<BmffSampleDuration>
+    size: Option<BmffSampleSize>
+    flags: Option<BmffSampleFlags>
+    composition_offset: Option<BmffCompositionOffset>
+
+pub struct BmffTrackRun:
+    data_offset: Option<BmffRunDataOffset>
+    first_sample_flags: Option<BmffSampleFlags>
+    samples: [BmffRunSample]
+
+fn _bmff_sign_extend_i32(value: i64) -> i64:
+    if value >= 2147483648:
+        return value - 4294967296
+    value
+
+pub fn bmff_decode_trun(box: BmffBox, limit: BmffRunSampleLimit) -> Result<BmffTrackRun, text>:
+    """Read a bounded run without resolving track defaults or absolute sample offsets."""
+    val data = box.payload
+    if box.box_type != "trun" or data.len() < 8:
+        return Err("bmff: expected a complete trun header")
+    val version = data[0]
+    if version > 1u8:
+        return Err("bmff: unsupported trun version")
+    val flags = _read_u32_be(data, 0) & 0xFFFFFF
+    if (flags & 0xFFF0FA) != 0:
+        return Err("bmff: unsupported trun flags")
+    val count = _read_u32_be(data, 4)
+    if count > limit.value:
+        return Err("bmff: trun sample count exceeds budget")
+    val has_data_offset = (flags & 1) != 0
+    val has_first_flags = (flags & 4) != 0
+    val has_duration = (flags & 0x100) != 0
+    val has_size = (flags & 0x200) != 0
+    val has_flags = (flags & 0x400) != 0
+    val has_composition = (flags & 0x800) != 0
+    if has_first_flags and (has_flags or count == 0):
+        return Err("bmff: invalid trun first-sample flags")
+
+    var header_size: i64 = 8
+    if has_data_offset:
+        header_size = header_size + 4
+    if has_first_flags:
+        header_size = header_size + 4
+    var sample_width: i64 = 0
+    for present in [has_duration, has_size, has_flags, has_composition]:
+        if present:
+            sample_width = sample_width + 4
+    if data.len() != header_size + count * sample_width:
+        return Err("bmff: invalid trun payload size for its flags and sample count")
+
+    var cursor: i64 = 8
+    var offset: Option<BmffRunDataOffset> = None
+    var first_flags: Option<BmffSampleFlags> = None
+    if has_data_offset:
+        offset = Some(BmffRunDataOffset(bytes: _bmff_sign_extend_i32(_read_u32_be(data, cursor))))
+        cursor = cursor + 4
+    if has_first_flags:
+        first_flags = Some(BmffSampleFlags(bits: _read_u32_be(data, cursor)))
+        cursor = cursor + 4
+    var samples: [BmffRunSample] = []
+    var index: i64 = 0
+    while index < count:
+        var duration: Option<BmffSampleDuration> = None
+        var size: Option<BmffSampleSize> = None
+        var sample_flags: Option<BmffSampleFlags> = None
+        var composition: Option<BmffCompositionOffset> = None
+        if has_duration:
+            duration = Some(BmffSampleDuration(track_ticks: _read_u32_be(data, cursor)))
+            cursor = cursor + 4
+        if has_size:
+            size = Some(BmffSampleSize(bytes: _read_u32_be(data, cursor)))
+            cursor = cursor + 4
+        if has_flags:
+            sample_flags = Some(BmffSampleFlags(bits: _read_u32_be(data, cursor)))
+            cursor = cursor + 4
+        if has_composition:
+            var ticks = _read_u32_be(data, cursor)
+            if version == 1u8:
+                ticks = _bmff_sign_extend_i32(ticks)
+            composition = Some(BmffCompositionOffset(track_ticks: ticks))
+            cursor = cursor + 4
+        samples.push(BmffRunSample(duration: duration, size: size, flags: sample_flags, composition_offset: composition))
+        index = index + 1
+    Ok(BmffTrackRun(data_offset: offset, first_sample_flags: first_flags, samples: samples))
+
+pub struct BmffMediaByteRange:
+    start: BmffFileOffset
+    end_exclusive: BmffFileOffset
+
+pub struct BmffPresentationTime:
+    track_ticks: i64
+
+pub struct BmffResolvedSample:
+    media_bytes: BmffMediaByteRange
+    decode_time: BmffDecodeTime
+    presentation_time: BmffPresentationTime
+    duration: BmffSampleDuration
+    sample_description_index: BmffSampleDescriptionIndex
+    flags: BmffSampleFlags
+
+fn _bmff_checked_track_add(left: i64, right: i64) -> Result<i64, text>:
+    val max_value: i64 = 9223372036854775807
+    val min_value = -max_value - 1
+    if (right > 0 and left > max_value - right) or (right < 0 and left < min_value - right):
+        return Err("bmff: track timestamp exceeds signed tick range")
+    Ok(left + right)
+
+pub fn bmff_resolve_track_run(
+    run: BmffTrackRun,
+    fragment: BmffTrackFragmentHeader,
+    defaults: BmffTrackExtendsDefaults,
+    initial_decode_time: BmffDecodeTime,
+    resolved_data_base: BmffFileOffset,
+    media_bounds: BmffMediaByteRange
+) -> Result<[BmffResolvedSample], text>:
+    """Resolve one run. The caller supplies its data base and initial decode time."""
+    if fragment.track_id.value <= 0 or fragment.track_id.value != defaults.track_id.value:
+        return Err("bmff: fragment and defaults must name the same positive track ID")
+    if fragment.duration == BmffFragmentDuration.Empty and run.samples.len() != 0:
+        return Err("bmff: empty-duration fragment cannot resolve a nonempty run")
+    val lower = media_bounds.start.value
+    val upper = media_bounds.end_exclusive.value
+    val base = resolved_data_base.value
+    if lower < 0 or upper < lower or base < 0 or initial_decode_time.track_ticks < 0:
+        return Err("bmff: invalid run base, decode time or media bounds")
+    val data_offset = run.data_offset.unwrap_or(BmffRunDataOffset(bytes: 0)).bytes
+    if (data_offset > 0 and base > 9223372036854775807 - data_offset) or data_offset < -base:
+        return Err("bmff: trun data offset cannot be represented")
+    var position = base + data_offset
+    if position < lower or position > upper:
+        return Err("bmff: trun data offset falls outside media bounds")
+
+    val description = fragment.sample_description_index.unwrap_or(defaults.sample_description_index)
+    if description.value <= 0:
+        return Err("bmff: resolved sample description index must be positive")
+    val default_duration = fragment.default_sample_duration.unwrap_or(defaults.sample_duration)
+    val default_size = fragment.default_sample_size.unwrap_or(defaults.sample_size)
+    val default_flags = fragment.default_sample_flags.unwrap_or(defaults.sample_flags)
+    var fallback_flags = run.first_sample_flags.unwrap_or(default_flags)
+    var decode_ticks = initial_decode_time.track_ticks
+    var resolved: [BmffResolvedSample] = []
+    for sample in run.samples:
+        val duration = sample.duration.unwrap_or(default_duration)
+        val length = sample.size.unwrap_or(default_size).bytes
+        if duration.track_ticks < 0 or length < 0 or length > upper - position:
+            return Err("bmff: invalid sample duration or byte extent")
+        val composition = sample.composition_offset.unwrap_or(BmffCompositionOffset(track_ticks: 0))
+        val presentation = _bmff_checked_track_add(decode_ticks, composition.track_ticks)
+        if val Err(message) = presentation:
+            return Err(message)
+        val next_decode = _bmff_checked_track_add(decode_ticks, duration.track_ticks)
+        if val Err(message) = next_decode:
+            return Err(message)
+        val end = position + length
+        resolved.push(BmffResolvedSample(
+            media_bytes: BmffMediaByteRange(start: BmffFileOffset(value: position), end_exclusive: BmffFileOffset(value: end)),
+            decode_time: BmffDecodeTime(track_ticks: decode_ticks),
+            presentation_time: BmffPresentationTime(track_ticks: presentation.unwrap()),
+            duration: duration,
+            sample_description_index: description,
+            flags: sample.flags.unwrap_or(fallback_flags)
+        ))
+        position = end
+        decode_ticks = next_decode.unwrap()
+        fallback_flags = default_flags
+    Ok(resolved)
 
 pub fn bmff_encode_box(
     box_type: text,

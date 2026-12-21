@@ -61,10 +61,30 @@
 The J03 shell fixture builds two independently passing Git branches. One adds
 a declaration and the other renames its target. Their combined candidate fails
 with `TRACE-REF` until the declaration is repaired. Separate assertions cover
-staged and worktree deletions. A hosted `merge_group` run remains an acceptance
-receipt. For J09, the SSpec fixture checks verdict classification from supplied
-evidence. Source-bound Lean or TLC output and the emitted and exercised
-assertion require separate artifacts from the actual toolchain.
+staged and worktree deletions.
+
+The hosted J03 negative control deleted only
+`doc/08_tracking/trace/features/queue_ctrl_pilot.sdn` and retained its reference
+in `config/traceability/namespaces.sdn`. GitHub ran
+`sh scripts/check/trace-enforce-gate.shs --github-event` on the `pull_request`
+merge `b973f2f07427cb26b27ee3ec917d919da8464136`, with base
+`313a25ede67b75781995b9f66cf900d0af60995a` and head
+`cb4dbb2c26831944e5b709ec205afadc3520555f`. The required gate exited `1` with
+`TRACE-REF` and rule `R-DANGLING-REF`, naming the deleted declaration and the
+remaining namespace reference. The control closed without merging, and its
+temporary branch was deleted.
+[PR #19145](https://github.com/ormastes/simple/pull/19145) ·
+[Required Gates job](https://github.com/ormastes/simple/actions/runs/50754705689/job/156619444293)
+
+The retained receipt SHA-256 is
+`7a588a97d9b03657c73001110ffeed64aa43402bfbeebb8cbd907e276e140a3c`.
+The raw job log SHA-256 is
+`d574c97af57d0bf3f57946168666fc1505b56647f99e7bf22ee7e0dbe237521d`.
+Hosted `merge_group` and qualified SCV/SSpec execution receipts remain pending.
+
+For J09, the SSpec fixture checks verdict classification from supplied evidence.
+Source-bound Lean or TLC output and the emitted and exercised assertion
+require separate artifacts from the actual toolchain.
 
 ---
 

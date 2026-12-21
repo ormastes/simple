@@ -71,9 +71,12 @@ function compileSimulator(scope, argv, options, compiled) {
     const name = path.basename(sourceFile, '.spl');
     const snapshot = [root.split(path.sep).join('/'), 'build/scv/snapshots',
         'scv-revision-v2-' + 'c'.repeat(64), rel].join('/');
-    assert.ok(fs.readFileSync(sourceFile, 'utf8').includes('"' + name + '.entered"'));
+    const source = fs.readFileSync(sourceFile, 'utf8');
+    assert.ok(source.includes('"' + name + '.entered"'));
     if (scope === 'focused-api') {
-        for (const selected of ['queue_exports.spl', 'nvme_queue_config.spl']) {
+        const providers = name.startsWith('queue_scope_')
+            ? ['queue_scope_submission.spl', 'queue_scope_completion.spl'] : ['queue_exports.spl', 'nvme_queue_config.spl'];
+        for (const selected of providers) {
             assert.equal(fs.statSync(path.join(path.dirname(sourceFile), selected)).isFile(), true);
         }
     }
@@ -99,20 +102,32 @@ function compileSimulator(scope, argv, options, compiled) {
         if (check) log('Semantic check passed with complete syntax and semantic coverage (1 file(s))');
         else {
             fs.writeFileSync(argv.at(-1), 'synthetic');
-            log('[file-workers] 0 reused / 1 rebuilt / link=relinked');
+            const scopeProviders = name === 'queue_scope_valid' ? ['queue_scope_submission', 'queue_scope_completion'] : [];
+            log('[file-workers] 0 reused / ' + (1 + scopeProviders.length) + ' rebuilt / link=relinked');
             log('[file-worker-unit-reuse] unit=' + snapshot + ' action=recompiled cache_key=' + 'a'.repeat(64));
+            for (const provider of scopeProviders) {
+                const unit = snapshot.slice(0, -name.length - '.spl'.length) + provider + '.spl';
+                log('[file-worker-unit-reuse] unit=' + unit + ' action=recompiled cache_key=' + 'b'.repeat(64));
+            }
         }
         return { status: 0 };
     }
-    if (name.startsWith('sibling_')) {
-        const suffix = name.split('_')[1];
+    const suffixCase = /^(sibling|queue_exports)_(qid|qdepth)$/.exec(name);
+    if (suffixCase) {
+        const [, route, suffix] = suffixCase;
+        const owner = route === 'sibling' ? 'nvme_queue_config' : 'queue_exports';
+        assert.ok(source.includes('use ' + owner + '.{QueueId, QueueDepth, QueueConfig, configure_queue, queue_create_cq_cmd}'));
+        const argumentsText = suffix === 'qid' ? '7_qid, QueueDepth(value: 64)' : 'QueueId(value: 7), 64_qdepth';
+        assert.ok(source.includes('    val config = configure_queue(' + argumentsText + ')'));
         const at = suffix === 'qid' ? '20:34' : '20:53';
         const message = 'unresolved type: ' + suffix;
         log(check ? rel + ':0:0: error[E1011]: ' + message
             : '[hir-fatal] HIR lowering error in ' + name + ' (' + snapshot + ':' + at + '): ' + message);
     } else {
-        const at = scope === 'focused-api' ? '20:34' : '13:21';
-        const message = 'type mismatch: expected QueueId, found ' + (name.endsWith('raw') ? 'i64' : 'QueueDepth');
+        const crossScope = name === 'queue_scope_swapped';
+        const at = crossScope ? '15:21' : scope === 'focused-api' ? '20:34' : '13:21';
+        const found = crossScope ? 'CompletionId' : name.endsWith('raw') ? 'i64' : 'QueueDepth';
+        const message = 'type mismatch: expected QueueId, found ' + found;
         log(check ? rel + ':' + at + ': error[E1003]: ' + message
             : '[file-worker] first-error owner=w [typecheck] queue.' + name + ': ' + at + ': ' + message);
     }
@@ -233,12 +248,20 @@ function focused(t, scope, delegated = false) {
         const expected = gate.focusedFiles(scope);
         const good = 'queue_exports_valid.compile.log';
         const bad = 'sibling_qdepth.compile.log';
+        const reExport = 'queue_exports_qdepth.compile.log';
         const mutations = [
             ['sibling_qid.exe', ''], ['sibling_qdepth.entered', 'entered'],
+            ['queue_exports_qid.entered', 'entered'],
+            [reExport, fs.readFileSync(path.join(evidence, reExport), 'utf8').replace('20:53', '20:34')],
             [good, fs.readFileSync(path.join(evidence, good), 'utf8').replace('worker-unit-reuse', 'other')],
             [bad, fs.readFileSync(path.join(evidence, bad), 'utf8').replace('link blocked', 'linked')],
             [bad, fs.readFileSync(path.join(evidence, bad), 'utf8').replace('20:53', '20:34')],
             ['status.log', fs.readFileSync(path.join(evidence, 'status.log'), 'utf8').replace('exit=1', 'exit=0')],
+            ['queue_scope_valid.compile.log', fs.readFileSync(path.join(evidence, 'queue_scope_valid.compile.log'), 'utf8')
+                .split('\n').filter(line => !line.includes('queue_scope_completion.spl')).join('\n')],
+            ['queue_scope_swapped.check.log', fs.readFileSync(path.join(evidence, 'queue_scope_swapped.check.log'), 'utf8')
+                .replace('15:21', '15:22')],
+            ['queue_scope_swapped.entered', 'entered'],
         ];
         mutations.forEach(([name, value], index) => {
             const contents = path.join(root, 'contents-' + index);

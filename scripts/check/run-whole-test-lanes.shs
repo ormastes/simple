@@ -10,6 +10,7 @@
 #   sh scripts/check/run-whole-test-lanes.shs --lane <all|md|comment|unit|sspec|typed-queue>
 #       [--compiler <path>] [--mode interpreter|native] [--results-dir <dir>]
 #       [--language-reference] [--root <dir>] [--dry-run] [--selftest] [-h|--help]
+#   sh scripts/check/run-whole-test-lanes.shs --check-single-sspec-result <log>
 #
 # Exit codes:
 #   0  all requested lanes passed (or dry-run / selftest passed)
@@ -101,6 +102,13 @@ including blocked runs. A broad run writes whole-test-lanes.sdn.
 USAGE
 }
 
+# The focused waveform gate reuses the whole-test result grammar.
+SINGLE_SSPEC_LOG=
+if [ "${1:-}" = --check-single-sspec-result ]; then
+    [ "$#" -eq 2 ] && [ -n "$2" ] || exit 2
+    SINGLE_SSPEC_LOG=$2
+    shift 2
+fi
 while [ $# -gt 0 ]; do
     case "$1" in
         --lane)
@@ -286,7 +294,9 @@ parse_lane_counts() {
                 _plc_pass="PASS typed queue semantic check and native LLVM execution"
                 _plc_focus=focused-local
             else
-                _plc_cases="nvme_queue_config_valid nvme_queue_config_swapped nvme_queue_config_raw queue_exports_valid queue_exports_swapped queue_exports_raw sibling_qid sibling_qdepth"
+                _plc_cases="nvme_queue_config_valid nvme_queue_config_swapped nvme_queue_config_raw
+                    queue_exports_valid queue_exports_swapped queue_exports_raw sibling_qid sibling_qdepth
+                    queue_exports_qid queue_exports_qdepth queue_scope_valid queue_scope_swapped"
                 _plc_pass="PASS NVMe queue constructors, command bounds, imports and re-exports"
                 _plc_focus=focused-api
             fi
@@ -344,12 +354,12 @@ EOF
     # test_runner_main reports file coverage. print_summary in
     # test_runner_output_core counts only passed + failed in Results: total.
     # Keep the example counts even when file coverage or the verdict fails.
-    _plc_counts=$(awk -F '[,[:space:]]+' '
+    _plc_counts=$(awk -F '[,[:space:]]+' -v single="${3:-0}" '
         { sub(/\r$/, "") }
         /^Files:/ {
             files++
             if ($0 ~ /^Files: +[1-9][0-9]* discovered, [1-9][0-9]* executed$/ &&
-                length($2) <= 15 && $2 == $4) complete=1
+                length($2) <= 15 && $2 == $4 && (!single || $2 == 1)) complete=1
         }
         /^Results:/ {
             results++
@@ -368,7 +378,8 @@ EOF
         /^(ABORTED BEFORE EXECUTION|Coverage gate: FAIL|Some tests failed\.|INCONCLUSIVE:|BLOCKED:)/ { adverse=1 }
         END {
             if (results != 1 || !valid) exit 1
-            ok=(files == 1 && complete && !adverse && pass > 0 && fail == 0)
+            ok=(files == 1 && complete && !adverse && pass > 0 && fail == 0 &&
+                (!single || (pass == 1 && skip == 0 && pending == 0)))
             printf "%.0f %.0f %.0f %.0f %.0f %.0f %d\n", total+skip+pending, total, pass, fail, skip, pending, ok
         }' "$_plc_log") || return 1
     read -r LANE_EXPECTED LANE_EXECUTED LANE_PASSED LANE_FAILED LANE_SKIPPED LANE_PENDING _plc_ok <<EOF
@@ -730,6 +741,10 @@ exec_lane_command() (
     shift 2
     export SIMPLE_BINARY="$_elc_compiler" SIMPLE_TEST_BINARY="$_elc_compiler"
     unset SIMPLE_SDOCTEST_REVIEWED_EVIDENCE
+    if [ "$LANGUAGE_REFERENCE" -eq 1 ] || [ "$TRACE_QUEUE" -eq 1 ]; then
+        # The admitted CLI must also execute any child source runs.
+        export SIMPLE_NO_BOOTSTRAP_DELEGATE=1
+    fi
     if [ "$LANGUAGE_REFERENCE" -eq 1 ]; then
         export SIMPLE_SDOCTEST_PROFILE=1 SIMPLE_SDOCTEST_REVIEWED_EVIDENCE=1
         if [ ! -f "$_elc_root/$_rl_target" ] || [ ! -r "$_elc_root/$_rl_target" ]; then
@@ -867,6 +882,7 @@ run_trace_queue() (
     mkdir "$_rtq_dir" || return 2
     export TMPDIR="$_rtq_dir" SIMPLE_RUNTIME_MODE=interpreter
     export SIMPLE_BINARY="$RESOLVED_COMPILER" SIMPLE_TEST_BINARY="$RESOLVED_COMPILER"
+    export SIMPLE_NO_BOOTSTRAP_DELEGATE=1
     _rtq_rc=0
     # Run the queue projection directly. Required Gates owns the structural
     # check, so this lane need not audit every governed file in the tree.
@@ -1278,6 +1294,11 @@ case "$*" in
             *.md)
                 [ "${SIMPLE_SDOCTEST_PROFILE:-}" = 1 ] &&
                     [ "${SIMPLE_SDOCTEST_REVIEWED_EVIDENCE:-}" = 1 ] || exit 7
+                if [ "${MOCK_EXPECT_NO_DELEGATE:-}" = 1 ]; then
+                    [ "${SIMPLE_NO_BOOTSTRAP_DELEGATE:-}" = 1 ] &&
+                        [ "${SIMPLE_BOOTSTRAP_DRIVER:-}" = fixture-unadmitted ] || exit 8
+                    echo "MOCK_NO_BOOTSTRAP_DELEGATE:1"
+                fi
                 _mock_zero=0000000000000000000000000000000000000000000000000000000000000000
                 _mock_record="sdoctest_reviewed: [\"$3\", \"example-fixture\", \"$_mock_zero\", \"$_mock_zero\"]"
                 case "${MOCK_REFERENCE_RECEIPT_MODE:-valid}" in
@@ -1464,10 +1485,14 @@ EOF
     st_expect_grep "reference-malformed-reason" "$_st_dir/last.err" "requires a phase-stamped full CLI"
     st_expect_grep "reference-blocked-summary" "$_st_summary_path" "status: blocked"
     st_expect_grep "reference-blocked-preserves-broad" "$_st_ref_out/whole-test-lanes.sdn" "requested_lane: all"
-    st_expect_rc "reference-pages" 0 env SIMPLE_SDOCTEST_PROFILE=0 "$@" --lane md
+    st_expect_rc "reference-pages" 0 env SIMPLE_SDOCTEST_PROFILE=0 \
+        SIMPLE_NO_BOOTSTRAP_DELEGATE=0 SIMPLE_BOOTSTRAP_DRIVER=fixture-unadmitted \
+        MOCK_EXPECT_NO_DELEGATE=1 "$@" --lane md
     for _st_page in $_st_pages; do
         st_expect_grep "reference-$_st_page" "$_st_ref_out/md-${_st_page##*/}.log" \
             "MOCK_ARGV:test --sdoctest doc/07_guide/$_st_page.md --no-db --mode=interpreter"
+        st_expect_grep "reference-no-delegate-$_st_page" "$_st_ref_out/md-${_st_page##*/}.log" \
+            "MOCK_NO_BOOTSTRAP_DELEGATE:1"
     done
     for _st_receipt_mode in missing duplicate stale wrong-path; do
         st_expect_rc "reference-receipt-$_st_receipt_mode" 1 env \
@@ -1522,11 +1547,15 @@ EOF
     cat > "$_st_scripts/check/trace-queue-result.shs" <<'EOF'
 set -eu
 [ -d "$1/test/03_system" ] && [ "$2" = 1111111111111111111111111111111111111111 ] || exit 2
-[ "$3" = --run-queue ] && [ "$4" = "$SIMPLE_BINARY" ] && [ "$SIMPLE_RUNTIME_MODE" = interpreter ] || exit 2
+[ "$3" = --run-queue ] && [ "$4" = "$SIMPLE_BINARY" ] && [ "$4" = "$SIMPLE_TEST_BINARY" ] &&
+    [ "$SIMPLE_RUNTIME_MODE" = interpreter ] && [ "$SIMPLE_NO_BOOTSTRAP_DELEGATE" = 1 ] &&
+    [ "$SIMPLE_BOOTSTRAP_DRIVER" = fixture-unadmitted ] || exit 2
 mkdir "$TMPDIR/trace-queue.fixture"
 echo "fixture: no worker receipt"
 EOF
-    st_expect_rc "queue-receipt-required" 2 sh "$_st_scripts/check/run-whole-test-lanes.shs" \
+    st_expect_rc "queue-receipt-required" 2 env \
+        SIMPLE_NO_BOOTSTRAP_DELEGATE=0 SIMPLE_BOOTSTRAP_DRIVER=fixture-unadmitted \
+        sh "$_st_scripts/check/run-whole-test-lanes.shs" \
         --lane sspec --mode native --trace-queue --compiler "$_st_dir/p4_pkg/bin/simple" \
         --cli-digest "$_st_p4_sha" --producer-phase 3 --producer-digest "$_st_cnt_sha" \
         --source-commit "$_st_compiler_commit" --compiler-source-commit "$_st_compiler_commit" \
@@ -1648,7 +1677,8 @@ EOF
     mkdir -p "$_st_api" || exit 1
     echo 'PASS NVMe queue constructors, command bounds, imports and re-exports' > "$_st_api_log"
     for _st_case in nvme_queue_config_valid nvme_queue_config_swapped nvme_queue_config_raw \
-        queue_exports_valid queue_exports_swapped queue_exports_raw sibling_qid sibling_qdepth; do
+        queue_exports_valid queue_exports_swapped queue_exports_raw sibling_qid sibling_qdepth \
+        queue_exports_qid queue_exports_qdepth queue_scope_valid queue_scope_swapped; do
         case $_st_case in
             *_valid)
                 for _st_suffix in check.log compile.log stderr exe entered run.log; do
@@ -1661,9 +1691,12 @@ EOF
                 printf '%s check exit=1\n%s compile exit=1\n' "$_st_case" "$_st_case" ;;
         esac
     done > "$_st_api/status.log"
-    st_typed_queue_identity "$_st_api" focused-api 8 || exit 1
+    st_typed_queue_identity "$_st_api" focused-api 12 || exit 1
     st_expect_rc "typed-queue-api-complete-raw-files" 0 parse_lane_counts typed-queue-api "$_st_api_log"
-    rm "$_st_api/sibling_qdepth.compile.log" || exit 1
+    rm "$_st_api/queue_exports_qdepth.compile.log" || exit 1
+    st_expect_rc "typed-queue-api-missing-re-export-suffix-proof" 1 parse_lane_counts typed-queue-api "$_st_api_log"
+    cp "$_st_queue/swapped.compile.log" "$_st_api/queue_exports_qdepth.compile.log" || exit 1
+    rm "$_st_api/queue_scope_swapped.compile.log" || exit 1
     st_expect_rc "typed-queue-api-missing-scope-proof" 1 parse_lane_counts typed-queue-api "$_st_api_log"
 
     # A clean reference tree and a stamped CLI probe let the controls prove
@@ -1737,6 +1770,11 @@ EOF
     echo "PASS — run-whole-test-lanes selftest verified ($_st_checks checks including unit and sspec receipt validation)"
     exit 0
 }
+
+if [ -n "$SINGLE_SSPEC_LOG" ]; then
+    parse_lane_counts sspec "$SINGLE_SSPEC_LOG" 1
+    exit $?
+fi
 
 if [ "$SELFTEST" -eq 1 ]; then
     run_selftest
