@@ -547,6 +547,20 @@ function runtimeIdentity(root) {
     selected.set(rel, fields.sha256);
     return selected;
 }
+// The parent selects these inputs once for both focused matrices. Reuse the
+// staged inventory here so the pin covers exactly what the native worker gets.
+function focusedManagerPin(args, runtime = runtimeIdentity(args.runtime), hashes = {
+    runner_sha256: gitVerifier.sha256File(args.runner),
+    manifest_writer_sha256: gitVerifier.sha256File(args.writer),
+    template_sha256: gitVerifier.sha256File(args.template),
+    node_sha256: gitVerifier.sha256File(process.execPath),
+}) {
+    const roles = [hashes.runner_sha256, hashes.manifest_writer_sha256, hashes.template_sha256,
+        hashes.node_sha256, runtime.get('hosted-runtime.env')];
+    const inventory = [...runtime.keys()].sort().map(name => [name, runtime.get(name)]);
+    const digest = createHash('sha256').update(JSON.stringify([roles, args.memoryBytes, inventory])).digest('hex');
+    return [...roles, digest].join(' ');
+}
 function writeSdn(filename, fields) {
     let text = '';
     for (const [key, value] of Object.entries(fields)) text += key + ': ' + JSON.stringify(value) + '\n';
@@ -581,6 +595,11 @@ function managed(args) {
     if (roots !== undefined) capacity = require(inputs.capacity_helper).delegatedCapacity(roots);
     insist(hashes.compiler_sha256 === args.compilerSha256, 'wrong admitted compiler');
     const runtime = runtimeIdentity(runtimeRoot);
+    if (focused) {
+        const pin = focusedManagerPin(args, runtime, hashes);
+        insist(args.managerPin === undefined || pin === args.managerPin, 'focused queue manager inputs changed');
+        hashes.manager_inputs_sha256 = pin.split(' ').at(-1);
+    }
     fs.mkdirSync('build', { recursive: true });
     const lane = fs.realpathSync(fs.mkdtempSync(path.join('build', 'queue-incremental.')));
     console.log('Queue evidence at ' + lane);
@@ -714,12 +733,14 @@ function main(argv) {
     args.sourceCommit = args['source-commit'];
     if (Object.hasOwn(FOCUS, scope)) {
         args.resultsRoot = args['results-root'] ? path.resolve(args['results-root']) : undefined;
+        args.managerPin = process.env.TYPED_QUEUE_MANAGER_PIN;
+        delete process.env.TYPED_QUEUE_MANAGER_PIN;
     }
     process.chdir(path.resolve(__dirname, '../..'));
     managed(args);
 }
 
-Object.assign(module.exports, { managed, runtimeIdentity, queueSourcePath, EXTERNAL_HEADERS });
+Object.assign(module.exports, { managed, runtimeIdentity, focusedManagerPin, queueSourcePath, EXTERNAL_HEADERS });
 if (require.main === module) {
     try {
         main(process.argv.slice(2));
