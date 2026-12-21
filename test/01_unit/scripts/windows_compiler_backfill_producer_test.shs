@@ -5,27 +5,29 @@ set -eu
 repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
 script="$repo_root/scripts/bootstrap/localize-windows-compiler-backfill.shs"
 
-cc_tool=""
-for _cand in x86_64-w64-mingw32-clang clang gcc cc; do
-    if command -v "$_cand" >/dev/null 2>&1; then
-        cc_tool=$(command -v "$_cand")
-        break
-    fi
-done
-ar_tool=""
-for _cand in llvm-ar ar; do
-    if command -v "$_cand" >/dev/null 2>&1; then
-        ar_tool=$(command -v "$_cand")
-        break
-    fi
-done
-nm_tool=""
-for _cand in llvm-nm nm; do
-    if command -v "$_cand" >/dev/null 2>&1; then
-        nm_tool=$(command -v "$_cand")
-        break
-    fi
-done
+find_runnable_tool() {
+    _old_ifs=$IFS
+    IFS=:
+    for _name in "$@"; do
+        for _dir in $PATH; do
+            [ -n "$_dir" ] || _dir=.
+            for _ext in "" ".exe"; do
+                _p="$_dir/$_name$_ext"
+                if [ -f "$_p" ] && [ -x "$_p" ] && "$_p" --version >/dev/null 2>&1; then
+                    IFS=$_old_ifs
+                    printf '%s\n' "$_p"
+                    return 0
+                fi
+            done
+        done
+    done
+    IFS=$_old_ifs
+    return 1
+}
+
+cc_tool=$(find_runnable_tool x86_64-w64-mingw32-clang clang gcc cc || true)
+ar_tool=$(find_runnable_tool llvm-ar ar || true)
+nm_tool=$(find_runnable_tool llvm-nm nm || true)
 
 if [ -z "$cc_tool" ] || [ -z "$ar_tool" ] || [ -z "$nm_tool" ]; then
     echo "SKIP: missing C compiler/ar/nm"
@@ -85,7 +87,7 @@ EOF
 "$ar_tool" rcsD "$tmp/valid.a" "$tmp/valid.o"
 
 sh "$script" "$tmp/valid.a" "$tmp/valid_capsule.a"
-defs=$("$nm_tool" -g -p "$tmp/valid_capsule.a" | awk '(NF==3 && $2!="U" && $2!="w" && $2!="v"){print $3}' | LC_ALL=C sort)
+defs=$("$nm_tool" -g -p "$tmp/valid_capsule.a" | tr -d '\r' | awk '(NF==3 && $2!="U" && $2!="w" && $2!="v"){print $3}' | LC_ALL=C sort)
 if [ "$defs" != "rt_cranelift_new_module" ] && [ "$defs" != "_rt_cranelift_new_module" ]; then
     echo "FAIL Case 1: expected only rt_cranelift_new_module, got: $defs" >&2
     exit 1
@@ -132,12 +134,12 @@ if sh "$script" "$tmp/ctor.a" "$tmp/ctor_capsule.a" >"$tmp/case3.log" 2>&1; then
 fi
 echo "PASS Case 3: forbidden constructor section rejected"
 
-# Case 4: synthetic *.dll import-library member is stripped before ld -r
+# Case 4: duplicate synthetic *.dll import-library members are stripped before ld -r
 cp "$tmp/valid.a" "$tmp/with_dll.a"
 printf 'fake-short-import-stub' > "$tmp/fake_import.dll"
-"$ar_tool" q "$tmp/with_dll.a" "$tmp/fake_import.dll"
+"$ar_tool" q "$tmp/with_dll.a" "$tmp/fake_import.dll" "$tmp/fake_import.dll"
 sh "$script" "$tmp/with_dll.a" "$tmp/with_dll_capsule.a"
-defs4=$("$nm_tool" -g -p "$tmp/with_dll_capsule.a" | awk '(NF==3 && $2!="U" && $2!="w" && $2!="v"){print $3}' | LC_ALL=C sort)
+defs4=$("$nm_tool" -g -p "$tmp/with_dll_capsule.a" | tr -d '\r' | awk '(NF==3 && $2!="U" && $2!="w" && $2!="v"){print $3}' | LC_ALL=C sort)
 if [ "$defs4" != "rt_cranelift_new_module" ] && [ "$defs4" != "_rt_cranelift_new_module" ]; then
     echo "FAIL Case 4: expected only rt_cranelift_new_module after stripping .dll member, got: $defs4" >&2
     exit 1

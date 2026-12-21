@@ -45,13 +45,32 @@ if [ ! -f "$raw_archive" ]; then
 fi
 
 find_first_tool() {
-    for _cand in "$@"; do
-        if command -v "$_cand" >/dev/null 2>&1; then
-            command -v "$_cand"
-            return 0
-        fi
+    _old_ifs=$IFS
+    IFS=:
+    for _name in "$@"; do
+        for _dir in $PATH; do
+            [ -n "$_dir" ] || _dir=.
+            for _ext in "" ".exe"; do
+                _p="$_dir/$_name$_ext"
+                if [ -f "$_p" ] && [ -x "$_p" ] && "$_p" --version >/dev/null 2>&1; then
+                    IFS=$_old_ifs
+                    printf '%s\n' "$_p"
+                    return 0
+                fi
+            done
+        done
     done
+    IFS=$_old_ifs
     return 1
+}
+
+require_runnable_tool() {
+    _label=$1
+    _path=$2
+    if ! "$_path" --version >/dev/null 2>&1; then
+        echo "error: $_label is not runnable (--version failed): $_path" >&2
+        exit 1
+    fi
 }
 
 find_gnu_tool() {
@@ -85,25 +104,31 @@ find_gnu_tool() {
 nm_tool=${BACKFILL_NM:-}
 if [ -z "$nm_tool" ]; then
     nm_tool=$(find_first_tool llvm-nm nm) || {
-        echo "error: llvm-nm or nm is required" >&2
+        echo "error: runnable llvm-nm or nm is required" >&2
         exit 1
     }
+else
+    require_runnable_tool BACKFILL_NM "$nm_tool"
 fi
 
 ar_tool=${BACKFILL_AR:-}
 if [ -z "$ar_tool" ]; then
     ar_tool=$(find_first_tool llvm-ar ar) || {
-        echo "error: llvm-ar or ar is required" >&2
+        echo "error: runnable llvm-ar or ar is required" >&2
         exit 1
     }
+else
+    require_runnable_tool BACKFILL_AR "$ar_tool"
 fi
 
 objdump_tool=${BACKFILL_OBJDUMP:-}
 if [ -z "$objdump_tool" ]; then
     objdump_tool=$(find_first_tool llvm-objdump objdump) || {
-        echo "error: llvm-objdump or objdump is required" >&2
+        echo "error: runnable llvm-objdump or objdump is required" >&2
         exit 1
     }
+else
+    require_runnable_tool BACKFILL_OBJDUMP "$objdump_tool"
 fi
 
 ld_tool=${BACKFILL_GNU_LD:-}
@@ -167,7 +192,8 @@ cap_nm="$work_dir/capsule.nm"
 cap_keep_syms="$work_dir/capsule_keep.syms"
 cap_sections="$work_dir/capsule.sections"
 
-"$nm_tool" -g -p "$raw_archive" > "$raw_nm"
+"$nm_tool" -g -p "$raw_archive" > "$raw_nm.raw"
+tr -d '\r' < "$raw_nm.raw" > "$raw_nm"
 
 # Match stage4_derive_compiler_backfill_manifest / stage4_provider_symbol in
 # src/compiler/70.backend/backend/stage4_symbol_closure.spl for coff-mingw.
@@ -175,7 +201,8 @@ derive_manifest() {
     _nm_file=$1
     _out_canon=$2
     _out_raw=$3
-    awk -v out_canon="$_out_canon" -v out_raw="$_out_raw" '
+    _disallow_any_rt_undef=${4:-0}
+    awk -v out_canon="$_out_canon" -v out_raw="$_out_raw" -v disallow_any_rt_undef="$_disallow_any_rt_undef" '
         function canon(s,    u) {
             if (index(s, "__imp_") == 1) {
                 s = substr(s, 7)
@@ -197,6 +224,7 @@ derive_manifest() {
                 s == "spl_cranelift_aot_opt_level_v2")
         }
         {
+            sub(/\r$/, "")
             if (NF != 2 && NF != 3) next
             tidx = (NF == 3) ? 2 : 1
             tc = $tidx
@@ -242,7 +270,7 @@ derive_manifest() {
                 }
             }
             for (s in rt_undef) {
-                if (!(s in def_count)) {
+                if (disallow_any_rt_undef == 1 || !(s in def_count)) {
                     print "error: compiler backfill has forbidden runtime dependency: " s > "/dev/stderr"
                     exit 1
                 }
@@ -313,9 +341,10 @@ done < "$raw_keep_syms"
 "$ar_tool" rcsD "$capsule_ar" "$local_obj"
 
 # Post-check 1: capsule defined globals match the derived manifest 1:1 with
-# zero non-manifest globals and zero forbidden rt_*/spl_* undefined symbols.
-"$nm_tool" -g -p "$capsule_ar" > "$cap_nm"
-derive_manifest "$cap_nm" "$cap_keep_syms.unsorted" "$work_dir/cap_raw_keep.unsorted"
+# zero non-manifest globals and zero undefined rt_*/spl_* symbols.
+"$nm_tool" -g -p "$capsule_ar" > "$cap_nm.raw"
+tr -d '\r' < "$cap_nm.raw" > "$cap_nm"
+derive_manifest "$cap_nm" "$cap_keep_syms.unsorted" "$work_dir/cap_raw_keep.unsorted" 1
 LC_ALL=C sort -u "$cap_keep_syms.unsorted" > "$cap_keep_syms"
 
 if ! cmp -s "$keep_syms" "$cap_keep_syms"; then
@@ -353,7 +382,8 @@ fi
 
 # Post-check 2: reject forbidden constructor/destructor sections matching
 # stage4_forbidden_archive_sections in stage4_symbol_closure.spl.
-"$objdump_tool" -h "$capsule_ar" > "$cap_sections"
+"$objdump_tool" -h "$capsule_ar" > "$cap_sections.raw"
+tr -d '\r' < "$cap_sections.raw" > "$cap_sections"
 if [ ! -s "$cap_sections" ]; then
     echo "error: empty section header scan for $capsule_ar" >&2
     exit 1
