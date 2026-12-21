@@ -3107,9 +3107,35 @@ GPU_CALL2(int64_t, rt_vulkan_bind_pipeline, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulka
 GPU_CALL2(int8_t, rt_vulkan_bind_vertex_buffer, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_bind_vertex_buffer", 0, int64_t, int64_t)
 GPU_CALL1(int8_t, rt_vulkan_cmd_compute_barrier, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_cmd_compute_barrier", 0, int64_t)
 GPU_CALL1(int64_t, rt_vulkan_compile_glsl, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_compile_glsl", 0, int64_t)
-GPU_CALL1(int64_t, rt_vulkan_compile_spirv, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_compile_spirv", 0, int64_t)
-GPU_CALL1(int64_t, rt_vulkan_compile_spirv_array, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_compile_spirv_array", 0, int64_t)
 GPU_CALL2(int64_t, rt_vulkan_compile_spirv_raw, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_compile_spirv_raw", 0, int64_t, int64_t)
+
+/* Providers receive owned bytes for the duration of the pinned raw call. */
+static int simple_gpu_checked_array_to_bytes(int64_t array_value, uint8_t **bytes, int64_t *length) {
+    int64_t len = rt_array_bytes_validate(array_value);
+    if (len < 0 || len > INT32_MAX) return 0;
+    uint8_t *out = len == 0 ? NULL : (uint8_t *)malloc((size_t)len);
+    if (len != 0 && !out) return 0;
+    if (rt_array_bytes_copy_checked(array_value, out, len) != len) {
+        free(out);
+        return 0;
+    }
+    *bytes = out;
+    *length = len;
+    return 1;
+}
+
+int64_t rt_vulkan_compile_spirv_array(int64_t array_value) {
+    uint8_t *bytes;
+    int64_t len;
+    if (!simple_gpu_checked_array_to_bytes(array_value, &bytes, &len)) return 0;
+    int64_t result = rt_vulkan_compile_spirv_raw((int64_t)(intptr_t)bytes, len);
+    free(bytes);
+    return result;
+}
+
+int64_t rt_vulkan_compile_spirv(int64_t array_value) {
+    return rt_vulkan_compile_spirv_array(array_value);
+}
 GPU_CALL3(int64_t, rt_vulkan_copy_buffer, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_copy_buffer", 0, int64_t, int64_t, int64_t)
 GPU_CALL3(int8_t, rt_vulkan_copy_from_buffer, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_copy_from_buffer", 0, int64_t, int64_t, int64_t)
 GPU_CALL4(int8_t, rt_vulkan_copy_from_buffer_array, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_copy_from_buffer_array", 0, int64_t, int64_t, int64_t, int64_t)
@@ -3119,9 +3145,37 @@ GPU_CALL5(int64_t, rt_vulkan_copy_from_buffer_regions_raw, SIMPLE_GPU_BACKEND_VU
 GPU_CALL6(int8_t, rt_vulkan_copy_from_buffer_strided, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_copy_from_buffer_strided", 0, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t)
 GPU_CALL7(int64_t, rt_vulkan_copy_from_buffer_strided_raw, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_copy_from_buffer_strided_raw", 0, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t)
 GPU_CALL2(int8_t, rt_vulkan_copy_from_image, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_copy_from_image", 0, int64_t, int64_t)
-GPU_CALL3(int8_t, rt_vulkan_copy_to_buffer, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_copy_to_buffer", 0, int64_t, int64_t, int64_t)
-GPU_CALL4(int64_t, rt_vulkan_copy_to_buffer_array, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_copy_to_buffer_array", 0, int64_t, int64_t, int64_t, int64_t)
 GPU_CALL4(int64_t, rt_vulkan_copy_to_buffer_raw, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_copy_to_buffer_raw", 0, int64_t, int64_t, int64_t, int64_t)
+
+static int64_t simple_vulkan_copy_owned_bytes(int64_t handle, uint8_t *bytes,
+        int64_t count, int64_t offset) {
+    int64_t result = 0;
+    if (offset >= 0 && count <= INT64_MAX - offset) {
+        result = rt_vulkan_copy_to_buffer_raw(handle, (int64_t)(intptr_t)bytes, count, offset);
+    }
+    free(bytes);
+    return result;
+}
+
+int64_t rt_vulkan_copy_to_buffer_array(int64_t handle, int64_t array_value,
+        int64_t count, int64_t offset) {
+    uint8_t *bytes;
+    int64_t len;
+    if (count < 0 || offset < 0 || count > INT64_MAX - offset ||
+            !simple_gpu_checked_array_to_bytes(array_value, &bytes, &len)) return 0;
+    if (count > len) {
+        free(bytes);
+        return 0;
+    }
+    return simple_vulkan_copy_owned_bytes(handle, bytes, count, offset);
+}
+
+int8_t rt_vulkan_copy_to_buffer(int64_t handle, int64_t array_value, int64_t offset) {
+    uint8_t *bytes;
+    int64_t len;
+    if (offset < 0 || !simple_gpu_checked_array_to_bytes(array_value, &bytes, &len)) return 0;
+    return simple_vulkan_copy_owned_bytes(handle, bytes, len, offset) != 0;
+}
 GPU_CALL3(int8_t, rt_vulkan_copy_to_buffer_u32, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_copy_to_buffer_u32", 0, int64_t, int64_t, int64_t)
 GPU_CALL4(int8_t, rt_vulkan_copy_to_buffer_u32_array, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_copy_to_buffer_u32_array", 0, int64_t, int64_t, int64_t, int64_t)
 GPU_CALL2(int8_t, rt_vulkan_copy_to_image, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_copy_to_image", 0, int64_t, int64_t)
@@ -3202,27 +3256,12 @@ GPU_CALL0(int64_t, rt_vulkan_supports_external_interop, SIMPLE_GPU_BACKEND_VULKA
 GPU_CALL2(int8_t, rt_vulkan_wait_fence, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_wait_fence", 0, int64_t, int64_t)
 GPU_CALL0(int64_t, rt_vulkan_wait_idle, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_wait_idle", 0)
 
-/* CUDA providers receive owned bytes for the duration of the pinned raw call. */
-static int simple_gpu_cuda_array_to_bytes(int64_t array_value, uint8_t **bytes, int64_t *length) {
-    int64_t len = rt_array_bytes_validate(array_value);
-    if (len < 0 || len > INT32_MAX) return 0;
-    uint8_t *out = len == 0 ? NULL : (uint8_t *)malloc((size_t)len);
-    if (len != 0 && !out) return 0;
-    if (rt_array_bytes_copy_checked(array_value, out, len) != len) {
-        free(out);
-        return 0;
-    }
-    *bytes = out;
-    *length = len;
-    return 1;
-}
-
 int64_t rt_cuda_module_load_data_array(int64_t array_value) {
     typedef int64_t (*Fn)(int64_t, int64_t);
     SimpleGpuCallPinV1 pin;
     uint8_t *bytes = NULL;
     int64_t len = 0;
-    if (!simple_gpu_cuda_array_to_bytes(array_value, &bytes, &len) || len == 0) {
+    if (!simple_gpu_checked_array_to_bytes(array_value, &bytes, &len) || len == 0) {
         free(bytes);
         return -1;
     }
@@ -3242,7 +3281,7 @@ int64_t rt_cuda_memcpy_htod_array(int64_t dst, int64_t array_value, int64_t coun
     SimpleGpuCallPinV1 pin;
     uint8_t *bytes = NULL;
     int64_t len = 0;
-    if (!simple_gpu_cuda_array_to_bytes(array_value, &bytes, &len) || count < 0 || count > len) {
+    if (!simple_gpu_checked_array_to_bytes(array_value, &bytes, &len) || count < 0 || count > len) {
         free(bytes);
         return -1;
     }
@@ -3261,7 +3300,7 @@ int64_t rt_cuda_launch_kernel_name_array(int64_t module, int64_t array_value,
         int64_t args) {
     uint8_t *bytes = NULL;
     int64_t len = 0;
-    if (!simple_gpu_cuda_array_to_bytes(array_value, &bytes, &len)) return -1;
+    if (!simple_gpu_checked_array_to_bytes(array_value, &bytes, &len)) return -1;
     int64_t result = rt_cuda_launch_kernel(module, bytes, (uint64_t)len, gx, gy, gz, bx, by, bz, args);
     free(bytes);
     return result;
