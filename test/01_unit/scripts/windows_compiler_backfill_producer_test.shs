@@ -1,0 +1,146 @@
+#!/bin/sh
+# Unit tests for scripts/bootstrap/localize-windows-compiler-backfill.shs
+set -eu
+
+repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+script="$repo_root/scripts/bootstrap/localize-windows-compiler-backfill.shs"
+
+cc_tool=""
+for _cand in x86_64-w64-mingw32-clang clang gcc cc; do
+    if command -v "$_cand" >/dev/null 2>&1; then
+        cc_tool=$(command -v "$_cand")
+        break
+    fi
+done
+ar_tool=""
+for _cand in llvm-ar ar; do
+    if command -v "$_cand" >/dev/null 2>&1; then
+        ar_tool=$(command -v "$_cand")
+        break
+    fi
+done
+nm_tool=""
+for _cand in llvm-nm nm; do
+    if command -v "$_cand" >/dev/null 2>&1; then
+        nm_tool=$(command -v "$_cand")
+        break
+    fi
+done
+
+if [ -z "$cc_tool" ] || [ -z "$ar_tool" ] || [ -z "$nm_tool" ]; then
+    echo "SKIP: missing C compiler/ar/nm"
+    exit 0
+fi
+
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/win_bf_producer_test.XXXXXX")
+cleanup() {
+    rm -rf "$tmp"
+}
+trap cleanup EXIT INT TERM
+
+# Determine whether GNU ld and GNU objcopy are available on PATH.
+has_gnu_ld=0
+has_gnu_objcopy=0
+_old_ifs=$IFS
+IFS=:
+for _dir in $PATH; do
+    [ -n "$_dir" ] || _dir=.
+    for _name in x86_64-w64-mingw32-ld ld.bfd ld; do
+        for _ext in "" ".exe"; do
+            _p="$_dir/$_name$_ext"
+            if [ -f "$_p" ] && [ -x "$_p" ]; then
+                case "$("$_p" --version 2>/dev/null | head -n 1 || true)" in
+                    *llvm*|*LLVM*|*LLD*|*lld*) ;;
+                    "GNU ld"*) has_gnu_ld=1 ;;
+                esac
+            fi
+        done
+    done
+    for _name in x86_64-w64-mingw32-objcopy objcopy; do
+        for _ext in "" ".exe"; do
+            _p="$_dir/$_name$_ext"
+            if [ -f "$_p" ] && [ -x "$_p" ]; then
+                case "$("$_p" --version 2>/dev/null | head -n 1 || true)" in
+                    *llvm*|*LLVM*) ;;
+                    "GNU objcopy"*) has_gnu_objcopy=1 ;;
+                esac
+            fi
+        done
+    done
+done
+IFS=$_old_ifs
+
+if [ "$has_gnu_ld" -eq 0 ] || [ "$has_gnu_objcopy" -eq 0 ]; then
+    echo "SKIP: GNU ld and GNU objcopy not both available on PATH"
+    exit 0
+fi
+
+# Case 1: valid manifest export + leaked global + dead global -> only manifest survives
+cat > "$tmp/valid.c" <<'EOF'
+int leaked_internal_helper(int x) { return x + 41; }
+int dead_unused_global(int x) { return x * 9; }
+int rt_cranelift_new_module(int x) { return leaked_internal_helper(x); }
+EOF
+"$cc_tool" -ffunction-sections -c "$tmp/valid.c" -o "$tmp/valid.o"
+"$ar_tool" rcsD "$tmp/valid.a" "$tmp/valid.o"
+
+sh "$script" "$tmp/valid.a" "$tmp/valid_capsule.a"
+defs=$("$nm_tool" -g -p "$tmp/valid_capsule.a" | awk '(NF==3 && $2!="U" && $2!="w" && $2!="v"){print $3}' | LC_ALL=C sort)
+if [ "$defs" != "rt_cranelift_new_module" ] && [ "$defs" != "_rt_cranelift_new_module" ]; then
+    echo "FAIL Case 1: expected only rt_cranelift_new_module, got: $defs" >&2
+    exit 1
+fi
+echo "PASS Case 1: manifest-only localization"
+
+# Case 2: excluded compatibility wrapper rt_cranelift_module_new -> fail closed
+cat > "$tmp/excluded.c" <<'EOF'
+int rt_cranelift_new_module(int x) { return x; }
+int rt_cranelift_module_new(int x) { return x; }
+EOF
+"$cc_tool" -c "$tmp/excluded.c" -o "$tmp/excluded.o"
+"$ar_tool" rcsD "$tmp/excluded.a" "$tmp/excluded.o"
+
+if sh "$script" "$tmp/excluded.a" "$tmp/excluded_capsule.a" >"$tmp/case2.log" 2>&1; then
+    echo "FAIL Case 2: expected failure for excluded wrapper rt_cranelift_module_new" >&2
+    exit 1
+fi
+echo "PASS Case 2: excluded wrapper rejected"
+
+# Case 3: forbidden constructor section (.CRT$XCU on Windows, .init_array elsewhere) -> fail closed
+case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*)
+        cat > "$tmp/ctor.c" <<'EOF'
+static void init_fn(void) {}
+__attribute__((used, section(".CRT$XCU"))) static void (*p_init)(void) = init_fn;
+int rt_cranelift_new_module(int x) { return p_init ? x : 0; }
+EOF
+        ;;
+    *)
+        cat > "$tmp/ctor.c" <<'EOF'
+static void init_fn(void) {}
+__attribute__((used, section(".init_array"))) static void (*p_init)(void) = init_fn;
+int rt_cranelift_new_module(int x) { return p_init ? x : 0; }
+EOF
+        ;;
+esac
+"$cc_tool" -c "$tmp/ctor.c" -o "$tmp/ctor.o"
+"$ar_tool" rcsD "$tmp/ctor.a" "$tmp/ctor.o"
+
+if sh "$script" "$tmp/ctor.a" "$tmp/ctor_capsule.a" >"$tmp/case3.log" 2>&1; then
+    echo "FAIL Case 3: expected failure for forbidden constructor section" >&2
+    exit 1
+fi
+echo "PASS Case 3: forbidden constructor section rejected"
+
+# Case 4: synthetic *.dll import-library member is stripped before ld -r
+cp "$tmp/valid.a" "$tmp/with_dll.a"
+printf 'fake-short-import-stub' > "$tmp/fake_import.dll"
+"$ar_tool" q "$tmp/with_dll.a" "$tmp/fake_import.dll"
+sh "$script" "$tmp/with_dll.a" "$tmp/with_dll_capsule.a"
+defs4=$("$nm_tool" -g -p "$tmp/with_dll_capsule.a" | awk '(NF==3 && $2!="U" && $2!="w" && $2!="v"){print $3}' | LC_ALL=C sort)
+if [ "$defs4" != "rt_cranelift_new_module" ] && [ "$defs4" != "_rt_cranelift_new_module" ]; then
+    echo "FAIL Case 4: expected only rt_cranelift_new_module after stripping .dll member, got: $defs4" >&2
+    exit 1
+fi
+echo "PASS Case 4: *.dll import member stripped cleanly"
+echo "PASS — all 4 windows_compiler_backfill_producer_test cases passed"
