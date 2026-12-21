@@ -1,0 +1,121 @@
+# Purpose and audience: executable specification for HTML parser maintainers; one misnested formatting tag must not multiply the renderer's direct projection time.
+# @req REQ-SSPEC-BROWSER_ENGINE
+"""
+# Direct projection: cost of a misnested formatting tag
+
+`html_tree_builder_direct_projection` builds well-nested markup in a flat
+arena. From the first token that needs the list of active formatting elements
+it hands the rest of the document to the canonical builder, which owns the
+adoption agency algorithm, instead of rebuilding the whole page.
+
+This spec times one page three ways: well-nested, with one misnest
+(`<b><i></b></i>`) at the end, and with one at the start; and a second page of
+rows with and without a misnest in every row, also inside 30 open elements. The canonical builder hands the
+open elements back to the arena once its list is empty again, so a misnest
+costs about the tokens it covers. The pages are timed round-robin and the
+best of the rounds is kept for each.
+"""
+
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.html_tree_builder.{
+    html_tree_builder_direct_projection, HtmlDirectRequest, HtmlDirectProjection
+}
+use std.gc_async_mut.gpu.browser_engine.html_tokenizer.{
+    HTML_MAX_TOKENS, HTML_MAX_ATTRIBUTES
+}
+use std.gc_async_mut.gpu.browser_engine.dom_limits.{HTML_MAX_NODES}
+use std.nogc_sync_mut.ui.host_frame_clock.{default_frame_clock}
+
+val MP_ROWS = 150
+val MP_ROUNDS = 3
+
+fn mp_page(lead: bool, trail: bool) -> text:
+    var parts: [text] = ["<html><body>"]
+    if lead:
+        parts.push("<b><i></b></i>")
+    var i = 0
+    while i < MP_ROWS:
+        parts.push("<div class=\"row\" id=\"r{i}\"><p>Item <b>bold</b> and <i>it</i> <a href=\"#x\">link</a></p><span>x</span></div>")
+        i = i + 1
+    if trail:
+        parts.push("<b><i></b></i>")
+    parts.push("</body></html>")
+    parts.join("")
+
+fn mp_page_rows(misnest: bool, depth: i32) -> text:
+    var parts: [text] = ["<html><body>"]
+    var d = 0
+    while d < depth:
+        parts.push("<div>")
+        d = d + 1
+    var i = 0
+    while i < MP_ROWS:
+        if misnest:
+            parts.push("<div class=\"row\" id=\"r{i}\"><p>Item <b>bold<i>x</b>y</i> and <a href=\"#x\">link</a></p></div>")
+        else:
+            parts.push("<div class=\"row\" id=\"r{i}\"><p>Item <b>bold<i>x</i></b><i>y</i> and <a href=\"#x\">link</a></p></div>")
+        i = i + 1
+    parts.push("</body></html>")
+    parts.join("")
+
+fn mp_project(html: text) -> HtmlDirectProjection:
+    html_tree_builder_direct_projection(HtmlDirectRequest(
+        html_text: html, node_limit: HTML_MAX_NODES,
+        token_limit: HTML_MAX_TOKENS, attr_limit: HTML_MAX_ATTRIBUTES
+    ))
+
+fn mp_micros(html: text) -> i64:
+    val clock = default_frame_clock()
+    val t0 = clock.now_micros()
+    val p = mp_project(html)
+    val t1 = clock.now_micros()
+    if p.nodes.len() == 0:
+        return -1
+    t1 - t0
+
+fn mp_best(prev: i64, sample: i64) -> i64:
+    if prev < 0 or (sample >= 0 and sample < prev): sample else: prev
+
+class MpTimes:
+    well: i64
+    lead: i64
+    trail: i64
+    rows_ok: i64
+    rows_bad: i64
+    deep_ok: i64
+    deep_bad: i64
+
+fn mp_measure() -> MpTimes:
+    val well = mp_page(false, false)
+    val lead = mp_page(true, false)
+    val trail = mp_page(false, true)
+    val rows_ok = mp_page_rows(false, 0)
+    val rows_bad = mp_page_rows(true, 0)
+    val deep_ok = mp_page_rows(false, 30)
+    val deep_bad = mp_page_rows(true, 30)
+    var t = MpTimes(
+        well: -1, lead: -1, trail: -1, rows_ok: -1, rows_bad: -1,
+        deep_ok: -1, deep_bad: -1
+    )
+    var r = 0
+    while r < MP_ROUNDS:
+        t.well = mp_best(t.well, mp_micros(well))
+        t.trail = mp_best(t.trail, mp_micros(trail))
+        t.lead = mp_best(t.lead, mp_micros(lead))
+        t.rows_ok = mp_best(t.rows_ok, mp_micros(rows_ok))
+        t.rows_bad = mp_best(t.rows_bad, mp_micros(rows_bad))
+        t.deep_ok = mp_best(t.deep_ok, mp_micros(deep_ok))
+        t.deep_bad = mp_best(t.deep_bad, mp_micros(deep_bad))
+        r = r + 1
+    print "misnest-perf: well {t.well / 1000} ms trail {t.trail / 1000} ms lead {t.lead / 1000} ms rows-ok {t.rows_ok / 1000} ms rows-misnested {t.rows_bad / 1000} ms deep-ok {t.deep_ok / 1000} ms deep-misnested {t.deep_bad / 1000} ms"
+    t
+
+describe "direct projection misnest cost":
+    it "keeps one misnested tag, leading or trailing, within 1.3x of the well-nested page, one per row within 2.5x, also 30 elements deep":
+        val t = mp_measure()
+        expect(t.well > 0).to_equal(true)
+        expect(t.rows_ok > 0).to_equal(true)
+        expect(t.trail * 10 <= t.well * 13).to_equal(true)
+        expect(t.lead * 10 <= t.well * 13).to_equal(true)
+        expect(t.rows_bad * 10 <= t.rows_ok * 25).to_equal(true)
+        expect(t.deep_bad * 10 <= t.deep_ok * 25).to_equal(true)
