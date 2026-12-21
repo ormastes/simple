@@ -92,6 +92,10 @@ on:
         description: "Publish qualified platform release+debug SPKs and backend dynlibs as the next numbered RC"
         type: boolean
         default: true
+      include_phase3:
+        description: "Also build and package Linux Phase 3 (release + debug) SPKs alongside Phase 4"
+        type: boolean
+        default: true
       trigger_tools_rc:
         description: "Automatically trigger Platform-Wide Tools & MCP RC after publishing this RC"
         type: boolean
@@ -126,6 +130,7 @@ jobs:
       darwin_platforms_json: ${{ steps.plan.outputs.darwin_platforms_json }}
       win_msvc_enabled: ${{ steps.plan.outputs.win_msvc_enabled }}
       linux_x86_64_enabled: ${{ steps.plan.outputs.linux_x86_64_enabled }}
+      linux_phase3_matrix_json: ${{ steps.plan.outputs.linux_phase3_matrix_json }}
       simpleos_enabled: ${{ steps.plan.outputs.simpleos_enabled }}
       tools_platforms_csv: ${{ steps.plan.outputs.tools_platforms_csv }}
     steps:
@@ -139,6 +144,7 @@ jobs:
           INPUT_COMMIT: ${{ inputs.commit }}
           INPUT_PLATFORMS: ${{ inputs.platforms || 'all' }}
           INPUT_VARIANTS: ${{ inputs.variants || 'both' }}
+          INPUT_INCLUDE_PHASE3: ${{ inputs.include_phase3 }}
           INPUT_FILE_WORKERS: ${{ inputs.file_workers || 'auto' }}
           INPUT_MIR_SHARDING: ${{ inputs.mir_sharding || '0' }}
           INPUT_WHOLE_PROGRAM: ${{ inputs.whole_program || '0' }}
@@ -239,6 +245,15 @@ jobs:
 
           CROSS_JSON=$(python3 -c 'import json, sys; s=sys.argv[1]; print(json.dumps([x.strip() for x in s.split(",") if x.strip()]))' "$CROSS_LIST")
           DARWIN_JSON=$(python3 -c 'import json, sys; s=sys.argv[1]; print(json.dumps([x.strip() for x in s.split(",") if x.strip()]))' "$DARWIN_LIST")
+          if [ "${GITHUB_EVENT_NAME:-}" = "schedule" ] || [ "${INPUT_INCLUDE_PHASE3:-true}" != "false" ]; then
+            LINUX_P3_LIST=""
+            for p in linux-x86_64 linux-aarch64; do
+              case ",$PLATFORMS_CSV," in *",$p,"*) LINUX_P3_LIST="${LINUX_P3_LIST:+$LINUX_P3_LIST,}$p" ;; esac
+            done
+          else
+            LINUX_P3_LIST=""
+          fi
+          LINUX_P3_JSON=$(python3 -c 'import json, sys; s=sys.argv[1]; print(json.dumps([x.strip() for x in s.split(",") if x.strip()]))' "$LINUX_P3_LIST")
 
           echo "target_commit=$TARGET_COMMIT" >> "$GITHUB_OUTPUT"
           echo "platforms_csv=$PLATFORMS_CSV" >> "$GITHUB_OUTPUT"
@@ -248,6 +263,7 @@ jobs:
           echo "darwin_platforms_json=$DARWIN_JSON" >> "$GITHUB_OUTPUT"
           echo "win_msvc_enabled=$WIN_MSVC" >> "$GITHUB_OUTPUT"
           echo "linux_x86_64_enabled=$LINUX_X64" >> "$GITHUB_OUTPUT"
+          echo "linux_phase3_matrix_json=$LINUX_P3_JSON" >> "$GITHUB_OUTPUT"
           echo "simpleos_enabled=$SIMPLEOS" >> "$GITHUB_OUTPUT"
           echo "tools_platforms_csv=$TOOLS_LIST" >> "$GITHUB_OUTPUT"
           echo "Target commit: $TARGET_COMMIT"
@@ -1655,9 +1671,167 @@ jobs:
           retention-days: 14
           if-no-files-found: warn
 
+  linux-phase3-build:
+    name: Phase 3 ${{ matrix.platform }} (${{ matrix.variant }})
+    needs: [resolve, host-compiler]
+    if: always() && needs.resolve.result == 'success' && needs.resolve.outputs.linux_phase3_matrix_json != '[]' && (github.event_name == 'schedule' || inputs.include_phase3 != false)
+    runs-on: ${{ matrix.platform == 'linux-aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 340
+    # Optional companion Phase 3 SPKs: never block Phase 4 RC publication.
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON(needs.resolve.outputs.linux_phase3_matrix_json) }}
+        variant: ${{ fromJSON(needs.resolve.outputs.variants_json) }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.resolve.outputs.target_commit }}
+          persist-credentials: false
+      - name: Download host compiler (linux-aarch64)
+        if: matrix.platform == 'linux-aarch64' && needs.host-compiler.result == 'success'
+        uses: actions/download-artifact@v7
+        with:
+          name: platform-rc-host-compiler
+          path: build/platform-rc/host
+      - name: Install clang/lld and dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld llvm libunwind-dev file xz-utils
+      - name: Resolve Phase 3 producer compiler
+        id: producer
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLATFORM: ${{ matrix.platform }}
+          INPUT_LINUX_X64_RC_TAG: ${{ inputs.linux_x86_64_rc_tag }}
+          INPUT_HOST_RC_TAG: ${{ inputs.host_rc_tag }}
+        run: |
+          set -euo pipefail
+          if [ "$PLATFORM" = "linux-aarch64" ] && [ -s build/platform-rc/host/simple ]; then
+            chmod +x build/platform-rc/host/simple
+            echo "rc_bin=$PWD/build/platform-rc/host/simple" >> "$GITHUB_OUTPUT"
+            echo "available=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          rc_dir="$RUNNER_TEMP/p3-rc-$PLATFORM"
+          mkdir -p "$rc_dir/dl" "$rc_dir/extract"
+          req_tag="$INPUT_LINUX_X64_RC_TAG"
+          [ "$PLATFORM" = "linux-aarch64" ] && req_tag="$INPUT_HOST_RC_TAG"
+          if [ -n "$req_tag" ]; then
+            tags="$req_tag"
+          else
+            tags=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName \
+              --jq '[.[].tagName | select(test("^rc-1\\.0\\.0-rc\\.[0-9]+$"))]' \
+              | python3 -c 'import json, re, sys; xs=json.load(sys.stdin); xs.sort(key=lambda t: int(re.search(r"(\d+)$", t).group(1)), reverse=True); print("\n".join(xs))')
+          fi
+          spk_path=""
+          for tag in $tags; do
+            asset=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets \
+              --jq ".assets[].name | select(test(\"^simple-bootstrap-.*-${PLATFORM}\\\\.spk$\"))" | head -n 1 || true)
+            if [ -n "$asset" ]; then
+              gh release download "$tag" --repo "$GITHUB_REPOSITORY" -p "$asset" -p "$asset.sha256" -D "$rc_dir/dl"
+              (cd "$rc_dir/dl" && sha256sum -c "$asset.sha256")
+              spk_path="$rc_dir/dl/$asset"
+              break
+            fi
+          done
+          if [ -z "$spk_path" ]; then
+            echo "Phase 3 producer RC not available for $PLATFORM; skipping optional Phase 3 SPK."
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          tar -xzf "$spk_path" -C "$rc_dir/extract"
+          bin=$(find "$rc_dir/extract" -type f -name 'simple-runtime' | head -n 1)
+          [ -n "$bin" ] || bin=$(find "$rc_dir/extract" -type f -name 'simple' | head -n 1)
+          [ -n "$bin" ] || { echo "missing simple binary inside $spk_path" >&2; exit 1; }
+          chmod +x "$bin"
+          "$bin" --version
+          echo "rc_bin=$bin" >> "$GITHUB_OUTPUT"
+          echo "available=true" >> "$GITHUB_OUTPUT"
+      - name: Restore Phase 3 incremental cache
+        if: steps.producer.outputs.available == 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: build/platform-rc/cache-p3-${{ matrix.platform }}-${{ matrix.variant }}
+          key: platform-rc-p3-v1-${{ matrix.platform }}-${{ matrix.variant }}-${{ hashFiles('src/**/*.spl', 'src/runtime/**') }}-${{ github.run_id }}
+          restore-keys: |
+            platform-rc-p3-v1-${{ matrix.platform }}-${{ matrix.variant }}-${{ hashFiles('src/**/*.spl', 'src/runtime/**') }}-
+            platform-rc-p3-v1-${{ matrix.platform }}-${{ matrix.variant }}-
+      - name: Build Phase 3 simple binary (${{ matrix.platform }} / ${{ matrix.variant }})
+        if: steps.producer.outputs.available == 'true'
+        timeout-minutes: 300
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          VARIANT: ${{ matrix.variant }}
+          BUILD_THREADS: ${{ inputs.build_threads || '2' }}
+          FILE_WORKERS: ${{ inputs.file_workers || 'auto' }}
+          LIBRARY_UNITS: ${{ inputs.library_units || '0' }}
+        run: |
+          set -euo pipefail
+          case "$PLATFORM" in
+            linux-x86_64) triple="x86_64-unknown-linux-gnu" ;;
+            linux-aarch64) triple="aarch64-unknown-linux-gnu" ;;
+            *) echo "unsupported Phase 3 platform: $PLATFORM" >&2; exit 2 ;;
+          esac
+          set -- \
+            --platform "$PLATFORM" \
+            --compiler "${{ steps.producer.outputs.rc_bin }}" \
+            --out "build/platform-rc/out-p3-$PLATFORM-$VARIANT" \
+            --cache-dir "build/platform-rc/cache-p3-$PLATFORM-$VARIANT" \
+            --phase 3 \
+            --variant "$VARIANT" \
+            --backends none \
+            --threads "$BUILD_THREADS" \
+            --runtime-path "src/compiler_rust/target/$triple/bootstrap" \
+            --stream-log \
+            --verify
+          if [ "$FILE_WORKERS" != "auto" ]; then
+            set -- "$@" --file-workers "$FILE_WORKERS"
+          fi
+          if [ "$LIBRARY_UNITS" = "1" ]; then
+            set -- "$@" --library-units
+          else
+            set -- "$@" --no-library-units
+          fi
+          sh scripts/release/cross-compile-platform-rc.shs "$@"
+      - name: Prepare Phase 3 incremental cache for save
+        id: p3_cache_prep
+        if: always() && steps.producer.outputs.available == 'true'
+        continue-on-error: true
+        env:
+          CACHE_PATH: build/platform-rc/cache-p3-${{ matrix.platform }}-${{ matrix.variant }}
+        run: |
+          if [ -d "$CACHE_PATH" ]; then
+            find "$CACHE_PATH" \( -name '*.tmp' -o -name '*.tmp.*' -o -name '*.peak_kib' -o -name 'queue-*' -o -name 'mir-queue-*' -o -name 'closure-request-*' -o -name 'owner_picks' -o -name 'candidate-*.receipt' -o -name '.native-build-leases' -o -name 'build_cache.sdn.merge.lock' \) -exec rm -rf {} + 2>/dev/null || true
+            if find "$CACHE_PATH" -type f -print -quit | grep -q .; then
+              echo "has_cache=true" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+      - name: Save Phase 3 incremental cache
+        if: always() && steps.p3_cache_prep.outputs.has_cache == 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: build/platform-rc/cache-p3-${{ matrix.platform }}-${{ matrix.variant }}
+          key: platform-rc-p3-v1-${{ matrix.platform }}-${{ matrix.variant }}-${{ hashFiles('src/**/*.spl', 'src/runtime/**') }}-${{ github.run_id }}
+      - name: Upload Phase 3 platform artifact
+        if: always() && steps.producer.outputs.available == 'true'
+        uses: actions/upload-artifact@v6
+        with:
+          name: platform-rc-p3-${{ matrix.platform }}-${{ matrix.variant }}
+          path: |
+            build/platform-rc/out-p3-${{ matrix.platform }}-${{ matrix.variant }}/bin
+            build/platform-rc/out-p3-${{ matrix.platform }}-${{ matrix.variant }}/PHASE
+            build/platform-rc/out-p3-${{ matrix.platform }}-${{ matrix.variant }}/receipt.sdn
+            build/platform-rc/out-p3-${{ matrix.platform }}-${{ matrix.variant }}/logs
+          retention-days: 14
+          if-no-files-found: warn
+
   publish:
     name: Package & publish platform-wide RC
-    needs: [resolve, cross-build, linux-x86_64-build, darwin-build, windows-msvc-build, simpleos-build]
+    needs: [resolve, cross-build, linux-x86_64-build, darwin-build, windows-msvc-build, simpleos-build, linux-phase3-build]
     if: always() && needs.resolve.result == 'success' && (github.event_name == 'schedule' || inputs.publish != false)
     concurrency:
       group: numbered-prerelease-publish-${{ github.repository }}
@@ -1817,6 +1991,30 @@ jobs:
                 dbg_cell="missing"
               fi
             fi
+
+            # Optional Phase 3 companion SPKs (Linux release + debug)
+            case "$platform" in
+              linux-x86_64|linux-aarch64)
+                for p3var in release debug; do
+                  printf ',%s,' "$VARIANTS_CSV" | grep -Fq ",$p3var," || continue
+                  p3dir="build/platform-rc/in/platform-rc-p3-${platform}-${p3var}"
+                  if [ -f "$p3dir/receipt.sdn" ]; then
+                    if [ "$p3var" = "release" ]; then
+                      p3_status=$(sed -n 's/^bin_status: //p' "$p3dir/receipt.sdn" | tail -1)
+                      p3_bin="$p3dir/bin/simple$exe"
+                    else
+                      p3_status=$(sed -n 's/^debug_bin_status: //p' "$p3dir/receipt.sdn" | tail -1)
+                      p3_bin="$p3dir/bin/simple-debug$exe"
+                    fi
+                    if [ "$p3_status" = "ok" ] && [ -s "$p3_bin" ]; then
+                      sh scripts/release/package-phase1-spk.shs "$VERSION" "$platform" "$p3_bin" 3 "" "" "$p3var" phase3
+                      p3_spk="simple-bootstrap-${VERSION}-phase3-${platform}$([ "$p3var" = "debug" ] && printf '%s' '-debug').spk"
+                      pkg_cell="${pkg_cell:+$pkg_cell, }$p3_spk"
+                    fi
+                  fi
+                done
+                ;;
+            esac
 
             echo "| $platform | $tier | $rel_cell | $dbg_cell | $dyn_cell | ${pkg_cell:-not packaged} |" >> "$GITHUB_STEP_SUMMARY"
           done
