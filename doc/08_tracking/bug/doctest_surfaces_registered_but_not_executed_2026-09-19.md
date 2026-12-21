@@ -140,3 +140,15 @@ The isolated repair delegates only this compatibility API's source extraction to
 
 Four discriminating regression cases cover ordinary-hash/nested indentation, double-hash should-fail metadata, triple-slash comments and an unclosed negative. A direct native fixture calls the production compatibility API and continues every case. Both are authored but not executed yet; actual producer/resource admission and independent source review are pending. Keep the broad doctest-surface bug OPEN, including its separate markdown-scope policy question and full-CLI execution qualification.
 
+## Verification Update (2026-12-21, Wave M2, `linux_aarch64`, `M_BASE=de1317e686e168f694df64385c4bd6a212204d8d`)
+
+- **Disposition:** HELD `verification_pending`.
+- Frozen seed (`sha256: a4f0c1cc5eab853aa2946113be84f7b10d85845ef65130a20a3c4b526346436e`):
+  - `test/01_unit/app/test_runner_new/sdoctest_discovery_spec.spl`: `27/27 PASS` (`rc=0`).
+  - `test/01_unit/app/test_runner_new/spl_doctest_discovery_spec.spl`: `17/17 PASS` (`rc=0`).
+  - `test/01_unit/app/test_runner_new/doctest_source_owner_spec.spl`: `4/4 PASS` (`rc=0`).
+  - `test/02_integration/app/test_runner_sdoctest_md_lane_only_spec.spl`: `3/3 PASS` (`rc=0`).
+  - `README.md` sdoctest: `1/1 PASS` (`rc=0`, `57ms`).
+- **Active live failure:** `SIMPLE_LIB=src SIMPLE_SDOCTEST_SPL=1 <tip-seed> test src/compiler/15.blocks/blocks/mod.spl --mode=interpreter` still fails with `outcome=ERROR declared>=1 executed=0 passed=0 failed=1 dropped=1 unrun=1 reason=zero-examples` (`rc=1`), and `config/sdoctest.sdn` remains `path_runs: exclude` (`unknown_reason=root_cause_unknown`).
+- Evidence: `doc/08_tracking/evidence/wave_m2_p1_p3_seed_vp_2026-12-21.md`.
+
