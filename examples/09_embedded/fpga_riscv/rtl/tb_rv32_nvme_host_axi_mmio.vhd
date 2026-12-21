@@ -6,7 +6,8 @@ entity tb_rv32_nvme_host_axi_mmio is
   generic (
     SWEEP_OPCODES : boolean := false;
     AXI_FAULTS : boolean := false;
-    SECOND_OPCODE : natural range 0 to 255 := 16#06#
+    SECOND_OPCODE : natural range 0 to 255 := 16#06#;
+    AXI_BACKPRESSURE : boolean := false
   );
 end entity tb_rv32_nvme_host_axi_mmio;
 
@@ -99,9 +100,13 @@ architecture sim of tb_rv32_nvme_host_axi_mmio is
   end procedure;
 begin
   clk <= not clk after 5 ns;
-  dma_awready <= '1'; dma_wready <= '1'; dma_arready <= '1';
+  -- Only the opt-in driver supplies READY in the backpressure run.
+  dma_awready <= '1' when not AXI_BACKPRESSURE else 'Z';
+  dma_wready <= '1' when not AXI_BACKPRESSURE else 'Z';
+  dma_arready <= '1' when not AXI_BACKPRESSURE else 'Z';
 
-  assert not (SWEEP_OPCODES and AXI_FAULTS) report "select one opt-in test" severity failure;
+  assert not ((SWEEP_OPCODES and AXI_FAULTS) or (AXI_BACKPRESSURE and (SWEEP_OPCODES or AXI_FAULTS)))
+    report "select one opt-in test" severity failure;
   dma_rresp <= "10" when fault = READ_SLVERR else "00";
   dma_bresp <= "10" when fault = WRITE_SLVERR else "00";
 
@@ -128,6 +133,8 @@ begin
   -- when the endpoint emits real read addresses and write transactions.
   memory_model : process(clk)
     variable index : integer;
+    variable have_aw, have_w : boolean := false;
+    variable buffered_address, buffered_data : unsigned(31 downto 0);
   begin
     if rising_edge(clk) then
       if AXI_FAULTS and resetn = '1' then
@@ -168,6 +175,10 @@ begin
         if SWEEP_OPCODES then
           assert dma_araddr = std_logic_vector(to_unsigned(sweep_sq_base + 4 * (dma_reads mod 16), 32))
             report "wrong accepted admin SQ slot or fetch beat address" severity failure;
+        elsif AXI_BACKPRESSURE then
+          assert dma_reads < 32 and dma_araddr = std_logic_vector(to_unsigned(4096 + 4 * dma_reads, 32)) and
+                 dma_arlen = x"00" and dma_arsize = "010"
+            report "backpressure: missing, extra, or incorrect SQ fetch" severity failure;
         end if;
         rd_addr_q <= unsigned(dma_araddr); rd_pending <= '1'; dma_reads <= dma_reads + 1;
       elsif rd_pending = '1' then
@@ -181,7 +192,33 @@ begin
         if fault = READ_WITHOUT_LAST then dma_rlast <= '0'; else dma_rlast <= '1'; end if;
         rd_pending <= '0';
       end if;
-      if dma_awvalid = '1' and dma_wvalid = '1' and dma_awready = '1' and dma_wready = '1' then
+      if AXI_BACKPRESSURE then
+        -- AW and W may be accepted on different cycles and in either order.
+        if dma_awvalid = '1' and dma_awready = '1' then
+          assert not have_aw and accepted_aw < 8 and dma_awlen = x"00" and dma_awsize = "010" and
+                 dma_awaddr = std_logic_vector(to_unsigned(8192 + 4 * accepted_aw, 32))
+            report "backpressure: extra or incorrect completion address" severity failure;
+          assert have_w = (accepted_aw mod 2 = 1)
+            report "backpressure: incorrect AW acceptance order" severity failure;
+          have_aw := true;
+          buffered_address := unsigned(dma_awaddr);
+          accepted_aw <= accepted_aw + 1;
+        end if;
+        if dma_wvalid = '1' and dma_wready = '1' then
+          assert not have_w and accepted_w < 8 and dma_wstrb = "1111" and dma_wlast = '1'
+            report "backpressure: extra or incorrect completion data beat" severity failure;
+          assert have_aw = (accepted_w mod 2 = 0)
+            report "backpressure: incorrect W acceptance order" severity failure;
+          have_w := true;
+          buffered_data := unsigned(dma_wdata);
+          accepted_w <= accepted_w + 1;
+        end if;
+        if have_aw and have_w then
+          wr_addr_q <= buffered_address; wr_data_q <= buffered_data;
+          wr_pending <= '1'; dma_writes <= dma_writes + 1;
+          have_aw := false; have_w := false;
+        end if;
+      elsif dma_awvalid = '1' and dma_wvalid = '1' and dma_awready = '1' and dma_wready = '1' then
         wr_addr_q <= unsigned(dma_awaddr); wr_data_q <= unsigned(dma_wdata); wr_pending <= '1'; dma_writes <= dma_writes + 1;
       end if;
       dma_bvalid <= bvalid_mem;
@@ -190,6 +227,66 @@ begin
       elsif bvalid_mem = '1' and dma_bready = '1' then bvalid_mem <= '0'; end if;
     end if;
   end process;
+
+  backpressure : if AXI_BACKPRESSURE generate
+    signal phase : natural range 0 to 3 := 0;
+  begin
+    dma_arready <= '1' when phase = 3 else '0';
+    dma_awready <= '1' when phase = 1 and (dma_writes mod 2 = 0 or accepted_w > dma_writes) else '0';
+    dma_wready <= '1' when phase = 3 and (dma_writes mod 2 = 1 or accepted_aw > dma_writes) else '0';
+
+    monitor : process(clk)
+      variable ar_held, aw_held, w_held : boolean := false;
+      variable ar_payload, aw_payload : std_logic_vector(51 downto 0);
+      variable w_payload : std_logic_vector(36 downto 0);
+      variable ar_stalls, aw_stalls, w_stalls, reads, writes : natural := 0;
+      variable was_running, finished : boolean := false;
+
+      procedure check_request(channel : string; valid, ready : std_logic; payload : std_logic_vector;
+                              variable held : inout boolean; variable previous : inout std_logic_vector;
+                              variable stalls : inout natural) is
+      begin
+        if held then
+          assert valid = '1' and payload = previous
+            report "backpressure: " & channel & " request changed before acceptance" severity failure;
+        end if;
+        held := valid = '1' and ready = '0';
+        if held then
+          previous := payload;
+          stalls := stalls + 1;
+        end if;
+      end procedure;
+    begin
+      if rising_edge(clk) then
+        phase <= (phase + 1) mod 4;
+        if resetn = '1' and not finished then
+          was_running := true;
+          check_request("AR", dma_arvalid, dma_arready,
+                        dma_araddr & dma_arlen & dma_arsize & dma_arburst & dma_arcache & dma_arprot,
+                        ar_held, ar_payload, ar_stalls);
+          check_request("AW", dma_awvalid, dma_awready,
+                        dma_awaddr & dma_awlen & dma_awsize & dma_awburst & dma_awcache & dma_awprot,
+                        aw_held, aw_payload, aw_stalls);
+          check_request("W", dma_wvalid, dma_wready, dma_wdata & dma_wstrb & dma_wlast,
+                        w_held, w_payload, w_stalls);
+          if dma_rvalid = '1' and dma_rready = '1' then reads := reads + 1; end if;
+          if dma_bvalid = '1' and dma_bready = '1' then writes := writes + 1; end if;
+        elsif was_running and not finished then
+          assert not (ar_held or aw_held or w_held) and irq = '0'
+            report "backpressure: unfinished request or IRQ at reset" severity failure;
+          assert dma_reads = 32 and reads = 32 and accepted_aw = 8 and accepted_w = 8 and
+                 dma_writes = 8 and writes = 8
+            report "backpressure: wrong accepted DMA count" severity failure;
+          assert ar_stalls > 0 and aw_stalls > 0 and w_stalls > 0
+            report "backpressure: every request channel must stall" severity failure;
+          report "RV32_NVME_AXI_BACKPRESSURE_PASS ar=32 r=32 aw=8 w=8 b=8" &
+                 " ar_stalls=" & natural'image(ar_stalls) & " aw_stalls=" & natural'image(aw_stalls) &
+                 " w_stalls=" & natural'image(w_stalls) severity note;
+          finished := true;
+        end if;
+      end if;
+    end process;
+  end generate;
 
   test : process
     variable value, dw0, result, next_head, expected_cqe : std_logic_vector(31 downto 0);
@@ -399,6 +496,11 @@ begin
     assert mem(2052) = x"11223344" report "second CQE result mismatch" severity failure;
     assert mem(2054) = x"00000002" report "second CQE SQHD/SQID mismatch" severity failure;
     assert mem(2055) = x"00015678" report "second CQE CID/phase mismatch" severity failure;
+    if AXI_BACKPRESSURE then
+      assert irq = '1' report "backpressure: second completion IRQ not raised" severity failure;
+      assert mem(2049) = x"00000000" and mem(2053) = x"00000000"
+        report "backpressure: incorrect reserved completion word" severity failure;
+    end if;
     assert dma_reads >= 32 and dma_writes >= 8 report "multi-command AXI DMA activity was not observed" severity failure;
     host_write(awvalid, wvalid, awaddr, wdata, wstrb, awready, bvalid, bready, x"00001004", x"00000002");
     assert irq = '0' report "CQ head did not clear IRQ" severity failure;

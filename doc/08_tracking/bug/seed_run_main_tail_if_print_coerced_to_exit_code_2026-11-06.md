@@ -2,7 +2,7 @@
 
 - Severity: P2
 - Component: Rust seed parser (`src/compiler_rust/parser/src/stmt_parsing/control_flow.rs`)
-- Status: fix-implemented-verification-pending (needs a seed redeploy to verify `bin/simple.exe run`)
+- Status: CLOSED (P2)
 
 ## Symptom
 
@@ -47,3 +47,17 @@ the exit code is 0.
 
 `bin/simple.exe run` on the snippet above must print `a` and exit 0, and
 with `c = 1 > 2` it must print `b` and exit 0.
+
+## 2026-12-21 Verification & Closure (`wave-f1-seed-rt-vp`, `linux_aarch64`)
+
+- **Verdict:** `CLOSED (P2)` (`fixed`, `configuration_specific` / `reviewed`, `primary: stage=seed`) on `release/1.0.0` @ `5d24f4bb5adc0b2b5603f99ced9dfc4e1a86f7d1`.
+- **Seed binary:** `<tip-seed>` (SHA-256 `a9bafa3a887e5b404833def296a388fc7d18c2f382d51c12838879195aca476c`).
+- **Live probes (`SIMPLE_ENGINE_RECEIPT=1`):**
+  - `1 < 2`: interpret -> `a`, exit `0` (`engine=interpreter demoted=no`); JIT -> `a`, exit `0` (`engine=cranelift-jit demoted=no`).
+  - `1 > 2`: interpret -> `b`, exit `0` (`engine=interpreter demoted=no`); JIT -> `b`, exit `0` (`engine=cranelift-jit demoted=no`).
+- **Specs:**
+  - `test/01_unit/compiler/parser/inline_if_no_paren_else_print_spec.spl`: `3/3 PASS` (`RC=0`, covers true/false/non-tail in both interpret & JIT).
+  - `test/01_unit/compiler/parser/inline_if_as_cast_else_spec.spl`: `13/13 PASS` (`RC=0`).
+  - `test/01_unit/compiler/50.mir/inline_if_else_logical_chain_spec.spl`: `6/6 PASS` (`RC=0`).
+- **CU-015 close evidence:** `reproducer=test/01_unit/compiler/parser/inline_if_no_paren_else_print_spec.spl`, `prevention=test/01_unit/compiler/parser/inline_if_as_cast_else_spec.spl`.
+- **Evidence doc:** `doc/08_tracking/evidence/wave_f1_seed_rt_vp_2026-12-21.md`.

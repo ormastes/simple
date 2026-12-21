@@ -3,7 +3,7 @@
 - **Filed-on:** 2026-12-01
 - **Area:** test runner / seed driver, seed `f43f68c218e`
 - **Priority:** P1 (specs that claim to guard a JIT defect do not exercise the JIT)
-- **Status:** Fix implemented, verification pending (`io_runtime.spl` and `process_ops.spl` now scrub `SIMPLE_EXECUTION_MODE`/`SIMPLE_RUNTIME_MODE`/`SIMPLE_TEST_CHILD_ENV_SCRUB` for example children, and `misc_commands.rs` `handle_run` + pure-Simple CLI honor explicit `--mode` over inherited env; `test_runner_child_jit_mode_spec.spl` 2/2 PASS on seed and rebuilt `target/debug/simple`, `run_mode_tests` 4/4 PASS; awaiting fresh seed deploy for `--mode=jit` override in `bin/local/simple`).
+- **Status:** CLOSED (P1) — verified on `linux_aarch64` tip Rust seed in Wave F Lane F1 (2026-12-21); see `doc/08_tracking/evidence/wave_f1_seed_rt_vp_2026-12-21.md`.
 
 ## Symptom
 
@@ -112,3 +112,18 @@ Which of these runs on the seed's `simple test` path was not traced.
 - `test/01_unit/compiler/interpreter/same_name_class_block_scoped_import_jit_spec.spl`: `FAIL` (`rc=1`, `148.08s`, `Interpret error: unresolved method call: is_none (receiver kind nil) at src/lib/nogc_sync_mut/sffi/path_absolute.spl:22:8`).
 - `test/01_unit/compiler/mir/returned_array_len_zero_native_spec.spl`: `FAIL` (`rc=1`, `138.74s`, `Interpret error: indexing requires an array`).
 - **Reason kept `verification_pending`:** 6 specs fail and 1 times out on Stage-4 Windows `simple.exe run`, and `--mode=jit` override verification on rebuilt seed/binary remains pending.
+
+## 2026-12-21 Verification & Closure (`wave-f1-seed-rt-vp`, `linux_aarch64`)
+
+- **Verdict:** `CLOSED (P1)` (`fixed`, `common` / `reviewed` under §9 `allowed_common_global`) on `release/1.0.0` @ `5d24f4bb5adc0b2b5603f99ced9dfc4e1a86f7d1`.
+- **Seed binary:** `<tip-seed>` (SHA-256 `a9bafa3a887e5b404833def296a388fc7d18c2f382d51c12838879195aca476c`).
+- **Phase 0 Cargo:** `cargo test -p simple-driver --lib run_mode_tests` -> `5/5 PASS` (`0.00s`).
+- **Specs:**
+  - `test/01_unit/lib/test_runner/test_runner_child_jit_mode_spec.spl`: `2/2 PASS` (`RC=0`, runner scrubs `SIMPLE_EXECUTION_MODE` and `SIMPLE_RUNTIME_MODE`, `rm=[]`).
+  - `test/01_unit/lib/test_runner/args_parsing_spec.spl`: `27/27 PASS` (`RC=0`).
+- **Live CLI `--mode=jit` override probe (`SIMPLE_ENGINE_RECEIPT=1`):**
+  - Clean env `--mode=interpret`: `CHILD SIMPLE_EXECUTION_MODE=interpret SIMPLE_RUNTIME_MODE=` / `[engine-receipt] engine=interpreter requested=interpret demoted=no reason=-` (`RC=0`).
+  - Inherited `SIMPLE_EXECUTION_MODE=interpret SIMPLE_RUNTIME_MODE=interpreter` + explicit `--mode=jit`: `CHILD SIMPLE_EXECUTION_MODE=jit SIMPLE_RUNTIME_MODE=interpreter` / `[engine-receipt] engine=cranelift-jit requested=jit demoted=no reason=-` (`RC=0`).
+- **CU-015 close evidence:** `reproducer=test/01_unit/lib/test_runner/test_runner_child_jit_mode_spec.spl`, `prevention=test/01_unit/lib/test_runner/args_parsing_spec.spl`.
+- **Evidence doc:** `doc/08_tracking/evidence/wave_f1_seed_rt_vp_2026-12-21.md`.
+- Note: the prior 2026-12-18 Windows Stage-4 interpreter hold remains recorded above as an independent Stage-4 interpreter release qualification item.

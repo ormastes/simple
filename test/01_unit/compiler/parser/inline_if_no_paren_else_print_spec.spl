@@ -1,0 +1,78 @@
+# @tag: unit, compiler, parser
+# @cover src/compiler_rust/parser/src/stmt_parsing/control_flow.rs
+"""Regression guard for seed_run_main_tail_if_print_coerced_to_exit_code_2026-11-06.
+
+Verifies that inline `if c: print "a" else: print "b"` parses the no-paren
+`else:` call as part of the `if` statement rather than leaving `"b"` as a stray
+tail expression coerced to `main()`'s integer exit code, in both interpret and
+JIT modes via `std.spec.engine_probe.run_under_engine`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{run_under_engine}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.io_runtime.{file_write, file_delete, dir_create_all, dir_remove_all, getpid, time_now_unix_micros}
+
+fn _with_temp_probe(name: text, body: text) -> (text, text):
+    val dir = get_temp_dir() + "/inline_if_print_{getpid()}_{time_now_unix_micros()}"
+    val _ = dir_create_all(dir)
+    val path = dir + "/" + name + ".spl"
+    val _ = file_write(path, body)
+    (dir, path)
+
+fn _cleanup_probe(dir: text, path: text):
+    val _ = file_delete(path)
+    val _ = dir_remove_all(dir)
+
+describe "inline if with no-paren print else tail in main":
+    it "prints a and exits 0 when condition is true in interpret and jit modes":
+        val (dir, probe) = _with_temp_probe("true_branch",
+            "fn main():\n" +
+            "    val c = 1 < 2\n" +
+            "    if c: print \"a\" else: print \"b\"\n")
+        val (out_i, err_i, rc_i) = run_under_engine(probe, "interpret")
+        val (out_j, err_j, rc_j) = run_under_engine(probe, "jit")
+        _cleanup_probe(dir, probe)
+        if rc_i != 0:
+            print "interp failed rc={rc_i} out={out_i} err={err_i}"
+        expect(rc_i).to_equal(0)
+        expect(out_i.trim()).to_equal("a")
+        if rc_j != 0:
+            print "jit failed rc={rc_j} out={out_j} err={err_j}"
+        expect(rc_j).to_equal(0)
+        expect(out_j.trim()).to_equal("a")
+
+    it "prints b and exits 0 when condition is false in interpret and jit modes":
+        val (dir, probe) = _with_temp_probe("false_branch",
+            "fn main():\n" +
+            "    val c = 1 > 2\n" +
+            "    if c: print \"a\" else: print \"b\"\n")
+        val (out_i, err_i, rc_i) = run_under_engine(probe, "interpret")
+        val (out_j, err_j, rc_j) = run_under_engine(probe, "jit")
+        _cleanup_probe(dir, probe)
+        if rc_i != 0:
+            print "interp failed rc={rc_i} out={out_i} err={err_i}"
+        expect(rc_i).to_equal(0)
+        expect(out_i.trim()).to_equal("b")
+        if rc_j != 0:
+            print "jit failed rc={rc_j} out={out_j} err={err_j}"
+        expect(rc_j).to_equal(0)
+        expect(out_j.trim()).to_equal("b")
+
+    it "keeps a following statement and integer main tail intact":
+        val (dir, probe) = _with_temp_probe("non_tail",
+            "fn main() -> i64:\n" +
+            "    val c = 1 > 2\n" +
+            "    if c: print \"x\" else: print \"y\"\n" +
+            "    0\n")
+        val (out_i, err_i, rc_i) = run_under_engine(probe, "interpret")
+        val (out_j, err_j, rc_j) = run_under_engine(probe, "jit")
+        _cleanup_probe(dir, probe)
+        if rc_i != 0:
+            print "interp failed rc={rc_i} out={out_i} err={err_i}"
+        expect(rc_i).to_equal(0)
+        expect(out_i.trim()).to_equal("y")
+        if rc_j != 0:
+            print "jit failed rc={rc_j} out={out_j} err={err_j}"
+        expect(rc_j).to_equal(0)
+        expect(out_j.trim()).to_equal("y")

@@ -288,49 +288,58 @@ jobs:
           [ -n "$compiler_dir" ] || compiler_dir="$work/compiler"
 
           tools_pat="^simple-tools-.*-(${PLATFORM}|${TRIPLE})${var_sfx}\\.tar\\.gz$"
-          tools_asset=$(gh release view "$TOOLS_RC_TAG" --repo "$GITHUB_REPOSITORY" --json assets \
-            --jq '.assets[].name' | grep -E "$tools_pat" | head -n 1 || true)
+          tools_asset=""
           tools_dir=""
           need_fallback_build="false"
-          if [ -n "$tools_asset" ]; then
-            gh release download "$TOOLS_RC_TAG" --repo "$GITHUB_REPOSITORY" \
-              -p "$tools_asset" -p "${tools_asset}.sha256" -D "$work/tools_dl"
-            verify_sha256_pair "$work/tools_dl/$tools_asset" "$work/tools_dl/${tools_asset}.sha256" || {
-              echo "SHA-256 verification failed for $tools_asset" >&2; exit 1
-            }
-            "$tar_cmd" -xzf "$work/tools_dl/$tools_asset" -C "$work/tools"
-            tools_dir="$work/tools"
-            if [ ! -d "$tools_dir/bin" ]; then
-              for candidate in "$work/tools"/*; do
-                if [ -d "$candidate/bin" ]; then
-                  tools_dir="$candidate"
-                  break
+          if [ -n "$TOOLS_RC_TAG" ]; then
+            tools_asset=$(gh release view "$TOOLS_RC_TAG" --repo "$GITHUB_REPOSITORY" --json assets \
+              --jq '.assets[].name' | grep -E "$tools_pat" | head -n 1 || true)
+            if [ -n "$tools_asset" ]; then
+              gh release download "$TOOLS_RC_TAG" --repo "$GITHUB_REPOSITORY" \
+                -p "$tools_asset" -p "${tools_asset}.sha256" -D "$work/tools_dl"
+              verify_sha256_pair "$work/tools_dl/$tools_asset" "$work/tools_dl/${tools_asset}.sha256" || {
+                echo "SHA-256 verification failed for $tools_asset" >&2; exit 1
+              }
+              "$tar_cmd" -xzf "$work/tools_dl/$tools_asset" -C "$work/tools"
+              tools_dir="$work/tools"
+              if [ ! -d "$tools_dir/bin" ]; then
+                for candidate in "$work/tools"/*; do
+                  if [ -d "$candidate/bin" ]; then
+                    tools_dir="$candidate"
+                    break
+                  fi
+                done
+              fi
+              exe=""
+              case "$PLATFORM" in windows-*) exe=".exe" ;; esac
+              for tool in simple_build_runner simple_test_runner spm; do
+                if [ ! -s "$tools_dir/bin/$tool$exe" ] && [ ! -s "$tools_dir/$tool$exe" ]; then
+                  need_fallback_build="true"
+                  echo "NOTE: $tools_asset lacks $tool$exe; will compile mandatory SDK binaries from pinned source SHA" >&2
                 fi
               done
+            else
+              need_fallback_build="true"
+              echo "NOTE: No tools archive matching $tools_pat in $TOOLS_RC_TAG; will compile mandatory SDK binaries from pinned source SHA" >&2
             fi
-            exe=""
-            case "$PLATFORM" in windows-*) exe=".exe" ;; esac
-            for tool in simple_build_runner simple_test_runner spm; do
-              if [ ! -s "$tools_dir/bin/$tool$exe" ] && [ ! -s "$tools_dir/$tool$exe" ]; then
-                need_fallback_build="true"
-                echo "NOTE: $tools_asset lacks $tool$exe; will compile mandatory SDK binaries from pinned source SHA" >&2
-              fi
-            done
           else
             need_fallback_build="true"
-            echo "NOTE: No tools archive matching $tools_pat in $TOOLS_RC_TAG; will compile mandatory SDK binaries from pinned source SHA" >&2
+            echo "NOTE: No TOOLS_RC_TAG selected; will compile mandatory SDK binaries from pinned source SHA" >&2
           fi
 
           libs_pat="^simple-libs-.*-(${PLATFORM}|${TRIPLE})\\.tar\\.gz$"
-          libs_asset=$(gh release view "$TOOLS_RC_TAG" --repo "$GITHUB_REPOSITORY" --json assets \
-            --jq '.assets[].name' | grep -E "$libs_pat" | head -n 1 || true)
-          if [ -n "$libs_asset" ]; then
-            gh release download "$TOOLS_RC_TAG" --repo "$GITHUB_REPOSITORY" \
-              -p "$libs_asset" -p "${libs_asset}.sha256" -D "$work/tools_dl"
-            verify_sha256_pair "$work/tools_dl/$libs_asset" "$work/tools_dl/${libs_asset}.sha256" || {
-              echo "SHA-256 verification failed for $libs_asset" >&2; exit 1
-            }
-            "$tar_cmd" -xzf "$work/tools_dl/$libs_asset" -C "$work/libs"
+          libs_asset=""
+          if [ -n "$TOOLS_RC_TAG" ]; then
+            libs_asset=$(gh release view "$TOOLS_RC_TAG" --repo "$GITHUB_REPOSITORY" --json assets \
+              --jq '.assets[].name' | grep -E "$libs_pat" | head -n 1 || true)
+            if [ -n "$libs_asset" ]; then
+              gh release download "$TOOLS_RC_TAG" --repo "$GITHUB_REPOSITORY" \
+                -p "$libs_asset" -p "${libs_asset}.sha256" -D "$work/tools_dl"
+              verify_sha256_pair "$work/tools_dl/$libs_asset" "$work/tools_dl/${libs_asset}.sha256" || {
+                echo "SHA-256 verification failed for $libs_asset" >&2; exit 1
+              }
+              "$tar_cmd" -xzf "$work/tools_dl/$libs_asset" -C "$work/libs"
+            fi
           fi
           lib_dir=""
           if [ -d "$work/libs" ] && find "$work/libs" -type f -print -quit | grep -q .; then
@@ -621,7 +630,7 @@ jobs:
             --platform "$PLATFORM" \
             --variant "$VARIANT" \
             --source-revision "$SOURCE_REVISION" \
-            --optional-tools-pin "$TOOLS_RC_TAG" \
+            --optional-tools-pin "${TOOLS_RC_TAG:-none}" \
             --compiler-dir "$COMPILER_DIR" \
             --source-root "$PWD" \
             --out-dir "$out_dir" \
@@ -700,6 +709,10 @@ jobs:
           $uri = 'https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.1/clang%2Bllvm-23.1.1-x86_64-pc-windows-msvc.tar.zst'
           $ProgressPreference = 'SilentlyContinue'
           Invoke-WebRequest -Uri $uri -OutFile $archive
+          $actualHash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualHash -ne 'c8a12d754b5050c5668b56a5425c806792d46c70f7244b1216046164aa4b6462') {
+            throw "LLVM archive SHA-256 mismatch: $actualHash"
+          }
           New-Item -ItemType Directory -Force -Path $staging | Out-Null
           & 7z x $archive "-o$staging" -y | Out-Null
           if ($LASTEXITCODE -ne 0) { throw "decompress failed: $LASTEXITCODE" }
@@ -885,12 +898,14 @@ jobs:
             --platforms "$PLATFORMS_CSV" \
             --sdk-dir build/sdk/archives \
             --sdk-receipts-dir build/sdk/receipts \
-            --optional-tools-pin "$TOOLS_RC_TAG" \
+            --optional-tools-pin "${TOOLS_RC_TAG:-none}" \
             --out build/sdk/manifest/simple-downloads-v1.sdn \
             --json-out build/sdk/manifest/simple-downloads-v1.json \
             --index-out build/sdk/manifest/simple-downloads-index-v1.sdn
           if [ -f build/sdk/producers/phase-ladder-release.sdn ]; then
             set -- "$@" --phase-ladder-manifest build/sdk/producers/phase-ladder-release.sdn --bootstrap-tag "$SIMPLE_RC_TAG"
+          elif [ -f build/sdk/producers/platform-wide-rc-manifest.sdn ]; then
+            set -- "$@" --bootstrap-manifest build/sdk/producers/platform-wide-rc-manifest.sdn --bootstrap-tag "$SIMPLE_RC_TAG"
           fi
           if [ -f build/sdk/producers/platform-wide-tools-rc-manifest.sdn ]; then
             set -- "$@" --tools-manifest build/sdk/producers/platform-wide-tools-rc-manifest.sdn
