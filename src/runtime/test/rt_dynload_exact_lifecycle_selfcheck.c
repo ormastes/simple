@@ -84,7 +84,7 @@ static provider_call lookup(int64_t handle) {
 }
 
 int main(int argc, char **argv) {
-    require(argc == 5, "arguments A A_SHA256 B B_SHA256");
+    require(argc == 7, "arguments A A_SHA256 B B_SHA256 SOURCE SOURCE_SHA256");
     int initial = snapshot_count();
     require(initial == 0, "fresh process has no exact snapshots");
 
@@ -97,6 +97,15 @@ int main(int argc, char **argv) {
     pthread_t worker;
     require(pthread_create(&worker, NULL, call_provider_a, &flight) == 0, "start A call");
     wait_at(&flight.call_started);
+
+    /* The provider's source has the right digest but is not a shared object.
+     * Reject it after snapshot creation while A is still inside its callback. */
+    int64_t rejected_handle = -1;
+    int64_t rejected = spl_dynlib_admit_exact_v1(argv[5], argv[6], &rejected_handle);
+    require(rejected == 5, "loader rejects the digest-matched source file");
+    require(rejected_handle == 0, "failed admission clears the output handle");
+    int after_rejection = snapshot_count();
+    require(after_rejection == after_a, "failed admission releases only its own snapshot");
 
     int64_t handle_b = admit(argv[3], argv[4]);
     require(handle_a != handle_b, "fixture handles differ");
@@ -116,7 +125,8 @@ int main(int argc, char **argv) {
     require(spl_dlclose(handle_a) == 0, "close A");
     int after_close_a = snapshot_count();
     require(after_close_a == 2, "both exact descriptors retained after both closes");
-    printf("PASS generic_exact_snapshot_lifecycle a=%d b=%d fds=%d,%d,%d,%d,%d\n",
-           flight.result, value_b, initial, after_a, after_b, after_close_b, after_close_a);
+    printf("PASS generic_exact_snapshot_lifecycle a=%d b=%d rejected=%lld handle=%lld fds=%d,%d,%d,%d,%d,%d\n",
+           flight.result, value_b, (long long)rejected, (long long)rejected_handle,
+           initial, after_a, after_rejection, after_b, after_close_b, after_close_a);
     return 0;
 }

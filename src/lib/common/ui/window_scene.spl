@@ -615,7 +615,7 @@ fn simple_gui_internal_window_scene(width: i32, height: i32, backend: text, wind
 fn simple_gui_internal_window_renderer_handoff_marker() -> text:
     "implemented: WM framebuffer rendering can consume common.ui simple_gui_internal_window_scene"
 
-fn _project_window(window: ManagedWindow, registry: UiWindowSurfaceRegistry) -> SharedWmWindow:
+fn _project_window(window: ManagedWindow, registry: UiWindowSurfaceRegistry, z_index: i32) -> SharedWmWindow:
     val binding = registry.for_surface(window.surface_id)
     if binding != nil:
         return SharedWmWindow(
@@ -634,7 +634,7 @@ fn _project_window(window: ManagedWindow, registry: UiWindowSurfaceRegistry) -> 
             html: window.html,
             minimized: window.minimized,
             focused: window.focused,
-            z_index: window.z_index,
+            z_index: z_index,
             chrome_kind: WM_CHROME_KIND_TITLED
         )
     return SharedWmWindow(
@@ -653,7 +653,7 @@ fn _project_window(window: ManagedWindow, registry: UiWindowSurfaceRegistry) -> 
         html: window.html,
         minimized: window.minimized,
         focused: window.focused,
-        z_index: window.z_index,
+        z_index: z_index,
         chrome_kind: WM_CHROME_KIND_TITLED
     )
 
@@ -662,10 +662,23 @@ fn shared_wm_scene_from_window_manager(manager: WindowManager, registry: UiWindo
     val default_background = shared_wm_background_color(wm_chrome_theme().compositor_bg)
     if window_count == 0:
         return SharedWmScene(width: width, height: height, backend: manager.current_backend(), windows: [], background: default_background)
+    # Stacking: surfaces the registry has raised (focus) sit above every
+    # never-raised window, in raise order; the rest keep the manager's z. The
+    # scene is often rebuilt from registration order on every host event, so
+    # the registry is what keeps a click-to-raise across rebuilds. Draw IR,
+    # the chrome hit forest and shared_wm_route_content_pointer all read this
+    # same z_index, so hit-testing and drawing share one order.
+    var base_z = 0
+    for managed in manager.windows:
+        if managed.z_index > base_z:
+            base_z = managed.z_index
     var windows: [SharedWmWindow] = []
     var idx = 0
     while idx < window_count:
-        windows.push(_project_window(manager.windows[idx], registry))
+        val managed = manager.windows[idx]
+        val rank = registry.stack_rank(managed.surface_id)
+        val z = if rank > 0: base_z + rank else: managed.z_index
+        windows.push(_project_window(managed, registry, z))
         idx = idx + 1
     SharedWmScene(width: width, height: height, backend: manager.current_backend(), windows: windows, background: default_background)
 
@@ -1041,13 +1054,14 @@ fn _shared_wm_window_with_state(window: SharedWmWindow, minimized: bool, focused
         maximized: window.maximized
     )
 
-# Topmost visible window id under the same rule pointer dispatch uses to pick
-# a click target: highest z_index wins, first window wins among equal z.
+# Topmost visible window id under the same rule drawing and pointer dispatch
+# use: highest z_index wins; among equal z the LATER window wins, because the
+# Draw IR sort is stable and paints it last (on top).
 fn shared_wm_topmost_visible_window_id(scene: SharedWmScene) -> text:
     var best_id = ""
-    var best_z = -1
+    var best_z = 0
     for window in scene.windows:
-        if not window.minimized and window.z_index > best_z:
+        if not window.minimized and (best_id == "" or window.z_index >= best_z):
             best_id = window.window_id
             best_z = window.z_index
     best_id
@@ -1384,7 +1398,8 @@ fn _shared_wm_content_dispatch(scene: SharedWmScene, x: i32, y: i32, dpi_scale_m
 # sits under a host pointer position. Used for hover / release / wheel / body
 # click delivery, which `shared_wm_dispatch_pointer` (a button-down chrome
 # dispatcher) deliberately ignores. Topmost visible window wins (highest
-# z_index, the same winner `_wm_content_hit_window`'s hit forest picks);
+# z_index, later window on equal z -- the same winner Draw IR paints on top and
+# `_wm_content_hit_window`'s hit forest picks);
 # titlebar (which holds every CSD button), and resize edges are chrome and
 # never routed to content. local_x/local_y are relative to the content origin:
 # the window's top-left plus the titlebar for chromed windows.
@@ -1415,7 +1430,8 @@ pub fn shared_wm_route_content_pointer(scene: SharedWmScene, content_area: Share
     while i < scene.windows.len():
         val candidate = scene.windows[i]
         if not candidate.minimized and x >= candidate.x and x < candidate.x + candidate.width and y >= candidate.y and y < candidate.y + candidate.height:
-            if window_index < 0 or candidate.z_index > best_z:
+            # `>=`: equal z -> the later window, which Draw IR paints on top.
+            if window_index < 0 or candidate.z_index >= best_z:
                 window_index = i
                 best_z = candidate.z_index
         i = i + 1

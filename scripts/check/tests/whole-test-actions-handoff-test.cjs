@@ -7,7 +7,7 @@ const path = require('node:path');
 const test = require('node:test');
 const { deflateRawSync } = require('node:zlib');
 const { createHash } = require('node:crypto');
-const { execFileSync } = require('node:child_process');
+const { execFileSync, spawnSync } = require('node:child_process');
 const { WORKFLOW_PATH, JOB_NAME, MANIFEST, Refused, discover, sha256, unpack } =
     require('../fetch-whole-test-actions-handoff.cjs');
 const { snapshot } = require('../snapshot-release-pr-candidate.cjs');
@@ -269,7 +269,9 @@ test('release snapshot rechecks PR, official ref and direct release tip before r
     }
 });
 
-function packFixture(t, { omitParent = false, multipleChunks = false } = {}) {
+const packedFeatureDeclaration = 'doc/08_tracking/trace/features/progress.sdn';
+
+function packFixture(t, { omitParent = false, multipleChunks = false, includeFeature = false } = {}) {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'candidate-pack-test-'));
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
     const git = resolveExecutable('git');
@@ -284,6 +286,12 @@ function packFixture(t, { omitParent = false, multipleChunks = false } = {}) {
     call(['commit', '-qm', 'older history outside package']);
     const common = resolve('HEAD');
     fs.writeFileSync(path.join(work, 'base.spl'), multipleChunks ? Buffer.alloc(1280 * 1024, 'a') : 'base data\n');
+    if (includeFeature) {
+        const declaration = path.join(work, packedFeatureDeclaration);
+        fs.mkdirSync(path.dirname(declaration), { recursive: true });
+        fs.writeFileSync(declaration,
+            'design_path: "doc/05_design/queue progress.md"\nrelated:[doc/05_design/queue_progress.md#old]\n');
+    }
     call(['add', '.']);
     call(['commit', '-qm', 'base']);
     const base = resolve('HEAD');
@@ -319,8 +327,8 @@ function packFixture(t, { omitParent = false, multipleChunks = false } = {}) {
     return { options, root, work, record, candidate, tree, base, head, common };
 }
 
-test('materializes exact shallow bare Git data from a relative CLI output path without ambient config', t => {
-    const { options, root, candidate, base, head } = packFixture(t, { multipleChunks: true });
+test('materializes exact shallow bare Git data from a relative CLI output path without ambient config', async t => {
+    const { options, root, candidate, tree, base, head } = packFixture(t, { multipleChunks: true, includeFeature: true });
     assert.ok(fs.statSync(options.pack).size > 1024 * 1024);
     const fake = path.join(root, 'not-a-config');
     fs.writeFileSync(fake, 'invalid Git config if consulted\n');
@@ -339,6 +347,52 @@ test('materializes exact shallow bare Git data from a relative CLI output path w
     for (const absent of ['hooks', 'index', 'base.spl', '.gitattributes', 'objects/info/alternates', 'refs/replace', 'FETCH_HEAD']) {
         assert.equal(fs.existsSync(path.join(bare, absent)), false, absent);
     }
+
+    let shell;
+    try {
+        shell = resolveExecutable('sh');
+    } catch (error) {
+        if (process.platform !== 'win32') throw error;
+    }
+    await t.test('observes exact candidate and base feature paths in the materialized bare repository', {
+        skip: !shell && 'requires a POSIX shell on PATH',
+    }, () => {
+        const gate = path.join(__dirname, '..', 'trace-enforce-gate.shs').split(path.sep).join('/');
+        const barePath = bare.split(path.sep).join('/');
+        const receiptPin = sha256File(path.join(ready, 'workspace.sdn'));
+        const git = args => execFileSync(options.git, ['--git-dir', bare, ...args], { encoding: 'utf8' }).trim();
+        const observe = (revision, treeOid, pin) => spawnSync(shell, [gate,
+            '--repo', barePath, '--workspace-receipt-sha256', pin, '--reader-git-sha256', options.gitSha256,
+            '--feature-path-references', revision, treeOid, packedFeatureDeclaration,
+        ], { cwd: root, encoding: 'utf8' });
+
+        for (const [revision, treeOid] of [[candidate, tree], [base, git(['rev-parse', base + '^{tree}'])]]) {
+            const blob = git(['rev-parse', revision + ':' + packedFeatureDeclaration]);
+            const result = observe(revision, treeOid, receiptPin);
+            assert.ifError(result.error);
+            assert.equal(result.status, 0, result.stderr);
+            assert.deepEqual(result.stdout.trimEnd().split(/\r?\n/), [
+                'schema: "simple.trace-feature-path-references/v1"',
+                'scope: "selected-feature-declaration"',
+                'commit: "' + revision + '"',
+                'tree: "' + treeOid + '"',
+                'source_path: "' + packedFeatureDeclaration + '"',
+                'source_blob: "' + blob + '"',
+                'references |line, byte_column, byte_length, target_path|',
+                '    1, 15, 31, "doc/05_design/queue progress.md"',
+                '    2, 10, 31, "doc/05_design/queue_progress.md"',
+            ]);
+        }
+
+        const refused = observe(candidate, tree, '0'.repeat(64));
+        assert.ifError(refused.error);
+        assert.equal(refused.status, 2, refused.stderr);
+        assert.equal(refused.stdout, '');
+        assert.match(refused.stderr, /workspace receipt digest differs/);
+        assert.deepEqual(fs.readdirSync(ready).sort(), ['repo.git', 'snapshot.sdn', 'workspace.sdn']);
+        assert.equal(fs.existsSync(path.join(bare, 'index')), false);
+        assert.equal(sha256File(path.join(ready, 'workspace.sdn')), receiptPin);
+    });
 });
 
 test('refuses wrong Git and pack hashes or arbitrary shallow boundary before publishing', t => {
