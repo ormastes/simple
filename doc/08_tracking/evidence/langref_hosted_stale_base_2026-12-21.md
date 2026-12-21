@@ -24,9 +24,28 @@ live remote lookup is unavailable in the logs.
 
 This evidence covers release base freshness. The separate stale-receipt control
 exercises receipt source identity, and merge-group coverage remains offline.
-The fresh stock dispatch at `4af595689489deda85d34081f67395cbf5f31844` was
-queued at the observation for this record.
-[Stale-receipt control](https://github.com/ormastes/simple/pull/19174) · [Fresh dispatch](https://github.com/ormastes/simple/actions/runs/50834536103)
+[Stale-receipt control](https://github.com/ormastes/simple/pull/19174)
+
+The fresh Required Gates dispatch passed on release commit
+`4af595689489deda85d34081f67395cbf5f31844` (attempt 1). It passed the trace
+selftest and background contract checks. The fast step reported no PR range,
+so it ran no PR fast-tier rows. GitHub marked the trusted merge-group tier,
+release merge-tree full seal check and final stale-PR guard as skipped. The
+retained full log SHA-256 is
+`01ac35daf505976175ea71fe76c7346a01c10131c4f7391743f628f185cc235c`.
+[Fresh dispatch job](https://github.com/ormastes/simple/actions/runs/50834536103/job/156890266455)
+
+In the later #19260 `pull_request` job, traceability, the full seal step
+(3,094 SDNs, zero stale) and all 120 fast-gate rows passed. The final stale-PR
+guard refused the candidate at 16:12:55 UTC, after #19260 had landed at
+16:08:54 UTC on 2026-12-21. Synthetic merge
+`30e8d2c893b59d8c4638e7814ac807126af68246` and landed merge
+`210dc37137aad42fc4350efa57ee74f8224718b2` share tree
+`40e1a676c039ad904b22da5cf5d1ef0743791323` and ordered parents
+`ec6a4ec9ed5211cc3f071fe88a7277561625caa6`,
+`f79c21c0f5782ab2a7816ce6bda96b22ccce7345`. The retained full log SHA-256 is
+`b04278c00ec2329ce345a6aebfbc82bb6fb427167219abe81d897e2169a08896`.
+[#19260 hosted job](https://github.com/ormastes/simple/actions/runs/50842197185/job/156917015301)
 
 The table below gives SHA-256 digests of the retained failing-step output.
 These PowerShell commands retrieve the same scope from GitHub without rerunning
