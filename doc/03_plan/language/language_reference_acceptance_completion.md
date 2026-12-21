@@ -289,6 +289,56 @@ and its transcript. Retain the ELF digest, simulator version, exact
 `sim.status` and raw log for each run. The simulator must exit zero and supply
 consistent acceptance markers.
 
+### Linux RV32 GHDL analysis and conflicting-marker control
+
+At release `f828c1b5db36e990b141d4c958571e755148852c`, GHDL 5.1.1
+with the mcode backend and GNAT 13.3.0 on Linux x86_64 under WSL2
+analyzed and elaborated the stock `tb_rv32_nvme_bram_soc`. That check
+stopped after elaboration.
+
+A separate control used Clang and LLD 18.1.3 (Ubuntu) to build
+`contradictory-markers.S` for RV32IMAC ILP32. The assembly fixture drove
+the UART of the simulated core. The stock smoke testbench recorded
+`RV32_NVME_FW_FAIL_MARKER` at 3345 ns and `RV32_NVME_FW_PASS` at 31765 ns.
+GHDL saved exit 0 in `sim.status`. The released
+`scripts/fpga/ghdl_rv32_nvme_fw.shs` rejected the conflicting markers with
+exit 1 and emitted no wrapper PASS verdict. This evidence covers the Linux
+simulator prerequisite and the smoke wrapper's refusal path. Production
+firmware, NAND behavior, and a physical FPGA remain outside this run.
+
+Place the retained archives, assembly fixture, and replay script in a fresh
+Linux evidence directory. From that directory, use the extracted GHDL
+distribution and Ubuntu LLVM 18 at `/usr/lib/llvm-18/bin`.
+
+```sh
+mkdir rtl-source negative-source
+tar -xf rtl-source.tar -C rtl-source
+tar -xf negative-source.tar -C negative-source
+tar -xzf ghdl-mcode-5.1.1-ubuntu24.04-x86_64.tar.gz
+PATH="$PWD/ghdl-mcode-5.1.1-ubuntu24.04-x86_64/bin:$PATH" \
+  GHDL_WORK_DIR="$PWD/work" sh rtl-source/scripts/rtl/check-ghdl-analysis.shs
+sh ./verify-contradictory.sh
+```
+
+The replay builds the fixture, invokes the stock wrapper, and verifies the
+simulator and wrapper exit codes and the two marker lines. The retained
+`receipt.sdn` and artifacts have the following SHA-256 digests.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| `receipt.sdn` | `eec3dc90d464b650851f6ebc7aa1788b58060e3abdd83b71fb765968f109750e` |
+| `ghdl-mcode-5.1.1-ubuntu24.04-x86_64.tar.gz` | `1e388cd763d3f83015ac326d41b161ec290fa19628a81ebd92f2f8b688544cfe` |
+| `bin/ghdl` | `64424554ed3736fb81ff5cebfb33971ca3689d9706450f93c7401048c45f2921` |
+| `rtl-source.tar` | `173999bb2c0ea30da346887da60cca9d06cf22b3413d5a1eb5fff70a40fb89a9` |
+| `rtl-elaboration.log` | `37718c50b5131b575533fc693ea055e3001b135c7264bca41de1a5a685bbc4f5` |
+| `negative-source.tar` | `e27bb90d15d5b67dad4701dd7db2fb4dbdc076727ca99e1704e97a16bd5ee5a0` |
+| `contradictory-markers.S` | `bb69194c798531d9eeec081647c49a37dee3314b6a6700e4fd6c921a6c425d91` |
+| `contradictory-markers.elf` | `532f354a2c0f76b47df09a279a66b56c3dcd1df265fc9b77e1182762ca628116` |
+| `verify-contradictory.sh` | `b0bdb1814937507a715d828eacec4f30950cdab4754a4724dfde7744c30616d7` |
+| `sim.log` | `16c7d313c72091f28ab06c99c4131736863c5268f494e3d3d2d1e893d7438843` |
+| `contradictory-gate.log` | `a5a30fc912eed1002b0810efb01540ecb8f68a8010b3556cd2ff491412f8d325` |
+| `contradictory-control.log` | `781f354f4a8aaa74325561d291f1996c602041fa60f868ec71778aa67e1b34a0` |
+
 ### ARM64 EL0 fsync QEMU evidence
 
 The ARM64 C and assembly probe passed on source revision
