@@ -1,0 +1,97 @@
+# @tag: unit, compiler, jit
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_expr_ops.rs
+"""Regression guard for seed_jit_some_constructor_corrupts_value_2026-09-13.
+
+Verifies that explicit `Some(x)` constructors (text and i64, local variables,
+inline force-unwrap, and struct fields) produce identical, uncorrupted values
+under strict Cranelift JIT and the interpreter via
+`std.spec.engine_probe.run_under_engine`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{run_under_engine}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.io_runtime.{env_get, env_set, env_remove_process, file_write, file_delete, dir_create_all, dir_remove_all, getpid, time_now_unix_micros}
+
+fn _with_temp_probe(name: text, body: text) -> (text, text):
+    val dir = get_temp_dir() + "/jit_some_ctor_{getpid()}_{time_now_unix_micros()}"
+    val _ = dir_create_all(dir)
+    val path = dir + "/" + name + ".spl"
+    val _ = file_write(path, body)
+    (dir, path)
+
+fn _cleanup_probe(dir: text, path: text):
+    val _ = file_delete(path)
+    val _ = dir_remove_all(dir)
+
+fn _run_strict_jit(path: text) -> (text, text, i64):
+    val prev = env_get("SIMPLE_JIT_STRICT") ?? ""
+    env_set("SIMPLE_JIT_STRICT", "1")
+    val res = run_under_engine(path, "jit")
+    if prev == "":
+        val _ = env_remove_process("SIMPLE_JIT_STRICT")
+    else:
+        env_set("SIMPLE_JIT_STRICT", prev)
+    res
+
+describe "seed JIT explicit Some(x) constructor":
+    it "matches interpreter for Some(text) unwrap, concat, equality, len, and str":
+        val (dir, probe) = _with_temp_probe("some_text",
+            "fn main():\n" +
+            "    val o: text? = Some(\"hello\")\n" +
+            "    print(\"1:[\" + o! + \"]\")\n" +
+            "    print(\"2:\" + str(o! == \"\"))\n" +
+            "    print(\"3:\" + str(o! == \"hello\"))\n" +
+            "    val t: text = o!\n" +
+            "    print(\"4:[\" + t + \"] len=\" + str(t.len()))\n" +
+            "    print(\"5 len=\" + str(o!.len()))\n" +
+            "    val c: text? = \"hello\"\n" +
+            "    print(\"6 coerce_eq=\" + str(c! == \"hello\"))\n" +
+            "    print(\"7 str_unwrap=\" + str(o!))\n")
+        val (out_j, err_j, rc_j) = _run_strict_jit(probe)
+        val (out_i, err_i, rc_i) = run_under_engine(probe, "interpret")
+        _cleanup_probe(dir, probe)
+        if rc_j != 0:
+            print "jit failed rc={rc_j} out={out_j} err={err_j}"
+        if rc_i != 0:
+            print "interp failed rc={rc_i} out={out_i} err={err_i}"
+        expect(rc_j).to_equal(0)
+        expect(rc_i).to_equal(0)
+        expect(err_j.contains("whole module dropped to the interpreter")).to_equal(false)
+        expect(out_j).to_contain("1:[hello]")
+        expect(out_j).to_contain("2:false")
+        expect(out_j).to_contain("3:true")
+        expect(out_j).to_contain("4:[hello] len=5")
+        expect(out_j).to_contain("5 len=5")
+        expect(out_j).to_contain("6 coerce_eq=true")
+        expect(out_j).to_contain("7 str_unwrap=hello")
+        expect(out_j).to_equal(out_i)
+
+    it "matches interpreter for Some(i64) declared/inline unwrap and struct fields":
+        val (dir, probe) = _with_temp_probe("some_fields",
+            "struct Holder:\n" +
+            "    label: text?\n" +
+            "    num: i64?\n" +
+            "\n" +
+            "fn main():\n" +
+            "    val x: i64? = 42\n" +
+            "    print(\"decl_i64=\" + str(x!))\n" +
+            "    print(\"inline_i64=\" + str(Some(42)!))\n" +
+            "    val h = Holder(label: Some(\"world\"), num: Some(99))\n" +
+            "    print(\"field_text=[\" + h.label! + \"] len=\" + str(h.label!.len()))\n" +
+            "    print(\"field_i64=\" + str(h.num!))\n")
+        val (out_j, err_j, rc_j) = _run_strict_jit(probe)
+        val (out_i, err_i, rc_i) = run_under_engine(probe, "interpret")
+        _cleanup_probe(dir, probe)
+        if rc_j != 0:
+            print "jit failed rc={rc_j} out={out_j} err={err_j}"
+        if rc_i != 0:
+            print "interp failed rc={rc_i} out={out_i} err={err_i}"
+        expect(rc_j).to_equal(0)
+        expect(rc_i).to_equal(0)
+        expect(err_j.contains("whole module dropped to the interpreter")).to_equal(false)
+        expect(out_j).to_contain("decl_i64=42")
+        expect(out_j).to_contain("inline_i64=42")
+        expect(out_j).to_contain("field_text=[world] len=5")
+        expect(out_j).to_contain("field_i64=99")
+        expect(out_j).to_equal(out_i)

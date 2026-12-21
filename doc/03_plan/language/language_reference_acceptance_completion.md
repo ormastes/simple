@@ -565,6 +565,25 @@ The self-test executable SHA-256 is
 artifacts with SHA-256
 `a9f55052e8f19afa20cfd3def18468a99b193ab5696336da0e7549702fb23be1`.
 
+The Windows D3D12 native C sibling also passed on the physical GT 705. From
+release commit `3b4e4a1b0f263305fbacb79ddc9302675ebfb0a4`, run
+`sh scripts/build/build_spl_d3d12.shs --msvc` in an x64 Visual Studio developer
+environment with LLVM clang-cl 23.1.2, VC 14.44.35207, and SDK 10.0.26100.0.
+On Windows 11 with NVIDIA driver `23.21.13.9135`, the self-test exited 0 after
+verifying buffer upload, copy, download and checksum, native fence operations,
+submission retirement, and compute PSO readback with zero mismatches. The
+timestamp query returned a frequency of 1 GHz and one interval of 858,112 ns.
+This run covers the standalone C sibling on the reported adapter. The Simple
+D3D12 CLI and performance qualification remain pending.
+
+The executable SHA-256 was
+`94b944b37ce16f00efbe67f2659201dba4ee5aebcb174a14c78559974d6521bc`.
+The execution log SHA-256 was
+`abd825928e8585d2d6d6a52faabbc738d9e2a8bf3aed9aa5ab310bb6ed8c4c44`.
+The retained `directx-d3d12-3b4e/receipt.sdn` binds the source archive,
+toolchain, native DLL, adapter, and result with SHA-256
+`c5f962b91b559b8b636ba38c128cccc3886fa08e704ceb987182d7fe49355894`.
+
 Windows `vulkaninfo --summary` still returned `ERROR_INITIALIZATION_FAILED`
 from `vkEnumeratePhysicalDevices`. The WSL probe enumerated only the CPU
 llvmpipe device. The Windows CUDA driver API (`9010`) enumerated the GT 705
