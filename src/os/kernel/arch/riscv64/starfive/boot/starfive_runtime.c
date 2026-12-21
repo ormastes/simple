@@ -242,6 +242,8 @@ spl_i64 rt_unwrap_or_trap(spl_i64 value) {
     if (e->enum_id == 1U && (e->discriminant == 0U || e->discriminant == 4053299545U)) {
         return e->payload;
     }
+    /* Positional Result (seed emits Ok=0 under id 0 or 2); Err falls to the trap. */
+    if ((e->enum_id == 0U || e->enum_id == 2U) && e->discriminant == 0U) return e->payload;
     if (e->discriminant == 2405352012U) return e->payload;
     for (;;) {
         __asm__ volatile("wfi");

@@ -1,0 +1,158 @@
+# @tag: unit, compiler, mir, coverage
+# @cover src/compiler_rust/driver/src/exec_core.rs
+# @cover src/compiler_rust/compiler/src/mir/lower/mod.rs
+"""Prevention spec for coverage_probe_plan_skips_struct_method_decisions_2026-08-15.
+
+Exercises a struct (`Gate`) with two body methods (`always_true_branch`, `both_branches`)
+and an `impl` block method (`impl Gate: impl_gate`) under
+`SIMPLE_COVERAGE=1` on both strict Cranelift JIT (`SIMPLE_JIT_STRICT=1`) and the
+interpreter via `std.spec.engine_probe.run_under_engine`. Checks that:
+- one-sided branches record non-zero true counts and zero false counts
+  (discriminating executed vs unexecuted branches rather than constant hits),
+- two-sided struct-body and `impl` method decisions record both outcomes,
+- `sources |file, crc32|` attributes the executed probe file, and
+- strict JIT does not fall back to the interpreter.
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{run_under_engine}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.io_runtime.{env_get_opt, env_set, env_remove_process, file_read, file_write, file_exists, file_delete, dir_create_all, dir_remove_all, getpid, time_now_unix_micros}
+
+fn _restore_env(key: text, prev: text?):
+    match prev:
+        case Some(value):
+            val _ = env_set(key, value)
+        case None:
+            val _ = env_remove_process(key)
+
+fn _probe_source() -> text:
+    """struct Gate:
+    armed: bool
+    level: i64
+
+    fn always_true_branch() -> bool:
+        if self.armed:
+            return true
+        false
+
+    fn both_branches() -> bool:
+        if self.level > 5:
+            return true
+        false
+
+impl Gate:
+    fn impl_gate(limit: i64) -> bool:
+        if self.level >= limit:
+            return true
+        false
+
+fn main() -> i64:
+    val g1 = Gate(armed: true, level: 10)
+    val g2 = Gate(armed: true, level: 2)
+    if g1.always_true_branch() and g2.always_true_branch() and g1.both_branches() and (not g2.both_branches()) and g1.impl_gate(10) and (not g2.impl_gate(10)):
+        print "COV_STRUCT_PREV_OK"
+        return 0
+    1
+"""
+
+fn _trim_trailing_sep(path: text) -> text:
+    var out = path
+    while out.len() > 1 and (out.ends_with("/") or out.ends_with("\\")):
+        out = out.slice(0, out.len() - 1)
+    out
+
+fn _line_counts(report: text, leaf: text, target_line: i64) -> (i64, i64):
+    var in_decisions = false
+    for raw in report.split("\n"):
+        val line = raw.trim()
+        if line.starts_with("decisions |"):
+            in_decisions = true
+        else if line.starts_with("conditions |") or line.starts_with("summary:") or line.starts_with("sources |"):
+            in_decisions = false
+        else if in_decisions and line.len() > 0:
+            val parts = line.split(",")
+            if parts.len() >= 6:
+                val file_norm = parts[1].trim().replace("\\", "/")
+                val line_num = parts[2].trim().to_int() ?? -1
+                if file_norm.ends_with(leaf) and line_num == target_line:
+                    val t = parts[4].trim().to_int() ?? 0
+                    val f = parts[5].trim().to_int() ?? 0
+                    return (t, f)
+    (-1, -1)
+
+fn _summary_int(report: text, key: text) -> i64:
+    val prefix = key + ":"
+    for raw in report.split("\n"):
+        val line = raw.trim()
+        if line.starts_with(prefix):
+            return line.replace(prefix, "").trim().to_int() ?? 0
+    0
+
+fn _run_coverage_probe(tag: text, engine: text) -> (text, text, i64, text, text):
+    val dir_name = "cov_struct_prev_{tag}_{getpid()}_{time_now_unix_micros()}"
+    val root = _trim_trailing_sep(get_temp_dir())
+    val dir = root + "/" + dir_name
+    val _ = dir_create_all(dir)
+    val src_path = dir + "/probe.spl"
+    val cov_path = dir + "/cov.sdn"
+    val leaf = "/{dir_name}/probe.spl"
+    val _ = file_write(src_path, _probe_source())
+
+    val prev_cov = env_get_opt("SIMPLE_COVERAGE")
+    val prev_out = env_get_opt("SIMPLE_COVERAGE_OUTPUT")
+    val prev_strict = env_get_opt("SIMPLE_JIT_STRICT")
+    val _ = env_set("SIMPLE_COVERAGE", "1")
+    val _ = env_set("SIMPLE_COVERAGE_OUTPUT", cov_path)
+    if engine == "jit":
+        val _ = env_set("SIMPLE_JIT_STRICT", "1")
+
+    val (out, err, rc) = run_under_engine(src_path, engine)
+
+    _restore_env("SIMPLE_JIT_STRICT", prev_strict)
+    _restore_env("SIMPLE_COVERAGE_OUTPUT", prev_out)
+    _restore_env("SIMPLE_COVERAGE", prev_cov)
+
+    val report = if file_exists(cov_path): file_read(cov_path) else: ""
+    val _ = file_delete(cov_path)
+    val _ = file_delete(src_path)
+    val _ = dir_remove_all(dir)
+    (out, err, rc, report, leaf)
+
+describe "coverage probe plan struct method prevention":
+    it "discriminates one-sided vs two-sided struct and impl decisions under strict JIT":
+        val (out, err, rc, report, leaf) = _run_coverage_probe("jit", "jit")
+        val (t_one, f_one) = _line_counts(report, leaf, 6)
+        val (t_both, f_both) = _line_counts(report, leaf, 11)
+        val (t_impl, f_impl) = _line_counts(report, leaf, 17)
+        val norm_report = report.replace("\\", "/")
+        expect(rc).to_equal(0)
+        expect(out).to_contain("COV_STRUCT_PREV_OK")
+        expect(err.contains("whole module dropped to the interpreter")).to_equal(false)
+        expect(t_one).to_be_greater_than(0)
+        expect(f_one).to_equal(0)
+        expect(t_both).to_be_greater_than(0)
+        expect(f_both).to_be_greater_than(0)
+        expect(t_impl).to_be_greater_than(0)
+        expect(f_impl).to_be_greater_than(0)
+        expect(_summary_int(report, "total_decisions")).to_be_greater_than(0)
+        expect(report).to_contain("sources |file, crc32|")
+        expect(norm_report).to_contain(leaf)
+
+    it "matches decision discrimination semantics under interpreter":
+        val (out, err, rc, report, leaf) = _run_coverage_probe("interp", "interpreter")
+        val (t_one, f_one) = _line_counts(report, leaf, 6)
+        val (t_both, f_both) = _line_counts(report, leaf, 11)
+        val (t_impl, f_impl) = _line_counts(report, leaf, 17)
+        val norm_report = report.replace("\\", "/")
+        expect(rc).to_equal(0)
+        expect(out).to_contain("COV_STRUCT_PREV_OK")
+        expect(t_one).to_be_greater_than(0)
+        expect(f_one).to_equal(0)
+        expect(t_both).to_be_greater_than(0)
+        expect(f_both).to_be_greater_than(0)
+        expect(t_impl).to_be_greater_than(0)
+        expect(f_impl).to_be_greater_than(0)
+        expect(_summary_int(report, "total_decisions")).to_be_greater_than(0)
+        expect(report).to_contain("sources |file, crc32|")
+        expect(norm_report).to_contain(leaf)

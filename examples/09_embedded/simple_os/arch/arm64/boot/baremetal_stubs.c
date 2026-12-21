@@ -8409,6 +8409,15 @@ RuntimeValue rt_unwrap_or_trap(RuntimeValue value)
         }
         return value;
     }
+    /* Positional Result (seed emits Ok=0/Err=1 under id 0 or 2); mirrors
+     * runtime_native.c and freestanding_value_registry_impl.h. */
+    if (e->enum_id == 0u || e->enum_id == 2u) {
+        if (e->discriminant == 0u) return e->payload;
+        if (e->discriminant == 1u) {
+            serial_puts("FATAL: .unwrap() called on Err\n");
+            for (;;) __asm__ volatile("wfe");
+        }
+    }
     if (e->discriminant == SPL_HASH_OK) return e->payload;
     if (e->discriminant == SPL_HASH_ERR) {
         serial_puts("FATAL: .unwrap() called on Err\n");

@@ -148,3 +148,13 @@ qualification or permission to retry. The temp owner resolves symlinks with
 
 The prior calibration budget remains exhausted. No diagnostic exception,
 calibration retry, runner rebuild or new test execution was performed here.
+
+## Verification note 2026-12-21 (Wave K2, `wave-k2-p2-compiler-rt-vp`)
+
+- **Disposition:** HOLD `verification_pending` (`source_sha=e0fc1e0f0bf3e682c5aaa7bb2c4356aa49a77f7c`, `<tip-seed>` sha256 `c72b931ea488489cc2d7e59a71ba7650acdd5d572a24d64ab5dee90f9a16fc0e`).
+- All 19 previously `NOT_RUN` authored helper/artifact/owner scenarios passed on `<tip-seed>` (`--mode=interpreter`):
+  - `test/01_unit/lib/nogc_sync_mut/test_runner/temp_path_uniqueness_contract_spec.spl`: 9/9 PASS (`RC=0`)
+  - `test/01_unit/lib/nogc_sync_mut/test_runner/temporary_artifact_filename_spec.spl`: 3/3 PASS (`RC=0`)
+  - `test/01_unit/lib/nogc_sync_mut/test_runner/wrapper_filename_owners_spec.spl`: 7/7 PASS (`RC=0`)
+- Long-path live probes (251-byte authored spec path, 166-byte physical `TMPDIR`): positive passed (1/1, `RC=0`), negative failed as expected (0/1, `RC=1`), and `--mode=native` explicitly degraded (`degraded=mcdc-unavailable:compiler-lacks-probe-emission`, `MC/DC: NOT COMPLIANT: 1 degraded, 0 without evidence`) because `<tip-seed>` is the Rust bootstrap seed.
+- Blocked pending admitted pure-Simple native test runner executing long-path positive/negative calibrations with enabled default MC/DC plus core/lib/MCP checks and native smokes. Evidence: `doc/08_tracking/evidence/wave_k2_p2_compiler_rt_vp_2026-12-21.md`.
