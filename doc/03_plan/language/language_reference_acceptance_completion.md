@@ -315,6 +315,56 @@ OUT_DIR="$arm_evidence" TMPDIR="$private_tmp" CLANG=/usr/bin/clang \
   sh scripts/check/check-simpleos-arm64-el0-fsync.shs
 ```
 
+### ARM64 EL0 RAM descriptor QEMU evidence
+
+The standalone C and assembly fixture at release commit
+`1ef7109b0e80b2cafacd72ecbf7f16cf506f6941` passed with Clang and LLD 18.1.3
+and QEMU 8.2.2 on the AArch64 `virt` Cortex-A57 target. It checked read,
+write, and truncate visibility across open descriptors, descriptor bounds,
+unlink and recreation with the original descriptor pinned, and close.
+The guest emitted `EL0_RAM_FD_OK` and the gate exited 0. This covers the
+RAM descriptor lifetime contract under QEMU. Media durability, Simple-built
+firmware, and physical board runs require separate evidence.
+
+```sh
+PATH=/usr/lib/llvm-18/bin:/usr/bin:/bin OUT_DIR="$arm_evidence" TMPDIR="$private_tmp" \
+  CLANG=/usr/bin/clang QEMU_SYSTEM_AARCH64=/usr/bin/qemu-system-aarch64 \
+  sh scripts/check/check-simpleos-arm64-ram-fd.shs
+```
+
+The ELF SHA-256 was
+`91cd0b9445b162b0f5329e7ef620da733194ad262241d9a720ac4d91161018d8`.
+The serial log SHA-256 was
+`6f03b07ccfa8776b9ab0a114ef27356b0c8a7a590a472d462767790fed4be828`.
+The `arm64-ram-fd-1ef7/receipt.sdn` SHA-256
+`279e6699073fcea2e0628dc0e1ed0f0a27ffb3d589e2769314b6d82371a5e5f5`
+binds the source archive, toolchain, ELF, serial log, and exit status.
+
+### ARM64 EL0 mapping exhaustion QEMU evidence
+
+The stock C and assembly fixture at release commit
+`f1b0aa8e16fa23995841a4e31bf532fc81039c9a` passed on the AArch64 `virt`
+Cortex-A57 target with Clang and LLD 18.1.3 and QEMU 8.2.2. It issued four
+EL0 `mmap` calls. The two-page allocation returned `-ENOMEM` and preserved
+allocation state under both pool and page-table exhaustion. The immediately
+following one-page request succeeded in each case. The guest emitted
+`ARM64_MMAP_POOL_EXHAUSTION_OK` and `ARM64_MMAP_TABLE_EXHAUSTION_OK`, and the
+gate exited 0. This covers the standalone QEMU fixture.
+
+```sh
+PATH=/usr/lib/llvm-18/bin:/usr/bin:/bin OUT_DIR="$arm_evidence" TMPDIR="$private_tmp" \
+  CLANG=/usr/bin/clang QEMU_SYSTEM_AARCH64=/usr/bin/qemu-system-aarch64 \
+  sh scripts/check/check-simpleos-arm64-mmap-exhaustion.shs
+```
+
+The ELF SHA-256 was
+`61c4fd5d965943b7830b53f704697657767a6a5ee3b50a21f38c4a9b7dbaf369`.
+The serial log SHA-256 was
+`4535b3328130657ab8f9d477053d3ef5422f12e600d9eba650b815892682337e`.
+The `arm64-mmap-f1b0/receipt.sdn` SHA-256
+`e70bedfc464a4db41478f7bc0afadf0f3a8455e2ba055446001e65024cef14f7`
+binds the source archive, toolchain, ELF, serial log, and result.
+
 ### Windows compact callback measurement (v2)
 
 On a quiet Windows host, open a fresh PowerShell session for each admitted Phase 4 full CLI. Check the CLI digest against its admission record before running the harness.
@@ -583,6 +633,22 @@ The execution log SHA-256 was
 The retained `directx-d3d12-3b4e/receipt.sdn` binds the source archive,
 toolchain, native DLL, adapter, and result with SHA-256
 `c5f962b91b559b8b636ba38c128cccc3886fa08e704ceb987182d7fe49355894`.
+
+The Windows OpenCL C source lane at release commit
+`f557eff7d8d13de85b9f7ed9c075b69b8a820a4b` matched all 256 pixels across fill,
+copy, alpha, and scroll on the GT 705 with driver 391.35 and OpenCL C 1.1.
+Run `sh scripts/check/check-opencl-generated-2d-readback.shs --windows-source /c/temp/opencl-source-run`
+with a fresh absolute output directory and an x64 clang 23.1.2 Visual Studio
+environment. The same executable reported one mismatched pixel and exited 4
+after flipping bit 0 of fill output pixel 0. A missing C compiler exited 2
+before writing execution evidence. Font, SPIR-V, and the Simple CLI remain
+outside this run.
+
+The `opencl-gt705-f557/receipt.sdn` SHA-256
+`528be1478ef837745dbb8e86bbb602b33ae530364c09cdb1e9ab2977cfeca563`
+binds exact release inputs, device, toolchain, executable, and pixel artifacts.
+The executable SHA-256 was
+`d2765c6d588ceeb6ce79ccab761c0f6461002f5485b546483795c243bb2f15ab`.
 
 Windows `vulkaninfo --summary` still returned `ERROR_INITIALIZATION_FAILED`
 from `vkEnumeratePhysicalDevices`. The WSL probe enumerated only the CPU

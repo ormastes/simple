@@ -1,6 +1,14 @@
 # "cranelift: function address missing declaration" is a recovered probe miss
 
-Status: open (diagnostic only, P3). Not a codegen failure.
+Status: CLOSED (P3)
+
+## 2026-12-21 Verification (`wave-i3-p3-seed-parser-web`)
+
+- **Base:** `ec3a81ca2d421df1d3d027f71ec4217c8ce04626` (`linux_aarch64`, `<tip-seed>` SHA-256 `c72b931ea488489cc2d7e59a71ba7650acdd5d572a24d64ab5dee90f9a16fc0e`).
+- **Fix confirmed:** `src/compiler_rust/compiler/src/codegen/cranelift_sffi.rs:1717-1721` gates the message in `report_function_addr_probe_miss` behind `SIMPLE_CRANELIFT_SFFI_DEBUG`.
+- **Live probe (strict JIT, real JIT + AOT handles):** `jit: mod=1 sig=2 ctx=3 blk=1 addr=0 end=3`, `aot: mod=4 sig=5 ctx=6 blk=1 addr=0 end=6` -> `0` missing-decl stderr lines by default; `2` lines with `SIMPLE_CRANELIFT_SFFI_DEBUG=1` (`rc=0`).
+- **CU-015 specs:** `test/01_unit/compiler/backend/cranelift_function_addr_probe_miss_spec.spl` 1/1 PASS (`rc=0`); `test/01_unit/compiler/backend/cranelift_aot_module_codegen_error_spec.spl` 11/11 PASS (`rc=0`).
+- **Evidence:** [wave_i3_p3_seed_parser_web_2026-12-21.md](../evidence/wave_i3_p3_seed_parser_web_2026-12-21.md).
 
 ## Observation
 

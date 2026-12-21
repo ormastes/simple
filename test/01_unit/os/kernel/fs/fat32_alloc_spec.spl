@@ -48,11 +48,7 @@ Geometry used throughout:
   Cluster N → LBA = 64 + (N - 2).
   FAT entry for cluster N: 4-byte little-endian at sector 32 byte-offset N*4.
 """
-use std.spec.step
-
-use std.spec.step
-
-use std.spec.{describe, it, expect}
+use std.spec.{describe, it, expect, step, assert_true}
 use os.kernel.fs.fat32.{Fat32Filesystem, FileHandle}
 
 
@@ -66,6 +62,7 @@ struct MockSector:
 
 class MockAllocDev:
     sectors: [MockSector]
+    reject_writes: bool = false
 
 impl MockAllocDev:
     static fn new() -> MockAllocDev:
@@ -90,6 +87,10 @@ impl MockAllocDev:
         Ok(z)
 
     me fn write_sector(lba: u64, data: [u8]) -> Result<bool, text>:
+        # Any premature mutation turns the expected ENOSPC into EIO, even
+        # if the trait dispatch passed a copy of this mock.
+        if self.reject_writes:
+            return Err("unexpected sector write during allocation planning")
         # Update existing sector or append new one.
         # Rebuild the sectors array to avoid value-copy mutation issue.
         var found = false
@@ -373,3 +374,29 @@ describe "fat32 allocator — wave-4d":
             val wr = fs.write(dev, h0, data)
             assert_true(wr.is_err())
             expect(wr.unwrap_err()).to_equal(-28)
+
+        it "rejects a short allocation before writing any FAT or data sector":
+            # @req REQ-SSPEC-OS
+            step("Leave only cluster 9 free and forbid sector writes")
+            var fat = _zero_sector()
+            var ci = 2u32
+            while ci < 9u32:
+                fat = _fat_put(fat, ci, _eoc())
+                ci = ci + 1u32
+            var dev = MockAllocDev.new()
+            dev = dev.with_sector(_fat_lba(), fat)
+            dev.reject_writes = true
+            val fs = _make_fs()
+            val data = _fill_bytes(0xCCu8, 513)
+            step("A new file needs two clusters and must not reserve the first")
+            val fresh = fs.write(dev, _make_fresh_handle(), data)
+            assert_true(fresh.is_err())
+            expect(fresh.unwrap_err()).to_equal(-28)
+            step("Extending a one-cluster file must not change its existing tail")
+            var h = _make_fresh_handle()
+            h.start_cluster = 2u32
+            h.current_cluster = 2u32
+            h.file_size = 512u64
+            val extended = fs.write_at(dev, h, 512u64, data)
+            assert_true(extended.is_err())
+            expect(extended.unwrap_err()).to_equal(-28)
