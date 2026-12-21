@@ -79,5 +79,5 @@ Add `"rfind" | "last_index_of"` to the chained `Value::Str` arm, matching
 - `test/01_unit/compiler/lint/star_import_fix_edit_spec.spl`: `8/8 PASS` (`449ms`, `rc=0`).
 - `test/01_unit/compiler/wa_src_lane3_workarounds_spec.spl`: `7/7 PASS` (`rc=0`).
 - Direct chained `entry.replace("\\", "/").rfind("/")` and `.last_index_of("/")` probe: `2/2 PASS` (`rc=0`).
-- **Reason kept `verification_pending`:** active `# @workaround bug=seed_nested_call_rfind_missing_2026-11-15` remains at `src/compiler/90.tools/fix/rules/impl_/lint_star_import.spl:481-483` pending supersession of pre-fix frozen Stage-1 seed binaries (`wa_src_lane3_workarounds_spec.spl` item 5 still asserts the hoisted `norm` binding).
+- **Reason kept `verification_pending`:** active `# @workaround bug=seed_nested_call_rfind_missing_2026-11-15` remains at `src/compiler/90.tools/fix/rules/impl_/lint_star_import.spl:481-483` pending supersession of pre-fix frozen Stage-1 seed binaries (`wa_src_lane3_workarounds_spec.spl` item 5 names the hoisted `norm` binding in its title/comment and tests `check_star_import_text_with_lines` functionally rather than asserting AST source text directly).
 - Evidence report: [doc/08_tracking/evidence/wave_f2_core_seed_vp_2026-12-21.md](../evidence/wave_f2_core_seed_vp_2026-12-21.md).
