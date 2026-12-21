@@ -87,7 +87,9 @@ emit_unavailable() {
 
 opencl_env_value() {
     key="$1"
+    _cr="$(printf '\r')"
     while IFS='=' read -r _k _v || [ -n "$_k" ]; do
+        _v="${_v%"$_cr"}"
         if [ "$_k" = "$key" ]; then
             printf '%s\n' "$_v"
             return 0
@@ -395,6 +397,11 @@ if [ "$windows_source" != true ] && [ "$loader_present" != "true" ]; then
 elif [ "$windows_source" != true ] && [ "$probe_tool_present" != "true" ]; then
     emit_unavailable "missing-opencl-runtime-probe-tool"
 elif ! generated_2d_have "$CC_TOOL"; then
+    if [ "$windows_source" = true ]; then
+        echo "opencl_generated_2d_readback_status=unavailable" >&2
+        echo "opencl_generated_2d_readback_reason=missing-c-compiler" >&2
+        exit 2
+    fi
     emit_unavailable "missing-c-compiler"
 else
     if [ "$windows_source" = true ] || "$OPENCL_RUNTIME_PROBE" >"$BUILD_DIR/opencl_probe.out" 2>"$BUILD_DIR/opencl_probe.err"; then
@@ -404,6 +411,8 @@ else
 #error Windows OpenCL source lane requires a 64-bit compiler
 #endif
 #define WIN32_LEAN_AND_MEAN
+#include <fcntl.h>
+#include <io.h>
 #include <windows.h>
 #include <string.h>
 #else
@@ -718,6 +727,9 @@ static int set3(cl_kernel k, cl_mem a, cl_mem b, cl_uint c) {
 }
 
 int main(int argc, char **argv) {
+#ifdef _WIN32
+    _setmode(_fileno(stdout), _O_BINARY);
+#endif
     unsigned int count = argc > 1 ? (unsigned int)strtoul(argv[1], NULL, 10) : 64u;
     unsigned int value = argc > 2 ? (unsigned int)strtoul(argv[2], NULL, 10) : 16909060u;
     const char *expected_pixels_path = argc > 3 ? argv[3] : "expected-u32.json";
@@ -745,14 +757,25 @@ int main(int argc, char **argv) {
     cl_uint platform_count = 0;
     err = g_fns.GetPlatformIDs(0, NULL, &platform_count);
     if (err != CL_SUCCESS || platform_count == 0) { fail("opencl-no-platform", err, 0, 0); return 3; }
-    cl_platform_id platform = NULL;
-    err = g_fns.GetPlatformIDs(1, &platform, NULL);
-    if (err != CL_SUCCESS) { fail("opencl-get-platform", err, 0, 0); return 3; }
+    cl_platform_id *platforms = (cl_platform_id *)calloc(platform_count, sizeof(cl_platform_id));
+    if (!platforms) { fail("opencl-oom-platforms", -1, 0, 0); return 3; }
+    err = g_fns.GetPlatformIDs(platform_count, platforms, NULL);
+    if (err != CL_SUCCESS) { free(platforms); fail("opencl-get-platform", err, 0, 0); return 3; }
     cl_device_id device = NULL;
-    err = g_fns.GetDeviceIDs(platform, CL_DEVICE_TYPE_GPU, 1, &device, NULL);
+    cl_int dev_err = -1;
+    for (cl_uint pi = 0; pi < platform_count; pi++) {
+        cl_int try_err = g_fns.GetDeviceIDs(platforms[pi], CL_DEVICE_TYPE_GPU, 1, &device, NULL);
+        if (try_err == CL_SUCCESS) {
+            dev_err = CL_SUCCESS;
+            break;
+        }
+        dev_err = try_err;
+    }
 #ifndef _WIN32
-    if (err != CL_SUCCESS) err = g_fns.GetDeviceIDs(platform, CL_DEVICE_TYPE_DEFAULT, 1, &device, NULL);
+    if (dev_err != CL_SUCCESS) dev_err = g_fns.GetDeviceIDs(platforms[0], CL_DEVICE_TYPE_DEFAULT, 1, &device, NULL);
 #endif
+    free(platforms);
+    err = dev_err;
     if (err != CL_SUCCESS) { fail("opencl-no-device", err, 0, 0); return 3; }
 #ifdef _WIN32
     cl_device_type type = 0;
@@ -1048,7 +1071,8 @@ C_EOF
             native_exit=0
             "$executable" "$OPENCL_ELEMENT_COUNT" "$OPENCL_FILL_VALUE" \
                 "$EXPECTED_PIXELS_PATH" "$ACTUAL_PIXELS_PATH" "$released_source" \
-                >"$BUILD_DIR/evidence.env" 2>"$BUILD_DIR/run.err" || native_exit=$?
+                >"$BUILD_DIR/evidence.raw" 2>"$BUILD_DIR/run.err" || native_exit=$?
+            tr -d '\r' <"$BUILD_DIR/evidence.raw" >"$BUILD_DIR/evidence.env"
             [ "$(host_sha256_file "$released_source")" = "$source_digest" ] || {
                 echo 'released OpenCL source changed during readback' >&2
                 exit 2
