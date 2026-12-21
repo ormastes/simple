@@ -89,6 +89,19 @@ fn modifiers_bitmask(state: ModifiersState) -> i64 {
 /// Kept identical to `winit_sffi_thread.rs` so frozen hosts (`hosted_entry.spl`,
 /// `browser/gui_window.spl`) and non-frozen hosts (`host_gui.spl`) do not
 /// double-negate scroll events.
+/// Unit of a stored wheel delta, read by `rt_winit_event_wheel_unit`. Must match
+/// HOST_WHEEL_UNIT_LINE / HOST_WHEEL_UNIT_PIXEL in `common.ui.host_input_event`,
+/// which owns the single line->pixel conversion (`host_wheel_scroll_px`).
+const WHEEL_UNIT_LINE: i64 = 0;
+const WHEEL_UNIT_PIXEL: i64 = 1;
+
+fn wheel_delta_unit(delta: &MouseScrollDelta) -> i64 {
+    match delta {
+        MouseScrollDelta::LineDelta(..) => WHEEL_UNIT_LINE,
+        MouseScrollDelta::PixelDelta(_) => WHEEL_UNIT_PIXEL,
+    }
+}
+
 fn raw_wheel_delta(delta: MouseScrollDelta) -> (f64, f64) {
     let (raw_x, raw_y) = match delta {
         MouseScrollDelta::LineDelta(dx, dy) => (dx as f64, dy as f64),
@@ -169,6 +182,7 @@ enum StoredEvent {
         window_id: i64,
         x: f64,
         y: f64,
+        unit: i64,
         modifiers: i64,
     },
 }
@@ -729,12 +743,14 @@ impl Inner {
                 })
             }
             WindowEvent::MouseWheel { delta, .. } => {
+                let unit = wheel_delta_unit(&delta);
                 let (x, y) = raw_wheel_delta(delta);
                 let mods = self.windows.get(&wid).map(|s| s.modifiers).unwrap_or(0);
                 Some(StoredEvent::MouseWheel {
                     window_id: wid,
                     x,
                     y,
+                    unit,
                     modifiers: mods,
                 })
             }
@@ -2224,6 +2240,15 @@ pub extern "C" fn rt_winit_event_wheel_y_milli(ev: i64) -> i64 {
 }
 
 #[no_mangle]
+pub extern "C" fn rt_winit_event_wheel_unit(ev: i64) -> i64 {
+    with_event(ev, |e| match e {
+        StoredEvent::MouseWheel { unit, .. } => *unit,
+        _ => -1,
+    })
+    .unwrap_or(-1)
+}
+
+#[no_mangle]
 pub extern "C" fn rt_winit_event_free(ev: i64) -> bool {
     PUMP.with(|cell| {
         let mut borrow = cell.borrow_mut();
@@ -3175,6 +3200,11 @@ mod sffi_contract_tests {
         assert_eq!(SURFACE_KIND_APPKIT, 4);
         assert_eq!(raw_wheel_delta(MouseScrollDelta::LineDelta(1.5, 3.0)), (1.5, 3.0));
         assert_eq!(raw_wheel_delta(MouseScrollDelta::LineDelta(0.0, -2.0)), (0.0, -2.0));
+        assert_eq!(wheel_delta_unit(&MouseScrollDelta::LineDelta(0.0, 1.0)), WHEEL_UNIT_LINE);
+        assert_eq!(
+            wheel_delta_unit(&MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, 8.0))),
+            WHEEL_UNIT_PIXEL
+        );
     }
 
     #[test]
