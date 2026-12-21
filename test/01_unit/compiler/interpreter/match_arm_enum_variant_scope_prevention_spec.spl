@@ -1,0 +1,103 @@
+# @tag: unit, compiler, interpreter, enum, scope
+# @cover src/compiler_rust/compiler/src/interpreter/node_exec.rs
+"""Prevention spec for match_arm_enum_variants_not_scoped_2026-12-05.
+
+Runs out-of-process interpreter probes via `std.spec.engine_probe.run_under_engine`
+covering:
+1. Shadowing an outer enum inside a `match` arm restores the outer enum on exit.
+2. An enum declared inside an `if` block does not leak after the block exits.
+3. An enum declared inside a nested `match` arm does not leak into the outer arm.
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{run_under_engine}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.io_runtime.{file_write, file_delete, dir_create_all, dir_remove_all, getpid, time_now_unix_micros}
+
+fn _with_temp_probe(name: text, body: text) -> (text, text):
+    val dir = get_temp_dir() + "/match_arm_enum_prev_{getpid()}_{time_now_unix_micros()}"
+    val _ = dir_create_all(dir)
+    val path = dir + "/" + name + ".spl"
+    val _ = file_write(path, body)
+    (dir, path)
+
+fn _cleanup_probe(dir: text, path: text):
+    val _ = file_delete(path)
+    val _ = dir_remove_all(dir)
+
+fn _shadow_restore_source() -> text:
+    """fn run() -> i64:
+    enum Outer:
+        First
+        Second
+    val inside = match 1:
+        case 1:
+            enum Outer:
+                ShadowOnly
+            "" + "{Outer.ShadowOnly}"
+        case _:
+            ""
+    val after = "" + "{Outer.First}"
+    print "inside={inside} after={after}"
+    0
+fn main() -> i64:
+    run()
+"""
+
+fn _if_block_leak_source() -> text:
+    """fn run() -> i64:
+    if true:
+        enum BlkOnly:
+            V
+        val _ok = BlkOnly.V
+    val leaked = BlkOnly.V
+    print "{leaked}"
+    0
+fn main() -> i64:
+    run()
+"""
+
+fn _nested_match_leak_source() -> text:
+    """fn run() -> i64:
+    val r = match 1:
+        case 1:
+            val _inner = match 2:
+                case 2:
+                    enum InnerOnly:
+                        Z
+                    0
+                case _:
+                    1
+            val _bad = InnerOnly.Z
+            0
+        case _:
+            1
+    r
+fn main() -> i64:
+    run()
+"""
+
+describe "match arm and block enum variant scoping prevention":
+    it "restores an outer enum after a match arm shadows it":
+        val (dir, path) = _with_temp_probe("shadow_restore", _shadow_restore_source())
+        val (out, err, rc) = run_under_engine(path, "interpreter")
+        _cleanup_probe(dir, path)
+        expect(rc).to_equal(0)
+        expect(out).to_contain("inside=Outer::ShadowOnly")
+        expect(out).to_contain("after=Outer::First")
+
+    it "rejects an if-block-local enum outside the block":
+        val (dir, path) = _with_temp_probe("if_leak", _if_block_leak_source())
+        val (out, err, rc) = run_under_engine(path, "interpreter")
+        _cleanup_probe(dir, path)
+        expect(rc).to_be_greater_than(0)
+        expect(err).to_contain("BlkOnly")
+        expect(err).to_contain("not found")
+
+    it "rejects a nested match-arm enum in the enclosing match arm":
+        val (dir, path) = _with_temp_probe("nested_leak", _nested_match_leak_source())
+        val (out, err, rc) = run_under_engine(path, "interpreter")
+        _cleanup_probe(dir, path)
+        expect(rc).to_be_greater_than(0)
+        expect(err).to_contain("InnerOnly")
+        expect(err).to_contain("not found")

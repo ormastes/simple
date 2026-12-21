@@ -13,6 +13,7 @@ REF=""
 REPO_DIR="."
 QUEUE_MODE=""
 QUEUE_INPUT=""
+HYDRATE_QUEUE_GRAPH=0
 . "$(dirname "$0")/trace-queue-anchors.shs"
 
 usage() {
@@ -21,6 +22,7 @@ Usage: sh scripts/check/trace-enforce-gate.shs [options]
 
 Options:
   --github-event         Verify GitHub event identity and evaluate BASE..GITHUB_SHA
+  --hydrate-merge-group  Fetch pinned event ancestry from trusted origin if shallow
   --range <BASE..HEAD>   Evaluate PR / merge-group diff range (policy from BASE)
   --staged               Evaluate git index staged changes
   --ref <rev>            Evaluate tree at <rev>
@@ -210,6 +212,27 @@ check_queue_anchor() {
     fi
 }
 
+prove_merge_group_base() {
+    # Do not let a lazy object fetch change a local proof or hide an incomplete graph.
+    if GIT_NO_LAZY_FETCH=1 git -C "$REPO_DIR" merge-base --is-ancestor "$_event_base" "$_candidate" 2>/dev/null; then
+        return 0
+    fi
+    [ "$HYDRATE_QUEUE_GRAPH" -eq 1 ] && [ "$(git -C "$REPO_DIR" rev-parse --is-shallow-repository)" = true ] || return 1
+    # Pin fetch to the platform event's two exact commits, never a moving ref.
+    # Normal PRs keep depth one. Even in the queue, fetch only when proof needs it.
+    git -C "$REPO_DIR" fetch --no-tags --no-recurse-submodules --quiet --deepen=64 --filter=blob:none \
+        origin "$_candidate" "$_event_base" || return 1
+    if GIT_NO_LAZY_FETCH=1 git -C "$REPO_DIR" merge-base --is-ancestor "$_event_base" "$_candidate" 2>/dev/null; then
+        return 0
+    fi
+    # Do not impose a queue depth limit. Fetch the complete graph for the
+    # same pinned pair only if the bounded fetch left a shallow boundary.
+    [ "$(git -C "$REPO_DIR" rev-parse --is-shallow-repository)" = true ] || return 1
+    git -C "$REPO_DIR" fetch --no-tags --no-recurse-submodules --quiet --unshallow --filter=blob:none \
+        origin "$_candidate" "$_event_base" || return 1
+    GIT_NO_LAZY_FETCH=1 git -C "$REPO_DIR" merge-base --is-ancestor "$_event_base" "$_candidate" 2>/dev/null
+}
+
 evaluate_github_event() {
     _candidate=$(git -C "$REPO_DIR" rev-parse --verify HEAD) || return 2
     if [ "$_candidate" != "${GITHUB_SHA:-}" ]; then
@@ -234,6 +257,20 @@ evaluate_github_event() {
             _event_base=${QUEUE_BASE_SHA:-}
             if [ -z "$_event_base" ] || [ "$_candidate" != "${QUEUE_HEAD_SHA:-}" ]; then
                 echo "trace-enforce-gate: expected exact merge-group base and candidate" >&2
+                return 2
+            fi
+            case "$_event_base" in
+                *[!0-9a-f]*)
+                    echo "trace-enforce-gate: expected a distinct event base commit SHA" >&2
+                    return 2 ;;
+            esac
+            if [ "${#_event_base}" -ne "${#_candidate}" ] || [ "$_event_base" = "$_candidate" ]; then
+                echo "trace-enforce-gate: expected a distinct event base commit SHA" >&2
+                return 2
+            fi
+            export GIT_NO_REPLACE_OBJECTS=1
+            if ! prove_merge_group_base; then
+                echo "trace-enforce-gate: merge-group base is not a proven ancestor of candidate" >&2
                 return 2
             fi
             ;;
@@ -629,6 +666,51 @@ run_selftest() {
         QUEUE_BASE_SHA="$_merge_base" QUEUE_HEAD_SHA="$_fixed_sha" \
         sh "$0" --repo "$_tmp" --github-event >/dev/null
 
+    # An unrelated exact commit with an identical tree would otherwise make
+    # the scanner skip all docs. Check graph identity before comparing trees.
+    _disconnected=$(git -C "$_tmp" commit-tree "$_fixed_sha^{tree}" -m 'unrelated base with same tree')
+    GITHUB_EVENT_NAME=merge_group GITHUB_SHA="$_fixed_sha" \
+        QUEUE_BASE_SHA="$_disconnected" QUEUE_HEAD_SHA="$_fixed_sha" \
+        expect_trace_failure 2 'merge-group base is not a proven ancestor of candidate' --github-event
+
+    # Both endpoints alone do not connect a depth-one grouped checkout. The
+    # sanctioned local-origin fetch must restore the actual multi-commit path.
+    check_shallow_queue() (
+        _shallow="$1"
+        _queue_head="$2"
+        git init -q "$_shallow"
+        git -C "$_shallow" remote add origin "$_tmp"
+        git -C "$_shallow" fetch -q --no-tags --depth=1 origin "$_queue_head" "$_merge_base"
+        git -C "$_shallow" checkout -q --detach "$_queue_head"
+        export GITHUB_EVENT_NAME=merge_group GITHUB_SHA="$_queue_head"
+        export QUEUE_BASE_SHA="$_merge_base" QUEUE_HEAD_SHA="$_queue_head"
+        _shallow_rc=0
+        sh "$0" --repo "$_shallow" --github-event >"$_tmp/shallow.log" 2>&1 || _shallow_rc=$?
+        if [ "$_shallow_rc" -ne 2 ] || ! grep -Fq 'merge-group base is not a proven ancestor of candidate' "$_tmp/shallow.log"; then
+            cat "$_tmp/shallow.log" >&2
+            exit 1
+        fi
+        sh "$0" --repo "$_shallow" --github-event --hydrate-merge-group >/dev/null
+    )
+    check_shallow_queue "$_tmp/.git/trace-queue-shallow" "$_fixed_sha"
+
+    # A deeper queue must work too. Build a same-tree history in one Git
+    # process and verify it outgrows the bounded deepen step.
+    (
+        _previous=$_fixed_sha
+        _n=1
+        while [ "$_n" -le 68 ]; do
+            printf 'commit refs/heads/trace_deep_queue\nmark :%s\ncommitter Trace Test <test@example.com> 1700000000 +0000\ndata 9\nqueue hop\nfrom %s\n\n' \
+                "$_n" "$_previous"
+            _previous=":$_n"
+            _n=$((_n + 1))
+        done
+    ) | git -C "$_tmp" fast-import --quiet
+    _deep_head=$(git -C "$_tmp" rev-parse refs/heads/trace_deep_queue)
+    _deep_checkout="$_tmp/.git/trace-queue-deep"
+    check_shallow_queue "$_deep_checkout" "$_deep_head"
+    [ "$(git -C "$_deep_checkout" rev-parse --is-shallow-repository)" = false ]
+
     # Reverse the merge order. The stale declaration now survives unchanged
     # on the base and the PR removes its target.
     git -C "$_tmp" checkout -q -b reverse_merge "$_decl_sha"
@@ -685,6 +767,10 @@ while [ "$#" -gt 0 ]; do
     case "$1" in
         --github-event)
             MODE="github-event"
+            shift
+            ;;
+        --hydrate-merge-group)
+            HYDRATE_QUEUE_GRAPH=1
             shift
             ;;
         --range)

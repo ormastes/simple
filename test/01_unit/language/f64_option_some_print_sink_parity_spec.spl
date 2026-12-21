@@ -1,0 +1,97 @@
+# @tag: unit, language, jit, option, float
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_expr_builtin.rs
+"""Prevention spec for seed_jit_f64_option_some_print_sink_reads_raw_payload_as_value_2026-11-27.
+
+Runs a self-contained float-optional print and interpolation probe out of process
+under both strict Cranelift JIT (`SIMPLE_JIT_STRICT=1`) and interpreter via
+`std.spec.engine_probe.run_under_engine`, asserting exact output parity for
+`f64?` (`Some(0.1)`, `Some(1.0)`, `Some(NaN)`, `Some(-0.0)`, flat return, `None`)
+and `f32?` (`Some(0.1)`) across both direct `print x` and interpolation `"i={x}"`,
+plus `not err.contains("whole module dropped to the interpreter")` on strict JIT.
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{run_under_engine}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.io_runtime.{env_get, env_set, env_remove_process, file_write, file_delete, dir_create_all, dir_remove_all, getpid, time_now_unix_micros}
+
+fn _with_temp_probe(name: text, body: text) -> (text, text):
+    val dir = get_temp_dir() + "/f64_opt_print_parity_{getpid()}_{time_now_unix_micros()}"
+    val _ = dir_create_all(dir)
+    val path = dir + "/" + name + ".spl"
+    val _ = file_write(path, body)
+    (dir, path)
+
+fn _cleanup_probe(dir: text, path: text):
+    val _ = file_delete(path)
+    val _ = dir_remove_all(dir)
+
+fn _run_strict_jit(path: text) -> (text, text, i64):
+    val prev_strict = env_get("SIMPLE_JIT_STRICT") ?? ""
+    env_set("SIMPLE_JIT_STRICT", "1")
+    val res = run_under_engine(path, "jit")
+    if prev_strict == "":
+        val _ = env_remove_process("SIMPLE_JIT_STRICT")
+    else:
+        env_set("SIMPLE_JIT_STRICT", prev_strict)
+    res
+
+fn _probe_source() -> text:
+    """extern fn spl_bits_to_f64(bits: i64) -> f64
+
+fn flat_opt(x: f64) -> f64?:
+    return x
+
+fn main() -> i64:
+    val c: f64? = Some(0.1)
+    val one: f64? = Some(1.0)
+    val nn: f64? = Some(spl_bits_to_f64(9221120237041090565))
+    val nm: f64? = Some(spl_bits_to_f64(-9223372036854775808))
+    val fl: f64? = flat_opt(0.1)
+    val f: f32? = Some(0.1)
+    val n: f64? = None
+    print c
+    print "i={c}"
+    print one
+    print "i={one}"
+    print nn
+    print "i={nn}"
+    print nm
+    print "i={nm}"
+    print fl
+    print "i={fl}"
+    print f
+    print "i={f}"
+    print n
+    print "i={n}"
+    0
+"""
+
+fn _expected_output() -> text:
+    "Option::Some(0.1)\n" +
+    "i=Option::Some(0.1)\n" +
+    "Option::Some(1.0)\n" +
+    "i=Option::Some(1.0)\n" +
+    "Option::Some(NaN)\n" +
+    "i=Option::Some(NaN)\n" +
+    "Option::Some(-0.0)\n" +
+    "i=Option::Some(-0.0)\n" +
+    "Option::Some(0.1)\n" +
+    "i=Option::Some(0.1)\n" +
+    "Option::Some(0.1)\n" +
+    "i=Option::Some(0.1)\n" +
+    "Option::None\n" +
+    "i=Option::None"
+
+describe "f64? and f32? print/interpolation sink strict JIT parity":
+    it "matches interpreter output verbatim under strict JIT":
+        val (dir, path) = _with_temp_probe("parity", _probe_source())
+        val (jit_out, jit_err, jit_rc) = _run_strict_jit(path)
+        val (int_out, int_err, int_rc) = run_under_engine(path, "interpreter")
+        _cleanup_probe(dir, path)
+        expect(jit_rc).to_equal(0)
+        expect(int_rc).to_equal(0)
+        expect(jit_err.contains("whole module dropped to the interpreter")).to_equal(false)
+        expect(jit_out.trim()).to_equal(_expected_output())
+        expect(int_out.trim()).to_equal(_expected_output())
+        expect(jit_out.trim()).to_equal(int_out.trim())

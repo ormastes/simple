@@ -1,7 +1,7 @@
 # Parameter named `interface` is rejected as a common mistake
 
 **Filed:** 2026-12-12 (seed redeploy review)
-**Status:** verification_pending (source fixed 2026-12-12; awaits seed redeploy)
+**Status:** CLOSED (P3)
 **Area:** parser common-mistake detector / stdlib
 
 `src/lib/nogc_sync_mut/io/linux_installed_supervisor_abi_v1.spl:32` uses
@@ -48,3 +48,14 @@ positive Identifier lookahead -- the same principle the `namespace` and
 - Not verified end to end: no seed binary was rebuilt/deployed, so the
   "zero `Replace 'interface'` lines in a native-build log" check waits for the
   next seed redeploy.
+
+## Wave J Lane J3 Closure (2026-12-21, `wave-j3-p3-tip-seed-cu015`)
+
+- **Status:** `CLOSED (P3)` (`fixed`, `allowed_common_global`, `source_sha=f1b0aa8e16fa23995841a4e31bf532fc81039c9a`, `<tip-seed> sha256=c72b931ea488489cc2d7e59a71ba7650acdd5d572a24d64ab5dee90f9a16fc0e`).
+- `<tip-seed> check src/lib/nogc_sync_mut/io/linux_installed_supervisor_abi_v1.spl` exits `rc=0` with zero `'Replace interface with trait'` diagnostics.
+- `SIMPLE_EXECUTION_MODE=interpreter <tip-seed> run src/lib/nogc_sync_mut/io/linux_installed_supervisor_abi_v1.spl` exits `rc=0` with zero `'Replace interface with trait'` diagnostics.
+- Standalone `test_iface(path, interface, member)` prints `60` (`rc=0`) on both interpreter and strict JIT (`SIMPLE_JIT_STRICT=1`).
+- Reproducer: `test/01_unit/compiler/parser/common_mistake_interface_identifier_spec.spl` (`4/4 PASS`, `rc=0`).
+- Prevention: `test/01_unit/compiler/parser/common_mistake_error_hint_spec.spl` (`11/11 PASS`, `rc=0`).
+- Historical Dec 5 seed fail receipt `rcpt_w3a_b5_seed_repro_20261219` marked `stale` (superseded by `rcpt_j3_b3_seed_e2e_20261221`).
+- Evidence: [doc/08_tracking/evidence/wave_j3_p3_tip_seed_cu015_2026-12-21.md](../evidence/wave_j3_p3_tip_seed_cu015_2026-12-21.md).
