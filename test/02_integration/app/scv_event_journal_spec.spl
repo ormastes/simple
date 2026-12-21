@@ -20,6 +20,7 @@ use app.io.mod (file_exists, file_read, file_write, file_delete, dir_create, dir
 
 use compiler.driver.scv.store.{scv_init_repo}
 use compiler.driver.scv.journal.{scv_event_batch_record, scv_event_batch_commit, scv_event_batch_replay, scv_event_batch_is_committed, scv_event_batch_pending_path, scv_journal_events_path, scv_event_log, scv_journal_record_event}
+use std.common.crypto.sha256.{sha256_text}
 use std.nogc_sync_mut.io.time_ops.{current_time_ms}
 use std.nogc_sync_mut.env.platform.{get_temp_dir}
 
@@ -281,6 +282,32 @@ describe "scv event journal integration (E-03)":
         dir_remove_all(legacy_marker_root)
         dir_remove_all(legacy_root)
         dir_remove_all(path_root)
+
+    it "rejects seals with non-numeric or mismatched count and utc fields":
+        step("Write pending row and seals with matching payload hash but bad count/utc")
+        val root = _repo("bad-seal-numbers")
+        val pending = "kind=created path=a.txt related=\n"
+        val payload = sha256_text("simple-scv-event-batch-v1\n" + pending)
+        val batch_dir = "{root}/.scv/journal/event_batches"
+
+        expect(scv_event_batch_record(root, "bc1", "created", "a.txt", "")).to_equal(true)
+        expect(file_write("{batch_dir}/bc1.sealed", "SCV-EVENT-BATCH-V1 op=bc1 payload={payload} count=abc utc=1\n")).to_equal(true)
+        expect(scv_event_batch_commit(root, "bc1")).to_equal(false)
+
+        expect(scv_event_batch_record(root, "bu1", "created", "a.txt", "")).to_equal(true)
+        expect(file_write("{batch_dir}/bu1.sealed", "SCV-EVENT-BATCH-V1 op=bu1 payload={payload} count=1 utc=xyz\n")).to_equal(true)
+        expect(scv_event_batch_commit(root, "bu1")).to_equal(false)
+
+        expect(scv_event_batch_record(root, "bm1", "created", "a.txt", "")).to_equal(true)
+        expect(file_write("{batch_dir}/bm1.sealed", "SCV-EVENT-BATCH-V1 op=bm1 payload={payload} count=2 utc=1\n")).to_equal(true)
+        expect(scv_event_batch_commit(root, "bm1")).to_equal(false)
+
+        expect(scv_event_batch_record(root, "ok1", "created", "a.txt", "")).to_equal(true)
+        expect(scv_event_batch_commit(root, "ok1")).to_equal(true)
+        expect(file_exists(scv_event_batch_pending_path(root, "ok1"))).to_equal(false)
+        expect(scv_event_batch_is_committed(root, "ok1")).to_equal(true)
+        expect(_events_lines(root)).to_equal(1)
+        dir_remove_all(root)
 
     it "refuses a symlinked pending leaf without following or deleting its target":
         if _skip_without_symlinks("refuses a symlinked pending leaf without following or deleting its target"):
