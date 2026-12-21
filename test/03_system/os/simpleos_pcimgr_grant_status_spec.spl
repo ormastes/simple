@@ -1,0 +1,26 @@
+"""Prevention: boot-critical NVMe grant must not cross a Result<DeviceGrant>.
+
+In the seed-built x86_64 desktop kernel the caller of
+pcimgr_grant_device(...) -> Result<DeviceGrant, text> got the right tag but
+a corrupt Ok payload (bar0_cap=36, bar0_phys=0) while pcimgr had
+granted bar0_phys=0xC000000000. pcimgr now records the grant and the boot
+VFS path reads it through the scalar status form
+(bug simpleos_x86_64_desktop_degraded_no_disk_2026-12-21).
+"""
+
+use std.io_runtime.{file_read}
+use std.spec.*
+
+describe "SimpleOS pcimgr scalar grant status":
+    it "exposes the status form and keeps the Result wrapper on top of it":
+        val pcimgr = file_read("src/os/services/pcimgr/pcimgr.spl")
+        expect(pcimgr).to_contain("fn pcimgr_grant_device_status(dev_idx: u64, requester_task: u64) -> i64:")
+        expect(pcimgr).to_contain("fn pcimgr_last_grant() -> DeviceGrant:")
+        expect(pcimgr).to_contain("if pcimgr_grant_device_status(dev_idx, requester_task) != 0:")
+        expect(pcimgr).to_contain("g_pcimgr_last_grant = DeviceGrant(")
+
+    it "uses the status form in the pure-NVMe boot mount":
+        val vfs = file_read("src/os/services/vfs/vfs_boot_state.spl")
+        expect(vfs).to_contain("if pcimgr_grant_device_status(nvme_idx, 0) != 0:")
+        expect(vfs).to_contain("val grant = pcimgr_last_grant()")
+        expect(vfs.contains("val grant_result = pcimgr_grant_device(nvme_idx, 0)")).to_equal(false)
