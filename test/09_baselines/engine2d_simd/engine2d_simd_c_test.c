@@ -24,6 +24,7 @@
 #include <string.h>
 #include "engine2d_simd_blend_reference.h"
 #include "runtime_simd_dispatch.c"
+#include "engine2d_simd_test_array.h"
 
 /* -------------------------------------------------------------------------
  * Independent scalar references (the "spec"). Do NOT use the kernel helpers.
