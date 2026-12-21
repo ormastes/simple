@@ -20,16 +20,21 @@ const OBJECT = 'firmware.o';
 const LOG = 'compiler.log';
 const FIRMWARE_STAGE = 'src/firmware';
 const ENTRY = `${FIRMWARE_STAGE}/nvme_fw_minimal_root.spl`;
-const NAND_PROFILE = 'nand-direct';
-const NAND_TASK = 'nvme-rv32-nand-direct';
-const NAND_GENERATOR = FIRMWARE + '/build.shs';
-const NAND_START = FIRMWARE + '/direct_start.S';
-const NAND_LINKER = 'examples/09_embedded/fpga_riscv/rtl/nvme_fw_rv32_bram.ld';
-const NAND_ENTRY = FIRMWARE_STAGE + '/nvme_fw_direct_entry.spl';
+const DIRECT_PROFILES = {
+    nand: { name: 'nand-direct', task: 'nvme-rv32-nand-direct', worker: 'worker-nand', defines: [] },
+    service: { name: 'resident-service', task: 'nvme-rv32-resident-service', worker: 'worker-service',
+        defines: ['-DNVME_RV32_SERVICE=1'] },
+    'qemu-host': { name: 'qemu-host', task: 'nvme-rv32-qemu-host', worker: 'worker-qemu-host',
+        defines: ['-DNVME_RV32_SERVICE=1', '-DNVME_RV32_QEMU_HOST=1'] },
+};
+const DIRECT_GENERATOR = FIRMWARE + '/build.shs';
+const DIRECT_START = FIRMWARE + '/direct_start.S';
+const DIRECT_LINKER = 'examples/09_embedded/fpga_riscv/rtl/nvme_fw_rv32_bram.ld';
+const DIRECT_ENTRY = FIRMWARE_STAGE + '/nvme_fw_direct_entry.spl';
 const START_OBJECT = 'firmware-start.o';
 const EXECUTABLE = 'firmware.elf';
-const NAND_EXECUTION_PINS = ['clang', 'objcopy', 'nm', 'builtins'];
-const NAND_GENERATION_PINS = ['shell', 'sed'];
+const DIRECT_EXECUTION_PINS = ['clang', 'objcopy', 'nm', 'builtins'];
+const DIRECT_GENERATION_PINS = ['shell', 'sed'];
 const NAND_SIMULATION_PINS = ['ghdl', 'readobj', 'awk', 'timeout-tool'];
 const NAND_SIMULATION = 'scripts/check/rv32-nand-simulation.cjs';
 const WINDOWS = process.platform === 'win32';
@@ -84,7 +89,7 @@ function lines(data) {
 }
 
 function compilerReceipt(log, root, entry = ENTRY) {
-    requireThat(entry === ENTRY || entry === NAND_ENTRY, 'unknown managed RV32 entry');
+    requireThat(entry === ENTRY || entry === DIRECT_ENTRY, 'unknown managed RV32 entry');
     const records = lines(log).map(line => line.replaceAll('\\', '/'));
     requireThat(records.some(line => /^\[file-worker\] workers=[1-9][0-9]* /.test(line)),
         'compiler did not report a file-to-object worker pool');
@@ -110,7 +115,7 @@ function verifyElf(data, expectedKind = 1) {
     'ELF section table is missing or truncated');
 }
 
-function verifyNandElf(data, symbols) {
+function verifyNandElf(data, symbols, requireService = false) {
     verifyElf(data, 2);
     const base = 0x80000000;
     const limit = 0x80010000;
@@ -121,6 +126,7 @@ function verifyNandElf(data, symbols) {
     requireThat(phoff >= 52 && phsize === 32 && phcount > 0 &&
         phoff <= data.length - phsize * phcount, 'NAND ELF program header is missing or truncated');
     let entryLoaded = false;
+    const loadRanges = [];
     for (let i = 0; i < phcount; i++) {
         const offset = phoff + i * phsize;
         if (data.readUInt32LE(offset) !== 1) continue;
@@ -132,12 +138,14 @@ function verifyNandElf(data, symbols) {
         requireThat(memoryBytes > 0 && address === physical && address >= base &&
             address + memoryBytes <= limit && fileBytes <= memoryBytes &&
             fileOffset <= data.length - fileBytes, 'NAND ELF load segment is outside its BRAM image');
-        if ((data.readUInt32LE(offset + 24) & 1) && address === base && fileBytes > 0) entryLoaded = true;
+        const flags = data.readUInt32LE(offset + 24);
+        if ((flags & 1) && address === base && fileBytes > 0) entryLoaded = true;
+        if (requireService) loadRanges.push({ address, fileBytes, memoryBytes, flags });
     }
     requireThat(entryLoaded, 'NAND ELF reset entry is not in executable file-backed BRAM');
-    const symbol = name => {
+    const symbol = (name, kind) => {
         const matches = lines(symbols).map(row => row.split(/\s+/)).filter(fields => fields[0] === name);
-        requireThat(matches.length === 1 && /^[0-9a-fA-F]{8}$/.test(matches[0][2] ?? ''),
+        requireThat(matches.length === 1 && (!kind || matches[0][1] === kind) && /^[0-9a-fA-F]{8}$/.test(matches[0][2] ?? ''),
             'missing, duplicate or malformed NAND ELF symbol: ' + name);
         return Number.parseInt(matches[0][2], 16);
     };
@@ -149,38 +157,65 @@ function verifyNandElf(data, symbols) {
     requireThat(nandStart >= base && nandStart % 16 === 0 && nandEnd - nandStart === 256 &&
         nandEnd <= stackBottom && stackBottom % 16 === 0 && stackTop - stackBottom === 8192 &&
         stackTop <= limit, 'NAND RAM or stack is outside the expected BRAM layout');
+    if (requireService) {
+        const service = symbol('nvme_fw_rv32_service_once', 'T');
+        requireThat(service < nandStart &&
+            loadRanges.some(load => (load.flags & 1) && load.address <= service && service + 2 <= load.address + load.fileBytes),
+        'RV32 service entry is not in file-backed executable memory');
+        requireThat(loadRanges.some(load => (load.flags & 2) && load.address <= nandStart && nandEnd <= load.address + load.memoryBytes),
+            'RV32 service NAND RAM is not in writable mapped memory');
+    }
     return { nandRamStart: nandStart };
 }
 
-function firmwareMembers(nand) {
-    return nand ? [ARCHIVE, OBJECT, LOG, START_OBJECT, EXECUTABLE] : [ARCHIVE, OBJECT, LOG];
+function firmwareMembers(direct) {
+    return direct ? [ARCHIVE, OBJECT, LOG, START_OBJECT, EXECUTABLE] : [ARCHIVE, OBJECT, LOG];
 }
 
-function linkNand(root, paths, args) {
-    const start = pinned(path.join(root, NAND_START), args['startup-sha']);
-    const script = pinned(path.join(root, NAND_LINKER), args['script-sha']);
+function directStartupArgs(profile, start, output) {
+    return ['--no-default-config', '--target=riscv32-unknown-elf', '-march=rv32imac', '-mabi=ilp32',
+        ...profile.defines, '-c', start, '-o', output];
+}
+
+function verifyDirectStartupReceipt(log, profile, compiler) {
+    const label = '[rv32-direct-startup] ';
+    const rows = lines(log).filter(line => line.startsWith(label));
+    requireThat(rows.length === 1, 'missing or duplicate RV32 startup command receipt');
+    const command = JSON.parse(rows[0].slice(label.length));
+    requireThat(Array.isArray(command) && command.length >= 7 && command.every(argument => typeof argument === 'string'),
+        'invalid RV32 startup command receipt');
+    const start = command.at(-3);
+    const output = command.at(-1);
+    requireThat((!compiler || command[0] === compiler) && portable(start).endsWith('/' + DIRECT_START) && portable(output).endsWith('/' + START_OBJECT) &&
+        JSON.stringify(command.slice(1)) === JSON.stringify(directStartupArgs(profile, start, output)),
+    'RV32 startup receipt does not match the selected profile or canonical assembly');
+}
+
+function linkDirectFirmware(root, paths, args, profile) {
+    const start = pinned(path.join(root, DIRECT_START), args['startup-sha']);
+    const script = pinned(path.join(root, DIRECT_LINKER), args['script-sha']);
     const startObject = path.join(root, START_OBJECT);
     const linkObject = path.join(root, 'firmware-link.o');
     const final = path.join(root, EXECUTABLE);
     for (const output of [startObject, linkObject, final]) {
-        requireThat(!statIfPresent(output), 'NAND startup or link result already exists');
+        requireThat(!statIfPresent(output), 'RV32 startup or link result already exists');
     }
     verifyNativeArchive(fs.readFileSync(paths.builtins));
-    const compile = [paths.clang, '--no-default-config', '--target=riscv32-unknown-elf', '-march=rv32imac', '-mabi=ilp32',
-        '-c', start, '-o', startObject];
+    const compile = [paths.clang, ...directStartupArgs(profile, start, startObject)];
     const rename = [paths.objcopy, '--redefine-sym', '_start=__simple_unused_start', path.join(root, OBJECT), linkObject];
     const link = [paths.linker, '-flavor', 'gnu', '-m', 'elf32lriscv', '-T', script, '--no-relax',
         '--gc-sections', '-o', final, startObject, linkObject, paths.builtins];
     const temporary = path.join(root, '.builder-cache', 'temp');
     fs.mkdirSync(temporary, { recursive: true });
     requireThat(statIfPresent(temporary)?.isDirectory() && fs.realpathSync(temporary) === temporary,
-        'NAND link tools require an attempt-private temporary directory');
+        'RV32 link tools require an attempt-private temporary directory');
     const env = { LC_ALL: 'C', TMPDIR: temporary, TEMP: temporary, TMP: temporary };
     if (WINDOWS) env.SystemRoot = process.env.SystemRoot || 'C:/Windows';
     const fd = fs.openSync(path.join(root, LOG), 'a');
     try {
         for (const argv of [compile, rename, link]) {
-            fs.writeSync(fd, 'NAND build: ' + JSON.stringify(argv) + '\n');
+            const label = argv === compile ? '[rv32-direct-startup] ' : '[rv32-direct-link] ';
+            fs.writeSync(fd, label + JSON.stringify(argv) + '\n');
             checked(argv, { env, stdio: ['ignore', fd, fd] });
         }
     } finally {
@@ -188,7 +223,8 @@ function linkNand(root, paths, args) {
     }
     verifyElf(fs.readFileSync(regular(startObject)));
     verifyElf(fs.readFileSync(regular(linkObject)));
-    verifyNandElf(fs.readFileSync(regular(final)), checked([paths.nm, '--defined-only', '--format=posix', final]));
+    verifyNandElf(fs.readFileSync(regular(final)), checked([paths.nm, '--defined-only', '--format=posix', final]),
+        profile !== DIRECT_PROFILES.nand);
     pinned(start, args['startup-sha']);
     pinned(script, args['script-sha']);
 }
@@ -218,18 +254,18 @@ function archiveTools() {
     return { archiver: tar || resolveExecutable('zip'), extractor: tar || resolveExecutable('unzip') };
 }
 
-function createArchive(root, archiver, nand = false) {
+function createArchive(root, archiver, direct = false) {
     requireThat(!statIfPresent(path.join(root, BUNDLE)), 'stale firmware evidence archive');
     const flags = WINDOWS ? ['-a', '-cf'] : ['-q'];
-    checked([archiver, ...flags, BUNDLE, ...firmwareMembers(nand)], { cwd: root, env: archiveEnvironment(), stdio: 'inherit' });
+    checked([archiver, ...flags, BUNDLE, ...firmwareMembers(direct)], { cwd: root, env: archiveEnvironment(), stdio: 'inherit' });
 }
 
-function readArchive(bundle, extractor, nand = false) {
+function readArchive(bundle, extractor, direct = false) {
     const env = archiveEnvironment();
     const listFlags = WINDOWS ? ['-tf'] : ['-Z1'];
     const extractFlags = WINDOWS ? ['-xOf'] : ['-p'];
     const names = lines(checked([extractor, ...listFlags, bundle], { env })).sort();
-    const expected = firmwareMembers(nand);
+    const expected = firmwareMembers(direct);
     requireThat(JSON.stringify(names) === JSON.stringify([...expected].sort()),
         'unexpected compiled bundle layout');
     return expected.map(name => checked([extractor, ...extractFlags, bundle, name], { env }));
@@ -255,7 +291,8 @@ function combineArchive(linker, archive, output, log) {
     verifyElf(fs.readFileSync(regular(output)));
 }
 
-function runWorker(args, nand = false) {
+function runWorker(args, profile) {
+    const direct = profile !== undefined;
     checkEnvironment();
     const root = fs.realpathSync(process.cwd());
     const caches = path.join(root, '.builder-cache');
@@ -263,7 +300,7 @@ function runWorker(args, nand = false) {
     requireThat(path.resolve(process.env.SIMPLE_NATIVE_BUILD_CACHE_DIR ?? '') === cache,
         'worker must receive the private BuildRunner cache');
     requireThat(args.compiler === COMPILER, 'compiler must be staged inside the worker');
-    const paths = Object.fromEntries([...EXECUTION_PINS, 'archiver', ...(nand ? NAND_EXECUTION_PINS : [])].map(key => [key, pinned(args[key], args[`${key}-sha`])]));
+    const paths = Object.fromEntries([...EXECUTION_PINS, 'archiver', ...(direct ? DIRECT_EXECUTION_PINS : [])].map(key => [key, pinned(args[key], args[`${key}-sha`])]));
     const runtime = args.runtime;
     requireThat(path.isAbsolute(runtime) && statIfPresent(runtime)?.isDirectory(),
         'runtime authority must be an absolute directory');
@@ -286,11 +323,16 @@ function runWorker(args, nand = false) {
     const output = path.join(root, OBJECT);
     const nativeArchive = path.join(root, ARCHIVE);
     requireThat(!statIfPresent(nativeArchive) && !statIfPresent(output), 'compiler output already exists');
-    const entry = path.join(root, nand ? NAND_ENTRY : ENTRY);
+    const entry = path.join(root, direct ? DIRECT_ENTRY : ENTRY);
+    if (direct) {
+        requireThat(/^[0-9a-f]{40}$/.test(args['source-revision']) && /^[0-9a-f]{40}$/.test(args['source-tree']),
+            'managed firmware source revision and tree identities are required');
+        pinned(entry, args['entry-sha']);
+    }
     const argv = [paths.compiler, 'native-build', '--refresh-source-authority', '--backend', 'llvm', '--file-workers',
         '--source', path.dirname(entry), '--entry', entry, '--entry-closure',
         '--target', TARGET, '--emit-archive', '--cache-dir', cache, '-o', nativeArchive];
-    if (nand) argv.push('--linker-script', pinned(path.join(root, NAND_LINKER), args['script-sha']));
+    if (direct) argv.push('--linker-script', pinned(path.join(root, DIRECT_LINKER), args['script-sha']));
     const fd = fs.openSync(path.join(root, LOG), 'wx');
     let result;
     try {
@@ -301,15 +343,19 @@ function runWorker(args, nand = false) {
     const report = fs.readFileSync(path.join(root, LOG));
     if (result.status !== 0) process.stderr.write(report.subarray(Math.max(0, report.length - 8192)));
     requireThat(result.status === 0, `compiler failed (${result.status ?? result.signal})`);
-    compilerReceipt(report, root, nand ? NAND_ENTRY : ENTRY);
+    compilerReceipt(report, root, direct ? DIRECT_ENTRY : ENTRY);
     combineArchive(paths.linker, nativeArchive, output, path.join(root, LOG));
-    if (nand) linkNand(root, paths, args);
+    if (direct) {
+        linkDirectFirmware(root, paths, args, profile);
+        verifyDirectStartupReceipt(fs.readFileSync(path.join(root, LOG)), profile, paths.clang);
+        pinned(entry, args['entry-sha']);
+    }
     for (const [key, filename] of Object.entries(paths)) pinned(filename, args[`${key}-sha`]);
-    createArchive(root, paths.archiver, nand);
+    createArchive(root, paths.archiver, direct);
 }
 
-function generatedSources(source, nand = false) {
-    const entry = path.basename(nand ? NAND_ENTRY : ENTRY);
+function generatedSources(source, direct = false) {
+    const entry = path.basename(direct ? DIRECT_ENTRY : ENTRY);
     return fs.readdirSync(source).filter(name => name.endsWith('.spl')).sort().map(name => {
         requireThat(name === entry || /^logic[A-Za-z0-9_]*\.spl$/.test(name),
             `unexpected generated firmware source: ${name}`);
@@ -317,11 +363,13 @@ function generatedSources(source, nand = false) {
     });
 }
 
-function sourceAuthority(checkout, delegated = false, nand = false) {
+function sourceAuthority(checkout, delegated = false, direct = false) {
     const git = resolveExecutable('git');
     const gitSha256 = sha256File(git);
     const query = (...args) => checked([git, '--no-replace-objects', '-C', checkout, ...args], { env: gitEnvironment() });
     const revision = query('rev-parse', '--verify', 'HEAD').toString('ascii').trim();
+    const tree = query('rev-parse', '--verify', revision + '^{tree}').toString('ascii').trim();
+    requireThat(/^[0-9a-f]{40}$/.test(revision) && /^[0-9a-f]{40}$/.test(tree), 'invalid recipe revision or tree identity');
     const firmware = query('ls-tree', '-rz', '--name-only', revision, '--', FIRMWARE).toString('utf8').split('\0')
         .filter(name => name.startsWith(`${FIRMWARE}/`) && /^logic[A-Za-z0-9_]*\.spl$/.test(name.slice(FIRMWARE.length + 1))).sort();
     const actual = fs.readdirSync(path.join(checkout, FIRMWARE)).filter(name => /^logic.*\.spl$/.test(name))
@@ -331,16 +379,17 @@ function sourceAuthority(checkout, delegated = false, nand = false) {
     const inventory = [SCRIPT, GIT_VERIFIER, GENERATOR, 'scripts/check/lib/require-self-hosted.shs',
         'src/os/kernel/arch/riscv32/linker.ld', ...firmware];
     if (delegated) inventory.push(CAPACITY_HELPER);
-    if (nand) inventory.push(NAND_GENERATOR, NAND_START, NAND_LINKER, FIRMWARE + '/entry.spl');
+    if (direct) inventory.push(DIRECT_GENERATOR, DIRECT_START, DIRECT_LINKER, FIRMWARE + '/entry.spl');
     verifyGitInputs({ checkout, revision, inventory, git, gitSha256, requireHead: true });
-    return { checkout, revision, inventory, git, gitSha256, requireHead: true };
+    return { checkout, revision, tree, inventory, git, gitSha256, requireHead: true };
 }
 
-function qualify(args, nand = false) {
+function qualify(args, profile) {
+    const direct = profile !== undefined;
     checkEnvironment();
     const roots = args['linux-delegated-cgroup'];
-    const authority = sourceAuthority(fs.realpathSync(process.cwd()), roots !== undefined, nand);
-    const simulate = nand && args.simulate;
+    const authority = sourceAuthority(fs.realpathSync(process.cwd()), roots !== undefined, direct);
+    const simulate = profile === DIRECT_PROFILES.nand && args.simulate;
     let simulation;
     if (simulate) {
         requireThat(process.platform === 'linux', 'managed NAND simulation requires Linux');
@@ -348,15 +397,15 @@ function qualify(args, nand = false) {
         simulation = require(path.join(authority.checkout, NAND_SIMULATION));
         verifyGitInputs({ ...authority, inventory: simulation.simulationInputs() });
     }
-    const task = nand ? NAND_TASK : TASK;
-    const entry = nand ? NAND_ENTRY : ENTRY;
-    const qualificationPins = nand ? [...QUALIFICATION_PINS, ...NAND_EXECUTION_PINS, ...NAND_GENERATION_PINS] : QUALIFICATION_PINS;
+    const task = profile?.task ?? TASK;
+    const entry = direct ? DIRECT_ENTRY : ENTRY;
+    const qualificationPins = direct ? [...QUALIFICATION_PINS, ...DIRECT_EXECUTION_PINS, ...DIRECT_GENERATION_PINS] : QUALIFICATION_PINS;
     const helper = path.join(authority.checkout, CAPACITY_HELPER);
     const helperDigest = roots === undefined ? undefined : sha256File(helper);
     const capacity = roots === undefined ? undefined : require(helper).delegatedCapacity(roots);
     const selectedPins = simulate ? [...qualificationPins, ...NAND_SIMULATION_PINS] : qualificationPins;
     const local = Object.fromEntries(selectedPins.map(key => [key, pinned(args[key], args[`${key}-sha`])]));
-    const nativeTools = ['ar', 'linker', ...(nand ? [...NAND_EXECUTION_PINS, ...NAND_GENERATION_PINS] : []),
+    const nativeTools = ['ar', 'linker', ...(direct ? [...DIRECT_EXECUTION_PINS, ...DIRECT_GENERATION_PINS] : []),
         ...(simulate ? NAND_SIMULATION_PINS : [])];
     requireThat(nativeTools.every(key => path.isAbsolute(args[key])),
         'native tool authorities must use absolute paths to the resolved regular binaries');
@@ -382,11 +431,11 @@ function qualify(args, nand = false) {
     const stage = path.join(work, 'source');
     // Full-CLI native admission always selects src as well as the explicit source root.
     const outputRoot = path.join(stage, FIRMWARE_STAGE);
-    const source = nand ? path.join(work, 'generated') : fs.realpathSync(args.source);
-    const nandLogic = nand ? authority.inventory.filter(name => name.startsWith(FIRMWARE + '/logic')) : [];
-    if (nand) {
+    const source = direct ? path.join(work, 'generated') : fs.realpathSync(args.source);
+    const directLogic = direct ? authority.inventory.filter(name => name.startsWith(FIRMWARE + '/logic')) : [];
+    if (direct) {
         const prepared = path.join(work, 'generator-source');
-        const inputs = [NAND_GENERATOR, FIRMWARE + '/entry.spl', ...nandLogic];
+        const inputs = [DIRECT_GENERATOR, FIRMWARE + '/entry.spl', ...directLogic];
         for (const name of inputs) {
             const destination = path.join(prepared, name);
             fs.mkdirSync(path.dirname(destination), { recursive: true });
@@ -399,17 +448,17 @@ function qualify(args, nand = false) {
             NVME_RV32_STAGE_SED: portable(local.sed),
         };
         if (WINDOWS) shellEnv.SystemRoot = process.env.SystemRoot || 'C:/Windows';
-        checked([local.shell, NAND_GENERATOR, '--managed-direct-inputs', portable(source)],
+        checked([local.shell, DIRECT_GENERATOR, '--managed-direct-inputs', portable(source), profile.name],
             { cwd: prepared, env: shellEnv, stdio: 'inherit' });
         verifyGitInputs({ ...authority, stage: prepared, inventory: inputs });
     }
     fs.mkdirSync(outputRoot, { recursive: true });
-    const generated = generatedSources(source, nand);
-    if (nand) {
-        const expected = nandLogic.filter(name => !name.endsWith('/logic_check.spl')).map(name => path.basename(name));
+    const generated = generatedSources(source, direct);
+    if (direct) {
+        const expected = directLogic.filter(name => !name.endsWith('/logic_check.spl')).map(name => path.basename(name));
         expected.push(path.basename(entry));
         requireThat(JSON.stringify(generated.map(([name]) => name)) === JSON.stringify(expected.sort()),
-            'generated full NAND source inventory does not match the admitted source revision');
+            'generated direct firmware source inventory does not match the admitted source revision');
     }
     requireThat(generated.some(([name]) => name === path.basename(entry)), 'generated firmware entry is missing');
     for (const [name, digest] of generated) {
@@ -417,21 +466,21 @@ function qualify(args, nand = false) {
         fs.copyFileSync(path.join(source, name), destination, fs.constants.COPYFILE_EXCL);
         pinned(destination, digest);
     }
-    const nandLinkInputs = [];
-    if (nand) {
-        for (const name of [NAND_START, NAND_LINKER]) {
+    const directLinkInputs = [];
+    if (direct) {
+        for (const name of [DIRECT_START, DIRECT_LINKER]) {
             const filename = path.join(stage, name);
             fs.mkdirSync(path.dirname(filename), { recursive: true });
             fs.copyFileSync(path.join(authority.checkout, name), filename, fs.constants.COPYFILE_EXCL);
-            nandLinkInputs.push([name, sha256File(regular(filename))]);
+            directLinkInputs.push([name, sha256File(regular(filename))]);
         }
     }
     fs.mkdirSync(path.join(stage, 'scripts/check'), { recursive: true });
     for (const name of [SCRIPT, GIT_VERIFIER]) fs.copyFileSync(path.join(authority.checkout, name), path.join(stage, name));
-    verifyGitInputs({ ...authority, stage, inventory: [SCRIPT, GIT_VERIFIER, ...nandLinkInputs.map(([name]) => name)] });
+    verifyGitInputs({ ...authority, stage, inventory: [SCRIPT, GIT_VERIFIER, ...directLinkInputs.map(([name]) => name)] });
     fs.copyFileSync(local.compiler, path.join(stage, COMPILER));
     const inventory = [SCRIPT, GIT_VERIFIER, COMPILER, ...generated.map(([name]) => `${FIRMWARE_STAGE}/${name}`),
-        ...nandLinkInputs.map(([name]) => name)].sort();
+        ...directLinkInputs.map(([name]) => name)].sort();
     fs.writeFileSync(path.join(stage, 'inputs.txt'), `${inventory.join('\n')}\n`, { flag: 'wx' });
     fs.writeFileSync(path.join(stage, 'links.txt'), '', { flag: 'wx' });
     const manifest = path.join(work, 'job.sdn');
@@ -439,11 +488,15 @@ function qualify(args, nand = false) {
     const published = path.join(work, 'published');
     fs.mkdirSync(state);
     fs.mkdirSync(published);
-    const workerArgs = [SCRIPT, nand ? 'worker-nand' : 'worker', '--compiler', COMPILER, '--compiler-sha', args['compiler-sha'],
+    const workerArgs = [SCRIPT, profile?.worker ?? 'worker', '--compiler', COMPILER, '--compiler-sha', args['compiler-sha'],
         '--runtime', path.resolve(args.runtime), '--archiver', archive.archiver, '--archiver-sha', sha256File(archive.archiver)];
-    const workerTools = ['tools', 'snapshot', 'ar', 'linker', ...(nand ? NAND_EXECUTION_PINS : [])];
+    const workerTools = ['tools', 'snapshot', 'ar', 'linker', ...(direct ? DIRECT_EXECUTION_PINS : [])];
     for (const key of workerTools) workerArgs.push(`--${key}`, local[key], `--${key}-sha`, args[`${key}-sha`]);
-    if (nand) workerArgs.push('--startup-sha', nandLinkInputs[0][1], '--script-sha', nandLinkInputs[1][1]);
+    if (direct) {
+        const entryDigest = generated.find(([name]) => name === path.basename(entry))[1];
+        workerArgs.push('--startup-sha', directLinkInputs[0][1], '--script-sha', directLinkInputs[1][1],
+            '--source-revision', authority.revision, '--source-tree', authority.tree, '--entry-sha', entryDigest);
+    }
     checked([local.writer, '--job-from-inventory', portable(local.template), portable(node), portable(stage), task, 'native', BUNDLE, 'inputs.txt',
         '--memory-limit-bytes', args['memory-bytes'], '--links-inventory', 'links.txt', '--work-timeout-ms',
         String(Number(args['timeout-seconds']) * 1000), '--manifest', portable(manifest), '--', ...workerArgs], { stdio: 'inherit' });
@@ -458,14 +511,16 @@ function qualify(args, nand = false) {
     const bundle = regular(path.join(published, BUNDLE));
     const receipt = path.join(state, 'receipts', `${task}.sdn`);
     verifyReceipt(receipt, bundle, task);
-    const [nativeArchive, obj, log, ...nandArtifacts] = readArchive(bundle, archive.extractor, nand);
-    let nandLayout;
-    if (nand) {
-        const [startupObject, executable] = nandArtifacts;
+    const [nativeArchive, obj, log, ...directArtifacts] = readArchive(bundle, archive.extractor, direct);
+    let firmwareLayout;
+    if (direct) {
+        const [startupObject, executable] = directArtifacts;
         verifyElf(startupObject);
-        const retained = path.join(work, 'verified-nand.elf');
+        const retained = path.join(work, profile === DIRECT_PROFILES.nand ? 'verified-nand.elf' : 'verified-' + profile.name + '.elf');
         fs.writeFileSync(retained, executable, { flag: 'wx' });
-        nandLayout = verifyNandElf(executable, checked([local.nm, '--defined-only', '--format=posix', retained]));
+        firmwareLayout = verifyNandElf(executable, checked([local.nm, '--defined-only', '--format=posix', retained]),
+            profile !== DIRECT_PROFILES.nand);
+        verifyDirectStartupReceipt(log, profile, local.clang);
     }
     verifyNativeArchive(nativeArchive);
     verifyElf(obj);
@@ -473,10 +528,11 @@ function qualify(args, nand = false) {
     fs.writeFileSync(path.join(work, LOG), log, { flag: 'wx' });
     for (const [key, filename] of Object.entries(local)) pinned(filename, args[`${key}-sha`]);
     for (const [, filename, digest] of hostPins) pinned(filename, digest);
-    const current = sourceAuthority(authority.checkout, !!capacity, nand);
-    requireThat(current.revision === authority.revision && current.gitSha256 === authority.gitSha256 && current.git === authority.git,
+    const current = sourceAuthority(authority.checkout, !!capacity, direct);
+    requireThat(current.revision === authority.revision && current.tree === authority.tree &&
+        current.gitSha256 === authority.gitSha256 && current.git === authority.git,
         'recipe source or Git authority changed while the managed task ran');
-    requireThat(JSON.stringify(generated) === JSON.stringify(generatedSources(source, nand)),
+    requireThat(JSON.stringify(generated) === JSON.stringify(generatedSources(source, direct)),
         'generated source changed while the managed task ran');
     pinned(manifest, manifestDigest);
     const capacityFields = [];
@@ -488,11 +544,12 @@ function qualify(args, nand = false) {
     }
     const fields = [
         `recipe_source_sha: "${authority.revision}"`, `target: "${TARGET}"`, 'backend: "llvm"',
-        ...(nand ? [
-            `profile: "${NAND_PROFILE}"`, `entry: "${NAND_ENTRY}"`,
-            `startup_asm_sha256: "${nandLinkInputs[0][1]}"`, `linker_script_sha256: "${nandLinkInputs[1][1]}"`,
-            `startup_object_sha256: "${createHash('sha256').update(nandArtifacts[0]).digest('hex')}"`,
-            `linked_elf_sha256: "${createHash('sha256').update(nandArtifacts[1]).digest('hex')}"`,
+        ...(direct ? [
+            `profile: "${profile.name}"`, `entry: "${entry}"`, `recipe_tree_sha: "${authority.tree}"`,
+            `startup_defines: "${profile.defines.join(' ')}"`,
+            `startup_asm_sha256: "${directLinkInputs[0][1]}"`, `linker_script_sha256: "${directLinkInputs[1][1]}"`,
+            `startup_object_sha256: "${createHash('sha256').update(directArtifacts[0]).digest('hex')}"`,
+            `linked_elf_sha256: "${createHash('sha256').update(directArtifacts[1]).digest('hex')}"`,
         ] : [`section_limit: "${args['section-limit']}"`, `real_sections: ${args['real-sections']}`]),
         ...qualificationPins.map(key => `${key}_sha256: "${args[`${key}-sha`]}"`),
         ...hostPins.concat([['git', authority.git, authority.gitSha256]]).map(([name, , digest]) => `${name}_sha256: "${digest}"`),
@@ -503,8 +560,8 @@ function qualify(args, nand = false) {
     ];
     const qualification = path.join(work, 'qualification.sdn');
     fs.writeFileSync(qualification, `${fields.join('\n')}\n`, { flag: 'wx' });
-    fs.writeFileSync(args.output, nand ? nandArtifacts[1] : obj, { flag: 'wx' });
-    console.log(`managed RV32 ${nand ? NAND_PROFILE + " ELF" : "object"} verified: ${work}`);
+    fs.writeFileSync(args.output, direct ? directArtifacts[1] : obj, { flag: 'wx' });
+    console.log(`managed RV32 ${profile ? profile.name + " ELF" : "object"} verified: ${work}`);
     if (simulate) {
         const approved = {
             qualification: qualification,
@@ -515,9 +572,9 @@ function qualify(args, nand = false) {
             compiler_log: path.join(work, LOG),
         };
         const approvedDigests = Object.fromEntries(Object.entries(approved).map(([key, file]) => [key, sha256File(regular(file))]));
-        const executable = nandArtifacts[1];
+        const executable = directArtifacts[1];
         const expectedElfSha256 = createHash('sha256').update(executable).digest('hex');
-        const expectedAxiTraceBase = 0x10000000 + (nandLayout.nandRamStart - 0x80000000);
+        const expectedAxiTraceBase = 0x10000000 + (firmwareLayout.nandRamStart - 0x80000000);
         const result = simulation.runNandSimulations({ authority, work, executable, expectedElfSha256,
             expectedAxiTraceBase, toolAuthority: simulationTools, ghdlRuntime });
         for (const [key, file] of Object.entries(approved)) pinned(file, approvedDigests[key]);
@@ -537,21 +594,24 @@ function main([mode, ...argv]) {
         fs.writeFileSync(argv[1], `linked_elf_sha256: "${sha256File(elf)}"\n`, { flag: 'wx' });
         return;
     }
-    const nand = mode === 'qualify-nand' || mode === 'worker-nand';
-    const worker = mode === 'worker' || mode === 'worker-nand';
-    requireThat(nand || worker || mode === 'qualify',
-        'usage: check-nvme-rv32-managed.cjs qualify|worker|qualify-nand|worker-nand|verify-linked');
+    const match = /^(qualify|worker)-(nand|service|qemu-host)$/.exec(mode ?? '');
+    const profile = match ? DIRECT_PROFILES[match[2]] : undefined;
+    const direct = profile !== undefined;
+    const worker = mode === 'worker' || match?.[1] === 'worker';
+    const allowSimulation = profile === DIRECT_PROFILES.nand && !worker;
+    requireThat(direct || worker || mode === 'qualify',
+        'usage: check-nvme-rv32-managed.cjs qualify|worker|qualify-nand|worker-nand|qualify-service|worker-service|qualify-qemu-host|worker-qemu-host|verify-linked');
     const pins = worker ? [...EXECUTION_PINS, 'archiver'] : [...QUALIFICATION_PINS];
-    if (nand) pins.push(...NAND_EXECUTION_PINS, ...(worker ? [] : NAND_GENERATION_PINS));
+    if (direct) pins.push(...DIRECT_EXECUTION_PINS, ...(worker ? [] : DIRECT_GENERATION_PINS));
     const names = [...pins.flatMap(key => [key, key + '-sha']), 'runtime'];
     if (!worker) {
-        names.push('work', 'output', 'timeout-seconds', 'memory-bytes', ...(nand ? [] : ['source', 'section-limit', 'real-sections']));
-    } else if (nand) {
-        names.push('startup-sha', 'script-sha');
+        names.push('work', 'output', 'timeout-seconds', 'memory-bytes', ...(direct ? [] : ['source', 'section-limit', 'real-sections']));
+    } else if (direct) {
+        names.push('startup-sha', 'script-sha', 'source-revision', 'source-tree', 'entry-sha');
     }
     const options = Object.fromEntries(names.map(name => [name, { type: 'string' }]));
     if (!worker) options['linux-delegated-cgroup'] = { type: 'string', multiple: true };
-    if (nand && !worker) {
+    if (allowSimulation) {
         options.simulate = { type: 'boolean' };
         for (const key of [...NAND_SIMULATION_PINS, 'ghdl-runtime']) {
             options[key] = { type: 'string' };
@@ -559,7 +619,7 @@ function main([mode, ...argv]) {
         }
     }
     const { values } = parseArgs({ args: argv, options });
-    if (nand && !worker) {
+    if (allowSimulation) {
         const simulationNames = [...NAND_SIMULATION_PINS, 'ghdl-runtime'].flatMap(key => [key, key + '-sha']);
         if (values.simulate) names.push(...simulationNames);
         else requireThat(simulationNames.every(name => values[name] === undefined), 'simulation tools require --simulate');
@@ -567,19 +627,20 @@ function main([mode, ...argv]) {
     const missing = names.find(name => name === 'section-limit' ? values[name] === undefined : !values[name]);
     requireThat(missing === undefined, 'missing required option --' + missing);
     if (worker) {
-        runWorker(values, nand);
+        runWorker(values, profile);
         return;
     }
     const timeout = Number(values['timeout-seconds']);
     requireThat(/^[0-9]+$/.test(values['timeout-seconds']) && timeout >= 1 && timeout <= 3600 &&
         /^[0-9]+$/.test(values['memory-bytes']) && BigInt(values['memory-bytes']) > 0,
     'positive memory and 1–3600 s work budgets are required');
-    if (!nand) requireThat(/^[0-9]*$/.test(values['section-limit']) && /^[01]$/.test(values['real-sections']),
+    if (!direct) requireThat(/^[0-9]*$/.test(values['section-limit']) && /^[01]$/.test(values['real-sections']),
         'invalid firmware sections');
-    qualify(values, nand);
+    qualify(values, profile);
 }
 
-module.exports = { compilerReceipt, verifyElf, verifyReceipt, sourceAuthority, createArchive, readArchive, combineArchive, verifyNandElf };
+module.exports = { compilerReceipt, verifyElf, verifyReceipt, sourceAuthority, createArchive, readArchive, combineArchive, verifyNandElf,
+    DIRECT_PROFILES, directStartupArgs, verifyDirectStartupReceipt };
 
 if (require.main === module) {
     try {
