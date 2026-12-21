@@ -511,6 +511,22 @@ The replay script and `receipt.sdn` SHA-256 values are
 `e8e55440be89d90b937c41143c3bd928d69c6e62cba1bc6fddecc3db1fea3e46` and
 `317ea978d9c00d8d229fef8f027afb3ee8c69a6ec731046af1177a8c098d83e0`.
 
+### Linux RV32 BSCANE2 tunnel RTL simulation
+
+The stock VHDL-08 test at release source
+`6d38d5c2f1835695f4c2a88571928c8a16939172` drove a simulated BSCANE2
+USER port through the production tunnel bridge and inner JTAG TAP.
+Its 32-bit IDCODE comparison passed with `0x15350067`, and GHDL
+finished at simulated 23,820 ns. The stock analyze, elaborate and
+simulate command took 4.63 s and 464,708 KiB peak RSS.
+
+The simulated primitive supplies the transport input. This run
+checks the RTL tunnel's IDCODE round trip. OpenOCD/Vivado interop,
+board JTAG, hart debug over this tunnel and firmware remain separate
+qualification gates.
+
+[BSCANE2 replay and recorded outputs](../../08_tracking/evidence/langref_bscane2_rtl_2026-12-21.md)
+
 ### RV64 OpenSBI firmware handover in QEMU
 
 At release source `564364b0f376f21a9ef49783076782b1ef36bc0c`, the stock RV64
