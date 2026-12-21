@@ -1,0 +1,158 @@
+"""
+## Purpose and audience
+Purpose: verify on live CUDA hardware that all seven interpreter
+`rt_cuda_f64_*` compute shims (`binary_op`, `sum`, `minmax`, `scalar_div`,
+`slice_1d`, `sum_axis`, `slice_2d`) dispatch real PTX kernels through the
+dlopen CUDA driver when an explicit CUDA context is current, rather than
+returning the `-3` not-compiled-in sentinel.
+Audience: maintainers of the Rust seed CUDA dlopen layer and GPU specs.
+
+Bug: cuda_interpreter_f64_compute_ops_sentinel_2026_11_26.
+Note: unlike `cuda_f64_compute_ops_live_spec.spl`, this spec explicitly
+creates and binds a CUDA context via `rt_cuda_ctx_create` and
+`rt_cuda_ctx_set_current` so `rt_cuda_mem_alloc` succeeds even when
+`rt_cuda_mem_alloc_fn` does not call `dl_ensure_context`.
+"""
+# @tag: integration, gpu, cuda
+
+use std.spec.*
+use std.nogc_sync_mut.cuda.sffi.{
+    rt_cuda_available, rt_cuda_init, rt_cuda_device_get,
+    rt_cuda_ctx_create, rt_cuda_ctx_set_current, rt_cuda_ctx_destroy,
+    rt_cuda_mem_alloc, rt_cuda_mem_free,
+    rt_cuda_memcpy_htod, rt_cuda_memcpy_dtoh,
+    rt_cuda_f64_binary_op, rt_cuda_f64_sum, rt_cuda_f64_minmax,
+    rt_cuda_f64_scalar_div, rt_cuda_f64_slice_1d,
+    rt_cuda_f64_sum_axis, rt_cuda_f64_slice_2d
+}
+use std.nogc_sync_mut.ptr.raw.{rt_alloc, rt_free, rt_ptr_read_i64, rt_ptr_write_i64, spl_f64_to_bits, spl_bits_to_f64}
+
+describe "Live CUDA f64 compute ops (explicit context)":
+    it "dispatches all seven rt_cuda_f64_* shims on live CUDA hardware with an explicit context":
+        if rt_cuda_available() == 0:
+            return
+        expect(rt_cuda_init()).to_equal(0)
+        val dev = rt_cuda_device_get(0)
+        expect(dev >= 0).to_equal(true)
+        val ctx = rt_cuda_ctx_create(dev)
+        expect(ctx > 0).to_equal(true)
+        expect(rt_cuda_ctx_set_current(ctx)).to_equal(0)
+
+        val bytes: i64 = 24
+        val mat_bytes: i64 = 48
+        val h_a = rt_alloc(bytes)
+        val h_b = rt_alloc(bytes)
+        val h_m = rt_alloc(mat_bytes)
+        val h_out = rt_alloc(mat_bytes)
+        val h_scalar = rt_alloc(8)
+
+        rt_ptr_write_i64(h_a, 0, spl_f64_to_bits(3.0))
+        rt_ptr_write_i64(h_a, 8, spl_f64_to_bits(6.0))
+        rt_ptr_write_i64(h_a, 16, spl_f64_to_bits(-3.0))
+        rt_ptr_write_i64(h_b, 0, spl_f64_to_bits(1.5))
+        rt_ptr_write_i64(h_b, 8, spl_f64_to_bits(2.0))
+        rt_ptr_write_i64(h_b, 16, spl_f64_to_bits(4.0))
+
+        rt_ptr_write_i64(h_m, 0, spl_f64_to_bits(1.0))
+        rt_ptr_write_i64(h_m, 8, spl_f64_to_bits(2.0))
+        rt_ptr_write_i64(h_m, 16, spl_f64_to_bits(3.0))
+        rt_ptr_write_i64(h_m, 24, spl_f64_to_bits(4.0))
+        rt_ptr_write_i64(h_m, 32, spl_f64_to_bits(5.0))
+        rt_ptr_write_i64(h_m, 40, spl_f64_to_bits(6.0))
+
+        val d_a = rt_cuda_mem_alloc(bytes)
+        val d_b = rt_cuda_mem_alloc(bytes)
+        val d_m = rt_cuda_mem_alloc(mat_bytes)
+        val d_out = rt_cuda_mem_alloc(mat_bytes)
+
+        val h2d_a = rt_cuda_memcpy_htod(d_a, h_a, bytes)
+        val h2d_b = rt_cuda_memcpy_htod(d_b, h_b, bytes)
+        val h2d_m = rt_cuda_memcpy_htod(d_m, h_m, mat_bytes)
+
+        val bop_rc = rt_cuda_f64_binary_op(d_out, d_a, d_b, 3, 0)
+        val bop_d2h = rt_cuda_memcpy_dtoh(h_out, d_out, bytes)
+        val bop0 = spl_bits_to_f64(rt_ptr_read_i64(h_out, 0))
+        val bop1 = spl_bits_to_f64(rt_ptr_read_i64(h_out, 8))
+        val bop2 = spl_bits_to_f64(rt_ptr_read_i64(h_out, 16))
+
+        val sum_rc = rt_cuda_f64_sum(h_scalar, d_a, 3)
+        val sum_val = spl_bits_to_f64(rt_ptr_read_i64(h_scalar, 0))
+
+        val min_rc = rt_cuda_f64_minmax(h_scalar, d_a, 3, 0)
+        val min_val = spl_bits_to_f64(rt_ptr_read_i64(h_scalar, 0))
+        val max_rc = rt_cuda_f64_minmax(h_scalar, d_a, 3, 1)
+        val max_val = spl_bits_to_f64(rt_ptr_read_i64(h_scalar, 0))
+
+        val sdiv_rc = rt_cuda_f64_scalar_div(d_out, d_a, 3, spl_f64_to_bits(3.0))
+        val sdiv_d2h = rt_cuda_memcpy_dtoh(h_out, d_out, bytes)
+        val sdiv0 = spl_bits_to_f64(rt_ptr_read_i64(h_out, 0))
+        val sdiv1 = spl_bits_to_f64(rt_ptr_read_i64(h_out, 8))
+        val sdiv2 = spl_bits_to_f64(rt_ptr_read_i64(h_out, 16))
+
+        val s1_rc = rt_cuda_f64_slice_1d(d_out, d_m, 1, 2, 3)
+        val s1_d2h = rt_cuda_memcpy_dtoh(h_out, d_out, bytes)
+        val s1_0 = spl_bits_to_f64(rt_ptr_read_i64(h_out, 0))
+        val s1_1 = spl_bits_to_f64(rt_ptr_read_i64(h_out, 8))
+        val s1_2 = spl_bits_to_f64(rt_ptr_read_i64(h_out, 16))
+
+        val sax_rc = rt_cuda_f64_sum_axis(d_out, d_m, 2, 3, 1)
+        val sax_d2h = rt_cuda_memcpy_dtoh(h_out, d_out, 16)
+        val sax0 = spl_bits_to_f64(rt_ptr_read_i64(h_out, 0))
+        val sax1 = spl_bits_to_f64(rt_ptr_read_i64(h_out, 8))
+
+        val s2_rc = rt_cuda_f64_slice_2d(d_out, d_m, 3, 0, 1, 2, 1, 1, 2)
+        val s2_d2h = rt_cuda_memcpy_dtoh(h_out, d_out, 32)
+        val s2_0 = spl_bits_to_f64(rt_ptr_read_i64(h_out, 0))
+        val s2_1 = spl_bits_to_f64(rt_ptr_read_i64(h_out, 8))
+        val s2_2 = spl_bits_to_f64(rt_ptr_read_i64(h_out, 16))
+        val s2_3 = spl_bits_to_f64(rt_ptr_read_i64(h_out, 24))
+
+        _ = rt_cuda_mem_free(d_m)
+        _ = rt_cuda_mem_free(d_a)
+        _ = rt_cuda_mem_free(d_b)
+        _ = rt_cuda_mem_free(d_out)
+        rt_free(h_m)
+        rt_free(h_a)
+        rt_free(h_b)
+        rt_free(h_out)
+        rt_free(h_scalar)
+        _ = rt_cuda_ctx_destroy(ctx)
+
+        expect(d_a > 0).to_equal(true)
+        expect(d_b > 0).to_equal(true)
+        expect(d_m > 0).to_equal(true)
+        expect(d_out > 0).to_equal(true)
+        expect(h2d_a).to_equal(0)
+        expect(h2d_b).to_equal(0)
+        expect(h2d_m).to_equal(0)
+        expect(bop_rc).to_equal(0)
+        expect(bop_d2h).to_equal(0)
+        expect(bop0).to_equal(4.5)
+        expect(bop1).to_equal(8.0)
+        expect(bop2).to_equal(1.0)
+        expect(sum_rc).to_equal(0)
+        expect(sum_val).to_equal(6.0)
+        expect(min_rc).to_equal(0)
+        expect(min_val).to_equal(-3.0)
+        expect(max_rc).to_equal(0)
+        expect(max_val).to_equal(6.0)
+        expect(sdiv_rc).to_equal(0)
+        expect(sdiv_d2h).to_equal(0)
+        expect(sdiv0).to_equal(1.0)
+        expect(sdiv1).to_equal(2.0)
+        expect(sdiv2).to_equal(-1.0)
+        expect(s1_rc).to_equal(0)
+        expect(s1_d2h).to_equal(0)
+        expect(s1_0).to_equal(2.0)
+        expect(s1_1).to_equal(4.0)
+        expect(s1_2).to_equal(6.0)
+        expect(sax_rc).to_equal(0)
+        expect(sax_d2h).to_equal(0)
+        expect(sax0).to_equal(6.0)
+        expect(sax1).to_equal(15.0)
+        expect(s2_rc).to_equal(0)
+        expect(s2_d2h).to_equal(0)
+        expect(s2_0).to_equal(2.0)
+        expect(s2_1).to_equal(3.0)
+        expect(s2_2).to_equal(5.0)
+        expect(s2_3).to_equal(6.0)
