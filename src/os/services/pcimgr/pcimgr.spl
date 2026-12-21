@@ -12,7 +12,7 @@
 #   21 (IpcRecv)       — receive IPC messages
 
 use os.services.pcimgr.driver_match.{device_class_description, match_driver_name}
-use os.kernel.types.device_mem_types.{DeviceGrant, PciBar, new_device_grant, device_grant_token_base, device_grant_bar_token, device_grant_irq_token, device_grant_dma_token, device_grant_iommu_token, device_grant_iommu_domain_id}
+use os.kernel.types.device_mem_types.{DeviceGrant, PciBar, device_grant_token_base, device_grant_bar_token, device_grant_irq_token, device_grant_dma_token, device_grant_iommu_token, device_grant_iommu_domain_id}
 use os.kernel.boot.mmio.{mmio_read32, mmio_read64}
 use os.drivers.pci.pci.{pci_read_config, pci_write_config, pci_read_bar}
 
@@ -224,38 +224,14 @@ fn pcimgr_device_count() -> u64:
 # Device Grant / Release
 # ============================================================================
 
-var g_pcimgr_last_grant: DeviceGrant = new_device_grant()
-var g_pcimgr_last_grant_error: text = ""
-
-fn pcimgr_last_grant() -> DeviceGrant:
-    """The grant recorded by the last successful pcimgr_grant_device_status."""
-    g_pcimgr_last_grant
-
-fn pcimgr_last_grant_error() -> text:
-    g_pcimgr_last_grant_error
-
 fn pcimgr_grant_device(dev_idx: u64, requester_task: u64) -> Result<DeviceGrant, text>:
     """Grant a PCI device from the Simple PCI device table."""
-    if pcimgr_grant_device_status(dev_idx, requester_task) != 0:
-        return Err(g_pcimgr_last_grant_error)
-    Ok(g_pcimgr_last_grant)
-
-fn pcimgr_grant_device_status(dev_idx: u64, requester_task: u64) -> i64:
-    """Grant without returning Result<DeviceGrant, text>: 0 = granted (read it
-    with pcimgr_last_grant()), -1 = refused (pcimgr_last_grant_error()).
-    The seed-built x86_64 desktop kernel corrupts the Ok payload of
-    Result<DeviceGrant, text>: the tag was right (is_err() false) but unwrap()
-    gave bar0_cap=36/41, bar0_phys=0 and a garbage bar0_size/irq_cap while
-    pcimgr had granted bar0_phys=0xC000000000 size=16384
-    (bug simpleos_x86_64_desktop_degraded_no_disk_2026-12-21)."""
     if dev_idx >= dev_count:
-        g_pcimgr_last_grant_error = "invalid device index: {dev_idx}"
-        return -1
+        return Err("invalid device index: {dev_idx}")
 
     val target_raw = pcimgr_nth_target_raw(dev_idx)
     if target_raw == PCIMGR_NO_TARGET:
-        g_pcimgr_last_grant_error = "invalid device index: {dev_idx}"
-        return -1
+        return Err("invalid device index: {dev_idx}")
     val target = target_raw
     val bus_u8 = pcimgr_target_bus(target)
     val dev_u8 = pcimgr_target_device(target)
@@ -272,8 +248,7 @@ fn pcimgr_grant_device_status(dev_idx: u64, requester_task: u64) -> i64:
     val bar0 = pcimgr_get_bar(dev_idx, 0)
     val irq = pcimgr_get_irq(dev_idx)
     if bar0.phys_addr == 0 or bar0.size == 0:
-        g_pcimgr_last_grant_error = "device {dev_idx} has no BAR0"
-        return -1
+        return Err("device {dev_idx} has no BAR0")
     pcimgr_enable_mmio_bus_master(bus_u8, dev_u8, func_u8)
 
     if dev_idx < MAX_TRACKED_DEVICES:
@@ -282,7 +257,7 @@ fn pcimgr_grant_device_status(dev_idx: u64, requester_task: u64) -> i64:
 
     val token_base = device_grant_token_base(bus as u8, dev as u8, func as u8, requester_task)
     log_raw_println("[pcimgr] Granted device [{dev_idx}] to task {requester_task}")
-    g_pcimgr_last_grant = DeviceGrant(
+    Ok(DeviceGrant(
         pci_vendor: vendor as u16,
         pci_device: device as u16,
         pci_bus: bus as u8,
@@ -303,9 +278,7 @@ fn pcimgr_grant_device_status(dev_idx: u64, requester_task: u64) -> i64:
         dma_cap: device_grant_dma_token(token_base),
         iommu_domain_id: device_grant_iommu_domain_id(bus as u8, dev as u8, func as u8),
         iommu_cap: device_grant_iommu_token(token_base)
-    )
-    g_pcimgr_last_grant_error = ""
-    0
+    ))
 
 fn pcimgr_release_device(dev_idx: u64, requester_task: u64) -> Result<bool, text>:
     """Release a previously granted device back to the available pool."""
