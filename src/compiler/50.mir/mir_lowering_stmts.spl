@@ -5843,6 +5843,20 @@ impl MirLowering:
                     self.mark_runtime_value_local(dest.id)
                 case _: ()
 
+    fn arms_include_optional_or_absent_v1(arm_locals: [LocalId]) -> bool:
+        """True when any merged arm is nil/None or typed Optional(_)."""
+        var arm_i = 0
+        while arm_i < arm_locals.len():
+            val arm_local: LocalId = arm_locals[arm_i]
+            if self.nil_locals.contains(arm_local.id) or self.option_none_locals.contains(arm_local.id):
+                return true
+            if val arm_hir = self.find_local_hir_type(arm_local.id):
+                match arm_hir.kind:
+                    case HirTypeKind.Optional(_): return true
+                    case _: ()
+            arm_i = arm_i + 1
+        false
+
     me join_untyped_text_arms_v1(dest: LocalId, arm_locals: [LocalId]) -> LocalId:
         """Normalize arms whose text representation can differ across edges."""
         if arm_locals.len() == 0:
@@ -6315,14 +6329,22 @@ impl MirLowering:
             if joined_result.id == result.id:
                 joined_result = self.join_untyped_text_arms_v1(result, merged_arm_locals)
         if val found_expected = effective_expected:
-            self.remember_local_hir_type(result.id, found_expected, 0, 0)
+            var preserve_optional_join = false
+            match found_expected.kind:
+                case HirTypeKind.Str:
+                    if if_has_else:
+                        if self.arms_include_optional_or_absent_v1(merged_arm_locals):
+                            joined_result = self.join_untyped_optional_arms(result, merged_arm_locals)
+                            preserve_optional_join = true
+                        else:
+                            joined_result = self.join_untyped_text_arms_v1(result, merged_arm_locals)
+                case _: ()
+            if not preserve_optional_join:
+                self.remember_local_hir_type(result.id, found_expected, 0, 0)
             match found_expected.kind:
                 case HirTypeKind.Optional(_):
                     self.option_value_locals[result.id] = true
                     self.mark_runtime_value_local(result.id)
-                case HirTypeKind.Str:
-                    if if_has_else:
-                        joined_result = self.join_untyped_text_arms_v1(result, merged_arm_locals)
                 case HirTypeKind.Named(_, _):
                     if else_ != None and not self.struct_value_syms.contains(result.id):
                         self.remember_merged_arm_identity(result, merged_arm_locals, false)
@@ -6557,14 +6579,22 @@ impl MirLowering:
                 if joined_result.id == result.id:
                     joined_result = self.join_untyped_text_arms_v1(result, merged_arm_locals)
         if val found_expected = effective_expected:
-            self.remember_local_hir_type(result.id, found_expected, 0, 0)
+            var preserve_optional_join = false
+            match found_expected.kind:
+                case HirTypeKind.Str:
+                    if chain_has_else:
+                        if self.arms_include_optional_or_absent_v1(merged_arm_locals):
+                            joined_result = self.join_untyped_optional_arms(result, merged_arm_locals)
+                            preserve_optional_join = true
+                        else:
+                            joined_result = self.join_untyped_text_arms_v1(result, merged_arm_locals)
+                case _: ()
+            if not preserve_optional_join:
+                self.remember_local_hir_type(result.id, found_expected, 0, 0)
             match found_expected.kind:
                 case HirTypeKind.Optional(_):
                     self.option_value_locals[result.id] = true
                     self.mark_runtime_value_local(result.id)
-                case HirTypeKind.Str:
-                    if chain_has_else:
-                        joined_result = self.join_untyped_text_arms_v1(result, merged_arm_locals)
                 case HirTypeKind.Named(_, _):
                     if chain_has_else and not self.struct_value_syms.contains(result.id):
                         self.remember_merged_arm_identity(result, merged_arm_locals, false)
