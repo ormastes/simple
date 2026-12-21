@@ -12,6 +12,21 @@ For a required unsupported route return a typed selection error before recording
 
 The GPU lane first wraps the real reduction and resident adapters, then pilots one upload, resident transform, reduction and readback call chain. D3D12 enters via ProcessingIR with the standalone probe as a hardware control. GPU consumers switch defaults independently once direct and shared paths meet the architecture's paired evidence requirements.
 
+### D3D12 batch ticket
+
+The ProcessingIR adapter in `src/lib/gc_async_mut/processing/directx_hlsl_d3d12.spl` goes through the provider/session owner. The batch runtime in `src/runtime/spl_d3d12/spl_d3d12.c` owns command and resource references. The current fence-only ticket and early retirement need to change together. Each ticket binds the device/session generation, queue, recording slot, retained inputs and outputs, and the fence target when one was armed.
+
+| Phase | Owner action |
+| --- | --- |
+| Recording | Validate before recording. Reject and release immediately if preparation or command-list close fails before execution. |
+| Submitted | Mark the ticket as submitted as soon as `ExecuteCommandLists` is issued. If `Signal` succeeds, associate its fence target. An incomplete fence or wait timeout leaves the ticket pending and keeps its references. |
+| Submission unresolved | If `Signal` fails after execution, return a positive ticket whose typed status reports uncertainty. Quarantine the recording slot and resources. Deny reset, reuse, replay and new device-generation admission while the owner resolves the old work. |
+| Terminal and retired | Establish completion from the armed fence or from a provider-confirmed safe terminal teardown. A completion result is available only for observed successful execution. Explicit retirement claims terminal ownership once under the owner lock, detaches the ticket, then releases its held references exactly once. Early or repeated retirement cannot release resources. |
+
+Device teardown closes admission first, drains armed submissions or establishes a safe terminal outcome for the affected queue, then releases orphaned ticket references. Reopen admission with a new generation only after the previous native owner is fully torn down. The Simple adapter treats a positive unresolved ticket as owned work and preserves the distinction between execution completion, readback and presentation.
+
+Exercise failure before execute, signal failure after execute, timeout followed by completion, early and duplicate retirement, device removal and stale generation rejection. Verify retained command, allocator, descriptor and resource lifetimes with a counted fault harness. The physical AMD Windows gate requires actual D3D12 execution and exact readback from ProcessingIR, with the standalone probe as control.
+
 ## C0 media and decoder boundary
 
 The media lane owns `src/lib/common/media/container.spl` and the media facade. Keep bounded structural parse APIs callable. A separate bounded WebM block splitter produces packet ranges or owned packets, with exact frame-count and payload-consumption validation. Validate lacing arithmetic, signed deltas and aggregate byte limits before slicing. Treat unknown-size EBML master elements through an explicit nesting policy. Validate ISO BMFF extended sizes against remaining input. Higher-level readers build track configuration and sample indexes from these bounded elements and boxes.
