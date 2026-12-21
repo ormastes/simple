@@ -553,6 +553,18 @@ sentinels intact. `directx-gt705-frame-matrix-60a75d3` contains
 These runs qualify the stated hardware C D3D11 replay and readback. Full Simple
 GPU paths and device throughput remain open.
 
+The unmodified `sh scripts/build/build_spl_directx.shs --msvc` self-test passed
+on release `45b8a6a4792d7aaf3cad079659b1ef96be98e6ab`. It used Clang-cl
+23.1.2, MSVC tools 14.44.35207, and Windows SDK 10.0.26100.0 on the physical
+GT 705 above. Three 3840×2160 clear and checksum cycles, fence handling,
+shared-device 3D render and readback, and the native provider round trip
+passed. The timestamp query returned `disjoint=1` and zero elapsed time.
+The self-test executable SHA-256 is
+`afd6986b1cd516b70042c5d1b0db88d8e6fbf3f5a9071a646059edf591375875`.
+`directx-sibling-45b8/receipt.sdn` binds the source, toolchain, adapter, and
+artifacts with SHA-256
+`a9f55052e8f19afa20cfd3def18468a99b193ab5696336da0e7549702fb23be1`.
+
 Windows `vulkaninfo --summary` still returned `ERROR_INITIALIZATION_FAILED`
 from `vkEnumeratePhysicalDevices`. The WSL probe enumerated only the CPU
 llvmpipe device. The Windows CUDA driver API (`9010`) enumerated the GT 705
