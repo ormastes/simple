@@ -185,27 +185,17 @@ the artifacts. From the same candidate checkout, verify the retained output
 before and after running the generated SSpec with the admitted full CLI.
 
 ```sh
-(
-  set -eu
-  verify_wave_spec() {
-    node scripts/fpga/verify-rv32-nvme-wave-spec.cjs --checkout . \
-      --output build/j08-wave --receipt-sha256 "$retained_receipt_sha256"
-  }
-  verify_wave_spec
-  status=0
-  SIMPLE_BINARY="$candidate_cli" SIMPLE_TEST_BINARY="$candidate_cli" \
-    "$candidate_cli" test build/j08-wave/caret_rv32_wave_spec.spl --mode=interpreter --no-db \
-      >build/j08-wave/caret-run.log 2>&1 || status=$?
-  verify_wave_spec
-  exit "$status"
-)
+sh scripts/fpga/run-rv32-nvme-wave-spec.shs build/j08-wave \
+  "$retained_receipt_sha256" "$candidate_cli" "$candidate_cli_sha256"
 ```
 
-The verifier checks the exact clean tracked source revision, receipt digest,
-and SSpec digest. Keep the admitted CLI's SHA-256, checkout revision, receipt
-and SSpec digests, and the command, exit status, and complete test output with
-the SSpec execution receipt. Require a positive executed count and passing
-result for the Caret projection. The GHDL receipt records waveform observations.
+Use the absolute CLI path and SHA-256 from its existing admission receipt.
+The gate checks the clean tracked source revision, waveform receipt, generated
+SSpec and CLI before and after interpreter execution. It requires one passing
+scenario from the generated fixture and publishes its bound result at
+`build/j08-wave/caret-run/receipt.sdn`. Keep that receipt with the original
+GHDL receipt and `caret-run/sspec.log`. Failed attempts retain the SSpec and
+gate logs in the same directory. Use a fresh waveform output for a new attempt.
 
 The host-driven H1 AXI endpoint simulation passed at candidate
 `da431d63a0f55a23d6566067047b505b379c905a` on Windows x86-64 using GHDL
@@ -571,11 +561,14 @@ own execution results.
 
 The executable SHA-256 was
 `d67933f48e352cdbc76aa99aec39ee293ef589f31998a83e9b193c9ae7f6993f`.
-The `loader-memfd-032955/receipt.sdn` SHA-256 is unverified — a truncated
-60-hex value `f6370dd0db08dadb5dc80afadf0f3a8455e2ba055446001e65024cef14f7`
-was recorded in the original PR `#19073` note, and the full 64-hex digest is
-absent from this repository (the receipt was intended to bind the release
-sources, toolchain, executable and result).
+The retained `loader-memfd-032955/receipt.sdn` SHA-256 is
+`f6370dd0db08dadb5dc80fb4c93a24c96be9ea2bfc61afc85700f7807912d5be`.
+The retained `source.tar` SHA-256 is
+`12781cf03e78653cdcd78a223e7663fe32a8fd7a211ba9db0cc726804a5276c0`.
+The archive identifies release commit `032955ae829bec1c2588e0299ae5a28fdde65f4a`,
+and both the private snapshot header and the C self-check match that
+commit's Git blobs. The receipt also binds the blob inventory, launcher,
+toolchain log, executable and passing test output.
 
 At `5dd1835221a1d2ec9109cf658e9b3724664aaed3`, a deterministic
 size-mismatch fixture checked descriptor reuse on the refusal path. The
