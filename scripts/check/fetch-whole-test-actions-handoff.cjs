@@ -240,9 +240,15 @@ async function extractMember(archive, member, file) {
     await pipeline([...streams, memberCheck(member), output]);
 }
 
-async function unpack(archive, digest, expected, destination) {
+async function unpack(archive, digest, expected, destination, limits) {
     requireThat(expected instanceof Set, 'producer archive requires an exact flat member set');
-    for (const member of await verifiedMembers(archive, digest, expected)) {
+    const members = await verifiedMembers(archive, digest, expected);
+    if (limits !== undefined) {
+        requireThat(limits instanceof Map && members.every(member => positive(limits.get(member.name))
+            && member.bytes > 0 && member.bytes <= limits.get(member.name)),
+        'ZIP member exceeds its declared bound');
+    }
+    for (const member of members) {
         await extractMember(archive, member, path.join(destination, member.name));
     }
 }

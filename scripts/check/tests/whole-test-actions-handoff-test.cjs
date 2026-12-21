@@ -14,6 +14,7 @@ const { snapshot } = require('../snapshot-release-pr-candidate.cjs');
 const { materialize, standalonePackId } = require('../materialize-release-pr-source.cjs');
 const { resolveExecutable, sha256File } = require('../git-input-verifier.cjs');
 const pilot = require('../fetch-queue-pilot-intake.cjs');
+const sourceIntake = require('../fetch-release-pr-source-intake.cjs');
 
 const repo = 'ormastes/simple';
 const prefix = 'repos/' + repo;
@@ -588,4 +589,147 @@ test('pilot refuses a newly rerun job before publication', async t => {
         return data.download(endpoint);
     }, { ...data.requested, output: path.join(root, 'out') }), /unexpected pilot workflow run/);
     assert.deepEqual(fs.readdirSync(root), []);
+});
+
+function sourceIntakeFixture(t, mutate = () => {}) {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'release-pr-source-intake-test-'));
+    t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+    const data = releaseSnapshotFixture();
+    data.repository.id = data.options.repositoryId = 1175797696;
+    const control = data.options.controlSha;
+    data.comparison.base_commit = data.comparison.merge_base_commit = { sha: control };
+    const workflow = { id: 429856998, path: '.github/workflows/whole-test-lanes.yml' };
+    const runRecord = { id: 200, run_attempt: 1, workflow_id: workflow.id, path: workflow.path,
+        event: 'workflow_dispatch', status: 'completed', conclusion: 'success', repository: data.repository,
+        head_repository: data.repository, head_branch: 'release/1.0.0', head_sha: control };
+    const attemptRecord = { ...runRecord };
+    const job = { id: 98, name: 'Collect release PR source data', status: 'completed', conclusion: 'success',
+        run_id: 200, run_attempt: 1, head_sha: control, head_branch: 'release/1.0.0' };
+    const artifact = { id: 300, name: 'release-pr-source-200-1', expired: false,
+        expires_at: new Date(Date.now() + 60000).toISOString(), workflow_run: { id: 200, repository_id: data.repository.id,
+            head_repository_id: data.repository.id, head_sha: control, head_branch: 'release/1.0.0' } };
+    const list = [{ id: artifact.id, name: artifact.name }];
+    const digest = value => createHash('sha256').update(value).digest('hex');
+    const snapshotBytes = Buffer.from(snapshot(data.api, data.options));
+    const pack = Buffer.from('opaque data; never checked out or executed');
+    const contents = {
+        'source.pack': pack,
+        'snapshot.sdn': snapshotBytes,
+        'source.sdn': Buffer.from([
+            'release_pr_source:', '  schema: simple-release-pr-source-v1', '  scope: git-data-only', '  execution: none',
+            `  candidate_sha: "${data.options.candidateSha}"`, `  tree_sha: "${data.tree}"`,
+            `  base_sha: "${data.base}"`, `  head_sha: "${data.head}"`,
+            `  snapshot_sha256: "${digest(snapshotBytes)}"`, `  pack_sha256: "${digest(pack)}"`,
+            `  git_sha256: "${'1'.repeat(64)}"`, '',
+        ].join('\n')),
+    };
+    mutate(contents);
+    const archive = archiveBytes(Object.keys(contents), { contents });
+    artifact.digest = 'sha256:' + digest(archive);
+    artifact.size_in_bytes = archive.length;
+    const mapping = {
+        [prefix + '/actions/workflows/whole-test-lanes.yml']: workflow,
+        [run]: runRecord,
+        [attempt]: attemptRecord,
+        [jobs]: [{ jobs: [job] }],
+        [artifacts]: [{ artifacts: list }],
+        [artifactPath]: artifact,
+    };
+    const observations = { run: 0, download: 0 };
+    const api = endpoint => {
+        if (endpoint === run) observations.run++;
+        return Object.hasOwn(mapping, endpoint) ? mapping[endpoint] : data.api(endpoint);
+    };
+    const request = { run: 200, attempt: 1, pr: data.options.pr, controlSha: control,
+        candidateSha: data.options.candidateSha, output: path.join(directory, 'output') };
+    const download = async (endpoint, output, bytes) => {
+        observations.download++;
+        assert.equal(endpoint, artifactPath + '/zip');
+        assert.equal(bytes, archive.length);
+        fs.writeFileSync(output, archive, { flag: 'wx' });
+    };
+    return { request, api, download, artifact, runRecord, attemptRecord, list, data, contents, observations };
+}
+
+test('hosted source intake authenticates archive, candidate, and run before atomic publication', async t => {
+    const sample = sourceIntakeFixture(t);
+    await sourceIntake.acquire(sample.api, sample.download, sample.request);
+    const ready = path.join(sample.request.output, 'ready');
+    assert.deepEqual(fs.readdirSync(ready).sort(), ['intake.sdn', 'snapshot.sdn', 'source.pack', 'source.sdn']);
+    for (const [name, bytes] of Object.entries(sample.contents)) {
+        assert.deepEqual(fs.readFileSync(path.join(ready, name)), bytes);
+    }
+    const receipt = fs.readFileSync(path.join(ready, 'intake.sdn'), 'utf8');
+    assert.match(receipt, /execution: none\n/);
+    assert.match(receipt, /job_id: 98\n/);
+    assert.match(receipt, /artifact_name: "release-pr-source-200-1"\n/);
+    assert.equal(sample.observations.run, 3);
+});
+
+test('hosted source intake refuses rerequested attempts and artifact identity before download', async t => {
+    for (const [edit, expected] of [
+        [f => { f.request.attempt = 2; }, /first run attempt/],
+        [f => { f.attemptRecord.run_attempt = 2; }, /workflow, branch or attempt/],
+        [f => { f.runRecord.head_branch = 'main'; }, /workflow, branch or attempt/],
+        [f => { f.list.push(f.list[0]); }, /one owned source artifact/],
+        [f => { f.artifact.workflow_run.head_sha = f.request.candidateSha; }, /unexpected owner/],
+        [f => { f.artifact.expired = true; }, /expired/],
+        [f => { f.artifact.digest = 'sha256:invalid'; }, /oversized or has an unexpected owner/],
+    ]) {
+        const sample = sourceIntakeFixture(t);
+        edit(sample);
+        await assert.rejects(sourceIntake.acquire(sample.api, sample.download, sample.request), expected);
+        assert.equal(sample.observations.download, 0);
+        assert.equal(fs.existsSync(sample.request.output), false);
+    }
+});
+
+test('hosted source intake re-samples live PR and run after the download', async t => {
+    for (const [edit, expected] of [
+        [f => { f.runRecord.run_attempt = 2; }, /workflow, branch or attempt/],
+        [f => { f.artifact.digest = 'sha256:' + 'f'.repeat(64); }, /artifact changed/],
+        [f => { f.data.pull.merge_commit_sha = '1'.repeat(40); }, /official pull request merge ref/],
+        [f => { ++f.data.pull.id; }, /fresh API candidate identity/],
+    ]) {
+        const sample = sourceIntakeFixture(t);
+        const download = async (...args) => {
+            await sample.download(...args);
+            edit(sample);
+        };
+        await assert.rejects(sourceIntake.acquire(sample.api, download, sample.request), expected);
+        assert.equal(sample.observations.download, 1);
+        assert.equal(fs.existsSync(sample.request.output), false);
+    }
+});
+
+test('hosted source intake refuses a rerun during the final PR sample', async t => {
+    const sample = sourceIntakeFixture(t);
+    const pullPath = `repos/ormastes/simple/pulls/${sample.request.pr}`;
+    const api = endpoint => {
+        if (endpoint === pullPath && sample.observations.run === 2) {
+            sample.runRecord.run_attempt = 2;
+        }
+        return sample.api(endpoint);
+    };
+    await assert.rejects(sourceIntake.acquire(api, sample.download, sample.request), /workflow, branch or attempt/);
+    assert.equal(sample.observations.download, 1);
+    assert.equal(fs.existsSync(sample.request.output), false);
+});
+
+test('hosted source intake rejects the wrong archive, snapshot or source receipt', async t => {
+    for (const [edit, expected] of [
+        [contents => { contents['extra.bin'] = Buffer.from('unselected member'); }, /unknown or duplicate members/],
+        [contents => { contents['source.sdn'] = Buffer.alloc(65537, 49); }, /ZIP member exceeds/],
+        [contents => { contents['snapshot.sdn'] = Buffer.from('stale'); }, /initial API candidate identity/],
+        [contents => { contents['source.pack'] = Buffer.from('unbound pack'); }, /source receipt does not bind/],
+    ]) {
+        const sample = sourceIntakeFixture(t, edit);
+        await assert.rejects(sourceIntake.acquire(sample.api, sample.download, sample.request), expected);
+        assert.equal(sample.observations.run, 1, 'validate archive and receipt before the fresh API sample');
+        assert.equal(fs.existsSync(sample.request.output), false);
+    }
+    const sample = sourceIntakeFixture(t);
+    sample.artifact.digest = 'sha256:' + 'f'.repeat(64);
+    await assert.rejects(sourceIntake.acquire(sample.api, sample.download, sample.request), /artifact SHA-256 mismatch/);
+    assert.equal(fs.existsSync(sample.request.output), false);
 });
