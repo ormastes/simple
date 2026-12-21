@@ -2,6 +2,7 @@
 # @req REQ-SSPEC-INTEGRATION
 # research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
 # @tag:unix
+# @timeout_secs 1500
 
 use std.spec.step
 
@@ -48,12 +49,28 @@ describe "scv storage import safety":
         expect(out).to_contain("exit=0")
 
     it "rejects stale object index rows during fsck":
-        val script = "set -eu\nREPO=$(pwd)\nTMP=$(mktemp -d /tmp/scv-object-index-stale.XXXXXX)\nprintf 'payload\\n' > \"$TMP/a.txt\"\ncd \"$TMP\"\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" init >/dev/null\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" snapshot >/dev/null\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" db-index\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" fsck\nsed '0,/true/s//false/' .scv/meta/object_index.sdn > object_index.tmp\nmv object_index.tmp .scv/meta/object_index.sdn\nrm -f .scv/meta/object_index.*.csm\nset +e\nBAD=$(SIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" fsck)\nBAD_CODE=$?\nset -e\nprintf '%s\\nbad_code=%s\\n' \"$BAD\" \"$BAD_CODE\"\ntest \"$BAD_CODE\" -ne 0\n"
+        val script = "set -eu\nREPO=$(pwd)\nTMP=$(mktemp -d /tmp/scv-object-index-stale.XXXXXX)\ntrap 'rm -rf \"$TMP\"' EXIT\nprintf 'payload\\n' > \"$TMP/a.txt\"\ncd \"$TMP\"\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" init >/dev/null\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" snapshot >/dev/null\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" db-index\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" fsck\nsed '0,/true/s//false/' .scv/meta/object_index.sdn > object_index.tmp\nmv object_index.tmp .scv/meta/object_index.sdn\nSIMPLE_BIN=\"$REPO/bin/simple\" sh \"$REPO/scripts/check/reseal-sdn-crc32.shs\" --no-selftest .scv/meta/object_index.sdn >/dev/null\nset +e\nBAD=$(SIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" fsck)\nBAD_CODE=$?\nset -e\nprintf '%s\\nbad_code=%s\\n' \"$BAD\" \"$BAD_CODE\"\ntest \"$BAD_CODE\" -ne 0\n"
         val out = _run_storage_safety_script(script)
         expect(out).to_contain("db-index objects=")
         expect(out).to_contain("OK checked=1")
         expect(out).to_contain("invalid object index row:")
         expect(out).to_contain("bad_code=1")
+        expect(out).to_contain("exit=0")
+
+    it "rejects an object index whose seal sidecar is deleted":
+        # scv_object_index_unsealed_accepted_after_seal_delete_2026-12-19:
+        # scv_validate_object_index requires CSM_OK directly so deleting the
+        # .csm sidecar fails closed for both unedited and edited indexes.
+        val script = "set -eu\nREPO=$(pwd)\nTMP=$(mktemp -d /tmp/scv-object-index-unsealed.XXXXXX)\ntrap 'rm -rf \"$TMP\"' EXIT\nprintf 'payload\\n' > \"$TMP/a.txt\"\ncd \"$TMP\"\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" init >/dev/null\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" snapshot >/dev/null\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" db-index\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" fsck\nSEALS=$(ls .scv/meta/object_index.*.csm | wc -l | tr -d ' ')\nprintf 'seals=%s\\n' \"$SEALS\"\nrm -f .scv/meta/object_index.*.csm\nset +e\nUNEDITED=$(SIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" fsck)\nUNEDITED_CODE=$?\nset -e\nprintf 'unedited_code=%s\\n%s\\n' \"$UNEDITED_CODE\" \"$UNEDITED\"\ntest \"$UNEDITED_CODE\" -ne 0\ncase \"$UNEDITED\" in *\"bad object index database\"*) printf 'unedited_rejected=yes\\n' ;; *) printf 'unedited_rejected=no\\n' ;; esac\nsed '0,/true/s//false/' .scv/meta/object_index.sdn > object_index.tmp\nmv object_index.tmp .scv/meta/object_index.sdn\nset +e\nEDITED=$(SIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" fsck)\nEDITED_CODE=$?\nset -e\nprintf 'edited_code=%s\\n%s\\n' \"$EDITED_CODE\" \"$EDITED\"\ntest \"$EDITED_CODE\" -ne 0\ncase \"$EDITED\" in *\"bad object index database\"*) printf 'edited_rejected=yes\\n' ;; *) printf 'edited_rejected=no\\n' ;; esac\n"
+        val out = _run_storage_safety_script(script)
+        expect(out).to_contain("db-index objects=")
+        expect(out).to_contain("OK checked=1")
+        expect(out).to_contain("seals=1")
+        expect(out).to_contain("unedited_code=1")
+        expect(out).to_contain("unedited_rejected=yes")
+        expect(out).to_contain("edited_code=1")
+        expect(out).to_contain("edited_rejected=yes")
+        expect(out).not_to_contain("invalid object index row:")
         expect(out).to_contain("exit=0")
 
     it "rejects an in-place edited object index whose seal is kept":
