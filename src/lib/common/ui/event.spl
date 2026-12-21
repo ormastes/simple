@@ -3,9 +3,10 @@
 # Processes UIEvents against the current UIState and produces
 # a new UIState (immutable state transitions).
 
-use common.ui.widget.{UIMode, UIEvent, UIState, UITree, WidgetNode}
+use common.ui.widget.{UIMode, UIEvent, UIState, UITree, WidgetNode, WidgetRect}
 use common.ui.mode.{switch_mode, resolve_keybinding}
 use common.ui.layout.{compute_pixel_layout}
+use common.ui.widget_store_ops.{widget_store_revision}
 use common.ui.native_scalar_text.{ui_native_i64_text}
 use common.ui.widget_hit.{
     widget_set_pressed,
@@ -282,6 +283,28 @@ fn handle_action(state: UIState, name: text) -> UIState:
 # Pointer / scroll routing (hit-test over the laid-out widget tree)
 # =========================================================================
 
+# Layout is a pure function of the widget store, the root id and the
+# viewport. Hover moves that change nothing (same hovered widget) write no
+# prop, so the store revision stays put and the previous layout is still
+# exact. Only the move path reads it; the rect list is never mutated.
+var _move_layout_root: text = ""
+var _move_layout_w: i32 = -1
+var _move_layout_h: i32 = -1
+var _move_layout_revision: i64 = -1
+var _move_layout_rects: [WidgetRect] = []
+
+fn _pointer_move_layout(root: WidgetNode, w: i32, h: i32) -> [WidgetRect]:
+    val revision = widget_store_revision()
+    if revision == _move_layout_revision and w == _move_layout_w and h == _move_layout_h and root.id == _move_layout_root:
+        return _move_layout_rects
+    val rects = compute_pixel_layout(root, 0, 0, w, h)
+    _move_layout_root = root.id
+    _move_layout_w = w
+    _move_layout_h = h
+    _move_layout_revision = revision
+    _move_layout_rects = rects
+    rects
+
 fn handle_pointer(state: UIState, x: i32, y: i32, kind: text) -> UIState:
     """Route a pointer event to the widget under (x, y).
 
@@ -292,7 +315,7 @@ fn handle_pointer(state: UIState, x: i32, y: i32, kind: text) -> UIState:
     val w = _viewport_dim(state, "viewport_w", 640)
     val h = _viewport_dim(state, "viewport_h", 480)
     if kind == "move":
-        val layout = compute_pixel_layout(root, 0, 0, w, h)
+        val layout = _pointer_move_layout(root, w, h)
         widget_scrollbar_pointer_move(root, w, h, y, layout)
         widget_dispatch_pointer_move(root, w, h, x, y, layout)
         return state

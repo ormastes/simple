@@ -1,0 +1,92 @@
+# UISession pointer-move cost regression (deterministic, no wall clock).
+#
+# Bug: doc/08_tracking/bug/ui_session_dispatch_cost_per_pointer_event_2026-12-21.md
+# Hover used to re-lay-out the whole tree on every move. A move that keeps
+# the same hovered widget must now leave the widget store revision alone (so
+# the previous layout is reused), while still recording one access event per
+# move, and a real store change must still re-route hover through a fresh
+# layout.
+
+use std.spec
+use common.ui.builder.{column, label, build_tree_with_title}
+use common.ui.widget.{UIEvent, WidgetNode, WidgetRect}
+use common.ui.layout.{compute_pixel_layout}
+use common.ui.widget_store_ops.{widget_store_revision}
+use nogc_sync_mut.ui.session.{UISession, new_session}
+
+fn _session() -> UISession:
+    new_session(build_tree_with_title(column("pm_root", [label("pm_a", "A"), label("pm_b", "B")]), "pm", "glass_dark"))
+
+fn _rect(id: text) -> WidgetRect:
+    var found = WidgetRect(id: "", x: 0, y: 0, w: 0, h: 0)
+    for r in compute_pixel_layout(WidgetNode(id: "pm_root"), 0, 0, 640, 480):
+        if r.id == id:
+            found = r
+    found
+
+fn _move_to(session: UISession, id: text, dx: i64):
+    val r = _rect(id)
+    session.dispatch(UIEvent.MouseEvent(x: (r.x + r.w / 2) as f64 + dx as f64, y: (r.y + r.h / 2) as f64, button: "", kind: "move"))
+
+fn _moves(session: UISession) -> i64:
+    var n: i64 = 0
+    for event in session.access_events:
+        if event.event_kind == "mouse_move":
+            n = n + 1
+    n
+
+describe "UISession pointer move reuse":
+    it "keeps the store revision on moves inside the hovered widget and still records each move":
+        var session = _session()
+        _move_to(session, "pm_a", 0)
+        expect(WidgetNode(id: "pm_a").get_prop("ui_hover")).to_equal("true")
+        val revision = widget_store_revision()
+        val before = _moves(session)
+        _move_to(session, "pm_a", 1)
+        _move_to(session, "pm_a", 2)
+        _move_to(session, "pm_a", -1)
+        expect(widget_store_revision()).to_equal(revision)
+        expect(_moves(session) - before).to_equal(3)
+        expect(WidgetNode(id: "pm_a").get_prop("ui_hover")).to_equal("true")
+
+    it "re-routes hover after a store change moves the widgets":
+        var session = _session()
+        _move_to(session, "pm_b", 0)
+        expect(WidgetNode(id: "pm_b").get_prop("ui_hover")).to_equal("true")
+        expect(WidgetNode(id: "pm_a").get_prop("ui_hover")).to_equal("false")
+        val old_b = _rect("pm_b")
+        WidgetNode(id: "pm_root").set_prop("padding", "120")
+        val new_b = _rect("pm_b")
+        # Before the change (60,300) was inside pm_b; with the 120px padding it is
+        # in the root's padding band. A stale layout would keep pm_b hovered.
+        expect(old_b.x <= 60 and old_b.y <= 300 and old_b.y + old_b.h > 300).to_equal(true)
+        expect(new_b.x > 60).to_equal(true)
+        session.dispatch(UIEvent.MouseEvent(x: 60.0, y: 300.0, button: "", kind: "move"))
+        expect(WidgetNode(id: "pm_b").get_prop("ui_hover")).to_equal("false")
+        _move_to(session, "pm_b", 0)
+        expect(WidgetNode(id: "pm_b").get_prop("ui_hover")).to_equal("true")
+        WidgetNode(id: "pm_root").set_prop("padding", "")
+
+    it "does not bump the revision for a same-value prop write":
+        val node = WidgetNode(id: "pm_root")
+        node.set_prop("pm_probe", "one")
+        val revision = widget_store_revision()
+        node.set_prop("pm_probe", "one")
+        expect(widget_store_revision()).to_equal(revision)
+        node.set_prop("pm_probe", "two")
+        expect(widget_store_revision()).to_equal(revision + 1)
+
+    it "reads several props with get_props exactly like get_prop":
+        val _s = _session()
+        val node = WidgetNode(id: "pm_root")
+        node.set_prop("x", "12")
+        node.set_prop("width", "300")
+        val keys = ["x", "y", "width", "ui_children", "missing"]
+        val got = node.get_props(keys)
+        var i = 0
+        while i < keys.len():
+            expect(got[i]).to_equal(node.get_prop(keys[i]))
+            i = i + 1
+        expect(got[0]).to_equal("12")
+        expect(got[2]).to_equal("300")
+        expect(WidgetNode(id: "pm_nope").get_props(["x", "y"])).to_equal(["", ""])
