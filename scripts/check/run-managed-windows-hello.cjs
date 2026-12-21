@@ -14,6 +14,7 @@ const target = 'x86_64-pc-windows-msvc';
 const bundle = 'hello-evidence.zip';
 const maxMemberBytes = 64 * 1024 * 1024;
 const members = ['hello.obj', 'hello.exe', 'hello.stdout', 'object.log', 'link.log', 'result.sdn'];
+const taskRoles = ['compiler', 'runner', 'writer', 'template', 'clang', 'linker', 'tar'];
 const sha = gitInput.sha256File;
 
 function requireThat(ok, reason) {
@@ -202,6 +203,11 @@ function resolveTemplateWorker(template, expected, lookup = canonical) {
 }
 
 function managed(config) {
+    requireThat(path.isAbsolute(config.git) && path.parse(config.git).root.length > 1,
+        '--git requires an absolute Windows executable path');
+    const git = canonical(config.git);
+    const gitSha256 = config['git-sha256'];
+    pin(git, gitSha256);
     const { runtimeIdentity, queueSourcePath, EXTERNAL_HEADERS } = require('./check-typed-queue-incremental.cjs');
     const checkout = canonical(config.checkout, true);
     const harness = canonical(path.resolve(__dirname, '../..'), true);
@@ -213,8 +219,8 @@ function managed(config) {
     }), 'evidence root must be outside both checkouts');
     requireThat(/^[0-9a-f]{40}$/.test(config.source) && /^[0-9a-f]{40}$/.test(config.harness)
         && /^[1-9][0-9]*$/.test(config['memory-bytes']), 'expected source commits and bounded job memory');
-    const roles = {};
-    for (const name of ['compiler', 'runner', 'writer', 'template', 'clang', 'linker', 'tar']) {
+    const roles = { git };
+    for (const name of taskRoles) {
         roles[name] = canonical(config[name]);
         pin(roles[name], config[name + '-sha256']);
     }
@@ -226,8 +232,6 @@ function managed(config) {
     const env = safeEnvironment();
     const node = canonical(process.execPath);
     pin(node, config['node-sha256']);
-    const git = gitInput.resolveExecutable('git');
-    const gitSha256 = sha(git);
     function gitCommand(root, argv) {
         pin(git, gitSha256);
         return execute(git, ['-C', root, ...argv],
@@ -355,6 +359,14 @@ function managed(config) {
 }
 
 function main(argv) {
+    const keys = ['checkout', 'source', 'harness', 'output', 'memory-bytes', 'runtime',
+        'runtime-sha256', 'node-sha256', 'roles-receipt', 'roles-receipt-sha256'];
+    for (const role of [...taskRoles, 'git']) keys.push(role, role + '-sha256');
+    if (argv.length === 1 && argv[0] === '--help') {
+        console.log('Usage: node ' + adapter + '\n  ' + keys.map(key => '--' + key + ' VALUE').join('\n  '));
+        console.log('Use independently pinned role digests and an absolute Windows --git executable path.');
+        return;
+    }
     requireThat(process.platform === 'win32', 'managed Windows Hello requires native Windows Node');
     requireThat(process.execArgv.length === 0 && !Object.keys(process.env).some(name =>
         /^(NODE_OPTIONS|NODE_PATH)$/i.test(name)), 'use a clean Node invocation without preload options');
@@ -363,8 +375,6 @@ function main(argv) {
         worker(argv.slice(1));
         return;
     }
-    const keys = ['checkout', 'source', 'harness', 'output', 'memory-bytes', 'runtime', 'runtime-sha256', 'node-sha256', 'roles-receipt', 'roles-receipt-sha256'];
-    for (const role of ['compiler', 'runner', 'writer', 'template', 'clang', 'linker', 'tar']) keys.push(role, role + '-sha256');
     const options = Object.fromEntries(keys.map(key => [key, { type: 'string' }]));
     const { values } = parseArgs({ args: argv, options });
     for (const key of keys) requireThat(values[key], 'missing --' + key);

@@ -101,3 +101,40 @@ test('rejects ambient Node option hooks before any manager launch', { skip: proc
         assert.match(result.stderr, /without preload options/);
     }
 });
+
+test('documents all independently pinned tool roles, including Git and the archiver', () => {
+    const entry = path.join(__dirname, 'run-managed-windows-hello.cjs');
+    const result = spawnSync(process.execPath, [entry, '--help'], { encoding: 'utf8' });
+    assert.equal(result.status, 0);
+    for (const role of ['compiler', 'runner', 'writer', 'template', 'clang', 'linker', 'tar', 'git']) {
+        assert.match(result.stdout, new RegExp('--' + role + ' VALUE\\b'));
+        assert.match(result.stdout, new RegExp('--' + role + '-sha256 VALUE\\b'));
+    }
+    for (const role of ['runtime', 'runtime-sha256', 'node-sha256', 'roles-receipt', 'roles-receipt-sha256']) {
+        assert.match(result.stdout, new RegExp('--' + role + ' VALUE\\b'));
+    }
+});
+
+test('requires absolute, independently pinned Git before accessing the fixture checkout',
+    { skip: process.platform !== 'win32' }, () => {
+        const entry = path.join(__dirname, 'run-managed-windows-hello.cjs');
+        const env = Object.fromEntries(Object.entries(process.env)
+            .filter(([name]) => !/^(NODE_OPTIONS|NODE_PATH)$/i.test(name)));
+        const base = ['checkout', 'source', 'harness', 'output', 'memory-bytes', 'runtime', 'runtime-sha256',
+            'node-sha256', 'roles-receipt', 'roles-receipt-sha256'];
+        for (const role of ['compiler', 'runner', 'writer', 'template', 'clang', 'linker', 'tar']) {
+            base.push(role, role + '-sha256');
+        }
+        const args = base.flatMap(name => ['--' + name, 'unused']);
+        function refuses(extra, diagnostic) {
+            const result = spawnSync(process.execPath, [entry, ...args, ...extra], { env, encoding: 'utf8' });
+            assert.equal(result.status, 1);
+            assert.match(result.stderr, diagnostic);
+        }
+        refuses([], /missing --git/);
+        refuses(['--git', process.execPath], /missing --git-sha256/);
+        for (const program of ['git.exe', '\\git.exe']) {
+            refuses(['--git', program, '--git-sha256', sha], /absolute Windows executable path/);
+        }
+        refuses(['--git', process.execPath, '--git-sha256', sha], /input identity changed/);
+    });
