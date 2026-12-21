@@ -1175,6 +1175,71 @@ pub fn bmff_walk_boxes_bounded(
 
     Ok(boxes)
 
+pub struct BmffFragmentByteLimit:
+    value: i64
+
+pub struct BmffChildBoxLimit:
+    value: i64
+
+pub struct BmffTrackFragmentBudget:
+    max_payload_bytes: BmffFragmentByteLimit
+    max_child_boxes: BmffChildBoxLimit
+    max_samples: BmffRunSampleLimit
+
+pub struct BmffTrackFragment:
+    header: BmffTrackFragmentHeader
+    base_decode_time: Option<BmffDecodeTime>
+    runs: [BmffTrackRun]
+
+pub fn bmff_decode_traf_bounded(
+    box: BmffBox,
+    budget: BmffTrackFragmentBudget
+) -> Result<BmffTrackFragment, text>:
+    """Read clear track fragment control boxes and retain run order."""
+    val max_bytes = budget.max_payload_bytes.value
+    val max_samples = budget.max_samples.value
+    if box.box_type != "traf":
+        return Err("bmff: expected a traf box")
+    if max_bytes < 0 or max_samples < 0 or box.payload.len() > max_bytes:
+        return Err("bmff: invalid or exceeded traf budget")
+    val children = bmff_walk_boxes_bounded(box.payload, budget.max_child_boxes.value, max_bytes)
+    if val Err(message) = children:
+        return Err(message)
+    var header: Option<BmffTrackFragmentHeader> = None
+    var decode_time: Option<BmffDecodeTime> = None
+    var runs: [BmffTrackRun] = []
+    var remaining_samples = max_samples
+    for child in children.unwrap():
+        if child.box_type == "tfhd":
+            if not header.is_none():
+                return Err("bmff: duplicate tfhd in traf")
+            val decoded = bmff_decode_tfhd(child)
+            if val Err(message) = decoded:
+                return Err(message)
+            header = Some(decoded.unwrap())
+        elif child.box_type == "tfdt":
+            if not decode_time.is_none():
+                return Err("bmff: duplicate tfdt in traf")
+            val decoded = bmff_decode_tfdt(child)
+            if val Err(message) = decoded:
+                return Err(message)
+            decode_time = Some(decoded.unwrap())
+        elif child.box_type == "trun":
+            val decoded = bmff_decode_trun(child, BmffRunSampleLimit(value: remaining_samples))
+            if val Err(message) = decoded:
+                return Err(message)
+            val run = decoded.unwrap()
+            remaining_samples = remaining_samples - run.samples.len()
+            runs.push(run)
+        elif child.box_type == "senc" or child.box_type == "saiz" or child.box_type == "saio":
+            return Err("bmff: traf auxiliary sample data requires a supported provider")
+    if header.is_none():
+        return Err("bmff: traf missing tfhd")
+    val fragment = header.unwrap()
+    if fragment.duration == BmffFragmentDuration.Empty and remaining_samples != max_samples:
+        return Err("bmff: empty-duration traf contains samples")
+    Ok(BmffTrackFragment(header: fragment, base_decode_time: decode_time, runs: runs))
+
 # ============================================================================
 # Packet-Preserving Remux: Ogg -> ISO BMFF (ftyp + moov + mdat)
 # ============================================================================

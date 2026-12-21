@@ -28,6 +28,7 @@ use std.common.media.container.{
     bmff_decode_trex,
     BmffRunSampleLimit, bmff_decode_trun,
     BmffDecodeTime, BmffFileOffset, BmffMediaByteRange, bmff_resolve_track_run,
+    BmffFragmentByteLimit, BmffChildBoxLimit, BmffTrackFragmentBudget, bmff_decode_traf_bounded,
     bmff_decode_tfdt, bmff_encode_box, bmff_walk_boxes_bounded, remux_ogg_to_bmff_mdat
 }
 use std.common.media.core.{ResourceBudget}
@@ -433,6 +434,53 @@ describe "Media containers (Ogg, EBML, ISO BMFF, packet-preserving remux)":
         expect(bmff_resolve_track_run(run, fragment, defaults, time, base, tight).is_err()).to_equal(true)
         val overflow = BmffDecodeTime(track_ticks: 9223372036854775807)
         expect(bmff_resolve_track_run(run, fragment, defaults, overflow, base, bounds).is_err()).to_equal(true)
+
+    it "reads ordered runs from a track fragment with cumulative sample and child budgets":
+        val box = BmffBox(box_type: "traf", used_largesize: false, payload: [
+            0u8, 0u8, 0u8, 16u8, 116u8, 102u8, 104u8, 100u8,
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 7u8,
+            0u8, 0u8, 0u8, 16u8, 116u8, 102u8, 100u8, 116u8,
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 9u8,
+            0u8, 0u8, 0u8, 16u8, 116u8, 114u8, 117u8, 110u8,
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8,
+            0u8, 0u8, 0u8, 16u8, 116u8, 114u8, 117u8, 110u8,
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 2u8
+        ])
+        val budget = BmffTrackFragmentBudget(
+            max_payload_bytes: BmffFragmentByteLimit(value: 64),
+            max_child_boxes: BmffChildBoxLimit(value: 4), max_samples: BmffRunSampleLimit(value: 3)
+        )
+        val fragment = bmff_decode_traf_bounded(box, budget).unwrap()
+        expect(fragment.header.track_id.value).to_equal(7)
+        expect(fragment.base_decode_time.unwrap().track_ticks).to_equal(9)
+        expect(fragment.runs.len()).to_equal(2)
+        expect(fragment.runs[0].samples.len()).to_equal(1)
+        expect(fragment.runs[1].samples.len()).to_equal(2)
+        val tight = BmffTrackFragmentBudget(
+            max_payload_bytes: budget.max_payload_bytes,
+            max_child_boxes: budget.max_child_boxes, max_samples: BmffRunSampleLimit(value: 2)
+        )
+        expect(bmff_decode_traf_bounded(box, tight).is_err()).to_equal(true)
+        val too_few_boxes = BmffTrackFragmentBudget(
+            max_payload_bytes: budget.max_payload_bytes,
+            max_child_boxes: BmffChildBoxLimit(value: 3), max_samples: budget.max_samples
+        )
+        expect(bmff_decode_traf_bounded(box, too_few_boxes).is_err()).to_equal(true)
+
+    it "rejects track fragments missing a unique track header":
+        val budget = BmffTrackFragmentBudget(
+            max_payload_bytes: BmffFragmentByteLimit(value: 32),
+            max_child_boxes: BmffChildBoxLimit(value: 2), max_samples: BmffRunSampleLimit(value: 0)
+        )
+        val missing = BmffBox(box_type: "traf", used_largesize: false, payload: [])
+        val duplicate = BmffBox(box_type: "traf", used_largesize: false, payload: [
+            0u8, 0u8, 0u8, 16u8, 116u8, 102u8, 104u8, 100u8,
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 7u8,
+            0u8, 0u8, 0u8, 16u8, 116u8, 102u8, 104u8, 100u8,
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 7u8
+        ])
+        expect(bmff_decode_traf_bounded(missing, budget).is_err()).to_equal(true)
+        expect(bmff_decode_traf_bounded(duplicate, budget).is_err()).to_equal(true)
 
     it "reads 32-bit and 64-bit fragmented MP4 decode times in track ticks":
         val input: [u8] = [
