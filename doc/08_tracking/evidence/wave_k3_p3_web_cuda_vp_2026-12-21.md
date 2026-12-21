@@ -31,8 +31,8 @@
     - Result: `Passed: 7, Failed: 0, Results: 7 total, 7 passed, 0 failed`, `Duration: 89793ms`, `RC=0`.
     - Note: earlier Thor/G2 runs timed out at 50s/600s; on this host with `<tip-seed>` all 7 examples including AC-7 (200px & 100px huge-font button box and label ink rows vs Chrome 159) completed and passed.
   - `timeout 90 <tip-seed> test test/01_unit/browser_engine/form_control_huge_font_line_height_prevention_spec.spl --mode=interpreter --no-session-daemon` (new prevention spec)
-    - Result: `Passed: 3, Failed: 0, Results: 3 total, 3 passed, 0 failed`, `Duration: 2466ms`, `RC=0`.
-    - Verifies `apply_authored_style_metadata` (`simple_web_html_layout_renderer_declarations.spl:1660-1661`): default `<button>` retains `FORM_CONTROL_UA_LINE_HEIGHT_RATIO` (`-12`), `<button style="font-size:200px">` and `<button style="font-size:100px">` clear the sentinel, and `<button style="font-size:200px;line-height:1.2">` preserves the explicit author ratio.
+    - Result: `Passed: 3, Failed: 0, Results: 3 total, 3 passed, 0 failed`, `Duration: 2424ms`, `RC=0`.
+    - Verifies `apply_authored_style_metadata` (`simple_web_html_layout_renderer_declarations.spl:1660-1661`): default `<button>` retains `FORM_CONTROL_UA_LINE_HEIGHT_RATIO` (`-12`), `<button style="font-size:200px">` and `<button style="font-size:100px">` resolve to `0` when `browser_host_has_measured_face_set()` is `true` and retain `FORM_CONTROL_UA_LINE_HEIGHT_RATIO` when `false`, and `<button style="font-size:200px;line-height:1.2">` preserves the explicit author ratio.
 - **CU-015 close evidence:**
   - Reproducer: `test/01_unit/browser_engine/form_control_sizing_label_chrome159_spec.spl` (`7/7 PASS`).
   - Prevention: `test/01_unit/browser_engine/form_control_huge_font_line_height_prevention_spec.spl` (`3/3 PASS`).
@@ -81,7 +81,7 @@
       ```
     - In `src/compiler_rust/compiler/src/interpreter_extern/gpu.rs`, `rt_cuda_mem_alloc_fn` (lines `2302-2325`) and `rt_cuda_memcpy_htod_fn` (lines `2345-2361`) do not call `dl_ensure_context(fns)`, while `rt_cuda_init_fn` (lines `1427-1440`) only calls `cuInit(0)`. When `cuda_f64_compute_ops_live_spec.spl` runs standalone without calling `rt_cuda_ctx_create`/`rt_cuda_ctx_set_current`, `cuMemAlloc` returns `-201` (`CUDA_ERROR_INVALID_CONTEXT`).
   - `test/01_unit/lib/nogc_sync_mut/gpu/cuda_peer_sffi_spec.spl` (`--mode=interpreter --no-session-daemon`): **`2/2 PASS` (`Duration: 881ms`, `RC=0`)** (creates and binds an explicit CUDA context).
-  - Direct live GB10 probes with explicit context (`rt_cuda_ctx_create` + `rt_cuda_ctx_set_current`) AND new lane-unique spec `test/02_integration/gpu/cuda_f64_compute_ops_ctx_live_spec.spl` (`--mode=interpreter --no-session-daemon`): **`1/1 PASS` (`Duration: 791ms`, `RC=0`)** — ALL **7** `rt_cuda_f64_*` interpreter shims executed real PTX kernels via dlopen driver with zero `-3` sentinel and exact IEEE-754 results:
+  - Direct live GB10 probes with explicit context (`rt_cuda_ctx_create` + `rt_cuda_ctx_set_current`) AND new lane-unique spec `test/02_integration/gpu/cuda_f64_compute_ops_ctx_live_spec.spl` (`--mode=interpreter --no-session-daemon`, `environment_id=linux_aarch64_gb10_cuda`, guards device ops/frees on `d_* > 0`): **`1/1 PASS` (`Duration: 731ms`, `RC=0`)** — ALL **7** `rt_cuda_f64_*` interpreter shims executed real PTX kernels via dlopen driver with zero `-3` sentinel and exact IEEE-754 results:
     - `rt_cuda_f64_binary_op` (add): `rc=0`, `[4.5, 8.0, 1.0]`
     - `rt_cuda_f64_sum`: `rc=0`, `6.0`
     - `rt_cuda_f64_minmax`: `rc=0`, min `-3.0`, max `6.0`
@@ -90,7 +90,7 @@
     - `rt_cuda_f64_sum_axis` (`2x3, axis=1`): `rc=0`, `[6.0, 15.0]`
     - `rt_cuda_f64_slice_2d` (`cols=3, r=0..2, c=1..3`): `rc=0`, `[2.0, 3.0, 5.0, 6.0]`
 - **Why HELD:** Although the original `-3` not-compiled-in sentinel defect is confirmed fixed on all 7 `rt_cuda_f64_*` shims under an explicit CUDA context on live GB10, the bug's cited standalone reproducer `test/02_integration/gpu/cuda_f64_compute_ops_live_spec.spl` fails (`0/1`, `d_a=-201 CUDA_ERROR_INVALID_CONTEXT`). Held honestly at `verification_pending` pending `dl_ensure_context` in `rt_cuda_mem_alloc_fn` / `rt_cuda_memcpy_*_fn` (or explicit context creation in `cuda_f64_compute_ops_live_spec.spl`).
-- **New receipts:** `rcpt_k3_b3_live_spec_20261221` (fail, interpreter, 1), `rcpt_k3_b3_peer_sffi_20261221` (pass, interpreter, 2), `rcpt_k3_b3_ctx_all7_20261221` (pass, interpreter, 1).
+- **New receipts:** `rcpt_k3_b3_live_spec_20261221` (fail, interpreter, 1), `rcpt_k3_b3_peer_sffi_20261221` (pass, interpreter, 2, `linux_aarch64_gb10_cuda`), `rcpt_k3_b3_ctx_all7_20261221` (pass, interpreter, 1, `linux_aarch64_gb10_cuda`).
 - **Blockers:** historical `blk_thor_gpu_reset_20261219` preserved (Thor-specific); added `blk_k3_cuda_live_spec_invalid_context_20261221`.
 
 ### 4. `rel_health_rber_and_corrected_events_blind_to_ladder_recoveries_2026-09-01` — CLOSED (`fixed`)
