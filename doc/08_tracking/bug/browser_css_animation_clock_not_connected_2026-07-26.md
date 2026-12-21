@@ -95,3 +95,19 @@ The session clock now demonstrably drives rAF and CSS keyframes:
 
 Remaining open: target-binary (native) evidence; non-hosted browser surfaces.
 
+
+## Update 2026-12-21 — interpreter landmine no longer reproduces
+
+Re-run on `origin/release/1.0.0` (`84447208fff`) with the release spec seed
+(`simple-local-20261205-lazyjit-beta`, `SIMPLE_LIB=src`):
+
+- `test/01_unit/browser_engine/browser_animation_clock_spec.spl` —
+  `executed=2 passed=2 failed=0`. The CSS-pixels example that was RED on
+  `invalid assignment: cannot assign field on non-object value` now passes.
+- `test/03_system/feature/web_platform/effects/gui_effects_in_development_spec.spl`
+  (`--tag in-development`) — `executed=8 passed=8`, including the keyframe
+  `animationend` and transition `transitionend` examples.
+
+Still open (not reproducible from `src/lib`, so this record stays open):
+target-binary (native) evidence, and the non-hosted browser surfaces under
+`src/app/browser/**` (frozen for this lane).
