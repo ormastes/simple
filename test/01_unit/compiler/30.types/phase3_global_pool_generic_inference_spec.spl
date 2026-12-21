@@ -14,15 +14,18 @@ use std.spec.{describe, it, expect, step}
 use std.io_runtime.{file_read}
 use app.bug.workaround_index.{parse_workaround_source}
 use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
 use compiler.core.ast.{ast_reset}
 use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
 use compiler.hir.hir.{HirFunction}
-use compiler.hir.hir_types.{HirTypeKind}
-use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_types.{HirModule, HirTypeKind}
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
 use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
 use compiler.types.type_infer.*
 use compiler.types.type_infer_types.{HmInferContext}
-use compiler.driver.hir_typecheck_consumer_v1.{collect_module_typecheck_receipt_v1}
+use compiler.driver.hir_typecheck_consumer_v1.{HirTypecheckReceiptV1, collect_module_typecheck_receipt_v1}
 use compiler.driver.driver_typecheck_severity.{TypecheckPassSeverity}
 
 fn infer_pool_module(source: text, name: text) -> HmInferContext:
@@ -35,6 +38,63 @@ fn infer_pool_module(source: text, name: text) -> HmInferContext:
     var ctx = HmInferContext.with_builtins()
     ctx.infer_module(hir)
     ctx
+
+fn queue_transport_receipt(container: text, callback: text) -> HirTypecheckReceiptV1:
+    ast_reset()
+    val provider = "nvme_queue_config"
+    val consumer = "queue_nominal_transport"
+    val firmware_dir = "examples/09_embedded/simpleos_nvme_fw/fw/"
+    val consumer_path = "queue_nominal_transport.spl"
+    val consumer_source = "use nvme_queue_config.\{QueueId, QueueDepth, QueueConfig, configure_queue\}\n\n" +
+        "fn select_first<T>(values: [T]) -> T:\n    values[0]\n\n" +
+        "fn keep_id(value: QueueId) -> QueueId:\n    value\n\n" +
+        "fn depth_to_id(_value: QueueDepth) -> QueueId:\n    QueueId(value: 7)\n\n" +
+        "fn apply_id(f: fn(QueueId) -> QueueId, value: QueueId) -> QueueId:\n    f(value)\n\n" +
+        "fn configure_from_transport() -> QueueConfig:\n" +
+        "    val ids: [QueueId] = [QueueId(value: 7)]\n" +
+        "    val depths: [QueueDepth] = [QueueDepth(value: 7)]\n" +
+        "    val id = select_first<QueueId>(" + container + ")\n" +
+        "    val chosen = apply_id(" + callback + ", id)\n" +
+        "    configure_queue(chosen, depths[0])\n"
+    val log = Logger(level: 0)
+    var sources: [SourceFile] = []
+    var modules: Dict<text, Module> = {}
+    for name in [provider, "nvme_admin", "nvme_admin_types", "nvme_types", "nvme_payload", "hil_queue"]:
+        val path = firmware_dir + name + ".spl"
+        val source = file_read(path)
+        expect(source.len() > 0).to_equal(true)
+        modules[name] = parse_full_frontend(source, path, name, log)
+        sources.push(SourceFile(path: path, content: source, module_name: name))
+    modules[consumer] = parse_full_frontend(consumer_source, consumer_path, consumer, log)
+    sources.push(SourceFile(path: consumer_path, content: consumer_source, module_name: consumer))
+    val registry = module_surfaces_from_modules(modules, sources).unwrap()
+    var provider_lowering = hirlowering_for_module(firmware_dir + provider + ".spl", registry)
+    val provider_hir = provider_lowering.lower_module(modules[provider])
+    expect(provider_lowering.errors.len()).to_equal(0)
+    var consumer_lowering = hirlowering_for_module(consumer_path, registry)
+    val consumer_hir = consumer_lowering.lower_module(modules[consumer])
+    expect(consumer_lowering.errors.len()).to_equal(0)
+    var project: Dict<text, HirModule> = {}
+    project[provider] = provider_hir
+    collect_module_typecheck_receipt_v1(consumer, consumer_hir, TypecheckPassSeverity.Deny, false, false, project)
+
+describe "nominal queue arguments through a generic array and typed callback":
+    it "carries matching types to the public configure_queue call":
+        step("Extract a QueueId from the generic array and pass it through a matching callback")
+        val receipt = queue_transport_receipt("ids", "keep_id")
+        expect(receipt.errors.len()).to_equal(0)
+
+    it "rejects a QueueDepth array at a generic QueueId argument":
+        step("Keep the callback and public call fixed and change only the array argument")
+        val receipt = queue_transport_receipt("depths", "keep_id")
+        expect(receipt.errors.join("\n")).to_contain(
+            "[typecheck] queue_nominal_transport: 18:36: type mismatch: expected QueueId, found QueueDepth")
+
+    it "rejects the wrong nominal callback input even with a matching output":
+        step("Keep the array and public call fixed and change only the callback argument")
+        val receipt = queue_transport_receipt("ids", "depth_to_id")
+        expect(receipt.errors.join("\n")).to_contain(
+            "[typecheck] queue_nominal_transport: 19:27: type mismatch: expected QueueId, found QueueDepth")
 
 val GLOBAL_POOL_GENERIC_SRC = """
 extern fn rt_promote<T>(value: T) -> bool
