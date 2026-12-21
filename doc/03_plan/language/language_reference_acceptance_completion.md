@@ -532,6 +532,12 @@ powershell.exe -NoProfile -File scripts/check/compare-compact-callbacks.ps1 `
 
 The report preserves both runs' raw rows and reports medians for each call count and wall-time differences within each pair. A qualifying comparison uses the same fixture, backend, host label, measurement scope, and number of complete passing iterations in both runs. Keep the original run logs and the operator's record of host load with the report.
 
+### Windows compact callback measurement with runtime counts (v3)
+
+Add `-SameSourceRuntimeCount` to the measurement command on both admitted CLIs to run each pair from the same source file and with the same CLI arguments. The harness sets `SIMPLE_COMPACT_CALLBACK_CALLS` for the child process. The program accepts only `0` and `128` and checks its sum before printing the corresponding `0` or `8256` marker. Six source files make up fixture tree `33734e708cfc7ccab9b9cd7e8fcfa6920fe198bb`. Run both members of each pair through the same interpreter entry without script arguments, so the count control does not change how the interpreter selects its source or cache route.
+
+Keep the same exit status, stdout, stderr, and receipt evidence. The harness publishes `results.sdn` after every warmup and sample passes and it rechecks the fixture bytes and CLI digest. The final receipt ends with `complete: true`. The same comparison command accepts two complete `simple-compact-callback-measurement-v3` receipts and produces `simple-compact-callback-comparison-v2`. Compare receipts within one measurement version. Each sample still starts a fresh CLI process. The paired wall-time difference includes the accumulator and runtime count selection alongside callback work, and cache state may vary between processes. Report both raw observations and the paired differences.
+
 ### Historical Windows compact callback baseline (v1)
 
 The v1 script recorded the CLI digest, source tree, wall time, sampled peak process working set, and verdict. Each timed process checked and printed `8256` after 128 calls. The script warmed the inventory once and rotated the order for later samples. It had no zero-call controls and could miss peaks for children exiting before the first poll.
