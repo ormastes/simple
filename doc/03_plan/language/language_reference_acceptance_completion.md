@@ -571,11 +571,14 @@ own execution results.
 
 The executable SHA-256 was
 `d67933f48e352cdbc76aa99aec39ee293ef589f31998a83e9b193c9ae7f6993f`.
-The `loader-memfd-032955/receipt.sdn` SHA-256 is unverified — a truncated
-60-hex value `f6370dd0db08dadb5dc80afadf0f3a8455e2ba055446001e65024cef14f7`
-was recorded in the original PR `#19073` note, and the full 64-hex digest is
-absent from this repository (the receipt was intended to bind the release
-sources, toolchain, executable and result).
+The retained `loader-memfd-032955/receipt.sdn` SHA-256 is
+`f6370dd0db08dadb5dc80fb4c93a24c96be9ea2bfc61afc85700f7807912d5be`.
+The retained `source.tar` SHA-256 is
+`12781cf03e78653cdcd78a223e7663fe32a8fd7a211ba9db0cc726804a5276c0`.
+The archive identifies release commit `032955ae829bec1c2588e0299ae5a28fdde65f4a`,
+and both the private snapshot header and the C self-check match that
+commit's Git blobs. The receipt also binds the blob inventory, launcher,
+toolchain log, executable and passing test output.
 
 At `5dd1835221a1d2ec9109cf658e9b3724664aaed3`, a deterministic
 size-mismatch fixture checked descriptor reuse on the refusal path. The
