@@ -1119,17 +1119,35 @@ Functions may not return repeated same-type anonymous tuple fields such as
 
 ### Default Parameters
 
-```text
-fn connect(host: text, port: i64 = 8080, timeout: i64 = 30):
-    # port defaults to 8080, timeout to 30
-    ...
+In this interpreter example, instance and static methods use the declared
+default when the caller omits the argument. An explicit argument supplies its
+own value. [Default parameter SSpec](../../../test/01_unit/compiler/default_param_method_call_forms_spec.spl)
+
+```sdoctest:tag=example-default-method-parameters
+>>> class DefaultParamCallForms:
+...     fn instance_i64(self, value: i64 = 41) -> i64: value
+...     static fn static_i64(value: i64 = 41) -> i64: value
+>>> val probe = DefaultParamCallForms()
+>>> print probe.instance_i64()
+41
+>>> print probe.instance_i64(73)
+73
+>>> print DefaultParamCallForms.static_i64()
+41
+>>> print DefaultParamCallForms.static_i64(73)
+73
 ```
 
 ### Named Arguments
 
-```text
-connect("localhost", port: 3000)
-connect(host: "example.com", timeout: 60, port: 443)
+In this interpreter example, `machine:` selects the second parameter and leaves
+the first at its default. [Named argument SSpec](../../../test/01_unit/compiler/interpreter/named_arg_skip_default_spec.spl)
+
+```sdoctest:tag=example-named-argument-skips-default
+>>> fn mk(arch: text = "x86", machine: text = "virt") -> text:
+...     arch + "/" + machine
+>>> print mk(machine: "q35")
+x86/q35
 ```
 
 ### Variadic Parameters
