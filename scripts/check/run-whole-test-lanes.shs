@@ -739,6 +739,10 @@ exec_lane_command() (
     shift 2
     export SIMPLE_BINARY="$_elc_compiler" SIMPLE_TEST_BINARY="$_elc_compiler"
     unset SIMPLE_SDOCTEST_REVIEWED_EVIDENCE
+    if [ "$LANGUAGE_REFERENCE" -eq 1 ] || [ "$TRACE_QUEUE" -eq 1 ]; then
+        # The admitted CLI must also execute any child source runs.
+        export SIMPLE_NO_BOOTSTRAP_DELEGATE=1
+    fi
     if [ "$LANGUAGE_REFERENCE" -eq 1 ]; then
         export SIMPLE_SDOCTEST_PROFILE=1 SIMPLE_SDOCTEST_REVIEWED_EVIDENCE=1
         if [ ! -f "$_elc_root/$_rl_target" ] || [ ! -r "$_elc_root/$_rl_target" ]; then
@@ -876,6 +880,7 @@ run_trace_queue() (
     mkdir "$_rtq_dir" || return 2
     export TMPDIR="$_rtq_dir" SIMPLE_RUNTIME_MODE=interpreter
     export SIMPLE_BINARY="$RESOLVED_COMPILER" SIMPLE_TEST_BINARY="$RESOLVED_COMPILER"
+    export SIMPLE_NO_BOOTSTRAP_DELEGATE=1
     _rtq_rc=0
     # Run the queue projection directly. Required Gates owns the structural
     # check, so this lane need not audit every governed file in the tree.
@@ -1287,6 +1292,11 @@ case "$*" in
             *.md)
                 [ "${SIMPLE_SDOCTEST_PROFILE:-}" = 1 ] &&
                     [ "${SIMPLE_SDOCTEST_REVIEWED_EVIDENCE:-}" = 1 ] || exit 7
+                if [ "${MOCK_EXPECT_NO_DELEGATE:-}" = 1 ]; then
+                    [ "${SIMPLE_NO_BOOTSTRAP_DELEGATE:-}" = 1 ] &&
+                        [ "${SIMPLE_BOOTSTRAP_DRIVER:-}" = fixture-unadmitted ] || exit 8
+                    echo "MOCK_NO_BOOTSTRAP_DELEGATE:1"
+                fi
                 _mock_zero=0000000000000000000000000000000000000000000000000000000000000000
                 _mock_record="sdoctest_reviewed: [\"$3\", \"example-fixture\", \"$_mock_zero\", \"$_mock_zero\"]"
                 case "${MOCK_REFERENCE_RECEIPT_MODE:-valid}" in
@@ -1473,10 +1483,14 @@ EOF
     st_expect_grep "reference-malformed-reason" "$_st_dir/last.err" "requires a phase-stamped full CLI"
     st_expect_grep "reference-blocked-summary" "$_st_summary_path" "status: blocked"
     st_expect_grep "reference-blocked-preserves-broad" "$_st_ref_out/whole-test-lanes.sdn" "requested_lane: all"
-    st_expect_rc "reference-pages" 0 env SIMPLE_SDOCTEST_PROFILE=0 "$@" --lane md
+    st_expect_rc "reference-pages" 0 env SIMPLE_SDOCTEST_PROFILE=0 \
+        SIMPLE_NO_BOOTSTRAP_DELEGATE=0 SIMPLE_BOOTSTRAP_DRIVER=fixture-unadmitted \
+        MOCK_EXPECT_NO_DELEGATE=1 "$@" --lane md
     for _st_page in $_st_pages; do
         st_expect_grep "reference-$_st_page" "$_st_ref_out/md-${_st_page##*/}.log" \
             "MOCK_ARGV:test --sdoctest doc/07_guide/$_st_page.md --no-db --mode=interpreter"
+        st_expect_grep "reference-no-delegate-$_st_page" "$_st_ref_out/md-${_st_page##*/}.log" \
+            "MOCK_NO_BOOTSTRAP_DELEGATE:1"
     done
     for _st_receipt_mode in missing duplicate stale wrong-path; do
         st_expect_rc "reference-receipt-$_st_receipt_mode" 1 env \
@@ -1531,11 +1545,15 @@ EOF
     cat > "$_st_scripts/check/trace-queue-result.shs" <<'EOF'
 set -eu
 [ -d "$1/test/03_system" ] && [ "$2" = 1111111111111111111111111111111111111111 ] || exit 2
-[ "$3" = --run-queue ] && [ "$4" = "$SIMPLE_BINARY" ] && [ "$SIMPLE_RUNTIME_MODE" = interpreter ] || exit 2
+[ "$3" = --run-queue ] && [ "$4" = "$SIMPLE_BINARY" ] && [ "$4" = "$SIMPLE_TEST_BINARY" ] &&
+    [ "$SIMPLE_RUNTIME_MODE" = interpreter ] && [ "$SIMPLE_NO_BOOTSTRAP_DELEGATE" = 1 ] &&
+    [ "$SIMPLE_BOOTSTRAP_DRIVER" = fixture-unadmitted ] || exit 2
 mkdir "$TMPDIR/trace-queue.fixture"
 echo "fixture: no worker receipt"
 EOF
-    st_expect_rc "queue-receipt-required" 2 sh "$_st_scripts/check/run-whole-test-lanes.shs" \
+    st_expect_rc "queue-receipt-required" 2 env \
+        SIMPLE_NO_BOOTSTRAP_DELEGATE=0 SIMPLE_BOOTSTRAP_DRIVER=fixture-unadmitted \
+        sh "$_st_scripts/check/run-whole-test-lanes.shs" \
         --lane sspec --mode native --trace-queue --compiler "$_st_dir/p4_pkg/bin/simple" \
         --cli-digest "$_st_p4_sha" --producer-phase 3 --producer-digest "$_st_cnt_sha" \
         --source-commit "$_st_compiler_commit" --compiler-source-commit "$_st_compiler_commit" \
