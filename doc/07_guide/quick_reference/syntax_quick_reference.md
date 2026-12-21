@@ -554,8 +554,18 @@ val scores: {text: i64} = {}
 
 ### Sets
 
-```text
-val unique = {1, 2, 3}
+A set literal starts with `s{` and keeps one copy of each distinct value.
+This interpreter example checks the resulting size and membership.
+
+```sdoctest:tag=example-set-literal-membership
+>>> use std.nogc_sync_mut.src.set.{Set}
+>>> val unique = s{1, 2, 2, 3}
+>>> print unique.len()
+3
+>>> print unique.contains(2)
+true
+>>> print unique.contains(4)
+false
 ```
 
 ### Spread Operator

@@ -6,6 +6,7 @@ Use the guides for the supported language surface and the specification manuals 
 | --- | --- | --- |
 | Syntax and grammar | [Quick reference](../07_guide/quick_reference/syntax_quick_reference.md) · [Syntax guide](../07_guide/language/syntax.md) | [Simple grammar](01_unit/compiler/parser/grammar_simple_spec.md) |
 | Types and inference | [Type system guide](../07_guide/language/type_system.md) | [Type system](01_unit/compiler/types/type_system_spec.md) · [Type inference](01_unit/compiler/types/type_inference_spec.md) |
+| Set literals | [Quick reference](../07_guide/quick_reference/syntax_quick_reference.md#sets) | [Set literal specification](03_system/feature/usage/set_literal_spec.md) |
 | Nominal types and units | [Units guide](../07_guide/language/units.md) | [Unit registry](01_unit/compiler/types/units_newunit_registry_spec.md) |
 | Module imports | [Module system](../07_guide/language/module_system.md) | [Import syntax](02_integration/compiler/import_syntax_spec.md) |
 | Lazy imports | [Quick reference](../07_guide/quick_reference/syntax_quick_reference.md#lazy-imports-use-lazy) | [Interpreter first-use fixture](../../test/01_unit/compiler/95.interp/use_lazy_first_use_spec.spl) |
@@ -15,7 +16,7 @@ Use the guides for the supported language surface and the specification manuals 
 The [executable test tree](../../test/README.md) owns SSpec scenario source. The generated manuals in this directory mirror the test tree by level, including [unit](01_unit), [integration](02_integration), [system](03_system), [smoke](04_smoke), and [performance](05_perf). [Formal verification artifacts](00_formal_verification) describe the specific models and claims they check.
 
 The [reviewed example inventory](../../config/traceability/language-reference-examples.sdn)
-lists 37 authored examples from the quick reference, syntax guide, and type
+lists 38 authored examples from the quick reference, syntax guide, and type
 system guide. Run the [focused interpreter command](../03_plan/language/language_reference_acceptance_completion.md#markdown-extraction-measurement)
 in a clean candidate checkout with its admitted full CLI. The lane requires
 a fresh passing receipt for each listed example on that interpreter.
