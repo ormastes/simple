@@ -44,13 +44,21 @@ it; zero successful hosted runs since 2026-12-20T12:00Z.
    (`VERDICT — ABORTED: stage=stage2 exit=1`) — the Stage 2 native build itself.
 5. **History: 0 successes in the last 200 `cache-main-writer` runs** (back to
    2026-12-07). This is chronic, not a new regression.
-6. **Wedge amplification:** the workflow has `concurrency: group: cache-main-writer,
-   cancel-in-progress: false`. Main receives pushes every ~5–15 min; each push
-   queues a new writer run (cancelling the pending one) while the in-progress
-   doomed ~4 h run holds the group. GitHub also cancels *pending* runs of every
-   other workflow's concurrency group on each superseding push, so no other
-   verification workflow (Required Gates, Whole Test Lanes, Phase Ladder,
-   code-idiom-gates, …) ever starts — matching "zero successful hosted runs".
+6. **Wedge amplification (separate from other workflows):** `cache-main-writer`
+   has `concurrency: group: cache-main-writer, cancel-in-progress: false`. Main
+   receives pushes every ~5–15 min; each push queues a new writer run
+   (replacing its own pending run) while the in-progress doomed ~4 h run holds
+   the `cache-main-writer` group. Independently, rapid pushes supersede pending
+   or in-progress runs in other `push: [main]` workflows that declare their own
+   `cancel-in-progress: true` concurrency groups (for example,
+   `code-idiom-gates.yml` on `push: [main, master, develop]`). That is a
+   separate trigger/concurrency behavior — `cache-main-writer` does **not**
+   share a concurrency group with those workflows: `required-gates.yml` triggers
+   on `pull_request` / `merge_group` / `workflow_dispatch` (`cancel-in-progress:
+   true`); `whole-test-lanes.yml` triggers on `push: ['release/**']` (not
+   `main`; `cancel-in-progress` is true except on `workflow_dispatch`); and
+   `phase-ladder.yml` triggers on `push: ['release/**', release_phase3]` (not
+   `main`) with `cancel-in-progress: false`.
 7. **Runner registration gap (row 463):**
    `GET /repos/ormastes/simple/actions/runners` → `{"total_count":0,"runners":[]}`.
    Zero self-hosted runners are registered. Row 463's workflow
@@ -74,10 +82,13 @@ Root cause, in three parts:
    (88), campaign-timeout kills (124), and matrix test failures (1). Additionally,
    current main has failing Stage 2 test content (run 50569833662, status=1),
    which no runner size can paper over.
-2. **Trigger/concurrency design (amplifier):** a ~4–6 h job triggered on every
-   main push with a no-cancel concurrency group guarantees the group is
-   permanently occupied by a run that always fails, and the push cadence
-   (~every 10 min) cancels every other workflow's queued runs before they start.
+2. **Trigger/concurrency design (amplifier):** a ~4 h failing job triggered on
+   every `main` push with `cancel-in-progress: false` guarantees the
+   `cache-main-writer` group is permanently occupied by a doomed run, while
+   rapid pushes replace its own pending run. Independently, rapid `main` pushes
+   also supersede runs in other `push: [main]` workflows' own
+   `cancel-in-progress: true` concurrency groups (not shared with
+   `cache-main-writer`).
 3. **Missing runner registration (row 463):** no `[self-hosted, ARM64]` runner
    exists, so code-idiom-gates can never execute.
 
@@ -114,10 +125,11 @@ cache-main-writer (pick one lane, then re-dispatch to verify):
    would kill potentially healthy runs).
 5. Until provision is green, consider throttling the writer trigger
    (e.g. `schedule` + `workflow_dispatch`, or pushes limited to
-   `.github/workflows/cache-main-writer.yml` / bootstrap-relevant paths) so the
-   every-10-minute push storm stops cancelling every other verification
-   workflow. Tradeoff: staler main caches while provision is broken anyway
-   (it currently publishes nothing).
+   `.github/workflows/cache-main-writer.yml` / bootstrap-relevant paths) to stop
+   wasted ~4 h hosted runs and queue churn in `cache-main-writer` only (this
+   will not stop rapid `main` pushes from superseding other workflows' own
+   concurrency groups). Tradeoff: staler main caches while provision is broken
+   anyway (it currently publishes nothing).
 
 Re-dispatch after fixing:
 
@@ -135,4 +147,5 @@ gh run watch $(gh run list --workflow cache-main-writer.yml --limit 1 --json dat
   `doc/08_tracking/bug/stage2_admitted_but_compiler_test_matrix_blocks_managed_resume_2026-10-24.md`,
   `doc/08_tracking/bug/bootstrap_rss_guard_single_slow_sample_fatal_2026-12-16.md`.
 - The `cache-main-writer` job has no explicit `timeout-minutes`; it currently
-  burns the full 6 h hosted job budget on every doomed attempt.
+  allows up to the full 6 h hosted job budget (observed ~4 h per doomed attempt
+  before campaign timeout/failure).
