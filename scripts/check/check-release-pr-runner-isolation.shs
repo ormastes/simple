@@ -1,0 +1,245 @@
+#!/bin/sh
+# Source-free isolation observation. The caller selects a trusted local image.
+# A writable cgroup control file does not prove delegated BuildRunner capacity.
+set -eu
+
+if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
+    printf 'usage: %s sha256:LOCAL_IMAGE_ID [--fixture-credential|--fixture-timeout]\n' "$0" >&2
+    exit 2
+fi
+image=$1
+mode=observation
+if [ "$#" -eq 2 ]; then
+    case "$2" in
+        --fixture-credential) mode=synthetic_credential ;;
+        --fixture-timeout) mode=synthetic_timeout ;;
+        *) exit 2 ;;
+    esac
+fi
+case "$image" in sha256:*) image_hex=${image#sha256:} ;; *) exit 2 ;; esac
+case "$image_hex" in ''|*[!0-9a-f]*) exit 2 ;; esac
+[ "${#image_hex}" -eq 64 ] || exit 2
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
+unset HOST_SHS_LOADED DOCKER_HOST DOCKER_CONTEXT \
+    GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE \
+    GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES \
+    GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM \
+    SIMPLE_HOST_OS SIMPLE_HOST_ARCH SIMPLE_HOST_FIXTURE \
+    SIMPLE_HOST_FIXTURE_UNAME_S SIMPLE_HOST_FIXTURE_UNAME_M \
+    SIMPLE_HOST_FIXTURE_UNAME_P SIMPLE_HOST_FIXTURE_MSYSTEM \
+    SIMPLE_HOST_FIXTURE_HAVE _host_cached_live_os
+source_path=scripts/check/check-release-pr-runner-isolation.shs
+source_commit=$(git --no-replace-objects -C "$root" rev-parse --verify HEAD)
+for input in "$source_path" scripts/lib/host.shs; do
+    blob=$(git --no-replace-objects -C "$root" rev-parse --verify "$source_commit:$input")
+    if [ "$(git -C "$root" hash-object --no-filters "$root/$input")" != "$blob" ]; then
+        echo "runner isolation source differs from HEAD: $input" >&2
+        exit 2
+    fi
+done
+. "$root/scripts/lib/host.shs"
+_host_dry=0
+source_digest=$(host_sha256_file "$root/$source_path")
+engine_version=unavailable
+platform=unavailable
+cgroup_control=not_observed
+container_cleanup=not_needed
+
+receipt() {
+    cat <<EOF
+release_pr_runner_isolation:
+  schema: simple-release-pr-runner-isolation-v1
+  scope: source-free
+  probe_mode: $mode
+  source_commit: "$source_commit"
+  source_script_sha256: "$source_digest"
+  runner_engine: docker
+  engine_version: "$engine_version"
+  image_id: "$image"
+  image_platform: "$platform"
+  result: $1
+  reason: $2
+  cgroup_control: $cgroup_control
+  container_cleanup: $container_cleanup
+  build_execution: none
+  qualification_credit: false
+EOF
+}
+
+if ! docker_bin=$(command -v docker) || ! timer=$(command -v timeout); then
+    receipt blocked bounded_docker_unavailable
+    exit 2
+fi
+case "$timer" in
+    */[Ss]ystem32/*|*/[Ww]indows/*)
+        receipt blocked bounded_docker_unavailable; exit 2 ;;
+esac
+private=$(umask 077; mktemp -d "${TMPDIR:-/tmp}/release-pr-isolation.XXXXXXXX")
+container_name="simple-release-pr-isolation-${private##*.}"
+owner_label=io.simple.release.pr-isolation
+cleanup_pending=0
+creation_uncertain=0
+
+docker_bounded() {
+    seconds=$1
+    shift
+    "$timer" -k 2 "$seconds" env -i PATH="$PATH" \
+        SystemRoot="${SystemRoot:-${SYSTEMROOT:-}}" WINDIR="${WINDIR:-}" MSYS2_ARG_CONV_EXCL='*' \
+        "$docker_bin" --config "$config" "$@"
+}
+
+owned_container() {
+    docker_bounded 12 --host "$endpoint" container ls --all --no-trunc \
+        --filter "name=^/$container_name$" --filter "label=$owner_label=$container_name" \
+        --format '{{.ID}}' 2>/dev/null
+}
+
+cleanup_probe() {
+    [ "$cleanup_pending" -eq 1 ] || return 0
+    container_cleanup=unverified
+    owned=$(owned_container) || return 1
+    if [ -n "$owned" ]; then
+        case "$owned" in *[!0-9a-f]*) return 1 ;; esac
+        [ "${#owned}" -eq 64 ] || return 1
+        docker_bounded 12 --host "$endpoint" container rm --force "$owned" >/dev/null 2>&1 || return 1
+    fi
+    remaining=$(owned_container) || return 1
+    [ -z "$remaining" ] && [ "$creation_uncertain" -eq 0 ] || return 1
+    cleanup_pending=0
+    container_cleanup=verified_absent
+}
+
+cleanup_exit() {
+    status=$?
+    set +e
+    trap - EXIT
+    trap '' HUP INT TERM
+    if ! cleanup_probe; then
+        printf 'runner isolation cleanup could not prove absence: %s\n' "$container_name" >&2
+        status=2
+    fi
+    rm -rf -- "$private" || printf 'runner isolation failed to remove temp dir: %s\n' "$private" >&2
+    exit "$status"
+}
+trap cleanup_exit EXIT
+trap 'exit 2' HUP INT TERM
+config=$(host_path_native "$private" w)
+printf '{"proxies":{}}\n' > "$private/config.json"
+
+if ! endpoint=$(docker_bounded 12 context inspect default --format '{{.Endpoints.docker.Host}}' 2>/dev/null); then
+    receipt blocked local_docker_unavailable
+    exit 2
+fi
+case "$endpoint" in
+    unix:///var/run/docker.sock|npipe:////./pipe/docker_engine) ;;
+    *) receipt blocked local_docker_endpoint_required; exit 2 ;;
+esac
+if ! reported=$(docker_bounded 12 --host "$endpoint" version --format '{{.Server.Version}}' 2>/dev/null); then
+    receipt blocked local_docker_unavailable
+    exit 2
+fi
+case "$reported" in ''|*[!0-9A-Za-z.+_-]*) receipt blocked invalid_engine_version; exit 2 ;; esac
+engine_version=$reported
+if ! observed=$(docker_bounded 12 --host "$endpoint" image inspect "$image" \
+    --format '{{.Id}} {{.Os}}/{{.Architecture}} {{if .Config}}{{json .Config.Volumes}}{{else}}null{{end}}' 2>/dev/null); then
+    receipt blocked pinned_image_missing
+    exit 2
+fi
+case "$observed" in
+    "$image linux/amd64 null"|"$image linux/amd64 {}") platform=linux/amd64 ;;
+    "$image linux/arm64 null"|"$image linux/arm64 {}") platform=linux/arm64 ;;
+    "$image linux/amd64 "*|"$image linux/arm64 "*)
+        receipt blocked pinned_image_declares_volumes; exit 2 ;;
+    *) receipt blocked pinned_linux_image_required; exit 2 ;;
+esac
+
+# The container has no mounts, external network, supplied credentials, or
+# candidate source. Only this probe is passed to the pinned image's shell.
+probe=$(cat <<'PROBE'
+reject() { printf '%s\n' "$1"; exit 2; }
+environment=$(env) || reject environment_unavailable
+match=0
+printf '%s\n' "$environment" | grep -qiE '^(GH_TOKEN|GH_ENTERPRISE_TOKEN|GITHUB_TOKEN|GITHUB_ENTERPRISE_TOKEN|ACTIONS_RUNTIME_TOKEN|ACTIONS_ID_TOKEN_REQUEST_TOKEN|SSH_AUTH_SOCK|GIT_ASKPASS|DOCKER_HOST|HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY)=' || match=$?
+case "$match" in
+    0) reject credential_present ;;
+    1) ;;
+    *) reject environment_unavailable ;;
+esac
+for socket in /var/run/docker.sock /run/docker.sock /run/user/*/docker.sock /run/podman/podman.sock /run/user/*/podman/podman.sock; do
+    if [ -e "$socket" ] || [ -L "$socket" ]; then reject host_socket_present; fi
+done
+for directory in /workspace /github/workspace "${GITHUB_WORKSPACE:-/workspace}"; do
+    if [ -w "$directory" ]; then reject workspace_writable; fi
+done
+set -- /sys/class/net/*
+[ "$#" -eq 1 ] && [ "$1" = /sys/class/net/lo ] || reject non_loopback_interface
+case "$(stat -fc %T /sys/fs/cgroup 2>/dev/null || :)" in
+    cgroup2fs)
+        if [ -w /sys/fs/cgroup/cgroup.subtree_control ]; then
+            echo cgroup2_control_file_writable
+        else
+            echo cgroup2_control_file_unwritable
+        fi ;;
+    *) echo cgroup2_unavailable ;;
+esac
+PROBE
+)
+set -- --pull never --network none --read-only --no-healthcheck --cap-drop ALL \
+    --security-opt no-new-privileges --user 65534:65534 --entrypoint /bin/sh
+deadline=20
+if [ "$mode" = synthetic_credential ]; then
+    set -- "$@" --env GITHUB_TOKEN=release-isolation-synthetic-marker
+elif [ "$mode" = synthetic_timeout ]; then
+    deadline=2
+    probe="sleep 30
+$probe"
+fi
+cleanup_pending=1
+creation_uncertain=1
+rc=0
+container_id=$(docker_bounded 20 --host "$endpoint" container create --name "$container_name" \
+    --label "$owner_label=$container_name" "$@" "$image" -ec "$probe" 2>/dev/null) || rc=$?
+case "$rc:$container_id" in
+    0:*) ;;
+    124:*|137:*) container_cleanup=unverified
+        receipt blocked container_creation_timeout; exit 2 ;;
+    *) cleanup_probe || :
+        receipt blocked container_creation_failed; exit 2 ;;
+esac
+case "$container_id" in
+    ''|*[!0-9a-f]*) cleanup_probe || :; receipt blocked invalid_container_identity; exit 2 ;;
+esac
+if [ "${#container_id}" -ne 64 ] || [ "$(owned_container)" != "$container_id" ]; then
+    cleanup_probe || :; receipt blocked invalid_container_identity; exit 2
+fi
+creation_uncertain=0
+if [ "$(docker_bounded 12 --host "$endpoint" container inspect "$container_id" --format '{{len .Mounts}}' 2>/dev/null)" != 0 ]; then
+    cleanup_probe || :; receipt blocked container_mounts_unverified; exit 2
+fi
+observation=$(docker_bounded "$deadline" --host "$endpoint" container start --attach "$container_id" 2>/dev/null) || rc=$?
+if ! cleanup_probe; then
+    receipt blocked container_cleanup_unverified
+    exit 2
+fi
+case "$rc:$observation" in
+    0:cgroup2_control_file_writable|0:cgroup2_control_file_unwritable|0:cgroup2_unavailable)
+        cgroup_control=$observation
+        if [ "$mode" = synthetic_credential ]; then
+            receipt fail synthetic_credential_admitted
+            exit 2
+        elif [ "$mode" = synthetic_timeout ]; then
+            receipt fail synthetic_timeout_not_enforced
+            exit 2
+        fi
+        receipt pass isolation_observed ;;
+    2:environment_unavailable|2:credential_present|2:host_socket_present|2:workspace_writable|2:non_loopback_interface)
+        receipt fail "$observation"
+        exit 2 ;;
+    124:*|137:*)
+        receipt blocked container_probe_timeout
+        exit 2 ;;
+    *)
+        receipt blocked container_probe_unavailable
+        exit 2 ;;
+esac

@@ -117,3 +117,13 @@ helper, passed source admission, and timed out before completing codegen.
 - **Specs (`bin/local/simple --mode=interpreter`):**
   - `test/01_unit/app/compiler_entrypoint/source_manifest_membership_spec.spl`: `1 passed, 0 failed` (covers >32-row non-ASCII batch).
   - `test/01_unit/app/compiler_entrypoint/source_manifest_ordered_merge_spec.spl`: `6 passed, 0 failed`.
+
+## Verification 2026-12-21 (`wave-g2-seed-runner-vp`)
+
+- **Disposition:** `HOLD` (`verification_pending` at `c23de26135515b4a9963467718abc1f849deb40d`, host `linux_aarch64_gb10`, `<tip-seed>` `sha256:a9bafa3a887e5b404833def296a388fc7d18c2f382d51c12838879195aca476c`).
+- Classified as `common/reviewed` (`component_id=compiler.driver`, `work_kind=verification`, `root_owner_ref=src/app/compiler_entrypoint/source_manifest_membership.spl`).
+- Live specs on `<tip-seed>` (`--mode=interpreter`):
+  - `test/01_unit/app/compiler_entrypoint/source_manifest_membership_spec.spl`: `1/1 PASS` (`RC=0`).
+  - `test/01_unit/app/compiler_entrypoint/source_manifest_ordered_merge_spec.spl`: `6/6 PASS` (`RC=0`).
+- Held because explicit exit criterion in this doc and `bug_fix_claims` requires a full Stage-2/3 SCV compiler admission `native-build` using a rebuilt CLI, which remains unrun in this seed-only lane.
+- Evidence report: [doc/08_tracking/evidence/wave_g2_seed_runner_vp_2026-12-21.md](../evidence/wave_g2_seed_runner_vp_2026-12-21.md).

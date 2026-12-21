@@ -1,6 +1,6 @@
 # Phase 1 seed interpreter: `text?` call fails with "undefined field 'value' on bool" in IDE evidence spec (2026-11-22)
 
-Status: OPEN (compiler defect; Phase 1 seed `ac2e90625c2a`). No source workaround applied.
+Status: CLOSED (P2) — verified 2026-12-21 on linux_aarch64 `<tip-seed>` (Wave G3).
 
 ## Symptom
 
@@ -72,3 +72,12 @@ Verification (Windows x86-64, rebuilt seed from `24c435b3092` + this change):
   (`interpreter_unit_value_method`, `interpreter_unit_to_string_method`,
   `interpreter_unit_float_suffix`) use bare `42_km` / `3.5_mps` without
   importing their unit scope and fail identically without this change.
+
+## Wave G3 Verification & Closure (2026-12-21, `linux_aarch64`)
+
+- Base: `c23de26135515b4a9963467718abc1f849deb40d`, `<tip-seed>` SHA-256 `a9bafa3a887e5b404833def296a388fc7d18c2f382d51c12838879195aca476c`.
+- `test/03_system/app/ide/feature/ide_interaction_evidence_spec.spl --mode=interpreter`: **1/1 PASS** (`RC=0`, 818ms).
+- Direct seed-interpreter boundary probe (`unit Count: i64; fn take_count(limit: Count) -> i64: limit.value; take_count(false)`): fails fast with `error: semantic: in call to take_count (declared at line 2): parameter 'limit': expected unit type 'Count', got non-unit value of type 'bool'` (`RC=1`). (Seed JIT prints `0` `RC=0` — out of scope for this `stage=seed` interpreter defect.)
+- New CU-015 prevention spec `test/01_unit/compiler/interpreter/record_unit_param_rejects_bool_spec.spl`: **2/2 PASS** (`RC=0`).
+- Evidence: `doc/08_tracking/evidence/wave_g3_seed_jit_interp_vp_2026-12-21.md`.
+- Disposition: **CLOSED (P2)**.
