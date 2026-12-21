@@ -1,7 +1,7 @@
 # UISession.dispatch costs ~11 ms per pointer event, over a frame for hover
 
 - **Date:** 2026-12-21
-- **Status:** OPEN
+- **Status:** OPEN (mitigated 2026-12-22: hover 15.5-17.4 -> 7.8-8.2 ms, at the 8 ms target line; `up`/`down` still over budget, see "Remaining")
 - **Severity:** Medium. Host WM hover/wheel now reach window content, and each one pays a full `UISession.dispatch`.
 - **Area:** `src/lib/nogc_sync_mut/ui/session.spl` (`dispatch`, `dispatch_to_surface`), caller `src/app/ui.web/wm_bridge.spl` (`deliver_host_wm_content_pointer`)
 
@@ -33,3 +33,71 @@ each rebuilding the Draw IR hit forest.
 - Skip the tree diff / access snapshot sync for pure hover when `update_state`
   leaves the tree unchanged.
 - Compute the chrome dispatch once per event in `wm_bridge` and reuse it.
+
+## Profile (2026-12-22)
+
+Same host and seed, two Headless windows, 200 events per row
+(`handle_host_wm_pointer_event` on a `WmBridge`, same fixture as
+`host_wm_content_event_routing_spec`). Sub-step timing by temporary
+`time_now_micros` probes, per event:
+
+| step | before |
+|---|---|
+| `update_state(move)` = `handle_pointer("move")` | 7.2-8.4 ms |
+| of which `compute_pixel_layout` (3 nodes) | 4.1-5.0 ms |
+| of which `widget_dispatch_pointer_move` (ctx menu / dropdown walks + hover) | 2.5-2.9 ms |
+| `_host_wm_scene_from_session` | 3.8 ms |
+| `shared_wm_dispatch_pointer` x3 (command, translation, shell state) | 2.0 ms |
+
+Root cause of the per-node cost: every widget-store read on the seed
+interpreter is 60-130 us (`get_prop` ~125 us, `kind_name` ~70 us), so work
+scales with the number of store reads, and pointer-move re-laid-out the whole
+tree each event although nothing had changed.
+
+## Fix
+
+- `common/ui/event.spl`: the `move` path reuses the previous layout when the
+  widget-store revision, root id and viewport are unchanged
+  (`_pointer_move_layout`). Layout reads only the store, so the revision is an
+  exact key.
+- `common/ui/widget_store_ops.spl`: a prop write with the value already stored
+  returns without write-back or revision bump (hover re-writes `ui_hover` on
+  every node each move). New `WidgetNode.get_props(keys)` and `record()` read
+  several props / kind+visibility with one node lookup; used by layout
+  padding/gap parsing, the pointer-move drag/capture reads and the open
+  context-menu / dropdown walks.
+- `common/ui/access_snapshot.spl`: the bounded access log slices only when it
+  is over `UI_ACCESS_MAX_EVENTS` instead of copying all 64 events per event.
+- `common/ui/surface.spl` + `session.spl`: `update_tree_focus` replaces the
+  `update_tree` + `update_focus` pair (one entry rebuild, no retained-focus
+  tree search whose result was overwritten anyway).
+- `app/ui.web/wm_bridge.spl`: one `shared_wm_dispatch_pointer` per host event,
+  shared by the command, the translation (`shared_wm_translate_pointer_dispatch`)
+  and the shell-state update; window geometry read with one `get_props` on the
+  tree root instead of four surface re-resolutions.
+
+## After
+
+| path | before | after |
+|---|---|---|
+| `UISession.dispatch_to_surface(MouseEvent move)` | 9.2-11.6 ms | 4.1-4.2 ms |
+| `UISession.dispatch(move)` on the active surface | 8.4-9.8 ms | 3.5-3.7 ms |
+| `update_state(move)` | 7.2-8.4 ms | 2.7-2.9 ms |
+| host loop `move` (hover, delivered) | 15.5-17.4 ms | 7.8-8.2 ms |
+| host loop `up` (delivered) | 14.2-15.9 ms | 10.5-10.8 ms |
+
+Regression check: `test/01_unit/lib/nogc_sync_mut/ui/session_pointer_move_reuse_spec.spl`
+(deterministic: a hover move inside the hovered widget leaves the store
+revision unchanged and still records its access event; a store change that
+moves widgets re-routes hover through a fresh layout; same-value writes do not
+bump the revision; `get_props` == `get_prop`).
+
+## Remaining
+
+- `up` still computes a fresh layout in `widget_dispatch_pointer_up` (the
+  reuse is move-only) plus `widget_clear_pressed` walks (~10.5 ms); `down` unchanged.
+- `_host_wm_scene_from_session` (~1.9 ms) and `UISession.dispatch_to_surface`
+  surface swaps are still per event; a frame-level `move` coalescer in the
+  host loop would cap hover at one dispatch per frame.
+- The underlying 60-130 us per widget-store read is an interpreter cost of
+  indexing module-global bucket arrays; not addressed here.

@@ -720,7 +720,10 @@ Traps:
 - Measured (Windows host, lazyjit seed interpreter, 200 events): Headless
   hover 6.7-7.0 ms dropped -> 18.1-18.7 ms delivered, body down 46 -> 64 ms;
   SimpleWeb (the live `wm.js` lane) unchanged: hover 6.0-6.4, down 43.9-44.5 ms.
-  ~11 ms is `UISession.dispatch` itself:
+  `UISession.dispatch` was ~11 ms of that; after the pointer-move layout
+  reuse (store revision unchanged => previous layout kept, same-value prop
+  writes skip the revision bump) and one chrome dispatch per host event,
+  hover is ~7.8-8.2 ms end to end and `dispatch_to_surface(move)` ~4.1 ms:
   `doc/08_tracking/bug/ui_session_dispatch_cost_per_pointer_event_2026-12-21.md`.
 - Still open on this host: no key routing in the host loop (keys only via the
   web `handle_input` lane); `_host_wm_scene_from_session` derives z-order from
