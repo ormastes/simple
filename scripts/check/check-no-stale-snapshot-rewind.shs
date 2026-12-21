@@ -265,9 +265,15 @@ promisor_remote() {
 
 # raw_rows <repo> <old> <new> : in-scope `path<TAB>status<TAB>old-oid<TAB>new-oid`
 # rows of one edge. Tree-only (`--raw --no-renames`), so it never reads a blob.
+# Gitlinks point outside this repository. Keep only blob sides of transitions.
 raw_rows() {
     git -C "$1" diff --raw --no-renames --no-abbrev "$2" "$3" 2>/dev/null \
-        | awk -F'\t' '{ split($1, a, " "); print $2 "\t" substr(a[5], 1, 1) "\t" a[3] "\t" a[4] }' \
+        | awk -F'\t' '{
+            split($1, a, " ")
+            old = (a[1] == ":160000" || a[1] == ":000000") ? "" : a[3]
+            new = (a[2] == "160000" || a[2] == "000000") ? "" : a[4]
+            if (old != "" || new != "") print $2 "\t" substr(a[5], 1, 1) "\t" old "\t" new
+        }' \
         | grep -E "$SCOPE_RE" | grep -Ev "$EXCLUDE_RE" | sort -u
 }
 
@@ -416,7 +422,10 @@ scan() {
 # Cached by blob sha: the same parent blob is consulted once per contributor.
 blob_lines() {
     _repo=$1; _rev=$2; _path=$3; _work=$4
-    _sha=$( cd "$_repo" && git rev-parse --quiet --verify "$_rev:$_path" 2>/dev/null )
+    _sha=
+    if [ "${5:-}" != 160000 ]; then
+        _sha=$( cd "$_repo" && git rev-parse --quiet --verify "$_rev:$_path" 2>/dev/null )
+    fi
     if [ -z "$_sha" ]; then
         : > "$_work/blob/EMPTY"
         printf '%s\n' "$_work/blob/EMPTY"
@@ -495,10 +504,13 @@ scan_commit() {
     awk -F'\t' '
         {
             split($1, a, " ")
-            st = a[5]
+            old_mode = substr(a[1], 2)
+            new_mode = a[2]
+            if ((old_mode == "160000" || old_mode == "000000") &&
+                (new_mode == "160000" || new_mode == "000000")) next
             src = $2
             dst = ($3 != "") ? $3 : $2
-            print src "\t" dst "\t" substr(st, 1, 1)
+            print src "\t" dst "\t" old_mode "\t" new_mode
         }' "$_c/raw" 2>/dev/null > "$_c/pairs"
     grep -E "$SCOPE_RE" "$_c/pairs" 2>/dev/null | grep -Ev "$EXCLUDE_RE" > "$_c/scoped" || true
     cut -f1 "$_c/scoped" 2>/dev/null | sort -u > "$_c/changed"
@@ -578,10 +590,12 @@ scan_commit() {
         ( cd "$_repo" && xargs -0 git diff -U0 --no-color "$XP" "$X" -- \
               < "$_c/cand0" 2>/dev/null ) > "$_c/xdiff" || : > "$_work/readfail"
         awk '
+            /^diff --git / { f = ""; gitlink = 0; next }
+            /^new file mode 160000$/ || /^index .* 160000$/ { gitlink = 1; next }
             /^\+\+\+ b\// { f = substr($0, 7); next }
             /^\+\+\+ / { f = ""; next }
             /^--- / { next }
-            /^\+/ && f != "" { line = substr($0, 2); sub(/[ \t]*$/, "", line); if (line != "") print f "\t" line }
+            /^\+/ && f != "" && !gitlink { line = substr($0, 2); sub(/[ \t]*$/, "", line); if (line != "") print f "\t" line }
         ' "$_c/xdiff" 2>/dev/null | sort -u > "$_c/xadd"
         [ -s "$_c/xadd" ] || continue
 
@@ -594,13 +608,17 @@ scan_commit() {
             awk -F'\t' -v f="$F" '$1 == f { print $2 }' "$_c/xadd" | sort -u > "$_c/add" 2>/dev/null
             [ -s "$_c/add" ] || continue
 
-            DST=$(awk -F'\t' -v f="$F" '$1 == f { print $2; exit }' "$_c/scoped")
+            IFS="$(printf '\t')" read -r DST _parent_mode _commit_mode <<EOF
+$(awk -F'\t' -v f="$F" '$1 == f { print $2 "\t" $3 "\t" $4; exit }' "$_c/scoped")
+EOF
             [ -n "$DST" ] || DST=$F
 
-            exact_crlf_to_lf_only "$_repo" "$T" "$F" "$C" "$DST" "$_work" && continue
+            if [ "$_parent_mode" != 160000 ] && [ "$_commit_mode" != 160000 ]; then
+                exact_crlf_to_lf_only "$_repo" "$T" "$F" "$C" "$DST" "$_work" && continue
+            fi
 
-            PL=$(blob_lines "$_repo" "$T" "$F" "$_work")
-            CL=$(blob_lines "$_repo" "$C" "$DST" "$_work")
+            PL=$(blob_lines "$_repo" "$T" "$F" "$_work" "$_parent_mode")
+            CL=$(blob_lines "$_repo" "$C" "$DST" "$_work" "$_commit_mode")
 
             comm -12 "$_c/add" "$PL" > "$_c/live" 2>/dev/null || true
             _nlive=$(nlines "$_c/live")
@@ -744,6 +762,53 @@ run_selftest() {
     scan "$F1" "HEAD~1..HEAD"; _ran=$((_ran + 1))
     if ! grep -q '^EV_REWINDS=0$' "$TMPROOT/result" 2>/dev/null; then
         echo "  [selftest FAIL] forward commit was flagged as a rewind"; _fail=$((_fail + 1))
+    fi
+
+    # The superproject stores Gitlink OIDs in trees without their objects.
+    FG=$_st/gitlinks; mkfixture "$FG"
+    _fg_old=1111111111111111111111111111111111111111
+    _fg_new=2222222222222222222222222222222222222222
+    (
+        cd "$FG" || exit 1
+        for _fg_sha in "$_fg_old" "$_fg_new"; do
+            ! git cat-file -e "$_fg_sha" 2>/dev/null || exit 1
+            git update-index --add --cacheinfo "160000,$_fg_sha,.spipe/spipe" &&
+                git update-index --add --cacheinfo "160000,$_fg_sha,.spipe/other" &&
+                git commit -qm "move submodule pointers" || exit 1
+        done
+    ) || return 1
+    scan "$FG" "HEAD~1..HEAD"; _ran=$((_ran + 1))
+    if ! grep -qx 'EV_REWINDS=0' "$TMPROOT/result" || [ -n "$(raw_rows "$FG" HEAD~1 HEAD)" ]; then
+        echo "  [selftest FAIL] pointer-only changes were treated as blob changes"; _fail=$((_fail + 1))
+    fi
+
+    # A type transition must still account for the real file's lines.
+    mkdir -p "$FG/.spipe" || return 1
+    gen_lines 20 tracked > "$FG/.spipe/spipe"
+    gen_lines 20 tracked > "$FG/.spipe/other"
+    fx_commit "$FG" "replace submodules with files" || return 1
+    scan "$FG" "HEAD~1..HEAD"; _ran=$((_ran + 1))
+    if ! grep -qx 'EV_REWINDS=0' "$TMPROOT/result"; then
+        echo "  [selftest FAIL] Gitlink-to-file transition was flagged"; _fail=$((_fail + 1))
+    fi
+    (
+        cd "$FG" || exit 1
+        git update-index --cacheinfo "160000,$_fg_new,.spipe/spipe" &&
+            git update-index --cacheinfo "160000,$_fg_new,.spipe/other" &&
+            git commit -qm "remove live file lines by replacing with links"
+    ) || return 1
+    scan "$FG" "HEAD~1..HEAD"; _ran=$((_ran + 1))
+    if ! grep -qx 'EV_REWINDS=2' "$TMPROOT/result"; then
+        echo "  [selftest FAIL] file-to-Gitlink transition hid lost file lines"; _fail=$((_fail + 1))
+    fi
+
+    # Removing the ordinary file object remains an incomplete scan.
+    _fg_blob=$(git -C "$FG" rev-parse 'HEAD~1:.spipe/spipe') || return 1
+    _fg_object=$(printf '%s\n' "$_fg_blob" | sed 's/^../&\//')
+    [ -f "$FG/.git/objects/$_fg_object" ] && rm "$FG/.git/objects/$_fg_object" || return 1
+    scan "$FG" "HEAD~1..HEAD" > "$_st/missing-transition-blob.out" 2>&1; _ran=$((_ran + 1))
+    if ! grep -qx 'READFAIL' "$TMPROOT/result"; then
+        echo "  [selftest FAIL] missing ordinary file object was admitted"; _fail=$((_fail + 1))
     fi
 
     # --- fixture 2: snapshot clobber over several files must FAIL --------

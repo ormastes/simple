@@ -1,0 +1,46 @@
+"""Verify provider hook progress as reported by the Caret Suite monitor."""
+use std.spec.*
+use app.llm_caret.cs_monitor_v1.{CsAgentActivityEntry, cs_monitor_classify_activity_v1}
+use app.llm_caret.observer.observer_log.{observer_record_hook, observer_reset}
+use app.llm_caret.workbench.session_source.{observe_agent_generation}
+
+describe "Caret Suite provider progress":
+    it "surfaces a Claude approval between active output and process exit":
+        observer_reset()
+        val agent = "cs-monitor-hook-progress"
+        val pid = 4123
+        val generation = observe_agent_generation(agent, pid)
+        val entry = CsAgentActivityEntry(key: agent, pid: pid, first_seen_ms: 100,
+            last_change_ms: 100, changes: 1, last_digest: "work",
+            last_non_empty: "working", last_line_count: 1)
+        val (active, _) = cs_monitor_classify_activity_v1("running", entry, ["working"], agent, pid, 150)
+        expect(active).to_equal("active")
+        observer_record_hook("claude", agent, generation, "approval", 200, "PermissionRequest")
+        val (waiting, _) = cs_monitor_classify_activity_v1("running", entry, ["working"], agent, pid, 250)
+        expect(waiting).to_equal("waiting_approval")
+        val (finished, _) = cs_monitor_classify_activity_v1("exited", entry, [], agent, pid, 300)
+        expect(finished).to_equal("exited")
+        observer_reset()
+
+    it "isolates approval from a peer agent and a replacement process":
+        observer_reset()
+        val agent = "cs-isolation-claude"
+        val peer = "cs-isolation-codex"
+        val generation = observe_agent_generation(agent, 8121)
+        val peer_entry = CsAgentActivityEntry(key: peer, pid: 8122, first_seen_ms: 100,
+            last_change_ms: 160, changes: 2, last_digest: "peer",
+            last_non_empty: "working", last_line_count: 1)
+        observer_record_hook("claude", agent, generation, "old-approval", 180, "PermissionRequest")
+        val (peer_state, _) = cs_monitor_classify_activity_v1("running", peer_entry, ["working"], peer, 8122, 200)
+        expect(peer_state).to_equal("active")
+        val replacement = observe_agent_generation(agent, 8123)
+        expect(replacement).to_be_greater_than(generation)
+        val new_entry = CsAgentActivityEntry(key: agent, pid: 8123, first_seen_ms: 220,
+            last_change_ms: 230, changes: 1, last_digest: "new",
+            last_non_empty: "working", last_line_count: 1)
+        val (new_state, _) = cs_monitor_classify_activity_v1("running", new_entry, ["working"], agent, 8123, 240)
+        expect(new_state).to_equal("active")
+        observer_record_hook("claude", agent, replacement, "new-approval", 250, "PermissionRequest")
+        val (waiting, _) = cs_monitor_classify_activity_v1("running", new_entry, ["working"], agent, 8123, 260)
+        expect(waiting).to_equal("waiting_approval")
+        observer_reset()

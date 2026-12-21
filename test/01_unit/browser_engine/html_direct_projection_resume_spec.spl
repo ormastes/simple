@@ -1,0 +1,144 @@
+# Purpose and audience: executable specification for HTML parser maintainers; when the direct projection hands a document to the canonical builder mid-stream, it must emit the canonical tree.
+# @req REQ-SSPEC-BROWSER_ENGINE
+"""
+# Direct projection: hand-off to the canonical builder
+
+`html_tree_builder_direct_projection` builds well-nested markup in a flat
+arena. At the first token that needs the list of active formatting elements
+it hands its open elements to the canonical builder and continues from that
+token; subtrees the arena already completed are kept.
+
+Each scenario puts real parser state in front of the hand-off (an open table
+with foster-parented content, open cells and markers, nested formatting
+elements, foreign content, open list items and paragraphs, a node cap) and
+checks that the direct projection equals `html_tree_builder_flat_projection`
+-- the canonical builder's own pre-order projection -- node for node: tag,
+text, parent, depth and attributes (sorted and escaped the same way).
+"""
+
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.html_tree_builder.{
+    html_tree_builder_direct_projection, html_tree_builder_flat_projection_with_limits,
+    HtmlDirectRequest, HtmlDirectProjection, HtmlFlatProjection
+}
+use std.gc_async_mut.gpu.browser_engine.html_tokenizer.{
+    HtmlAttr, HTML_MAX_TOKENS, HTML_MAX_ATTRIBUTES
+}
+use std.gc_async_mut.gpu.browser_engine.dom_limits.{HTML_MAX_NODES}
+use common.web.html_escape.{html_escape_core}
+
+fn rs_attrs(attrs: [HtmlAttr]) -> text:
+    var keys: [text] = []
+    for a in attrs:
+        keys.push(a.name)
+    keys.sort()
+    var out = ""
+    for k in keys:
+        var v = ""
+        for a in attrs:
+            if a.name == k:
+                v = a.value
+        out = out + " " + k + "=\"" + html_escape_core(v) + "\""
+    out
+
+fn rs_direct(html: text, limit: i64) -> text:
+    val p = html_tree_builder_direct_projection(HtmlDirectRequest(
+        html_text: html, node_limit: limit,
+        token_limit: HTML_MAX_TOKENS, attr_limit: HTML_MAX_ATTRIBUTES
+    ))
+    var lines: [text] = ["truncated={p.truncated}"]
+    for n in p.nodes:
+        lines.push("{n.depth}|{n.parent}|{n.tag}|{n.text_data}|{rs_attrs(n.attrs)}")
+    lines.join("\n")
+
+fn rs_canonical(html: text, limit: i64) -> text:
+    val p = html_tree_builder_flat_projection_with_limits(
+        html, limit, HTML_MAX_TOKENS, HTML_MAX_ATTRIBUTES
+    )
+    var lines: [text] = ["truncated={p.truncated}"]
+    for n in p.nodes:
+        lines.push("{n.depth}|{n.parent}|{n.tag}|{n.text_data}|{n.normalized_attrs}")
+    lines.join("\n")
+
+fn rs_same(html: text):
+    expect(rs_direct(html, HTML_MAX_NODES)).to_equal(rs_canonical(html, HTML_MAX_NODES))
+
+describe "direct projection hand-off to the canonical builder":
+    it "keeps completed rows before a trailing misnest":
+        rs_same("<div id=a class=\"x y\"><p>one <b>two</b></p></div><div id=b>three</div><b>1<i>2</b>3</i>")
+
+    it "hands off with head content and a raw-text element already built":
+        rs_same("<title>t</title><style>p{}</style><b>1<i>2</b>3</i>")
+
+    it "hands off with an open table and foster-parented content":
+        rs_same("<table><tr><td>x</td></tr><b>f</b><tr><td><b>1<i>2</b>3</i></td></tr></table>tail")
+
+    it "hands off inside an open cell, whose marker stays in the list":
+        rs_same("<table><tr><td><b>a<p>b</b>c</p></td></tr></table>after")
+
+    it "hands off when a marker element closes an open marker above it":
+        rs_same("<table><tr><td><object><b>x</td></tr></table>y")
+
+    it "hands off when a foster-parented marker element has no marker":
+        rs_same("<b><table><object></object><tr><td>1</td></tr></table>x</b>y<i>z</b>w")
+        rs_same("<div><b><table><object></object></table></div>y")
+        # Its end tag while it is not the current node.
+        rs_same("<div><b><table><object><span></object></table></div>x")
+        rs_same("<div><b><table><marquee><i>m</i><span></marquee></table></div>x")
+        rs_same("<div><b><table><applet><p>a</applet></table></div>x")
+
+    it "hands off at a fourth equal formatting element (Noah's Ark)":
+        rs_same("<b><b><b><b>x<p>y</b>z</p>")
+        rs_same("<div><b><b><b><b>x</b></b></div>y")
+
+    it "keeps four nested formatting elements that close in order":
+        rs_same("<b><b><b><b>x</b></b></b></b>y")
+
+    it "hands off with foreign content open or closed before":
+        rs_same("<svg><b>x</b></svg><b><i>y</b></i>")
+        rs_same("<svg><foreignObject><b>x<i>y</b>z</i></foreignObject></svg>")
+
+    it "hands off when an implicit close would pop a formatting element":
+        rs_same("<ul><li><b>x<li>y</b></ul>")
+        rs_same("<p><b>x<div>y</b></div>")
+        rs_same("<dl><dt><b>x<dd>y</dl>")
+
+    it "hands off at a nested link":
+        rs_same("<a href=1>x<div><a href=2>y</a></div></a>z")
+
+    it "takes the open elements back once the formatting list is empty":
+        rs_same("<b>1<i>2</b>3</i><div id=x><b>4</b><p>5<i>6</i></p></div><b>7<i>8</b>9</i><p>end</p>")
+        rs_same("<b><i></b></i><body class=late><div>x</div>")
+        rs_same("<b><i></b></i><div><body class=late>x<b>1<i>2</b>3</i>y</div>")
+        rs_same("<b><i></b></i><div>a</div><body class=late><p><b>x</p>y")
+        rs_same("<html><body><div><div><div><b>1<i>2</b>3</i><p>a</p><b>4<i>5</b>6</i></div><p>b</p><b>7<i>8</b>9</i></div></div>")
+        rs_same("<table><tr><td><b>1<i>2</b>3</i></td><td>4</td></tr></table><b>5</b>")
+        rs_same("<a href=1>x<a href=2>y</a>z<div>w</div>")
+        rs_same("<div><b>1<p>2</b>3</p></div><ul><li>a<li>b</ul><b><i>c</b>d</i>e")
+
+    it "stays canonical while a stale formatting entry is listed":
+        rs_same("<p><b>x</p>y<div>z</div><p>w</p>")
+
+    it "builds well-nested pages without a hand-off the same way":
+        rs_same("<svg><rect/><g><circle/></g></svg><p>a<b>b</b></p>")
+        rs_same("<table><tr><td>1</td></tr>stray<tr><td>2</td></tr></table>")
+        rs_same("<ul><li>a<li>b</ul><dl><dt>t<dd>d</dl><p>x<div>y</div>")
+        rs_same("<head><title>t</title></head><body class=c id=i><b>x</b></body>")
+        rs_same("<math><mi>x</mi></math><svg><foreignObject><b>y</b></foreignObject></svg>")
+
+    it "keeps the node cap across the hand-off":
+        val html = "<div><p>a</p><p>b</p></div><b>1<i>2</b>3</i><p>c</p>"
+        expect(rs_direct(html, 9)).to_equal(rs_canonical(html, 9))
+        expect(rs_direct(html, 12)).to_equal(rs_canonical(html, 12))
+        val back = "<b><i></b></i><div><p>a</p><p>b</p></div><p>c</p>"
+        expect(rs_direct(back, 10)).to_equal(rs_canonical(back, 10))
+        expect(rs_direct(back, 14)).to_equal(rs_canonical(back, 14))
+
+    it "hands off when a deep marker end tag clears formatting beyond 200 slots":
+        var spans = ""
+        var i = 0
+        while i < 201:
+            spans = spans + "<span>"
+            i = i + 1
+        rs_same("<div><b><table><object>" + spans + "</object></table></div>x")
+        rs_same("<div><b><object>" + spans + "</object></object></div>x")

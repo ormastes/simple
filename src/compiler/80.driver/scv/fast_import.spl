@@ -126,7 +126,7 @@ fn scv_fast_import_current_tree_lines(root: text) -> [text]:
 
 # Flush the current in-progress commit: write tree, commit, op, and status index.
 # Returns (new_commit_id, error_text). Caller resets state vars on success.
-fn scv_fast_import_flush_commit(root: text, tree_lines: [text], current_from_mark: text, current_merge_marks: [text], commit_marks: [text], commit_ids: [text], current_author: text, current_committer: text, op_label: text) -> (text, text, [text]):
+fn scv_fast_import_flush_commit(root: text, tree_lines: [text], current_from_mark: text, current_merge_marks: [text], commit_marks: [text], commit_ids: [text], current_author: text, current_committer: text, op_label: text, branch: text) -> (text, text, [text]):
     var parent_commits: [text] = []
     if current_from_mark != "":
         val from_commit = scv_fast_import_resolve_commit_ref(current_from_mark, commit_marks, commit_ids)
@@ -146,7 +146,23 @@ fn scv_fast_import_flush_commit(root: text, tree_lines: [text], current_from_mar
         return ("", op, updated_ids)
     if not scv_write_text("{root}/.scv/meta/status_index.sdn", file_read(scv_object_path(root, "trees", tree))):
         return ("", "ERROR cannot publish imported status index\n", updated_ids)
+    # `commit refs/heads/<branch>` moves that branch, as git fast-import does.
+    if branch != "":
+        val bookmark = scv_bookmark_set(root, branch, new_commit)
+        if bookmark.starts_with("ERROR"):
+            return ("", bookmark, updated_ids)
     (new_commit, "", updated_ids)
+
+# Tree rows of a stored commit, or none when the commit is unknown here.
+fn scv_fast_import_commit_tree_lines(root: text, commit: text) -> ([text], bool):
+    if scv_commit_tree(root, commit) == "":
+        return ([], false)
+    var out: [text] = []
+    for line in scv_fast_import_tree_content_by_commit(root, commit).split("\n"):
+        val trimmed = line.trim()
+        if trimmed != "":
+            out.push(trimmed)
+    (out, true)
 
 # Resolve a mark (:N) or commit_id to an SCV commit id using a mark→commit table
 fn scv_fast_import_resolve_commit_ref(ref: text, commit_marks: [text], commit_ids: [text]) -> text:
@@ -168,46 +184,43 @@ fn scv_fast_import_inline_blob(root: text, bytes: [u8], commit_seq: i64, file_se
         Err(error): return error
     "inline-{commit_seq}-{file_seq}|{file_id}|{chunk}|{bytes.len()}|0"
 
-# DAG walk: collect commits from head back to (but not including) since, in reverse BFS order
-# Returns list ordered oldest-first (topological order for export)
+# DAG walk: collect commits from head back to (but not including) since.
+# Returns a topological order (every parent before its children) so each
+# exported `from`/`merge` names a mark git fast-import has already seen.
+# A reversed BFS is not enough: a merge's side parent can be newer than the
+# first parent's ancestors.
 fn scv_export_dag_commits(root: text, head: text, since: text) -> [text]:
     var visited: [text] = []
-    var queue: [text] = []
-    var result: [text] = []
-    queue.push(head)
-    while queue.len() > 0:
-        val current = queue[0]
-        var new_queue: [text] = []
-        var qi = 1
-        while qi < queue.len():
-            new_queue.push(queue[qi])
-            qi = qi + 1
-        queue = new_queue
-        if current == "" or current == since:
+    var ordered: [text] = []
+    var stack: [text] = [head]
+    var expanded: [bool] = [false]
+    while stack.len() > 0:
+        val top = stack.len() - 1
+        val current = stack[top]
+        if expanded[top]:
+            stack.pop()
+            expanded.pop()
+            ordered.push(current)
             continue
-        var already = false
+        var already = current == "" or current == since
         for v in visited:
             if v == current:
                 already = true
         if already:
+            stack.pop()
+            expanded.pop()
             continue
         visited.push(current)
-        result.push(current)
+        expanded[top] = true
+        # Push in reverse so the first parent is emitted first.
         val parents = scv_fast_import_commit_all_parents(root, current)
-        for parent in parents:
+        var pi = parents.len() - 1
+        while pi >= 0:
+            val parent = parents[pi]
             if parent != "" and parent != since:
-                var parent_visited = false
-                for v in visited:
-                    if v == parent:
-                        parent_visited = true
-                if not parent_visited:
-                    queue.push(parent)
-    # Reverse result so oldest comes first
-    var ordered: [text] = []
-    var ri = result.len() - 1
-    while ri >= 0:
-        ordered.push(result[ri])
-        ri = ri - 1
+                stack.push(parent)
+                expanded.push(false)
+            pi = pi - 1
     ordered
 
 pub fn scv_export_git_fast_import(root: text, stream_path: text, branch: text, since: text) -> text:
@@ -370,13 +383,13 @@ pub fn scv_export_git_fast_import(root: text, stream_path: text, branch: text, s
                         val tmessage = scv_object_field(tag_content, "message")
                         val from_ref = if tmark != "": ":{tmark}" else: tcommit
                         val msg_bytes = tmessage.bytes()
-                        stream = scv_fast_append_text_bytes(stream, "tag {tname}\nfrom {from_ref}\ntagger {tagger}\ndata {msg_bytes.len()}\n{tmessage}\n\n")
+                        stream = scv_fast_append_text_bytes(stream, "tag {tname}\nfrom {from_ref}\ntagger {tagger}\ndata {msg_bytes.len()}\n{tmessage}\n")
                 else:
                     val from_ref = if tmark != "": ":{tmark}" else: tcommit
                     stream = scv_fast_append_text_bytes(stream, "reset refs/tags/{tname}\nfrom {from_ref}\n\n")
     scv_create_parent_dir(stream_path)
     file_write_bytes(stream_path, stream)
-    "export-git-fast-import {stream_path} branch={branch} commits={commits.len()} blobs={total_blobs} bytes={stream.len()}\n"
+    "export-git-fast-import {stream_path} branch={branch} commits={commits.len()} blobs={total_blobs} deletes={total_deletes} bytes={stream.len()}\n"
 
 pub fn scv_import_git_fast_import(root: text, stream_path: text) -> text:
     if not scv_repo_exists(root):
@@ -403,6 +416,7 @@ pub fn scv_import_git_fast_import(root: text, stream_path: text) -> text:
     var in_commit = false
     var current_author = ""
     var current_committer = ""
+    var current_branch = ""
     # Track multi-parent accumulation for current commit
     var current_from_mark = ""
     var current_merge_marks: [text] = []
@@ -417,7 +431,7 @@ pub fn scv_import_git_fast_import(root: text, stream_path: text) -> text:
         if line == "":
             if in_commit:
                 # End of commit — write the commit object
-                val (_, flush_err, updated_ids) = scv_fast_import_flush_commit(root, tree_lines, current_from_mark, current_merge_marks, commit_marks, commit_ids, current_author, current_committer, "import-git-fast-import")
+                val (_, flush_err, updated_ids) = scv_fast_import_flush_commit(root, tree_lines, current_from_mark, current_merge_marks, commit_marks, commit_ids, current_author, current_committer, "import-git-fast-import", current_branch)
                 if flush_err != "":
                     return flush_err
                 commit_ids = updated_ids
@@ -484,6 +498,12 @@ pub fn scv_import_git_fast_import(root: text, stream_path: text) -> text:
                 return parent_ref_err
             if in_commit:
                 current_from_mark = line[5:].trim()
+                # git: a commit with `from` starts from that parent's tree.
+                val from_commit = scv_fast_import_resolve_commit_ref(current_from_mark, commit_marks, commit_ids)
+                if from_commit != "":
+                    val (from_tree_lines, from_known) = scv_fast_import_commit_tree_lines(root, from_commit)
+                    if from_known:
+                        tree_lines = from_tree_lines
             pos = next_pos
             continue
         if line.starts_with("merge "):
@@ -626,7 +646,7 @@ pub fn scv_import_git_fast_import(root: text, stream_path: text) -> text:
         elif line.starts_with("reset "):
             # Flush pending commit before processing reset
             if in_commit:
-                val (_, flush_err, updated_ids) = scv_fast_import_flush_commit(root, tree_lines, current_from_mark, current_merge_marks, commit_marks, commit_ids, current_author, current_committer, "import-git-fast-import")
+                val (_, flush_err, updated_ids) = scv_fast_import_flush_commit(root, tree_lines, current_from_mark, current_merge_marks, commit_marks, commit_ids, current_author, current_committer, "import-git-fast-import", current_branch)
                 if flush_err != "":
                     return flush_err
                 commit_ids = updated_ids
@@ -662,12 +682,18 @@ pub fn scv_import_git_fast_import(root: text, stream_path: text) -> text:
                     return op
                 scv_write_text("{root}/.scv/meta/status_index.sdn", file_read(scv_object_path(root, "trees", scv_commit_tree(root, target_commit))))
                 tree_lines = scv_fast_import_current_tree_lines(root)
+                # Like `commit refs/heads/<b>`, a reset moves bookmark <b>.
+                val reset_branch = ref[11:]
+                if not reset_branch.contains("|"):
+                    val bookmark = scv_bookmark_set(root, reset_branch, target_commit)
+                    if bookmark.starts_with("ERROR"):
+                        return bookmark
             pos = scv_fast_import_next_line_pos(stream, from_end)
             continue
         elif line.starts_with("tag "):
             # Flush pending commit before processing annotated tag
             if in_commit:
-                val (_, flush_err, updated_ids) = scv_fast_import_flush_commit(root, tree_lines, current_from_mark, current_merge_marks, commit_marks, commit_ids, current_author, current_committer, "import-git-fast-import")
+                val (_, flush_err, updated_ids) = scv_fast_import_flush_commit(root, tree_lines, current_from_mark, current_merge_marks, commit_marks, commit_ids, current_author, current_committer, "import-git-fast-import", current_branch)
                 if flush_err != "":
                     return flush_err
                 commit_ids = updated_ids
@@ -707,7 +733,7 @@ pub fn scv_import_git_fast_import(root: text, stream_path: text) -> text:
                 val msg_end = msg_start + msg_size
                 if msg_end <= stream.len():
                     tag_message = scv_fast_import_bytes_to_text(stream[msg_start:msg_end])
-                    pos = msg_end
+                    pos = scv_fast_import_after_data(stream, msg_end)
                 else:
                     pos = scv_fast_import_next_line_pos(stream, data_end_line)
             else:
@@ -734,7 +760,7 @@ pub fn scv_import_git_fast_import(root: text, stream_path: text) -> text:
             if line.starts_with("commit "):
                 # Flush previous commit if we were in one
                 if in_commit:
-                    val (_, flush_err, updated_ids) = scv_fast_import_flush_commit(root, tree_lines, current_from_mark, current_merge_marks, commit_marks, commit_ids, current_author, current_committer, "import-git-fast-import")
+                    val (_, flush_err, updated_ids) = scv_fast_import_flush_commit(root, tree_lines, current_from_mark, current_merge_marks, commit_marks, commit_ids, current_author, current_committer, "import-git-fast-import", current_branch)
                     if flush_err != "":
                         return flush_err
                     commit_ids = updated_ids
@@ -745,10 +771,16 @@ pub fn scv_import_git_fast_import(root: text, stream_path: text) -> text:
                     inline_file_seq = 0
                 in_commit = true
                 commit_seq = commit_seq + 1
+                val commit_ref = line[7:].trim()
+                current_branch = if commit_ref.starts_with("refs/heads/"): commit_ref[11:] else: ""
+                # git allows `|` in a branch, an SCV bookmark row does not; such a
+                # branch imports as before, without a bookmark.
+                if current_branch.contains("|"):
+                    current_branch = ""
         pos = next_pos
     # Flush final commit if any
     if in_commit:
-        val (_, flush_err, _) = scv_fast_import_flush_commit(root, tree_lines, current_from_mark, current_merge_marks, commit_marks, commit_ids, current_author, current_committer, "import-git-fast-import")
+        val (_, flush_err, _) = scv_fast_import_flush_commit(root, tree_lines, current_from_mark, current_merge_marks, commit_marks, commit_ids, current_author, current_committer, "import-git-fast-import", current_branch)
         if flush_err != "":
             return flush_err
     if imported == 0 and deleted == 0 and renamed == 0 and copied == 0:
