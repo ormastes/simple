@@ -135,6 +135,8 @@ use std.common.convert.{digit_value}
 use std.common.string_core.{text_to_bytes}
 use std.gc_async_mut.web.browser_session.{BrowserCookie}
 
+# element.animate() keyframes run on the CSS engine under this name prefix.
+val BROWSER_WAAPI_NAME_PREFIX: text = "__simple_waapi_"
 val BROWSER_STORAGE_MAX_ORIGINS: i32 = 64
 val BROWSER_STORAGE_MAX_RETAINED_BYTES: i64 = 16777216
 val _BROWSER_STORAGE_ORIGIN_MAX_BYTES: i64 = 5 * 1024 * 1024
@@ -5086,6 +5088,7 @@ impl BrowserSession:
         self.image_resources + page_canvas_resources_from_snapshot(self.page_canvas_snapshot_text(), k)
 
     me render_html_document() -> text:
+        self._sync_waapi_style_css()
         val title = if self.current_title != "": self.current_title else: self.current_url
         val bodies = be_dom_find_by_tag(self.current_dom, "body")
         val body_html = if bodies.len() > 0:
@@ -5112,7 +5115,26 @@ impl BrowserSession:
                 html_attrs = html_attrs + " style=\"{escape_html_text(hstyle)}\""
             if html_attrs != "":
                 html_open = "<html{html_attrs}>"
-        "<!DOCTYPE html>{html_open}<head><title>{escape_html_text(title)}</title>{style_html}</head>{body_html}</html>"
+        val waapi_style = if self.waapi_style_css != "": "<style>" + self.waapi_style_css + "</style>" else: ""
+        "<!DOCTYPE html>{html_open}<head><title>{escape_html_text(title)}</title>{style_html}{waapi_style}</head>{body_html}</html>"
+
+    fn _document_timeline_ms() -> i64:
+        val t = self.monotonic_time_ms - self.animation_start_time_ms
+        if t > 0: t else: 0
+
+    me _sync_waapi_style_css():
+        # element.animate() registers its keyframes as `@keyframes` text on
+        # document.__simple_waapi_css; the CSS animation engine runs them.
+        if val Some(state) = self.runtime_state:
+            val css = match state.runtime.get_host_property(state.document_id, "__simple_waapi_css"):
+                JsValue.String(s): s
+                _: ""
+            if css != self.waapi_style_css:
+                self.waapi_style_css = css
+                # The inline animation-* write that came with this css already
+                # marked the reconcile at script time; keep that epoch.
+                if not self.css_animation_reconcile_pending:
+                    self._mark_css_animation_reconcile(false)
 
     fn render_revisions() -> BrowserRenderRevisions:
         BrowserRenderRevisions(
@@ -5198,6 +5220,7 @@ impl BrowserSession:
         self.css_anim_event_tracks = []
         self.pending_css_fx_events = []
         self.css_fx_listened_types = []
+        self.waapi_style_css = ""
         self.layout_readback_active = false
         self.layout_readback_dirty = true
         self.viewport_scroll_x = 0
@@ -5476,6 +5499,7 @@ impl BrowserSession:
         self.css_anim_event_tracks = []
         self.pending_css_fx_events = []
         self.css_fx_listened_types = []
+        self.waapi_style_css = ""
         self.layout_readback_active = false
         self.layout_readback_dirty = true
         self.viewport_scroll_x = 0
@@ -6360,7 +6384,7 @@ impl BrowserSession:
         self.dom_ctx.mutations
 
     fn _html_has_keyframes() -> bool:
-        self.source_html.contains("@keyframes") or self.current_style_html.contains("@keyframes")
+        self.source_html.contains("@keyframes") or self.current_style_html.contains("@keyframes") or self.waapi_style_css != ""
 
     fn _html_has_css_fx() -> bool:
         self.source_html.contains("transition") or self.current_style_html.contains("transition") or self._html_has_keyframes() or self.css_transitions.len() > 0 or self.css_animation_instances.len() > 0
@@ -6381,7 +6405,9 @@ impl BrowserSession:
             script.contains("animationcancel") or
             script.contains("transitionrun") or
             script.contains("transitionstart") or
-            script.contains("transitioncancel")
+            script.contains("transitioncancel") or
+            script.contains("animate(") or
+            script.contains("getAnimations")
 
     me _compute_current_layout_readback() -> LayoutReadbackResult:
         val vw = if self.css_animation_viewport_width > 0: self.css_animation_viewport_width else: self.viewport_width
@@ -6524,6 +6550,10 @@ impl BrowserSession:
                     runtime.set_host_property(el_id, "__simple_style_base_map", JsValue.Object(id: bmap_id))
                     runtime.set_host_property(el_id, "__simple_laid_sig", JsValue.Undefined)
                 idx = idx + 1
+            runtime.set_host_property(
+                state.document_id, "__simple_timeline_ms",
+                JsValue.Number(v: self._document_timeline_ms().to_f64())
+            )
             state.runtime = runtime
             self.runtime_state = Some(state)
 
@@ -6630,7 +6660,14 @@ impl BrowserSession:
                             elapsed_ms: browser_css_animation_total_ms(inst)
                         ))
         var ran: i64 = 0
+        var waapi_ended: [text] = []
         for ev in events:
+            # element.animate() animations run on this engine under generated
+            # names; they report through the Animation object, not CSS events.
+            if ev.name.starts_with(BROWSER_WAAPI_NAME_PREFIX):
+                if ev.event_type == "animationend":
+                    waapi_ended.push(ev.name)
+                continue
             if not self._css_fx_event_wanted(ev.event_type):
                 continue
             var nid = ev.node_id
@@ -6644,7 +6681,38 @@ impl BrowserSession:
                     self.pending_fx_event_name = ""
                     self.pending_fx_event_elapsed_ms = 0
                 ran = ran + 1
+        self._publish_document_timeline()
+        if waapi_ended.len() > 0:
+            self._notify_waapi_finished(waapi_ended)
+            ran = ran + waapi_ended.len()
         ran
+
+    me _publish_document_timeline():
+        if not self.layout_readback_active:
+            return
+        if val Some(state) = self.runtime_state:
+            var runtime = state.runtime
+            runtime.set_host_property(
+                state.document_id, "__simple_timeline_ms",
+                JsValue.Number(v: self._document_timeline_ms().to_f64())
+            )
+            state.runtime = runtime
+            self.runtime_state = Some(state)
+
+    me _notify_waapi_finished(names: [text]):
+        # Names are generated by the prelude ([A-Za-z0-9_] only), so quoting
+        # them into the call is safe.
+        var args = ""
+        for n in names:
+            if args != "":
+                args = args + ","
+            args = args + "'" + n + "'"
+        if val Some(state) = self.runtime_state:
+            var runtime = state.runtime
+            val _ = runtime.eval("if (typeof __simple_waapi_engine_end === 'function') {{ __simple_waapi_engine_end([" + args + "]); }}")
+            state.runtime = runtime
+            self.runtime_state = Some(state)
+        self._drain_runtime_microtasks_and_async_rounds()
 
     me _note_css_fx_listened_types(script: text):
         # Only these types are gated; animationend/transitionend always fire.
