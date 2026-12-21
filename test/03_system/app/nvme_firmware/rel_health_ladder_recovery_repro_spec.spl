@@ -1,0 +1,81 @@
+"""
+## Purpose and audience
+Purpose: end-to-end reproducer spec verifying that `Fil.read_with_ladder`
+propagates `worst_corrected` into `RelHealth.corrected_events`,
+`RelHealth.corrected_sum`, and `rel_health_rber` on a real Vt-physics
+NeChip wear+retention recovery-ladder recovery.
+Audience: maintainers of the SimpleOS NVMe firmware reliability layer.
+
+Bug: rel_health_rber_and_corrected_events_blind_to_ladder_recoveries_2026-09-01.
+"""
+# @tag: system, nvme, reliability, recovery
+
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{run_under_engine}
+use std.io_runtime.{file_read, file_write, cwd, dir_remove_all}
+use std.nogc_sync_mut.io.dir_ops.{dir_list}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+
+fn _copy_fw_modules(src_dir: text, dst_dir: text) -> bool:
+    for entry in dir_list(src_dir):
+        if entry.ends_with(".spl") and not entry.ends_with("_check.spl"):
+            val body = file_read(src_dir + "/" + entry)
+            if not file_write(dst_dir + "/" + entry, body):
+                return false
+    true
+
+describe "NVMe rel_health ladder recovery visibility":
+    it "records corrected_events delta >= 1 and nonzero rber on wear+retention ladder recovery":
+        val fw_dir = cwd() + "/examples/09_embedded/simpleos_nvme_fw/fw"
+        val tmp_root = get_temp_dir().replace("\\", "/")
+        val work = secure_temp_dir(tmp_root, "k3-rel-health-repro").unwrap()
+        val copied = _copy_fw_modules(fw_dir, work)
+        val probe = work + "/_probe_rel_health_ladder.spl"
+        val lines: [text] = [
+            "use nvme_types.*",
+            "use nvme_controller.*",
+            "use ftl.*",
+            "use fil.*",
+            "use nd_types.*",
+            "use rel_health.*",
+            "",
+            "fn main():",
+            "    var c: NvmeController = nvme_controller_new_emu()",
+            "    val w = c.process_one_io(cmd_make(1, OP_WRITE, 2, 1, 0x01))",
+            "    val r_fresh = c.process_one_io(cmd_make(2, OP_READ, 2, 1, 0))",
+            "    val ppn2: i64 = c.ftl.lba_ppn(2)",
+            "    val blk2: i64 = ppn_block(ppn2)",
+            "    val ev_before = c.ftl.rel_health.corrected_events[blk2]",
+            "    val sum_before = c.ftl.rel_health.corrected_sum[blk2]",
+            "    val reads_before = c.ftl.rel_health.reads[blk2]",
+            "    val rber_before = rel_health_rber(c.ftl.rel_health, nd_block(blk2))",
+            "    print(\"BEFORE reads=\" + reads_before.to_text() + \" sum=\" + sum_before.to_text() + \" events=\" + ev_before.to_text() + \" rber=\" + rber_before.to_text())",
+            "    c.ftl.emu_set_block_wear(blk2, 6000)",
+            "    c.ftl.emu_advance_time_s(86400.0)",
+            "    val r_worn = c.process_one_io(cmd_make(3, OP_READ, 2, 1, 0))",
+            "    val ev_after = c.ftl.rel_health.corrected_events[blk2]",
+            "    val sum_after = c.ftl.rel_health.corrected_sum[blk2]",
+            "    val reads_after = c.ftl.rel_health.reads[blk2]",
+            "    val rber_after = rel_health_rber(c.ftl.rel_health, nd_block(blk2))",
+            "    val depth_after = c.ftl.rel_health.retry_depth_max[blk2]",
+            "    val cal_after = c.ftl.fil.calibrated_offset(blk2)",
+            "    val raw = c.ftl.fil.read(ppn2)",
+            "    print(\"AFTER st=\" + r_worn.status.to_text() + \" data=\" + r_worn.data.to_text() + \" raw_code=\" + raw.code.to_text() + \" cal=\" + cal_after.to_text() + \" depth=\" + depth_after.to_text() + \" reads=\" + reads_after.to_text() + \" sum=\" + sum_after.to_text() + \" events=\" + ev_after.to_text() + \" rber=\" + rber_after.to_text())",
+            "    if ev_after > ev_before and rber_after > 0 and raw.code == NAND_ECC_FAIL and r_worn.status == SC_SUCCESS and r_worn.data == 0x01:",
+            "        print(\"LADDER_RECOVERY_HEALTH_OK\")",
+            "    else:",
+            "        print(\"LADDER_RECOVERY_HEALTH_FAIL\")",
+        ]
+        val wrote = file_write(probe, lines.join("\n") + "\n")
+        val (out, err, rc) = run_under_engine(probe, "jit")
+        val _cleaned = dir_remove_all(work)
+
+        expect(copied).to_equal(true)
+        expect(wrote).to_equal(true)
+        expect(rc).to_equal(0)
+        expect(out).to_contain("BEFORE reads=1 sum=0 events=0 rber=0")
+        expect(out).to_contain("AFTER st=0 data=1 raw_code=2 cal=-24 depth=1 reads=2 sum=2 events=1 rber=1000000")
+        expect(out).to_contain("LADDER_RECOVERY_HEALTH_OK")
+        expect(out.contains("LADDER_RECOVERY_HEALTH_FAIL")).to_equal(false)
+        expect(err.contains("LADDER_RECOVERY_HEALTH_FAIL")).to_equal(false)
