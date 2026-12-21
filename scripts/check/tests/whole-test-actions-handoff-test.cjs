@@ -747,6 +747,35 @@ test('pilot refuses a newly rerun job before publication', async t => {
     assert.deepEqual(fs.readdirSync(root), []);
 });
 
+test('pilot refuses expired or changed artifact metadata after download', async t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pilot-artifact-freshness-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const output = path.join(root, 'out');
+    for (const [change, expected] of [
+        [artifact => { artifact.expired = true; }, /expired/],
+        [artifact => { artifact.expires_at = '2000-01-01T00:00:00Z'; }, /expired/],
+        [artifact => { artifact.digest = 'sha256:' + '0'.repeat(64); }, /artifact changed/],
+        [artifact => { artifact.size_in_bytes++; }, /artifact changed/],
+        [artifact => { artifact.id++; }, /does not bind/],
+        [artifact => { artifact.workflow_run.repository_id = 999; }, /does not bind/],
+    ]) {
+        const data = pilotFixture();
+        await assert.rejects(() => pilot.acquire(data.api, endpoint => {
+            const bytes = data.download(endpoint);
+            change(data.artifact);
+            return bytes;
+        }, { ...data.requested, output }), expected);
+        assert.deepEqual(fs.readdirSync(root), []);
+    }
+
+    const valid = pilotFixture();
+    await pilot.acquire(valid.api, endpoint => {
+        valid.artifact.expires_at = new Date(Date.now() + 7200_000).toISOString();
+        return valid.download(endpoint);
+    }, { ...valid.requested, output });
+    assert.equal(fs.existsSync(path.join(output, 'ready', 'intake.sdn')), true);
+});
+
 function sourceIntakeFixture(t, mutate = () => {}) {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'release-pr-source-intake-test-'));
     t.after(() => fs.rmSync(directory, { recursive: true, force: true }));

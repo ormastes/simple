@@ -10,7 +10,8 @@
 // the same-SHA check to accept a candidate claim from an artifact.
 //
 // Supply a fresh output path under an operator-owned parent. OUTPUT/ready
-// is published only after checks and contains six flat files and intake.sdn.
+// is published only after checks and a live run and artifact recheck. It
+// contains six flat files and intake.sdn.
 // Pass that directory to verify-queue-pilot-intake.cjs without this token.
 const fs = require('node:fs');
 const path = require('node:path');
@@ -50,6 +51,18 @@ function validateRun(run, requested, workflow, repositoryId) {
     'unexpected pilot workflow run, revision, attempt or result');
 }
 
+function validateArtifact(artifact, expectedId, expectedName, requested, repositoryId) {
+    const owner = artifact?.workflow_run;
+    const expiresAt = typeof artifact?.expires_at === 'string' ? Date.parse(artifact.expires_at) : NaN;
+    requireThat(artifact?.id === expectedId && artifact.name === expectedName && artifact.expired === false
+        && expiresAt > Date.now()
+        && DIGEST.test(artifact.digest) && positive(artifact.size_in_bytes) && artifact.size_in_bytes <= MAX_ARCHIVE
+        && owner?.id === requested.run && owner.repository_id === repositoryId
+        && owner.head_repository_id === repositoryId && owner.head_sha === requested.workflowSha,
+    'pilot archive metadata does not bind the selected run or is expired or oversized');
+    return expiresAt;
+}
+
 function discover(api, requested) {
     requireThat(REPOSITORY.test(requested.repository || '') && positive(requested.run) && requested.attempt === 1,
         'expected a repository, positive run and first attempt');
@@ -81,13 +94,7 @@ function discover(api, requested) {
     requireThat(artifacts.length === 1 && positive(artifacts[0].id), 'missing or duplicate pilot qualification artifact');
     const artifactPath = `${base}/actions/artifacts/${artifacts[0].id}`;
     const artifact = api(artifactPath);
-    const owner = artifact.workflow_run;
-    requireThat(artifact.id === artifacts[0].id && artifact.name === name && artifact.expired === false
-        && typeof artifact.expires_at === 'string' && Date.parse(artifact.expires_at) > Date.now()
-        && DIGEST.test(artifact.digest) && positive(artifact.size_in_bytes) && artifact.size_in_bytes <= MAX_ARCHIVE
-        && owner?.id === requested.run && owner.repository_id === repository.id
-        && owner.head_repository_id === repository.id && owner.head_sha === requested.workflowSha,
-    'pilot archive metadata does not bind the selected run or is expired or oversized');
+    validateArtifact(artifact, artifacts[0].id, name, requested, repository.id);
     return { artifact, artifactPath, runPath, workflow, repositoryId: repository.id };
 }
 
@@ -123,11 +130,12 @@ async function acquire(api, download, requested) {
     requireThat(requested.output && !fs.lstatSync(requested.output, { throwIfNoEntry: false }), 'pilot output path already exists');
     const selected = discover(api, requested);
     const { artifact, artifactPath, runPath, workflow, repositoryId } = selected;
-    const digest = artifact.digest.slice(7);
+    const { id, name, digest: archiveDigest, size_in_bytes: archiveSize } = artifact;
+    const digest = archiveDigest.slice(7);
     const temporary = fs.mkdtempSync(path.join(path.dirname(requested.output), '.queue-pilot-acquisition-'));
     try {
         const bytes = await download(`${artifactPath}/zip`);
-        requireThat(Buffer.isBuffer(bytes) && bytes.length === artifact.size_in_bytes && bytes.length <= MAX_ARCHIVE,
+        requireThat(Buffer.isBuffer(bytes) && bytes.length === archiveSize && bytes.length <= MAX_ARCHIVE,
             'pilot archive byte size mismatch');
         const archive = path.join(temporary, 'archive.zip');
         const output = path.join(temporary, 'intake');
@@ -139,15 +147,20 @@ async function acquire(api, download, requested) {
         const intake = [
             'trusted_queue_pilot_intake:', '  schema: simple-queue-pilot-trusted-intake-v1',
             '  scope: pilot-sspec', '  job_conclusion: success', `  repository: "${requested.repository}"`,
-            `  run_id: ${requested.run}`, '  run_attempt: 1', `  artifact_id: ${artifact.id}`,
-            `  artifact_name: "${artifact.name}"`, `  source_commit: "${requested.candidateSha}"`,
+            `  run_id: ${requested.run}`, '  run_attempt: 1', `  artifact_id: ${id}`,
+            `  artifact_name: "${name}"`, `  source_commit: "${requested.candidateSha}"`,
             `  workflow_sha: "${requested.workflowSha}"`, `  archive_sha256: "${digest}"`,
         ];
         for (const [file, field] of Object.entries(FILE_DIGESTS)) {
             intake.push(`  ${field}: "${await sha256(path.join(output, file))}"`);
         }
         fs.writeFileSync(path.join(output, 'intake.sdn'), intake.join('\n') + '\n', { flag: 'wx', mode: 0o600 });
+        const currentArtifact = api(artifactPath);
+        const expiresAt = validateArtifact(currentArtifact, id, name, requested, repositoryId);
+        requireThat(currentArtifact.digest === archiveDigest && currentArtifact.size_in_bytes === archiveSize,
+            'selected pilot artifact changed during acquisition');
         validateRun(api(runPath), requested, workflow, repositoryId);
+        requireThat(expiresAt > Date.now(), 'selected pilot artifact expired before publication');
         // mkdir is the exclusive reservation. A competing empty directory
         // cannot be replaced by the subsequent same-filesystem rename.
         fs.mkdirSync(requested.output, { mode: 0o700 });
