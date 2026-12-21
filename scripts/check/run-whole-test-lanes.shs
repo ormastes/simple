@@ -48,6 +48,10 @@ SELFTEST=0
 PRODUCER_PHASE=""
 PRODUCER_DIGEST=""
 EXPECTED_CLI_DIGEST=""
+RESOLVED_TEST_RUNNER=""
+RESOLVED_TEST_RUNNER_DIGEST=""
+RESOLVED_TEST_TOOL_DIR=""
+RESOLVED_TEST_TOOL_OS=""
 SOURCE_COMMIT=""
 COMPILER_SOURCE_COMMIT=unknown
 PRODUCER_SOURCE_COMMIT=unknown
@@ -87,7 +91,8 @@ Compiler policy (fail-closed):
   - Any new compiler build MUST start from Phase 3 or later (phase >= 3).
   - Running whole-test lanes requires a Phase 4+ full CLI supporting `test --help`.
 
-Run the focused check first with the admitted CLI and resolver outputs:
+Use an admitted tool directory and its independently recorded runner digest:
+  export SIMPLE_TOOL_DIR="$admitted_tool_dir" WHOLE_TEST_RUNNER_SHA256="$test_runner_sha256"
   set -- --lane md --mode interpreter --compiler "$CLI" --cli-digest "$cli_digest" \
     --source-commit "$(git rev-parse HEAD)" --compiler-source-commit "$compiler_source_commit" \
     --producer-phase "$producer_phase" --producer-digest "$producer_digest" \
@@ -546,6 +551,68 @@ p3_to_p4_hint() {
     printf '  sh scripts/bootstrap/build-phase3-phase4.shs --phase=p4 --p3b-bin=%s --non-interactive\n' "$1" >&2
 }
 
+# Match the optional-tool dispatcher's first test-runner name in the first
+# search directory. Other installed tool directories cannot supply this role.
+resolve_focused_test_runner() {
+    _fr_digest=${WHOLE_TEST_RUNNER_SHA256:-}
+    [ "${#_fr_digest}" -eq 64 ] && ! printf '%s' "$_fr_digest" | grep -q '[^0-9a-f]' || {
+        echo 'ERROR — focused test lanes require the admitted WHOLE_TEST_RUNNER_SHA256' >&2
+        return 2
+    }
+    _fr_os=$(unset SIMPLE_HOST_OS SIMPLE_HOST_FIXTURE _host_cached_live_os; host_os) || return 2
+    _fr_dir=${SIMPLE_TOOL_DIR:-}
+    _fr_name=simple_test_runner
+    _fr_separator=:
+    if [ "$_fr_os" = windows ]; then
+        _fr_name=simple_test_runner.exe
+        _fr_separator=';'
+    fi
+    case $_fr_dir in
+        ''|*"$_fr_separator"*)
+            echo 'ERROR — focused test lanes require one admitted SIMPLE_TOOL_DIR' >&2
+            return 2 ;;
+    esac
+    _fr_dir=$(CDPATH= cd -- "$_fr_dir" 2>/dev/null && pwd -P) || return 2
+    case $_fr_dir in
+        *"$_fr_separator"*|*[[:space:]]|*\\)
+            echo 'ERROR — admitted tool directory cannot be represented as one optional-tool search entry' >&2
+            return 2 ;;
+    esac
+    RESOLVED_TEST_RUNNER="$_fr_dir/$_fr_name"
+    RESOLVED_TEST_TOOL_DIR=$(
+        unset SIMPLE_HOST_OS SIMPLE_HOST_FIXTURE _host_cached_live_os
+        _host_dry=0
+        host_path_native "$_fr_dir"
+    ) || return 2
+    RESOLVED_TEST_TOOL_OS=$_fr_os
+    focused_test_runner_current || return 2
+    RESOLVED_TEST_RUNNER_DIGEST=$_fr_digest
+}
+
+focused_test_runner_current() (
+    [ -f "$RESOLVED_TEST_RUNNER" ] && [ ! -L "$RESOLVED_TEST_RUNNER" ] &&
+        [ -x "$RESOLVED_TEST_RUNNER" ] || {
+        echo "ERROR — missing or nonregular admitted test runner: $RESOLVED_TEST_RUNNER" >&2
+        exit 2
+    }
+    _host_dry=0
+    [ "$(file_sha256 "$RESOLVED_TEST_RUNNER")" = "$WHOLE_TEST_RUNNER_SHA256" ] || {
+        echo "ERROR — admitted test runner digest mismatch: $RESOLVED_TEST_RUNNER" >&2
+        exit 2
+    }
+)
+
+export_focused_test_tool_environment() {
+    export SIMPLE_TOOL_DIR="$RESOLVED_TEST_TOOL_DIR"
+    # The optional-tool dispatcher derives its executable suffix and path
+    # separator from OS. Match the host used to admit the first candidate.
+    if [ "$RESOLVED_TEST_TOOL_OS" = windows ]; then
+        export OS=Windows_NT
+    else
+        unset OS
+    fi
+}
+
 # Validate a candidate compiler. Sets RESOLVED_COMPILER and RESOLVED_VERSION on success.
 validate_compiler() {
     _vc_raw=$1
@@ -601,6 +668,9 @@ validate_compiler() {
         return 2
     fi
 
+    if [ "$LANGUAGE_REFERENCE" -eq 1 ] || [ "$TRACE_QUEUE" -eq 1 ]; then
+        resolve_focused_test_runner || return 2
+    fi
     _vc_ver_out=$("$_vc_abs" --version 2>&1)
     _vc_ver_rc=$?
     if [ "$_vc_ver_rc" -ne 0 ]; then
@@ -620,7 +690,16 @@ validate_compiler() {
             return 2 ;;
     esac
 
-    if ! "$_vc_abs" test --help >/dev/null 2>&1; then
+    _vc_help_rc=0
+    (
+        if [ -n "$RESOLVED_TEST_TOOL_DIR" ]; then
+            export_focused_test_tool_environment
+            focused_test_runner_current || exit 2
+        fi
+        "$_vc_abs" test --help >/dev/null 2>&1 || exit 1
+    ) || _vc_help_rc=$?
+    [ "$_vc_help_rc" -ne 2 ] || return 2
+    if [ "$_vc_help_rc" -ne 0 ]; then
         echo "ERROR — $_vc_abs does not support 'test --help' (likely a Phase 3 bootstrap-only compiler); whole-test lanes require a Phase 4+ full CLI" >&2
         p3_to_p4_hint "$_vc_abs"
         return 2
@@ -744,6 +823,8 @@ exec_lane_command() (
     if [ "$LANGUAGE_REFERENCE" -eq 1 ] || [ "$TRACE_QUEUE" -eq 1 ]; then
         # The admitted CLI must also execute any child source runs.
         export SIMPLE_NO_BOOTSTRAP_DELEGATE=1
+        export_focused_test_tool_environment
+        focused_test_runner_current || exit 2
     fi
     if [ "$LANGUAGE_REFERENCE" -eq 1 ]; then
         export SIMPLE_SDOCTEST_PROFILE=1 SIMPLE_SDOCTEST_REVIEWED_EVIDENCE=1
@@ -789,7 +870,8 @@ write_lane_sdn() {
     _wls_pphase=${PRODUCER_PHASE:-0}
     _wls_commit_e=$(sdn_escape "${SOURCE_COMMIT:-unknown}")
 
-    cat > "$_wls_file" <<EOF
+    {
+        cat <<EOF || return 2
 # Whole-test lane receipt (SDN)
 whole_test_lane:
   schema: simple-whole-test-lane-v1
@@ -817,6 +899,10 @@ whole_test_lane:
   log_file: "$_wls_log_e"
   command: "$_wls_cmd_e"
 EOF
+        if [ -n "$RESOLVED_TEST_RUNNER_DIGEST" ]; then
+            printf '  test_runner_digest: "%s"\n' "$RESOLVED_TEST_RUNNER_DIGEST"
+        fi
+    } > "$_wls_file"
 }
 
 # Require explicit resolver outputs before compiler discovery can supply defaults.
@@ -1090,6 +1176,9 @@ run_lanes() {
             _rl_sum_failed=$((_rl_sum_failed + LANE_FAILED))
             _rl_sum_skipped=$((_rl_sum_skipped + LANE_SKIPPED))
             _rl_sum_pending=$((_rl_sum_pending + LANE_PENDING))
+            if [ -n "$RESOLVED_TEST_RUNNER" ] && ! focused_test_runner_current; then
+                _rl_blocked_reason="admitted test runner changed during execution"
+            fi
             # The pilot intake reads sspec.sdn. Bind the passing receipt to the
             # checkout and to the original managed files it will consume.
             if [ "$_rl_rc" -eq 0 ] && [ "$TRACE_QUEUE" -eq 1 ]; then
@@ -1300,14 +1389,24 @@ EOF
     cat > "$_st_dir/p4_pkg/bin/simple" <<'EOF'
 #!/bin/sh
 if [ "${1:-}" = "--version" ]; then
+    if [ -n "${MOCK_CHANGE_RUNNER_DURING_VERSION:-}" ]; then
+        printf '%s\n' 'changed runner bytes' >> "$MOCK_CHANGE_RUNNER_DURING_VERSION"
+    fi
     echo "simple 1.0.0"
     exit 0
 fi
 if [ "${1:-}" = "test" ] && [ "${2:-}" = "--help" ]; then
+    if [ -n "${MOCK_HELP_MARKER:-}" ]; then
+        printf '%s\n' "${SIMPLE_TOOL_DIR:-}" "${OS-unset}" > "$MOCK_HELP_MARKER"
+    fi
     echo "usage: simple test [options]"
     exit 0
 fi
 printf 'MOCK_ARGV:%s\n' "$*"
+if [ -n "${MOCK_EXPECT_TEST_TOOL_DIR:-}" ]; then
+    [ "${SIMPLE_TOOL_DIR:-}" = "$MOCK_EXPECT_TEST_TOOL_DIR" ] &&
+        [ "${OS-unset}" = "$MOCK_EXPECT_TEST_TOOL_OS" ] || exit 9
+fi
 [ "${SIMPLE_BINARY:-}" = "$0" ] && [ "${SIMPLE_TEST_BINARY:-}" = "$0" ] || exit 3
 case " $* " in
     *' --mode=native --native-backend=llvm ') [ "${SIMPLE_NO_STUB_FALLBACK:-}" = 1 ] || exit 4 ;;
@@ -1518,9 +1617,44 @@ EOF
     st_expect_grep "reference-malformed-reason" "$_st_dir/last.err" "requires a phase-stamped full CLI"
     st_expect_grep "reference-blocked-summary" "$_st_summary_path" "status: blocked"
     st_expect_grep "reference-blocked-preserves-broad" "$_st_ref_out/whole-test-lanes.sdn" "requested_lane: all"
-    st_expect_rc "reference-pages" 0 env SIMPLE_SDOCTEST_PROFILE=0 \
+    _st_tool_dir="$_st_dir/admitted tools"
+    _st_runner_name=simple_test_runner
+    _st_test_tool_os=unset
+    _st_foreign_os=Windows_NT
+    if [ "$(host_os)" = windows ]; then
+        _st_runner_name=simple_test_runner.exe
+        _st_test_tool_os=Windows_NT
+        _st_foreign_os=Linux
+    fi
+    mkdir -p "$_st_tool_dir"
+    _st_runner_file="$_st_tool_dir/$_st_runner_name"
+    printf '%s\n' 'fixture test runner bytes' > "$_st_runner_file"
+    chmod +x "$_st_runner_file"
+    _st_runner_hash=$(file_sha256 "$_st_runner_file")
+    _st_help_marker="$_st_dir/runner-help-marker"
+    st_expect_rc "reference-unbound-runner" 2 env WHOLE_TEST_RUNNER_SHA256= \
+        SIMPLE_TOOL_DIR="$_st_tool_dir" MOCK_HELP_MARKER="$_st_help_marker" "$@" --lane md
+    st_expect_rc "reference-mismatched-runner" 2 env WHOLE_TEST_RUNNER_SHA256="$_st_p4_sha" \
+        SIMPLE_TOOL_DIR="$_st_tool_dir" MOCK_HELP_MARKER="$_st_help_marker" "$@" --lane md
+    st_expect_grep "reference-runner-mismatch-reason" "$_st_dir/last.err" "test runner digest mismatch"
+    st_expect_rc "reference-missing-runner-no-sibling-fallback" 2 env WHOLE_TEST_RUNNER_SHA256="$_st_runner_hash" \
+        SIMPLE_TOOL_DIR="$_st_dir/p4_pkg/bin" MOCK_HELP_MARKER="$_st_help_marker" "$@" --lane md
+    st_expect_grep "reference-runner-missing-reason" "$_st_dir/last.err" "missing or nonregular admitted test runner"
+    st_expect_rc "reference-runner-changed-before-help" 2 env WHOLE_TEST_RUNNER_SHA256="$_st_runner_hash" \
+        SIMPLE_TOOL_DIR="$_st_tool_dir" MOCK_HELP_MARKER="$_st_help_marker" \
+        MOCK_CHANGE_RUNNER_DURING_VERSION="$_st_runner_file" "$@" --lane md
+    st_expect_grep "reference-runner-changed-reason" "$_st_dir/last.err" "test runner digest mismatch"
+    st_expect_rc "reference-refused-before-runner-help" 1 test -e "$_st_help_marker"
+    printf '%s\n' 'fixture test runner bytes' > "$_st_runner_file"
+    set -- env SIMPLE_TOOL_DIR="$_st_tool_dir" WHOLE_TEST_RUNNER_SHA256="$_st_runner_hash" "$@"
+    _st_native_tool_dir=$(host_path_native "$(CDPATH= cd -- "$_st_tool_dir" && pwd -P)") || exit 2
+    st_expect_rc "reference-pages" 0 env SIMPLE_SDOCTEST_PROFILE=0 OS="$_st_foreign_os" \
         SIMPLE_NO_BOOTSTRAP_DELEGATE=0 SIMPLE_BOOTSTRAP_DRIVER=fixture-unadmitted \
-        MOCK_EXPECT_NO_DELEGATE=1 "$@" --lane md
+        MOCK_EXPECT_TEST_TOOL_DIR="$_st_native_tool_dir" MOCK_EXPECT_TEST_TOOL_OS="$_st_test_tool_os" \
+        MOCK_EXPECT_NO_DELEGATE=1 MOCK_HELP_MARKER="$_st_help_marker" "$@" --lane md
+    st_expect_grep "reference-runner-help-pin" "$_st_help_marker" 'admitted tools'
+    st_expect_grep "reference-runner-help-host" "$_st_help_marker" "$_st_test_tool_os"
+    st_expect_grep "reference-runner-digest-receipt" "$_st_ref_out/md-syntax.sdn" "test_runner_digest: \"$_st_runner_hash\""
     for _st_page in $_st_pages; do
         st_expect_grep "reference-$_st_page" "$_st_ref_out/md-${_st_page##*/}.log" \
             "MOCK_ARGV:test --sdoctest doc/07_guide/$_st_page.md --no-db --mode=interpreter"
@@ -1588,6 +1722,7 @@ echo "fixture: no worker receipt"
 EOF
     st_expect_rc "queue-receipt-required" 2 env \
         SIMPLE_NO_BOOTSTRAP_DELEGATE=0 SIMPLE_BOOTSTRAP_DRIVER=fixture-unadmitted \
+        SIMPLE_TOOL_DIR="$_st_tool_dir" WHOLE_TEST_RUNNER_SHA256="$_st_runner_hash" \
         sh "$_st_scripts/check/run-whole-test-lanes.shs" \
         --lane sspec --mode native --trace-queue --compiler "$_st_dir/p4_pkg/bin/simple" \
         --cli-digest "$_st_p4_sha" --producer-phase 3 --producer-digest "$_st_cnt_sha" \
