@@ -1299,6 +1299,18 @@ int64_t spl_d3d12_submit_batch(int64_t dev) {
     return id;
 }
 
+static int d3d12_observe_submission_locked(D3d12Submission *sub) {
+    if (sub->phase == SPL_D3D12_SUBMISSION_SUBMITTED) {
+        uint64_t completed = ID3D12Fence_GetCompletedValue(sub->fence);
+        if (completed == UINT64_MAX) {
+            sub->phase = SPL_D3D12_SUBMISSION_DEVICE_LOST;
+        } else if (completed >= sub->target_value) {
+            sub->phase = SPL_D3D12_SUBMISSION_GPU_FINISHED;
+        }
+    }
+    return sub->phase;
+}
+
 int64_t spl_d3d12_poll_submission(int64_t sub_id) {
     D3d12Submission *sub;
     int phase;
@@ -1312,12 +1324,7 @@ int64_t spl_d3d12_poll_submission(int64_t sub_id) {
         d3d12_lock_leave();
         return -1;
     }
-    if (sub->phase == SPL_D3D12_SUBMISSION_SUBMITTED && sub->fence) {
-        if (ID3D12Fence_GetCompletedValue(sub->fence) >= sub->target_value) {
-            sub->phase = SPL_D3D12_SUBMISSION_GPU_FINISHED;
-        }
-    }
-    phase = sub->phase;
+    phase = d3d12_observe_submission_locked(sub);
     d3d12_lock_leave();
     return phase;
 }
@@ -1327,7 +1334,7 @@ int64_t spl_d3d12_wait_submission(int64_t sub_id) {
     ID3D12Fence *fence = NULL;
     uint64_t target = 0;
     HANDLE ev = NULL;
-    int res;
+    int phase;
     if (sub_id <= 0 || !d3d12_lock_enter()) return -1;
     if (d3d12_sub_was_retired_locked(sub_id)) {
         d3d12_lock_leave();
@@ -1338,29 +1345,38 @@ int64_t spl_d3d12_wait_submission(int64_t sub_id) {
         d3d12_lock_leave();
         return -1;
     }
+    phase = d3d12_observe_submission_locked(sub);
+    if (phase != SPL_D3D12_SUBMISSION_SUBMITTED) {
+        if (phase == SPL_D3D12_SUBMISSION_GPU_FINISHED) {
+            sub->phase = SPL_D3D12_SUBMISSION_COMPLETED;
+            phase = sub->phase;
+        }
+        d3d12_lock_leave();
+        return phase;
+    }
     fence = sub->fence;
     target = sub->target_value;
     ID3D12Fence_AddRef(fence);
     d3d12_lock_leave();
 
     ev = CreateEventA(NULL, FALSE, FALSE, NULL);
-    res = d3d12_wait_for_fence_value(fence, ev, target, 15000u);
+    d3d12_wait_for_fence_value(fence, ev, target, 15000u);
     if (ev) CloseHandle(ev);
     ID3D12Fence_Release(fence);
-    if (res != 1) return -1;
-
     if (!d3d12_lock_enter()) return -1;
     sub = d3d12_sub_find_locked(sub_id);
     if (!sub) {
+        phase = d3d12_sub_was_retired_locked(sub_id) ? SPL_D3D12_SUBMISSION_RETIRED : -1;
         d3d12_lock_leave();
-        return -1;
+        return phase;
     }
-    if (sub->phase < SPL_D3D12_SUBMISSION_COMPLETED) {
+    phase = d3d12_observe_submission_locked(sub);
+    if (phase == SPL_D3D12_SUBMISSION_GPU_FINISHED) {
         sub->phase = SPL_D3D12_SUBMISSION_COMPLETED;
+        phase = sub->phase;
     }
-    res = sub->phase;
     d3d12_lock_leave();
-    return res;
+    return phase == SPL_D3D12_SUBMISSION_SUBMITTED ? -1 : phase;
 }
 
 int64_t spl_d3d12_retire_submission(int64_t sub_id) {
@@ -1375,6 +1391,10 @@ int64_t spl_d3d12_retire_submission(int64_t sub_id) {
     while (*link) {
         if ((*link)->id == sub_id) {
             sub = *link;
+            if (d3d12_observe_submission_locked(sub) == SPL_D3D12_SUBMISSION_SUBMITTED) {
+                d3d12_lock_leave();
+                return SPL_D3D12_SUBMISSION_SUBMITTED;
+            }
             *link = sub->next;
             break;
         }

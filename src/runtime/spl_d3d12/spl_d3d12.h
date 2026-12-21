@@ -21,6 +21,7 @@ extern "C" {
 #define SPL_D3D12_SUBMISSION_GPU_FINISHED 2
 #define SPL_D3D12_SUBMISSION_COMPLETED    3
 #define SPL_D3D12_SUBMISSION_RETIRED      4
+#define SPL_D3D12_SUBMISSION_DEVICE_LOST  5
 
 #define SPL_D3D12_CBUF_MAX_BYTES          4096
 
@@ -55,6 +56,7 @@ SPL_D3D12_API int64_t spl_d3d12_begin_batch(int64_t dev);
 SPL_D3D12_API int64_t spl_d3d12_submit_batch(int64_t dev);
 SPL_D3D12_API int64_t spl_d3d12_poll_submission(int64_t sub_id);
 SPL_D3D12_API int64_t spl_d3d12_wait_submission(int64_t sub_id);
+/* Returns SUBMITTED while the fence is pending and leaves the ticket live. */
 SPL_D3D12_API int64_t spl_d3d12_retire_submission(int64_t sub_id);
 
 /* Standalone Fences (ID3D12Fence + Win32 Event HANDLE) */
