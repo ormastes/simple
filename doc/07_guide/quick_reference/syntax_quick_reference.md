@@ -446,6 +446,13 @@ This interpreter example reads the first and last octets of an IPv4 address.
 1
 ```
 
+This interpreter example inspects the path text stored by a `_file` literal.
+
+```simple:tag=example-checked-file-literal
+val icon = "nonexistent/../assets/icon.png"_file
+assert(icon.path == "nonexistent/../assets/icon.png")
+```
+
 ### Lazy System Path Templates
 
 The implemented runtime contract uses an inert raw template. Construction does
