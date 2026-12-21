@@ -496,3 +496,40 @@ test('managed legacy route pins inputs and refuses the other exact scenario arch
         assert.deepEqual(steps, Array.from({ length: 3 }, () => ['--job-from-inventory', 'run', 'verify']).flat());
     });
 });
+
+test('published queue projection must match the pinned archive bytes and inventory', t => {
+    sandbox(t, root => {
+        const scope = 'focused-local';
+        const files = gate.focusedFiles(scope);
+        for (const name of files) localWrite(root, name, 'raw ' + name + '\n');
+        const job = localWrite(root, 'job.sdn', 'manifest\n');
+        const receipt = localWrite(root, 'queue.sdn', 'runner receipt\n');
+        const bundle = path.join(root, gate.BUNDLE);
+        gate.createArchive(bundle, files, root);
+        const hashes = [job, receipt, bundle].map(gitGate.sha256File);
+        const argv = [path.join(source, gate.SCRIPT), '--verify-projection', scope, root];
+        const execute = () => realSpawn(process.execPath, argv, {
+            encoding: 'utf8',
+            env: { ...process.env, _host_dry: '1', TAR_OPTIONS: '--invalid-fixture-option' },
+        });
+        const accepted = execute();
+        assert.equal(accepted.status, 0, accepted.stderr);
+        assert.deepEqual(accepted.stdout.trim().split(' '), hashes);
+        for (const name of ['swapped.check.log', 'suffix.exe', 'status.log', 'constructors.spl']) {
+            const file = path.join(root, name);
+            const original = fs.readFileSync(file);
+            fs.writeFileSync(file, Buffer.alloc(original.length, 0x2a));
+            const rejected = execute();
+            assert.equal(rejected.status, 1);
+            assert.ok(rejected.stderr.includes('published queue evidence differs from archive: ' + name));
+            assert.equal(rejected.stdout, '');
+            assert.equal(gitGate.sha256File(bundle), hashes[2]);
+            fs.writeFileSync(file, original);
+        }
+        const unexpected = localWrite(root, 'swapped.exe', 'rejected executable');
+        const rejected = execute();
+        assert.equal(rejected.status, 1);
+        assert.match(rejected.stderr, /unexpected published queue projection inventory/);
+        fs.unlinkSync(unexpected);
+    });
+});

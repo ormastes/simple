@@ -221,9 +221,13 @@ typed_queue_identity_valid() (
     for file in identity.sdn job.sdn queue.sdn queue-evidence.zip; do
         [ -f "$dir/$file" ] && [ ! -L "$dir/$file" ] && [ -s "$dir/$file" ] || exit 1
     done
-    manifest=$(file_sha256 "$dir/job.sdn")
-    receipt=$(file_sha256 "$dir/queue.sdn")
-    bundle=$(file_sha256 "$dir/queue-evidence.zip")
+    # Only a byte-for-byte projection of the checked ZIP can earn a verdict.
+    # The Node reader returns the real manifest, receipt and ZIP digests.
+    projection=$(node "$DEFAULT_ROOT/scripts/check/check-typed-queue-incremental.cjs" \
+        --verify-projection "$focus" "$dir") || exit 1
+    set -- $projection
+    [ "$#" -eq 3 ] || exit 1
+    manifest=$1 receipt=$2 bundle=$3
     source=${SOURCE_COMMIT:-} compiler=${RESOLVED_CLI_DIGEST:-}
     [ "${#source}" -eq 40 ] || exit 1
     for hash in "$compiler" "$manifest" "$receipt" "$bundle"; do
@@ -1543,7 +1547,20 @@ EOF
         dir=$1 focus=$2 count=$3
         printf 'fixture manifest\n' > "$dir/job.sdn"
         printf 'fixture receipt\n' > "$dir/queue.sdn"
-        printf 'fixture bundle\n' > "$dir/queue-evidence.zip"
+        rm -f "$dir/queue-evidence.zip"
+        node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const { createArchive, focusedFiles } = require(process.argv[1]);
+            const dir = path.resolve(process.argv[2]);
+            const names = focusedFiles(process.argv[3]);
+            for (const name of names) {
+                if (name === "work.path" || name.endsWith(".spl")) {
+                    fs.writeFileSync(path.join(dir, name), "fixture queue source\n");
+                }
+            }
+            createArchive(path.join(dir, "queue-evidence.zip"), names, dir);
+        ' "$DEFAULT_ROOT/scripts/check/check-typed-queue-incremental.cjs" "$dir" "$focus" || exit 1
         cat > "$dir/identity.sdn" <<EOF
 format: "typed-queue-focused-v1"
 source_commit: "$SOURCE_COMMIT"
@@ -1584,6 +1601,12 @@ EOF
     st_expect_rc "typed-queue-missing-identity" 1 parse_lane_counts typed-queue-local "$_st_queue_log"
     st_typed_queue_identity "$_st_queue" focused-local 5 || exit 1
     st_expect_rc "typed-queue-complete-raw-files" 0 parse_lane_counts typed-queue-local "$_st_queue_log"
+    for _st_file in swapped.check.log suffix.exe; do
+        cp "$_st_queue/$_st_file" "$_st_dir/original-projection" || exit 1
+        printf 'stale bytes under the correct name\n' > "$_st_queue/$_st_file"
+        st_expect_rc "typed-queue-reject-stale-$_st_file" 1 parse_lane_counts typed-queue-local "$_st_queue_log"
+        cp "$_st_dir/original-projection" "$_st_queue/$_st_file" || exit 1
+    done
     cp "$_st_queue/identity.sdn" "$_st_dir/typed-queue-identity.sdn" || exit 1
     for _st_row in 'executed_count: 0' 'status: "FAIL"' 'source_commit: "stale"' 'compiler_sha256: "wrong"'; do
         _st_key=${_st_row%%:*}
