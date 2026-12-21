@@ -13,16 +13,30 @@ under build/test-artifacts/trace_query_p0/ with a staged tree differing from HEA
 Its canonical declaration feature title must be "P0 staged feature title";
 no test edits the user's index or worktree.
 scripts/check/check-trace-query-p0.shs prepares that fixture and runs this spec.
+The partition parity case compares that staged tree with its exact base
+commit through the existing cold and incremental paths. Both graphs remain
+ineligible for admission.
 """
-# @req REQ-TRC-021 REQ-TRC-023
+# @req REQ-TRC-017 REQ-TRC-021 REQ-TRC-023
 use std.spec.*
 use std.spec.step
 use app.io.minimal_runtime_ops.{env_get, process_run_timeout, cwd}
+use std.nogc_sync_mut.env.platform.{is_windows}
+use std.nogc_sync_mut.io.file_ops.{file_is_regular_no_follow}
+use std.nogc_sync_mut.sffi.fs.{file_canonicalize}
 use std.common.sdn.parser.{parse_with_spans_and_issues}
 use std.common.sdn.value.{SdnValue}
 use app.traceability.query_options_v1.{trace_query_options_parse_v1}
-use app.traceability.query_snapshot_v1.{trace_query_build_snapshot_v1}
-use app.traceability.extract.snapshot_pipeline.{TraceAdmissionEligibility}
+use app.traceability.query_snapshot_v1.{trace_query_build_snapshot_v1, trace_query_capture_git_snapshot_v1, trace_query_registered_policy_v1}
+use app.traceability.extract.snapshot_pipeline.{TraceAdmissionEligibility, TraceSnapshotScope, build_snapshot_trace_graph}
+use app.traceability.extract.snapshot_facts.{extract_snapshot_trace_facts_cold}
+use app.traceability.extract.snapshot_partitions.{
+    TraceAffectedLimitV1, TraceInventoryClosure, build_trace_snapshot_partition_set,
+    trace_snapshot_policy_binding, update_trace_snapshot_partitions
+}
+use app.traceability.snapshot.query_scope_v1.{trace_query_default_declarations_v1}
+use std.common.traceability.model.{SnapshotInput, TraceRelation}
+use std.common.traceability.resolve.{resolve_trace_graph}
 use std.common.traceability.query_nodes_v1.{TraceNodeQueryV1, query_trace_nodes_v1}
 use app.traceability.snapshot.git_provider.{GitSnapshotRequest, snapshot_git_inputs}
 use app.traceability.snapshot.git_tree.{TraceGitEntryLimitV1}
@@ -72,6 +86,26 @@ fn git_object_oracle(args: [text]) -> text:
     val oid = output.trim()
     expect(oid.len() == 40 or oid.len() == 64).to_be(true)
     oid
+
+fn p0_index_path(path: text) -> text:
+    if is_windows(): return path.replace("\\", "/")
+    path
+
+fn p0_owns_index_fixture() -> bool:
+    val root = p0_index_path(file_canonicalize(cwd()) ?? "")
+    if root == "": return false
+    val expected = root + "/build/test-artifacts/trace_query_p0/index"
+    val supplied = env_get("GIT_INDEX_FILE")
+    if p0_index_path(supplied) != expected or not file_is_regular_no_follow(supplied):
+        return false
+    # Canonicalizing the complete path also rejects redirected parent directories.
+    p0_index_path(file_canonicalize(supplied) ?? "") == expected
+
+fn registered_partition_scope(snapshot: SnapshotInput) -> TraceSnapshotScope:
+    var paths: [text] = []
+    for artifact in snapshot.artifacts:
+        paths.push(artifact.path)
+    TraceSnapshotScope(selected_roots: paths, authority_id: "", closure_kind: "selected_scope")
 
 describe "Inspect registered facts from captured source":
     it "lists the canonical feature with default worktree preview and exact captured identity":
@@ -203,8 +237,9 @@ describe "Inspect registered facts from captured source":
         step("Freeze the owned index tree independently without editing index entries")
         # The harness must retain exclusive ownership of this fixture's index.
         # write-tree may add immutable Git objects; it changes no staged entries.
-        val owned_prefix = cwd().replace("\\", "/") + "/build/test-artifacts/trace_query_p0/"
-        expect(env_get("GIT_INDEX_FILE").replace("\\", "/")).to_start_with(owned_prefix)
+        if not p0_owns_index_fixture():
+            fail("The index query requires the canonical owned P0 index fixture")
+            return
         val expected_tree = git_object_oracle(["write-tree"])
         val head_tree = git_object_oracle(["rev-parse", "--verify", "HEAD^\{tree\}"])
         if expected_tree == head_tree:
@@ -228,6 +263,87 @@ describe "Inspect registered facts from captured source":
                     case _: fail("Expected a structured feature node")
             case _: fail("Expected a structured node array")
         expect(fields["qualification"]).to_equal(SdnValue.String("unverified"))
+
+    it "reuses registered Git partitions and agrees with an independent cold rebuild":
+        # @ac AC-TRC-038
+        step("Pin the registered base commit and separately staged declaration tree")
+        if not p0_owns_index_fixture():
+            fail("The registered parity check requires the canonical owned P0 index fixture")
+            return
+        val head = git_object_oracle(["rev-parse", "--verify", "HEAD^\{commit\}"])
+        val head_tree = git_object_oracle(["rev-parse", "--verify", head + "^\{tree\}"])
+        val staged_tree = git_object_oracle(["write-tree"])
+        val declarations = trace_query_default_declarations_v1()
+        val declaration = declarations[0]
+        expect(staged_tree != head_tree).to_be(true)
+        val base_blob = git_object_oracle(["rev-parse", "--verify", head_tree + ":" + declaration])
+        val staged_blob = git_object_oracle(["rev-parse", "--verify", staged_tree + ":" + declaration])
+        expect(base_blob != staged_blob).to_be(true)
+        val base = trace_query_capture_git_snapshot_v1(head, "git_commit", declarations, [], head_tree, head).unwrap()
+        val candidate = trace_query_capture_git_snapshot_v1("index", "git_index", declarations, [], staged_tree).unwrap()
+        expect(base.subject.revision_id).to_equal(head)
+        expect(base.subject.tree_id).to_equal(head_tree)
+        expect(candidate.subject.revision_id).to_equal("")
+        expect(candidate.subject.tree_id).to_equal(staged_tree)
+        expect(candidate.subject.repository_id).to_equal(base.subject.repository_id)
+        expect(candidate.subject.snapshot_id != base.subject.snapshot_id).to_be(true)
+
+        step("Reject the staged tree when presented as the tree of the real base commit")
+        match trace_query_capture_git_snapshot_v1(head, "git_commit", declarations, [], staged_tree, head):
+            case Ok(_): fail("The staged tree does not belong to the pinned commit")
+            case Err(reason): expect(reason).to_contain("frozen tree does not belong to the pinned commit")
+
+        step("Reuse unchanged ownership inputs and rebuild the changed declaration")
+        val policy = trace_query_registered_policy_v1()
+        val base_build = build_snapshot_trace_graph(base, policy, declarations, registered_partition_scope(base)).unwrap()
+        val candidate_build = build_snapshot_trace_graph(candidate, policy, declarations, registered_partition_scope(candidate)).unwrap()
+        expect(base_build.admission_eligible).to_equal(TraceAdmissionEligibility.Ineligible)
+        expect(candidate_build.admission_eligible).to_equal(TraceAdmissionEligibility.Ineligible)
+        val before = base_build.graph
+        val after = candidate_build.graph
+        expect(before.input_manifest_id != after.input_manifest_id).to_be(true)
+        expect(before.generation_id != after.generation_id).to_be(true)
+        val extractor = "snapshot-declarations-files/v1"
+        val schema = "simple.trace.declarations+graph/v1"
+        val config = "trace-structural-default/v1"
+        val binding = trace_snapshot_policy_binding(policy)
+        val base_partitions = build_trace_snapshot_partition_set(base, declarations, extractor, schema,
+            policy, binding, config, before.input_manifest_id, before.generation_id).unwrap()
+        val updated = update_trace_snapshot_partitions(base_partitions, candidate, declarations,
+            extractor, schema, policy, binding, config, after.input_manifest_id, after.generation_id,
+            [], [], [], TraceAffectedLimitV1(value: 256)).unwrap()
+        expect(updated.reused_paths.len()).to_be_greater_than(0)
+        expect(updated.reused_paths.contains(declaration)).to_be(false)
+        expect(updated.partition_set.dependency_inventory_complete).to_equal(TraceInventoryClosure.Closed)
+
+        step("Compare normalized nodes, edges and provenance with a forced cold build")
+        val cold = resolve_trace_graph(extract_snapshot_trace_facts_cold(candidate, policy, declarations,
+            after.input_manifest_id, after.generation_id), policy)
+        val incremental = updated.graph
+        expect(cold.complete).to_equal(TraceCompletenessV1.Complete)
+        expect(incremental.complete).to_equal(cold.complete)
+        expect(incremental.subject).to_equal(cold.subject)
+        expect(incremental.input_manifest_id).to_equal(cold.input_manifest_id)
+        expect(incremental.generation_id).to_equal(cold.generation_id)
+        expect(incremental.nodes).to_equal(cold.nodes)
+        expect(incremental.edges).to_equal(cold.edges)
+        expect(incremental.edge_origins).to_equal(cold.edge_origins)
+        expect(incremental.origins).to_equal(cold.origins)
+        expect(incremental.locators).to_equal(cold.locators)
+        expect(incremental.test_definitions).to_equal(cold.test_definitions)
+        expect(incremental.claims).to_equal(cold.claims)
+        expect(incremental.diagnostics).to_equal(cold.diagnostics)
+        var found_title = false
+        for node in cold.nodes:
+            if node.id == "feature:traceability" and node.title == "P0 staged feature title":
+                found_title = true
+        expect(found_title).to_be(true)
+        var found_parity_requirement = false
+        for edge in cold.edges:
+            if edge.from_id == "req:REQ-TRC-017" and edge.to_id == "criterion:AC-TRC-038" and
+                edge.relation == TraceRelation.DecomposesTo:
+                found_parity_requirement = true
+        expect(found_parity_requirement).to_be(true)
 
     it "keeps parse errors structured for the separate format option form":
         step("Request SDN with a separate value and an invalid page limit")

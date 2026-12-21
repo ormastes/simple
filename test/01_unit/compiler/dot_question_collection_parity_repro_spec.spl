@@ -19,6 +19,7 @@ fn _stage2_run_dot_q(src: text) -> text:
     match backend.interpret_hir_module(hir):
         case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
         case Ok(BackendResult.Value(Value.Bool(b))): "bool:" + b.to_text()
+        case Ok(BackendResult.Value(Value.String(s))): "text:" + s
         case Ok(_): "other"
         case Err(e): "error:" + e.message
 
@@ -65,3 +66,48 @@ describe "collection and collection-optional .? semantics":
         expect(_stage2_run_dot_q("fn main() -> bool:\n    val xs: [i64] = []\n    val ox: [i64]? = Some(xs)\n    not ox.? and not xs.?\n")).to_equal("bool:true")
         expect(_stage2_run_dot_q("fn main() -> bool:\n    val s: text? = Some(\"\")\n    val b = \"\"\n    s.? and not b.?\n")).to_equal("bool:true")
         expect(_stage2_run_dot_q("fn main() -> bool:\n    val d: Dict<text, i64> = {}\n    val od: Dict<text, i64>? = Some(d)\n    not od.? and not d.?\n")).to_equal("bool:true")
+
+    it "passes the reviewed bare-text fallback through the HIR interpreter":
+        val guest = """
+fn display_name(value: text) -> text:
+    value.? ?? "Anonymous"
+
+fn main() -> text:
+    display_name("Ada") + "/" + display_name("")
+"""
+        expect(_stage2_run_dot_q(guest)).to_equal("text:Ada/Anonymous")
+
+    it "preserves explicit Some of empty text through coalescing":
+        val guest = "fn main() -> text:\n    val wrapped: text? = Some(\"\")\n    wrapped.? ?? \"Anonymous\"\n"
+        expect(_stage2_run_dot_q(guest)).to_equal("text:")
+
+    it "unwraps present Result payloads and falls back for Err":
+        val guest = """
+fn main() -> text:
+    val good: Result<text, text> = Ok("Ada")
+    val bad: Result<text, text> = Err("unavailable")
+    (good.? ?? "bad") + "/" + (bad.? ?? "Anonymous")
+"""
+        expect(_stage2_run_dot_q(guest)).to_equal("text:Ada/Anonymous")
+
+    it "evaluates the operand once and only evaluates fallback for absence":
+        val guest = """
+var inputs = 0
+var fallbacks = 0
+
+fn input(value: text) -> text:
+    inputs = inputs + 1
+    value
+
+fn fallback() -> text:
+    fallbacks = fallbacks + 1
+    "Anonymous"
+
+fn main() -> i64:
+    val present = input("Ada").? ?? fallback()
+    val absent = input("").? ?? fallback()
+    if present != "Ada" or absent != "Anonymous":
+        return -1
+    inputs * 10 + fallbacks
+"""
+        expect(_stage2_run_dot_q(guest)).to_equal("int:21")
