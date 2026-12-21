@@ -120,3 +120,27 @@ The unparenthesized form is live in the compiler source the spec protects:
 `src/compiler/60.mir_opt/mir_opt/typed_storage_view_producer.spl:68`
 (`and declaration.base_local_id == base_local_id:`). No explicit-grouping
 workaround remains to remove.
+
+## RC.75 Phase 4a worker-body diagnostic, 2026-12-21
+
+Two retained Windows file-to-object runs with the RC.75 Phase 3 producer
+(SHA-256 `7e957cf7999b891de91709f8f5b3837059bf17a4894a63a462d470315e20386a`)
+reported HIR lowering's `unresolved name: tree_kib` at
+`src/app/cli/worker_hir_owner_v1.spl:64:18`. The local initializer spans
+three lines after `and` and the reported span is the later result tuple.
+The same original source blob `fff9e63f49f0434f6a320cc2e00466ec4ef34202`
+was present in both runs. The q0b1b log records the error at line 68870
+(SHA-256 `a2a642a8c1af0e890821a73066635d0d0fa59bb4fec31cdcf49bfcd42cd69a42`).
+The q8418 log records it at line 234965
+(SHA-256 `7879bf9c259810c12c6e55ce51b194c5b668ce883e02df80899ccd2fcc667cd5`).
+Neither run reached Phase 4b.
+
+The RC.75 provenance source `c6a67125d50e955a2d8b9a46ebb64eaf06b487c9`
+already supports trailing `and` continuation in `CoreLexer`. The above
+failure leaves the cause within the producer's body path unconfirmed and
+keeps the earlier lexer verification in scope. The worker now uses named,
+single-line predicates with the same metric-kind, availability, validity,
+and positive-peak checks. Verify the worker-receipt SSpec and compare the
+original and normalized bodies through the same RC.75 file-worker path.
+RC.75 has no `check` command and its surface inspector stops before body
+checking. Native verification of the normalized source remains pending.

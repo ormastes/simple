@@ -1,0 +1,134 @@
+#!/bin/sh
+# Linux C exact-artifact admission and failed-admission descriptor cleanup.
+# Runs the production loader with local fixture DSOs. The receipt covers this
+# C boundary, not Simple hot-swap or reclamation of successful snapshots.
+set -eu
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+unset HOST_SHS_LOADED SIMPLE_HOST_OS SIMPLE_HOST_FIXTURE SIMPLE_HOST_FIXTURE_UNAME_S \
+    SIMPLE_HOST_FIXTURE_UNAME_M SIMPLE_HOST_FIXTURE_UNAME_P SIMPLE_HOST_FIXTURE_MSYSTEM \
+    SIMPLE_HOST_FIXTURE_HAVE _host_cached_live_os _host_dry
+unset LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT CPATH C_INCLUDE_PATH LIBRARY_PATH GCC_EXEC_PREFIX COMPILER_PATH
+. "$root/scripts/lib/host.shs"
+
+fail() { printf 'check-dynload-exact-selfcheck: %s\n' "$*" >&2; exit 1; }
+repo_git() { git --no-replace-objects -C "$root" "$@"; }
+
+check_result() {
+    [ "$1" -eq 0 ] && awk '
+        /^rt_dynload_exact_selfcheck:/ { summaries++ }
+        $0 == "rt_dynload_exact_selfcheck: PASS (23 checks, 0 failures)" { passing++ }
+        END { exit !(summaries == 1 && passing == 1) }
+    ' "$2"
+}
+
+if [ "$#" -eq 1 ] && [ "$1" = --selftest ]; then
+    scratch=$(mktemp -d "${TMPDIR:-/tmp}/simple-exact-verdict.XXXXXXXX")
+    trap 'rm -f -- "$scratch/stdout"; rmdir -- "$scratch"' EXIT
+    positive='rt_dynload_exact_selfcheck: PASS (23 checks, 0 failures)'
+    printf '%s\n' "$positive" > "$scratch/stdout"
+    check_result 0 "$scratch/stdout" || fail 'positive control rejected'
+    ! check_result 1 "$scratch/stdout" || fail 'nonzero exit admitted'
+    printf '%s\n' "$positive" "$positive" > "$scratch/stdout"
+    ! check_result 0 "$scratch/stdout" || fail 'duplicate summary admitted'
+    printf '%s\n' "$positive" 'rt_dynload_exact_selfcheck: FAIL (23 checks, 1 failures)' > "$scratch/stdout"
+    ! check_result 0 "$scratch/stdout" || fail 'contradictory summary admitted'
+    printf '%s\n' 'rt_dynload_exact_selfcheck: PASS (0 checks, 0 failures)' > "$scratch/stdout"
+    ! check_result 0 "$scratch/stdout" || fail 'zero executions admitted'
+    : > "$scratch/stdout"
+    ! check_result 0 "$scratch/stdout" || fail 'missing summary admitted'
+    [ "$(host_sha256_file "$scratch/stdout")" = e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 ] ||
+        fail 'real SHA-256 control failed'
+    printf '%s\n' 'check-dynload-exact-selfcheck selftest: PASS (7 controls)'
+    exit 0
+fi
+
+[ "$#" -eq 2 ] || fail 'usage: check-dynload-exact-selfcheck.shs FULL_COMMIT_SHA NEW_EVIDENCE_DIR'
+[ "$(host_os)" = linux ] || fail 'Linux is required for this evidence lane'
+revision=$(repo_git rev-parse --verify --end-of-options "$1^{commit}") || fail 'unknown source revision'
+[ "$revision" = "$1" ] || fail 'supply the full commit SHA'
+cc=$(command -v "${CLANG:-clang}") || fail 'Clang is required'
+case "$cc" in /*) ;; *) cc=$PWD/$cc ;; esac
+ld_name=$("$cc" -print-prog-name=ld) || fail 'could not identify Clang linker'
+ld=$(command -v "$ld_name") || fail 'Clang linker is unavailable'
+case "$ld" in /*) ;; *) ld=$PWD/$ld ;; esac
+command -v timeout >/dev/null 2>&1 || fail 'timeout is required'
+mkdir -- "$2" || fail 'create a fresh evidence directory with an existing parent'
+out=$(CDPATH= cd -- "$2" && pwd)
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/simple-exact-dynload.XXXXXXXX")
+scratch=$(CDPATH= cd -- "$scratch" && pwd -P)
+trap 'rm -rf -- "$scratch"' EXIT
+mkdir "$scratch/source" "$scratch/tmp"
+export TMPDIR="$scratch/tmp"
+
+source_owner=src/runtime/runtime_dynload.c
+source_fixture=src/runtime/test/rt_dynload_exact_selfcheck.c
+repo_git archive --format=tar --output="$out/source.tar" "$revision" -- src/runtime
+repo_git ls-tree -r --full-tree "$revision" -- src/runtime > "$out/source-git-blobs.txt"
+tar -xf "$out/source.tar" -C "$scratch/source"
+cc_digest=$(host_sha256_file "$cc") || fail 'cannot hash Clang'
+ld_digest=$(host_sha256_file "$ld") || fail 'cannot hash linker'
+{
+    host_kernel
+    "$cc" --version
+    "$cc" -dumpmachine
+    "$ld" --version
+    printf '%s  %s\n' "$cc_digest" "$cc"
+    printf '%s  %s\n' "$ld_digest" "$ld"
+} > "$out/tools.txt"
+grep -qi 'clang version' "$out/tools.txt" || fail 'CLANG must identify a Clang compiler'
+
+cd "$scratch/source"
+"$cc" -std=c11 -D_GNU_SOURCE -I src/runtime -MM "$source_owner" "$source_fixture" \
+    > "$out/dependencies.make.txt" 2> "$out/dependencies.stderr.log" || fail 'cannot scan archived C dependencies'
+awk '{
+    for (i = 1; i <= NF; ++i) {
+        if ($i == "\\" || $i ~ /^[[:alnum:]_-]+[.]o:$/) continue
+        if ($i !~ /^src\/runtime\/[[:alnum:]_.\/-]+$/) exit 1
+        print $i
+    }
+}' "$out/dependencies.make.txt" > "$scratch/compile-inputs.txt" || fail 'unexpected archived C dependency'
+sort -u "$scratch/compile-inputs.txt" > "$out/compile-inputs.txt"
+grep -Fxq "$source_owner" "$out/compile-inputs.txt" && grep -Fxq "$source_fixture" "$out/compile-inputs.txt" ||
+    fail 'missing C owner or fixture dependency'
+while IFS= read -r path; do
+    expected=$(repo_git rev-parse --verify "$revision:$path") || fail "untracked dependency: $path"
+    actual=$(repo_git hash-object --no-filters "$PWD/$path") || fail "cannot hash archived dependency: $path"
+    [ "$actual" = "$expected" ] || fail "archived dependency differs from Git blob: $path"
+    printf '%s  %s\n' "$actual" "$path"
+done < "$out/compile-inputs.txt" > "$out/verified-git-blobs.txt"
+
+set -- "$cc" -std=c11 -Wall -Wextra -Werror -D_GNU_SOURCE -I src/runtime \
+    -ffunction-sections -fdata-sections "$source_owner" "$source_fixture" \
+    -Wl,--gc-sections -ldl -o "$scratch/rt_dynload_exact_selfcheck"
+printf '%s\n' "$PWD" > "$out/linux-workdir.txt"
+printf '%s\n' "$@" > "$out/build.argv.txt"
+build_exit=0
+"$@" > "$out/build.stdout.log" 2> "$out/build.stderr.log" || build_exit=$?
+run_exit=-1
+verdict=fail
+if [ "$build_exit" -eq 0 ]; then
+    cp "$scratch/rt_dynload_exact_selfcheck" "$out/rt_dynload_exact_selfcheck"
+    printf 'TMPDIR=%s\nCC=%s\n' "$TMPDIR" "$cc" > "$out/run.env.txt"
+    printf '%s\n' timeout 15 "$scratch/rt_dynload_exact_selfcheck" > "$out/run.argv.txt"
+    run_exit=0
+    CC="$cc" timeout 15 "$scratch/rt_dynload_exact_selfcheck" > "$out/run.stdout.log" 2> "$out/run.stderr.log" || run_exit=$?
+    if check_result "$run_exit" "$out/run.stdout.log"; then verdict=pass; fi
+fi
+
+{
+    printf 'source_sha: "%s"\n' "$revision"
+    printf 'scope: "linux_c_exact_artifact_admission"\n'
+    printf 'build_exit: %s\nrun_exit: %s\n' "$build_exit" "$run_exit"
+    printf 'result: "%s"\n' "$verdict"
+    if [ "$verdict" = pass ]; then printf 'executed_count: 23\nfailed_count: 0\n'; fi
+} > "$out/receipt.sdn"
+cd "$out"
+for artifact in *.txt *.log receipt.sdn source.tar rt_dynload_exact_selfcheck; do
+    [ -f "$artifact" ] || continue
+    digest=$(host_sha256_file "$artifact") || fail "cannot hash $artifact"
+    printf '%s  %s\n' "$digest" "$artifact"
+done > evidence.sha256
+[ "$verdict" = pass ] || fail "gate failed, see $out/receipt.sdn"
+cat run.stdout.log
+printf 'evidence: %s\n' "$out/evidence.sha256"

@@ -1,0 +1,201 @@
+# Owner-module diagnostics for the queue controller pilot. A public constructor
+# can have other owners, and this inventory does not prove a state invariant.
+use compiler.hir.hir_types.{HirModule, HirType, HirTypeKind, SymbolTable}
+use compiler.hir.hir_definitions.{HirExpr, HirExprKind, HirStmt, HirStmtKind, HirPattern}
+use compiler.hir.generated.hir_visit.{HirVisitor, hir_visit_block}
+use compiler.common.cache.canonical_identity.{canonical_identity_sort_texts}
+use compiler.mir.verification_call_lowering_v1.{ResolvedCallLoweringV1, lower_module_with_resolved_calls_for_target_v1}
+use compiler.mir.mir_instructions.{MirInstKind}
+use compiler.tools.verify.source_calls_v1.{source_call_input_v1, source_calls_target_v1}
+use std.common.crypto.sha256.{sha256_text}
+use std.io_runtime.{get_args}
+use app.io.mod.{file_is_regular_no_follow, read_file_text_result}
+
+class QueueWriterScanV1:
+    symbols: SymbolTable
+    owner: i64
+    constructions: i64
+    spreads: i64
+    assignments: i64
+    unknown_assignments: i64
+
+fn writer_named_type_v1(type_: HirType) -> i64:
+    match type_.kind:
+        case HirTypeKind.Named(symbol, _): symbol.id
+        case _: -1
+
+fn writer_symbol_v1(expr: HirExpr) -> i64:
+    match expr.kind:
+        case HirExprKind.Var(symbol): symbol.id
+        case HirExprKind.NamedVar(symbol, _): symbol.id
+        case _: -1
+
+fn writer_receiver_v1(expr: HirExpr, symbols: SymbolTable) -> i64:
+    if expr.has_type_:
+        val typed = writer_named_type_v1(expr.type_)
+        if typed >= 0: return typed
+    val sym = writer_symbol_v1(expr)
+    if sym >= 0:
+        if val ty = symbols.get_symbol_type_raw(sym):
+            return writer_named_type_v1(ty)
+    -1
+
+impl HirVisitor for QueueWriterScanV1:
+    me on_expr(node: HirExpr):
+        match node.kind:
+            case HirExprKind.StructLit(type_, _):
+                if writer_named_type_v1(type_) == self.owner:
+                    self.constructions = self.constructions + 1
+            case HirExprKind.Call(callee, args, _):
+                if writer_symbol_v1(callee) != self.owner: return
+                self.constructions = self.constructions + 1
+                for arg in args:
+                    if arg.has_name: continue
+                    match arg.value.kind:
+                        case HirExprKind.Range(start, end, _, _):
+                            if start == None and end != None:
+                                self.spreads = self.spreads + 1
+                        case _: ()
+            case _: ()
+
+    me on_stmt(node: HirStmt):
+        match node.kind:
+            case HirStmtKind.Assign(target, _, _):
+                match target.kind:
+                    case HirExprKind.Field(base, field, _):
+                        if field != "state" and field != "pending_count": return
+                        val owner = writer_receiver_v1(base, self.symbols)
+                        if owner == self.owner:
+                            self.assignments = self.assignments + 1
+                        elif owner < 0:
+                            self.unknown_assignments = self.unknown_assignments + 1
+                    case _:
+                        # Whole-value replacement and indirect places need a
+                        # separate alias/escape analysis before completeness.
+                        val owner = writer_receiver_v1(target, self.symbols)
+                        if owner == self.owner or owner < 0:
+                            self.unknown_assignments = self.unknown_assignments + 1
+            case _: ()
+
+    me on_type(_node: HirType):
+        ()
+
+    me on_pattern(_node: HirPattern):
+        ()
+
+fn writer_label_v1(name: text, id: text) -> text:
+    # Stable per-module SymbolId is carried alongside an optional display name.
+    for ch in name.chars():
+        if not "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_".contains(ch):
+            return id
+    name + "@" + id
+
+pub fn source_queue_writer_inventory_v1(module: HirModule,
+        resolved: Result<ResolvedCallLoweringV1, text>) -> Result<text, text>:
+    var owner = -1
+    for decl in module.structs.values():
+        if decl.name == "QueueCtrlV1":
+            if owner >= 0:
+                return Err("SOURCE-WRITERS-E-OWNER: ambiguous QueueCtrlV1 declaration")
+            var state = false
+            var pending = false
+            for field in decl.fields:
+                if field.name == "state": state = true
+                if field.name == "pending_count": pending = true
+            if not state or not pending:
+                return Err("SOURCE-WRITERS-E-OWNER: QueueCtrlV1 lacks the pilot state fields")
+            owner = decl.symbol.id
+    if owner < 0:
+        return Err("SOURCE-WRITERS-E-OWNER: QueueCtrlV1 declaration not found")
+
+    var rows: [text] = []
+    var names: Dict<text, text> = {}
+    var writers: Dict<text, bool> = {}
+    var unknown_assignments = 0
+    for function in module.functions.values():
+        val id = function.symbol.id.to_string()
+        val label = writer_label_v1(function.name, id)
+        names[id] = label
+        var scan = QueueWriterScanV1(symbols: module.symbols, owner: owner,
+            constructions: 0, spreads: 0, assignments: 0, unknown_assignments: 0)
+        hir_visit_block(function.body, scan)
+        unknown_assignments = unknown_assignments + scan.unknown_assignments
+        if scan.constructions > 0 or scan.assignments > 0:
+            writers[id] = true
+            rows.push("writer=" + label + "|constructs=" + scan.constructions.to_string() +
+                "|spreads=" + scan.spreads.to_string() + "|typed_assignments=" + scan.assignments.to_string())
+
+    rows.push("unclassified_assignments=" + unknown_assignments.to_string())
+    match resolved:
+        case Ok(lowered):
+            rows.push("call_inventory=resolved")
+            rows.push("mir_hash=" + lowered.calls.module_hash)
+            rows.push("resolver_receipt_hash=" + lowered.calls.resolver_receipt_hash)
+            rows.push("call_manifest_hash=" + lowered.calls.hash())
+            var reachable: Dict<text, bool> = writers
+            var changed = true
+            while changed:
+                changed = false
+                for bind in lowered.calls.bindings:
+                    if reachable.contains_key(bind.callee_symbol_id) and not reachable.contains_key(bind.owner_symbol_id):
+                        reachable[bind.owner_symbol_id] = true
+                        changed = true
+            for bind in lowered.calls.bindings:
+                if reachable.contains_key(bind.callee_symbol_id):
+                    rows.push("delegates=" + (names.get(bind.owner_symbol_id) ?? bind.owner_symbol_id) +
+                        "->" + (names.get(bind.callee_symbol_id) ?? bind.callee_symbol_id) +
+                        "|site=" + bind.call_site_hash)
+            # Count only Store, SetField and StoreGlobal. This includes writes
+            # already seen in HIR, omits other opcodes, and does not reconcile HIR with MIR.
+            var mir_writes = 0
+            for function in lowered.module.functions.values():
+                for block in function.blocks:
+                    for inst in block.instructions:
+                        match inst.kind:
+                            case MirInstKind.Store(_, _) | MirInstKind.SetField(_, _, _) | MirInstKind.StoreGlobal(_, _):
+                                mir_writes = mir_writes + 1
+                            case _: ()
+            rows.push("mir_store_setfield_storeglobal_count=" + mir_writes.to_string())
+        case Err(message):
+            rows.push("call_inventory=unavailable")
+            rows.push("call_inventory_error=" + message.replace("\r", "\\r").replace("\n", "\\n"))
+    Ok(canonical_identity_sort_texts(rows).join("\n"))
+
+pub fn source_queue_writers_from_source_v1(source: text, path: text, target: text) -> Result<text, text>:
+    val context = source_calls_target_v1(target)?
+    val input = source_call_input_v1(source, path, target)?
+    val lowered = lower_module_with_resolved_calls_for_target_v1(input.module, context)
+    val observations = source_queue_writer_inventory_v1(input.module, lowered)?
+    Ok([
+        "schema=SourceQueueWriterDiagnostics-v1",
+        "formal_status=NOT_CHECKED",
+        "coverage=partial-owner-module-public-boundary",
+        "source_hash=" + input.source_digest,
+        "source_path_hash=" + sha256_text(path),
+        "target=" + input.cfg_receipt.target_triple,
+        "cfg_preprocessed_hash=" + input.cfg_receipt.preprocessed_digest,
+        "cfg_decision_hash=" + input.cfg_receipt.decision_digest,
+        observations
+    ].join("\n"))
+
+pub fn source_queue_writers_command_v1(args: [text]) -> Result<text, text>:
+    if args.len() != 2:
+        return Err("SOURCE-WRITERS-E-USAGE: requires FILE.spl TARGET_TRIPLE")
+    val _target = source_calls_target_v1(args[1])?
+    val path = args[0]
+    if path.trim() == "" or not file_is_regular_no_follow(path):
+        return Err("SOURCE-WRITERS-E-FILE: source path must be an existing regular file")
+    val source = match read_file_text_result(path):
+        case Ok(value): value
+        case Err(_): return Err("SOURCE-WRITERS-E-FILE: source could not be read")
+    source_queue_writers_from_source_v1(source, path, args[1])
+
+fn main() -> i64:
+    val argv = get_args()
+    match source_queue_writers_command_v1(argv[1:]):
+        case Ok(inventory):
+            print(inventory)
+            0
+        case Err(message):
+            eprint(message)
+            1

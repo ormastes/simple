@@ -3,6 +3,11 @@ use ieee.std_logic_1164.all;
 use ieee.numeric_std.all;
 
 entity tb_rv32_nvme_host_axi_mmio is
+  generic (
+    SWEEP_OPCODES : boolean := false;
+    AXI_FAULTS : boolean := false;
+    SECOND_OPCODE : natural range 0 to 255 := 16#06#
+  );
 end entity tb_rv32_nvme_host_axi_mmio;
 
 architecture sim of tb_rv32_nvme_host_axi_mmio is
@@ -22,7 +27,14 @@ architecture sim of tb_rv32_nvme_host_axi_mmio is
   signal dma_awprot, dma_arprot : std_logic_vector(2 downto 0);
   signal dma_awvalid, dma_awready, dma_wvalid, dma_wready, dma_wlast : std_logic := '0';
   signal dma_wstrb : std_logic_vector(3 downto 0);
-  signal dma_bresp : std_logic_vector(1 downto 0) := "00";
+  signal dma_bresp, dma_rresp : std_logic_vector(1 downto 0);
+  type fault_t is (NO_FAULT, READ_SLVERR, READ_WITHOUT_LAST, WRITE_SLVERR);
+  signal fault : fault_t := NO_FAULT;
+  signal read_responses, write_responses : natural := 0;
+  signal accepted_aw, accepted_w : natural := 0;
+  signal recovering : boolean := false;
+  signal recovery_result : std_logic_vector(31 downto 0);
+  signal recovery_aw_start, recovery_w_start : natural := 0;
   signal dma_bvalid, dma_bready, dma_arvalid, dma_arready, dma_rlast, dma_rvalid, dma_rready : std_logic := '0';
   signal irq : std_logic;
   signal fw_valid, fw_write, fw_ready : std_logic := '0';
@@ -31,7 +43,12 @@ architecture sim of tb_rv32_nvme_host_axi_mmio is
   signal fw_wstrb : std_logic_vector(3 downto 0) := (others => '0');
 
   type mem_t is array (0 to 16383) of std_logic_vector(31 downto 0);
-  signal mem : mem_t := (1024 => x"12340006", 1040 => x"56780006", others => (others => '0'));
+  -- Vary the opaque SQE opcode without changing its CID or completion model.
+  constant SECOND_SQE_DW0 : std_logic_vector(31 downto 0) :=
+    x"567800" & std_logic_vector(to_unsigned(SECOND_OPCODE, 8));
+  signal mem : mem_t := (1024 => x"12340006", 1040 => SECOND_SQE_DW0, others => (others => '0'));
+  signal sweep_dw0 : std_logic_vector(31 downto 0) := (others => '0');
+  signal sweep_sq_base : natural := 4096;
   signal rd_pending, wr_pending, bvalid_mem : std_logic := '0';
   signal rd_addr_q, wr_addr_q, wr_data_q : unsigned(31 downto 0) := (others => '0');
   signal dma_reads, dma_writes : natural := 0;
@@ -84,6 +101,10 @@ begin
   clk <= not clk after 5 ns;
   dma_awready <= '1'; dma_wready <= '1'; dma_arready <= '1';
 
+  assert not (SWEEP_OPCODES and AXI_FAULTS) report "select one opt-in test" severity failure;
+  dma_rresp <= "10" when fault = READ_SLVERR else "00";
+  dma_bresp <= "10" when fault = WRITE_SLVERR else "00";
+
   dut : entity work.rv32_nvme_axi
     port map (
       clk => clk, resetn => resetn,
@@ -98,7 +119,7 @@ begin
       m_axi_bresp => dma_bresp, m_axi_bvalid => dma_bvalid, m_axi_bready => dma_bready,
       m_axi_araddr => dma_araddr, m_axi_arlen => dma_arlen, m_axi_arsize => dma_arsize, m_axi_arburst => dma_arburst,
       m_axi_arcache => dma_arcache, m_axi_arprot => dma_arprot, m_axi_arvalid => dma_arvalid, m_axi_arready => dma_arready,
-      m_axi_rdata => dma_rdata, m_axi_rresp => "00", m_axi_rlast => dma_rlast, m_axi_rvalid => dma_rvalid, m_axi_rready => dma_rready,
+      m_axi_rdata => dma_rdata, m_axi_rresp => dma_rresp, m_axi_rlast => dma_rlast, m_axi_rvalid => dma_rvalid, m_axi_rready => dma_rready,
       irq_o => irq,
       fw_valid_i => fw_valid, fw_write_i => fw_write, fw_addr_i => fw_addr, fw_wdata_i => fw_wdata,
       fw_wstrb_i => fw_wstrb, fw_ready_o => fw_ready, fw_rdata_o => fw_rdata);
@@ -109,11 +130,56 @@ begin
     variable index : integer;
   begin
     if rising_edge(clk) then
+      if AXI_FAULTS and resetn = '1' then
+        if dma_rvalid = '1' and dma_rready = '1' then read_responses <= read_responses + 1; end if;
+        if dma_bvalid = '1' and dma_bready = '1' then write_responses <= write_responses + 1; end if;
+        if dma_awvalid = '1' and dma_awready = '1' then
+          if recovering then
+            assert accepted_aw < recovery_aw_start + 4 and
+                   dma_awaddr = std_logic_vector(to_unsigned(8192 + 4 * (accepted_aw - recovery_aw_start), 32))
+              report "post-reset completion address mismatch" severity failure;
+          end if;
+          accepted_aw <= accepted_aw + 1;
+        end if;
+        if dma_wvalid = '1' and dma_wready = '1' then
+          if recovering then
+            assert dma_wstrb = "1111" and dma_wlast = '1'
+              report "post-reset completion write shape mismatch" severity failure;
+            case accepted_w - recovery_w_start is
+              when 0 => assert dma_wdata = recovery_result report "post-reset result beat mismatch" severity failure;
+              when 1 => assert dma_wdata = x"00000000" report "post-reset reserved beat mismatch" severity failure;
+              when 2 => assert dma_wdata = x"00000001" report "post-reset SQHD/SQID beat mismatch" severity failure;
+              when 3 => assert dma_wdata = x"00011234" report "post-reset CID/phase beat mismatch" severity failure;
+              when others => assert false report "extra post-reset DMA write data" severity failure;
+            end case;
+          end if;
+          accepted_w <= accepted_w + 1;
+        end if;
+        if fault /= NO_FAULT then
+          assert irq = '0' report "fault raised completion IRQ" severity failure;
+        end if;
+        if fault = READ_SLVERR or fault = READ_WITHOUT_LAST then
+          assert fw_addr = x"00" and fw_rdata(0) = '0'
+            report "failed fetch admitted to mailbox" severity failure;
+        end if;
+      end if;
       dma_rvalid <= '0';
       if dma_arvalid = '1' and dma_arready = '1' then
+        if SWEEP_OPCODES then
+          assert dma_araddr = std_logic_vector(to_unsigned(sweep_sq_base + 4 * (dma_reads mod 16), 32))
+            report "wrong accepted admin SQ slot or fetch beat address" severity failure;
+        end if;
         rd_addr_q <= unsigned(dma_araddr); rd_pending <= '1'; dma_reads <= dma_reads + 1;
       elsif rd_pending = '1' then
-        index := to_integer(rd_addr_q(15 downto 2)); dma_rdata <= mem(index); dma_rvalid <= '1'; dma_rlast <= '1'; rd_pending <= '0';
+        index := to_integer(rd_addr_q(15 downto 2));
+        if SWEEP_OPCODES and (index = 1024 or index = 1040) then
+          dma_rdata <= sweep_dw0;
+        else
+          dma_rdata <= mem(index);
+        end if;
+        dma_rvalid <= '1';
+        if fault = READ_WITHOUT_LAST then dma_rlast <= '0'; else dma_rlast <= '1'; end if;
+        rd_pending <= '0';
       end if;
       if dma_awvalid = '1' and dma_wvalid = '1' and dma_awready = '1' and dma_wready = '1' then
         wr_addr_q <= unsigned(dma_awaddr); wr_data_q <= unsigned(dma_wdata); wr_pending <= '1'; dma_writes <= dma_writes + 1;
@@ -126,19 +192,181 @@ begin
   end process;
 
   test : process
-    variable value : std_logic_vector(31 downto 0);
+    variable value, dw0, result, next_head, expected_cqe : std_logic_vector(31 downto 0);
+    variable slot, cqe_base, reads_before, writes_before : natural;
+    variable read_responses_before, write_responses_before : natural;
+    variable accepted_aw_before, accepted_w_before : natural;
+
+    procedure write_admin(addr_v, data_v : std_logic_vector(31 downto 0)) is
+    begin
+      host_write(awvalid, wvalid, awaddr, wdata, wstrb, awready, bvalid, bready, addr_v, data_v);
+    end procedure;
+
+    procedure restart_admin is
+    begin
+      resetn <= '0'; wait for 30 ns; resetn <= '1'; wait until rising_edge(clk);
+      write_admin(x"00000024", x"00030003");
+      write_admin(x"00000028", x"00001000");
+      write_admin(x"00000030", x"00002000");
+      write_admin(x"00000014", x"00460001");
+      host_read(arvalid, araddr, arready, rvalid, rready, rdata, x"0000001C", value);
+      assert value(1 downto 0) = "01" and irq = '0'
+        report "reset did not clear fault and restore RDY" severity failure;
+    end procedure;
+
+    procedure wait_for_mailbox is
+    begin
+      for poll in 0 to 200 loop
+        fw_read(fw_valid, fw_write, fw_addr, fw_ready, fw_rdata, x"00", value);
+        exit when value(0) = '1';
+      end loop;
+      assert value(0) = '1' report "expected mailbox was not admitted" severity failure;
+      fw_read(fw_valid, fw_write, fw_addr, fw_ready, fw_rdata, x"08", value);
+      assert value = x"12340006" report "fault-test mailbox word mismatch" severity failure;
+    end procedure;
+
+    procedure post_completion(result_v : std_logic_vector(31 downto 0)) is
+    begin
+      fw_write_tx(fw_valid, fw_write, fw_addr, fw_wdata, fw_wstrb, fw_ready, x"48", result_v);
+      fw_write_tx(fw_valid, fw_write, fw_addr, fw_wdata, fw_wstrb, fw_ready, x"4C", x"00000000");
+      fw_write_tx(fw_valid, fw_write, fw_addr, fw_wdata, fw_wstrb, fw_ready, x"50", x"00000001");
+    end procedure;
+
+    procedure snapshot_activity is
+    begin
+      reads_before := dma_reads;
+      writes_before := dma_writes;
+      read_responses_before := read_responses;
+      write_responses_before := write_responses;
+      accepted_aw_before := accepted_aw;
+      accepted_w_before := accepted_w;
+    end procedure;
+
+    procedure expect_activity(reads, writes : natural) is
+    begin
+      assert dma_reads = reads_before + reads and read_responses = read_responses_before + reads
+        report "wrong issued or accepted read count" severity failure;
+      assert dma_writes = writes_before + writes and write_responses = write_responses_before + writes and
+             accepted_aw = accepted_aw_before + writes and accepted_w = accepted_w_before + writes
+        report "wrong issued or accepted write count" severity failure;
+    end procedure;
   begin
     wait for 40 ns; resetn <= '1'; wait until rising_edge(clk);
     host_read(arvalid, araddr, arready, rvalid, rready, rdata, x"00000000", value);
     assert value = x"0001000F" report "CAP mismatch" severity failure;
     host_read(arvalid, araddr, arready, rvalid, rready, rdata, x"00000008", value);
     assert value = x"00010300" report "VS mismatch" severity failure;
-    host_write(awvalid, wvalid, awaddr, wdata, wstrb, awready, bvalid, bready, x"00000024", x"00030003");
+    if SWEEP_OPCODES then
+      host_write(awvalid, wvalid, awaddr, wdata, wstrb, awready, bvalid, bready, x"00000024", x"00010001");
+    else
+      host_write(awvalid, wvalid, awaddr, wdata, wstrb, awready, bvalid, bready, x"00000024", x"00030003");
+    end if;
     host_write(awvalid, wvalid, awaddr, wdata, wstrb, awready, bvalid, bready, x"00000028", x"00001000");
     host_write(awvalid, wvalid, awaddr, wdata, wstrb, awready, bvalid, bready, x"00000030", x"00002000");
     host_write(awvalid, wvalid, awaddr, wdata, wstrb, awready, bvalid, bready, x"00000014", x"00460001");
     host_read(arvalid, araddr, arready, rvalid, rready, rdata, x"0000001C", value);
     assert value(0) = '1' and value(1) = '0' report "valid CC did not become ready" severity failure;
+    if AXI_FAULTS then
+      for injected in READ_SLVERR to WRITE_SLVERR loop
+        snapshot_activity;
+        fw_addr <= x"00";
+        fault <= injected;
+        write_admin(x"00001000", x"00000001");
+        if injected = WRITE_SLVERR then
+          wait_for_mailbox;
+          post_completion(x"AF00AF00");
+        end if;
+        for poll in 0 to 40 loop
+          host_read(arvalid, araddr, arready, rvalid, rready, rdata, x"0000001C", value);
+          exit when value(1) = '1';
+        end loop;
+        assert value(1) = '1' report "AXI response fault did not set CSTS.CFS" severity failure;
+        -- Check abort rather than just the first cycle with CFS set.
+        for settle in 1 to 12 loop wait until rising_edge(clk); end loop;
+        host_read(arvalid, araddr, arready, rvalid, rready, rdata, x"0000001C", value);
+        assert value(1) = '1' report "CSTS.CFS cleared before reset" severity failure;
+        if injected = WRITE_SLVERR then expect_activity(16, 1); else expect_activity(1, 0); end if;
+        fault <= NO_FAULT;
+        restart_admin;
+        snapshot_activity;
+        result := x"AF00AF" & std_logic_vector(to_unsigned(fault_t'pos(injected), 8));
+        recovery_result <= result;
+        recovery_aw_start <= accepted_aw;
+        recovery_w_start <= accepted_w;
+        recovering <= true;
+        write_admin(x"00001000", x"00000001");
+        wait_for_mailbox;
+        post_completion(result);
+        for poll in 0 to 200 loop wait until rising_edge(clk); exit when irq = '1'; end loop;
+        assert irq = '1' report "post-reset completion did not raise IRQ" severity failure;
+        expect_activity(16, 4);
+        assert mem(2048) = result and mem(2049) = x"00000000" and
+               mem(2050) = x"00000001" and mem(2051) = x"00011234"
+          report "post-reset completion contents mismatch" severity failure;
+        write_admin(x"00001004", x"00000001");
+        assert irq = '0' report "post-reset CQ head did not clear IRQ" severity failure;
+        host_read(arvalid, araddr, arready, rvalid, rready, rdata, x"0000001C", value);
+        assert value(1 downto 0) = "01" report "clean command altered CSTS" severity failure;
+        for settle in 1 to 12 loop wait until rising_edge(clk); end loop;
+        assert irq = '0' report "IRQ reasserted after recovery CQ acknowledgement" severity failure;
+        expect_activity(16, 4);
+        recovering <= false;
+        report "RV32_NVME_AXI_FAULT_PASS case=" & fault_t'image(injected) severity note;
+        if injected /= WRITE_SLVERR then restart_admin; end if;
+      end loop;
+      report "RV32_NVME_AXI_FAULTS_PASS cases=3" severity note;
+      std.env.stop;
+      wait;
+    end if;
+    if SWEEP_OPCODES then
+      for opcode in 0 to 255 loop
+        slot := opcode mod 2;
+        cqe_base := 2048 + 4 * slot;
+        next_head := std_logic_vector(to_unsigned(1 - slot, 32));
+        dw0 := std_logic_vector(to_unsigned(16#5000# + opcode, 16)) &
+               x"00" & std_logic_vector(to_unsigned(opcode, 8));
+        result := x"A5A500" & std_logic_vector(to_unsigned(opcode, 8));
+        expected_cqe := x"0000" & dw0(31 downto 16);
+        if (opcode / 2) mod 2 = 0 then expected_cqe(16) := '1'; end if;
+        sweep_dw0 <= dw0;
+        sweep_sq_base <= 4096 + 64 * slot;
+        reads_before := dma_reads;
+        writes_before := dma_writes;
+        assert irq = '0' report "stale completion IRQ" severity failure;
+        host_write(awvalid, wvalid, awaddr, wdata, wstrb, awready, bvalid, bready, x"00001000", next_head);
+        for poll in 0 to 200 loop
+          fw_read(fw_valid, fw_write, fw_addr, fw_ready, fw_rdata, x"00", value);
+          exit when value(0) = '1';
+        end loop;
+        assert value(0) = '1' and dma_reads = reads_before + 16
+          report "admin SQE fetch incomplete or extra AXI read" severity failure;
+        fw_read(fw_valid, fw_write, fw_addr, fw_ready, fw_rdata, x"08", value);
+        assert value = dw0 report "opcode/CID mailbox mismatch" severity failure;
+        -- Keep the I/O queue selector ineligible, including admin opcodes 01 and 05.
+        fw_read(fw_valid, fw_write, fw_addr, fw_ready, fw_rdata, x"30", value);
+        assert value = x"00000000" report "unexpected queue-configuration selector" severity failure;
+        fw_write_tx(fw_valid, fw_write, fw_addr, fw_wdata, fw_wstrb, fw_ready, x"48", result);
+        fw_write_tx(fw_valid, fw_write, fw_addr, fw_wdata, fw_wstrb, fw_ready, x"4C", x"00000000");
+        fw_write_tx(fw_valid, fw_write, fw_addr, fw_wdata, fw_wstrb, fw_ready, x"50", x"00000001");
+        for poll in 0 to 200 loop
+          wait until rising_edge(clk);
+          exit when irq = '1';
+        end loop;
+        assert irq = '1' and dma_writes = writes_before + 4
+          report "missing IRQ or wrong completion AXI write count" severity failure;
+        assert mem(cqe_base) = result and mem(cqe_base + 1) = x"00000000"
+          report "completion payload mismatch" severity failure;
+        assert mem(cqe_base + 2) = next_head and mem(cqe_base + 3) = expected_cqe
+          report "completion SQHD/SQID/CID/phase mismatch" severity failure;
+        host_write(awvalid, wvalid, awaddr, wdata, wstrb, awready, bvalid, bready, x"00001004", next_head);
+        assert irq = '0' report "CQ head did not clear IRQ" severity failure;
+        report "RV32_NVME_OPCODE_TRANSPORT opcode=" & integer'image(opcode) &
+               " dw0=" & to_hstring(dw0) severity note;
+      end loop;
+      report "RV32_NVME_OPCODE_SWEEP_PASS cases=256" severity note;
+      std.env.stop;
+      wait;
+    end if;
 
     host_write(awvalid, wvalid, awaddr, wdata, wstrb, awready, bvalid, bready, x"00001000", x"00000002");
     for i in 0 to 200 loop
@@ -162,7 +390,7 @@ begin
     end loop;
     assert value(0) = '1' report "second posted SQE was stranded" severity failure;
     fw_read(fw_valid, fw_write, fw_addr, fw_ready, fw_rdata, x"08", value);
-    assert value = x"56780006" report "second SQE DMA fetch mismatch" severity failure;
+    assert value = SECOND_SQE_DW0 report "second SQE DMA fetch mismatch" severity failure;
     fw_write_tx(fw_valid, fw_write, fw_addr, fw_wdata, fw_wstrb, fw_ready, x"48", x"11223344");
     fw_write_tx(fw_valid, fw_write, fw_addr, fw_wdata, fw_wstrb, fw_ready, x"4C", x"00000000");
     fw_write_tx(fw_valid, fw_write, fw_addr, fw_wdata, fw_wstrb, fw_ready, x"50", x"00000001");

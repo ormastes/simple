@@ -687,3 +687,45 @@ Traps:
 - Spec: `test/01_unit/lib/common/ui/pointer_key/event_secondary_button_caret_key_spec.spl`.
 - Hosted WM sources (`src/os/**`) are frozen here and live in
   `ormastes/simple-os`; hosted-loop input and animation changes go there.
+
+## Host WM content event routing (2026-12-21)
+
+- The non-frozen host WM pointer loop is `WmBridge.handle_host_wm_pointer_event`
+  (`src/app/ui.web/wm_bridge.spl`), fed by the `/ui` `host_wm_pointer` frame in
+  `src/app/ui.web/ui_routes.spl` (payload `x,y,button,kind,width,height,delta_x,delta_y`).
+  `handle_host_wm_pointer_loop_step` is the zero-delta wrapper.
+- Chrome dispatch (`shared_wm_dispatch_pointer`) stays button-down only (it
+  now returns `ignored` before building chrome). After it,
+  `deliver_host_wm_content_pointer` sends `move`/`up`/`wheel` and body-click
+  `down` (command `window_focus`) to the content of the topmost window under
+  the pointer, as `UIEvent.MouseEvent` / `UIEvent.ScrollEvent` in
+  content-local coords (titlebar excluded). Titlebar, CSD buttons, resize
+  edges, taskbar, command lane and desktop are never delivered
+  (`content=none`). SimpleWeb/Legacy surfaces are skipped (`content=dom-lane`):
+  the web client DOM already sends their input as `input_event` frames.
+  Electron/Tauri are skipped too (`content=native-host`): OS input reaches them
+  directly. Only Headless surfaces are delivered.
+- Server-side routing only: the one in-repo producer, `wm.js`
+  `_sendHostWmPointer`, emits `down` without deltas. No in-repo producer sends
+  `move`/`up`/`wheel` yet; that client/host-loop producer is the follow-up.
+  An `up` is not paired with its `down` (a release after a titlebar drag goes
+  to whatever window is under the pointer); `ui_routes` builds a fresh
+  `WmBridge` per frame, so pointer capture cannot live on the bridge.
+- `shared_wm_route_content_pointer` (`common/ui/window_scene.spl`) takes the
+  chrome `content_area` and is a plain z-ordered rect scan on purpose: going
+  through the Draw IR hit forest cost ~11 ms per hover event in the interpreter.
+- `UISession.dispatch_to_surface` delivers to a background surface without a
+  focus change or `surface_focus` access event, and re-syncs the access store.
+- Spec: `test/01_unit/app/ui/host_wm_content_event_routing_spec.spl`.
+- Measured (Windows host, lazyjit seed interpreter, 200 events): Headless
+  hover 6.7-7.0 ms dropped -> 18.1-18.7 ms delivered, body down 46 -> 64 ms;
+  SimpleWeb (the live `wm.js` lane) unchanged: hover 6.0-6.4, down 43.9-44.5 ms.
+  ~11 ms is `UISession.dispatch` itself:
+  `doc/08_tracking/bug/ui_session_dispatch_cost_per_pointer_event_2026-12-21.md`.
+- Still open on this host: no key routing in the host loop (keys only via the
+  web `handle_input` lane); `_host_wm_scene_from_session` derives z-order from
+  binding order, so "topmost" does not follow focus. Window animation: the
+  web WM has CSS open/close/minimize/restore classes (`wm.js`
+  `_markWindowLifecycle`, `html_css_legacy_wm.spl` motion tokens); the hosted
+  compositor's animation is in frozen `src/os/compositor/animation_controller.spl`;
+  the shared `window_scene` model has none.
