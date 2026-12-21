@@ -4104,7 +4104,12 @@ extern RuntimeValue rt_bytes_alloc_packed_cap(RuntimeValue cap_val);
  * buffer. Falls back to the previous empty-array behaviour for a non-positive
  * or out-of-range request. */
 RuntimeValue rt_byte_array_new(RuntimeValue capacity) {
-    RuntimeValue rv = rt_bytes_alloc_packed_cap(capacity);
+    /* Simple passes the extern i64 RAW. rt_bytes_alloc_packed_cap sniffs a
+     * zero low tag as ENCODE_INT, so a multiple-of-8 capacity (25125512) was
+     * shifted to cap/8 and the buffer regrew by doubling. Encode explicitly. */
+    int64_t raw = (int64_t)capacity;
+    if (raw < 0 || raw > 0x4000000LL) return rt_bytes_alloc_packed_empty();
+    RuntimeValue rv = rt_bytes_alloc_packed_cap(ENCODE_INT(raw));
     if (rv == (RuntimeValue)3 /* NIL */) return rt_bytes_alloc_packed_empty();
     return rv;
 }
