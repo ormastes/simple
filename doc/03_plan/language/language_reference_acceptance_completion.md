@@ -476,6 +476,54 @@ The replay script and `receipt.sdn` SHA-256 values are
 `e8e55440be89d90b937c41143c3bd928d69c6e62cba1bc6fddecc3db1fea3e46` and
 `317ea978d9c00d8d229fef8f027afb3ee8c69a6ec731046af1177a8c098d83e0`.
 
+### RV64 OpenSBI firmware handover in QEMU
+
+At release source `564364b0f376f21a9ef49783076782b1ef36bc0c`, the stock RV64
+C boot probe passed on Ubuntu WSL2 x86_64 with QEMU 8.2.2 `virt`, Clang and
+LLD 18.1.3, GNU Make 4.3 and dtc 1.7.0. The guest used the production
+`crt0.S`, `linker.ld` and common RISC-V linker layout. The probe was linked as
+an ELF64 little-endian RISC-V executable with entry `0x80200000`. OpenSBI v1.4
+at upstream `a2b255b88918715173942f2c5e1f97ac9e90c877` embedded the 8,208-byte
+probe image at offset `0x200000` in `fw_payload.bin`. QEMU loaded the firmware
+through `-bios` alone, and OpenSBI handed execution to the payload in S mode.
+
+The retained serial log recorded eight markers in order. The OpenSBI v1.4
+banner preceded `rv64 c-start`, `bss-zeroed`, `data-ok`, `rodata-ok`, `dtb-ok`,
+`sbi-ok`, and `SIMPLEOS-RV64-REALFW-BOOT-OK`. The C probe observed zero BSS at
+entry, verified initialized data and read-only data, checked the firmware FDT
+handover, and completed a live SBI ecall. After the checks, the startup
+assembly parked. The raw timeout command exited 124 under the configured
+eight-second limit, and the stock wrapper exited zero. The full wrapper took
+71.50 s and 115,540 KiB peak RSS, including the build and guest run. This
+receipt covers firmware handover to the stock boot probe. A complete SimpleOS
+boot, physical board execution and UEFI or Limine handover require separate
+evidence.
+
+Copy the retained `replay.sh` into a fresh writable evidence directory and
+run it there. It archives the exact release inputs, binds the simulator and
+toolchain, and invokes the stock wrapper with `RV64_GUEST_TIMEOUT=8`.
+
+```sh
+sh scripts/check/check-simpleos-riscv64-opensbi-guest-boot.shs
+```
+
+`C:/dev/wt/langref-probes/rv64-opensbi-guest-564364b0` retains `receipt.sdn`,
+`replay.sh`, `inputs.txt`, `outputs.sha256`, `wrapper.log`, `run/serial.log`,
+and `raw-qemu.status`. Independent review verified the five archived source
+files, 12 input hashes, retained outputs and the embedded payload bytes.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Source archive | `46903c1467ac793a67a2b2614561712422eac35db18ba1b30661db343beed1e0` |
+| Input manifest | `dfb86388d317601dc27cbade88c6254ef3970ceae5ac3120035ea628c3d710dd` |
+| Firmware payload | `82ed3b5403902ce94ee007b115086f1a1c9f12b46ab81a29b700a9b0d33ba380` |
+| Guest ELF | `b01105e9f9a1d24f6fd89a0e0a2d4c7f1abe6a517c09f25ae7c058e76ba7fffb` |
+| Guest image | `41b57fd4bf58e1985a09681bbcb5f408fe82fa80e6e6289889bbb43abf0b84f6` |
+| Serial log | `674af3e80a560b91fd517ce395ec445d77696eb4f2c652e364f20be2a279c3bd` |
+| Output manifest | `0b803b5973936fc74ed16b571340d1c688aca5db64d7ea7761de622a6a5db106` |
+| Replay script | `79b0b7676168454c0fb6d0b74b3f585c35aed60c76a3e365d9bf72a9f1c04ef3` |
+| Receipt | `df12153e865429958298617eff3fe622a625edaf33abbdb0987e35213e74728a` |
+
 ### ARM64 EL0 fsync QEMU evidence
 
 The ARM64 C and assembly probe passed on source revision
