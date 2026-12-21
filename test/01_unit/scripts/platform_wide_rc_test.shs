@@ -298,7 +298,9 @@ resolve_plan = next(s for s in resolve_steps if s.get('id') == 'plan')
 assert 'auto:0:0|1:0:0' in resolve_plan['run'], 'resolve must enforce file_workers=auto|1, mir_sharding=0, whole_program=0'
 host_steps = rc['jobs']['host-compiler']['steps']
 host_build = next(s for s in host_steps if s.get('name') == 'Build fresh host compiler from target commit')
-assert 'SIMPLE_MIR_SHARDING' not in host_build['env'], 'host compiler build must leave SIMPLE_MIR_SHARDING unset on the file-worker pool path'
+assert {'SIMPLE_HIR_SHARDING', 'SIMPLE_MIR_SHARDING'}.isdisjoint(host_build['env']), (
+    'host compiler build must leave HIR and MIR sharding overrides unset on the file-worker pool path'
+)
 assert host_build['env']['SIMPLE_BOOTSTRAP_WHOLE_PROGRAM'] == "${{ inputs.whole_program || '0' }}", 'host compiler build must forward whole_program with default 0'
 win_steps = rc['jobs']['windows-msvc-build']['steps']
 win_build = next(s for s in win_steps if str(s.get('name', '')).startswith('Build Windows MSVC simple binary'))
@@ -394,14 +396,12 @@ _dry_native_def=$(sh "$ROOT/scripts/release/native-platform-rc.shs" --platform d
 printf '%s\n' "$_dry_native_def" | grep -Fq 'COMPOSITION=default' || fail "native-rc default composition failed"
 printf '%s\n' "$_dry_native_def" | grep -F 'ONE_BINARY_SOURCES=' | grep -Fq -- '--source src/os' || fail "native-rc default composition must keep --source src/os"
 
-# 12. Verify Windows MSVC disables POSIX-only wait4 HIR sharding while keeping MIR sharding,
-#     and host-compiler disables HIR sharding only for the pre-fix rc.74 producer bootstrap.
+# 12. Verify platform-specific HIR defaults in the wrappers' phased branches.
 grep -Eq '_msvc_mode_env="[^"]*SIMPLE_HIR_SHARDING=\$\{SIMPLE_HIR_SHARDING:-0\}' "$ROOT/scripts/release/native-platform-rc.shs" || fail "native-platform-rc.shs must default Windows MSVC SIMPLE_HIR_SHARDING to 0"
 grep -Eq '_posix_mode_env="[^"]*SIMPLE_HIR_SHARDING=\$\{SIMPLE_HIR_SHARDING:-1\}' "$ROOT/scripts/release/native-platform-rc.shs" || fail "native-platform-rc.shs must keep macOS SIMPLE_HIR_SHARDING default 1"
 grep -Eq '_msvc_mode_env="[^"]*SIMPLE_HIR_SHARDING=\$\{SIMPLE_HIR_SHARDING:-0\}' "$ROOT/scripts/release/cross-compile-platform-tools.shs" || fail "cross-compile-platform-tools.shs must default Windows MSVC SIMPLE_HIR_SHARDING to 0"
 grep -Eq '_posix_mode_env="[^"]*SIMPLE_HIR_SHARDING=\$\{SIMPLE_HIR_SHARDING:-1\}' "$ROOT/scripts/release/cross-compile-platform-tools.shs" || fail "cross-compile-platform-tools.shs must keep POSIX SIMPLE_HIR_SHARDING default 1"
 grep -Eq '_mode_env="[^"]*SIMPLE_HIR_SHARDING=\$\{SIMPLE_HIR_SHARDING:-1\}' "$ROOT/scripts/release/cross-compile-platform-rc.shs" || fail "cross-compile-platform-rc.shs must forward SIMPLE_HIR_SHARDING with default 1"
-grep -Fq 'SIMPLE_HIR_SHARDING: "0"' "$ROOT/.github/workflows/platform-wide-rc.yml" || fail "platform-wide-rc.yml must set SIMPLE_HIR_SHARDING=0 for host-compiler rc.74 bootstrap"
 # Every backfill cargo step pins its triple's linker: aarch64 in host-compiler and
 # cross-build (2), x86_64 in linux-x86_64-build (1). Count, not presence, so a
 # step that drops its pin (or a new unpinned step) fails.
