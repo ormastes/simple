@@ -784,10 +784,13 @@ These samples used the Windows x64 rc.71 interpreter (CLI SHA-256 `3cc67ee38ab1f
 
 Use the three-guide `--language-reference` interpreter lane from each clean candidate checkout. The lane enables `SIMPLE_SDOCTEST_PROFILE=1` and verifies the exact reviewed example IDs. Supply the candidate's admitted full CLI and resolver values shown below. On the same quiet Linux host, use an unused absolute `sample_root` outside the checkout for each measurement. Use separate before and after directories, and record the same host and toolchain label for both runs.
 
+Set `admitted_tool_dir` to the verified runtime bundle's `bin` directory or the local admitted producer's tool directory. Take `test_runner_sha256` from that verified bundle or the matching frozen bootstrap command-owner receipt. The focused Markdown and SSpec lanes check this runner identity before invoking `simple test`.
+
 ```sh
 (
   set -eu
   export LC_ALL=C SIMPLE_NO_BOOTSTRAP_DELEGATE=1
+  export SIMPLE_TOOL_DIR="$admitted_tool_dir" WHOLE_TEST_RUNNER_SHA256="$test_runner_sha256"
   source_commit=$(git rev-parse --verify HEAD)
   test "$source_commit" = "$compiler_source_commit"
   case "$sample_root" in /*) ;; *) exit 2 ;; esac
