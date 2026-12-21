@@ -54,6 +54,9 @@ static int64_t svc_fat32_grant_validate(const uint8_t key[11], uint64_t lba,
     for (unsigned i = 0; i < 2; i++) {
         uint64_t fat = reserved + i * span;
         if (!_simpleos_blk_read_sector(fat, sec)) return -5;
+        /* FAT[1] bits 27 and 26 indicate clean shutdown and no hard errors.
+         * Both mirrors must report a healthy volume before any write. */
+        if ((_simpleos_rd32(sec + 4) & 0x0c000000U) != 0x0c000000U) return -22;
         if ((_simpleos_rd32(sec + 8) & 0x0fffffffU) < 0x0ffffff8U) return -22;
         if (cluster >= 128 && !_simpleos_blk_read_sector(fat + cluster / 128, sec)) return -5;
         if ((_simpleos_rd32(sec + (cluster % 128) * 4) & 0x0fffffffU) < 0x0ffffff8U)

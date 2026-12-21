@@ -1,0 +1,102 @@
+#!/bin/sh
+# Confirm malformed or unsuitable FAT32 media never acquires a writable FD.
+set -eu
+cd "$(dirname "$0")/../.."
+out=${OUT_DIR:-build/verify/simpleos-arm64-fat32-reject}
+mkdir -p "$out"
+work=$(mktemp -d "$out/run.XXXXXX")
+echo "Evidence directory: $work"
+arch=examples/09_embedded/simple_os/arch/arm64
+truncate -s 64M "$work/base.img"
+mkfs.vfat -F 32 -s 1 "$work/base.img" >/dev/null
+printf 'prefix-OLD-suffix' > "$work/content"
+mcopy -i "$work/base.img" "$work/content" ::NOTE.TXT
+lba=$(python3 - "$work" <<'PY'
+from pathlib import Path
+import sys
+work = Path(sys.argv[1])
+image = (work / "base.img").read_bytes()
+content = (work / "content").read_bytes()
+start = image.index(content)
+if start % 512 or image.count(content) != 1:
+    sys.exit("expected one sector-aligned payload")
+print(start // 512)
+PY
+)
+"${CLANG:-clang}" --target=aarch64-none-elf -O2 -fno-vectorize -fno-slp-vectorize \
+    -ffunction-sections -fdata-sections -ffreestanding -fno-builtin -nostdlib \
+    -DTEST_LBA="$lba" -Wl,--gc-sections,-T,"$arch/linker.ld" "$arch/boot/crt0.S" \
+    test/fixtures/os/arm64_fat32_reject.c -o "$work/probe.elf"
+
+check_rejection() {
+    mode=$1
+    expected=$2
+    image="$work/$mode.img"
+    cp "$work/base.img" "$image"
+    python3 - "$image" "$mode" <<'PY'
+from pathlib import Path
+import sys
+import struct
+path, mode = Path(sys.argv[1]), sys.argv[2]
+with path.open("r+b") as disk:
+    bpb = disk.read(512)
+    first = struct.unpack_from("<H", bpb, 14)[0]
+    span = struct.unpack_from("<I", bpb, 36)[0]
+    if mode in ("dirty", "readonly", "hard-error"):
+        # Corrupt only the secondary FAT, leaving the primary valid.
+        offset = (first + span) * 512 + 7
+        disk.seek(offset)
+        flag = 4 if mode == "hard-error" else 8
+        value = disk.read(1)[0]
+        if not value & flag:
+            sys.exit("unexpected FAT[1] flags")
+        disk.seek(offset)
+        disk.write(bytes([value & ~flag]))
+    elif mode == "alias":
+        disk.seek((first + 2 * span) * 512)
+        entry = disk.read(32)
+        if entry[:11] != b"NOTE    TXT" or disk.read(1) != b"\0":
+            sys.exit("unexpected root layout")
+        disk.seek(-1, 1)
+        disk.write(b"COPY    TXT" + entry[11:])
+    elif mode == "bpb":
+        disk.seek(32)
+        disk.write(struct.pack("<I", path.stat().st_size // 512 + 1))
+    elif mode != "no-flush":
+        sys.exit("unknown mode")
+PY
+    cp "$image" "$work/expected.img"
+    drive=cache=writeback
+    device=
+    flags="DEVICE_RO=0 FLUSH=1"
+    case "$mode" in
+        readonly) drive=readonly=on,cache=writeback; flags="DEVICE_RO=1 FLUSH=1" ;;
+        no-flush) drive=cache=writethrough; device=,config-wce=off,write-cache=off; flags="DEVICE_RO=0 FLUSH=0" ;;
+    esac
+    timeout "${BOOT_TIMEOUT:-12}" "${QEMU_SYSTEM_AARCH64:-qemu-system-aarch64}" \
+        -machine virt -cpu cortex-a57 -m 2G -nographic -monitor none -nodefaults \
+        -serial "file:$work/$mode.log" -global virtio-mmio.force-legacy=false \
+        -drive "if=none,id=disk,format=raw,file=$image,$drive" \
+        -device "virtio-blk-device,drive=disk,queue-size=128$device" \
+        -kernel "$work/probe.elf"
+    tr -d '\r' < "$work/$mode.log" > "$work/$mode.txt"
+    if ! grep -Fxq "$flags" "$work/$mode.txt" ||
+       ! grep -Fxq "PREOPEN_REJECT_ERRNO=$expected" "$work/$mode.txt"; then
+        tail -10 "$work/$mode.txt" >&2
+        echo "$mode failed" >&2
+        exit 1
+    fi
+    cmp "$work/expected.img" "$image"
+    echo "PASS $mode errno=$expected $flags"
+}
+if [ "$#" -eq 0 ]; then
+    set -- dirty hard-error alias bpb readonly no-flush
+fi
+for mode do
+    case "$mode" in
+        dirty|hard-error|alias|bpb) check_rejection "$mode" 22 ;;
+        readonly) check_rejection "$mode" 30 ;;
+        no-flush) check_rejection "$mode" 95 ;;
+        *) echo "unknown case: $mode" >&2; exit 2 ;;
+    esac
+done
