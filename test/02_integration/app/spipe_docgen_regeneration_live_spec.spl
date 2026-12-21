@@ -27,8 +27,10 @@ use std.spec.*
 use app.spipe_docgen.spipe_docgen.*
 use app.io.cli_ops.{cli_kernel_executable_path}
 use std.common.crypto.sha256.{sha256_text}
-use std.nogc_sync_mut.io.file_ops.{file_delete, file_hash_sha256}
-use std.nogc_sync_mut.io.process_ops.{process_run}
+use std.nogc_sync_mut.io.file_ops.{file_delete, file_hash_sha256, secure_temp_dir}
+use std.nogc_sync_mut.io.process_ops.{process_run_timeout}
+use std.nogc_sync_mut.file_system.{file_is_symlink}
+use std.nogc_sync_mut.platform.{host_os}
 
 use std.nogc_sync_mut.env.platform.{get_temp_dir}
 val TMP_ROOT: text = get_temp_dir().replace("\\", "/")
@@ -218,20 +220,8 @@ describe "spipe_docgen live regeneration determinism":
             "--provenance-receipt", sidecar_alias])).to_equal(1)
         expect(native_fs_read_string(sidecar_alias)).to_equal("evidence\n")
         file_delete(sidecar_alias)
-        val link_target = work_dir + "/receipt_target.txt"
-        val link_path = work_dir + "/receipt_link.env"
-        expect(native_fs_write_string(link_target, "keep-me\n")).to_equal(true)
-        if native_fs_exists(link_path):
-            file_delete(link_path)
-        val (_, _, ln_rc) = process_run("/bin/ln", ["-s", link_target, link_path])
-        if ln_rc == 0:
-            expect(run_spipe_docgen([source, "--output", out_dir_d, "--no-index",
-                "--provenance-receipt", link_path])).to_equal(1)
-            expect(native_fs_read_string(link_target)).to_equal("keep-me\n")
         expect(native_fs_read_string(receipt_path)).to_equal(receipt)
         expect(file_hash_sha256(manual) ?? "").to_equal(manual_sha)
-        val (leftover_staging, _, _) = process_run("/bin/sh", ["-c", "find {work_dir} -name '*.durable-staging-*'"])
-        expect(leftover_staging.trim()).to_equal("")
 
         step("Bind the explicit semantic source and the revision-prefixed page")
         val semantic_source = work_dir + "/provenance_symbol.spl"
@@ -265,3 +255,26 @@ describe "spipe_docgen live regeneration determinism":
             "--provenance-receipt", semantic_receipt_path].merge(semantic_args))).to_equal(1)
         expect(native_fs_read_string(semantic_receipt_path)).to_equal(semantic_receipt)
         expect(file_hash_sha256(semantic_manual) ?? "").to_equal(semantic_manual_sha)
+
+        if host_os() == "linux":
+            step("Verify refusal of a real Linux receipt symlink and successful staging inspection")
+            val link_dir = secure_temp_dir(work_dir, "receipt link ").unwrap()
+            val link_target = link_dir + "/receipt_target.txt"
+            val link_path = link_dir + "/receipt_link.env"
+            expect(native_fs_write_string(link_target, "keep-me\n")).to_equal(true)
+            val (_, ln_err, ln_rc) = process_run_timeout("/bin/ln", ["-s", "--", link_target, link_path], 5000)
+            expect(ln_rc).to_equal(0)
+            expect(ln_err).to_equal("")
+            val has_link = file_is_symlink(link_path)
+            expect(has_link).to_equal(true)
+            if ln_rc != 0 or not has_link:
+                return
+            expect(run_spipe_docgen([source, "--output", out_dir_d, "--no-index",
+                "--provenance-receipt", link_path])).to_equal(1)
+            expect(file_is_symlink(link_path)).to_equal(true)
+            expect(native_fs_read_string(link_target)).to_equal("keep-me\n")
+            val (leftover_staging, find_err, find_rc) = process_run_timeout("/usr/bin/find",
+                [work_dir, "-name", "*.durable-staging-*", "-print"], 5000)
+            expect(find_rc).to_equal(0)
+            expect(find_err).to_equal("")
+            expect(leftover_staging).to_equal("")
