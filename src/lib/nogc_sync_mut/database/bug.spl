@@ -21,7 +21,13 @@ use nogc_sync_mut.database.core.{
 use std.io_runtime.{dir_list_or_empty, is_dir, dir_create_all}
 use nogc_sync_mut.database.query
 use std.convert (try_parse_int)
+use std.common.bug.closure_gate_v1.{BackendIdV1, BugClosureDispositionV1, BugClosureKindV1, BugClosureReceiptV1, BugClosureVerdictV1,
+    BugIdV1, BugRunEvidenceV1, SnapshotDigestV1, TestCaseIdV1, bug_closure_disposition_kind_v1,
+    bug_closure_disposition_parse_v1, bug_closure_disposition_text_v1}
+use std.common.traceability.git_changeset_freshness_v1.{git_oid_parse_v1}
+use std.common.traceability.test_query.{TestRunId}
 use nogc_sync_mut.database.atomic.{FileLock}
+use nogc_sync_mut.database.wal.{WalEntryType, wal_entry_from_line, wal_entry_to_line}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_exists}
 use std.io_runtime.{read_file_text_result}
 use std.nogc_sync_mut.database.csm_seal.{csm_verify, csm_load_body, csm_strip_legacy_header, csm_seal_add, csm_seal_prune, csm_writer_algo, CSM_MISSING, CSM_CORRUPT}
@@ -65,6 +71,7 @@ use nogc_sync_mut.database.tracking_classification.{
 }
 export BugSeverity, BugStatus, Bug, BugStats, BugDatabase
 export BugFixClaim, bug_fix_claim_columns
+export BugVerifiedFixEvidenceV1, BugVerifiedFixOrdinalV1, BugVerifiedFixHistoryV1, bug_lifecycle_snapshot_v1
 export load_bug_database, load_bug_database_checked
 export merge_bug_database_shards_checked, bug_database_from_sdn
 export bug_shard_dir, create_bug_database
@@ -282,7 +289,7 @@ fn bug_shard_tables() -> [text]:
      "bug_environments", "bug_token_usage", "bug_closure",
      "bug_classification", "bug_scope_selectors", "bug_affected_components",
      "bug_acceptance", "bug_effort", "bug_acceptance_receipts",
-     "bug_disposition", "bug_blockers"]
+     "bug_disposition", "bug_blockers", "bug_verified_fix_history"]
 
 fn bug_shard_dir(path: text) -> text:
     val parts = path.replace("\\", "/").split("/")
@@ -297,6 +304,89 @@ fn bug_shard_dir(path: text) -> text:
 
 fn bug_shard_path(shard_dir: text, id: text) -> text:
     shard_dir + "/" + id + ".sdn"
+
+pub struct BugVerifiedFixEvidenceV1:
+    receipt: BugClosureReceiptV1
+    previous_state: SnapshotDigestV1
+    closed_at: text
+    reproducer: TestCaseIdV1
+    prevention: TestCaseIdV1
+    pre_fix_run: TestRunId
+    post_fix_runs: [TestRunId]
+    required_backends: [BackendIdV1]
+
+pub struct BugVerifiedFixOrdinalV1:
+    value: i64
+
+pub struct BugVerifiedFixHistoryV1:
+    ordinal: BugVerifiedFixOrdinalV1
+    evidence: BugVerifiedFixEvidenceV1
+
+val BUG_VERIFIED_FIX_HISTORY = "bug_verified_fix_history"
+
+fn _bug_verified_fix_columns() -> [text]:
+    ["bug_id", "close_ordinal", "previous_state", "closed_at", "fix_revision", "disposition",
+     "reproducer", "prevention", "pre_fix_run", "post_fix_runs", "required_backends"]
+
+pub fn bug_lifecycle_snapshot_v1(bug: Bug) -> SnapshotDigestV1:
+    val status = status_to_storage_string(bug.status)
+    SnapshotDigestV1(value: "{status}:{bug.updated_at}")
+
+fn _bug_fix_list_item(value: text) -> bool:
+    value != "" and _bug_append_field_safe(value) and not value.contains("\t")
+
+fn _bug_verified_fix_row(evidence: BugVerifiedFixEvidenceV1, ordinal: i64) -> Result<SdnRow, text>:
+    val receipt = evidence.receipt
+    if receipt.verdict != BugClosureVerdictV1.Allowed or receipt.kind != BugClosureKindV1.VerifiedFix or
+            receipt.run_evidence != BugRunEvidenceV1.Observed or receipt.findings.len() != 0 or
+            bug_closure_disposition_kind_v1(receipt.disposition) != BugClosureKindV1.VerifiedFix:
+        return Err("closure receipt is not an allowed observed fix")
+    if git_oid_parse_v1(receipt.head.value).is_err() or evidence.reproducer.value == evidence.prevention.value:
+        return Err("invalid verified fix source revision or case selection")
+    if not _bug_fix_list_item(evidence.pre_fix_run.value) or evidence.post_fix_runs.len() == 0 or evidence.required_backends.len() == 0:
+        return Err("verified fix requires pre-fix and post-fix runs and backends")
+    var post_runs: [text] = []
+    for run in evidence.post_fix_runs:
+        if not _bug_fix_list_item(run.value) or run.value == evidence.pre_fix_run.value or post_runs.contains(run.value):
+            return Err("invalid verified fix post-fix run identity")
+        post_runs.push(run.value)
+    var backends: [text] = []
+    for backend in evidence.required_backends:
+        if not _bug_fix_list_item(backend.value):
+            return Err("invalid verified fix backend identity")
+        backends.push(backend.value)
+    val columns = _bug_verified_fix_columns()
+    val values = [receipt.bug_id.value, ordinal.to_text(), evidence.previous_state.value, evidence.closed_at,
+        receipt.head.value, bug_closure_disposition_text_v1(receipt.disposition), evidence.reproducer.value,
+        evidence.prevention.value, evidence.pre_fix_run.value, post_runs.join("\t"), backends.join("\t")]
+    val row = SdnRow.empty()
+    for i in 0..columns.len():
+        if values[i] == "" or not _bug_append_field_safe(values[i]):
+            return Err("verified fix history cannot represent " + columns[i])
+        row.set(columns[i], values[i])
+    Ok(row)
+
+fn _bug_verified_fix_record(row: SdnRow, ordinal: i64) -> Result<BugVerifiedFixHistoryV1, text>:
+    if (row.get("close_ordinal") ?? "") != ordinal.to_text():
+        return Err("invalid verified fix history ordinal")
+    val disposition = match bug_closure_disposition_parse_v1(row.get("disposition") ?? ""):
+        case Some(found): found
+        case None: return Err("invalid verified fix history disposition")
+    val receipt = BugClosureReceiptV1(bug_id: BugIdV1(value: row.get("bug_id") ?? ""), disposition: disposition,
+        verdict: BugClosureVerdictV1.Allowed, kind: BugClosureKindV1.VerifiedFix, run_evidence: BugRunEvidenceV1.Observed,
+        head: SnapshotDigestV1(value: row.get("fix_revision") ?? ""), findings: [])
+    var runs: [TestRunId] = []
+    for id in (row.get("post_fix_runs") ?? "").split("\t"):
+        runs.push(TestRunId(value: id))
+    var backends: [BackendIdV1] = []
+    for name in (row.get("required_backends") ?? "").split("\t"):
+        backends.push(BackendIdV1(value: name))
+    val evidence = BugVerifiedFixEvidenceV1(receipt: receipt, previous_state: SnapshotDigestV1(value: row.get("previous_state") ?? ""),
+        closed_at: row.get("closed_at") ?? "", reproducer: TestCaseIdV1(value: row.get("reproducer") ?? ""),
+        prevention: TestCaseIdV1(value: row.get("prevention") ?? ""), pre_fix_run: TestRunId(value: row.get("pre_fix_run") ?? ""),
+        post_fix_runs: runs, required_backends: backends)
+    val _valid = _bug_verified_fix_row(evidence, ordinal)?
+    Ok(BugVerifiedFixHistoryV1(ordinal: BugVerifiedFixOrdinalV1(value: ordinal), evidence: evidence))
 
 fn _bug_row_id(row: SdnRow) -> text:
     match row.get("id"):
@@ -1021,14 +1111,62 @@ class BugDatabase:
         )
         self.update_bug(id, resolved)
 
+    fn verified_fix_history(id: BugIdV1) -> Result<[BugVerifiedFixHistoryV1], text>:
+        val table = match self.db.get_table(BUG_VERIFIED_FIX_HISTORY):
+            case Some(found): found
+            case None: return Ok([])
+        if table.columns != _bug_verified_fix_columns():
+            return Err("invalid verified fix history columns")
+        var history: [BugVerifiedFixHistoryV1] = []
+        for row in table.rows:
+            if _bug_row_id(row) == id.value:
+                val record = _bug_verified_fix_record(row, history.len() + 1)?
+                history.push(record)
+        Ok(history)
+
+    # Stage a verified receipt and Closed state, then publish them in one file.
+    me resolve_verified_fix(evidence: BugVerifiedFixEvidenceV1) -> Result<(), text>:
+        val id = evidence.receipt.bug_id
+        val bug = match self.get_bug(id.value):
+            case Some(found): found
+            case None: return Err("verified fix bug is absent")
+        if not bug.valid or self.has_valid_closed_row(id.value):
+            return Err("verified fix target is no longer an active bug")
+        if bug_lifecycle_snapshot_v1(bug).value != evidence.previous_state.value:
+            return Err("verified fix bug state changed")
+        val history = self.verified_fix_history(id)?
+        val row = _bug_verified_fix_row(evidence, history.len() + 1)?
+        var table = self.db.get_table(BUG_VERIFIED_FIX_HISTORY) ?? SdnTable.new(BUG_VERIFIED_FIX_HISTORY, _bug_verified_fix_columns())
+        if not table.add_row(row):
+            return Err("could not stage verified fix history")
+        if not self.resolve_bug(id.value, evidence.closed_at):
+            return Err("could not stage verified fix status")
+        self.db.set_table(BUG_VERIFIED_FIX_HISTORY, table)
+        if not self._save(Some(id)):
+            return Err("could not publish verified fix status and history")
+        Ok(())
+
     # Save to disk. Single-file mode rewrites the file; shard mode leaves the
     # legacy file frozen and publishes one sealed shard per bug whose rows
     # changed since load, so parallel branches editing different bugs never
     # touch the same file. A bug deleted in memory gets a tombstone shard
     # (strings table only), which the loader reads as "no rows for this id".
     me save() -> bool:
+        self._save(None)
+
+    me _save(only_bug: BugIdV1?) -> bool:
         if self.shard_dir == "":
-            return self.db.save()
+            if only_bug.is_none():
+                return self.db.save()
+            if not _bug_fix_wal_is_checkpointed(self.db.path):
+                return false
+            # Keep the save verdict tied to publication. An unnecessary WAL
+            # checkpoint after success could make a committed fix look failed.
+            val journal = self.db.wal
+            self.db.wal = None
+            val published = self.db.save()
+            self.db.wal = journal
+            return published
         if not dir_create_all(self.shard_dir):
             return false
         val shards = _bug_shard_dbs(self.db, self.shard_dir)
@@ -1041,6 +1179,11 @@ class BugDatabase:
         for (id, _before) in self.shard_baseline:
             if not shards.contains_key(id):
                 touched.push(id)
+        if val selected = only_bug:
+            if touched.len() != 1 or touched[0] != selected.value:
+                return false
+            if not _bug_fix_wal_is_checkpointed(bug_shard_path(self.shard_dir, selected.value)):
+                return false
         for id in touched:
             # SdnDatabase.save() seals the shard with its .csm sidecar exactly
             # like the legacy file (config/check/sdn_seal_policy.sdn lists db/*.sdn).
@@ -1397,6 +1540,24 @@ fn _bug_append_id_safe(value: text) -> bool:
     for character in value.chars():
         if not allowed.contains(character): return false
     true
+
+fn _bug_fix_wal_is_checkpointed(path: text) -> bool:
+    val journal_path = path + ".wal"
+    if not file_exists(journal_path):
+        return true
+    val journal = match read_file_text_result(journal_path):
+        case Ok(value): value.replace("\r\n", "\n")
+        case Err(_): return false
+    if journal.trim() == "":
+        return true
+    val lines = journal.split("\n")
+    if lines.len() < 2 or lines[0] != "#wal-version:2":
+        return false
+    match wal_entry_from_line(lines[1]):
+        case Some(entry):
+            entry.entry_type == WalEntryType.Checkpoint and entry.table_name == "" and entry.row_key == "" and
+                entry.data == "" and journal == "#wal-version:2\n" + wal_entry_to_line(entry)
+        case None: false
 
 fn _bug_append_open_locked(path: text, records: [Bug]) -> bool:
     if records.len() == 0: return false
