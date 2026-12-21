@@ -383,6 +383,28 @@ The `arm64-fat32-preopen-c685/receipt.sdn` SHA-256
 binds the source archive, toolchain, fault injection, binary, disk and both
 serial logs.
 
+### Windows bootstrap bridge module evidence
+
+At `04c6e267497d4f4f3032bb963ea9e6bbb0b69a19`, the Windows bootstrap worker
+reported `E-BACKEND-LLVM-CONST-TYPE` in `native_mir_fork_exit_v1` at
+`src/compiler/80.driver/driver_build/native_mir_fork_v1.spl:429:57`. The bridge
+in `9978afe300a101f4e7608ec8cc23d88ced92a460` passes a typed local text value to
+the snapshot finalizer. The same Windows RC.75 Phase 3 compiler issued both
+attempts as a bootstrap-only producer. Its SHA-256 was
+`7e957cf7999b891de91709f8f5b3837059bf17a4894a63a462d470315e20386a`.
+
+The retained `p4-bootstrap-bridge-0c85/launch.cmd` records a file-to-object
+Phase 4 build with LLVM for `x86_64-pc-windows-msvc` and
+`SIMPLE_NO_STUB_FALLBACK=1`. The `native_mir_fork_v1` module recorded `PASS`
+and `CACHE_STORED` and emitted a 124,861-byte x86-64 COFF object with SHA-256
+`0d4c37d1893dfb0b0270bda52e102a04465d486b7b3f6f49edef0447a07d8446`.
+The `astra-p4-void-9978-pass-evidence/evidence.sdn` SHA-256
+`5aa564a7e80f42945bb42732549a32669e261b5546cfd3831535103cfce9005a`
+binds the failed control, module source, terminal record, receipt and object.
+
+This result qualifies object emission for that module. The full Phase 4 CLI
+link and the generic interpreter and native execution checks remain pending.
+
 ### Windows compact callback measurement (v2)
 
 On a quiet Windows host, open a fresh PowerShell session for each admitted Phase 4 full CLI. Check the CLI digest against its admission record before running the harness.
