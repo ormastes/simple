@@ -884,3 +884,9 @@ Pass the returned descriptor to that address space. Writes cannot extend the fil
 ### Anonymous memory
 
 The single-owner boot allocator checks the entire requested range and remaining page-table space before committing pages. Physical or table exhaustion returns `-12` (ENOMEM) without consuming the available prefix. This guarantee relies on exclusive ownership of the tables during the syscall.
+
+### FAT32 media admission and descriptor flags
+
+Use `sh scripts/check/check-simpleos-arm64-fat32-reject.shs` to exercise six rejection cases on scratch images. The kernel requires both FAT copies to indicate clean shutdown and no recorded hard error. It also checks the BIOS parameter block, conflicting directory entries, writable media and device flush support. Each rejection must leave the next descriptor slot available and the complete disk unchanged. Passing a single case name selects one boot. Supported names are `dirty`, `hard-error`, `alias`, `bpb`, `readonly` and `no-flush`.
+
+Use `sh scripts/check/check-simpleos-arm64-fd-flags.shs` to check descriptor flags through the EL0 syscall vector. The boot table initializes `FD_CLOEXEC` from `O_CLOEXEC`. `F_GETFD` and `F_SETFD` act on one descriptor independently of `F_GETFL`. Close clears the slot. This check covers flag storage only. The standalone boot launcher has no process-image replacement step that consumes the flag.
