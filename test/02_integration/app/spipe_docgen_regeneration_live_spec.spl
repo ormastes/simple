@@ -28,6 +28,7 @@ use app.spipe_docgen.spipe_docgen.*
 use app.io.cli_ops.{cli_kernel_executable_path}
 use std.common.crypto.sha256.{sha256_text}
 use std.nogc_sync_mut.io.file_ops.{file_delete, file_hash_sha256}
+use std.nogc_sync_mut.io.process_ops.{process_run}
 
 use std.nogc_sync_mut.env.platform.{get_temp_dir}
 val TMP_ROOT: text = get_temp_dir().replace("\\", "/")
@@ -173,8 +174,18 @@ describe "spipe_docgen live regeneration determinism":
         expect(receipt).to_contain("\nbinary_path={binary}\nbinary_sha256={binary_sha}\n")
         expect(receipt).to_contain("\nspec_path={source}\nspec_sha256={spec_sha}\nmanual_path={manual}\nmanual_sha256={manual_sha}\n")
         expect(receipt.ends_with("\nexit_code=0\nstub_count=0\nmanual_quality=pass\nresult=PASS\n")).to_equal(true)
+        var found_run_id = ""
+        var found_micros = ""
+        for line in receipt.split("\n"):
+            if line.starts_with("run_id="):
+                found_run_id = line.slice(7, line.len())
+            elif line.starts_with("generated_at_unix_micros="):
+                found_micros = line.slice(25, line.len())
+        expect(found_micros.len() > 0).to_equal(true)
+        expect(found_run_id.ends_with("-{found_micros}")).to_equal(true)
+        expect(found_run_id.len() > found_micros.len() + 1).to_equal(true)
 
-        step("A stub or output alias cannot replace a successful receipt or manual")
+        step("A stub, output alias, symlink, directory, or malformed invocation cannot replace a receipt or manual")
         val stub = "test/fixtures/unit_native/typed_queue.spl"
         expect(run_spipe_docgen([stub, "--output", out_dir_d, "--no-index",
             "--provenance-receipt", receipt_path])).to_equal(1)
@@ -184,8 +195,43 @@ describe "spipe_docgen live regeneration determinism":
             "--provenance-receipt", ""])).to_equal(1)
         expect(run_spipe_docgen([source, "--output", out_dir_d,
             "--provenance-receipt", "--no-index"])).to_equal(1)
+        expect(run_spipe_docgen([source, "--output", out_dir_d, "--no-index",
+            "--provenance-receipt", receipt_path, "--provenance-receipt", receipt_path])).to_equal(1)
+        expect(run_spipe_docgen([source, stub, "--output", out_dir_d, "--no-index",
+            "--provenance-receipt", receipt_path])).to_equal(1)
+        expect(run_spipe_docgen([source, "--output", out_dir_d, "--no-index",
+            "--unknown-flag", "--provenance-receipt", receipt_path])).to_equal(1)
+        expect(run_spipe_docgen([source, "--output", out_dir_d, "--no-index",
+            "--provenance-receipt", out_dir_d])).to_equal(1)
+        expect(run_spipe_docgen([source, "--output", out_dir_d, "--no-index",
+            "--provenance-receipt", work_dir + "/missing_parent/receipt.env"])).to_equal(1)
+        expect(run_spipe_docgen([source, "--output", out_dir_d,
+            "--provenance-receipt", out_dir_d + "/INDEX.md"])).to_equal(1)
+        val fresh_out = work_dir + "/out_alias_fresh"
+        val fresh_manual_alias = work_dir + "/out_alias_fresh//01_unit/app/spipe_docgen/./spec_kw_line_spec.md"
+        expect(run_spipe_docgen([source, "--output", fresh_out, "--no-index",
+            "--provenance-receipt", fresh_manual_alias])).to_equal(1)
+        expect(native_fs_exists(fresh_out + "/01_unit/app/spipe_docgen/spec_kw_line_spec.md")).to_equal(false)
+        val sidecar_alias = spec_path + ".evidence.sdn"
+        expect(native_fs_write_string(sidecar_alias, "evidence\n")).to_equal(true)
+        expect(run_spipe_docgen([spec_path, "--output", out_dir_d, "--no-index",
+            "--provenance-receipt", sidecar_alias])).to_equal(1)
+        expect(native_fs_read_string(sidecar_alias)).to_equal("evidence\n")
+        file_delete(sidecar_alias)
+        val link_target = work_dir + "/receipt_target.txt"
+        val link_path = work_dir + "/receipt_link.env"
+        expect(native_fs_write_string(link_target, "keep-me\n")).to_equal(true)
+        if native_fs_exists(link_path):
+            file_delete(link_path)
+        val (_, _, ln_rc) = process_run("/bin/ln", ["-s", link_target, link_path])
+        if ln_rc == 0:
+            expect(run_spipe_docgen([source, "--output", out_dir_d, "--no-index",
+                "--provenance-receipt", link_path])).to_equal(1)
+            expect(native_fs_read_string(link_target)).to_equal("keep-me\n")
         expect(native_fs_read_string(receipt_path)).to_equal(receipt)
         expect(file_hash_sha256(manual) ?? "").to_equal(manual_sha)
+        val (leftover_staging, _, _) = process_run("/bin/sh", ["-c", "find {work_dir} -name '*.durable-staging-*'"])
+        expect(leftover_staging.trim()).to_equal("")
 
         step("Bind the explicit semantic source and the revision-prefixed page")
         val semantic_source = work_dir + "/provenance_symbol.spl"
