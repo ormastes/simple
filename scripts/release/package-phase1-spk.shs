@@ -2,7 +2,7 @@
 # Package a bootstrap compiler built outside the release matrix (FreeBSD VM,
 # Linux riscv64 cross) the same way the matrix rows do, minus MCP/test-runner.
 #
-#   sh scripts/release/package-phase1-spk.shs <version> <platform> <binary> [phase] [essentials-dir] [dynlibs-dir] [variant]
+#   sh scripts/release/package-phase1-spk.shs <version> <platform> <binary> [phase] [essentials-dir] [dynlibs-dir] [variant] [phase-tag]
 #
 # essentials-dir (optional): the phase ladder's essentials/ handoff; every
 # binary in it whose STATUS line is "ok" ships in bin/, and STATUS is kept as
@@ -14,18 +14,24 @@
 # loaded from the packer's checkout so a historical asset checkout is data only.
 # variant (optional): release (default, simple-bootstrap-<ver>-<platform>.spk)
 # or debug (simple-bootstrap-<ver>-<platform>-debug.spk with bin/simple-debug).
+# phase-tag (optional): e.g. phase3 -> simple-bootstrap-<ver>-phase3-<platform>[-debug].spk.
 set -eu
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 # shellcheck source=../lib/host.shs
 . "$SCRIPT_DIR/../lib/host.shs"
-version=$1 platform=$2 binary=$3 phase=${4:-1} essentials=${5:-} dynlibs=${6:-} variant=${7:-release}
+version=$1 platform=$2 binary=$3 phase=${4:-1} essentials=${5:-} dynlibs=${6:-} variant=${7:-release} phase_tag=${8:-}
+phase_infix=""
+if [ -n "$phase_tag" ]; then
+  sh "$SCRIPT_DIR/phase-schema.shs" validate-phase "$phase_tag" >/dev/null
+  phase_infix="-${phase_tag}"
+fi
 case "$variant" in
   ''|release)
     variant=release
-    pkg="simple-bootstrap-${version}-${platform}"
+    pkg="simple-bootstrap-${version}${phase_infix}-${platform}"
     ;;
   debug)
-    pkg="simple-bootstrap-${version}-${platform}-debug"
+    pkg="simple-bootstrap-${version}${phase_infix}-${platform}-debug"
     ;;
   *)
     echo "FAIL — unsupported SPK variant '$variant' (expected release or debug)" >&2
@@ -110,5 +116,8 @@ rm -rf "$pkg/src/app/vscode_extension/node_modules" "$pkg/src/app/vscode_extensi
 RELEASE_PAYLOAD_SOURCE_ROOT=$(pwd -P) bash "$SCRIPT_DIR/../check_release_payload.shs" --dir "$pkg" $payload_check_args
 tar czf "$pkg.spk" "$pkg"
 RELEASE_PAYLOAD_SOURCE_ROOT=$(pwd -P) bash "$SCRIPT_DIR/../check_release_payload.shs" --tar "$pkg.spk" $payload_check_args
+if [ -n "$phase_tag" ]; then
+  sh "$SCRIPT_DIR/phase-schema.shs" validate-asset-name "${pkg}.spk" >/dev/null
+fi
 sha256sum "$pkg.spk" > "$pkg.spk.sha256"
-echo "packaged $pkg.spk (phase $phase)"
+echo "packaged $pkg.spk (phase $phase${phase_tag:+, tag $phase_tag})"
