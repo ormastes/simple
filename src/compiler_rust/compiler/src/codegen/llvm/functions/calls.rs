@@ -121,6 +121,7 @@ fn qualified_runtime_arity(method: &str, rt_name: &str) -> Option<usize> {
         | "rt_array_sort"
         | "rt_array_reverse"
         | "rt_array_clear"
+        | "rt_clear"
         | "rt_dict_keys"
         | "rt_dict_values"
         | "rt_is_none"
@@ -2244,7 +2245,7 @@ impl LlvmBackend {
             "sort" => Some("rt_array_sort"),
             "reverse" => Some("rt_array_reverse"),
             "join" => Some("rt_array_join"),
-            "clear" => Some("rt_array_clear"),
+            "clear" => Some("rt_clear"),
             "reserve" => Some("rt_array_reserve"),
             "slice" => Some("rt_slice_text_bytes"),
             // Collection methods (verified as T symbols)
@@ -2493,7 +2494,7 @@ impl LlvmBackend {
                 "pop" => Some("rt_array_pop"),
                 "sort" => Some("rt_array_sort"),
                 "reverse" => Some("rt_array_reverse"),
-                "clear" => Some("rt_array_clear"),
+                "clear" => Some("rt_clear"),
                 "reserve" => Some("rt_array_reserve"),
                 "slice" => Some("rt_slice_text_bytes"),
                 "len" => Some("rt_len"),
@@ -4187,6 +4188,80 @@ mod tests {
             };
             if ir.contains("%box_float") || ir.contains("@rt_value_float(") {
                 failures.push(format!("{label}: f64 index must reach rt_get raw: {call}\n{ir}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
+    }
+
+    #[test]
+    fn erased_clear_calls_rt_clear_and_returns_i64_result() {
+        use super::qualified_runtime_arity;
+        use crate::mir::CallTarget;
+        assert_eq!(qualified_runtime_arity("clear", "rt_clear"), Some(1));
+
+        let shapes: Vec<(&str, MirInst)> = vec![
+            (
+                "method_call_static",
+                MirInst::MethodCallStatic {
+                    dest: Some(VReg(1)),
+                    receiver: VReg(0),
+                    func_name: "clear".to_string(),
+                    args: vec![],
+                },
+            ),
+            (
+                "bare_call",
+                MirInst::Call {
+                    dest: Some(VReg(1)),
+                    target: CallTarget::from_name("clear"),
+                    args: vec![VReg(0)],
+                },
+            ),
+            (
+                "qualified_str_call",
+                MirInst::Call {
+                    dest: Some(VReg(1)),
+                    target: CallTarget::from_name("str.clear"),
+                    args: vec![VReg(0)],
+                },
+            ),
+        ];
+
+        let mut failures = Vec::new();
+        for (label, inst) in shapes {
+            let backend = LlvmBackend::new(Target::host()).unwrap();
+            backend.create_module(&format!("erased_clear_{label}")).unwrap();
+            let mut func = MirFunction::new("main".to_string(), T::I64, Visibility::Public);
+            func.blocks[0].instructions.push(MirInst::ConstString {
+                dest: VReg(0),
+                value: "abc".to_string(),
+            });
+            func.blocks[0].instructions.push(inst);
+            func.blocks[0].terminator = Terminator::Return(Some(VReg(1)));
+            backend.compile_function(&func).unwrap();
+            let ir = backend.get_ir().unwrap();
+            if ir.contains("@rt_array_clear") {
+                failures.push(format!("{label}: must dispatch to rt_clear, not rt_array_clear\n{ir}"));
+                continue;
+            }
+            let Some(call_line) = ir.lines().find(|l| l.contains("@rt_clear(")) else {
+                failures.push(format!("{label}: missing @rt_clear call\n{ir}"));
+                continue;
+            };
+            if !call_line.contains("call i64 @rt_clear(i64 ") {
+                failures.push(format!("{label}: rt_clear must have i64 -> i64 ABI, got: {call_line}\n{ir}"));
+                continue;
+            }
+            if !ir.contains("declare i64 @rt_clear(i64)") {
+                failures.push(format!("{label}: missing `declare i64 @rt_clear(i64)`\n{ir}"));
+                continue;
+            }
+            let call_lhs = call_line.trim().split(" = ").next().unwrap_or("");
+            let expected_store = format!("store i64 {call_lhs}, ptr %v1");
+            if call_lhs.is_empty() || !ir.contains(&expected_store) {
+                failures.push(format!(
+                    "{label}: must store rt_clear result ({call_lhs}) into %v1 (not discard it for receiver)\n{ir}"
+                ));
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n---\n"));

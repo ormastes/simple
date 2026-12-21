@@ -2,6 +2,9 @@
 # Verify SimpleOS EL0 fsync refusals and descriptor reuse on ARM64 QEMU.
 set -eu
 cd "$(dirname "$0")/../.."
+unset HOST_SHS_LOADED
+. scripts/lib/host.shs
+_host_dry=0
 out=${OUT_DIR:-build/verify/simpleos-arm64-el0-fsync}
 mkdir -p "$out"
 work=$(mktemp -d "$out/run.XXXXXX")
@@ -15,7 +18,8 @@ truncate -s 64M "$work/disk.img"
 mkfs.vfat -F 32 "$work/disk.img" >/dev/null
 printf 'sync probe\n' > "$work/content"
 mcopy -i "$work/disk.img" "$work/content" ::SYNC.TXT
-sha256sum "$work/disk.img" > "$work/before.sha256"
+before=$(host_sha256_file "$work/disk.img")
+printf '%s  %s\n' "$before" "$work/disk.img" > "$work/before.sha256"
 rc=0
 timeout "${BOOT_TIMEOUT:-12}" "${QEMU_SYSTEM_AARCH64:-qemu-system-aarch64}" \
     -machine virt -cpu cortex-a57 -m 1024M -nographic -monitor none -nodefaults \
@@ -30,5 +34,10 @@ if [ "$rc" -ne 0 ] || ! grep -Fx EL0_FSYNC_REJECTIONS_OK "$work/serial.txt" ||
     echo "EL0 fsync evidence missing (QEMU exit $rc)" >&2
     exit 1
 fi
-sha256sum -c "$work/before.sha256"
+after=$(host_sha256_file "$work/disk.img")
+if [ "$after" != "$before" ]; then
+    echo "$work/disk.img: FAILED" >&2
+    exit 1
+fi
+printf '%s: OK\n' "$work/disk.img"
 echo "PASS — EL0 fsync rejected image, reused RAM and oversized descriptors"

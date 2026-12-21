@@ -1,0 +1,213 @@
+# Purpose and audience: executable specification for web engine maintainers and page authors who drive navigation through the JS History API.
+"""
+# JS History API: go, length, structured-clone state, load-time pushState
+
+Completes the page-facing History API on top of same-document history:
+
+- `history.go(delta)` traverses `delta` entries (popstate for entries of the
+  live document); a delta that leaves the list is a no-op; `history.go(0)`
+  reloads the current entry. `history.back()` / `history.forward()` are
+  `go(-1)` / `go(1)`.
+- `history.length` follows pushState, replaceState, traversal and a later
+  pushState that drops forward entries.
+- `history.state` is a structured-clone copy of the value passed to
+  `pushState` / `replaceState`: mutating the original afterwards does not
+  change it, and a value that cannot be cloned (a function) throws
+  `DataCloneError` without adding an entry.
+- `pushState` / `replaceState` from an inline script during page load update
+  the URL without restarting the load; `DOMContentLoaded` and `load` still
+  fire exactly once.
+- `popstate` carries the state of the entry traversed to.
+"""
+
+use std.spec.step
+use std.spec.*
+
+use std.gc_async_mut.web.browser_session.{BrowserSession, BrowserResponse}
+use std.gc_async_mut.web.browser_session_loading.*
+use std.gc_async_mut.web.browser_session_runtime.*
+use std.js.types.js_types.{JsValue}
+
+fn _eval_text(session: BrowserSession, source: text) -> text:
+    match session.eval_script(source):
+        Ok(JsValue.String(v)): v
+        Ok(_): "NON_STRING"
+        Err(e): "ERR:{e}"
+
+val _APP = (
+    "<html><body><p>app</p><script>" +
+    "var log = [];" +
+    "window.addEventListener('popstate', function(e) {" +
+    "log.push(JSON.stringify(e.state) + '@' + location.pathname); });" +
+    "</script></body></html>"
+)
+
+fn _open_with_three_pushes() -> BrowserSession:
+    var session = BrowserSession.new()
+    expect(session.open_html("https://app.test/home", _APP).is_ok()).to_equal(true)
+    expect(_eval_text(session,
+        "window.marker = 'kept';" +
+        "history.pushState('a', '', '/a');" +
+        "history.pushState('b', '', '/b');" +
+        "history.pushState('c', '', '/c'); String(history.length)")).to_equal("4")
+    session
+
+describe "JS History API":
+
+    it "traverses with history.go(delta) and keeps history.length in step":
+        var session = _open_with_three_pushes()
+        expect(session.history.len()).to_equal(4)
+
+        step("go(-2): popstate with the /a state, no reload")
+        expect(_eval_text(session, "history.go(-2); 'ok'")).to_equal("ok")
+        expect(session.current_url).to_equal("https://app.test/a")
+        expect(_eval_text(session, "window.marker")).to_equal("kept")
+        expect(_eval_text(session, "log.join('|')")).to_equal("\"a\"@/a")
+        expect(_eval_text(session, "String(history.length)")).to_equal("4")
+
+        step("go(2) forward to /c")
+        expect(_eval_text(session, "history.go(2); 'ok'")).to_equal("ok")
+        expect(session.current_url).to_equal("https://app.test/c")
+        expect(_eval_text(session, "log.join('|')")).to_equal("\"a\"@/a|\"c\"@/c")
+
+        step("out-of-range deltas are no-ops: no traversal, no popstate")
+        expect(_eval_text(session, "history.go(1); history.go(-9); history.go(1000); 'ok'")).to_equal("ok")
+        expect(session.current_url).to_equal("https://app.test/c")
+        expect(_eval_text(session, "log.join('|')")).to_equal("\"a\"@/a|\"c\"@/c")
+
+        step("history.back() and history.forward() from script")
+        expect(_eval_text(session, "history.back(); 'ok'")).to_equal("ok")
+        expect(session.current_url).to_equal("https://app.test/b")
+        expect(_eval_text(session, "history.forward(); 'ok'")).to_equal("ok")
+        expect(session.current_url).to_equal("https://app.test/c")
+        expect(_eval_text(session, "log.join('|')")).to_equal(
+            "\"a\"@/a|\"c\"@/c|\"b\"@/b|\"c\"@/c"
+        )
+
+        step("replaceState keeps the length; pushState after going back drops forward entries")
+        expect(_eval_text(session, "history.replaceState('c2', ''); String(history.length)")).to_equal("4")
+        expect(_eval_text(session, "history.go(-3); 'ok'")).to_equal("ok")
+        expect(session.current_url).to_equal("https://app.test/home")
+        expect(_eval_text(session, "String(history.state)")).to_equal("null")
+        expect(_eval_text(session,
+            "history.pushState('n', '', '/n'); String(history.length)")).to_equal("2")
+        expect(session.history.len()).to_equal(2)
+
+        step("a blocked cross-origin pushState leaves the length as it was")
+        expect(_eval_text(session, "history.pushState('x', '', 'https://evil.test/x'); 'ok'")).to_equal("ok")
+        expect(session.current_url).to_equal("https://app.test/n")
+        expect(_eval_text(session, "String(history.length)")).to_equal("2")
+
+    it "reloads the current entry on history.go(0)":
+        var session = _open_with_three_pushes()
+        step("go(0) on an https entry issues a network reload of that entry")
+        expect(_eval_text(session, "history.go(0); 'ok'")).to_equal("ok")
+        val reload_request = session.take_pending_request().unwrap()
+        expect(reload_request.url).to_equal("https://app.test/c")
+
+        step("the reloaded document is a fresh runtime with the same entry list")
+        expect(session.commit_network_response(BrowserResponse.create(
+            reload_request.id, "document", reload_request.url,
+            200, "", "<html><body><p>reloaded</p></body></html>", ""
+        )).is_ok()).to_equal(true)
+        expect(session.current_url).to_equal("https://app.test/c")
+        expect(session.current_body_html).to_contain("reloaded")
+        expect(session.history.len()).to_equal(4)
+        expect(session.current_index).to_equal(3)
+        expect(_eval_text(session, "typeof window.marker")).to_equal("undefined")
+        expect(_eval_text(session, "String(history.length)")).to_equal("4")
+
+    it "stores a structured-clone copy as history.state":
+        var session = BrowserSession.new()
+        expect(session.open_html("https://app.test/home", _APP).is_ok()).to_equal(true)
+
+        step("mutating the pushed object afterwards does not change history.state")
+        expect(_eval_text(session,
+            "var st = {{ n: 1, list: [1, 2], inner: {{ k: 'v' }} }};" +
+            "history.pushState(st, '', '/x');" +
+            "st.n = 99; st.list.push(3); st.inner.k = 'changed';" +
+            "JSON.stringify(history.state)")).to_equal("{{\"n\":1,\"list\":[1,2],\"inner\":{{\"k\":\"v\"}}}}")
+        expect(_eval_text(session, "String(history.state !== st)")).to_equal("true")
+
+        step("reading history.state twice yields equal values")
+        expect(_eval_text(session,
+            "String(JSON.stringify(history.state) === JSON.stringify(history.state))")).to_equal("true")
+
+        step("replaceState copies too")
+        expect(_eval_text(session,
+            "var r = {{ id: 7 }}; history.replaceState(r, ''); r.id = 8;" +
+            "String(history.state.id)")).to_equal("7")
+
+        step("the copy survives traversal")
+        expect(_eval_text(session, "history.pushState(null, '', '/y'); history.back(); 'ok'")).to_equal("ok")
+        expect(session.current_url).to_equal("https://app.test/x")
+        expect(_eval_text(session, "JSON.stringify(history.state)")).to_equal("{{\"id\":7}}")
+        expect(_eval_text(session, "log.join('|')")).to_equal("{{\"id\":7}}@/x")
+
+        step("an uncloneable state throws DataCloneError and adds no entry")
+        expect(_eval_text(session,
+            "var err = 'none';" +
+            "try {{ history.pushState({{ f: function() {{}} }}, '', '/bad'); }} catch (e) {{ err = e.name; }}" +
+            "err + ':' + history.length + ':' + location.pathname")).to_equal("DataCloneError:3:/x")
+
+    it "applies pushState and replaceState from a load-time inline script":
+        var session = BrowserSession.new()
+        expect(session.open_html(
+            "https://app.test/boot",
+            "<html><body><p>boot-body</p><script>" +
+            "var seen = [];" +
+            "document.addEventListener('DOMContentLoaded', function() {{ seen.push('dcl:' + location.pathname); }});" +
+            "window.addEventListener('load', function() {{ seen.push('load:' + location.pathname); }});" +
+            "history.replaceState({{ boot: 1 }}, '');" +
+            "history.pushState({{ route: 'inbox' }}, '', '/inbox');" +
+            "</script></body></html>"
+        ).is_ok()).to_equal(true)
+        expect(session.has_pending_requests()).to_equal(false)
+        expect(session.is_loading).to_equal(false)
+        expect(session.current_url).to_equal("https://app.test/inbox")
+        expect(session.current_body_html).to_contain("boot-body")
+        expect(session.history.len()).to_equal(2)
+        expect(_eval_text(session, "seen.join('|')")).to_equal("dcl:/inbox|load:/inbox")
+        expect(_eval_text(session, "JSON.stringify(history.state) + ':' + history.length")).to_equal(
+            "{{\"route\":\"inbox\"}}:2"
+        )
+
+        step("back to the load entry is same-document and restores its replaced state")
+        expect(_eval_text(session, "window.marker = 'kept'; log = []; 'ok'")).to_equal("ok")
+        expect(_eval_text(session, "history.back(); 'ok'")).to_equal("ok")
+        expect(session.current_url).to_equal("https://app.test/boot")
+        expect(_eval_text(session, "window.marker")).to_equal("kept")
+        expect(_eval_text(session, "JSON.stringify(history.state)")).to_equal("{{\"boot\":1}}")
+        expect(_eval_text(session, "seen.join('|')")).to_equal("dcl:/inbox|load:/inbox")
+
+    it "keeps load-time history calls across a network script and yields to a real navigation":
+        step("inline pushState, then a network script: the load still commits the entry")
+        var session = BrowserSession.new()
+        expect(session.open_html(
+            "https://app.test/shell",
+            "<html><body><p>shell-body</p>" +
+            "<script>history.pushState({{ v: 1 }}, '', '/route');</script>" +
+            "<script src=\"https://app.test/app.js\"></script></body></html>"
+        ).is_ok()).to_equal(true)
+        val script_request = session.take_pending_request().unwrap()
+        expect(script_request.url).to_equal("https://app.test/app.js")
+        expect(session.commit_network_response(BrowserResponse.create(
+            script_request.id, "script", script_request.url,
+            200, "Content-Type: application/javascript",
+            "window.fromNet = location.pathname;", ""
+        )).is_ok()).to_equal(true)
+        expect(session.is_loading).to_equal(false)
+        expect(session.has_pending_requests()).to_equal(false)
+        expect(session.current_url).to_equal("https://app.test/route")
+        expect(session.history.len()).to_equal(2)
+        expect(_eval_text(session, "window.fromNet + ':' + history.length")).to_equal("/route:2")
+
+        step("replaceState then location.assign during load: the navigation wins")
+        var redirected = BrowserSession.new()
+        expect(redirected.open_html(
+            "https://app.test/start",
+            "<html><body><script>history.replaceState({{ s: 1 }}, '');</script>" +
+            "<script>location.assign('/login');</script></body></html>"
+        ).is_ok()).to_equal(true)
+        val login_request = redirected.take_pending_request().unwrap()
+        expect(login_request.url).to_equal("https://app.test/login")

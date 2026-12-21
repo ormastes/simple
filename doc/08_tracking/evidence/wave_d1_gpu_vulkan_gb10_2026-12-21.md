@@ -27,7 +27,7 @@ Limits: core=0x40413800402000 queue=0x3 lim=(0x10000000400,0x40000000400,0x7ffff
 vulkan_runtime_provider_amd_live_test: PASS (sync+async+readback+strided+regions)
 ```
 
-Exercises dynamic loading (`dlopen`/`dlsym`) of every required/async v1 symbol in `libsimple_vulkan_runtime_provider_v1.so` against real `libvulkan.so.1` + `nvidia_icd.json`, physical device identity/limits/FP32 queries, synchronous and async-ring SPIR-V compute dispatch (`vulkan_db_filter_u32`), strided/region/checksum readback, and clean shutdown. Note: `vulkan_runtime_provider_v1.c` is the compute/readback DSO (swapchain presentation entrypoints fail-closed by design at lines `5123-5175`); rendered-pixel output runs through the static `rt_vulkan_*` graphics/compute runtime tested in §4.
+Exercises dynamic loading (`dlopen`/`dlsym`) of every required/async v1 symbol in `libsimple_vulkan_runtime_provider_v1.so` against real `libvulkan.so.1` + `nvidia_icd.json`, physical device identity/limits/FP32 queries, synchronous and async-ring SPIR-V compute dispatch (`vulkan_db_filter_u32`), strided/region/checksum readback, and clean shutdown. Note: `vulkan_runtime_provider_v1.c` is the compute/readback DSO (swapchain presentation entrypoints fail-closed by design at lines `5123-5175`); rendered-pixel output uses the static `rt_vulkan_*` graphics/compute runtime. Section 4 records the interpreter spec results and their conditional paths.
 
 ### 2b. Multi-Threaded Consecutive-Frame Pool & Resource Parity Probe (`vk_mt_pool_probe`, 4 pthreads × 4 frames)
 
@@ -54,17 +54,19 @@ Command: `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/nvidia_icd.json SIMPLE_LIB=sr
 | `test/01_unit/lib/nogc_sync_mut/gpu/engine2d/simd_span_batch_execute_spec.spl` | `4/4 PASS` |
 | `test/01_unit/lib/gc_async_mut/gpu/engine2d/vulkan_session_device_metadata_spec.spl` | `2/2 PASS` |
 
-## 4. Live Rendered-Output Parity, Batching & Session/Shutdown Leak Specs (5/5 passing specs, 56/56 tests PASS)
+## 4. Rendering, Batching, Teardown and Shutdown Specs (5/5 passing specs, 56/56 tests PASS)
 
 Command: `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/nvidia_icd.json SIMPLE_LIB=src bin/local/simple test ... --no-db --mode=interpreter`
 
 | Spec | Result | Notes |
 | --- | --- | --- |
-| `test/02_integration/rendering/engine2d_cpu_vulkan_parity_spec.spl` | `3/3 PASS` | Rendered pixel parity between CPU & live GB10 Vulkan (`clear`, `draw_rect_filled`, `draw_rect`, `draw_line`, `draw_circle`) |
-| `test/01_unit/lib/gc_async_mut/gpu/engine2d/backend_vulkan_drawing_spec.spl` | `44/44 PASS` | Includes real-device damaged-pixel refresh, disjoint region refresh, unit lines, scaled image clipping, multi-image frame batch fence |
-| `test/02_integration/rendering/vulkan_engine2d_batch_live_spec.spl` | `1/1 PASS` | 3 primitive dispatches batched into 1 accepted submit at readback |
+| `test/02_integration/rendering/engine2d_cpu_vulkan_parity_spec.spl` | `3/3 PASS` | CPU determinism, software-vs-CPU primitive pixel parity, and construction of a zero-size Vulkan backend object. This spec renders the tested scene through CPU and software backends. |
+| `test/01_unit/lib/gc_async_mut/gpu/engine2d/backend_vulkan_drawing_spec.spl` | `44/44 PASS` | Includes damaged-pixel refresh, disjoint regions, unit lines, scaled image clipping and multi-image frame fencing. The corresponding device assertions run when initialization succeeds. The spec also checks structured failure paths. |
+| `test/02_integration/rendering/vulkan_engine2d_batch_live_spec.spl` | `1/1 PASS` | When strict Vulkan initialization succeeds, the spec requires three primitive dispatches to produce one accepted submit and checks device-sourced readback pixels. It also passes on a structured initialization refusal with a fallback reason. |
 | `test/01_unit/lib/gpu/engine2d/vulkan_session_release_teardown_spec.spl` | `7/7 PASS` | Strict session teardown, refcounting, and post-release refusal |
 | `test/03_system/gpu/engine2d/vulkan_session_shutdown_leak_spec.spl` | `1/1 PASS` | 16 consecutive `VulkanSession` compute/readback/destroy/release cycles + 6 full `vulkan_sffi_init`/`shutdown` cycles on live GB10: `vk_leak_fds baseline=38 after_sessions=38`, `vk_leak_fds shutdown_baseline=28 after_shutdowns=28` (0 FD leak, exact readback `[0xE5, 0x46, 0x5D, 0x87]`) |
+
+The drawing and batching pass counts do not identify which conditional branches ran. This record has no branch-level device receipt for those rows. The C provider result in §2a and the shutdown row’s recorded readback and file-descriptor counts carry their own evidence.
 
 Separate unrelated finding observed during the same run (not part of `engine2d_simd_gpu_layer_audit_2026-08-08`):
 - `test/02_integration/rendering/vulkan_compiler_fill_rect_live_spec.spl`: `0/1 FAIL` (`CompileError: Vulkan SPIR-V currently supports only if-without-else control flow`, phase `backend (vulkan)`).
