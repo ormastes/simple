@@ -1,0 +1,419 @@
+#!/bin/sh
+# localize-windows-compiler-backfill.shs
+#
+# Produce a manifest-only COFF compiler backfill capsule archive
+# (`libsimple_compiler_backfill.a`) for Windows Stage 4 linking.
+#
+# Because lld has no COFF `-r`, this producer uses GNU binutils `ld -r` with
+# explicit `-u <sym>` roots (omitting `--gc-sections`, which corrupts COFF
+# COMDAT/associative sections under GNU ld and causes `ld.lld` to fail with
+# "should not refer to special section 0") to merge the raw Cargo staticlib
+# (with `*.dll` import-library stubs stripped), then GNU `objcopy
+# --keep-global-symbols` to localize every non-manifest global symbol, then
+# repacks a deterministic single-object archive and fail-closes unless the
+# resulting symbol table and section headers satisfy the exact
+# `stage4_symbol_closure.spl` Option B contract. Final `ld.lld` performs
+# dead-stripping at Stage 4 link time.
+#
+# Usage:
+#   sh scripts/bootstrap/localize-windows-compiler-backfill.shs <raw_archive> <output_archive>
+#
+# Optional environment overrides:
+#   BACKFILL_NM       path to llvm-nm / nm
+#   BACKFILL_AR       path to llvm-ar / ar
+#   BACKFILL_OBJDUMP  path to llvm-objdump / objdump
+#   BACKFILL_GNU_LD   path to GNU COFF ld (must report "GNU ld" in --version)
+#   BACKFILL_OBJCOPY  path to GNU COFF objcopy (must report "GNU objcopy" in --version)
+
+set -eu
+
+if [ "$#" -ne 2 ]; then
+    echo "usage: $0 <raw_archive> <output_archive>" >&2
+    exit 2
+fi
+
+raw_archive=$1
+output_archive=$2
+
+if [ -z "$raw_archive" ] || [ -z "$output_archive" ]; then
+    echo "error: raw_archive and output_archive must be non-empty" >&2
+    exit 2
+fi
+if [ ! -f "$raw_archive" ]; then
+    echo "error: raw compiler backfill archive not found: $raw_archive" >&2
+    exit 1
+fi
+
+find_first_tool() {
+    _old_ifs=$IFS
+    IFS=:
+    for _name in "$@"; do
+        for _dir in $PATH; do
+            [ -n "$_dir" ] || _dir=.
+            for _ext in "" ".exe"; do
+                _p="$_dir/$_name$_ext"
+                if [ -f "$_p" ] && [ -x "$_p" ] && "$_p" --version >/dev/null 2>&1; then
+                    IFS=$_old_ifs
+                    printf '%s\n' "$_p"
+                    return 0
+                fi
+            done
+        done
+    done
+    IFS=$_old_ifs
+    return 1
+}
+
+require_runnable_tool() {
+    _label=$1
+    _path=$2
+    if ! "$_path" --version >/dev/null 2>&1; then
+        echo "error: $_label is not runnable (--version failed): $_path" >&2
+        exit 1
+    fi
+}
+
+find_gnu_tool() {
+    _needle=$1
+    shift
+    _old_ifs=$IFS
+    IFS=:
+    for _dir in $PATH; do
+        [ -n "$_dir" ] || _dir=.
+        for _name in "$@"; do
+            for _ext in "" ".exe"; do
+                _p="$_dir/$_name$_ext"
+                if [ -f "$_p" ] && [ -x "$_p" ]; then
+                    _ver=$("$_p" --version 2>/dev/null | head -n 1 || true)
+                    case "$_ver" in
+                        *llvm*|*LLVM*|*LLD*|*lld*) ;;
+                        "$_needle"*)
+                            IFS=$_old_ifs
+                            printf '%s\n' "$_p"
+                            return 0
+                            ;;
+                    esac
+                fi
+            done
+        done
+    done
+    IFS=$_old_ifs
+    return 1
+}
+
+nm_tool=${BACKFILL_NM:-}
+if [ -z "$nm_tool" ]; then
+    nm_tool=$(find_first_tool llvm-nm nm) || {
+        echo "error: runnable llvm-nm or nm is required" >&2
+        exit 1
+    }
+else
+    require_runnable_tool BACKFILL_NM "$nm_tool"
+fi
+
+ar_tool=${BACKFILL_AR:-}
+if [ -z "$ar_tool" ]; then
+    ar_tool=$(find_first_tool llvm-ar ar) || {
+        echo "error: runnable llvm-ar or ar is required" >&2
+        exit 1
+    }
+else
+    require_runnable_tool BACKFILL_AR "$ar_tool"
+fi
+
+objdump_tool=${BACKFILL_OBJDUMP:-}
+if [ -z "$objdump_tool" ]; then
+    objdump_tool=$(find_first_tool llvm-objdump objdump) || {
+        echo "error: runnable llvm-objdump or objdump is required" >&2
+        exit 1
+    }
+else
+    require_runnable_tool BACKFILL_OBJDUMP "$objdump_tool"
+fi
+
+ld_tool=${BACKFILL_GNU_LD:-}
+if [ -z "$ld_tool" ]; then
+    ld_tool=$(find_gnu_tool "GNU ld" x86_64-w64-mingw32-ld ld.bfd ld) || {
+        echo "error: GNU COFF ld is required on PATH (lld has no COFF -r)" >&2
+        exit 1
+    }
+else
+    _ld_ver=$("$ld_tool" --version 2>/dev/null | head -n 1 || true)
+    case "$_ld_ver" in
+        *llvm*|*LLVM*|*LLD*|*lld*)
+            echo "error: BACKFILL_GNU_LD must be GNU binutils ld (not lld/llvm), got: $_ld_ver" >&2
+            exit 1
+            ;;
+        "GNU ld"*) ;;
+        *)
+            echo "error: BACKFILL_GNU_LD must be GNU ld, got: $_ld_ver" >&2
+            exit 1
+            ;;
+    esac
+fi
+
+objcopy_tool=${BACKFILL_OBJCOPY:-}
+if [ -z "$objcopy_tool" ]; then
+    objcopy_tool=$(find_gnu_tool "GNU objcopy" x86_64-w64-mingw32-objcopy objcopy) || {
+        echo "error: GNU COFF objcopy is required on PATH" >&2
+        exit 1
+    }
+else
+    _oc_ver=$("$objcopy_tool" --version 2>/dev/null | head -n 1 || true)
+    case "$_oc_ver" in
+        *llvm*|*LLVM*)
+            echo "error: BACKFILL_OBJCOPY must be GNU binutils objcopy (not llvm-objcopy), got: $_oc_ver" >&2
+            exit 1
+            ;;
+        "GNU objcopy"*) ;;
+        *)
+            echo "error: BACKFILL_OBJCOPY must be GNU objcopy, got: $_oc_ver" >&2
+            exit 1
+            ;;
+    esac
+fi
+
+out_dir=$(dirname -- "$output_archive")
+mkdir -p "$out_dir"
+
+work_dir=$(mktemp -d "${out_dir}/.backfill-localize.XXXXXX")
+cleanup() {
+    rm -rf "$work_dir"
+}
+trap cleanup EXIT INT TERM
+
+raw_nm="$work_dir/raw.nm"
+keep_syms="$work_dir/keep.syms"
+raw_keep_syms="$work_dir/raw_keep.syms"
+merged_obj="$work_dir/merged.o"
+local_obj="$work_dir/local.o"
+capsule_ar="$work_dir/capsule.a"
+cap_nm="$work_dir/capsule.nm"
+cap_keep_syms="$work_dir/capsule_keep.syms"
+cap_sections="$work_dir/capsule.sections"
+
+"$nm_tool" -g -p "$raw_archive" > "$raw_nm.raw"
+tr -d '\r' < "$raw_nm.raw" > "$raw_nm"
+
+# Match stage4_derive_compiler_backfill_manifest / stage4_provider_symbol in
+# src/compiler/70.backend/backend/stage4_symbol_closure.spl for coff-mingw.
+derive_manifest() {
+    _nm_file=$1
+    _out_canon=$2
+    _out_raw=$3
+    _disallow_any_rt_undef=${4:-0}
+    awk -v out_canon="$_out_canon" -v out_raw="$_out_raw" -v disallow_any_rt_undef="$_disallow_any_rt_undef" '
+        function canon(s,    u) {
+            if (index(s, "__imp_") == 1) {
+                s = substr(s, 7)
+            }
+            if (index(s, "___") == 1) {
+                s = substr(s, 2)
+            } else if (index(s, "_") == 1 && index(s, "__") != 1 && length(s) > 1) {
+                u = substr(s, 2)
+                if (index(u, "rt_") == 1 || index(u, "spl_") == 1 || index(u, "__simple_") == 1) {
+                    s = u
+                }
+            }
+            return s
+        }
+        function is_manifest(s) {
+            return (index(s, "rt_cranelift_") == 1 ||
+                s == "spl_cranelift_new_aot_module_config_v2" ||
+                s == "spl_cranelift_aot_isa_feature_v2" ||
+                s == "spl_cranelift_aot_opt_level_v2")
+        }
+        {
+            sub(/\r$/, "")
+            if (NF != 2 && NF != 3) next
+            tidx = (NF == 3) ? 2 : 1
+            tc = $tidx
+            if (length(tc) != 1) next
+            raw = $NF
+            sym = canon(raw)
+            if (tc == "U" || tc == "w" || tc == "v") {
+                if (index(sym, "rt_") == 1 || index(sym, "spl_") == 1) {
+                    rt_undef[sym] = 1
+                }
+            } else {
+                if (index(sym, "rt_") == 1 || index(sym, "spl_") == 1) {
+                    rt_def[sym] = 1
+                }
+                if (is_manifest(sym)) {
+                    def_count[sym]++
+                    raw_for[sym] = raw
+                    if (index(sym, "rt_cranelift_") == 1) {
+                        has_cranelift = 1
+                    }
+                }
+            }
+        }
+        END {
+            if (!has_cranelift) {
+                print "error: compiler backfill defines no rt_cranelift_* symbols" > "/dev/stderr"
+                exit 1
+            }
+            if (("rt_cranelift_module_new" in def_count) || ("rt_cranelift_emit_object" in def_count)) {
+                print "error: compiler backfill retains an excluded compatibility wrapper" > "/dev/stderr"
+                exit 1
+            }
+            for (s in def_count) {
+                if (def_count[s] != 1) {
+                    print "error: compiler backfill export defined " def_count[s] " times: " s > "/dev/stderr"
+                    exit 1
+                }
+            }
+            for (s in rt_def) {
+                if (!(s in def_count)) {
+                    print "error: compiler backfill defines non-manifest runtime symbol: " s > "/dev/stderr"
+                    exit 1
+                }
+            }
+            for (s in rt_undef) {
+                if (disallow_any_rt_undef == 1 || !(s in def_count)) {
+                    print "error: compiler backfill has forbidden runtime dependency: " s > "/dev/stderr"
+                    exit 1
+                }
+            }
+            for (s in def_count) {
+                print s > out_canon
+                print raw_for[s] > out_raw
+            }
+            close(out_canon)
+            close(out_raw)
+        }
+    ' "$_nm_file"
+}
+
+derive_manifest "$raw_nm" "$keep_syms.unsorted" "$raw_keep_syms.unsorted"
+LC_ALL=C sort -u "$keep_syms.unsorted" > "$keep_syms"
+LC_ALL=C sort -u "$raw_keep_syms.unsorted" > "$raw_keep_syms"
+
+keep_count=$(wc -l < "$raw_keep_syms" | tr -d ' \r\t')
+if [ "$keep_count" -le 0 ]; then
+    echo "error: derived compiler backfill manifest is empty" >&2
+    exit 1
+fi
+
+# Strip any COFF import-library members (*.dll, such as bcryptprimitives.dll
+# short-import / .idata$ stubs bundled by Rust std on windows-gnullvm) before
+# running GNU ld -r so .idata$ sections are never merged into a relocatable .o.
+objects_only="$work_dir/objects_only.a"
+cp "$raw_archive" "$objects_only"
+stripped_dll=0
+while IFS= read -r _member || [ -n "$_member" ]; do
+    _member=$(printf '%s' "$_member" | tr -d '\r')
+    case "$_member" in
+        *.dll|*.DLL)
+            "$ar_tool" d "$objects_only" "$_member"
+            stripped_dll=1
+            ;;
+    esac
+done <<EOF
+$("$ar_tool" t "$objects_only")
+EOF
+if [ "$stripped_dll" -eq 1 ]; then
+    "$ar_tool" s "$objects_only"
+    remaining_dll=$("$ar_tool" t "$objects_only" | tr -d '\r' | awk '/\.(dll|DLL)$/{print; exit}' || true)
+    if [ -n "$remaining_dll" ]; then
+        echo "error: failed to strip COFF import-library member: $remaining_dll" >&2
+        exit 1
+    fi
+fi
+
+# Build ld -r argument list with explicit -u roots. Intentionally omit
+# --gc-sections because GNU binutils ld -r --gc-sections corrupts COFF
+# COMDAT/associative sections (emitting special section 0 refs rejected by
+# ld.lld); objcopy --keep-global-symbols enforces the exact manifest ABI and
+# final ld.lld dead-strips unused sections at Stage 4 link time.
+set -- -r
+while IFS= read -r _sym || [ -n "$_sym" ]; do
+    [ -n "$_sym" ] || continue
+    set -- "$@" -u "$_sym"
+done < "$raw_keep_syms"
+
+"$ld_tool" "$@" "$objects_only" -o "$merged_obj"
+
+# Localize every global symbol not in the exact manifest list.
+"$objcopy_tool" "--keep-global-symbols=$raw_keep_syms" "$merged_obj" "$local_obj"
+
+# Pack a deterministic single-object archive.
+"$ar_tool" rcsD "$capsule_ar" "$local_obj"
+
+# Post-check 1: capsule defined globals match the derived manifest 1:1 with
+# zero non-manifest globals and zero undefined rt_*/spl_* symbols.
+"$nm_tool" -g -p "$capsule_ar" > "$cap_nm.raw"
+tr -d '\r' < "$cap_nm.raw" > "$cap_nm"
+derive_manifest "$cap_nm" "$cap_keep_syms.unsorted" "$work_dir/cap_raw_keep.unsorted" 1
+LC_ALL=C sort -u "$cap_keep_syms.unsorted" > "$cap_keep_syms"
+
+if ! cmp -s "$keep_syms" "$cap_keep_syms"; then
+    echo "error: localized capsule manifest differs from raw derived manifest" >&2
+    diff -u "$keep_syms" "$cap_keep_syms" >&2 || true
+    exit 1
+fi
+
+non_manifest_file="$work_dir/non_manifest.txt"
+awk -v keep_file="$raw_keep_syms" '
+    BEGIN {
+        while ((getline line < keep_file) > 0) {
+            if (line != "") allowed[line] = 1
+        }
+        close(keep_file)
+    }
+    {
+        if (NF != 2 && NF != 3) next
+        tidx = (NF == 3) ? 2 : 1
+        tc = $tidx
+        if (length(tc) != 1) next
+        if (tc == "U" || tc == "w" || tc == "v") next
+        raw = $NF
+        if (!(raw in allowed)) {
+            print raw
+        }
+    }
+' "$cap_nm" > "$non_manifest_file"
+
+if [ -s "$non_manifest_file" ]; then
+    echo "error: localized capsule retains non-manifest global definition(s):" >&2
+    head -n 20 "$non_manifest_file" >&2
+    exit 1
+fi
+
+# Post-check 2: reject forbidden constructor/destructor sections matching
+# stage4_forbidden_archive_sections in stage4_symbol_closure.spl.
+"$objdump_tool" -h "$capsule_ar" > "$cap_sections.raw"
+tr -d '\r' < "$cap_sections.raw" > "$cap_sections"
+if [ ! -s "$cap_sections" ]; then
+    echo "error: empty section header scan for $capsule_ar" >&2
+    exit 1
+fi
+
+forbidden_hit=$(awk '
+    {
+        if (index($0, ".preinit_array") > 0 ||
+            index($0, ".init_array") > 0 ||
+            index($0, ".ctors") > 0 ||
+            index($0, ".fini_array") > 0 ||
+            index($0, ".dtors") > 0 ||
+            index($0, "__mod_init_func") > 0 ||
+            index($0, "__mod_term_func") > 0 ||
+            index($0, ".CRT$XI") > 0 ||
+            index($0, ".CRT$XC") > 0 ||
+            index($0, ".CRT$XP") > 0 ||
+            index($0, ".CRT$XT") > 0 ||
+            index($0, ".CRT$XL") > 0 ||
+            index($0, ".idata$") > 0) {
+            print $0
+            exit
+        }
+    }
+' "$cap_sections")
+
+if [ -n "$forbidden_hit" ]; then
+    echo "error: localized capsule retains forbidden initializer/finalizer section: $forbidden_hit" >&2
+    exit 1
+fi
+
+mv -f "$capsule_ar" "$output_archive"
+echo "PASS — localized Windows compiler backfill capsule ($keep_count manifest exports, 0 non-manifest globals, 0 forbidden sections): $output_archive"
