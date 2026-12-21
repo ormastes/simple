@@ -14023,6 +14023,31 @@ int64_t rt_array_bytes_basis_ptr(SplArray* a) {
 #define SPL_ARRAY_OWNER_WEAK
 #endif
 
+static RtCoreArray* rt_core_checked_i64_array(int64_t value) {
+    RtCoreArray* array = rt_core_as_registered_array(value);
+    if (!array || (array->flags & (RT_CORE_ARRAY_FLAG_BYTES | RT_CORE_ARRAY_FLAG_U64_PACKED |
+                                   RT_CORE_ARRAY_FLAG_TUPLE))) return NULL;
+    const int64_t* items = (const int64_t*)array->data;
+    if (array->len > 0 && !items) return NULL;
+    for (int64_t i = 0; i < array->len; ++i) {
+        if (!rt_core_is_int(items[i])) return NULL;
+    }
+    return array;
+}
+
+SPL_ARRAY_OWNER_WEAK int64_t rt_array_i64_validate(int64_t value) {
+    RtCoreArray* array = rt_core_checked_i64_array(value);
+    return array ? array->len : -22;
+}
+
+SPL_ARRAY_OWNER_WEAK int64_t rt_array_i64_copy_checked(int64_t value, int64_t* out, int64_t capacity) {
+    RtCoreArray* array = rt_core_checked_i64_array(value);
+    if (!array || capacity < array->len || (array->len > 0 && !out)) return -22;
+    const int64_t* items = (const int64_t*)array->data;
+    for (int64_t i = 0; i < array->len; ++i) out[i] = rt_core_as_int(items[i]);
+    return array->len;
+}
+
 static int64_t rt_core_array_bytes_validate(int64_t value) {
     RtCoreArray* array = rt_core_as_registered_array(value);
     if (!array || array->len < 0) return -22;

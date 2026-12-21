@@ -3,11 +3,11 @@
 
 use std.common.processing.processing_ir.{
     ProcessingIr,
-    processing_ir_cpu_execute,
-    processing_ir_validate
+    processing_ir_cpu_execute
 }
 use std.common.processing.backend_contract.{ProcessingBackendTarget}
 use std.gc_async_mut.processing.cuda_drawing_translation.{translate_cuda_drawing_access}
+use std.gc_async_mut.processing.directx_hlsl_backend.{prepare_directx12_rect_dispatch}
 use std.common.crypto.sha256.{sha256_text, sha256_u8_hex}
 use std.nogc_sync_mut.env.platform.{is_windows}
 use std.nogc_sync_mut.io.env_ops.{env_get}
@@ -119,7 +119,7 @@ fn _extract_kv_field(line: text, key: text) -> text:
     val idx_opt = line.index_of(prefix)
     if not idx_opt.?:
         return ""
-    val start = idx_opt.unwrap() + prefix.len()
+    val start = idx_opt.unwrap() + prefix.byte_len()
     val rest = line.substring(start)
     # adapter_name can contain spaces before " adapter_identity="
     if key == "adapter_name":
@@ -137,9 +137,9 @@ fn _parse_i64_or(s: text, fallback: i64) -> i64:
     s.to_int()
 
 fn run_cuda_directx_hlsl_d3d12_readback(ir: ProcessingIr, evidence_dir: text) -> DirectX12ProcessingEvidence:
-    val ir_val = processing_ir_validate(ir)
-    if not ir_val.valid:
-        return _d3d12_proc_fail(ir_val.reason)
+    val dispatch = match prepare_directx12_rect_dispatch(ir):
+        case Ok(prepared): prepared
+        case Err(reason): return _d3d12_proc_fail(reason)
     val artifact = translate_cuda_drawing_access(ir, ProcessingBackendTarget.DirectXHlsl)
     if not artifact.valid:
         return _d3d12_proc_fail(artifact.reason)
@@ -176,22 +176,12 @@ fn run_cuda_directx_hlsl_d3d12_readback(ir: ProcessingIr, evidence_dir: text) ->
         return _d3d12_proc_fail("dxil-empty")
     val dxil_sha256 = sha256_u8_hex(dxil_bytes)
 
-    val (probe_out, probe_err, probe_rc) = process_run(
-        probe_bin,
-        [
-            dxil_path,
-            "{ir.width}",
-            "{ir.height}",
-            "{ir.stride}",
-            "{ir.x}",
-            "{ir.y}",
-            "{ir.rect_width}",
-            "{ir.rect_height}",
-            "{ir.value}",
-            raw_path,
-            image_path
-        ]
-    )
+    var probe_args = [dxil_path]
+    for word in dispatch.constant_words:
+        probe_args.push("{word}")
+    probe_args.push(raw_path)
+    probe_args.push(image_path)
+    val (probe_out, probe_err, probe_rc) = process_run(probe_bin, probe_args)
     if probe_rc != 0:
         return _d3d12_proc_fail("d3d12-probe-failed:{probe_rc}:{probe_err}{probe_out}")
 
