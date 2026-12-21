@@ -15,6 +15,8 @@ QUEUE_MODE=""
 QUEUE_INPUT=""
 HYDRATE_QUEUE_GRAPH=0
 J03_EXPORT=""
+WORKSPACE_RECEIPT_SHA256=""
+READER_GIT_SHA256=""
 . "$(dirname "$0")/trace-queue-anchors.shs"
 
 usage() {
@@ -35,6 +37,8 @@ Options:
   --selftest-j03-export DIR  Publish the combined Git fixture in fresh DIR/ready
   --feature-path-references COMMIT TREE DECLARATION
                          Read literal feature paths from one pinned Git blob
+  --workspace-receipt-sha256 SHA --reader-git-sha256 SHA
+                         Allow a private materializer ready/repo.git as --repo
   -h, --help             Show this help
 EOF
 }
@@ -353,6 +357,80 @@ feature_path_references() {
     ' "$2"
 }
 
+# A materialized checkout is data-only. The operator must keep the ready
+# directory private and unchanged and obtain its receipt pin from the trusted materializer.
+verify_feature_workspace() {
+    case "$WORKSPACE_RECEIPT_SHA256" in
+        *[!0-9a-f]*) fail_observation 'expected the trusted workspace receipt SHA-256' ;;
+    esac
+    [ "${#WORKSPACE_RECEIPT_SHA256}" -eq 64 ] || fail_observation 'expected the trusted workspace receipt SHA-256'
+    case "$_root" in */ready/repo.git) ;; *) fail_observation 'expected the materializer ready/repo.git layout' ;; esac
+    _workspace=${_root%/repo.git}
+    _receipt="$_workspace/workspace.sdn"
+    _snapshot="$_workspace/snapshot.sdn"
+    for _file in "$_receipt" "$_snapshot"; do
+        [ -f "$_file" ] && [ ! -L "$_file" ] || fail_observation 'materializer identity file is not regular'
+        [ "$(wc -c < "$_file")" -le 65536 ] || fail_observation 'materializer identity file exceeds its bound'
+    done
+
+    [ "$(host_sha256_file "$_receipt")" = "$WORKSPACE_RECEIPT_SHA256" ] ||
+        fail_observation 'workspace receipt digest differs'
+    _identities=$(awk '
+        function digest(key, width,    prefix, bytes) {
+            prefix = "  " key ": \""
+            if (index($0, prefix) != 1 || substr($0, length($0), 1) != "\"") exit 2
+            bytes = substr($0, length(prefix) + 1, length($0) - length(prefix) - 1)
+            if (length(bytes) != width || bytes !~ /^[0-9a-f]+$/) exit 2
+            return bytes
+        }
+        NR == 1 && $0 != "release_pr_workspace:" { exit 2 }
+        NR == 2 && $0 != "  schema: simple-release-pr-workspace-v1" { exit 2 }
+        NR == 3 && $0 != "  scope: git-data-only" { exit 2 }
+        NR == 4 && $0 != "  execution: none" { exit 2 }
+        NR == 5 { print digest("candidate_sha", 40) }
+        NR == 6 { print digest("tree_sha", 40) }
+        NR == 7 { print digest("base_sha", 40) }
+        NR == 8 { print digest("head_sha", 40) }
+        NR == 9 { print digest("snapshot_sha256", 64) }
+        NR == 10 { ignored = digest("pack_sha256", 64) }
+        NR == 11 { ignored = digest("git_sha256", 64) }
+        END { if (NR != 11) exit 2 }
+    ' "$_receipt") || fail_observation 'invalid materializer workspace receipt'
+    # Every parsed word is a fixed-width lowercase hex digest.
+    set -- $_identities
+    [ "$#" -eq 5 ] || fail_observation 'incomplete materializer identities'
+    [ "$(host_sha256_file "$_snapshot")" = "$5" ] ||
+        fail_observation 'materialized candidate identity digest differs'
+    [ "$(host_sha256_file "$_receipt")" = "$WORKSPACE_RECEIPT_SHA256" ] ||
+        fail_observation 'workspace receipt changed while reading'
+
+    case "$OBSERVATION_COMMIT" in
+        "$1") [ "$OBSERVATION_TREE" = "$2" ] || fail_observation 'candidate tree differs from the workspace receipt' ;;
+        "$3") ;;
+        *) fail_observation 'observation commit is outside the materialized candidate and base' ;;
+    esac
+    _workspace_head=$(observation_git rev-parse --verify HEAD) ||
+        fail_observation 'materialized candidate has no HEAD'
+    [ "$_workspace_head" = "$1" ] || fail_observation 'bare HEAD differs from the materialized candidate'
+    _candidate_size=$(observation_git cat-file -s "$1") ||
+        fail_observation 'cannot read materialized candidate size'
+    [ "$_candidate_size" -le 65536 ] || fail_observation 'materialized candidate commit exceeds 65536 bytes'
+    _candidate_header=$(observation_git cat-file -p "$1") ||
+        fail_observation 'cannot read materialized candidate'
+    _candidate_ancestry=$(printf '%s\n' "$_candidate_header" | sed -n '/^$/q; /^tree /p; /^parent /p')
+    [ "$_candidate_ancestry" = "$(printf 'tree %s\nparent %s\nparent %s' "$2" "$3" "$4")" ] ||
+        fail_observation 'materialized candidate tree or ordered parents differ'
+
+    _remotes=$(observation_git remote) || fail_observation 'cannot inspect materializer remote state'
+    [ -z "$_remotes" ] && [ ! -e "$_root/hooks" ] && [ ! -L "$_root/hooks" ] ||
+        fail_observation 'materialized repository has remotes or hooks'
+    for _promisor in "$_root"/objects/pack/*.promisor; do
+        if [ -e "$_promisor" ] || [ -L "$_promisor" ]; then
+            fail_observation 'materialized repository has a promisor pack'
+        fi
+    done
+}
+
 observe_feature_path_references() (
     fail_observation() {
         printf 'trace-enforce-gate: %s\n' "$1" >&2
@@ -362,6 +440,14 @@ observe_feature_path_references() (
         GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS
     export GIT_NO_REPLACE_OBJECTS=1 GIT_NO_LAZY_FETCH=1
     export LC_ALL=C
+    observation_git() {
+        if [ -n "$_observation_git_dir" ]; then
+            "$_reader_git" --git-dir="$_observation_git_dir" -c protocol.allow=never "$@"
+        else
+            git "$@"
+        fi
+    }
+    _observation_git_dir=""
     case "$OBSERVATION_COMMIT:$OBSERVATION_TREE" in
         *[!0-9a-f:]*) fail_observation 'expected exact lowercase commit and tree object IDs' ;;
     esac
@@ -378,20 +464,51 @@ observe_feature_path_references() (
         .sdn|*[!a-zA-Z0-9_.-]*) fail_observation 'expected a direct feature declaration file' ;;
     esac
 
+    if [ -n "$WORKSPACE_RECEIPT_SHA256" ]; then
+        unset GIT_EXEC_PATH GIT_CONFIG GIT_CONFIG_SYSTEM
+        export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+        _observer_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P) ||
+            fail_observation 'cannot locate the trusted host facade'
+        . "$_observer_dir/../lib/host.shs" || fail_observation 'cannot read the trusted host facade'
+    fi
     _root=$(CDPATH= cd -- "$REPO_DIR" && pwd -P) || fail_observation 'cannot open repository'
     cd -- "$_root" || fail_observation 'cannot open repository root'
-    _top=$(git rev-parse --show-toplevel) || fail_observation 'could not identify Git worktree'
-    [ "$(CDPATH= cd -- "$_top" && pwd -P)" = "$_root" ] || fail_observation 'expected the physical Git worktree root'
-    _alternates=$(git rev-parse --git-path objects/info/alternates) || fail_observation 'cannot inspect Git object view'
-    if [ -e "$_alternates" ] || [ -L "$_alternates" ]; then fail_observation 'repository uses alternate Git objects'; fi
+    if [ -n "$WORKSPACE_RECEIPT_SHA256" ]; then
+        _observation_git_dir="$_root"
+        case "$READER_GIT_SHA256" in *[!0-9a-f]*) fail_observation 'expected the trusted Git reader SHA-256' ;; esac
+        [ "${#READER_GIT_SHA256}" -eq 64 ] || fail_observation 'expected the trusted Git reader SHA-256'
+        _reader_git=$(command -v git) || fail_observation 'cannot find Git reader'
+        case "$_reader_git" in /*|[A-Za-z]:/*) ;; *) fail_observation 'Git reader is not a filesystem executable' ;; esac
+        if [ ! -f "$_reader_git" ] && [ -f "$_reader_git.exe" ]; then _reader_git="$_reader_git.exe"; fi
+        [ -f "$_reader_git" ] && [ -x "$_reader_git" ] &&
+            [ "$(host_sha256_file "$_reader_git")" = "$READER_GIT_SHA256" ] ||
+            fail_observation 'Git reader executable digest differs'
+        _bare_config=$(observation_git config --local --no-includes --list) ||
+            fail_observation 'cannot inspect materializer repository configuration'
+        printf '%s\n' "$_bare_config" | awk '
+            /^(core[.]repositoryformatversion=0|core[.]bare=true|core[.]filemode=(true|false)|core[.]ignorecase=(true|false)|core[.]symlinks=(true|false))$/ { next }
+            { exit 2 }
+        ' || fail_observation 'materialized repository has unexpected local configuration'
+        [ "$(observation_git rev-parse --is-bare-repository)" = true ] ||
+            fail_observation 'workspace receipt requires a bare repository'
+    else
+        _top=$(observation_git rev-parse --show-toplevel) || fail_observation 'could not identify Git worktree'
+        [ "$(CDPATH= cd -- "$_top" && pwd -P)" = "$_root" ] || fail_observation 'expected the physical Git worktree root'
+    fi
+    for _alternate_name in alternates http-alternates; do
+        _alternate=$(observation_git rev-parse --git-path "objects/info/$_alternate_name") ||
+            fail_observation 'cannot inspect Git object view'
+        if [ -e "$_alternate" ] || [ -L "$_alternate" ]; then fail_observation 'repository uses alternate Git objects'; fi
+    done
+    if [ -n "$WORKSPACE_RECEIPT_SHA256" ]; then verify_feature_workspace; fi
 
-    _commit=$(git rev-parse --verify --end-of-options "$OBSERVATION_COMMIT^{commit}") ||
+    _commit=$(observation_git rev-parse --verify --end-of-options "$OBSERVATION_COMMIT^{commit}") ||
         fail_observation 'cannot read exact commit'
     [ "$_commit" = "$OBSERVATION_COMMIT" ] || fail_observation 'expected an exact commit object'
-    _tree=$(git rev-parse --verify --end-of-options "$_commit^{tree}") ||
+    _tree=$(observation_git rev-parse --verify --end-of-options "$_commit^{tree}") ||
         fail_observation 'cannot read exact commit tree'
     [ "$_tree" = "$OBSERVATION_TREE" ] || fail_observation 'commit tree differs from the supplied tree'
-    _entry=$(git ls-tree "$_tree" -- ":(literal)$OBSERVATION_SOURCE") ||
+    _entry=$(observation_git ls-tree "$_tree" -- ":(literal)$OBSERVATION_SOURCE") ||
         fail_observation 'cannot inspect feature declaration'
     _blob=$(printf '%s\n' "$_entry" | awk -F '\t' -v source="$OBSERVATION_SOURCE" '
         $2 == source {
@@ -399,12 +516,12 @@ observe_feature_path_references() (
             if ((entry[1] == "100644" || entry[1] == "100755") && entry[2] == "blob") print entry[3]
         }')
     case "$_blob" in ''|*[!0-9a-f]*) fail_observation 'feature declaration is not a regular tracked blob' ;; esac
-    _size=$(git cat-file -s "$_blob") || fail_observation 'cannot read feature declaration size'
+    _size=$(observation_git cat-file -s "$_blob") || fail_observation 'cannot read feature declaration size'
     [ "$_size" -le 65536 ] || fail_observation 'feature declaration exceeds 65536 bytes'
     _obs_tmp=$(mktemp -d) || fail_observation 'cannot allocate feature observation scratch'
     trap 'rm -rf "$_obs_tmp"' EXIT
-    git cat-file blob "$_blob" > "$_obs_tmp/source" || fail_observation 'cannot read feature declaration blob'
-    _actual=$(git hash-object -t blob --stdin < "$_obs_tmp/source") || fail_observation 'cannot verify feature declaration blob'
+    observation_git cat-file blob "$_blob" > "$_obs_tmp/source" || fail_observation 'cannot read feature declaration blob'
+    _actual=$(observation_git hash-object -t blob --stdin < "$_obs_tmp/source") || fail_observation 'cannot verify feature declaration blob'
     [ "$_actual" = "$_blob" ] || fail_observation 'feature declaration blob identity differs'
     iconv -f UTF-8 -t UTF-8 < "$_obs_tmp/source" > /dev/null ||
         fail_observation 'feature declaration is not UTF-8'
@@ -1287,6 +1404,16 @@ while [ "$#" -gt 0 ]; do
             MODE="selftest"
             shift
             ;;
+        --workspace-receipt-sha256)
+            if [ "$#" -lt 2 ] || [ -z "$2" ] || [ -n "$WORKSPACE_RECEIPT_SHA256" ]; then usage >&2; exit 2; fi
+            WORKSPACE_RECEIPT_SHA256="$2"
+            shift 2
+            ;;
+        --reader-git-sha256)
+            if [ "$#" -lt 2 ] || [ -z "$2" ] || [ -n "$READER_GIT_SHA256" ]; then usage >&2; exit 2; fi
+            READER_GIT_SHA256="$2"
+            shift 2
+            ;;
         --feature-path-references)
             if [ "$#" -lt 4 ]; then usage >&2; exit 2; fi
             MODE="feature-path-references"
@@ -1325,6 +1452,13 @@ while [ "$#" -gt 0 ]; do
             ;;
     esac
 done
+
+if [ -n "$WORKSPACE_RECEIPT_SHA256$READER_GIT_SHA256" ]; then
+    if [ "$MODE" != feature-path-references ] || [ -z "$WORKSPACE_RECEIPT_SHA256" ] || [ -z "$READER_GIT_SHA256" ]; then
+        echo 'trace-enforce-gate: bare feature observations require both workspace and Git reader digests' >&2
+        exit 2
+    fi
+fi
 
 if [ -n "$QUEUE_MODE" ]; then
     case "$MODE" in
