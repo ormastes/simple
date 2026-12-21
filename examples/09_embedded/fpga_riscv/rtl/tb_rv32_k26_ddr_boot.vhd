@@ -24,6 +24,13 @@ use ieee.std_logic_textio.all;
 use std.env.all;
 
 entity tb_rv32_k26_ddr_boot is
+  generic (
+    G_GARBAGE_FILL : boolean := false;
+    G_MARKER       : string := "TEST PASSED";
+    -- Physical byte addresses after the core's DDR remap. Zero bytes disable tracing.
+    G_TRACE_BASE   : natural := 0;
+    G_TRACE_BYTES  : natural := 0
+  );
 end entity tb_rv32_k26_ddr_boot;
 
 architecture sim of tb_rv32_k26_ddr_boot is
@@ -36,6 +43,7 @@ architecture sim of tb_rv32_k26_ddr_boot is
   signal rst_n : std_logic := '0';
   signal uart_tx : std_logic;
   signal done : boolean := false;
+  signal trace_reads, trace_writes : natural := 0;
 
   -- AXI4 (core master -> DDR model)
   signal awaddr  : std_logic_vector(31 downto 0);
@@ -94,7 +102,17 @@ architecture sim of tb_rv32_k26_ddr_boot is
     variable word_v : std_logic_vector(31 downto 0);
     variable mem_v : ram_t := (others => x"00000000");
     variable idx : natural := 0;
+    variable lfsr : unsigned(31 downto 0) := x"DEADBEEF";
   begin
+    if G_GARBAGE_FILL then
+      -- Initialize unused words before loading the image over the beginning.
+      for i in mem_v'range loop
+        lfsr := lfsr xor shift_left(lfsr, 13);
+        lfsr := lfsr xor shift_right(lfsr, 17);
+        lfsr := lfsr xor shift_left(lfsr, 5);
+        mem_v(i) := std_logic_vector(lfsr);
+      end loop;
+    end if;
     while not endfile(f) loop
       readline(f, line_v);
       hread(line_v, word_v);
@@ -129,6 +147,7 @@ architecture sim of tb_rv32_k26_ddr_boot is
   -- RSS. As variables the same backing store is a few hundred MB.
 begin
   clk <= not clk after 5 ns when not done else '0';
+  assert G_MARKER'length > 0 report "empty terminal marker" severity failure;
 
   dut : entity work.soc_top_rv32_k26_ddr
     generic map (G_CLK_FREQ => 100000000, G_BAUD_RATE => 115200,
@@ -266,6 +285,53 @@ begin
   end process;
 
   -- ---------------------------------------------------------------------
+  -- Observe accepted transactions independently of the DDR model's offers.
+  trace : if G_TRACE_BYTES > 0 generate
+    function within(addr : unsigned(31 downto 0)) return boolean is
+      constant base : unsigned(31 downto 0) := to_unsigned(G_TRACE_BASE, 32);
+    begin
+      return addr >= base and addr - base < to_unsigned(G_TRACE_BYTES, 32);
+    end function;
+  begin
+    process(clk)
+      variable read_addr, write_addr : unsigned(31 downto 0);
+      variable read_live, aw_live, w_live, wrote_bytes : boolean := false;
+    begin
+      if rising_edge(clk) then
+        if rst_n = '0' then
+          trace_reads <= 0; trace_writes <= 0;
+          read_live := false; aw_live := false; w_live := false;
+        else
+          -- The production memory adapter issues one beat per request.
+          if rvalid = '1' and rready = '1' then
+            assert read_live and rlast = '1' report "unmatched DDR read response" severity failure;
+            if rresp = "00" and within(read_addr) then trace_reads <= trace_reads + 1; end if;
+            read_live := false;
+          end if;
+          if bvalid = '1' and bready = '1' then
+            assert aw_live and w_live report "unmatched DDR write response" severity failure;
+            if bresp = "00" and wrote_bytes and within(write_addr) then
+              trace_writes <= trace_writes + 1;
+            end if;
+            aw_live := false; w_live := false;
+          end if;
+          if arvalid = '1' and arready = '1' then
+            assert not read_live and arlen = x"00" report "unexpected DDR read burst" severity failure;
+            read_addr := unsigned(araddr); read_live := true;
+          end if;
+          if awvalid = '1' and awready = '1' then
+            assert not aw_live and awlen = x"00" report "unexpected DDR write burst" severity failure;
+            write_addr := unsigned(awaddr); aw_live := true;
+          end if;
+          if wvalid = '1' and wready = '1' then
+            assert not w_live and wlast = '1' report "unexpected DDR write beat" severity failure;
+            wrote_bytes := wstrb /= "0000"; w_live := true;
+          end if;
+        end if;
+      end if;
+    end process;
+  end generate;
+
   -- Control sequence: exactly what xsdb does on the board.
   -- ---------------------------------------------------------------------
   ctrl : process
@@ -279,8 +345,7 @@ begin
     variable last_count : natural := 0;
     -- Rolling match on the terminal marker so the run ends on SUCCESS rather
     -- than on a guessed timeout.
-    constant MARKER : string := "TEST PASSED";
-    variable mi : natural := 0;
+    variable window : string(1 to G_MARKER'length) := (others => ' ');
     variable matched : boolean := false;
 
     procedure lite_read(addr : in std_logic_vector(15 downto 0);
@@ -316,12 +381,13 @@ begin
       l_awvalid <= '0';
       l_wdata   <= dat;
       l_wvalid  <= '1';
-      l_bready  <= '1';
       loop
         wait until rising_edge(clk);
         exit when l_wready = '1';
       end loop;
       l_wvalid <= '0';
+      -- BVALID may already be asserted on the final W acceptance edge.
+      l_bready <= '1';
       loop
         wait until rising_edge(clk);
         exit when l_bvalid = '1';
@@ -370,14 +436,8 @@ begin
         elsif byte_v >= 32 and byte_v < 127 then
           write(txt, ch);
         end if;
-        if ch = MARKER(MARKER'low + mi) then
-          mi := mi + 1;
-          if mi = MARKER'length then matched := true; end if;
-        elsif ch = MARKER(MARKER'low) then
-          mi := 1;
-        else
-          mi := 0;
-        end if;
+        window := window(2 to window'length) & ch;
+        if shown + 1 >= G_MARKER'length and window = G_MARKER then matched := true; end if;
         shown := shown + 1;
       end loop;
 
@@ -395,13 +455,16 @@ begin
 
     if txt /= null and txt'length > 0 then writeline(output, txt); end if;
     if matched then
-      write(txt, string'("K26_MARKER_TEST_PASSED_SEEN"));
+      write(txt, string'("K26_MARKER_SEEN"));
+      writeline(output, txt);
+      if G_MARKER = "TEST PASSED" then
+        write(txt, string'("K26_MARKER_TEST_PASSED_SEEN"));
+        writeline(output, txt);
+      end if;
     else
       write(txt, string'("K26_MARKER_NOT_SEEN"));
+      writeline(output, txt);
     end if;
-    writeline(output, txt);
-
-    if txt /= null and txt'length > 0 then writeline(output, txt); end if;
 
     lite_read(x"0008", rd);
     write(txt, string'("K26_FINAL_PC=0x")); hwrite(txt, rd); writeline(output, txt);
@@ -410,6 +473,8 @@ begin
     lite_read(x"0020", rd);
     write(txt, string'("K26_AXI_WRITES=0x")); hwrite(txt, rd); writeline(output, txt);
     write(txt, string'("K26_UART_BYTES=")); write(txt, count); writeline(output, txt);
+    write(txt, string'("K26_TRACE_READS=")); write(txt, trace_reads); writeline(output, txt);
+    write(txt, string'("K26_TRACE_WRITES=")); write(txt, trace_writes); writeline(output, txt);
     write(txt, string'("K26_DDR_TB_DONE"));
     writeline(output, txt);
     done <= true;
