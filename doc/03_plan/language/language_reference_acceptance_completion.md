@@ -333,6 +333,53 @@ files, and the output hashes.
 | Replay script | `64aec37b2b7de0e60d400c2f823295bec6f4c33e70b9ea2557fcb059154577a0` |
 | Receipt | `b59634e4c19c1542f13bc862bd8c4d607b44528ec1e4842e2445ae2437456342` |
 
+### Linux RV32 NVMe host AXI opcode transport simulation
+
+At release source `b7532dfca73e9edc6208d749bccfdba41c97de0b`, the stock RV32
+NVMe host AXI/MMIO VHDL-2008 testbench passed all 256 opcode values in order
+on Ubuntu WSL2 Linux 6.18.58.1 x86_64 with GHDL 5.1.1 mcode and GNAT 13.3.0.
+Each iteration asserted that the firmware mailbox received the exact SQE
+command word `((0x5000 + opcode) << 16) | opcode`, preserving the CID and the
+opcode. It checked 16 DMA reads, four DMA writes, all four completion queue
+words including SQ head, SQ ID, CID and phase, and IRQ assertion and
+acknowledgement. It checked that the queue-configuration selector was inactive
+for each command.
+
+Opcode 0 (`DW0=0x50000000`) passed at 1015 ns and opcode 255
+(`DW0=0x50FF00FF`) at 194815 ns. The simulator emitted
+`RV32_NVME_OPCODE_SWEEP_PASS cases=256` and stopped at 194815 ns. The wrapper
+exited zero after 6.61 s wall time and used 190,324 KiB peak RSS for
+compilation, elaboration and simulation. The testbench models firmware and
+treats command values as opaque transport data. Real command semantics,
+firmware, board execution and physical latency require separate evidence.
+The J08 reduced-domain coverage projection has its own evidence.
+
+Copy the retained `replay.sh` to a fresh writable evidence directory and run
+it there. It extracts the exact release inputs, checks the GHDL binary and
+library inventory, and invokes the stock wrapper in that source directory.
+
+```sh
+NVME_OPCODE_SWEEP=1 sh scripts/fpga/ghdl_rv32_nvme_host_axi_mmio.shs
+```
+
+The local evidence directory `C:/dev/wt/langref-probes/rv32-host-axi-opcodes-b7532dfc`
+retains `receipt.sdn`, `replay.sh`, `inputs.txt`, `outputs.sha256`, `wrapper.log`,
+`run.time`, and the `sim.log` and `sim.ghw` under
+`source/build/ghdl/rv32_nvme_host_axi_mmio_opcode_sweep`. Independent review
+verified the three source blobs, GHDL binary and 95 library files, output
+hashes, and all 256 transport rows and their terminal marker.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Source archive | `ba3003039218f266cb4c84de0cb993830a380bfc3fe1aa6f4fb27883db5ed10e` |
+| GHDL binary | `64424554ed3736fb81ff5cebfb33971ca3689d9706450f93c7401048c45f2921` |
+| GHDL library inventory | `09dc1b280b21252e65b4fa679d7c50905873db7f68c81587e4b1aae9b96871e0` |
+| Simulation log | `2af3f69d8c0408d2cff0bf74933e9c9649981bf0d608bd9ef6b6d65428c3dbd4` |
+| Waveform, 2,848,082 bytes | `3e17353955ebcb09dbe5e63e3b75bbf8a2655f56df810097f85f7b68c43f306c` |
+| Output manifest | `4594d4ee46ef0d9895c62c51bfcea981832391e429bae0cba6d47bdeeea1258b` |
+| Replay script | `b8e3d7a5c84b20ae7efb40d2130c03fb1648cbb60eedd941d10520e89f91580c` |
+| Receipt | `324a3773d35449fd1bea6ce892370bc50d0b885f6c7849dfde54db4cd1d1c397` |
+
 ### Linux RV32 GHDL analysis and conflicting-marker control
 
 At release `f828c1b5db36e990b141d4c958571e755148852c`, GHDL 5.1.1
@@ -994,6 +1041,55 @@ git apply "$evidence/windows-fixture.patch"
 
 These results establish the Windows admission boundary. The authenticated GPU
 launches, maximum-size case, and CUDA throughput remain unverified.
+
+### Windows hardware Direct3D 11 C submission lifecycle
+
+At release source `24d2a1d9bbc115300ca326ddf849a59466e5aae7`, the stock C ABI
+lifecycle harness passed on Windows 11 Pro 10.0.26100 x64 with the
+hardware-only Direct3D 11 device path and `D3D11_QUERY_EVENT`. Windows CIM
+reported one host display controller, an NVIDIA GeForce GT 705
+(`10DE:104C`, driver `23.21.13.9135`). The harness obtained its test verdict
+from the runtime ABI. The controller identity came from host inventory.
+
+The harness submitted a valid 1×1 clear workload, rejected invalid input,
+and accepted either submitted or ready on its first poll. It checked for
+ready before reading back `0xff102030`, then checked completion
+state 3 and retirement state 4. The wrapper reported three checks passed,
+and both the wrapper and harness exited zero. The wrapper took 12.54 s,
+including `vcvars64`, compilation, linking and execution. The receipt covers
+one hardware C lifecycle run. GPU performance, the production Simple caller
+and other graphics backends require separate evidence.
+
+The `x86_64-pc-windows-msvc` build used official LLVM portable release asset
+550474890, `clang+llvm-23.1.1-x86_64-pc-windows-msvc.tar.zst`. It used
+`clang-cl` 23.1.1 at `6dfe1677ab8dffbc6ec13d53a1e0215d75147689`,
+MSVC 14.44.35207 and Windows SDK 10.0.26100.0. The stock wrapper compiled
+the runtime and harness with `/std:c11 /W4 /WX` and linked `d3d11.lib` and
+`dxgi.lib`. To replay, extract the pinned source and toolchain into a fresh
+evidence directory and use the retained `run-stock.cmd`. It sets up the x64
+SDK and invokes the stock script from the extracted source.
+
+```sh
+sh scripts/check/check-windows-directx-d3d11-lifecycle.shs
+```
+
+`C:/dev/wt/langref-probes/d3d11-lifecycle-24d2a1d9` retains `receipt.sdn`,
+`source-blobs.txt`, `bindings.sha256`, `wrapper.log`,
+`stock-run/toolchain-receipt.txt`, `run-stock.cmd`, and `host.txt`.
+Independent review verified the four exact tracked inputs and the pinned
+toolchain and output artifacts.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Source archive | `fbfaf4ee07406ea51eb15a0e1e6ab493e0f0471fc0f6daae0768d3b2056f6990` |
+| Portable LLVM archive | `c8a12d754b5050c5668b56a5425c806792d46c70f7244b1216046164aa4b6462` |
+| `clang-cl.exe` | `d43b7fa07b5b77b716e60600ad2792cfb2eeb370aecb6144bf6c698f2c6d7467` |
+| Bindings inventory | `962cce764199e8c24140c9c70dd1378afe61404aa136894309522af574694e22` |
+| Harness executable | `3d675d167e35156564bc665d79d71eb705c7bfa432eeed46c188288d8a8085e0` |
+| Wrapper log | `004f799b3d2d4a8aadbe13bf9f4716d90bf353fdb6d4327887992d316aa8d5c3` |
+| Toolchain receipt | `255d53797fb715bf0933cc0ff2307aa41bfc145e5cda6fb8b38e8f179f14d4e2` |
+| Replay script | `04e36ef9e90cedfb682bf94c015405d9daec04c2d3a3a1f97a08c5af65218f50` |
+| Receipt | `1198a96f08fa7a331a55ade0d4b527f74b08681fd7f16a240eda1f17d0cbe92a` |
 
 ### Linux x64 native UTF-8 and vector provider evidence
 
