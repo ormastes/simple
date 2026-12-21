@@ -1,6 +1,6 @@
 # Seed interpreter leaks private (non-pub) names across modules
 
-- **Status:** OPEN (root-caused, fix not landed). P2.
+- **Status:** OPEN (verification_pending — aliased dotted import still leaks on seed interpreter, Wave G3 2026-12-21). P2.
 - **Found:** tree_wipe follow-up work (family I4).
 - **Layer:** Rust seed interpreter, `src/compiler_rust/compiler/src/interpreter_module/module_evaluator/evaluation_helpers.rs` `register_definitions`.
 
@@ -222,3 +222,18 @@ Confirmed `interp_private_names_selfhost_check_2026-11-09` stays `open`:
 - **Rescoped defect:** `register_glob_imported_symbols_depth` bound every private callable of a module in another directory in every mode, so `use m.*` let private fns through even in strict mode. The braced path rejected them.
 - **Fix:** a user-written root glob (depth 0, importer path known) in strict mode skips private, non-baselined callables that `private_fn_import_denied(..., from_glob=true)` classifies as violations. It emits no diagnostic for unused names; a use fails at the call site. The exemptions still apply: `test/**`, same directory, export list, and friend/internal_export. Default mode is byte-for-byte unchanged.
 - **Spec:** `test/01_unit/compiler/hir/private_fn_glob_import_visibility_spec.spl`.
+
+## Wave G3 Verification & Hold (2026-12-21, `linux_aarch64`)
+
+- Base: `c23de26135515b4a9963467718abc1f849deb40d`, `<tip-seed>` SHA-256 `a9bafa3a887e5b404833def296a388fc7d18c2f382d51c12838879195aca476c`.
+- `test/01_unit/compiler/95.interp/interpreter/private_fn_call_visibility_spec.spl --mode=interpreter`: **3/3 PASS** (`RC=0`).
+- Live repro matrix (`app/sub/lib_mod.spl` defining private `fn secret_helper() -> i64: 42` and `pub fn open_api() -> i64: secret_helper()`):
+  - `app/main_braced.spl` (`use app.sub.lib_mod.{secret_helper}`): blocked (`RC=1`) on interpreter.
+  - `app/main_glob.spl` (`use app.sub.lib_mod.*`): blocked (`RC=1`) on interpreter and strict JIT.
+  - `app/main_noimport.spl` (no import of `secret_helper`): blocked (`RC=1`) on interpreter and strict JIT.
+  - **`app/main_alias.spl` (`use app.sub.lib_mod.secret_helper as sh; print sh()`): STILL PRINTS `42` (`RC=0`) on seed interpreter** (blocked `RC=1` on strict JIT).
+  - `app/sub/sibling.spl` (same-dir): prints `42` (`RC=0`, compat mode).
+  - `app/main_api.spl` (`open_api()`): prints `42` (`RC=0`).
+- Root-cause note: `src/compiler_rust/compiler/src/interpreter_module/module_evaluator/evaluation_helpers.rs:329` still inserts every non-`main` `Node::Function` into `global_functions` without checking visibility.
+- Evidence: `doc/08_tracking/evidence/wave_g3_seed_jit_interp_vp_2026-12-21.md`.
+- Disposition: **HELD (`verification_pending`)**.
