@@ -1,6 +1,7 @@
 param(
     [Parameter(Mandatory = $true)] [string] $SimpleBinary,
-    [ValidateRange(1, 30)] [int] $Samples = 3
+    [ValidateRange(1, 30)] [int] $Samples = 3,
+    [switch] $SameSourceRuntimeCount
 )
 
 $ErrorActionPreference = 'Stop'
@@ -53,10 +54,25 @@ fn accumulate(index: i64, sum: i64) -> i64:
     if index == 128:
         return sum
     accumulate(index + 1, sum + APPLY(CALLBACK, index))
+'@
 
+$literalMain = @'
 fn main():
     val sum = accumulate(START, 0)
     assert(sum == EXPECTED)
+    print sum
+'@
+
+$runtimeMain = @'
+extern fn rt_env_get(key: text) -> text?
+
+fn main():
+    val calls = rt_env_get("SIMPLE_COMPACT_CALLBACK_CALLS") ?? ""
+    assert(calls == "0" or calls == "128")
+    val start = if calls == "128": 0 else: 128
+    val expected = if calls == "128": 8256 else: 0
+    val sum = accumulate(start, 0)
+    assert(sum == expected)
     print sum
 '@
 
@@ -66,9 +82,15 @@ $cases = foreach ($parameter in 'typed', 'untyped') {
     foreach ($form in $forms.Keys) {
         $name = "${parameter}_$form"
         $code = $template.Replace('APPLY', "apply_$parameter").Replace('CALLBACK', $forms[$form])
-        foreach ($calls in 0, 128) {
-            $program = $code.Replace('START', [string](128 - $calls)).Replace('EXPECTED', [string]$expected[$calls])
-            [IO.File]::WriteAllText("$run/src/$name-$calls.spl", $program.Replace("`r`n", "`n") + "`n", [Text.Encoding]::ASCII)
+        if ($SameSourceRuntimeCount) {
+            $program = "$code`n`n$runtimeMain"
+            [IO.File]::WriteAllText("$run/src/$name.spl", $program.Replace("`r`n", "`n") + "`n", [Text.Encoding]::ASCII)
+        } else {
+            foreach ($calls in 0, 128) {
+                $main = $literalMain.Replace('START', [string](128 - $calls)).Replace('EXPECTED', [string]$expected[$calls])
+                $program = "$code`n`n$main"
+                [IO.File]::WriteAllText("$run/src/$name-$calls.spl", $program.Replace("`r`n", "`n") + "`n", [Text.Encoding]::ASCII)
+            }
         }
         $name
     }
@@ -86,24 +108,39 @@ if ($LASTEXITCODE -ne 0) { throw 'Could not identify the measurement sources' }
 $digest = (Get-FileHash -LiteralPath $cli -Algorithm SHA256).Hash.ToLowerInvariant()
 $arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
 $results = "$run/results.sdn"
+$schema = if ($SameSourceRuntimeCount) { 'simple-compact-callback-measurement-v3' } else { 'simple-compact-callback-measurement-v2' }
+$pairFields = if ($SameSourceRuntimeCount) {
+    ''
+    'pair_input: SIMPLE_COMPACT_CALLBACK_CALLS'
+    'pair_source: "src/<case>.spl"'
+    'pair_stdout: "0=0,128=8256"'
+}
+$pairMetadata = $pairFields -join "`n"
 @"
-schema: simple-compact-callback-measurement-v2
+schema: $schema
 source_tree: $source
 cli_sha256: $digest
 host_os: windows
 host_arch: $arch
 mode: interpreter
 peak_scope: cli_process_lifetime
-peak_counter: K32GetProcessMemoryInfo.PeakWorkingSetSize
+peak_counter: K32GetProcessMemoryInfo.PeakWorkingSetSize$pairMetadata
 samples |case, iteration, calls, wall_ms, peak_working_set_bytes, status|
 "@ | Set-Content -LiteralPath $results -Encoding ascii
 
 function Invoke-CallbackSample([string]$name, [int]$iteration, [int]$calls) {
     $log = "$run/$name-$calls.$iteration"
-    $watch = [Diagnostics.Stopwatch]::StartNew()
-    $process = Start-Process -FilePath $cli -ArgumentList @('run', "src/$name-$calls.spl", '--mode=interpreter') `
-        -WorkingDirectory $run -WindowStyle Hidden -PassThru `
-        -RedirectStandardOutput "$log.stdout" -RedirectStandardError "$log.stderr"
+    $entry = if ($SameSourceRuntimeCount) { "src/$name.spl" } else { "src/$name-$calls.spl" }
+    $previousCalls = $env:SIMPLE_COMPACT_CALLBACK_CALLS
+    try {
+        if ($SameSourceRuntimeCount) { $env:SIMPLE_COMPACT_CALLBACK_CALLS = [string] $calls }
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        $process = Start-Process -FilePath $cli -ArgumentList @('run', $entry, '--mode=interpreter') `
+            -WorkingDirectory $run -WindowStyle Hidden -PassThru `
+            -RedirectStandardOutput "$log.stdout" -RedirectStandardError "$log.stderr"
+    } finally {
+        if ($SameSourceRuntimeCount) { $env:SIMPLE_COMPACT_CALLBACK_CALLS = $previousCalls }
+    }
     try {
         $handle = $process.Handle
         $finished = $process.WaitForExit(40000)
@@ -152,5 +189,10 @@ for ($iteration = 0; $iteration -le $Samples; $iteration++) {
     }
 }
 
+if ($SameSourceRuntimeCount) {
+    # Compare the bytes used by the run with the source tree recorded in its receipt.
+    git -C $run diff --no-ext-diff --quiet HEAD -- src
+    if ($LASTEXITCODE -ne 0) { throw 'The runtime-count fixture changed during measurement' }
+}
 Write-Output $results
 if ($failed) { exit 1 }

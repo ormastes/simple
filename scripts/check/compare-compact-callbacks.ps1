@@ -10,7 +10,8 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$sourceTree = '9b3736a0048870a096f33669c34d19844bbc3198'
+$literalTree = '9b3736a0048870a096f33669c34d19844bbc3198'
+$runtimeCountTree = '33734e708cfc7ccab9b9cd7e8fcfa6920fe198bb'
 $cases = @('typed_placeholder', 'typed_explicit', 'typed_named',
     'untyped_placeholder', 'untyped_explicit', 'untyped_named')
 $workloads = @(0, 128)
@@ -30,8 +31,14 @@ function Read-Measurement([string] $Path, [string] $ReceiptDigest, [string] $Cli
     $ascii = [Text.Encoding]::GetEncoding('us-ascii', [Text.EncoderFallback]::ExceptionFallback,
         [Text.DecoderFallback]::ExceptionFallback)
     $lines = $ascii.GetString($bytes) -split '\r?\n'
+    $version = switch -CaseSensitive ($lines[0]) {
+        'schema: simple-compact-callback-measurement-v2' { 'v2' }
+        'schema: simple-compact-callback-measurement-v3' { 'v3' }
+        default { throw "${Path}: unknown compact callback measurement schema" }
+    }
+    $sourceTree = if ($version -ceq 'v3') { $runtimeCountTree } else { $literalTree }
     $header = @(
-        'schema: simple-compact-callback-measurement-v2'
+        "schema: simple-compact-callback-measurement-$version"
         "source_tree: $sourceTree"
         "cli_sha256: $CliDigest"
         'host_os: windows'
@@ -39,14 +46,19 @@ function Read-Measurement([string] $Path, [string] $ReceiptDigest, [string] $Cli
         'mode: interpreter'
         'peak_scope: cli_process_lifetime'
         'peak_counter: K32GetProcessMemoryInfo.PeakWorkingSetSize'
+        if ($version -ceq 'v3') {
+            'pair_input: SIMPLE_COMPACT_CALLBACK_CALLS'
+            'pair_source: "src/<case>.spl"'
+            'pair_stdout: "0=0,128=8256"'
+        }
         'samples |case, iteration, calls, wall_ms, peak_working_set_bytes, status|'
     )
     if ($lines.Length -le $header.Length -or $lines[-1] -cne '') {
-        throw "${Path}: incomplete v2 receipt"
+        throw "${Path}: incomplete $version receipt"
     }
     for ($line = 0; $line -lt $header.Length; $line++) {
         if ($lines[$line] -cne $header[$line]) {
-            throw "${Path}: incompatible v2 schema, fixture, CLI digest, or measurement scope"
+            throw "${Path}: incompatible $version schema, fixture, CLI digest, or measurement scope"
         }
     }
 
@@ -67,7 +79,7 @@ function Read-Measurement([string] $Path, [string] $ReceiptDigest, [string] $Cli
     if ($samples -lt 3 -or $samples -gt 30 -or $rows.Count -ne ($samples * $cases.Count * $workloads.Count)) {
         throw "${Path}: expected 3-30 contiguous iterations with every passing workload pair"
     }
-    return @{ Rows = $rows; Samples = $samples }
+    return @{ Rows = $rows; Samples = $samples; Version = $version; SourceTree = $sourceTree }
 }
 
 function Get-Median([long[]] $Values) {
@@ -87,6 +99,7 @@ try {
     }
     $first = Read-Measurement $Before $BeforeReceiptSha256 $BeforeCliSha256
     $second = Read-Measurement $After $AfterReceiptSha256 $AfterCliSha256
+    if ($first.Version -cne $second.Version) { throw 'The measurement methods differ' }
     if ($first.Samples -ne $second.Samples) { throw 'The sample counts differ' }
 } catch {
     [Console]::Error.WriteLine("compact callback comparison: $($_.Exception.Message)")
@@ -94,10 +107,15 @@ try {
 }
 
 $iterations = 1..$first.Samples
+if ($first.Version -ceq 'v3') {
+    'schema: simple-compact-callback-comparison-v2'
+    'measurement_schema: simple-compact-callback-measurement-v3'
+} else {
+    'schema: simple-compact-callback-comparison-v1'
+}
 @"
-schema: simple-compact-callback-comparison-v1
 host_label: $(ConvertTo-Json -Compress -InputObject $BeforeHost)
-source_tree: $sourceTree
+source_tree: $($first.SourceTree)
 host_os: windows
 host_arch: X64
 mode: interpreter
