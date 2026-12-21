@@ -583,6 +583,33 @@ both normal and ASan/UBSan builds. The
 `142653ef61e1761b03196729448008a4fbe382644b7e111700736d5532bb2d13`
 binds the baseline, fixed helper, fixture, build and test logs.
 
+The stock production C exact-admission gate passed 23 checks with zero
+failures at `5f0fd92cccbc5a62919f82be4f364d8434cb4205` on WSL2
+`x86_64-pc-linux-gnu` with Ubuntu Clang 18.1.3 and GNU ld 2.42.
+
+```sh
+CLANG=/usr/lib/llvm-18/bin/clang TMPDIR=/dev/shm \
+  sh scripts/check/check-dynload-exact-selfcheck.shs \
+  5f0fd92cccbc5a62919f82be4f364d8434cb4205 "$fresh_evidence_dir"
+```
+
+The gate compiled the production C loader from the archived source and
+checked exact admission, continued execution of an admitted fixture after
+pathname replacement, rejection of the replacement against the old digest,
+and descriptor counts on refusal. The source archive SHA-256 was
+`d033621decb2fb59deef1e584b103e23a441d1200a09d55df3e8f0c61cf5f362`.
+The executable SHA-256 was
+`5c9ce136b61286118de8447b0a86755252e2a7d06932e07cfbe2ad296d048287`,
+and stdout SHA-256 was
+`a19c1f14ade454707d7ec52b929a464bce3663491faa31bcf7671a50c7fd9d2e`.
+The `loader-production-5f0fd92/evidence/evidence.sha256` manifest hash was
+`ced901b316b303640c1ff8482a3bd5efb9bfde91a53df8a21d62928ed036aa68`.
+
+The standalone pre-open constructor test still requires a source-bound
+native `APP_BIN`. Live Simple rebinding, transactional rollback and
+reclamation of successful snapshots still require their own execution
+evidence.
+
 ### Windows engine2d SIMD and device admission
 
 The Windows levelled vector provider was tested at candidate
