@@ -1,0 +1,126 @@
+# @tag: unit, compiler, jit
+# @cover src/compiler_rust/compiler/src/hir/lower/stmt_lowering.rs
+"""Regression guard for seed_jit_any_match_bare_some_arm_takes_user_enum_unit_variant_2026-11-27.
+
+Verifies via `std.spec.engine_probe.run_under_engine` that under strict
+Cranelift JIT and the interpreter, a bare `Some(v)` arm over an untyped
+subject:
+- binds the payload of a user enum's `Some` variant and refuses its unit
+  variant `Opt.Nope` in statement `match`, `if val`, and expression `match`;
+- continues to bind raw `i64?` values from `parse_int()` and unrelated enum
+  values like `Col.Red` identically to the interpreter;
+- handles generic `Bi<i64>.Some(7)` and `Bi<i64>.None` identically.
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{run_under_engine}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.io_runtime.{env_get, env_set, env_remove_process, file_write, file_delete, dir_create_all, dir_remove_all, getpid, time_now_unix_micros}
+
+fn _with_temp_probe(name: text, body: text) -> (text, text):
+    val dir = get_temp_dir() + "/jit_bare_some_{getpid()}_{time_now_unix_micros()}"
+    val _ = dir_create_all(dir)
+    val path = dir + "/" + name + ".spl"
+    val _ = file_write(path, body)
+    (dir, path)
+
+fn _cleanup_probe(dir: text, path: text):
+    val _ = file_delete(path)
+    val _ = dir_remove_all(dir)
+
+fn _run_strict_jit(path: text) -> (text, text, i64):
+    val prev = env_get("SIMPLE_JIT_STRICT") ?? ""
+    env_set("SIMPLE_JIT_STRICT", "1")
+    val res = run_under_engine(path, "jit")
+    if prev == "":
+        val _ = env_remove_process("SIMPLE_JIT_STRICT")
+    else:
+        env_set("SIMPLE_JIT_STRICT", prev)
+    res
+
+describe "seed JIT bare Some(v) arm over untyped subjects":
+    it "refuses user enum unit variant Opt.Nope across match, if val, and expr match":
+        val (dir, probe) = _with_temp_probe("bare_some_user_enum",
+            "enum Opt:\n" +
+            "    Some(i64)\n" +
+            "    Nope\n" +
+            "enum Col:\n" +
+            "    Red\n" +
+            "    Blue(i64)\n" +
+            "\n" +
+            "fn g(x) -> i64:\n" +
+            "    var r = -9\n" +
+            "    match x:\n" +
+            "        Some(v): r = v\n" +
+            "        Nope: r = -5\n" +
+            "    r\n" +
+            "\n" +
+            "fn h(x) -> i64:\n" +
+            "    if val Some(v) = x:\n" +
+            "        return v\n" +
+            "    -5\n" +
+            "\n" +
+            "fn e(x) -> i64:\n" +
+            "    match x:\n" +
+            "        Some(v) => v\n" +
+            "        _ => -6\n" +
+            "\n" +
+            "fn is_some_arm(x) -> i64:\n" +
+            "    match x:\n" +
+            "        Some(v): return 1\n" +
+            "        None: return 2\n" +
+            "    3\n" +
+            "\n" +
+            "fn main():\n" +
+            "    print(\"opt_some=\" + str(g(Opt.Some(4))))\n" +
+            "    print(\"opt_nope=\" + str(g(Opt.Nope)))\n" +
+            "    print(\"if_val_some=\" + str(h(Opt.Some(4))))\n" +
+            "    print(\"if_val_nope=\" + str(h(Opt.Nope)))\n" +
+            "    print(\"expr_some=\" + str(e(Opt.Some(4))))\n" +
+            "    print(\"expr_nope=\" + str(e(Opt.Nope)))\n" +
+            "    val a = \"12\".parse_int()\n" +
+            "    val b = \"zz\".parse_int()\n" +
+            "    print(\"raw_some=\" + str(h(a)))\n" +
+            "    print(\"raw_none=\" + str(h(b)))\n" +
+            "    print(\"col_red=\" + str(is_some_arm(Col.Red)))\n")
+        val (out_j, err_j, rc_j) = _run_strict_jit(probe)
+        val (out_i, err_i, rc_i) = run_under_engine(probe, "interpret")
+        _cleanup_probe(dir, probe)
+        expect(rc_j).to_equal(0)
+        expect(rc_i).to_equal(0)
+        expect(err_j.contains("whole module dropped to the interpreter")).to_equal(false)
+        expect(out_j).to_contain("opt_some=4")
+        expect(out_j).to_contain("opt_nope=-5")
+        expect(out_j).to_contain("if_val_some=4")
+        expect(out_j).to_contain("if_val_nope=-5")
+        expect(out_j).to_contain("expr_some=4")
+        expect(out_j).to_contain("expr_nope=-6")
+        expect(out_j).to_contain("raw_some=12")
+        expect(out_j).to_contain("raw_none=-5")
+        expect(out_j).to_contain("col_red=1")
+        expect(out_j).to_equal(out_i)
+
+    it "binds generic Bi<i64>.Some(7) payload and rejects Bi<i64>.None":
+        val (dir, probe) = _with_temp_probe("bare_some_generic_enum",
+            "enum Bi<T>:\n" +
+            "    Some(T)\n" +
+            "    None\n" +
+            "\n" +
+            "fn g(x) -> i64:\n" +
+            "    match x:\n" +
+            "        Some(v): return v\n" +
+            "        None: return -5\n" +
+            "    -9\n" +
+            "\n" +
+            "fn main():\n" +
+            "    val b: Bi<i64> = Bi.Some(7)\n" +
+            "    val bn: Bi<i64> = Bi.None\n" +
+            "    print(\"bi_some=\" + str(g(b)) + \" bi_none=\" + str(g(bn)))\n")
+        val (out_j, err_j, rc_j) = _run_strict_jit(probe)
+        val (out_i, err_i, rc_i) = run_under_engine(probe, "interpret")
+        _cleanup_probe(dir, probe)
+        expect(rc_j).to_equal(0)
+        expect(rc_i).to_equal(0)
+        expect(err_j.contains("whole module dropped to the interpreter")).to_equal(false)
+        expect(out_j).to_contain("bi_some=7 bi_none=-5")
+        expect(out_j).to_equal(out_i)
