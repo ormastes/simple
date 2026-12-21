@@ -365,6 +365,34 @@ The `arm64-mmap-f1b0/receipt.sdn` SHA-256
 `e70bedfc464a4db41478f7bc0afadf0f3a8455e2ba055446001e65024cef14f7`
 binds the source archive, toolchain, ELF, serial log, and result.
 
+### ARM64 FAT32 preopen flush and reboot evidence
+
+The stock C and assembly fixture at release commit
+`c68536a8526286945065e5e9cf9265f9ba68a66f` passed on AArch64 QEMU `virt`
+with a VirtIO block device. It used Clang and LLD 18.1.3, QEMU 8.2.2,
+dosfstools 4.2, and GNU mtools 4.0.43. The injected flush failure made the
+first file sync return `-EIO`, and the sync retry returned zero. The
+read-only reboot verified the write. Both guests exited cleanly with
+`EL0_PREOPEN_FLUSH_RETRY_OK` and `READ_ONLY_REBOOT_OK`, and the complete
+64 MiB disk matched the expected image. This is the standalone guest
+loaded through QEMU `-kernel`. UEFI and physical storage qualification
+remain pending.
+
+```sh
+PATH=/usr/lib/llvm-18/bin:/usr/sbin:/usr/bin:/bin OUT_DIR="$arm_evidence" TMPDIR="$private_tmp" \
+  CLANG=/usr/bin/clang QEMU_SYSTEM_AARCH64=/usr/bin/qemu-system-aarch64 \
+  sh scripts/check/check-simpleos-arm64-fat32-preopen.shs
+```
+
+The ELF SHA-256 was
+`1524bb25fd8ae5c852d076cb07b3bcc1bedc86d029632772b43c00c323af2706`.
+The disk SHA-256 was
+`c1fe4b955a7666b0b3b22edf3d28246f7a0597e6d105547c3846135860e7a629`.
+The `arm64-fat32-preopen-c685/receipt.sdn` SHA-256
+`309c444ba49a1da2494be86123b28fb7d9779f06d831c5d40718770256fca6c9`
+binds the source archive, toolchain, fault injection, binary, disk and both
+serial logs.
+
 ### Windows compact callback measurement (v2)
 
 On a quiet Windows host, open a fresh PowerShell session for each admitted Phase 4 full CLI. Check the CLI digest against its admission record before running the harness.
