@@ -1,0 +1,39 @@
+use std.spec
+use std.nogc_sync_mut.sffi.host_heap.{is_pure_hir_interpreter_runtime, is_interpreter_runtime}
+use std.nogc_sync_mut.io.retained_file.{retained_file_open}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_remove}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove}
+
+"""
+## Purpose and audience
+
+`retained_file` used to carry its own copy of the pure-HIR lane probe, without
+`host_heap`'s nil-probe handling (seed JIT reads atomic handle 3 as nil; a lane
+with no atomics answers nil). It now consumes the one exported probe,
+`is_pure_hir_interpreter_runtime`. Audience: runtime/IO maintainers.
+Origin: #18890 review P2.
+"""
+
+describe "shared pure-HIR lane probe":
+    it "is stable across calls and implies the interpreter runtime":
+        val first = is_pure_hir_interpreter_runtime()
+        val second = is_pure_hir_interpreter_runtime()
+        expect(first).to_equal(second)
+        if first:
+            expect(is_interpreter_runtime()).to_be(true)
+
+    it "drives retained_file buffer marshalling through a write/read round trip":
+        val dir = secure_temp_dir(".", "pure-hir-probe-").unwrap()
+        val path = dir + "/payload.bin"
+        val payload: [u8] = [0u8, 1u8, 127u8, 128u8, 255u8, 42u8]
+        var writer = retained_file_open(path, 64u64, true).unwrap()
+        expect(writer.write(payload).unwrap()).to_be(true)
+        expect(writer.close()).to_be(true)
+        var reader = retained_file_open(path, 64u64).unwrap()
+        val back = reader.read(64).unwrap()
+        expect(reader.close()).to_be(true)
+        expect(back.len()).to_equal(6)
+        for index in 0..6:
+            expect(back[index] as i64).to_equal(payload[index] as i64)
+        file_remove(path)
+        dir_remove(dir, false)
