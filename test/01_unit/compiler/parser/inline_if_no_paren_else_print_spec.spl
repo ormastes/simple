@@ -1,0 +1,75 @@
+# @tag: unit, compiler, parser
+# @cover src/compiler_rust/parser/src/stmt_parsing/control_flow.rs
+"""Regression guard for seed_run_main_tail_if_print_coerced_to_exit_code_2026-11-06.
+
+Verifies that inline `if c: print "a" else: print "b"` parses the no-paren
+`else:` call as part of the `if` statement rather than leaving `"b"` as a stray
+tail expression coerced to `main()`'s integer exit code, in both interpret and
+JIT modes.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_get, process_run_timeout, file_write, dir_create_all, getpid, time_now_unix_micros}
+
+fn _simple_bin() -> text:
+    val from_env = env_get("SIMPLE_BINARY") ?? ""
+    if from_env != "":
+        return from_env
+    "bin/local/simple"
+
+fn _write_probe(name: text, body: text) -> text:
+    val dir = "build/test/inline_if_print_{getpid()}_{time_now_unix_micros()}"
+    val _ = dir_create_all(dir)
+    val path = dir + "/" + name + ".spl"
+    val _ = file_write(path, body)
+    path
+
+describe "inline if with no-paren print else tail in main":
+    it "prints a and exits 0 when condition is true in interpret and jit modes":
+        val probe = _write_probe("true_branch",
+            "fn main():\n" +
+            "    val c = 1 < 2\n" +
+            "    if c: print \"a\" else: print \"b\"\n")
+        val (out_i, err_i, rc_i) = process_run_timeout(_simple_bin(), ["run", probe, "--mode=interpret"], 60000)
+        if rc_i != 0:
+            print "interp failed rc={rc_i} out={out_i} err={err_i}"
+        expect(rc_i).to_equal(0)
+        expect(out_i.trim()).to_equal("a")
+        val (out_j, err_j, rc_j) = process_run_timeout(_simple_bin(), ["run", probe, "--mode=jit"], 60000)
+        if rc_j != 0:
+            print "jit failed rc={rc_j} out={out_j} err={err_j}"
+        expect(rc_j).to_equal(0)
+        expect(out_j.trim()).to_equal("a")
+
+    it "prints b and exits 0 when condition is false in interpret and jit modes":
+        val probe = _write_probe("false_branch",
+            "fn main():\n" +
+            "    val c = 1 > 2\n" +
+            "    if c: print \"a\" else: print \"b\"\n")
+        val (out_i, err_i, rc_i) = process_run_timeout(_simple_bin(), ["run", probe, "--mode=interpret"], 60000)
+        if rc_i != 0:
+            print "interp failed rc={rc_i} out={out_i} err={err_i}"
+        expect(rc_i).to_equal(0)
+        expect(out_i.trim()).to_equal("b")
+        val (out_j, err_j, rc_j) = process_run_timeout(_simple_bin(), ["run", probe, "--mode=jit"], 60000)
+        if rc_j != 0:
+            print "jit failed rc={rc_j} out={out_j} err={err_j}"
+        expect(rc_j).to_equal(0)
+        expect(out_j.trim()).to_equal("b")
+
+    it "keeps a following statement and integer main tail intact":
+        val probe = _write_probe("non_tail",
+            "fn main() -> i64:\n" +
+            "    val c = 1 > 2\n" +
+            "    if c: print \"x\" else: print \"y\"\n" +
+            "    0\n")
+        val (out_i, err_i, rc_i) = process_run_timeout(_simple_bin(), ["run", probe, "--mode=interpret"], 60000)
+        if rc_i != 0:
+            print "interp failed rc={rc_i} out={out_i} err={err_i}"
+        expect(rc_i).to_equal(0)
+        expect(out_i.trim()).to_equal("y")
+        val (out_j, err_j, rc_j) = process_run_timeout(_simple_bin(), ["run", probe, "--mode=jit"], 60000)
+        if rc_j != 0:
+            print "jit failed rc={rc_j} out={out_j} err={err_j}"
+        expect(rc_j).to_equal(0)
+        expect(out_j.trim()).to_equal("y")

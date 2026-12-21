@@ -1,0 +1,43 @@
+# @tag: unit, runtime, process
+# @cover src/compiler_rust/runtime/src/value/sffi/env_process.rs
+"""Regression guard for rt_process_is_running_lane_drift_non_child_pid_2026-11-26.
+
+Calls the raw `rt_process_is_running` runtime extern directly (bypassing the
+`std.io_runtime.process_is_running` wrapper fallback) to verify that untracked
+live PIDs (self, init) return true, invalid/nonexistent PIDs return false, and
+a spawned child transitions from running to not-running after exit and wait.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{process_spawn_async, process_kill}
+use std.nogc_sync_mut.io.process_ops.{process_wait}
+use std.nogc_sync_mut.fs.host_path.{host_is_windows_host}
+
+extern fn rt_getpid() -> i64
+extern fn rt_process_is_running(pid: i64) -> bool
+
+describe "raw rt_process_is_running non-child PID liveness":
+    it "reports the live self PID as running without child ownership":
+        val self_pid = rt_getpid()
+        expect(self_pid > 0).to_equal(true)
+        expect(rt_process_is_running(self_pid)).to_equal(true)
+
+    it "reports invalid and nonexistent PIDs as not running":
+        expect(rt_process_is_running(0)).to_equal(false)
+        expect(rt_process_is_running(-1)).to_equal(false)
+        expect(rt_process_is_running(999999999)).to_equal(false)
+
+    it "tracks a spawned child from running to stopped after wait":
+        val windows = host_is_windows_host()
+        val cmd = if windows: "C:/WINDOWS/system32/cmd.exe" else: "/bin/sh"
+        val args: [text] = if windows:
+            ["/c", "ping -n 11 127.0.0.1 >nul"]
+        else:
+            ["-c", "sleep 10"]
+        val pid = process_spawn_async(cmd, args)
+        expect(pid > 0).to_equal(true)
+        expect(rt_process_is_running(pid)).to_equal(true)
+        val killed = process_kill(pid)
+        val _reaped = process_wait(pid, 5000)
+        expect(killed).to_equal(true)
+        expect(rt_process_is_running(pid)).to_equal(false)
