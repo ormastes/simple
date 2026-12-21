@@ -55,17 +55,14 @@ class _TreeStack:
         every `title` as RCDATA, so it never has element children here."""
         var i = self.length - 1
         while i >= 0:
-            val tag = self.tag_names[i]
-            if (
-                tag == "foreignobject" or tag == "desc" or tag == "mi" or
-                tag == "mo" or tag == "mn" or tag == "ms" or tag == "mtext"
-            ):
+            val tf = _tag_flags(self.tag_names[i])
+            if (tf & _TF_INTEGRATION) != 0:
                 return false
-            if tag == "annotation-xml":
+            if (tf & _TF_ANNOTATION_XML) != 0:
                 val encoding = be_dom_get_attr(self.nodes[i], "encoding").trim().lower()
                 if encoding == "text/html" or encoding == "application/xhtml+xml":
                     return false
-            if tag == "svg" or tag == "math":
+            if (tf & _TF_FOREIGN_ROOT) != 0:
                 return true
             i = i - 1
         false
@@ -504,163 +501,165 @@ fn _same_attrs(left: [HtmlAttr], right: [HtmlAttr]) -> bool:
         i = i + 1
     true
 
+# Tag classes for tree construction, one bit each. `_tag_flags` buckets by
+# length so a lookup costs a few string compares instead of a chain per class.
+val _TF_FORMATTING: i32 = 1
+val _TF_AFE_MARKER: i32 = 2
+val _TF_CLOSES_P: i32 = 4
+val _TF_TABLE_CONTEXT: i32 = 8
+val _TF_TABLE_CONTENT: i32 = 16
+val _TF_VOID: i32 = 32
+val _TF_SPECIAL: i32 = 64
+val _TF_NO_RECONSTRUCT: i32 = 128
+val _TF_FOREIGN_ROOT: i32 = 256
+val _TF_INTEGRATION: i32 = 512
+val _TF_ANNOTATION_XML: i32 = 1024
+val _TF_SCOPE_BARRIER: i32 = 2048
+val _TF_LI_BARRIER: i32 = 4096
+
+fn _tag_flags(tag: text) -> i32:
+    """All `_TF_*` classes of `tag`; 0 for a tag in none of them."""
+    val n = tag.len()
+    if n == 1:
+        if tag == "p": return _TF_CLOSES_P | _TF_SPECIAL
+        if tag == "a" or tag == "b" or tag == "i" or tag == "s" or tag == "u":
+            return _TF_FORMATTING
+        return 0
+    if n == 2:
+        if tag == "td" or tag == "th":
+            return _TF_AFE_MARKER | _TF_TABLE_CONTENT | _TF_SPECIAL | _TF_LI_BARRIER | _TF_SCOPE_BARRIER
+        if tag == "tr":
+            return _TF_TABLE_CONTEXT | _TF_TABLE_CONTENT | _TF_SPECIAL | _TF_LI_BARRIER
+        if tag == "em" or tag == "tt": return _TF_FORMATTING
+        if tag == "br": return _TF_VOID
+        if tag == "hr": return _TF_CLOSES_P | _TF_VOID | _TF_SPECIAL | _TF_LI_BARRIER
+        if (
+            tag == "h1" or tag == "h2" or tag == "h3" or tag == "h4" or
+            tag == "h5" or tag == "h6" or tag == "dl" or tag == "ol" or
+            tag == "ul"
+        ):
+            return _TF_CLOSES_P | _TF_SPECIAL | _TF_LI_BARRIER
+        if tag == "li" or tag == "dd" or tag == "dt":
+            return _TF_SPECIAL | _TF_NO_RECONSTRUCT | _TF_LI_BARRIER
+        if tag == "mi" or tag == "mo" or tag == "mn" or tag == "ms":
+            return _TF_INTEGRATION
+        return 0
+    if n == 3:
+        if tag == "div": return _TF_CLOSES_P | _TF_SPECIAL
+        if tag == "big": return _TF_FORMATTING
+        if tag == "img" or tag == "wbr": return _TF_VOID
+        if tag == "nav" or tag == "pre": return _TF_CLOSES_P | _TF_SPECIAL | _TF_LI_BARRIER
+        if tag == "col": return _TF_VOID | _TF_TABLE_CONTENT | _TF_SPECIAL | _TF_LI_BARRIER
+        if tag == "svg": return _TF_FOREIGN_ROOT
+        if tag == "dir": return _TF_SPECIAL | _TF_NO_RECONSTRUCT | _TF_LI_BARRIER
+        return 0
+    if n == 4:
+        if tag == "code" or tag == "font" or tag == "nobr": return _TF_FORMATTING
+        if tag == "main" or tag == "menu": return _TF_CLOSES_P | _TF_SPECIAL | _TF_LI_BARRIER
+        if tag == "area" or tag == "base" or tag == "link" or tag == "meta": return _TF_VOID
+        if tag == "html": return _TF_SPECIAL | _TF_LI_BARRIER | _TF_SCOPE_BARRIER
+        if tag == "head" or tag == "body": return _TF_SPECIAL | _TF_LI_BARRIER
+        if tag == "form": return _TF_SPECIAL | _TF_NO_RECONSTRUCT | _TF_LI_BARRIER
+        if tag == "math": return _TF_FOREIGN_ROOT
+        if tag == "desc": return _TF_INTEGRATION
+        return 0
+    if n == 5:
+        if tag == "small": return _TF_FORMATTING
+        if tag == "table":
+            return _TF_CLOSES_P | _TF_TABLE_CONTEXT | _TF_TABLE_CONTENT | _TF_SPECIAL | _TF_LI_BARRIER | _TF_SCOPE_BARRIER
+        if tag == "tbody" or tag == "thead" or tag == "tfoot":
+            return _TF_TABLE_CONTEXT | _TF_TABLE_CONTENT | _TF_SPECIAL | _TF_LI_BARRIER
+        if tag == "aside": return _TF_CLOSES_P | _TF_SPECIAL | _TF_LI_BARRIER
+        if tag == "embed" or tag == "input" or tag == "param" or tag == "track":
+            return _TF_VOID
+        if tag == "style" or tag == "title": return _TF_SPECIAL | _TF_LI_BARRIER
+        if tag == "mtext": return _TF_INTEGRATION
+        return 0
+    if n == 6:
+        if tag == "strong" or tag == "strike": return _TF_FORMATTING
+        if tag == "footer" or tag == "header": return _TF_CLOSES_P | _TF_SPECIAL | _TF_LI_BARRIER
+        if tag == "source": return _TF_VOID
+        if tag == "object":
+            return _TF_AFE_MARKER | _TF_SPECIAL | _TF_LI_BARRIER | _TF_SCOPE_BARRIER
+        if tag == "applet": return _TF_AFE_MARKER | _TF_SCOPE_BARRIER
+        if tag == "button" or tag == "iframe" or tag == "script" or tag == "select":
+            return _TF_SPECIAL | _TF_LI_BARRIER
+        if tag == "center" or tag == "figure" or tag == "hgroup":
+            return _TF_SPECIAL | _TF_NO_RECONSTRUCT | _TF_LI_BARRIER
+        if tag == "search" or tag == "dialog": return _TF_NO_RECONSTRUCT
+        return 0
+    if n == 7:
+        if tag == "address": return _TF_CLOSES_P | _TF_SPECIAL
+        if (
+            tag == "article" or tag == "details" or tag == "section" or
+            tag == "summary"
+        ):
+            return _TF_CLOSES_P | _TF_SPECIAL | _TF_LI_BARRIER
+        if tag == "caption":
+            return _TF_AFE_MARKER | _TF_TABLE_CONTENT | _TF_SPECIAL | _TF_LI_BARRIER | _TF_SCOPE_BARRIER
+        if tag == "marquee": return _TF_AFE_MARKER | _TF_SCOPE_BARRIER
+        return 0
+    if n == 8:
+        if tag == "template":
+            return _TF_AFE_MARKER | _TF_SPECIAL | _TF_LI_BARRIER | _TF_SCOPE_BARRIER
+        if tag == "fieldset": return _TF_CLOSES_P | _TF_SPECIAL | _TF_LI_BARRIER
+        if tag == "colgroup": return _TF_TABLE_CONTENT | _TF_SPECIAL | _TF_LI_BARRIER
+        if tag == "textarea": return _TF_SPECIAL | _TF_NO_RECONSTRUCT | _TF_LI_BARRIER
+        if tag == "frameset": return _TF_NO_RECONSTRUCT
+        return 0
+    if n == 9:
+        if tag == "plaintext": return _TF_NO_RECONSTRUCT
+        return 0
+    if n == 10:
+        if tag == "blockquote": return _TF_CLOSES_P | _TF_SPECIAL | _TF_LI_BARRIER
+        if tag == "figcaption": return _TF_SPECIAL | _TF_NO_RECONSTRUCT | _TF_LI_BARRIER
+        return 0
+    if n == 13:
+        if tag == "foreignobject": return _TF_INTEGRATION
+        return 0
+    if n == 14:
+        if tag == "annotation-xml": return _TF_ANNOTATION_XML
+        return 0
+    0
+
 fn _is_formatting_elem(tag: text) -> bool:
-    tag == "a" or tag == "b" or tag == "big" or tag == "code" or
-        tag == "em" or tag == "font" or tag == "i" or tag == "nobr" or
-        tag == "s" or tag == "small" or tag == "strike" or
-        tag == "strong" or tag == "tt" or tag == "u"
+    (_tag_flags(tag) & _TF_FORMATTING) != 0
 
 fn _afe_marker_elem(tag: text) -> bool:
-    tag == "td" or tag == "th" or tag == "caption" or tag == "template" or
-        tag == "object" or tag == "marquee" or tag == "applet"
+    (_tag_flags(tag) & _TF_AFE_MARKER) != 0
 
 fn _default_scope_barrier(tag: text) -> bool:
-    _afe_marker_elem(tag) or tag == "html" or tag == "table"
+    (_tag_flags(tag) & _TF_SCOPE_BARRIER) != 0
 
 fn _reconstructs_before(tag: text) -> bool:
     """Start tags that reconstruct the active formatting elements first:
     formatting and phrasing elements, not blocks, list items or tables."""
-    if _closes_p_elem(tag) or _is_table_content(tag):
-        return false
-    not (
-        tag == "li" or tag == "dd" or tag == "dt" or tag == "form" or
-        tag == "plaintext" or tag == "textarea" or tag == "frameset" or
-        tag == "dialog" or tag == "center" or tag == "dir" or
-        tag == "figure" or tag == "figcaption" or tag == "hgroup" or
-        tag == "search"
-    )
+    (_tag_flags(tag) & (_TF_CLOSES_P | _TF_TABLE_CONTENT | _TF_NO_RECONSTRUCT)) == 0
 
 fn _is_void(tag: text) -> bool:
-    if tag == "area": return true
-    if tag == "base": return true
-    if tag == "br": return true
-    if tag == "col": return true
-    if tag == "embed": return true
-    if tag == "hr": return true
-    if tag == "img": return true
-    if tag == "input": return true
-    if tag == "link": return true
-    if tag == "meta": return true
-    if tag == "param": return true
-    if tag == "source": return true
-    if tag == "track": return true
-    if tag == "wbr": return true
-    false
+    (_tag_flags(tag) & _TF_VOID) != 0
 
 fn _is_table_context(tag: text) -> bool:
     """True if this tag is a table structural element."""
-    tag == "table" or tag == "tbody" or tag == "thead" or tag == "tfoot" or tag == "tr"
+    (_tag_flags(tag) & _TF_TABLE_CONTEXT) != 0
 
 fn _is_table_content(tag: text) -> bool:
     """True if this tag is valid inside a table."""
-    if _is_table_context(tag): return true
-    if tag == "td": return true
-    if tag == "th": return true
-    if tag == "col": return true
-    if tag == "colgroup": return true
-    if tag == "caption": return true
-    false
+    (_tag_flags(tag) & _TF_TABLE_CONTENT) != 0
 
 fn _closes_p_elem(tag: text) -> bool:
-    if tag == "address": return true
-    if tag == "article": return true
-    if tag == "aside": return true
-    if tag == "blockquote": return true
-    if tag == "div": return true
-    if tag == "dl": return true
-    if tag == "details": return true
-    if tag == "fieldset": return true
-    if tag == "footer": return true
-    if tag == "h1": return true
-    if tag == "h2": return true
-    if tag == "h3": return true
-    if tag == "h4": return true
-    if tag == "h5": return true
-    if tag == "h6": return true
-    if tag == "header": return true
-    if tag == "hr": return true
-    if tag == "main": return true
-    if tag == "menu": return true
-    if tag == "nav": return true
-    if tag == "ol": return true
-    if tag == "p": return true
-    if tag == "pre": return true
-    if tag == "section": return true
-    if tag == "summary": return true
-    if tag == "table": return true
-    if tag == "ul": return true
-    false
+    (_tag_flags(tag) & _TF_CLOSES_P) != 0
 
 fn _html_special_elem(tag: text) -> bool:
     """The HTML5 "special" element category, restricted to the tags this
     tree builder can actually put on the open-element stack."""
-    if tag == "address": return true
-    if tag == "article": return true
-    if tag == "aside": return true
-    if tag == "blockquote": return true
-    if tag == "body": return true
-    if tag == "button": return true
-    if tag == "caption": return true
-    if tag == "center": return true
-    if tag == "col": return true
-    if tag == "colgroup": return true
-    if tag == "dd": return true
-    if tag == "details": return true
-    if tag == "dir": return true
-    if tag == "div": return true
-    if tag == "dl": return true
-    if tag == "dt": return true
-    if tag == "fieldset": return true
-    if tag == "figcaption": return true
-    if tag == "figure": return true
-    if tag == "footer": return true
-    if tag == "form": return true
-    if tag == "h1": return true
-    if tag == "h2": return true
-    if tag == "h3": return true
-    if tag == "h4": return true
-    if tag == "h5": return true
-    if tag == "h6": return true
-    if tag == "head": return true
-    if tag == "header": return true
-    if tag == "hgroup": return true
-    if tag == "hr": return true
-    if tag == "html": return true
-    if tag == "iframe": return true
-    if tag == "li": return true
-    if tag == "main": return true
-    if tag == "menu": return true
-    if tag == "nav": return true
-    if tag == "object": return true
-    if tag == "ol": return true
-    if tag == "p": return true
-    if tag == "pre": return true
-    if tag == "script": return true
-    if tag == "section": return true
-    if tag == "select": return true
-    if tag == "style": return true
-    if tag == "summary": return true
-    if tag == "table": return true
-    if tag == "tbody": return true
-    if tag == "td": return true
-    if tag == "template": return true
-    if tag == "textarea": return true
-    if tag == "tfoot": return true
-    if tag == "th": return true
-    if tag == "thead": return true
-    if tag == "title": return true
-    if tag == "tr": return true
-    if tag == "ul": return true
-    false
+    (_tag_flags(tag) & _TF_SPECIAL) != 0
 
 fn _li_scope_barrier(tag: text) -> bool:
     """Ends the li/dd/dt implicit-close search. HTML5 walks the open-element
     stack downwards and aborts on a special element, EXCEPT `address`, `div`
     and `p`, which it walks straight through."""
-    if tag == "address": return false
-    if tag == "div": return false
-    if tag == "p": return false
-    _html_special_elem(tag)
+    (_tag_flags(tag) & _TF_LI_BARRIER) != 0
 
 fn _apply_attrs(node: BeDomNode, attrs: [HtmlAttr]) -> BeDomNode:
     """Apply attributes to node and return the modified node."""
@@ -787,6 +786,77 @@ fn _build_from_tokens(
         HTML_MAX_NODES
     else:
         requested_node_limit
+    # Stack: [#document, html, head] initially
+    # We'll switch from head-mode to body-mode on first body content
+    val doc_node = BeDomNode.element_with_id(1, "#document")
+    val html_el = BeDomNode.element_with_id(2, "html")
+    val head_el = BeDomNode.element_with_id(3, "head")
+    val stack = _tree_stack_new()
+    stack.push_open(doc_node)
+    stack.push_open(html_el)
+    stack.push_open(head_el)
+    val run = _build_from_tokens_at(tokenized, node_limit, _CanonicalResume(
+        stack: stack, ti: 0, next_node_id: 5, in_body: false,
+        in_script: false, script_content: "", skipped_raw_text_tag: "",
+        in_style: false, style_content: "", truncated: tokenized.truncated,
+        handback: false
+    ))
+    run.result
+
+fn _tree_stack_new() -> _TreeStack:
+    val empty_node = BeDomNode.element_with_id(0, "")
+    _TreeStack(
+        nodes: [empty_node; HTML_MAX_TREE_DEPTH],
+        tag_names: [""; HTML_MAX_TREE_DEPTH],
+        parent_indices: [-1; HTML_MAX_TREE_DEPTH],
+        length: 0, open_p_count: 0, empty: empty_node,
+        afe_ids: [], afe_tags: [], afe_attrs: [], aa_other_end_tag: false
+    )
+
+# reason: token index and node id counter of the parser state handed to the canonical builder
+@allow(primitive_api)
+class _CanonicalResume:
+    """Parser state the canonical builder starts from: a fresh document, or
+    the open elements of `_DirectHtmlArena` at the token that first needs the
+    list of active formatting elements."""
+    stack: _TreeStack
+    ti: i64
+    next_node_id: i64
+    in_body: bool
+    in_script: bool
+    script_content: text
+    skipped_raw_text_tag: text
+    in_style: bool
+    style_content: text
+    truncated: bool
+    handback: bool
+
+# reason: stop token index and node id counter of a canonical builder run
+@allow(primitive_api)
+class _CanonicalRun:
+    """A canonical builder run: the finished tree (`stop_ti` -1), or the
+    state at token `stop_ti`, where the list of active formatting elements
+    became empty again and the direct projection takes the open elements
+    back into its arena."""
+    result: TreeBuilderResult
+    stop_ti: i64
+    stack: _TreeStack
+    next_node_id: i64
+    in_body: bool
+    skipped_raw_text_tag: text
+    truncated: bool
+    # The run set attributes on an open html, head or body element.
+    attrs_changed: bool
+
+fn _build_from_tokens_at(
+    tokenized: HtmlTokenizeResult, node_limit: i64, resume: _CanonicalResume
+) -> _CanonicalRun:
+    """Tree construction from token `resume.ti` on, over `resume.stack`.
+
+    With `resume.handback`, stops at the first later token boundary where
+    the list of active formatting elements is empty and no raw-text element
+    is open: from there the direct projection's arena builds the same tree.
+    """
     val tokens = tokenized.tokens
     val ntok = tokens.len()
 
@@ -794,42 +864,44 @@ fn _build_from_tokens(
     var script_bodies: [text] = []
     var script_src_paths: [text] = []
 
-    # Stack: [#document, html, head] initially
-    # We'll switch from head-mode to body-mode on first body content
-    var next_node_id: i64 = 1
-    val doc_node = BeDomNode.element_with_id(next_node_id, "#document")
-    next_node_id = next_node_id + 1
-    val html_el = BeDomNode.element_with_id(next_node_id, "html")
-    next_node_id = next_node_id + 1
-    val head_el = BeDomNode.element_with_id(next_node_id, "head")
-    next_node_id = next_node_id + 1
-    val body_el = BeDomNode.element_with_id(next_node_id, "body")
-    next_node_id = next_node_id + 1
+    val stack = resume.stack
+    val doc_node = stack.nodes[0]
+    # The body element keeps id 4 whether it is built here or by the arena;
+    # a run that starts in the body never opens it.
+    val body_el = if resume.in_body:
+        stack.empty
+    else:
+        BeDomNode.element_with_id(4, "body")
+    var next_node_id = resume.next_node_id
 
-    val empty_node = BeDomNode.element_with_id(0, "")
-    val stack = _TreeStack(
-        nodes: [empty_node; HTML_MAX_TREE_DEPTH],
-        tag_names: [""; HTML_MAX_TREE_DEPTH],
-        parent_indices: [-1; HTML_MAX_TREE_DEPTH],
-        length: 0, open_p_count: 0, empty: empty_node,
-        afe_ids: [], afe_tags: [], afe_attrs: [], aa_other_end_tag: false
-    )
-    stack.push_open(doc_node)
-    stack.push_open(html_el)
-    stack.push_open(head_el)
-
-    var in_body = false
-    var in_script = false
+    var in_body = resume.in_body
+    var in_script = resume.in_script
     var script_in_template = false
-    var script_content = ""
+    var script_content = resume.script_content
     var script_src = ""
-    var skipped_raw_text_tag = ""
-    var in_style = false
-    var style_content = ""
-    var truncated = tokenized.truncated
+    var skipped_raw_text_tag = resume.skipped_raw_text_tag
+    var in_style = resume.in_style
+    var style_content = resume.style_content
+    var truncated = resume.truncated
 
-    var ti = 0
+    val handback = resume.handback
+    var attrs_changed = false
+    var ti = resume.ti
     while ti < ntok:
+        if (
+            handback and ti > resume.ti and stack.afe_ids.len() == 0 and
+            not in_script and not in_style and
+            stack.length + 8 < HTML_MAX_TREE_DEPTH
+        ):
+            return _CanonicalRun(
+                result: TreeBuilderResult(
+                    doc: doc_node, scripts: script_bodies,
+                    src_paths: script_src_paths, truncated: truncated
+                ),
+                stop_ti: ti, stack: stack, next_node_id: next_node_id,
+                in_body: in_body, skipped_raw_text_tag: skipped_raw_text_tag,
+                truncated: truncated, attrs_changed: attrs_changed
+            )
         val tok = tokens[ti]
         if (next_node_id > node_limit and _token_would_create_node(
             tok, in_body, in_script, skipped_raw_text_tag
@@ -854,6 +926,7 @@ fn _build_from_tokens(
             if t == "html":
                 val html_idx = stack.find_tag("html")
                 if html_idx >= 0:
+                    attrs_changed = true
                     stack.nodes[html_idx] = _apply_attrs(
                         stack.nodes[html_idx], tok.attrs
                     )
@@ -861,6 +934,7 @@ fn _build_from_tokens(
             elif t == "head":
                 val head_idx = stack.find_tag("head")
                 if head_idx >= 0:
+                    attrs_changed = true
                     stack.nodes[head_idx] = _apply_attrs(
                         stack.nodes[head_idx], tok.attrs
                     )
@@ -874,6 +948,7 @@ fn _build_from_tokens(
                 else:
                     val body_idx = stack.find_tag("body")
                     if body_idx >= 0:
+                        attrs_changed = true
                         stack.nodes[body_idx] = _apply_attrs(
                             stack.nodes[body_idx], tok.attrs
                         )
@@ -1131,9 +1206,14 @@ fn _build_from_tokens(
         stack.close_top()
 
     val final_doc = stack.root_or(doc_node)
-    TreeBuilderResult(
-        doc: final_doc, scripts: script_bodies,
-        src_paths: script_src_paths, truncated: truncated
+    _CanonicalRun(
+        result: TreeBuilderResult(
+            doc: final_doc, scripts: script_bodies,
+            src_paths: script_src_paths, truncated: truncated
+        ),
+        stop_ti: -1, stack: stack, next_node_id: next_node_id,
+        in_body: in_body, skipped_raw_text_tag: skipped_raw_text_tag,
+        truncated: truncated, attrs_changed: attrs_changed
     )
 
 fn _flat_projection_attrs(node: BeDomNode) -> text:
@@ -1262,14 +1342,24 @@ fn _find_direct_attr(attrs: [HtmlAttr], name: text) -> text:
     ""
 
 class _DirectHtmlArena:
-    """Fast path for well-nested markup only.
+    """Fast path for well-nested markup.
 
-    The arena has no list of active formatting elements. As soon as the
-    token stream needs one -- a formatting element closed by anything but its
-    own end tag at the top of the stack, or a nested `<a>` -- it sets
-    `needs_canonical` and the projection is rebuilt from the canonical
-    builder (`html_tree_builder_build_with_parse_limits`), which owns the
-    adoption agency algorithm. There is no second implementation of it here.
+    The arena has no list of active formatting elements; it records, per
+    open element, whether the canonical builder would have given it a
+    formatting entry (1) or a marker (2) in that list (`st_afe`). While no
+    such element leaves the stack other than through its own end tag, that
+    list is exactly those open entries, and the arena builds the same tree
+    as the canonical builder. At the first token that would break this -- a
+    formatting element or marker closed implicitly, a misnested formatting
+    end tag, a nested `<a>`, a fourth equal formatting element (Noah's Ark),
+    or a stack near its depth cap -- `html_tree_builder_direct_projection`
+    hands the open elements to the canonical builder
+    (`_build_from_tokens_at`), which owns the adoption agency algorithm, and
+    continues from that token. Completed arena subtrees stay in the arena.
+    When the canonical list is empty again the arena takes the open
+    elements back (`adopt_canonical_stack`); the subtrees that run completed
+    stay canonical nodes, referenced from `dom_refs`. There is no second
+    implementation of the algorithm here.
     """
     tags: [text]
     texts: [text]
@@ -1280,10 +1370,23 @@ class _DirectHtmlArena:
     st_idx: [i32]
     st_tag: [text]
     st_parent: [i32]
+    st_afe: [i32]
     st_len: i32
     open_p_count: i32
+    # Open svg/math elements; foreign content needs one.
+    foreign_open: i32
+    # Open elements with a formatting entry (st_afe 1).
+    afe_open: i32
     empty_attrs: [HtmlAttr]
     needs_canonical: bool
+    # Completed subtrees built by a canonical run. An arena node standing for
+    # dom_refs[k] is a leaf whose first_child is -(k + 2).
+    dom_refs: [BeDomNode]
+    # The canonical stack of the last hand-off, reused by the next one (0 or 1).
+    resume_stacks: [_TreeStack]
+    # Per stack slot, the BeDomNode a hand-off built for that slot's arena
+    # node (valid while its node_id is -(arena index + 2)).
+    st_dom: [BeDomNode]
 
     me alloc_node(tag: text, text_data: text, node_attrs: [HtmlAttr]) -> i32:
         val id = self.tags.len() as i32
@@ -1331,19 +1434,18 @@ class _DirectHtmlArena:
         -1
 
     fn in_foreign_content() -> bool:
+        if self.foreign_open == 0:
+            return false
         var i = self.st_len - 1
         while i >= 0:
-            val tag = self.st_tag[i]
-            if (
-                tag == "foreignobject" or tag == "desc" or tag == "mi" or
-                tag == "mo" or tag == "mn" or tag == "ms" or tag == "mtext"
-            ):
+            val tf = _tag_flags(self.st_tag[i])
+            if (tf & _TF_INTEGRATION) != 0:
                 return false
-            if tag == "annotation-xml":
+            if (tf & _TF_ANNOTATION_XML) != 0:
                 val enc = _find_direct_attr(self.attrs[self.st_idx[i]], "encoding").trim().lower()
                 if enc == "text/html" or enc == "application/xhtml+xml":
                     return false
-            if tag == "svg" or tag == "math":
+            if (tf & _TF_FOREIGN_ROOT) != 0:
                 return true
             i = i - 1
         false
@@ -1356,6 +1458,10 @@ class _DirectHtmlArena:
         val parent_id = self.st_parent[completed_pos]
         if self.st_tag[completed_pos] == "p":
             self.open_p_count = self.open_p_count - 1
+        if self.foreign_open > 0 and _is_foreign_root(self.st_tag[completed_pos]):
+            self.foreign_open = self.foreign_open - 1
+        if self.afe_open > 0 and self.st_afe[completed_pos] == 1:
+            self.afe_open = self.afe_open - 1
         self.link_child(parent_id, completed_id)
         self.st_tag[completed_pos] = ""
         self.st_len = completed_pos
@@ -1368,34 +1474,86 @@ class _DirectHtmlArena:
             val completed_id = self.st_idx[completed_pos]
             val parent_id = self.st_parent[completed_pos]
             val top_t = self.st_tag[completed_pos]
-            if top_t != tag and _is_formatting_elem(top_t):
-                # Implicitly closed formatting element: the canonical
-                # builder would reconstruct it later.
+            val popped_afe = self.st_afe[completed_pos]
+            if top_t != tag and (popped_afe == 1 or popped_afe == 2):
+                # Safety net; `close_pops_afe` hands off before this.
                 self.needs_canonical = true
+            if popped_afe == 1:
+                self.afe_open = self.afe_open - 1
             if top_t == "p":
                 self.open_p_count = self.open_p_count - 1
+            if self.foreign_open > 0 and _is_foreign_root(top_t):
+                self.foreign_open = self.foreign_open - 1
             self.link_child(parent_id, completed_id)
             self.st_tag[completed_pos] = ""
             self.st_len = completed_pos
             if top_t == tag:
                 limit = 0
 
+    fn close_pops_afe(tag: text) -> bool:
+        """`close_through(tag)` would pop an element that has a formatting
+        entry or marker, which the canonical builder would leave listed, or
+        `tag` is a marker element without its marker (including when it sits
+        more than 200 elements below the top of stack), whose end tag clears
+        the list back to an earlier marker."""
+        var pos = self.st_len - 1
+        var limit = 200
+        while limit > 0 and pos >= 1:
+            limit = limit - 1
+            if self.st_tag[pos] == tag:
+                return self.st_afe[pos] == 3
+            val kind = self.st_afe[pos]
+            if kind == 1 or kind == 2:
+                return true
+            pos = pos - 1
+        _afe_marker_elem(tag)
+
+    fn start_needs_canonical(t: text, formatting: bool, closes_p: bool) -> bool:
+        """The start tag `t` needs the list of active formatting elements.
+        `closes_p`: it closes an open `p` first."""
+        if t == "a" and self.find_tag("a") >= 0:
+            return true
+        if closes_p and self.close_pops_afe("p"):
+            return true
+        if t == "li" and self.find_tag_in_list_item_scope("li") >= 0:
+            return self.close_pops_afe("li")
+        if t == "dt" or t == "dd":
+            val open_dt = self.find_tag_in_list_item_scope("dt")
+            val open_dd = self.find_tag_in_list_item_scope("dd")
+            if open_dt > open_dd:
+                return self.close_pops_afe("dt")
+            if open_dd >= 0:
+                return self.close_pops_afe("dd")
+        if formatting:
+            # Noah's Ark: the fourth equal entry after the last marker
+            # drops the earliest one from the list.
+            var same = 0
+            var pos = self.st_len - 1
+            while pos >= 0 and self.st_afe[pos] != 2:
+                if self.st_afe[pos] == 1 and self.st_tag[pos] == t:
+                    same = same + 1
+                pos = pos - 1
+            if same >= 3:
+                return true
+        false
+
     me push_open(node_id: i32, tag: text):
         if self.st_len >= self.st_idx.len():
-            if _is_formatting_elem(self.top_tag()):
+            if self.st_afe[self.st_len - 1] != 0:
                 self.needs_canonical = true
             self.close_top()
         val p_id = if self.st_len > 0: self.st_idx[self.st_len - 1] else: -1
         self.st_idx[self.st_len] = node_id
         self.st_tag[self.st_len] = tag
         self.st_parent[self.st_len] = p_id
+        self.st_afe[self.st_len] = 0
         if tag == "p":
             self.open_p_count = self.open_p_count + 1
         self.st_len = self.st_len + 1
 
     me foster_push_open(node_id: i32, tag: text):
         if self.st_len >= self.st_idx.len():
-            if _is_formatting_elem(self.top_tag()):
+            if self.st_afe[self.st_len - 1] != 0:
                 self.needs_canonical = true
             self.close_top()
         var table_pos = self.st_len - 1
@@ -1406,9 +1564,121 @@ class _DirectHtmlArena:
         self.st_idx[self.st_len] = node_id
         self.st_tag[self.st_len] = tag
         self.st_parent[self.st_len] = p_id
+        self.st_afe[self.st_len] = 0
         if tag == "p":
             self.open_p_count = self.open_p_count + 1
         self.st_len = self.st_len + 1
+
+    me set_top_afe(kind: i32):
+        """0 none, 1 formatting entry, 2 marker, 3 marker element pushed
+        without a marker (foster-parented)."""
+        self.st_afe[self.st_len - 1] = kind
+        if kind == 1:
+            self.afe_open = self.afe_open + 1
+
+    me adopt_child(parent_idx: i32, child: BeDomNode):
+        if child.tag_name == _ARENA_REF_TAG:
+            # Splice the whole completed-children chain back in.
+            val owner = child.node_id as i32
+            val first = self.first_child[owner]
+            if first < 0:
+                return
+            val last = self.last_child[owner]
+            val prev_last = self.last_child[parent_idx]
+            if prev_last < 0:
+                self.first_child[parent_idx] = first
+            else:
+                self.next_sib[prev_last] = first
+            self.next_sib[last] = -1
+            self.last_child[parent_idx] = last
+            return
+        val ref_idx = self.alloc_node("#dom-ref", "", self.empty_attrs)
+        self.first_child[ref_idx] = -(self.dom_refs.len() as i32) - 2
+        self.dom_refs.push(child)
+        self.link_child(parent_idx, ref_idx)
+
+    me adopt_canonical_stack(stack: _TreeStack, attrs_changed: bool):
+        """Take the canonical builder's open elements back, with their
+        completed children re-linked in order; none keeps a formatting
+        entry, since the canonical list is empty. An element that came from
+        this arena keeps its arena node (its BeDomNode stays cached in
+        `st_dom` for the next hand-off), and one the run left untouched --
+        same slot, same parent, no new children -- costs a few reads.
+        Elements the run created, and `html`/`head`/`body` when the run set
+        attributes on them (`attrs_changed`), become new arena nodes with the
+        attributes the canonical node holds."""
+        val old_len = self.st_len
+        val recount_foreign = self.foreign_open > 0
+        var foreign = 0
+        var pos = 0
+        while pos < stack.length:
+            val node = stack.nodes[pos]
+            val nid = node.node_id
+            val kids = node.children
+            var reuse = nid <= -2
+            if reuse and attrs_changed:
+                val t = node.tag_name
+                reuse = t != "html" and t != "head" and t != "body"
+            var aid = if reuse: (-nid - 2) as i32 else: -1
+            if reuse and pos < old_len and self.st_idx[pos] == aid:
+                val pp = stack.parent_indices[pos]
+                val want_parent = if pp >= 0: self.st_idx[pp] else: -1
+                val own_chain = self.first_child[aid] >= 0
+                val unchanged = if own_chain:
+                    kids.len() == 1 and kids[0].node_id == aid as i64 and kids[0].tag_name == _ARENA_REF_TAG
+                else:
+                    kids.len() == 0
+                if unchanged and want_parent == self.st_parent[pos]:
+                    self.st_afe[pos] = 0
+                    pos = pos + 1
+                    continue
+            var first_kid = 0
+            if reuse and (
+                kids.len() > 0 and kids[0].tag_name == _ARENA_REF_TAG and
+                kids[0].node_id == aid as i64
+            ):
+                # Its own completed children are still linked.
+                first_kid = 1
+                self.st_dom[pos] = node
+            elif reuse and self.first_child[aid] < 0:
+                # No placeholder for its chain exists anywhere.
+                self.st_dom[pos] = node
+            elif reuse:
+                # The adoption agency moved its chain placeholder to another
+                # element, which still expands this node's chain: keep it.
+                aid = self.alloc_node(node.tag_name, "", self.attrs[aid])
+            else:
+                aid = self.alloc_node(node.tag_name, "", _direct_attrs_of(node))
+            var ki = first_kid
+            while ki < kids.len():
+                self.adopt_child(aid, kids[ki])
+                ki = ki + 1
+            self.st_idx[pos] = aid
+            self.st_tag[pos] = stack.tag_names[pos]
+            val parent_pos = stack.parent_indices[pos]
+            self.st_parent[pos] = if parent_pos >= 0: self.st_idx[parent_pos] else: -1
+            # Dropping a 3 (marker element without its marker) is safe: the
+            # list is empty here, so at its end tag the only entries to clear
+            # belong to slots opened above it later, which are 1 or 2 and hand
+            # off through `close_pops_afe` first.
+            self.st_afe[pos] = 0
+            if not recount_foreign and _is_foreign_root(self.st_tag[pos]):
+                foreign = foreign + 1
+            pos = pos + 1
+        while pos < old_len:
+            self.st_tag[pos] = ""
+            pos = pos + 1
+        self.st_len = stack.length
+        self.open_p_count = stack.open_p_count
+        self.afe_open = 0
+        if recount_foreign:
+            # Untouched slots may hold svg/math: count every slot.
+            var fp = 0
+            while fp < self.st_len:
+                if _is_foreign_root(self.st_tag[fp]):
+                    foreign = foreign + 1
+                fp = fp + 1
+        self.foreign_open = foreign
 
     me append_child(child_id: i32):
         if self.st_len == 0:
@@ -1423,6 +1693,10 @@ class _DirectHtmlArena:
         if parent_pos >= 0:
             self.link_child(self.st_idx[parent_pos], child_id)
 
+fn _is_foreign_root(tag: text) -> bool:
+    val n = tag.len()
+    (n == 3 and tag == "svg") or (n == 4 and tag == "math")
+
 fn _direct_attrs_of(node: BeDomNode) -> [HtmlAttr]:
     var out: [HtmlAttr] = []
     for name in node.attr_names():
@@ -1430,54 +1704,192 @@ fn _direct_attrs_of(node: BeDomNode) -> [HtmlAttr]:
             out.push(HtmlAttr(name: name, value: node.get_attr(name)))
     out
 
-fn _direct_projection_from_canonical(
-    req: HtmlDirectRequest, tokenized: HtmlTokenizeResult
-) -> HtmlDirectProjection:
-    """Flatten the canonical builder's tree (adoption agency included).
+# Child placeholder for the completed children of an arena node, in order
+# (first_child .. last_child); node_id is that node's arena index.
+val _ARENA_REF_TAG: text = "#arena-children"
 
-    Reuses the arena's token list, so the document is tokenized once.
-    """
-    val built = _build_from_tokens(tokenized, req.node_limit)
-    val projection_limit = if req.node_limit < 4:
+fn _direct_projection_limit(req: HtmlDirectRequest) -> i64:
+    if req.node_limit < 4:
         4
     elif req.node_limit > HTML_MAX_NODES:
         HTML_MAX_NODES
     else:
         req.node_limit
-    var nodes: [HtmlDirectNode] = []
-    var node_stack: [BeDomNode] = [built.doc]
-    var parent_stack: [i32] = [-1]
-    var depth_stack: [i32] = [0]
-    var truncated = built.truncated
-    while node_stack.len() > 0:
-        val stack_idx = node_stack.len() - 1
-        val node = node_stack[stack_idx]
-        val parent = parent_stack[stack_idx]
-        val depth = depth_stack[stack_idx]
-        node_stack.pop()
-        parent_stack.pop()
-        depth_stack.pop()
-        if nodes.len() >= projection_limit:
+
+fn _direct_projection_from_canonical(
+    req: HtmlDirectRequest, tokenized: HtmlTokenizeResult,
+    arena: _DirectHtmlArena
+) -> HtmlDirectProjection:
+    """Safety net: rebuild the whole projection with the canonical builder.
+
+    Reuses the arena's token list, so the document is tokenized once.
+    """
+    val built = _build_from_tokens(tokenized, req.node_limit)
+    _direct_projection_flatten(req, built.doc, -1, built.truncated, arena)
+
+fn _arena_resume_stack(arena: _DirectHtmlArena) -> _TreeStack?:
+    """The arena's open elements as a canonical builder stack.
+
+    Each open element keeps its completed children as one `_ARENA_REF_TAG`
+    placeholder, so the hand-off costs O(open elements). An element handed
+    off before keeps its BeDomNode (`st_dom`). Its formatting
+    entry or marker is replayed through the canonical builder's own
+    `afe_push` / `afe_push_marker`. An open element
+    gets node id -(arena index + 2), which no canonical node id or marker
+    uses. Returns None when a parent is not open (the caller rebuilds from
+    scratch)."""
+    var stack = if arena.resume_stacks.len() > 0:
+        arena.resume_stacks[0]
+    else:
+        _tree_stack_new()
+    if arena.resume_stacks.len() == 0:
+        arena.resume_stacks.push(stack)
+    stack.length = 0
+    stack.afe_ids = []
+    stack.afe_tags = []
+    stack.afe_attrs = []
+    stack.aa_other_end_tag = false
+    var pos = 0
+    while pos < arena.st_len:
+        val aid = arena.st_idx[pos]
+        val tag = arena.tags[aid]
+        val conv_id = -((aid + 2) as i64)
+        var node = arena.st_dom[pos]
+        if node.node_id != conv_id:
+            node = _apply_attrs(BeDomNode.element_with_id(conv_id, tag), arena.attrs[aid])
+            arena.st_dom[pos] = node
+        if arena.first_child[aid] >= 0:
+            node.children = [BeDomNode.element_with_id(aid as i64, _ARENA_REF_TAG)]
+        elif node.children.len() > 0:
+            node.children = []
+        var parent_pos = -1
+        val parent_aid = arena.st_parent[pos]
+        if pos > 0 and arena.st_idx[pos - 1] == parent_aid:
+            parent_pos = pos - 1
+        elif parent_aid >= 0:
+            var q = pos - 1
+            while q >= 0 and parent_pos < 0:
+                if arena.st_idx[q] == parent_aid:
+                    parent_pos = q
+                q = q - 1
+            if parent_pos < 0:
+                return None
+        stack.nodes[pos] = node
+        stack.tag_names[pos] = tag
+        stack.parent_indices[pos] = parent_pos
+        stack.length = pos + 1
+        if arena.st_afe[pos] == 1:
+            stack.afe_push(node.node_id, tag, arena.attrs[aid])
+        elif arena.st_afe[pos] == 2:
+            stack.afe_push_marker()
+        pos = pos + 1
+    stack.open_p_count = arena.open_p_count
+    stack
+
+fn _direct_projection_flatten(
+    req: HtmlDirectRequest, root_dom: BeDomNode, root_ref: i32,
+    truncated_in: bool, arena: _DirectHtmlArena
+) -> HtmlDirectProjection:
+    """Pre-order flatten from the arena node `root_ref`, or from `root_dom`
+    when it is -1. Arena nodes are emitted with their token attributes,
+    canonical nodes with `_direct_attrs_of`; the two kinds link to each
+    other through `_ARENA_REF_TAG` placeholders and arena dom refs."""
+    val projection_limit = _direct_projection_limit(req)
+    var out_nodes: [HtmlDirectNode] = []
+    # An entry >= 0 is an arena index; -1 takes the top of dom_pending.
+    var dfs_idx: [i32] = [root_ref]
+    var dfs_parent: [i32] = [-1]
+    var dfs_depth: [i32] = [0]
+    var dom_pending: [BeDomNode] = []
+    if root_ref < 0:
+        dom_pending.push(root_dom)
+    var sibs: [i32] = []
+    var truncated = truncated_in
+    while dfs_idx.len() > 0:
+        val top = dfs_idx.len() - 1
+        val u = dfs_idx[top]
+        val par = dfs_parent[top]
+        val dep = dfs_depth[top]
+        dfs_idx.pop()
+        dfs_parent.pop()
+        dfs_depth.pop()
+        if out_nodes.len() >= projection_limit:
             truncated = true
-            node_stack = []
-            parent_stack = []
-            depth_stack = []
+            dfs_idx = []
+            dfs_parent = []
+            dfs_depth = []
+            dom_pending = []
             continue
-        val projected_index = nodes.len() as i32
-        nodes.push(HtmlDirectNode(
-            tag: node.tag_name,
-            text_data: node.data,
-            attrs: _direct_attrs_of(node),
-            parent: parent,
-            depth: depth
+        val p_idx = out_nodes.len() as i32
+        val nc_dep = dep + 1
+        var dom_node = root_dom
+        var is_dom = u < 0
+        if is_dom:
+            dom_node = dom_pending[dom_pending.len() - 1]
+            dom_pending.pop()
+        else:
+            val fcu = arena.first_child[u]
+            if fcu <= -2:
+                dom_node = arena.dom_refs[-fcu - 2]
+                is_dom = true
+        if is_dom:
+            out_nodes.push(HtmlDirectNode(
+                tag: dom_node.tag_name,
+                text_data: dom_node.data,
+                attrs: _direct_attrs_of(dom_node),
+                parent: par,
+                depth: dep
+            ))
+            var child_i = dom_node.children.len()
+            while child_i > 0:
+                child_i = child_i - 1
+                val child = dom_node.children[child_i]
+                if child.tag_name == _ARENA_REF_TAG:
+                    val owner = child.node_id as i32
+                    sibs = []
+                    var c = arena.first_child[owner]
+                    val last = arena.last_child[owner]
+                    while c >= 0:
+                        sibs.push(c)
+                        c = if c == last: -1 else: arena.next_sib[c]
+                    var si = sibs.len() - 1
+                    while si >= 0:
+                        dfs_idx.push(sibs[si])
+                        dfs_parent.push(p_idx)
+                        dfs_depth.push(nc_dep)
+                        si = si - 1
+                else:
+                    dfs_idx.push(-1)
+                    dom_pending.push(child)
+                    dfs_parent.push(p_idx)
+                    dfs_depth.push(nc_dep)
+            continue
+        out_nodes.push(HtmlDirectNode(
+            tag: arena.tags[u],
+            text_data: arena.texts[u],
+            attrs: arena.attrs[u],
+            parent: par,
+            depth: dep
         ))
-        var child_i = node.children.len()
-        while child_i > 0:
-            child_i = child_i - 1
-            node_stack.push(node.children[child_i])
-            parent_stack.push(projected_index)
-            depth_stack.push(depth + 1)
-    HtmlDirectProjection(nodes: nodes, truncated: truncated)
+        val fc = arena.first_child[u]
+        if fc >= 0:
+            if arena.next_sib[fc] < 0:
+                dfs_idx.push(fc)
+                dfs_parent.push(p_idx)
+                dfs_depth.push(nc_dep)
+            else:
+                sibs = []
+                var c = fc
+                while c >= 0:
+                    sibs.push(c)
+                    c = arena.next_sib[c]
+                var si = sibs.len() - 1
+                while si >= 0:
+                    dfs_idx.push(sibs[si])
+                    dfs_parent.push(p_idx)
+                    dfs_depth.push(nc_dep)
+                    si = si - 1
+    HtmlDirectProjection(nodes: out_nodes, truncated: truncated)
 
 pub fn html_tree_builder_direct_projection(req: HtmlDirectRequest) -> HtmlDirectProjection:
     """Build flat pre-order nodes with parsed attributes in one pass without BeDomNode trees."""
@@ -1499,8 +1911,11 @@ pub fn html_tree_builder_direct_projection(req: HtmlDirectRequest) -> HtmlDirect
         st_idx: [-1; HTML_MAX_TREE_DEPTH],
         st_tag: [""; HTML_MAX_TREE_DEPTH],
         st_parent: [-1; HTML_MAX_TREE_DEPTH],
-        st_len: 0, open_p_count: 0, empty_attrs: empty_attrs,
-        needs_canonical: false
+        st_afe: [0; HTML_MAX_TREE_DEPTH],
+        st_len: 0, open_p_count: 0, foreign_open: 0, afe_open: 0,
+        empty_attrs: empty_attrs,
+        needs_canonical: false, dom_refs: [], resume_stacks: [],
+        st_dom: [BeDomNode.element_with_id(0, ""); HTML_MAX_TREE_DEPTH]
     )
     val doc_id = arena.alloc_node("#document", "", empty_attrs)
     val html_id = arena.alloc_node("html", "", empty_attrs)
@@ -1519,10 +1934,43 @@ pub fn html_tree_builder_direct_projection(req: HtmlDirectRequest) -> HtmlDirect
     var style_content = ""
     var truncated = tokenized.truncated
 
+    var handoff = false
     var ti = 0
     while ti < ntok:
         if arena.needs_canonical:
-            return _direct_projection_from_canonical(req, tokenized)
+            return _direct_projection_from_canonical(req, tokenized, arena)
+        if handoff:
+            # Continue with the canonical builder, which owns the adoption
+            # agency algorithm, from this token over the open elements.
+            handoff = false
+            val stack_opt = _arena_resume_stack(arena)
+            if stack_opt.is_none():
+                return _direct_projection_from_canonical(req, tokenized, arena)
+            val run = _build_from_tokens_at(tokenized, node_limit, _CanonicalResume(
+                stack: stack_opt.unwrap(), ti: ti, next_node_id: next_node_id,
+                in_body: in_body, in_script: in_script,
+                script_content: script_content,
+                skipped_raw_text_tag: skipped_raw_text_tag, in_style: in_style,
+                style_content: style_content, truncated: truncated,
+                handback: true
+            ))
+            if run.stop_ti < 0:
+                return _direct_projection_flatten(
+                    req, run.result.doc, -1, run.result.truncated, arena
+                )
+            # The list is empty again: take the open elements back.
+            arena.adopt_canonical_stack(run.stack, run.attrs_changed)
+            ti = run.stop_ti
+            next_node_id = run.next_node_id
+            in_body = run.in_body
+            in_script = false
+            script_content = ""
+            in_style = false
+            style_content = ""
+            skipped_raw_text_tag = run.skipped_raw_text_tag
+            truncated = run.truncated
+            continue
+        val tok_ti = ti
         val tok = tokens[ti]
         if (next_node_id > node_limit and _token_would_create_node(
             tok, in_body, in_script, skipped_raw_text_tag
@@ -1537,20 +1985,30 @@ pub fn html_tree_builder_direct_projection(req: HtmlDirectRequest) -> HtmlDirect
             pass_dn
         elif tok.token_kind == HtmlTokenKind.StartTag:
             val t = tok.tag_name
-            if t == "html":
-                if arena.find_tag("html") >= 0:
-                    arena.attrs[html_id] = _merge_direct_attrs(arena.attrs[html_id], tok.attrs)
-            elif t == "head":
-                if arena.find_tag("head") >= 0:
-                    arena.attrs[head_id] = _merge_direct_attrs(arena.attrs[head_id], tok.attrs)
+            if arena.st_len + 2 >= arena.st_idx.len():
+                # Near the depth cap the canonical builder decides what closes.
+                handoff = true
+                ti = tok_ti
+                continue
+            if t == "html" or t == "head":
+                # By position: a canonical run may have rebuilt these nodes.
+                val open_pos = arena.find_tag(t)
+                if open_pos >= 0:
+                    val open_id = arena.st_idx[open_pos]
+                    arena.attrs[open_id] = _merge_direct_attrs(arena.attrs[open_id], tok.attrs)
+                    arena.st_dom[open_pos] = BeDomNode.element_with_id(0, "")
             elif t == "body":
                 if not in_body:
                     arena.close_top()
                     arena.attrs[body_id] = tok.attrs
                     arena.push_open(body_id, "body")
                     in_body = true
-                elif arena.find_tag("body") >= 0:
-                    arena.attrs[body_id] = _merge_direct_attrs(arena.attrs[body_id], tok.attrs)
+                else:
+                    val body_pos = arena.find_tag("body")
+                    if body_pos >= 0:
+                        val open_body = arena.st_idx[body_pos]
+                        arena.attrs[open_body] = _merge_direct_attrs(arena.attrs[open_body], tok.attrs)
+                        arena.st_dom[body_pos] = BeDomNode.element_with_id(0, "")
             elif t == "title":
                 next_node_id = next_node_id + 1
                 val tid = arena.alloc_node(t, "", tok.attrs)
@@ -1578,14 +2036,29 @@ pub fn html_tree_builder_direct_projection(req: HtmlDirectRequest) -> HtmlDirect
             elif t == "noscript":
                 skipped_raw_text_tag = t
             else:
+                val tf = _tag_flags(t)
+                val html_formatting = (
+                    (tf & _TF_FORMATTING) != 0 and
+                    (arena.foreign_open == 0 or not arena.in_foreign_content())
+                )
+                val closes_p = (
+                    arena.open_p_count > 0 and (tf & _TF_CLOSES_P) != 0 and
+                    arena.find_tag("p") >= 0
+                )
+                if (
+                    (
+                        closes_p or (tf & _TF_NO_RECONSTRUCT) != 0 or t == "a" or
+                        (html_formatting and arena.afe_open >= 3)
+                    ) and arena.start_needs_canonical(t, html_formatting, closes_p)
+                ):
+                    handoff = true
+                    ti = tok_ti
+                    continue
                 if not in_body:
                     arena.close_top()
                     arena.push_open(body_id, "body")
                     in_body = true
-                if t == "a" and arena.find_tag("a") >= 0:
-                    # A nested <a> runs the adoption agency algorithm.
-                    arena.needs_canonical = true
-                if arena.open_p_count > 0 and _closes_p_elem(t) and arena.find_tag("p") >= 0:
+                if closes_p:
                     arena.close_through("p")
                 if t == "li" and arena.find_tag_in_list_item_scope("li") >= 0:
                     arena.close_through("li")
@@ -1602,12 +2075,13 @@ pub fn html_tree_builder_direct_projection(req: HtmlDirectRequest) -> HtmlDirect
                     arena.push_open(tb_id, "tbody")
                 val top_tag = arena.top_tag()
                 val in_table_ctx = _is_table_context(top_tag)
-                val is_table_content = _is_table_content(t)
-                val foreign_self_closing = if tok.self_closing and not _is_void(t):
-                    (t == "svg" or t == "math" or arena.in_foreign_content())
+                val is_table_content = (tf & _TF_TABLE_CONTENT) != 0
+                val is_void = (tf & _TF_VOID) != 0
+                val foreign_self_closing = if tok.self_closing and not is_void:
+                    ((tf & _TF_FOREIGN_ROOT) != 0 or arena.in_foreign_content())
                 else:
                     false
-                if _is_void(t) or foreign_self_closing:
+                if is_void or foreign_self_closing:
                     next_node_id = next_node_id + 1
                     val vid = arena.alloc_node(t, "", tok.attrs)
                     if in_table_ctx and not is_table_content:
@@ -1618,10 +2092,22 @@ pub fn html_tree_builder_direct_projection(req: HtmlDirectRequest) -> HtmlDirect
                     next_node_id = next_node_id + 1
                     val fpid = arena.alloc_node(t, "", tok.attrs)
                     arena.foster_push_open(fpid, t)
+                    if html_formatting:
+                        arena.set_top_afe(1)
+                    elif (tf & _TF_AFE_MARKER) != 0:
+                        arena.set_top_afe(3)
+                    elif (tf & _TF_FOREIGN_ROOT) != 0:
+                        arena.foreign_open = arena.foreign_open + 1
                 else:
                     next_node_id = next_node_id + 1
                     val eid = arena.alloc_node(t, "", tok.attrs)
                     arena.push_open(eid, t)
+                    if html_formatting:
+                        arena.set_top_afe(1)
+                    elif (tf & _TF_AFE_MARKER) != 0:
+                        arena.set_top_afe(2)
+                    elif (tf & _TF_FOREIGN_ROOT) != 0:
+                        arena.foreign_open = arena.foreign_open + 1
         elif tok.token_kind == HtmlTokenKind.EndTag:
             val et = tok.tag_name
             if et == "script" and in_script:
@@ -1645,11 +2131,23 @@ pub fn html_tree_builder_direct_projection(req: HtmlDirectRequest) -> HtmlDirect
             elif et == "html" or et == "body" or et == "head":
                 pass_dn
             elif et == arena.top_tag():
+                if arena.st_afe[arena.st_len - 1] == 3:
+                    # A marker element without its marker: the canonical
+                    # builder clears the list back to an earlier marker.
+                    handoff = true
+                    ti = tok_ti
+                    continue
                 arena.close_top()
             elif _is_formatting_elem(et) and arena.find_tag(et) >= 0:
                 # Misnested formatting end tag: adoption agency territory.
-                arena.needs_canonical = true
+                handoff = true
+                ti = tok_ti
+                continue
             elif arena.find_tag(et) >= 0:
+                if arena.close_pops_afe(et):
+                    handoff = true
+                    ti = tok_ti
+                    continue
                 arena.close_through(et)
         elif tok.token_kind == HtmlTokenKind.Character:
             val data = tok.data
@@ -1680,61 +2178,13 @@ pub fn html_tree_builder_direct_projection(req: HtmlDirectRequest) -> HtmlDirect
                     arena.append_child(tn2)
 
     if arena.needs_canonical:
-        return _direct_projection_from_canonical(req, tokenized)
+        return _direct_projection_from_canonical(req, tokenized, arena)
     if not in_body:
         arena.close_top()
         arena.push_open(body_id, "body")
     while arena.st_len > 1:
         arena.close_top()
 
-    val projection_limit = if req.node_limit < 4:
-        4
-    elif req.node_limit > HTML_MAX_NODES:
-        HTML_MAX_NODES
-    else:
-        req.node_limit
-    var out_nodes: [HtmlDirectNode] = []
-    var dfs_idx: [i32] = [doc_id]
-    var dfs_parent: [i32] = [-1]
-    var dfs_depth: [i32] = [0]
-    var sibs: [i32] = []
-    while dfs_idx.len() > 0:
-        val top = dfs_idx.len() - 1
-        val u = dfs_idx[top]
-        val par = dfs_parent[top]
-        val dep = dfs_depth[top]
-        dfs_idx.pop()
-        dfs_parent.pop()
-        dfs_depth.pop()
-        if out_nodes.len() >= projection_limit:
-            truncated = true
-            dfs_idx = []
-            continue
-        val p_idx = out_nodes.len() as i32
-        out_nodes.push(HtmlDirectNode(
-            tag: arena.tags[u],
-            text_data: arena.texts[u],
-            attrs: arena.attrs[u],
-            parent: par,
-            depth: dep
-        ))
-        val fc = arena.first_child[u]
-        if fc >= 0:
-            val nc_dep = dep + 1
-            if arena.next_sib[fc] < 0:
-                dfs_idx.push(fc)
-                dfs_parent.push(p_idx)
-                dfs_depth.push(nc_dep)
-            else:
-                sibs = []
-                var c = fc
-                while c >= 0:
-                    sibs.push(c)
-                    c = arena.next_sib[c]
-                var si = sibs.len() - 1
-                while si >= 0:
-                    dfs_idx.push(sibs[si])
-                    dfs_parent.push(p_idx)
-                    dfs_depth.push(nc_dep)
-                    si = si - 1
-    HtmlDirectProjection(nodes: out_nodes, truncated: truncated)
+    _direct_projection_flatten(
+        req, BeDomNode.element_with_id(0, ""), arena.st_idx[0], truncated, arena
+    )

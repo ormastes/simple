@@ -452,9 +452,14 @@ run_selftest() {
     echo "SELFTEST FAIL: dry-run expected default FILE_WORKERS=1" >&2
     exit 1
   }
-  printf '%s\n' "$_dry_rv" | grep -Fq 'STAGE4_BIN=1' &&
-    printf '%s\n' "$_dry_rv" | grep -Fq 'STAGE4_RUNTIME_PATH=missing' || {
-    echo "SELFTEST FAIL: dry-run must report a Stage 4 bin build with a missing runtime path (and not fail)" >&2
+  printf '%s\n' "$_dry_rv" | grep -Fq 'STAGE4_BIN=0' || {
+    echo "SELFTEST FAIL: cross target linux-riscv64 must not request Stage 4 capsule build" >&2
+    exit 1
+  }
+  _dry_l64=$(sh "$0" --platform linux-aarch64 --compiler /bin/true --out "$_st_tmp/l64" --backends none --dry-run)
+  printf '%s\n' "$_dry_l64" | grep -Fq 'STAGE4_BIN=1' &&
+    printf '%s\n' "$_dry_l64" | grep -Fq 'STAGE4_RUNTIME_PATH=missing' || {
+    echo "SELFTEST FAIL: dry-run must report a Stage 4 bin build with a missing runtime path for linux-aarch64 (and not fail)" >&2
     exit 1
   }
   _dry_fw0=$(sh "$0" --platform linux-riscv64 --compiler /bin/true --out "$_st_tmp/fw0" --backends none --file-workers=0 --dry-run)
@@ -876,6 +881,10 @@ BACKENDS_CSV=$(resolve_backends_csv "$BACKENDS")
 # with no deps/ fallback, so forward the directory that directly holds it.
 stage4_bin_requested() {
   [ "$BUILD_BIN" -eq 1 ] || return 1
+  case "$T_PLATFORM" in
+    linux-x86_64|linux-aarch64) ;;
+    *) return 1 ;;
+  esac
   case "$ENTRY" in
     *cli/main.spl|*os/main.spl) ;;
     *) return 1 ;;
@@ -1061,14 +1070,20 @@ run_clean_native_build() {
   fi
   _stage_env=""
   if [ "$_label" = "bin" ] || [ "$_label" = "bin-debug" ]; then
-    case "$ENTRY" in
-      *cli/main.spl|*os/main.spl)
-        _stage_env="SIMPLE_BOOTSTRAP=1 SIMPLE_BOOTSTRAP_STAGE4=1"
-        ;;
-      *)
-        _stage_env="SIMPLE_BOOTSTRAP=1 SIMPLE_BOOTSTRAP_STAGE3=1"
-        ;;
-    esac
+    if [ "$STAGE4_BIN" -eq 1 ]; then
+      _stage_env="SIMPLE_BOOTSTRAP=1 SIMPLE_BOOTSTRAP_STAGE4=1"
+    else
+      case "$ENTRY" in
+        *cli/main.spl|*os/main.spl)
+          # Cross targets (MinGW, FreeBSD, RISC-V, etc.) cannot use host-only
+          # Stage 4 capsule linking (llvm_native_link_orchestrator.spl).
+          _stage_env="SIMPLE_BOOTSTRAP=1"
+          ;;
+        *)
+          _stage_env="SIMPLE_BOOTSTRAP=1 SIMPLE_BOOTSTRAP_STAGE3=1"
+          ;;
+      esac
+    fi
   fi
   # Stage 4 links need the compiler backfill archive dir (validated up front).
   _runtime_env=""

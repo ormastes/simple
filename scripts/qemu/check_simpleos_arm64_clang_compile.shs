@@ -46,10 +46,28 @@
 #   A64_MEM   guest RAM   (default: 32G)
 #   A64_SMP   guest cores (default: 10)
 # GUEST_CPU defaults to the host CPU (kvm -cpu host); override per host as
-# needed. The guest kernel image currently maps a 768 MiB RAM region (linker
-# script), so A64_MEM beyond that is headroom for future heap growth, not yet
-# usable by the in-kernel bump heap (512 MiB, baremetal_stubs.c).
+# needed. The filesystem kernel assumes 2 GiB at 0x40000000. Extra guest
+# RAM does not expand the physical page pool beyond the linker ceiling.
 set -eu
+A64_MEM="${A64_MEM:-32G}"
+# QEMU -m defaults to MiB. Check initial RAM, independent of hotplug maxmem.
+if ! awk -v spec="$A64_MEM" 'BEGIN {
+    n = split(toupper(spec), parts, ",")
+    for (i = 1; i <= n; i++) {
+        size = parts[i]
+        if (i != 1 && size !~ /^SIZE=/) continue
+        if (size ~ /=/ && size !~ /^SIZE=/) continue
+        sub(/^SIZE=/, "", size)
+        if (size !~ /^[0-9]+([.][0-9]+)?[KMGT]?$/) exit 1
+        factor = size ~ /T$/ ? 1048576 : size ~ /G$/ ? 1024 : size ~ /K$/ ? 1/1024 : 1
+        if ((size + 0) * factor < 2048) exit 1
+        found = 1
+    }
+    exit !found
+}'; then
+    echo "A64_MEM must supply at least 2 GiB (e.g. 2G or 2048M)" >&2
+    exit 2
+fi
 _hs_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 [ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$_hs_root/scripts/lib/host.shs"
 
@@ -336,7 +354,6 @@ if [ "$ACCEL" = "tcg" ] && [ "$GUEST_CPU" = "host" ]; then
     GUEST_CPU=max
 fi
 # Guest sizing: 32G RAM / 10 cores by default (host rule), env-overridable.
-A64_MEM="${A64_MEM:-32G}"
 A64_SMP="${A64_SMP:-10}"
 note "R2-R5: booting arm64 guest (KVM, ${A64_MEM}, smp ${A64_SMP}, virtio-blk FAT32)"
 timeout "$BOOT_TIMEOUT" qemu-system-aarch64 \

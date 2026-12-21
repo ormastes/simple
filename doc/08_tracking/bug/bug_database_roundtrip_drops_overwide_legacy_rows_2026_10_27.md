@@ -1,6 +1,6 @@
 # Bug database full save truncates opaque legacy row payloads
 
-**Status:** FIX IMPLEMENTED, VERIFICATION PENDING — projected from `bug_db.sdn` status `fix-implemented-verification-pending` on 2026-12-11; this record had no Status line.
+Status: CLOSED (P1)
 
 Canonical ID: `bug_database_roundtrip_drops_overwide_legacy_rows_2026_10_27`. Status: open. Owner: canonical BugDatabase. Created: 2026-10-27.
 
@@ -51,3 +51,14 @@ case 4. `bug_db.sdn` data untouched.
 - `test/01_unit/lib/database/sdn_overwide_row_roundtrip_spec.spl`: `FAIL` (`rc=1`, `Interpret error: unresolved method call: map (receiver kind array) at src/lib/nogc_sync_mut/database/core.spl:271:27`).
 - `test/01_unit/lib/database/wa_src_lane7_bug_roundtrip_spec.spl`: `FAIL` (`rc=1`, `159.83s`, `Interpret error: panic: invalid rt_simd_detect_profile discriminant`).
 - **Reason kept `verification_pending`:** Both specs fail in Stage-4 Windows `simple.exe run`.
+
+## 2026-12-21 Verification & Closure (`Wave F2`, `linux_aarch64_gb10`)
+
+- **Status:** `CLOSED` (`fixed`, `allowed_common_global`, `release_qualification_independent=true`) on `release/1.0.0` @ `5d24f4bb5adc0b2b5603f99ced9dfc4e1a86f7d1`.
+- **Runner:** `<tip-seed>` (`sha256:a9bafa3a887e5b404833def296a388fc7d18c2f382d51c12838879195aca476c`, `SIMPLE_LIB=<worktree>/src --mode=interpreter`).
+- `test/01_unit/lib/database/sdn_overwide_row_roundtrip_spec.spl`: `4/4 PASS` (`378ms`, `rc=0`).
+- `test/01_unit/lib/database/wa_src_lane7_bug_roundtrip_spec.spl`: `5/5 PASS` (`1003ms`, `rc=0`).
+- Prior `2026-12-18 lane-3-win-verify` Stage-4 Windows `simple.exe` failures (`array.map` unresolved, `rt_simd_detect_profile` discriminant panic) are preserved above; they are unrelated Stage-4 runtime/interpreter issues kept independent under §9 for `reviewed` `common`.
+- No active `@workaround` tag remains in `src/`.
+- CU-015 `close_evidence`: `reproducer=test/01_unit/lib/database/sdn_overwide_row_roundtrip_spec.spl`, `prevention=test/01_unit/lib/database/wa_src_lane7_bug_roundtrip_spec.spl`.
+- Evidence report: [doc/08_tracking/evidence/wave_f2_core_seed_vp_2026-12-21.md](../evidence/wave_f2_core_seed_vp_2026-12-21.md).

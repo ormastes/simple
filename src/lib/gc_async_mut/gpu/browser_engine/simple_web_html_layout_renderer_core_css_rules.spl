@@ -35,7 +35,7 @@ fn _css_root_prefix_is_preamble(prefix: text) -> bool:
 fn _css_strip_comments(css: text) -> text:
     css_strip_comments(css)
 
-fn _css_root_enclosing_wrappers_apply(css: text, rp: i64, viewport_w: i32) -> bool:
+fn _css_root_enclosing_wrappers_apply(css: text, rp: i64, viewport_w: i32, viewport_h: i32 = -1) -> bool:
     if viewport_w < 0:
         return true
     if not css.contains("@"):
@@ -83,7 +83,7 @@ fn _css_root_enclosing_wrappers_apply(css: text, rp: i64, viewport_w: i32) -> bo
                 lanc.starts_with("@media\n") or
                 lanc.starts_with("@media(")
             ):
-                if not _media_prelude_applies(anc, viewport_w):
+                if not _media_prelude_applies(anc, viewport_w, viewport_h):
                     return false
             elif (
                 lanc == "@supports" or
@@ -110,7 +110,7 @@ fn _css_root_enclosing_wrappers_apply(css: text, rp: i64, viewport_w: i32) -> bo
 fn _css_collect_custom_props(css: text, root_attrs: text) -> text:
     _css_collect_custom_props_vw(css, root_attrs, -1)
 
-fn _css_collect_custom_props_vw(css: text, root_attrs: text, viewport_w: i32) -> text:
+fn _css_collect_custom_props_vw(css: text, root_attrs: text, viewport_w: i32, viewport_h: i32 = -1) -> text:
     # Collect --name: value pairs from :root { } blocks.
     # Returns a compact string of "--name:value\n" entries.
     #
@@ -174,7 +174,7 @@ fn _css_collect_custom_props_vw(css: text, root_attrs: text, viewport_w: i32) ->
         val close = find_from(css, "}", brace)
         if close < 0:
             break
-        if not _css_root_enclosing_wrappers_apply(css, rp, viewport_w):
+        if not _css_root_enclosing_wrappers_apply(css, rp, viewport_w, viewport_h):
             pos = close + 1
             continue
         val body = css.substring(brace + 1, close)
@@ -589,9 +589,10 @@ fn _parse_media_width_px_x2_or_neg1(raw: text) -> i32:
 fn _media_group_applies(group: text, viewport_w: i32) -> bool:
     _media_group_applies_vh(group, viewport_w, -1)
 
-# viewport_h < 0 keeps the cascade's historical feature set: height and
-# orientation stay unknown (the group does not apply). matchMedia passes the
-# real viewport height so those features evaluate.
+# viewport_h < 0 = height unknown: width/height/min-height/max-height and
+# orientation stay unknown features (the group does not apply). The cascade
+# (extract_css_vw) and matchMedia pass the real viewport height so those
+# features evaluate.
 fn _media_group_applies_vh(group: text, viewport_w: i32, viewport_h: i32) -> bool:
     val raw = group.trim().lower()
     if raw.byte_len() == 0:
@@ -707,9 +708,10 @@ fn _media_group_applies_vh(group: text, viewport_w: i32, viewport_h: i32) -> boo
     matched
 
 # Evaluate a @media prelude ("@media (max-width: 599px), print") against the
-# viewport width. Comma groups OR together. viewport_w < 0 = legacy mode:
-# every media block applies (the pre-media-support behavior).
-fn _media_prelude_applies(prelude: text, viewport_w: i32) -> bool:
+# viewport. Comma groups OR together. viewport_w < 0 = legacy mode:
+# every media block applies (the pre-media-support behavior). viewport_h < 0 =
+# height unknown (height/orientation terms fail their group).
+fn _media_prelude_applies(prelude: text, viewport_w: i32, viewport_h: i32 = -1) -> bool:
     if viewport_w < 0:
         return true
     val cond = prelude.substring(6, prelude.byte_len()).trim()
@@ -719,7 +721,7 @@ fn _media_prelude_applies(prelude: text, viewport_w: i32) -> bool:
     val gc = groups.len()
     var gi = 0
     while gi < gc:  # cpu-lane-loop-ok: walks the comma-separated groups of ONE @media prelude; bound is that prelude's comma count
-        if _media_group_applies(groups[gi], viewport_w):
+        if _media_group_applies_vh(groups[gi], viewport_w, viewport_h):
             return true
         gi = gi + 1
     false
@@ -886,9 +888,10 @@ fn _css_scan_rules_simple(css: text, requested_rule_cap: i32) -> CssRuleScan:
         wrapper_preludes: wrapper_preludes
     )
 
-fn extract_css_vw(html: text, viewport_w: i32, trace_stages: bool = false) -> Rules:
+# viewport_h < 0 = height unknown: @media height/orientation terms do not apply.
+fn extract_css_vw(html: text, viewport_w: i32, trace_stages: bool = false, viewport_h: i32 = -1) -> Rules:
     _extract_css_vw_with_rule_limit(
-        html, viewport_w, trace_stages, WEB_STYLE_RULE_QUOTA
+        html, viewport_w, trace_stages, WEB_STYLE_RULE_QUOTA, viewport_h
     )
 
 fn _html_without_inert_template_sources(source: text) -> text:
@@ -1013,6 +1016,7 @@ class _CssExtractCacheEntry:
     style_key: text
     media_pref_tag: text
     viewport_w: i32
+    viewport_h: i32
     rule_limit: i32
     rules: Rules
 
@@ -1022,7 +1026,7 @@ var _css_extract_cache_hits_count: i64 = 0
 var _css_extract_cache_misses_count: i64 = 0
 
 # `window.matchMedia(query).matches`: the same evaluator the cascade uses for
-# `@media` preludes, plus height/orientation against the real viewport height.
+# `@media` preludes, including height/orientation against the viewport height.
 # An empty query matches (it is the `all` media query list).
 # reason: CSS media query text and viewport px mirror the cascade evaluator _media_group_applies(text, i32)
 # @allow(primitive_api)
@@ -1128,7 +1132,7 @@ fn _css_extract_style_key(html: text, root_attrs: text) -> text:
 
 fn _css_extract_cache_store(
     raw_html_len: i64, raw_html: text, style_key_len: i64, style_key: text,
-    viewport_w: i32, rule_limit: i32, rules: Rules
+    viewport_w: i32, viewport_h: i32, rule_limit: i32, rules: Rules
 ):
     if (_css_extract_cache.len() as i32) >= _CSS_EXTRACT_CACHE_MAX:
         var shifted: [_CssExtractCacheEntry] = []
@@ -1144,13 +1148,14 @@ fn _css_extract_cache_store(
         style_key: style_key,
         media_pref_tag: simple_web_current_media_preferences(),
         viewport_w: viewport_w,
+        viewport_h: viewport_h,
         rule_limit: rule_limit,
         rules: rules
     ))
 
 fn _extract_css_vw_with_rule_limit(
     source_html: text, viewport_w: i32, trace_stages: bool,
-    requested_rule_limit: i32
+    requested_rule_limit: i32, viewport_h: i32 = -1
 ) -> Rules:
     val rule_limit = if requested_rule_limit < 0:
         0
@@ -1175,6 +1180,7 @@ fn _extract_css_vw_with_rule_limit(
             val entry = _css_extract_cache[ci]
             if (entry.raw_html_len == raw_html_len and
                 entry.viewport_w == viewport_w and
+                entry.viewport_h == viewport_h and
                 entry.rule_limit == rule_limit and
                 entry.media_pref_tag == media_pref_tag and
                 entry.raw_html == source_html):
@@ -1202,6 +1208,7 @@ fn _extract_css_vw_with_rule_limit(
             val entry = _css_extract_cache[si]
             if (entry.style_key_len == style_key_len and
                 entry.viewport_w == viewport_w and
+                entry.viewport_h == viewport_h and
                 entry.rule_limit == rule_limit and
                 entry.media_pref_tag == media_pref_tag and
                 entry.style_key == style_key):
@@ -1227,7 +1234,7 @@ fn _extract_css_vw_with_rule_limit(
         if pre_close < 0:
             break
         val pre_css = _css_strip_comments(html.substring(pre_open + 1, pre_close))
-        val collected_props = _css_collect_custom_props_vw(pre_css, root_attrs, viewport_w)
+        val collected_props = _css_collect_custom_props_vw(pre_css, root_attrs, viewport_w, viewport_h)
         val scoped_props = _css_collect_scoped_custom_props(
             pre_css, collected_props
         )
@@ -1328,7 +1335,7 @@ fn _extract_css_vw_with_rule_limit(
                 match bounds.wrapper_kinds[wrapper_i]:
                     CssWrapperKind.Media:
                         include = _media_prelude_applies(
-                            wrapper_prelude, viewport_w
+                            wrapper_prelude, viewport_w, viewport_h
                         )
                     CssWrapperKind.Supports:
                         include = eval_supports_query(
@@ -1389,7 +1396,7 @@ fn _extract_css_vw_with_rule_limit(
     if use_cache:
         _css_extract_cache_store(
             raw_html_len, source_html, style_key_len, style_key,
-            viewport_w, rule_limit, result
+            viewport_w, viewport_h, rule_limit, result
         )
     result
 

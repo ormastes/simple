@@ -492,6 +492,33 @@ run_selftest() {
         return 1
     fi
 
+    # Case 4b: A byte-preserving rename leaves an unchanged consumer dangling.
+    git -C "$_tmp" checkout -q "$_base"
+    git -C "$_tmp" checkout -q -b rename_ref
+    git -C "$_tmp" config diff.renames true
+    git -C "$_tmp" mv doc/05_design/queue_ctrl.md doc/05_design/queue_ctrl_renamed.md
+    git -C "$_tmp" commit -q -m "rename referenced design"
+    _decl=doc/08_tracking/trace/features/queue_ctrl.sdn
+    git -C "$_tmp" diff --name-status "$_base" HEAD | grep -q '^R100[[:space:]]'
+    git -C "$_tmp" diff --quiet "$_base" HEAD -- "$_decl"
+    _rename_rc=0
+    _rename_out=$(sh "$0" --repo "$_tmp" --range "$_base..HEAD" 2>&1) || _rename_rc=$?
+    if [ "$_rename_rc" -ne 1 ] || ! printf '%s\n' "$_rename_out" | grep -Fq \
+        "TRACE_DIAG code=TRACE-REF path=doc/05_design/queue_ctrl.md rule=R-DANGLING-REF msg=\"Removed governed file doc/05_design/queue_ctrl.md is still referenced by $_decl\""; then
+        printf 'FAIL: expected dangling rename reference with exit 1 (got %s)\n%s\n' "$_rename_rc" "$_rename_out" >&2
+        return 1
+    fi
+
+    # Case 4c: A repaired reference can use a longer path with the removed prefix.
+    git -C "$_tmp" checkout -q "$_base"
+    git -C "$_tmp" checkout -q -b rename_ref_repaired
+    git -C "$_tmp" mv doc/05_design/queue_ctrl.md doc/05_design/queue_ctrl.md.extra.md
+    printf 'design_path: doc/05_design/queue_ctrl.md.extra.md\n' > "$_tmp/$_decl"
+    git -C "$_tmp" commit -qam "rename design and repair reference"
+    git -C "$_tmp" diff --name-status "$_base" HEAD | grep -q '^R100[[:space:]]'
+    _rename_out=$(sh "$0" --repo "$_tmp" --range "$_base..HEAD")
+    printf '%s\n' "$_rename_out" | grep -q 'trace-enforce-gate: PASS'
+
     # Case 5: Missing BASE policy when HEAD also lacks policy.sdn -> exit 2 (incomplete).
     git -C "$_tmp" checkout -q "$_base"
     git -C "$_tmp" rm -q config/traceability/policy.sdn

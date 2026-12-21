@@ -851,3 +851,11 @@ For SVC 78 the fixture checks these results before comparing the original and fi
 | Same slot number plus 2³² | `-9` (EBADF) |
 
 These refusals protect callers from a false durability acknowledgement. Successful sync through a writable mounted kernel file owner needs a separate test.
+
+## ARM64 kernel mappings during EL0 execution
+
+Run `sh scripts/check/check-simpleos-arm64-el1-permissions.shs` with AArch64-capable Clang and QEMU. The standard boot layout uses 1 GiB of guest RAM. The filesystem execution layout uses 2 GiB and leaves the first 2 MiB for the device tree. These sizes are launcher contracts. The linker symbols do not detect installed RAM.
+
+The check walks the page tables used for an EL0 syscall and return. Kernel code must be privileged read-only and executable. Kernel constants must be read-only and non-executable. Initialized writable data, the return stack and UART must be non-executable. The test also checks user code and stack permissions. The syscall handler temporarily disables translation while running the C dispatcher, so these checks apply to the active user translation tables.
+
+Address-space arenas begin on a 2 MiB boundary after the complete linked kernel footprint. The physical user page pool follows all 16 arenas and is limited to the smaller of 1 GiB and the remaining guest RAM. The fixture checks the last arena, the first and last pool pages and allocation failure at exhaustion.
