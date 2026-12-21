@@ -85,10 +85,6 @@ fn modifiers_bitmask(state: ModifiersState) -> i64 {
     mask
 }
 
-/// Extract winit scroll deltas preserving winit's raw transport sign (`+up`).
-/// Kept identical to `winit_sffi_thread.rs` so frozen hosts (`hosted_entry.spl`,
-/// `browser/gui_window.spl`) and non-frozen hosts (`host_gui.spl`) do not
-/// double-negate scroll events.
 /// Unit of a stored wheel delta, read by `rt_winit_event_wheel_unit`. Must match
 /// HOST_WHEEL_UNIT_LINE / HOST_WHEEL_UNIT_PIXEL in `common.ui.host_input_event`,
 /// which owns the single line->pixel conversion (`host_wheel_scroll_px`).
@@ -102,6 +98,10 @@ fn wheel_delta_unit(delta: &MouseScrollDelta) -> i64 {
     }
 }
 
+/// Extract winit scroll deltas preserving winit's raw transport sign (`+up`).
+/// Kept identical to `winit_sffi_thread.rs` so frozen hosts (`hosted_entry.spl`,
+/// `browser/gui_window.spl`) and non-frozen hosts (`host_gui.spl`) do not
+/// double-negate scroll events.
 fn raw_wheel_delta(delta: MouseScrollDelta) -> (f64, f64) {
     let (raw_x, raw_y) = match delta {
         MouseScrollDelta::LineDelta(dx, dy) => (dx as f64, dy as f64),
@@ -3145,6 +3145,7 @@ mod sffi_contract_tests {
         assert_eq!(rt_winit_event_mouse_x_milli(stale), i64::MIN);
         assert_eq!(rt_winit_event_mouse_y_milli(stale), i64::MIN);
         assert_eq!(rt_winit_event_wheel_y_milli(stale), i64::MIN);
+        assert_eq!(rt_winit_event_wheel_unit(stale), -1);
         assert_eq!(rt_winit_event_window_x(stale), i64::MIN);
         assert_eq!(rt_winit_event_window_y(stale), i64::MIN);
         assert_eq!(rt_winit_window_has_softbuffer(stale), -1);
