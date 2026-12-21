@@ -199,3 +199,91 @@ describe "scv pack v2 hardening (SCV-IMPL-B-06)":
         val out = _run(_harness() + ["scv pack-write-v2 >/dev/null", "scv pack-verify-v2"])
         expect(out).to_contain("pack-verify-v2 packs=1")
         assert_false(out.contains("ERROR"))
+
+    it "rejects a v2 pack that carries the same entry twice, on both verifiers":
+        # @req REQ-SSPEC-INTEGRATION
+        step "append a copy of the last entry block to the payload and verify with -v2 and -v2r"
+        val out = _run(_harness() + [
+            "scv pack-write-v2r >/dev/null",
+            "P=$(ls .scv/objects/packs/*.pack.gz | head -1)",
+            "gzip -dc < \"$P\" > raw",
+            "N=$(LC_ALL=C grep -an '^entry ' raw | tail -1 | cut -d: -f1)",
+            "(cat raw; tail -n +\"$N\" raw) | gzip -c > \"$P\"",
+            "O=$(scv pack-verify-v2 2>&1 || true)",
+            "case \"$O\" in *'ERROR duplicate pack entry: '*) echo V2_DUP_REJECTED;; esac",
+            "case \"$O\" in *'pack-verify-v2 packs='*) echo V2_ACCEPTED;; esac",
+            "R=$(scv pack-verify-v2r 2>&1 || true)",
+            "case \"$R\" in *'ERROR duplicate pack entry: '*) echo V2R_DUP_REJECTED;; esac",
+            "case \"$R\" in *'PASS — pack v2 reachability verified'*) echo V2R_ACCEPTED;; esac"
+        ])
+        expect(out).to_contain("V2_DUP_REJECTED")
+        expect(out).to_contain("V2R_DUP_REJECTED")
+        assert_false(out.contains("V2_ACCEPTED"))
+        assert_false(out.contains("V2R_ACCEPTED"))
+
+    it "rejects a v2 pack whose payload carries fewer objects than its manifest, on both verifiers":
+        # @req REQ-SSPEC-INTEGRATION
+        step "drop the last entry block from the payload and verify with -v2 and -v2r"
+        val out = _run(_harness() + [
+            "scv pack-write-v2r >/dev/null",
+            "P=$(ls .scv/objects/packs/*.pack.gz | head -1)",
+            "gzip -dc < \"$P\" > raw",
+            "N=$(LC_ALL=C grep -an '^entry ' raw | tail -1 | cut -d: -f1)",
+            "head -n $((N - 1)) raw | gzip -c > \"$P\"",
+            "O=$(scv pack-verify-v2 2>&1 || true)",
+            "case \"$O\" in *'ERROR pack manifest payload mismatch: manifest lists '*) echo V2_COUNT_REJECTED;; esac",
+            "case \"$O\" in *'pack-verify-v2 packs='*) echo V2_ACCEPTED;; esac",
+            "R=$(scv pack-verify-v2r 2>&1 || true)",
+            "case \"$R\" in *'ERROR pack manifest payload mismatch: manifest lists '*) echo V2R_COUNT_REJECTED;; esac",
+            "case \"$R\" in *'PASS — pack v2 reachability verified'*) echo V2R_ACCEPTED;; esac"
+        ])
+        expect(out).to_contain("V2_COUNT_REJECTED")
+        expect(out).to_contain("V2R_COUNT_REJECTED")
+        assert_false(out.contains("V2_ACCEPTED"))
+        assert_false(out.contains("V2R_ACCEPTED"))
+
+    it "rejects a v2 pack whose delta entry is its own base (a cycle), on both verifiers":
+        # @req REQ-SSPEC-INTEGRATION
+        step "point the first entry-delta at itself and verify with -v2 and -v2r"
+        val out = _run(_harness() + [
+            "scv pack-write-v2r >/dev/null",
+            "P=$(ls .scv/objects/packs/*.pack.gz | head -1)",
+            "gzip -dc < \"$P\" > raw",
+            "A=$(LC_ALL=C grep -a '^entry-delta chunks ' raw | sed -n 1p | cut -d' ' -f3)",
+            "[ -n \"$A\" ] && echo HAS_DELTA",
+            "LC_ALL=C sed \"s/^entry-delta chunks $A [^ ]* /entry-delta chunks $A $A /\" raw | gzip -c > \"$P\"",
+            "O=$(scv pack-verify-v2 2>&1 || true)",
+            "case \"$O\" in *'does not reach a full entry within'*) echo V2_CYCLE_REJECTED;; esac",
+            "case \"$O\" in *'pack-verify-v2 packs='*) echo V2_ACCEPTED;; esac",
+            "R=$(scv pack-verify-v2r 2>&1 || true)",
+            "case \"$R\" in *'does not reach a full entry within'*) echo V2R_CYCLE_REJECTED;; esac",
+            "case \"$R\" in *'PASS — pack v2 reachability verified'*) echo V2R_ACCEPTED;; esac"
+        ])
+        expect(out).to_contain("HAS_DELTA")
+        expect(out).to_contain("V2_CYCLE_REJECTED")
+        expect(out).to_contain("V2R_CYCLE_REJECTED")
+        assert_false(out.contains("V2_ACCEPTED"))
+        assert_false(out.contains("V2R_ACCEPTED"))
+
+    it "rejects a v2 pack whose delta entry declares an over-deep chain, on both verifiers":
+        # @req REQ-SSPEC-INTEGRATION
+        step "raise the first entry-delta's declared chain depth past the maximum and verify with -v2 and -v2r"
+        val out = _run(_harness() + [
+            "scv pack-write-v2r >/dev/null",
+            "P=$(ls .scv/objects/packs/*.pack.gz | head -1)",
+            "gzip -dc < \"$P\" > raw",
+            "A=$(LC_ALL=C grep -a '^entry-delta chunks ' raw | sed -n 1p | cut -d' ' -f3)",
+            "[ -n \"$A\" ] && echo HAS_DELTA",
+            "LC_ALL=C sed \"s/^\\(entry-delta chunks $A [^ ]*\\) [0-9]* /\\1 999 /\" raw | gzip -c > \"$P\"",
+            "O=$(scv pack-verify-v2 2>&1 || true)",
+            "case \"$O\" in *'ERROR chain depth 999 exceeds maximum'*) echo V2_DEPTH_REJECTED;; esac",
+            "case \"$O\" in *'pack-verify-v2 packs='*) echo V2_ACCEPTED;; esac",
+            "R=$(scv pack-verify-v2r 2>&1 || true)",
+            "case \"$R\" in *'ERROR chain depth 999 exceeds maximum'*) echo V2R_DEPTH_REJECTED;; esac",
+            "case \"$R\" in *'PASS — pack v2 reachability verified'*) echo V2R_ACCEPTED;; esac"
+        ])
+        expect(out).to_contain("HAS_DELTA")
+        expect(out).to_contain("V2_DEPTH_REJECTED")
+        expect(out).to_contain("V2R_DEPTH_REJECTED")
+        assert_false(out.contains("V2_ACCEPTED"))
+        assert_false(out.contains("V2R_ACCEPTED"))
