@@ -8,7 +8,7 @@ const test = require('node:test');
 const { createHash } = require('node:crypto');
 const { execFileSync } = require('node:child_process');
 const { gitEnvironment } = require('./git-input-verifier.cjs');
-const { phase3Origin, verifyTerminalTrace, writeTerminal, verifyExpectedSnapshot, verifyInputIndex, verifyX64Pe, processEnvironment, verifyProductLinkEvidence } = require('./run-windows-p4-producer-witness.cjs');
+const { phase3Origin, verifyTerminalTrace, writeTerminal, verifyExpectedSnapshot, verifyInputIndex, verifyX64Pe, processEnvironment, verifyProductLinkEvidence, nativeSlashes } = require('./run-windows-p4-producer-witness.cjs');
 
 test('strips STAGE3_*, LLVM_*, .NET, CoreCLR, and PowerShell overrides while preserving MSVC developer vars', () => {
     const cleaned = processEnvironment({
@@ -286,17 +286,38 @@ test('the Windows link capsule binds the actual archive, map, PE and selected ll
         /identity changed/);
     fs.writeFileSync(release, originalRelease);
 
-    const realRelease = path.join(scratch, 'real-simple.exe');
-    fs.renameSync(release, realRelease);
-    fs.symlinkSync(realRelease, release);
-    assert.throws(() => verifyProductLinkEvidence(scratch, 'simple', release, outputSha, linkerSha),
-        /unusable or aliased input/);
-    fs.unlinkSync(release);
-    fs.renameSync(realRelease, release);
+    const assertSymlinkRejected = (targetPath, aliasPath) => {
+        fs.renameSync(aliasPath, targetPath);
+        let linked = false;
+        try {
+            try {
+                fs.symlinkSync(targetPath, aliasPath);
+                linked = true;
+            } catch (err) {
+                if (process.platform === 'win32' && err && err.code === 'EPERM') {
+                    return;
+                }
+                throw err;
+            }
+            assert.throws(() => verifyProductLinkEvidence(scratch, 'simple', release, outputSha, linkerSha),
+                /unusable or aliased input/);
+        } finally {
+            if (linked && fs.lstatSync(aliasPath, { throwIfNoEntry: false })) {
+                fs.unlinkSync(aliasPath);
+            }
+            if (fs.existsSync(targetPath) && !fs.lstatSync(aliasPath, { throwIfNoEntry: false })) {
+                fs.renameSync(targetPath, aliasPath);
+            }
+        }
+    };
 
-    const realArchive = path.join(scratch, 'real-simple.tar');
-    fs.renameSync(archive, realArchive);
-    fs.symlinkSync(realArchive, archive);
-    assert.throws(() => verifyProductLinkEvidence(scratch, 'simple', release, outputSha, linkerSha),
-        /unusable or aliased input/);
+    assertSymlinkRejected(path.join(scratch, 'real-simple.exe'), release);
+    assertSymlinkRejected(path.join(scratch, 'real-simple.tar'), archive);
+});
+
+test('formats SIMPLE_P4_LINK_CAPTURE_ROOT as a drive-absolute slash path on Windows', () => {
+    const formatted = nativeSlashes('C:\\Users\\runner\\link-evidence');
+    assert.equal(formatted, 'C:/Users/runner/link-evidence');
+    assert.match(formatted, /^[A-Za-z]:\//);
+    assert.equal(formatted.startsWith('/c/'), false);
 });

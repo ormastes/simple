@@ -56,6 +56,10 @@ function posix(file) {
     return '/' + file[0].toLowerCase() + file.slice(2).replaceAll('\\', '/');
 }
 
+function nativeSlashes(file) {
+    return file.replaceAll('\\', '/');
+}
+
 function privateSibling(parent, roots) {
     for (const root of roots) {
         const rel = path.relative(root, parent);
@@ -380,7 +384,7 @@ function witness(config) {
             ['SIMPLE_MEM_GUARD_SCRIPT', 'SIMPLE_NATIVE_LINK_REPRODUCE_PATH'].includes(name.toUpperCase())),
         'link capture requires an unused bootstrap guard slot and no global link reproduce path');
         fs.mkdirSync(linkEvidenceRoot);
-        buildEnv.SIMPLE_P4_LINK_CAPTURE_ROOT = posix(physical(linkEvidenceRoot, true));
+        buildEnv.SIMPLE_P4_LINK_CAPTURE_ROOT = nativeSlashes(physical(linkEvidenceRoot, true));
         bootstrapArgs.push('--mem-guard=' + posix(physical(path.join(checkout, linkHook))));
     }
     const scriptPath = posix(path.join(checkout, script));
@@ -548,7 +552,7 @@ function main(argv) {
     witness(values);
 }
 
-module.exports = { phase3Origin, verifyTerminalTrace, writeTerminal, verifyExpectedSnapshot, verifyInputIndex, verifyX64Pe, processEnvironment, verifyProductLinkEvidence };
+module.exports = { phase3Origin, verifyTerminalTrace, writeTerminal, verifyExpectedSnapshot, verifyInputIndex, verifyX64Pe, processEnvironment, verifyProductLinkEvidence, nativeSlashes };
 
 if (require.main === module) {
     try {
