@@ -85,7 +85,7 @@ RSP stepping, use the same pinned clients and isolated replay with
 the fresh absolute directory argument.
 
 ```sh
-sh "$source/src/lib/hardware/debug/run_native_gdb_hart.shs" \
+sh "$run/source/src/lib/hardware/debug/run_native_gdb_hart.shs" \
   --require-native "$run/fixture"
 ```
 
