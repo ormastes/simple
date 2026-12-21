@@ -16,3 +16,13 @@ Evidence scope:
 - Source tests/native probe are UNRUN and runtime execution is NOT_ADMITTED. No native/compiler/performance pass is claimed. At source landing the returned CI workflows were in progress; source review is not runtime evidence.
 
 WAIT_VERIFY: qualify this independent reset obligation only after explicit runtime/resource admission. Preserve the prior failed receipts and exhausted continuous iteration history; no automatic next build/run, prior-green replay, For-cause assertion or closure follows from registration.
+
+## Verification note 2026-12-21 (Wave K2, `wave-k2-p2-compiler-rt-vp`)
+
+- **Disposition:** HOLD `verification_pending` (`source_sha=e0fc1e0f0bf3e682c5aaa7bb2c4356aa49a77f7c`, `<tip-seed>` sha256 `c72b931ea488489cc2d7e59a71ba7650acdd5d572a24d64ab5dee90f9a16fc0e`).
+- Confirmed `src/app/check/main.spl:238` calls `core_token_text_intern_reset()` after `lexer_release_parse_source_globals()`.
+- Frontend unit specs (`--mode=interpreter`): `token_intern_owner_lifetime_spec.spl` 6/6 PASS (`RC=0`), `parse_scratch_scope_owner_spec.spl` 5/5 PASS (`RC=0`), `persistent_parse_owner_contract_spec.spl` 3/5 PASS / 2 FAIL (`RC=1`, pre-existing).
+- Live probe `test/native_check_token_interner_teardown/main.spl`:
+  - `--mode=interpreter`: `RC=1`, `error[E1002]: function '_mutex_handle_or_abort' not found`.
+  - `SIMPLE_EXECUTION_MODE=jit SIMPLE_JIT_STRICT=1`: `RC=21`, emitted `[engine-demotion] reason=hybrid-interp-splice`, and `run_check(["--json", fixture])` returned `status=error`, `semantic_complete=false`, `errors=1`, `code=E-REPO-HYGIENE` (repo-wide forbidden-extension violations on `release/1.0.0`).
+- Blocked pending admitted native runner execution yielding exact CLI success JSON (`checked=1, files=1, errors=0, files_with_errors=0, coverage=semantic, semantic_complete=true`), final marker, exit 0, and clean stderr. Evidence: `doc/08_tracking/evidence/wave_k2_p2_compiler_rt_vp_2026-12-21.md`.
