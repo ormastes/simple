@@ -1,0 +1,112 @@
+# @tag: unit, compiler, jit
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_expr_call.rs
+"""Regression guard for seed_jit_erased_f64_option_some_binds_raw_bits_2026-11-27.
+
+Verifies via `std.spec.engine_probe.run_under_engine` that under strict
+Cranelift JIT and the interpreter, explicit `f64?` / `Option<f64>` `Some(x)`
+values passed through untyped parameters, generic identity, direct `Some(f64)`
+calls, and untyped methods bind the float value rather than raw IEEE bits.
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{run_under_engine}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.io_runtime.{env_get, env_set, env_remove_process, file_write, file_delete, dir_create_all, dir_remove_all, getpid, time_now_unix_micros}
+
+fn _with_temp_probe(name: text, body: text) -> (text, text):
+    val dir = get_temp_dir() + "/jit_erased_f64_opt_{getpid()}_{time_now_unix_micros()}"
+    val _ = dir_create_all(dir)
+    val path = dir + "/" + name + ".spl"
+    val _ = file_write(path, body)
+    (dir, path)
+
+fn _cleanup_probe(dir: text, path: text):
+    val _ = file_delete(path)
+    val _ = dir_remove_all(dir)
+
+fn _run_strict_jit(path: text) -> (text, text, i64):
+    val prev = env_get("SIMPLE_JIT_STRICT") ?? ""
+    env_set("SIMPLE_JIT_STRICT", "1")
+    val res = run_under_engine(path, "jit")
+    if prev == "":
+        val _ = env_remove_process("SIMPLE_JIT_STRICT")
+    else:
+        env_set("SIMPLE_JIT_STRICT", prev)
+    res
+
+describe "seed JIT erased f64? Some(x) boundary":
+    it "binds float values across untyped params, relay, generic id, and direct Some":
+        val (dir, probe) = _with_temp_probe("erased_f64_opt",
+            "fn show(x):\n" +
+            "    match x:\n" +
+            "        Some(v): print(\"S\" + str(v))\n" +
+            "        None: print(\"N\")\n" +
+            "\n" +
+            "fn check_pt1(x) -> bool:\n" +
+            "    match x:\n" +
+            "        Some(v): return v == 0.1\n" +
+            "        None: return false\n" +
+            "    false\n" +
+            "\n" +
+            "fn relay(x) -> f64?:\n" +
+            "    x\n" +
+            "\n" +
+            "fn mk(v: f64) -> f64?:\n" +
+            "    return Some(v)\n" +
+            "\n" +
+            "fn id<T>(x: T) -> T:\n" +
+            "    x\n" +
+            "\n" +
+            "fn main():\n" +
+            "    val c: f64? = Some(1.5)\n" +
+            "    show(c)\n" +
+            "    val c1: f64? = Some(0.1)\n" +
+            "    print(\"eq01=\" + str(check_pt1(c1)))\n" +
+            "    print(\"relay=\" + str(relay(c1) ?? 9.0))\n" +
+            "    print(\"mk=\" + str(check_pt1(mk(0.1))))\n" +
+            "    val b: f64? = 0.1\n" +
+            "    print(\"raw01=\" + str(check_pt1(b)))\n" +
+            "    val n: f64? = None\n" +
+            "    show(n)\n" +
+            "    show(id(c))\n" +
+            "    show(Some(2.5))\n" +
+            "    val o: Option<f64> = Some(1.75)\n" +
+            "    show(o)\n")
+        val (out_j, err_j, rc_j) = _run_strict_jit(probe)
+        val (out_i, err_i, rc_i) = run_under_engine(probe, "interpret")
+        _cleanup_probe(dir, probe)
+        expect(rc_j).to_equal(0)
+        expect(rc_i).to_equal(0)
+        expect(err_j.contains("whole module dropped to the interpreter")).to_equal(false)
+        expect(out_j).to_contain("S1.5")
+        expect(out_j).to_contain("eq01=true")
+        expect(out_j).to_contain("relay=0.1")
+        expect(out_j).to_contain("mk=true")
+        expect(out_j).to_contain("raw01=true")
+        expect(out_j).to_contain("N")
+        expect(out_j).to_contain("S2.5")
+        expect(out_j).to_contain("S1.75")
+        expect(out_j).to_equal(out_i)
+
+    it "binds exact f64 payload through an untyped struct method parameter":
+        val (dir, probe) = _with_temp_probe("erased_f64_opt_method",
+            "struct Box:\n" +
+            "    tag: i64\n" +
+            "    fn read(x) -> f64:\n" +
+            "        match x:\n" +
+            "            Some(v): return v\n" +
+            "            None: return -1.0\n" +
+            "        -2.0\n" +
+            "\n" +
+            "fn main():\n" +
+            "    val bx = Box(tag: 1)\n" +
+            "    val c: f64? = Some(0.1)\n" +
+            "    print(\"method_eq=\" + str(bx.read(c) == 0.1))\n")
+        val (out_j, err_j, rc_j) = _run_strict_jit(probe)
+        val (out_i, err_i, rc_i) = run_under_engine(probe, "interpret")
+        _cleanup_probe(dir, probe)
+        expect(rc_j).to_equal(0)
+        expect(rc_i).to_equal(0)
+        expect(err_j.contains("whole module dropped to the interpreter")).to_equal(false)
+        expect(out_j).to_contain("method_eq=true")
+        expect(out_j).to_equal(out_i)

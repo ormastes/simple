@@ -1,0 +1,136 @@
+# @tag: unit, compiler, jit
+# @cover src/compiler_rust/compiler/src/hir/lower/expr/control.rs
+"""Regression guard for seed_jit_any_match_bare_none_arm_misses_user_enum_none_2026-11-27.
+
+Verifies via `std.spec.engine_probe.run_under_engine` that under strict
+Cranelift JIT and the interpreter, a bare `None` arm and a `nil` arm over an
+untyped match subject:
+- match a user enum's own `None` variant (both `Some`/`None` and `None`-only
+  enums, statement and expression `match`, and multiple `None`-declaring enums
+  with differing variant orders / discriminants);
+- match builtin `None` and raw `nil`;
+- do not match `Ok`/`Err` `Result` values or unrelated unit variants like
+  `Col.Red`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{run_under_engine}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.io_runtime.{env_get, env_set, env_remove_process, file_write, file_delete, dir_create_all, dir_remove_all, getpid, time_now_unix_micros}
+
+fn _with_temp_probe(name: text, body: text) -> (text, text):
+    val dir = get_temp_dir() + "/jit_bare_none_{getpid()}_{time_now_unix_micros()}"
+    val _ = dir_create_all(dir)
+    val path = dir + "/" + name + ".spl"
+    val _ = file_write(path, body)
+    (dir, path)
+
+fn _cleanup_probe(dir: text, path: text):
+    val _ = file_delete(path)
+    val _ = dir_remove_all(dir)
+
+fn _run_strict_jit(path: text) -> (text, text, i64):
+    val prev = env_get("SIMPLE_JIT_STRICT") ?? ""
+    env_set("SIMPLE_JIT_STRICT", "1")
+    val res = run_under_engine(path, "jit")
+    if prev == "":
+        val _ = env_remove_process("SIMPLE_JIT_STRICT")
+    else:
+        env_set("SIMPLE_JIT_STRICT", prev)
+    res
+
+describe "seed JIT bare None and nil arms over untyped subjects":
+    it "matches user enum None variants and builtin None identically to interpreter":
+        val (dir, probe) = _with_temp_probe("bare_none_single",
+            "enum Opt:\n" +
+            "    Some(i64)\n" +
+            "    None\n" +
+            "enum Q:\n" +
+            "    Here(i64)\n" +
+            "    None\n" +
+            "enum Col:\n" +
+            "    Red\n" +
+            "    Blue(i64)\n" +
+            "\n" +
+            "fn g(x) -> i64:\n" +
+            "    match x:\n" +
+            "        Some(v): v\n" +
+            "        None: -5\n" +
+            "\n" +
+            "fn g_expr(x) -> i64:\n" +
+            "    match x:\n" +
+            "        Some(v) => v\n" +
+            "        None => -5\n" +
+            "\n" +
+            "fn g_nil(x) -> i64:\n" +
+            "    match x:\n" +
+            "        nil: -5\n" +
+            "        _: 1\n" +
+            "\n" +
+            "fn g_q(x) -> i64:\n" +
+            "    match x:\n" +
+            "        None: -5\n" +
+            "        _: 1\n" +
+            "\n" +
+            "fn main():\n" +
+            "    print(\"opt_none=\" + str(g(Opt.None)))\n" +
+            "    print(\"opt_some=\" + str(g(Opt.Some(4))))\n" +
+            "    print(\"opt_expr_none=\" + str(g_expr(Opt.None)))\n" +
+            "    print(\"q_none=\" + str(g_q(Q.None)))\n" +
+            "    print(\"q_here=\" + str(g_q(Q.Here(7))))\n" +
+            "    print(\"q_nil=\" + str(g_nil(Q.None)))\n" +
+            "    print(\"col_red_nil=\" + str(g_nil(Col.Red)))\n" +
+            "    print(\"nil_nil=\" + str(g_nil(nil)))\n" +
+            "    val opt_none_builtin: i64? = None\n" +
+            "    print(\"builtin_none=\" + str(g(opt_none_builtin)))\n")
+        val (out_j, err_j, rc_j) = _run_strict_jit(probe)
+        val (out_i, err_i, rc_i) = run_under_engine(probe, "interpret")
+        _cleanup_probe(dir, probe)
+        expect(rc_j).to_equal(0)
+        expect(rc_i).to_equal(0)
+        expect(err_j.contains("whole module dropped to the interpreter")).to_equal(false)
+        expect(out_j).to_contain("opt_none=-5")
+        expect(out_j).to_contain("opt_some=4")
+        expect(out_j).to_contain("opt_expr_none=-5")
+        expect(out_j).to_contain("q_none=-5")
+        expect(out_j).to_contain("q_here=1")
+        expect(out_j).to_contain("q_nil=-5")
+        expect(out_j).to_contain("col_red_nil=1")
+        expect(out_j).to_contain("nil_nil=-5")
+        expect(out_j).to_contain("builtin_none=-5")
+        expect(out_j).to_equal(out_i)
+
+    it "distinguishes multiple None-declaring enums and never matches Result Ok or Err":
+        val (dir, probe) = _with_temp_probe("bare_none_multi_result",
+            "enum N1:\n" +
+            "    None\n" +
+            "    A(i64)\n" +
+            "enum N2:\n" +
+            "    B(i64)\n" +
+            "    None\n" +
+            "enum N3:\n" +
+            "    None\n" +
+            "    C\n" +
+            "\n" +
+            "fn is_none(x) -> i64:\n" +
+            "    match x:\n" +
+            "        None: 1\n" +
+            "        _: 0\n" +
+            "\n" +
+            "fn is_nil(x) -> i64:\n" +
+            "    match x:\n" +
+            "        nil: 1\n" +
+            "        _: 0\n" +
+            "\n" +
+            "fn main():\n" +
+            "    val r: Result<i64, i64> = Ok(42)\n" +
+            "    val re: Result<i64, i64> = Err(9)\n" +
+            "    print(\"n1=\" + str(is_none(N1.None)) + \" a=\" + str(is_none(N1.A(1))) + \" n2=\" + str(is_none(N2.None)) + \" b=\" + str(is_none(N2.B(0))) + \" n3=\" + str(is_none(N3.None)) + \" c=\" + str(is_none(N3.C)) + \" r=\" + str(is_none(r)) + \" re=\" + str(is_none(re)) + \" nil_n2=\" + str(is_nil(N2.None)) + \" nil_c=\" + str(is_nil(N3.C)))\n")
+        val (out_j, err_j, rc_j) = _run_strict_jit(probe)
+        val (out_i, err_i, rc_i) = run_under_engine(probe, "interpret")
+        _cleanup_probe(dir, probe)
+        expect(rc_j).to_equal(0)
+        expect(rc_i).to_equal(0)
+        expect(err_j.contains("whole module dropped to the interpreter")).to_equal(false)
+        expect(out_j).to_contain("n1=1 a=0 n2=1 b=0 n3=1 c=0 r=0 re=0 nil_n2=1 nil_c=0")
+        expect(out_j).to_equal(out_i)
