@@ -25,6 +25,7 @@ use compiler.common.config.{Logger}
 use compiler.common.driver_core_types.{SourceFile}
 use compiler.common.diagnostics.span.{Span}
 use compiler.common.dependency.visibility.{Visibility}
+use compiler.core.parser.{parser_get_errors}
 use compiler.driver.driver_typecheck_severity.{TypecheckPassSeverity}
 use compiler.driver.hir_typecheck_consumer_v1.{HirTypecheckReceiptV1, collect_module_typecheck_receipt_v1}
 use compiler.frontend.frontend.{parse_full_frontend}
@@ -57,15 +58,28 @@ fn composite_registry() -> ModuleSurfacesByName:
     module_surfaces_from_modules(modules, sources).unwrap()
 
 fn queue_projection_receipt(arguments: text) -> HirTypecheckReceiptV1:
+    val body = "fn reconfigure(config: QueueConfig) -> QueueConfig:\n" +
+        "    val id = config.id\n" +
+        "    val depth = config.depth\n" +
+        "    configure_queue(" + arguments + ")\n"
+    check_queue_consumer(body, ["reconfigure"])
+
+fn generic_queue_projection_receipt(arguments: text) -> HirTypecheckReceiptV1:
+    # Instantiate the same callback and array element type once per nominal field.
+    val body = "fn apply_first<T>(items: [T], f: fn(T) -> T) -> T:\n" +
+        "    f(items[0])\n\n" +
+        "fn reconfigure(config: QueueConfig) -> QueueConfig:\n" +
+        "    val id = apply_first([config.id], \\item: item)\n" +
+        "    val depth = apply_first([config.depth], \\item: item)\n" +
+        "    configure_queue(" + arguments + ")\n"
+    check_queue_consumer(body, ["apply_first", "reconfigure"])
+
+fn check_queue_consumer(body: text, functions: [text]) -> HirTypecheckReceiptV1:
     val provider = "nvme_queue_config"
     val consumer = "queue_config_projection"
     val firmware_dir = "examples/09_embedded/simpleos_nvme_fw/fw/"
     val consumer_path = "queue_config_projection.spl"
-    val consumer_source = "use nvme_queue_config.\{QueueConfig, configure_queue\}\n\n" +
-        "fn reconfigure(config: QueueConfig) -> QueueConfig:\n" +
-        "    val id = config.id\n" +
-        "    val depth = config.depth\n" +
-        "    configure_queue(" + arguments + ")\n"
+    val consumer_source = "use nvme_queue_config.\{QueueConfig, configure_queue\}\n\n" + body
     val log = Logger(level: 0)
     var sources: [SourceFile] = []
     var modules: Dict<text, Module> = {}
@@ -74,8 +88,12 @@ fn queue_projection_receipt(arguments: text) -> HirTypecheckReceiptV1:
         val source = file_read(path)
         expect(source.len() > 0).to_equal(true)
         modules[name] = parse_full_frontend(source, path, name, log)
+        expect(parser_get_errors().join("\n")).to_equal("")
         sources.push(SourceFile(path: path, content: source, module_name: name))
     modules[consumer] = parse_full_frontend(consumer_source, consumer_path, consumer, log)
+    expect(parser_get_errors().join("\n")).to_equal("")
+    for name in functions:
+        expect(modules[consumer].functions.contains_key(name)).to_equal(true)
     sources.push(SourceFile(path: consumer_path, content: consumer_source, module_name: consumer))
     val registry = module_surfaces_from_modules(modules, sources).unwrap()
 
@@ -88,6 +106,13 @@ fn queue_projection_receipt(arguments: text) -> HirTypecheckReceiptV1:
     var project: Dict<text, HirModule> = {}
     project[provider] = provider_hir
     collect_module_typecheck_receipt_v1(consumer, consumer_hir, TypecheckPassSeverity.Deny, false, false, project)
+
+fn queue_call_errors(checked: HirTypecheckReceiptV1) -> [text]:
+    # A mismatch can carry related spans for the type declarations.
+    var messages: [text] = []
+    for details in checked.errors:
+        messages.push(details.split("|||RELATED:")[0])
+    messages
 
 fn odd_composite(name: text, kind: text) -> ModuleSurfaceComposite:
     ModuleSurfaceComposite(
@@ -237,6 +262,24 @@ describe "nominal fields of the exported NVMe QueueConfig":
         val checked = queue_projection_receipt("depth, id")
         expect(checked.errors.join("\n")).to_contain(
             "[typecheck] queue_config_projection: 6:21: type mismatch: expected QueueId, found QueueDepth")
+
+    it "preserves both nominal types through a generic array and callback":
+        val checked = generic_queue_projection_receipt("id, depth")
+        expect(checked.errors.len()).to_equal(0)
+
+    it "rejects swapped callback results at the first configure_queue argument":
+        val errors = queue_call_errors(generic_queue_projection_receipt("depth, id"))
+        val first = "[typecheck] queue_config_projection: 9:21: type mismatch: expected QueueId, found QueueDepth"
+        # A checker that continues after the first mismatch can flag the second argument too.
+        if errors.len() == 2:
+            val second = "[typecheck] queue_config_projection: 9:28: type mismatch: expected QueueDepth, found QueueId"
+            expect(errors).to_equal([first, second])
+        else:
+            expect(errors).to_equal([first])
+
+    it "rejects a raw queue ID beside the nominal depth returned by the callback":
+        val errors = queue_call_errors(generic_queue_projection_receipt("7, depth"))
+        expect(errors).to_equal(["[typecheck] queue_config_projection: 9:21: type mismatch: expected QueueId, found i64"])
 
 describe "imported owner type-parameter bounds":
     it "stops a struct registration whose bound names nothing":
