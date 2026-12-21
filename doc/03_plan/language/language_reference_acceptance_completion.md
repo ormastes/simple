@@ -889,6 +889,60 @@ This is direct debug-module and RV32 hart RTL simulation with a deterministic
 instruction fixture. The integrated raw TAP, debugger clients, board, and
 firmware each have separate qualification scope.
 
+### Windows tiny RV32 BRAM and ramdisk simulation
+
+The tiny BRAM SoC gate ran on Windows x86-64 with GHDL 5.1.1 mcode
+(g91725e47f) and LLVM 23.1.2. The measured source was
+`1c91ac5899b6b751d6bdb44be992cbbe7638b854`, tree
+`fbe151515fb4e9edfd5e160efe33352b999768ba`. Run from that checkout with
+the tools on PATH and `evidence_dir` set to an existing absolute directory.
+
+```sh
+(
+  set -eu
+  run=$(mktemp -d "$evidence_dir/tiny-bram.XXXXXX")
+  fixture=test/fixtures/hardware/rv32_tiny_bram
+  clang --target=riscv32 -march=rv32ima -mabi=ilp32 \
+    -c "$fixture/bram-control.S" -o "$run/control.o"
+  ld.lld -m elf32lriscv --no-relax -T "$fixture/bram-control.ld" \
+    -o "$run/control.elf" "$run/control.o"
+  printf '\357\276\255\336' > "$run/good.img"
+  printf '\356\276\255\336' > "$run/changed.img"
+  run_tiny() {
+    KERNEL_ELF="$run/control.elf" FAT32_IMG="$run/$1.img" WORK_DIR="$run/$1" \
+      OBJCOPY=llvm-objcopy RAM_WORDS=4096 RDISK_WORDS=16 STOP_TIME=5ms \
+      GARBAGE_FILL=0 sh scripts/fpga/ghdl_rv32_tiny_bram_soc.shs
+  }
+  run_tiny good
+  test "$(cat "$run/good/sim.status")" -eq 0
+  rc=0
+  run_tiny changed || rc=$?
+  test "$rc" -eq 1
+  test "$(cat "$run/changed/sim.status")" -eq 0
+  grep -F 'RV32_BRAMSOC_BOOT_DONE reached=TEST_FAILED' "$run/changed/sim.log"
+  grep -F "RV32_BRAMSOC_OBS_STATUS pass='0' fail='1' count=12" "$run/changed/sim.log"
+)
+```
+
+The RV32IMA ILP32 assembly fixture verified a BRAM word write/read and tested
+one word in the mapped ramdisk. Both simulator processes returned zero and
+stopped at 15,495 ns. The good image passed boot, observation magic and status,
+and exact UART readback (12 bytes). With one ramdisk byte changed and the ELF
+held constant, the SoC reported failed boot and the runner returned 1. A
+separate parser control replayed the genuine successful transcript with exit
+37, which the runner preserved and refused.
+
+The retained directory `C:/dev/wt/langref-probes/astra-tiny-bram-7f279521/final`
+includes input bytes, source archive, tool hashes and raw execution records.
+The reproducible ELF SHA-256 is
+`78daae51c1172f584e97d4515349280c1c89be3cc0f4e728b1bf496689678a3c`,
+receipt SHA-256 is `4eba1079592b03081c432a7f8e2a53c2334b44fd1f7c3cb6ceef78a5ef194ae9`,
+and manifest SHA-256 is `5ee04c0b5dcc308bab303f54171f84d2f77d19df2c11e014bbb584debaa56b8c`.
+The tiny bitstream recipe opts into the smoke markers. The NAND recipe uses the
+shared SoC defaults. Vivado, board, and Simple-produced firmware qualification
+remain pending.
+
+
 ### Linux sealed loader snapshot evidence
 
 The stock private snapshot self-check at release commit
