@@ -17,7 +17,7 @@ on:
   workflow_dispatch:
     inputs:
       lanes:
-        description: 'Whole-test lane, language-reference (interpreter only), or typed-queue (native LLVM only)'
+        description: 'Whole-test lane, language-reference (interpreter), typed-queue (native LLVM), or typed-queue-controls (offline only)'
         required: false
         default: 'all'
         type: choice
@@ -29,6 +29,7 @@ on:
           - 'sspec'
           - 'language-reference'
           - 'typed-queue'
+          - 'typed-queue-controls'
       mode:
         description: 'Test execution mode (native selects LLVM with stub fallback disabled)'
         required: false
@@ -52,6 +53,10 @@ on:
       - 'config/simple.test.sdn'
       - 'config/sdoctest.sdn'
       - 'scripts/check/run-whole-test-lanes.shs'
+      - 'scripts/check/check-typed-queue.shs'
+      - 'scripts/check/check-typed-queue-incremental.cjs'
+      - 'scripts/check/test-typed-queue-focused.cjs'
+      - 'scripts/check/git-input-verifier.cjs'
       - 'scripts/check/trace-queue-result.shs'
       - 'scripts/check/check-trace-queue-live-replays.shs'
       - 'scripts/check/resolve-whole-test-cli.shs'
@@ -70,8 +75,32 @@ concurrency:
   cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 
 jobs:
+  typed-queue-controls:
+    name: Typed Queue Offline Controls
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.lanes == 'typed-queue-controls' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Check archive tools
+        run: command -v zip && command -v unzip
+      - name: Check typed queue fixtures and diagnostics
+        run: |
+          echo "Offline controls for $GITHUB_SHA. No compiler or native queue execution."
+          sh scripts/check/check-typed-queue.shs --self-test
+      - name: Check lane verdicts and receipt handling
+        run: sh scripts/check/run-whole-test-lanes.shs --selftest
+      - name: Check the managed adapter with simulated workers
+        run: node --test scripts/check/test-typed-queue-focused.cjs
+
   resolve-phase4-cli:
     name: Resolve Attested Phase 4 CLI
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.lanes != 'typed-queue-controls' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     outputs:
@@ -89,10 +118,16 @@ jobs:
         with:
           persist-credentials: false
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Check archive tools
+        run: command -v zip && command -v unzip
       - name: Check lane verdict and receipt handling
         run: |
           sh scripts/check/run-whole-test-lanes.shs --selftest
           sh scripts/check/test-whole-test-cli-resolution.shs
+          node --test scripts/check/test-typed-queue-focused.cjs
 
       - name: Resolve or build single attested Phase 4 full CLI (Phase >= 3 floor)
         id: resolve
@@ -152,6 +187,11 @@ jobs:
         uses: actions/checkout@v4
         with:
           persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        if: matrix.lane == 'typed-queue'
+        with:
+          node-version: 20
 
       - name: Download attested Phase 4 CLI bundle
         id: download

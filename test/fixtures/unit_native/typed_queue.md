@@ -61,21 +61,22 @@ This test covers the parser cache and nominal cast targets.
 
 ### Managed native incremental gate
 
-Use Python 3.11 or newer from a full checkout. Supply the admitted pure-Simple
+Use Node.js 20 or newer from a full checkout. The adapter uses zip and unzip
+on Linux and System32 tar.exe on Windows. Supply the admitted pure-Simple
 CLI, matching `simple_build_runner`, canonical manifest writer, local worker
 template, hosted core runtime bundle directory and approved task memory limit
-in bytes. The writer pins the Python executable as the job producer. The
+in bytes. The writer pins the Node executable as the job producer. The
 [worker](../../../src/app/bootstrap_builder/worker.spl) owns the workspace
 and caches for one attempt.
 
 ```sh
-python3 scripts/check/check-typed-queue-incremental.py \
+node scripts/check/check-typed-queue-incremental.cjs \
   --compiler "$candidate" --runner "$simple_build_runner" \
   --writer "$manifest_writer" --template "$worker_template" \
   --runtime "$runtime_bundle" --memory-bytes "$memory_bytes"
 ```
 
-The [gate](../../../scripts/check/check-typed-queue-incremental.py) keeps
+The [gate](../../../scripts/check/check-typed-queue-incremental.cjs) keeps
 the same LLVM file-to-object command, source path, unit cache and output
 path. Native SCV refreshes the source inventory in the private work directory.
 The gate moves each successful executable and entry marker aside before
@@ -108,5 +109,5 @@ whole-scope invalidation and tests the imported signature. The separate
 Retain the printed `build/queue-incremental.*` directory with its manifest,
 manager receipt, `identity.sdn` source and tool hashes, and verified
 `published/queue-evidence.zip`. The separate command
-`python3 scripts/check/test_typed_queue_incremental.py` checks synthetic
+`node --test scripts/check/test-typed-queue-focused.cjs` checks synthetic
 controls only. It provides no candidate qualification.

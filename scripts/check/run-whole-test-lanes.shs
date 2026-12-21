@@ -216,6 +216,50 @@ typed_queue_case_valid() (
     esac
 )
 
+typed_queue_identity_valid() (
+    dir=$1 focus=$2 count=$3
+    for file in identity.sdn job.sdn queue.sdn queue-evidence.zip; do
+        [ -f "$dir/$file" ] && [ ! -L "$dir/$file" ] && [ -s "$dir/$file" ] || exit 1
+    done
+    manifest=$(file_sha256 "$dir/job.sdn")
+    receipt=$(file_sha256 "$dir/queue.sdn")
+    bundle=$(file_sha256 "$dir/queue-evidence.zip")
+    source=${SOURCE_COMMIT:-} compiler=${RESOLVED_CLI_DIGEST:-}
+    [ "${#source}" -eq 40 ] || exit 1
+    for hash in "$compiler" "$manifest" "$receipt" "$bundle"; do
+        [ "${#hash}" -eq 64 ] || exit 1
+    done
+    case $source$compiler$manifest$receipt$bundle in *[!0-9a-f]*) exit 1 ;; esac
+    LC_ALL=C awk -v source="$source" -v compiler="$compiler" -v focus="$focus" \
+        -v count="$count" -v manifest="$manifest" -v receipt="$receipt" -v bundle="$bundle" '
+        BEGIN {
+            quote = "\""
+            expected["format"] = quote "typed-queue-focused-v1" quote
+            expected["source_commit"] = quote source quote
+            expected["compiler_sha256"] = quote compiler quote
+            expected["case"] = quote focus quote
+            expected["mode"] = quote "file-to-object" quote
+            expected["backend"] = quote "llvm" quote
+            expected["status"] = quote "PASS" quote
+            expected["executed_count"] = count ""
+            expected["manifest_sha256"] = quote manifest quote
+            expected["receipt_sha256"] = quote receipt quote
+            expected["bundle_sha256"] = quote bundle quote
+        }
+        { sub(/\r$/, "") }
+        /^[[:blank:]]*$/ { next }
+        !/^[a-z][a-z_0-9]*:[[:blank:]]+/ { exit 1 }
+        {
+            key = substr($0, 1, index($0, ":") - 1)
+            value = substr($0, index($0, ":") + 1)
+            sub(/^[[:blank:]]+/, "", value)
+            if (++seen[key] != 1) exit 1
+            if (key in expected && "x" value != "x" expected[key]) exit 1
+        }
+        END { for (key in expected) if (seen[key] != 1) exit 1 }
+    ' "$dir/identity.sdn"
+)
+
 parse_lane_counts() {
     _plc_lane=$1
     _plc_log=$2
@@ -233,17 +277,21 @@ parse_lane_counts() {
             if [ "$_plc_lane" = typed-queue-local ]; then
                 _plc_cases="suffix swapped raw constructors swapped_constructors"
                 _plc_pass="PASS typed queue semantic check and native LLVM execution"
+                _plc_focus=focused-local
             else
                 _plc_cases="nvme_queue_config_valid nvme_queue_config_swapped nvme_queue_config_raw queue_exports_valid queue_exports_swapped queue_exports_raw sibling_qid sibling_qdepth"
                 _plc_pass="PASS NVMe queue constructors, command bounds, imports and re-exports"
+                _plc_focus=focused-api
             fi
             set -- $_plc_cases
             LANE_EXPECTED=$#
-            set -- "${_plc_log%.log}"/typed-queue.*/status.log
-            [ "$#" -eq 1 ] && [ -f "$1" ] && [ ! -L "$1" ] && [ -s "$1" ] || return 1
-            [ -f "$_plc_log" ] && [ ! -L "$_plc_log" ] && [ ! -L "${_plc_log%.log}" ] && [ ! -L "${1%/*}" ] || return 1
+            set -- "${_plc_log%.log}"/typed-queue.*
+            [ "$#" -eq 1 ] && [ -d "$1" ] && [ ! -L "$1" ] || return 1
+            [ -f "$1/status.log" ] && [ ! -L "$1/status.log" ] && [ -s "$1/status.log" ] || return 1
+            [ -f "$_plc_log" ] && [ ! -L "$_plc_log" ] && [ ! -L "${_plc_log%.log}" ] || return 1
+            typed_queue_identity_valid "$1" "$_plc_focus" "$LANE_EXPECTED" || return 1
             for _plc_case in $_plc_cases; do
-                typed_queue_case_valid "${1%/*}" "$_plc_case" || return 1
+                typed_queue_case_valid "$1" "$_plc_case" || return 1
             done
             for _plc_case in $_plc_cases; do
                 case $_plc_case in
@@ -251,8 +299,8 @@ parse_lane_counts() {
                         printf '%s check exit=0\n%s compile exit=0\n%s run exit=0\n' "$_plc_case" "$_plc_case" "$_plc_case" ;;
                     *) printf '%s check exit=1\n%s compile exit=1\n' "$_plc_case" "$_plc_case" ;;
                 esac
-            done | cmp -s - "$1" || return 1
-            grep -Fxq "$_plc_pass" "$_plc_log" || return 1
+            done | cmp -s - "$1/status.log" || return 1
+            awk -v pass="$_plc_pass" '$0 == pass { matches++ } END { exit !(matches == 1) }' "$_plc_log" || return 1
             LANE_EXECUTED=$LANE_EXPECTED
             LANE_PASSED=$LANE_EXECUTED
             return 0 ;;
@@ -688,6 +736,7 @@ exec_lane_command() (
     if [ "$LANE" = typed-queue ]; then
         export SIMPLE_BIN="$_elc_compiler" SIMPLE_NO_BOOTSTRAP_DELEGATE=1
         export TYPED_QUEUE_RESULTS_ROOT="$_rl_out/$_rl_target"
+        export TYPED_QUEUE_SOURCE_COMMIT="$SOURCE_COMMIT" TYPED_QUEUE_COMPILER_SHA256="$RESOLVED_CLI_DIGEST"
         mkdir "$TYPED_QUEUE_RESULTS_ROOT" || exit 2
         CDPATH= cd -- "$_elc_root" && exec "$@"
         exit 2
@@ -757,6 +806,51 @@ resolver_inputs_valid() {
         [ "${#EXPECTED_CLI_DIGEST}" -eq 64 ] && [ "${#PRODUCER_DIGEST}" -eq 64 ] &&
         ! printf '%s' "$EXPECTED_CLI_DIGEST$PRODUCER_DIGEST" | grep -q '[^0-9a-f]'
 }
+
+typed_queue_absolute_path() {
+    case $1 in
+        /*|[A-Za-z]:/*|[A-Za-z]:\\*|\\\\*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# Report the first missing or unusable role without probing the compiler.
+# The managed adapter still validates the exact runtime inventory and evidence.
+typed_queue_input_error() (
+    for _tq_role in RUNNER WRITER TEMPLATE RUNTIME; do
+        case $_tq_role in
+            RUNNER) _tq_path=${TYPED_QUEUE_RUNNER:-} ;;
+            WRITER) _tq_path=${TYPED_QUEUE_WRITER:-} ;;
+            TEMPLATE) _tq_path=${TYPED_QUEUE_TEMPLATE:-} ;;
+            RUNTIME) _tq_path=${TYPED_QUEUE_RUNTIME:-} ;;
+        esac
+        if [ -z "$_tq_path" ]; then
+            printf 'typed-queue missing TYPED_QUEUE_%s\n' "$_tq_role"
+            return
+        fi
+        # The adapter starts from the candidate checkout when paths are relative.
+        if ! typed_queue_absolute_path "$_tq_path"; then
+            _tq_path=$1/$_tq_path
+        fi
+        case $_tq_role in
+            RUNNER|WRITER)
+                [ -f "$_tq_path" ] && [ -x "$_tq_path" ] && continue
+                _tq_expected='an executable file' ;;
+            TEMPLATE)
+                [ -f "$_tq_path" ] && [ -r "$_tq_path" ] && continue
+                _tq_expected='a readable file' ;;
+            RUNTIME)
+                [ -d "$_tq_path" ] && [ -r "$_tq_path" ] && [ -x "$_tq_path" ] && continue
+                _tq_expected='a readable, searchable directory' ;;
+        esac
+        printf 'typed-queue unusable TYPED_QUEUE_%s (expected %s)\n' "$_tq_role" "$_tq_expected"
+        return
+    done
+    case ${TYPED_QUEUE_MEMORY_BYTES:-} in
+        '') echo 'typed-queue missing TYPED_QUEUE_MEMORY_BYTES' ;;
+        0*|*[!0-9]*) echo 'typed-queue unusable TYPED_QUEUE_MEMORY_BYTES (expected a positive decimal integer)' ;;
+    esac
+)
 
 # The gate owns the attempt ID, worker digest, case events and tally checks.
 # Keep its raw files even on failure, isolated from the subsequent suite.
@@ -1445,6 +1539,28 @@ EOF
 
     # Parser controls only. Preserve the success line and status records when
     # dropping raw evidence, so those summaries alone can never earn credit.
+    st_typed_queue_identity() (
+        dir=$1 focus=$2 count=$3
+        printf 'fixture manifest\n' > "$dir/job.sdn"
+        printf 'fixture receipt\n' > "$dir/queue.sdn"
+        printf 'fixture bundle\n' > "$dir/queue-evidence.zip"
+        cat > "$dir/identity.sdn" <<EOF
+format: "typed-queue-focused-v1"
+source_commit: "$SOURCE_COMMIT"
+compiler_sha256: "$RESOLVED_CLI_DIGEST"
+case: "$focus"
+mode: "file-to-object"
+backend: "llvm"
+status: "PASS"
+executed_count: $count
+manifest_sha256: "$(file_sha256 "$dir/job.sdn")"
+receipt_sha256: "$(file_sha256 "$dir/queue.sdn")"
+bundle_sha256: "$(file_sha256 "$dir/queue-evidence.zip")"
+runner_sha256: "$RESOLVED_CLI_DIGEST"
+EOF
+    )
+    SOURCE_COMMIT=$_st_compiler_commit
+    RESOLVED_CLI_DIGEST=$_st_p4_sha
     _st_queue="$_st_dir/typed-queue-local/typed-queue.fixture"
     _st_queue_log="$_st_dir/typed-queue-local.log"
     mkdir -p "$_st_queue" || exit 1
@@ -1465,7 +1581,28 @@ EOF
                 printf '%s check exit=1\n%s compile exit=1\n' "$_st_case" "$_st_case" ;;
         esac
     done > "$_st_queue/status.log"
+    st_expect_rc "typed-queue-missing-identity" 1 parse_lane_counts typed-queue-local "$_st_queue_log"
+    st_typed_queue_identity "$_st_queue" focused-local 5 || exit 1
     st_expect_rc "typed-queue-complete-raw-files" 0 parse_lane_counts typed-queue-local "$_st_queue_log"
+    cp "$_st_queue/identity.sdn" "$_st_dir/typed-queue-identity.sdn" || exit 1
+    for _st_row in 'executed_count: 0' 'status: "FAIL"' 'source_commit: "stale"' 'compiler_sha256: "wrong"'; do
+        _st_key=${_st_row%%:*}
+        sed "s/^$_st_key:.*/$_st_row/" "$_st_dir/typed-queue-identity.sdn" > "$_st_queue/identity.sdn"
+        st_expect_rc "typed-queue-reject-$_st_key" 1 parse_lane_counts typed-queue-local "$_st_queue_log"
+    done
+    cp "$_st_dir/typed-queue-identity.sdn" "$_st_queue/identity.sdn" || exit 1
+    printf 'status: "PASS"\n' >> "$_st_queue/identity.sdn"
+    st_expect_rc "typed-queue-duplicate-status" 1 parse_lane_counts typed-queue-local "$_st_queue_log"
+    cp "$_st_dir/typed-queue-identity.sdn" "$_st_queue/identity.sdn" || exit 1
+    printf 'changed fixture bundle\n' >> "$_st_queue/queue-evidence.zip"
+    st_expect_rc "typed-queue-bundle-digest-mismatch" 1 parse_lane_counts typed-queue-local "$_st_queue_log"
+    st_typed_queue_identity "$_st_queue" focused-local 5 || exit 1
+    rm "$_st_queue/queue.sdn" || exit 1
+    st_expect_rc "typed-queue-missing-runner-receipt" 1 parse_lane_counts typed-queue-local "$_st_queue_log"
+    st_typed_queue_identity "$_st_queue" focused-local 5 || exit 1
+    mkdir "$_st_dir/typed-queue-local/typed-queue.second" || exit 1
+    st_expect_rc "typed-queue-ambiguous-attempt" 1 parse_lane_counts typed-queue-local "$_st_queue_log"
+    rmdir "$_st_dir/typed-queue-local/typed-queue.second" || exit 1
     rm "$_st_queue/constructors.compile.log" || exit 1
     st_expect_rc "typed-queue-missing-compile-log" 1 parse_lane_counts typed-queue-local "$_st_queue_log"
 
@@ -1487,9 +1624,68 @@ EOF
                 printf '%s check exit=1\n%s compile exit=1\n' "$_st_case" "$_st_case" ;;
         esac
     done > "$_st_api/status.log"
+    st_typed_queue_identity "$_st_api" focused-api 8 || exit 1
     st_expect_rc "typed-queue-api-complete-raw-files" 0 parse_lane_counts typed-queue-api "$_st_api_log"
     rm "$_st_api/sibling_qdepth.compile.log" || exit 1
     st_expect_rc "typed-queue-api-missing-scope-proof" 1 parse_lane_counts typed-queue-api "$_st_api_log"
+
+    # A clean reference tree and a stamped CLI probe let the controls prove
+    # that bad manager roles stop before any compiler invocation.
+    : > "$_st_ref_root/doc/07_guide/language/syntax.md"
+    _st_manager="$_st_dir/manager images"
+    _st_cli_probe="$_st_dir/p4_pkg/bin/simple_probe"
+    _st_cli_marker="$_st_dir/typed-queue-cli-probe"
+    mkdir -p "$_st_manager/runtime" || exit 2
+    cat > "$_st_cli_probe" <<'EOF'
+#!/bin/sh
+printf 'probe args: %s\n' "$*" >> "$MOCK_TYPED_QUEUE_CLI_MARKER"
+exit 42
+EOF
+    chmod +x "$_st_cli_probe" || exit 2
+    _st_cli_probe_sha=$(file_sha256 "$_st_cli_probe") || exit 2
+
+    st_expect_rc "typed-queue-drive-backslash" 0 typed_queue_absolute_path 'C:\manager images\runner'
+    st_expect_rc "typed-queue-drive-slash" 0 typed_queue_absolute_path 'c:/manager images/runner'
+    st_expect_rc "typed-queue-unc" 0 typed_queue_absolute_path '\\server\share\runner'
+    st_expect_rc "typed-queue-drive-relative" 1 typed_queue_absolute_path 'C:manager\runner'
+    st_expect_rc "typed-queue-root-relative" 1 typed_queue_absolute_path '\manager\runner'
+    _st_role_binary=$(host_path_native "$_st_cli_probe" w) || exit 2
+    _st_role_runtime=$(host_path_native "$_st_manager/runtime" w) || exit 2
+
+    st_typed_queue_preflight() (
+        export TYPED_QUEUE_RUNNER="$_st_role_binary" TYPED_QUEUE_WRITER="$_st_role_binary"
+        export TYPED_QUEUE_TEMPLATE="$_st_role_binary" TYPED_QUEUE_RUNTIME="$_st_role_runtime"
+        export TYPED_QUEUE_MEMORY_BYTES=1048576 MOCK_TYPED_QUEUE_CLI_MARKER="$_st_cli_marker"
+        if [ "$#" -eq 2 ]; then export "$2"; fi
+        sh "$_st_self" --lane typed-queue --mode native --compiler "$_st_cli_probe" \
+            --cli-digest "$_st_cli_probe_sha" --producer-phase 3 --producer-digest "$_st_cnt_sha" \
+            --source-commit "$_st_ref_commit" --compiler-source-commit "$_st_ref_commit" \
+            --producer-source-commit "$_st_producer_commit" --root "$_st_ref_root" --results-dir "$1"
+    )
+
+    for _st_role in RUNNER WRITER TEMPLATE RUNTIME MEMORY_BYTES; do
+        case $_st_role in
+            RUNNER|WRITER|TEMPLATE) _st_bad_role_value="$_st_manager" ;;
+            RUNTIME) _st_bad_role_value="$_st_cli_probe" ;;
+            MEMORY_BYTES) _st_bad_role_value=01 ;;
+        esac
+        for _st_failure in missing unusable; do
+            _st_label="typed-queue-$_st_failure-$_st_role"
+            _st_role_out="$_st_dir/$_st_label"
+            _st_role_value=
+            if [ "$_st_failure" = unusable ]; then _st_role_value=$_st_bad_role_value; fi
+            st_expect_rc "$_st_label" 2 st_typed_queue_preflight "$_st_role_out" \
+                "TYPED_QUEUE_$_st_role=$_st_role_value"
+            st_expect_grep "$_st_label-reason" "$_st_role_out/typed-queue-summary.sdn" \
+                "typed-queue $_st_failure TYPED_QUEUE_$_st_role"
+            st_expect_grep "$_st_label-blocked" "$_st_role_out/typed-queue.sdn" "status: blocked"
+            st_expect_grep "$_st_label-zero" "$_st_role_out/typed-queue.sdn" "executed: 0"
+            st_expect_rc "$_st_label-cli-uninvoked" 1 test -e "$_st_cli_marker"
+        done
+    done
+    st_expect_rc "typed-queue-usable-roles-reach-cli" 2 st_typed_queue_preflight "$_st_dir/out_typed_cli_probe"
+    st_expect_grep "typed-queue-cli-probe-observed" "$_st_cli_marker" "probe args: --version"
+    st_expect_grep "typed-queue-cli-probe-refusal" "$_st_dir/last.err" "compiler --version failed (rc=42)"
 
     st_expect_rc "blocked-receipt-emitted" 2 sh "$_st_self" --lane sspec --mode native --results-dir "$_st_dir/out_blocked" --producer-phase 3 --write-blocked-receipt "no acceptable Phase 3+ producer found"
     st_expect_grep "blocked-provider" "$_st_dir/out_blocked/sspec.sdn" "selected_provider: llvm"
@@ -1523,6 +1719,8 @@ if [ "$LANE" = typed-queue ]; then
     SUMMARY_FILE=typed-queue-summary.sdn
     if [ -z "$BLOCKED_REASON" ] && { [ "$MODE" != native ] || [ "$DRY_RUN" -ne 0 ] || ! resolver_inputs_valid; }; then
         BLOCKED_REASON="typed-queue requires native execution and an attested CLI and producer for this candidate"
+    elif [ -z "$BLOCKED_REASON" ]; then
+        BLOCKED_REASON=$(typed_queue_input_error "$ROOT")
     fi
 fi
 
