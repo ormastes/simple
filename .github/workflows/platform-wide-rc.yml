@@ -71,9 +71,9 @@ on:
         options: ['1', '2', '4']
         default: '2'
       file_workers:
-        description: "Per-file workers: auto (1 on POSIX/cross, 0 on Windows MSVC), 1 (per-file), or 0 (phased fallback)"
+        description: "Per-file workers for hosted file-to-object builds"
         type: choice
-        options: ['auto', '1', '0']
+        options: ['auto', '1']
         default: 'auto'
       library_units:
         description: "Enable static library-unit archive/cache linking (--library-units)"
@@ -81,11 +81,11 @@ on:
         options: ['0', '1']
         default: '0'
       mir_sharding:
-        description: "MIR sharding for fresh host compiler preparation: 1 to enable or 0 to disable"
+        description: "Legacy fresh-host MIR sharding option. Hosted RC accepts only 0."
         type: string
-        default: '1'
+        default: '0'
       whole_program:
-        description: "Single-process fresh host compiler preparation: 1 to enable or 0 to disable"
+        description: "Legacy fresh-host whole-program option. Hosted RC accepts only 0."
         type: string
         default: '0'
       publish:
@@ -139,8 +139,19 @@ jobs:
           INPUT_COMMIT: ${{ inputs.commit }}
           INPUT_PLATFORMS: ${{ inputs.platforms || 'all' }}
           INPUT_VARIANTS: ${{ inputs.variants || 'both' }}
+          INPUT_FILE_WORKERS: ${{ inputs.file_workers || 'auto' }}
+          INPUT_MIR_SHARDING: ${{ inputs.mir_sharding || '0' }}
+          INPUT_WHOLE_PROGRAM: ${{ inputs.whole_program || '0' }}
         run: |
           set -euo pipefail
+          case "$INPUT_FILE_WORKERS:$INPUT_MIR_SHARDING:$INPUT_WHOLE_PROGRAM" in
+            auto:0:0|1:0:0) ;;
+            *)
+              echo "Hosted RC requires file_workers=auto or 1, mir_sharding=0, and whole_program=0" >&2
+              echo "For phased-only diagnosis, run locally: SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 sh scripts/bootstrap/build-phase3-phase4.shs --compile-mode=shard" >&2
+              exit 2
+              ;;
+          esac
           if [ -n "$INPUT_COMMIT" ]; then
             TARGET_COMMIT=$(git rev-parse --verify "${INPUT_COMMIT}^{commit}")
           elif [ "${GITHUB_EVENT_NAME:-}" = "schedule" ] && git rev-parse --verify "origin/release/1.0.0^{commit}" >/dev/null 2>&1; then
@@ -421,9 +432,7 @@ jobs:
         if: (github.event_name == 'schedule' || inputs.build_host_from_commit != false)
         timeout-minutes: 300
         env:
-          # Keep SIMPLE_HIR_SHARDING unset on the default per-file worker pool
-          # path (FILE_WORKERS=auto/1); setting it to 0 makes the pool refuse.
-          SIMPLE_MIR_SHARDING: ${{ inputs.mir_sharding || '1' }}
+          # The file worker pool expects the legacy sharding overrides unset.
           SIMPLE_BOOTSTRAP_WHOLE_PROGRAM: ${{ inputs.whole_program || '0' }}
           FILE_WORKERS: ${{ inputs.file_workers || 'auto' }}
           LIBRARY_UNITS: ${{ inputs.library_units || '0' }}
@@ -1504,7 +1513,6 @@ jobs:
           VARIANT: ${{ matrix.variant }}
           INPUT_BACKENDS: ${{ inputs.backends || 'c,wasm' }}
           BUILD_THREADS: ${{ inputs.build_threads || '2' }}
-          FILE_WORKERS: ${{ inputs.file_workers || 'auto' }}
           LIBRARY_UNITS: ${{ inputs.library_units || '0' }}
         run: |
           set -euo pipefail
@@ -1517,9 +1525,7 @@ jobs:
             --threads "$BUILD_THREADS" \
             --stream-log \
             --verify
-          if [ "$FILE_WORKERS" != "auto" ]; then
-            set -- "$@" --file-workers "$FILE_WORKERS"
-          fi
+          set -- "$@" --file-workers 1
           if [ "$LIBRARY_UNITS" = "1" ]; then
             set -- "$@" --library-units
           else
