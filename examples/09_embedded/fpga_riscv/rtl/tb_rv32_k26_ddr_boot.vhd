@@ -348,6 +348,24 @@ begin
     variable window : string(1 to G_MARKER'length) := (others => ' ');
     variable matched : boolean := false;
 
+    procedure flush_uart(variable record_text : inout line) is
+      variable escaped : line;
+    begin
+      -- Only printable UART bytes reach record_text. Reserve K26_ at the
+      -- beginning of the final text record for testbench checkpoints.
+      if record_text /= null then
+        if record_text'length >= 4 then
+          if record_text.all(1 to 4) = "K26_" then
+            write(escaped, string'("UART: "));
+            write(escaped, record_text.all);
+            deallocate(record_text);
+            record_text := escaped;
+          end if;
+        end if;
+      end if;
+      writeline(output, record_text);
+    end procedure;
+
     procedure lite_read(addr : in std_logic_vector(15 downto 0);
                         res : out std_logic_vector(31 downto 0)) is
     begin
@@ -432,7 +450,7 @@ begin
         byte_v := to_integer(unsigned(w(8 * (shown mod 4) + 7 downto 8 * (shown mod 4))));
         ch := character'val(byte_v);
         if byte_v = 10 then
-          writeline(output, txt);
+          flush_uart(txt);
         elsif byte_v >= 32 and byte_v < 127 then
           write(txt, ch);
         end if;
@@ -453,7 +471,7 @@ begin
       exit when count >= 16384;
     end loop;
 
-    if txt /= null and txt'length > 0 then writeline(output, txt); end if;
+    if txt /= null and txt'length > 0 then flush_uart(txt); end if;
     if matched then
       write(txt, string'("K26_MARKER_SEEN"));
       writeline(output, txt);
