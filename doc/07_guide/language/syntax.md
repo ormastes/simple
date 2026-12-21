@@ -686,6 +686,36 @@ pass_dn                               # Alias for pass_do_nothing
 
 ## Struct, Class, and Type Aliases
 
+In this interpreter example, assigning to a class field through a function
+parameter changes the caller's instance. Assigning to a local struct copy
+leaves the caller's value intact.
+[Class reference and struct copy SSpec](../../../test/01_unit/compiler/interpreter/class_ref/class_ref_alias_shapes_spec.spl)
+
+```simple:tag=example-class-reference-struct-copy
+class Cell:
+    v: i64
+
+struct Pt:
+    x: i64
+
+fn set_v(c: Cell, n: i64):
+    c.v = n
+
+fn set_struct(p: Pt):
+    var q = p
+    q.x = 9
+
+val c = Cell(v: 0)
+set_v(c, 5)
+assert(c.v == 5)
+
+val p = Pt(x: 1)
+set_struct(p)
+assert(p.x == 1)
+```
+
+These illustrative declarations show a struct, a class, and two aliases.
+
 ```simple:skip
 struct Point:                         # Value type
     x: i64
