@@ -570,6 +570,59 @@ The `arm64-fat32-preopen-c685/receipt.sdn` SHA-256
 binds the source archive, toolchain, fault injection, binary, disk and both
 serial logs.
 
+### ARM64 VirtIO FAT32 raw-sector persistence and flush retry
+
+At release source `8ca80b5c2c62107e0bd5d9266f948afbd7e273fa`, both stock raw-sector
+checks passed on Ubuntu WSL2 x86_64 with Clang and LLD 18.1.3, QEMU 8.2.2,
+dosfstools 4.2 and mtools 4.0.43. The freestanding C probe used the real
+SimpleOS ARM64 boot C implementation and raw-sector API on QEMU `virt` with
+a Cortex-A57 and VirtIO MMIO block. QEMU loaded the probe ELF directly.
+
+The persistence wrapper ran four guests. A flushed sector update persisted
+across reboot, a read-only image rejected the write and retained its original
+bytes, and a flush I/O error surfaced to the probe. The one-flush retry
+wrapper ran two guests. The first reported `FAT32_FIRST_FLUSH_EIO` before
+`FAT32_FLUSH_RETRY_OK`, and the second reported `FAT32_RETRY_REBOOT_OK`.
+Every guest emitted `FAT32_SYNC_OWNER_OK` and `FAT32_SMALL_QUEUE_REJECTED`.
+Both wrappers and all six raw QEMU invocations exited zero. The stock host
+`mcopy` and `cmp` checks verified the persisted update, unchanged read-only
+data and data recovered after the retry.
+
+| Stock wrapper | Wall time | Peak RSS |
+| --- | ---: | ---: |
+| Persistence | 13.48 s | 172,984 KiB |
+| One-flush retry | 14.82 s | 172,380 KiB |
+
+This receipt covers raw-sector behavior on fresh FAT32 images in emulation.
+The EL0 file-API check above covers the preopened-file route. Full firmware
+boot, board execution and physical storage timing require separate evidence.
+
+Copy the retained `replay.sh` into a fresh writable evidence directory. It
+extracts the pinned source, records raw guest exits and invokes both stock
+checks in the extracted source.
+
+```sh
+sh scripts/check/check-simpleos-arm64-virtio-fat32-persistence.shs
+sh scripts/check/check-simpleos-arm64-virtio-fat32-persistence.shs --flush-retry-only
+```
+
+`C:/dev/wt/langref-probes/arm64-virtio-fat32-persistence-8ca80b5c` retains
+`receipt.sdn`, `replay.sh`, `inputs.txt`, `artifacts.sha256`, `persistence.log`,
+`flush-retry.log`, `qemu-exit.tsv`, and per-guest logs and images. Independent
+review verified 68 archived source files against the tracked inputs and
+verified the tool and artifact hashes. It also read the retained FAT32
+images to confirm the three host readback outcomes.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Source archive | `134f0e0f5c6abc3d165e8983c5d2b15a12a2045031bb5f26fbbca3834e6e0dc7` |
+| Input manifest | `02569c33f3e0dcfcf48b4aa0ba52be8e2367ded11f189af559f19c4419231b4b` |
+| Output manifest | `846aa3debaaceed5ff5770340486dbf03accaa612bb500ea22e471d0af3c99fa` |
+| Artifact manifest | `649025dca25bd76fec1dc6a1e521e66dd6faac27b0367e23798fbd58a99d1640` |
+| Raw exit log | `9ba5e842ccb7cef83b8b397d87cd5ed60b0272ef47859733168117bf42692429` |
+| Replay script | `859757f16292dddfd20571298430648d120cd205883cc01eb0e95184793bbe7d` |
+| Receipt | `3ca607b144a21bcf9cd0d1259dfc426ee2737ad6377cb7e9e11bf3e42c502d6a` |
+
 ### Windows bootstrap bridge module evidence
 
 At `04c6e267497d4f4f3032bb963ea9e6bbb0b69a19`, the Windows bootstrap worker
