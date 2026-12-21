@@ -27,6 +27,7 @@ fail() { echo "STATUS: FAIL rv32-nvme-qemu-host-parity: $1" >&2; exit 1; }
 for tool in qemu-system-riscv32 "$GDB" "$NM" sha256sum; do command -v "$tool" >/dev/null 2>&1 || fail "missing $tool"; done
 cd "$ROOT"
 . "$ROOT/scripts/fpga/rv32-bram-elf.shs"
+. "$ROOT/scripts/qemu/rv32-nvme-gdb-probe.shs"
 if [ -z "$FW_ELF" ]; then
   [ -x "$SIMPLE_BINARY" ] || fail "missing pure-Simple runtime: $SIMPLE_BINARY"
   NVME_RV32_QEMU_HOST=1 NVME_RV32_SIMPLE_BIN="$SIMPLE_BINARY" \
@@ -43,6 +44,8 @@ set -- $layout
 nand_start="0x$2"
 echo "  Service ELF layout verified (entry=0x80000000 stack=0x$1 nand=0x$2..0x$3)"
 sha256sum "$FW_ELF" >"$WORK/firmware.sha256"
+GDB_READ_DIR=$(mktemp -d "$WORK/gdb-reads.XXXXXX")
+echo "  GDB read evidence: $GDB_READ_DIR"
 QEMU_LOG="$WORK/qemu.log"
 rm -f "$QEMU_LOG"
 qemu-system-riscv32 -machine virt -cpu rv32 -m 128M -nographic -bios none \
@@ -61,9 +64,10 @@ gdb_run() {
     echo "target remote 127.0.0.1:$PORT"
     cat "$body"
     echo "detach"
+    printf '%s\n' 'echo RV32_NVME_GDB_DETACHED\n'
     echo "quit"
-  } >"$cmd"
-  "$GDB" -q -nx -batch "$FW_ELF" -x "$cmd" 2>/dev/null
+  } >"$cmd" || return 1
+  "$GDB" -q -nx -batch "$FW_ELF" -x "$cmd"
 }
 
 gdb_write_file() {
@@ -74,13 +78,6 @@ gdb_write_file() {
     tries=$((tries + 1)); [ "$tries" -lt 30 ] || fail "GDB attach timeout"
     sleep 0.05
   done
-}
-
-read_word() {
-  addr=$(printf '0x%x' "$(($1))")
-  body="$WORK/read.gdb"
-  echo "x/wx $addr" >"$body"
-  gdb_run "$body" | awk -v a="$addr:" '$1 == a { print $2; exit }'
 }
 
 write_words() {
@@ -113,13 +110,8 @@ set {unsigned int}$MAILBOX = 1
 EOF
   gdb_write_file "$body"
 
-  tries=0
-  while [ "$(read_word 0x80100050)" != "0x00000001" ]; do
-    kill -0 "$qemu_pid" 2>/dev/null || fail "$label: QEMU exited"
-    tries=$((tries + 1)); [ "$tries" -lt 100 ] || fail "$label: completion timeout"
-    sleep 0.01
-  done
-  status=$(read_word 0x8010004c)
+  wait_for_completion "$label" || fail "$label: completion probe failed"
+  status=$(read_word 0x8010004c) || fail "$label: status probe failed"
   [ "$status" = "0x00000000" ] || fail "$label: status=$status"
   echo "QEMU_NVME_CMD_PASS label=$label cid=$(printf '0x%04X' $(((dw0 >> 16) & 65535)))"
 }

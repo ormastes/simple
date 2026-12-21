@@ -167,6 +167,31 @@ Native typed API acceptance requires its own evidence. Qualifying a distinct
 PR or merge-group revision still requires a protected control workflow and
 candidate execution without repository credentials.
 
+The bare source observer in [PR #19320](https://github.com/ormastes/simple/pull/19320)
+reads an exact candidate or protected base from the privately held,
+unchanged output of the source materializer. It requires independent
+workspace receipt and Git reader digests and reports the source blob and
+literal path spans. At `aca4cfc01b423a1880c057fb32c8cdb51988ece7`,
+the retained [PR #18997](https://github.com/ormastes/simple/pull/18997)
+candidate and base each produced six verified path spans. Linux Git
+2.43.0 under WSL2 reproduced the Git Bash candidate output byte-for-byte,
+with SHA-256
+`d42061efb5f0743d38e160c15274f8501dd636709df7575f2220a08851e33e2d`.
+
+Run the stock fixture with Git, Node.js and a POSIX shell. It constructs a
+pack, invokes the production materializer, and checks both roles and
+refusal of a wrong receipt pin with zero output.
+
+```sh
+node --test --test-name-pattern='materializes exact shallow bare Git data' \
+  scripts/check/tests/whole-test-actions-handoff-test.cjs
+```
+
+The Git Bash run passed both selected tests with zero skips. The retained TAP
+SHA-256 is `be9eccb4d5eb9c7dfe8fb70e99dd565677ffa0587c872703fce6e85ed710da74`.
+The observation covers selected source paths. J03 still requires the typed
+registry, same-ID path reconciliation and hosted merge-group verdict.
+
 For a direct release PR, the trusted control checkout can sample the official
 GitHub.com merge ref with the identity-only checker. It requires an open,
 mergeable PR and checks the official commit's ordered parents against the
@@ -1225,8 +1250,10 @@ coexisting generic C mappings and the successful snapshot retention
 boundary. Transactional Simple hot-swap, concurrent close, and successful
 in-process snapshot reclamation require separate evidence.
 
-From a checkout containing the replay and fixture sources, run the replay
-with the tested production source revision and a new output directory.
+The original fixture bytes are in commit
+`d36cc5bcd21371ca5c75b7ec0e55f62793a543aa`. Use a checkout at that fixture
+revision to replay the original five-point observation. Pass the tested
+production source revision and a new output directory.
 
 ```sh
 sh scripts/check/replay-dynload-exact-lifecycle.shs \
@@ -1245,6 +1272,32 @@ The output manifest SHA-256 is
 `b231731072aff01783efd951aafa78035d0bd3963b276b956af808c6aec7dd56`.
 The recorded executable SHA-256 is
 `ed77753ead5d11277673fc69a853ae175a2094a26c70bb1a5a9a958988e6937d`.
+
+The [failed-admission replay](https://github.com/ormastes/simple/pull/19319)
+used production source `b37c3faef0b0953315df6420f0b37a7c98f025ee` and
+fixture revision `d5a929b4ed45f4c7ef2a4f5896c0695420eb262f` on Ubuntu
+WSL2 Linux x86-64 with Clang 18.1.3 and GNU ld 2.42. With A's call held
+inside its callback, a digest-matched provider source file reached the
+loader, returned status 5 and cleared the output handle. The failed
+attempt left the tagged snapshot count at 1. B then returned 17 and A
+resumed and returned 42. The six observed descriptor counts were
+`0,1,1,2,2,2`. The native child exited zero with empty stderr, reaching
+1,344 KiB peak RSS. The auxiliary launcher status file contains only a
+newline. Its retained PASS text was emitted after the replay assertions.
+
+From the revised fixture checkout, replay against the pinned production
+source.
+
+```sh
+sh scripts/check/replay-dynload-exact-lifecycle.shs \
+  b37c3faef0b0953315df6420f0b37a7c98f025ee "$fresh_evidence_dir"
+```
+
+The retained output manifest SHA-256 is
+`37b1f7bf8a0587608b967c46a88da68d8187027d13f52e825cd294c28ab6fca5`.
+This control covers failed-admission cleanup and recovery during a live
+generic C call. Transactional Simple hot-swap, concurrent close and
+successful in-process reclamation retain their separate execution gates.
 
 ### Windows engine2d SIMD and device admission
 
