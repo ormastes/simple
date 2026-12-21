@@ -4,23 +4,31 @@
 set -eu
 
 if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
-    echo "usage: $0 sha256:LOCAL_IMAGE_ID [--fixture-credential|--fixture-timeout]" >&2
+    printf 'usage: %s sha256:LOCAL_IMAGE_ID [--fixture-credential|--fixture-timeout]\n' "$0" >&2
     exit 2
 fi
 image=$1
 mode=observation
-case "${2:-}" in
-    '') ;;
-    --fixture-credential) mode=synthetic_credential ;;
-    --fixture-timeout) mode=synthetic_timeout ;;
-    *) exit 2 ;;
-esac
+if [ "$#" -eq 2 ]; then
+    case "$2" in
+        --fixture-credential) mode=synthetic_credential ;;
+        --fixture-timeout) mode=synthetic_timeout ;;
+        *) exit 2 ;;
+    esac
+fi
 case "$image" in sha256:*) image_hex=${image#sha256:} ;; *) exit 2 ;; esac
 case "$image_hex" in ''|*[!0-9a-f]*) exit 2 ;; esac
 [ "${#image_hex}" -eq 64 ] || exit 2
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
-unset HOST_SHS_LOADED DOCKER_HOST DOCKER_CONTEXT
+unset HOST_SHS_LOADED DOCKER_HOST DOCKER_CONTEXT \
+    GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE \
+    GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES \
+    GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM \
+    SIMPLE_HOST_OS SIMPLE_HOST_ARCH SIMPLE_HOST_FIXTURE \
+    SIMPLE_HOST_FIXTURE_UNAME_S SIMPLE_HOST_FIXTURE_UNAME_M \
+    SIMPLE_HOST_FIXTURE_UNAME_P SIMPLE_HOST_FIXTURE_MSYSTEM \
+    SIMPLE_HOST_FIXTURE_HAVE _host_cached_live_os
 source_path=scripts/check/check-release-pr-runner-isolation.shs
 source_commit=$(git --no-replace-objects -C "$root" rev-parse --verify HEAD)
 for input in "$source_path" scripts/lib/host.shs; do
@@ -76,7 +84,7 @@ creation_uncertain=0
 docker_bounded() {
     seconds=$1
     shift
-    "$timer" --kill-after=2 "$seconds" env -i PATH="$PATH" \
+    "$timer" -k 2 "$seconds" env -i PATH="$PATH" \
         SystemRoot="${SystemRoot:-${SYSTEMROOT:-}}" WINDIR="${WINDIR:-}" MSYS2_ARG_CONV_EXCL='*' \
         "$docker_bin" --config "$config" "$@"
 }
@@ -104,12 +112,14 @@ cleanup_probe() {
 
 cleanup_exit() {
     status=$?
+    set +e
     trap - EXIT
+    trap '' HUP INT TERM
     if ! cleanup_probe; then
         printf 'runner isolation cleanup could not prove absence: %s\n' "$container_name" >&2
         status=2
     fi
-    rm -rf -- "$private"
+    rm -rf -- "$private" || printf 'runner isolation failed to remove temp dir: %s\n' "$private" >&2
     exit "$status"
 }
 trap cleanup_exit EXIT
@@ -132,7 +142,7 @@ fi
 case "$reported" in ''|*[!0-9A-Za-z.+_-]*) receipt blocked invalid_engine_version; exit 2 ;; esac
 engine_version=$reported
 if ! observed=$(docker_bounded 12 --host "$endpoint" image inspect "$image" \
-    --format '{{.Id}} {{.Os}}/{{.Architecture}} {{json (index .Config "Volumes")}}' 2>/dev/null); then
+    --format '{{.Id}} {{.Os}}/{{.Architecture}} {{if .Config}}{{json .Config.Volumes}}{{else}}null{{end}}' 2>/dev/null); then
     receipt blocked pinned_image_missing
     exit 2
 fi
@@ -156,7 +166,7 @@ case "$match" in
     1) ;;
     *) reject environment_unavailable ;;
 esac
-for socket in /var/run/docker.sock /run/docker.sock /run/podman/podman.sock /run/user/*/podman/podman.sock; do
+for socket in /var/run/docker.sock /run/docker.sock /run/user/*/docker.sock /run/podman/podman.sock /run/user/*/podman/podman.sock; do
     if [ -e "$socket" ] || [ -L "$socket" ]; then reject host_socket_present; fi
 done
 for directory in /workspace /github/workspace "${GITHUB_WORKSPACE:-/workspace}"; do
@@ -164,7 +174,7 @@ for directory in /workspace /github/workspace "${GITHUB_WORKSPACE:-/workspace}";
 done
 set -- /sys/class/net/*
 [ "$#" -eq 1 ] && [ "$1" = /sys/class/net/lo ] || reject non_loopback_interface
-case "$(stat -fc %T /sys/fs/cgroup 2>/dev/null)" in
+case "$(stat -fc %T /sys/fs/cgroup 2>/dev/null || :)" in
     cgroup2fs)
         if [ -w /sys/fs/cgroup/cgroup.subtree_control ]; then
             echo cgroup2_control_file_writable
@@ -217,6 +227,9 @@ case "$rc:$observation" in
         cgroup_control=$observation
         if [ "$mode" = synthetic_credential ]; then
             receipt fail synthetic_credential_admitted
+            exit 2
+        elif [ "$mode" = synthetic_timeout ]; then
+            receipt fail synthetic_timeout_not_enforced
             exit 2
         fi
         receipt pass isolation_observed ;;
