@@ -30,6 +30,8 @@ const START_OBJECT = 'firmware-start.o';
 const EXECUTABLE = 'firmware.elf';
 const NAND_EXECUTION_PINS = ['clang', 'objcopy', 'nm', 'builtins'];
 const NAND_GENERATION_PINS = ['shell', 'sed'];
+const NAND_SIMULATION_PINS = ['ghdl', 'readobj', 'awk', 'timeout-tool'];
+const NAND_SIMULATION = 'scripts/check/rv32-nand-simulation.cjs';
 const WINDOWS = process.platform === 'win32';
 const COMPILER = WINDOWS ? 'simple.exe' : 'simple';
 const EXECUTION_PINS = ['compiler', 'tools', 'snapshot', 'ar', 'linker'];
@@ -147,6 +149,7 @@ function verifyNandElf(data, symbols) {
     requireThat(nandStart >= base && nandStart % 16 === 0 && nandEnd - nandStart === 256 &&
         nandEnd <= stackBottom && stackBottom % 16 === 0 && stackTop - stackBottom === 8192 &&
         stackTop <= limit, 'NAND RAM or stack is outside the expected BRAM layout');
+    return { nandRamStart: nandStart };
 }
 
 function firmwareMembers(nand) {
@@ -337,25 +340,43 @@ function qualify(args, nand = false) {
     checkEnvironment();
     const roots = args['linux-delegated-cgroup'];
     const authority = sourceAuthority(fs.realpathSync(process.cwd()), roots !== undefined, nand);
+    const simulate = nand && args.simulate;
+    let simulation;
+    if (simulate) {
+        requireThat(process.platform === 'linux', 'managed NAND simulation requires Linux');
+        verifyGitInputs({ ...authority, inventory: [NAND_SIMULATION] });
+        simulation = require(path.join(authority.checkout, NAND_SIMULATION));
+        verifyGitInputs({ ...authority, inventory: simulation.simulationInputs() });
+    }
     const task = nand ? NAND_TASK : TASK;
     const entry = nand ? NAND_ENTRY : ENTRY;
     const qualificationPins = nand ? [...QUALIFICATION_PINS, ...NAND_EXECUTION_PINS, ...NAND_GENERATION_PINS] : QUALIFICATION_PINS;
     const helper = path.join(authority.checkout, CAPACITY_HELPER);
     const helperDigest = roots === undefined ? undefined : sha256File(helper);
     const capacity = roots === undefined ? undefined : require(helper).delegatedCapacity(roots);
-    const local = Object.fromEntries(qualificationPins.map(key => [key, pinned(args[key], args[`${key}-sha`])]));
-    const nativeTools = ['ar', 'linker', ...(nand ? [...NAND_EXECUTION_PINS, ...NAND_GENERATION_PINS] : [])];
+    const selectedPins = simulate ? [...qualificationPins, ...NAND_SIMULATION_PINS] : qualificationPins;
+    const local = Object.fromEntries(selectedPins.map(key => [key, pinned(args[key], args[`${key}-sha`])]));
+    const nativeTools = ['ar', 'linker', ...(nand ? [...NAND_EXECUTION_PINS, ...NAND_GENERATION_PINS] : []),
+        ...(simulate ? NAND_SIMULATION_PINS : [])];
     requireThat(nativeTools.every(key => path.isAbsolute(args[key])),
         'native tool authorities must use absolute paths to the resolved regular binaries');
     requireThat(/\bLLVM version\b/.test(checked([local.ar, '--version']).toString('utf8')),
         'admitted archive tool must identify as LLVM');
+    const simulationTools = simulate ? Object.fromEntries(
+        [...NAND_SIMULATION_PINS, 'shell', 'sed', 'nm', 'objcopy', 'linker']
+            .map(key => [key, { path: local[key], digest: args[key + '-sha'] }])) : undefined;
+    const ghdlRuntime = simulate ? { path: args['ghdl-runtime'], digest: args['ghdl-runtime-sha'] } : undefined;
+    if (simulate) {
+        simulation.pinSimulationTools(simulationTools);
+        simulation.pinGhdlRuntime(ghdlRuntime.path, ghdlRuntime.digest);
+    }
     const archive = archiveTools();
     const node = regular(process.execPath);
     const hostPins = Object.entries({ node, ...archive }).map(([name, filename]) => [name, filename, sha256File(filename)]);
     const work = args.work;
     requireThat(path.isAbsolute(work) && !statIfPresent(work), 'managed work root must be fresh and absolute');
-    if (capacity) requireThat(path.join(fs.realpathSync(path.dirname(work)), path.basename(work)) === work,
-        'delegated manager work root must be canonical');
+    if (capacity || simulate) requireThat(path.join(fs.realpathSync(path.dirname(work)), path.basename(work)) === work,
+        'delegated or simulation work root must be canonical');
     requireThat(!statIfPresent(args.output), 'firmware destination already exists');
     fs.mkdirSync(work, { mode: 0o700 });
     const stage = path.join(work, 'source');
@@ -438,12 +459,13 @@ function qualify(args, nand = false) {
     const receipt = path.join(state, 'receipts', `${task}.sdn`);
     verifyReceipt(receipt, bundle, task);
     const [nativeArchive, obj, log, ...nandArtifacts] = readArchive(bundle, archive.extractor, nand);
+    let nandLayout;
     if (nand) {
         const [startupObject, executable] = nandArtifacts;
         verifyElf(startupObject);
         const retained = path.join(work, 'verified-nand.elf');
         fs.writeFileSync(retained, executable, { flag: 'wx' });
-        verifyNandElf(executable, checked([local.nm, '--defined-only', '--format=posix', retained]));
+        nandLayout = verifyNandElf(executable, checked([local.nm, '--defined-only', '--format=posix', retained]));
     }
     verifyNativeArchive(nativeArchive);
     verifyElf(obj);
@@ -479,9 +501,32 @@ function qualify(args, nand = false) {
         `object_sha256: "${createHash('sha256').update(obj).digest('hex')}"`, 'generated_sources:',
         ...generated.map(([name, digest]) => `  "${FIRMWARE_STAGE}/${name}": "${digest}"`),
     ];
-    fs.writeFileSync(path.join(work, 'qualification.sdn'), `${fields.join('\n')}\n`, { flag: 'wx' });
+    const qualification = path.join(work, 'qualification.sdn');
+    fs.writeFileSync(qualification, `${fields.join('\n')}\n`, { flag: 'wx' });
     fs.writeFileSync(args.output, nand ? nandArtifacts[1] : obj, { flag: 'wx' });
     console.log(`managed RV32 ${nand ? NAND_PROFILE + " ELF" : "object"} verified: ${work}`);
+    if (simulate) {
+        const approved = {
+            qualification: qualification,
+            manifest: manifest,
+            task_receipt: receipt,
+            bundle: bundle,
+            verification: path.join(work, 'verify.log'),
+            compiler_log: path.join(work, LOG),
+        };
+        const approvedDigests = Object.fromEntries(Object.entries(approved).map(([key, file]) => [key, sha256File(regular(file))]));
+        const executable = nandArtifacts[1];
+        const expectedElfSha256 = createHash('sha256').update(executable).digest('hex');
+        const expectedAxiTraceBase = 0x10000000 + (nandLayout.nandRamStart - 0x80000000);
+        const result = simulation.runNandSimulations({ authority, work, executable, expectedElfSha256,
+            expectedAxiTraceBase, toolAuthority: simulationTools, ghdlRuntime });
+        for (const [key, file] of Object.entries(approved)) pinned(file, approvedDigests[key]);
+        verifyGitInputs({ ...authority, inventory: simulation.simulationInputs() });
+        const simulationReceipt = simulation.encodeSimulationReceipt(
+            authority.revision, expectedElfSha256, simulationTools, approvedDigests, result);
+        fs.writeFileSync(path.join(work, 'simulation', 'receipt.sdn'), simulationReceipt, { flag: 'wx' });
+        console.log('STATUS: PASS RV32 NAND four-lane GHDL qualification (simulation only)');
+    }
 }
 
 function main([mode, ...argv]) {
@@ -506,7 +551,19 @@ function main([mode, ...argv]) {
     }
     const options = Object.fromEntries(names.map(name => [name, { type: 'string' }]));
     if (!worker) options['linux-delegated-cgroup'] = { type: 'string', multiple: true };
+    if (nand && !worker) {
+        options.simulate = { type: 'boolean' };
+        for (const key of [...NAND_SIMULATION_PINS, 'ghdl-runtime']) {
+            options[key] = { type: 'string' };
+            options[key + '-sha'] = { type: 'string' };
+        }
+    }
     const { values } = parseArgs({ args: argv, options });
+    if (nand && !worker) {
+        const simulationNames = [...NAND_SIMULATION_PINS, 'ghdl-runtime'].flatMap(key => [key, key + '-sha']);
+        if (values.simulate) names.push(...simulationNames);
+        else requireThat(simulationNames.every(name => values[name] === undefined), 'simulation tools require --simulate');
+    }
     const missing = names.find(name => name === 'section-limit' ? values[name] === undefined : !values[name]);
     requireThat(missing === undefined, 'missing required option --' + missing);
     if (worker) {
