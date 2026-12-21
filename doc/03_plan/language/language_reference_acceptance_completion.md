@@ -40,6 +40,55 @@ SIMPLE_BINARY="$candidate" SIMPLE_TEST_BINARY="$candidate" "$candidate" test --s
 
 For a native example use an explicit `--native-backend=llvm` or `--native-backend=cranelift` on the supported example set, with `SIMPLE_NO_STUB_FALLBACK=1`. Record the backend, toolchain, and child completion receipt. For expected compile failure invoke the checker separately. The current whole-lane `--mode=native` label alone does not identify an AOT Markdown child.
 
+### Windows P4a producer failure
+
+The Windows x64 MSVC LLVM file-to-object trial used source
+`b0a7ac27232c56dcddbbae3ddc1d62e347115314` (tree
+`51bcac60c499883256fc9ec4d3fcb84d4da8eba4`). Its Stage 3 bootstrap-only
+RC.75 producer came from `c6a67125d50e955a2d8b9a46ebb64eaf06b487c9`.
+The producer binary matched the launch receipt SHA-256
+`7e957cf7999b891de91709f8f5b3837059bf17a4894a63a462d470315e20386a`.
+The P4a debug CLI build reported `E-BACKEND-LLVM-CONST-TYPE` in
+`CompilerDriver.parse_full_frontend_unscoped_selected_v1` at
+`src/compiler/80.driver/driver_source_parse_selected.spl:369:22`.
+The error named `Const 0:i64` and void destination `_69` at the untyped
+`if`/`match` join. See `p4-cli-debug-xray.log` lines 178582–178592. The
+retained per-module diagnostic has SHA-256
+`7960e3f506bd2cfdb8a6accaebd27fe4346353b4ebf090e92b60f8c2f9070888`.
+Other work continued after the module failure, and the launcher had no terminal
+result when inspected. No full CLI or test execution was qualified.
+
+The affected driver blob matches protected `6a0bc5e6f800d14b2f6dfa4060d4e25ba28982f5`.
+The RC.75 producer source predates the F1 MIR join fix, which is present in
+the protected sources. The failure matches the [tracked F1 defect](../../08_tracking/bug/native_const_type_void_untyped_if_match_value_join_2026-12-03.md).
+The [MIR fix](https://github.com/ormastes/simple/pull/16734) and the [native F1 oracle](../../../test/01_unit/compiler/native/native_untyped_if_match_value_join_spec.spl)
+cover the value-producing join. The current evidence does not identify a new
+regression in the fixed producer.
+
+The [December 14 report](../../09_report/release/rel100_carbon_p3_p4_build_2026-12-14.md)
+records that Phase 3b producer `cf92ec19c9376b85675f75550cb3b7c9f70298caebfc4430ea7087ec802f4965`
+(SHA-256, source `20ef59ee27b4c08dfa79aba9b0d585eb603a12b1`) compiled all
+1,742 modules in strict P4a without this diagnostic. That strict attempt did
+not link the CLI. The separate linked historical Gen4 CLI passed the native
+F1 fixture. Its interpreter failed a `std.spec` field read and timed out on
+a compiler-importing spec. Reuse of the historical producer requires the
+exact retained bytes, provenance, and admission. Its current availability
+has not been verified.
+
+With an admitted full CLI produced by a Phase 3 or later compiler containing
+the fix, run the focused MIR checks in the current candidate checkout.
+
+```sh
+export SIMPLE_TOOL_DIR="$admitted_tool_dir" WHOLE_TEST_RUNNER_SHA256="$test_runner_sha256"
+export SIMPLE_BINARY="$candidate" SIMPLE_TEST_BINARY="$candidate" SIMPLE_NO_STUB_FALLBACK=1
+"$candidate" test test/01_unit/compiler/50.mir/untyped_if_match_value_join_slot_spec.spl --mode=interpreter --no-db
+"$candidate" test test/03_system/compiler/mir/untyped_if_match_value_join_acceptance_spec.spl --mode=interpreter --no-db
+```
+
+Retain the fresh results and use the [focused Markdown receipt command](#markdown-extraction-measurement)
+and [managed native queue commands](../../../test/fixtures/unit_native/typed_queue.md#managed-native-qualification)
+for their separate acceptance claims.
+
 ## 2. Traceability acceptance and lint/CI rollout
 
 Extend the existing [Caret traceability acceptance plan](../sys_test/caret_traceability_enforce_and_view.md) and [extreme typing design](../../05_design/extreme_typing_traceability.md). Start with one real queue requirement and its public symbol. Reuse allocated IDs and stable anchors in both directions. The path is requirement → acceptance criterion → public or internal API → scenario → observed evidence. A configured proof obligation additionally links to its formal evidence and the concrete covered writers. Research/design ancestry stays separately queryable. The denominator is applicable acceptance criteria per subject, profile, and backend. A file, URL, generated manual, or linked but unexecuted scenario contributes zero passing credit.
