@@ -47,6 +47,8 @@ GUIDE="${ROOT_DIR}/doc/07_guide/platform/simpleos/simpleos_x86_64_wm_qemu.md"
 guide_gap="false"
 
 status="ready"
+data_disk="none"
+data_disk_reason=""
 qemu_path=""
 machine_q35="false"
 vga_std="false"
@@ -234,6 +236,36 @@ CFG
             status="not-ready"
             reason="$BOOTLOADER did not produce BOOTX64.EFI"
         else
+        # Data disk: gui_entry_desktop.spl mounts FAT32 from NVMe (vfs_boot_init)
+        # for /SYS/FONTS and /SYS/APPS. Without one the guest logs
+        # "[vfs-init] No NVMe device found", reads 0 font bytes and every app
+        # spawn fails ([desktop-gui] degraded-no-disk). Build it with the
+        # repo's make_os_disk.shs (fs-exec profile, x86_64) unless the caller
+        # supplies SIMPLEOS_WM_DATA_DISK; SIMPLEOS_WM_DATA_DISK=none boots
+        # diskless on purpose. A build failure degrades to diskless, reported
+        # on the data_disk: line.
+        DATA_DISK_SRC="${SIMPLEOS_WM_DATA_DISK:-}"
+        DATA_DISK="$UEFI_BUILD/data_disk.img"
+        if [ "$DATA_DISK_SRC" = "none" ]; then
+            data_disk_reason="SIMPLEOS_WM_DATA_DISK=none"
+        elif [ -n "$DATA_DISK_SRC" ]; then
+            if cp "$DATA_DISK_SRC" "$DATA_DISK"; then
+                data_disk="$DATA_DISK_SRC"
+            else
+                data_disk_reason="cannot copy SIMPLEOS_WM_DATA_DISK=$DATA_DISK_SRC"
+            fi
+        elif sh "$ROOT_DIR/scripts/os/make_os_disk.shs" 128 "$DATA_DISK" "$(CDPATH= cd -- "$(dirname -- "$KERNEL_ELF")" && pwd)/$(basename -- "$KERNEL_ELF")" x86_64 fs-exec \
+                >"$UEFI_BUILD/make_os_disk.log" 2>&1; then
+            data_disk="make_os_disk.shs:x86_64:fs-exec"
+        else
+            data_disk_reason="make_os_disk.shs failed: $(tail -1 "$UEFI_BUILD/make_os_disk.log" 2>/dev/null)"
+        fi
+        set --
+        if [ "$data_disk" != "none" ]; then
+            set -- -device "nvme,id=nvme0,serial=SIMPLEOSWM" \
+                -drive "file=$(simpleos_qemu_host_path "$DATA_DISK"),if=none,id=nvme0ns1,format=raw" \
+                -device "nvme-ns,drive=nvme0ns1,bus=nvme0,nsid=1"
+        fi
         # 2G, not 512M: GRUB's EFI loader OOMs ("error: out of memory") loading
         # the current ~17MB multiboot desktop kernel under 512M (2026-07-20
         # BOARD-GATE evidence); the aqua/glyph evidence gate boots the same
@@ -248,6 +280,7 @@ CFG
             -drive "if=pflash,format=raw,file=$(simpleos_qemu_host_path "$OVMF_VARS")" \
             -drive "file=fat:rw:$(simpleos_qemu_host_path "$ESP"),format=raw,id=esp,if=none" \
             -device virtio-blk-pci,drive=esp,bootindex=0 \
+            "$@" \
             -serial "file:$(simpleos_qemu_host_path "$SERIAL_LOG")" \
             -vga std -global VGA.vgamem_mb=64 &
         QEMU_PID=$!
@@ -293,6 +326,7 @@ CFG
 
         kill "$QEMU_PID" 2>/dev/null || true
         wait "$QEMU_PID" 2>/dev/null || true
+        rm -f "$DATA_DISK"
 
         if [ "$found" = "true" ]; then
             boot_verified="true"
@@ -338,6 +372,7 @@ echo "kernel_start_reached: $kernel_start_reached"
 echo "first_frame_rendered: $first_frame_rendered"
 echo "production_readiness_failed: $production_readiness_failed"
 echo "frame_ready: $frame_ready"
+echo "data_disk: ${data_disk}${data_disk_reason:+ ($data_disk_reason)}"
 # Seconds after QEMU launch (1 s polling; includes OVMF + bootloader).
 echo "boot_marker_s: ${boot_marker_s:-none}"
 echo "first_frame_s: ${first_frame_s:-none}"
