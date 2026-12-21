@@ -1,0 +1,69 @@
+"""Generate HLSL source artifacts for the supported ProcessingIR drawing op."""
+
+use std.common.processing.processing_ir.{
+    ProcessingIr,
+    PROCESSING_IR_OP_FILL_RECT_U32,
+    processing_ir_validate
+}
+use std.common.processing.backend_contract.{
+    ProcessingBackendTarget,
+    ProcessingBackendArtifact,
+    processing_backend_semantic_key,
+    processing_backend_artifact_reject
+}
+
+struct DirectX12RectDispatch:
+    groups_x: i64
+    groups_y: i64
+    constant_words: [u32]
+
+fn prepare_directx12_rect_dispatch(ir: ProcessingIr) -> Result<DirectX12RectDispatch, text>:
+    """Validate and bind the rectangle shader's UAV/CBV layout before device admission."""
+    val validation = processing_ir_validate(ir)
+    if not validation.valid:
+        return Err(validation.reason)
+    if ir.op != PROCESSING_IR_OP_FILL_RECT_U32:
+        return Err("unsupported-cuda-drawing-op")
+    val groups_x = (ir.width + 15) / 16
+    val groups_y = (ir.height + 15) / 16
+    if groups_x > 65535 or groups_y > 65535:
+        return Err("directx12-dispatch-group-limit")
+    Ok(DirectX12RectDispatch(groups_x: groups_x, groups_y: groups_y, constant_words: [
+        ir.width as u32, ir.height as u32, ir.stride as u32, ir.x as u32,
+        ir.y as u32, ir.rect_width as u32, ir.rect_height as u32, ir.value
+    ]))
+
+fn _processing_directx_fill_rect_hlsl() -> text:
+    "RWStructuredBuffer<uint> output : register(u0);\n" +
+    "cbuffer DrawParams : register(b0) {\n" +
+    "    uint canvas_width; uint canvas_height; uint stride; uint rect_x;\n" +
+    "    uint rect_y; uint rect_width; uint rect_height; uint pixel_value;\n" +
+    "};\n" +
+    "[numthreads(16, 16, 1)]\n" +
+    "void processing_fill_rect_u32(uint3 tid : SV_DispatchThreadID) {\n" +
+    "    uint px = tid.x; uint py = tid.y;\n" +
+    "    if (px >= canvas_width || py >= canvas_height) return;\n" +
+    "    bool inside = px >= rect_x && px < rect_x + rect_width &&\n" +
+    "                  py >= rect_y && py < rect_y + rect_height;\n" +
+    "    output[py * stride + px] = inside ? pixel_value : 0u;\n" +
+    "}\n"
+
+fn processing_directx_generate_artifact(ir: ProcessingIr) -> ProcessingBackendArtifact:
+    val target = ProcessingBackendTarget.DirectXHlsl
+    val validation = processing_ir_validate(ir)
+    if not validation.valid:
+        return processing_backend_artifact_reject(ir, target, validation.reason)
+    if ir.op != PROCESSING_IR_OP_FILL_RECT_U32:
+        return processing_backend_artifact_reject(ir, target, "directx-artifact-unsupported")
+    ProcessingBackendArtifact(
+        target: target,
+        format: "hlsl",
+        entry_point: "processing_fill_rect_u32",
+        source: _processing_directx_fill_rect_hlsl(),
+        binary: [],
+        semantic_key: processing_backend_semantic_key(ir, target),
+        valid: true,
+        reason: "ok")
+
+export processing_directx_generate_artifact
+export DirectX12RectDispatch, prepare_directx12_rect_dispatch
