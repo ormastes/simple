@@ -31,14 +31,14 @@ use compiler.mir_opt.var_reassign_ssa.{ssa_alloca_transform_blocks}
 use compiler.backend.mir_to_llvm.{MirToLlvm}
 use compiler.backend.backend.backend_types.{CodegenTarget}
 
-val data_source = "pub fn spawn(s: text) -> i64:\n    s.len()\n"
+val data_source = "pub fn spawn(s: text) -> i64:\n    s.len()\n\npub fn finish(outcome: text) -> bool:\n    outcome == \"mir-complete\"\n"
 
 var last_void_word_defs = 0
 var last_fn_found = false
 var last_call_count = 0
 var last_value_ret_count = 0
 
-fn lower_errors(body: text) -> text:
+fn lower_errors(body: text, check_llvm: bool = false) -> text:
     val consumer_source = "use lib.data.*\n\n" + body
     val log = Logger(level: 0)
     val data_ast = parse_full_frontend(data_source, "lib/data.spl", "lib.data", log)
@@ -93,6 +93,10 @@ fn lower_errors(body: text) -> text:
         out = out + "hir: " + e.message + "\n"
     for e in mir_lowering.errors:
         out = out + "mir: " + e.message + "\n"
+    if check_llvm and out == "":
+        val ir = MirToLlvm.create("app.main", CodegenTarget.X86_64, nil).translate_module(_mir)
+        expect(ir).to_contain("ret void")
+        expect(ir.contains("E-BACKEND-LLVM-CONST-TYPE")).to_equal(false)
     out
 
 fn void_word_defs(body: text) -> i64:
@@ -121,6 +125,20 @@ describe "unit fn tail if join: no word defined into a void slot":
     it "unit fn with early return guard and tail if/else mixing print and unit call (skip_on_* shape)":
         expect(void_word_defs("fn active() -> bool:\n    false\n\nfn run_it(name: text):\n    print name\n\nfn a(name: text):\n    if active():\n        return\n    if name == \"linux\":\n        print \"skipped\"\n    else:\n        run_it(name)\n")).to_equal(0)
         expect(last_fn_found).to_equal(true)
+
+    it "lowers the imported text call with an inline conditional before a bare return":
+        val body = "var saved_code: i64 = -1\n\n" +
+            "fn complete(code: i64):\n    saved_code = code\n\n" +
+            "fn a(code: i64, child: bool, persistent: bool):\n" +
+            "    val _snap = finish(if code == 0: \"mir-complete\" else: \"mir-failed\")\n" +
+            "    if child:\n        complete(code)\n" +
+            "    if persistent:\n        saved_code = code\n        return\n" +
+            "    complete(code)\n"
+        expect(lower_errors(body, true)).to_equal("")
+        expect(last_fn_found).to_equal(true)
+        expect(last_void_word_defs).to_equal(0)
+        expect(last_call_count >= 3).to_equal(true)
+        expect(last_value_ret_count).to_equal(0)
 
     it "tail else-less if of discarded i64 call (v_a_help shape) preserves call with zero void defs":
         expect(void_word_defs("fn a(c: text, flag: bool):\n    if flag:\n        spawn(c)\n")).to_equal(0)
