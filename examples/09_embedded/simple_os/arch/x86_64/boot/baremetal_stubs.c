@@ -10994,6 +10994,35 @@ static void _tls_sha256_final(TlsSha256Ctx *ctx, uint8_t out[32])
     }
 }
 
+/* Streaming SHA-256: full blocks are read in place and only the tail is
+ * padded, so a multi-MB font costs no message-sized copy. */
+static void _tls_sha256_stream(const uint8_t *msg, uint64_t msg_len, uint8_t out[32])
+{
+    uint32_t h[8];
+    for (int i = 0; i < 8; i++) h[i] = _sha256_H[i];
+    uint64_t off = 0;
+    while (msg_len - off >= 64U) {
+        _tls_sha256_process_block(msg + off, h);
+        off += 64U;
+    }
+    uint8_t tail[128];
+    uint32_t r = (uint32_t)(msg_len - off);
+    uint32_t tail_len = (r + 9U <= 64U) ? 64U : 128U;
+    for (uint32_t i = 0; i < tail_len; i++) tail[i] = 0;
+    for (uint32_t i = 0; i < r; i++) tail[i] = msg[off + i];
+    tail[r] = 0x80U;
+    uint64_t bit_len = msg_len * 8ULL;
+    for (int i = 0; i < 8; i++) tail[tail_len - 8U + (uint32_t)i] = (uint8_t)(bit_len >> (56 - i * 8));
+    _tls_sha256_process_block(tail, h);
+    if (tail_len == 128U) _tls_sha256_process_block(tail + 64, h);
+    for (int i = 0; i < 8; i++) {
+        out[i * 4] = (uint8_t)(h[i] >> 24);
+        out[i * 4 + 1] = (uint8_t)(h[i] >> 16);
+        out[i * 4 + 2] = (uint8_t)(h[i] >> 8);
+        out[i * 4 + 3] = (uint8_t)h[i];
+    }
+}
+
 static void _tls_sha256_digest(const uint8_t *msg, uint32_t msg_len, uint8_t out[32])
 {
     uint64_t bit_len = (uint64_t)msg_len * 8ULL;
@@ -11233,6 +11262,18 @@ int8_t rt_transient_array_scope_end(void) { return 0; }
 
 RuntimeValue rt_tls13_sha256(RuntimeValue data_rv)
 {
+    /* Packed [u8] is hashed in place. The copy path below caps at 1 MiB and
+     * returned NULL with len 0 above it, which hashed the EMPTY message:
+     * every font >= 1 MiB was rejected reason=sha256 (2026-12-21). */
+    if (IS_HEAP(data_rv)) {
+        RuntimeArray *packed = (RuntimeArray *)DECODE_PTR(data_rv);
+        if (packed && packed->hdr.object_type == HEAP_ARRAY && (packed->hdr.gc_flags & BYTE_PACKED)) {
+            uint8_t pout[32];
+            _tls_sha256_stream((const uint8_t *)runtime_array_items(packed), (uint64_t)packed->len, pout);
+            return _tls_runtime_array_from_bytes(pout, 32);
+        }
+        if (packed && packed->hdr.object_type == HEAP_ARRAY && (uint64_t)packed->len > (1ULL << 20)) return NIL_VALUE;
+    }
     uint32_t data_len = 0;
     uint8_t *data = _tls_copy_runtime_bytes(data_rv, &data_len);
     uint8_t out[32];
