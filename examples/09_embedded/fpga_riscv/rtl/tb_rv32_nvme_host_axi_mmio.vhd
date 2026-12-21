@@ -7,7 +7,8 @@ entity tb_rv32_nvme_host_axi_mmio is
     SWEEP_OPCODES : boolean := false;
     AXI_FAULTS : boolean := false;
     SECOND_OPCODE : natural range 0 to 255 := 16#06#;
-    AXI_BACKPRESSURE : boolean := false
+    AXI_BACKPRESSURE : boolean := false;
+    IO_IRQ : boolean := false
   );
 end entity tb_rv32_nvme_host_axi_mmio;
 
@@ -47,7 +48,31 @@ architecture sim of tb_rv32_nvme_host_axi_mmio is
   -- Vary the opaque SQE opcode without changing its CID or completion model.
   constant SECOND_SQE_DW0 : std_logic_vector(31 downto 0) :=
     x"567800" & std_logic_vector(to_unsigned(SECOND_OPCODE, 8));
-  signal mem : mem_t := (1024 => x"12340006", 1040 => SECOND_SQE_DW0, others => (others => '0'));
+  type addresses_t is array (0 to 2) of natural;
+  constant IRQ_SQ_BASES : addresses_t := (16#1000#, 16#1040#, 16#3000#);
+  constant IRQ_CQ_BASES : addresses_t := (16#2000#, 16#2010#, 16#4000#);
+  constant IO_SQE_DW0 : std_logic_vector(31 downto 0) := x"67890002";
+  constant IO_RESULT : std_logic_vector(31 downto 0) := x"382924A7";
+
+  function initial_memory return mem_t is
+    variable image : mem_t := (1024 => x"12340006", 1040 => SECOND_SQE_DW0, others => (others => '0'));
+  begin
+    if IO_IRQ then
+      image(1024) := x"12340005"; -- Create I/O CQ.
+      image(1030) := x"00004000";
+      image(1034) := x"00010001"; -- Depth two, QID 1.
+      image(1035) := x"00000001"; -- Physically contiguous.
+      image(1040) := x"56780001"; -- Create I/O SQ.
+      image(1046) := x"00003000";
+      image(1050) := x"00010001";
+      image(1051) := x"00010001"; -- CQID 1, physically contiguous.
+      image(3072) := IO_SQE_DW0;
+    end if;
+    return image;
+  end function;
+
+  signal mem : mem_t := initial_memory;
+  signal expect_irq_low : boolean := false;
   signal sweep_dw0 : std_logic_vector(31 downto 0) := (others => '0');
   signal sweep_sq_base : natural := 4096;
   signal rd_pending, wr_pending, bvalid_mem : std_logic := '0';
@@ -137,7 +162,7 @@ begin
     variable buffered_address, buffered_data : unsigned(31 downto 0);
   begin
     if rising_edge(clk) then
-      if AXI_FAULTS and resetn = '1' then
+      if (AXI_FAULTS or IO_IRQ) and resetn = '1' then
         if dma_rvalid = '1' and dma_rready = '1' then read_responses <= read_responses + 1; end if;
         if dma_bvalid = '1' and dma_bready = '1' then write_responses <= write_responses + 1; end if;
         if dma_awvalid = '1' and dma_awready = '1' then
@@ -170,6 +195,21 @@ begin
             report "failed fetch admitted to mailbox" severity failure;
         end if;
       end if;
+      if IO_IRQ and resetn = '1' then
+        if expect_irq_low then
+          assert irq = '0' report "masked or unconfigured queue raised IRQ" severity failure;
+        end if;
+        assert (dma_awvalid and dma_awready) = (dma_wvalid and dma_wready)
+          report "I/O IRQ: unpaired completion address/data" severity failure;
+        if dma_awvalid = '1' and dma_awready = '1' then
+          assert dma_wstrb = "1111" and dma_wlast = '1' and dma_awsize = "010" and dma_awlen = x"00"
+            report "I/O IRQ: invalid CQE write shape" severity failure;
+          assert dma_writes < 12 report "I/O IRQ: extra completion write" severity failure;
+          assert dma_awaddr = std_logic_vector(to_unsigned(
+                    IRQ_CQ_BASES(dma_writes / 4) + 4 * (dma_writes mod 4), 32))
+            report "I/O IRQ: wrong accepted CQE address" severity failure;
+        end if;
+      end if;
       dma_rvalid <= '0';
       if dma_arvalid = '1' and dma_arready = '1' then
         if SWEEP_OPCODES then
@@ -179,6 +219,12 @@ begin
           assert dma_reads < 32 and dma_araddr = std_logic_vector(to_unsigned(4096 + 4 * dma_reads, 32)) and
                  dma_arlen = x"00" and dma_arsize = "010"
             report "backpressure: missing, extra, or incorrect SQ fetch" severity failure;
+        elsif IO_IRQ then
+          assert dma_reads < 48 report "I/O IRQ: extra submission fetch" severity failure;
+          assert dma_arlen = x"00" and dma_arsize = "010" and
+                 dma_araddr = std_logic_vector(to_unsigned(
+                   IRQ_SQ_BASES(dma_reads / 16) + 4 * (dma_reads mod 16), 32))
+            report "I/O IRQ: wrong accepted SQE address or read shape" severity failure;
         end if;
         rd_addr_q <= unsigned(dma_araddr); rd_pending <= '1'; dma_reads <= dma_reads + 1;
       elsif rd_pending = '1' then
@@ -347,6 +393,34 @@ begin
              accepted_aw = accepted_aw_before + writes and accepted_w = accepted_w_before + writes
         report "wrong issued or accepted write count" severity failure;
     end procedure;
+
+    procedure irq_command(sq_doorbell, tail, expected_qid, expected_dw0, result_v, sqh_qid, cid_phase :
+                          std_logic_vector(31 downto 0); completion_base : natural) is
+    begin
+      snapshot_activity;
+      write_admin(sq_doorbell, tail);
+      for poll in 0 to 200 loop
+        fw_read(fw_valid, fw_write, fw_addr, fw_ready, fw_rdata, x"00", value);
+        exit when value(0) = '1';
+      end loop;
+      assert value(0) = '1' report "I/O IRQ: mailbox did not admit SQE" severity failure;
+      expect_activity(16, 0);
+      fw_read(fw_valid, fw_write, fw_addr, fw_ready, fw_rdata, x"04", value);
+      assert value = expected_qid report "I/O IRQ: mailbox QID mismatch" severity failure;
+      fw_read(fw_valid, fw_write, fw_addr, fw_ready, fw_rdata, x"08", value);
+      assert value = expected_dw0 report "I/O IRQ: mailbox DW0 mismatch" severity failure;
+      post_completion(result_v);
+      for poll in 0 to 100 loop
+        wait until rising_edge(clk);
+        exit when write_responses = write_responses_before + 4;
+      end loop;
+      expect_activity(16, 4);
+      assert mem(completion_base) = result_v and mem(completion_base + 1) = x"00000000" and
+             mem(completion_base + 2) = sqh_qid and mem(completion_base + 3) = cid_phase
+        report "I/O IRQ: CQE result, SQHD/QID or CID/phase mismatch" severity failure;
+      fw_read(fw_valid, fw_write, fw_addr, fw_ready, fw_rdata, x"00", value);
+      assert value(0) = '0' report "I/O IRQ: stale mailbox after completion" severity failure;
+    end procedure;
   begin
     wait for 40 ns; resetn <= '1'; wait until rising_edge(clk);
     host_read(arvalid, araddr, arready, rvalid, rready, rdata, x"00000000", value);
@@ -363,6 +437,57 @@ begin
     host_write(awvalid, wvalid, awaddr, wdata, wstrb, awready, bvalid, bready, x"00000014", x"00460001");
     host_read(arvalid, araddr, arready, rvalid, rready, rdata, x"0000001C", value);
     assert value(0) = '1' and value(1) = '0' report "valid CC did not become ready" severity failure;
+    if IO_IRQ then
+      snapshot_activity;
+      expect_irq_low <= true;
+      write_admin(x"00001008", x"00000001");
+      for poll in 0 to 31 loop
+        fw_read(fw_valid, fw_write, fw_addr, fw_ready, fw_rdata, x"00", value);
+        assert value(0) = '0' report "unconfigured I/O queue admitted a mailbox" severity failure;
+      end loop;
+      host_read(arvalid, araddr, arready, rvalid, rready, rdata, x"0000001C", value);
+      assert value(1 downto 0) = "11" and irq = '0'
+        report "unconfigured I/O queue did not latch CFS or raised IRQ" severity failure;
+      expect_activity(0, 0);
+      report "RV32_NVME_IO_IRQ_UNCREATED_PASS" severity note;
+      restart_admin;
+      expect_irq_low <= false;
+
+      irq_command(x"00001000", x"00000001", x"00000000", x"12340005",
+                  x"12340501", x"00000001", x"00011234", 2048);
+      assert irq = '1' report "Create I/O CQ did not raise admin IRQ" severity failure;
+      write_admin(x"00001004", x"00000001");
+      assert irq = '0' report "Create I/O CQ admin acknowledgement did not clear IRQ" severity failure;
+      irq_command(x"00001000", x"00000002", x"00000000", x"56780001",
+                  x"56780102", x"00000002", x"00015678", 2052);
+      assert irq = '1' report "Create I/O SQ did not raise admin IRQ" severity failure;
+      write_admin(x"00001004", x"00000002");
+      assert irq = '0' report "Create I/O SQ admin acknowledgement did not clear IRQ" severity failure;
+      expect_activity(16, 4);
+
+      write_admin(x"0000000C", x"00000001");
+      expect_irq_low <= true;
+      irq_command(x"00001008", x"00000001", x"00000001", IO_SQE_DW0, IO_RESULT,
+                  x"00010001", x"00016789", 4096);
+      assert irq = '0' report "masked I/O completion raised IRQ" severity failure;
+      report "RV32_NVME_IO_IRQ_MASKED_PASS qid=1 ar=16 r=16 aw=4 w=4 b=4" severity note;
+      expect_irq_low <= false;
+      write_admin(x"00000010", x"00000001");
+      assert irq = '1' report "INTMC did not reveal the pending I/O IRQ" severity failure;
+      write_admin(x"00001004", x"00000002");
+      assert irq = '1' report "unchanged admin head cleared pending I/O IRQ" severity failure;
+      write_admin(x"0000100C", x"00000001");
+      assert irq = '0' report "I/O CQ head did not clear IRQ" severity failure;
+      expect_irq_low <= true;
+      for poll in 0 to 31 loop wait until rising_edge(clk); end loop;
+      host_read(arvalid, araddr, arready, rvalid, rready, rdata, x"0000001C", value);
+      assert value(1 downto 0) = "01" and irq = '0'
+        report "I/O queue IRQ reasserted or controller faulted after acknowledgement" severity failure;
+      expect_activity(16, 4);
+      report "RV32_NVME_IO_IRQ_PASS commands=3 ar=48 r=48 aw=12 w=12 b=12" severity note;
+      std.env.stop;
+      wait;
+    end if;
     if AXI_FAULTS then
       for injected in READ_SLVERR to WRITE_SLVERR loop
         snapshot_activity;
