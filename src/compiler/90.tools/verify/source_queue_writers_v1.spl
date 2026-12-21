@@ -3,6 +3,7 @@
 use compiler.hir.hir_types.{HirModule, HirType, HirTypeKind, SymbolTable}
 use compiler.hir.hir_definitions.{HirExpr, HirExprKind, HirStmt, HirStmtKind, HirPattern}
 use compiler.hir.generated.hir_visit.{HirVisitor, hir_visit_block}
+use compiler.common.assurance.formal_status.{FormalStatus}
 use compiler.common.cache.canonical_identity.{canonical_identity_sort_texts}
 use compiler.mir.verification_call_lowering_v1.{ResolvedCallLoweringV1, lower_module_with_resolved_calls_for_target_v1}
 use compiler.mir.mir_instructions.{MirInstKind}
@@ -90,8 +91,50 @@ fn writer_label_v1(name: text, id: text) -> text:
             return id
     name + "@" + id
 
-pub fn source_queue_writer_inventory_v1(module: HirModule,
-        resolved: Result<ResolvedCallLoweringV1, text>) -> Result<text, text>:
+@allow(primitive_api)  # bounded diagnostic counts, not language-level queue fields
+pub struct SourceQueueWriterRowV1:
+    logical_key: text
+    display_label: text
+    constructions: i64
+    spreads: i64
+    assignments: i64
+
+pub struct SourceQueueWriterDelegationV1:
+    caller_key: text
+    callee_key: text
+    site_hash: text
+
+@allow(primitive_api)  # diagnostic unresolved-assignment count
+pub struct SourceQueueWriterObservationsV1:
+    writers: [SourceQueueWriterRowV1]
+    delegations: [SourceQueueWriterDelegationV1]
+    unclassified_assignments: i64
+    call_inventory_resolved: bool
+    details: [text]
+
+    fn render() -> text:
+        var rows: [text] = []
+        for detail in self.details:
+            rows.push(detail)
+        rows.push("unclassified_assignments=" + self.unclassified_assignments.to_string())
+        for writer in self.writers:
+            rows.push("writer=" + writer.display_label + "|constructs=" + writer.constructions.to_string() +
+                "|spreads=" + writer.spreads.to_string() + "|typed_assignments=" + writer.assignments.to_string())
+        canonical_identity_sort_texts(rows).join("\n")
+
+pub struct SourceQueueWriterDiagnosticsV1:
+    source_digest: text
+    source_path_digest: text
+    target: text
+    preprocessed_digest: text
+    cfg_decision_digest: text
+    observations: SourceQueueWriterObservationsV1
+
+    fn formal_status() -> FormalStatus:
+        FormalStatus.NotChecked
+
+fn collect_queue_writer_observations_v1(module: HirModule, path: text,
+        resolved: Result<ResolvedCallLoweringV1, text>) -> Result<SourceQueueWriterObservationsV1, text>:
     var owner = -1
     for decl in module.structs.values():
         if decl.name == "QueueCtrlV1":
@@ -109,25 +152,36 @@ pub fn source_queue_writer_inventory_v1(module: HirModule,
         return Err("SOURCE-WRITERS-E-OWNER: QueueCtrlV1 declaration not found")
 
     var rows: [text] = []
+    var observations: [SourceQueueWriterRowV1] = []
+    var delegations: [SourceQueueWriterDelegationV1] = []
+    var writer_keys: Dict<text, bool> = {}
     var names: Dict<text, text> = {}
+    var logical_keys: Dict<text, text> = {}
     var writers: Dict<text, bool> = {}
     var unknown_assignments = 0
     for function in module.functions.values():
         val id = function.symbol.id.to_string()
         val label = writer_label_v1(function.name, id)
         names[id] = label
+        # This owner-qualified name remains stable across candidate revisions.
+        val key = path + "#QueueCtrlV1." + function.name
+        logical_keys[id] = key
         var scan = QueueWriterScanV1(symbols: module.symbols, owner: owner,
             constructions: 0, spreads: 0, assignments: 0, unknown_assignments: 0)
         hir_visit_block(function.body, scan)
         unknown_assignments = unknown_assignments + scan.unknown_assignments
         if scan.constructions > 0 or scan.assignments > 0:
+            if writer_keys.contains_key(key):
+                return Err("SOURCE-WRITERS-E-IDENTITY: ambiguous writer " + key)
+            writer_keys[key] = true
             writers[id] = true
-            rows.push("writer=" + label + "|constructs=" + scan.constructions.to_string() +
-                "|spreads=" + scan.spreads.to_string() + "|typed_assignments=" + scan.assignments.to_string())
+            observations.push(SourceQueueWriterRowV1(logical_key: key, display_label: label,
+                constructions: scan.constructions, spreads: scan.spreads, assignments: scan.assignments))
 
-    rows.push("unclassified_assignments=" + unknown_assignments.to_string())
+    var calls_resolved = false
     match resolved:
         case Ok(lowered):
+            calls_resolved = true
             rows.push("call_inventory=resolved")
             rows.push("mir_hash=" + lowered.calls.module_hash)
             rows.push("resolver_receipt_hash=" + lowered.calls.resolver_receipt_hash)
@@ -142,6 +196,10 @@ pub fn source_queue_writer_inventory_v1(module: HirModule,
                         changed = true
             for bind in lowered.calls.bindings:
                 if reachable.contains_key(bind.callee_symbol_id):
+                    if val caller_key = logical_keys.get(bind.owner_symbol_id):
+                        if val callee_key = logical_keys.get(bind.callee_symbol_id):
+                            delegations.push(SourceQueueWriterDelegationV1(caller_key: caller_key,
+                                callee_key: callee_key, site_hash: bind.call_site_hash))
                     rows.push("delegates=" + (names.get(bind.owner_symbol_id) ?? bind.owner_symbol_id) +
                         "->" + (names.get(bind.callee_symbol_id) ?? bind.callee_symbol_id) +
                         "|site=" + bind.call_site_hash)
@@ -159,23 +217,36 @@ pub fn source_queue_writer_inventory_v1(module: HirModule,
         case Err(message):
             rows.push("call_inventory=unavailable")
             rows.push("call_inventory_error=" + message.replace("\r", "\\r").replace("\n", "\\n"))
-    Ok(canonical_identity_sort_texts(rows).join("\n"))
+    Ok(SourceQueueWriterObservationsV1(writers: observations, delegations: delegations,
+        unclassified_assignments: unknown_assignments, call_inventory_resolved: calls_resolved, details: rows))
 
-pub fn source_queue_writers_from_source_v1(source: text, path: text, target: text) -> Result<text, text>:
+pub fn source_queue_writer_inventory_v1(module: HirModule,
+        resolved: Result<ResolvedCallLoweringV1, text>) -> Result<text, text>:
+    val observations = collect_queue_writer_observations_v1(module, module.path, resolved)?
+    Ok(observations.render())
+
+pub fn source_queue_writer_diagnostics_v1(source: text, path: text, target: text) -> Result<SourceQueueWriterDiagnosticsV1, text>:
     val context = source_calls_target_v1(target)?
     val input = source_call_input_v1(source, path, target)?
     val lowered = lower_module_with_resolved_calls_for_target_v1(input.module, context)
-    val observations = source_queue_writer_inventory_v1(input.module, lowered)?
+    val observations = collect_queue_writer_observations_v1(input.module, path, lowered)?
+    Ok(SourceQueueWriterDiagnosticsV1(source_digest: input.source_digest,
+        source_path_digest: sha256_text(path), target: input.cfg_receipt.target_triple,
+        preprocessed_digest: input.cfg_receipt.preprocessed_digest, cfg_decision_digest: input.cfg_receipt.decision_digest,
+        observations: observations))
+
+pub fn source_queue_writers_from_source_v1(source: text, path: text, target: text) -> Result<text, text>:
+    val report = source_queue_writer_diagnostics_v1(source, path, target)?
     Ok([
         "schema=SourceQueueWriterDiagnostics-v1",
-        "formal_status=NOT_CHECKED",
+        "formal_status=" + report.formal_status().name().upper(),
         "coverage=partial-owner-module-public-boundary",
-        "source_hash=" + input.source_digest,
-        "source_path_hash=" + sha256_text(path),
-        "target=" + input.cfg_receipt.target_triple,
-        "cfg_preprocessed_hash=" + input.cfg_receipt.preprocessed_digest,
-        "cfg_decision_hash=" + input.cfg_receipt.decision_digest,
-        observations
+        "source_hash=" + report.source_digest,
+        "source_path_hash=" + report.source_path_digest,
+        "target=" + report.target,
+        "cfg_preprocessed_hash=" + report.preprocessed_digest,
+        "cfg_decision_hash=" + report.cfg_decision_digest,
+        report.observations.render()
     ].join("\n"))
 
 pub fn source_queue_writers_command_v1(args: [text]) -> Result<text, text>:

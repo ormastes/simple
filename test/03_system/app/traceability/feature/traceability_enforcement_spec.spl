@@ -3,13 +3,14 @@
 # @cover src/app/spipe/artifact_ensure/allocator_v1.spl
 # @cover src/app/scv/trace_enforce_adapter_v1.spl
 # @cover src/compiler/50.mir/scenario_property_binding_v1.spl
+# @cover src/compiler/90.tools/verify/source_queue_writers_v1.spl
 # @cover src/app/queue_ctrl_pilot/controller_v1.spl
 """
 # Traceability Enforcement & Pilot Queue Controller Qualification
 
 Follows the `queue_ctrl_pilot` feature from Draft `D1` and Research `R1` through
 `spipe artifact ensure`, SCV & CI delta enforcement, external clause provenance,
-and formal invariant writer coverage (`TRACE-FORMAL`), while confirming unrelated
+and typed writer diagnostics for the reset invariant, while confirming unrelated
 warm builds pay zero documentation-scanning cost.
 
 **Requirements:** doc/04_architecture/caret_suite_traceability_proposal_2026-12-05.md
@@ -19,6 +20,7 @@ warm builds pay zero documentation-scanning cost.
 """
 
 use std.spec.{describe, it, expect, step}
+use std.common.crypto.sha256.{sha256_text}
 use std.nogc_sync_mut.io.file_ops.{file_hash_sha256}
 use std.common.traceability.model.{TraceRelation}
 use std.common.traceability.model_v2.{
@@ -47,7 +49,11 @@ use app.queue_ctrl_pilot.controller_v1.{
     QueueCtrlStateV1, QueueCtrlCmdV1, queue_ctrl_init_v1, queue_ctrl_invariant_ok_v1,
     queue_ctrl_apply_cmd_v1, queue_ctrl_reset_v1, queue_ctrl_force_abort_reset_v1
 }
-use compiler.common.assurance.formal_interfaces.{CompilerCertificateV1}
+use app.io.mod.{read_file_text_result}
+use compiler.tools.verify.source_queue_writers_v1.{
+    SourceQueueWriterDiagnosticsV1, source_queue_writer_diagnostics_v1
+}
+use compiler.common.assurance.formal_status.{FormalStatus}
 use compiler.common.assurance.scenario_property_v1.{
     PropertyKindV1, ClaimClassV1, ScenarioPropertySpecV1
 }
@@ -82,20 +88,22 @@ fn _pilot_index():
     )
     trace_registry_index_build_v1([req_rec, design_rec], [rel])
 
-fn _pilot_prop_spec() -> ScenarioPropertySpecV1:
-    ScenarioPropertySpecV1(
-        property_id: "PROP-IDLE-INV-01",
-        kind: PropertyKindV1.Safety,
-        claim_class: ClaimClassV1.SourceRefined,
-        target_profile: "linux-x86_64",
-        monitor_required: false,
-        monitor_enabled: true,
-        waiver_authority: "",
-        initializer_symbol: "queue_ctrl_init_v1",
-        required_callers: [],
-        required_writers: ["queue_ctrl_reset_v1", "queue_ctrl_force_abort_reset_v1"],
-        eligible_evidence: ["lean", "tlc"]
-    )
+fn _pilot_delegating_reset_source(source: text) -> Result<text, text>:
+    val signature = "pub fn queue_ctrl_force_abort_reset_v1(q: QueueCtrlV1) -> QueueCtrlV1:"
+    val export_start = "export QueueCtrlStateV1, QueueCtrlCmdV1, QueueCtrlV1"
+    val functions = source.split(signature)
+    if functions.len() != 2:
+        return Err("J09 pilot reset fixture requires one forced-abort reset")
+    val tail = functions[1].split(export_start)
+    if tail.len() != 2:
+        return Err("J09 pilot reset fixture requires one export boundary")
+    Ok(functions[0] + signature + "\n    queue_ctrl_reset_v1(q)\n\n" + export_start + tail[1])
+
+fn _pilot_writer_keys(report: SourceQueueWriterDiagnosticsV1) -> [text]:
+    var keys: [text] = []
+    for writer in report.observations.writers:
+        keys.push(writer.logical_key)
+    keys
 
 describe "Traceability enforcement end-to-end journeys":
     it "governs concurrent spipe artifact creation and rejects ad-hoc files across SCV and CI (J01, J02)":
@@ -187,47 +195,89 @@ describe "Traceability enforcement end-to-end journeys":
         expect(abort_reset.state).to_equal(QueueCtrlStateV1.Idle)
         expect(queue_ctrl_invariant_ok_v1(abort_reset)).to_be(false)
 
-        val prop = _pilot_prop_spec()
-        val uncovered_ev = SourceBindingEvidenceV1(
-            property_id: "PROP-IDLE-INV-01",
-            owner_symbol_id: "QueueCtrlV1",
-            feature_cell: "queue_ctrl",
-            layer_cell: "10.app_ctrl",
-            source_locator: "src/app/queue_ctrl_pilot/controller_v1.spl:72",
-            expected_proposition_hash: "sha256:p1",
-            actual_proposition_hash: "sha256:p1",
-            theorem_name: "queue_reset_idle_thm",
-            theorem_present: true,
-            axiom_report: "'queue_reset_idle_thm' does not depend on any axioms",
-            state_projection: None,
-            bound_callers: [],
-            restates_premise_internally: false,
-            initializer_bound: true,
-            bound_writers: ["queue_ctrl_reset_v1"],
-            observed_writers: ["queue_ctrl_reset_v1", "queue_ctrl_force_abort_reset_v1"],
-            monitor_receipt_active: false,
-            comment_waiver_attempted: false,
-            tlc_only_evidence: false
+        step("compare typed PROP-IDLE-INV-01 writers from exact source forms")
+        val source_path = "src/app/queue_ctrl_pilot/controller_v1.spl"
+        val target = "x86_64-unknown-linux-gnu"
+        val mutant_source = read_file_text_result(source_path).unwrap()
+        val clean_source = _pilot_delegating_reset_source(mutant_source).unwrap()
+        val clean = source_queue_writer_diagnostics_v1(clean_source, source_path, target).unwrap()
+        val mutant = source_queue_writer_diagnostics_v1(mutant_source, source_path, target).unwrap()
+        expect(clean.source_digest).to_equal(sha256_text(clean_source))
+        expect(mutant.source_digest).to_equal(sha256_text(mutant_source))
+        expect(clean.source_digest == mutant.source_digest).to_be(false)
+        expect(clean.source_path_digest).to_equal(mutant.source_path_digest)
+        expect(clean.target).to_equal(target)
+        expect(mutant.target).to_equal(target)
+
+        val owner = source_path + "#QueueCtrlV1."
+        val reset = owner + "queue_ctrl_reset_v1"
+        val forced_abort = owner + "queue_ctrl_force_abort_reset_v1"
+        val clean_keys = _pilot_writer_keys(clean)
+        val mutant_keys = _pilot_writer_keys(mutant)
+        expect(clean_keys).to_contain(reset)
+        expect(mutant_keys).to_contain(reset)
+        expect(clean_keys.contains(forced_abort)).to_be(false)
+        expect(mutant_keys).to_contain(forced_abort)
+        expect(mutant_keys.len()).to_equal(clean_keys.len() + 1)
+        for key in clean_keys:
+            expect(mutant_keys).to_contain(key)
+        for writer in mutant.observations.writers:
+            if writer.logical_key == forced_abort:
+                expect(writer.constructions).to_equal(1)
+
+        expect(clean.observations.call_inventory_resolved).to_be(true)
+        var clean_delegates = false
+        for edge in clean.observations.delegations:
+            if edge.caller_key == forced_abort and edge.callee_key == reset:
+                expect(edge.site_hash.len()).to_equal(64)
+                clean_delegates = true
+        expect(clean_delegates).to_be(true)
+        for edge in mutant.observations.delegations:
+            expect(edge.caller_key == forced_abort and edge.callee_key == reset).to_be(false)
+
+        step("keep both typed inventories report-only until writer sites reconcile and proof binds")
+        for report in [clean, mutant]:
+            val status = report.formal_status()
+            expect(status).to_equal(FormalStatus.NotChecked)
+            expect(status.permits_verified_release()).to_be(false)
+
+        step("exercise synthetic formal policy with compiler-observed writer identities")
+        # These simulated proof and assertion inputs exercise the evaluator.
+        # They are never attached to either source diagnostic as evidence.
+        val prop = ScenarioPropertySpecV1(
+            property_id: "PROP-IDLE-INV-01", kind: PropertyKindV1.Safety,
+            claim_class: ClaimClassV1.SourceRefined, target_profile: "linux-x86_64",
+            monitor_required: false, monitor_enabled: true, waiver_authority: "",
+            initializer_symbol: "queue_ctrl_init_v1", required_callers: [],
+            required_writers: [], eligible_evidence: ["lean", "tlc"]
         )
-        val bad_res = evaluate_property_binding_v2(
-            prop, uncovered_ev, PropertyClassV2.StateInvariant,
-            Some(VhdlAssertionBindingV1(clock_edge: "rising", reset_polarity: "active_high", sampling_phase: "posedge", profile: "sim", atomic_multi_write_preserved: true)),
+        val synthetic_uncovered = SourceBindingEvidenceV1(
+            property_id: prop.property_id, owner_symbol_id: "QueueCtrlV1",
+            feature_cell: "queue_ctrl", layer_cell: "10.app_ctrl", source_locator: source_path,
+            expected_proposition_hash: "sha256:p1", actual_proposition_hash: "sha256:p1",
+            theorem_name: "queue_reset_idle_thm", theorem_present: true,
+            axiom_report: "'queue_reset_idle_thm' does not depend on any axioms",
+            state_projection: None, bound_callers: [], restates_premise_internally: false,
+            initializer_bound: true, bound_writers: clean_keys, observed_writers: mutant_keys,
+            monitor_receipt_active: false, comment_waiver_attempted: false, tlc_only_evidence: false
+        )
+        val bad_policy = evaluate_property_binding_v2(
+            prop, synthetic_uncovered, PropertyClassV2.StateInvariant,
+            Some(VhdlAssertionBindingV1(clock_edge: "rising", reset_polarity: "active_high",
+                sampling_phase: "posedge", profile: "sim", atomic_multi_write_preserved: true)),
             true, false
         )
-        expect(bad_res.trace_formal_code).to_equal("TRACE-FORMAL")
-        expect(bad_res.eval_v1.uncovered_writers).to_contain("queue_ctrl_force_abort_reset_v1")
-        expect(bad_res.four_way.model_checked).to_equal("passed")
-        expect(bad_res.four_way.assertion_emitted).to_equal("uncovered")
+        expect(bad_policy.trace_formal_code).to_equal("TRACE-FORMAL")
+        expect(bad_policy.eval_v1.uncovered_writers).to_equal([forced_abort])
+        expect(bad_policy.four_way.model_checked).to_equal("passed")
+        expect(bad_policy.four_way.assertion_emitted).to_equal("uncovered")
 
-        val covered_ev = SourceBindingEvidenceV1(
-            ..uncovered_ev,
-            bound_writers: ["queue_ctrl_reset_v1", "queue_ctrl_force_abort_reset_v1"]
-        )
-        val good_res = evaluate_property_binding_v2(prop, covered_ev, PropertyClassV2.StateInvariant, None, true, true)
-        expect(good_res.trace_formal_code).to_equal("")
-        expect(good_res.four_way.theorem_proved).to_equal("proved")
-        expect(good_res.four_way.assertion_emitted).to_equal("emitted")
-        expect(good_res.four_way.assertion_exercised).to_equal("exercised")
+        val synthetic_covered = SourceBindingEvidenceV1(..synthetic_uncovered, bound_writers: mutant_keys)
+        val good_policy = evaluate_property_binding_v2(prop, synthetic_covered, PropertyClassV2.StateInvariant, None, true, true)
+        expect(good_policy.trace_formal_code).to_equal("")
+        expect(good_policy.four_way.theorem_proved).to_equal("proved")
+        expect(good_policy.four_way.assertion_emitted).to_equal("emitted")
+        expect(good_policy.four_way.assertion_exercised).to_equal("exercised")
 
     it "skips doc scanning completely on unrelated warm source builds (J13)":
         step("verify zero doc scan cost on unrelated warm build")
