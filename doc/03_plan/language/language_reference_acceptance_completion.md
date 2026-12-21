@@ -289,6 +289,50 @@ and its transcript. Retain the ELF digest, simulator version, exact
 `sim.status` and raw log for each run. The simulator must exit zero and supply
 consistent acceptance markers.
 
+### Linux RV32 NVMe host AXI fault and reset simulation
+
+At release source `313a25ede67b75781995b9f66cf900d0af60995a`, the stock RV32
+NVMe host AXI/MMIO VHDL-2008 fault test passed on Ubuntu WSL2 Linux 6.18.58.1
+x86_64 with GHDL 5.1.1 mcode and GNAT 13.3.0. The testbench passed read
+`SLVERR` at 1585 ns, then read without `RLAST` at 3105 ns, then write `SLVERR`
+at 5175 ns. It emitted `RV32_NVME_AXI_FAULTS_PASS cases=3` and
+stopped at 5175 ns. The wrapper exited zero after 2.42 s with peak RSS of
+188,976 KiB, covering compilation, elaboration and simulation.
+
+Each case asserted that `CSTS.CFS` stayed set before reset and checked the DMA
+transaction counts for the aborted operation. After reset, the testbench
+checked full DMA activity, all four completion queue words, IRQ assertion,
+IRQ deassertion on CQ-head acknowledgement without reassertion, and clean
+controller ready status. This receipt covers the RTL endpoint with a
+testbench-modeled firmware response. Full SimpleOS or NAND firmware, board
+execution and physical latency require separate evidence.
+
+Copy the retained `replay.sh` to a fresh writable evidence directory and run
+it there. It extracts the exact release inputs, validates the GHDL binary and
+library inventory, and invokes the stock wrapper in the extracted source.
+
+```sh
+NVME_AXI_FAULTS=1 sh scripts/fpga/ghdl_rv32_nvme_host_axi_mmio.shs
+```
+
+The local evidence directory `C:/dev/wt/langref-probes/rv32-host-axi-faults-313a25ed`
+retains `receipt.sdn`, `replay.sh`, `inputs.txt`, `outputs.sha256`, `wrapper.log`,
+`run.time`, and the `sim.log` and `sim.ghw` under
+`source/build/ghdl/rv32_nvme_host_axi_mmio_axi_faults`. Independent review
+verified the three archived source blobs, the GHDL binary and 95 library
+files, and the output hashes.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Source archive | `743a86ff8da6058b0b316b3c78c019e148833e102c176d42c2bc319fa76f817d` |
+| GHDL binary | `64424554ed3736fb81ff5cebfb33971ca3689d9706450f93c7401048c45f2921` |
+| GHDL library inventory | `09dc1b280b21252e65b4fa679d7c50905873db7f68c81587e4b1aae9b96871e0` |
+| Simulation log | `e700c1a5cb010a9eb64f707ee2f1de281590a7f4d6075297cc6ba58b431058e6` |
+| Waveform, 2,110,811 bytes | `3b791caaa4f97d6504dca4b201dd77b83d07979c9d0cba5d3bdf842ca2c18f24` |
+| Output manifest | `673d59910a746486376017ae61670895f013c90ace40d542688bbf70d31be4e8` |
+| Replay script | `64aec37b2b7de0e60d400c2f823295bec6f4c33e70b9ea2557fcb059154577a0` |
+| Receipt | `b59634e4c19c1542f13bc862bd8c4d607b44528ec1e4842e2445ae2437456342` |
+
 ### Linux RV32 GHDL analysis and conflicting-marker control
 
 At release `f828c1b5db36e990b141d4c958571e755148852c`, GHDL 5.1.1
@@ -531,6 +575,12 @@ powershell.exe -NoProfile -File scripts/check/compare-compact-callbacks.ps1 `
 ```
 
 The report preserves both runs' raw rows and reports medians for each call count and wall-time differences within each pair. A qualifying comparison uses the same fixture, backend, host label, measurement scope, and number of complete passing iterations in both runs. Keep the original run logs and the operator's record of host load with the report.
+
+### Windows compact callback measurement with runtime counts (v3)
+
+Add `-SameSourceRuntimeCount` to the measurement command on both admitted CLIs to run each pair from the same source file and with the same CLI arguments. The harness sets `SIMPLE_COMPACT_CALLBACK_CALLS` for the child process. The program accepts only `0` and `128` and checks its sum before printing the corresponding `0` or `8256` marker. Six source files make up fixture tree `33734e708cfc7ccab9b9cd7e8fcfa6920fe198bb`. Run both members of each pair through the same interpreter entry without script arguments, so the count control does not change how the interpreter selects its source or cache route.
+
+Keep the same exit status, stdout, stderr, and receipt evidence. The harness publishes `results.sdn` after every warmup and sample passes and it rechecks the fixture bytes and CLI digest. The final receipt ends with `complete: true`. The same comparison command accepts two complete `simple-compact-callback-measurement-v3` receipts and produces `simple-compact-callback-comparison-v2`. Compare receipts within one measurement version. Each sample still starts a fresh CLI process. The paired wall-time difference includes the accumulator and runtime count selection alongside callback work, and cache state may vary between processes. Report both raw observations and the paired differences.
 
 ### Historical Windows compact callback baseline (v1)
 
