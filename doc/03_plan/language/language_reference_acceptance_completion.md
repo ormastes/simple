@@ -899,6 +899,69 @@ git apply "$evidence/windows-fixture.patch"
 These results establish the Windows admission boundary. The authenticated GPU
 launches, maximum-size case, and CUDA throughput remain unverified.
 
+### Linux x64 native UTF-8 and vector provider evidence
+
+At release source `68d7a1f3a6cc2125dd34667206ae029ef4adb07f`, the stock C runtime
+and vector provider checks ran on Ubuntu 24.04 under WSL2 Linux 6.18.58.1 on an
+Intel Xeon E5-2673 v4. The `x86_64-linux-gnu` lane used Ubuntu Clang 18.1.3
+(`1ubuntu1`) and the LLVM 18 linker and inspection tools. All 47 stock checks
+passed with zero skips. The text-route gate within that set passed all 21 checks.
+The uncapped provider selected level 3, matching the CPU decode. The level 4 request
+also selected level 3 and reported `cpu-missing:avx512f`. Level 3 passed 1,223,212
+vector parity cases and 2,154,075 text parity checks. The text-route gate checked
+baseline instructions in the UTF-8, case and search objects and exercised the
+runtime route with an admitted digest, a refused digest and missing artifacts.
+
+The separate UTF-8 C executable used seven samples of 64 iterations on a 1 MiB
+input. Both processes returned checksum 896 and reported zero allocations.
+
+| Process | Selected level | Selected p50 | Selected p95 | Process peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| Scalar only | 0 | 3.714 ms | 3.768 ms | 1,328 KiB |
+| Digest-pinned provider | 3 | 2.684 ms | 2.730 ms | 1,984 KiB |
+
+Within the level 3 process, its scalar reference measured 3.654 ms p50 and
+3.694 ms p95. The stock provider gate as a whole took 48.70 s wall time and
+117,144 KiB peak RSS, including compilation and its fixtures. These measurements
+cover the Linux C runtime and provider DSO. Simple caller execution and AVX-512
+execution remain open.
+
+The replay archives the tested inputs from the exact release commit, selects
+LLVM 18, sets `$out` to its provider output directory and runs the following
+stock entrypoints in the extracted source. Copy the retained `replay.sh` to a
+fresh writable evidence directory and run it there.
+
+```sh
+sh scripts/check/check-vector-provider-levels.shs "$out" run
+sh scripts/check/check-runtime-simd-utf8-native.shs
+provider_name=simple_vector_provider_levelled.so
+provider="$out/x86_64-linux-gnu/$provider_name"
+mkdir -p build/providers
+cp "$provider" "build/providers/$provider_name"
+pin=$(sha256sum "$provider" | cut -d ' ' -f 1)
+SIMPLE_VECTOR_PROVIDER_PATH="build/providers/$provider_name" \
+    SIMPLE_VECTOR_PROVIDER_SHA256="$pin" \
+    build/test/runtime_simd_utf8_native_check/runtime_simd_utf8_native_test
+```
+
+The local evidence directory `C:/dev/wt/langref-probes/runtime-text-simd-68d7`
+contains `replay.sh`, `inputs.txt`, `outputs.sha256`, `provider.log`,
+`provider.time`, `scalar.log`, `utf8-provider.log` and
+`provider/x86_64-linux-gnu/text_route.log`. Independent review verified all 160
+extracted input blobs against the release source. The `receipt.sdn` SHA-256 is
+`a728727f9af25d753d97a962a29513900d1d2402e05f308bad5da0bc67e90959`.
+The input manifest pins Clang,
+`llvm-objdump`, `llvm-readobj` and `ld.lld` by SHA-256. Its SHA-256 is
+`b397bbeeb364fbc0e2428be865dc1fdb4aabd737ca56b766560b59a8dd965e5f`.
+The source archive SHA-256
+is `3680513f64799ab65365c6e2ef637b5383d4d976ec825c1dea4fee9734151494`, the provider
+DSO SHA-256 is `f43a907bbf232bfde08268ab0aa22f73933425380373f9777c7b78d1fa93927f`,
+and the UTF-8 executable SHA-256 is
+`92941ef9ca29212803ae572446aaf771bd2d8e27a8c3d00d35c782859dc2f719`. The output
+manifest SHA-256 is `2abf7d2247faf101de04677ba3d564735ef961bc3d1f506b21000e9693dd0719`
+and the text-route log SHA-256 is
+`291d8499a60b89f3b267930c2b7ab948bb7e10b932b593493fb62fa74f5d111a`.
+
 ### Linux ARM64 NVIDIA GB10 Vulkan evidence
 
 The Wave D1 run used an NVIDIA GB10 on Linux ARM64, Vulkan 1.4.312 and NVIDIA driver 580.173.02.
