@@ -12,6 +12,7 @@ const verifier = 'scripts/check/git-input-verifier.cjs';
 const fixture = 'test/04_smoke/bootstrap_hello_world.spl';
 const target = 'x86_64-pc-windows-msvc';
 const bundle = 'hello-evidence.zip';
+const maxMemberBytes = 64 * 1024 * 1024;
 const members = ['hello.obj', 'hello.exe', 'hello.stdout', 'object.log', 'link.log', 'result.sdn'];
 const sha = gitInput.sha256File;
 
@@ -41,44 +42,55 @@ function execute(program, args, { stderrEmpty = false, ...options } = {}) {
     return result.stdout;
 }
 
-function windowsTar() {
-    return canonical(path.join(process.env.SystemRoot || 'C:/Windows', 'System32', 'tar.exe'));
-}
-
 function safeEnvironment() {
     const result = {};
     for (const [name, value] of Object.entries(process.env)) {
         const key = name.toUpperCase();
-        if (!/^(SIMPLE_|BOOTSTRAP_|TAR_OPTIONS$|TAPE$|CC$|CXX$)/.test(key)) result[key] = value;
+        if (!/^(SIMPLE_|BOOTSTRAP_|NODE_|TAR_OPTIONS$|TAPE$|CC$|CXX$|CL$|_CL_$|LINK$|_LINK_$)/.test(key)) result[key] = value;
     }
     return result;
 }
 
+function snapshot(filename, maxBytes = maxMemberBytes) {
+    const file = canonical(filename);
+    requireThat(fs.statSync(file).size <= maxBytes, 'oversized Hello evidence: ' + file);
+    const data = fs.readFileSync(file);
+    requireThat(data.length <= maxBytes, 'oversized Hello evidence: ' + file);
+    return { data, digest: createHash('sha256').update(data).digest('hex') };
+}
+
 function checkNativeFiles(directory) {
-    const object = fs.readFileSync(path.join(directory, 'hello.obj'));
-    const exe = fs.readFileSync(path.join(directory, 'hello.exe'));
+    const object = snapshot(path.join(directory, 'hello.obj')).data;
+    const exe = snapshot(path.join(directory, 'hello.exe')).data;
     const offset = exe.length >= 64 ? exe.readUInt32LE(60) : 0;
     requireThat(object.length > 20 && object.readUInt16LE(0) === 0x8664, 'missing Windows x64 COFF object');
     requireThat(exe.length > 1024 && exe.readUInt16LE(0) === 0x5a4d && offset >= 64
         && offset <= exe.length - 6 && exe.readUInt32LE(offset) === 0x4550
         && exe.readUInt16LE(offset + 4) === 0x8664, 'missing Windows x64 PE executable');
-    const stdout = fs.readFileSync(path.join(directory, 'hello.stdout'), 'utf8');
+    const stdout = snapshot(path.join(directory, 'hello.stdout'), 64).data.toString('utf8');
     requireThat(stdout === 'hello\n' || stdout === 'hello\r\n', 'native Hello stdout differs');
 }
 
+function verifyFilePool(log) {
+    const rows = log.split(/\r?\n/).filter(row => row.startsWith('[file-worker] completed_workers='));
+    requireThat(rows.length === 1
+        && /^\[file-worker\] completed_workers=[1-9][0-9]* failed_workers=0 failed_modules=0 unfinished=0 peak_live_workers=[1-9][0-9]*\/[1-9][0-9]* ledger=.+$/.test(rows[0]),
+    'linked Hello lacks one completed file-worker pool');
+}
+
 function resultRecord(directory, expected) {
-    const fields = { schema: 'simple-windows-managed-hello-v1', source_commit: expected.source,
-        compiler_sha256: expected.compiler, runtime_inventory_sha256: expected.runtime,
-        target, backend: 'llvm', mode: 'file-to-object', executed_count: 1 };
+    verifyFilePool(snapshot(path.join(directory, 'link.log')).data.toString('utf8'));
+    const fields = { schema: 'simple-managed-windows-hello-fixture-v1', fixture_source_commit: expected.source,
+        caller_pinned_compiler_sha256: expected.compiler, runtime_inventory_sha256: expected.runtime,
+        target, backend: 'llvm', link_compile_route: 'file-worker-pool', executed_count: 1 };
     for (const name of members.slice(0, -1)) {
-        const file = canonical(path.join(directory, name));
-        requireThat(fs.statSync(file).size > 0, 'empty Hello result: ' + name);
-        fields[name.replace('.', '_') + '_sha256'] = sha(file);
+        const member = snapshot(path.join(directory, name));
+        fields[name.replace('.', '_') + '_sha256'] = member.digest;
     }
     return Object.entries(fields).map(([key, value]) => key + ': ' + JSON.stringify(value)).join('\n') + '\n';
 }
 
-function worker([source, compilerDigest, runtimeDigest, clang, clangDigest, linker, linkerDigest]) {
+function worker([source, compilerDigest, runtimeDigest, clang, clangDigest, linker, linkerDigest, tar, tarDigest]) {
     const root = fs.realpathSync(process.cwd());
     const native = path.join(root, '.builder-cache', 'native');
     requireThat(process.env.SIMPLE_NATIVE_BUILD_CACHE_DIR
@@ -89,13 +101,14 @@ function worker([source, compilerDigest, runtimeDigest, clang, clangDigest, link
     pin(compiler, compilerDigest);
     pin(clang, clangDigest);
     pin(linker, linkerDigest);
+    pin(tar, tarDigest);
     requireThat(path.basename(linker).toLowerCase() === 'lld-link.exe', 'expected MSVC lld-link.exe');
     const env = safeEnvironment();
     env.PATH = [path.dirname(linker), path.dirname(clang), env.PATH].join(path.delimiter);
     Object.assign(env, {
         SIMPLE_BINARY: compiler, SIMPLE_BIN: compiler, SIMPLE_PROJECT_ROOT: root,
         SIMPLE_LIB: path.join(root, 'src'), SIMPLE_CC: clang, SIMPLE_WINDOWS_ABI: 'msvc',
-        SIMPLE_LINKER: 'lld-link', SIMPLE_FILE_WORKERS: '1', SIMPLE_SCV_MODE: 'native',
+        SIMPLE_LINKER: 'lld-link', SIMPLE_FILE_WORKERS: '1', SIMPLE_DIRECT_FAST_PATH: '0', SIMPLE_SCV_MODE: 'native',
         SIMPLE_NO_STUB_FALLBACK: '1', SIMPLE_NO_BOOTSTRAP_DELEGATE: '1',
         SIMPLE_NATIVE_BUILD_CACHE_DIR: native, SIMPLE_RT_OBJ_CACHE_DIR: path.join(root, '.builder-cache', 'runtime'),
         SIMPLE_HIR_CACHE_DIR: path.join(root, '.builder-cache', 'hir'),
@@ -115,7 +128,7 @@ function worker([source, compilerDigest, runtimeDigest, clang, clangDigest, link
             fs.closeSync(fd);
         }
     }
-    logged(compiler, [...command, '--emit-object', '--output', 'hello.obj'], 'object.log', true);
+    logged(compiler, [...command, '--emit-entry-object', '--output', 'hello.obj'], 'object.log', true);
     logged(compiler, [...command, '--output', 'hello.exe'], 'link.log', true);
     logged(path.join(root, 'hello.exe'), [], 'hello.stdout', false);
     checkNativeFiles(root);
@@ -124,7 +137,9 @@ function worker([source, compilerDigest, runtimeDigest, clang, clangDigest, link
     pin(compiler, compilerDigest);
     pin(clang, clangDigest);
     pin(linker, linkerDigest);
-    execute(windowsTar(), ['-a', '-cf', bundle, ...members], { cwd: root, env });
+    pin(tar, tarDigest);
+    execute(tar, ['-a', '-cf', bundle, ...members], { cwd: root, env });
+    pin(tar, tarDigest);
 }
 
 function proof(receipt, archiveSha, memoryBytes) {
@@ -149,7 +164,6 @@ function verifyMemory(receipt, expected) {
         && rows.some(row => /^observed_peak_bytes=[0-9]+$/.test(row)), 'missing Windows JobObject memory proof');
 }
 
-
 function verifyRoleReceipt(content, config) {
     const fields = new Map();
     for (const line of content.trimEnd().split(/\r?\n/)) {
@@ -164,6 +178,27 @@ function verifyRoleReceipt(content, config) {
         linker_tool_digest: config['linker-sha256'] };
     requireThat(Object.entries(pins).every(([key, value]) => fields.get(key) === value)
         && /^[0-9a-f]{64}$/.test(fields.get('worker_sha256')), 'Windows manager image role mismatch');
+    return { program: fields.get('worker_program'), digest: fields.get('worker_sha256') };
+}
+
+function templateWorker(content) {
+    const lines = content.split(/\r?\n/);
+    requireThat(lines[0] === 'SIMPLE-BUILD-RUN-4' && lines[3] === '1' && lines[4] === 'bootstrap-local'
+        && lines[5] === 'local' && lines[6] === '' && /^[0-9a-f]{64}$/.test(lines[9])
+        && lines[10] === '1' && lines[11] === '1', 'unexpected managed Windows host template');
+    const escapes = { '%25': '%', '%09': '\t', '%0D': '\r', '%0A': '\n' };
+    requireThat(!/%(?!25|09|0D|0A)/.test(lines[8]), 'invalid template worker path escape');
+    const program = lines[8].replace(/%25|%09|%0D|%0A/g, code => escapes[code]);
+    requireThat(program.length > 0 && !/[\t\r\n\0]/.test(program), 'invalid template worker path');
+    return { program, digest: lines[9] };
+}
+
+function resolveTemplateWorker(template, expected, lookup = canonical) {
+    const actual = templateWorker(template);
+    requireThat(expected.program && actual.digest === expected.digest
+        && lookup(actual.program).toLowerCase() === lookup(expected.program).toLowerCase(),
+    'host template worker differs from manager image role');
+    return lookup(actual.program);
 }
 
 function managed(config) {
@@ -179,13 +214,16 @@ function managed(config) {
     requireThat(/^[0-9a-f]{40}$/.test(config.source) && /^[0-9a-f]{40}$/.test(config.harness)
         && /^[1-9][0-9]*$/.test(config['memory-bytes']), 'expected source commits and bounded job memory');
     const roles = {};
-    for (const name of ['compiler', 'runner', 'writer', 'template', 'clang', 'linker']) {
+    for (const name of ['compiler', 'runner', 'writer', 'template', 'clang', 'linker', 'tar']) {
         roles[name] = canonical(config[name]);
         pin(roles[name], config[name + '-sha256']);
     }
     const roleReceipt = canonical(config['roles-receipt']);
     pin(roleReceipt, config['roles-receipt-sha256']);
-    verifyRoleReceipt(fs.readFileSync(roleReceipt, 'utf8'), config);
+    const expectedWorker = verifyRoleReceipt(fs.readFileSync(roleReceipt, 'utf8'), config);
+    const workerProgram = resolveTemplateWorker(fs.readFileSync(roles.template, 'utf8'), expectedWorker);
+    pin(workerProgram, expectedWorker.digest);
+    const env = safeEnvironment();
     const node = canonical(process.execPath);
     pin(node, config['node-sha256']);
     const git = gitInput.resolveExecutable('git');
@@ -196,6 +234,8 @@ function managed(config) {
             { encoding: 'utf8', env: gitInput.gitEnvironment(), maxBuffer: 8 * 1024 * 1024 });
     }
     function verifyClean() {
+        requireThat(gitCommand(checkout, ['rev-parse', 'HEAD']).trim() === config.source,
+            'trial checkout no longer has the reviewed fixture revision');
         requireThat(gitCommand(checkout, ['status', '--porcelain', '--untracked-files=normal',
             '--ignore-submodules=none']) === '', 'trial checkout is dirty');
     }
@@ -247,40 +287,40 @@ function managed(config) {
         .map(key => inventory.get(key)).join('\n') + '\n', { flag: 'wx' });
     fs.writeFileSync(path.join(stage, 'links.txt'), '', { flag: 'wx' });
     const manifest = path.join(lane, 'job.sdn');
-    execute(roles.writer, ['--job-from-inventory', roles.template, node, stage, 'hello', 'phase4-hello',
+    execute(roles.writer, ['--job-from-inventory', roles.template, node, stage, 'hello', 'native-hello',
         bundle, 'inputs.txt', '--memory-limit-bytes', config['memory-bytes'], '--links-inventory', 'links.txt',
         '--work-timeout-ms', '900000', '--manifest', manifest, '--', adapter, '--worker',
         config.source, config['compiler-sha256'], config['runtime-sha256'],
-        roles.clang, config['clang-sha256'], roles.linker, config['linker-sha256']], { stdio: 'inherit' });
+        roles.clang, config['clang-sha256'], roles.linker, config['linker-sha256'],
+        roles.tar, config['tar-sha256']], { env, stdio: 'inherit' });
     const manifestSha = sha(canonical(manifest));
     const job = ['--manifest', manifest, '--state', state, '--source-root', stage, '--output-root', output];
-    execute(roles.runner, ['run', ...job], { timeout: 1200000, stdio: 'inherit' });
-    const verified = execute(roles.runner, ['verify', ...job], { encoding: 'utf8' });
+    execute(roles.runner, ['run', ...job], { env, timeout: 1200000, stdio: 'inherit' });
+    const verified = execute(roles.runner, ['verify', ...job], { env, encoding: 'utf8' });
     requireThat(verified.split(/\r?\n/).includes('builder: verified tasks=1'), 'manager has not verified one Hello job');
     const archive = canonical(path.join(output, bundle));
+    requireThat(fs.statSync(archive).size <= members.length * maxMemberBytes, 'oversized Hello bundle');
     const archiveSha = sha(archive);
     const receipt = canonical(path.join(state, 'receipts', 'hello.sdn'));
-    const memory = proof(fs.readFileSync(receipt, 'utf8'), archiveSha, config['memory-bytes']);
+    const resultReceipt = snapshot(receipt, 8192);
+    const memory = proof(resultReceipt.data.toString('utf8'), archiveSha, config['memory-bytes']);
     const memoryFile = canonical(path.join(state, memory.root, 'compiler.memory'));
-    verifyMemory(fs.readFileSync(memoryFile, 'utf8'), memory.content);
+    const memoryReceipt = snapshot(memoryFile, 8192);
+    verifyMemory(memoryReceipt.data.toString('utf8'), memory.content);
     const retirement = canonical(path.join(state, memory.root, 'compiler.reaped'));
-    requireThat(fs.readFileSync(retirement, 'utf8').replace(/\r\n/g, '\n') ===
+    const retirementReceipt = snapshot(retirement, 8192);
+    requireThat(retirementReceipt.data.toString('utf8').replace(/\r\n/g, '\n') ===
         memory.content.task_identity + '\n' + memory.host, 'Windows job retirement is unproven');
 
     const dest = path.join(lane, 'verified');
     fs.mkdirSync(dest);
-    const tar = windowsTar();
-    const env = safeEnvironment();
-    const listed = execute(tar, ['-tf', archive], { env, encoding: 'utf8' }).trimEnd().split(/\r?\n/);
+    const listed = execute(roles.tar, ['-tf', archive], { env, encoding: 'utf8', maxBuffer: 8192 })
+        .trimEnd().split(/\r?\n/);
     requireThat(listed.length === members.length && members.every(name => listed.includes(name)),
         'unexpected Hello archive inventory');
     for (const name of members) {
-        const fd = fs.openSync(path.join(dest, name), 'wx');
-        try {
-            execute(tar, ['-xOf', archive, name], { env, stdio: ['ignore', fd, 'inherit'] });
-        } finally {
-            fs.closeSync(fd);
-        }
+        const bytes = execute(roles.tar, ['-xOf', archive, name], { env, maxBuffer: maxMemberBytes });
+        fs.writeFileSync(path.join(dest, name), bytes, { flag: 'wx' });
     }
     checkNativeFiles(dest);
     requireThat(fs.readFileSync(path.join(dest, 'result.sdn'), 'utf8') === resultRecord(dest,
@@ -294,36 +334,44 @@ function managed(config) {
     for (const [filename, digest] of runtime) pin(path.join(stage, 'runtime', filename), digest);
     pin(manifest, manifestSha);
     pin(archive, archiveSha);
+    pin(workerProgram, expectedWorker.digest);
+    pin(receipt, resultReceipt.digest);
+    pin(memoryFile, memoryReceipt.digest);
+    pin(retirement, retirementReceipt.digest);
     requireThat(inventoryDigest(runtimeIdentity(runtimeRoot)) === config['runtime-sha256'], 'runtime inputs changed');
-    const pins = { status: 'PASS', scope: 'managed-windows-hello-only', source_commit: config.source,
-        harness_commit: config.harness, manifest_sha256: manifestSha, manager_receipt_sha256: sha(receipt),
-        memory_receipt_sha256: sha(memoryFile), retirement_sha256: sha(retirement), bundle_sha256: archiveSha, verified_result_sha256: sha(path.join(dest, 'result.sdn')) };
+    const pins = { status: 'PASS', scope: 'managed-windows-hello-fixture', fixture_source_commit: config.source,
+        compiler_origin: 'not-verified', windows_worker_sha256: expectedWorker.digest,
+        harness_commit: config.harness, manifest_sha256: manifestSha, manager_receipt_sha256: resultReceipt.digest,
+        memory_receipt_sha256: memoryReceipt.digest, retirement_sha256: retirementReceipt.digest, bundle_sha256: archiveSha, verified_result_sha256: sha(path.join(dest, 'result.sdn')) };
     for (const [name, value] of Object.entries(config)) {
         if (name.endsWith('-sha256')) pins[name.replaceAll('-', '_')] = value;
     }
+    pins.caller_pinned_compiler_sha256 = pins.compiler_sha256;
+    delete pins.compiler_sha256;
     fs.writeFileSync(path.join(lane, 'managed-hello.sdn'),
         Object.entries(pins).map(([name, value]) => name + ': ' + JSON.stringify(value)).join('\n') + '\n',
         { flag: 'wx' });
     console.log('Managed Windows Hello verified: ' + lane);
 }
 
-
 function main(argv) {
     requireThat(process.platform === 'win32', 'managed Windows Hello requires native Windows Node');
+    requireThat(process.execArgv.length === 0 && !Object.keys(process.env).some(name =>
+        /^(NODE_OPTIONS|NODE_PATH)$/i.test(name)), 'use a clean Node invocation without preload options');
     if (argv[0] === '--worker') {
-        requireThat(argv.length === 8, 'invalid managed Hello worker invocation');
+        requireThat(argv.length === 10, 'invalid managed Hello worker invocation');
         worker(argv.slice(1));
         return;
     }
     const keys = ['checkout', 'source', 'harness', 'output', 'memory-bytes', 'runtime', 'runtime-sha256', 'node-sha256', 'roles-receipt', 'roles-receipt-sha256'];
-    for (const role of ['compiler', 'runner', 'writer', 'template', 'clang', 'linker']) keys.push(role, role + '-sha256');
+    for (const role of ['compiler', 'runner', 'writer', 'template', 'clang', 'linker', 'tar']) keys.push(role, role + '-sha256');
     const options = Object.fromEntries(keys.map(key => [key, { type: 'string' }]));
     const { values } = parseArgs({ args: argv, options });
     for (const key of keys) requireThat(values[key], 'missing --' + key);
     managed(values);
 }
 
-module.exports = { proof, verifyMemory, checkNativeFiles, resultRecord, verifyRoleReceipt };
+module.exports = { proof, verifyMemory, checkNativeFiles, resultRecord, verifyRoleReceipt, resolveTemplateWorker, verifyFilePool };
 
 if (require.main === module) {
     try {
