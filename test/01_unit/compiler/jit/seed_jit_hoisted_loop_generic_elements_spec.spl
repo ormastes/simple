@@ -1,0 +1,167 @@
+# @tag: unit, compiler, jit
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_expr_struct.rs
+"""Regression guard for seed_jit_hoisted_loop_data_ptr_reaches_generic_array_get_2026-11-27.
+
+Verifies that bound-proved `u64`-indexed `while i < n` loops read exact
+elements (not garbage from a hoisted raw data pointer) for `[f64]`, `[i32]`,
+`[i16]`, `[text]`, and struct `[Pair]` arrays passed as parameters or held as
+locals, plus typed `[u64]`/`[u32]` controls, matching the interpreter under
+strict Cranelift JIT via `std.spec.engine_probe.run_under_engine`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{run_under_engine}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.io_runtime.{env_get, env_set, env_remove_process, file_write, file_delete, dir_create_all, dir_remove_all, getpid, time_now_unix_micros}
+
+fn _with_temp_probe(name: text, body: text) -> (text, text):
+    val dir = get_temp_dir() + "/jit_hoisted_get_{getpid()}_{time_now_unix_micros()}"
+    val _ = dir_create_all(dir)
+    val path = dir + "/" + name + ".spl"
+    val _ = file_write(path, body)
+    (dir, path)
+
+fn _cleanup_probe(dir: text, path: text):
+    val _ = file_delete(path)
+    val _ = dir_remove_all(dir)
+
+fn _run_strict_jit(path: text) -> (text, text, i64):
+    val prev = env_get("SIMPLE_JIT_STRICT") ?? ""
+    env_set("SIMPLE_JIT_STRICT", "1")
+    val res = run_under_engine(path, "jit")
+    if prev == "":
+        val _ = env_remove_process("SIMPLE_JIT_STRICT")
+    else:
+        env_set("SIMPLE_JIT_STRICT", prev)
+    res
+
+describe "seed JIT hoisted loop data ptr generic array get":
+    it "reads non-word and struct array parameters accurately in u64 bound loops":
+        val (dir, probe) = _with_temp_probe("hoisted_param",
+            "struct Pair:\n" +
+            "    x: i64\n" +
+            "    y: i64\n" +
+            "\n" +
+            "fn walk_f64(d: [f64]) -> i64:\n" +
+            "    var s = 0.0\n" +
+            "    val n = d.len()\n" +
+            "    var i: u64 = 0\n" +
+            "    while i < n:\n" +
+            "        s = s + d[i]\n" +
+            "        i = i + 1\n" +
+            "    (s * 100.0) as i64\n" +
+            "\n" +
+            "fn walk_i32(d: [i32]) -> i64:\n" +
+            "    var s = 0\n" +
+            "    val n = d.len()\n" +
+            "    var i: u64 = 0\n" +
+            "    while i < n:\n" +
+            "        s = s + (d[i] as i64)\n" +
+            "        i = i + 1\n" +
+            "    s\n" +
+            "\n" +
+            "fn walk_i16(d: [i16]) -> i64:\n" +
+            "    var s = 0\n" +
+            "    val n = d.len()\n" +
+            "    var i: u64 = 0\n" +
+            "    while i < n:\n" +
+            "        s = s + (d[i] as i64)\n" +
+            "        i = i + 1\n" +
+            "    s\n" +
+            "\n" +
+            "fn walk_text(d: [text]) -> text:\n" +
+            "    var out = \"\"\n" +
+            "    val n = d.len()\n" +
+            "    var i: u64 = 0\n" +
+            "    while i < n:\n" +
+            "        out = out + d[i]\n" +
+            "        i = i + 1\n" +
+            "    out\n" +
+            "\n" +
+            "fn walk_pairs(d: [Pair]) -> i64:\n" +
+            "    var s = 0\n" +
+            "    val n = d.len()\n" +
+            "    var i: u64 = 0\n" +
+            "    while i < n:\n" +
+            "        s = s + d[i].x * 10 + d[i].y\n" +
+            "        i = i + 1\n" +
+            "    s\n" +
+            "\n" +
+            "fn main():\n" +
+            "    val af: [f64] = [7.5, 2.25]\n" +
+            "    val ai32: [i32] = [7i32, 40i32]\n" +
+            "    val ai16: [i16] = [7i16, 40i16]\n" +
+            "    val at: [text] = [\"ab\", \"cd\"]\n" +
+            "    val ps: [Pair] = [Pair(x: 1, y: 2), Pair(x: 3, y: 4)]\n" +
+            "    print(\"f64=\" + str(walk_f64(af)) + \" i32=\" + str(walk_i32(ai32)) + \" i16=\" + str(walk_i16(ai16)) + \" text=\" + walk_text(at) + \" pairs=\" + str(walk_pairs(ps)))\n")
+        val (out_j, err_j, rc_j) = _run_strict_jit(probe)
+        val (out_i, err_i, rc_i) = run_under_engine(probe, "interpret")
+        _cleanup_probe(dir, probe)
+        if rc_j != 0:
+            print "jit failed rc={rc_j} out={out_j} err={err_j}"
+        if rc_i != 0:
+            print "interp failed rc={rc_i} out={out_i} err={err_i}"
+        expect(rc_j).to_equal(0)
+        expect(rc_i).to_equal(0)
+        expect(err_j.contains("whole module dropped to the interpreter")).to_equal(false)
+        expect(out_j).to_contain("f64=975 i32=47 i16=47 text=abcd pairs=46")
+        expect(out_j).to_equal(out_i)
+
+    it "reads local non-word and typed u64/u32 arrays accurately in u64 bound loops":
+        val (dir, probe) = _with_temp_probe("hoisted_local",
+            "fn main():\n" +
+            "    val af: [f64] = [7.5, 2.25]\n" +
+            "    val ai32: [i32] = [7i32, 40i32]\n" +
+            "    val ai16: [i16] = [7i16, 40i16]\n" +
+            "    val at: [text] = [\"ab\", \"cd\"]\n" +
+            "    val au64: [u64] = [10u64, 20u64, 30u64]\n" +
+            "    val au32: [u32] = [5u32, 6u32, 7u32]\n" +
+            "    var sf = 0.0\n" +
+            "    val nf = af.len()\n" +
+            "    var i1: u64 = 0\n" +
+            "    while i1 < nf:\n" +
+            "        sf = sf + af[i1]\n" +
+            "        i1 = i1 + 1\n" +
+            "    var si32 = 0\n" +
+            "    val n32 = ai32.len()\n" +
+            "    var i2: u64 = 0\n" +
+            "    while i2 < n32:\n" +
+            "        si32 = si32 + (ai32[i2] as i64)\n" +
+            "        i2 = i2 + 1\n" +
+            "    var si16 = 0\n" +
+            "    val n16 = ai16.len()\n" +
+            "    var i3: u64 = 0\n" +
+            "    while i3 < n16:\n" +
+            "        si16 = si16 + (ai16[i3] as i64)\n" +
+            "        i3 = i3 + 1\n" +
+            "    var st = \"\"\n" +
+            "    val nt = at.len()\n" +
+            "    var i4: u64 = 0\n" +
+            "    while i4 < nt:\n" +
+            "        st = st + at[i4]\n" +
+            "        i4 = i4 + 1\n" +
+            "    var su64: u64 = 0\n" +
+            "    val nu64 = au64.len()\n" +
+            "    var i5: u64 = 0\n" +
+            "    while i5 < nu64:\n" +
+            "        su64 = su64 + au64[i5]\n" +
+            "        i5 = i5 + 1\n" +
+            "    var su32 = 0\n" +
+            "    val nu32 = au32.len()\n" +
+            "    var i6: u64 = 0\n" +
+            "    while i6 < nu32:\n" +
+            "        su32 = su32 + (au32[i6] as i64)\n" +
+            "        i6 = i6 + 1\n" +
+            "    print(\"f64=\" + str((sf * 100.0) as i64) + \" i32=\" + str(si32) + \" i16=\" + str(si16) + \" text=\" + st + \" u64=\" + str(su64) + \" u32=\" + str(su32))\n")
+        val (out_j, err_j, rc_j) = _run_strict_jit(probe)
+        val (out_i, err_i, rc_i) = run_under_engine(probe, "interpret")
+        _cleanup_probe(dir, probe)
+        if rc_j != 0:
+            print "jit failed rc={rc_j} out={out_j} err={err_j}"
+        if rc_i != 0:
+            print "interp failed rc={rc_i} out={out_i} err={err_i}"
+        expect(rc_j).to_equal(0)
+        expect(rc_i).to_equal(0)
+        expect(err_j.contains("whole module dropped to the interpreter")).to_equal(false)
+        expect(out_j).to_contain("f64=975 i32=47 i16=47 text=abcd u64=60 u32=18")
+        expect(out_j).to_equal(out_i)

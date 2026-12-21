@@ -255,15 +255,7 @@ impl Fat32Filesystem:
 
         var chain_tail = 0u32
         var file_clusters = 0u64
-        if h.start_cluster < 2u32:
-            val nc_result = self.allocate_cluster(dev)
-            if nc_result.is_err():
-                return Err(nc_result.unwrap_err())
-            h.start_cluster = nc_result.unwrap()
-            h.current_cluster = h.start_cluster
-            chain_tail = h.start_cluster
-            file_clusters = 1u64
-        else:
+        if h.start_cluster >= 2u32:
             val chain_result = self.read_cluster_chain(dev, h.start_cluster)
             if chain_result.is_err():
                 return Err(EIO)
@@ -273,16 +265,38 @@ impl Fat32Filesystem:
             chain_tail = chain[chain.len() - 1]
             file_clusters = chain.len().to_u64()
 
-        while file_clusters < required_clusters:
-            val nc_result = self.allocate_cluster(dev)
-            if nc_result.is_err():
-                return Err(nc_result.unwrap_err())
-            val nc = nc_result.unwrap()
-            val append_result = self.append_cluster(dev, chain_tail, nc)
-            if append_result.is_err():
-                return Err(append_result.unwrap_err())
+        # Under the mutation lock, plan the entire extension before changing
+        # any FAT entry. A short volume must not leak an orphan first cluster
+        # or extend an existing chain on ENOSPC. Scan each candidate once.
+        if required_clusters > self.data_clusters.to_u64():
+            return Err(ENOSPC)
+        var planned: [u32] = []
+        var candidate = 2u32
+        var remaining = self.data_clusters
+        while file_clusters + planned.len().to_u64() < required_clusters:
+            if remaining == 0u32:
+                return Err(ENOSPC)
+            val entry = self._read_fat_entry(dev, candidate)
+            if entry.is_err():
+                return Err(EIO)
+            if entry.unwrap() == 0u32:
+                planned.push(candidate)
+            candidate = candidate + 1u32
+            remaining = remaining - 1u32
+
+        for nc in planned:
+            # Publish EOC before linking a predecessor, as in allocate_cluster.
+            val reserved = self._write_fat_entry(dev, nc, 0x0FFFFFFFu32)
+            if reserved.is_err():
+                return Err(EIO)
+            if chain_tail == 0u32:
+                h.start_cluster = nc
+                h.current_cluster = nc
+            else:
+                val append_result = self.append_cluster(dev, chain_tail, nc)
+                if append_result.is_err():
+                    return Err(append_result.unwrap_err())
             chain_tail = nc
-            file_clusters = file_clusters + 1u64
 
         val full_chain_result = self.read_cluster_chain(dev, h.start_cluster)
         if full_chain_result.is_err():
