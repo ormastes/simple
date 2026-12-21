@@ -40,6 +40,13 @@ fn extract_for_phase(file_path: text, phase: text, profile: bool) -> [SdoctestBl
     eprint("sdoctest_extract: [\"{phase}\", {input_bytes}, {blocks.len()}, {elapsed_ns}, \"{path}\"]")
     blocks
 
+fn extract_visible_for_phase(file_path: text, phase: text, profile: bool) -> [SdoctestBlock]:
+    var visible: [SdoctestBlock] = []
+    for block in extract_for_phase(file_path, phase, profile):
+        if not block.has_modifier_ignore():
+            visible.push(block)
+    visible
+
 pub fn run_sdoctest_mode(options: TestOptions, config: SdoctestConfig) -> SdoctestRunResult:
     # Keep the conventional positional spec root out of release-wide Markdown
     # discovery. --whole consumes configured sources from sdoctest.sdn;
@@ -49,16 +56,12 @@ pub fn run_sdoctest_mode(options: TestOptions, config: SdoctestConfig) -> Sdocte
     # the configured sources; an explicit --sdoctest or .md target stays narrow.
     val widen = config.path_run_include_sources and not options.sdoctest and not cli_path.ends_with(".md")
     val discovered = discover_sdoctest_files_for_path_run(config, cli_path, widen)
-    # Registration uses the same canonical extractor as execution
-    # (extract_sdoctest_blocks: closed, non-empty ```simple/spl/sdoctest
-    # fences — the contract test_manifest_scanner.count_sdoctest_blocks
-    # documents): a markdown file with zero extractable blocks is not a
-    # doctest file. It contributes zero tests and is skipped from the run
-    # count, never reported as a failure.
+    # Ignore blocks are invisible in registration, listing, and execution.
+    # Skip blocks are visible and carry their skip status.
     val profile_extraction = env_get("SIMPLE_SDOCTEST_PROFILE") == "1"
     var files: [text] = []
     for f in discovered:
-        if extract_for_phase(f, "register", profile_extraction).len() > 0:
+        if extract_visible_for_phase(f, "register", profile_extraction).len() > 0:
             files.push(f)
 
     # Fail-closed is reserved for an explicit doctest request: the --sdoctest
@@ -143,12 +146,7 @@ pub fn run_sdoctest_file(file_path: text, config: SdoctestConfig, options: TestO
     run_sdoctest_file_profiled(file_path, config, options, false)
 
 fn run_sdoctest_file_profiled(file_path: text, config: SdoctestConfig, options: TestOptions, profile_extraction: bool) -> SdoctestFileResult:
-    val all_blocks = extract_for_phase(file_path, "execute", profile_extraction)
-    # Ignored blocks are completely invisible — excluded from totals and results
-    var blocks: [SdoctestBlock] = []
-    for b in all_blocks:
-        if not b.has_modifier_ignore():
-            blocks.push(b)
+    val blocks = extract_visible_for_phase(file_path, "execute", profile_extraction)
 
     if blocks.len() == 0:
         return SdoctestFileResult(
@@ -563,10 +561,14 @@ pub fn print_sdoctest_list(files: [text], config: SdoctestConfig):
 
 fn print_sdoctest_list_profiled(files: [text], config: SdoctestConfig, profile_extraction: bool):
     print "SDoctest files:"
+    var total_files = 0
     var total_blocks = 0
 
     for file_path in files:
-        val blocks = extract_for_phase(file_path, "list", profile_extraction)
+        val blocks = extract_visible_for_phase(file_path, "list", profile_extraction)
+        if blocks.len() == 0:
+            continue
+        total_files = total_files + 1
         print "  {file_path} ({blocks.len()} blocks)"
         for block in blocks:
             val mod_str = format_modifiers(block)
@@ -574,7 +576,7 @@ fn print_sdoctest_list_profiled(files: [text], config: SdoctestConfig, profile_e
         total_blocks = total_blocks + blocks.len()
 
     print ""
-    print "Total: {files.len()} files, {total_blocks} code blocks"
+    print "Total: {total_files} files, {total_blocks} code blocks"
 
 pub fn format_modifiers(block: SdoctestBlock) -> text:
     var parts: [text] = []
