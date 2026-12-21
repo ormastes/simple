@@ -1,0 +1,152 @@
+# Bug: interpreter_bare_module_const_assign_resolves_foreign_const_2026-11-30
+#
+# Entry-file twin, explicit/glob import guards, defining-file diagnostic
+# attribution, and entry lowercase immutability preservation.
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{run_under_engine}
+use std.io_runtime.{write_file, mkdir_p, getpid}
+use std.nogc_sync_mut.io_runtime.{dir_remove}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+
+fn trim_trailing_seps(path: text) -> text:
+    var out = path.replace("\\", "/")
+    while out.len() > 1 and out.ends_with("/"):
+        out = out[0:out.len() - 1]
+    out
+
+fn pkg_a_source() -> text:
+    "val FOO_K = 10\npub fn a_get() -> i64:\n    FOO_K\n"
+
+fn pkg_bad_const_source() -> text:
+    "const BAD_K = 1\nBAD_K = 2\npub fn bad_get() -> i64:\n    BAD_K\n"
+
+fn pkg_bad_val_source() -> text:
+    "val BAD_VAL = 1\nBAD_VAL = 2\npub fn bad_val_get() -> i64:\n    BAD_VAL\n"
+
+fn run_bmc_probe(tag: text, extra_files: [(text, text)], main_src: text, engine: text) -> (text, text, i64):
+    val pid = getpid()
+    val tmp_base = trim_trailing_seps(get_temp_dir())
+    val root = tmp_base + "/bmc_entry_{tag}_{engine}_{pid}"
+    val _d = dir_remove(root, true)
+    val _p = mkdir_p(root + "/pkg")
+    val _a = write_file(root + "/pkg/a.spl", pkg_a_source())
+    for (rel_path, content) in extra_files:
+        val _f = write_file(root + "/" + rel_path, content)
+    val main_path = root + "/main.spl"
+    val _m = write_file(main_path, main_src)
+    val result = run_under_engine(main_path, engine)
+    val _c = dir_remove(root, true)
+    result
+
+describe "bare module-level const assignment entry twin and diagnostics":
+    it "allows entry-file bare ALL_CAPS twin without colliding with imported module val":
+        val main_src = 'use pkg.a.{a_get}' + "\nFOO_K = 1\nfn main() -> i64:\n    print \"a=\" + a_get().to_string() + \" e=\" + FOO_K.to_string()\n    0\n"
+        val (i_out, i_err, i_rc) = run_bmc_probe("entry_twin", [], main_src, "interpret")
+        expect(i_rc).to_equal(0)
+        expect(i_out).to_contain("a=10 e=1")
+        val (j_out, j_err, j_rc) = run_bmc_probe("entry_twin", [], main_src, "jit")
+        expect(j_rc).to_equal(0)
+        expect(j_out).to_contain("a=10 e=1")
+
+    it "rejects bare assignment to explicitly imported const in entry file":
+        val main_src = 'use pkg.a.{FOO_K}' + "\nFOO_K = 1\nfn main() -> i64:\n    print FOO_K\n    0\n"
+        val (out, err, rc) = run_bmc_probe("entry_explicit", [], main_src, "interpret")
+        expect(rc != 0).to_equal(true)
+        expect(out + err).to_contain("cannot assign to const 'FOO_K'")
+
+    it "rejects bare assignment to glob-imported const in entry file":
+        val main_src = "use pkg.a.*\nFOO_K = 1\nfn main() -> i64:\n    print FOO_K\n    0\n"
+        val (out, err, rc) = run_bmc_probe("entry_glob", [], main_src, "interpret")
+        expect(rc != 0).to_equal(true)
+        expect(out + err).to_contain("cannot assign to const 'FOO_K'")
+
+    it "rejects bare assignment to glob-imported const in imported module":
+        val b_src = "use pkg.a.*\nFOO_K = 1\npub fn b_get() -> i64:\n    FOO_K\n"
+        val main_src = 'use pkg.b.{b_get}' + "\nfn main() -> i64:\n    print b_get()\n    0\n"
+        val (out, err, rc) = run_bmc_probe("mod_glob", [("pkg/b.spl", b_src)], main_src, "interpret")
+        expect(rc != 0).to_equal(true)
+        expect(out + err).to_contain("cannot assign to const 'FOO_K'")
+
+    it "attributes same-module const and val reassignments to the defining file":
+        val main_const = 'use pkg.bad_const.{bad_get}' + "\nfn main() -> i64:\n    print bad_get()\n    0\n"
+        val (c_out, c_err, c_rc) = run_bmc_probe("diag_const", [("pkg/bad_const.spl", pkg_bad_const_source())], main_const, "interpret")
+        val c_all = c_out + c_err
+        expect(c_rc != 0).to_equal(true)
+        expect(c_all).to_contain("bad_const.spl:2:7")
+        expect(c_all).to_contain("cannot assign to const 'BAD_K'")
+        expect(c_all.contains("main.spl:2:7")).to_equal(false)
+
+        val main_val = 'use pkg.bad_val.{bad_val_get}' + "\nfn main() -> i64:\n    print bad_val_get()\n    0\n"
+        val (v_out, v_err, v_rc) = run_bmc_probe("diag_val", [("pkg/bad_val.spl", pkg_bad_val_source())], main_val, "interpret")
+        val v_all = v_out + v_err
+        expect(v_rc != 0).to_equal(true)
+        expect(v_all).to_contain("bad_val.spl:2:9")
+        expect(v_all).to_contain("cannot assign to const 'BAD_VAL'")
+        expect(v_all.contains("main.spl:2:9")).to_equal(false)
+
+    it "keeps entry lowercase bare reassignment failing the immutability check":
+        val main_src = "x = 1\nx = 2\nfn main() -> i64:\n    print x\n    0\n"
+        val (out, err, rc) = run_bmc_probe("entry_immut", [], main_src, "interpret")
+        expect(rc != 0).to_equal(true)
+        expect(out + err).to_contain("cannot reassign to immutable variable 'x'")
+
+    it "isolates entry lowercase bare assignment from foreign val and preserves immutability":
+        val a_val_src = "val x = 10\npub fn a_get() -> i64:\n    x\n"
+        val main_ok = 'use pkg.a_val.{a_get}' + "\nx = 1\nfn main() -> i64:\n    print \"a=\" + a_get().to_string() + \" e=\" + x.to_string()\n    0\n"
+        val (out_ok, err_ok, rc_ok) = run_bmc_probe("entry_lower_val_ok", [("pkg/a_val.spl", a_val_src)], main_ok, "interpret")
+        expect(rc_ok).to_equal(0)
+        expect(out_ok).to_contain("a=10 e=1")
+
+        val main_re = 'use pkg.a_val.{a_get}' + "\nx = 1\nx = 2\nfn main() -> i64:\n    print a_get()\n    0\n"
+        val (out_re, err_re, rc_re) = run_bmc_probe("entry_lower_val_re", [("pkg/a_val.spl", a_val_src)], main_re, "interpret")
+        expect(rc_re != 0).to_equal(true)
+        expect(out_re + err_re).to_contain("cannot reassign to immutable variable 'x'")
+
+    it "isolates entry lowercase bare assignment from foreign var and keeps foreign value intact":
+        val a_var_src = "var x = 10\npub fn a_get() -> i64:\n    x\n"
+        val main_ok = 'use pkg.a_var.{a_get}' + "\nx = 1\nfn main() -> i64:\n    print \"a=\" + a_get().to_string() + \" e=\" + x.to_string()\n    0\n"
+        val (out_ok, err_ok, rc_ok) = run_bmc_probe("entry_lower_var_ok", [("pkg/a_var.spl", a_var_src)], main_ok, "interpret")
+        expect(rc_ok).to_equal(0)
+        expect(out_ok).to_contain("a=10 e=1")
+
+        val main_re = 'use pkg.a_var.{a_get}' + "\nx = 1\nx = 2\nfn main() -> i64:\n    print a_get()\n    0\n"
+        val (out_re, err_re, rc_re) = run_bmc_probe("entry_lower_var_re", [("pkg/a_var.spl", a_var_src)], main_re, "interpret")
+        expect(rc_re != 0).to_equal(true)
+        expect(out_re + err_re).to_contain("cannot reassign to immutable variable 'x'")
+
+    it "isolates entry trailing-underscore bare assignment from foreign val and stays mutable":
+        val a_mut_src = "val x_ = 10\npub fn a_get() -> i64:\n    x_\n"
+        val main_src = 'use pkg.a_mut.{a_get}' + "\nx_ = 1\nx_ = 2\nfn main() -> i64:\n    print \"a=\" + a_get().to_string() + \" e=\" + x_.to_string()\n    0\n"
+        val (out, err, rc) = run_bmc_probe("entry_trail_val", [("pkg/a_mut.spl", a_mut_src)], main_src, "interpret")
+        expect(rc).to_equal(0)
+        expect(out).to_contain("a=10 e=2")
+
+    it "keeps entry trailing-underscore ALL_CAPS bare assignment mutable":
+        val main_src = "FOO_ = 1\nFOO_ = 2\nfn main() -> i64:\n    print \"FOO_=\" + FOO_.to_string()\n    0\n"
+        val (out, err, rc) = run_bmc_probe("entry_caps_trail", [], main_src, "interpret")
+        expect(rc).to_equal(0)
+        expect(out).to_contain("FOO_=2")
+
+    it "rejects bare assignment to bare-assigned const from glob-imported module":
+        val b_bare_src = "FOO_K = 10\npub fn b_get() -> i64:\n    FOO_K\n"
+        val main_src = "use pkg.b_bare.*\nFOO_K = 1\nfn main() -> i64:\n    print FOO_K\n    0\n"
+        val (out, err, rc) = run_bmc_probe("glob_bare_const", [("pkg/b_bare.spl", b_bare_src)], main_src, "interpret")
+        expect(rc != 0).to_equal(true)
+        expect(out + err).to_contain("cannot assign to const 'FOO_K'")
+
+    it "rejects bare assignment to lowercase val from glob-imported module":
+        val a_lower_src = "val x = 10\npub fn a_get() -> i64:\n    x\n"
+        val main_src = "use pkg.a_lower.*\nx = 1\nfn main() -> i64:\n    print x\n    0\n"
+        val (out, err, rc) = run_bmc_probe("glob_lower_val", [("pkg/a_lower.spl", a_lower_src)], main_src, "interpret")
+        expect(rc != 0).to_equal(true)
+        expect(out + err).to_contain("cannot assign to const 'x'")
+
+    it "keeps bare assignment to lowercase var from glob-imported module mutable":
+        val a_lower_var_src = "var x = 10\npub fn a_get() -> i64:\n    x\n"
+        val main_src = "use pkg.a_lower_var.*\nx = 1\nx = 2\nfn main() -> i64:\n    print \"a=\" + a_get().to_string() + \" e=\" + x.to_string()\n    0\n"
+        val (out, err, rc) = run_bmc_probe("glob_lower_var", [("pkg/a_lower_var.spl", a_lower_var_src)], main_src, "interpret")
+        expect(rc).to_equal(0)
+        # Pre-existing sync_flat_global writes to CURRENT_EXEC_MODULE (<entry>),
+        # not the foreign owner store; a=10 e=2 proves x stayed mutable and
+        # bypassed entry lowercase immutability isolation.
+        expect(out).to_contain("a=10 e=2")
