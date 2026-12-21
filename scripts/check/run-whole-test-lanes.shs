@@ -1023,6 +1023,36 @@ trace_queue_evidence_snapshot() (
     host_sha256_batch "$@"
 )
 
+# The guard and its Node modules run before the staged Git verifier can
+# validate them. Compare the actual bytes, independent of index flags and
+# clean filters. Keep the controller's own reader for the pin and projection.
+typed_queue_drivers_valid() (
+    set -- scripts/check/check-typed-queue-incremental.cjs \
+        scripts/check/check-typed-queue.shs scripts/check/git-input-verifier.cjs
+    if [ "${TYPED_QUEUE_LINUX_DELEGATED_CGROUP+x}" = x ]; then
+        set -- "$@" scripts/check/linux-delegated-capacity.cjs
+    fi
+    [ ! -L scripts ] && [ ! -L scripts/check ] || exit 1
+    for driver do
+        [ -f "$driver" ] && [ ! -L "$driver" ] && [ -s "$driver" ] || exit 1
+        case "$driver" in
+            scripts/check/check-typed-queue-incremental.cjs|scripts/check/git-input-verifier.cjs)
+                reader="$DEFAULT_ROOT/$driver"
+                [ -f "$reader" ] && [ ! -L "$reader" ] && cmp -s "$driver" "$reader" || exit 1 ;;
+        esac
+    done
+    # Keep the fixed path list in Git tree order. hash-object reads the
+    # working files directly, including skip-worktree and assume-unchanged.
+    entries=$(git ls-tree "$SOURCE_COMMIT" -- "$@") || exit 1
+    expected=$(printf '%s\n' "$entries" | LC_ALL=C awk -v count="$#" '
+        $1 !~ /^100(644|755)$/ || $2 != "blob" || NF != 4 { exit 1 }
+        { print $3 }
+        END { if (NR != count) exit 1 }
+    ') || exit 1
+    observed=$(git hash-object --no-filters -- "$@") || exit 1
+    [ "$observed" = "$expected" ]
+)
+
 # Bind the candidate to this checkout, independent of a caller's Git context.
 reference_checkout_valid() (
     unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
@@ -1031,11 +1061,10 @@ reference_checkout_valid() (
         echo "ERROR — focused checkout HEAD must match --source-commit" >&2
         exit 1
     }
-    set --
+    _ref_root=$(git rev-parse --show-toplevel) || exit 1
+    _ref_root=$(CDPATH= cd -- "$_ref_root" && pwd -P) || exit 1
+    [ "$(pwd -P)" = "$_ref_root" ] || exit 1
     if [ "$LANGUAGE_REFERENCE" -eq 1 ]; then
-        _ref_root=$(git rev-parse --show-toplevel) || exit 1
-        _ref_root=$(CDPATH= cd -- "$_ref_root" && pwd -P) || exit 1
-        [ "$(pwd -P)" = "$_ref_root" ] || exit 1
         # The runner consumes these files and expands imports below src/.
         _ref_entries=$(git -c core.fsmonitor=false ls-files -v --error-unmatch -- \
             src config/sdoctest.sdn config/simple.test.sdn \
@@ -1049,8 +1078,11 @@ reference_checkout_valid() (
             echo "ERROR — focused checkout has an unverifiable Markdown input: $_ref_unchecked" >&2
             exit 1
         fi
-        set -- -c core.fsmonitor=false -c core.ignoreStat=false -c core.trustctime=true -c core.checkStat=default
+    elif [ "$LANE" = typed-queue ] && ! typed_queue_drivers_valid; then
+        echo "ERROR — focused checkout has missing or mismatched typed queue drivers" >&2
+        exit 1
     fi
+    set -- -c core.fsmonitor=false -c core.ignoreStat=false -c core.trustctime=true -c core.checkStat=default
     _ref_changes=$(git "$@" status --porcelain --untracked-files=normal --ignore-submodules=none) || exit 1
     [ -z "$_ref_changes" ] || {
         echo "ERROR — focused checkout has tracked or untracked changes" >&2
@@ -1074,7 +1106,7 @@ run_lanes() {
             return 2 ;;
     esac
 
-    if [ "$LANGUAGE_REFERENCE" -eq 1 ]; then
+    if [ "$LANGUAGE_REFERENCE" -eq 1 ] || [ "$LANE" = typed-queue ]; then
         _rl_git_vars=$(git rev-parse --local-env-vars) || {
             write_blocked_receipts "$_rl_lane" "$_rl_mode" "$_rl_out" "cannot isolate focused checkout Git inputs"
             return 2
@@ -1083,6 +1115,8 @@ run_lanes() {
             unset "$_rl_git_var"
         done
         export GIT_NO_REPLACE_OBJECTS=1
+    fi
+    if [ "$LANGUAGE_REFERENCE" -eq 1 ]; then
         _rl_lane=md-language-reference
         _rl_list="doc/07_guide/quick_reference/syntax_quick_reference.md
                   doc/07_guide/language/syntax.md
@@ -2028,6 +2062,14 @@ EOF
     # A clean reference tree and a stamped CLI probe let the controls prove
     # that bad manager roles stop before any compiler invocation.
     : > "$_st_ref_root/doc/07_guide/language/syntax.md"
+    mkdir -p "$_st_ref_root/scripts/check" || exit 2
+    for _st_driver in check-typed-queue.shs check-typed-queue-incremental.cjs git-input-verifier.cjs linux-delegated-capacity.cjs; do
+        cp "$SCRIPT_DIR/$_st_driver" "$_st_ref_root/scripts/check/" || exit 2
+    done
+    git -C "$_st_ref_root" add scripts/check &&
+        git -C "$_st_ref_root" -c core.hooksPath=/dev/null -c user.name=Fixture \
+            -c user.email=fixture@example.invalid commit -q --no-gpg-sign -m "Queue driver fixture" || exit 2
+    _st_ref_commit=$(git -C "$_st_ref_root" rev-parse HEAD) || exit 2
     _st_manager="$_st_dir/manager images"
     _st_cli_probe="$_st_dir/p4_pkg/bin/simple_probe"
     _st_cli_marker="$_st_dir/typed-queue-cli-probe"
@@ -2079,7 +2121,28 @@ EOF
             st_expect_rc "$_st_label-cli-uninvoked" 1 test -e "$_st_cli_marker"
         done
     done
-    st_expect_rc "typed-queue-usable-roles-reach-cli" 2 st_typed_queue_preflight "$_st_dir/out_typed_cli_probe"
+    for _st_flag in assume-unchanged skip-worktree; do
+        _st_driver=scripts/check/check-typed-queue.shs
+        git -C "$_st_ref_root" update-index "--$_st_flag" -- "$_st_driver" || exit 2
+        printf '\n# changed after checkout\n' >> "$_st_ref_root/$_st_driver"
+        _st_role_out="$_st_dir/typed-queue-$_st_flag"
+        st_expect_rc "typed-queue-hidden-$_st_flag" 2 st_typed_queue_preflight "$_st_role_out"
+        st_expect_grep "typed-queue-hidden-$_st_flag-reason" "$_st_dir/last.err" "mismatched typed queue drivers"
+        st_expect_grep "typed-queue-hidden-$_st_flag-zero" "$_st_role_out/typed-queue.sdn" "executed: 0"
+        st_expect_rc "typed-queue-hidden-$_st_flag-no-cli" 1 test -e "$_st_cli_marker"
+        cp "$DEFAULT_ROOT/$_st_driver" "$_st_ref_root/$_st_driver" || exit 2
+        git -C "$_st_ref_root" update-index "--no-$_st_flag" -- "$_st_driver" || exit 2
+    done
+    # A different controller checkout must supply exactly the same reader.
+    cp "$SCRIPT_DIR/check-typed-queue-incremental.cjs" "$SCRIPT_DIR/git-input-verifier.cjs" "$_st_scripts/check/" || exit 2
+    printf '\n// stale reader\n' >> "$_st_scripts/check/git-input-verifier.cjs"
+    _st_self="$_st_scripts/check/run-whole-test-lanes.shs" \
+        st_expect_rc "typed-queue-split-stale" 2 st_typed_queue_preflight "$_st_dir/out_typed_stale"
+    st_expect_grep "typed-queue-split-stale-reason" "$_st_dir/last.err" "mismatched typed queue drivers"
+    st_expect_rc "typed-queue-split-stale-no-cli" 1 test -e "$_st_cli_marker"
+    GIT_DIR="$_st_dir/not-a-repository" GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.worktree \
+        GIT_CONFIG_VALUE_0="$_st_dir/repo_no_00" \
+        st_expect_rc "typed-queue-usable-roles-reach-cli" 2 st_typed_queue_preflight "$_st_dir/out_typed_cli_probe"
     st_expect_grep "typed-queue-cli-probe-observed" "$_st_cli_marker" "probe args: --version"
     st_expect_grep "typed-queue-cli-probe-refusal" "$_st_dir/last.err" "compiler --version failed (rc=42)"
 
