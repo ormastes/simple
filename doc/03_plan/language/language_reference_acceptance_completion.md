@@ -966,6 +966,24 @@ This is direct debug-module and RV32 hart RTL simulation with a deterministic
 instruction fixture. The integrated raw TAP, debugger clients, board, and
 firmware each have separate qualification scope.
 
+### Linux RISC-V debug System Bus Access RTL simulation
+
+The stock `tb_sba` fixture at
+`941f11bc56697938409922001af1bf1b3ae734ab` drove the production
+DMI bus and debug-module RTL against a System Bus Access memory
+model. It verified 64-bit reads, isolated 32-bit writes, address
+increments, read-on-data, and sticky errors with write-one-to-clear
+recovery. A write attempted during a busy read was dropped, and
+the fixture verified that the read and memory were unchanged.
+
+All six SBA checkpoints passed. GHDL finished at simulated
+2,675 ns with exit 0. Analysis, elaboration and simulation took
+1.88 s wall time and 12,308 KiB peak RSS. Serial TAP framing,
+debugger clients, physical boards and firmware require separate
+qualification.
+
+[Stage 5 SBA replay and raw outputs](../../08_tracking/evidence/langref_riscv_sba_rtl_2026-12-21.md)
+
 ### Windows tiny RV32 BRAM and ramdisk simulation
 
 The tiny BRAM SoC gate ran on Windows x86-64 with GHDL 5.1.1 mcode
