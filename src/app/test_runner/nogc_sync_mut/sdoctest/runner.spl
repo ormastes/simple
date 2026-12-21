@@ -5,9 +5,10 @@
 
 use std.nogc_sync_mut.io.file_ops.{file_read, file_exists, file_size}
 use app.test_runner.nogc_sync_mut.doctest_child_execution.{execute_doctest_child_v1}
-use std.nogc_sync_mut.io.env_ops.{env_set, env_get}
+use std.nogc_sync_mut.io.env_ops.{env_set, env_get, env_unset}
+use std.nogc_sync_mut.io_runtime.{env_get_nullable}
 use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros, time_now_nanos}
-use std.nogc_sync_mut.io.process_ops.{eprint}
+use std.nogc_sync_mut.io.process_ops.{eprint, SIMPLE_TEST_CHILD_ENV_EXPLICIT_ENV}
 use app.test_runner.nogc_sync_mut.string_interner.{escape_sdn_string}
 use std.sffi.cli_args.{cli_get_args}
 use app.test_runner.nogc_sync_mut.test_executor_parsing.{find_simple_binary}
@@ -353,10 +354,53 @@ pub fn run_sdoctest_block(block: SdoctestBlock, config: SdoctestConfig, default_
 
     # Resolve environment
     val env_name = if block.get_env_name() != "": block.get_env_name() else: default_env_name
-    val timeout = find_env_timeout(config, env_name)
     val env_vars = find_env_vars(config, env_name)
+    if env_vars.len() == 0:
+        return run_sdoctest_configured_block(block, config, env_name, options, preamble)
+
+    # SDoctest invokes blocks serially in this process. Keep the selected
+    # profile active for compiler admission and both child routes.
+    val pin_record = env_get_nullable(SIMPLE_TEST_CHILD_ENV_EXPLICIT_ENV)
+    var saved: [(text, text?)] = []
+    # Snapshot before applying any values. Two differently cased keys may
+    # refer to one Windows environment variable.
+    for (key, _) in env_vars:
+        saved.push((key, env_get_nullable(key)))
+    var failed_key: text? = None
     for (k, v) in env_vars:
-        env_set(k, v)
+        if not env_set(k, v):
+            failed_key = Some(k)
+            break
+
+    val result = if val key = failed_key:
+        BlockResult(block: block, status: BlockStatus.Error, duration_ms: 0,
+            stdout: "", stderr: "", error: "doctest: cannot apply environment variable {key}")
+    else:
+        run_sdoctest_configured_block(block, config, env_name, options, preamble)
+
+    var restored = true
+    for (key, previous) in saved:
+        if not restore_sdoctest_env_value(key, previous):
+            restored = false
+    # Restoring mode values above can mark them as explicit overrides.
+    if not restore_sdoctest_env_value(SIMPLE_TEST_CHILD_ENV_EXPLICIT_ENV, pin_record):
+        restored = false
+    if not restored:
+        return BlockResult(block: block, status: BlockStatus.Error,
+            duration_ms: result.duration_ms, stdout: result.stdout, stderr: result.stderr,
+            error: "doctest: cannot restore the environment after applying a profile")
+    result
+
+fn restore_sdoctest_env_value(key: text, previous: text?) -> bool:
+    if env_get_nullable(key) == previous:
+        return true
+    if val value = previous:
+        return env_set(key, value)
+    env_unset(key)
+
+fn run_sdoctest_configured_block(block: SdoctestBlock, config: SdoctestConfig,
+        env_name: text, options: TestOptions, preamble: text) -> BlockResult:
+    val timeout = find_env_timeout(config, env_name)
 
     # Build code with init script and preamble prepended
     val code = build_temp_code(block, config, preamble)
