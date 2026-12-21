@@ -432,12 +432,18 @@ val raw_template = r"""C:\temp\{name}"""
 
 ### Typed String Literals
 
-```text
-val config = "/etc/config.json"_file
-val server = "192.168.1.1"_ip
-val api = "https://api.example.com"_http
-val endpoint = "127.0.0.1:8080"_sock
-val pattern = "[a-z]+"_re           # Regex
+The checked text pilot registers `_ip`, `_ipv4`, `_ipv6`, and `_file`. Other
+text suffixes require registration.
+
+This interpreter example reads the first and last octets of an IPv4 address.
+[Checked text literal SSpec](../../../test/03_system/language/policy/checked_text_literals_spec.spl)
+
+```sdoctest:tag=example-checked-ipv4-literal
+>>> val address = "10.0.0.1"_ipv4
+>>> print address.octets[0]
+10
+>>> print address.octets[3]
+1
 ```
 
 ### Lazy System Path Templates
