@@ -10,6 +10,7 @@ missing database, and never writes the file. Audience: maintainers of the
 use std.spec.{describe, it, expect, step}
 use std.database.test_extended.database.{TestDatabaseExtended}
 use std.database.test_extended.{TestRunCount}
+use std.database.core.{SdnTable}
 use app.test_runner.nogc_sync_mut.test_db_compat.{RunnerTestDb}
 use std.nogc_sync_mut.io.file_ops.{file_exists, file_read, file_modified_time}
 use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
@@ -18,9 +19,12 @@ use std.common.traceability.run_plan.{TraceRunPlan, TracePlannedCase}
 use std.common.traceability.model.*
 use std.common.traceability.sidecar_v1.{TraceSidecarReferenceV1}
 use std.common.traceability.test_query.{TestQueryErrorKind, TestLevel, TestPlannedCaseId, TestPlannedCaseIdentity,
-    TestAttemptIdentity, TestQueryStatus, TestQualification, TestEvidenceProvenance}
+    TestAttemptIdentity, TestQueryStatus, TestQualification, TestEvidenceProvenance,
+    TestQuery, TestCaseKey, TestCasePath, TestCaseName, TestRunId, TestQueryLimit, TestQueryTruncation}
 use app.test_runner_new.test_query_cli.{TestDbFilePath, open_test_db_read_only}
 use app.traceability.query_evidence_testdb_v1.{trace_testdb_passing_evidence_v1, trace_testdb_observations_v1}
+use app.traceability.query_options_v1.{trace_query_options_parse_v1}
+use app.traceability.query_snapshot_v1.{trace_query_build_snapshot_v1}
 use std.common.traceability.envelope_types_v1.*
 
 val SCRATCH_DIR = "target/trace-evidence-testdb-spec"
@@ -36,11 +40,11 @@ fn _sidecar() -> [TraceSidecarReferenceV1]:
     [TraceSidecarReferenceV1(source_kind: "annotation", from_id: "req:side", relation: "verified_by",
         path: "test/a_spec.spl", locator: "header", authority: "annotation-claim")]
 
-fn _plan(run_id: text, subject: text, include_pending: bool = false) -> TraceRunPlan:
-    var cases = [TracePlannedCase(case_id: "case-adds", test_path: "test/a_spec.spl", case_name: "adds",
+fn _plan(run_id: text, subject: text, include_pending: bool = false, path: text = "test/a_spec.spl") -> TraceRunPlan:
+    var cases = [TracePlannedCase(case_id: "case-adds", test_path: path, case_name: "adds",
         test_definition_id: "def-adds", lane_id: "lane")]
     if include_pending:
-        cases.push(TracePlannedCase(case_id: "case-pending", test_path: "test/a_spec.spl", case_name: "pending",
+        cases.push(TracePlannedCase(case_id: "case-pending", test_path: path, case_name: "pending",
             test_definition_id: "def-pending", lane_id: "lane"))
     TraceRunPlan(run_id: run_id, subject_id: subject, configuration_id: "cfg", expectation_id: "exp", binary_id: "bin",
         cases: cases)
@@ -120,6 +124,85 @@ describe "trace evidence from a TestDB file":
         owner = _record_run(owner, "snapshot:one", "passed")
         _save(owner)
         expect(_ids(path, "snapshot:one")).to_equal(["req:side"])
+        dir_remove_all(SCRATCH_DIR)
+
+    it "keeps late history on another captured revision out of current evidence pagination":
+        step("capture both immutable selections through the trace query owner")
+        val case_path = "test/01_unit/app/traceability/query_evidence_testdb_spec.spl"
+        val older_options = trace_query_options_parse_v1(["list", "features", "--snapshot=git:HEAD~1",
+            "--bug-db=none", "--path=" + case_path]).unwrap()
+        val current_options = trace_query_options_parse_v1(["list", "features", "--snapshot=git:HEAD",
+            "--bug-db=none", "--path=" + case_path]).unwrap()
+        val older = trace_query_build_snapshot_v1(older_options).unwrap()
+        val current = trace_query_build_snapshot_v1(current_options).unwrap()
+        expect(older.graph.subject.snapshot_id == current.graph.subject.snapshot_id).to_be(false)
+        expect(older.graph.subject.revision_id == current.graph.subject.revision_id).to_be(false)
+        val index_options = trace_query_options_parse_v1(["list", "features", "--snapshot=index",
+            "--bug-db=none", "--path=" + case_path]).unwrap()
+        val without_runs = trace_query_build_snapshot_v1(index_options).unwrap()
+        expect(without_runs.graph.subject.snapshot_id == older.graph.subject.snapshot_id).to_be(false)
+        expect(without_runs.graph.subject.snapshot_id == current.graph.subject.snapshot_id).to_be(false)
+        val path = _fresh("late-revision.sdn")
+        val db_path = TestDbFilePath(value: path)
+        var owner = RunnerTestDb(db: TestDatabaseExtended.create(path), current_run_id: "")
+        val older_run = owner.start_run()
+        expect(owner.db.record_trace_run_plan(_plan(older_run, older.graph.subject.snapshot_id, false, case_path)).is_ok()).to_be(true)
+        val current_run = owner.start_run()
+        expect(owner.db.record_trace_run_plan(_plan(current_run, current.graph.subject.snapshot_id, false, case_path)).is_ok()).to_be(true)
+        expect(owner.db.record_trace_case_events(current_run, case_path, [
+            TraceCaseEvent("adds", "started", "not_finished"), TraceCaseEvent("adds", "finished", "failed")
+        ]).is_ok()).to_be(true)
+        _save(owner)
+        val before = trace_testdb_passing_evidence_v1(db_path, current.graph, current.sidecar_references).unwrap()
+        expect(before.len()).to_equal(0)
+
+        step("deliver a bounded page overflow for the earlier frozen run after the switch")
+        var late_events: [TraceCaseEvent] = []
+        for _attempt in 0..1001:
+            late_events.push(TraceCaseEvent("adds", "started", "not_finished"))
+            late_events.push(TraceCaseEvent("adds", "finished", "failed"))
+        expect(owner.db.record_trace_case_events(older_run, case_path, late_events).is_ok()).to_be(true)
+        owner.complete_run(older_run, TestRunCount(value: 1), TestRunCount(value: 0),
+            TestRunCount(value: 1), TestRunCount(value: 0))
+        _save(owner)
+        val bytes_after_late = file_read(path)
+        val after = trace_testdb_passing_evidence_v1(db_path, current.graph, current.sidecar_references).unwrap()
+        expect(after.len()).to_equal(before.len())
+        expect(file_read(path)).to_equal(bytes_after_late)
+
+        step("keep the same-subject limit and leave the older attempts individually queryable")
+        val older_result = trace_testdb_passing_evidence_v1(db_path, older.graph, older.sidecar_references)
+        match older_result:
+            case Ok(_): fail("older selection crossed its own page bound")
+            case Err(error):
+                expect(error.kind).to_equal(TestQueryErrorKind.StoreUnreadable)
+                expect(error.detail).to_contain("attempt rows truncated")
+                expect(error.detail).to_contain(older_run)
+        val persisted = open_test_db_read_only(db_path).unwrap()
+        val history_query = TestQuery(case_key: TestCaseKey(path: TestCasePath(value: case_path),
+            name: TestCaseName(value: "adds")), run_id: Some(TestRunId(value: older_run)),
+            limit: TestQueryLimit(value: 1000), cursor: None)
+        val page = persisted.query_case_attempts(history_query).unwrap()
+        expect(page.rows.len()).to_equal(1000)
+        match page.truncation:
+            case TestQueryTruncation.Complete: fail("late history has no continuation")
+            case TestQueryTruncation.Truncated(next):
+                val tail = persisted.query_case_attempts(TestQuery(..history_query, cursor: Some(next))).unwrap()
+                expect(tail.rows.len()).to_equal(1)
+                expect(tail.rows[0].run_id.value).to_equal(older_run)
+
+        step("reject a malformed shared event table including for a snapshot with no matching runs")
+        val empty = trace_testdb_passing_evidence_v1(db_path, without_runs.graph, without_runs.sidecar_references).unwrap()
+        expect(empty.len()).to_equal(0)
+        owner.db.db.set_table("trace_case_events", SdnTable.new("trace_case_events", ["bogus"]))
+        _save(owner)
+        for selection in [current, without_runs]:
+            val malformed = trace_testdb_passing_evidence_v1(db_path, selection.graph, selection.sidecar_references)
+            match malformed:
+                case Ok(_): fail("snapshot filtering bypassed shared event-table validation")
+                case Err(error):
+                    expect(error.kind).to_equal(TestQueryErrorKind.StoreUnreadable)
+                    expect(error.detail).to_contain("trace event")
         dir_remove_all(SCRATCH_DIR)
 
     it "does not verify when a frozen plan includes a case with no attempt rows":

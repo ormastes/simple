@@ -8,10 +8,11 @@ use std.common.traceability.trace_ids_v1.{TraceSnapshotIdV1}
 use std.common.traceability.query_status_v1.{TracePassingEvidenceV1}
 use std.common.traceability.passing_evidence_v1.{TraceRunOrderV1, TraceAttemptObservationV1,
     trace_passing_evidence_from_attempts_v1}
+use std.common.traceability.case_events.{TraceCaseEvent}
 use std.common.traceability.test_query.{TestCasePath, TestCaseName, TestCaseKey, TestRunId, TestQueryLimit,
     TestQuery, TestQueryTruncation, TestQueryError, TestQueryErrorKind, TestQueryRow,
     TestPlannedCaseId, TestPlannedCaseIdentity, TestAttemptIdentity, TestQueryStatus,
-    TestQualification, TestEvidenceProvenance, test_level_of_path}
+    TestQualification, TestEvidenceProvenance, test_level_of_path, project_run_case_rows, paginate_test_query_rows}
 use app.test_runner.nogc_sync_mut.test_db_compat.{RunnerTestDb}
 use app.test_runner_new.test_query_cli.{TestDbFilePath, open_test_db_read_only}
 
@@ -47,24 +48,38 @@ fn _store_error(detail: text) -> TestQueryError:
 
 # One observation per attempt row and a nonpassing pending marker for every
 # frozen planned case with no rows. Runs without a plan contribute nothing.
-pub fn trace_testdb_observations_v1(owner: RunnerTestDb) -> Result<[TraceAttemptObservationV1], TestQueryError>:
+fn trace_testdb_observations_for_subject_v1(owner: RunnerTestDb,
+    subject: TraceSnapshotIdV1?) -> Result<[TraceAttemptObservationV1], TestQueryError>:
+    val plans = match owner.db.validated_trace_plans(""):
+        case Ok(found): found
+        case Err(reason): return Err(_store_error(reason))
     var out: [TraceAttemptObservationV1] = []
     val runs = _runs_in_start_order(owner)
+    var selected: Dict<text, bool> = {}
+    for run in runs:
+        if val plan = plans.get(run.run_id):
+            if subject.is_none() or plan.subject_id == subject.unwrap().value:
+                selected[run.run_id] = true
+    # The store decoder validates shared event/fact tables even when no run
+    # belongs to the selected subject. Only retained events are paginated.
+    val events = match owner.db.selected_trace_events(selected):
+        case Ok(found): found
+        case Err(reason): return Err(_store_error(reason))
+    val empty_by_path: Dict<text, [TraceCaseEvent]> = {}
     for rank in 0..runs.len():
         val run_id = runs[rank].run_id
-        val plan = match owner.db.get_trace_run_plan(run_id):
-            case Ok(found): found
-            case Err(reason): return Err(_store_error(reason))
-        if plan.is_none():
+        if not selected.contains_key(run_id):
             continue
-        val frozen = plan.unwrap()
+        val frozen = plans[run_id]
+        val events_by_path = events.get(run_id) ?? empty_by_path
         for item in frozen.cases:
             val query = TestQuery(case_key: TestCaseKey(path: TestCasePath(value: item.test_path),
                 name: TestCaseName(value: item.case_name)), run_id: Some(TestRunId(value: run_id)),
                 limit: TestQueryLimit(value: 1000), cursor: None)
-            val page = match owner.query_case_attempts(query):
-                case Ok(found): found
-                case Err(error): return Err(error)
+            val planned = TestPlannedCaseIdentity.Recorded(id: TestPlannedCaseId(value: item.case_id))
+            val case_events = events_by_path.get(item.test_path) ?? []
+            val rows = project_run_case_rows(query.case_key, TestRunId(value: run_id), planned, case_events)
+            val page = paginate_test_query_rows(rows, query)?
             match page.truncation:
                 case TestQueryTruncation.Truncated(_):
                     return Err(_store_error("attempt rows truncated for " + item.test_path + " in run " + run_id))
@@ -74,7 +89,7 @@ pub fn trace_testdb_observations_v1(owner: RunnerTestDb) -> Result<[TraceAttempt
                 # both the recorded case identity and absent attempt explicit.
                 val pending = TestQueryRow(case_key: query.case_key, level: test_level_of_path(query.case_key.path),
                     run_id: TestRunId(value: run_id),
-                    planned_case: TestPlannedCaseIdentity.Recorded(id: TestPlannedCaseId(value: item.case_id)),
+                    planned_case: planned,
                     attempt: TestAttemptIdentity.Missing, status: TestQueryStatus.Pending,
                     qualification: TestQualification.NotPass, provenance: TestEvidenceProvenance.UnverifiedFrameworkObservation)
                 out.push(TraceAttemptObservationV1(snapshot: TraceSnapshotIdV1(value: frozen.subject_id),
@@ -84,8 +99,12 @@ pub fn trace_testdb_observations_v1(owner: RunnerTestDb) -> Result<[TraceAttempt
                     run_order: TraceRunOrderV1(value: rank), row: row))
     Ok(out)
 
+pub fn trace_testdb_observations_v1(owner: RunnerTestDb) -> Result<[TraceAttemptObservationV1], TestQueryError>:
+    trace_testdb_observations_for_subject_v1(owner, None)
+
 pub fn trace_testdb_passing_evidence_v1(path: TestDbFilePath, graph: TraceGraph,
     sidecar: [TraceSidecarReferenceV1]) -> Result<[TracePassingEvidenceV1], TestQueryError>:
     val owner = open_test_db_read_only(path)?
-    val observations = trace_testdb_observations_v1(owner)?
+    val observations = trace_testdb_observations_for_subject_v1(owner,
+        Some(TraceSnapshotIdV1(value: graph.subject.snapshot_id)))?
     Ok(trace_passing_evidence_from_attempts_v1(graph, sidecar, observations))
