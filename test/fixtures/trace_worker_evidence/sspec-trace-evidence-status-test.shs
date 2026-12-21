@@ -1,0 +1,58 @@
+#!/bin/sh
+# Exercise the process boundary using a shell double for the Simple CLI.
+set -eu
+root=$(CDPATH= cd -- "$(dirname "$0")/../../.." && pwd -P)
+gate=$root/scripts/check/check-sspec-trace-evidence.shs
+if [ "$#" -eq 1 ]; then gate=$1; fi
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/sspec-trace-status.XXXXXXXX")
+trap 'rm -rf -- "$tmp"' EXIT
+
+cli=$tmp/cli
+cat > "$cli" <<'MOCK'
+#!/bin/sh
+set -eu
+[ "$#" -eq 3 ] && [ "$1" = run ] && [ "$3" = --mode=interpreter ] || exit 30
+case "$2" in
+    test/fixtures/trace_worker_evidence/framework.spl)
+        [ "$SIMPLE_TRACE_CASE_EVENTS" = 1 ] || exit 31
+        printf 'simple-bdd-v1\n1\n1\n' >"$SIMPLE_TEST_RESULT_FILE"
+        exit "$FIXTURE_PRODUCER_STATUS"
+        ;;
+    test/fixtures/trace_worker_evidence/check.spl)
+        : >"$FIXTURE_READER_CALLED"
+        printf 'simple-bdd-v1\n1\n1\n' | cmp -s - "$SSPEC_DIAGNOSTIC_RESULT" || exit 32
+        case "$FIXTURE_READER_MODE" in
+            complete) printf 'TRACE_WORKER_EVIDENCE_OK\n' ;;
+            no-marker) printf 'mock reader omitted its marker\n' ;;
+            failed) printf 'mock reader failed\n' >&2; exit 3 ;;
+        esac
+        ;;
+    *) exit 33 ;;
+esac
+MOCK
+chmod +x "$cli"
+
+check_case() {
+    label=$1 producer=$2 reader=$3 expected=$4 reader_called=$5 message=$6
+    log=$tmp/$label.log
+    marker=$tmp/$label.reader
+    status=0
+    FIXTURE_PRODUCER_STATUS="$producer" FIXTURE_READER_MODE="$reader" FIXTURE_READER_CALLED="$marker" \
+        sh "$gate" "$cli" >"$log" 2>&1 || status=$?
+    if [ "$status" -ne "$expected" ] ||
+        { [ "$reader_called" = yes ] && [ ! -f "$marker" ]; } ||
+        { [ "$reader_called" = no ] && [ -e "$marker" ]; } ||
+        ! grep -Fq -- "$message" "$log"; then
+        printf '%s\n' "FAIL $label: exit $status, expected $expected, expected reader_called=$reader_called" >&2
+        cat "$log" >&2
+        return 1
+    fi
+    printf '%s\n' "ok $label (exit=$status)"
+}
+
+check_case contradictory-exit-zero 0 complete 1 no 'producer exited 0; expected 1'
+check_case expected-producer-failure 1 complete 0 yes 'PASS - SSpec events match'
+check_case unexpected-producer-error 2 complete 2 no 'producer exited 2; expected 1'
+check_case absent-reader-marker 1 no-marker 1 yes 'mock reader omitted its marker'
+check_case reader-error 1 failed 1 yes 'mock reader failed'
+printf '%s\n' 'PASS - 5 SSpec shell process controls (mock CLI only)'
