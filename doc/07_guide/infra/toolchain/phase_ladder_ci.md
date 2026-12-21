@@ -73,6 +73,17 @@ and validation code. The recorded producer revision supplies the source,
 licenses, fonts and other package data. Access follows repository Actions
 permissions. The job creates only an Actions artifact.
 
+On protected `main` or `release/1.0.0`, a private fresh Linux x86_64 first
+attempt can set `recover_rung2_cache_run` to one completed prior run on that
+same branch. Set `commit` to the exact source of the prior run's Phase 1
+receipt. Rung 1 still rebuilds the producer in the new run. Rung 2 verifies both
+Phase 1 source receipts, the prior workflow and attempt, the successful prior
+rung 2 cache save, and the exact cache key for the current compiler inputs.
+Recovery requires an exact hit at the usual cache path. A missing, ambiguous or
+mismatched cache stops that recovery. The native file worker still validates
+each restored cache hit, and compiler artifacts and admission receipts come
+from the new run.
+
 Dispatch Whole Test Lanes on the candidate ref to use this handoff. Pass the
 Phase Ladder run ID as `actions_producer_run`, set `actions_producer_attempt`
 to `1`, and supply the exact `actions_producer_workflow_sha` and
