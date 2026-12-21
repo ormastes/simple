@@ -8,7 +8,7 @@
  *
  * Evidence it prints (each is a discriminating check, not decoration):
  *   - c-start      : crt0 reached C with a working stack
- *   - bss-zeroed   : crt0 really zeroed .bss
+ *   - bss-zeroed   : .bss reads as zero at C entry (RAM may start zeroed)
  *   - data-ok      : .data was loaded (fw_payload carried the whole image)
  *   - rodata-ok    : an ABSOLUTE rodata pointer works — the image executes
  *                    at its link address 0x80200000
@@ -38,12 +38,14 @@ static void puts_(const char *s) {
     putc_('\n');
 }
 
-static u8 bss_probe[64];               /* .bss  — must be zero */
-static u32 data_probe = 0x51D0BEEF;    /* .data — must survive load */
+/* Read the loaded image at runtime. Clang can otherwise fold all three
+ * checks at -O1, even removing the .bss and .data objects entirely. */
+static volatile u8 bss_probe[64];
+static volatile u32 data_probe = 0x51D0BEEF;
 static const char rodata_msg[] = "[probe] rodata-ok";
 /* Absolute pointer into .rodata: only prints sanely if we run at the link
  * address. */
-static const char *const rodata_ptr = rodata_msg;
+static const char *volatile rodata_ptr = rodata_msg;
 
 struct sbiret { long error; long value; };
 static struct sbiret sbi_call(long eid, long fid, long a0v, long a1v) {
@@ -60,23 +62,25 @@ void boot_entry(u64 hartid, u64 dtb) {
     (void)hartid;
     puts_("[probe] rv64 c-start");
 
-    int zeroed = 1;
     for (unsigned i = 0; i < sizeof bss_probe; i++)
-        if (bss_probe[i] != 0) zeroed = 0;
-    if (zeroed) puts_("[probe] bss-zeroed");
+        if (bss_probe[i] != 0) return;
+    puts_("[probe] bss-zeroed");
 
-    if (data_probe == 0x51D0BEEF) puts_("[probe] data-ok");
+    if (data_probe != 0x51D0BEEF) return;
+    puts_("[probe] data-ok");
 
-    puts_(rodata_ptr);
+    const char *msg = rodata_ptr;
+    if (msg != rodata_msg) return;
+    puts_(msg);
 
-    if (dtb != 0) {
-        const volatile u8 *f = (const volatile u8 *)dtb;
-        if (f[0] == 0xd0 && f[1] == 0x0d && f[2] == 0xfe && f[3] == 0xed)
-            puts_("[probe] dtb-ok");
-    }
+    if (dtb == 0) return;
+    const volatile u8 *f = (const volatile u8 *)dtb;
+    if (f[0] != 0xd0 || f[1] != 0x0d || f[2] != 0xfe || f[3] != 0xed) return;
+    puts_("[probe] dtb-ok");
 
     struct sbiret v = sbi_call(0x10, 0, 0, 0); /* base: get_spec_version */
-    if (v.error == 0 && v.value > 0) puts_("[probe] sbi-ok");
+    if (v.error != 0 || v.value <= 0) return;
+    puts_("[probe] sbi-ok");
 
     puts_("[probe] SIMPLEOS-RV64-REALFW-BOOT-OK");
 }

@@ -135,6 +135,9 @@ val BROWSER_DOM_CALLABLE_LISTENER_MAX: i32 = 4096
 val BROWSER_DOM_BRIDGE_MAX_PLAN_BYTES: i64 = 64 * 1024 * 1024
 val BROWSER_DOM_BRIDGE_OVERSIZE = "\u0000simple-dom-oversize"
 val BROWSER_HISTORY_MAX_ENTRIES: i32 = 64
+# Pending traversal "delta" meaning history.go(0): reload the current entry.
+# Never a real delta: |delta| < BROWSER_HISTORY_MAX_ENTRIES.
+val BROWSER_HISTORY_RELOAD_DELTA: i32 = 4096
 val BROWSER_WARNING_MAX_ENTRIES: i64 = 128
 val BROWSER_WARNING_MAX_BYTES: i64 = 4096
 val BROWSER_PENDING_SCRIPT_COOKIE_WRITE_MAX_ENTRIES: i64 = 32
@@ -610,17 +613,75 @@ val BROWSER_MATCH_MEDIA_HISTORY_JS: text = r"""
   var hostPush = history.pushState;
   var hostReplace = history.replaceState;
   function current() { return history.state === undefined ? null : history.state; }
+  // Structured clone of a state value: later mutation of the caller's
+  // object must not reach history.state. Functions/symbols cannot be cloned.
+  function cloneState(v, seen) {
+    if (v === undefined || v === null) { return null; }
+    var t = typeof v;
+    if (t === 'function' || t === 'symbol') {
+      var err = new Error('history state could not be cloned');
+      err.name = 'DataCloneError';
+      throw err;
+    }
+    if (t !== 'object') { return v; }
+    for (var i = 0; i < seen.length; i = i + 1) { if (seen[i].src === v) { return seen[i].dst; } }
+    if (typeof Date === 'function' && v instanceof Date) { return new Date(v.getTime()); }
+    var out = Array.isArray(v) ? [] : {};
+    seen.push({ src: v, dst: out });
+    var keys = Object.keys(v);
+    for (var j = 0; j < keys.length; j = j + 1) {
+      var item = v[keys[j]];
+      out[keys[j]] = item === undefined ? undefined : cloneState(item, seen);
+    }
+    return out;
+  }
+  // The host reads one pushState/replaceState per script turn (the
+  // location mailbox); an earlier call of the same turn is queued here and
+  // the session applies the queue first, in call order.
+  history.__simple_ops = { n: 0 };
+  function queuePending() {
+    var m = location.__simple_navigation_mode;
+    if (m !== 'pushState' && m !== 'replaceState') { return; }
+    var q = history.__simple_ops;
+    var i = q.n;
+    q['m' + i] = m;
+    q['u' + i] = location.__simple_history_url;
+    q['s' + i] = location.__simple_history_state;
+    q.n = i + 1;
+  }
   history.pushState = function(state, title, url) {
+    var copy = cloneState(state, []);
     if (history.__simple_prior_state === undefined) { history.__simple_prior_state = current(); }
     if (history.__simple_departing_state === undefined) { history.__simple_departing_state = current(); }
-    history.state = state === undefined ? null : state;
-    hostPush.call(history, state, title, url);
+    queuePending();
+    history.state = copy;
+    var idx = typeof history.__simple_index === 'number' ? history.__simple_index : history.length - 1;
+    idx = Math.min(idx + 1, 63);
+    history.__simple_index = idx;
+    history.length = idx + 1;
+    hostPush.call(history, copy, title, url);
   };
   history.replaceState = function(state, title, url) {
+    var copy = cloneState(state, []);
     if (history.__simple_prior_state === undefined) { history.__simple_prior_state = current(); }
-    history.state = state === undefined ? null : state;
-    hostReplace.call(history, state, title, url);
+    queuePending();
+    history.state = copy;
+    hostReplace.call(history, copy, title, url);
   };
+  // go(delta): out of range is a no-op; go(0) reloads (sentinel 4096).
+  history.go = function(delta) {
+    var d = Number(delta === undefined ? 0 : delta);
+    if (d !== d) { d = 0; }
+    d = d < 0 ? Math.ceil(d) : Math.floor(d);
+    if (d === 0) { history.__simple_traversal_delta = 4096; return; }
+    if (typeof history.__simple_index === 'number') {
+      var target = history.__simple_index + d;
+      if (target < 0 || target >= history.length) { return; }
+    } else if (d < -64 || d > 64) { return; }
+    history.__simple_traversal_delta = d;
+  };
+  history.back = function() { history.go(-1); };
+  history.forward = function() { history.go(1); };
 })();
 var matchMedia = window.matchMedia;
 """
@@ -6062,18 +6123,11 @@ impl BrowserSession:
                         self.runtime_state = Some(timer_state)
                         progress = true
             if val Some(final_state) = self.runtime_state:
-                var history_traversal_delta: i32 = 0
-                val history_traversal_val = final_state.runtime.get_host_property(
-                    final_state.history_id, "__simple_traversal_delta"
+                val history_traversal_delta = self._decode_history_traversal_delta(
+                    final_state.runtime.get_host_property(
+                        final_state.history_id, "__simple_traversal_delta"
+                    )
                 )
-                match history_traversal_val:
-                    JsValue.Number(delta):
-                        if delta == -1.0:
-                            history_traversal_delta = -1
-                        elif delta == 1.0:
-                            history_traversal_delta = 1
-                    _:
-                        pass_dn
                 if history_traversal_delta != 0:
                     final_state.runtime.set_host_property(
                         final_state.history_id, "__simple_traversal_delta",
@@ -6107,13 +6161,44 @@ impl BrowserSession:
             entry.persisted_html = self.history[target_index].persisted_html
             self.history[target_index] = entry
             self.current_index = target_index
-            return
-
-        if push_history:
+        elif push_history:
             self.history = browser_history_push_bounded(
                 self.history, self.current_index, entry
             )
             self.current_index = self.history.len() - 1
+        self._publish_history_length()
+
+    me _publish_history_length():
+        """Mirror the session's entry count and index into `history.length`
+        (and the shim's `__simple_index`, which bounds `history.go`)."""
+        if val Some(state) = self.runtime_state:
+            state.runtime.set_host_property(
+                state.history_id, "length",
+                JsValue.Number(v: self.history.len().to_f64())
+            )
+            state.runtime.set_host_property(
+                state.history_id, "__simple_index",
+                JsValue.Number(v: self.current_index.to_f64())
+            )
+            self.runtime_state = Some(state)
+
+    fn _decode_history_traversal_delta(value: JsValue) -> i32:
+        """`history.__simple_traversal_delta` as a pending traversal: an
+        integral delta within the history bound, the go(0) reload marker,
+        or 0 (nothing pending)."""
+        match value:
+            JsValue.Number(delta):
+                val whole = delta.to_i64()
+                if whole.to_f64() != delta:
+                    return 0
+                if whole == BROWSER_HISTORY_RELOAD_DELTA.to_i64():
+                    return BROWSER_HISTORY_RELOAD_DELTA
+                if (whole > -BROWSER_HISTORY_MAX_ENTRIES.to_i64() and
+                    whole < BROWSER_HISTORY_MAX_ENTRIES.to_i64()):
+                    return whole.to_i32()
+                0
+            _:
+                0
 
     fn _current_history_entry_is_committed() -> bool:
         (
@@ -6140,6 +6225,7 @@ impl BrowserSession:
             entry.document_seq = current.document_seq
             entry.state_key = current.state_key
             self.history[self.current_index] = entry
+            self._publish_history_length()
 
     me _snapshot_current_history_for_departure():
         if self._current_history_entry_is_committed():
@@ -6215,11 +6301,11 @@ impl BrowserSession:
         self.pending_history_traversal_delta = 0
         if not self.csp_sandbox_policy.allow_top_navigation:
             self._append_warning("CSP sandbox blocked history traversal")
-        elif delta < 0:
-            if self.can_go_back():
-                val _history_back = self.go_back()
-        elif self.can_go_forward():
-            val _history_forward = self.go_forward()
+        elif delta == BROWSER_HISTORY_RELOAD_DELTA:
+            val _history_reload = self.reload()
+        else:
+            # Out of range is a no-op (history.go spec).
+            val _history_go = self.history_go(delta)
 
     me has_inflight_request(request: BrowserRequest) -> bool:
         for existing in self.inflight_requests:
@@ -6827,7 +6913,19 @@ impl BrowserSession:
     me go_back() -> Result<bool, text>:
         if not self.can_go_back():
             return Err("cannot go back")
-        val target = self.current_index - 1
+        self._go_to_history_index(self.current_index - 1)
+
+    me history_go(delta: i32) -> Result<bool, text>:
+        """history.go(delta): traverse `delta` entries; a target outside the
+        list is a no-op (Ok(false)); go(0) reloads."""
+        if delta == 0:
+            return self.reload()
+        val target = self.current_index + delta
+        if self.current_index < 0 or target < 0 or target >= self.history.len():
+            return Ok(false)
+        self._go_to_history_index(target)
+
+    me _go_to_history_index(target: i32) -> Result<bool, text>:
         if self._history_entry_is_same_document(target):
             return self._traverse_same_document(target)
         val entry = self.history[target]
@@ -6856,24 +6954,7 @@ impl BrowserSession:
     me go_forward() -> Result<bool, text>:
         if not self.can_go_forward():
             return Err("cannot go forward")
-        val target = self.current_index + 1
-        if self._history_entry_is_same_document(target):
-            return self._traverse_same_document(target)
-        val entry = self.history[target]
-        self.begin_navigation(entry.url)
-        self.pending_content_security_policy = entry.content_security_policy
-        self.pending_url = ""
-        self.is_loading = false
-        self.stop_requested = false
-        self._load_page_source(
-            entry.url,
-            if entry.persisted_html != "":
-                entry.persisted_html
-            else:
-                entry.source_html,
-            entry.source_html, target, false, entry.request_method,
-            entry.request_body, entry.request_content_type
-        )
+        self._go_to_history_index(self.current_index + 1)
 
     me go_forward_to(target_url: text) -> Result<bool, text>:
         if not self.can_go_forward():
