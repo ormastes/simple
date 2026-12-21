@@ -955,6 +955,25 @@ The verified source archive SHA-256 was
 The artifact manifest SHA-256 was
 `9e0ac3832ee1a022c934d3d47afba6e50d6526a903ecd0d3f0fbdd486454c84d`.
 
+### Linux C provider ABI lifetime and retained unload
+
+On release `210dc37137aad42fc4350efa57ee74f8224718b2`, all 12
+cases in the stock C provider lifetime gate passed on Linux x86-64.
+The production registry refused unload while the Vulkan fixture had
+a session with outstanding submission resources and while either CUDA
+fixture mapping lease was held. It allowed unload after release and
+reported a newer generation with stale leases refused. The gate also
+checked exact-once completion, context scope restoration and
+retention when the underlying context outcome was uncertain.
+
+The stock compile and test command took 3.64 s wall time with
+117,044 KiB peak RSS. The runtime owners loaded fixture DSOs. This
+receipt covers C registry lifetime and ordered retirement. Atomic
+Simple module hot-swap, successful generic snapshot descriptor
+reclamation, and physical GPU execution require separate evidence.
+
+[Provider ABI lifetime command and recorded outcomes](../../08_tracking/evidence/langref_gpu_provider_abi_lifetime_2026-12-21.md)
+
 ### Windows RV32 debug-module and hart glue simulation
 
 The direct debug-module and hart-glue gate passed on Windows x86-64 with GHDL
