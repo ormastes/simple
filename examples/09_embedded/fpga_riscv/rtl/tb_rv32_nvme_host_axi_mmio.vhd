@@ -8,7 +8,9 @@ entity tb_rv32_nvme_host_axi_mmio is
     AXI_FAULTS : boolean := false;
     SECOND_OPCODE : natural range 0 to 255 := 16#06#;
     AXI_BACKPRESSURE : boolean := false;
-    IO_IRQ : boolean := false
+    IO_IRQ : boolean := false;
+    BOTH_CQ_IRQ : boolean := false;
+    ACK_IO_FIRST : boolean := true
   );
 end entity tb_rv32_nvme_host_axi_mmio;
 
@@ -461,8 +463,10 @@ begin
       irq_command(x"00001000", x"00000002", x"00000000", x"56780001",
                   x"56780102", x"00000002", x"00015678", 2052);
       assert irq = '1' report "Create I/O SQ did not raise admin IRQ" severity failure;
-      write_admin(x"00001004", x"00000002");
-      assert irq = '0' report "Create I/O SQ admin acknowledgement did not clear IRQ" severity failure;
+      if not BOTH_CQ_IRQ then
+        write_admin(x"00001004", x"00000002");
+        assert irq = '0' report "Create I/O SQ admin acknowledgement did not clear IRQ" severity failure;
+      end if;
       expect_activity(16, 4);
 
       write_admin(x"0000000C", x"00000001");
@@ -474,17 +478,36 @@ begin
       expect_irq_low <= false;
       write_admin(x"00000010", x"00000001");
       assert irq = '1' report "INTMC did not reveal the pending I/O IRQ" severity failure;
-      write_admin(x"00001004", x"00000002");
-      assert irq = '1' report "unchanged admin head cleared pending I/O IRQ" severity failure;
-      write_admin(x"0000100C", x"00000001");
-      assert irq = '0' report "I/O CQ head did not clear IRQ" severity failure;
+      if BOTH_CQ_IRQ then
+        if ACK_IO_FIRST then
+          write_admin(x"0000100C", x"00000001");
+          assert irq = '1' report "I/O acknowledgement cleared pending admin IRQ" severity failure;
+          report "RV32_NVME_BOTH_CQ_IRQ_OTHER_PENDING_PASS first=io" severity note;
+          write_admin(x"00001004", x"00000002");
+        else
+          write_admin(x"00001004", x"00000002");
+          assert irq = '1' report "admin acknowledgement cleared pending I/O IRQ" severity failure;
+          report "RV32_NVME_BOTH_CQ_IRQ_OTHER_PENDING_PASS first=admin" severity note;
+          write_admin(x"0000100C", x"00000001");
+        end if;
+        assert irq = '0' report "final CQ acknowledgement did not clear IRQ" severity failure;
+      else
+        write_admin(x"00001004", x"00000002");
+        assert irq = '1' report "unchanged admin head cleared pending I/O IRQ" severity failure;
+        write_admin(x"0000100C", x"00000001");
+        assert irq = '0' report "I/O CQ head did not clear IRQ" severity failure;
+      end if;
       expect_irq_low <= true;
       for poll in 0 to 31 loop wait until rising_edge(clk); end loop;
       host_read(arvalid, araddr, arready, rvalid, rready, rdata, x"0000001C", value);
       assert value(1 downto 0) = "01" and irq = '0'
         report "I/O queue IRQ reasserted or controller faulted after acknowledgement" severity failure;
       expect_activity(16, 4);
-      report "RV32_NVME_IO_IRQ_PASS commands=3 ar=48 r=48 aw=12 w=12 b=12" severity note;
+      if BOTH_CQ_IRQ then
+        report "RV32_NVME_BOTH_CQ_IRQ_PASS commands=3 ar=48 r=48 aw=12 w=12 b=12" severity note;
+      else
+        report "RV32_NVME_IO_IRQ_PASS commands=3 ar=48 r=48 aw=12 w=12 b=12" severity note;
+      end if;
       std.env.stop;
       wait;
     end if;

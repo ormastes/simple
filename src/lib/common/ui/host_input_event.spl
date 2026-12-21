@@ -294,6 +294,87 @@ pub fn host_normalize_legacy_wheel_up(delta_up: f64) -> i32:
     """Convert a legacy +up scroll delta into canonical +down integer notches."""
     (0 - delta_up.to_i64()) as i32
 
+# --- Wheel delta units ------------------------------------------------------
+# A host wheel record is LINES (a mouse notch; winit LineDelta, DOM
+# deltaMode=1) or PIXELS (precision touchpad; winit PixelDelta, DOM
+# deltaMode=0). The unit travels with the delta from the producer and is
+# resolved HERE, once: every winit ingress converts through
+# host_wheel_scroll_px, instead of each host picking its own divisor.
+
+pub val HOST_WHEEL_UNIT_LINE: i64 = 0
+pub val HOST_WHEEL_UNIT_PIXEL: i64 = 1
+# Content pixels per wheel line (Chromium's per-line scroll step).
+pub val HOST_WHEEL_LINE_PX: i64 = 40
+
+@allow(primitive_api)  # raw milli wheel delta + unit code cross the winit FFI as i64
+pub fn host_wheel_scroll_px(raw_up_milli: i64, unit: i64) -> i32:
+    """Raw winit wheel delta (+up / +left, x1000) in `unit` -> canonical
+    content pixels (+down / +right). Rounds half away from zero, so a
+    fractional line (500 milli = half a notch) still scrolls. The winit
+    missing-value sentinel (i64::MIN) yields 0, and out-of-range deltas
+    saturate to i32 bounds instead of overflowing or wrapping."""
+    val i64_min: i64 = -9223372036854775807 - 1
+    if raw_up_milli == i64_min:
+        return 0
+    val i32_max: i64 = 2147483647
+    val i32_min: i64 = -2147483648
+    val max_px_milli: i64 = i32_max * 1000
+    val min_px_milli: i64 = i32_min * 1000
+    var px_milli: i64 = 0
+    if unit == HOST_WHEEL_UNIT_PIXEL:
+        px_milli = raw_up_milli
+    else:
+        val max_line_milli = (0 - min_px_milli) / HOST_WHEEL_LINE_PX
+        if raw_up_milli >= max_line_milli:
+            return i32_min as i32
+        if raw_up_milli <= 0 - max_line_milli:
+            return i32_max as i32
+        px_milli = raw_up_milli * HOST_WHEEL_LINE_PX
+    val down_milli = 0 - px_milli
+    if down_milli >= max_px_milli:
+        return i32_max as i32
+    if down_milli <= min_px_milli:
+        return i32_min as i32
+    if down_milli >= 0:
+        return ((down_milli + 500) / 1000) as i32
+    (0 - ((0 - down_milli + 500) / 1000)) as i32
+
+@allow(primitive_api)  # f64 delta (GuiWindowEvent x/y) -> i64 milli FFI convention
+pub fn host_wheel_milli_from_f64(delta: f64) -> i64:
+    """A wheel delta already divided by 1000 (GuiWindowEvent.x/y) back to
+    milli units, rounded half away from zero. NaN yields 0; +/-Inf and
+    extreme magnitudes clamp to a safe range inside f64 exact integers and
+    disjoint from the i64::MIN sentinel."""
+    if delta != delta:
+        return 0
+    val max_delta: f64 = 9000000000000.0
+    val max_milli: i64 = 9000000000000000
+    if delta >= max_delta:
+        return max_milli
+    if delta <= 0.0 - max_delta:
+        return 0 - max_milli
+    val scaled = delta * 1000.0
+    if scaled >= 0.0:
+        return (scaled + 0.5).to_i64()
+    0 - (0.0 - scaled + 0.5).to_i64()
+
+@allow(primitive_api)  # raw milli wheel delta + unit code cross the winit FFI as i64
+pub fn host_wheel_scroll_notches(raw_up_milli: i64, unit: i64) -> i32:
+    """Same input as host_wheel_scroll_px, in canonical +down notches (one
+    notch = HOST_WHEEL_LINE_PX). Any delta that rounds to non-zero pixels yields
+    at least one notch in its direction; sub-0.5px pixel or tiny line deltas
+    that round px to 0 return 0."""
+    val px = host_wheel_scroll_px(raw_up_milli, unit) as i64
+    if px == 0:
+        return 0
+    val magnitude = if px > 0: px else: 0 - px
+    var n = (magnitude + HOST_WHEEL_LINE_PX / 2) / HOST_WHEEL_LINE_PX
+    if n < 1:
+        n = 1
+    if px < 0:
+        n = 0 - n
+    n as i32
+
 export HostInputEvent
 export HOST_BTN_NONE, HOST_BTN_LEFT, HOST_BTN_RIGHT, HOST_BTN_MIDDLE
 export HOST_MOD_SHIFT, HOST_MOD_CTRL, HOST_MOD_ALT, HOST_MOD_META
@@ -301,6 +382,7 @@ export host_pointer_down, host_pointer_up, host_pointer_move, host_pointer_wheel
 export host_key_down, host_key_up, host_resize
 export host_button_from_name, host_button_name, host_button_from_winit
 export host_mods_sanitize, host_wheel_delta_to_notches, host_normalize_legacy_wheel_up
+export HOST_WHEEL_UNIT_LINE, HOST_WHEEL_UNIT_PIXEL, HOST_WHEEL_LINE_PX, host_wheel_scroll_px, host_wheel_scroll_notches, host_wheel_milli_from_f64
 export host_key_name, host_key_text
 export host_input_from_ui_event, host_input_to_ui_event
 export host_input_from_wm_fs_event, host_input_to_wm_fs_event

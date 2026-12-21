@@ -11,8 +11,8 @@ use common.ui.capability.{Capability}
 use common.ui.capability_policy.{require_for_window}
 use common.ui.window_surface_registry.{UiWindowSurfaceRegistry, UI_SURFACE_KIND_SIMPLE_WEB, ui_surface_kind_is_native_host, ui_surface_kind_supports_embedded_surface}
 use common.ui.window.{WindowManager}
-use common.ui.window_scene.{SharedWmScene, shared_wm_scene_from_window_manager, shared_wm_route_content_pointer, shared_wm_scene_chrome}
-use common.ui.wm_runtime_dispatch.{WmRuntimeDispatchCommand, WmRuntimeShellState, wm_runtime_shell_state_empty}
+use common.ui.window_scene.{SharedWmScene, shared_wm_scene_from_window_manager, shared_wm_route_content_pointer, shared_wm_scene_chrome, shared_wm_dispatch_pointer, shared_wm_translate_pointer_dispatch}
+use common.ui.wm_runtime_dispatch.{WmRuntimeDispatchCommand, WmRuntimeShellState, wm_runtime_shell_state_empty, wm_runtime_apply_command, wm_runtime_command_from_shared_dispatch}
 use common.ui.access.{ui_access_canonical_id, ui_access_resolve_action_name}
 use common.ui.builder.{column, label, button, build_tree_with_title, with_width, with_height}
 use app.ui.web.origin_guard.{AuthError}
@@ -21,7 +21,6 @@ use common.window_protocol.geometry.{WindowId, Point, Size}
 use app.ui.web.host_adapter_contract.{HOST_NATIVE_EVENT_SOURCE}
 use nogc_sync_mut.ui.theme_package.{default_theme_id}
 use common.ui.wm_chrome_theme.{active_wm_theme_id}
-use app.ui.web.wm_runtime_bridge.{host_wm_pointer_runtime_command, host_wm_pointer_runtime_translation, host_wm_apply_pointer}
 use app.ui.web.taskbar_runtime.{
     host_taskbar_runtime_is_enabled,
     host_taskbar_runtime_taskbar_model,
@@ -358,25 +357,39 @@ impl WmBridge:
         val scene = _host_wm_scene_from_session(self.session, width, height)
         val taskbar = host_taskbar_runtime_taskbar_model(self.session)
         val normalized_kind = _host_wm_normalize_pointer_kind(kind)
-        val normalized_button = if button == "0": "left" else: button
-        val command = host_wm_pointer_runtime_command(scene, taskbar, x, y, normalized_button, normalized_kind, 1000, "host", 2)
-        val translation = host_wm_pointer_runtime_translation(scene, taskbar, x, y, normalized_button, normalized_kind, 1000, "host", 2, "cpu").translation
-        self.runtime_state = host_wm_apply_pointer(self.runtime_state, scene, taskbar, x, y, normalized_button, normalized_kind, 1000, "host", 2)
+        # No content hover while a chrome press (titlebar drag, resize, desktop)
+        # is held: the move belongs to that press, not to the content under it.
+        val held_origin = self.session.host_wm_press_origin
+        if normalized_kind == "move" and held_origin == "chrome":
+            self.last_loop_marker = "[host-wm] loop-step command=none kind=move content=none press=chrome"
+            return Ok(self.last_loop_marker)
+        # Hover and wheel carry no pressed button, whatever the client sent.
+        val pressed_button = if button == "0": "left" else: button
+        val normalized_button = if normalized_kind == "move" or normalized_kind == "wheel": "" else: pressed_button
+        # One chrome dispatch per event, shared by the command, the translation
+        # and the shell-state update (each used to recompute it).
+        val dispatch = shared_wm_dispatch_pointer(scene, taskbar, x, y, normalized_button, normalized_kind, 1000, "host", 2)
+        val command = wm_runtime_command_from_shared_dispatch(dispatch)
+        val translation = shared_wm_translate_pointer_dispatch(scene, taskbar, x, y, normalized_button, normalized_kind, 1000, "host", 2, "cpu", dispatch).translation
+        self.runtime_state = wm_runtime_apply_command(self.runtime_state, command)
         match self.apply_host_wm_runtime_command(command):
             Err(e):
                 return Err(e)
             Ok(_):
                 pass_do_nothing("host WM command applied; marker update follows")
-        # A release belongs to its press: a press that started on chrome
-        # (titlebar drag, buttons, edges, taskbar, desktop) must not end as a
-        # content mouse_up. The bridge is rebuilt per frame, so the press
-        # origin lives on the session.
-        val press_origin = self.session.host_wm_press_origin
+        # A release belongs to its press: it reaches content only when the
+        # press started in window content. A press on chrome (titlebar drag,
+        # buttons, edges, taskbar, desktop) or a release with no press seen
+        # (the client forwards every raw mouseup) must not end as a content
+        # mouse_up. The bridge is rebuilt per frame, so the press origin lives
+        # on the session.
+        val press_origin = held_origin
         if normalized_kind == "down":
             self.session.host_wm_press_origin = if command.kind == "window_focus": "content" else: "chrome"
         elif normalized_kind == "up":
             self.session.host_wm_press_origin = ""
-        val content = if normalized_kind == "up" and press_origin == "chrome": "content=none press=chrome" else: self.deliver_host_wm_content_pointer(scene, taskbar.pinned.len() + taskbar.running.len(), x, y, normalized_button, normalized_kind, command.kind, delta_x, delta_y)
+        val release_origin = if press_origin == "": "none" else: press_origin
+        val content = if normalized_kind == "up" and press_origin != "content": "content=none press={release_origin}" else: self.deliver_host_wm_content_pointer(scene, taskbar.pinned.len() + taskbar.running.len(), x, y, normalized_button, normalized_kind, command.kind, delta_x, delta_y)
         self.last_loop_marker = "[host-wm] loop-step command={command.kind} target={command.target_id} app={command.app_id} window={command.window_id} handled={command.handled} component={translation.component_kind} local={translation.local_x},{translation.local_y} backend={translation.backend_target} {content}"
         Ok(self.last_loop_marker)
 
@@ -409,7 +422,8 @@ impl WmBridge:
             match require_for_window(policy, _parse_window_id(route.window_id), Capability.InputInject):
                 Err(_): return "content=denied"
                 Ok(_): pass_do_nothing("InputInject capability verified; content delivery continues")
-        # Hover pays UISession.dispatch (~11 ms/event, interpreter); see
+        # Hover pays UISession.dispatch (~4 ms/event on the seed interpreter, from
+        # ~11 ms before the pointer-move layout reuse); see
         # doc/08_tracking/bug/ui_session_dispatch_cost_per_pointer_event_2026-12-21.md
         val lx = route.local_x as f64
         val ly = route.local_y as f64
@@ -482,6 +496,95 @@ impl WmBridge:
         Ok(())
 
 # =========================================================================
+# Host WM pointer lane — per-connection filtering of raw pointer frames
+# =========================================================================
+#
+# wm.js forwards every raw pointer event (down / up / move / wheel) as a
+# host_wm_pointer frame and keeps no input state of its own. The /ui WS loop
+# owns one lane per connection and decides here which events reach the WM:
+#   - hover coalescing: a move at the position last delivered is dropped; a
+#     move arriving sooner than HOST_WM_HOVER_MIN_INTERVAL_MS after the last
+#     delivered move is held as the pending hover (newest wins) and is flushed
+#     ahead of the next non-move frame, so a press never acts on stale hover;
+#   - denial reporting: while the host WM loop is disabled, only the first
+#     denied frame of a streak is reported (one CAP_DENIED toast); the next
+#     successful frame ends the streak.
+
+val HOST_WM_HOVER_MIN_INTERVAL_MS: u64 = 8
+
+class HostWmPointerEvent:
+    x: i32
+    y: i32
+    width: i32
+    height: i32
+    button: text
+    kind: text
+    delta_x: i32
+    delta_y: i32
+
+class HostWmPointerLane:
+    has_last_move: bool
+    last_move_x: i32
+    last_move_y: i32
+    last_move_ms: u64
+    has_pending: bool
+    pending: HostWmPointerEvent
+    denied_reported: bool
+
+    static fn new() -> HostWmPointerLane:
+        return HostWmPointerLane(
+            has_last_move: false,
+            last_move_x: 0,
+            last_move_y: 0,
+            last_move_ms: 0,
+            has_pending: false,
+            pending: HostWmPointerEvent(x: 0, y: 0, width: 0, height: 0, button: "", kind: "move", delta_x: 0, delta_y: 0),
+            denied_reported: false
+        )
+
+@allow(primitive_api)  # now_ms is the /ui loop's raw rt_time_ms clock reading (ui_routes_time_ms)
+pub fn host_wm_pointer_lane_admit(mut lane: HostWmPointerLane, event: HostWmPointerEvent, now_ms: u64) -> [HostWmPointerEvent]:
+    """Events to deliver for one raw frame, in order (0, 1 or 2 events)."""
+    var out: [HostWmPointerEvent] = []
+    if _host_wm_normalize_pointer_kind(event.kind) == "move":
+        if lane.has_last_move and event.x == lane.last_move_x and event.y == lane.last_move_y:
+            # Back at the delivered position: any held hover is stale.
+            lane.has_pending = false
+            return out
+        if lane.has_last_move and now_ms >= lane.last_move_ms and now_ms - lane.last_move_ms < HOST_WM_HOVER_MIN_INTERVAL_MS:
+            lane.pending = event
+            lane.has_pending = true
+            return out
+        lane.has_pending = false
+        lane.has_last_move = true
+        lane.last_move_x = event.x
+        lane.last_move_y = event.y
+        lane.last_move_ms = now_ms
+        out.push(event)
+        return out
+    if lane.has_pending:
+        val held = lane.pending
+        lane.has_pending = false
+        lane.has_last_move = true
+        lane.last_move_x = held.x
+        lane.last_move_y = held.y
+        lane.last_move_ms = now_ms
+        out.push(held)
+    out.push(event)
+    out
+
+@allow(primitive_api)  # yes/no decision: report this CAP_DENIED frame or suppress it
+pub fn host_wm_pointer_lane_report_denied(mut lane: HostWmPointerLane) -> bool:
+    """True only for the first denied frame of a streak."""
+    if lane.denied_reported:
+        return false
+    lane.denied_reported = true
+    true
+
+pub fn host_wm_pointer_lane_mark_ok(mut lane: HostWmPointerLane):
+    lane.denied_reported = false
+
+# =========================================================================
 # Helpers
 # =========================================================================
 
@@ -500,12 +603,15 @@ fn _host_wm_scene_from_session(session: UISession, width: i32, height: i32) -> S
     var manager = WindowManager.new()
     for binding in session.window_surfaces.bindings:
         val tree = session.get_surface(binding.surface_id)
-        val root = if tree.is_none(): "" else: tree.root_id
-        val x = _surface_i32_prop(session, binding.surface_id, root, "x", 80)
-        val y = _surface_i32_prop(session, binding.surface_id, root, "y", 64)
-        val w = _surface_i32_prop(session, binding.surface_id, root, "width", 640)
-        val h = _surface_i32_prop(session, binding.surface_id, root, "height", 420)
         if tree.is_some():
+            # The geometry props live on the tree's root node: read all four
+            # with one node lookup instead of re-resolving the surface per prop.
+            val root = tree.root_node()
+            val geo = if root.id == "": ["", "", "", ""] else: root.get_props(["x", "y", "width", "height"])
+            val x = _i32_or(geo[0], 80)
+            val y = _i32_or(geo[1], 64)
+            val w = _i32_or(geo[2], 640)
+            val h = _i32_or(geo[3], 420)
             val _ = manager.open_window(binding.surface_id, binding.title, x, y, w, h, tree)
     shared_wm_scene_from_window_manager(manager, session.window_surfaces, width, height)
 
@@ -520,8 +626,7 @@ fn _surface_text_prop(session: UISession, surface_id: text, root_id: text, key: 
         return ""
     node.get_prop(key)
 
-fn _surface_i32_prop(session: UISession, surface_id: text, root_id: text, key: text, fallback: i32) -> i32:
-    val raw = _surface_text_prop(session, surface_id, root_id, key)
+fn _i32_or(raw: text, fallback: i32) -> i32:
     if raw == "":
         return fallback
     val parsed = raw.to_int() ?? fallback.to_i64()

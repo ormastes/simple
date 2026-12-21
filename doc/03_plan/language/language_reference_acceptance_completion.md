@@ -385,6 +385,46 @@ and its transcript. Retain the ELF digest, simulator version, exact
 `sim.status` and raw log for each run. The simulator must exit zero and supply
 consistent acceptance markers.
 
+### Live QEMU and GDB read and detach on an RV32 fixture
+
+The [QEMU probe fix](https://github.com/ormastes/simple/pull/19322)
+checks the full GDB batch status, exact address and word, and ordered
+detach marker before accepting a read. Its 15 offline controls include a
+valid-looking result followed by GDB exit 37. Replay them on Linux with a
+fresh directory.
+
+```sh
+sh scripts/check/tests/rv32-nvme-fw-in-loop-receipt-test.shs \
+  --qemu-probes "$fresh_absolute_evidence_dir"
+```
+
+A separate live run at source `441691619e8d03fffd4b5fdcc644e70437c5d3c2`
+used the landed shell helper and its unedited GDB command function on
+Ubuntu WSL2 Linux x86-64. QEMU 8.2.2 loaded an ELF32 RV32IMA ILP32 assembly
+fixture built by LLVM 18.1.3. GNU GDB multiarch 15.1 read
+`0x13579bdf` at `0x80100050 <fixture_word>` and explicitly detached from
+the target. The GDB batch, shell probe and QEMU teardown all returned
+zero. There were zero listeners before and after the run in its private
+network namespace. The isolated read and teardown took 0.72 s and peaked at
+50,368 KiB RSS. Preparation used private writable scratch under `/dev/shm`.
+
+The retained replay, fixture, tool fingerprints and transcripts are under
+`C:/dev/wt/langref-probes/astra-qemu-gdb-live-44169161`. Start with its
+`REPLAY.md`, which pins the source archive and available private GDB
+launcher. The fixture ELF SHA-256 is
+`bdb1e7f57571bb3e5c95656c70578dbb02a5f755b75f366ad0fa1cfdf5f65a07`.
+The manifest SHA-256 is
+`63099cc53f02f41aaa1fdab284b521ab0290737186cbddb60fc5600d33ea8bb4`.
+
+This accepts the GDB transport and transcript for the assembly fixture.
+For actual NVMe commands, run the landed firmware gate with a separately
+source-admitted QEMU-host ELF and the matching pinned GNU GDB launcher.
+
+```sh
+FW_ELF="$admitted_qemu_host_elf" NM=/usr/lib/llvm-18/bin/llvm-nm \
+  GDB="$admitted_gdb" sh scripts/qemu/qemu_rv32_nvme_fw_in_loop.shs
+```
+
 ### Linux RV32 NVMe host AXI fault and reset simulation
 
 At release source `313a25ede67b75781995b9f66cf900d0af60995a`, the stock RV32
@@ -509,6 +549,50 @@ already differed from its historical pin. The host model supplied mailbox
 completions. Service firmware, NAND media, PS interrupt delivery and board
 execution require separate evidence.
 
+### RV32 NVMe simultaneous completion interrupts
+
+Both acknowledgement orders passed at candidate
+`8119f1d6a8c792cd6310b42e71f842af55f1409f`, based on release
+`5c6ab84bb060a8c62112b706e33e3ab91d85abdb`. The stock wrapper used GHDL 5.1.1
+mcode with GNAT 13.3.0 on Ubuntu x86-64 under WSL2.
+
+```sh
+NVME_BOTH_CQ_IRQ=1 sh scripts/fpga/ghdl_rv32_nvme_host_axi_mmio.shs
+```
+
+Each order verified the two admin setup commands, the I/O mailbox and its
+completion, and 48 accepted AR/R and 12 accepted AW/W/B handshakes per
+respective channel. The first CQ acknowledgement preserved the external
+IRQ. The final acknowledgement cleared it without reassertion. Both
+simulators ended at 3,545 ns and exited zero. The wrapper took 3.94 s with
+peak RSS of 190,200 KiB for analysis, elaboration, and both simulations.
+
+The retained GHW files also establish the individual `admin_irq_pending_q`
+and `io_irq_pending_q` values and their matching CQ head advances. The
+waveform verifier uses `ghwdump` to resolve the exact DUT signal names, then
+checks the bit transitions and external `irq_o` against the acknowledgement
+marker in each simulation log.
+
+| Time (ns) | I/O first, admin / I/O pending | Admin first, admin / I/O pending | External IRQ |
+| ---: | --- | --- | ---: |
+| 3,085 | `1 / 1` | `1 / 1` | 0, masked |
+| 3,125 | `1 / 1` | `1 / 1` | 1 |
+| 3,155 | `1 / 0` | `0 / 1` | 1 |
+| 3,185 | `0 / 0` | `0 / 0` | 0 |
+
+An isolated DUT mutation cleared both pending bits on the I/O CQ head write.
+The I/O-first case rejected it with exit 1 at 3,165 ns and reported
+`I/O acknowledgement cleared pending admin IRQ`. The production RTL remained
+unchanged. These results cover the RTL endpoint with modeled firmware.
+Service firmware, interrupt delivery on the board and physical timing remain
+separate acceptance claims.
+
+`C:/dev/wt/langref-probes/rv32-both-cq-8119` retains exact source, replay and
+mutation scripts, both logs and waveforms, and `verify-pending-wave.py` for
+offline waveform verification. The `pending-transitions.csv` SHA-256 is
+`4c479d9a4c19d7a27958064271282e3af301affc1f075e609861eeb536204246`.
+The receipt SHA-256 is
+`ec7524bde8db0094b9384772730aa1e13c6c713e11601d1d5d06fe0ac2999fed`.
 
 ### Linux RV32 GHDL analysis and conflicting-marker control
 

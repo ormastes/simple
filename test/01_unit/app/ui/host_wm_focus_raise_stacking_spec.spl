@@ -1,0 +1,133 @@
+# Host WM click-to-raise stacking
+#
+# The host WM loop rebuilds its SharedWmScene from the session's window-surface
+# registry on every pointer event, opening windows in REGISTRATION order. Before
+# this fix that meant z-order == registration order: clicking the lower window
+# focused it, but the next event's scene put it right back underneath, so hover,
+# wheel, body clicks and drawing still went to the window registered last. The
+# registry now keeps a raise order (separate from `bindings`, so taskbar order
+# never shuffles) and the scene projection maps it onto z_index, which drawing
+# (Draw IR batch order), chrome dispatch and content routing all read.
+use std.spec
+use app.ui.web.wm_bridge.{WmBridge}
+use app.ui.web.taskbar_runtime.{host_taskbar_runtime_reset, host_taskbar_runtime_enable}
+use common.ui.builder.{column, label, build_tree_with_title}
+use common.ui.draw_ir.{DRAW_IR_BACKEND_GPU}
+use common.ui.taskbar_model.{AppRef, TaskbarModel, TrayItem, WindowRef}
+use common.ui.window.{WindowManager}
+use common.ui.window_surface_registry.{UiWindowSurfaceRegistry, UI_SURFACE_KIND_HEADLESS, UI_SURFACE_KIND_SIMPLE_WEB}
+use common.ui.window_scene.{SharedWmScene, SharedWmWindow, SharedWmRect, shared_wm_background_color, shared_wm_scene_from_window_manager, shared_wm_dispatch_pointer, shared_wm_route_content_pointer, shared_wm_topmost_visible_window_id}
+use common.ui.window_scene_draw_ir.{shared_wm_scene_draw_ir_composition}
+use nogc_sync_mut.ui.session.{UISession, new_session}
+
+fn _tree(title: text):
+    build_tree_with_title(column("{title}_root", [label("{title}_label", title)]), title, "glass_dark")
+
+# win1: x=10 y=40 300x200 (registered first); win2: x=80 y=120 300x200
+# (registered second). (200,200) is inside both windows' content.
+fn _session() -> UISession:
+    var session = new_session(_tree("main"))
+    val _one = session.open_surface("surf1", _tree("one"))
+    val _two = session.open_surface("surf2", _tree("two"))
+    val _x1 = session.set_surface_widget_prop("surf1", "one_root", "x", "10")
+    val _y1 = session.set_surface_widget_prop("surf1", "one_root", "y", "40")
+    val _w1 = session.set_surface_widget_prop("surf1", "one_root", "width", "300")
+    val _h1 = session.set_surface_widget_prop("surf1", "one_root", "height", "200")
+    val _x2 = session.set_surface_widget_prop("surf2", "two_root", "x", "80")
+    val _y2 = session.set_surface_widget_prop("surf2", "two_root", "y", "120")
+    val _w2 = session.set_surface_widget_prop("surf2", "two_root", "width", "300")
+    val _h2 = session.set_surface_widget_prop("surf2", "two_root", "height", "200")
+    session.bind_window_surface_with_kind("win1", "surf1", 42u64, "demo.one", "Window One", UI_SURFACE_KIND_HEADLESS)
+    session.bind_window_surface_with_kind("win2", "surf2", 43u64, "demo.two", "Window Two", UI_SURFACE_KIND_HEADLESS)
+    session
+
+fn _bridge() -> WmBridge:
+    host_taskbar_runtime_reset()
+    host_taskbar_runtime_enable("embedded", false)
+    WmBridge.new(_session())
+
+fn _taskbar() -> TaskbarModel:
+    TaskbarModel(
+        pinned: [AppRef(app_id: "terminal", display_name: "Terminal", icon: "term")],
+        running: [
+            WindowRef(window_id: "win1", app_id: "demo.one", title: "Window One", minimized: false),
+            WindowRef(window_id: "win2", app_id: "demo.two", title: "Window Two", minimized: false)
+        ],
+        tray: [TrayItem(item_id: "clock", label: "09:41", icon: "clock")]
+    )
+
+# Same projection the host loop uses: open windows in registration order,
+# then project through the registry.
+fn _scene_from(session: UISession) -> SharedWmScene:
+    var manager = WindowManager.new()
+    for binding in session.window_surfaces.bindings:
+        val tree = session.get_surface(binding.surface_id)
+        if binding.surface_id == "surf1":
+            val _ = manager.open_window("surf1", binding.title, 10, 40, 300, 200, tree)
+        else:
+            val _ = manager.open_window("surf2", binding.title, 80, 120, 300, 200, tree)
+    shared_wm_scene_from_window_manager(manager, session.window_surfaces, 800, 600)
+
+fn _content_area() -> SharedWmRect:
+    SharedWmRect(x: 0, y: 0, width: 800, height: 600)
+
+fn _route_window(scene: SharedWmScene, x: i32, y: i32) -> text:
+    shared_wm_route_content_pointer(scene, _content_area(), x, y, 1000).window_id
+
+fn _top_drawn_window(scene: SharedWmScene) -> text:
+    # Batches: desktop, command lane, then windows in paint order, then taskbar.
+    val composition = shared_wm_scene_draw_ir_composition(scene, _taskbar(), DRAW_IR_BACKEND_GPU, 1000, "09:41", 2)
+    composition.batches[composition.batches.len() - 2].embedding.surface_id
+
+fn _equal_z_window(id: text, x: i32) -> SharedWmWindow:
+    SharedWmWindow(surface_id: id, window_id: id, surface_kind: UI_SURFACE_KIND_SIMPLE_WEB, process_id: 1u64, app_id: "demo", title: id, language: "", x: x, y: 60, width: 300, height: 200, tree: nil, html: "", minimized: false, focused: false, z_index: 3, chrome_kind: "titled")
+
+describe "host WM click-to-raise stacking":
+    it "starts with the last registered window on top for draw, route and dispatch":
+        val bridge = _bridge()
+        val scene = _scene_from(bridge.session)
+        expect(_top_drawn_window(scene)).to_equal("surf2")
+        expect(_route_window(scene, 200, 200)).to_equal("win2")
+        expect(shared_wm_dispatch_pointer(scene, _taskbar(), 200, 200, "left", "down", 1000, "09:41", 2).window_id).to_equal("win2")
+
+    it "keeps a clicked lower window raised across scene rebuilds":
+        val bridge = _bridge()
+        # (20,100) is inside win1 only: a body click focuses (and must raise) it.
+        val click = bridge.handle_host_wm_pointer_event(20, 100, "left", "down", 800, 600, 0, 0)
+        expect(click.is_ok()).to_equal(true)
+        # Next host event rebuilds the scene from the registry: win1 must stay on top.
+        val hover = bridge.handle_host_wm_pointer_event(200, 200, "", "move", 800, 600, 0, 0)
+        match hover:
+            Err(_):
+                expect(false).to_equal(true)
+            Ok(marker):
+                expect(marker).to_contain("content_surface=surf1")
+        val scene = _scene_from(bridge.session)
+        expect(_top_drawn_window(scene)).to_equal("surf1")
+        expect(_route_window(scene, 200, 200)).to_equal("win1")
+        expect(shared_wm_dispatch_pointer(scene, _taskbar(), 200, 200, "left", "down", 1000, "09:41", 2).window_id).to_equal("win1")
+        expect(shared_wm_topmost_visible_window_id(scene)).to_equal("win1")
+
+    it "does not reorder registration (taskbar) order when raising":
+        val bridge = _bridge()
+        val _click = bridge.handle_host_wm_pointer_event(20, 100, "left", "down", 800, 600, 0, 0)
+        expect(bridge.session.window_surfaces.bindings[0].surface_id).to_equal("surf1")
+        expect(bridge.session.window_surfaces.bindings[1].surface_id).to_equal("surf2")
+
+    it "opens a newly bound window on top once stacking has started":
+        var registry = UiWindowSurfaceRegistry.new()
+        registry.bind("w1", "s1", 1u64, "a", "A")
+        registry.bind("w2", "s2", 2u64, "b", "B")
+        registry.raise_surface("s1")
+        registry.bind("w3", "s3", 3u64, "c", "C")
+        expect(registry.stack_rank("s3") > registry.stack_rank("s1")).to_equal(true)
+        registry.clear_surface("s1")
+        expect(registry.stack_rank("s1")).to_equal(0)
+
+    it "breaks equal-z ties the same way for draw, route and topmost":
+        # Equal z: the later window paints last (on top), so it must also win hits.
+        val scene = SharedWmScene(width: 800, height: 600, backend: "simple", windows: [_equal_z_window("first", 40), _equal_z_window("second", 120)], background: shared_wm_background_color(0xFF101418u32))
+        expect(_top_drawn_window(scene)).to_equal("second")
+        expect(_route_window(scene, 200, 150)).to_equal("second")
+        expect(shared_wm_dispatch_pointer(scene, _taskbar(), 200, 150, "left", "down", 1000, "09:41", 2).window_id).to_equal("second")
+        expect(shared_wm_topmost_visible_window_id(scene)).to_equal("second")

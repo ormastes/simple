@@ -1,0 +1,74 @@
+# Host wheel scroll units
+#
+# A winit wheel record is either LINES (mouse notch, LineDelta) or PIXELS
+# (precision touchpad, PixelDelta). spl_winit used to merge both into one
+# unitless milli value and every host picked its own scaling (truncating
+# `delta as i32` notches, `delta * 24` px, ...), so a touchpad's 8 px scrolled
+# 8 notches on one host and 192 px on another, and a half-notch truncated to 0.
+# The unit now travels with the delta (`rt_winit_event_wheel_unit` ->
+# GuiWindowEvent.wheel_unit) and is resolved once, in host_wheel_scroll_px.
+use std.spec
+use common.ui.host_input_event.{HOST_WHEEL_UNIT_LINE, HOST_WHEEL_UNIT_PIXEL, HOST_WHEEL_LINE_PX, host_wheel_scroll_px, host_wheel_scroll_notches, host_wheel_milli_from_f64}
+use nogc_sync_mut.ui.gui_renderer.{GuiWindowEvent, GUI_EVT_MOUSE_WHEEL}
+use app.ui_showcase.hosts.host_gui.{gui_event_to_host}
+
+describe "host wheel scroll units":
+    it "converts one raw +up line to one canonical +down line of pixels":
+        expect(host_wheel_scroll_px(1000, HOST_WHEEL_UNIT_LINE)).to_equal(0 - (HOST_WHEEL_LINE_PX as i32))
+        expect(host_wheel_scroll_px(-1000, HOST_WHEEL_UNIT_LINE)).to_equal(HOST_WHEEL_LINE_PX as i32)
+
+    it "passes pixel deltas through without the line scale":
+        expect(host_wheel_scroll_px(-8000, HOST_WHEEL_UNIT_PIXEL)).to_equal(8)
+        expect(host_wheel_scroll_px(8000, HOST_WHEEL_UNIT_PIXEL)).to_equal(-8)
+
+    it "does not let a fractional line truncate to zero":
+        expect(host_wheel_scroll_px(-500, HOST_WHEEL_UNIT_LINE)).to_equal(20)
+        expect(host_wheel_scroll_notches(-500, HOST_WHEEL_UNIT_LINE)).to_equal(1)
+        expect(host_wheel_scroll_notches(300, HOST_WHEEL_UNIT_PIXEL)).to_equal(0)
+
+    it "gives a small touchpad delta at least one notch in its direction":
+        expect(host_wheel_scroll_notches(-8000, HOST_WHEEL_UNIT_PIXEL)).to_equal(1)
+        expect(host_wheel_scroll_notches(8000, HOST_WHEEL_UNIT_PIXEL)).to_equal(-1)
+        expect(host_wheel_scroll_notches(-3000, HOST_WHEEL_UNIT_LINE)).to_equal(3)
+
+    it "round-trips GuiWindowEvent f64 deltas back to milli":
+        expect(host_wheel_milli_from_f64(1.5)).to_equal(1500)
+        expect(host_wheel_milli_from_f64(-0.25)).to_equal(-250)
+
+    it "differentiates HOST_WHEEL_UNIT_LINE from HOST_WHEEL_UNIT_PIXEL for the same magnitude":
+        val delta_milli: i64 = -3000
+        expect(host_wheel_scroll_px(delta_milli, HOST_WHEEL_UNIT_LINE)).to_equal(120)
+        expect(host_wheel_scroll_px(delta_milli, HOST_WHEEL_UNIT_PIXEL)).to_equal(3)
+        expect(host_wheel_scroll_notches(delta_milli, HOST_WHEEL_UNIT_LINE)).to_equal(3)
+        expect(host_wheel_scroll_notches(delta_milli, HOST_WHEEL_UNIT_PIXEL)).to_equal(1)
+
+    it "handles i64::MIN sentinel and saturates extreme deltas to i32 bounds":
+        val i64_min: i64 = -9223372036854775807 - 1
+        val i64_max: i64 = 9223372036854775807
+        val i32_max: i32 = 2147483647
+        val i32_min: i32 = -2147483648
+        expect(host_wheel_scroll_px(i64_min, HOST_WHEEL_UNIT_LINE)).to_equal(0)
+        expect(host_wheel_scroll_px(i64_min, HOST_WHEEL_UNIT_PIXEL)).to_equal(0)
+        expect(host_wheel_scroll_px(i64_max, HOST_WHEEL_UNIT_LINE)).to_equal(i32_min)
+        expect(host_wheel_scroll_px(i64_max, HOST_WHEEL_UNIT_PIXEL)).to_equal(i32_min)
+        expect(host_wheel_scroll_px(0 - i64_max, HOST_WHEEL_UNIT_LINE)).to_equal(i32_max)
+        expect(host_wheel_scroll_px(0 - i64_max, HOST_WHEEL_UNIT_PIXEL)).to_equal(i32_max)
+
+    it "clamps extreme, infinite, and NaN f64 wheel deltas safely":
+        val max_milli: i64 = 9000000000000000
+        val pos_inf = 1.0 / 0.0
+        val neg_inf = -1.0 / 0.0
+        val nan = 0.0 / 0.0
+        expect(host_wheel_milli_from_f64(1.0e20)).to_equal(max_milli)
+        expect(host_wheel_milli_from_f64(-1.0e20)).to_equal(0 - max_milli)
+        expect(host_wheel_milli_from_f64(pos_inf)).to_equal(max_milli)
+        expect(host_wheel_milli_from_f64(neg_inf)).to_equal(0 - max_milli)
+        expect(host_wheel_milli_from_f64(nan)).to_equal(0)
+
+    it "keeps GuiWindowEvent wheel deltas in their unit through the GUI host":
+        val line = GuiWindowEvent(native_id: 0, kind: GUI_EVT_MOUSE_WHEEL, scancode: 0, keycode: 0, btn: 0, pressed: false, x: 0.0, y: 3.0, wheel_unit: HOST_WHEEL_UNIT_LINE)
+        val pixel = GuiWindowEvent(native_id: 0, kind: GUI_EVT_MOUSE_WHEEL, scancode: 0, keycode: 0, btn: 0, pressed: false, x: 0.0, y: 3.0, wheel_unit: HOST_WHEEL_UNIT_PIXEL)
+        expect(line.wheel_unit).to_equal(HOST_WHEEL_UNIT_LINE)
+        expect(pixel.wheel_unit).to_equal(HOST_WHEEL_UNIT_PIXEL)
+        expect(gui_event_to_host(line).is_some()).to_equal(true)
+        expect(gui_event_to_host(pixel).is_some()).to_equal(true)
