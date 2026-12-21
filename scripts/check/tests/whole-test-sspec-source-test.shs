@@ -1,0 +1,86 @@
+#!/bin/sh
+# Exercise the hosted lane runner without granting interpreter execution credit.
+set -eu
+
+scripts=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd -P)
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+repo=$tmp/repo
+cli=$tmp/p4/bin/simple
+spec=test/03_system/fixture_spec.spl
+
+mkdir -p "$repo/scripts/check" "$repo/scripts/lib" "$repo/$(dirname "$spec")" "$(dirname "$cli")"
+cp "$scripts/run-whole-test-lanes.shs" "$repo/scripts/check/"
+cp "$scripts/../lib/host.shs" "$repo/scripts/lib/"
+printf '4\n' > "$tmp/p4/PHASE"
+printf '# original\n' > "$repo/$spec"
+cat > "$cli" <<'EOF'
+#!/bin/sh
+case "$*" in
+    --version) echo 'simple 1.0.0'; exit 0 ;;
+    'test --help') echo 'usage: simple test'; exit 0 ;;
+esac
+if [ "${MODIFY_SPEC:-clean}" != clean ]; then
+    printf '# modified by broad suite\n' >> test/03_system/fixture_spec.spl
+    if [ "$MODIFY_SPEC" = staged ]; then
+        git add -- test/03_system/fixture_spec.spl || exit 2
+    fi
+fi
+echo 'Files: 1 discovered, 1 executed'
+echo 'Results: 1 total, 1 passed, 0 failed'
+EOF
+chmod +x "$cli"
+cat > "$repo/scripts/check/trace-queue-result.shs" <<'EOF'
+#!/bin/sh
+set -eu
+[ "$(git -C "$1" rev-parse HEAD)" = "$2" ]
+[ -z "$(git -C "$1" status --porcelain)" ]
+[ "$3" = --run-queue ]
+result_dir=$TMPDIR/trace-queue.fixture
+mkdir "$result_dir"
+printf 'TRACE_QUEUE source_sha=%s executed_count=2 scenarios=S1,S2 result=pass worker_sha256=%s attempt_id=queue_ctrl_pilot:%s:trace-queue.fixture evidence_ref=%s/result.trace-events.sdnstream\n' \
+    "$2" "$FIXTURE_CLI_DIGEST" "$2" "$result_dir"
+EOF
+printf 'exit 0\n' > "$repo/scripts/check/check-trace-queue-live-replays.shs"
+git init -q "$repo"
+git -C "$repo" add .
+git -C "$repo" -c user.name=Fixture -c user.email=fixture@example.com -c commit.gpgsign=false commit -qm candidate
+source=$(git -C "$repo" rev-parse HEAD)
+. "$scripts/../lib/host.shs"
+digest=$(host_sha256_file "$cli")
+
+run_lane() {
+    MODIFY_SPEC="$1" FIXTURE_CLI_DIGEST="$digest" sh "$repo/scripts/check/run-whole-test-lanes.shs" \
+        --root "$repo" --lane sspec --mode interpreter --trace-queue \
+        --compiler "$cli" --cli-digest "$digest" --producer-phase 4 --producer-digest "$digest" \
+        --source-commit "$source" --compiler-source-commit "$source" --producer-source-commit "$source" \
+        --results-dir "$tmp/$2"
+}
+
+run_lane clean clean > "$tmp/clean.log" 2>&1 || { cat "$tmp/clean.log"; exit 1; }
+grep -Fxq '  status: pass' "$tmp/clean/sspec.sdn"
+grep -Fxq '  executed: 1' "$tmp/clean/sspec.sdn"
+
+for mutation in unstaged staged; do
+    status=0
+    run_lane "$mutation" "$mutation" > "$tmp/$mutation.log" 2>&1 || status=$?
+    if [ "$mutation" = staged ]; then
+        git -C "$repo" diff --cached --name-only | grep -Fxq "$spec"
+    else
+        git -C "$repo" diff --name-only | grep -Fxq "$spec"
+    fi
+    if [ "$status" -ne 2 ]; then
+        printf 'Expected exit 2 for a %s SSpec source change, got %s\n' "$mutation" "$status"
+        cat "$tmp/$mutation.log" "$tmp/$mutation/sspec.sdn"
+        exit 1
+    fi
+    receipt=$tmp/$mutation/sspec.sdn
+    grep -Fxq '  status: blocked' "$receipt"
+    grep -Fxq '  exit_code: 2' "$receipt"
+    grep -Fxq '  status: blocked' "$tmp/$mutation/whole-test-lanes.sdn"
+    grep -Fxq '  executed: 1' "$receipt"
+    grep -Fq 'result=pass' "$tmp/$mutation/queue/gate.log"
+    grep -Fxq 'Results: 1 total, 1 passed, 0 failed' "$tmp/$mutation/sspec.log"
+    git -C "$repo" restore --staged --worktree -- "$spec"
+done
+echo 'PASS - trace-queue SSpec receipt requires the exact checkout after the broad suite'

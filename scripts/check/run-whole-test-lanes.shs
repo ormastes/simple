@@ -984,6 +984,7 @@ run_lanes() {
     _rl_total=0
     _rl_passed=0
     _rl_failed=0
+    _rl_checkout_blocked=0
     _rl_failed_names=""
     _rl_sum_expected=0
     _rl_sum_executed=0
@@ -1070,7 +1071,13 @@ run_lanes() {
             _rl_sum_failed=$((_rl_sum_failed + LANE_FAILED))
             _rl_sum_skipped=$((_rl_sum_skipped + LANE_SKIPPED))
             _rl_sum_pending=$((_rl_sum_pending + LANE_PENDING))
-            if [ "$_rl_rc" -eq 0 ]; then
+            # The pilot intake reads sspec.sdn, so checkout drift must block
+            # this receipt before publication, even with a green queue worker.
+            if [ "$_rl_rc" -eq 0 ] && [ "$TRACE_QUEUE" -eq 1 ] && ! reference_checkout_valid "$_rl_root"; then
+                _rl_st="blocked"
+                _rl_rc=2
+                _rl_checkout_blocked=1
+            elif [ "$_rl_rc" -eq 0 ]; then
                 _rl_st="pass"
                 _rl_passed=$((_rl_passed + 1))
             else
@@ -1088,7 +1095,9 @@ run_lanes() {
     done
 
     _rl_summary_status="pass"
-    if [ "$_rl_failed" -gt 0 ]; then
+    if [ "$_rl_checkout_blocked" -eq 1 ]; then
+        _rl_summary_status="blocked"
+    elif [ "$_rl_failed" -gt 0 ]; then
         _rl_summary_status="fail"
     elif [ "$_rl_dry" -eq 1 ]; then
         _rl_summary_status="dry-run"
@@ -1560,6 +1569,7 @@ EOF
         --producer-source-commit "$_st_producer_commit" --results-dir "$_st_dir/out_queue"
     st_expect_grep "queue-log-preserved" "$_st_dir/out_queue/queue/gate.log" "fixture: no worker receipt"
     st_expect_grep "queue-blocked" "$_st_dir/out_queue/sspec.sdn" "status: blocked"
+    st_expect_rc "queue-broad-suite-source-binding" 0 sh "$SCRIPT_DIR/tests/whole-test-sspec-source-test.shs"
     st_expect_rc "counted-lane-with-digest" 1 sh "$_st_self" --lane sspec --compiler "$_st_dir/p4_pkg/bin/simple_counted" --cli-digest "$_st_cnt_sha" --producer-phase 3 --producer-digest "sha256:p3test" --source-commit "deadbeef" --compiler-source-commit "$_st_compiler_commit" --producer-source-commit "$_st_producer_commit" --root "$_st_dir/repo_no_00" --results-dir "$_st_dir/out_counted"
     st_expect_grep "counted-compiler-source" "$_st_dir/out_counted/sspec.sdn" "compiler_source_commit: \"$_st_compiler_commit\""
     st_expect_grep "counted-producer-source" "$_st_dir/out_counted/whole-test-lanes.sdn" "producer_source_commit: \"$_st_producer_commit\""
