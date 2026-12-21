@@ -19,6 +19,7 @@ const products = {
     test_runner: 'essentials/simple_test_runner.exe',
     portable_build_runner: 'essentials/simple_build_runner.exe',
 };
+const sourceScopes = ['src', 'scripts', 'config', 'examples/10_tooling', 'test/04_smoke', 'tools/counterpart'];
 const productLogs = ['p4-cli-release.log', 'p4-simple_test_runner.log', 'p4-simple_build_runner.log'];
 
 function demand(ok, reason) {
@@ -59,7 +60,7 @@ function processEnvironment() {
     const env = {};
     for (const [name, value] of Object.entries(process.env)) {
         const key = name.toUpperCase();
-        if (!/^(SIMPLE_|BOOTSTRAP_|NODE_|BASH_ENV$|BASH_FUNC_|ENV$|BASHOPTS$|SHELLOPTS$|PERL5OPT$|PERL5LIB$|PERLLIB$|CDPATH$|MSYS2_ARG_CONV_EXCL$|MSYS2_ENV_CONV_EXCL$|CL$|_CL_$|CC$|CXX$|LINK$|_LINK_$)/.test(key)
+        if (!/^(SIMPLE_|BOOTSTRAP_|NODE_|BASH_ENV$|BASH_FUNC_|ENV$|BASHOPTS$|SHELLOPTS$|PERL5OPT$|PERL5LIB$|PERLLIB$|CDPATH$|CLANG_CONFIG_|CPATH$|C_INCLUDE_PATH$|CPLUS_INCLUDE_PATH$|OBJC_INCLUDE_PATH$|COMPILER_PATH$|GCC_EXEC_PREFIX$|SDKROOT$|LIBRARY_PATH$|CFLAGS$|CPPFLAGS$|LDFLAGS$|MSYS2_ARG_CONV_EXCL$|MSYS2_ENV_CONV_EXCL$|CL$|_CL_$|CC$|CXX$|LINK$|_LINK_$)/.test(key)
             && !/^(GIT_|GIT$)/.test(key)) env[key] = value;
     }
     return env;
@@ -94,6 +95,20 @@ function inventory(root, under = '') {
     visit(under);
     return rows.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
         .map(([member, hash]) => hash + '  ' + member + '\n').join('');
+}
+
+function verifyInputIndex(gitRun, scope = sourceScopes) {
+    const tracked = gitRun(['ls-files', '-v', '-z', '--', ...scope]).split('\0').filter(Boolean);
+    const skipped = tracked.find(entry => /^[Sa-z] /.test(entry));
+    demand(tracked.length > 0 && !skipped, 'missing, skipped or assumed-unchanged build input: ' + (skipped ?? 'empty index'));
+    const ignored = gitRun(['ls-files', '--others', '--ignored', '--exclude-standard', '-z', '--',
+        ...scope]).split('\0').find(entry => /\.(?:spl|c|cc|cpp|cxx|h|hh|hpp|sdn)$/i.test(entry));
+    demand(!ignored, 'ignored source outside the reviewed checkout: ' + ignored);
+}
+
+function verifyExpectedSnapshot(observed, expected) {
+    demand(/^[0-9a-f]{64}$/.test(expected) && observed === expected,
+        'stock source snapshot differs from the independently pinned input inventory');
 }
 
 function phase3Origin(content, expected) {
@@ -132,6 +147,31 @@ function verifyTerminalTrace(log) {
         line.startsWith('[build-phase3-phase4] build-mode=file ')), 'producer did not finish ordinary file mode');
 }
 
+function verifyX64Pe(file) {
+    const fd = fs.openSync(file, 'r');
+    try {
+        const size = fs.fstatSync(fd).size;
+        const dos = Buffer.alloc(64);
+        demand(size > 1024 && fs.readSync(fd, dos, 0, dos.length, 0) === dos.length
+            && dos.readUInt16LE(0) === 0x5a4d, 'missing Windows PE executable: ' + file);
+        const offset = dos.readUInt32LE(60);
+        const pe = Buffer.alloc(26);
+        demand(offset >= dos.length && offset <= size - pe.length
+            && fs.readSync(fd, pe, 0, pe.length, offset) === pe.length
+            && pe.readUInt32LE(0) === 0x4550 && pe.readUInt16LE(4) === 0x8664
+            && pe.readUInt16LE(6) > 0 && pe.readUInt16LE(20) >= 2 && pe.readUInt16LE(24) === 0x20b,
+        'not a Windows x64 PE executable: ' + file);
+    } finally {
+        fs.closeSync(fd);
+    }
+}
+
+function productRuntime(root) {
+    const roots = ['bin/lib', 'lib'].filter(subdir =>
+        fs.lstatSync(path.join(root, subdir), { throwIfNoEntry: false }));
+    return { roots, assets: roots.map(subdir => inventory(root, subdir)).join('') };
+}
+
 function writeTerminal(file, fields) {
     const temporary = file + '.new';
     const fd = fs.openSync(temporary, 'wx');
@@ -155,6 +195,8 @@ function witness(config) {
     for (const name of toolNames) tools[name] = physical(config[name]);
     const node = physical(process.execPath);
     const origin = physical(config['producer-provenance']);
+    const expectedSource = physical(config['source-snapshot']);
+    const sourceSnapshotSha = config['source-snapshot-sha256'];
     const checkout = physical(config.checkout, true);
     const runtime = physical(config.runtime, true);
 
@@ -162,6 +204,7 @@ function witness(config) {
         for (const [name, file] of Object.entries(tools)) pin(file, config[name + '-sha256']);
         pin(node, config['node-sha256']);
         pin(origin, config['producer-provenance-sha256']);
+        pin(expectedSource, sourceSnapshotSha);
     }
     checkTools();
     const producerSource = phase3Origin(fs.readFileSync(origin, 'utf8'), config['producer-sha256']);
@@ -180,6 +223,7 @@ function witness(config) {
         .map(name => [name, env[name] ?? '']));
     env.PATH = [path.dirname(tools.git), path.dirname(tools.clang), env.PATH].filter(Boolean).join(path.delimiter);
     env.OS = 'Windows_NT';
+    env.GIT_NO_REPLACE_OBJECTS = '1';
     env.SIMPLE_CC = tools.clang.replaceAll('\\', '/');
     env.SIMPLE_NO_STUB_FALLBACK = '1';
 
@@ -202,7 +246,7 @@ function witness(config) {
     const git = tools.git;
     function gitRun(root, args) {
         pin(git, gitSha256);
-        return run(git, ['-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=false',
+        return run(git, ['--no-replace-objects', '-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=false',
             '-C', root, ...args], { env: gitInput.gitEnvironment() });
     }
     function verifyCheckout() {
@@ -218,6 +262,8 @@ function witness(config) {
             demand(gitRun(root, ['status', '--porcelain', '--untracked-files=normal', '--ignore-submodules=none']) === '',
                 'producer source checkout is dirty: ' + root);
         }
+        verifyInputIndex(args => gitRun(checkout, args));
+        verifyInputIndex(args => gitRun(spipe, args), ['.']);
         gitInput.verifyGitInputs({ checkout, revision: config.source, git, gitSha256, requireHead: true,
             inventory: [script, facade, 'scripts/check/lib/bootstrap-stage3/command-snapshot.shs',
                 'src/app/cli/main.spl', 'src/app/test_runner_new/main.spl', 'src/app/buildrunner/main.spl'] });
@@ -259,7 +305,10 @@ function witness(config) {
         demand(fs.statSync(dest).size > 0, 'empty stock source input snapshot');
         return sourceSha;
     }
-    const sourceSnapshotSha = sourceSnapshot('source.before');
+    const retainedExpectedSource = path.join(output, 'source.expected');
+    fs.copyFileSync(expectedSource, retainedExpectedSource, fs.constants.COPYFILE_EXCL);
+    pin(retainedExpectedSource, sourceSnapshotSha);
+    verifyExpectedSnapshot(sourceSnapshot('source.before'), sourceSnapshotSha);
     const started = new Date().toISOString();
     const buildLog = path.join(output, 'stock-p4.log');
     const fd = fs.openSync(buildLog, 'wx');
@@ -275,13 +324,13 @@ function witness(config) {
     verifyCheckout();
     checkTools();
     verifyBashTools();
-    demand(sourceSnapshot('source.after') === sourceSnapshotSha, 'stock source inventory changed during build');
+    verifyExpectedSnapshot(sourceSnapshot('source.after'), sourceSnapshotSha);
     demand(digest(inventory(runtime)) === config['runtime-sha256'], 'build runtime inputs changed');
     const root = physical(path.join(build, productRoot), true);
     const productPins = {};
     for (const [name, relative] of Object.entries(products)) {
         const file = physical(path.join(root, relative));
-        demand(fs.statSync(file).size > 1024, 'missing stock Stage 4/5 product: ' + name);
+        verifyX64Pe(file);
         productPins[name] = sha(file);
     }
     demand(new Set([...Object.values(productPins), config['producer-sha256']]).size === 4,
@@ -292,15 +341,22 @@ function witness(config) {
         demand(fs.statSync(file).size > 0, 'missing stock Stage 4/5 command log: ' + name);
         stageLogs[name] = sha(file);
     }
-    const assetRoots = ['bin/lib', 'lib'].filter(subdir => fs.existsSync(path.join(root, subdir)));
-    const productAssets = assetRoots.map(subdir => inventory(root, subdir)).join('');
-    fs.writeFileSync(path.join(output, 'product-runtime.sha256'), productAssets, { flag: 'wx' });
+    const { roots: assetRoots, assets: productAssets } = productRuntime(root);
+    const runtimeOutputInventory = path.join(output, 'product-runtime.sha256');
+    const productRuntimeSha = digest(productAssets);
+    fs.writeFileSync(runtimeOutputInventory, productAssets, { flag: 'wx' });
     checkTools();
     pin(buildLog, buildLogSha);
     pin(runtimeInventory, config['runtime-sha256']);
+    pin(retainedExpectedSource, sourceSnapshotSha);
     pin(path.join(output, 'source.before'), sourceSnapshotSha);
     pin(path.join(output, 'source.after'), sourceSnapshotSha);
     for (const [name, relative] of Object.entries(products)) pin(path.join(root, relative), productPins[name]);
+    for (const [name, hash] of Object.entries(stageLogs)) pin(path.join(build, 'logs', name), hash);
+    const recheckedRuntime = productRuntime(root);
+    demand(recheckedRuntime.roots.join('\0') === assetRoots.join('\0')
+        && digest(recheckedRuntime.assets) === productRuntimeSha, 'stock product runtime inventory changed');
+    pin(runtimeOutputInventory, productRuntimeSha);
 
     const fields = {
         schema: 'simple-windows-local-p4-producer-witness-v1',
@@ -311,9 +367,10 @@ function witness(config) {
         target, backend: 'llvm', compile_mode: 'file', build_exit: 0, started_utc: started,
         completed_utc: new Date().toISOString(), checkout, runtime, product_root: root,
         runtime_input_inventory_sha256: config['runtime-sha256'],
-        produced_runtime_inventory_sha256: digest(productAssets),
+        produced_runtime_inventory_sha256: productRuntimeSha,
         produced_runtime_roots: assetRoots, stock_p4_log_sha256: buildLogSha,
         stock_product_log_sha256: stageLogs, stock_arguments: bootstrapArgs,
+        vc_sdk_authority: 'observed-environment-only-header-library-tool-bytes-not-admitted',
         toolchain_environment: toolchainEnv, tool_paths: tools, node_sha256: config['node-sha256'],
         product_paths: products, product_sha256: productPins,
     };
@@ -323,12 +380,15 @@ function witness(config) {
 
 function main(argv) {
     const keys = ['checkout', 'source', 'tree', 'spipe', 'runtime', 'runtime-sha256', 'output',
-        'threads', 'node-sha256', 'producer-provenance', 'producer-provenance-sha256'];
+        'threads', 'node-sha256', 'producer-provenance', 'producer-provenance-sha256',
+        'source-snapshot', 'source-snapshot-sha256'];
     for (const name of toolNames) keys.push(name, name + '-sha256');
     if (argv.length === 1 && argv[0] === '--help') {
         console.log('Usage: node scripts/check/run-windows-p4-producer-witness.cjs\n  '
             + keys.map(key => '--' + key + ' VALUE').join('\n  '));
         console.log('Use a clean Windows x64 MSVC shell and independently pinned tools and runtime inputs.');
+        console.log('Supply the independent stock bootstrap_stage3_source_snapshot output and its expected SHA-256.');
+        console.log('VC/SDK environment is recorded only; a consumer must independently admit its header/library/tool inputs.');
         console.log('Runtime inventory is ordinal relative paths with one line per file: SHA-256, two spaces, path, LF.');
         return;
     }
@@ -340,7 +400,7 @@ function main(argv) {
     witness(values);
 }
 
-module.exports = { phase3Origin, verifyTerminalTrace, writeTerminal };
+module.exports = { phase3Origin, verifyTerminalTrace, writeTerminal, verifyExpectedSnapshot, verifyInputIndex, verifyX64Pe };
 
 if (require.main === module) {
     try {
