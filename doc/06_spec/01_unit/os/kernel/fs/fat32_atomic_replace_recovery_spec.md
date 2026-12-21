@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 14 | 14 | 0 | 0 |
+| 16 | 16 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -432,12 +432,32 @@ expect(caps.same_volume_only).to_equal(true)
 
 </details>
 
+### Journal read failures (REQ-OS-KERNEL-001)
+
+The device presents generation 9 as DONE and generation 10 as COMMITTED. Each injected read failure must return Io with zero writes.
+
+```simple
+describe "FAR-003 journal read errors":
+    it "an unreadable committed payload blocks fallback to the older DONE bank":
+        # @req: REQ-OS-KERNEL-001
+        step("Fail the newest payload in each bank position")
+        _expect_journal_io(0, 17u64, false)
+        _expect_journal_io(1, 25u64, true)
+
+    it "descriptor and header failures stop recovery before publication":
+        # @req: REQ-OS-KERNEL-001
+        step("Reject descriptor I/O errors and truncated bank headers")
+        _expect_journal_io(0, 2u64, false)
+        _expect_journal_io(0, 16u64, true)
+        _expect_journal_io(1, 24u64, true)
+```
+
 ## Scenario Summary
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 14 |
-| Active scenarios | 14 |
+| Total scenarios | 16 |
+| Active scenarios | 16 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
