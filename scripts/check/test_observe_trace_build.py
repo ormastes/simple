@@ -45,6 +45,37 @@ class ObservationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unresolved open descriptor"):
             self.summarize(gate + md.replace("</tmp/note.md>", "") + END)
 
+    def test_quoted_return_pattern_cannot_spoof_outcome(self):
+        gate = 'execve("/usr/bin/sh", ["sh", "scripts/check/trace-enforce-gate.shs", "foo) = -1 bar"], 0x1234) = 0\n'
+        md = 'openat(AT_FDCWD, "/tmp/a) = -1 b.md", O_RDONLY) = 3</tmp/a) = -1 b.md>\n'
+        failed = (
+            'execve("/usr/bin/sh", ["sh", "scripts/check/trace-enforce-gate.shs", "x) = 0 "], 0x1234)'
+            " = -1 ENOENT (No such file or directory)\n"
+        )
+        self.assertEqual(self.summarize(gate + md + failed + END), (1, 1))
+
+    def test_open_flags_o_path_and_variants(self):
+        o_path_rdonly = 'openat(AT_FDCWD, "note.md", O_RDONLY|O_CLOEXEC|O_PATH) = 3</tmp/note.md>\n'
+        o_path_only = 'openat(AT_FDCWD, "note.md", O_PATH|O_CLOEXEC) = 3</tmp/note.md>\n'
+        wronly = 'openat(AT_FDCWD, "note.md", O_WRONLY|O_CREAT, 0644) = 3</tmp/note.md>\n'
+        openat2_rd = 'openat2(AT_FDCWD, "a.md", {flags=O_RDONLY|O_CLOEXEC, resolve=0}, 24) = 4</tmp/a.md>\n'
+        openat2_path = 'openat2(AT_FDCWD, "b.md", {flags=O_RDONLY|O_PATH, resolve=0}, 24) = 5</tmp/b.md>\n'
+        deleted = 'openat(3</tmp,dir>, "c.md", O_RDONLY) = 6</tmp,dir/c.md (deleted)>\n'
+        self.assertEqual(
+            self.summarize(EXEC + o_path_rdonly + o_path_only + wronly + openat2_rd + openat2_path + deleted + END),
+            (0, 2),
+        )
+
+    def test_unfinished_resumed_and_signal(self):
+        body = (
+            EXEC
+            + 'openat(AT_FDCWD, "note.md", O_RDONLY <unfinished ...>\n'
+            + "--- SIGCHLD {si_signo=SIGCHLD} ---\n"
+            + "<... openat resumed>) = 3</tmp/note.md>\n"
+            + END
+        )
+        self.assertEqual(self.summarize(body), (0, 1))
+
 
 if __name__ == "__main__":
     unittest.main()
