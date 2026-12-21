@@ -1416,6 +1416,24 @@ The `receipt.sdn` SHA-256 is
 GPU timer throughput, full-image rendering parity and the production Simple
 caller still require separate evidence.
 
+### Windows hardware OpenCL MiB-scale readback
+
+The stock Windows OpenCL source-kernel gate at release source
+`2cd2b6e42cb40838c09c3ac776aad3c6f26915f8` used a physical NVIDIA
+GeForce GT 705 with driver 391.35. Each of the fill, copy, alpha and
+scroll kernels returned 262,144 32-bit words via a blocking device
+readback. The four reads transferred 4 MiB in total. All 1,048,576
+returned words matched an independent scalar reference.
+
+The single stock command took 6.569 s, including C compilation and
+linking, OpenCL device/context and program setup, uploads, dispatch,
+readback, verification and output. The Windows path did not run the
+font case. This run checks physical OpenCL C kernel readback. The
+shipped Simple caller and comparative accelerator performance still
+need their own evidence.
+
+[OpenCL replay and recorded outputs](../../08_tracking/evidence/langref_windows_opencl_mib_2026-12-21.md)
+
 ### Linux x64 native UTF-8 and vector provider evidence
 
 At release source `68d7a1f3a6cc2125dd34667206ae029ef4adb07f`, the stock C runtime
