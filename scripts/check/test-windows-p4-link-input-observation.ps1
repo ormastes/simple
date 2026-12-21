@@ -325,19 +325,34 @@ try {
     Require ($v7Observed.Count -eq 1 -and $v7Observed[0].path -ceq 'C:\a.lib' -and
         $v7Observed[0].status -ceq 'matches-observed-installed-library') 'V7 regular archive match failed'
 
-    # Path traversal, backslash, control char, newline -> unverified-path-encoding.
+    # Path traversal, backslash, and control char in readable PAX entries.
     $badPathTar = Join-Path $synRoot 'bad-path.tar'
     $badPathTarSha = New-TestArchive $badPathTar @(
         @{ name='probe/C/libs/../escape.lib'; bytes=$libABytes },
         @{ name='probe/C/libs/sub\bad.lib'; bytes=$libABytes },
-        @{ name=('probe/C/libs/' + [char]1 + 'ctrl.lib'); bytes=$libABytes },
-        @{ name=('probe/C/libs/' + [char]10 + 'nl.lib'); bytes=$libABytes }
+        @{ name=('probe/C/libs/' + [char]1 + 'ctrl.lib'); bytes=$libABytes }
     )
     $badPaths = Observe-ArchiveLibraries $badPathTar $badPathTarSha 'probe' $synKnown
-    Require ($badPaths.Count -eq 4) 'Expected four unverified-path-encoding rows'
+    Require ($badPaths.Count -eq 3) 'Expected three unverified-path-encoding rows'
     foreach ($row in $badPaths) {
         Require ($row.status -ceq 'unverified-path-encoding' -and $null -eq $row.path -and $null -eq $row.inventory_id) "Unsupported TAR path was accepted: $($row.entry)"
     }
+
+    # V7 can carry the literal newline in its name field. A PAX reader refuses
+    # the same name when the writer emits it in the extended header.
+    $newlineName = 'probe/C/libs/' + [char]10 + 'nl.lib'
+    $newlineV7Tar = Join-Path $synRoot 'newline-v7.tar'
+    $newlineV7Sha = New-TestArchive $newlineV7Tar @(
+        @{ kind='v7regular'; name=$newlineName; bytes=$libABytes }
+    ) -Format ([System.Formats.Tar.TarEntryFormat]::V7)
+    $newlineRows = Observe-ArchiveLibraries $newlineV7Tar $newlineV7Sha 'probe' $synKnown
+    Require ($newlineRows.Count -eq 1 -and $newlineRows[0].entry -ceq $newlineName -and
+        $newlineRows[0].status -ceq 'unverified-path-encoding' -and
+        $null -eq $newlineRows[0].path -and $null -eq $newlineRows[0].inventory_id) 'V7 newline path was not faithfully reported as unverified'
+
+    $invalidPaxTar = Join-Path $synRoot 'invalid-newline-pax.tar'
+    $invalidPaxSha = New-TestArchive $invalidPaxTar @(@{ name=$newlineName; bytes=$libABytes })
+    Test-Refusal { Observe-ArchiveLibraries $invalidPaxTar $invalidPaxSha 'probe' $synKnown } 'extended header.*invalid records'
 
     # Invalid stem / archive sha256.
     Test-Refusal { Observe-ArchiveLibraries $goodTar 'not-a-sha' 'probe' $synKnown } 'Invalid pinned archive identity'
