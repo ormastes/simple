@@ -15,7 +15,7 @@ const repo = path.join(root, 'repo');
 const workspace = path.resolve(__dirname, '../../..');
 const digest = value => createHash('sha256').update(value).digest('hex');
 const cli = 'a'.repeat(64), producer = 'b'.repeat(64), producerSource = 'c'.repeat(40);
-let candidate;
+let candidate, priorCandidate;
 
 function git(cwd, ...args) {
     return execFileSync('git', ['-C', cwd, '-c', 'user.email=fixture@example.com', '-c', 'user.name=fixture',
@@ -35,8 +35,12 @@ before(() => {
         fs.writeFileSync(path.join(repo, name), git(workspace, 'show', `HEAD:${name}`) + '\n');
     }
     git(repo, 'add', '.');
-    git(repo, 'commit', '-qm', 'synthetic candidate inputs');
+    git(repo, 'commit', '-qm', 'prior synthetic candidate inputs');
+    priorCandidate = git(repo, 'rev-parse', 'HEAD');
+    git(repo, 'commit', '--allow-empty', '-qm', 'new synthetic candidate with the same inputs');
     candidate = git(repo, 'rev-parse', 'HEAD');
+    assert.equal(git(repo, 'rev-parse', `${candidate}^`), priorCandidate);
+    assert.equal(git(repo, 'rev-parse', `${candidate}^{tree}`), git(repo, 'rev-parse', `${priorCandidate}^{tree}`));
 });
 
 after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -77,7 +81,10 @@ function fixture(variant = () => {}) {
 }
 
 test('verified fixture matches the protected diagnostic reader', () => {
-    assert.match(verify(fixture()), /^QUEUE_PILOT_INTAKE .* transport=caller-verified$/);
+    // Deliberate draft-only control: the positive fixture now supplies an old receipt.
+    assert.match(verify(fixture(files => {
+        files['sspec.sdn'] = files['sspec.sdn'].replace(candidate, priorCandidate);
+    })), /^QUEUE_PILOT_INTAKE .* transport=caller-verified$/);
 });
 
 test('wrong candidate is refused', () => {
@@ -96,7 +103,7 @@ test('a tree identifier does not stand in for an exact candidate commit', () => 
 
 test('stale candidate-bound SSpec receipt is refused even with matching file hash', () => {
     assert.throws(() => verify(fixture(files => {
-        files['sspec.sdn'] = files['sspec.sdn'].replace(candidate, '9'.repeat(40));
+        files['sspec.sdn'] = files['sspec.sdn'].replace(candidate, priorCandidate);
     })), /SSpec field source_commit mismatch/);
 });
 
