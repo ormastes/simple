@@ -137,6 +137,49 @@ cmd_extract() {
     END { emit() }' "$_src" || die "extract: cannot read $_src"
 }
 
+capture_shard_file() (
+    [ ! -L "$1" ] || return 1
+    [ -e "$1" ] || return 0
+    [ -f "$1" ] && [ -r "$1" ] && cat "$1" > "$2"
+)
+
+shard_file_matches_capture() (
+    [ ! -L "$1" ] || return 1
+    if [ -f "$2" ]; then
+        [ -f "$1" ] && cmp -s "$1" "$2"
+    else
+        [ ! -e "$1" ]
+    fi
+)
+
+shard_wal_is_idle() (
+    [ -f "$1" ] || return 0
+    if LC_ALL=C awk '/[^[:space:]]/ { active = 1 } END { exit active }' "$1"; then
+        return 0
+    fi
+    {
+        IFS= read -r _wal_header && IFS= read -r _wal_line || return 1
+    } < "$1"
+    _wal_cr=$(printf '\r')
+    [ "${_wal_header%"$_wal_cr"}" = '#wal-version:2' ] || return 1
+    _wal_record=${_wal_line%"$_wal_cr"}
+    printf '%s\n' "$_wal_record" | LC_ALL=C awk -F '[|]' '
+        function i64(value, digits, limit) {
+            if (value !~ /^(0|-?[1-9][0-9]*)$/) return 0
+            digits = value; limit = "9223372036854775807"
+            if (sub(/^-/, "", digits)) limit = "9223372036854775808"
+            return length(digits) < 19 || (length(digits) == 19 && ("x" digits) <= ("x" limit))
+        }
+        NF == 7 && i64($1) && $2 == "Checkpoint" && $3 == "" && $4 == "" && $5 == "" && i64($6) {
+            printf "%s|Checkpoint||||%s", $1, $6; good = 1
+        }
+        END { if (!good) exit 1 }' > "$2" || return 1
+    _wal_hash=$(csm_hash_hex crc32 "$2") || return 1
+    _wal_crc=$(printf '%u' "0x$_wal_hash") || return 1
+    [ "${_wal_record##*|}" = "$_wal_crc" ] || return 1
+    printf '%s\n%s\n' "$_wal_header" "$_wal_line" > "$2" && cmp -s "$1" "$2"
+)
+
 cmd_write() (
     _id=$1; _src=$2; _legacy=${3:-$DEFAULT_LEGACY}
     case "$_id" in *[!A-Za-z0-9_.-]*|"") die "bad bug id '$_id'" ;; esac
@@ -145,11 +188,19 @@ cmd_write() (
     [ ! -d "$_out" ] && [ ! -L "$_out" ] || die "invalid shard destination $_out"
     _stage=$(mktemp -d "$_d/.shard-write.XXXXXXXX") || die "cannot stage shard $_out"
     trap 'rm -rf "$_stage"' 0
+    # Ordinary shell callers hold the registry lease. SDK writers can publish
+    # independently, so refuse observed pending journals or changed preimages.
+    capture_shard_file "$_out" "$_stage/previous" || die "cannot observe shard $_out"
+    capture_shard_file "$_out.wal" "$_stage/journal" || die "cannot read shard WAL $_out.wal"
+    shard_wal_is_idle "$_stage/journal" "$_stage/checkpoint" || die "pending or invalid shard WAL $_out.wal"
     _work="$_stage/$_id.sdn"
     cmd_extract "$_id" "$_src" > "$_work" || die "cannot write staged shard $_out"
     _alg=$(shard_algo) || die "cannot select seal algorithm for $_out"
     _hex=$(csm_hash_hex "$_alg" "$_work") || die "cannot hash staged shard $_out with $_alg"
     _new="$(csm_stem "$_out").${_alg}_$_hex.csm"
+
+    shard_file_matches_capture "$_out" "$_stage/previous" || die "target shard changed before publication $_out"
+    shard_file_matches_capture "$_out.wal" "$_stage/journal" || die "shard WAL changed before publication $_out.wal"
 
     # Follow the legacy writer order. A reader may see both seals during the
     # replacement, which fails closed. Prune only after the bytes are published.
