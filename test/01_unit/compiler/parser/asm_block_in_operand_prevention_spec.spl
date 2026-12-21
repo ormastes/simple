@@ -1,0 +1,94 @@
+# @tag: unit, compiler, parser, asm, cranelift
+# @cover src/compiler_rust/parser/src/expressions/binary.rs
+# @cover src/compiler_rust/parser/src/stmt_parsing/asm.rs
+"""Prevention spec for asm_block_form_discards_operand_constraints_2026-09-01.
+
+Verifies out of process using `std.spec.engine_probe`:
+1. Sibling block-form operand constraints (`out(reg)`, `inout(reg)`,
+   `lateout(reg)`, named `a = in(reg)`) still parse cleanly and reject loudly
+   with `E-ASM-OPERANDS-UNSUPPORTED` under Cranelift object compilation.
+2. Volatile-only `asm volatile: "nop"` still compiles cleanly (`rc=0`) and
+   produces an object file.
+3. Ordinary multiline `x\\n    in arr` membership expressions outside `asm:`
+   blocks continue to parse and evaluate accurately under the interpreter.
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary, probe_spawn_is_reentrant, run_under_engine}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.io_runtime.{file_exists, file_write, file_delete, dir_create_all, dir_remove_all, getpid, time_now_unix_micros}
+
+val COMPILE_TIMEOUT_MS: i64 = 60000
+val COMPILE_MAX_OUTPUT: i64 = 262144
+
+fn _compile_probe(name: text, source: text) -> (text, text, i64, bool):
+    if probe_spawn_is_reentrant():
+        return ("", "engine_probe: reentrant spawn refused", -1, false)
+    val dir = get_temp_dir() + "/asm_in_prev_{getpid()}_{time_now_unix_micros()}"
+    val _ = dir_create_all(dir)
+    val src_path = dir + "/" + name + ".spl"
+    val obj_path = dir + "/" + name + ".o"
+    val _ = file_write(src_path, source)
+    val (out, err, rc) = process_run_bounded(
+        simple_binary(),
+        ["compile", src_path, "-o", obj_path, "--backend=cranelift"],
+        COMPILE_TIMEOUT_MS,
+        COMPILE_MAX_OUTPUT,
+    )
+    val emitted = file_exists(obj_path)
+    val _ = file_delete(obj_path)
+    val _ = file_delete(src_path)
+    val _ = dir_remove_all(dir)
+    (out, err, rc, emitted)
+
+fn _run_interp_probe(name: text, source: text) -> (text, text, i64):
+    val dir = get_temp_dir() + "/asm_in_prev_interp_{getpid()}_{time_now_unix_micros()}"
+    val _ = dir_create_all(dir)
+    val src_path = dir + "/" + name + ".spl"
+    val _ = file_write(src_path, source)
+    val result = run_under_engine(src_path, "interpreter")
+    val _ = file_delete(src_path)
+    val _ = dir_remove_all(dir)
+    result
+
+describe "block-form asm operand constraint prevention":
+    it "rejects out, inout, lateout, and named in constraints with E-ASM-OPERANDS-UNSUPPORTED":
+        val out_src = "fn probe():\n    var x: u64 = 0\n    asm volatile:\n        \"nop\"\n        out(reg) x\nfn main() -> i64:\n    probe()\n    0\n"
+        val (_o1, e1, r1, _em1) = _compile_probe("out_reg", out_src)
+        expect(r1).to_be_greater_than(0)
+        expect(e1).to_contain("E-ASM-OPERANDS-UNSUPPORTED")
+
+        val inout_src = "fn probe():\n    var x: u64 = 0\n    asm volatile:\n        \"nop\"\n        inout(reg) x\nfn main() -> i64:\n    probe()\n    0\n"
+        val (_o2, e2, r2, _em2) = _compile_probe("inout_reg", inout_src)
+        expect(r2).to_be_greater_than(0)
+        expect(e2).to_contain("E-ASM-OPERANDS-UNSUPPORTED")
+
+        val lateout_src = "fn probe():\n    var x: u64 = 0\n    asm volatile:\n        \"nop\"\n        lateout(reg) x\nfn main() -> i64:\n    probe()\n    0\n"
+        val (_o3, e3, r3, _em3) = _compile_probe("lateout_reg", lateout_src)
+        expect(r3).to_be_greater_than(0)
+        expect(e3).to_contain("E-ASM-OPERANDS-UNSUPPORTED")
+
+        val named_in_src = "fn probe(x: u64):\n    asm volatile:\n        \"nop\"\n        a = in(reg) x\nfn main() -> i64:\n    probe(1)\n    0\n"
+        val (_o4, e4, r4, _em4) = _compile_probe("named_in_reg", named_in_src)
+        expect(r4).to_be_greater_than(0)
+        expect(e4).to_contain("E-ASM-OPERANDS-UNSUPPORTED")
+
+    it "still compiles volatile-only asm blocks cleanly under Cranelift":
+        val ctrl_src = "fn probe():\n    asm volatile: \"nop\"\nfn main() -> i64:\n    probe()\n    0\n"
+        val (_out, _err, rc, emitted) = _compile_probe("volatile_only", ctrl_src)
+        expect(rc).to_equal(0)
+        expect(emitted).to_equal(true)
+
+    it "preserves multiline leading in membership expressions outside asm blocks":
+        val mem_src = "fn has_item(x: i64, arr: [i64]) -> bool:\n" +
+            "    x\n" +
+            "        in arr\n" +
+            "fn main() -> i64:\n" +
+            "    val arr = [1, 2, 3]\n" +
+            "    print has_item(2, arr)\n" +
+            "    print has_item(9, arr)\n" +
+            "    0\n"
+        val (out, _err, rc) = _run_interp_probe("multiline_in", mem_src)
+        expect(rc).to_equal(0)
+        expect(out.trim()).to_equal("true\nfalse")

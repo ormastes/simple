@@ -2,10 +2,64 @@
 queue_decl=doc/08_tracking/trace/features/queue_ctrl_pilot.sdn
 queue_manual=doc/06_spec/03_system/app/traceability/feature/queue_ctrl_reset_spec.md
 queue_spec=test/03_system/app/traceability/feature/queue_ctrl_reset_spec.spl
+queue_controller=src/app/queue_ctrl_pilot/controller_v1.spl
 
 queue_scenarios() {
     "$1" S1 REQ-QUEUE-0042 AC-QUEUE-01 "S1 reset idle" s1-reset-idle
     "$1" S2 REQ-QUEUE-0043 AC-QUEUE-02 "S2 reset pending" s2-reset-pending
+}
+
+# This checks the authored pilot obligation and its exported symbol names.
+# The compiler writer inventory and source-bound proof receipts are separate.
+queue_formal_writer_issue() {
+    LC_ALL=C awk -F ',' '
+        function trim(value) {
+            sub(/^[[:space:]]+/, "", value)
+            sub(/[[:space:]]+$/, "", value)
+            return value
+        }
+        BEGIN {
+            count = split("queue_ctrl_init_v1 queue_ctrl_apply_cmd_v1 queue_ctrl_reset_v1 queue_ctrl_force_abort_reset_v1", required, " ")
+            for (i = 1; i <= count; i++) wanted[required[i]] = 1
+        }
+        FILENAME == ARGV[1] {
+            if (/^[^[:space:]#]/) section = $0 ~ /^formal_properties[[:space:]]*\|/
+            if (section && trim($1) == "PROP-IDLE-INV-01") {
+                rows++
+                if (NF != 5 || trim($2) != "REQ-QUEUE-0042" ||
+                    trim($3) != "state_invariant" || trim($4) != "QueueCtrlV1") bad = 1
+                n = split(trim($5), writers, /[+]/)
+                for (i = 1; i <= n; i++) {
+                    writer = writers[i]
+                    if (!(writer in wanted) && issue == "") issue = "unexpected authored writer " writer
+                    if (++listed[writer] != 1 && issue == "") issue = "duplicate authored writer " writer
+                }
+            }
+            next
+        }
+        {
+            quotes = gsub(/"""/, "&")
+            if (quotes) {
+                if (quotes % 2) doc = !doc
+                next
+            }
+        }
+        !doc && /^pub fn [a-z_][a-z_0-9]*\(/ {
+            name = $0
+            sub(/^pub fn /, "", name)
+            sub(/\(.*/, "", name)
+            exported[name]++
+        }
+        END {
+            if (rows != 1 || bad) issue = "expected one state invariant PROP-IDLE-INV-01 for REQ-QUEUE-0042 and QueueCtrlV1"
+            for (i = 1; i <= count && issue == ""; i++) {
+                writer = required[i]
+                if (listed[writer] != 1) issue = "missing authored writer " writer
+                else if (exported[writer] != 1) issue = "expected one exported controller symbol " writer
+            }
+            if (issue != "") { print issue; exit 1 }
+        }
+    ' "$1" "$2"
 }
 
 # The pilot uses direct, four-space it declarations and names the AC in a

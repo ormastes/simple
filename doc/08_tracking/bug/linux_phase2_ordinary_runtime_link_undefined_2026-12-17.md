@@ -2,7 +2,7 @@
 
 - id: linux_phase2_ordinary_runtime_link_undefined_2026-12-17
 - severity: high (blocks the Linux phase ladder at Phase 2, so Phase 3/4 too)
-- status: fix pending (PR on release/1.0.0)
+- Status: CLOSED (2026-12-21)
 - found: 2026-12-16 local ladder climb, worktree at 56fa03ea1f8 (rel100-fnvalue)
 
 ## Symptom
@@ -57,3 +57,11 @@ that unconditional `--runtime-bundle` line is removed (negative run: rc=1).
 A Linux phase-ladder Phase 2 built with the fix links and passes Hello; the
 reproducer is that climb, the prevention is `check-no-shard-build-default.shs`.
 Changing the bundle changes the runtime fingerprint, so the first rebuild is cold.
+
+## Closure Evidence (2026-12-21)
+
+- `scripts/bootstrap/build-next-phase-ci.shs` fix (`--runtime-bundle core-c-bootstrap` on all platforms) landed pre-squash in `7a26d97c111`.
+- Companion `scripts/bootstrap/phase-ladder-step.shs` `build_essentials()` omission merged on `release/1.0.0` in PR `#18615` (`39ca173c91d`).
+- Linux `core-c-bootstrap` Phase 2 (`2d4224fb…`), Phase 3 (`cfc5d872…`), Phase 4 (`303df736…`), and `p4/essentials/simple_cli` (`34ed7da7…`, `1,632/1,632` objects) linked with `0` undefined symbols and passed native Hello smoke.
+- Prevention gate `sh scripts/check/check-no-shard-build-default.shs` passed (`68,055` files scanned, `4` bootstrap default-mode scripts checked).
+- Evidence note: `doc/08_tracking/evidence/rel100_p4_stage4_bugclose_2026-12-21.md`.

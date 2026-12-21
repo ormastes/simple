@@ -1,0 +1,82 @@
+# Decode one hybrid Rice / exponential-Golomb symbol in a ProRes slice.
+use std.common.media.core.{CodecError}
+
+@allow(primitive_api) # Bitstream syntax uses bit offsets, numeric VLC tables and signed transform coefficients.
+pub struct ProResSymbol:
+    value: i64
+    next_bit: i64
+
+fn _bit(data: [u8], offset: i64) -> i64:
+    ((data[offset / 8] as i64) >> (7 - offset % 8)) & 1
+
+@allow(primitive_api) # Bitstream syntax uses bit offsets, numeric VLC tables and signed transform coefficients.
+pub fn prores_decode_symbol(data: [u8], start_bit: i64, end_bit: i64, codebook: u8) -> Result<ProResSymbol, CodecError>:
+    if start_bit < 0 or end_bit <= start_bit or end_bit > data.len() * 8:
+        return Err(CodecError.InvalidHeader("ProRes entropy range"))
+    val book = codebook as i64
+    val switch_bits = book & 3
+    val rice = book >> 5
+    val order = (book >> 2) & 7
+    var pos = start_bit
+    var zeros: i64 = 0
+    while pos < end_bit and _bit(data, pos) == 0:
+        zeros = zeros + 1
+        pos = pos + 1
+    if pos == end_bit:
+        return Err(CodecError.InvalidHeader("ProRes missing prefix terminator"))
+    pos = pos + 1
+    var bits = rice
+    var base = zeros << rice
+    if zeros > switch_bits:
+        bits = zeros - switch_bits - 1 + order
+        if bits > 31:
+            return Err(CodecError.InvalidHeader("ProRes oversized symbol"))
+        base = ((switch_bits + 1) << rice) + (1 << bits) - (1 << order)
+    if bits > end_bit - pos:
+        return Err(CodecError.InvalidHeader("ProRes truncated suffix"))
+    var suffix: i64 = 0
+    while bits > 0:
+        suffix = (suffix << 1) | _bit(data, pos)
+        bits = bits - 1
+        pos = pos + 1
+    Ok(ProResSymbol(value: base + suffix, next_bit: pos))
+
+# The first block of each plane starts with an absolute signed DC coefficient.
+@allow(primitive_api) # Bitstream syntax uses bit offsets, numeric VLC tables and signed transform coefficients.
+pub fn prores_first_dc(data: [u8], start_bit: i64, end_bit: i64) -> Result<ProResSymbol, CodecError>:
+    val decoded = prores_decode_symbol(data, start_bit, end_bit, 0xb8u8)?
+    val signed = (decoded.value >> 1) ^ -(decoded.value & 1)
+    Ok(ProResSymbol(value: signed, next_bit: decoded.next_bit))
+
+@allow(primitive_api) # Bitstream syntax uses bit offsets, numeric VLC tables and signed transform coefficients.
+pub struct ProResDcPlane:
+    coefficients: [i64]
+    next_bit: i64
+
+# A ProRes slice covers at most eight macroblocks and four blocks per plane
+# per macroblock. The previous delta magnitude selects the next codebook.
+@allow(primitive_api) # Bitstream syntax uses bit offsets, numeric VLC tables and signed transform coefficients.
+pub fn prores_decode_dc_plane(data: [u8], start_bit: i64, end_bit: i64, blocks: i64) -> Result<ProResDcPlane, CodecError>:
+    if blocks < 1 or blocks > 32:
+        return Err(CodecError.InvalidHeader("ProRes slice block count"))
+    val first = prores_first_dc(data, start_bit, end_bit)?
+    val codebooks: [u8] = [0x04u8, 0x28u8, 0x28u8, 0x4du8, 0x4du8, 0x70u8, 0x70u8]
+    var values: [i64] = [first.value]
+    var pos = first.next_bit
+    var previous = first.value
+    var index: i64 = 5
+    var sign: i64 = 0
+    while values.len() < blocks:
+        val symbol = prores_decode_symbol(data, pos, end_bit, codebooks[index])?
+        pos = symbol.next_bit
+        index = symbol.value
+        if index > 6:
+            index = 6
+        if symbol.value == 0:
+            sign = 0
+        else:
+            sign = sign ^ -(symbol.value & 1)
+            val magnitude = (symbol.value + 1) >> 1
+            previous = previous + ((magnitude ^ sign) - sign)
+        values.push(previous)
+    Ok(ProResDcPlane(coefficients: values, next_bit: pos))

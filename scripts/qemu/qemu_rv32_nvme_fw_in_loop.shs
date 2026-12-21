@@ -26,6 +26,7 @@ PAYLOAD=0xA5C35A7E
 fail() { echo "STATUS: FAIL rv32-nvme-qemu-host-parity: $1" >&2; exit 1; }
 for tool in qemu-system-riscv32 "$GDB" "$NM" sha256sum; do command -v "$tool" >/dev/null 2>&1 || fail "missing $tool"; done
 cd "$ROOT"
+. "$ROOT/scripts/fpga/rv32-bram-elf.shs"
 if [ -z "$FW_ELF" ]; then
   [ -x "$SIMPLE_BINARY" ] || fail "missing pure-Simple runtime: $SIMPLE_BINARY"
   NVME_RV32_QEMU_HOST=1 NVME_RV32_SIMPLE_BIN="$SIMPLE_BINARY" \
@@ -34,17 +35,13 @@ if [ -z "$FW_ELF" ]; then
 fi
 [ -f "$FW_ELF" ] || fail "missing firmware: $FW_ELF"
 
-nand_start_hex="$($NM -n "$FW_ELF" | awk '$3 == "_nandram_start" { print $1; exit }')"
-nand_end_hex="$($NM -n "$FW_ELF" | awk '$3 == "_nandram_end" { print $1; exit }')"
-entry="$($NM -n "$FW_ELF" | awk '$3 == "_rv32_direct_entry" { print $1; exit }')"
-[ -n "$nand_start_hex" ] || fail "missing _nandram_start"
-[ -n "$nand_end_hex" ] || fail "missing _nandram_end"
-[ "$((0x$nand_end_hex - 0x$nand_start_hex))" -eq 256 ] ||
-  fail "invalid .nandram size"
-nand_start="0x$nand_start_hex"
-[ "$entry" = "80000000" ] || fail "invalid entry: $entry"
-
 mkdir -p "$WORK"
+staged="$WORK/firmware.elf"
+layout=$(rv32_stage_service_elf "$FW_ELF" "$staged" "$NM") || fail "invalid service ELF layout"
+FW_ELF="$staged"
+set -- $layout
+nand_start="0x$2"
+echo "  Service ELF layout verified (entry=0x80000000 stack=0x$1 nand=0x$2..0x$3)"
 sha256sum "$FW_ELF" >"$WORK/firmware.sha256"
 QEMU_LOG="$WORK/qemu.log"
 rm -f "$QEMU_LOG"

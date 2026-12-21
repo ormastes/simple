@@ -1,0 +1,79 @@
+# @tag: unit, compiler, interpreter, enum, scope
+# @cover src/compiler_rust/compiler/src/interpreter/node_exec.rs
+"""Reproducer spec for match_arm_enum_variants_not_scoped_2026-12-05.
+
+Runs out-of-process interpreter probes via `std.spec.engine_probe.run_under_engine`
+verifying that an enum declared inside a `match` arm resolves within that arm
+and is not visible after the `match` completes (`variable `Arm` not found`).
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{run_under_engine}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.io_runtime.{file_write, file_delete, dir_create_all, dir_remove_all, getpid, time_now_unix_micros}
+
+fn _with_temp_probe(name: text, body: text) -> (text, text):
+    val dir = get_temp_dir() + "/match_arm_enum_repro_{getpid()}_{time_now_unix_micros()}"
+    val _ = dir_create_all(dir)
+    val path = dir + "/" + name + ".spl"
+    val _ = file_write(path, body)
+    (dir, path)
+
+fn _cleanup_probe(dir: text, path: text):
+    val _ = file_delete(path)
+    val _ = dir_remove_all(dir)
+
+fn _inside_arm_source() -> text:
+    """fn run() -> i64:
+    val x = match 1:
+        case 1:
+            enum Arm:
+                P
+                Q
+            val inside = Arm.P
+            print "inside={inside}"
+            7
+        case _:
+            1
+    print "x={x}"
+    x
+fn main() -> i64:
+    val r = run()
+    if r == 7:
+        return 0
+    1
+"""
+
+fn _leaked_after_match_source() -> text:
+    """fn run() -> i64:
+    val x = match 1:
+        case 1:
+            enum Arm:
+                P
+                Q
+            0
+        case _:
+            1
+    val leaked = Arm.P
+    print "x={x} leaked={leaked}"
+    x
+fn main() -> i64:
+    run()
+"""
+
+describe "match arm enum variant scoping reproducer":
+    it "allows resolving Arm.P inside its declaring match arm":
+        val (dir, path) = _with_temp_probe("inside_arm", _inside_arm_source())
+        val (out, err, rc) = run_under_engine(path, "interpreter")
+        _cleanup_probe(dir, path)
+        expect(rc).to_equal(0)
+        expect(out).to_contain("inside=Arm::P")
+        expect(out).to_contain("x=7")
+
+    it "rejects Arm.P after the match arm exits":
+        val (dir, path) = _with_temp_probe("leaked_arm", _leaked_after_match_source())
+        val (out, err, rc) = run_under_engine(path, "interpreter")
+        _cleanup_probe(dir, path)
+        expect(rc).to_be_greater_than(0)
+        expect(err).to_contain("Arm")
+        expect(err).to_contain("not found")

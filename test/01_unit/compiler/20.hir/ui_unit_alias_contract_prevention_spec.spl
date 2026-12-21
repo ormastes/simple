@@ -1,0 +1,46 @@
+# @req REQ-SSPEC-COMPILER
+# Purpose: Prevention spec for ui_c1_unit_nil_type_aliases_native_2026_10_16.
+# Pins the owner contract (doc/08_tracking/bug/ui_c1_unit_nil_type_aliases_native_2026_10_16.md):
+# - HIR lowers canonical lowercase `unit` and `void` to HirTypeKind.Unit
+# - Capital `Unit` remains intentionally unaliased (reports unresolved type: Unit)
+# - UI owners and JS array_forEach keep canonical `unit` signatures with no @workaround tags
+# @tag: unit, compiler, hir
+
+use std.io.{file_read}
+use std.spec.{describe, it, expect}
+use compiler.common.config.Logger
+use compiler.frontend.frontend.parse_full_frontend
+use compiler.core.parser.{parser_has_errors}
+use compiler.hir.hir_lowering.types.HirLowering
+use compiler.hir.hir_lowering.items.*
+
+fn ui_unit_lowering_errors(source: text) -> text:
+    val parsed = parse_full_frontend(source, "ui_unit_contract.spl", "ui_unit_contract", Logger(level: 0))
+    expect(parser_has_errors()).to_be(false)
+    var lowering = HirLowering.with_filename("ui_unit_contract.spl")
+    val _module = lowering.lower_module(parsed)
+    var messages: [text] = []
+    for error in lowering.errors:
+        messages.push(error.message)
+    messages.join("\n")
+
+describe "UI C1 unit alias contract prevention":
+    it "lowers canonical lowercase unit and void in Result signatures without errors":
+        expect(ui_unit_lowering_errors("fn ok_unit() -> Result<unit, text>:\n    Ok(())\n")).to_equal("")
+        expect(ui_unit_lowering_errors("fn ok_void() -> Result<void, text>:\n    Ok(())\n")).to_equal("")
+
+    it "keeps capital Unit intentionally unaliased in HIR lowering":
+        val errors = ui_unit_lowering_errors("fn bad_cap() -> Result<Unit, text>:\n    Ok(())\n")
+        expect(errors).to_contain("unresolved type: Unit")
+
+    it "keeps JS array_forEach on canonical unit callback return without workaround tags":
+        val arr_src = file_read("src/lib/js/builtins/array.spl")
+        expect(arr_src).to_contain("fn array_forEach(arr: [JsValue], callback: (JsValue) -> unit):")
+        expect(arr_src.contains("@workaround")).to_be(false)
+
+    it "keeps UI Result<unit, ...> owners free of retired workaround tags":
+        for p in ["src/app/ui.web/bounded_channel.spl", "src/app/ui.web/wm_bridge.spl", "src/app/ui.web/_HostTaskbarRuntime/host_taskbar_runtime.spl"]:
+            val src = file_read(p)
+            expect(src.contains("Result<unit,")).to_be(true)
+            expect(src.contains("Result<Unit,")).to_be(false)
+            expect(src.contains("@workaround")).to_be(false)

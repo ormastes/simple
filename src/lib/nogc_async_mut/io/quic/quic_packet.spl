@@ -10,7 +10,13 @@
 # number, and payload offset. Crypto protection is NOT applied here —
 # the header is parsed from plaintext or after header-protection removal.
 #
-# Reference: RFC 9000 §17, §16
+# Reference: RFC 9000 §17, §16; RFC 9001 §5.3-§5.4
+
+use std.io.quic.quic_crypto.{
+    QuicPacketKeys, QUIC_AEAD_TAG_LEN,
+    quic_aead_seal_bytes, quic_aead_open_bytes,
+    quic_header_protect_mask, quic_apply_header_protection
+}
 
 # ============================================================================
 # Constants — QUIC version and packet type markers
@@ -397,3 +403,317 @@ export QUIC_VERSION_1, QUIC_LONG_HEADER_BIT, QUIC_FIXED_BIT
 export QUIC_LH_TYPE_INITIAL, QUIC_LH_TYPE_ZERO_RTT, QUIC_LH_TYPE_HANDSHAKE, QUIC_LH_TYPE_RETRY
 export QUIC_MAX_CONN_ID_LEN
 export QuicPacketType, QuicVarintOk, QuicVarintResult, QuicPacketHeader, QuicHeaderResult
+
+# ============================================================================
+# Packet Protection & Unprotection — RFC 9001 §5.3–§5.4
+# ============================================================================
+
+class QuicUnprotectedPacket:
+    """Authenticated, unprotected QUIC packet extracted from a UDP datagram."""
+    packet_type: QuicPacketType
+    version: i64
+    dest_conn_id: [u8]
+    src_conn_id: [u8]
+    token: [u8]
+    packet_number: i64
+    payload: [u8]
+    total_len: i64
+
+enum QuicUnprotectResult:
+    """Result of unprotecting and authenticating one QUIC packet."""
+    Ok(QuicUnprotectedPacket)
+    Err(msg: text)
+
+fn _qpkt_encode_pn_bytes(pn: i64, pn_len: i64) -> [u8]:
+    var out: [u8] = []
+    if pn_len == 4:
+        out.push(((pn >> 24) & 0xff) as u8)
+        out.push(((pn >> 16) & 0xff) as u8)
+        out.push(((pn >> 8) & 0xff) as u8)
+        out.push((pn & 0xff) as u8)
+    elif pn_len == 2:
+        out.push(((pn >> 8) & 0xff) as u8)
+        out.push((pn & 0xff) as u8)
+    else:
+        out.push((pn & 0xff) as u8)
+    out
+
+fn _qpkt_slice(data: [u8], start: i64, length: i64) -> [u8]:
+    var out: [u8] = []
+    if start < 0 or length < 0 or start > data.len() or length > data.len() - start:
+        return out
+    var i: i64 = 0
+    while i < length:
+        out.push(data[start + i])
+        i = i + 1
+    out
+
+fn _qpkt_decode_pn(largest_pn: i64, truncated_pn: i64, pn_len: i64) -> i64:
+    """RFC 9000 Appendix A.3 packet number reconstruction."""
+    val expected_pn = largest_pn + 1
+    val pn_nbits = pn_len * 8
+    val pn_win = 1 << pn_nbits
+    val pn_hwin = pn_win / 2
+    val pn_mask = pn_win - 1
+    val candidate_pn = (expected_pn & (~pn_mask)) | truncated_pn
+    if candidate_pn <= expected_pn - pn_hwin and candidate_pn < (1 << 62) - pn_win:
+        return candidate_pn + pn_win
+    if candidate_pn > expected_pn + pn_hwin and candidate_pn >= pn_win:
+        return candidate_pn - pn_win
+    candidate_pn
+
+fn protect_quic_long_packet(
+    pkt_type: QuicPacketType,
+    dcid: [u8],
+    scid: [u8],
+    token: [u8],
+    pn: i64,
+    payload: [u8],
+    keys: QuicPacketKeys,
+    pad_to_min: i64
+) -> [u8]:
+    """Build and protect a QUIC v1 long-header packet (Initial/Handshake/ZeroRTT)."""
+    if dcid.len() > QUIC_MAX_CONN_ID_LEN or scid.len() > QUIC_MAX_CONN_ID_LEN or pn < 0:
+        return []
+    var lh_type: i64 = QUIC_LH_TYPE_INITIAL
+    var is_initial = false
+    match pkt_type:
+        case Initial:
+            lh_type = QUIC_LH_TYPE_INITIAL
+            is_initial = true
+        case Handshake:
+            lh_type = QUIC_LH_TYPE_HANDSHAKE
+        case ZeroRTT:
+            lh_type = QUIC_LH_TYPE_ZERO_RTT
+        case _:
+            return []
+
+    val pn_len: i64 = 2
+    val first_byte = QUIC_LONG_HEADER_BIT | QUIC_FIXED_BIT | (lh_type << 4) | (pn_len - 1)
+    var prefix: [u8] = [
+        first_byte as u8,
+        ((QUIC_VERSION_1 >> 24) & 0xff) as u8,
+        ((QUIC_VERSION_1 >> 16) & 0xff) as u8,
+        ((QUIC_VERSION_1 >> 8) & 0xff) as u8,
+        (QUIC_VERSION_1 & 0xff) as u8,
+        dcid.len() as u8
+    ]
+    _quic_pkt_append_bytes(prefix, dcid)
+    prefix.push(scid.len() as u8)
+    _quic_pkt_append_bytes(prefix, scid)
+    if is_initial:
+        _quic_pkt_append_bytes(prefix, quic_varint_encode(token.len()))
+        _quic_pkt_append_bytes(prefix, token)
+
+    var plaintext = _qpkt_slice(payload, 0, payload.len())
+    val min_plain_for_sample = 4 - pn_len
+    while plaintext.len() < min_plain_for_sample:
+        plaintext.push(0u8)
+
+    if pad_to_min > 0:
+        # Reserve 2 bytes for varint length (safe up to 16383 bytes)
+        val est_hdr_len = prefix.len() + 2 + pn_len
+        val min_pt = pad_to_min - est_hdr_len - QUIC_AEAD_TAG_LEN
+        while plaintext.len() < min_pt:
+            plaintext.push(0u8)
+
+    val pkt_len_field = pn_len + plaintext.len() + QUIC_AEAD_TAG_LEN
+    val len_bytes = quic_varint_encode(pkt_len_field)
+    if len_bytes.len() == 0:
+        return []
+    var header = _qpkt_slice(prefix, 0, prefix.len())
+    _quic_pkt_append_bytes(header, len_bytes)
+    val pn_offset = header.len()
+    _quic_pkt_append_bytes(header, _qpkt_encode_pn_bytes(pn, pn_len))
+
+    val ct_tag = quic_aead_seal_bytes(keys, pn, header, plaintext)
+    if ct_tag.len() < 4 - pn_len + 16:
+        return []
+    val sample_start = 4 - pn_len
+    val sample = _qpkt_slice(ct_tag, sample_start, 16)
+    val mask = quic_header_protect_mask(keys.hp_key, sample)
+    val protected_hdr = quic_apply_header_protection(header, mask, pn_offset, pn_len)
+    var out = protected_hdr
+    _quic_pkt_append_bytes(out, ct_tag)
+    out
+
+fn protect_quic_short_packet(
+    dcid: [u8],
+    pn: i64,
+    payload: [u8],
+    keys: QuicPacketKeys
+) -> [u8]:
+    """Build and protect a QUIC 1-RTT short-header packet."""
+    if dcid.len() > QUIC_MAX_CONN_ID_LEN or pn < 0:
+        return []
+    val pn_len: i64 = 2
+    val first_byte = QUIC_FIXED_BIT | (pn_len - 1)
+    var header: [u8] = [first_byte as u8]
+    _quic_pkt_append_bytes(header, dcid)
+    val pn_offset = header.len()
+    _quic_pkt_append_bytes(header, _qpkt_encode_pn_bytes(pn, pn_len))
+
+    var plaintext = _qpkt_slice(payload, 0, payload.len())
+    val min_plain_for_sample = 4 - pn_len
+    while plaintext.len() < min_plain_for_sample:
+        plaintext.push(0u8)
+
+    val ct_tag = quic_aead_seal_bytes(keys, pn, header, plaintext)
+    if ct_tag.len() < 4 - pn_len + 16:
+        return []
+    val sample = _qpkt_slice(ct_tag, 4 - pn_len, 16)
+    val mask = quic_header_protect_mask(keys.hp_key, sample)
+    val protected_hdr = quic_apply_header_protection(header, mask, pn_offset, pn_len)
+    var out = protected_hdr
+    _quic_pkt_append_bytes(out, ct_tag)
+    out
+
+fn unprotect_quic_packet(
+    data: [u8],
+    offset: i64,
+    expected_dcid_len: i64,
+    keys: QuicPacketKeys,
+    largest_pn: i64
+) -> QuicUnprotectResult:
+    """Remove header protection and AEAD-open one QUIC packet at offset."""
+    if offset < 0 or offset >= data.len():
+        return QuicUnprotectResult.Err("packet offset out of bounds")
+    val first_prot = (data[offset] as i64) & 0xff
+    val is_long = (first_prot & QUIC_LONG_HEADER_BIT) != 0
+
+    if not is_long:
+        if expected_dcid_len < 0 or expected_dcid_len > QUIC_MAX_CONN_ID_LEN:
+            return QuicUnprotectResult.Err("invalid expected DCID length")
+        val pn_offset = offset + 1 + expected_dcid_len
+        if pn_offset + 4 + 16 > data.len():
+            return QuicUnprotectResult.Err("short packet too short for HP sample")
+        val sample = _qpkt_slice(data, pn_offset + 4, 16)
+        val mask = quic_header_protect_mask(keys.hp_key, sample)
+        val first_clear = first_prot ^ ((mask[0] as i64) & 0x1f)
+        if (first_clear & QUIC_FIXED_BIT) == 0:
+            return QuicUnprotectResult.Err("short packet fixed bit not set")
+        val pn_len = (first_clear & 0x03) + 1
+        val payload_start = pn_offset + pn_len
+        val ct_len = data.len() - payload_start
+        if ct_len < QUIC_AEAD_TAG_LEN:
+            return QuicUnprotectResult.Err("short packet ciphertext truncated")
+        var aad: [u8] = [first_clear as u8]
+        val dcid = _qpkt_slice(data, offset + 1, expected_dcid_len)
+        _quic_pkt_append_bytes(aad, dcid)
+        var trunc_pn: i64 = 0
+        var pi: i64 = 0
+        while pi < pn_len:
+            val pb = ((data[pn_offset + pi] as i64) & 0xff) ^ ((mask[1 + pi] as i64) & 0xff)
+            aad.push(pb as u8)
+            trunc_pn = (trunc_pn << 8) | pb
+            pi = pi + 1
+        val full_pn = _qpkt_decode_pn(largest_pn, trunc_pn, pn_len)
+        val ct = _qpkt_slice(data, payload_start, ct_len)
+        match quic_aead_open_bytes(keys, full_pn, aad, ct):
+            case Err(msg):
+                return QuicUnprotectResult.Err("short packet AEAD failed: {msg}")
+            case Ok(pt):
+                return QuicUnprotectResult.Ok(QuicUnprotectedPacket(
+                    packet_type: QuicPacketType.OneRTT,
+                    version: QUIC_VERSION_1,
+                    dest_conn_id: dcid,
+                    src_conn_id: [],
+                    token: [],
+                    packet_number: full_pn,
+                    payload: pt,
+                    total_len: data.len() - offset
+                ))
+
+    # Long header
+    if data.len() - offset < 7:
+        return QuicUnprotectResult.Err("long packet truncated")
+    val version = (((data[offset + 1] as i64) & 0xff) << 24) |
+                  (((data[offset + 2] as i64) & 0xff) << 16) |
+                  (((data[offset + 3] as i64) & 0xff) << 8) |
+                  ((data[offset + 4] as i64) & 0xff)
+    if version != QUIC_VERSION_1:
+        return QuicUnprotectResult.Err("unsupported QUIC version")
+    val dcid_r = _read_conn_id(data, offset + 5)
+    var dcid: [u8] = []
+    var scid: [u8] = []
+    var pos: i64 = 0
+    match dcid_r:
+        case Err(msg): return QuicUnprotectResult.Err(msg)
+        case Ok(d):
+            dcid = d.bytes
+            match _read_conn_id(data, d.new_offset):
+                case Err(msg): return QuicUnprotectResult.Err(msg)
+                case Ok(s):
+                    scid = s.bytes
+                    pos = s.new_offset
+
+    val lh_type = (first_prot >> 4) & 0x03
+    var pkt_type = QuicPacketType.Initial
+    var token: [u8] = []
+    if lh_type == QUIC_LH_TYPE_INITIAL:
+        pkt_type = QuicPacketType.Initial
+        match quic_varint_decode(data, pos):
+            case Err(msg): return QuicUnprotectResult.Err("initial token: {msg}")
+            case Ok(tr):
+                val tstart = pos + tr.consumed
+                if tr.value > data.len() - tstart:
+                    return QuicUnprotectResult.Err("initial token truncated")
+                token = _qpkt_slice(data, tstart, tr.value)
+                pos = tstart + tr.value
+    elif lh_type == QUIC_LH_TYPE_HANDSHAKE:
+        pkt_type = QuicPacketType.Handshake
+    elif lh_type == QUIC_LH_TYPE_ZERO_RTT:
+        pkt_type = QuicPacketType.ZeroRTT
+    else:
+        return QuicUnprotectResult.Err("unprotect unsupported long packet type")
+
+    var pkt_len_val: i64 = 0
+    var pn_offset: i64 = 0
+    match quic_varint_decode(data, pos):
+        case Err(msg): return QuicUnprotectResult.Err("long packet length: {msg}")
+        case Ok(lr):
+            pkt_len_val = lr.value
+            pn_offset = pos + lr.consumed
+    if pkt_len_val < QUIC_AEAD_TAG_LEN + 1 or pkt_len_val > data.len() - pn_offset:
+        return QuicUnprotectResult.Err("long packet length out of bounds")
+    val pkt_end = pn_offset + pkt_len_val
+    if pn_offset + 4 + 16 > pkt_end:
+        return QuicUnprotectResult.Err("long packet too short for HP sample")
+    val sample = _qpkt_slice(data, pn_offset + 4, 16)
+    val mask = quic_header_protect_mask(keys.hp_key, sample)
+    val first_clear = first_prot ^ ((mask[0] as i64) & 0x0f)
+    if (first_clear & QUIC_FIXED_BIT) == 0:
+        return QuicUnprotectResult.Err("long packet fixed bit not set")
+    val pn_len = (first_clear & 0x03) + 1
+    if pkt_len_val < pn_len + QUIC_AEAD_TAG_LEN:
+        return QuicUnprotectResult.Err("long packet ciphertext truncated")
+
+    var aad: [u8] = [first_clear as u8]
+    _quic_pkt_append_bytes(aad, _qpkt_slice(data, offset + 1, pn_offset - (offset + 1)))
+    var trunc_pn: i64 = 0
+    var pi: i64 = 0
+    while pi < pn_len:
+        val pb = ((data[pn_offset + pi] as i64) & 0xff) ^ ((mask[1 + pi] as i64) & 0xff)
+        aad.push(pb as u8)
+        trunc_pn = (trunc_pn << 8) | pb
+        pi = pi + 1
+    val full_pn = _qpkt_decode_pn(largest_pn, trunc_pn, pn_len)
+    val ct_start = pn_offset + pn_len
+    val ct = _qpkt_slice(data, ct_start, pkt_end - ct_start)
+    match quic_aead_open_bytes(keys, full_pn, aad, ct):
+        case Err(msg):
+            return QuicUnprotectResult.Err("long packet AEAD failed: {msg}")
+        case Ok(pt):
+            return QuicUnprotectResult.Ok(QuicUnprotectedPacket(
+                packet_type: pkt_type,
+                version: version,
+                dest_conn_id: dcid,
+                src_conn_id: scid,
+                token: token,
+                packet_number: full_pn,
+                payload: pt,
+                total_len: pkt_end - offset
+            ))
+
+export QuicUnprotectedPacket, QuicUnprotectResult
+export protect_quic_long_packet, protect_quic_short_packet, unprotect_quic_packet

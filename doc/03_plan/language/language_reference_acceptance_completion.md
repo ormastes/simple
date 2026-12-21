@@ -29,9 +29,10 @@ Baseline reviewed on 2026-12-20 from `release/1.0.0` at
 
 The `config/sdoctest.sdn` defaults exclude `doc/06_spec/**`. Run authored guide examples explicitly. Regenerate generated manuals from the owning SSpec with `--no-index` for incremental work, and check generated links and scenario IDs against source. Run the full index generation separately and record its discovery scope.
 
+Run both typed-queue matrices through the managed native lane with its admitted
+CLI, producer receipt and matching worker inputs. [Typed-queue command](../../../test/fixtures/unit_native/typed_queue.md#managed-native-qualification)
+
 ```sh
-SIMPLE_BIN="$candidate" sh scripts/check/check-typed-queue.shs
-SIMPLE_BIN="$candidate" sh scripts/check/check-typed-queue.shs --api
 SIMPLE_BINARY="$candidate" SIMPLE_TEST_BINARY="$candidate" "$candidate" test --sdoctest doc/07_guide/quick_reference/syntax_quick_reference.md --mode=interpreter --no-db
 SIMPLE_BINARY="$candidate" SIMPLE_TEST_BINARY="$candidate" "$candidate" test --sdoctest doc/07_guide/language/syntax.md --mode=interpreter --no-db
 SIMPLE_BINARY="$candidate" SIMPLE_TEST_BINARY="$candidate" "$candidate" test --sdoctest doc/07_guide/language/type_system.md --mode=interpreter --no-db
@@ -54,8 +55,13 @@ Extend the existing [Caret traceability acceptance plan](../sys_test/caret_trace
 | J12, index integrity | Corrupt or remove an index, interrupt publication, and create a new commit with stale evidence. Check partial/stale UI states and CI exit `2` whenever mandatory inputs are missing. Compare normalized node/edge sets for incremental and full rebuilds. |
 | J13, fast path | Measure cold, warm unrelated, warm related, and queue-merge cases on the real compiler and SCV paths. Warm unrelated builds should introduce zero trace subprocesses and zero Markdown reads. Report SCV capture separately from compilation and linking. |
 
-The public SCV CLI currently marks an empty registry as valid. The missing-index
-fix and preview/freeze dispatch tests are in the [owning Caret suite PR](https://github.com/ormastes/simple-caret-suite/pull/55).
+The paths-only SCV `trace-gate` reports incomplete evidence and exits `2` in
+preview and `--freeze` when it has no verified registry. The dispatcher,
+adapter, and integration spec from [Caret suite PR #59](https://github.com/ormastes/simple-caret-suite/pull/59)
+(merge `0d8bb32d022a`) were backported to Simple in `dc16d8827ec9`. The
+[hosted check](https://github.com/ormastes/simple-caret-suite/actions/runs/50762610541/job/156645472105)
+for Caret head `ae502c9feb86` failed to find an attested Linux x86-64 RC
+`.spk`. Its compile, native probe, and test step was skipped.
 Run both SCV dispatch and typed evaluator specs with the admitted full SDK.
 Corruption and interrupted-publication tests still require a registry publisher
 whose output is bound to the candidate revision.
@@ -84,14 +90,30 @@ document without changing its bytes. The [hosted required check](https://github.
 at `9ea791aa8e0f02bd8651dc927824310d32d38b45` exited `1` with `TRACE-REF`
 and `R-DANGLING-REF`, naming the old path and the existing declaration. The
 draft closed unmerged. The [release fix](https://github.com/ormastes/simple/pull/19003)
-passed its separate healthy run on the same base. Release has no GitHub merge
-queue configured. The combined `merge_group` candidate still has offline
-fixture coverage.
+passed its separate healthy run on the same base.
+
+`ormastes/simple` is public and owned by a user account. GitHub requires
+organization ownership for a public repository to use its native merge queue.
+At this review, the effective `release/1.0.0` rules had no `merge_queue` rule,
+and the Actions API reported zero `merge_group` runs. The combined
+`merge_group` candidate still has offline fixture coverage. [GitHub merge queue availability](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue)
+
+The source-only broker packs the official `refs/pull/<number>/merge` ref.
+The SPipe self-review broker resolves the live PR head and publishes
+`SPipe Self Review Admission` against that SHA. Before production rollout,
+protected group admission must authenticate complete group membership,
+validate each live PR admission, and bind the required check to the exact
+merge-group SHA.
 The [integration required check](https://github.com/ormastes/simple/actions/runs/50690451139)
 passed all 28 controls at `de1d9a9cc3c8`. Its final freshness check refused the
 candidate because the release base advanced during validation. The separate
 [offline workflow](https://github.com/ormastes/simple/actions/runs/50687036783)
 passed all 11 intake controls at `fa480e5b57aa`.
+Two later hosted release PRs each passed traceability, the full seal step,
+evidence-digest checks and all 120 fast-gate rows. The final freshness step
+exited `1` because the release tip had advanced past the first parent of each
+checked merge. The exact candidates, landed trees, log digests and replay
+commands are recorded with the [hosted stale-base evidence](../../08_tracking/evidence/langref_hosted_stale_base_2026-12-21.md).
 Native typed API acceptance requires its own evidence. Qualifying a distinct
 PR or merge-group revision still requires a protected control workflow and
 candidate execution without repository credentials.
@@ -185,27 +207,17 @@ the artifacts. From the same candidate checkout, verify the retained output
 before and after running the generated SSpec with the admitted full CLI.
 
 ```sh
-(
-  set -eu
-  verify_wave_spec() {
-    node scripts/fpga/verify-rv32-nvme-wave-spec.cjs --checkout . \
-      --output build/j08-wave --receipt-sha256 "$retained_receipt_sha256"
-  }
-  verify_wave_spec
-  status=0
-  SIMPLE_BINARY="$candidate_cli" SIMPLE_TEST_BINARY="$candidate_cli" \
-    "$candidate_cli" test build/j08-wave/caret_rv32_wave_spec.spl --mode=interpreter --no-db \
-      >build/j08-wave/caret-run.log 2>&1 || status=$?
-  verify_wave_spec
-  exit "$status"
-)
+sh scripts/fpga/run-rv32-nvme-wave-spec.shs build/j08-wave \
+  "$retained_receipt_sha256" "$candidate_cli" "$candidate_cli_sha256"
 ```
 
-The verifier checks the exact clean tracked source revision, receipt digest,
-and SSpec digest. Keep the admitted CLI's SHA-256, checkout revision, receipt
-and SSpec digests, and the command, exit status, and complete test output with
-the SSpec execution receipt. Require a positive executed count and passing
-result for the Caret projection. The GHDL receipt records waveform observations.
+Use the absolute CLI path and SHA-256 from its existing admission receipt.
+The gate checks the clean tracked source revision, waveform receipt, generated
+SSpec and CLI before and after interpreter execution. It requires one passing
+scenario from the generated fixture and publishes its bound result at
+`build/j08-wave/caret-run/receipt.sdn`. Keep that receipt with the original
+GHDL receipt and `caret-run/sspec.log`. Failed attempts retain the SSpec and
+gate logs in the same directory. Use a fresh waveform output for a new attempt.
 
 The host-driven H1 AXI endpoint simulation passed at candidate
 `da431d63a0f55a23d6566067047b505b379c905a` on Windows x86-64 using GHDL
@@ -299,6 +311,311 @@ and its transcript. Retain the ELF digest, simulator version, exact
 `sim.status` and raw log for each run. The simulator must exit zero and supply
 consistent acceptance markers.
 
+### Linux RV32 NVMe host AXI fault and reset simulation
+
+At release source `313a25ede67b75781995b9f66cf900d0af60995a`, the stock RV32
+NVMe host AXI/MMIO VHDL-2008 fault test passed on Ubuntu WSL2 Linux 6.18.58.1
+x86_64 with GHDL 5.1.1 mcode and GNAT 13.3.0. The testbench passed read
+`SLVERR` at 1585 ns, then read without `RLAST` at 3105 ns, then write `SLVERR`
+at 5175 ns. It emitted `RV32_NVME_AXI_FAULTS_PASS cases=3` and
+stopped at 5175 ns. The wrapper exited zero after 2.42 s with peak RSS of
+188,976 KiB, covering compilation, elaboration and simulation.
+
+Each case asserted that `CSTS.CFS` stayed set before reset and checked the DMA
+transaction counts for the aborted operation. After reset, the testbench
+checked full DMA activity, all four completion queue words, IRQ assertion,
+IRQ deassertion on CQ-head acknowledgement without reassertion, and clean
+controller ready status. This receipt covers the RTL endpoint with a
+testbench-modeled firmware response. Full SimpleOS or NAND firmware, board
+execution and physical latency require separate evidence.
+
+Copy the retained `replay.sh` to a fresh writable evidence directory and run
+it there. It extracts the exact release inputs, validates the GHDL binary and
+library inventory, and invokes the stock wrapper in the extracted source.
+
+```sh
+NVME_AXI_FAULTS=1 sh scripts/fpga/ghdl_rv32_nvme_host_axi_mmio.shs
+```
+
+The local evidence directory `C:/dev/wt/langref-probes/rv32-host-axi-faults-313a25ed`
+retains `receipt.sdn`, `replay.sh`, `inputs.txt`, `outputs.sha256`, `wrapper.log`,
+`run.time`, and the `sim.log` and `sim.ghw` under
+`source/build/ghdl/rv32_nvme_host_axi_mmio_axi_faults`. Independent review
+verified the three archived source blobs, the GHDL binary and 95 library
+files, and the output hashes.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Source archive | `743a86ff8da6058b0b316b3c78c019e148833e102c176d42c2bc319fa76f817d` |
+| GHDL binary | `64424554ed3736fb81ff5cebfb33971ca3689d9706450f93c7401048c45f2921` |
+| GHDL library inventory | `09dc1b280b21252e65b4fa679d7c50905873db7f68c81587e4b1aae9b96871e0` |
+| Simulation log | `e700c1a5cb010a9eb64f707ee2f1de281590a7f4d6075297cc6ba58b431058e6` |
+| Waveform, 2,110,811 bytes | `3b791caaa4f97d6504dca4b201dd77b83d07979c9d0cba5d3bdf842ca2c18f24` |
+| Output manifest | `673d59910a746486376017ae61670895f013c90ace40d542688bbf70d31be4e8` |
+| Replay script | `64aec37b2b7de0e60d400c2f823295bec6f4c33e70b9ea2557fcb059154577a0` |
+| Receipt | `b59634e4c19c1542f13bc862bd8c4d607b44528ec1e4842e2445ae2437456342` |
+
+### Linux RV32 NVMe host AXI opcode transport simulation
+
+At release source `b7532dfca73e9edc6208d749bccfdba41c97de0b`, the stock RV32
+NVMe host AXI/MMIO VHDL-2008 testbench passed all 256 opcode values in order
+on Ubuntu WSL2 Linux 6.18.58.1 x86_64 with GHDL 5.1.1 mcode and GNAT 13.3.0.
+Each iteration asserted that the firmware mailbox received the exact SQE
+command word `((0x5000 + opcode) << 16) | opcode`, preserving the CID and the
+opcode. It checked 16 DMA reads, four DMA writes, all four completion queue
+words including SQ head, SQ ID, CID and phase, and IRQ assertion and
+acknowledgement. It checked that the queue-configuration selector was inactive
+for each command.
+
+Opcode 0 (`DW0=0x50000000`) passed at 1015 ns and opcode 255
+(`DW0=0x50FF00FF`) at 194815 ns. The simulator emitted
+`RV32_NVME_OPCODE_SWEEP_PASS cases=256` and stopped at 194815 ns. The wrapper
+exited zero after 6.61 s wall time and used 190,324 KiB peak RSS for
+compilation, elaboration and simulation. The testbench models firmware and
+treats command values as opaque transport data. Real command semantics,
+firmware, board execution and physical latency require separate evidence.
+The J08 reduced-domain coverage projection has its own evidence.
+
+Copy the retained `replay.sh` to a fresh writable evidence directory and run
+it there. It extracts the exact release inputs, checks the GHDL binary and
+library inventory, and invokes the stock wrapper in that source directory.
+
+```sh
+NVME_OPCODE_SWEEP=1 sh scripts/fpga/ghdl_rv32_nvme_host_axi_mmio.shs
+```
+
+The local evidence directory `C:/dev/wt/langref-probes/rv32-host-axi-opcodes-b7532dfc`
+retains `receipt.sdn`, `replay.sh`, `inputs.txt`, `outputs.sha256`, `wrapper.log`,
+`run.time`, and the `sim.log` and `sim.ghw` under
+`source/build/ghdl/rv32_nvme_host_axi_mmio_opcode_sweep`. Independent review
+verified the three source blobs, GHDL binary and 95 library files, output
+hashes, and all 256 transport rows and their terminal marker.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Source archive | `ba3003039218f266cb4c84de0cb993830a380bfc3fe1aa6f4fb27883db5ed10e` |
+| GHDL binary | `64424554ed3736fb81ff5cebfb33971ca3689d9706450f93c7401048c45f2921` |
+| GHDL library inventory | `09dc1b280b21252e65b4fa679d7c50905873db7f68c81587e4b1aae9b96871e0` |
+| Simulation log | `2af3f69d8c0408d2cff0bf74933e9c9649981bf0d608bd9ef6b6d65428c3dbd4` |
+| Waveform, 2,848,082 bytes | `3e17353955ebcb09dbe5e63e3b75bbf8a2655f56df810097f85f7b68c43f306c` |
+| Output manifest | `4594d4ee46ef0d9895c62c51bfcea981832391e429bae0cba6d47bdeeea1258b` |
+| Replay script | `b8e3d7a5c84b20ae7efb40d2130c03fb1648cbb60eedd941d10520e89f91580c` |
+| Receipt | `324a3773d35449fd1bea6ce892370bc50d0b885f6c7849dfde54db4cd1d1c397` |
+
+### Windows RV32 NVMe I/O queue and masked IRQ simulation
+
+Stock GHDL 5.1.1 mcode (g91725e47f) on Windows x86-64 ran the same directed
+bench and wrapper against the released endpoint and the fix. The released
+endpoint came from `a467eb5f3dc111b195eba32dbba55d11845f65b1`. With the new
+bench and wrapper, that endpoint failed at 3,195 ns with simulator and wrapper
+exit 1 because acknowledging the unchanged admin CQ head cleared a pending
+I/O completion IRQ. The fixed endpoint used measured source commit
+`e84de64de642ab90406c180b2731471dd8cc3e2d`. Run from a fresh checkout with
+GHDL on PATH.
+
+```sh
+NVME_IO_IRQ=1 sh scripts/fpga/ghdl_rv32_nvme_host_axi_mmio.shs
+```
+
+The uncreated I/O queue latched CFS without DMA, mailbox activity or IRQ.
+After reset, the bench created the I/O CQ and SQ with two admin commands,
+then verified the queue 1 mailbox and the exact I/O CQE. INTMS held the IRQ
+low through completion, INTMC revealed it, the unchanged admin head preserved
+it, and acknowledging the I/O CQ head cleared it without reassertion. The
+fixed simulator and wrapper both exited zero at 3,575 ns with 48 accepted
+AR/R and 12 accepted AW/W/B handshakes per respective channel, exact accepted
+SQ/CQ addresses, and the expected completion SQID, SQHD, CID and phase.
+
+The retained source, raw traces and results are under
+`C:/dev/wt/langref-probes/astra-qid1-irq-a467eb5`.
+Receipt SHA-256 is `2d107b08fbdd0987b9298249278424ae5e948b8bc5e7e06d2a9077bb74fb9a4d`
+and manifest SHA-256 is `913f144c201ff84ec0a60389d8116b55faaae4b6c07259db9838fed3b543b4b9`.
+Only the endpoint and host bench pins changed. The preceding release host bench
+already differed from its historical pin. The host model supplied mailbox
+completions. Service firmware, NAND media, PS interrupt delivery and board
+execution require separate evidence.
+
+
+### Linux RV32 GHDL analysis and conflicting-marker control
+
+At release `f828c1b5db36e990b141d4c958571e755148852c`, GHDL 5.1.1
+with the mcode backend and GNAT 13.3.0 on Linux x86_64 under WSL2
+analyzed and elaborated the stock `tb_rv32_nvme_bram_soc`. That check
+stopped after elaboration.
+
+A separate control used Clang and LLD 18.1.3 (Ubuntu) to build
+`contradictory-markers.S` for RV32IMAC ILP32. The assembly fixture drove
+the UART of the simulated core. The stock smoke testbench recorded
+`RV32_NVME_FW_FAIL_MARKER` at 3345 ns and `RV32_NVME_FW_PASS` at 31765 ns.
+GHDL saved exit 0 in `sim.status`. The released
+`scripts/fpga/ghdl_rv32_nvme_fw.shs` rejected the conflicting markers with
+exit 1 and emitted no wrapper PASS verdict. This evidence covers the Linux
+simulator prerequisite and the smoke wrapper's refusal path. Production
+firmware, NAND behavior, and a physical FPGA remain outside this run.
+
+Place the retained archives, assembly fixture, and replay script in a fresh
+Linux evidence directory. From that directory, use the extracted GHDL
+distribution and Ubuntu LLVM 18 at `/usr/lib/llvm-18/bin`.
+
+```sh
+mkdir rtl-source negative-source
+tar -xf rtl-source.tar -C rtl-source
+tar -xf negative-source.tar -C negative-source
+tar -xzf ghdl-mcode-5.1.1-ubuntu24.04-x86_64.tar.gz
+PATH="$PWD/ghdl-mcode-5.1.1-ubuntu24.04-x86_64/bin:$PATH" \
+  GHDL_WORK_DIR="$PWD/work" sh rtl-source/scripts/rtl/check-ghdl-analysis.shs
+sh ./verify-contradictory.sh
+```
+
+The replay builds the fixture, invokes the stock wrapper, and verifies the
+simulator and wrapper exit codes and the two marker lines. The retained
+`receipt.sdn` and artifacts have the following SHA-256 digests.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| `receipt.sdn` | `eec3dc90d464b650851f6ebc7aa1788b58060e3abdd83b71fb765968f109750e` |
+| `ghdl-mcode-5.1.1-ubuntu24.04-x86_64.tar.gz` | `1e388cd763d3f83015ac326d41b161ec290fa19628a81ebd92f2f8b688544cfe` |
+| `bin/ghdl` | `64424554ed3736fb81ff5cebfb33971ca3689d9706450f93c7401048c45f2921` |
+| `rtl-source.tar` | `173999bb2c0ea30da346887da60cca9d06cf22b3413d5a1eb5fff70a40fb89a9` |
+| `rtl-elaboration.log` | `37718c50b5131b575533fc693ea055e3001b135c7264bca41de1a5a685bbc4f5` |
+| `negative-source.tar` | `e27bb90d15d5b67dad4701dd7db2fb4dbdc076727ca99e1704e97a16bd5ee5a0` |
+| `contradictory-markers.S` | `bb69194c798531d9eeec081647c49a37dee3314b6a6700e4fd6c921a6c425d91` |
+| `contradictory-markers.elf` | `532f354a2c0f76b47df09a279a66b56c3dcd1df265fc9b77e1182762ca628116` |
+| `verify-contradictory.sh` | `b0bdb1814937507a715d828eacec4f30950cdab4754a4724dfde7744c30616d7` |
+| `sim.log` | `16c7d313c72091f28ab06c99c4131736863c5268f494e3d3d2d1e893d7438843` |
+| `contradictory-gate.log` | `a5a30fc912eed1002b0810efb01540ecb8f68a8010b3556cd2ff491412f8d325` |
+| `contradictory-control.log` | `781f354f4a8aaa74325561d291f1996c602041fa60f868ec71778aa67e1b34a0` |
+
+### Linux RV32 integrated JTAG RTL simulation
+
+At release source `eb480a5d77b472746e518b5df7bddd7bf840646d`, the stock
+`tb_soc_jtag_debug` simulation passed on Linux x86_64 under WSL2
+6.18.58.1 with GHDL 5.1.1, the mcode backend, and GNAT 13.3.0. The raw TAP
+reported IDCODE `0x15350067` and DTMCS version 1 with 7 address bits. Through
+DTM/DMI, the test halted the RV32 hart, read its full-width debug PC
+`0x80000000`, and read reset registers `x10=0` and `x1=0`.
+
+The deterministic ROM payload begins with `addi x10,x0,42` and `addi x1,x0,7`.
+Two single steps advanced the PC by four bytes each and set the respective
+registers to 42 and 7. Resume advanced the PC again, and a second halt request
+halted the hart at `0x80000478`. The simulator emitted
+`SOC JTAG DEBUG: ALL PASS` and finished at 332455 ns. The wrapper returned zero
+after 5.43 s wall time with peak RSS of 464,804 KiB. This receipt covers the
+integrated RTL simulation. Board, firmware, remote JIT upload/run and the
+target-memory interpreter require separate evidence.
+
+The retained `replay.sh` archives 11 stock inputs and verifies the simulator
+and its library inventory before invoking the stock wrapper. Copy the replay
+script to a fresh writable evidence directory to run it. Its simulator
+invocation uses the extracted source and a new run directory. The initial
+preflight stopped at a library inventory formatting mismatch, before starting
+the simulator. The corrected replay ran the stock simulation once.
+
+```sh
+JTAG_DEBUG_RUN_DIR="$run" sh "$source/scripts/fpga/ghdl_validate_jtag_debug.shs"
+```
+
+The evidence directory `C:/dev/wt/langref-probes/rv32-jtag-rtl-eb480a5d` retains
+`inputs.txt`, `source-blobs.txt`, `outputs.sha256`, `wrapper.log`, `run.time`,
+and `jtag-run/tb_soc_jtag_debug.log`. Independent review verified 11 source
+blobs and 95 GHDL library files. The output manifest covers the raw log,
+both memory images, wrapper log and timing record. Its SHA-256 is
+`73b0d4fcf7d56e5d7c6a543e09e3a9f0cb9bf097346b38dd5329579af860cf7b`.
+The source archive SHA-256 is
+`f810c855cf329498c3d20f866878e676c1836e6c3044b5399be0e2cffc22a841`.
+The GHDL binary and library-manifest SHA-256 values are
+`64424554ed3736fb81ff5cebfb33971ca3689d9706450f93c7401048c45f2921` and
+`09dc1b280b21252e65b4fa679d7c50905873db7f68c81587e4b1aae9b96871e0`.
+The raw simulator log SHA-256 is
+`11b18d2a4711ab7109ec37664a5205abfbf8cc0e1af8756991990860d921d88b`.
+The replay script and `receipt.sdn` SHA-256 values are
+`e8e55440be89d90b937c41143c3bd928d69c6e62cba1bc6fddecc3db1fea3e46` and
+`317ea978d9c00d8d229fef8f027afb3ee8c69a6ec731046af1177a8c098d83e0`.
+
+### Linux RV32 BSCANE2 tunnel RTL simulation
+
+The stock VHDL-08 test at release source
+`6d38d5c2f1835695f4c2a88571928c8a16939172` drove a simulated BSCANE2
+USER port through the production tunnel bridge and inner JTAG TAP.
+Its 32-bit IDCODE comparison passed with `0x15350067`, and GHDL
+finished at simulated 23,820 ns. The stock analyze, elaborate and
+simulate command took 4.63 s and 464,708 KiB peak RSS.
+
+The simulated primitive supplies the transport input. This run
+checks the RTL tunnel's IDCODE round trip. OpenOCD/Vivado interop,
+board JTAG, hart debug over this tunnel and firmware remain separate
+qualification gates.
+
+[BSCANE2 replay and recorded outputs](../../08_tracking/evidence/langref_bscane2_rtl_2026-12-21.md)
+
+### Linux GDB hardware-step replay through OpenOCD and GHDL
+
+Real GDB and OpenOCD drove the stock debug path to a simulated
+RV32 execution core at candidate
+`bed0e10466f8fe3d64e126720ac1da1b9facb82f`. The working runner
+uses an explicit loopback address. The hardware step advanced
+the PC from `0x80000004` to `0x80000008`, and the real
+register path returned x10 = 42 and x1 = 7. The stock command
+exited zero in 22.23 s with 464,048 KiB peak RSS.
+
+The stricter evidence wrapper returned 1 because GDB reported
+an initial attach PC of zero. GDB also returned 1 when its native
+RSP single-step could not insert a breakpoint, and the clean
+scripted detach marker was absent. The evidence covers the two
+hardware-monitor steps and register path in this simulation.
+General debugger-session behavior, physical boards and firmware
+require separate qualification.
+
+[GDB/OpenOCD command and both attempt receipts](../../08_tracking/evidence/langref_gdb_openocd_hart_2026-12-21.md)
+
+### RV64 OpenSBI firmware handover in QEMU
+
+At release source `564364b0f376f21a9ef49783076782b1ef36bc0c`, the stock RV64
+C boot probe passed on Ubuntu WSL2 x86_64 with QEMU 8.2.2 `virt`, Clang and
+LLD 18.1.3, GNU Make 4.3 and dtc 1.7.0. The guest used the production
+`crt0.S`, `linker.ld` and common RISC-V linker layout. The probe was linked as
+an ELF64 little-endian RISC-V executable with entry `0x80200000`. OpenSBI v1.4
+at upstream `a2b255b88918715173942f2c5e1f97ac9e90c877` embedded the 8,208-byte
+probe image at offset `0x200000` in `fw_payload.bin`. QEMU loaded the firmware
+through `-bios` alone, and OpenSBI handed execution to the payload in S mode.
+
+The retained serial log recorded eight markers in order. The OpenSBI v1.4
+banner preceded `rv64 c-start`, `bss-zeroed`, `data-ok`, `rodata-ok`, `dtb-ok`,
+`sbi-ok`, and `SIMPLEOS-RV64-REALFW-BOOT-OK`. The C probe observed zero BSS at
+entry, verified initialized data and read-only data, checked the firmware FDT
+handover, and completed a live SBI ecall. After the checks, the startup
+assembly parked. The raw timeout command exited 124 under the configured
+eight-second limit, and the stock wrapper exited zero. The full wrapper took
+71.50 s and 115,540 KiB peak RSS, including the build and guest run. This
+receipt covers firmware handover to the stock boot probe. A complete SimpleOS
+boot, physical board execution and UEFI or Limine handover require separate
+evidence.
+
+Copy the retained `replay.sh` into a fresh writable evidence directory and
+run it there. It archives the exact release inputs, binds the simulator and
+toolchain, and invokes the stock wrapper with `RV64_GUEST_TIMEOUT=8`.
+
+```sh
+sh scripts/check/check-simpleos-riscv64-opensbi-guest-boot.shs
+```
+
+`C:/dev/wt/langref-probes/rv64-opensbi-guest-564364b0` retains `receipt.sdn`,
+`replay.sh`, `inputs.txt`, `outputs.sha256`, `wrapper.log`, `run/serial.log`,
+and `raw-qemu.status`. Independent review verified the five archived source
+files, 12 input hashes, retained outputs and the embedded payload bytes.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Source archive | `46903c1467ac793a67a2b2614561712422eac35db18ba1b30661db343beed1e0` |
+| Input manifest | `dfb86388d317601dc27cbade88c6254ef3970ceae5ac3120035ea628c3d710dd` |
+| Firmware payload | `82ed3b5403902ce94ee007b115086f1a1c9f12b46ab81a29b700a9b0d33ba380` |
+| Guest ELF | `b01105e9f9a1d24f6fd89a0e0a2d4c7f1abe6a517c09f25ae7c058e76ba7fffb` |
+| Guest image | `41b57fd4bf58e1985a09681bbcb5f408fe82fa80e6e6289889bbb43abf0b84f6` |
+| Serial log | `674af3e80a560b91fd517ce395ec445d77696eb4f2c652e364f20be2a279c3bd` |
+| Output manifest | `0b803b5973936fc74ed16b571340d1c688aca5db64d7ea7761de622a6a5db106` |
+| Replay script | `79b0b7676168454c0fb6d0b74b3f585c35aed60c76a3e365d9bf72a9f1c04ef3` |
+| Receipt | `df12153e865429958298617eff3fe622a625edaf33abbdb0987e35213e74728a` |
+
 ### ARM64 EL0 fsync QEMU evidence
 
 The ARM64 C and assembly probe passed on source revision
@@ -314,6 +631,177 @@ OUT_DIR="$arm_evidence" TMPDIR="$private_tmp" CLANG=/usr/bin/clang \
   QEMU_SYSTEM_AARCH64=/usr/bin/qemu-system-aarch64 \
   sh scripts/check/check-simpleos-arm64-el0-fsync.shs
 ```
+
+### ARM64 EL0 RAM descriptor QEMU evidence
+
+The standalone C and assembly fixture at release commit
+`1ef7109b0e80b2cafacd72ecbf7f16cf506f6941` passed with Clang and LLD 18.1.3
+and QEMU 8.2.2 on the AArch64 `virt` Cortex-A57 target. It checked read,
+write, and truncate visibility across open descriptors, descriptor bounds,
+unlink and recreation with the original descriptor pinned, and close.
+The guest emitted `EL0_RAM_FD_OK` and the gate exited 0. This covers the
+RAM descriptor lifetime contract under QEMU. Media durability, Simple-built
+firmware, and physical board runs require separate evidence.
+
+```sh
+PATH=/usr/lib/llvm-18/bin:/usr/bin:/bin OUT_DIR="$arm_evidence" TMPDIR="$private_tmp" \
+  CLANG=/usr/bin/clang QEMU_SYSTEM_AARCH64=/usr/bin/qemu-system-aarch64 \
+  sh scripts/check/check-simpleos-arm64-ram-fd.shs
+```
+
+The ELF SHA-256 was
+`91cd0b9445b162b0f5329e7ef620da733194ad262241d9a720ac4d91161018d8`.
+The serial log SHA-256 was
+`6f03b07ccfa8776b9ab0a114ef27356b0c8a7a590a472d462767790fed4be828`.
+The `arm64-ram-fd-1ef7/receipt.sdn` SHA-256
+`279e6699073fcea2e0628dc0e1ed0f0a27ffb3d589e2769314b6d82371a5e5f5`
+binds the source archive, toolchain, ELF, serial log, and exit status.
+
+### ARM64 EL0 mapping exhaustion QEMU evidence
+
+The stock C and assembly fixture at release commit
+`f1b0aa8e16fa23995841a4e31bf532fc81039c9a` passed on the AArch64 `virt`
+Cortex-A57 target with Clang and LLD 18.1.3 and QEMU 8.2.2. It issued four
+EL0 `mmap` calls. The two-page allocation returned `-ENOMEM` and preserved
+allocation state under both pool and page-table exhaustion. The immediately
+following one-page request succeeded in each case. The guest emitted
+`ARM64_MMAP_POOL_EXHAUSTION_OK` and `ARM64_MMAP_TABLE_EXHAUSTION_OK`, and the
+gate exited 0. This covers the standalone QEMU fixture.
+
+```sh
+PATH=/usr/lib/llvm-18/bin:/usr/bin:/bin OUT_DIR="$arm_evidence" TMPDIR="$private_tmp" \
+  CLANG=/usr/bin/clang QEMU_SYSTEM_AARCH64=/usr/bin/qemu-system-aarch64 \
+  sh scripts/check/check-simpleos-arm64-mmap-exhaustion.shs
+```
+
+The ELF SHA-256 was
+`61c4fd5d965943b7830b53f704697657767a6a5ee3b50a21f38c4a9b7dbaf369`.
+The serial log SHA-256 was
+`4535b3328130657ab8f9d477053d3ef5422f12e600d9eba650b815892682337e`.
+The `arm64-mmap-f1b0/receipt.sdn` SHA-256
+`e70bedfc464a4db41478f7bc0afadf0f3a8455e2ba055446001e65024cef14f7`
+binds the source archive, toolchain, ELF, serial log, and result.
+
+### ARM64 FAT32 preopen flush and reboot evidence
+
+The stock C and assembly fixture at release commit
+`c68536a8526286945065e5e9cf9265f9ba68a66f` passed on AArch64 QEMU `virt`
+with a VirtIO block device. It used Clang and LLD 18.1.3, QEMU 8.2.2,
+dosfstools 4.2, and GNU mtools 4.0.43. The injected flush failure made the
+first file sync return `-EIO`, and the sync retry returned zero. The
+read-only reboot verified the write. Both guests exited cleanly with
+`EL0_PREOPEN_FLUSH_RETRY_OK` and `READ_ONLY_REBOOT_OK`, and the complete
+64 MiB disk matched the expected image. This is the standalone guest
+loaded through QEMU `-kernel`. UEFI and physical storage qualification
+remain pending.
+
+```sh
+PATH=/usr/lib/llvm-18/bin:/usr/sbin:/usr/bin:/bin OUT_DIR="$arm_evidence" TMPDIR="$private_tmp" \
+  CLANG=/usr/bin/clang QEMU_SYSTEM_AARCH64=/usr/bin/qemu-system-aarch64 \
+  sh scripts/check/check-simpleos-arm64-fat32-preopen.shs
+```
+
+The ELF SHA-256 was
+`1524bb25fd8ae5c852d076cb07b3bcc1bedc86d029632772b43c00c323af2706`.
+The disk SHA-256 was
+`c1fe4b955a7666b0b3b22edf3d28246f7a0597e6d105547c3846135860e7a629`.
+The `arm64-fat32-preopen-c685/receipt.sdn` SHA-256
+`309c444ba49a1da2494be86123b28fb7d9779f06d831c5d40718770256fca6c9`
+binds the source archive, toolchain, fault injection, binary, disk and both
+serial logs.
+
+### ARM64 VirtIO FAT32 write-admission refusal
+
+At release commit `67516bae4e4c8aa66fe37677790e504cda200499`, the stock
+ARM64 C and assembly fixture ran the production FAT32 preopen path
+against six VirtIO block storage cases in QEMU. A dirty secondary FAT, a
+secondary FAT hard-error flag, a directory alias and an oversized BPB
+each returned `EINVAL`. The read-only device returned `EROFS`, and the
+device without flush support returned `EOPNOTSUPP`. Each rejection
+preserved the next available descriptor slot and every byte of the
+64 MiB disk image.
+
+The stock compile and six QEMU boots completed in 16.30 s with
+912,764 KiB peak RSS. The ELF used the production ARM64 C owner and a
+C/CRT fixture loaded with QEMU `-kernel`. Shipped Simple execution, NVMe
+board firmware and physical storage require separate qualification.
+
+[ARM64 FAT32 rejection commands and recorded outputs](../../08_tracking/evidence/langref_arm64_fat32_reject_2026-12-21.md)
+
+### ARM64 VirtIO FAT32 raw-sector persistence and flush retry
+
+At release source `8ca80b5c2c62107e0bd5d9266f948afbd7e273fa`, both stock raw-sector
+checks passed on Ubuntu WSL2 x86_64 with Clang and LLD 18.1.3, QEMU 8.2.2,
+dosfstools 4.2 and mtools 4.0.43. The freestanding C probe used the real
+SimpleOS ARM64 boot C implementation and raw-sector API on QEMU `virt` with
+a Cortex-A57 and VirtIO MMIO block. QEMU loaded the probe ELF directly.
+
+The persistence wrapper ran four guests. A flushed sector update persisted
+across reboot, a read-only image rejected the write and retained its original
+bytes, and a flush I/O error surfaced to the probe. The one-flush retry
+wrapper ran two guests. The first reported `FAT32_FIRST_FLUSH_EIO` before
+`FAT32_FLUSH_RETRY_OK`, and the second reported `FAT32_RETRY_REBOOT_OK`.
+Every guest emitted `FAT32_SYNC_OWNER_OK` and `FAT32_SMALL_QUEUE_REJECTED`.
+Both wrappers and all six raw QEMU invocations exited zero. The stock host
+`mcopy` and `cmp` checks verified the persisted update, unchanged read-only
+data and data recovered after the retry.
+
+| Stock wrapper | Wall time | Peak RSS |
+| --- | ---: | ---: |
+| Persistence | 13.48 s | 172,984 KiB |
+| One-flush retry | 14.82 s | 172,380 KiB |
+
+This receipt covers raw-sector behavior on fresh FAT32 images in emulation.
+The EL0 file-API check above covers the preopened-file route. Full firmware
+boot, board execution and physical storage timing require separate evidence.
+
+Copy the retained `replay.sh` into a fresh writable evidence directory. It
+extracts the pinned source, records raw guest exits and invokes both stock
+checks in the extracted source.
+
+```sh
+sh scripts/check/check-simpleos-arm64-virtio-fat32-persistence.shs
+sh scripts/check/check-simpleos-arm64-virtio-fat32-persistence.shs --flush-retry-only
+```
+
+`C:/dev/wt/langref-probes/arm64-virtio-fat32-persistence-8ca80b5c` retains
+`receipt.sdn`, `replay.sh`, `inputs.txt`, `artifacts.sha256`, `persistence.log`,
+`flush-retry.log`, `qemu-exit.tsv`, and per-guest logs and images. Independent
+review verified 68 archived source files against the tracked inputs and
+verified the tool and artifact hashes. It also read the retained FAT32
+images to confirm the three host readback outcomes.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Source archive | `134f0e0f5c6abc3d165e8983c5d2b15a12a2045031bb5f26fbbca3834e6e0dc7` |
+| Input manifest | `02569c33f3e0dcfcf48b4aa0ba52be8e2367ded11f189af559f19c4419231b4b` |
+| Output manifest | `846aa3debaaceed5ff5770340486dbf03accaa612bb500ea22e471d0af3c99fa` |
+| Artifact manifest | `649025dca25bd76fec1dc6a1e521e66dd6faac27b0367e23798fbd58a99d1640` |
+| Raw exit log | `9ba5e842ccb7cef83b8b397d87cd5ed60b0272ef47859733168117bf42692429` |
+| Replay script | `859757f16292dddfd20571298430648d120cd205883cc01eb0e95184793bbe7d` |
+| Receipt | `3ca607b144a21bcf9cd0d1259dfc426ee2737ad6377cb7e9e11bf3e42c502d6a` |
+
+### Windows bootstrap bridge module evidence
+
+At `04c6e267497d4f4f3032bb963ea9e6bbb0b69a19`, the Windows bootstrap worker
+reported `E-BACKEND-LLVM-CONST-TYPE` in `native_mir_fork_exit_v1` at
+`src/compiler/80.driver/driver_build/native_mir_fork_v1.spl:429:57`. The bridge
+in `9978afe300a101f4e7608ec8cc23d88ced92a460` passes a typed local text value to
+the snapshot finalizer. The same Windows RC.75 Phase 3 compiler issued both
+attempts as a bootstrap-only producer. Its SHA-256 was
+`7e957cf7999b891de91709f8f5b3837059bf17a4894a63a462d470315e20386a`.
+
+The retained `p4-bootstrap-bridge-0c85/launch.cmd` records a file-to-object
+Phase 4 build with LLVM for `x86_64-pc-windows-msvc` and
+`SIMPLE_NO_STUB_FALLBACK=1`. The `native_mir_fork_v1` module recorded `PASS`
+and `CACHE_STORED` and emitted a 124,861-byte x86-64 COFF object with SHA-256
+`0d4c37d1893dfb0b0270bda52e102a04465d486b7b3f6f49edef0447a07d8446`.
+The `astra-p4-void-9978-pass-evidence/evidence.sdn` SHA-256
+`5aa564a7e80f42945bb42732549a32669e261b5546cfd3831535103cfce9005a`
+binds the failed control, module source, terminal record, receipt and object.
+
+This result qualifies object emission for that module. The full Phase 4 CLI
+link and the generic interpreter and native execution checks remain pending.
 
 ### Windows compact callback measurement (v2)
 
@@ -346,6 +834,12 @@ powershell.exe -NoProfile -File scripts/check/compare-compact-callbacks.ps1 `
 
 The report preserves both runs' raw rows and reports medians for each call count and wall-time differences within each pair. A qualifying comparison uses the same fixture, backend, host label, measurement scope, and number of complete passing iterations in both runs. Keep the original run logs and the operator's record of host load with the report.
 
+### Windows compact callback measurement with runtime counts (v3)
+
+Add `-SameSourceRuntimeCount` to the measurement command on both admitted CLIs to run each pair from the same source file and with the same CLI arguments. The harness sets `SIMPLE_COMPACT_CALLBACK_CALLS` for the child process. The program accepts only `0` and `128` and checks its sum before printing the corresponding `0` or `8256` marker. Six source files make up fixture tree `33734e708cfc7ccab9b9cd7e8fcfa6920fe198bb`. Run both members of each pair through the same interpreter entry without script arguments, so the count control does not change how the interpreter selects its source or cache route.
+
+Keep the same exit status, stdout, stderr, and receipt evidence. The harness publishes `results.sdn` after every warmup and sample passes and it rechecks the fixture bytes and CLI digest. The final receipt ends with `complete: true`. The same comparison command accepts two complete `simple-compact-callback-measurement-v3` receipts and produces `simple-compact-callback-comparison-v2`. Compare receipts within one measurement version. Each sample still starts a fresh CLI process. The paired wall-time difference includes the accumulator and runtime count selection alongside callback work, and cache state may vary between processes. Report both raw observations and the paired differences.
+
 ### Historical Windows compact callback baseline (v1)
 
 The v1 script recorded the CLI digest, source tree, wall time, sampled peak process working set, and verdict. Each timed process checked and printed `8256` after 128 calls. The script warmed the inventory once and rotated the order for later samples. It had no zero-call controls and could miss peaks for children exiting before the first poll.
@@ -365,10 +859,13 @@ These samples used the Windows x64 rc.71 interpreter (CLI SHA-256 `3cc67ee38ab1f
 
 Use the three-guide `--language-reference` interpreter lane from each clean candidate checkout. The lane enables `SIMPLE_SDOCTEST_PROFILE=1` and verifies the exact reviewed example IDs. Supply the candidate's admitted full CLI and resolver values shown below. On the same quiet Linux host, use an unused absolute `sample_root` outside the checkout for each measurement. Use separate before and after directories, and record the same host and toolchain label for both runs.
 
+Set `admitted_tool_dir` to the verified runtime bundle's `bin` directory or the local admitted producer's tool directory. Take `test_runner_sha256` from that verified bundle or the matching frozen bootstrap command-owner receipt. The focused Markdown and SSpec lanes check this runner identity before invoking `simple test`.
+
 ```sh
 (
   set -eu
   export LC_ALL=C SIMPLE_NO_BOOTSTRAP_DELEGATE=1
+  export SIMPLE_TOOL_DIR="$admitted_tool_dir" WHOLE_TEST_RUNNER_SHA256="$test_runner_sha256"
   source_commit=$(git rev-parse --verify HEAD)
   test "$source_commit" = "$compiler_source_commit"
   case "$sample_root" in /*) ;; *) exit 2 ;; esac
@@ -410,6 +907,32 @@ Each per-page log contains `sdoctest_extract` records with path, phase, logical 
 
 `sh scripts/check/check-loader-unit-identity.shs --selftest` passed all seven controls under Git Bash once its fixture created a real directory symlink. The previous MSYS default produced a copy, causing the alias control to report zero matches. This verifies the trace analyzer and its fixtures. The qualified loader trace and hot-swap execution are still pending.
 
+### Native LLVM XRay producer evidence
+
+The stock XRay adapter gate at release commit
+`4ed80f204282eb0abd8456daf97f22fdc2dec616` passed 69 checks with Ubuntu Clang,
+LLD and compiler-rt 18.1.3. The `x86_64-unknown-linux-gnu` runtime passed
+40 legacy and 26 resident checks. The saturated ring recorded 256 events,
+reported exactly 144 lost events, and left the inexact count at zero.
+Resident events matched canonical function and site IDs and per-context
+order. The AArch64 path supplied object-level checks. This run qualifies
+the native producer and transport. Complete, lost, and truncated streams
+still need replay through the shipped Spy decoder on the qualified CLI.
+
+```sh
+PATH=/usr/lib/llvm-18/bin:/usr/bin:/bin TMPDIR="$xray_evidence" \
+  CLANG=/usr/lib/llvm-18/bin/clang LLVM_OBJDUMP=/usr/lib/llvm-18/bin/llvm-objdump \
+  LLVM_READELF=/usr/lib/llvm-18/bin/llvm-readelf LLVM_NM=/usr/lib/llvm-18/bin/llvm-nm \
+  sh scripts/check/check-xray-llvm-adapter-e2e.shs --keep
+```
+
+The runtime executable SHA-256 was
+`f89ec268805518da501aedacddb6bca32a8f5ed7b61398d56379c6489df5eb27`.
+The `xray-adapter-4ed8/receipt.sdn` SHA-256
+`e5c9398303c08693f6de92b8b8d3ea593c477ae3a23f17400cc40a64c62134e9`
+binds the release sources, executable, compiler-rt archive, AArch64 object,
+and raw logs.
+
 ### Native C provider rejection and recovery
 
 On exact fixture revision `4e802a74c06494563b16a30c21eb028d4a259db9`,
@@ -447,6 +970,232 @@ The verified source archive SHA-256 was
 `bd70330744e6129d000f573a7fb1e47f4305cf032ee5c5b6dfae163097e298f0`.
 The artifact manifest SHA-256 was
 `9e0ac3832ee1a022c934d3d47afba6e50d6526a903ecd0d3f0fbdd486454c84d`.
+
+### Linux C provider ABI lifetime and retained unload
+
+On release `210dc37137aad42fc4350efa57ee74f8224718b2`, all 12
+cases in the stock C provider lifetime gate passed on Linux x86-64.
+The production registry refused unload while the Vulkan fixture had
+a session with outstanding submission resources and while either CUDA
+fixture mapping lease was held. It allowed unload after release and
+reported a newer generation with stale leases refused. The gate also
+checked exact-once completion, context scope restoration and
+retention when the underlying context outcome was uncertain.
+
+The stock compile and test command took 3.64 s wall time with
+117,044 KiB peak RSS. The runtime owners loaded fixture DSOs. This
+receipt covers C registry lifetime and ordered retirement. Atomic
+Simple module hot-swap, successful generic snapshot descriptor
+reclamation, and physical GPU execution require separate evidence.
+
+[Provider ABI lifetime command and recorded outcomes](../../08_tracking/evidence/langref_gpu_provider_abi_lifetime_2026-12-21.md)
+
+### Windows RV32 debug-module and hart glue simulation
+
+The direct debug-module and hart-glue gate passed on Windows x86-64 with GHDL
+5.1.1 mcode (g91725e47f). The measured source was
+`7d336e2da36ab2dffe007ca62d7fa42b3a4ace12`, tree
+`764ef4371995c557546828231b3f04c832a68fcf`, before this documentation
+update. Run from that checkout with GHDL on PATH and a writable evidence root.
+
+```sh
+run_root=$(mktemp -d "$evidence_dir/hart.XXXXXX")
+HART_E2E_RUN_DIR="$run_root/ghdl" sh src/lib/hardware/debug/run_hart_e2e.shs
+```
+
+GHDL returned zero and reached the terminal marker at 6,215 ns. The six
+ordered checkpoints verified SBA write/readback in fixture memory, a real
+instruction step, resume and re-halt, x10 and x1 readback, full x0–x31
+abstract-command readback, and a second exact instruction step. One startup
+metavalue warning remains in the log. A mocked replay of the passing transcript
+with simulator exit 37 preserved that status and received no PASS credit.
+Zero-exit logs with a missing checkpoint, duplicate terminal marker, or failure
+diagnostic were refused.
+
+The retained evidence under `C:/dev/wt/langref-probes/astra-hart-e2e-2fd4fd92`
+includes the source archive, tool digest and mocked controls. The real log
+SHA-256 is `157702040a8b4f511c15d49496071aa58c2950ea4b62e9864c1645ff00534e45`,
+receipt SHA-256 is `76315866185035c24987c8f6de847521734d2a71e08e03f6563613ed4c0c4e29`,
+and manifest SHA-256 is `2c60b7ea03095dbfbfae2c0c7929dbaa118a6e45973b56a6ac4aa8dc2e00d735`.
+This is direct debug-module and RV32 hart RTL simulation with a deterministic
+instruction fixture. The integrated raw TAP, debugger clients, board, and
+firmware each have separate qualification scope.
+
+### Linux RISC-V debug System Bus Access RTL simulation
+
+The stock `tb_sba` fixture at
+`941f11bc56697938409922001af1bf1b3ae734ab` drove the production
+DMI bus and debug-module RTL against a System Bus Access memory
+model. It verified 64-bit reads, isolated 32-bit writes, address
+increments, read-on-data, and sticky errors with write-one-to-clear
+recovery. A write attempted during a busy read was dropped, and
+the fixture verified that the read and memory were unchanged.
+
+All six SBA checkpoints passed. GHDL finished at simulated
+2,675 ns with exit 0. Analysis, elaboration and simulation took
+1.88 s wall time and 12,308 KiB peak RSS. Serial TAP framing,
+debugger clients, physical boards and firmware require separate
+qualification.
+
+[Stage 5 SBA replay and raw outputs](../../08_tracking/evidence/langref_riscv_sba_rtl_2026-12-21.md)
+
+### Windows tiny RV32 BRAM and ramdisk simulation
+
+The tiny BRAM SoC gate ran on Windows x86-64 with GHDL 5.1.1 mcode
+(g91725e47f) and LLVM 23.1.2. The measured source was
+`1c91ac5899b6b751d6bdb44be992cbbe7638b854`, tree
+`fbe151515fb4e9edfd5e160efe33352b999768ba`. Run from that checkout with
+the tools on PATH and `evidence_dir` set to an existing absolute directory.
+
+```sh
+(
+  set -eu
+  run=$(mktemp -d "$evidence_dir/tiny-bram.XXXXXX")
+  fixture=test/fixtures/hardware/rv32_tiny_bram
+  clang --target=riscv32 -march=rv32ima -mabi=ilp32 \
+    -c "$fixture/bram-control.S" -o "$run/control.o"
+  ld.lld -m elf32lriscv --no-relax -T "$fixture/bram-control.ld" \
+    -o "$run/control.elf" "$run/control.o"
+  printf '\357\276\255\336' > "$run/good.img"
+  printf '\356\276\255\336' > "$run/changed.img"
+  run_tiny() {
+    KERNEL_ELF="$run/control.elf" FAT32_IMG="$run/$1.img" WORK_DIR="$run/$1" \
+      OBJCOPY=llvm-objcopy RAM_WORDS=4096 RDISK_WORDS=16 STOP_TIME=5ms \
+      GARBAGE_FILL=0 sh scripts/fpga/ghdl_rv32_tiny_bram_soc.shs
+  }
+  run_tiny good
+  test "$(cat "$run/good/sim.status")" -eq 0
+  rc=0
+  run_tiny changed || rc=$?
+  test "$rc" -eq 1
+  test "$(cat "$run/changed/sim.status")" -eq 0
+  grep -F 'RV32_BRAMSOC_BOOT_DONE reached=TEST_FAILED' "$run/changed/sim.log"
+  grep -F "RV32_BRAMSOC_OBS_STATUS pass='0' fail='1' count=12" "$run/changed/sim.log"
+)
+```
+
+The RV32IMA ILP32 assembly fixture verified a BRAM word write/read and tested
+one word in the mapped ramdisk. Both simulator processes returned zero and
+stopped at 15,495 ns. The good image passed boot, observation magic and status,
+and exact UART readback (12 bytes). With one ramdisk byte changed and the ELF
+held constant, the SoC reported failed boot and the runner returned 1. A
+separate parser control replayed the genuine successful transcript with exit
+37, which the runner preserved and refused.
+
+The retained directory `C:/dev/wt/langref-probes/astra-tiny-bram-7f279521/final`
+includes input bytes, source archive, tool hashes and raw execution records.
+The reproducible ELF SHA-256 is
+`78daae51c1172f584e97d4515349280c1c89be3cc0f4e728b1bf496689678a3c`,
+receipt SHA-256 is `4eba1079592b03081c432a7f8e2a53c2334b44fd1f7c3cb6ceef78a5ef194ae9`,
+and manifest SHA-256 is `5ee04c0b5dcc308bab303f54171f84d2f77d19df2c11e014bbb584debaa56b8c`.
+The tiny bitstream recipe opts into the smoke markers. The NAND recipe uses the
+shared SoC defaults. Vivado, board, and Simple-produced firmware qualification
+remain pending.
+
+
+### Linux sealed loader snapshot evidence
+
+The stock private snapshot self-check at release commit
+`032955ae829bec1c2588e0299ae5a28fdde65f4a` passed with Clang 18.1.3 on
+`x86_64-pc-linux-gnu` under WSL. The shared Linux helper copied 70,000 bytes
+into a `memfd`. The fixture verified byte equality, a rewound offset, all
+four required seals and write refusal. It also checked directory, missing
+path and symlink refusal and descriptor cleanup. This run covers the private
+snapshot helper. Actual loading, rollback, and reclamation require their
+own execution results.
+
+```sh
+/usr/bin/clang -O1 -I src/runtime src/runtime/test/rt_dynload_snapshot_private_selfcheck.c \
+  -o "$loader_evidence/snapshot-selfcheck"
+"$loader_evidence/snapshot-selfcheck"
+```
+
+The executable SHA-256 was
+`d67933f48e352cdbc76aa99aec39ee293ef589f31998a83e9b193c9ae7f6993f`.
+The retained `loader-memfd-032955/receipt.sdn` SHA-256 is
+`f6370dd0db08dadb5dc80fb4c93a24c96be9ea2bfc61afc85700f7807912d5be`.
+The retained `source.tar` SHA-256 is
+`12781cf03e78653cdcd78a223e7663fe32a8fd7a211ba9db0cc726804a5276c0`.
+The archive identifies release commit `032955ae829bec1c2588e0299ae5a28fdde65f4a`,
+and both the private snapshot header and the C self-check match that
+commit's Git blobs. The receipt also binds the blob inventory, launcher,
+toolchain log, executable and passing test output.
+
+At `5dd1835221a1d2ec9109cf658e9b3724664aaed3`, a deterministic
+size-mismatch fixture checked descriptor reuse on the refusal path. The
+fixture failed on the old helper and passed with the corrected cleanup in
+both normal and ASan/UBSan builds. The
+`loader-memfd-fix-5dd1/receipt.sdn` SHA-256
+`142653ef61e1761b03196729448008a4fbe382644b7e111700736d5532bb2d13`
+binds the baseline, fixed helper, fixture, build and test logs.
+
+The stock production C exact-admission gate passed 23 checks with zero
+failures at `5f0fd92cccbc5a62919f82be4f364d8434cb4205` on WSL2
+`x86_64-pc-linux-gnu` with Ubuntu Clang 18.1.3 and GNU ld 2.42.
+
+```sh
+CLANG=/usr/lib/llvm-18/bin/clang TMPDIR=/dev/shm \
+  sh scripts/check/check-dynload-exact-selfcheck.shs \
+  5f0fd92cccbc5a62919f82be4f364d8434cb4205 "$fresh_evidence_dir"
+```
+
+The gate compiled the production C loader from the archived source and
+checked exact admission, continued execution of an admitted fixture after
+pathname replacement, rejection of the replacement against the old digest,
+and descriptor counts on refusal. The source archive SHA-256 was
+`d033621decb2fb59deef1e584b103e23a441d1200a09d55df3e8f0c61cf5f362`.
+The executable SHA-256 was
+`5c9ce136b61286118de8447b0a86755252e2a7d06932e07cfbe2ad296d048287`,
+and stdout SHA-256 was
+`a19c1f14ade454707d7ec52b929a464bce3663491faa31bcf7671a50c7fd9d2e`.
+The `loader-production-5f0fd92/evidence/evidence.sha256` manifest hash was
+`ced901b316b303640c1ff8482a3bd5efb9bfde91a53df8a21d62928ed036aa68`.
+
+The standalone pre-open constructor test still requires a source-bound
+native `APP_BIN`. Live Simple rebinding, transactional rollback and
+reclamation of successful snapshots still require their own execution
+evidence.
+
+### Linux generic C exact-loader snapshot lifecycle
+
+At release source `288c36f27da0866e351ef42d711643362a5900bc`, the
+production `runtime_dynload.c` exact admission API passed a C lifecycle
+control on Ubuntu WSL2 Linux x86_64 with Clang 18.1.3 and GNU ld 2.42. Two
+generic C exact admissions coexisted. A thread entered the known-good
+fixture A and waited in its callback while the main thread admitted fixture
+B and called it. B returned 17, then A resumed and returned 42. Both
+`spl_dlclose` calls returned zero after the calls completed.
+
+The process counted its own tagged exact snapshot descriptors at five
+points. It observed 0 before admission, 1 after admitting A, 2 after
+admitting B, 2 after closing B and 2 after closing A. The result matches the
+production policy that retains successful exact snapshots for process
+lifetime. The child exited zero with empty stderr. The timed run took 0.02 s
+and reached 1,344 KiB peak RSS. This receipt covers
+coexisting generic C mappings and the successful snapshot retention
+boundary. Transactional Simple hot-swap, concurrent close, and successful
+in-process snapshot reclamation require separate evidence.
+
+From a checkout containing the replay and fixture sources, run the replay
+with the tested production source revision and a new output directory.
+
+```sh
+sh scripts/check/replay-dynload-exact-lifecycle.shs \
+    288c36f27da0866e351ef42d711643362a5900bc "$fresh_evidence_dir"
+```
+
+The replay selects the production source by commit and records the revision
+of its committed fixture inputs. The retained evidence in
+`C:/dev/wt/langref-probes/dynload-lifecycle-288c36f2` includes the original
+`replay.sh`, both fixture sources, the 16-input source archive, executable,
+provider DSOs, raw logs, and manifests. Its `receipt.sdn` SHA-256 is
+`da6ed0d84fa230a145683a12dbb5e6854dfa57b7e5670e443ec06029aee967ef`.
+The source archive SHA-256 is
+`15a27a70853f81a71a93a24c8e613e47113cce522a058a97e1a108e060f5f715`.
+The output manifest SHA-256 is
+`b231731072aff01783efd951aafa78035d0bd3963b276b956af808c6aec7dd56`.
+The recorded executable SHA-256 is
+`ed77753ead5d11277673fc69a853ae175a2094a26c70bb1a5a9a958988e6937d`.
 
 ### Windows engine2d SIMD and device admission
 
@@ -565,6 +1314,41 @@ The self-test executable SHA-256 is
 artifacts with SHA-256
 `a9f55052e8f19afa20cfd3def18468a99b193ab5696336da0e7549702fb23be1`.
 
+The Windows D3D12 native C sibling also passed on the physical GT 705. From
+release commit `3b4e4a1b0f263305fbacb79ddc9302675ebfb0a4`, run
+`sh scripts/build/build_spl_d3d12.shs --msvc` in an x64 Visual Studio developer
+environment with LLVM clang-cl 23.1.2, VC 14.44.35207, and SDK 10.0.26100.0.
+On Windows 11 with NVIDIA driver `23.21.13.9135`, the self-test exited 0 after
+verifying buffer upload, copy, download and checksum, native fence operations,
+submission retirement, and compute PSO readback with zero mismatches. The
+timestamp query returned a frequency of 1 GHz and one interval of 858,112 ns.
+This run covers the standalone C sibling on the reported adapter. The Simple
+D3D12 CLI and performance qualification remain pending.
+
+The executable SHA-256 was
+`94b944b37ce16f00efbe67f2659201dba4ee5aebcb174a14c78559974d6521bc`.
+The execution log SHA-256 was
+`abd825928e8585d2d6d6a52faabbc738d9e2a8bf3aed9aa5ab310bb6ed8c4c44`.
+The retained `directx-d3d12-3b4e/receipt.sdn` binds the source archive,
+toolchain, native DLL, adapter, and result with SHA-256
+`c5f962b91b559b8b636ba38c128cccc3886fa08e704ceb987182d7fe49355894`.
+
+The Windows OpenCL C source lane at release commit
+`f557eff7d8d13de85b9f7ed9c075b69b8a820a4b` matched all 256 pixels across fill,
+copy, alpha, and scroll on the GT 705 with driver 391.35 and OpenCL C 1.1.
+Run `sh scripts/check/check-opencl-generated-2d-readback.shs --windows-source /c/temp/opencl-source-run`
+with a fresh absolute output directory and an x64 clang 23.1.2 Visual Studio
+environment. The same executable reported one mismatched pixel and exited 4
+after flipping bit 0 of fill output pixel 0. A missing C compiler exited 2
+before writing execution evidence. Font, SPIR-V, and the Simple CLI remain
+outside this run.
+
+The `opencl-gt705-f557/receipt.sdn` SHA-256
+`528be1478ef837745dbb8e86bbb602b33ae530364c09cdb1e9ab2977cfeca563`
+binds exact release inputs, device, toolchain, executable, and pixel artifacts.
+The executable SHA-256 was
+`d2765c6d588ceeb6ce79ccab761c0f6461002f5485b546483795c243bb2f15ab`.
+
 Windows `vulkaninfo --summary` still returned `ERROR_INITIALIZATION_FAILED`
 from `vkEnumeratePhysicalDevices`. The WSL probe enumerated only the CPU
 llvmpipe device. The Windows CUDA driver API (`9010`) enumerated the GT 705
@@ -591,8 +1375,238 @@ clang -pthread driver-load-check.o -o driver-load-check.exe
 ./driver-load-check.exe
 ```
 
-The full authenticated Windows C provider fixture still failed to link against
-its runtime dependencies. Provider acceptance and CUDA throughput remain open.
+At that revision the full authenticated Windows C provider fixture failed to
+link against the runtime with the two C objects used by the Linux gate.
+`cuda-gt705-windows-4928c9f/full-link-probe.log` records the undefined runtime
+owners.
+
+The follow-up at `f2f11eddf7a9630a959bcc95b369e94e60b986e6` linked the Windows
+fixture against all 39 canonical C runtime units. The build used the core list
+from `src/compiler/70.backend/backend/runtime_compiler.spl` with the minimal
+console exclusions, font fallback, Windows platform list, and dynload enabled.
+LLVM-MinGW Clang 23.1.2 UCRT compiled one object per source and linked the
+fixture for `x86_64-w64-windows-gnu`. The compiler SHA-256 above also applies to
+this run. The runtime owner source SHA-256 was
+`f7fa786b04309c32318debd7f92a9d9aede447f9c214648989beaa98427a9d1a`.
+
+The provider DLL SHA-256 was
+`343a4aaf5c72373fc7456b21e613a2340e415e33004e05cd8a10d5e7ef5589f8`.
+The fixture executable SHA-256 was
+`467d3d8e47f220e4afeadaacbd36665914cf894319de03011979e4c8fe196885`.
+With an all-zero digest the fixture exited 0 and printed
+`cuda_provider_bad_digest=pass driver_unloaded=true`. With the exact DLL digest
+it exited 1 at `rt_gpu_provider_loaded(1)` before opening the CUDA driver. The
+shipped `simple_gpu_open_with_authentication_v1` in
+`src/runtime/runtime_dynload.c` returns `NULL` on Windows when given an expected
+digest. The generic provider ABI requires an immutable mapped snapshot, and the
+Windows branch lacks that capability.
+
+The local evidence bundle `cuda-provider-f2f11e-auth-run1` contains both exact
+invocations and the input inventory, compile and link arguments, and raw
+verdicts. Its `admission-boundary.sdn` SHA-256 is
+`54a8f43ddeb4799a9e400943f34666c19c044bdd34c9f3347f62d39b22f75f13`.
+Reproduce from a clean Windows checkout of the source revision above with the
+pinned LLVM-MinGW toolchain, the retained evidence bundle, and a fresh absolute
+output directory. Set `$evidence` to the bundle directory, `$toolchainBin` to the
+toolchain's `bin` directory, and `$outputDir` to the new output directory.
+
+```powershell
+git apply "$evidence/windows-fixture.patch"
+& "$evidence/rebuild-auth-probe.ps1" -out $outputDir -cc "$toolchainBin/clang.exe"
+& "$evidence/repro-admission.ps1" -OutputDir $outputDir -ToolchainBin $toolchainBin
+```
+
+These results establish the Windows admission boundary. The authenticated GPU
+launches, maximum-size case, and CUDA throughput remain unverified.
+
+### Windows hardware Direct3D 11 C submission lifecycle
+
+At release source `24d2a1d9bbc115300ca326ddf849a59466e5aae7`, the stock C ABI
+lifecycle harness passed on Windows 11 Pro 10.0.26100 x64 with the
+hardware-only Direct3D 11 device path and `D3D11_QUERY_EVENT`. Windows CIM
+reported one host display controller, an NVIDIA GeForce GT 705
+(`10DE:104C`, driver `23.21.13.9135`). The harness obtained its test verdict
+from the runtime ABI. The controller identity came from host inventory.
+
+The harness submitted a valid 1×1 clear workload, rejected invalid input,
+and accepted either submitted or ready on its first poll. It checked for
+ready before reading back `0xff102030`, then checked completion
+state 3 and retirement state 4. The wrapper reported three checks passed,
+and both the wrapper and harness exited zero. The wrapper took 12.54 s,
+including `vcvars64`, compilation, linking and execution. The receipt covers
+one hardware C lifecycle run. GPU performance, the production Simple caller
+and other graphics backends require separate evidence.
+
+The `x86_64-pc-windows-msvc` build used official LLVM portable release asset
+550474890, `clang+llvm-23.1.1-x86_64-pc-windows-msvc.tar.zst`. It used
+`clang-cl` 23.1.1 at `6dfe1677ab8dffbc6ec13d53a1e0215d75147689`,
+MSVC 14.44.35207 and Windows SDK 10.0.26100.0. The stock wrapper compiled
+the runtime and harness with `/std:c11 /W4 /WX` and linked `d3d11.lib` and
+`dxgi.lib`. To replay, extract the pinned source and toolchain into a fresh
+evidence directory and use the retained `run-stock.cmd`. It sets up the x64
+SDK and invokes the stock script from the extracted source.
+
+```sh
+sh scripts/check/check-windows-directx-d3d11-lifecycle.shs
+```
+
+`C:/dev/wt/langref-probes/d3d11-lifecycle-24d2a1d9` retains `receipt.sdn`,
+`source-blobs.txt`, `bindings.sha256`, `wrapper.log`,
+`stock-run/toolchain-receipt.txt`, `run-stock.cmd`, and `host.txt`.
+Independent review verified the four exact tracked inputs and the pinned
+toolchain and output artifacts.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Source archive | `fbfaf4ee07406ea51eb15a0e1e6ab493e0f0471fc0f6daae0768d3b2056f6990` |
+| Portable LLVM archive | `c8a12d754b5050c5668b56a5425c806792d46c70f7244b1216046164aa4b6462` |
+| `clang-cl.exe` | `d43b7fa07b5b77b716e60600ad2792cfb2eeb370aecb6144bf6c698f2c6d7467` |
+| Bindings inventory | `962cce764199e8c24140c9c70dd1378afe61404aa136894309522af574694e22` |
+| Harness executable | `3d675d167e35156564bc665d79d71eb705c7bfa432eeed46c188288d8a8085e0` |
+| Wrapper log | `004f799b3d2d4a8aadbe13bf9f4716d90bf353fdb6d4327887992d316aa8d5c3` |
+| Toolchain receipt | `255d53797fb715bf0933cc0ff2307aa41bfc145e5cda6fb8b38e8f179f14d4e2` |
+| Replay script | `04e36ef9e90cedfb682bf94c015405d9daec04c2d3a3a1f97a08c5af65218f50` |
+| Receipt | `1198a96f08fa7a331a55ade0d4b527f74b08681fd7f16a240eda1f17d0cbe92a` |
+
+The opt-in C latency mode ran at candidate `6b65ec6413aa38b730f24f1be98e96a5264c3dcf`
+with source tree `d99b3d649e7cc4619f427ac98b1ad474dd410e9a` on the same
+GT 705 and driver `23.21.13.9135`. It used the x64 MSVC and SDK environment
+and pinned `clang-cl` 23.1.1 above. The retained `run-latency.cmd` initializes
+`vcvars64.bat 10.0.26100.0` and starts Git Bash in the evidence working
+directory. To replay in that Git Bash session, set `$candidate_checkout` to
+the exact source checkout, `$clang_cl` to the absolute compiler executable,
+and `$output_dir` to a fresh absolute output path. Use a working directory
+outside the source checkout for the compiler's intermediate objects.
+
+```sh
+unset HOST_SHS_LOADED CL _CL_ LINK _LINK_
+export MSYS2_ARG_CONV_EXCL='*' MSYS_NO_PATHCONV=1
+checkout=$(cygpath -am "$candidate_checkout")
+ROOT_DIR="$checkout" \
+  DIRECTX_CLANG_CL="$(cygpath -am "$clang_cl")" \
+  DIRECTX_D3D11_LIFECYCLE_EVIDENCE="$(cygpath -am "$output_dir")" \
+  sh "$checkout/scripts/check/check-windows-directx-d3d11-lifecycle.shs" --latency
+```
+
+The wrapper runs the hardware-only C ABI harness with `--latency-csv`. At
+each size it excluded three warmups and verified 30 measured clears with
+varying colors. The host `QueryPerformanceCounter` interval covers the same
+lifecycle at every size, including device creation, render and staging
+allocation, clear, full staging copy, event polling, first-pixel readback,
+completion and retirement.
+
+| Size | Samples | p50 (ms) | p95 (ms) |
+| --- | ---: | ---: | ---: |
+| 64×64 | 30 | 86.30 | 96.31 |
+| 1920×1080 | 30 | 90.69 | 95.06 |
+| 3840×2160 | 30 | 102.98 | 110.47 |
+
+The percentiles use nearest rank. `d3d11-latency-1ccd` retains the replay
+script, driver and toolchain hashes, all raw samples, and the receipt. The
+`stock-run/latency.csv` SHA-256 is
+`6335272454f4a1434add560af75ec149690ffa79160ad7f971880d5ee75f945b`.
+The `receipt.sdn` SHA-256 is
+`29d986e4dd890fee8bf0b5138ef575aa0229dabb189df799fe2ba0d2c048caf`.
+GPU timer throughput, full-image rendering parity and the production Simple
+caller still require separate evidence.
+
+### Windows hardware OpenCL MiB-scale readback
+
+The stock Windows OpenCL source-kernel gate at release source
+`2cd2b6e42cb40838c09c3ac776aad3c6f26915f8` used a physical NVIDIA
+GeForce GT 705 with driver 391.35. Each of the fill, copy, alpha and
+scroll kernels returned 262,144 32-bit words via a blocking device
+readback. The four reads transferred 4 MiB in total. All 1,048,576
+returned words matched an independent scalar reference.
+
+The single stock command took 6.569 s, including C compilation and
+linking, OpenCL device/context and program setup, uploads, dispatch,
+readback, verification and output. The Windows path did not run the
+font case. This run checks physical OpenCL C kernel readback. The
+shipped Simple caller and comparative accelerator performance still
+need their own evidence.
+
+[OpenCL replay and recorded outputs](../../08_tracking/evidence/langref_windows_opencl_mib_2026-12-21.md)
+
+### Linux x64 native UTF-8 and vector provider evidence
+
+At release source `68d7a1f3a6cc2125dd34667206ae029ef4adb07f`, the stock C runtime
+and vector provider checks ran on Ubuntu 24.04 under WSL2 Linux 6.18.58.1 on an
+Intel Xeon E5-2673 v4. The `x86_64-linux-gnu` lane used Ubuntu Clang 18.1.3
+(`1ubuntu1`) and the LLVM 18 linker and inspection tools. All 47 stock checks
+passed with zero skips. The text-route gate within that set passed all 21 checks.
+The uncapped provider selected level 3, matching the CPU decode. The level 4 request
+also selected level 3 and reported `cpu-missing:avx512f`. Level 3 passed 1,223,212
+vector parity cases and 2,154,075 text parity checks. The text-route gate checked
+baseline instructions in the UTF-8, case and search objects and exercised the
+runtime route with an admitted digest, a refused digest and missing artifacts.
+
+The separate UTF-8 C executable used seven samples of 64 iterations on a 1 MiB
+input. Both processes returned checksum 896 and reported zero allocations.
+
+| Process | Selected level | Selected p50 | Selected p95 | Process peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| Scalar only | 0 | 3.714 ms | 3.768 ms | 1,328 KiB |
+| Digest-pinned provider | 3 | 2.684 ms | 2.730 ms | 1,984 KiB |
+
+Within the level 3 process, its scalar reference measured 3.654 ms p50 and
+3.694 ms p95. The stock provider gate as a whole took 48.70 s wall time and
+117,144 KiB peak RSS, including compilation and its fixtures. These measurements
+cover the Linux C runtime and provider DSO. Simple caller execution and AVX-512
+execution remain open.
+
+The replay archives the tested inputs from the exact release commit, selects
+LLVM 18, sets `$out` to its provider output directory and runs the following
+stock entrypoints in the extracted source. Copy the retained `replay.sh` to a
+fresh writable evidence directory and run it there.
+
+```sh
+sh scripts/check/check-vector-provider-levels.shs "$out" run
+sh scripts/check/check-runtime-simd-utf8-native.shs
+provider_name=simple_vector_provider_levelled.so
+provider="$out/x86_64-linux-gnu/$provider_name"
+mkdir -p build/providers
+cp "$provider" "build/providers/$provider_name"
+pin=$(sha256sum "$provider" | cut -d ' ' -f 1)
+SIMPLE_VECTOR_PROVIDER_PATH="build/providers/$provider_name" \
+    SIMPLE_VECTOR_PROVIDER_SHA256="$pin" \
+    build/test/runtime_simd_utf8_native_check/runtime_simd_utf8_native_test
+```
+
+The local evidence directory `C:/dev/wt/langref-probes/runtime-text-simd-68d7`
+contains `replay.sh`, `inputs.txt`, `outputs.sha256`, `provider.log`,
+`provider.time`, `scalar.log`, `utf8-provider.log` and
+`provider/x86_64-linux-gnu/text_route.log`. Independent review verified all 160
+extracted input blobs against the release source. The `receipt.sdn` SHA-256 is
+`a728727f9af25d753d97a962a29513900d1d2402e05f308bad5da0bc67e90959`.
+The input manifest pins Clang,
+`llvm-objdump`, `llvm-readobj` and `ld.lld` by SHA-256. Its SHA-256 is
+`b397bbeeb364fbc0e2428be865dc1fdb4aabd737ca56b766560b59a8dd965e5f`.
+The source archive SHA-256
+is `3680513f64799ab65365c6e2ef637b5383d4d976ec825c1dea4fee9734151494`, the provider
+DSO SHA-256 is `f43a907bbf232bfde08268ab0aa22f73933425380373f9777c7b78d1fa93927f`,
+and the UTF-8 executable SHA-256 is
+`92941ef9ca29212803ae572446aaf771bd2d8e27a8c3d00d35c782859dc2f719`. The output
+manifest SHA-256 is `2abf7d2247faf101de04677ba3d564735ef961bc3d1f506b21000e9693dd0719`
+and the text-route log SHA-256 is
+`291d8499a60b89f3b267930c2b7ab948bb7e10b932b593493fb62fa74f5d111a`.
+
+### Linux x64 native Engine2D 8K CPU evidence
+
+A stock native C run at release source
+`262ef8ec453d48ea6e6f51860a087cb3672fa236` exercised 7 full-coverage
+7680 × 4320 samples on an Intel Xeon E5-2673 v4 under WSL2. The harness
+recorded 35 native SIMD hits. The final-buffer checksum across 33,177,600
+pixels matched the separate scalar solid source-over reference.
+
+The stock compile-and-run command took 7.14 s wall time and 519,704 KiB peak
+RSS. The six-call sequence took 394.558 ms p95. The 80 fps budget was not
+met. The checksum establishes parity for the final solid-blend buffer.
+Intermediate fill, copy and image-blend buffers were overwritten. The
+run provides CPU runtime evidence. The Simple caller, GPU execution and
+full rendering performance require their own qualification.
+
+[Engine2D 8K commands and recorded outputs](../../08_tracking/evidence/langref_linux_8k_simd_2026-12-21.md)
 
 ### Linux ARM64 NVIDIA GB10 Vulkan evidence
 
@@ -624,7 +1638,12 @@ remains valid. The manager receipt and the separate Phase 3 or later producer re
 the tested CLI establish different inputs. Retain the original admitted runtime authority and tool
 receipt with the focused result. The worker builds the core C runtime from its selected sources.
 Both focused case sets retain direct checker diagnostics, then compile through the managed
-file-to-object LLVM route with stub fallback disabled.
+file-to-object LLVM route with stub fallback disabled. The API lane also
+compiles separate submission and completion modules that both declare _qid.
+The successful client checks both payloads and enters its typed queue function.
+Its cold receipt must identify both providers and the client in one snapshot.
+The paired cross-type call must report QueueId versus CompletionId at the first
+argument and produce neither an executable nor the function-entry marker.
 [Managed bootstrap entry point](../../../scripts/bootstrap/run-managed-from-admitted.shs)
 
 Use the following command on a host carrying those managed inputs. Run it once with

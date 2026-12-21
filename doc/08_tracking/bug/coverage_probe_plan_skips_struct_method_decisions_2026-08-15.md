@@ -24,7 +24,8 @@ within this pass's budget either way. Left OPEN, no doc content changed
 beyond this line.
 
 **Date:** 2026-08-15
-**Status:** wait-verify (2026-12-08: `mir::lower::tests::coverage_tests` 10/10 PASS on ARM64 Linux; deployed binary rebuild pending)
+**Status:** CLOSED (P3)
+**Historical status (2026-12-08):** wait-verify (`mir::lower::tests::coverage_tests` 10/10 PASS on ARM64 Linux; deployed binary rebuild pending)
 **Severity:** P3 — coverage measurement blind spot, not a runtime defect
 
 ## Symptom
@@ -72,3 +73,15 @@ rebuild stage-2, then re-run a `--coverage` struct-method spec — the original
 `vulkan_presenter.spl` repro module has been removed from
 `src/lib/nogc_sync_mut/gpu/engine2d/`, so pick a current struct-method module —
 and close.
+
+## Closed 2026-12-21 (Wave K2, `wave-k2-p2-compiler-rt-vp`)
+
+- Status: CLOSED (P3) (`fixed`, `allowed_route_complete`, `source_sha=e0fc1e0f0bf3e682c5aaa7bb2c4356aa49a77f7c`, `<tip-seed>` sha256 `c72b931ea488489cc2d7e59a71ba7650acdd5d572a24d64ab5dee90f9a16fc0e`).
+- Source wiring confirmed at `src/compiler_rust/driver/src/exec_core.rs:819,854-856,1217,1632-1634` (`lower_to_mir_jit_with_coverage`).
+- Live `SIMPLE_COVERAGE=1` verification on `<tip-seed>` with free fn `check_free` (line 2), struct-body method `Receipt.is_valid` (line 11), and `impl Receipt: is_large` (line 17):
+  - Strict JIT (`SIMPLE_EXECUTION_MODE=jit SIMPLE_JIT_STRICT=1`): `RC=0`, `total_decisions: 11, covered_decisions: 4, total_conditions: 14, covered_conditions: 2` (lines 2, 11, 17 all hit both true and false branches; line 11 conditions hit both outcomes). Honest note: `lines` / `functions` summary tables remain `0/0` under JIT (decision/condition instrumentation only).
+  - Interpreter (`--mode=interpreter`): `RC=0`, `total_lines: 11/11, total_functions: 4/4, total_decisions: 4/3, total_conditions: 9/2`.
+- CU-015 `_spec.spl` pair:
+  - `test/01_unit/compiler/mir/coverage_struct_method_decisions_repro_spec.spl`: 2/2 PASS (`RC=0`, `outcome=OK`)
+  - `test/01_unit/compiler/mir/coverage_struct_method_decisions_prevention_spec.spl`: 2/2 PASS (`RC=0`, `outcome=OK`)
+- Prior Rust unit test receipt preserved (`mir::lower::tests::coverage_tests` 12/12 PASS, 2026-12-10 W8-8). Evidence: `doc/08_tracking/evidence/wave_k2_p2_compiler_rt_vp_2026-12-21.md`.

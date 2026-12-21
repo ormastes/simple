@@ -1,6 +1,8 @@
 'use strict';
 
 const fs = require('node:fs');
+const os = require('node:os');
+const { createHash } = require('node:crypto');
 const path = require('node:path');
 const childProcess = require('node:child_process');
 
@@ -18,10 +20,13 @@ const PHASES = ['cold', 'warm', 'edited', 'restored'];
 const FOCUS = {
     'focused-local': ['suffix', 'swapped', 'raw', 'constructors', 'swapped_constructors'],
     'focused-api': ['nvme_queue_config_valid', 'nvme_queue_config_swapped', 'nvme_queue_config_raw',
-        'queue_exports_valid', 'queue_exports_swapped', 'queue_exports_raw', 'sibling_qid', 'sibling_qdepth'],
+        'queue_exports_valid', 'queue_exports_swapped', 'queue_exports_raw', 'sibling_qid', 'sibling_qdepth',
+        'queue_exports_qid', 'queue_exports_qdepth',
+        'queue_scope_valid', 'queue_scope_swapped'],
 };
+const SCOPE_PROVIDERS = ['queue_scope_submission', 'queue_scope_completion'];
 const API_INPUTS = [
-    ...['queue_client', 'queue_exports'].map(name => 'test/fixtures/unit_native/' + name + '.spl'),
+    ...['queue_client', 'queue_exports', 'queue_scope_client', ...SCOPE_PROVIDERS].map(name => 'test/fixtures/unit_native/' + name + '.spl'),
     ...['nvme_queue_config', 'nvme_admin', 'nvme_admin_types', 'nvme_types', 'nvme_payload', 'hil_queue']
         .map(name => 'examples/09_embedded/simpleos_nvme_fw/fw/' + name + '.spl'),
 ];
@@ -119,7 +124,7 @@ function createArchive(bundle, names, cwd) {
         : ['zip', '-q', bundle, ...names];
     checked(argv, { cwd, env: archiveEnvironment(), stdio: 'inherit' });
 }
-function unpackEvidence(bundle, expected, destination) {
+function unpackEvidence(bundle, expected, destination, inspect = null) {
     insist(regular(bundle), 'expected regular queue evidence archive');
     const windows = process.platform === 'win32';
     const listed = windows ? [WINDOWS_TAR, '-tf', bundle] : ['unzip', '-Z1', bundle];
@@ -129,12 +134,71 @@ function unpackEvidence(bundle, expected, destination) {
         // Never let archive metadata create a filesystem path. Stream only a
         // known flat entry to our own freshly opened regular destination.
         const argv = windows ? [WINDOWS_TAR, '-xOf', bundle, name] : ['unzip', '-p', bundle, name];
-        const output = fs.openSync(path.join(destination, name), 'wx');
+        const filename = path.join(destination, name);
+        const output = fs.openSync(filename, 'wx');
         try {
             checked(argv, { env: archiveEnvironment(), stdio: ['ignore', output, 'inherit'] });
         } finally {
             fs.closeSync(output);
         }
+        if (inspect) inspect(name, filename);
+    }
+}
+function verifyProjection(scope, directory) {
+    insist(Object.hasOwn(FOCUS, scope), 'unknown focused queue evidence case');
+    const expected = focusedFiles(scope);
+    const controls = ['job.sdn', 'queue.sdn', BUNDLE];
+    const optional = 'linux-delegated-capacity.sdn';
+    insist(statIfPresent(directory)?.isDirectory(), 'expected regular evidence directory');
+    const allowed = new Set([...expected, ...controls, 'identity.sdn', optional]);
+    const projected = fs.readdirSync(directory);
+    insist(projected.every(name => allowed.has(name) && regular(path.join(directory, name))),
+        'unexpected published queue projection inventory');
+
+    // Hash stock file bytes even when the calling shell selects a dry host.
+    // Use one reusable bounded buffer for large archived executables.
+    const buffer = Buffer.alloc(1024 * 1024);
+    function digest(filename) {
+        const input = fs.openSync(filename, 'r');
+        const hash = createHash('sha256');
+        try {
+            insist(fs.fstatSync(input).isFile(), 'expected regular queue evidence file: ' + filename);
+            let size;
+            while ((size = fs.readSync(input, buffer, 0, buffer.length, null)) !== 0) {
+                hash.update(buffer.subarray(0, size));
+            }
+            return hash.digest('hex');
+        } finally {
+            fs.closeSync(input);
+        }
+    }
+    const controlPaths = controls.map(name => path.join(directory, name));
+    const hashes = controlPaths.map(digest);
+    const capacity = path.join(directory, optional);
+    function capacityDigest() {
+        const entry = statIfPresent(capacity);
+        if (!entry) return '-';
+        insist(entry.isFile(), 'expected regular delegated capacity policy');
+        return digest(capacity);
+    }
+    const policyHash = capacityDigest();
+    const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'typed-queue-projection.'));
+    try {
+        unpackEvidence(controlPaths[2], expected, scratch, (name, extracted) => {
+            const sidecar = path.join(directory, name);
+            insist(regular(sidecar) && digest(sidecar) === digest(extracted),
+                'published queue evidence differs from archive: ' + name);
+            fs.unlinkSync(extracted);
+        });
+        insist(equalLines(controlPaths.map(digest), hashes), 'queue evidence controls changed during projection check');
+        insist(capacityDigest() === policyHash, 'delegated capacity policy changed during projection check');
+        return [...hashes, policyHash];
+    } finally {
+        for (const name of expected) {
+            const filename = path.join(scratch, name);
+            if (statIfPresent(filename)) fs.unlinkSync(filename);
+        }
+        fs.rmdirSync(scratch);
     }
 }
 function workload(fixture, scope) {
@@ -230,13 +294,25 @@ function verifyFocused(bundle, scope, stage, out) {
             && /^\[file-worker\] workers=[1-9][0-9]* hir_ledger=/m.test(log), name + ': missing file worker');
         if (positive(name)) {
             insist(!log.includes('[file-worker] aggregate failure'), name + ': contradictory link verdict');
-            receipt(log, path.join(work, 'queue', name, name + '.spl'), false, 1, 'queue/' + name);
+            const folder = 'queue/' + name;
+            const source = path.join(work, folder, name + '.spl');
+            const providers = name === 'queue_scope_valid' ? SCOPE_PROVIDERS : [];
+            const minimum = 1 + providers.length;
+            const [entry] = receipt(log, source, false, minimum, folder);
+            for (const provider of providers) {
+                const [unit] = receipt(log, path.join(work, folder, provider + '.spl'), false, minimum, folder);
+                insist(path.dirname(unit) === path.dirname(entry), name + ': providers came from different snapshots');
+            }
             insist(fs.statSync(path.join(out, name + '.exe')).size > 0
                 && read(name + '.entered') === 'entered'
                 && equalLines(lines(read(name + '.run.log')), ['queue 7 64']), name + ': invalid positive control');
         } else {
-            insist(!log.includes('[file-workers]') && log.includes('[file-worker] aggregate failure ')
-                && log.includes('; link blocked'), name + ': expected blocked native link');
+            const failures = log.split('\n').filter(line => line.startsWith('[file-worker] aggregate failure'));
+            // focusedStatus already requires compile exit=1. The pool must
+            // report the same exit for a module failure with no blocker.
+            const rejectedModule = /^\[file-worker\] aggregate failure exit=1 failed_modules=[1-9][0-9]* blocked=; link blocked(?![\s\S])/;
+            insist(!log.includes('[file-workers]') && failures.length === 1 && rejectedModule.test(failures[0]),
+                name + ': expected one native module rejection with no infrastructure blocker');
         }
     }
     focusedGuard(stage, scope, '--audit', forward(out));
@@ -412,7 +488,7 @@ module.exports = {
     API_INPUTS, BUNDLE, CLI, FIXTURE, FOCUS, GUARD, IMPORTED, SCRIPT,
     checkDiagnostic, checkRejection, focusedGuard, focusedStatus, focusedFiles, identities,
     isolateArtifactCache, positive, receipt, runWorker, verifyBundle, verifyFocused, workload,
-    createArchive, unpackEvidence,
+    createArchive, unpackEvidence, verifyProjection,
 };
 
 const gitVerifier = require('./git-input-verifier.cjs');
@@ -432,7 +508,11 @@ function* treeFiles(root) {
         else insist(false, 'expected regular staged inventory path: ' + full);
     }
 }
-function runtimeIdentity(root, focus) {
+
+function queueSourcePath(name) {
+    return name.startsWith('src/runtime/') || (name.startsWith('src/lib/') && name.endsWith('.spl'));
+}
+function runtimeIdentity(root) {
     const selected = new Map();
     const validExtensions = new Set(['.a', '.lib', '.o', '.obj', '.dll', '.so', '.dylib']);
     for (const filename of treeFiles(root)) {
@@ -442,8 +522,6 @@ function runtimeIdentity(root, focus) {
         }
     }
     insist(selected.size > 0, 'hosted runtime inputs missing');
-    if (!focus) return selected;
-
     const receiptFile = path.join(root, 'hosted-runtime.env');
     insist(regular(receiptFile), 'missing frozen hosted runtime receipt');
     const fields = {};
@@ -469,6 +547,20 @@ function runtimeIdentity(root, focus) {
     selected.set(rel, fields.sha256);
     return selected;
 }
+// The parent selects these inputs once for both focused matrices. Reuse the
+// staged inventory here so the pin covers exactly what the native worker gets.
+function focusedManagerPin(args, runtime = runtimeIdentity(args.runtime), hashes = {
+    runner_sha256: gitVerifier.sha256File(args.runner),
+    manifest_writer_sha256: gitVerifier.sha256File(args.writer),
+    template_sha256: gitVerifier.sha256File(args.template),
+    node_sha256: gitVerifier.sha256File(process.execPath),
+}) {
+    const roles = [hashes.runner_sha256, hashes.manifest_writer_sha256, hashes.template_sha256,
+        hashes.node_sha256, runtime.get('hosted-runtime.env')];
+    const inventory = [...runtime.keys()].sort().map(name => [name, runtime.get(name)]);
+    const digest = createHash('sha256').update(JSON.stringify([roles, args.memoryBytes, inventory])).digest('hex');
+    return [...roles, digest].join(' ');
+}
 function writeSdn(filename, fields) {
     let text = '';
     for (const [key, value] of Object.entries(fields)) text += key + ': ' + JSON.stringify(value) + '\n';
@@ -479,31 +571,35 @@ function managed(args) {
     const focused = Object.hasOwn(FOCUS, scope);
     const producer = fs.realpathSync(process.execPath);
     const source = fs.realpathSync(process.cwd());
+    insist(/^[0-9a-f]{40}$/.test(args.sourceCommit ?? '') && /^[0-9a-f]{64}$/.test(args.compilerSha256 ?? ''),
+        'missing or invalid admitted source or compiler identity');
     const inputs = { compiler, runner, manifest_writer: writer, template, node: producer, script: SCRIPT, fixture: FIXTURE, git_input_verifier: 'scripts/check/git-input-verifier.cjs' };
     if (focused) {
         insist(args.resultsRoot && statIfPresent(args.resultsRoot)?.isDirectory(), 'expected existing focused results root');
-        insist(args.sourceCommit && args.compilerSha256, 'missing admitted source or compiler identity');
         inputs.guard = GUARD;
     }
+    const git = gitVerifier.resolveExecutable('git');
+    const gitSha256 = gitVerifier.sha256File(git);
     const roots = args['linux-delegated-cgroup'];
     let capacity;
-    let capacitySource;
     if (roots !== undefined) {
         // The policy helper belongs to the manager checkout, never to the worker inventory.
-        const git = gitVerifier.resolveExecutable('git');
-        capacitySource = args.sourceCommit ?? checked([git, '--no-replace-objects', 'rev-parse', '--verify', 'HEAD'],
-            { env: gitVerifier.gitEnvironment(), encoding: 'utf8' }).stdout.trim();
         gitVerifier.verifyGitInputs({
-            checkout: source, revision: capacitySource, inventory: [SCRIPT, inputs.git_input_verifier, CAPACITY_HELPER],
-            git, gitSha256: gitVerifier.sha256File(git), requireHead: true,
+            checkout: source, revision: args.sourceCommit, inventory: [SCRIPT, inputs.git_input_verifier, CAPACITY_HELPER],
+            git, gitSha256, requireHead: true,
         });
         inputs.capacity_helper = path.join(source, CAPACITY_HELPER);
     }
     const hashes = {};
     for (const [name, filename] of Object.entries(inputs)) hashes[name + '_sha256'] = gitVerifier.sha256File(filename);
     if (roots !== undefined) capacity = require(inputs.capacity_helper).delegatedCapacity(roots);
-    if (focused) insist(hashes.compiler_sha256 === args.compilerSha256, 'wrong admitted compiler');
-    const runtime = runtimeIdentity(runtimeRoot, focused);
+    insist(hashes.compiler_sha256 === args.compilerSha256, 'wrong admitted compiler');
+    const runtime = runtimeIdentity(runtimeRoot);
+    if (focused) {
+        const pin = focusedManagerPin(args, runtime, hashes);
+        insist(args.managerPin === undefined || pin === args.managerPin, 'focused queue manager inputs changed');
+        hashes.manager_inputs_sha256 = pin.split(' ').at(-1);
+    }
     fs.mkdirSync('build', { recursive: true });
     const lane = fs.realpathSync(fs.mkdtempSync(path.join('build', 'queue-incremental.')));
     console.log('Queue evidence at ' + lane);
@@ -520,22 +616,21 @@ function managed(args) {
         fs.copyFileSync(filename, dest, fs.constants.COPYFILE_EXCL);
     }
     insist(regular('src/lib/io_runtime.spl'), 'missing standard library');
-    const libs = [...treeFiles('src/lib')].filter(filename => filename.endsWith('.spl'));
-    for (const filename of [SCRIPT, FIXTURE, inputs.git_input_verifier, ...EXTERNAL_HEADERS, ...libs, ...treeFiles('src/runtime')]) {
+    const sources = [...treeFiles('src/lib'), ...treeFiles('src/runtime')].map(forward).filter(queueSourcePath);
+    for (const filename of [SCRIPT, FIXTURE, inputs.git_input_verifier, ...EXTERNAL_HEADERS, ...sources]) {
         stageFile(filename, filename);
     }
     if (focused) {
         for (const filename of [GUARD, ...(scope === 'focused-api' ? API_INPUTS : [])]) {
             stageFile(filename, filename);
         }
-        const git = gitVerifier.resolveExecutable('git');
-        const inventory = [...treeFiles(stage)].map(filename => forward(path.relative(stage, filename)));
-        gitVerifier.verifyGitInputs({
-            checkout: source, revision: args.sourceCommit, stage, inventory, git,
-            gitSha256: gitVerifier.sha256File(git), requireHead: true,
-        });
-        focusedGuard(stage, scope, '--prepare');
     }
+    const inventory = [...treeFiles(stage)].map(filename => forward(path.relative(stage, filename)));
+    gitVerifier.verifyGitInputs({
+        checkout: source, revision: args.sourceCommit, stage, inventory, git, gitSha256, requireHead: true,
+        requiredPath: queueSourcePath,
+    });
+    if (focused) focusedGuard(stage, scope, '--prepare');
     stageFile(compiler, CLI);
     for (const [name, relative] of [['compiler', CLI], ['script', SCRIPT], ['fixture', FIXTURE]]) {
         insist(gitVerifier.sha256File(path.join(stage, relative)) === hashes[name + '_sha256'],
@@ -597,9 +692,10 @@ function managed(args) {
             : 'PASS NVMe queue constructors, command bounds, imports and re-exports');
     } else {
         if (capacity) Object.assign(hashes, capacity.receipt(state, hashes.manifest_sha256),
-            { capacity_source_commit: capacitySource });
+            { capacity_source_commit: args.sourceCommit });
         writeSdn(path.join(lane, 'identity.sdn'), {
             format: 'typed-queue-incremental-v1', ...(scope === IMPORTED ? { case: scope } : {}),
+            source_commit: args.sourceCommit, hosted_receipt_sha256: runtime.get('hosted-runtime.env'),
             ...hashes, bundle_sha256: record[12], receipt_sha256: gitVerifier.sha256File(receiptName),
         });
         console.log('PASS managed incremental typed queue' + (scope === IMPORTED ? ' imported-api' : ''));
@@ -607,6 +703,11 @@ function managed(args) {
 }
 
 function main(argv) {
+    if (argv[0] === '--verify-projection') {
+        insist(argv.length === 3, 'usage: --verify-projection CASE DIRECTORY');
+        console.log(verifyProjection(argv[1], argv[2]).join(' '));
+        return;
+    }
     const { parseArgs } = require('node:util');
     const worker = argv[0] === '--worker';
     const options = { case: { type: 'string', default: 'local' } };
@@ -628,16 +729,18 @@ function main(argv) {
     }
     insist(/^[1-9][0-9]*$/.test(args['memory-bytes'] ?? ''), 'expected positive --memory-bytes');
     args.memoryBytes = args['memory-bytes'];
+    args.compilerSha256 = args['compiler-sha256'];
+    args.sourceCommit = args['source-commit'];
     if (Object.hasOwn(FOCUS, scope)) {
         args.resultsRoot = args['results-root'] ? path.resolve(args['results-root']) : undefined;
-        args.compilerSha256 = args['compiler-sha256'];
-        args.sourceCommit = args['source-commit'];
-        process.chdir(path.resolve(__dirname, '../..'));
+        args.managerPin = process.env.TYPED_QUEUE_MANAGER_PIN;
+        delete process.env.TYPED_QUEUE_MANAGER_PIN;
     }
+    process.chdir(path.resolve(__dirname, '../..'));
     managed(args);
 }
 
-Object.assign(module.exports, { managed, runtimeIdentity });
+Object.assign(module.exports, { managed, runtimeIdentity, focusedManagerPin, queueSourcePath, EXTERNAL_HEADERS });
 if (require.main === module) {
     try {
         main(process.argv.slice(2));

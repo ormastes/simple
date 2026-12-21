@@ -1269,6 +1269,59 @@ fn f(x: f64) -> f64:
         assert!(!dynamic, "unwrap_or must not reach dynamic method dispatch");
     }
 
+    /// Non-local `f64?`/`Option<f64>` receivers (call result, struct field) and
+    /// non-trivial default expressions (`def_fn()`) also lower through the
+    /// exact typed coalesce rather than dynamic `rt_unwrap_or_value`.
+    #[test]
+    fn unwrap_or_on_nonlocal_float_option_forms_is_a_typed_coalesce() {
+        let src = "
+struct Holder:
+    a: f64?
+
+fn mk(x: f64) -> f64?:
+    Some(x)
+
+fn mko(x: f64) -> Option<f64>:
+    Some(x)
+
+fn def_fn() -> f64:
+    9.0
+
+fn f_call(x: f64) -> f64:
+    mk(x).unwrap_or(9.0)
+
+fn f_opt_call(x: f64) -> f64:
+    mko(x).unwrap_or(9.0)
+
+fn f_field(h: Holder) -> f64:
+    h.a.unwrap_or(9.0)
+
+fn f_default_call(x: f64) -> f64:
+    val c: f64? = Some(x)
+    c.unwrap_or(def_fn())
+
+fn f_field_default_call(h: Holder) -> f64:
+    h.a.unwrap_or(def_fn())
+";
+        let hir = parse_and_lower(src);
+        let mir = crate::mir::lower_to_mir(&hir).expect("mir lowering");
+        for name in ["f_call", "f_opt_call", "f_field", "f_default_call", "f_field_default_call"] {
+            let func = mir.functions.iter().find(|f| f.name == name).expect(name);
+            let has_dynamic_unwrap_or = func.blocks.iter().flat_map(|b| b.instructions.iter()).any(|inst| {
+                matches!(inst, MirInst::MethodCallStatic { func_name, .. } if func_name == "unwrap_or")
+                    || matches!(inst, MirInst::Call { target, .. } if target.name() == "rt_unwrap_or_value")
+            });
+            assert!(!has_dynamic_unwrap_or, "{name} must not reach lossy dynamic unwrap_or");
+            let has_branch = func
+                .blocks
+                .iter()
+                .any(|b| matches!(b.terminator, Terminator::Branch { .. }));
+            assert!(has_branch, "{name} must branch so default is evaluated lazily on None");
+        }
+        // Local receiver with non-trivial default still stays inline with zero runtime calls.
+        assert_eq!(counts(src, "f_default_call"), (0, 0, 0, 0, 0));
+    }
+
     /// An escaping read hands over the cached one-word form: the pack call
     /// takes the `$word` slot and its result is stored back, so the value is
     /// boxed once per assignment.

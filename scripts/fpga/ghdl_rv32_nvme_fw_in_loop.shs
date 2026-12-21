@@ -11,6 +11,7 @@ NM="${NM:-riscv64-unknown-elf-nm}"
 OBJCOPY="${OBJCOPY:-riscv64-unknown-elf-objcopy}"
 
 cd "$ROOT_DIR"
+. "$ROOT_DIR/scripts/fpga/rv32-bram-elf.shs"
 command -v ghdl >/dev/null 2>&1 || { echo "ERROR: ghdl not found"; exit 1; }
 command -v "$NM" >/dev/null 2>&1 || { echo "ERROR: $NM not found"; exit 1; }
 command -v "$OBJCOPY" >/dev/null 2>&1 || { echo "ERROR: $OBJCOPY not found"; exit 1; }
@@ -23,15 +24,13 @@ if [ -z "$FW_ELF" ]; then
 fi
 [ -f "$FW_ELF" ] || { echo "ERROR: service firmware ELF missing: $FW_ELF"; exit 1; }
 
-nand_start="$($NM -n "$FW_ELF" | awk '$3 == "_nandram_start" { print $1; exit }')"
-nand_end="$($NM -n "$FW_ELF" | awk '$3 == "_nandram_end" { print $1; exit }')"
-entry="$($NM -n "$FW_ELF" | awk '$3 == "_rv32_direct_entry" { print $1; exit }')"
-[ -n "$nand_start" ] && [ -n "$nand_end" ] || { echo "ERROR: ELF lacks .nandram symbols"; exit 1; }
-[ "$entry" = "80000000" ] || { echo "ERROR: service entry is not 0x80000000: $entry"; exit 1; }
-nand_word="$(((0x$nand_start - 0x80000000) / 4))"
-[ "$((0x$nand_end - 0x$nand_start))" -eq 256 ] || { echo "ERROR: .nandram is not 256 bytes"; exit 1; }
-
 mkdir -p "$WORK_DIR"
+staged="$WORK_DIR/firmware.elf"
+layout=$(rv32_stage_service_elf "$FW_ELF" "$staged" "$NM") || exit 1
+FW_ELF="$staged"
+set -- $layout
+nand_word="$(((0x$2 - 0x80000000) / 4))"
+echo "  Service ELF layout verified (entry=0x80000000 stack=0x$1 nand=0x$2..0x$3)"
 sha256sum "$FW_ELF" >"$WORK_DIR/firmware.sha256"
 "$OBJCOPY" -O binary "$FW_ELF" "$WORK_DIR/fw.bin"
 od -An -v -tx4 -w4 "$WORK_DIR/fw.bin" | awk 'NF { print $1 }' >"$WORK_DIR/rv32_flat.mem"

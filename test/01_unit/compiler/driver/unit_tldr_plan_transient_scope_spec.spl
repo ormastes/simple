@@ -1,0 +1,106 @@
+use std.spec.*
+use std.io_runtime.{file_delete}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_async_mut.sffi.transient.{transient_array_scope_state_v1}
+use compiler.driver.cache.module_tldr_sections_v1.{module_tldr_sections_render_v1, module_tldr_sections_parse_v1}
+use compiler.hir.hir_lowering.module_surface_from_tldr_v1.{
+    module_surface_tldr_stub_source_with_reason_v1,
+    module_surface_from_tldr_stub_with_reason_v1}
+use compiler.driver.driver_unit_tldr_imports_v1.{unit_tldr_plan_with_sources_v1}
+use compiler.frontend.flat_ast_bridge.{flat_parse_module_body_calls}
+
+describe "TLDR planning transient scope and wasted-stub skip":
+    it "parses multi-section TLDR records without quadratic copies and rejects malformed input":
+        val entries = [
+            "export|alpha",
+            "decl|fn alpha id=s1 cfg= sig=pub fn alpha() -> i64:",
+            "const|pub val K: i64 = 42",
+            "export|",
+            "const|pub val NOTE: text = \"héllo\""
+        ]
+        val rendered = module_tldr_sections_render_v1(entries)
+        val (parsed, consumed) = module_tldr_sections_parse_v1(rendered)
+        expect(consumed).to_equal(rendered.byte_len())
+        expect(parsed).to_equal(entries)
+
+        val (bad_trunc, trunc_consumed) = module_tldr_sections_parse_v1("section: export 10\nabc\n")
+        expect(trunc_consumed).to_equal(-1)
+        expect(bad_trunc.len()).to_equal(0)
+
+        val (bad_nl, nl_consumed) = module_tldr_sections_parse_v1("section: export 3\nabcx")
+        expect(nl_consumed).to_equal(-1)
+        expect(bad_nl.len()).to_equal(0)
+
+        val (bad_neg, neg_consumed) = module_tldr_sections_parse_v1("section: export -1\n\n")
+        expect(neg_consumed).to_equal(-1)
+        expect(bad_neg.len()).to_equal(0)
+
+        val (bad_ovf, ovf_consumed) = module_tldr_sections_parse_v1("section: export 9223372036854775807\nabc\n")
+        expect(ovf_consumed).to_equal(-1)
+        expect(bad_ovf.len()).to_equal(0)
+
+    it "builds and rejects TLDR stubs in a single pass":
+        val clean_rows = [
+            "decl|fn helper id=h1 cfg= sig=pub fn helper(x: i64) -> i64:",
+            "export|helper"
+        ]
+        val (stub, stub_err) = module_surface_tldr_stub_source_with_reason_v1(clean_rows)
+        expect(stub_err).to_equal("")
+        val (surf_opt, build_err) = module_surface_from_tldr_stub_with_reason_v1("pkg.clean", stub)
+        expect(build_err).to_equal("")
+        expect(surf_opt.is_some()).to_equal(true)
+
+        val (untyped_stub, untyped_err) = module_surface_tldr_stub_source_with_reason_v1([
+            "decl|fn loose id=l1 cfg= sig=fn loose(x: i64):"
+        ])
+        expect(untyped_stub).to_equal("")
+        expect(untyped_err).to_equal("untyped-fn")
+
+        val (bad_opt, bad_err) = module_surface_from_tldr_stub_with_reason_v1("pkg.bad", "fn broken( -> i64:\n    pass\n")
+        expect(bad_opt.is_none()).to_equal(true)
+        expect(bad_err).to_equal("stub-parse-error")
+
+    it "skips stub parses for missing-hirkey class/const providers while admitting pure fns":
+        val tmp = secure_temp_dir(get_temp_dir(), "tldr-plan-scope-")
+        val root = match tmp:
+            case Ok(path): path
+            case Err(err): fail("temp dir failed: " + err)
+        val picked_src = "use pkg.pure_mod.{{pure_add}}\nuse pkg.cls_mod.{{Boxed}}\nuse pkg.const_mod.{{LIMIT}}\npub fn main() -> i64:\n    pure_add(LIMIT, 1)\n"
+        val pure_src = "pub fn pure_add(a: i64, b: i64) -> i64:\n    a + b\n"
+        val cls_src = "pub class Boxed:\n    value: i64\n"
+        val const_src = "pub val LIMIT: i64 = 7\n"
+        var module_paths: Dict<text, text> = {}
+        module_paths["pkg.entry"] = root + "/entry.spl"
+        module_paths["pkg.pure_mod"] = root + "/pure_mod.spl"
+        module_paths["pkg.cls_mod"] = root + "/cls_mod.spl"
+        module_paths["pkg.const_mod"] = root + "/const_mod.spl"
+        var sources: Dict<text, text> = {}
+        sources[root + "/entry.spl"] = picked_src
+        sources[root + "/pure_mod.spl"] = pure_src
+        sources[root + "/cls_mod.spl"] = cls_src
+        sources[root + "/const_mod.spl"] = const_src
+        val calls_before = flat_parse_module_body_calls()
+        val plan = unit_tldr_plan_with_sources_v1("unit-0", root, [root + "/entry.spl"], module_paths, sources)
+        val calls_after = flat_parse_module_body_calls()
+        val cls_noms = plan.required_nominals_by_path[root + "/cls_mod.spl"]
+        val pure_surface = plan.surfaces[0]
+        val scope_state = transient_array_scope_state_v1()
+        val _rm_pure = file_delete(root + "/pkg/pure_mod.tldrs")
+        val _rm_cls = file_delete(root + "/pkg/cls_mod.tldrs")
+        val _rm_const = file_delete(root + "/pkg/const_mod.tldrs")
+        val _rm_pkg = dir_remove(root + "/pkg", false)
+        val _rm_root = dir_remove(root, false)
+        # Only pure_mod stub may be parsed (0 if frontend cache is already warm);
+        # cls_mod and const_mod lack .hirkey and must skip stub parsing completely.
+        expect(calls_after - calls_before).to_be_less_than(2)
+        expect(scope_state).to_equal(0)
+        expect(plan.summaries).to_equal(3)
+        expect(plan.surfaces.len()).to_equal(1)
+        expect(pure_surface.logical_name).to_contain("pure_mod")
+        expect(pure_surface.callable_names).to_contain("pure_add")
+        expect(plan.fallback_modules.contains("pkg.cls_mod")).to_equal(true)
+        expect(plan.fallback_modules.contains("pkg.const_mod")).to_equal(true)
+        expect(plan.required_nominals_by_path.contains_key(root + "/cls_mod.spl")).to_equal(true)
+        expect(cls_noms.len()).to_be_greater_than(0)

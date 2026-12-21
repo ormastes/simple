@@ -317,15 +317,27 @@ Create a newtype when:
 unit QueueId: i64 as qid
 unit QueueDepth: i64 as qdepth
 
-fn configure_queue(id: QueueId, depth: QueueDepth):
-    assert(id.value == 7)
-    assert(depth.value == 64)
-    print "queue {id.value} depth {depth.value}"
+struct QueueConfig:
+    id: QueueId
+    depth: QueueDepth
 
-configure_queue(QueueId(value: 7), QueueDepth(value: 64))
+fn configure_queue(id: QueueId, depth: QueueDepth) -> QueueConfig:
+    QueueConfig(id: id, depth: depth)
+
+val config = configure_queue(QueueId(value: 7), QueueDepth(value: 64))
+assert(config.id.value == 7)
+assert(config.depth.value == 64)
 ```
 
-`QueueId` and `QueueDepth` have the same backing type and distinct nominal types. The typed API requires the ID first and the depth second. Use the [unit syntax guide](units.md#2-postfix-literal-syntax) for postfix literals. When verifying swapped-argument rejection, require the checker to identify the incompatible types at the call. The example's payload assertions also run on the bootstrap interpreter, which can allow the swapped call to reach them.
+`QueueId` and `QueueDepth` share an `i64` backing type. The returned record keeps
+their distinct nominal types in its `id` and `depth` fields. The interpreter
+example checks both payloads using explicit constructors. See the [NVMe queue
+configuration source](../../../examples/09_embedded/simpleos_nvme_fw/fw/nvme_queue_config.spl)
+and the [unit syntax guide](units.md#2-postfix-literal-syntax) for postfix literals.
+
+The [HIR type-checking SSpec](../../../test/01_unit/compiler/20.hir/hir_import_registration_cov_composite_spec.spl)
+checks projected fields from the imported `QueueConfig`. Swapping them produces
+`expected QueueId, found QueueDepth` at the first `configure_queue` argument.
 
 ### When to Keep Primitives
 
@@ -384,18 +396,25 @@ Prefer this over claiming built-in primitive redefinition.
 
 Use enums instead of magic numbers:
 
-```simple:skip
+```simple:tag=example-finite-mode-enum
 pub enum ShutdownMode:
     Read
     Write
     Both
 
 impl ShutdownMode:
-    fn to_i64() -> i64:
+    fn operation_code(self) -> i64:
         match self:
-            case Read: 0
-            case Write: 1
-            case Both: 2
+            case ShutdownMode.Read: 0
+            case ShutdownMode.Write: 1
+            case ShutdownMode.Both: 2
+
+val read_mode = ShutdownMode.Read
+val write_mode = ShutdownMode.Write
+val both_modes = ShutdownMode.Both
+assert(read_mode.operation_code() == 0)
+assert(write_mode.operation_code() == 1)
+assert(both_modes.operation_code() == 2)
 ```
 
 ### Naming Conventions for Newtypes

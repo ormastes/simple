@@ -5,9 +5,10 @@
 
 use std.nogc_sync_mut.io.file_ops.{file_read, file_exists, file_size}
 use app.test_runner.nogc_sync_mut.doctest_child_execution.{execute_doctest_child_v1}
-use std.nogc_sync_mut.io.env_ops.{env_set, env_get}
+use std.nogc_sync_mut.io.env_ops.{env_set, env_get, env_unset}
+use std.nogc_sync_mut.io_runtime.{env_get_nullable}
 use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros, time_now_nanos}
-use std.nogc_sync_mut.io.process_ops.{eprint}
+use std.nogc_sync_mut.io.process_ops.{eprint, SIMPLE_TEST_CHILD_ENV_EXPLICIT_ENV}
 use app.test_runner.nogc_sync_mut.string_interner.{escape_sdn_string}
 use std.sffi.cli_args.{cli_get_args}
 use app.test_runner.nogc_sync_mut.test_executor_parsing.{find_simple_binary}
@@ -40,6 +41,13 @@ fn extract_for_phase(file_path: text, phase: text, profile: bool) -> [SdoctestBl
     eprint("sdoctest_extract: [\"{phase}\", {input_bytes}, {blocks.len()}, {elapsed_ns}, \"{path}\"]")
     blocks
 
+fn extract_visible_for_phase(file_path: text, phase: text, profile: bool) -> [SdoctestBlock]:
+    var visible: [SdoctestBlock] = []
+    for block in extract_for_phase(file_path, phase, profile):
+        if not block.has_modifier_ignore():
+            visible.push(block)
+    visible
+
 pub fn run_sdoctest_mode(options: TestOptions, config: SdoctestConfig) -> SdoctestRunResult:
     # Keep the conventional positional spec root out of release-wide Markdown
     # discovery. --whole consumes configured sources from sdoctest.sdn;
@@ -49,16 +57,12 @@ pub fn run_sdoctest_mode(options: TestOptions, config: SdoctestConfig) -> Sdocte
     # the configured sources; an explicit --sdoctest or .md target stays narrow.
     val widen = config.path_run_include_sources and not options.sdoctest and not cli_path.ends_with(".md")
     val discovered = discover_sdoctest_files_for_path_run(config, cli_path, widen)
-    # Registration uses the same canonical extractor as execution
-    # (extract_sdoctest_blocks: closed, non-empty ```simple/spl/sdoctest
-    # fences — the contract test_manifest_scanner.count_sdoctest_blocks
-    # documents): a markdown file with zero extractable blocks is not a
-    # doctest file. It contributes zero tests and is skipped from the run
-    # count, never reported as a failure.
+    # Ignore blocks are invisible in registration, listing, and execution.
+    # Skip blocks are visible and carry their skip status.
     val profile_extraction = env_get("SIMPLE_SDOCTEST_PROFILE") == "1"
     var files: [text] = []
     for f in discovered:
-        if extract_for_phase(f, "register", profile_extraction).len() > 0:
+        if extract_visible_for_phase(f, "register", profile_extraction).len() > 0:
             files.push(f)
 
     # Fail-closed is reserved for an explicit doctest request: the --sdoctest
@@ -143,12 +147,7 @@ pub fn run_sdoctest_file(file_path: text, config: SdoctestConfig, options: TestO
     run_sdoctest_file_profiled(file_path, config, options, false)
 
 fn run_sdoctest_file_profiled(file_path: text, config: SdoctestConfig, options: TestOptions, profile_extraction: bool) -> SdoctestFileResult:
-    val all_blocks = extract_for_phase(file_path, "execute", profile_extraction)
-    # Ignored blocks are completely invisible — excluded from totals and results
-    var blocks: [SdoctestBlock] = []
-    for b in all_blocks:
-        if not b.has_modifier_ignore():
-            blocks.push(b)
+    val blocks = extract_visible_for_phase(file_path, "execute", profile_extraction)
 
     if blocks.len() == 0:
         return SdoctestFileResult(
@@ -174,12 +173,7 @@ fn run_sdoctest_file_profiled(file_path: text, config: SdoctestConfig, options: 
     val reviewed_evidence = env_get("SIMPLE_SDOCTEST_REVIEWED_EVIDENCE") == "1"
     var block_idx = 0
     for block in blocks:
-        var example_id = ""
-        if reviewed_evidence and block.modifiers.len() == 1:
-            val tags = block.get_tags()
-            if tags.len() == 1 and tags[0].starts_with("example-"):
-                example_id = tags[0]
-        val preamble = if example_id == "" and block_idx < preambles.len(): preambles[block_idx] else: ""
+        val preamble = if block_idx < preambles.len(): preambles[block_idx] else: ""
         block_idx = block_idx + 1
         var result = run_sdoctest_block(
             block,
@@ -190,13 +184,15 @@ fn run_sdoctest_file_profiled(file_path: text, config: SdoctestConfig, options: 
         )
 
         # Only record a raw pass, before any waiver conversion can change it.
-        if example_id != "" and result.status == BlockStatus.Passed:
-            val payload = if block.transcript != "": block.transcript else: block.code
-            val path = escape_sdn_string(block.source_file)
-            val stable_id = escape_sdn_string(example_id)
-            val digest = reviewed_payload_sha256(payload)
-            val stdout_digest = reviewed_payload_sha256(result.stdout)
-            eprint("sdoctest_reviewed: [\"{path}\", \"{stable_id}\", \"{digest}\", \"{stdout_digest}\"]")
+        if reviewed_evidence and result.status == BlockStatus.Passed:
+            val example_id = reviewed_example_id(block)
+            if example_id != "":
+                val payload = if block.transcript != "": block.transcript else: block.code
+                val path = escape_sdn_string(block.source_file)
+                val stable_id = escape_sdn_string(example_id)
+                val digest = reviewed_payload_sha256(payload)
+                val stdout_digest = reviewed_payload_sha256(result.stdout)
+                eprint("sdoctest_reviewed: [\"{path}\", \"{stable_id}\", \"{digest}\", \"{stdout_digest}\"]")
 
         # fail-as-success: convert Failed → Passed (but not Error — that's infra)
         # Triggered by per-block :fail_as_success fence modifier
@@ -358,10 +354,53 @@ pub fn run_sdoctest_block(block: SdoctestBlock, config: SdoctestConfig, default_
 
     # Resolve environment
     val env_name = if block.get_env_name() != "": block.get_env_name() else: default_env_name
-    val timeout = find_env_timeout(config, env_name)
     val env_vars = find_env_vars(config, env_name)
+    if env_vars.len() == 0:
+        return run_sdoctest_configured_block(block, config, env_name, options, preamble)
+
+    # SDoctest invokes blocks serially in this process. Keep the selected
+    # profile active for compiler admission and both child routes.
+    val pin_record = env_get_nullable(SIMPLE_TEST_CHILD_ENV_EXPLICIT_ENV)
+    var saved: [(text, text?)] = []
+    # Snapshot before applying any values. Two differently cased keys may
+    # refer to one Windows environment variable.
+    for (key, _) in env_vars:
+        saved.push((key, env_get_nullable(key)))
+    var failed_key: text? = None
     for (k, v) in env_vars:
-        env_set(k, v)
+        if not env_set(k, v):
+            failed_key = Some(k)
+            break
+
+    val result = if val key = failed_key:
+        BlockResult(block: block, status: BlockStatus.Error, duration_ms: 0,
+            stdout: "", stderr: "", error: "doctest: cannot apply environment variable {key}")
+    else:
+        run_sdoctest_configured_block(block, config, env_name, options, preamble)
+
+    var restored = true
+    for (key, previous) in saved:
+        if not restore_sdoctest_env_value(key, previous):
+            restored = false
+    # Restoring mode values above can mark them as explicit overrides.
+    if not restore_sdoctest_env_value(SIMPLE_TEST_CHILD_ENV_EXPLICIT_ENV, pin_record):
+        restored = false
+    if not restored:
+        return BlockResult(block: block, status: BlockStatus.Error,
+            duration_ms: result.duration_ms, stdout: result.stdout, stderr: result.stderr,
+            error: "doctest: cannot restore the environment after applying a profile")
+    result
+
+fn restore_sdoctest_env_value(key: text, previous: text?) -> bool:
+    if env_get_nullable(key) == previous:
+        return true
+    if val value = previous:
+        return env_set(key, value)
+    env_unset(key)
+
+fn run_sdoctest_configured_block(block: SdoctestBlock, config: SdoctestConfig,
+        env_name: text, options: TestOptions, preamble: text) -> BlockResult:
+    val timeout = find_env_timeout(config, env_name)
 
     # Build code with init script and preamble prepended
     val code = build_temp_code(block, config, preamble)
@@ -476,6 +515,13 @@ pub fn run_sdoctest_block(block: SdoctestBlock, config: SdoctestConfig, default_
 # Code Building (init script prepending)
 # =========================================================================
 
+fn reviewed_example_id(block: SdoctestBlock) -> text:
+    if block.modifiers.len() == 1:
+        val tags = block.get_tags()
+        if tags.len() == 1 and tags[0].starts_with("example-"):
+            return tags[0]
+    ""
+
 pub fn build_temp_code(block: SdoctestBlock, config: SdoctestConfig, preamble: text) -> text:
     var parts: [text] = []
 
@@ -488,8 +534,8 @@ pub fn build_temp_code(block: SdoctestBlock, config: SdoctestConfig, preamble: t
             if init_content != "":
                 parts.push(init_content)
 
-    # 2. Accumulated preamble from preceding blocks
-    if preamble != "":
+    # Reviewed example fences run independently, including ordinary SDoctest runs.
+    if preamble != "" and reviewed_example_id(block) == "":
         parts.push(preamble)
 
     # 3. Prompt expressions use the real REPL-style runtime wrapper.
@@ -559,10 +605,14 @@ pub fn print_sdoctest_list(files: [text], config: SdoctestConfig):
 
 fn print_sdoctest_list_profiled(files: [text], config: SdoctestConfig, profile_extraction: bool):
     print "SDoctest files:"
+    var total_files = 0
     var total_blocks = 0
 
     for file_path in files:
-        val blocks = extract_for_phase(file_path, "list", profile_extraction)
+        val blocks = extract_visible_for_phase(file_path, "list", profile_extraction)
+        if blocks.len() == 0:
+            continue
+        total_files = total_files + 1
         print "  {file_path} ({blocks.len()} blocks)"
         for block in blocks:
             val mod_str = format_modifiers(block)
@@ -570,7 +620,7 @@ fn print_sdoctest_list_profiled(files: [text], config: SdoctestConfig, profile_e
         total_blocks = total_blocks + blocks.len()
 
     print ""
-    print "Total: {files.len()} files, {total_blocks} code blocks"
+    print "Total: {total_files} files, {total_blocks} code blocks"
 
 pub fn format_modifiers(block: SdoctestBlock) -> text:
     var parts: [text] = []

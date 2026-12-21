@@ -105,7 +105,7 @@ int64_t spl_file_view_array_bytes_basis_ptr_default(SplArray *array) {
     return 0;
 }
 #pragma comment(linker, "/alternatename:rt_array_bytes_basis_ptr=spl_file_view_array_bytes_basis_ptr_default")
-#if !defined(SIMPLE_RUNTIME_FILE_VIEW_RUST_OWNER)
+#if !defined(SIMPLE_RUNTIME_FILE_VIEW_RUST_OWNER) && !defined(SIMPLE_STAGE4_RUNTIME_NO_CTORS)
 int64_t spl_file_view_string_new_default(const uint8_t *bytes, uint64_t len) {
     (void)bytes;
     (void)len;
@@ -118,7 +118,10 @@ extern int64_t rt_array_bytes_basis_ptr(SplArray *array) __attribute__((weak));
 #if !defined(SIMPLE_RUNTIME_FILE_VIEW_RUST_OWNER)
 extern int64_t rt_string_new(const uint8_t *bytes, uint64_t len) __attribute__((weak));
 #endif
-#elif !defined(SIMPLE_RUNTIME_FILE_VIEW_RUST_OWNER) && (defined(__GNUC__) || defined(__clang__))
+/* Stage-4 builds (SIMPLE_STAGE4_RUNTIME_NO_CTORS) always link runtime_native
+ * as the canonical strong owner of rt_string_new and reject weak+strong archive
+ * overlaps in runtime_core_c_supplement (matching runtime_core_host_services.c). */
+#elif !defined(SIMPLE_RUNTIME_FILE_VIEW_RUST_OWNER) && !defined(SIMPLE_STAGE4_RUNTIME_NO_CTORS) && (defined(__GNUC__) || defined(__clang__))
 __attribute__((weak)) int64_t rt_string_new(const uint8_t *bytes, uint64_t len) {
     (void)bytes;
     (void)len;

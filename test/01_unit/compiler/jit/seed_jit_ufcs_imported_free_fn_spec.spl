@@ -1,0 +1,99 @@
+# @tag: unit, compiler, jit
+# @cover src/compiler_rust/compiler/src/hir/lower/import_loader.rs
+# @cover src/compiler_rust/compiler/src/hir/lower/expr/mod.rs
+"""Regression guard for seed_jit_ufcs_imported_free_fn_unresolved_2026-12-15.
+
+Verifies that UFCS calls to imported free functions on a user struct receiver
+resolve identically under strict Cranelift JIT and the interpreter via
+`std.spec.engine_probe.run_under_engine`, and that receiver methods take precedence over imported free functions alongside
+non-colliding same-module UFCS functions.
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{run_under_engine}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.io_runtime.{env_get, env_set, env_remove_process, file_write, dir_create_all, dir_remove_all, getpid, time_now_unix_micros}
+
+fn _make_temp_dir(tag: text) -> text:
+    val dir = get_temp_dir() + "/jit_ufcs_imp_" + tag + "_{getpid()}_{time_now_unix_micros()}"
+    val _ = dir_create_all(dir)
+    dir
+
+fn _run_strict_jit(path: text) -> (text, text, i64):
+    val prev = env_get("SIMPLE_JIT_STRICT") ?? ""
+    env_set("SIMPLE_JIT_STRICT", "1")
+    val res = run_under_engine(path, "jit")
+    if prev == "":
+        val _ = env_remove_process("SIMPLE_JIT_STRICT")
+    else:
+        env_set("SIMPLE_JIT_STRICT", prev)
+    res
+
+describe "seed JIT UFCS calls to imported free functions":
+    it "resolves UFCS calls to imported free functions on a struct receiver":
+        val dir = _make_temp_dir("basic")
+        val helper_path = dir + "/helper.spl"
+        val main_path = dir + "/main.spl"
+        val _ = file_write(helper_path,
+            "pub struct BoxVal:\n" +
+            "    n: i64\n" +
+            "\n" +
+            "pub fn box_double(b: BoxVal) -> i64:\n" +
+            "    b.n * 2\n" +
+            "\n" +
+            "pub fn box_sum(b: BoxVal, y: i64) -> i64:\n" +
+            "    b.n + y\n")
+        val _ = file_write(main_path,
+            "use helper.{BoxVal, box_double, box_sum}\n" +
+            "\n" +
+            "fn main():\n" +
+            "    val b = BoxVal(n: 10)\n" +
+            "    print \"bd=\" + str(b.box_double()) + \" bsum=\" + str(b.box_sum(7))\n")
+        val (out_j, err_j, rc_j) = _run_strict_jit(main_path)
+        val (out_i, err_i, rc_i) = run_under_engine(main_path, "interpret")
+        val _ = dir_remove_all(dir)
+        if rc_j != 0:
+            print "jit failed rc={rc_j} out={out_j} err={err_j}"
+        if rc_i != 0:
+            print "interp failed rc={rc_i} out={out_i} err={err_i}"
+        expect(rc_j).to_equal(0)
+        expect(out_j).to_contain("bd=20 bsum=17")
+        expect(err_j.contains("whole module dropped to the interpreter")).to_equal(false)
+        expect(rc_i).to_equal(0)
+        expect(out_i).to_contain("bd=20 bsum=17")
+
+    it "preserves receiver method precedence over imported free functions":
+        val dir = _make_temp_dir("prec")
+        val helper_path = dir + "/helper.spl"
+        val main_path = dir + "/main.spl"
+        val _ = file_write(helper_path,
+            "pub struct UBox:\n" +
+            "    n: i64\n" +
+            "\n" +
+            "impl UBox:\n" +
+            "    fn u_double() -> i64:\n" +
+            "        self.n * 3\n" +
+            "\n" +
+            "pub fn u_double(b: UBox) -> i64:\n" +
+            "    b.n * 2\n")
+        val _ = file_write(main_path,
+            "use helper.{UBox, u_double}\n" +
+            "\n" +
+            "fn u_local(b: UBox) -> text:\n" +
+            "    \"local\"\n" +
+            "\n" +
+            "fn main():\n" +
+            "    val b = UBox(n: 5)\n" +
+            "    print \"method=\" + str(b.u_double()) + \" local=\" + b.u_local()\n")
+        val (out_j, err_j, rc_j) = _run_strict_jit(main_path)
+        val (out_i, err_i, rc_i) = run_under_engine(main_path, "interpret")
+        val _ = dir_remove_all(dir)
+        if rc_j != 0:
+            print "jit failed rc={rc_j} out={out_j} err={err_j}"
+        if rc_i != 0:
+            print "interp failed rc={rc_i} out={out_i} err={err_i}"
+        expect(rc_j).to_equal(0)
+        expect(out_j).to_contain("method=15 local=local")
+        expect(err_j.contains("whole module dropped to the interpreter")).to_equal(false)
+        expect(rc_i).to_equal(0)
+        expect(out_i).to_contain("method=15 local=local")

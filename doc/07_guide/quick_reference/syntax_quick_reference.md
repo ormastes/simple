@@ -406,6 +406,18 @@ are never collapsed.
 
 ### Raw Strings (No Interpolation)
 
+In this interpreter example, the raw string keeps the braces and variable name
+literal. [String interpolation SSpec](../../../test/01_unit/compiler/interpreter/string_interpolation_spec.spl)
+
+```sdoctest:tag=example-raw-string-no-interpolation
+>>> val value = 7
+>>> val raw = r"{value}"
+>>> print raw
+{value}
+```
+
+These excerpts show literal backslashes and multiline forms.
+
 ```text
 # Raw text is r"..." (single quotes are char-only, see Text Indexing and ADR-005)
 val regex = r"[a-z]+\d{2,3}"        # No escaping needed
@@ -420,12 +432,25 @@ val raw_template = r"""C:\temp\{name}"""
 
 ### Typed String Literals
 
-```text
-val config = "/etc/config.json"_file
-val server = "192.168.1.1"_ip
-val api = "https://api.example.com"_http
-val endpoint = "127.0.0.1:8080"_sock
-val pattern = "[a-z]+"_re           # Regex
+The checked text pilot registers `_ip`, `_ipv4`, `_ipv6`, and `_file`. Other
+text suffixes require registration.
+
+This interpreter example reads the first and last octets of an IPv4 address.
+[Checked text literal SSpec](../../../test/03_system/language/policy/checked_text_literals_spec.spl)
+
+```sdoctest:tag=example-checked-ipv4-literal
+>>> val address = "10.0.0.1"_ipv4
+>>> print address.octets[0]
+10
+>>> print address.octets[3]
+1
+```
+
+This interpreter example inspects the path text stored by a `_file` literal.
+
+```simple:tag=example-checked-file-literal
+val icon = "nonexistent/../assets/icon.png"_file
+assert(icon.path == "nonexistent/../assets/icon.png")
 ```
 
 ### Lazy System Path Templates
@@ -542,8 +567,18 @@ val scores: {text: i64} = {}
 
 ### Sets
 
-```text
-val unique = {1, 2, 3}
+A set literal starts with `s{` and keeps one copy of each distinct value.
+This interpreter example checks the resulting size and membership.
+
+```sdoctest:tag=example-set-literal-membership
+>>> use std.nogc_sync_mut.src.set.{Set}
+>>> val unique = s{1, 2, 2, 3}
+>>> print unique.len()
+3
+>>> print unique.contains(2)
+true
+>>> print unique.contains(4)
+false
 ```
 
 ### Spread Operator
@@ -890,6 +925,15 @@ if absent. For bare text,
 `"Anonymous"`. The standalone Windows rc.71 interpreter printed `true`
 for both inputs. Verify this behavior on your target before relying on it.
 
+```sdoctest:tag=example-bare-text-fallback
+>>> fn display_name(value: text) -> text:
+...     value.? ?? "Anonymous"
+>>> print display_name("Ada")
+Ada
+>>> print display_name("")
+Anonymous
+```
+
 In a control-flow condition, the optional empty string is present and the bare empty
 string is absent.
 
@@ -1082,17 +1126,35 @@ Functions may not return repeated same-type anonymous tuple fields such as
 
 ### Default Parameters
 
-```text
-fn connect(host: text, port: i64 = 8080, timeout: i64 = 30):
-    # port defaults to 8080, timeout to 30
-    ...
+In this interpreter example, instance and static methods use the declared
+default when the caller omits the argument. An explicit argument supplies its
+own value. [Default parameter SSpec](../../../test/01_unit/compiler/default_param_method_call_forms_spec.spl)
+
+```sdoctest:tag=example-default-method-parameters
+>>> class DefaultParamCallForms:
+...     fn instance_i64(self, value: i64 = 41) -> i64: value
+...     static fn static_i64(value: i64 = 41) -> i64: value
+>>> val probe = DefaultParamCallForms()
+>>> print probe.instance_i64()
+41
+>>> print probe.instance_i64(73)
+73
+>>> print DefaultParamCallForms.static_i64()
+41
+>>> print DefaultParamCallForms.static_i64(73)
+73
 ```
 
 ### Named Arguments
 
-```text
-connect("localhost", port: 3000)
-connect(host: "example.com", timeout: 60, port: 443)
+In this interpreter example, `machine:` selects the second parameter and leaves
+the first at its default. [Named argument SSpec](../../../test/01_unit/compiler/interpreter/named_arg_skip_default_spec.spl)
+
+```sdoctest:tag=example-named-argument-skips-default
+>>> fn mk(arch: text = "x86", machine: text = "virt") -> text:
+...     arch + "/" + machine
+>>> print mk(machine: "q35")
+x86/q35
 ```
 
 ### Variadic Parameters
@@ -1726,28 +1788,29 @@ trait Resource:
 
 ### defer Statement
 
-Schedule cleanup to run at scope exit:
+Single-line `defer expression` schedules an action for scope exit. In this
+interpreter example, two actions run in reverse registration order when the
+function finishes normally. [Interpreter defer SSpec](../../../test/01_unit/compiler/interpreter/defer_question_mark_prevention_spec.spl)
+
+```sdoctest:tag=example-defer-lifo
+>>> fn record_event(message: text):
+...     print message
+>>> fn leave_scope():
+...     defer record_event("first")
+...     defer record_event("second")
+...     record_event("body")
+>>> leave_scope()
+body
+second
+first
+```
+
+This illustrative file-cleanup pattern uses the same single-line form.
 
 ```text
 val file = File.open("data.txt")?
-defer file.close()           # Runs when scope exits
+defer file.close()
 # ... use file ...
-# close() called automatically here
-```
-
-Multiple defers run in LIFO order:
-
-```text
-val a = open_a()
-defer close_a()  # Third
-
-val b = open_b()
-defer close_b()  # Second
-
-val c = open_c()
-defer close_c()  # First
-
-# Order: close_c, close_b, close_a
 ```
 
 ### with Statement for Resources

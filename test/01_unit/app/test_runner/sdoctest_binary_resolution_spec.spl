@@ -2,8 +2,11 @@
 # `simple test <doc>.md` must spawn the binary running the runner, not a
 # cwd-relative "bin/simple" (absent in a fresh worktree) when no override is set.
 use std.spec.*
-use std.io_runtime.{process_run, env_get, host_os}
+use std.io_runtime.{process_run, env_get, host_os, read_file_text}
 use std.nogc_sync_mut.fs.host_path.{host_path_native}
+use std.nogc_sync_mut.io.process_observation_v4.{process_observation_capabilities_v4}
+use app.test_runner_new.sdn_wrapper.{test_sdn_group_retirement_preflight}
+use app.test_runner_new.sdn_worker_protocol.{TestRunnerSdnMessage, validate_test_runner_sdn_message}
 
 
 # All arguments here are fixed fixture paths and flags. Keep the recursion
@@ -32,6 +35,92 @@ describe "sdoctest binary resolution":
         expect(stdout + stderr).to_contain("1 passed")
         expect((stdout + stderr).contains("Running SPL Doctests")).to_equal(false)
         expect(code).to_equal(0)
+
+    it "refuses a compiled doctest request without an explicit backend before running examples":
+        val bin = env_get("SIMPLE_TEST_BINARY")
+        val exe = if bin != "" and bin != nil: bin else: "bin/simple"
+        for mode in ["--mode=native", "--mode=compiled"]:
+            val (stdout, stderr, code) = run_fresh_test(exe, [
+                "test", "--sdoctest", "test/fixtures/doctest/green.md", mode, "--no-db"
+            ])
+            val output = stdout + stderr
+            expect(code).to_equal(2)
+            expect(output).to_contain(mode)
+            expect(output).to_contain("select one with --native-backend")
+            expect(output.contains("SDoctest: Running code blocks")).to_equal(false)
+            expect(output.contains("1 passed")).to_equal(false)
+
+        val (stdout, stderr, code) = run_fresh_test(exe, [
+            "test", "--spl-doctest", "test/fixtures/doctest/green.spl", "--mode", "native", "--no-db"
+        ])
+        val output = stdout + stderr
+        expect(code).to_equal(2)
+        expect(output).to_contain("--mode native")
+        expect(output).to_contain("select one with --native-backend")
+        expect(output.contains("Running SPL Doctests")).to_equal(false)
+        expect(output.contains("1 passed")).to_equal(false)
+
+    it "returns a structured usage refusal for a compiled doctest request":
+        val unavailable = match process_observation_capabilities_v4():
+            case Err(_): "SDN result-file transport requires a V4 process provider"
+            case Ok(provider):
+                if not provider.available or provider.runtime_error != 0:
+                    "V4 process provider unavailable"
+                else:
+                    match test_sdn_group_retirement_preflight(provider.capability_bits):
+                        case Err(reason): reason
+                        case Ok(_): ""
+        if unavailable != "":
+            skip("returns a structured usage refusal for a compiled doctest request", unavailable)
+            return
+        val bin = env_get("SIMPLE_TEST_BINARY")
+        val exe = if bin != "" and bin != nil: bin else: "bin/simple"
+        val (stdout, stderr, code) = run_fresh_test(exe, [
+            "test", "--sdoctest", "test/fixtures/doctest/green.md", "--mode=native", "--format=sdn", "--no-db"
+        ])
+        expect(code).to_equal(2)
+        expect((stdout + stderr).contains("SDoctest: Running code blocks")).to_equal(false)
+        val frame = validate_test_runner_sdn_message(stdout)
+        expect(frame.is_ok()).to_equal(true)
+        if frame.is_ok():
+            match frame.unwrap():
+                case TestRunnerSdnMessage.Failure(failure):
+                    expect(failure.worker_exit_code).to_equal(2)
+                    expect(failure.error).to_contain("select one with --native-backend")
+                case TestRunnerSdnMessage.Output(_):
+                    fail("expected a usage failure frame")
+
+    it "lists the CUDA guide's host example without the ignored device examples":
+        val bin = env_get("SIMPLE_TEST_BINARY")
+        val exe = if bin != "" and bin != nil: bin else: "bin/simple"
+        val guide = "doc/07_guide/lib/gpu_3d/cuda_gpu_programming.md"
+        val lines = read_file_text(guide).split("\n")
+        var example_line = 1
+        for line in lines:
+            if line.trim() == "```sdoctest":
+                break
+            example_line = example_line + 1
+        expect(example_line <= lines.len()).to_equal(true)
+        val (stdout, stderr, code) = run_fresh_test(exe, [
+            "test", guide, "--list", "--no-session-daemon", "--no-db", "--no-cache"
+        ])
+        expect(code).to_equal(0)
+        expect(stdout + stderr).to_contain("    Line {example_line}")
+        expect(stdout + stderr).to_contain("Total: 1 files, 1 code blocks")
+
+    it "keeps visible skips with their status in the explicit Markdown list":
+        val bin = env_get("SIMPLE_TEST_BINARY")
+        val exe = if bin != "" and bin != nil: bin else: "bin/simple"
+        val (stdout, stderr, code) = run_fresh_test(exe, [
+            "test", "--sdoctest", "test/fixtures/doctest/list_visibility.md", "--list", "--no-db", "--no-cache"
+        ])
+        val output = stdout + stderr
+        expect(code).to_equal(0)
+        expect(output.contains("    Line 4")).to_equal(false)
+        expect(output).to_contain("    Line 8 [skip]")
+        expect(output).to_contain("    Line 12")
+        expect(output.contains("LIST_VISIBILITY_BODY")).to_equal(false)
+        expect(output).to_contain("Total: 1 files, 2 code blocks")
 
     it "runs a named spec without unrelated configured doctest lanes":
         val bin = env_get("SIMPLE_TEST_BINARY")

@@ -3,6 +3,7 @@
 # NVME_OPCODE_SWEEP=1 selects all 256 opaque opcode bytes on the admin ring.
 # NVME_AXI_FAULTS=1 selects AXI fault and reset-recovery cases.
 # NVME_AXI_BACKPRESSURE=1 stalls each DMA request channel in the two-command test.
+# NVME_IO_IRQ=1 checks I/O queue activation, DMA and masked completion IRQ.
 # Each opt-in mode saves sim.log and sim.ghw in a separate build/ghdl directory.
 set -eu
 
@@ -12,26 +13,32 @@ WORK_DIR="$ROOT_DIR/build/ghdl/rv32_nvme_host_axi_mmio"
 SWEEP="${NVME_OPCODE_SWEEP:-0}"
 FAULTS="${NVME_AXI_FAULTS:-0}"
 BACKPRESSURE="${NVME_AXI_BACKPRESSURE:-0}"
+IO_IRQ="${NVME_IO_IRQ:-0}"
 STOP_TIME=5ms
 set --
-case "$SWEEP:$FAULTS:$BACKPRESSURE" in
-    0:0:0) ;;
-    1:0:0)
+case "$SWEEP:$FAULTS:$BACKPRESSURE:$IO_IRQ" in
+    0:0:0:0) ;;
+    1:0:0:0)
         WORK_DIR="${WORK_DIR}_opcode_sweep"
         STOP_TIME=1ms
         set -- -gSWEEP_OPCODES=true "--wave=$WORK_DIR/sim.ghw"
         ;;
-    0:1:0)
+    0:1:0:0)
         WORK_DIR="${WORK_DIR}_axi_faults"
         STOP_TIME=100us
         set -- -gAXI_FAULTS=true "--wave=$WORK_DIR/sim.ghw"
         ;;
-    0:0:1)
+    0:0:1:0)
         WORK_DIR="${WORK_DIR}_backpressure"
         STOP_TIME=10us
         set -- -gAXI_BACKPRESSURE=true "--wave=$WORK_DIR/sim.ghw"
         ;;
-    *) echo "ERROR: set at most one of NVME_OPCODE_SWEEP, NVME_AXI_FAULTS, NVME_AXI_BACKPRESSURE to 1"; exit 1 ;;
+    0:0:0:1)
+        WORK_DIR="${WORK_DIR}_io_irq"
+        STOP_TIME=20us
+        set -- -gIO_IRQ=true "--wave=$WORK_DIR/sim.ghw"
+        ;;
+    *) echo "ERROR: set at most one of NVME_OPCODE_SWEEP, NVME_AXI_FAULTS, NVME_AXI_BACKPRESSURE, NVME_IO_IRQ to 1"; exit 1 ;;
 esac
 
 command -v ghdl >/dev/null 2>&1 || { echo "FAIL: ghdl not found"; exit 1; }
@@ -40,13 +47,46 @@ rm -f "$WORK_DIR"/*.cf
 if [ "$#" -gt 0 ]; then
     rm -f "$WORK_DIR/sim.log" "$WORK_DIR/sim.ghw"
 fi
+if [ "$IO_IRQ" -eq 1 ]; then
+    rm -f "$WORK_DIR/sim.status"
+fi
 
 ghdl -a --std=08 --workdir="$WORK_DIR" \
     "$RTL_DIR/rv32_nvme_axi.vhd" \
     "$RTL_DIR/tb_rv32_nvme_host_axi_mmio.vhd"
 ghdl -e --std=08 --workdir="$WORK_DIR" tb_rv32_nvme_host_axi_mmio
+sim_status=0
 ghdl -r --std=08 --workdir="$WORK_DIR" tb_rv32_nvme_host_axi_mmio \
-    "$@" --assert-level=error "--stop-time=$STOP_TIME" > "$WORK_DIR/sim.log" 2>&1
+    "$@" --assert-level=error "--stop-time=$STOP_TIME" > "$WORK_DIR/sim.log" 2>&1 || sim_status=$?
+if [ "$IO_IRQ" -eq 1 ]; then
+    printf '%s\n' "$sim_status" > "$WORK_DIR/sim.status"
+fi
+[ "$sim_status" -eq 0 ] || exit "$sim_status"
+
+if [ "$IO_IRQ" -eq 1 ]; then
+    test -s "$WORK_DIR/sim.ghw" || {
+        echo "STATUS: FAIL rv32-nvme-io-irq (missing waveform)"
+        exit 1
+    }
+    awk '
+        BEGIN {
+            expected[0] = "RV32_NVME_IO_IRQ_UNCREATED_PASS"
+            expected[1] = "RV32_NVME_IO_IRQ_MASKED_PASS qid=1 ar=16 r=16 aw=4 w=4 b=4"
+            expected[2] = "RV32_NVME_IO_IRQ_PASS commands=3 ar=48 r=48 aw=12 w=12 b=12"
+        }
+        /RV32_NVME_IO_IRQ_/ {
+            sub(/^.*\(report note\): /, "")
+            if ($0 != expected[seen + 0]) bad = 1
+            seen++
+        }
+        END { exit (bad || seen != 3) }
+    ' "$WORK_DIR/sim.log" || {
+        echo "STATUS: FAIL rv32-nvme-io-irq (missing or invalid IRQ checkpoints)"
+        exit 1
+    }
+    echo "STATUS: PASS rv32-nvme-io-irq commands=3 firmware=mocked"
+    exit 0
+fi
 
 if [ "$SWEEP" -eq 1 ]; then
     # Each record follows exact mailbox, completion DMA and IRQ assertions in RTL simulation.

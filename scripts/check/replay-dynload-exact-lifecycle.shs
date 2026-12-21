@@ -1,0 +1,119 @@
+#!/bin/sh
+# Replay the Linux C exact-admission lifecycle control on a pinned source.
+set -eu
+
+fail() { printf 'replay-dynload-exact-lifecycle: %s\n' "$*" >&2; exit 1; }
+[ "$#" -eq 2 ] || fail 'usage: replay-dynload-exact-lifecycle.shs FULL_SOURCE_COMMIT NEW_EVIDENCE_DIR'
+repo=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
+repo_git() { git --no-replace-objects -C "$repo" "$@"; }
+source_commit=$1
+case $source_commit in ''|*[!0-9a-f]*) fail 'source commit must be a full lower-case Git object ID' ;; esac
+[ "${#source_commit}" -eq 40 ] && [ "$(repo_git cat-file -t "$source_commit")" = commit ] ||
+    fail 'source commit must be present locally'
+
+unset HOST_SHS_LOADED SIMPLE_HOST_OS SIMPLE_HOST_ARCH SIMPLE_HOST_FIXTURE \
+    SIMPLE_HOST_FIXTURE_UNAME_S SIMPLE_HOST_FIXTURE_UNAME_M SIMPLE_HOST_FIXTURE_UNAME_P \
+    SIMPLE_HOST_FIXTURE_MSYSTEM SIMPLE_HOST_FIXTURE_HAVE _host_cached_live_os _host_dry
+. "$repo/scripts/lib/host.shs"
+[ "$(host_os)" = linux ] || fail 'Linux with procfs is required'
+
+write_checksums() {
+    # Keep the two-space separator and escape record paths for checksum checkers.
+    checksum_newline='
+'
+    checksum_cr=$(printf '\r')
+    for checksum_file do
+        checksum=$(host_sha256_file "$checksum_file") || return "$?"
+        case $checksum_file in
+            *\\*|*"$checksum_newline"*|*"$checksum_cr"*)
+                printf '%s.' "$checksum_file" | awk -v checksum="$checksum" '
+                    NR > 1 { path = path "\\n" }
+                    {
+                        for (i = 1; i <= length($0); i++) {
+                            char = substr($0, i, 1)
+                            if (char == "\\") path = path "\\\\"
+                            else if (char == "\r") path = path "\\r"
+                            else path = path char
+                        }
+                    }
+                    END { printf "\\%s  %s\n", checksum, substr(path, 1, length(path) - 1) }
+                ' || return "$?"
+                ;;
+            *) printf '%s  %s\n' "$checksum" "$checksum_file" || return "$?" ;;
+        esac
+    done
+}
+
+clang=/usr/lib/llvm-18/bin/clang
+linker=/usr/bin/ld
+export LC_ALL=C PATH=/usr/bin:/bin
+unset LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT CPATH C_INCLUDE_PATH LIBRARY_PATH GCC_EXEC_PREFIX COMPILER_PATH
+[ -x "$clang" ] && [ -x "$linker" ] || fail 'Ubuntu Clang 18 and GNU ld are required'
+mkdir -- "$2" || fail 'evidence directory must be new and writable'
+base=$(CDPATH= cd -- "$2" && pwd -P)
+source=$base/source
+out=$base/build
+mkdir "$source" "$out"
+fixture_commit=$(repo_git rev-parse --verify 'HEAD^{commit}')
+repo_git show "$fixture_commit:src/runtime/test/rt_dynload_exact_lifecycle_provider_fixture.c" > "$base/provider.c"
+repo_git show "$fixture_commit:src/runtime/test/rt_dynload_exact_lifecycle_selfcheck.c" > "$base/lifecycle.c"
+
+set -- src/runtime/runtime.h src/runtime/runtime_any_ops.h \
+    src/runtime/runtime_dynload.c src/runtime/runtime_dynload_snapshot_private.h \
+    src/runtime/runtime_fork.h src/runtime/runtime_memtrack.h \
+    src/runtime/runtime_privdrop_v1.h src/runtime/runtime_process_tree.h \
+    src/runtime/runtime_retained_private_credential_v1.h src/runtime/runtime_string_ffi.h \
+    src/runtime/runtime_thread.h src/runtime/runtime_workspace_storage_v1.h \
+    src/runtime/simple_gpu_provider_abi_v1.h src/runtime/simple_gpu_provider_identity_v1.h \
+    src/runtime/simple_gpu_provider_receipt_v1.h src/runtime/test/rt_dynload_exact_selfcheck.c
+repo_git archive -o "$base/source.tar" "$source_commit" -- "$@"
+repo_git ls-tree -r --full-tree "$source_commit" -- "$@" > "$base/source-blobs.txt"
+tar -xf "$base/source.tar" -C "$source"
+
+{
+    printf 'source_commit=%s\n' "$source_commit"
+    printf 'fixture_commit=%s\nhost_kernel=%s\nhost_arch=%s\n' "$fixture_commit" "$(host_kernel)" "$(host_arch)"
+    "$clang" --version
+    "$linker" --version | head -n 1
+    write_checksums "$base/source.tar" "$base/source-blobs.txt" "$base/provider.c" "$base/lifecycle.c" \
+        "$repo/scripts/check/replay-dynload-exact-lifecycle.shs" "$clang" "$linker" /usr/bin/timeout /usr/bin/time
+} > "$base/inputs.txt"
+
+cd "$source"
+{
+    set -x
+    "$clang" -std=c11 -D_GNU_SOURCE -I src/runtime -MM \
+        src/runtime/runtime_dynload.c src/runtime/test/rt_dynload_exact_selfcheck.c "$base/lifecycle.c" \
+        > "$base/compile-inputs.txt"
+    for version in a b; do
+        case $version in a) value=42 ;; b) value=17 ;; esac
+        "$clang" -std=c11 -Wall -Wextra -Werror -fPIC -DFIXTURE_VALUE="$value" \
+            -c "$base/provider.c" -o "$out/provider-$version.o"
+        "$clang" -shared -Wl,-z,defs "$out/provider-$version.o" -o "$out/provider-$version.so"
+    done
+    "$clang" -std=c11 -Wall -Wextra -Werror -D_GNU_SOURCE -I src/runtime \
+        -ffunction-sections -fdata-sections -c src/runtime/runtime_dynload.c -o "$out/runtime_dynload.o"
+    "$clang" -std=c11 -Wall -Wextra -Werror -D_GNU_SOURCE -Dmain=stock_selfcheck_main -I src/runtime \
+        -ffunction-sections -fdata-sections -c src/runtime/test/rt_dynload_exact_selfcheck.c -o "$out/runtime_fixture.o"
+    "$clang" -std=c11 -Wall -Wextra -Werror -D_GNU_SOURCE -I src/runtime \
+        -pthread -ffunction-sections -fdata-sections -c "$base/lifecycle.c" -o "$out/lifecycle.o"
+    "$clang" -Wl,--gc-sections "$out/runtime_dynload.o" "$out/runtime_fixture.o" "$out/lifecycle.o" \
+        -ldl -pthread -o "$out/lifecycle"
+    set +x
+} > "$base/build.log" 2>&1
+
+pin_a=$(host_sha256_file "$out/provider-a.so")
+pin_b=$(host_sha256_file "$out/provider-b.so")
+test "$pin_a" != "$pin_b"
+status=0
+/usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C \
+    /usr/bin/time -f 'wall_s=%e peak_rss_kib=%M' -o "$base/run.time" \
+    /usr/bin/timeout 15s "$out/lifecycle" "$out/provider-a.so" "$pin_a" "$out/provider-b.so" "$pin_b" \
+    > "$base/run.stdout" 2> "$base/run.stderr" || status=$?
+printf '%s\n' "$status" > "$base/run.status"
+write_checksums "$out/provider-a.so" "$out/provider-b.so" "$out/lifecycle" "$base/build.log" \
+    "$base/run.stdout" "$base/run.stderr" "$base/run.status" "$base/run.time" > "$base/outputs.sha256"
+test "$status" -eq 0
+test ! -s "$base/run.stderr"
+test "$(cat "$base/run.stdout")" = 'PASS generic_exact_snapshot_lifecycle a=42 b=17 fds=0,1,2,2,2'
+cat "$base/run.stdout"

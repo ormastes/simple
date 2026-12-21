@@ -47,9 +47,20 @@ The eight destinations own ongoing product edits. The 15 listed paths are Phase 
 
 The standalone CI jobs need an attested Linux SDK to run qualification. The December 20 jobs stopped during SDK acquisition because they could find no attested Linux x86-64 package in the compiler's GitHub releases. [Browser job](https://github.com/ormastes/simple-browser/actions/runs/50610063417), [Caret Suite job](https://github.com/ormastes/simple-caret-suite/actions/runs/50598093440), [SimpleOS job](https://github.com/ormastes/simple-os/actions/runs/50598093604).
 
-The nonpublishing bootstrap run on `101e9b2609ae` reached Phase 1 on Linux x86-64. Rungs 2–4 rejected the declared optional returns in `unicode_scalar_from_utf8` and `unicode_scalar_to_utf8` during Phase 2 type checking. The compiler draft tracks the fix. When selecting a standalone qualification SDK, check the downloaded `PHASE` and the tool receipts. The older artifact named `ladder-linux-x86_64-r4` from run `50500718062` contains `PHASE=1` and no full CLI, build runner, or test runner. [Failed bootstrap run](https://github.com/ormastes/simple/actions/runs/50618803108), [compiler draft](https://github.com/ormastes/simple/pull/18891), [earlier artifact run](https://github.com/ormastes/simple/actions/runs/50500718062).
+The nonpublishing bootstrap run on `101e9b2609ae` reached Phase 1 on Linux x86-64. Rungs 2–4 rejected the declared optional returns in `unicode_scalar_from_utf8` and `unicode_scalar_to_utf8` during Phase 2 type checking. The compiler fix merged in PR #18891. Its pinned Linux probe passed rung 1 and is testing rung 2. When selecting a standalone qualification SDK, check the downloaded `PHASE` and tool receipts. The older artifact named `ladder-linux-x86_64-r4` from run `50500718062` contains `PHASE=1` and lacks the full CLI, build runner, and test runner. [Compiler fix](https://github.com/ormastes/simple/pull/18891), [pinned Linux probe](https://github.com/ormastes/simple/actions/runs/50688571057), [earlier artifact run](https://github.com/ormastes/simple/actions/runs/50500718062).
 
 The [round-robin precheck](../../../../config/ci/round_robin_targets.sdn) pins the eight fallback Git checkouts and records the fetched commit. This verifies the package and source and test file presence. Standalone runtime qualification still requires executed behavioral tests with the exact SDK.
+
+On December 21, the published noarch archives below matched their SHA-256 sidecars, contained the listed entry files, and had manifests whose source commits matched the release tags.
+
+| Product release | Entry file in the archive |
+| --- | --- |
+| [Payment v0.1.0](https://github.com/ormastes/simple-payment/releases/tag/v0.1.0) | `src/card/card_validator.spl` |
+| [Restaurant v0.1.0](https://github.com/ormastes/simple-restaurant/releases/tag/v0.1.0) | `main.spl` |
+| [Neovim v0.1.0-alpha.2](https://github.com/ormastes/simple.nvim/releases/tag/v0.1.0-alpha.2) | `plugin/simple.lua` |
+| [ERP v0.1.0](https://github.com/ormastes/simple-erp/releases/tag/v0.1.0) | `src/catalog.spl` |
+
+A separate app ran the Payment card consumer using the extracted release archive. Neovim's headless plugin tests also passed from its extracted archive. The Neovim release manifest records package version `0.1.0-alpha.1` under release version `0.1.0-alpha.2`; SPM version resolution and the live SDK handshake still need verification.
 
 | Cohort | Required before Phase 2 |
 | --- | --- |
@@ -58,4 +69,17 @@ The [round-robin precheck](../../../../config/ci/round_robin_targets.sdn) pins t
 | Browser, IDE and Office, Caret Suite | Reconcile active release fixes upstream. Replace parent CLI dispatch, imports, bootstrap inputs, and P5 jobs with pinned equivalents. Verify browser example pin independently. |
 | SimpleOS | Qualify independent image build, QEMU guest workload, and target-kit consumer with the exact host SDK. Keep compiler target and ABI checks in Simple. |
 
-The [tracking receipt](repo_split_db_migration_receipt_2026-12-16.sdn) records 89 bugs and 89 todos transferred across four repos. Feature record ownership and transfer still need an audit. The [docs and tests receipt](repo_split_docs_tests_migration_receipt_2026-12-16.sdn) records the copy history. Before removing each compatibility copy, satisfy the [Phase 2 gates](two_phase_repository_split_plan_2026-12-16.md#3-phase-2--cut-over-callers-and-remove-the-legacy-source) and land a scoped cutover PR. Optional game and demo destinations remain candidates under the split plan and need independent handoff evidence.
+The [tracking receipt](repo_split_db_migration_receipt_2026-12-16.sdn) records 89 bugs and 89 todos transferred across four repos. The SimpleOS scheduler audit below identifies four feature transfer candidates. The remaining feature records still need an ownership audit. The [docs and tests receipt](repo_split_docs_tests_migration_receipt_2026-12-16.sdn) records the copy history. Before removing each compatibility copy, satisfy the [Phase 2 gates](two_phase_repository_split_plan_2026-12-16.md#3-phase-2--cut-over-callers-and-remove-the-legacy-source) and land a scoped cutover PR. Optional game and demo destinations remain candidates under the split plan and need independent handoff evidence.
+
+### SimpleOS feature handoff audit
+
+At Simple `ce77b07d0eff` and SimpleOS `98e7484ee7c3`, four open records had reviewed `simpleos.scheduler` ownership and a `target_os=simpleos` selector. Their root owner files are present in the standalone checkout. The standalone feature tracker had no feature rows at that revision.
+
+| Feature ID | Standalone owner path | Evidence to carry forward |
+| --- | --- | --- |
+| `FR-SOS-017` | `kernel/scheduler/authority_runtime.spl` | `test/01_unit/os/kernel/scheduler/topology_spec.spl` covers hardware topology. |
+| `FR-SOS-018` | `kernel/scheduler/context_switch.spl` | Carry the scheduler design. Qualification for idle-path balancing and full wakeup preemption remains open. |
+| `FR-SOS-019` | `kernel/scheduler/context_switch.spl` | `test/01_unit/os/kernel/scheduler/scheduler_spec.spl` covers priority inheritance. Bandwidth throttling remains open. |
+| `FR-SOS-020` | `kernel/scheduler/context_switch.spl` | Carry the scheduler design. Deadline budget and tracing qualification remain open. |
+
+Keep the four records open and preserve their IDs, reviewed ownership, selectors, and donor links when transferring them. The parent retains a transfer reference after the destination tracker records the accepted copy. Keep `FR-SOS-023`, the native-build timeout, with its reviewed SDK owner `compiler.driver`.

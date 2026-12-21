@@ -3383,64 +3383,122 @@ impl Lowerer {
             }
         }
 
-        // `f64?.unwrap_or(d)` on a local with a pure f64 default is the typed
-        // coalesce `if rt_is_some(c): <exact payload> else: d`. The dynamic
-        // method returns the raw payload word as an erased value, which
-        // decodes an explicit `Some(0.1)` as 0.09999999999999998; the typed
-        // form reads the exact bits and, for an inline `f64?` local, calls no
-        // runtime function and boxes nothing. `d` is a literal or a local, so
-        // evaluating it only on the None branch is unobservable.
+        // `f64?.unwrap_or(d)` (and `f32?`, `Option<f64>`, `Option<f32>`) lowers
+        // to the typed coalesce `if rt_is_some(c): <exact payload> else: d`
+        // (binding a non-local receiver once via `LetIn`). The dynamic method
+        // decodes an explicit `Some(0.1)` through the legacy inline-float path
+        // and drops the low 3 mantissa bits (`0.09999999999999998`); the typed
+        // form reads the exact 64-bit IEEE-754 payload via
+        // `rt_option_float_bits` (or directly from the inline `(tag, bits)`
+        // pair for a local with zero allocation) and evaluates `d` lazily only
+        // on the `None` branch, matching the interpreter.
         // seed_jit_f64_option_unwrap_or_expect_try_readers_lossy_2026-11-27
         if method == "unwrap_or"
             && !crate::mir::float_option_inline::disabled()
             && args.len() == 1
-            && matches!(
-                self.module.types.optional_inner(receiver.ty),
-                Some(TypeId::F64 | TypeId::F32)
-            )
-            && matches!(receiver.kind, HirExprKind::Local(_))
-            && matches!(args[0].value, ast::Expr::Float(_) | ast::Expr::Identifier(_))
+            && !matches!(args[0].value, Expr::Spread(_))
+            && hir_args.len() == 1
+            && !self.has_declared_user_method(receiver.ty, "unwrap_or")
         {
-            let inner_ty = self.module.types.optional_inner(receiver.ty).unwrap();
-            let default = self.lower_expr(&args[0].value, ctx)?;
-            let default_ok = if inner_ty == TypeId::F64 {
-                default.ty == TypeId::F64 && matches!(default.kind, HirExprKind::Float(_) | HirExprKind::Local(_))
-            } else {
-                (default.ty == TypeId::F32 && matches!(default.kind, HirExprKind::Float(_) | HirExprKind::Local(_)))
-                    || (default.ty == TypeId::F64 && matches!(default.kind, HirExprKind::Float(_)))
-            };
-            if default_ok {
-                let else_expr = if default.ty != inner_ty {
-                    HirExpr {
-                        kind: HirExprKind::Cast {
-                            expr: Box::new(default),
-                            target: inner_ty,
-                        },
-                        ty: inner_ty,
+            let float_inner = match self.module.types.optional_inner(receiver.ty) {
+                Some(inner @ (TypeId::F64 | TypeId::F32)) => Some(inner),
+                _ => match self.module.types.get(receiver.ty) {
+                    Some(HirType::Enum { name, variants, .. }) if name == "Option" => {
+                        variants.iter().find_map(|(variant, payload)| {
+                            if variant == "Some" {
+                                match payload.as_deref() {
+                                    Some([inner @ (TypeId::F64 | TypeId::F32)]) => Some(*inner),
+                                    _ => None,
+                                }
+                            } else {
+                                None
+                            }
+                        })
                     }
+                    _ => None,
+                },
+            };
+            if let Some(inner_ty) = float_inner {
+                let default = &hir_args[0];
+                let default_ok = if inner_ty == TypeId::F64 {
+                    matches!(default.ty, TypeId::F64 | TypeId::F32)
                 } else {
-                    default
+                    default.ty == TypeId::F32
+                        || (default.ty == TypeId::F64 && matches!(default.kind, HirExprKind::Float(_)))
                 };
-                return Ok(Some(HirExpr {
-                    kind: HirExprKind::If {
-                        condition: Box::new(HirExpr {
-                            kind: HirExprKind::BuiltinCall {
-                                name: "rt_is_some".to_string(),
-                                args: vec![receiver.clone()],
-                            },
-                            ty: TypeId::BOOL,
-                        }),
-                        then_branch: Box::new(HirExpr {
-                            kind: HirExprKind::BuiltinCall {
-                                name: "rt_unwrap_or_self".to_string(),
-                                args: vec![receiver.clone()],
+                if default_ok {
+                    let default = default.clone();
+                    let else_expr = if default.ty != inner_ty {
+                        HirExpr {
+                            kind: HirExprKind::Cast {
+                                expr: Box::new(default),
+                                target: inner_ty,
                             },
                             ty: inner_ty,
-                        }),
-                        else_branch: Some(Box::new(else_expr)),
-                    },
-                    ty: inner_ty,
-                }));
+                        }
+                    } else {
+                        default
+                    };
+                    if matches!(receiver.kind, HirExprKind::Local(_)) {
+                        return Ok(Some(HirExpr {
+                            kind: HirExprKind::If {
+                                condition: Box::new(HirExpr {
+                                    kind: HirExprKind::BuiltinCall {
+                                        name: "rt_is_some".to_string(),
+                                        args: vec![receiver.clone()],
+                                    },
+                                    ty: TypeId::BOOL,
+                                }),
+                                then_branch: Box::new(HirExpr {
+                                    kind: HirExprKind::BuiltinCall {
+                                        name: "rt_unwrap_or_self".to_string(),
+                                        args: vec![receiver.clone()],
+                                    },
+                                    ty: inner_ty,
+                                }),
+                                else_branch: Some(Box::new(else_expr)),
+                            },
+                            ty: inner_ty,
+                        }));
+                    }
+                    let local_idx = ctx.locals.len();
+                    ctx.add_local(
+                        "$float_opt_unwrap_or_subject".to_string(),
+                        receiver.ty,
+                        simple_parser::ast::Mutability::Immutable,
+                    );
+                    let subject_ref = HirExpr {
+                        kind: HirExprKind::Local(local_idx),
+                        ty: receiver.ty,
+                    };
+                    return Ok(Some(HirExpr {
+                        kind: HirExprKind::LetIn {
+                            local_idx,
+                            value: Box::new(receiver.clone()),
+                            body: Box::new(HirExpr {
+                                kind: HirExprKind::If {
+                                    condition: Box::new(HirExpr {
+                                        kind: HirExprKind::BuiltinCall {
+                                            name: "rt_is_some".to_string(),
+                                            args: vec![subject_ref.clone()],
+                                        },
+                                        ty: TypeId::BOOL,
+                                    }),
+                                    then_branch: Box::new(HirExpr {
+                                        kind: HirExprKind::BuiltinCall {
+                                            name: "rt_unwrap_or_self".to_string(),
+                                            args: vec![subject_ref],
+                                        },
+                                        ty: inner_ty,
+                                    }),
+                                    else_branch: Some(Box::new(else_expr)),
+                                },
+                                ty: inner_ty,
+                            }),
+                        },
+                        ty: inner_ty,
+                    }));
+                }
             }
         }
 

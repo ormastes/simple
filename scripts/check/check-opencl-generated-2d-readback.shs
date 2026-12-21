@@ -6,6 +6,19 @@ cd "$ROOT_DIR"
 
 . "$ROOT_DIR/scripts/deps/generated-2d-readback-lib.shs"
 
+windows_source=false
+if [ "${1:-}" = "--windows-source" ]; then
+    [ "$#" -eq 2 ] || { echo 'usage: --windows-source NEW_ABSOLUTE_EVIDENCE_DIR' >&2; exit 2; }
+    unset HOST_SHS_LOADED SIMPLE_HOST_OS SIMPLE_HOST_FIXTURE SIMPLE_HOST_FIXTURE_UNAME_S \
+        SIMPLE_HOST_FIXTURE_UNAME_M SIMPLE_HOST_FIXTURE_UNAME_P SIMPLE_HOST_FIXTURE_MSYSTEM \
+        SIMPLE_HOST_FIXTURE_HAVE _host_cached_live_os _host_dry
+    . "$ROOT_DIR/scripts/lib/host.shs"
+    [ "$(host_os)" = windows ] || { echo 'Windows host required' >&2; exit 2; }
+    case "$2" in /*|[A-Za-z]:/*) ;; *) echo 'evidence directory must be absolute' >&2; exit 2 ;; esac
+    [ ! -e "$2" ] && [ ! -L "$2" ] || { echo 'evidence directory already exists' >&2; exit 2; }
+    BUILD_DIR="$2"
+    windows_source=true
+fi
 BUILD_DIR="${BUILD_DIR:-build/opencl_generated_2d_readback}"
 REPORT_PATH="${REPORT_PATH:-doc/09_report/opencl_generated_2d_readback_$(date -u +%F).md}"
 TOOLCHAIN_BUILD_DIR="${TOOLCHAIN_BUILD_DIR:-$BUILD_DIR/toolchains}"
@@ -18,7 +31,11 @@ OPENCL_FILL_VALUE="${OPENCL_FILL_VALUE:-16909060}"
 EXPECTED_PIXELS_PATH="$BUILD_DIR/expected-u32.json"
 ACTUAL_PIXELS_PATH="$BUILD_DIR/actual-u32.json"
 
-mkdir -p "$BUILD_DIR" "$TOOLCHAIN_BUILD_DIR" "$(dirname "$REPORT_PATH")"
+if [ "$windows_source" = true ]; then
+    mkdir -- "$BUILD_DIR"
+else
+    mkdir -p "$BUILD_DIR" "$TOOLCHAIN_BUILD_DIR" "$(dirname "$REPORT_PATH")"
+fi
 
 has_opencl_loader() {
     generated_2d_loader_present "libOpenCL.so" /usr/lib/libOpenCL.so /usr/lib64/libOpenCL.so /lib/x86_64-linux-gnu/libOpenCL.so /usr/local/cuda/lib64/libOpenCL.so
@@ -70,7 +87,9 @@ emit_unavailable() {
 
 opencl_env_value() {
     key="$1"
+    _cr="$(printf '\r')"
     while IFS='=' read -r _k _v || [ -n "$_k" ]; do
+        _v="${_v%"$_cr"}"
         if [ "$_k" = "$key" ]; then
             printf '%s\n' "$_v"
             return 0
@@ -157,7 +176,8 @@ opencl_validate_evidence() {
             [ "$(opencl_env_value opencl_generated_2d_readback_status)" = "pass" ] || break
         done
     fi
-    if [ "$(opencl_env_value opencl_generated_2d_readback_status)" = "pass" ]; then
+    if [ "$windows_source" != true ] &&
+            [ "$(opencl_env_value opencl_generated_2d_readback_status)" = "pass" ]; then
         f_status="$(opencl_env_value opencl_generated_2d_readback_font_status)"
         f_parity="$(opencl_env_value opencl_generated_2d_readback_font_parity_status)"
         f_backend="$(opencl_env_value opencl_generated_2d_readback_font_backend)"
@@ -361,34 +381,43 @@ EOF
 fi
 
 loader_present=false
-if has_opencl_loader; then
-    loader_present=true
-fi
-
 probe_tool_present=false
-if generated_2d_have "$OPENCL_RUNTIME_PROBE"; then
-    probe_tool_present=true
-fi
-
 module_verified=false
-if ! generated_2d_module_verified "$SPIRV_PATH"; then
-    REPORT_PATH="$BUILD_DIR/toolchains.md" BUILD_DIR="$TOOLCHAIN_BUILD_DIR" OPENCL_SPIRV_TOOL="$OPENCL_SPIRV_TOOL" sh scripts/check/check-portable-compute-toolchains.shs >/dev/null
+if [ "$windows_source" != true ]; then
+    if has_opencl_loader; then loader_present=true; fi
+    if generated_2d_have "$OPENCL_RUNTIME_PROBE"; then probe_tool_present=true; fi
+    if ! generated_2d_module_verified "$SPIRV_PATH"; then
+        REPORT_PATH="$BUILD_DIR/toolchains.md" BUILD_DIR="$TOOLCHAIN_BUILD_DIR" OPENCL_SPIRV_TOOL="$OPENCL_SPIRV_TOOL" sh scripts/check/check-portable-compute-toolchains.shs >/dev/null
+    fi
+    if generated_2d_module_verified "$SPIRV_PATH"; then module_verified=true; fi
 fi
 
-if generated_2d_module_verified "$SPIRV_PATH"; then
-    module_verified=true
-fi
-
-if [ "$loader_present" != "true" ]; then
+if [ "$windows_source" != true ] && [ "$loader_present" != "true" ]; then
     emit_unavailable "missing-opencl-runtime-loader"
-elif [ "$probe_tool_present" != "true" ]; then
+elif [ "$windows_source" != true ] && [ "$probe_tool_present" != "true" ]; then
     emit_unavailable "missing-opencl-runtime-probe-tool"
 elif ! generated_2d_have "$CC_TOOL"; then
+    if [ "$windows_source" = true ]; then
+        echo "opencl_generated_2d_readback_status=unavailable" >&2
+        echo "opencl_generated_2d_readback_reason=missing-c-compiler" >&2
+        exit 2
+    fi
     emit_unavailable "missing-c-compiler"
 else
-    if "$OPENCL_RUNTIME_PROBE" >"$BUILD_DIR/opencl_probe.out" 2>"$BUILD_DIR/opencl_probe.err"; then
+    if [ "$windows_source" = true ] || "$OPENCL_RUNTIME_PROBE" >"$BUILD_DIR/opencl_probe.out" 2>"$BUILD_DIR/opencl_probe.err"; then
         cat >"$BUILD_DIR/opencl_generated_2d_readback.c" <<'C_EOF'
+#ifdef _WIN32
+#ifndef _WIN64
+#error Windows OpenCL source lane requires a 64-bit compiler
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <fcntl.h>
+#include <io.h>
+#include <windows.h>
+#include <string.h>
+#else
 #include <dlfcn.h>
+#endif
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -417,6 +446,8 @@ typedef void* cl_event;
 #define CL_TRUE 1
 #define CL_DEVICE_TYPE_DEFAULT ((cl_device_type)1ULL << 0)
 #define CL_DEVICE_TYPE_GPU ((cl_device_type)1ULL << 2)
+#define CL_DEVICE_TYPE 0x1000u
+#define CL_DEVICE_NAME 0x102Bu
 #define CL_DEVICE_DRIVER_VERSION 0x102Du
 #define CL_MEM_READ_WRITE ((cl_mem_flags)1ULL << 0)
 
@@ -424,7 +455,11 @@ typedef cl_int (*clGetPlatformIDs_fn)(cl_uint, cl_platform_id*, cl_uint*);
 typedef cl_int (*clGetDeviceIDs_fn)(cl_platform_id, cl_device_type, cl_uint, cl_device_id*, cl_uint*);
 typedef cl_int (*clGetDeviceInfo_fn)(cl_device_id, cl_uint, size_t, void*, size_t*);
 typedef cl_context (*clCreateContext_fn)(const cl_context_properties*, cl_uint, const cl_device_id*, void*, void*, cl_int*);
+#ifdef _WIN32
+typedef cl_command_queue (*clCreateCommandQueue_fn)(cl_context, cl_device_id, uint64_t, cl_int*);
+#else
 typedef cl_command_queue (*clCreateCommandQueueWithProperties_fn)(cl_context, cl_device_id, const cl_context_properties*, cl_int*);
+#endif
 typedef cl_program (*clCreateProgramWithSource_fn)(cl_context, cl_uint, const char**, const size_t*, cl_int*);
 typedef cl_int (*clBuildProgram_fn)(cl_program, cl_uint, const cl_device_id*, const char*, void*, void*);
 typedef cl_kernel (*clCreateKernel_fn)(cl_program, const char*, cl_int*);
@@ -445,7 +480,11 @@ typedef struct ClFns {
     clGetDeviceIDs_fn GetDeviceIDs;
     clGetDeviceInfo_fn GetDeviceInfo;
     clCreateContext_fn CreateContext;
+#ifdef _WIN32
+    clCreateCommandQueue_fn CreateCommandQueue;
+#else
     clCreateCommandQueueWithProperties_fn CreateCommandQueueWithProperties;
+#endif
     clCreateProgramWithSource_fn CreateProgramWithSource;
     clBuildProgram_fn BuildProgram;
     clCreateKernel_fn CreateKernel;
@@ -469,6 +508,16 @@ static ClFns g_fns;
  * actually present before reporting the loader available. A dlopen success
  * alone is not honesty; naming the missing symbol on failure is. */
 static int cl_load(const char **out_soname, const char **out_missing_symbol) {
+#ifdef _WIN32
+    HMODULE handle = LoadLibraryExW(L"OpenCL.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!handle) { *out_soname = NULL; return 0; }
+    *out_soname = "OpenCL.dll";
+#define CL_LOAD(field, name) do { \
+    FARPROC entry = GetProcAddress(handle, name); \
+    if (!entry) { *out_missing_symbol = name; return 0; } \
+    memcpy(&g_fns.field, &entry, sizeof(entry)); \
+} while (0);
+#else
     static const char *candidates[] = { "libOpenCL.so.1", "libOpenCL.so", NULL };
     void *handle = NULL;
     const char *used = NULL;
@@ -482,12 +531,17 @@ static int cl_load(const char **out_soname, const char **out_missing_symbol) {
 #define CL_LOAD(field, name) \
     g_fns.field = (void*)dlsym(handle, name); \
     if (!g_fns.field) { *out_missing_symbol = name; return 0; }
+#endif
 
     CL_LOAD(GetPlatformIDs, "clGetPlatformIDs")
     CL_LOAD(GetDeviceIDs, "clGetDeviceIDs")
     CL_LOAD(GetDeviceInfo, "clGetDeviceInfo")
     CL_LOAD(CreateContext, "clCreateContext")
+#ifdef _WIN32
+    CL_LOAD(CreateCommandQueue, "clCreateCommandQueue")
+#else
     CL_LOAD(CreateCommandQueueWithProperties, "clCreateCommandQueueWithProperties")
+#endif
     CL_LOAD(CreateProgramWithSource, "clCreateProgramWithSource")
     CL_LOAD(BuildProgram, "clBuildProgram")
     CL_LOAD(CreateKernel, "clCreateKernel")
@@ -506,6 +560,26 @@ static int cl_load(const char **out_soname, const char **out_missing_symbol) {
     return 1;
 }
 
+#ifdef _WIN32
+static char *read_opencl_source(const char *path, size_t *length) {
+    FILE *file = fopen(path, "rb");
+    if (!file) return NULL;
+    long size = fseek(file, 0, SEEK_END) ? -1 : ftell(file);
+    if (size <= 0 || size > 1024 * 1024 || fseek(file, 0, SEEK_SET)) {
+        fclose(file);
+        return NULL;
+    }
+    char *source = malloc((size_t)size);
+    if (!source || fread(source, 1, (size_t)size, file) != (size_t)size) {
+        free(source);
+        fclose(file);
+        return NULL;
+    }
+    fclose(file);
+    *length = (size_t)size;
+    return source;
+}
+#else
 static const char *kernel_source =
 "__kernel void simple_2d_fill_u32(__global uint* dst, uint value, uint count) {"
 "  uint i = get_global_id(0); if (i >= count) return; dst[i] = value;"
@@ -568,6 +642,7 @@ static const char *kernel_source =
 "    uint out_b = ((color_u32 & 255u) * sa + (d & 255u) * dst_weight) / out_a;\n"
 "    dst[di] = (out_a << 24u) | (out_r << 16u) | (out_g << 8u) | out_b;\n"
 "}\n";
+#endif
 
 static uint64_t checksum_u32(const uint32_t *data, unsigned int count) {
     uint64_t sum = 0;
@@ -611,6 +686,7 @@ static uint32_t alpha_pixel(uint32_t s, uint32_t d, uint32_t alpha) {
     return 0xff000000u | (rb & 0x00ff00ffu) | (g & 0x0000ff00u);
 }
 
+#ifndef _WIN32
 static uint32_t font_straight_argb_pixel(uint32_t mask, uint32_t d, uint32_t color) {
     uint32_t sa = (((mask >> 24u) & 255u) * (color >> 24u) + 127u) / 255u;
     if (sa == 0u) return d;
@@ -622,6 +698,7 @@ static uint32_t font_straight_argb_pixel(uint32_t mask, uint32_t d, uint32_t col
     uint32_t out_b = (((color & 255u) * sa) + ((d & 255u) * dst_weight)) / out_a;
     return (out_a << 24u) | (out_r << 16u) | (out_g << 8u) | out_b;
 }
+#endif
 
 static void sanitize_env_token(char *buf, size_t cap, const char *fallback) {
     size_t i = 0;
@@ -650,10 +727,16 @@ static int set3(cl_kernel k, cl_mem a, cl_mem b, cl_uint c) {
 }
 
 int main(int argc, char **argv) {
+#ifdef _WIN32
+    _setmode(_fileno(stdout), _O_BINARY);
+#endif
     unsigned int count = argc > 1 ? (unsigned int)strtoul(argv[1], NULL, 10) : 64u;
     unsigned int value = argc > 2 ? (unsigned int)strtoul(argv[2], NULL, 10) : 16909060u;
     const char *expected_pixels_path = argc > 3 ? argv[3] : "expected-u32.json";
     const char *actual_pixels_path = argc > 4 ? argv[4] : "actual-u32.json";
+#ifdef _WIN32
+    if (argc != 6) { fail("windows-source-path-required", -1, 0, 0); return 2; }
+#endif
     if (count == 0 || count % 8u != 0u) { fail("invalid-count", -1, 0, 0); return 2; }
     size_t bytes = (size_t)count * sizeof(uint32_t);
 
@@ -674,18 +757,57 @@ int main(int argc, char **argv) {
     cl_uint platform_count = 0;
     err = g_fns.GetPlatformIDs(0, NULL, &platform_count);
     if (err != CL_SUCCESS || platform_count == 0) { fail("opencl-no-platform", err, 0, 0); return 3; }
-    cl_platform_id platform = NULL;
-    err = g_fns.GetPlatformIDs(1, &platform, NULL);
-    if (err != CL_SUCCESS) { fail("opencl-get-platform", err, 0, 0); return 3; }
+    cl_platform_id *platforms = (cl_platform_id *)calloc(platform_count, sizeof(cl_platform_id));
+    if (!platforms) { fail("opencl-oom-platforms", -1, 0, 0); return 3; }
+    err = g_fns.GetPlatformIDs(platform_count, platforms, NULL);
+    if (err != CL_SUCCESS) { free(platforms); fail("opencl-get-platform", err, 0, 0); return 3; }
     cl_device_id device = NULL;
-    err = g_fns.GetDeviceIDs(platform, CL_DEVICE_TYPE_GPU, 1, &device, NULL);
-    if (err != CL_SUCCESS) err = g_fns.GetDeviceIDs(platform, CL_DEVICE_TYPE_DEFAULT, 1, &device, NULL);
+    cl_int dev_err = -1;
+    for (cl_uint pi = 0; pi < platform_count; pi++) {
+        cl_int try_err = g_fns.GetDeviceIDs(platforms[pi], CL_DEVICE_TYPE_GPU, 1, &device, NULL);
+        if (try_err == CL_SUCCESS) {
+            dev_err = CL_SUCCESS;
+            break;
+        }
+        dev_err = try_err;
+    }
+#ifndef _WIN32
+    if (dev_err != CL_SUCCESS) dev_err = g_fns.GetDeviceIDs(platforms[0], CL_DEVICE_TYPE_DEFAULT, 1, &device, NULL);
+#endif
+    free(platforms);
+    err = dev_err;
     if (err != CL_SUCCESS) { fail("opencl-no-device", err, 0, 0); return 3; }
+#ifdef _WIN32
+    cl_device_type type = 0;
+    char device_name[128] = {0};
+    if (g_fns.GetDeviceInfo(device, CL_DEVICE_TYPE, sizeof(type), &type, NULL) != CL_SUCCESS ||
+        !(type & CL_DEVICE_TYPE_GPU) ||
+        g_fns.GetDeviceInfo(device, CL_DEVICE_NAME, sizeof(device_name), device_name, NULL) != CL_SUCCESS ||
+        !device_name[0]) {
+        fail("opencl-physical-gpu-unverified", -1, 0, 0); return 3;
+    }
+    device_name[sizeof(device_name) - 1] = '\0';
+    sanitize_env_token(device_name, sizeof(device_name), "unknown");
+    printf("opencl_windows_source_gpu=%s\n", device_name);
+#endif
     cl_context context = g_fns.CreateContext(NULL, 1, &device, NULL, NULL, &err);
     if (err != CL_SUCCESS) { fail("opencl-create-context", err, 0, 0); return 3; }
+#ifdef _WIN32
+    cl_command_queue queue = g_fns.CreateCommandQueue(context, device, 0, &err);
+#else
     cl_command_queue queue = g_fns.CreateCommandQueueWithProperties(context, device, NULL, &err);
+#endif
     if (err != CL_SUCCESS) { fail("opencl-create-queue", err, 0, 0); return 3; }
+#ifdef _WIN32
+    size_t source_length = 0;
+    char *owned_source = read_opencl_source(argv[5], &source_length);
+    if (!owned_source) { fail("opencl-source-read-failed", -1, 0, 0); return 3; }
+    const char *kernel_source = owned_source;
+    cl_program program = g_fns.CreateProgramWithSource(context, 1, &kernel_source, &source_length, &err);
+    free(owned_source);
+#else
     cl_program program = g_fns.CreateProgramWithSource(context, 1, &kernel_source, NULL, &err);
+#endif
     if (err != CL_SUCCESS) { fail("opencl-create-program", err, 0, 0); return 3; }
     err = g_fns.BuildProgram(program, 1, &device, "", NULL, NULL);
     if (err != CL_SUCCESS) { fail("opencl-build-program", err, 0, 0); return 3; }
@@ -697,8 +819,10 @@ int main(int argc, char **argv) {
     if (err != CL_SUCCESS) { fail("opencl-create-alpha-kernel", err, 0, 0); return 3; }
     cl_kernel k_scroll = g_fns.CreateKernel(program, "simple_2d_scroll_u32", &err);
     if (err != CL_SUCCESS) { fail("opencl-create-scroll-kernel", err, 0, 0); return 3; }
+#ifndef _WIN32
     cl_kernel k_font = g_fns.CreateKernel(program, "simple_font_atlas_composite_v1_u32", &err);
     if (err != CL_SUCCESS || !k_font) { fail("opencl-create-font-kernel", err, 0, 0); return 3; }
+#endif
 
     char driver_buf[128];
     driver_buf[0] = '\0';
@@ -708,6 +832,9 @@ int main(int argc, char **argv) {
     }
     driver_buf[sizeof(driver_buf) - 1] = '\0';
     sanitize_env_token(driver_buf, sizeof(driver_buf), "opencl-icd");
+#ifdef _WIN32
+    printf("opencl_windows_source_driver=%s\n", driver_buf);
+#endif
 
     uint32_t *host = (uint32_t *)calloc(count, sizeof(uint32_t));
     uint32_t *expected_buf = (uint32_t *)calloc(count, sizeof(uint32_t));
@@ -805,6 +932,7 @@ int main(int argc, char **argv) {
     uint64_t scroll_mismatches = mismatch_u32(host, expected_buf, count);
     for (unsigned int i = 0; i < count; ++i) { expected_all[count * 3u + i] = expected_buf[i]; actual_all[count * 3u + i] = host[i]; }
 
+#ifndef _WIN32
     const unsigned int font_count = 4u;
     const size_t font_bytes = font_count * sizeof(uint32_t);
     uint32_t font_atlas[] = {0x00000000u, 0x80ffffffu, 0xffffffffu, 0xffffffffu};
@@ -864,13 +992,16 @@ int main(int argc, char **argv) {
     g_fns.ReleaseMemObject(font_atlas_buf);
     g_fns.ReleaseMemObject(font_dst_buf);
     g_fns.ReleaseKernel(k_font);
+    int font_ok = font_actual == font_expected && font_mismatches == 0 && font_device_handle > 0 && font_module_handle > 0 && font_kernel_handle > 0 && font_fence_handle > 0;
+#else
+    int font_ok = 1; /* The checked-in four-operation kernel has no font entry. */
+#endif
 
     uint64_t actual = fill_actual + copy_actual + alpha_actual + scroll_actual;
     uint64_t expected = fill_expected + copy_expected + alpha_expected + scroll_expected;
     uint64_t mismatches = fill_mismatches + copy_mismatches + alpha_mismatches + scroll_mismatches;
     int wrote_expected = write_json_u32(expected_pixels_path, expected_all, count * 4u, "opencl-generated-2d-expected");
     int wrote_actual = write_json_u32(actual_pixels_path, actual_all, count * 4u, "opencl-generated-2d-readback");
-    int font_ok = font_actual == font_expected && font_mismatches == 0 && font_device_handle > 0 && font_module_handle > 0 && font_kernel_handle > 0 && font_fence_handle > 0;
     if (actual == expected && mismatches == 0 && font_ok && wrote_expected && wrote_actual) {
         printf("opencl_generated_2d_readback_status=pass\n");
         printf("opencl_generated_2d_readback_reason=readback-pixels-matched\n");
@@ -899,6 +1030,9 @@ int main(int argc, char **argv) {
         printf("opencl_generated_2d_readback_value=%u\n", value);
         printf("opencl_generated_2d_readback_expected_pixels_path=%s\n", expected_pixels_path);
         printf("opencl_generated_2d_readback_actual_pixels_path=%s\n", actual_pixels_path);
+#ifdef _WIN32
+        printf("opencl_generated_2d_readback_font_status=not-run\n");
+#else
         printf("opencl_generated_2d_readback_font_status=pass\n");
         printf("opencl_generated_2d_readback_font_reason=straight-argb-pixels-matched\n");
         printf("opencl_generated_2d_readback_font_entry=simple_font_atlas_composite_v1_u32\n");
@@ -918,12 +1052,43 @@ int main(int argc, char **argv) {
         printf("opencl_generated_2d_readback_font_readback_checksum=%llu\n", (unsigned long long)font_actual);
         printf("opencl_generated_2d_readback_font_mismatch_count=%llu\n", (unsigned long long)font_mismatches);
         printf("opencl_generated_2d_readback_font_parity_status=pass\n");
+#endif
         return 0;
     }
     fail(wrote_expected && wrote_actual ? "readback-pixel-mismatch" : "readback-artifact-write-failed", 0, expected, actual);
     return 4;
 }
 C_EOF
+        if [ "$windows_source" = true ]; then
+            released_source="$ROOT_DIR/scripts/build/opencl_generated_2d_readback/toolchains/simple_2d_optimization.cl"
+            source_digest=$(host_sha256_file "$released_source")
+            executable="$BUILD_DIR/opencl_generated_2d_readback.exe"
+            "$CC_TOOL" -O2 -o "$executable" "$BUILD_DIR/opencl_generated_2d_readback.c" -lkernel32 \
+                >"$BUILD_DIR/cc.out" 2>"$BUILD_DIR/cc.err" || {
+                    cat "$BUILD_DIR/cc.err" >&2
+                    exit 2
+                }
+            native_exit=0
+            "$executable" "$OPENCL_ELEMENT_COUNT" "$OPENCL_FILL_VALUE" \
+                "$EXPECTED_PIXELS_PATH" "$ACTUAL_PIXELS_PATH" "$released_source" \
+                >"$BUILD_DIR/evidence.raw" 2>"$BUILD_DIR/run.err" || native_exit=$?
+            tr -d '\r' <"$BUILD_DIR/evidence.raw" >"$BUILD_DIR/evidence.env"
+            [ "$(host_sha256_file "$released_source")" = "$source_digest" ] || {
+                echo 'released OpenCL source changed during readback' >&2
+                exit 2
+            }
+            {
+                echo 'opencl_generated_2d_readback_input_route=windows-released-opencl-c'
+                echo 'opencl_generated_2d_readback_module_verified=false'
+                echo "opencl_windows_source_sha256=$source_digest"
+                echo "opencl_windows_source_native_exit=$native_exit"
+            } >>"$BUILD_DIR/evidence.env"
+            opencl_validate_evidence
+            cat "$BUILD_DIR/evidence.env"
+            [ "$native_exit" -eq 0 ] || exit "$native_exit"
+            [ "$(opencl_env_value opencl_generated_2d_readback_status)" = pass ]
+            exit 0
+        fi
         if ! "$CC_TOOL" -O2 -o "$BUILD_DIR/opencl_generated_2d_readback" "$BUILD_DIR/opencl_generated_2d_readback.c" -ldl >"$BUILD_DIR/cc.out" 2>"$BUILD_DIR/cc.err"; then
             emit_unavailable "opencl-readback-harness-build-failed"
         elif "$BUILD_DIR/opencl_generated_2d_readback" "$OPENCL_ELEMENT_COUNT" "$OPENCL_FILL_VALUE" "$EXPECTED_PIXELS_PATH" "$ACTUAL_PIXELS_PATH" >"$BUILD_DIR/evidence.env" 2>"$BUILD_DIR/run.err"; then

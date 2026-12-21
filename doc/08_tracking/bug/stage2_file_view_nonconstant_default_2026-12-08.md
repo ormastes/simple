@@ -1,6 +1,6 @@
 # Stage 2: native cross-module file-view default argument unavailable
 
-**Status:** fix implemented; installed verification pending. Real failed-before native build and admitted repaired Stage 2.
+**Status:** CLOSED (2026-12-21 — Stage-4 default sharded 4-arg file_view probe passed FV_OK). Real failed-before native build, admitted repaired Stage 2, and Stage-4 `p4/simple` (`dd6ad615d4f`) default sharded native-build verification (`doc/08_tracking/evidence/rel100_p4_stage4_bugclose_2026-12-21.md`).
 **Source:** afd525fe00bb032eb64c21502f132f4d093a9cdf.
 **Producer SHA-256:** 5379acc4493e8b64b93637bc7152f898703442502b1508602a0c1e53f114b3b9.
 **Target/backend:** x86_64-unknown-linux-gnu LLVM, core-c-bootstrap.

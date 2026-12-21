@@ -6555,6 +6555,8 @@ RuntimeValue rt_arm64_user_copyout(RuntimeValue user_value, RuntimeValue src_val
 #define SVC_O_EXCL 128
 #define SVC_O_TRUNC 512
 #define SVC_O_APPEND 1024
+#define SVC_O_CLOEXEC 0x80000U
+#define SVC_FD_CLOEXEC 1U
 #define SVC_O_ACCMODE 3
 #define SVC_O_WRONLY 1
 #define SVC_O_RDWR 2
@@ -6562,6 +6564,7 @@ RuntimeValue rt_arm64_user_copyout(RuntimeValue user_value, RuntimeValue src_val
 static struct {
     int used;
     int append;
+    unsigned fd_flags;
     int writable;       /* O_ACCMODE: 0 read-only, 1 write-only, 2 read/write */
     uint32_t cluster;   /* FAT32 start cluster (0 = RAM-backed) */
     uint32_t size;
@@ -6883,6 +6886,7 @@ static int64_t arm64_svc_file_open(uint64_t path_va, uint64_t path_len, uint64_t
     }
     if (ri >= 0) {
         if (flags & SVC_O_TRUNC) svc_ram_set_size(ri, 0);
+        g_svc_fds[fd].fd_flags = (flags & SVC_O_CLOEXEC) ? SVC_FD_CLOEXEC : 0;
         g_svc_fds[fd].used = 1;
         g_svc_fds[fd].writable = mode;
         g_svc_fds[fd].append = (flags & SVC_O_APPEND) != 0;
@@ -6902,6 +6906,7 @@ static int64_t arm64_svc_file_open(uint64_t path_va, uint64_t path_len, uint64_t
         truthful errno for an absent path; clang's __has_include probe
         requires it (-ENOSYS reads as "exists", R7 boot-4/5). */
     if (mode != 0) return -30; /* image opens are read-only */
+    g_svc_fds[fd].fd_flags = (flags & SVC_O_CLOEXEC) ? SVC_FD_CLOEXEC : 0;
     g_svc_fds[fd].used = 1;
     g_svc_fds[fd].writable = 0;
     g_svc_fds[fd].cluster = cluster;
@@ -7117,8 +7122,13 @@ static int64_t arm64_svc_file_fcntl(uint64_t fd_v, uint64_t cmd_v, uint64_t arg)
     if (fd < 3 || fd >= SVC_MAX_FDS || !svc_fd_visible(fd)) return -9;
     if (cmd == 3) return g_svc_fds[fd].writable |
         (g_svc_fds[fd].append ? SVC_O_APPEND : 0); /* F_GETFL */
-    if (cmd == 1) return 0;   /* F_GETFD */
-    if (cmd == 2) return 0;   /* F_SETFD */
+    /* This boot table stores FD_CLOEXEC for callers. The standalone payload
+     * launcher has no exec-replacement transition for this descriptor table. */
+    if (cmd == 1) return g_svc_fds[fd].fd_flags; /* F_GETFD */
+    if (cmd == 2) { /* F_SETFD */
+        g_svc_fds[fd].fd_flags = (unsigned)(arg & SVC_FD_CLOEXEC);
+        return 0;
+    }
     if (cmd == 4) { /* F_SETFL */
         if (g_svc_fds[fd].ram_index >= 0)
             g_svc_fds[fd].append = (arg & SVC_O_APPEND) != 0;
@@ -8398,6 +8408,15 @@ RuntimeValue rt_unwrap_or_trap(RuntimeValue value)
             for (;;) __asm__ volatile("wfe");
         }
         return value;
+    }
+    /* Positional Result (seed emits Ok=0/Err=1 under id 0 or 2); mirrors
+     * runtime_native.c and freestanding_value_registry_impl.h. */
+    if (e->enum_id == 0u || e->enum_id == 2u) {
+        if (e->discriminant == 0u) return e->payload;
+        if (e->discriminant == 1u) {
+            serial_puts("FATAL: .unwrap() called on Err\n");
+            for (;;) __asm__ volatile("wfe");
+        }
     }
     if (e->discriminant == SPL_HASH_OK) return e->payload;
     if (e->discriminant == SPL_HASH_ERR) {

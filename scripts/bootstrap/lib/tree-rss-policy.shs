@@ -301,8 +301,61 @@ bootstrap_tree_rss_meminfo_available() {
   printf '%s\n' "$btr_ma"
 }
 
+# Available memory (KiB) from macOS `vm_stat` output (or a fixture file $1).
+# Conservative: counts only `Pages free + Pages inactive`, matching
+# `macos_vm_available_from_vm_stat_v1`. Empty on parse error or missing tool.
+bootstrap_tree_rss_darwin_vm_stat_available() {
+  btr_vs_prog='
+    /page size of [0-9]+ bytes/ {
+      if (match($0, /page size of [0-9]+ bytes/)) {
+        s = substr($0, RSTART + 13, RLENGTH - 19)
+        if (s ~ /^[0-9]+$/) page = s + 0
+      }
+    }
+    /^Pages free:/ {
+      v = $NF; gsub(/\.$/, "", v)
+      if (v ~ /^[0-9]+$/) { free = v + 0; has_free = 1 } else invalid = 1
+    }
+    /^Pages inactive:/ {
+      v = $NF; gsub(/\.$/, "", v)
+      if (v ~ /^[0-9]+$/) { inact = v + 0; has_inact = 1 } else invalid = 1
+    }
+    END {
+      if (!invalid && page > 0 && has_free && has_inact && (free + inact) > 0)
+        printf "%.0f\n", int(((free + inact) * page) / 1024)
+    }'
+  btr_vs=
+  if [ "$#" -gt 0 ]; then
+    [ ! -r "$1" ] || btr_vs=$(awk "$btr_vs_prog" "$1" 2>/dev/null) || btr_vs=
+  elif command -v vm_stat >/dev/null 2>&1; then
+    btr_vs=$(vm_stat 2>/dev/null | awk "$btr_vs_prog") || btr_vs=
+  fi
+  bootstrap_tree_rss_is_uint "$btr_vs" 15 || btr_vs=
+  [ -z "$btr_vs" ] || [ "$btr_vs" -gt 0 ] || btr_vs=
+  printf '%s\n' "$btr_vs"
+}
+
+# Available memory (KiB) from FreeBSD sysctl counters
+# (`vm.stats.vm.v_free_count` + `vm.stats.vm.v_inactive_count`) * `hw.pagesize`.
+bootstrap_tree_rss_bsd_sysctl_available() {
+  btr_bf=$(sysctl -n vm.stats.vm.v_free_count 2>/dev/null) || btr_bf=
+  btr_bi=$(sysctl -n vm.stats.vm.v_inactive_count 2>/dev/null) || btr_bi=
+  btr_bp=$(sysctl -n hw.pagesize 2>/dev/null) || btr_bp=
+  if bootstrap_tree_rss_is_uint "$btr_bf" 12 &&
+     bootstrap_tree_rss_is_uint "$btr_bi" 12 &&
+     bootstrap_tree_rss_is_uint "$btr_bp" 8 &&
+     [ "$btr_bp" -gt 0 ]; then
+    btr_ba=$(((btr_bf + btr_bi) * btr_bp / 1024))
+    if bootstrap_tree_rss_is_uint "$btr_ba" 15 && [ "$btr_ba" -gt 0 ]; then
+      printf '%s\n' "$btr_ba"
+      return 0
+    fi
+  fi
+  printf '\n'
+}
+
 # Sets bootstrap_tree_rss_host_total_kib (may be empty),
-# bootstrap_tree_rss_host_available_kib (may be empty; never from sysctl) and
+# bootstrap_tree_rss_host_available_kib (may be empty; never copied from total RAM) and
 # bootstrap_tree_rss_host_total_source. Returns 1 with a refusal when the
 # test fixture hook is present without its switch or while the cap is enforced.
 bootstrap_tree_rss_probe_host() {
@@ -333,6 +386,17 @@ bootstrap_tree_rss_probe_host() {
     if bootstrap_tree_rss_is_uint "$btr_bytes" 18; then
       bootstrap_tree_rss_host_total_kib=$((btr_bytes / 1024))
       bootstrap_tree_rss_host_total_source=sysctl
+      btr_avail=
+      if command -v vm_stat >/dev/null 2>&1; then
+        btr_avail=$(bootstrap_tree_rss_darwin_vm_stat_available)
+      else
+        btr_avail=$(bootstrap_tree_rss_bsd_sysctl_available)
+      fi
+      if bootstrap_tree_rss_is_uint "$btr_avail" 15 &&
+         [ "$btr_avail" -gt 0 ] &&
+         [ "$btr_avail" -le "$bootstrap_tree_rss_host_total_kib" ]; then
+        bootstrap_tree_rss_host_available_kib=$btr_avail
+      fi
       return 0
     fi
   done

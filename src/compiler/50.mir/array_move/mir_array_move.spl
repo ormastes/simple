@@ -1258,9 +1258,47 @@ impl ArrayMoveScan:
             val declared = am_let_symbol(st.kind)
             if declared >= 0:
                 self.let_list[declared] = id
+        # Statements are approved inline rather than through a per-statement
+        # method taking `b`: the seed copy planner emitted a deep copy of the
+        # whole block (every statement subtree) ahead of each such call --
+        # O(n^2) per list, retained until the module's transient scope ends.
         var i = 0
         while i < b.stmts.len():
-            self.approve_stmt(b, id, i)
+            val st = b.stmts[i]
+            val tag = am_stmt_tag(st.kind)
+            if tag == 1 and self.phase == 2:
+                val init = am_let_init(st.kind)
+                val src = am_var_symbol(init)
+                if src >= 0:
+                    if self.whole_movable(src) and self.dead_after(b, id, i, src, ""):
+                        self.move_lets[am_let_symbol(st.kind)] = true
+                else:
+                    val fsrc = am_field_base_symbol(init)
+                    if fsrc >= 0 and self.field_movable(fsrc):
+                        if self.dead_after(b, id, i, fsrc, am_field_name(init)):
+                            self.move_lets[am_let_symbol(st.kind)] = true
+            var roots: [HirExpr] = []
+            if tag == 0:
+                roots.push(am_stmt_expr(st.kind))
+            elif tag == 1:
+                roots.push(am_let_init(st.kind))
+            elif tag == 2:
+                roots.push(am_assign_target(st.kind))
+                roots.push(am_assign_value(st.kind))
+            var ctor_vars: [i64] = []
+            if self.phase == 1:
+                for r in roots:
+                    ctor_vars = self.collect_ctor_vars(r, ctor_vars)
+            for o in ctor_vars:
+                if self.whole_movable(o):
+                    if am_stmt_mentions(st, o, "") == 1:
+                        if am_stmt_is_return(st) or self.dead_after(b, id, i, o, ""):
+                            self.ok_arg_uses[o] = (self.ok_arg_uses.get(o) ?? 0) + 1
+            for r in roots:
+                self.approve_descend(r)
+            if tag == 3:
+                if val nested = am_stmt_block(st.kind):
+                    self.approve_block(nested)
             i = i + 1
         if b.has and self.phase == 1:
             # The tail value is the list's last evaluation: a constructor arg
@@ -1273,43 +1311,6 @@ impl ArrayMoveScan:
                         self.ok_arg_uses[o] = (self.ok_arg_uses.get(o) ?? 0) + 1
         if b.has:
             self.approve_descend(b.value)
-
-    me approve_stmt(b: HirBlock, list_id: i64, i: i64):
-        val st = b.stmts[i]
-        val tag = am_stmt_tag(st.kind)
-        if tag == 1 and self.phase == 2:
-            val init = am_let_init(st.kind)
-            val src = am_var_symbol(init)
-            if src >= 0:
-                if self.whole_movable(src) and self.dead_after(b, list_id, i, src, ""):
-                    self.move_lets[am_let_symbol(st.kind)] = true
-            else:
-                val fsrc = am_field_base_symbol(init)
-                if fsrc >= 0 and self.field_movable(fsrc):
-                    if self.dead_after(b, list_id, i, fsrc, am_field_name(init)):
-                        self.move_lets[am_let_symbol(st.kind)] = true
-        var roots: [HirExpr] = []
-        if tag == 0:
-            roots.push(am_stmt_expr(st.kind))
-        elif tag == 1:
-            roots.push(am_let_init(st.kind))
-        elif tag == 2:
-            roots.push(am_assign_target(st.kind))
-            roots.push(am_assign_value(st.kind))
-        var ctor_vars: [i64] = []
-        if self.phase == 1:
-            for r in roots:
-                ctor_vars = self.collect_ctor_vars(r, ctor_vars)
-        for o in ctor_vars:
-            if self.whole_movable(o):
-                if am_stmt_mentions(st, o, "") == 1:
-                    if am_stmt_is_return(st) or self.dead_after(b, list_id, i, o, ""):
-                        self.ok_arg_uses[o] = (self.ok_arg_uses.get(o) ?? 0) + 1
-        for r in roots:
-            self.approve_descend(r)
-        if tag == 3:
-            if val nested = am_stmt_block(st.kind):
-                self.approve_block(nested)
 
     me approve_descend(e: HirExpr):
         val kids = am_children(e)

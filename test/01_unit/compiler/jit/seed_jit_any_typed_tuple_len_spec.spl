@@ -1,0 +1,104 @@
+# @tag: unit, compiler, jit
+# @cover src/compiler_rust/compiler/src/codegen/instr/helpers.rs
+"""Regression guard for seed_jit_any_typed_tuple_len_returns_minus_one_2026-11-27.
+
+Verifies that `.len()` on tuples held in `any` slots or untyped parameters
+returns the tuple arity (not -1) under strict Cranelift JIT and matches the
+interpreter for tuples, arrays, text, and dicts via
+`std.spec.engine_probe.run_under_engine`, and that non-tuple tag-4 enums
+return -1 under strict JIT instead of crashing or reading garbage.
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{run_under_engine}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.io_runtime.{env_get, env_set, env_remove_process, file_write, file_delete, dir_create_all, dir_remove_all, getpid, time_now_unix_micros}
+
+fn _with_temp_probe(name: text, body: text) -> (text, text):
+    val dir = get_temp_dir() + "/jit_tuple_len_{getpid()}_{time_now_unix_micros()}"
+    val _ = dir_create_all(dir)
+    val path = dir + "/" + name + ".spl"
+    val _ = file_write(path, body)
+    (dir, path)
+
+fn _cleanup_probe(dir: text, path: text):
+    val _ = file_delete(path)
+    val _ = dir_remove_all(dir)
+
+fn _run_strict_jit(path: text) -> (text, text, i64):
+    val prev = env_get("SIMPLE_JIT_STRICT") ?? ""
+    env_set("SIMPLE_JIT_STRICT", "1")
+    val res = run_under_engine(path, "jit")
+    if prev == "":
+        val _ = env_remove_process("SIMPLE_JIT_STRICT")
+    else:
+        env_set("SIMPLE_JIT_STRICT", prev)
+    res
+
+describe "seed JIT any-typed tuple .len()":
+    it "matches interpreter for tuples, arrays, text, and dicts through any/untyped slots":
+        val (dir, probe) = _with_temp_probe("any_tuple_len",
+            "fn count(x) -> i64:\n" +
+            "    x.len()\n" +
+            "\n" +
+            "fn main():\n" +
+            "    val t = (7, 40, 3)\n" +
+            "    val a: any = t\n" +
+            "    var d: Dict<text, i64> = {}\n" +
+            "    d[\"x\"] = 1\n" +
+            "    d[\"y\"] = 2\n" +
+            "    print(\"any_tuple=\" + str(a.len()))\n" +
+            "    print(\"untyped_tuple=\" + str(count(t)))\n" +
+            "    print(\"untyped_array=\" + str(count([1, 2, 3])))\n" +
+            "    print(\"untyped_text=\" + str(count(\"ab\")))\n" +
+            "    print(\"untyped_dict=\" + str(count(d)))\n" +
+            "    print(\"combo=\" + str(a.len() * 100 + count(t) * 10 + count([1, 2])))\n")
+        val (out_j, err_j, rc_j) = _run_strict_jit(probe)
+        val (out_i, err_i, rc_i) = run_under_engine(probe, "interpret")
+        _cleanup_probe(dir, probe)
+        if rc_j != 0:
+            print "jit failed rc={rc_j} out={out_j} err={err_j}"
+        if rc_i != 0:
+            print "interp failed rc={rc_i} out={out_i} err={err_i}"
+        expect(rc_j).to_equal(0)
+        expect(rc_i).to_equal(0)
+        expect(err_j.contains("whole module dropped to the interpreter")).to_equal(false)
+        expect(out_j).to_contain("any_tuple=3")
+        expect(out_j).to_contain("untyped_tuple=3")
+        expect(out_j).to_contain("untyped_array=3")
+        expect(out_j).to_contain("untyped_text=2")
+        expect(out_j).to_contain("untyped_dict=2")
+        expect(out_j).to_contain("combo=332")
+        expect(out_j).to_equal(out_i)
+
+    it "handles mixed/varied tuple arities and returns -1 for non-tuple tag-4 enums on strict JIT":
+        val (dir_t, probe_t) = _with_temp_probe("varied_tuples",
+            "fn count(x) -> i64:\n" +
+            "    x.len()\n" +
+            "\n" +
+            "fn main():\n" +
+            "    val t2: any = (1, \"ab\")\n" +
+            "    val t4: any = (1, 2, 3, 4)\n" +
+            "    print(\"t2=\" + str(t2.len()) + \" t4=\" + str(count(t4)))\n")
+        val (out_tj, err_tj, rc_tj) = _run_strict_jit(probe_t)
+        val (out_ti, err_ti, rc_ti) = run_under_engine(probe_t, "interpret")
+        _cleanup_probe(dir_t, probe_t)
+        val (dir_e, probe_e) = _with_temp_probe("enum_tag4",
+            "enum Color:\n" +
+            "    Red\n" +
+            "    Blue(i64)\n" +
+            "\n" +
+            "fn main():\n" +
+            "    val e1: any = Color.Red\n" +
+            "    val e2: any = Color.Blue(9)\n" +
+            "    print(\"enum_red=\" + str(e1.len()) + \" enum_blue=\" + str(e2.len()))\n")
+        val (out_ej, err_ej, rc_ej) = _run_strict_jit(probe_e)
+        _cleanup_probe(dir_e, probe_e)
+        expect(rc_tj).to_equal(0)
+        expect(rc_ti).to_equal(0)
+        expect(err_tj.contains("whole module dropped to the interpreter")).to_equal(false)
+        expect(out_tj).to_contain("t2=2 t4=4")
+        expect(out_tj).to_equal(out_ti)
+        expect(rc_ej).to_equal(0)
+        expect(err_ej.contains("whole module dropped to the interpreter")).to_equal(false)
+        expect(out_ej).to_contain("enum_red=-1 enum_blue=-1")

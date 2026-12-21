@@ -83,9 +83,10 @@ static void uart_putc_raw(char c) {
     *dr = (uint32_t)(uint8_t)c;
 }
 static void target_shutdown(void) {
-    /* ARM semihosting SYS_EXIT (0x18), ADP_Stopped_ApplicationExit (0x20026). */
+    /* AArch64 SYS_EXIT takes a pointer to the reason and exit status. */
+    const spl_u64 exit_args[] = {0x20026ULL, 0};
     register spl_u64 x0 __asm__("x0") = 0x18ULL;
-    register spl_u64 x1 __asm__("x1") = 0x20026ULL;
+    register const spl_u64 *x1 __asm__("x1") = exit_args;
     __asm__ volatile("hlt #0xf000" :: "r"(x0), "r"(x1) : "memory");
     register spl_u64 psci __asm__("x0") = 0x84000008ULL;
     __asm__ volatile("hvc #0" :: "r"(psci) : "memory");

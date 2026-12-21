@@ -2,6 +2,8 @@ use std.spec.*
 use app.test_runner.nogc_async_mut.sdoctest.types.{SdoctestBlock, BlockResult, BlockStatus, SdoctestFileResult}
 use app.test_runner.nogc_async_mut.sdoctest.extractor.{extract_blocks_from_content}
 use app.test_runner.nogc_async_mut.sdoctest.runner.{build_file_preambles, extract_block_error}
+use app.test_runner.nogc_sync_mut.sdoctest.config.{default_sdoctest_config}
+use app.test_runner.nogc_sync_mut.sdoctest.runner.{build_temp_code}
 
 fn extract(parts: [text]) -> [SdoctestBlock]:
     extract_blocks_from_content(parts.join("\n"), "doc.md")
@@ -76,6 +78,41 @@ describe "sdoctest preambles between blocks":
     it "returns one preamble per block":
         val bs = extract(["```simple", "val a = 1", "```", "```simple", "val b = 2", "```"])
         expect(build_file_preambles(bs).len()).to_equal(2)
+
+    it "isolates a reviewed example from prior declarations and illustrative methods":
+        val bs = extract([
+            "```sdoctest:tag=example-point-constructors",
+            ">>> struct Point:", "...     x: i64", "...     y: i64", "```",
+            "```simple:skip", "impl Point:",
+            "    static fn origin() -> Point:", "        return Point(0, 0)", "```",
+            "```sdoctest:tag=example-point-methods",
+            ">>> struct Point:", "...     x: i64", "...     y: i64",
+            ">>> impl Point:", "...     static fn origin() -> Point:",
+            "...         Point(x: 0, y: 0)", ">>> print Point.origin().x", "0", "```",
+            "```simple", "print Point.origin().x", "```"
+        ])
+        val preambles = build_file_preambles(bs)
+        val config = default_sdoctest_config()
+        expect(preambles[2]).to_contain("struct Point:")
+        expect(preambles[2]).to_contain("return Point(0, 0)")
+        val marked = build_temp_code(bs[2], config, preambles[2])
+        expect(marked).to_contain("Point(x: 0, y: 0)")
+        expect(marked).to_start_with("struct Point:")
+        expect(marked.contains("return Point(0, 0)")).to_equal(false)
+        val unmarked = build_temp_code(bs[3], config, preambles[3])
+        expect(unmarked).to_contain("return Point(0, 0)")
+
+    it "isolates a reviewed program fence as well as a transcript":
+        val bs = extract([
+            "```simple:skip", "fn example_value() -> i64: 1", "```",
+            "```simple:tag=example-local-value",
+            "fn example_value() -> i64: 2", "assert(example_value() == 2)", "```"
+        ])
+        val preamble = build_file_preambles(bs)[1]
+        expect(preamble).to_contain("fn example_value() -> i64: 1")
+        val program = build_temp_code(bs[1], default_sdoctest_config(), preamble)
+        expect(program).to_start_with("fn example_value() -> i64: 2")
+        expect(program.contains("fn example_value() -> i64: 1")).to_equal(false)
 
 describe "sdoctest failure reports":
     it "extracts an error: line from stderr":

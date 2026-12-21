@@ -6,6 +6,12 @@ set -eu
 oops() { printf 'ERROR — nothing was checked: %s\n' "$*" >&2; printf 'ERROR — nothing was checked: %s\n' "$*"; exit 2; }
 fail() { printf 'FAIL — %s\n' "$*" >&2; printf 'FAIL — %s\n' "$*"; exit 1; }
 
+mode=lifecycle
+if [ "$#" -gt 0 ]; then
+    [ "$#" = 1 ] && [ "$1" = --latency ] || oops "usage: $0 [--latency]"
+    mode=latency
+fi
+
 _hs_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 [ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$_hs_root/scripts/lib/host.shs"
 
@@ -54,8 +60,16 @@ checked=$((checked + 1))
     || fail "compiled D3D11 lifecycle harness binary missing or empty"
 checked=$((checked + 1))
 
-"$OUT/directx_submission_lifecycle_harness.exe" \
-    || fail "D3D11 lifecycle harness execution failed"
+if [ "$mode" = latency ]; then
+    "$OUT/directx_submission_lifecycle_harness.exe" --latency-csv > "$OUT/latency.csv" \
+        || fail "D3D11 latency harness execution failed"
+    [ "$(awk 'END { print NR }' "$OUT/latency.csv")" = 91 ] \
+        || fail "D3D11 latency harness did not produce all 90 samples"
+    LATENCY_HASH=$(hash_file "$OUT/latency.csv")
+else
+    "$OUT/directx_submission_lifecycle_harness.exe" \
+        || fail "D3D11 lifecycle harness execution failed"
+fi
 checked=$((checked + 1))
 
 EXE_HASH=$(hash_file "$OUT/directx_submission_lifecycle_harness.exe")
@@ -70,8 +84,13 @@ EXE_HASH=$(hash_file "$OUT/directx_submission_lifecycle_harness.exe")
     printf 'harness_sha256=%s\n' "$HARNESS_HASH"
     printf 'exe_sha256=%s\n' "$EXE_HASH"
     printf 'compile_link_command=%s\n' 'clang-cl /nologo /std:c11 /W4 /WX runtime_directx_core.c directx_submission_lifecycle_harness.c /Fe... /link d3d11.lib dxgi.lib'
+    printf 'mode=%s\n' "$mode"
+    if [ "$mode" = latency ]; then
+        printf 'latency_samples=90\n'
+        printf 'latency_csv_sha256=%s\n' "$LATENCY_HASH"
+    fi
     printf 'harness_exit=0\n'
 } > "$OUT/toolchain-receipt.txt"
 
 [ "$checked" -gt 0 ] || oops "no D3D11 lifecycle checks executed"
-printf 'PASS — %d D3D11 lifecycle check(s) passed (%s)\n' "$checked" "$OUT/toolchain-receipt.txt"
+printf 'PASS — %d D3D11 %s check(s) passed (%s)\n' "$checked" "$mode" "$OUT/toolchain-receipt.txt"
