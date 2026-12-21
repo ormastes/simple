@@ -1,7 +1,7 @@
 # UISession.dispatch costs ~11 ms per pointer event, over a frame for hover
 
 - **Date:** 2026-12-21
-- **Status:** FIXED (hover path, 2026-12-22); `up`/`down` bodies still over budget, see "Remaining"
+- **Status:** OPEN (mitigated 2026-12-22: hover 15.5-17.4 -> 7.8-8.2 ms, at the 8 ms target line; `up`/`down` still over budget, see "Remaining")
 - **Severity:** Medium. Host WM hover/wheel now reach window content, and each one pays a full `UISession.dispatch`.
 - **Area:** `src/lib/nogc_sync_mut/ui/session.spl` (`dispatch`, `dispatch_to_surface`), caller `src/app/ui.web/wm_bridge.spl` (`deliver_host_wm_content_pointer`)
 
