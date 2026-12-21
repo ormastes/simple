@@ -36,7 +36,7 @@ impl Fat32Filesystem:
             sec[entry_off + 2] = ((masked >> 16u32) & 0xFFu32).to_u8()
             sec[entry_off + 3] = (existing_top | ((masked >> 24u32) & 0x0Fu32)).to_u8()
             val wr = dev.write_sector(fat_sector, sec)
-            if wr.is_err():
+            if wr.is_err() or not wr.unwrap():
                 return Err("fat32: failed to write FAT sector for cluster {cluster}")
             copy = copy + 1u32
         val reread = self._read_fat_entry(dev, cluster)
@@ -121,7 +121,7 @@ impl Fat32Filesystem:
         sec[do_ + 30] = ((fsz >> 16u32) & 0xFFu32).to_u8()
         sec[do_ + 31] = ((fsz >> 24u32) & 0xFFu32).to_u8()
         val wr = dev.write_sector(h.dirent_sector, sec)
-        if wr.is_err():
+        if wr.is_err() or not wr.unwrap():
             return Err(EIO)
         # Keep root_dir_data cache coherent.
         # root_dir_data is laid out as contiguous sectors starting at
@@ -182,7 +182,7 @@ impl Fat32Filesystem:
                     write_offset = write_offset + 1u64
                     byte_in_sec = byte_in_sec + 1u64
                 val wr = dev.write_sector(lba, sec)
-                if wr.is_err():
+                if wr.is_err() or not wr.unwrap():
                     return Err(EIO)
                 sec_off = sec_off + 1u64
                 byte_in_sec = 0u64
@@ -217,7 +217,7 @@ impl Fat32Filesystem:
                     write_offset = write_offset + 1u64
                     byte_in_sec = byte_in_sec + 1u64
                 val wr = dev.write_sector(lba, sec)
-                if wr.is_err():
+                if wr.is_err() or not wr.unwrap():
                     return Err(EIO)
                 sec_off = sec_off + 1u64
                 byte_in_sec = 0u64
@@ -253,56 +253,39 @@ impl Fat32Filesystem:
         if resulting_size % cluster_bytes != 0u64:
             required_clusters = required_clusters + 1u64
 
-        var chain_tail = 0u32
-        var file_clusters = 0u64
+        var full_chain: [u32] = []
         if h.start_cluster >= 2u32:
             val chain_result = self.read_cluster_chain(dev, h.start_cluster)
             if chain_result.is_err():
                 return Err(EIO)
-            val chain = chain_result.unwrap()
-            if chain.len() == 0:
+            full_chain = chain_result.unwrap()
+            if full_chain.len() == 0:
                 return Err(EIO)
-            chain_tail = chain[chain.len() - 1]
-            file_clusters = chain.len().to_u64()
+        val original_count = full_chain.len()
+        if h.file_size > original_count.to_u64() * cluster_bytes:
+            return Err(EIO)
 
         # Under the mutation lock, plan the entire extension before changing
         # any FAT entry. A short volume must not leak an orphan first cluster
         # or extend an existing chain on ENOSPC. Scan each candidate once.
         if required_clusters > self.data_clusters.to_u64():
             return Err(ENOSPC)
-        var planned: [u32] = []
         var candidate = 2u32
         var remaining = self.data_clusters
-        while file_clusters + planned.len().to_u64() < required_clusters:
+        while full_chain.len().to_u64() < required_clusters:
             if remaining == 0u32:
                 return Err(ENOSPC)
             val entry = self._read_fat_entry(dev, candidate)
             if entry.is_err():
                 return Err(EIO)
             if entry.unwrap() == 0u32:
-                planned.push(candidate)
+                full_chain.push(candidate)
             candidate = candidate + 1u32
             remaining = remaining - 1u32
 
-        for nc in planned:
-            # Publish EOC before linking a predecessor, as in allocate_cluster.
-            val reserved = self._write_fat_entry(dev, nc, 0x0FFFFFFFu32)
-            if reserved.is_err():
-                return Err(EIO)
-            if chain_tail == 0u32:
-                h.start_cluster = nc
-                h.current_cluster = nc
-            else:
-                val append_result = self.append_cluster(dev, chain_tail, nc)
-                if append_result.is_err():
-                    return Err(append_result.unwrap_err())
-            chain_tail = nc
-
-        val full_chain_result = self.read_cluster_chain(dev, h.start_cluster)
-        if full_chain_result.is_err():
-            return Err(EIO)
-        val full_chain = full_chain_result.unwrap()
-
+        # Stage gap and payload bytes before publishing any FAT links.
+        # Data I/O failure leaves free entries and the original tail intact.
+        # Positioned overwrites of existing bytes are not transactional.
         if offset > h.file_size:
             val zero_result = self._write_zero_range(dev, full_chain, h.file_size, offset - h.file_size)
             if zero_result.is_err():
@@ -310,6 +293,26 @@ impl Fat32Filesystem:
         val data_result = self._write_data_range(dev, full_chain, offset, buf)
         if data_result.is_err():
             return Err(data_result.unwrap_err())
+
+        # Build the extension backwards. Every successor is already marked
+        # allocated before its predecessor points to it. Link the old tail last.
+        var index = full_chain.len()
+        var successor = 0x0FFFFFFFu32
+        while index > original_count:
+            index = index - 1
+            val cluster = full_chain[index]
+            val reserved = self._write_fat_entry(dev, cluster, successor)
+            if reserved.is_err():
+                return Err(EIO)
+            successor = cluster
+        if full_chain.len() > original_count:
+            if original_count == 0:
+                h.start_cluster = successor
+                h.current_cluster = successor
+            else:
+                val linked = self.append_cluster(dev, full_chain[original_count - 1], successor)
+                if linked.is_err():
+                    return Err(linked.unwrap_err())
 
         h.file_size = resulting_size
         val update_result = self._update_dirent(dev, h)

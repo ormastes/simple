@@ -60,9 +60,14 @@ struct MockSector:
     lba: u64
     data: [u8]
 
+# Trait dispatch may copy the mock. Keep the fault observation outside it.
+var g_alloc_io_trace: text = ""
+
 class MockAllocDev:
     sectors: [MockSector]
     reject_writes: bool = false
+    fault_lba: u64 = 0u64
+    negative_ack: bool = false
 
 impl MockAllocDev:
     static fn new() -> MockAllocDev:
@@ -87,6 +92,16 @@ impl MockAllocDev:
         Ok(z)
 
     me fn write_sector(lba: u64, data: [u8]) -> Result<bool, text>:
+        if self.fault_lba != 0u64:
+            if lba == self.fault_lba:
+                g_alloc_io_trace = g_alloc_io_trace + "F"
+                if self.negative_ack:
+                    return Ok(false)
+                return Err("injected data sector error")
+            if lba == _fat_lba():
+                g_alloc_io_trace = g_alloc_io_trace + "M"
+            else:
+                g_alloc_io_trace = g_alloc_io_trace + "W"
         # Any premature mutation turns the expected ENOSPC into EIO, even
         # if the trait dispatch passed a copy of this mock.
         if self.reject_writes:
@@ -400,3 +415,53 @@ describe "fat32 allocator — wave-4d":
             val extended = fs.write_at(dev, h, 512u64, data)
             assert_true(extended.is_err())
             expect(extended.unwrap_err()).to_equal(-28)
+
+        it "keeps allocation metadata untouched when the second data sector fails":
+            # @req REQ-SSPEC-OS
+            step("Fail the second free cluster of a fresh file")
+            val fs = _make_fs()
+            var dev = MockAllocDev.new()
+            dev = dev.with_sector(_fat_lba(), _zero_sector())
+            dev.fault_lba = _cluster_lba(3u32)
+            g_alloc_io_trace = ""
+            val wr = fs.write_at(dev, _make_fresh_handle(), 0u64, _fill_bytes(0xAAu8, 513))
+            assert_true(wr.is_err())
+            expect(wr.unwrap_err()).to_equal(-5)
+            expect(g_alloc_io_trace).to_equal("WF")
+            g_alloc_io_trace = ""
+
+        it "requires a positive device acknowledgement before publishing an extension":
+            # @req REQ-SSPEC-OS
+            step("Refuse the second new sector after an existing noncanonical EOC")
+            val fs = _make_fs()
+            var dev = MockAllocDev.new()
+            dev = dev.with_sector(_fat_lba(), _fat_put(_zero_sector(), 2u32, 0x0FFFFFF8u32))
+            dev.fault_lba = _cluster_lba(4u32)
+            dev.negative_ack = true
+            var h = _make_fresh_handle()
+            h.start_cluster = 2u32
+            h.current_cluster = 2u32
+            h.file_size = 512u64
+            g_alloc_io_trace = ""
+            val wr = fs.write_at(dev, h, 512u64, _fill_bytes(0xCCu8, 513))
+            assert_true(wr.is_err())
+            expect(wr.unwrap_err()).to_equal(-5)
+            expect(g_alloc_io_trace).to_equal("WF")
+            g_alloc_io_trace = ""
+
+        it "refuses an existing chain shorter than the recorded file size before writing":
+            # @req REQ-SSPEC-OS
+            step("A single 512-byte cluster cannot contain 513 bytes")
+            val fs = _make_fs()
+            var dev = MockAllocDev.new()
+            dev = dev.with_sector(_fat_lba(), _fat_put(_zero_sector(), 2u32, _eoc()))
+            dev.fault_lba = _cluster_lba(3u32)
+            var h = _make_fresh_handle()
+            h.start_cluster = 2u32
+            h.current_cluster = 2u32
+            h.file_size = 513u64
+            g_alloc_io_trace = ""
+            val wr = fs.write_at(dev, h, 0u64, _fill_bytes(0xDDu8, 1))
+            assert_true(wr.is_err())
+            expect(wr.unwrap_err()).to_equal(-5)
+            expect(g_alloc_io_trace).to_equal("")
