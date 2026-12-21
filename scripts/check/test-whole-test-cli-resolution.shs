@@ -235,3 +235,114 @@ cmp authority.txt actions-ok/actions-transport.txt
 tar -xzf actions-ok/runtime.tar.gz -C actions-ok
 grep -Fq '# new build' actions-ok/bin/simple
 echo "PASS: Actions manifest, opt-in, producer attribution and exact-candidate rebuild"
+
+# Replay the actual hosted consumer step against the resolver's fixture output.
+awk '
+    $0 == "      - name: Run whole-test lane (${{ matrix.lane }})" { selected = 1; next }
+    selected && $0 == "        run: |" { body = 1; next }
+    body && /^          / { print substr($0, 11); next }
+    body && /^$/ { print; next }
+    body { exit }
+    END { if (!body) exit 1 }
+' "$repo/.github/workflows/whole-test-lanes.yml" > hosted-lane.sh
+sh -n hosted-lane.sh
+
+cat > hosted-lane-runner <<'EOF'
+#!/bin/sh
+set -eu
+printf '%s\n' "$*" > lane-args
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --write-blocked-receipt)
+            printf 'executed: 0\nblocked_reason: %s\n' "$2" > blocked-receipt
+            exit 0 ;;
+        --compiler) cli=$2; shift ;;
+    esac
+    shift
+done
+"$cli" --version
+EOF
+
+CLI_DIGEST=$(sed -n 's/^cli_digest=//p' output)
+RUNTIME_DIGEST=$(sed -n 's/^runtime_digest=//p' output)
+COMPILER_SOURCE_COMMIT=$(sed -n 's/^compiler_source_commit=//p' output)
+PRODUCER_SOURCE_COMMIT=$(sed -n 's/^producer_source_commit=//p' output)
+PRODUCER_PHASE=$(sed -n 's/^producer_phase=//p' output)
+PRODUCER_DIGEST=$(sed -n 's/^producer_digest=//p' output)
+export CLI_DIGEST RUNTIME_DIGEST COMPILER_SOURCE_COMMIT PRODUCER_SOURCE_COMMIT PRODUCER_PHASE PRODUCER_DIGEST
+unset GH_TOKEN GITHUB_TOKEN
+
+check_hosted_lane() (
+    variant=$1
+    export LANE=$2 TEST_MODE=interpreter DOWNLOAD_OUTCOME=success
+    lane_root="$fixture/hosted-$variant-$LANE"
+    bundle="$lane_root/build/whole-test-lanes/p4-cli-bundle"
+    mkdir -p "$bundle" "$lane_root/scripts/check"
+    cp actions-ok/runtime.tar.gz "$bundle/"
+    cp hosted-lane-runner "$lane_root/scripts/check/run-whole-test-lanes.shs"
+    receipt="$bundle/resolution-receipt.sdn"
+    case "$variant" in
+        missing) ;;
+        symlink)
+            if ! MSYS=winsymlinks:nativestrict ln -s "$fixture/actions-ok/resolution-receipt.sdn" "$receipt" 2>/dev/null ||
+               [ ! -L "$receipt" ]; then
+                echo 'NOTE: hosted receipt symlink control unavailable on this filesystem'
+                return 0
+            fi ;;
+        stale) sed "s/^  source_commit: .*/  source_commit: \"$RC_SHA\"/" actions-ok/resolution-receipt.sdn > "$receipt" ;;
+        duplicate)
+            cp actions-ok/resolution-receipt.sdn "$receipt"
+            printf '  cli_digest: "%s"\n' "$RUNTIME_DIGEST" >> "$receipt" ;;
+        quoted)
+            cp actions-ok/resolution-receipt.sdn "$receipt"
+            printf '  "cli_digest": "%s"\n' "$RUNTIME_DIGEST" >> "$receipt" ;;
+        second-root)
+            cp actions-ok/resolution-receipt.sdn "$receipt"
+            printf '\nother_resolution:\n  unrelated: "fixture"\n' >> "$receipt" ;;
+        extra)
+            cp actions-ok/resolution-receipt.sdn "$receipt"
+            printf '  transport_version2: "fixture metadata"\n' >> "$receipt" ;;
+        extra-duplicate)
+            cp actions-ok/resolution-receipt.sdn "$receipt"
+            printf '  transport_version2: "fixture one"\n  transport_version2: "fixture two"\n' >> "$receipt" ;;
+        matching) cp actions-ok/resolution-receipt.sdn "$receipt" ;;
+        *) exit 2 ;;
+    esac
+    cd "$lane_root"
+    export RUNNER_TEMP="$lane_root"
+    rc=0
+    sh "$fixture/hosted-lane.sh" > hosted.log 2>&1 || rc=$?
+    if [ "$LANE" = unit ] || [ "$variant" = matching ] || [ "$variant" = extra ]; then
+        [ "$rc" -eq 0 ] && [ ! -e blocked-receipt ] && grep -Fxq -- '--version' invocations || {
+            cat hosted.log >&2
+            exit 1
+        }
+        cmp "$receipt" "build/whole-test-lanes/$LANE/resolution-receipt.sdn"
+    else
+        [ "$rc" -eq 2 ] && [ ! -e invocations ] && grep -Fxq 'executed: 0' blocked-receipt || {
+            cat hosted.log >&2
+            exit 1
+        }
+        if [ "$variant" = missing ] || [ "$variant" = symlink ]; then
+            grep -Fxq 'blocked_reason: resolution receipt missing, empty or not regular' blocked-receipt
+        else
+            grep -Fxq 'blocked_reason: resolver receipt mismatch' blocked-receipt
+        fi
+    fi
+    if [ "$LANE" = language-reference ]; then
+        grep -q '^--lane md --mode interpreter --language-reference ' lane-args
+    fi
+    printf 'PASS: hosted lane=%s receipt=%s (exit %s)\n' "$LANE" "$variant" "$rc"
+)
+
+check_hosted_lane matching language-reference
+check_hosted_lane missing language-reference
+check_hosted_lane symlink language-reference
+check_hosted_lane stale language-reference
+check_hosted_lane duplicate language-reference
+check_hosted_lane quoted language-reference
+check_hosted_lane second-root language-reference
+check_hosted_lane extra language-reference
+check_hosted_lane extra-duplicate language-reference
+check_hosted_lane duplicate typed-queue
+check_hosted_lane stale unit

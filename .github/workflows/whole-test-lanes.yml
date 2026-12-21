@@ -365,19 +365,46 @@ jobs:
               exit 2
             }
             [ "$DOWNLOAD_OUTCOME" = success ] || block_focused_lane "Phase 4 CLI bundle download failed"
-            [ -s "$bundle_dir/resolution-receipt.sdn" ] || block_focused_lane "resolution receipt missing or empty"
+            receipt="$bundle_dir/resolution-receipt.sdn"
+            [ -f "$receipt" ] && [ ! -L "$receipt" ] && [ -s "$receipt" ] ||
+              block_focused_lane "resolution receipt missing, empty or not regular"
             # Invalid commit arguments would stop the runner before it can write a receipt.
             if [ "$COMPILER_SOURCE_COMMIT" != "$GITHUB_SHA" ] || [ "${#PRODUCER_SOURCE_COMMIT}" -ne 40 ] ||
                printf '%s' "$PRODUCER_SOURCE_COMMIT" | grep -q '[^0-9a-f]'; then
               block_focused_lane "missing or invalid resolver source commits"
             fi
-            if [ "$LANE" = typed-queue ]; then
-              for field in "source_commit: \"$GITHUB_SHA\"" "compiler_source_commit: \"$COMPILER_SOURCE_COMMIT\"" \
-                           "producer_source_commit: \"$PRODUCER_SOURCE_COMMIT\"" "producer_phase: $PRODUCER_PHASE" \
-                           "producer_digest: \"$PRODUCER_DIGEST\"" "runtime_digest: \"$RUNTIME_DIGEST\"" "cli_digest: \"$CLI_DIGEST\""; do
-                grep -Fxq "  $field" "$bundle_dir/resolution-receipt.sdn" || block_focused_lane "resolver receipt mismatch"
-              done
-            fi
+            LC_ALL=C awk -v source="$GITHUB_SHA" -v compiler="$COMPILER_SOURCE_COMMIT" \
+              -v producer="$PRODUCER_SOURCE_COMMIT" -v phase="$PRODUCER_PHASE" \
+              -v producer_digest="$PRODUCER_DIGEST" -v runtime_digest="$RUNTIME_DIGEST" -v cli_digest="$CLI_DIGEST" '
+                BEGIN {
+                  quote = "\042"
+                  expected["schema"] = "simple-whole-test-cli-resolution-v1"
+                  expected["source_commit"] = quote source quote
+                  expected["compiler_source_commit"] = quote compiler quote
+                  expected["producer_source_commit"] = quote producer quote
+                  expected["producer_phase"] = phase
+                  expected["producer_digest"] = quote producer_digest quote
+                  expected["runtime_digest"] = quote runtime_digest quote
+                  expected["cli_digest"] = quote cli_digest quote
+                  expected["status"] = "resolved"
+                }
+                NR == 1 { if ($0 != "whole_test_cli_resolution:") bad = 1; next }
+                /^[[:blank:]]*$/ { next }
+                /^  [a-z][a-z0-9_]*: / {
+                  key = $0
+                  sub(/^  /, "", key)
+                  sub(/: .*$/, "", key)
+                  value = substr($0, length(key) + 5)
+                  if (++seen[key] != 1 || (key in expected && value != expected[key]) ||
+                      (value !~ /^"[^"[:cntrl:]]*"$/ && value !~ /^[A-Za-z0-9][A-Za-z0-9_.-]*$/)) bad = 1
+                  next
+                }
+                { bad = 1 }
+                END {
+                  for (key in expected) if (seen[key] != 1) bad = 1
+                  exit bad
+                }
+              ' "$receipt" || block_focused_lane "resolver receipt mismatch"
           fi
           if ! printf '%s  %s\n' "$RUNTIME_DIGEST" "$bundle_dir/runtime.tar.gz" | sha256sum -c - ||
              ! tar -xzf "$bundle_dir/runtime.tar.gz" -C "$bundle_dir"; then
