@@ -9,6 +9,7 @@ const { parseArgs } = require('node:util');
 const gitInput = require('./git-input-verifier.cjs');
 
 const script = 'scripts/bootstrap/build-phase3-phase4.shs';
+const linkHook = 'scripts/check/lib/windows-p4-link-capture.shs';
 const facade = 'scripts/check/lib/bootstrap-stage3-provenance.shs';
 const target = 'x86_64-pc-windows-msvc';
 const productRoot = 'p4-from-p3b';
@@ -31,11 +32,19 @@ function digest(value) {
 }
 
 function physical(input, directory = false) {
-    demand(/^[a-z]:[\\/]/i.test(input), 'expected a drive-absolute Windows path: ' + input);
+    const isAbsolute = process.platform === 'win32'
+        ? /^[a-z]:[\\/]/i.test(input)
+        : path.isAbsolute(input);
+    demand(isAbsolute, process.platform === 'win32'
+        ? 'expected a drive-absolute Windows path: ' + input
+        : 'expected an absolute path: ' + input);
     const file = fs.realpathSync(input);
     const stat = fs.lstatSync(input);
+    const matches = process.platform === 'win32'
+        ? path.resolve(input).toLowerCase() === file.toLowerCase()
+        : path.resolve(input) === file;
     demand(!stat.isSymbolicLink() && (directory ? stat.isDirectory() : stat.isFile())
-        && path.resolve(input).toLowerCase() === file.toLowerCase(), 'unusable or aliased input: ' + input);
+        && matches, 'unusable or aliased input: ' + input);
     return file;
 }
 
@@ -45,6 +54,10 @@ function pin(file, expected) {
 
 function posix(file) {
     return '/' + file[0].toLowerCase() + file.slice(2).replaceAll('\\', '/');
+}
+
+function nativeSlashes(file) {
+    return file.replaceAll('\\', '/');
 }
 
 function privateSibling(parent, roots) {
@@ -60,7 +73,7 @@ function processEnvironment(sourceEnv = process.env) {
     const env = {};
     for (const [name, value] of Object.entries(sourceEnv)) {
         const key = name.toUpperCase();
-        if (!/^(SIMPLE_|BOOTSTRAP_|NODE_|STAGE3_|LLVM_|DOTNET_|CORECLR_|COMPLUS_|COR_|PSMODULEPATH$|POWERSHELL_|PSEXECUTIONPOLICYPREFERENCE$|BASH_ENV$|BASH_FUNC_|ENV$|BASHOPTS$|SHELLOPTS$|PERL5OPT$|PERL5LIB$|PERLLIB$|CDPATH$|CLANG_CONFIG_|CPATH$|C_INCLUDE_PATH$|CPLUS_INCLUDE_PATH$|OBJC_INCLUDE_PATH$|COMPILER_PATH$|GCC_EXEC_PREFIX$|SDKROOT$|LIBRARY_PATH$|CFLAGS$|CPPFLAGS$|LDFLAGS$|MSYS2_ARG_CONV_EXCL$|MSYS2_ENV_CONV_EXCL$|CL$|_CL_$|CC$|CXX$|LINK$|_LINK_$)/.test(key)
+        if (!/^(SIMPLE_|BOOTSTRAP_|NODE_|STAGE3_|LLVM_|DOTNET_|CORECLR_|COMPLUS_|COR_|PSMODULEPATH$|POWERSHELL_|PSEXECUTIONPOLICYPREFERENCE$|BASH_ENV$|BASH_FUNC_|ENV$|BASHOPTS$|SHELLOPTS$|PERL5OPT$|PERL5LIB$|PERLLIB$|CDPATH$|CLANG_CONFIG_|CPATH$|C_INCLUDE_PATH$|CPLUS_INCLUDE_PATH$|OBJC_INCLUDE_PATH$|COMPILER_PATH$|GCC_EXEC_PREFIX$|SDKROOT$|LIBRARY_PATH$|CFLAGS$|CPPFLAGS$|LDFLAGS$|LLD_REPRODUCE$|MSYS2_ARG_CONV_EXCL$|MSYS2_ENV_CONV_EXCL$|CL$|_CL_$|CC$|CXX$|LINK$|_LINK_$)/.test(key)
             && !/^(GIT_|GIT$)/.test(key)) env[key] = value;
     }
     return env;
@@ -202,6 +215,36 @@ function writeTerminal(file, fields) {
     }
 }
 
+function verifyProductLinkEvidence(root, role, output, outputSha, linkerSha) {
+    demand(['simple', 'simple_test_runner', 'simple_build_runner'].includes(role), 'unknown Windows link evidence role');
+    demand(/^[0-9a-f]{64}$/.test(linkerSha), 'invalid linker SHA-256: ' + role);
+    const archive = physical(path.join(root, role + '.tar'));
+    const map = physical(archive + '.map');
+    const receipt = physical(archive + '.receipt');
+    const outputFile = physical(output);
+    const normalize = value => (process.platform === 'win32' ? value.toLowerCase() : value);
+    demand(![archive, map, receipt].some(file => normalize(file) === normalize(outputFile)),
+        'Windows link capsule output overlaps capsule file: ' + role);
+    for (const file of [archive, map]) {
+        demand(fs.statSync(file).size > 0, 'empty Windows link capsule: ' + file);
+    }
+    demand(fs.statSync(receipt).size <= 1024, 'oversized Windows link capsule receipt: ' + role);
+    pin(outputFile, outputSha);
+    const archiveSha = sha(archive);
+    const mapSha = sha(map);
+    const raw = fs.readFileSync(receipt);
+    const expected = ['simple-native-link-reproduce-v1', 'archive_sha256=' + archiveSha,
+        'output_sha256=' + outputSha, 'linker_sha256=' + linkerSha, 'map_sha256=' + mapSha, ''].join('\n');
+    demand(raw.toString('utf8').replace(/\r\n/g, '\n') === expected,
+        'Windows link capsule does not bind the archive/map/PE/linker: ' + role);
+    return {
+        archive: path.basename(archive), archive_sha256: archiveSha,
+        map: path.basename(map), map_sha256: mapSha,
+        receipt: path.basename(receipt), receipt_sha256: digest(raw),
+        output_sha256: outputSha, linker_sha256: linkerSha,
+    };
+}
+
 function witness(config) {
     for (const name of ['source', 'tree', 'spipe']) {
         demand(/^[0-9a-f]{40}$/.test(config[name]), 'expected pinned Git ' + name);
@@ -269,6 +312,17 @@ function witness(config) {
         return run(git, ['--no-replace-objects', '-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=false',
             '-C', root, ...args], { env: gitInput.gitEnvironment() });
     }
+    const captureLinks = config['capture-link-evidence'];
+    if (captureLinks) {
+        for (const [file, expected] of [
+            ['native_linking.spl', '0f527b9ae8f830817f1d286ad7c4738aec8540c8'],
+            ['native_link_reproduce_v1.spl', 'ad4e3cd78db68e80da8c43d48c23f79875a91627'],
+        ]) {
+            const treePath = 'src/compiler/70.backend/linker/_LinkerWrapper/' + file;
+            demand(gitRun(checkout, ['rev-parse', '--verify', producerSource + ':' + treePath]).trim() === expected,
+                'producer source lacks the reviewed Windows lld archive/map receipt implementation: ' + file);
+        }
+    }
     function verifyCheckout() {
         const spipe = physical(path.join(checkout, '.spipe/spipe'), true);
         const top = root => gitRun(root, ['rev-parse', '--show-toplevel']).trim();
@@ -287,6 +341,7 @@ function witness(config) {
         gitInput.verifyGitInputs({ checkout, revision: config.source, git, gitSha256, requireHead: true,
             inventory: [
                 script,
+                ...(captureLinks ? [linkHook] : []),
                 facade,
                 'scripts/check/lib/bootstrap-stage3/authority.shs',
                 'scripts/check/lib/bootstrap-stage3/command-snapshot.shs',
@@ -322,6 +377,16 @@ function witness(config) {
         '--backend=llvm', '--threads=' + config.threads, '--source-root=' + posix(checkout),
         '--build-root=' + posix(build), '--p3b-bin=' + posix(tools.producer),
         '--runtime-path=' + posix(runtime), '--p4-stage5-tools=all', '--non-interactive'];
+    const linkEvidenceRoot = captureLinks ? path.join(output, 'link-evidence') : '';
+    const buildEnv = { ...env };
+    if (linkEvidenceRoot) {
+        demand(!Object.entries(process.env).some(([name, value]) => value &&
+            ['SIMPLE_MEM_GUARD_SCRIPT', 'SIMPLE_NATIVE_LINK_REPRODUCE_PATH'].includes(name.toUpperCase())),
+        'link capture requires an unused bootstrap guard slot and no global link reproduce path');
+        fs.mkdirSync(linkEvidenceRoot);
+        buildEnv.SIMPLE_P4_LINK_CAPTURE_ROOT = nativeSlashes(physical(linkEvidenceRoot, true));
+        bootstrapArgs.push('--mem-guard=' + posix(physical(path.join(checkout, linkHook))));
+    }
     const scriptPath = posix(path.join(checkout, script));
     const runtimeInventory = path.join(output, 'input-runtime.sha256');
     fs.writeFileSync(runtimeInventory, runtimeInputs, { flag: 'wx' });
@@ -375,7 +440,7 @@ function witness(config) {
     const fd = fs.openSync(buildLog, 'wx');
     try {
         run(tools.bash, ['--noprofile', '--norc', scriptPath, ...bootstrapArgs],
-            { cwd: checkout, env, stdio: ['ignore', fd, fd] });
+            { cwd: checkout, env: buildEnv, stdio: ['ignore', fd, fd] });
     } finally {
         fs.closeSync(fd);
     }
@@ -439,11 +504,25 @@ function witness(config) {
         installed_verifier_sha256: config['installed-verifier-sha256'],
         installed_inputs_before_sha256: installedBefore.sha256,
         installed_inputs_after_sha256: installedAfter.sha256,
-        implicit_clang_runtime: 'unverified-missing-per-product-link-reproduce',
+        implicit_clang_runtime: linkEvidenceRoot
+            ? 'unverified-capsules-pending-review'
+            : 'unverified-missing-per-product-link-reproduce',
         toolchain_environment: toolchainEnv, tool_paths: tools, node_sha256: config['node-sha256'],
         product_paths: products, product_sha256: productPins,
     };
     for (const name of toolNames) fields[name + '_sha256'] = config[name + '-sha256'];
+    if (linkEvidenceRoot) {
+        fields.link_evidence_root = physical(linkEvidenceRoot, true);
+        fields.link_evidence = {
+            cli: verifyProductLinkEvidence(linkEvidenceRoot, 'simple', path.join(root, products.cli),
+                productPins.cli, config['linker-sha256']),
+            test_runner: verifyProductLinkEvidence(linkEvidenceRoot, 'simple_test_runner', path.join(root, products.test_runner),
+                productPins.test_runner, config['linker-sha256']),
+            portable_build_runner: verifyProductLinkEvidence(linkEvidenceRoot, 'simple_build_runner',
+                path.join(root, products.portable_build_runner), productPins.portable_build_runner, config['linker-sha256']),
+        };
+        fields.implicit_runtime_input_authority = 'not-admitted-captured-link-capsules';
+    }
     writeTerminal(path.join(output, 'terminal-producer.sdn'), fields);
 }
 
@@ -459,6 +538,7 @@ function main(argv) {
         console.log('Use a clean Windows x64 MSVC shell and independently pinned tools and runtime inputs.');
         console.log('Supply the independent stock bootstrap_stage3_source_snapshot output and its expected SHA-256.');
         console.log('The independently pinned VC/SDK observation is replayed before and after the stock build.');
+        console.log('Use --capture-link-evidence to retain separate MSVC P4b CLI, test runner and portable build runner link capsules.');
         console.log('A consumer must separately admit implicit Clang runtime input identities.');
         console.log('Runtime inventory is ordinal relative paths with one line per file: SHA-256, two spaces, path, LF.');
         return;
@@ -466,12 +546,13 @@ function main(argv) {
     demand(process.platform === 'win32' && process.execArgv.length === 0 && !Object.keys(process.env)
         .some(name => /^(NODE_OPTIONS|NODE_PATH)$/i.test(name)), 'use clean native Windows Node without preload hooks');
     const options = Object.fromEntries(keys.map(key => [key, { type: 'string' }]));
+    options['capture-link-evidence'] = { type: 'boolean' };
     const { values } = parseArgs({ args: argv, options });
     for (const key of keys) demand(values[key], 'missing --' + key);
     witness(values);
 }
 
-module.exports = { phase3Origin, verifyTerminalTrace, writeTerminal, verifyExpectedSnapshot, verifyInputIndex, verifyX64Pe, processEnvironment };
+module.exports = { phase3Origin, verifyTerminalTrace, writeTerminal, verifyExpectedSnapshot, verifyInputIndex, verifyX64Pe, processEnvironment, verifyProductLinkEvidence, nativeSlashes };
 
 if (require.main === module) {
     try {
