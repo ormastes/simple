@@ -71,6 +71,13 @@ seal_crc32() {
     sh -c '. "$1" && csm_seal_file "$2" crc32 >/dev/null' _ "$SEAL_LIB" "$1"
 }
 
+write_wal() {
+    printf '%s' "$1" > "$WORK/wal.payload" || return 1
+    wal_hex=$(sh -c '. "$1" && csm_hash_hex crc32 "$2"' _ "$SEAL_LIB" "$WORK/wal.payload") || return 1
+    wal_crc=$(printf '%u' "0x$wal_hex") || return 1
+    printf '#wal-version:2\n%s|%s\n' "$1" "$wal_crc" > "$2"
+}
+
 # Build baseline multi-shard fixture.
 FX="$WORK/base"
 mkdir -p "$FX/db" "$FX/doc/08_tracking/bug/db" "$FX/doc/08_tracking/todo" "$FX/src"
@@ -263,6 +270,75 @@ elif ! diff -r "$WORK/sync-tracking.before" "$SYNC_FX/doc/08_tracking" >/dev/nul
     fail_case "sync_failed_disc_unchanged" "tracking files mutated on refusal"
 else
     pass_case
+fi
+
+# Both shell callers must refuse a sealed target with a valid pending journal.
+WAL_FX="$WORK/wal-fx"
+cp -R "$SYNC_FX" "$WAL_FX" || exit 2
+WAL_DB="$WAL_FX/doc/08_tracking/bug"
+rm "$WAL_DB/db" && mkdir "$WAL_DB/db" && cp "$FX/db/"* "$WAL_DB/db/" || exit 2
+WAL_TARGET="$WAL_DB/db/SHARD-A.sdn"
+write_wal '1|Delete|bugs_active|SHARD-A||0' "$WAL_TARGET.wal" || exit 2
+cp -R "$WAL_FX/doc/08_tracking" "$WORK/wal-tracking.before" || exit 2
+for writer in claim sync; do
+    wal_out="$WORK/wal-$writer.out"
+    wal_rc=0
+    case "$writer" in
+        claim)
+            BUG_CLAIM_DB="$WAL_DB/bug_db.sdn" BUG_CLAIM_NOW=2026-12-18T00:00:00Z \
+                sh "$CLAIM_SCRIPT" claim SHARD-A win-session > "$wal_out" 2>&1 || wal_rc=$?
+            ;;
+        sync)
+            sh "$SYNC_SCRIPT" --root "$WAL_FX" > "$wal_out" 2>&1 || wal_rc=$?
+            ;;
+    esac
+    if [ "$wal_rc" -ne 0 ] && grep -q 'pending or invalid shard WAL' "$wal_out" &&
+            ! grep -qE '^(PASS|CLAIMED)' "$wal_out" &&
+            diff -r "$WORK/wal-tracking.before" "$WAL_FX/doc/08_tracking"; then
+        pass_case
+    else
+        fail_case "wal_pending_$writer" "expected WAL refusal and unchanged tracking (rc=$wal_rc): $(cat "$wal_out")"
+    fi
+done
+
+# An idle checkpoint stays byte-identical across a successful sealed replacement.
+write_wal '1|Checkpoint||||0' "$WAL_TARGET.wal" || exit 2
+cp "$WAL_TARGET.wal" "$WORK/checkpoint.before" || exit 2
+awk '/^    SHARD-A,/ { sub(/open/, "fixed") } { print }' "$FX/m2.sdn" > "$WORK/wal-fixed.sdn" || exit 2
+wal_out="$WORK/wal-idle.out"
+if sh "$SHARD_SCRIPT" write SHARD-A "$WORK/wal-fixed.sdn" "$WAL_DB/bug_db.sdn" > "$wal_out" 2>&1 &&
+        grep -q 'SHARD-A, P1, fixed,' "$WAL_TARGET" &&
+        cmp -s "$WORK/checkpoint.before" "$WAL_TARGET.wal" &&
+        sh "$SHARD_SCRIPT" check "$WAL_DB/bug_db.sdn" >> "$wal_out" 2>&1; then
+    pass_case
+else
+    fail_case wal_idle "expected a successful sealed write with a preserved checkpoint: $(cat "$wal_out")"
+fi
+
+# Model an ordinary pending journal appearing during the final preimage check.
+rm "$WAL_TARGET.wal" || exit 2
+cp -R "$WAL_DB/db" "$WORK/wal-before-publish" || exit 2
+WAL_CMP=$(command -v cmp) || exit 2
+WAL_CMP_BIN="$WORK/wal-cmp-bin"
+mkdir "$WAL_CMP_BIN" || exit 2
+cat > "$WAL_CMP_BIN/cmp" <<'SH'
+#!/bin/sh
+if [ "$2" = "$WAL_TARGET" ]; then
+    cp "$WAL_PENDING" "$WAL_TARGET.wal" || exit 2
+fi
+exec "$WAL_CMP" "$@"
+SH
+chmod +x "$WAL_CMP_BIN/cmp" || exit 2
+WAL_PENDING="$WORK/wal-tracking.before/bug/db/SHARD-A.sdn.wal"
+wal_rc=0
+PATH="$WAL_CMP_BIN:$PATH" WAL_CMP="$WAL_CMP" WAL_TARGET="$WAL_TARGET" WAL_PENDING="$WAL_PENDING" \
+    sh "$SHARD_SCRIPT" write SHARD-A "$FX/m2.sdn" "$WAL_DB/bug_db.sdn" > "$WORK/wal-changed.out" 2>&1 || wal_rc=$?
+cp "$WAL_PENDING" "$WORK/wal-before-publish/SHARD-A.sdn.wal" || exit 2
+if [ "$wal_rc" -ne 0 ] && grep -q 'shard WAL changed before publication' "$WORK/wal-changed.out" &&
+        diff -r "$WORK/wal-before-publish" "$WAL_DB/db"; then
+    pass_case
+else
+    fail_case wal_changed "expected late journal refusal with preserved shard and seals (rc=$wal_rc): $(cat "$WORK/wal-changed.out")"
 fi
 
 # ---------------------------------------------------------------------------
