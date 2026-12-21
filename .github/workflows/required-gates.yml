@@ -180,6 +180,7 @@ jobs:
       # here, so the tree checks in the gate step are checks of the promoted
       # tree. Decided BEFORE the endpoint fetch.
       - name: Release promotion admission
+        if: github.event_name != 'merge_group'
         shell: sh
         env:
           BASE_REF: ${{ github.event.pull_request.base.ref }}
@@ -283,7 +284,11 @@ jobs:
           command -v rg >/dev/null 2>&1 || pkgs="$pkgs ripgrep"
           command -v clang >/dev/null 2>&1 || pkgs="$pkgs clang"
           command -v ld.lld >/dev/null 2>&1 || pkgs="$pkgs lld"
-          sh scripts/check/check-runtime-link-completeness.shs --resolve-only >/dev/null 2>&1 || pkgs="$pkgs llvm"
+          if [ "$GITHUB_EVENT_NAME" = merge_group ]; then
+            command -v llvm-nm >/dev/null 2>&1 || pkgs="$pkgs llvm"
+          else
+            sh scripts/check/check-runtime-link-completeness.shs --resolve-only >/dev/null 2>&1 || pkgs="$pkgs llvm"
+          fi
           if [ -n "$pkgs" ]; then
             if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then
               ( sudo apt-get update -qq -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- &&
@@ -295,7 +300,11 @@ jobs:
             fi
           fi
           xxhsum -V
-          sh scripts/check/check-runtime-link-completeness.shs --resolve-only
+          if [ "$GITHUB_EVENT_NAME" = merge_group ]; then
+            llvm-nm --version
+          else
+            sh scripts/check/check-runtime-link-completeness.shs --resolve-only
+          fi
           if [ -n "$_fetch_pid" ]; then
             wait "$_fetch_pid" || _fetch_rc=$?
             if [ "$_fetch_rc" -ne 0 ]; then
@@ -305,6 +314,56 @@ jobs:
             fi
             : > "$RUNNER_TEMP/pr-endpoints-fetched"
           fi
+
+      - name: Run the trusted merge-group gate tier
+        if: github.event_name == 'merge_group'
+        shell: sh
+        env:
+          QUEUE_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          QUEUE_HEAD_SHA: ${{ github.event.merge_group.head_sha }}
+        run: |
+          set -eu
+          reject_queue() { echo "fast-gates: merge-group $*" >&2; exit 2; }
+          unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+          export GIT_NO_REPLACE_OBJECTS=1
+          _checkout=$(CDPATH= cd -- "$GITHUB_WORKSPACE" && pwd -P) || reject_queue "checkout is unavailable"
+          _top=$(git -C "$_checkout" rev-parse --show-toplevel) || reject_queue "checkout is not a Git worktree"
+          [ "$(CDPATH= cd -- "$_top" && pwd -P)" = "$_checkout" ] || reject_queue "checkout root mismatch"
+          _candidate=$(git -C "$_checkout" rev-parse --verify HEAD) || reject_queue "checkout has no HEAD"
+          [ "$_candidate" = "$GITHUB_SHA" ] && [ "$_candidate" = "$QUEUE_HEAD_SHA" ] ||
+            reject_queue "checkout does not match the exact event candidate"
+          case "$QUEUE_BASE_SHA" in ''|*[!0-9a-f]*) reject_queue "requires an exact event base SHA" ;; esac
+          [ "${#QUEUE_BASE_SHA}" -eq "${#_candidate}" ] && [ "$QUEUE_BASE_SHA" != "$_candidate" ] ||
+            reject_queue "requires a distinct exact event base SHA"
+
+          # A reachable base does not rule out a shallow boundary elsewhere in
+          # the queue. Fetch history only for these pinned event commits.
+          _shallow=$(git -C "$_checkout" rev-parse --is-shallow-repository) || reject_queue "cannot inspect history"
+          case "$_shallow" in
+            true)
+              git -C "$_checkout" fetch --no-tags --no-recurse-submodules --quiet --unshallow --filter=tree:0 \
+                origin "$_candidate" "$QUEUE_BASE_SHA" || reject_queue "could not hydrate pinned event history"
+              [ "$(git -C "$_checkout" rev-parse --is-shallow-repository)" = false ] ||
+                reject_queue "history remains shallow" ;;
+            false) ;;
+            *) reject_queue "cannot determine whether history is shallow" ;;
+          esac
+          _base_commit=$(GIT_NO_LAZY_FETCH=1 git -C "$_checkout" rev-parse --verify --end-of-options "$QUEUE_BASE_SHA^{commit}") ||
+            reject_queue "cannot read the exact event base commit"
+          [ "$_base_commit" = "$QUEUE_BASE_SHA" ] || reject_queue "event base is not the exact commit SHA"
+          GIT_NO_LAZY_FETCH=1 git -C "$_checkout" merge-base --is-ancestor "$QUEUE_BASE_SHA" "$_candidate" ||
+            reject_queue "event base is not a proven ancestor of the candidate"
+
+          _launcher_path=scripts/check/run-trusted-base-gate.shs
+          _entry=$(git -C "$_checkout" ls-tree "$QUEUE_BASE_SHA" -- "$_launcher_path") ||
+            reject_queue "cannot inspect the BASE launcher"
+          case "$_entry" in '100644 blob '*|'100755 blob '*) ;; *) reject_queue "BASE has no trusted gate launcher" ;; esac
+          _launcher=$(mktemp "$RUNNER_TEMP/run-trusted-merge-group.XXXXXX")
+          trap 'rm -f "$_launcher"' EXIT
+          git -C "$_checkout" show "$QUEUE_BASE_SHA:$_launcher_path" > "$_launcher" && [ -s "$_launcher" ] ||
+            reject_queue "cannot read the BASE launcher"
+          sh "$_launcher" --repo "$_checkout" --base "$QUEUE_BASE_SHA" --ref "$_candidate" \
+            --tier local --range "$QUEUE_BASE_SHA..$_candidate" --jobs 8 --budget 240
 
       - name: Exercise traceability enforcement on the candidate
         shell: sh
@@ -324,7 +383,9 @@ jobs:
           fi
           case "$GITHUB_EVENT_NAME" in
             pull_request) sh scripts/check/trace-enforce-gate.shs --github-event ;;
-            merge_group) sh scripts/check/trace-enforce-gate.shs --github-event --hydrate-merge-group ;;
+            merge_group)
+              sh scripts/check/release-promotion-admission.shs --selftest
+              sh scripts/check/trace-enforce-gate.shs --github-event --hydrate-merge-group ;;
           esac
           sh scripts/check/trace-enforce-gate.shs --selftest
           if [ -n "$_trace_base" ] && ! git diff --quiet "$_trace_base" HEAD -- \
@@ -792,6 +853,8 @@ jobs:
                   --manifest-rev "$BASE_SHA" --jobs 8 --budget 240
               _tier_rc=$?
             fi
+          elif [ "$GITHUB_EVENT_NAME" = merge_group ]; then
+            echo "fast-gates: merge-group tier checked by the earlier trusted range step"
           else
             echo "fast-gates: not a pull_request event, no PR range; the extended job is the lane for push/main"
           fi
