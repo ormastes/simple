@@ -9,6 +9,7 @@ const { parseArgs } = require('node:util');
 const gitInput = require('./git-input-verifier.cjs');
 
 const script = 'scripts/bootstrap/build-phase3-phase4.shs';
+const linkHook = 'scripts/check/lib/windows-p4-link-capture.shs';
 const facade = 'scripts/check/lib/bootstrap-stage3-provenance.shs';
 const target = 'x86_64-pc-windows-msvc';
 const productRoot = 'p4-from-p3b';
@@ -294,6 +295,17 @@ function witness(config) {
         return run(git, ['--no-replace-objects', '-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=false',
             '-C', root, ...args], { env: gitInput.gitEnvironment() });
     }
+    const captureLinks = config['capture-link-evidence'];
+    if (captureLinks) {
+        for (const [file, expected] of [
+            ['native_linking.spl', '0f527b9ae8f830817f1d286ad7c4738aec8540c8'],
+            ['native_link_reproduce_v1.spl', 'ad4e3cd78db68e80da8c43d48c23f79875a91627'],
+        ]) {
+            const treePath = 'src/compiler/70.backend/linker/_LinkerWrapper/' + file;
+            demand(gitRun(checkout, ['rev-parse', '--verify', producerSource + ':' + treePath]).trim() === expected,
+                'producer source lacks the reviewed Windows lld archive/map receipt implementation: ' + file);
+        }
+    }
     function verifyCheckout() {
         const spipe = physical(path.join(checkout, '.spipe/spipe'), true);
         const top = root => gitRun(root, ['rev-parse', '--show-toplevel']).trim();
@@ -312,6 +324,7 @@ function witness(config) {
         gitInput.verifyGitInputs({ checkout, revision: config.source, git, gitSha256, requireHead: true,
             inventory: [
                 script,
+                ...(captureLinks ? [linkHook] : []),
                 facade,
                 'scripts/check/lib/bootstrap-stage3/authority.shs',
                 'scripts/check/lib/bootstrap-stage3/command-snapshot.shs',
@@ -347,10 +360,15 @@ function witness(config) {
         '--backend=llvm', '--threads=' + config.threads, '--source-root=' + posix(checkout),
         '--build-root=' + posix(build), '--p3b-bin=' + posix(tools.producer),
         '--runtime-path=' + posix(runtime), '--p4-stage5-tools=all', '--non-interactive'];
-    const linkEvidenceRoot = config['capture-link-evidence'] ? path.join(output, 'link-evidence') : '';
+    const linkEvidenceRoot = captureLinks ? path.join(output, 'link-evidence') : '';
+    const buildEnv = { ...env };
     if (linkEvidenceRoot) {
-        bootstrapArgs.push('--p4-link-evidence-dir=' + posix(linkEvidenceRoot),
-            '--p4-link-evidence-source=' + producerSource);
+        demand(!Object.entries(process.env).some(([name, value]) => value &&
+            ['SIMPLE_MEM_GUARD_SCRIPT', 'SIMPLE_NATIVE_LINK_REPRODUCE_PATH'].includes(name.toUpperCase())),
+        'link capture requires an unused bootstrap guard slot and no global link reproduce path');
+        fs.mkdirSync(linkEvidenceRoot);
+        buildEnv.SIMPLE_P4_LINK_CAPTURE_ROOT = posix(physical(linkEvidenceRoot, true));
+        bootstrapArgs.push('--mem-guard=' + posix(physical(path.join(checkout, linkHook))));
     }
     const scriptPath = posix(path.join(checkout, script));
     const runtimeInventory = path.join(output, 'input-runtime.sha256');
@@ -405,7 +423,7 @@ function witness(config) {
     const fd = fs.openSync(buildLog, 'wx');
     try {
         run(tools.bash, ['--noprofile', '--norc', scriptPath, ...bootstrapArgs],
-            { cwd: checkout, env, stdio: ['ignore', fd, fd] });
+            { cwd: checkout, env: buildEnv, stdio: ['ignore', fd, fd] });
     } finally {
         fs.closeSync(fd);
     }

@@ -49,8 +49,6 @@ P3A_EXPLICIT=0
 P3A_SHA256=""
 P3B_CACHE_FROM=""
 P3B_BIN=""
-P4_LINK_EVIDENCE_DIR=""
-P4_LINK_EVIDENCE_SOURCE=""
 MEM_GUARD_SCRIPT="${SIMPLE_MEM_GUARD_SCRIPT:-}"
 INTERNAL_LINKER_GATE="auto"
 NON_INTERACTIVE=0
@@ -83,9 +81,6 @@ Options:
   --with-slim-acceptance         Run scripts/check/check-slim-core-acceptance.shs after P4b (auto-enabled for core-host-slim)
   --no-slim-acceptance           Skip scripts/check/check-slim-core-acceptance.shs after P4b
   --p4-stage5-tools=all|none     Build Stage 5 essential tools during P4b (DEFAULT: all)
-  --p4-link-evidence-dir=<DIR>   Capture three Windows MSVC P4b link input archives in a fresh directory
-  --p4-link-evidence-source=<SHA>
-                                 Admitted Phase 3 producer source with reviewed MSVC reproduce support
   --library-units                Pass --library-units to Phase 4 native-build invocations (opt-in static archives)
   --no-library-units             Pass --no-library-units to Phase 4 native-build invocations (DEFAULT: src -> .o)
   --file-worker-batch=<N>        Modules per file-worker unit when compile-mode=file (DEFAULT: unset; planner picks, host-capped)
@@ -142,8 +137,6 @@ while [ "$#" -gt 0 ]; do
     --no-slim-acceptance) P4_SLIM_ACCEPTANCE="0"; shift ;;
     --p4-stage5-tools) [ "$#" -ge 2 ] || { usage >&2; exit 2; }; P4_STAGE5_TOOLS=$2; shift 2 ;;
     --p4-stage5-tools=*) P4_STAGE5_TOOLS=${1#*=}; shift ;;
-    --p4-link-evidence-dir=*) P4_LINK_EVIDENCE_DIR=${1#*=}; shift ;;
-    --p4-link-evidence-source=*) P4_LINK_EVIDENCE_SOURCE=${1#*=}; shift ;;
     --library-units) P4_LIBRARY_UNITS="1"; shift ;;
     --no-library-units) P4_LIBRARY_UNITS="0"; shift ;;
     --file-worker-batch) [ "$#" -ge 2 ] || { usage >&2; exit 2; }; FILE_WORKER_BATCH=$2; shift 2 ;;
@@ -1270,71 +1263,6 @@ verify_stage3_dynlibs() {
   return 0
 }
 
-# An opt-in caller must bind producer bytes to their source independently.
-# Here, reject older implementations that cannot emit the MSVC map/receipt.
-p4_link_evidence_prepare() (
-  [ -n "$P4_LINK_EVIDENCE_DIR$P4_LINK_EVIDENCE_SOURCE" ] || exit 0
-  case "$PHASE:$STAGE3_RESOLVED_TARGET:$COMPILE_MODE:$P4_LINK_MODE:$P4_STAGE5_TOOLS:$BACKEND:$BUILD_LINKER" in
-    p4:x86_64-pc-windows-msvc:file:one-binary:all:llvm:auto|p4:x86_64-pc-windows-msvc:file:one-binary:all:llvm:external|\
-    p4b:x86_64-pc-windows-msvc:file:one-binary:all:llvm:auto|p4b:x86_64-pc-windows-msvc:file:one-binary:all:llvm:external) ;;
-    *) echo 'ERROR: link evidence requires Windows x64 MSVC P4b LLVM file mode with Stage 5 tools' >&2; exit 2 ;;
-  esac
-  if [ -n "${SIMPLE_NATIVE_LINK_REPRODUCE_PATH:-}${LLD_REPRODUCE:-}" ]; then
-    echo 'ERROR: scoped P4b link evidence conflicts with a global link reproducer' >&2
-    exit 2
-  fi
-  case "$P4_LINK_EVIDENCE_DIR" in
-    /*) ;;
-    *) echo 'ERROR: P4b link evidence directory must be absolute and fresh' >&2; exit 2 ;;
-  esac
-  case "$P4_LINK_EVIDENCE_SOURCE" in
-    ''|*[!0-9a-f]*) echo 'ERROR: missing reviewed producer link source' >&2; exit 2 ;;
-  esac
-  [ "${#P4_LINK_EVIDENCE_SOURCE}" = 40 ] || exit 2
-  unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
-  p4_le_link=src/compiler/70.backend/linker/_LinkerWrapper/native_linking.spl
-  p4_le_receipt=src/compiler/70.backend/linker/_LinkerWrapper/native_link_reproduce_v1.spl
-  if [ "$(git --no-replace-objects -C "$SOURCE_ROOT" rev-parse --verify "$P4_LINK_EVIDENCE_SOURCE:$p4_le_link")" != 0f527b9ae8f830817f1d286ad7c4738aec8540c8 ] ||
-     [ "$(git --no-replace-objects -C "$SOURCE_ROOT" rev-parse --verify "$P4_LINK_EVIDENCE_SOURCE:$p4_le_receipt")" != ad4e3cd78db68e80da8c43d48c23f79875a91627 ]; then
-    echo 'ERROR: producer source lacks the reviewed Windows lld archive/map receipt implementation' >&2
-    exit 2
-  fi
-  mkdir -- "$P4_LINK_EVIDENCE_DIR"
-)
-
-p4_link_evidence_scope() {
-  [ -n "$P4_LINK_EVIDENCE_DIR" ] || return 0
-  SIMPLE_NATIVE_LINK_REPRODUCE_PATH=$(
-    unset HOST_SHS_LOADED SIMPLE_HOST_OS SIMPLE_HOST_FIXTURE _host_cached_live_os \
-      SIMPLE_HOST_FIXTURE_UNAME_S SIMPLE_HOST_FIXTURE_UNAME_M SIMPLE_HOST_FIXTURE_UNAME_P \
-      SIMPLE_HOST_FIXTURE_MSYSTEM SIMPLE_HOST_FIXTURE_HAVE
-    . "$SCRIPT_DIR/../lib/host.shs" || exit 2
-    _host_dry=0
-    host_path_native "$P4_LINK_EVIDENCE_DIR/$1.tar"
-  ) || {
-    echo "ERROR: cannot resolve the Windows link capsule path for $1" >&2
-    return 2
-  }
-  case "$SIMPLE_NATIVE_LINK_REPRODUCE_PATH" in
-    [A-Za-z]:/*|//?*/*) ;;
-    *) echo "ERROR: link capsule path is not Windows-absolute for $1" >&2; return 2 ;;
-  esac
-  export SIMPLE_NATIVE_LINK_REPRODUCE_PATH
-  export SIMPLE_NO_STUB_FALLBACK=1
-}
-
-p4_link_evidence_present() (
-  [ -n "$P4_LINK_EVIDENCE_DIR" ] || exit 0
-  p4_le_archive="$P4_LINK_EVIDENCE_DIR/$1.tar"
-  if [ ! -s "$p4_le_archive" ] || [ ! -s "$p4_le_archive.map" ] ||
-     [ ! -s "$p4_le_archive.receipt" ] || [ -L "$p4_le_archive" ] ||
-     [ -L "$p4_le_archive.map" ] || [ -L "$p4_le_archive.receipt" ] ||
-     ! awk 'NR == 1 { sub(/\r$/, ""); exit ($0 != "simple-native-link-reproduce-v1") }' "$p4_le_archive.receipt"; then
-    echo "ERROR: missing completed P4b link capsule for $1" >&2
-    exit 2
-  fi
-)
-
 # Exact candidate execution gate: a banner alone cannot authorize a dependent phase.
 run_stage3_hello() (
   s3h_label=$1
@@ -1912,10 +1840,8 @@ run_p4b_release() {
       --entry src/app/cli/main.spl \
       --runtime-path "$RUNTIME_PATH" \
       -o "$p4_rel_bin"
-    p4_link_evidence_scope simple || exit $?
     run_guarded_cmd "P4-cli-release" "$LOG_DIR/p4-cli-release.log" "$P3B_BIN" native-build "$@"
   ) || return $?
-  [ -z "$P4_LINK_EVIDENCE_DIR" ] || p4_link_evidence_present simple || return $?
   check_p4_closure_budget "p4b-cli-release" "$LOG_DIR/p4-cli-release.log" || return $?
   sign_stage_outputs "$P4_DIR/bin" "$p4_rel_bin" || return $?
 
@@ -2002,15 +1928,8 @@ run_p4b_release() {
           --runtime-path "$RUNTIME_PATH" \
           --timeout 14400 \
           -o "$t_out"
-        case "$t_name" in
-          simple_test_runner|simple_build_runner) p4_link_evidence_scope "$t_name" || exit $? ;;
-        esac
         run_guarded_cmd "P4-$t_name" "$LOG_DIR/p4-${t_name}.log" "$P3B_BIN" native-build "$@"
       ) || return $?
-      case "$t_name" in
-        simple_test_runner|simple_build_runner)
-          [ -z "$P4_LINK_EVIDENCE_DIR" ] || p4_link_evidence_present "$t_name" || return $? ;;
-      esac
       sign_stage_outputs "$P4_DIR/essentials" "$t_out" || return $?
     done
   fi
@@ -2102,8 +2021,6 @@ run_stage4_all() {
   run_p4b_release || return $?
   echo "=== [P4] PASS ==="
 }
-
-[ -z "$P4_LINK_EVIDENCE_DIR$P4_LINK_EVIDENCE_SOURCE" ] || p4_link_evidence_prepare || exit $?
 
 case "$PHASE" in
   p3a)

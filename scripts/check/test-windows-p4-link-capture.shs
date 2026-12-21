@@ -1,0 +1,85 @@
+#!/bin/sh
+# Offline command-routing control using the stock hook load and guard dispatcher.
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
+stock=$root/scripts/bootstrap/build-phase3-phase4.shs
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT HUP INT TERM
+
+sed -n '/^if \[ -n "\$MEM_GUARD_SCRIPT" \]/,/^fi$/p' "$stock" > "$tmp/load.sh"
+sed -n '/^run_guarded_cmd() {$/,/^}$/p' "$stock" > "$tmp/dispatch.sh"
+test -s "$tmp/load.sh"
+test -s "$tmp/dispatch.sh"
+. "$tmp/dispatch.sh"
+cd -- "$tmp"
+if command -v cygpath >/dev/null 2>&1; then
+  capture_root=$(cygpath -am "$tmp")/capsules
+else
+  capture_root=C:/capsules
+fi
+mkdir -p -- "$capture_root"
+
+cat > native-build <<'EOF'
+#!/bin/sh
+set -eu
+test -z "${CAPTURE_FIXTURE_AMBIENT:-}${SIMPLE_P4_LINK_CAPTURE_ROOT:-}"
+printf 'argv=%s\n' "$1"
+printf 'capture=%s\n' "${SIMPLE_NATIVE_LINK_REPRODUCE_PATH:-}"
+printf 'stub=%s\n' "${SIMPLE_NO_STUB_FALLBACK:-}"
+printf 'stderr\n' >&2
+case "$1" in
+  failure) exit 37 ;;
+  missing) exit 0 ;;
+esac
+archive=${SIMPLE_NATIVE_LINK_REPRODUCE_PATH:-}
+if [ -n "$archive" ]; then
+  for file in "$archive" "$archive.map" "$archive.receipt"; do
+    printf 'routing fixture\n' > "$file"
+  done
+fi
+EOF
+
+unset SIMPLE_NATIVE_LINK_REPRODUCE_PATH SIMPLE_NO_STUB_FALLBACK
+export CAPTURE_FIXTURE_AMBIENT=discard
+MEM_GUARD_SCRIPT=''
+. "$tmp/load.sh"
+run_guarded_cmd P4-cli-release plain.log sh native-build 'plain argument'
+grep -qxF 'capture=' plain.log
+grep -qxF 'stub=' plain.log
+
+export SIMPLE_P4_LINK_CAPTURE_ROOT=$capture_root
+MEM_GUARD_SCRIPT=$root/scripts/check/lib/windows-p4-link-capture.shs
+. "$tmp/load.sh"
+for role in simple simple_test_runner simple_build_runner; do
+  label=P4-$role
+  if [ "$role" = simple ]; then label=P4-cli-release; fi
+  run_guarded_cmd "$label" "$role.log" sh native-build 'scoped argument'
+  grep -qxF 'argv=scoped argument' "$role.log"
+  grep -qxF "capture=$capture_root/$role.tar" "$role.log"
+  grep -qxF 'stub=1' "$role.log"
+  grep -qxF 'stderr' "$role.log"
+done
+run_guarded_cmd P4-simple_other_runner other.log sh native-build other
+grep -qxF 'capture=' other.log
+grep -qxF 'stub=' other.log
+test -z "${SIMPLE_NATIVE_LINK_REPRODUCE_PATH:-}"
+
+status=0
+run_guarded_cmd P4-cli-release failed.log sh native-build failure || status=$?
+test "$status" -eq 37
+grep -qxF 'stderr' failed.log
+
+mv -- "$capture_root/simple.tar.receipt" saved.receipt
+status=0
+run_guarded_cmd P4-cli-release missing.log sh native-build missing 2>missing.err || status=$?
+test "$status" -eq 2
+grep -qxF 'ERROR: missing completed P4b link capsule for simple' missing.err
+grep -qxF 'stderr' missing.log
+
+status=0
+run_guarded_cmd P4-cli-release wrong.log sh unexpected 2>wrong.err || status=$?
+test "$status" -eq 2
+test ! -e wrong.log
+grep -qxF 'ERROR: unexpected native command or global capture path for P4-cli-release' wrong.err
+
+printf '%s\n' 'Windows P4 link capture dispatcher controls passed'
