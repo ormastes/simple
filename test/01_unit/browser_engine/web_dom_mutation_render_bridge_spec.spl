@@ -1,0 +1,61 @@
+# @cover src/lib/gc_async_mut/gpu/browser_engine/dom_accessors.spl
+# @cover src/lib/gc_async_mut/gpu/browser_engine/script/agent_script.spl
+# @cover src/lib/gc_async_mut/gpu/browser_engine/web_multi_script_engine.spl
+# @tag: unit, rendering, web, script, dom
+# @evidence-display: links
+
+"""
+# DOM Mutation -> Render Bridge Specification
+
+A script mutates the `BeDomNode` tree; renderer A consumes `HNode`s parsed
+from HTML text. `be_dom_serialize_html_for_render` is the one bridge between
+them. These checks prove a script DOM mutation is visible in the next render
+and that every script render path hands A exactly the bridge output.
+"""
+
+use std.spec.*
+use std.spec.step
+use std.gc_async_mut.gpu.browser_engine.html_tree_builder.{html_tree_builder_build}
+use std.gc_async_mut.gpu.browser_engine.dom_accessors.{be_dom_serialize_html_for_render}
+use std.gc_async_mut.gpu.browser_engine.script.agent_script.{
+    execute_agent_script_on_dom, execute_agent_script_on_html
+}
+use std.gc_async_mut.gpu.browser_engine.web_multi_script_engine.{
+    web_multi_script_run_and_render_html
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{parse_html}
+
+val PAGE = "<html><body><div id=\"status\">Before</div></body></html>"
+
+fn _hnode_texts(html: text) -> [text]:
+    var out: [text] = []
+    for n in parse_html(html):
+        if n.tag == "#text" and n.text_trimmed != "":
+            out.push(n.text_trimmed)
+    out
+
+describe "web DOM mutation render bridge":
+
+    it "makes an agent-script mutation visible to renderer A through the bridge":
+        step("Mutate the live DOM with an agent script")
+        val mutated = execute_agent_script_on_dom(
+            html_tree_builder_build(PAGE), "set_text #status \"After\""
+        )
+        val bridged = be_dom_serialize_html_for_render(mutated.0)
+        step("Renderer A's HNode input carries the new text, not the old")
+        val texts = _hnode_texts(bridged)
+        expect(texts).to_contain("After")
+        expect(texts.contains("Before")).to_equal(false)
+        step("The HTML-level agent entry hands A the same bridge output")
+        val res = execute_agent_script_on_html(PAGE, "set_text #status \"After\"")
+        expect(res.render_html).to_equal(bridged)
+
+    it "renders a script mutation in the next multi-script render":
+        val page = "<html><body><div id=\"status\">Before</div>" +
+            "<script type=\"text/agent\">set_text #status \"After\"</script></body></html>"
+        val out = web_multi_script_run_and_render_html(page, 64, 32, [])
+        expect(out.agent_scripts_run).to_equal(1)
+        val texts = _hnode_texts(out.render_html)
+        expect(texts).to_contain("After")
+        expect(texts.contains("Before")).to_equal(false)
+        expect(out.pixels.len()).to_equal(64 * 32)
