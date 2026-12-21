@@ -1,0 +1,50 @@
+# Diagnostic-only source inventory. No source observation is a proof receipt.
+use std.spec.{describe, it, expect, step}
+use std.common.crypto.sha256.{sha256_text}
+use app.io.mod.{read_file_text_result}
+use compiler.tools.verify.source_queue_writers_v1.{source_queue_writers_from_source_v1}
+
+val pilot_path = "src/app/queue_ctrl_pilot/controller_v1.spl"
+val pilot_target = "x86_64-unknown-linux-gnu"
+
+fn pilot_writer_row(report: text, name: text) -> text:
+    for line in report.split("\n"):
+        if line.starts_with("writer=" + name + "@"):
+            return line
+    ""
+
+describe "queue pilot source writer diagnostics":
+    it "observes initializer, dispatch and both reset writers from real pilot source":
+        step("require typed whole-value constructions and distinguish resolved reset delegation")
+        val source = read_file_text_result(pilot_path).unwrap()
+        val report = source_queue_writers_from_source_v1(source, pilot_path, pilot_target).unwrap()
+        expect(report).to_contain("formal_status=NOT_CHECKED")
+        expect(report).to_contain("coverage=partial-owner-module-public-boundary")
+        expect(report).to_contain("source_hash=" + sha256_text(source))
+        expect(report).to_contain("target=" + pilot_target)
+        expect(pilot_writer_row(report, "queue_ctrl_init_v1")).to_contain("|constructs=1|")
+        expect(pilot_writer_row(report, "queue_ctrl_apply_cmd_v1")).to_contain("|constructs=3|spreads=1|")
+        expect(pilot_writer_row(report, "queue_ctrl_reset_v1")).to_contain("|constructs=1|")
+        expect(pilot_writer_row(report, "queue_ctrl_force_abort_reset_v1")).to_contain("|constructs=1|")
+        expect(pilot_writer_row(report, "queue_ctrl_invariant_ok_v1")).to_equal("")
+        if report.contains("call_inventory=resolved"):
+            expect(report).to_contain("mir_store_setfield_storeglobal_count=")
+            var reset_edge = false
+            for line in report.split("\n"):
+                if line.starts_with("delegates=queue_ctrl_apply_cmd_v1@") and line.contains("->queue_ctrl_reset_v1@"):
+                    reset_edge = true
+            expect(reset_edge).to_be(true)
+        else:
+            expect(report).to_contain("call_inventory=unavailable")
+            expect(report.contains("mir_store_setfield_storeglobal_count=")).to_be(false)
+            expect(report.contains("delegates=")).to_be(false)
+
+    it "rebinds source identity and discovers a newly added typed pending-count assignment":
+        step("keep a real new writer distinct from constructor observations")
+        val source = read_file_text_result(pilot_path).unwrap()
+        val mutant = source + "\nfn writer_mutant(q: QueueCtrlV1) -> QueueCtrlV1:\n    var next: QueueCtrlV1 = q\n    next.pending_count = 9\n    next\n"
+        val report = source_queue_writers_from_source_v1(mutant, pilot_path, pilot_target).unwrap()
+        expect(report).to_contain("source_hash=" + sha256_text(mutant))
+        expect(report.contains("source_hash=" + sha256_text(source))).to_be(false)
+        expect(report).to_contain("formal_status=NOT_CHECKED")
+        expect(pilot_writer_row(report, "writer_mutant")).to_contain("|constructs=0|spreads=0|typed_assignments=1")
