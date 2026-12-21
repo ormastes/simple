@@ -7,18 +7,46 @@ const path = require('node:path');
 const test = require('node:test');
 const { execFileSync } = require('node:child_process');
 const { gitEnvironment } = require('./git-input-verifier.cjs');
-const { phase3Origin, verifyTerminalTrace, writeTerminal, verifyExpectedSnapshot, verifyInputIndex, verifyX64Pe } = require('./run-windows-p4-producer-witness.cjs');
+const { phase3Origin, verifyTerminalTrace, writeTerminal, verifyExpectedSnapshot, verifyInputIndex, verifyX64Pe, processEnvironment } = require('./run-windows-p4-producer-witness.cjs');
+
+test('strips STAGE3_* and LLVM_* environment overrides while preserving MSVC developer vars', () => {
+    const cleaned = processEnvironment({
+        PATH: 'C:\\Windows\\System32',
+        VSCMD_ARG_TGT_ARCH: 'x64',
+        STAGE3_SIMULATE_HOST: 'linux-x86_64',
+        STAGE3_POLICY_SDN: 'C:\\fake.sdn',
+        LLVM_PREFIX: 'C:\\evil-llvm',
+        LLVM_SYS_231_PREFIX: 'C:\\evil-llvm-sys',
+        SIMPLE_CC: 'C:\\evil-cc.exe',
+        BOOTSTRAP_STAGE3_FACADE_PATH: 'C:\\evil.shs',
+    });
+    assert.equal(cleaned.PATH, 'C:\\Windows\\System32');
+    assert.equal(cleaned.VSCMD_ARG_TGT_ARCH, 'x64');
+    for (const blocked of ['STAGE3_SIMULATE_HOST', 'STAGE3_POLICY_SDN', 'LLVM_PREFIX', 'LLVM_SYS_231_PREFIX',
+        'SIMPLE_CC', 'BOOTSTRAP_STAGE3_FACADE_PATH']) {
+        assert.equal(blocked in cleaned, false, blocked + ' must be stripped');
+    }
+});
 
 test('rejects missing, out-of-order and unsuccessful stock P4 terminal traces', () => {
     const rows = ['[build-phase3-phase4] build-mode=file (stock)',
+        '=== [P4a] PASS (G-P4A-DYN-SPY-SANITY) ===',
         '=== [P4b:cli-release] Building Stage 4 Release CLI (/c/bin/simple.exe) ===',
         '=== [P4b:simple_test_runner] Building Stage 5 tool (/c/essentials/simple_test_runner.exe) ===',
         '=== [P4b:simple_build_runner] Building Stage 5 tool (/c/essentials/simple_build_runner.exe) ===',
         '=== [P4b] PASS ===', '=== [P4] PASS ==='];
     verifyTerminalTrace(rows.join('\r\n'));
-    for (const broken of [rows.slice(0, -1), rows.filter((_, i) => i !== 2),
-        [...rows, 'failure after stale PASS'], [rows[0], rows[1], rows[3], rows[2], ...rows.slice(4)],
-        ['build-mode=shard', ...rows.slice(1)], [rows[0], rows[1], ...rows.slice(1)]]) {
+    for (const broken of [
+        rows.slice(0, -1),
+        rows.filter((_, i) => i !== 1),
+        rows.filter((_, i) => i !== 3),
+        [...rows, 'failure after stale PASS'],
+        [rows[0], rows[2], rows[1], ...rows.slice(3)],
+        [rows[0], rows[1], rows[2], rows[4], rows[3], ...rows.slice(5)],
+        [rows[0], rows[1], rows[2].replace(') ===', ' ==='), ...rows.slice(3)],
+        ['build-mode=shard', ...rows.slice(1)],
+        [rows[0], rows[1], rows[2], ...rows.slice(2)],
+    ]) {
         assert.throws(() => verifyTerminalTrace(broken.join('\n')), /terminal producer evidence|finish ordinary file mode/);
     }
 });
@@ -48,7 +76,9 @@ test('publishes a witness without overwriting previous evidence or creating PHAS
         fs.rmdirSync(root);
     });
     writeTerminal(file, { status: 'original' });
+    assert.equal(fs.existsSync(file + '.new'), false);
     assert.throws(() => writeTerminal(file, { status: 'replacement' }), { code: 'EEXIST' });
+    assert.equal(fs.existsSync(file + '.new'), false);
     assert.equal(fs.readFileSync(file, 'utf8'), 'status: "original"\n');
     assert.equal(fs.existsSync(path.join(root, 'PHASE')), false);
 });
@@ -77,23 +107,33 @@ test('refuses real Git ignored source and hidden tracked build inputs', t => {
         { env, encoding: 'utf8' });
     git(['init', '-q']);
     fs.mkdirSync(path.join(root, 'src/app'), { recursive: true });
+    fs.mkdirSync(path.join(root, 'scripts/check'), { recursive: true });
     const tracked = 'src/app/tracked.spl';
     const ignored = 'src/app/private.spl';
-    fs.writeFileSync(path.join(root, '.gitignore'), ignored + '\n');
+    const ignoredScript = 'scripts/check/override.shs';
+    fs.writeFileSync(path.join(root, '.gitignore'), ignored + '\n' + ignoredScript + '\n');
     fs.writeFileSync(path.join(root, tracked), 'tracked\n');
     git(['add', '.gitignore', tracked]);
     git(['-c', 'user.name=Contract Fixture', '-c', 'user.email=fixture@example.invalid',
         '-c', 'commit.gpgSign=false', 'commit', '-qm', 'Fixture']);
     verifyInputIndex(git);
     fs.writeFileSync(path.join(root, ignored), 'ignored\n');
-    assert.throws(() => verifyInputIndex(git), /ignored source.*private\.spl/);
+    assert.throws(() => verifyInputIndex(git), /ignored source or build input.*private\.spl/);
     fs.unlinkSync(path.join(root, ignored));
+    fs.writeFileSync(path.join(root, ignoredScript), '#!/bin/sh\n');
+    assert.throws(() => verifyInputIndex(git), /ignored source or build input.*override\.shs/);
+    fs.unlinkSync(path.join(root, ignoredScript));
     git(['update-index', '--skip-worktree', tracked]);
     fs.writeFileSync(path.join(root, tracked), 'changed\n');
-    assert.throws(() => verifyInputIndex(git), /skipped or assumed-unchanged build input/);
+    assert.throws(() => verifyInputIndex(git), /missing, skipped, uncached or assumed-unchanged build input/);
     git(['update-index', '--no-skip-worktree', tracked]);
     git(['update-index', '--assume-unchanged', tracked]);
-    assert.throws(() => verifyInputIndex(git), /skipped or assumed-unchanged build input/);
+    assert.throws(() => verifyInputIndex(git), /missing, skipped, uncached or assumed-unchanged build input/);
+    assert.throws(() => verifyInputIndex(() => 'M ' + tracked + '\0'), /missing, skipped, uncached or assumed-unchanged build input/);
+    assert.throws(() => verifyInputIndex(() => 'R ' + tracked + '\0'), /missing, skipped, uncached or assumed-unchanged build input/);
+    assert.throws(() => verifyInputIndex(() => 'C ' + tracked + '\0'), /missing, skipped, uncached or assumed-unchanged build input/);
+    assert.throws(() => verifyInputIndex(() => 'K ' + tracked + '\0'), /missing, skipped, uncached or assumed-unchanged build input/);
+    assert.throws(() => verifyInputIndex(() => '? ' + tracked + '\0'), /missing, skipped, uncached or assumed-unchanged build input/);
 });
 
 test('requires the stock products to be Windows x64 PE32+ executables', t => {
@@ -110,9 +150,17 @@ test('requires the stock products to be Windows x64 PE32+ executables', t => {
     bytes.writeUInt16LE(0x8664, 132);
     bytes.writeUInt16LE(1, 134);
     bytes.writeUInt16LE(2, 148);
+    bytes.writeUInt16LE(0x0002, 150);
     bytes.writeUInt16LE(0x20b, 152);
     fs.writeFileSync(file, bytes);
     verifyX64Pe(file);
+    bytes.writeUInt16LE(0x2002, 150);
+    fs.writeFileSync(file, bytes);
+    assert.throws(() => verifyX64Pe(file), /not a Windows x64 PE/);
+    bytes.writeUInt16LE(0x0000, 150);
+    fs.writeFileSync(file, bytes);
+    assert.throws(() => verifyX64Pe(file), /not a Windows x64 PE/);
+    bytes.writeUInt16LE(0x0002, 150);
     bytes.writeUInt16LE(0xaa64, 132);
     fs.writeFileSync(file, bytes);
     assert.throws(() => verifyX64Pe(file), /not a Windows x64 PE/);

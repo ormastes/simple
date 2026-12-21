@@ -56,11 +56,11 @@ function privateSibling(parent, roots) {
     return fs.mkdtempSync(path.join(parent, 'windows-p4-producer.'));
 }
 
-function processEnvironment() {
+function processEnvironment(sourceEnv = process.env) {
     const env = {};
-    for (const [name, value] of Object.entries(process.env)) {
+    for (const [name, value] of Object.entries(sourceEnv)) {
         const key = name.toUpperCase();
-        if (!/^(SIMPLE_|BOOTSTRAP_|NODE_|BASH_ENV$|BASH_FUNC_|ENV$|BASHOPTS$|SHELLOPTS$|PERL5OPT$|PERL5LIB$|PERLLIB$|CDPATH$|CLANG_CONFIG_|CPATH$|C_INCLUDE_PATH$|CPLUS_INCLUDE_PATH$|OBJC_INCLUDE_PATH$|COMPILER_PATH$|GCC_EXEC_PREFIX$|SDKROOT$|LIBRARY_PATH$|CFLAGS$|CPPFLAGS$|LDFLAGS$|MSYS2_ARG_CONV_EXCL$|MSYS2_ENV_CONV_EXCL$|CL$|_CL_$|CC$|CXX$|LINK$|_LINK_$)/.test(key)
+        if (!/^(SIMPLE_|BOOTSTRAP_|NODE_|STAGE3_|LLVM_|BASH_ENV$|BASH_FUNC_|ENV$|BASHOPTS$|SHELLOPTS$|PERL5OPT$|PERL5LIB$|PERLLIB$|CDPATH$|CLANG_CONFIG_|CPATH$|C_INCLUDE_PATH$|CPLUS_INCLUDE_PATH$|OBJC_INCLUDE_PATH$|COMPILER_PATH$|GCC_EXEC_PREFIX$|SDKROOT$|LIBRARY_PATH$|CFLAGS$|CPPFLAGS$|LDFLAGS$|MSYS2_ARG_CONV_EXCL$|MSYS2_ENV_CONV_EXCL$|CL$|_CL_$|CC$|CXX$|LINK$|_LINK_$)/.test(key)
             && !/^(GIT_|GIT$)/.test(key)) env[key] = value;
     }
     return env;
@@ -99,11 +99,13 @@ function inventory(root, under = '') {
 
 function verifyInputIndex(gitRun, scope = sourceScopes) {
     const tracked = gitRun(['ls-files', '-v', '-z', '--', ...scope]).split('\0').filter(Boolean);
-    const skipped = tracked.find(entry => /^[Sa-z] /.test(entry));
-    demand(tracked.length > 0 && !skipped, 'missing, skipped or assumed-unchanged build input: ' + (skipped ?? 'empty index'));
+    const bad = tracked.find(entry => !/^H /.test(entry));
+    demand(tracked.length > 0 && !bad, 'missing, skipped, uncached or assumed-unchanged build input: ' + (bad ?? 'empty index'));
     const ignored = gitRun(['ls-files', '--others', '--ignored', '--exclude-standard', '-z', '--',
-        ...scope]).split('\0').find(entry => /\.(?:spl|c|cc|cpp|cxx|h|hh|hpp|sdn)$/i.test(entry));
-    demand(!ignored, 'ignored source outside the reviewed checkout: ' + ignored);
+        ...scope]).split('\0').filter(Boolean).find(entry =>
+            /^(?:scripts|config|test\/04_smoke)\//.test(entry)
+            || /\.(?:spl|c|cc|cpp|cxx|h|hh|hpp|sdn|shs|sh|pl|cjs|js|mjs|smf|o|obj|lib|a|dll|exe|pdb)$/i.test(entry));
+    demand(!ignored, 'ignored source or build input outside the reviewed checkout: ' + ignored);
 }
 
 function verifyExpectedSnapshot(observed, expected) {
@@ -129,16 +131,22 @@ function phase3Origin(content, expected) {
 
 function verifyTerminalTrace(log) {
     const lines = log.trimEnd().split(/\r?\n/);
-    const stages = ['[P4b:cli-release] Building Stage 4 Release CLI (',
+    const stages = [
+        '[P4a] PASS (G-P4A-DYN-SPY-SANITY)',
+        '[P4b:cli-release] Building Stage 4 Release CLI (',
         '[P4b:simple_test_runner] Building Stage 5 tool (',
-        '[P4b:simple_build_runner] Building Stage 5 tool (', '[P4b] PASS', '[P4] PASS'];
+        '[P4b:simple_build_runner] Building Stage 5 tool (',
+        '[P4b] PASS',
+        '[P4] PASS',
+    ];
     let previous = -1;
     for (const stage of stages) {
         const matching = [];
         lines.forEach((line, index) => {
-            if (stage.endsWith('(') ? line.startsWith('=== ' + stage) : line === '=== ' + stage + ' ===') {
-                matching.push(index);
-            }
+            const matched = stage.endsWith('(')
+                ? line.startsWith('=== ' + stage) && line.endsWith(') ===')
+                : line === '=== ' + stage + ' ===';
+            if (matched) matching.push(index);
         });
         demand(matching.length === 1 && matching[0] > previous, 'missing ordered terminal producer evidence: ' + stage);
         previous = matching[0];
@@ -159,7 +167,8 @@ function verifyX64Pe(file) {
         demand(offset >= dos.length && offset <= size - pe.length
             && fs.readSync(fd, pe, 0, pe.length, offset) === pe.length
             && pe.readUInt32LE(0) === 0x4550 && pe.readUInt16LE(4) === 0x8664
-            && pe.readUInt16LE(6) > 0 && pe.readUInt16LE(20) >= 2 && pe.readUInt16LE(24) === 0x20b,
+            && pe.readUInt16LE(6) > 0 && pe.readUInt16LE(20) >= 2
+            && (pe.readUInt16LE(22) & 0x2002) === 0x0002 && pe.readUInt16LE(24) === 0x20b,
         'not a Windows x64 PE executable: ' + file);
     } finally {
         fs.closeSync(fd);
@@ -176,14 +185,21 @@ function writeTerminal(file, fields) {
     const temporary = file + '.new';
     const fd = fs.openSync(temporary, 'wx');
     try {
-        fs.writeFileSync(fd, Object.entries(fields).map(([key, value]) =>
-            key + ': ' + JSON.stringify(value)).join('\n') + '\n');
-        fs.fsyncSync(fd);
+        try {
+            fs.writeFileSync(fd, Object.entries(fields).map(([key, value]) =>
+                key + ': ' + JSON.stringify(value)).join('\n') + '\n');
+            fs.fsyncSync(fd);
+        } finally {
+            fs.closeSync(fd);
+        }
+        fs.linkSync(temporary, file);
     } finally {
-        fs.closeSync(fd);
+        try {
+            fs.unlinkSync(temporary);
+        } catch (error) {
+            if (error.code !== 'ENOENT') throw error;
+        }
     }
-    fs.linkSync(temporary, file);
-    fs.unlinkSync(temporary);
 }
 
 function witness(config) {
@@ -265,8 +281,25 @@ function witness(config) {
         verifyInputIndex(args => gitRun(checkout, args));
         verifyInputIndex(args => gitRun(spipe, args), ['.']);
         gitInput.verifyGitInputs({ checkout, revision: config.source, git, gitSha256, requireHead: true,
-            inventory: [script, facade, 'scripts/check/lib/bootstrap-stage3/command-snapshot.shs',
-                'src/app/cli/main.spl', 'src/app/test_runner_new/main.spl', 'src/app/buildrunner/main.spl'] });
+            inventory: [
+                script,
+                facade,
+                'scripts/check/lib/bootstrap-stage3/authority.shs',
+                'scripts/check/lib/bootstrap-stage3/command-snapshot.shs',
+                'scripts/check/lib/bootstrap-stage3/sanity.shs',
+                'scripts/check/lib/bootstrap-stage3/manifest-write.shs',
+                'scripts/check/lib/bootstrap-stage3/manifest-verify.shs',
+                'scripts/check/lib/bootstrap-stage3/self-test.shs',
+                'scripts/bootstrap/stage3-native-host-link-policy.shs',
+                'scripts/bootstrap/stage3-native-host-link-policy.sdn',
+                'scripts/bootstrap/lib/run-timeout.shs',
+                'scripts/check/check-slim-core-acceptance.shs',
+                'scripts/lib/host.shs',
+                'test/04_smoke/bootstrap_hello_world.spl',
+                'src/app/cli/main.spl',
+                'src/app/test_runner_new/main.spl',
+                'src/app/buildrunner/main.spl',
+            ] });
     }
     verifyCheckout();
     const runtimeInputs = inventory(runtime);
@@ -400,7 +433,7 @@ function main(argv) {
     witness(values);
 }
 
-module.exports = { phase3Origin, verifyTerminalTrace, writeTerminal, verifyExpectedSnapshot, verifyInputIndex, verifyX64Pe };
+module.exports = { phase3Origin, verifyTerminalTrace, writeTerminal, verifyExpectedSnapshot, verifyInputIndex, verifyX64Pe, processEnvironment };
 
 if (require.main === module) {
     try {
