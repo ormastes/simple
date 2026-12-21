@@ -330,6 +330,7 @@ parse_lane_counts() {
             # Explicit doctest lanes have their own summaries. A generic
             # Results line can be green even when the requested lane never ran.
             _plc_counts=$(awk -F '[,[:space:]]+' -v lane="$_plc_lane" '
+                { sub(/\r$/, "") }
                 lane == "md" && /^SDoctest Results[ :(]/ {
                     seen++
                     if ($0 ~ /^SDoctest Results: [0-9]+ total, [0-9]+ passed, [0-9]+ failed, [0-9]+ skipped, [0-9]+ errors$/) {
@@ -339,7 +340,7 @@ parse_lane_counts() {
                 (lane == "md" && /^Sdoctest:[[:space:]]*[0-9]/) ||
                 (lane == "comment" && /^SPL Doctest:[[:space:]]*[0-9]/) {
                     seen++
-                    if ($0 ~ /:[[:space:]]+[0-9]+ passed, [0-9]+ failed, [0-9]+ skipped$/) {
+                    if (index($0, "\r") == 0 && $0 ~ /:[[:space:]]+[0-9]+ passed, [0-9]+ failed, [0-9]+ skipped$/) {
                         offset=(lane == "comment" ? 1 : 0)
                         pass=$(2+offset); fail=$(4+offset); skip=$(6+offset)
                         total=pass+fail+skip; errors=0; valid=1
@@ -780,6 +781,7 @@ verify_reference_examples() {
     [ -r "$_vre_manifest" ] && [ -r "$_vre_log" ] || return 2
     LC_ALL=C awk -F '"' -v path="$_vre_path" -v passed="$_vre_passed" '
         function digest(value) { return length(value) == 64 && value ~ /^[0-9a-f]+$/ }
+        { sub(/\r$/, "") }
         FILENAME == ARGV[1] {
             if (/^#/ || /^$/) next
             if ($0 == "examples |path, id, payload_sha256|") {
@@ -1420,6 +1422,13 @@ if [ -n "${MOCK_FAIL_PATTERN:-}" ]; then
     esac
 fi
 echo "MOCK_OK:$*"
+mock_doctest_line() {
+    if [ "${MOCK_DOCTEST_EOL:-lf}" = crlf ]; then
+        printf '%s\r\n' "$1"
+    else
+        printf '%s\n' "$1"
+    fi
+}
 case "$*" in
     *--sdoctest*)
         case "${3:-}" in
@@ -1434,11 +1443,12 @@ case "$*" in
                 _mock_zero=0000000000000000000000000000000000000000000000000000000000000000
                 _mock_record="sdoctest_reviewed: [\"$3\", \"example-fixture\", \"$_mock_zero\", \"$_mock_zero\"]"
                 case "${MOCK_REFERENCE_RECEIPT_MODE:-valid}" in
-                    valid) printf '%s\n' "$_mock_record" ;;
+                    valid) mock_doctest_line "$_mock_record" ;;
                     missing) ;;
                     duplicate) printf '%s\n' "$_mock_record" "$_mock_record" ;;
                     stale) printf '%s\n' "$_mock_record" | sed 's/0000/1111/' ;;
                     wrong-path) printf '%s\n' "$_mock_record" | sed 's@doc/07_guide/@elsewhere/@' ;;
+                    interior-cr) printf '%s\r]\r\n' "${_mock_record%]}" ;;
                 esac
                 if [ "${MOCK_DIRTY_PAGE:-}" = "$3" ]; then echo "changed" >> "$3"; fi
                 MOCK_MD_SUMMARY=reference
@@ -1447,7 +1457,7 @@ case "$*" in
         esac
         case "${MOCK_MD_SUMMARY:-valid}" in
             valid) echo 'SDoctest Results: 12 total, 11 passed, 0 failed, 1 skipped, 0 errors' ;;
-            reference) echo 'SDoctest Results: 2 total, 1 passed, 0 failed, 1 skipped, 0 errors' ;;
+            reference) mock_doctest_line 'SDoctest Results: 2 total, 1 passed, 0 failed, 1 skipped, 0 errors' ;;
             reference-extra) echo 'SDoctest Results: 3 total, 2 passed, 0 failed, 1 skipped, 0 errors' ;;
             compact) echo 'Sdoctest: 11 passed, 0 failed, 1 skipped' ;;
             missing) echo 'Results: 12 total, 12 passed, 0 failed' ;;
@@ -1457,8 +1467,13 @@ case "$*" in
             accepted) echo 'SDoctest Results (fail-as-success): 12 total, 12 passed, 0 failed, 1 accepted, 0 skipped, 0 errors' ;;
             inconsistent) echo 'SDoctest Results: 12 total, 9 passed, 0 failed, 1 skipped, 0 errors' ;;
             duplicate) printf '%s\n' 'Sdoctest: 1 passed, 0 failed, 0 skipped' 'Sdoctest: 1 passed, 0 failed, 0 skipped' ;;
+            interior-cr) printf 'SDoctest Results: 12 total, 11 passed, 0 failed, 1 skipped, 0 err\rors\r\n' ;;
         esac ;;
-    *--spl-doctest*) echo 'SPL Doctest: 7 passed, 0 failed, 2 skipped' ;;
+    *--spl-doctest*)
+        case "${MOCK_COMMENT_SUMMARY:-valid}" in
+            interior-cr) printf 'SPL Doctest:\r 7 passed, 0 failed, 2 skipped\r\n' ;;
+            *) mock_doctest_line 'SPL Doctest: 7 passed, 0 failed, 2 skipped' ;;
+        esac ;;
     *test/01_unit*)
         echo 'Files:   2 discovered, 2 executed'
         echo 'Results: 13 total, 13 passed, 0 failed' ;;
@@ -1665,7 +1680,13 @@ EOF
         st_expect_grep "reference-no-delegate-$_st_page" "$_st_ref_out/md-${_st_page##*/}.log" \
             "MOCK_NO_BOOTSTRAP_DELEGATE:1"
     done
-    for _st_receipt_mode in missing duplicate stale wrong-path; do
+    st_expect_rc "reference-crlf-records" 0 env MOCK_DOCTEST_EOL=crlf "$@" --lane md
+    st_expect_grep "reference-crlf-pass-count" "$_st_summary_path" "passed: 3"
+    _st_crlf_inventory="$_st_dir/reference-crlf.sdn"
+    awk '{ printf "%s\r\n", $0 }' "$_st_ref_root/config/traceability/language-reference-examples.sdn" > "$_st_crlf_inventory"
+    st_expect_rc "reference-crlf-inventory" 0 verify_reference_examples "$_st_crlf_inventory" \
+        doc/07_guide/language/syntax.md "$_st_ref_out/md-syntax.log" 1
+    for _st_receipt_mode in missing duplicate stale wrong-path interior-cr; do
         st_expect_rc "reference-receipt-$_st_receipt_mode" 1 env \
             MOCK_REFERENCE_RECEIPT_MODE="$_st_receipt_mode" "$@" --lane md
         st_expect_grep "reference-receipt-$_st_receipt_mode-diagnostic" "$_st_dir/last.err" \
@@ -1688,10 +1709,18 @@ EOF
     st_expect_grep "reference-dirty-actual-count" "$_st_summary_path" "executed: 3"
 
     st_expect_rc "live-md-compact-summary" 0 env MOCK_MD_SUMMARY=compact sh "$_st_self" --lane md --compiler "$_st_dir/p4_pkg/bin/simple" --root "$_st_dir/repo_no_00" --results-dir "$_st_dir/out_compact"
-    for _st_summary in missing empty all-skipped error accepted inconsistent duplicate; do
+    for _st_summary in missing empty all-skipped error accepted inconsistent duplicate interior-cr; do
         st_expect_rc "reject-md-$_st_summary" 1 env MOCK_MD_SUMMARY="$_st_summary" sh "$_st_self" --lane md --compiler "$_st_dir/p4_pkg/bin/simple" --root "$_st_dir/repo_no_00" --results-dir "$_st_dir/out_$_st_summary"
         st_expect_grep "receipt-md-$_st_summary" "$_st_dir/out_$_st_summary/md.sdn" "status: fail"
     done
+
+    st_expect_rc "live-comment-crlf-summary" 0 env MOCK_DOCTEST_EOL=crlf \
+        sh "$_st_self" --lane comment --compiler "$_st_dir/p4_pkg/bin/simple" \
+        --root "$_st_dir/repo_no_00" --results-dir "$_st_dir/out_comment_crlf"
+    st_expect_grep "live-comment-crlf-count" "$_st_dir/out_comment_crlf/comment.sdn" "executed: 7"
+    st_expect_rc "reject-comment-interior-cr-summary" 1 env MOCK_COMMENT_SUMMARY=interior-cr \
+        sh "$_st_self" --lane comment --compiler "$_st_dir/p4_pkg/bin/simple" \
+        --root "$_st_dir/repo_no_00" --results-dir "$_st_dir/out_comment_interior_cr"
 
     st_expect_rc "live-fail-comment" 1 env MOCK_FAIL_PATTERN="--spl-doctest" sh "$_st_self" --lane all --compiler "$_st_dir/p4_pkg/bin/simple" --mode interpreter --root "$_st_dir/repo_no_00" --results-dir "$_st_dir/out_live_fail"
     st_expect_grep "live-fail-summary-status" "$_st_dir/out_live_fail/whole-test-lanes.sdn" "status: fail"
