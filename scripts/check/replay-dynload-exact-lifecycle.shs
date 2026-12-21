@@ -13,9 +13,36 @@ case $source_commit in ''|*[!0-9a-f]*) fail 'source commit must be a full lower-
 
 unset HOST_SHS_LOADED SIMPLE_HOST_OS SIMPLE_HOST_ARCH SIMPLE_HOST_FIXTURE \
     SIMPLE_HOST_FIXTURE_UNAME_S SIMPLE_HOST_FIXTURE_UNAME_M SIMPLE_HOST_FIXTURE_UNAME_P \
-    SIMPLE_HOST_FIXTURE_MSYSTEM SIMPLE_HOST_FIXTURE_HAVE _host_cached_live_os
+    SIMPLE_HOST_FIXTURE_MSYSTEM SIMPLE_HOST_FIXTURE_HAVE _host_cached_live_os _host_dry
 . "$repo/scripts/lib/host.shs"
 [ "$(host_os)" = linux ] || fail 'Linux with procfs is required'
+
+write_checksums() {
+    # Keep the two-space separator and escape record paths for checksum checkers.
+    checksum_newline='
+'
+    checksum_cr=$(printf '\r')
+    for checksum_file do
+        checksum=$(host_sha256_file "$checksum_file") || return "$?"
+        case $checksum_file in
+            *\\*|*"$checksum_newline"*|*"$checksum_cr"*)
+                printf '%s.' "$checksum_file" | awk -v checksum="$checksum" '
+                    NR > 1 { path = path "\\n" }
+                    {
+                        for (i = 1; i <= length($0); i++) {
+                            char = substr($0, i, 1)
+                            if (char == "\\") path = path "\\\\"
+                            else if (char == "\r") path = path "\\r"
+                            else path = path char
+                        }
+                    }
+                    END { printf "\\%s  %s\n", checksum, substr(path, 1, length(path) - 1) }
+                ' || return "$?"
+                ;;
+            *) printf '%s  %s\n' "$checksum" "$checksum_file" || return "$?" ;;
+        esac
+    done
+}
 
 clang=/usr/lib/llvm-18/bin/clang
 linker=/usr/bin/ld
@@ -48,7 +75,7 @@ tar -xf "$base/source.tar" -C "$source"
     printf 'fixture_commit=%s\nhost_kernel=%s\nhost_arch=%s\n' "$fixture_commit" "$(host_kernel)" "$(host_arch)"
     "$clang" --version
     "$linker" --version | head -n 1
-    sha256sum "$base/source.tar" "$base/source-blobs.txt" "$base/provider.c" "$base/lifecycle.c" \
+    write_checksums "$base/source.tar" "$base/source-blobs.txt" "$base/provider.c" "$base/lifecycle.c" \
         "$repo/scripts/check/replay-dynload-exact-lifecycle.shs" "$clang" "$linker" /usr/bin/timeout /usr/bin/time
 } > "$base/inputs.txt"
 
@@ -75,8 +102,8 @@ cd "$source"
     set +x
 } > "$base/build.log" 2>&1
 
-pin_a=$(sha256sum "$out/provider-a.so" | cut -d ' ' -f 1)
-pin_b=$(sha256sum "$out/provider-b.so" | cut -d ' ' -f 1)
+pin_a=$(host_sha256_file "$out/provider-a.so")
+pin_b=$(host_sha256_file "$out/provider-b.so")
 test "$pin_a" != "$pin_b"
 status=0
 /usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C \
@@ -84,7 +111,7 @@ status=0
     /usr/bin/timeout 15s "$out/lifecycle" "$out/provider-a.so" "$pin_a" "$out/provider-b.so" "$pin_b" \
     > "$base/run.stdout" 2> "$base/run.stderr" || status=$?
 printf '%s\n' "$status" > "$base/run.status"
-sha256sum "$out/provider-a.so" "$out/provider-b.so" "$out/lifecycle" "$base/build.log" \
+write_checksums "$out/provider-a.so" "$out/provider-b.so" "$out/lifecycle" "$base/build.log" \
     "$base/run.stdout" "$base/run.stderr" "$base/run.status" "$base/run.time" > "$base/outputs.sha256"
 test "$status" -eq 0
 test ! -s "$base/run.stderr"
