@@ -72,35 +72,42 @@ impl Point:
 
 ### Validated Constructor
 
-Return `Option` or `Result` when construction can fail:
+Return `Option` or `Result` when construction can fail. This example checks that the factory accepts ages 0 through 150 and returns `nil` outside that range.
 
-```simple
+```simple:tag=example-validated-constructor
 struct Age:
     value: i64
 
 impl Age:
-    fn new(value: i64) -> Option<Age>:
+    static fn new(value: i64) -> Option<Age>:
         if value >= 0 and value <= 150:
-            return Some(Age(value))
+            return Some(Age(value: value))
         return nil
 
-match Age.new(25):
-    Some(age): print "Valid: {age.value}"
-    None: print "Invalid age"
+fn age_or_invalid(age: Option<Age>) -> i64:
+    match age:
+        case Some(valid): valid.value
+        case nil: -1
+
+assert(age_or_invalid(Age.new(25)) == 25)
+assert(age_or_invalid(Age.new(0)) == 0)
+assert(age_or_invalid(Age.new(150)) == 150)
+assert(age_or_invalid(Age.new(-1)) == -1)
+assert(age_or_invalid(Age.new(151)) == -1)
 ```
 
 ### Builder Pattern
 
-Use fluent setters for types with many optional parameters:
+Use fluent setters for types with many optional parameters. Start from defaults and pass the configuration returned by one setter to the next.
 
-```simple
+```simple:tag=example-config-builder
 struct Config:
     host: text
     port: i64
     timeout: i64
 
 impl Config:
-    fn default() -> Config:
+    static fn default() -> Config:
         return Config(host: "localhost", port: 8080, timeout: 30)
 
     me with_host(host: text) -> Config:
@@ -111,9 +118,12 @@ impl Config:
         self.port = port
         return self
 
-val cfg = Config.default()
-    .with_host("example.com")
-    .with_port(9000)
+var defaults = Config.default()
+var host_set = defaults.with_host("example.com")
+val cfg = host_set.with_port(9000)
+assert(cfg.host == "example.com")
+assert(cfg.port == 9000)
+assert(cfg.timeout == 30)
 ```
 
 ### Constructor Decision Guide
@@ -534,19 +544,21 @@ if a.has(2):
 
 ## Generic Types
 
-```simple
+```simple:tag=example-generic-container
 struct Container<T>:
     value: T
 
-impl<T> Container<T>:
-    static fn new(value: T) -> Container<T>:
+impl Container<T>:
+    static fn of(value: T) -> Container<T>:
         return Container(value: value)
 
     fn get() -> T:
         return self.value
 
-val int_box = Container.new(42)      # T inferred as i64
-val str_box = Container.new("hello") # T inferred as text
+val int_box = Container.of(42)      # T inferred as i64
+val str_box = Container.of("hello") # T inferred as text
+assert(int_box.get() == 42)
+assert(str_box.get() == "hello")
 ```
 
 Use angle brackets `<>` for generic type parameters. Use `[]` for array types
@@ -562,14 +574,23 @@ Option<text>                         # Correct
 
 ## Enums and Variants
 
-```simple
+```simple:tag=example-enum-and-option-variants
 enum Color:
     Red
     Green
     Blue
 
-val opt = Some(42)
-val none = nil
+fn color_name(color: Color) -> text:
+    match color:
+        case Color.Red: "red"
+        case Color.Green: "green"
+        case Color.Blue: "blue"
+
+val present: Option<i64> = Some(42)
+val absent: Option<i64> = nil
+assert(color_name(Color.Green) == "green")
+assert((present ?? 0) == 42)
+assert((absent ?? 0) == 0)
 ```
 
 ---
