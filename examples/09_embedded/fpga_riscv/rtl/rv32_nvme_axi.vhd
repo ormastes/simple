@@ -99,7 +99,7 @@ architecture rtl of rv32_nvme_axi is
   signal cc_q, aqa_q : std_logic_vector(31 downto 0) := (others => '0');
   signal asq_lo_q, asq_hi_q, acq_lo_q, acq_hi_q : std_logic_vector(31 downto 0) := (others => '0');
   signal csts_rdy_q, csts_cfs_q : std_logic := '0';
-  signal intms_q, irq_pending_q : std_logic := '0';
+  signal intms_q, admin_irq_pending_q, io_irq_pending_q : std_logic := '0';
 
   signal io_sq_base_q, io_cq_base_q : std_logic_vector(63 downto 0) := (others => '0');
   signal io_sq_valid_q, io_cq_valid_q : std_logic := '0';
@@ -226,7 +226,7 @@ begin
   s_axi_rvalid  <= rvalid_q;
   s_axi_rresp   <= "00";
   s_axi_rdata   <= rdata_q;
-  irq_o         <= irq_pending_q and not intms_q;
+  irq_o         <= (admin_irq_pending_q or io_irq_pending_q) and not intms_q;
 
   -- The mailbox is a simple level handshake.  COMPLETE and DMA_CMD are
   -- back-pressured while the one outstanding operation is in flight.
@@ -371,7 +371,8 @@ begin
         cc_q <= (others => '0'); aqa_q <= (others => '0');
         asq_lo_q <= (others => '0'); asq_hi_q <= (others => '0');
         acq_lo_q <= (others => '0'); acq_hi_q <= (others => '0');
-        csts_rdy_q <= '0'; csts_cfs_q <= '0'; intms_q <= '0'; irq_pending_q <= '0';
+        csts_rdy_q <= '0'; csts_cfs_q <= '0'; intms_q <= '0';
+        admin_irq_pending_q <= '0'; io_irq_pending_q <= '0';
         io_sq_base_q <= (others => '0'); io_cq_base_q <= (others => '0');
         io_sq_valid_q <= '0'; io_cq_valid_q <= '0';
         admin_sq_depth_q <= to_unsigned(2, 5); admin_cq_depth_q <= to_unsigned(2, 5);
@@ -410,7 +411,8 @@ begin
               cc_q <= merge_word(cc_q, v, write_strb_q);
               if merge_word(cc_q, v, write_strb_q)(0) = '0' then
                 controller_reset := true;
-                csts_rdy_q <= '0'; csts_cfs_q <= '0'; irq_pending_q <= '0';
+                csts_rdy_q <= '0'; csts_cfs_q <= '0';
+                admin_irq_pending_q <= '0'; io_irq_pending_q <= '0';
                 state_q <= S_IDLE; io_sq_valid_q <= '0'; io_cq_valid_q <= '0';
                 admin_sq_head_q <= (others => '0'); admin_sq_tail_q <= (others => '0');
                 admin_cq_head_q <= (others => '0'); admin_cq_tail_q <= (others => '0');
@@ -462,10 +464,10 @@ begin
                   else
                     if dbqid = 0 and unsigned(v(4 downto 0)) < admin_cq_depth_q then
                       admin_cq_head_q <= unsigned(v(4 downto 0));
-                      if unsigned(v(4 downto 0)) = admin_cq_tail_q then irq_pending_q <= '0'; end if;
+                      if unsigned(v(4 downto 0)) = admin_cq_tail_q then admin_irq_pending_q <= '0'; end if;
                     elsif dbqid = 1 and io_cq_valid_q = '1' and unsigned(v(4 downto 0)) < io_cq_depth_q then
                       io_cq_head_q <= unsigned(v(4 downto 0));
-                      if unsigned(v(4 downto 0)) = io_cq_tail_q then irq_pending_q <= '0'; end if;
+                      if unsigned(v(4 downto 0)) = io_cq_tail_q then io_irq_pending_q <= '0'; end if;
                     else csts_cfs_q <= '1'; end if;
                   end if;
                 else csts_cfs_q <= '1'; end if;
@@ -547,15 +549,17 @@ begin
                     end if;
                   end if;
                   if qid_q = '0' then
+                    admin_irq_pending_q <= '1';
                     admin_sq_head_q <= next_index(admin_sq_head_q, admin_sq_depth_q);
                     admin_cq_tail_q <= next_index(admin_cq_tail_q, admin_cq_depth_q);
                     if admin_cq_tail_q = admin_cq_depth_q - 1 then admin_cq_phase_q <= not admin_cq_phase_q; end if;
                   else
+                    io_irq_pending_q <= '1';
                     io_sq_head_q <= next_index(io_sq_head_q, io_sq_depth_q);
                     io_cq_tail_q <= next_index(io_cq_tail_q, io_cq_depth_q);
                     if io_cq_tail_q = io_cq_depth_q - 1 then io_cq_phase_q <= not io_cq_phase_q; end if;
                   end if;
-                  irq_pending_q <= '1'; state_q <= S_IDLE;
+                  state_q <= S_IDLE;
                   if qid_q = '0' and cqe_sq_head_q /= admin_sq_tail_q then
                     fetch_index_q <= (others => '0');
                     dma_addr_q <= std_logic_vector(unsigned(asq_lo_q) + shift_left(resize(cqe_sq_head_q, 32), 6));

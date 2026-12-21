@@ -381,6 +381,40 @@ hashes, and all 256 transport rows and their terminal marker.
 | Replay script | `b8e3d7a5c84b20ae7efb40d2130c03fb1648cbb60eedd941d10520e89f91580c` |
 | Receipt | `324a3773d35449fd1bea6ce892370bc50d0b885f6c7849dfde54db4cd1d1c397` |
 
+### Windows RV32 NVMe I/O queue and masked IRQ simulation
+
+Stock GHDL 5.1.1 mcode (g91725e47f) on Windows x86-64 ran the same directed
+bench and wrapper against the released endpoint and the fix. The released
+endpoint came from `a467eb5f3dc111b195eba32dbba55d11845f65b1`. With the new
+bench and wrapper, that endpoint failed at 3,195 ns with simulator and wrapper
+exit 1 because acknowledging the unchanged admin CQ head cleared a pending
+I/O completion IRQ. The fixed endpoint used measured source commit
+`e84de64de642ab90406c180b2731471dd8cc3e2d`. Run from a fresh checkout with
+GHDL on PATH.
+
+```sh
+NVME_IO_IRQ=1 sh scripts/fpga/ghdl_rv32_nvme_host_axi_mmio.shs
+```
+
+The uncreated I/O queue latched CFS without DMA, mailbox activity or IRQ.
+After reset, the bench created the I/O CQ and SQ with two admin commands,
+then verified the queue 1 mailbox and the exact I/O CQE. INTMS held the IRQ
+low through completion, INTMC revealed it, the unchanged admin head preserved
+it, and acknowledging the I/O CQ head cleared it without reassertion. The
+fixed simulator and wrapper both exited zero at 3,575 ns with 48 accepted
+AR/R and 12 accepted AW/W/B handshakes per respective channel, exact accepted
+SQ/CQ addresses, and the expected completion SQID, SQHD, CID and phase.
+
+The retained source, raw traces and results are under
+`C:/dev/wt/langref-probes/astra-qid1-irq-a467eb5`.
+Receipt SHA-256 is `2d107b08fbdd0987b9298249278424ae5e948b8bc5e7e06d2a9077bb74fb9a4d`
+and manifest SHA-256 is `913f144c201ff84ec0a60389d8116b55faaae4b6c07259db9838fed3b543b4b9`.
+Only the endpoint and host bench pins changed. The preceding release host bench
+already differed from its historical pin. The host model supplied mailbox
+completions. Service firmware, NAND media, PS interrupt delivery and board
+execution require separate evidence.
+
+
 ### Linux RV32 GHDL analysis and conflicting-marker control
 
 At release `f828c1b5db36e990b141d4c958571e755148852c`, GHDL 5.1.1
