@@ -7,7 +7,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
-const { compilerReceipt, sourceAuthority, verifyNandElf, verifyReceipt } = require('../check-nvme-rv32-managed.cjs');
+const { compilerReceipt, sourceAuthority, verifyNandElf, verifyReceipt, DIRECT_PROFILES, directStartupArgs, verifyDirectStartupReceipt } = require('../check-nvme-rv32-managed.cjs');
 
 const OWNER = 'examples/09_embedded/simpleos_nvme_fw/fw_rv32';
 const LINKER = 'examples/09_embedded/fpga_riscv/rtl/nvme_fw_rv32_bram.ld';
@@ -136,4 +136,79 @@ test('compiler receipts are exclusive to the requested entry and exact worker ro
         assert.throws(() => compilerReceipt(log(direct, minimal), requestRoot, direct), /missing fresh/);
     }
     assert.throws(() => compilerReceipt(log(direct), '/wrong/work/root', direct), /missing fresh/);
+});
+
+test('service profiles select distinct owner tasks and exact startup defines', () => {
+    const clang = '/admitted/clang';
+    const input = '/private/work/' + OWNER + '/direct_start.S';
+    const output = '/private/work/firmware-start.o';
+    const { nand, service, 'qemu-host': qemuHost } = DIRECT_PROFILES;
+    assert.deepEqual([nand.task, service.task, qemuHost.task], [
+        'nvme-rv32-nand-direct', 'nvme-rv32-resident-service', 'nvme-rv32-qemu-host',
+    ]);
+    assert.deepEqual([nand.worker, service.worker, qemuHost.worker], ['worker-nand', 'worker-service', 'worker-qemu-host']);
+    const log = profile => Buffer.from('[rv32-direct-startup] ' + JSON.stringify([clang, ...directStartupArgs(profile, input, output)]) + '\n');
+    assert.deepEqual(directStartupArgs(service, input, output).filter(arg => arg.startsWith('-D')), ['-DNVME_RV32_SERVICE=1']);
+    assert.deepEqual(directStartupArgs(qemuHost, input, output).filter(arg => arg.startsWith('-D')),
+        ['-DNVME_RV32_SERVICE=1', '-DNVME_RV32_QEMU_HOST=1']);
+    verifyDirectStartupReceipt(log(service), service, clang);
+    verifyDirectStartupReceipt(log(qemuHost), qemuHost, clang);
+    assert.throws(() => verifyDirectStartupReceipt(log(nand), service, clang), /does not match/);
+    assert.throws(() => verifyDirectStartupReceipt(log(service), qemuHost, clang), /does not match/);
+    assert.throws(() => verifyDirectStartupReceipt(log(qemuHost), service, clang), /does not match/);
+    assert.throws(() => verifyDirectStartupReceipt(log(qemuHost), qemuHost, '/other/clang'), /does not match/);
+    assert.throws(() => verifyDirectStartupReceipt(Buffer.concat([log(service), log(service)]), service, clang), /duplicate/);
+    const wrongSource = Buffer.from(log(service).toString().replace('direct_start.S', 'untrusted.S'));
+    assert.throws(() => verifyDirectStartupReceipt(wrongSource, service, clang), /does not match/);
+});
+
+test('service profile CLI refuses unpinned inputs and self-test simulator switches', () => {
+    const script = path.resolve(__dirname, '..', 'check-nvme-rv32-managed.cjs');
+    const pins = ['compiler', 'tools', 'snapshot', 'ar', 'linker', 'runner', 'writer', 'template', 'clang', 'objcopy',
+        'nm', 'shell', 'sed'].flatMap(key => ['--' + key, 'unused', '--' + key + '-sha', '0'.repeat(64)]);
+    for (const mode of ['qualify-service', 'qualify-qemu-host']) {
+        const missing = spawnSync(process.execPath, [script, mode, ...pins], { encoding: 'utf8' });
+        assert.equal(missing.status, 1);
+        assert.match(missing.stderr, /missing required option --builtins\b/);
+        const simulate = spawnSync(process.execPath, [script, mode, '--simulate'], { encoding: 'utf8' });
+        assert.equal(simulate.status, 1);
+        assert.match(simulate.stderr, /unknown option.*--simulate/i);
+        const source = spawnSync(process.execPath, [script, mode, '--source', 'caller-provided'], { encoding: 'utf8' });
+        assert.equal(source.status, 1);
+        assert.match(source.stderr, /unknown option.*--source/i);
+    }
+    const workerPins = ['compiler', 'tools', 'snapshot', 'ar', 'linker', 'archiver', 'clang', 'objcopy', 'nm', 'builtins']
+        .flatMap(key => ['--' + key, 'unused', '--' + key + '-sha', '0'.repeat(64)]);
+    const worker = spawnSync(process.execPath, [script, 'worker-qemu-host', ...workerPins, '--runtime', 'unused',
+        '--startup-sha', '0'.repeat(64), '--script-sha', '0'.repeat(64), '--source-revision', '0'.repeat(40)],
+    { encoding: 'utf8' });
+    assert.equal(worker.status, 1);
+    assert.match(worker.stderr, /missing required option --source-tree\b/);
+});
+
+test('service profile refuses receipts issued for the other transport', t => {
+    const root = fixture(t);
+    const archive = path.join(root, 'firmware.zip');
+    const receipt = path.join(root, 'receipt.sdn');
+    const bytes = 'unusable receipt control bytes';
+    fs.writeFileSync(archive, bytes);
+    const names = [DIRECT_PROFILES.nand.task, DIRECT_PROFILES.service.task, DIRECT_PROFILES['qemu-host'].task];
+    for (const name of names) {
+        fs.writeFileSync(receipt, [
+            'SIMPLE-BUILD-RESULT-1', name, '1', '0'.repeat(64), 'host',
+            'OK', '0', '', '', '', '1', 'firmware.zip', createHash('sha256').update(bytes).digest('hex'),
+        ].join('\n') + '\n');
+        for (const other of names.filter(task => task !== name)) {
+            assert.throws(() => verifyReceipt(receipt, archive, other), /does not match/);
+        }
+    }
+});
+
+test('service post-link checks reject absent or unmapped service code and NAND state', () => {
+    const elf = syntheticElfForStructureTest();
+    assert.throws(() => verifyNandElf(elf, symbols, true), /nvme_fw_rv32_service_once/);
+    const orphan = Buffer.concat([symbols, Buffer.from('nvme_fw_rv32_service_once T 800000e0 4\n')]);
+    assert.throws(() => verifyNandElf(elf, orphan, true), /not in file-backed/);
+    const readOnly = Buffer.concat([symbols, Buffer.from('nvme_fw_rv32_service_once T 80000020 4\n')]);
+    assert.throws(() => verifyNandElf(elf, readOnly, true), /not in writable mapped/);
 });
