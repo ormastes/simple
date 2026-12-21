@@ -72,9 +72,9 @@ merged_bugdb() {
     _mdb_dir="$(dirname "$1")/db"
     if [ -d "$_mdb_dir" ]; then
         _mb=$(mktemp) || return 1
-        bug_shard_command merged "$1" > "$_mb" || { rm -f "$_mb"; return 1; }
+        bug_shard_command merged "$1" "${2:-}" > "$_mb" || { rm -f "$_mb"; return 1; }
         echo "$_mb"
-    elif [ -e "$_mdb_dir" ] || [ -L "$_mdb_dir" ]; then
+    elif [ -e "$_mdb_dir" ] || [ -L "$_mdb_dir" ] || [ -n "${2:-}" ]; then
         return 1
     else
         echo "$1"
@@ -421,6 +421,7 @@ run_sync() (
     _bugdb_legacy="$_bugdb"
     _bugdb_before=""
     _published_bugdb=""
+    _shard_snapshot=""
     _bug_owner="" _todo_owner=""
     trap '
         sync_unlock "$_todo_owner"
@@ -428,14 +429,22 @@ run_sync() (
         [ -z "$_bugdb" ] || [ "$_bugdb" = "$_bugdb_legacy" ] || rm -f "$_bugdb"
         [ -z "$_bugdb_before" ] || rm -f "$_bugdb_before"
         [ -z "$_published_bugdb" ] || [ "$_published_bugdb" = "$_bugdb_legacy" ] || rm -f "$_published_bugdb"
+        [ -z "$_shard_snapshot" ] || rm -rf "$_shard_snapshot"
     ' EXIT
     trap "exit 2" HUP INT TERM
     if [ "$_mode" = apply ]; then
         _bug_owner=$(sync_lock "$_bugdb_legacy") || { echo "ERROR — cannot lock bug DB"; return 2; }
         _todo_owner=$(sync_lock "$_tododb") || { echo "ERROR — cannot lock TODO DB"; return 2; }
+        if [ -d "$(dirname "$_bugdb_legacy")/db" ]; then
+            _shard_snapshot=$(mktemp -d) || { echo "ERROR — cannot create shard snapshot"; return 2; }
+        fi
     fi
-    _bugdb=$(merged_bugdb "$_bugdb_legacy") ||
+    _bugdb=$(merged_bugdb "$_bugdb_legacy" "$_shard_snapshot") ||
         { echo "ERROR — could not read merged bug DB"; return 2; }
+    if [ "$_mode" = apply ] && [ "$_bugdb" != "$_bugdb_legacy" ] && [ -z "$_shard_snapshot" ]; then
+        echo "ERROR — shard layout changed before planning bug updates"
+        return 2
+    fi
 
     _bugout=$(compute_bug_changes "$_root" "$_bugdb") ||
         { echo "ERROR — could not compute bug changes"; return 2; }
@@ -479,7 +488,7 @@ run_sync() (
             [ -n "$_shard_ids" ] ||
                 { echo "ERROR — no changed bug shards for planned edits"; return 2; }
             while IFS= read -r _sid; do
-                bug_shard_command write "$_sid" "$_bugdb" "$_bugdb_legacy" >/dev/null ||
+                bug_shard_command write "$_sid" "$_bugdb" "$_bugdb_legacy" "$_shard_snapshot" >/dev/null ||
                     { echo "FAIL — could not write shard $_sid"; return 1; }
             done <<EOF
 $_shard_ids

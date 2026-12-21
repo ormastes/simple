@@ -35,8 +35,8 @@ const START_OBJECT = 'firmware-start.o';
 const EXECUTABLE = 'firmware.elf';
 const DIRECT_EXECUTION_PINS = ['clang', 'objcopy', 'nm', 'builtins'];
 const DIRECT_GENERATION_PINS = ['shell', 'sed'];
-const NAND_SIMULATION_PINS = ['ghdl', 'readobj', 'awk', 'timeout-tool'];
-const NAND_SIMULATION = 'scripts/check/rv32-nand-simulation.cjs';
+const GHDL_SIMULATION_PINS = ['ghdl', 'readobj', 'awk', 'timeout-tool'];
+const GHDL_SIMULATION = 'scripts/check/rv32-nand-simulation.cjs';
 const WINDOWS = process.platform === 'win32';
 const COMPILER = WINDOWS ? 'simple.exe' : 'simple';
 const EXECUTION_PINS = ['compiler', 'tools', 'snapshot', 'ar', 'linker'];
@@ -389,13 +389,16 @@ function qualify(args, profile) {
     checkEnvironment();
     const roots = args['linux-delegated-cgroup'];
     const authority = sourceAuthority(fs.realpathSync(process.cwd()), roots !== undefined, direct);
-    const simulate = profile === DIRECT_PROFILES.nand && args.simulate;
+    const simulateService = profile === DIRECT_PROFILES.service && args['simulate-service'];
+    const simulate = (profile === DIRECT_PROFILES.nand && args.simulate) || simulateService;
     let simulation;
+    let simulationInputs;
     if (simulate) {
-        requireThat(process.platform === 'linux', 'managed NAND simulation requires Linux');
-        verifyGitInputs({ ...authority, inventory: [NAND_SIMULATION] });
-        simulation = require(path.join(authority.checkout, NAND_SIMULATION));
-        verifyGitInputs({ ...authority, inventory: simulation.simulationInputs() });
+        requireThat(process.platform === 'linux', `managed ${simulateService ? 'resident-service' : 'NAND'} simulation requires Linux`);
+        verifyGitInputs({ ...authority, inventory: [GHDL_SIMULATION] });
+        simulation = require(path.join(authority.checkout, GHDL_SIMULATION));
+        simulationInputs = simulateService ? simulation.residentServiceInputs() : simulation.simulationInputs();
+        verifyGitInputs({ ...authority, inventory: simulationInputs });
     }
     const task = profile?.task ?? TASK;
     const entry = direct ? DIRECT_ENTRY : ENTRY;
@@ -403,16 +406,16 @@ function qualify(args, profile) {
     const helper = path.join(authority.checkout, CAPACITY_HELPER);
     const helperDigest = roots === undefined ? undefined : sha256File(helper);
     const capacity = roots === undefined ? undefined : require(helper).delegatedCapacity(roots);
-    const selectedPins = simulate ? [...qualificationPins, ...NAND_SIMULATION_PINS] : qualificationPins;
+    const selectedPins = simulate ? [...qualificationPins, ...GHDL_SIMULATION_PINS] : qualificationPins;
     const local = Object.fromEntries(selectedPins.map(key => [key, pinned(args[key], args[`${key}-sha`])]));
     const nativeTools = ['ar', 'linker', ...(direct ? [...DIRECT_EXECUTION_PINS, ...DIRECT_GENERATION_PINS] : []),
-        ...(simulate ? NAND_SIMULATION_PINS : [])];
+        ...(simulate ? GHDL_SIMULATION_PINS : [])];
     requireThat(nativeTools.every(key => path.isAbsolute(args[key])),
         'native tool authorities must use absolute paths to the resolved regular binaries');
     requireThat(/\bLLVM version\b/.test(checked([local.ar, '--version']).toString('utf8')),
         'admitted archive tool must identify as LLVM');
     const simulationTools = simulate ? Object.fromEntries(
-        [...NAND_SIMULATION_PINS, 'shell', 'sed', 'nm', 'objcopy', 'linker']
+        [...GHDL_SIMULATION_PINS, 'shell', 'sed', 'nm', 'objcopy', 'linker']
             .map(key => [key, { path: local[key], digest: args[key + '-sha'] }])) : undefined;
     const ghdlRuntime = simulate ? { path: args['ghdl-runtime'], digest: args['ghdl-runtime-sha'] } : undefined;
     if (simulate) {
@@ -574,15 +577,23 @@ function qualify(args, profile) {
         const approvedDigests = Object.fromEntries(Object.entries(approved).map(([key, file]) => [key, sha256File(regular(file))]));
         const executable = directArtifacts[1];
         const expectedElfSha256 = createHash('sha256').update(executable).digest('hex');
-        const expectedAxiTraceBase = 0x10000000 + (firmwareLayout.nandRamStart - 0x80000000);
-        const result = simulation.runNandSimulations({ authority, work, executable, expectedElfSha256,
-            expectedAxiTraceBase, toolAuthority: simulationTools, ghdlRuntime });
+        const inputs = { authority, work, executable, expectedElfSha256, toolAuthority: simulationTools, ghdlRuntime };
+        const result = simulateService
+            ? simulation.runResidentServiceSimulation({
+                ...inputs, qualification, qualificationSha256: approvedDigests.qualification,
+            })
+            : simulation.runNandSimulations({
+                ...inputs, expectedAxiTraceBase: 0x10000000 + (firmwareLayout.nandRamStart - 0x80000000),
+            });
         for (const [key, file] of Object.entries(approved)) pinned(file, approvedDigests[key]);
-        verifyGitInputs({ ...authority, inventory: simulation.simulationInputs() });
-        const simulationReceipt = simulation.encodeSimulationReceipt(
+        verifyGitInputs({ ...authority, inventory: simulationInputs });
+        const encodeReceipt = simulateService ? simulation.encodeResidentServiceReceipt : simulation.encodeSimulationReceipt;
+        const simulationReceipt = encodeReceipt(
             authority.revision, expectedElfSha256, simulationTools, approvedDigests, result);
         fs.writeFileSync(path.join(work, 'simulation', 'receipt.sdn'), simulationReceipt, { flag: 'wx' });
-        console.log('STATUS: PASS RV32 NAND four-lane GHDL qualification (simulation only)');
+        console.log(simulateService
+            ? 'STATUS: PASS RV32 resident-service GHDL qualification (simulation only)'
+            : 'STATUS: PASS RV32 NAND four-lane GHDL qualification (simulation only)');
     }
 }
 
@@ -598,7 +609,9 @@ function main([mode, ...argv]) {
     const profile = match ? DIRECT_PROFILES[match[2]] : undefined;
     const direct = profile !== undefined;
     const worker = mode === 'worker' || match?.[1] === 'worker';
-    const allowSimulation = profile === DIRECT_PROFILES.nand && !worker;
+    const simulationOption = worker ? undefined
+        : profile === DIRECT_PROFILES.nand ? 'simulate'
+        : profile === DIRECT_PROFILES.service ? 'simulate-service' : undefined;
     requireThat(direct || worker || mode === 'qualify',
         'usage: check-nvme-rv32-managed.cjs qualify|worker|qualify-nand|worker-nand|qualify-service|worker-service|qualify-qemu-host|worker-qemu-host|verify-linked');
     const pins = worker ? [...EXECUTION_PINS, 'archiver'] : [...QUALIFICATION_PINS];
@@ -611,18 +624,18 @@ function main([mode, ...argv]) {
     }
     const options = Object.fromEntries(names.map(name => [name, { type: 'string' }]));
     if (!worker) options['linux-delegated-cgroup'] = { type: 'string', multiple: true };
-    if (allowSimulation) {
-        options.simulate = { type: 'boolean' };
-        for (const key of [...NAND_SIMULATION_PINS, 'ghdl-runtime']) {
+    if (simulationOption) {
+        options[simulationOption] = { type: 'boolean' };
+        for (const key of [...GHDL_SIMULATION_PINS, 'ghdl-runtime']) {
             options[key] = { type: 'string' };
             options[key + '-sha'] = { type: 'string' };
         }
     }
     const { values } = parseArgs({ args: argv, options });
-    if (allowSimulation) {
-        const simulationNames = [...NAND_SIMULATION_PINS, 'ghdl-runtime'].flatMap(key => [key, key + '-sha']);
-        if (values.simulate) names.push(...simulationNames);
-        else requireThat(simulationNames.every(name => values[name] === undefined), 'simulation tools require --simulate');
+    if (simulationOption) {
+        const simulationNames = [...GHDL_SIMULATION_PINS, 'ghdl-runtime'].flatMap(key => [key, key + '-sha']);
+        if (values[simulationOption]) names.push(...simulationNames);
+        else requireThat(simulationNames.every(name => values[name] === undefined), 'simulation tools require --' + simulationOption);
     }
     const missing = names.find(name => name === 'section-limit' ? values[name] === undefined : !values[name]);
     requireThat(missing === undefined, 'missing required option --' + missing);

@@ -24,6 +24,10 @@ use os.kernel.log.klog_api.{log_init, log_info, log_warn, log_error, log_raw, lo
 use os.apps.sshd.ssh_hex.{format_hex_width}
 
 extern fn unsafe_addr_of(ref: any) -> u64
+@unsafe(reason: "ARM64 reads tagged byte slots during the synchronous queue copy", capabilities: [ffi])
+extern fn rt_arm64_virtio_net_send_array(frame: [u8]) -> i64
+@unsafe(reason: "ARM64 fills tagged byte slots up to the validated array length", capabilities: [ffi])
+extern fn rt_arm64_virtio_net_recv_array(buffer: [u8]) -> i64
 extern fn rt_arm64_virtio_net_init() -> i64
 extern fn rt_arm64_virtio_net_send(data_addr: u64, len: u64) -> i64
 extern fn rt_arm64_virtio_net_recv(out_addr: u64, max_len: u64) -> i64
@@ -443,6 +447,30 @@ impl VirtioNetDriver:
     # ========================================================================
     # Send Frame
     # ========================================================================
+
+    me send_frame_bytes(frame: [u8]) -> Result<bool, text>:
+        """Send a Simple byte array through the active transport."""
+        if self.transport_mode != VIRTIO_NET_TRANSPORT_ARM64_MMIO:
+            return self.send_frame(unsafe_addr_of(frame), 0, frame.len())
+        if not self.initialized:
+            return Err("device not initialized")
+        val sent = rt_arm64_virtio_net_send_array(frame)
+        if sent != frame.len().to_i64():
+            return Err("ARM64 VirtIO-MMIO TX failed: {sent}")
+        Ok(true)
+
+    me recv_frame_bytes_poll(buffer: [u8]) -> Result<u64, text>:
+        """Poll into Simple array slots, preserving the raw-address API."""
+        if self.transport_mode != VIRTIO_NET_TRANSPORT_ARM64_MMIO:
+            return self.recv_frame_poll(unsafe_addr_of(buffer), buffer.len())
+        if not self.initialized:
+            return Err("device not initialized")
+        val received = rt_arm64_virtio_net_recv_array(buffer)
+        if received < 0:
+            return Err("ARM64 VirtIO-MMIO receive failed: {received}")
+        if received == 0:
+            return Err("no frame available")
+        Ok(received.to_u64())
 
     me send_frame(data_virt: u64, data_phys: u64, len: u64) -> Result<bool, text>:
         """Send an Ethernet frame.

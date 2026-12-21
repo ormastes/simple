@@ -4601,7 +4601,8 @@ RuntimeValue rt_arm64_virtio_net_init(void)
     return 0;
 }
 
-RuntimeValue rt_arm64_virtio_net_send(RuntimeValue data_addr, RuntimeValue len_value)
+static RuntimeValue arm64_net_send(RuntimeValue data_addr, RuntimeValue len_value,
+                                   const RuntimeArray *array)
 {
     uint64_t len = (uint64_t)len_value;
     if (!g_arm64_net_ready) return -19;
@@ -4618,7 +4619,12 @@ RuntimeValue rt_arm64_virtio_net_send(RuntimeValue data_addr, RuntimeValue len_v
     uint8_t *dst = g_arm64_net_tx_buf[slot];
     arm64_net_zero(dst, ARM64_NET_HEADER_SIZE);
     const uint8_t *src = (const uint8_t *)(uintptr_t)(uint64_t)data_addr;
-    for (uint64_t i = 0; i < len; ++i) dst[ARM64_NET_HEADER_SIZE + i] = src[i];
+    if (array) {
+        for (uint64_t i = 0; i < len; ++i)
+            dst[ARM64_NET_HEADER_SIZE + i] = (uint8_t)DECODE_INT(array->items[i]);
+    } else {
+        for (uint64_t i = 0; i < len; ++i) dst[ARM64_NET_HEADER_SIZE + i] = src[i];
+    }
     g_arm64_net_tx_desc[slot].addr = (uint64_t)(uintptr_t)dst;
     g_arm64_net_tx_desc[slot].len = (uint32_t)(ARM64_NET_HEADER_SIZE + len);
     g_arm64_net_tx_desc[slot].flags = 0U;
@@ -4677,7 +4683,13 @@ static void arm64_net_repost_rx(uint16_t desc_id)
     if (irq) mmio[VMMIO_INTERRUPT_ACK / 4U] = irq;
 }
 
-RuntimeValue rt_arm64_virtio_net_recv(RuntimeValue out_addr, RuntimeValue max_value)
+RuntimeValue rt_arm64_virtio_net_send(RuntimeValue data_addr, RuntimeValue len_value)
+{
+    return arm64_net_send(data_addr, len_value, 0);
+}
+
+static RuntimeValue arm64_net_recv(RuntimeValue out_addr, RuntimeValue max_value,
+                                   RuntimeArray *array)
 {
     uint64_t max = (uint64_t)max_value;
     if (!g_arm64_net_ready) return -19;
@@ -4709,12 +4721,23 @@ RuntimeValue rt_arm64_virtio_net_recv(RuntimeValue out_addr, RuntimeValue max_va
     arm64_invalidate_dcache_range((uint64_t)(uintptr_t)g_arm64_net_rx_buf[elem.id],
                                   elem.len);
     uint8_t *out = (uint8_t *)(uintptr_t)(uint64_t)out_addr;
-    for (uint64_t i = 0; i < frame_len; ++i)
-        out[i] = g_arm64_net_rx_buf[elem.id][ARM64_NET_HEADER_SIZE + i];
+    const uint8_t *src = g_arm64_net_rx_buf[elem.id] + ARM64_NET_HEADER_SIZE;
+    if (array) {
+        for (uint64_t i = 0; i < frame_len; ++i) array->items[i] = ENCODE_INT(src[i]);
+    } else {
+        for (uint64_t i = 0; i < frame_len; ++i) out[i] = src[i];
+    }
     arm64_net_repost_rx((uint16_t)elem.id);
     g_arm64_net_rx_frames++;
     return (RuntimeValue)frame_len;
 }
+
+RuntimeValue rt_arm64_virtio_net_recv(RuntimeValue out_addr, RuntimeValue max_value)
+{
+    return arm64_net_recv(out_addr, max_value, 0);
+}
+
+#include "../../../../../../src/os/drivers/virtio/arm64_virtio_net_array.inc.h"
 
 RuntimeValue rt_arm64_virtio_net_mac_octet(RuntimeValue index)
 {
