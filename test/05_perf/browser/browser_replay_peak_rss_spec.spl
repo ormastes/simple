@@ -1,0 +1,55 @@
+# Purpose and audience: executable specification for engineers who gate browser memory per recorded site.
+# @tag: perf, web, rss
+# @req REQ-SSPEC-LIB
+"""
+# Peak RSS of a replayed page load
+
+The top-100 sweep records peak and current resident memory per site. The probe
+is `process_rss_kb` / `process_peak_rss_kb` (`std.nogc_sync_mut.io.sysinfo_ops`):
+Linux reads `VmRSS`/`VmHWM` from `/proc/self/status`, macOS and FreeBSD ask the
+kernel, and Windows reads the working set and peak working set from
+`K32GetProcessMemoryInfo`. Before this spec the browser perf specs read
+`/proc/self/status` themselves and printed `-1` on Windows.
+
+The page is the self-authored capture under `test/fixtures/browser_replay/`.
+"""
+
+use std.spec.step
+use std.spec.*
+
+use std.nogc_sync_mut.io.sysinfo_ops.{process_rss_kb, process_peak_rss_kb}
+use std.gc_async_mut.web.browser_session.{BrowserSession}
+use std.gc_async_mut.web.browser_session_loading.*
+use std.gc_async_mut.web.browser_session_runtime.*
+use std.gc_async_mut.web.browser_session_replay.{browser_session_replay_drain}
+use std.gc_async_mut.gpu.browser_engine.net.replay_fetcher.{replay_manifest_load}
+
+describe "Peak RSS of a replayed page load":
+    # @manual_section("Memory probe")
+
+    it "reads current and peak resident memory on this host":
+        # @req REQ-SSPEC-LIB
+        step("Read the probe before any page is loaded")
+        val rss = process_rss_kb()
+        val peak = process_peak_rss_kb()
+        expect(rss).to_be_greater_than(0)
+        expect(peak >= rss).to_equal(true)
+
+    it "keeps peak RSS monotonic across a replayed page load":
+        # @req REQ-SSPEC-LIB
+        step("Record peak RSS, load the recorded page, record it again")
+        val peak_before = process_peak_rss_kb()
+        var session = BrowserSession.new()
+        expect(session.begin_network_navigation(
+            "https://replay.test/index.html", "GET", "", "", ""
+        ).is_ok()).to_equal(true)
+        val pump = browser_session_replay_drain(
+            session, replay_manifest_load("test/fixtures/browser_replay/manifest.sdn")
+        )
+        expect(pump.misses).to_equal([])
+        val rss_after = process_rss_kb()
+        val peak_after = process_peak_rss_kb()
+        print "[REPLAY-RSS] site=replay.test peak_before_kb={peak_before} rss_after_kb={rss_after} peak_after_kb={peak_after}"
+        expect(peak_before).to_be_greater_than(0)
+        expect(peak_after >= peak_before).to_equal(true)
+        expect(peak_after >= rss_after).to_equal(true)
