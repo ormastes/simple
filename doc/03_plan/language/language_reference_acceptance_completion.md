@@ -653,6 +653,24 @@ The `arm64-fat32-preopen-c685/receipt.sdn` SHA-256
 binds the source archive, toolchain, fault injection, binary, disk and both
 serial logs.
 
+### ARM64 VirtIO FAT32 write-admission refusal
+
+At release commit `67516bae4e4c8aa66fe37677790e504cda200499`, the stock
+ARM64 C and assembly fixture ran the production FAT32 preopen path
+against six VirtIO block storage cases in QEMU. A dirty secondary FAT, a
+secondary FAT hard-error flag, a directory alias and an oversized BPB
+each returned `EINVAL`. The read-only device returned `EROFS`, and the
+device without flush support returned `EOPNOTSUPP`. Each rejection
+preserved the next available descriptor slot and every byte of the
+64 MiB disk image.
+
+The stock compile and six QEMU boots completed in 16.30 s with
+912,764 KiB peak RSS. The ELF used the production ARM64 C owner and a
+C/CRT fixture loaded with QEMU `-kernel`. Shipped Simple execution, NVMe
+board firmware and physical storage require separate qualification.
+
+[ARM64 FAT32 rejection commands and recorded outputs](../../08_tracking/evidence/langref_arm64_fat32_reject_2026-12-21.md)
+
 ### ARM64 VirtIO FAT32 raw-sector persistence and flush retry
 
 At release source `8ca80b5c2c62107e0bd5d9266f948afbd7e273fa`, both stock raw-sector
