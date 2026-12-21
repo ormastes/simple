@@ -1,0 +1,33 @@
+"""Prevention: x86_64 desktop kernel externs the boot path needs have real providers.
+
+Each of these resolved to a seed-emitted weak return-0 stub (or a NOP that
+won under -z muldefs), so the desktop silently degraded: substring was nil
+(FAT32 path resolution failed for every file), PMM saw zero heap bounds,
+VMM activation never read back its CR3, and rt_mutex_new could link to a
+nil NOP (E-SFFI-MUTEX-001 panic at boot)
+(bug simpleos_x86_64_desktop_degraded_no_disk_2026-12-21).
+"""
+
+use std.io_runtime.{file_read}
+use std.spec.*
+
+val STUBS = "examples/09_embedded/simple_os/arch/x86_64/boot/baremetal_stubs.c"
+val EXTRAS = "examples/09_embedded/simple_os/arch/x86_64/boot/rt_extras.c"
+
+describe "SimpleOS x86_64 freestanding runtime providers":
+    it "defines text slicing used by substring":
+        expect(file_read(STUBS)).to_contain("int64_t rt_slice_text_bytes(int64_t value, int64_t start, int64_t end, int64_t step)")
+
+    it "defines the static heap bounds the PMM reserves":
+        val stubs = file_read(STUBS)
+        expect(stubs).to_contain("uint64_t rt_baremetal_heap_start(void)")
+        expect(stubs).to_contain("uint64_t rt_baremetal_heap_reserved_end(void)")
+
+    it "defines raw CR3 access used by vmm_activate":
+        val stubs = file_read(STUBS)
+        expect(stubs).to_contain("uint64_t rt_read_cr3_raw(void)")
+        expect(stubs).to_contain("void rt_write_cr3_raw(uint64_t value)")
+
+    it "has exactly one rt_mutex_new so muldefs link order cannot pick a NOP":
+        expect(file_read(STUBS)).to_contain("RuntimeValue rt_mutex_new(RuntimeValue initial)")
+        assert_false(file_read(EXTRAS).contains("NOP1(rt_mutex_new)"))
