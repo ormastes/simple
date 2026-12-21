@@ -62,18 +62,23 @@ Run: `for f in Addr Memcpy Queue Resource; do lean proofs/$f.lean; done` → eac
 
 ### Checking the production CQ guard
 
-From the repository root, with a self-hosted Simple CLI that supports signed
-MIR comparisons, Lean 4.33.0 installed through elan, `realpath` and `sha256sum`, run
+From a clean checkout of the admitted candidate, use a qualified self-hosted
+Simple CLI that supports signed MIR comparisons, Git, Lean 4.33.0 installed
+through elan, `realpath`, and `sha256sum`.
 
 ```sh
-sh examples/09_embedded/simpleos_nvme_fw/emu/proofs/check-cq-source-model.shs
+CQ_SOURCE_COMMIT="$source_commit" SIMPLE_BIN="$candidate_cli" \
+  SIMPLE_BIN_SHA256="$candidate_cli_sha256" \
+  sh examples/09_embedded/simpleos_nvme_fw/emu/proofs/check-cq-source-model.shs
 ```
 
 Run from a checkout whose Lean backend supports signed MIR comparisons.
-The source-model worker imports that backend from the checkout. Set
-`SIMPLE_BIN` to a qualified self-hosted executable. Paths resolve from the
-repository root and the default is `./bin/simple`. A launcher script identifies
-only the launcher. The harness sets `SIMPLE_BINARY` to the resolved path and
+Use the candidate revision and CLI digest from the admission evidence. Use an
+isolated checkout with verified imports, no local source overlays, and no
+Git index flags that hide tracked changes. The harness checks Git-reported
+changes and verifies the guard, model, worker and harness as raw Git blobs.
+Add `--preflight` to perform those checks without running the CLI or Lean.
+The harness pins `SIMPLE_LIB=src` and the resolved executable and
 runs the production `gen-lean source-model` worker
 (`src/app/gen_lean/source_model_v1.spl`) directly. This bypasses the public
 dispatcher's fixed child path and mixed diagnostic stream. The manifest
@@ -85,8 +90,10 @@ Each run exports the same self-contained module imported by `host_reap` for
 the model target `x86_64-unknown-linux-gnu`. This does not qualify the host OS.
 The script checks the source digest, target, path-derived namespace, single
 function signature and exact signed postcondition. A fresh `build/nvme-cq.*`
-directory retains the raw export, Lean version, proof root, check and SHA-256 manifests. The check
-normalizes CRLF and omits the unused `Mathlib.Data.Int.Basic` and
+directory retains the raw export, Lean version and log, proof root, check, and
+SHA-256 manifests. The SDN receipt records the revision, CLI, model, Lean
+executable, export, checked input and Lean result. That receipt represents the
+scalar guard only. The check normalizes CRLF and omits the unused `Mathlib.Data.Int.Basic` and
 `Mathlib.Data.Array.Basic` imports.
 
 The `@verify` guard declares `out(drained): drained == (head >= count)` and

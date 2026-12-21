@@ -89,6 +89,23 @@ lean +leanprover/lean4:v4.33.0 -T 100000 proofs/Queue.lean
 
 Both mutations returned exit 1. Changing `q.infoLen + 1` to `q.infoLen` failed `CQ.post_valid`. Changing `q.head ≥ q.cidLen` to `q.head > q.cidLen` failed `CQ.reap_safe`. The model assumes sequential successful appends without integer overflow. Compiler lowering, production `@verify` and shipped runtime execution still require separate evidence.
 
+For the production scalar guard, run the source model harness from the clean
+candidate checkout with the revision and digest from its qualified CLI receipt.
+
+```sh
+CQ_SOURCE_COMMIT="$source_commit" SIMPLE_BIN="$candidate_cli" \
+  SIMPLE_BIN_SHA256="$candidate_cli_sha256" \
+  sh examples/09_embedded/simpleos_nvme_fw/emu/proofs/check-cq-source-model.shs
+```
+
+Retain the harness SDN receipt and SHA-256 manifests with the raw MIR-derived
+Lean export, checked Lean input and tool output. Start from an isolated checkout
+with verified imports. `--preflight` checks Git-reported changes, four exact
+Git blobs, and the CLI digest without executing the CLI. Only the full run checks the
+scalar guard in Lean. J09 still requires connecting the typed writer inventory
+to the formal gate and running the clean and uncovered reset on the qualified
+CLI.
+
 ### RV32 NVMe BRAM RTL analysis
 
 The J08 reduced-domain projection uses the real RV32 GHDL waveform. From the
