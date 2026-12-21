@@ -901,6 +901,21 @@ run_trace_queue() (
         "$RESOLVED_CLI_DIGEST" "$_rtq_dir"
 )
 
+# Bind the original managed files by canonical path and bytes across the broad
+# suite. Keep the snapshot in the lane process, outside the results directory.
+trace_queue_evidence_snapshot() (
+    _tqe_queue="$1/queue"
+    [ "$(CDPATH= cd -- "$_tqe_queue" && pwd -P)" = "$_tqe_queue" ] || return 2
+    set -- "$_tqe_queue"/trace-queue.*
+    [ "$#" -eq 1 ] && [ -d "$1" ] && [ ! -L "$1" ] || return 2
+    set -- "$_tqe_queue/gate.log" "$1/result" "$1/result.expectations" "$1/result.trace-events.sdnstream"
+    for _tqe_file do
+        [ -f "$_tqe_file" ] && [ ! -L "$_tqe_file" ] && [ -s "$_tqe_file" ] || return 2
+    done
+    _host_dry=0
+    host_sha256_batch "$@"
+)
+
 # Bind the candidate to this checkout, independent of a caller's Git context.
 reference_checkout_valid() (
     unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
@@ -972,9 +987,11 @@ run_lanes() {
         return 2
     }
 
-    if [ "$TRACE_QUEUE" -eq 1 ] && ! run_trace_queue "$_rl_root" "$_rl_out"; then
-        write_blocked_receipts "$_rl_lane" "$_rl_mode" "$_rl_out" "queue evidence failed (see queue/gate.log)"
-        return 2
+    if [ "$TRACE_QUEUE" -eq 1 ]; then
+        if ! run_trace_queue "$_rl_root" "$_rl_out" || ! _rl_queue_snapshot=$(trace_queue_evidence_snapshot "$_rl_out"); then
+            write_blocked_receipts "$_rl_lane" "$_rl_mode" "$_rl_out" "queue evidence failed (see queue/gate.log)"
+            return 2
+        fi
     fi
 
     _rl_dry_bool=false
@@ -986,7 +1003,7 @@ run_lanes() {
     _rl_total=0
     _rl_passed=0
     _rl_failed=0
-    _rl_checkout_blocked=0
+    _rl_blocked_reason=""
     _rl_failed_names=""
     _rl_sum_expected=0
     _rl_sum_executed=0
@@ -1073,12 +1090,18 @@ run_lanes() {
             _rl_sum_failed=$((_rl_sum_failed + LANE_FAILED))
             _rl_sum_skipped=$((_rl_sum_skipped + LANE_SKIPPED))
             _rl_sum_pending=$((_rl_sum_pending + LANE_PENDING))
-            # The pilot intake reads sspec.sdn, so checkout drift must block
-            # this receipt before publication, even with a green queue worker.
-            if [ "$_rl_rc" -eq 0 ] && [ "$TRACE_QUEUE" -eq 1 ] && ! reference_checkout_valid "$_rl_root"; then
+            # The pilot intake reads sspec.sdn. Bind the passing receipt to the
+            # checkout and to the original managed files it will consume.
+            if [ "$_rl_rc" -eq 0 ] && [ "$TRACE_QUEUE" -eq 1 ]; then
+                if ! reference_checkout_valid "$_rl_root"; then
+                    _rl_blocked_reason="focused checkout changed during execution"
+                elif ! _rl_queue_after=$(trace_queue_evidence_snapshot "$_rl_out") || [ "$_rl_queue_after" != "$_rl_queue_snapshot" ]; then
+                    _rl_blocked_reason="managed queue evidence missing or changed during SSpec"
+                fi
+            fi
+            if [ -n "$_rl_blocked_reason" ]; then
                 _rl_st="blocked"
                 _rl_rc=2
-                _rl_checkout_blocked=1
             elif [ "$_rl_rc" -eq 0 ]; then
                 _rl_st="pass"
                 _rl_passed=$((_rl_passed + 1))
@@ -1097,7 +1120,7 @@ run_lanes() {
     done
 
     _rl_summary_status="pass"
-    if [ "$_rl_checkout_blocked" -eq 1 ]; then
+    if [ -n "$_rl_blocked_reason" ]; then
         _rl_summary_status="blocked"
     elif [ "$_rl_failed" -gt 0 ]; then
         _rl_summary_status="fail"
@@ -1106,6 +1129,7 @@ run_lanes() {
     elif { [ "$LANGUAGE_REFERENCE" -eq 1 ] || [ "$LANE" = typed-queue ]; } && ! reference_checkout_valid "$_rl_root"; then
         # Preserve the observed counts, but never credit a changed checkout.
         _rl_summary_status="blocked"
+        _rl_blocked_reason="focused checkout changed during execution"
     fi
 
     _rl_comp_e=$(sdn_escape "$RESOLVED_COMPILER")
@@ -1144,7 +1168,7 @@ whole_test_lanes_summary:
   status: $_rl_summary_status
 EOF
         if [ "$_rl_summary_status" = blocked ]; then
-            echo '  blocked_reason: "focused checkout changed during execution"'
+            printf '  blocked_reason: "%s"\n' "$_rl_blocked_reason"
         fi
         cat <<EOF
 
@@ -1155,7 +1179,7 @@ EOF
     rm -f "$_rl_rows_file"
 
     if [ "$_rl_summary_status" = blocked ]; then
-        echo "BLOCKED — focused checkout changed during execution (receipt: $_rl_summary)" >&2
+        echo "BLOCKED — $_rl_blocked_reason (receipt: $_rl_summary)" >&2
         return 2
     fi
     if [ "$_rl_failed" -gt 0 ]; then
