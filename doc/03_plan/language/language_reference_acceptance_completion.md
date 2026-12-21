@@ -54,6 +54,61 @@ Extend the existing [Caret traceability acceptance plan](../sys_test/caret_trace
 | J12, index integrity | Corrupt or remove an index, interrupt publication, and create a new commit with stale evidence. Check partial/stale UI states and CI exit `2` whenever mandatory inputs are missing. Compare normalized node/edge sets for incremental and full rebuilds. |
 | J13, fast path | Measure cold, warm unrelated, warm related, and queue-merge cases on the real compiler and SCV paths. Warm unrelated builds should introduce zero trace subprocesses and zero Markdown reads. Report SCV capture separately from compilation and linking. |
 
+The public SCV CLI currently marks an empty registry as valid. The missing-index
+fix and preview/freeze dispatch tests are in the [owning Caret suite PR](https://github.com/ormastes/simple-caret-suite/pull/55).
+Run both SCV dispatch and typed evaluator specs with the admitted full SDK.
+Corruption and interrupted-publication tests still require a registry publisher
+whose output is bound to the candidate revision.
+
+The Linux S1/S2 interpreter artifact has a data-only intake check. From a
+trusted tools checkout, `node scripts/check/fetch-queue-pilot-intake.cjs --repository ormastes/simple --run "$run" --attempt 1 --workflow-sha "$protected_sha" --candidate-sha "$protected_sha" --output "$fresh_intake_root"`
+authenticates the original successful protected Actions run and exports six
+files and `intake.sdn` under `$fresh_intake_root/ready`. The current acquire
+command requires the same protected revision for workflow and candidate.
+With repository credentials absent, run
+`node scripts/check/verify-queue-pilot-intake.cjs --repo "$candidate_checkout" --candidate-sha "$event_sha" --intake "$trusted_intake" --evidence-dir "$receipt_files"`
+from a trusted tools checkout. Use `ready/intake.sdn` and the `ready` directory
+for these inputs. The verifier checks the six file digests, exact candidate,
+managed attempt and production receipt verdicts. The required PR and
+merge-group workflow runs the offline controls for changes to the receipt
+path. These exercise missing, stale, zero-execution and duplicate receipts.
+The [deliberate zero-execution PR](https://github.com/ormastes/simple/pull/18990)
+changed only the verifier's count minima after adding a coherent zero-execution
+fixture. Its [hosted required check](https://github.com/ormastes/simple/actions/runs/50691356245)
+passed structural trace enforcement, then exited `1` with 27 passing controls
+and one failing zero-execution refusal. The correct verifier passed all 28
+controls with the same fixture. The deliberate PR closed without merging.
+The [rename-only J03 control](https://github.com/ormastes/simple/pull/19004)
+kept the queue trace declaration unchanged and moved one governed architecture
+document without changing its bytes. The [hosted required check](https://github.com/ormastes/simple/actions/runs/50699830825)
+at `9ea791aa8e0f02bd8651dc927824310d32d38b45` exited `1` with `TRACE-REF`
+and `R-DANGLING-REF`, naming the old path and the existing declaration. The
+draft closed unmerged. The [release fix](https://github.com/ormastes/simple/pull/19003)
+passed its separate healthy run on the same base. Release has no GitHub merge
+queue configured. The combined `merge_group` candidate still has offline
+fixture coverage.
+The [integration required check](https://github.com/ormastes/simple/actions/runs/50690451139)
+passed all 28 controls at `de1d9a9cc3c8`. Its final freshness check refused the
+candidate because the release base advanced during validation. The separate
+[offline workflow](https://github.com/ormastes/simple/actions/runs/50687036783)
+passed all 11 intake controls at `fa480e5b57aa`.
+Native typed API acceptance requires its own evidence. Qualifying a distinct
+PR or merge-group revision still requires a protected control workflow and
+candidate execution without repository credentials.
+
+For a direct release PR, the trusted control checkout can sample the official
+GitHub.com merge ref with the identity-only checker. It requires an open,
+mergeable PR and checks the official commit's ordered parents against the
+current protected release tip and exact PR head. The control revision check
+establishes protected ancestry. Workflow bytes, the execution run and current
+ref freshness still need checking when credit is assigned.
+
+```sh
+node scripts/check/snapshot-release-pr-candidate.cjs --repository ormastes/simple \
+  --repository-id 1175797696 --pr "$pr" --control-workflow-sha "$control_sha" \
+  --candidate-sha "$official_merge_sha"
+```
+
 1. **Fast structural gate.** Extend the current required job with changed guide link and fence checks. Cover CRLF, nested Markdown, comments and opaque examples. Ratchet new broken anchors and new hidden or skipped coverage, using reason, owner and expiry for an exception. Keep Git tree reads limited by path triage. Test additions, removals, renames and staged/dirty isolation.
 2. **Focused executable gate.** Use the existing SDoctest and SSpec owners. In a PR lane, select affected authored pages and their stable example/scenario IDs from a reviewed inventory, then run those exact cases. Check affected accepted IDs, counts and actual execution receipts. Fail on missing/zero execution, exceptions that increase, a missing tool, timeouts or mismatched candidate identity. Run a positive control before each negative route. Begin as reported evidence, then promote after the clean baseline and failure mutations are observed on PR and queue events.
 3. **Release-level execution.** Keep the four existing whole-test lanes on release pushes or dispatch. Produce a full CLI from an admitted Phase 3+ compiler, and use the same admitted full CLI and runtime capsule for the dedicated smoke and its workers. Record checkout commit, compiler source commit, producer phase, host/ABI, artifact identity, test selection, counts, elapsed time, and linkable logs. Reject assumed phase stamps or reused receipts that do not identify the actual compiler source. Use clean-host install, `simple --version`, Hello, and one known-positive and known-negative test to confirm package routing.
@@ -89,7 +144,68 @@ lean +leanprover/lean4:v4.33.0 -T 100000 proofs/Queue.lean
 
 Both mutations returned exit 1. Changing `q.infoLen + 1` to `q.infoLen` failed `CQ.post_valid`. Changing `q.head ≥ q.cidLen` to `q.head > q.cidLen` failed `CQ.reap_safe`. The model assumes sequential successful appends without integer overflow. Compiler lowering, production `@verify` and shipped runtime execution still require separate evidence.
 
+The signed cursor lemma `cq_signed_head_increment` proves that a ready
+`head < count` keeps the increment representable as an i64 and at most the
+count. This discharges the cursor's overflow assumption. Append correctness
+still assumes successful pushes with representable lengths. Replacing the
+strict premise with `head ≤ count` makes Lean reject the theorem. At the
+signed maximum, the weakened premise allows a wrap to the signed minimum.
+
+For the production scalar guard, run the source model harness from the clean
+candidate checkout with the revision and digest from its qualified CLI receipt.
+
+```sh
+CQ_SOURCE_COMMIT="$source_commit" SIMPLE_BIN="$candidate_cli" \
+  SIMPLE_BIN_SHA256="$candidate_cli_sha256" \
+  sh examples/09_embedded/simpleos_nvme_fw/emu/proofs/check-cq-source-model.shs
+```
+
+Retain the harness SDN receipt and SHA-256 manifests with the raw MIR-derived
+Lean export, checked Lean input and tool output. Start from an isolated checkout
+with verified imports. `--preflight` checks Git-reported changes, five exact
+Git blobs, and the CLI digest without executing the CLI. The full run checks the
+exported guard and its signed cursor corollary in Lean. J09 still requires connecting the typed writer inventory
+to the formal gate and running the clean and uncovered reset on the qualified
+CLI.
+
 ### RV32 NVMe BRAM RTL analysis
+
+The J08 reduced-domain projection uses the real RV32 GHDL waveform. From the
+exact source checkout, run `node scripts/fpga/check-rv32-nvme-opcode-wave.cjs
+--output build/j08-wave --ghdl <ghdl> --ghwdump <ghwdump>` using programs from
+the same GHDL installation and a fresh output directory. The receipt pins the
+Git inputs, waveform hashes, CSV, and generated `caret_rv32_wave_spec.spl`.
+The declared domain contains opcodes `0x06` and `0x02` and three mailbox and
+completion states. A single repeated opcode exercises three of six pairs.
+Varying the opcode exercises six of six. These counts describe modeled firmware
+and the named states.
+
+Retain the producer's receipt digest with the GHDL run evidence before moving
+the artifacts. From the same candidate checkout, verify the retained output
+before and after running the generated SSpec with the admitted full CLI.
+
+```sh
+(
+  set -eu
+  verify_wave_spec() {
+    node scripts/fpga/verify-rv32-nvme-wave-spec.cjs --checkout . \
+      --output build/j08-wave --receipt-sha256 "$retained_receipt_sha256"
+  }
+  verify_wave_spec
+  status=0
+  SIMPLE_BINARY="$candidate_cli" SIMPLE_TEST_BINARY="$candidate_cli" \
+    "$candidate_cli" test build/j08-wave/caret_rv32_wave_spec.spl --mode=interpreter --no-db \
+      >build/j08-wave/caret-run.log 2>&1 || status=$?
+  verify_wave_spec
+  exit "$status"
+)
+```
+
+The verifier checks the exact clean tracked source revision, receipt digest,
+and SSpec digest. Keep the admitted CLI's SHA-256, checkout revision, receipt
+and SSpec digests, and the command, exit status, and complete test output with
+the SSpec execution receipt. Require a positive executed count and passing
+result for the Caret projection. The GHDL receipt records waveform observations.
 
 The host-driven H1 AXI endpoint simulation passed at candidate
 `da431d63a0f55a23d6566067047b505b379c905a` on Windows x86-64 using GHDL
@@ -111,6 +227,93 @@ The GHDL CI entry point previously skipped all input files and attempted to elab
 At checkout `3d199a7f89575c46978acdd8cb378e0a79688ffa`, `NVME_RV32_SIMPLE_BIN="$producer" SIMPLE_NO_STUB_FALLBACK=1 sh scripts/check/check-nvme-rv32-minimal-live.shs` stopped at the default 90-second build limit with exit 124. The producer was Windows rc.75 Phase 3 (SHA-256 `7e957cf7999b891de91709f8f5b3837059bf17a4894a63a462d470315e20386a`). The file workers were still in SCV loading and no `build/test-artifacts/nvme_fw_rv32_minimal.o` was emitted.
 
 The 600-second full-tree retry exposed an LLVM target mismatch. The versioned Clang picked from LLVM-MinGW refused `riscv32-unknown-none-elf`, while the official Windows LLVM 23.1.2 Clang emitted an `EM_RISCV` ELF32 object from the same saved worker IR. The full-tree retry with `SIMPLE_LLVM_BIN` pinned to official LLVM still timed out. An isolated Git checkout containing the 191 generated inputs (tree `51393f22713f2ee01fdd50ccf044673c8a75fc29`) also hit its 240-second limit in native file workers. Git Bash `timeout` left a replacement worker running after the parent exited. The remaining isolated tree was terminated and no linked firmware artifact was available for GHDL.
+
+Run `sh scripts/check/check-nvme-rv32-minimal-live.shs` with an admitted full
+CLI and SHA-256 in `NVME_RV32_SIMPLE_BIN` and `NVME_RV32_SIMPLE_SHA256`. Use
+the canonical same-workspace BuildRunner, writer and template under
+`NVME_RV32_RUNNER`, `NVME_RV32_WRITER` and `NVME_RV32_TEMPLATE` with their
+`_SHA256` pins. Supply the matching
+`SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_PATH` and its `_SHA256` pin,
+`SIMPLE_MANAGED_RUNTIME_AUTHORITY_PATH`, and
+`SIMPLE_MANAGED_RUNTIME_SNAPSHOT_PATH` and its `_SHA256` pin. Use regular
+binaries for `NVME_RV32_AR` and `NVME_RV32_LD` with their `_SHA256` pins, an
+RV32 assembler and `qemu-system-riscv32`. Select the approved worker memory
+and build time with `NVME_RV32_MEMORY_BYTES` and `NVME_RV32_BUILD_TIMEOUT_SECS`.
+The managed worker requests file workers with `--emit-archive` and uses
+GNU-mode LLD to combine their archive into an RV32 relocatable ELF. Retained
+RV32 objects passed this archive and relink check. Minimal firmware credit
+requires the verified linked ELF and the QEMU serial verdict from the managed
+invocation.
+
+WSL `ubuntu-p2` provides QEMU RV32 8.2.2 and the RV32-capable LLVM 18.1.3 tools
+under `/usr/lib/llvm-18/bin`. The generic Linux worker currently acquires its
+parent directly under `/sys/fs/cgroup`. The WSL user cannot create that parent.
+The user-manager delegation is insufficient for this command because the
+generic worker accepts only the mount-root capacity receipt. Run on an admitted
+host with the required mount-root admission until the generic worker and
+transport accept a receipt bound to an explicit delegated parent. WSL now has
+portable Linux Node 20.20.2 and Ubuntu ZIP and unzip tools in isolated evidence
+directories. A local archive round trip verified the tools without system-wide
+installation.
+
+The native delegated parent and process owner passed on integration revision
+`ca6e7a5a700b167f9466a6412be38188b44d36cb` with Clang 18.1.3 on WSL
+Linux 6.18.58.1 and systemd 255. The original service stopped before admission
+on an escaped entry for an unrelated 9p mount. The revised mapper keeps the
+selected cgroup2 paths strict while treating unrelated filesystem super-options
+as opaque. The `v2-service` fixture acquired and released one parent. In a
+separate delegated service, `v2-process` launched `/usr/bin/true` via `clone3`,
+observed exit zero, reaped the process, and released the parent. Both service
+cgroups were removed. This qualifies the native owner component. The matching
+Simple manager, worker, and firmware still require a managed run.
+
+Build the fixture and use separate, fresh user service names matching
+`simple-linux-parent-v2-*.service`. Retain the binary, source archive and service
+logs. Use a writable private `TMPDIR` and a fresh private process evidence
+directory.
+
+```sh
+TMPDIR="$private_tmp" clang-18 -D_GNU_SOURCE -std=c11 -O1 -Wall -Wextra \
+  -I src/runtime test/fixtures/bootstrap_builder/linux_capacity_owner.c -lcrypto -o "$fixture"
+systemd-run --user --unit="$service_unit" --collect --wait --pipe \
+  -p Delegate=yes -p DelegateSubgroup=supervisor --setenv="TMPDIR=$private_tmp" \
+  "$fixture" v2-service "$service_unit"
+systemd-run --user --unit="$process_unit" --collect --wait --pipe \
+  -p Delegate=yes -p DelegateSubgroup=supervisor --setenv="TMPDIR=$private_tmp" \
+  "$fixture" v2-process "$process_unit" "$process_evidence"
+```
+
+The verified fixture executable SHA-256 was
+`817e4c56cdfc35668d0b51ec495d96077f8e733a409e9a98aca8a2f1f2561994`.
+
+Supply the source-matched boot image for each standalone GHDL gate.
+
+```sh
+FW_ELF="$admitted_smoke_elf" sh scripts/fpga/ghdl_rv32_nvme_fw.shs
+FW_ELF="$admitted_nand_elf" sh scripts/fpga/ghdl_rv32_nvme_bram_soc.shs
+```
+
+The smoke ELF must expose `_rv32_direct_entry` at `0x80000000` and keep
+`_stack_top` at or below `0x80010000`. The BRAM gate requires the NAND firmware
+and its transcript. Retain the ELF digest, simulator version, exact
+`sim.status` and raw log for each run. The simulator must exit zero and supply
+consistent acceptance markers.
+
+### ARM64 EL0 fsync QEMU evidence
+
+The ARM64 C and assembly probe passed on source revision
+`d498ff6f1130b02b6d120ad222e805bca38c7867` with Clang and LLD 18.1.3 and
+QEMU 8.2.2. It exited zero, reported all three fsync service calls, and kept
+the disk SHA-256 unchanged. The generated ELF digest was
+`cd24d026c2c3dd3862e55243f7513ac8886133a939968fe998019bf3b92e634a`.
+Use a fresh result directory and retain the serial log, disk hashes and ELF.
+[Host-ratchet and QEMU evidence PR](https://github.com/ormastes/simple/pull/18995)
+
+```sh
+OUT_DIR="$arm_evidence" TMPDIR="$private_tmp" CLANG=/usr/bin/clang \
+  QEMU_SYSTEM_AARCH64=/usr/bin/qemu-system-aarch64 \
+  sh scripts/check/check-simpleos-arm64-el0-fsync.shs
+```
 
 ### Windows compact callback measurement (v2)
 
@@ -206,6 +409,44 @@ Each per-page log contains `sdoctest_extract` records with path, phase, logical 
 ### Loader alias fixture on Windows
 
 `sh scripts/check/check-loader-unit-identity.shs --selftest` passed all seven controls under Git Bash once its fixture created a real directory symlink. The previous MSYS default produced a copy, causing the alias control to report zero matches. This verifies the trace analyzer and its fixtures. The qualified loader trace and hot-swap execution are still pending.
+
+### Native C provider rejection and recovery
+
+On exact fixture revision `4e802a74c06494563b16a30c21eb028d4a259db9`,
+Clang 18.1.3 on WSL `ubuntu-p2` (`x86_64-pc-linux-gnu`) passed the normal
+and ASan/UBSan runs of the native C loader fixture. Retirement waited for a
+live pinned caller. The ABI-99 successor was rejected and closed once, and the
+registry then reported no active provider, path or generation. An explicit
+clear allowed the previous URI to reopen with a newer generation. The valid
+successor advanced the generation again. This exercises explicit recovery of
+the C provider registry. Atomic rollback of a Simple module still needs the
+qualified CLI.
+
+Run the fixture in a checkout containing the same runtime owners and fixture
+sources. Choose a new evidence directory to retain toolchain, source and
+binary hashes, harnesses, shared libraries and raw logs. The run tested an
+evidence path containing a space and rejected paths containing line breaks
+before creating output.
+
+The full phase-2 GPU loader ABI fixture also passed on integration revision
+`35898081b0ea58f67a5124bf7ba122197d422f25` with Ubuntu Clang 18.1.3 on WSL
+`x86_64-pc-linux-gnu`. Run `CC=clang sh scripts/check/check-phase2-gpu-loader-abi.shs "$fresh_evidence_dir"`
+with a writable `TMPDIR`. The fixture linked the C runtime owners and verified
+CUDA and Vulkan provider forwarding and unavailable-provider behavior. The
+`loader-check` SHA-256 was
+`c0da16b59d6dda90ba1b3d26bd24e6d1c7cdfb5ce742a3bdfae65f31977f6939`.
+The log SHA-256 was `e36bc056da5e1982805240b05d6ccfec0b0e5c475d1690b192f45d0794b80844`.
+The providers were fixture libraries. Live GPU execution and Simple hot-swap
+qualification remain pending.
+
+```sh
+CC=clang-18 TMPDIR=/dev/shm sh scripts/check/check-gpu-provider-unload-load-race.shs "$new_evidence_dir"
+```
+
+The verified source archive SHA-256 was
+`bd70330744e6129d000f573a7fb1e47f4305cf032ee5c5b6dfae163097e298f0`.
+The artifact manifest SHA-256 was
+`9e0ac3832ee1a022c934d3d47afba6e50d6526a903ecd0d3f0fbdd486454c84d`.
 
 ### Windows engine2d SIMD and device admission
 
@@ -357,6 +598,10 @@ physical Linux Vulkan device. The existing gate takes an absolute compiled worke
 and a fresh output directory. [Vulkan 2D qualification gate](../../../scripts/check/check-vulkan-2d-qualification.shs)
 
 ### Managed typed queue execution
+
+The [NVMe command requirements](../../02_requirements/feature/nvme_base_spec_commands.md#req-nvme-typed-queue-001)
+bind the public `configure_queue` symbol and its acceptance criteria to the
+exact `focused-api` cases and this evidence procedure.
 
 Run the focused native queue cases from the exact candidate with the admitted full CLI, matching
 Simple BuildRunner, canonical job manifest writer, local worker template and core C bootstrap runtime.

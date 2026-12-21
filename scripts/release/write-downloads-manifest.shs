@@ -329,12 +329,21 @@ emit_bootstrap_rows_from_producer() {
       if (ph == "") ph = prow[i, "phase"]
       if (ph == "") ph = "none"
       if (pkg == "" || pkg == "none") {
-        if (VARIANT == "debug" && prow[i, "debug_spk"] != "" && prow[i, "debug_spk"] != "none") {
-          pkg = prow[i, "debug_spk"]
-          sha = prow[i, "debug_bin_sha256"]
+        if (VARIANT == "debug") {
+          if (prow[i, "debug_spk"] != "" && prow[i, "debug_spk"] != "none") {
+            pkg = prow[i, "debug_spk"]
+            sha = prow[i, "debug_spk_sha256"]
+          }
+        } else if (prow[i, "spk"] != "" && prow[i, "spk"] != "none") {
+          pkg = prow[i, "spk"]
+          sha = prow[i, "spk_sha256"]
         } else if (prow[i, "release_spk"] != "" && prow[i, "release_spk"] != "none") {
           pkg = prow[i, "release_spk"]
-          sha = prow[i, "bin_sha256"]
+          if (prow[i, "release_spk_sha256"] != "" && prow[i, "release_spk_sha256"] != "none") {
+            sha = prow[i, "release_spk_sha256"]
+          } else {
+            sha = prow[i, "spk_sha256"]
+          }
         }
       }
       abi = abi_of[plat]
@@ -343,7 +352,7 @@ emit_bootstrap_rows_from_producer() {
       exe_cap = (plat ~ /^windows-/) ? "bin/simple.exe" : "bin/simple"
 
       row_state = "missing"
-      if (st == "qualified" && sha ~ /^[0-9a-f]{64}$/ && pkg != "" && pkg != "none") {
+      if ((st == "qualified" || st == "partial") && sha ~ /^[0-9a-f]{64}$/ && pkg != "" && pkg != "none") {
         row_state = "qualified"
         qcnt++
       } else if (st ~ /^failed/) {
@@ -384,7 +393,11 @@ emit_bootstrap_rows_from_producer() {
         printf "    asset_url: https://github.com/ormastes/simple/releases/download/%s/%s\n", BS_TAG, pkg
         printf "    byte_length: %d\n", blen
         printf "    sha256: %s\n", sha
-        printf "    runtime_abi: bootstrap-phase%s\n", ph
+        if (ph == "" || ph == "none") {
+          printf "    runtime_abi: bootstrap\n"
+        } else {
+          printf "    runtime_abi: bootstrap-phase%s\n", ph
+        }
         printf "    stdlib_id: core-%s\n", BS_VER
         printf "    producer_digest: %s\n", sha
         printf "    host_prerequisites: %s\n", prereqs(plat)
@@ -945,7 +958,68 @@ EOF
     echo "SELFTEST FAIL: expected both Windows ABI rows qualified and release_status: ready" >&2; exit 1;
   }
 
-  echo "PASS — write-downloads-manifest selftest (bootstrap-only, partial Linux SDK, two-Windows-ABI all validated)"
+  # 4. --bootstrap-manifest using platform-wide-rc-manifest.sdn schema
+  _rel_bin_sha="1111111111111111111111111111111111111111111111111111111111111111"
+  _rel_spk_sha="2222222222222222222222222222222222222222222222222222222222222222"
+  _dbg_bin_sha="3333333333333333333333333333333333333333333333333333333333333333"
+  _dbg_spk_sha="4444444444444444444444444444444444444444444444444444444444444444"
+  cat > "$_st_tmp/platform-wide-rc-manifest.sdn" <<EOF
+schema: simple-platform-wide-rc-manifest-v1
+channel: rc
+tag: rc-1.0.0-rc.79
+version: 1.0.0-rc.79
+source_revision: $_sha
+release_status: ready
+platforms:
+  - platform: linux-x86_64
+    tier: stable
+    selection: selected
+    status: partial
+    source_revision: $_sha
+    bin_sha256: $_rel_bin_sha
+    debug_bin_sha256: $_dbg_bin_sha
+    spk: simple-bootstrap-1.0.0-rc.79-linux-x86_64.spk
+    spk_sha256: $_rel_spk_sha
+    debug_spk: simple-bootstrap-1.0.0-rc.79-linux-x86_64-debug.spk
+    debug_spk_sha256: $_dbg_spk_sha
+EOF
+  sh "$0" \
+    --release-tag "rc-1.0.0-rc.79" \
+    --source-revision "$_sha" \
+    --variant release \
+    --platforms "linux-x86_64" \
+    --bootstrap-manifest "$_st_tmp/platform-wide-rc-manifest.sdn" \
+    --out "$_st_tmp/pwrc_rel.sdn" \
+    --json-out "$_st_tmp/pwrc_rel.json" \
+    --index-out "$_st_tmp/pwrc_rel.index.sdn" >/dev/null
+  grep -Fq 'state: qualified' "$_st_tmp/pwrc_rel.sdn" && \
+  grep -Fq 'asset_name: simple-bootstrap-1.0.0-rc.79-linux-x86_64.spk' "$_st_tmp/pwrc_rel.sdn" && \
+  grep -Fq "sha256: $_rel_spk_sha" "$_st_tmp/pwrc_rel.sdn" && \
+  ! grep -Fq "$_rel_bin_sha" "$_st_tmp/pwrc_rel.sdn" && \
+  grep -Fq 'runtime_abi: bootstrap' "$_st_tmp/pwrc_rel.sdn" && \
+  ! grep -Fq 'bootstrap-phasenone' "$_st_tmp/pwrc_rel.sdn" || {
+    echo "SELFTEST FAIL: platform-wide-rc release bootstrap row mismatch" >&2; exit 1;
+  }
+
+  sh "$0" \
+    --release-tag "rc-1.0.0-rc.79" \
+    --source-revision "$_sha" \
+    --variant debug \
+    --platforms "linux-x86_64" \
+    --bootstrap-manifest "$_st_tmp/platform-wide-rc-manifest.sdn" \
+    --out "$_st_tmp/pwrc_dbg.sdn" \
+    --json-out "$_st_tmp/pwrc_dbg.json" \
+    --index-out "$_st_tmp/pwrc_dbg.index.sdn" >/dev/null
+  grep -Fq 'state: qualified' "$_st_tmp/pwrc_dbg.sdn" && \
+  grep -Fq 'asset_name: simple-bootstrap-1.0.0-rc.79-linux-x86_64-debug.spk' "$_st_tmp/pwrc_dbg.sdn" && \
+  grep -Fq "sha256: $_dbg_spk_sha" "$_st_tmp/pwrc_dbg.sdn" && \
+  ! grep -Fq "$_dbg_bin_sha" "$_st_tmp/pwrc_dbg.sdn" && \
+  grep -Fq 'runtime_abi: bootstrap' "$_st_tmp/pwrc_dbg.sdn" && \
+  ! grep -Fq 'bootstrap-phasenone' "$_st_tmp/pwrc_dbg.sdn" || {
+    echo "SELFTEST FAIL: platform-wide-rc debug bootstrap row mismatch" >&2; exit 1;
+  }
+
+  echo "PASS — write-downloads-manifest selftest (bootstrap-only, partial Linux SDK, two-Windows-ABI, platform-wide-rc bootstrap schema all validated)"
 }
 
 RELEASE_TAG=""

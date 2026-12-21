@@ -30,8 +30,10 @@ function gh(args, options = {}) {
     return result.stdout;
 }
 
-function ghApi(endpoint, paginated = false) {
-    return JSON.parse(gh(paginated ? [endpoint, '--paginate', '--slurp'] : [endpoint]));
+function ghApi(endpoint, paginated = false, hostname) {
+    const args = paginated ? [endpoint, '--paginate', '--slurp'] : [endpoint];
+    if (hostname) args.push('--hostname', hostname);
+    return JSON.parse(gh(args));
 }
 
 function protectedWorkflowRevision(api, prefix, workflowSha) {
@@ -104,6 +106,7 @@ function readAt(fd, offset, length) {
 // Actions uploads use single-disk ZIP32, with stored or raw-deflated members.
 // Read the directory for file identity and types, never extract by archive path.
 function zipMembers(fd, expected) {
+    const nested = expected === null;
     const size = fs.fstatSync(fd).size;
     const tailSize = Math.min(size, 65535 + 22);
     const tail = readAt(fd, size - tailSize, tailSize);
@@ -114,8 +117,9 @@ function zipMembers(fd, expected) {
             break;
         }
     }
-    requireThat(eocd && eocd.readUInt32LE(4) === 0
-        && eocd.readUInt16LE(8) === expected.size && eocd.readUInt16LE(10) === expected.size,
+    const count = eocd ? eocd.readUInt16LE(10) : 0;
+    requireThat(eocd && eocd.readUInt32LE(4) === 0 && eocd.readUInt16LE(8) === count
+        && (nested ? count > 0 && count <= 4096 : count === expected.size),
     'producer archive contains missing, unknown or duplicate members');
     const directory = eocd.readUInt32LE(16);
     const end = directory + eocd.readUInt32LE(12);
@@ -123,7 +127,7 @@ function zipMembers(fd, expected) {
     const members = [];
     const names = new Set(expected);
     let cursor = directory;
-    for (let i = 0; i < expected.size; i++) {
+    for (let i = 0; i < count; i++) {
         requireThat(cursor + 46 <= end, 'invalid producer ZIP central directory');
         const central = readAt(fd, cursor, 46);
         const flags = central.readUInt16LE(8);
@@ -137,7 +141,7 @@ function zipMembers(fd, expected) {
         const local = central.readUInt32LE(42);
         requireThat(central.readUInt32LE(0) === 0x02014b50 && central.readUInt16LE(34) === 0
             && (flags & ~0x080e) === 0 && (method === 0 || method === 8)
-            && compressed > 0 && bytes > 0 && compressed !== 0xffffffff && bytes !== 0xffffffff
+            && (nested || compressed > 0 && bytes > 0) && compressed !== 0xffffffff && bytes !== 0xffffffff
             && (method !== 0 || compressed === bytes), 'unsupported producer ZIP entry');
         requireThat(!(attrs & 0x10) && ((mode & 0xf000) === 0 || (mode & 0xf000) === 0x8000),
             'producer archive member is not a nonempty regular file');
@@ -146,9 +150,17 @@ function zipMembers(fd, expected) {
         requireThat(cursor <= end, 'invalid producer ZIP central directory');
         const nameBytes = readAt(fd, nameOffset, length);
         const name = nameBytes.toString('utf8');
-        requireThat(/^[A-Za-z0-9_.-]+$/.test(name) && name !== "." && name !== ".."
-            && Buffer.from(name).equals(nameBytes) && names.delete(name),
+        if (nested) {
+            const canonical = name.toLowerCase();
+            requireThat(Buffer.from(name).equals(nameBytes) && !names.has(canonical)
+                && name.split('/').every(part => /^[A-Za-z0-9_.-]+$(?![\s\S])/.test(part) && !part.endsWith('.')),
+            'selected archive contains an unsafe or duplicate member path');
+            names.add(canonical);
+        } else {
+            requireThat(/^[A-Za-z0-9_.-]+$/.test(name) && name !== '.' && name !== '..'
+                && Buffer.from(name).equals(nameBytes) && names.delete(name),
             'producer archive contains missing, unknown or duplicate members');
+        }
         requireThat(local + 30 + length <= directory, 'invalid producer ZIP local header');
         const header = readAt(fd, local, 30);
         const start = local + 30 + length + header.readUInt16LE(28);
@@ -211,21 +223,50 @@ async function sha256(archive) {
     return digest.digest('hex');
 }
 
-async function unpack(archive, digest, expected, destination) {
+async function verifiedMembers(archive, digest, expected) {
     requireThat(await sha256(archive) === digest, 'Actions artifact SHA-256 mismatch');
     const fd = fs.openSync(archive, 'r');
-    let members;
     try {
-        members = zipMembers(fd, expected);
+        return zipMembers(fd, expected);
     } finally {
         fs.closeSync(fd);
     }
-    for (const member of members) {
-        const input = fs.createReadStream(archive, { start: member.start, end: member.finish - 1 });
-        const output = fs.createWriteStream(path.join(destination, member.name), { flags: 'wx', mode: 0o600 });
-        const streams = member.method === 8 ? [input, createInflateRaw()] : [input];
-        await pipeline([...streams, memberCheck(member), output]);
+}
+
+async function extractMember(archive, member, file) {
+    const input = fs.createReadStream(archive, { start: member.start, end: member.finish - 1 });
+    const output = fs.createWriteStream(file, { flags: 'wx', mode: 0o600 });
+    const streams = member.method === 8 ? [input, createInflateRaw()] : [input];
+    await pipeline([...streams, memberCheck(member), output]);
+}
+
+async function unpack(archive, digest, expected, destination, limits) {
+    requireThat(expected instanceof Set, 'producer archive requires an exact flat member set');
+    const members = await verifiedMembers(archive, digest, expected);
+    if (limits !== undefined) {
+        requireThat(limits instanceof Map && members.every(member => positive(limits.get(member.name))
+            && member.bytes > 0 && member.bytes <= limits.get(member.name)),
+        'ZIP member exceeds its declared bound');
     }
+    for (const member of members) {
+        await extractMember(archive, member, path.join(destination, member.name));
+    }
+}
+
+// Only the explicitly selected data files reach disk. The producer entry
+// point does not use this nested policy or accept anything outside its list.
+async function unpackSelected(archive, digest, select, maxBytes, destination) {
+    const entries = new Map((await verifiedMembers(archive, digest, null)).map(member => [member.name, member]));
+    const selected = select([...entries.keys()]);
+    for (const [source, name] of selected) {
+        const member = entries.get(source);
+        requireThat(member && member.bytes > 0 && member.bytes <= maxBytes && member.start < member.finish
+            && /^[A-Za-z0-9_.-]+$(?![\s\S])/.test(name) && !name.endsWith('.'), 'missing or invalid selected archive member');
+    }
+    for (const [source, name] of selected) {
+        await extractMember(archive, entries.get(source), path.join(destination, name));
+    }
+    return selected;
 }
 
 async function main() {
@@ -268,4 +309,7 @@ if (require.main === module) {
     });
 }
 
-module.exports = { WORKFLOW_PATH, JOB_NAME, MANIFEST, Refused, discover, sha256, unpack };
+module.exports = {
+    WORKFLOW_PATH, JOB_NAME, MANIFEST, Refused, discover, sha256, unpack, unpackSelected,
+    gh, ghApi, protectedWorkflowRevision,
+};

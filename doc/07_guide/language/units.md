@@ -65,7 +65,11 @@ Append `_<symbol>` directly to a numeric literal to tag it with a unit
 type. The lexer rule: `_` followed by an **alphabetic** character starts
 a unit suffix; `_` followed by a **digit** is a plain digit separator.
 
-```simple
+This illustrative excerpt shows suffix spelling for several unit catalogs.
+See the [draft postfix-literal specification](../../../test/01_unit/lib/unit/unit_literal_postfix_spec.spl)
+for its length, velocity, and layout imports and draft checks.
+
+```text
 val distance   = 10_km         # length — km
 val speed_lim  = 60_kmph       # composite velocity
 val width      = 0_x           # layout — x-axis
