@@ -17,6 +17,7 @@ Execution modes passed with `--mode` (for example `interpreter`) keep working.
 use std.spec.*
 use std.spec.step
 use app.cli.main.{parse_global_flags}
+use app.cli._CliMain.startup_policy.{cli_test_child_args, cli_test_command_prefix, cli_without_consumed_test_modes}
 
 describe "parse_global_flags --mode":
     it "does not take native-build output modes as the execution mode":
@@ -29,3 +30,38 @@ describe "parse_global_flags --mode":
         # @req REQ-CLI-GLOBAL-FLAGS
         step("Parse --mode interpreter")
         expect(parse_global_flags(["run", "a.spl", "--mode", "interpreter"]).explicit_mode).to_equal("interpreter")
+
+    it "leaves native doctest modes and the LLVM selector with the test runner":
+        val inline = ["test", "--sdoctest", "guide.md", "--mode=native", "--native-backend=llvm"]
+        val separated = ["test", "--spl-doctest", "a.spl", "--mode", "native", "--native-backend", "llvm"]
+        for args in [inline, separated]:
+            val (test_at, _, consumed) = cli_test_command_prefix(args)
+            expect(test_at).to_equal(0)
+            expect(parse_global_flags(args, Some(test_at)).explicit_mode).to_equal("")
+            expect(cli_test_child_args(cli_without_consumed_test_modes(args, consumed))).to_equal(args[1:])
+
+    it "keeps a pre-test mode global and preserves both watchdog positions":
+        val args = ["--mode", "interpreter", "--timeout", "125", "test", "--sdoctest", "guide.md",
+            "--mode=native", "--native-backend=llvm", "--timeout=300", "--list"]
+        val (test_at, outer_timeout, consumed) = cli_test_command_prefix(args)
+        expect(test_at).to_equal(4)
+        expect(args[test_at]).to_equal("test")
+        expect(parse_global_flags(args).explicit_mode).to_equal("interpreter")
+        expect(parse_global_flags(args, Some(test_at)).explicit_mode).to_equal("interpreter")
+        expect(outer_timeout).to_equal(125)
+        expect(cli_test_child_args(cli_without_consumed_test_modes(args, consumed))).to_equal([
+            "--timeout", "125", "--sdoctest", "guide.md", "--mode=native", "--native-backend=llvm", "--timeout=300", "--list"
+        ])
+
+    it "keeps inline pre-test mode and leaves separated test mode verbatim":
+        val args = ["--mode=jit", "test", "--sdoctest", "guide.md", "--mode", "native"]
+        val (test_at, _, consumed) = cli_test_command_prefix(args)
+        expect(test_at).to_equal(1)
+        expect(args[test_at]).to_equal("test")
+        expect(parse_global_flags(args, Some(test_at)).explicit_mode).to_equal("jit")
+        expect(cli_without_consumed_test_modes(args, consumed)).to_equal(args[1:])
+        expect(cli_test_child_args(cli_without_consumed_test_modes(args, consumed))).to_equal(args[2:])
+
+    it "keeps the run separator and plain JIT mode under the global parser":
+        expect(parse_global_flags(["run", "a.spl", "--mode=jit", "--", "--mode=native"]).explicit_mode).to_equal("jit")
+        expect(parse_global_flags(["test", "guide.md", "--mode=interpreter"]).explicit_mode).to_equal("")
