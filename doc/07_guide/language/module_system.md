@@ -49,7 +49,7 @@ Glob imports include macros only if they are listed in `auto import` in the modu
 
 ### Rules
 
-- **Imports must be at module level** (top of file). Imports inside functions or blocks will not work.
+- **Module-scope imports** make names available to code throughout the module. Prefer them for code shared across compiler stages and backends.
 - **Use specific names** rather than glob imports for better dependency tracking.
 - An explicitly aliased enum remains authoritative in qualified patterns even
   when a later glob exports a different enum with the same canonical source
@@ -65,6 +65,35 @@ shell("echo hi")
 # Wrong -- shell is not accessible
 use app.io
 shell("echo hi")                      # function not found
+```
+
+### Function-local imports
+
+The frontend keeps a `use` in a function body as a lexical statement. HIR
+resolves the imported names in that scope when the module loader supplies
+the target. Use module-scope imports on bootstrap or native routes where
+local-import resolution and dependency discovery have yet to be verified.
+
+This excerpt from the [function-local import fixture](../../../test/01_unit/compiler/loader/function_local_use_enum_scope/entry_local_use.spl)
+uses a [sibling module](../../../test/01_unit/compiler/loader/function_local_use_enum_scope/enum_owner.spl).
+Keep both files together for the relative import.
+
+```text
+fn report() -> text:
+    use .enum_owner.{default_level, describe_level}
+    describe_level(default_level())
+```
+
+From the repository root with the admitted full CLI, run the
+[frontend spec](../../../test/01_unit/compiler/frontend/flat_ast_local_use_spec.spl)
+to check statement placement and alias retention. Run the fixture separately
+to check the interpreter behavior. Its expected output is `level=warning`.
+
+```sh
+SIMPLE_NO_BOOTSTRAP_DELEGATE=1 "$candidate" test \
+  test/01_unit/compiler/frontend/flat_ast_local_use_spec.spl --mode=interpreter --no-db
+SIMPLE_NO_BOOTSTRAP_DELEGATE=1 "$candidate" run --mode=interpreter \
+  test/01_unit/compiler/loader/function_local_use_enum_scope/entry_local_use.spl
 ```
 
 ---
@@ -295,15 +324,11 @@ Profiles are applied within `__init__.spl` via `#[profile("server")]`.
 
 ### "function not found"
 
-Import is likely inside a function block or is a bare module import:
+Check that a selective import binds the name in the scope of the call.
+For a bare module import, list the function explicitly. If the chosen
+pipeline does not resolve a function-local import, move it to module scope.
 
 ```text
-# Wrong: import inside block
-it "test":
-    use app.io.{shell}                # Will not work
-    shell("echo hi")
-
-# Fix: move to module level
 use app.io.{shell}
 it "test":
     shell("echo hi")
