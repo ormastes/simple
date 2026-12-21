@@ -1,6 +1,6 @@
 # Complete the GPU layout semantic/device boundary
 
-Status: OPEN — concrete boundary and bounded device slices implemented
+Status: verification_pending — concrete boundary, provenance, cache, gap/padding, and pre-shaped line-break slices verified on GB10 CUDA; Stage-4 WPT corpus pending
 
 The layout framework must not publish `hybrid_vector_gpu` from policy or
 oracle copying.
@@ -59,3 +59,10 @@ not mistaken for either a live confirmation or a close.
 
 - Ran `simple.exe run test/01_unit/lib/gc_async_mut/gpu/browser_engine/layout_spec.spl` (`Simple v1.0.0-rc.1`, `SIMPLE_LIB=.../src`): exited `1` with `Interpret error ... unresolved method call: lower (receiver kind text) at src/lib/gc_async_mut/gpu/browser_engine/dom.spl:438:14` (`rc.71` interpreter lacks `.lower()` on `text`).
 - Remaining architectural work (Stage4 self-hosted WPT parity corpus, bounded slice expansion, complex-script shaping contract) stays `open`.
+
+## Update 2026-12-21 (GPU separated lane, `linux_aarch64_gb10`, `IMPL_SHA=84b4d3bc83478281388d6a97ea01e24de2943196`)
+
+- Restored 12 device provenance fields on `LayoutExecutionProof`, cached `CudaSession` reuse (`web_cuda_cached_layout_execution_port`, `set_oracle_boxes`, `shutdown`, `init_with_retry()`), real device timing/checksum/allocation telemetry, 76B gap/padding PTX slice, and pre-shaped complex-script CUDA line breaking (fail-closed `cuda-line-break-unshaped-complex-script` when unshaped).
+- Fixed `web_layout_manager_wpt_parity_spec.spl` (raw CSS strings, retained artifacts on incremental run, descendant-directed `_wpt_expected_visited`).
+- Verified: `layout_spec.spl` **1/1 PASS**, `browser_renderer_software_no_gpu_spec.spl` **4/4 PASS**, `web_layout_cuda_live_spec.spl` **11/11 PASS** (`device_p50_us=841`, `host_p50_us=8367`), `web_layout_manager_wpt_parity_spec.spl` **3/3 PASS**.
+- Status: **verification_pending** (pending Stage-4 pure-Simple CLI WPT parity run). Evidence: `doc/08_tracking/evidence/gpu_lane_rel100_2026-12-21.md`.
