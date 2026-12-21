@@ -28,7 +28,7 @@ fat32_alloc_spec -> os
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 14 | 14 | 0 | 0 |
+| 16 | 16 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -550,12 +550,61 @@ expect(wr.unwrap_err()).to_equal(-5)
 expect(g_alloc_io_trace).to_equal("")
 ```
 
+#### releases detached clusters after a failed new head reservation
+
+```simple
+# @req REQ-SSPEC-OS
+step("Reject the link from cluster 2 after reserving clusters 4 and 3")
+val fs = _make_fs()
+var dev = MockAllocDev.new()
+dev.observe_primary = true
+dev.reject_first_link = true
+g_alloc_io_trace = ""
+g_mirror_primary = _fat_put(_zero_sector(), 2u32, _free())
+var h = _make_fresh_handle()
+val wr = fs.write_at(dev, h, 512u64, _fill_bytes(0xAAu8, 513))
+assert_true(wr.is_err())
+expect(wr.unwrap_err()).to_equal(-5)
+expect(_read_fat32_entry(g_mirror_primary, 2u32)).to_equal(_free())
+expect(_read_fat32_entry(g_mirror_primary, 3u32)).to_equal(_free())
+expect(_read_fat32_entry(g_mirror_primary, 4u32)).to_equal(_free())
+expect(g_alloc_io_trace).to_equal("MMFMM")
+g_alloc_io_trace = ""
+g_mirror_primary = []
+```
+
+#### releases detached clusters after a failed old tail link
+
+```simple
+# @req REQ-SSPEC-OS
+step("Reject the link from cluster 2 after reserving clusters 4 and 3")
+val fs = _make_fs()
+var dev = MockAllocDev.new()
+dev.observe_primary = true
+dev.reject_first_link = true
+g_alloc_io_trace = ""
+g_mirror_primary = _fat_put(_zero_sector(), 2u32, 0x0FFFFFF8u32)
+var h = _make_fresh_handle()
+h.start_cluster = 2u32
+h.current_cluster = 2u32
+h.file_size = 512u64
+val wr = fs.write_at(dev, h, 512u64, _fill_bytes(0xAAu8, 513))
+assert_true(wr.is_err())
+expect(wr.unwrap_err()).to_equal(-5)
+expect(_read_fat32_entry(g_mirror_primary, 2u32)).to_equal(0x0FFFFFF8u32)
+expect(_read_fat32_entry(g_mirror_primary, 3u32)).to_equal(_free())
+expect(_read_fat32_entry(g_mirror_primary, 4u32)).to_equal(_free())
+expect(g_alloc_io_trace).to_equal("MMFMM")
+g_alloc_io_trace = ""
+g_mirror_primary = []
+```
+
 ## Scenario Summary
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 14 |
-| Active scenarios | 14 |
+| Total scenarios | 16 |
+| Active scenarios | 16 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
