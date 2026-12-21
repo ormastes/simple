@@ -324,6 +324,10 @@ impl Fat32Filesystem:
             val cluster = full_chain[index]
             val reserved = self._write_fat_entry(dev, cluster, successor)
             if reserved.is_err():
+                # The failed predecessor must still be free on every mirror.
+                val state = self._read_fat_entry(dev, cluster)
+                if state.is_ok() and state.unwrap() == 0u32:
+                    self._release_detached_suffix(dev, full_chain, index + 1)
                 return Err(EIO)
             successor = cluster
         if full_chain.len() > original_count:
@@ -333,6 +337,11 @@ impl Fat32Filesystem:
             else:
                 val linked = self.append_cluster(dev, full_chain[original_count - 1], successor)
                 if linked.is_err():
+                    # A lost acknowledgement can leave a live link. Only EOC
+                    # consensus proves the extension is safe to release.
+                    val tail = self._read_fat_entry(dev, full_chain[original_count - 1])
+                    if tail.is_ok() and tail.unwrap() >= 0x0FFFFFF8u32:
+                        self._release_detached_suffix(dev, full_chain, original_count)
                     return Err(linked.unwrap_err())
 
         h.file_size = resulting_size
@@ -340,6 +349,23 @@ impl Fat32Filesystem:
         if update_result.is_err():
             return Err(update_result.unwrap_err())
         Ok(h)
+
+    fn _release_detached_suffix(self, dev: BlockDevice, chain: [u32], start: i64):
+        """Best-effort cleanup under the write lock, before dirent publication."""
+        # Free the head first so a failed cleanup never leaves a retained
+        # predecessor pointing at a cluster that we subsequently release.
+        var pos = start
+        while pos < chain.len():
+            var expected = 0x0FFFFFFFu32
+            if pos + 1 < chain.len():
+                expected = chain[pos + 1]
+            val current = self._read_fat_entry(dev, chain[pos])
+            if current.is_err() or current.unwrap() != expected:
+                return
+            val cleared = self._write_fat_entry(dev, chain[pos], 0u32)
+            if cleared.is_err():
+                return
+            pos = pos + 1
 
     fn _write_locked(self, dev: BlockDevice, h: FileHandle, buf: [u8]) -> Result<FileHandle, i32>:
         """Append-only compatibility path implemented through write_at."""
