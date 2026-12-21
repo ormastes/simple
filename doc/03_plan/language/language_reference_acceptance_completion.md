@@ -763,7 +763,12 @@ remains valid. The manager receipt and the separate Phase 3 or later producer re
 the tested CLI establish different inputs. Retain the original admitted runtime authority and tool
 receipt with the focused result. The worker builds the core C runtime from its selected sources.
 Both focused case sets retain direct checker diagnostics, then compile through the managed
-file-to-object LLVM route with stub fallback disabled.
+file-to-object LLVM route with stub fallback disabled. The API lane also
+compiles separate submission and completion modules that both declare _qid.
+The successful client checks both payloads and enters its typed queue function.
+Its cold receipt must identify both providers and the client in one snapshot.
+The paired cross-type call must report QueueId versus CompletionId at the first
+argument and produce neither an executable nor the function-entry marker.
 [Managed bootstrap entry point](../../../scripts/bootstrap/run-managed-from-admitted.shs)
 
 Use the following command on a host carrying those managed inputs. Run it once with

@@ -105,6 +105,11 @@ entry marker. Restoring the provider must restore the successful run.
 The archive retains the client bytes for all four phases. This case allows
 whole-scope invalidation and tests the imported signature. The separate
 `--api` matrix checks suffix visibility.
+Its two scope cases compile separate submission and completion providers
+that each declare their own _qid suffix. The client checks both payloads
+before entering configure_queue. Passing the CompletionId to the QueueId
+parameter must fail at the first argument without publishing an executable
+or writing the function-entry marker.
 
 Retain the printed `build/queue-incremental.*` directory with its manifest,
 manager receipt, `identity.sdn` source and tool hashes, and verified
