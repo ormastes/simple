@@ -93,6 +93,11 @@ passed all 28 controls at `de1d9a9cc3c8`. Its final freshness check refused the
 candidate because the release base advanced during validation. The separate
 [offline workflow](https://github.com/ormastes/simple/actions/runs/50687036783)
 passed all 11 intake controls at `fa480e5b57aa`.
+Two later hosted release PRs each passed traceability, the full seal step,
+evidence-digest checks and all 120 fast-gate rows. The final freshness step
+exited `1` because the release tip had advanced past the first parent of each
+checked merge. The exact candidates, landed trees, log digests and replay
+commands are recorded with the [hosted stale-base evidence](../../08_tracking/evidence/langref_hosted_stale_base_2026-12-21.md).
 Native typed API acceptance requires its own evidence. Qualifying a distinct
 PR or merge-group revision still requires a protected control workflow and
 candidate execution without repository credentials.
