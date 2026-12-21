@@ -177,7 +177,7 @@ int64_t rt_cuda_memcpy_dtoh(int64_t,int64_t,int64_t);
 int64_t rt_cuda_memcpy_htod_array(int64_t,int64_t,int64_t);
 int64_t rt_cuda_module_load_data_array(int64_t);
 int64_t rt_cuda_module_unload(int64_t);
-int64_t rt_cuda_module_get_function(int64_t,int64_t);
+int64_t rt_cuda_module_get_function(int64_t,const char *);
 int64_t rt_cuda_ctx_set_current(int64_t);
 int64_t rt_cuda_ctx_synchronize(void);
 int64_t rt_cuda_device_compute_capability(int64_t);
@@ -296,8 +296,9 @@ int main(int argc, char **argv) {
     assert(rt_cuda_mem_free(43) == (good ? 0 : -3));
     assert(rt_cuda_module_load_data_array(a) == (good ? 44 : -3));
     int64_t function_name = rt_string_new((const uint8_t *)"abc", 3);
-    assert(rt_cuda_module_get_function(44, function_name) == (good ? 45 : -3));
-    assert(rt_cuda_module_get_function(44, rt_string_new((const uint8_t *)"a\0c", 3)) == -1);
+    assert(rt_cuda_module_get_function(44, (const char *)(intptr_t)function_name) == (good ? 45 : -3));
+    assert(rt_cuda_module_get_function(44, "abc") == (good ? 45 : -3));
+    assert(rt_cuda_module_get_function(44, (const char *)(intptr_t)rt_string_new((const uint8_t *)"a\0c", 3)) == -1);
     assert(rt_cuda_module_unload(44) == (good ? 0 : -3));
     assert(rt_cuda_memcpy_htod_array(43, a, 2) == (good ? 0 : -3));
     char out[4] = {0};
@@ -340,6 +341,12 @@ int main(int argc, char **argv) {
 #endif
     assert(rt_cuda_memcpy_htod_array(43, a, 4) == -1);
     assert(rt_cuda_memcpy_htod_array(43, a, -1) == -1);
+    assert(rt_cuda_module_load_data_array(0x10001) == -1);
+    rt_array_set(array, 1, function_name);
+    assert(rt_cuda_module_load_data_array(a) == -1);
+    assert(rt_cuda_memcpy_htod_array(43, a, 2) == -1);
+    assert(rt_cuda_launch_kernel_name_array(44, a, 1,2,3,4,5,6,47) == -1);
+    rt_array_set(array, 1, rt_value_int(98));
     assert(rt_vulkan_copy_to_buffer_array(52, a, 4, 7) == 0);
     assert(rt_vulkan_copy_to_buffer_array(52, a, 2, -1) == 0);
     rt_array_set(array, 1, rt_value_int(0));

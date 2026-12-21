@@ -873,6 +873,11 @@ int64_t  rt_array_data_ptr_text(SplArray* array);
  * array is genuinely BYTES-backed. */
 int64_t  rt_array_bytes_basis_len(SplArray* array);
 int64_t  rt_array_bytes_basis_ptr(SplArray* array);
+/* Checked transfer of inline signed integers from a registered boxed array.
+ * Packed storage, noninteger elements and insufficient capacity return -22.
+ * The caller keeps the source live and excludes concurrent mutation. */
+int64_t  rt_array_i64_validate(int64_t value);
+int64_t  rt_array_i64_copy_checked(int64_t value, int64_t* out, int64_t capacity);
 /* Checked call-scoped byte transfer for owner-preserving foreign adapters.
  * Generic arrays must contain tagged integers in 0..255; packed byte arrays
  * are copied directly. Invalid owners and values return -22. */
