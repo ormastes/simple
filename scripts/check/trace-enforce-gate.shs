@@ -1,9 +1,9 @@
 #!/bin/sh
 # Traceability Enforcement Gate (CI, merge_group, staged, ref, and worktree)
-# Shares the exact rule model of traceability_enforcement_v2.md:
-#   - Zero doc reads & zero extra processes on unrelated code changes (fast-path skip)
-#   - Reads policy/namespaces/baseline strictly from BASE when running --range
-#   - Inspects exact git blobs via `git show` (works under sparse checkout!)
+# Fast structural checks from traceability_enforcement_v2.md:
+#   - Zero doc reads on unrelated code changes (fast-path skip)
+#   - Checks for a policy in BASE and the candidate snapshot
+#   - Inspects candidate blobs via Git for range, ref, and index modes
 #   - Exit codes: 0 = clean, 1 = trace violation, 2 = incomplete/missing/policy error
 set -eu
 
@@ -11,17 +11,23 @@ MODE=""
 RANGE=""
 REF=""
 REPO_DIR="."
+QUEUE_MODE=""
+QUEUE_INPUT=""
+. "$(dirname "$0")/trace-queue-anchors.shs"
 
 usage() {
     cat <<'EOF'
 Usage: sh scripts/check/trace-enforce-gate.shs [options]
 
 Options:
+  --github-event         Verify GitHub event identity and evaluate BASE..GITHUB_SHA
   --range <BASE..HEAD>   Evaluate PR / merge-group diff range (policy from BASE)
   --staged               Evaluate git index staged changes
   --ref <rev>            Evaluate tree at <rev>
   --worktree             Evaluate current working tree changes
   --repo <dir>           Repository root (default: .)
+  --run-queue <cli>      Run S1/S2 with an admitted CLI in a clean candidate checkout
+  --queue-result <file>  Diagnose a saved worker stream only (no acceptance credit)
   --selftest             Run self-contained synthetic enforcement tests
   -h, --help             Show this help
 EOF
@@ -39,7 +45,7 @@ is_governed_path() {
     esac
 }
 
-# Read a blob from BASE, falling back cleanly if missing.
+# Read from the selected snapshot.
 read_blob() {
     _rev="$1"
     _path="$2"
@@ -76,17 +82,33 @@ emit_diag() {
 blob_has_provisional_decl() {
     _rev="$1"
     _path="$2"
-    read_blob "$_rev" "$_path" | awk -v p="$_path" '
-        BEGIN { found = 0; fence = 0 }
+    read_blob "$_rev" "$_path" > "$_temp_dir/blob" || return 2
+    awk -v p="$_path" '
+        BEGIN { found = 0; fence_length = 0 }
         {
             if (p ~ /\.sdn$/) {
                 if ($0 !~ /^[[:space:]]*#/ && $0 ~ /(^|[^A-Za-z0-9_])PROV-[A-Za-z0-9_-]+/) { found = 1; exit }
             } else if (p ~ /\.spl$/) {
-                if ($0 ~ /^[[:space:]]*#[[:space:]]*@(req|ac|feature|design|arch|research|bug|artifact)([[:space:]]|$)/ &&
+                if ($0 ~ /^[[:space:]]*#[[:space:]]*@(req|ac|feature|design|arch|research|bug|artifact)([[:space:]:]|$)/ &&
                     $0 ~ /(^|[^A-Za-z0-9_])PROV-[A-Za-z0-9_-]+/) { found = 1; exit }
             } else if (p ~ /\.md$/) {
-                if ($0 ~ /^[[:space:]]*```/) { fence = !fence; next }
-                if (!fence) {
+                line = $0
+                sub(/^ ? ? ?/, "", line)
+                if (match(line, /^(```+|~~~+)/)) {
+                    marker = substr(line, 1, 1)
+                    suffix = substr(line, RLENGTH + 1)
+                    if (!fence_length && (marker != "`" || suffix !~ /`/)) {
+                        fence_marker = marker
+                        fence_length = RLENGTH
+                        next
+                    }
+                    if (fence_length && marker == fence_marker &&
+                        RLENGTH >= fence_length && suffix ~ /^[[:space:]]*$/) {
+                        fence_length = 0
+                        next
+                    }
+                }
+                if (!fence_length) {
                     if (($0 ~ /^#+[[:space:]]/ ||
                          $0 ~ /^[[:space:]]*(\*\*)?(id|human_id|req|requirement|artifact|feature|ac)(\*\*)?[[:space:]]*:/ ||
                          $0 ~ /@(req|ac|feature|artifact)/) &&
@@ -97,134 +119,320 @@ blob_has_provisional_decl() {
             }
         }
         END { exit(found ? 0 : 1) }
-    '
+    ' "$_temp_dir/blob"
+}
+
+# Check removed paths against candidate declarations, including unchanged ones.
+check_deleted_references() {
+    candidate_rev="$1"
+    removed_path="$2"
+    literal_path=$(printf '%s\n' "$removed_path" | sed 's/[][\\.^$*+?(){}|]/\\&/g')
+    pattern="(^|[[:space:]\"(=|,:]|\[)$literal_path(\$|[[:space:]\"#:),|}]|\])"
+
+    case "$candidate_rev" in
+        WORKTREE) set -- --untracked ;;
+        INDEX) set -- --cached ;;
+        *) set -- "$candidate_rev" ;;
+    esac
+    refs_rc=0
+    refs=$(git -C "$REPO_DIR" grep -I -l -E -e "$pattern" "$@" -- doc/08_tracking/trace/) || refs_rc=$?
+    case "$refs_rc" in
+        0) ;;
+        1) return 0 ;;
+        *)
+            emit_diag "TRACE-EVIDENCE" "$removed_path" "R-TRACE-READ" \
+                "Cannot inspect trace declarations in the candidate snapshot" "restore candidate Git objects"
+            return 2
+            ;;
+    esac
+
+    while IFS= read -r declaration; do
+        declaration=${declaration#"$candidate_rev":}
+        emit_diag "TRACE-REF" "$removed_path" "R-DANGLING-REF" \
+            "Removed governed file $removed_path is still referenced by $declaration" "$declaration"
+    done <<EOF
+$refs
+EOF
+    return 1
+}
+
+# A base-side rename is invisible in BASE..merge. Check file fields in
+# changed declarations too, using the candidate blob already read above.
+check_declared_paths() {
+    awk '
+        /^[[:space:]]*#/ { next }
+        {
+            while (match($0, /(^|[[:space:]:,[])("(doc|test|config)\/[^"]+"|(doc|test|config)\/[^][:space:],"}]+)/)) {
+                field = substr($0, RSTART, RLENGTH)
+                $0 = substr($0, RSTART + RLENGTH)
+                sub(/^[[:space:]:,[]/, "", field)
+                gsub(/^"|"$/, "", field)
+                sub(/#.*/, "", field)
+                if (!seen[field]++) print field
+            }
+        }
+    ' "$_temp_dir/blob" > "$_temp_dir/paths" || return 2
+    _path_rc=0
+    while IFS= read -r _decl_target; do
+        if is_governed_path "$_decl_target" && ! blob_exists "$1" "$_decl_target"; then
+            emit_diag "TRACE-REF" "$_decl_target" "R-DANGLING-REF" \
+                "Missing governed file $_decl_target is referenced by $2" "$2"
+            _path_rc=1
+        fi
+    done < "$_temp_dir/paths"
+    return "$_path_rc"
+}
+
+# Resolve each fixed scenario across the declaration, spec and manual.
+# Execution evidence belongs to the worker.
+check_queue_anchor() {
+    if ! awk -v row="$1, $2, $3, acceptance, $queue_spec, $queue_manual, \"#$5\"" -v id="$1," '
+        { sub(/\r$/, "") }
+        /^[^[:space:]]/ { section = $1 }
+        section == "scenarios" && $1 == id {
+            n++
+            sub(/^[[:space:]]+/, "")
+            if ($0 == row) linked++
+        }
+        END { exit !(n == 1 && linked == 1) }
+    ' "$_temp_dir/queue-decl"; then
+        emit_diag TRACE-REF "$queue_decl" "R-QUEUE-MAPPING-$1" \
+            "$1 must link $2 and $3 to $queue_spec and $queue_manual#$5" "$queue_decl"
+        _rc=1
+    elif ! queue_manual_heading "$4" "$5" < "$_temp_dir/queue-manual"; then
+        emit_diag TRACE-REF "$queue_manual" "R-QUEUE-ANCHOR-$1" \
+            "Expected exactly one heading '$4' and no competing alias for #$5 declared by $queue_decl" "$queue_manual"
+        _rc=1
+    elif ! queue_spec_case "$4" "$3" < "$_temp_dir/queue-spec"; then
+        emit_diag TRACE-REF "$queue_spec" "R-QUEUE-CASE-$1" \
+            "Expected exactly one scenario '$4' with a $3 step declared by $queue_decl" "$queue_spec"
+        _rc=1
+    fi
+}
+
+evaluate_github_event() {
+    _candidate=$(git -C "$REPO_DIR" rev-parse --verify HEAD) || return 2
+    if [ "$_candidate" != "${GITHUB_SHA:-}" ]; then
+        echo "trace-enforce-gate: checkout does not match GITHUB_SHA" >&2
+        return 2
+    fi
+    case "${GITHUB_EVENT_NAME:-}" in
+        pull_request)
+            # Read the raw commit header even in a depth-one checkout.
+            _event_base=${BASE_SHA:-}
+            _parents=$(git -C "$REPO_DIR" cat-file -p "$_candidate" | sed -n '/^$/q; s/^parent //p')
+            if [ -z "$_event_base" ] || [ -z "${HEAD_SHA:-}" ] ||
+               [ "$_parents" != "$(printf '%s\n%s' "$_event_base" "$HEAD_SHA")" ]; then
+                echo "trace-enforce-gate: expected PR merge parents BASE_SHA and HEAD_SHA" >&2
+                printf 'trace-enforce-gate: candidate=%s event_base=%s event_head=%s observed_parents=%s\n' \
+                    "$_candidate" "${_event_base:-missing}" "${HEAD_SHA:-missing}" \
+                    "$(printf '%s' "$_parents" | tr '\n' ',')" >&2
+                return 2
+            fi
+            ;;
+        merge_group)
+            _event_base=${QUEUE_BASE_SHA:-}
+            if [ -z "$_event_base" ] || [ "$_candidate" != "${QUEUE_HEAD_SHA:-}" ]; then
+                echo "trace-enforce-gate: expected exact merge-group base and candidate" >&2
+                return 2
+            fi
+            ;;
+        *)
+            echo "trace-enforce-gate: expected pull_request or merge_group" >&2
+            return 2
+            ;;
+    esac
+    _resolved=$(git -C "$REPO_DIR" rev-parse --verify --end-of-options "$_event_base^{commit}") || return 2
+    if [ "$_resolved" != "$_event_base" ] || [ "$_resolved" = "$_candidate" ]; then
+        echo "trace-enforce-gate: expected a distinct event base commit SHA" >&2
+        return 2
+    fi
+    echo "trace-enforce-gate: $GITHUB_EVENT_NAME $_event_base..$_candidate"
+    evaluate_range_or_snapshot "$_event_base" "$_candidate"
 }
 
 evaluate_range_or_snapshot() {
     _base_rev="$1"
     _head_rev="$2"
-    _changed_tmp="$(mktemp)"
-    _governed_tmp="$(mktemp)"
-    trap 'rm -f "$_changed_tmp" "$_governed_tmp"' EXIT
-
-    if [ -n "$_base_rev" ] && [ "$_head_rev" != "WORKTREE" ] && [ "$_head_rev" != "INDEX" ]; then
-        # Validate both sides of a rename, including references to the removed path.
-        git -C "$REPO_DIR" diff --no-renames --name-status "$_base_rev" "$_head_rev" > "$_changed_tmp"
-    elif [ "$_head_rev" = "INDEX" ]; then
-        git -C "$REPO_DIR" diff --cached --name-status > "$_changed_tmp"
-    elif [ "$_head_rev" = "WORKTREE" ]; then
-        git -C "$REPO_DIR" status --porcelain | awk '{print $1 "\t" $NF}' > "$_changed_tmp"
-    else
-        git -C "$REPO_DIR" ls-tree -r --name-only "$_head_rev" | awk '{print "A\t" $0}' > "$_changed_tmp"
+    # An explicit queue check is independent of the structural diff. Even
+    # a source-only change must invalidate a result from an older commit.
+    if [ -n "$QUEUE_MODE" ]; then
+        _head_rev=$(git -C "$REPO_DIR" rev-parse --verify --end-of-options "$_head_rev^{commit}") || return 2
     fi
+    evaluate_structural_snapshot
+    if [ -n "$QUEUE_MODE" ]; then
+        sh "$(dirname "$0")/trace-queue-result.shs" "$REPO_DIR" "$_head_rev" "$QUEUE_MODE" "$QUEUE_INPUT"
+    fi
+}
 
-    # 1. Fast-path triage: zero doc reads when zero governed paths changed.
+evaluate_structural_snapshot() {
+    _temp_dir=$(mktemp -d)
+    _changed_tmp="$_temp_dir/changed"
+    _governed_tmp="$_temp_dir/governed"
+    trap 'rm -rf "$_temp_dir"' EXIT
+
+    _tab=$(printf '\t')
+    # A rename is a deletion and an addition. Check references to the previous
+    # path, and preserve spaces in the tab-delimited Git paths.
+    case "$_head_rev" in
+        INDEX)
+            git -C "$REPO_DIR" -c core.quotePath=false diff --cached --no-renames --name-status -- > "$_changed_tmp" || return 2
+            ;;
+        WORKTREE)
+            git -C "$REPO_DIR" -c core.quotePath=false diff --no-renames --name-status HEAD -- > "$_changed_tmp" || return 2
+            _untracked=$(git -C "$REPO_DIR" -c core.quotePath=false ls-files --others --exclude-standard) || return 2
+            if [ -n "$_untracked" ]; then
+                printf '%s\n' "$_untracked" | awk '{print "A\t" $0}' >> "$_changed_tmp"
+            fi
+            ;;
+        *)
+            if [ -n "$_base_rev" ]; then
+                git -C "$REPO_DIR" -c core.quotePath=false diff --no-renames --name-status "$_base_rev" "$_head_rev" -- > "$_changed_tmp" || return 2
+            else
+                git -C "$REPO_DIR" -c core.quotePath=false ls-tree -r --name-only "$_head_rev" > "$_changed_tmp" || return 2
+            fi
+            ;;
+    esac
+
+    # Triage paths before reading policy, declarations, or documents.
     _gov_count=0
-    while IFS="$(printf '\t')" read -r _st _p1 _p2 || [ -n "${_st:-}" ]; do
-        _check_p="$_p1"
-        if [ -n "${_p2:-}" ]; then
-            _check_p="$_p2"
+    while IFS="$_tab" read -r _st _path; do
+        if [ -z "$_base_rev" ]; then
+            _path="$_st" # ls-tree --name-only
+            _st=A
         fi
-        if is_governed_path "$_p1" || { [ -n "${_p2:-}" ] && is_governed_path "$_p2"; }; then
-            printf '%s\t%s\t%s\n' "$_st" "$_p1" "${_p2:-}" >> "$_governed_tmp"
+        if is_governed_path "${_path#\"}"; then
+            printf '%s\t%s\n' "$_st" "$_path" >> "$_governed_tmp"
             _gov_count=$((_gov_count + 1))
         fi
     done < "$_changed_tmp"
 
     if [ "$_gov_count" -eq 0 ]; then
-        echo "trace-enforce-gate: fast-path skip (0 governed paths, 0 docs read, 0 extra processes)"
-        rm -f "$_changed_tmp" "$_governed_tmp"
-        trap - EXIT
+        echo "trace-enforce-gate: fast-path skip (0 governed paths, 0 docs read)"
         return 0
     fi
 
-    # 2. Load trusted policy strictly from BASE (or HEAD/INDEX when single-snapshot,
-    #    with one stated bootstrap exception: when BASE lacks policy.sdn AND HEAD introduces it).
-    _policy_rev="$_base_rev"
-    if [ -z "$_policy_rev" ]; then
-        _policy_rev="$_head_rev"
+    # Keep the bootstrap case where the candidate first introduces the policy.
+    if ! blob_exists "$_head_rev" "config/traceability/policy.sdn"; then
+        emit_diag "TRACE-EVIDENCE" "config/traceability/policy.sdn" "R-POLICY-MISSING" \
+            "Candidate policy config/traceability/policy.sdn is missing" "restore policy.sdn"
+        return 2
     fi
-    if ! blob_exists "$_policy_rev" "config/traceability/policy.sdn"; then
-        if [ -n "$_base_rev" ] && blob_exists "$_head_rev" "config/traceability/policy.sdn"; then
-            echo "trace-enforce-gate: NOTE — BASE lacks config/traceability/policy.sdn (first introduction); reading policy from HEAD"
-            _policy_rev="$_head_rev"
-        else
-            emit_diag "TRACE-EVIDENCE" "config/traceability/policy.sdn" "R-POLICY-MISSING" \
-                "Trusted BASE policy config/traceability/policy.sdn is missing" "restore policy.sdn"
-            rm -f "$_changed_tmp" "$_governed_tmp"
-            trap - EXIT
-            return 2
-        fi
+    if [ -n "$_base_rev" ] && ! blob_exists "$_base_rev" "config/traceability/policy.sdn"; then
+        echo "trace-enforce-gate: NOTE — BASE lacks config/traceability/policy.sdn (first introduction)"
     fi
 
     _rc=0
     _docs_read=0
-
-    # 3. Validate each governed change against exact blobs (sparse-checkout safe).
-    while IFS="$(printf '\t')" read -r _st _p1 _p2 || [ -n "${_st:-}" ]; do
-        _target_p="$_p1"
-        if [ -n "${_p2:-}" ]; then
-            _target_p="$_p2"
-        fi
-
+    while IFS="$_tab" read -r _st _target_p; do
+        case "$_target_p" in
+            \"*)
+                emit_diag "TRACE-PATH" "$_target_p" "R-UNSUPPORTED-PATH" \
+                    "Governed path contains unsupported escaped characters" "rename the governed path"
+                [ "$_rc" -ne 0 ] || _rc=1
+                continue
+                ;;
+        esac
         case "$_st" in
             D*)
-                # Check if any tracked declaration in HEAD still references the deleted path.
-                if [ "$_head_rev" != "WORKTREE" ] && [ "$_head_rev" != "INDEX" ]; then
-                    _literal_path=$(printf '%s\n' "$_p1" | sed 's/[][\\.^$*+?(){}|]/\\&/g')
-                    _path_pattern="(^|[[:space:]\"(=|,:]|\[)$_literal_path(\$|[[:space:]\"#:),|}]|\])"
-                    _refs=$(git -C "$REPO_DIR" ls-tree -r --name-only "$_head_rev" doc/08_tracking/trace/ 2>/dev/null || true)
-                    for _decl in $_refs; do
-                        if read_blob "$_head_rev" "$_decl" | grep -Eq -e "$_path_pattern"; then
-                            emit_diag "TRACE-REF" "$_p1" "R-DANGLING-REF" \
-                                "Deleted governed file $_p1 is still referenced by $_decl" "$_decl"
-                            _rc=1
-                        fi
-                    done
+                # An index deletion may be recreated as an untracked worktree file.
+                if ! blob_exists "$_head_rev" "$_target_p"; then
+                    _del_rc=0
+                    check_deleted_references "$_head_rev" "$_target_p" || _del_rc=$?
+                    if [ "$_del_rc" -gt "$_rc" ]; then
+                        _rc="$_del_rc"
+                    fi
                 fi
                 continue
                 ;;
         esac
 
-        # Forbid executable *_spec.spl under doc/06_spec/
         case "$_target_p" in
             doc/06_spec/*_spec.spl)
                 emit_diag "TRACE-PATH" "$_target_p" "R-DOC06-NO-SPL" \
                     "Executable *_spec.spl files are forbidden under doc/06_spec/" "test/03_system/"
-                _rc=1
+                [ "$_rc" -ne 0 ] || _rc=1
                 ;;
         esac
 
-        # Reject self-modified policy without explicit policy-owner approval tag.
-        if [ -n "$_base_rev" ]; then
-            case "$_target_p" in
-                config/traceability/policy.sdn|config/traceability/legacy_baseline.sdn)
-                    if blob_has_provisional_decl "$_head_rev" "$_target_p"; then
-                        emit_diag "TRACE-STAGE" "$_target_p" "R-POLICY-TRUST" \
-                            "Policy or baseline cannot reference provisional IDs" "traceability-policy-owners"
-                        _rc=1
-                    fi
-                    ;;
-            esac
-        fi
-
-        # Inspect blob content for unsettled provisional IDs on governed docs/specs declarations.
-        if blob_exists "$_head_rev" "$_target_p"; then
-            _docs_read=$((_docs_read + 1))
-            if blob_has_provisional_decl "$_head_rev" "$_target_p"; then
+        _blob_rc=0
+        blob_has_provisional_decl "$_head_rev" "$_target_p" || _blob_rc=$?
+        case "$_blob_rc" in
+            0)
+                _docs_read=$((_docs_read + 1))
+                if [ -n "$_base_rev" ]; then
+                    case "$_target_p" in
+                        config/traceability/policy.sdn|config/traceability/legacy_baseline.sdn)
+                            emit_diag "TRACE-STAGE" "$_target_p" "R-POLICY-TRUST" \
+                                "Policy or baseline cannot reference provisional IDs" "traceability-policy-owners"
+                            ;;
+                    esac
+                fi
                 emit_diag "TRACE-ID" "$_target_p" "R-NO-PROV-LANDING" \
                     "Unsettled provisional ID (PROV-*) found in $_target_p" "spipe artifact settle"
-                _rc=1
-            fi
-        fi
+                [ "$_rc" -ne 0 ] || _rc=1
+                ;;
+            1)
+                _docs_read=$((_docs_read + 1))
+                case "$_target_p" in
+                    doc/08_tracking/trace/*.sdn)
+                        _decl_rc=0
+                        check_declared_paths "$_head_rev" "$_target_p" || _decl_rc=$?
+                        if [ "$_decl_rc" -gt "$_rc" ]; then
+                            _rc="$_decl_rc"
+                        fi
+                        ;;
+                esac
+                case "$_target_p" in
+                    "$queue_decl") mv "$_temp_dir/blob" "$_temp_dir/queue-decl" ;;
+                    "$queue_manual") mv "$_temp_dir/blob" "$_temp_dir/queue-manual" ;;
+                    "$queue_spec") mv "$_temp_dir/blob" "$_temp_dir/queue-spec" ;;
+                esac
+                ;;
+            *)
+                emit_diag "TRACE-EVIDENCE" "$_target_p" "R-TRACE-READ" \
+                    "Cannot read governed file from the candidate snapshot" "restore candidate content"
+                _rc=2
+                ;;
+        esac
     done < "$_governed_tmp"
 
-    rm -f "$_changed_tmp" "$_governed_tmp"
-    trap - EXIT
+    # Resolve changed links against the same snapshot and reuse scanned blobs.
+    if [ "$_rc" -eq 0 ] && [ -z "$QUEUE_MODE" ] &&
+        { [ -f "$_temp_dir/queue-decl" ] || [ -f "$_temp_dir/queue-manual" ] ||
+          [ -f "$_temp_dir/queue-spec" ]; } &&
+        blob_exists "$_head_rev" "$queue_decl"; then
+        for _queue_input in "decl:$queue_decl" "manual:$queue_manual" "spec:$queue_spec"; do
+            _queue_blob="$_temp_dir/queue-${_queue_input%%:*}"
+            [ ! -f "$_queue_blob" ] || continue
+            read_blob "$_head_rev" "${_queue_input#*:}" > "$_queue_blob" || return 2
+            _docs_read=$((_docs_read + 1))
+        done
+        queue_scenarios check_queue_anchor
+    fi
+
     if [ "$_rc" -eq 0 ]; then
         echo "trace-enforce-gate: PASS (governed=$_gov_count, docs_read=$_docs_read)"
     fi
     return "$_rc"
+}
+
+expect_trace_failure() {
+    _fixture_match=-Fq
+    if [ "$1" = --exact-line ]; then
+        _fixture_match=-Fxq
+        shift
+    fi
+    _expected_rc="$1"
+    _expected_diag="$2"
+    shift 2
+    _fixture_rc=0
+    _fixture_out=$(sh "$0" --repo "$_tmp" "$@" 2>&1) || _fixture_rc=$?
+    if [ "$_fixture_rc" -ne "$_expected_rc" ] || ! printf '%s\n' "$_fixture_out" | grep "$_fixture_match" -- "$_expected_diag"; then
+        printf 'FAIL: expected exit %s and %s for %s, got %s\n%s\n' \
+            "$_expected_rc" "$_expected_diag" "$*" "$_fixture_rc" "$_fixture_out" >&2
+        return 1
+    fi
 }
 
 run_selftest() {
@@ -296,7 +504,7 @@ run_selftest() {
     _rename_rc=0
     _rename_out=$(sh "$0" --repo "$_tmp" --range "$_base..HEAD" 2>&1) || _rename_rc=$?
     if [ "$_rename_rc" -ne 1 ] || ! printf '%s\n' "$_rename_out" | grep -Fq \
-        "TRACE_DIAG code=TRACE-REF path=doc/05_design/queue_ctrl.md rule=R-DANGLING-REF msg=\"Deleted governed file doc/05_design/queue_ctrl.md is still referenced by $_decl\""; then
+        "TRACE_DIAG code=TRACE-REF path=doc/05_design/queue_ctrl.md rule=R-DANGLING-REF msg=\"Removed governed file doc/05_design/queue_ctrl.md is still referenced by $_decl\""; then
         printf 'FAIL: expected dangling rename reference with exit 1 (got %s)\n%s\n' "$_rename_rc" "$_rename_out" >&2
         return 1
     fi
@@ -354,14 +562,131 @@ run_selftest() {
         echo "FAIL: expected # @req PROV-* in .spl to fail" >&2
         return 1
     fi
+    printf '# @req: PROV-agt1-0001\nval x = 1\n' > "$_tmp/test/01_unit/fixture_spec.spl"
+    git -C "$_tmp" add -A
+    git -C "$_tmp" commit -q -m "spl colon-delimited @req provisional"
+    if sh "$0" --repo "$_tmp" --range "$_base..HEAD" 2>/dev/null; then
+        echo "FAIL: expected # @req: PROV-* in .spl to fail" >&2
+        return 1
+    fi
+
+    # A combined merge can introduce a dangling reference when each PR is clean.
+    # The Git trees in this fixture exercise the same base..candidate CLI as CI.
+    git -C "$_tmp" checkout -q -b merge_fixture_base "$_base"
+    _old_design="doc/05_design/queue progress.md"
+    _new_design="doc/05_design/queue progress moved.md"
+    _old_compact="doc/05_design/queue_progress.md"
+    _new_compact="doc/05_design/queue_progress_moved.md"
+    printf '# Progress\n' > "$_tmp/$_old_design"
+    printf '# Compact reference\n' > "$_tmp/$_old_compact"
+    git -C "$_tmp" add -- "$_old_design" "$_old_compact"
+    git -C "$_tmp" commit -q -m "add candidate design"
+    _merge_base=$(git -C "$_tmp" rev-parse HEAD)
+    git -C "$_tmp" checkout -q -b candidate_decl
+    _decl_path="doc/08_tracking/trace/features/progress.sdn"
+    printf 'design_path: "%s"\nrelated:[%s]\n' "$_old_design" "$_old_compact" > "$_tmp/$_decl_path"
+    git -C "$_tmp" add -- "$_decl_path"
+    git -C "$_tmp" commit -q -m "link candidate design"
+    _decl_sha=$(git -C "$_tmp" rev-parse HEAD)
+    sh "$0" --repo "$_tmp" --range "$_merge_base..HEAD" >/dev/null
+    git -C "$_tmp" checkout -q -b candidate_rename "$_merge_base"
+    git -C "$_tmp" mv -- "$_old_design" "$_new_design"
+    git -C "$_tmp" mv -- "$_old_compact" "$_new_compact"
+    git -C "$_tmp" commit -q -m "move candidate design"
+    _rename_sha=$(git -C "$_tmp" rev-parse HEAD)
+    sh "$0" --repo "$_tmp" --range "$_merge_base..HEAD" >/dev/null
+    git -C "$_tmp" merge -q --no-ff --no-edit candidate_decl
+    expect_trace_failure 1 'code=TRACE-REF' --range "$_merge_base..HEAD"
+    # Base renamed the file while the PR added a link. Neither side by
+    # itself is broken, and the PR delta does not include the deletion.
+    _broken_sha=$(git -C "$_tmp" rev-parse HEAD)
+    (
+        export GITHUB_EVENT_NAME=pull_request GITHUB_SHA="$_broken_sha"
+        export BASE_SHA="$_rename_sha" HEAD_SHA="$_decl_sha"
+        expect_trace_failure 1 "code=TRACE-REF path=$_old_design" --github-event
+        expect_trace_failure 1 "code=TRACE-REF path=$_old_compact" --github-event
+        HEAD_SHA="$_merge_base" expect_trace_failure --exact-line 2 \
+            "trace-enforce-gate: candidate=$_broken_sha event_base=$_rename_sha event_head=$_merge_base observed_parents=$_rename_sha,$_decl_sha" \
+            --github-event
+        BASE_SHA="$_merge_base" expect_trace_failure --exact-line 2 \
+            "trace-enforce-gate: candidate=$_broken_sha event_base=$_merge_base event_head=$_decl_sha observed_parents=$_rename_sha,$_decl_sha" \
+            --github-event
+        GITHUB_SHA="$_decl_sha" expect_trace_failure 2 'checkout does not match' --github-event
+
+        export GITHUB_EVENT_NAME=merge_group
+        export QUEUE_BASE_SHA="$_merge_base" QUEUE_HEAD_SHA="$_broken_sha"
+        expect_trace_failure 1 "code=TRACE-REF path=$_old_design" --github-event
+        QUEUE_HEAD_SHA="$_decl_sha" expect_trace_failure 2 'expected exact merge-group' --github-event
+        QUEUE_BASE_SHA="" expect_trace_failure 2 'expected exact merge-group' --github-event
+        QUEUE_BASE_SHA=HEAD expect_trace_failure 2 'distinct event base' --github-event
+    )
+    printf 'design_path: "%s"\nrelated:[%s]\n' "$_new_design" "$_new_compact" > "$_tmp/$_decl_path"
+    git -C "$_tmp" add -- "$_decl_path"
+    git -C "$_tmp" commit -q -m "repair merged declaration"
+    sh "$0" --repo "$_tmp" --range "$_merge_base..HEAD" >/dev/null
+    _fixed_sha=$(git -C "$_tmp" rev-parse HEAD)
+    GITHUB_EVENT_NAME=merge_group GITHUB_SHA="$_fixed_sha" \
+        QUEUE_BASE_SHA="$_merge_base" QUEUE_HEAD_SHA="$_fixed_sha" \
+        sh "$0" --repo "$_tmp" --github-event >/dev/null
+
+    # Reverse the merge order. The stale declaration now survives unchanged
+    # on the base and the PR removes its target.
+    git -C "$_tmp" checkout -q -b reverse_merge "$_decl_sha"
+    git -C "$_tmp" merge -q --no-ff --no-edit "$_rename_sha"
+    GITHUB_EVENT_NAME=pull_request GITHUB_SHA="$(git -C "$_tmp" rev-parse HEAD)" \
+        BASE_SHA="$_decl_sha" HEAD_SHA="$_rename_sha" \
+        expect_trace_failure 1 "code=TRACE-REF path=$_old_design" --github-event
+    GITHUB_EVENT_NAME=pull_request GITHUB_SHA="$(git -C "$_tmp" rev-parse HEAD)" \
+        BASE_SHA="$_decl_sha" HEAD_SHA="$_rename_sha" \
+        expect_trace_failure 1 "code=TRACE-REF path=$_old_compact" --github-event
+    git -C "$_tmp" merge -q --no-ff --no-edit "$_fixed_sha"
+    GITHUB_EVENT_NAME=pull_request GITHUB_SHA="$(git -C "$_tmp" rev-parse HEAD)" \
+        BASE_SHA="$(git -C "$_tmp" rev-parse HEAD^1)" HEAD_SHA="$_fixed_sha" \
+        sh "$0" --repo "$_tmp" --github-event >/dev/null
+
+    # Staged mode must read the index even if the worktree restores the old file.
+    git -C "$_tmp" checkout -q candidate_decl
+    git -C "$_tmp" rm -q -- "$_old_design"
+    printf '# Progress restored\n' > "$_tmp/$_old_design"
+    expect_trace_failure 1 'code=TRACE-REF' --staged
+    sh "$0" --repo "$_tmp" --worktree >/dev/null
+    git -C "$_tmp" add -- "$_old_design"
+    rm "$_tmp/$_old_design"
+    expect_trace_failure 1 'code=TRACE-REF' --worktree
+    git -C "$_tmp" checkout -q HEAD -- "$_old_design"
+
+    # Markdown code examples may show provisional IDs without declaring them.
+    _markdown="doc/05_design/trace examples.md"
+    cat > "$_tmp/$_markdown" <<'MARKDOWN'
+~~~simple
+# PROV-tilde-example
+~~~
+````markdown
+```simple
+# PROV-backtick-example
+```
+````
+MARKDOWN
+    sh "$0" --repo "$_tmp" --worktree >/dev/null
+    printf '\n# PROV-live-heading\n' >> "$_tmp/$_markdown"
+    expect_trace_failure 1 'code=TRACE-ID' --worktree
+
+    # A candidate must keep the policy, even when the trusted base contains it.
+    expect_trace_failure 2 'rule=R-POLICY-MISSING' --range "$_base..$_no_pol"
+    expect_trace_failure 2 'expected --range BASE..HEAD' --range HEAD
 
     rm -rf "$_tmp"
     trap - EXIT
-    echo "PASS — trace-enforce-gate selftest (9/9 fixtures)"
+    sh "$(dirname "$0")/tests/trace-queue-result-test.shs"
+    echo "PASS — trace-enforce-gate selftest"
 }
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
+        --github-event)
+            MODE="github-event"
+            shift
+            ;;
         --range)
             MODE="range"
             RANGE="${2:-}"
@@ -387,6 +712,12 @@ while [ "$#" -gt 0 ]; do
             REPO_DIR="${2:-.}"
             shift 2
             ;;
+        --queue-result|--run-queue)
+            [ -n "${2:-}" ] && [ -z "$QUEUE_MODE" ] || { usage >&2; exit 2; }
+            QUEUE_MODE="$1"
+            QUEUE_INPUT="$2"
+            shift 2
+            ;;
         --selftest)
             MODE="selftest"
             shift
@@ -402,11 +733,32 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
+if [ -n "$QUEUE_MODE" ]; then
+    case "$MODE" in
+        github-event|range|ref) ;;
+        *) echo "trace-enforce-gate: queue evidence requires a commit candidate" >&2; exit 2 ;;
+    esac
+fi
+
 case "$MODE" in
+    github-event)
+        evaluate_github_event
+        ;;
     selftest)
         run_selftest
         ;;
     range)
+        case "$RANGE" in
+            ..*|*..|*...*)
+                echo "trace-enforce-gate: expected --range BASE..HEAD" >&2
+                exit 2
+                ;;
+            ?*..?*) ;;
+            *)
+                echo "trace-enforce-gate: expected --range BASE..HEAD" >&2
+                exit 2
+                ;;
+        esac
         _base="${RANGE%%..*}"
         _head="${RANGE##*..}"
         evaluate_range_or_snapshot "$_base" "$_head"

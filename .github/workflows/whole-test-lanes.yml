@@ -9,6 +9,7 @@ name: Whole Test Lanes
 #   - One upstream job resolves/builds ONE attested Phase 4+ full CLI per
 #     candidate/host, computes its SHA-256 digest and producer identity, and
 #     distributes that exact artifact to all four whole-test lanes.
+#     The CLI must be built from the checkout under test.
 #   - If resolution fails, a structured SDN blocked receipt (executed=0) is
 #     written and uploaded before failing closed.
 
@@ -16,7 +17,7 @@ on:
   workflow_dispatch:
     inputs:
       lanes:
-        description: 'Lane selection (all, md, comment, unit, sspec)'
+        description: 'Whole-test lane, language-reference (interpreter), typed-queue (native LLVM), or typed-queue-controls (offline only)'
         required: false
         default: 'all'
         type: choice
@@ -26,8 +27,11 @@ on:
           - 'comment'
           - 'unit'
           - 'sspec'
+          - 'language-reference'
+          - 'typed-queue'
+          - 'typed-queue-controls'
       mode:
-        description: 'Test execution mode'
+        description: 'Test execution mode (native selects LLVM with stub fallback disabled)'
         required: false
         default: 'interpreter'
         type: choice
@@ -35,35 +39,75 @@ on:
           - 'interpreter'
           - 'native'
       compiler_phase_floor:
-        description: 'Minimum compiler phase allowed for P4 resolution/build (must be >= 3)'
+        description: 'Minimum compiler phase allowed for P4 resolution/build (3 or 4)'
         required: false
         default: '3'
         type: string
   push:
     branches: ['release/**']
     paths:
+      - 'README.md'
       - 'test/**'
       - 'src/**'
       - 'doc/**'
       - 'config/simple.test.sdn'
       - 'config/sdoctest.sdn'
       - 'scripts/check/run-whole-test-lanes.shs'
+      - 'scripts/check/check-typed-queue.shs'
+      - 'scripts/check/check-typed-queue-incremental.cjs'
+      - 'scripts/check/test-typed-queue-focused.cjs'
+      - 'scripts/check/git-input-verifier.cjs'
+      - 'scripts/check/trace-queue-result.shs'
+      - 'scripts/check/check-trace-queue-live-replays.shs'
+      - 'scripts/check/resolve-whole-test-cli.shs'
+      - 'scripts/check/test-whole-test-cli-resolution.shs'
       - '.github/workflows/whole-test-lanes.yml'
 
 permissions:
   contents: read
+
+# Use the same provider selection for blocked receipts and the matrix run.
+env:
+  TEST_MODE: ${{ inputs.mode || 'interpreter' }}
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 
 jobs:
+  typed-queue-controls:
+    name: Typed Queue Offline Controls
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.lanes == 'typed-queue-controls' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Check archive tools
+        run: command -v zip && command -v unzip
+      - name: Check typed queue fixtures and diagnostics
+        run: |
+          echo "Offline controls for $GITHUB_SHA. No compiler or native queue execution."
+          sh scripts/check/check-typed-queue.shs --self-test
+      - name: Check lane verdicts and receipt handling
+        run: sh scripts/check/run-whole-test-lanes.shs --selftest
+      - name: Check the managed adapter with simulated workers
+        run: node --test scripts/check/test-typed-queue-focused.cjs
+
   resolve-phase4-cli:
     name: Resolve Attested Phase 4 CLI
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.lanes != 'typed-queue-controls' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     outputs:
       cli_digest: ${{ steps.resolve.outputs.cli_digest }}
+      runtime_digest: ${{ steps.resolve.outputs.runtime_digest }}
+      compiler_source_commit: ${{ steps.resolve.outputs.compiler_source_commit }}
+      producer_source_commit: ${{ steps.resolve.outputs.producer_source_commit }}
       producer_phase: ${{ steps.resolve.outputs.producer_phase }}
       producer_digest: ${{ steps.resolve.outputs.producer_digest }}
       producer_source: ${{ steps.resolve.outputs.producer_source }}
@@ -74,165 +118,48 @@ jobs:
         with:
           persist-credentials: false
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Check archive tools
+        run: command -v zip && command -v unzip
+      - name: Check lane verdict and receipt handling
+        run: |
+          sh scripts/check/run-whole-test-lanes.shs --selftest
+          sh scripts/check/test-whole-test-cli-resolution.shs
+          node --test scripts/check/test-typed-queue-focused.cjs
+
       - name: Resolve or build single attested Phase 4 full CLI (Phase >= 3 floor)
         id: resolve
         shell: sh
         env:
           GH_TOKEN: ${{ github.token }}
+          REQUESTED_LANE: ${{ inputs.lanes }}
           COMPILER_PHASE_FLOOR: ${{ inputs.compiler_phase_floor || '3' }}
-          TEST_MODE: ${{ inputs.mode || 'interpreter' }}
         run: |
           set -eu
           bundle_dir="$PWD/build/whole-test-lanes/p4-cli-bundle"
-          mkdir -p "$bundle_dir/bin"
-
-          floor=$COMPILER_PHASE_FLOOR
-          case "$floor" in
-            ''|*[!0-9]*)
-              sh scripts/check/run-whole-test-lanes.shs --lane all --mode "$TEST_MODE" \
-                --results-dir "$bundle_dir" --source-commit "$GITHUB_SHA" \
-                --write-blocked-receipt "invalid compiler_phase_floor='$floor' (integer >= 3 required)" || true
-              exit 2 ;;
-          esac
-          if [ "$floor" -lt 3 ]; then
-            sh scripts/check/run-whole-test-lanes.shs --lane all --mode "$TEST_MODE" \
-              --results-dir "$bundle_dir" --source-commit "$GITHUB_SHA" \
-              --write-blocked-receipt "refusing compiler_phase_floor=$floor (< 3); Rust seed / Phase 1 / Phase 2 are forbidden" || true
-            exit 2
-          fi
-
-          is_p4_cli() {
-            _bin=$1
-            [ -f "$_bin" ] && [ -x "$_bin" ] || return 1
-            _ver=$("$_bin" --version 2>/dev/null | sed -n '1p' | tr 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' 'abcdefghijklmnopqrstuvwxyz') || return 1
-            case "$_ver" in
-              ''|*seed*|*simple-bootstrap*) return 1 ;;
-            esac
-            "$_bin" test --help >/dev/null 2>&1 || return 1
-            return 0
-          }
-
-          resolved=""
-          producer_phase=4
-          producer_digest=""
-          producer_source="local"
-          asset_root=""
-
-          # 1. Local Phase 4 full CLI if already materialized on runner.
-          for cand in \
-            "$PWD/bin/release/x86_64-unknown-linux-gnu/simple" \
-            "$PWD/build/phased-selfhost/phase4/simple" \
-            "$PWD/build/bootstrap/stage4/simple"; do
-            if is_p4_cli "$cand"; then
-              resolved=$cand
-              producer_phase=4
-              producer_source="runner-local:$cand"
-              echo "Using local Phase 4 CLI: $resolved"
-              break
-            fi
-          done
-
-          # 2. Download a Phase >= floor package (simple-bootstrap-*-linux-x86_64.spk).
-          #    If Phase >= 4 full CLI, use directly; if Phase 3, build Phase 4 from it once.
-          if [ -z "$resolved" ]; then
-            dl_root="$RUNNER_TEMP/whole-test-compiler"
-            mkdir -p "$dl_root"
-            tags=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
-              --jq '.[] | select(.draft == false) | select(.tag_name | test("^(rc-|v)")) | select(.assets | any(.name | test("^simple-bootstrap-.*-linux-x86_64\\.spk$"))) | .tag_name' \
-              2>/dev/null || true)
-            p3_bin=""
-            p3_tag=""
-            p3_root=""
-            for tag in $tags; do
-              dl="$dl_root/$tag"
-              rm -rf "$dl" && mkdir -p "$dl"
-              gh release download "$tag" -R "$GITHUB_REPOSITORY" --pattern 'simple-bootstrap-*-linux-x86_64.spk' -D "$dl" >/dev/null 2>&1 || continue
-              spk=$(ls "$dl"/*.spk 2>/dev/null | sed -n '1p')
-              [ -n "$spk" ] || continue
-              tar -xzf "$spk" -C "$dl" || continue
-              cand=$(find "$dl" \( -path '*/bin/simple-runtime' -o -path '*/bin/simple' \) -type f | sed -n '1p')
-              [ -n "$cand" ] || continue
-              chmod +x "$cand"
-              pkg_root=$(CDPATH= cd -- "$(dirname -- "$cand")/.." && pwd -P)
-              phase=0
-              if [ -r "$pkg_root/PHASE" ]; then
-                phase=$(tr -cd '0-9' < "$pkg_root/PHASE")
-                [ -n "$phase" ] || phase=0
-              fi
-              if [ "$phase" -lt "$floor" ]; then
-                echo "Skipping $tag ($cand): PHASE=$phase < floor $floor"
-                continue
-              fi
-              if [ "$phase" -ge 4 ] && is_p4_cli "$cand"; then
-                resolved=$cand
-                asset_root=$pkg_root
-                producer_phase=$phase
-                producer_source="release:$tag"
-                echo "Using downloaded Phase $phase full CLI from $tag: $resolved"
-                break
-              fi
-              if [ "$phase" -ge 3 ] && [ -z "$p3_bin" ]; then
-                p3_bin=$cand
-                p3_tag=$tag
-                p3_root=$pkg_root
-              fi
-            done
-
-            if [ -z "$resolved" ] && [ -n "$p3_bin" ]; then
-              producer_phase=3
-              producer_digest=$(sha256sum "$p3_bin" | awk '{print $1}')
-              producer_source="release-p3-built-p4:$p3_tag"
-              echo "Building Phase 4 full CLI once from Phase 3 release $p3_tag ($p3_bin) — never from Rust seed/P1/P2"
-              SIMPLE_ASSET_ROOT="$p3_root" sh scripts/bootstrap/build-phase3-phase4.shs \
-                --phase=p4 \
-                --p3b-bin="$p3_bin" \
-                --build-root="$RUNNER_TEMP/whole-test-p4" \
-                --non-interactive
-              p4_cand=$(find "$RUNNER_TEMP/whole-test-p4" -type f -name simple | sed -n '1p')
-              if [ -n "$p4_cand" ] && is_p4_cli "$p4_cand"; then
-                resolved=$p4_cand
-              fi
+          blocked=
+          if [ "$REQUESTED_LANE" = typed-queue ]; then
+            # This checks fixture generation only. Native credit belongs to the lane.
+            if ! sh scripts/check/check-typed-queue.shs --self-test; then
+              blocked="typed queue fixture preflight failed"
+            elif ! changes=$(git status --porcelain --untracked-files=normal --ignore-submodules=none) || [ -n "$changes" ]; then
+              blocked="typed queue checkout not clean after preflight"
             fi
           fi
-
-          if [ -z "$resolved" ]; then
-            sh scripts/check/run-whole-test-lanes.shs --lane all --mode "$TEST_MODE" \
+          if [ -n "$blocked" ] || ! sh scripts/check/resolve-whole-test-cli.shs "$bundle_dir"; then
+            set -- --lane "${REQUESTED_LANE:-all}" --mode "$TEST_MODE"
+            if [ "$REQUESTED_LANE" = language-reference ]; then
+              set -- --lane md --mode interpreter --language-reference
+            elif [ "$REQUESTED_LANE" = typed-queue ]; then
+              set -- --lane typed-queue --mode native
+            fi
+            sh scripts/check/run-whole-test-lanes.shs "$@" \
               --results-dir "$bundle_dir" --source-commit "$GITHUB_SHA" \
-              --producer-phase "$floor" \
-              --write-blocked-receipt "no acceptable Phase >= $floor producer available to provide Phase 4+ full CLI (Rust seed/P1/P2 fallback forbidden)" || true
+              --write-blocked-receipt "${blocked:-Phase 4 CLI admission failed (see resolver log)}" || true
             exit 2
           fi
-
-          cp -f "$resolved" "$bundle_dir/bin/simple"
-          chmod +x "$bundle_dir/bin/simple"
-          printf '4\n' > "$bundle_dir/PHASE"
-          if [ -n "$asset_root" ] && [ -d "$asset_root/lib" ]; then
-            cp -R "$asset_root/lib" "$bundle_dir/lib"
-          fi
-
-          cli_digest=$(sha256sum "$bundle_dir/bin/simple" | awk '{print $1}')
-          if [ -z "$producer_digest" ]; then
-            producer_digest=$cli_digest
-          fi
-
-          {
-            printf '%s\n' "# Attested Phase 4 CLI resolution receipt (SDN)"
-            printf '%s\n' "whole_test_cli_resolution:"
-            printf '%s\n' "  schema: simple-whole-test-cli-resolution-v1"
-            printf '%s\n' "  source_commit: \"$GITHUB_SHA\""
-            printf '%s\n' "  host_triple: \"x86_64-unknown-linux-gnu\""
-            printf '%s\n' "  compiler_phase_floor: $floor"
-            printf '%s\n' "  producer_phase: $producer_phase"
-            printf '%s\n' "  producer_digest: \"$producer_digest\""
-            printf '%s\n' "  producer_source: \"$producer_source\""
-            printf '%s\n' "  cli_digest: \"$cli_digest\""
-            printf '%s\n' "  status: resolved"
-          } > "$bundle_dir/resolution-receipt.sdn"
-          echo "cli_digest=$cli_digest" >> "$GITHUB_OUTPUT"
-          echo "producer_phase=$producer_phase" >> "$GITHUB_OUTPUT"
-          echo "producer_digest=$producer_digest" >> "$GITHUB_OUTPUT"
-          echo "producer_source=$producer_source" >> "$GITHUB_OUTPUT"
-          echo "artifact_name=whole-test-phase4-cli-${GITHUB_RUN_ID}" >> "$GITHUB_OUTPUT"
 
       - name: Upload attested Phase 4 CLI bundle or blocked receipt
         uses: actions/upload-artifact@v4
@@ -261,36 +188,98 @@ jobs:
         with:
           persist-credentials: false
 
+      - uses: actions/setup-node@v4
+        if: matrix.lane == 'typed-queue'
+        with:
+          node-version: 20
+
       - name: Download attested Phase 4 CLI bundle
+        id: download
         uses: actions/download-artifact@v4
         with:
           name: ${{ needs.resolve-phase4-cli.outputs.artifact_name }}
           path: build/whole-test-lanes/p4-cli-bundle
 
       - name: Run whole-test lane (${{ matrix.lane }})
+        # A failed download still needs a focused, zero-execution receipt.
+        if: ${{ success() || (failure() && (matrix.lane == 'language-reference' || matrix.lane == 'typed-queue') && steps.download.outcome == 'failure') }}
         shell: sh
         env:
           LANE: ${{ matrix.lane }}
-          TEST_MODE: ${{ inputs.mode || 'interpreter' }}
+          DOWNLOAD_OUTCOME: ${{ steps.download.outcome }}
           CLI_DIGEST: ${{ needs.resolve-phase4-cli.outputs.cli_digest }}
+          RUNTIME_DIGEST: ${{ needs.resolve-phase4-cli.outputs.runtime_digest }}
+          COMPILER_SOURCE_COMMIT: ${{ needs.resolve-phase4-cli.outputs.compiler_source_commit }}
+          PRODUCER_SOURCE_COMMIT: ${{ needs.resolve-phase4-cli.outputs.producer_source_commit }}
           PRODUCER_PHASE: ${{ needs.resolve-phase4-cli.outputs.producer_phase }}
           PRODUCER_DIGEST: ${{ needs.resolve-phase4-cli.outputs.producer_digest }}
         run: |
           set -eu
           bundle_dir="$PWD/build/whole-test-lanes/p4-cli-bundle"
           cli_bin="$bundle_dir/bin/simple"
-          chmod +x "$cli_bin"
-          if [ -d "$bundle_dir/lib" ]; then
-            export SIMPLE_ASSET_ROOT="$bundle_dir"
+          # Keep the matrix name for artifacts, including blocked summaries.
+          set -- --lane "$LANE" --mode "$TEST_MODE"
+          if [ "$LANE" = language-reference ]; then
+            set -- --lane md --mode interpreter --language-reference
+          elif [ "$LANE" = typed-queue ]; then
+            set -- --lane typed-queue --mode native
           fi
-          sh scripts/check/run-whole-test-lanes.shs \
-            --lane "$LANE" \
+          if [ "$LANE" = language-reference ] || [ "$LANE" = typed-queue ]; then
+            block_focused_lane() {
+              reason=$1
+              set -- --lane typed-queue --mode native
+              if [ "$LANE" = language-reference ]; then
+                set -- --lane md --mode interpreter --language-reference
+              fi
+              sh scripts/check/run-whole-test-lanes.shs "$@" \
+                --results-dir "build/whole-test-lanes/$LANE" --source-commit "$GITHUB_SHA" \
+                --write-blocked-receipt "$reason" || true
+              exit 2
+            }
+            [ "$DOWNLOAD_OUTCOME" = success ] || block_focused_lane "Phase 4 CLI bundle download failed"
+            [ -s "$bundle_dir/resolution-receipt.sdn" ] || block_focused_lane "resolution receipt missing or empty"
+            # Invalid commit arguments would stop the runner before it can write a receipt.
+            if [ "$COMPILER_SOURCE_COMMIT" != "$GITHUB_SHA" ] || [ "${#PRODUCER_SOURCE_COMMIT}" -ne 40 ] ||
+               printf '%s' "$PRODUCER_SOURCE_COMMIT" | grep -q '[^0-9a-f]'; then
+              block_focused_lane "missing or invalid resolver source commits"
+            fi
+            if [ "$LANE" = typed-queue ]; then
+              for field in "source_commit: \"$GITHUB_SHA\"" "compiler_source_commit: \"$COMPILER_SOURCE_COMMIT\"" \
+                           "producer_source_commit: \"$PRODUCER_SOURCE_COMMIT\"" "producer_phase: $PRODUCER_PHASE" \
+                           "producer_digest: \"$PRODUCER_DIGEST\"" "runtime_digest: \"$RUNTIME_DIGEST\"" "cli_digest: \"$CLI_DIGEST\""; do
+                grep -Fxq "  $field" "$bundle_dir/resolution-receipt.sdn" || block_focused_lane "resolver receipt mismatch"
+              done
+            fi
+          fi
+          if ! printf '%s  %s\n' "$RUNTIME_DIGEST" "$bundle_dir/runtime.tar.gz" | sha256sum -c - ||
+             ! tar -xzf "$bundle_dir/runtime.tar.gz" -C "$bundle_dir"; then
+            sh scripts/check/run-whole-test-lanes.shs "$@" \
+              --results-dir "build/whole-test-lanes/$LANE" --source-commit "$GITHUB_SHA" \
+              --write-blocked-receipt "runtime archive missing, corrupt or mismatched" || true
+            exit 2
+          fi
+          export SIMPLE_ASSET_ROOT="$bundle_dir"
+          export SIMPLE_TOOL_DIR="$bundle_dir/bin"
+          mkdir -p "build/whole-test-lanes/$LANE"
+          if ! cp "$bundle_dir/resolution-receipt.sdn" "build/whole-test-lanes/$LANE/"; then
+            if [ "$LANE" = language-reference ] || [ "$LANE" = typed-queue ]; then
+              block_focused_lane "resolution receipt copy failed"
+            fi
+            exit 1
+          fi
+          # Run the managed S1/S2 interpreter check before the broader SSpec
+          # suite, after the lane runner has qualified the unpacked CLI.
+          if [ "$LANE" = sspec ]; then
+            set -- "$@" --trace-queue
+          fi
+          sh scripts/check/run-whole-test-lanes.shs "$@" \
             --compiler "$cli_bin" \
             --cli-digest "$CLI_DIGEST" \
             --producer-phase "$PRODUCER_PHASE" \
             --producer-digest "$PRODUCER_DIGEST" \
+            --producer-source-commit "$PRODUCER_SOURCE_COMMIT" \
+            --compiler-source-commit "$COMPILER_SOURCE_COMMIT" \
             --source-commit "$GITHUB_SHA" \
-            --mode "$TEST_MODE" \
             --results-dir "build/whole-test-lanes/$LANE"
 
       - name: Upload lane SDN receipt and log
