@@ -14,6 +14,7 @@ REPO_DIR="."
 QUEUE_MODE=""
 QUEUE_INPUT=""
 HYDRATE_QUEUE_GRAPH=0
+J03_EXPORT=""
 . "$(dirname "$0")/trace-queue-anchors.shs"
 
 usage() {
@@ -31,6 +32,7 @@ Options:
   --run-queue <cli>      Run S1/S2 with an admitted CLI in a clean candidate checkout
   --queue-result <file>  Diagnose a saved worker stream only (no acceptance credit)
   --selftest             Run self-contained synthetic enforcement tests
+  --selftest-j03-export DIR  Publish the combined Git fixture in fresh DIR/ready
   -h, --help             Show this help
 EOF
 }
@@ -663,7 +665,100 @@ expect_trace_failure() {
     fi
 }
 
-run_selftest() {
+write_j03_declarations() {
+    # The snapshot facts codec supports this SDN record. The same
+    # authored document IDs survive the move; only their locators change.
+    cat <<EOF
+{
+  "schema": {"name": "simple.trace.declarations", "version": 1},
+  "nodes": [
+    {"id": "document:j03-queue-progress", "kind": "document", "title": "Queue progress"},
+    {"id": "document:j03-queue-progress-compact", "kind": "document", "title": "Compact queue progress"}
+  ],
+  "test_definitions": [],
+  "claims": [],
+  "origins": [],
+  "locators": [
+    {"entity_id": "document:j03-queue-progress", "path": "$1", "locator_kind": "file", "locator": ""},
+    {"entity_id": "document:j03-queue-progress-compact", "path": "$2", "locator_kind": "file", "locator": ""}
+  ]
+}
+EOF
+}
+
+publish_j03_fixture() (
+    _bundle_root="$_tmp/.git/j03-handoff"
+    mkdir -- "$_bundle_root"
+    _consumer_blob=$(git -C "$_tmp" rev-parse --verify "$_decl_sha:$_decl_path")
+    [ "$_consumer_blob" = "$(git -C "$_tmp" rev-parse --verify "$_broken_sha:$_decl_path")" ]
+    [ "$_consumer_blob" = "$(git -C "$_tmp" rev-parse --verify "$_reverse_broken:$_decl_path")" ]
+    _repair_blob=$(git -C "$_tmp" rev-parse --verify "$_fixed_sha:$_decl_path")
+    [ "$_repair_blob" != "$_consumer_blob" ]
+    [ "$_repair_blob" = "$(git -C "$_tmp" rev-parse --verify "$_reverse_repaired:$_decl_path")" ]
+    [ "$(git -C "$_tmp" rev-parse "$_reverse_repaired^{tree}")" = "$(git -C "$_tmp" rev-parse "$_fixed_sha^{tree}")" ]
+    [ "$(git -C "$_tmp" diff --name-only "$_broken_sha" "$_fixed_sha")" = "$_decl_path" ]
+    _base_locator_blob=$(git -C "$_tmp" rev-parse --verify "$_merge_base:$_locator_path")
+    _moved_locator_blob=$(git -C "$_tmp" rev-parse --verify "$_rename_sha:$_locator_path")
+    [ "$_base_locator_blob" != "$_moved_locator_blob" ]
+    [ "$_base_locator_blob" = "$(git -C "$_tmp" rev-parse --verify "$_decl_sha:$_locator_path")" ]
+    for _locator_snapshot in "$_broken_sha" "$_fixed_sha" "$_reverse_broken" "$_reverse_repaired"; do
+        [ "$_moved_locator_blob" = "$(git -C "$_tmp" rev-parse --verify "$_locator_snapshot:$_locator_path")" ]
+    done
+    write_j03_declarations "$_old_design" "$_old_compact" > "$_bundle_root/base-locators.sdn"
+    write_j03_declarations "$_new_design" "$_new_compact" > "$_bundle_root/moved-locators.sdn"
+    git -C "$_tmp" cat-file blob "$_base_locator_blob" > "$_bundle_root/base-actual.sdn"
+    git -C "$_tmp" cat-file blob "$_moved_locator_blob" > "$_bundle_root/moved-actual.sdn"
+    cmp "$_bundle_root/base-locators.sdn" "$_bundle_root/base-actual.sdn"
+    cmp "$_bundle_root/moved-locators.sdn" "$_bundle_root/moved-actual.sdn"
+
+    set --
+    {
+        # v2 extends the v1 Git identity record with authored locator blobs.
+        printf 'schema: "simple.trace-j03-git-fixture/v2"\nscope: "offline-synthetic-git-objects"\n'
+        printf 'object_format: "%s"\n' "$(git -C "$_tmp" rev-parse --show-object-format)"
+        printf 'declaration_path: "%s"\nuntouched_declaration_blob: "%s"\nrepaired_declaration_blob: "%s"\n' \
+            "$_decl_path" "$_consumer_blob" "$_repair_blob"
+        printf 'locator_declaration_path: "%s"\nbase_locator_blob: "%s"\nmoved_locator_blob: "%s"\n' \
+            "$_locator_path" "$_base_locator_blob" "$_moved_locator_blob"
+        printf 'snapshots |role, ref, commit, tree|\n'
+        for _snapshot in base:"$_merge_base" rename:"$_rename_sha" consumer:"$_decl_sha" \
+            broken:"$_broken_sha" repaired:"$_fixed_sha" \
+            reverse_broken:"$_reverse_broken" reverse_repaired:"$_reverse_repaired"; do
+            _role=${_snapshot%%:*}
+            _commit=${_snapshot#*:}
+            _ref=refs/heads/j03/$_role
+            _tree=$(git -C "$_tmp" rev-parse --verify "$_commit^{tree}")
+            git -C "$_tmp" update-ref "$_ref" "$_commit"
+            printf '    "%s", "%s", "%s", "%s"\n' "$_role" "$_ref" "$_commit" "$_tree"
+            set -- "$@" "$_ref"
+        done
+        printf 'renames |old_path, new_path, blob|\n'
+        for _pair in "$_old_design:$_new_design" "$_old_compact:$_new_compact"; do
+            _old=${_pair%%:*}
+            _new=${_pair#*:}
+            _old_blob=$(git -C "$_tmp" rev-parse --verify "$_merge_base:$_old")
+            [ "$_old_blob" = "$(git -C "$_tmp" rev-parse --verify "$_fixed_sha:$_new")" ]
+            [ "$_old_blob" = "$(git -C "$_tmp" rev-parse --verify "$_broken_sha:$_new")" ]
+            printf '    "%s", "%s", "%s"\n' "$_old" "$_new" "$_old_blob"
+        done
+    } > "$_bundle_root/fixture.sdn"
+    git -C "$_tmp" bundle create "$_bundle_root/snapshots.bundle" "$@"
+    export_script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+    . "$export_script_dir/../lib/host.shs"
+    _bundle_sha=$(host_sha256_file "$_bundle_root/snapshots.bundle")
+    _gate_sha=$(host_sha256_file "$0")
+    printf 'bundle_sha256: "%s"\ngate_sha256: "%s"\n' "$_bundle_sha" "$_gate_sha" >> "$_bundle_root/fixture.sdn"
+
+    # Use the caller's private output parent and reserve the destination
+    # exclusively. Publish both files in one same-filesystem rename.
+    mkdir -- "$J03_EXPORT" || return 2
+    mkdir -- "$J03_EXPORT/.pending"
+    cp -- "$_bundle_root/fixture.sdn" "$_bundle_root/snapshots.bundle" "$J03_EXPORT/.pending/"
+    mv -- "$J03_EXPORT/.pending" "$J03_EXPORT/ready"
+    printf 'PASS - J03 synthetic Git fixture exported to %s/ready\n' "$J03_EXPORT"
+)
+
+init_selftest_repo() {
     _tmp="$(mktemp -d)"
     trap 'rm -rf "$_tmp"' EXIT
 
@@ -679,6 +774,9 @@ run_selftest() {
     git -C "$_tmp" commit -q -m "base"
     _base=$(git -C "$_tmp" rev-parse HEAD)
 
+}
+
+run_selftest_basics() {
     # Case 1: Unrelated source edit -> fast-path skip (0 docs read).
     git -C "$_tmp" checkout -q -b unrelated
     printf 'fn main():\n    1\n' > "$_tmp/src/app/cli/main.spl"
@@ -871,6 +969,54 @@ run_selftest() {
         return 1
     fi
 
+}
+
+run_selftest_queue_hydration() {
+    # Both endpoints alone do not connect a depth-one grouped checkout. The
+    # sanctioned local-origin fetch must restore the actual multi-commit path.
+    check_shallow_queue() (
+        _shallow="$1"
+        _queue_head="$2"
+        git init -q "$_shallow"
+        git -C "$_shallow" remote add origin "$_tmp"
+        git -C "$_shallow" fetch -q --no-tags --depth=1 origin "$_queue_head" "$_merge_base"
+        git -C "$_shallow" checkout -q --detach "$_queue_head"
+        export GITHUB_EVENT_NAME=merge_group GITHUB_SHA="$_queue_head"
+        export QUEUE_BASE_SHA="$_merge_base" QUEUE_HEAD_SHA="$_queue_head"
+        _shallow_rc=0
+        sh "$0" --repo "$_shallow" --github-event >"$_tmp/shallow.log" 2>&1 || _shallow_rc=$?
+        if [ "$_shallow_rc" -ne 2 ] || ! grep -Fq 'merge-group base is not a proven ancestor of candidate' "$_tmp/shallow.log"; then
+            cat "$_tmp/shallow.log" >&2
+            exit 1
+        fi
+        sh "$0" --repo "$_shallow" --github-event --hydrate-merge-group >/dev/null
+    )
+    check_shallow_queue "$_tmp/.git/trace-queue-shallow" "$_fixed_sha"
+
+    # A deeper queue must work too. Build a same-tree history in one Git
+    # process and verify it outgrows the bounded deepen step.
+    (
+        _previous=$_fixed_sha
+        _n=1
+        while [ "$_n" -le 68 ]; do
+            printf 'commit refs/heads/trace_deep_queue\nmark :%s\ncommitter Trace Test <test@example.com> 1700000000 +0000\ndata 9\nqueue hop\nfrom %s\n\n' \
+                "$_n" "$_previous"
+            _previous=":$_n"
+            _n=$((_n + 1))
+        done
+    ) | git -C "$_tmp" fast-import --quiet
+    _deep_head=$(git -C "$_tmp" rev-parse refs/heads/trace_deep_queue)
+    _deep_checkout="$_tmp/.git/trace-queue-deep"
+    check_shallow_queue "$_deep_checkout" "$_deep_head"
+    [ "$(git -C "$_deep_checkout" rev-parse --is-shallow-repository)" = false ]
+}
+
+run_selftest() {
+    init_selftest_repo
+    if [ -z "$J03_EXPORT" ]; then
+        run_selftest_basics
+    fi
+
     # A combined merge can introduce a dangling reference when each PR is clean.
     # The Git trees in this fixture exercise the same base..candidate CLI as CI.
     git -C "$_tmp" checkout -q -b merge_fixture_base "$_base"
@@ -880,7 +1026,9 @@ run_selftest() {
     _new_compact="doc/05_design/queue_progress_moved.md"
     printf '# Progress\n' > "$_tmp/$_old_design"
     printf '# Compact reference\n' > "$_tmp/$_old_compact"
-    git -C "$_tmp" add -- "$_old_design" "$_old_compact"
+    _locator_path="doc/08_tracking/trace/features/progress-identity.sdn"
+    write_j03_declarations "$_old_design" "$_old_compact" > "$_tmp/$_locator_path"
+    git -C "$_tmp" add -- "$_old_design" "$_old_compact" "$_locator_path"
     git -C "$_tmp" commit -q -m "add candidate design"
     _merge_base=$(git -C "$_tmp" rev-parse HEAD)
     git -C "$_tmp" checkout -q -b candidate_decl
@@ -893,6 +1041,8 @@ run_selftest() {
     git -C "$_tmp" checkout -q -b candidate_rename "$_merge_base"
     git -C "$_tmp" mv -- "$_old_design" "$_new_design"
     git -C "$_tmp" mv -- "$_old_compact" "$_new_compact"
+    write_j03_declarations "$_new_design" "$_new_compact" > "$_tmp/$_locator_path"
+    git -C "$_tmp" add -- "$_locator_path"
     git -C "$_tmp" commit -q -m "move candidate design"
     _rename_sha=$(git -C "$_tmp" rev-parse HEAD)
     sh "$0" --repo "$_tmp" --range "$_merge_base..HEAD" >/dev/null
@@ -937,48 +1087,15 @@ run_selftest() {
         QUEUE_BASE_SHA="$_disconnected" QUEUE_HEAD_SHA="$_fixed_sha" \
         expect_trace_failure 2 'merge-group base is not a proven ancestor of candidate' --github-event
 
-    # Both endpoints alone do not connect a depth-one grouped checkout. The
-    # sanctioned local-origin fetch must restore the actual multi-commit path.
-    check_shallow_queue() (
-        _shallow="$1"
-        _queue_head="$2"
-        git init -q "$_shallow"
-        git -C "$_shallow" remote add origin "$_tmp"
-        git -C "$_shallow" fetch -q --no-tags --depth=1 origin "$_queue_head" "$_merge_base"
-        git -C "$_shallow" checkout -q --detach "$_queue_head"
-        export GITHUB_EVENT_NAME=merge_group GITHUB_SHA="$_queue_head"
-        export QUEUE_BASE_SHA="$_merge_base" QUEUE_HEAD_SHA="$_queue_head"
-        _shallow_rc=0
-        sh "$0" --repo "$_shallow" --github-event >"$_tmp/shallow.log" 2>&1 || _shallow_rc=$?
-        if [ "$_shallow_rc" -ne 2 ] || ! grep -Fq 'merge-group base is not a proven ancestor of candidate' "$_tmp/shallow.log"; then
-            cat "$_tmp/shallow.log" >&2
-            exit 1
-        fi
-        sh "$0" --repo "$_shallow" --github-event --hydrate-merge-group >/dev/null
-    )
-    check_shallow_queue "$_tmp/.git/trace-queue-shallow" "$_fixed_sha"
-
-    # A deeper queue must work too. Build a same-tree history in one Git
-    # process and verify it outgrows the bounded deepen step.
-    (
-        _previous=$_fixed_sha
-        _n=1
-        while [ "$_n" -le 68 ]; do
-            printf 'commit refs/heads/trace_deep_queue\nmark :%s\ncommitter Trace Test <test@example.com> 1700000000 +0000\ndata 9\nqueue hop\nfrom %s\n\n' \
-                "$_n" "$_previous"
-            _previous=":$_n"
-            _n=$((_n + 1))
-        done
-    ) | git -C "$_tmp" fast-import --quiet
-    _deep_head=$(git -C "$_tmp" rev-parse refs/heads/trace_deep_queue)
-    _deep_checkout="$_tmp/.git/trace-queue-deep"
-    check_shallow_queue "$_deep_checkout" "$_deep_head"
-    [ "$(git -C "$_deep_checkout" rev-parse --is-shallow-repository)" = false ]
+    if [ -z "$J03_EXPORT" ]; then
+        run_selftest_queue_hydration
+    fi
 
     # Reverse the merge order. The stale declaration now survives unchanged
     # on the base and the PR removes its target.
     git -C "$_tmp" checkout -q -b reverse_merge "$_decl_sha"
     git -C "$_tmp" merge -q --no-ff --no-edit "$_rename_sha"
+    _reverse_broken=$(git -C "$_tmp" rev-parse HEAD)
     GITHUB_EVENT_NAME=pull_request GITHUB_SHA="$(git -C "$_tmp" rev-parse HEAD)" \
         BASE_SHA="$_decl_sha" HEAD_SHA="$_rename_sha" \
         expect_trace_failure 1 "code=TRACE-REF path=$_old_design" --github-event
@@ -986,9 +1103,15 @@ run_selftest() {
         BASE_SHA="$_decl_sha" HEAD_SHA="$_rename_sha" \
         expect_trace_failure 1 "code=TRACE-REF path=$_old_compact" --github-event
     git -C "$_tmp" merge -q --no-ff --no-edit "$_fixed_sha"
+    _reverse_repaired=$(git -C "$_tmp" rev-parse HEAD)
     GITHUB_EVENT_NAME=pull_request GITHUB_SHA="$(git -C "$_tmp" rev-parse HEAD)" \
         BASE_SHA="$(git -C "$_tmp" rev-parse HEAD^1)" HEAD_SHA="$_fixed_sha" \
         sh "$0" --repo "$_tmp" --github-event >/dev/null
+
+    if [ -n "$J03_EXPORT" ]; then
+        publish_j03_fixture
+        return
+    fi
 
     # Staged mode must read the index even if the worktree restores the old file.
     git -C "$_tmp" checkout -q candidate_decl
@@ -1071,6 +1194,26 @@ while [ "$#" -gt 0 ]; do
         --selftest)
             MODE="selftest"
             shift
+            ;;
+        --selftest-j03-export)
+            if [ "$#" -ne 2 ] || [ -n "$MODE" ]; then
+                echo 'trace-enforce-gate: use --selftest-j03-export with one output directory' >&2
+                exit 2
+            fi
+            unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+            export GIT_NO_REPLACE_OBJECTS=1
+            MODE="selftest"
+            J03_EXPORT="${2:-}"
+            case "$J03_EXPORT" in
+                /|*/|*/.|*/..) echo 'trace-enforce-gate: expected a fresh J03 export directory' >&2; exit 2 ;;
+                /*) ;;
+                *) echo 'trace-enforce-gate: J03 export directory must be absolute' >&2; exit 2 ;;
+            esac
+            if [ -e "$J03_EXPORT" ] || [ -L "$J03_EXPORT" ]; then
+                echo 'trace-enforce-gate: J03 export directory already exists' >&2
+                exit 2
+            fi
+            shift 2
             ;;
         -h|--help)
             usage

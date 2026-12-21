@@ -77,6 +77,44 @@ timeout -k 10 620 unshare --user --map-root-user --net --pid --fork --mount-proc
     ' replay "$run" "$CLIENT_SYSROOT" "$GHDL_ROOT"
 ```
 
+## Strict native RSP replay
+
+The monitor-only invocation above retains its existing scope. To qualify native
+RSP stepping, use the same pinned clients and isolated replay with
+`rev=aecf8cc059ddc38fe24ced22c7a5ad136ed1de19`. Replace the runner command
+inside the isolated namespace with the invocation below. Leave
+`$run/native-fixture` absent so strict mode can create it exclusively.
+
+```sh
+/usr/bin/time -v -o "$run/stock.time" sh \
+  "$run/source/src/lib/hardware/debug/run_native_gdb_hart.shs" \
+  --require-native "$run/native-fixture"
+```
+
+The strict gate requires an exact reset PC of `0x80000000`, zero GDB exit
+without watchdog interruption, an ordered `stepi` return at `0x8000000c`
+after the 32-bit NOP at `0x80000008`, and the marker printed after the
+scripted detach. An implicit disconnect supplies no detach evidence. This
+gate measures one native instruction step. Breakpoint patch and restore and
+compressed stepping require separate tests.
+
+On WSL2 with the same GDB 15.1, OpenOCD 0.12.0, GHDL 5.1.1 mcode and
+Clang 18.1.3, the strict invocation returned 1 and recorded raw GDB exit 1
+without watchdog intervention. GDB attached with PC zero. Both monitor steps
+and register reads succeeded. The native `stepi` failed inserting a breakpoint
+at `0x8000000a`, and the explicit detach marker was absent. The run took
+22.55 s and 459,128 KiB peak RSS. Native RSP success remains blocked.
+
+`C:/dev/wt/langref-probes/astra-native-rsp-ed84ed37` retains the replay,
+pinned source and tool digests, raw transcripts, and GDB and wrapper statuses.
+The raw GDB transcript SHA-256 is
+`ec06773c70e3905b96570c367f2d1e91e8c334c2c42a88fdfdafb035eb5bcdd5`,
+the receipt SHA-256 is
+`654d2a4b99bd65b3b2df818763a07a8bea10d56ac32819d5f600f27a74a1b77a`,
+and the artifact manifest SHA-256 is
+`9adae0757bce22f72dcebb1cdc9c164e7192f739b3288ffea3f97b76f2cad797`.
+
+
 ## Recorded identifiers
 
 The first attempt is retained under
