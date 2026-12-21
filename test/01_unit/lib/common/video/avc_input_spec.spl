@@ -1,0 +1,42 @@
+# @cover src/lib/common/video/avc_input.spl
+
+use std.spec.{describe, it, expect}
+use std.common.video.avc_input.{
+    AvcInputError, AvcNalCountLimit, AvcNalLengthWidth, AvcSampleBudget, AvcSampleByteLimit,
+    avc_parse_length_prefixed_sample
+}
+
+fn sample_budget(bytes: i64, units: i64) -> AvcSampleBudget:
+    AvcSampleBudget(max_sample_bytes: AvcSampleByteLimit(value: bytes), max_nal_units: AvcNalCountLimit(value: units))
+
+describe "AVC length-prefixed NAL input":
+    it "indexes SPS and IDR NAL units in order without treating payload bytes as prefixes":
+        val sample: [u8] = [0u8, 2u8, 0x67u8, 0u8, 0u8, 3u8, 0x65u8, 0u8, 1u8]
+        val units = avc_parse_length_prefixed_sample(sample, AvcNalLengthWidth.TwoBytes, sample_budget(9, 2)).unwrap()
+        expect(units.len()).to_equal(2)
+        expect(units[0].start.value).to_equal(2)
+        expect(units[0].end_exclusive.value).to_equal(4)
+        expect(units[0].unit_type.value).to_equal(7)
+        expect(units[0].reference_priority.value).to_equal(3)
+        expect(units[1].start.value).to_equal(6)
+        expect(units[1].end_exclusive.value).to_equal(9)
+        expect(units[1].unit_type.value).to_equal(5)
+
+    it "accepts one-byte and four-byte length prefixes":
+        val short: [u8] = [2u8, 0x06u8, 0x80u8]
+        val long: [u8] = [0u8, 0u8, 0u8, 2u8, 0x06u8, 0x80u8]
+        val first = avc_parse_length_prefixed_sample(short, AvcNalLengthWidth.OneByte, sample_budget(6, 1)).unwrap()
+        val second = avc_parse_length_prefixed_sample(long, AvcNalLengthWidth.FourBytes, sample_budget(6, 1)).unwrap()
+        expect(first[0].start.value).to_equal(1)
+        expect(second[0].start.value).to_equal(4)
+        expect(second[0].reference_priority.value).to_equal(0)
+
+    it "rejects malformed framing, packetization NALs, and exhausted budgets":
+        val limit = sample_budget(8, 1)
+        expect(avc_parse_length_prefixed_sample([0u8], AvcNalLengthWidth.TwoBytes, limit)).to_equal(Err(AvcInputError.TruncatedLengthPrefix))
+        expect(avc_parse_length_prefixed_sample([0u8], AvcNalLengthWidth.OneByte, limit)).to_equal(Err(AvcInputError.InvalidNalLength))
+        expect(avc_parse_length_prefixed_sample([255u8, 255u8, 255u8, 255u8], AvcNalLengthWidth.FourBytes, limit)).to_equal(Err(AvcInputError.InvalidNalLength))
+        expect(avc_parse_length_prefixed_sample([1u8, 0x85u8], AvcNalLengthWidth.OneByte, limit)).to_equal(Err(AvcInputError.ForbiddenHeaderBit))
+        expect(avc_parse_length_prefixed_sample([1u8, 0x78u8], AvcNalLengthWidth.OneByte, limit)).to_equal(Err(AvcInputError.UnsupportedNalUnitType))
+        expect(avc_parse_length_prefixed_sample([1u8, 6u8, 1u8, 6u8], AvcNalLengthWidth.OneByte, limit)).to_equal(Err(AvcInputError.NalCountLimitExceeded))
+        expect(avc_parse_length_prefixed_sample([1u8, 6u8], AvcNalLengthWidth.OneByte, sample_budget(1, 1))).to_equal(Err(AvcInputError.SampleByteLimitExceeded))

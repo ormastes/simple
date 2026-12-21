@@ -336,6 +336,84 @@ class FontRenderQuad:
     # Logical codepoint cluster for shaped runs; -1 for byte-oriented layout.
     cluster: i64 = -1
 
+
+# Moved here from font_renderer.spl (2026-12-21) so FontRenderBatch can carry
+# the holder by reference; the glyph-row writer takes its gray table, row
+# stride and probe flag as arguments so this module stays dependency-free.
+# bug=2026-11-24_native_struct_array_field_read_leaks_copy
+# The resident pixel buffer of one atlas owner (the active one, or a parked
+# one inside its FontAtlasPark). A class, so a face switch moves a REFERENCE:
+# `self.atlas_pixels = park.pixels` was a field-to-field array store, which
+# the seed JIT lowers to a whole-array `rt_array_copy` (4 MB, 0.6-1.7 ms per
+# switch, and the replaced value was never released).
+# bug=font_atlas_restore_copies_atlas_per_face_switch_2026-12-01
+# A buffer belongs to exactly one owner at a time: parking hands the holder
+# to the park and the active owner then takes a new holder (`_reset_font_atlas`)
+# or the restored one; the restored park leaves the list.
+class FontAtlasPixels:
+    pixels: [u32]
+
+    # Writes one glyph's rows at (x, y). The rows are written into the buffer
+    # taken off `self.pixels` HERE: the same take-off through the renderer's
+    # nested place (`self.atlas_live.pixels`) copied the 4 MB atlas per glyph
+    # under the JIT. Each row is built in a local line and written as one
+    # span (an element store per pixel into the field was ~9 us a pixel on
+    # the interpreter lane: 0.8 s of the 4x css-layout text paint).
+    # bug=interpreter_field_array_write_span_copies_whole_array_2026-11-23
+    # Returns the nonzero gray-sample count when `probe` is set.
+    me write_glyph_rows(gray: [u8], subpixels: [u8], lcd: bool, gw: i64, gh: i64, x: i32, y: i32,
+            gray_words: [u32], row_stride: i64, probe: bool) -> i64:
+        var _probe_glyph_nz: i64 = 0
+        var atlas = self.pixels
+        self.pixels = []
+        var line: [u32] = [0u32; gw]
+        var row: i64 = 0
+        while row < gh:
+            var col: i64 = 0
+            val base = row * gw
+            # The mode tests sit outside the pixel loop (a branch per pixel is
+            # a measurable share of a cold cell on the interpreter lane).
+            if lcd:
+                while col < gw:
+                    val sub = (base + col) * 3
+                    line[col] = (gray[base + col].to_u32() << 24) | (subpixels[sub].to_u32() << 16) |
+                        (subpixels[sub + 1].to_u32() << 8) | subpixels[sub + 2].to_u32()
+                    col = col + 1
+            else:
+                # Four pixels a step: the loop test and the increment were a
+                # third of this per-pixel table read on the interpreter lane.
+                val gw4 = gw - 3
+                while col < gw4:
+                    line[col] = gray_words[gray[base + col] as i64]
+                    line[col + 1] = gray_words[gray[base + col + 1] as i64]
+                    line[col + 2] = gray_words[gray[base + col + 2] as i64]
+                    line[col + 3] = gray_words[gray[base + col + 3] as i64]
+                    col = col + 4
+                while col < gw:
+                    line[col] = gray_words[gray[base + col] as i64]
+                    col = col + 1
+            if probe:
+                var pc: i64 = 0
+                while pc < gw:
+                    if gray[base + pc] > 0u8:
+                        _probe_glyph_nz = _probe_glyph_nz + 1
+                    pc = pc + 1
+            atlas.write_span(line, (y.to_i64() + row) * row_stride + x.to_i64(), 0, gw)
+            row = row + 1
+        self.pixels = atlas
+        _probe_glyph_nz
+
+
+# Element count / one element of a holder, read off the holder directly: a
+# caller writing `batch.atlas.pixels.len()` would materialize the nested
+# field (a whole atlas copy under native codegen) only to count it. Free
+# functions for the same native-safety reason as font_render_config_identity().
+fn font_atlas_pixel_count(atlas: FontAtlasPixels) -> i64:
+    atlas.pixels.len()
+
+fn font_atlas_pixel_at(atlas: FontAtlasPixels, index: i64) -> u32:
+    atlas.pixels[index]
+
 class FontRenderBatch:
     program_version: i64
     font_identity: text
@@ -343,7 +421,11 @@ class FontRenderBatch:
     valid: bool
     atlas_width: i32
     atlas_height: i32
-    atlas_pixels: [u32]
+    # The atlas holder itself, by reference (never a copy of its pixels):
+    # reading `atlas_live.pixels` into a batch copied the 1M-pixel atlas per
+    # batch under native codegen (12 copies, ~100 MB, per SimpleOS desktop boot).
+    # bug=font_atlas_restore_copies_atlas_per_face_switch_2026-12-01
+    atlas: FontAtlasPixels
     quads: [FontRenderQuad]
     atlas_generation: i64
     dirty_rects: [FontRenderQuad]
@@ -370,7 +452,7 @@ class FontRenderBatch:
     execution_policy: FontExecutionPolicy = FontExecutionPolicy.Suggested
 
     fn is_empty() -> bool:
-        self.quads.len() == 0 or self.atlas_pixels.len() == 0
+        self.quads.len() == 0 or font_atlas_pixel_count(self.atlas) == 0
 
     fn material_supported() -> bool:
         self.valid and font_atlas_composite_program_version_valid(self.program_version) and

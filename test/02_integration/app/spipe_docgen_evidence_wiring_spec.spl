@@ -7,14 +7,19 @@
 # ".evidence.sdn" sidecar convention (evidence_loader.spl), and that specs
 # with no sidecar are completely unaffected.
 
-use std.spec.step
+use std.spec.{fail, step}
 
 use app.spipe_docgen.generator.{generate_feature_doc}
+use app.spipe_docgen.spipe_docgen.generator.{render_feature_doc_markdown}
 use app.spipe_docgen.common.{SspecDoc, FeatureMetadata}
-use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_exists, file_delete, file_read}
-use std.nogc_sync_mut.io.dir_ops.{dir_create}
+use app.spipe_docgen.parser.{parse_spipe_file}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_exists, file_delete, file_hash_sha256, file_read, secure_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_create, is_dir as dir_exists, dir_remove_all}
+use std.nogc_sync_mut.sffi.fs.{file_canonicalize}
 use std.nogc_sync_mut.spec.evidence.format.evidence_sidecar.{emit_evidence}
 use std.common.spec.evidence.format.binary_layout.{stacked_manual_rows}
+use std.common.spec.evidence.format.sidecar_sdn.{EvidenceSidecar, EvidenceSidecarSource, encode_evidence_sidecar_v2}
+use std.common.spec.evidence.model.{EvidenceAudience, EvidenceManifest, EvidenceStatus, ManualBlockKind, evidence_manifest, manual_block_for}
 
 use std.nogc_sync_mut.env.platform.{get_temp_dir}
 val TMP_ROOT: text = get_temp_dir().replace("\\", "/")
@@ -92,6 +97,109 @@ describe "spipe_docgen typed-evidence wiring":
         expect(rendered).to_contain("hello typed evidence world")
 
         file_delete(sidecar_path)
+
+    it "binds source evidence to its spec path even when another spec has identical bytes":
+        step("Write two real specs with identical content and the same basename")
+        val parent = "build/test-artifacts"
+        if not dir_exists(parent) and not dir_create(parent, true):
+            fail("Evidence fixture parent is unavailable")
+            return
+        val allocated = secure_temp_dir(parent, "spipe-evidence-path-").unwrap()
+        val parts = allocated.replace("\\", "/").split("/")
+        val root = parent + "/" + parts[parts.len() - 1]
+        expect(dir_create(root + "/requested", true)).to_equal(true)
+        expect(dir_create(root + "/sibling", true)).to_equal(true)
+        val spec_path = root + "/requested/identical_spec.spl"
+        val sibling_path = root + "/sibling/identical_spec.spl"
+        val source = make_doc(spec_path).raw_content
+        expect(file_atomic_write(spec_path, source)).to_equal(true)
+        expect(file_atomic_write(sibling_path, source)).to_equal(true)
+        val capture = parse_spipe_file(spec_path).unwrap()
+        expect(capture.raw_content).to_equal(parse_spipe_file(sibling_path).unwrap().raw_content)
+        val source_digest = file_hash_sha256(spec_path).unwrap()
+        expect(file_hash_sha256(sibling_path).unwrap()).to_equal(source_digest)
+        val manifest = evidence_manifest("source-path", "qa", sibling_path, source_digest,
+            "", "", "", "", "", EvidenceStatus.pending_review)
+        val sidecar = EvidenceSidecar(source: EvidenceSidecarSource.SchemaV2, manifest: manifest,
+            subject_id: "", definition_sha256: "", expectation_sha256: "",
+            blocks: [manual_block_for(ManualBlockKind.paragraph, "Observed output", EvidenceAudience.qa, ["path fixture"])])
+        val sidecar_path = spec_path + ".evidence.sdn"
+        val output = root + "/manual"
+
+        step("Refuse the sibling's sidecar and traversal claims even though the digest matches both specs")
+        for wrong_path in [sibling_path, root + "/sibling/../requested/identical_spec.spl"]:
+            val mismatched = EvidenceSidecar(..sidecar, manifest: EvidenceManifest(..manifest, spec_path: wrong_path))
+            expect(file_atomic_write(sidecar_path, encode_evidence_sidecar_v2(mismatched).unwrap())).to_equal(true)
+            match generate_feature_doc(capture, output):
+                case Ok(_): fail("evidence for another or traversal spec path was rendered")
+                case Err(reason): expect(reason).to_contain("TRACE-EVIDENCE: sidecar spec path mismatch")
+
+        step("Attach the same evidence as unverified with canonical, dotted-relative, or relative spelling")
+        val canonical = file_canonicalize(spec_path).unwrap()
+        expect(canonical == spec_path).to_equal(false)
+        for actual_path in [canonical, "./" + spec_path, spec_path]:
+            val corrected = EvidenceSidecar(..sidecar, manifest: EvidenceManifest(..manifest, spec_path: actual_path))
+            expect(file_atomic_write(sidecar_path, encode_evidence_sidecar_v2(corrected).unwrap())).to_equal(true)
+            val generated = generate_feature_doc(capture, output).unwrap()
+            val rendered = file_read(generated) ?? ""
+            expect(rendered).to_contain("**Unverified evidence:**")
+            expect(rendered).to_contain("path fixture")
+        # The final sidecar is relative; the generator can start from the canonical path.
+        val canonical_capture = parse_spipe_file(canonical).unwrap()
+        val canonical_rendered = render_feature_doc_markdown(canonical_capture).unwrap()
+        expect(canonical_rendered).to_contain("**Unverified evidence:**")
+        expect(canonical_rendered).to_contain("path fixture")
+        expect(dir_remove_all(allocated)).to_equal(true)
+
+    it "refuses source-bound sidecar evidence after the expectation changes or source is removed":
+        step("Use the same source-bound evidence while editing only the source")
+        val out_dir = secure_temp_dir(TMP_ROOT, "spipe-evidence-source-").unwrap()
+        val spec_path = out_dir + "/source_bound_spec.spl"
+        val original = make_doc(spec_path).raw_content
+        expect(file_atomic_write(spec_path, original)).to_equal(true)
+        val manifest = evidence_manifest("source-bound", "qa", spec_path, file_hash_sha256(spec_path).unwrap(),
+            "", "", "", "", "", EvidenceStatus.pending_review)
+        val sidecar = EvidenceSidecar(source: EvidenceSidecarSource.SchemaV2, manifest: manifest,
+            subject_id: "", definition_sha256: "", expectation_sha256: "",
+            blocks: [manual_block_for(ManualBlockKind.paragraph, "Observed output", EvidenceAudience.qa, ["fixture"])])
+        expect(file_atomic_write(spec_path + ".evidence.sdn", encode_evidence_sidecar_v2(sidecar).unwrap())).to_equal(true)
+        expect(read_output(out_dir, spec_path)).to_contain("**Unverified evidence:**")
+
+        val edited = original.replace("expect(1).to_equal(1)", "expect(1).to_equal(2)")
+        expect(edited == original).to_equal(false)
+        expect(file_atomic_write(spec_path, edited)).to_equal(true)
+        expect(read_output(out_dir, spec_path)).to_start_with("ERROR: TRACE-EVIDENCE: stale manual source")
+        expect(file_delete(spec_path)).to_equal(true)
+        expect(read_output(out_dir, spec_path)).to_start_with("ERROR: TRACE-EVIDENCE: missing or unreadable manual source")
+        expect(dir_remove_all(out_dir)).to_equal(true)
+
+    it "refuses a captured render when the current source and its sidecar moved together":
+        step("Parse the original source before publishing the edited source and evidence")
+        val out_dir = secure_temp_dir(TMP_ROOT, "spipe-evidence-snapshot-").unwrap()
+        val spec_path = out_dir + "/snapshot_bound_spec.spl"
+        val original = "# Café 教\r\n" + make_doc(spec_path).raw_content.replace("\n", "\r\n")
+        expect(file_atomic_write(spec_path, original)).to_equal(true)
+        val captured = parse_spipe_file(spec_path).unwrap()
+        expect(captured.raw_content).to_equal(original)
+
+        val edited = original.replace("expect(1).to_equal(1)", "expect(1).to_equal(2)")
+        expect(edited == original).to_equal(false)
+        expect(file_atomic_write(spec_path, edited)).to_equal(true)
+        val uppercase_digest = file_hash_sha256(spec_path).unwrap().upper()
+        val manifest = evidence_manifest("snapshot-bound", "qa", spec_path, uppercase_digest,
+            "", "", "", "", "", EvidenceStatus.pending_review)
+        val sidecar = EvidenceSidecar(source: EvidenceSidecarSource.SchemaV2, manifest: manifest,
+            subject_id: "", definition_sha256: "", expectation_sha256: "",
+            blocks: [manual_block_for(ManualBlockKind.paragraph, "Observed output", EvidenceAudience.qa, ["fixture"])])
+        expect(file_atomic_write(spec_path + ".evidence.sdn", encode_evidence_sidecar_v2(sidecar).unwrap())).to_equal(true)
+
+        match generate_feature_doc(captured, out_dir):
+            case Ok(_): fail("a newer source sidecar was attached to the older snapshot")
+            case Err(reason): expect(reason).to_contain("stale manual render snapshot")
+        val current = parse_spipe_file(spec_path).unwrap()
+        expect(current.raw_content).to_equal(edited)
+        expect(generate_feature_doc(current, out_dir).is_ok()).to_equal(true)
+        expect(dir_remove_all(out_dir)).to_equal(true)
 
     # Goal-4: proves the `emit_evidence` writer (evidence_sidecar.spl) and
     # spipe_docgen's reader (evidence_loader.spl) agree on the sidecar

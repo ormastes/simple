@@ -21,8 +21,7 @@
   planning defect — T15 as scoped has no target pass; making the syntax
   native grammar is new-feature work, as concluded below.
 
-Status: OPEN (P3) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
-  characterization spec only (see "What was landed" below).
+Status: CLOSED (P3) — 2026-12-21 rel100-close-t15-hir-forward-decl: retired zero-caller dead `HirForwardDecl` pass and `hir_forward_lowering.spl` (plus dead staged specs and mirrored manuals), updated `src/compiler/source_inventory.lock` and `text_index_char_switch_readiness_spec.spl`, and added CU-015 reproducer/prevention specs. Evidence: `doc/08_tracking/evidence/rel100_close_t15_hir_forward_decl_2026-12-21.md`.
 - **Found:** 2026-08-07, executing plan unit T15 from
   `doc/03_plan/ui/perf/render_perf_replan_parallel_teams_2026-08-07.md:346-360`
 - **Area:** compiler forwarding (`src/compiler/20.hir/hir_forward_decl.spl`,
@@ -191,3 +190,31 @@ post-1.0 zero-cost-layers C2 milestone.
   `sha256:8fa24ec3f70f7103e1b59f238edf6d55e88568f2faa5bcbda5d64ee35d58eb11`,
   `--mode=interpreter`): `hir_forward_decl_spec` 4/4 PASS,
   `hir_forward_lowering_spec` 14/14 PASS.
+
+## 2026-12-21 closure (`rel100-close-t15-hir-forward-decl`)
+
+- **Disposition:** **`closed`** (`bug_disposition=fixed`, `bug_closure=fixed/closed`) — retired the zero-caller dead pass `HirForwardDecl` and its unwired helper `hir_forward_lowering.spl`.
+- **Deleted files (7):**
+  - `src/compiler/20.hir/hir_forward_decl.spl`
+  - `src/compiler/20.hir/hir_forward_lowering.spl`
+  - `test/01_unit/compiler/hir/hir_forward_decl_spec.spl`
+  - `test/01_unit/compiler/hir/hir_forward_lowering_spec.spl`
+  - `test/03_system/compiler/hir/hir_forward_decl_acceptance_spec.spl`
+  - `doc/06_spec/03_system/compiler/hir/hir_forward_decl_acceptance_spec.md`
+  - `doc/06_spec/01_unit/compiler/hir/hir_forward_lowering_spec.md`
+- **Updated references:**
+  - `src/compiler/source_inventory.lock` (removed both deleted paths)
+  - `test/01_unit/compiler/held_verify/text_index_char_switch_readiness_spec.spl` (removed read/assertion on deleted `hir_forward_lowering.spl`; retained `hir_definitions.spl` check)
+  - `doc/08_tracking/todo/todo_db.sdn` (closed linked TODO `#1242` as `obsolete`)
+- **Added CU-015 close-evidence specs:**
+  - Reproducer: `test/01_unit/compiler/hir/hir_forward_decl_removed_repro_spec.spl` (2/2 PASS)
+  - Prevention: `test/01_unit/compiler/hir/hir_forward_decl_removed_prevention_spec.spl` (4/4 PASS)
+- **Verification (`linux-aarch64`, `/home/yoon/dev/simple/bin/local/simple` Rust bootstrap seed `sha256:8fa24ec3f70f7103e1b59f238edf6d55e88568f2faa5bcbda5d64ee35d58eb11`, `--mode=interpreter`):**
+  - `hir_forward_decl_removed_repro_spec.spl`: 2/2 PASS (`rc=0`)
+  - `hir_forward_decl_removed_prevention_spec.spl`: 4/4 PASS (`rc=0`)
+  - `text_index_char_switch_readiness_spec.spl`: 6/6 PASS (`rc=0`)
+  - `hir_types_spec.spl`: 96/96 PASS (`rc=0`)
+  - `hir_lowering_begin_module_spec.spl`: 3/3 PASS (`rc=0`)
+  - `sh scripts/check/check-dangling-references.shs`: `PASS -- 21700 file(s) checked, 0 dangling references` (`rc=0`)
+- **Residual comment-only prose mentions (no imports, no code callers):** `src/compiler/35.semantics/join_point_model.spl` (lines 17, 35, 84, 124-125), `src/compiler/35.semantics/zero_forward_path_gate.spl` (line 26), `src/compiler/90.tools/verify/forward_hop_scan.spl` (line 24).
+- **Evidence:** [rel100_close_t15_hir_forward_decl_2026-12-21.md](../evidence/rel100_close_t15_hir_forward_decl_2026-12-21.md)

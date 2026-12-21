@@ -1062,32 +1062,204 @@ fn module_namespace_marker_name(importer: &str, local: &str, source_owner: &str)
 /// same-named global an earlier-flattened module put there ("cannot assign to
 /// const" in the interpreter, the foreign value on the JIT lane). See
 /// doc/08_tracking/bug/interpreter_bare_module_const_assign_resolves_foreign_const_2026-11-30.md
-fn declare_bare_top_level_assignments(items: &mut [Node]) {
-    let mut bound_names: HashSet<String> = HashSet::new();
-    for item in items.iter() {
+pub(crate) fn is_all_caps_ident(name: &str) -> bool {
+    !name.ends_with('_')
+        && name.chars().all(|c| c.is_uppercase() || c.is_numeric() || c == '_')
+        && name.chars().any(|c| c.is_alphabetic())
+}
+
+fn collect_explicit_local_bindings(items: &[Node], out: &mut HashSet<String>) {
+    for item in items {
         match item {
             Node::UseStmt(use_stmt) => {
-                collect_local_import_bindings(&use_stmt.target, &mut bound_names);
+                collect_local_import_bindings(&use_stmt.target, out);
             }
             Node::ExportUseStmt(export_use) if !export_use.path.segments.is_empty() => {
-                collect_local_import_bindings(&export_use.target, &mut bound_names);
+                collect_local_import_bindings(&export_use.target, out);
             }
             Node::CommonUseStmt(common_use) => {
-                collect_local_import_bindings(&common_use.target, &mut bound_names);
+                collect_local_import_bindings(&common_use.target, out);
             }
             Node::MultiUse(multi_use) => {
                 for (_, target) in &multi_use.imports {
-                    collect_local_import_bindings(target, &mut bound_names);
+                    collect_local_import_bindings(target, out);
                 }
             }
             _ => {}
         }
     }
+}
+
+/// True when `items` contains a bare top-level assignment that could be
+/// rewritten by `declare_bare_top_level_assignments_with_options` (so glob
+/// export collection only runs when a candidate binding actually exists).
+fn has_candidate_bare_top_level_assignment(items: &[Node], entry_immutable_pattern: bool) -> bool {
+    let mut bound_names: HashSet<String> = HashSet::new();
+    collect_explicit_local_bindings(items, &mut bound_names);
+    for item in items {
+        match item {
+            Node::Assignment(assign) => {
+                if let (simple_parser::ast::AssignOp::Assign, Expr::Identifier(name)) = (&assign.op, &assign.target) {
+                    if !bound_names.contains(name)
+                        && (!entry_immutable_pattern || is_all_caps_ident(name) || name.ends_with('_'))
+                    {
+                        return true;
+                    }
+                }
+            }
+            Node::Let(stmt) => {
+                crate::interpreter::visit_pattern_binding_names(&stmt.pattern, &mut |n| {
+                    bound_names.insert(n.to_string());
+                });
+            }
+            Node::Const(stmt) => {
+                bound_names.insert(stmt.name.clone());
+            }
+            Node::Static(stmt) => {
+                bound_names.insert(stmt.name.clone());
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn synthetic_glob_use(span: simple_parser::token::Span, path: &simple_parser::ast::ModulePath) -> UseStmt {
+    UseStmt {
+        span,
+        path: path.clone(),
+        target: ImportTarget::Glob,
+        is_type_only: false,
+        is_lazy: false,
+        attributes: Vec::new(),
+    }
+}
+
+/// Collect exported top-level value/const/static/re-export names from modules
+/// targeted by `ImportTarget::Glob` imports in `items`. Cycle-safe via
+/// `visited`, lightweight (reuses cached text/AST when available, ignores
+/// unresolvable/unparseable files without failing module load).
+fn collect_glob_import_bindings(items: &[Node], base_dir: &Path, current_path: &Path) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let mut visited = HashSet::new();
+    visited.insert(normalize_path_key(current_path));
+
+    let mut targets: Vec<PathBuf> = Vec::new();
+    for item in items {
+        match item {
+            Node::UseStmt(use_stmt) if matches!(use_stmt.target, ImportTarget::Glob) => {
+                if let Some(resolved) = resolve_use_to_path(use_stmt, base_dir) {
+                    targets.push(resolved);
+                }
+            }
+            Node::ExportUseStmt(export_use)
+                if !export_use.path.segments.is_empty() && matches!(export_use.target, ImportTarget::Glob) =>
+            {
+                let as_use = synthetic_glob_use(export_use.span, &export_use.path);
+                if let Some(resolved) = resolve_use_to_path(&as_use, base_dir) {
+                    targets.push(resolved);
+                }
+            }
+            Node::CommonUseStmt(common_use) if matches!(common_use.target, ImportTarget::Glob) => {
+                let as_use = synthetic_glob_use(common_use.span, &common_use.path);
+                if let Some(resolved) = resolve_use_to_path(&as_use, base_dir) {
+                    targets.push(resolved);
+                }
+            }
+            Node::MultiUse(multi_use) => {
+                for (path, target) in &multi_use.imports {
+                    if matches!(target, ImportTarget::Glob) {
+                        let as_use = synthetic_glob_use(multi_use.span, path);
+                        if let Some(resolved) = resolve_use_to_path(&as_use, base_dir) {
+                            targets.push(resolved);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for target in targets {
+        collect_exported_global_names_from_path(&target, &mut visited, &mut out);
+    }
+    out
+}
+
+fn collect_exported_global_names_from_path(path: &Path, visited: &mut HashSet<PathBuf>, out: &mut HashSet<String>) {
+    let key = normalize_path_key(path);
+    if !visited.insert(key) {
+        return;
+    }
+    let Ok(raw) = peek_module_source_text(path) else {
+        return;
+    };
+    let target = crate::pipeline::cfg_strip::cfg_target();
+    let parsed_text =
+        crate::pipeline::cfg_strip::strip_os_when_blocks(&raw, &target).unwrap_or_else(|_| raw.to_string());
+    let Some(module) = crate::interpreter::shared_source_reuse(path, &raw, &parsed_text)
+        .or_else(|| Parser::new(&parsed_text).parse().ok())
+    else {
+        return;
+    };
+    let base_dir = path.parent().unwrap_or(Path::new("."));
+    for item in &module.items {
+        match item {
+            Node::Let(stmt) => {
+                crate::interpreter::visit_pattern_binding_names(&stmt.pattern, &mut |n| {
+                    out.insert(n.to_string());
+                });
+            }
+            Node::Const(stmt) => {
+                out.insert(stmt.name.clone());
+            }
+            Node::Static(stmt) => {
+                out.insert(stmt.name.clone());
+            }
+            Node::Assignment(assign) => {
+                if let (simple_parser::ast::AssignOp::Assign, Expr::Identifier(name)) = (&assign.op, &assign.target) {
+                    out.insert(name.clone());
+                }
+            }
+            Node::ExportUseStmt(export_use) => {
+                if export_use.path.segments.is_empty() {
+                    collect_local_import_bindings(&export_use.target, out);
+                } else if matches!(export_use.target, ImportTarget::Glob) {
+                    let as_use = synthetic_glob_use(export_use.span, &export_use.path);
+                    if let Some(resolved) = resolve_use_to_path(&as_use, base_dir) {
+                        collect_exported_global_names_from_path(&resolved, visited, out);
+                    }
+                } else {
+                    collect_local_import_bindings(&export_use.target, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn declare_bare_top_level_assignments(items: &mut [Node]) {
+    let empty = HashSet::new();
+    declare_bare_top_level_assignments_with_options(items, &empty, false);
+}
+
+fn declare_bare_top_level_assignments_with_options(
+    items: &mut [Node],
+    extra_bound: &HashSet<String>,
+    entry_immutable_pattern: bool,
+) {
+    let mut bound_names: HashSet<String> = extra_bound.clone();
+    collect_explicit_local_bindings(items, &mut bound_names);
     for item in items.iter_mut() {
         let declared = match &*item {
             Node::Assignment(assign) => match (&assign.op, &assign.target) {
                 (simple_parser::ast::AssignOp::Assign, Expr::Identifier(name)) if !bound_names.contains(name) => {
-                    Some(name.clone())
+                    if entry_immutable_pattern && !is_all_caps_ident(name) && !name.ends_with('_') {
+                        bound_names.insert(name.clone());
+                        None
+                    } else {
+                        Some(name.clone())
+                    }
                 }
                 _ => None,
             },
@@ -1109,9 +1281,7 @@ fn declare_bare_top_level_assignments(items: &mut [Node]) {
         };
         let Some(name) = declared else { continue };
         let Node::Assignment(assign) = &*item else { continue };
-        let is_all_caps = name.chars().all(|c| c.is_uppercase() || c.is_numeric() || c == '_')
-            && name.chars().any(|c| c.is_alphabetic());
-        let mutability = if is_all_caps {
+        let mutability = if is_all_caps_ident(&name) {
             simple_parser::ast::Mutability::Immutable
         } else {
             simple_parser::ast::Mutability::Mutable
@@ -5224,16 +5394,7 @@ fn load_module_with_imports_internal_opt(
         super::inexact_array_literal::report(&module, &source, &path);
     }
 
-    if importing_capabilities.is_some() {
-        declare_bare_top_level_assignments(&mut module.items);
-    }
-
-    // Display error hints (warnings, etc.) from parser
-    if let Some(parser) = &parser {
-        display_parser_hints(parser, &source, &path);
-    }
-
-    // Auto-import std.shell.* for .shs files
+    // Auto-import std.shell.* for .shs files before bare-assignment / glob analysis
     if path.extension().and_then(|e| e.to_str()) == Some("shs") {
         use simple_parser::ast::{UseStmt, ModulePath, ImportTarget};
         use simple_parser::token::Span;
@@ -5246,6 +5407,18 @@ fn load_module_with_imports_internal_opt(
             attributes: vec![],
         });
         module.items.insert(0, shell_import);
+    }
+
+    let entry_immutable_pattern = importing_capabilities.is_none();
+    if has_candidate_bare_top_level_assignment(&module.items, entry_immutable_pattern) {
+        let glob_bound =
+            collect_glob_import_bindings(&module.items, path.parent().unwrap_or(Path::new(".")), &path);
+        declare_bare_top_level_assignments_with_options(&mut module.items, &glob_bound, entry_immutable_pattern);
+    }
+
+    // Display error hints (warnings, etc.) from parser
+    if let Some(parser) = &parser {
+        display_parser_hints(parser, &source, &path);
     }
 
     // Auto-import `Set` (`std.nogc_sync_mut.src.set.{Set}`) when a module
@@ -8060,6 +8233,202 @@ pub fn top_fn(arg: i64):
                 "must match `{present}`"
             );
         }
+    }
+
+    #[test]
+    fn declare_bare_top_level_assignments_entry_rewrites_all_caps_only() {
+        let mut module = simple_parser::Parser::new("use pkg.a.{a_get}\nFOO_K = 1\nx = 2\n")
+            .parse()
+            .unwrap();
+        let empty = HashSet::new();
+        super::declare_bare_top_level_assignments_with_options(&mut module.items, &empty, true);
+
+        assert!(
+            matches!(
+                &module.items[1],
+                Node::Let(stmt)
+                    if matches!(&stmt.pattern, simple_parser::ast::Pattern::Identifier(n) if n == "FOO_K")
+                        && stmt.mutability == simple_parser::ast::Mutability::Immutable
+            ),
+            "entry ALL_CAPS bare assignment FOO_K = 1 must rewrite to Let(Immutable), got {:?}",
+            module.items[1]
+        );
+        assert!(
+            matches!(
+                &module.items[2],
+                Node::Assignment(assign)
+                    if matches!(&assign.target, Expr::Identifier(n) if n == "x")
+            ),
+            "entry lowercase bare assignment x = 2 must stay Assignment to preserve IMMUTABLE_VARS diagnostic, got {:?}",
+            module.items[2]
+        );
+    }
+
+    #[test]
+    fn declare_bare_top_level_assignments_entry_keeps_explicit_import_as_assignment() {
+        let mut module = simple_parser::Parser::new("use pkg.a.{FOO_K}\nFOO_K = 1\n")
+            .parse()
+            .unwrap();
+        let empty = HashSet::new();
+        super::declare_bare_top_level_assignments_with_options(&mut module.items, &empty, true);
+
+        assert!(
+            matches!(
+                &module.items[1],
+                Node::Assignment(assign)
+                    if matches!(&assign.target, Expr::Identifier(n) if n == "FOO_K")
+            ),
+            "entry explicitly imported FOO_K must stay Assignment, got {:?}",
+            module.items[1]
+        );
+    }
+
+    #[test]
+    fn declare_bare_top_level_assignments_glob_extra_bound_keeps_assignment() {
+        let mut module = simple_parser::Parser::new("use pkg.a.*\nFOO_K = 1\nLOCAL_K = 2\n")
+            .parse()
+            .unwrap();
+        let mut extra = HashSet::new();
+        extra.insert("FOO_K".to_string());
+        super::declare_bare_top_level_assignments_with_options(&mut module.items, &extra, true);
+
+        assert!(
+            matches!(
+                &module.items[1],
+                Node::Assignment(assign)
+                    if matches!(&assign.target, Expr::Identifier(n) if n == "FOO_K")
+            ),
+            "glob-bound FOO_K must stay Assignment, got {:?}",
+            module.items[1]
+        );
+        assert!(
+            matches!(
+                &module.items[2],
+                Node::Let(stmt)
+                    if matches!(&stmt.pattern, simple_parser::ast::Pattern::Identifier(n) if n == "LOCAL_K")
+                        && stmt.mutability == simple_parser::ast::Mutability::Immutable
+            ),
+            "unbound LOCAL_K must rewrite to Let(Immutable), got {:?}",
+            module.items[2]
+        );
+    }
+
+    #[test]
+    fn declare_bare_top_level_assignments_trailing_underscore_all_caps_is_mutable() {
+        let mut module = simple_parser::Parser::new("FOO_ = 1\nFOO_ = 2\nx_ = 3\nx_ = 4\n")
+            .parse()
+            .unwrap();
+        let empty = HashSet::new();
+        super::declare_bare_top_level_assignments_with_options(&mut module.items, &empty, true);
+
+        for (idx, expected_name) in [(0, "FOO_"), (2, "x_")] {
+            assert!(
+                matches!(
+                    &module.items[idx],
+                    Node::Let(stmt)
+                        if matches!(&stmt.pattern, simple_parser::ast::Pattern::Identifier(n) if n == expected_name)
+                            && stmt.mutability == simple_parser::ast::Mutability::Mutable
+                ),
+                "trailing-underscore `{expected_name}` at item {idx} must rewrite to Let(Mutable), got {:?}",
+                module.items[idx]
+            );
+        }
+        for (idx, expected_name) in [(1, "FOO_"), (3, "x_")] {
+            assert!(
+                matches!(
+                    &module.items[idx],
+                    Node::Assignment(assign)
+                        if matches!(&assign.target, Expr::Identifier(n) if n == expected_name)
+                ),
+                "reassignment `{expected_name}` at item {idx} must stay Assignment, got {:?}",
+                module.items[idx]
+            );
+        }
+
+        let mut imported = simple_parser::Parser::new("FOO_ = 1\nFOO_ = 2\n")
+            .parse()
+            .unwrap();
+        super::declare_bare_top_level_assignments(&mut imported.items);
+        assert!(
+            matches!(
+                &imported.items[0],
+                Node::Let(stmt)
+                    if matches!(&stmt.pattern, simple_parser::ast::Pattern::Identifier(n) if n == "FOO_")
+                        && stmt.mutability == simple_parser::ast::Mutability::Mutable
+            ),
+            "imported trailing-underscore FOO_ must rewrite to Let(Mutable), got {:?}",
+            imported.items[0]
+        );
+    }
+
+    #[test]
+    fn declare_bare_top_level_assignments_entry_var_then_bare_stays_reassignment() {
+        let mut module = simple_parser::Parser::new("var x = 1\nx = 2\nvar FOO_K = 1\nFOO_K = 2\n")
+            .parse()
+            .unwrap();
+        let empty = HashSet::new();
+        super::declare_bare_top_level_assignments_with_options(&mut module.items, &empty, true);
+
+        for (idx, expected_name) in [(0, "x"), (2, "FOO_K")] {
+            assert!(
+                matches!(
+                    &module.items[idx],
+                    Node::Let(stmt)
+                        if matches!(&stmt.pattern, simple_parser::ast::Pattern::Identifier(n) if n == expected_name)
+                            && stmt.mutability == simple_parser::ast::Mutability::Mutable
+                ),
+                "var `{expected_name}` at item {idx} must stay mutable Let, got {:?}",
+                module.items[idx]
+            );
+        }
+        for (idx, expected_name) in [(1, "x"), (3, "FOO_K")] {
+            assert!(
+                matches!(
+                    &module.items[idx],
+                    Node::Assignment(assign)
+                        if matches!(&assign.target, Expr::Identifier(n) if n == expected_name)
+                ),
+                "`{expected_name}` reassignment at item {idx} must stay Assignment, got {:?}",
+                module.items[idx]
+            );
+        }
+    }
+
+    #[test]
+    fn collect_glob_import_bindings_includes_bare_top_level_assignments() {
+        let temp = tempfile::tempdir().unwrap();
+        let pkg = temp.path().join("pkg");
+        fs::create_dir_all(&pkg).unwrap();
+        let b_path = pkg.join("b.spl");
+        let entry_path = temp.path().join("entry.spl");
+        fs::write(&b_path, "FOO_K = 10\n").unwrap();
+        fs::write(&entry_path, "use pkg.b.*\nFOO_K = 1\n").unwrap();
+
+        let module = simple_parser::Parser::new(&fs::read_to_string(&entry_path).unwrap())
+            .parse()
+            .unwrap();
+        let bound = super::collect_glob_import_bindings(&module.items, temp.path(), &entry_path);
+        assert!(bound.contains("FOO_K"), "expected bare-assigned FOO_K in {bound:?}");
+    }
+
+    #[test]
+    fn collect_glob_import_bindings_handles_transitive_and_cyclic_reexports() {
+        let temp = tempfile::tempdir().unwrap();
+        let pkg = temp.path().join("pkg");
+        fs::create_dir_all(&pkg).unwrap();
+        let a_path = pkg.join("a.spl");
+        let b_path = pkg.join("b.spl");
+        let entry_path = temp.path().join("entry.spl");
+        fs::write(&a_path, "val FOO_K = 10\nexport use b.*\n").unwrap();
+        fs::write(&b_path, "const BAR_K = 20\nexport use a.*\n").unwrap();
+        fs::write(&entry_path, "use pkg.a.*\nFOO_K = 1\nBAR_K = 2\n").unwrap();
+
+        let module = simple_parser::Parser::new(&fs::read_to_string(&entry_path).unwrap())
+            .parse()
+            .unwrap();
+        let bound = super::collect_glob_import_bindings(&module.items, temp.path(), &entry_path);
+        assert!(bound.contains("FOO_K"), "expected FOO_K in {bound:?}");
+        assert!(bound.contains("BAR_K"), "expected BAR_K in {bound:?}");
     }
 
     #[test]

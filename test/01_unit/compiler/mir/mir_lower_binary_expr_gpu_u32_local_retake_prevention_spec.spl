@@ -1,0 +1,192 @@
+# @req REQ-COMPILER-MIR-GPU-U32-RETAKE
+# Prevention spec for mir_lower_binary_expr_gpu_u32_local_retake_drops_casts_2026-12-20.
+# Checks both the source invariant (no builder take/retake window wrapping
+# self.gpu_u32_local in lower_binary_expr or sibling call sites) and mixed
+# narrow-unsigned + float GPU binary lowering behavior.
+use std.spec.*
+use compiler.common.gpu_target_metadata.{gpu_kernel_lowering_caps}
+use compiler.core.lexer_types.{LexSpan}
+use compiler.hir.hir_definitions.{HirExpr, HirExprKind}
+use compiler.hir.hir_operators.{HirBinOp}
+use compiler.hir.hir_types.{HirType, HirTypeKind, SymbolTable}
+use compiler.mir.mir_data.{MirInst, MirInstKind}
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir.mir_types.{MirTypeKind}
+
+extern fn rt_file_read_text(path: text) -> text?
+
+fn read_source(path: text) -> text:
+    rt_file_read_text(path) ?? ""
+
+fn slice_between(haystack: text, start_marker: text, end_marker: text) -> text:
+    val start_opt = haystack.index_of(start_marker)
+    val start = match start_opt:
+        case Some(i): i
+        case None: -1
+    if start < 0:
+        return ""
+    val tail = haystack.substring(start, haystack.len())
+    val end_opt = tail.index_of(end_marker)
+    val end_pos = match end_opt:
+        case Some(i): i
+        case None: -1
+    if end_pos < 0:
+        return ""
+    tail.substring(0, end_pos + end_marker.len())
+
+fn test_span() -> LexSpan:
+    LexSpan(start: 0, end_pos: 0, line: 1, col: 1)
+
+fn cast_uint_expr(value: i64, bits: i64) -> HirExpr:
+    val span = test_span()
+    val lit = HirExpr(
+        kind: HirExprKind.IntLit(value, None),
+        has_type_: true,
+        type_: HirType(kind: HirTypeKind.Int(64, true), span: span),
+        span: span
+    )
+    val target = HirType(kind: HirTypeKind.Int(bits, false), span: span)
+    HirExpr(
+        kind: HirExprKind.Cast(lit, target),
+        has_type_: true,
+        type_: target,
+        span: span
+    )
+
+fn cast_float_expr(value: f64, bits: i64) -> HirExpr:
+    val span = test_span()
+    val lit = HirExpr(
+        kind: HirExprKind.FloatLit(value, None),
+        has_type_: true,
+        type_: HirType(kind: HirTypeKind.Float(64), span: span),
+        span: span
+    )
+    val target = HirType(kind: HirTypeKind.Float(bits), span: span)
+    HirExpr(
+        kind: HirExprKind.Cast(lit, target),
+        has_type_: true,
+        type_: target,
+        span: span
+    )
+
+fn make_binary_expr(op: HirBinOp, left: HirExpr, right: HirExpr) -> HirExpr:
+    val span = test_span()
+    HirExpr(
+        kind: HirExprKind.Binary(op, left, right),
+        has_type_: true,
+        type_: HirType(kind: HirTypeKind.Int(32, false), span: span),
+        span: span
+    )
+
+fn collect_dest_ids(insts: [MirInst]) -> [i64]:
+    var ids: [i64] = []
+    for inst in insts:
+        match inst.kind:
+            case MirInstKind.Cast(dest, _, _):
+                ids.push(dest.id)
+            case MirInstKind.BinOp(dest, _, _, _):
+                ids.push(dest.id)
+            case _:
+                ()
+    ids
+
+fn has_duplicate_id(ids: [i64]) -> bool:
+    var i = 0
+    while i < ids.len():
+        var j = i + 1
+        while j < ids.len():
+            if ids[i] == ids[j]:
+                return true
+            j = j + 1
+        i = i + 1
+    false
+
+describe "MIR lower_binary_expr gpu_u32_local retake prevention":
+    it "keeps lower_binary_expr numeric lowering free of builder take windows around gpu_u32_local":
+        val src = read_source("src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl")
+        expect(src.len()).to_be_greater_than(0)
+        val region = slice_between(
+            src,
+            "# Direct self.builder calls, no take window:",
+            "self.builder.emit_binop(mir_op, mir_operand_copy(left_binop), mir_operand_copy(right_binop), result_type)"
+        )
+        expect(region.len()).to_be_greater_than(0)
+        expect(region).to_contain("self.gpu_u32_local(left_binop)")
+        expect(region).to_contain("self.gpu_u32_local(right_binop)")
+        expect(region.contains("var b = self.builder")).to_equal(false)
+        expect(region.contains("b = self.builder")).to_equal(false)
+        expect(region.contains("self.builder = b")).to_equal(false)
+        expect(region.contains("b.emit_cast(")).to_equal(false)
+
+    it "keeps sibling gpu_u32_local sites outside open builder take windows":
+        val stmts_src = read_source("src/compiler/50.mir/mir_lowering_stmts.spl")
+        expect(stmts_src.len()).to_be_greater_than(0)
+        val stmts_region = slice_between(
+            stmts_src,
+            "if self.current_gpu_lowering_caps.prefers_u32_indexing:",
+            "var b_raw = self.builder"
+        )
+        expect(stmts_region.len()).to_be_greater_than(0)
+        expect(stmts_region).to_contain("index_local = self.gpu_u32_local(index_local)")
+        expect(stmts_region).to_contain("raw_value = self.gpu_u32_local(value_local)")
+
+        val expr_src = read_source("src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl")
+        val idx_region = slice_between(
+            expr_src,
+            "val gpu_raw_pointer = raw_pointer_base and self.current_gpu_lowering_caps.uses_raw_buffer_params",
+            "index_local = self.gpu_u32_local(index_local)"
+        )
+        expect(idx_region.len()).to_be_greater_than(0)
+        expect(idx_region.contains("= self.builder")).to_equal(false)
+
+    it "lowers mixed narrow-unsigned GPU binary ops to u32 with unique dest locals under vulkan caps":
+        var lowering = MirLowering.new(SymbolTable.new())
+        lowering.current_gpu_lowering_caps = gpu_kernel_lowering_caps("vulkan")
+        var builder = lowering.builder
+        builder.begin_simple_function("gpu_u8_plus_u32", "unit")
+        lowering.builder = builder
+        val left = cast_uint_expr(5, 8)
+        val right = cast_uint_expr(7, 32)
+        val bin = make_binary_expr(HirBinOp.Add, left, right)
+        val result = lowering.lower_binary_expr(bin, HirBinOp.Add, left, right)
+        expect(lowering.errors.len()).to_equal(0)
+        val ids = collect_dest_ids(lowering.builder.instructions)
+        expect(has_duplicate_id(ids)).to_equal(false)
+        val res_ty = lowering.local_mir_type_of(result)
+        expect(res_ty.is_some()).to_equal(true)
+        val is_u32 = match res_ty.unwrap().kind:
+            case MirTypeKind.U32: true
+            case _: false
+        expect(is_u32).to_equal(true)
+
+    it "preserves u32 narrow-unsigned ops and mixed f32+f64 casts under cuda caps":
+        var lowering = MirLowering.new(SymbolTable.new())
+        lowering.current_gpu_lowering_caps = gpu_kernel_lowering_caps("cuda")
+        var builder = lowering.builder
+        builder.begin_simple_function("cuda_u32_and_float", "unit")
+        lowering.builder = builder
+
+        val u_left = cast_uint_expr(11, 32)
+        val u_right = cast_uint_expr(13, 32)
+        val u_bin = make_binary_expr(HirBinOp.Mul, u_left, u_right)
+        val u_res = lowering.lower_binary_expr(u_bin, HirBinOp.Mul, u_left, u_right)
+        val u_ty = lowering.local_mir_type_of(u_res)
+        expect(u_ty.is_some()).to_equal(true)
+        val u_is_u32 = match u_ty.unwrap().kind:
+            case MirTypeKind.U32: true
+            case _: false
+        expect(u_is_u32).to_equal(true)
+
+        val f_left = cast_float_expr(2.0, 32)
+        val f_right = cast_float_expr(4.0, 64)
+        val f_bin = make_binary_expr(HirBinOp.Add, f_left, f_right)
+        val f_res = lowering.lower_binary_expr(f_bin, HirBinOp.Add, f_left, f_right)
+        val f_ty = lowering.local_mir_type_of(f_res)
+        expect(f_ty.is_some()).to_equal(true)
+        val f_is_f64 = match f_ty.unwrap().kind:
+            case MirTypeKind.F64: true
+            case _: false
+        expect(f_is_f64).to_equal(true)
+
+        expect(lowering.errors.len()).to_equal(0)
+        expect(has_duplicate_id(collect_dest_ids(lowering.builder.instructions))).to_equal(false)

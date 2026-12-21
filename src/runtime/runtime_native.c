@@ -2542,6 +2542,7 @@ static inline int core_immortal_st_recent_has(uintptr_t p) {
 }
 
 /* caller: single-threaded, p was just found in the registry */
+#if defined(RT_HAVE_LIBC_SINGLE_THREADED)
 static inline void core_immortal_st_recent_note(uintptr_t p) {
     uintptr_t r0 = atomic_load_explicit(&core_immortal_st_recent[0], memory_order_relaxed);
     if (r0 == p) return;
@@ -2552,6 +2553,7 @@ static inline void core_immortal_st_recent_note(uintptr_t p) {
     atomic_store_explicit(&core_immortal_st_recent[1], r0, memory_order_relaxed);
     atomic_store_explicit(&core_immortal_st_recent[0], p, memory_order_relaxed);
 }
+#endif
 
 /* Load first and write only on a match, so an erase from a multi-threaded
  * program (where the cache is never filled) does not take this line
@@ -3463,8 +3465,8 @@ static int core_immortal_table_has_ptr(void* ptr) {
 #endif
     uint64_t h = rt_core_immortal_hash64(p);
     RtCoreImmortalShard* s = &rt_core_immortal_shards[h >> (64 - RT_CORE_IMMORTAL_SHARD_BITS)];
-    int found = 0;
 #if defined(RT_HAVE_LIBC_SINGLE_THREADED)
+    int found = 0;
     /* Single-threaded fast path: glibc clears __libc_single_threaded before any
      * child thread starts (even via raw pthread_create), so no concurrent
      * table resize or retire can occur and we can skip seq_cst RMWs. This
@@ -3770,11 +3772,11 @@ static inline RtCoreString* rt_core_as_string(int64_t value) {
  * used; ordinary compiler/CLI startup never loads AppKit or a GUI dylib.
  * One process-lifetime handle is retained, and the hot path does one atomic
  * readiness check plus one borrowed-byte call (no repeated dlopen/dlsym). */
-SPL_BSS_SECTION("spl_gui") static atomic_bool rt_gui_html_ready = ATOMIC_VAR_INIT(false);
-SPL_BSS_SECTION("spl_gui") static atomic_flag rt_gui_html_init_lock = ATOMIC_FLAG_INIT;
 SPL_BSS_SECTION("spl_gui") static void *rt_gui_html_library = NULL;
 SPL_BSS_SECTION("spl_gui") static int64_t (*rt_gui_html_present)(const uint8_t *, uint64_t) = NULL;
 #if !defined(_WIN32)
+SPL_BSS_SECTION("spl_gui") static atomic_bool rt_gui_html_ready = ATOMIC_VAR_INIT(false);
+SPL_BSS_SECTION("spl_gui") static atomic_flag rt_gui_html_init_lock = ATOMIC_FLAG_INIT;
 static _Thread_local int rt_gui_html_initializing = 0;
 #endif
 
@@ -3821,7 +3823,9 @@ static void rt_gui_html_load(void) {
 /* Event sessions are deliberately separate from the concurrent, standalone
  * HTML v1 API. All session state is owned by the macOS main thread. */
 SPL_BSS_SECTION("spl_gui") static bool rt_gui_event_active = false;
+#if !defined(_WIN32)
 SPL_BSS_SECTION("spl_gui") static bool rt_gui_event_ready = false;
+#endif
 /* Nonnegative = admitted standalone calls; -1 = exclusive event session.
  * Reserve before provider admission, and release only after callbacks finish. */
 SPL_BSS_SECTION("spl_gui") static atomic_int rt_gui_call_gate = ATOMIC_VAR_INIT(0);
@@ -13022,7 +13026,9 @@ int8_t rt_rc_release(int64_t value) {
     core_rc_walk_free(&zero_roots);
     rt_core_heap_lifecycle_release();
     for (size_t i = 0; i < raw_dead; i++) rt_free(dead.nodes[i].ptr);
+#if defined(__GLIBC__)
     size_t freed_nodes = dead.len;
+#endif
     core_rc_walk_free(&dead);
 #if defined(__GLIBC__)
     if (freed_nodes >= 256) {
@@ -16832,6 +16838,7 @@ void rt_bdd_expect_truthy(int64_t value) {
 
 int64_t rt_bdd_format_results(void) {
     rt_bdd_describe_end();
+    (void)rt_bdd_skipped;
     return atomic_load_explicit(&rt_bdd_failed, memory_order_seq_cst);
 }
 

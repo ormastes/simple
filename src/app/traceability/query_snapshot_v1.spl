@@ -14,6 +14,28 @@ use app.traceability.snapshot.spec_annotations_v1.{trace_spec_annotations_captur
 use std.common.traceability.legacy_bugs_v1.{LegacyBugRowV1, legacy_bug_nodes_v1}
 use std.common.traceability.sidecar_v1.{TraceSidecarSourceV1, TraceSidecarReferenceV1, legacy_bug_sidecar_source_v1, legacy_bug_sidecar_references_v1}
 
+pub fn trace_query_registered_policy_v1() -> TracePolicy:
+    TracePolicy(id: TraceEntityIdV1(value: "policy:local-registered-query/v1"), authorities: trace_query_registered_authorities_v1(),
+        max_nodes: TraceNodeLimitV1(value: 40000), max_claims: TraceClaimLimitV1(value: 100000), conventions: [])
+
+pub fn trace_query_capture_git_snapshot_v1(selector: text, kind: text, declarations: [text], paths: [text],
+    frozen_tree: text = "", frozen_revision: text = "") -> Result<SnapshotInput, text>:
+    """Capture a declaration closure from one exact Git subject for a read-only query."""
+    val initial = snapshot_git_inputs(GitSnapshotRequest(repository: ".", selector: selector,
+        paths: declarations, max_entries: TraceGitEntryLimitV1(value: 256), max_blob_bytes: TraceGitByteLimitV1(value: 1048576),
+        max_total_bytes: TraceGitByteLimitV1(value: 2097152), snapshot_kind: kind,
+        frozen_tree: frozen_tree, frozen_revision: frozen_revision))?
+    val closure = trace_query_closure_paths_v1(initial, declarations, paths)?
+    val snapshot = snapshot_git_inputs(GitSnapshotRequest(repository: ".", selector: selector,
+        paths: closure, max_entries: TraceGitEntryLimitV1(value: 256), max_blob_bytes: TraceGitByteLimitV1(value: 1048576),
+        max_total_bytes: TraceGitByteLimitV1(value: 2097152), snapshot_kind: kind,
+        frozen_tree: initial.subject.tree_id, frozen_revision: initial.subject.revision_id))?
+    if snapshot.subject.repository_id != initial.subject.repository_id or
+        snapshot.subject.snapshot_id != initial.subject.snapshot_id or
+        snapshot.subject.revision_id != initial.subject.revision_id:
+        return Err("TRACE-SNAPSHOT-INCOMPLETE: immutable closure changed repository or subject")
+    Ok(snapshot)
+
 pub fn trace_query_build_snapshot_v1(options: TraceQueryOptionsV1) -> Result<TraceSnapshotBuild, text>:
     val declarations = if options.declarations.len() == 0: trace_query_default_declarations_v1() else: options.declarations
     if options.snapshot != "worktree" and options.spec_roots.len() > 0:
@@ -24,20 +46,10 @@ pub fn trace_query_build_snapshot_v1(options: TraceQueryOptionsV1) -> Result<Tra
     else:
         val kind = if options.snapshot == "index": "git_index" else: "git_commit"
         val selector = if options.snapshot == "index": "index" else: options.snapshot.substring(4, options.snapshot.byte_len())
-        val initial = snapshot_git_inputs(GitSnapshotRequest(repository: ".", selector: selector,
-            paths: declarations, max_entries: TraceGitEntryLimitV1(value: 256), max_blob_bytes: TraceGitByteLimitV1(value: 1048576), max_total_bytes: TraceGitByteLimitV1(value: 2097152), snapshot_kind: kind))?
-        val closure = trace_query_closure_paths_v1(initial, declarations, options.paths)?
-        snapshot = snapshot_git_inputs(GitSnapshotRequest(repository: ".", selector: selector,
-            paths: closure, max_entries: TraceGitEntryLimitV1(value: 256), max_blob_bytes: TraceGitByteLimitV1(value: 1048576), max_total_bytes: TraceGitByteLimitV1(value: 2097152),
-            snapshot_kind: kind, frozen_tree: initial.subject.tree_id, frozen_revision: initial.subject.revision_id))?
-        if snapshot.subject.repository_id != initial.subject.repository_id or
-            snapshot.subject.snapshot_id != initial.subject.snapshot_id or
-            snapshot.subject.revision_id != initial.subject.revision_id:
-            return Err("TRACE-SNAPSHOT-INCOMPLETE: immutable closure changed repository or subject")
+        snapshot = trace_query_capture_git_snapshot_v1(selector, kind, declarations, options.paths)?
     var paths: [text] = []
     for artifact in snapshot.artifacts: paths.push(artifact.path)
-    val policy = TracePolicy(id: TraceEntityIdV1(value: "policy:local-registered-query/v1"), authorities: trace_query_registered_authorities_v1(),
-        max_nodes: TraceNodeLimitV1(value: 40000), max_claims: TraceClaimLimitV1(value: 100000), conventions: [])
+    val policy = trace_query_registered_policy_v1()
     val scope = TraceSnapshotScope(selected_roots: trace_sorted_ids(paths), authority_id: "", closure_kind: "selected_scope")
     # Sidecars (worktree preview only, read-only, identity-bound): the legacy
     # bug DB by default, `# @req` spec headers under explicit --spec-root dirs.

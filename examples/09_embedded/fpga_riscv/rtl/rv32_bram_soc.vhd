@@ -63,7 +63,9 @@ entity rv32_bram_soc is
     -- 2048 words = 8 KB UART capture (boot transcript is ~700 bytes).
     UARTBUF_WORDS   : natural := 2048;
     RAM_INIT_FILE   : string  := "rv32_flat.mem";
-    RDISK_INIT_FILE : string  := "rv32_ramdisk.mem"
+    RDISK_INIT_FILE : string  := "rv32_ramdisk.mem";
+    PASS_MARKER     : string  := "ALL RV32 NVME FW CHECKS PASS";
+    FAIL_MARKER     : string  := "RV32 NVME FW FAIL"
   );
   port (
     clk : in std_logic;
@@ -293,8 +295,8 @@ architecture rtl of rv32_bram_soc is
   signal ubuf_raddr_q : natural range 0 to UARTBUF_WORDS - 1 := 0;
 
   -- Marker matchers.
-  constant PASS_S : string := "ALL RV32 NVME FW CHECKS PASS";
-  constant FAIL_S : string := "RV32 NVME FW FAIL";
+  constant PASS_S : string(1 to PASS_MARKER'length) := PASS_MARKER;
+  constant FAIL_S : string(1 to FAIL_MARKER'length) := FAIL_MARKER;
   signal pass_idx_q : natural range 1 to PASS_S'length + 1 := 1;
   signal fail_idx_q : natural range 1 to FAIL_S'length + 1 := 1;
   signal pass_seen_q : std_logic := '0';
@@ -319,6 +321,8 @@ architecture rtl of rv32_bram_soc is
     return std_logic_vector(to_unsigned(character'pos(c), 8));
   end function;
 begin
+  assert PASS_S'length > 0 and FAIL_S'length > 0
+    report "UART result markers must be nonempty" severity failure;
   assert RAM_B0W + RAM_B1W + RAM_B2W = RAM_WORDS
     report "RAM_WORDS needs more than 3 power-of-2 banks" severity failure;
   assert RD_B0W + RD_B1W + RD_B2W = RDISK_WORDS

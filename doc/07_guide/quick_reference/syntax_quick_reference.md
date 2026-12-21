@@ -406,6 +406,18 @@ are never collapsed.
 
 ### Raw Strings (No Interpolation)
 
+In this interpreter example, the raw string keeps the braces and variable name
+literal. [String interpolation SSpec](../../../test/01_unit/compiler/interpreter/string_interpolation_spec.spl)
+
+```sdoctest:tag=example-raw-string-no-interpolation
+>>> val value = 7
+>>> val raw = r"{value}"
+>>> print raw
+{value}
+```
+
+These excerpts show literal backslashes and multiline forms.
+
 ```text
 # Raw text is r"..." (single quotes are char-only, see Text Indexing and ADR-005)
 val regex = r"[a-z]+\d{2,3}"        # No escaping needed
@@ -542,8 +554,18 @@ val scores: {text: i64} = {}
 
 ### Sets
 
-```text
-val unique = {1, 2, 3}
+A set literal starts with `s{` and keeps one copy of each distinct value.
+This interpreter example checks the resulting size and membership.
+
+```sdoctest:tag=example-set-literal-membership
+>>> use std.nogc_sync_mut.src.set.{Set}
+>>> val unique = s{1, 2, 2, 3}
+>>> print unique.len()
+3
+>>> print unique.contains(2)
+true
+>>> print unique.contains(4)
+false
 ```
 
 ### Spread Operator
@@ -889,6 +911,15 @@ if absent. For bare text,
 `value.? ?? "Anonymous"` should keep `"Ada"` and replace `""` with
 `"Anonymous"`. The standalone Windows rc.71 interpreter printed `true`
 for both inputs. Verify this behavior on your target before relying on it.
+
+```sdoctest:tag=example-bare-text-fallback
+>>> fn display_name(value: text) -> text:
+...     value.? ?? "Anonymous"
+>>> print display_name("Ada")
+Ada
+>>> print display_name("")
+Anonymous
+```
 
 In a control-flow condition, the optional empty string is present and the bare empty
 string is absent.
@@ -1726,28 +1757,29 @@ trait Resource:
 
 ### defer Statement
 
-Schedule cleanup to run at scope exit:
+Single-line `defer expression` schedules an action for scope exit. In this
+interpreter example, two actions run in reverse registration order when the
+function finishes normally. [Interpreter defer SSpec](../../../test/01_unit/compiler/interpreter/defer_question_mark_prevention_spec.spl)
+
+```sdoctest:tag=example-defer-lifo
+>>> fn record_event(message: text):
+...     print message
+>>> fn leave_scope():
+...     defer record_event("first")
+...     defer record_event("second")
+...     record_event("body")
+>>> leave_scope()
+body
+second
+first
+```
+
+This illustrative file-cleanup pattern uses the same single-line form.
 
 ```text
 val file = File.open("data.txt")?
-defer file.close()           # Runs when scope exits
+defer file.close()
 # ... use file ...
-# close() called automatically here
-```
-
-Multiple defers run in LIFO order:
-
-```text
-val a = open_a()
-defer close_a()  # Third
-
-val b = open_b()
-defer close_b()  # Second
-
-val c = open_c()
-defer close_c()  # First
-
-# Order: close_c, close_b, close_a
 ```
 
 ### with Statement for Resources

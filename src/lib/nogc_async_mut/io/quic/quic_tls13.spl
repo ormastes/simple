@@ -1,0 +1,761 @@
+# QUIC TLS 1.3 Handshake State Machine — RFC 8446 / RFC 9001
+# Pure-Simple X25519 + Ed25519 TLS 1.3 engine for QUIC. Zero C FFI / externs / src/os/tls13 imports.
+
+use std.common.crypto.x25519.{x25519, x25519_pubkey}
+use std.common.crypto.ed25519.{ed25519_pubkey, pure_ed25519_sign, pure_ed25519_verify}
+use std.common.crypto.sha256.{sha256_bytes}
+use std.common.crypto.hmac.{hmac_sha256_bytes}
+use std.common.crypto.hkdf.{hkdf_extract_sha256}
+use std.common.crypto.constant_time.{constant_time_compare_bytes}
+use std.common.string_core.{text_to_bytes}
+use std.common.encoding.external_text.{bytes_to_text_checked}
+use std.io.quic.quic_crypto.{
+    QuicEncryptionLevel, QuicTlsState, QuicPacketKeys, SHA256_HASH_LEN,
+    quic_hkdf_expand_label, derive_early_secret, derive_secret, derive_quic_keys,
+    derive_application_secrets, quic_csprng_bytes,
+    TLS_HS_CLIENT_HELLO, TLS_HS_SERVER_HELLO, TLS_HS_ENCRYPTED_EXTENSIONS,
+    TLS_HS_CERTIFICATE, TLS_HS_CERTIFICATE_VERIFY, TLS_HS_FINISHED
+}
+use std.io.quic.quic_cert_verify.{
+    QuicUnixTime, QuicCertVerifyOutcome,
+    quic_extract_ed25519_seed, quic_parse_ed25519_x509_der, quic_verify_peer_cert_chain
+}
+use std.io.quic.quic_packet.{quic_varint_encode, quic_varint_decode}
+
+val QTLS_VER_13: i64 = 0x0304
+val QTLS_VER_12: i64 = 0x0303
+val QTLS_CIPHER_AES_128_GCM_SHA256: i64 = 0x1301
+val QTLS_GROUP_X25519: i64 = 0x001d
+val QTLS_SIG_ED25519: i64 = 0x0807
+val QTLS_EXT_SNI: i64 = 0x0000
+val QTLS_EXT_GROUPS: i64 = 0x000a
+val QTLS_EXT_SIG_ALGS: i64 = 0x000d
+val QTLS_EXT_ALPN: i64 = 0x0010
+val QTLS_EXT_SUPPORTED_VERSIONS: i64 = 0x002b
+val QTLS_EXT_KEY_SHARE: i64 = 0x0033
+val QTLS_EXT_QUIC_TP: i64 = 0x0039
+val QTLS_TP_ORIG_DCID: i64 = 0x00
+val QTLS_TP_MAX_IDLE: i64 = 0x01
+val QTLS_TP_MAX_DATA: i64 = 0x04
+val QTLS_TP_MAX_STREAM_BIDI_L: i64 = 0x05
+val QTLS_TP_MAX_STREAM_BIDI_R: i64 = 0x06
+val QTLS_TP_MAX_STREAM_UNI: i64 = 0x07
+val QTLS_TP_MAX_STREAMS_BIDI: i64 = 0x08
+val QTLS_TP_MAX_STREAMS_UNI: i64 = 0x09
+val QTLS_TP_INITIAL_SCID: i64 = 0x0f
+val QTLS_STAGE_FAILED: i64 = -1
+val QTLS_STAGE_INIT: i64 = 0
+val QTLS_STAGE_WAIT_EE: i64 = 1
+val QTLS_STAGE_WAIT_CERT: i64 = 2
+val QTLS_STAGE_WAIT_CV: i64 = 3
+val QTLS_STAGE_WAIT_FIN: i64 = 4
+val QTLS_STAGE_CONNECTED: i64 = 5
+
+class QuicTls13Config:
+    is_server: bool
+    server_name: text
+    alpn: text
+    cert_chain: [[u8]]
+    private_key_der_or_seed: [u8]
+    trust_anchors: [[u8]]
+    now: QuicUnixTime
+    local_cid: [u8]
+    expected_peer_cid: [u8]
+    max_idle_timeout_ms: i64
+    initial_max_data: i64
+    initial_max_stream_data: i64
+    initial_max_streams_bidi: i64
+    initial_max_streams_uni: i64
+    require_client_cert: bool
+
+class QuicTls13FlightChunk:
+    level: QuicEncryptionLevel
+    raw_msg: [u8]
+
+class QuicTls13Step:
+    outbound: [QuicTls13FlightChunk]
+    install_handshake_keys: bool
+    client_hs_keys: QuicPacketKeys?
+    server_hs_keys: QuicPacketKeys?
+    install_app_keys: bool
+    client_app_keys: QuicPacketKeys?
+    server_app_keys: QuicPacketKeys?
+    handshake_complete: bool
+    peer_idle_timeout_ms: i64
+    peer_max_data: i64
+    peer_max_streams_bidi: i64
+    error: text
+
+class QuicTls13Machine:
+    cfg: QuicTls13Config
+    tls_state: QuicTlsState
+    stage: i64
+    client_random: [u8]
+    server_random: [u8]
+    ephemeral_scalar: [u8]
+    ephemeral_pub: [u8]
+    transcript: [u8]
+    handshake_secret: [u8]
+    client_hs_traffic: [u8]
+    server_hs_traffic: [u8]
+    peer_leaf_pub: [u8]
+    peer_alpn: text
+    peer_scid: [u8]
+    peer_idle_timeout_ms: i64
+    peer_max_data: i64
+    peer_max_streams_bidi: i64
+    error: text
+
+class _QtlsTpParsed:
+    has_scid: bool
+    scid: [u8]
+    idle_ms: i64
+    max_data: i64
+    max_streams_bidi: i64
+
+class _QtlsExt:
+    ext_type: i64
+    body: [u8]
+
+fn _qtls_append(mut dst: [u8], src: [u8]):
+    var i: i64 = 0
+    while i < src.len():
+        dst.push(src[i])
+        i = i + 1
+
+fn _qtls_slice(data: [u8], start: i64, length: i64) -> [u8]:
+    var out: [u8] = []
+    if start < 0 or length < 0 or start > data.len() or length > data.len() - start:
+        return out
+    var i: i64 = 0
+    while i < length:
+        out.push(data[start + i])
+        i = i + 1
+    out
+
+fn _qtls_eq(a: [u8], b: [u8]) -> bool:
+    if a.len() != b.len():
+        return false
+    var i: i64 = 0
+    while i < a.len():
+        if (a[i] as i64) != (b[i] as i64):
+            return false
+        i = i + 1
+    true
+
+fn _qtls_all_zero(a: [u8]) -> bool:
+    var i: i64 = 0
+    while i < a.len():
+        if (a[i] as i64) != 0:
+            return false
+        i = i + 1
+    true
+
+fn _qtls_u16_be(d: [u8], o: i64) -> i64:
+    (((d[o] as i64) & 0xff) << 8) | ((d[o + 1] as i64) & 0xff)
+
+fn _qtls_u24_be(d: [u8], o: i64) -> i64:
+    (((d[o] as i64) & 0xff) << 16) | (((d[o + 1] as i64) & 0xff) << 8) | ((d[o + 2] as i64) & 0xff)
+
+fn _qtls_push_u16(mut dst: [u8], v: i64):
+    dst.push(((v >> 8) & 0xff) as u8)
+    dst.push((v & 0xff) as u8)
+
+fn _qtls_push_u24(mut dst: [u8], v: i64):
+    dst.push(((v >> 16) & 0xff) as u8)
+    dst.push(((v >> 8) & 0xff) as u8)
+    dst.push((v & 0xff) as u8)
+
+fn _qtls_wrap_hs(msg_type: i64, body: [u8]) -> [u8]:
+    var out: [u8] = [(msg_type & 0xff) as u8]
+    _qtls_push_u24(out, body.len())
+    _qtls_append(out, body)
+    out
+
+fn _qtls_wrap_ext(ext_type: i64, body: [u8]) -> [u8]:
+    var out: [u8] = []
+    _qtls_push_u16(out, ext_type)
+    _qtls_push_u16(out, body.len())
+    _qtls_append(out, body)
+    out
+
+fn _qtls_contains_u16(data: [u8], start: i64, end_pos: i64, target: i64) -> bool:
+    var i = start
+    while i + 1 < end_pos:
+        if _qtls_u16_be(data, i) == target:
+            return true
+        i = i + 2
+    false
+
+fn _qtls_new_machine(cfg: QuicTls13Config, st: QuicTlsState) -> QuicTls13Machine:
+    QuicTls13Machine(
+        cfg: cfg, tls_state: st, stage: QTLS_STAGE_INIT,
+        client_random: [], server_random: [], ephemeral_scalar: [], ephemeral_pub: [],
+        transcript: [], handshake_secret: [], client_hs_traffic: [], server_hs_traffic: [],
+        peer_leaf_pub: [], peer_alpn: "", peer_scid: [],
+        peer_idle_timeout_ms: 0, peer_max_data: 0, peer_max_streams_bidi: 0, error: ""
+    )
+
+fn _qtls_empty_step() -> QuicTls13Step:
+    QuicTls13Step(
+        outbound: [], install_handshake_keys: false, client_hs_keys: None, server_hs_keys: None,
+        install_app_keys: false, client_app_keys: None, server_app_keys: None,
+        handshake_complete: false, peer_idle_timeout_ms: 0, peer_max_data: 0,
+        peer_max_streams_bidi: 0, error: ""
+    )
+
+fn _qtls_fail(machine: QuicTls13Machine, reason: text) -> (QuicTls13Machine, QuicTls13Step):
+    var m = machine
+    m.stage = QTLS_STAGE_FAILED
+    m.tls_state = QuicTlsState.Failed
+    m.error = reason
+    m.ephemeral_scalar = []
+    m.handshake_secret = []
+    m.client_hs_traffic = []
+    m.server_hs_traffic = []
+    var step = _qtls_empty_step()
+    step.error = reason
+    (m, step)
+
+fn _qtls_is_downgrade_random(server_random: [u8]) -> bool:
+    if server_random.len() != 32:
+        return true
+    val tail = _qtls_slice(server_random, 24, 8)
+    val d12: [u8] = [0x44u8, 0x4fu8, 0x57u8, 0x4eu8, 0x47u8, 0x52u8, 0x44u8, 0x01u8]
+    val d11: [u8] = [0x44u8, 0x4fu8, 0x57u8, 0x4eu8, 0x47u8, 0x52u8, 0x44u8, 0x00u8]
+    _qtls_eq(tail, d12) or _qtls_eq(tail, d11)
+
+fn _qtls_level_eq(a: QuicEncryptionLevel, b: QuicEncryptionLevel) -> bool:
+    match (a, b):
+        case (Initial, Initial): true
+        case (Handshake, Handshake): true
+        case (Application, Application): true
+        case (ZeroRTT, ZeroRTT): true
+        case _: false
+
+fn _qtls_cv_content(is_server_sig: bool, transcript_hash: [u8]) -> [u8]:
+    var out: [u8] = []
+    var i: i64 = 0
+    while i < 64:
+        out.push(0x20u8)
+        i = i + 1
+    _qtls_append(out, text_to_bytes(if is_server_sig: "TLS 1.3, server CertificateVerify" else: "TLS 1.3, client CertificateVerify"))
+    out.push(0x00u8)
+    _qtls_append(out, transcript_hash)
+    out
+
+fn _qtls_finished_mac(traffic_secret: [u8], transcript_hash: [u8]) -> [u8]:
+    val fin_key = quic_hkdf_expand_label(traffic_secret, "finished", [], SHA256_HASH_LEN)
+    hmac_sha256_bytes(fin_key, transcript_hash)
+
+fn _qtls_derive_hs_traffic(shared_secret: [u8], ch_sh_hash: [u8]) -> ([u8], [u8], [u8]):
+    val derived = derive_secret(derive_early_secret(), "derived", sha256_bytes([]))
+    val hs_secret = hkdf_extract_sha256(derived, shared_secret)
+    (hs_secret, derive_secret(hs_secret, "c hs traffic", ch_sh_hash), derive_secret(hs_secret, "s hs traffic", ch_sh_hash))
+
+fn _qtls_push_tp_v(mut out: [u8], tp_id: i64, value: i64):
+    val vb = quic_varint_encode(value)
+    _qtls_append(out, quic_varint_encode(tp_id))
+    _qtls_append(out, quic_varint_encode(vb.len()))
+    _qtls_append(out, vb)
+
+fn _qtls_push_tp_b(mut out: [u8], tp_id: i64, bytes: [u8]):
+    _qtls_append(out, quic_varint_encode(tp_id))
+    _qtls_append(out, quic_varint_encode(bytes.len()))
+    _qtls_append(out, bytes)
+
+fn _qtls_encode_tp(cfg: QuicTls13Config) -> [u8]:
+    var out: [u8] = []
+    if cfg.is_server and cfg.local_cid.len() > 0:
+        _qtls_push_tp_b(out, QTLS_TP_ORIG_DCID, cfg.local_cid)
+    _qtls_push_tp_v(out, QTLS_TP_MAX_IDLE, if cfg.max_idle_timeout_ms > 0: cfg.max_idle_timeout_ms else: 30000)
+    _qtls_push_tp_v(out, QTLS_TP_MAX_DATA, if cfg.initial_max_data > 0: cfg.initial_max_data else: 1048576)
+    val msd = if cfg.initial_max_stream_data > 0: cfg.initial_max_stream_data else: 262144
+    _qtls_push_tp_v(out, QTLS_TP_MAX_STREAM_BIDI_L, msd)
+    _qtls_push_tp_v(out, QTLS_TP_MAX_STREAM_BIDI_R, msd)
+    _qtls_push_tp_v(out, QTLS_TP_MAX_STREAM_UNI, msd)
+    _qtls_push_tp_v(out, QTLS_TP_MAX_STREAMS_BIDI, if cfg.initial_max_streams_bidi > 0: cfg.initial_max_streams_bidi else: 100)
+    _qtls_push_tp_v(out, QTLS_TP_MAX_STREAMS_UNI, if cfg.initial_max_streams_uni > 0: cfg.initial_max_streams_uni else: 100)
+    if cfg.local_cid.len() > 0:
+        _qtls_push_tp_b(out, QTLS_TP_INITIAL_SCID, cfg.local_cid)
+    out
+
+fn _qtls_decode_tp(data: [u8]) -> Result<_QtlsTpParsed, text>:
+    var pos: i64 = 0
+    var has_scid = false
+    var scid: [u8] = []
+    var idle_ms: i64 = 30000
+    var max_data: i64 = 1048576
+    var max_streams_bidi: i64 = 100
+    while pos < data.len():
+        var tp_id: i64 = 0
+        var tp_len: i64 = 0
+        match quic_varint_decode(data, pos):
+            case Err(e): return Err("tp id: {e}")
+            case Ok(r):
+                tp_id = r.value
+                pos = pos + r.consumed
+        match quic_varint_decode(data, pos):
+            case Err(e): return Err("tp len: {e}")
+            case Ok(r):
+                tp_len = r.value
+                pos = pos + r.consumed
+        if tp_len < 0 or tp_len > data.len() - pos:
+            return Err("tp truncated")
+        val vb = _qtls_slice(data, pos, tp_len)
+        if tp_id == QTLS_TP_INITIAL_SCID:
+            has_scid = true
+            scid = vb
+        elif tp_id == QTLS_TP_MAX_IDLE:
+            match quic_varint_decode(vb, 0):
+                case Ok(vr): idle_ms = vr.value
+                case Err(e): return Err("tp idle: {e}")
+        elif tp_id == QTLS_TP_MAX_DATA:
+            match quic_varint_decode(vb, 0):
+                case Ok(vr): max_data = vr.value
+                case Err(e): return Err("tp max_data: {e}")
+        elif tp_id == QTLS_TP_MAX_STREAMS_BIDI:
+            match quic_varint_decode(vb, 0):
+                case Ok(vr): max_streams_bidi = vr.value
+                case Err(e): return Err("tp max_streams_bidi: {e}")
+        pos = pos + tp_len
+    Ok(_QtlsTpParsed(has_scid: has_scid, scid: scid, idle_ms: idle_ms, max_data: max_data, max_streams_bidi: max_streams_bidi))
+
+fn _qtls_parse_exts(data: [u8], off: i64, limit: i64) -> Result<[_QtlsExt], text>:
+    var out: [_QtlsExt] = []
+    var pos = off
+    while pos < limit:
+        if limit - pos < 4:
+            return Err("extension header truncated")
+        val etype = _qtls_u16_be(data, pos)
+        val elen = _qtls_u16_be(data, pos + 2)
+        pos = pos + 4
+        if elen > limit - pos:
+            return Err("extension body truncated")
+        out.push(_QtlsExt(ext_type: etype, body: _qtls_slice(data, pos, elen)))
+        pos = pos + elen
+    Ok(out)
+
+fn _qtls_find_ext(exts: [_QtlsExt], ext_type: i64) -> _QtlsExt?:
+    var i: i64 = 0
+    while i < exts.len():
+        if exts[i].ext_type == ext_type:
+            return exts[i]
+        i = i + 1
+    None
+
+fn _qtls_encode_alpn_ext(alpn: text) -> [u8]:
+    val pb = text_to_bytes(alpn)
+    var lb: [u8] = [(pb.len() & 0xff) as u8]
+    _qtls_append(lb, pb)
+    var eb: [u8] = []
+    _qtls_push_u16(eb, lb.len())
+    _qtls_append(eb, lb)
+    _qtls_wrap_ext(QTLS_EXT_ALPN, eb)
+
+fn _qtls_alpn_contains(ext_body: [u8], wanted: text) -> bool:
+    if ext_body.len() < 2 or 2 + _qtls_u16_be(ext_body, 0) != ext_body.len():
+        return false
+    var pos: i64 = 2
+    while pos < ext_body.len():
+        val plen = (ext_body[pos] as i64) & 0xff
+        pos = pos + 1
+        if plen <= 0 or plen > ext_body.len() - pos:
+            return false
+        match bytes_to_text_checked(_qtls_slice(ext_body, pos, plen)):
+            case Ok(t):
+                if t == wanted:
+                    return true
+            case Err(_): return false
+        pos = pos + plen
+    false
+
+pub fn quic_tls13_client_start(cfg: QuicTls13Config) -> (QuicTls13Machine, QuicTls13Step):
+    """Initialize a TLS 1.3 QUIC client and emit ClientHello at Initial level."""
+    var m = _qtls_new_machine(cfg, QuicTlsState.WaitServerHello)
+    if cfg.server_name.len() == 0 or cfg.alpn.len() == 0 or cfg.trust_anchors.len() == 0 or cfg.now.seconds <= 0:
+        return _qtls_fail(m, "invalid client TLS 1.3 config")
+    val crand = quic_csprng_bytes(32)
+    val scalar = quic_csprng_bytes(32)
+    if crand.len() != 32 or scalar.len() != 32:
+        return _qtls_fail(m, "CSPRNG failure generating client key material")
+    val cpub = x25519_pubkey(scalar)
+    m.client_random = crand
+    m.ephemeral_scalar = scalar
+    m.ephemeral_pub = cpub
+    var exts: [u8] = []
+    val sni_b = text_to_bytes(cfg.server_name)
+    var sni_e: [u8] = [0x00u8]
+    _qtls_push_u16(sni_e, sni_b.len())
+    _qtls_append(sni_e, sni_b)
+    var sni_ext: [u8] = []
+    _qtls_push_u16(sni_ext, sni_e.len())
+    _qtls_append(sni_ext, sni_e)
+    _qtls_append(exts, _qtls_wrap_ext(QTLS_EXT_SNI, sni_ext))
+    _qtls_append(exts, _qtls_wrap_ext(QTLS_EXT_GROUPS, [0x00u8, 0x02u8, 0x00u8, 0x1du8]))
+    _qtls_append(exts, _qtls_wrap_ext(QTLS_EXT_SIG_ALGS, [0x00u8, 0x02u8, 0x08u8, 0x07u8]))
+    _qtls_append(exts, _qtls_encode_alpn_ext(cfg.alpn))
+    _qtls_append(exts, _qtls_wrap_ext(QTLS_EXT_SUPPORTED_VERSIONS, [0x02u8, 0x03u8, 0x04u8]))
+    var ks_b: [u8] = [0x00u8, 0x24u8, 0x00u8, 0x1du8, 0x00u8, 0x20u8]
+    _qtls_append(ks_b, cpub)
+    _qtls_append(exts, _qtls_wrap_ext(QTLS_EXT_KEY_SHARE, ks_b))
+    _qtls_append(exts, _qtls_wrap_ext(QTLS_EXT_QUIC_TP, _qtls_encode_tp(cfg)))
+    var body: [u8] = [0x03u8, 0x03u8]
+    _qtls_append(body, crand)
+    _qtls_append(body, [0x00u8, 0x00u8, 0x02u8, 0x13u8, 0x01u8, 0x01u8, 0x00u8])
+    _qtls_push_u16(body, exts.len())
+    _qtls_append(body, exts)
+    val ch_raw = _qtls_wrap_hs(TLS_HS_CLIENT_HELLO, body)
+    m.transcript = ch_raw
+    var step = _qtls_empty_step()
+    step.outbound = [QuicTls13FlightChunk(level: QuicEncryptionLevel.Initial, raw_msg: ch_raw)]
+    (m, step)
+
+pub fn quic_tls13_server_new(cfg: QuicTls13Config) -> Result<QuicTls13Machine, text>:
+    """Validate server Ed25519 cert/key pair and create server TLS 1.3 machine."""
+    if cfg.require_client_cert:
+        return Err("client certificate authentication not supported")
+    if cfg.cert_chain.len() == 0 or cfg.alpn.len() == 0:
+        return Err("server cert_chain and ALPN must be non-empty")
+    var seed: [u8] = []
+    match quic_extract_ed25519_seed(cfg.private_key_der_or_seed):
+        case Err(e): return Err(e)
+        case Ok(s): seed = s
+    match quic_parse_ed25519_x509_der(cfg.cert_chain[0]):
+        case Err(e): return Err("server leaf cert invalid: {e}")
+        case Ok(leaf):
+            if not _qtls_eq(ed25519_pubkey(seed), leaf.spki_ed25519_pub):
+                return Err("server private key does not match leaf certificate")
+    Ok(_qtls_new_machine(cfg, QuicTlsState.WaitClientHello))
+
+fn _qtls_server_on_ch(machine: QuicTls13Machine, body: [u8], raw: [u8]) -> (QuicTls13Machine, QuicTls13Step):
+    var m = machine
+    if body.len() < 42 or _qtls_u16_be(body, 0) != QTLS_VER_12:
+        return _qtls_fail(m, "malformed ClientHello header")
+    val crand = _qtls_slice(body, 2, 32)
+    var pos: i64 = 35 + ((body[34] as i64) & 0xff)
+    if pos + 2 > body.len():
+        return _qtls_fail(m, "ClientHello cipher_suites truncated")
+    val cs_len = _qtls_u16_be(body, pos)
+    pos = pos + 2
+    if cs_len < 2 or (cs_len % 2) != 0 or cs_len > body.len() - pos:
+        return _qtls_fail(m, "ClientHello cipher_suites invalid")
+    if not _qtls_contains_u16(body, pos, pos + cs_len, QTLS_CIPHER_AES_128_GCM_SHA256):
+        return _qtls_fail(m, "client does not offer TLS_AES_128_GCM_SHA256")
+    pos = pos + cs_len
+    if pos >= body.len():
+        return _qtls_fail(m, "ClientHello compression truncated")
+    pos = pos + 1 + ((body[pos] as i64) & 0xff)
+    if pos + 2 > body.len() or _qtls_u16_be(body, pos) != body.len() - pos - 2:
+        return _qtls_fail(m, "ClientHello extensions length mismatch")
+    var exts: [_QtlsExt] = []
+    match _qtls_parse_exts(body, pos + 2, body.len()):
+        case Err(e): return _qtls_fail(m, "ClientHello ext: {e}")
+        case Ok(list): exts = list
+    val sv = _qtls_find_ext(exts, QTLS_EXT_SUPPORTED_VERSIONS)
+    if sv.is_none() or sv.body.len() < 3 or not _qtls_contains_u16(sv.body, 1, sv.body.len(), QTLS_VER_13):
+        return _qtls_fail(m, "client does not offer TLS 1.3")
+    val sa = _qtls_find_ext(exts, QTLS_EXT_SIG_ALGS)
+    if sa.is_none() or not _qtls_contains_u16(sa.body, 2, sa.body.len(), QTLS_SIG_ED25519):
+        return _qtls_fail(m, "client does not offer Ed25519")
+    val alpn = _qtls_find_ext(exts, QTLS_EXT_ALPN)
+    if alpn.is_none() or not _qtls_alpn_contains(alpn.body, m.cfg.alpn):
+        return _qtls_fail(m, "ClientHello ALPN mismatch")
+    val tp_opt = _qtls_find_ext(exts, QTLS_EXT_QUIC_TP)
+    if tp_opt.is_none():
+        return _qtls_fail(m, "ClientHello missing quic_transport_parameters")
+    match _qtls_decode_tp(tp_opt.body):
+        case Err(e): return _qtls_fail(m, "ClientHello TP: {e}")
+        case Ok(tp):
+            if m.cfg.expected_peer_cid.len() > 0 and (not tp.has_scid or not _qtls_eq(tp.scid, m.cfg.expected_peer_cid)):
+                return _qtls_fail(m, "ClientHello initial_source_connection_id mismatch")
+            m.peer_scid = tp.scid
+            m.peer_idle_timeout_ms = tp.idle_ms
+            m.peer_max_data = tp.max_data
+            m.peer_max_streams_bidi = tp.max_streams_bidi
+    val ks = _qtls_find_ext(exts, QTLS_EXT_KEY_SHARE)
+    if ks.is_none():
+        return _qtls_fail(m, "ClientHello missing key_share")
+    var client_pub: [u8] = []
+    var ki: i64 = 2
+    while ki + 4 <= ks.body.len():
+        val grp = _qtls_u16_be(ks.body, ki)
+        val klen = _qtls_u16_be(ks.body, ki + 2)
+        ki = ki + 4
+        if klen > ks.body.len() - ki:
+            return _qtls_fail(m, "ClientHello key_share truncated")
+        if grp == QTLS_GROUP_X25519 and klen == 32:
+            client_pub = _qtls_slice(ks.body, ki, 32)
+            break
+        ki = ki + klen
+    if client_pub.len() != 32:
+        return _qtls_fail(m, "ClientHello missing X25519 key_share")
+    val srand = quic_csprng_bytes(32)
+    val scalar = quic_csprng_bytes(32)
+    if srand.len() != 32 or scalar.len() != 32:
+        return _qtls_fail(m, "CSPRNG failure generating server key material")
+    val spub = x25519_pubkey(scalar)
+    val shared = x25519(scalar, client_pub)
+    if shared.len() != 32 or _qtls_all_zero(shared):
+        return _qtls_fail(m, "invalid zero X25519 shared secret")
+    var sh_exts: [u8] = []
+    _qtls_append(sh_exts, _qtls_wrap_ext(QTLS_EXT_SUPPORTED_VERSIONS, [0x03u8, 0x04u8]))
+    var sh_ks: [u8] = [0x00u8, 0x1du8, 0x00u8, 0x20u8]
+    _qtls_append(sh_ks, spub)
+    _qtls_append(sh_exts, _qtls_wrap_ext(QTLS_EXT_KEY_SHARE, sh_ks))
+    var sh_body: [u8] = [0x03u8, 0x03u8]
+    _qtls_append(sh_body, srand)
+    _qtls_append(sh_body, [0x00u8, 0x13u8, 0x01u8, 0x00u8])
+    _qtls_push_u16(sh_body, sh_exts.len())
+    _qtls_append(sh_body, sh_exts)
+    val sh_raw = _qtls_wrap_hs(TLS_HS_SERVER_HELLO, sh_body)
+    m.client_random = crand
+    m.server_random = srand
+    m.ephemeral_scalar = scalar
+    m.ephemeral_pub = spub
+    m.transcript = raw
+    _qtls_append(m.transcript, sh_raw)
+    val (hs_secret, c_hs, s_hs) = _qtls_derive_hs_traffic(shared, sha256_bytes(m.transcript))
+    m.handshake_secret = hs_secret
+    m.client_hs_traffic = c_hs
+    m.server_hs_traffic = s_hs
+    var ee_exts: [u8] = []
+    _qtls_append(ee_exts, _qtls_encode_alpn_ext(m.cfg.alpn))
+    _qtls_append(ee_exts, _qtls_wrap_ext(QTLS_EXT_QUIC_TP, _qtls_encode_tp(m.cfg)))
+    var ee_body: [u8] = []
+    _qtls_push_u16(ee_body, ee_exts.len())
+    _qtls_append(ee_body, ee_exts)
+    val ee_raw = _qtls_wrap_hs(TLS_HS_ENCRYPTED_EXTENSIONS, ee_body)
+    _qtls_append(m.transcript, ee_raw)
+    var cert_list: [u8] = []
+    var li: i64 = 0
+    while li < m.cfg.cert_chain.len():
+        val cder = m.cfg.cert_chain[li]
+        _qtls_push_u24(cert_list, cder.len())
+        _qtls_append(cert_list, cder)
+        _qtls_push_u16(cert_list, 0)
+        li = li + 1
+    var cert_body: [u8] = [0x00u8]
+    _qtls_push_u24(cert_body, cert_list.len())
+    _qtls_append(cert_body, cert_list)
+    val cert_raw = _qtls_wrap_hs(TLS_HS_CERTIFICATE, cert_body)
+    _qtls_append(m.transcript, cert_raw)
+    var seed: [u8] = []
+    match quic_extract_ed25519_seed(m.cfg.private_key_der_or_seed):
+        case Err(e): return _qtls_fail(m, e)
+        case Ok(s): seed = s
+    val cv_sig = pure_ed25519_sign(seed, ed25519_pubkey(seed), _qtls_cv_content(true, sha256_bytes(m.transcript)))
+    var cv_body: [u8] = [0x08u8, 0x07u8, 0x00u8, 0x40u8]
+    _qtls_append(cv_body, cv_sig)
+    val cv_raw = _qtls_wrap_hs(TLS_HS_CERTIFICATE_VERIFY, cv_body)
+    _qtls_append(m.transcript, cv_raw)
+    val sfin_raw = _qtls_wrap_hs(TLS_HS_FINISHED, _qtls_finished_mac(s_hs, sha256_bytes(m.transcript)))
+    _qtls_append(m.transcript, sfin_raw)
+    m.stage = QTLS_STAGE_WAIT_FIN
+    m.tls_state = QuicTlsState.WaitFinished
+    var step = _qtls_empty_step()
+    step.install_handshake_keys = true
+    step.client_hs_keys = derive_quic_keys(c_hs)
+    step.server_hs_keys = derive_quic_keys(s_hs)
+    step.peer_idle_timeout_ms = m.peer_idle_timeout_ms
+    step.peer_max_data = m.peer_max_data
+    step.peer_max_streams_bidi = m.peer_max_streams_bidi
+    step.outbound = [
+        QuicTls13FlightChunk(level: QuicEncryptionLevel.Initial, raw_msg: sh_raw),
+        QuicTls13FlightChunk(level: QuicEncryptionLevel.Handshake, raw_msg: ee_raw),
+        QuicTls13FlightChunk(level: QuicEncryptionLevel.Handshake, raw_msg: cert_raw),
+        QuicTls13FlightChunk(level: QuicEncryptionLevel.Handshake, raw_msg: cv_raw),
+        QuicTls13FlightChunk(level: QuicEncryptionLevel.Handshake, raw_msg: sfin_raw)
+    ]
+    (m, step)
+
+fn _qtls_client_on_sh(machine: QuicTls13Machine, body: [u8], raw: [u8]) -> (QuicTls13Machine, QuicTls13Step):
+    var m = machine
+    if body.len() < 40 or _qtls_u16_be(body, 0) != QTLS_VER_12:
+        return _qtls_fail(m, "malformed ServerHello header")
+    val srand = _qtls_slice(body, 2, 32)
+    if _qtls_is_downgrade_random(srand):
+        return _qtls_fail(m, "RFC 8446 downgrade sentinel detected in ServerHello.random")
+    var pos: i64 = 35 + ((body[34] as i64) & 0xff)
+    if body.len() - pos < 5:
+        return _qtls_fail(m, "ServerHello truncated")
+    if _qtls_u16_be(body, pos) != QTLS_CIPHER_AES_128_GCM_SHA256 or ((body[pos + 2] as i64) & 0xff) != 0:
+        return _qtls_fail(m, "ServerHello unsupported cipher or compression")
+    if _qtls_u16_be(body, pos + 3) != body.len() - pos - 5:
+        return _qtls_fail(m, "ServerHello extensions length mismatch")
+    var exts: [_QtlsExt] = []
+    match _qtls_parse_exts(body, pos + 5, body.len()):
+        case Err(e): return _qtls_fail(m, "ServerHello ext: {e}")
+        case Ok(list): exts = list
+    val sv = _qtls_find_ext(exts, QTLS_EXT_SUPPORTED_VERSIONS)
+    if sv.is_none() or sv.body.len() != 2 or _qtls_u16_be(sv.body, 0) != QTLS_VER_13:
+        return _qtls_fail(m, "ServerHello did not negotiate TLS 1.3")
+    val ks = _qtls_find_ext(exts, QTLS_EXT_KEY_SHARE)
+    if ks.is_none() or ks.body.len() != 36 or _qtls_u16_be(ks.body, 0) != QTLS_GROUP_X25519 or _qtls_u16_be(ks.body, 2) != 32:
+        return _qtls_fail(m, "ServerHello invalid X25519 key_share")
+    val shared = x25519(m.ephemeral_scalar, _qtls_slice(ks.body, 4, 32))
+    if shared.len() != 32 or _qtls_all_zero(shared):
+        return _qtls_fail(m, "invalid zero X25519 shared secret")
+    m.server_random = srand
+    _qtls_append(m.transcript, raw)
+    val (hs_secret, c_hs, s_hs) = _qtls_derive_hs_traffic(shared, sha256_bytes(m.transcript))
+    m.handshake_secret = hs_secret
+    m.client_hs_traffic = c_hs
+    m.server_hs_traffic = s_hs
+    m.stage = QTLS_STAGE_WAIT_EE
+    m.tls_state = QuicTlsState.WaitEncryptedExtensions
+    var step = _qtls_empty_step()
+    step.install_handshake_keys = true
+    step.client_hs_keys = derive_quic_keys(c_hs)
+    step.server_hs_keys = derive_quic_keys(s_hs)
+    (m, step)
+
+fn _qtls_client_on_ee(machine: QuicTls13Machine, body: [u8], raw: [u8]) -> (QuicTls13Machine, QuicTls13Step):
+    var m = machine
+    if body.len() < 2 or _qtls_u16_be(body, 0) != body.len() - 2:
+        return _qtls_fail(m, "malformed EncryptedExtensions")
+    var exts: [_QtlsExt] = []
+    match _qtls_parse_exts(body, 2, body.len()):
+        case Err(e): return _qtls_fail(m, "EE ext: {e}")
+        case Ok(list): exts = list
+    val alpn = _qtls_find_ext(exts, QTLS_EXT_ALPN)
+    if alpn.is_none() or not _qtls_alpn_contains(alpn.body, m.cfg.alpn):
+        return _qtls_fail(m, "EncryptedExtensions ALPN mismatch")
+    val tp_opt = _qtls_find_ext(exts, QTLS_EXT_QUIC_TP)
+    if tp_opt.is_none():
+        return _qtls_fail(m, "EncryptedExtensions missing quic_transport_parameters")
+    match _qtls_decode_tp(tp_opt.body):
+        case Err(e): return _qtls_fail(m, "EE TP: {e}")
+        case Ok(tp):
+            if m.cfg.expected_peer_cid.len() > 0 and (not tp.has_scid or not _qtls_eq(tp.scid, m.cfg.expected_peer_cid)):
+                return _qtls_fail(m, "server initial_source_connection_id mismatch")
+            m.peer_scid = tp.scid
+            m.peer_idle_timeout_ms = tp.idle_ms
+            m.peer_max_data = tp.max_data
+            m.peer_max_streams_bidi = tp.max_streams_bidi
+    m.peer_alpn = m.cfg.alpn
+    _qtls_append(m.transcript, raw)
+    m.stage = QTLS_STAGE_WAIT_CERT
+    var step = _qtls_empty_step()
+    step.peer_idle_timeout_ms = m.peer_idle_timeout_ms
+    step.peer_max_data = m.peer_max_data
+    step.peer_max_streams_bidi = m.peer_max_streams_bidi
+    (m, step)
+
+fn _qtls_client_on_cert(machine: QuicTls13Machine, body: [u8], raw: [u8]) -> (QuicTls13Machine, QuicTls13Step):
+    var m = machine
+    if body.len() < 4:
+        return _qtls_fail(m, "malformed Certificate message")
+    if ((body[0] as i64) & 0xff) != 0:
+        return _qtls_fail(m, "unexpected non-empty certificate_request_context")
+    var pos: i64 = 1
+    if body.len() - pos < 3 or _qtls_u24_be(body, pos) != body.len() - pos - 3:
+        return _qtls_fail(m, "Certificate list length mismatch")
+    pos = pos + 3
+    var chain: [[u8]] = []
+    while pos < body.len():
+        if body.len() - pos < 5:
+            return _qtls_fail(m, "Certificate entry truncated")
+        val clen = _qtls_u24_be(body, pos)
+        pos = pos + 3
+        if clen <= 0 or clen > body.len() - pos:
+            return _qtls_fail(m, "Certificate DER truncated")
+        chain.push(_qtls_slice(body, pos, clen))
+        pos = pos + clen
+        if body.len() - pos < 2:
+            return _qtls_fail(m, "Certificate entry extensions truncated")
+        val exlen = _qtls_u16_be(body, pos)
+        pos = pos + 2
+        if exlen > body.len() - pos:
+            return _qtls_fail(m, "Certificate entry extensions overshoot")
+        pos = pos + exlen
+    match quic_verify_peer_cert_chain(chain, m.cfg.trust_anchors, m.cfg.server_name, m.cfg.now):
+        case Rejected(reason): return _qtls_fail(m, "peer certificate rejected: {reason}")
+        case Verified(leaf_pub): m.peer_leaf_pub = leaf_pub
+    _qtls_append(m.transcript, raw)
+    m.stage = QTLS_STAGE_WAIT_CV
+    (m, _qtls_empty_step())
+
+fn _qtls_client_on_cv(machine: QuicTls13Machine, body: [u8], raw: [u8]) -> (QuicTls13Machine, QuicTls13Step):
+    var m = machine
+    if body.len() != 68 or _qtls_u16_be(body, 0) != QTLS_SIG_ED25519 or _qtls_u16_be(body, 2) != 64:
+        return _qtls_fail(m, "CertificateVerify must be 64-byte Ed25519 signature")
+    if not pure_ed25519_verify(m.peer_leaf_pub, _qtls_cv_content(true, sha256_bytes(m.transcript)), _qtls_slice(body, 4, 64)):
+        return _qtls_fail(m, "CertificateVerify Ed25519 signature invalid")
+    _qtls_append(m.transcript, raw)
+    m.stage = QTLS_STAGE_WAIT_FIN
+    m.tls_state = QuicTlsState.WaitFinished
+    (m, _qtls_empty_step())
+
+fn _qtls_on_finished(machine: QuicTls13Machine, body: [u8], raw: [u8]) -> (QuicTls13Machine, QuicTls13Step):
+    var m = machine
+    if body.len() != SHA256_HASH_LEN:
+        return _qtls_fail(m, "Finished verify_data wrong length")
+    val peer_secret = if m.cfg.is_server: m.client_hs_traffic else: m.server_hs_traffic
+    val expected = _qtls_finished_mac(peer_secret, sha256_bytes(m.transcript))
+    if not constant_time_compare_bytes(expected, body):
+        return _qtls_fail(m, "Finished verify_data mismatch")
+    var th_sfin: [u8] = []
+    if m.cfg.is_server:
+        th_sfin = sha256_bytes(m.transcript)
+        _qtls_append(m.transcript, raw)
+    else:
+        _qtls_append(m.transcript, raw)
+        th_sfin = sha256_bytes(m.transcript)
+    val (c_app, s_app) = derive_application_secrets(m.handshake_secret, th_sfin)
+    var step = _qtls_empty_step()
+    step.install_app_keys = true
+    step.client_app_keys = c_app
+    step.server_app_keys = s_app
+    step.handshake_complete = true
+    step.peer_idle_timeout_ms = m.peer_idle_timeout_ms
+    step.peer_max_data = m.peer_max_data
+    step.peer_max_streams_bidi = m.peer_max_streams_bidi
+    if not m.cfg.is_server:
+        val cfin_raw = _qtls_wrap_hs(TLS_HS_FINISHED, _qtls_finished_mac(m.client_hs_traffic, th_sfin))
+        _qtls_append(m.transcript, cfin_raw)
+        step.outbound = [QuicTls13FlightChunk(level: QuicEncryptionLevel.Handshake, raw_msg: cfin_raw)]
+    m.ephemeral_scalar = []
+    m.handshake_secret = []
+    m.client_hs_traffic = []
+    m.server_hs_traffic = []
+    m.stage = QTLS_STAGE_CONNECTED
+    m.tls_state = QuicTlsState.Connected
+    (m, step)
+
+# reason: RFC 8446 handshake msg_type wire code byte
+@allow(primitive_api)
+pub fn quic_tls13_on_handshake_msg(
+    machine: QuicTls13Machine,
+    level: QuicEncryptionLevel,
+    msg_type: i64,
+    msg_body: [u8],
+    raw_msg: [u8]
+) -> (QuicTls13Machine, QuicTls13Step):
+    """Advance TLS 1.3 handshake state with strict encryption-level isolation."""
+    if machine.stage == QTLS_STAGE_FAILED or machine.stage == QTLS_STAGE_CONNECTED:
+        return _qtls_fail(machine, "unexpected handshake message in terminal state")
+    if machine.cfg.is_server:
+        if machine.stage == QTLS_STAGE_INIT and _qtls_level_eq(level, QuicEncryptionLevel.Initial) and msg_type == TLS_HS_CLIENT_HELLO:
+            return _qtls_server_on_ch(machine, msg_body, raw_msg)
+        if machine.stage == QTLS_STAGE_WAIT_FIN and _qtls_level_eq(level, QuicEncryptionLevel.Handshake) and msg_type == TLS_HS_FINISHED:
+            return _qtls_on_finished(machine, msg_body, raw_msg)
+        return _qtls_fail(machine, "unexpected server handshake message or level")
+    if machine.stage == QTLS_STAGE_INIT:
+        if _qtls_level_eq(level, QuicEncryptionLevel.Initial) and msg_type == TLS_HS_SERVER_HELLO:
+            return _qtls_client_on_sh(machine, msg_body, raw_msg)
+        return _qtls_fail(machine, "expected Initial ServerHello")
+    if not _qtls_level_eq(level, QuicEncryptionLevel.Handshake):
+        return _qtls_fail(machine, "post-ServerHello handshake message must arrive at Handshake level")
+    if machine.stage == QTLS_STAGE_WAIT_EE and msg_type == TLS_HS_ENCRYPTED_EXTENSIONS:
+        return _qtls_client_on_ee(machine, msg_body, raw_msg)
+    if machine.stage == QTLS_STAGE_WAIT_CERT and msg_type == TLS_HS_CERTIFICATE:
+        return _qtls_client_on_cert(machine, msg_body, raw_msg)
+    if machine.stage == QTLS_STAGE_WAIT_CV and msg_type == TLS_HS_CERTIFICATE_VERIFY:
+        return _qtls_client_on_cv(machine, msg_body, raw_msg)
+    if machine.stage == QTLS_STAGE_WAIT_FIN and msg_type == TLS_HS_FINISHED:
+        return _qtls_on_finished(machine, msg_body, raw_msg)
+    _qtls_fail(machine, "out-of-order TLS 1.3 handshake message")
+
+export QuicTls13Config, QuicTls13FlightChunk, QuicTls13Step, QuicTls13Machine
+export quic_tls13_client_start, quic_tls13_server_new, quic_tls13_on_handshake_msg

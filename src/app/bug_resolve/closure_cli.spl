@@ -18,14 +18,14 @@ use app.bug.closure_gate.{BugIdV1, SnapshotDigestV1, TestCaseIdV1, ReviewerIdV1,
     BugTestDbViewV1, BugTestRunV1, BugClosureReceiptV1, BugClosureVerdictV1,
     bug_closure_evaluate_v1, bug_closure_block_code_v1, bug_closure_disposition_text_v1,
     bug_closure_kind_text_v1, bug_closure_run_evidence_text_v1}
-use app.bug.closure_ancestry.{verify_bug_run_ancestry}
+use app.bug.closure_ancestry.{verify_bug_run_ancestry, verify_current_bug_fix_revision}
 use app.bug.closure_testdb.{bug_closure_load_selected_from_path_v1}
 use app.bug_resolve.close_gate.{bug_close_gate}
 use app.bug.workaround_index.{WorkaroundIndex, WorkaroundCompleteness, empty_workaround_index}
 use app.bug.workaround_store.{load_workarounds, refresh_workarounds, workaround_git, WorkaroundScanV1}
 use app.test_runner_new.test_query_cli.{TestDbFilePath}
 use std.common.traceability.test_query.{TestRunId}
-use nogc_sync_mut.database.bug.{Bug, BugStatus, load_bug_database}
+use nogc_sync_mut.database.bug.{Bug, BugVerifiedFixEvidenceV1, bug_lifecycle_snapshot_v1, load_bug_database}
 use std.nogc_sync_mut.io.file_ops.{file_exists}
 use std.nogc_sync_mut.io.env_ops.{cwd}
 
@@ -55,15 +55,6 @@ struct BugClosureEvaluationV1:
     receipt: BugClosureReceiptV1
     notes: [text]
 
-fn _status_text(status: BugStatus) -> text:
-    match status:
-        case BugStatus.Open: "open"
-        case BugStatus.Investigating: "investigating"
-        case BugStatus.Confirmed: "confirmed"
-        case BugStatus.Fixed: "fixed"
-        case BugStatus.Closed: "closed"
-        case BugStatus.Wontfix: "wontfix"
-
 fn _read_bug(db_path: BugDbPathV1, bug: BugIdV1) -> Result<Bug, text>:
     val db = match load_bug_database(db_path.value):
         case Some(value): value
@@ -74,7 +65,7 @@ fn _read_bug(db_path: BugDbPathV1, bug: BugIdV1) -> Result<Bug, text>:
 
 pub fn bug_closure_state_of_v1(found: Bug) -> SnapshotDigestV1:
     """Digest of the bug record's lifecycle state (status and last update)."""
-    SnapshotDigestV1(value: "{_status_text(found.status)}:{found.updated_at}")
+    bug_lifecycle_snapshot_v1(found)
 
 pub fn bug_closure_bug_state_v1(db_path: BugDbPathV1, bug: BugIdV1) -> Result<SnapshotDigestV1, text>:
     val found = _read_bug(db_path, bug)?
@@ -267,6 +258,22 @@ pub fn bug_closure_cli_evaluate(request: BugClosureRequestV1, db_path: BugDbPath
         known_cases: _existing_cases(request), known_requirements: [], runs: runs)
     val receipt = bug_closure_evaluate_v1(candidate, request.bug, policy, view, index)
     Ok(BugClosureEvaluationV1(receipt: receipt, notes: notes))
+
+pub fn bug_closure_verified_fix_evidence_v1(request: BugClosureRequestV1, receipt: BugClosureReceiptV1,
+        timestamp: text) -> Result<BugVerifiedFixEvidenceV1, text>:
+    verify_current_bug_fix_revision(cwd(), receipt.head)?
+    val reproducer = match request.reproducer:
+        case Some(found): found
+        case None: return Err("verified fix has no reproducer")
+    val prevention = match request.prevention:
+        case Some(found): found
+        case None: return Err("verified fix has no prevention case")
+    val pre_fix_run = match request.pre_fix_run:
+        case Some(found): found
+        case None: return Err("verified fix has no pre-fix run")
+    Ok(BugVerifiedFixEvidenceV1(receipt: receipt, previous_state: request.bug_state, closed_at: timestamp,
+        reproducer: reproducer, prevention: prevention, pre_fix_run: pre_fix_run,
+        post_fix_runs: selected_post_runs(request), required_backends: request.required_backends))
 
 pub fn bug_closure_render_v1(evaluation: BugClosureEvaluationV1) -> [text]:
     """Receipt summary line, one line per finding (code and exact proof), then notes."""

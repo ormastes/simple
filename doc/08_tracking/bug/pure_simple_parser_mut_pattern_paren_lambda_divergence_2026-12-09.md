@@ -2,7 +2,7 @@
 
 - **ID:** `pure_simple_parser_mut_pattern_paren_lambda_divergence_2026-12-09`
 - **Severity:** P1 (each occurrence stops every full-CLI / Stage 2 native build in the parse phase)
-- **Status:** resolved (Option 1 — pure-Simple parser grown to match seed grammar, 2026-12-11)
+- **Status:** CLOSED (2026-12-21 — Option 1 resolved + capture semantics decision 2026-12-11; Stage-4 `p4/simple native-build` verified `Some(mut x)` and `\(a, b):` / `\():` / `\(v):` printing `MPPL_PROBE res=23` / `MPPL_OK`, `rc=0`; `mut_pattern_and_paren_lambda_spec.spl` 12/12 PASS and `match_lambda_capture_scope_spec.spl` 12/12 PASS; see `doc/08_tracking/evidence/rel100_p4_stage4_bugclose_batch2_2026-12-21.md`).
 - **Layer:** `src/compiler/10.frontend` (pure-Simple parser) vs `src/compiler_rust/parser` (Rust seed)
 - **Found by:** release-tip triage 2026-12-09; PRs #15639 and #15640 fixed the sites that broke the tip
 

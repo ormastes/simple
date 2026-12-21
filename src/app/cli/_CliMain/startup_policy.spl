@@ -115,23 +115,15 @@ fn _parse_nonnegative_timeout(value: text, default_value: i64) -> i64:
         return default_value
     parsed
 
-# reason: CLI startup policy helper; takes raw argv text list, timeout seconds, and interpreter mode flag
+# reason: CLI argument positions and watchdog budgets keep the existing argv ABI.
 @allow(primitive_api)
-pub fn cli_outer_timeout_secs_for_args(args: [text], global_timeout_secs: i64, force_interpreter: bool) -> i64:
-    """Resolve outer fault-detection timeout for `bin/simple`.
-
-    In compiled mode when the subcommand is `test`, `simple_test_runner` owns
-    its own `--timeout` budget; only a `--timeout` placed BEFORE `test` acts
-    as an outer `bin/simple` fault watchdog. Under `force_interpreter` or any
-    non-`test` subcommand, preserve `global_timeout_secs`.
-    """
-    if force_interpreter:
-        return global_timeout_secs
+pub fn cli_test_command_prefix(args: [text]) -> (i64, i64, [i64]):
+    # Return the test command index, preceding watchdog budget, and positions
+    # of global --mode tokens consumed by the CLI rather than the test runner.
     var pre_subcommand_timeout: i64 = 0
-    var subcommand = ""
+    var outer_mode_positions: [i64] = []
     var i = 0
-    var done = false
-    while i < args.len() and not done:
+    while i < args.len():
         val arg = args[i]
         if str_eq(arg, "--timeout"):
             if i + 1 < args.len():
@@ -142,21 +134,49 @@ pub fn cli_outer_timeout_secs_for_args(args: [text], global_timeout_secs: i64, f
         elif arg.starts_with("--timeout="):
             pre_subcommand_timeout = _parse_nonnegative_timeout(arg.substring(10), pre_subcommand_timeout)
             i = i + 1
+        elif str_eq(arg, "--mode") and i + 1 < args.len():
+            outer_mode_positions.push(i)
+            outer_mode_positions.push(i + 1)
+            i = i + 2
+        elif arg.starts_with("--mode="):
+            outer_mode_positions.push(i)
+            i = i + 1
         elif (str_eq(cli_internal_flag_action(arg), "skip_next") or
-                str_eq(arg, "--lang") or str_eq(arg, "--backend") or str_eq(arg, "--mode")):
+                str_eq(arg, "--lang") or str_eq(arg, "--backend")):
             if i + 1 < args.len():
                 i = i + 2
             else:
                 i = i + 1
         elif str_eq(arg, "--"):
-            done = true
+            break
         elif not arg.starts_with("-"):
-            subcommand = arg
-            done = true
+            if str_eq(arg, "test"):
+                return (i, pre_subcommand_timeout, outer_mode_positions)
+            break
         else:
             i = i + 1
-    if str_eq(subcommand, "test"):
-        return pre_subcommand_timeout
+    (-1, 0, [])
+
+# reason: mode positions and indices belong to the raw CLI argv contract.
+@allow(primitive_api)
+pub fn cli_without_consumed_test_modes(args: [text], positions: [i64]) -> [text]:
+    if positions.len() == 0: return args
+    var remaining: [text] = []
+    var i = 0
+    while i < args.len():
+        if not positions.contains(i):
+            remaining.push(args[i])
+        i = i + 1
+    remaining
+
+# reason: CLI startup policy helper; takes raw argv text list, timeout seconds, and interpreter mode flag
+@allow(primitive_api)
+pub fn cli_outer_timeout_secs_for_args(args: [text], global_timeout_secs: i64, force_interpreter: bool) -> i64:
+    """The native test runner owns watchdog options placed after `test`."""
+    if not force_interpreter:
+        val (test_at, pre_subcommand_timeout, _) = cli_test_command_prefix(args)
+        if test_at >= 0:
+            return pre_subcommand_timeout
     global_timeout_secs
 
 fn cli_inherited_test_child_eligible_v1(
@@ -177,5 +197,5 @@ export str_eq,
     cli_static_fast_path_kind,
     CLI_USAGE_ERROR_EXIT_CODE, cli_dispatch_fallthrough_exit_code,
     cli_internal_flag_action, cli_test_child_args,
-    cli_outer_timeout_secs_for_args,
+    cli_outer_timeout_secs_for_args, cli_test_command_prefix, cli_without_consumed_test_modes,
     cli_inherited_test_child_eligible_v1

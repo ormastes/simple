@@ -18,6 +18,162 @@ const sourceIntake = require('../fetch-release-pr-source-intake.cjs');
 
 const repo = 'ormastes/simple';
 const prefix = 'repos/' + repo;
+
+test('projects protected ancestry status before buffering large GitHub comparisons', () => {
+    const fixture = `
+        const assert = require('node:assert/strict');
+        const child = require('node:child_process');
+        const spawn = child.spawnSync;
+        const prefix = 'repos/ormastes/simple';
+        const workflow = '1'.repeat(40);
+        const tip = '2'.repeat(40);
+        const endpoint = prefix + '/compare/' + workflow + '...' + tip;
+        let status = 'ahead';
+
+        child.spawnSync = (command, args, options) => {
+            assert.equal(command, 'gh');
+            assert.equal(args[0], 'api');
+            assert.deepEqual(args.slice(2, 4), ['--hostname', 'github.com']);
+            if (args[1].startsWith(prefix + '/branches/')) {
+                assert.equal(args.length, 4);
+                return { status: 0, stdout: JSON.stringify({ protected: true, commit: { sha: tip } }) };
+            }
+            assert.equal(args[1], endpoint);
+            const projected = args.length > 4;
+            if (projected) assert.deepEqual(args.slice(4), ['--jq', '{status}']);
+            return spawn(process.execPath, ['-e', [
+                'const status = process.argv[1];',
+                'const body = { status, files: [{ patch: "x".repeat(1_200_000) }] };',
+                'process.stdout.write(JSON.stringify(process.argv[2] === "true" ? { status } : body));',
+            ].join(' '), status, String(projected)], options);
+        };
+
+        const { ghApi, protectedWorkflowRevision } = require(process.argv[1]);
+        const api = (endpoint, paginate, _hostname, projection) => ghApi(endpoint, paginate, 'github.com', projection);
+        assert.throws(() => api(endpoint), { code: 'ENOBUFS' });
+        for (status of ['ahead', 'identical']) {
+            assert.doesNotThrow(() => protectedWorkflowRevision(api, prefix, workflow));
+        }
+        for (status of ['behind', 'diverged']) {
+            assert.throws(() => protectedWorkflowRevision(api, prefix, workflow), /outside the protected branches/);
+        }
+    `;
+    execFileSync(process.execPath, ['-e', fixture, require.resolve('../fetch-whole-test-actions-handoff.cjs')]);
+});
+
+test('projects hosted source intake ancestry comparison before buffering large GitHub responses', () => {
+    const fixture = `
+        const assert = require('node:assert/strict');
+        const child = require('node:child_process');
+        const spawn = child.spawnSync;
+        const repo = 'ormastes/simple';
+        const repoId = 1175797696;
+        const prefix = 'repos/' + repo;
+        const controlSha = '1'.repeat(40);
+        const tip = '2'.repeat(40);
+        const runId = 200;
+        const workflowId = 429856998;
+        const workflowPath = '.github/workflows/whole-test-lanes.yml';
+        const branchName = 'release/1.0.0';
+        const artifactName = 'release-pr-source-' + runId + '-1';
+        const endpoint = prefix + '/compare/' + controlSha + '...' + tip;
+        const expectedProjection = '{status, base_commit: {sha: (.base_commit.sha? // null)}, merge_base_commit: {sha: (.merge_base_commit.sha? // null)}}';
+        let compareBody = {};
+        let compareCalls = 0;
+
+        const runPayload = {
+            id: runId, run_attempt: 1, workflow_id: workflowId, path: workflowPath,
+            event: 'workflow_dispatch', status: 'completed', conclusion: 'success',
+            repository: { id: repoId }, head_repository: { id: repoId },
+            head_branch: branchName, head_sha: controlSha,
+        };
+        const responses = {
+            [prefix]: { id: repoId, full_name: repo },
+            [prefix + '/branches/' + encodeURIComponent(branchName)]: {
+                name: branchName, protected: true, commit: { sha: tip },
+            },
+            [prefix + '/actions/workflows/whole-test-lanes.yml']: { id: workflowId, path: workflowPath },
+            [prefix + '/actions/runs/' + runId]: runPayload,
+            [prefix + '/actions/runs/' + runId + '/attempts/1']: runPayload,
+            [prefix + '/actions/runs/' + runId + '/attempts/1/jobs?per_page=100']: [{
+                jobs: [{
+                    id: 98, name: 'Collect release PR source data', status: 'completed', conclusion: 'success',
+                    run_id: runId, run_attempt: 1, head_sha: controlSha, head_branch: branchName,
+                }],
+            }],
+            [prefix + '/actions/runs/' + runId + '/artifacts?per_page=100']: [{
+                artifacts: [{ id: 300, name: artifactName }],
+            }],
+            [prefix + '/actions/artifacts/300']: {
+                id: 300, name: artifactName, expired: false,
+                expires_at: new Date(Date.now() + 3600_000).toISOString(),
+                digest: 'sha256:' + 'a'.repeat(64), size_in_bytes: 123,
+                workflow_run: {
+                    id: runId, repository_id: repoId, head_repository_id: repoId,
+                    head_sha: controlSha, head_branch: branchName,
+                },
+            },
+        };
+
+        child.spawnSync = (command, args, options) => {
+            assert.equal(command, 'gh');
+            assert.equal(args[0], 'api');
+            if (args[1] === endpoint) {
+                assert.deepEqual(args.slice(2, 4), ['--hostname', 'github.com']);
+                const projected = args.length > 4;
+                if (projected) {
+                    compareCalls++;
+                    assert.deepEqual(args.slice(4), ['--jq', expectedProjection]);
+                }
+                return spawn(process.execPath, ['-e', [
+                    'const raw = JSON.parse(process.argv[1]);',
+                    'const projected = process.argv[2] === "true";',
+                    'if (projected) {',
+                    '  const sha = v => (v && typeof v === "object" && typeof v.sha === "string") ? v.sha : null;',
+                    '  process.stdout.write(JSON.stringify({',
+                    '    status: Object.hasOwn(raw, "status") ? raw.status : null,',
+                    '    base_commit: { sha: sha(raw.base_commit) },',
+                    '    merge_base_commit: { sha: sha(raw.merge_base_commit) },',
+                    '  }));',
+                    '} else {',
+                    '  process.stdout.write(JSON.stringify({ ...raw, files: [{ patch: "x".repeat(1_200_000) }] }));',
+                    '}',
+                ].join(' '), JSON.stringify(compareBody), String(projected)], options);
+            }
+            assert.ok(Object.hasOwn(responses, args[1]), 'unexpected endpoint: ' + args[1]);
+            return { status: 0, stdout: JSON.stringify(responses[args[1]]) };
+        };
+
+        const { ghApi } = require(process.argv[1]);
+        const { discover } = require(process.argv[2]);
+        const api = (target, paginate, _hostname, projection) => ghApi(target, paginate, 'github.com', projection);
+        const request = { run: runId, attempt: 1, pr: 42, controlSha, candidateSha: '3'.repeat(40) };
+
+        assert.throws(() => api(endpoint), { code: 'ENOBUFS' });
+        for (const status of ['ahead', 'identical']) {
+            compareBody = { status, base_commit: { sha: controlSha }, merge_base_commit: { sha: controlSha } };
+            const found = discover(api, request);
+            assert.equal(found.id, 300);
+        }
+        assert.equal(compareCalls, 2);
+        for (const bad of [
+            { status: 'behind', base_commit: { sha: controlSha }, merge_base_commit: { sha: controlSha } },
+            { status: 'diverged', base_commit: { sha: controlSha }, merge_base_commit: { sha: controlSha } },
+            { base_commit: { sha: controlSha }, merge_base_commit: { sha: controlSha } },
+            { status: 'ahead', base_commit: { sha: '9'.repeat(40) }, merge_base_commit: { sha: controlSha } },
+            { status: 'ahead', base_commit: null, merge_base_commit: { sha: controlSha } },
+            { status: 'ahead', base_commit: { sha: controlSha }, merge_base_commit: {} },
+            { status: 'ahead', base_commit: { sha: controlSha } },
+        ]) {
+            compareBody = bad;
+            assert.throws(() => discover(api, request), /not an ancestor of the protected release branch/);
+        }
+        assert.equal(compareCalls, 9);
+    `;
+    execFileSync(process.execPath, ['-e', fixture,
+        require.resolve('../fetch-whole-test-actions-handoff.cjs'),
+        require.resolve('../fetch-release-pr-source-intake.cjs')]);
+});
 const sha = 'a'.repeat(40);
 const run = prefix + '/actions/runs/200';
 const attempt = run + '/attempts/1';
@@ -589,6 +745,35 @@ test('pilot refuses a newly rerun job before publication', async t => {
         return data.download(endpoint);
     }, { ...data.requested, output: path.join(root, 'out') }), /unexpected pilot workflow run/);
     assert.deepEqual(fs.readdirSync(root), []);
+});
+
+test('pilot refuses expired or changed artifact metadata after download', async t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pilot-artifact-freshness-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const output = path.join(root, 'out');
+    for (const [change, expected] of [
+        [artifact => { artifact.expired = true; }, /expired/],
+        [artifact => { artifact.expires_at = '2000-01-01T00:00:00Z'; }, /expired/],
+        [artifact => { artifact.digest = 'sha256:' + '0'.repeat(64); }, /artifact changed/],
+        [artifact => { artifact.size_in_bytes++; }, /artifact changed/],
+        [artifact => { artifact.id++; }, /does not bind/],
+        [artifact => { artifact.workflow_run.repository_id = 999; }, /does not bind/],
+    ]) {
+        const data = pilotFixture();
+        await assert.rejects(() => pilot.acquire(data.api, endpoint => {
+            const bytes = data.download(endpoint);
+            change(data.artifact);
+            return bytes;
+        }, { ...data.requested, output }), expected);
+        assert.deepEqual(fs.readdirSync(root), []);
+    }
+
+    const valid = pilotFixture();
+    await pilot.acquire(valid.api, endpoint => {
+        valid.artifact.expires_at = new Date(Date.now() + 7200_000).toISOString();
+        return valid.download(endpoint);
+    }, { ...valid.requested, output });
+    assert.equal(fs.existsSync(path.join(output, 'ready', 'intake.sdn')), true);
 });
 
 function sourceIntakeFixture(t, mutate = () => {}) {

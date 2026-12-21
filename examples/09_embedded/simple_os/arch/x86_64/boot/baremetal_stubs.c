@@ -487,6 +487,57 @@ RuntimeValue rt_bytes_alloc_packed_cap(RuntimeValue cap_val)
     return rv;
 }
 
+/* Compact [u8] SFFI surface (mirrors runtime_native.c). Without these the
+ * link took weak return-0 stubs, so callers fell back to 8-byte value slots
+ * per byte (bug simpleos_x86_64_desktop_degraded_no_disk cause 5). */
+RuntimeValue rt_byte_array_new_len(uint64_t len)
+{
+    if (len > 0x4000000ULL) return NIL_VALUE;
+    return _rt_bytes_new(NULL, (uint32_t)len);
+}
+
+int64_t rt_array_bytes_basis_len(RuntimeValue v)
+{
+    RuntimeArray *a = runtime_array_from_abi(v);
+    if (!a || !(a->hdr.gc_flags & BYTE_PACKED)) return -1;
+    return (int64_t)a->len;
+}
+
+int64_t rt_array_bytes_basis_ptr(RuntimeValue v)
+{
+    RuntimeArray *a = runtime_array_from_abi(v);
+    if (!a || !(a->hdr.gc_flags & BYTE_PACKED)) return 0;
+    return (int64_t)(uintptr_t)runtime_array_items(a);
+}
+
+int64_t rt_array_data_ptr(RuntimeValue v)
+{
+    RuntimeArray *a = runtime_array_from_abi(v);
+    return a ? (int64_t)(uintptr_t)runtime_array_items(a) : 0;
+}
+
+int64_t rt_array_bytes_copy_checked(RuntimeValue v, uint8_t *out, int64_t capacity)
+{
+    RuntimeArray *a = runtime_array_from_abi(v);
+    if (!a) return -22;
+    int64_t len = (int64_t)a->len;
+    if (capacity < len || (len > 0 && !out)) return -22;
+    if (a->hdr.gc_flags & BYTE_PACKED) {
+        const uint8_t *src = (const uint8_t *)runtime_array_items(a);
+        for (int64_t i = 0; i < len; i++) out[i] = src[i];
+        return len;
+    }
+    RuntimeValue *items = runtime_array_items(a);
+    for (int64_t i = 0; i < len; i++) {
+        uint64_t raw = (uint64_t)items[i];
+        if ((raw & TAG_MASK) != TAG_INT) return -22;
+        int64_t b = (int64_t)raw >> 3;
+        if (b < 0 || b > 255) return -22;
+        out[i] = (uint8_t)b;
+    }
+    return len;
+}
+
 /* Defensive single-element write into an existing byte array (honors the
  * representation the array was allocated with). */
 static inline void _rt_bytes_set(RuntimeArray *a, uint32_t i, uint8_t b)
@@ -659,7 +710,11 @@ RuntimeValue rt_string_format(RuntimeValue fmt, RuntimeValue val);
 void rt_print_value(RuntimeValue val);
 
 #ifndef SIMPLEOS_BAREMETAL_HEAP_BYTES
-#define SIMPLEOS_BAREMETAL_HEAP_BYTES (192ULL * 1024ULL * 1024ULL)
+/* 512MiB: the desktop now really loads its CJK fonts (NotoSansSC alone is
+ * 17MB on disk), which exhausted the old 192MiB heap. Matches the heap size
+ * gui_entry_desktop.spl spl_start assumes; PMM reserves it via
+ * rt_baremetal_heap_reserved_end. */
+#define SIMPLEOS_BAREMETAL_HEAP_BYTES (512ULL * 1024ULL * 1024ULL)
 #endif
 #ifndef SIMPLEOS_BAREMETAL_HEAP_WARN_BYTES
 #define SIMPLEOS_BAREMETAL_HEAP_WARN_BYTES ((SIMPLEOS_BAREMETAL_HEAP_BYTES * 3ULL) / 4ULL)
@@ -671,6 +726,21 @@ static const size_t BAREMETAL_HEAP_WARN_SIZE = SIMPLEOS_BAREMETAL_HEAP_WARN_BYTE
 static char   _heap[SIMPLEOS_BAREMETAL_HEAP_BYTES] __attribute__((aligned(16)));
 static SimpleosReclaimHeap _heap_state = {(unsigned char *)_heap, sizeof(_heap), 0, NULL, {NULL}};
 #define _heap_off (_heap_state.used)
+
+/* Identity-mapped bounds of the static C heap, read by gui_entry_desktop's
+ * spl_start to reserve kernel + heap before the PMM hands out pages. With no
+ * provider both resolved to weak return-0 stubs, PMM init saw
+ * kernel_end <= kernel_start ("invalid bounds") and the desktop booted with
+ * memory-bootstrap:fail. reserved_end is page-rounded. */
+uint64_t rt_baremetal_heap_start(void)
+{
+    return (uint64_t)(uintptr_t)_heap;
+}
+
+uint64_t rt_baremetal_heap_reserved_end(void)
+{
+    return ((uint64_t)(uintptr_t)_heap + sizeof(_heap) + 0xFFFULL) & ~0xFFFULL;
+}
 
 void *malloc(size_t sz);
 
@@ -688,7 +758,13 @@ static void *simpleos_heap_realloc_last(void *p, size_t old_sz, size_t new_sz)
 void *malloc(size_t sz)
 {
     void *caller = __builtin_return_address(0);
-    if (sz >= 0x100000 || _heap_off >= BAREMETAL_HEAP_WARN_SIZE) {
+    /* Trace large allocations, and only the FIRST one past the warn mark:
+     * tracing every small alloc there flooded serial (53k lines) and starved
+     * the TCG boot once real fonts loaded. */
+    static int warn_latched = 0;
+    int trace = sz >= 0x100000 || (!warn_latched && _heap_off >= BAREMETAL_HEAP_WARN_SIZE);
+    if (_heap_off >= BAREMETAL_HEAP_WARN_SIZE) warn_latched = 1;
+    if (trace) {
         serial_puts("[heap] alloc sz=");
         serial_put_hex((uint64_t)sz);
         serial_puts(" off_before=");
@@ -709,10 +785,21 @@ void *malloc(size_t sz)
         serial_puts("\r\n");
         for(;;) outb(0xF4, 0);
     }
-    if (sz >= 0x100000 || _heap_off >= BAREMETAL_HEAP_WARN_SIZE) {
+    if (trace) {
         serial_puts("[heap] alloc off_after=");
         serial_put_hex((uint64_t)_heap_off);
         serial_puts("\r\n");
+    }
+    /* One line per 32MiB of heap growth so serial shows WHICH phase grew it
+     * (small-alloc growth never trips the large-alloc trace above). */
+    static uint64_t next_mark = 0x2000000;
+    if ((uint64_t)_heap_off >= next_mark) {
+        serial_puts("[heap] mark off=");
+        serial_put_hex((uint64_t)_heap_off);
+        serial_puts(" caller=");
+        serial_put_hex((uint64_t)(uintptr_t)caller);
+        serial_puts("\r\n");
+        while (next_mark <= (uint64_t)_heap_off) next_mark += 0x2000000;
     }
     return p;
 }
@@ -1088,6 +1175,16 @@ RuntimeValue rt_string_slice(RuntimeValue str, RuntimeValue start, RuntimeValue 
     __builtin_memcpy(r->data, s->data + a, len);
     r->data[len] = '\0';
     return ENCODE_PTR(r);
+}
+
+/* `.substring(a, b)` / `.slice(a, b)` on text (raw byte indices). Without it
+ * the link resolved to a weak return-0 stub, so every substring was nil and
+ * FAT32 _split_path yielded no components (every open: "path resolution
+ * failed"). step ignored, as on arm64. */
+int64_t rt_slice_text_bytes(int64_t value, int64_t start, int64_t end, int64_t step)
+{
+    (void)step;
+    return (int64_t)rt_string_slice((RuntimeValue)value, (RuntimeValue)start, (RuntimeValue)end);
 }
 
 /* --- rt_value_to_string: convert any RuntimeValue to a string RuntimeValue ---
@@ -10160,6 +10257,18 @@ RuntimeValue rt_array_copy(RuntimeValue arr)
 
 /* Internal helper for baremetal C code that still expects the mutated array
  * handle back after append. The exported ABI below returns a status byte. */
+/* A push that cannot grow must not drop the element silently: the caller
+ * would read back a short array (truncated fonts, lost writes). */
+static void _rt_array_push_grow_failed(RuntimeArray *a, uint64_t want)
+{
+    serial_puts("[PANIC] array push grow failed len=");
+    serial_put_hex((uint64_t)a->len);
+    serial_puts(" want=");
+    serial_put_hex(want);
+    serial_puts("\r\n");
+    for(;;) outb(0xF4, 0);
+}
+
 static RuntimeValue rt_array_push_handle(RuntimeValue arr, RuntimeValue val)
 {
     RuntimeArray *a = runtime_array_from_abi(arr);
@@ -10178,7 +10287,7 @@ static RuntimeValue rt_array_push_handle(RuntimeValue arr, RuntimeValue val)
                 /* Storage is inline in the RuntimeArray allocation and cannot be
                  * grown in place, so copy out. */
                 new_data = (uint8_t *)malloc((size_t)new_cap);
-                if (!new_data) return ENCODE_PTR(a);
+                if (!new_data) _rt_array_push_grow_failed(a, (uint64_t)new_cap);
                 for (uint32_t i = 0; i < a->len; i++) new_data[i] = data[i];
             } else {
                 /* Reallocate through the unique auxiliary-storage owner.
@@ -10189,7 +10298,7 @@ static RuntimeValue rt_array_push_handle(RuntimeValue arr, RuntimeValue val)
                  * _reset_font_atlas (font_renderer.spl). */
                 new_data = (uint8_t *)simpleos_heap_realloc_last(
                     data, (size_t)old_cap, (size_t)new_cap);
-                if (!new_data) return ENCODE_PTR(a);
+                if (!new_data) _rt_array_push_grow_failed(a, (uint64_t)new_cap);
             }
             a->items = (RuntimeValue *)new_data;
             a->cap = new_cap;
@@ -10224,7 +10333,7 @@ static RuntimeValue rt_array_push_handle(RuntimeValue arr, RuntimeValue val)
                 (size_t)new_cap * sizeof(RuntimeValue)
             );
         }
-        if (!new_items) return ENCODE_PTR(a); /* alloc failed, drop */
+        if (!new_items) _rt_array_push_grow_failed(a, (uint64_t)new_cap * sizeof(RuntimeValue));
         for (uint32_t i = a->len; i < new_cap; i++) new_items[i] = NIL_VALUE;
         a->items = new_items;
         a->cap = new_cap;
@@ -10885,6 +10994,35 @@ static void _tls_sha256_final(TlsSha256Ctx *ctx, uint8_t out[32])
     }
 }
 
+/* Streaming SHA-256: full blocks are read in place and only the tail is
+ * padded, so a multi-MB font costs no message-sized copy. */
+static void _tls_sha256_stream(const uint8_t *msg, uint64_t msg_len, uint8_t out[32])
+{
+    uint32_t h[8];
+    for (int i = 0; i < 8; i++) h[i] = _sha256_H[i];
+    uint64_t off = 0;
+    while (msg_len - off >= 64U) {
+        _tls_sha256_process_block(msg + off, h);
+        off += 64U;
+    }
+    uint8_t tail[128];
+    uint32_t r = (uint32_t)(msg_len - off);
+    uint32_t tail_len = (r + 9U <= 64U) ? 64U : 128U;
+    for (uint32_t i = 0; i < tail_len; i++) tail[i] = 0;
+    for (uint32_t i = 0; i < r; i++) tail[i] = msg[off + i];
+    tail[r] = 0x80U;
+    uint64_t bit_len = msg_len * 8ULL;
+    for (int i = 0; i < 8; i++) tail[tail_len - 8U + (uint32_t)i] = (uint8_t)(bit_len >> (56 - i * 8));
+    _tls_sha256_process_block(tail, h);
+    if (tail_len == 128U) _tls_sha256_process_block(tail + 64, h);
+    for (int i = 0; i < 8; i++) {
+        out[i * 4] = (uint8_t)(h[i] >> 24);
+        out[i * 4 + 1] = (uint8_t)(h[i] >> 16);
+        out[i * 4 + 2] = (uint8_t)(h[i] >> 8);
+        out[i * 4 + 3] = (uint8_t)h[i];
+    }
+}
+
 static void _tls_sha256_digest(const uint8_t *msg, uint32_t msg_len, uint8_t out[32])
 {
     uint64_t bit_len = (uint64_t)msg_len * 8ULL;
@@ -11124,6 +11262,18 @@ int8_t rt_transient_array_scope_end(void) { return 0; }
 
 RuntimeValue rt_tls13_sha256(RuntimeValue data_rv)
 {
+    /* Packed [u8] is hashed in place. The copy path below caps at 1 MiB and
+     * returned NULL with len 0 above it, which hashed the EMPTY message:
+     * every font >= 1 MiB was rejected reason=sha256 (2026-12-21). */
+    if (IS_HEAP(data_rv)) {
+        RuntimeArray *packed = (RuntimeArray *)DECODE_PTR(data_rv);
+        if (packed && packed->hdr.object_type == HEAP_ARRAY && (packed->hdr.gc_flags & BYTE_PACKED)) {
+            uint8_t pout[32];
+            _tls_sha256_stream((const uint8_t *)runtime_array_items(packed), (uint64_t)packed->len, pout);
+            return _tls_runtime_array_from_bytes(pout, 32);
+        }
+        if (packed && packed->hdr.object_type == HEAP_ARRAY && (uint64_t)packed->len > (1ULL << 20)) return NIL_VALUE;
+    }
     uint32_t data_len = 0;
     uint8_t *data = _tls_copy_runtime_bytes(data_rv, &data_len);
     uint8_t out[32];
@@ -13536,6 +13686,9 @@ RuntimeValue rt_array_slice(RuntimeValue arr, RuntimeValue start, RuntimeValue e
     if (s < 0) s = 0;
     if (e > (int64_t)a->len) e = (int64_t)a->len;
     if (s >= e) return rt_array_new(ENCODE_INT(1));
+    /* A BYTE_PACKED array stores raw bytes, not RuntimeValue slots: reading
+     * items[i] read 8 bytes per element past the payload (2026-12-21). */
+    if (a->hdr.gc_flags & BYTE_PACKED) return _rt_bytes_new((const uint8_t *)items + s, (uint32_t)(e - s));
     RuntimeValue result = rt_array_new(ENCODE_INT(e - s));
     for (int64_t i = s; i < e; i++) {
         result = rt_array_push_handle(result, items[i]);
@@ -15024,6 +15177,19 @@ RuntimeValue rt_lidt(RuntimeValue a) { return rt_lidt_real(a); }
 RuntimeValue rt_ltr(RuntimeValue a) { return rt_ltr_real(a); }
 RuntimeValue rt_read_cr3(RuntimeValue a) { return rt_read_cr3_real(a); }
 RuntimeValue rt_write_cr3(RuntimeValue a) { return rt_write_cr3_real(a); }
+/* Raw u64 CR3 access used by vmm_core (_load_cr3/_read_cr3 via runtime_hal).
+ * Missing here, both linked to weak return-0 stubs, so vmm_activate's
+ * readback never matched and the desktop stopped at activation-failed. */
+uint64_t rt_read_cr3_raw(void)
+{
+    uint64_t cr3;
+    __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
+    return cr3;
+}
+void rt_write_cr3_raw(uint64_t value)
+{
+    __asm__ volatile("mov %0, %%cr3" : : "r"(value) : "memory");
+}
 RuntimeValue rt_read_cr2(RuntimeValue a) { return rt_read_cr2_real(a); }
 
 /* rt_install_idt — Wave 7C: load kernel IDT from entries array address.

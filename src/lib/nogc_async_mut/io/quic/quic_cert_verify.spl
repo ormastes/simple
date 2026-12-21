@@ -1,0 +1,786 @@
+# QUIC Ed25519 X.509 Certificate Parsing, Chain Verification, and Fixture Builder
+#
+# Pure-Simple DER X.509 verifier for QUIC/TLS 1.3 (RFC 8446 / RFC 8410 / RFC 6125).
+# Supports Ed25519 (OID 1.3.101.112) only, with strict bounds-checked TLV walking,
+# UTCTime/GeneralizedTime validity checks, BasicConstraints CA:TRUE checks, and
+# SAN dNSName hostname matching with no Common Name fallback.
+#
+# Zero C FFI, zero extern declarations, zero imports from src/os/tls13/*.
+
+use std.common.crypto.ed25519.{ed25519_pubkey, pure_ed25519_sign, pure_ed25519_verify}
+use std.common.string_core.{text_to_bytes}
+
+# Single-field numeric newtype (RFC 5280 validity comparisons; Unix seconds).
+pub struct QuicUnixTime:
+    seconds: i64
+
+class QuicParsedCert:
+    """Parsed Ed25519 X.509 certificate fields needed for chain verification."""
+    tbs_raw: [u8]
+    issuer_raw: [u8]
+    subject_raw: [u8]
+    spki_ed25519_pub: [u8]
+    not_before_unix: i64
+    not_after_unix: i64
+    is_ca: bool
+    dns_names: [text]
+    sig_bytes: [u8]
+
+enum QuicCertVerifyOutcome:
+    """Fail-closed result of verifying a peer certificate chain."""
+    Verified(leaf_ed25519_pub: [u8])
+    Rejected(reason: text)
+
+class _QCertTlv:
+    tag: i64
+    start: i64
+    val_start: i64
+    val_len: i64
+    end_pos: i64
+
+# PKCS#8 v1 Ed25519 Seed Extraction (RFC 8410)
+
+fn _qcert_is_all_zero(data: [u8]) -> bool:
+    var i: i64 = 0
+    while i < data.len():
+        if (data[i] as i64) != 0:
+            return false
+        i = i + 1
+    true
+
+fn _qcert_slice(data: [u8], start: i64, length: i64) -> [u8]:
+    var out: [u8] = []
+    if start < 0 or length < 0 or start > data.len() or length > data.len() - start:
+        return out
+    var i: i64 = 0
+    while i < length:
+        out.push(data[start + i])
+        i = i + 1
+    out
+
+fn _qcert_bytes_eq(a: [u8], b: [u8]) -> bool:
+    if a.len() != b.len():
+        return false
+    var i: i64 = 0
+    while i < a.len():
+        if (a[i] as i64) != (b[i] as i64):
+            return false
+        i = i + 1
+    true
+
+fn _qcert_append(mut dst: [u8], src: [u8]):
+    var i: i64 = 0
+    while i < src.len():
+        dst.push(src[i])
+        i = i + 1
+
+fn quic_extract_ed25519_seed(key_der_or_seed: [u8]) -> Result<[u8], text>:
+    """Extract a validated 32-byte Ed25519 seed from raw 32B or PKCS#8 v1 48B DER."""
+    if key_der_or_seed.len() == 32:
+        if _qcert_is_all_zero(key_der_or_seed):
+            return Err("ed25519 seed must not be all zero")
+        return Ok(_qcert_slice(key_der_or_seed, 0, 32))
+    if key_der_or_seed.len() == 48:
+        val prefix: [u8] = [
+            0x30u8, 0x2eu8, 0x02u8, 0x01u8, 0x00u8,
+            0x30u8, 0x05u8, 0x06u8, 0x03u8, 0x2bu8, 0x65u8, 0x70u8,
+            0x04u8, 0x22u8, 0x04u8, 0x20u8
+        ]
+        val head = _qcert_slice(key_der_or_seed, 0, 16)
+        if not _qcert_bytes_eq(head, prefix):
+            return Err("malformed PKCS#8 Ed25519 prefix")
+        val seed = _qcert_slice(key_der_or_seed, 16, 32)
+        if _qcert_is_all_zero(seed):
+            return Err("PKCS#8 ed25519 seed must not be all zero")
+        return Ok(seed)
+    Err("ed25519 key must be 32-byte seed or 48-byte PKCS#8 DER")
+
+# Strict Bounds-Checked DER TLV Walker
+
+fn _qcert_read_tlv(data: [u8], pos: i64, limit: i64) -> Result<_QCertTlv, text>:
+    if pos < 0 or limit < pos or limit > data.len():
+        return Err("der: invalid bounds")
+    if limit - pos < 2:
+        return Err("der: truncated header")
+    val tag = (data[pos] as i64) & 0xff
+    val len0 = (data[pos + 1] as i64) & 0xff
+    var val_start: i64 = pos + 2
+    var val_len: i64 = 0
+    if (len0 & 0x80) == 0:
+        val_len = len0
+    else:
+        val num_octets = len0 & 0x7f
+        if num_octets == 0:
+            return Err("der: indefinite length rejected")
+        if num_octets > 4:
+            return Err("der: length field too large")
+        if val_start + num_octets > limit:
+            return Err("der: truncated length")
+        var i: i64 = 0
+        while i < num_octets:
+            val b = (data[val_start + i] as i64) & 0xff
+            if i == 0 and b == 0:
+                return Err("der: non-minimal length")
+            val_len = (val_len << 8) | b
+            i = i + 1
+        if val_len < 128:
+            return Err("der: non-minimal long length")
+        val_start = val_start + num_octets
+    if val_len < 0 or val_len > limit - val_start:
+        return Err("der: truncated value")
+    Ok(_QCertTlv(tag: tag, start: pos, val_start: val_start, val_len: val_len, end_pos: val_start + val_len))
+
+fn _qcert_is_ed25519_alg_id(data: [u8], tlv: _QCertTlv) -> bool:
+    if tlv.tag != 0x30:
+        return false
+    val oid_r = _qcert_read_tlv(data, tlv.val_start, tlv.end_pos)
+    match oid_r:
+        case Err(_): return false
+        case Ok(oid_tlv):
+            if oid_tlv.tag != 0x06 or oid_tlv.end_pos != tlv.end_pos:
+                return false
+            val oid_bytes = _qcert_slice(data, oid_tlv.val_start, oid_tlv.val_len)
+            val ed_oid: [u8] = [0x2bu8, 0x65u8, 0x70u8]
+            return _qcert_bytes_eq(oid_bytes, ed_oid)
+
+# ASN.1 Time Parsing (UTCTime / GeneralizedTime -> Unix Epoch Seconds)
+
+fn _qcert_is_leap(year: i64) -> bool:
+    ((year % 4) == 0 and (year % 100) != 0) or ((year % 400) == 0)
+
+fn _qcert_days_in_month(year: i64, month: i64) -> i64:
+    if month == 1 or month == 3 or month == 5 or month == 7 or month == 8 or month == 10 or month == 12:
+        return 31
+    if month == 4 or month == 6 or month == 9 or month == 11:
+        return 30
+    if month == 2:
+        if _qcert_is_leap(year):
+            return 29
+        return 28
+    0
+
+fn _qcert_days_from_civil(year: i64, month: i64, day: i64) -> i64:
+    var y = year
+    if month <= 2:
+        y = y - 1
+    val era = if y >= 0: y / 400 else: (y - 399) / 400
+    val yoe = y - era * 400
+    val m_adj = if month > 2: month - 3 else: month + 9
+    val doy = (153 * m_adj + 2) / 5 + day - 1
+    val doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+
+fn _qcert_parse_2d(data: [u8], pos: i64) -> i64:
+    val d0 = ((data[pos] as i64) & 0xff) - 48
+    val d1 = ((data[pos + 1] as i64) & 0xff) - 48
+    if d0 < 0 or d0 > 9 or d1 < 0 or d1 > 9:
+        return -1
+    d0 * 10 + d1
+
+fn _qcert_parse_time(data: [u8], tlv: _QCertTlv) -> Result<i64, text>:
+    var year: i64 = 0
+    var off: i64 = 0
+    if tlv.tag == 0x17:
+        # UTCTime: YYMMDDHHMMSSZ (13 bytes)
+        if tlv.val_len != 13:
+            return Err("cert: invalid UTCTime length")
+        val yy = _qcert_parse_2d(data, tlv.val_start)
+        if yy < 0:
+            return Err("cert: invalid UTCTime year")
+        year = if yy < 50: 2000 + yy else: 1900 + yy
+        off = 2
+    elif tlv.tag == 0x18:
+        # GeneralizedTime: YYYYMMDDHHMMSSZ (15 bytes)
+        if tlv.val_len != 15:
+            return Err("cert: invalid GeneralizedTime length")
+        val c0 = _qcert_parse_2d(data, tlv.val_start)
+        val c1 = _qcert_parse_2d(data, tlv.val_start + 2)
+        if c0 < 0 or c1 < 0:
+            return Err("cert: invalid GeneralizedTime year")
+        year = c0 * 100 + c1
+        off = 4
+    else:
+        return Err("cert: unsupported time tag")
+
+    if ((data[tlv.val_start + tlv.val_len - 1] as i64) & 0xff) != 0x5a:
+        return Err("cert: time must end with Z")
+    val month = _qcert_parse_2d(data, tlv.val_start + off)
+    val day = _qcert_parse_2d(data, tlv.val_start + off + 2)
+    val hour = _qcert_parse_2d(data, tlv.val_start + off + 4)
+    val minute = _qcert_parse_2d(data, tlv.val_start + off + 6)
+    val second = _qcert_parse_2d(data, tlv.val_start + off + 8)
+    if month < 1 or month > 12:
+        return Err("cert: invalid month")
+    val dim = _qcert_days_in_month(year, month)
+    if day < 1 or day > dim:
+        return Err("cert: invalid day")
+    if hour < 0 or hour > 23 or minute < 0 or minute > 59 or second < 0 or second > 59:
+        return Err("cert: invalid clock field")
+    val days = _qcert_days_from_civil(year, month, day)
+    Ok(days * 86400 + hour * 3600 + minute * 60 + second)
+
+fn _qcert_is_dns_byte(b: i64) -> bool:
+    (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57) or b == 45 or b == 46 or b == 42 or b == 95
+
+fn _qcert_ascii_bytes_to_lower_text(data: [u8]) -> Result<text, text>:
+    var out = ""
+    var i: i64 = 0
+    while i < data.len():
+        val b = (data[i] as i64) & 0xff
+        if not _qcert_is_dns_byte(b):
+            return Err("cert: invalid character in dNSName")
+        val lb = if b >= 65 and b <= 90: b + 32 else: b
+        out = out + _qcert_ascii_char(lb)
+        i = i + 1
+    Ok(out)
+
+fn _qcert_ascii_char(code: i64) -> text:
+    val tbl = " !\"#$%&'()*+,-./0123456789:;<=>?@abcdefghijklmnopqrstuvwxyz[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+    if code < 32 or code > 126:
+        return ""
+    tbl[code - 32]
+
+fn _qcert_lower_ascii_text(s: text) -> text:
+    val bytes = text_to_bytes(s)
+    var out = ""
+    var i: i64 = 0
+    while i < bytes.len():
+        val b = (bytes[i] as i64) & 0xff
+        if not _qcert_is_dns_byte(b):
+            return ""
+        val lb = if b >= 65 and b <= 90: b + 32 else: b
+        out = out + _qcert_ascii_char(lb)
+        i = i + 1
+    out
+
+# X.509 Extensions (BasicConstraints & SAN dNSName)
+
+fn _qcert_parse_basic_constraints(data: [u8], val_start: i64, val_end: i64) -> Result<bool, text>:
+    val seq_r = _qcert_read_tlv(data, val_start, val_end)
+    match seq_r:
+        case Err(e): return Err(e)
+        case Ok(seq):
+            if seq.tag != 0x30 or seq.end_pos != val_end:
+                return Err("cert: invalid basicConstraints SEQUENCE")
+            if seq.val_len == 0:
+                return Ok(false)
+            val first_r = _qcert_read_tlv(data, seq.val_start, seq.end_pos)
+            match first_r:
+                case Err(e): return Err(e)
+                case Ok(first):
+                    if first.tag == 0x01:
+                        if first.val_len != 1:
+                            return Err("cert: invalid basicConstraints BOOL")
+                        val bv = (data[first.val_start] as i64) & 0xff
+                        if bv == 0xff:
+                            return Ok(true)
+                        if bv == 0x00:
+                            return Ok(false)
+                        return Err("cert: non-DER basicConstraints BOOL")
+                    return Ok(false)
+
+fn _qcert_parse_san_dns(data: [u8], val_start: i64, val_end: i64) -> Result<[text], text>:
+    var names: [text] = []
+    val seq_r = _qcert_read_tlv(data, val_start, val_end)
+    match seq_r:
+        case Err(e): return Err(e)
+        case Ok(seq):
+            if seq.tag != 0x30 or seq.end_pos != val_end:
+                return Err("cert: invalid SAN SEQUENCE")
+            var pos = seq.val_start
+            while pos < seq.end_pos:
+                val gn_r = _qcert_read_tlv(data, pos, seq.end_pos)
+                match gn_r:
+                    case Err(e): return Err(e)
+                    case Ok(gn):
+                        if gn.tag == 0x82:
+                            if gn.val_len == 0:
+                                return Err("cert: empty SAN dNSName")
+                            val raw = _qcert_slice(data, gn.val_start, gn.val_len)
+                            match _qcert_ascii_bytes_to_lower_text(raw):
+                                case Ok(name): names.push(name)
+                                case Err(e): return Err(e)
+                        pos = gn.end_pos
+    Ok(names)
+
+# X.509 Certificate Parser (Ed25519 Only)
+
+fn quic_parse_ed25519_x509_der(der: [u8]) -> Result<QuicParsedCert, text>:
+    """Parse and validate a DER-encoded Ed25519 X.509 certificate."""
+    val outer_r = _qcert_read_tlv(der, 0, der.len())
+    var outer = _QCertTlv(tag: 0, start: 0, val_start: 0, val_len: 0, end_pos: 0)
+    match outer_r:
+        case Err(e): return Err(e)
+        case Ok(t): outer = t
+    if outer.tag != 0x30 or outer.end_pos != der.len():
+        return Err("cert: outer DER must be exact SEQUENCE")
+
+    val tbs_r = _qcert_read_tlv(der, outer.val_start, outer.end_pos)
+    var tbs = outer
+    match tbs_r:
+        case Err(e): return Err(e)
+        case Ok(t): tbs = t
+    if tbs.tag != 0x30:
+        return Err("cert: tbsCertificate must be SEQUENCE")
+    val tbs_raw = _qcert_slice(der, tbs.start, tbs.end_pos - tbs.start)
+
+    val outer_alg_r = _qcert_read_tlv(der, tbs.end_pos, outer.end_pos)
+    var outer_alg = outer
+    match outer_alg_r:
+        case Err(e): return Err(e)
+        case Ok(t): outer_alg = t
+    if not _qcert_is_ed25519_alg_id(der, outer_alg):
+        return Err("cert: signatureAlgorithm must be Ed25519")
+
+    val sig_tlv_r = _qcert_read_tlv(der, outer_alg.end_pos, outer.end_pos)
+    var sig_tlv = outer
+    match sig_tlv_r:
+        case Err(e): return Err(e)
+        case Ok(t): sig_tlv = t
+    if sig_tlv.tag != 0x03 or sig_tlv.end_pos != outer.end_pos:
+        return Err("cert: invalid signatureValue BIT STRING")
+    if sig_tlv.val_len != 65 or ((der[sig_tlv.val_start] as i64) & 0xff) != 0:
+        return Err("cert: Ed25519 signatureValue must be 64 aligned bytes")
+    val sig_bytes = _qcert_slice(der, sig_tlv.val_start + 1, 64)
+
+    # Walk tbsCertificate
+    var pos = tbs.val_start
+    val lim = tbs.end_pos
+    val first_r = _qcert_read_tlv(der, pos, lim)
+    var cur = outer
+    match first_r:
+        case Err(e): return Err(e)
+        case Ok(t): cur = t
+    if cur.tag != 0xa0:
+        return Err("cert: X.509 v3 explicit version tag required")
+    val ver_r = _qcert_read_tlv(der, cur.val_start, cur.end_pos)
+    match ver_r:
+        case Err(e): return Err(e)
+        case Ok(vt):
+            if vt.tag != 0x02 or vt.val_len != 1 or vt.end_pos != cur.end_pos:
+                return Err("cert: invalid version field")
+            if ((der[vt.val_start] as i64) & 0xff) != 2:
+                return Err("cert: only X.509 v3 certificates supported")
+    pos = cur.end_pos
+    match _qcert_read_tlv(der, pos, lim):
+        case Err(e): return Err(e)
+        case Ok(t): cur = t
+    # serialNumber (INTEGER)
+    if cur.tag != 0x02 or cur.val_len < 1:
+        return Err("cert: invalid serialNumber")
+    pos = cur.end_pos
+
+    # tbs signatureAlgorithm
+    match _qcert_read_tlv(der, pos, lim):
+        case Err(e): return Err(e)
+        case Ok(t): cur = t
+    if not _qcert_is_ed25519_alg_id(der, cur):
+        return Err("cert: tbs signature must be Ed25519")
+    pos = cur.end_pos
+
+    # issuer (SEQUENCE)
+    match _qcert_read_tlv(der, pos, lim):
+        case Err(e): return Err(e)
+        case Ok(t): cur = t
+    if cur.tag != 0x30:
+        return Err("cert: invalid issuer")
+    val issuer_raw = _qcert_slice(der, cur.start, cur.end_pos - cur.start)
+    pos = cur.end_pos
+
+    # validity (SEQUENCE of 2 times)
+    match _qcert_read_tlv(der, pos, lim):
+        case Err(e): return Err(e)
+        case Ok(t): cur = t
+    if cur.tag != 0x30:
+        return Err("cert: invalid validity")
+    val nb_tlv_r = _qcert_read_tlv(der, cur.val_start, cur.end_pos)
+    var nb_tlv = outer
+    match nb_tlv_r:
+        case Err(e): return Err(e)
+        case Ok(t): nb_tlv = t
+    var not_before: i64 = 0
+    match _qcert_parse_time(der, nb_tlv):
+        case Err(e): return Err(e)
+        case Ok(ts): not_before = ts
+    val na_tlv_r = _qcert_read_tlv(der, nb_tlv.end_pos, cur.end_pos)
+    var na_tlv = outer
+    match na_tlv_r:
+        case Err(e): return Err(e)
+        case Ok(t): na_tlv = t
+    if na_tlv.end_pos != cur.end_pos:
+        return Err("cert: trailing validity bytes")
+    var not_after: i64 = 0
+    match _qcert_parse_time(der, na_tlv):
+        case Err(e): return Err(e)
+        case Ok(ts): not_after = ts
+    if not_after < not_before:
+        return Err("cert: notAfter precedes notBefore")
+    pos = cur.end_pos
+
+    # subject (SEQUENCE)
+    match _qcert_read_tlv(der, pos, lim):
+        case Err(e): return Err(e)
+        case Ok(t): cur = t
+    if cur.tag != 0x30:
+        return Err("cert: invalid subject")
+    val subject_raw = _qcert_slice(der, cur.start, cur.end_pos - cur.start)
+    pos = cur.end_pos
+
+    # subjectPublicKeyInfo (SEQUENCE)
+    match _qcert_read_tlv(der, pos, lim):
+        case Err(e): return Err(e)
+        case Ok(t): cur = t
+    if cur.tag != 0x30:
+        return Err("cert: invalid SPKI")
+    val spki_alg_r = _qcert_read_tlv(der, cur.val_start, cur.end_pos)
+    var spki_alg = outer
+    match spki_alg_r:
+        case Err(e): return Err(e)
+        case Ok(t): spki_alg = t
+    if not _qcert_is_ed25519_alg_id(der, spki_alg):
+        return Err("cert: SPKI algorithm must be Ed25519")
+    val spki_key_r = _qcert_read_tlv(der, spki_alg.end_pos, cur.end_pos)
+    var spki_key = outer
+    match spki_key_r:
+        case Err(e): return Err(e)
+        case Ok(t): spki_key = t
+    if spki_key.tag != 0x03 or spki_key.end_pos != cur.end_pos:
+        return Err("cert: invalid SPKI BIT STRING")
+    if spki_key.val_len != 33 or ((der[spki_key.val_start] as i64) & 0xff) != 0:
+        return Err("cert: Ed25519 SPKI key must be 32 aligned bytes")
+    val pub_bytes = _qcert_slice(der, spki_key.val_start + 1, 32)
+    pos = cur.end_pos
+
+    # Optional uniqueIDs + [3] extensions
+    var is_ca = false
+    var dns_names: [text] = []
+    val bc_oid: [u8] = [0x55u8, 0x1du8, 0x13u8]
+    val san_oid: [u8] = [0x55u8, 0x1du8, 0x11u8]
+    while pos < lim:
+        match _qcert_read_tlv(der, pos, lim):
+            case Err(e): return Err(e)
+            case Ok(opt):
+                if opt.tag == 0x81 or opt.tag == 0x82:
+                    pos = opt.end_pos
+                elif opt.tag == 0xa3:
+                    val exts_seq_r = _qcert_read_tlv(der, opt.val_start, opt.end_pos)
+                    match exts_seq_r:
+                        case Err(e): return Err(e)
+                        case Ok(exts_seq):
+                            if exts_seq.tag != 0x30 or exts_seq.end_pos != opt.end_pos:
+                                return Err("cert: invalid extensions SEQUENCE")
+                            var epos = exts_seq.val_start
+                            while epos < exts_seq.end_pos:
+                                match _qcert_read_tlv(der, epos, exts_seq.end_pos):
+                                    case Err(e): return Err(e)
+                                    case Ok(ext):
+                                        if ext.tag != 0x30:
+                                            return Err("cert: invalid Extension SEQUENCE")
+                                        var x_oid = outer
+                                        match _qcert_read_tlv(der, ext.val_start, ext.end_pos):
+                                            case Err(e): return Err(e)
+                                            case Ok(t): x_oid = t
+                                        if x_oid.tag != 0x06:
+                                            return Err("cert: invalid extnID")
+                                        val oid_b = _qcert_slice(der, x_oid.val_start, x_oid.val_len)
+                                        var xpos = x_oid.end_pos
+                                        var x_next = outer
+                                        match _qcert_read_tlv(der, xpos, ext.end_pos):
+                                            case Err(e): return Err(e)
+                                            case Ok(t): x_next = t
+                                        var is_critical = false
+                                        if x_next.tag == 0x01:
+                                            if x_next.val_len != 1:
+                                                return Err("cert: invalid extension critical BOOL")
+                                            val cb = (der[x_next.val_start] as i64) & 0xff
+                                            if cb != 0x00 and cb != 0xff:
+                                                return Err("cert: non-DER extension critical BOOL")
+                                            is_critical = cb == 0xff
+                                            xpos = x_next.end_pos
+                                            match _qcert_read_tlv(der, xpos, ext.end_pos):
+                                                case Err(e): return Err(e)
+                                                case Ok(t): x_next = t
+                                        if x_next.tag != 0x04 or x_next.end_pos != ext.end_pos:
+                                            return Err("cert: invalid extnValue OCTET STRING")
+                                        if _qcert_bytes_eq(oid_b, bc_oid):
+                                            match _qcert_parse_basic_constraints(der, x_next.val_start, x_next.end_pos):
+                                                case Ok(ca_flag): is_ca = ca_flag
+                                                case Err(e): return Err(e)
+                                        elif _qcert_bytes_eq(oid_b, san_oid):
+                                            match _qcert_parse_san_dns(der, x_next.val_start, x_next.end_pos):
+                                                case Ok(found):
+                                                    var ni: i64 = 0
+                                                    while ni < found.len():
+                                                        dns_names.push(found[ni])
+                                                        ni = ni + 1
+                                                case Err(e): return Err(e)
+                                        elif is_critical:
+                                            return Err("cert: unrecognized critical extension")
+                                        epos = ext.end_pos
+                    pos = opt.end_pos
+                else:
+                    return Err("cert: unexpected trailing field in tbsCertificate")
+
+    Ok(QuicParsedCert(
+        tbs_raw: tbs_raw, issuer_raw: issuer_raw, subject_raw: subject_raw,
+        spki_ed25519_pub: pub_bytes, not_before_unix: not_before,
+        not_after_unix: not_after, is_ca: is_ca, dns_names: dns_names, sig_bytes: sig_bytes
+    ))
+
+# RFC 6125 Hostname Matching (SAN dNSName only, no CN fallback)
+
+fn _qcert_valid_suffix(s: [u8]) -> bool:
+    if s.len() < 3 or (s[0] as i64) == 46 or (s[s.len() - 1] as i64) == 46:
+        return false
+    var has_dot = false
+    var prev_dot = false
+    var i: i64 = 0
+    while i < s.len():
+        val b = (s[i] as i64) & 0xff
+        if b == 42: return false
+        if b == 46:
+            if prev_dot: return false
+            has_dot = true
+            prev_dot = true
+        else:
+            prev_dot = false
+        i = i + 1
+    has_dot
+
+fn _qcert_dns_match_one(pattern: text, host: text) -> bool:
+    val pb = text_to_bytes(pattern)
+    val hb = text_to_bytes(host)
+    if pb.len() > 2 and (pb[0] as i64) == 42 and (pb[1] as i64) == 46:
+        val suffix = _qcert_slice(pb, 2, pb.len() - 2)
+        if not _qcert_valid_suffix(suffix) or hb.len() <= suffix.len() + 1:
+            return false
+        if (hb[0] as i64) == 46 or (hb[hb.len() - 1] as i64) == 46:
+            return false
+        val label_len = hb.len() - suffix.len() - 1
+        if (hb[label_len] as i64) != 46:
+            return false
+        if not _qcert_bytes_eq(_qcert_slice(hb, label_len + 1, suffix.len()), suffix):
+            return false
+        var li: i64 = 0
+        while li < label_len:
+            if (hb[li] as i64) == 46: return false
+            li = li + 1
+        return true
+    var si: i64 = 0
+    while si < pb.len():
+        if (pb[si] as i64) == 42: return false
+        si = si + 1
+    _qcert_bytes_eq(pb, hb)
+
+fn _qcert_matches_san(dns_names: [text], expected_host: text) -> bool:
+    val host = _qcert_lower_ascii_text(expected_host)
+    if host.len() == 0:
+        return false
+    var i: i64 = 0
+    while i < dns_names.len():
+        if _qcert_dns_match_one(dns_names[i], host):
+            return true
+        i = i + 1
+    false
+
+# Chain Verification
+
+pub fn quic_verify_peer_cert_chain(
+    chain: [[u8]],
+    trust_anchors: [[u8]],
+    expected_host: text,
+    now: QuicUnixTime
+) -> QuicCertVerifyOutcome:
+    """Verify an Ed25519 X.509 certificate chain against trust anchors and host."""
+    if chain.len() == 0:
+        return QuicCertVerifyOutcome.Rejected(reason: "empty certificate chain")
+    if trust_anchors.len() == 0:
+        return QuicCertVerifyOutcome.Rejected(reason: "empty trust anchors")
+    if now.seconds <= 0:
+        return QuicCertVerifyOutcome.Rejected(reason: "invalid verification clock")
+    if expected_host.len() == 0:
+        return QuicCertVerifyOutcome.Rejected(reason: "empty expected hostname")
+
+    var parsed_chain: [QuicParsedCert] = []
+    var ci: i64 = 0
+    while ci < chain.len():
+        match quic_parse_ed25519_x509_der(chain[ci]):
+            case Err(msg):
+                return QuicCertVerifyOutcome.Rejected(reason: "chain[{ci}]: {msg}")
+            case Ok(cert):
+                if now.seconds < cert.not_before_unix or now.seconds > cert.not_after_unix:
+                    return QuicCertVerifyOutcome.Rejected(reason: "certificate expired or not yet valid")
+                parsed_chain.push(cert)
+        ci = ci + 1
+
+    if not _qcert_matches_san(parsed_chain[0].dns_names, expected_host):
+        return QuicCertVerifyOutcome.Rejected(reason: "hostname does not match SAN dNSName")
+
+    var idx: i64 = 0
+    while idx < parsed_chain.len() - 1:
+        val child = parsed_chain[idx]
+        val issuer = parsed_chain[idx + 1]
+        if not issuer.is_ca:
+            return QuicCertVerifyOutcome.Rejected(reason: "intermediate issuer missing CA:TRUE")
+        if not _qcert_bytes_eq(child.issuer_raw, issuer.subject_raw):
+            return QuicCertVerifyOutcome.Rejected(reason: "issuer/subject mismatch in chain")
+        if not pure_ed25519_verify(issuer.spki_ed25519_pub, child.tbs_raw, child.sig_bytes):
+            return QuicCertVerifyOutcome.Rejected(reason: "chain signature verification failed")
+        idx = idx + 1
+
+    val top = parsed_chain[parsed_chain.len() - 1]
+    var ai: i64 = 0
+    while ai < trust_anchors.len():
+        match quic_parse_ed25519_x509_der(trust_anchors[ai]):
+            case Err(_):
+                pass
+            case Ok(anchor):
+                val time_ok = now.seconds >= anchor.not_before_unix and now.seconds <= anchor.not_after_unix
+                if time_ok and anchor.is_ca and _qcert_bytes_eq(top.issuer_raw, anchor.subject_raw):
+                    if pure_ed25519_verify(anchor.spki_ed25519_pub, top.tbs_raw, top.sig_bytes):
+                        return QuicCertVerifyOutcome.Verified(leaf_ed25519_pub: parsed_chain[0].spki_ed25519_pub)
+        ai = ai + 1
+
+    QuicCertVerifyOutcome.Rejected(reason: "no valid trust anchor signed the chain")
+
+# Deterministic DER Ed25519 X.509 Fixture Builder (tests/self-signed servers)
+
+fn _qcert_der_len(length: i64) -> [u8]:
+    if length < 128:
+        return [(length & 0xff) as u8]
+    if length < 256:
+        return [0x81u8, (length & 0xff) as u8]
+    [0x82u8, ((length >> 8) & 0xff) as u8, (length & 0xff) as u8]
+
+fn _qcert_der_wrap(tag: i64, content: [u8]) -> [u8]:
+    var out: [u8] = [(tag & 0xff) as u8]
+    _qcert_append(out, _qcert_der_len(content.len()))
+    _qcert_append(out, content)
+    out
+
+fn _qcert_ed25519_alg_der() -> [u8]:
+    [0x30u8, 0x05u8, 0x06u8, 0x03u8, 0x2bu8, 0x65u8, 0x70u8]
+
+fn _qcert_civil_from_days(days: i64) -> (i64, i64, i64):
+    val z = days + 719468
+    val era = if z >= 0: z / 146097 else: (z - 146096) / 146097
+    val doe = z - era * 146097
+    val yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    var y = yoe + era * 400
+    val doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    val mp = (5 * doy + 2) / 153
+    val d = doy - (153 * mp + 2) / 5 + 1
+    val m = if mp < 10: mp + 3 else: mp - 9
+    if m <= 2:
+        y = y + 1
+    (y, m, d)
+
+fn _qcert_push_2d(mut out: [u8], v: i64):
+    out.push((48 + (v / 10)) as u8)
+    out.push((48 + (v % 10)) as u8)
+
+fn _qcert_encode_gen_time(ts: i64) -> [u8]:
+    val days = ts / 86400
+    val rem = ts - days * 86400
+    val hour = rem / 3600
+    val minute = (rem - hour * 3600) / 60
+    val second = rem - hour * 3600 - minute * 60
+    val (y, m, d) = _qcert_civil_from_days(days)
+    var b: [u8] = []
+    _qcert_push_2d(b, y / 100)
+    _qcert_push_2d(b, y % 100)
+    _qcert_push_2d(b, m)
+    _qcert_push_2d(b, d)
+    _qcert_push_2d(b, hour)
+    _qcert_push_2d(b, minute)
+    _qcert_push_2d(b, second)
+    b.push(0x5au8)
+    _qcert_der_wrap(0x18, b)
+
+fn _qcert_encode_dn_cn(cn: text) -> [u8]:
+    val oid_cn: [u8] = [0x06u8, 0x03u8, 0x55u8, 0x04u8, 0x03u8]
+    var atv: [u8] = []
+    _qcert_append(atv, oid_cn)
+    _qcert_append(atv, _qcert_der_wrap(0x0c, text_to_bytes(cn)))
+    val rdn = _qcert_der_wrap(0x31, _qcert_der_wrap(0x30, atv))
+    _qcert_der_wrap(0x30, rdn)
+
+fn _qcert_build_single_cert(
+    serial_byte: i64,
+    issuer_dn: [u8],
+    subject_dn: [u8],
+    subject_pub: [u8],
+    is_ca: bool,
+    dns_name: text,
+    not_before: QuicUnixTime,
+    not_after: QuicUnixTime,
+    signer_seed: [u8],
+    signer_pub: [u8]
+) -> [u8]:
+    var tbs_body: [u8] = [0xa0u8, 0x03u8, 0x02u8, 0x01u8, 0x02u8, 0x02u8, 0x01u8, (serial_byte & 0x7f) as u8]
+    _qcert_append(tbs_body, _qcert_ed25519_alg_der())
+    _qcert_append(tbs_body, issuer_dn)
+    # validity
+    var val_body: [u8] = []
+    _qcert_append(val_body, _qcert_encode_gen_time(not_before.seconds))
+    _qcert_append(val_body, _qcert_encode_gen_time(not_after.seconds))
+    _qcert_append(tbs_body, _qcert_der_wrap(0x30, val_body))
+    # subject
+    _qcert_append(tbs_body, subject_dn)
+    # SPKI
+    var spki_bit: [u8] = [0x00u8]
+    _qcert_append(spki_bit, subject_pub)
+    var spki_body: [u8] = []
+    _qcert_append(spki_body, _qcert_ed25519_alg_der())
+    _qcert_append(spki_body, _qcert_der_wrap(0x03, spki_bit))
+    _qcert_append(tbs_body, _qcert_der_wrap(0x30, spki_body))
+    # Extensions
+    var exts_body: [u8] = []
+    val bc_val = if is_ca:
+        _qcert_der_wrap(0x30, [0x01u8, 0x01u8, 0xffu8])
+    else:
+        _qcert_der_wrap(0x30, [])
+    var bc_ext: [u8] = [0x06u8, 0x03u8, 0x55u8, 0x1du8, 0x13u8, 0x01u8, 0x01u8, 0xffu8]
+    _qcert_append(bc_ext, _qcert_der_wrap(0x04, bc_val))
+    _qcert_append(exts_body, _qcert_der_wrap(0x30, bc_ext))
+    if dns_name.len() > 0:
+        val gn = _qcert_der_wrap(0x82, text_to_bytes(dns_name))
+        val san_val = _qcert_der_wrap(0x30, gn)
+        var san_ext: [u8] = [0x06u8, 0x03u8, 0x55u8, 0x1du8, 0x11u8]
+        _qcert_append(san_ext, _qcert_der_wrap(0x04, san_val))
+        _qcert_append(exts_body, _qcert_der_wrap(0x30, san_ext))
+    _qcert_append(tbs_body, _qcert_der_wrap(0xa3, _qcert_der_wrap(0x30, exts_body)))
+
+    val tbs_der = _qcert_der_wrap(0x30, tbs_body)
+    val sig = pure_ed25519_sign(signer_seed, signer_pub, tbs_der)
+    var sig_bits: [u8] = [0x00u8]
+    _qcert_append(sig_bits, sig)
+    var cert_body: [u8] = []
+    _qcert_append(cert_body, tbs_der)
+    _qcert_append(cert_body, _qcert_ed25519_alg_der())
+    _qcert_append(cert_body, _qcert_der_wrap(0x03, sig_bits))
+    _qcert_der_wrap(0x30, cert_body)
+
+pub fn quic_build_ed25519_cert_fixture(
+    ca_seed: [u8],
+    leaf_seed: [u8],
+    dns_name: text,
+    not_before: QuicUnixTime,
+    not_after: QuicUnixTime
+) -> [[u8]]:
+    """Build [leaf_der, ca_der] Ed25519 X.509 test/self-signed fixture chain."""
+    val ca_pub = ed25519_pubkey(ca_seed)
+    val leaf_pub = ed25519_pubkey(leaf_seed)
+    val ca_dn = _qcert_encode_dn_cn("Simple QUIC Test CA")
+    val leaf_dn = _qcert_encode_dn_cn(dns_name)
+    val ca_der = _qcert_build_single_cert(
+        1, ca_dn, ca_dn, ca_pub, true, "", not_before, not_after, ca_seed, ca_pub
+    )
+    val leaf_der = _qcert_build_single_cert(
+        2, ca_dn, leaf_dn, leaf_pub, false, dns_name, not_before, not_after, ca_seed, ca_pub
+    )
+    [leaf_der, ca_der]
+
+export QuicUnixTime, QuicParsedCert, QuicCertVerifyOutcome
+export quic_extract_ed25519_seed, quic_parse_ed25519_x509_der
+export quic_verify_peer_cert_chain, quic_build_ed25519_cert_fixture

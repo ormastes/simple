@@ -58,7 +58,7 @@ static int simple_dynload_snapshot_memfd_linux_v1(const char* path,
             offset += put;
         }
     }
-    if (total != (uint64_t)source_stat.st_size || close(source) != 0 ||
+    if (close(source) != 0 || total != (uint64_t)source_stat.st_size ||
         lseek(snapshot, 0, SEEK_SET) < 0 ||
         fcntl(snapshot, F_ADD_SEALS,
               F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL) != 0) {

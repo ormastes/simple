@@ -12,7 +12,8 @@ def test_phase_ladder_selection():
     root = Path(__file__).resolve().parents[3]
     workflow = (root / ".github/workflows/phase-ladder-rung.yml").read_text()
     selector, native = workflow.split("\n  native:\n", 1)
-    code = dedent(selector.split("        run: |\n", 1)[1])
+    body = selector.split("        shell: python\n        run: |\n", 1)[1]
+    code = dedent(body.split("\n      - ", 1)[0])
     assert "needs: select" in native
     assert "needs.select.outputs.lanes != '[]'" in native
     assert "include: ${{ fromJSON(needs.select.outputs.lanes) }}" in native

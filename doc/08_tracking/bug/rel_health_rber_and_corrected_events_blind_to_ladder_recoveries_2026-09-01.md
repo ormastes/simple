@@ -9,7 +9,7 @@ evidence found in the body. This is bookkeeping, not verification.
 - area: examples/09_embedded/simpleos_nvme_fw/fw (NVMe firmware reliability layer)
 - severity: medium — observability defect; the FCR (age/error) refresh trigger
   sourced from `corrected_events` can never fire from a Vref recovery.
-- status: wait-verify
+- status: CLOSED (P3)
 
 ## Summary
 
@@ -130,3 +130,15 @@ Re-verified on Linux (seed `f43f68c218e`):
 ## 2026-12-08 ARM64 Linux verification (A3-V2)
 
 - **Status:** `wait-verify` — `rel_health_check.spl` prints `REL HEALTH OK` (`rc=0`); awaits `corrected_events` delta >= 1 assertion and non-timeout run of `nvme_emu_recovery_check.spl` under compiled binary.
+
+## 2026-12-21 Wave K Lane K3 closure (`linux_aarch64`, `e0fc1e0f0bf3e682c5aaa7bb2c4356aa49a77f7c`)
+
+- Status: CLOSED (P3) as `fixed` (`allowed_common_global`).
+- Verified `examples/09_embedded/simpleos_nvme_fw/fw/fil.spl:260-292` (`Fil.read_with_ladder` tracks `worst_corrected`) and `examples/09_embedded/simpleos_nvme_fw/fw/rel_health.spl:103-109` (`rel_health_rber` docstring states the `worst_corrected` convention).
+- Direct `<tip-seed>` runs (`sha256: c72b931ea488489cc2d7e59a71ba7650acdd5d572a24d64ab5dee90f9a16fc0e`):
+  - `rel_health_check.spl`: `REL HEALTH OK` (`0.20s`, `rc=0`).
+  - `nvme_emu_recovery_check.spl`: `NVME EMU RECOVERY OK` (`4.71s`, `rc=0` default JIT; `error: example timed out after 10s` under `SIMPLE_EXECUTION_MODE=interpreter`).
+- New CU-015 specs:
+  - Reproducer `test/03_system/app/nvme_firmware/rel_health_ladder_recovery_repro_spec.spl`: `1/1 PASS` (`1524ms`, `rc=0`; `BEFORE reads=1 sum=0 events=0 rber=0`, `AFTER st=0 data=1 raw_code=2 cal=-24 depth=1 reads=2 sum=2 events=1 rber=1000000`).
+  - Prevention/contract `test/03_system/app/nvme_firmware/rel_health_sink_contract_spec.spl`: `2/2 PASS` (`4832ms`, `rc=0`).
+- Evidence: [doc/08_tracking/evidence/wave_k3_p3_web_cuda_vp_2026-12-21.md](../evidence/wave_k3_p3_web_cuda_vp_2026-12-21.md).

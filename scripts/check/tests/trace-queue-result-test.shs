@@ -11,13 +11,15 @@ spec=test/03_system/app/traceability/feature/queue_ctrl_reset_spec.spl
 controller=src/app/queue_ctrl_pilot/controller_v1.spl
 manual=doc/06_spec/03_system/app/traceability/feature/queue_ctrl_reset_spec.md
 decl=doc/08_tracking/trace/features/queue_ctrl_pilot.sdn
+registry=config/traceability/namespaces.sdn
 result=$tmp/result
 events=$result.trace-events.sdnstream
 git init -q "$repo"
 git -C "$repo" config user.name Fixture
 git -C "$repo" config user.email fixture@example.com
 git -C "$repo" config core.autocrlf input
-for path in "$spec" "$controller" config/traceability/policy.sdn "$decl" \
+for path in "$spec" "$controller" config/traceability/policy.sdn "$decl" "$registry" \
+        doc/08_tracking/trace/features/simple_traceability_sdn_slop.sdn \
         doc/04_architecture/caret_suite_traceability_proposal_2026-12-05.md \
         "$manual"; do
     mkdir -p "$repo/$(dirname "$path")"
@@ -44,6 +46,71 @@ check_trace() {
 check_gate() {
     check_trace "$1" "$2" --range "$base..HEAD" "$mode" "$input"
 }
+
+# The registry still publishes the pilot when its declaration is removed.
+git -C "$repo" rm -q -- "$decl"
+git -C "$repo" commit -qm 'remove the registered queue declaration'
+removed_decl=$(git -C "$repo" rev-parse HEAD)
+git -C "$repo" checkout -q --detach "$candidate"
+git -C "$repo" merge -q --no-ff --no-edit "$removed_decl"
+removed_merge=$(git -C "$repo" rev-parse HEAD)
+GITHUB_EVENT_NAME=pull_request GITHUB_SHA="$removed_merge" BASE_SHA="$candidate" HEAD_SHA="$removed_decl" \
+    check_trace 1 "Removed governed file $decl is still referenced by $registry" --github-event
+git -C "$repo" checkout -q "$candidate" -- "$decl"
+git -C "$repo" commit -qm 'restore the registered queue declaration'
+check_trace 0 'PASS (governed=1, docs_read=3)' --range "$removed_merge..HEAD"
+git -C "$repo" checkout -q --detach "$candidate"
+
+# A registry-only change must also resolve the declaration in the same snapshot.
+missing_decl=doc/08_tracking/trace/features/missing_queue_declaration.sdn
+sed "s|$decl|$missing_decl|" "$repo/$registry" > "$tmp/namespaces.sdn"
+cat "$tmp/namespaces.sdn" > "$repo/$registry"
+git -C "$repo" add -- "$registry"
+check_trace 1 "TRACE_DIAG code=TRACE-REF path=$missing_decl rule=R-DANGLING-REF" --staged
+git -C "$repo" restore --staged --worktree -- "$registry"
+
+# Delegated roots can be directories, including in index and working-tree checks.
+for root in test/03_system/app/traceability/ doc/06_spec/03_system/app/traceability/; do
+    sed "/^    queue_ctrl,/ s|[^,]*$| $root|" "$repo/$registry" > "$tmp/namespaces.sdn"
+    cat "$tmp/namespaces.sdn" > "$repo/$registry"
+    check_trace 0 'PASS (governed=1, docs_read=1)' --worktree
+    git -C "$repo" add -- "$registry"
+    check_trace 0 'PASS (governed=1, docs_read=1)' --staged
+    git -C "$repo" restore --staged --worktree -- "$registry"
+done
+echo 'PASS - trace namespace registry declaration integrity'
+
+# Use staged Git blobs even when the working copy has been repaired.
+git -C "$repo" show "$candidate:$decl" > "$tmp/formal-decl"
+sed 's/+queue_ctrl_apply_cmd_v1//' "$tmp/formal-decl" > "$repo/$decl"
+git -C "$repo" add -- "$decl"
+cat "$tmp/formal-decl" > "$repo/$decl"
+check_trace 1 "rule=R-QUEUE-FORMAL-WRITERS msg=\"missing authored writer queue_ctrl_apply_cmd_v1\" repair=\"$decl\"" --staged
+sed 's/queue_ctrl_init_v1+/QueueCtrlV1.init+/' "$tmp/formal-decl" > "$repo/$decl"
+git -C "$repo" add -- "$decl"
+cat "$tmp/formal-decl" > "$repo/$decl"
+check_trace 1 "rule=R-QUEUE-FORMAL-WRITERS msg=\"unexpected authored writer QueueCtrlV1.init\" repair=\"$decl\"" --staged
+printf '\n# Repaired authored writer linkage\n' >> "$repo/$decl"
+git -C "$repo" add -- "$decl"
+check_trace 0 'PASS (governed=1, docs_read=3)' --staged
+git -C "$repo" restore --staged --worktree -- "$decl"
+
+# A controller-only change also checks the unchanged declaration.
+git -C "$repo" show "$candidate:$controller" > "$tmp/controller"
+sed 's/^pub fn queue_ctrl_apply_cmd_v1(/pub fn queue_ctrl_renamed_dispatch_v1(/' "$tmp/controller" > "$repo/$controller"
+git -C "$repo" add -- "$controller"
+cat "$tmp/controller" > "$repo/$controller"
+check_trace 1 "rule=R-QUEUE-FORMAL-WRITERS msg=\"expected one exported controller symbol queue_ctrl_apply_cmd_v1\" repair=\"$controller\"" --staged
+git -C "$repo" restore --staged -- "$controller"
+git -C "$repo" rm -q -- "$controller"
+mkdir -p "$repo/$(dirname "$controller")"
+cat "$tmp/controller" > "$repo/$controller"
+check_trace 1 "rule=R-QUEUE-FORMAL-WRITERS msg=\"missing controller source $controller\" repair=\"$controller\"" --staged
+printf '\n# Repaired controller writer linkage\n' >> "$repo/$controller"
+git -C "$repo" add -- "$controller"
+check_trace 0 'PASS (governed=0, docs_read=1)' --staged
+git -C "$repo" restore --staged --worktree -- "$controller"
+echo 'PASS - authored queue writer linkage'
 
 # Docgen uses fourth-level headings. Check their anchors independently of any
 # result data, and reject code, comments and duplicate headings.
@@ -189,6 +256,9 @@ cat > "$tmp/worker" <<'EOF'
 set -eu
 [ "$1 $2 $3" = "run test/03_system/app/traceability/feature/queue_ctrl_reset_spec.spl --mode=interpreter" ]
 [ "$SIMPLE_LIB" = src ] && [ "$SIMPLE_TRACE_CASE_EVENTS" = 1 ]
+[ -z "${GIT_DIR:-}${GIT_WORK_TREE:-}${GIT_INDEX_FILE:-}${GIT_CONFIG_COUNT:-}" ]
+[ "${GIT_NO_REPLACE_OBJECTS:-}" = 1 ]
+printf 'invoked\n' >> "$TMPDIR/worker-invocations"
 cp "$TMPDIR/result" "$SIMPLE_TEST_RESULT_FILE"
 cp "$TMPDIR/result.expectations" "$SIMPLE_TEST_RESULT_FILE.expectations"
 . "$TRACE_FIXTURE_ROOT/scripts/lib/host.shs"
@@ -204,6 +274,62 @@ chmod +x "$tmp/worker"
 mode=--run-queue
 input=$tmp/worker
 check_gate 0 "source_sha=$candidate executed_count=2 scenarios=S1,S2 result=pass"
+
+# Clean executable inputs still need index entries that Git will verify.
+invocations=$(wc -l < "$tmp/worker-invocations")
+git -C "$repo" update-index --assume-unchanged -- "$spec"
+check_gate 2 "path=$spec rule=R-QUEUE-SOURCE-INDEX"
+git -C "$repo" update-index --no-assume-unchanged -- "$spec"
+git -C "$repo" update-index --skip-worktree -- "$controller"
+check_gate 2 "path=$controller rule=R-QUEUE-SOURCE-INDEX"
+git -C "$repo" update-index --no-skip-worktree -- "$controller"
+[ "$(wc -l < "$tmp/worker-invocations")" -eq "$invocations" ]
+
+# The manual is verified from Git, so sparse checkout metadata is fine there.
+git -C "$repo" update-index --skip-worktree -- "$manual"
+check_gate 0 "source_sha=$candidate executed_count=2 scenarios=S1,S2 result=pass"
+git -C "$repo" update-index --no-skip-worktree -- "$manual"
+
+# A linked checkout with local changes must stay dirty even when the caller
+# points Git at a separate, clean worktree for the same commit.
+linked=$tmp/linked
+git -C "$repo" worktree add --quiet --detach "$linked" "$candidate"
+printf '\n# Dirty linked checkout\n' >> "$linked/$controller"
+invoke_bound_gate() {
+    TMPDIR="$tmp" GIT_DIR="$repo/.git" GIT_WORK_TREE="$repo" GIT_INDEX_FILE="$repo/.git/index" \
+        GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.worktree GIT_CONFIG_VALUE_0="$repo" \
+        sh scripts/check/trace-queue-result.shs "$@" --run-queue "$input"
+}
+invocations=$(wc -l < "$tmp/worker-invocations")
+rc=0
+out=$(invoke_bound_gate "$linked" "$candidate" 2>&1) || rc=$?
+[ "$rc" -eq 2 ] && printf '%s\n' "$out" | grep -Fq 'rule=R-QUEUE-DIRTY' || {
+    printf 'Expected the actual linked checkout to be dirty, got %s\n%s\n' "$rc" "$out" >&2
+    exit 1
+}
+rc=0
+out=$(invoke_bound_gate "$linked/$(dirname "$controller")" "$candidate" 2>&1) || rc=$?
+[ "$rc" -eq 2 ] && printf '%s\n' "$out" | grep -Fq 'rule=R-QUEUE-ROOT' || {
+    printf 'Expected the subdirectory to be refused, got %s\n%s\n' "$rc" "$out" >&2
+    exit 1
+}
+[ "$(wc -l < "$tmp/worker-invocations")" -eq "$invocations" ]
+git -C "$linked" restore -- "$controller"
+out=$(invoke_bound_gate "$linked" "$candidate" 2>&1)
+printf '%s\n' "$out" | grep -Fq "source_sha=$candidate executed_count=2 scenarios=S1,S2 result=pass"
+
+# A symbolic ref must not become the source identity of a plausible replay.
+symbolic=$tmp/symbolic-result
+cp "$result" "$symbolic"
+cp "$result.expectations" "$symbolic.expectations"
+sed "s/queue_ctrl_pilot:$candidate:/queue_ctrl_pilot:HEAD:/" "$tmp/green" > "$symbolic.trace-events.sdnstream"
+rc=0
+out=$(sh scripts/check/trace-queue-result.shs "$repo" HEAD --queue-result "$symbolic" 2>&1) || rc=$?
+[ "$rc" -eq 2 ] && printf '%s\n' "$out" | grep -Fq 'rule=R-QUEUE-SOURCE' || {
+    printf 'Expected a symbolic source to be refused, got %s\n%s\n' "$rc" "$out" >&2
+    exit 1
+}
+
 # Exercise post-green replay plumbing with synthetic worker output only.
 replay_queue=$tmp/replay-queue
 mkdir "$replay_queue"
@@ -213,6 +339,8 @@ TMPDIR="$replay_queue" sh scripts/check/trace-queue-result.shs "$repo" "$candida
 . scripts/lib/host.shs
 fixture_digest=$(host_sha256_file "$input")
 fixture_wrong_digest=0000000000000000000000000000000000000000000000000000000000000000
+out=$(_host_dry=1 invoke_bound_gate "$linked" "$candidate" 2>&1)
+printf '%s\n' "$out" | grep -Fq "result=pass worker_sha256=$fixture_digest"
 if sh scripts/check/check-trace-queue-live-replays.shs "$repo" "$candidate" "$fixture_wrong_digest" "$replay_queue"; then
     echo 'Expected a mismatched managed worker digest to refuse replay' >&2
     exit 1

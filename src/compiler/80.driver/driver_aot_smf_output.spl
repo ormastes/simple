@@ -25,7 +25,7 @@ use compiler.driver.smf_writer.{
     SmfDependencyEntry
 }
 use compiler.driver.smf_binary_helpers.{smf_u32_to_bytes}
-use compiler.driver.smf_elf_parser.{smf_object_packaging_error}
+use compiler.driver.smf_elf_parser.{extract_code_from_object, smf_object_packaging_error}
 use compiler.driver.driver_types.{CompileContext}
 use compiler.common.driver_core_types.{
     CompileOptions,
@@ -39,8 +39,9 @@ use compiler.common.attributes.{DriverManifestAttr}
 use compiler.mir.mir_data.{MirModule}
 use compiler.driver.driver_build.smf_staged_parts_v1.{
     smf_parts_assemble_manifests_v1}
-use compiler.driver.driver_build.smf_object_spool_v1.{smf_object_spool_put_v1,
-    smf_object_spool_assemble_v1, smf_object_spool_release_v1, smf_object_spool_count_v1}
+use compiler.driver.driver_build.smf_object_spool_v1.{SmfObjectSpoolV1, smf_object_spool_put_v1,
+    smf_object_spool_get_v1, smf_object_spool_part_names_v1,
+    smf_object_spool_release_v1, smf_object_spool_count_v1}
 use compiler.driver.driver_source_loading.{_driver_physical_source_key}
 use compiler.driver.cache.cache_root.{machine_cache_root}
 use compiler.driver.cache.package_archive_cache.{PackageArchiveAuthorityV1}
@@ -253,31 +254,27 @@ impl CompilerDriver:
             self.native_staged_codegen.smf_part_objects = smf_object_spool_release_v1(
                 self.native_staged_codegen.smf_part_objects)
             return Err(CompileResult.CodegenError("SMF object spool: {spool_err}"))
-        # Parts are keyed by module name and assembled in explicitly sorted
-        # key order (smf_object_spool_assemble_v1), so a whole-program,
-        # staged or sharded build packages the same bytes.
+        # Parts are keyed by module name and validated/assembled in explicitly
+        # sorted key order, so a whole-program, staged or sharded build
+        # packages the same bytes. Every part must pass object validation
+        # individually; multi-module default SMF mode extracts and concatenates
+        # code sections across all sorted parts while elf_embedded and
+        # reloc_sections fail closed for multi-part inputs.
         val module_count = smf_object_spool_count_v1(self.native_staged_codegen.smf_part_objects)
         if module_count == 0:
             return Err(CompileResult.CodegenError(
                 "SMF compile produced no MIR modules; nothing to package"))
-        val assembled = smf_object_spool_assemble_v1(self.native_staged_codegen.smf_part_objects)
+        val mode = ctx.options.smf_output_mode
+        val assembled = smf_package_spooled_parts_v1(self.native_staged_codegen.smf_part_objects, mode)
         self.native_staged_codegen.smf_part_objects = smf_object_spool_release_v1(
             self.native_staged_codegen.smf_part_objects)
         if assembled.is_err():
-            return Err(CompileResult.CodegenError("SMF object spool: {assembled.unwrap_err()}"))
+            return Err(CompileResult.CodegenError(assembled.unwrap_err()))
         val all_object_bytes = assembled.unwrap()
 
         if all_object_bytes.len() == 0:
             return Err(CompileResult.CodegenError(
                 "SMF compile produced no object code across {module_count} module(s)"))
-        val mode = ctx.options.smf_output_mode
-        # Fail closed on COFF, unknown object headers, malformed ELF64/Mach-O,
-        # or relocated non-code sections whose constants cannot be represented
-        # in --mode=smf output; ELF64 and Mach-O 64-bit MH_OBJECT extract their
-        # code sections cleanly via extract_code_from_object.
-        val packaging_error = smf_object_packaging_error(all_object_bytes, mode)
-        if packaging_error != "":
-            return Err(CompileResult.CodegenError(packaging_error))
 
         val deps = smf_collect_dependency_hashes(ctx)
         val entry_source_hash = if ctx.source_content_hashes_owner.len() > 0:
@@ -331,6 +328,49 @@ impl CompilerDriver:
             opts.compile_options_bytes = options_bytes
             generate_smf_with_options(all_object_bytes, opts)
         Ok(smf_bytes)
+
+fn smf_package_spooled_parts_v1(spool: SmfObjectSpoolV1, smf_mode: text) -> Result<[u8], text>:
+    if spool.error != "":
+        return Err("SMF object spool: {spool.error}")
+    val names = smf_object_spool_part_names_v1(spool)
+    if names.len() == 0:
+        return Err("SMF compile produced no MIR modules; nothing to package")
+    if names.len() > 1 and (smf_mode == "elf_embedded" or smf_mode == "reloc_sections"):
+        # Still validate every part first so malformed input surfaces clearly.
+        for name in names:
+            val part_res = smf_object_spool_get_v1(spool, name)
+            if part_res.is_err():
+                return Err("SMF object spool: {part_res.unwrap_err()}")
+            val part_err = smf_object_packaging_error(part_res.unwrap(), smf_mode)
+            if part_err != "":
+                return Err("SMF part {name}: {part_err}")
+        return Err("SMF {smf_mode} mode does not support multi-module output ({names.len()} modules)")
+    if names.len() == 1:
+        val single_res = smf_object_spool_get_v1(spool, names[0])
+        if single_res.is_err():
+            return Err("SMF object spool: {single_res.unwrap_err()}")
+        val single_bytes = single_res.unwrap()
+        val single_err = smf_object_packaging_error(single_bytes, smf_mode)
+        if single_err != "":
+            return Err(single_err)
+        return Ok(single_bytes)
+    var merged_code: [u8] = []
+    for name in names:
+        val part_res = smf_object_spool_get_v1(spool, name)
+        if part_res.is_err():
+            return Err("SMF object spool: {part_res.unwrap_err()}")
+        val part_bytes = part_res.unwrap()
+        val part_err = smf_object_packaging_error(part_bytes, smf_mode)
+        if part_err != "":
+            return Err("SMF part {name}: {part_err}")
+        val part_code = extract_code_from_object(part_bytes)
+        if part_code.len() == 0:
+            return Err("SMF part {name}: extracted empty code section")
+        var idx: i64 = 0
+        while idx < part_code.len():
+            merged_code.push(part_code[idx])
+            idx = idx + 1
+    Ok(merged_code)
 
 fn _smf_manifest_append_bytes(dst: [u8], src: [u8]) -> [u8]:
     var out: [u8] = dst

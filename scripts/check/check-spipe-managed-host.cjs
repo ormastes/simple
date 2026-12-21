@@ -19,6 +19,12 @@ const SUBMODULE_ROOT = 'src/spipe-module/';
 const SUBMODULE_COMMIT = 'e3f82e2c748fd87f07c7acdee194d5e66d500697';
 const DISPATCH_ENTRY = SUBMODULE_ROOT + 'src/spipe_cli/main.spl';
 const DISPATCH_GATE = SUBMODULE_ROOT + 'test/integration/native_artifact_dispatch_test.js';
+// Ordered top-level test names in DISPATCH_GATE at SUBMODULE_COMMIT.
+const DISPATCH_CASES = Object.freeze([
+    'native artifact dispatch preserves argv, cwd, streams and status for one hop',
+    'native artifact dispatch requires an explicit absolute host',
+    'native artifact dispatch checks the operation before the host',
+]);
 const SUBMODULE_FILES = Object.freeze([
     DISPATCH_ENTRY, SUBMODULE_ROOT + 'src/spipe_cli/core.spl',
     SUBMODULE_ROOT + 'package.json', DISPATCH_GATE,
@@ -184,27 +190,29 @@ function ledgerPassed(profile, status, stdout) {
 }
 
 function transportPassed(status, stdout) {
-    const expected = new Map([['tests', '3'], ['pass', '3'], ['fail', '0'], ['cancelled', '0'],
+    const count = String(DISPATCH_CASES.length);
+    const planLine = '1..' + count;
+    const expected = new Map([['tests', count], ['pass', count], ['fail', '0'], ['cancelled', '0'],
         ['skipped', '0'], ['todo', '0']]);
     const output = lines(stdout);
     if (status !== 0 || output[0] !== 'TAP version 13' ||
         output.filter(line => line.startsWith('TAP version ')).length !== 1 ||
-        output.filter(line => line.startsWith('1..')).join(' ') !== '1..3') return false;
-    const plan = output.indexOf('1..3');
+        output.filter(line => line.startsWith('1..')).join(' ') !== planLine) return false;
+    const plan = output.indexOf(planLine);
     let verdicts = 0;
     for (const [index, line] of output.entries()) {
         if (line.startsWith('Bail out!')) return false;
         if (/^(?:ok|not ok)(?:\s|$)/.test(line)) {
+            const name = DISPATCH_CASES[verdicts];
             verdicts++;
-            if (index >= plan || !new RegExp('^ok ' + verdicts + ' - \\S.*$').test(line) ||
-                /\s#\s*(?:skip|todo)(?:\s|$)/i.test(line)) return false;
+            if (index >= plan || name === undefined || line !== 'ok ' + verdicts + ' - ' + name) return false;
         }
         const footer = /^# ([^ ]+)(?: (.*))?$/.exec(line);
         if (!footer || !['tests', 'pass', 'fail', 'cancelled', 'skipped', 'todo'].includes(footer[1])) continue;
         if (index <= plan || !expected.has(footer[1]) || expected.get(footer[1]) !== footer[2]) return false;
         expected.delete(footer[1]);
     }
-    return verdicts === 3 && expected.size === 0;
+    return verdicts === DISPATCH_CASES.length && expected.size === 0;
 }
 
 function verifySelectedInputs(args, stage, inventory, git, gitSha256, verify = verifyGitInputs) {

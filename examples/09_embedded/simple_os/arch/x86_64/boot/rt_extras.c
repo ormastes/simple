@@ -1407,7 +1407,7 @@ RuntimeValue rt_slice(RuntimeValue collection, RuntimeValue start, RuntimeValue 
         }
         RuntimeValue result = rt_array_new(ENCODE_INT(e > s ? e - s : 0));
         for (int64_t i = s; (stride > 0) ? (i < e) : (i > e); i += stride) {
-            rt_array_push(result, a->items[i]);
+            rt_array_push(result, (a->hdr.gc_flags & 0x08 /* BYTE_PACKED */) ? (RuntimeValue)((const uint8_t *)a->items)[i] : a->items[i]);
         }
         return result;
     }
@@ -1498,6 +1498,7 @@ RuntimeValue rt_bytes_from_raw(RuntimeValue ptr, RuntimeValue len) {
     return arr;
 }
 
+extern int64_t rt_array_bytes_copy_checked(RuntimeValue v, uint8_t *out, int64_t capacity);
 RuntimeValue rt_bytes_to_text(RuntimeValue arr_rv) {
     RuntimeArray *a = _decode_arr(arr_rv);
     if (!a || a->len == 0) return rt_string_from_cstr("");
@@ -1506,8 +1507,14 @@ RuntimeValue rt_bytes_to_text(RuntimeValue arr_rv) {
     runtime_heap_header_init(&s->hdr, HEAP_STRING);
     s->hdr.size = (uint32_t)(sizeof(RuntimeString) + a->len + 1);
     s->len = a->len;
-    for (uint32_t i = 0; i < a->len; i++) {
-        s->data[i] = (char)(int64_t)DECODE_INT(a->items[i]);
+    /* Packed [u8] stores 1 byte per element; reading it as tagged 8-byte
+     * slots turned every sha256 hex digest into garbage (fonts rejected
+     * reason=sha256, 2026-12-21). The checked copy handles both layouts. */
+    if (a->hdr.gc_flags & 0x08 /* BYTE_PACKED */) {
+        if (rt_array_bytes_copy_checked(arr_rv, (uint8_t *)s->data, (int64_t)a->len) != (int64_t)a->len) return NIL_VALUE;
+    } else {
+        for (uint32_t i = 0; i < a->len; i++)
+            s->data[i] = (char)(int64_t)DECODE_INT(a->items[i]);
     }
     s->data[a->len] = '\0';
     return ENCODE_PTR(s);
@@ -1975,10 +1982,6 @@ NOP1(rt_condition_notify_all)
 NOP1(rt_context_new)
 NOP2(rt_context_get)
 NOP3(rt_context_set)
-NOP1(rt_mutex_new)
-NOP1(rt_mutex_lock)
-NOP1(rt_mutex_unlock)
-NOP1(rt_mutex_try_lock)
 NOP1(rt_semaphore_new)
 NOP1(rt_semaphore_acquire)
 NOP1(rt_semaphore_release)
@@ -4108,7 +4111,12 @@ extern RuntimeValue rt_bytes_alloc_packed_cap(RuntimeValue cap_val);
  * buffer. Falls back to the previous empty-array behaviour for a non-positive
  * or out-of-range request. */
 RuntimeValue rt_byte_array_new(RuntimeValue capacity) {
-    RuntimeValue rv = rt_bytes_alloc_packed_cap(capacity);
+    /* Simple passes the extern i64 RAW. rt_bytes_alloc_packed_cap sniffs a
+     * zero low tag as ENCODE_INT, so a multiple-of-8 capacity (25125512) was
+     * shifted to cap/8 and the buffer regrew by doubling. Encode explicitly. */
+    int64_t raw = (int64_t)capacity;
+    if (raw < 0 || raw > 0x4000000LL) return rt_bytes_alloc_packed_empty();
+    RuntimeValue rv = rt_bytes_alloc_packed_cap(ENCODE_INT(raw));
     if (rv == (RuntimeValue)3 /* NIL */) return rt_bytes_alloc_packed_empty();
     return rv;
 }

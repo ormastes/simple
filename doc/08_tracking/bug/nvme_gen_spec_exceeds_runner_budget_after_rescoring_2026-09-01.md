@@ -141,3 +141,13 @@ Verified on Linux aarch64 (Rust seed `f43f68c218e`):
 ## 2026-12-08 ARM64 Linux verification (A3-V2)
 
 - **Status:** `wait-verify` — `nvme_gen_budget_prevention_spec.spl` 6/6 PASS and `seed_timeout_directive_spec.spl` 1/1 PASS; `task_pool_fail_closed_check.spl` still fails fast on `NvmeQueues.sq_effective_depth`; full `nvme_gen_*` green awaits firmware fix and compiled self-hosted binary.
+
+## Verification Update (2026-12-21, Wave M2, `linux_aarch64`, `M_BASE=de1317e686e168f694df64385c4bd6a212204d8d`)
+
+- **Disposition:** HELD `verification_pending`.
+- Frozen seed (`sha256: a4f0c1cc5eab853aa2946113be84f7b10d85845ef65130a20a3c4b526346436e`):
+  - `test/01_unit/app/nvme_firmware/nvme_gen_budget_prevention_spec.spl`: `6/6 PASS` (`rc=0`).
+  - `test/01_unit/app/bug/seed_timeout_directive_spec.spl`: `1/1 PASS` (`rc=0`).
+- **Active live failure:** `examples/09_embedded/simpleos_nvme_fw/fw/task_pool_fail_closed_check.spl` still fails fast (`rc=70`) with `Runtime error: Function 'NvmeQueues.sq_effective_depth' not found`.
+- Unsatisfied criterion `crit_m2_b4_nvme_gen_e2e_native` remains `not_run` awaiting compiled self-hosted binary (`unknown_reason=missing_artifact`).
+- Evidence: `doc/08_tracking/evidence/wave_m2_p1_p3_seed_vp_2026-12-21.md`.

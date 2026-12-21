@@ -110,3 +110,32 @@ all, so the original repro at the top of this file is unchanged there.
 Specs: `test/01_unit/compiler_core/interpreter/jit_block_array_release_s2_spec.spl`
 (22 examples: 12 failed on the base seed, 22 pass), Rust pins in
 `mir/lower/tests/array_release_tests.rs`.
+
+## SimpleOS x86_64 freestanding occurrence (2026-12-21)
+
+Same trap on the bare-metal lane, where it costs boot heap rather than RSS:
+`val blob = font.blob` in `parse_fvar_axes` (`src/lib/common/encoding/sfnt.spl`)
+lowered to `rt_array_copy` of the whole font file — 24 copies of 277K-981K
+bytes per desktop boot (8 variable fonts x 3 calls), measured with a
+return-address probe in `rt_array_copy`. Passing `font.blob` directly as a call
+argument does not copy, so the fix there reads through the field. The same
+shape still copies the 1M-pixel glyph atlas in
+`Engine2D._draw_font_batch_staged` (`atlas = ...atlas_live.pixels`) and once in
+`FontRenderer._stage_text_active`. Each site is a perf trap until binding a
+read-only place no longer copies.
+
+## 2026-12-21 — FontRenderBatch carries the FontAtlasPixels holder
+
+`FontRenderBatch.atlas_pixels: [u32]` is replaced by `atlas: FontAtlasPixels`
+(the holder class moved from `font_renderer.spl` to `font_types.spl`;
+`write_glyph_rows` now takes its gray table, row stride and probe flag as
+arguments). Every `FontRenderBatch(...)` literal in `FontRenderer` passes
+`self.atlas_live` and `Engine2D._draw_font_batch_staged` /
+`FontRenderer.staged_batch()` pass the holder instead of reading
+`atlas_live.pixels`, removing the 12 per-boot atlas copies (~100 MB) seen in the
+SimpleOS x86_64 desktop boot under native codegen. Count-only reads use
+`batch.atlas.pixel_count()`. Consumers that index pixels read `batch.atlas.pixels`
+at the point of use. The underlying codegen defect (a nested array field read
+copies) is unchanged. Prevention spec:
+`test/01_unit/lib/nogc_sync_mut/text_layout/font_render_batch_atlas_reference_spec.spl`.
+Native SimpleOS boot re-measurement: not yet run.
