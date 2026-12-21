@@ -1,0 +1,89 @@
+# @tag: unit, compiler, backend, cranelift, jit
+# @cover src/compiler_rust/compiler/src/codegen/cranelift_sffi.rs
+"""Regression guard for cranelift_function_addr_probe_miss_diagnostic_2026-11-06.
+
+Verifies that a recovered first-probe miss in `rt_cranelift_function_addr_in_func`
+returns 0 silently on stderr by default for both JIT and AOT Cranelift modules,
+and emits `cranelift: function address missing declaration <name>` only when
+`SIMPLE_CRANELIFT_SFFI_DEBUG` is set, via `std.spec.engine_probe.run_under_engine`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{run_under_engine}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.io_runtime.{env_get, env_set, env_remove_process, file_write, file_delete, dir_create_all, dir_remove_all, getpid, time_now_unix_micros}
+
+fn _with_temp_probe(name: text, body: text) -> (text, text):
+    val dir = get_temp_dir() + "/cl_fn_addr_probe_{getpid()}_{time_now_unix_micros()}"
+    val _ = dir_create_all(dir)
+    val path = dir + "/" + name + ".spl"
+    val _ = file_write(path, body)
+    (dir, path)
+
+fn _cleanup_probe(dir: text, path: text):
+    val _ = file_delete(path)
+    val _ = dir_remove_all(dir)
+
+fn _run_strict_jit_with_debug(path: text, debug_val: text) -> (text, text, i64):
+    val prev_strict = env_get("SIMPLE_JIT_STRICT") ?? ""
+    val prev_debug = env_get("SIMPLE_CRANELIFT_SFFI_DEBUG") ?? ""
+    env_set("SIMPLE_JIT_STRICT", "1")
+    if debug_val == "":
+        val _ = env_remove_process("SIMPLE_CRANELIFT_SFFI_DEBUG")
+    else:
+        env_set("SIMPLE_CRANELIFT_SFFI_DEBUG", debug_val)
+    val res = run_under_engine(path, "jit")
+    if prev_strict == "":
+        val _ = env_remove_process("SIMPLE_JIT_STRICT")
+    else:
+        env_set("SIMPLE_JIT_STRICT", prev_strict)
+    if prev_debug == "":
+        val _ = env_remove_process("SIMPLE_CRANELIFT_SFFI_DEBUG")
+    else:
+        env_set("SIMPLE_CRANELIFT_SFFI_DEBUG", prev_debug)
+    res
+
+fn _probe_source() -> text:
+    "use std.nogc_sync_mut.sffi.codegen.{\n" +
+    "    cranelift_new_module, cranelift_new_aot_module, cranelift_new_signature,\n" +
+    "    cranelift_sig_set_return, cranelift_begin_function, cranelift_create_block,\n" +
+    "    cranelift_switch_to_block, cranelift_seal_block, cranelift_function_addr_in_func,\n" +
+    "    cranelift_iconst, cranelift_return, cranelift_end_function, cranelift_free_module\n" +
+    "}\n" +
+    "fn check_module(label: text, module: i64):\n" +
+    "    val sig = cranelift_new_signature(-1)\n" +
+    "    cranelift_sig_set_return(sig, 4)\n" +
+    "    val ctx = cranelift_begin_function(module, \"{{label}}_holder\", sig)\n" +
+    "    val blk = cranelift_create_block(ctx)\n" +
+    "    cranelift_switch_to_block(ctx, blk)\n" +
+    "    cranelift_seal_block(ctx, blk)\n" +
+    "    val addr = cranelift_function_addr_in_func(ctx, \"never_declared_{{label}}_fn\")\n" +
+    "    val z = cranelift_iconst(ctx, 4, 0)\n" +
+    "    cranelift_return(ctx, z)\n" +
+    "    val end_r = cranelift_end_function(ctx)\n" +
+    "    cranelift_free_module(module)\n" +
+    "    print \"{{label}}:mod={{module > 0}}:ctx={{ctx > 0}}:addr={{addr}}:end={{end_r > 0}}\"\n" +
+    "fn main() -> i64:\n" +
+    "    check_module(\"jit\", cranelift_new_module(\"probe_miss_jit\", -1))\n" +
+    "    check_module(\"aot\", cranelift_new_aot_module(\"probe_miss_aot\", \"\"))\n" +
+    "    0\n"
+
+describe "Cranelift function-addr first-probe miss diagnostic":
+    it "stays silent on stderr by default for JIT and AOT modules and emits only with SIMPLE_CRANELIFT_SFFI_DEBUG=1":
+        val (dir, probe) = _with_temp_probe("fn_addr_probe_miss", _probe_source())
+        val (out_def, err_def, rc_def) = _run_strict_jit_with_debug(probe, "")
+        val (out_dbg, err_dbg, rc_dbg) = _run_strict_jit_with_debug(probe, "1")
+        _cleanup_probe(dir, probe)
+
+        expect(rc_def).to_equal(0)
+        expect(out_def).to_contain("jit:mod=true:ctx=true:addr=0:end=true")
+        expect(out_def).to_contain("aot:mod=true:ctx=true:addr=0:end=true")
+        expect(err_def.contains("function address missing declaration")).to_equal(false)
+        expect(err_def.contains("whole module dropped to the interpreter")).to_equal(false)
+
+        expect(rc_dbg).to_equal(0)
+        expect(out_dbg).to_contain("jit:mod=true:ctx=true:addr=0:end=true")
+        expect(out_dbg).to_contain("aot:mod=true:ctx=true:addr=0:end=true")
+        expect(err_dbg).to_contain("cranelift: function address missing declaration never_declared_jit_fn")
+        expect(err_dbg).to_contain("cranelift: function address missing declaration never_declared_aot_fn")
+        expect(err_dbg.contains("whole module dropped to the interpreter")).to_equal(false)
