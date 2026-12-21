@@ -139,7 +139,14 @@ selftest_ratchet() {
     [ -z "$st_new" ] && [ -z "$st_stale" ]
 }
 
-run_selftest() {
+init_selftest_repo() {
+    git init -q "$1" &&
+        git -C "$1" config --local core.autocrlf false &&
+        git -C "$1" config --local core.eol lf &&
+        git -C "$1" config --local core.attributesFile /dev/null
+}
+
+run_selftest() (
     st=$(mktemp -d "${TMPDIR:-/tmp}/simple-trusted-base-selftest.XXXXXX")
     st=$(CDPATH= cd -- "$st" && pwd -P)
     r="$st/repo"
@@ -148,9 +155,10 @@ run_selftest() {
     unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY \
         GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_PREFIX \
         TRUSTED_GATE_CANDIDATE_DATA_ROOT || :
+    export GIT_ATTR_NOSYSTEM=1
     g() { git -C "$r" -c core.hooksPath=/dev/null -c user.name=selftest -c user.email=selftest@invalid -c commit.gpgsign=false "$@"; }
     mkdir -p "$r/src" "$r/scripts/check" "$r/config/check"
-    git init -q "$r"
+    init_selftest_repo "$r" || { rm -rf "$st"; echo "selftest: ERROR — fixture repository"; return 2; }
     printf 'BAD\n' > "$r/src/a.txt"; printf 'BAD\n' > "$r/src/b.txt"; printf 'fine\n' > "$r/src/ok.txt"
     printf '# demo ratchet baseline\nsrc/a.txt\nsrc/b.txt\n' > "$r/scripts/check/demo_baseline.txt"
     printf 'x\n' > "$r/config/check/keep.sdn"
@@ -202,7 +210,7 @@ run_selftest() {
     d="$st/drepo"
     gd() { git -C "$d" -c core.hooksPath=/dev/null -c user.name=selftest -c user.email=selftest@invalid -c commit.gpgsign=false "$@"; }
     mkdir -p "$d/scripts/check" "$d/config/check"
-    git init -q "$d"
+    init_selftest_repo "$d" || { rm -rf "$st"; echo "selftest: ERROR — data fixture repository"; return 2; }
     cp -- "$checker" "$d/scripts/check/check-shs-host-constructs.shs"
     printf '# demo baseline\n' > "$d/scripts/check/shs_host_constructs_baseline.tsv"
     printf '#!/bin/sh\necho ok\n' > "$d/scripts/check/ok.shs"
@@ -259,7 +267,7 @@ run_selftest() {
     g2="$st/grepo"
     gg() { git -C "$g2" -c core.hooksPath=/dev/null -c user.name=selftest -c user.email=selftest@invalid -c commit.gpgsign=false "$@"; }
     mkdir -p "$g2/src" "$g2/scripts/check" "$g2/config/check"
-    git init -q "$g2"
+    init_selftest_repo "$g2" || { rm -rf "$st"; echo "selftest: ERROR — gitcfg fixture repository"; return 2; }
     cp -- "$gitcfg" "$g2/scripts/check/check-no-global-git-config-write.shs"
     printf 'fn ok() -> i64:\n    0\n' > "$g2/src/ok.spl"
     printf '#!/bin/sh\necho ok\n' > "$g2/scripts/check/ok.shs"
@@ -271,25 +279,49 @@ run_selftest() {
     gbroken=$(gg rev-parse HEAD)
     gitcfg_case() {
         c_name=$1 c_base=$2 c_expect=$3 c_setup=$4
-        gg checkout -q --detach "$c_base" && gg clean -qfdx || return 2
-        ( cd "$g2" && eval "$c_setup" ) || return 2
-        gg add -A >/dev/null && gg commit -q --allow-empty -m "$c_name" || return 2
+        gg checkout -q --detach "$c_base" && gg clean -qfdx &&
+            ( cd "$g2" && eval "$c_setup" ) &&
+            gg add -A >/dev/null && gg commit -q --allow-empty -m "$c_name" &&
+            c_head=$(gg rev-parse --verify HEAD) &&
+            c_tree=$(gg rev-parse --verify "$c_head^{tree}") || {
+                echo "selftest: ERROR $c_name: cannot prepare the candidate commit"; return 2; }
         t="$st/gt-$c_name"
-        gg worktree add -q --detach "$t" HEAD || return 2
-        rm -rf -- "$t/scripts/check" "$t/config/check"
-        git -C "$g2" archive "$c_base" scripts/check config/check | tar -xf - -C "$t"
-        ( export_candidate_shs_data "$t" "$st/gdata-$c_name" ) > "$st/glog-$c_name" 2>&1 || {
+        # Give this fixture independent Git metadata while preserving the
+        # exact candidate index used by the BASE overlay.
+        gg clone -q --no-hardlinks --no-checkout -c core.autocrlf=false \
+            -c core.eol=lf -c core.attributesFile=/dev/null -- "$g2" "$t" &&
+            git -C "$t" -c core.hooksPath=/dev/null checkout -q --detach "$c_head" || {
+                echo "selftest: ERROR $c_name: cannot clone and check out the candidate"; return 2; }
+        [ "$(git -C "$t" rev-parse --verify HEAD)" = "$c_head" ] &&
+            [ "$(git -C "$t" write-tree)" = "$c_tree" ] || {
+                echo "selftest: ERROR $c_name: clone does not match the candidate index"; return 2; }
+        rm -rf -- "$t/scripts/check" "$t/config/check" &&
+            gg archive "$c_base" scripts/check config/check | tar -xf - -C "$t" || {
+                echo "selftest: ERROR $c_name: cannot materialize the BASE overlay"; return 2; }
+        gg cat-file blob "$c_base:scripts/check/check-no-global-git-config-write.shs" |
+            cmp -s - "$t/scripts/check/check-no-global-git-config-write.shs" || {
+            echo "selftest: FAIL $c_name: checker is not BASE's"; return 1; }
+        c_data="$st/gdata-$c_name"
+        ( export_candidate_shs_data "$t" "$c_data" ) > "$st/glog-$c_name" 2>&1 || {
             echo "selftest: FAIL $c_name: export errored: $(cat "$st/glog-$c_name")"; return 1; }
-        ( cd "$t" && TRUSTED_GATE_CANDIDATE_DATA_ROOT="$st/gdata-$c_name" \
+        gg ls-tree -r --name-only "$c_head" -- scripts config > "$st/gpaths-$c_name" || return 2
+        while IFS= read -r c_path; do
+            case "$c_path" in
+                scripts/*.shs|scripts/*.sh|scripts/*.spl|config/*.shs)
+                    gg cat-file blob "$c_head:$c_path" | cmp -s - "$c_data/$c_path" || {
+                        echo "selftest: FAIL $c_name: exported $c_path differs from the candidate"; return 1; }
+                    ;;
+            esac
+        done < "$st/gpaths-$c_name"
+        ( cd "$t" && TRUSTED_GATE_CANDIDATE_DATA_ROOT="$c_data" \
             sh scripts/check/check-no-global-git-config-write.shs ) > "$st/glog-$c_name" 2>&1
         c_rc=$?
         if [ "$c_rc" -ne "$c_expect" ]; then
             echo "selftest: FAIL $c_name: git-config-write rc=$c_rc, expected $c_expect ($(tail -n 1 "$st/glog-$c_name"))"
             return 1
         fi
-        git -C "$g2" cat-file blob "$c_base:scripts/check/check-no-global-git-config-write.shs" |
-            cmp -s - "$t/scripts/check/check-no-global-git-config-write.shs" || {
-            echo "selftest: FAIL $c_name: executed gitcfg checker is not BASE's"; return 1; }
+        [ "$(git -C "$t" write-tree)" = "$c_tree" ] || {
+            echo "selftest: FAIL $c_name: the BASE overlay changed the candidate index"; return 1; }
         echo "selftest: ok $c_name (rc=$c_rc)"
     }
     addgitbad='printf "#!/bin/sh\ngit %s --%s user.name x\n" config global > scripts/check/x.shs'
@@ -303,14 +335,13 @@ run_selftest() {
     gitcfg_case gitcfg-neutered-checker-not-trusted "$gbase" 1 "$addgitbad; printf '#!/bin/sh\necho PASS\nexit 0\n' > scripts/check/check-no-global-git-config-write.shs" ||
         fails=$((fails + 1))
     gitcfg_case gitcfg-src-still-scanned "$gbase" 1 "$addgitsrc" || fails=$((fails + 1))
-    for wt in "$st"/gt-*; do [ -d "$wt" ] && git -C "$g2" worktree remove --force "$wt" 2>/dev/null; done
     rm -rf -- "$st"
     if [ "$fails" -ne 0 ]; then
         echo "FAIL — run-trusted-base-gate selftest: $fails of 18 fixture(s) failed"
         return 1
     fi
     echo "PASS — run-trusted-base-gate selftest: 18 fixture(s) checked"
-}
+)
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
