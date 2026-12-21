@@ -4,6 +4,7 @@
 # NVME_AXI_FAULTS=1 selects AXI fault and reset-recovery cases.
 # NVME_AXI_BACKPRESSURE=1 stalls each DMA request channel in the two-command test.
 # NVME_IO_IRQ=1 checks I/O queue activation, DMA and masked completion IRQ.
+# NVME_BOTH_CQ_IRQ=1 checks both acknowledgement orders with both CQs pending.
 # Each opt-in mode saves sim.log and sim.ghw in a separate build/ghdl directory.
 set -eu
 
@@ -14,31 +15,36 @@ SWEEP="${NVME_OPCODE_SWEEP:-0}"
 FAULTS="${NVME_AXI_FAULTS:-0}"
 BACKPRESSURE="${NVME_AXI_BACKPRESSURE:-0}"
 IO_IRQ="${NVME_IO_IRQ:-0}"
+BOTH_CQ_IRQ="${NVME_BOTH_CQ_IRQ:-0}"
 STOP_TIME=5ms
 set --
-case "$SWEEP:$FAULTS:$BACKPRESSURE:$IO_IRQ" in
-    0:0:0:0) ;;
-    1:0:0:0)
+case "$SWEEP:$FAULTS:$BACKPRESSURE:$IO_IRQ:$BOTH_CQ_IRQ" in
+    0:0:0:0:0) ;;
+    1:0:0:0:0)
         WORK_DIR="${WORK_DIR}_opcode_sweep"
         STOP_TIME=1ms
         set -- -gSWEEP_OPCODES=true "--wave=$WORK_DIR/sim.ghw"
         ;;
-    0:1:0:0)
+    0:1:0:0:0)
         WORK_DIR="${WORK_DIR}_axi_faults"
         STOP_TIME=100us
         set -- -gAXI_FAULTS=true "--wave=$WORK_DIR/sim.ghw"
         ;;
-    0:0:1:0)
+    0:0:1:0:0)
         WORK_DIR="${WORK_DIR}_backpressure"
         STOP_TIME=10us
         set -- -gAXI_BACKPRESSURE=true "--wave=$WORK_DIR/sim.ghw"
         ;;
-    0:0:0:1)
+    0:0:0:1:0)
         WORK_DIR="${WORK_DIR}_io_irq"
         STOP_TIME=20us
         set -- -gIO_IRQ=true "--wave=$WORK_DIR/sim.ghw"
         ;;
-    *) echo "ERROR: set at most one of NVME_OPCODE_SWEEP, NVME_AXI_FAULTS, NVME_AXI_BACKPRESSURE, NVME_IO_IRQ to 1"; exit 1 ;;
+    0:0:0:0:1)
+        WORK_DIR="${WORK_DIR}_both_cq_irq"
+        STOP_TIME=20us
+        ;;
+    *) echo "ERROR: set at most one of NVME_OPCODE_SWEEP, NVME_AXI_FAULTS, NVME_AXI_BACKPRESSURE, NVME_IO_IRQ, NVME_BOTH_CQ_IRQ to 1"; exit 1 ;;
 esac
 
 command -v ghdl >/dev/null 2>&1 || { echo "FAIL: ghdl not found"; exit 1; }
@@ -55,6 +61,38 @@ ghdl -a --std=08 --workdir="$WORK_DIR" \
     "$RTL_DIR/rv32_nvme_axi.vhd" \
     "$RTL_DIR/tb_rv32_nvme_host_axi_mmio.vhd"
 ghdl -e --std=08 --workdir="$WORK_DIR" tb_rv32_nvme_host_axi_mmio
+
+if [ "$BOTH_CQ_IRQ" -eq 1 ]; then
+    for first in io admin; do
+        run_dir="$WORK_DIR/$first-first"
+        mkdir -p "$run_dir"
+        rm -f "$run_dir/sim.ghw" "$run_dir/sim.status"
+        io_first=false
+        if [ "$first" = io ]; then io_first=true; fi
+        sim_status=0
+        ghdl -r --std=08 --workdir="$WORK_DIR" tb_rv32_nvme_host_axi_mmio \
+            -gIO_IRQ=true -gBOTH_CQ_IRQ=true "-gACK_IO_FIRST=$io_first" \
+            --assert-level=error "--stop-time=$STOP_TIME" "--wave=$run_dir/sim.ghw" \
+            > "$run_dir/sim.log" 2>&1 || sim_status=$?
+        printf '%s\n' "$sim_status" > "$run_dir/sim.status"
+        [ "$sim_status" -eq 0 ] || exit "$sim_status"
+        test -s "$run_dir/sim.ghw" && awk -v first="$first" '
+            /RV32_NVME_BOTH_CQ_IRQ_/ {
+                sub(/^.*\(report note\): /, "")
+                if (seen == 0 && $0 == "RV32_NVME_BOTH_CQ_IRQ_OTHER_PENDING_PASS first=" first) seen++
+                else if (seen == 1 && $0 == "RV32_NVME_BOTH_CQ_IRQ_PASS commands=3 ar=48 r=48 aw=12 w=12 b=12") seen++
+                else bad = 1
+            }
+            END { exit (bad || seen != 2) }
+        ' "$run_dir/sim.log" || {
+            echo "STATUS: FAIL rv32-nvme-both-cq-irq ($first first)"
+            exit 1
+        }
+    done
+    echo "STATUS: PASS rv32-nvme-both-cq-irq orders=2 commands_per_order=3 firmware=mocked"
+    exit 0
+fi
+
 sim_status=0
 ghdl -r --std=08 --workdir="$WORK_DIR" tb_rv32_nvme_host_axi_mmio \
     "$@" --assert-level=error "--stop-time=$STOP_TIME" > "$WORK_DIR/sim.log" 2>&1 || sim_status=$?

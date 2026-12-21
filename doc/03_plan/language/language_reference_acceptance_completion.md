@@ -549,6 +549,50 @@ already differed from its historical pin. The host model supplied mailbox
 completions. Service firmware, NAND media, PS interrupt delivery and board
 execution require separate evidence.
 
+### RV32 NVMe simultaneous completion interrupts
+
+Both acknowledgement orders passed at candidate
+`8119f1d6a8c792cd6310b42e71f842af55f1409f`, based on release
+`5c6ab84bb060a8c62112b706e33e3ab91d85abdb`. The stock wrapper used GHDL 5.1.1
+mcode with GNAT 13.3.0 on Ubuntu x86-64 under WSL2.
+
+```sh
+NVME_BOTH_CQ_IRQ=1 sh scripts/fpga/ghdl_rv32_nvme_host_axi_mmio.shs
+```
+
+Each order verified the two admin setup commands, the I/O mailbox and its
+completion, and 48 accepted AR/R and 12 accepted AW/W/B handshakes per
+respective channel. The first CQ acknowledgement preserved the external
+IRQ. The final acknowledgement cleared it without reassertion. Both
+simulators ended at 3,545 ns and exited zero. The wrapper took 3.94 s with
+peak RSS of 190,200 KiB for analysis, elaboration, and both simulations.
+
+The retained GHW files also establish the individual `admin_irq_pending_q`
+and `io_irq_pending_q` values and their matching CQ head advances. The
+waveform verifier uses `ghwdump` to resolve the exact DUT signal names, then
+checks the bit transitions and external `irq_o` against the acknowledgement
+marker in each simulation log.
+
+| Time (ns) | I/O first, admin / I/O pending | Admin first, admin / I/O pending | External IRQ |
+| ---: | --- | --- | ---: |
+| 3,085 | `1 / 1` | `1 / 1` | 0, masked |
+| 3,125 | `1 / 1` | `1 / 1` | 1 |
+| 3,155 | `1 / 0` | `0 / 1` | 1 |
+| 3,185 | `0 / 0` | `0 / 0` | 0 |
+
+An isolated DUT mutation cleared both pending bits on the I/O CQ head write.
+The I/O-first case rejected it with exit 1 at 3,165 ns and reported
+`I/O acknowledgement cleared pending admin IRQ`. The production RTL remained
+unchanged. These results cover the RTL endpoint with modeled firmware.
+Service firmware, interrupt delivery on the board and physical timing remain
+separate acceptance claims.
+
+`C:/dev/wt/langref-probes/rv32-both-cq-8119` retains exact source, replay and
+mutation scripts, both logs and waveforms, and `verify-pending-wave.py` for
+offline waveform verification. The `pending-transitions.csv` SHA-256 is
+`4c479d9a4c19d7a27958064271282e3af301affc1f075e609861eeb536204246`.
+The receipt SHA-256 is
+`ec7524bde8db0094b9384772730aa1e13c6c713e11601d1d5d06fe0ac2999fed`.
 
 ### Linux RV32 GHDL analysis and conflicting-marker control
 
