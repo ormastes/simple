@@ -333,53 +333,6 @@ files, and the output hashes.
 | Replay script | `64aec37b2b7de0e60d400c2f823295bec6f4c33e70b9ea2557fcb059154577a0` |
 | Receipt | `b59634e4c19c1542f13bc862bd8c4d607b44528ec1e4842e2445ae2437456342` |
 
-### Linux RV32 NVMe host AXI opcode transport simulation
-
-At release source `b7532dfca73e9edc6208d749bccfdba41c97de0b`, the stock RV32
-NVMe host AXI/MMIO VHDL-2008 testbench passed all 256 opcode values in order
-on Ubuntu WSL2 Linux 6.18.58.1 x86_64 with GHDL 5.1.1 mcode and GNAT 13.3.0.
-Each iteration asserted that the firmware mailbox received the exact SQE
-command word `((0x5000 + opcode) << 16) | opcode`, preserving the CID and the
-opcode. It checked 16 DMA reads, four DMA writes, all four completion queue
-words including SQ head, SQ ID, CID and phase, and IRQ assertion and
-acknowledgement. It checked that the queue-configuration selector was inactive
-for each command.
-
-Opcode 0 (`DW0=0x50000000`) passed at 1015 ns and opcode 255
-(`DW0=0x50FF00FF`) at 194815 ns. The simulator emitted
-`RV32_NVME_OPCODE_SWEEP_PASS cases=256` and stopped at 194815 ns. The wrapper
-exited zero after 6.61 s wall time and used 190,324 KiB peak RSS for
-compilation, elaboration and simulation. The testbench models firmware and
-treats command values as opaque transport data. Real command semantics,
-firmware, board execution and physical latency require separate evidence.
-The J08 reduced-domain coverage projection has its own evidence.
-
-Copy the retained `replay.sh` to a fresh writable evidence directory and run
-it there. It extracts the exact release inputs, checks the GHDL binary and
-library inventory, and invokes the stock wrapper in that source directory.
-
-```sh
-NVME_OPCODE_SWEEP=1 sh scripts/fpga/ghdl_rv32_nvme_host_axi_mmio.shs
-```
-
-The local evidence directory `C:/dev/wt/langref-probes/rv32-host-axi-opcodes-b7532dfc`
-retains `receipt.sdn`, `replay.sh`, `inputs.txt`, `outputs.sha256`, `wrapper.log`,
-`run.time`, and the `sim.log` and `sim.ghw` under
-`source/build/ghdl/rv32_nvme_host_axi_mmio_opcode_sweep`. Independent review
-verified the three source blobs, GHDL binary and 95 library files, output
-hashes, and all 256 transport rows and their terminal marker.
-
-| Artifact | SHA-256 |
-| --- | --- |
-| Source archive | `ba3003039218f266cb4c84de0cb993830a380bfc3fe1aa6f4fb27883db5ed10e` |
-| GHDL binary | `64424554ed3736fb81ff5cebfb33971ca3689d9706450f93c7401048c45f2921` |
-| GHDL library inventory | `09dc1b280b21252e65b4fa679d7c50905873db7f68c81587e4b1aae9b96871e0` |
-| Simulation log | `2af3f69d8c0408d2cff0bf74933e9c9649981bf0d608bd9ef6b6d65428c3dbd4` |
-| Waveform, 2,848,082 bytes | `3e17353955ebcb09dbe5e63e3b75bbf8a2655f56df810097f85f7b68c43f306c` |
-| Output manifest | `4594d4ee46ef0d9895c62c51bfcea981832391e429bae0cba6d47bdeeea1258b` |
-| Replay script | `b8e3d7a5c84b20ae7efb40d2130c03fb1648cbb60eedd941d10520e89f91580c` |
-| Receipt | `324a3773d35449fd1bea6ce892370bc50d0b885f6c7849dfde54db4cd1d1c397` |
-
 ### Linux RV32 GHDL analysis and conflicting-marker control
 
 At release `f828c1b5db36e990b141d4c958571e755148852c`, GHDL 5.1.1

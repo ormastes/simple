@@ -1,4 +1,4 @@
-use os.services.vfs.direct_fat32_boot_reader.{_vfs_boot_mem_byte}
+use os.services.vfs.direct_fat32_boot_reader.{_vfs_boot_mem_byte, vfs_boot_direct_read_file_chain}
 use os.services.vfs.nvme_q35_lease_perf.{vfs_boot_nvme_shared_consumer_interface_reason}
 # Canonical NVMe boot runtime owner. This is the sole module that declares NvmeDriver, lease, and direct-adapter mutable state.
 # VFS Boot Initialization — module state and boot init functions
@@ -108,6 +108,17 @@ pub fn vfs_boot_root_read_file_bytes_once(driver: Fat32Core, path: text) -> [u8]
         log_raw_println("[vfs-root] open_failed path={path} err={open_result.unwrap_err()}")
         return []
     val handle = open_result.unwrap()
+    # Fast path: one DMA read per cluster into one packed buffer. The generic
+    # Fat32Core read allocates per sector and per cluster, and nothing frees
+    # those transients here: an 18MB font cost ~140MB of kernel heap.
+    val start_cluster = driver.open_file_start_cluster(handle)
+    val file_size = driver.open_file_size(handle)
+    if start_cluster >= 2u32 and file_size > 0 and file_size.to_u64() <= PURE_FAT32_FILE_READ_MAX:
+        val direct = vfs_boot_direct_read_file_chain(start_cluster, file_size)
+        if direct.len().to_i64() == file_size:
+            driver.close(handle)
+            log_raw_println("[vfs-root] read_ok path={path} bytes={direct.len()} direct=1")
+            return direct
     val read_result = driver.read(handle, PURE_FAT32_FILE_READ_MAX)
     driver.close(handle)
     if read_result.is_err():
@@ -217,16 +228,27 @@ fn nvme_boot_runtime_commit_system_fat32(adapter: NvmeBlockAdapter, lease: NvmeF
 fn nvme_boot_runtime_read_system_shared(lba: u64, count: u32, buf: SharedDmaBuffer) -> Result<bool, text>:
     g_nvme.read_shared_dma_in_namespace_on_queue(
         1u32, SIMPLEOS_NVME_SYSTEM_QUEUE_ID, lba, count, buf)
+var g_vfs_boot_dma_virt: u64 = 0u64
+var g_vfs_boot_dma_phys: u64 = 0u64
+var g_vfs_boot_dma_len: u64 = 0u64
+
 fn _vfs_boot_nvme_shared_dma(sector_size: u32) -> Result<SharedDmaBuffer, text>:
     val byte_len = if sector_size.to_u64() < 4096u64: 4096u64 else: sector_size.to_u64()
-    val dma = g_nvme.alloc_dma(byte_len)
-    if dma.is_err():
-        return Err(dma.unwrap_err())
-    val buf = dma.unwrap()
+    # One bounce buffer, reused: sector I/O is synchronous on this queue, and a
+    # fresh alloc_dma per sector was never freed (~4KiB leaked per sector,
+    # ~100MB per CJK font read; heap exhaustion 2026-12-21).
+    if g_vfs_boot_dma_len < byte_len:
+        val dma = g_nvme.alloc_dma(byte_len)
+        if dma.is_err():
+            return Err(dma.unwrap_err())
+        val buf = dma.unwrap()
+        g_vfs_boot_dma_virt = buf.virt
+        g_vfs_boot_dma_phys = buf.phys
+        g_vfs_boot_dma_len = byte_len
     Ok(SharedDmaBuffer(
-        cpu_virt_addr: buf.virt,
-        host_phys_addr: buf.phys,
-        device_addr: buf.phys,
+        cpu_virt_addr: g_vfs_boot_dma_virt,
+        host_phys_addr: g_vfs_boot_dma_phys,
+        device_addr: g_vfs_boot_dma_phys,
         byte_len: byte_len,
         cache_policy: DmaCachePolicy.Coherent,
         owner: DmaOwner(task_id: 0u64, bdf_bus: 0u8, bdf_device: 0u8, bdf_function: 0u8),

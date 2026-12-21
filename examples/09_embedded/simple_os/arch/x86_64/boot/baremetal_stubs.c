@@ -790,6 +790,17 @@ void *malloc(size_t sz)
         serial_put_hex((uint64_t)_heap_off);
         serial_puts("\r\n");
     }
+    /* One line per 32MiB of heap growth so serial shows WHICH phase grew it
+     * (small-alloc growth never trips the large-alloc trace above). */
+    static uint64_t next_mark = 0x2000000;
+    if ((uint64_t)_heap_off >= next_mark) {
+        serial_puts("[heap] mark off=");
+        serial_put_hex((uint64_t)_heap_off);
+        serial_puts(" caller=");
+        serial_put_hex((uint64_t)(uintptr_t)caller);
+        serial_puts("\r\n");
+        while (next_mark <= (uint64_t)_heap_off) next_mark += 0x2000000;
+    }
     return p;
 }
 
@@ -10246,6 +10257,18 @@ RuntimeValue rt_array_copy(RuntimeValue arr)
 
 /* Internal helper for baremetal C code that still expects the mutated array
  * handle back after append. The exported ABI below returns a status byte. */
+/* A push that cannot grow must not drop the element silently: the caller
+ * would read back a short array (truncated fonts, lost writes). */
+static void _rt_array_push_grow_failed(RuntimeArray *a, uint64_t want)
+{
+    serial_puts("[PANIC] array push grow failed len=");
+    serial_put_hex((uint64_t)a->len);
+    serial_puts(" want=");
+    serial_put_hex(want);
+    serial_puts("\r\n");
+    for(;;) outb(0xF4, 0);
+}
+
 static RuntimeValue rt_array_push_handle(RuntimeValue arr, RuntimeValue val)
 {
     RuntimeArray *a = runtime_array_from_abi(arr);
@@ -10264,7 +10287,7 @@ static RuntimeValue rt_array_push_handle(RuntimeValue arr, RuntimeValue val)
                 /* Storage is inline in the RuntimeArray allocation and cannot be
                  * grown in place, so copy out. */
                 new_data = (uint8_t *)malloc((size_t)new_cap);
-                if (!new_data) return ENCODE_PTR(a);
+                if (!new_data) _rt_array_push_grow_failed(a, (uint64_t)new_cap);
                 for (uint32_t i = 0; i < a->len; i++) new_data[i] = data[i];
             } else {
                 /* Reallocate through the unique auxiliary-storage owner.
@@ -10275,7 +10298,7 @@ static RuntimeValue rt_array_push_handle(RuntimeValue arr, RuntimeValue val)
                  * _reset_font_atlas (font_renderer.spl). */
                 new_data = (uint8_t *)simpleos_heap_realloc_last(
                     data, (size_t)old_cap, (size_t)new_cap);
-                if (!new_data) return ENCODE_PTR(a);
+                if (!new_data) _rt_array_push_grow_failed(a, (uint64_t)new_cap);
             }
             a->items = (RuntimeValue *)new_data;
             a->cap = new_cap;
@@ -10310,7 +10333,7 @@ static RuntimeValue rt_array_push_handle(RuntimeValue arr, RuntimeValue val)
                 (size_t)new_cap * sizeof(RuntimeValue)
             );
         }
-        if (!new_items) return ENCODE_PTR(a); /* alloc failed, drop */
+        if (!new_items) _rt_array_push_grow_failed(a, (uint64_t)new_cap * sizeof(RuntimeValue));
         for (uint32_t i = a->len; i < new_cap; i++) new_items[i] = NIL_VALUE;
         a->items = new_items;
         a->cap = new_cap;
