@@ -504,7 +504,11 @@ function* treeFiles(root) {
         else insist(false, 'expected regular staged inventory path: ' + full);
     }
 }
-function runtimeIdentity(root, focus) {
+
+function queueSourcePath(name) {
+    return name.startsWith('src/runtime/') || (name.startsWith('src/lib/') && name.endsWith('.spl'));
+}
+function runtimeIdentity(root) {
     const selected = new Map();
     const validExtensions = new Set(['.a', '.lib', '.o', '.obj', '.dll', '.so', '.dylib']);
     for (const filename of treeFiles(root)) {
@@ -514,8 +518,6 @@ function runtimeIdentity(root, focus) {
         }
     }
     insist(selected.size > 0, 'hosted runtime inputs missing');
-    if (!focus) return selected;
-
     const receiptFile = path.join(root, 'hosted-runtime.env');
     insist(regular(receiptFile), 'missing frozen hosted runtime receipt');
     const fields = {};
@@ -551,31 +553,30 @@ function managed(args) {
     const focused = Object.hasOwn(FOCUS, scope);
     const producer = fs.realpathSync(process.execPath);
     const source = fs.realpathSync(process.cwd());
+    insist(/^[0-9a-f]{40}$/.test(args.sourceCommit ?? '') && /^[0-9a-f]{64}$/.test(args.compilerSha256 ?? ''),
+        'missing or invalid admitted source or compiler identity');
     const inputs = { compiler, runner, manifest_writer: writer, template, node: producer, script: SCRIPT, fixture: FIXTURE, git_input_verifier: 'scripts/check/git-input-verifier.cjs' };
     if (focused) {
         insist(args.resultsRoot && statIfPresent(args.resultsRoot)?.isDirectory(), 'expected existing focused results root');
-        insist(args.sourceCommit && args.compilerSha256, 'missing admitted source or compiler identity');
         inputs.guard = GUARD;
     }
+    const git = gitVerifier.resolveExecutable('git');
+    const gitSha256 = gitVerifier.sha256File(git);
     const roots = args['linux-delegated-cgroup'];
     let capacity;
-    let capacitySource;
     if (roots !== undefined) {
         // The policy helper belongs to the manager checkout, never to the worker inventory.
-        const git = gitVerifier.resolveExecutable('git');
-        capacitySource = args.sourceCommit ?? checked([git, '--no-replace-objects', 'rev-parse', '--verify', 'HEAD'],
-            { env: gitVerifier.gitEnvironment(), encoding: 'utf8' }).stdout.trim();
         gitVerifier.verifyGitInputs({
-            checkout: source, revision: capacitySource, inventory: [SCRIPT, inputs.git_input_verifier, CAPACITY_HELPER],
-            git, gitSha256: gitVerifier.sha256File(git), requireHead: true,
+            checkout: source, revision: args.sourceCommit, inventory: [SCRIPT, inputs.git_input_verifier, CAPACITY_HELPER],
+            git, gitSha256, requireHead: true,
         });
         inputs.capacity_helper = path.join(source, CAPACITY_HELPER);
     }
     const hashes = {};
     for (const [name, filename] of Object.entries(inputs)) hashes[name + '_sha256'] = gitVerifier.sha256File(filename);
     if (roots !== undefined) capacity = require(inputs.capacity_helper).delegatedCapacity(roots);
-    if (focused) insist(hashes.compiler_sha256 === args.compilerSha256, 'wrong admitted compiler');
-    const runtime = runtimeIdentity(runtimeRoot, focused);
+    insist(hashes.compiler_sha256 === args.compilerSha256, 'wrong admitted compiler');
+    const runtime = runtimeIdentity(runtimeRoot);
     fs.mkdirSync('build', { recursive: true });
     const lane = fs.realpathSync(fs.mkdtempSync(path.join('build', 'queue-incremental.')));
     console.log('Queue evidence at ' + lane);
@@ -592,22 +593,21 @@ function managed(args) {
         fs.copyFileSync(filename, dest, fs.constants.COPYFILE_EXCL);
     }
     insist(regular('src/lib/io_runtime.spl'), 'missing standard library');
-    const libs = [...treeFiles('src/lib')].filter(filename => filename.endsWith('.spl'));
-    for (const filename of [SCRIPT, FIXTURE, inputs.git_input_verifier, ...EXTERNAL_HEADERS, ...libs, ...treeFiles('src/runtime')]) {
+    const sources = [...treeFiles('src/lib'), ...treeFiles('src/runtime')].map(forward).filter(queueSourcePath);
+    for (const filename of [SCRIPT, FIXTURE, inputs.git_input_verifier, ...EXTERNAL_HEADERS, ...sources]) {
         stageFile(filename, filename);
     }
     if (focused) {
         for (const filename of [GUARD, ...(scope === 'focused-api' ? API_INPUTS : [])]) {
             stageFile(filename, filename);
         }
-        const git = gitVerifier.resolveExecutable('git');
-        const inventory = [...treeFiles(stage)].map(filename => forward(path.relative(stage, filename)));
-        gitVerifier.verifyGitInputs({
-            checkout: source, revision: args.sourceCommit, stage, inventory, git,
-            gitSha256: gitVerifier.sha256File(git), requireHead: true,
-        });
-        focusedGuard(stage, scope, '--prepare');
     }
+    const inventory = [...treeFiles(stage)].map(filename => forward(path.relative(stage, filename)));
+    gitVerifier.verifyGitInputs({
+        checkout: source, revision: args.sourceCommit, stage, inventory, git, gitSha256, requireHead: true,
+        requiredPath: queueSourcePath,
+    });
+    if (focused) focusedGuard(stage, scope, '--prepare');
     stageFile(compiler, CLI);
     for (const [name, relative] of [['compiler', CLI], ['script', SCRIPT], ['fixture', FIXTURE]]) {
         insist(gitVerifier.sha256File(path.join(stage, relative)) === hashes[name + '_sha256'],
@@ -669,9 +669,10 @@ function managed(args) {
             : 'PASS NVMe queue constructors, command bounds, imports and re-exports');
     } else {
         if (capacity) Object.assign(hashes, capacity.receipt(state, hashes.manifest_sha256),
-            { capacity_source_commit: capacitySource });
+            { capacity_source_commit: args.sourceCommit });
         writeSdn(path.join(lane, 'identity.sdn'), {
             format: 'typed-queue-incremental-v1', ...(scope === IMPORTED ? { case: scope } : {}),
+            source_commit: args.sourceCommit, hosted_receipt_sha256: runtime.get('hosted-runtime.env'),
             ...hashes, bundle_sha256: record[12], receipt_sha256: gitVerifier.sha256File(receiptName),
         });
         console.log('PASS managed incremental typed queue' + (scope === IMPORTED ? ' imported-api' : ''));
@@ -705,12 +706,12 @@ function main(argv) {
     }
     insist(/^[1-9][0-9]*$/.test(args['memory-bytes'] ?? ''), 'expected positive --memory-bytes');
     args.memoryBytes = args['memory-bytes'];
+    args.compilerSha256 = args['compiler-sha256'];
+    args.sourceCommit = args['source-commit'];
     if (Object.hasOwn(FOCUS, scope)) {
         args.resultsRoot = args['results-root'] ? path.resolve(args['results-root']) : undefined;
-        args.compilerSha256 = args['compiler-sha256'];
-        args.sourceCommit = args['source-commit'];
-        process.chdir(path.resolve(__dirname, '../..'));
     }
+    process.chdir(path.resolve(__dirname, '../..'));
     managed(args);
 }
 

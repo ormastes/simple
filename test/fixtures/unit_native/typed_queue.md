@@ -88,14 +88,16 @@ This test covers the parser cache and nominal cast targets.
 
 ### Managed native incremental gate
 
-Run from a full checkout with the same admitted CLI and matching worker
-inputs. The manifest writer pins the Node executable as the job producer. The
-[worker](../../../src/app/bootstrap_builder/worker.spl) owns the workspace
-and caches for one attempt.
+Run from a full checkout at the admitted full CLI's source commit. Use the
+CLI digest from the resolver receipt and the matching runtime directory with
+its frozen `hosted-runtime.env` authority. The manifest writer pins Node as
+the job producer. The [worker](../../../src/app/bootstrap_builder/worker.spl)
+owns the workspace and caches for one attempt.
 
 ```sh
 node scripts/check/check-typed-queue-incremental.cjs \
-  --compiler "$candidate" --runner "$simple_build_runner" \
+  --source-commit "$(git rev-parse HEAD)" --compiler "$candidate" \
+  --compiler-sha256 "$cli_digest" --runner "$simple_build_runner" \
   --writer "$manifest_writer" --template "$worker_template" \
   --runtime "$runtime_bundle" --memory-bytes "$memory_bytes"
 ```
