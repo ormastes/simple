@@ -1,15 +1,41 @@
 # Typed queue acceptance
 
-Run from the repository root with `SIMPLE_BIN` pointing to the full candidate CLI.
-
 ```sh
 sh scripts/check/check-typed-queue.shs --self-test
-SIMPLE_BIN="$candidate" sh scripts/check/check-typed-queue.shs
-SIMPLE_BIN="$candidate" sh scripts/check/check-typed-queue.shs --api
 ```
 
-The self-test checks fixture generation and the diagnostic matcher. The default
-matrix checks same-file suffixes and constructors. The API matrix stages the
+The self-test checks fixture generation and the diagnostic matcher.
+
+## Managed native qualification
+
+From a clean checkout, use the resolver receipt for an admitted producer
+(Phase 3 or 4) and the Phase 4 or later full CLI it supplied. Use the producer
+commit and SHA-256 for the producer fields. Use the full CLI's SHA-256 for
+`--cli-digest`. Its source commit must match the checkout's HEAD.
+
+Supply the matching SPipe build runner, canonical manifest writer, readable
+worker template, verified core runtime bundle directory and approved task
+memory limit in bytes. The adapter needs Node.js 20 or later and uses zip
+and unzip on Linux or System32 tar.exe on Windows.
+
+```sh
+TYPED_QUEUE_RUNNER="$simple_build_runner" TYPED_QUEUE_WRITER="$manifest_writer" \
+  TYPED_QUEUE_TEMPLATE="$worker_template" TYPED_QUEUE_RUNTIME="$runtime_bundle" \
+  TYPED_QUEUE_MEMORY_BYTES="$memory_bytes" \
+  sh scripts/check/run-whole-test-lanes.shs --lane typed-queue --mode native \
+    --compiler "$candidate" --cli-digest "$cli_digest" \
+    --source-commit "$(git rev-parse HEAD)" --compiler-source-commit "$compiler_source_commit" \
+    --producer-phase "$producer_phase" --producer-digest "$producer_digest" \
+    --producer-source-commit "$producer_source_commit" --results-dir "$results_dir"
+```
+
+The lane disables stub fallback and runs both LLVM file-to-object matrices.
+It invokes the API matrix with `--api` internally. The optional
+`TYPED_QUEUE_LINUX_DELEGATED_CGROUP` selects an existing admitted delegated
+directory on Linux. The optional `--results-dir` override keeps both
+matrices' logs and SDN receipts under `$results_dir`.
+
+The local matrix checks same-file suffixes and constructors. The API matrix stages the
 [firmware module](../../../examples/09_embedded/simpleos_nvme_fw/fw/nvme_queue_config.spl)
 and its dependencies as separate files. It runs [one client](queue_client.spl)
 with a direct selective import, then through [a re-export](queue_exports.spl).
@@ -62,11 +88,8 @@ This test covers the parser cache and nominal cast targets.
 
 ### Managed native incremental gate
 
-Use Node.js 20 or newer from a full checkout. The adapter uses zip and unzip
-on Linux and System32 tar.exe on Windows. Supply the admitted pure-Simple
-CLI, matching `simple_build_runner`, canonical manifest writer, local worker
-template, hosted core runtime bundle directory and approved task memory limit
-in bytes. The writer pins the Node executable as the job producer. The
+Run from a full checkout with the same admitted CLI and matching worker
+inputs. The manifest writer pins the Node executable as the job producer. The
 [worker](../../../src/app/bootstrap_builder/worker.spl) owns the workspace
 and caches for one attempt.
 
