@@ -54,7 +54,7 @@
   - `test/02_integration/app/test_runner/interpreter_mcdc_manifest_reproducer_spec.spl`: **3/3 PASS (`exit 0`)**
   - `test/02_integration/app/test_runner/interpreter_mcdc_manifest_prevention_spec.spl`: **6/6 PASS (`exit 0`)**
   - `test/02_integration/app/test_runner/interpreter_mcdc_manifest_acceptance.spl` (with `SIMPLE_MCDC_TEST_RUNNER` + `SIMPLE_MCDC_TEST_RUNNER_SHA256` pinned to `f9e2a738...`): **4/4 PASS (`exit 0`)** (`on` pass/fail + `dynamic` pass/fail).
-- Closure status: kept `verification_pending`. `w3_mcdc_acceptance_spec` requires `execution=stage2_4_cli` (the acceptance spec explicitly disclaims seed fallback as admission), and historical fail receipt `w3a_20261219_mcdc_accept_s2_timeout` (`stage=stage2`, `result=fail`) remains active under `tracking_acceptance_policy.md` §2 Step 5 (`refused_contradictory_failure`).
+- Closure status: kept `verification_pending`. `w3_mcdc_acceptance_spec` requires `execution=stage2_4_cli` (the acceptance spec explicitly disclaims seed fallback as admission), and historical fail receipt `w3a_20261219_mcdc_accept_s2_timeout` (`stage=stage2`, `result=fail`) remains active under `tracking_acceptance_policy.md` §2 Step 5 (`refused_contradictory_failure`). The seed diagnostic run above is intentionally **NOT** recorded in `bug_acceptance_receipts` so it cannot satisfy `w3_mcdc_acceptance_spec`.
 
 ### 4. `windows_core_http_client_unavailable_2026_10_27`
 
