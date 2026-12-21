@@ -1,6 +1,6 @@
 # TODO 652 — Admit Metal MSL ProcessingIR and Drawing Readback on macOS
 
-- Status: open / native row blocked on the current Linux host.
+- Status: VERIFICATION_PENDING (2026-12-20 mac-vp-sync: portable Metal contracts 19/19 PASS; awaiting macOS aarch64 Stage-3 `--build/--verify metal` + readback receipt in Wave 2; previously: open / native row blocked on the current Linux host.)
 - Target host/hardware: physical Apple Silicon or Intel Mac running macOS with
   a Metal compute-capable GPU. Virtual, CPU-mirror, emulator, and Linux evidence
   cannot satisfy this row.

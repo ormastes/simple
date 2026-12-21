@@ -1,4 +1,6 @@
 use std.nogc_sync_mut.io.file_text_session.{FileTextSession, file_default_text_codec, file_session_encode, file_session_decode}
+use std.nogc_sync_mut.io.text_session.{TEXT_SESSION_BYTE_LIMIT}
+use std.common.string_core.{str_len, text_validate_utf8}
 use std.io.types.{FileMode}
 use std.nogc_sync_mut.io.external_file.{external_file_read_bytes_at}
 
@@ -32,6 +34,7 @@ use std.nogc_sync_mut.fs.host_path.{host_path_native}
 use std.nogc_sync_mut.sffi.file_bytes.{file_write_bytes_tagged_native}
 use std.nogc_sync_mut.sffi.cli_args.{cli_arg_count, cli_arg_at}
 use std.nogc_sync_mut.sffi.host_target_code.{compiled_host_arch_v1}
+use std.nogc_sync_mut.sffi.host_heap.{is_interpreter_runtime}
 # Path-free runtime primitives (hash, clocks, sleep, env reads) live in
 # std.nogc_sync_mut.rt_prims; re-exported below so importers are unchanged.
 use std.nogc_sync_mut.rt_prims.{env_get, env_get_opt, time_now_unix_micros, thread_sleep, time_now_monotonic_ms, hash_text}
@@ -228,7 +231,52 @@ pub fn file_read_nullable(path: text) -> text?:
         case Ok(content): Some(content)
         case Err(_): None
 
+# Cached runtime-mode flag for file_read_result fast path:
+# 0 = unprobed, 1 = compiled native/JIT (rt_file_read_text preserves \r and
+# text_validate_utf8 runs real UTF-8 validation), 2 = interpreter (where
+# rt_file_read_text strips \r and must stay on FileTextSession).
+var _file_read_fast_mode: i64 = 0
+
+fn _file_read_can_use_fast_path() -> bool:
+    if _file_read_fast_mode == 0:
+        _file_read_fast_mode = if is_interpreter_runtime(): 2 else: 1
+    _file_read_fast_mode == 1
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _file_read_fast_utf8_v1", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn _file_read_fast_utf8_v1(path: text) -> text?:
+    if not _file_read_can_use_fast_path():
+        return None
+    val native_path = host_path_native(path)
+    var dir_flag = false
+    var char_dev = false
+    var size: i64 = -1
+    var raw_ok = false
+    var content: text = ""
+    unsafe(capabilities: [ffi]):
+        val raw_dir = rt_dir_exists(native_path)
+        if raw_dir != nil:
+            dir_flag = raw_dir
+        if not dir_flag:
+            char_dev = rt_file_is_char_device(native_path)
+        if not dir_flag and not char_dev:
+            size = rt_file_size(native_path)
+            if size > 0 and size <= TEXT_SESSION_BYTE_LIMIT:
+                val raw = rt_file_read_text(native_path)
+                if raw != nil:
+                    content = raw ?? ""
+                    raw_ok = true
+    if not raw_ok:
+        return None
+    if str_len(content) > TEXT_SESSION_BYTE_LIMIT:
+        return None
+    if not text_validate_utf8(content):
+        return None
+    Some(content)
+
 pub fn file_read_result(path: text) -> Result<text, text>:
+    match _file_read_fast_utf8_v1(path):
+        case Some(content): return Ok(content)
+        case None: ()
     val codec = match file_default_text_codec():
         case Ok(item): item
         case Err(error): return Err(io_text_error_message(error))
@@ -569,7 +617,7 @@ pub fn get_args() -> [text]:
         sys_get_args() ?? []
 
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in exit", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
-pub fn exit(code: i64):
+pub fn exit(code: i64) -> ():
     unsafe(capabilities: [ffi]):
         rt_exit(code)
 

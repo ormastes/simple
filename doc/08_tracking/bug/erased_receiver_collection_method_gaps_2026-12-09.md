@@ -1,6 +1,8 @@
 # Erased receiver: collection methods still wrong on compiled lanes
 
-Status: FIXED 2026-12-11 (items 1-5 closed), P1 (db row `BUG-ERASED-RECEIVER-COLLECTION-METHOD-GAPS-20261209`).
+Status: CLOSED (P1)
+Prior Status: FIXED 2026-12-11 (items 1-5 closed), P1 (db row `BUG-ERASED-RECEIVER-COLLECTION-METHOD-GAPS-20261209`).
+Closed 2026-12-21 on tip-rebuilt Rust seed (`b85c5cfd21cb5af6d010806dcedfbfe85bd34b2d4868b7bc4d04e74952c36d6e`, `doc/08_tracking/evidence/wave_e1_jit_vp_closures_2026-12-21.md`). Phase 0 Cargo `erased_receiver_owner_dispatch` 10/10 PASS; all 4 documented live cases strict Cranelift JIT (`jit=true`) == interpreter (`jit=false`); `text_method_erased_receiver_parity_spec.spl` 27/27 PASS and `erased_receiver_index_of_bind_spec.spl` 3/3 PASS. (`field_index_erased_receiver_spec.spl` failed 0/1 due to unrelated `--threads 1` worker-pool refusal in its `native-build` harness.)
 Found 2026-12-09 next to the fixes in
 `erased_receiver_class_get_routed_to_rt_get_2026-12-09.md` and
 `compiled_compound_add_assign_untyped_rhs_tagged_2026-12-09.md`. All three

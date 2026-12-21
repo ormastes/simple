@@ -1,3 +1,15 @@
 # SimpleOS Embedded Examples (`examples/09_embedded/simple_os/`)
 
-> **Development moved to [ormastes/simple-os](https://github.com/ormastes/simple-os).** This directory contains the Phase 1 transition snapshot from `release/1.0.0` at [`e4b3a8fa0fbc2dae61c081ce1db44860a0d17571`](https://github.com/ormastes/simple/tree/e4b3a8fa0fbc2dae61c081ce1db44860a0d17571/examples/09_embedded/simple_os) (destination baseline [`6058f1ef9e01d8d7655c14099f15d067ac6d551b`](https://github.com/ormastes/simple-os/commit/6058f1ef9e01d8d7655c14099f15d067ac6d551b), PR `#1`, mapped to `examples/simple_os/`). Please send changes and report new issues in [ormastes/simple-os/issues](https://github.com/ormastes/simple-os/issues). For handoff provenance and Phase 2 removal gates, see [repo_split_phase1_remaining_handoff_2026-12-16.sdn](../../../doc/03_plan/infra/ecosystem_presentation/repo_split_phase1_remaining_handoff_2026-12-16.sdn). Build and installation instructions are in the [destination README](https://github.com/ormastes/simple-os/blob/main/README.md).
+# SimpleOS Embedded Examples (`examples/09_embedded/simple_os/`)
+
+> [!NOTE]
+> **This directory moved to [ormastes/simple-os](https://github.com/ormastes/simple-os).** It is a frozen Phase 1 transition snapshot kept so `ormastes/simple` keeps building; make changes in the destination repository.
+
+| | |
+|---|---|
+| Repository | [simple-os/examples/simple_os](https://github.com/ormastes/simple-os/tree/main/examples/simple_os) (mapped to `examples/simple_os/`) |
+| Build & install | [destination README](https://github.com/ormastes/simple-os/blob/main/README.md) (build and installation) |
+| Issues & tracking | [destination SDN trackers](https://github.com/ormastes/simple-os/blob/main/doc/08_tracking/README.md) |
+| Snapshot | [`e4b3a8fa0fb`](https://github.com/ormastes/simple/tree/e4b3a8fa0fbc2dae61c081ce1db44860a0d17571/examples/09_embedded/simple_os) (e4b3a8fa0fbc2dae61c081ce1db44860a0d17571), taken from `release/1.0.0` |
+| Destination baseline | [`6058f1ef9e0`](https://github.com/ormastes/simple-os/commit/6058f1ef9e01d8d7655c14099f15d067ac6d551b) (6058f1ef9e01d8d7655c14099f15d067ac6d551b), PR #1 |
+| Handoff & removal gates | [repo_split_phase1_remaining_handoff_2026-12-16.sdn](../../../doc/03_plan/infra/ecosystem_presentation/repo_split_phase1_remaining_handoff_2026-12-16.sdn) |

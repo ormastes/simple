@@ -1,0 +1,113 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# Reproducer spec for stage3_native_build_heap_corruption_c0000374_2026_11_08
+
+Exercises the exact `Option<struct>` transient-scope miss/hit shape that caused
+native-build heap corruption (STATUS_HEAP_CORRUPTION 0xC0000374) in
+`hir_cache_load` (`src/compiler/80.driver/driver_hir_cache.spl`):
+when `hir_cache_load_in_owned_scope` returned `None` inside an active transient
+scope, returning the scope-allocated `Option<struct>` `None` box after
+`transient_scope_end()` handed `hir_cache_load_parsed_v1` a dangling pointer.
+
+This spec drives both:
+1. The real `hir_cache_load` / `hir_cache_load_parsed_v1` cold-miss path
+   against an empty isolated cache directory.
+2. The `scoped_nil_green` `Option<struct>` transient-scope miss/hit contract
+   matching `test/fixtures/compiler/transient_scope_option_struct_nil/`.
+"""
+use std.spec.{describe, it, expect, fail}
+use std.io_runtime.{dir_create_all, dir_remove_all, env_get_opt}
+use std.nogc_sync_mut.io.env_ops.{env_set}
+use std.nogc_sync_mut.env.variables.{env_unset}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir_raw}
+use std.nogc_sync_mut.sffi.transient.{transient_scope_begin, transient_scope_pause, transient_scope_end, transient_promote}
+use std.nogc_sync_mut.sffi.runtime.{transient_array_scope_state_v1}
+use compiler.driver.driver_hir_cache.{hir_cache_load, hir_cache_load_parsed_v1}
+
+struct ScopedProbeBox:
+    v: i64
+    path: text
+
+fn _restore_env(name: text, prev: text?):
+    if prev.is_none():
+        env_unset(name)
+    else:
+        env_set(name, prev.unwrap())
+
+fn _probe_load_in_scope(hit: bool) -> ScopedProbeBox?:
+    val p = "probe/" + "path.spl"
+    if not hit:
+        return None
+    Some(ScopedProbeBox(v: 42, path: p))
+
+fn _probe_load_scoped(want_hit: bool) -> ScopedProbeBox?:
+    if not transient_scope_begin():
+        return None
+    val decoded = _probe_load_in_scope(want_hit)
+    val paused = transient_scope_pause()
+    val hit = decoded.is_some()
+    var promoted = true
+    if paused and hit:
+        promoted = transient_promote(decoded)
+    val ended = transient_scope_end()
+    if not paused or not promoted or not ended:
+        panic("scope ownership failed")
+    if not hit:
+        return None
+    decoded
+
+fn _probe_load_parsed(want_hit: bool, source_path: text) -> ScopedProbeBox?:
+    val loaded = _probe_load_scoped(want_hit)
+    if source_path == "" or loaded.is_none():
+        return loaded
+    var m = loaded.unwrap()
+    m.path = source_path
+    Some(m)
+
+describe "HIR cache transient-scope nil reproducer (c0000374)":
+    it "returns None cleanly on cold hir_cache_load and hir_cache_load_parsed_v1 misses":
+        val root = secure_temp_dir_raw(".", ".hir-scoped-nil-")
+        if root == "":
+            fail("could not create temp directory")
+            return
+        val cache_dir = root + "/empty_hir"
+        expect(dir_create_all(cache_dir)).to_equal(true)
+
+        val prev_hir = env_get_opt("SIMPLE_HIR_CACHE")
+        val prev_dir = env_get_opt("SIMPLE_HIR_CACHE_DIR")
+        val prev_fe = env_get_opt("SIMPLE_FRONTEND_CACHE")
+        val prev_scope = env_get_opt("SIMPLE_FRONTEND_CACHE_SCOPE")
+        env_set("SIMPLE_HIR_CACHE", "1")
+        env_set("SIMPLE_HIR_CACHE_DIR", cache_dir)
+        env_set("SIMPLE_FRONTEND_CACHE", "0")
+        env_set("SIMPLE_FRONTEND_CACHE_SCOPE", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+
+        val miss_key = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        val binding = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        val raw_miss = hir_cache_load(miss_key, binding, "src/missing_probe.spl")
+        val parsed_miss = hir_cache_load_parsed_v1(miss_key, binding, "src/missing_probe.spl")
+
+        _restore_env("SIMPLE_HIR_CACHE", prev_hir)
+        _restore_env("SIMPLE_HIR_CACHE_DIR", prev_dir)
+        _restore_env("SIMPLE_FRONTEND_CACHE", prev_fe)
+        _restore_env("SIMPLE_FRONTEND_CACHE_SCOPE", prev_scope)
+        val _gone = dir_remove_all(root)
+
+        expect(raw_miss.is_none()).to_equal(true)
+        expect(parsed_miss.is_none()).to_equal(true)
+        expect(transient_array_scope_state_v1()).to_equal(0)
+
+    it "keeps miss as None and hit as promoted mutable struct across transient scopes":
+        var i = 0
+        while i < 8:
+            val miss = _probe_load_parsed(false, "miss_{i}.spl")
+            expect(miss.is_none()).to_equal(true)
+            expect(transient_array_scope_state_v1()).to_equal(0)
+
+            val hit = _probe_load_parsed(true, "hit_{i}.spl")
+            expect(hit.is_some()).to_equal(true)
+            if hit.is_some():
+                expect(hit.unwrap().v).to_equal(42)
+                expect(hit.unwrap().path).to_equal("hit_{i}.spl")
+            expect(transient_array_scope_state_v1()).to_equal(0)
+            i = i + 1

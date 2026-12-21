@@ -1168,6 +1168,36 @@ static int _is_heap_string_val(RuntimeValue v)
 extern char _kernel_start[];
 extern char _kernel_end[];
 
+/* Ring-0 syscall caller detection (simpleos_x86_64_wm_ipc_port_error14).
+ * The in-kernel desktop shell/WM issues `syscall` from ring 0 with name
+ * buffers on the kernel heap; the user copy-in path rejects those as -EFAULT.
+ * syscall_entry.s publishes the caller RIP in _kernel_syscall_caller_rip only
+ * while a syscall is being dispatched; a RIP inside the kernel TEXT window is
+ * ring 0 by the same rule the trampoline uses to pick jmp vs sysretq. */
+extern uint64_t _kernel_syscall_caller_rip __attribute__((weak));
+extern char _kernel_text_end[] __attribute__((weak));
+
+int64_t rt_x86_syscall_caller_is_kernel(void)
+{
+    if (&_kernel_syscall_caller_rip == 0) return 0;
+    uint64_t rip = _kernel_syscall_caller_rip;
+    if (rip == 0) return 0;
+    uint64_t lo = (uint64_t)(uintptr_t)_kernel_start;
+    if (lo == 0) lo = 0x100000ULL;
+    uint64_t hi = (uint64_t)(uintptr_t)_kernel_text_end;
+    if (hi == 0) hi = (uint64_t)(uintptr_t)_kernel_end;
+    return (rip >= lo && rip < hi) ? 1 : 0;
+}
+
+/* Read one byte of a ring-0 caller's buffer. Returns the byte (0..255), or
+ * -14 (-EFAULT) when the current syscall did not come from ring 0 or the
+ * address is null — a ring-3 caller can never use this to read kernel memory. */
+int64_t rt_x86_kernel_caller_read_byte(uint64_t addr)
+{
+    if (addr == 0 || !rt_x86_syscall_caller_is_kernel()) return -14;
+    return (int64_t)*(volatile const uint8_t *)(uintptr_t)addr;
+}
+
 static int _is_valid_raw_cstr_val(RuntimeValue v)
 {
     int64_t sv = (int64_t)v;
@@ -10094,6 +10124,40 @@ RuntimeValue rt_array_new(RuntimeValue cap_val)
     return ENCODE_PTR(a);
 }
 
+/* rt_array_copy: value-semantics copy of an array (codegen's
+ * spl_copy_container_* helpers call it for `var x = s`, typed `val xs: [T] =
+ * s.field`, and struct values placed into array literals). Until 2026-12-21
+ * x86_64 had no definition and the kernel build fabricated a `return 0` stub,
+ * so every such copy produced an EMPTY array: the desktop WM composition lost
+ * all its batches/commands and production readiness failed
+ * (simpleos_x86_64_desktop_draw_ir_rejected_2026-12-20). Shallow element copy,
+ * storage layout (BYTE_PACKED bytes vs 8-byte slots) and gc_flags preserved,
+ * like the hosted runtime and the arm64 port. Non-arrays pass through. */
+RuntimeValue rt_array_copy(RuntimeValue arr)
+{
+    RuntimeArray *src = runtime_array_from_abi(arr);
+    if (!src) return arr;
+    uint64_t len = src->len;
+    if (len > src->cap || len > 0x100000ULL) return arr;
+    int packed = (src->hdr.gc_flags & BYTE_PACKED) != 0;
+    uint64_t cap = len ? len : 1;
+    size_t payload = packed ? (size_t)cap : (size_t)cap * sizeof(RuntimeValue);
+    size_t bytes = sizeof(RuntimeArray) + payload;
+    RuntimeArray *dst = (RuntimeArray *)malloc(bytes);
+    if (!dst) return NIL_VALUE;
+    dst->hdr = src->hdr;
+    dst->hdr.size = (uint32_t)bytes;
+    dst->len = len;
+    dst->cap = cap;
+    dst->items = runtime_array_inline_items(dst);
+    const uint8_t *from = (const uint8_t *)runtime_array_items(src);
+    uint8_t *to = (uint8_t *)dst->items;
+    size_t n = packed ? (size_t)len : (size_t)len * sizeof(RuntimeValue);
+    for (size_t i = 0; i < n; i++) to[i] = from[i];
+    if (!packed && len == 0) dst->items[0] = NIL_VALUE;
+    return ENCODE_PTR(dst);
+}
+
 /* Internal helper for baremetal C code that still expects the mutated array
  * handle back after append. The exported ABI below returns a status byte. */
 static RuntimeValue rt_array_push_handle(RuntimeValue arr, RuntimeValue val)
@@ -14067,7 +14131,10 @@ RuntimeValue rt_map_for_each(RuntimeValue map, RuntimeValue callback)
 
 TRAP_STUB_RET(rt_file_read, 1)
 TRAP_STUB_RET(rt_file_write, 2)
-TRAP_STUB_RET(rt_file_exists, 1)
+/* Weak: on the desktop link rt_extras.c NOP1(rt_file_exists) (always false)
+ * wins; this trap halted the desktop right after GPU negotiation. The
+ * gui_entry_desktop.spl VFS @export does NOT link (callers pass ptr,len). */
+__attribute__((weak)) TRAP_STUB_RET(rt_file_exists, 1)
 TRAP_STUB_RET(rt_file_delete, 1)
 TRAP_STUB_RET(rt_file_append, 2)
 TRAP_STUB_RET(rt_file_size, 1)
@@ -14503,7 +14570,6 @@ S2(rt_result_unwrap_or)
 
 S1(rt_weak_ref)
 S1(rt_weak_deref)
-S1(rt_closure_new)
 S2(rt_closure_call)
 S1(rt_closure_bind)
 
@@ -18158,6 +18224,24 @@ static inline void _bm_cpuid(uint32_t leaf, uint32_t *a, uint32_t *b,
                      : "a"(leaf), "c"(0));
 }
 
+/* CPUID with an explicit subleaf, one register per call (0=eax 1=ebx 2=ecx
+ * 3=edx). Called by src/os/kernel/arch/x86_64/topology.spl: the native C
+ * sidecar cannot bind named inline-asm operands, so CPUID lives here. */
+int64_t simpleos_x86_64_cpuid_reg_v1(int64_t leaf, int64_t subleaf, int64_t reg)
+{
+    uint32_t a, b, c, d;
+    __asm__ volatile("cpuid"
+                     : "=a"(a), "=b"(b), "=c"(c), "=d"(d)
+                     : "a"((uint32_t)leaf), "c"((uint32_t)subleaf));
+    switch (reg) {
+    case 0: return (int64_t)a;
+    case 1: return (int64_t)b;
+    case 2: return (int64_t)c;
+    case 3: return (int64_t)d;
+    default: return 0;
+    }
+}
+
 #ifndef SIMPLEOS_BM_TSC_PIT_MAX_POLLS
 #define SIMPLEOS_BM_TSC_PIT_MAX_POLLS 10000000ULL
 #endif
@@ -18903,3 +18987,23 @@ RuntimeValue rt_engine2d_simd_blend_const_span_u32(RuntimeValue dst, int64_t off
  * change nothing without also replacing rt_font_load_bytes with a real
  * TrueType loader -- a separate, much larger piece of work. Leaving it
  * unimplemented. */
+
+/* Port I/O for src/lib/nogc_async_mut_noalloc/baremetal/x86/io.spl (x86_64):
+ * the native C sidecar cannot bind inline-asm register operands, so the
+ * stdlib wrappers call these. width is 1, 2 or 4 bytes. Not rt_*: the kernel's
+ * rt_port_* surface keeps its single owner (src/os/kernel/arch/x86/port_io_owner.spl). */
+void simpleos_x86_64_port_out_v1(int64_t width, int64_t port, int64_t value)
+{
+    uint16_t p = (uint16_t)port;
+    if (width == 1) __asm__ volatile("outb %0, %1" : : "a"((uint8_t)value), "Nd"(p));
+    else if (width == 2) __asm__ volatile("outw %0, %1" : : "a"((uint16_t)value), "Nd"(p));
+    else __asm__ volatile("outl %0, %1" : : "a"((uint32_t)value), "Nd"(p));
+}
+
+int64_t simpleos_x86_64_port_in_v1(int64_t width, int64_t port)
+{
+    uint16_t p = (uint16_t)port;
+    if (width == 1) { uint8_t v; __asm__ volatile("inb %1, %0" : "=a"(v) : "Nd"(p)); return v; }
+    if (width == 2) { uint16_t v; __asm__ volatile("inw %1, %0" : "=a"(v) : "Nd"(p)); return v; }
+    uint32_t v; __asm__ volatile("inl %1, %0" : "=a"(v) : "Nd"(p)); return v;
+}

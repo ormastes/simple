@@ -35,8 +35,11 @@ TRUSTED_BUILD_MANIFEST="$ROOT_DIR/build/macos_gpu_2d_live_native/$BACKEND/truste
 SELECTED_DRIVER_PATH=""
 SELECTED_DRIVER_KIND="trusted-self-hosted-native-output"
 SPL_WINIT_LIB="$ROOT_DIR/build/sffi/libspl_winit.dylib"
-SIMPLE_RUNTIME_DYLIB="$ROOT_DIR/build/sffi/libsimple_runtime_wm.dylib"
-SIMPLE_RUNTIME_C_DYLIB="$ROOT_DIR/build/sffi/libsimple_runtime_c_wm.dylib"
+if [ "$BACKEND" = metal ]; then
+    GPU_PROVIDER_DYLIB="$ROOT_DIR/build/sffi/libspl_metal.dylib"
+else
+    GPU_PROVIDER_DYLIB="$ROOT_DIR/build/sffi/libsimple_gpu_vulkan.dylib"
+fi
 MOLTENVK_ICD_PATH=""
 MOLTENVK_ICD_SHA256=""
 MOLTENVK_LIBRARY_PATH=""
@@ -48,6 +51,11 @@ MOLTENVK_VULKANINFO_OUTPUT_SHA256=""
 MOLTENVK_DEVICE_NAME=""
 MOLTENVK_DRIVER_NAME=""
 VULKAN_PLIST_ENV=""
+if [ "$BACKEND" = metal ]; then
+    PROVIDER_PLIST_ENV="    <key>SIMPLE_METAL_PROVIDER_PATH</key><string>$GPU_PROVIDER_DYLIB</string>"
+else
+    PROVIDER_PLIST_ENV="    <key>SIMPLE_VULKAN_PROVIDER_PATH</key><string>$GPU_PROVIDER_DYLIB</string>"
+fi
 LAUNCH_DYLD_LIBRARY_PATH="$ROOT_DIR/build/sffi:${DYLD_LIBRARY_PATH:-/opt/homebrew/lib}"
 
 mkdir -p "$BUILD_DIR" "$(dirname -- "$REPORT_PATH")"
@@ -112,7 +120,7 @@ canonical_directory() {
 
 driver_has_runtime_provider_rpath() {
     expected_runtime_dir="$(
-        canonical_directory "$(dirname -- "$SIMPLE_RUNTIME_DYLIB")"
+        canonical_directory "$(dirname -- "$SPL_WINIT_LIB")"
     )" || return 1
     runtime_rpaths="$(
         otool -l "$SELECTED_DRIVER_PATH" |
@@ -507,15 +515,13 @@ SELECTED_DRIVER_PATH="$(printf '%s\n' "$trusted_manifest_result" |
     fail "trusted-build-output-not-singular"
 [ -x "$SELECTED_DRIVER_PATH" ] || fail "trusted-build-output-not-executable"
 driver_manifest_sha256="$(sha256_file "$TRUSTED_BUILD_MANIFEST")"
-for provider in "$SPL_WINIT_LIB" "$SIMPLE_RUNTIME_DYLIB" "$SIMPLE_RUNTIME_C_DYLIB"; do
-    [ -s "$provider" ] || fail "runtime-provider-missing"
-    otool -L "$SELECTED_DRIVER_PATH" |
-        grep -Fq "@rpath/$(basename -- "$provider")" ||
-        fail "runtime-provider-not-linked"
-done
+[ -s "$SPL_WINIT_LIB" ] || fail "runtime-provider-missing"
+otool -L "$SELECTED_DRIVER_PATH" |
+    grep -Fq "@rpath/$(basename -- "$SPL_WINIT_LIB")" ||
+    fail "runtime-provider-not-linked"
+[ -s "$GPU_PROVIDER_DYLIB" ] || fail "runtime-provider-missing"
 winit_provider_sha256="$(sha256_file "$SPL_WINIT_LIB")"
-simple_runtime_provider_sha256="$(sha256_file "$SIMPLE_RUNTIME_DYLIB")"
-simple_runtime_c_provider_sha256="$(sha256_file "$SIMPLE_RUNTIME_C_DYLIB")"
+gpu_provider_sha256="$(sha256_file "$GPU_PROVIDER_DYLIB")"
 driver_has_runtime_provider_rpath ||
     fail "runtime-provider-rpath-missing"
 for input_symbol in \
@@ -531,24 +537,22 @@ for audio_symbol in \
     rt_audio_init rt_audio_shutdown rt_audio_play_pcm_f64_raw \
     rt_audio_is_playing rt_audio_live_device_count rt_audio_backend_name \
     rt_audio_backend_is_real; do
-    nm -u "$SELECTED_DRIVER_PATH" | grep -Fq "_$audio_symbol" ||
-        fail "native-driver-audio-import-missing:$audio_symbol"
-    nm -gU "$SIMPLE_RUNTIME_C_DYLIB" | grep -Fq "_$audio_symbol" ||
-        fail "audio-provider-symbol-missing:$audio_symbol"
+    nm -gU "$SELECTED_DRIVER_PATH" | grep -Fq "_$audio_symbol" ||
+        fail "native-driver-audio-symbol-missing:$audio_symbol"
 done
 if [ "$BACKEND" = vulkan ]; then
-    nm -u "$SELECTED_DRIVER_PATH" |
+    nm -gU "$SELECTED_DRIVER_PATH" |
         grep -Fq "_rt_vulkan_init" ||
         fail "native-driver-without-vulkan"
-    nm -u "$SELECTED_DRIVER_PATH" |
+    nm -gU "$SELECTED_DRIVER_PATH" |
         grep -Fq "_rt_vulkan_compile_spirv" ||
         fail "native-driver-without-vulkan"
-    LC_ALL=C grep -aFq "Vulkan device not initialised" "$SIMPLE_RUNTIME_DYLIB" ||
+    LC_ALL=C grep -aFq "Vulkan device not initialised" "$GPU_PROVIDER_DYLIB" ||
         fail "vulkan-runtime-provider-stub"
-    nm -gU "$SIMPLE_RUNTIME_DYLIB" |
+    nm -gU "$GPU_PROVIDER_DYLIB" |
         grep -Fq "_rt_vulkan_provider_is_available" ||
         fail "vulkan-runtime-provider-availability-alias-missing"
-    nm -gU "$SIMPLE_RUNTIME_DYLIB" |
+    nm -gU "$GPU_PROVIDER_DYLIB" |
         grep -Fq "_rt_vulkan_provider_device_count" ||
         fail "vulkan-runtime-provider-device-count-alias-missing"
 fi
@@ -561,8 +565,7 @@ source_revision="$(printf '%s\n' "$repo_revision" \
     "$(git hash-object "$HARNESS")" "$(git hash-object "$SHARED_HARNESS")" \
     "$(git hash-object "$FIXTURE_SOURCE")" \
     "$(git hash-object "$BACKEND_SOURCE")" "$driver_sha256" \
-    "$winit_provider_sha256" "$simple_runtime_provider_sha256" \
-    "$simple_runtime_c_provider_sha256" |
+    "$winit_provider_sha256" "$gpu_provider_sha256" |
     sha256_stream)"
 
 # LaunchServices reports canonical /private/var paths while mktemp may return
@@ -592,6 +595,7 @@ cat >"$app/Contents/Info.plist" <<PLIST
     <key>SIMPLE_ONE_CALL_READBACK</key><string>1</string>
     <key>SIMPLE_NO_DEPRECATED_WARNINGS</key><string>1</string>
 $VULKAN_PLIST_ENV
+$PROVIDER_PLIST_ENV
     <key>DYLD_LIBRARY_PATH</key><string>$LAUNCH_DYLD_LIBRARY_PATH</string>
     <key>GPU_2D_LIVE_CAPTURE_PATH</key><string>$CAPTURE_PPM</string>
     <key>GPU_2D_LIVE_RECEIPT_PATH</key><string>$RECEIPT</string>
@@ -1051,8 +1055,7 @@ png_dpi_height="$(sips -g dpiHeight "$CAPTURE_PNG" |
     echo "${PREFIX}_trusted_build_manifest=$TRUSTED_BUILD_MANIFEST"
     echo "${PREFIX}_trusted_build_manifest_sha256=$driver_manifest_sha256"
     echo "${PREFIX}_winit_provider_sha256=$winit_provider_sha256"
-    echo "${PREFIX}_simple_runtime_provider_sha256=$simple_runtime_provider_sha256"
-    echo "${PREFIX}_simple_runtime_c_provider_sha256=$simple_runtime_c_provider_sha256"
+    echo "${PREFIX}_gpu_provider_sha256=$gpu_provider_sha256"
     if [ "$BACKEND" = vulkan ]; then
         echo "${PREFIX}_moltenvk_icd_path=$MOLTENVK_ICD_PATH"
         echo "${PREFIX}_moltenvk_icd_sha256=$MOLTENVK_ICD_SHA256"
@@ -1154,8 +1157,7 @@ png_dpi_height="$(sips -g dpiHeight "$CAPTURE_PNG" |
     echo "font_dpi=$font_dpi"
     echo "font_pixel_size=$font_pixel_size"
     echo "winit_provider_sha256=$winit_provider_sha256"
-    echo "simple_runtime_provider_sha256=$simple_runtime_provider_sha256"
-    echo "simple_runtime_c_provider_sha256=$simple_runtime_c_provider_sha256"
+    echo "gpu_provider_sha256=$gpu_provider_sha256"
     if [ "$BACKEND" = vulkan ]; then
         echo "moltenvk_icd_path=$MOLTENVK_ICD_PATH"
         echo "moltenvk_icd_sha256=$MOLTENVK_ICD_SHA256"

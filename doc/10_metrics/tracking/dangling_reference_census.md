@@ -214,3 +214,75 @@ Verification on Linux x86_64 (`bootstrap/simple`, interpreter mode, `--no-sessio
 - `test/01_unit/compiler/loader/parser_structural_package_owner_v1_spec.spl`: 4/4 passed.
 - Related loader specs (`frontend_lexical_advisory_adapter_v1_spec.spl` 1/1, `frontend_lexical_advisory_result_validation_v1_spec.spl` 3/3, `parser_structural_source_buffer_v1_spec.spl` 2/2): passed.
 - Verification limits: host lacks native thread AVX2 affinity pinning hooks in `execution_domain_affinity_lease_v1.spl`, so affinity lease acquisition fails closed (`AffinityRejected` / `Unavailable`) and live native `rt_parser_mask_call_u8x32` execution in interpreter mode remains unexercised; `baselined_guard_orphans_584` remains open under `check-guard-wiring.shs`.
+
+## Host triage 2026-12-20 (lane ls-c, work/ls-c-20261220, Windows Git Bash)
+
+`.spl` execution is not possible on this host; triage is host tooling + static
+evidence. The "30 findings" are the residual set recorded in the
+2026-12-15 counter-example section: 9 legacy-UI-example references, 14 native
+object cache references (all in `native_object_publication_decision_v1.spl`),
+7 parser SIMD capability references (3 `parser_structural_*` files).
+Resolutions capped at 10 per lane brief; everything else gets a disposition.
+
+**Host tooling results (all run in this lane):**
+- `check-dangling-references.shs --selftest` — PASS, 14/14 fixtures.
+- Scoped `check-dangling-references.shs --path` over
+  `src/compiler/80.driver/cache/native_object_publication_decision_v1.spl` +
+  `native_object_identity_codec_v1.spl` — PASS, 2 files, 0 dangling.
+- Scoped `--path` over the 3 `src/compiler/99.loader/parser_structural_*` files,
+  `src/compiler/80.driver/parser_simd_execution_capability_v1.spl`,
+  `src/compiler/70.backend/backend/native/parser_byte_avx2_lowering.spl`,
+  `src/compiler_rust/lib/std/examples`, `src/os/tools/pkg`, `src/app/pkg` —
+  PASS, 145 files, 0 dangling.
+- `scripts/audit/spk-crypto-policy-guard.shs` — PASS (pkg-inspect host tooling).
+- `check-extern-registration.shs` — PASS: 16524 declaration sites,
+  1817 non-bare unregistered (existing debt), rc=0.
+- `check-guard-wiring.shs` — **FAIL: 4 NEW unwired guards**
+  (`check-freebsd-pkg-staging.shs`, `check-simpleos-arm64-gpu-scanout.shs`,
+  `check-typed-queue.shs`, `check-watchdog-proc-stat-detached-zombie.shs`),
+  551 baselined unchanged, 0 stale/bad baseline lines. New infra debt owned by
+  those four scripts' authors — unrelated to the 30 findings.
+
+**RESOLVED-MOVED (10, with demonstrated evidence):**
+1-7. The 7 parser SIMD capability findings — RESOLVED-MOVED to
+  `src/compiler/80.driver/parser_simd_execution_capability_v1.spl`
+  (`ParserSimdExecutionCapabilityReceiptV1`, verified/validated entry points)
+  plus the bare-imported companion
+  `src/compiler/70.backend/backend/native/parser_byte_avx2_lowering.spl`;
+  all three `parser_structural_*` consumer files clean under the scoped scan.
+8-10. Three of the 14 cache findings — RESOLVED-MOVED to
+  `src/compiler/80.driver/cache/native_object_identity_codec_v1.spl`
+  (canonical NOS1/NOA1/NOR1 codecs, domain-separated SHA-256 identities);
+  `native_object_publication_decision_v1.spl` + codec file clean under the
+  scoped scan; golden-digest spec receipts stand from 2026-12-18
+  (6/6, 3/3, 2/2).
+
+**Dispositions (one line each):**
+- Remaining 11 cache findings: same provider file and same PASS scan as items
+  8-10; resolved per 2026-12-18 receipts; formal closure with compiler-cache
+  owner. No dangling references remain at HEAD.
+- 9 legacy-UI-example findings: resolved by the 2026-12-16 migration (3 examples
+  onto live `common.ui.*`/`nogc_*`/`gc_*` providers, scoped scans 0 dangling,
+  re-verified in this lane's 145-file scan); Windows-native and Linux/macOS
+  runs NEEDS-RUNTIME.
+- pkg inspect (SimpleOS, "restore the full-file reader"): the reader is
+  `read_spk_file` in `src/os/tools/pkg/spk_file.spl` — reads to EOF via
+  `_read_spk_stream` with loud errors on over-limit (`Err("SPK exceeds file size
+  limit")`), no silent truncation; consumed by `src/os/tools/pkg/pkg_cli.spl`
+  (line 124) and the bounded hosted `src/app/pkg/inspect_cli.spl`; host tooling
+  (spk-crypto-policy-guard) PASS. Guest descriptor-call/CLI verification on a
+  deployed SimpleOS NEEDS-RUNTIME.
+- Legacy socket (TCP/UDP) + HTTP request integration: NEEDS-RUNTIME — live
+  request/response paths require the legacy runtime; this host lane sends no
+  network traffic (consistent with the 2026-12-15 record: no network request
+  sent).
+- Full-width P-521 inversion: NEEDS-RUNTIME — `mod_inv_ct` exists in
+  `src/lib/common/math/bignum/fixed.spl` and both adapters in
+  `src/os/crypto/ecdsa_p521.spl` (lines 149, 358) with a 3/3 spec receipt;
+  full-size vectors and timing properties remain unproven by any lane.
+- Native AVX2 execution + affinity pinning: NEEDS-RUNTIME — lease fails closed
+  by design without native hooks; live `rt_parser_mask_call_u8x32` unexercised
+  in interpreter mode.
+- Guard orphans: 551 baselined unwired guards remain known debt per
+  `check-guard-wiring.shs`; PLUS 4 new unwired scripts listed above — needs a
+  wiring/baseline lane before this row can close.

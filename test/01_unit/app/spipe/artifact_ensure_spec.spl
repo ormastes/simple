@@ -18,7 +18,7 @@ use app.spipe.artifact_ensure.allocator_v1.{
     spipe_allocator_new_v1, spipe_allocator_with_lease_v1,
     spipe_artifact_ensure_v1, spipe_settle_provisional_v1, spipe_retire_id_v1
 }
-use app.spipe.artifact_ensure.main.{format_artifact_ensure_sdn_v1}
+use app.spipe.artifact_ensure.main.{format_artifact_ensure_sdn_v1, run_spipe_artifact_ensure_cli_v1}
 
 describe "spipe artifact ensure allocator":
     it "is idempotent on retries and reuses existing feature owner document for second section":
@@ -87,6 +87,10 @@ describe "spipe artifact ensure allocator":
         expect(settled.1.human_id).to_equal("REQ-QUEUE-0050")
         expect(settled.1.alias_of).to_equal(Some(prov.1.human_id))
         expect(format_artifact_ensure_sdn_v1(settled.1)).to_contain("simple.spipe-artifact-ensure/v1")
+        val retry = spipe_settle_provisional_v1(settled.0, prov.1.human_id).unwrap()
+        expect(retry.1.human_id).to_equal(settled.1.human_id)
+        expect(retry.0.next_online_num).to_equal(settled.0.next_online_num)
+        expect(spipe_settle_provisional_v1(retry.0, retry.1.human_id).is_err()).to_equal(true)
 
     it "never recycles retired tombstoned IDs":
         var state = spipe_allocator_new_v1("QUEUE", 100)
@@ -96,3 +100,20 @@ describe "spipe artifact ensure allocator":
             owner: "agt-1", purpose: "after retire", request_key: "kr", parent_id: None, mode: "online"
         )).unwrap()
         expect(next_res.1.human_id).to_equal("REQ-QUEUE-0101")
+
+describe "spipe artifact ensure CLI admission":
+    it "rejects an unknown explicit artifact kind before allocation":
+        val args = ["ensure", "--feature", "linux-app-compat", "--kind", "bad-kind",
+            "--owner", "test", "--purpose", "verify CLI admission", "--request-key", "test"]
+        expect(run_spipe_artifact_ensure_cli_v1(args)).to_equal(1)
+
+    it "rejects an explicit kind flag with no value":
+        val args = ["ensure", "--feature", "linux-app-compat", "--owner", "test",
+            "--purpose", "verify CLI admission", "--request-key", "test", "--kind"]
+        expect(run_spipe_artifact_ensure_cli_v1(args)).to_equal(1)
+
+    it "rejects unknown equals-form and duplicate kind flags":
+        val args = ["ensure", "--feature", "linux-app-compat", "--owner", "test",
+            "--purpose", "verify CLI admission", "--request-key", "test"]
+        expect(run_spipe_artifact_ensure_cli_v1(args + ["--kind=bad-kind"])).to_equal(1)
+        expect(run_spipe_artifact_ensure_cli_v1(args + ["--kind", "design", "--kind", "bad-kind"])).to_equal(1)

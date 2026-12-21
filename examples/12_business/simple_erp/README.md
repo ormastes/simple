@@ -1,6 +1,18 @@
 # Simple ERP example
 
-> **Development moved to [ormastes/simple-erp](https://github.com/ormastes/simple-erp).** This directory contains the Phase 1 transition snapshot from `release/1.0.0` at [`e4b3a8fa0fbc2dae61c081ce1db44860a0d17571`](https://github.com/ormastes/simple/tree/e4b3a8fa0fbc2dae61c081ce1db44860a0d17571/examples/12_business/simple_erp) (destination baseline [`6f3c1915cf5697823d01245a35ac19ddc8c4ff21`](https://github.com/ormastes/simple-erp/commit/6f3c1915cf5697823d01245a35ac19ddc8c4ff21), PR `#1`). Please send changes and report new issues in [ormastes/simple-erp/issues](https://github.com/ormastes/simple-erp/issues). For handoff provenance and Phase 2 cutover gates, see [repo_split_phase1_remaining_handoff_2026-12-16.sdn](../../../doc/03_plan/infra/ecosystem_presentation/repo_split_phase1_remaining_handoff_2026-12-16.sdn). Build and installation instructions are in the [destination README](https://github.com/ormastes/simple-erp/blob/main/README.md).
+# Simple ERP example
+
+> [!NOTE]
+> **This directory moved to [ormastes/simple-erp](https://github.com/ormastes/simple-erp).** It is a frozen Phase 1 transition snapshot kept so `ormastes/simple` keeps building; make changes in the destination repository.
+
+| | |
+|---|---|
+| Repository | [simple-erp/src](https://github.com/ormastes/simple-erp/tree/main/src) |
+| Build & install | [destination README](https://github.com/ormastes/simple-erp/blob/main/README.md) (build and installation) |
+| Issues & tracking | [destination SDN trackers](https://github.com/ormastes/simple-erp/blob/main/doc/08_tracking/README.md) |
+| Snapshot | [`e4b3a8fa0fb`](https://github.com/ormastes/simple/tree/e4b3a8fa0fbc2dae61c081ce1db44860a0d17571/examples/12_business/simple_erp) (e4b3a8fa0fbc2dae61c081ce1db44860a0d17571), taken from `release/1.0.0` |
+| Destination baseline | [`6f3c1915cf5`](https://github.com/ormastes/simple-erp/commit/6f3c1915cf5697823d01245a35ac19ddc8c4ff21) (6f3c1915cf5697823d01245a35ac19ddc8c4ff21), PR #1 |
+| Handoff & cutover gates | [repo_split_phase1_remaining_handoff_2026-12-16.sdn](../../../doc/03_plan/infra/ecosystem_presentation/repo_split_phase1_remaining_handoff_2026-12-16.sdn) |
 
 Example planning module for a Simple ERP with two operator modes:
 

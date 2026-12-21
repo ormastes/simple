@@ -17,6 +17,7 @@ declared and that judgement is not repeated.
 | Entry | Description |
 |---|---|
 | `FILE.md` | This manifest |
+| `brand/` | Brand artwork (`simple-iceman.svg`, the Simple Ice Man logo used by the top-level README) |
 | `fonts/` | Pinned font bundle (see below) |
 
 ## fonts/

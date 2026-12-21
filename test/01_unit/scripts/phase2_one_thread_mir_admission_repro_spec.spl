@@ -1,0 +1,59 @@
+"""
+# Reproducer for phase2_one_thread_mir_admission_frontend_share_2026-12-15
+
+Exercises the exact failing Phase 2 Windows 1-thread two-pass MIR admission
+arithmetic via `app.cli.shard_mem_clamp` and checks the shell route contract in
+`scripts/bootstrap/phase-c-backend-commands.shs` and
+`scripts/bootstrap/tests/phase-c-two-pass-mir-tree-budget-test.shs`:
+1. At the historical 3 GB Windows frontend share (`tree_kb=3000000`), even
+   `shard_threads_guarded_floor_v1` admits 0 MIR workers (`worker=27262976`,
+   `parent_peak=1117200`).
+2. At the enforced Phase 2 cap (`tree_kb=32505856`), the plain 60/40 reserve
+   (`shard_threads_parent_cap_for`) admits 0, while
+   `shard_threads_guarded_floor_v1` admits exactly 1 worker under `enforce`.
+3. At a cap too small for coordinator + 1 MIR worker (`tree_kb=20000000`),
+   admission still refuses (0 workers, fail-closed).
+"""
+# @req REQ-SSPEC-UNIT
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use app.cli.shard_mem_clamp.{shard_threads_parent_cap_for, shard_threads_guarded_floor_v1}
+
+fn _source_of(path: text) -> text:
+    (file_read(path) ?? "").replace("\r\n", "\n")
+
+describe "Phase 2 one-thread two-pass MIR admission reproducer":
+    it "refuses at the 3 GB frontend share and admits exactly 1 MIR worker under the enforced 32505856 KiB cap":
+        val worker_kb: i64 = 27262976
+        val parent_peak_kb: i64 = 1117200
+        val avail_kb: i64 = 67108864
+        val headroom_kb: i64 = 4194304
+
+        # Old bug shape: 3000000 KiB frontend share cannot fit one MIR worker.
+        val share_cap = shard_threads_guarded_floor_v1(
+            1, 0, 3000000, avail_kb, headroom_kb, worker_kb, parent_peak_kb, "enforce")
+        expect(share_cap).to_equal(0)
+
+        # Plain 60/40 reserve also yields 0 slots at 32505856 KiB.
+        val plain_cap = shard_threads_parent_cap_for(
+            1, worker_kb, avail_kb, 32505856, false, parent_peak_kb)
+        expect(plain_cap).to_equal(0)
+
+        # Fixed shape: enforced cap 32505856 KiB admits exactly 1 requested worker.
+        val lifted_cap = shard_threads_guarded_floor_v1(
+            1, 0, 32505856, avail_kb, headroom_kb, worker_kb, parent_peak_kb, "enforce")
+        expect(lifted_cap).to_equal(1)
+
+        # Fail-closed: smaller cap (20000000 KiB) still admits 0 workers.
+        val small_cap = shard_threads_guarded_floor_v1(
+            1, 0, 20000000, avail_kb, headroom_kb, worker_kb, parent_peak_kb, "enforce")
+        expect(small_cap).to_equal(0)
+
+    it "keeps the two-pass MIR tree budget test covering all 4 contract cases":
+        val sh = _source_of("scripts/bootstrap/tests/phase-c-two-pass-mir-tree-budget-test.shs")
+        expect(sh).to_contain("coordinator_peak_kib=1117200")
+        expect(sh).to_contain("row 32505856 1")
+        expect(sh).to_contain("row 20000000 1")
+        expect(sh).to_contain("row 32505856 1 2000000")
+        expect(sh).to_contain("row 32505856 2")
+        expect(sh).to_contain("after=unset")

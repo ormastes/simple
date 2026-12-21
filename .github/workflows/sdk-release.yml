@@ -109,21 +109,36 @@ jobs:
           sh scripts/release/validate-downloads-manifest.shs --selftest
           sh scripts/release/cross-compile-platform-tools.shs --selftest
 
+          ALL_RELEASE_TAGS=""
+          if [ -z "$INPUT_SIMPLE_RC_TAG" ] || [ -z "$INPUT_TOOLS_RC_TAG" ]; then
+            ALL_RELEASE_TAGS=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+              --jq '.[] | select(.draft != true) | .tag_name')
+            if [ -z "$ALL_RELEASE_TAGS" ]; then
+              echo "No published rc-*/tools-* releases found in $GITHUB_REPOSITORY; run platform-wide-rc.yml with publish=true first" >&2
+              exit 1
+            fi
+          fi
+
           SIMPLE_RC_TAG="$INPUT_SIMPLE_RC_TAG"
           if [ -z "$SIMPLE_RC_TAG" ]; then
-            SIMPLE_RC_TAG=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 50 --json tagName \
-              --jq '.[].tagName | select(test("^(rc-[0-9]+\\.[0-9]+\\.[0-9]+-rc\\.[0-9]+|compiler-v[0-9]+\\.[0-9]+\\.[0-9]+(-rc\\.[0-9]+)?)$"))' \
+            SIMPLE_RC_TAG=$(printf '%s\n' "$ALL_RELEASE_TAGS" \
+              | grep -E '^(rc-[0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+|compiler-v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?)$' \
               | sh scripts/release/fetch-gh-tools-rc.shs --rank-compiler-producers | head -n 1 || true)
           fi
-          [ -n "$SIMPLE_RC_TAG" ] || { echo "No published simple RC tag found" >&2; exit 1; }
+          [ -n "$SIMPLE_RC_TAG" ] || {
+            echo "No published rc-*/compiler-v* releases found in $GITHUB_REPOSITORY; run platform-wide-rc.yml with publish=true first" >&2
+            exit 1
+          }
 
           TOOLS_RC_TAG="$INPUT_TOOLS_RC_TAG"
           if [ -z "$TOOLS_RC_TAG" ]; then
-            TOOLS_RC_TAG=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 50 --json tagName \
-              --jq '.[].tagName | select(test("^(tools-[0-9]+\\.[0-9]+\\.[0-9]+-rc\\.[0-9]+(\\.[0-9]+)?|tools-v[0-9]+\\.[0-9]+\\.[0-9]+(-rc\\.[0-9]+)?)$"))' \
+            TOOLS_RC_TAG=$(printf '%s\n' "$ALL_RELEASE_TAGS" \
+              | grep -E '^(tools-[0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+(\.[0-9]+)?|tools-v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?)$' \
               | head -n 1 || true)
           fi
-          [ -n "$TOOLS_RC_TAG" ] || { echo "No published tools RC tag found" >&2; exit 1; }
+          if [ -z "$TOOLS_RC_TAG" ]; then
+            echo "::warning::No published tools-*/tools-v* release found; assemble will use source fallback for simple_build_runner, simple_test_runner, and spm."
+          fi
 
           BASE_VER=$(sed 's/-.*$//' VERSION | tr -d ' \r\n')
           BASE_DOTS=$(printf '%s\n' "$BASE_VER" | sed 's/\./\\./g')
@@ -653,6 +668,57 @@ jobs:
       - name: Setup MSVC (windows-x86_64-msvc)
         if: matrix.target.platform == 'windows-x86_64-msvc'
         uses: ilammy/msvc-dev-cmd@v1
+      - name: Setup Homebrew LLVM (macOS)
+        if: startsWith(matrix.target.platform, 'darwin-')
+        run: |
+          set -euo pipefail
+          HOMEBREW_NO_AUTO_UPDATE=1 brew list llvm >/dev/null 2>&1 || HOMEBREW_NO_AUTO_UPDATE=1 brew install llvm
+          llvm_prefix=$(brew --prefix llvm)
+          echo "$llvm_prefix/bin" >> "$GITHUB_PATH"
+          echo "DYLD_LIBRARY_PATH=$llvm_prefix/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+      - name: Setup LLVM 23.1.1 & hide Git link.exe (windows-x86_64-msvc)
+        if: matrix.target.platform == 'windows-x86_64-msvc'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f /usr/bin/link ]; then mv /usr/bin/link /usr/bin/link.bak; fi
+      - name: Cache LLVM 23.1.1 (windows-x86_64-msvc qualify)
+        if: matrix.target.platform == 'windows-x86_64-msvc'
+        id: q_llvm_cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}\.toolchains\llvm-23.1.1
+          key: llvm-${{ runner.os }}-${{ runner.arch }}-23.1.1-c8a12d754b5050c5668b56a5425c806792d46c70f7244b1216046164aa4b6462
+      - name: Install LLVM 23.1.1 (windows-x86_64-msvc qualify)
+        if: matrix.target.platform == 'windows-x86_64-msvc' && steps.q_llvm_cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $llvmRoot = Join-Path $env:GITHUB_WORKSPACE '.toolchains\llvm-23.1.1'
+          $archive = Join-Path $env:RUNNER_TEMP 'clang+llvm-23.1.1-x86_64-pc-windows-msvc.tar.zst'
+          $staging = Join-Path $env:RUNNER_TEMP 'simple-llvm-23.1.1-extract'
+          $uri = 'https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.1/clang%2Bllvm-23.1.1-x86_64-pc-windows-msvc.tar.zst'
+          $ProgressPreference = 'SilentlyContinue'
+          Invoke-WebRequest -Uri $uri -OutFile $archive
+          New-Item -ItemType Directory -Force -Path $staging | Out-Null
+          & 7z x $archive "-o$staging" -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "decompress failed: $LASTEXITCODE" }
+          $tar = Join-Path $staging 'clang+llvm-23.1.1-x86_64-pc-windows-msvc.tar'
+          & 7z x $tar "-o$staging" -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "extract failed: $LASTEXITCODE" }
+          $sourceRoot = Join-Path $staging 'clang+llvm-23.1.1-x86_64-pc-windows-msvc'
+          New-Item -ItemType Directory -Force -Path (Split-Path -Parent $llvmRoot) | Out-Null
+          if (Test-Path -LiteralPath $llvmRoot) { Remove-Item -Recurse -Force -LiteralPath $llvmRoot }
+          Move-Item -LiteralPath $sourceRoot -Destination $llvmRoot
+      - name: Bind MSVC LLVM 23.1.1 (windows-x86_64-msvc qualify)
+        if: matrix.target.platform == 'windows-x86_64-msvc'
+        shell: pwsh
+        run: |
+          $binDir = Join-Path $env:GITHUB_WORKSPACE '.toolchains\llvm-23.1.1\bin'
+          $binDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "SIMPLE_LLVM_PATH=$binDir\LLVM-C.dll" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CC=$binDir\clang-cl.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "LD=$binDir\lld-link.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - name: Download assembled SDK SPK
         uses: actions/download-artifact@v7
         with:
@@ -698,7 +764,9 @@ jobs:
     name: Build Ubuntu SDK and standalone SPM installer candidates
     needs: [select, assemble, install-and-qualify]
     if: >-
-      ${{ !cancelled() && needs.select.result == 'success' && needs.select.outputs.variant == 'release' &&
+      ${{ !cancelled() && needs.select.result == 'success' &&
+          needs.assemble.result == 'success' && needs.install-and-qualify.result == 'success' &&
+          needs.select.outputs.variant == 'release' &&
           (contains(needs.select.outputs.platforms_csv, 'linux-x86_64') || contains(needs.select.outputs.platforms_csv, 'linux-aarch64')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -720,15 +788,28 @@ jobs:
       - name: Assemble Ubuntu installer candidates
         env:
           PLATFORMS: ${{ needs.select.outputs.platforms_csv }}
+          SIMPLE_RC_TAG: ${{ needs.select.outputs.simple_rc_tag }}
+          TOOLS_RC_TAG: ${{ needs.select.outputs.tools_rc_tag }}
         run: |
           set -euo pipefail
           for platform in linux-x86_64 linux-aarch64; do
             case ",$PLATFORMS," in *",$platform,"*) ;; *) continue ;; esac
             archive_dir="build/sdk/ubuntu-inputs/sdk-spk-$platform"
-            archive=$(find "$archive_dir" -maxdepth 1 -type f -name 'simple-sdk-*.spk' -print -quit)
             summary="build/sdk/ubuntu-inputs/sdk-qualify-$platform/qualification_summary.sdn"
             out_dir="build/sdk/ubuntu-installers/$platform"
-            [ -n "$archive" ] && [ -f "$summary" ] || { echo "Missing SDK or qualification summary for $platform" >&2; exit 1; }
+            if [ ! -d "$archive_dir" ]; then
+              echo "Missing assembled SDK artifact directory '$archive_dir' for platform '$platform' (upstream SIMPLE_RC_TAG=${SIMPLE_RC_TAG:-<unset>}, TOOLS_RC_TAG=${TOOLS_RC_TAG:-<unset>})" >&2
+              exit 1
+            fi
+            archive=$(find "$archive_dir" -maxdepth 1 -type f -name 'simple-sdk-*.spk' -print -quit)
+            if [ -z "$archive" ]; then
+              echo "Missing simple-sdk-*.spk archive in '$archive_dir' for platform '$platform' (upstream SIMPLE_RC_TAG=${SIMPLE_RC_TAG:-<unset>}, TOOLS_RC_TAG=${TOOLS_RC_TAG:-<unset>})" >&2
+              exit 1
+            fi
+            if [ ! -f "$summary" ]; then
+              echo "Missing qualification summary '$summary' for platform '$platform' (upstream SIMPLE_RC_TAG=${SIMPLE_RC_TAG:-<unset>}, TOOLS_RC_TAG=${TOOLS_RC_TAG:-<unset>})" >&2
+              exit 1
+            fi
             mkdir -p "$out_dir"
             for product in sdk spm; do
               asset=$(sh scripts/release/build-ubuntu-simple-deb.shs \
@@ -775,9 +856,13 @@ jobs:
           set -euo pipefail
           mkdir -p build/sdk/producers
           gh release download "$SIMPLE_RC_TAG" --repo "$GITHUB_REPOSITORY" \
-            -p "phase-ladder-release.sdn" -D build/sdk/producers 2>/dev/null || true
-          gh release download "$TOOLS_RC_TAG" --repo "$GITHUB_REPOSITORY" \
-            -p "platform-wide-tools-rc-manifest.sdn" -D build/sdk/producers 2>/dev/null || true
+            -p "phase-ladder-release.sdn" -D build/sdk/producers 2>/dev/null || \
+          gh release download "$SIMPLE_RC_TAG" --repo "$GITHUB_REPOSITORY" \
+            -p "platform-wide-rc-manifest.sdn" -D build/sdk/producers 2>/dev/null || true
+          if [ -n "$TOOLS_RC_TAG" ]; then
+            gh release download "$TOOLS_RC_TAG" --repo "$GITHUB_REPOSITORY" \
+              -p "platform-wide-tools-rc-manifest.sdn" -D build/sdk/producers 2>/dev/null || true
+          fi
       - name: Write and validate simple-downloads-v1 manifest
         env:
           RELEASE_TAG: ${{ needs.select.outputs.release_tag }}

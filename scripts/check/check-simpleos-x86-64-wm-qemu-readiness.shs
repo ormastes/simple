@@ -30,6 +30,12 @@ fi
 # this one was picked over the generic "[boot] memory init OK" marker other
 # gates use (that marker belongs to a different entry point).
 BOOT_MARKER="\[desktop-gui\] spl_start"
+# Frame markers from gui_entry_desktop.spl. The boot marker alone is NOT frame
+# evidence: after it lands the guest keeps running (bounded) so these can land.
+FRAME_MARKER="\[desktop-gui\] first-frame-rendered"
+FAIL_MARKER="\[production-readiness-failed\]"
+FRAME_WAIT="${SIMPLEOS_WM_FRAME_WAIT:-30}"
+FRAME_GRACE="${SIMPLEOS_WM_FRAME_GRACE:-5}"
 
 ENTRY="${ROOT_DIR}/examples/09_embedded/simple_os/arch/x86_64/gui_entry_desktop.spl"
 # Dedicated x86_64 WM QEMU guide (2026-08-04), the sibling of arm64's
@@ -47,6 +53,8 @@ vga_std="false"
 dry_run_parse="false"
 boot_verified="false"
 boot_skipped_reason=""
+boot_marker_s=""
+first_frame_s=""
 reason=""
 host_os="$(uname -s 2>/dev/null || echo unknown)"
 host_machine="$(uname -m 2>/dev/null || echo unknown)"
@@ -75,6 +83,22 @@ if [ -z "$GRUB_MKSTANDALONE" ]; then
         done
     fi
 fi
+# Bootloader: GRUB when grub-mkstandalone exists, else the vendored Limine EFI
+# app (vendor/limine/BOOTX64.EFI, protocol multiboot1) -- the same real-firmware
+# chain (OVMF pflash -> EFI app on a FAT ESP -> kernel.elf). Windows and other
+# hosts without GRUB tooling boot through Limine instead of failing preflight.
+# SIMPLEOS_WM_BOOTLOADER=grub|limine forces one.
+LIMINE_EFI="${ROOT_DIR}/vendor/limine/BOOTX64.EFI"
+BOOTLOADER="${SIMPLEOS_WM_BOOTLOADER:-}"
+if [ -z "$BOOTLOADER" ]; then
+    if [ -n "$GRUB_MKSTANDALONE" ]; then
+        BOOTLOADER=grub
+    elif [ -f "$LIMINE_EFI" ]; then
+        BOOTLOADER=limine
+    else
+        BOOTLOADER=grub
+    fi
+fi
 
 if [ ! -f "$ENTRY" ]; then
     status="not-ready"
@@ -85,9 +109,19 @@ elif [ ! -f "$GUIDE" ]; then
 elif ! qemu_path="$(command -v "$QEMU_BIN" 2>/dev/null)"; then
     status="not-ready"
     reason="qemu-system-x86_64 not found"
-elif [ -z "$GRUB_MKSTANDALONE" ]; then
+elif [ "$BOOTLOADER" != "grub" ] && [ "$BOOTLOADER" != "limine" ]; then
     status="not-ready"
-    reason="grub-mkstandalone not found"
+    reason="unsupported SIMPLEOS_WM_BOOTLOADER: $BOOTLOADER (expected grub or limine)"
+elif [ "$BOOTLOADER" = "grub" ] && [ -z "$GRUB_MKSTANDALONE" ]; then
+    status="not-ready"
+    if [ "${SIMPLEOS_WM_BOOTLOADER:-}" = "grub" ]; then
+        reason="grub bootloader selected but grub-mkstandalone not found"
+    else
+        reason="grub-mkstandalone not found (and no vendor/limine/BOOTX64.EFI)"
+    fi
+elif [ "$BOOTLOADER" = "limine" ] && [ ! -f "$LIMINE_EFI" ]; then
+    status="not-ready"
+    reason="limine bootloader selected but $LIMINE_EFI is missing"
 else
     if "$QEMU_BIN" -machine help 2>/dev/null | grep -Eq '(^|[[:space:]])q35([[:space:],]|$)'; then
         machine_q35="true"
@@ -150,6 +184,23 @@ if [ "$status" = "ready" ]; then
         rm -rf "$UEFI_BUILD"
         mkdir -p "$ESP/EFI/BOOT"
         cp "$OVMF_VARS_SRC" "$OVMF_VARS"
+        if [ "$BOOTLOADER" = "limine" ]; then
+        # Limine 10.x multiboot1 under UEFI hands over a GOP framebuffer (it
+        # refuses text mode); the kernel then programs BGA itself, as it does
+        # after GRUB's gfxpayload=text.
+        mkdir -p "$ESP/boot"
+        cp "$LIMINE_EFI" "$EFIAPP"
+        cp "$KERNEL_ELF" "$ESP/boot/kernel.elf"
+        cat > "$ESP/limine.conf" <<'CFG'
+timeout: 0
+serial: yes
+
+/SimpleOS WM qemu-readiness (UEFI/multiboot1)
+    protocol: multiboot1
+    path: boot():/boot/kernel.elf
+CFG
+        bootloader_code=0
+        else
         cat > "$UEFI_BUILD/grub.cfg" <<'CFG'
 set timeout=0
 set default=0
@@ -176,24 +227,29 @@ CFG
             --modules="multiboot normal echo part_gpt fat efi_gop efi_uga all_video gfxterm video_bochs video_fb" \
             "boot/grub/grub.cfg=$UEFI_BUILD/grub.cfg" \
             "boot/kernel.elf=$KERNEL_ELF"
-        grub_mkstandalone_code=$?
+        bootloader_code=$?
         set -e
-        if [ "$grub_mkstandalone_code" -ne 0 ] || [ ! -f "$EFIAPP" ]; then
+        fi
+        if [ "$bootloader_code" -ne 0 ] || [ ! -f "$EFIAPP" ]; then
             status="not-ready"
-            reason="grub-mkstandalone did not produce BOOTX64.EFI"
+            reason="$BOOTLOADER did not produce BOOTX64.EFI"
         else
         # 2G, not 512M: GRUB's EFI loader OOMs ("error: out of memory") loading
         # the current ~17MB multiboot desktop kernel under 512M (2026-07-20
         # BOARD-GATE evidence); the aqua/glyph evidence gate boots the same
         # ELF green at 2G. Matches the WM target's real QEMU config.
+        # Paths inside "file=fat:rw:..." / "file:..." are not rewritten by MSYS
+        # for a native Windows QEMU, so pass host-native forms explicitly.
+        # vgamem_mb=64 matches the fullscreen lane: the 16MB default cannot hold
+        # the 3840-wide BGA mode, and the guest then clamps to height=1092.
         "$QEMU_BIN" -no-user-config -monitor none -nographic -no-reboot \
             -machine q35 -cpu "$cpu" -accel "$accelerator" -m 2G \
-            -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" \
-            -drive "if=pflash,format=raw,file=$OVMF_VARS" \
-            -drive "file=fat:rw:$ESP,format=raw,id=esp,if=none" \
+            -drive "if=pflash,format=raw,readonly=on,file=$(simpleos_qemu_host_path "$OVMF_CODE")" \
+            -drive "if=pflash,format=raw,file=$(simpleos_qemu_host_path "$OVMF_VARS")" \
+            -drive "file=fat:rw:$(simpleos_qemu_host_path "$ESP"),format=raw,id=esp,if=none" \
             -device virtio-blk-pci,drive=esp,bootindex=0 \
-            -serial "file:$SERIAL_LOG" \
-            -vga std &
+            -serial "file:$(simpleos_qemu_host_path "$SERIAL_LOG")" \
+            -vga std -global VGA.vgamem_mb=64 &
         QEMU_PID=$!
 
         i=0
@@ -201,6 +257,7 @@ CFG
         while [ "$i" -lt "$BOOT_WAIT" ]; do
             if grep -qa -- "$BOOT_MARKER" "$SERIAL_LOG" 2>/dev/null; then
                 found="true"
+                boot_marker_s=$i
                 break
             fi
             if ! kill -0 "$QEMU_PID" 2>/dev/null; then
@@ -209,8 +266,29 @@ CFG
             sleep 1
             i=$((i + 1))
         done
-        if [ "$found" != "true" ]; then
-            grep -qa -- "$BOOT_MARKER" "$SERIAL_LOG" 2>/dev/null && found="true"
+        if [ "$found" != "true" ] && grep -qa -- "$BOOT_MARKER" "$SERIAL_LOG" 2>/dev/null; then
+            found="true"
+            boot_marker_s=$i
+        fi
+
+        if [ "$found" = "true" ]; then
+            # Stop at the failure marker, or FRAME_GRACE s after first frame,
+            # or after FRAME_WAIT s, or when QEMU exits.
+            j=0
+            grace=-1
+            while [ "$j" -lt "$FRAME_WAIT" ] && kill -0 "$QEMU_PID" 2>/dev/null; do
+                grep -qa -- "$FAIL_MARKER" "$SERIAL_LOG" 2>/dev/null && break
+                if [ "$grace" -lt 0 ] && grep -qa -- "$FRAME_MARKER" "$SERIAL_LOG" 2>/dev/null; then
+                    grace=$FRAME_GRACE
+                    first_frame_s=$((i + j))
+                fi
+                if [ "$grace" -ge 0 ]; then
+                    [ "$grace" -eq 0 ] && break
+                    grace=$((grace - 1))
+                fi
+                sleep 1
+                j=$((j + 1))
+            done
         fi
 
         kill "$QEMU_PID" 2>/dev/null || true
@@ -231,9 +309,20 @@ fi
 
 grub_efi_ran="false"
 kernel_start_reached="false"
+first_frame_rendered="false"
+production_readiness_failed="false"
 if [ -n "${SERIAL_LOG:-}" ] && [ -f "$SERIAL_LOG" ]; then
     grep -qa "\[grub-uefi\] multiboot loading" "$SERIAL_LOG" 2>/dev/null && grub_efi_ran="true"
     grep -qa "\[BOOT64\] call _start" "$SERIAL_LOG" 2>/dev/null && kernel_start_reached="true"
+    grep -qa -- "$FRAME_MARKER" "$SERIAL_LOG" 2>/dev/null && first_frame_rendered="true"
+    grep -qa -- "$FAIL_MARKER" "$SERIAL_LOG" 2>/dev/null && production_readiness_failed="true"
+fi
+# Frame/production readiness is reported SEPARATELY from boot readiness. The
+# overall status stays a boot gate for existing consumers; a boot that later
+# prints [production-readiness-failed] is NOT valid scanout evidence.
+frame_ready="false"
+if [ "$first_frame_rendered" = "true" ] && [ "$production_readiness_failed" = "false" ]; then
+    frame_ready="true"
 fi
 
 echo "x86_64_wm_qemu_readiness: $status"
@@ -243,8 +332,15 @@ echo "machine_q35: $machine_q35"
 echo "vga_std: $vga_std"
 echo "dry_run_parse: $dry_run_parse"
 echo "boot_verified: $boot_verified"
+echo "bootloader: $BOOTLOADER"
 echo "grub_efi_ran: $grub_efi_ran"
 echo "kernel_start_reached: $kernel_start_reached"
+echo "first_frame_rendered: $first_frame_rendered"
+echo "production_readiness_failed: $production_readiness_failed"
+echo "frame_ready: $frame_ready"
+# Seconds after QEMU launch (1 s polling; includes OVMF + bootloader).
+echo "boot_marker_s: ${boot_marker_s:-none}"
+echo "first_frame_s: ${first_frame_s:-none}"
 if [ -n "$boot_skipped_reason" ]; then
     echo "boot_verification_skipped: $boot_skipped_reason"
 fi

@@ -442,11 +442,51 @@ bootstrap_cache_writer_stale_reason() {
   return 1
 }
 bootstrap_cache_writer_diag() {
+  bc_d_mode=${2:-reclaim}
   bc_d_pid=$(cat "$1/pid" 2>/dev/null || true)
   case "$bc_d_pid" in
     '') printf 'no pid recorded' ;;
     *[!0-9]*) printf 'invalid pid recorded' ;;
-    *) if bootstrap_cache_pid_alive "$bc_d_pid"; then printf 'recorded pid %s is alive' "$bc_d_pid"; else printf 'recorded pid %s is not alive, owner host differs or unprovable' "$bc_d_pid"; fi ;;
+    *)
+      if bootstrap_cache_pid_alive "$bc_d_pid"; then
+        printf 'recorded pid %s is alive' "$bc_d_pid"
+        return 0
+      fi
+      bc_d_host=$(cat "$1/host" 2>/dev/null || true)
+      if [ -n "$bc_d_host" ] && [ "$bc_d_host" != "$(bootstrap_cache_host)" ]; then
+        printf 'recorded pid %s is not alive, owner host differs or unprovable' "$bc_d_pid"
+        return 0
+      fi
+      if [ -e "$1/execution.env" ] && [ ! -L "$1/execution.env" ]; then
+        bc_d_exec_state=$(bootstrap_cache_writer_process_state "$1" execution.env)
+        if [ "$bc_d_exec_state" = "live" ]; then
+          printf 'recorded pid %s is not alive, but execution owner process group is still live' "$bc_d_pid"
+        else
+          printf 'recorded pid %s is not alive, execution owner state is unprovable' "$bc_d_pid"
+        fi
+        return 0
+      fi
+      if [ -e "$1/process.env" ] && [ ! -L "$1/process.env" ]; then
+        bc_d_proc_state=$(bootstrap_cache_writer_process_state "$1" process.env)
+        case "$bc_d_proc_state" in
+          live)
+            printf 'recorded pid %s is not alive, but recorded process group is still live' "$bc_d_pid"
+            ;;
+          dead)
+            if [ "$bc_d_mode" = "reuse" ]; then
+              printf 'recorded pid %s and process group are dead, but wrapper-only lock is refused in reuse mode; pass --invalidate-cache=<phase> or --fresh-cache to reclaim and clean' "$bc_d_pid"
+            else
+              printf 'recorded pid %s is not alive, wrapper process group state is unprovable' "$bc_d_pid"
+            fi
+            ;;
+          *)
+            printf 'recorded pid %s is not alive, wrapper process group state is unprovable' "$bc_d_pid"
+            ;;
+        esac
+        return 0
+      fi
+      printf 'recorded pid %s is not alive, owner host differs or unprovable' "$bc_d_pid"
+      ;;
   esac
 }
 bootstrap_cache_writer_acquire() {
@@ -462,7 +502,7 @@ bootstrap_cache_writer_acquire() {
       mkdir "$1.writer" 2>/dev/null ||
         bootstrap_cache_error "active or unresolved writer: $1.writer (lost reclaim race); objects preserved" || return 1
     else
-      bootstrap_cache_error "active or unresolved writer: $1.writer ($(bootstrap_cache_writer_diag "$1.writer")); objects preserved" || return 1
+      bootstrap_cache_error "active or unresolved writer: $1.writer ($(bootstrap_cache_writer_diag "$1.writer" "$bc_acq_mode")); objects preserved" || return 1
     fi
   fi
   printf '%s\n' "$$" > "$1.writer/pid" || return 1

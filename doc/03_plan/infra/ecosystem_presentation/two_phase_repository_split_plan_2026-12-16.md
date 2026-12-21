@@ -75,7 +75,7 @@ For normal compiler builds, use the pinned SDK input and local source tree. For 
 
 Standard Phase 1 freeze banner for the legacy path `README.md`:
 
-> **Development moved to [canonical repository].** This directory contains the transition snapshot at [source commit]. Please send changes and report new issues in [destination tracker]. For an existing PR or TODO, see [handoff record]. Build and installation instructions are in the [destination README].
+> **Development moved to [canonical repository].** This directory contains the transition snapshot at [source commit]. Open changes at [destination source path] and record product work in [destination SDN tracking]. For an existing PR or TODO, see [handoff record]. Build and installation instructions are in the [destination README].
 
 | Handoff state | Meaning |
 |---|---|
@@ -187,13 +187,14 @@ Per project priority, **Caret Suite (`llm_caret`, `scv` gateway, `orchestrator`,
 
 ---
 
-## 10. All Remaining Phase 1 Cohorts Complete (`2026-12-16`)
+## 10. Phase 1 Source Handoffs and Release Freeze
 
-All remaining Phase 1 ecosystem cohorts are reconciled into their canonical repositories, registered in `ormastes/simply` PR `#15` (`24bad8f2ca0f9a5b197aecab071b197c9fcd6dc8`), and frozen in `config/check/frozen_migrated_sources.sdn` (**14** total `phase1_frozen` prefixes):
+The December 16 cohort handoffs were registered in `ormastes/simply` PR `#15` (`24bad8f2ca0f9a5b197aecab071b197c9fcd6dc8`). The Office CLI follow-up brings `config/check/frozen_migrated_sources.sdn` to **15** `phase1_frozen` prefixes across **eight** repositories. Use the [ownership map](repository_ownership.md) for the destination source paths, tracker layout, and remaining qualification.
 
 - `simple.nvim` (`786d8cc7ee`, PR `#1`, `src/app/nvim_plugin`)
 - `simple-erp` (`6f3c1915cf`, PR `#1`, `examples/12_business/simple_erp`)
 - `simple-browser` (`10438938c0`, PR `#1`, `src/app/browser`; `examples/11_advanced/browser` gitlink preserved)
 - `simple-ide` + `simple-office` (`251a6fc17e`, PR `#1`, `src/app/ide` + `src/app/office`)
+- `simple-office-cli` ([`simple-ide` PR #3](https://github.com/ormastes/simple-ide/pull/3), `d1e5bac09f`, `src/app/office_cli` → `src/office_cli`)
 - `simple-os` (`6058f1ef9e`, PR `#1`, `src/os` + `examples/09_embedded/simple_os`)
 - Handoff ledger & Phase 2 blockers: `doc/03_plan/infra/ecosystem_presentation/repo_split_phase1_remaining_handoff_2026-12-16.sdn`.

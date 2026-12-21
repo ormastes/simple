@@ -3,6 +3,8 @@
 **Self-hosted compiler written in Simple.** Bootstrap: Rust seed → Simple compiler → self-hosted binary.
 Impl in Simple unless it has big performance differences.
 
+Before editing an extracted product's source, docs, tests, or tracking, follow the [repository routing in AGENTS.md](AGENTS.md#standalone-product-edits). Use the [ownership map](doc/03_plan/infra/ecosystem_presentation/repository_ownership.md) to find its destination checkout and local trackers.
+
 ## Essential Commands
 ```bash
 bin/simple build                  # Prints bootstrap HELP and exits (~0.02s) — does NOT build

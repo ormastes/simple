@@ -1,0 +1,61 @@
+# Standalone repository ownership on release/1.0.0
+
+## Where to make changes
+
+Use the table before editing legacy product code, product docs, product tests, or product tracking. Open a separate checkout of the destination repository's `main`, create a work branch there, and submit the change to that repository. The last column gives the editable source location. Product docs, tests, and trackers live in the same destination repository.
+
+| Frozen path in `ormastes/simple` | Destination for ongoing edits |
+| --- | --- |
+| `examples/06_io/restaurant_webapp/` | [`simple-restaurant`](https://github.com/ormastes/simple-restaurant) |
+| `src/lib/nogc_async_mut/payment/` | [`simple-payment/src`](https://github.com/ormastes/simple-payment/tree/main/src) |
+| `src/app/llm_caret/` | [`simple-caret-suite/src/app/llm_caret`](https://github.com/ormastes/simple-caret-suite/tree/main/src/app/llm_caret) |
+| `src/app/scv/` | [`simple-caret-suite/src/app/scv`](https://github.com/ormastes/simple-caret-suite/tree/main/src/app/scv) |
+| `src/app/orchestrator/` | [`simple-caret-suite/src/app/orchestrator`](https://github.com/ormastes/simple-caret-suite/tree/main/src/app/orchestrator) |
+| `src/app/devhub/` | [`simple-caret-suite/src/app/devhub`](https://github.com/ormastes/simple-caret-suite/tree/main/src/app/devhub) |
+| `src/app/dev_server/` | [`simple-caret-suite/src/app/dev_server`](https://github.com/ormastes/simple-caret-suite/tree/main/src/app/dev_server) |
+| `src/app/nvim_plugin/` | [`simple.nvim`](https://github.com/ormastes/simple.nvim) |
+| `examples/12_business/simple_erp/` | [`simple-erp/src`](https://github.com/ormastes/simple-erp/tree/main/src) |
+| `src/app/browser/` | [`simple-browser/src/app/browser`](https://github.com/ormastes/simple-browser/tree/main/src/app/browser) |
+| `src/app/ide/` | [`simple-ide/src/ide`](https://github.com/ormastes/simple-ide/tree/main/src/ide) |
+| `src/app/office/` | [`simple-ide/src/office`](https://github.com/ormastes/simple-ide/tree/main/src/office) |
+| `src/os/` | [`simple-os`](https://github.com/ormastes/simple-os) |
+| `examples/09_embedded/simple_os/` | [`simple-os/examples/simple_os`](https://github.com/ormastes/simple-os/tree/main/examples/simple_os) |
+| `src/app/office_cli/` | [`simple-ide/src/office_cli`](https://github.com/ormastes/simple-ide/tree/main/src/office_cli) |
+
+[The freeze manifest](../../../../config/check/frozen_migrated_sources.sdn) is the authority for enforced prefixes and exception IDs. The parent owns compiler and SDK contracts, compiler-side SCV, and release integration, including any tests needed to qualify the SDK. A product fix starts upstream. A release maintenance exception needs an auditable `Allow-Frozen-Legacy-Update: <id>` commit trailer and a link to the upstream fix or forward-port. Keep existing parent records as historical cross-references when work transfers.
+
+## Local tracking and SPM
+
+Run the Simple tracking commands from the product checkout. Use its `doc/08_tracking/bug/bug_db.sdn`, `doc/08_tracking/todo/todo_db.sdn`, and `doc/08_tracking/feature/feature_db.sdn`. A sharded bug tracker loads its base snapshot together with `bug/db/`. Preserve migrated IDs, evidence, and status. An empty schema marks an available local tracker. Migration requires a separate receipt mapping each old ID to its destination and carried-over evidence.
+
+With an SDK containing the tracker scaffold, `simple spm create NAME --profile hello` or `--profile lib` initializes the three databases. For a pre-existing project, preview `simple spm adopt --dir PATH`, then add the missing files with `simple spm adopt --dir PATH --apply`. Existing tracker files and bug shards are preserved.
+
+The destination PRs record the ownership rules and local database setup.
+
+- [`simple-restaurant` #11](https://github.com/ormastes/simple-restaurant/pull/11)
+- [`simple-payment` #11](https://github.com/ormastes/simple-payment/pull/11)
+- [`simple.nvim` #8](https://github.com/ormastes/simple.nvim/pull/8)
+- [`simple-erp` #10](https://github.com/ormastes/simple-erp/pull/10)
+- [`simple-browser` #17](https://github.com/ormastes/simple-browser/pull/17)
+- [`simple-caret-suite` #53](https://github.com/ormastes/simple-caret-suite/pull/53)
+- [`simple-ide` #13](https://github.com/ormastes/simple-ide/pull/13)
+- [`simple-os` #44](https://github.com/ormastes/simple-os/pull/44)
+
+## Release cutover status
+
+The eight destinations own ongoing product edits. The 15 listed paths are Phase 1 compatibility copies. At the audited release base `a4e2b34b8d9a`, live product callers and bootstrap inputs still require them. The [Gitlink reconciliation](gitmodules_reconciliation_2026-12-11.md) lists the five live pins and records the removed legacy declarations. The browser Gitlink under `examples/11_advanced/browser` has a separate pin from the frozen browser product.
+
+The standalone CI jobs need an attested Linux SDK to run qualification. The December 20 jobs stopped during SDK acquisition because they could find no attested Linux x86-64 package in the compiler's GitHub releases. [Browser job](https://github.com/ormastes/simple-browser/actions/runs/50610063417), [Caret Suite job](https://github.com/ormastes/simple-caret-suite/actions/runs/50598093440), [SimpleOS job](https://github.com/ormastes/simple-os/actions/runs/50598093604).
+
+The nonpublishing bootstrap run on `101e9b2609ae` reached Phase 1 on Linux x86-64. Rungs 2–4 rejected the declared optional returns in `unicode_scalar_from_utf8` and `unicode_scalar_to_utf8` during Phase 2 type checking. The compiler draft tracks the fix. When selecting a standalone qualification SDK, check the downloaded `PHASE` and the tool receipts. The older artifact named `ladder-linux-x86_64-r4` from run `50500718062` contains `PHASE=1` and no full CLI, build runner, or test runner. [Failed bootstrap run](https://github.com/ormastes/simple/actions/runs/50618803108), [compiler draft](https://github.com/ormastes/simple/pull/18891), [earlier artifact run](https://github.com/ormastes/simple/actions/runs/50500718062).
+
+The [round-robin precheck](../../../../config/ci/round_robin_targets.sdn) pins the eight fallback Git checkouts and records the fetched commit. This verifies the package and source and test file presence. Standalone runtime qualification still requires executed behavioral tests with the exact SDK.
+
+| Cohort | Required before Phase 2 |
+| --- | --- |
+| Restaurant and Payment | Qualify a standalone restaurant workflow, a pinned consumer using the existing Payment imports and profile, and the parent callers and Carbon inputs. |
+| Neovim and ERP | Run headless Neovim/LSP smoke and ERP end-to-end scenarios. Replace parent product specs, imports, and release checks with qualified equivalents. |
+| Browser, IDE and Office, Caret Suite | Reconcile active release fixes upstream. Replace parent CLI dispatch, imports, bootstrap inputs, and P5 jobs with pinned equivalents. Verify browser example pin independently. |
+| SimpleOS | Qualify independent image build, QEMU guest workload, and target-kit consumer with the exact host SDK. Keep compiler target and ABI checks in Simple. |
+
+The [tracking receipt](repo_split_db_migration_receipt_2026-12-16.sdn) records 89 bugs and 89 todos transferred across four repos. Feature record ownership and transfer still need an audit. The [docs and tests receipt](repo_split_docs_tests_migration_receipt_2026-12-16.sdn) records the copy history. Before removing each compatibility copy, satisfy the [Phase 2 gates](two_phase_repository_split_plan_2026-12-16.md#3-phase-2--cut-over-callers-and-remove-the-legacy-source) and land a scoped cutover PR. Optional game and demo destinations remain candidates under the split plan and need independent handoff evidence.

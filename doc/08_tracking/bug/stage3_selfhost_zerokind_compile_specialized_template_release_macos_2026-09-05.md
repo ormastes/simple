@@ -5,7 +5,7 @@ Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
 **Date:** 2026-09-05
-**Status:** OPEN — blocks the adhoc full-CLI lane at `5418d2075bb` on this host
+**Status:** VERIFICATION_PENDING (2026-12-20 mac-vp-sync: PR #18688/#18757 merged; awaiting macOS aarch64 Stage-3 ZeroKind=0 receipt in Wave 2; previously: OPEN — blocks the adhoc full-CLI lane at `5418d2075bb` on this host)
 **Area:** compiler / 50.mir lowering (stage2 pure-Simple compiler compiling itself)
 **Related:** `zerokind_is_a_corrupt_aggregate_2026-09-03.md` (OPEN, root cause characterised, fix not identified),
 `zerokind_roams_between_victims_avoidance_edits_are_not_fixes_2026-09-02.md`,

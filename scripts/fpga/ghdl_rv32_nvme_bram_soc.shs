@@ -101,9 +101,14 @@ echo "OK"
 
 # 4. Run from WORK_DIR so the SoC's BRAM INIT file opens resolve. Persist log.
 echo "  Running simulation (log: $LOG) ..."
-(cd "$WORK_DIR" && ghdl -r --std=08 --workdir="$WORK_DIR" tb_rv32_nvme_bram_soc \
+if (cd "$WORK_DIR" && ghdl -r --std=08 --workdir="$WORK_DIR" tb_rv32_nvme_bram_soc \
   -gTINY_RAM_WORDS="$RAM_WORDS" -gTINY_RDISK_WORDS="$RDISK_WORDS" \
-  --stop-time=450ms > "$LOG" 2>&1) || true
+  --stop-time=450ms) > "$LOG" 2>&1; then
+  SIM_STATUS=0
+else
+  SIM_STATUS=$?
+fi
+printf '%s\n' "$SIM_STATUS" > "$EVIDENCE_DIR/sim.status"
 cp "$LOG" "$EVIDENCE_DIR/sim.log"
 cp "$WORK_DIR/fw.bin" "$EVIDENCE_DIR/fw.bin"
 cp "$WORK_DIR/rv32_flat.mem" "$EVIDENCE_DIR/rv32_flat.mem"
@@ -111,6 +116,10 @@ cp "$WORK_DIR/rv32_ramdisk.mem" "$EVIDENCE_DIR/rv32_ramdisk.mem"
 cp "$WORK_DIR/analyse.log" "$EVIDENCE_DIR/analyse.log"
 cp "$WORK_DIR/elaborate.log" "$EVIDENCE_DIR/elaborate.log"
 cp "$LOG" "$LEGACY_LOG"
+if [ "$SIM_STATUS" -ne 0 ]; then
+  echo "STATUS: FAIL ghdl-rv32-nvme-bram-soc simulator-exit=$SIM_STATUS (see $LOG)"
+  exit "$SIM_STATUS"
+fi
 grep -E "RV32_NVMEBRAM_(UART_LINE|BOOT_DONE|BOOT_STUCK|OBS_MAGIC|OBS_STATUS|OBS_UART_)" "$LOG" | tail -12
 
 for marker in \
@@ -134,8 +143,18 @@ if grep -q "RV32_NVMEBRAM_BOOT_DONE reached=NVME_FW_PASS" "$LOG" &&
    grep -q "RV32_NVMEBRAM_OBS_MAGIC_OK" "$LOG" &&
    grep -q "RV32_NVMEBRAM_OBS_STATUS pass='1' fail='0'" "$LOG" &&
    grep -q "RV32_NVMEBRAM_OBS_UART_MATCH" "$LOG"; then
-  echo "STATUS: PASS ghdl-rv32-nvme-bram-soc (fw PASS marker + obs transcript match on the synth SoC RTL)"
-  exit 0
+  FAILURE_SCAN_STATUS=0
+  grep -Eq "RV32_NVMEBRAM_(BOOT_DONE reached=NVME_FW_FAIL|BOOT_STUCK|OBS_(BAD_(SIG|ECHO)|MAGIC_BAD|UART_MISMATCH)|OBS_STATUS (pass='[^1]'|pass='1' fail='[^0]'))" "$LOG" ||
+    FAILURE_SCAN_STATUS=$?
+  case "$FAILURE_SCAN_STATUS" in
+    1)
+      echo "STATUS: PASS ghdl-rv32-nvme-bram-soc (fw PASS marker + obs transcript match on the synth SoC RTL)"
+      exit 0
+      ;;
+    0) echo "STATUS: FAIL ghdl-rv32-nvme-bram-soc (conflicting terminal markers — see $LOG)" ;;
+    *) echo "STATUS: FAIL ghdl-rv32-nvme-bram-soc (could not scan failure markers — see $LOG)" ;;
+  esac
+  exit 1
 fi
 if grep -q "reached=NVME_FW_FAIL" "$LOG"; then
   echo "STATUS: DIVERGENCE ghdl-rv32-nvme-bram-soc (fw ran but selftest FAILed on the synth SoC)"

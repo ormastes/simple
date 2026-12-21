@@ -193,19 +193,42 @@ qualify_archive() {
   _prefix="$_tmp_work/install/$_top_dir"
   [ -d "$_prefix" ] || { echo "qualify-sdk-install: extracted prefix missing: $_prefix" >&2; exit 1; }
 
-  # Strip repo checkout, seed, and preinstalled tools from PATH and environment.
+  # Strip repo checkout, seed, and preinstalled simple/spm tools from PATH while
+  # preserving OS system and native compiler/linker toolchain directories
+  # (Windows System32/MSVC/Windows SDK/LLVM, macOS Homebrew LLVM).
   OLD_PATH=$PATH
-  _sys_cc_dir=""
-  for _cc_cand in cc gcc clang; do
+  _repo_abs=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd -P)
+  _clean_path="$_prefix/bin"
+  _old_ifs=$IFS
+  IFS=':'
+  for _pdir in $OLD_PATH; do
+    [ -n "$_pdir" ] || continue
+    case "$_pdir" in
+      */target/bootstrap*|*/bin/release*|*/.cargo/bin*) continue ;;
+      */.toolchains/llvm*/bin|*/llvm*/bin|*/LLVM*/bin|*/clang*/bin|*/mingw*/bin|/opt/homebrew/opt/llvm/bin|*/VC/Tools/MSVC*|*/Windows\ Kits*|*/Windows/System32*|*/Windows/system32*|*/WINDOWS/System32*)
+        _clean_path="$_clean_path:$_pdir"
+        ;;
+      "$_repo_abs"|$_repo_abs/*) continue ;;
+      /usr/bin|/bin|/usr/local/bin)
+        _clean_path="$_clean_path:$_pdir"
+        ;;
+    esac
+  done
+  IFS=$_old_ifs
+  for _cc_cand in cc gcc clang clang-cl; do
     if _cc_p=$(PATH="$OLD_PATH" command -v "$_cc_cand" 2>/dev/null); then
-      _sys_cc_dir=$(dirname -- "$_cc_p")
-      break
+      _cc_d=$(dirname -- "$_cc_p")
+      case ":$_clean_path:" in
+        *":$_cc_d:"*) ;;
+        *)
+          case "$_cc_d" in
+            "$_repo_abs"|$_repo_abs/*|*/target/bootstrap*|*/bin/release*) ;;
+            *) _clean_path="$_clean_path:$_cc_d" ;;
+          esac
+          ;;
+      esac
     fi
   done
-  _clean_path="$_prefix/bin:/usr/bin:/bin"
-  if [ -n "$_sys_cc_dir" ] && [ "$_sys_cc_dir" != "/usr/bin" ] && [ "$_sys_cc_dir" != "/bin" ]; then
-    _clean_path="$_clean_path:$_sys_cc_dir"
-  fi
 
   _receipts_tmp="$_tmp_work/receipts.sdn"
   printf 'receipts:\n' > "$_receipts_tmp"
@@ -1083,7 +1106,7 @@ EOF
 
   {
     printf '#!/bin/sh\n'
-    printf 'HOST_SHS=%s\n' "'$DEFAULT_SOURCE_ROOT/scripts/lib/host.shs'"
+    printf 'HOST_SHS_ROOT=%s\n' "'$DEFAULT_SOURCE_ROOT'"
     printf 'MOCK_MODE=%s\n' "$_bms_mode"
   } > "$_bms_dir/bin/spm"
   cat >> "$_bms_dir/bin/spm" <<'EOF'
@@ -1100,7 +1123,7 @@ if [ "${1:-}" = "install" ]; then
   done
   [ -f "$archive" ] && [ -f "$sha_file" ] || { echo "missing archive or sha256" >&2; exit 1; }
   exp=$(awk 'NR == 1 { print $1 }' "$sha_file")
-  . "$HOST_SHS"
+  . "$HOST_SHS_ROOT/scripts/lib/host.shs"
   act=$(host_sha256_file "$archive") || { echo "cannot hash $archive" >&2; exit 1; }
   [ "$exp" = "$act" ] || { echo "checksum mismatch" >&2; exit 1; }
   [ "$MOCK_MODE" != "no_payload" ] || exit 0

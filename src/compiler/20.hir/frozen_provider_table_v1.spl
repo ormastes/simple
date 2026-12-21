@@ -1906,6 +1906,40 @@ pub fn frozen_provider_fpt2_module_layout_names_v1(
         i = i + 1
     Ok(out)
 
+# True when every declaration recorded for `module_id` in this FPT2 slab can be
+# served to MIR without loading its interface-only HirModule.
+# FPT2 v1 represents free/extern functions completely, whereas:
+#   - FPT_DECL_CONST omits HirType, value expr, visibility, and defining_module
+#     (MIR declare_imported_globals reads provider.constants from HirModule).
+#   - FPT_DECL_STRUCT / FPT_DECL_CLASS omit field HirTypes, LayoutAttr,
+#     target-aware composite_layout_digests, result_err_layout_types, and
+#     struct_field_hir_type (required by Result Err and array-return layouts).
+#   - FPT_DECL_ENUM omits variant payload HirTypes; FPT_DECL_TRAIT omits HirTrait.
+#   - FPT_FLAG_INLINE functions omit inline/generic body metadata.
+# reason: boolean completeness predicate matching sibling frozen_provider_fpt2_* APIs
+@allow(primitive_api)
+pub fn frozen_provider_fpt2_module_is_mir_interface_complete_v1(
+    port: FrozenProviderMmapPortV1,
+    handle: FrozenProviderMappedHandleV1,
+    module_id: text
+) -> Result<bool, text>:
+    val mod_entry = frozen_provider_fpt2_lookup_module_v1(port, handle, module_id)?
+    var i = 0
+    while i < mod_entry.decl_count:
+        val ord = mod_entry.decl_start_ord + i
+        val row_off = handle.decl_table_off + ord * FPT2_DECL_ROW_BYTES_V1
+        val rd = frozen_provider_mmap_read_slice_v1(port, handle, row_off.to_u64(), FPT2_DECL_ROW_BYTES_V1.to_u64())
+        if not rd.ok:
+            return Err(rd.error)
+        val kind = bytes_read_le_at(rd.bytes, 8, 4) as i64
+        val flags = bytes_read_le_at(rd.bytes, 12, 4) as i64
+        if kind != FPT_DECL_FN and kind != FPT_DECL_EXTERN_FN:
+            return Ok(false)
+        if (flags & FPT_FLAG_INLINE) != 0:
+            return Ok(false)
+        i = i + 1
+    Ok(true)
+
 # Atomically seal an FPT2 pack slab under `{root_dir}/{rel_path}` with readback verification.
 # reason: generation is an explicit positive revision integer on the boundary
 @allow(primitive_api)
@@ -2360,7 +2394,7 @@ export frozen_provider_decode_validated_v1
 export frozen_provider_fpt2_encode_pack_v1, frozen_provider_fpt2_decode_validated_v1
 export frozen_provider_fpt2_attach_artifact_v1, frozen_provider_fpt2_lookup_module_v1
 export frozen_provider_fpt2_lookup_decl_v1, frozen_provider_fpt2_resolve_ordinary_v1, frozen_provider_fpt2_load_inline_body_mmap_v1
-export frozen_provider_fpt2_module_layout_names_v1, frozen_provider_fpt2_seal_v1, frozen_provider_fpt2_probe_generation_v1
+export frozen_provider_fpt2_module_layout_names_v1, frozen_provider_fpt2_module_is_mir_interface_complete_v1, frozen_provider_fpt2_seal_v1, frozen_provider_fpt2_probe_generation_v1
 export frozen_provider_store_new_v1, frozen_provider_publish_v1
 export frozen_provider_evict_unpinned_v1, frozen_provider_evict_unpinned_mmap_v1
 export frozen_provider_pin_v1, frozen_provider_pin_latest_v1, frozen_provider_retire_pin_v1

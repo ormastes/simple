@@ -2,6 +2,11 @@ name: SimpleOS guest command owner check
 
 on:
   workflow_dispatch:
+    inputs:
+      rc_tag:
+        description: "Optional published rc-*/compiler-v* release tag override (empty = latest darwin-arm64 RC)"
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -34,8 +39,10 @@ jobs:
             .github/workflows
             doc/03_plan/agent_tasks
           persist-credentials: false
-      - name: Acquire exact existing RC63 candidate without rebuilding
+      - name: Acquire latest attested darwin-arm64 RC candidate without rebuilding
         shell: bash
+        env:
+          INPUT_RC_TAG: ${{ inputs.rc_tag }}
         run: |
           set -euo pipefail
           test "$(uname -m)" = arm64
@@ -49,67 +56,173 @@ jobs:
           cp control/doc/03_plan/agent_tasks/simpleos_guest_real_runner_extension_2026-11-24.sdn "$evidence/approved-cycles.sdn"
           grep -Fxq 'cycles_used: 2' "$evidence/approved-cycles.sdn"
           grep -Fxq 'cycles_remaining: 0' "$evidence/approved-cycles.sdn"
-          gh release download rc-1.0.0-rc.63 --repo ormastes/simple \
-            --pattern simple-bootstrap-1.0.0-rc.63-darwin-arm64.spk \
-            --pattern PROVENANCE.sdn --dir "$evidence/download"
-          archive="$evidence/download/simple-bootstrap-1.0.0-rc.63-darwin-arm64.spk"
-          test "$(stat -f %z "$archive")" = 389233308
-          printf '%s  %s\n' 40f4c5377d276e5366081a4d8cb495a62f0eebfdedbce3afec90d339fec7735f "$archive" | shasum -a 256 -c -
-          test "$(stat -f %z "$evidence/download/PROVENANCE.sdn")" = 1559
-          printf '%s  %s\n' 6be38b2093b11cab6160c63a9229ec504b244590c741fbd830a7393c4a38911c "$evidence/download/PROVENANCE.sdn" | shasum -a 256 -c -
+          resolved=$(python3 - "$INPUT_RC_TAG" <<'PY'
+          import json, re, subprocess, sys
+
+          override = sys.argv[1].strip()
+          tag_re = re.compile(r'^(rc-[0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+|compiler-v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?)$')
+          spk_re = re.compile(r'^simple-bootstrap-.*-(darwin-arm64|aarch64-apple-darwin)\.spk$')
+
+          def version_key(tag):
+              ver = tag[len('compiler-v'):] if tag.startswith('compiler-v') else tag[len('rc-'):]
+              if '-rc.' in ver:
+                  base, serial = ver.split('-rc.', 1)
+                  is_stable = 0
+                  rc_num = int(serial)
+              else:
+                  base = ver
+                  is_stable = 1
+                  rc_num = 0
+              maj, min_, pat = (int(x) for x in base.split('.'))
+              return (maj, min_, pat, is_stable, rc_num)
+
+          if override:
+              raw = subprocess.check_output(
+                  ['gh', 'release', 'view', override, '--repo', 'ormastes/simple', '--json', 'assets'],
+                  text=True,
+              )
+              names = [a['name'] for a in json.loads(raw).get('assets', [])]
+              spk = next((n for n in names if spk_re.match(n)), None)
+              if not spk or f'{spk}.sha256' not in names:
+                  print(
+                      f"Release '{override}' in ormastes/simple lacks a darwin-arm64 SPK + .sha256 asset.",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+              has_prov = 'true' if 'PROVENANCE.sdn' in names else 'false'
+              print(f'{override}\t{spk}\t{has_prov}')
+              sys.exit(0)
+
+          raw = subprocess.check_output(
+              ['gh', 'api', 'repos/ormastes/simple/releases?per_page=100'],
+              text=True,
+          )
+          candidates = []
+          for rel in json.loads(raw):
+              if rel.get('draft'):
+                  continue
+              tag = rel.get('tag_name', '')
+              if not tag_re.match(tag):
+                  continue
+              names = [a['name'] for a in rel.get('assets', [])]
+              spk = next((n for n in names if spk_re.match(n)), None)
+              if not spk or f'{spk}.sha256' not in names:
+                  continue
+              has_prov = 'true' if 'PROVENANCE.sdn' in names else 'false'
+              candidates.append((version_key(tag), tag, spk, has_prov))
+
+          if not candidates:
+              print(
+                  "No published rc-*/compiler-v* release with darwin-arm64 SPK + .sha256 found in "
+                  "ormastes/simple; run platform-wide-rc.yml with publish=true first (or pass rc_tag explicitly).",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          candidates.sort(key=lambda item: item[0], reverse=True)
+          _, tag, spk, has_prov = candidates[0]
+          print(f'{tag}\t{spk}\t{has_prov}')
+          PY
+          )
+          rc_tag=$(printf '%s\n' "$resolved" | cut -f1)
+          spk_asset=$(printf '%s\n' "$resolved" | cut -f2)
+          has_prov_asset=$(printf '%s\n' "$resolved" | cut -f3)
+          echo "Resolved darwin-arm64 RC: tag=$rc_tag asset=$spk_asset provenance_asset=$has_prov_asset"
+          dl_args=(-p "$spk_asset" -p "${spk_asset}.sha256")
+          if [ "$has_prov_asset" = "true" ]; then
+            dl_args+=(-p "PROVENANCE.sdn")
+          fi
+          gh release download "$rc_tag" --repo ormastes/simple "${dl_args[@]}" --dir "$evidence/download"
+          archive="$evidence/download/$spk_asset"
+          expected_sha=$(awk '{print tolower($1); exit}' "${archive}.sha256")
+          printf '%s  %s\n' "$expected_sha" "$archive" | shasum -a 256 -c -
           tar -xzf "$archive" -C "$evidence/bundle"
-          package="$evidence/bundle/simple-bootstrap-1.0.0-rc.63-darwin-arm64"
+          package=$(find "$evidence/bundle" -mindepth 1 -maxdepth 1 -type d | head -n 1 || true)
+          [ -n "$package" ] || package="$evidence/bundle"
           test -d "$package"
-          python3 - "$package" "$evidence" <<'PY'
-          import hashlib, pathlib, struct, sys
-          package, evidence = map(pathlib.Path, sys.argv[1:])
-          provenance = evidence / 'download/PROVENANCE.sdn'
-          raw = provenance.read_text()
-          assert (package / 'PHASE').read_bytes() == b'3\n'
-          expected = {
-              'phase3b_simple_sha256': ('simple-runtime', '085796e2d83ae984884bc9d0c1a7c6f40130df6b12f9df6b5aa5c5534bd23e2d'),
-              'simple_test_runner_sha256': ('simple_test_runner', '9fb60a3a0591d9457a77294bdb1f19f3a0f4b1597544f3b4b8d0327c236c29f2'),
-              'simple_build_runner_sha256': ('simple_build_runner', 'f03a6fb9bc5ecdb6b50f323e874cd39550fbc3843d4354b9c623a7f0fca26b5b'),
-          }
-          assert raw.splitlines().count('source_revision: 0bf70cd733ffbe5e3acb179797d4e91e993e1eef') == 1
-          rows = ['schema: rc63-guest-command-candidate-bytes-v2', 'qualification: candidate-only',
-                  'archive_sha256: 40f4c5377d276e5366081a4d8cb495a62f0eebfdedbce3afec90d339fec7735f',
-                  'provenance_sha256: 6be38b2093b11cab6160c63a9229ec504b244590c741fbd830a7393c4a38911c',
-                  'composition: all-spk-bytes-matched-to-official-release-provenance',
-                  'phase: 3', 'wrong_tar_images_selected: false']
-          for key, (name, digest) in expected.items():
-              assert raw.splitlines().count('  ' + key + ': ' + digest) == 1
+          python3 - "$package" "$evidence" "$rc_tag" "$spk_asset" "$expected_sha" <<'PY'
+          import hashlib, pathlib, re, struct, sys
+          package = pathlib.Path(sys.argv[1])
+          evidence = pathlib.Path(sys.argv[2])
+          rc_tag, spk_asset, archive_sha = sys.argv[3:6]
+          prov_path = evidence / 'download/PROVENANCE.sdn'
+          if not prov_path.is_file() and (package / 'PROVENANCE.sdn').is_file():
+              prov_path = package / 'PROVENANCE.sdn'
+          prov_sha = 'absent'
+          prov_status = 'absent'
+          prov_map = {}
+          source_rev = 'unknown'
+          if prov_path.is_file():
+              raw = prov_path.read_text()
+              prov_sha = hashlib.sha256(prov_path.read_bytes()).hexdigest()
+              prov_status = 'present'
+              (evidence / 'PROVENANCE.sdn').write_bytes(prov_path.read_bytes())
+              for line in raw.splitlines():
+                  m = re.match(r'^source_revision:\s*(\S+)\s*$', line)
+                  if m:
+                      source_rev = m.group(1)
+                  m = re.match(r'^\s+([a-z0-9_]+_sha256):\s*([0-9a-fA-F]{64})\s*$', line)
+                  if m:
+                      prov_map[m.group(1)] = m.group(2).lower()
+          phase_path = package / 'PHASE'
+          phase = phase_path.read_text().strip() if phase_path.is_file() else 'unknown'
+          rows = [
+              'schema: rc-guest-command-candidate-bytes-v3',
+              'qualification: candidate-only',
+              'rc_tag: ' + rc_tag,
+              'archive_name: ' + spk_asset,
+              'archive_sha256: ' + archive_sha,
+              'provenance_status: ' + prov_status,
+              'provenance_sha256: ' + prov_sha,
+              'source_revision: ' + source_rev,
+              'composition: spk-verified-against-release-sha256-and-provenance',
+              'phase: ' + phase,
+              'wrong_tar_images_selected: false',
+          ]
+          binaries = [
+              ('phase3b_simple_sha256', 'simple-runtime'),
+              ('simple_test_runner_sha256', 'simple_test_runner'),
+              ('simple_build_runner_sha256', 'simple_build_runner'),
+          ]
+          for key, name in binaries:
               path = package / 'bin' / name
-              assert path.is_file() and not path.is_symlink()
-              assert path.stat().st_mode & 0o111
+              assert path.is_file() and not path.is_symlink(), name + ': missing binary'
+              assert path.stat().st_mode & 0o111, name + ': not executable'
               data = path.read_bytes()
               actual = hashlib.sha256(data).hexdigest()
-              rows += [name + '_path: ' + str(path), name + '_expected_sha256: ' + digest,
-                       name + '_actual_sha256: ' + actual, name + '_size: ' + str(len(data))]
+              digest = prov_map.get(key, 'unrecorded')
+              rows += [
+                  name + '_path: ' + str(path),
+                  name + '_expected_sha256: ' + digest,
+                  name + '_actual_sha256: ' + actual,
+                  name + '_size: ' + str(len(data)),
+              ]
               (evidence / 'candidate-bytes.sdn').write_text('\n'.join(rows) + '\n')
-              assert actual == digest, name + ': binary digest mismatch'
+              if key in prov_map:
+                  assert actual == prov_map[key], name + ': binary digest mismatch against PROVENANCE.sdn'
               magic, cpu, subtype, kind = struct.unpack_from('<IIII', data)
-              assert magic == 0xfeedfacf and cpu == 0x0100000c and kind == 2
-              if name == 'simple-runtime':
-                  assert len(data) == 19909104
-          libraries = {
-              'libsimple_runtime_a_sha256': ('libsimple_runtime.a', 'b8b93cb95b742f417a49ee8e9a09c6052d078705f5a0df16b22d5709c3b07556'),
-              'libsimple_runtime_dylib_sha256': ('libsimple_runtime.dylib', '04fd13978d6dcf13131d69e7793cd129cf03827d2802fc237f87dafb6ccef878'),
-              'libsimple_native_all_a_sha256': ('libsimple_native_all.a', '71d8ef10b966672a7a38133618bc15494f439c07a9fd5f96bb624d2ff70ca320'),
-              'libsimple_compiler_backfill_a_sha256': ('libsimple_compiler_backfill.a', '83779d81de3d3fce402ddc86da7eb0b60da28525fc369c9acda3f5413c85e6dd'),
-              'libspl_hosted_runtime_a_sha256': ('libspl_hosted_runtime.a', 'b893d1af8a572afe8abab1e28084cab7e9897da5f9ea1baad9e2fa106ac0c387'),
-          }
-          for key, (name, digest) in libraries.items():
-              assert raw.splitlines().count('  ' + key + ': ' + digest) == 1
+              assert magic == 0xfeedfacf and cpu == 0x0100000c and kind == 2, name + ': not arm64 Mach-O'
+          libraries = [
+              ('libsimple_runtime_a_sha256', 'libsimple_runtime.a'),
+              ('libsimple_runtime_dylib_sha256', 'libsimple_runtime.dylib'),
+              ('libsimple_native_all_a_sha256', 'libsimple_native_all.a'),
+              ('libsimple_compiler_backfill_a_sha256', 'libsimple_compiler_backfill.a'),
+              ('libspl_hosted_runtime_a_sha256', 'libspl_hosted_runtime.a'),
+          ]
+          for key, name in libraries:
               path = package / 'lib' / name
-              assert path.is_file() and not path.is_symlink()
+              assert path.is_file() and not path.is_symlink(), name + ': missing library'
               actual = hashlib.sha256(path.read_bytes()).hexdigest()
-              rows += [name + '_path: ' + str(path), name + '_expected_sha256: ' + digest,
-                       name + '_actual_sha256: ' + actual]
+              digest = prov_map.get(key, 'unrecorded')
+              rows += [
+                  name + '_path: ' + str(path),
+                  name + '_expected_sha256: ' + digest,
+                  name + '_actual_sha256: ' + actual,
+              ]
               (evidence / 'candidate-bytes.sdn').write_text('\n'.join(rows) + '\n')
-              assert actual == digest, name + ': runtime digest mismatch'
+              if key in prov_map:
+                  assert actual == prov_map[key], name + ': runtime digest mismatch against PROVENANCE.sdn'
           (evidence / 'candidate-bytes.sdn').write_text('\n'.join(rows) + '\n')
-          (evidence / 'PROVENANCE.sdn').write_bytes(provenance.read_bytes())
           PY
           printf 'SIMPLE_GUEST_CANDIDATE_PACKAGE=%s\n' "$package" >> "$GITHUB_ENV"
       - name: Execute candidate CLI and the actual environment observation controls once

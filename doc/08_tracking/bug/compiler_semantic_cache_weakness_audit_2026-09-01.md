@@ -239,3 +239,62 @@ Fixed in this lane (verified on `linux_aarch64`, Dec-16 `bin/local/simple`
   `reader_pin_gc_authoritative_delete_available()` is `false`) and
   `fast_gc_candidate_order_contract_spec` 0/1 (source-text drift on
   `modified_time` and `protected_paths.contains_key`).
+
+## 2026-12-20 addendum (Lane 3 — `work/rel100-cplan-tooling-cache-20261220`)
+
+Closed the remaining pure-Simple semantic decoder / kind-7 `native_object` /
+CSG-004 NFC path-identity correctness gaps (verified on `linux_aarch64`,
+`bin/local/simple`
+`sha256:8fa24ec3f70f7103e1b59f238edf6d55e88568f2faa5bcbda5d64ee35d58eb11`):
+
+- **Critical Correctness Gap 1 (semantic decoders & `native_object` kind 7):**
+  - Hardened `canonical_file_ast_decode_v1` (`canonical_file_ast_decode_bounded_v1`),
+    `canonical_semantic_read_set_decode_v1` (`canonical_semantic_read_set_decode_bounded_v1`),
+    and `canonical_public_summary_decode_v1` (`canonical_public_summary_decode_bounded_v1`)
+    in `src/compiler/00.common/cache_contract/canonical_cache_codec_v1.spl` to
+    enforce explicit payload/item/text bounds and exact canonical wire-byte
+    equality (`encode(decoded) == bytes`), rejecting unsorted or duplicate wire
+    entries fail-closed instead of silently re-sorting during payload validation.
+  - Added canonical Kind ID 7 `NativeObjectEnvelopeV1` codec
+    (`canonical_cache_kind_native_object_v1() == 7`,
+    `canonical_native_object_encode_v1`,
+    `canonical_native_object_decode_bounded_v1`,
+    `canonical_native_object_decode_v1`,
+    `canonical_native_object_digest_v1`) binding `scope_digest`,
+    `action_digest`, `producer_receipt_digest`, `object_format`
+    (`elf`/`macho`/`coff`/`wasm` with binary magic-header verification), and
+    `object_digest == sha256(object_bytes)`.
+  - Completed `verified_kind_object_view_v1` dependency extraction across
+    `"public_summary"`, `"file_ast"`, `"semantic_read_set"`, and
+    `"native_object"`.
+  - Added `verified_cas_semantic_kind_admitted_v1`,
+    `verified_cas_semantic_digest_v1`, and
+    `verified_cas_verify_semantic_bytes_v1` in
+    `src/compiler/80.driver/cache/cas/verified_cas_kind_registry_v1.spl` and
+    `verified_cas_put_semantic_v1`, `verified_cas_get_semantic_v1`,
+    `verified_cas_put_native_object_v1`, `verified_cas_get_native_object_v1`,
+    and `verified_cas_native_object_path_v1` in
+    `src/compiler/80.driver/cache/cas/verified_cas_store.spl` (preserving the
+    13-kind host SFFI registry parity, supporting full 32 MiB
+    `VERIFIED_CAS_MAX_ENVELOPE_BYTES_V1` readback via
+    `read_only_file_view_open_v1` + `_cas_buffered_read_slice_v1`, enforcing
+    per-level `dir_is_real_no_follow` creation and `file_create_exclusive` temp
+    staging, and rejecting synthetic unverified envelopes, symlinked object
+    hierarchies, and tampered disk objects fail-closed).
+- **CSG-004 (Unicode NFC & `CaseFoldedNfc` path identity):**
+  - Added `logical_source_path_nfc_utf8_valid_v1` and
+    `logical_source_path_case_fold_nfc_v1` in
+    `src/compiler/00.common/cache_contract/snapshot_contract_v1.spl`,
+    integrating `cache_path_policy_v1` (Windows ADS/device/trim-alias rejection),
+    strict RFC 3629 UTF-8 scalar decoding, decomposed NFD combining-mark /
+    Hangul-Jamo / NFC-singleton rejection, and non-ASCII Latin-1 / Latin-Ext-A /
+    Greek / Cyrillic case folding, and wired `compile_snapshot_freezer.spl`
+    (`_path_key` and `_witnesses_match_sources`) through
+    `logical_source_path_case_fold_nfc_v1`.
+- **Unit verification:** `verified_cas_semantic_decoders_spec` 6/6 PASS,
+  `verified_cas_kind_registry_v1_spec` 7/7 PASS,
+  `rev02_frozen_file_ast_codec_spec` 5/5 PASS,
+  `coherent_snapshot_cas_spec` 11/11 PASS.
+- **Audit status:** Remains `open` because CSG-001 native-C daemon v1 authority
+  (`src/runtime/runtime_cache_host_authority_v1.c`), CSG-002 production driver
+  cutover, and CSG-003/005/006/008/009/010 remain open.

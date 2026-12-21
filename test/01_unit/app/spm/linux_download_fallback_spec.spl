@@ -1,0 +1,282 @@
+use std.spec.*
+use app.pkg.tools_gh.{
+    GithubToolsReleaseEntry,
+    download_and_install_split_repo_release,
+    select_split_repo_release_from_entries,
+    split_repo_archive_candidates,
+    SplitRepoReleaseRequest
+}
+use app.spm.cmd_install.{cmd_install, format_cmd_install_missing_release_diagnostic}
+use app.spm.config.{default_config}
+use app.spm.ecosystem_repos.{
+    canonical_ecosystem_repo_ids,
+    ecosystem_release_asset_hint,
+    format_missing_ecosystem_release_diagnostic,
+    resolve_ecosystem_repo
+}
+use app.spm.prerelease_policy.{SpmPrereleaseModeV1}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_write, secure_temp_dir}
+use std.nogc_sync_mut.io.process_ops.{process_run}
+
+fn _write_empty_release_mock_gh(script_path: text, assets_dir: text) -> bool:
+    val json_path = assets_dir + "/releases.json"
+    if not file_write(json_path, "[]"):
+        return false
+    var body = "#!/bin/sh\nset -eu\n"
+    body = body + "if [ \"$1\" = \"api\" ]; then\n"
+    body = body + "  cat \"{json_path}\"\n"
+    body = body + "  exit 0\n"
+    body = body + "fi\n"
+    body = body + "exit 1\n"
+    if not file_write(script_path, body):
+        return false
+    val (_, _, rc) = process_run("chmod", ["+x", script_path])
+    rc == 0
+
+fn _write_windows_only_release_mock_gh(script_path: text, assets_dir: text, archive_prefix: text) -> bool:
+    val json_path = assets_dir + "/releases.json"
+    val payload = "[{\"tag_name\":\"v0.2.0\",\"name\":\"v0.2.0\",\"draft\":false,\"prerelease\":false,\"published_at\":\"2026-12-20T00:00:00Z\",\"assets\":[{\"name\":\"" + archive_prefix + "-0.2.0-windows-x86_64.tar.gz\"}]}]"
+    if not file_write(json_path, payload):
+        return false
+    var body = "#!/bin/sh\nset -eu\n"
+    body = body + "if [ \"$1\" = \"api\" ]; then\n"
+    body = body + "  cat \"{json_path}\"\n"
+    body = body + "  exit 0\n"
+    body = body + "fi\n"
+    body = body + "exit 1\n"
+    if not file_write(script_path, body):
+        return false
+    val (_, _, rc) = process_run("chmod", ["+x", script_path])
+    rc == 0
+
+describe "spm Linux download resolution, platform matching, and fallback diagnostics":
+    it "resolves all 8 split ecosystem selectors to canonical ormastes/* repos and main branches":
+        val expected_ids = [
+            "simple-restaurant",
+            "simple-payment",
+            "simple.nvim",
+            "simple-erp",
+            "simple-browser",
+            "simple-caret-suite",
+            "simple-ide",
+            "simple-os"
+        ]
+        val canonical_ids = canonical_ecosystem_repo_ids()
+        expect(canonical_ids.len()).to_equal(8)
+        for pkg_id in expected_ids:
+            expect(canonical_ids.contains(pkg_id)).to_equal(true)
+            val resolved = resolve_ecosystem_repo(pkg_id)
+            expect(resolved.is_some()).to_equal(true)
+            if val Some(spec) = resolved:
+                expect(spec.id).to_equal(pkg_id)
+                expect(spec.gh_repo).to_equal("ormastes/" + pkg_id)
+                expect(spec.git_url).to_equal("https://github.com/ormastes/" + pkg_id)
+                expect(spec.archive_prefix).to_equal(pkg_id)
+                expect(spec.branch).to_equal("main")
+
+        val noarch_ids = ["simple-restaurant", "simple-payment", "simple.nvim", "simple-erp", "simple-os"]
+        for pkg_id in noarch_ids:
+            if val Some(spec) = resolve_ecosystem_repo(pkg_id):
+                expect(spec.supports_noarch_spk).to_equal(true)
+
+        val binary_only_ids = ["simple-browser", "simple-caret-suite", "simple-ide"]
+        for pkg_id in binary_only_ids:
+            if val Some(spec) = resolve_ecosystem_repo(pkg_id):
+                expect(spec.supports_noarch_spk).to_equal(false)
+
+    it "matches Linux archives for both linux-x86_64 and linux-aarch64 across noarch and binary-only repos":
+        val platforms = ["linux-x86_64", "linux-aarch64"]
+        for plat in platforms:
+            expect(split_repo_archive_candidates("simple-browser", "1.0.0", plat, "release", false))
+                .to_equal(["simple-browser-1.0.0-{plat}.tar.gz"])
+            expect(split_repo_archive_candidates("simple-payment", "1.0.0", plat, "release", true))
+                .to_equal(["simple-payment-1.0.0-{plat}.tar.gz", "simple-payment-1.0.0-noarch.spk"])
+
+            val linux_entries = [
+                GithubToolsReleaseEntry(
+                    tag: "v1.0.0",
+                    name: "v1.0.0",
+                    prerelease: false,
+                    published_at: "2026-12-20T00:00:00Z",
+                    assets: [
+                        "simple-ide-1.0.0-{plat}.tar.gz",
+                        "simple-ide-1.0.0-{plat}.tar.gz.sha256"
+                    ]
+                )
+            ]
+            val picked = select_split_repo_release_from_entries(
+                linux_entries, "simple-ide", "", "", plat, "release", false, SpmPrereleaseModeV1.Disallow
+            )
+            match picked:
+                case Ok(tuple):
+                    expect(tuple.0).to_equal("v1.0.0")
+                    expect(tuple.2).to_equal("simple-ide-1.0.0-{plat}.tar.gz")
+                case Err(msg):
+                    fail(msg)
+
+            if val Some(bin_spec) = resolve_ecosystem_repo("simple-caret-suite"):
+                val hint = ecosystem_release_asset_hint(bin_spec, plat)
+                expect(hint).to_equal("simple-caret-suite-<version>-{plat}.tar.gz")
+
+            if val Some(noarch_spec) = resolve_ecosystem_repo("simple-os"):
+                val hint = ecosystem_release_asset_hint(noarch_spec, plat)
+                expect(hint).to_contain("simple-os-<version>-{plat}.tar.gz")
+                expect(hint).to_contain("simple-os-<version>-noarch.spk")
+
+    it "formats actionable empty-release and missing-Linux-asset diagnostics naming repo, platform, and Git fallback":
+        val empty_entries: [GithubToolsReleaseEntry] = []
+        val win_only_entries = [
+            GithubToolsReleaseEntry(
+                tag: "v0.3.0",
+                name: "v0.3.0",
+                prerelease: false,
+                published_at: "2026-12-20T00:00:00Z",
+                assets: [
+                    "simple-browser-0.3.0-windows-x86_64.tar.gz",
+                    "simple-browser-0.3.0-darwin-arm64.tar.gz"
+                ]
+            )
+        ]
+
+        for plat in ["linux-x86_64", "linux-aarch64"]:
+            val empty_res = select_split_repo_release_from_entries(
+                empty_entries, "simple-browser", "", "", plat, "release", false, SpmPrereleaseModeV1.Disallow
+            )
+            expect(empty_res.is_err()).to_equal(true)
+            match empty_res:
+                case Ok(_):
+                    fail("expected empty release lookup to fail for {plat}")
+                case Err(msg):
+                    expect(msg).to_contain("simple-browser")
+                    expect(msg).to_contain(plat)
+
+            val win_res = select_split_repo_release_from_entries(
+                win_only_entries, "simple-browser", "", "", plat, "release", false, SpmPrereleaseModeV1.Disallow
+            )
+            expect(win_res.is_err()).to_equal(true)
+            match win_res:
+                case Ok(_):
+                    fail("expected windows-only release lookup to fail for {plat}")
+                case Err(msg):
+                    expect(msg).to_contain("simple-browser")
+                    expect(msg).to_contain(plat)
+
+            if val Some(spec) = resolve_ecosystem_repo("simple-browser"):
+                val diag = format_missing_ecosystem_release_diagnostic(spec, plat, "no published GitHub releases ([])")
+                expect(diag).to_contain("simple-browser")
+                expect(diag).to_contain("ormastes/simple-browser")
+                expect(diag).to_contain(plat)
+                expect(diag).to_contain("simple-browser-<version>-{plat}.tar.gz")
+                expect(diag).to_contain("spm install simple-browser --source")
+                expect(diag).to_contain("https://github.com/ormastes/simple-browser")
+                expect(diag).to_contain("main")
+
+    it "fails closed with repo and platform in error for --binary-only on empty or non-Linux releases and falls back cleanly by default":
+        val root = secure_temp_dir(get_temp_dir(), ".spm-linux-fallback-test-").unwrap()
+        val cfg = default_config()
+        val empty_dir = root + "/empty"
+        val win_dir = root + "/win_only"
+        dir_create_all(empty_dir + "/assets")
+        dir_create_all(win_dir + "/assets")
+        val empty_gh = empty_dir + "/mock-gh.sh"
+        val win_gh = win_dir + "/mock-gh.sh"
+        expect(_write_empty_release_mock_gh(empty_gh, empty_dir + "/assets")).to_equal(true)
+        expect(_write_windows_only_release_mock_gh(win_gh, win_dir + "/assets", "simple-browser")).to_equal(true)
+
+        for plat in ["linux-x86_64", "linux-aarch64"]:
+            val empty_req = SplitRepoReleaseRequest(
+                repo: "ormastes/simple-browser",
+                package_id: "simple-browser",
+                archive_prefix: "simple-browser",
+                supports_noarch_spk: false,
+                tag: "",
+                version: "",
+                platform: plat,
+                variant: "release",
+                tool_names: [],
+                install_dir: empty_dir + "/bin",
+                package_install_dir: empty_dir + "/pkgs",
+                cache_dir: empty_dir + "/cache",
+                github_cli: empty_gh,
+                local_archive: "",
+                local_sha256_file: "",
+                dry_run: true,
+                force: false,
+                channel_mode: SpmPrereleaseModeV1.Disallow
+            )
+            val empty_res = download_and_install_split_repo_release(empty_req)
+            expect(empty_res.is_err()).to_equal(true)
+            match empty_res:
+                case Ok(_):
+                    fail("expected empty release request to fail for {plat}")
+                case Err(msg):
+                    expect(msg).to_contain("ormastes/simple-browser")
+                    expect(msg).to_contain(plat)
+
+            val win_req = SplitRepoReleaseRequest(
+                repo: "ormastes/simple-browser",
+                package_id: "simple-browser",
+                archive_prefix: "simple-browser",
+                supports_noarch_spk: false,
+                tag: "",
+                version: "",
+                platform: plat,
+                variant: "release",
+                tool_names: [],
+                install_dir: win_dir + "/bin",
+                package_install_dir: win_dir + "/pkgs",
+                cache_dir: win_dir + "/cache",
+                github_cli: win_gh,
+                local_archive: "",
+                local_sha256_file: "",
+                dry_run: true,
+                force: false,
+                channel_mode: SpmPrereleaseModeV1.Disallow
+            )
+            val win_res = download_and_install_split_repo_release(win_req)
+            expect(win_res.is_err()).to_equal(true)
+            match win_res:
+                case Ok(_):
+                    fail("expected missing Linux asset request to fail for {plat}")
+                case Err(msg):
+                    expect(msg).to_contain("ormastes/simple-browser")
+                    expect(msg).to_contain(plat)
+
+            val rc_bin_only = cmd_install(cfg, [
+                "simple-browser", "--binary-only", "--platform=" + plat, "--github-cli=" + empty_gh,
+                "--install-dir=" + empty_dir + "/bin", "--cache-dir=" + empty_dir + "/cache"
+            ], true)
+            expect(rc_bin_only).to_equal(1)
+
+            val rc_git_fallback = cmd_install(cfg, [
+                "simple-browser", "--dry-run", "--platform=" + plat, "--github-cli=" + empty_gh,
+                "--install-dir=" + empty_dir + "/pkgs", "--cache-dir=" + empty_dir + "/cache"
+            ], true)
+            expect(rc_git_fallback).to_equal(0)
+
+        dir_remove_all(root)
+
+    it "wires format_missing_ecosystem_release_diagnostic through cmd_install with repo override and target platform":
+        if val Some(spec) = resolve_ecosystem_repo("simple-browser"):
+            val default_diag = format_cmd_install_missing_release_diagnostic(
+                spec, "", "linux-x86_64", "no published GitHub releases ([])"
+            )
+            expect(default_diag).to_contain("simple-browser")
+            expect(default_diag).to_contain("ormastes/simple-browser")
+            expect(default_diag).to_contain("linux-x86_64")
+            expect(default_diag).to_contain("simple-browser-<version>-linux-x86_64.tar.gz")
+            expect(default_diag).to_contain("spm install simple-browser --source")
+            expect(default_diag).to_contain("no published GitHub releases ([])")
+
+            val override_diag = format_cmd_install_missing_release_diagnostic(
+                spec, "fork-org/simple-browser", "linux-aarch64", "asset missing"
+            )
+            expect(override_diag).to_contain("fork-org/simple-browser")
+            expect(override_diag).to_contain("linux-aarch64")
+            expect(override_diag).to_contain("simple-browser-<version>-linux-aarch64.tar.gz")
+            expect(override_diag).to_contain("spm install simple-browser --source")
+            expect(override_diag).to_contain("asset missing")
+        else:
+            fail("expected simple-browser ecosystem repo spec")

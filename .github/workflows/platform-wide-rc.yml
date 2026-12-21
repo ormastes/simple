@@ -61,6 +61,10 @@ on:
         description: "Build a fresh linux-aarch64 host compiler from the target commit before cross-compiling Linux/MinGW/FreeBSD"
         type: boolean
         default: true
+      allow_cold_start_bootstrap:
+        description: "Fall back to bootstrapping from scratch when zero attested RC producer tags exist"
+        type: boolean
+        default: true
       build_threads:
         description: "Worker threads per lane (2 recommended for 16 GiB CI runners)"
         type: choice
@@ -315,6 +319,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           INPUT_HOST_RC_TAG: ${{ inputs.host_rc_tag }}
+          ALLOW_COLD_START: ${{ github.event_name == 'schedule' && 'true' || inputs.allow_cold_start_bootstrap }}
+          BUILD_THREADS: ${{ inputs.build_threads || '2' }}
+          CC: clang
+          CXX: clang++
+          SIMPLE_PROJECT_ROOT: ${{ github.workspace }}
+          SIMPLE_NO_STUB_FALLBACK: "1"
         run: |
           set -euo pipefail
           rc_dir="$RUNNER_TEMP/host-rc"
@@ -339,24 +349,101 @@ jobs:
               break
             fi
           done
-          [ -n "$spk_path" ] || { echo "no linux-aarch64 RC package found" >&2; exit 1; }
-          tar -xzf "$spk_path" -C "$rc_dir/extract"
-          bin=$(find "$rc_dir/extract" -type f -name 'simple-runtime' | head -n 1)
-          [ -n "$bin" ] || bin=$(find "$rc_dir/extract" -type f -name 'simple' | head -n 1)
-          [ -n "$bin" ] || { echo "missing simple binary inside $spk_path" >&2; exit 1; }
-          chmod +x "$bin"
-          "$bin" --version
-          echo "rc_tag=$picked_tag" >> "$GITHUB_OUTPUT"
-          echo "rc_bin=$bin" >> "$GITHUB_OUTPUT"
+          if [ -n "$spk_path" ]; then
+            tar -xzf "$spk_path" -C "$rc_dir/extract"
+            bin=$(find "$rc_dir/extract" -type f -name 'simple-runtime' | head -n 1)
+            [ -n "$bin" ] || bin=$(find "$rc_dir/extract" -type f -name 'simple' | head -n 1)
+            [ -n "$bin" ] || { echo "missing simple binary inside $spk_path" >&2; exit 1; }
+            chmod +x "$bin"
+            "$bin" --version
+            echo "rc_tag=$picked_tag" >> "$GITHUB_OUTPUT"
+            echo "rc_bin=$bin" >> "$GITHUB_OUTPUT"
+            echo "cold_start=false" >> "$GITHUB_OUTPUT"
+          elif [ -z "$INPUT_HOST_RC_TAG" ] && [ "$ALLOW_COLD_START" = "true" ]; then
+            echo "no linux-aarch64 RC package found; allow_cold_start_bootstrap=true — bootstrapping Stage 3 producer from scratch"
+            command -v cargo >/dev/null 2>&1 || { echo "cold-start bootstrap requires Rust toolchain (cargo) on PATH (enable build_host_from_commit=true)" >&2; exit 1; }
+            cold_out="$PWD/build/platform-rc/cold-start-bootstrap"
+            mkdir -p "$cold_out"
+            sh scripts/ci/install-selfhost-linux-llvm.shs
+            export LLVM_SYS_231_PREFIX="$RUNNER_TEMP/llvm-23.1.1"
+            export PATH="$LLVM_SYS_231_PREFIX/bin:$PATH"
+            dump_cold_start_diag() {
+              for f in "$cold_out"/stage2-compiler-tests/*/rejection.env "$cold_out"/stage2-compiler-tests/*/verification/summary.env; do
+                if [ -f "$f" ]; then
+                  echo "=== $f ===" >&2
+                  cat "$f" >&2 || true
+                fi
+              done
+              for f in "$cold_out"/logs/*/stage2-compiler-tests.log; do
+                if [ -f "$f" ]; then
+                  echo "=== tail -n 100 $f ===" >&2
+                  tail -n 100 "$f" >&2 || true
+                fi
+              done
+              for f in "$cold_out"/logs/*/stage2-native-build.log; do
+                if [ -f "$f" ]; then
+                  echo "=== tail -n 60 $f ===" >&2
+                  tail -n 60 "$f" >&2 || true
+                fi
+              done
+            }
+            unset SIMPLE_PROJECT_ROOT
+            export SIMPLE_BOOTSTRAP_LIVE_TREE=1
+            export SIMPLE_BOOTSTRAP_SCHEDULER_CPU_SLOTS="${BUILD_THREADS:-2}"
+            export BOOTSTRAP_STAGE2_TEST_DELEGATE=1
+            export SIMPLE_MCDC_OFF_WAIVER_REASON="interim-delegated-seed-2026-09-26 stage2 spec rows delegate run to the frozen authority seed which cannot execute MC/DC probes"
+            export SIMPLE_MCDC_OFF_WAIVER_REVIEWER="ormastes"
+            export SIMPLE_MCDC_OFF_WAIVER_REVIEW_ID="owner-interim-2026-09-26-delegated-seed"
+            export SIMPLE_MCDC_OFF_WAIVER_VERSION="1"
+            if ! SIMPLE_COMPILE_FAIL_FAST=${SIMPLE_COMPILE_FAIL_FAST:-1} sh scripts/bootstrap/bootstrap-from-scratch.sh \
+              --backend=llvm \
+              --mode=dynload \
+              --full-bootstrap \
+              --stop-after-stage2 \
+              --no-mcp \
+              --output="$cold_out" \
+              --jobs="${BUILD_THREADS:-2}"; then
+              rc=$?
+              dump_cold_start_diag
+              exit "$rc"
+            fi
+            stage2=$(find "$cold_out/stage2" -type f -name simple -print -quit)
+            [ -n "$stage2" ] || { echo "cold-start bootstrap missing Stage 2 compiler under $cold_out/stage2" >&2; exit 1; }
+            stage3_receipt="$cold_out/cold-start-stage3-planner-admission-v2.env"
+            sh scripts/bootstrap/produce-bootstrap-planner-admission-v2.shs \
+              --target=//bootstrap:stage3 \
+              --reason=verify-landed-compiler-fix \
+              --parent-compiler="$stage2" \
+              --bootstrap-output="$cold_out" \
+              --out="$stage3_receipt"
+            if ! SIMPLE_COMPILE_FAIL_FAST=${SIMPLE_COMPILE_FAIL_FAST:-1} sh scripts/bootstrap/bootstrap-from-scratch.sh \
+              --bootstrap-receipt="$stage3_receipt" \
+              --resume-stage3-from-admitted="$cold_out" \
+              --jobs="${BUILD_THREADS:-2}" \
+              --output="$cold_out"; then
+              rc=$?
+              dump_cold_start_diag
+              exit "$rc"
+            fi
+            bin="$cold_out/stage3/aarch64-unknown-linux-gnu/simple"
+            [ -f "$bin" ] || bin=$(find "$cold_out/stage3" -type f -name simple | head -n 1)
+            [ -n "$bin" ] && [ -f "$bin" ] || { echo "cold-start bootstrap missing Stage 3 compiler under $cold_out/stage3" >&2; exit 1; }
+            chmod +x "$bin"
+            "$bin" --version
+            echo "rc_tag=cold-start-bootstrap" >> "$GITHUB_OUTPUT"
+            echo "rc_bin=$bin" >> "$GITHUB_OUTPUT"
+            echo "cold_start=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "no linux-aarch64 RC package found" >&2
+            exit 1
+          fi
       - name: Build fresh host compiler from target commit
         id: host_build
         if: (github.event_name == 'schedule' || inputs.build_host_from_commit != false)
         timeout-minutes: 300
         env:
-          # Pre-26393ba3b19 rc.74 producer aborts the HIR shard pool on intermittent
-          # io-write (~0.3%); disable HIR sharding only for bootstrapping the fresh
-          # host compiler (all downstream cross-compile jobs run the fixed host binary).
-          SIMPLE_HIR_SHARDING: "0"
+          # Keep SIMPLE_HIR_SHARDING unset on the default per-file worker pool
+          # path (FILE_WORKERS=auto/1); setting it to 0 makes the pool refuse.
           SIMPLE_MIR_SHARDING: ${{ inputs.mir_sharding || '1' }}
           SIMPLE_BOOTSTRAP_WHOLE_PROGRAM: ${{ inputs.whole_program || '0' }}
           FILE_WORKERS: ${{ inputs.file_workers || 'auto' }}
@@ -623,7 +710,6 @@ jobs:
           PLATFORM: ${{ matrix.platform }}
           VARIANT: ${{ matrix.variant }}
           BUILD_HOST_FROM_COMMIT: ${{ github.event_name == 'schedule' && 'true' || inputs.build_host_from_commit }}
-          SIMPLE_HIR_SHARDING: ${{ github.event_name != 'schedule' && inputs.build_host_from_commit == false && '0' || '' }}
           INPUT_BACKENDS: ${{ inputs.backends || 'c,wasm' }}
           BUILD_THREADS: ${{ inputs.build_threads || '2' }}
           FILE_WORKERS: ${{ inputs.file_workers || 'auto' }}
@@ -775,6 +861,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           INPUT_LINUX_X64_RC_TAG: ${{ inputs.linux_x86_64_rc_tag }}
+          ALLOW_COLD_START: ${{ github.event_name == 'schedule' && 'true' || inputs.allow_cold_start_bootstrap }}
+          BUILD_THREADS: ${{ inputs.build_threads || '2' }}
+          CC: clang
+          CXX: clang++
+          SIMPLE_PROJECT_ROOT: ${{ github.workspace }}
+          SIMPLE_NO_STUB_FALLBACK: "1"
         run: |
           set -euo pipefail
           rc_dir="$RUNNER_TEMP/linux-x64-rc"
@@ -799,15 +891,93 @@ jobs:
               break
             fi
           done
-          [ -n "$spk_path" ] || { echo "no linux-x86_64 RC package found" >&2; exit 1; }
-          tar -xzf "$spk_path" -C "$rc_dir/extract"
-          bin=$(find "$rc_dir/extract" -type f -name 'simple-runtime' | head -n 1)
-          [ -n "$bin" ] || bin=$(find "$rc_dir/extract" -type f -name 'simple' | head -n 1)
-          [ -n "$bin" ] || { echo "missing simple binary inside $spk_path" >&2; exit 1; }
-          chmod +x "$bin"
-          "$bin" --version
-          echo "rc_tag=$picked_tag" >> "$GITHUB_OUTPUT"
-          echo "rc_bin=$bin" >> "$GITHUB_OUTPUT"
+          if [ -n "$spk_path" ]; then
+            tar -xzf "$spk_path" -C "$rc_dir/extract"
+            bin=$(find "$rc_dir/extract" -type f -name 'simple-runtime' | head -n 1)
+            [ -n "$bin" ] || bin=$(find "$rc_dir/extract" -type f -name 'simple' | head -n 1)
+            [ -n "$bin" ] || { echo "missing simple binary inside $spk_path" >&2; exit 1; }
+            chmod +x "$bin"
+            "$bin" --version
+            echo "rc_tag=$picked_tag" >> "$GITHUB_OUTPUT"
+            echo "rc_bin=$bin" >> "$GITHUB_OUTPUT"
+            echo "cold_start=false" >> "$GITHUB_OUTPUT"
+          elif [ -z "$INPUT_LINUX_X64_RC_TAG" ] && [ "$ALLOW_COLD_START" = "true" ]; then
+            echo "no linux-x86_64 RC package found; allow_cold_start_bootstrap=true — bootstrapping Stage 3 producer from scratch"
+            cold_out="$PWD/build/platform-rc/cold-start-bootstrap"
+            mkdir -p "$cold_out"
+            sh scripts/ci/install-selfhost-linux-llvm.shs
+            export LLVM_SYS_231_PREFIX="$RUNNER_TEMP/llvm-23.1.1"
+            export PATH="$LLVM_SYS_231_PREFIX/bin:$PATH"
+            dump_cold_start_diag() {
+              for f in "$cold_out"/stage2-compiler-tests/*/rejection.env "$cold_out"/stage2-compiler-tests/*/verification/summary.env; do
+                if [ -f "$f" ]; then
+                  echo "=== $f ===" >&2
+                  cat "$f" >&2 || true
+                fi
+              done
+              for f in "$cold_out"/logs/*/stage2-compiler-tests.log; do
+                if [ -f "$f" ]; then
+                  echo "=== tail -n 100 $f ===" >&2
+                  tail -n 100 "$f" >&2 || true
+                fi
+              done
+              for f in "$cold_out"/logs/*/stage2-native-build.log; do
+                if [ -f "$f" ]; then
+                  echo "=== tail -n 60 $f ===" >&2
+                  tail -n 60 "$f" >&2 || true
+                fi
+              done
+            }
+            unset SIMPLE_PROJECT_ROOT
+            export SIMPLE_BOOTSTRAP_LIVE_TREE=1
+            export SIMPLE_BOOTSTRAP_SCHEDULER_CPU_SLOTS="${BUILD_THREADS:-2}"
+            export BOOTSTRAP_STAGE2_TEST_DELEGATE=1
+            export SIMPLE_MCDC_OFF_WAIVER_REASON="interim-delegated-seed-2026-09-26 stage2 spec rows delegate run to the frozen authority seed which cannot execute MC/DC probes"
+            export SIMPLE_MCDC_OFF_WAIVER_REVIEWER="ormastes"
+            export SIMPLE_MCDC_OFF_WAIVER_REVIEW_ID="owner-interim-2026-09-26-delegated-seed"
+            export SIMPLE_MCDC_OFF_WAIVER_VERSION="1"
+            if ! SIMPLE_COMPILE_FAIL_FAST=${SIMPLE_COMPILE_FAIL_FAST:-1} sh scripts/bootstrap/bootstrap-from-scratch.sh \
+              --backend=llvm \
+              --mode=dynload \
+              --full-bootstrap \
+              --stop-after-stage2 \
+              --no-mcp \
+              --output="$cold_out" \
+              --jobs="${BUILD_THREADS:-2}"; then
+              rc=$?
+              dump_cold_start_diag
+              exit "$rc"
+            fi
+            stage2=$(find "$cold_out/stage2" -type f -name simple -print -quit)
+            [ -n "$stage2" ] || { echo "cold-start bootstrap missing Stage 2 compiler under $cold_out/stage2" >&2; exit 1; }
+            stage3_receipt="$cold_out/cold-start-stage3-planner-admission-v2.env"
+            sh scripts/bootstrap/produce-bootstrap-planner-admission-v2.shs \
+              --target=//bootstrap:stage3 \
+              --reason=verify-landed-compiler-fix \
+              --parent-compiler="$stage2" \
+              --bootstrap-output="$cold_out" \
+              --out="$stage3_receipt"
+            if ! SIMPLE_COMPILE_FAIL_FAST=${SIMPLE_COMPILE_FAIL_FAST:-1} sh scripts/bootstrap/bootstrap-from-scratch.sh \
+              --bootstrap-receipt="$stage3_receipt" \
+              --resume-stage3-from-admitted="$cold_out" \
+              --jobs="${BUILD_THREADS:-2}" \
+              --output="$cold_out"; then
+              rc=$?
+              dump_cold_start_diag
+              exit "$rc"
+            fi
+            bin="$cold_out/stage3/x86_64-unknown-linux-gnu/simple"
+            [ -f "$bin" ] || bin=$(find "$cold_out/stage3" -type f -name simple | head -n 1)
+            [ -n "$bin" ] && [ -f "$bin" ] || { echo "cold-start bootstrap missing Stage 3 compiler under $cold_out/stage3" >&2; exit 1; }
+            chmod +x "$bin"
+            "$bin" --version
+            echo "rc_tag=cold-start-bootstrap" >> "$GITHUB_OUTPUT"
+            echo "rc_bin=$bin" >> "$GITHUB_OUTPUT"
+            echo "cold_start=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "no linux-x86_64 RC package found" >&2
+            exit 1
+          fi
       - name: Restore linux-x86_64 incremental cache
         uses: actions/cache/restore@v4
         with:
@@ -913,22 +1083,36 @@ jobs:
       - name: Install Homebrew LLVM and bind Apple SDK
         run: |
           set -euo pipefail
-          HOMEBREW_NO_AUTO_UPDATE=1 brew install llvm
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install coreutils freetype zstd llvm
           llvm_prefix=$(brew --prefix llvm)
           hb_prefix=$(brew --prefix)
           sdkroot=$(xcrun --sdk macosx --show-sdk-path)
           macos_target=$(xcrun --sdk macosx --show-sdk-version)
           echo "LLVM_PREFIX=$llvm_prefix" >> "$GITHUB_ENV"
+          echo "LLVM_CONFIG=$llvm_prefix/bin/llvm-config" >> "$GITHUB_ENV"
           echo "HOMEBREW_PREFIX=$hb_prefix" >> "$GITHUB_ENV"
           echo "SDKROOT=$sdkroot" >> "$GITHUB_ENV"
           echo "MACOSX_DEPLOYMENT_TARGET=$macos_target" >> "$GITHUB_ENV"
           echo "DYLD_LIBRARY_PATH=$llvm_prefix/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+          echo "RUSTFLAGS=-L native=$(brew --prefix freetype)/lib" >> "$GITHUB_ENV"
+          echo "LIBRARY_PATH=$(brew --prefix freetype)/lib:$(brew --prefix zstd)/lib:${LIBRARY_PATH:-}" >> "$GITHUB_ENV"
+          echo "CPATH=$(brew --prefix freetype)/include:${CPATH:-}" >> "$GITHUB_ENV"
           echo "$llvm_prefix/bin" >> "$GITHUB_PATH"
+      - name: Install bootstrap Rust toolchain (for cold-start fallback)
+        if: github.event_name == 'schedule' || inputs.allow_cold_start_bootstrap != false
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          toolchain: nightly-2026-09-15
+          components: rustfmt, clippy
       - name: Download qualified darwin-arm64 RC producer
         id: producer
         env:
           GH_TOKEN: ${{ github.token }}
           INPUT_DARWIN_RC_TAG: ${{ inputs.darwin_rc_tag }}
+          ALLOW_COLD_START: ${{ github.event_name == 'schedule' && 'true' || inputs.allow_cold_start_bootstrap }}
+          BUILD_THREADS: ${{ inputs.build_threads || '2' }}
+          SIMPLE_PROJECT_ROOT: ${{ github.workspace }}
+          SIMPLE_NO_STUB_FALLBACK: "1"
         run: |
           set -euo pipefail
           rc_dir="$RUNNER_TEMP/darwin-rc"
@@ -955,16 +1139,101 @@ jobs:
               break
             fi
           done
-          [ -n "$spk_path" ] || { echo "no darwin-arm64 RC package found" >&2; exit 1; }
-          tar -xzf "$spk_path" -C "$rc_dir/extract"
-          bin=$(find "$rc_dir/extract" -type f -name 'simple-runtime' | head -n 1)
-          [ -n "$bin" ] || bin=$(find "$rc_dir/extract" -type f -name 'simple-bootstrap' | head -n 1)
-          [ -n "$bin" ] || bin=$(find "$rc_dir/extract" -type f -name 'simple' | head -n 1)
-          [ -n "$bin" ] || { echo "missing simple binary inside $spk_path" >&2; exit 1; }
-          chmod +x "$bin"
-          "$bin" --version
-          echo "rc_tag=$picked_tag" >> "$GITHUB_OUTPUT"
-          echo "rc_bin=$bin" >> "$GITHUB_OUTPUT"
+          if [ -n "$spk_path" ]; then
+            tar -xzf "$spk_path" -C "$rc_dir/extract"
+            bin=$(find "$rc_dir/extract" -type f -name 'simple-runtime' | head -n 1)
+            [ -n "$bin" ] || bin=$(find "$rc_dir/extract" -type f -name 'simple-bootstrap' | head -n 1)
+            [ -n "$bin" ] || bin=$(find "$rc_dir/extract" -type f -name 'simple' | head -n 1)
+            [ -n "$bin" ] || { echo "missing simple binary inside $spk_path" >&2; exit 1; }
+            chmod +x "$bin"
+            "$bin" --version
+            echo "rc_tag=$picked_tag" >> "$GITHUB_OUTPUT"
+            echo "rc_bin=$bin" >> "$GITHUB_OUTPUT"
+            echo "cold_start=false" >> "$GITHUB_OUTPUT"
+          elif [ -z "$INPUT_DARWIN_RC_TAG" ] && [ "$ALLOW_COLD_START" = "true" ]; then
+            echo "no darwin-arm64 RC package found; allow_cold_start_bootstrap=true — bootstrapping Stage 3 producer from scratch"
+            command -v cargo >/dev/null 2>&1 || { echo "cold-start bootstrap requires Rust toolchain (cargo) on PATH" >&2; exit 1; }
+            llvm_version=$("$LLVM_PREFIX/bin/llvm-config" --version)
+            case "$llvm_version" in
+              23.*) ;;
+              *)
+                echo "Expected Homebrew LLVM 23.x for aya-llvm-sys, got: $llvm_version ($LLVM_PREFIX)" >&2
+                exit 1
+                ;;
+            esac
+            export LLVM_SYS_231_PREFIX="$LLVM_PREFIX"
+            cold_out="$PWD/build/platform-rc/cold-start-bootstrap"
+            mkdir -p "$cold_out"
+            dump_cold_start_diag() {
+              for f in "$cold_out"/stage2-compiler-tests/*/rejection.env "$cold_out"/stage2-compiler-tests/*/verification/summary.env; do
+                if [ -f "$f" ]; then
+                  echo "=== $f ===" >&2
+                  cat "$f" >&2 || true
+                fi
+              done
+              for f in "$cold_out"/logs/*/stage2-compiler-tests.log; do
+                if [ -f "$f" ]; then
+                  echo "=== tail -n 100 $f ===" >&2
+                  tail -n 100 "$f" >&2 || true
+                fi
+              done
+              for f in "$cold_out"/logs/*/stage2-native-build.log; do
+                if [ -f "$f" ]; then
+                  echo "=== tail -n 60 $f ===" >&2
+                  tail -n 60 "$f" >&2 || true
+                fi
+              done
+            }
+            unset SIMPLE_PROJECT_ROOT
+            export SIMPLE_BOOTSTRAP_LIVE_TREE=1
+            export SIMPLE_BOOTSTRAP_SCHEDULER_CPU_SLOTS=1
+            export SIMPLE_MIR_SHARDING=0
+            export BOOTSTRAP_STAGE2_TEST_DELEGATE=1
+            export SIMPLE_MCDC_OFF_WAIVER_REASON="interim-delegated-seed-2026-09-26 stage2 spec rows delegate run to the frozen authority seed which cannot execute MC/DC probes"
+            export SIMPLE_MCDC_OFF_WAIVER_REVIEWER="ormastes"
+            export SIMPLE_MCDC_OFF_WAIVER_REVIEW_ID="owner-interim-2026-09-26-delegated-seed"
+            export SIMPLE_MCDC_OFF_WAIVER_VERSION="1"
+            if ! SIMPLE_COMPILE_FAIL_FAST=${SIMPLE_COMPILE_FAIL_FAST:-1} sh scripts/bootstrap/bootstrap-from-scratch.sh \
+              --backend=llvm \
+              --mode=dynload \
+              --full-bootstrap \
+              --stop-after-stage2 \
+              --no-mcp \
+              --output="$cold_out" \
+              --jobs=1; then
+              rc=$?
+              dump_cold_start_diag
+              exit "$rc"
+            fi
+            stage2=$(find "$cold_out/stage2" -type f -name simple -print -quit)
+            [ -n "$stage2" ] || { echo "cold-start bootstrap missing Stage 2 compiler under $cold_out/stage2" >&2; exit 1; }
+            stage3_receipt="$cold_out/cold-start-stage3-planner-admission-v2.env"
+            sh scripts/bootstrap/produce-bootstrap-planner-admission-v2.shs \
+              --target=//bootstrap:stage3 \
+              --reason=verify-landed-compiler-fix \
+              --parent-compiler="$stage2" \
+              --bootstrap-output="$cold_out" \
+              --out="$stage3_receipt"
+            if ! SIMPLE_COMPILE_FAIL_FAST=${SIMPLE_COMPILE_FAIL_FAST:-1} sh scripts/bootstrap/bootstrap-from-scratch.sh \
+              --bootstrap-receipt="$stage3_receipt" \
+              --resume-stage3-from-admitted="$cold_out" \
+              --output="$cold_out"; then
+              rc=$?
+              dump_cold_start_diag
+              exit "$rc"
+            fi
+            bin="$cold_out/stage3/aarch64-apple-darwin/simple"
+            [ -f "$bin" ] || bin=$(find "$cold_out/stage3" -type f -name simple | head -n 1)
+            [ -n "$bin" ] && [ -f "$bin" ] || { echo "cold-start bootstrap missing Stage 3 compiler under $cold_out/stage3" >&2; exit 1; }
+            chmod +x "$bin"
+            "$bin" --version
+            echo "rc_tag=cold-start-bootstrap" >> "$GITHUB_OUTPUT"
+            echo "rc_bin=$bin" >> "$GITHUB_OUTPUT"
+            echo "cold_start=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "no darwin-arm64 RC package found" >&2
+            exit 1
+          fi
       - name: Restore macOS incremental cache
         uses: actions/cache/restore@v4
         with:
@@ -1127,11 +1396,21 @@ jobs:
               --allow-receipt-root "$PWD/build/platform-rc" \
               --receipt "$PWD/build/platform-rc/evidence/symlinks.sdn" "$PWD"
           fi
+      - name: Install bootstrap Rust toolchain (for cold-start fallback)
+        if: github.event_name == 'schedule' || inputs.allow_cold_start_bootstrap != false
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          toolchain: nightly-2026-09-15
+          targets: x86_64-pc-windows-msvc
       - name: Download qualified windows-x86_64-msvc RC producer
         id: producer
         env:
           GH_TOKEN: ${{ github.token }}
           INPUT_WIN_MSVC_RC_TAG: ${{ inputs.win_msvc_rc_tag }}
+          ALLOW_COLD_START: ${{ github.event_name == 'schedule' && 'true' || inputs.allow_cold_start_bootstrap }}
+          BUILD_THREADS: ${{ inputs.build_threads || '2' }}
+          SIMPLE_PROJECT_ROOT: ${{ github.workspace }}
+          SIMPLE_NO_STUB_FALLBACK: "1"
         run: |
           set -euo pipefail
           rc_dir="$(cygpath -u "$RUNNER_TEMP")/win-msvc-rc"
@@ -1158,14 +1437,96 @@ jobs:
               break
             fi
           done
-          [ -n "$spk_path" ] || { echo "no windows-x86_64-msvc RC package found" >&2; exit 1; }
-          tar -xzf "$spk_path" -C "$rc_dir/extract"
-          bin=$(find "$rc_dir/extract" -type f -name 'simple.exe' | head -n 1)
-          [ -n "$bin" ] || { echo "missing simple.exe inside $spk_path" >&2; exit 1; }
-          chmod +x "$bin"
-          "$bin" --version
-          echo "rc_tag=$picked_tag" >> "$GITHUB_OUTPUT"
-          echo "rc_bin=$bin" >> "$GITHUB_OUTPUT"
+          if [ -n "$spk_path" ]; then
+            tar -xzf "$spk_path" -C "$rc_dir/extract"
+            bin=$(find "$rc_dir/extract" -type f -name 'simple.exe' | head -n 1)
+            [ -n "$bin" ] || { echo "missing simple.exe inside $spk_path" >&2; exit 1; }
+            chmod +x "$bin"
+            "$bin" --version
+            echo "rc_tag=$picked_tag" >> "$GITHUB_OUTPUT"
+            echo "rc_bin=$bin" >> "$GITHUB_OUTPUT"
+            echo "cold_start=false" >> "$GITHUB_OUTPUT"
+          elif [ -z "$INPUT_WIN_MSVC_RC_TAG" ] && [ "$ALLOW_COLD_START" = "true" ]; then
+            echo "no windows-x86_64-msvc RC package found; allow_cold_start_bootstrap=true — bootstrapping Stage 3 producer from scratch"
+            command -v cargo >/dev/null 2>&1 || { echo "cold-start bootstrap requires Rust toolchain (cargo) on PATH" >&2; exit 1; }
+            cold_out="$PWD/build/platform-rc/cold-start-bootstrap"
+            mkdir -p "$cold_out"
+            export LLVM_SYS_231_PREFIX="$SIMPLE_LLVM_ROOT"
+            export CC_x86_64_pc_windows_msvc="$CC"
+            export SIMPLE_NATIVE_BUILD_TARGET="x86_64-pc-windows-msvc"
+            export SIMPLE_WINDOWS_ABI="msvc"
+            export SIMPLE_LINKER_FLAVOR="msvc"
+            dump_cold_start_diag() {
+              for f in "$cold_out"/stage2-compiler-tests/*/rejection.env "$cold_out"/stage2-compiler-tests/*/verification/summary.env; do
+                if [ -f "$f" ]; then
+                  echo "=== $f ===" >&2
+                  cat "$f" >&2 || true
+                fi
+              done
+              for f in "$cold_out"/logs/*/stage2-compiler-tests.log; do
+                if [ -f "$f" ]; then
+                  echo "=== tail -n 100 $f ===" >&2
+                  tail -n 100 "$f" >&2 || true
+                fi
+              done
+              for f in "$cold_out"/logs/*/stage2-native-build.log; do
+                if [ -f "$f" ]; then
+                  echo "=== tail -n 60 $f ===" >&2
+                  tail -n 60 "$f" >&2 || true
+                fi
+              done
+            }
+            unset SIMPLE_PROJECT_ROOT
+            export SIMPLE_BOOTSTRAP_LIVE_TREE=1
+            export SIMPLE_BOOTSTRAP_SCHEDULER_CPU_SLOTS="${BUILD_THREADS:-2}"
+            export BOOTSTRAP_STAGE2_TEST_DELEGATE=1
+            export SIMPLE_MCDC_OFF_WAIVER_REASON="interim-delegated-seed-2026-09-26 stage2 spec rows delegate run to the frozen authority seed which cannot execute MC/DC probes"
+            export SIMPLE_MCDC_OFF_WAIVER_REVIEWER="ormastes"
+            export SIMPLE_MCDC_OFF_WAIVER_REVIEW_ID="owner-interim-2026-09-26-delegated-seed"
+            export SIMPLE_MCDC_OFF_WAIVER_VERSION="1"
+            if ! SIMPLE_COMPILE_FAIL_FAST=${SIMPLE_COMPILE_FAIL_FAST:-1} sh scripts/bootstrap/bootstrap-from-scratch.sh \
+              --target=x86_64-pc-windows-msvc \
+              --backend=llvm \
+              --mode=dynload \
+              --full-bootstrap \
+              --stop-after-stage2 \
+              --no-mcp \
+              --output="$cold_out" \
+              --jobs="${BUILD_THREADS:-2}"; then
+              rc=$?
+              dump_cold_start_diag
+              exit "$rc"
+            fi
+            stage2=$(find "$cold_out/stage2" -type f -name simple.exe -print -quit)
+            [ -n "$stage2" ] || { echo "cold-start bootstrap missing Stage 2 compiler under $cold_out/stage2" >&2; exit 1; }
+            stage3_receipt="$cold_out/cold-start-stage3-planner-admission-v2.env"
+            sh scripts/bootstrap/produce-bootstrap-planner-admission-v2.shs \
+              --target=//bootstrap:stage3 \
+              --reason=verify-landed-compiler-fix \
+              --parent-compiler="$stage2" \
+              --bootstrap-output="$cold_out" \
+              --out="$stage3_receipt"
+            if ! SIMPLE_COMPILE_FAIL_FAST=${SIMPLE_COMPILE_FAIL_FAST:-1} sh scripts/bootstrap/bootstrap-from-scratch.sh \
+              --bootstrap-receipt="$stage3_receipt" \
+              --resume-stage3-from-admitted="$cold_out" \
+              --jobs="${BUILD_THREADS:-2}" \
+              --output="$cold_out"; then
+              rc=$?
+              dump_cold_start_diag
+              exit "$rc"
+            fi
+            bin="$cold_out/stage3/x86_64-pc-windows-msvc/simple.exe"
+            [ -f "$bin" ] || bin=$(find "$cold_out/stage3" -type f -name simple.exe | head -n 1)
+            [ -n "$bin" ] && [ -f "$bin" ] || { echo "cold-start bootstrap missing Stage 3 compiler under $cold_out/stage3" >&2; exit 1; }
+            chmod +x "$bin"
+            "$bin" --version
+            echo "rc_tag=cold-start-bootstrap" >> "$GITHUB_OUTPUT"
+            echo "rc_bin=$bin" >> "$GITHUB_OUTPUT"
+            echo "cold_start=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "no windows-x86_64-msvc RC package found" >&2
+            exit 1
+          fi
       - name: Restore Windows MSVC incremental cache
         uses: actions/cache/restore@v4
         with:
@@ -1569,13 +1930,35 @@ jobs:
           DISPATCH_REF: ${{ github.event_name == 'schedule' && 'release/1.0.0' || github.ref_name }}
         run: |
           set -euo pipefail
-          echo "Triggering Platform-Wide Tools & MCP RC for simple RC $TAG (commit $TARGET_COMMIT; platforms=$TOOLS_PLATFORMS_CSV)"
+          QUALIFIED_TOOLS_CSV=$(python3 - "$TOOLS_PLATFORMS_CSV" build/platform-rc/platform-wide-rc-manifest.sdn <<'PY'
+          import re, sys
+          allowed = {x.strip() for x in sys.argv[1].split(",") if x.strip()}
+          txt = open(sys.argv[2], encoding="utf-8").read()
+          out = []
+          cur = None
+          for line in txt.splitlines():
+              m = re.match(r"^\s*-\s*platform:\s*(\S+)", line)
+              if m:
+                  cur = m.group(1)
+                  continue
+              m = re.match(r"^\s*status:\s*(\S+)", line)
+              if m and cur and cur in allowed and m.group(1) in ("qualified", "partial"):
+                  if cur not in out:
+                      out.append(cur)
+          print(",".join(out))
+          PY
+          )
+          if [ -z "$QUALIFIED_TOOLS_CSV" ]; then
+            echo "No qualified tool platforms in platform-wide-rc-manifest.sdn; skipping tools RC dispatch."
+            exit 0
+          fi
+          echo "Triggering Platform-Wide Tools & MCP RC for simple RC $TAG (commit $TARGET_COMMIT; platforms=$QUALIFIED_TOOLS_CSV)"
           gh workflow run platform-wide-tools-rc.yml \
             --repo "$GITHUB_REPOSITORY" \
             --ref "$DISPATCH_REF" \
             -f "simple_rc_tag=$TAG" \
             -f "commit=$TARGET_COMMIT" \
-            -f "platforms=$TOOLS_PLATFORMS_CSV" \
+            -f "platforms=$QUALIFIED_TOOLS_CSV" \
             -f "tools=all" \
             -f "variant=release" \
             -f "build_threads=${{ inputs.build_threads || '2' }}" \

@@ -23,6 +23,16 @@ MEMORY {
     RAM (rwx) : ORIGIN = 0x40000000, LENGTH = 1024M
 }
 
+/* Keep section VMAs and LMAs identical for crt0's flat Image relocation.
+ * ELF loaders may map code, constants and mutable storage independently. */
+PHDRS {
+    code PT_LOAD FLAGS(5);       /* R X */
+    constants PT_LOAD FLAGS(4);  /* R   */
+    storage PT_LOAD FLAGS(6);    /* R W */
+}
+
+__arm64_ram_end = ORIGIN(RAM) + LENGTH(RAM);
+
 SECTIONS {
     /* Code section — entry point must be first */
     .text : ALIGN(4K) {
@@ -30,26 +40,28 @@ SECTIONS {
         . = ALIGN(2K);              /* VBAR_EL1 requires 2KB alignment */
         *(.text.vectors)            /* Exception vector table */
         *(.text*)                   /* All other code */
-    } > RAM
+    } > RAM :code
 
     /* Read-only data */
     .rodata : ALIGN(4K) {
+        __arm64_rodata_start = .;
         *(.rodata*)
-    } > RAM
+    } > RAM :constants
 
     .simple_sandbox : ALIGN(4K) {
         __simple_sandbox_start = .;
         KEEP(*(.simple.sandbox*))
         KEEP(*(.simple.mpu*))
         __simple_sandbox_end = .;
-    } > RAM
+    } > RAM :constants
 
     /* Initialized read-write data + GOT (must precede NOLOAD .bss so the flat
      * binary image does not materialize hundreds of megabytes of .bss zeros) */
     .data : ALIGN(4K) {
+        __arm64_data_start = .;
         *(.data*)
         *(.got*)
-    } > RAM
+    } > RAM :storage
 
     /* End of the LOADED image (everything past this point is NOLOAD).
      * crt0.S's self-relocation stub moves exactly [_start, _kernel_load_end)
@@ -62,21 +74,21 @@ SECTIONS {
         *(.bss*)
         *(COMMON)
         _ebss = .;
-    } > RAM
+    } > RAM :storage
 
     /* Kernel stack (grows downward, _stack_top is initial SP) */
     .stack (NOLOAD) : ALIGN(16) {
         _stack_bottom = .;
         . += 8M;
         _stack_top = .;
-    } > RAM
+    } > RAM :storage
 
     /* Kernel heap */
     .heap (NOLOAD) : ALIGN(4K) {
         __heap_start = .;
         . += 64M;
         __heap_end = .;
-    } > RAM
+    } > RAM :storage
 
     /* End of kernel image */
     _kernel_end = .;

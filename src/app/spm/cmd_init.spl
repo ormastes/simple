@@ -3,6 +3,8 @@
 use std.js.types.pair.{Pair}
 use app.spm.config.{SpmConfig}
 use app.spm.manifest.{SpmManifest, write_manifest, apply_profile_hints}
+use app.spm.project_tracking.{project_tracker_files}
+use app.spm.scaffold_docs.{agents_md_text, claude_md_text, plan_md_text}
 use std.io_runtime.{cwd, file_exists, file_write, dir_create_all}
 
 fn _path_basename(path: text) -> text:
@@ -61,7 +63,14 @@ fn _mkdir_checked(path: text) -> bool:
     print "spm: failed to create directory {path}"
     false
 
-fn _scaffold_project(config: SpmConfig, target_dir: text, pkg_name: text, profile: text, require_profile: bool) -> i64:
+fn _write_if_absent(path: text, content: text) -> bool:
+    """Write a generated file only when absent; an existing file is never overwritten."""
+    if file_exists(path):
+        print "spm: kept existing {path}"
+        return true
+    _write_checked(path: path, content: content)
+
+fn _scaffold_project(config: SpmConfig, target_dir: text, pkg_name: text, profile: text, require_profile: bool, agent_docs: bool) -> i64:
     val prefix = if target_dir == "" or target_dir == ".": "" else: "{target_dir}/"
     val manifest_path = "{prefix}{config.manifest_name}"
     if file_exists(manifest_path):
@@ -109,9 +118,27 @@ fn _scaffold_project(config: SpmConfig, target_dir: text, pkg_name: text, profil
             if not _write_checked(consumer_path, _scaffold_consumer_source(manifest.name)):
                 return 1
 
+    if agent_docs:
+        if not _mkdir_checked("{prefix}doc"):
+            return 1
+        if not _write_if_absent(path: "{prefix}AGENTS.md", content: agents_md_text(name: manifest.name, profile: stub_profile)):
+            return 1
+        if not _write_if_absent(path: "{prefix}CLAUDE.md", content: claude_md_text(name: manifest.name, profile: stub_profile)):
+            return 1
+        if not _write_if_absent(path: "{prefix}doc/plan.md", content: plan_md_text(name: manifest.name, profile: stub_profile)):
+            return 1
+
     manifest.scripts.push(Pair(first: "build", second: "simple build"))
     manifest.scripts.push(Pair(first: "test", second: "simple test"))
     manifest.scripts.push(Pair(first: "start", second: "simple run src/main.spl"))
+
+    val root = if target_dir == "": "." else: target_dir
+    for (dir, name, schema) in project_tracker_files(root):
+        if not _mkdir_checked(dir):
+            return 1
+        val path = "{dir}/{name}"
+        if not file_exists(path) and not _write_checked(path, schema):
+            return 1
 
     if not write_manifest(manifest, manifest_path):
         print "spm: failed to write {manifest_path}"
@@ -131,14 +158,18 @@ fn cmd_init_run(config: SpmConfig, args: [text]) -> i64:
     var profile = ""
     var pkg_name = ""
     var use_defaults = false
+    var agent_docs = true
     var ai = 0
     while ai < args.len():
         val arg = args[ai]
         if arg == "--help" or arg == "-h":
-            print "Usage: simple spm init [--profile <kind>] [--dir <path>] [--name <name>] [-y|--yes]"
+            print "Usage: simple spm init [--profile <kind>] [--dir <path>] [--name <name>] [--no-agent-docs] [-y|--yes]"
+            print "  Generates AGENTS.md, CLAUDE.md (with a Simple primer) and doc/plan.md unless --no-agent-docs."
             return 0
         elif arg == "-y" or arg == "--yes":
             use_defaults = true
+        elif arg == "--no-agent-docs":
+            agent_docs = false
         elif arg == "--profile" and ai + 1 < args.len():
             ai = ai + 1
             profile = args[ai]
@@ -161,21 +192,25 @@ fn cmd_init_run(config: SpmConfig, args: [text]) -> i64:
 
     val resolved_dir = if target_dir != "": target_dir else: cwd().replace("\\", "/")
     val resolved_name = if pkg_name != "": pkg_name else: _path_basename(resolved_dir)
-    _scaffold_project(config, target_dir, resolved_name, profile, false)
+    _scaffold_project(config: config, target_dir: target_dir, pkg_name: resolved_name, profile: profile, require_profile: false, agent_docs: agent_docs)
 
 fn cmd_create_run(config: SpmConfig, args: [text]) -> i64:
-    """Create a new project directory with src/, test/, and profile-tailored package.sdn."""
+    """Create a project with source, tests, tracking databases, and package.sdn."""
     var name_arg = ""
     var profile = ""
     var base_dir = ""
+    var agent_docs = true
     var ai = 0
     while ai < args.len():
         val arg = args[ai]
         if arg == "--help" or arg == "-h":
-            print "Usage: simple spm create <name> [--profile <kind>] [--dir <parent>]"
+            print "Usage: simple spm create <name> [--profile <kind>] [--dir <parent>] [--no-agent-docs]"
+            print "  Generates AGENTS.md, CLAUDE.md (with a Simple primer) and doc/plan.md unless --no-agent-docs."
             return 0
         elif arg == "-y" or arg == "--yes":
             pass_dn
+        elif arg == "--no-agent-docs":
+            agent_docs = false
         elif arg == "--profile" and ai + 1 < args.len():
             ai = ai + 1
             profile = args[ai]
@@ -198,7 +233,7 @@ fn cmd_create_run(config: SpmConfig, args: [text]) -> i64:
 
     if name_arg == "":
         print "spm create: missing project name"
-        print "Usage: simple spm create <name> [--profile <kind>] [--dir <parent>]"
+        print "Usage: simple spm create <name> [--profile <kind>] [--dir <parent>] [--no-agent-docs]"
         return 1
 
     val clean_name = name_arg.replace("\\", "/")
@@ -207,7 +242,7 @@ fn cmd_create_run(config: SpmConfig, args: [text]) -> i64:
     else:
         clean_name
     val pkg_name = _path_basename(clean_name)
-    _scaffold_project(config, target_dir, pkg_name, profile, true)
+    _scaffold_project(config: config, target_dir: target_dir, pkg_name: pkg_name, profile: profile, require_profile: true, agent_docs: agent_docs)
 
 fn cmd_init(config: SpmConfig, args: [text]):
     """Create a new package.sdn in the current directory."""

@@ -79,6 +79,18 @@ bool rt_win32_dib_gradient_v(int64_t dib, int64_t x, int64_t y, int64_t w, int64
 int64_t rt_win32_message_pump(int64_t hwnd)
     { (void)hwnd; return 0; }
 
+int64_t rt_win32_window_raw_hwnd(int64_t hwnd)
+    { (void)hwnd; return 0; }
+
+int64_t rt_win32_event_poll(int64_t hwnd)
+    { (void)hwnd; return 0; }
+
+int64_t rt_win32_event_wparam(int64_t hwnd)
+    { (void)hwnd; return 0; }
+
+int64_t rt_win32_event_lparam(int64_t hwnd)
+    { (void)hwnd; return 0; }
+
 #else /* _WIN32 — real implementation */
 
 /* -------------------------------------------------------------------------
@@ -104,16 +116,29 @@ int64_t rt_win32_message_pump(int64_t hwnd)
  * ------------------------------------------------------------------------- */
 
 #define TABLE_CAP 256
+#define WIN32_EVENT_RING_CAP 256
 
 typedef struct {
-    int64_t  id;          /* 0 = free slot */
-    HWND     hwnd;
-    HDC      mem_dc;
-    HBITMAP  bitmap;
-    HGDIOBJ  old_obj;
-    uint32_t *pixels;     /* points into DIB section bits */
-    int64_t  w, h;
-    int64_t  last_event;
+    uint32_t msg;
+    uint64_t wparam;
+    int64_t  lparam;
+} Win32EventRec;
+
+typedef struct {
+    int64_t       id;          /* 0 = free slot */
+    HWND          hwnd;
+    HDC           mem_dc;
+    HBITMAP       bitmap;
+    HGDIOBJ       old_obj;
+    uint32_t     *pixels;      /* points into DIB section bits */
+    int64_t       w, h;
+    int64_t       last_event;
+    Win32EventRec ev_ring[WIN32_EVENT_RING_CAP];
+    uint32_t      ev_head;
+    uint32_t      ev_tail;
+    uint32_t      ev_count;
+    int64_t       last_popped_wparam;
+    int64_t       last_popped_lparam;
 } WndSlot;
 
 typedef struct {
@@ -187,13 +212,35 @@ DEFINE_SLOT_FIND_ALLOC(DibSlot, dib_find, dib_alloc, g_dibs)
  * Window procedure — stateless, forwards to DefWindowProc.
  * Real event reporting happens in message_pump via PeekMessage.
  * ------------------------------------------------------------------------- */
+static void wnd_ring_push(WndSlot *w, uint32_t msg, uint64_t wp, int64_t lp);
+
 static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
 {
+    switch (msg) {
+    case WM_SIZE:
+    case WM_SETFOCUS:
+    case WM_KILLFOCUS:
+    case WM_CLOSE:
+    case WM_DESTROY:
+        if (g_init_done && TryEnterCriticalSection(&g_cs)) {
+            for (int i = 0; i < TABLE_CAP; i++) {
+                if (g_wnds[i].id != 0 && g_wnds[i].hwnd == hwnd) {
+                    wnd_ring_push(&g_wnds[i], (uint32_t)msg, (uint64_t)(uintptr_t)wparam, (int64_t)(intptr_t)lparam);
+                    g_wnds[i].last_event = (int64_t)msg;
+                    break;
+                }
+            }
+            LeaveCriticalSection(&g_cs);
+        }
+        break;
+    default:
+        break;
+    }
     if (msg == WM_DESTROY) {
         PostQuitMessage(0);
         return 0;
     }
-    return DefWindowProc(hwnd, msg, wparam, lparam);
+    return DefWindowProcW(hwnd, msg, wparam, lparam);
 }
 
 /* -------------------------------------------------------------------------
@@ -203,14 +250,14 @@ static bool ensure_class_registered(void)
 {
     if (g_class_registered) return true;
 
-    HINSTANCE hinstance = GetModuleHandle(NULL);
+    HINSTANCE hinstance = GetModuleHandleW(NULL);
     WNDCLASSEXW wc;
     memset(&wc, 0, sizeof(wc));
     wc.cbSize        = sizeof(wc);
     wc.style         = CS_HREDRAW | CS_VREDRAW | CS_OWNDC;
     wc.lpfnWndProc   = wnd_proc;
     wc.hInstance     = hinstance;
-    wc.hCursor       = LoadCursor(NULL, IDC_ARROW);
+    wc.hCursor       = LoadCursorW(NULL, MAKEINTRESOURCEW(32512));
     wc.lpszClassName = CLASS_NAME;
 
     ATOM atom = RegisterClassExW(&wc);
@@ -352,7 +399,7 @@ int64_t rt_win32_window_new(int64_t w, int64_t h, int64_t title)
         return WIN32_INVALID_HANDLE;
     }
 
-    HINSTANCE hinstance = GetModuleHandle(NULL);
+    HINSTANCE hinstance = GetModuleHandleW(NULL);
 
     /* Compute outer window size so the client area matches w × h */
     RECT rect = { 0, 0, (LONG)w, (LONG)h };
@@ -451,11 +498,11 @@ bool rt_win32_window_close(int64_t hwnd_id)
         if (wnd->bitmap)  DeleteObject(wnd->bitmap);
         DeleteDC(wnd->mem_dc);
     }
-    if (wnd->hwnd) DestroyWindow(wnd->hwnd);
-
+    HWND hwnd_to_destroy = wnd->hwnd;
     memset(wnd, 0, sizeof(*wnd)); /* marks slot as free */
 
     LeaveCriticalSection(&g_cs);
+    if (hwnd_to_destroy) DestroyWindow(hwnd_to_destroy);
     return true;
 }
 
@@ -833,6 +880,33 @@ bool rt_win32_dib_gradient_v(int64_t dib, int64_t x, int64_t y,
  * Returns the wm-id of the most recently observed interesting event, or 0
  * if nothing was pending.  Simple uses the returned wm-id as a discriminator.
  */
+static void wnd_ring_push(WndSlot *w, uint32_t msg, uint64_t wp, int64_t lp)
+{
+    if (w->ev_count == WIN32_EVENT_RING_CAP) {
+        w->ev_head = (w->ev_head + 1) % WIN32_EVENT_RING_CAP;
+        w->ev_count--;
+    }
+    w->ev_ring[w->ev_tail].msg    = msg;
+    w->ev_ring[w->ev_tail].wparam = wp;
+    w->ev_ring[w->ev_tail].lparam = lp;
+    w->ev_tail = (w->ev_tail + 1) % WIN32_EVENT_RING_CAP;
+    w->ev_count++;
+}
+
+static void wnd_ring_flush_batch(int64_t hwnd_id, const Win32EventRec *batch, uint32_t count, int64_t last)
+{
+    if (count == 0 && last == 0) return;
+    EnterCriticalSection(&g_cs);
+    WndSlot *w2 = wnd_find(hwnd_id);
+    if (w2) {
+        for (uint32_t i = 0; i < count; i++) {
+            wnd_ring_push(w2, batch[i].msg, batch[i].wparam, batch[i].lparam);
+        }
+        if (last != 0) w2->last_event = last;
+    }
+    LeaveCriticalSection(&g_cs);
+}
+
 int64_t rt_win32_message_pump(int64_t hwnd_id)
 {
     ensure_init();
@@ -845,11 +919,14 @@ int64_t rt_win32_message_pump(int64_t hwnd_id)
     if (!hwnd) return 0;
 
     int64_t last = 0;
+    Win32EventRec batch[64];
+    uint32_t batch_len = 0;
     MSG msg;
-    while (PeekMessage(&msg, hwnd, 0, 0, PM_REMOVE)) {
+    while (PeekMessageW(&msg, hwnd, 0, 0, PM_REMOVE)) {
         switch (msg.message) {
         case WM_KEYDOWN:
         case WM_KEYUP:
+        case WM_CHAR:
         case WM_LBUTTONDOWN:
         case WM_LBUTTONUP:
         case WM_RBUTTONDOWN:
@@ -857,26 +934,88 @@ int64_t rt_win32_message_pump(int64_t hwnd_id)
         case WM_MBUTTONDOWN:
         case WM_MBUTTONUP:
         case WM_MOUSEMOVE:
+        case WM_MOUSEWHEEL:
+        case WM_QUIT:
+            last = (int64_t)msg.message;
+            batch[batch_len].msg    = (uint32_t)msg.message;
+            batch[batch_len].wparam = (uint64_t)(uintptr_t)msg.wParam;
+            batch[batch_len].lparam = (int64_t)(intptr_t)msg.lParam;
+            batch_len++;
+            if (batch_len == 64) {
+                wnd_ring_flush_batch(hwnd_id, batch, batch_len, last);
+                batch_len = 0;
+            }
+            break;
+        case WM_SIZE:
+        case WM_SETFOCUS:
+        case WM_KILLFOCUS:
         case WM_CLOSE:
         case WM_DESTROY:
-        case WM_QUIT:
+            /* Non-queued sent messages are captured in wnd_proc; update `last` only. */
             last = (int64_t)msg.message;
             break;
         default:
             break;
         }
         TranslateMessage(&msg);
-        DispatchMessage(&msg);
+        DispatchMessageW(&msg);
     }
 
-    if (last != 0) {
-        EnterCriticalSection(&g_cs);
-        WndSlot *w2 = wnd_find(hwnd_id);
-        if (w2) w2->last_event = last;
-        LeaveCriticalSection(&g_cs);
-    }
-
+    wnd_ring_flush_batch(hwnd_id, batch, batch_len, last);
     return last;
+}
+
+int64_t rt_win32_window_raw_hwnd(int64_t hwnd_id)
+{
+    ensure_init();
+    EnterCriticalSection(&g_cs);
+    WndSlot *wnd = wnd_find(hwnd_id);
+    int64_t raw = (wnd && wnd->hwnd) ? (int64_t)(uintptr_t)wnd->hwnd : 0;
+    LeaveCriticalSection(&g_cs);
+    return raw;
+}
+
+int64_t rt_win32_event_poll(int64_t hwnd_id)
+{
+    ensure_init();
+    EnterCriticalSection(&g_cs);
+    WndSlot *wnd = wnd_find(hwnd_id);
+    int64_t msg_id = 0;
+    if (wnd) {
+        if (wnd->ev_count > 0) {
+            Win32EventRec rec = wnd->ev_ring[wnd->ev_head];
+            wnd->ev_head = (wnd->ev_head + 1) % WIN32_EVENT_RING_CAP;
+            wnd->ev_count--;
+            wnd->last_popped_wparam = (int64_t)rec.wparam;
+            wnd->last_popped_lparam = rec.lparam;
+            msg_id = (int64_t)rec.msg;
+        } else {
+            wnd->last_popped_wparam = 0;
+            wnd->last_popped_lparam = 0;
+        }
+    }
+    LeaveCriticalSection(&g_cs);
+    return msg_id;
+}
+
+int64_t rt_win32_event_wparam(int64_t hwnd_id)
+{
+    ensure_init();
+    EnterCriticalSection(&g_cs);
+    WndSlot *wnd = wnd_find(hwnd_id);
+    int64_t wp = wnd ? wnd->last_popped_wparam : 0;
+    LeaveCriticalSection(&g_cs);
+    return wp;
+}
+
+int64_t rt_win32_event_lparam(int64_t hwnd_id)
+{
+    ensure_init();
+    EnterCriticalSection(&g_cs);
+    WndSlot *wnd = wnd_find(hwnd_id);
+    int64_t lp = wnd ? wnd->last_popped_lparam : 0;
+    LeaveCriticalSection(&g_cs);
+    return lp;
 }
 
 #endif /* _WIN32 */

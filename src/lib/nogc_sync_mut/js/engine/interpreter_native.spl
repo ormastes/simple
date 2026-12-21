@@ -9959,13 +9959,12 @@ impl JsInterpreter:
         val proto_id = self._ensure_node_timer_proto()
         val handle_id = self.create_object()
         self.object_store.append_hidden_slot(handle_id, "__proto__", JsValue.Object(id: proto_id))
-        self.object_store.append_hidden_slot(handle_id, "__simple_timer_host", JsValue.Boolean(v: true))
+        self.object_store.mark_special_object(handle_id)
         self.object_store.sync_prop_slots()
-        val rec_idx = self.timer_records.len()
         val pos = self.timer_handle_ids.len()
         self.timer_handle_ids.push(timer_id)
         self.timer_handle_object_ids.push(handle_id)
-        self.timer_records.push(NodeTimerRecord(
+        val record = NodeTimerRecord(
             timer_id: timer_id,
             handle_id: handle_id,
             callback_id: callback_id,
@@ -9987,7 +9986,15 @@ impl JsInterpreter:
             refreshed_at_ms: 0,
             refed: true,
             lookup_pos: pos
-        ))
+        )
+        var rec_idx = -1
+        if self.free_timer_rec_indices.len() > 0:
+            rec_idx = self.free_timer_rec_indices.pop() ?? -1
+        if rec_idx >= 0 and rec_idx < self.timer_records.len():
+            self.timer_records[rec_idx] = record
+        else:
+            rec_idx = self.timer_records.len()
+            self.timer_records.push(record)
         while self.obj_timer_rec_idx.len() <= handle_id:
             self.obj_timer_rec_idx.push(-1)
         self.obj_timer_rec_idx[handle_id] = rec_idx
@@ -11153,11 +11160,9 @@ impl JsInterpreter:
             return JsValue.Undefined
         val key = if arg_vals.len() > 0: js_to_string(arg_vals[0]) else: ""
         val value = if arg_vals.len() > 1: js_to_string(arg_vals[1]) else: ""
-        if not self._storage_write_allowed(storage_id, key, value):
+        if not self._storage_apply_write(storage_id, key, value):
             self.logger.warn("Web Storage quota reached")
             return JsValue.Undefined
-        self.set_object_property(storage_id, self._storage_property_key(key), JsValue.String(v: value))
-        self._sync_storage_length(storage_id)
         JsValue.Undefined
 
     me _native_storage_remove_item(this_val: JsValue, arg_vals: [JsValue]) -> JsValue:

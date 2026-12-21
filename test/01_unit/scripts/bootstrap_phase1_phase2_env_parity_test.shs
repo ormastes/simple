@@ -40,4 +40,181 @@ p2_plan=$(sh "$phase2" --invalidate-cache=stage2 --dry-run)
 printf '%s\n' "$p2_plan" | grep '^PHASE2_CMD|' | grep -Fq -- '--invalidate-cache=stage2' ||
   fail "phase2.shs --dry-run did not forward --invalidate-cache=stage2: $p2_plan"
 
-echo 'PASS: phase1.shs and phase2.shs share LLVM toolchain env, bounded RSS observer defaults, stale handoff cleanup, and stage2 invalidation routing'
+# Relative --output must normalize to $(pwd -P)/<rel> without creating it in
+# --dry-run or --path-check, and Phase 1 reruns with a relative --output must
+# clear stale phase1-seed.env even when bootstrap-from-scratch.sh cd's into a
+# pinned subdirectory and writes phase1-seed.env with noclobber (set -C).
+tmp_rel=$(mktemp -d "${TMPDIR:-/tmp}/p1p2-rel-out.XXXXXX")
+trap 'rm -rf "$tmp_rel"' EXIT HUP INT TERM
+mkdir -p "$tmp_rel/work"
+rel_pwd=$(CDPATH= cd -- "$tmp_rel/work" && pwd -P)
+rel_expected="$rel_pwd/build/rel-out"
+
+bs_rel_plan=$(cd "$rel_pwd" && sh "$root/scripts/bootstrap/bootstrap.shs" --full --output=build/rel-out --dry-run)
+printf '%s\n' "$bs_rel_plan" | grep '^PHASE_PLAN|phase=1|' | grep -Fq -- "--output=$rel_expected" ||
+  fail "bootstrap.shs --dry-run did not normalize relative --output for phase 1: $bs_rel_plan"
+printf '%s\n' "$bs_rel_plan" | grep '^PHASE_PLAN|phase=2|' | grep -Fq -- "--output=$rel_expected" ||
+  fail "bootstrap.shs --dry-run did not normalize relative --output for phase 2: $bs_rel_plan"
+[ ! -e "$rel_expected" ] || fail "bootstrap.shs --dry-run created relative --output"
+
+p1_rel_plan=$(cd "$rel_pwd" && sh "$phase1" --output=build/rel-out --dry-run)
+printf '%s\n' "$p1_rel_plan" | grep '^PHASE1_CMD|' | grep -Fq -- "--output=$rel_expected" ||
+  fail "phase1.shs --dry-run did not normalize relative --output: $p1_rel_plan"
+[ ! -e "$rel_expected" ] || fail "phase1.shs --dry-run created relative --output"
+
+p2_rel_plan=$(cd "$rel_pwd" && sh "$phase2" --output=build/rel-out --produce-receipt=verify-landed-compiler-fix --dry-run)
+printf '%s\n' "$p2_rel_plan" | grep '^PHASE2_CMD|' | grep -Fq -- "--output=$rel_expected" ||
+  fail "phase2.shs --dry-run did not normalize relative --output: $p2_rel_plan"
+printf '%s\n' "$p2_rel_plan" | grep '^PHASE2_CMD|' | grep -Fq -- "--resume-stage3-from-admitted=$rel_expected" ||
+  fail "phase2.shs --dry-run did not normalize relative --output for stage3 tail: $p2_rel_plan"
+[ ! -e "$rel_expected" ] || fail "phase2.shs --dry-run created relative --output"
+
+(cd "$rel_pwd" && sh "$root/scripts/bootstrap/bootstrap.shs" --full --output=build/rel-out --path-check >/dev/null)
+[ ! -e "$rel_expected" ] || fail "bootstrap.shs --path-check created relative --output"
+(cd "$rel_pwd" && sh "$phase1" --output=build/rel-out --path-check >/dev/null)
+[ ! -e "$rel_expected" ] || fail "phase1.shs --path-check created relative --output"
+(cd "$rel_pwd" && sh "$phase2" --output=build/rel-out --path-check >/dev/null)
+[ ! -e "$rel_expected" ] || fail "phase2.shs --path-check created relative --output"
+
+fx="$tmp_rel/fx"
+mkdir -p "$fx/scripts/bootstrap" "$fx/scripts/lib" "$fx/pinned-subdir"
+cp "$phase1" "$fx/scripts/bootstrap/phase1.shs"
+cp "$root/scripts/lib/host.shs" "$fx/scripts/lib/host.shs"
+cat >"$fx/scripts/bootstrap/bootstrap-from-scratch.sh" <<EOF_MOCK_P1
+#!/bin/sh
+set -eu
+out=''
+for a in "\$@"; do
+  case "\$a" in --output=*) out=\${a#*=} ;; esac
+done
+cd "$fx/pinned-subdir"
+mkdir -p "\$out"
+(
+  set -C
+  printf 'schema=simple-bootstrap-seed-handoff-v1\n' > "\$out/phase1-seed.env"
+)
+EOF_MOCK_P1
+chmod +x "$fx/scripts/bootstrap/bootstrap-from-scratch.sh"
+(cd "$rel_pwd" && sh "$fx/scripts/bootstrap/phase1.shs" --output=build/rel-p1) ||
+  fail "first phase1.shs run with relative --output failed"
+[ -f "$rel_pwd/build/rel-p1/phase1-seed.env" ] ||
+  fail "first phase1.shs run did not write phase1-seed.env to normalized output"
+(cd "$rel_pwd" && sh "$fx/scripts/bootstrap/phase1.shs" --output=build/rel-p1) ||
+  fail "second phase1.shs run with relative --output failed (stale phase1-seed.env not cleared)"
+
+# bootstrap.shs Phase 2->3/4 live handoff (without modifying protected phase4.shs):
+# - injects --p2-bin=<out>/stage2/<target>/simple when phase3-b/simple is absent
+# - injects --runtime-path from seed/runtime -> stage3/<target>/stage2-runtime-authority
+#   -> regular non-symlink phase1-seed.env generation_authority -> repo bootstrap dir
+# - respects explicit --p2-bin / --runtime-path without duplicating handoff flags
+# - does NOT inject live filesystem handoff flags in --dry-run
+bs_fx="$tmp_rel/bs-handoff-fx"
+mkdir -p "$bs_fx/scripts/bootstrap" "$bs_fx/scripts/lib" "$bs_fx/scripts/check/lib"
+cp "$root/scripts/bootstrap/bootstrap.shs" "$bs_fx/scripts/bootstrap/bootstrap.shs"
+cp "$root/scripts/lib/host.shs" "$bs_fx/scripts/lib/host.shs"
+cp "$root/scripts/check/lib/bootstrap-planner-admission-bound.shs" "$bs_fx/scripts/check/lib/bootstrap-planner-admission-bound.shs"
+for p_num in 3 4; do
+  cat >"$bs_fx/scripts/bootstrap/phase${p_num}.shs" <<EOF_STUB_P
+#!/bin/sh
+printf 'P${p_num}|%s\n' "\$*" >> "\${ARGV_LOG}"
+EOF_STUB_P
+  chmod +x "$bs_fx/scripts/bootstrap/phase${p_num}.shs"
+done
+bs_tgt="x86_64-unknown-linux-gnu"
+bs_sim="linux-x86_64"
+
+bs_out_s2="$tmp_rel/bs-out-s2"
+bs_log_s2="$tmp_rel/bs-s2.argv"
+mkdir -p "$bs_out_s2/stage2/$bs_tgt" "$bs_out_s2/stage3/$bs_tgt/stage2-runtime-authority"
+printf '#!/bin/sh\nexit 0\n' >"$bs_out_s2/stage2/$bs_tgt/simple"
+chmod +x "$bs_out_s2/stage2/$bs_tgt/simple"
+printf 'rt\n' >"$bs_out_s2/stage3/$bs_tgt/stage2-runtime-authority/libsimple_native_all.a"
+: >"$bs_log_s2"
+ARGV_LOG="$bs_log_s2" sh "$bs_fx/scripts/bootstrap/bootstrap.shs" \
+  --from=3 --to=4 --no-session-coord --simulate-host="$bs_sim" --output="$bs_out_s2" >/dev/null ||
+  fail "bootstrap.shs live handoff (stage2 + stage2-runtime-authority) failed"
+for p_num in 3 4; do
+  grep "^P${p_num}|" "$bs_log_s2" | grep -Fq -- "--p2-bin=$bs_out_s2/stage2/$bs_tgt/simple" ||
+    fail "phase${p_num} missing --p2-bin handoff: $(cat "$bs_log_s2")"
+  grep "^P${p_num}|" "$bs_log_s2" | grep -Fq -- "--runtime-path=$bs_out_s2/stage3/$bs_tgt/stage2-runtime-authority" ||
+    fail "phase${p_num} missing --runtime-path handoff: $(cat "$bs_log_s2")"
+done
+
+# --dry-run must NOT inject live filesystem handoff flags
+bs_dry_s2=$(sh "$bs_fx/scripts/bootstrap/bootstrap.shs" \
+  --from=3 --to=4 --no-session-coord --simulate-host="$bs_sim" --output="$bs_out_s2" --dry-run)
+printf '%s\n' "$bs_dry_s2" | grep -Fq -- '--p2-bin=' &&
+  fail "bootstrap.shs --dry-run must not inject live --p2-bin: $bs_dry_s2"
+printf '%s\n' "$bs_dry_s2" | grep -Fq -- '--runtime-path=' &&
+  fail "bootstrap.shs --dry-run must not inject live --runtime-path: $bs_dry_s2"
+
+# When phase3-b/simple exists, skip --p2-bin injection
+bs_log_p3b="$tmp_rel/bs-p3b.argv"
+mkdir -p "$bs_out_s2/phase3-b"
+printf '#!/bin/sh\nexit 0\n' >"$bs_out_s2/phase3-b/simple"
+chmod +x "$bs_out_s2/phase3-b/simple"
+: >"$bs_log_p3b"
+ARGV_LOG="$bs_log_p3b" sh "$bs_fx/scripts/bootstrap/bootstrap.shs" \
+  --from=3 --to=4 --no-session-coord --simulate-host="$bs_sim" --output="$bs_out_s2" >/dev/null ||
+  fail "bootstrap.shs live handoff with phase3-b present failed"
+grep -Fq -- '--p2-bin=' "$bs_log_p3b" &&
+  fail "bootstrap.shs must skip --p2-bin when phase3-b/simple exists: $(cat "$bs_log_p3b")"
+
+# generation_authority from regular non-symlink phase1-seed.env; ignore symlink phase1-seed.env
+bs_out_gen="$tmp_rel/bs-out-gen"
+bs_gen_dir="$tmp_rel/bs-gen-authority"
+bs_log_gen="$tmp_rel/bs-gen.argv"
+mkdir -p "$bs_out_gen" "$bs_gen_dir"
+printf 'rt\n' >"$bs_gen_dir/libsimple_native_all.a"
+printf 'schema=simple-bootstrap-seed-handoff-v1\ngeneration_authority=%s\n' "$bs_gen_dir" >"$bs_out_gen/phase1-seed.env"
+: >"$bs_log_gen"
+ARGV_LOG="$bs_log_gen" sh "$bs_fx/scripts/bootstrap/bootstrap.shs" \
+  --from=3 --to=4 --no-session-coord --simulate-host="$bs_sim" --output="$bs_out_gen" >/dev/null ||
+  fail "bootstrap.shs live handoff (generation_authority) failed"
+grep '^P4|' "$bs_log_gen" | grep -Fq -- "--runtime-path=$bs_gen_dir" ||
+  fail "phase4 missing generation_authority --runtime-path: $(cat "$bs_log_gen")"
+
+bs_out_sym="$tmp_rel/bs-out-sym"
+bs_log_sym="$tmp_rel/bs-sym.argv"
+mkdir -p "$bs_out_sym"
+ln -s "$bs_out_gen/phase1-seed.env" "$bs_out_sym/phase1-seed.env"
+: >"$bs_log_sym"
+ARGV_LOG="$bs_log_sym" sh "$bs_fx/scripts/bootstrap/bootstrap.shs" \
+  --from=3 --to=4 --no-session-coord --simulate-host="$bs_sim" --output="$bs_out_sym" >/dev/null ||
+  fail "bootstrap.shs live handoff (symlink phase1-seed.env) failed"
+grep -Fq -- "--runtime-path=$bs_gen_dir" "$bs_log_sym" &&
+  fail "bootstrap.shs must ignore symlink phase1-seed.env: $(cat "$bs_log_sym")"
+
+# Explicit --p2-bin and --runtime-path are preserved on BOTH phase 3 and phase 4
+# without duplicate handoff flags
+bs_log_exp="$tmp_rel/bs-exp.argv"
+: >"$bs_log_exp"
+ARGV_LOG="$bs_log_exp" sh "$bs_fx/scripts/bootstrap/bootstrap.shs" \
+  --from=3 --to=4 --no-session-coord --simulate-host="$bs_sim" --output="$bs_out_gen" \
+  --p2-bin "$tmp_rel/custom-p2" --runtime-path "$tmp_rel/custom-rt" >/dev/null ||
+  fail "bootstrap.shs explicit --p2-bin/--runtime-path failed"
+for p_num in 3 4; do
+  p_exp_line=$(grep "^P${p_num}|" "$bs_log_exp")
+  [ "$(printf '%s\n' "$p_exp_line" | tr ' ' '\n' | grep -c '^--p2-bin=')" -eq 1 ] ||
+    fail "expected exactly one --p2-bin on phase${p_num}: $p_exp_line"
+  [ "$(printf '%s\n' "$p_exp_line" | tr ' ' '\n' | grep -c '^--runtime-path=')" -eq 1 ] ||
+    fail "expected exactly one --runtime-path on phase${p_num}: $p_exp_line"
+  printf '%s\n' "$p_exp_line" | grep -Fq -- "--p2-bin=$tmp_rel/custom-p2" ||
+    fail "explicit --p2-bin not preserved on phase${p_num}: $p_exp_line"
+  printf '%s\n' "$p_exp_line" | grep -Fq -- "--runtime-path=$tmp_rel/custom-rt" ||
+    fail "explicit --runtime-path not preserved on phase${p_num}: $p_exp_line"
+done
+
+# --seed-dir (phase 1 only) must NOT suppress phase 3/4 --runtime-path auto-handoff
+bs_log_sd="$tmp_rel/bs-sd.argv"
+: >"$bs_log_sd"
+ARGV_LOG="$bs_log_sd" sh "$bs_fx/scripts/bootstrap/bootstrap.shs" \
+  --from=3 --to=4 --no-session-coord --simulate-host="$bs_sim" --output="$bs_out_gen" \
+  --seed-dir "$tmp_rel/custom-seed-dir" >/dev/null ||
+  fail "bootstrap.shs --seed-dir with phase 3/4 handoff failed"
+for p_num in 3 4; do
+  grep "^P${p_num}|" "$bs_log_sd" | grep -Fq -- "--runtime-path=$bs_gen_dir" ||
+    fail "--seed-dir suppressed phase${p_num} --runtime-path auto-handoff: $(cat "$bs_log_sd")"
+done
+
+echo 'PASS: phase1.shs and phase2.shs share LLVM toolchain env, bounded RSS observer defaults, stale handoff cleanup, relative --output normalization, stage2 invalidation routing, and bootstrap.shs phase2->3/4 handoff'

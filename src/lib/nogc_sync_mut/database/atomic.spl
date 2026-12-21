@@ -24,6 +24,8 @@ export use std.nogc_sync_mut.sosix.fs_v1.{file_exists, file_delete}
 use std.nogc_sync_mut.io.file_ops.{file_write_bytes, secure_temp_dir, file_lock, file_unlock, file_modified_time}
 use std.nogc_sync_mut.io.dir_ops.{dir_remove}
 use std.path.{dirname}
+use std.common.fs.host_path.{host_is_windows_host}
+use std.common.str_search_pure.{str_last_index_of}
 use std.io_runtime.{getpid}
 use std.io_runtime.{time_now_unix_micros}
 use std.io_runtime.{thread_sleep}
@@ -267,10 +269,23 @@ fn atomic_write_exclusive(path: text, content: text) -> bool:
 # owner exclusively creates a private directory on the destination filesystem;
 # only our exclusively-created payload is written, synced, renamed or removed.
 # Never borrow destination.tmp or destination.lock: those may be user files.
+# Parent directory of `path` for staging the temp file. On a POSIX host a
+# backslash is an ordinary filename byte (git allows `a\b.txt`), so only `/`
+# separates; std.path.dirname also splits on `\` for Windows paths.
+fn _atomic_parent_dir(path: text) -> text:
+    if host_is_windows_host() or not path.contains("\\"):
+        return dirname(path)
+    val idx = str_last_index_of(path, "/")
+    if idx < 0:
+        return "."
+    if idx == 0:
+        return "/"
+    path.substring(0, idx)
+
 # Whole-payload replacement needs no shared read/modify lock. Concurrent writers
 # retain ordinary atomic-replace semantics. This does not claim directory fsync.
 fn atomic_write_bytes(path: text, content: [u8]) -> bool:
-    val parent = dirname(path)
+    val parent = _atomic_parent_dir(path)
     val staging = match secure_temp_dir(parent, ".simple-atomic-bytes-"):
         Ok(directory): directory
         Err(error): return false
