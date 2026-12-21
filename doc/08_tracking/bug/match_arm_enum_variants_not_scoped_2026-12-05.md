@@ -1,7 +1,7 @@
 # match_arm_enum_variants_not_scoped_2026-12-05
 
 - Bug ID: `match_arm_enum_variants_not_scoped_2026-12-05`
-- Status: VERIFICATION_PENDING
+- Status: CLOSED (P3)
 - Priority: P3
 - Canonical record: [doc/08_tracking/bug/db/match_arm_enum_variants_not_scoped_2026-12-05.sdn](db/match_arm_enum_variants_not_scoped_2026-12-05.sdn) (exact ID `match_arm_enum_variants_not_scoped_2026-12-05`).
 - Source: [src/compiler_rust/compiler/src/interpreter/node_exec.rs](../../../src/compiler_rust/compiler/src/interpreter/node_exec.rs); historical source line `1165`.
@@ -30,3 +30,11 @@ This is a registration index for the existing canonical record, not a new defect
 ## Coordinator CU-015 Gate (2026-12-19)
 
 Held at `verification_pending` (all L2 HEAD Rust `cargo test` receipts preserved): `check-bug-close-evidence.shs` requires two distinct passing `_spec.spl` files (`reproducer` + `prevention`) on a post-Dec-05 seed matching HEAD.
+
+## Wave J Lane J3 Closure (2026-12-21, `wave-j3-p3-tip-seed-cu015`)
+
+- **Status:** `CLOSED (P3)` (`fixed`, `allowed_route_complete`, `source_sha=f1b0aa8e16fa23995841a4e31bf532fc81039c9a`, `<tip-seed> sha256=c72b931ea488489cc2d7e59a71ba7650acdd5d572a24d64ab5dee90f9a16fc0e`).
+- Live interpreter probe (`enum Arm: P; Q` inside `match 1: case 1:`, reading `Arm.P` after the match): exits `rc=1` with ``error: semantic: <tmp>/p2.spl:10:5: variable `Arm` not found``.
+- Reproducer (new): `test/01_unit/compiler/interpreter/match_arm_enum_variant_scope_repro_spec.spl` (`2/2 PASS`, `rc=0`).
+- Prevention (new): `test/01_unit/compiler/interpreter/match_arm_enum_variant_scope_prevention_spec.spl` (`3/3 PASS`, `rc=0`).
+- Evidence: [doc/08_tracking/evidence/wave_j3_p3_tip_seed_cu015_2026-12-21.md](../evidence/wave_j3_p3_tip_seed_cu015_2026-12-21.md).

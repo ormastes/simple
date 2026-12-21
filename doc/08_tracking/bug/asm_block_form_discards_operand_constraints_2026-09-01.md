@@ -118,7 +118,7 @@ Status stays WAITING_VERIFY / open. Lane evidence:
 - Verified block-form `asm:` operand constraint collection in both `src/compiler_rust/parser/src/stmt_parsing/asm.rs:72-78` and pure-Simple parser `src/compiler/10.frontend/core/_ParserPrimary/primary_expr.spl:487-521`.
 - `cargo test --manifest-path src/compiler_rust/Cargo.toml -p simple-parser test_asm_block`: `4 passed; 0 failed` (`sha256:860d24bc553ce32aded7ceae33553cbfc299d8752c0e1b0770dcf028b6ef5af5`).
 - `cargo test --manifest-path src/compiler_rust/Cargo.toml -p simple-compiler --lib inline_asm`: `21 passed; 0 failed` (`sha256:8e894cbbee3378e78640fd202cacbce8c2ad6f4b4cbc72f63c5b64a9bd80e58c`).
-- `SIMPLE_LIB=src /home/yoon/dev/simple/bin/local/simple test test/01_unit/compiler/native/inline_asm_constraints_spec.spl --mode=interpreter`: `30/30 PASS` (`sha256:7822808ad2d75b965c97dd664b3e09a27851706bbff5c831641322e1e57ebe8d`).
+- `SIMPLE_LIB=src <repo>/bin/local/simple test test/01_unit/compiler/native/inline_asm_constraints_spec.spl --mode=interpreter`: `30/30 PASS` (`sha256:7822808ad2d75b965c97dd664b3e09a27851706bbff5c831641322e1e57ebe8d`).
 - CLI Cranelift checks on HEAD seed (`sha256:6f266f64d0f08b2b7c702622484cc97f3737eff029c9a8fb28482e4a5a84b3e9`): operand-bound block `asm volatile: "nop" / out(reg) x` rejected with `E-ASM-OPERANDS-UNSUPPORTED` (`rc=1`), and volatile-only control `asm volatile: "nop"` compiled cleanly (`rc=0`).
 - Evidence report: [doc/08_tracking/evidence/rel100_noboot_2026-12-19_L2.md](../evidence/rel100_noboot_2026-12-19_L2.md).
 
@@ -126,3 +126,15 @@ Status stays WAITING_VERIFY / open. Lane evidence:
 ## Coordinator CU-015 Gate (2026-12-19)
 
 Held at `verification_pending` (all L2 HEAD Rust `cargo test` receipts preserved): `check-bug-close-evidence.shs` requires two distinct passing `_spec.spl` files (`reproducer` + `prevention`) on a post-Dec-05 seed matching HEAD.
+
+## Wave J Lane J3 Verification (2026-12-21, `wave-j3-p3-tip-seed-cu015`)
+
+- **Status:** `VERIFICATION_PENDING` (HELD — partial fix; real parse failure remains on tip seed).
+- On `<tip-seed> compile <probe> -o <out>.o --backend=cranelift` (`sha256: c72b931ea488489cc2d7e59a71ba7650acdd5d572a24d64ab5dee90f9a16fc0e`):
+  - `out(reg) x`, `inout(reg) x`, `lateout(reg) x`, named `a = in(reg) x`, and leading `in(reg) x` (first statement in block) are all rejected loudly with `E-ASM-OPERANDS-UNSUPPORTED` (`rc=1`).
+  - Volatile-only control `asm volatile: "nop"` compiles cleanly (`rc=0`, emits `.o`).
+  - **FAIL:** unnamed `in(reg) x` *after* an instruction string (`"invlpg [{addr}]"\n    in(reg) v`, `"invlpg [{0}]"\n    in(reg) v`, `"nop"\n    in(reg) v`) fails to parse with `Syntax error: unsupported statement in inline asm block; expected an instruction string or operand constraint` (`rc=1`), because `TokenKind::In` after a string literal is parsed as `BinOp::In` (`binary.rs:273,297` / `no_paren.rs:428`) rather than an operand constraint statement.
+- That post-instruction unnamed `in(reg)` shape is the second reproducer in `## Symptom` above and appears in 7 real baremetal/kernel files in `src/`.
+- Existing `test/01_unit/compiler/native/inline_asm_constraints_spec.spl` only checks `code.contains(...)` on string literals.
+- Blocker added: `blk_j3_asm_block_unnamed_in_after_instr` (preserving `blk_cu015_two_spl_specs_post_dec05_seed`).
+- Evidence: [doc/08_tracking/evidence/wave_j3_p3_tip_seed_cu015_2026-12-21.md](../evidence/wave_j3_p3_tip_seed_cu015_2026-12-21.md).
