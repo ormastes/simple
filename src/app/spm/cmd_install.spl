@@ -24,33 +24,18 @@ use app.spm.ecosystem_repos.{
 }
 use app.spm.prerelease_policy.{SpmPrereleaseModeV1, parse_prerelease_cli_override_v1}
 use app.spm.prerelease_policy_store.{load_effective_prerelease_policy_v1}
+use app.spm.sdk_cli_args.{
+    forward_tools_gh_args,
+    is_tools_gh_binary_flag,
+    normalize_install_cli_args,
+    should_route_install_to_tools_gh
+}
 use std.cli.cli_util.{get_cli_args}
 use std.cli.log_modes.{parse_log_options, log_option_argument_width}
 use std.common.json.value.{JsonValue, json_value_object_from, json_value_serialize}
 use std.common.string_core.{str_to_lower}
 use std.nogc_sync_mut.io.env_ops.{cwd}
 use std.log.{error}
-
-fn _is_tools_gh_binary_flag(arg: text) -> bool:
-    val clean = str_to_lower(arg.trim())
-    clean.starts_with("--bundle=") or clean.starts_with("--version=") or
-        clean.starts_with("--platform=") or clean.starts_with("--repo=") or
-        clean.starts_with("--github-cli=") or clean.starts_with("--cache-dir=") or
-        clean.starts_with("--archive=") or clean.starts_with("--sha256-file=") or
-        clean == "--binary-only"
-
-fn _is_pure_binary_tool_selector(arg: text) -> bool:
-    val clean = str_to_lower(arg.trim())
-    match clean:
-        case "simple" | "compiler" | "libs" | "lib" | "stdlib" | "tools": true
-        case "plugin" | "plugins" | "backends": true
-        case "mcp" | "mcp-suite" | "simple_mcp_server" | "simple_lsp_mcp_server": true
-        case "simple_test_runner" | "simple_build_runner" | "simple_interpreter": true
-        case "ide-libs" | "ide_libs": true
-        case "libsimple_editor" | "libsimple_gui" | "libsimple_skia" | "libsimple_tooling_kernel" | "libsimple_smux": true
-        case "serial_mcp" | "sj" | "cmm_lsp" | "t32_mcp" | "t32_lsp_mcp" | "t32_cli": true
-        case "svim" | "spm": true
-        case _: false
 
 fn _is_dual_tools_gh_selector(arg: text) -> bool:
     val clean = str_to_lower(arg.trim())
@@ -60,41 +45,11 @@ fn _is_dual_tools_gh_selector(arg: text) -> bool:
         case "browser" | "simple-browser" | "simple_browser": true
         case _: false
 
-fn _forward_tools_gh_args(args: [text]) -> [text]:
-    var forwarded_args: [text] = []
-    var has_bundle_flag = false
-    for arg in args:
-        val trimmed = arg.trim()
-        val lower = str_to_lower(trimmed)
-        if lower == "--binary-only" or lower == "--source":
-            continue
-        if trimmed.starts_with("--bundle="):
-            has_bundle_flag = true
-            forwarded_args.push(trimmed)
-        elif lower == "plugin" or lower == "plugins" or lower == "backends":
-            if not has_bundle_flag:
-                forwarded_args.push("--bundle=backends")
-                has_bundle_flag = true
-        elif lower == "simple" or lower == "compiler":
-            if not has_bundle_flag:
-                forwarded_args.push("--bundle=simple")
-                has_bundle_flag = true
-        elif lower == "libs" or lower == "lib" or lower == "stdlib":
-            if not has_bundle_flag:
-                forwarded_args.push("--bundle=libs")
-                has_bundle_flag = true
-        elif lower == "tools":
-            if not has_bundle_flag:
-                forwarded_args.push("--bundle=tools")
-                has_bundle_flag = true
-        else:
-            forwarded_args.push(arg)
-    forwarded_args
-
 fn _print_spm_install_help():
     print "Usage:"
     print "  spm install                           Install dependencies from package.sdn"
-    print "  spm install <package...> [options]    Install split ecosystem packages or release tools"
+    print "  spm install <package...> [options]    Install split ecosystem packages, SDK, or release tools"
+    print "  spm install sdk [--channel=rc|--rc]   Install manifest-driven Simple Developer SDK"
     print "  spm install [@scope/package[@ver]]    Install from registry"
     print "  spm install [name] --git=<url>        Add/download Git package"
     print ""
@@ -111,6 +66,7 @@ fn _print_spm_install_help():
     print "  --install-dir=<dir>      Standalone install root (default: ~/.local/share/simple/packages)"
     print "  --force                  Re-fetch existing standalone checkout"
     print "  --frozen | --dry-run | --dev"
+    print "  --channel=stable|rc      Release channel filter for SDK install (--rc enables RC releases)"
     print "  --beta | --rc | --prerelease | --no-prerelease"
 
 fn _install_repo_org_name(repo: text) -> text:
@@ -118,26 +74,6 @@ fn _install_repo_org_name(repo: text) -> text:
     if parts.len() >= 2 and parts[0] != "":
         return parts[0]
     ""
-
-fn _is_install_value_flag_name(arg: text) -> bool:
-    arg == "--bundle" or arg == "--version" or arg == "--platform" or
-        arg == "--variant" or arg == "--repo" or arg == "--github-cli" or
-        arg == "--cache-dir" or arg == "--archive" or arg == "--sha256-file" or
-        arg == "--git" or arg == "--branch" or arg == "--tag" or
-        arg == "--install-dir"
-
-fn _normalize_install_cli_args(args: [text]) -> [text]:
-    var out: [text] = []
-    var i = 0
-    while i < args.len():
-        val arg = args[i]
-        if _is_install_value_flag_name(arg) and i + 1 < args.len():
-            out.push(arg + "=" + args[i + 1])
-            i = i + 2
-        else:
-            out.push(arg)
-            i = i + 1
-    out
 
 fn _print_ecosystem_summary(summary: EcosystemInstallSummary, as_json: bool):
     val is_dry_run = summary.status == "dry-run"
@@ -301,10 +237,11 @@ fn _install_resolved_ecosystem_specs(
     0
 
 fn cmd_install(config: SpmConfig, args: [text], as_json: bool = false) -> i64:
-    val norm_args = _normalize_install_cli_args(args)
+    val norm_args = normalize_install_cli_args(args)
+    if should_route_install_to_tools_gh(norm_args):
+        return run_pkg_install_tools_command(forward_tools_gh_args(norm_args), as_json)
+
     var has_tools_gh_flag = false
-    var has_bundle_flag = false
-    var has_pure_binary = false
     var has_dual_tool = false
     var has_source_flag = false
     var has_binary_only = false
@@ -324,21 +261,14 @@ fn cmd_install(config: SpmConfig, args: [text], as_json: bool = false) -> i64:
 
     for arg in norm_args:
         val lower = str_to_lower(arg.trim())
-        if _is_tools_gh_binary_flag(arg) or lower.starts_with("--variant="):
+        if is_tools_gh_binary_flag(arg) or lower.starts_with("--variant="):
             has_tools_gh_flag = true
             if lower == "--binary-only":
                 has_binary_only = true
-            elif lower.starts_with("--bundle="):
-                has_bundle_flag = true
         elif lower == "--source":
             has_source_flag = true
-        elif _is_pure_binary_tool_selector(arg):
-            has_pure_binary = true
         elif _is_dual_tools_gh_selector(arg):
             has_dual_tool = true
-
-    if has_pure_binary or has_bundle_flag:
-        return run_pkg_install_tools_command(_forward_tools_gh_args(norm_args), as_json)
 
     val parsed_pre = parse_prerelease_cli_override_v1(norm_args)
     var cli_pre_mode = SpmPrereleaseModeV1.Inherit
@@ -509,7 +439,7 @@ fn cmd_install(config: SpmConfig, args: [text], as_json: bool = false) -> i64:
             ()
 
     if has_tools_gh_flag or has_dual_tool:
-        return run_pkg_install_tools_command(_forward_tools_gh_args(norm_args), as_json)
+        return run_pkg_install_tools_command(forward_tools_gh_args(norm_args), as_json)
 
     if selectors.len() > 0:
         error("spm", "Unsupported install argument: {selectors[0]}. Registry package selectors require @scope/name.")
