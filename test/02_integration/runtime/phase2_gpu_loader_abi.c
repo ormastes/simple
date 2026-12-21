@@ -104,8 +104,12 @@ int64_t rt_vulkan_compile_spirv_raw(int64_t ptr, int64_t count) {
     return count == 3 && memcmp((void *)(intptr_t)ptr, "abc", 3) == 0 ? 51 : 0;
 }
 int64_t rt_vulkan_copy_to_buffer_raw(int64_t handle, int64_t ptr, int64_t count, int64_t offset) {
-    return handle == 52 && offset == 7 && count >= 2 && count <= 3 &&
-        memcmp((void *)(intptr_t)ptr, "abc", (size_t)count) == 0;
+    assert(count >= 0 && offset >= 0 && count <= INT64_MAX - offset);
+    if (handle != 52) return 0;
+    if (offset == 7 && count == 2 && memcmp((void *)(intptr_t)ptr, "ab", 2) == 0) return 1;
+    if (offset == 8 && count == 3 && memcmp((void *)(intptr_t)ptr, "abc", 3) == 0) return 256;
+    if (offset == 9 && count == 0 && ptr == 0) return 258;
+    return 0;
 }
 REQUIRED(rt_vulkan_init)
 REQUIRED(rt_vulkan_shutdown)
@@ -195,7 +199,7 @@ int64_t rt_cuda_launch_kernel_name_array(int64_t,int64_t,int64_t,int64_t,int64_t
 int64_t rt_cuda_sync(void);
 int64_t rt_vulkan_compile_spirv(int64_t);
 int64_t rt_vulkan_compile_spirv_array(int64_t);
-int64_t rt_vulkan_copy_to_buffer(int64_t,int64_t,int64_t);
+int8_t rt_vulkan_copy_to_buffer(int64_t,int64_t,int64_t);
 int64_t rt_vulkan_copy_to_buffer_array(int64_t,int64_t,int64_t,int64_t);
 
 static void check_cuda_snapshot(int snapshot) {
@@ -311,7 +315,9 @@ int main(int argc, char **argv) {
     assert(rt_cuda_ctx_synchronize() == (good ? 0 : -3));
     assert(rt_cuda_device_compute_capability(41) == (good ? 80 : 0));
     const char *error = rt_cuda_get_error_string(-3);
-    assert(strcmp(error, good ? "fixture-error" : "CUDA_ERROR_NOT_INITIALIZED") == 0);
+    /* This public diagnostic comes from the host table, even when the
+     * fixture provider would return its deliberately distinct text. */
+    assert(strcmp(error, "CUDA_ERROR_NOT_INITIALIZED") == 0);
     assert(rt_cuda_memcpy_dtod(43,44,3) == (good ? 0 : -3));
     assert(rt_cuda_memcpy_htod(43,(int64_t)(intptr_t)"abc",2) == (good ? 0 : -3));
     assert(rt_cuda_memset(43,7,3) == (good ? 0 : -3));
@@ -319,13 +325,17 @@ int main(int argc, char **argv) {
     assert(rt_cuda_module_load_data((const uint8_t *)"abc",3) == (good ? 44 : -3));
     assert(rt_vulkan_compile_spirv(a) == (good ? 51 : 0));
     assert(rt_vulkan_compile_spirv_array(a) == (good ? 51 : 0));
-    assert(rt_vulkan_copy_to_buffer(52, a, 7) == good);
+    assert(rt_vulkan_copy_to_buffer(52, a, 8) == good);
     assert(rt_vulkan_copy_to_buffer_array(52, a, 2, 7) == good);
     assert(rt_gpu_provider_loaded(1) == good && rt_gpu_provider_loaded(2) == good);
     SplArray *packed = rt_byte_array_new_len(3);
     assert(rt_array_bytes_store_checked((int64_t)(intptr_t)packed, (const uint8_t *)"abc", 3) == 3);
     assert(rt_cuda_module_load_data_array((int64_t)(intptr_t)packed) == (good ? 44 : -3));
     assert(rt_vulkan_compile_spirv_array((int64_t)(intptr_t)packed) == (good ? 51 : 0));
+    assert(rt_vulkan_copy_to_buffer_array(52, (int64_t)(intptr_t)packed, 2, 7) == good);
+    SplArray *empty = rt_array_new(0);
+    assert(rt_vulkan_copy_to_buffer_array(52, (int64_t)(intptr_t)empty, 0, 9) == (good ? 258 : 0));
+    rt_array_free(empty);
     int64_t copied[3] = {-9,-9,-9};
     assert(rt_array_i64_validate(a) == 3);
     assert(rt_array_i64_copy_checked(a, copied, 2) == -22 && copied[0] == -9);
@@ -349,6 +359,8 @@ int main(int argc, char **argv) {
     rt_array_set(array, 1, rt_value_int(98));
     assert(rt_vulkan_copy_to_buffer_array(52, a, 4, 7) == 0);
     assert(rt_vulkan_copy_to_buffer_array(52, a, 2, -1) == 0);
+    assert(rt_vulkan_copy_to_buffer_array(52, a, 2, INT64_MAX) == 0);
+    assert(rt_vulkan_copy_to_buffer(52, a, INT64_MAX) == 0);
     rt_array_set(array, 1, rt_value_int(0));
     assert(rt_cuda_launch_kernel_name_array(44, a, 1,2,3,4,5,6,47) == -1);
     rt_array_set(array, 1, rt_value_int(256));
@@ -359,7 +371,8 @@ int main(int argc, char **argv) {
         assert(rt_cuda_launch_kernel(44, (const uint8_t *)"abc", 3, 1,2,3,4,5,7,47) == -99);
         assert(rt_gpu_provider_unload(1) == 1);
         assert(strcmp(name, "fixture-cuda") == 0); /* copied before lease release */
-        assert(strcmp(error, "fixture-error") == 0);
+        assert(strcmp(error, "CUDA_ERROR_NOT_INITIALIZED") == 0);
+        assert(strcmp(rt_cuda_get_error_string(-3), "CUDA_ERROR_NOT_INITIALIZED") == 0);
         assert(rt_gpu_provider_unload(2) == 1);
     }
     rt_array_free(array);
