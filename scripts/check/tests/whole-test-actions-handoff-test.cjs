@@ -18,6 +18,48 @@ const sourceIntake = require('../fetch-release-pr-source-intake.cjs');
 
 const repo = 'ormastes/simple';
 const prefix = 'repos/' + repo;
+
+test('projects protected ancestry status before buffering large GitHub comparisons', () => {
+    const fixture = `
+        const assert = require('node:assert/strict');
+        const child = require('node:child_process');
+        const spawn = child.spawnSync;
+        const prefix = 'repos/ormastes/simple';
+        const workflow = '1'.repeat(40);
+        const tip = '2'.repeat(40);
+        const endpoint = prefix + '/compare/' + workflow + '...' + tip;
+        let status = 'ahead';
+
+        child.spawnSync = (command, args, options) => {
+            assert.equal(command, 'gh');
+            assert.equal(args[0], 'api');
+            assert.deepEqual(args.slice(2, 4), ['--hostname', 'github.com']);
+            if (args[1].startsWith(prefix + '/branches/')) {
+                assert.equal(args.length, 4);
+                return { status: 0, stdout: JSON.stringify({ protected: true, commit: { sha: tip } }) };
+            }
+            assert.equal(args[1], endpoint);
+            const projected = args.length > 4;
+            if (projected) assert.deepEqual(args.slice(4), ['--jq', '{status}']);
+            return spawn(process.execPath, ['-e', [
+                'const status = process.argv[1];',
+                'const body = { status, files: [{ patch: "x".repeat(1_200_000) }] };',
+                'process.stdout.write(JSON.stringify(process.argv[2] === "true" ? { status } : body));',
+            ].join(' '), status, String(projected)], options);
+        };
+
+        const { ghApi, protectedWorkflowRevision } = require(process.argv[1]);
+        const api = (endpoint, paginate, _hostname, projection) => ghApi(endpoint, paginate, 'github.com', projection);
+        assert.throws(() => api(endpoint), { code: 'ENOBUFS' });
+        for (status of ['ahead', 'identical']) {
+            assert.doesNotThrow(() => protectedWorkflowRevision(api, prefix, workflow));
+        }
+        for (status of ['behind', 'diverged']) {
+            assert.throws(() => protectedWorkflowRevision(api, prefix, workflow), /outside the protected branches/);
+        }
+    `;
+    execFileSync(process.execPath, ['-e', fixture, require.resolve('../fetch-whole-test-actions-handoff.cjs')]);
+});
 const sha = 'a'.repeat(40);
 const run = prefix + '/actions/runs/200';
 const attempt = run + '/attempts/1';
