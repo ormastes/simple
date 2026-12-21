@@ -20,13 +20,14 @@
 
 use std.io.quic.quic_packet.{
     QuicPacketHeader, QuicHeaderResult,
-    parse_quic_header, QUIC_VERSION_1
+    parse_quic_header, QUIC_VERSION_1, QUIC_LONG_HEADER_BIT
 }
 use std.io.quic.quic_connection.{
     QuicConnection, QuicConnectionState, QuicAction
 }
 use std.io.quic.quic_stream.{QuicStream}
 use std.io.quic.quic_crypto.{QuicEncryptionLevel}
+use std.io.quic.quic_tls13.{QuicTls13Config}
 use std.common.binary_inspect.{hex_to_bytes}
 use std.nogc_sync_mut.io.crypto_sffi.{random_hex}
 
@@ -144,6 +145,8 @@ class QuicTransport:
     connections: Dict<text, QuicConnection>
     local_addr: text
     is_server: bool
+    server_tls_cfg: QuicTls13Config?
+    outgoing_packets: [(text, [u8])]
 
     pub static fn create_server(udp_fd: i64, local_addr: text) -> QuicTransport:
         """Create a server-mode transport bound to the given UDP fd."""
@@ -151,7 +154,9 @@ class QuicTransport:
             udp_fd: udp_fd,
             connections: {},
             local_addr: local_addr,
-            is_server: true
+            is_server: true,
+            server_tls_cfg: None,
+            outgoing_packets: []
         )
 
     pub static fn create_client(udp_fd: i64, local_addr: text) -> QuicTransport:
@@ -160,8 +165,18 @@ class QuicTransport:
             udp_fd: udp_fd,
             connections: {},
             local_addr: local_addr,
-            is_server: false
+            is_server: false,
+            server_tls_cfg: None,
+            outgoing_packets: []
         )
+
+    pub me set_server_tls(cfg: QuicTls13Config):
+        self.server_tls_cfg = cfg
+
+    pub me take_outgoing_packets() -> [(text, [u8])]:
+        val out = self.outgoing_packets
+        self.outgoing_packets = []
+        out
 
     # ------------------------------------------------------------------
     # Connection lifecycle
@@ -197,6 +212,7 @@ class QuicTransport:
         if self.connections.contains(conn_key):
             var conn = self.connections[conn_key]
             conn.close_connection(reason)
+            self.connections[conn_key] = conn
 
     # ------------------------------------------------------------------
     # Inbound datagram processing
@@ -215,79 +231,85 @@ class QuicTransport:
         if data.len() < 1:
             return events
 
-        # Parse header to extract dest connection ID
-        val header_r = parse_quic_header(data)
-        match header_r:
-            case Err(msg):
+        # Extract destination connection ID for long or short headers
+        var dcid: [u8] = []
+        var scid: [u8] = []
+        val is_long = ((data[0] as i64) & QUIC_LONG_HEADER_BIT) != 0
+        if is_long:
+            match parse_quic_header(data):
+                case Err(_): return events
+                case Ok(header):
+                    dcid = header.dest_conn_id
+                    scid = header.src_conn_id
+        else:
+            if data.len() < 1 + CONN_ID_LENGTH:
                 return events
-            case Ok(header):
-                val key = _conn_id_to_key(header.dest_conn_id)
+            var di: i64 = 0
+            while di < CONN_ID_LENGTH:
+                dcid.push(data[1 + di])
+                di = di + 1
+        val key = _conn_id_to_key(dcid)
 
-                # Look up existing connection
-                if not self.connections.contains(key):
-                    if self.is_server:
-                        # Accept new connection
-                        val local_cid = header.dest_conn_id
-                        val remote_cid = header.src_conn_id
-                        val conn = QuicConnection.create_server(
-                            local_cid, remote_cid, peer_addr
-                        )
-                        self.connections[key] = conn
-                        events.push(TransportEvent.NewConnection(conn_key: key))
-                    else:
-                        # Client: unknown connection ID — drop
+        if not self.connections.contains(key):
+            if self.is_server and is_long:
+                var new_conn = QuicConnection.create_server(dcid, scid, peer_addr)
+                if self.server_tls_cfg.is_some():
+                    if not new_conn.configure_tls_server_cfg(self.server_tls_cfg):
                         return events
+                self.connections[key] = new_conn
+                events.push(TransportEvent.NewConnection(conn_key: key))
+            else:
+                return events
 
-                # Process packet through connection
-                var conn = self.connections[key]
-                val actions = conn.on_packet(data)
+        var conn = self.connections[key]
+        val actions = conn.on_packet(data)
+        conn.take_outgoing_packets()
+        self.connections[key] = conn
 
-                # Translate QuicActions to TransportEvents + send packets
-                var i = 0
-                loop:
-                    if i >= actions.len():
-                        break
-                    val action = actions[i]
-                    match action:
-                        case SendPacket(pkt_data, addr):
-                            # Binary-safe: send directly via extern
-                            if self.udp_fd >= 0:
-                                unsafe(capabilities: [ffi]):
-                                    rt_io_udp_send_to(self.udp_fd, pkt_data, addr)
-                        case StreamReady(stream_id):
-                            events.push(TransportEvent.StreamReady(
-                                conn_key: key, stream_id: stream_id
-                            ))
-                        case StreamData(stream_id, sdata):
-                            events.push(TransportEvent.StreamData(
-                                conn_key: key, stream_id: stream_id, data: sdata
-                            ))
-                        case StreamClosed(stream_id):
-                            events.push(TransportEvent.StreamClosed(
-                                conn_key: key, stream_id: stream_id
-                            ))
-                        case ConnectionClosed(reason):
-                            events.push(TransportEvent.ConnectionClosed(
-                                conn_key: key, reason: reason
-                            ))
-                        case NeedCryptoHandshake:
-                            # Initial crypto keys are now derived automatically
-                            # in QuicConnection.create_*; no additional action needed
-                            pass
-                        case CryptoData(clevel, cdata):
-                            events.push(TransportEvent.CryptoReceived(
-                                conn_key: key, level: clevel, data: cdata
-                            ))
-                        case HandshakeMessage(hlevel, hmsg_type, hdata):
-                            events.push(TransportEvent.HandshakeMessage(
-                                conn_key: key, level: hlevel,
-                                msg_type: hmsg_type, data: hdata
-                            ))
-                        case KeysReady(klevel):
-                            events.push(TransportEvent.KeysReady(
-                                conn_key: key, level: klevel
-                            ))
-                    i = i + 1
+        var i = 0
+        while i < actions.len():
+            val action = actions[i]
+            match action:
+                case SendPacket(pkt_data, addr):
+                    if self.udp_fd >= 0:
+                        unsafe(capabilities: [ffi]):
+                            rt_io_udp_send_to(self.udp_fd, pkt_data, addr)
+                    else:
+                        self.outgoing_packets.push((addr, pkt_data))
+                case StreamReady(stream_id):
+                    if conn.is_connected():
+                        events.push(TransportEvent.StreamReady(
+                            conn_key: key, stream_id: stream_id
+                        ))
+                case StreamData(stream_id, sdata):
+                    if conn.is_connected():
+                        events.push(TransportEvent.StreamData(
+                            conn_key: key, stream_id: stream_id, data: sdata
+                        ))
+                case StreamClosed(stream_id):
+                    events.push(TransportEvent.StreamClosed(
+                        conn_key: key, stream_id: stream_id
+                    ))
+                case ConnectionClosed(reason):
+                    events.push(TransportEvent.ConnectionClosed(
+                        conn_key: key, reason: reason
+                    ))
+                case NeedCryptoHandshake:
+                    pass
+                case CryptoData(clevel, cdata):
+                    events.push(TransportEvent.CryptoReceived(
+                        conn_key: key, level: clevel, data: cdata
+                    ))
+                case HandshakeMessage(hlevel, hmsg_type, hdata):
+                    events.push(TransportEvent.HandshakeMessage(
+                        conn_key: key, level: hlevel,
+                        msg_type: hmsg_type, data: hdata
+                    ))
+                case KeysReady(klevel):
+                    events.push(TransportEvent.KeysReady(
+                        conn_key: key, level: klevel
+                    ))
+            i = i + 1
 
         return events
 
@@ -308,32 +330,32 @@ class QuicTransport:
             rt_io_udp_send_to(self.udp_fd, packet, peer_addr)
 
     pub me send_stream_data(conn_key: text, stream_id: i64, data: [u8]) -> [u8]:
-        """Send data on a stream. Returns the raw packet bytes produced.
-
-        Delegates to QuicConnection.send_data to build a STREAM frame
-        wrapped in a 1-RTT packet.
-        """
+        """Send data on a stream. Returns the protected packet bytes produced."""
         if not self.connections.contains(conn_key):
             return []
         var conn = self.connections[conn_key]
-        return conn.send_data(stream_id, data)
+        val pkt = conn.send_data(stream_id, data)
+        conn.take_outgoing_packets()
+        self.connections[conn_key] = conn
+        if pkt.len() > 0:
+            self.outgoing_packets.push((conn.peer_addr, pkt))
+        pkt
 
     pub me open_stream(conn_key: text, stream_type: i64) -> i64:
-        """Open a new stream on a connection. Returns the stream ID.
-
-        stream_type: 0 = bidirectional, 1 = unidirectional.
-        Returns -1 if the connection key is not found.
-        """
+        """Open a new stream on a connection. Returns the stream ID."""
         if not self.connections.contains(conn_key):
             return -1
         var conn = self.connections[conn_key]
-        return conn.open_stream(stream_type)
+        val sid = conn.open_stream(stream_type)
+        self.connections[conn_key] = conn
+        sid
 
     pub me close_stream(conn_key: text, stream_id: i64):
         """Close a stream on a connection."""
         if self.connections.contains(conn_key):
             var conn = self.connections[conn_key]
             conn.close_stream(stream_id)
+            self.connections[conn_key] = conn
 
     # ------------------------------------------------------------------
     # Queries

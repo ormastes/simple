@@ -20,15 +20,17 @@ use std.spec.step
 
 use std.nogc_async_mut.quic.quic_connection.{
     QuicConfig, QuicConnection,
-    quic_config_default, quic_accept, quic_connect,
-    quic_feed_udp, quic_get_outgoing, quic_stream_recv, quic_stream_send,
+    quic_config_default, quic_config_client_tls, quic_config_server_tls,
+    quic_accept, quic_connect,
+    quic_feed_udp, quic_feed_udp_bytes, quic_get_outgoing, quic_get_outgoing_bytes,
+    quic_stream_recv, quic_stream_send, quic_stream_send_bytes,
     quic_close, quic_check_timeout, quic_timeout_millis,
     quic_connection_is_usable
 }
 use std.nogc_async_mut.quic.quic_provider.{
-
-    quic_provider_check, quic_provider_is_usable
+    quic_provider_check, quic_native_provider_check, quic_provider_is_usable
 }
+use std.io.quic.quic_cert_verify.{QuicUnixTime, quic_build_ed25519_cert_fixture}
 
 fn _zero_handle_connection() -> QuicConnection:
     QuicConnection { handle: 0, is_server: true, established: false, closed: false }
@@ -36,10 +38,17 @@ fn _zero_handle_connection() -> QuicConnection:
 describe "QUIC transport is gated on the provider":
     # @manual scenario evidence
 
-    it "reports the provider as unusable while the TLS blocker is open":
+    it "reports the pure-Simple provider as usable and native SFFI as unusable":
         # @req REQ-SSPEC-UNIT
-        step("reports the provider as unusable while the TLS blocker is open")
-        expect(quic_provider_is_usable(quic_provider_check())).to_be(false)
+        step("reports the pure-Simple provider as usable and native SFFI as unusable")
+        expect(quic_provider_is_usable(quic_provider_check())).to_be(true)
+        expect(quic_provider_is_usable(quic_native_provider_check())).to_be(false)
+
+    it "never treats a forged positive handle as usable":
+        # @req REQ-SSPEC-UNIT
+        step("never treats a forged positive handle as usable")
+        val forged = QuicConnection { handle: 99999, is_server: false, established: true, closed: false }
+        expect(quic_connection_is_usable(forged)).to_be(false)
 
     it "never treats a zero-handle connection as usable":
         # @req REQ-SSPEC-UNIT
@@ -124,3 +133,54 @@ describe "QUIC operations refuse an unusable connection":
         # @req REQ-SSPEC-UNIT
         step("quic_timeout_millis reports no timer")
         expect(quic_timeout_millis(_zero_handle_connection())).to_be(-1)
+
+describe "QUIC authenticated TLS facade handles":
+
+    it "completes handshake and rejects forged/closed handles via the session registry":
+        # @req REQ-SSPEC-UNIT
+        step("build Ed25519 CA and leaf fixture certs")
+        val ca_seed: [u8] = [
+            0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8,
+            0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8,
+            0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8,
+            0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8
+        ]
+        val leaf_seed: [u8] = [
+            0x22u8, 0x22u8, 0x22u8, 0x22u8, 0x22u8, 0x22u8, 0x22u8, 0x22u8,
+            0x22u8, 0x22u8, 0x22u8, 0x22u8, 0x22u8, 0x22u8, 0x22u8, 0x22u8,
+            0x22u8, 0x22u8, 0x22u8, 0x22u8, 0x22u8, 0x22u8, 0x22u8, 0x22u8,
+            0x22u8, 0x22u8, 0x22u8, 0x22u8, 0x22u8, 0x22u8, 0x22u8, 0x22u8
+        ]
+        val now = QuicUnixTime(seconds: 1735689600)
+        val nb = QuicUnixTime(seconds: 1704067200)
+        val na = QuicUnixTime(seconds: 1893456000)
+        val chain = quic_build_ed25519_cert_fixture(ca_seed, leaf_seed, "localhost", nb, na)
+        val s_cfg = quic_config_server_tls("h3", [chain[0]], leaf_seed, now)
+        val c_cfg = quic_config_client_tls("localhost", "h3", [chain[1]], now)
+        var srv = quic_accept("0102030405060708", s_cfg)
+        var cli = quic_connect("localhost", "0102030405060708", c_cfg)
+        expect(srv.handle > 0).to_be(true)
+        expect(cli.handle > 0).to_be(true)
+        expect(quic_connection_is_usable(srv)).to_be(true)
+        expect(quic_connection_is_usable(cli)).to_be(true)
+        val c_out1 = quic_get_outgoing_bytes(cli)
+        cli = c_out1.conn
+        expect(c_out1.packets.len()).to_be(1)
+        expect(c_out1.packets[0].len()).to_be(1200)
+        srv = quic_feed_udp_bytes(srv, c_out1.packets[0])
+        val s_out1 = quic_get_outgoing_bytes(srv)
+        srv = s_out1.conn
+        expect(s_out1.packets.len()).to_be(2)
+        cli = quic_feed_udp_bytes(cli, s_out1.packets[0])
+        cli = quic_feed_udp_bytes(cli, s_out1.packets[1])
+        expect(cli.established).to_be(true)
+        val c_out2 = quic_get_outgoing_bytes(cli)
+        cli = c_out2.conn
+        srv = quic_feed_udp_bytes(srv, c_out2.packets[0])
+        expect(srv.established).to_be(true)
+        val sent = quic_stream_send_bytes(cli, 0, [0x41u8, 0x42u8], true)
+        expect(sent).to_be(2)
+        cli = quic_close(cli, "done")
+        srv = quic_close(srv, "done")
+        expect(quic_connection_is_usable(cli)).to_be(false)
+        expect(quic_stream_send_bytes(cli, 0, [0x41u8], true)).to_be(-1)

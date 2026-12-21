@@ -1,111 +1,106 @@
-# QUIC Connection State Machine — RFC 9000 §5, §10
-#
-# Models the lifecycle of a QUIC connection:
-#   - Connection state machine (Initial → Handshake → Connected → Draining → Closed)
-#   - Stream multiplexing: open/close/lookup streams by ID
-#   - Packet processing: demux incoming packets, produce outgoing actions
-#   - Connection ID management
-#
-# Authenticated TLS 1.3 transport is unavailable. Protected Handshake/1-RTT
-# payloads fail closed; this module exposes only bounded structural state until
-# the TLS owner installs and exercises application packet keys.
-#
-# Congestion control and loss detection are also deferred.
-#
-# Reference: RFC 9000 §5, §10, §19 (frame types)
+# QUIC Connection State Machine — RFC 9000 §5, §10 / RFC 9001 §4–§5
+# Authenticated pure-Simple TLS 1.3 + AEAD + header protection + idle timeout.
 
 use std.io.quic.quic_packet.{
-    QuicPacketType, QuicPacketHeader, QuicHeaderResult,
-    parse_quic_header, quic_varint_decode, QuicVarintResult
+    QuicPacketType, QuicPacketHeader, QuicHeaderResult, QuicUnprotectResult,
+    parse_quic_header, quic_varint_decode, quic_varint_encode,
+    protect_quic_long_packet, protect_quic_short_packet, unprotect_quic_packet
 }
-use std.io.quic.quic_stream.{
-    QuicStream, StreamState, StreamEvent,
-    stream_id_is_client_initiated, stream_id_is_bidi,
-    next_client_bidi_stream_id
-}
+use std.io.quic.quic_stream.{QuicStream, StreamState, StreamEvent}
 use std.io.quic.quic_crypto.{
-    QuicCryptoState, QuicEncryptionLevel, QuicTlsState,
-    derive_initial_secrets,
-    crypto_buffer_append, extract_handshake_messages,
-    TLS_HS_CLIENT_HELLO, TLS_HS_SERVER_HELLO
+    QuicCryptoState, QuicEncryptionLevel, QuicTlsState, QuicPacketKeys,
+    derive_initial_secrets, crypto_buffer_append_checked,
+    extract_raw_handshake_messages, quic_pn_replay_check
 }
-
-# ============================================================================
-# Connection state enum — RFC 9000 §5
-# ============================================================================
+use std.io.quic.quic_cert_verify.{QuicUnixTime}
+use std.io.quic.quic_tls13.{
+    QuicTls13Config, QuicTls13Machine, QuicTls13Step, QuicTls13FlightChunk,
+    quic_tls13_client_start, quic_tls13_server_new, quic_tls13_on_handshake_msg
+}
 
 enum QuicConnectionState:
-    """QUIC connection lifecycle state."""
-    # No handshake started yet.
     Initial
-    # Crypto handshake in progress (Initial/Handshake packets).
     Handshake
-    # Handshake complete; 1-RTT data may flow.
     Connected
-    # CONNECTION_CLOSE sent or received; draining period active.
     Draining
-    # Connection fully closed; resources may be reclaimed.
     Closed
 
-# ============================================================================
-# Action enum — instructions returned from packet processing
-# ============================================================================
-
 enum QuicAction:
-    """Action the transport layer should take after processing a packet."""
-    # Send raw packet bytes to a peer address.
     SendPacket(data: [u8], addr: text)
-    # A stream is ready for reading/writing.
     StreamReady(stream_id: i64)
-    # Data arrived on a stream.
     StreamData(stream_id: i64, data: [u8])
-    # A stream was closed.
     StreamClosed(stream_id: i64)
-    # The connection was closed (graceful or error).
     ConnectionClosed(reason: text)
-    # Crypto handshake data is needed from the authenticated TLS owner.
     NeedCryptoHandshake
-    # CRYPTO frame data received at a given encryption level.
     CryptoData(level: QuicEncryptionLevel, data: [u8])
-    # A complete TLS handshake message was extracted from CRYPTO frames.
     HandshakeMessage(level: QuicEncryptionLevel, msg_type: i64, data: [u8])
-    # Encryption keys are ready for a new level.
     KeysReady(level: QuicEncryptionLevel)
-
-# ============================================================================
-# QUIC frame type constants — RFC 9000 §19
-# ============================================================================
 
 val QUIC_FRAME_PADDING: i64          = 0x00
 val QUIC_FRAME_PING: i64             = 0x01
 val QUIC_FRAME_ACK: i64              = 0x02
 val QUIC_FRAME_CRYPTO: i64           = 0x06
-val QUIC_FRAME_NEW_TOKEN: i64        = 0x07
 val QUIC_FRAME_STREAM_BASE: i64      = 0x08
 val QUIC_FRAME_STREAM_MAX: i64       = 0x0f
-val QUIC_FRAME_MAX_DATA: i64         = 0x10
-val QUIC_FRAME_MAX_STREAM_DATA: i64  = 0x11
-val QUIC_FRAME_STREAMS_BLOCKED: i64  = 0x16
 val QUIC_FRAME_CONNECTION_CLOSE: i64 = 0x1c
 val QUIC_FRAME_HANDSHAKE_DONE: i64   = 0x1e
+val DEFAULT_STREAM_FLOW_LIMIT: i64   = 65536
+val DEFAULT_MAX_STREAMS: i64         = 100
+val DEFAULT_IDLE_TIMEOUT_MS: i64     = 30000
 
-# ============================================================================
-# Default limits
-# ============================================================================
+fn _qconn_append(mut dst: [u8], src: [u8]):
+    var i: i64 = 0
+    while i < src.len():
+        dst.push(src[i])
+        i = i + 1
 
-val DEFAULT_STREAM_FLOW_LIMIT: i64 = 65536
-val DEFAULT_MAX_STREAMS: i64 = 100
+fn _qconn_slice(data: [u8], start: i64, length: i64) -> [u8]:
+    var out: [u8] = []
+    if start < 0 or length < 0 or start > data.len() or length > data.len() - start:
+        return out
+    var i: i64 = 0
+    while i < length:
+        out.push(data[start + i])
+        i = i + 1
+    out
 
-# ============================================================================
-# QuicConnection — mutable connection with stream map
-# ============================================================================
+fn _qconn_encode_crypto_frame(offset: i64, payload: [u8]) -> [u8]:
+    var out: [u8] = [QUIC_FRAME_CRYPTO as u8]
+    _qconn_append(out, quic_varint_encode(offset))
+    _qconn_append(out, quic_varint_encode(payload.len()))
+    _qconn_append(out, payload)
+    out
+
+fn _qconn_encode_stream_frame(stream_id: i64, offset: i64, payload: [u8], fin: bool) -> [u8]:
+    var ft: i64 = QUIC_FRAME_STREAM_BASE | 0x02  # LEN bit always set
+    if offset > 0:
+        ft = ft | 0x04
+    if fin:
+        ft = ft | 0x01
+    var out: [u8] = [ft as u8]
+    _qconn_append(out, quic_varint_encode(stream_id))
+    if offset > 0:
+        _qconn_append(out, quic_varint_encode(offset))
+    _qconn_append(out, quic_varint_encode(payload.len()))
+    _qconn_append(out, payload)
+    out
+
+fn _qconn_level_is_app(level: QuicEncryptionLevel) -> bool:
+    match level:
+        case Application: true
+        case _: false
+
+fn _qconn_level_is_initial(level: QuicEncryptionLevel) -> bool:
+    match level:
+        case Initial: true
+        case _: false
+
+fn _qconn_level_is_hs(level: QuicEncryptionLevel) -> bool:
+    match level:
+        case Handshake: true
+        case _: false
 
 class QuicConnection:
-    """One QUIC connection: state, streams, connection IDs.
-
-    Processes incoming packets and returns QuicAction lists for the
-    transport layer to execute (send packets, signal stream events).
-    """
     local_conn_id: [u8]
     remote_conn_id: [u8]
     state: QuicConnectionState
@@ -114,476 +109,579 @@ class QuicConnection:
     is_server: bool
     peer_addr: text
     crypto: QuicCryptoState
+    tls: QuicTls13Machine?
+    max_idle_timeout_ms: i64
+    last_activity_ms: i64
+    idle_deadline_ms: i64
+    handshake_done_sent: bool
+    handshake_done_recv: bool
+    outgoing_packets: [[u8]]
 
     pub static fn create_client(local_cid: [u8], remote_cid: [u8], peer: text) -> QuicConnection:
-        """Create a new client-side connection in Initial state.
-
-        Derives Initial packet protection keys from the server's
-        connection ID (the client's destination CID) per RFC 9001 §5.2.
-        """
         var cs = QuicCryptoState.create()
-        # Client derives Initial keys from the server's CID (remote_cid)
-        val (client_keys, server_keys) = derive_initial_secrets(remote_cid)
-        cs.client_initial_keys = client_keys
-        cs.server_initial_keys = server_keys
-        return QuicConnection(
-            local_conn_id: local_cid,
-            remote_conn_id: remote_cid,
-            state: QuicConnectionState.Initial,
-            streams: {},
-            next_stream_id: 0,
-            is_server: false,
-            peer_addr: peer,
-            crypto: cs
+        if remote_cid.len() > 0:
+            val (ck, sk) = derive_initial_secrets(remote_cid)
+            cs.client_initial_keys = ck
+            cs.server_initial_keys = sk
+        QuicConnection(
+            local_conn_id: local_cid, remote_conn_id: remote_cid,
+            state: QuicConnectionState.Initial, streams: {}, next_stream_id: 0,
+            is_server: false, peer_addr: peer, crypto: cs, tls: None,
+            max_idle_timeout_ms: DEFAULT_IDLE_TIMEOUT_MS, last_activity_ms: 0,
+            idle_deadline_ms: 0, handshake_done_sent: false,
+            handshake_done_recv: false, outgoing_packets: []
         )
 
     pub static fn create_server(local_cid: [u8], remote_cid: [u8], peer: text) -> QuicConnection:
-        """Create a new server-side connection in Initial state.
-
-        Derives Initial packet protection keys from the client's
-        destination connection ID (local_cid) per RFC 9001 §5.2.
-        """
         var cs = QuicCryptoState.create()
-        # Server derives Initial keys from the client's DCID (its own local_cid)
-        val (client_keys, server_keys) = derive_initial_secrets(local_cid)
-        cs.client_initial_keys = client_keys
-        cs.server_initial_keys = server_keys
-        return QuicConnection(
-            local_conn_id: local_cid,
-            remote_conn_id: remote_cid,
-            state: QuicConnectionState.Initial,
-            streams: {},
-            next_stream_id: 1,
-            is_server: true,
-            peer_addr: peer,
-            crypto: cs
+        if local_cid.len() > 0:
+            val (ck, sk) = derive_initial_secrets(local_cid)
+            cs.client_initial_keys = ck
+            cs.server_initial_keys = sk
+        QuicConnection(
+            local_conn_id: local_cid, remote_conn_id: remote_cid,
+            state: QuicConnectionState.Initial, streams: {}, next_stream_id: 1,
+            is_server: true, peer_addr: peer, crypto: cs, tls: None,
+            max_idle_timeout_ms: DEFAULT_IDLE_TIMEOUT_MS, last_activity_ms: 0,
+            idle_deadline_ms: 0, handshake_done_sent: false,
+            handshake_done_recv: false, outgoing_packets: []
         )
 
     # ------------------------------------------------------------------
-    # Packet processing
+    # TLS 1.3 configuration & handshake lifecycle
+    # ------------------------------------------------------------------
+
+    # reason: bool status matches existing QUIC connection lifecycle API
+    @allow(primitive_api)
+    pub me configure_tls_client(server_name: text, alpn: text, trust_anchors: [[u8]], now: QuicUnixTime) -> bool:
+        if self.is_server or server_name.len() == 0 or alpn.len() == 0 or trust_anchors.len() == 0 or now.seconds <= 0:
+            return false
+        val cfg = QuicTls13Config(
+            is_server: false, server_name: server_name, alpn: alpn,
+            cert_chain: [], private_key_der_or_seed: [], trust_anchors: trust_anchors,
+            now: now, local_cid: self.local_conn_id, expected_peer_cid: [],
+            max_idle_timeout_ms: self.max_idle_timeout_ms,
+            initial_max_data: 1048576, initial_max_stream_data: 262144,
+            initial_max_streams_bidi: DEFAULT_MAX_STREAMS, initial_max_streams_uni: DEFAULT_MAX_STREAMS,
+            require_client_cert: false
+        )
+        val (m, step) = quic_tls13_client_start(cfg)
+        if step.error.len() > 0:
+            return false
+        self.tls = m
+        self.crypto.tls_state = m.tls_state
+        # Stash ClientHello until start_handshake() emits the 1200B Initial packet
+        self.outgoing_packets = []
+        var tmp_actions: [QuicAction] = []
+        self._emit_flight(step.outbound, tmp_actions)
+        true
+
+    # reason: bool status matches existing QUIC connection lifecycle API
+    @allow(primitive_api)
+    pub me configure_tls_server_cfg(cfg: QuicTls13Config) -> bool:
+        if not self.is_server:
+            return false
+        var scfg = cfg
+        scfg.is_server = true
+        scfg.local_cid = self.local_conn_id
+        match quic_tls13_server_new(scfg):
+            case Err(_): return false
+            case Ok(m):
+                self.tls = m
+                self.crypto.tls_state = m.tls_state
+                if scfg.max_idle_timeout_ms > 0:
+                    self.max_idle_timeout_ms = scfg.max_idle_timeout_ms
+                return true
+
+    # reason: bool status matches existing QUIC connection lifecycle API
+    @allow(primitive_api)
+    pub me configure_tls_server(alpn: text, cert_chain: [[u8]], key_der_or_seed: [u8], now: QuicUnixTime) -> bool:
+        val cfg = QuicTls13Config(
+            is_server: true, server_name: "", alpn: alpn,
+            cert_chain: cert_chain, private_key_der_or_seed: key_der_or_seed,
+            trust_anchors: [], now: now, local_cid: self.local_conn_id,
+            expected_peer_cid: [], max_idle_timeout_ms: self.max_idle_timeout_ms,
+            initial_max_data: 1048576, initial_max_stream_data: 262144,
+            initial_max_streams_bidi: DEFAULT_MAX_STREAMS, initial_max_streams_uni: DEFAULT_MAX_STREAMS,
+            require_client_cert: false
+        )
+        self.configure_tls_server_cfg(cfg)
+
+    pub me start_handshake() -> [QuicAction]:
+        var actions: [QuicAction] = []
+        if self.is_server or self.tls.is_none():
+            return actions
+        if self.state != QuicConnectionState.Initial:
+            return actions
+        self.state = QuicConnectionState.Handshake
+        var i: i64 = 0
+        while i < self.outgoing_packets.len():
+            actions.push(QuicAction.SendPacket(data: self.outgoing_packets[i], addr: self.peer_addr))
+            i = i + 1
+        self.outgoing_packets = []
+        actions
+
+    pub me take_outgoing_packets() -> [[u8]]:
+        val out = self.outgoing_packets
+        self.outgoing_packets = []
+        out
+
+    # ------------------------------------------------------------------
+    # Authenticated packet ingress (coalesced + level-isolated)
     # ------------------------------------------------------------------
 
     pub me on_packet(data: [u8]) -> [QuicAction]:
-        """Process an incoming QUIC packet and return resulting actions.
+        self.on_packet_at(data, 0)
 
-        Parses the bounded public header and returns structural actions. It
-        never interprets protected payload bytes before authenticated ingress.
-        """
+    @allow(primitive_api)
+    pub me on_packet_at(data: [u8], now_ms: i64) -> [QuicAction]:
         var actions: [QuicAction] = []
+        if self.is_closed() or self.state == QuicConnectionState.Draining:
+            return actions
+        if now_ms > 0 and self.check_idle_timeout(now_ms):
+            actions.push(QuicAction.ConnectionClosed(reason: "idle timeout"))
+            return actions
+        if data.len() == 0:
+            return actions
 
-        val header_r = parse_quic_header(data)
-        match header_r:
-            case Err(msg):
-                return actions
-            case Ok(header):
-                match header.packet_type:
-                    case Initial:
-                        actions = self._handle_initial(header, data)
-                    case Handshake:
-                        actions = self._handle_handshake(header, data)
-                    case OneRTT:
-                        actions = self._handle_one_rtt(header, data)
-                    case Retry:
-                        # Retry triggers re-send of Initial with new token
-                        self.remote_conn_id = header.src_conn_id
-                        actions.push(QuicAction.NeedCryptoHandshake)
-                    case VersionNeg:
-                        actions.push(QuicAction.ConnectionClosed(
-                            reason: "version negotiation received"
-                        ))
-                    case ZeroRTT:
-                        # 0-RTT is protected and remains blocked with 1-RTT.
-                        actions = self._handle_one_rtt(header, data)
+        var offset: i64 = 0
+        while offset < data.len():
+            val first = (data[offset] as i64) & 0xff
+            val is_long = (first & 0x80) != 0
+            var level = QuicEncryptionLevel.Application
+            var rx_keys_opt: QuicPacketKeys? = None
+            var largest_pn: i64 = -1
 
-        return actions
+            if not is_long:
+                if not self.is_connected():
+                    break
+                level = QuicEncryptionLevel.Application
+                rx_keys_opt = if self.is_server: self.crypto.client_app_keys else: self.crypto.server_app_keys
+                largest_pn = self.crypto.app_largest_pn
+            else:
+                val lh_type = (first >> 4) & 0x03
+                if lh_type == 0x00:
+                    level = QuicEncryptionLevel.Initial
+                    # First client Initial may arrive before server knows DCID (Initial state only!)
+                    if self.is_server and self.state == QuicConnectionState.Initial and self.crypto.client_initial_keys.is_none():
+                        match parse_quic_header(_qconn_slice(data, offset, data.len() - offset)):
+                            case Ok(h):
+                                val (ck, sk) = derive_initial_secrets(h.dest_conn_id)
+                                self.crypto.client_initial_keys = ck
+                                self.crypto.server_initial_keys = sk
+                                self.local_conn_id = h.dest_conn_id
+                                self.remote_conn_id = h.src_conn_id
+                            case Err(_):
+                                break
+                    rx_keys_opt = if self.is_server: self.crypto.client_initial_keys else: self.crypto.server_initial_keys
+                    largest_pn = self.crypto.initial_largest_pn
+                elif lh_type == 0x02:
+                    level = QuicEncryptionLevel.Handshake
+                    rx_keys_opt = if self.is_server: self.crypto.client_handshake_keys else: self.crypto.server_handshake_keys
+                    largest_pn = self.crypto.handshake_largest_pn
+                else:
+                    break
+
+            if rx_keys_opt.is_none():
+                break
+            val rx_keys = rx_keys_opt
+            val unprot_r = unprotect_quic_packet(data, offset, self.local_conn_id.len(), rx_keys, largest_pn)
+            match unprot_r:
+                case Err(_):
+                    break
+                case Ok(pkt):
+                    val cur_mask = if _qconn_level_is_initial(level):
+                        self.crypto.initial_pn_mask
+                    elif _qconn_level_is_hs(level):
+                        self.crypto.handshake_pn_mask
+                    else:
+                        self.crypto.app_pn_mask
+                    val (pn_ok, new_lpn, new_mask) = quic_pn_replay_check(largest_pn, cur_mask, pkt.packet_number)
+                    if not pn_ok:
+                        if pkt.total_len <= 0:
+                            break
+                        offset = offset + pkt.total_len
+                        continue
+                    if _qconn_level_is_initial(level):
+                        self.crypto.initial_largest_pn = new_lpn
+                        self.crypto.initial_pn_mask = new_mask
+                        if self.remote_conn_id.len() == 0 and pkt.src_conn_id.len() > 0:
+                            self.remote_conn_id = pkt.src_conn_id
+                        if self.is_server and self.state == QuicConnectionState.Initial:
+                            self.state = QuicConnectionState.Handshake
+                            self.remote_conn_id = pkt.src_conn_id
+                        if self.tls.is_some():
+                            var tm = self.tls
+                            if pkt.src_conn_id.len() > 0 and tm.cfg.expected_peer_cid.len() == 0:
+                                tm.cfg.expected_peer_cid = pkt.src_conn_id
+                                self.tls = tm
+                    elif _qconn_level_is_hs(level):
+                        self.crypto.handshake_largest_pn = new_lpn
+                        self.crypto.handshake_pn_mask = new_mask
+                        # RFC 9001 §4.9.1: server discards Initial keys on first authenticated Handshake packet
+                        if self.is_server:
+                            self.crypto.client_initial_keys = None
+                            self.crypto.server_initial_keys = None
+                    else:
+                        self.crypto.app_largest_pn = new_lpn
+                        self.crypto.app_pn_mask = new_mask
+
+                    if now_ms > 0:
+                        self.last_activity_ms = now_ms
+                        self.idle_deadline_ms = now_ms + self.max_idle_timeout_ms
+
+                    val frame_actions = self._process_frames_at_level(level, pkt.payload)
+                    var fai: i64 = 0
+                    while fai < frame_actions.len():
+                        actions.push(frame_actions[fai])
+                        fai = fai + 1
+                    if pkt.total_len <= 0:
+                        break
+                    offset = offset + pkt.total_len
+                    if self.is_closed():
+                        break
+        actions
 
     # ------------------------------------------------------------------
-    # Stream management
+    # Timeouts
+    # ------------------------------------------------------------------
+
+    @allow(primitive_api)
+    pub me check_idle_timeout(now_ms: i64) -> bool:
+        if self.is_closed() or self.max_idle_timeout_ms <= 0 or self.idle_deadline_ms <= 0:
+            return false
+        if now_ms >= self.idle_deadline_ms:
+            self.cancel()
+            return true
+        false
+
+    @allow(primitive_api)
+    pub fn remaining_timeout_ms(now_ms: i64) -> i64:
+        if self.is_closed() or self.idle_deadline_ms <= 0:
+            return -1
+        val rem = self.idle_deadline_ms - now_ms
+        if rem < 0:
+            return 0
+        rem
+
+    # ------------------------------------------------------------------
+    # Stream management & protected 1-RTT emission
     # ------------------------------------------------------------------
 
     pub me open_stream(stream_type: i64) -> i64:
-        """Open a new stream and return its stream ID.
-
-        stream_type: 0 = bidirectional, 1 = unidirectional.
-        The returned ID follows RFC 9000 §2.1 encoding.
-        """
-        if self.state != QuicConnectionState.Connected:
+        if not self.is_connected():
             return -1
         if self.streams.len() >= DEFAULT_MAX_STREAMS:
             return -1
         if self.next_stream_id < 0 or self.next_stream_id > 4611686018427387899:
             return -1
         var sid = self.next_stream_id
-        # Encode initiator + directionality in low 2 bits
         if self.is_server:
             sid = sid | 0x01
         if stream_type == 1:
             sid = sid | 0x02
-
         val stream = QuicStream.create(sid, DEFAULT_STREAM_FLOW_LIMIT)
         self.streams[sid] = stream
         self.next_stream_id = self.next_stream_id + 4
-        return sid
+        sid
 
     pub me close_stream(stream_id: i64):
-        """Close a stream by ID. Transitions to Closed state."""
         if self.streams.contains(stream_id):
             var stream = self.streams[stream_id]
             stream.apply_event(StreamEvent.LocalFinished)
             stream.apply_event(StreamEvent.RemoteFinished)
+            self.streams[stream_id] = stream
 
-    pub me send_data(_stream_id: i64, _data: [u8]) -> [u8]:
-        """Return protected application bytes when the live owner exists.
+    @allow(primitive_api)
+    pub me send_stream_bytes(stream_id: i64, data: [u8], fin: bool) -> [u8]:
+        if not self.is_connected():
+            return []
+        val tx_keys_opt = if self.is_server: self.crypto.server_app_keys else: self.crypto.client_app_keys
+        if tx_keys_opt.is_none():
+            return []
+        var stream_off: i64 = 0
+        if self.streams.contains(stream_id):
+            var st = self.streams[stream_id]
+            stream_off = st.send_offset
+            st.send_offset = st.send_offset + data.len()
+            if fin:
+                st.apply_event(StreamEvent.LocalFinished)
+            self.streams[stream_id] = st
+        else:
+            var st = QuicStream.create(stream_id, DEFAULT_STREAM_FLOW_LIMIT)
+            st.send_offset = data.len()
+            if fin:
+                st.apply_event(StreamEvent.LocalFinished)
+            self.streams[stream_id] = st
+        val frame = _qconn_encode_stream_frame(stream_id, stream_off, data, fin)
+        val pkt = protect_quic_short_packet(self.remote_conn_id, self.crypto.app_pn, frame, tx_keys_opt)
+        if pkt.len() == 0:
+            return []
+        self.crypto.app_pn = self.crypto.app_pn + 1
+        self.outgoing_packets.push(pkt)
+        pkt
 
-        The current provider is blocked, so this method fails closed without
-        mutating the stream or returning plaintext wire material.
-        """
-        # The current module has no authenticated 1-RTT packet protection
-        # owner. Never put plaintext application frames on the wire merely
-        # because a TLS message-shaped byte sequence was observed.
-        if self.state != QuicConnectionState.Connected:
-            return []
-        if self.crypto.client_app_keys.is_none() or self.crypto.server_app_keys.is_none():
-            return []
-        # Application AEAD/header-protection emission is intentionally blocked
-        # until the tracked TLS/QUIC transport authority is implemented.
-        return []
+    pub me send_data(stream_id: i64, data: [u8]) -> [u8]:
+        self.send_stream_bytes(stream_id, data, false)
 
     fn get_stream(stream_id: i64) -> QuicStream?:
-        """Look up a stream by ID. Returns nil if not found."""
         if self.streams.contains(stream_id):
             return self.streams[stream_id]
-        return None
+        None
 
     fn is_connected() -> bool:
-        """True if the connection handshake is complete."""
         match self.state:
-            case Connected:
-                return true
-            case _:
-                return false
+            case Connected: true
+            case _: false
 
     fn is_closed() -> bool:
-        """True if the connection is fully closed."""
         match self.state:
-            case Closed:
-                return true
-            case _:
-                return false
+            case Closed: true
+            case _: false
 
     # ------------------------------------------------------------------
-    # Internal: packet type handlers
+    # Internal frame & TLS flight processing
     # ------------------------------------------------------------------
 
-    me _handle_initial(header: QuicPacketHeader, _data: [u8]) -> [QuicAction]:
-        """Handle an Initial packet (crypto handshake start)."""
+    me _emit_flight(chunks: [QuicTls13FlightChunk], mut actions: [QuicAction]):
+        var init_payload: [u8] = []
+        var hs_payload: [u8] = []
+        var i: i64 = 0
+        while i < chunks.len():
+            val ch = chunks[i]
+            if _qconn_level_is_initial(ch.level):
+                _qconn_append(init_payload, ch.raw_msg)
+            elif _qconn_level_is_hs(ch.level):
+                _qconn_append(hs_payload, ch.raw_msg)
+            i = i + 1
+        if init_payload.len() > 0:
+            val tx_opt = if self.is_server: self.crypto.server_initial_keys else: self.crypto.client_initial_keys
+            if tx_opt.is_some():
+                val frame = _qconn_encode_crypto_frame(0, init_payload)
+                val min_sz: i64 = if self.is_server: 0 else: 1200
+                val pkt = protect_quic_long_packet(
+                    QuicPacketType.Initial, self.remote_conn_id, self.local_conn_id,
+                    [], self.crypto.initial_pn, frame, tx_opt, min_sz
+                )
+                if pkt.len() > 0:
+                    self.crypto.initial_pn = self.crypto.initial_pn + 1
+                    self.outgoing_packets.push(pkt)
+                    actions.push(QuicAction.SendPacket(data: pkt, addr: self.peer_addr))
+        if hs_payload.len() > 0:
+            val tx_opt = if self.is_server: self.crypto.server_handshake_keys else: self.crypto.client_handshake_keys
+            if tx_opt.is_some():
+                val frame = _qconn_encode_crypto_frame(0, hs_payload)
+                val pkt = protect_quic_long_packet(
+                    QuicPacketType.Handshake, self.remote_conn_id, self.local_conn_id,
+                    [], self.crypto.handshake_pn, frame, tx_opt, 0
+                )
+                if pkt.len() > 0:
+                    self.crypto.handshake_pn = self.crypto.handshake_pn + 1
+                    self.outgoing_packets.push(pkt)
+                    actions.push(QuicAction.SendPacket(data: pkt, addr: self.peer_addr))
+                    # RFC 9001 §4.9.1: client discards Initial keys when sending first Handshake packet
+                    if not self.is_server:
+                        self.crypto.client_initial_keys = None
+                        self.crypto.server_initial_keys = None
+
+    me _process_frames_at_level(level: QuicEncryptionLevel, data: [u8]) -> [QuicAction]:
         var actions: [QuicAction] = []
-
-        match self.state:
-            case Initial:
-                self.state = QuicConnectionState.Handshake
-                self.remote_conn_id = header.src_conn_id
-                # Signal that crypto handshake data is needed
-                actions.push(QuicAction.NeedCryptoHandshake)
-            case _:
-                # Protected payload processing is owned by the future AEAD
-                # ingress. Header parsing alone cannot authenticate CRYPTO.
-                pass
-
-        return actions
-
-    me _handle_handshake(_header: QuicPacketHeader, _data: [u8]) -> [QuicAction]:
-        """Handle a Handshake packet (crypto handshake continuation)."""
-        var actions: [QuicAction] = []
-
-        # Handshake packets are encrypted. A parsed header does not authorize
-        # interpreting the ciphertext as frames.
-        return actions
-
-    me _handle_one_rtt(_header: QuicPacketHeader, _data: [u8]) -> [QuicAction]:
-        """Handle a 1-RTT (short header) packet — application data."""
-        var actions: [QuicAction] = []
-
-        # Short headers are header-protected and application payloads are AEAD
-        # ciphertext. Receipt must never advance TLS or connection state.
-        return actions
-
-    me _process_frames(data: [u8], offset: i64) -> [QuicAction]:
-        """Process QUIC frames starting at offset in the packet payload.
-
-        Iterates through frames, handling STREAM, CONNECTION_CLOSE,
-        HANDSHAKE_DONE, and skipping PADDING/PING.
-        """
-        var actions: [QuicAction] = []
-        var pos = offset
-
-        loop:
-            if pos >= data.len():
-                break
-
-            # Read frame type
-            val type_r = quic_varint_decode(data, pos)
-            match type_r:
-                case Err(msg):
-                    break
+        var pos: i64 = 0
+        while pos < data.len():
+            match quic_varint_decode(data, pos):
+                case Err(_): break
                 case Ok(tr):
-                    val frame_type = tr.value
+                    val ft = tr.value
                     pos = pos + tr.consumed
-
-                    if frame_type == QUIC_FRAME_PADDING:
-                        # PADDING: single zero byte, no length — skip one
+                    if ft == QUIC_FRAME_PADDING or ft == QUIC_FRAME_PING:
                         pass
-
-                    if frame_type == QUIC_FRAME_PING:
-                        # PING: no payload
-                        pass
-
-                    if frame_type == QUIC_FRAME_CONNECTION_CLOSE:
+                    elif ft == QUIC_FRAME_ACK or ft == QUIC_FRAME_ACK + 1:
+                        break
+                    elif ft == QUIC_FRAME_CONNECTION_CLOSE or ft == QUIC_FRAME_CONNECTION_CLOSE + 1:
                         self.state = QuicConnectionState.Draining
                         actions.push(QuicAction.ConnectionClosed(reason: "peer sent CONNECTION_CLOSE"))
                         break
-
-                    if frame_type == QUIC_FRAME_HANDSHAKE_DONE:
-                        self.state = QuicConnectionState.Connected
-                        pass
-
-                    if frame_type >= QUIC_FRAME_STREAM_BASE and frame_type <= QUIC_FRAME_STREAM_MAX:
-                        # STREAM frame
-                        val stream_actions = self._parse_stream_frame(frame_type, data, pos)
-                        var ai = 0
-                        loop:
-                            if ai >= stream_actions.len():
-                                break
-                            actions.push(stream_actions[ai])
-                            ai = ai + 1
-                        # Advance pos past STREAM frame payload (simplified)
-                        break
-
-                    if frame_type == QUIC_FRAME_CRYPTO:
-                        # CRYPTO frame: offset(varint) + length(varint) + data
-                        # Parse and buffer for TLS handshake reassembly
-                        val off_r = quic_varint_decode(data, pos)
-                        match off_r:
+                    elif ft == QUIC_FRAME_HANDSHAKE_DONE:
+                        if not _qconn_level_is_app(level):
+                            self.cancel()
+                            actions.push(QuicAction.ConnectionClosed(reason: "HANDSHAKE_DONE outside 1-RTT"))
+                            break
+                        self.handshake_done_recv = true
+                        # RFC 9001 §4.9.2: client discards Handshake keys on HANDSHAKE_DONE
+                        if not self.is_server:
+                            self.crypto.client_handshake_keys = None
+                            self.crypto.server_handshake_keys = None
+                    elif ft == QUIC_FRAME_CRYPTO:
+                        if _qconn_level_is_app(level):
+                            self.cancel()
+                            actions.push(QuicAction.ConnectionClosed(reason: "unexpected CRYPTO at 1-RTT"))
+                            break
+                        var c_off: i64 = 0
+                        var c_len: i64 = 0
+                        match quic_varint_decode(data, pos):
+                            case Err(_): break
                             case Ok(or2):
-                                val crypto_offset = or2.value
+                                c_off = or2.value
                                 pos = pos + or2.consumed
-                                val len_r = quic_varint_decode(data, pos)
-                                match len_r:
-                                    case Ok(lr):
-                                        val crypto_len = lr.value
-                                        pos = pos + lr.consumed
-                                        # Extract CRYPTO frame payload
-                                        var crypto_data: [u8] = []
-                                        var cdi = 0
-                                        loop:
-                                            if cdi >= crypto_len:
-                                                break
-                                            if pos + cdi >= data.len():
-                                                break
-                                            crypto_data.push(data[pos + cdi])
-                                            cdi = cdi + 1
-                                        pos = pos + crypto_len
-                                        # Determine encryption level from connection state
-                                        var level = QuicEncryptionLevel.Initial
-                                        match self.state:
-                                            case Handshake:
-                                                level = QuicEncryptionLevel.Handshake
-                                            case Connected:
-                                                level = QuicEncryptionLevel.Application
-                                            case _:
-                                                pass
-                                        # Buffer CRYPTO data and extract handshake messages
-                                        val crypto_events = self._process_crypto_data(level, crypto_data, crypto_offset)
-                                        var cei = 0
-                                        loop:
-                                            if cei >= crypto_events.len():
-                                                break
-                                            actions.push(crypto_events[cei])
-                                            cei = cei + 1
-                                    case Err(msg):
-                                        break
-                            case Err(msg):
-                                break
+                        match quic_varint_decode(data, pos):
+                            case Err(_): break
+                            case Ok(lr):
+                                c_len = lr.value
+                                pos = pos + lr.consumed
+                        if c_len < 0 or c_len > data.len() - pos:
+                            self.cancel()
+                            actions.push(QuicAction.ConnectionClosed(reason: "truncated CRYPTO frame"))
+                            break
+                        val cdata = _qconn_slice(data, pos, c_len)
+                        pos = pos + c_len
+                        val c_acts = self._process_crypto_data(level, cdata, c_off)
+                        var ci: i64 = 0
+                        while ci < c_acts.len():
+                            actions.push(c_acts[ci])
+                            ci = ci + 1
+                        if self.is_closed():
+                            break
+                    elif ft >= QUIC_FRAME_STREAM_BASE and ft <= QUIC_FRAME_STREAM_MAX:
+                        if not _qconn_level_is_app(level) or not self.is_connected():
+                            self.cancel()
+                            actions.push(QuicAction.ConnectionClosed(reason: "STREAM frame before authenticated 1-RTT"))
+                            break
+                        val (s_acts, new_pos) = self._parse_stream_frame_adv(ft, data, pos)
+                        var si: i64 = 0
+                        while si < s_acts.len():
+                            actions.push(s_acts[si])
+                            si = si + 1
+                        if new_pos <= pos:
+                            break
+                        pos = new_pos
+                    else:
+                        break
+        actions
 
-        return actions
-
-    me _parse_stream_frame(frame_type: i64, data: [u8], start: i64) -> [QuicAction]:
-        """Parse a STREAM frame and deliver data to the appropriate stream.
-
-        STREAM frame type bits (§19.8):
-          0x08 base | 0x04 OFF | 0x02 LEN | 0x01 FIN
-        """
+    me _parse_stream_frame_adv(frame_type: i64, data: [u8], start: i64) -> ([QuicAction], i64):
         var actions: [QuicAction] = []
         var pos = start
-        if start < 0 or start > data.len():
-            return actions
-
-        val has_offset = (frame_type & 0x04) != 0
-        val has_length = (frame_type & 0x02) != 0
-        val has_fin    = (frame_type & 0x01) != 0
-
-        # Stream ID
-        val sid_r = quic_varint_decode(data, pos)
-        match sid_r:
-            case Err(msg):
-                return actions
+        val has_off = (frame_type & 0x04) != 0
+        val has_len = (frame_type & 0x02) != 0
+        val has_fin = (frame_type & 0x01) != 0
+        var sid: i64 = 0
+        match quic_varint_decode(data, pos):
+            case Err(_): return (actions, start)
             case Ok(sr):
-                val stream_id = sr.value
+                sid = sr.value
                 pos = pos + sr.consumed
-
-                # Offset (if present)
-                var stream_offset: i64 = 0
-                if has_offset:
-                    val off_r = quic_varint_decode(data, pos)
-                    match off_r:
-                        case Ok(or2):
-                            stream_offset = or2.value
-                            pos = pos + or2.consumed
-                        case Err(msg):
-                            return actions
-
-                # Length (if present, else rest of packet)
-                var frame_len = data.len() - pos
-                if has_length:
-                    val len_r = quic_varint_decode(data, pos)
-                    match len_r:
-                        case Ok(lr):
-                            frame_len = lr.value
-                            pos = pos + lr.consumed
-                        case Err(msg):
-                            return actions
-
-                if frame_len < 0 or frame_len > DEFAULT_STREAM_FLOW_LIMIT:
-                    return actions
-                if pos > data.len() or frame_len > data.len() - pos:
-                    return actions
-                if stream_offset > DEFAULT_STREAM_FLOW_LIMIT - frame_len:
-                    return actions
-
-                # Extract frame data
-                var frame_data: [u8] = []
-                var i = 0
-                loop:
-                    if i >= frame_len:
-                        break
-                    if pos + i >= data.len():
-                        break
-                    frame_data.push(data[pos + i])
-                    i = i + 1
-
-                # Create stream if it doesn't exist
-                if not self.streams.contains(stream_id):
-                    if self.streams.len() >= DEFAULT_MAX_STREAMS:
-                        return actions
-                    val new_stream = QuicStream.create(stream_id, DEFAULT_STREAM_FLOW_LIMIT)
-                    self.streams[stream_id] = new_stream
-                    actions.push(QuicAction.StreamReady(stream_id: stream_id))
-
-                # Deliver data to stream
-                var stream = self.streams[stream_id]
-                stream.receive_data(frame_data, stream_offset)
-                actions.push(QuicAction.StreamData(stream_id: stream_id, data: frame_data))
-
-                # Handle FIN
-                if has_fin:
-                    stream.apply_event(StreamEvent.RemoteFinished)
-                    match stream.state:
-                        case Closed:
-                            actions.push(QuicAction.StreamClosed(stream_id: stream_id))
-                        case _:
-                            pass
-
-        return actions
-
-    # ------------------------------------------------------------------
-    # CRYPTO frame processing — TLS handshake message dispatch
-    # ------------------------------------------------------------------
+        var s_off: i64 = 0
+        if has_off:
+            match quic_varint_decode(data, pos):
+                case Err(_): return (actions, start)
+                case Ok(or2):
+                    s_off = or2.value
+                    pos = pos + or2.consumed
+        var flen = data.len() - pos
+        if has_len:
+            match quic_varint_decode(data, pos):
+                case Err(_): return (actions, start)
+                case Ok(lr):
+                    flen = lr.value
+                    pos = pos + lr.consumed
+        if flen < 0 or flen > DEFAULT_STREAM_FLOW_LIMIT or flen > data.len() - pos:
+            return (actions, start)
+        if s_off > DEFAULT_STREAM_FLOW_LIMIT - flen:
+            return (actions, start)
+        val fdata = _qconn_slice(data, pos, flen)
+        pos = pos + flen
+        if not self.streams.contains(sid):
+            if self.streams.len() >= DEFAULT_MAX_STREAMS:
+                return (actions, pos)
+            self.streams[sid] = QuicStream.create(sid, DEFAULT_STREAM_FLOW_LIMIT)
+            actions.push(QuicAction.StreamReady(stream_id: sid))
+        var stream = self.streams[sid]
+        stream.receive_data(fdata, s_off)
+        actions.push(QuicAction.StreamData(stream_id: sid, data: fdata))
+        if has_fin:
+            stream.apply_event(StreamEvent.RemoteFinished)
+            if stream.is_closed():
+                actions.push(QuicAction.StreamClosed(stream_id: sid))
+        self.streams[sid] = stream
+        (actions, pos)
 
     me _process_crypto_data(level: QuicEncryptionLevel, data: [u8], offset: i64) -> [QuicAction]:
-        """Buffer CRYPTO frame data, extract complete TLS messages, and emit actions.
-
-        Appends data to the per-level CRYPTO reassembly buffer, then
-        scans for complete TLS handshake messages. Each complete message
-        is emitted as a QuicAction.HandshakeMessage.
-        """
         var actions: [QuicAction] = []
+        val buf_res = if _qconn_level_is_initial(level):
+            crypto_buffer_append_checked(self.crypto.initial_crypto_buf, data, offset)
+        else:
+            crypto_buffer_append_checked(self.crypto.handshake_crypto_buf, data, offset)
+        if not buf_res.ok:
+            self.cancel()
+            actions.push(QuicAction.ConnectionClosed(reason: buf_res.error))
+            return actions
+        var consumed: i64 = 0
+        if _qconn_level_is_initial(level):
+            self.crypto.initial_crypto_buf = buf_res.buf
+            consumed = self.crypto.initial_crypto_consumed
+        else:
+            self.crypto.handshake_crypto_buf = buf_res.buf
+            consumed = self.crypto.handshake_crypto_consumed
+        val ext = extract_raw_handshake_messages(buf_res.buf, consumed)
+        if ext.error.len() > 0:
+            self.cancel()
+            actions.push(QuicAction.ConnectionClosed(reason: ext.error))
+            return actions
+        if _qconn_level_is_initial(level):
+            self.crypto.initial_crypto_consumed = ext.new_pos
+        else:
+            self.crypto.handshake_crypto_consumed = ext.new_pos
 
-        # Append to the appropriate reassembly buffer, then extract
-        # only *new* handshake messages using the consumed-offset tracker.
-        match level:
-            case Initial:
-                self.crypto.initial_crypto_buf = crypto_buffer_append(
-                    self.crypto.initial_crypto_buf, data, offset
-                )
-                val (events, new_consumed) = extract_handshake_messages(
-                    self.crypto.initial_crypto_buf,
-                    self.crypto.initial_crypto_consumed
-                )
-                self.crypto.initial_crypto_consumed = new_consumed
-                var ei = 0
-                loop:
-                    if ei >= events.len():
-                        break
-                    val evt = events[ei]
-                    match evt:
-                        case HandshakeMessage(msg_type, msg_data):
-                            actions.push(QuicAction.HandshakeMessage(
-                                level: QuicEncryptionLevel.Initial,
-                                msg_type: msg_type,
-                                data: msg_data
-                            ))
-                            # Track TLS state transitions
-                            if msg_type == TLS_HS_CLIENT_HELLO:
-                                self.crypto.tls_state = QuicTlsState.WaitServerHello
-                            if msg_type == TLS_HS_SERVER_HELLO:
-                                self.crypto.tls_state = QuicTlsState.WaitEncryptedExtensions
-                        case _:
-                            pass
-                    ei = ei + 1
-            case Handshake:
-                self.crypto.handshake_crypto_buf = crypto_buffer_append(
-                    self.crypto.handshake_crypto_buf, data, offset
-                )
-                val (events, new_consumed) = extract_handshake_messages(
-                    self.crypto.handshake_crypto_buf,
-                    self.crypto.handshake_crypto_consumed
-                )
-                self.crypto.handshake_crypto_consumed = new_consumed
-                var ei = 0
-                loop:
-                    if ei >= events.len():
-                        break
-                    val evt = events[ei]
-                    match evt:
-                        case HandshakeMessage(msg_type, msg_data):
-                            actions.push(QuicAction.HandshakeMessage(
-                                level: QuicEncryptionLevel.Handshake,
-                                msg_type: msg_type,
-                                data: msg_data
-                            ))
-                            # Finished-shaped bytes are evidence for a TLS owner,
-                            # not authority to derive application keys or connect.
-                        case _:
-                            pass
-                    ei = ei + 1
-            case _:
-                # Application-level CRYPTO frames are not expected in TLS 1.3
-                pass
-
-        # Also emit raw CryptoData for transport-level consumers
         actions.push(QuicAction.CryptoData(level: level, data: data))
-
-        return actions
+        var i: i64 = 0
+        while i < ext.messages.len():
+            val msg = ext.messages[i]
+            actions.push(QuicAction.HandshakeMessage(level: level, msg_type: msg.msg_type, data: msg.body))
+            if self.tls.is_some():
+                val (next_m, step) = quic_tls13_on_handshake_msg(self.tls, level, msg.msg_type, msg.body, msg.raw)
+                self.tls = next_m
+                self.crypto.tls_state = next_m.tls_state
+                if step.error.len() > 0:
+                    self.cancel()
+                    actions.push(QuicAction.ConnectionClosed(reason: step.error))
+                    return actions
+                if step.peer_idle_timeout_ms > 0 and step.peer_idle_timeout_ms < self.max_idle_timeout_ms:
+                    self.max_idle_timeout_ms = step.peer_idle_timeout_ms
+                if step.install_handshake_keys:
+                    self.crypto.client_handshake_keys = step.client_hs_keys
+                    self.crypto.server_handshake_keys = step.server_hs_keys
+                    actions.push(QuicAction.KeysReady(level: QuicEncryptionLevel.Handshake))
+                if step.outbound.len() > 0:
+                    self._emit_flight(step.outbound, actions)
+                if step.install_app_keys:
+                    self.crypto.client_app_keys = step.client_app_keys
+                    self.crypto.server_app_keys = step.server_app_keys
+                    actions.push(QuicAction.KeysReady(level: QuicEncryptionLevel.Application))
+                if step.handshake_complete:
+                    self.state = QuicConnectionState.Connected
+                    if self.is_server:
+                        # RFC 9001 §4.9.2: server discards Handshake keys on handshake confirmation
+                        self.crypto.client_handshake_keys = None
+                        self.crypto.server_handshake_keys = None
+                    if self.is_server and not self.handshake_done_sent and self.crypto.server_app_keys.is_some():
+                        val done_pkt = protect_quic_short_packet(
+                            self.remote_conn_id, self.crypto.app_pn,
+                            [QUIC_FRAME_HANDSHAKE_DONE as u8], self.crypto.server_app_keys
+                        )
+                        if done_pkt.len() > 0:
+                            self.crypto.app_pn = self.crypto.app_pn + 1
+                            self.handshake_done_sent = true
+                            self.outgoing_packets.push(done_pkt)
+                            actions.push(QuicAction.SendPacket(data: done_pkt, addr: self.peer_addr))
+            i = i + 1
+        actions
 
     pub me close_connection(_reason: text):
-        """Initiate graceful connection close."""
         self.state = QuicConnectionState.Draining
 
     pub me cancel() -> bool:
-        """Terminally cancel this owner and release all bounded ingress state."""
         match self.state:
-            case Closed:
-                return false
+            case Closed: false
             case _:
                 self.state = QuicConnectionState.Closed
                 self.streams = {}
@@ -591,17 +689,15 @@ class QuicConnection:
                 self.crypto.handshake_crypto_buf = []
                 self.crypto.initial_crypto_consumed = 0
                 self.crypto.handshake_crypto_consumed = 0
-                return true
-
-# ============================================================================
-# Internal helper
-# ============================================================================
-
-fn _frame_append(mut out: [u8], src: [u8]):
-    """Append all bytes of src onto out."""
-    var i = 0
-    loop:
-        if i >= src.len():
-            break
-        out.push(src[i])
-        i = i + 1
+                self.crypto.client_initial_keys = None
+                self.crypto.server_initial_keys = None
+                self.crypto.client_handshake_keys = None
+                self.crypto.server_handshake_keys = None
+                self.crypto.client_app_keys = None
+                self.crypto.server_app_keys = None
+                self.crypto.handshake_secret = []
+                self.crypto.client_hs_traffic_secret = []
+                self.crypto.server_hs_traffic_secret = []
+                self.tls = None
+                self.outgoing_packets = []
+                true

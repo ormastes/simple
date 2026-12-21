@@ -1,0 +1,47 @@
+# Purpose and audience: executable prevention spec for transient scope untrack on single-object free.
+# @req REQ-SSPEC-RUNTIME
+# Bug: doc/08_tracking/bug/native_build_hir_sigsegv_under_20g_cgroup_cuda_port_closure_2026-11-22.md
+
+use std.spec.*
+use std.io.{file_read}
+
+describe "transient scope untrack on single-object free (CUDA port closure SIGSEGV prevention)":
+    it "untracks freed addresses on all three single-object erase paths in heap.rs":
+        val heap_src = file_read("src/compiler_rust/runtime/src/value/heap.rs") ?? ""
+        expect(heap_src).to_contain("pub fn unregister_heap_ptr(ptr: *mut HeapHeader)")
+        expect(heap_src).to_contain("pub fn unregister_heap_ptr_checked(ptr: *mut HeapHeader) -> bool")
+        expect(heap_src).to_contain("fn unregister_heap_ptr_if(ptr: *mut HeapHeader")
+
+        val fn1 = heap_src.find("pub fn unregister_heap_ptr(ptr: *mut HeapHeader)") ?? -1
+        val fn2 = heap_src.find("pub fn unregister_heap_ptr_checked(ptr: *mut HeapHeader) -> bool") ?? -1
+        val fn3 = heap_src.find("fn unregister_heap_ptr_if(ptr: *mut HeapHeader") ?? -1
+        val batch = heap_src.find("pub(crate) const HEAP_UNREGISTER_BATCH_CHUNK") ?? -1
+
+        expect(fn1).to_be_greater_than(-1)
+        expect(fn2).to_be_greater_than(fn1)
+        expect(fn3).to_be_greater_than(fn2)
+        expect(batch).to_be_greater_than(fn3)
+
+        val body1 = heap_src.substring(fn1, fn2)
+        val body2 = heap_src.substring(fn2, fn3)
+        val body3 = heap_src.substring(fn3, batch)
+        expect(body1).to_contain("super::collections::transient_untrack_freed_addr(ptr as usize);")
+        expect(body2).to_contain("super::collections::transient_untrack_freed_addr(ptr as usize);")
+        expect(body3).to_contain("super::collections::transient_untrack_freed_addr(ptr as usize);")
+
+    it "keeps the stale-entry, cross-thread, borrowed-slot, and object/closure regression tests in collections.rs":
+        val coll_src = file_read("src/compiler_rust/runtime/src/value/collections.rs") ?? ""
+        expect(coll_src).to_contain("pub(crate) fn transient_untrack_freed_addr(addr: usize)")
+        expect(coll_src).to_contain("fn freed_string_address_reused_while_paused_survives_scope_end()")
+        expect(coll_src).to_contain("fn cross_thread_free_address_reused_while_paused_survives_scope_end()")
+        expect(coll_src).to_contain("fn borrowed_scope_slot_free_address_reused_while_paused_survives_scope_end()")
+        expect(coll_src).to_contain("fn object_free_unregisters_and_untracks_from_scope()")
+        expect(coll_src).to_contain("fn closure_free_unregisters_and_untracks_from_scope()")
+
+    it "guards raw object and closure frees through unregister_heap_ptr_checked and keeps join_point_attr owner promotion":
+        val obj_src = file_read("src/compiler_rust/runtime/src/value/objects.rs") ?? ""
+        expect(obj_src).to_contain("super::heap::unregister_heap_ptr_checked(ptr as *mut HeapHeader)")
+        expect(obj_src).to_contain("super::heap::unregister_heap_ptr_checked_typed(ptr as *mut HeapHeader, HeapObjectType::Closure)")
+
+        val jp_src = file_read("src/compiler/10.frontend/join_point_attr_registry.spl") ?? ""
+        expect(jp_src).to_contain("pub fn join_point_attr_promote_transient_owner() -> bool:")
