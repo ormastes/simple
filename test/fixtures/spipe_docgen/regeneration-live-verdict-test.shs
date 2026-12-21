@@ -1,0 +1,70 @@
+#!/bin/sh
+# Exercise the live wrapper's process boundary with a shell double.
+set -eu
+root=$(CDPATH= cd -- "$(dirname "$0")/../../.." && pwd -P)
+cd "$root"
+gate=scripts/check/check-spipe-docgen-regeneration-live.shs
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/spipe-docgen-verdict.XXXXXXXX")
+trap 'rm -f -- "$tmp/cli" "$tmp/input" "$tmp/stdout" "$tmp/stderr"; rmdir "$tmp"' EXIT
+
+cli=$tmp/cli
+cat > "$cli" <<'MOCK'
+#!/bin/sh
+set -eu
+[ "$#" -eq 2 ] && [ "$1" = run ] && [ "$2" = "$FIXTURE_TARGET" ] || exit 30
+cat "$FIXTURE_VERDICT_INPUT"
+exit "$FIXTURE_CHILD_STATUS"
+MOCK
+chmod +x "$cli"
+
+export FIXTURE_TARGET=test/02_integration/app/spipe_docgen_regeneration_live_spec.spl
+export FIXTURE_VERDICT_INPUT="$tmp/input"
+prefix="SPEC FILE VERDICT: $FIXTURE_TARGET"
+direct="$prefix outcome=OK declared>=5 executed=5 passed=5 failed=0 skipped=0 blocked=0 dropped=0"
+aggregate="$prefix outcome=OK declared>=5 executed=5 passed=5 failed=0 in_development=0 blocked=0 dropped=0"
+
+check() {
+    label=$1
+    child=$2
+    want_status=$3
+    want_text=$4
+    shift 4
+    : > "$FIXTURE_VERDICT_INPUT"
+    if [ "$#" -gt 0 ]; then printf '%s\n' "$@" > "$FIXTURE_VERDICT_INPUT"; fi
+    actual=0
+    SIMPLE_BIN="$cli" FIXTURE_CHILD_STATUS="$child" sh "$gate" > "$tmp/stdout" 2> "$tmp/stderr" || actual=$?
+    if [ "$actual" -ne "$want_status" ] || ! grep -Fq -- "$want_text" "$tmp/stdout"; then
+        printf '%s: expected exit %s, observed %s\n' "$label" "$want_status" "$actual" >&2
+        cat "$tmp/stdout" "$tmp/stderr" >&2
+        exit 1
+    fi
+    if [ "$want_status" -eq 2 ] && [ "$child" -ne 0 ]; then
+        grep -Fq "(rc=$child)" "$tmp/stderr"
+    fi
+    printf 'PASS %s\n' "$label"
+}
+
+pass='PASS — 5 example(s) checked, 0 failed'
+fail='FAIL — 1 example(s) failed of 5'
+error='ERROR — nothing was checked'
+check direct 0 0 "$pass" "$direct"
+check aggregate 0 0 "$pass" "$aggregate"
+check crlf 0 0 "$pass" "$(printf '%s\r' "$aggregate")"
+check assertion 1 1 "$fail" "$prefix outcome=ERROR declared>=5 executed=5 passed=4 failed=1 skipped=0 blocked=0 dropped=0"
+check zero 0 2 "$error" "$prefix outcome=OK declared>=0 executed=0 passed=0 failed=0 skipped=0 blocked=0 dropped=0"
+check partial 0 2 "$error" "$prefix outcome=OK declared>=1 executed=1 passed=1 failed=0 skipped=0 blocked=0 dropped=0"
+check contradictory 0 2 "$error" "$prefix outcome=OK declared>=5 executed=5 passed=0 failed=0 skipped=0 blocked=0 dropped=0"
+check declared-mismatch 0 2 "$error" "$prefix outcome=OK declared>=4 executed=5 passed=5 failed=0 skipped=0 blocked=0 dropped=0"
+check truncated 0 2 "$error" "${direct% dropped=0}"
+check duplicate 0 2 "$error" "$direct" "$aggregate"
+check indented 0 2 "$error" " $direct"
+check indented-duplicate 0 2 "$error" " $direct" "$aggregate"
+check joined-marker 0 2 "$error" "SPEC FILE VERDICT:garbage ${direct#SPEC FILE VERDICT: }"
+check leading-zero-passed 0 2 "$error" "${direct% passed=*} passed=05 failed=0 skipped=0 blocked=0 dropped=0"
+check leading-zero-failed 0 2 "$error" "${direct% failed=*} failed=00 skipped=0 blocked=0 dropped=0"
+check wrong-source 0 2 "$error" "SPEC FILE VERDICT: test/other_spec.spl ${direct#"$prefix "}"
+check error-outcome 0 2 "$error" "$prefix outcome=ERROR ${direct#*outcome=OK }"
+check degraded 0 2 "$error" "$aggregate degraded=fallback"
+check raw-assertion-exit 1 2 "$error" "$direct"
+check raw-process-exit 3 2 "$error" "$direct"
+check raw-empty-exit 9 2 "$error"

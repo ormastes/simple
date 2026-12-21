@@ -39,6 +39,9 @@ die() {
 
 target="test/02_integration/app/spipe_docgen_regeneration_live_spec.spl"
 [ -f "$target" ] || die 2 "target spec not found: $target"
+# The target has five unconditional examples. A smaller aggregate can look
+# complete even if some of these specific checks never ran.
+expected_examples=5
 
 out="$(mktemp)" || die 2 "mktemp failed"
 trap 'rm -f "$out"' EXIT INT TERM
@@ -55,21 +58,39 @@ rc=$?
 if [ "$rc" -eq 124 ]; then
     die 2 "spec run timed out after ${timeout_s}s"
 fi
-[ -s "$out" ] || die 2 "spec run produced no output"
+[ -s "$out" ] || die 2 "spec run produced no output (rc=$rc)"
 
-verdict_line=$(/usr/bin/grep -a '^SPEC FILE VERDICT:' "$out" | tail -1)
-[ -n "$verdict_line" ] || die 2 "spec run did not print a SPEC FILE VERDICT line (rc=$rc): $(tr '\n' '|' < "$out")"
+# The direct reporter counts skipped examples where the aggregate reporter
+# counts in-development examples. This target has neither.
+if ! counts=$(LC_ALL=C awk -v target="$target" -v expected="$expected_examples" -v rc="$rc" '
+    { sub(/\r$/, "") }
+    /^[[:blank:]]*SPEC FILE VERDICT:/ {
+        verdicts++
+        if (index($0, "SPEC FILE VERDICT: ") != 1 || NF != 12 || $4 != target ||
+            $6 != "declared>=" expected || $7 != "executed=" expected ||
+            $8 !~ /^passed=(0|[1-9][0-9]*)$/ || $9 !~ /^failed=(0|[1-9][0-9]*)$/ ||
+            ($10 != "skipped=0" && $10 != "in_development=0") || $11 != "blocked=0" || $12 != "dropped=0" ||
+            index($0, "\r") != 0) bad=1
+        outcome=$5
+        passed=substr($8, 8)+0
+        failed=substr($9, 8)+0
+    }
+    END {
+        if (verdicts != 1 || bad || passed+failed != expected) exit 1
+        if (failed == 0 && (rc != 0 || outcome != "outcome=OK")) exit 1
+        if (failed > 0 && (rc != 1 || outcome != "outcome=ERROR")) exit 1
+        print passed, failed
+    }
+' "$out"); then
+    tail -n 20 "$out" >&2
+    die 2 "spec run did not report one complete SPEC FILE VERDICT for '$target' (rc=$rc)"
+fi
+set -- $counts
+passed=$1
+failed=$2
 
-executed=$(printf '%s\n' "$verdict_line" | sed -n 's/.*executed=\([0-9][0-9]*\).*/\1/p')
-passed=$(printf '%s\n' "$verdict_line" | sed -n 's/.*passed=\([0-9][0-9]*\).*/\1/p')
-failed=$(printf '%s\n' "$verdict_line" | sed -n 's/.*failed=\([0-9][0-9]*\).*/\1/p')
-
-[ -n "$executed" ] && [ -n "$passed" ] && [ -n "$failed" ] \
-    || die 2 "could not parse SPEC FILE VERDICT line: $verdict_line"
-[ "$executed" -gt 0 ] || die 2 "SPEC FILE VERDICT reports 0 executed examples — verdict would be vacuous"
-
-if [ "$rc" -ne 0 ] || [ "$failed" -gt 0 ]; then
-    echo "$SELF: FAIL — $failed example(s) failed of $executed"
+if [ "$failed" -gt 0 ]; then
+    echo "$SELF: FAIL — $failed example(s) failed of $expected_examples"
     exit 1
 fi
 
