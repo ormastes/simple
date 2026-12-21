@@ -1077,6 +1077,26 @@ order. The AArch64 path supplied object-level checks. This run qualifies
 the native producer and transport. Complete, lost, and truncated streams
 still need replay through the shipped Spy decoder on the qualified CLI.
 
+The Spy profile command rejects unreadable trace input and directories with
+exit 1. A readable zero-byte trace remains a complete empty profile. Run the
+public command controls and the retained resident-ring capture from the exact
+candidate using its admitted CLI. The ordinary-file read-denial control needs
+a non-root Linux process and a filesystem that enforces mode-zero reads.
+
+```sh
+SIMPLE_BINARY="$candidate_cli" SIMPLE_TEST_BINARY="$candidate_cli" \
+  "$candidate_cli" test test/03_system/app/spy/spy_profile_command_spec.spl \
+  --mode=interpreter --no-db
+"$candidate_cli" spy profile "$resident_trace"
+```
+
+The native `astra-spy-gap-2fdef324/resident-gap.trace` capture is 384 bytes
+with sequence `16,18,19,20` and SHA-256
+`297491aeb4bf6db00c3f3bc1bf3adad923d41f4732e294250b1e711faf41a265`.
+Verify its digest before replay. Retain the CLI digest, source revision, exit
+status and raw output. The resident sequence gap must produce an incomplete
+profile. The focused SSpec also covers complete and truncated streams.
+
 ```sh
 PATH=/usr/lib/llvm-18/bin:/usr/bin:/bin TMPDIR="$xray_evidence" \
   CLANG=/usr/lib/llvm-18/bin/clang LLVM_OBJDUMP=/usr/lib/llvm-18/bin/llvm-objdump \

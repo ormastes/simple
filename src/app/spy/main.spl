@@ -19,7 +19,8 @@ use std.common.trace.observer_event_codec_v1.{trace_event_decode_v1}
 use std.common.trace.observer_profile_v1.{TraceProfileV1, trace_profile_fold_v1,
     TraceProfileV2, TraceProfileLimitsV2, trace_profile_start_v2, trace_profile_clock_unknown_v2,
     trace_profile_append_v2, trace_profile_interrupt_v2, trace_profile_snapshot_v2, trace_profile_complete_v2}
-use std.nogc_sync_mut.io_runtime.{file_exists, file_read_bytes}
+use std.nogc_sync_mut.io_runtime.{dir_exists, file_exists, file_read_bytes_result}
+use std.nogc_sync_mut.io.file_ops.{file_is_regular_no_follow}
 use app.spy.mem_view.{spy_cli_output_lines_v1}
 use app.spy.session_cli_v1.{spy_run_session_subcmd_v1}
 
@@ -107,10 +108,18 @@ pub fn run_spy_cli_v1(args: [text]) -> i64:
         i = i + 2
     if run_id != "" and mem_path == "":
         return _spy_usage()
-    if not file_exists(path):
-        print "spy-error: trace file not found: {path}"
+    if dir_exists(path):
+        print "spy-error: trace file read failed: {path}"
         return 1
-    val bytes = file_read_bytes(path)
+    val bytes = match file_read_bytes_result(path):
+        case Ok(input_bytes): input_bytes
+        case Err(_):
+            # Some hosts implement file_exists by opening the file for reading.
+            if file_exists(path) or file_is_regular_no_follow(path):
+                print "spy-error: trace file read failed: {path}"
+            else:
+                print "spy-error: trace file not found: {path}"
+            return 1
     val time_lines = spy_profile_lines_v2(spy_profile_report_v2(bytes))
     for line in spy_cli_output_lines_v1(bytes, time_lines, mem_path, run_id):
         print line
