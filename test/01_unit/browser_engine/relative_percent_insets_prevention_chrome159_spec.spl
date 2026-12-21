@@ -1,0 +1,92 @@
+"""
+## Purpose and audience
+Purpose: Second distinct prevention spec for `web_render_relative_percent_insets_resolved_as_px_2026-11-29`,
+exercising the exact bug reproducer (`100x50` CB with `left:10%;top:10%` relative child),
+logical percentage insets (`inset-inline-*` / `inset-block-*`), explicit `0` beating end `%`
+in LTR, auto-height containing block ignoring `bottom:%`, and fractional `%` insets.
+
+Note: Grid `%` top/bottom (CB height passed as 0 in `layout_engine.spl`) and flex `min-height`
+(treated as definite height) remain tracked as open follow-ups on the bug shard and are NOT
+asserted as fixed here.
+Audience: layout (`simple_web_html_layout_renderer_decl_apply.spl`,
+`simple_web_html_layout_renderer_layout_foundation.spl`,
+`simple_web_html_layout_renderer_layout_engine.spl`).
+"""
+
+"""
+Traceability: REQ-WEB-001 — percentage insets of relatively positioned boxes (CSS Positioned Layout 3 3.4, CSS Logical 1 inset-*).
+"""
+# @tag: unit, browser_engine, device_scale, layout, chrome159
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_layout_foundation.spl 1%
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale
+}
+
+val CSS_W: i32 = 320
+val CSS_H: i32 = 220
+
+# Distinct 40x20 relative boxes:
+# 1. Exact reproducer: R left:10%;top:10% in 100x50 at (10,10) -> (20,15) (not y=20)
+# 2. Logical start: B inset-inline-start:25%;inset-block-start:20% in 200x80 at (10,70) -> (60,86)
+# 3. Logical end: R inset-inline-end:15%;inset-block-end:30% in 200x80 at (60,130) -> (30,106)
+# 4. Zero beats end %: B left:0;right:25%;top:0;bottom:30% in 100x50 at (150,10) -> (150,10)
+# 5. Auto-height bottom %: R bottom:25% in 100 wide auto-height at (150,70) -> (150,70)
+# 6. Fractional %: B left:12.5%;top:25% in 160x60 at (150,140) -> (170,155)
+val PAGE_PREV: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff}}.r{{position:relative;width:40px;height:20px}}</style></head><body><div style=\"position:absolute;left:10px;top:10px;width:100px;height:50px\"><div class=\"r\" style=\"left:10%;top:10%;background:#aa0000\"></div></div><div style=\"position:absolute;left:10px;top:70px;width:200px;height:80px\"><div class=\"r\" style=\"inset-inline-start:25%;inset-block-start:20%;background:#0000aa\"></div></div><div style=\"position:absolute;left:60px;top:130px;width:200px;height:80px\"><div class=\"r\" style=\"inset-inline-end:15%;inset-block-end:30%;background:#aa0000\"></div></div><div style=\"position:absolute;left:150px;top:10px;width:100px;height:50px\"><div class=\"r\" style=\"left:0;right:25%;top:0;bottom:30%;background:#0000aa\"></div></div><div style=\"position:absolute;left:150px;top:70px;width:100px\"><div class=\"r\" style=\"bottom:25%;background:#aa0000\"></div><div style=\"height:30px\"></div></div><div style=\"position:absolute;left:150px;top:140px;width:160px;height:60px\"><div class=\"r\" style=\"left:12.5%;top:25%;background:#0000aa\"></div></div></body></html>"
+
+var g_prev_k1: [u32] = []
+var g_prev_k4: [u32] = []
+
+fn _img(k: i32) -> [u32]:
+    if k == 4:
+        if g_prev_k4.len() == 0:
+            g_prev_k4 = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE_PREV, CSS_W, CSS_H, 4, "cpu_simd")
+        return g_prev_k4
+    if g_prev_k1.len() == 0:
+        g_prev_k1 = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE_PREV, CSS_W, CSS_H, 1, "cpu_simd")
+    g_prev_k1
+
+fn _color_tag(c: u32) -> text:
+    val v = c & 0xFFFFFFu32
+    if v == 0xAA0000u32: return "R"
+    if v == 0x0000AAu32: return "B"
+    "W"
+
+fn _box(k: i32, x0: i32, y0: i32, x1: i32, y1: i32, want: text) -> text:
+    val px = _img(k)
+    val w = CSS_W * k
+    var min_x = 1000000
+    var max_x = -1
+    var min_y = 1000000
+    var max_y = -1
+    var y = y0 * k
+    while y < y1 * k:
+        var x = x0 * k
+        while x < x1 * k:
+            if _color_tag(px[y * w + x]) == want:
+                if x < min_x: min_x = x
+                if x > max_x: max_x = x
+                if y < min_y: min_y = y
+                if y > max_y: max_y = y
+            x = x + 1
+        y = y + 1
+    "{min_x}..{max_x} {min_y}..{max_y}"
+
+describe "Relative percentage insets prevention cases":
+    it "AC-1: exact reproducer resolves top% against CB height (k=1)":
+        expect(_box(1, 0, 0, 120, 65, "R")).to_equal("20..59 15..34")
+
+    it "AC-2: exact reproducer resolves top% against CB height (k=4)":
+        expect(_box(4, 0, 0, 120, 65, "R")).to_equal("80..239 60..139")
+
+    it "AC-3: logical start/end percentage insets resolve against CB width and height (k=1)":
+        val start = _box(1, 0, 70, 120, 115, "B")
+        val end = _box(1, 0, 100, 120, 160, "R")
+        expect("{start} | {end}").to_equal("60..99 86..105 | 30..69 106..125")
+
+    it "AC-4: zero start wins over end %, auto-height ignores bottom %, fractional % works (k=1)":
+        val zero_wins = _box(1, 140, 0, 260, 60, "B")
+        val auto_bot = _box(1, 140, 60, 260, 120, "R")
+        val frac = _box(1, 140, 130, 310, 210, "B")
+        expect("{zero_wins} | {auto_bot} | {frac}").to_equal("150..189 10..29 | 150..189 70..89 | 170..209 155..174")

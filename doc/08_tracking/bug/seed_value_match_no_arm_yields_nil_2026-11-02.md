@@ -1,6 +1,6 @@
 # Seed: a value-position `match` with no matching arm silently yields nil/0
 
-Status: OPEN. Severity: P2. Found 2026-11-02 by lane pattern-lowering-audit.
+Status: CLOSED (P2). Severity: P2. Found 2026-11-02 by lane pattern-lowering-audit; verified 2026-12-21 on linux_aarch64 `<tip-seed>` (Wave G3).
 Checked against current policy/design: nil is allowed only inside `unsafe`,
 Any only inside `unsafe`, and generics are erased. Runtime exhaustiveness
 behaviour is set by `SIMPLE_SAFETY_PROFILE` (doc/07_guide/language/strictness_tiers.md).
@@ -119,3 +119,12 @@ that are not the tail, and functions without a declared return type or with
 (`hir/lower/tests/control_flow_tests.rs`). Needs a seed rebuild to verify, and —
 because seed-compiled bootstrap code that relied on a silent tail fall-through
 will now abort — a bootstrap Stage 1/2 run before landing.
+
+## Wave G3 Verification & Closure (2026-12-21, `linux_aarch64`)
+
+- Base: `c23de26135515b4a9963467718abc1f849deb40d`, `<tip-seed>` SHA-256 `a9bafa3a887e5b404833def296a388fc7d18c2f382d51c12838879195aca476c`.
+- `test/01_unit/compiler/control_flow/match_no_arm_fails_spec.spl`: **20/20 PASS** (`RC=0`), covering statement and `val`-form probes on both interpreter and JIT.
+- New CU-015 prevention spec `test/01_unit/compiler/control_flow/seed_tail_match_no_arm_fails_spec.spl`: **3/3 PASS** (`RC=0`), covering implicit-tail text/int failure and wildcard control on both `interpret` and `jit` via `engine_probe.run_under_engine`.
+- Direct repro `test/fixtures/repro/verify_sweep2/b00_nomatch.spl`: fails closed (`RC=1`) on both interpreter (`error: semantic: ... exhausted without matching any pattern`) and strict Cranelift JIT (`panic: invalid pattern: match expression exhausted without matching any pattern (no arm matched); match at line 2`) across `SIMPLE_SAFETY_PROFILE=default`, `critical`, and `dev`.
+- Evidence: `doc/08_tracking/evidence/wave_g3_seed_jit_interp_vp_2026-12-21.md`.
+- Disposition: **CLOSED (P2)**.

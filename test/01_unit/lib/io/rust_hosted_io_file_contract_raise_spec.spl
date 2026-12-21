@@ -1,0 +1,101 @@
+# @tag: unit, lib, io, jit
+# @cover src/compiler_rust/runtime/src/value/sffi/file_io/io_file.rs
+"""Regression guard for rust_hosted_runtime_io_file_contract_sentinel_vs_raise_2026-12-15.
+
+Verifies that the Rust hosted runtime linked by strict Cranelift JIT raises
+with the canonical seed error texts for `rt_io_file_*` contract violations
+while preserving the `-1` sentinel for OS-level failures on well-formed calls,
+via `std.spec.engine_probe.run_under_engine`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{run_under_engine}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.io_runtime.{env_get, env_set, env_remove_process, file_write, file_delete, dir_create_all, dir_remove_all, getpid, time_now_unix_micros}
+
+fn _with_temp_probe(name: text, body: text) -> (text, text):
+    val dir = get_temp_dir() + "/rust_io_file_contract_{getpid()}_{time_now_unix_micros()}"
+    val _ = dir_create_all(dir)
+    val path = dir + "/" + name + ".spl"
+    val _ = file_write(path, body)
+    (dir, path)
+
+fn _cleanup_probe(dir: text, path: text):
+    val _ = file_delete(path)
+    val _ = dir_remove_all(dir)
+
+fn _run_strict_jit(path: text) -> (text, text, i64):
+    val prev = env_get("SIMPLE_JIT_STRICT") ?? ""
+    env_set("SIMPLE_JIT_STRICT", "1")
+    val res = run_under_engine(path, "jit")
+    if prev == "":
+        val _ = env_remove_process("SIMPLE_JIT_STRICT")
+    else:
+        env_set("SIMPLE_JIT_STRICT", prev)
+    res
+
+describe "Rust hosted runtime rt_io_file_* contract violations raise under strict JIT":
+    it "raises canonical panic text for rt_io_file_seek invalid fd, negative SEEK_SET offset, and invalid whence":
+        val (d1, p1) = _with_temp_probe("seek_fd",
+            "extern fn rt_io_file_seek(fd: i64, offset: i64, whence: i64) -> i64\n" +
+            "fn main() -> i64:\n" +
+            "    print \"GOT:{{rt_io_file_seek(-1, 0, 0)}}\"\n" +
+            "    0\n")
+        val (o1, e1, rc1) = _run_strict_jit(p1)
+        _cleanup_probe(d1, p1)
+
+        val (d2, p2) = _with_temp_probe("seek_offset",
+            "extern fn rt_io_file_seek(fd: i64, offset: i64, whence: i64) -> i64\n" +
+            "fn main() -> i64:\n" +
+            "    print \"GOT:{{rt_io_file_seek(0, -1, 0)}}\"\n" +
+            "    0\n")
+        val (o2, e2, rc2) = _run_strict_jit(p2)
+        _cleanup_probe(d2, p2)
+
+        val (d3, p3) = _with_temp_probe("seek_whence",
+            "extern fn rt_io_file_seek(fd: i64, offset: i64, whence: i64) -> i64\n" +
+            "fn main() -> i64:\n" +
+            "    print \"GOT:{{rt_io_file_seek(0, 0, 7)}}\"\n" +
+            "    0\n")
+        val (o3, e3, rc3) = _run_strict_jit(p3)
+        _cleanup_probe(d3, p3)
+
+        expect(rc1).to_equal(1)
+        expect(o1 + e1).to_contain("panic: rt_io_file_seek: argument 0 must be a valid file descriptor")
+        expect(rc2).to_equal(1)
+        expect(o2 + e2).to_contain("panic: rt_io_file_seek: negative SEEK_SET offset")
+        expect(rc3).to_equal(1)
+        expect(o3 + e3).to_contain("panic: rt_io_file_seek: invalid whence 7")
+
+    it "raises for rt_io_file_close(-1) and rt_io_file_open invalid mode while preserving OS-failure -1 sentinel":
+        val (d1, p1) = _with_temp_probe("close_fd",
+            "extern fn rt_io_file_close(fd: i64) -> bool\n" +
+            "fn main() -> i64:\n" +
+            "    print \"GOT:{{rt_io_file_close(-1)}}\"\n" +
+            "    0\n")
+        val (o1, e1, rc1) = _run_strict_jit(p1)
+        _cleanup_probe(d1, p1)
+
+        val (d2, p2) = _with_temp_probe("open_mode",
+            "extern fn rt_io_file_open(path: text, mode: i64) -> i64\n" +
+            "fn main() -> i64:\n" +
+            "    print \"GOT:{{rt_io_file_open(\"/nonexistent\", 9)}}\"\n" +
+            "    0\n")
+        val (o2, e2, rc2) = _run_strict_jit(p2)
+        _cleanup_probe(d2, p2)
+
+        val (d3, p3) = _with_temp_probe("open_os_fail",
+            "extern fn rt_io_file_open(path: text, mode: i64) -> i64\n" +
+            "fn main() -> i64:\n" +
+            "    print \"GOT:{{rt_io_file_open(\"/nonexistent/does_not_exist_contract_probe.txt\", 0)}}\"\n" +
+            "    0\n")
+        val (o3, e3, rc3) = _run_strict_jit(p3)
+        _cleanup_probe(d3, p3)
+
+        expect(rc1).to_equal(1)
+        expect(o1 + e1).to_contain("panic: rt_io_file_close: argument 0 must be a valid file descriptor")
+        expect(rc2).to_equal(1)
+        expect(o2 + e2).to_contain("panic: rt_io_file_open: invalid mode 9")
+        expect(rc3).to_equal(0)
+        expect(o3).to_contain("GOT:-1")
+        expect(e3.contains("whole module dropped to the interpreter")).to_equal(false)

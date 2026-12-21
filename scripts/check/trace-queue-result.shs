@@ -1,0 +1,113 @@
+#!/bin/sh
+# Opt-in pilot projection only. The caller resolves the candidate commit.
+# Consume the SSpec worker's own tally and case events, never a manual,
+# aggregate process exit, or run from an earlier checkout.
+set -eu
+repo=$1
+sha=$2
+mode=$3
+input=$4
+. "$(dirname "$0")/trace-queue-anchors.shs"
+decl=$queue_decl
+spec=$queue_spec
+manual=$queue_manual
+controller=src/app/queue_ctrl_pilot/controller_v1.spl
+
+incomplete() {
+    echo "TRACE_DIAG code=TRACE-EVIDENCE path=$1 rule=$2 source_sha=$sha" >&2
+    exit 2
+}
+
+# Resolve both directions in the immutable candidate. A passing file with
+# an absent or reassigned scenario is insufficient.
+check_scenario() {
+    id=$1 req=$2 ac=$3 title=$4 anchor=$5
+    row="$id, $req, $ac, acceptance, $spec, $manual, \"#$anchor\""
+    git -C "$repo" show "$sha:$decl" | awk -v expected="$row" -v id="$id," -v req="$req," -v ac="$ac," '
+        /^[^[:space:]]/ { section = $1 }
+        section == "requirements" && $1 == req { r++; if ($(NF-1) == ac) linked++ }
+        section == "scenarios" && $1 == id { n++; sub(/^[[:space:]]+/, ""); if ($0 == expected) ok++ }
+        END { exit !(r == 1 && linked == 1 && n == 1 && ok == 1) }
+    ' || incomplete "$decl" "R-QUEUE-MAPPING-$id"
+    git -C "$repo" show "$sha:$spec" | queue_spec_case "$title" "$ac" ||
+        incomplete "$spec" "R-QUEUE-CASE-$id"
+    git -C "$repo" show "$sha:$manual" | queue_manual_heading "$title" "$anchor" ||
+        incomplete "$manual" "R-QUEUE-ANCHOR-$id"
+}
+
+queue_scenarios check_scenario
+git -C "$repo" show "$sha:$controller" | grep -q '^pub fn queue_ctrl_reset_v1(' ||
+    incomplete "$controller" R-QUEUE-API
+
+check_checkout() {
+    [ "$(git -C "$repo" rev-parse --verify HEAD)" = "$sha" ] || incomplete "$repo" R-QUEUE-HEAD
+    changes=$(git -C "$repo" status --porcelain --untracked-files=all) || incomplete "$repo" R-QUEUE-STATUS
+    [ -z "$changes" ] || incomplete "$repo" R-QUEUE-DIRTY
+}
+
+worker=""
+attempt="queue_ctrl_pilot:$sha"
+case "$mode" in
+    --run-queue)
+        . "$(dirname "$0")/../lib/host.shs"
+        check_checkout
+        case "$input" in
+            /*|?:/*) cli="$input" ;;
+            *) cli="$repo/$input" ;;
+        esac
+        [ -f "$cli" ] && [ -x "$cli" ] || incomplete "$cli" R-QUEUE-CLI
+        cli=$(cd "$(dirname "$cli")" && pwd)/$(basename "$cli")
+        worker=$(host_sha256_file "$cli") || incomplete "$cli" R-QUEUE-DIGEST
+        dir=$(mktemp -d "${TMPDIR:-/tmp}/trace-queue.XXXXXXXX") || incomplete "$repo" R-QUEUE-DIRECTORY
+        dir=$(cd "$dir" && pwd)
+        result=$dir/result
+        attempt="$attempt:${dir##*/}"
+        (
+            cd "$repo" || exit 2
+            unset SIMPLE_TRACE_MODULE_HITS SIMPLE_TRACE_PARAM_DIGEST
+            SIMPLE_LIB=src SIMPLE_TRACE_CASE_EVENTS=1 SIMPLE_TRACE_ATTEMPT_ID="$attempt" \
+                SIMPLE_TEST_RESULT_FILE="$result" "$cli" run "$spec" --mode=interpreter
+        ) > "$dir/worker.log" 2>&1 || incomplete "$dir/worker.log" R-QUEUE-WORKER
+        check_checkout
+        [ "$(host_sha256_file "$cli")" = "$worker" ] || incomplete "$cli" R-QUEUE-DIGEST
+        ;;
+    --queue-result) result=$input ;;
+    *) incomplete "$mode" R-QUEUE-MODE ;;
+esac
+events=$result.trace-events.sdnstream
+for path in "$result" "$events" "$result.expectations"; do
+    [ -f "$path" ] && [ ! -L "$path" ] && [ -s "$path" ] || incomplete "$path" R-QUEUE-MISSING
+done
+printf 'simple-bdd-v1\n2\n0\n' | cmp -s - "$result" || incomplete "$result" R-QUEUE-TALLY
+awk 'NR == 1 && $0 != "simple-bdd-expectations-v1" { exit 1 }
+    NR == 2 && ($0 !~ /^[1-9][0-9]*$/ || $0 + 0 < 10) { exit 1 }
+    END { if (NR != 2) exit 1 }' < "$result.expectations" || incomplete "$result" R-QUEUE-VACUOUS
+
+# Only the uninstrumented canonical scalar events for this two-case pilot
+# are eligible. Reject extra fields, mixed workers, missing starts, repeated
+# finishes, pending outcomes and a stale attempt even with a green tally.
+LC_ALL=C awk -F ', ' -v attempt="attempt_id: \"$attempt" -v worker="$worker" '
+    BEGIN {
+        s1 = "case_name: \"queue_ctrl_pilot > S1 reset idle\""
+        s2 = "case_name: \"queue_ctrl_pilot > S2 reset pending\""
+    }
+    NF != 9 || $1 !~ /^[{]at_micros: [0-9]+$/ ||
+        $3 != "backend: interpreter" || $4 !~ /^binary_digest: [a-f0-9]+$/ || length($4) != 79 ||
+        ($5 != s1 && $5 != s2) || $6 !~ /^host: [A-Za-z0-9_.-]+$/ ||
+        $9 != "schema: simple.trace.case-event/v1}" { exit 1 }
+    NR == 1 {
+        if (worker != "" && ($2 != attempt "\"" || $4 != "binary_digest: " worker)) exit 1
+        if (worker == "" && $2 !~ ("^" attempt ":trace-queue[.][A-Za-z0-9]+\"$")) exit 1
+        token = $2; digest = $4; host = $6
+    }
+    $2 != token || $4 != digest || $6 != host { exit 1 }
+    $8 == "phase: started" && $7 == "outcome: not_finished" && !state[$5] { state[$5] = 1; next }
+    $8 == "phase: finished" && $7 == "outcome: passed" && state[$5] == 1 { state[$5] = 2; next }
+    { exit 1 }
+    END { if (state[s1] != 2 || state[s2] != 2) exit 1 }
+' < "$events" || incomplete "$events" R-QUEUE-EXECUTION
+if [ "$mode" = "--run-queue" ]; then
+    echo "TRACE_QUEUE source_sha=$sha executed_count=2 scenarios=S1,S2 result=pass worker_sha256=$worker attempt_id=$attempt evidence_ref=$events"
+else
+    echo "TRACE_QUEUE_REPLAY source_sha=$sha scenarios=S1,S2 diagnostic_only=true"
+fi

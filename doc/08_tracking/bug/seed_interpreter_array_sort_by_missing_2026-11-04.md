@@ -1,6 +1,6 @@
 # Seed interpreter has no `array.sort_by`; every fix rule reaching it failed
 
-**Status:** VERIFICATION_PENDING
+Status: CLOSED (P2)
 **Severity:** P2
 **Found:** 2026-11-04 while routing `simple fix` through the shared source-edit core
 
@@ -42,3 +42,14 @@ implement it in the seed or lint against `.sort_by(` in interpreter-run code.
 ## Coordinator CU-015 Gate (2026-12-19)
 
 Held at `verification_pending` (all L2 HEAD Rust `cargo test` receipts preserved): `check-bug-close-evidence.shs` requires two distinct passing `_spec.spl` files (`reproducer` + `prevention`) on a post-Dec-05 seed matching HEAD.
+
+## 2026-12-21 Verification & Closure (`Wave F2`, `linux_aarch64_gb10`)
+
+- **Status:** `CLOSED` (`fixed`, `allowed_route_complete`) on `release/1.0.0` @ `5d24f4bb5adc0b2b5603f99ced9dfc4e1a86f7d1`.
+- **Runner:** `<tip-seed>` (`sha256:a9bafa3a887e5b404833def296a388fc7d18c2f382d51c12838879195aca476c`, `SIMPLE_LIB=<worktree>/src --mode=interpreter`).
+- `test/01_unit/language/array_sort_by_spec.spl`: `5/5 PASS` (`11ms`, `rc=0`).
+- `test/01_unit/language/array_sort_by_prevention_spec.spl` (added): `6/6 PASS` (`305ms`, `rc=0`; covers duplicate-typed-args structs, empty/single, int ties, bool `<=` ties, bool `<` distinct, negative keys; notes `collections.rs:821/846` `Value::Bool(b) => !b` contract).
+- Phase 0 Cargo test: `cargo test -p simple-compiler --lib stage2_array_sort_callback_uses_both_declared_element_types`: `1/1 PASS` (`0.01s`; HIR lowering test in `seed_regression_tests.rs:83`, not runtime `collections.rs`).
+- Prior `L2-rust-seed-verify` receipts and blocker `blk_cu015_two_spl_specs_post_dec05_seed` preserved verbatim in shard history; blocker resolved by this closure.
+- CU-015 `close_evidence`: `reproducer=test/01_unit/language/array_sort_by_spec.spl`, `prevention=test/01_unit/language/array_sort_by_prevention_spec.spl`.
+- Evidence report: [doc/08_tracking/evidence/wave_f2_core_seed_vp_2026-12-21.md](../evidence/wave_f2_core_seed_vp_2026-12-21.md).

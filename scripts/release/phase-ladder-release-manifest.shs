@@ -8,17 +8,28 @@ set -eu
 
 usage() {
     echo "usage: $0 <rc-tag> <source-revision> <selected-lanes|all> <handoffs-dir> <receipts-dir> <packages-dir> <package-failures-file> <manifest.sdn>" >&2
+    echo "       $0 --actions-handoff <source-revision> linux-x86_64 <handoffs-dir> <receipts-dir> <packages-dir> <package-failures-file> <manifest.sdn>" >&2
     exit 2
 }
 [ "$#" -eq 8 ] || usage
 tag=$1 source_revision=$2 selected=$3 handoffs_root=$4 receipts_root=$5 packages_root=$6 package_failures=$7 manifest=$8
 
 all_lanes="linux-x86_64 linux-aarch64 linux-riscv64 darwin-arm64 darwin-x86_64 windows-x86_64 windows-x86_64-msvc freebsd-x86_64"
-printf '%s\n' "$tag" | grep -Eq '^rc-[0-9]+\.[0-9]+\.[0-9]+-rc\.[1-9][0-9]*$' || {
-    echo "phase-ladder-release: tag must be a lowercase numbered RC" >&2
-    exit 2
-}
-version=$(printf '%s\n' "$tag" | sed 's/^rc-//')
+if [ "$tag" = --actions-handoff ]; then
+    [ "$selected" = linux-x86_64 ] && [ "${GITHUB_RUN_ATTEMPT:-}" = 1 ] || usage
+    for number in "${GITHUB_RUN_ID:-}" "${GITHUB_RUN_NUMBER:-}"; do
+        printf '%s\n' "$number" | grep -Eq '^[1-9][0-9]*$' || usage
+    done
+    printf '%s\n' "${GITHUB_REPOSITORY:-}" | grep -Eq '^[[:alnum:]_.-]+/[[:alnum:]_.-]+$' || usage
+    printf '%s\n' "${GITHUB_WORKFLOW_SHA:-}" | grep -Eq '^[0-9a-f]{40}$' || usage
+    version="0.0.0-actions.$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT"
+else
+    printf '%s\n' "$tag" | grep -Eq '^rc-[0-9]+\.[0-9]+\.[0-9]+-rc\.[1-9][0-9]*$' || {
+        echo "phase-ladder-release: tag must be a lowercase numbered RC" >&2
+        exit 2
+    }
+    version=$(printf '%s\n' "$tag" | sed 's/^rc-//')
+fi
 printf '%s\n' "$source_revision" | grep -Eq '^[0-9a-f]{40}$' || {
     echo "phase-ladder-release: source revision must be a full commit SHA" >&2
     exit 2
@@ -48,7 +59,22 @@ has_lane() {
     case ",$selected," in *",$1,"*) return 0 ;; *) return 1 ;; esac
 }
 line_value() {
-    sed -n "s/^$2: //p" "$1" | tail -1
+    if [ "$tag" = --actions-handoff ]; then
+        awk -v prefix="$2: " 'index($0, prefix) == 1 { value=substr($0, length(prefix)+1); count++ }
+            END { if (count == 1) print value }' "$1"
+    else
+        sed -n "s/^$2: //p" "$1" | tail -1
+    fi
+}
+
+actions_essentials_ok() {
+    dir=$1/essentials
+    [ ! -L "$dir" ] && [ ! -L "$dir/STATUS" ] && [ -f "$dir/STATUS" ] || return 1
+    [ "$(wc -l < "$dir/STATUS")" -eq 3 ] || return 1
+    for tool in simple_cli simple_test_runner simple_build_runner; do
+        grep -Fxq "$tool=ok" "$dir/STATUS" &&
+            [ ! -L "$dir/$tool" ] && [ -f "$dir/$tool" ] && [ -s "$dir/$tool" ] || return 1
+    done
 }
 for platform in $all_lanes; do
     package_name="simple-bootstrap-$version-$platform.spk"
@@ -166,6 +192,11 @@ for platform in $all_lanes; do
                 package_error=1
                 status=failed_integrity
                 hash=none
+            elif [ "$tag" = --actions-handoff ] && {
+                [ "$highest" -lt 3 ] || ! actions_essentials_ok "$handoffs_root/ladder-$platform-r$handoff_rung/$platform-p$highest"
+            }; then
+                package_error=1
+                status=failed_essentials
             else
                 status=qualified
             fi
@@ -259,16 +290,31 @@ if [ "$qualified" -lt 1 ] || [ "$fatal" -ne 0 ]; then
     release_status=blocked
 fi
 {
-    echo "schema: simple-phase-ladder-prerelease-manifest-v1"
-    echo "channel: rc"
-    echo "tag: $tag"
+    if [ "$tag" = --actions-handoff ]; then
+        echo "schema: simple-phase-ladder-actions-handoff-v1"
+        echo "channel: actions"
+        echo "repository: $GITHUB_REPOSITORY"
+        echo "run_id: $GITHUB_RUN_ID"
+        echo "run_number: $GITHUB_RUN_NUMBER"
+        echo "run_attempt: $GITHUB_RUN_ATTEMPT"
+        echo "workflow_revision: $GITHUB_WORKFLOW_SHA"
+        echo "target: x86_64-unknown-linux-gnu"
+    else
+        echo "schema: simple-phase-ladder-prerelease-manifest-v1"
+        echo "channel: rc"
+        echo "tag: $tag"
+    fi
     echo "version: $version"
     echo "source_revision: $source_revision"
     echo "platform_policy: partial-qualified-platforms"
     echo "minimum_qualified_platforms: 1"
     echo "qualified_platform_count: $qualified"
     echo "unqualified_asset_count: $unqualified_assets"
-    echo "release_status: $release_status"
+    if [ "$tag" = --actions-handoff ]; then
+        echo "handoff_status: $release_status"
+    else
+        echo "release_status: $release_status"
+    fi
     echo "platforms:"
     cat "$rows"
 } > "$tmp"
