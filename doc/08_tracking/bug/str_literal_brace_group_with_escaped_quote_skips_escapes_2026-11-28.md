@@ -1,6 +1,6 @@
 # Escapes after a literal `{...}` group holding `\"` are kept undecoded
 
-Status: fix-implemented-verification-pending (P3, frontend lexer). Found 2026-11-28 on the Rust seed
+Status: CLOSED (P3) (2026-12-21: verified on rebuilt tip seed; frontend lexer). Found 2026-11-28 on the Rust seed
 `/home/yoon/.cache/cargo-target-wr-seed1126b/release/simple` while writing
 AC-6 of `test/01_unit/browser_engine/css_rule_body_comment_chrome159_spec.spl`.
 
@@ -69,3 +69,12 @@ The spec writes `#m` and `#q` as `{{ ... }}` pieces joined with `+`.
 - Re-verified `test/01_unit/compiler/lexer/lexer_interp_literal_brace_spec.spl --mode=interpreter`: `8 total, 8 passed, 0 failed`.
 - Verified the minimal `#m`/`#q` reproducer on rebuilt worktree `src/compiler_rust/target/debug/simple`: prints `72` (escapes decoded cleanly).
 - Cleanly transitioned shard status out of `fix-implemented-verification-pending` -> `wait-verify` (pending `bin/local/simple` seed rebuild).
+
+## Update 2026-12-21 (Wave H2, `linux_aarch64`)
+
+- Verified on `<tip-seed>` (SHA-256 `a9bafa3a887e5b404833def296a388fc7d18c2f382d51c12838879195aca476c`) at `0c85b401ff89d60236981a5f0caab5b2d4fdec65`:
+  - Minimal `#m`/`#q` reproducer prints `len=72`, `has_lit_bn=false` (`RC=0`) under both strict Cranelift JIT and `interpret`.
+  - Full CSS `SHEET` literal prints `has_lit_bn=false` with decoded newlines (`RC=0`).
+  - `test/01_unit/compiler/lexer/lexer_interp_literal_brace_spec.spl --mode=interpreter` -> `8 total, 8 passed, 0 failed` (`RC=0`).
+  - Added CU-015 probe spec `test/01_unit/compiler/lexer/str_literal_brace_escaped_quote_probe_spec.spl` -> `2 total, 2 passed, 0 failed` (`RC=0`).
+- Status: CLOSED (P3). Evidence: `doc/08_tracking/evidence/wave_h2_p3_seed_jit_vp_2026-12-21.md`.
