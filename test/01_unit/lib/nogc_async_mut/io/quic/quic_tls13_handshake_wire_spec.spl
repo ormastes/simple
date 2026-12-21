@@ -1,0 +1,292 @@
+# @timeout_secs 300
+# QUIC TLS 1.3 Wire Handshake Spec (CU-015 reproducer for quic_h3_transport_tls_blocker_2026-08-20)
+
+use std.spec.{describe, it, expect}
+use std.io.quic.quic_cert_verify.{
+    QuicUnixTime, QuicCertVerifyOutcome,
+    quic_extract_ed25519_seed, quic_verify_peer_cert_chain,
+    quic_build_ed25519_cert_fixture
+}
+use std.io.quic.quic_crypto.{QuicEncryptionLevel, crypto_buffer_append_checked}
+use std.io.quic.quic_connection.{QuicConnection, QuicConnectionState, QuicAction}
+use std.io.quic.quic_tls13.{
+    QuicTls13Config, quic_tls13_client_start, quic_tls13_server_new,
+    quic_tls13_on_handshake_msg
+}
+
+fn _ca_seed() -> [u8]:
+    [
+        0x10u8, 0x11u8, 0x12u8, 0x13u8, 0x14u8, 0x15u8, 0x16u8, 0x17u8,
+        0x18u8, 0x19u8, 0x1au8, 0x1bu8, 0x1cu8, 0x1du8, 0x1eu8, 0x1fu8,
+        0x20u8, 0x21u8, 0x22u8, 0x23u8, 0x24u8, 0x25u8, 0x26u8, 0x27u8,
+        0x28u8, 0x29u8, 0x2au8, 0x2bu8, 0x2cu8, 0x2du8, 0x2eu8, 0x2fu8
+    ]
+
+fn _leaf_seed() -> [u8]:
+    [
+        0x30u8, 0x31u8, 0x32u8, 0x33u8, 0x34u8, 0x35u8, 0x36u8, 0x37u8,
+        0x38u8, 0x39u8, 0x3au8, 0x3bu8, 0x3cu8, 0x3du8, 0x3eu8, 0x3fu8,
+        0x40u8, 0x41u8, 0x42u8, 0x43u8, 0x44u8, 0x45u8, 0x46u8, 0x47u8,
+        0x48u8, 0x49u8, 0x4au8, 0x4bu8, 0x4cu8, 0x4du8, 0x4eu8, 0x4fu8
+    ]
+
+fn _other_seed() -> [u8]:
+    [
+        0x50u8, 0x51u8, 0x52u8, 0x53u8, 0x54u8, 0x55u8, 0x56u8, 0x57u8,
+        0x58u8, 0x59u8, 0x5au8, 0x5bu8, 0x5cu8, 0x5du8, 0x5eu8, 0x5fu8,
+        0x60u8, 0x61u8, 0x62u8, 0x63u8, 0x64u8, 0x65u8, 0x66u8, 0x67u8,
+        0x68u8, 0x69u8, 0x6au8, 0x6bu8, 0x6cu8, 0x6du8, 0x6eu8, 0x6fu8
+    ]
+
+fn _now() -> QuicUnixTime: QuicUnixTime(seconds: 1735689600)
+fn _nb() -> QuicUnixTime: QuicUnixTime(seconds: 1704067200)
+fn _na() -> QuicUnixTime: QuicUnixTime(seconds: 1893456000)
+
+fn _flip_byte(data: [u8], idx: i64) -> [u8]:
+    var out: [u8] = []
+    var i: i64 = 0
+    while i < data.len():
+        if i == idx:
+            out.push(((data[i] as i64) ^ 0x01) as u8)
+        else:
+            out.push(data[i])
+        i = i + 1
+    out
+
+fn _pkcs8_wrap(seed: [u8]) -> [u8]:
+    var out: [u8] = [
+        0x30u8, 0x2eu8, 0x02u8, 0x01u8, 0x00u8,
+        0x30u8, 0x05u8, 0x06u8, 0x03u8, 0x2bu8, 0x65u8, 0x70u8,
+        0x04u8, 0x22u8, 0x04u8, 0x20u8
+    ]
+    var i: i64 = 0
+    while i < seed.len():
+        out.push(seed[i])
+        i = i + 1
+    out
+
+fn _body_of(raw: [u8]) -> [u8]:
+    var out: [u8] = []
+    var i: i64 = 4
+    while i < raw.len():
+        out.push(raw[i])
+        i = i + 1
+    out
+
+fn _clone_bytes(src: [u8]) -> [u8]:
+    var out: [u8] = []
+    var i: i64 = 0
+    while i < src.len():
+        out.push(src[i])
+        i = i + 1
+    out
+
+fn _neg_handshake_fixture(fx: [[u8]]) -> (QuicTls13Config, QuicTls13Config):
+    val cid: [u8] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+    val c_cfg = QuicTls13Config(
+        is_server: false, server_name: "localhost", alpn: "h3",
+        cert_chain: [], private_key_der_or_seed: [], trust_anchors: [fx[1]],
+        now: _now(), local_cid: cid, expected_peer_cid: cid,
+        max_idle_timeout_ms: 30000, initial_max_data: 1048576,
+        initial_max_stream_data: 262144, initial_max_streams_bidi: 100,
+        initial_max_streams_uni: 100, require_client_cert: false
+    )
+    val s_cfg = QuicTls13Config(
+        is_server: true, server_name: "", alpn: "h3",
+        cert_chain: [fx[0]], private_key_der_or_seed: _leaf_seed(), trust_anchors: [],
+        now: _now(), local_cid: cid, expected_peer_cid: cid,
+        max_idle_timeout_ms: 30000, initial_max_data: 1048576,
+        initial_max_stream_data: 262144, initial_max_streams_bidi: 100,
+        initial_max_streams_uni: 100, require_client_cert: false
+    )
+    (c_cfg, s_cfg)
+
+fn _make_pair(host: text, trust: [[u8]], srv_chain: [[u8]], srv_key: [u8]) -> (QuicConnection, QuicConnection):
+    val cli_cid: [u8] = [0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8, 0x08u8]
+    val srv_cid: [u8] = [0x11u8, 0x12u8, 0x13u8, 0x14u8, 0x15u8, 0x16u8, 0x17u8, 0x18u8]
+    var cli = QuicConnection.create_client(cli_cid, srv_cid, "127.0.0.1:4433")
+    var srv = QuicConnection.create_server(srv_cid, cli_cid, "127.0.0.1:5000")
+    expect(cli.configure_tls_client(host, "h3", trust, _now())).to_be(true)
+    expect(srv.configure_tls_server("h3", srv_chain, srv_key, _now())).to_be(true)
+    (cli, srv)
+
+describe "QUIC TLS 1.3 cert verifier and PKCS#8 extraction":
+    it "accepts 32B raw seed and 48B PKCS#8 DER and rejects all-zero":
+        match quic_extract_ed25519_seed(_leaf_seed()):
+            case Ok(s): expect(s.len()).to_equal(32)
+            case Err(_): expect(false).to_be(true)
+        match quic_extract_ed25519_seed(_pkcs8_wrap(_leaf_seed())):
+            case Ok(s): expect(s.len()).to_equal(32)
+            case Err(_): expect(false).to_be(true)
+        var zeros: [u8] = []
+        var zi: i64 = 0
+        while zi < 32:
+            zeros.push(0u8)
+            zi = zi + 1
+        match quic_extract_ed25519_seed(zeros):
+            case Ok(_): expect(false).to_be(true)
+            case Err(_): expect(true).to_be(true)
+
+    it "verifies valid Ed25519 chain and rejects wrong host, expired, and untrusted CA":
+        val fx = quic_build_ed25519_cert_fixture(_ca_seed(), _leaf_seed(), "localhost", _nb(), _na())
+        val other_fx = quic_build_ed25519_cert_fixture(_other_seed(), _leaf_seed(), "localhost", _nb(), _na())
+        val expired_fx = quic_build_ed25519_cert_fixture(_ca_seed(), _leaf_seed(), "localhost", QuicUnixTime(seconds: 1600000000), QuicUnixTime(seconds: 1700000000))
+        match quic_verify_peer_cert_chain([fx[0]], [fx[1]], "localhost", _now()):
+            case Verified(pk): expect(pk.len()).to_equal(32)
+            case Rejected(_): expect(false).to_be(true)
+        match quic_verify_peer_cert_chain([fx[0]], [fx[1]], "evil.example", _now()):
+            case Rejected(_): expect(true).to_be(true)
+            case Verified(_): expect(false).to_be(true)
+        match quic_verify_peer_cert_chain([fx[0]], [other_fx[1]], "localhost", _now()):
+            case Rejected(_): expect(true).to_be(true)
+            case Verified(_): expect(false).to_be(true)
+        match quic_verify_peer_cert_chain([expired_fx[0]], [expired_fx[1]], "localhost", _now()):
+            case Rejected(_): expect(true).to_be(true)
+            case Verified(_): expect(false).to_be(true)
+
+describe "QUIC TLS 1.3 full wire handshake":
+    it "completes 1200B Initial + Handshake + Finished + protected 1-RTT stream exchange":
+        val fx = quic_build_ed25519_cert_fixture(_ca_seed(), _leaf_seed(), "localhost", _nb(), _na())
+        var (cli, srv) = _make_pair("localhost", [fx[1]], [fx[0]], _pkcs8_wrap(_leaf_seed()))
+        val ch_acts = cli.start_handshake()
+        expect(ch_acts.len()).to_equal(1)
+        var ch_pkt: [u8] = []
+        match ch_acts[0]:
+            case SendPacket(d, _): ch_pkt = d
+            case _: expect(false).to_be(true)
+        expect(ch_pkt.len()).to_equal(1200)
+        srv.on_packet_at(ch_pkt, 1000)
+        val srv_flight = srv.take_outgoing_packets()
+        expect(srv_flight.len()).to_equal(2)
+        expect(srv.crypto.client_handshake_keys.is_some()).to_be(true)
+        expect(srv.crypto.server_app_keys.is_none()).to_be(true)
+        expect(srv.is_connected()).to_be(false)
+        cli.on_packet_at(srv_flight[0], 1010)
+        expect(cli.crypto.server_handshake_keys.is_some()).to_be(true)
+        expect(cli.crypto.client_app_keys.is_none()).to_be(true)
+        cli.on_packet_at(srv_flight[1], 1020)
+        expect(cli.is_connected()).to_be(true)
+        expect(cli.crypto.client_app_keys.is_some()).to_be(true)
+        val cli_fin = cli.take_outgoing_packets()
+        expect(cli_fin.len()).to_equal(1)
+        srv.on_packet_at(cli_fin[0], 1030)
+        expect(srv.is_connected()).to_be(true)
+        expect(srv.handshake_done_sent).to_be(true)
+        val srv_done = srv.take_outgoing_packets()
+        expect(srv_done.len()).to_equal(1)
+        cli.on_packet_at(srv_done[0], 1040)
+        expect(cli.handshake_done_recv).to_be(true)
+        val app_pkt = cli.send_stream_bytes(0, [0x68u8, 0x69u8, 0x21u8], true)
+        expect(app_pkt.len() > 0).to_be(true)
+        val s_acts = srv.on_packet_at(app_pkt, 1050)
+        var got_bytes: [u8] = []
+        var ai: i64 = 0
+        while ai < s_acts.len():
+            match s_acts[ai]:
+                case StreamData(_, d): got_bytes = d
+                case _: pass
+            ai = ai + 1
+        expect(got_bytes.len()).to_equal(3)
+        expect(got_bytes[0]).to_equal(0x68u8)
+        expect(got_bytes[2]).to_equal(0x21u8)
+
+    it "rejects tampered Initial/Handshake packets and closes on idle timeout":
+        val fx = quic_build_ed25519_cert_fixture(_ca_seed(), _leaf_seed(), "localhost", _nb(), _na())
+        var (cli, srv) = _make_pair("localhost", [fx[1]], [fx[0]], _leaf_seed())
+        val ch_acts = cli.start_handshake()
+        var ch_pkt: [u8] = []
+        match ch_acts[0]:
+            case SendPacket(d, _): ch_pkt = d
+            case _: expect(false).to_be(true)
+        srv.on_packet_at(_flip_byte(ch_pkt, ch_pkt.len() - 1), 1000)
+        expect(srv.take_outgoing_packets().len()).to_equal(0)
+        expect(srv.is_connected()).to_be(false)
+        srv.on_packet_at(ch_pkt, 1000)
+        expect(srv.remaining_timeout_ms(1000)).to_equal(30000)
+        expect(srv.check_idle_timeout(31001)).to_be(true)
+        expect(srv.is_closed()).to_be(true)
+
+    it "rejects hostname mismatch, RFC 8446 downgrade sentinel, CV tamper, and Finished tamper":
+        val fx = quic_build_ed25519_cert_fixture(_ca_seed(), _leaf_seed(), "localhost", _nb(), _na())
+        var (bad_cli, bad_srv) = _make_pair("wrong.example", [fx[1]], [fx[0]], _leaf_seed())
+        var bad_ch: [u8] = []
+        match bad_cli.start_handshake()[0]:
+            case SendPacket(d, _): bad_ch = d
+            case _: expect(false).to_be(true)
+        bad_srv.on_packet_at(bad_ch, 1000)
+        val bf = bad_srv.take_outgoing_packets()
+        bad_cli.on_packet_at(bf[0], 1010)
+        bad_cli.on_packet_at(bf[1], 1020)
+        expect(bad_cli.is_closed()).to_be(true)
+        expect(bad_cli.crypto.client_app_keys.is_none()).to_be(true)
+
+        # Direct TLS state machine tests (isolated fresh machine per negative case!)
+        val (c_cfg, s_cfg) = _neg_handshake_fixture(fx)
+        val sent: [u8] = [0x44u8, 0x4fu8, 0x57u8, 0x4eu8, 0x47u8, 0x52u8, 0x44u8, 0x01u8]
+
+        # 1. Downgrade sentinel DOWNGRD\x01 in ServerHello.random[24..32]
+        val (cm_a, cs_a) = quic_tls13_client_start(c_cfg)
+        var sm_a = cm_a
+        match quic_tls13_server_new(s_cfg):
+            case Ok(s): sm_a = s
+            case Err(_): expect(false).to_be(true)
+        val ch_a = cs_a.outbound[0].raw_msg
+        val (_sm_a1, ss_a) = quic_tls13_on_handshake_msg(sm_a, QuicEncryptionLevel.Initial, 1, _body_of(ch_a), ch_a)
+        var dg_sh = _clone_bytes(ss_a.outbound[0].raw_msg)
+        var di: i64 = 0
+        while di < 8:
+            dg_sh[30 + di] = sent[di]
+            di = di + 1
+        val (_cm_dg, dg_step) = quic_tls13_on_handshake_msg(cm_a, QuicEncryptionLevel.Initial, 2, _body_of(dg_sh), dg_sh)
+        expect(dg_step.error).to_contain("downgrade sentinel")
+
+        # 2. Out-of-level rejection (ServerHello fed at Handshake level)
+        val (cm_b, cs_b) = quic_tls13_client_start(c_cfg)
+        var sm_b = cm_b
+        match quic_tls13_server_new(s_cfg):
+            case Ok(s): sm_b = s
+            case Err(_): expect(false).to_be(true)
+        val ch_b = cs_b.outbound[0].raw_msg
+        val (_sm_b1, ss_b) = quic_tls13_on_handshake_msg(sm_b, QuicEncryptionLevel.Initial, 1, _body_of(ch_b), ch_b)
+        val sh_b = ss_b.outbound[0].raw_msg
+        val (_cm_lvl, lvl_step) = quic_tls13_on_handshake_msg(cm_b, QuicEncryptionLevel.Handshake, 2, _body_of(sh_b), sh_b)
+        expect(lvl_step.error).to_contain("expected Initial ServerHello")
+
+        # 3. CertificateVerify 1-byte tamper
+        val (cm_c0, cs_c) = quic_tls13_client_start(c_cfg)
+        var sm_c = cm_c0
+        match quic_tls13_server_new(s_cfg):
+            case Ok(s): sm_c = s
+            case Err(_): expect(false).to_be(true)
+        val ch_c = cs_c.outbound[0].raw_msg
+        val (_sm_c1, ss_c) = quic_tls13_on_handshake_msg(sm_c, QuicEncryptionLevel.Initial, 1, _body_of(ch_c), ch_c)
+        val (cm_c1, _) = quic_tls13_on_handshake_msg(cm_c0, QuicEncryptionLevel.Initial, 2, _body_of(ss_c.outbound[0].raw_msg), ss_c.outbound[0].raw_msg)
+        val (cm_c2, _) = quic_tls13_on_handshake_msg(cm_c1, QuicEncryptionLevel.Handshake, 8, _body_of(ss_c.outbound[1].raw_msg), ss_c.outbound[1].raw_msg)
+        val (cm_c3, _) = quic_tls13_on_handshake_msg(cm_c2, QuicEncryptionLevel.Handshake, 11, _body_of(ss_c.outbound[2].raw_msg), ss_c.outbound[2].raw_msg)
+        val bad_cv = _flip_byte(ss_c.outbound[3].raw_msg, ss_c.outbound[3].raw_msg.len() - 1)
+        val (_cm_bcv, bcv_step) = quic_tls13_on_handshake_msg(cm_c3, QuicEncryptionLevel.Handshake, 15, _body_of(bad_cv), bad_cv)
+        expect(bcv_step.error).to_contain("CertificateVerify Ed25519 signature invalid")
+        expect(bcv_step.install_app_keys).to_be(false)
+
+        # 4. Finished 1-byte tamper
+        val (cm_d0, cs_d) = quic_tls13_client_start(c_cfg)
+        var sm_d = cm_d0
+        match quic_tls13_server_new(s_cfg):
+            case Ok(s): sm_d = s
+            case Err(_): expect(false).to_be(true)
+        val ch_d = cs_d.outbound[0].raw_msg
+        val (_sm_d1, ss_d) = quic_tls13_on_handshake_msg(sm_d, QuicEncryptionLevel.Initial, 1, _body_of(ch_d), ch_d)
+        val (cm_d1, _) = quic_tls13_on_handshake_msg(cm_d0, QuicEncryptionLevel.Initial, 2, _body_of(ss_d.outbound[0].raw_msg), ss_d.outbound[0].raw_msg)
+        val (cm_d2, _) = quic_tls13_on_handshake_msg(cm_d1, QuicEncryptionLevel.Handshake, 8, _body_of(ss_d.outbound[1].raw_msg), ss_d.outbound[1].raw_msg)
+        val (cm_d3, _) = quic_tls13_on_handshake_msg(cm_d2, QuicEncryptionLevel.Handshake, 11, _body_of(ss_d.outbound[2].raw_msg), ss_d.outbound[2].raw_msg)
+        val (cm_d4, _) = quic_tls13_on_handshake_msg(cm_d3, QuicEncryptionLevel.Handshake, 15, _body_of(ss_d.outbound[3].raw_msg), ss_d.outbound[3].raw_msg)
+        val bad_fin = _flip_byte(ss_d.outbound[4].raw_msg, ss_d.outbound[4].raw_msg.len() - 1)
+        val (_cm_bf, bf_step) = quic_tls13_on_handshake_msg(cm_d4, QuicEncryptionLevel.Handshake, 20, _body_of(bad_fin), bad_fin)
+        expect(bf_step.error).to_contain("Finished verify_data mismatch")
+        expect(bf_step.install_app_keys).to_be(false)
+
+    it "rejects oversized/non-contiguous CRYPTO buffer appends":
+        val r_gap = crypto_buffer_append_checked([1u8, 2u8], [3u8], 4096)
+        expect(r_gap.ok).to_be(false)
+        val r_neg = crypto_buffer_append_checked([], [1u8], -1)
+        expect(r_neg.ok).to_be(false)

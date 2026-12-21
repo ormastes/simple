@@ -1,114 +1,693 @@
-# QUIC Connection — fail-closed pure-Simple compatibility facade
+# QUIC Connection — pure-Simple authenticated TLS 1.3 session facade
 #
-# No native QUIC provider is admitted. All mutable state is passed and returned
-# by value so callers can retain the public shape without hidden side-effects.
-# A future provider must introduce a typed, reviewed SFFI contract rather than
-# restoring the removed raw-handle declarations.
-#
-# RFC 9000 defaults (quic_config_default):
-#   version          = 1        (RFC 9000)
-#   max_idle_timeout = 30 000 ms
-#   max_streams_bidi = 100
-#   max_streams_uni  = 100
-#   initial_window   = 65 535   (64 KiB)
+# Directly drives quic_tls13 + quic_packet + quic_crypto + quic_stream
+# (without importing io/quic/quic_connection) so there is zero QuicConnection
+# class-name collision on the interpreter or compiler.
+# Zero C FFI / zero extern declarations.
+
+use std.io.quic.quic_packet.{
+    QuicPacketType, QuicUnprotectResult, parse_quic_header,
+    quic_varint_decode, quic_varint_encode,
+    protect_quic_long_packet, protect_quic_short_packet, unprotect_quic_packet
+}
+use std.io.quic.quic_stream.{QuicStream, StreamEvent}
+use std.io.quic.quic_crypto.{
+    QuicCryptoState, QuicEncryptionLevel, QuicPacketKeys,
+    derive_initial_secrets, crypto_buffer_append_checked, extract_raw_handshake_messages
+}
+use std.io.quic.quic_cert_verify.{QuicUnixTime}
+use std.io.quic.quic_tls13.{
+    QuicTls13Config, QuicTls13Machine, QuicTls13FlightChunk,
+    quic_tls13_client_start, quic_tls13_server_new, quic_tls13_on_handshake_msg
+}
+use std.common.binary_inspect.{hex_to_bytes}
+use std.common.string_core.{text_to_bytes}
+use std.common.encoding.external_text.{bytes_to_text_checked}
+use nogc_async_mut.quic.quic_provider.{quic_provider_check, quic_provider_is_usable}
 
 # ============================================================================
-# Configuration
+# Configuration & public value types
 # ============================================================================
 
 class QuicConfig:
-    """QUIC connection configuration (passed by value)."""
     version: i64
     max_idle_timeout: i64
     max_streams_bidi: i64
     max_streams_uni: i64
     initial_window: i64
-
-pub fn quic_config_default() -> QuicConfig:
-    """Return RFC 9000 default configuration."""
-    QuicConfig {
-        version: 1,
-        max_idle_timeout: 30000,
-        max_streams_bidi: 100,
-        max_streams_uni: 100,
-        initial_window: 65535
-    }
-
-# ============================================================================
-# Named result helpers (avoids anonymous tuple returns)
-# ============================================================================
+    server_name: text
+    alpn: text
+    cert_chain: [[u8]]
+    private_key_der_or_seed: [u8]
+    trust_anchors: [[u8]]
+    now_unix_seconds: i64
 
 class QuicOutgoing:
-    """Result of quic_get_outgoing: updated connection + outgoing data."""
     conn: QuicConnection
     data: text
     data_len: i64
 
+class QuicOutgoingBytes:
+    conn: QuicConnection
+    packets: [[u8]]
+
 class QuicStreamRead:
-    """Result of quic_stream_recv: received data + byte count."""
     data: text
     data_len: i64
 
-# ============================================================================
-# Connection
-# ============================================================================
+class QuicStreamReadBytes:
+    data: [u8]
+    data_len: i64
 
 class QuicConnection:
-    """Opaque QUIC connection handle plus bookkeeping flags."""
     handle: i64
     is_server: bool
     established: bool
     closed: bool
 
-fn _quic_closed_connection(is_server: bool) -> QuicConnection:
-    """Terminal fail-closed connection: no native handle, never usable."""
-    QuicConnection {
-        handle: 0,
-        is_server: is_server,
-        established: false,
-        closed: true
+class QuicStreamEventItem:
+    stream_id: i64
+    data: [u8]
+    closed: bool
+
+pub fn quic_config_default() -> QuicConfig:
+    QuicConfig {
+        version: 1, max_idle_timeout: 30000, max_streams_bidi: 100,
+        max_streams_uni: 100, initial_window: 65535, server_name: "",
+        alpn: "", cert_chain: [], private_key_der_or_seed: [],
+        trust_anchors: [], now_unix_seconds: 0
     }
 
-pub fn quic_connection_is_usable(conn: QuicConnection) -> bool:
-    """Return false while no authenticated native provider is admitted.
+pub fn quic_config_client_tls(server_name: text, alpn: text, trust_anchors: [[u8]], now: QuicUnixTime) -> QuicConfig:
+    QuicConfig {
+        version: 1, max_idle_timeout: 30000, max_streams_bidi: 100,
+        max_streams_uni: 100, initial_window: 65535, server_name: server_name,
+        alpn: alpn, cert_chain: [], private_key_der_or_seed: [],
+        trust_anchors: trust_anchors, now_unix_seconds: now.seconds
+    }
 
-    The argument remains part of the compatibility API. A future typed provider
-    must validate provider admission, handle origin, and lifecycle here.
-    """
-    false
+pub fn quic_config_server_tls(alpn: text, cert_chain: [[u8]], private_key_der_or_seed: [u8], now: QuicUnixTime) -> QuicConfig:
+    QuicConfig {
+        version: 1, max_idle_timeout: 30000, max_streams_bidi: 100,
+        max_streams_uni: 100, initial_window: 65535, server_name: "",
+        alpn: alpn, cert_chain: cert_chain,
+        private_key_der_or_seed: private_key_der_or_seed,
+        trust_anchors: [], now_unix_seconds: now.seconds
+    }
+
+# ============================================================================
+# Live pure-Simple session state (monotonic positive handles >= 1)
+# ============================================================================
+
+class _QuicLiveSess:
+    local_cid: [u8]
+    remote_cid: [u8]
+    is_server: bool
+    established: bool
+    closed: bool
+    handshake_done_sent: bool
+    max_idle_ms: i64
+    idle_deadline_ms: i64
+    crypto: QuicCryptoState
+    tls: QuicTls13Machine?
+    streams: Dict<i64, QuicStream>
+    outgoing: [[u8]]
+    pending_events: [QuicStreamEventItem]
+
+var _QSESS: Dict<i64, _QuicLiveSess> = {}
+var _QNEXT: i64 = 1
+
+fn _qfac_append(mut dst: [u8], src: [u8]):
+    var i: i64 = 0
+    while i < src.len():
+        dst.push(src[i])
+        i = i + 1
+
+fn _qfac_slice(d: [u8], s: i64, n: i64) -> [u8]:
+    var out: [u8] = []
+    if s < 0 or n < 0 or s > d.len() or n > d.len() - s:
+        return out
+    var i: i64 = 0
+    while i < n:
+        out.push(d[s + i])
+        i = i + 1
+    out
+
+fn _qfac_crypto_frame(offset: i64, payload: [u8]) -> [u8]:
+    var out: [u8] = [0x06u8]
+    _qfac_append(out, quic_varint_encode(offset))
+    _qfac_append(out, quic_varint_encode(payload.len()))
+    _qfac_append(out, payload)
+    out
+
+fn _qfac_stream_frame(sid: i64, offset: i64, payload: [u8], fin: bool) -> [u8]:
+    var ft: i64 = 0x0a  # STREAM | LEN
+    if offset > 0:
+        ft = ft | 0x04
+    if fin:
+        ft = ft | 0x01
+    var out: [u8] = [ft as u8]
+    _qfac_append(out, quic_varint_encode(sid))
+    if offset > 0:
+        _qfac_append(out, quic_varint_encode(offset))
+    _qfac_append(out, quic_varint_encode(payload.len()))
+    _qfac_append(out, payload)
+    out
+
+fn _qfac_is_init(l: QuicEncryptionLevel) -> bool:
+    match l:
+        case Initial: true
+        case _: false
+
+fn _qfac_is_hs(l: QuicEncryptionLevel) -> bool:
+    match l:
+        case Handshake: true
+        case _: false
+
+fn _qfac_is_app(l: QuicEncryptionLevel) -> bool:
+    match l:
+        case Application: true
+        case _: false
+
+fn _qfac_closed(is_server: bool) -> QuicConnection:
+    QuicConnection { handle: 0, is_server: is_server, established: false, closed: true }
+
+fn _qfac_decode_cid(scid: text) -> [u8]:
+    if scid.len() == 0 or (scid.len() % 2) != 0 or scid.len() > 40:
+        return []
+    val raw = hex_to_bytes(scid)
+    if raw.len() == 0 or raw.len() > 20:
+        return []
+    var out: [u8] = []
+    var i: i64 = 0
+    while i < raw.len():
+        val b = raw[i]
+        if b < 0 or b > 255:
+            return []
+        out.push(b.to_u8())
+        i = i + 1
+    out
+
+fn _qfac_cancel(mut s: _QuicLiveSess):
+    s.closed = true
+    s.established = false
+    s.streams = {}
+    s.outgoing = []
+    s.tls = None
+    s.crypto.client_handshake_keys = None
+    s.crypto.server_handshake_keys = None
+    s.crypto.client_app_keys = None
+    s.crypto.server_app_keys = None
+
+fn _qfac_emit_flight(mut s: _QuicLiveSess, chunks: [QuicTls13FlightChunk]):
+    var ip: [u8] = []
+    var hp: [u8] = []
+    var i: i64 = 0
+    while i < chunks.len():
+        val ch = chunks[i]
+        if _qfac_is_init(ch.level):
+            _qfac_append(ip, ch.raw_msg)
+        elif _qfac_is_hs(ch.level):
+            _qfac_append(hp, ch.raw_msg)
+        i = i + 1
+    if ip.len() > 0:
+        val tx = if s.is_server: s.crypto.server_initial_keys else: s.crypto.client_initial_keys
+        if tx.is_some():
+            val pkt = protect_quic_long_packet(QuicPacketType.Initial, s.remote_cid, s.local_cid, [], s.crypto.initial_pn, _qfac_crypto_frame(0, ip), tx, if s.is_server: 0 else: 1200)
+            if pkt.len() > 0:
+                s.crypto.initial_pn = s.crypto.initial_pn + 1
+                s.outgoing.push(pkt)
+    if hp.len() > 0:
+        val tx = if s.is_server: s.crypto.server_handshake_keys else: s.crypto.client_handshake_keys
+        if tx.is_some():
+            val pkt = protect_quic_long_packet(QuicPacketType.Handshake, s.remote_cid, s.local_cid, [], s.crypto.handshake_pn, _qfac_crypto_frame(0, hp), tx, 0)
+            if pkt.len() > 0:
+                s.crypto.handshake_pn = s.crypto.handshake_pn + 1
+                s.outgoing.push(pkt)
+
+fn _qfac_proc_crypto(mut s: _QuicLiveSess, level: QuicEncryptionLevel, data: [u8], off: i64):
+    val res = if _qfac_is_init(level):
+        crypto_buffer_append_checked(s.crypto.initial_crypto_buf, data, off)
+    else:
+        crypto_buffer_append_checked(s.crypto.handshake_crypto_buf, data, off)
+    if not res.ok:
+        _qfac_cancel(s)
+        return
+    var consumed: i64 = 0
+    if _qfac_is_init(level):
+        s.crypto.initial_crypto_buf = res.buf
+        consumed = s.crypto.initial_crypto_consumed
+    else:
+        s.crypto.handshake_crypto_buf = res.buf
+        consumed = s.crypto.handshake_crypto_consumed
+    val ext = extract_raw_handshake_messages(res.buf, consumed)
+    if ext.error.len() > 0:
+        _qfac_cancel(s)
+        return
+    if _qfac_is_init(level):
+        s.crypto.initial_crypto_consumed = ext.new_pos
+    else:
+        s.crypto.handshake_crypto_consumed = ext.new_pos
+    var i: i64 = 0
+    while i < ext.messages.len():
+        val msg = ext.messages[i]
+        if s.tls.is_some():
+            val (nm, step) = quic_tls13_on_handshake_msg(s.tls, level, msg.msg_type, msg.body, msg.raw)
+            s.tls = nm
+            s.crypto.tls_state = nm.tls_state
+            if step.error.len() > 0:
+                _qfac_cancel(s)
+                return
+            if step.install_handshake_keys:
+                s.crypto.client_handshake_keys = step.client_hs_keys
+                s.crypto.server_handshake_keys = step.server_hs_keys
+            if step.outbound.len() > 0:
+                _qfac_emit_flight(s, step.outbound)
+            if step.install_app_keys:
+                s.crypto.client_app_keys = step.client_app_keys
+                s.crypto.server_app_keys = step.server_app_keys
+            if step.handshake_complete:
+                s.established = true
+                if s.is_server and not s.handshake_done_sent and s.crypto.server_app_keys.is_some():
+                    val dp = protect_quic_short_packet(s.remote_cid, s.crypto.app_pn, [0x1eu8], s.crypto.server_app_keys)
+                    if dp.len() > 0:
+                        s.crypto.app_pn = s.crypto.app_pn + 1
+                        s.handshake_done_sent = true
+                        s.outgoing.push(dp)
+        i = i + 1
+
+fn _qfac_feed_sess(mut s: _QuicLiveSess, data: [u8]):
+    if s.closed or data.len() == 0:
+        return
+    var offset: i64 = 0
+    while offset < data.len():
+        val first = (data[offset] as i64) & 0xff
+        val is_long = (first & 0x80) != 0
+        var level = QuicEncryptionLevel.Application
+        var rx_opt: QuicPacketKeys? = None
+        var lpn: i64 = -1
+        if not is_long:
+            if not s.established:
+                break
+            rx_opt = if s.is_server: s.crypto.client_app_keys else: s.crypto.server_app_keys
+            lpn = s.crypto.app_largest_pn
+        else:
+            val lht = (first >> 4) & 0x03
+            if lht == 0x00:
+                level = QuicEncryptionLevel.Initial
+                if s.is_server and s.crypto.client_initial_keys.is_none():
+                    match parse_quic_header(_qfac_slice(data, offset, data.len() - offset)):
+                        case Ok(h):
+                            val (ck, sk) = derive_initial_secrets(h.dest_conn_id)
+                            s.crypto.client_initial_keys = ck
+                            s.crypto.server_initial_keys = sk
+                            s.local_cid = h.dest_conn_id
+                            s.remote_cid = h.src_conn_id
+                        case Err(_): break
+                rx_opt = if s.is_server: s.crypto.client_initial_keys else: s.crypto.server_initial_keys
+                lpn = s.crypto.initial_largest_pn
+            elif lht == 0x02:
+                level = QuicEncryptionLevel.Handshake
+                rx_opt = if s.is_server: s.crypto.client_handshake_keys else: s.crypto.server_handshake_keys
+                lpn = s.crypto.handshake_largest_pn
+            else:
+                break
+        if rx_opt.is_none():
+            break
+        match unprotect_quic_packet(data, offset, s.local_cid.len(), rx_opt, lpn):
+            case Err(_): break
+            case Ok(pkt):
+                if _qfac_is_init(level):
+                    if pkt.packet_number > s.crypto.initial_largest_pn: s.crypto.initial_largest_pn = pkt.packet_number
+                    if s.remote_cid.len() == 0 and pkt.src_conn_id.len() > 0: s.remote_cid = pkt.src_conn_id
+                    if s.tls.is_some():
+                        var tm = s.tls
+                        if pkt.src_conn_id.len() > 0 and tm.cfg.expected_peer_cid.len() == 0:
+                            tm.cfg.expected_peer_cid = pkt.src_conn_id
+                            s.tls = tm
+                elif _qfac_is_hs(level):
+                    if pkt.packet_number > s.crypto.handshake_largest_pn: s.crypto.handshake_largest_pn = pkt.packet_number
+                else:
+                    if pkt.packet_number > s.crypto.app_largest_pn: s.crypto.app_largest_pn = pkt.packet_number
+                var pos: i64 = 0
+                while pos < pkt.payload.len():
+                    match quic_varint_decode(pkt.payload, pos):
+                        case Err(_): break
+                        case Ok(tr):
+                            val ft = tr.value
+                            pos = pos + tr.consumed
+                            if ft == 0x00 or ft == 0x01 or ft == 0x1e:
+                                pass
+                            elif ft == 0x1c or ft == 0x1d:
+                                _qfac_cancel(s)
+                                break
+                            elif ft == 0x06 and not _qfac_is_app(level):
+                                var coff: i64 = 0
+                                var clen: i64 = 0
+                                match quic_varint_decode(pkt.payload, pos):
+                                    case Ok(r):
+                                        coff = r.value
+                                        pos = pos + r.consumed
+                                    case Err(_): break
+                                match quic_varint_decode(pkt.payload, pos):
+                                    case Ok(r):
+                                        clen = r.value
+                                        pos = pos + r.consumed
+                                    case Err(_): break
+                                if clen < 0 or clen > pkt.payload.len() - pos:
+                                    _qfac_cancel(s)
+                                    break
+                                val cdata = _qfac_slice(pkt.payload, pos, clen)
+                                pos = pos + clen
+                                _qfac_proc_crypto(s, level, cdata, coff)
+                                if s.closed: break
+                            elif ft >= 0x08 and ft <= 0x0f and _qfac_is_app(level) and s.established:
+                                val has_off = (ft & 0x04) != 0
+                                val has_len = (ft & 0x02) != 0
+                                val has_fin = (ft & 0x01) != 0
+                                var sid: i64 = 0
+                                match quic_varint_decode(pkt.payload, pos):
+                                    case Ok(r):
+                                        sid = r.value
+                                        pos = pos + r.consumed
+                                    case Err(_): break
+                                var soff: i64 = 0
+                                if has_off:
+                                    match quic_varint_decode(pkt.payload, pos):
+                                        case Ok(r):
+                                            soff = r.value
+                                            pos = pos + r.consumed
+                                        case Err(_): break
+                                var flen = pkt.payload.len() - pos
+                                if has_len:
+                                    match quic_varint_decode(pkt.payload, pos):
+                                        case Ok(r):
+                                            flen = r.value
+                                            pos = pos + r.consumed
+                                        case Err(_): break
+                                if flen < 0 or flen > 65536 or flen > pkt.payload.len() - pos:
+                                    break
+                                val fdata = _qfac_slice(pkt.payload, pos, flen)
+                                pos = pos + flen
+                                if not s.streams.contains(sid):
+                                    s.streams[sid] = QuicStream.create(sid, 65536)
+                                var st = s.streams[sid]
+                                st.receive_data(fdata, soff)
+                                var st_closed = false
+                                if has_fin:
+                                    st.apply_event(StreamEvent.RemoteFinished)
+                                    st_closed = st.is_closed()
+                                s.streams[sid] = st
+                                s.pending_events.push(QuicStreamEventItem(stream_id: sid, data: fdata, closed: st_closed))
+                            else:
+                                break
+                if pkt.total_len <= 0 or s.closed:
+                    break
+                offset = offset + pkt.total_len
+
+fn _qfac_sync(h: i64, s: _QuicLiveSess) -> QuicConnection:
+    _QNEXT = _QNEXT + 1
+    _QSESS[h] = s
+    QuicConnection { handle: h, is_server: s.is_server, established: s.established, closed: s.closed }
+
+# ============================================================================
+# Public API (existing signatures preserved)
+# ============================================================================
+
+pub fn quic_connection_is_usable(conn: QuicConnection) -> bool:
+    if not quic_provider_is_usable(quic_provider_check()) or conn.closed or conn.handle <= 0:
+        return false
+    _QSESS.contains(conn.handle) and not _QSESS[conn.handle].closed
 
 pub fn quic_accept(scid: text, config: QuicConfig) -> QuicConnection:
-    """Return a terminal server connection; no native provider is admitted."""
-    _quic_closed_connection(true)
+    if not quic_provider_is_usable(quic_provider_check()):
+        return _qfac_closed(true)
+    val cid = _qfac_decode_cid(scid)
+    if cid.len() == 0 or config.cert_chain.len() == 0 or config.private_key_der_or_seed.len() == 0 or config.now_unix_seconds <= 0:
+        return _qfac_closed(true)
+    val alpn = if config.alpn.len() > 0: config.alpn else: "h3"
+    val tcfg = QuicTls13Config(
+        is_server: true, server_name: "", alpn: alpn,
+        cert_chain: config.cert_chain, private_key_der_or_seed: config.private_key_der_or_seed,
+        trust_anchors: [], now: QuicUnixTime(seconds: config.now_unix_seconds),
+        local_cid: cid, expected_peer_cid: [],
+        max_idle_timeout_ms: if config.max_idle_timeout > 0: config.max_idle_timeout else: 30000,
+        initial_max_data: 1048576, initial_max_stream_data: 262144,
+        initial_max_streams_bidi: 100, initial_max_streams_uni: 100, require_client_cert: false
+    )
+    match quic_tls13_server_new(tcfg):
+        case Err(_): return _qfac_closed(true)
+        case Ok(m):
+            var cs = QuicCryptoState.create()
+            val (ck, sk) = derive_initial_secrets(cid)
+            cs.client_initial_keys = ck
+            cs.server_initial_keys = sk
+            val h = _QNEXT
+            _QNEXT = _QNEXT + 1
+            _QSESS[h] = _QuicLiveSess(
+                local_cid: cid, remote_cid: [], is_server: true, established: false,
+                closed: false, handshake_done_sent: false, max_idle_ms: tcfg.max_idle_timeout_ms,
+                idle_deadline_ms: 0, crypto: cs, tls: m, streams: {}, outgoing: [], pending_events: []
+            )
+            return QuicConnection { handle: h, is_server: true, established: false, closed: false }
 
 pub fn quic_connect(server_name: text, scid: text, config: QuicConfig) -> QuicConnection:
-    """Return a terminal client connection; no native provider is admitted."""
-    _quic_closed_connection(false)
+    if not quic_provider_is_usable(quic_provider_check()):
+        return _qfac_closed(false)
+    val cid = _qfac_decode_cid(scid)
+    val host = if server_name.len() > 0: server_name else: config.server_name
+    if cid.len() == 0 or host.len() == 0 or config.trust_anchors.len() == 0 or config.now_unix_seconds <= 0:
+        return _qfac_closed(false)
+    val alpn = if config.alpn.len() > 0: config.alpn else: "h3"
+    val tcfg = QuicTls13Config(
+        is_server: false, server_name: host, alpn: alpn, cert_chain: [],
+        private_key_der_or_seed: [], trust_anchors: config.trust_anchors,
+        now: QuicUnixTime(seconds: config.now_unix_seconds), local_cid: cid, expected_peer_cid: [],
+        max_idle_timeout_ms: if config.max_idle_timeout > 0: config.max_idle_timeout else: 30000,
+        initial_max_data: 1048576, initial_max_stream_data: 262144,
+        initial_max_streams_bidi: 100, initial_max_streams_uni: 100, require_client_cert: false
+    )
+    val (m, step) = quic_tls13_client_start(tcfg)
+    if step.error.len() > 0:
+        return _qfac_closed(false)
+    var cs = QuicCryptoState.create()
+    val (ck, sk) = derive_initial_secrets(cid)
+    cs.client_initial_keys = ck
+    cs.server_initial_keys = sk
+    var s = _QuicLiveSess(
+        local_cid: cid, remote_cid: cid, is_server: false, established: false,
+        closed: false, handshake_done_sent: false, max_idle_ms: tcfg.max_idle_timeout_ms,
+        idle_deadline_ms: 0, crypto: cs, tls: m, streams: {}, outgoing: [], pending_events: []
+    )
+    _qfac_emit_flight(s, step.outbound)
+    val h = _QNEXT
+    _QNEXT = _QNEXT + 1
+    _QSESS[h] = s
+    QuicConnection { handle: h, is_server: false, established: false, closed: false }
 
+pub fn quic_feed_udp_bytes(conn: QuicConnection, data: [u8]) -> QuicConnection:
+    if not quic_connection_is_usable(conn):
+        return _qfac_closed(conn.is_server)
+    var s = _QSESS[conn.handle]
+    _qfac_feed_sess(s, data)
+    _qfac_sync(conn.handle, s)
+
+@allow(primitive_api)
 pub fn quic_feed_udp(conn: QuicConnection, data: text, len: i64) -> QuicConnection:
-    """Reject input by returning a terminal connection without native I/O."""
-    _quic_closed_connection(conn.is_server)
+    if len <= 0 or not quic_connection_is_usable(conn):
+        return _qfac_closed(conn.is_server)
+    quic_feed_udp_bytes(conn, text_to_bytes(data))
+
+pub fn quic_get_outgoing_bytes(conn: QuicConnection) -> QuicOutgoingBytes:
+    if not quic_connection_is_usable(conn):
+        return QuicOutgoingBytes { conn: _qfac_closed(conn.is_server), packets: [] }
+    var s = _QSESS[conn.handle]
+    val pkts = s.outgoing
+    s.outgoing = []
+    QuicOutgoingBytes { conn: _qfac_sync(conn.handle, s), packets: pkts }
 
 pub fn quic_get_outgoing(conn: QuicConnection) -> QuicOutgoing:
-    """Return no output while the connection provider is unavailable."""
-    QuicOutgoing { conn: conn, data: "", data_len: 0 }
+    val res = quic_get_outgoing_bytes(conn)
+    if res.packets.len() == 0:
+        return QuicOutgoing { conn: res.conn, data: "", data_len: 0 }
+    val first = res.packets[0]
+    val txt = match bytes_to_text_checked(first):
+        case Ok(t): t
+        case Err(_): ""
+    QuicOutgoing { conn: res.conn, data: txt, data_len: first.len() }
 
+pub fn quic_take_stream_events(conn: QuicConnection) -> (QuicConnection, [QuicStreamEventItem]):
+    if not quic_connection_is_usable(conn):
+        return (_qfac_closed(conn.is_server), [])
+    var s = _QSESS[conn.handle]
+    val evs = s.pending_events
+    s.pending_events = []
+    (_qfac_sync(conn.handle, s), evs)
+
+@allow(primitive_api)
+pub fn quic_stream_recv_bytes(conn: QuicConnection, stream_id: i64, buf_size: i64) -> QuicStreamReadBytes:
+    if not quic_connection_is_usable(conn) or buf_size <= 0:
+        return QuicStreamReadBytes { data: [], data_len: 0 }
+    var s = _QSESS[conn.handle]
+    if not s.established or not s.streams.contains(stream_id):
+        return QuicStreamReadBytes { data: [], data_len: 0 }
+    var st = s.streams[stream_id]
+    val avail = st.recv_buffer.len()
+    val take = if buf_size < avail: buf_size else: avail
+    var out: [u8] = []
+    var rem: [u8] = []
+    var i: i64 = 0
+    while i < avail:
+        if i < take: out.push(st.recv_buffer[i])
+        else: rem.push(st.recv_buffer[i])
+        i = i + 1
+    st.recv_buffer = rem
+    s.streams[stream_id] = st
+    _QSESS[conn.handle] = s
+    QuicStreamReadBytes { data: out, data_len: out.len() }
+
+@allow(primitive_api)
 pub fn quic_stream_recv(conn: QuicConnection, stream_id: i64, buf_size: i64) -> QuicStreamRead:
-    """Return no stream data while the provider is unavailable."""
-    QuicStreamRead { data: "", data_len: 0 }
+    val r = quic_stream_recv_bytes(conn, stream_id, buf_size)
+    if r.data_len == 0:
+        return QuicStreamRead { data: "", data_len: 0 }
+    val txt = match bytes_to_text_checked(r.data):
+        case Ok(t): t
+        case Err(_): ""
+    QuicStreamRead { data: txt, data_len: r.data_len }
 
+@allow(primitive_api)
+pub fn quic_stream_send_bytes(conn: QuicConnection, stream_id: i64, data: [u8], fin: bool) -> i64:
+    if not quic_connection_is_usable(conn):
+        return -1
+    var s = _QSESS[conn.handle]
+    if not s.established:
+        return -1
+    val tx = if s.is_server: s.crypto.server_app_keys else: s.crypto.client_app_keys
+    if tx.is_none():
+        return -1
+    var off: i64 = 0
+    if s.streams.contains(stream_id):
+        var st = s.streams[stream_id]
+        off = st.send_offset
+        st.send_offset = st.send_offset + data.len()
+        if fin: st.apply_event(StreamEvent.LocalFinished)
+        s.streams[stream_id] = st
+    else:
+        var st = QuicStream.create(stream_id, 65536)
+        st.send_offset = data.len()
+        if fin: st.apply_event(StreamEvent.LocalFinished)
+        s.streams[stream_id] = st
+    val pkt = protect_quic_short_packet(s.remote_cid, s.crypto.app_pn, _qfac_stream_frame(stream_id, off, data, fin), tx)
+    if pkt.len() == 0:
+        return -1
+    s.crypto.app_pn = s.crypto.app_pn + 1
+    s.outgoing.push(pkt)
+    _QSESS[conn.handle] = s
+    data.len()
+
+@allow(primitive_api)
 pub fn quic_stream_send(conn: QuicConnection, stream_id: i64, data: text, fin: bool) -> i64:
-    """Reject stream output while the provider is unavailable."""
-    return -1
+    quic_stream_send_bytes(conn, stream_id, text_to_bytes(data), fin)
 
-pub fn quic_close(conn: QuicConnection, reason: text) -> QuicConnection:
-    """Return a terminal connection without invoking native code."""
-    _quic_closed_connection(conn.is_server)
+pub fn quic_close(conn: QuicConnection, _reason: text) -> QuicConnection:
+    if conn.handle > 0 and _QSESS.contains(conn.handle):
+        var s = _QSESS[conn.handle]
+        _qfac_cancel(s)
+        _QSESS[conn.handle] = s
+    _qfac_closed(conn.is_server)
+
+@allow(primitive_api)
+pub fn quic_check_timeout_at(conn: QuicConnection, now_ms: i64) -> QuicConnection:
+    if not quic_connection_is_usable(conn):
+        return _qfac_closed(conn.is_server)
+    var s = _QSESS[conn.handle]
+    if s.idle_deadline_ms > 0 and now_ms >= s.idle_deadline_ms:
+        _qfac_cancel(s)
+    _qfac_sync(conn.handle, s)
 
 pub fn quic_check_timeout(conn: QuicConnection) -> QuicConnection:
-    """Return a terminal connection; no native timer can be armed."""
-    _quic_closed_connection(conn.is_server)
+    if not quic_connection_is_usable(conn):
+        return _qfac_closed(conn.is_server)
+    conn
+
+@allow(primitive_api)
+pub fn quic_timeout_millis_at(conn: QuicConnection, now_ms: i64) -> i64:
+    if not quic_connection_is_usable(conn):
+        return -1
+    val s = _QSESS[conn.handle]
+    if s.idle_deadline_ms <= 0:
+        return -1
+    val rem = s.idle_deadline_ms - now_ms
+    if rem < 0: 0 else: rem
 
 pub fn quic_timeout_millis(conn: QuicConnection) -> i64:
-    """Return milliseconds until the next QUIC timer fires (-1 = no timer)."""
-    return -1
+    quic_timeout_millis_at(conn, 0)
+
+# Internal handle-typed helpers for H3Server so co-importing io.quic.quic_udp_transport
+# does not trip the seed interpreter's cross-module QuicConnection rename mismatch.
+fn quic_handle_feed(handle: i64, data: [u8]) -> (bool, bool):
+    if handle <= 0 or not _QSESS.contains(handle):
+        return (false, true)
+    var s = _QSESS[handle]
+    if s.closed:
+        return (false, true)
+    _qfac_feed_sess(s, data)
+    _QSESS[handle] = s
+    (s.established, s.closed)
+
+fn quic_handle_take_outgoing(handle: i64) -> [[u8]]:
+    if handle <= 0 or not _QSESS.contains(handle):
+        return []
+    var s = _QSESS[handle]
+    val pkts = s.outgoing
+    s.outgoing = []
+    _QSESS[handle] = s
+    pkts
+
+fn quic_handle_take_events(handle: i64) -> [QuicStreamEventItem]:
+    if handle <= 0 or not _QSESS.contains(handle):
+        return []
+    var s = _QSESS[handle]
+    val evs = s.pending_events
+    s.pending_events = []
+    _QSESS[handle] = s
+    evs
+
+fn quic_handle_send_bytes(handle: i64, stream_id: i64, data: [u8], fin: bool) -> i64:
+    if handle <= 0 or not _QSESS.contains(handle):
+        return -1
+    var s = _QSESS[handle]
+    if s.closed or not s.established:
+        return -1
+    val tx = if s.is_server: s.crypto.server_app_keys else: s.crypto.client_app_keys
+    if tx.is_none():
+        return -1
+    var off: i64 = 0
+    if s.streams.contains(stream_id):
+        var st = s.streams[stream_id]
+        off = st.send_offset
+        st.send_offset = st.send_offset + data.len()
+        if fin: st.apply_event(StreamEvent.LocalFinished)
+        s.streams[stream_id] = st
+    else:
+        var st = QuicStream.create(stream_id, 65536)
+        st.send_offset = data.len()
+        if fin: st.apply_event(StreamEvent.LocalFinished)
+        s.streams[stream_id] = st
+    val pkt = protect_quic_short_packet(s.remote_cid, s.crypto.app_pn, _qfac_stream_frame(stream_id, off, data, fin), tx)
+    if pkt.len() == 0:
+        return -1
+    s.crypto.app_pn = s.crypto.app_pn + 1
+    s.outgoing.push(pkt)
+    _QSESS[handle] = s
+    data.len()
+
+fn quic_handle_close(handle: i64):
+    if handle > 0 and _QSESS.contains(handle):
+        var s = _QSESS[handle]
+        _qfac_cancel(s)
+        _QSESS[handle] = s
+
+export quic_handle_feed, quic_handle_take_outgoing, quic_handle_take_events
+export quic_handle_send_bytes, quic_handle_close

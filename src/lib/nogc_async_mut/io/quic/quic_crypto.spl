@@ -1,27 +1,11 @@
-# QUIC Crypto — Initial Packet Protection & TLS 1.3 Key Schedule
-#
-# Implements QUIC-TLS (RFC 9001) cryptographic operations:
-#   - QUIC Initial salt and secret derivation (RFC 9001 §5.2)
-#   - HKDF-Expand-Label with "tls13 " prefix (RFC 8446 §7.1)
-#   - derive_initial_secrets: client_in / server_in from connection ID
-#   - derive_quic_keys: key / iv / hp from a traffic secret
-#   - QUIC AEAD encrypt/decrypt (AES-128-GCM) for packet payload
-#   - Header protection mask (pure-Simple AES-ECB sample)
-#   - QUIC CRYPTO frame buffer for TLS handshake message reassembly
-#   - TLS 1.3 key schedule advancement (early → handshake → application)
-#
-# Pure Simple implementation using existing crypto primitives:
-#   - std.common.crypto.hkdf  (HKDF-SHA-256)
-#   - std.common.crypto.sha256 (SHA-256)
-#   - std.common.crypto.hmac  (HMAC-SHA-256)
-#   - std.common.crypto.aes_gcm (pure-Simple AES-GCM)
-#
-# Reference: RFC 9001 §5 (QUIC-TLS), RFC 8446 §7.1 (Key Schedule)
+# QUIC Crypto — Initial Packet Protection & TLS 1.3 Key Schedule (RFC 9001 §5, RFC 8446 §7.1)
 
 use std.common.crypto.hkdf.{hkdf_extract_sha256, hkdf_expand_sha256}
 use std.common.crypto.sha256.{sha256_bytes}
 use std.common.crypto.hmac.{hmac_sha256_bytes}
 use std.common.crypto.aes_gcm.{aes128_key_expansion, aes128_encrypt_block, aes128_gcm_encrypt, aes128_gcm_decrypt, AesGcmResult}
+use std.common.binary_inspect.{hex_to_bytes}
+use std.nogc_sync_mut.io.crypto_sffi.{random_hex}
 
 # ============================================================================
 # Constants — RFC 9001 §5.2
@@ -126,10 +110,16 @@ class QuicCryptoState:
     # Current key schedule secrets (for advancing to next level)
     handshake_secret: [u8]
     master_secret: [u8]
+    client_hs_traffic_secret: [u8]
+    server_hs_traffic_secret: [u8]
     # Packet number trackers (per level)
     initial_pn: i64
     handshake_pn: i64
     app_pn: i64
+    # Largest authenticated packet number received (per level, -1 = none)
+    initial_largest_pn: i64
+    handshake_largest_pn: i64
+    app_largest_pn: i64
 
     static fn create() -> QuicCryptoState:
         """Create a new crypto state in initial (pre-handshake) state."""
@@ -147,9 +137,14 @@ class QuicCryptoState:
             handshake_crypto_consumed: 0,
             handshake_secret: [],
             master_secret: [],
+            client_hs_traffic_secret: [],
+            server_hs_traffic_secret: [],
             initial_pn: 0,
             handshake_pn: 0,
-            app_pn: 0
+            app_pn: 0,
+            initial_largest_pn: -1,
+            handshake_largest_pn: -1,
+            app_largest_pn: -1
         )
 
 # ============================================================================
@@ -163,18 +158,7 @@ class QuicCryptoState:
 # ============================================================================
 
 fn quic_hkdf_expand_label(secret: [u8], label: text, ctx: [u8], length: i64) -> [u8]:
-    """HKDF-Expand-Label per RFC 8446 §7.1 with 'tls13 ' prefix.
-
-    Builds the HkdfLabel struct as the info parameter for HKDF-Expand:
-      length(2) || label_len(1) || "tls13 " || label || ctx_len(1) || ctx
-
-    Parameters:
-        secret: PRK (32 bytes for SHA-256)
-        label: ASCII label WITHOUT the "tls13 " prefix
-        ctx: context hash (may be empty)
-        length: desired output bytes
-    Returns: length-byte OKM
-    """
+    """HKDF-Expand-Label per RFC 8446 §7.1 with 'tls13 ' prefix."""
     val prefix = "tls13 "
     val full_label_len = prefix.len() + label.len()
 
@@ -445,6 +429,62 @@ fn quic_aead_decrypt(keys: QuicPacketKeys, pn: i64, header: [u8], ciphertext: [u
         case Ok(data): _bytes_to_hex_u8(data)
         case Err(e): ""
 
+fn quic_aead_seal_bytes(keys: QuicPacketKeys, pn: i64, header: [u8], payload: [u8]) -> [u8]:
+    """Binary AES-128-GCM seal returning ciphertext || 16-byte tag."""
+    if keys.aead_key.len() != AES_128_KEY_LEN or keys.iv.len() != QUIC_IV_LEN:
+        return []
+    val nonce = quic_compute_nonce(keys.iv, pn)
+    aes128_gcm_encrypt(keys.aead_key, nonce, payload, header)
+
+fn quic_aead_open_bytes(keys: QuicPacketKeys, pn: i64, header: [u8], ciphertext: [u8]) -> Result<[u8], text>:
+    """Binary AES-128-GCM open with fail-closed key/nonce/tag checks."""
+    if keys.aead_key.len() != AES_128_KEY_LEN or keys.iv.len() != QUIC_IV_LEN:
+        return Err("invalid AEAD key or IV length")
+    val n = ciphertext.len()
+    if n < QUIC_AEAD_TAG_LEN:
+        return Err("ciphertext shorter than AEAD tag")
+    var ct: [u8] = []
+    var tag: [u8] = []
+    var i: i64 = 0
+    while i < n:
+        if i < n - QUIC_AEAD_TAG_LEN:
+            ct.push(ciphertext[i])
+        else:
+            tag.push(ciphertext[i])
+        i = i + 1
+    val nonce = quic_compute_nonce(keys.iv, pn)
+    match aes128_gcm_decrypt(keys.aead_key, nonce, ct, header, tag):
+        case Ok(data): Ok(data)
+        case Err(e): Err(e)
+
+fn quic_csprng_bytes(length: i64) -> [u8]:
+    """Draw exact-length nonzero CSPRNG bytes via checked random_hex."""
+    if length <= 0 or length > 256:
+        return []
+    val hex_opt = random_hex(length)
+    if hex_opt.is_none():
+        return []
+    val hex_str = hex_opt ?? ""
+    if hex_str.len() != length * 2:
+        return []
+    val decoded = hex_to_bytes(hex_str)
+    if decoded.len() != length:
+        return []
+    var out: [u8] = []
+    var any_nz = false
+    var i: i64 = 0
+    while i < length:
+        val b = decoded[i]
+        if b < 0 or b > 255:
+            return []
+        if b != 0:
+            any_nz = true
+        out.push(b.to_u8())
+        i = i + 1
+    if not any_nz:
+        return []
+    out
+
 # ============================================================================
 # Header Protection — RFC 9001 §5.4
 #
@@ -549,6 +589,31 @@ fn crypto_buffer_append(mut buf: [u8], data: [u8], offset: i64) -> [u8]:
         di = di + 1
     return buf
 
+class QuicCryptoBufResult:
+    """Checked result of contiguous CRYPTO buffer append."""
+    buf: [u8]
+    ok: bool
+    error: text
+
+fn crypto_buffer_append_checked(buf: [u8], data: [u8], offset: i64) -> QuicCryptoBufResult:
+    """Fail-closed contiguous CRYPTO append rejecting gaps, overlaps, overflow."""
+    if offset < 0:
+        return QuicCryptoBufResult(buf: buf, ok: false, error: "crypto offset negative")
+    if offset != buf.len():
+        return QuicCryptoBufResult(buf: buf, ok: false, error: "crypto offset non-contiguous")
+    if data.len() > QUIC_MAX_CRYPTO_BUFFER - buf.len():
+        return QuicCryptoBufResult(buf: buf, ok: false, error: "crypto buffer exceeds limit")
+    var out: [u8] = []
+    var i: i64 = 0
+    while i < buf.len():
+        out.push(buf[i])
+        i = i + 1
+    var di: i64 = 0
+    while di < data.len():
+        out.push(data[di])
+        di = di + 1
+    QuicCryptoBufResult(buf: out, ok: true, error: "")
+
 # ============================================================================
 # TLS 1.3 Handshake Message Parsing — minimal for QUIC dispatch
 # ============================================================================
@@ -633,6 +698,46 @@ fn extract_handshake_messages(buf: [u8], start_pos: i64) -> ([QuicCryptoEvent], 
 
     return (events, pos)
 
+class QuicRawHandshakeMsg:
+    """Complete TLS handshake message carrying body and exact wire bytes."""
+    msg_type: i64
+    body: [u8]
+    raw: [u8]
+
+class QuicRawExtractResult:
+    """Extracted raw handshake messages plus updated consumed offset or error."""
+    messages: [QuicRawHandshakeMsg]
+    new_pos: i64
+    error: text
+
+fn extract_raw_handshake_messages(buf: [u8], start_pos: i64) -> QuicRawExtractResult:
+    """Extract complete TLS handshake messages preserving exact wire bytes."""
+    var msgs: [QuicRawHandshakeMsg] = []
+    var pos = start_pos
+    if pos < 0:
+        return QuicRawExtractResult(messages: msgs, new_pos: start_pos, error: "negative start offset")
+    while pos + 4 <= buf.len():
+        val (msg_type, msg_len, hdr_end) = parse_tls_handshake_header(buf, pos)
+        if msg_type == 0 or msg_len < 0 or msg_len > QUIC_MAX_CRYPTO_BUFFER:
+            return QuicRawExtractResult(messages: msgs, new_pos: pos, error: "invalid TLS handshake header")
+        if msg_len > buf.len() - hdr_end:
+            break
+        var body: [u8] = []
+        var raw: [u8] = []
+        var hi: i64 = 0
+        while hi < 4:
+            raw.push(buf[pos + hi])
+            hi = hi + 1
+        var bi: i64 = 0
+        while bi < msg_len:
+            val b = buf[hdr_end + bi]
+            body.push(b)
+            raw.push(b)
+            bi = bi + 1
+        msgs.push(QuicRawHandshakeMsg(msg_type: msg_type, body: body, raw: raw))
+        pos = hdr_end + msg_len
+    QuicRawExtractResult(messages: msgs, new_pos: pos, error: "")
+
 # ============================================================================
 # Internal helpers
 # ============================================================================
@@ -641,97 +746,42 @@ fn _zeros_u8(n: i64) -> [u8]:
     """Return an n-element [u8] array of zeros."""
     var out: [u8] = []
     var i = 0
-    loop:
-        if i >= n:
-            break
+    while i < n:
         out.push(0u8)
         i = i + 1
     return out
 
 fn _char_code_at(s: text, idx: i64) -> i64:
-    """Get the byte value of the character at index idx in text s.
-
-    Uses ASCII code points. Simple text is UTF-8, but HKDF labels
-    are always ASCII so single-byte indexing is safe.
-    """
+    """ASCII code point for HKDF labels."""
     val c = s[idx]
-    if c == "a": return 0x61
-    if c == "b": return 0x62
-    if c == "c": return 0x63
-    if c == "d": return 0x64
-    if c == "e": return 0x65
-    if c == "f": return 0x66
-    if c == "g": return 0x67
-    if c == "h": return 0x68
-    if c == "i": return 0x69
-    if c == "j": return 0x6a
-    if c == "k": return 0x6b
-    if c == "l": return 0x6c
-    if c == "m": return 0x6d
-    if c == "n": return 0x6e
-    if c == "o": return 0x6f
-    if c == "p": return 0x70
-    if c == "q": return 0x71
-    if c == "r": return 0x72
-    if c == "s": return 0x73
-    if c == "t": return 0x74
-    if c == "u": return 0x75
-    if c == "v": return 0x76
-    if c == "w": return 0x77
-    if c == "x": return 0x78
-    if c == "y": return 0x79
-    if c == "z": return 0x7a
-    if c == "A": return 0x41
-    if c == "B": return 0x42
-    if c == "C": return 0x43
-    if c == "D": return 0x44
-    if c == "E": return 0x45
-    if c == "F": return 0x46
-    if c == "0": return 0x30
-    if c == "1": return 0x31
-    if c == "2": return 0x32
-    if c == "3": return 0x33
-    if c == "4": return 0x34
-    if c == "5": return 0x35
-    if c == "6": return 0x36
-    if c == "7": return 0x37
-    if c == "8": return 0x38
-    if c == "9": return 0x39
-    if c == " ": return 0x20
-    if c == "_": return 0x5f
-    if c == "-": return 0x2d
-    if c == ".": return 0x2e
-    return 0x3f  # '?' for unknown
+    val tbl = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+    var i: i64 = 0
+    while i < tbl.len():
+        if tbl[i] == c:
+            return 32 + i
+        i = i + 1
+    return 0x3f
 
 fn _hex_nibble(v: i64) -> text:
-    """Single nibble (0-15) to hex char."""
-    if v < 10:
-        return "{v}"
-    if v == 10: return "a"
-    if v == 11: return "b"
-    if v == 12: return "c"
-    if v == 13: return "d"
-    if v == 14: return "e"
-    return "f"
+    "0123456789abcdef"[v & 0x0f]
 
 fn _bytes_to_hex_u8(data: [u8]) -> text:
-    """Convert [u8] byte list to hex string."""
     var out = ""
     var i = 0
-    loop:
-        if i >= data.len():
-            break
+    while i < data.len():
         val b = data[i]
         out = out + _hex_nibble((b >> 4) & 0x0f) + _hex_nibble(b & 0x0f)
         i = i + 1
     return out
 
 export QUIC_INITIAL_SALT_V1, SHA256_HASH_LEN, AES_128_KEY_LEN, QUIC_IV_LEN, QUIC_HP_KEY_LEN, QUIC_AEAD_TAG_LEN, QUIC_MAX_CRYPTO_BUFFER
-export QuicPacketKeys, QuicCryptoState
+export QuicEncryptionLevel, QuicTlsState, QuicPacketKeys, QuicCryptoState
+export QuicCryptoBufResult, QuicRawHandshakeMsg, QuicRawExtractResult
 export quic_hkdf_expand_label, derive_initial_secret, derive_initial_secrets, derive_quic_keys
 export derive_secret, derive_early_secret, derive_handshake_secrets, derive_application_secrets
 export quic_compute_nonce, quic_aead_encrypt, quic_aead_decrypt
-export quic_header_protect_mask, quic_apply_header_protection, crypto_buffer_append
+export quic_aead_seal_bytes, quic_aead_open_bytes, quic_csprng_bytes
+export quic_header_protect_mask, quic_apply_header_protection, crypto_buffer_append, crypto_buffer_append_checked
 export TLS_HS_CLIENT_HELLO, TLS_HS_SERVER_HELLO, TLS_HS_ENCRYPTED_EXTENSIONS
 export TLS_HS_CERTIFICATE, TLS_HS_CERTIFICATE_VERIFY, TLS_HS_FINISHED
-export parse_tls_handshake_header, extract_handshake_messages
+export parse_tls_handshake_header, extract_handshake_messages, extract_raw_handshake_messages
