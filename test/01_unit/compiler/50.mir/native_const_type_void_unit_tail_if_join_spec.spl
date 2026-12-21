@@ -19,26 +19,30 @@ use std.io_runtime.{file_read}
 use compiler.frontend.frontend.{parse_full_frontend}
 use compiler.frontend.parser_types.{Module}
 use compiler.common.config.{Logger}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.common.diagnostics.span.{Span}
 use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_definitions.*
 use compiler.hir.hir_lowering.types.{hirlowering_for_module}
 use compiler.hir.hir_lowering.items.*
 use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
 use compiler.hir.hir_types.*
 use compiler.mir.mir.*
 use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir.mir_lowering_stmts.*
 use compiler.mir._MirLowering.module_lowering.*
 use compiler.mir_opt.var_reassign_ssa.{ssa_alloca_transform_blocks}
 use compiler.backend.mir_to_llvm.{MirToLlvm}
 use compiler.backend.backend.backend_types.{CodegenTarget}
 
-val data_source = "pub fn spawn(s: text) -> i64:\n    s.len()\n"
+val data_source = "pub fn spawn(s: text) -> i64:\n    s.len()\n\npub fn finish(outcome: text) -> bool:\n    outcome == \"mir-complete\"\n"
 
 var last_void_word_defs = 0
 var last_fn_found = false
 var last_call_count = 0
 var last_value_ret_count = 0
 
-fn lower_errors(body: text) -> text:
+fn lower_errors(body: text, check_llvm: bool = false) -> text:
     val consumer_source = "use lib.data.*\n\n" + body
     val log = Logger(level: 0)
     val data_ast = parse_full_frontend(data_source, "lib/data.spl", "lib.data", log)
@@ -93,6 +97,10 @@ fn lower_errors(body: text) -> text:
         out = out + "hir: " + e.message + "\n"
     for e in mir_lowering.errors:
         out = out + "mir: " + e.message + "\n"
+    if check_llvm and out == "":
+        val ir = MirToLlvm.create("app.main", CodegenTarget.X86_64, nil).translate_module(_mir)
+        expect(ir).to_contain("ret void")
+        expect(ir.contains("E-BACKEND-LLVM-CONST-TYPE")).to_equal(false)
     out
 
 fn void_word_defs(body: text) -> i64:
@@ -101,6 +109,146 @@ fn void_word_defs(body: text) -> i64:
         print("lower errors: " + errors)
         return -1
     last_void_word_defs
+
+fn check_unsettled_text_argument(mixed: bool):
+    val span = Span.empty()
+    val text_type = HirType(kind: HirTypeKind.Str, span: span)
+    val unit_type = HirType(kind: HirTypeKind.Unit, span: span)
+    val bool_type = HirType(kind: HirTypeKind.Bool, span: span)
+    var symbols = SymbolTable.new()
+    val complete = symbols.define("complete", SymbolKind.Parameter, Some(text_type), span, Visibility.Private, false, None)
+    val failed = symbols.define("failed", SymbolKind.Parameter, Some(text_type), span, Visibility.Private, false, None)
+    var lowering = MirLowering.new(symbols)
+    var builder = lowering.builder
+    builder.begin_function(SymbolId(id: 100), "text_argument_probe",
+        MirSignature(params: [], return_type: MirType.unit(), is_variadic: false), span)
+    val text_mir_type = MirType(kind: MirTypeKind.Opaque("str"))
+    val complete_local = builder.new_temp(text_mir_type)
+    val failed_local = builder.new_temp(text_mir_type)
+    lowering.builder = builder
+    lowering.bind_local(complete.id, complete_local)
+    lowering.bind_local(failed.id, failed_local)
+    if mixed:
+        lowering.mark_tagged_text_local(failed_local.id)
+    val condition = HirExpr(kind: HirExprKind.BoolLit(true), has_type_: true, type_: bool_type, span: span)
+    val on_complete = HirExpr(kind: HirExprKind.Var(complete), has_type_: true, type_: text_type, span: span)
+    val on_failure = HirExpr(kind: HirExprKind.Var(failed), has_type_: true, type_: text_type, span: span)
+    val then_arm = HirBlock(stmts: [], has: true, value: on_complete, span: span)
+    val else_arm = HirBlock(stmts: [], has: true, value: on_failure, span: span)
+    # A missing HIR expression type must not discard the callee's declared text slot.
+    val conditional = HirExpr(kind: HirExprKind.If(condition, then_arm, Some(else_arm)),
+        has_type_: false, type_: unit_type, span: span)
+    val argument = lowering.lower_expr_for_slot(conditional, text_type)
+    expect(lowering.errors.len()).to_equal(0)
+    if mixed:
+        expect(lowering.is_tagged_text_local(argument.id)).to_equal(true)
+        expect(lowering.is_runtime_value_local(argument.id)).to_equal(true)
+
+    var finished = lowering.builder
+    finished.terminate_return(None)
+    val function = finished.end_function()
+    var complete_dest = -1
+    var failed_dest = -1
+    var default_defs: [i64] = []
+    for block in function.blocks:
+        for instruction in block.instructions:
+            match instruction.kind:
+                case MirInstKind.Copy(dest, source):
+                    if source.id == complete_local.id:
+                        complete_dest = dest.id
+                    if source.id == failed_local.id:
+                        failed_dest = dest.id
+                case MirInstKind.Const(dest, MirConstValue.Int(0), _):
+                    default_defs.push(dest.id)
+                case _: ()
+    expect(complete_dest).to_be_greater_than(-1)
+    expect(complete_dest).to_equal(failed_dest)
+    expect(default_defs.contains(complete_dest)).to_equal(false)
+    if mixed:
+        expect(argument.id != complete_dest).to_equal(true)
+    else:
+        expect(argument.id).to_equal(complete_dest)
+    var join_is_text = false
+    for local in function.locals:
+        if local.id.id == complete_dest:
+            match local.type_.kind:
+                case MirTypeKind.Opaque(name): join_is_text = name == "str"
+                case _: ()
+    expect(join_is_text).to_equal(true)
+
+fn check_unsettled_optional_text_argument(mixed_with_bare: bool, use_if_chain: bool):
+    val span = Span.empty()
+    val text_type = HirType(kind: HirTypeKind.Str, span: span)
+    val opt_text_type = HirType(kind: HirTypeKind.Optional(text_type), span: span)
+    val unit_type = HirType(kind: HirTypeKind.Unit, span: span)
+    val bool_type = HirType(kind: HirTypeKind.Bool, span: span)
+    var symbols = SymbolTable.new()
+    val first = symbols.define("first", SymbolKind.Parameter, Some(opt_text_type), span, Visibility.Private, false, None)
+    val second_type = if mixed_with_bare: text_type else: opt_text_type
+    val second = symbols.define("second", SymbolKind.Parameter, Some(second_type), span, Visibility.Private, false, None)
+    var lowering = MirLowering.new(symbols)
+    var builder = lowering.builder
+    builder.begin_function(SymbolId(id: 101), "optional_text_argument_probe",
+        MirSignature(params: [], return_type: MirType.unit(), is_variadic: false), span)
+    val first_local = builder.new_temp(MirType.i64())
+    val second_mir_type = if mixed_with_bare: MirType(kind: MirTypeKind.Opaque("str")) else: MirType.i64()
+    val second_local = builder.new_temp(second_mir_type)
+    lowering.builder = builder
+    lowering.bind_local(first.id, first_local)
+    lowering.bind_local(second.id, second_local)
+    lowering.remember_local_hir_type(first_local.id, opt_text_type, 0, 0)
+    lowering.option_value_locals[first_local.id] = true
+    lowering.mark_runtime_value_local(first_local.id)
+    lowering.remember_local_hir_type(second_local.id, second_type, 0, 0)
+    if not mixed_with_bare:
+        lowering.option_value_locals[second_local.id] = true
+        lowering.mark_runtime_value_local(second_local.id)
+    val condition = HirExpr(kind: HirExprKind.BoolLit(true), has_type_: true, type_: bool_type, span: span)
+    val first_expr = HirExpr(kind: HirExprKind.Var(first), has_type_: true, type_: opt_text_type, span: span)
+    val second_expr = HirExpr(kind: HirExprKind.Var(second), has_type_: true, type_: second_type, span: span)
+    val then_arm = HirBlock(stmts: [], has: true, value: first_expr, span: span)
+    val else_arm = HirBlock(stmts: [], has: true, value: second_expr, span: span)
+    val conditional_kind = if use_if_chain:
+        HirExprKind.IfChain([HirIfArm(cond: condition, then_: then_arm, span: span)], Some(else_arm))
+    else:
+        HirExprKind.If(condition, then_arm, Some(else_arm))
+    val conditional = HirExpr(kind: conditional_kind, has_type_: false, type_: unit_type, span: span)
+    val argument = lowering.lower_expr_for_slot(conditional, text_type)
+    expect(lowering.errors.len()).to_equal(0)
+    expect(lowering.option_value_locals.contains(argument.id)).to_equal(true)
+    expect(lowering.is_runtime_value_local(argument.id)).to_equal(true)
+    var preserved_opt_str = false
+    if val arg_hir = lowering.find_local_hir_type(argument.id):
+        match arg_hir.kind:
+            case HirTypeKind.Optional(inner):
+                match inner.kind:
+                    case HirTypeKind.Str: preserved_opt_str = true
+                    case _: ()
+            case _: ()
+    expect(preserved_opt_str).to_equal(true)
+    var finished = lowering.builder
+    finished.terminate_return(None)
+    val function = finished.end_function()
+    var first_dest = -1
+    for block in function.blocks:
+        for instruction in block.instructions:
+            match instruction.kind:
+                case MirInstKind.Copy(dest, source):
+                    if source.id == first_local.id:
+                        first_dest = dest.id
+                case _: ()
+    expect(first_dest).to_be_greater_than(-1)
+    if mixed_with_bare:
+        expect(argument.id != first_dest).to_equal(true)
+    else:
+        expect(argument.id).to_equal(first_dest)
+    var join_is_i64 = false
+    for local in function.locals:
+        if local.id.id == first_dest:
+            match local.type_.kind:
+                case MirTypeKind.I64: join_is_i64 = true
+                case _: ()
+    expect(join_is_i64).to_equal(true)
 
 describe "unit fn tail if join: no word defined into a void slot":
     it "tail if/elif/else of print arms (print_command_help shape)":
@@ -121,6 +269,35 @@ describe "unit fn tail if join: no word defined into a void slot":
     it "unit fn with early return guard and tail if/else mixing print and unit call (skip_on_* shape)":
         expect(void_word_defs("fn active() -> bool:\n    false\n\nfn run_it(name: text):\n    print name\n\nfn a(name: text):\n    if active():\n        return\n    if name == \"linux\":\n        print \"skipped\"\n    else:\n        run_it(name)\n")).to_equal(0)
         expect(last_fn_found).to_equal(true)
+
+    it "lowers the imported text call with an inline conditional before a bare return":
+        val body = "var saved_code: i64 = -1\n\n" +
+            "fn complete(code: i64):\n    saved_code = code\n\n" +
+            "fn a(code: i64, child: bool, persistent: bool):\n" +
+            "    val _snap = finish(if code == 0: \"mir-complete\" else: \"mir-failed\")\n" +
+            "    if child:\n        complete(code)\n" +
+            "    if persistent:\n        saved_code = code\n        return\n" +
+            "    complete(code)\n"
+        expect(lower_errors(body, true)).to_equal("")
+        expect(last_fn_found).to_equal(true)
+        expect(last_void_word_defs).to_equal(0)
+        expect(last_call_count >= 3).to_equal(true)
+        expect(last_value_ret_count).to_equal(0)
+
+    it "uses the declared text type for an inline if with unsettled HIR":
+        check_unsettled_text_argument(false)
+
+    it "normalizes mixed raw and tagged arms of a text argument":
+        check_unsettled_text_argument(true)
+
+    it "preserves optional text joins in a declared text conditional slot":
+        check_unsettled_optional_text_argument(false, false)
+
+    it "normalizes mixed optional and bare text arms in a declared text conditional slot":
+        check_unsettled_optional_text_argument(true, false)
+
+    it "preserves optional text joins for if-chain in a declared text conditional slot":
+        check_unsettled_optional_text_argument(true, true)
 
     it "tail else-less if of discarded i64 call (v_a_help shape) preserves call with zero void defs":
         expect(void_word_defs("fn a(c: text, flag: bool):\n    if flag:\n        spawn(c)\n")).to_equal(0)
