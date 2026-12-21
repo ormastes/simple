@@ -48,6 +48,18 @@
 #define RT_MEM_GUARD_AVAILABLE 0
 #endif
 
+/* The functions below form an optional static API: each includer uses a
+ * different subset (runtime_native.c, runtime_memory.c, and the owner-report
+ * selfcheck), so on any given host some of them are unused. The owner-report
+ * selfcheck also drives resolve/record/fault-report directly on hosts where
+ * guards are unavailable, so they stay compiled everywhere -- silence the
+ * per-TU unused-function warning portably instead of guarding them out. */
+#if defined(__GNUC__) || defined(__clang__)
+#define RT_MEM_GUARD_MAYBE_UNUSED __attribute__((unused))
+#else
+#define RT_MEM_GUARD_MAYBE_UNUSED
+#endif
+
 /* Guard boundaries must use the host VM page size: Apple Silicon uses 16 KiB,
  * and 4 KiB offsets make mprotect fail and silently disable sampled guards.
  * Resolve before recording any slot or installing the signal handler. After
@@ -61,7 +73,7 @@ static size_t rt_mem_guard_host_page_size;
 #define RT_MEM_GUARD_PAGE_SIZE ((size_t)4096)
 #endif
 
-static size_t rt_mem_guard_resolve_page_size(void) {
+static RT_MEM_GUARD_MAYBE_UNUSED size_t rt_mem_guard_resolve_page_size(void) {
     size_t cached = RT_MEM_GUARD_PAGE_SIZE;
     if (cached != 0) return cached;
 #if RT_MEM_GUARD_AVAILABLE
@@ -100,7 +112,7 @@ static int64_t rt_mem_guard_sampled_total = 0;
  * (mirrors rt_mem_attr_set_owner / ATTR_CURRENT_OWNER on the Rust side). */
 static _Thread_local char rt_mem_guard_cur_owner[RT_MEM_GUARD_OWNER_MAX];
 
-static void rt_mem_guard_set_owner(const char* name, size_t len) {
+static RT_MEM_GUARD_MAYBE_UNUSED void rt_mem_guard_set_owner(const char* name, size_t len) {
     if (len >= RT_MEM_GUARD_OWNER_MAX) len = RT_MEM_GUARD_OWNER_MAX - 1;
     if (name != NULL) {
         for (size_t i = 0; i < len; i++) rt_mem_guard_cur_owner[i] = name[i];
@@ -113,7 +125,7 @@ static void rt_mem_guard_set_owner(const char* name, size_t len) {
 /* Record a slot in the table (platform independent so the fault-report
  * lookup below is testable everywhere). Returns the index or
  * RT_MEM_GUARD_MAX_SLOTS when the table is full. */
-static size_t rt_mem_guard_record_slot(uint8_t* user_ptr, uint8_t* page_base,
+static RT_MEM_GUARD_MAYBE_UNUSED size_t rt_mem_guard_record_slot(uint8_t* user_ptr, uint8_t* page_base,
                                        size_t total_pages, size_t size) {
     size_t idx = RT_MEM_GUARD_MAX_SLOTS;
     for (size_t i = 0; i < RT_MEM_GUARD_MAX_SLOTS; i++) {
@@ -138,12 +150,12 @@ static size_t rt_mem_guard_record_slot(uint8_t* user_ptr, uint8_t* page_base,
 
 /* ---- trap owner-attribution report (async-signal-safe: no malloc/stdio) -- */
 
-static size_t rt_mem_guard_rep_str(char* buf, size_t pos, size_t cap, const char* s) {
+static RT_MEM_GUARD_MAYBE_UNUSED size_t rt_mem_guard_rep_str(char* buf, size_t pos, size_t cap, const char* s) {
     while (*s != '\0' && pos + 1 < cap) buf[pos++] = *s++;
     return pos;
 }
 
-static size_t rt_mem_guard_rep_num(char* buf, size_t pos, size_t cap, uintptr_t v, int hex) {
+static RT_MEM_GUARD_MAYBE_UNUSED size_t rt_mem_guard_rep_num(char* buf, size_t pos, size_t cap, uintptr_t v, int hex) {
     char tmp[24];
     size_t n = 0;
     uintptr_t base = hex ? 16 : 10;
@@ -157,7 +169,7 @@ static size_t rt_mem_guard_rep_num(char* buf, size_t pos, size_t cap, uintptr_t 
  * return 0 for any other address (a non-guard SIGSEGV). Classification:
  * freed slot = use-after-free; leading page = underflow; trailing page =
  * overflow; otherwise a stray access to a live data page. */
-static size_t rt_mem_guard_fault_report(uintptr_t addr, char* buf, size_t cap) {
+static RT_MEM_GUARD_MAYBE_UNUSED size_t rt_mem_guard_fault_report(uintptr_t addr, char* buf, size_t cap) {
     if (cap == 0) return 0;
     for (size_t i = 0; i < rt_mem_guard_slot_hwm; i++) {
         const RtMemGuardSlot* s = &rt_mem_guard_slots[i];
@@ -191,7 +203,7 @@ static int rt_mem_guard_rate_cached = -1;
 static long rt_mem_guard_rate_value = 0;
 
 /* Cached SIMPLE_MEM_GUARD_RATE, read via getenv exactly once. 0 = disabled. */
-static long rt_mem_guard_rate(void) {
+static RT_MEM_GUARD_MAYBE_UNUSED long rt_mem_guard_rate(void) {
     if (rt_mem_guard_rate_cached < 0) {
 #if defined(_MSC_VER) || (defined(_WIN32) && defined(_UCRT))
         char* v = NULL;
@@ -217,7 +229,7 @@ static long rt_mem_guard_rate(void) {
 
 /* Deterministic 1-in-N sampling decision (never rand() -- CI/fixture
  * determinism, matching mem_guard.rs's mem_guard_should_sample). */
-static int rt_mem_guard_should_sample(size_t size) {
+static RT_MEM_GUARD_MAYBE_UNUSED int rt_mem_guard_should_sample(size_t size) {
     (void)size;
     long rate = rt_mem_guard_rate();
     if (rate <= 0) return 0;
@@ -236,7 +248,7 @@ static int rt_mem_guard_handler_installed = 0;
  * disposition and return so the faulting instruction re-executes and the
  * process dies exactly as it would have without us (signal never swallowed).
  * Any non-guard fault takes the same restore-and-return path. */
-static void rt_mem_guard_fault_handler(int sig, siginfo_t* info, void* ctx) {
+static RT_MEM_GUARD_MAYBE_UNUSED void rt_mem_guard_fault_handler(int sig, siginfo_t* info, void* ctx) {
     (void)ctx;
     char buf[RT_MEM_GUARD_REPORT_MAX];
     size_t n = rt_mem_guard_fault_report((uintptr_t)info->si_addr, buf, sizeof(buf));
@@ -244,7 +256,7 @@ static void rt_mem_guard_fault_handler(int sig, siginfo_t* info, void* ctx) {
     sigaction(sig, sig == SIGBUS ? &rt_mem_guard_prev_bus : &rt_mem_guard_prev_segv, NULL);
 }
 
-static void rt_mem_guard_install_handler(void) {
+static RT_MEM_GUARD_MAYBE_UNUSED void rt_mem_guard_install_handler(void) {
     if (__atomic_exchange_n(&rt_mem_guard_handler_installed, 1, __ATOMIC_ACQ_REL)) return; /* race-free: first caller installs */
     struct sigaction sa;
     sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
@@ -267,7 +279,7 @@ static void rt_mem_guard_install_handler(void) {
  * (GWP-ASan default -- catches overflow). Returns NULL on mmap/mprotect
  * failure or a full slot table; caller must fall back to the normal
  * allocator in either case. */
-static void* rt_mem_guard_alloc_sampled(size_t size) {
+static RT_MEM_GUARD_MAYBE_UNUSED void* rt_mem_guard_alloc_sampled(size_t size) {
     if (size == 0) return NULL;
     if (rt_mem_guard_resolve_page_size() == 0) return NULL;
 
@@ -302,7 +314,7 @@ static void* rt_mem_guard_alloc_sampled(size_t size) {
     return user_ptr;
 }
 
-static RtMemGuardSlot* rt_mem_guard_find(void* ptr) {
+static RT_MEM_GUARD_MAYBE_UNUSED RtMemGuardSlot* rt_mem_guard_find(void* ptr) {
     if (rt_mem_guard_slot_hwm == 0 || ptr == NULL) return NULL;
     for (size_t i = 0; i < rt_mem_guard_slot_hwm; i++) {
         if (rt_mem_guard_slots[i].user_ptr == (uint8_t*)ptr) return &rt_mem_guard_slots[i];
@@ -312,7 +324,7 @@ static RtMemGuardSlot* rt_mem_guard_find(void* ptr) {
 
 /* O(1) on the disabled path (rt_mem_guard_slot_hwm stays 0 forever when
  * SIMPLE_MEM_GUARD_RATE is unset, since nothing is ever sampled). */
-static int rt_mem_guard_is_slot(void* ptr) {
+static RT_MEM_GUARD_MAYBE_UNUSED int rt_mem_guard_is_slot(void* ptr) {
     return rt_mem_guard_find(ptr) != NULL;
 }
 
@@ -321,7 +333,7 @@ static int rt_mem_guard_is_slot(void* ptr) {
  * the ring evicts it. Returns 0 for an unknown pointer or a double free
  * (slot already marked freed) -- caller must refuse to treat those as a
  * normal free. */
-static int rt_mem_guard_free_sampled(void* ptr) {
+static RT_MEM_GUARD_MAYBE_UNUSED int rt_mem_guard_free_sampled(void* ptr) {
     RtMemGuardSlot* slot = rt_mem_guard_find(ptr);
     if (slot == NULL) return 0;
     if (slot->freed) return 0; /* double free of a guard slot -- refuse */
@@ -348,10 +360,10 @@ static int rt_mem_guard_free_sampled(void* ptr) {
 
 #else /* !RT_MEM_GUARD_AVAILABLE */
 
-static void* rt_mem_guard_alloc_sampled(size_t size) { (void)size; return NULL; }
-static int rt_mem_guard_is_slot(void* ptr) { (void)ptr; return 0; }
-static void rt_mem_guard_install_handler(void) {}
-static int rt_mem_guard_free_sampled(void* ptr) { (void)ptr; return 0; }
+static RT_MEM_GUARD_MAYBE_UNUSED void* rt_mem_guard_alloc_sampled(size_t size) { (void)size; return NULL; }
+static RT_MEM_GUARD_MAYBE_UNUSED int rt_mem_guard_is_slot(void* ptr) { (void)ptr; return 0; }
+static RT_MEM_GUARD_MAYBE_UNUSED void rt_mem_guard_install_handler(void) {}
+static RT_MEM_GUARD_MAYBE_UNUSED int rt_mem_guard_free_sampled(void* ptr) { (void)ptr; return 0; }
 /* Both realloc paths -- runtime_memory.c (hosted/JIT) and runtime_native.c
  * (native/AOT) -- call rt_mem_guard_find unconditionally; only the *result* is
  * runtime-gated (`if (rt_mem_guard_is_slot(ptr))` / `slot ? slot->size : 0`),
@@ -359,14 +371,14 @@ static int rt_mem_guard_free_sampled(void* ptr) { (void)ptr; return 0; }
  * not build at all on Windows: `implicit declaration of function
  * 'rt_mem_guard_find'` then `initialization of 'RtMemGuardSlot *' from 'int'`.
  * Returning NULL is the correct answer when no allocation is ever sampled. */
-static RtMemGuardSlot* rt_mem_guard_find(void* ptr) { (void)ptr; return NULL; }
+static RT_MEM_GUARD_MAYBE_UNUSED RtMemGuardSlot* rt_mem_guard_find(void* ptr) { (void)ptr; return NULL; }
 
 #endif /* RT_MEM_GUARD_AVAILABLE */
 
 /* Total number of rt_alloc calls ever routed onto a guard slot in this
  * process (native mirror of the interpreter's rt_mem_guard_stats extern).
  * 0 whenever SIMPLE_MEM_GUARD_RATE is unset. */
-static int64_t rt_mem_guard_stats_native(void) {
+static RT_MEM_GUARD_MAYBE_UNUSED int64_t rt_mem_guard_stats_native(void) {
     return rt_mem_guard_sampled_total;
 }
 

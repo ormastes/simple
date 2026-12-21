@@ -238,6 +238,7 @@ static WsSlotV1* ws_find_v1(int64_t token) {
 /* Generic loan mechanism; the public caller obtains these pointers under the
  * registry gate. Tokens and every receipt/native field must be consumed before
  * calling. A live loan prevents close/reuse; no registry reacquisition is needed. */
+#if defined(__linux__)
 static int ws_release_busy_pair_v1(WsSlotV1* first,int64_t first_token,
         WsSlotV1* second,int64_t second_token) {
     int error=ws_origin_guard_v1();if(error)return error;
@@ -253,6 +254,7 @@ static int ws_release_busy_pair_v1(WsSlotV1* first,int64_t first_token,
     atomic_store_explicit(second_busy,0,memory_order_release);
     return 0;
 }
+#endif
 static int64_t ws_open_v1(int64_t kind,int64_t parent,int64_t leaf,
         int64_t pool,int64_t workspace,int64_t quota,int64_t hard,int64_t policy) {
     int origin_error=ws_origin_guard_v1();if(origin_error)return -origin_error;
