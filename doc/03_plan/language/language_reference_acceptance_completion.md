@@ -114,13 +114,34 @@ The 600-second full-tree retry exposed an LLVM target mismatch. The versioned Cl
 
 ### Windows compact callback measurement (v2)
 
-On a quiet Windows host with an admitted Phase 4 full CLI, run
-`powershell.exe -NoProfile -File scripts/check/measure-compact-callbacks.ps1 -SimpleBinary bin/release/x86_64-pc-windows-msvc/simple.exe -Samples 3`.
-Check the CLI digest against the admission record. Keep the printed `results.sdn` path and its adjacent stdout and stderr logs. A qualifying run requires exit code zero and 36 passing rows in `simple-compact-callback-measurement-v2`.
+On a quiet Windows host, open a fresh PowerShell session for each admitted Phase 4 full CLI. Check the CLI digest against its admission record before running the harness.
+
+```powershell
+$cli = (Resolve-Path -LiteralPath 'bin/release/x86_64-pc-windows-msvc/simple.exe').Path
+$env:SIMPLE_BINARY = $cli
+$env:SIMPLE_TEST_BINARY = $cli
+$env:SIMPLE_NO_BOOTSTRAP_DELEGATE = '1'
+powershell.exe -NoProfile -File scripts/check/measure-compact-callbacks.ps1 -SimpleBinary $cli -Samples 3
+```
+
+Keep the printed `results.sdn` path, adjacent stdout and stderr logs, and the harness exit status. A qualifying run requires exit code zero and 36 passing rows in `simple-compact-callback-measurement-v2`. The harness reports warmup failures in its exit status.
 
 Pair rows by case and iteration. Each of six cases uses the same callback and accumulator bodies for both runs. The zero-call control starts at index 128 and must print `0`. The workload starts at index 0, calls the callback 128 times and must print `8256`. Both assert their sums. The script warms all 12 programs, rotates pairs, and reverses each pair's order on successive passes. The LF-normalized fixture tree is `9b3736a0048870a096f33669c34d19844bbc3198`.
 
 Report raw wall times alongside any paired differences. The control estimates startup and compilation overhead. Different source constants and cache state can affect compilation, so the difference cannot establish isolated per-call cost. The peak is the Windows lifetime working-set high-water mark for the CLI process alone, read through its retained handle after exit. Missing or zero readings become `unavailable` and fail the run. This metric excludes descendants and does not measure allocations.
+
+To compare two qualifying runs, retain each receipt SHA-256 at collection time and each CLI SHA-256 from its independent admission record. Use the host and toolchain label recorded for each run.
+
+```powershell
+powershell.exe -NoProfile -File scripts/check/compare-compact-callbacks.ps1 `
+  -Before $before_results -BeforeReceiptSha256 $before_receipt_sha256 `
+  -BeforeCliSha256 $before_cli_sha256 -BeforeHost $before_host_label `
+  -After $after_results -AfterReceiptSha256 $after_receipt_sha256 `
+  -AfterCliSha256 $after_cli_sha256 -AfterHost $after_host_label |
+    Set-Content -LiteralPath compact-callback-comparison.sdn -Encoding ascii
+```
+
+The report preserves both runs' raw rows and reports medians for each call count and wall-time differences within each pair. A qualifying comparison uses the same fixture, backend, host label, measurement scope, and number of complete passing iterations in both runs. Keep the original run logs and the operator's record of host load with the report.
 
 ### Historical Windows compact callback baseline (v1)
 
@@ -139,7 +160,48 @@ These samples used the Windows x64 rc.71 interpreter (CLI SHA-256 `3cc67ee38ab1f
 
 ### Markdown extraction measurement
 
-Set `SIMPLE_SDOCTEST_PROFILE=1` on the focused SDoctest commands above. The runner emits `sdoctest_extract` records to stderr with the phase (`register`, `execute`, or `list`), logical input bytes, fence count, monotonic extraction time in nanoseconds, and path. Compare the records for the same path and retain the normal test summary. Pin the candidate and runner digests, Markdown source hashes, and host, and measure wall time and peak RSS for both runs. The existing extraction behavior stays in place until the qualified measurement is available.
+Use the three-guide `--language-reference` interpreter lane from each clean candidate checkout. The lane enables `SIMPLE_SDOCTEST_PROFILE=1` and verifies the exact reviewed example IDs. Supply the candidate's admitted full CLI and resolver values shown below. On the same quiet Linux host, use an unused absolute `sample_root` outside the checkout for each measurement. Use separate before and after directories, and record the same host and toolchain label for both runs.
+
+```sh
+(
+  set -eu
+  export LC_ALL=C SIMPLE_NO_BOOTSTRAP_DELEGATE=1
+  source_commit=$(git rev-parse --verify HEAD)
+  test "$source_commit" = "$compiler_source_commit"
+  case "$sample_root" in /*) ;; *) exit 2 ;; esac
+  test -n "$host_label"
+  test -x /usr/bin/time
+  mkdir "$sample_root"
+  /usr/bin/time --version >"$sample_root/time-version.txt"
+  grep -q 'GNU Time' "$sample_root/time-version.txt"
+  sha256sum /usr/bin/time \
+    doc/07_guide/quick_reference/syntax_quick_reference.md \
+    doc/07_guide/language/syntax.md doc/07_guide/language/type_system.md \
+    config/traceability/language-reference-examples.sdn >"$sample_root/input-sha256.txt"
+  printf '%s\n' "$host_label" >"$sample_root/host.txt"
+  uname -srm >>"$sample_root/host.txt"
+
+  status=0
+  /usr/bin/time -f 'wall_seconds: %e\npeak_rss_kib: %M' -o "$sample_root/lane-time.sdn" -- \
+    sh scripts/check/run-whole-test-lanes.shs --language-reference --lane md --mode interpreter \
+      --root "$PWD" --results-dir "$sample_root/receipts" --compiler "$candidate_cli" \
+      --cli-digest "$cli_digest" --source-commit "$source_commit" \
+      --compiler-source-commit "$compiler_source_commit" --producer-phase "$producer_phase" \
+      --producer-digest "$producer_digest" --producer-source-commit "$producer_source_commit" \
+      >"$sample_root/lane.log" 2>&1 || status=$?
+  printf '%s\n' "$status" >"$sample_root/lane-exit.txt"
+  test "$status" -eq 0
+  awk '
+    NR == 1 && /^wall_seconds: [0-9]+\.[0-9]+$/ && $2 > 0 { wall = 1 }
+    NR == 2 && /^peak_rss_kib: [0-9]+$/ && $2 > 0 { peak = 1 }
+    END { exit !(NR == 2 && wall && peak) }
+  ' "$sample_root/lane-time.sdn"
+)
+```
+
+Keep the three per-page logs and SDN receipts, `md-language-reference-summary.sdn`, and the admission record with the timing files. Compare successful lanes with matching page and inventory hashes and identical executed IDs. GNU Time reports elapsed wall seconds and maximum resident set in KiB for the measured command. This whole-lane measurement includes resolver validation and receipt work. It does not sum concurrent process memory or give per-page elapsed times.
+
+Each per-page log contains `sdoctest_extract` records with path, phase, logical input bytes, fence count, and monotonic extraction time in nanoseconds. Count actual `register` and `execute` events for the page and compare their durations. A `list` event belongs to the separate listing route. Logical input bytes describe file size. Use the separate trace observer run for file-open or subprocess counts, and keep tracing outside the timed run. Measure the qualified baseline before changing extraction behavior.
 
 ### Loader alias fixture on Windows
 
@@ -278,6 +340,52 @@ clang -pthread driver-load-check.o -o driver-load-check.exe
 
 The full authenticated Windows C provider fixture still failed to link against
 its runtime dependencies. Provider acceptance and CUDA throughput remain open.
+
+### Linux ARM64 NVIDIA GB10 Vulkan evidence
+
+The Wave D1 run used an NVIDIA GB10 on Linux ARM64, Vulkan 1.4.312 and NVIDIA driver 580.173.02.
+At source `f8399692f43b7a53a9e9dddefcd3b8fb5c85f9c8`, the C Vulkan provider probe selected the physical GB10,
+passed synchronous and asynchronous compute, and checked strided and region readback. The recorded provider
+SHA-256 is `d7b1f2aa7a2c585c5d56537122f146b7900bef51035e6fdf1bee7c2b01e8319e`. The exact C compiler version
+and a downloadable copy of the scratch provider and raw traces remain unavailable.
+[Wave D1 commands and recorded outputs](../../08_tracking/evidence/wave_d1_gpu_vulkan_gb10_2026-12-21.md)
+
+The Wave D1 Simple specs used the Rust seed in interpreter mode. The parity suite compares CPU and software
+output, and its Vulkan scenario constructs a backend. The drawing and batching totals lack branch-level
+device receipts. Release qualification of rendered Vulkan parity still needs the admitted compiler and a
+physical Linux Vulkan device. The existing gate takes an absolute compiled worker, an absolute Skia provider,
+and a fresh output directory. [Vulkan 2D qualification gate](../../../scripts/check/check-vulkan-2d-qualification.shs)
+
+### Managed typed queue execution
+
+Run the focused native queue cases from the exact candidate with the admitted full CLI, matching
+Simple BuildRunner, canonical job manifest writer, local worker template and core C bootstrap runtime.
+Use the verified `builder_program`, `manifest_program` and `template` from the
+`SIMPLE-PHASE2-MANAGER-IMAGES-1` receipt produced by the existing managed bootstrap.
+Keep the writer, runtime and template in that workspace so the template's absolute worker path
+remains valid. The manager receipt and the separate Phase 3 or later producer receipt for
+the tested CLI establish different inputs. Retain the original admitted runtime authority and tool
+receipt with the focused result. The worker builds the core C runtime from its selected sources.
+Both focused case sets retain direct checker diagnostics, then compile through the managed
+file-to-object LLVM route with stub fallback disabled.
+[Managed bootstrap entry point](../../../scripts/bootstrap/run-managed-from-admitted.shs)
+
+Use the following command on a host carrying those managed inputs. Run it once with
+`--case focused-local` and once with `--case focused-api`, each with a fresh results directory. The adapter requires Node.js 20 or later and host ZIP tools (zip and unzip on Linux or the system tar.exe on Windows).
+
+```sh
+node scripts/check/check-typed-queue-incremental.cjs \
+  --case focused-local --source-commit "$source_commit" --compiler "$candidate_cli" \
+  --compiler-sha256 "$candidate_cli_sha256" --runner "$simple_build_runner" \
+  --writer "$manifest_writer" --template "$host_template" --runtime "$core_c_runtime" \
+  --memory-bytes "$manager_memory_bytes" --results-root "$results_root"
+```
+
+Whole Test Lanes currently resolves the CLI and its portable BuildRunner sibling. Its archive does
+not carry the admitted manager workspace, manifest writer, worker template or core C runtime authority.
+On Linux the admitted worker also needs its owned writable cgroup-v2 parent for enforced memory limits. The hosted typed queue lane
+reports blocked with zero executions when those inputs are missing. The direct checker output
+remains diagnostic evidence until the matching BuildRunner job and artifacts also verify.
 
 ## Order and completion
 

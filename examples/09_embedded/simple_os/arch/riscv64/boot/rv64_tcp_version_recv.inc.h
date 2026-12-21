@@ -7,6 +7,7 @@ RuntimeValue rt_net_recv_version_text(int64_t sock_fd)
     struct rv_tcp_socket *s = &g_rv_sockets[sock_fd];
     char line[256];
     uint32_t copied = 0;
+    int pending_cr = 0;
     // The absolute poll budget covers the complete line, including fragments.
     for (int polls = 0; ; polls++) {
         while (s->rx_tail != s->rx_head) {
@@ -26,8 +27,13 @@ RuntimeValue rt_net_recv_version_text(int64_t sock_fd)
                 line[copied] = 0;
                 return rt_string_from_cstr(line);
             }
-            if (byte == '\r') continue;
-            if (byte == 0 || copied + 1U == sizeof(line)) {
+            // Only a CR immediately before LF is part of the delimiter.
+            // Never join fragments on either side of an embedded CR.
+            if (!pending_cr && byte == '\r') {
+                pending_cr = 1;
+                continue;
+            }
+            if (pending_cr || byte == 0 || copied + 1U == sizeof(line)) {
                 s->discard_version_tail = 1;
                 return rt_string_from_cstr("");
             }
@@ -37,6 +43,6 @@ RuntimeValue rt_net_recv_version_text(int64_t sock_fd)
         rv_vnet_poll();
         rv_vnet_delay();
     }
-    if (copied) s->discard_version_tail = 1;
+    if (copied || pending_cr) s->discard_version_tail = 1;
     return rt_string_from_cstr("");
 }

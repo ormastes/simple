@@ -4,6 +4,9 @@
 # sourced: all values are read as data and every binding is re-derived here.
 set -eu
 _hs_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+if [ "${1:-}" = --self-test-contract ]; then
+    unset HOST_SHS_LOADED
+fi
 [ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$_hs_root/scripts/lib/host.shs"
 
 ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)"
@@ -15,7 +18,7 @@ export BOOTSTRAP_STAGE3_FACADE_PATH
 
 BUILD_ROOT="$ROOT_DIR/build/macos_gpu_2d_live_native"
 COMPILER_IDENTITY="canonical-pure-simple-stage3-with-bound-backfill-v1"
-MANIFEST_SCHEMA="macos-gpu-2d-live-native-manifest-v4"
+MANIFEST_SCHEMA="macos-gpu-2d-live-native-manifest-v5"
 SOURCE_INPUT_ROOT_LIB="src/lib"
 SOURCE_INPUT_ROOT_RENDERING="test/02_integration/rendering"
 BUILD_WATCHDOG_TIMEOUT_SECS="${GPU_2D_NATIVE_BUILD_TIMEOUT_SECS:-240}"
@@ -32,6 +35,8 @@ fail() {
     fail "arbitrary-runtime-provider-supplied"
 [ -z "${GPU_2D_LIVE_RUNTIME_C_DYLIB:-}" ] ||
     fail "arbitrary-runtime-c-provider-supplied"
+[ -z "${GPU_2D_LIVE_GPU_PROVIDER_DYLIB:-}" ] ||
+    fail "arbitrary-gpu-provider-supplied"
 
 sha256_file() {
     [ -f "$1" ] || fail "hashed-file-missing"
@@ -218,7 +223,7 @@ resolve_compiler() {
     canonical_manifest="$(canonical_file "$manifest")"
     candidate_sha_before_verify="$(sha256_file "$canonical_candidate")"
     manifest_sha_before_verify="$(sha256_file "$canonical_manifest")"
-    bootstrap_stage3_verify_manifest \
+    SIMPLE_ABI_POLICY=v1 bootstrap_stage3_verify_manifest \
         "$canonical_manifest" "$canonical_manifest" "$ROOT_DIR" "$canonical_candidate" \
         "$canonical_candidate" "${canonical_manifest}.authority-map.env" >/dev/null ||
         fail "canonical-stage3-provenance-invalid"
@@ -325,19 +330,22 @@ configure_backend() {
     BUILD_TMP="$BUILD_ROOT/$BACKEND/build-tmp"
     BUILD_CACHE="$BUILD_ROOT/$BACKEND/native-cache"
     WINIT_PROVIDER="$ROOT_DIR/build/sffi/libspl_winit.dylib"
-    SIMPLE_RUNTIME_PROVIDER="$ROOT_DIR/build/sffi/libsimple_runtime_wm.dylib"
-    SIMPLE_RUNTIME_C_PROVIDER="$ROOT_DIR/build/sffi/libsimple_runtime_c_wm.dylib"
-    BUILD_ARGS_SHA256="$(digest_args native-build --backend cranelift --threads 4 --cache-dir "$BUILD_CACHE" --runtime-bundle core-c-bootstrap --source src/lib --source test/02_integration/rendering --entry-closure --entry "test/02_integration/rendering/macos_${BACKEND}_2d_live_harness.spl" --strip --verbose --output "build/macos_gpu_2d_live_native/${BACKEND}/macos_${BACKEND}_2d_live_native")"
+    case "$BACKEND" in
+        metal) GPU_PROVIDER="$ROOT_DIR/build/sffi/libspl_metal.dylib" ;;
+        vulkan) GPU_PROVIDER="$ROOT_DIR/build/sffi/libsimple_gpu_vulkan.dylib" ;;
+    esac
+    BUILD_ARGS_SHA256="$(digest_args native-build --backend llvm --threads 2 --cache-dir "$BUILD_CACHE" --runtime-bundle core-c-bootstrap --source src/lib --source test/02_integration/rendering --entry-closure --entry "test/02_integration/rendering/macos_${BACKEND}_2d_live_harness.spl" --strip --verbose --output "build/macos_gpu_2d_live_native/${BACKEND}/macos_${BACKEND}_2d_live_native")"
 }
 
 build_environment_sha256() {
     digest_args \
         "HOME=$BUILD_HOME" "PATH=$PATH" "TMPDIR=$BUILD_TMP" \
         LC_ALL=C LANG=C \
+        SIMPLE_ABI_POLICY=v1 \
         SIMPLE_NO_STUB_FALLBACK=1 \
         "SIMPLE_LIB=$ROOT_DIR/src" \
         SIMPLE_NATIVE_BUILD_TRACE_CLOSURE=1 \
-        "SIMPLE_LINK_OBJECTS=$WINIT_PROVIDER_PATH:$SIMPLE_RUNTIME_PROVIDER_PATH:$SIMPLE_RUNTIME_C_PROVIDER_PATH"
+        "SIMPLE_LINK_OBJECTS=$WINIT_PROVIDER_PATH"
 }
 
 write_manifest() {
@@ -378,10 +386,8 @@ write_manifest() {
         echo "build_args_sha256=$BUILD_ARGS_SHA256"
         echo "winit_provider_path=$WINIT_PROVIDER_PATH"
         echo "winit_provider_sha256=$(sha256_file "$WINIT_PROVIDER_PATH")"
-        echo "simple_runtime_provider_path=$SIMPLE_RUNTIME_PROVIDER_PATH"
-        echo "simple_runtime_provider_sha256=$(sha256_file "$SIMPLE_RUNTIME_PROVIDER_PATH")"
-        echo "simple_runtime_c_provider_path=$SIMPLE_RUNTIME_C_PROVIDER_PATH"
-        echo "simple_runtime_c_provider_sha256=$(sha256_file "$SIMPLE_RUNTIME_C_PROVIDER_PATH")"
+        echo "gpu_provider_path=$GPU_PROVIDER_PATH"
+        echo "gpu_provider_sha256=$(sha256_file "$GPU_PROVIDER_PATH")"
         echo "output_path=$OUTPUT_PATH"
         echo "output_sha256=$(sha256_file "$OUTPUT_PATH")"
         echo "output_status=pass"
@@ -406,8 +412,7 @@ verify_manifest() {
         build_environment_sha256 build_transcript_path \
         build_transcript_sha256 \
         build_args_sha256 winit_provider_path winit_provider_sha256 \
-        simple_runtime_provider_path simple_runtime_provider_sha256 \
-        simple_runtime_c_provider_path simple_runtime_c_provider_sha256 output_path \
+        gpu_provider_path gpu_provider_sha256 output_path \
         output_sha256 output_status; do
         require_value "$key" "$manifest" >/dev/null
     done
@@ -488,7 +493,7 @@ verify_manifest() {
     compiler_origin_manifest_sha_before="$(
         sha256_file "$compiler_origin_manifest"
     )"
-    bootstrap_stage3_verify_manifest "$compiler_origin_manifest" \
+    SIMPLE_ABI_POLICY=v1 bootstrap_stage3_verify_manifest "$compiler_origin_manifest" \
         "$compiler_origin_manifest" "$ROOT_DIR" "$compiler_origin_path" \
         "$compiler_origin_path" "${compiler_origin_manifest}.authority-map.env" >/dev/null ||
         fail "manifest-canonical-stage3-provenance-invalid"
@@ -517,14 +522,11 @@ verify_manifest() {
     [ "$(manifest_value build_args_sha256 "$manifest")" = "$BUILD_ARGS_SHA256" ] || fail "manifest-build-args-sha256-mismatch"
 
     WINIT_PROVIDER_PATH="$(canonical_file "$WINIT_PROVIDER")"
-    SIMPLE_RUNTIME_PROVIDER_PATH="$(canonical_file "$SIMPLE_RUNTIME_PROVIDER")"
-    SIMPLE_RUNTIME_C_PROVIDER_PATH="$(canonical_file "$SIMPLE_RUNTIME_C_PROVIDER")"
+    GPU_PROVIDER_PATH="$(canonical_file "$GPU_PROVIDER")"
     [ "$(manifest_value winit_provider_path "$manifest")" = "$WINIT_PROVIDER_PATH" ] || fail "manifest-winit-provider-path-mismatch"
     [ "$(manifest_value winit_provider_sha256 "$manifest")" = "$(sha256_file "$WINIT_PROVIDER_PATH")" ] || fail "manifest-winit-provider-sha256-mismatch"
-    [ "$(manifest_value simple_runtime_provider_path "$manifest")" = "$SIMPLE_RUNTIME_PROVIDER_PATH" ] || fail "manifest-runtime-provider-path-mismatch"
-    [ "$(manifest_value simple_runtime_provider_sha256 "$manifest")" = "$(sha256_file "$SIMPLE_RUNTIME_PROVIDER_PATH")" ] || fail "manifest-runtime-provider-sha256-mismatch"
-    [ "$(manifest_value simple_runtime_c_provider_path "$manifest")" = "$SIMPLE_RUNTIME_C_PROVIDER_PATH" ] || fail "manifest-runtime-c-provider-path-mismatch"
-    [ "$(manifest_value simple_runtime_c_provider_sha256 "$manifest")" = "$(sha256_file "$SIMPLE_RUNTIME_C_PROVIDER_PATH")" ] || fail "manifest-runtime-c-provider-sha256-mismatch"
+    [ "$(manifest_value gpu_provider_path "$manifest")" = "$GPU_PROVIDER_PATH" ] || fail "manifest-gpu-provider-path-mismatch"
+    [ "$(manifest_value gpu_provider_sha256 "$manifest")" = "$(sha256_file "$GPU_PROVIDER_PATH")" ] || fail "manifest-gpu-provider-sha256-mismatch"
     [ "$(manifest_value build_compiler_source_kind "$manifest")" = \
         canonical-pure-simple-bootstrap-stage3 ] ||
         fail "manifest-build-compiler-source-kind-mismatch"
@@ -536,10 +538,10 @@ verify_manifest() {
         "$(sha256_file "$BUILD_TRANSCRIPT_PATH")" ] ||
         fail "manifest-build-transcript-sha256-mismatch"
     bootstrap_stage3_verify_command_transcript "$BUILD_TRANSCRIPT_PATH" \
-        "$ROOT_DIR" SIMPLE_NO_STUB_FALLBACK=1 \
+        "$ROOT_DIR" SIMPLE_ABI_POLICY=v1 SIMPLE_NO_STUB_FALLBACK=1 \
         "SIMPLE_LIB=$ROOT_DIR/src" SIMPLE_NATIVE_BUILD_TRACE_CLOSURE=1 \
-        "SIMPLE_LINK_OBJECTS=$WINIT_PROVIDER_PATH:$SIMPLE_RUNTIME_PROVIDER_PATH:$SIMPLE_RUNTIME_C_PROVIDER_PATH" \
-        -- "$compiler_path" native-build --backend cranelift --threads 4 \
+        "SIMPLE_LINK_OBJECTS=$WINIT_PROVIDER_PATH" \
+        -- "$compiler_path" native-build --backend llvm --threads 2 \
         --cache-dir "$BUILD_CACHE" --runtime-bundle core-c-bootstrap \
         --source src/lib --source test/02_integration/rendering \
         --entry-closure --entry \
@@ -621,10 +623,9 @@ if [ "${1:-}" = "--self-test-contract" ]; then
 
     configure_backend vulkan
     WINIT_PROVIDER_PATH="$self_test_root/winit-provider"
-    SIMPLE_RUNTIME_PROVIDER_PATH="$self_test_root/runtime-provider"
-    SIMPLE_RUNTIME_C_PROVIDER_PATH="$self_test_root/runtime-c-provider"
+    GPU_PROVIDER_PATH="$self_test_root/gpu-provider"
     self_test_expected_build_args_sha256="$(
-        digest_args native-build --backend cranelift --threads 4 \
+        digest_args native-build --backend llvm --threads 2 \
             --cache-dir "$BUILD_CACHE" --runtime-bundle core-c-bootstrap \
             --source src/lib --source test/02_integration/rendering \
             --entry-closure --entry \
@@ -637,10 +638,10 @@ if [ "${1:-}" = "--self-test-contract" ]; then
     self_test_expected_environment_sha256="$(
         digest_args \
             "HOME=$BUILD_HOME" "PATH=$PATH" "TMPDIR=$BUILD_TMP" \
-            LC_ALL=C LANG=C SIMPLE_NO_STUB_FALLBACK=1 \
+            LC_ALL=C LANG=C SIMPLE_ABI_POLICY=v1 SIMPLE_NO_STUB_FALLBACK=1 \
             "SIMPLE_LIB=$ROOT_DIR/src" \
             SIMPLE_NATIVE_BUILD_TRACE_CLOSURE=1 \
-            "SIMPLE_LINK_OBJECTS=$WINIT_PROVIDER_PATH:$SIMPLE_RUNTIME_PROVIDER_PATH:$SIMPLE_RUNTIME_C_PROVIDER_PATH"
+            "SIMPLE_LINK_OBJECTS=$WINIT_PROVIDER_PATH"
     )"
     [ "$(build_environment_sha256)" = \
         "$self_test_expected_environment_sha256" ] ||
@@ -648,11 +649,11 @@ if [ "${1:-}" = "--self-test-contract" ]; then
     [ "$(build_environment_sha256)" != "$(
         digest_args \
             "HOME=$BUILD_HOME" "PATH=$PATH" "TMPDIR=$BUILD_TMP" \
-            LC_ALL=C LANG=C SIMPLE_NO_STUB_FALLBACK=1 \
+            LC_ALL=C LANG=C SIMPLE_ABI_POLICY=v1 SIMPLE_NO_STUB_FALLBACK=1 \
             "SIMPLE_LIB=$ROOT_DIR/src" \
             SIMPLE_NATIVE_BUILD_TRACE_CLOSURE=1 \
             "NATIVE_CACHE=$BUILD_CACHE" \
-            "SIMPLE_LINK_OBJECTS=$WINIT_PROVIDER_PATH:$SIMPLE_RUNTIME_PROVIDER_PATH:$SIMPLE_RUNTIME_C_PROVIDER_PATH"
+            "SIMPLE_LINK_OBJECTS=$WINIT_PROVIDER_PATH"
     )" ] || fail "self-test-untranscribed-native-cache-claimed"
 
     mkdir -p "$self_test_root/src/lib" "$self_test_root/test/02_integration/rendering"
@@ -741,8 +742,7 @@ case "$mode" in
         resolve_compiler
         freeze_verified_compiler
         WINIT_PROVIDER_PATH="$(canonical_file "$WINIT_PROVIDER")"
-        SIMPLE_RUNTIME_PROVIDER_PATH="$(canonical_file "$SIMPLE_RUNTIME_PROVIDER")"
-        SIMPLE_RUNTIME_C_PROVIDER_PATH="$(canonical_file "$SIMPLE_RUNTIME_C_PROVIDER")"
+        GPU_PROVIDER_PATH="$(canonical_file "$GPU_PROVIDER")"
         mkdir -p "$(dirname -- "$OUTPUT_PATH")"
         rm -rf "$BUILD_HOME" "$BUILD_TMP" "$BUILD_CACHE"
         mkdir -p "$BUILD_HOME" "$BUILD_TMP" "$BUILD_CACHE"
@@ -757,13 +757,13 @@ case "$mode" in
             "$BUILD_WATCHDOG_TIMEOUT_SECS" "$BUILD_WATCHDOG_TERM_GRACE_SECS" \
             bootstrap_stage3_run_transcribed "$BUILD_TRANSCRIPT_PATH" \
                 "$ROOT_DIR" "$BUILD_LOG_PATH" "$BUILD_HOME" "$BUILD_TMP" \
-                "$PATH" SIMPLE_NO_STUB_FALLBACK=1 \
+                "$PATH" SIMPLE_ABI_POLICY=v1 SIMPLE_NO_STUB_FALLBACK=1 \
                 SIMPLE_LIB="$ROOT_DIR/src" \
                 SIMPLE_NATIVE_BUILD_TRACE_CLOSURE=1 \
-                SIMPLE_LINK_OBJECTS="$WINIT_PROVIDER_PATH:$SIMPLE_RUNTIME_PROVIDER_PATH:$SIMPLE_RUNTIME_C_PROVIDER_PATH" \
+                SIMPLE_LINK_OBJECTS="$WINIT_PROVIDER_PATH" \
                 -- \
                 "$COMPILER_PATH" native-build \
-                --backend cranelift --threads 4 \
+                --backend llvm --threads 2 \
                 --cache-dir "$BUILD_CACHE" \
                 --runtime-bundle core-c-bootstrap \
                 --source src/lib --source test/02_integration/rendering \

@@ -437,6 +437,24 @@ name ?? "Anonymous"                   # Nil coalescing
 user?.name ?? "Unknown"               # Combined
 ```
 
+A coalescing fallback can return early from the function. When the lookup
+returns a value, the function uses that value and continues.
+
+```sdoctest:tag=example-coalescing-early-return
+>>> fn lookup(present: bool) -> i64?:
+...     if present:
+...         return 7
+...     nil
+>>> fn coalesce_return(present: bool) -> i64:
+...     val v = lookup(present) ??
+...         return -1
+...     v * 10
+>>> print coalesce_return(true)
+70
+>>> print coalesce_return(false)
+-1
+```
+
 ---
 
 ## Comprehensions
@@ -466,14 +484,20 @@ user?.name ?? "Unknown"               # Combined
 
 ### Arrays
 
-```simple
-val nums = [1, 2, 3]                 # Array<i64>
-val empty: [i64] = []                # Empty array with type
+This interpreter SDoctest shows zero-based indexing.
+
+```sdoctest:tag=example-array-literals
+>>> val nums = [1, 2, 3]                 # Array<i64>
+>>> val empty: [i64] = []                # Empty array with type
+>>> print nums[1]
+2
 ```
 
 ### Dictionaries
 
-```simple
+This illustrative literal shows dictionary syntax with mixed value types.
+
+```text
 val data = {"key": "value", "count": 42}
 ```
 
