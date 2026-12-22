@@ -17,9 +17,9 @@ which both compilers run the same way.
 | src/compiler_rust/lib/std (library of the seed) | 79 | 26 | converted (second change) |
 | test | 25 | 7 | converted (second change) |
 
-The last two rows were read by hand. Tests that check the seed's own formatting stay until the seed
-changes: `f64_contains_and_format_spec_spec.spl` with `f64_contains_and_format_probe.spl` (18 sites) and
-`short_grammar_interpreter_spec.spl:40`. `{'':24}` and `{'':12}` in `cli/parser.spl` never worked on the
+The last two rows were read by hand. Tests that checked the seed's own formatting changed with the seed
+(third change): `f64_contains_and_format_spec_spec.spl` with `f64_contains_and_format_probe.spl` (18 sites)
+and `short_grammar_interpreter_spec.spl:40`. `{'':24}` and `{'':12}` in `cli/parser.spl` never worked on the
 seed either (help text showed the braces); they are spaces now.
 
 ## Old and new output for each kind
@@ -97,3 +97,51 @@ Real functions before and after, on the seed: `Color.to_hex`, `Utf8Error.descrip
 same text. `MetricComparison.to_string` gave (14.1%) and gives (+14.1%): the seed's interpreter ignored the
 `+`, its JIT did not. `dashboard/charts.spl` did not parse (a parameter named `val`); it runs now. The other
 converted functions were not run.
+
+## Third change: the seed stops applying the specs
+
+Seed built from this change: sha256 21c05364c2482bf9 (source b386ec97518 plus this change). "Before" is the seed sha256 cd0ff396.
+
+| check | before | after |
+|---|---|---|
+| `f64_contains_and_format_probe.spl`, JIT and interpreter | 9 ok, 18 wrong, then an error on `{color:#fff}` | 31 ok on both; rc.78 also 31 |
+| `f64_contains_and_format_spec_spec.spl` | 5 of 14 | 14 of 14, JIT and interpreter |
+| Rust tests in `fstring_bug_tests.rs` for this change | 0 of 3 | 3 of 3 |
+| parser crate, library tests | | 521 passed, 1 ignored |
+| compiler crate, interpolation tests | | 23 passed, 0 failed |
+| `cases.spl` (the calls, not the specs) | 20 groups, 0 wrong | 20 groups, 0 wrong |
+
+Warning, with the source line: "W-STR-BRACE-001: `{x:.2f}` in string literal is kept as literal text: Simple has
+no Python-style format specs; call std.common.format inside the braces (format_fixed, ...)".
+
+All 55458 `.spl` files of the tree were parsed with the new parser (282 have a parse error, so their later
+strings were not seen). The warning came on the 20 frozen sites, on 34 lines of the two files above and on one
+test title in `format_spec.spl`, and on no CSS, JavaScript, JSON or dict text.
+
+Limits:
+
+- `{n:5}`, `{x:1.5}`, `{x:100%}` and `{x:5s}` stay literal without a warning. CSS and JavaScript texts have
+  the same form. A search found no such format spec in the tree.
+- The seed never supported `{x:?}`: it kept the text with a warning, and still does. The self-hosted compiler
+  prints the debug form.
+- The seed's code that formats a value by a spec (`ExprWithFormat` in the AST, `rt_value_format_string`) has
+  no source form that reaches it now. It is still there.
+
+Specs with CSS or JavaScript in their strings, old seed and new seed:
+
+| spec | old seed | new seed |
+|---|---|---|
+| `web_commands_spec` | 3 passed, 1 failed | 4 passed, 0 failed |
+| `statement_dispatch_class_spec` | 10 passed, 1 failed | 11 passed, 0 failed |
+| `js_differential_conformance_spec` | 8 passed, 0 failed | 8 passed, 0 failed |
+| `non_ascii_byte_len_scanners_spec` | 9 passed, 0 failed | 9 passed, 0 failed |
+| `li_marker_nth_path_key_spec` | 3 passed, 0 failed | 3 passed, 0 failed |
+| `dom_color_alpha_normalization_spec` | 3 passed, 0 failed | 3 passed, 0 failed |
+| `simple_web_html_hidden_attribute_spec` | 4 passed, 1 failed | 4 passed, 1 failed |
+| `simple_web_css_cascade_spec` | 10 passed, 0 failed | 10 passed, 0 failed |
+| `keyframe_selector_validation_spec` | 0 passed, 1 failed | 1 passed, 0 failed |
+| `flex_rtl_main_axis_spec` | 0 passed, 0 failed | 1 passed, 0 failed |
+| `es5_conformance_spec` | 54 passed, 0 failed | 54 passed, 0 failed |
+
+`browser_session_security_boundary_spec` reached the 170 s limit on both seeds, so it shows nothing. The one
+failure of `simple_web_html_hidden_attribute_spec` is there with both seeds.
