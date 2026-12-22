@@ -2108,3 +2108,9 @@ static only, with no refcount and no struct header:
 
 - **Filter/reduce `[f64]` & mixed literals (`_MirLoweringExpr/builtin_method_extras.spl`, `method_calls_literals.spl`, `expr_dispatch.spl`, `switch_operators_calls.spl`):** Contextual float lookup and typed `[f64]` filter/reduce predicates preserve native `f64` slots without redundant loop-body boxing (`array_filter_f64_callback_spec.spl`, `hosted_simple_core_packed_f64`, `hosted_simple_core_scalar_reducer`).
 - **Fresh text loop accum & returned-struct wrapper release (`array_move/text_accum_release_v1.spl`, `_MirLowering/returned_struct_free_v1.spl`):** Creation-time ownership tokens guard transient-scope struct/text releases before `mir_lowering_stmts.spl` cleanup.
+
+### Named nested functions that call themselves (2026-12-22)
+
+- `fn NAME(...)` in statement position is `val NAME = <lambda>` with `Stmt.binds_named_fn`; HIR defines NAME before the body, so the body reads the binding's own symbol. Ask `hir_local_fn_calls_itself(symbol, init)`; do not infer it from names.
+- Such a binding never enters `lambda_bindings`: inline expansion would not end. In the lifted body the name is the hidden environment argument, or the code pointer without captures (`self_symbol_id` in `lower_lambda_value_for_type`), and never a capture.
+- Specs: `test/01_unit/compiler/mir/nested_fn_self_call_spec.spl` (HIR interpreter, and LLVM IR built with clang and run).
