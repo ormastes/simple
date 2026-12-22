@@ -1,0 +1,63 @@
+"""Lengths that a client sends are compared before anything is added to them.
+Native arithmetic wraps and reads past the end give 0, so a length near 2^32,
+2^63 or 2^64 must be refused, not turned into a small one."""
+
+use std.spec
+use std.common.net.http_core.{body_decision, content_length_from_text, hex_chunk_size}
+use std.http.h2.hpack_primitives.{HpackIntResult, HpackStringResult, hpack_decode_int, hpack_decode_string}
+use std.http.ws.ws_parser.{ws_parse_frame}
+use std.http_server.range.{parse_range_header}
+
+fn bytes(values: [i64]) -> [u8]:
+    var out: [u8] = []
+    for value in values:
+        out.push(value as u8)
+    out
+
+fn first_range(header: text) -> (i64, i64):
+    match parse_range_header(header, 100):
+        case Ok(ranges): ranges[0]
+        case Err(_): (-1, -1)
+
+fn hpack_int_refused(values: [i64]) -> bool:
+    match hpack_decode_int(bytes(values), 0, 7):
+        case HpackIntResult.Ok(_): false
+        case HpackIntResult.Err(_): true
+
+fn hpack_text_refused(values: [i64]) -> bool:
+    match hpack_decode_string(bytes(values), 0):
+        case HpackStringResult.Ok(_): false
+        case HpackStringResult.Err(_): true
+
+describe "lengths from the wire":
+    it "refuses a Content-Length that does not fit":
+        expect(content_length_from_text("2147483647")).to_equal(2147483647)
+        expect(content_length_from_text("0000000000005")).to_equal(5)
+        for length in ["2147483648", "4294967296", "4294967301", "9223372036854775807", "9223372036854775808",
+            "18446744073709551615", "18446744073709551616", "18446744073709551621", "340282366920938463463374607431768211461"]:
+            expect(content_length_from_text(length)).to_equal(-1)
+            expect(body_decision([("Content-Length", length)], 1000, true).0 == "").to_equal(false)
+
+    it "refuses a chunk size that does not fit":
+        expect(hex_chunk_size("ff")).to_equal(255)
+        for size in ["100000000", "100000005", "7fffffffffffffff", "ffffffffffffffff", "10000000000000005"]:
+            expect(hex_chunk_size(size)).to_equal(-1)
+
+    it "does not wrap a range bound":
+        expect(first_range("bytes=18446744073709551621-")).to_equal((-1, -1))
+        expect(first_range("bytes=5-18446744073709551622")).to_equal((5, 99))
+        expect(first_range("bytes=-18446744073709551617")).to_equal((0, 99))
+        expect(first_range("bytes=9223372036854775807-9223372036854775807")).to_equal((-1, -1))
+
+    it "refuses an HPACK integer and string length that are too large or cut off":
+        expect(hpack_int_refused([127, 255, 255, 255, 255, 255, 255, 255, 255, 127])).to_equal(true)
+        expect(hpack_int_refused([127, 128, 128, 128, 128, 16])).to_equal(true)
+        expect(hpack_int_refused([127, 255])).to_equal(true)
+        expect(hpack_text_refused([127, 255, 255, 255, 255, 255, 255, 255, 255, 127, 97])).to_equal(true)
+        expect(hpack_text_refused([5, 97, 98])).to_equal(true)
+        expect(hpack_text_refused([2, 97, 98])).to_equal(false)
+
+    it "treats a WebSocket frame shorter than its length as incomplete":
+        for length in [[0, 0, 0, 1, 0, 0, 0, 0], [127, 255, 255, 255, 255, 255, 255, 255], [255, 255, 255, 255, 255, 255, 255, 255]]:
+            val frame = ws_parse_frame(bytes([130, 127] + length + [97, 98]), 0)
+            expect(frame.is_none()).to_equal(true)

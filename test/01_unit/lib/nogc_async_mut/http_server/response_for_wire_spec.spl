@@ -1,0 +1,61 @@
+"""What goes on the wire keeps the connection in step: no body where the client
+expects none, and no header that ends early."""
+
+use std.spec
+use std.http_server.response.{response_for_wire, serialize_response, serialize_response_bytes}
+use std.http_server.types.{HttpResponseData, default_response_data}
+
+fn answer(status: i64, headers: [(text, text)], body: text) -> HttpResponseData:
+    var response = default_response_data(status, "R", body)
+    response.headers = headers
+    response
+
+fn length_header(response: HttpResponseData) -> text:
+    for header in response.headers:
+        if header.0.lower() == "content-length":
+            return header.1
+    "none"
+
+fn body_on_wire(response: HttpResponseData) -> text:
+    serialize_response(response).split("\r\n\r\n")[1]
+
+describe "a response before it is written":
+    it "sends the header block of GET for HEAD, without the body":
+        val head = response_for_wire(answer(200, [], "hello"), "HEAD")
+        expect(length_header(head)).to_equal("5")
+        expect(body_on_wire(head)).to_equal("")
+        var binary = answer(200, [], "")
+        binary.body_bytes = [1u8, 2u8, 3u8]
+        val binary_head = response_for_wire(binary, "HEAD")
+        expect(length_header(binary_head)).to_equal("3")
+        expect(binary_head.body_bytes.len()).to_equal(0)
+        var file = answer(206, [("Content-Length", "4")], "")
+        file.body_file = "a.txt"
+        file.body_length = 4
+        val file_head = response_for_wire(file, "HEAD")
+        expect(length_header(file_head)).to_equal("4")
+        expect(file_head.body_file).to_equal("")
+        expect(body_on_wire(response_for_wire(answer(200, [], "hello"), "GET"))).to_equal("hello")
+
+    it "sends no body with 204 and 304":
+        for status in [204, 304]:
+            val bare = response_for_wire(answer(status, [("Content-Length", "5")], "hello"), "GET")
+            expect(bare.status).to_equal(status)
+            expect(body_on_wire(bare)).to_equal("")
+        expect(length_header(response_for_wire(answer(204, [("Content-Length", "5")], ""), "GET"))).to_equal("none")
+
+    it "answers 500 for a status that cannot end a request":
+        for status in [0, 99, 100, 103, 199, 1000]:
+            expect(response_for_wire(answer(status, [], "hello"), "GET").status).to_equal(500)
+
+    it "answers 500 when a header would end early":
+        for header in [("Location", "/x\r\nSet-Cookie: sid=evil"), ("Location", "/x\nSet-Cookie: a"), ("X", "a\rb"),
+            ("X", "a\u{0}b"), ("X\r\nY", "a"), ("X Y", "a"), ("", "a"), ("X:", "a")]:
+            val refused = response_for_wire(answer(302, [("Server", "s"), header], "secret"), "GET")
+            expect(refused.status).to_equal(500)
+            val wire = serialize_response(refused)
+            expect(wire.contains("evil") or wire.contains("secret")).to_equal(false)
+        var reason = answer(200, [], "")
+        reason.reason = "OK\r\nX: y"
+        expect(response_for_wire(reason, "GET").status).to_equal(500)
+        expect(response_for_wire(answer(200, [("X-Name", "a, b;c=\"d\"")], ""), "GET").status).to_equal(200)
