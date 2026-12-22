@@ -26252,27 +26252,19 @@ static SplArray* rt_io_recv_buffer_new(int64_t size, RtCoreArray** out_ca) {
     return arr;
 }
 
-#define RT_IO_RECV_SHRINK_MAX 65536
-
-/* Publish the `n` received bytes and give the unused storage back: callers ask
- * for 64 KB and may receive one byte. Up to RT_IO_RECV_SHRINK_MAX the block is
- * cut in place. A larger one can be a mapping of its own, which cannot shrink
- * below a page, so a short read is copied out and the old bytes are wiped. */
+/* Publish the `n` received bytes. Callers ask for 64 KB and may receive one
+ * byte: a read that used at most half of its buffer is copied into an array of
+ * its own size. The old bytes may be a password, so they are wiped first; a
+ * shrinking realloc could move the block and free it unwiped. */
 static void rt_io_recv_buffer_fit(RtCoreArray* ca, int64_t n) {
     ca->len = n;
     int64_t fit = n > 4 ? n : 4;
-    if (fit >= ca->cap || (ca->cap > RT_IO_RECV_SHRINK_MAX && n > ca->cap / 2)) return;
-    void* data;
-    if (ca->cap <= RT_IO_RECV_SHRINK_MAX) {
-        data = rt_observed_realloc_v1(ca->data, (size_t)fit);
-        if (!data) return; /* the larger block stays valid */
-    } else {
-        data = rt_observed_malloc_v1((size_t)fit);
-        if (!data) return;
-        memcpy(data, ca->data, (size_t)n);
-        spl_pbkdf512_clear(ca->data, (size_t)n);
-        free(ca->data);
-    }
+    if (fit > ca->cap / 2) return;
+    void* data = rt_observed_malloc_v1((size_t)fit);
+    if (!data) return; /* the larger block stays valid */
+    memcpy(data, ca->data, (size_t)n);
+    spl_pbkdf512_clear(ca->data, (size_t)n);
+    free(ca->data);
     core_aux_note_array(fit - ca->cap);
     ca->data = data;
     ca->cap = fit;
