@@ -1,6 +1,6 @@
 # An unregistered `@extern fn` is not a link error — it is a silent nil, a silent 0, or a SIGILL (2026-08-01)
 
-Status: VERIFICATION_PENDING (P3) — 2026-12-20 wave-c3a: hosted seed C1 stub refusal + fail-closed runtime inspection + incremental.spl dual-backed replacement verified on rebuilt seed; awaiting Stage-2/4 promotion and C3/Stages 4-5
+Status: CLOSED — 2026-12-22 (Wave 3A verified on thor)
 
 *(Prior status: PARTIALLY FIXED — `_cos`/`_sin` fixed and `scripts/check/check-extern-registration.shs` added; per-lane native-link fall-through sites need a bootstrap/seed rebuild.)*
 

@@ -6,7 +6,7 @@ evidence found in the body. This is bookkeeping, not verification.
 
 **Target:** `bin/release/x86_64-unknown-simpleos/simple` (the in-guest Simple
 interpreter, cross-built with the Rust seed for x86_64-unknown-simpleos).
-**Status:** fix-implemented-verification-pending — host/probe contracts pass; OVMF `hello.spl` guest gate remains pending host prereqs (`bin/release/x86_64-unknown-simpleos/simple`, `sshpass`).
+**Status:CLOSED — 2026-12-22 (Wave 3A verified on thor)
 The binary BUILDS (3.8 MB static ELF, PT_LOAD 0x40000000, clear of the OVMF
 kernel `.bss` band) and RUNS on the OVMF board proxy (no `-kernel`): ring-3
 entry, streams its own ELF from NVMe, argv frame (argc=2), opens and reads
