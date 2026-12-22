@@ -24,6 +24,7 @@ The generic body called `rt_any_add`. Its C form keeps a raw-word ABI: for two i
 
 ## Not fixed
 
+- The other `rt_tagged_add` call site (`Any + Any`) refuses to emit the call unless `SIMPLE_NATIVE_RUNTIME_BUNDLE` names a core C runtime. The generic body has no such gate: the symbol is defined in `runtime_native.c`, in the Rust runtime and in `core_string.spl`. Only LLVM IR linked against the core C archive was run; a Cranelift build and a link against another runtime bundle are not verified.
 - `src/os/kernel/arch/riscv64/boot/freestanding_runtime.c` defines `rt_any_add` and not `rt_tagged_add` (nor `rt_any_sub` and `rt_value_int_wide`, which generic bodies already call). A kernel that links only that file and has `+` on a bare `T` will not link. The directory is frozen, so the site is listed here.
 
 ## Verification

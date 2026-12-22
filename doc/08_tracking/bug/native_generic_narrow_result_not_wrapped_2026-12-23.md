@@ -7,11 +7,11 @@
 
 | use | native before | native after | HIR interpreter |
 |---|---|---|---|
-| `val r: u8 = sum(200u8, 100u8)` | 44 | 44 | 300 |
+| `val r: u8 = sum(200u8, 100u8)` | 44 | 44 | 44 |
 | `sum(200u8, 100u8) as i64` | 300 | 44 | 300 |
 | `val r = sum(a, b)` with `u8` locals, then `r as i64` | 300 | 44 | 300 |
-| `val r: i8 = sum(100i8, 100i8)` | -56 | -56 | 200 |
-| `val r: u16 = sum(65000u16, 1000u16)` | 464 | 464 | 66000 |
+| `val r: i8 = sum(100i8, 100i8)` | -56 | -56 | -56 |
+| `val r: u16 = sum(65000u16, 1000u16)` | 464 | 464 | 464 |
 
 ## Cause and fix
 
@@ -22,7 +22,7 @@ The erased body adds two words and has no width. The call site knows the type: i
 
 ## Not fixed
 
-- The HIR interpreter does not wrap any of these (column 4). Narrow stores and casts in the interpreter belong to another lane; this record is the note for it.
+- The HIR interpreter still gives 300 for the two forms without a narrow binding (`.. as i64` and an inferred binding). Column 4 is measured on release at e8fe34b6523, where the narrow stores of another lane are in; before that every row was unwrapped (300, 200, 66000). Narrow stores and casts in the interpreter belong to that lane; this record is the note for it.
 - A narrow result that is used without a cast, a typed binding or an operator (for example passed straight to `print`) keeps the unwrapped word.
 
 ## Verification
