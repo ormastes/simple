@@ -354,15 +354,32 @@ No kernel with these changes has been booted. Not shown: windows without
 degradation, a 4K frame that fits the heap, or visible window text.
 
 `rt_array_free` was a no-op in every earlier kernel, so a wrong release in Simple
-code was harmless there and now is not. It is shallow and trusts its caller: it
-has no reference count and no registry of live arrays, which the hosted runtime
-checks. The host test covers reuse after release, a grown (out-of-line) buffer,
-an immediate second release, nil, a string and a surviving neighbour. It does not
-cover borrowed or shared arrays, use after release, or a second release after the
-block has been reused, which would free the new owner's array.
+code was harmless there and now is not. It releases the header and the slot
+buffer, never an element. It refuses anything that is not a live heap block
+holding an array: text, objects outside the heap, an array already released and
+stale addresses inside another block. It has no reference count, so it cannot
+see a second holder, and an address reused by a new array is accepted.
+
+In the kernel of 2026-12-22 (sha256 `acda7407989e...`) 735 code sites refer to it.
+All but the two library wrappers `heap_release_sole_array` and
+`heap_release_sole_u32_array` sit behind `rt_object_release_ok(..) == 1`, a weak
+stub that returns 0 here, so they never run. Defining that function would
+activate them all. Two wrapper callers are not sole owners by construction:
+`DesktopShell.runtime_content_frames` and `_evict_baremetal_web_cache` release
+`last_pixels`, which an earlier content frame also referenced. From the source
+that frame is finished by then; nothing enforces it.
 
 The sampled window assumes the filter's blur limit of 4 px. It must follow that
 limit if it is raised.
+
+### Related: Ctrl+Alt shortcuts on the PS/2 path (committed, spec not run)
+
+`Compositor.process_ps2_scancode` never set `pending_shortcut`, unlike the
+`HostInputEvent` path. The x86_64 desktop uses the PS/2 path, so no Ctrl+Alt
+shortcut worked there, including the theme switch on Ctrl+Alt+T. The new cases in
+`test/01_unit/os/compositor/ps2_input_parity_spec.spl` have not been run, neither
+before nor after the change: the spec pulls in 576 modules, and the interpreter
+run was stopped because of its memory use. The change compiles in the kernel.
 
 ### The six boots (limit reached)
 

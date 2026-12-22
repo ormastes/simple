@@ -28,6 +28,7 @@ extern RV rt_array_new(RV capacity);
 extern signed char rt_array_push(RV arr, RV value);
 extern void rt_array_free(RV arr) __attribute__((weak));
 extern RV rt_string_find(RV s, RV needle);
+extern RV rt_string_new_literal(RV data, RV len);
 extern RV rt_string_rfind(RV s, RV needle);
 /* Weak: the kernel link binds a missing one to a silent "return 0" stub, so
  * absence has to be reported here instead of crashing the probe. */
@@ -319,6 +320,27 @@ static void array_free_case(void)
     rt_array_free(stale);
     want("stale release leaves the new owner alone", ((uint64_t *)((uint64_t)stale & ~7UL))[0], before);
     rt_array_free(top);
+
+    /* Text is shared: "" and repeated literals are one object each. Releasing an
+     * array must leave its text elements alone, and text itself is refused. */
+    static const char word[] = "shared literal";
+    RV lit = rt_string_new_literal((RV)word, 14);
+    RV empty = rt_string_new(0, 0);
+    want("a repeated literal is one object", (uint64_t)rt_string_new_literal((RV)word, 14), (uint64_t)lit);
+    want("empty text is one object", (uint64_t)rt_string_new(0, 0), (uint64_t)empty);
+    RV texts = rt_array_new(TAG_INT(16));
+    rt_array_push(texts, lit);
+    rt_array_push(texts, lit);
+    rt_array_push(texts, empty);
+    uint64_t was[2] = {((uint64_t *)((uint64_t)lit & ~7UL))[0], ((uint64_t *)((uint64_t)empty & ~7UL))[0]};
+    rt_array_free(texts);
+    rt_array_free(lit);
+    rt_array_free(empty);
+    RV reuse = rt_array_new(TAG_INT(16)); /* would land on a released text */
+    want("literal header is untouched", ((uint64_t *)((uint64_t)lit & ~7UL))[0], was[0]);
+    want("empty header is untouched", ((uint64_t *)((uint64_t)empty & ~7UL))[0], was[1]);
+    want("literal text is untouched", (uint64_t)rt_string_find(lit, text("literal")), (uint64_t)rt_string_find(text(word), text("literal")));
+    rt_array_free(reuse);
 
     /* A static object, inside or outside the kernel image, is never released. */
     static uint64_t fixed[16] __attribute__((aligned(16)));
