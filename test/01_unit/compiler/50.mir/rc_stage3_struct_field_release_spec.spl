@@ -364,6 +364,111 @@ fn t_fa_stash(k: text) -> i64:
 fn t_fa_stasho(k: text) -> i64:
     val m = mxa(k)
     stash(m.items[0])
+
+struct NestT:
+    inner: Named
+    tag: text
+
+fn accum(k: text) -> text:
+    var out = "seed"
+    out = out + k
+    out = out + k
+    out
+
+fn acc_named(k: text) -> Named:
+    var out = "seed"
+    out = out + k
+    Named(name: out, n: 1)
+
+fn name_len(x: Named) -> i64:
+    x.name.len() + x.n
+
+fn name_of(x: Named) -> text:
+    x.name
+
+fn outer_len(o: NestT) -> i64:
+    o.tag.len() + o.inner.name.len()
+
+fn relabel(x: Named) -> text:
+    var r = x.name
+    r = r + "suffix"
+    r
+
+fn literal_temp(k: text) -> i64:
+    var acc = "seed"
+    acc = acc + k
+    val a = name_len(Named(name: acc, n: 1))
+    val b = name_len(Named(name: acc, n: 2))
+    a + b + acc.len()
+
+fn literal_temp_then_append(k: text) -> text:
+    var acc = "seed"
+    acc = acc + k
+    val a = name_len(Named(name: acc, n: 1))
+    acc = acc + k
+    acc
+
+fn literal_temp_field_kept(k: text) -> i64:
+    var acc = "seed"
+    acc = acc + k
+    val held = name_of(Named(name: acc, n: 1))
+    acc = acc + k
+    held.len() + acc.len()
+
+fn factory_temp(k: text) -> i64:
+    name_len(acc_named(k))
+
+fn factory_let_lent_twice(k: text) -> i64:
+    val m = acc_named(k)
+    name_len(m) + name_len(m)
+
+fn factory_field_kept(k: text) -> text:
+    name_of(acc_named(k))
+
+fn factory_let_field_read(k: text) -> text:
+    val m = acc_named(k)
+    relabel(m)
+
+fn nested_temp(k: text) -> i64:
+    var acc = "seed"
+    acc = acc + k
+    val a = outer_len(NestT(inner: Named(name: acc, n: 1), tag: accum(k)))
+    a + acc.len()
+
+fn acc_opt(k: text) -> Opt:
+    var out = "seed"
+    out = out + k
+    Opt(note: out, n: 1)
+
+fn acc_kind(k: text) -> Ek:
+    var out = "seed"
+    out = out + k
+    Ek(kind: Kind.Word(out), n: 1)
+
+fn acc_opt_let(k: text) -> text?:
+    val m = acc_opt(k)
+    m.note
+
+fn acc_opt_early(k: text) -> text?:
+    val m = acc_opt(k)
+    if m.n > 0:
+        return m.note
+    None
+
+fn acc_opt_bound(k: text) -> text?:
+    val m = acc_opt(k)
+    val r = m.note
+    r
+
+fn acc_kind_let(k: text) -> Kind:
+    val m = acc_kind(k)
+    m.kind
+
+fn acc_opt_literal(k: text) -> text?:
+    var acc = "seed"
+    acc = acc + k
+    val m = Opt(note: acc, n: 1)
+    m.note
 """
 
 fn short_name(name: text) -> text:
@@ -702,6 +807,37 @@ val GLOBAL: [text] = ["t_pl_stash", "t_pl_stash_direct", "t_pl_stash_text", "t_p
     "t_fn_stasho", "t_fa_stasho", "t_opt_stash", "t_fo_stash"]
 val TEXT_FIELD: [text] = ["t_named_let", "t_named_opt"]
 
+# Copy of `f` with every rt_rc_retain_value before a struct store removed.
+fn without_store_retains(f: MirFunction) -> MirFunction:
+    var blocks: [MirBlock] = []
+    for b in f.blocks:
+        var insts: [MirInst] = []
+        var i = 0
+        while i < b.instructions.len():
+            val inst = b.instructions[i]
+            var drop = false
+            match inst.kind:
+                case Call(_, fo, _):
+                    if callee_text(fo) == "rt_rc_retain_value" and i + 1 < b.instructions.len():
+                        drop = match b.instructions[i + 1].kind:
+                            case Aggregate(_, _, _): true
+                            case _: false
+                case _: ()
+            if not drop:
+                insts.push(inst)
+            i = i + 1
+        blocks.push(MirBlock(id: b.id, label: b.label, instructions: insts, terminator: b.terminator))
+    MirFunction(..f, blocks: blocks)
+
+# An accumulator (`acc = acc + x`) is a counted local too, so a struct holding
+# one releases a real count.
+val ACC_FREED: [text] = ["accum", "literal_temp", "literal_temp_then_append", "factory_temp",
+    "factory_let_lent_twice", "factory_let_field_read"]
+# The callee hands the field out, or the literal nests another one: the struct
+# free stays conservative and leaves the block, so only safety is checked.
+val ACC_KEPT: [text] = ["literal_temp_field_kept", "factory_field_kept", "nested_temp"]
+val ACC_ERASED: [text] = ["acc_opt_let", "acc_opt_early", "acc_opt_bound", "acc_kind_let", "acc_opt_literal"]
+
 var FNS: [Dict<text, MirFunction>] = []
 
 fn errors_of(names: [text]) -> text:
@@ -734,3 +870,21 @@ describe "stage 3 value read out of a freed struct":
         expect(errors_of(TEXT_FIELD)).to_equal("")
         val r = run_case(FNS[0], "t_named_let")
         expect("{r.live_texts} {r.live_blocks}").to_equal("0 0")
+
+describe "stage 3 accumulator text held by a struct":
+    it "is released exactly once with the struct":
+        expect(errors_of(ACC_FREED)).to_equal("")
+        for name in ACC_FREED:
+            val r = run_case(FNS[0], name)
+            expect("{name} {r.live_texts} {r.live_blocks}").to_equal("{name} 0 0")
+
+    it "stays alive while a field read out of the struct holds it":
+        expect(errors_of(ACC_KEPT)).to_equal("")
+
+    it "stays alive when read out of an optional or enum field":
+        expect(errors_of(ACC_ERASED)).to_equal("")
+
+    it "reports a use after free when the struct store takes no count":
+        val fns = lower_rc3()
+        fns["literal_temp"] = without_store_retains(fns["literal_temp"])
+        expect(run_case(fns, "literal_temp").err != "").to_equal(true)

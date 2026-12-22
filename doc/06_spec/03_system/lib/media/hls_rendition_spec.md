@@ -11,6 +11,16 @@ expect(select_hls_rendition(master_playlist(), 500000, codecs).unwrap().name).to
 expect(select_hls_rendition(master_playlist(), 499999, codecs).is_err()).to_equal(true)
 ```
 
+## keeps adaptive playback on the lowest supported variant below every declared rate
+
+```simple
+val codecs = ["avc1.42e01e", "mp4a.40.2"]
+expect(select_adaptive_hls_rendition(master_playlist(), 499999, codecs).unwrap().name).to_equal("low.m3u8")
+expect(select_adaptive_hls_rendition(master_playlist(), 2000000, codecs).unwrap().name).to_equal("high.m3u8")
+expect(select_adaptive_hls_rendition(master_playlist(), 499999, ["ec-3"]).is_err()).to_equal(true)
+expect(select_adaptive_hls_rendition(master_playlist(), 0, codecs).is_err()).to_equal(true)
+```
+
 ## requires every listed codec and checks all variant paths
 
 ```simple

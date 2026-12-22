@@ -97,3 +97,75 @@ fn static_method_checks_arity_and_respects_defaults() {
     )
     .expect("valid static method default calls should lower");
 }
+
+/// `use shared.{Shared as Core}` while another import reaches a class really
+/// named `Core`: the importing file's `Core` must stay `Shared`
+/// (bug=seed_import_alias_rebound_by_same_named_class_2026-12-22).
+fn lower_with_aliased_core(main_body: &str, other_first: bool) -> Result<crate::hir::HirModule, String> {
+    use crate::hir::lower::lowerer::Lowerer;
+    use crate::module_resolver::ModuleResolver;
+
+    // Several fixture trees are built on one thread; the probe cache would
+    // answer for the previous one.
+    crate::fs_probe::clear_fs_probe_cache();
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        src.join("core.spl"),
+        "class Core:\n    blocks: i64\n\nimpl Core:\n    fn open(path: text) -> i64:\n        self.blocks\n\nfn core_limit() -> i64:\n    8\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("shared.spl"),
+        "use core.{Core}\n\nclass Shared:\n    inner: Core\n    mounted: bool\n    next: i64\n\nimpl Shared:\n    fn open(path: text, flags: i64) -> i64:\n        self.next + flags\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("other.spl"),
+        // A different import list than shared.spl's, so `Core` is loaded again.
+        "use core.{Core, core_limit}\n\nfn blocks_of(c: Core) -> i64:\n    c.blocks\n",
+    )
+    .unwrap();
+    let alias = "use shared.{Shared as Core}\n";
+    let other = "use other.{blocks_of}\n";
+    let source = if other_first {
+        format!("{other}{alias}\n{main_body}")
+    } else {
+        format!("{alias}{other}\n{main_body}")
+    };
+    let main_path = src.join("main.spl");
+    std::fs::write(&main_path, &source).unwrap();
+    let ast = simple_parser::Parser::new(&source).parse().unwrap();
+    let resolver = ModuleResolver::new(dir.path().to_path_buf(), src);
+    Lowerer::with_module_resolver(resolver, main_path)
+        .lower_module(&ast)
+        .map_err(|e| e.to_string())
+}
+
+#[test]
+fn aliased_import_keeps_its_class_when_a_same_named_class_is_also_imported() {
+    for other_first in [false, true] {
+        let module = lower_with_aliased_core("fn probe(d: Core) -> i64:\n    d.open(\"x\", 2) + d.next\n", other_first)
+            .unwrap_or_else(|e| panic!("other_first={other_first}: {e}"));
+        let probe = module.functions.iter().find(|f| f.name == "probe").unwrap();
+        assert_eq!(
+            module.types.get_type_name(probe.params[0].ty),
+            Some("Shared"),
+            "other_first={other_first}"
+        );
+        // `next` is the third field of Shared; Core has only one.
+        let body = format!("{:?}", probe.body);
+        assert!(body.contains("field_index: 2"), "other_first={other_first}: {body}");
+    }
+}
+
+#[test]
+fn aliased_import_still_checks_arity_against_its_own_class() {
+    for other_first in [false, true] {
+        let err = lower_with_aliased_core("fn probe(d: Core) -> i64:\n    d.open(\"x\")\n", other_first)
+            .err()
+            .expect("one argument is too few for Shared.open");
+        assert!(err.contains("Shared.open") && err.contains("flags"), "other_first={other_first}: {err}");
+    }
+}
