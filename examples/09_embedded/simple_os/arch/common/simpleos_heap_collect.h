@@ -6,15 +6,16 @@
  * compiler releasing them by ownership; this does not replace the
  * reference-counted memory model that was decided for that.
  *
- * Conservative and non-moving. Every aligned 8-byte word of the roots and of
- * each reached block is taken for a reference if it can be one, so a wrong
- * guess keeps memory and never frees it. Recognised forms, for an address
+ * Conservative and non-moving. Eight bytes are taken for a reference if they can
+ * be one, so a wrong guess keeps memory and never frees it. Roots are read at
+ * every byte, because the compiler packs module variables without regard to
+ * alignment; reached blocks at every aligned 8-byte word. Recognised forms, for an address
  * anywhere in a block or one past its end:
  *   raw address                       (rt_alloc structs, C pointers)
  *   address with a tag in bits 0..2   (heap values: tag 1)
  *   either of those, times 8          (ENCODE_INT of an address)
- * NOT recognised: an address split over two words, stored in 32 bits or at an
- * unaligned place, XORed, or known only to a device. Pin such blocks.
+ * NOT recognised: an address split over two words, stored in 32 bits, XORed, at
+ * an unaligned place inside a block, or known only to a device. Pin such blocks.
  *
  * Use of the header of a LIVE block: free_next holds the owner for the heap
  * report and is left alone; free_previous, NULL after every allocation, holds
@@ -140,10 +141,11 @@ static inline void simpleos_collect_word(SimpleosCollector *c, uint64_t w)
     }
 }
 
-static inline void simpleos_collect_scan(SimpleosCollector *c, const void *from, const void *to)
+/* Whole 8-byte words from `p`, which need not be aligned. */
+static inline void simpleos_collect_words(SimpleosCollector *c, const unsigned char *p,
+                                          size_t words)
 {
-    const uint64_t *p = (const uint64_t *)(((uintptr_t)from + 7) & ~(uintptr_t)7);
-    const uint64_t *end = (const uint64_t *)((uintptr_t)to & ~(uintptr_t)7);
+    const unsigned char *end = p + words * 8;
     while (p < end) {
 #if defined(__x86_64__)
         /* Boot files are compiled without optimisation, and most words are
@@ -168,9 +170,25 @@ static inline void simpleos_collect_scan(SimpleosCollector *c, const void *from,
                 : "cc", "memory");
         if (p >= end) break;
 #endif
-        simpleos_collect_word(c, *(const volatile uint64_t *)p);
-        p++;
+        uint64_t word;
+        __builtin_memcpy(&word, p, 8);
+        simpleos_collect_word(c, word);
+        p += 8;
     }
+}
+
+static inline void simpleos_collect_block(SimpleosCollector *c, const SimpleosHeapBlock *b)
+{
+    simpleos_collect_words(c, (const unsigned char *)(b + 1),
+                           (simpleos_reclaim_span(b) - sizeof(*b)) / 8);
+}
+
+static inline void simpleos_collect_root(SimpleosCollector *c, SimpleosCollectSpan span)
+{
+    const unsigned char *from = span.from;
+    size_t bytes = (size_t)((const unsigned char *)span.to - from);
+    for (size_t shift = 0; shift < 8 && shift + 8 <= bytes; shift++)
+        simpleos_collect_words(c, from + shift, (bytes - shift) / 8);
 }
 
 /* Never free this block. `payload` must be the address the allocator returned,
@@ -221,15 +239,15 @@ static inline SimpleosCollectStatus simpleos_collect_run(SimpleosCollector *c,
     SimpleosHeapBlock *first = (SimpleosHeapBlock *)h->storage;
 
     c->work = SIMPLEOS_COLLECT_END;
-    for (unsigned i = 0; i < count; i++) simpleos_collect_scan(c, roots[i].from, roots[i].to);
+    for (unsigned i = 0; i < count; i++) simpleos_collect_root(c, roots[i]);
     for (SimpleosHeapBlock *b = first; b; b = simpleos_reclaim_next(h, b))
         if (simpleos_collect_is_live(b) && b->free_previous == SIMPLEOS_COLLECT_PIN)
-            simpleos_collect_scan(c, b + 1, (unsigned char *)b + simpleos_reclaim_span(b));
+            simpleos_collect_block(c, b);
     while (c->work != SIMPLEOS_COLLECT_END) {
         SimpleosHeapBlock *b = c->work;
         c->work = b->free_previous;
         b->free_previous = SIMPLEOS_COLLECT_END; /* reached and scanned */
-        simpleos_collect_scan(c, b + 1, (unsigned char *)b + simpleos_reclaim_span(b));
+        simpleos_collect_block(c, b);
     }
 
     for (SimpleosHeapBlock *b = first; b;) {

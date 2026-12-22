@@ -1,7 +1,7 @@
 # SimpleOS: give back the memory of a repaint
 
-Status: written, off by default. The self-check passes on the host. No kernel has
-been built with it yet.
+Status: written, off by default. The self-check passes on the host. The first run
+of the desktop kernel in mode 3 found a missed root, now repaired (see Roots).
 Problem: `doc/08_tracking/bug/simpleos_desktop_repaint_heap_growth_2026-12-23.md`
 
 ## Goal
@@ -52,12 +52,18 @@ kernel structs lack. The kernel's `rt_gc_*` functions are empty.
 | Saved registers | rbx, rbp, r12 to r15 |
 | Device memory whose address only a device knows | pinned in `nvme_alloc_aligned`, `rt_dma_alloc`, `rt_alloc_page_aligned` |
 
+Roots are read at every byte. The compiler packs module variables: 1,281 of about
+2,000 in the desktop kernel lie at 4 past a multiple of 8. The first version read
+aligned words only, freed the active theme, and mode 3 stopped in
+`active_wm_theme_id`. An audit by reading had missed this.
+
 It refuses to run when another processor was started, when the stack is unknown,
 or when the struct registry was used (it holds every struct's address for good).
 
 ### Forms of an address
 
-Recognised at every aligned 8-byte word, for any address inside a block or one
+Recognised at every byte of a root and at every aligned 8-byte word of a heap
+block, for any address inside a block or one
 past its end: raw; with tag bits 0 to 2; times 8 (tagged integer); tagged, then
 times 8. A number that looks like an address keeps a block too long, which is safe.
 
@@ -69,7 +75,7 @@ Not recognised, with the reason it does not occur across a collection:
 | Address in the upper 32 bits | `rt_gui_draw_text` | not linked into this kernel; an argument only |
 | Two 32-bit halves | virtio descriptors | halves are adjacent and form the 8-byte address |
 | Hash of an address | text literal cache | the full address is stored beside it |
-| Unaligned or XORed | none found | - |
+| Unaligned inside a heap block, or XORed | none found by reading; mode 3 is the test | - |
 
 Pages of the physical page allocator are not scanned. In this kernel they hold
 page tables and device rings. This was found by reading the callers, not by a test.

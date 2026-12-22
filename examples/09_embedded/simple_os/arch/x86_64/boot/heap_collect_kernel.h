@@ -80,7 +80,7 @@ static const char *heap_collect_run_now(uint64_t *cycles)
 
 static void heap_collect_field(const char *name, uint64_t value)
 {
-    serial_puts(name);
+    _serial_puts_impl(name);
     serial_put_dec((int64_t)value);
 }
 
@@ -94,10 +94,10 @@ static void heap_collect(const char *reason)
     uint64_t hz = _bm_tsc_frequency_hz(), us = hz ? cycles / (hz / 1000000 + 1) : 0;
     if (us > longest) longest = us;
     heap_collect_live_after = heap_live;
-    serial_puts("[heap] collect reason=");
-    serial_puts(reason);
-    serial_puts(" status=");
-    serial_puts(status);
+    _serial_puts_impl("[heap] collect reason=");
+    _serial_puts_impl(reason);
+    _serial_puts_impl(" status=");
+    _serial_puts_impl(status);
     heap_collect_field(" us=", us);
     heap_collect_field(" longest_us=", longest);
     heap_collect_field(" before=", before);
@@ -108,7 +108,7 @@ static void heap_collect(const char *reason)
     heap_collect_field(" held_written=", heap_collector.held_written);
     heap_collect_field(" held_reached=", heap_collector.held_reached);
     heap_collect_field(" held_owner=", (uint64_t)(uintptr_t)heap_collector.held_example_owner);
-    serial_puts("\r\n");
+    _serial_puts_impl("\r\n");
 }
 
 /* From here on new blocks may be freed; everything live now stays for good. */
@@ -116,10 +116,10 @@ void rt_baremetal_heap_collect_arm(void)
 {
     int ok = simpleos_collect_arm(&heap_collector) == SIMPLEOS_COLLECT_OK;
     heap_collect_live_after = heap_live;
-    serial_puts(ok ? "[heap] collect armed" : "[heap] collect refused: damaged heap");
+    _serial_puts_impl(ok ? "[heap] collect armed" : "[heap] collect refused: damaged heap");
     heap_collect_field(" mode=", SIMPLEOS_HEAP_COLLECT);
     heap_collect_field(" live=", heap_live);
-    serial_puts("\r\n");
+    _serial_puts_impl("\r\n");
 }
 
 /* Called by the desktop loop between two events. `waiting`: input has arrived. */

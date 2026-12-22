@@ -62,6 +62,24 @@ static void every_reference_form(void)
     }
 }
 
+/* The compiler packs module variables: many lie at 4 past a multiple of 8. */
+static void variables_at_every_byte(void)
+{
+    for (int at = 0; at < 8; at++) {
+        reset(0);
+        CHECK(simpleos_collect_arm(&col) == SIMPLEOS_COLLECT_OK);
+        unsigned char *kept = take(48), *last = take(48);
+        uint64_t value = raw(kept) | 1, end = raw(last) << 3;
+        memcpy((unsigned char *)root + 8 + at, &value, 8);
+        memcpy((unsigned char *)root + 56 - at, &end, 8); /* up to the last byte */
+        CHECK(collect() == SIMPLEOS_COLLECT_OK);
+        CHECK(col.kept_blocks == 2 && col.freed_blocks == 0);
+        memset(root, 0, sizeof(root));
+        CHECK(collect() == SIMPLEOS_COLLECT_OK);
+        CHECK(col.freed_blocks == 2 && heap.used == 0);
+    }
+}
+
 static void survivors_through_older_blocks(void)
 {
     reset(0);
@@ -215,6 +233,7 @@ static void random_graph(void)
 int main(void)
 {
     every_reference_form();
+    variables_at_every_byte();
     survivors_through_older_blocks();
     hidden_pointer_is_found();
     shared_table_filled_late();
