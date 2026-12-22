@@ -53,6 +53,14 @@ research
   real Simple process not done yet.
 - hostwm lane: branch work/rel100-theme-hostwm-20261222. simpleos lane: work/rel100-theme-simpleos-20261222
   (768-row paint and degraded windows; another session owns baremetal_stubs.c, rt_extras.c, engine.spl).
+- theme-css lane (work/rel100-theme-css-20261222): four packages implemented from the brief and iterated on
+  Electron 42.5.0 captures; brief section 17 lists every change with its reason. glass is a family, glass_light a
+  package. app.ui.web.html.generate_css serves the four configs through the structural adapter (the compatibility
+  sheet under them broke wallpaper, bar and button geometry); other themes are unchanged. Motion runtime: curve
+  table, two-edge pill, velocity-carrying retarget, effect table, state mirror, scroll fades, toast timer.
+  rc.71 interpreter cannot run the widget store or the theme loader (array index-assign reads back as unknown;
+  text + char fails), so snapshots and the Simple render go through native builds. Edits to the frozen paths
+  src/app/browser and src/os are kept in separate last commits and wait for the owner's approval.
 
 ### 2026-12-22 16:00 — evidence rules after the rc.71 interpreter fault
 

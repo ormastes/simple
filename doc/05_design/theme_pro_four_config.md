@@ -6,6 +6,8 @@
 **Supersedes for these four configs:** `config/themes/raw/liquid_glass/DESIGN.md`, the colour and motion values in `config/themes/{liquid_dark,liquid_light,glass_dark}/base.css` (decision D2). `DESIGN.md` is rewritten from this brief afterwards.
 **Date:** 2026-12-22
 
+**Changed after rendering:** section 17 lists every value and rule that differs from sections 1 to 16, with the reason. Where they disagree, section 17 and the files under `config/themes/` are current.
+
 Status words used below:
 
 - **now**: the in-house web renderer paints it today, by code reading at base `0f8b7d784dc77`. Nothing was rendered for this brief, so every "now" still needs one pixel check.
@@ -1208,3 +1210,63 @@ The dialog is centred by the adapter with `transform: translate(-50%, -50%)`. It
 - Decision for the user at step 2: glass uses Nunito until Inter is bundled (RW-10). Nunito's rounded terminals suit liquid more than glass, so the glass configs are judged with a typeface that is not their intended one unless RW-10 is done first.
 - The `--simple-tab-pill-background` token name may not pass the base-file validator (section 10.6).
 - `:is()` and `:has()` are used in two rules (5.2, 10.6); the renderer lists both as supported selectors, unverified by render.
+
+## 17. Changes made after rendering (2026-12-22)
+
+Everything above was written before any pixel existed. The items below were changed while iterating on Electron 42.5.0 captures. Token values in `config/themes/*/base.css` are the source of truth; the contrast table of section 12 is recomputed by `test/01_unit/lib/common/ui/theme_four_config_spec.spl`, so the printed numbers in section 12 are historical.
+
+### 17.1 Material
+
+| Item | Was | Now | Reason |
+|---|---|---|---|
+| liquid_dark well | `rgba(4,8,18,0.50)`, secondary 0.25 | `rgba(4,8,18,0.32)`, secondary 0.16 | With 0.50 the content area read as an opaque slab; nothing behind a window showed. 0.32 is the lowest value that keeps every row of the table. |
+| liquid_dark `--ui-error` | `#ff9a9a` | `#ffb9b9` (tint, chip and toast bar follow) | The thinner well needs a lighter error ink for the 4.5:1 rows. |
+| liquid_light well | 0.56 | unchanged | Already at its limit: the field edge, success and accent ink rows fail below about 0.50 over a black backdrop. |
+| glass wells | 0.46 / 0.50 | unchanged | Glass keeps its frost on purpose; this is now one of the visible differences from liquid. |
+| glass_light shell and `--ui-solid-shell`, `--app-bg` | `rgba(250,250,252,0.74)`, `#f3f3f5` | `rgba(232,234,240,0.72)`, `#e8eaf0` | A white shell under white wells looked like liquid_light without the capsules. A porcelain-grey shell lets the wells, the keyline and the glare band read. |
+| glass_light keyline (first layer of `--ui-shadow-1..4`) | alpha 0.08 to 0.12 | 0.16 to 0.26 | The cut edge was invisible in light mode. |
+| glass_light wallpaper | cool 0.30, warm 0.30 | cool 0.44, warm 0.40, slightly deeper base | Frost had nothing to show. |
+| `--ui-sheen`, liquid | one pool from the top-left | corner light at the top-left, the pool, and an accent glow in the bottom-right corner | Light gathering in the corners is what makes the sheet read as thick. The proof row "label under sheen" now uses the sum of the two white pools (0.10 dark). |
+| `--ui-sheen`, glass | band at 32% to 44%, alpha 0.04 / 0.30 | two bands at 58% to 70% and 74% to 77%, alpha 0.035 + 0.02 dark, 0.40 + 0.22 light; on windows, panels, dialogs and the palette only | The band crossed body text, and on a 36 px bar it was only a slash. |
+| Glint and caustic | 1 px lines | liquid: a 1 px line plus a 9 px (glint) or 12 px (caustic) glow, new tokens `--ui-glint-glow`, `--ui-caustic-glow`; brighter line stops | The 1 px lines were not visible at 1x, and vanished in light mode. |
+| `--ui-control-highlight`, liquid | 1 px top line | top line, a highlight pool in the upper half, a soft shade in the lower third | Capsules looked like flat fills, not the same material as the windows. |
+| Switch | thumb `--ui-fg` / `--ui-accent-text`; track `--ui-control-background` | new tokens `--ui-switch-track-off`, `--ui-switch-track-off-hover`, `--ui-switch-thumb-off`, `--ui-thumb-color-on`, `--ui-thumb-highlight`; light themes: grey track with a white thumb | A near-black thumb on a faint track was the heaviest mark on a light page. Thumb against on-track stays above 3:1. |
+| `--app-surface-hover`, liquid_dark | 0.11 | 0.10 | Margin for the control highlight on the "hover on chrome" row. |
+
+### 17.2 Structure and widgets
+
+| Item | Was | Now | Reason |
+|---|---|---|---|
+| Wells standing alone | "a well always lies on a shell" | a card, list, table, tree, inspector, empty state or tab panel that is not inside a floating surface draws the well tint over the shell tint in one element, with one backdrop (new token `--ui-well-layer`) | The gallery and real apps place cards directly on the page. |
+| Window body | always a well with a 6 px frame | a well, unless the app brings its own sidebar, bars or panels: then the body stays shell and the app's panels are the wells | Otherwise the only glass in a window was the frame and the title bar. Uses `:has()` once more, plus the attribute form `data-ui-structured="true"`. |
+| Scroll (7.2) | no layer | confirmed: no fill, no border; only the scrollbar colour | A framed list inside a framed scroller doubled every edge. |
+| Field edge (7.1 B, rest) | 1 px `--ui-border-control` on all sides | 1 px `--ui-field-border` (new, quiet) on three sides, `--ui-border-control` on the bottom edge; hover: `--ui-border-control` all round; focus unchanged | A 3:1 line all round was the strongest line in every capture, stronger than the focused window. The 3:1 edge that identifies the field is kept on one side. |
+| Tray items (tabs, segments, pills), hover | class A hover (lift, shadow) | fill only (`--ui-row-hover`), no transform | A lifted item inside a tray looked misaligned. |
+| Window class and markup | `.wm-window-content`, title in a grid cell, controls drawn by adapter tokens | the WM emits `.wm-body`; the title bar is a flex row; the controls are fully specified in the family file | The adapter's `content` rule for the glyphs loses to its own `.wm-traffic-lights button::after`, and the compatibility sheet under the package would otherwise show coloured dots. |
+| Title field | field-styled input plus a context label with the same text | the input is transparent until hovered or focused, and the context label is hidden when the input exists | The document name appeared twice and the title looked like a text box. |
+| App icons | initial in a circle | original 16 px line glyphs (`--ui-glyph-*`, SVG data URIs) for files, terminal, editor, inspector and browser, keyed on `data-icon-source`; other apps keep the initial | Initials looked like placeholders. SVG data URIs are unverified in the in-house renderer; if it cannot draw them these five icons are blank there. |
+| Tab bar badge | at the icon | at the item's top-right corner | It covered the label. |
+| Theme-local widget files | emptied to comments | deleted | The loader and validator accept a missing directory. |
+| Inline styles in `html_widgets.spl` | literal colours | `var(--ui-…, <old literal>)`; the four base files define the tokens | Section 3 did not list these; they beat every theme rule. |
+
+### 17.3 Motion
+
+| Item | Was | Now | Reason |
+|---|---|---|---|
+| Retarget (10.1) | restart from the sampled value, nothing else carried | position and velocity are carried: the track continues in the closed form of the same spring; a curve with no spring uses a critically damped spring of matching length whose entry speed is limited so it cannot overshoot | A pill that stops dead and restarts when the user clicks twice looks broken. From-rest effects still use the stop lists, so captures are unchanged. |
+| Spring tokens in glass (10.2) | not defined | `--motion-spring-press/pop/morph` alias `--motion-ease`, `-settle` aliases `--motion-move` | Widget files may only reference defined tokens. |
+| Switch thumb (L14) | runtime effect | CSS in both families: `left` and `right` transition on different springs, and the rule of the destination state names which edge leads | No server-node attribute has to be written. Driven mode still needs the runtime. |
+| Tooltip delay (L23) | runtime | CSS: `ui-fade-in` with a 400 ms animation delay | A function of the time since hover started, with no script. |
+| Row stagger (L24) | on mount | only under `.is-entering`, which nothing sets yet | A re-render would replay it. |
+| Pulse ring, glare sweep on release (L10, G10) | on release | bound to `.released` / `.glare`, which nothing sets yet | Needs a release hook from the bridge. |
+| Scroll thumb fade, programmatic scroll, header divider (10.5) | defined | functions exist in the runtime (`scrollThumbAt`); not wired to the page | Not done. |
+| Driven mode (10.6) | every track | window open, close and snap, and the mount of dialog, toast, sheet, popups and scrim, through the Web Animations API from frames sampled from `effectAt`; press, hover, focus and the rest are CSS only | Not done. |
+| Full tier (9) | six enhancements | inner glow, squircle and scrim blur only | Rim refraction, grain and pointer specular are not implemented. |
+
+### 17.4 Known limits found while rendering
+
+- The worst-case rule of section 12 (white behind dark themes, black behind light ones) caps how much shows through: the liquid shell passes 32% (dark) and 44% (light) of the backdrop and cannot go lower without failing "control label, hover, on chrome".
+- The wallpaper shows Chromium's gradient dither (neighbouring pixels differ by 1 to 2 levels) when magnified. It is not banding: there are no flat steps.
+- A top-level layout box has inline `overflow: hidden`, which cut bar shadows in a straight line. The family file gives it padding with an equal negative margin so shadows have room.
+- Glass still uses Nunito (RW-10).
+
