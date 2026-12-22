@@ -882,7 +882,8 @@ pub fn aes128_gcm_decrypt_bytes(
     for i in 0..AES_BLOCK_LEN {
         diff |= expected_tag[i] ^ tag[i];
     }
-    if diff != 0 {
+    // Barrier: without it this may become an early exit in the loop above.
+    if std::hint::black_box(diff) != 0 {
         return AesGcmDecryptOutcome::TagMismatch;
     }
 
@@ -1166,7 +1167,8 @@ pub fn aes256_gcm_decrypt_bytes(
     for i in 0..AES_BLOCK_LEN {
         diff |= expected_tag[i] ^ tag[i];
     }
-    if diff != 0 {
+    // Barrier: without it this may become an early exit in the loop above.
+    if std::hint::black_box(diff) != 0 {
         return AesGcmDecryptOutcome::TagMismatch;
     }
 
