@@ -359,6 +359,7 @@ long_mode_entry:
  * We detect error code by checking if value at +8(%rsp) == 0x08 (CS).
  */
 .align 16
+.globl _fault_handler
 _fault_handler:
     /* Count faults; only print first 32 to keep output manageable */
     pushq %rax

@@ -101,7 +101,7 @@ heaps on a Windows host took 11 to 16 ms with 20 MB of pixels and 43 to 49 ms wi
 200 MB, each with 50,000 objects. That is above 8 ms, so a collection waits for a
 pause in the input unless the reserve is reached. The kernel is not measured yet.
 
-## Sweeping in portions (designed, not built)
+## Sweeping in portions (self-check passes, not yet run in the kernel)
 
 Measured in mode 1 with the desktop kernel as a host process, 17 collections: 535
 to 715 ms. A straight line through them gives 249 ms per million freed blocks and
@@ -129,15 +129,25 @@ A collection becomes two phases:
 | A dead block cannot come back to life | no root or reached block named it, and a program can only copy addresses it has |
 | No mark starts while `cursor` is set | the marks of the last one are still needed. A request sweeps a portion instead |
 | When an allocation fails, the whole sweep is finished and the allocation tried once more | the marks are complete, so this is safe in the middle of a repaint |
-| A header that does not add up ends the sweep and disarms the collector | the check of all headers moves from the pause into the sweep. So "a damaged heap frees nothing" no longer holds: blocks before the damage may be freed already |
+| All headers are checked before anything is freed | a damaged heap frees nothing. The check is part of the pause for now (`headers=` in the report) |
 
-An interrupt handler must not allocate. The host process has no interrupts, so no
-rehearsal shows this; reading the handlers is the only evidence.
+An interrupt handler must not allocate. In the linked desktop kernel all 256 gates of
+the interrupt table lead to `_fault_handler` in `crt0.s`: assembler, serial port only,
+no heap. `idt_init`, `idt_set_handler`, `rt_install_idt` and every `sti` of the runtime
+are not linked, and the keyboard and mouse are polled. The host process has no
+interrupts, so no rehearsal shows this. Two checks replace the assumption:
+
+- Before each mark the kernel reads the table. Any other gate: no collection,
+  `status=refused-interrupt-handlers`.
+- malloc, free and realloc entered while one of them is running: a line on the serial
+  port and halt.
 
 ### The index leaves the pause as well
 
 One bit per live block start is kept up to date by malloc, free and realloc. The
-pause then only derives the page table from the bits and visits no dead block. An
+pause then only derives the page table from the bits and visits no dead block. The
+check of all headers then runs in portions as well, all of them before the first
+portion that frees. Only worth it if `headers=` turns out large; not written yet. An
 address in free space must not count for the live block before it, so the search
 checks the end of the block. Pattern mode also builds the bits the old way, from all
 headers, and compares. This is a commit of its own.
@@ -149,6 +159,10 @@ headers, and compares. This is a commit of its own.
 - **At once, after an event:** less than a quarter of the heap plus 32 MB is free; or
   that event itself asked for such a plane and fewer than five still fit. A drag asks
   for none, so the second case never falls into a drag.
+
+How often the reserve falls into a drag, with 512 MB: measured 3 marks in 300 repaints
+at 1440x900 and 4 at 3840x2160, one in about 90 and 70 repaints. That takes a drag
+without any pause of 250 ms, because an idle mark comes first otherwise.
 
 Five is the number of planes that one F11 at 3840x2160 holds at the same time. The
 total of free memory is not enough as a rule: the third F11 failed with 256 MB free

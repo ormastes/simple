@@ -48,8 +48,21 @@ These ten are 42 % of the loss, the first 34 functions 74 %.
 ## Repair
 
 Stopgap: a collector that frees unreachable blocks between two events, off by
-default (`SIMPLEOS_HEAP_COLLECT`). Written, not yet built or run. Design:
+default (`SIMPLEOS_HEAP_COLLECT`). Design:
 `doc/05_design/simpleos_repaint_memory_region.md`.
+
+First version, desktop kernel as a host process, not booted:
+
+- Pattern mode with a collection after every event: 300 drags, 20 theme switches and
+  20 F11 pairs, each at 1440x900 and 3840x2160, give the same pictures as without the
+  collector. F11 at 3840x2160 ran with a heap of 1,700 MB, the others with 512 MB.
+- Mode 1 with 512 MB: the pictures are equal, 300 drags stay below 372 MB. One
+  collection takes 535 to 715 ms, mostly for freeing.
+- Mode 1 with 512 MB fails at the third F11 at 3840x2160: 256 MB are free, the largest
+  piece has 61.7 MB, the request is 62.0 MB.
+
+The second version frees in portions and also starts when the free memory is in pieces
+too small for a screen. It passes the self-check and has not run in the kernel yet.
 
 Proper repair: the compiler releases texts, structs and arrays by ownership. The
 record stays open until then.

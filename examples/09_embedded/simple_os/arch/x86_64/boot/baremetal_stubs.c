@@ -762,6 +762,26 @@ void *realloc(void *p, size_t sz);
 
 #if SIMPLEOS_HEAP_COLLECT
 static void heap_collect_pin(void *payload);
+static void heap_collect_allocated(void *payload); /* after an allocation; frees a few dead blocks */
+static void heap_collect_leaving(void *payload);   /* before a free or a realloc */
+static int heap_collect_finish(void);              /* frees all dead blocks; 0: there were none */
+/* An interrupt handler that allocates would meet half-changed links. */
+static int heap_busy;
+static void heap_enter(void)
+{
+    if (heap_busy) {
+        serial_puts("[PANIC] heap used inside an interrupt handler\r\n");
+        for (;;) outb(0xF4, 0);
+    }
+    heap_busy = 1;
+}
+static void heap_leave(void) { heap_busy = 0; }
+#else
+static inline void heap_collect_allocated(void *payload) { (void)payload; }
+static inline void heap_collect_leaving(void *payload) { (void)payload; }
+static inline int heap_collect_finish(void) { return 0; }
+static inline void heap_enter(void) {}
+static inline void heap_leave(void) {}
 #endif
 
 /* Array storage has a unique allocation owner. Preserve the stable header and
@@ -824,7 +844,9 @@ void *malloc(size_t sz)
         serial_put_hex((uint64_t)(uintptr_t)caller);
         serial_puts("\r\n");
     }
+    heap_enter();
     void *p = simpleos_reclaim_alloc(&_heap_state, sz);
+    if (!p && heap_collect_finish()) p = simpleos_reclaim_alloc(&_heap_state, sz);
     if (!p) {
         serial_puts("[PANIC] heap exhausted\r\n");
         serial_puts("[PANIC] heap_off=");
@@ -855,6 +877,8 @@ void *malloc(size_t sz)
     heap_tag_owner(p, caller);
     heap_live_add(heap_span(p));
     heap_clear_tail(p, sz);
+    heap_collect_allocated(p);
+    heap_leave();
     return p;
 }
 
@@ -946,17 +970,24 @@ void rt_baremetal_heap_report(int64_t revision)
 void free(void *p)
 {
 #if SIMPLEOS_HEAP_COLLECT >= 2
-    if (p && ((SimpleosHeapBlock *)p - 1)->free_previous == (SimpleosHeapBlock *)(uintptr_t)3)
+    if (p && ((uintptr_t)((SimpleosHeapBlock *)p - 1)->free_previous | 7) == 7 &&
+        (uintptr_t)((SimpleosHeapBlock *)p - 1)->free_previous >= 3)
         serial_puts("[heap] FAULT: free of a block the collector judged dead\r\n");
 #endif
+    heap_enter();
+    heap_collect_leaving(p);
     heap_live -= heap_span(p);
     simpleos_reclaim_free(&_heap_state, p);
+    heap_leave();
 }
 
 void *realloc(void *p, size_t sz)
 {
     uint64_t before = heap_span(p);
+    heap_enter();
+    heap_collect_leaving(p);
     void *n = simpleos_reclaim_realloc(&_heap_state, p, sz);
+    if (!n && sz != 0 && heap_collect_finish()) n = simpleos_reclaim_realloc(&_heap_state, p, sz);
     if (!n && sz != 0) {
         serial_puts("[PANIC] heap realloc exhausted\r\n");
         for (;;) outb(0xF4, 0);
@@ -966,6 +997,8 @@ void *realloc(void *p, size_t sz)
     if (n == p) heap_live -= before; /* grown or shrunk in place */
     heap_live_add(heap_span(n));
     if (n != p) heap_live -= before; /* both were live during the copy */
+    heap_collect_allocated(n);
+    heap_leave();
     return n;
 }
 
