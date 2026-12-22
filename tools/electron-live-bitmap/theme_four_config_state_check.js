@@ -41,6 +41,7 @@ const BODY = `
 <button class="wm-top-menu-item primary" id="f_top">Simple</button><div class="wm-taskbar-item" id="f_task">Files</div></div>
 <div class="widget-segmented-control" id="pill_strip" data-ui-pill="on"><div class="segment-item active" id="pill_active" data-ui-hover="true">A</div><div class="segment-item">B</div></div>
 <select class="widget-dropdown" id="dd"><option>One</option></select>
+<div class="widget-card" style="width:420px"><div class="card-content"><input type="text" class="widget-input" id="h_in" value="Text"><textarea class="widget-textarea" id="h_ta">Notes</textarea><select class="widget-dropdown" id="h_sel"><option>One</option></select><div class="widget-tabs"><span class="tab-item" id="h_tab">One</span><span class="tab-item active">Two</span></div><div class="widget-segmented-control"><div class="segment-item" id="h_seg">Day</div><div class="segment-item segment-active">Week</div></div><div class="widget-selection-pill"><div class="pill-item" id="h_pill">All</div></div><ul class="widget-list"><li class="list-item" id="h_row">Row</li></ul></div></div>
 <div class="wm-window focused" style="position:relative;width:300px;height:80px"><div class="wm-titlebar"><div class="wm-traffic-lights"><button class="wm-btn-close"></button><button class="wm-btn-minimize"></button><button class="wm-btn-maximize" id="max"></button></div></div></div>
 </div>`;
 
@@ -115,12 +116,43 @@ async function main() {
       const worst = Math.min(...samples.map(s => ratio(fg, s)));
       check(worst >= 4.5, `${theme}: label of ${id} against its rendered fill or plate over the worst-case backdrop is ${worst.toFixed(2)}:1 (need 4.5)`, JSON.stringify(samples));
     }
+    // A hover must be seen: at least 40 pixels of the control change by more than 24 levels in sum (a change of 6
+    // levels exists in the style sheet and is invisible on the screen). Fields change their edge, so text contrast stays.
+    const grab = async () => { await js("new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(1))))"); const im = await win.webContents.capturePage(); return { w: im.getSize().width, b: im.toBitmap() }; };
+    // Each control stands where it is used: fields, tabs, rows and trays on a card, bar items on their bar.
+    for (const id of ["h_in", "h_ta", "h_sel", "h_tab", "h_seg", "h_pill", "h_row", "f_menu", "f_ws", "f_tabbar"]) {
+      const r = await js(`(() => { const e = document.getElementById("${id}"); e.scrollIntoView({ block: "center" }); const q = e.getBoundingClientRect(); return { x: q.left, y: q.top, w: q.width, h: q.height }; })()`);
+      const a = await grab();
+      await js(`document.getElementById("${id}").setAttribute("data-ui-hover", "true")`);
+      const b = await grab();
+      await js(`document.getElementById("${id}").removeAttribute("data-ui-hover")`);
+      const k = a.w / 900; let n = 0, max = 0;
+      for (let y = Math.max(0, Math.floor((r.y - 6) * k)); y < Math.ceil((r.y + r.h + 6) * k); y++) for (let x = Math.max(0, Math.floor((r.x - 6) * k)); x < Math.ceil((r.x + r.w + 6) * k); x++) {
+        const i = (y * a.w + x) * 4; if (i + 2 >= a.b.length) continue;
+        const d = Math.abs(a.b[i] - b.b[i]) + Math.abs(a.b[i + 1] - b.b[i + 1]) + Math.abs(a.b[i + 2] - b.b[i + 2]); if (d > max) max = d; if (d > 24) n++;
+      }
+      check(n >= 40, `${theme}: hover on #${id} is visible`, `${n} pixels over 24, largest change ${max}`);
+    }
+    await js("window.scrollTo(0, 0)");
+
     // A dialog inside its scrim must blur what is behind the scrim: the scrim may not be a backdrop root at rest
     // (no opacity animation left in force, opacity 1, no filter of its own). Runs last: it lets animations run.
     const scrim = await js(`(async () => { document.getElementById("still").remove(); document.documentElement.setAttribute("data-wm-fx", "full"); const o = document.createElement("div"); o.className = "widget-dialog-overlay"; o.innerHTML = '<div class="widget-dialog"><div class="dialog-title">T</div></div>'; document.body.appendChild(o);
       document.getAnimations().forEach(a => a.finish()); await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
       const cs = getComputedStyle(o); const res = { opacityAnimations: o.getAnimations().filter(a => a.effect.target === o && !a.effect.pseudoElement && a.effect.getKeyframes().some(k => "opacity" in k)).length, opacity: cs.opacity, backdrop: cs.backdropFilter, filter: cs.filter, dialogBlur: getComputedStyle(o.firstChild).backdropFilter }; o.remove(); return res; })()`);
     check(scrim.opacityAnimations === 0 && scrim.opacity === "1" && scrim.backdrop === "none" && scrim.filter === "none" && /blur/.test(scrim.dialogBlur), `${theme}: the dialog scrim is not a backdrop root, so the dialog blurs the page`, JSON.stringify(scrim));
+
+    // A submenu opened by the keyboard (class "open") looks and moves like one opened by hover, also under reduced motion.
+    const sub = await js(`(async () => { const bar = document.createElement("div"); bar.className = "widget-menubar";
+      bar.innerHTML = '<span class="menu-item has-submenu" id="sm_h">A<div class="menu-submenu"><div class="submenu-item">x</div></div></span><span class="menu-item has-submenu" id="sm_o">B<div class="menu-submenu"><div class="submenu-item">x</div></div></span>';
+      document.getElementById("app").appendChild(bar); const r = document.documentElement; const out = {};
+      for (const mode of ["standard", "reduced"]) { const before = r.getAttribute("data-wm-motion"); if (mode === "reduced") r.setAttribute("data-wm-motion", "reduced");
+        const h = document.getElementById("sm_h"), o = document.getElementById("sm_o"); h.setAttribute("data-ui-hover", "true"); o.classList.add("open");
+        const pick = e => { const c = getComputedStyle(e.querySelector(".menu-submenu")); return [c.display, c.animationName, c.animationDuration, c.backgroundColor, c.borderRadius, c.boxShadow].join(" ; "); };
+        out[mode] = { hover: pick(h), open: pick(o) }; h.removeAttribute("data-ui-hover"); o.classList.remove("open");
+        if (mode === "reduced") { if (before === null) r.removeAttribute("data-wm-motion"); else r.setAttribute("data-wm-motion", before); } }
+      const closed = getComputedStyle(document.querySelector("#sm_o .menu-submenu")).display; bar.remove(); return { ...out, closed }; })()`);
+    check(sub.standard.hover === sub.standard.open && /^block ; ui-pop-in/.test(sub.standard.open) && sub.reduced.hover === sub.reduced.open && /^block ; none/.test(sub.reduced.open) && sub.closed === "none", `${theme}: a submenu opened by class looks and moves like one opened by hover`, JSON.stringify(sub));
 
     // Reduced modes, counted on the live page with a dialog mounted: no CSS animation runs and no transition is longer
     // than 80 ms under reduced motion; no element keeps a backdrop filter under reduced transparency.

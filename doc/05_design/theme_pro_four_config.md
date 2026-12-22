@@ -1365,3 +1365,15 @@ Supersedes 17.8 where they differ.
 
 Check added to `contrast_sweep.js`: a control may not cross the inner edge of its window, nor be cut at the side by a
 clipping box (reported as OUTSIDE; it fails on the scene before the toolbar fix).
+
+### 17.10 Hover fixes after the state pass of the comparison (2026-12-22)
+
+| Item | Before | Now | Why |
+|---|---|---|---|
+| Field hover (input, textarea, select, search, filter) | the edge kept its rest colour | the edge takes the secondary text colour (`--ui-dim`); fill and text unchanged; focus stays the accent ring | Hover changed 0 pixels in all four themes. |
+| Items on a bar (menu bar, tab bar, workspace tabs, top menu, taskbar, rail) | a later rule of equal specificity reset the hover and pressed fill | hover `--ui-control-hover-background`, pressed `--ui-control-pressed-background`, named after that rule | In glass they showed no hover at all. |
+| `--ui-row-hover` | liquid light `rgba(255,255,255,0.48)`, glass dark `rgba(255,255,255,0.07)` | `rgba(8,88,200,0.08)`, `rgba(255,255,255,0.12)` | White on a white well changed 6 levels at most: the hover of tabs, segments and rows existed and could not be seen. |
+
+State check: a hover must change at least 40 pixels of the control by more than 24 levels in sum, for fields, tabs,
+segments, pills, rows and bar items (it fails 22 times on the commit before). A submenu opened by the class `open`
+has the same display, animation and paint as one opened by hover, and no animation under reduced motion.
