@@ -1,0 +1,110 @@
+# Reproducers for native array defects measured on rc.78 (bug records name the
+# case). Run under `/usr/bin/time -v` and compare "Maximum resident set size"
+# with the `none` case.
+#
+#   rc78_array_repro_main none
+#   rc78_array_repro_main drop      1000 dropped local arrays of 64 KB are never freed
+#   rc78_array_repro_main bind      `val x = holder.rows[i]` copies the 64 KB element, 1000 times
+#   rc78_array_repro_main argument  the same element passed as an argument: no copy
+#   rc78_array_repro_main zeros     [0u8; 8388608] costs 8 bytes per element
+#   rc78_array_repro_main pushed    the same array built by push costs 1 byte per element
+#   rc78_array_repro_main ifexpr    a [u8] out of an `if` expression costs 8 bytes per element
+#   rc78_array_repro_main direct    the same [u8] used directly
+#   rc78_array_repro_main u64box    stores of u64 >= 2^60 into one [u64] of 8 elements allocate a box each
+#   rc78_array_repro_main u64small  the same stores with small values
+#   rc78_array_repro_main oob       out-of-range reads return a value and the program continues
+
+use std.sffi.cli_args.{cli_get_args}
+
+fn filled(n: i64, value: i64) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < n:
+        out.push(value.to_u8())
+        i = i + 1
+    out
+
+class Holder:
+    rows: [[u8]]
+
+fn first_plus_len(data: [u8]) -> i64:
+    data.len() + (data[0] as i64)
+
+fn bind_once(holder: Holder) -> i64:
+    val row = holder.rows[0]
+    row.len() + (row[0] as i64)
+
+fn run_oob() -> i64:
+    val before = filled(4096, 171)
+    val small = filled(4, 7)
+    val after = filled(4096, 171)
+    var nonzero_high = 0
+    var i = 4
+    while i < 70000:
+        if (small[i] as i64) != 0:
+            nonzero_high = nonzero_high + 1
+        i = i + 1
+    var nonzero_low = 0
+    i = 5
+    while i < 70000:
+        if (small[0 - i] as i64) != 0:
+            nonzero_low = nonzero_low + 1
+        i = i + 1
+    val last = small[0 - 1] as i64
+    val cut = small[2:100]
+    print "oob u8: {nonzero_high} non-zero of 69996 reads above the end, {nonzero_low} non-zero of 69995 reads below -len, small[-1]={last}"
+    print "oob u8: small[2:100].len()={cut.len()}; neighbours intact={before[0] as i64},{after[4095] as i64}"
+    val words: [i64] = [11, 22, 33]
+    print "oob i64: words[-1]={words[0 - 1]}"
+    val word_high = words[9]
+    print "oob i64: words[9]={word_high} (no trap)"
+    if nonzero_high != 0 or nonzero_low != 0:
+        return 1
+    0
+
+fn main() -> i64:
+    val args = cli_get_args()
+    val which = if args.len() > 1: args[1] else: "none"
+    if which == "oob":
+        return run_oob()
+    val block = filled(65536, 120)
+    val holder = Holder(rows: [block])
+    var total = 0
+    if which == "zeros":
+        var zeros: [u8] = [0u8; 8388608]
+        var at = 0
+        while at < 8388608:
+            zeros[at] = 1u8
+            at = at + 4096
+        total = zeros.len()
+    elif which == "pushed":
+        total = filled(8388608, 1).len()
+    elif which == "u64box" or which == "u64small":
+        val base = if which == "u64box": 1152921504606846976 else: 1000
+        var state: [u64] = []
+        var k = 0
+        while k < 8:
+            state.push(0u64)
+            k = k + 1
+        var n = 0
+        while n < 1000000:
+            state[n % 8] = (base + n) as u64
+            n = n + 1
+        total = state[7] as i64
+    else:
+        var n = 0
+        while n < 1000:
+            if which == "drop":
+                total = total + filled(65536, n).len()
+            elif which == "bind":
+                total = total + bind_once(holder)
+            elif which == "argument":
+                total = total + first_plus_len(holder.rows[0])
+            elif which == "ifexpr":
+                val part = if block.len() > 0: block else: block[0:1]
+                total = total + first_plus_len(part)
+            elif which == "direct":
+                total = total + first_plus_len(block)
+            n = n + 1
+    print "case={which} total={total}"
+    0
