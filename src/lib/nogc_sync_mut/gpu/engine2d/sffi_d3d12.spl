@@ -101,6 +101,7 @@ var _fp_d3d12_free_buffer: i64 = 0
 var _fp_d3d12_compile_cs: i64 = 0
 var _fp_d3d12_destroy_cs: i64 = 0
 var _fp_d3d12_dispatch_uav_cbv: i64 = 0
+var _fp_d3d12_submit_compute_uav_cbv: i64 = 0
 var _fp_d3d12_begin_batch: i64 = 0
 var _fp_d3d12_submit_batch: i64 = 0
 var _fp_d3d12_poll_submission: i64 = 0
@@ -153,6 +154,7 @@ val _D3D12_FP_END_TIMESTAMP_QUERY: i64 = 32
 val _D3D12_FP_RESOLVE_TIMESTAMP_NS: i64 = 33
 val _D3D12_FP_DESTROY_TIMESTAMP_QUERY: i64 = 34
 val _D3D12_FP_SCALE_TIMESTAMP_NS: i64 = 35
+val _D3D12_FP_SUBMIT_COMPUTE_UAV_CBV: i64 = 36
 
 fn _d3d12_is_interp_runtime() -> bool:
     val probe = atomic_int_new(0)
@@ -226,6 +228,7 @@ fn _d3d12_ensure_loaded() -> bool:
     _fp_d3d12_compile_cs = _d3d12_resolve_sym(handle, "spl_d3d12_compile_cs")
     _fp_d3d12_destroy_cs = _d3d12_resolve_sym(handle, "spl_d3d12_destroy_cs")
     _fp_d3d12_dispatch_uav_cbv = _d3d12_resolve_sym(handle, "spl_d3d12_dispatch_uav_cbv")
+    _fp_d3d12_submit_compute_uav_cbv = _d3d12_resolve_sym(handle, "spl_d3d12_submit_compute_uav_cbv")
     _fp_d3d12_begin_batch = _d3d12_resolve_sym(handle, "spl_d3d12_begin_batch")
     _fp_d3d12_submit_batch = _d3d12_resolve_sym(handle, "spl_d3d12_submit_batch")
     _fp_d3d12_poll_submission = _d3d12_resolve_sym(handle, "spl_d3d12_poll_submission")
@@ -267,6 +270,7 @@ fn _d3d12_slot_fp(slot: i64) -> i64:
     if slot == _D3D12_FP_COMPILE_CS: return _fp_d3d12_compile_cs
     if slot == _D3D12_FP_DESTROY_CS: return _fp_d3d12_destroy_cs
     if slot == _D3D12_FP_DISPATCH_UAV_CBV: return _fp_d3d12_dispatch_uav_cbv
+    if slot == _D3D12_FP_SUBMIT_COMPUTE_UAV_CBV: return _fp_d3d12_submit_compute_uav_cbv
     if slot == _D3D12_FP_BEGIN_BATCH: return _fp_d3d12_begin_batch
     if slot == _D3D12_FP_SUBMIT_BATCH: return _fp_d3d12_submit_batch
     if slot == _D3D12_FP_POLL_SUBMISSION: return _fp_d3d12_poll_submission
@@ -509,20 +513,74 @@ fn d3d12_sffi_destroy_cs(cs: i64) -> bool:
         return false
     _d3d12_call1(_D3D12_FP_DESTROY_CS, cs) > 0
 
-fn d3d12_sffi_dispatch_uav_cbv_u32(dev: i64, cs: i64, uav0_buf: i64, cbuf_words: [u32], gx: i64, gy: i64, gz: i64) -> bool:
+fn _d3d12_compute_uav_cbv_u32(slot: i64, dev: i64, cs: i64, uav0_buf: i64, cbuf_words: [u32], gx: i64, gy: i64, gz: i64) -> i64:
     if dev <= 0 or cs <= 0 or uav0_buf <= 0 or gx <= 0 or gy <= 0 or gz <= 0 or _d3d12_is_interp_runtime():
-        return false
+        return 0
+    if cbuf_words.len() > 1024:
+        return 0
     val cbuf_bytes = cbuf_words.len().to_i64() * 4
     var c_ptr: i64 = 0
     if cbuf_bytes > 0:
         c_ptr = raw_alloc(cbuf_bytes)
         if c_ptr == 0:
-            return false
+            return 0
         rt_write_u32s_to_raw(c_ptr, cbuf_words)
-    val ok = _d3d12_call8(_D3D12_FP_DISPATCH_UAV_CBV, dev, cs, uav0_buf, c_ptr, cbuf_bytes, gx, gy, gz) > 0
+    val result = _d3d12_call8(slot, dev, cs, uav0_buf, c_ptr, cbuf_bytes, gx, gy, gz)
     if c_ptr != 0:
         raw_free(c_ptr, cbuf_bytes)
-    ok
+    result
+
+fn d3d12_sffi_dispatch_uav_cbv_u32(dev: i64, cs: i64, uav0_buf: i64, cbuf_words: [u32], gx: i64, gy: i64, gz: i64) -> bool:
+    _d3d12_compute_uav_cbv_u32(_D3D12_FP_DISPATCH_UAV_CBV, dev, cs, uav0_buf, cbuf_words, gx, gy, gz) > 0
+
+enum D3D12ComputeTicketStatus:
+    Unavailable
+    Submitted
+    GpuFinished
+    Completed
+    Retired
+    DeviceLost
+    CompletionUnknown
+
+fn d3d12_compute_ticket_status_from_native(status: i64) -> D3D12ComputeTicketStatus:
+    match status:
+        case 1: D3D12ComputeTicketStatus.Submitted
+        case 2: D3D12ComputeTicketStatus.GpuFinished
+        case 3: D3D12ComputeTicketStatus.Completed
+        case 4: D3D12ComputeTicketStatus.Retired
+        case 5: D3D12ComputeTicketStatus.DeviceLost
+        case 6: D3D12ComputeTicketStatus.CompletionUnknown
+        case _: D3D12ComputeTicketStatus.Unavailable
+
+fn d3d12_sffi_compute_ticket_symbols_available() -> bool:
+    """Check DLL symbol availability for the ticket lifecycle."""
+    _d3d12_ensure_loaded() and _fp_d3d12_submit_compute_uav_cbv > 0 and
+        _fp_d3d12_poll_submission > 0 and _fp_d3d12_wait_submission > 0 and
+        _fp_d3d12_retire_submission > 0
+
+fn d3d12_sffi_submit_compute_uav_cbv_u32(dev: i64, cs: i64, uav0_buf: i64, cbuf_words: [u32], gx: i64, gy: i64, gz: i64) -> i64:
+    if dev <= 0 or cs <= 0 or uav0_buf <= 0 or not d3d12_sffi_compute_ticket_symbols_available():
+        return 0
+    _d3d12_compute_uav_cbv_u32(_D3D12_FP_SUBMIT_COMPUTE_UAV_CBV, dev, cs, uav0_buf, cbuf_words, gx, gy, gz)
+
+fn _d3d12_compute_ticket_status(slot: i64, ticket: i64) -> D3D12ComputeTicketStatus:
+    if ticket <= 0 or not d3d12_sffi_compute_ticket_symbols_available():
+        return D3D12ComputeTicketStatus.Unavailable
+    d3d12_compute_ticket_status_from_native(_d3d12_call1(slot, ticket))
+
+fn d3d12_sffi_poll_compute_ticket(ticket: i64) -> D3D12ComputeTicketStatus:
+    _d3d12_compute_ticket_status(_D3D12_FP_POLL_SUBMISSION, ticket)
+
+fn d3d12_sffi_wait_compute_ticket(ticket: i64) -> D3D12ComputeTicketStatus:
+    val observed = _d3d12_compute_ticket_status(_D3D12_FP_WAIT_SUBMISSION, ticket)
+    if observed == D3D12ComputeTicketStatus.Unavailable:
+        # The native wait also uses -1 for a deadline. An outstanding ticket
+        # still needs its actual phase until retirement succeeds.
+        return d3d12_sffi_poll_compute_ticket(ticket)
+    observed
+
+fn d3d12_sffi_retire_compute_ticket(ticket: i64) -> D3D12ComputeTicketStatus:
+    _d3d12_compute_ticket_status(_D3D12_FP_RETIRE_SUBMISSION, ticket)
 
 fn d3d12_sffi_fence_supported(dev: i64) -> bool:
     if dev <= 0 or _d3d12_is_interp_runtime():
@@ -758,5 +816,8 @@ export d3d12_sffi_enable_debug_layer, d3d12_sffi_debug_layer_enabled
 export d3d12_sffi_create_device, d3d12_sffi_device_identity, d3d12_sffi_device_name, d3d12_sffi_debug_error_count, d3d12_sffi_destroy_device, d3d12_sffi_last_error
 export d3d12_sffi_alloc_rw_buffer, d3d12_sffi_upload_u32s, d3d12_sffi_download_u32s, d3d12_sffi_copy_buffer, d3d12_sffi_free_buffer
 export d3d12_sffi_compile_cs_bytes, d3d12_sffi_destroy_cs, d3d12_sffi_dispatch_uav_cbv_u32
+export D3D12ComputeTicketStatus, d3d12_compute_ticket_status_from_native
+export d3d12_sffi_compute_ticket_symbols_available, d3d12_sffi_submit_compute_uav_cbv_u32
+export d3d12_sffi_poll_compute_ticket, d3d12_sffi_wait_compute_ticket, d3d12_sffi_retire_compute_ticket
 export d3d12_sffi_fence_supported, d3d12_sffi_create_fence, d3d12_sffi_wait_fence, d3d12_sffi_destroy_fence
 export d3d12_sffi_timestamp_queries_supported, d3d12_sffi_create_timestamp_query, d3d12_sffi_begin_timestamp_query, d3d12_sffi_end_timestamp_query, d3d12_sffi_resolve_timestamp_ns, d3d12_sffi_destroy_timestamp_query, d3d12_sffi_scale_timestamp_ns
