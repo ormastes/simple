@@ -103,7 +103,7 @@ scope, and `SIMPLE_TRANSIENT_PTRMAP` is not `enforce`.
 |---|---|
 | root is an int, a text, a closure, or an object that does not reach the meter | process stops at the first `event_end`, before any scope of that meter has freed anything |
 | the scope open at `event_end`/`event_checkpoint` is not the one `event_begin` opened (a callee ended or replaced it) | process stops: values of the event may already be freed and nothing can be trusted |
-| `SIMPLE_TRANSIENT_PTRMAP=enforce` or `1` in the environment | `functional == false`: the keep walk would skip words declared scalar, which the runtime says may hold allocations (`rt_ptrmap.h`). No wrong free was observed with it (pump, shapes, u64, kdf, closure field), so this is a refusal on the runtime's own statement, not on a reproduced fault |
+| `SIMPLE_TRANSIENT_PTRMAP=enforce` or `1` in the environment (a mode set later through `spl_transient_ptrmap_mode_v1` is not seen) | `functional == false`: the keep walk would skip words declared scalar, which the runtime says may hold allocations (`rt_ptrmap.h`). No wrong free was observed with it (pump, shapes, u64, kdf, closure field), so this is a refusal on the runtime's own statement, not on a reproduced fault |
 | any event ran unscoped | `healthy() == false` from then on |
 | a scope open longer than `max_open_ms` | `healthy() == false` until it ends |
 | scope already open on this thread (nested), or held by another thread | event runs unscoped, `unscoped` + 1: leak |
@@ -162,8 +162,9 @@ What this does NOT protect, and how each hole is covered:
    refused: its captures are not followed when it is passed as a generic
    argument (measured: a closure over the pump fails the proof, cases
    `closure_whole`, `closure_part`), while a closure stored in a field of the
-   root keeps its captures (`closure_field`, 200 events, 0 wrong). The cause
-   in the compiler is not established; the proof makes it irrelevant.
+   root keeps its captures (`closure_field`, 200 events, 0 wrong). Measured,
+   not explained: the lowering of a closure passed as a generic argument was
+   not examined. The proof stops the process either way.
 5. **Caches inside the C runtime.** Not checked statically. Evidence only:
    1000000 events with `MALLOC_PERTURB_=165` (freed memory is overwritten)
    ran with no wrong byte.
@@ -353,6 +354,7 @@ budget should sit far above anything rule-following code retains.
 | keep step fails for lack of memory (poisoned) | only by exhausting memory, which the budget and connection limits bound |
 | budget exceeded | yes, by design, at the rates of section 7 |
 | a scope open longer than `max_open_ms` | not permanent. Yes if a handler blocks on a peer inside an event. Read `healthy()` between events, where this term is always false |
+| a library on a request path calls scope `end` after its own `begin` returned false, or opens and ends a second scope | yes, at will: the process STOPS at the next `event_end` (rule 4). Audit every scope user a request can reach (`sha256_text` today; Argon2id once PR 19702 lands): `end` only when its own `begin` returned true, on every path |
 | handler opens its own scope inside an event; nested Argon2id; timers | no: the inner `begin` returns false and the meter is untouched; timers run as events |
 
 On a single-threaded pump that follows rule 1, no request content makes an
@@ -360,16 +362,31 @@ event unscoped.
 
 ### Memory running out
 
-A failed allocation stops the process; it does not free anything in use.
-Two sweeps under an address-space limit (58 and 245 runs, freed memory
-overwritten with 0xA5): every run either finished with correct data,
-stopped with `PANIC: text concat: allocation failed` or `registration
-failed`, or died with SIGSEGV at address 0. All 19 SIGSEGVs caught under a
-debugger stop on the first field store after `rt_alloc` returned null in a
-constructor (`native_rt_alloc_null_unchecked_before_field_store_rc78_2026-12-23`,
-reproducer `rc78_array_repro_main oom`); a stale pointer would fault at
-0xa5a5..., and none did. If the keep step itself fails, the meter is
-poisoned and the scope is never ended, so a partly kept graph is not freed.
+A failed allocation never frees anything in use, but it does not always
+stop the process. Two sweeps under an address-space limit (58 runs by the
+reviewer, 262 by this lane, freed memory overwritten with 0xA5) ended as
+follows: correct data; `PANIC: text concat: allocation failed` or
+`registration failed`; SIGSEGV at address 0 (19 runs); `array index out of
+bounds: index is 0 but length is 0` (22 runs); the loader unable to map
+libc (4 runs).
+
+- SIGSEGV: 19 further crashes caught under a debugger all stop on the first
+  field store after `rt_alloc` returned null in a constructor
+  (`native_rt_alloc_null_unchecked_before_field_store_rc78_2026-12-23`,
+  reproducer `rc78_array_repro_main oom`). A stale pointer would fault at
+  0xa5a5..., and none did.
+- Index trap: a failed `[0u8; n]` returns an EMPTY array and a failed growth
+  DROPS the pushed element, both silently
+  (`native_array_alloc_failure_silent_short_array_rc78_2026-12-23`,
+  reproducers `oomzeros`, `oomgrow`). A store by index then traps; code that
+  only pushes continues with truncated data. This is wrong data without a
+  stop, independent of the scope, and a server near its memory limit is
+  exposed to it until the runtime stops on these paths. Keep the process
+  well under its limit (budget, connection cap) and check the length of
+  security-relevant buffers after building them.
+- If the keep step itself fails, the meter is poisoned and the scope is
+  never ended, so a partly kept graph is not freed. This is by construction;
+  no sweep run reached that state.
 
 ## 8. Threads
 
@@ -459,7 +476,7 @@ simple-core**, with `--allow-multiple-definition` (`spl_bits_to_f64` is in
 both libc and `runtime_memory.o`). It shows:
 
 - the seven symbols resolve from `runtime_native.o`;
-- nine symbols of the module's import closure do not resolve:
+- (measured before the 2026-12-23 fixes; the module now also imports a monotonic clock and `env_get_nilable`, whose SimpleOS linkage was not re-measured) nine symbols of the module's import closure do not resolve:
   `rt_thread_free`, `rt_thread_id`, `rt_thread_is_done`,
   `rt_thread_local_get/new/set`, `rt_thread_spawn_isolated`,
   `rt_thread_spawn_isolated_with_args` (through
