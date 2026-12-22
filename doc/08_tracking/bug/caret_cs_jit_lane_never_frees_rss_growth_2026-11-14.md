@@ -934,3 +934,11 @@ Honest boundaries (remain open):
   - New `test/01_unit/compiler/50.mir/rc_stage3_returned_var_accum_spec.spl`: **8/8 PASS** (simple overwrite, `_cs_fit_impl`-shaped loop, multi-branch const/concat, plus param-fed, user-call-fed, `StoreGlobal`-escaping, freed-after-last-def, and `level == 2` negatives).
   - Sibling specs: `rc_stage3_codepoints_and_style_temp_free_spec.spl` **5/5**, `rc_stage3_user_array_explicit_free_spec.spl` **4/4**, `rc_stage3_fresh_and_borrowing_text_spec.spl` **5/5**, `named_literal_arg_temp_free_spec.spl` **2/2**, `returned_struct_arg_temp_free_spec.spl` **16/16 PASS**.
 - Status stays **`open`** honestly pending a rebuilt Stage-2/3/4 binary and `cs_main` RSS re-measurement.
+
+### 2026-12-22: Stage-3 text accumulators counted from birth (`SIMPLE_NATIVE_TEXT_RC=3`, follow-up to the `Ret` sharing above)
+
+- `src/compiler/50.mir/array_move/rc_retain_v1.spl`, level 3 only: the `rt_string_free(r)` that `text_accum_release_v1` puts before a copy-back `r = tmp` is dropped and `r` is counted like any other local. Its last value is shared at birth and then returned, released at exit, or owned by the struct that holds it. The frees stay when `r` is moved out of, when another explicit free reaches `r` or an alias, and in the retain-only fallback. The `Ret` sharing above stays in place for accumulators this does not cover.
+- A user-call array written straight into its named `var` and consumed by `rt_array_free` also adopts the callee's count.
+- Review numbers, release vs. this change: 210 accumulator cases leak 275 -> 190 texts; a fuzzer over 12,000 runs leaks 8,137 -> 3,452 objects, with 0 use-after-free or double-release errors. All of it is MIR-model evidence on the Rust seed; there was **no native run**.
+- Specs: `rc_stage3_accum_and_borrow_spec.spl` 14/14 (5 fail without the change); accumulator cases added to `rc_stage3_struct_field_release_spec.spl`.
+- Status stays **`open`**: accumulator cases still leak, and native execution plus a `cs_main` RSS re-measurement need a rebuilt Stage-2 compiler.
