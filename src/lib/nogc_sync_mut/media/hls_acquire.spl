@@ -4,6 +4,8 @@ use std.common.base_encoding.utilities.{validated_utf8_bytes_to_text_linear}
 use std.nogc_sync_mut.http_client.bounded_endpoint_v1.{BoundedHttpTargetV1, bounded_http_target_validate_v1}
 use std.nogc_sync_mut.http_client.bounded_transport_v1.{bounded_hls_get_bytes}
 
+use std.nogc_sync_mut.time_prim.{time_now_monotonic_ms}
+
 pub struct AcquiredHlsSegment:
     rendition: HlsRendition
     segment: VodSegment
@@ -16,8 +18,14 @@ fn sibling(master: BoundedHttpTargetV1, name: text) -> BoundedHttpTargetV1:
     BoundedHttpTargetV1(tls: master.tls, host: master.host, address: master.address,
         port: master.port, path: master.path.slice(0, slash + 1) + name)
 
-# @allow(primitive_api) reason: bandwidth is bits per second and segment index is a zero-based manifest position.
-pub fn acquire_hls_ts_segment(master: BoundedHttpTargetV1, bandwidth: i64, codecs: [text], index: i64) -> Result<AcquiredHlsSegment, text>:
+struct HlsSegmentRequest:
+    target: BoundedHttpTargetV1
+    rendition: HlsRendition
+    segment: VodSegment
+    start_ms: i64
+    next_duration_ms: i64
+
+fn select_segment(master: BoundedHttpTargetV1, bandwidth: i64, codecs: [text], index: i64) -> Result<HlsSegmentRequest, text>:
     bounded_http_target_validate_v1(master)?
     if index < 0 or index >= 256 or bandwidth <= 0:
         return Err("invalid HLS segment selection")
@@ -32,10 +40,58 @@ pub fn acquire_hls_ts_segment(master: BoundedHttpTargetV1, bandwidth: i64, codec
     if index >= playlist.segments.len():
         return Err("segment outside playlist")
     val segment = playlist.segments[index]
-    val payload = bounded_hls_get_bytes(sibling(media_target, segment.name), "video/mp2t", 5000, 3145728)?
+    var start_ms: i64 = 0
+    for i in 0..index:
+        start_ms = start_ms + playlist.segments[i].duration_ms
+    val next_duration_ms = if index + 1 < playlist.segments.len(): playlist.segments[index + 1].duration_ms else: 0
+    Ok(HlsSegmentRequest(target: sibling(media_target, segment.name), rendition: rendition,
+        segment: segment, start_ms: start_ms, next_duration_ms: next_duration_ms))
+
+fn fetch_segment(request: HlsSegmentRequest) -> Result<AcquiredHlsSegment, text>:
+    val payload = bounded_hls_get_bytes(request.target, "video/mp2t", 5000, 3145728)?
     if payload.len() == 0:
         return Err("empty media segment")
-    Ok(AcquiredHlsSegment(rendition: rendition, segment: segment, payload: payload))
+    Ok(AcquiredHlsSegment(rendition: request.rendition, segment: request.segment, payload: payload))
+
+# @allow(primitive_api) reason: bandwidth is bits per second and segment index is a zero-based manifest position.
+pub fn acquire_hls_ts_segment(master: BoundedHttpTargetV1, bandwidth: i64, codecs: [text], index: i64) -> Result<AcquiredHlsSegment, text>:
+    val request = select_segment(master, bandwidth, codecs, index)?
+    fetch_segment(request)
+
+@allow(primitive_api) # Explicit HLS timeline milliseconds and throughput bit/s.
+pub struct HlsVodCursor:
+    index: i64
+    start_ms: i64
+    duration_ms: i64
+    bandwidth_bps: i64
+
+pub struct HlsAdaptiveSegment:
+    acquired: AcquiredHlsSegment
+    elapsed_ms: i64
+    next: HlsVodCursor?
+
+pub fn acquire_next_hls_segment(master: BoundedHttpTargetV1, cursor: HlsVodCursor, codecs: [text]) -> Result<HlsAdaptiveSegment, text>:
+    val req = select_segment(master, cursor.bandwidth_bps, codecs, cursor.index)?
+    if req.start_ms != cursor.start_ms or (cursor.index != 0 and req.segment.duration_ms != cursor.duration_ms):
+        return Err("unaligned rendition timeline")
+    val started = time_now_monotonic_ms()
+    if started < 0:
+        return Err("segment clock unavailable")
+    val acquired = fetch_segment(req)?
+    val finished = time_now_monotonic_ms()
+    if finished < started:
+        return Err("segment clock regressed")
+    val elapsed = finished - started
+    # One millisecond is the smallest observable interval. Reserve 20% headroom.
+    val interval = if elapsed == 0: 1 else: elapsed
+    val budget = acquired.payload.len() * 6400 / interval
+    if req.next_duration_ms == 0:
+        return Ok(HlsAdaptiveSegment(acquired: acquired, elapsed_ms: elapsed, next: nil))
+    val next = HlsVodCursor(index: cursor.index + 1, start_ms: req.start_ms + req.segment.duration_ms,
+        duration_ms: req.next_duration_ms, bandwidth_bps: budget)
+    Ok(HlsAdaptiveSegment(acquired: acquired, elapsed_ms: elapsed, next: next))
+
+export HlsVodCursor, HlsAdaptiveSegment, acquire_next_hls_segment
 
 export AcquiredHlsSegment, acquire_hls_ts_segment
 

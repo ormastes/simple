@@ -1,0 +1,3 @@
+# Adaptive clear HLS VOD
+
+The executable scenario starts a loopback HTTP server and requests three segments using the native media facade. The first segment fits the initial 4,000 bit/s budget. Its observed transfer rate permits the 32,000 bit/s rendition for segment two. The origin delays the second transfer by 600 ms, making the third selection drop to the lower rung. The origin checks all nine request paths, and the client checks media start times of 0, 1,000 and 2,000 ms and end of playlist. The payloads reuse two independent AVC fixtures. Playlist bandwidths and durations are test metadata.
