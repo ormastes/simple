@@ -1,6 +1,6 @@
 # Library unit iface digest ignores the bodies an importer lowers
 
-**Status:** FIX IMPLEMENTED, VERIFICATION PENDING — projected from `bug_db.sdn` status `fix-implemented-verification-pending` on 2026-12-11; this record had no Status line.
+**Status:** closed (2026-12-22, Wave 3 Lane 23) — verified on both seed and self-hosted `rc.78` (`library_unit_iface_v1_spec.spl` 28/28, `library_unit_iface_kept_body_action_key_prevention_spec.spl` 3/3; see `doc/08_tracking/evidence/vp_close_wave3_lane23_2026-12-22.md`).
 
 - **Severity:** P2 (stale reuse: wrong code, no error)
 - **Found:** 2026-12-10, Fable review of `work/lib-unit-iface-lowering-20261210` (`9eb817bf90e`)
