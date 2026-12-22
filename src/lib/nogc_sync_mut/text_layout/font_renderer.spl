@@ -1086,27 +1086,55 @@ fn _registered_selected_font_bytes(path: text) -> ([u8], bool):
         return _registered_font_at_weight(path)
     ([], false)
 
-# Weights made from registered bytes and kept. Two weights of the one variable
-# family the themes use, twice over; past that the default weight is drawn
-# rather than building an instance on every call.
+# Weights made from registered bytes and kept: nothing is freed on SimpleOS, so
+# there are at most this many. A further weight takes the nearest one made.
 val REGISTERED_FONT_WEIGHT_MAX: i64 = 4
 var _registered_font_weight_count: i64 = 0
+var _registered_font_weight_full_told: bool = false
 
 # A weight of a registered file is made once and registered under its own spec.
 # The bytes need no digest check: they come from bytes that passed it.
 fn _registered_font_at_weight(spec: text) -> ([u8], bool):
-    val file = _registered_selected_font_bytes(font_face_spec_path(spec))
+    val base = font_face_spec_path(spec)
+    val file = _registered_selected_font_bytes(base)
     if not file.1:
         return ([], false)
     if _registered_font_weight_count >= REGISTERED_FONT_WEIGHT_MAX:
-        return file
+        val nearest = _registered_font_nearest_weight(base, font_face_spec_weight(spec))
+        if not _registered_font_weight_full_told:
+            _registered_font_weight_full_told = true
+            print("[font] " + spec + ": no room for another weight, using " + (if nearest == "": "the default" else: nearest))
+        if nearest == "":
+            return file
+        return _registered_selected_font_bytes(nearest)
     val blob = sfnt_face_spec_bytes(file.0, spec)
     val active_lock = _browser_default_font_lock_acquire()
-    _registered_font_weight_count = _registered_font_weight_count + 1
-    _registered_selected_font_paths = _registered_selected_font_paths.push(spec)
-    _registered_selected_font_blobs = _registered_selected_font_blobs.push(blob)
+    # Another thread may have made the same weight meanwhile.
+    var known = false
+    for path in _registered_selected_font_paths:
+        if path == spec: known = true
+    if not known:
+        _registered_font_weight_count = _registered_font_weight_count + 1
+        _registered_selected_font_paths = _registered_selected_font_paths.push(spec)
+        _registered_selected_font_blobs = _registered_selected_font_blobs.push(blob)
     _browser_default_font_lock_release(active_lock)
     (blob, true)
+
+# The registered spec of `base` whose weight is nearest, the lighter of two; ""
+# when no weight of that file was made.
+fn _registered_font_nearest_weight(base: text, weight: i64) -> text:
+    var best = ""
+    var best_gap: i64 = 1000000
+    val active_lock = _browser_default_font_lock_acquire()
+    for path in _registered_selected_font_paths:
+        val made = font_face_spec_weight(path)
+        if made > 0 and font_face_spec_path(path) == base:
+            val gap = if made > weight: (made - weight) * 2 + 1 else: (weight - made) * 2
+            if gap < best_gap:
+                best_gap = gap
+                best = path
+    _browser_default_font_lock_release(active_lock)
+    best
 
 # reason: exposes registered-bytes-only runtime mode predicate across text_layout facade.
 # @allow(primitive_api)
@@ -1155,6 +1183,7 @@ fn _font_renderer_reset_registered_selected_bytes_for_test():
     _registered_selected_font_paths = []
     _registered_selected_font_blobs = []
     _registered_font_weight_count = 0
+    _registered_font_weight_full_told = false
     _registered_selected_fonts_only = false
     _last_selected_registration_reason = ""
     clear_registered_selected_font_fixtures()

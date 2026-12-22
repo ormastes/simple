@@ -10,12 +10,15 @@
 # Linux draws with FreeType: 16.16 axis coordinates, 16.16 tuple scalars, IUP in
 # the same order, and rounding of the summed deltas to whole font units. All of
 # it is integer arithmetic. FreeType 2.13.2 with the same axis value gives equal
-# points, tags, contours and advances for every glyph of Nunito[wght].
+# points, tags and contours for every glyph of Nunito[wght]. Advances come from
+# HVAR when the font has one, as in HarfBuzz, which Chromium lays text out with;
+# FreeType's unscaled advances come from gvar and differ for two Nunito glyphs.
 #
 # Font bytes are not trusted: a read outside the blob or a count that cannot be
 # right sets `err[0]`, and the caller gets no bytes and a reason, never a font
 # that is half changed.
 
+use std.common.encoding.sfnt_gpos_kern.{sfnt_gpos_kern_subtables, sfnt_gpos_advance_device, sfnt_gpos_pair_value_groups, GPOS_BAKED_DELTA_FORMAT}
 use std.common.encoding.sfnt.{OtFont, parse_offset_table, font_face_spec_weight}
 
 class SfntWeightInstance:
@@ -598,6 +601,54 @@ fn _vi_composite_box(out: [u8], glyf_at: i64, offsets: [i64], gid: i64, depth: i
     boxes[gid * 4 + 3] = y1
     known[gid] = 2
 
+# --- GPOS ------------------------------------------------------------------------------
+
+# Kerning values vary too: each names a delta set in GDEF's variation store.
+# With the axes gone nobody could look that up, so the reference (6 bytes in
+# GPOS) is replaced by the delta itself, in 16.16 units, which keeps the
+# fraction HarfBuzz keeps. `from` and `size` are the table in `blob`, `to` its
+# copy in `out`.
+fn _vi_bake_kerning(blob: [u8], coords: [i64], from: i64, size: i64, gdef: i64, gdef_len: i64, mut out: [u8], to: i64, mut err: [i64]):
+    val info = sfnt_gpos_kern_subtables(blob)
+    if info.len() < 3 or gdef < 0 or gdef_len < 18: return
+    if _vi_u32(blob, gdef, err) < 65539: return
+    val store_at = _vi_u32(blob, gdef + 14, err)
+    if store_at == 0: return
+    # Records that overlap in a damaged table could be visited without end.
+    var budget: i64 = 1000000
+    var i: i64 = 1
+    while i + 1 < info.len():
+        val groups = sfnt_gpos_pair_value_groups(blob, info[i + 1])
+        var g: i64 = 0
+        while g + 4 < groups.len():
+            val count = groups[g + 1]
+            val step = groups[g + 2]
+            val parent = groups[g + 3]
+            val format = groups[g + 4]
+            var record = groups[g]
+            var k: i64 = 0
+            budget = budget - count
+            if budget < 0:
+                err[0] = 1
+                return
+            while k < count and (format / 64) % 2 == 1:
+                val device = sfnt_gpos_advance_device(blob, parent, record, format)
+                if device > 0:
+                    if device < from or device + 6 > from + size:
+                        err[0] = 1
+                        return
+                    val at = device - from + to
+                    # Shared by many values: the copy tells whether it is done.
+                    if _vi_u16(blob, device + 4, err) == 32768 and _vi_u16(out, at + 4, err) == 32768:
+                        val delta = _vi_store_delta(blob, gdef + store_at, coords, _vi_u16(blob, device, err), _vi_u16(blob, device + 2, err), err)
+                        if err[0] != 0: return
+                        _vi_put32(out, at, if delta < 0: delta + 4294967296 else: delta)
+                        _vi_put16(out, at + 4, GPOS_BAKED_DELTA_FORMAT)
+                record = record + step
+                k = k + 1
+            g = g + 5
+        i = i + 2
+
 fn _vi_fail(reason: text) -> SfntWeightInstance:
     SfntWeightInstance(bytes: [], reason: reason)
 
@@ -681,6 +732,7 @@ pub fn sfnt_weight_instance(blob: [u8], weight: i64) -> SfntWeightInstance:
     var glyf_at: i64 = 0
     var loca_at: i64 = 0
     var hmtx_at: i64 = 0
+    var gpos_at: i64 = 0
     var cursor = 12 + kept * 16
     var slot: i64 = 0
     for table in font.tables:
@@ -707,6 +759,8 @@ pub fn sfnt_weight_instance(blob: [u8], weight: i64) -> SfntWeightInstance:
             _vi_put32(out, record + 12, size)
             if copied:
                 _vi_copy(blob, table.offset as i64, size, out, cursor)
+            if tag == 1196445523:
+                gpos_at = cursor
             if tag == 1751474532:
                 _vi_put16(out, cursor + 50, 1)
             if tag == 1751672161:
@@ -717,6 +771,12 @@ pub fn sfnt_weight_instance(blob: [u8], weight: i64) -> SfntWeightInstance:
     while g <= glyphs:
         _vi_put32(out, loca_at + g * 4, offsets[g])
         g = g + 1
+
+    val gpos = _vi_table(font, 1196445523)
+    val gdef = _vi_table(font, 1195656518)
+    if gpos[0] > 0 and gpos_at > 0:
+        _vi_bake_kerning(blob, coords, gpos[0], gpos[1], gdef[0], gdef[1], out, gpos_at, err)
+        if err[0] != 0: return _vi_fail("bad-gpos")
 
     # Pass 2: the glyphs. The work arrays are made once and used again for every
     # glyph: there are more than a thousand, and on SimpleOS nothing is freed.
