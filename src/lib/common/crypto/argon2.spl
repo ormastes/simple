@@ -11,30 +11,35 @@
 #   argon2id_bytes(password, salt, t_cost, m_cost, parallelism, tag_len) -> [u8]
 #   argon2id_bytes_ks(password, salt, key, assoc_data, t_cost, m_cost, parallelism, tag_len) -> [u8]
 #
-# Parameters (RFC 9106 §3.1):
-#   t_cost      — number of passes (>= 1)
-#   m_cost      — desired memory in KiB (>= 8 * parallelism)
-#   parallelism — number of lanes (>= 1)
-#   tag_len     — output length in bytes (>= 4)
+# Parameters (RFC 9106 §3.1, with this module's upper limits):
+#   t_cost      — number of passes (1..1024)
+#   m_cost      — desired memory in KiB (8 * parallelism .. 4194304)
+#   parallelism — number of lanes (1 .. m_cost / 8)
+#   tag_len     — output length in bytes (4..1024)
+#   salt        — at least 8 bytes
 #
-# BLAKE2b integration:
-#   blake2b_512_bytes  — 64-byte (512-bit) hash; used for H' T=64 and block init
-#   blake2b_256_bytes  — 32-byte (256-bit) hash; used for H' T=32 (final tag)
-#   For H'(input, T) where T is not 32 or 64: calls blake2b_512_bytes and
-#   slices to T bytes (valid for T in [1,64]; all internal uses are 64).
-#   H'(data, 1024) uses the long-output chain: 31 rounds of 64-byte BLAKE2b.
+# BLAKE2b integration: H_0 and the chain of H' use the 64-byte digest; the last
+# chunk of H' is a digest of exactly the bytes still needed, 4..64.
 #
 # WORD ARITHMETIC NOTE
 #   The G compression function requires modular 64-bit arithmetic. All word
-#   arrays use u64 (not i64) so that + and * wrap rather than panic.
+#   state uses u64 (not i64) so that + and * wrap rather than panic.
 #   Byte buffers use [u8].
+#   Every `>>` of a word that can reach 2^63 is masked to the bits a logical
+#   shift leaves: natively compiled code may shift an inferred u64
+#   arithmetically (seen on rc.78, 2026-12-22), which corrupts every tag.
 #
-# INTERPRETER PERFORMANCE
-#   Argon2id is memory-hard by design. RFC 9106 §5.3 uses m=32 KiB / t=3 / p=4
-#   (~384 G-compressions, each touching 1024 bytes). In interpreter mode the
-#   per-G overhead far exceeds the 60 s test-runner watchdog. Smaller parameters
-#   (t=1, m=8 KiB, p=1) do finish in interpreter; full RFC §5.3 KAT is
-#   documented red per: doc/08_tracking/bug/argon2id_interpreter_timeout_2026-06-15.md
+# SECRETS
+#   The H_0 input (it contains the password), C, the derived bytes and the
+#   block matrix are zeroed before returning. What BLAKE2b and G leave in
+#   registers, on the stack or in the 16-word round scratch is not.
+#
+# PERFORMANCE
+#   Memory is m KiB plus about 8 MiB. Hosted runtimes free it on return if a
+#   scratch scope opens; otherwise those m KiB leak (see argon2id_bytes_ks).
+#   Native rc.78, aarch64, default build, one thread: m=65536 t=3 p=4 takes
+#   0.38 s and 74 MB peak RSS (2026-12-22). Under `simple test` it is usable for
+#   m up to about 1 MiB. Lanes are filled one after another, not in parallel.
 #
 # References:
 #   RFC 9106 §3.2 — H_0 initial 64-byte hash from parameters and inputs
@@ -44,7 +49,12 @@
 #   RFC 9106 §3.6 — Permutation P (one BLAKE2b round)
 #   RFC 9106 Appendix B.4 — Argon2id test vector
 
-use std.common.crypto.blake2.{blake2b_512_bytes, blake2b_256_bytes, _blake2b_core}
+use std.common.crypto.secure_memory.{secure_zero_u8_slots}
+use std.common.crypto.blake2.{blake2b_512_bytes, _blake2b_core}
+# The scratch-scope wrappers of the sibling module, not the std.*.sffi.transient
+# facade: SimpleOS closures reach this file through crypto.purpose, and their
+# runtimes do not define the session-heap externs that facade also declares.
+use std.common.crypto.sha256.{_sha256_scope_begin, _sha256_scope_end}
 
 # ============================================================================
 # Argon2id type constant and version
@@ -62,14 +72,31 @@ fn _a2_version() -> i64:
 # Endianness helpers — RFC 9106 uses little-endian throughout
 # ============================================================================
 
-fn _a2_le32(x: i64) -> [u8]:
-    """Encode the low 32 bits of x as 4 little-endian bytes."""
-    var out: [u8] = []
-    out.push((x & 255).to_u8())
-    out.push(((x >> 8) & 255).to_u8())
-    out.push(((x >> 16) & 255).to_u8())
-    out.push(((x >> 24) & 255).to_u8())
-    out
+# Buffers that hold the password or key material are allocated at their final
+# size and written in place: growing or copying one would leave a stale copy
+# that the wipe at the end cannot reach.
+
+fn _a2_put_le32(mut buf: [u8], off: i64, x: i64):
+    """Write the low 32 bits of x at buf[off..off+4]."""
+    buf[off] = (x & 255).to_u8()
+    buf[off + 1] = ((x >> 8) & 255).to_u8()
+    buf[off + 2] = ((x >> 16) & 255).to_u8()
+    buf[off + 3] = ((x >> 24) & 255).to_u8()
+
+fn _a2_put_bytes(mut buf: [u8], off: i64, src: [u8]):
+    """Copy src to buf[off..off+src.len()]."""
+    val n = src.len() as i64
+    var i: i64 = 0
+    while i < n:
+        buf[off + i] = src[i]
+        i = i + 1
+
+fn _a2_xor_u64_le(mut buf: [u8], off: i64, x: u64):
+    """XOR x, little-endian, into buf[off..off+8]."""
+    var i: i64 = 0
+    while i < 8:
+        buf[off + i] = buf[off + i] ^ ((x >> (i.to_u64() * 8)) & 0xFF).to_u8()
+        i = i + 1
 
 fn _a2_read_u64_le(buf: [u8], off: i64) -> u64:
     """Read 8 little-endian bytes from buf[off..off+8] as u64."""
@@ -80,100 +107,60 @@ fn _a2_read_u64_le(buf: [u8], off: i64) -> u64:
         i = i + 1
     w
 
-fn _a2_write_u64_le(buf: [u8], off: i64, x: u64) -> [u8]:
-    """Write u64 to buf[off..off+8] little-endian (returns updated buf)."""
-    var b = buf
-    var i: i64 = 0
-    while i < 8:
-        b[off + i] = ((x >> (i.to_u64() * 8)) & 0xFF).to_u8()
-        i = i + 1
-    b
-
-fn _a2_append(dst: [u8], src: [u8]) -> [u8]:
-    """Append src bytes to dst, returning new list."""
-    var out = dst
-    var i: i64 = 0
-    val n = src.len() as i64
-    while i < n:
-        out.push(src[i])
-        i = i + 1
-    out
-
 # ============================================================================
 # H' — variable-length BLAKE2b-based hash (RFC 9106 §3.3)
 #
 # H'^T(A):
-#   if T <= 64: BLAKE2b-T(LE32(T) || A)  — dispatch to 32 or 64 byte variant
+#   if T <= 64: BLAKE2b-T(LE32(T) || A)
 #   else:
 #     r = ceil(T/32) - 2
 #     V_1 = BLAKE2b-64(LE32(T) || A)
 #     V_{k+1} = BLAKE2b-64(V_k)           k = 1..r-1
 #     V_{r+1} = BLAKE2b-(T-32r)(V_r)      final chunk
 #     output = V_1[0:32] || V_2[0:32] || ... || V_r[0:32] || V_{r+1}
-#
-# Internal notes on T values encountered:
-#   - T = 32  (final tag)  → blake2b_256_bytes(prefixed)
-#   - T = 64  (block init, V_k chain) → blake2b_512_bytes(prefixed)
-#   - T = 1024 (block init) → long-output path, all internal calls 64-byte
-#     r = ceil(1024/32) - 2 = 32 - 2 = 30; final_len = 1024 - 32*30 = 64
-#     so all calls are 64-byte blake2b_512_bytes — no other variant needed.
 # ============================================================================
 
 fn _a2_blake2b_n(data: [u8], out_len: i64) -> [u8]:
-    """BLAKE2b with output length out_len (1..64).
+    """BLAKE2b with a digest of out_len bytes, 1..64.
 
-    Dispatches to the correct BLAKE2b variant — each digest_length is
-    mixed into the IV (parameter block h[0] byte 0), so truncation of a
-    longer hash gives WRONG bytes. Use _blake2b_core for T not in {32,64}.
-    For out_len == 64: blake2b_512_bytes (= _blake2b_core(data, 64)).
-    For out_len == 32: blake2b_256_bytes (= _blake2b_core(data, 32)).
-    For other T in [1..64]: _blake2b_core(data, out_len) directly.
+    The digest length is part of the hash's parameter block, so a short digest
+    is not a prefix of a longer one.
     """
-    if out_len == 64:
-        return blake2b_512_bytes(data)
-    if out_len == 32:
-        return blake2b_256_bytes(data)
-    # General T in [1..64]: use _blake2b_core with the correct digest_length.
-    # This correctly sets the BLAKE2b parameter block digest_length = T.
     _blake2b_core(data, out_len)
 
 fn _a2_h_prime(input: [u8], t_len: i64) -> [u8]:
-    """Variable-length hash H'^T(A) per RFC 9106 §3.3."""
-    # Prepend LE32(T) to input
-    var prefixed: [u8] = []
-    prefixed = _a2_append(prefixed, _a2_le32(t_len))
-    prefixed = _a2_append(prefixed, input)
+    """Variable-length hash H'^T(A) per RFC 9106 §3.3. Wipes its copies."""
+    # LE32(T) || A
+    var prefixed: [u8] = [0u8; (input.len() as i64) + 4]
+    _a2_put_le32(prefixed, 0, t_len)
+    _a2_put_bytes(prefixed, 4, input)
 
     if t_len <= 64:
-        return _a2_blake2b_n(prefixed, t_len)
+        val short = _a2_blake2b_n(prefixed, t_len)
+        secure_zero_u8_slots(prefixed)
+        return short
 
     # Long-output path: r = ceil(T/32) - 2; final_len = T - 32*r
     val r: i64 = (t_len + 31) / 32 - 2
-    var out: [u8] = []
+    var out: [u8] = [0u8; t_len]
     var v = blake2b_512_bytes(prefixed)
+    secure_zero_u8_slots(prefixed)
 
-    # Take first 32 bytes of V_1
-    var i: i64 = 0
-    while i < 32:
-        out.push(v[i])
-        i = i + 1
-
-    var k: i64 = 1
+    # First 32 bytes of each of V_1 .. V_r
+    var k: i64 = 0
     while k < r:
-        v = blake2b_512_bytes(v)
-        i = 0
+        var i: i64 = 0
         while i < 32:
-            out.push(v[i])
+            out[k * 32 + i] = v[i]
             i = i + 1
+        # The last block, V_{r+1}, takes all that remains: 33..64 bytes.
+        val next_len = if k == r - 1: t_len - 32 * r else: 64
+        val next = _a2_blake2b_n(v, next_len)
+        secure_zero_u8_slots(v)
+        v = next
         k = k + 1
-
-    # Final V_{r+1}: length T - 32*r
-    val final_len = t_len - 32 * r
-    val v_final = _a2_blake2b_n(v, final_len)
-    i = 0
-    while i < final_len:
-        out.push(v_final[i])
-        i = i + 1
+    _a2_put_bytes(out, 32 * r, v)
+    secure_zero_u8_slots(v)
     out
 
 # ============================================================================
@@ -187,234 +174,1371 @@ fn _a2_h_prime(input: [u8], t_len: i64) -> [u8]:
 
 fn _a2_h0(parallelism: i64, tag_len: i64, m_cost: i64, t_cost: i64,
           password: [u8], salt: [u8], key: [u8], assoc: [u8]) -> [u8]:
-    var buf: [u8] = []
-    buf = _a2_append(buf, _a2_le32(parallelism))
-    buf = _a2_append(buf, _a2_le32(tag_len))
-    buf = _a2_append(buf, _a2_le32(m_cost))
-    buf = _a2_append(buf, _a2_le32(t_cost))
-    buf = _a2_append(buf, _a2_le32(_a2_version()))
-    buf = _a2_append(buf, _a2_le32(_a2_type_id()))
-    buf = _a2_append(buf, _a2_le32(password.len() as i64))
-    buf = _a2_append(buf, password)
-    buf = _a2_append(buf, _a2_le32(salt.len() as i64))
-    buf = _a2_append(buf, salt)
-    buf = _a2_append(buf, _a2_le32(key.len() as i64))
-    buf = _a2_append(buf, key)
-    buf = _a2_append(buf, _a2_le32(assoc.len() as i64))
-    buf = _a2_append(buf, assoc)
-    blake2b_512_bytes(buf)
+    val pwd_len = password.len() as i64
+    val salt_len = salt.len() as i64
+    val key_len = key.len() as i64
+    val assoc_len = assoc.len() as i64
+    var buf: [u8] = [0u8; 40 + pwd_len + salt_len + key_len + assoc_len]
+    _a2_put_le32(buf, 0, parallelism)
+    _a2_put_le32(buf, 4, tag_len)
+    _a2_put_le32(buf, 8, m_cost)
+    _a2_put_le32(buf, 12, t_cost)
+    _a2_put_le32(buf, 16, _a2_version())
+    _a2_put_le32(buf, 20, _a2_type_id())
+    var off: i64 = 24
+    _a2_put_le32(buf, off, pwd_len)
+    _a2_put_bytes(buf, off + 4, password)
+    off = off + 4 + pwd_len
+    _a2_put_le32(buf, off, salt_len)
+    _a2_put_bytes(buf, off + 4, salt)
+    off = off + 4 + salt_len
+    _a2_put_le32(buf, off, key_len)
+    _a2_put_bytes(buf, off + 4, key)
+    off = off + 4 + key_len
+    _a2_put_le32(buf, off, assoc_len)
+    _a2_put_bytes(buf, off + 4, assoc)
+    val h0 = blake2b_512_bytes(buf)
+    secure_zero_u8_slots(buf)
+    h0
 
 # ============================================================================
-# Permutation P — one full BLAKE2b round (RFC 9106 §3.6)
+# Block storage
 #
-# Word arithmetic uses u64 throughout for wrapping semantics.
-# Operates on a 16-word (128-byte) register array.
+# A block is one object with 128 word fields, not a [u64]. In native code a
+# field is one plain load or store, while an element of an array goes through a
+# checked runtime call and a stored word >= 2^60 is boxed on the heap: with
+# arrays, 4 MiB / t=1 cost 3 s and 460 MB. Fields cannot be indexed, so the
+# code below that walks a block is written out (as in blake2.spl).
 # ============================================================================
 
-fn _a2_rotr64(x: u64, n: u64) -> u64:
-    ((x >> n) | (x << (64 - n))) & 0xFFFFFFFFFFFFFFFF
+class _A2Block:
+    var w0: u64
+    var w1: u64
+    var w2: u64
+    var w3: u64
+    var w4: u64
+    var w5: u64
+    var w6: u64
+    var w7: u64
+    var w8: u64
+    var w9: u64
+    var w10: u64
+    var w11: u64
+    var w12: u64
+    var w13: u64
+    var w14: u64
+    var w15: u64
+    var w16: u64
+    var w17: u64
+    var w18: u64
+    var w19: u64
+    var w20: u64
+    var w21: u64
+    var w22: u64
+    var w23: u64
+    var w24: u64
+    var w25: u64
+    var w26: u64
+    var w27: u64
+    var w28: u64
+    var w29: u64
+    var w30: u64
+    var w31: u64
+    var w32: u64
+    var w33: u64
+    var w34: u64
+    var w35: u64
+    var w36: u64
+    var w37: u64
+    var w38: u64
+    var w39: u64
+    var w40: u64
+    var w41: u64
+    var w42: u64
+    var w43: u64
+    var w44: u64
+    var w45: u64
+    var w46: u64
+    var w47: u64
+    var w48: u64
+    var w49: u64
+    var w50: u64
+    var w51: u64
+    var w52: u64
+    var w53: u64
+    var w54: u64
+    var w55: u64
+    var w56: u64
+    var w57: u64
+    var w58: u64
+    var w59: u64
+    var w60: u64
+    var w61: u64
+    var w62: u64
+    var w63: u64
+    var w64: u64
+    var w65: u64
+    var w66: u64
+    var w67: u64
+    var w68: u64
+    var w69: u64
+    var w70: u64
+    var w71: u64
+    var w72: u64
+    var w73: u64
+    var w74: u64
+    var w75: u64
+    var w76: u64
+    var w77: u64
+    var w78: u64
+    var w79: u64
+    var w80: u64
+    var w81: u64
+    var w82: u64
+    var w83: u64
+    var w84: u64
+    var w85: u64
+    var w86: u64
+    var w87: u64
+    var w88: u64
+    var w89: u64
+    var w90: u64
+    var w91: u64
+    var w92: u64
+    var w93: u64
+    var w94: u64
+    var w95: u64
+    var w96: u64
+    var w97: u64
+    var w98: u64
+    var w99: u64
+    var w100: u64
+    var w101: u64
+    var w102: u64
+    var w103: u64
+    var w104: u64
+    var w105: u64
+    var w106: u64
+    var w107: u64
+    var w108: u64
+    var w109: u64
+    var w110: u64
+    var w111: u64
+    var w112: u64
+    var w113: u64
+    var w114: u64
+    var w115: u64
+    var w116: u64
+    var w117: u64
+    var w118: u64
+    var w119: u64
+    var w120: u64
+    var w121: u64
+    var w122: u64
+    var w123: u64
+    var w124: u64
+    var w125: u64
+    var w126: u64
+    var w127: u64
 
-fn _a2_p_g(v: [u64], a: i64, b: i64, c: i64, d: i64) -> [u64]:
-    """Argon2 GB mixing function (RFC 9106 §3.6).
+# The 16 words one permutation P works on; a single instance is reused.
+class _A2Round:
+    var v0: u64
+    var v1: u64
+    var v2: u64
+    var v3: u64
+    var v4: u64
+    var v5: u64
+    var v6: u64
+    var v7: u64
+    var v8: u64
+    var v9: u64
+    var v10: u64
+    var v11: u64
+    var v12: u64
+    var v13: u64
+    var v14: u64
+    var v15: u64
 
-    a = a + b + 2 * trunc32(a) * trunc32(b)  (mod 2^64)
-    d = (d XOR a) >>> 32
-    c = c + d + 2 * trunc32(c) * trunc32(d)  (mod 2^64)
-    b = (b XOR c) >>> 24
-    ... second half
-    """
-    var s = v
-    var va = s[a]
-    var vb = s[b]
-    var vc = s[c]
-    var vd = s[d]
-    val mask: u64 = 0xFFFFFFFFFFFFFFFF
-    val low32: u64 = 0xFFFFFFFF
+fn _a2_zero_block() -> _A2Block:
+    _A2Block(
+        w0: 0, w1: 0, w2: 0, w3: 0, w4: 0, w5: 0, w6: 0, w7: 0,
+        w8: 0, w9: 0, w10: 0, w11: 0, w12: 0, w13: 0, w14: 0, w15: 0,
+        w16: 0, w17: 0, w18: 0, w19: 0, w20: 0, w21: 0, w22: 0, w23: 0,
+        w24: 0, w25: 0, w26: 0, w27: 0, w28: 0, w29: 0, w30: 0, w31: 0,
+        w32: 0, w33: 0, w34: 0, w35: 0, w36: 0, w37: 0, w38: 0, w39: 0,
+        w40: 0, w41: 0, w42: 0, w43: 0, w44: 0, w45: 0, w46: 0, w47: 0,
+        w48: 0, w49: 0, w50: 0, w51: 0, w52: 0, w53: 0, w54: 0, w55: 0,
+        w56: 0, w57: 0, w58: 0, w59: 0, w60: 0, w61: 0, w62: 0, w63: 0,
+        w64: 0, w65: 0, w66: 0, w67: 0, w68: 0, w69: 0, w70: 0, w71: 0,
+        w72: 0, w73: 0, w74: 0, w75: 0, w76: 0, w77: 0, w78: 0, w79: 0,
+        w80: 0, w81: 0, w82: 0, w83: 0, w84: 0, w85: 0, w86: 0, w87: 0,
+        w88: 0, w89: 0, w90: 0, w91: 0, w92: 0, w93: 0, w94: 0, w95: 0,
+        w96: 0, w97: 0, w98: 0, w99: 0, w100: 0, w101: 0, w102: 0, w103: 0,
+        w104: 0, w105: 0, w106: 0, w107: 0, w108: 0, w109: 0, w110: 0, w111: 0,
+        w112: 0, w113: 0, w114: 0, w115: 0, w116: 0, w117: 0, w118: 0, w119: 0,
+        w120: 0, w121: 0, w122: 0, w123: 0, w124: 0, w125: 0, w126: 0, w127: 0
+    )
 
-    var ta = va & low32
-    var tb = vb & low32
-    va = (va + vb + ((2 * ta * tb) & mask)) & mask
-    vd = _a2_rotr64(vd ^ va, 32)
-    var tc = vc & low32
-    var td = vd & low32
-    vc = (vc + vd + ((2 * tc * td) & mask)) & mask
-    vb = _a2_rotr64(vb ^ vc, 24)
+fn _a2_zero_round() -> _A2Round:
+    _A2Round(
+        v0: 0, v1: 0, v2: 0, v3: 0, v4: 0, v5: 0, v6: 0, v7: 0,
+        v8: 0, v9: 0, v10: 0, v11: 0, v12: 0, v13: 0, v14: 0, v15: 0
+    )
 
-    ta = va & low32
-    tb = vb & low32
-    va = (va + vb + ((2 * ta * tb) & mask)) & mask
-    vd = _a2_rotr64(vd ^ va, 16)
-    tc = vc & low32
-    td = vd & low32
-    vc = (vc + vd + ((2 * tc * td) & mask)) & mask
-    vb = _a2_rotr64(vb ^ vc, 63)
+fn _a2_bytes_to_block(buf: [u8]) -> _A2Block:
+    """1024 bytes (little-endian) -> 128 u64 words."""
+    _A2Block(
+        w0: _a2_read_u64_le(buf, 0), w1: _a2_read_u64_le(buf, 8), w2: _a2_read_u64_le(buf, 16), w3: _a2_read_u64_le(buf, 24),
+        w4: _a2_read_u64_le(buf, 32), w5: _a2_read_u64_le(buf, 40), w6: _a2_read_u64_le(buf, 48), w7: _a2_read_u64_le(buf, 56),
+        w8: _a2_read_u64_le(buf, 64), w9: _a2_read_u64_le(buf, 72), w10: _a2_read_u64_le(buf, 80), w11: _a2_read_u64_le(buf, 88),
+        w12: _a2_read_u64_le(buf, 96), w13: _a2_read_u64_le(buf, 104), w14: _a2_read_u64_le(buf, 112), w15: _a2_read_u64_le(buf, 120),
+        w16: _a2_read_u64_le(buf, 128), w17: _a2_read_u64_le(buf, 136), w18: _a2_read_u64_le(buf, 144), w19: _a2_read_u64_le(buf, 152),
+        w20: _a2_read_u64_le(buf, 160), w21: _a2_read_u64_le(buf, 168), w22: _a2_read_u64_le(buf, 176), w23: _a2_read_u64_le(buf, 184),
+        w24: _a2_read_u64_le(buf, 192), w25: _a2_read_u64_le(buf, 200), w26: _a2_read_u64_le(buf, 208), w27: _a2_read_u64_le(buf, 216),
+        w28: _a2_read_u64_le(buf, 224), w29: _a2_read_u64_le(buf, 232), w30: _a2_read_u64_le(buf, 240), w31: _a2_read_u64_le(buf, 248),
+        w32: _a2_read_u64_le(buf, 256), w33: _a2_read_u64_le(buf, 264), w34: _a2_read_u64_le(buf, 272), w35: _a2_read_u64_le(buf, 280),
+        w36: _a2_read_u64_le(buf, 288), w37: _a2_read_u64_le(buf, 296), w38: _a2_read_u64_le(buf, 304), w39: _a2_read_u64_le(buf, 312),
+        w40: _a2_read_u64_le(buf, 320), w41: _a2_read_u64_le(buf, 328), w42: _a2_read_u64_le(buf, 336), w43: _a2_read_u64_le(buf, 344),
+        w44: _a2_read_u64_le(buf, 352), w45: _a2_read_u64_le(buf, 360), w46: _a2_read_u64_le(buf, 368), w47: _a2_read_u64_le(buf, 376),
+        w48: _a2_read_u64_le(buf, 384), w49: _a2_read_u64_le(buf, 392), w50: _a2_read_u64_le(buf, 400), w51: _a2_read_u64_le(buf, 408),
+        w52: _a2_read_u64_le(buf, 416), w53: _a2_read_u64_le(buf, 424), w54: _a2_read_u64_le(buf, 432), w55: _a2_read_u64_le(buf, 440),
+        w56: _a2_read_u64_le(buf, 448), w57: _a2_read_u64_le(buf, 456), w58: _a2_read_u64_le(buf, 464), w59: _a2_read_u64_le(buf, 472),
+        w60: _a2_read_u64_le(buf, 480), w61: _a2_read_u64_le(buf, 488), w62: _a2_read_u64_le(buf, 496), w63: _a2_read_u64_le(buf, 504),
+        w64: _a2_read_u64_le(buf, 512), w65: _a2_read_u64_le(buf, 520), w66: _a2_read_u64_le(buf, 528), w67: _a2_read_u64_le(buf, 536),
+        w68: _a2_read_u64_le(buf, 544), w69: _a2_read_u64_le(buf, 552), w70: _a2_read_u64_le(buf, 560), w71: _a2_read_u64_le(buf, 568),
+        w72: _a2_read_u64_le(buf, 576), w73: _a2_read_u64_le(buf, 584), w74: _a2_read_u64_le(buf, 592), w75: _a2_read_u64_le(buf, 600),
+        w76: _a2_read_u64_le(buf, 608), w77: _a2_read_u64_le(buf, 616), w78: _a2_read_u64_le(buf, 624), w79: _a2_read_u64_le(buf, 632),
+        w80: _a2_read_u64_le(buf, 640), w81: _a2_read_u64_le(buf, 648), w82: _a2_read_u64_le(buf, 656), w83: _a2_read_u64_le(buf, 664),
+        w84: _a2_read_u64_le(buf, 672), w85: _a2_read_u64_le(buf, 680), w86: _a2_read_u64_le(buf, 688), w87: _a2_read_u64_le(buf, 696),
+        w88: _a2_read_u64_le(buf, 704), w89: _a2_read_u64_le(buf, 712), w90: _a2_read_u64_le(buf, 720), w91: _a2_read_u64_le(buf, 728),
+        w92: _a2_read_u64_le(buf, 736), w93: _a2_read_u64_le(buf, 744), w94: _a2_read_u64_le(buf, 752), w95: _a2_read_u64_le(buf, 760),
+        w96: _a2_read_u64_le(buf, 768), w97: _a2_read_u64_le(buf, 776), w98: _a2_read_u64_le(buf, 784), w99: _a2_read_u64_le(buf, 792),
+        w100: _a2_read_u64_le(buf, 800), w101: _a2_read_u64_le(buf, 808), w102: _a2_read_u64_le(buf, 816), w103: _a2_read_u64_le(buf, 824),
+        w104: _a2_read_u64_le(buf, 832), w105: _a2_read_u64_le(buf, 840), w106: _a2_read_u64_le(buf, 848), w107: _a2_read_u64_le(buf, 856),
+        w108: _a2_read_u64_le(buf, 864), w109: _a2_read_u64_le(buf, 872), w110: _a2_read_u64_le(buf, 880), w111: _a2_read_u64_le(buf, 888),
+        w112: _a2_read_u64_le(buf, 896), w113: _a2_read_u64_le(buf, 904), w114: _a2_read_u64_le(buf, 912), w115: _a2_read_u64_le(buf, 920),
+        w116: _a2_read_u64_le(buf, 928), w117: _a2_read_u64_le(buf, 936), w118: _a2_read_u64_le(buf, 944), w119: _a2_read_u64_le(buf, 952),
+        w120: _a2_read_u64_le(buf, 960), w121: _a2_read_u64_le(buf, 968), w122: _a2_read_u64_le(buf, 976), w123: _a2_read_u64_le(buf, 984),
+        w124: _a2_read_u64_le(buf, 992), w125: _a2_read_u64_le(buf, 1000), w126: _a2_read_u64_le(buf, 1008), w127: _a2_read_u64_le(buf, 1016)
+    )
 
-    s[a] = va
-    s[b] = vb
-    s[c] = vc
-    s[d] = vd
-    s
+fn _a2_block_words(b: _A2Block) -> [u64]:
+    """The 128 words as an array, for indexed reads."""
+    var out: [u64] = []
+    out.push(b.w0)
+    out.push(b.w1)
+    out.push(b.w2)
+    out.push(b.w3)
+    out.push(b.w4)
+    out.push(b.w5)
+    out.push(b.w6)
+    out.push(b.w7)
+    out.push(b.w8)
+    out.push(b.w9)
+    out.push(b.w10)
+    out.push(b.w11)
+    out.push(b.w12)
+    out.push(b.w13)
+    out.push(b.w14)
+    out.push(b.w15)
+    out.push(b.w16)
+    out.push(b.w17)
+    out.push(b.w18)
+    out.push(b.w19)
+    out.push(b.w20)
+    out.push(b.w21)
+    out.push(b.w22)
+    out.push(b.w23)
+    out.push(b.w24)
+    out.push(b.w25)
+    out.push(b.w26)
+    out.push(b.w27)
+    out.push(b.w28)
+    out.push(b.w29)
+    out.push(b.w30)
+    out.push(b.w31)
+    out.push(b.w32)
+    out.push(b.w33)
+    out.push(b.w34)
+    out.push(b.w35)
+    out.push(b.w36)
+    out.push(b.w37)
+    out.push(b.w38)
+    out.push(b.w39)
+    out.push(b.w40)
+    out.push(b.w41)
+    out.push(b.w42)
+    out.push(b.w43)
+    out.push(b.w44)
+    out.push(b.w45)
+    out.push(b.w46)
+    out.push(b.w47)
+    out.push(b.w48)
+    out.push(b.w49)
+    out.push(b.w50)
+    out.push(b.w51)
+    out.push(b.w52)
+    out.push(b.w53)
+    out.push(b.w54)
+    out.push(b.w55)
+    out.push(b.w56)
+    out.push(b.w57)
+    out.push(b.w58)
+    out.push(b.w59)
+    out.push(b.w60)
+    out.push(b.w61)
+    out.push(b.w62)
+    out.push(b.w63)
+    out.push(b.w64)
+    out.push(b.w65)
+    out.push(b.w66)
+    out.push(b.w67)
+    out.push(b.w68)
+    out.push(b.w69)
+    out.push(b.w70)
+    out.push(b.w71)
+    out.push(b.w72)
+    out.push(b.w73)
+    out.push(b.w74)
+    out.push(b.w75)
+    out.push(b.w76)
+    out.push(b.w77)
+    out.push(b.w78)
+    out.push(b.w79)
+    out.push(b.w80)
+    out.push(b.w81)
+    out.push(b.w82)
+    out.push(b.w83)
+    out.push(b.w84)
+    out.push(b.w85)
+    out.push(b.w86)
+    out.push(b.w87)
+    out.push(b.w88)
+    out.push(b.w89)
+    out.push(b.w90)
+    out.push(b.w91)
+    out.push(b.w92)
+    out.push(b.w93)
+    out.push(b.w94)
+    out.push(b.w95)
+    out.push(b.w96)
+    out.push(b.w97)
+    out.push(b.w98)
+    out.push(b.w99)
+    out.push(b.w100)
+    out.push(b.w101)
+    out.push(b.w102)
+    out.push(b.w103)
+    out.push(b.w104)
+    out.push(b.w105)
+    out.push(b.w106)
+    out.push(b.w107)
+    out.push(b.w108)
+    out.push(b.w109)
+    out.push(b.w110)
+    out.push(b.w111)
+    out.push(b.w112)
+    out.push(b.w113)
+    out.push(b.w114)
+    out.push(b.w115)
+    out.push(b.w116)
+    out.push(b.w117)
+    out.push(b.w118)
+    out.push(b.w119)
+    out.push(b.w120)
+    out.push(b.w121)
+    out.push(b.w122)
+    out.push(b.w123)
+    out.push(b.w124)
+    out.push(b.w125)
+    out.push(b.w126)
+    out.push(b.w127)
+    out
 
-fn _a2_permute_p(v: [u64]) -> [u64]:
-    """Apply one BLAKE2b round to a 16-word register array (RFC 9106 §3.6)."""
-    var s = v
+fn _a2_xor_block_into(mut out: [u8], b: _A2Block):
+    """XOR the block, as 1024 little-endian bytes, into out."""
+    _a2_xor_u64_le(out, 0, b.w0)
+    _a2_xor_u64_le(out, 8, b.w1)
+    _a2_xor_u64_le(out, 16, b.w2)
+    _a2_xor_u64_le(out, 24, b.w3)
+    _a2_xor_u64_le(out, 32, b.w4)
+    _a2_xor_u64_le(out, 40, b.w5)
+    _a2_xor_u64_le(out, 48, b.w6)
+    _a2_xor_u64_le(out, 56, b.w7)
+    _a2_xor_u64_le(out, 64, b.w8)
+    _a2_xor_u64_le(out, 72, b.w9)
+    _a2_xor_u64_le(out, 80, b.w10)
+    _a2_xor_u64_le(out, 88, b.w11)
+    _a2_xor_u64_le(out, 96, b.w12)
+    _a2_xor_u64_le(out, 104, b.w13)
+    _a2_xor_u64_le(out, 112, b.w14)
+    _a2_xor_u64_le(out, 120, b.w15)
+    _a2_xor_u64_le(out, 128, b.w16)
+    _a2_xor_u64_le(out, 136, b.w17)
+    _a2_xor_u64_le(out, 144, b.w18)
+    _a2_xor_u64_le(out, 152, b.w19)
+    _a2_xor_u64_le(out, 160, b.w20)
+    _a2_xor_u64_le(out, 168, b.w21)
+    _a2_xor_u64_le(out, 176, b.w22)
+    _a2_xor_u64_le(out, 184, b.w23)
+    _a2_xor_u64_le(out, 192, b.w24)
+    _a2_xor_u64_le(out, 200, b.w25)
+    _a2_xor_u64_le(out, 208, b.w26)
+    _a2_xor_u64_le(out, 216, b.w27)
+    _a2_xor_u64_le(out, 224, b.w28)
+    _a2_xor_u64_le(out, 232, b.w29)
+    _a2_xor_u64_le(out, 240, b.w30)
+    _a2_xor_u64_le(out, 248, b.w31)
+    _a2_xor_u64_le(out, 256, b.w32)
+    _a2_xor_u64_le(out, 264, b.w33)
+    _a2_xor_u64_le(out, 272, b.w34)
+    _a2_xor_u64_le(out, 280, b.w35)
+    _a2_xor_u64_le(out, 288, b.w36)
+    _a2_xor_u64_le(out, 296, b.w37)
+    _a2_xor_u64_le(out, 304, b.w38)
+    _a2_xor_u64_le(out, 312, b.w39)
+    _a2_xor_u64_le(out, 320, b.w40)
+    _a2_xor_u64_le(out, 328, b.w41)
+    _a2_xor_u64_le(out, 336, b.w42)
+    _a2_xor_u64_le(out, 344, b.w43)
+    _a2_xor_u64_le(out, 352, b.w44)
+    _a2_xor_u64_le(out, 360, b.w45)
+    _a2_xor_u64_le(out, 368, b.w46)
+    _a2_xor_u64_le(out, 376, b.w47)
+    _a2_xor_u64_le(out, 384, b.w48)
+    _a2_xor_u64_le(out, 392, b.w49)
+    _a2_xor_u64_le(out, 400, b.w50)
+    _a2_xor_u64_le(out, 408, b.w51)
+    _a2_xor_u64_le(out, 416, b.w52)
+    _a2_xor_u64_le(out, 424, b.w53)
+    _a2_xor_u64_le(out, 432, b.w54)
+    _a2_xor_u64_le(out, 440, b.w55)
+    _a2_xor_u64_le(out, 448, b.w56)
+    _a2_xor_u64_le(out, 456, b.w57)
+    _a2_xor_u64_le(out, 464, b.w58)
+    _a2_xor_u64_le(out, 472, b.w59)
+    _a2_xor_u64_le(out, 480, b.w60)
+    _a2_xor_u64_le(out, 488, b.w61)
+    _a2_xor_u64_le(out, 496, b.w62)
+    _a2_xor_u64_le(out, 504, b.w63)
+    _a2_xor_u64_le(out, 512, b.w64)
+    _a2_xor_u64_le(out, 520, b.w65)
+    _a2_xor_u64_le(out, 528, b.w66)
+    _a2_xor_u64_le(out, 536, b.w67)
+    _a2_xor_u64_le(out, 544, b.w68)
+    _a2_xor_u64_le(out, 552, b.w69)
+    _a2_xor_u64_le(out, 560, b.w70)
+    _a2_xor_u64_le(out, 568, b.w71)
+    _a2_xor_u64_le(out, 576, b.w72)
+    _a2_xor_u64_le(out, 584, b.w73)
+    _a2_xor_u64_le(out, 592, b.w74)
+    _a2_xor_u64_le(out, 600, b.w75)
+    _a2_xor_u64_le(out, 608, b.w76)
+    _a2_xor_u64_le(out, 616, b.w77)
+    _a2_xor_u64_le(out, 624, b.w78)
+    _a2_xor_u64_le(out, 632, b.w79)
+    _a2_xor_u64_le(out, 640, b.w80)
+    _a2_xor_u64_le(out, 648, b.w81)
+    _a2_xor_u64_le(out, 656, b.w82)
+    _a2_xor_u64_le(out, 664, b.w83)
+    _a2_xor_u64_le(out, 672, b.w84)
+    _a2_xor_u64_le(out, 680, b.w85)
+    _a2_xor_u64_le(out, 688, b.w86)
+    _a2_xor_u64_le(out, 696, b.w87)
+    _a2_xor_u64_le(out, 704, b.w88)
+    _a2_xor_u64_le(out, 712, b.w89)
+    _a2_xor_u64_le(out, 720, b.w90)
+    _a2_xor_u64_le(out, 728, b.w91)
+    _a2_xor_u64_le(out, 736, b.w92)
+    _a2_xor_u64_le(out, 744, b.w93)
+    _a2_xor_u64_le(out, 752, b.w94)
+    _a2_xor_u64_le(out, 760, b.w95)
+    _a2_xor_u64_le(out, 768, b.w96)
+    _a2_xor_u64_le(out, 776, b.w97)
+    _a2_xor_u64_le(out, 784, b.w98)
+    _a2_xor_u64_le(out, 792, b.w99)
+    _a2_xor_u64_le(out, 800, b.w100)
+    _a2_xor_u64_le(out, 808, b.w101)
+    _a2_xor_u64_le(out, 816, b.w102)
+    _a2_xor_u64_le(out, 824, b.w103)
+    _a2_xor_u64_le(out, 832, b.w104)
+    _a2_xor_u64_le(out, 840, b.w105)
+    _a2_xor_u64_le(out, 848, b.w106)
+    _a2_xor_u64_le(out, 856, b.w107)
+    _a2_xor_u64_le(out, 864, b.w108)
+    _a2_xor_u64_le(out, 872, b.w109)
+    _a2_xor_u64_le(out, 880, b.w110)
+    _a2_xor_u64_le(out, 888, b.w111)
+    _a2_xor_u64_le(out, 896, b.w112)
+    _a2_xor_u64_le(out, 904, b.w113)
+    _a2_xor_u64_le(out, 912, b.w114)
+    _a2_xor_u64_le(out, 920, b.w115)
+    _a2_xor_u64_le(out, 928, b.w116)
+    _a2_xor_u64_le(out, 936, b.w117)
+    _a2_xor_u64_le(out, 944, b.w118)
+    _a2_xor_u64_le(out, 952, b.w119)
+    _a2_xor_u64_le(out, 960, b.w120)
+    _a2_xor_u64_le(out, 968, b.w121)
+    _a2_xor_u64_le(out, 976, b.w122)
+    _a2_xor_u64_le(out, 984, b.w123)
+    _a2_xor_u64_le(out, 992, b.w124)
+    _a2_xor_u64_le(out, 1000, b.w125)
+    _a2_xor_u64_le(out, 1008, b.w126)
+    _a2_xor_u64_le(out, 1016, b.w127)
+
+fn _a2_wipe_block(b: _A2Block):
+    """Zero every word of the block."""
+    b.w0 = 0
+    b.w1 = 0
+    b.w2 = 0
+    b.w3 = 0
+    b.w4 = 0
+    b.w5 = 0
+    b.w6 = 0
+    b.w7 = 0
+    b.w8 = 0
+    b.w9 = 0
+    b.w10 = 0
+    b.w11 = 0
+    b.w12 = 0
+    b.w13 = 0
+    b.w14 = 0
+    b.w15 = 0
+    b.w16 = 0
+    b.w17 = 0
+    b.w18 = 0
+    b.w19 = 0
+    b.w20 = 0
+    b.w21 = 0
+    b.w22 = 0
+    b.w23 = 0
+    b.w24 = 0
+    b.w25 = 0
+    b.w26 = 0
+    b.w27 = 0
+    b.w28 = 0
+    b.w29 = 0
+    b.w30 = 0
+    b.w31 = 0
+    b.w32 = 0
+    b.w33 = 0
+    b.w34 = 0
+    b.w35 = 0
+    b.w36 = 0
+    b.w37 = 0
+    b.w38 = 0
+    b.w39 = 0
+    b.w40 = 0
+    b.w41 = 0
+    b.w42 = 0
+    b.w43 = 0
+    b.w44 = 0
+    b.w45 = 0
+    b.w46 = 0
+    b.w47 = 0
+    b.w48 = 0
+    b.w49 = 0
+    b.w50 = 0
+    b.w51 = 0
+    b.w52 = 0
+    b.w53 = 0
+    b.w54 = 0
+    b.w55 = 0
+    b.w56 = 0
+    b.w57 = 0
+    b.w58 = 0
+    b.w59 = 0
+    b.w60 = 0
+    b.w61 = 0
+    b.w62 = 0
+    b.w63 = 0
+    b.w64 = 0
+    b.w65 = 0
+    b.w66 = 0
+    b.w67 = 0
+    b.w68 = 0
+    b.w69 = 0
+    b.w70 = 0
+    b.w71 = 0
+    b.w72 = 0
+    b.w73 = 0
+    b.w74 = 0
+    b.w75 = 0
+    b.w76 = 0
+    b.w77 = 0
+    b.w78 = 0
+    b.w79 = 0
+    b.w80 = 0
+    b.w81 = 0
+    b.w82 = 0
+    b.w83 = 0
+    b.w84 = 0
+    b.w85 = 0
+    b.w86 = 0
+    b.w87 = 0
+    b.w88 = 0
+    b.w89 = 0
+    b.w90 = 0
+    b.w91 = 0
+    b.w92 = 0
+    b.w93 = 0
+    b.w94 = 0
+    b.w95 = 0
+    b.w96 = 0
+    b.w97 = 0
+    b.w98 = 0
+    b.w99 = 0
+    b.w100 = 0
+    b.w101 = 0
+    b.w102 = 0
+    b.w103 = 0
+    b.w104 = 0
+    b.w105 = 0
+    b.w106 = 0
+    b.w107 = 0
+    b.w108 = 0
+    b.w109 = 0
+    b.w110 = 0
+    b.w111 = 0
+    b.w112 = 0
+    b.w113 = 0
+    b.w114 = 0
+    b.w115 = 0
+    b.w116 = 0
+    b.w117 = 0
+    b.w118 = 0
+    b.w119 = 0
+    b.w120 = 0
+    b.w121 = 0
+    b.w122 = 0
+    b.w123 = 0
+    b.w124 = 0
+    b.w125 = 0
+    b.w126 = 0
+    b.w127 = 0
+
+# ============================================================================
+# Permutation P — one BLAKE2b round with the multiply-add GB (RFC 9106 §3.6)
+#
+#   a = a + b + 2 * trunc32(a) * trunc32(b)   d = (d XOR a) >>> 32
+#   c = c + d + 2 * trunc32(c) * trunc32(d)   b = (b XOR c) >>> 24
+#   ... and again with rotations 16 and 63.
+#
+# The four independent GBs of a half-round advance together, so the CPU can
+# overlap them. The rotations are written out with their masks (see WORD
+# ARITHMETIC NOTE).
+# ============================================================================
+
+fn _a2_permute_p(s: _A2Round):
+    var v0 = s.v0
+    var v1 = s.v1
+    var v2 = s.v2
+    var v3 = s.v3
+    var v4 = s.v4
+    var v5 = s.v5
+    var v6 = s.v6
+    var v7 = s.v7
+    var v8 = s.v8
+    var v9 = s.v9
+    var v10 = s.v10
+    var v11 = s.v11
+    var v12 = s.v12
+    var v13 = s.v13
+    var v14 = s.v14
+    var v15 = s.v15
     # Columns
-    s = _a2_p_g(s, 0, 4, 8, 12)
-    s = _a2_p_g(s, 1, 5, 9, 13)
-    s = _a2_p_g(s, 2, 6, 10, 14)
-    s = _a2_p_g(s, 3, 7, 11, 15)
+    v0 = v0 + v4 + 2 * (v0 & 0xFFFFFFFF) * (v4 & 0xFFFFFFFF)
+    v1 = v1 + v5 + 2 * (v1 & 0xFFFFFFFF) * (v5 & 0xFFFFFFFF)
+    v2 = v2 + v6 + 2 * (v2 & 0xFFFFFFFF) * (v6 & 0xFFFFFFFF)
+    v3 = v3 + v7 + 2 * (v3 & 0xFFFFFFFF) * (v7 & 0xFFFFFFFF)
+    v12 = v12 ^ v0
+    v13 = v13 ^ v1
+    v14 = v14 ^ v2
+    v15 = v15 ^ v3
+    v12 = ((v12 >> 32) & 0xFFFFFFFF) | (v12 << 32)
+    v13 = ((v13 >> 32) & 0xFFFFFFFF) | (v13 << 32)
+    v14 = ((v14 >> 32) & 0xFFFFFFFF) | (v14 << 32)
+    v15 = ((v15 >> 32) & 0xFFFFFFFF) | (v15 << 32)
+    v8 = v8 + v12 + 2 * (v8 & 0xFFFFFFFF) * (v12 & 0xFFFFFFFF)
+    v9 = v9 + v13 + 2 * (v9 & 0xFFFFFFFF) * (v13 & 0xFFFFFFFF)
+    v10 = v10 + v14 + 2 * (v10 & 0xFFFFFFFF) * (v14 & 0xFFFFFFFF)
+    v11 = v11 + v15 + 2 * (v11 & 0xFFFFFFFF) * (v15 & 0xFFFFFFFF)
+    v4 = v4 ^ v8
+    v5 = v5 ^ v9
+    v6 = v6 ^ v10
+    v7 = v7 ^ v11
+    v4 = ((v4 >> 24) & 0xFFFFFFFFFF) | (v4 << 40)
+    v5 = ((v5 >> 24) & 0xFFFFFFFFFF) | (v5 << 40)
+    v6 = ((v6 >> 24) & 0xFFFFFFFFFF) | (v6 << 40)
+    v7 = ((v7 >> 24) & 0xFFFFFFFFFF) | (v7 << 40)
+    v0 = v0 + v4 + 2 * (v0 & 0xFFFFFFFF) * (v4 & 0xFFFFFFFF)
+    v1 = v1 + v5 + 2 * (v1 & 0xFFFFFFFF) * (v5 & 0xFFFFFFFF)
+    v2 = v2 + v6 + 2 * (v2 & 0xFFFFFFFF) * (v6 & 0xFFFFFFFF)
+    v3 = v3 + v7 + 2 * (v3 & 0xFFFFFFFF) * (v7 & 0xFFFFFFFF)
+    v12 = v12 ^ v0
+    v13 = v13 ^ v1
+    v14 = v14 ^ v2
+    v15 = v15 ^ v3
+    v12 = ((v12 >> 16) & 0xFFFFFFFFFFFF) | (v12 << 48)
+    v13 = ((v13 >> 16) & 0xFFFFFFFFFFFF) | (v13 << 48)
+    v14 = ((v14 >> 16) & 0xFFFFFFFFFFFF) | (v14 << 48)
+    v15 = ((v15 >> 16) & 0xFFFFFFFFFFFF) | (v15 << 48)
+    v8 = v8 + v12 + 2 * (v8 & 0xFFFFFFFF) * (v12 & 0xFFFFFFFF)
+    v9 = v9 + v13 + 2 * (v9 & 0xFFFFFFFF) * (v13 & 0xFFFFFFFF)
+    v10 = v10 + v14 + 2 * (v10 & 0xFFFFFFFF) * (v14 & 0xFFFFFFFF)
+    v11 = v11 + v15 + 2 * (v11 & 0xFFFFFFFF) * (v15 & 0xFFFFFFFF)
+    v4 = v4 ^ v8
+    v5 = v5 ^ v9
+    v6 = v6 ^ v10
+    v7 = v7 ^ v11
+    v4 = ((v4 >> 63) & 0x1) | (v4 << 1)
+    v5 = ((v5 >> 63) & 0x1) | (v5 << 1)
+    v6 = ((v6 >> 63) & 0x1) | (v6 << 1)
+    v7 = ((v7 >> 63) & 0x1) | (v7 << 1)
     # Diagonals
-    s = _a2_p_g(s, 0, 5, 10, 15)
-    s = _a2_p_g(s, 1, 6, 11, 12)
-    s = _a2_p_g(s, 2, 7, 8, 13)
-    s = _a2_p_g(s, 3, 4, 9, 14)
-    s
+    v0 = v0 + v5 + 2 * (v0 & 0xFFFFFFFF) * (v5 & 0xFFFFFFFF)
+    v1 = v1 + v6 + 2 * (v1 & 0xFFFFFFFF) * (v6 & 0xFFFFFFFF)
+    v2 = v2 + v7 + 2 * (v2 & 0xFFFFFFFF) * (v7 & 0xFFFFFFFF)
+    v3 = v3 + v4 + 2 * (v3 & 0xFFFFFFFF) * (v4 & 0xFFFFFFFF)
+    v15 = v15 ^ v0
+    v12 = v12 ^ v1
+    v13 = v13 ^ v2
+    v14 = v14 ^ v3
+    v15 = ((v15 >> 32) & 0xFFFFFFFF) | (v15 << 32)
+    v12 = ((v12 >> 32) & 0xFFFFFFFF) | (v12 << 32)
+    v13 = ((v13 >> 32) & 0xFFFFFFFF) | (v13 << 32)
+    v14 = ((v14 >> 32) & 0xFFFFFFFF) | (v14 << 32)
+    v10 = v10 + v15 + 2 * (v10 & 0xFFFFFFFF) * (v15 & 0xFFFFFFFF)
+    v11 = v11 + v12 + 2 * (v11 & 0xFFFFFFFF) * (v12 & 0xFFFFFFFF)
+    v8 = v8 + v13 + 2 * (v8 & 0xFFFFFFFF) * (v13 & 0xFFFFFFFF)
+    v9 = v9 + v14 + 2 * (v9 & 0xFFFFFFFF) * (v14 & 0xFFFFFFFF)
+    v5 = v5 ^ v10
+    v6 = v6 ^ v11
+    v7 = v7 ^ v8
+    v4 = v4 ^ v9
+    v5 = ((v5 >> 24) & 0xFFFFFFFFFF) | (v5 << 40)
+    v6 = ((v6 >> 24) & 0xFFFFFFFFFF) | (v6 << 40)
+    v7 = ((v7 >> 24) & 0xFFFFFFFFFF) | (v7 << 40)
+    v4 = ((v4 >> 24) & 0xFFFFFFFFFF) | (v4 << 40)
+    v0 = v0 + v5 + 2 * (v0 & 0xFFFFFFFF) * (v5 & 0xFFFFFFFF)
+    v1 = v1 + v6 + 2 * (v1 & 0xFFFFFFFF) * (v6 & 0xFFFFFFFF)
+    v2 = v2 + v7 + 2 * (v2 & 0xFFFFFFFF) * (v7 & 0xFFFFFFFF)
+    v3 = v3 + v4 + 2 * (v3 & 0xFFFFFFFF) * (v4 & 0xFFFFFFFF)
+    v15 = v15 ^ v0
+    v12 = v12 ^ v1
+    v13 = v13 ^ v2
+    v14 = v14 ^ v3
+    v15 = ((v15 >> 16) & 0xFFFFFFFFFFFF) | (v15 << 48)
+    v12 = ((v12 >> 16) & 0xFFFFFFFFFFFF) | (v12 << 48)
+    v13 = ((v13 >> 16) & 0xFFFFFFFFFFFF) | (v13 << 48)
+    v14 = ((v14 >> 16) & 0xFFFFFFFFFFFF) | (v14 << 48)
+    v10 = v10 + v15 + 2 * (v10 & 0xFFFFFFFF) * (v15 & 0xFFFFFFFF)
+    v11 = v11 + v12 + 2 * (v11 & 0xFFFFFFFF) * (v12 & 0xFFFFFFFF)
+    v8 = v8 + v13 + 2 * (v8 & 0xFFFFFFFF) * (v13 & 0xFFFFFFFF)
+    v9 = v9 + v14 + 2 * (v9 & 0xFFFFFFFF) * (v14 & 0xFFFFFFFF)
+    v5 = v5 ^ v10
+    v6 = v6 ^ v11
+    v7 = v7 ^ v8
+    v4 = v4 ^ v9
+    v5 = ((v5 >> 63) & 0x1) | (v5 << 1)
+    v6 = ((v6 >> 63) & 0x1) | (v6 << 1)
+    v7 = ((v7 >> 63) & 0x1) | (v7 << 1)
+    v4 = ((v4 >> 63) & 0x1) | (v4 << 1)
+    s.v0 = v0
+    s.v1 = v1
+    s.v2 = v2
+    s.v3 = v3
+    s.v4 = v4
+    s.v5 = v5
+    s.v6 = v6
+    s.v7 = v7
+    s.v8 = v8
+    s.v9 = v9
+    s.v10 = v10
+    s.v11 = v11
+    s.v12 = v12
+    s.v13 = v13
+    s.v14 = v14
+    s.v15 = v15
 
 # ============================================================================
 # G — compression of two 1024-byte blocks (RFC 9106 §3.5)
 #
-# Block layout: 128 u64 words = 1024 bytes.
-# G(X, Y):
-#   R = X XOR Y
-#   Q = P applied to each of 8 rows of R   (16 words per row)
-#   Z = P applied to each of 8 col-pairs of Q
-#   Output = Z XOR R
+#   R = X XOR Y;  Q = P over the 8 rows of R (16 words each)
+#   Z = P over the 8 column pairs of Q;  G = Z XOR R
+#
+# `out` receives out XOR G(x, y): that is what passes after the first need
+# (RFC 9106 §3.2 step 6), and in the first pass `out` is still all zero.
+# `q` and `s` are scratch. `out` must not be `x` or `y`.
 # ============================================================================
 
-# Every [u64] word buffer below is pre-sized and index-assigned (retired
-# workaround for jit_u64_array_push_high_bit_corruption_2026-11-27, fixed and
-# verified in the deployed Rust seed binary).
-fn _a2_block_xor(x: [u64], y: [u64]) -> [u64]:
-    var out: [u64] = [0u64; 128]
-    var i: i64 = 0
-    while i < 128:
-        out[i] = x[i] ^ y[i]
-        i = i + 1
-    out
+fn _a2_g_rows(q: _A2Block, x: _A2Block, y: _A2Block, s: _A2Round):
+    s.v0 = x.w0 ^ y.w0
+    s.v1 = x.w1 ^ y.w1
+    s.v2 = x.w2 ^ y.w2
+    s.v3 = x.w3 ^ y.w3
+    s.v4 = x.w4 ^ y.w4
+    s.v5 = x.w5 ^ y.w5
+    s.v6 = x.w6 ^ y.w6
+    s.v7 = x.w7 ^ y.w7
+    s.v8 = x.w8 ^ y.w8
+    s.v9 = x.w9 ^ y.w9
+    s.v10 = x.w10 ^ y.w10
+    s.v11 = x.w11 ^ y.w11
+    s.v12 = x.w12 ^ y.w12
+    s.v13 = x.w13 ^ y.w13
+    s.v14 = x.w14 ^ y.w14
+    s.v15 = x.w15 ^ y.w15
+    _a2_permute_p(s)
+    q.w0 = s.v0
+    q.w1 = s.v1
+    q.w2 = s.v2
+    q.w3 = s.v3
+    q.w4 = s.v4
+    q.w5 = s.v5
+    q.w6 = s.v6
+    q.w7 = s.v7
+    q.w8 = s.v8
+    q.w9 = s.v9
+    q.w10 = s.v10
+    q.w11 = s.v11
+    q.w12 = s.v12
+    q.w13 = s.v13
+    q.w14 = s.v14
+    q.w15 = s.v15
+    s.v0 = x.w16 ^ y.w16
+    s.v1 = x.w17 ^ y.w17
+    s.v2 = x.w18 ^ y.w18
+    s.v3 = x.w19 ^ y.w19
+    s.v4 = x.w20 ^ y.w20
+    s.v5 = x.w21 ^ y.w21
+    s.v6 = x.w22 ^ y.w22
+    s.v7 = x.w23 ^ y.w23
+    s.v8 = x.w24 ^ y.w24
+    s.v9 = x.w25 ^ y.w25
+    s.v10 = x.w26 ^ y.w26
+    s.v11 = x.w27 ^ y.w27
+    s.v12 = x.w28 ^ y.w28
+    s.v13 = x.w29 ^ y.w29
+    s.v14 = x.w30 ^ y.w30
+    s.v15 = x.w31 ^ y.w31
+    _a2_permute_p(s)
+    q.w16 = s.v0
+    q.w17 = s.v1
+    q.w18 = s.v2
+    q.w19 = s.v3
+    q.w20 = s.v4
+    q.w21 = s.v5
+    q.w22 = s.v6
+    q.w23 = s.v7
+    q.w24 = s.v8
+    q.w25 = s.v9
+    q.w26 = s.v10
+    q.w27 = s.v11
+    q.w28 = s.v12
+    q.w29 = s.v13
+    q.w30 = s.v14
+    q.w31 = s.v15
+    s.v0 = x.w32 ^ y.w32
+    s.v1 = x.w33 ^ y.w33
+    s.v2 = x.w34 ^ y.w34
+    s.v3 = x.w35 ^ y.w35
+    s.v4 = x.w36 ^ y.w36
+    s.v5 = x.w37 ^ y.w37
+    s.v6 = x.w38 ^ y.w38
+    s.v7 = x.w39 ^ y.w39
+    s.v8 = x.w40 ^ y.w40
+    s.v9 = x.w41 ^ y.w41
+    s.v10 = x.w42 ^ y.w42
+    s.v11 = x.w43 ^ y.w43
+    s.v12 = x.w44 ^ y.w44
+    s.v13 = x.w45 ^ y.w45
+    s.v14 = x.w46 ^ y.w46
+    s.v15 = x.w47 ^ y.w47
+    _a2_permute_p(s)
+    q.w32 = s.v0
+    q.w33 = s.v1
+    q.w34 = s.v2
+    q.w35 = s.v3
+    q.w36 = s.v4
+    q.w37 = s.v5
+    q.w38 = s.v6
+    q.w39 = s.v7
+    q.w40 = s.v8
+    q.w41 = s.v9
+    q.w42 = s.v10
+    q.w43 = s.v11
+    q.w44 = s.v12
+    q.w45 = s.v13
+    q.w46 = s.v14
+    q.w47 = s.v15
+    s.v0 = x.w48 ^ y.w48
+    s.v1 = x.w49 ^ y.w49
+    s.v2 = x.w50 ^ y.w50
+    s.v3 = x.w51 ^ y.w51
+    s.v4 = x.w52 ^ y.w52
+    s.v5 = x.w53 ^ y.w53
+    s.v6 = x.w54 ^ y.w54
+    s.v7 = x.w55 ^ y.w55
+    s.v8 = x.w56 ^ y.w56
+    s.v9 = x.w57 ^ y.w57
+    s.v10 = x.w58 ^ y.w58
+    s.v11 = x.w59 ^ y.w59
+    s.v12 = x.w60 ^ y.w60
+    s.v13 = x.w61 ^ y.w61
+    s.v14 = x.w62 ^ y.w62
+    s.v15 = x.w63 ^ y.w63
+    _a2_permute_p(s)
+    q.w48 = s.v0
+    q.w49 = s.v1
+    q.w50 = s.v2
+    q.w51 = s.v3
+    q.w52 = s.v4
+    q.w53 = s.v5
+    q.w54 = s.v6
+    q.w55 = s.v7
+    q.w56 = s.v8
+    q.w57 = s.v9
+    q.w58 = s.v10
+    q.w59 = s.v11
+    q.w60 = s.v12
+    q.w61 = s.v13
+    q.w62 = s.v14
+    q.w63 = s.v15
+    s.v0 = x.w64 ^ y.w64
+    s.v1 = x.w65 ^ y.w65
+    s.v2 = x.w66 ^ y.w66
+    s.v3 = x.w67 ^ y.w67
+    s.v4 = x.w68 ^ y.w68
+    s.v5 = x.w69 ^ y.w69
+    s.v6 = x.w70 ^ y.w70
+    s.v7 = x.w71 ^ y.w71
+    s.v8 = x.w72 ^ y.w72
+    s.v9 = x.w73 ^ y.w73
+    s.v10 = x.w74 ^ y.w74
+    s.v11 = x.w75 ^ y.w75
+    s.v12 = x.w76 ^ y.w76
+    s.v13 = x.w77 ^ y.w77
+    s.v14 = x.w78 ^ y.w78
+    s.v15 = x.w79 ^ y.w79
+    _a2_permute_p(s)
+    q.w64 = s.v0
+    q.w65 = s.v1
+    q.w66 = s.v2
+    q.w67 = s.v3
+    q.w68 = s.v4
+    q.w69 = s.v5
+    q.w70 = s.v6
+    q.w71 = s.v7
+    q.w72 = s.v8
+    q.w73 = s.v9
+    q.w74 = s.v10
+    q.w75 = s.v11
+    q.w76 = s.v12
+    q.w77 = s.v13
+    q.w78 = s.v14
+    q.w79 = s.v15
+    s.v0 = x.w80 ^ y.w80
+    s.v1 = x.w81 ^ y.w81
+    s.v2 = x.w82 ^ y.w82
+    s.v3 = x.w83 ^ y.w83
+    s.v4 = x.w84 ^ y.w84
+    s.v5 = x.w85 ^ y.w85
+    s.v6 = x.w86 ^ y.w86
+    s.v7 = x.w87 ^ y.w87
+    s.v8 = x.w88 ^ y.w88
+    s.v9 = x.w89 ^ y.w89
+    s.v10 = x.w90 ^ y.w90
+    s.v11 = x.w91 ^ y.w91
+    s.v12 = x.w92 ^ y.w92
+    s.v13 = x.w93 ^ y.w93
+    s.v14 = x.w94 ^ y.w94
+    s.v15 = x.w95 ^ y.w95
+    _a2_permute_p(s)
+    q.w80 = s.v0
+    q.w81 = s.v1
+    q.w82 = s.v2
+    q.w83 = s.v3
+    q.w84 = s.v4
+    q.w85 = s.v5
+    q.w86 = s.v6
+    q.w87 = s.v7
+    q.w88 = s.v8
+    q.w89 = s.v9
+    q.w90 = s.v10
+    q.w91 = s.v11
+    q.w92 = s.v12
+    q.w93 = s.v13
+    q.w94 = s.v14
+    q.w95 = s.v15
+    s.v0 = x.w96 ^ y.w96
+    s.v1 = x.w97 ^ y.w97
+    s.v2 = x.w98 ^ y.w98
+    s.v3 = x.w99 ^ y.w99
+    s.v4 = x.w100 ^ y.w100
+    s.v5 = x.w101 ^ y.w101
+    s.v6 = x.w102 ^ y.w102
+    s.v7 = x.w103 ^ y.w103
+    s.v8 = x.w104 ^ y.w104
+    s.v9 = x.w105 ^ y.w105
+    s.v10 = x.w106 ^ y.w106
+    s.v11 = x.w107 ^ y.w107
+    s.v12 = x.w108 ^ y.w108
+    s.v13 = x.w109 ^ y.w109
+    s.v14 = x.w110 ^ y.w110
+    s.v15 = x.w111 ^ y.w111
+    _a2_permute_p(s)
+    q.w96 = s.v0
+    q.w97 = s.v1
+    q.w98 = s.v2
+    q.w99 = s.v3
+    q.w100 = s.v4
+    q.w101 = s.v5
+    q.w102 = s.v6
+    q.w103 = s.v7
+    q.w104 = s.v8
+    q.w105 = s.v9
+    q.w106 = s.v10
+    q.w107 = s.v11
+    q.w108 = s.v12
+    q.w109 = s.v13
+    q.w110 = s.v14
+    q.w111 = s.v15
+    s.v0 = x.w112 ^ y.w112
+    s.v1 = x.w113 ^ y.w113
+    s.v2 = x.w114 ^ y.w114
+    s.v3 = x.w115 ^ y.w115
+    s.v4 = x.w116 ^ y.w116
+    s.v5 = x.w117 ^ y.w117
+    s.v6 = x.w118 ^ y.w118
+    s.v7 = x.w119 ^ y.w119
+    s.v8 = x.w120 ^ y.w120
+    s.v9 = x.w121 ^ y.w121
+    s.v10 = x.w122 ^ y.w122
+    s.v11 = x.w123 ^ y.w123
+    s.v12 = x.w124 ^ y.w124
+    s.v13 = x.w125 ^ y.w125
+    s.v14 = x.w126 ^ y.w126
+    s.v15 = x.w127 ^ y.w127
+    _a2_permute_p(s)
+    q.w112 = s.v0
+    q.w113 = s.v1
+    q.w114 = s.v2
+    q.w115 = s.v3
+    q.w116 = s.v4
+    q.w117 = s.v5
+    q.w118 = s.v6
+    q.w119 = s.v7
+    q.w120 = s.v8
+    q.w121 = s.v9
+    q.w122 = s.v10
+    q.w123 = s.v11
+    q.w124 = s.v12
+    q.w125 = s.v13
+    q.w126 = s.v14
+    q.w127 = s.v15
 
-fn _a2_g_compress(x: [u64], y: [u64]) -> [u64]:
-    """G(X, Y) = (P_columns composed P_rows)(X XOR Y) XOR (X XOR Y)."""
-    val r = _a2_block_xor(x, y)
+fn _a2_g_columns(out: _A2Block, q: _A2Block, x: _A2Block, y: _A2Block, s: _A2Round):
+    s.v0 = q.w0
+    s.v1 = q.w1
+    s.v2 = q.w16
+    s.v3 = q.w17
+    s.v4 = q.w32
+    s.v5 = q.w33
+    s.v6 = q.w48
+    s.v7 = q.w49
+    s.v8 = q.w64
+    s.v9 = q.w65
+    s.v10 = q.w80
+    s.v11 = q.w81
+    s.v12 = q.w96
+    s.v13 = q.w97
+    s.v14 = q.w112
+    s.v15 = q.w113
+    _a2_permute_p(s)
+    out.w0 = out.w0 ^ s.v0 ^ x.w0 ^ y.w0
+    out.w1 = out.w1 ^ s.v1 ^ x.w1 ^ y.w1
+    out.w16 = out.w16 ^ s.v2 ^ x.w16 ^ y.w16
+    out.w17 = out.w17 ^ s.v3 ^ x.w17 ^ y.w17
+    out.w32 = out.w32 ^ s.v4 ^ x.w32 ^ y.w32
+    out.w33 = out.w33 ^ s.v5 ^ x.w33 ^ y.w33
+    out.w48 = out.w48 ^ s.v6 ^ x.w48 ^ y.w48
+    out.w49 = out.w49 ^ s.v7 ^ x.w49 ^ y.w49
+    out.w64 = out.w64 ^ s.v8 ^ x.w64 ^ y.w64
+    out.w65 = out.w65 ^ s.v9 ^ x.w65 ^ y.w65
+    out.w80 = out.w80 ^ s.v10 ^ x.w80 ^ y.w80
+    out.w81 = out.w81 ^ s.v11 ^ x.w81 ^ y.w81
+    out.w96 = out.w96 ^ s.v12 ^ x.w96 ^ y.w96
+    out.w97 = out.w97 ^ s.v13 ^ x.w97 ^ y.w97
+    out.w112 = out.w112 ^ s.v14 ^ x.w112 ^ y.w112
+    out.w113 = out.w113 ^ s.v15 ^ x.w113 ^ y.w113
+    s.v0 = q.w2
+    s.v1 = q.w3
+    s.v2 = q.w18
+    s.v3 = q.w19
+    s.v4 = q.w34
+    s.v5 = q.w35
+    s.v6 = q.w50
+    s.v7 = q.w51
+    s.v8 = q.w66
+    s.v9 = q.w67
+    s.v10 = q.w82
+    s.v11 = q.w83
+    s.v12 = q.w98
+    s.v13 = q.w99
+    s.v14 = q.w114
+    s.v15 = q.w115
+    _a2_permute_p(s)
+    out.w2 = out.w2 ^ s.v0 ^ x.w2 ^ y.w2
+    out.w3 = out.w3 ^ s.v1 ^ x.w3 ^ y.w3
+    out.w18 = out.w18 ^ s.v2 ^ x.w18 ^ y.w18
+    out.w19 = out.w19 ^ s.v3 ^ x.w19 ^ y.w19
+    out.w34 = out.w34 ^ s.v4 ^ x.w34 ^ y.w34
+    out.w35 = out.w35 ^ s.v5 ^ x.w35 ^ y.w35
+    out.w50 = out.w50 ^ s.v6 ^ x.w50 ^ y.w50
+    out.w51 = out.w51 ^ s.v7 ^ x.w51 ^ y.w51
+    out.w66 = out.w66 ^ s.v8 ^ x.w66 ^ y.w66
+    out.w67 = out.w67 ^ s.v9 ^ x.w67 ^ y.w67
+    out.w82 = out.w82 ^ s.v10 ^ x.w82 ^ y.w82
+    out.w83 = out.w83 ^ s.v11 ^ x.w83 ^ y.w83
+    out.w98 = out.w98 ^ s.v12 ^ x.w98 ^ y.w98
+    out.w99 = out.w99 ^ s.v13 ^ x.w99 ^ y.w99
+    out.w114 = out.w114 ^ s.v14 ^ x.w114 ^ y.w114
+    out.w115 = out.w115 ^ s.v15 ^ x.w115 ^ y.w115
+    s.v0 = q.w4
+    s.v1 = q.w5
+    s.v2 = q.w20
+    s.v3 = q.w21
+    s.v4 = q.w36
+    s.v5 = q.w37
+    s.v6 = q.w52
+    s.v7 = q.w53
+    s.v8 = q.w68
+    s.v9 = q.w69
+    s.v10 = q.w84
+    s.v11 = q.w85
+    s.v12 = q.w100
+    s.v13 = q.w101
+    s.v14 = q.w116
+    s.v15 = q.w117
+    _a2_permute_p(s)
+    out.w4 = out.w4 ^ s.v0 ^ x.w4 ^ y.w4
+    out.w5 = out.w5 ^ s.v1 ^ x.w5 ^ y.w5
+    out.w20 = out.w20 ^ s.v2 ^ x.w20 ^ y.w20
+    out.w21 = out.w21 ^ s.v3 ^ x.w21 ^ y.w21
+    out.w36 = out.w36 ^ s.v4 ^ x.w36 ^ y.w36
+    out.w37 = out.w37 ^ s.v5 ^ x.w37 ^ y.w37
+    out.w52 = out.w52 ^ s.v6 ^ x.w52 ^ y.w52
+    out.w53 = out.w53 ^ s.v7 ^ x.w53 ^ y.w53
+    out.w68 = out.w68 ^ s.v8 ^ x.w68 ^ y.w68
+    out.w69 = out.w69 ^ s.v9 ^ x.w69 ^ y.w69
+    out.w84 = out.w84 ^ s.v10 ^ x.w84 ^ y.w84
+    out.w85 = out.w85 ^ s.v11 ^ x.w85 ^ y.w85
+    out.w100 = out.w100 ^ s.v12 ^ x.w100 ^ y.w100
+    out.w101 = out.w101 ^ s.v13 ^ x.w101 ^ y.w101
+    out.w116 = out.w116 ^ s.v14 ^ x.w116 ^ y.w116
+    out.w117 = out.w117 ^ s.v15 ^ x.w117 ^ y.w117
+    s.v0 = q.w6
+    s.v1 = q.w7
+    s.v2 = q.w22
+    s.v3 = q.w23
+    s.v4 = q.w38
+    s.v5 = q.w39
+    s.v6 = q.w54
+    s.v7 = q.w55
+    s.v8 = q.w70
+    s.v9 = q.w71
+    s.v10 = q.w86
+    s.v11 = q.w87
+    s.v12 = q.w102
+    s.v13 = q.w103
+    s.v14 = q.w118
+    s.v15 = q.w119
+    _a2_permute_p(s)
+    out.w6 = out.w6 ^ s.v0 ^ x.w6 ^ y.w6
+    out.w7 = out.w7 ^ s.v1 ^ x.w7 ^ y.w7
+    out.w22 = out.w22 ^ s.v2 ^ x.w22 ^ y.w22
+    out.w23 = out.w23 ^ s.v3 ^ x.w23 ^ y.w23
+    out.w38 = out.w38 ^ s.v4 ^ x.w38 ^ y.w38
+    out.w39 = out.w39 ^ s.v5 ^ x.w39 ^ y.w39
+    out.w54 = out.w54 ^ s.v6 ^ x.w54 ^ y.w54
+    out.w55 = out.w55 ^ s.v7 ^ x.w55 ^ y.w55
+    out.w70 = out.w70 ^ s.v8 ^ x.w70 ^ y.w70
+    out.w71 = out.w71 ^ s.v9 ^ x.w71 ^ y.w71
+    out.w86 = out.w86 ^ s.v10 ^ x.w86 ^ y.w86
+    out.w87 = out.w87 ^ s.v11 ^ x.w87 ^ y.w87
+    out.w102 = out.w102 ^ s.v12 ^ x.w102 ^ y.w102
+    out.w103 = out.w103 ^ s.v13 ^ x.w103 ^ y.w103
+    out.w118 = out.w118 ^ s.v14 ^ x.w118 ^ y.w118
+    out.w119 = out.w119 ^ s.v15 ^ x.w119 ^ y.w119
+    s.v0 = q.w8
+    s.v1 = q.w9
+    s.v2 = q.w24
+    s.v3 = q.w25
+    s.v4 = q.w40
+    s.v5 = q.w41
+    s.v6 = q.w56
+    s.v7 = q.w57
+    s.v8 = q.w72
+    s.v9 = q.w73
+    s.v10 = q.w88
+    s.v11 = q.w89
+    s.v12 = q.w104
+    s.v13 = q.w105
+    s.v14 = q.w120
+    s.v15 = q.w121
+    _a2_permute_p(s)
+    out.w8 = out.w8 ^ s.v0 ^ x.w8 ^ y.w8
+    out.w9 = out.w9 ^ s.v1 ^ x.w9 ^ y.w9
+    out.w24 = out.w24 ^ s.v2 ^ x.w24 ^ y.w24
+    out.w25 = out.w25 ^ s.v3 ^ x.w25 ^ y.w25
+    out.w40 = out.w40 ^ s.v4 ^ x.w40 ^ y.w40
+    out.w41 = out.w41 ^ s.v5 ^ x.w41 ^ y.w41
+    out.w56 = out.w56 ^ s.v6 ^ x.w56 ^ y.w56
+    out.w57 = out.w57 ^ s.v7 ^ x.w57 ^ y.w57
+    out.w72 = out.w72 ^ s.v8 ^ x.w72 ^ y.w72
+    out.w73 = out.w73 ^ s.v9 ^ x.w73 ^ y.w73
+    out.w88 = out.w88 ^ s.v10 ^ x.w88 ^ y.w88
+    out.w89 = out.w89 ^ s.v11 ^ x.w89 ^ y.w89
+    out.w104 = out.w104 ^ s.v12 ^ x.w104 ^ y.w104
+    out.w105 = out.w105 ^ s.v13 ^ x.w105 ^ y.w105
+    out.w120 = out.w120 ^ s.v14 ^ x.w120 ^ y.w120
+    out.w121 = out.w121 ^ s.v15 ^ x.w121 ^ y.w121
+    s.v0 = q.w10
+    s.v1 = q.w11
+    s.v2 = q.w26
+    s.v3 = q.w27
+    s.v4 = q.w42
+    s.v5 = q.w43
+    s.v6 = q.w58
+    s.v7 = q.w59
+    s.v8 = q.w74
+    s.v9 = q.w75
+    s.v10 = q.w90
+    s.v11 = q.w91
+    s.v12 = q.w106
+    s.v13 = q.w107
+    s.v14 = q.w122
+    s.v15 = q.w123
+    _a2_permute_p(s)
+    out.w10 = out.w10 ^ s.v0 ^ x.w10 ^ y.w10
+    out.w11 = out.w11 ^ s.v1 ^ x.w11 ^ y.w11
+    out.w26 = out.w26 ^ s.v2 ^ x.w26 ^ y.w26
+    out.w27 = out.w27 ^ s.v3 ^ x.w27 ^ y.w27
+    out.w42 = out.w42 ^ s.v4 ^ x.w42 ^ y.w42
+    out.w43 = out.w43 ^ s.v5 ^ x.w43 ^ y.w43
+    out.w58 = out.w58 ^ s.v6 ^ x.w58 ^ y.w58
+    out.w59 = out.w59 ^ s.v7 ^ x.w59 ^ y.w59
+    out.w74 = out.w74 ^ s.v8 ^ x.w74 ^ y.w74
+    out.w75 = out.w75 ^ s.v9 ^ x.w75 ^ y.w75
+    out.w90 = out.w90 ^ s.v10 ^ x.w90 ^ y.w90
+    out.w91 = out.w91 ^ s.v11 ^ x.w91 ^ y.w91
+    out.w106 = out.w106 ^ s.v12 ^ x.w106 ^ y.w106
+    out.w107 = out.w107 ^ s.v13 ^ x.w107 ^ y.w107
+    out.w122 = out.w122 ^ s.v14 ^ x.w122 ^ y.w122
+    out.w123 = out.w123 ^ s.v15 ^ x.w123 ^ y.w123
+    s.v0 = q.w12
+    s.v1 = q.w13
+    s.v2 = q.w28
+    s.v3 = q.w29
+    s.v4 = q.w44
+    s.v5 = q.w45
+    s.v6 = q.w60
+    s.v7 = q.w61
+    s.v8 = q.w76
+    s.v9 = q.w77
+    s.v10 = q.w92
+    s.v11 = q.w93
+    s.v12 = q.w108
+    s.v13 = q.w109
+    s.v14 = q.w124
+    s.v15 = q.w125
+    _a2_permute_p(s)
+    out.w12 = out.w12 ^ s.v0 ^ x.w12 ^ y.w12
+    out.w13 = out.w13 ^ s.v1 ^ x.w13 ^ y.w13
+    out.w28 = out.w28 ^ s.v2 ^ x.w28 ^ y.w28
+    out.w29 = out.w29 ^ s.v3 ^ x.w29 ^ y.w29
+    out.w44 = out.w44 ^ s.v4 ^ x.w44 ^ y.w44
+    out.w45 = out.w45 ^ s.v5 ^ x.w45 ^ y.w45
+    out.w60 = out.w60 ^ s.v6 ^ x.w60 ^ y.w60
+    out.w61 = out.w61 ^ s.v7 ^ x.w61 ^ y.w61
+    out.w76 = out.w76 ^ s.v8 ^ x.w76 ^ y.w76
+    out.w77 = out.w77 ^ s.v9 ^ x.w77 ^ y.w77
+    out.w92 = out.w92 ^ s.v10 ^ x.w92 ^ y.w92
+    out.w93 = out.w93 ^ s.v11 ^ x.w93 ^ y.w93
+    out.w108 = out.w108 ^ s.v12 ^ x.w108 ^ y.w108
+    out.w109 = out.w109 ^ s.v13 ^ x.w109 ^ y.w109
+    out.w124 = out.w124 ^ s.v14 ^ x.w124 ^ y.w124
+    out.w125 = out.w125 ^ s.v15 ^ x.w125 ^ y.w125
+    s.v0 = q.w14
+    s.v1 = q.w15
+    s.v2 = q.w30
+    s.v3 = q.w31
+    s.v4 = q.w46
+    s.v5 = q.w47
+    s.v6 = q.w62
+    s.v7 = q.w63
+    s.v8 = q.w78
+    s.v9 = q.w79
+    s.v10 = q.w94
+    s.v11 = q.w95
+    s.v12 = q.w110
+    s.v13 = q.w111
+    s.v14 = q.w126
+    s.v15 = q.w127
+    _a2_permute_p(s)
+    out.w14 = out.w14 ^ s.v0 ^ x.w14 ^ y.w14
+    out.w15 = out.w15 ^ s.v1 ^ x.w15 ^ y.w15
+    out.w30 = out.w30 ^ s.v2 ^ x.w30 ^ y.w30
+    out.w31 = out.w31 ^ s.v3 ^ x.w31 ^ y.w31
+    out.w46 = out.w46 ^ s.v4 ^ x.w46 ^ y.w46
+    out.w47 = out.w47 ^ s.v5 ^ x.w47 ^ y.w47
+    out.w62 = out.w62 ^ s.v6 ^ x.w62 ^ y.w62
+    out.w63 = out.w63 ^ s.v7 ^ x.w63 ^ y.w63
+    out.w78 = out.w78 ^ s.v8 ^ x.w78 ^ y.w78
+    out.w79 = out.w79 ^ s.v9 ^ x.w79 ^ y.w79
+    out.w94 = out.w94 ^ s.v10 ^ x.w94 ^ y.w94
+    out.w95 = out.w95 ^ s.v11 ^ x.w95 ^ y.w95
+    out.w110 = out.w110 ^ s.v12 ^ x.w110 ^ y.w110
+    out.w111 = out.w111 ^ s.v13 ^ x.w111 ^ y.w111
+    out.w126 = out.w126 ^ s.v14 ^ x.w126 ^ y.w126
+    out.w127 = out.w127 ^ s.v15 ^ x.w127 ^ y.w127
 
-    # Apply P to each of 8 rows (16 words each)
-    var q: [u64] = [0u64; 128]
-    var i: i64 = 0
-    while i < 128:
-        q[i] = r[i]
-        i = i + 1
-    var row: i64 = 0
-    while row < 8:
-        var rv: [u64] = [0u64; 16]
-        var k: i64 = 0
-        while k < 16:
-            rv[k] = q[row * 16 + k]
-            k = k + 1
-        rv = _a2_permute_p(rv)
-        k = 0
-        while k < 16:
-            q[row * 16 + k] = rv[k]
-            k = k + 1
-        row = row + 1
-
-    # Apply P to each of 8 column-pairs (RFC §3.5 column layout)
-    var z: [u64] = [0u64; 128]
-    i = 0
-    while i < 128:
-        z[i] = q[i]
-        i = i + 1
-    var col_pair: i64 = 0
-    while col_pair < 8:
-        val c = 2 * col_pair
-        var rv: [u64] = [0u64; 16]
-        var k: i64 = 0
-        while k < 8:
-            rv[2 * k] = z[k * 16 + c]
-            rv[2 * k + 1] = z[k * 16 + c + 1]
-            k = k + 1
-        rv = _a2_permute_p(rv)
-        k = 0
-        while k < 8:
-            z[k * 16 + c]     = rv[2 * k]
-            z[k * 16 + c + 1] = rv[2 * k + 1]
-            k = k + 1
-        col_pair = col_pair + 1
-
-    _a2_block_xor(z, r)
+fn _a2_g_xor_into(out: _A2Block, x: _A2Block, y: _A2Block, q: _A2Block, s: _A2Round):
+    """out = out XOR G(x, y)."""
+    _a2_g_rows(q, x, y, s)
+    _a2_g_columns(out, q, x, y, s)
 
 # ============================================================================
-# Block <-> bytes conversion
+# Argon2i address blocks (RFC 9106 §3.4.1.2)
 # ============================================================================
 
-fn _a2_bytes_to_block(buf: [u8]) -> [u64]:
-    """1024 bytes (little-endian) -> 128 u64 words."""
-    var out: [u64] = [0u64; 128]
-    var i: i64 = 0
-    while i < 128:
-        out[i] = _a2_read_u64_le(buf, i * 8)
-        i = i + 1
-    out
-
-fn _a2_block_to_bytes(blk: [u64]) -> [u8]:
-    """128 u64 words -> 1024 bytes (little-endian)."""
-    var out: [u8] = []
-    var i: i64 = 0
-    while i < 1024:
-        out.push(0)
-        i = i + 1
-    var k: i64 = 0
-    while k < 128:
-        out = _a2_write_u64_le(out, k * 8, blk[k])
-        k = k + 1
-    out
-
-fn _a2_zero_block() -> [u64]:
-    var b: [u64] = []
-    var i: i64 = 0
-    while i < 128:
-        b.push(0)
-        i = i + 1
-    b
-
-# ============================================================================
-# Argon2i pseudo-random seed block (RFC 9106 §3.4.1.2)
-# ============================================================================
-
-fn _a2_argon2i_seed(pass_idx: u64, lane: u64, slice: u64, total_blocks: u64,
-                    total_passes: u64, ytype: u64, counter: u64) -> [u64]:
-    """Build the 1024-byte Argon2i seed input block for index generation."""
-    var b = _a2_zero_block()
-    b[0] = pass_idx
-    b[1] = lane
-    b[2] = slice
-    b[3] = total_blocks
-    b[4] = total_passes
-    b[5] = ytype
-    b[6] = counter
-    b
+fn _a2_address_words(pass_idx: i64, lane: i64, slice: i64, total_blocks: i64,
+                     total_passes: i64, counter: i64, q: _A2Block, s: _A2Round) -> [u64]:
+    """G(0, G(0, Z)) for the Argon2i input block Z: 128 J1/J2 pairs."""
+    val input = _a2_zero_block()
+    input.w0 = pass_idx.to_u64()
+    input.w1 = lane.to_u64()
+    input.w2 = slice.to_u64()
+    input.w3 = total_blocks.to_u64()
+    input.w4 = total_passes.to_u64()
+    input.w5 = _a2_type_id().to_u64()
+    input.w6 = counter.to_u64()
+    val zero = _a2_zero_block()
+    val first = _a2_zero_block()
+    val address = _a2_zero_block()
+    _a2_g_xor_into(first, zero, input, q, s)
+    _a2_g_xor_into(address, zero, first, q, s)
+    _a2_block_words(address)
 
 # ============================================================================
 # Argon2id main routine (with explicit key/ad support)
 # ============================================================================
 
-pub fn argon2id_bytes_ks(password: [u8], salt: [u8], key: [u8], assoc_data: [u8],
-                     t_cost: i64, m_cost: i64, parallelism: i64,
-                     tag_len: i64) -> [u8]:
-    """Argon2id key derivation with optional key and associated data (RFC 9106 §3.4).
-
-    Args:
-      password    — secret octet string
-      salt        — salt (at least 8 bytes per RFC §3.1)
-      key         — optional secret value (may be empty)
-      assoc_data  — optional associated data (may be empty)
-      t_cost      — passes (>= 1)
-      m_cost      — memory in KiB (>= 8 * parallelism)
-      parallelism — lanes (>= 1)
-      tag_len     — output length in bytes (>= 4)
-
-    Returns: tag_len-byte derived key as [u8] (or [] on invalid parameters).
-    """
-    if t_cost < 1 or parallelism < 1 or m_cost < 8 * parallelism or tag_len < 4:
-        return []
+fn _a2_derive(password: [u8], salt: [u8], key: [u8], assoc_data: [u8],
+              t_cost: i64, m_cost: i64, parallelism: i64, tag_len: i64) -> [u8]:
+    """The Argon2id computation on validated parameters."""
     # Step 2: m' = floor(m / (4*p)) * 4*p
     val p = parallelism
     val four_p = 4 * p
@@ -423,34 +1547,32 @@ pub fn argon2id_bytes_ks(password: [u8], salt: [u8], key: [u8], assoc_data: [u8]
     val sl = q / 4               # segment length (4 slices per lane)
 
     # Step 1: H_0
-    val h0_bytes = _a2_h0(p, tag_len, m_cost, t_cost, password, salt, key, assoc_data)
+    var h0_bytes = _a2_h0(p, tag_len, m_cost, t_cost, password, salt, key, assoc_data)
+    var seed: [u8] = [0u8; 72]   # H_0 || LE32(column) || LE32(lane)
+    _a2_put_bytes(seed, 0, h0_bytes)
+    secure_zero_u8_slots(h0_bytes)
 
-    # Step 3: Initialize B[i][0] and B[i][1] for each lane
-    # Layout: blocks[i * q + j] = B[i][j]
-    var blocks: [[u64]] = []
-    var idx: i64 = 0
-    while idx < m_prime:
-        blocks.push(_a2_zero_block())
-        idx = idx + 1
-
+    # Step 3: B[i][0] and B[i][1] from H'; every other block starts at zero.
+    # Layout: blocks[i * q + j] = B[i][j]. This is the only per-block allocation.
+    var blocks: [_A2Block] = []
     var lane: i64 = 0
     while lane < p:
-        # B[lane][0] = H'(H_0 || LE32(0) || LE32(lane), 1024)
-        var seed0: [u8] = []
-        seed0 = _a2_append(seed0, h0_bytes)
-        seed0 = _a2_append(seed0, _a2_le32(0))
-        seed0 = _a2_append(seed0, _a2_le32(lane))
-        val b0 = _a2_h_prime(seed0, 1024)
-        blocks[lane * q + 0] = _a2_bytes_to_block(b0)
-
-        # B[lane][1] = H'(H_0 || LE32(1) || LE32(lane), 1024)
-        var seed1: [u8] = []
-        seed1 = _a2_append(seed1, h0_bytes)
-        seed1 = _a2_append(seed1, _a2_le32(1))
-        seed1 = _a2_append(seed1, _a2_le32(lane))
-        val b1 = _a2_h_prime(seed1, 1024)
-        blocks[lane * q + 1] = _a2_bytes_to_block(b1)
+        var j: i64 = 0
+        while j < q:
+            if j < 2:
+                _a2_put_le32(seed, 64, j)
+                _a2_put_le32(seed, 68, lane)
+                var first = _a2_h_prime(seed, 1024)
+                blocks.push(_a2_bytes_to_block(first))
+                secure_zero_u8_slots(first)
+            else:
+                blocks.push(_a2_zero_block())
+            j = j + 1
         lane = lane + 1
+    secure_zero_u8_slots(seed)
+
+    val scratch = _a2_zero_block()
+    val round = _a2_zero_round()
 
     # Step 4: Passes
     var pass_r: i64 = 0
@@ -462,51 +1584,28 @@ pub fn argon2id_bytes_ks(password: [u8], salt: [u8], key: [u8], assoc_data: [u8]
 
             var ln: i64 = 0
             while ln < p:
-                # Pre-generate Argon2i index blocks if needed
-                var i_blocks: [[u64]] = []
-                if use_argon2i:
-                    val needed: i64 = (sl + 127) / 128
-                    var c: i64 = 1
-                    while c <= needed:
-                        val seed = _a2_argon2i_seed(pass_r.to_u64(), ln.to_u64(),
-                                                    slice_s.to_u64(),
-                                                    m_prime.to_u64(),
-                                                    t_cost.to_u64(),
-                                                    _a2_type_id().to_u64(),
-                                                    c.to_u64())
-                        val zero = _a2_zero_block()
-                        val z1 = _a2_g_compress(zero, seed)
-                        val z2 = _a2_g_compress(zero, z1)
-                        i_blocks.push(z2)
-                        c = c + 1
+                var address: [u64] = []
 
-                # Iterate columns in this lane segment
-                var col_in_seg: i64 = 0
+                # The first two columns of a lane are already filled in pass 0.
+                val first_col: i64 = if pass_r == 0 and slice_s == 0: 2 else: 0
+                var col_in_seg: i64 = first_col
                 while col_in_seg < sl:
                     val j: i64 = slice_s * sl + col_in_seg
-
-                    # Skip first two columns of lane during pass 0 (already filled)
-                    if (pass_r == 0) and (j < 2):
-                        col_in_seg = col_in_seg + 1
-                        continue
-
                     val prev_j = if j == 0: q - 1 else: j - 1
                     val prev_block = blocks[ln * q + prev_j]
 
-                    # Determine J1, J2 for reference block selection
-                    var j1: u64 = 0
-                    var j2: u64 = 0
+                    # J1, J2 for reference block selection
+                    var word: u64 = 0
                     if use_argon2i:
-                        val pair_block_idx = col_in_seg / 128
-                        val pair_in_block = col_in_seg % 128
-                        val src = i_blocks[pair_block_idx]
-                        val word = src[pair_in_block]
-                        j1 = word & 0xFFFFFFFF
-                        j2 = (word >> 32) & 0xFFFFFFFF
+                        val pair = col_in_seg % 128
+                        if pair == 0 or col_in_seg == first_col:
+                            address = _a2_address_words(pass_r, ln, slice_s, m_prime, t_cost,
+                                                        col_in_seg / 128 + 1, scratch, round)
+                        word = address[pair]
                     else:
-                        val word = prev_block[0]
-                        j1 = word & 0xFFFFFFFF
-                        j2 = (word >> 32) & 0xFFFFFFFF
+                        word = prev_block.w0
+                    val j1: u64 = word & 0xFFFFFFFF
+                    val j2: u64 = (word >> 32) & 0xFFFFFFFF
 
                     # Map (J1, J2) to reference lane and column (RFC §3.4.1.2)
                     var ref_lane: i64 = 0
@@ -533,8 +1632,8 @@ pub fn argon2id_bytes_ks(password: [u8], salt: [u8], key: [u8], assoc_data: [u8]
                                 w_size = w_size - 1
 
                     # x = (J1^2) >> 32; y = (W * x) >> 32; z = W - 1 - y
-                    val x = (j1 * j1) >> 32
-                    val y_term = (w_size.to_u64() * x) >> 32
+                    val x = ((j1 * j1) >> 32) & 0xFFFFFFFF
+                    val y_term = ((w_size.to_u64() * x) >> 32) & 0xFFFFFFFF
                     val z = w_size.to_u64() - 1 - y_term
 
                     # Starting position in reference lane
@@ -543,30 +1642,82 @@ pub fn argon2id_bytes_ks(password: [u8], salt: [u8], key: [u8], assoc_data: [u8]
                         start_pos = ((slice_s + 1) * sl) % q
                     val ref_j: i64 = (start_pos + z.to_i64()) % q
 
-                    val ref_block = blocks[ref_lane * q + ref_j]
-                    val new_block = _a2_g_compress(prev_block, ref_block)
-
-                    if pass_r == 0:
-                        blocks[ln * q + j] = new_block
-                    else:
-                        val old = blocks[ln * q + j]
-                        blocks[ln * q + j] = _a2_block_xor(new_block, old)
-
+                    _a2_g_xor_into(blocks[ln * q + j], prev_block, blocks[ref_lane * q + ref_j], scratch, round)
                     col_in_seg = col_in_seg + 1
                 ln = ln + 1
             slice_s = slice_s + 1
         pass_r = pass_r + 1
 
     # Step 5: C = XOR of all B[i][q-1]
-    var c_block = blocks[0 * q + (q - 1)]
-    var li: i64 = 1
+    var c_bytes: [u8] = [0u8; 1024]
+    var li: i64 = 0
     while li < p:
-        c_block = _a2_block_xor(c_block, blocks[li * q + (q - 1)])
+        _a2_xor_block_into(c_bytes, blocks[li * q + (q - 1)])
         li = li + 1
 
+    # The matrix may outlive this call (see argon2id_bytes_ks) and its last
+    # column yields the tag, so it is zeroed before the final hash.
+    var bi: i64 = 0
+    while bi < m_prime:
+        _a2_wipe_block(blocks[bi])
+        bi = bi + 1
+    _a2_wipe_block(scratch)
+
     # Step 6: Tag = H'(C, tag_len)
-    val c_bytes = _a2_block_to_bytes(c_block)
-    _a2_h_prime(c_bytes, tag_len)
+    val tag = _a2_h_prime(c_bytes, tag_len)
+    secure_zero_u8_slots(c_bytes)
+    tag
+
+fn _a2_params_ok(t_cost: i64, m_cost: i64, parallelism: i64, tag_len: i64, salt_len: i64) -> bool:
+    """RFC 9106 §3.1 lower bounds, and upper bounds that keep a hostile
+    parameter from overflowing or running for hours. The largest values any
+    std policy admits are m = 1 GiB, t = 32, p = 16 and a 1024-byte tag."""
+    if parallelism < 1 or parallelism > 16777215:    # RFC 9106: 2^24 - 1
+        return false
+    if m_cost < 8 * parallelism or m_cost > 4194304: # 4 GiB
+        return false
+    if t_cost < 1 or t_cost > 1024:
+        return false
+    if tag_len < 4 or tag_len > 1024:
+        return false
+    salt_len >= 8
+
+pub fn argon2id_bytes_ks(password: [u8], salt: [u8], key: [u8], assoc_data: [u8],
+                     t_cost: i64, m_cost: i64, parallelism: i64,
+                     tag_len: i64) -> [u8]:
+    """Argon2id key derivation with optional key and associated data (RFC 9106 §3.4).
+
+    Args:
+      password    — secret octet string
+      salt        — salt (at least 8 bytes per RFC §3.1)
+      key         — optional secret value (may be empty)
+      assoc_data  — optional associated data (may be empty)
+      t_cost      — passes (1..1024)
+      m_cost      — memory in KiB (8 * parallelism .. 4194304)
+      parallelism — lanes (1 .. m_cost / 8)
+      tag_len     — output length in bytes (4..1024)
+
+    Returns: tag_len-byte derived key as [u8] (or [] on invalid parameters).
+    """
+    if not _a2_params_ok(t_cost, m_cost, parallelism, tag_len, salt.len() as i64):
+        return []
+    # The no-GC runtime does not free the block matrix by itself, so the
+    # derivation runs in a scratch scope and only the tag, allocated before the
+    # scope opens, outlives it. If the caller already has a scope, its end
+    # frees the matrix. While another thread holds the process-wide scope, and
+    # on SimpleOS runtimes, whose scope calls do nothing, the matrix leaks.
+    var tag: [u8] = [0u8; tag_len]
+    val scoped = _sha256_scope_begin()
+    var derived = _a2_derive(password, salt, key, assoc_data, t_cost, m_cost, parallelism, tag_len)
+    val complete = (derived.len() as i64) == tag_len
+    if complete:
+        _a2_put_bytes(tag, 0, derived)
+    secure_zero_u8_slots(derived)
+    if scoped:
+        _sha256_scope_end()
+    if not complete:
+        return []
+    tag
 
 pub fn argon2id_bytes(password: [u8], salt: [u8], t_cost: i64, m_cost: i64,
                   parallelism: i64, tag_len: i64) -> [u8]:
@@ -575,12 +1726,12 @@ pub fn argon2id_bytes(password: [u8], salt: [u8], t_cost: i64, m_cost: i64,
     Args:
       password    — secret octet string
       salt        — salt (at least 8 bytes per RFC §3.1)
-      t_cost      — passes (>= 1)
-      m_cost      — memory in KiB (>= 8 * parallelism)
-      parallelism — lanes (>= 1)
-      tag_len     — output length in bytes (>= 4)
+      t_cost      — passes (1..1024)
+      m_cost      — memory in KiB (8 * parallelism .. 4194304)
+      parallelism — lanes (1 .. m_cost / 8)
+      tag_len     — output length in bytes (4..1024)
 
-    Returns: tag_len-byte derived key as [u8].
+    Returns: tag_len-byte derived key as [u8] (or [] on invalid parameters).
     """
     val empty: [u8] = []
     argon2id_bytes_ks(password, salt, empty, empty, t_cost, m_cost, parallelism, tag_len)

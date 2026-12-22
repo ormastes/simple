@@ -1,0 +1,139 @@
+# Purpose and audience: executable KAT and zeroization evidence for SSHD KDF password verifiers.
+# @req REQ-SSPEC-UNIT
+# @cover src/os/apps/sshd/ssh_auth.spl 60%
+
+use std.spec
+use std.common.crypto.pbkdf2.{pbkdf2_sha256_bytes}
+use os.apps.sshd.ssh_auth.{
+    SshPasswordVerifier, SshUserDb,
+    SSH_PASSWORD_VERIFIER_VERSION_V1,
+    SSH_PASSWORD_VERIFIER_MIN_SALT_BYTES,
+    SSH_PASSWORD_VERIFIER_MIN_ITERATIONS,
+    ssh_password_verifier_is_valid,
+    ssh_password_verifier_create_and_wipe,
+    ssh_password_verifier_verify_and_wipe}
+use os.apps.sshd.ssh_packet.{ssh_ascii_text_to_bytes}
+
+fn _nonzero_count(bytes: [u8]) -> i64:
+    var n: i64 = 0
+    var i: u64 = 0
+    while i < bytes.len():
+        if (bytes[i] as i64) != 0:
+            n = n + 1
+        i = i + 1
+    n
+
+fn _salt_16() -> [u8]:
+    [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8]
+
+fn _to_i64_list(bytes: [u8]) -> [i64]:
+    var out: [i64] = []
+    var i: u64 = 0
+    while i < bytes.len():
+        out.push(bytes[i] as i64)
+        i = i + 1
+    out
+
+# Independent Python hashlib.pbkdf2_hmac reference vectors:
+#   KAT 1: pbkdf2_hmac("sha256", b"correct-horse-battery", b"simple-sshd-pw-v1:alice:" + bytes(range(16)), 1000, 32)
+val KAT1_DK: [i64] = [202, 191, 3, 242, 77, 252, 189, 236, 140, 243, 116, 111, 241, 11, 79, 206, 125, 138, 171, 96, 53, 199, 210, 149, 12, 21, 246, 237, 146, 235, 241, 164]
+#   KAT 2: pbkdf2_hmac("sha256", b"long-ssh-password-" * 5, b"simple-sshd-pw-v1:carol:" + bytes(range(16)), 1000, 32)
+val KAT2_DK: [i64] = [73, 247, 0, 198, 243, 184, 61, 100, 226, 114, 92, 133, 5, 124, 206, 233, 157, 182, 147, 111, 82, 164, 223, 35, 167, 156, 144, 220, 56, 57, 65, 79]
+
+fn _kat1_verifier() -> SshPasswordVerifier:
+    var dk: [u8] = []
+    var i: i64 = 0
+    while i < 32:
+        dk.push(KAT1_DK[i as u64].to_u8())
+        i = i + 1
+    SshPasswordVerifier(
+        version: SSH_PASSWORD_VERIFIER_VERSION_V1,
+        salt: _salt_16(),
+        derived_key: dk,
+        iterations: 1000
+    )
+
+describe "ssh_auth KDF password verifier KAT and zeroization":
+    it "matches independent PBKDF2-HMAC-SHA256 KAT 1 and std pbkdf2 and wipes password buffer":
+        val salt = _salt_16()
+        val pw_ref = ssh_ascii_text_to_bytes("correct-horse-battery")
+        val kdf_salt_ref = ssh_ascii_text_to_bytes("simple-sshd-pw-v1:alice:") + salt
+        val std_dk = pbkdf2_sha256_bytes(pw_ref, kdf_salt_ref, 1000, 32)
+        expect(_to_i64_list(std_dk)).to_equal(KAT1_DK)
+
+        var pw: [u8] = ssh_ascii_text_to_bytes("correct-horse-battery")
+        expect(_nonzero_count(pw)).to_equal(21)
+        val res = ssh_password_verifier_create_and_wipe("alice", pw, salt, 1000)
+        expect(_nonzero_count(pw)).to_equal(0)
+        expect(pw.len()).to_equal(21)
+        val verifier = res.unwrap()
+        expect(verifier.version).to_equal(SSH_PASSWORD_VERIFIER_VERSION_V1)
+        expect(verifier.iterations).to_equal(1000)
+        expect(verifier.salt).to_equal(salt)
+        expect(_to_i64_list(verifier.derived_key)).to_equal(KAT1_DK)
+        expect(ssh_password_verifier_is_valid(verifier)).to_equal(true)
+
+    it "matches independent KAT 2 for >64-byte password and wipes password buffer":
+        val salt = _salt_16()
+        val long_text = "long-ssh-password-long-ssh-password-long-ssh-password-long-ssh-password-long-ssh-password-"
+        var pw: [u8] = ssh_ascii_text_to_bytes(long_text)
+        expect(pw.len()).to_equal(90u64)
+        val verifier = ssh_password_verifier_create_and_wipe("carol", pw, salt, 1000).unwrap()
+        expect(_nonzero_count(pw)).to_equal(0)
+        expect(pw.len()).to_equal(90u64)
+        expect(_to_i64_list(verifier.derived_key)).to_equal(KAT2_DK)
+
+    it "verifies matching password and rejects wrong password or wrong username while wiping":
+        val verifier = _kat1_verifier()
+
+        var good: [u8] = ssh_ascii_text_to_bytes("correct-horse-battery")
+        expect(ssh_password_verifier_verify_and_wipe("alice", verifier, good)).to_equal(true)
+        expect(_nonzero_count(good)).to_equal(0)
+
+        var bad: [u8] = ssh_ascii_text_to_bytes("correct-horse-batterz")
+        expect(ssh_password_verifier_verify_and_wipe("alice", verifier, bad)).to_equal(false)
+        expect(_nonzero_count(bad)).to_equal(0)
+
+        var cross_user: [u8] = ssh_ascii_text_to_bytes("correct-horse-battery")
+        expect(ssh_password_verifier_verify_and_wipe("bob", verifier, cross_user)).to_equal(false)
+        expect(_nonzero_count(cross_user)).to_equal(0)
+
+    it "fails closed and still wipes on invalid verifier or creation parameters":
+        val salt = _salt_16()
+        var pw_short_salt: [u8] = ssh_ascii_text_to_bytes("secret-value")
+        expect(ssh_password_verifier_create_and_wipe("alice", pw_short_salt, [1u8, 2u8], SSH_PASSWORD_VERIFIER_MIN_ITERATIONS).is_err()).to_equal(true)
+        expect(_nonzero_count(pw_short_salt)).to_equal(0)
+
+        var pw_low_iter: [u8] = ssh_ascii_text_to_bytes("secret-value")
+        expect(ssh_password_verifier_create_and_wipe("alice", pw_low_iter, salt, SSH_PASSWORD_VERIFIER_MIN_ITERATIONS - 1).is_err()).to_equal(true)
+        expect(_nonzero_count(pw_low_iter)).to_equal(0)
+
+        val bad_ver = SshPasswordVerifier(version: "plain-v0", salt: salt, derived_key: [0u8; 32], iterations: 1000)
+        expect(ssh_password_verifier_is_valid(bad_ver)).to_equal(false)
+        var given_bad_ver: [u8] = ssh_ascii_text_to_bytes("secret-value")
+        expect(ssh_password_verifier_verify_and_wipe("alice", bad_ver, given_bad_ver)).to_equal(false)
+        expect(_nonzero_count(given_bad_ver)).to_equal(0)
+
+    it "authenticates verifier-backed users without retaining plaintext and never falls back":
+        val verifier = _kat1_verifier()
+
+        var db = SshUserDb.new()
+        expect(db.add_user_verifier("alice", verifier)).to_equal(true)
+        expect(db.find_user("alice").unwrap().password).to_equal("")
+        db.add_user("legacy", "plaintext-only")
+
+        var ok_pw: [u8] = ssh_ascii_text_to_bytes("correct-horse-battery")
+        expect(db.authenticate_password_bytes_and_wipe("alice", ok_pw)).to_equal(true)
+        expect(_nonzero_count(ok_pw)).to_equal(0)
+
+        var wrong_pw: [u8] = ssh_ascii_text_to_bytes("wrong-password")
+        expect(db.authenticate_password_bytes_and_wipe("alice", wrong_pw)).to_equal(false)
+        expect(_nonzero_count(wrong_pw)).to_equal(0)
+
+        var legacy_pw: [u8] = ssh_ascii_text_to_bytes("plaintext-only")
+        expect(db.authenticate_password_bytes_and_wipe("legacy", legacy_pw)).to_equal(false)
+        expect(_nonzero_count(legacy_pw)).to_equal(0)
+
+        var unknown_pw: [u8] = ssh_ascii_text_to_bytes("correct-horse-battery")
+        expect(db.authenticate_password_bytes_and_wipe("nobody", unknown_pw)).to_equal(false)
+        expect(_nonzero_count(unknown_pw)).to_equal(0)
