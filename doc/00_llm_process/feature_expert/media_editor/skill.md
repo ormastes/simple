@@ -35,3 +35,5 @@ Run every spec twice: `simple test SPEC`, and `SIMPLE_JIT_SPEC_ENTRY=1 simple ru
 - `xs.push(y)` used as an expression changes `xs` when compiled. Write `xs + [y]`.
 - `Result ?? default` gives a pointer when compiled. Use `match`.
 - The native compiler refuses `E.V(before: a, after: b)`; construct such variants by position.
+- Native builds truncate some fractions (`native_int_field_to_f64_truncates_fractions_2026-12-23`).
+  The editor refuses to run in such a build. Compare native output with the JIT before trusting it.
