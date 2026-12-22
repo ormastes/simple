@@ -19,7 +19,8 @@
 # written only before the first event, or only with in-place scalar writes), or
 # that the code path is never run inside an event.
 #
-# Closure: `use` / `export use` lines, followed textually. `std.a.b.c` resolves
+# Closure: `use` / `export use` / `pub use` / `import` / `from .. import` /
+# `mod` lines and relative `use .x`, followed textually. `std.a.b.c` resolves
 # to a/b/c.spl, a/b/c/__init__.spl or a/b/c/mod.spl under src/lib and each
 # src/lib/<family>, or, when none of those exists, the same with the last
 # segment dropped (it may be a symbol); `lib.x` is src/lib/x, `app.x` is src/app/x, `compiler.x` is x under
@@ -38,14 +39,24 @@
 #
 # --registered scans every entry of config/check/event_scope_entries.txt (or
 # FILE), textually, each against its own reviewed list:
-#   marker <module path>   a file with `fn main` that imports this module
-#                          DIRECTLY must be listed below, or the scan FAILs.
-#                          A program that reaches it through another module is
-#                          not seen: add a marker line for every module that
+#   marker <module path>   a program (a file with `fn main`, `pub fn main` or
+#                          `async fn main`) whose code names this module or
+#                          anything it exports must be listed below, or the
+#                          scan FAILs, whatever the import form. A program
+#                          that reaches it only through another module is not
+#                          seen: add a marker line for every module that
 #                          wraps event_reclaim (a pump, a server base).
 #   entry <file>           must PASS
-#   negative <file>        must FAIL (a kept example of the hole: proves the
-#                          scan still sees it)
+#   negative <file> <path|name> [...]
+#                          must FAIL and report each named declaration (a
+#                          kept example of the hole: proves the scan still
+#                          sees it, not merely that something fails)
+#
+# Fail closed: an import line, a declaration, a docstring or a registry line
+# the scan does not understand is an ERROR (exit 2), never a pass.
+# Advisory (push row and extended CI job, neither blocks): the closure reads
+# src/lib, absent from the required job's sparse checkout, and the scan takes
+# about 20 s, over the push budget.
 #
 # Verdict (last line of stdout):
 #   PASS — <f> file(s) in the closure of <e> entry(ies), <d> module-state declaration(s), <r> reviewed, 0 new   exit 0
@@ -56,10 +67,40 @@ set -u
 
 SCALARS='i8|i16|i32|i64|u8|u16|u32|u64|f32|f64|bool|usize|isize|char'
 
-# stdout: one module path per `use` line of file $1
+# stdout: one module path per import line of file $1: `use x`, `export use x`,
+# `pub use x`, `use lazy x`, `import x`, `from x import ..`, `mod x` / `pub mod
+# x` (emitted as `mod:x`), relative `use .x` / `use ..x`. A line that starts like
+# an import and yields no path is emitted as `!<line number>` and makes the
+# scan an ERROR.
 imports_of() {
-    sed -n -E 's/^[[:space:]]*(export[[:space:]]+|pub[[:space:]]+)?use[[:space:]]+(lazy[[:space:]]+)?([A-Za-z_][A-Za-z0-9_.]*).*/\3/p' "$1" |
-        sed -E 's/\.$//' | sort -u
+    awk '
+    { line = $0; sub(/^[ \t]+/, "", line) }
+    line ~ /^#/ { next }
+    # Prose inside a """ docstring or a ``` block is not an import.
+    { quotes = gsub(/"""/, "&"); fences = (line ~ /^```/) ? 1 : 0 }
+    indoc || infence { if (quotes % 2 == 1) indoc = !indoc; if (fences) infence = !infence; next }
+    quotes % 2 == 1 { indoc = 1; next }
+    fences { infence = 1; next }
+    {
+        sub(/^(export|pub)[ \t]+/, "", line)
+        path = ""
+        if (line ~ /^use[ \t]/) {
+            rest = line; sub(/^use[ \t]+/, "", rest); sub(/^lazy[ \t]+/, "", rest)
+            if (match(rest, /^[.]*[A-Za-z_][A-Za-z0-9_.]*/)) path = substr(rest, 1, RLENGTH); else path = "!" NR
+        } else if (line ~ /^import[ \t]/) {
+            rest = line; sub(/^import[ \t]+/, "", rest)
+            if (match(rest, /^[.]*[A-Za-z_][A-Za-z0-9_.]*/)) path = substr(rest, 1, RLENGTH); else path = "!" NR
+        } else if (line ~ /^from[ \t]+[.A-Za-z_]/) {
+            rest = line; sub(/^from[ \t]+/, "", rest)
+            if (rest ~ /^[.]*[A-Za-z_][A-Za-z0-9_.]*[ \t]+import([ \t]|$)/) { match(rest, /^[.]*[A-Za-z_][A-Za-z0-9_.]*/); path = substr(rest, 1, RLENGTH) }
+            else path = "!" NR
+        } else if (line ~ /^mod[ \t]/) {
+            rest = line; sub(/^mod[ \t]+/, "", rest)
+            if (rest ~ /^[A-Za-z_][A-Za-z0-9_.]*[ \t]*(#.*)?$/) { match(rest, /^[A-Za-z_][A-Za-z0-9_.]*/); path = "mod:" substr(rest, 1, RLENGTH) }
+            else path = "!" NR
+        }
+        if (path != "") { sub(/[.]$/, "", path); print path }
+    }' "$1" | sort -u
 }
 
 # $1 root, $2 dotted module path, remaining: base directories. stdout: every
@@ -93,6 +134,25 @@ resolve_module() {
     _root=$1
     _mod=$2
     case "$_mod" in
+        mod:*)
+            # `mod x` names a child or sibling module; `mod a.b` (as in
+            # `mod crypto.types`) a module of the library by its std path.
+            _mod=${_mod#mod:}
+            try_module_paths "$_root" "$_mod" "$3"
+            resolve_module "$_root" "std.$_mod" "$3"
+            return 0 ;;
+    esac
+    case "$_mod" in
+        .*)
+            # relative: one dot = the importing file's directory, each further
+            # dot = one directory up
+            _dir=$3
+            _mod=${_mod#.}
+            while [ "${_mod#.}" != "$_mod" ]; do _mod=${_mod#.}; _dir=$(dirname "$_dir"); done
+            try_module_paths "$_root" "$_mod" "$_dir"
+            return 0 ;;
+    esac
+    case "$_mod" in
         std.*) _rel=${_mod#std.}; _bases="src/lib src/lib/common src/lib/nogc_sync_mut src/lib/nogc_async_mut src/lib/gc_async_mut src/lib/gc_sync_mut src/lib/nogc_async_mut_noalloc" ;;
         app.*) _rel=${_mod#app.}; _bases="src/app" ;;
         common.*|nogc_sync_mut.*|nogc_async_mut.*|gc_async_mut.*|gc_sync_mut.*|nogc_async_mut_noalloc.*) _rel=$_mod; _bases="src/lib" ;;
@@ -112,22 +172,39 @@ resolve_module() {
 }
 
 # stdout: `path|name|type` per module-level declaration of file $2 (root $1)
-# that can hold event-allocated memory.
+# that can hold event-allocated memory: `var` / `val` at column 0 (also `pub`,
+# `pub(package)`), destructuring bindings, and `static var` / `static val` of
+# a class. A line it cannot name, or a docstring / code fence still open at
+# the end of the file, is printed as `!ERROR ...` and makes the scan an ERROR.
 census_file() {
     awk -v path="$2" -v SCALARS="^($SCALARS)$" '
+    # A comment line never opens or closes a docstring.
+    /^[ \t]*#/ { next }
     # Lines inside a """ docstring or a ``` block are examples, not code.
     { quotes = gsub(/"""/, "&"); fences = ($0 ~ /^[ \t]*```/) ? 1 : 0 }
     indoc || infence { if (quotes % 2 == 1) indoc = !indoc; if (fences) infence = !infence; next }
     quotes % 2 == 1 { indoc = 1; next }
     fences { infence = 1; next }
-    /^(pub[ \t]+)?(var|val)[ \t]+[A-Za-z_][A-Za-z0-9_]*/ {
+    /^(pub(\([a-z_]+\))?[ \t]+)?(static[ \t]+)?(var|val)[ \t]/ || /^[ \t]+(pub(\([a-z_]+\))?[ \t]+)?static[ \t]+(var|val)[ \t]/ {
         line = $0
-        sub(/^pub[ \t]+/, "", line)
+        sub(/^[ \t]+/, "", line)
+        sub(/^pub(\([a-z_]+\))?[ \t]+/, "", line)
+        sub(/^static[ \t]+/, "", line)
         kind = substr(line, 1, 3)
         rest = substr(line, 5)
         sub(/^[ \t]+/, "", rest)
+        if (rest ~ /^\(/) {
+            # destructuring: the whole pattern is the name
+            close_at = index(rest, ")")
+            if (close_at == 0) { printf "!ERROR %s:%d: declaration not understood\n", path, NR; next }
+            name = substr(rest, 1, close_at)
+            gsub(/[ \t]/, "", name)
+            printf "%s|%s|%s ?\n", path, name, kind
+            next
+        }
         name = rest
         sub(/[^A-Za-z0-9_].*$/, "", name)
+        if (name == "") { printf "!ERROR %s:%d: declaration not understood\n", path, NR; next }
         after = substr(rest, length(name) + 1)
         type = ""
         init = ""
@@ -141,14 +218,15 @@ census_file() {
         if (type ~ SCALARS) next
         if (type == "" && init ~ /^(-?[0-9][0-9_.a-zA-Z]*|true|false)$/) next
         if (kind == "val") {
-            # An immutable text binding cannot be re-pointed; arrays, dicts and
-            # objects can still be mutated through it.
-            if (type == "text") next
-            if (type == "" && init ~ /^"/) next
+            # An immutable text binding to a literal cannot be re-pointed. One
+            # with a computed initialiser may be built on first use, inside
+            # an event; arrays, dicts and objects can be mutated through it.
+            if ((type == "text" || type == "") && init ~ /^"[^"{]*"$/) next
         }
         if (type == "") type = "?"
         printf "%s|%s|%s %s\n", path, name, kind, type
-    }' "$1/$2"
+    }
+    END { if (indoc || infence) printf "!ERROR %s: docstring or code fence still open at the end of the file\n", path }' "$1/$2"
 }
 
 # $1 root, $2 work dir, remaining: entries. Writes $2/files (closure) and
@@ -163,6 +241,9 @@ build_closure() {
             grep -qxF "$_f" "$_work/files" && continue
             echo "$_f" >> "$_work/files"
             for _m in $(imports_of "$_root/$_f"); do
+                case "$_m" in
+                    '!'*) echo "$_f: line ${_m#!}: import not understood" >> "$_work/unresolved"; continue ;;
+                esac
                 _hits=$(resolve_module "$_root" "$_m" "$(dirname "$_f")")
                 if [ -z "$_hits" ]; then
                     echo "$_f: $_m" >> "$_work/unresolved"
@@ -213,6 +294,12 @@ scan() {
     while IFS= read -r _f; do
         census_file "$_root" "$_f" >> "$_work/decls"
     done < "$_work/files"
+    if grep -q '^!ERROR' "$_work/decls"; then
+        _u=$(grep '^!ERROR' "$_work/decls" | sed 's/^!ERROR //' | head -10 | tr '\n' ';')
+        rm -rf "$_work"
+        echo "ERROR — nothing was checked ($_u)"
+        return 2
+    fi
     sort -u "$_work/decls" -o "$_work/decls"
     : > "$_work/keys"
     if [ -n "$_reviewed" ]; then
@@ -322,15 +409,92 @@ FIX
     printf '%s\n' "use std.sec.chain.{chain_append}" "fn main() -> i64:" "    0" > "$_t/src/app/svc/second.spl"
     _out=$(scan_registered "$_t" "$_t/reg.txt"); _rc=$?
     case "$_rc:$_out" in 1:*"unregistered"*"src/app/svc/second.spl"*) ;; *) echo "selftest 12 (unregistered marker importer must FAIL): rc=$_rc $_out"; _fails=$((_fails + 1)) ;; esac
-    printf '%s\n' "marker std.sec.chain" "entry src/app/svc/main.spl" "negative src/app/svc/second.spl" > "$_t/reg.txt"
+    printf '%s\n' "marker std.sec.chain" "entry src/app/svc/main.spl" "negative src/app/svc/second.spl src/lib/nogc_sync_mut/sec/chain.spl|_last_hash" > "$_t/reg.txt"
     _out=$(scan_registered "$_t" "$_t/reg.txt"); _rc=$?
-    [ "$_rc" -eq 0 ] || { echo "selftest 13 (negative entry that fails must PASS): rc=$_rc $_out"; _fails=$((_fails + 1)); }
-    printf '%s\n' "negative src/app/svc/main.spl" > "$_t/reg.txt"
+    [ "$_rc" -eq 0 ] || { echo "selftest 13 (negative entry that fails as expected must PASS): rc=$_rc $_out"; _fails=$((_fails + 1)); }
+    printf '%s\n' "negative src/app/svc/main.spl src/lib/nogc_sync_mut/sec/chain.spl|_last_hash" > "$_t/reg.txt"
     _out=$(scan_registered "$_t" "$_t/reg.txt"); _rc=$?
     [ "$_rc" -eq 1 ] || { echo "selftest 14 (negative entry that passes must FAIL): rc=$_rc $_out"; _fails=$((_fails + 1)); }
     : > "$_t/reg.txt"
     _out=$(scan_registered "$_t" "$_t/reg.txt"); _rc=$?
     [ "$_rc" -eq 2 ] || { echo "selftest 15 (empty registry must ERROR): rc=$_rc $_out"; _fails=$((_fails + 1)); }
+    printf '%s\n' "negative src/app/svc/second.spl src/lib/nogc_sync_mut/sec/chain.spl|_gone" > "$_t/reg.txt"
+    _out=$(scan_registered "$_t" "$_t/reg.txt"); _rc=$?
+    case "$_rc:$_out" in 1:*"without the expected declaration"*) ;; *) echo "selftest 16 (negative entry failing for another reason must FAIL): rc=$_rc $_out"; _fails=$((_fails + 1)) ;; esac
+    printf '%s\n' "negative src/app/svc/second.spl" > "$_t/reg.txt"
+    _out=$(scan_registered "$_t" "$_t/reg.txt"); _rc=$?
+    [ "$_rc" -eq 2 ] || { echo "selftest 17 (negative line without a declaration must ERROR): rc=$_rc $_out"; _fails=$((_fails + 1)); }
+    # Import forms: each must be followed, or refused.
+    mkdir -p "$_t/src/app/forms/sub"
+    printf '%s\n' "var _sib_state: [u8] = []" > "$_t/src/app/forms/sib.spl"
+    printf '%s\n' "var _up_state: [u8] = []" > "$_t/src/app/up.spl"
+    printf '%s\n' "var _mod_state: [u8] = []" > "$_t/src/app/forms/sub/mod.spl"
+    _n=18
+    for _form in "import std.sec.chain|_last_hash" "from std.sec.chain import chain_append|_last_hash" "use .sib.{x}|_sib_state" "use ..up.{x}|_up_state" "mod sub|_mod_state" "pub mod sib|_sib_state" "pub use std.sec.chain.{chain_append}|_last_hash" "use lazy std.sec.chain.{chain_append}|_last_hash"; do
+        printf '%s\n' "${_form%|*}" "fn main() -> i64:" "    0" > "$_t/src/app/forms/main.spl"
+        _out=$(scan "$_t" "" 0 src/app/forms/main.spl); _rc=$?
+        case "$_rc:$_out" in 1:*"|${_form#*|}|"*) ;; *) echo "selftest $_n (import form '${_form%|*}' must be followed): rc=$_rc $_out"; _fails=$((_fails + 1)) ;; esac
+        _n=$((_n + 1))
+    done
+    for _form in "use" "import 3" "from std.sec.chain take x" "mod 1x" "use .missing_sibling"; do
+        printf '%s\n' "$_form" "fn main() -> i64:" "    0" > "$_t/src/app/forms/main.spl"
+        _out=$(scan "$_t" "" 0 src/app/forms/main.spl); _rc=$?
+        case "$_form" in
+            use) [ "$_rc" -ne 2 ] || { echo "selftest $_n (a bare word is not an import): rc=$_rc $_out"; _fails=$((_fails + 1)); } ;;
+            *) [ "$_rc" -eq 2 ] || { echo "selftest $_n (import '$_form' must be refused): rc=$_rc $_out"; _fails=$((_fails + 1)); } ;;
+        esac
+        _n=$((_n + 1))
+    done
+    # Declarations and docstrings.
+    cat > "$_t/src/app/forms/main.spl" <<'FIX'
+# a comment with one """ in it
+var _after_comment: [u8] = []
+pub(package) var _pkg_state: [u8] = []
+val (g1, g2) = make_pair()
+var _handle: i64 = 0
+val H_TEXT: text = build_text()
+val LITERAL: text = "plain"
+class K:
+    static var k_state: [u8] = []
+fn main() -> i64:
+    0
+FIX
+    _out=$(scan "$_t" "" 0 src/app/forms/main.spl); _rc=$?
+    for _want in "_after_comment|var [u8]" "_pkg_state|var [u8]" "(g1,g2)|val ?" "H_TEXT|val text" "k_state|var [u8]"; do
+        case "$_rc:$_out" in 1:*"$_want"*) ;; *) echo "selftest $_n (missing $_want): rc=$_rc $_out"; _fails=$((_fails + 1)) ;; esac
+    done
+    for _not in _handle LITERAL; do
+        case "$_out" in *"|$_not|"*) echo "selftest $_n ($_not must not be listed): $_out"; _fails=$((_fails + 1)) ;; esac
+    done
+    _n=$((_n + 1))
+    printf '%s\n' 'fn doc():' '    """never closed' 'var _hidden: [u8] = []' 'fn main() -> i64:' '    0' > "$_t/src/app/forms/main.spl"
+    _out=$(scan "$_t" "" 0 src/app/forms/main.spl); _rc=$?
+    [ "$_rc" -eq 2 ] || { echo "selftest $_n (unterminated docstring must ERROR): rc=$_rc $_out"; _fails=$((_fails + 1)); }
+    _n=$((_n + 1))
+    printf '%s\n' 'var : [u8] = []' 'fn main() -> i64:' '    0' > "$_t/src/app/forms/main.spl"
+    _out=$(scan "$_t" "" 0 src/app/forms/main.spl); _rc=$?
+    [ "$_rc" -eq 2 ] || { echo "selftest $_n (unnamed declaration must ERROR): rc=$_rc $_out"; _fails=$((_fails + 1)); }
+    _n=$((_n + 1))
+    rm -f "$_t/src/app/forms/main.spl"
+    # Unregistered programs, by main form and import form.
+    mkdir -p "$_t/src/lib/nogc_async_mut/service"
+    printf '%s\n' "pub fn event_begin() -> bool:" "    true" "export EventReclaim, event_begin" > "$_t/src/lib/nogc_async_mut/service/event_reclaim.spl"
+    printf '%s\n' "marker std.nogc_async_mut.service.event_reclaim" "entry src/app/svc/main.spl" > "$_t/reg.txt"
+    for _prog in "use std.nogc_async_mut.service.event_reclaim.{event_begin}|fn main() -> i64:" "use std.nogc_async_mut.service.event_reclaim.{event_begin}|pub fn main() -> i64:" "use std.nogc_async_mut.service.event_reclaim.{event_begin}|async fn main() -> i64:" "use std.service.event_reclaim.{event_begin}|fn main() -> i64:" "use std.nogc_async_mut.service.{event_begin}|fn main() -> i64:" "use std.nogc_async_mut.service.{EventReclaim as Meter}|pub async fn main() -> i64:"; do
+        printf '%s\n' "${_prog%|*}" "${_prog#*|}" "    0" > "$_t/src/app/svc/unreg.spl"
+        _out=$(scan_registered "$_t" "$_t/reg.txt"); _rc=$?
+        case "$_rc:$_out" in 1:*"unregistered"*"src/app/svc/unreg.spl"*) ;; *) echo "selftest $_n (unregistered '$_prog' must FAIL): rc=$_rc $_out"; _fails=$((_fails + 1)) ;; esac
+        _n=$((_n + 1))
+    done
+    printf '%s\n' "# mentions event_begin in a comment only" "fn main() -> i64:" "    0" > "$_t/src/app/svc/unreg.spl"
+    _out=$(scan_registered "$_t" "$_t/reg.txt"); _rc=$?
+    [ "$_rc" -eq 0 ] || { echo "selftest $_n (a comment mention is not a use): rc=$_rc $_out"; _fails=$((_fails + 1)); }
+    _n=$((_n + 1))
+    rm -f "$_t/src/app/svc/unreg.spl"
+    printf '%s\n' "marker std.nogc_async_mut.service.no_such_module" "entry src/app/svc/main.spl" > "$_t/reg.txt"
+    _out=$(scan_registered "$_t" "$_t/reg.txt"); _rc=$?
+    [ "$_rc" -eq 2 ] || { echo "selftest $_n (marker that resolves to nothing must ERROR): rc=$_rc $_out"; _fails=$((_fails + 1)); }
+    SELFTEST_COUNT=$_n
     rm -rf "$_t"
     return "$_fails"
 }
@@ -340,38 +504,71 @@ scan_registered() {
     _rroot=$1; _reg=$2
     [ -f "$_reg" ] || { echo "ERROR — nothing was checked (registry not found: $_reg)"; return 2; }
     _rw=$(mktemp -d) || { echo "ERROR — nothing was checked (mktemp failed)"; return 2; }
-    sed -E 's/[[:space:]]*#.*$//' "$_reg" | awk 'NF >= 2' > "$_rw/rows"
+    sed -E 's/[[:space:]]*#.*$//' "$_reg" | awk 'NF >= 1' > "$_rw/rows"
     _checked=0; _bad=""; _err=""
-    while read -r _kind _what; do
+    : > "$_rw/markers"; : > "$_rw/listed"
+    while read -r _kind _what _expect; do
         case "$_kind" in
             entry|negative)
+                [ -n "$_what" ] || { _err="$_err registry line without a file: $_kind;"; continue; }
+                echo "$_what" >> "$_rw/listed"
                 _rev=""
                 [ -f "$_rroot/${_what%.spl}.module_state_reviewed.txt" ] && _rev="$_rroot/${_what%.spl}.module_state_reviewed.txt"
                 _out=$(scan "$_rroot" "$_rev" 0 "$_what" < /dev/null); _rc=$?
                 _checked=$((_checked + 1))
                 if [ "$_rc" -eq 2 ]; then _err="$_err $_what: $_out;"; continue; fi
-                if [ "$_kind" = entry ] && [ "$_rc" -ne 0 ]; then _bad="$_bad $_what: $_out;"; fi
-                if [ "$_kind" = negative ] && [ "$_rc" -ne 1 ]; then _bad="$_bad $_what: negative entry no longer fails;"; fi
+                if [ "$_kind" = entry ]; then
+                    [ -z "$_expect" ] || _err="$_err $_what: an entry line takes no declaration;"
+                    [ "$_rc" -eq 0 ] || _bad="$_bad $_what: $_out;"
+                else
+                    # A negative entry names what the scan must still report.
+                    [ -n "$_expect" ] || { _err="$_err $_what: a negative line must name the declaration(s) it expects (path|name);"; continue; }
+                    [ "$_rc" -eq 1 ] || { _bad="$_bad $_what: negative entry no longer fails;"; continue; }
+                    for _key in $_expect; do
+                        case "$_out" in
+                            *" $_key|"*) ;;
+                            *) _bad="$_bad $_what: negative entry fails without the expected declaration $_key;" ;;
+                        esac
+                    done
+                fi
                 ;;
-            marker) echo "$_what" >> "$_rw/markers" ;;
+            marker)
+                [ -n "$_what" ] && [ -z "$_expect" ] || { _err="$_err bad marker line: $_what $_expect;"; continue; }
+                echo "$_what" >> "$_rw/markers" ;;
             *) _err="$_err unknown registry line: $_kind $_what;" ;;
         esac
     done < "$_rw/rows"
-    # Unregistered programs that import a marker module.
+    # Unregistered programs. A program is a file with a main function in any
+    # form (`fn main`, `pub fn main`, `async fn main`). It must be registered
+    # when its code names a marker module or anything that module exports,
+    # however it is imported (full path, short path, package import, alias).
     _unreg=""
-    if [ -f "$_rw/markers" ]; then
-        while IFS= read -r _m; do
-            for _f in $(cd "$_rroot" && grep -rlE --include='*.spl' "^[[:space:]]*(export[[:space:]]+)?use[[:space:]]+$(printf '%s' "$_m" | sed 's/[.]/[.]/g')([.{ ]|\$)" src test examples 2>/dev/null); do
-                grep -qE '^fn main\(' "$_rroot/$_f" || continue
-                grep -qE "^(entry|negative)[[:space:]]+$_f\$" "$_rw/rows" || _unreg="$_unreg $_f"
-            done
-        done < "$_rw/markers"
+    : > "$_rw/symbols"
+    while IFS= read -r _m; do
+        _mfiles=$(resolve_module "$_rroot" "$_m" ".")
+        [ -n "$_mfiles" ] || { _err="$_err marker module $_m resolves to no file;"; continue; }
+        echo "${_m##*.}" >> "$_rw/symbols"
+        for _mf in $_mfiles; do
+            sed -n -E 's/^export[[:space:]]+([A-Za-z_][A-Za-z0-9_, \t]*)$/\1/p' "$_rroot/$_mf" | tr ', \t' '\n\n\n' | awk 'NF' >> "$_rw/symbols"
+            # the module itself is not a program to register
+            echo "$_mf" >> "$_rw/listed"
+        done
+    done < "$_rw/markers"
+    if [ -s "$_rw/symbols" ]; then
+        _alt=$(sort -u "$_rw/symbols" | tr '\n' '|' | sed 's/|$//')
+        for _f in $(cd "$_rroot" && grep -rlE --include='*.spl' "(^|[^A-Za-z0-9_])($_alt)([^A-Za-z0-9_]|\$)" src test examples 2>/dev/null); do
+            grep -qxF "$_f" "$_rw/listed" && continue
+            grep -qE '^[[:space:]]*(pub(\([a-z_]+\))?[[:space:]]+)?(async[[:space:]]+)?fn[[:space:]]+main[[:space:]]*\(' "$_rroot/$_f" || continue
+            # a mention in a comment only does not count
+            grep -vE '^[[:space:]]*#' "$_rroot/$_f" | grep -qE "(^|[^A-Za-z0-9_])($_alt)([^A-Za-z0-9_]|\$)" || continue
+            _unreg="$_unreg $_f"
+        done
     fi
     rm -rf "$_rw"
     if [ -n "$_err" ]; then echo "ERROR — nothing was checked ($_err)"; return 2; fi
     if [ "$_checked" -eq 0 ]; then echo "ERROR — nothing was checked (registry $_reg lists no entry)"; return 2; fi
     if [ -n "$_bad" ] || [ -n "$_unreg" ]; then
-        echo "FAIL — $_checked registered entry(ies) checked;$_bad${_unreg:+ unregistered program(s) importing a marker module:$_unreg}"
+        echo "FAIL — $_checked registered entry(ies) checked;$_bad${_unreg:+ unregistered program(s) using a marker module:$_unreg}"
         return 1
     fi
     echo "PASS — $_checked registered entry(ies) checked, 0 with new module state, 0 unregistered"
@@ -407,7 +604,7 @@ if ! selftest; then
     exit 2
 fi
 if [ "$SELFTEST_ONLY" = 1 ]; then
-    echo "PASS — 15 selftest fixture(s) checked"
+    echo "PASS — $SELFTEST_COUNT selftest fixture(s) checked"
     exit 0
 fi
 BUILD_LOG=$USER_BUILD_LOG
