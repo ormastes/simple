@@ -825,7 +825,7 @@ impl LlvmBackend {
     /// global. The linker's `generate_init_caller` discovers `__module_init_*` and
     /// aggregates them into `__simple_call_module_inits`.
     #[cfg(feature = "llvm")]
-    fn generate_module_init(&self, module_ir: &MirModule) -> Result<(), CompileError> {
+    pub(in crate::codegen::llvm) fn generate_module_init(&self, module_ir: &MirModule) -> Result<(), CompileError> {
         use inkwell::AddressSpace;
 
         if std::env::var("SIMPLE_DEBUG_MODINIT").is_ok() {
@@ -1106,13 +1106,12 @@ impl LlvmBackend {
                     // Boxed zero is `0 << 3` == 0, so pushing raw 0 is identical.
                     array = emit_zero_fill_loop(array_push, array, capacity, "init_iarr_zfill", fam_push)?;
                 } else {
+                    let value_int = get_rt("rt_value_int", 1);
                     for value in &init.values {
-                        // Box small ints: raw << 3 (matches cranelift compile path).
+                        // Box ints via runtime helper so wide (>61-bit signed) values
+                        // are heap-boxed instead of truncated by `raw << 3`.
                         let raw = i64_type.const_int(*value as u64, true);
-                        let shift = i64_type.const_int(3, false);
-                        let boxed = builder
-                            .build_left_shift(raw, shift, "box")
-                            .map_err(|e| crate::error::factory::llvm_build_failed("init box shl", &e))?;
+                        let boxed = call_i64(value_int, &[raw], "init_int")?;
                         let pushed = call_i64(array_push, &[array, boxed], "init_iarr_push")?;
                         if fam_push {
                             array = pushed;
