@@ -455,6 +455,33 @@ fn udp_receive_buffer(size: i64) -> Option<(crate::value::RuntimeValue, *mut u8)
     Some((array, data))
 }
 
+/// The array to return for `received` bytes. Callers ask for 64 KB and may get
+/// one byte, so a read that used at most half of its buffer is copied into an
+/// array of its own size; the old bytes may be secret and are wiped.
+fn udp_received(
+    array: crate::value::RuntimeValue,
+    data: *mut u8,
+    size: usize,
+    received: usize,
+) -> crate::value::RuntimeValue {
+    use crate::value::collections::{rt_array_free, rt_array_header_ptr, rt_array_set_len_known, rt_byte_array_new};
+    let mut result = array;
+    if received <= size / 2 {
+        result = rt_byte_array_new(received as u64);
+        if let Some((fitted, _)) = runtime_packed_bytes(result) {
+            let used = unsafe { std::slice::from_raw_parts_mut(data, received) };
+            unsafe { std::ptr::copy_nonoverlapping(used.as_ptr(), fitted, received) };
+            zeroize::Zeroize::zeroize(used);
+        }
+        rt_array_free(array);
+    }
+    if !rt_array_set_len_known(rt_array_header_ptr(result), received as i64) {
+        rt_array_free(result);
+        return crate::value::RuntimeValue::NIL;
+    }
+    result
+}
+
 struct SocketAddrText {
     bytes: [u8; 64],
     len: usize,
@@ -503,12 +530,7 @@ pub extern "C" fn rt_io_udp_recv(handle: i64, size: i64) -> crate::value::Runtim
         crate::value::collections::rt_array_free(array);
         return crate::value::RuntimeValue::NIL;
     };
-    let header = crate::value::collections::rt_array_header_ptr(array);
-    if !crate::value::collections::rt_array_set_len_known(header, received as i64) {
-        crate::value::collections::rt_array_free(array);
-        return crate::value::RuntimeValue::NIL;
-    }
-    array
+    udp_received(array, data, size as usize, received)
 }
 
 #[no_mangle]
@@ -528,10 +550,9 @@ pub extern "C" fn rt_io_udp_recv_from(handle: i64, size: i64) -> crate::value::R
         crate::value::collections::rt_array_free(array);
         return crate::value::RuntimeValue::NIL;
     };
-    let header = crate::value::collections::rt_array_header_ptr(array);
-    if !crate::value::collections::rt_array_set_len_known(header, received as i64) {
-        crate::value::collections::rt_array_free(array);
-        return crate::value::RuntimeValue::NIL;
+    let array = udp_received(array, data, size as usize, received);
+    if array.is_nil() {
+        return array;
     }
     let address = runtime_socket_addr_text(&peer);
     if address.is_nil() {
@@ -688,5 +709,29 @@ mod udp_contract_tests {
         crate::value::collections::rt_string_free(receiver_addr);
         crate::value::collections::rt_string_free(receiver_bind);
         crate::value::collections::rt_string_free(sender_bind);
+    }
+
+    #[test]
+    fn a_small_datagram_does_not_keep_the_requested_buffer() {
+        let bind = runtime_text("127.0.0.1:0");
+        let receiver = rt_io_udp_bind(bind);
+        let sender = rt_io_udp_bind(bind);
+        let addr = rt_io_udp_local_addr(receiver);
+        let hello = crate::value::collections::rt_byte_array_new(5);
+        let (data, _) = runtime_packed_bytes(hello).unwrap();
+        unsafe { std::ptr::copy_nonoverlapping(b"hello".as_ptr(), data, 5) };
+        let header = crate::value::collections::rt_array_header_ptr(hello);
+        assert!(crate::value::collections::rt_array_set_len_known(header, 5));
+        let check = |got: crate::value::RuntimeValue| {
+            let (data, len) = runtime_packed_bytes(got).unwrap();
+            assert_eq!(unsafe { std::slice::from_raw_parts(data, len) }, b"hello");
+            let array = got.as_heap_ptr() as *const crate::value::RuntimeArray;
+            assert!(unsafe { (*array).capacity } <= 8);
+        };
+        assert_eq!(rt_io_udp_send_to(sender, hello, addr), 5);
+        check(rt_io_udp_recv(receiver, 65_507));
+        assert_eq!(rt_io_udp_send_to(sender, hello, addr), 5);
+        check(crate::value::collections::rt_tuple_get(rt_io_udp_recv_from(receiver, 65_507), 0));
+        assert!(rt_io_udp_close(receiver) && rt_io_udp_close(sender));
     }
 }

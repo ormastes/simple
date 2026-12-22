@@ -1,5 +1,7 @@
 use std.spec
 use std.io.file_read_text
+use std.http_server.server.{HttpServer}
+use std.http_server.types.{default_server_config}
 
 describe "HTTP server runtime worker policy":
     it "keeps only the unavailable-thread fallback inline and never joins its invalid handle":
@@ -13,10 +15,19 @@ describe "HTTP server runtime worker policy":
         expect(source).to_contain("val spawned = spawn_worker(worker)")
         expect(source).to_contain("worker.abort_start()")
         expect(source).to_contain("self.cleanup_failed_start(channels)")
-        # The join guard is now an `if wh.is_alive:` block joining directly
-        # under [ffi] (no server_thread_handle_joinable helper on this path).
-        expect(source).to_contain(
-            "if wh.is_alive:\n                unsafe(capabilities: [ffi]):\n                    spl_thread_join(wh.thread_handle)")
+
+    it "joins every worker on stop so the same address can be served again":
+        var config = default_server_config()
+        config.listen_addr = "127.0.0.1:47419"
+        config.worker_count = 2
+        var server = HttpServer.new(config)
+        expect(server.start().is_ok()).to_equal(true)
+        server.stop()
+        server.wait()
+        # A worker left running would still own the listener or its slot.
+        expect(server.start().is_ok()).to_equal(true)
+        server.stop()
+        server.wait()
 
     it "uses a dedicated status channel and remembers each drain acknowledgement":
         val server_source = file_read_text(

@@ -1,0 +1,46 @@
+"""Prevention spec for simpleos_x86_text_replace_first_match_only_2026-12-23.
+
+Verifies that baremetal_text_replace.h implements overflow-checked replace-all
+semantics, that x86_64, x86_32, arm32, and riscv64 GHDL boot runtimes include
+the shared header with no private stubs or copies, and that freestanding clang
+accepts all four runtime sources.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io.{file_read, process_run}
+
+fn _read_src(path: text) -> text:
+    file_read(path)
+
+describe "SimpleOS shared text.replace header prevention":
+    it "keeps checked replace-all in baremetal_text_replace.h and wires all four runtimes":
+        val hdr = _read_src("examples/09_embedded/simple_os/arch/common/boot/baremetal_text_replace.h")
+        expect(hdr).to_contain("if (kept > TEXT_REPLACE_MAX || count > TEXT_REPLACE_MAX || with_len > TEXT_REPLACE_MAX) return str;")
+        expect(hdr).to_contain("if (count * with_len > TEXT_REPLACE_MAX - kept) return str;")
+        expect(hdr).to_contain("RuntimeValue rt_string_replace_all(RuntimeValue str, RuntimeValue old_val, RuntimeValue new_val)")
+        expect(hdr).to_contain("return rt_string_replace(str, old_val, new_val);")
+
+        val targets = [
+            "examples/09_embedded/simple_os/arch/x86_64/boot/baremetal_stubs.c",
+            "examples/09_embedded/simple_os/arch/x86_32/boot/baremetal_stubs.c",
+            "examples/09_embedded/simple_os/arch/arm32/boot/baremetal_stubs.c",
+            "examples/09_embedded/simple_os/arch/riscv64/boot/ghdl_boot_info_runtime.c"
+        ]
+        for path in targets:
+            val src = _read_src(path)
+            expect(src).to_contain("baremetal_text_replace.h")
+            expect(src.contains("S2(rt_string_replace)")).to_equal(false)
+            expect(src.contains("S3(rt_string_replace_all)")).to_equal(false)
+
+    it "passes freestanding clang syntax checks on all four runtimes":
+        val c_x64 = process_run("clang", ["--target=x86_64-unknown-none-elf", "-ffreestanding", "-fno-builtin", "-fsyntax-only", "-Iexamples/09_embedded/simple_os/arch/common", "-Iexamples/09_embedded/simple_os/arch/x86_64/boot", "examples/09_embedded/simple_os/arch/x86_64/boot/baremetal_stubs.c"])
+        expect(c_x64.2).to_equal(0)
+
+        val c_x32 = process_run("clang", ["--target=i686-unknown-none-elf", "-ffreestanding", "-fno-builtin", "-fsyntax-only", "-Iexamples/09_embedded/simple_os/arch/common", "-Iexamples/09_embedded/simple_os/arch/x86_32/boot", "examples/09_embedded/simple_os/arch/x86_32/boot/baremetal_stubs.c"])
+        expect(c_x32.2).to_equal(0)
+
+        val c_a32 = process_run("clang", ["--target=armv7-none-eabi", "-ffreestanding", "-fno-builtin", "-fsyntax-only", "-Iexamples/09_embedded/simple_os/arch/common", "-Iexamples/09_embedded/simple_os/arch/arm32/boot", "examples/09_embedded/simple_os/arch/arm32/boot/baremetal_stubs.c"])
+        expect(c_a32.2).to_equal(0)
+
+        val c_rv = process_run("clang", ["--target=riscv64-unknown-none-elf", "-ffreestanding", "-fno-builtin", "-fsyntax-only", "-Iexamples/09_embedded/simple_os/arch/common", "-Iexamples/09_embedded/simple_os/arch/riscv64/boot", "examples/09_embedded/simple_os/arch/riscv64/boot/ghdl_boot_info_runtime.c"])
+        expect(c_rv.2).to_equal(0)

@@ -14,6 +14,21 @@ use crate::value::heap::{with_typed_ptr, HeapObjectType};
 use crate::value::RuntimeValue;
 use std::path::Path;
 
+/// Final path component, or its extension without the dot. Only '/' separates
+/// paths and trailing slashes are trimmed. The seed interpreter's
+/// `rt_path_filename` / `rt_path_extension` use it too.
+pub fn path_component(path: &str, extension: bool) -> &str {
+    let trimmed = path.trim_end_matches('/');
+    let name = &trimmed[trimmed.rfind('/').map_or(0, |slash| slash + 1)..];
+    if !extension {
+        return name;
+    }
+    match name.rfind('.') {
+        None | Some(0) => "",
+        Some(dot) => &name[dot + 1..],
+    }
+}
+
 // Copy the selected counted-byte suffix while the managed string is guarded.
 // No pointer into the input survives this function or crosses result allocation.
 fn copy_path_component(path: RuntimeValue, extension: bool) -> Option<Vec<u8>> {
@@ -23,32 +38,10 @@ fn copy_path_component(path: RuntimeValue, extension: bool) -> Option<Vec<u8>> {
             return None;
         }
         let bytes = (*ptr).as_bytes();
-        std::str::from_utf8(bytes).ok()?;
-        let mut end = len;
-        while end > 0 && bytes[end - 1] == b'/' {
-            end -= 1;
-        }
-        let mut start = end;
-        while start > 0 && bytes[start - 1] != b'/' {
-            start -= 1;
-        }
-        if extension {
-            let basename_start = start;
-            let mut dot = end;
-            while dot > basename_start && bytes[dot - 1] != b'.' {
-                dot -= 1;
-            }
-            start = if dot == basename_start
-                || (dot == basename_start + 1 && bytes[basename_start] == b'.')
-            {
-                end
-            } else {
-                dot
-            };
-        }
+        let component = path_component(std::str::from_utf8(bytes).ok()?, extension).as_bytes();
         let mut owned = Vec::new();
-        owned.try_reserve_exact(end - start).ok()?;
-        owned.extend_from_slice(&bytes[start..end]);
+        crate::oom::reserve("path", &mut owned, component.len());
+        owned.extend_from_slice(component);
         Some(owned)
     })?
 }

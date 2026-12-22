@@ -24,7 +24,8 @@ pub fn rt_constant_time_compare(a: RuntimeValue, b: RuntimeValue) -> i64 {
     for i in 0..left.len() {
         acc |= left[i] ^ right[i];
     }
-    if acc == 0 {
+    // Barrier: without it this may become an early exit in the loop above.
+    if std::hint::black_box(acc) == 0 {
         1
     } else {
         0

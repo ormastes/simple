@@ -13,7 +13,7 @@ use compiler.backend.backend_types.{BackendError, Value, backend_value_array_v1,
 use compiler.frontend.core.interpreter.array_builtin_method_policy.{is_array_fast_binding_peek_method, is_array_zero_arg_peek_method, is_array_length_method}
 use compiler.hir.hir.*
 use compiler.hir.hir_operators.{narrow_int_wrap}
-use compiler.hir.hir_definitions.{hir_expr_wrap_code}
+use compiler.hir.hir_definitions.{hir_expr_wrap_code, hir_narrow_int_code}
 use compiler.hir.hir_types.{HirType, SymbolId, SymbolKind}
 use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
 use compiler.common.diagnostics.span.{Span}
@@ -23,7 +23,7 @@ use compiler.backend.interpreter.{InterpreterBackendImpl, hir_block_needs_scope,
 use compiler.backend.interpreter_binop.{interp_repeat_text}
 use compiler.backend.interpreter_places.{interp_string_segments, interp_receiver_write_back_enter, interp_receiver_write_back_exit, interp_hir_expr_with_kind}
 use std.common.string_core.{char_from_code_inline, text_count_non_overlapping}
-use compiler.backend.interpreter_calls.{interp_fn_has_copyout_param, interp_copyout_pin_candidate, interp_copyout_is_index, interp_copyout_prepin_needed, interp_copyout_index_is_plain, interp_scope_binding_owner, interp_guest_enum_identity, interp_lent_tail_clear, interp_lent_tail_take, interp_xfer_clear, interp_call_publish, interp_no_plan, interp_note_val_struct_replacement, interp_wrap_narrow_result}
+use compiler.backend.interpreter_calls.{interp_fn_has_copyout_param, interp_copyout_pin_candidate, interp_copyout_is_index, interp_copyout_prepin_needed, interp_copyout_index_is_plain, interp_scope_binding_owner, interp_guest_enum_identity, interp_lent_tail_clear, interp_lent_tail_take, interp_xfer_clear, interp_call_publish, interp_no_plan, interp_note_val_struct_replacement, interp_wrap_narrow_result, interp_narrow_init, interp_narrow_to_slot}
 use std.common.math.math.{
     math_abs, math_cbrt, math_clamp, math_cos, math_exp, math_hypot,
     math_max, math_min, math_pow, math_round, math_sin, math_sqrt,
@@ -414,7 +414,8 @@ fn _fast_parse_positive_step(stmt: HirStmt, idx_name: text, ctx: EvalContext) ->
 fn _fast_step_wraps(stmt: HirStmt, limit: i64, step: i64) -> bool:
     match stmt.kind:
         case HirStmtKind.Assign(target, op_opt, val_expr):
-            val code = if op_opt.is_some(): hir_expr_wrap_code(target) else: hir_expr_wrap_code(val_expr)
+            val slot_code = hir_expr_wrap_code(target)
+            val code = if slot_code != 0 or op_opt.is_some(): slot_code else: hir_expr_wrap_code(val_expr)
             val last = limit + step - 1
             code != 0 and narrow_int_wrap(last, code) != last
         case _: false
@@ -501,6 +502,16 @@ fn _fast_compile_int_rpn(expr: HirExpr, target_var: text, idx_var: text, ctx: Ev
             _FastIntRpn(ok: true, ops: o, lits: l)
         case _:
             _FastIntRpn(ok: false, ops: ops, lits: lits)
+
+# `compiled` followed by the wrap of the slot it is stored in (0 for none).
+fn _fast_rpn_stored(compiled: _FastIntRpn, code: i64) -> _FastIntRpn:
+    if code == 0 or not compiled.ok:
+        return compiled
+    var o = compiled.ops
+    var l = compiled.lits
+    o.push(20)
+    l.push(code)
+    _FastIntRpn(ok: true, ops: o, lits: l)
 
 fn _fast_eval_int_rpn(ops: [i64], lits: [i64], n_ops: i64, target_v: i64, idx_v: i64, stk: [i64], span: Span) -> Result<i64, BackendError>:
     var s = stk
@@ -762,7 +773,8 @@ impl InterpreterBackendImpl:
                         if _fast_step_wraps(body.stmts[1], arr_len, step):
                             return Ok(false)
                         # Wrapping the finished sum equals wrapping every step.
-                        val sum_wrap = if op_opt.is_some(): hir_expr_wrap_code(t_expr) else: hir_expr_wrap_code(rhs_expr)
+                        val slot_wrap = hir_expr_wrap_code(t_expr)
+                        val sum_wrap = if slot_wrap != 0 or op_opt.is_some(): slot_wrap else: hir_expr_wrap_code(rhs_expr)
                         var j = cur_i
                         while j >= 0 and j < arr_len:
                             match arr_elems[j]:
@@ -824,7 +836,7 @@ impl InterpreterBackendImpl:
                                     fin_lits.push(target_wrap)
                                 compiled = _FastIntRpn(ok: true, ops: fin_ops, lits: fin_lits)
                             else:
-                                compiled = _fast_compile_int_rpn(rhs_expr, target_name, idx_name, ctx, init_ops, init_lits, 0)
+                                compiled = _fast_rpn_stored(_fast_compile_int_rpn(rhs_expr, target_name, idx_name, ctx, init_ops, init_lits, 0), hir_expr_wrap_code(t_expr))
                             if not compiled.ok:
                                 return Ok(false)
                             val ops = compiled.ops
@@ -859,12 +871,14 @@ impl InterpreterBackendImpl:
         val stmt1_p4: HirStmt = body.stmts[1]
         var s_name = ""
         var s_rhs_opt: HirExpr? = None
+        var s_code = 0
         match stmt0_p4.kind:
             case HirStmtKind.Assign(t_expr, op_opt, rhs_expr):
                 if op_opt.?:
                     return Ok(false)
                 s_name = _fast_hir_var_name(t_expr, ctx)
                 s_rhs_opt = Some(rhs_expr)
+                s_code = hir_expr_wrap_code(t_expr)
             case _:
                 return Ok(false)
         if s_name == "" or s_name == idx_name or (end_var_name != "" and s_name == end_var_name):
@@ -905,10 +919,15 @@ impl InterpreterBackendImpl:
             case _: return Ok(false)
         val s_rhs = s_rhs_opt.unwrap()
         val push_arg = push_arg_opt.unwrap()
-        val s_rpn = _fast_compile_int_rpn(s_rhs, s_name, idx_name, ctx, [], [], 0)
+        val s_rpn = _fast_rpn_stored(_fast_compile_int_rpn(s_rhs, s_name, idx_name, ctx, [], [], 0), s_code)
         if not s_rpn.ok:
             return Ok(false)
-        val p_rpn = _fast_compile_int_rpn(push_arg, s_name, idx_name, ctx, [], [], 0)
+        var p_code = 0
+        if val arr_type = ctx.env.lookup_declared_type(arr_name):
+            match arr_type.kind:
+                case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element): p_code = hir_narrow_int_code(element)
+                case _: ()
+        val p_rpn = _fast_rpn_stored(_fast_compile_int_rpn(push_arg, s_name, idx_name, ctx, [], [], 0), p_code)
         if not p_rpn.ok:
             return Ok(false)
         val s_ops = s_rpn.ops
@@ -1136,7 +1155,10 @@ impl InterpreterBackendImpl:
         if val rv = value:
             if val ret_ty = ctx.env.current_return_type():
                 self.validate_contextual_integer_slot(rv, ret_ty, ctx)?
-        val v = if value.?: self.eval_expr(value.unwrap(), ctx)? else: Value.Nil
+        var v = if value.?: self.eval_expr(value.unwrap(), ctx)? else: Value.Nil
+        if value.?:
+            if val narrow_ty = ctx.env.current_return_type():
+                v = interp_narrow_init(value.unwrap(), v, narrow_ty)
         Err(BackendError.control_flow("return", Some(v)))
 
     fn pattern_binds(pattern: HirPattern, value: Value, ctx: EvalContext, span: Span) -> Result<bool, BackendError>:
@@ -1951,7 +1973,7 @@ impl InterpreterBackendImpl:
                     case "to_int": return Ok(recv)
                     case "to_u64": return Ok(recv)
                     case "to_usize": return Ok(recv)
-                    case "to_i32": return Ok(recv)
+                    case "to_i32": return Ok(backend_value_int_v1(narrow_int_wrap(n, 32)))
                     case "to_u32": return Ok(backend_value_int_v1(n & 4294967295))
                     case "to_i16": return Ok(backend_value_int_v1(((n & 65535) ^ 32768) - 32768))
                     case "to_u16": return Ok(backend_value_int_v1(n & 65535))
@@ -2101,8 +2123,10 @@ impl InterpreterBackendImpl:
                 if val built = interp_generic_enum_ctor_value(receiver, method_name, args, a, ctx):
                     return Ok(built)
                 if val imported_pair = self.imported_static_method(receiver, method_name, ctx):
-                    val (method, owner) = imported_pair
-                    self.validate_call_args_contextual_integers(method, um_args, 0, ctx)?
+                    val (method_any, owner) = imported_pair
+                    val method: HirFunction = method_any
+                    if self.validate_call_args_contextual_integers(method, um_args, 0, ctx)?:
+                        a = self.narrow_array_literal_args(method.params, um_args, 0, a)
                     val depth = self.copyout_begin(ctx)
                     val result = self.dispatch_hir_call(method, a, self.module_context(owner, ctx))
                     return self.copyout_finish(result, false, receiver, um_args, depth, ctx, span)
@@ -2366,8 +2390,14 @@ impl InterpreterBackendImpl:
         match ctx.env.resolve_binding_peek(name).value ?? Value.Nil:
             case Value.Array(_): ()
             case _: return Ok(None)
-        val item = self.eval_expr(item_expr, ctx)?
+        var item = self.eval_expr(item_expr, ctx)?
         val now: ResolvedBinding = ctx.env.resolve_binding_peek(name)
+        if ctx.env.narrow_array_declared:
+            if val declared = ctx.env.declared_type_at(now.scope_index, name):
+                match declared.kind:
+                    case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
+                        item = interp_narrow_to_slot(item, element)
+                    case _: ()
         # An argument read can revoke ownership, so it is checked after it.
         val owned = ctx.env.writes_in_place(name, now.scope_index)
         match now.value ?? Value.Nil:

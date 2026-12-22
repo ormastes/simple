@@ -7,6 +7,7 @@
  * those references real so the linker never has to synthesize stubs.
  */
 
+#include "runtime_oom_private.h"
 #include "runtime_crt_file.h"
 #include "runtime.h"
 
@@ -306,8 +307,7 @@ char* spl_strdup(const char* s) {
 char* spl_str_new(const char* s) {
     if (!s) s = "";
     size_t len = strlen(s);
-    char* out = (char*)malloc(len + 1);
-    if (!out) return NULL;
+    char* out = (char*)rt_oom_malloc("text", len + 1);
     memcpy(out, s, len + 1);
     return out;
 }
@@ -325,8 +325,7 @@ char* spl_str_concat(const char* a, const char* b) {
     if (!b) b = "";
     size_t alen = strlen(a);
     size_t blen = strlen(b);
-    char* out = (char*)malloc(alen + blen + 1);
-    if (!out) return NULL;
+    char* out = (char*)rt_oom_malloc("text", alen + blen + 1);
     memcpy(out, a, alen);
     memcpy(out + alen, b, blen + 1);
     return out;
@@ -340,8 +339,7 @@ char* spl_str_slice(const char* s, int64_t start, int64_t end) {
     if (end > len) end = len;
     if (start > len) start = len;
     int64_t out_len = end - start;
-    char* out = (char*)malloc((size_t)out_len + 1);
-    if (!out) return NULL;
+    char* out = (char*)rt_oom_malloc("text", (size_t)out_len + 1);
     memcpy(out, s + start, (size_t)out_len);
     out[out_len] = '\0';
     /* UTF-8 slice audit, stage 1 (COUNTING ONLY, default off). See
@@ -371,8 +369,7 @@ char* spl_str_replace(const char* s, const char* old_s, const char* new_s) {
     size_t old_len = strlen(old_s);
     size_t new_len = strlen(new_s);
     size_t after = strlen(hit + old_len);
-    char* out = (char*)malloc(before + new_len + after + 1);
-    if (!out) return NULL;
+    char* out = (char*)rt_oom_malloc("text", before + new_len + after + 1);
     memcpy(out, s, before);
     memcpy(out + before, new_s, new_len);
     memcpy(out + before + new_len, hit + old_len, after + 1);
@@ -389,13 +386,8 @@ int64_t rt_str_hash(const char* s) {
 
 SplArray* spl_array_new_cap(int64_t cap) {
     if (cap < 1) cap = 4;
-    SplArray* a = (SplArray*)calloc(1, sizeof(SplArray));
-    if (!a) return NULL;
-    a->items = (SplValue*)calloc((size_t)cap, sizeof(SplValue));
-    if (!a->items) {
-        free(a);
-        return NULL;
-    }
+    SplArray* a = (SplArray*)rt_oom_calloc("array", 1, sizeof(SplArray));
+    a->items = (SplValue*)rt_oom_calloc("array", (size_t)cap, sizeof(SplValue));
     a->cap = cap;
     return a;
 }
@@ -409,8 +401,7 @@ SplArray* spl_array_push(SplArray* a, SplValue v) {
     if (!a) return NULL;
     if (a->len >= a->cap) {
         int64_t next_cap = a->cap < 1 ? 4 : a->cap * 2;
-        SplValue* next = (SplValue*)realloc(a->items, (size_t)next_cap * sizeof(SplValue));
-        if (!next) return a;
+        SplValue* next = (SplValue*)rt_oom_realloc("array growth", a->items, (size_t)next_cap * sizeof(SplValue));
         memset(next + a->cap, 0, (size_t)(next_cap - a->cap) * sizeof(SplValue));
         a->items = next;
         a->cap = next_cap;
@@ -463,7 +454,7 @@ SplArray* spl_str_split(const char* s, const char* delim) {
 }
 
 SplDict* spl_dict_new(void) {
-    return (SplDict*)calloc(1, sizeof(SplDict));
+    return (SplDict*)rt_oom_calloc("dict new", 1, sizeof(SplDict));
 }
 
 void spl_dict_set(SplDict* d, const char* key, SplValue value) {
@@ -525,20 +516,11 @@ char* spl_file_read(const char* path) {
      * meminfo text). Read to EOF into a growable buffer instead. */
     size_t cap = 4096;
     size_t len = 0;
-    char* out = (char*)malloc(cap);
-    if (!out) {
-        fclose(f);
-        return NULL;
-    }
+    char* out = (char*)rt_oom_malloc("file read", cap);
     for (;;) {
         if (len >= cap - 1) {
             size_t new_cap = cap * 2;
-            char* new_out = (char*)realloc(out, new_cap);
-            if (!new_out) {
-                free(out);
-                fclose(f);
-                return NULL;
-            }
+            char* new_out = (char*)rt_oom_realloc("file read", out, new_cap);
             out = new_out;
             cap = new_cap;
         }
@@ -1041,7 +1023,9 @@ int64_t rt_term_enable_ansi(void) {
 
 /* Argument gate shared by both spawn entry points. */
 static bool rt_legacy_spawn_args_ok(const char* cmd, const char** args, int64_t arg_count) {
-    return cmd && *cmd && arg_count >= 0 && (arg_count == 0 || args);
+    if (!cmd || !*cmd || arg_count < 0 || arg_count > 32768 || (arg_count > 0 && !args)) return false;
+    for (int64_t i = 0; i < arg_count; i++) if (!args[i]) return false;
+    return true;
 }
 
 int64_t rt_process_spawn_async(const char* cmd, const char** args, int64_t arg_count) {
@@ -1049,8 +1033,6 @@ int64_t rt_process_spawn_async(const char* cmd, const char** args, int64_t arg_c
 #if defined(_WIN32)
     return rt_process_spawn_async_owned_windows(cmd, args, arg_count);
 #else
-    if (arg_count > 32768) return -1;
-    for (int64_t i = 0; i < arg_count; i++) if (!args[i]) return -1;
     /* argv is built BEFORE fork: a multithreaded parent may hold the
      * allocator lock, so the child must not calloc (it used to). */
     char** argv = spawn_argv_build(cmd, args, arg_count);

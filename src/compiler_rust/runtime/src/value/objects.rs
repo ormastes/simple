@@ -94,10 +94,7 @@ pub extern "C" fn rt_object_new(class_id: u32, field_count: u32) -> RuntimeValue
     let layout = std::alloc::Layout::from_size_align(size, 8).unwrap();
 
     unsafe {
-        let ptr = std::alloc::alloc_zeroed(layout) as *mut RuntimeObject;
-        if ptr.is_null() {
-            return RuntimeValue::NIL;
-        }
+        let ptr = crate::oom::alloc_zeroed("object", layout) as *mut RuntimeObject;
 
         (*ptr).header = HeapHeader::new(HeapObjectType::Object, size as u32);
         (*ptr).class_id = class_id;
@@ -182,10 +179,7 @@ pub extern "C" fn rt_closure_new(func_ptr: *const u8, capture_count: u32) -> Run
     let layout = std::alloc::Layout::from_size_align(size, 8).unwrap();
 
     unsafe {
-        let ptr = std::alloc::alloc_zeroed(layout) as *mut RuntimeClosure;
-        if ptr.is_null() {
-            return RuntimeValue::NIL;
-        }
+        let ptr = crate::oom::alloc_zeroed("closure", layout) as *mut RuntimeClosure;
 
         (*ptr).header = HeapHeader::new(HeapObjectType::Closure, size as u32);
         (*ptr).func_ptr = func_ptr;
@@ -1110,10 +1104,7 @@ pub(crate) fn enum_new_with_flags(enum_id: u32, discriminant: u32, payload: Runt
     let layout = std::alloc::Layout::from_size_align(size, 8).unwrap();
 
     unsafe {
-        let ptr = std::alloc::alloc(layout) as *mut RuntimeEnum;
-        if ptr.is_null() {
-            return RuntimeValue::NIL;
-        }
+        let ptr = crate::oom::alloc("enum", layout) as *mut RuntimeEnum;
 
         (*ptr).header = HeapHeader::new(HeapObjectType::Enum, size as u32);
         (*ptr).header.reserved = flags;
@@ -1782,10 +1773,7 @@ pub extern "C" fn rt_unique_new(value: RuntimeValue) -> RuntimeValue {
     let layout = std::alloc::Layout::from_size_align(size, 8).unwrap();
 
     unsafe {
-        let ptr = std::alloc::alloc_zeroed(layout) as *mut RuntimeUnique;
-        if ptr.is_null() {
-            return RuntimeValue::NIL;
-        }
+        let ptr = crate::oom::alloc_zeroed("unique", layout) as *mut RuntimeUnique;
 
         (*ptr).header = HeapHeader::new(HeapObjectType::Unique, size as u32);
         (*ptr).value = value;
@@ -1903,10 +1891,7 @@ pub extern "C" fn rt_shared_new(value: RuntimeValue) -> RuntimeValue {
     let layout = std::alloc::Layout::from_size_align(size, 8).unwrap();
 
     unsafe {
-        let ptr = std::alloc::alloc_zeroed(layout) as *mut RuntimeShared;
-        if ptr.is_null() {
-            return RuntimeValue::NIL;
-        }
+        let ptr = crate::oom::alloc_zeroed("shared", layout) as *mut RuntimeShared;
 
         (*ptr).header = HeapHeader::new(HeapObjectType::Shared, size as u32);
         (*ptr).value = value;
@@ -2030,10 +2015,7 @@ pub extern "C" fn rt_weak_new(shared_value: RuntimeValue, shared_addr: u64) -> R
     let layout = std::alloc::Layout::from_size_align(size, 8).unwrap();
 
     unsafe {
-        let ptr = std::alloc::alloc_zeroed(layout) as *mut RuntimeWeak;
-        if ptr.is_null() {
-            return RuntimeValue::NIL;
-        }
+        let ptr = crate::oom::alloc_zeroed("weak", layout) as *mut RuntimeWeak;
 
         (*ptr).header = HeapHeader::new(HeapObjectType::Borrow, size as u32);
         (*ptr).shared_addr = shared_addr;
@@ -2150,10 +2132,7 @@ pub extern "C" fn rt_handle_new(value: RuntimeValue) -> RuntimeValue {
     let layout = std::alloc::Layout::from_size_align(size, 8).unwrap();
 
     unsafe {
-        let ptr = std::alloc::alloc_zeroed(layout) as *mut RuntimeHandle;
-        if ptr.is_null() {
-            return RuntimeValue::NIL;
-        }
+        let ptr = crate::oom::alloc_zeroed("handle", layout) as *mut RuntimeHandle;
 
         // Use a simple counter for pool index (in a real impl, this would be from a pool)
         static NEXT_POOL_INDEX: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);

@@ -10,7 +10,14 @@ use std.database.postgres_mimic.{PgResponseKind, PostgresMimicServer, postgres_m
     postgres_mimic_open_memory, postgres_mimic_startup, postgres_mimic_simple_query,
     postgres_mimic_close, postgres_mimic_join_text, postgres_mimic_row_tsv}
 use app.postgres_mimic_server.serve.{PgServeConfig, pg_seed_bench_rows, pg_line_serve}
+use app.postgres_mimic_server.wire_serve.{PgWireServeConfig, pg_wire_serve}
 use app.postgres_mimic_server.vector.{pg_vector_admit, pg_vector_level_name}
+
+use std.database.postgres_mimic.linux_limits.{pgwire_linux_limits}
+use std.database.postgres_mimic.scram.{PgScramVerifier, pg_scram_make_verifier, pg_scram_parse_users}
+use std.nogc_sync_mut.io.file_ops.{file_read_text}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use std.nogc_sync_mut.sosix.entropy.{sosix_random_bytes}
 
 extern fn sys_get_args() -> [text]
 
@@ -32,6 +39,10 @@ fn print_help():
     print "Usage: postgres-mimic-server --db <path> --query <sql>"
     print "       postgres-mimic-server --listen <host:port> [--db <path>|:memory:] [--seed-rows N]"
     print "           [--max-requests N] [--vector-provider build/providers/X --vector-provider-sha256 HEX]"
+    print "       postgres-mimic-server --pgwire <host:port> [--db <path>|:memory:] [--auth-file <path>]"
+    print "           [--max-connections N]   PostgreSQL protocol, simple queries, no TLS."
+    print "           Without --auth-file every user is accepted and only loopback may be bound."
+    print "       PGPASSWORD=... postgres-mimic-server --make-user <name>   prints an --auth-file line"
     print "Run this entrypoint from its cached SMF or native artifact."
 
 fn main() -> i64:
@@ -41,16 +52,20 @@ fn main() -> i64:
         return 0
     val path = pg_flag_value(args, "--db", "build/database/default.pdb")
     val listen = pg_flag_value(args, "--listen", "")
+    val pgwire = pg_flag_value(args, "--pgwire", "")
     val sql = pg_flag_value(args, "--query", "")
-    if sql == "" and listen == "":
-        print "error: --query or --listen is required"
+    val new_user = pg_flag_value(args, "--make-user", "")
+    if new_user != "": return pg_print_user(new_user)
+    if sql == "" and listen == "" and pgwire == "":
+        print "error: --query, --listen or --pgwire is required"
         return 2
     val opened = if path == ":memory:": postgres_mimic_open_memory() else: postgres_mimic_open(path)
     var server = match opened:
         Ok(value): value
         Err(reason):
-            print "error: database open failed"
+            print "error: database open failed: {reason.message()}"
             return 1
+    if pgwire != "": return pg_wire_main(server, args, pgwire)
     val session = match postgres_mimic_startup(server, "local", "default", "compiled-artifact"):
         Ok(value): value
         Err(reason):
@@ -103,3 +118,33 @@ fn pg_serve_main(server: PostgresMimicServer, session: i64, args: [text], listen
             provider_level: level, parser_name: parser_name))
     postgres_mimic_close(server)
     code
+
+fn pg_wire_main(server: PostgresMimicServer, args: [text], addr: text) -> i64:
+    val max_connections = pg_flag_value(args, "--max-connections", "0").to_int() ?? -1
+    if max_connections < 0:
+        print "error: --max-connections must be a non-negative integer"
+        return 2
+    var users: Dict<text, PgScramVerifier> = {}
+    # A given but empty path must fail, not switch authentication off.
+    if pg_has_flag(args, "--auth-file") or pg_flag_value(args, "--auth-file", "absent") != "absent":
+        match pg_scram_parse_users(file_read_text(pg_flag_value(args, "--auth-file", ""))):
+            Ok(parsed): users = parsed
+            Err(reason):
+                print "error: --auth-file: {reason}"
+                return 2
+    val code = pg_wire_serve(server, PgWireServeConfig(listen_addr: addr, users: users,
+        limits: pgwire_linux_limits(), max_connections: max_connections))
+    postgres_mimic_close(server)
+    code
+
+fn pg_print_user(name: text) -> i64:
+    val password = env_get("PGPASSWORD")
+    if password == "" or name.contains(":") or name.trim() != name:
+        print "error: --make-user needs a name without ':' and the password in PGPASSWORD"
+        return 2
+    match sosix_random_bytes(16):
+        Ok(salt): print name + ":" + pg_scram_make_verifier(password, salt)
+        Err(reason):
+            print "error: {reason}"
+            return 1
+    0

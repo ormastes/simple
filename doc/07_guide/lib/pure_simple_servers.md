@@ -45,6 +45,15 @@ connection path. TLS startup must fail closed when certificate/key material is
 missing or invalid. Until the TLS gaps named in `tls_server.spl` are repaired,
 the guide must not describe HTTPS as production-ready.
 
+**Check a length that a peer sent before you allocate with it.** An allocation
+that fails, or whose size is negative or absurd, ends the process with
+`panic: out of memory: ...` and exit code 1 (since #19739). It no longer gives a
+short array, an empty text or a null address, and `rt_realloc` no longer returns
+null with the old block kept. So a peer that chooses the size of an allocation
+can stop the whole server. Refuse a length above the limit of the protocol, or
+below zero, with a protocol error first. Inside the SimpleOS kernel the same
+mistake halts the machine.
+
 Plaintext requires both `SecureServerPolicy.plaintext_dev(capability)` and
 `start_plaintext(capability)`, where the capability is minted from a non-empty
 audit reason. `start()` never opens plaintext. Request lines are measured before
