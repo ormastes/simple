@@ -286,6 +286,47 @@ impl HirLowering:
         self.symbols.unbind_local_type(local_name)
         self.purge_imported_enum_state(local_name)
 
+    me supersede_glob_bound_alias(imported_index: i64, imported_name: text, local_name: text):
+        """`use m.{X as Y}` wins over a type an earlier glob bound as `Y`.
+
+        Registration is first-binding-wins, so without this the alias is only
+        registered under `m::X` and `Y` silently stays the glob's class. The
+        caller skips names an earlier explicit import of this module bound."""
+        if self.registering_lexical_import or self.symbols.current_scope.id != 0:
+            return
+        val existing_id = self.import_binding_or_invalid(local_name)
+        if not existing_id.is_valid() or not self.symbols.symbols.has(existing_id.id):
+            return
+        val existing: HirSymbol = self.symbols.symbols[existing_id.id]
+        val is_type_binding = match existing.kind:
+            case SymbolKind.Class: true
+            case SymbolKind.Struct: true
+            case SymbolKind.Enum: true
+            case SymbolKind.Trait: true
+            case SymbolKind.TypeAlias: true
+            case _: false
+        val existing_owner = existing.defining_module ?? ""
+        if not is_type_binding or existing_owner == "":
+            return
+        val imported_mod: ModuleSurface = self.module_surfaces.surfaces[imported_index]
+        var target_owner = imported_mod.module_name
+        var target_name = imported_name
+        val origin = hir_export_origin_lookup_v1(self.module_surfaces, imported_mod, imported_name)
+        if origin.found:
+            target_owner = origin.owner_module
+            target_name = origin.source_name
+        elif not self.surface_declares_item_indexed(imported_mod, imported_name):
+            val reexport = self.find_reexport_source(imported_index, imported_name)
+            # A name the target does not export binds nothing, so keep the glob's.
+            if not reexport.found:
+                return
+            target_owner = reexport.module_name
+            target_name = reexport.item_name
+        if existing.name == target_name and hir_symbol_owner_module(existing_owner) == hir_symbol_owner_module(target_owner):
+            return
+        self.symbols.unbind_local_type(local_name)
+        self.purge_imported_enum_state(local_name)
+
     me purge_imported_enum_state(local_name: text):
         """Forget enum materialization keyed by `local_name`. Rebuilt rather
         than `remove`d: Dict.remove differs between the seed interpreter

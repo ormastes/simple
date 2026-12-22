@@ -1,8 +1,7 @@
 # Query native array-tail range lowering unavailable
 
 Bug ID: query-native-array-tail-range-20261016.
-Status: temporary source workaround verified by the native query control;
-bug DB reconciliation pending a qualified tool.
+Status: closed. (2026-12-22, Wave 3 Lane 3 — `rc.78` ARM64 Cranelift native ELF `b05_a3.spl` `PASS tailrange` + `array_range_unwrap_enum_lowering_spec.spl` 2/2 + `array_tail_range_join_prevention_spec.spl` 2/2; zero `@workaround` markers remain in `query_commands.spl`.)
 Recovery source:5e9123a377ef9a6278ec1ae6e65954112b84a4de.
 
 First native query control build with producer0CD6 and that frozen source

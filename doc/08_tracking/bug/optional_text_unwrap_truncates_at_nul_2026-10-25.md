@@ -1,8 +1,7 @@
 # Native `text?` unwrap truncates at the first NUL byte
 
-- **Status:** open (compiler). Workaround on the Stage 3 hello-world path:
-  `src/app/compiler_entrypoint/inventory_scratch.spl` uses `content ?? ""`.
-  Tagged `@workaround bug=optional_text_unwrap_truncates_at_nul_2026-10-25`.
+- **Status:** closed (2026-12-22, Wave 3 Lane 3).
+  No `@workaround` marker remains in `src/app/compiler_entrypoint/inventory_scratch.spl`.
 - **Found:** on the Phase 3 Stage 3 hello world. This was the next failure
   after `transient_promote_struct_param_copy_dangles_2026-10-25.md` was fixed.
 
