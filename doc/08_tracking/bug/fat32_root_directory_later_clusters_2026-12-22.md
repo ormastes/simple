@@ -25,17 +25,25 @@ before writing anything.
 - When the cached part has no match and does not contain the end marker,
   `resolve_path` reads the whole root directory and its cluster chain.
 - The free entry's sector is taken from the cluster chain.
+- Lookup can now fail with a read error, which the replacement would have taken
+  for a missing database. Before adding an entry, it refuses with an I/O error
+  if the raw directory data already holds the name, or if the new entry could
+  not be found again after a broken long-name sequence.
 
 ## Evidence
 
 `fat32_atomic_replace_transaction_spec.spl` runs the replacement on an in-memory
-disk (14 of 14). The three later-cluster cases cover adjacent and separate
-clusters, and two replacements in one mount. This is the first behavior test of
+disk (17 of 17). They cover adjacent and separate later clusters, two
+replacements in one mount, read errors during lookup, and broken long names. This is the first behavior test of
 the replacement transaction; the wiring spec checks source text only.
 
 ## Remaining
 
-- `open`, `read` and `stat` without a device still search only the cached
+- `open` and `stat` without a device still search only the cached
   cluster. `open_at` and `stat_at` use the fixed lookup.
 - A lookup that misses the cache reads the whole root directory each time.
+- Volumes that already hold two `SERVER.DB` entries are not repaired. Lookup
+  returns the first, older one.
+- Stale bytes after the directory's end marker can become visible when a new
+  entry takes the marker's slot. This is older than the fix.
 - Not yet run natively or in QEMU.
