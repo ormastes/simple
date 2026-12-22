@@ -22,7 +22,7 @@ function summaries(m, cfg) {
     "Keyboard operation": (o, r, mode) => {
       const a = at(o, mode, "keys"), b = at(r, mode, "keys"), lost = [];
       if (!a || !b) return lost;
-      for (const [id, name] of [["checkbox-off", "checkbox"], ["switch-off", "switch"], ["radio", "radio"], ["tab1", "tab"]]) for (const k of ["Space", "Enter"]) if (a[id] && b[id] && a[id][k] !== "toggles" && b[id][k] === "toggles") lost.push(`${k} does not operate the ${name}`);
+      for (const [id, name] of [["checkbox-off", "checkbox"], ["switch-off", "switch"], ["radio", "radio"], ["tab1", "tab"]]) for (const k of ["Space", "Enter"]) if (a[id] && b[id] && a[id][k] === "nothing" && b[id][k] === "toggles") lost.push(`${k} does not operate the ${name}`);
       const x = a.disabledTab, y = b.disabledTab;
       if (x && y && typeof x === "object" && typeof y === "object") for (const [k, label] of [["hover", "reacts to hover"], ["pressed", "reacts to press"], ["selectedByClick", "is selected by a click"], ["arrowLandsOnIt", "takes arrow-key focus"]]) if (x[k] && !y[k]) lost.push(`disabled tab ${label}`);
       return lost;
