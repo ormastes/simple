@@ -80,6 +80,19 @@ fn _payload(images: [Fat32ReplaceImage]) -> [u8]:
 
 use std.spec.step
 
+fn _with_u32(data: [u8], at: i64, value: u32) -> [u8]:
+    var out = data
+    var i = 0
+    while i < 4:
+        out[at + i] = ((value >> (i * 8).to_u32()) & 0xFFu32).to_u8()
+        i = i + 1
+    out
+
+# Writes a field and signs the header or descriptor again at `crc_at`.
+fn _signed(data: [u8], at: i64, value: u32, crc_at: i64) -> [u8]:
+    val unsigned = _with_u32(_with_u32(data, at, value), crc_at, 0u32)
+    _with_u32(unsigned, crc_at, crc32c(unsigned))
+
 var g_journal_fault_seen: bool = false
 var g_journal_writes: i64 = 0
 var g_journal_flushes: i64 = 0
@@ -209,7 +222,72 @@ describe "FAT32 RecoverableReplaceV1":
             expect(fat32_replace_choose_bank(false, 0u64, false, 0u64).is_err()).to_equal(true)
             expect(fat32_replace_choose_bank(true, 0u64, true, 0x8000000000000000u64).is_err()).to_equal(true)
 
+        it "should choose the only valid bank":
+            # @req: REQ-OS-KERNEL-001
+            step("Offer one valid bank at a time, whatever the generations say")
+            expect(fat32_replace_choose_bank(true, 1u64, false, 9u64).unwrap()).to_equal(0)  # oracle: bank 0 is the valid one
+            expect(fat32_replace_choose_bank(false, 9u64, true, 1u64).unwrap()).to_equal(1)  # oracle: bank 1 is the valid one
+
+        it "should reject every damaged header field even when it is signed again":
+            # @req: REQ-OS-KERNEL-001
+            val images = [fat32_replace_image(100u64, _sector(1u8)).unwrap(),
+                fat32_replace_image(101u64, _sector(2u8)).unwrap()]
+            val payload = _payload(images)
+            val header = fat32_replace_encode_header(_record(0, 5u64, images, Fat32ReplaceState.Committed), crc32c(payload)).unwrap()
+            step("Accept the intact header, and the same header signed again")
+            expect(fat32_replace_header_valid(header, payload, 0)).to_equal(true)
+            expect(fat32_replace_header_valid(_signed(header, 12, 2u32, 172), payload, 0)).to_equal(true)
+            step("Change one field at a time: offset, then value")
+            for field in [[0, 1], [4, 2], [8, 1], [12, 0], [12, 4], [24, 256], [28, 512], [32, 1], [32, 5],
+                    [168, 7], [112, 512], [116, 7], [120, 100], [120, 99], [128, 0], [132, 7]]:
+                val damaged = _signed(header, field[0], field[1].to_u32(), 172)
+                expect(fat32_replace_header_valid(damaged, payload, 0)).to_equal(false)
+            step("Pass a bad signature, bank number, header or payload")
+            expect(fat32_replace_header_valid(_with_u32(header, 172, 7u32), payload, 0)).to_equal(false)
+            expect(fat32_replace_header_valid(header, payload, 1)).to_equal(false)
+            expect(fat32_replace_header_valid(header, payload, -1)).to_equal(false)
+            expect(fat32_replace_header_valid(header, payload, 2)).to_equal(false)
+            expect(fat32_replace_header_valid([1u8], payload, 0)).to_equal(false)
+            expect(fat32_replace_header_valid(header, _sector(1u8), 0)).to_equal(false)
+
+        it "should not encode an invalid bank, image count or image":
+            # @req: REQ-OS-KERNEL-001
+            val image = fat32_replace_image(100u64, _sector(1u8)).unwrap()
+            step("Encode with a bank outside 0 and 1, and with five images")
+            for bank in [-1, 2]:
+                expect(fat32_replace_encode_header(_record(bank, 1u64, [image], Fat32ReplaceState.Done), 0u32).is_err()).to_equal(true)
+            expect(fat32_replace_encode_header(_record(0, 1u64, [image, image, image, image, image], Fat32ReplaceState.Done), 0u32).is_err()).to_equal(true)
+            step("Accept no image that is short or has a wrong checksum")
+            expect(fat32_replace_image(100u64, [1u8]).is_err()).to_equal(true)
+            expect(fat32_replace_coalesce_images([Fat32ReplaceImage(lba: 100u64, bytes: [1u8], checksum: crc32c([1u8]))]).is_err()).to_equal(true)
+            expect(fat32_replace_coalesce_images([Fat32ReplaceImage(lba: 100u64, bytes: _sector(1u8), checksum: 7u32)]).is_err()).to_equal(true)
+
+        it "should use only an intact descriptor for the fixed journal area":
+            # @req: REQ-OS-KERNEL-001
+            val descriptor = fat32_atomic_replace_provisioned_descriptor()
+            step("Accept the provisioned descriptor")
+            expect(fat32_replace_descriptor_start(descriptor, 4096u32, 32u32).unwrap()).to_equal(16u64)  # oracle: the journal starts at LBA 16
+            step("Change one field at a time: offset, then value")
+            for field in [[0, 1], [4, 2], [8, 17], [12, 15], [16, 256]]:
+                expect(fat32_replace_descriptor_start(_signed(descriptor, field[0], field[1].to_u32(), 20), 4096u32, 32u32).is_err()).to_equal(true)
+            expect(fat32_replace_descriptor_start(_with_u32(descriptor, 20, 7u32), 4096u32, 32u32).is_err()).to_equal(true)
+            expect(fat32_replace_descriptor_start([1u8], 4096u32, 32u32).is_err()).to_equal(true)
+            step("Reject an area that does not fit the volume")
+            for size in [[4096, 8], [4096, 31], [8, 32], [31, 32]]:
+                expect(fat32_replace_extent_valid(16u32, 16u32, size[0].to_u32(), size[1].to_u32())).to_equal(false)
+            expect(fat32_replace_extent_valid(16u32, 15u32, 4096u32, 32u32)).to_equal(false)
+            expect(fat32_atomic_replace_path_allowed("SERVER.DB")).to_equal(false)
+
     describe "FAR-004: repeated replay and reclamation":
+        it "should reject a reclaim cursor that is reserved, looping or in the new chain":
+            # @req: REQ-OS-KERNEL-001
+            step("Try one unsafe cursor pair at a time: current, then next")
+            for pair in [[1, 21], [30, 21], [20, 20], [20, 30], [20, 0x0FFFFFF0], [20, 0x0FFFFFF7]]:
+                val next = pair[1].to_u32()
+                expect(fat32_replace_reclaim_transition(pair[0].to_u32(), next, next, false, 30u32).is_err()).to_equal(true)
+            step("Reject a volume without FAT copies")
+            expect(fat32_replace_classify_reclaim_copies([], 21u32).is_err()).to_equal(true)
+
         it "should make already-free cursor replay advance without double-free":
             # @req: REQ-OS-KERNEL-001
             step("Resume a durable reclaim cursor after its cluster was freed")
