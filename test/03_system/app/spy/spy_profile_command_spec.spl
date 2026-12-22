@@ -29,7 +29,7 @@ The V2 command also reports discontinuities, invalid timing, unsequenced
 events, capacity drops, unsupported records and invalid edges. All loss
 and validity counters must be zero for `status: complete`.
 
-Exit codes: 0 after printing a profile, 1 when the trace file does not exist,
+Exit codes: 0 after printing a profile, 1 when the trace file is missing, is a directory, or cannot be read,
 2 for a usage error. The child scenarios run `simple run src/app/spy/main.spl`
 with the binary running the spec. Each recording gets a separate process.
 Check the V2 status line even on exit 0. Two Loss records disclose seven
@@ -46,7 +46,7 @@ use std.spec.*
 use std.common.trace.observer_contract_v1.{TraceEventV1, TraceEventKindV1}
 use std.common.trace.observer_event_codec_v1.{trace_event_encode_v1}
 use std.nogc_sync_mut.io_runtime.{file_read_bytes_result, file_write_bytes, dir_create_all, dir_remove_all, getpid, host_os}
-use std.nogc_sync_mut.io.file_ops.{file_is_regular_no_follow, file_mode_bits_opt, package_chmod}
+use std.nogc_sync_mut.io.file_ops.{file_is_regular_no_follow}
 use app.io.cli_ops.{cli_kernel_executable_path, _cli_process_run}
 use app.spy.main.{run_spy_cli_v1, spy_profile_report_v1, spy_profile_lines_v1, spy_decode_trace_v1}
 
@@ -78,9 +78,12 @@ fn work_dir() -> text:
     dir_create_all(dir)
     dir
 
+fn run_spy_profile_cmd(path: text) -> (text, text, i64):
+    _cli_process_run(cli_kernel_executable_path(), ["run", "src/app/spy/main.spl", "profile", path])
+
 fn run_profile_child(path: text, bytes: [u8]) -> text:
     expect(file_write_bytes(path, bytes)).to_equal(true)
-    val (out, _err, code) = _cli_process_run(cli_kernel_executable_path(), ["run", "src/app/spy/main.spl", "profile", path])
+    val (out, _err, code) = run_spy_profile_cmd(path)
     expect(code).to_equal(0)
     out
 
@@ -204,22 +207,21 @@ describe "simple spy profile":
         val dir = work_dir()
         val path = dir + "/empty.trace"
         val missing = dir + "/missing.trace"
-        val exe = cli_kernel_executable_path()
-        step("profile a readable zero-byte file through the public command")
+        step("profile a readable zero-byte file through the spy CLI entry")
         expect(file_write_bytes(path, [])).to_equal(true)
-        val (empty_out, _empty_err, empty_code) = _cli_process_run(exe, ["spy", "profile", path])
+        val (empty_out, _empty_err, empty_code) = run_spy_profile_cmd(path)
         expect(empty_code).to_equal(0)
         expect(empty_out).to_contain("spy profile: 0 event(s), 0 function(s)")
         expect_profile_footer(empty_out, 0, 0, 0, "status: complete")
 
         step("reject an existing directory without emitting profile status")
-        val (dir_out, _dir_err, dir_code) = _cli_process_run(exe, ["spy", "profile", dir])
+        val (dir_out, _dir_err, dir_code) = run_spy_profile_cmd(dir)
         expect(dir_code).to_equal(1)
         expect(dir_out).to_contain("spy-error: trace file read failed: {dir}")
         expect(dir_out.contains("status:")).to_equal(false)
 
         step("preserve the separate missing trace diagnostic")
-        val (missing_out, _missing_err, missing_code) = _cli_process_run(exe, ["spy", "profile", missing])
+        val (missing_out, _missing_err, missing_code) = run_spy_profile_cmd(missing)
         expect(missing_code).to_equal(1)
         expect(missing_out).to_contain("spy-error: trace file not found: {missing}")
         expect(missing_out.contains("status:")).to_equal(false)
@@ -230,7 +232,7 @@ describe "simple spy profile":
         if host_os() != "linux":
             pending("BLOCKED: this fixture requires Linux file mode enforcement")
             return
-        val (uid, _uid_err, uid_code) = _cli_process_run("/usr/bin/id", ["-u"])
+        val (uid, _uid_err, uid_code) = _cli_process_run("id", ["-u"])
         expect(uid_code).to_equal(0)
         if uid.trim() == "0":
             pending("BLOCKED: mode-zero file reads require a non-root user")
@@ -243,23 +245,25 @@ describe "simple spy profile":
             dir_remove_all(dir)
             expect(written).to_equal(true)
             return
-        val original_mode = file_mode_bits_opt(path)
-        if original_mode.is_none():
+        val (orig_mode_out, _m_err, orig_mode_code) = _cli_process_run("stat", ["-c", "%a", path])
+        val orig_mode = orig_mode_out.trim()
+        if orig_mode_code != 0 or orig_mode == "":
             dir_remove_all(dir)
-            expect(original_mode.is_some()).to_equal(true)
+            expect(orig_mode_code).to_equal(0)
             return
-        val restricted = package_chmod(path, 0)
+        val (_ch0_out, _ch0_err, restricted) = _cli_process_run("chmod", ["000", path])
         val regular = file_is_regular_no_follow(path)
-        val observed_mode = file_mode_bits_opt(path).unwrap_or(-1)
-        val mode_zero = observed_mode >= 0 and (observed_mode & 4095) == 0
+        val (obs_mode_out, _o_err, obs_mode_code) = _cli_process_run("stat", ["-c", "%a", path])
+        val obs = obs_mode_out.trim()
+        val mode_zero = obs_mode_code == 0 and (obs == "0" or obs == "00" or obs == "000" or obs == "0000")
         val denied = restricted == 0 and regular and mode_zero and file_read_bytes_result(path).is_err()
         var output = ""
         var status: i64 = 0
         if denied:
-            val (out, _err, code) = _cli_process_run(cli_kernel_executable_path(), ["spy", "profile", path])
+            val (out, _err, code) = run_spy_profile_cmd(path)
             output = out
             status = code
-        val restored = package_chmod(path, (original_mode.unwrap() & 4095).to_i32())
+        val (_chr_out, _chr_err, restored) = _cli_process_run("chmod", [orig_mode, path])
         val removed = dir_remove_all(dir)
         if restricted != 0 or not regular or not mode_zero or restored != 0 or not removed:
             expect(restricted).to_equal(0)

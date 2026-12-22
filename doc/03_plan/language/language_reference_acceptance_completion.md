@@ -1077,6 +1077,20 @@ order. The AArch64 path supplied object-level checks. This run qualifies
 the native producer and transport. Complete, lost, and truncated streams
 still need replay through the shipped Spy decoder on the qualified CLI.
 
+```sh
+PATH=/usr/lib/llvm-18/bin:/usr/bin:/bin TMPDIR="$xray_evidence" \
+  CLANG=/usr/lib/llvm-18/bin/clang LLVM_OBJDUMP=/usr/lib/llvm-18/bin/llvm-objdump \
+  LLVM_READELF=/usr/lib/llvm-18/bin/llvm-readelf LLVM_NM=/usr/lib/llvm-18/bin/llvm-nm \
+  sh scripts/check/check-xray-llvm-adapter-e2e.shs --keep
+```
+
+The runtime executable SHA-256 was
+`f89ec268805518da501aedacddb6bca32a8f5ed7b61398d56379c6489df5eb27`.
+The `xray-adapter-4ed8/receipt.sdn` SHA-256
+`e5c9398303c08693f6de92b8b8d3ea593c477ae3a23f17400cc40a64c62134e9`
+binds the release sources, executable, compiler-rt archive, AArch64 object,
+and raw logs.
+
 The Spy profile command rejects unreadable trace input and directories with
 exit 1. A readable zero-byte trace remains a complete empty profile. Run the
 public command controls and the retained resident-ring capture from the exact
@@ -1096,20 +1110,6 @@ with sequence `16,18,19,20` and SHA-256
 Verify its digest before replay. Retain the CLI digest, source revision, exit
 status and raw output. The resident sequence gap must produce an incomplete
 profile. The focused SSpec also covers complete and truncated streams.
-
-```sh
-PATH=/usr/lib/llvm-18/bin:/usr/bin:/bin TMPDIR="$xray_evidence" \
-  CLANG=/usr/lib/llvm-18/bin/clang LLVM_OBJDUMP=/usr/lib/llvm-18/bin/llvm-objdump \
-  LLVM_READELF=/usr/lib/llvm-18/bin/llvm-readelf LLVM_NM=/usr/lib/llvm-18/bin/llvm-nm \
-  sh scripts/check/check-xray-llvm-adapter-e2e.shs --keep
-```
-
-The runtime executable SHA-256 was
-`f89ec268805518da501aedacddb6bca32a8f5ed7b61398d56379c6489df5eb27`.
-The `xray-adapter-4ed8/receipt.sdn` SHA-256
-`e5c9398303c08693f6de92b8b8d3ea593c477ae3a23f17400cc40a64c62134e9`
-binds the release sources, executable, compiler-rt archive, AArch64 object,
-and raw logs.
 
 ### Native C provider rejection and recovery
 
