@@ -28,7 +28,7 @@ Hardware access, driver repair and new failures can extend that schedule.
 | TODO | Work | Estimate | Completion evidence |
 |---|---|---:|---|
 | 1576 | ARM64 guest link and boot | done in QEMU | Default internal linker and LLD links, QEMU boot and Simple ARP receipts captured (see below). |
-| 1577 | SPipe with MC/DC | measured; #19567 open | FAT32 driver coverage is complete natively (see below). The normal test command needs #19567. |
+| 1577 | SPipe with MC/DC | measured; runner change waits for a decision | FAT32 driver coverage is complete natively (see below). The normal test command needs branch `work/rel100-mcdc-snapshot-scope`. |
 | 1578 | Linux CUDA/Vulkan | 1–3 days | Execute CUDA compute and verify hardware Vulkan rendering with device evidence. |
 | 1579 | Native Windows | 1–2 days | Verify window creation, input and rendering on Windows. |
 | 1580 | FAT32 power-loss recovery | done in QEMU | All 141 power-cut states recover (see below). |
@@ -146,8 +146,10 @@ redundant and has been removed. Counts per spec are in
 `doc/08_tracking/bug/native_mcdc_recorder_overflow_and_repeats_2026-12-22.md`.
 
 - The specs were built and measured one by one with local scripts. The normal
-  test command cannot do this until #19567 lands. That PR waits for a decision:
-  whether incomplete coverage should fail one spec, or only a combined check.
+  test command cannot do this until branch `work/rel100-mcdc-snapshot-scope`
+  (c228bfdfb6b) lands. Its PR #19567 was closed on 2026-12-22 by the draft time
+  limit, not rejected. Before a new PR, the owner must decide whether incomplete
+  coverage fails one spec, or only a combined check.
 - `fat32_fd_table_spec.spl` cannot be built natively yet. It passes in the
   interpreter.
 - The work found driver bugs that hid files or acted on the wrong file; they are
