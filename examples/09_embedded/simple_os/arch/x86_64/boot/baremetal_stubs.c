@@ -13774,6 +13774,124 @@ RuntimeValue rt_array_last_index_of(RuntimeValue arr, RuntimeValue val)
     return (RuntimeValue)(-1);
 }
 
+/* ---- arr.write_span / arr.fill_span ----
+ * Neither had a freestanding definition, so the kernel link bound both to its
+ * generated weak `return 0` stub. Every glyph row FontAtlasPixels stores, and
+ * every row the software Engine2D backend blits, was dropped without a word:
+ * the font atlas stayed transparent and each text batch was then refused as
+ * "transparent-atlas"
+ * (bug=simpleos_x86_64_desktop_no_text_array_runtime_2026-12-22).
+ *
+ * Contract of the hosted twins (src/runtime/runtime_native.c, Rust
+ * value/collections.rs): handles are tagged; offsets, count, fill value and
+ * the returned count are RAW i64; count <= 0 is a no-op returning 0; an
+ * out-of-range span writes NOTHING. Hosted exits there. The kernel must not
+ * halt over one bad row, so it reports on serial and answers -1. */
+static int64_t rt_array_span_refused(const char *op, int64_t dst_off, int64_t count, uint64_t dst_len)
+{
+    serial_puts("[rt-array] ");
+    serial_puts(op);
+    serial_puts(" refused dst_off=");
+    serial_put_hex((uint64_t)dst_off);
+    serial_puts(" count=");
+    serial_put_hex((uint64_t)count);
+    serial_puts(" dst_len=");
+    serial_put_hex(dst_len);
+    serial_puts("\r\n");
+    return -1;
+}
+
+int64_t rt_array_write_span(RuntimeValue dst, RuntimeValue src, int64_t dst_off, int64_t src_off, int64_t count)
+{
+    if (count <= 0) return 0;
+    RuntimeArray *d = runtime_array_from_abi(dst);
+    RuntimeArray *s = runtime_array_from_abi(src);
+    if (!d || !s) return rt_array_span_refused("write_span", dst_off, count, d ? d->len : 0);
+    /* Compare against len - count so a huge offset or count cannot wrap. */
+    if (dst_off < 0 || src_off < 0 || (uint64_t)count > d->len || (uint64_t)count > s->len ||
+        (uint64_t)dst_off > d->len - (uint64_t)count || (uint64_t)src_off > s->len - (uint64_t)count)
+        return rt_array_span_refused("write_span", dst_off, count, d->len);
+    int d_packed = (d->hdr.gc_flags & BYTE_PACKED) != 0;
+    int s_packed = (s->hdr.gc_flags & BYTE_PACKED) != 0;
+    RuntimeValue *di = runtime_array_items(d);
+    RuntimeValue *si = runtime_array_items(s);
+    if (d_packed && s_packed) {
+        __builtin_memmove((uint8_t *)di + dst_off, (const uint8_t *)si + src_off, (size_t)count);
+    } else if (!d_packed && !s_packed) {
+        __builtin_memmove(di + dst_off, si + src_off, (size_t)count * sizeof(RuntimeValue));
+    } else {
+        /* Different layouts are different arrays: no overlap to handle. */
+        for (int64_t i = 0; i < count; i++) {
+            uint8_t byte = _rt_bytes_get(s, (uint32_t)(src_off + i));
+            if (d_packed) ((uint8_t *)di)[dst_off + i] = byte;
+            else di[dst_off + i] = ENCODE_INT((int64_t)byte);
+        }
+    }
+    return count;
+}
+
+/* Volatile stores plus a fence: secure_memory wipes keys through this, so the
+ * fill must not be elided or moved past the call (hosted contract). */
+int64_t rt_array_fill_span(RuntimeValue dst, int64_t dst_off, int64_t count, int64_t value)
+{
+    if (count <= 0) return 0;
+    RuntimeArray *d = runtime_array_from_abi(dst);
+    if (!d) return rt_array_span_refused("fill_span", dst_off, count, 0);
+    if (dst_off < 0 || (uint64_t)count > d->len || (uint64_t)dst_off > d->len - (uint64_t)count)
+        return rt_array_span_refused("fill_span", dst_off, count, d->len);
+    if (d->hdr.gc_flags & BYTE_PACKED) {
+        volatile uint8_t *out = (volatile uint8_t *)runtime_array_items(d) + dst_off;
+        for (int64_t i = 0; i < count; i++) out[i] = (uint8_t)value;
+    } else {
+        volatile RuntimeValue *out = runtime_array_items(d) + dst_off;
+        for (int64_t i = 0; i < count; i++) out[i] = ENCODE_INT(value);
+    }
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    return count;
+}
+
+/* ---- arr.min() / arr.max() ----
+ * Tagged element out, nil for an empty array. Both were weak `return 0` stubs:
+ * the glyph scan converter (sfnt_glyf.spl _lcd_aaa_mask) would take every
+ * outline's bounds as 0..0
+ * (bug=simpleos_x86_64_desktop_no_text_array_runtime_2026-12-22).
+ * Floats compare as doubles: tagged bit order is reversed below zero. */
+static int rt_array_scalar_less(RuntimeValue a, RuntimeValue b)
+{
+    if (IS_FLOAT(a) && IS_FLOAT(b)) {
+        uint64_t ua = (uint64_t)a & ~(uint64_t)TAG_MASK, ub = (uint64_t)b & ~(uint64_t)TAG_MASK;
+        double da, db;
+        __builtin_memcpy(&da, &ua, 8);
+        __builtin_memcpy(&db, &ub, 8);
+        return da < db;
+    }
+    return (int64_t)a < (int64_t)b;
+}
+
+static RuntimeValue rt_array_extreme(RuntimeValue arr, int want_max)
+{
+    RuntimeArray *a = runtime_array_from_abi(arr);
+    if (!a || a->len == 0) return NIL_VALUE;
+    int packed = (a->hdr.gc_flags & BYTE_PACKED) != 0;
+    RuntimeValue *items = runtime_array_items(a);
+    RuntimeValue best = NIL_VALUE;
+    for (uint64_t i = 0; i < a->len; i++) {
+        RuntimeValue v = packed ? ENCODE_INT((int64_t)((const uint8_t *)items)[i]) : items[i];
+        if (i == 0 || (want_max ? rt_array_scalar_less(best, v) : rt_array_scalar_less(v, best))) best = v;
+    }
+    return best;
+}
+
+RuntimeValue rt_array_min(RuntimeValue arr)
+{
+    return rt_array_extreme(arr, 0);
+}
+
+RuntimeValue rt_array_max(RuntimeValue arr)
+{
+    return rt_array_extreme(arr, 1);
+}
+
 /* rt_array_remove(arr, idx) — remove at index, shift down */
 RuntimeValue rt_array_remove(RuntimeValue arr, RuntimeValue idx)
 {
@@ -14379,6 +14497,95 @@ RuntimeValue rt_env_get(RuntimeValue key_rv)
 TRAP_STUB_RET(rt_env_set, 2)
 TRAP_STUB_RET(rt_env_all, 0)
 
+/* ---- rt_math_{log,exp,pow,round,min,max} ----
+ * Compiled code calls these with the real f64 ABI (xmm0/xmm1 in, xmm0 out;
+ * runtime_sffi.rs), as arm64/boot/baremetal_stubs.c already implements them.
+ * Here they were halting S1/S2 stubs: the first text run whose atlas had ink
+ * reached the coverage gamma table (lcd_s32_tables.spl math_pow) and stopped
+ * the desktop with "FATAL: unimplemented rt function: rt_math_pow"; the glyph
+ * rasterizer (sfnt_glyf.spl) and the box effects call round/min/max
+ * (bug=simpleos_x86_64_desktop_no_text_array_runtime_2026-12-22). */
+static double _rt_f64_from_bits(uint64_t u) { double d; __builtin_memcpy(&d, &u, 8); return d; }
+static uint64_t _rt_f64_bits(double d) { uint64_t u; __builtin_memcpy(&u, &d, 8); return u; }
+#define _RT_F64_INF _rt_f64_from_bits(0x7FF0000000000000ULL)
+#define _RT_F64_NAN _rt_f64_from_bits(0x7FF8000000000000ULL)
+
+double rt_math_min(double a, double b) { return a != a ? b : (b != b ? a : (a < b ? a : b)); }
+double rt_math_max(double a, double b) { return a != a ? b : (b != b ? a : (a > b ? a : b)); }
+
+/* Half away from zero, like C round(). Compares the fraction instead of adding
+ * 0.5, which would carry 0.49999999999999994 up to 1. */
+double rt_math_round(double x)
+{
+    if (!(x > -4503599627370496.0 && x < 4503599627370496.0)) return x; /* integral, inf or nan */
+    double t = (double)(int64_t)x;
+    double frac = x - t;
+    if (frac >= 0.5) return t + 1.0;
+    if (frac <= -0.5) return t - 1.0;
+    return t;
+}
+
+double rt_math_log(double x)
+{
+    if (x != x) return x;
+    if (x < 0.0) return _RT_F64_NAN;
+    if (x == 0.0) return -_RT_F64_INF;
+    if (x == _RT_F64_INF) return x;
+    int64_t e = 0;
+    if (x < 2.2250738585072014e-308) { x *= 18014398509481984.0; e = -54; } /* subnormal */
+    uint64_t u = _rt_f64_bits(x);
+    e += (int64_t)((u >> 52) & 0x7FF) - 1023;
+    double m = _rt_f64_from_bits((u & 0x000FFFFFFFFFFFFFULL) | 0x3FF0000000000000ULL);
+    if (m > 1.4142135623730951) { m *= 0.5; e++; }
+    /* log(m) = 2 atanh(t), |t| <= 0.172: 12 terms are below 1 ulp. */
+    double t = (m - 1.0) / (m + 1.0);
+    double t2 = t * t, sum = 0.0;
+    for (int n = 23; n >= 1; n -= 2) sum = sum * t2 + 1.0 / (double)n;
+    return 2.0 * t * sum + (double)e * 0.6931471805599453;
+}
+
+double rt_math_exp(double x)
+{
+    if (x != x) return x;
+    if (x > 709.782712893384) return _RT_F64_INF;
+    if (x < -745.1332191019412) return 0.0;
+    int64_t k = (int64_t)rt_math_round(x * 1.4426950408889634);
+    /* ln2 split so that k * hi is exact. */
+    double r = (x - (double)k * 6.93147180369123816490e-01) - (double)k * 1.90821492927058770002e-10;
+    double sum = 1.0;
+    for (int i = 14; i >= 1; i--) sum = 1.0 + sum * r / (double)i;
+    /* Two steps: 2^k alone leaves the normal range at both ends. */
+    int64_t h = k / 2;
+    sum *= _rt_f64_from_bits((uint64_t)(h + 1023) << 52);
+    return sum * _rt_f64_from_bits((uint64_t)(k - h + 1023) << 52);
+}
+
+double rt_math_pow(double base, double exponent)
+{
+    if (exponent == 0.0 || base == 1.0) return 1.0;
+    if (base != base || exponent != exponent) return _RT_F64_NAN;
+    /* |exponent| >= 2^53 is always an even integer (or inf). */
+    int small = exponent > -9007199254740992.0 && exponent < 9007199254740992.0;
+    int integral = !small || (double)(int64_t)exponent == exponent;
+    int odd = small && integral && ((int64_t)exponent & 1);
+    int negative = (int)(_rt_f64_bits(base) >> 63);
+    double mag = negative ? -base : base;
+    double r;
+    if (mag == 0.0) r = exponent > 0.0 ? 0.0 : _RT_F64_INF;
+    else if (negative && !integral && mag != _RT_F64_INF) return _RT_F64_NAN;
+    else if (mag == 1.0) r = 1.0;
+    else if (integral && exponent > -65.0 && exponent < 65.0) {
+        /* Exact for small integer powers; exp(log) would leave 2^3 != 8. */
+        int64_t n = (int64_t)exponent;
+        uint64_t left = (uint64_t)(n < 0 ? -n : n);
+        double b = mag;
+        r = 1.0;
+        while (left) { if (left & 1) r *= b; left >>= 1; if (left) b *= b; }
+        if (n < 0) r = 1.0 / r;
+    } else r = rt_math_exp(exponent * rt_math_log(mag));
+    return negative && odd ? -r : r;
+}
+
 S1(rt_math_sqrt)
 S1(rt_math_sin)
 S1(rt_math_cos)
@@ -14390,14 +14597,8 @@ S2(rt_math_atan2)
 S1(rt_math_abs)
 S1(rt_math_floor)
 S1(rt_math_ceil)
-S1(rt_math_round)
-S1(rt_math_log)
 S1(rt_math_log2)
 S1(rt_math_log10)
-S1(rt_math_exp)
-S2(rt_math_min)
-S2(rt_math_max)
-S2(rt_math_pow)
 S0(rt_math_random)
 S0(rt_math_pi)
 S0(rt_math_e)
@@ -18034,7 +18235,7 @@ RuntimeValue rt_string_new_literal(RuntimeValue data, RuntimeValue len_val)
 
 /* Forward decls: these live in sibling TUs / later in this file. Without
  * them the implicit declaration returns `int` and TRUNCATES the value. */
-extern RuntimeValue rt_value_float(RuntimeValue f_raw);  /* rt_extras.c */
+extern RuntimeValue rt_value_float(double f);  /* rt_extras.c */
 /* rt_time_now() used to be declared extern here as living in rt_extras.c,
  * but that file is never linked for x86_64 (llvm_native_link.spl:1980-2029),
  * so it bound to auto_stubs.c's weak nil stub. Replaced by the local
@@ -18140,7 +18341,7 @@ RuntimeValue rt_text_validate_utf8(RuntimeValue value)
 /* rt_string_to_float: parse a text as f64, nil when the whole string is not
  * a single number.
  * Hosted reference: src/runtime/runtime_native.c:2624 (strtod + "must have
- * consumed everything but trailing whitespace" + rt_value_float(bits)).
+ * consumed everything but trailing whitespace" + rt_value_float(result)).
  * There was NO freestanding definition, so it bound to the weak
  * nil-returning stub -- every CSS/layout float parse yielded nil, which the
  * Simple-side `?: 0.0` fallbacks turned into 0, so all parsed lengths,
@@ -18251,9 +18452,7 @@ RuntimeValue rt_string_to_float(RuntimeValue value)
     }
     if (neg) result = -result;
 
-    int64_t bits = 0;
-    __builtin_memcpy(&bits, &result, sizeof(bits));
-    return rt_value_float((RuntimeValue)bits);
+    return rt_value_float(result);
 }
 
 /* rt_u32s_from_raw: build a [u32] from `count` little-endian u32 words at a
