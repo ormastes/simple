@@ -50,7 +50,11 @@ function parseRootAttrs(rootAttrs) {
 
 // Runs inside the page (embedded with toString), so it must stay self-contained.
 function simpleDomRuntime() {
-    var KEY_ATTRS = ['id', 'data-target-id', 'data-widget-id', 'data-id', 'data-key', 'data-action', 'data-index'];
+    // Identity: two nodes with different values are different elements.
+    var ID_ATTRS = ['id', 'data-target-id', 'data-widget-id', 'data-id', 'data-key'];
+    // State that tells siblings apart in a reorder but may change on one element
+    // (a play button becomes a pause button).
+    var HINT_ATTRS = ['data-action', 'data-index'];
     var appliedRootAttrs = [];
     var colorProbe = null;
 
@@ -188,17 +192,26 @@ function simpleDomRuntime() {
         return node.nodeType === 1 && node.hasAttribute('data-simple-owned');
     }
 
+    function keyFrom(node, attrs) {
+        for (var i = 0; i < attrs.length; i++) {
+            var value = node.getAttribute(attrs[i]);
+            if (value) return node.nodeName + '|' + attrs[i] + '=' + value;
+        }
+        return '';
+    }
+
     function matchKey(node) {
         if (node.nodeType !== 1) return node.nodeName;
-        for (var i = 0; i < KEY_ATTRS.length; i++) {
-            var value = node.getAttribute(KEY_ATTRS[i]);
-            if (value) return node.nodeName + '|' + KEY_ATTRS[i] + '=' + value;
-        }
-        return node.nodeName;
+        return keyFrom(node, ID_ATTRS) || keyFrom(node, HINT_ATTRS) || node.nodeName;
     }
 
     function skipOwned(node) {
         while (node && owned(node)) node = node.nextSibling;
+        return node;
+    }
+
+    function skipOwnedBack(node) {
+        while (node && owned(node)) node = node.previousSibling;
         return node;
     }
 
@@ -224,9 +237,24 @@ function simpleDomRuntime() {
             var queue = queues.get(matchKey(node));
             return { node: node, old: queue && queue.length ? queue.shift() : null };
         });
-        queues.forEach(function(queue) {
-            queue.forEach(function(node) { current.removeChild(node); });
+        var left = new Set();
+        queues.forEach(function(queue) { queue.forEach(function(node) { left.add(node); }); });
+        // Second pass: a new element without a match takes the leftover old one that
+        // stands in its place, next to the same neighbour.
+        plan.forEach(function(step, i) {
+            if (step.old || step.node.nodeType !== 1 || keyFrom(step.node, ID_ATTRS)) return;
+            var before = i > 0 ? plan[i - 1].old : null;
+            var after = i + 1 < plan.length ? plan[i + 1].old : null;
+            var candidates = [
+                before ? skipOwned(before.nextSibling) : (i === 0 ? skipOwned(current.firstChild) : null),
+                after ? skipOwnedBack(after.previousSibling) : (i + 1 === plan.length ? skipOwnedBack(current.lastChild) : null)
+            ];
+            step.old = candidates.find(function(node) {
+                return node && left.has(node) && node.nodeName === step.node.nodeName && !keyFrom(node, ID_ATTRS);
+            }) || null;
+            left.delete(step.old);
         });
+        left.forEach(function(node) { current.removeChild(node); });
         var cursor = skipOwned(current.firstChild);
         plan.forEach(function(step) {
             var target = step.old || step.node;
