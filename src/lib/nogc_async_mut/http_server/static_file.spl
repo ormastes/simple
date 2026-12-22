@@ -28,7 +28,9 @@ use std.http_server.response.{
 use std.http_server.error.{HttpServerError}
 use std.http_server.compression.{compress_response_body, supported_encodings}
 use std.nogc_async_mut.http.accept_encoding.{negotiate_encoding}
-use std.nogc_async_mut.io.file_ops.{file_size, file_read_text, file_stat}
+use std.nogc_async_mut.io.file_ops.{file_size, file_stat}
+use std.common.encoding.external_text.{bytes_to_text_checked}
+use std.nogc_sync_mut.io_runtime.{file_read_bytes_at}
 use std.nogc_sync_mut.fs.host_path.{host_path_native}
 use std.nogc_sync_mut.sffi.fs.{file_canonicalize}
 use std.nogc_async_mut.io.dir_ops.{is_dir}
@@ -489,13 +491,15 @@ class StaticFileHandler:
         # For large files, use sendfile (body_file) — cannot be cached.
         var base_resp: HttpResponseData
         if size <= 65536:
-            val content = file_read_text(actual_path)
+            # Bytes, because a text read need not tell that a file is not text.
+            val raw = file_read_bytes_at(actual_path, 0, size) ?? []
+            val content = bytes_to_text_checked(raw).unwrap_or("")
             val accept = _get_header_ci(request.headers, "accept-encoding")
             base_resp = self.cache.serve_compressed_or_plain_variant(
                 content, mime, actual_path, accept, etag
             )
             if content.byte_len() != size:
-                # Not text (the text read yields ""): send the file's own bytes.
+                # Not text: send the file's own bytes.
                 base_resp = build_file_response(actual_path, mime, size)
         else:
             base_resp = build_file_response(actual_path, mime, size)

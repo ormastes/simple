@@ -67,7 +67,6 @@ use std.http_server.security_context.{dispatch_with_task_remote_security_context
 use std.async_host.task_identity.{allocate_scheduler_task_id, current_unified_task_key, enter_scheduler_task_id, exit_scheduler_task_id}
 use std.nogc_async_mut.io.tls.{TlsConfig}
 use std.nogc_async_mut.io.tls_handshake.{perform_server_handshake}
-use std.tls.certificate.{TlsCertificateChain, TlsPrivateKey}
 use std.nogc_async_mut.io.file_ops.{file_size}
 use std.nogc_async_mut.io.dir_ops.{is_dir}
 use std.http_server.static_file.{static_file_real_path}
@@ -104,6 +103,9 @@ pub(package) val OP_CLOSE_SENDFILE = 5
 # ============================================================================
 # Worker
 # ============================================================================
+
+# The TLS 1.2 handshake never completes, so every client would be cut off.
+pub(package) val TLS_NOT_AVAILABLE: text = "TLS is not available in this server; put a proxy that terminates TLS in front of it (doc/08_tracking/bug/async_http_tls_listener_incomplete_2026-12-22.md)"
 
 pub struct WorkerResourceSnapshot:
     """Read-only ownership counters exposed for lifecycle verification."""
@@ -181,6 +183,8 @@ pub class Worker:
         Returns:
             Initialized Worker or BindFailed error
         """
+        if config.tls_enabled:
+            return Err(HttpServerError.TlsError(TLS_NOT_AVAILABLE))
         val driver = IoDriver.new()
         val caps = driver.net_capabilities()
         val backend_summary = net_backend_summary(caps)
@@ -192,29 +196,6 @@ pub class Worker:
             ))
 
         tcp_backend_set_nonblocking(listen_fd, true)
-
-        # Build TLS config when TLS is enabled (no separate bind — reuse TCP listener fd)
-        var tls_cfg: TlsConfig? = None
-        if config.tls_enabled:
-            val chain_result = TlsCertificateChain.from_pem_file(config.tls_cert_path)
-            var chain: TlsCertificateChain
-            match chain_result:
-                Ok(c):
-                    chain = c
-                Err(msg):
-                    tcp_backend_close(listen_fd)
-                    driver.close()
-                    return Err(HttpServerError.TlsError("Worker {worker_id}: certificate load failed: {msg}"))
-            val key_result = TlsPrivateKey.from_pem_file(config.tls_key_path)
-            var key: TlsPrivateKey
-            match key_result:
-                Ok(k):
-                    key = k
-                Err(msg):
-                    tcp_backend_close(listen_fd)
-                    driver.close()
-                    return Err(HttpServerError.TlsError("Worker {worker_id}: private key load failed: {msg}"))
-            tls_cfg = TlsConfig.server(chain, key)
 
         Ok(Worker(
             worker_id: worker_id,
@@ -240,7 +221,7 @@ pub class Worker:
             accept_op_id: 0,
             static_file_sendfile_count: 0,
             static_file_fallback_count: 0,
-            tls_config: tls_cfg,
+            tls_config: None,
             tls_sessions: {},
             tls_rx_streams: {},
             async_job_by_fd: {},
