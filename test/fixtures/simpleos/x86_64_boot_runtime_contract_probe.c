@@ -300,6 +300,33 @@ static void array_free_case(void)
     rt_array_free(NIL_VALUE);
     rt_array_free(text("not an array"));
     want("neighbour survives", (uint64_t)rt_index_get(keep, TAG_INT(0)), (uint64_t)TAG_INT(7));
+
+    /* A stale pointer whose memory was handed out again must not free part of
+     * the new owner. The new array holds a copy of a real array header exactly
+     * where the stale pointer points; only the allocator can tell it apart. */
+    RV low = rt_array_new(TAG_INT(16));
+    RV stale = rt_array_new(TAG_INT(16));
+    RV top = rt_array_new(TAG_INT(16)); /* keeps the freed pair inside the heap */
+    uint64_t header[4];
+    for (int i = 0; i < 4; i++) header[i] = ((uint64_t *)((uint64_t)stale & ~7UL))[i];
+    rt_array_free(low);
+    rt_array_free(stale);
+    RV owner = rt_array_new(TAG_INT(40)); /* reuses the coalesced pair */
+    want("freed pair is reused", (uint64_t)owner, (uint64_t)low);
+    for (int i = 0; i < 40; i++) rt_array_push(owner, TAG_INT(i));
+    for (int i = 0; i < 4; i++) ((uint64_t *)((uint64_t)stale & ~7UL))[i] = header[i];
+    uint64_t before = ((uint64_t *)((uint64_t)stale & ~7UL))[0];
+    rt_array_free(stale);
+    want("stale release leaves the new owner alone", ((uint64_t *)((uint64_t)stale & ~7UL))[0], before);
+    rt_array_free(top);
+
+    /* A static object, inside or outside the kernel image, is never released. */
+    static uint64_t fixed[16] __attribute__((aligned(16)));
+    for (int i = 0; i < 4; i++) fixed[i] = header[i];
+    rt_array_free((RV)((uint64_t)fixed | 1UL));
+    want("static array is left alone", fixed[0], header[0]);
+    /* Heap-tagged garbage must be refused without reading it: this faults. */
+    rt_array_free((RV)0x7ffffffff001UL);
 }
 
 static int report(const char *name)

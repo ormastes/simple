@@ -10272,19 +10272,43 @@ RuntimeValue rt_array_new(RuntimeValue cap_val)
     return ENCODE_PTR(a);
 }
 
+/* Is `p` the payload of a live heap block that holds at least `min` bytes?
+ * The hosted runtime asks its live-object registry; here the block's boundary
+ * tags answer: both physical neighbours have to agree that a live block starts
+ * exactly there. Nothing is read before the address is known to be inside the
+ * used heap, so static objects, freed blocks, addresses inside a later owner
+ * and garbage words are all refused. */
+static int simpleos_heap_block_live(const void *p, size_t min)
+{
+    uintptr_t base = (uintptr_t)_heap, end = base + _heap_off, at = (uintptr_t)p;
+    if (at < base + sizeof(SimpleosHeapBlock) || at >= end || ((at - base) & 15)) return 0;
+    const SimpleosHeapBlock *block = (const SimpleosHeapBlock *)at - 1;
+    uintptr_t start = (uintptr_t)block;
+    size_t span = simpleos_reclaim_span(block);
+    if ((block->span_flags & 15) != SIMPLEOS_HEAP_LIVE ||
+        span < sizeof(SimpleosHeapBlock) + min || span > end - start) return 0;
+    if (start + span == end) {
+        if (_heap_state.last != block) return 0;
+    } else if (((const SimpleosHeapBlock *)(start + span))->previous != block) return 0;
+    uintptr_t before = (uintptr_t)block->previous;
+    if (!before) return start == base;
+    return before >= base && before < start && ((before - base) & 15) == 0 &&
+           before + simpleos_reclaim_span((const SimpleosHeapBlock *)before) == start;
+}
+
 /* rt_array_free: release an array its caller holds alone (Simple:
  * heap_release_sole_*). Without a definition the kernel linked a weak
  * "return 0" stub, so every full-frame scratch buffer leaked. Shallow, like the
- * hosted runtime; anything that is not a live heap array is left alone. The
- * type byte is cleared first, so a second release is ignored. */
+ * hosted runtime, and like it refuses anything that is not a live array: text,
+ * static objects, an array already released. It cannot see a second holder. */
 void rt_array_free(RuntimeValue arr)
 {
-    RuntimeArray *a = runtime_array_from_abi(arr);
-    if (!a || (char *)a < _heap || (char *)a >= _heap + _heap_off) return;
+    if (!IS_HEAP(arr)) return;
+    RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
+    if (!simpleos_heap_block_live(a, sizeof(*a)) || a->hdr.object_type != HEAP_ARRAY) return;
     RuntimeValue *items = runtime_array_items(a);
     a->hdr.object_type = 0;
-    if (items != runtime_array_inline_items(a) &&
-        (char *)items >= _heap && (char *)items < _heap + _heap_off) free(items);
+    if (items != runtime_array_inline_items(a) && simpleos_heap_block_live(items, 1)) free(items);
     free(a);
 }
 
