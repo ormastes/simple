@@ -1,0 +1,70 @@
+# @tag: unit, engine2d, font
+# @cover src/lib/gc_async_mut/gpu/engine2d/draw_ir_adv.spl 5%
+"""A child engine that borrows its parent's font renderer.
+
+A translucent window that samples what is behind it is drawn by a child engine,
+and on a CPU target the child uses the parent's font renderer. Here the parent
+draws a line at weight 400, the child one at 700, the parent one at 400 again.
+Each line must be the same picture as when a fresh engine draws it alone.
+"""
+
+use std.spec.*
+use common.ui.draw_ir.{DRAW_IR_BACKEND_CPU, DrawIrBatch, DrawIrCommand, draw_ir_batch, draw_ir_box_with_style, draw_ir_composition, draw_ir_embedding_config, draw_ir_rect_bounds, draw_ir_style_prop, draw_ir_text_resolved_font}
+use common.ui.font_weight_request.{font_weight_request}
+use std.gc_async_mut.gpu.engine2d.draw_ir_adv.{engine2d_draw_ir_adv_composition}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.nogc_sync_mut.ui.window_scene_draw_ir_font.{wm_resolve_font_metrics}
+
+fn _line(id: text, weight: i32) -> DrawIrCommand:
+    val m = wm_resolve_font_metrics(font_weight_request("Nunito", weight), "Settings", 24, "en")
+    draw_ir_text_resolved_font(id, 10, 8, "Settings", 0xFF101010u32, m.family, m.identity, m.advances, m.width, m.line_height, 24)
+
+# The line at `slot` (0, 1, 2), each 50 px high. A translucent one gets a box
+# that samples its background, which is what makes a child engine necessary.
+fn _batch(slot: i32, weight: i32, translucent: bool) -> DrawIrBatch:
+    var commands: [DrawIrCommand] = []
+    if translucent:
+        val b = draw_ir_rect_bounds(0, 0, 240, 50)
+        commands.push(draw_ir_box_with_style("pane-{slot}", 0, 0, 240, 50, 0x40FFFFFFu32, b, b, b, b, [
+            draw_ir_style_prop("backdrop-filter", "blur(0px) saturate(100%)"),
+            draw_ir_style_prop("backdrop-filter-realized-blur-radius-px", "0"),
+            draw_ir_style_prop("backdrop-filter-realized-saturation-milli", "1000"),
+            draw_ir_style_prop("backdrop-filter-capability", "engine2d-cpu-composited-material-v1")
+        ]))
+    commands.push(_line("line-{slot}", weight))
+    val opacity = if translucent: 930 else: 1000
+    draw_ir_batch("b{slot}", DRAW_IR_BACKEND_CPU, draw_ir_embedding_config("s{slot}", "s{slot}", 0, slot * 50, 240, 50, slot, opacity, true), commands)
+
+fn _paint(batches: [DrawIrBatch]) -> [u32]:
+    var engine = Engine2D.create_with_backend(240, 150, "software")
+    engine.clear(0xFFE0E4EAu32)
+    val result = engine2d_draw_ir_adv_composition(engine, draw_ir_composition("font-weights", "240x150", DRAW_IR_BACKEND_CPU, batches), false)
+    print "rendered={result.rendered_command_count} skipped={result.skipped_command_count} panes={result.cpu_composited_material_count} font={result.font_identity}"
+    engine.shutdown()
+    result.pixels
+
+fn _same_rows(a: [u32], from_a: i32, b: [u32], from_b: i32) -> i64:
+    """Differing pixels between two 50-row bands."""
+    var different: i64 = 0
+    var i = 0
+    while i < 240 * 50:
+        if a[from_a * 240 + i] != b[from_b * 240 + i]:
+            different = different + 1
+        i = i + 1
+    different
+
+describe "font renderer lent to a child engine":
+    it "draws 400, 700 and 400 as separate renderers do":
+        val together = _paint([_batch(0, 400, false), _batch(1, 700, true), _batch(2, 400, false)])
+        val first = _paint([_batch(0, 400, false)])
+        val second = _paint([_batch(1, 700, true)])
+        val third = _paint([_batch(2, 400, false)])
+        expect(_same_rows(together, 0, first, 0)).to_equal(0)
+        expect(_same_rows(together, 50, second, 50)).to_equal(0)
+        expect(_same_rows(together, 100, third, 100)).to_equal(0)
+
+    it "keeps the two weights apart in the child":
+        val bold = _paint([_batch(0, 400, false), _batch(1, 700, true)])
+        val normal = _paint([_batch(0, 400, false), _batch(1, 400, true)])
+        expect(_same_rows(bold, 0, normal, 0)).to_equal(0)
+        expect(_same_rows(bold, 50, normal, 50) > 100).to_be(true)
