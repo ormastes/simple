@@ -85,3 +85,11 @@ research
 - The earlier native host window manager spec run (13 of 13) lost its logs and must be repeated before it counts.
 - RW-8: glass 16/16 and memo 12/12 native; exact against the safe version. CPU frame at 1024x720 glass: 12-13 ms with a still backdrop, 199-242 ms with a changing one. Not yet run inside the real renderer.
 - RW-4: linear() 10/10 native. RW-5: coverage 31/32, one curved-edge pixel under investigation with the limit kept at 1. RW-2/3: value tests 13/14, last fix rebuilding.
+
+### 2026-12-22 21:40 - owner approvals, compiler fault, start of step 3
+
+- Owner answer: "yes to 1, 2 and 3". (1) Frozen paths src/os, examples/09_embedded/simple_os and src/app/browser may change on release/1.0.0 for this theme work, with the Allow-Frozen-Legacy-Update trailer and a forward-port. (2) Up to 3 more SimpleOS boots after the six used. (3) Typed review of the 16 CUDA/oneAPI facade functions: unavailable-only definitions, both audits updated in the same change. This replaces the "not answered" notes above.
+- Owner also wrote "seems good enough can go next step": step 3 started. The final theme commit and the full gallery comparison are still open, so no claim of superiority yet.
+- rc.71 compiles `X = X + y` wrongly in three forms (module variable, f64 field, integer array element with a variable index). The third one shifts layout boxes. Test builds use an uncommitted local rewrite to `+=`. The source on release/1.0.0 no longer has the faulty compiler step.
+- RW-13 first native run: 28 of 32 tests passed. One failure was a test error; three have no known cause yet. Cycle 2 of 6.
+- No renderer pixel result from a native build yet.
