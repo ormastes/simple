@@ -1,7 +1,7 @@
 # UISession.dispatch costs ~11 ms per pointer event, over a frame for hover
 
 - **Date:** 2026-12-21
-- **Status:** OPEN (mitigated 2026-12-22: hover and `up` under 8 ms; `down` ~36-43 -> 8.2-9.7 ms, at the target line, see "Remaining")
+- **Status:** OPEN (mitigated 2026-12-22: `up` under 8 ms, hover at the line; `down` 35-45 -> 8.2-11.2 ms, still over, see "Remaining")
 - **Severity:** Medium. Host WM hover/wheel now reach window content, and each one pays a full `UISession.dispatch`.
 - **Area:** `src/lib/nogc_sync_mut/ui/session.spl` (`dispatch`, `dispatch_to_surface`), caller `src/app/ui.web/wm_bridge.spl` (`deliver_host_wm_content_pointer`)
 
@@ -96,14 +96,14 @@ bump the revision; `get_props` == `get_prop`).
 ## Down/up (2026-12-22, second step)
 
 Click cycle `move` -> `down` -> `up` on the body of a Headless window, 200
-cycles per run, base and new alternated 6 times on a loaded host (raw ranges;
-the host slowed by ~15% between the first and last runs):
+cycles per run, base and new alternated 9 times on a loaded host (raw ranges;
+absolute times drift with host load, the new/base ratio for `down` is 0.21-0.25):
 
 | path | base | this change |
 |---|---|---|
-| host loop `down` | 35.5-42.9 ms | 8.2-9.7 ms |
-| host loop `up` | 10.4-12.7 ms | 5.8-6.6 ms |
-| host loop `move` (first hover after a click) | 11.3-13.8 ms | 7.0-8.1 ms |
+| host loop `down` | 35.5-45.4 ms | 8.2-11.2 ms |
+| host loop `up` | 10.4-13.5 ms | 5.8-7.7 ms |
+| host loop `move` (first hover after a click) | 11.3-14.4 ms | 7.0-9.5 ms |
 | `update_state(down)` / `(up)` | 8.0-9.6 / 5.1-6.3 ms | 2.1-2.5 / 1.3-1.5 ms |
 
 - `down` was mostly not layout. `host_taskbar_runtime_focus` rebuilt and
@@ -125,7 +125,7 @@ and the covered-titlebar case in `window_scene_content_hit_migration_spec.spl`.
 
 ## Remaining
 
-- `down` is at the 8 ms line, not clearly under it. Largest pieces left:
+- `down` is still over the 8 ms target (best run 8.2 ms). Largest pieces left:
   the per-event scene rebuild below, `update_state` (~2 ms) and the focus
   command (~0.8 ms).
 - `_host_wm_scene_from_session` (~1.9 ms) and `UISession.dispatch_to_surface`
