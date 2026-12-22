@@ -5,6 +5,16 @@ use std.common.media.mov_video.{mov_read_video_sample_bounded}
 use std.common.media.core.{ResourceBudget}
 use std.common.video.prores_frame.{prores_decode_progressive_422_frame}
 
+use std.common.video.dnxhr_sq.{decode_dnxhr_sq_frame}
+
+fn uniform_plane(samples: [u8], expected_count: i64, expected_value: u8) -> bool:
+    if samples.len() != expected_count:
+        return false
+    for sample in samples:
+        if sample != expected_value:
+            return false
+    true
+
 describe "MOV video sample selection":
     it "decodes the second ProRes sample at its independent track timestamp":
         val data = file_read_bytes("test/fixtures/media/mov/two_frames.mov")
@@ -38,3 +48,20 @@ describe "MOV video sample selection":
         for b in [0u8,0u8,0u8,8u8,109u8,111u8,111u8,102u8]:
             data.push(b)
         expect(mov_read_video_sample_bounded(data,0,ResourceBudget.default_budget()).is_err()).to_equal(true)
+
+    it "selects the second DNxHR SQ sample and reconstructs all visible 422 pixels":
+        val data = file_read_bytes("test/fixtures/media/mov/two_frames_sq.mov")
+        val budget = ResourceBudget.default_budget()
+        val sample = mov_read_video_sample_bounded(data,1,budget).unwrap()
+        expect(sample.codec_tag).to_equal("AVdh")
+        expect(sample.width).to_equal(258)
+        expect(sample.height).to_equal(130)
+        expect(sample.timescale).to_equal(12288)
+        expect(sample.decode_ticks).to_equal(512)
+        expect(sample.duration_ticks).to_equal(512)
+        val frame = decode_dnxhr_sq_frame(sample.packet,budget).unwrap()
+        expect(frame.width).to_equal(sample.width)
+        expect(frame.height).to_equal(sample.height)
+        expect(uniform_plane(frame.y_plane,33540,160u8)).to_equal(true)
+        expect(uniform_plane(frame.u_plane,16770,192u8)).to_equal(true)
+        expect(uniform_plane(frame.v_plane,16770,64u8)).to_equal(true)
