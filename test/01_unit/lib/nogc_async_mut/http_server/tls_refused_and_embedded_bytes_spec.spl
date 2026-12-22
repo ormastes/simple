@@ -3,22 +3,43 @@ file that is not text as it is."""
 
 use std.spec
 use std.http_server.embedded.{EmbeddedHttpServer, _embedded_write_all_bytes}
-use std.http_server.server.{HttpServer}
-use std.http_server.types.{HttpRequestData, default_server_config}
+use std.http_server.connection.{Connection}
+use std.http_server.handler.{HandlerRegistry}
+use std.http_server.router.{AsyncRouter}
+use std.http_server.server.{HttpServer, build_default_pipeline}
+use std.http_server.worker_owner.{Worker}
+use std.concurrent.channel.{channel_new}
+use std.http_server.types.{HttpRequestData, ServerConfig, default_server_config}
+use std.common.text_bytes.{bytes_to_text}
 use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
 use std.nogc_sync_mut.io_runtime.{dir_create_all, file_write_bytes}
 
 val DIR = "build/test_embedded_bytes"
 val IMAGE = [137u8, 80u8, 0u8, 255u8, 10u8]
 
+fn tls_config() -> ServerConfig:
+    var config = default_server_config()
+    config.listen_addr = "127.0.0.1:18978"
+    config.worker_count = 1
+    config.tls_enabled = true
+    config.tls_cert_path = "test/fixtures/crypto/x25519mlkem768/localhost_ed25519_cert.pem"
+    config.tls_key_path = "test/fixtures/crypto/x25519mlkem768/localhost_ed25519_key.pem"
+    config
+
 describe "a server configured for TLS":
+    it "is refused by a worker, too, and keeps no port":
+        val config = tls_config()
+        match Worker.create(0, config, AsyncRouter.new([]), build_default_pipeline(), HandlerRegistry.new(), channel_new(), None):
+            Ok(worker):
+                worker.abort_start()
+                expect("worker").to_equal("refused")
+            Err(error): expect("{error}").to_contain("TLS is not available")
+        match TcpListener.bind(config.listen_addr):
+            Ok(listener): listener.close()
+            Err(_): expect("port").to_equal("free")
+
     it "refuses to start and names the record":
-        var config = default_server_config()
-        config.listen_addr = "127.0.0.1:18978"
-        config.worker_count = 1
-        config.tls_enabled = true
-        config.tls_cert_path = "test/fixtures/crypto/x25519mlkem768/localhost_ed25519_cert.pem"
-        config.tls_key_path = "test/fixtures/crypto/x25519mlkem768/localhost_ed25519_key.pem"
+        val config = tls_config()
         var server = HttpServer.new(config)
         match server.start():
             Ok(_): expect("start").to_equal("refused")
@@ -41,7 +62,26 @@ describe "the embedded server":
         expect(image.status).to_equal(200)
         expect(image.body_bytes).to_equal(IMAGE)
         request.path = "/a.txt"
-        expect(server._dispatch_request(request).body).to_equal("plain")
+        expect(server._dispatch_request(request).body_bytes).to_equal("plain".bytes())
+
+    it "answers HEAD like GET without the body, and a directory with 404":
+        dir_create_all("{DIR}/sub.png")
+        file_write_bytes("{DIR}/a.png", IMAGE)
+        file_write_bytes("{DIR}/empty.txt", [])
+        var server = EmbeddedHttpServer.new("127.0.0.1:18979")
+        server.set_static_root(DIR)
+        server.add_memory_file("/memory.txt", "text/plain", "12345")
+        for asked in [("GET", "/sub.png", "404", ""), ("GET", "/empty.txt", "200", "Content-Length: 0"), ("HEAD", "/a.png", "200", "Content-Length: 5"),
+                ("HEAD", "/memory.txt", "200", "Content-Length: 5"), ("HEAD", "/absent", "404", ""), ("HEAD", "/sub.png", "404", "")]:
+            var connection = Connection.new(1, "127.0.0.1", 0)
+            val read = connection.on_data_received("{asked.0} {asked.1} HTTP/1.1\r\nHost: a\r\n\r\n", 0)
+            val response = server._dispatch_request(connection.request.unwrap())
+            expect("{asked.0} {asked.1} {response.status}").to_equal("{asked.0} {asked.1} {asked.2}")
+            connection.set_response_bytes(response, 5)
+            val wire = bytes_to_text(connection.get_response_bytes_buf())
+            expect(wire).to_contain(asked.3)
+            if asked.0 == "HEAD":
+                expect(wire).to_end_with("\r\n\r\n")
 
     it "writes every byte, in windows":
         var data: [u8] = []
