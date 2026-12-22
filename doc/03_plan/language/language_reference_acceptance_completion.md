@@ -1939,6 +1939,26 @@ On Linux the admitted worker also needs its owned writable cgroup-v2 parent for 
 reports blocked with zero executions when those inputs are missing. The direct checker output
 remains diagnostic evidence until the matching BuildRunner job and artifacts also verify.
 
+#### Hosted offline queue controls
+
+The protected [Typed Queue Offline Controls job](https://github.com/ormastes/simple/actions/runs/50943024179/job/157263567562)
+passed on `3c3f953b45dad819c1844d347fabcb574b505c56` with Ubuntu 24.04
+and Node.js 20.20.2. It checked synthetic fixture generation and diagnostics,
+344 lane and receipt controls, 11 managed-adapter controls, and 47 intake
+and handoff controls. The managed API test includes the missing and mismatched
+firmware-provider receipts introduced in [#19371](https://github.com/ormastes/simple/pull/19371).
+
+Dispatch those stock controls on the current protected release revision with:
+
+```sh
+gh workflow run whole-test-lanes.yml --repo ormastes/simple --ref release/1.0.0 \
+  -f lanes=typed-queue-controls -f mode=interpreter
+```
+
+The workflow skips the Phase 4 resolver and the execution lanes in this mode.
+The passing job verifies the harness and receipt checks. Actual interpreted
+and native typed queue execution still require admitted tools.
+
 ## Order and completion
 
 | Wave | Owners and exit evidence |
