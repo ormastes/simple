@@ -38,7 +38,16 @@ use std.nogc_sync_mut.io.process_governor.{
     spl_thread_cpu_count
 }
 use std.nogc_sync_mut.sffi.math.{random_i64_raw}
-use std.nogc_sync_mut.io.thread.{thread_native_current_id}
+use std.nogc_sync_mut.sffi.tcp.{
+    io_tcp_socket_create, io_tcp_bind, io_tcp_bind_fd, io_tcp_listen,
+    io_tcp_accept, io_tcp_accept_timeout, io_tcp_connect, io_tcp_connect_timeout,
+    io_tcp_read, io_tcp_read_line, io_tcp_drain_line, io_tcp_write,
+    io_tcp_write_text, io_tcp_flush, io_tcp_probe_peer, io_tcp_close,
+    io_tcp_local_addr, io_tcp_peer_addr, io_tcp_set_nodelay,
+    io_tcp_set_nonblocking, io_tcp_set_reuseaddr, io_tcp_set_reuseport,
+    io_tcp_set_read_timeout, io_tcp_set_write_timeout, io_tcp_shutdown
+}
+use std.nogc_sync_mut.io.thread.{thread_native_current_id, thread_native_yield}
 use std.nogc_sync_mut.io.stderr_ops.{stderr_write, stderr_flush}
 use std.nogc_sync_mut.sffi.diag.{stdin_read_byte as diag_stdin_read_byte, stdin_read_char_raw as diag_stdin_read_char}
 use std.nogc_async_mut.io.time_ops.{time_sample_unix_micros_or_failure, time_sample_monotonic_nanos_or_failure, time_now_micros}
@@ -1386,58 +1395,52 @@ fn interpreter_fs_env_abi(name: text, args: [Value]) -> Result<Value, BackendErr
             case _: return Some(Err(BackendError.type_error("rt_env_set requires string key", None)))
     None
 
-@unsafe(reason: "raw runtime ABI for rt_io_tcp_socket_create; -1 on failure", capabilities: [ffi])
-extern fn rt_io_tcp_socket_create(family: i64) -> i64
-@unsafe(reason: "raw runtime ABI for rt_io_tcp_bind; -1 on failure", capabilities: [ffi])
-extern fn rt_io_tcp_bind(addr: text) -> i64
-@unsafe(reason: "raw runtime ABI for rt_io_tcp_bind_fd; false on failure", capabilities: [ffi])
-extern fn rt_io_tcp_bind_fd(fd: i64, addr: text) -> bool
-@unsafe(reason: "raw runtime ABI for rt_io_tcp_listen; false on failure", capabilities: [ffi])
-extern fn rt_io_tcp_listen(fd: i64, backlog: i64) -> bool
-@unsafe(reason: "raw runtime ABI for rt_io_tcp_accept; -1 on failure", capabilities: [ffi])
-extern fn rt_io_tcp_accept(fd: i64) -> i64
-@unsafe(reason: "raw runtime ABI for rt_io_tcp_accept_timeout; -1 on timeout or failure", capabilities: [ffi])
-extern fn rt_io_tcp_accept_timeout(fd: i64, ms: i64) -> i64
-@unsafe(reason: "raw runtime ABI for rt_io_tcp_connect; -1 on failure", capabilities: [ffi])
-extern fn rt_io_tcp_connect(addr: text) -> i64
-@unsafe(reason: "raw runtime ABI for rt_io_tcp_connect_timeout; -1 on timeout or failure", capabilities: [ffi])
-extern fn rt_io_tcp_connect_timeout(addr: text, ms: i64) -> i64
-@unsafe(reason: "raw runtime ABI for rt_io_tcp_read; nil on failure", capabilities: [ffi])
-extern fn rt_io_tcp_read(fd: i64, size: i64) -> [u8]?
-@unsafe(reason: "raw runtime ABI for rt_io_tcp_read_line; nil on EOF or failure", capabilities: [ffi])
-extern fn rt_io_tcp_read_line(fd: i64) -> text?
-@unsafe(reason: "raw TCP line-drain ABI; contract: -1 when nothing could be drained", capabilities: [ffi])
-extern fn rt_io_tcp_drain_line(fd: i64) -> i64
-@unsafe(reason: "raw runtime ABI for rt_io_tcp_write; -1 on failure", capabilities: [ffi])
-extern fn rt_io_tcp_write(fd: i64, data: [u8]) -> i64
-@unsafe(reason: "raw runtime ABI for rt_io_tcp_write_text; -1 on failure", capabilities: [ffi])
-extern fn rt_io_tcp_write_text(fd: i64, data: text) -> i64
-@unsafe(reason: "raw runtime ABI for rt_io_tcp_flush; false on failure", capabilities: [ffi])
-extern fn rt_io_tcp_flush(fd: i64) -> bool
-@unsafe(reason: "non-consuming TCP peer liveness probe ABI; 0=Alive 1=Closed 2=DataPending 3=Unsupported", capabilities: [ffi])
-extern fn rt_io_tcp_probe_peer(fd: i64) -> i64
-@unsafe(reason: "raw runtime ABI for rt_io_tcp_close; false on failure", capabilities: [ffi])
-extern fn rt_io_tcp_close(fd: i64) -> bool
-@unsafe(reason: "raw runtime ABI for rt_io_tcp_local_addr; nil on failure", capabilities: [ffi])
-extern fn rt_io_tcp_local_addr(fd: i64) -> text?
-@unsafe(reason: "raw runtime ABI for rt_io_tcp_peer_addr; nil on failure", capabilities: [ffi])
-extern fn rt_io_tcp_peer_addr(fd: i64) -> text?
-@unsafe(reason: "raw runtime ABI for rt_io_tcp_set_nodelay; false on failure", capabilities: [ffi])
-extern fn rt_io_tcp_set_nodelay(fd: i64, enabled: bool) -> bool
-@unsafe(reason: "raw runtime ABI for rt_io_tcp_set_nonblocking; false on failure", capabilities: [ffi])
-extern fn rt_io_tcp_set_nonblocking(fd: i64, enabled: bool) -> bool
-@unsafe(reason: "raw runtime ABI for rt_io_tcp_set_reuseaddr; false on failure", capabilities: [ffi])
-extern fn rt_io_tcp_set_reuseaddr(fd: i64, enabled: bool) -> bool
-@unsafe(reason: "raw runtime ABI for rt_io_tcp_set_reuseport; false on failure", capabilities: [ffi])
-extern fn rt_io_tcp_set_reuseport(fd: i64, enabled: bool) -> bool
-@unsafe(reason: "raw runtime ABI for rt_io_tcp_set_read_timeout; false on failure", capabilities: [ffi])
-extern fn rt_io_tcp_set_read_timeout(fd: i64, ms: i64) -> bool
-@unsafe(reason: "raw runtime ABI for rt_io_tcp_set_write_timeout; false on failure", capabilities: [ffi])
-extern fn rt_io_tcp_set_write_timeout(fd: i64, ms: i64) -> bool
-@unsafe(reason: "raw runtime ABI for rt_io_tcp_shutdown; false on failure", capabilities: [ffi])
-extern fn rt_io_tcp_shutdown(fd: i64, how: i64) -> bool
-@unsafe(reason: "raw scheduler yield ABI", capabilities: [ffi])
-extern fn rt_thread_yield()
+# Monotonic, non-reused TCP socket handle table for interpreted programs.
+# Raw OS / host-runtime descriptors are never returned to interpreted code and
+# unowned descriptors (such as 0/1/2, stale handles, or 64-bit truncated values
+# like `(1 << 32) + 1`) are never forwarded to socket syscalls or `close(2)`.
+val INTERP_TCP_HANDLE_BASE: i64 = 6291456
+val INTERP_TCP_TIMEOUT_MAX_MS: i64 = 2147483647
+var _interp_tcp_os_fds: [i64] = []
+var _interp_tcp_open_flags: [bool] = []
+
+fn _interp_tcp_alloc_handle(os_fd: i64) -> i64:
+    if os_fd < 0:
+        return -1
+    val handle = INTERP_TCP_HANDLE_BASE + _interp_tcp_os_fds.len()
+    _interp_tcp_os_fds.push(os_fd)
+    _interp_tcp_open_flags.push(true)
+    handle
+
+fn _interp_tcp_slot(handle: i64) -> i64:
+    val idx = handle - INTERP_TCP_HANDLE_BASE
+    if idx < 0 or idx >= _interp_tcp_open_flags.len():
+        return -1
+    if not _interp_tcp_open_flags[idx]:
+        return -1
+    idx
+
+fn _interp_tcp_live_fd(handle: i64) -> i64:
+    val idx = _interp_tcp_slot(handle)
+    if idx < 0:
+        return -1
+    _interp_tcp_os_fds[idx]
+
+fn _interp_tcp_close_handle(handle: i64) -> bool:
+    val idx = _interp_tcp_slot(handle)
+    if idx < 0:
+        return false
+    val os_fd = _interp_tcp_os_fds[idx]
+    _interp_tcp_open_flags[idx] = false
+    _interp_tcp_os_fds[idx] = -1
+    io_tcp_close(os_fd)
+
+fn _interp_tcp_clamp_timeout_ms(timeout_ms: i64) -> i64:
+    if timeout_ms <= 0:
+        return 0
+    if timeout_ms > INTERP_TCP_TIMEOUT_MAX_MS:
+        return INTERP_TCP_TIMEOUT_MAX_MS
+    timeout_ms
 
 fn _interp_tcp_valid_port(port_str: text) -> bool:
     val n = port_str.byte_len()
@@ -1555,9 +1558,7 @@ fn interpreter_tcp_abi(name: text, args: [Value], optional_return: bool) -> Resu
             case Err(e): return Some(Err(e))
         if family != 0 and family != 1:
             return Some(Ok(Value.Int(-1)))
-        val sock_fd = unsafe(capabilities: [ffi]):
-            rt_io_tcp_socket_create(family)
-        return Some(Ok(Value.Int(sock_fd)))
+        return Some(Ok(Value.Int(_interp_tcp_alloc_handle(io_tcp_socket_create(family)))))
     if name == "rt_io_tcp_bind" or name == "rt_io_tcp_connect":
         if args.len() != 1:
             return Some(Err(BackendError.runtime_error(name + " takes one argument", None)))
@@ -1567,12 +1568,8 @@ fn interpreter_tcp_abi(name: text, args: [Value], optional_return: bool) -> Resu
         if not _interp_tcp_valid_socket_addr(addr):
             return Some(Ok(Value.Int(-1)))
         if name == "rt_io_tcp_bind":
-            val bound_fd = unsafe(capabilities: [ffi]):
-                rt_io_tcp_bind(addr + "")
-            return Some(Ok(Value.Int(bound_fd)))
-        val conn_fd = unsafe(capabilities: [ffi]):
-            rt_io_tcp_connect(addr + "")
-        return Some(Ok(Value.Int(conn_fd)))
+            return Some(Ok(Value.Int(_interp_tcp_alloc_handle(io_tcp_bind(addr + "")))))
+        return Some(Ok(Value.Int(_interp_tcp_alloc_handle(io_tcp_connect(addr + "")))))
     if name == "rt_io_tcp_connect_timeout":
         if args.len() != 2:
             return Some(Err(BackendError.runtime_error("rt_io_tcp_connect_timeout takes two arguments", None)))
@@ -1584,84 +1581,72 @@ fn interpreter_tcp_abi(name: text, args: [Value], optional_return: bool) -> Resu
             case Err(e): return Some(Err(e))
         if timeout_ms <= 0 or not _interp_tcp_valid_socket_addr(addr):
             return Some(Ok(Value.Int(-1)))
-        val conn_fd = unsafe(capabilities: [ffi]):
-            rt_io_tcp_connect_timeout(addr + "", timeout_ms)
-        return Some(Ok(Value.Int(conn_fd)))
+        val bounded_ms = _interp_tcp_clamp_timeout_ms(timeout_ms)
+        return Some(Ok(Value.Int(_interp_tcp_alloc_handle(io_tcp_connect_timeout(addr + "", bounded_ms)))))
     if name == "rt_io_tcp_bind_fd":
         if args.len() != 2:
             return Some(Err(BackendError.runtime_error("rt_io_tcp_bind_fd takes two arguments", None)))
-        val fd = match _io_rt_int(name, args, 0):
+        val handle = match _io_rt_int(name, args, 0):
             case Ok(v): v
             case Err(e): return Some(Err(e))
         val addr = match _io_rt_text(name, args, 1):
             case Ok(s): s
             case Err(e): return Some(Err(e))
-        if fd < 0 or not _interp_tcp_valid_socket_addr(addr):
+        val os_fd = _interp_tcp_live_fd(handle)
+        if os_fd < 0 or not _interp_tcp_valid_socket_addr(addr):
             return Some(Ok(Value.Bool(false)))
-        val ok = unsafe(capabilities: [ffi]):
-            rt_io_tcp_bind_fd(fd, addr + "")
-        return Some(Ok(Value.Bool(ok)))
+        return Some(Ok(Value.Bool(io_tcp_bind_fd(os_fd, addr + ""))))
     if name == "rt_io_tcp_listen":
         if args.len() != 2:
             return Some(Err(BackendError.runtime_error("rt_io_tcp_listen takes two arguments", None)))
-        val fd = match _io_rt_int(name, args, 0):
+        val handle = match _io_rt_int(name, args, 0):
             case Ok(v): v
             case Err(e): return Some(Err(e))
         val backlog = match _io_rt_int(name, args, 1):
             case Ok(v): v
             case Err(e): return Some(Err(e))
-        if fd < 0:
+        val os_fd = _interp_tcp_live_fd(handle)
+        if os_fd < 0:
             return Some(Ok(Value.Bool(false)))
-        val ok = unsafe(capabilities: [ffi]):
-            rt_io_tcp_listen(fd, backlog)
-        return Some(Ok(Value.Bool(ok)))
+        val bounded_backlog = if backlog < 0: 0 elif backlog > INTERP_TCP_TIMEOUT_MAX_MS: INTERP_TCP_TIMEOUT_MAX_MS else: backlog
+        return Some(Ok(Value.Bool(io_tcp_listen(os_fd, bounded_backlog))))
     if name == "rt_io_tcp_accept":
         if args.len() != 1:
             return Some(Err(BackendError.runtime_error("rt_io_tcp_accept takes one argument", None)))
-        val fd = match _io_rt_int(name, args, 0):
+        val handle = match _io_rt_int(name, args, 0):
             case Ok(v): v
             case Err(e): return Some(Err(e))
-        if fd < 0:
+        val os_fd = _interp_tcp_live_fd(handle)
+        if os_fd < 0:
             return Some(Ok(Value.Int(-1)))
-        val client_fd = unsafe(capabilities: [ffi]):
-            rt_io_tcp_accept(fd)
-        return Some(Ok(Value.Int(client_fd)))
+        return Some(Ok(Value.Int(_interp_tcp_alloc_handle(io_tcp_accept(os_fd)))))
     if name == "rt_io_tcp_accept_timeout":
         if args.len() != 2:
             return Some(Err(BackendError.runtime_error("rt_io_tcp_accept_timeout takes two arguments", None)))
-        val fd = match _io_rt_int(name, args, 0):
+        val handle = match _io_rt_int(name, args, 0):
             case Ok(v): v
             case Err(e): return Some(Err(e))
         val timeout_ms = match _io_rt_int(name, args, 1):
             case Ok(v): v
             case Err(e): return Some(Err(e))
-        if fd < 0 or timeout_ms <= 0:
+        val os_fd = _interp_tcp_live_fd(handle)
+        if os_fd < 0 or timeout_ms <= 0:
             return Some(Ok(Value.Int(-1)))
-        val accepted = unsafe(capabilities: [ffi]):
-            rt_io_tcp_accept_timeout(fd, timeout_ms)
-        if accepted < 0:
-            return Some(Ok(Value.Int(accepted)))
-        val restored = unsafe(capabilities: [ffi]):
-            rt_io_tcp_set_nonblocking(accepted, false)
-        if not restored:
-            val _ = unsafe(capabilities: [ffi]):
-                rt_io_tcp_close(accepted)
-            return Some(Ok(Value.Int(-1)))
-        return Some(Ok(Value.Int(accepted)))
+        val bounded_ms = _interp_tcp_clamp_timeout_ms(timeout_ms)
+        return Some(Ok(Value.Int(_interp_tcp_alloc_handle(io_tcp_accept_timeout(os_fd, bounded_ms)))))
     if name == "rt_io_tcp_read":
         if args.len() != 2:
             return Some(Err(BackendError.runtime_error("rt_io_tcp_read takes two arguments", None)))
-        val fd = match _io_rt_int(name, args, 0):
+        val handle = match _io_rt_int(name, args, 0):
             case Ok(v): v
             case Err(e): return Some(Err(e))
         val size = match _io_rt_int(name, args, 1):
             case Ok(v): v
             case Err(e): return Some(Err(e))
-        if fd < 0 or size < 0:
+        val os_fd = _interp_tcp_live_fd(handle)
+        if os_fd < 0 or size < 0:
             return Some(_interp_opt_value(None, optional_return))
-        val data_opt = unsafe(capabilities: [ffi]):
-            rt_io_tcp_read(fd, size)
-        if val data_bytes = data_opt:
+        if val data_bytes = io_tcp_read(os_fd, size):
             var out: [Value] = []
             for b in data_bytes:
                 out.push(Value.Int((b as i64) & 255))
@@ -1670,146 +1655,130 @@ fn interpreter_tcp_abi(name: text, args: [Value], optional_return: bool) -> Resu
     if name == "rt_io_tcp_read_line" or name == "rt_io_tcp_local_addr" or name == "rt_io_tcp_peer_addr":
         if args.len() != 1:
             return Some(Err(BackendError.runtime_error(name + " takes one argument", None)))
-        val fd = match _io_rt_int(name, args, 0):
+        val handle = match _io_rt_int(name, args, 0):
             case Ok(v): v
             case Err(e): return Some(Err(e))
-        if fd < 0:
+        val os_fd = _interp_tcp_live_fd(handle)
+        if os_fd < 0:
             return Some(_interp_opt_value(None, optional_return))
         val text_opt: text? = if name == "rt_io_tcp_read_line":
-            unsafe(capabilities: [ffi]): rt_io_tcp_read_line(fd)
+            io_tcp_read_line(os_fd)
         elif name == "rt_io_tcp_local_addr":
-            unsafe(capabilities: [ffi]): rt_io_tcp_local_addr(fd)
+            io_tcp_local_addr(os_fd)
         else:
-            unsafe(capabilities: [ffi]): rt_io_tcp_peer_addr(fd)
+            io_tcp_peer_addr(os_fd)
         if val text_val = text_opt:
             return Some(_interp_opt_value(Some(Value.String(text_val)), optional_return))
         return Some(_interp_opt_value(None, optional_return))
     if name == "rt_io_tcp_drain_line":
         if args.len() != 1:
             return Some(Err(BackendError.runtime_error("rt_io_tcp_drain_line takes one argument", None)))
-        val fd = match _io_rt_int(name, args, 0):
+        val handle = match _io_rt_int(name, args, 0):
             case Ok(v): v
             case Err(e): return Some(Err(e))
-        if fd < 0:
+        val os_fd = _interp_tcp_live_fd(handle)
+        if os_fd < 0:
             return Some(Ok(Value.Int(-1)))
-        val drained = unsafe(capabilities: [ffi]):
-            rt_io_tcp_drain_line(fd)
-        return Some(Ok(Value.Int(drained)))
+        return Some(Ok(Value.Int(io_tcp_drain_line(os_fd))))
     if name == "rt_io_tcp_write" or name == "rt_io_tcp_write_bytes":
         if args.len() != 2:
             return Some(Err(BackendError.runtime_error(name + " takes two arguments", None)))
-        val fd = match _io_rt_int(name, args, 0):
+        val handle = match _io_rt_int(name, args, 0):
             case Ok(v): v
             case Err(e): return Some(Err(e))
         val bytes = _interp_abi_bytes(args[1]) ?? return Some(Err(BackendError.type_error(name + " data must be [u8]", None)))
-        if fd < 0:
+        val os_fd = _interp_tcp_live_fd(handle)
+        if os_fd < 0:
             return Some(Ok(Value.Int(-1)))
         if bytes.len() == 0:
             return Some(Ok(Value.Int(0)))
-        val written = unsafe(capabilities: [ffi]):
-            rt_io_tcp_write(fd, bytes)
-        return Some(Ok(Value.Int(written)))
+        return Some(Ok(Value.Int(io_tcp_write(os_fd, bytes))))
     if name == "rt_io_tcp_write_text":
         if args.len() != 2:
             return Some(Err(BackendError.runtime_error("rt_io_tcp_write_text takes two arguments", None)))
-        val fd = match _io_rt_int(name, args, 0):
+        val handle = match _io_rt_int(name, args, 0):
             case Ok(v): v
             case Err(e): return Some(Err(e))
         val data = match _io_rt_text(name, args, 1):
             case Ok(s): s
             case Err(e): return Some(Err(e))
-        if fd < 0:
+        val os_fd = _interp_tcp_live_fd(handle)
+        if os_fd < 0:
             return Some(Ok(Value.Int(-1)))
         if data.byte_len() == 0:
             return Some(Ok(Value.Int(0)))
-        val written = unsafe(capabilities: [ffi]):
-            rt_io_tcp_write_text(fd, data + "")
-        return Some(Ok(Value.Int(written)))
+        return Some(Ok(Value.Int(io_tcp_write_text(os_fd, data + ""))))
     if name == "rt_io_tcp_flush" or name == "rt_io_tcp_close":
         if args.len() != 1:
             return Some(Err(BackendError.runtime_error(name + " takes one argument", None)))
-        val fd = match _io_rt_int(name, args, 0):
+        val handle = match _io_rt_int(name, args, 0):
             case Ok(v): v
             case Err(e): return Some(Err(e))
-        if fd < 0:
+        if name == "rt_io_tcp_close":
+            return Some(Ok(Value.Bool(_interp_tcp_close_handle(handle))))
+        val os_fd = _interp_tcp_live_fd(handle)
+        if os_fd < 0:
             return Some(Ok(Value.Bool(false)))
-        if name == "rt_io_tcp_flush":
-            val flushed = unsafe(capabilities: [ffi]):
-                rt_io_tcp_flush(fd)
-            return Some(Ok(Value.Bool(flushed)))
-        val closed = unsafe(capabilities: [ffi]):
-            rt_io_tcp_close(fd)
-        return Some(Ok(Value.Bool(closed)))
+        return Some(Ok(Value.Bool(io_tcp_flush(os_fd))))
     if name == "rt_io_tcp_probe_peer":
         if args.len() != 1:
             return Some(Err(BackendError.runtime_error("rt_io_tcp_probe_peer takes one argument", None)))
-        val fd = match _io_rt_int(name, args, 0):
+        val handle = match _io_rt_int(name, args, 0):
             case Ok(v): v
             case Err(e): return Some(Err(e))
-        if fd < 0:
+        val os_fd = _interp_tcp_live_fd(handle)
+        if os_fd < 0:
             return Some(Ok(Value.Int(3)))
-        val state = unsafe(capabilities: [ffi]):
-            rt_io_tcp_probe_peer(fd)
-        return Some(Ok(Value.Int(state)))
+        return Some(Ok(Value.Int(io_tcp_probe_peer(os_fd))))
     if (name == "rt_io_tcp_set_nodelay" or name == "rt_io_tcp_set_nonblocking" or
             name == "rt_io_tcp_set_reuseaddr" or name == "rt_io_tcp_set_reuseport"):
         if args.len() != 2:
             return Some(Err(BackendError.runtime_error(name + " takes two arguments", None)))
-        val fd = match _io_rt_int(name, args, 0):
+        val handle = match _io_rt_int(name, args, 0):
             case Ok(v): v
             case Err(e): return Some(Err(e))
         val enabled = match _io_rt_bool(name, args, 1):
             case Ok(b): b
             case Err(e): return Some(Err(e))
-        if fd < 0:
+        val os_fd = _interp_tcp_live_fd(handle)
+        if os_fd < 0:
             return Some(Ok(Value.Bool(false)))
         if name == "rt_io_tcp_set_nodelay":
-            val ok = unsafe(capabilities: [ffi]):
-                rt_io_tcp_set_nodelay(fd, enabled)
-            return Some(Ok(Value.Bool(ok)))
+            return Some(Ok(Value.Bool(io_tcp_set_nodelay(os_fd, enabled))))
         if name == "rt_io_tcp_set_nonblocking":
-            val ok = unsafe(capabilities: [ffi]):
-                rt_io_tcp_set_nonblocking(fd, enabled)
-            return Some(Ok(Value.Bool(ok)))
+            return Some(Ok(Value.Bool(io_tcp_set_nonblocking(os_fd, enabled))))
         if name == "rt_io_tcp_set_reuseaddr":
-            val ok = unsafe(capabilities: [ffi]):
-                rt_io_tcp_set_reuseaddr(fd, enabled)
-            return Some(Ok(Value.Bool(ok)))
-        val ok = unsafe(capabilities: [ffi]):
-            rt_io_tcp_set_reuseport(fd, enabled)
-        return Some(Ok(Value.Bool(ok)))
+            return Some(Ok(Value.Bool(io_tcp_set_reuseaddr(os_fd, enabled))))
+        return Some(Ok(Value.Bool(io_tcp_set_reuseport(os_fd, enabled))))
     if name == "rt_io_tcp_set_read_timeout" or name == "rt_io_tcp_set_write_timeout":
         if args.len() != 2:
             return Some(Err(BackendError.runtime_error(name + " takes two arguments", None)))
-        val fd = match _io_rt_int(name, args, 0):
+        val handle = match _io_rt_int(name, args, 0):
             case Ok(v): v
             case Err(e): return Some(Err(e))
         val timeout_ms = match _io_rt_int(name, args, 1):
             case Ok(v): v
             case Err(e): return Some(Err(e))
-        if fd < 0:
+        val os_fd = _interp_tcp_live_fd(handle)
+        if os_fd < 0:
             return Some(Ok(Value.Bool(false)))
+        val bounded_ms = _interp_tcp_clamp_timeout_ms(timeout_ms)
         if name == "rt_io_tcp_set_read_timeout":
-            val ok = unsafe(capabilities: [ffi]):
-                rt_io_tcp_set_read_timeout(fd, timeout_ms)
-            return Some(Ok(Value.Bool(ok)))
-        val ok = unsafe(capabilities: [ffi]):
-            rt_io_tcp_set_write_timeout(fd, timeout_ms)
-        return Some(Ok(Value.Bool(ok)))
+            return Some(Ok(Value.Bool(io_tcp_set_read_timeout(os_fd, bounded_ms))))
+        return Some(Ok(Value.Bool(io_tcp_set_write_timeout(os_fd, bounded_ms))))
     if name == "rt_io_tcp_shutdown":
         if args.len() != 2:
             return Some(Err(BackendError.runtime_error("rt_io_tcp_shutdown takes two arguments", None)))
-        val fd = match _io_rt_int(name, args, 0):
+        val handle = match _io_rt_int(name, args, 0):
             case Ok(v): v
             case Err(e): return Some(Err(e))
         val how = match _io_rt_int(name, args, 1):
             case Ok(v): v
             case Err(e): return Some(Err(e))
-        if fd < 0 or how < 0 or how > 2:
+        val os_fd = _interp_tcp_live_fd(handle)
+        if os_fd < 0 or how < 0 or how > 2:
             return Some(Ok(Value.Bool(false)))
-        val ok = unsafe(capabilities: [ffi]):
-            rt_io_tcp_shutdown(fd, how)
-        return Some(Ok(Value.Bool(ok)))
+        return Some(Ok(Value.Bool(io_tcp_shutdown(os_fd, how))))
     None
 
 # io_runtime externs (file/dir/env/time/process) had no arm, so each ran its
@@ -2983,8 +2952,7 @@ fn interpreter_core_host_abi(name: text, args: [Value]) -> Result<Value, Backend
     if name == "rt_thread_yield" or name == "spl_thread_yield":
         if args.len() != 0:
             return Some(Err(BackendError.runtime_error(name + " takes no arguments", None)))
-        unsafe(capabilities: [ffi]):
-            rt_thread_yield()
+        thread_native_yield()
         return Some(Ok(Value.Nil))
     if name == "spl_thread_sleep":
         if args.len() != 1:

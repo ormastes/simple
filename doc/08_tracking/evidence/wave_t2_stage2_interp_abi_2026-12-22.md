@@ -36,8 +36,8 @@ Tracing `test/03_system/lib/media/hls_acquire_spec.spl` through `std.nogc_sync_m
 
 ## 2. Externs Bound in `src/compiler/70.backend/backend/interpreter_run_abi.spl` (`FIX_SHA` `61dbdeb18ba564dbbcd6c679fc64f02feff1f853`)
 
-### 2.1 Complete `rt_io_tcp_*` Family (25 symbols)
-Declared directly via leaf `@unsafe(..., capabilities: [ffi]) extern fn` declarations in `interpreter_run_abi.spl` (avoiding `std.nogc_sync_mut.sffi.net`'s private `http_get`/`http_request` co-compilation collision in Stage-2/3 native builds), with strict IPv4 (`a.b.c.d:port`) and IPv6 (`[host6]:port`, including IPv4-mapped tails) validation, arity/type error checks, boxed-text `+ ""` heap forwarding, Windows accepted-socket blocking-mode restoration, and `optional_return`-aware `Option`/raw value marshaling:
+### 2.1 Complete `rt_io_tcp_*` Family (26 symbols)
+Routed through the allowlisted narrow SFFI leaf `src/lib/nogc_sync_mut/sffi/tcp.spl` (re-exported by `std.nogc_sync_mut.sffi.net`, avoiding `sffi/net.spl`'s private `http_get`/`http_request` co-compilation collision with `io/http_client_core` in Stage-2/3 native builds), backed in `interpreter_run_abi.spl` by a monotonic non-reused interpreter TCP handle table (`INTERP_TCP_HANDLE_BASE = 6291456`), strict IPv4 (`a.b.c.d:port`) and IPv6 (`[host6]:port`, including IPv4-mapped tails) validation, `i32::MAX` (`2147483647` ms) positive-timeout clamping, arity/type error checks, boxed-text `+ ""` heap forwarding, Windows accepted-socket blocking-mode restoration, and `optional_return`-aware `Option`/raw value marshaling:
 
 1. `rt_io_tcp_socket_create(family: i64) -> i64`
 2. `rt_io_tcp_bind(addr: text) -> i64`

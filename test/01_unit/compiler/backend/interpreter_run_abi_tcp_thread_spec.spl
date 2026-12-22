@@ -16,6 +16,7 @@ use compiler.common.config.{Logger}
 
 val TCP_OWNER = "lib.nogc_sync_mut.sffi.net"
 val THREAD_OWNER = "lib.nogc_sync_mut.concurrent.thread"
+val EXPECTED_TCP_HANDLE_FLOOR: i64 = 6291456
 
 fn _abi_int(name: text, owner: text, args: [Value]) -> i64:
     match interpreter_run_abi(name, owner, true, args, []):
@@ -56,6 +57,10 @@ fn _abi_opt_bytes(args: [Value]) -> [i64]:
             out.push(-999)
     out
 
+fn _close_if_live(handle: i64):
+    if handle >= 0:
+        val _ = _abi_bool_code("rt_io_tcp_close", TCP_OWNER, [Value.Int(handle)])
+
 fn _hir_run(src: text) -> text:
     val parsed = parse_full_frontend(src, "tcp_interp_entry.spl", "tcp_interp_entry", Logger(level: 0))
     var lowering = HirLowering.with_filename("tcp_interp_entry.spl")
@@ -69,7 +74,7 @@ fn _hir_run(src: text) -> text:
 describe "interpreter_run_abi rt_io_tcp_* bindings":
     it "completes loopback connect_timeout, accept_timeout, line/byte I/O, probe, shutdown, and close":
         val listener_fd = _abi_int("rt_io_tcp_bind", TCP_OWNER, [Value.String("127.0.0.1:0")])
-        expect(listener_fd >= 0).to_equal(true)
+        expect(listener_fd >= EXPECTED_TCP_HANDLE_FLOOR).to_equal(true)
         if listener_fd < 0:
             fail("rt_io_tcp_bind failed on 127.0.0.1:0")
             return
@@ -79,11 +84,13 @@ describe "interpreter_run_abi rt_io_tcp_* bindings":
         expect(_abi_raw_text("rt_io_tcp_local_addr", [Value.Int(listener_fd)])).to_equal(bound_addr)
 
         val client_fd = _abi_int("rt_io_tcp_connect_timeout", TCP_OWNER, [Value.String(bound_addr), Value.Int(2000)])
-        expect(client_fd >= 0).to_equal(true)
+        expect(client_fd >= EXPECTED_TCP_HANDLE_FLOOR).to_equal(true)
         val server_fd = _abi_int("rt_io_tcp_accept_timeout", TCP_OWNER, [Value.Int(listener_fd), Value.Int(2000)])
-        expect(server_fd >= 0).to_equal(true)
+        expect(server_fd >= EXPECTED_TCP_HANDLE_FLOOR).to_equal(true)
         if client_fd < 0 or server_fd < 0:
-            val _ = _abi_bool_code("rt_io_tcp_close", TCP_OWNER, [Value.Int(listener_fd)])
+            _close_if_live(server_fd)
+            _close_if_live(client_fd)
+            _close_if_live(listener_fd)
             fail("loopback connect_timeout/accept_timeout failed")
             return
 
@@ -112,7 +119,15 @@ describe "interpreter_run_abi rt_io_tcp_* bindings":
         expect(probe >= 0).to_equal(true)
         expect(probe < 3).to_equal(true)
 
-        val received = _abi_opt_bytes([Value.Int(client_fd), Value.Int(6)])
+        var received: [i64] = []
+        var read_tries: i64 = 0
+        while received.len() < 6 and read_tries < 8:
+            val chunk = _abi_opt_bytes([Value.Int(client_fd), Value.Int(6 - received.len())])
+            if chunk.len() == 0 or chunk[0] < 0:
+                break
+            for b in chunk:
+                received.push(b)
+            read_tries = read_tries + 1
         expect(received).to_equal([71, 64, 0, 16, 0, 1])
 
         expect(_abi_bool_code("rt_io_tcp_shutdown", TCP_OWNER, [Value.Int(server_fd), Value.Int(1)])).to_equal(1)
@@ -122,31 +137,137 @@ describe "interpreter_run_abi rt_io_tcp_* bindings":
         expect(_abi_bool_code("rt_io_tcp_close", TCP_OWNER, [Value.Int(server_fd)])).to_equal(1)
         expect(_abi_bool_code("rt_io_tcp_close", TCP_OWNER, [Value.Int(client_fd)])).to_equal(1)
         expect(_abi_bool_code("rt_io_tcp_close", TCP_OWNER, [Value.Int(listener_fd)])).to_equal(1)
+        expect(_abi_bool_code("rt_io_tcp_close", TCP_OWNER, [Value.Int(server_fd)])).to_equal(0)
+        expect(_abi_bool_code("rt_io_tcp_close", TCP_OWNER, [Value.Int(client_fd)])).to_equal(0)
+        expect(_abi_bool_code("rt_io_tcp_close", TCP_OWNER, [Value.Int(listener_fd)])).to_equal(0)
 
     it "supports pre-bind socket creation, reuseaddr/reuseport, bind_fd, listen, connect, and accept":
         val raw_fd = _abi_int("rt_io_tcp_socket_create", TCP_OWNER, [Value.Int(0)])
-        expect(raw_fd >= 0).to_equal(true)
+        expect(raw_fd >= EXPECTED_TCP_HANDLE_FLOOR).to_equal(true)
         if raw_fd < 0:
             fail("rt_io_tcp_socket_create(0) failed")
             return
         expect(_abi_bool_code("rt_io_tcp_set_reuseaddr", TCP_OWNER, [Value.Int(raw_fd), Value.Bool(true)])).to_equal(1)
         val reuseport_rc = _abi_bool_code("rt_io_tcp_set_reuseport", TCP_OWNER, [Value.Int(raw_fd), Value.Bool(true)])
         expect(reuseport_rc >= 0).to_equal(true)
-        expect(_abi_bool_code("rt_io_tcp_bind_fd", TCP_OWNER, [Value.Int(raw_fd), Value.String("127.0.0.1:0")])).to_equal(1)
-        expect(_abi_bool_code("rt_io_tcp_listen", TCP_OWNER, [Value.Int(raw_fd), Value.Int(16)])).to_equal(1)
+        val bound_ok = _abi_bool_code("rt_io_tcp_bind_fd", TCP_OWNER, [Value.Int(raw_fd), Value.String("127.0.0.1:0")])
+        val listen_ok = if bound_ok == 1: _abi_bool_code("rt_io_tcp_listen", TCP_OWNER, [Value.Int(raw_fd), Value.Int(16)]) else: 0
+        if bound_ok != 1 or listen_ok != 1:
+            _close_if_live(raw_fd)
+            fail("rt_io_tcp_bind_fd / rt_io_tcp_listen failed")
+            return
         val addr = _abi_opt_text("rt_io_tcp_local_addr", [Value.Int(raw_fd)])
         expect(addr).to_start_with("127.0.0.1:")
 
         val client_fd = _abi_int("rt_io_tcp_connect", TCP_OWNER, [Value.String(addr)])
-        expect(client_fd >= 0).to_equal(true)
-        val server_fd = _abi_int("rt_io_tcp_accept", TCP_OWNER, [Value.Int(raw_fd)])
-        expect(server_fd >= 0).to_equal(true)
+        val server_fd = if client_fd >= 0: _abi_int("rt_io_tcp_accept", TCP_OWNER, [Value.Int(raw_fd)]) else: -1
+        if client_fd < 0 or server_fd < 0:
+            _close_if_live(server_fd)
+            _close_if_live(client_fd)
+            _close_if_live(raw_fd)
+            fail("rt_io_tcp_connect / rt_io_tcp_accept failed")
+            return
 
-        if server_fd >= 0:
-            expect(_abi_bool_code("rt_io_tcp_close", TCP_OWNER, [Value.Int(server_fd)])).to_equal(1)
-        if client_fd >= 0:
-            expect(_abi_bool_code("rt_io_tcp_close", TCP_OWNER, [Value.Int(client_fd)])).to_equal(1)
+        expect(_abi_bool_code("rt_io_tcp_close", TCP_OWNER, [Value.Int(server_fd)])).to_equal(1)
+        expect(_abi_bool_code("rt_io_tcp_close", TCP_OWNER, [Value.Int(client_fd)])).to_equal(1)
         expect(_abi_bool_code("rt_io_tcp_close", TCP_OWNER, [Value.Int(raw_fd)])).to_equal(1)
+
+    it "enforces owned handle lifecycle, double-close safety, stale-handle rejection, unowned host fds, 32-bit overflow fds, and empty-write validation":
+        val h_listener = _abi_int("rt_io_tcp_bind", TCP_OWNER, [Value.String("127.0.0.1:0")])
+        expect(h_listener >= EXPECTED_TCP_HANDLE_FLOOR).to_equal(true)
+        if h_listener < 0:
+            fail("rt_io_tcp_bind failed")
+            return
+        val addr = _abi_opt_text("rt_io_tcp_local_addr", [Value.Int(h_listener)])
+        val h_client = _abi_int("rt_io_tcp_connect_timeout", TCP_OWNER, [Value.String(addr), Value.Int(2000)])
+        val h_server = _abi_int("rt_io_tcp_accept_timeout", TCP_OWNER, [Value.Int(h_listener), Value.Int(2000)])
+        if h_client < 0 or h_server < 0:
+            _close_if_live(h_server)
+            _close_if_live(h_client)
+            _close_if_live(h_listener)
+            fail("loopback setup failed")
+            return
+
+        expect(_abi_bool_code("rt_io_tcp_close", TCP_OWNER, [Value.Int(h_server)])).to_equal(1)
+        expect(_abi_bool_code("rt_io_tcp_close", TCP_OWNER, [Value.Int(h_client)])).to_equal(1)
+        expect(_abi_bool_code("rt_io_tcp_close", TCP_OWNER, [Value.Int(h_listener)])).to_equal(1)
+
+        # Double-close returns false without closing a recycled OS descriptor.
+        expect(_abi_bool_code("rt_io_tcp_close", TCP_OWNER, [Value.Int(h_server)])).to_equal(0)
+        expect(_abi_bool_code("rt_io_tcp_close", TCP_OWNER, [Value.Int(h_client)])).to_equal(0)
+        expect(_abi_bool_code("rt_io_tcp_close", TCP_OWNER, [Value.Int(h_listener)])).to_equal(0)
+
+        # Subsequent allocation advances monotonically and never reuses closed handles.
+        val h_next = _abi_int("rt_io_tcp_socket_create", TCP_OWNER, [Value.Int(0)])
+        expect(h_next).to_be_greater_than(h_server)
+        expect(_abi_bool_code("rt_io_tcp_close", TCP_OWNER, [Value.Int(h_next)])).to_equal(1)
+
+        # Closed/stale handle ops fail closed with exact failure sentinels (including empty writes).
+        expect(_abi_opt_text("rt_io_tcp_local_addr", [Value.Int(h_listener)])).to_equal("<none>")
+        expect(_abi_opt_text("rt_io_tcp_peer_addr", [Value.Int(h_client)])).to_equal("<none>")
+        expect(_abi_opt_text("rt_io_tcp_read_line", [Value.Int(h_client)])).to_equal("<none>")
+        expect(_abi_raw_text("rt_io_tcp_read_line", [Value.Int(h_client)])).to_equal("<nil>")
+        expect(interpreter_run_abi_typed("rt_io_tcp_read", TCP_OWNER, true, [Value.Int(h_client), Value.Int(8)], [], true)).to_equal(Some(Ok(Value.Option(None))))
+        expect(interpreter_run_abi_typed("rt_io_tcp_read", TCP_OWNER, true, [Value.Int(h_client), Value.Int(8)], [], false)).to_equal(Some(Ok(Value.Nil)))
+        expect(_abi_int("rt_io_tcp_drain_line", TCP_OWNER, [Value.Int(h_client)])).to_equal(-1)
+        expect(_abi_int("rt_io_tcp_write", TCP_OWNER, [Value.Int(h_client), Value.Array([Value.Int(65)])])).to_equal(-1)
+        expect(_abi_int("rt_io_tcp_write", TCP_OWNER, [Value.Int(h_client), Value.Array([])])).to_equal(-1)
+        expect(_abi_int("rt_io_tcp_write_bytes", TCP_OWNER, [Value.Int(h_client), Value.Array([])])).to_equal(-1)
+        expect(_abi_int("rt_io_tcp_write_text", TCP_OWNER, [Value.Int(h_client), Value.String("")])).to_equal(-1)
+        expect(_abi_int("rt_io_tcp_write_text", TCP_OWNER, [Value.Int(h_client), Value.String("hi")])).to_equal(-1)
+        expect(_abi_bool_code("rt_io_tcp_flush", TCP_OWNER, [Value.Int(h_client)])).to_equal(0)
+        expect(_abi_int("rt_io_tcp_probe_peer", TCP_OWNER, [Value.Int(h_client)])).to_equal(3)
+        expect(_abi_bool_code("rt_io_tcp_set_nodelay", TCP_OWNER, [Value.Int(h_client), Value.Bool(true)])).to_equal(0)
+        expect(_abi_bool_code("rt_io_tcp_set_nonblocking", TCP_OWNER, [Value.Int(h_client), Value.Bool(false)])).to_equal(0)
+        expect(_abi_bool_code("rt_io_tcp_set_reuseaddr", TCP_OWNER, [Value.Int(h_listener), Value.Bool(true)])).to_equal(0)
+        expect(_abi_bool_code("rt_io_tcp_set_reuseport", TCP_OWNER, [Value.Int(h_listener), Value.Bool(true)])).to_equal(0)
+        expect(_abi_bool_code("rt_io_tcp_set_read_timeout", TCP_OWNER, [Value.Int(h_client), Value.Int(100)])).to_equal(0)
+        expect(_abi_bool_code("rt_io_tcp_set_write_timeout", TCP_OWNER, [Value.Int(h_client), Value.Int(100)])).to_equal(0)
+        expect(_abi_bool_code("rt_io_tcp_shutdown", TCP_OWNER, [Value.Int(h_client), Value.Int(1)])).to_equal(0)
+        expect(_abi_int("rt_io_tcp_accept", TCP_OWNER, [Value.Int(h_listener)])).to_equal(-1)
+        expect(_abi_int("rt_io_tcp_accept_timeout", TCP_OWNER, [Value.Int(h_listener), Value.Int(50)])).to_equal(-1)
+        expect(_abi_bool_code("rt_io_tcp_listen", TCP_OWNER, [Value.Int(h_listener), Value.Int(16)])).to_equal(0)
+        expect(_abi_bool_code("rt_io_tcp_bind_fd", TCP_OWNER, [Value.Int(h_listener), Value.String("127.0.0.1:0")])).to_equal(0)
+
+        # Unowned host fds (0=stdin, 1=stdout, 2=stderr) and 32-bit truncating `(1 << 32) + 1` are rejected.
+        val trunc_fd: i64 = (1 << 32) + 1
+        val unowned_fds = [0, 1, 2, trunc_fd]
+        for ufd in unowned_fds:
+            expect(_abi_bool_code("rt_io_tcp_close", TCP_OWNER, [Value.Int(ufd)])).to_equal(0)
+            expect(_abi_int("rt_io_tcp_write", TCP_OWNER, [Value.Int(ufd), Value.Array([])])).to_equal(-1)
+            expect(_abi_int("rt_io_tcp_write_text", TCP_OWNER, [Value.Int(ufd), Value.String("")])).to_equal(-1)
+            expect(interpreter_run_abi_typed("rt_io_tcp_read", TCP_OWNER, true, [Value.Int(ufd), Value.Int(4)], [], true)).to_equal(Some(Ok(Value.Option(None))))
+            expect(_abi_int("rt_io_tcp_probe_peer", TCP_OWNER, [Value.Int(ufd)])).to_equal(3)
+            expect(_abi_bool_code("rt_io_tcp_set_nodelay", TCP_OWNER, [Value.Int(ufd), Value.Bool(true)])).to_equal(0)
+            expect(_abi_bool_code("rt_io_tcp_shutdown", TCP_OWNER, [Value.Int(ufd), Value.Int(1)])).to_equal(0)
+        expect(interpreter_run_abi("rt_stderr_write", "lib.nogc_sync_mut.io.stderr_ops", true, [Value.String("")], [])).to_equal(Some(Ok(Value.Nil)))
+
+    it "clamps oversized positive timeout_ms values to i32::MAX and preserves <= 0 clear-timeout":
+        val listener_fd = _abi_int("rt_io_tcp_bind", TCP_OWNER, [Value.String("127.0.0.1:0")])
+        expect(listener_fd >= EXPECTED_TCP_HANDLE_FLOOR).to_equal(true)
+        if listener_fd < 0:
+            fail("rt_io_tcp_bind failed")
+            return
+        val addr = _abi_opt_text("rt_io_tcp_local_addr", [Value.Int(listener_fd)])
+        val over_i32_min_trunc: i64 = 2147483648
+        val over_u32_max: i64 = 5000000000
+        val client_fd = _abi_int("rt_io_tcp_connect_timeout", TCP_OWNER, [Value.String(addr), Value.Int(over_i32_min_trunc)])
+        val server_fd = _abi_int("rt_io_tcp_accept_timeout", TCP_OWNER, [Value.Int(listener_fd), Value.Int(over_u32_max)])
+        if client_fd < 0 or server_fd < 0:
+            _close_if_live(server_fd)
+            _close_if_live(client_fd)
+            _close_if_live(listener_fd)
+            fail("oversized positive timeout_ms should clamp to i32::MAX rather than truncating negative")
+            return
+
+        expect(_abi_bool_code("rt_io_tcp_set_read_timeout", TCP_OWNER, [Value.Int(client_fd), Value.Int(over_u32_max)])).to_equal(1)
+        expect(_abi_bool_code("rt_io_tcp_set_write_timeout", TCP_OWNER, [Value.Int(client_fd), Value.Int(over_i32_min_trunc)])).to_equal(1)
+        expect(_abi_bool_code("rt_io_tcp_set_read_timeout", TCP_OWNER, [Value.Int(client_fd), Value.Int(0)])).to_equal(1)
+        expect(_abi_bool_code("rt_io_tcp_set_write_timeout", TCP_OWNER, [Value.Int(client_fd), Value.Int(-5)])).to_equal(1)
+
+        expect(_abi_bool_code("rt_io_tcp_close", TCP_OWNER, [Value.Int(server_fd)])).to_equal(1)
+        expect(_abi_bool_code("rt_io_tcp_close", TCP_OWNER, [Value.Int(client_fd)])).to_equal(1)
+        expect(_abi_bool_code("rt_io_tcp_close", TCP_OWNER, [Value.Int(listener_fd)])).to_equal(1)
 
     it "returns failure sentinels for nonpositive timeouts, bad fds, and malformed socket addresses":
         expect(_abi_int("rt_io_tcp_connect_timeout", TCP_OWNER, [Value.String("127.0.0.1:80"), Value.Int(0)])).to_equal(-1)
@@ -228,40 +349,57 @@ describe "InterpreterBackendImpl end-to-end loopback HTTP/TS exchange via rt_io_
             "extern fn rt_io_tcp_write(fd: i64, data: [u8]) -> i64\n" +
             "extern fn rt_io_tcp_read(fd: i64, size: i64) -> [u8]?\n" +
             "extern fn rt_io_tcp_close(fd: i64) -> bool\n\n" +
+            "fn _close_all(server: i64, client: i64, listener: i64):\n" +
+            "    if server >= 0:\n" +
+            "        val _ = rt_io_tcp_close(server)\n" +
+            "    if client >= 0:\n" +
+            "        val _ = rt_io_tcp_close(client)\n" +
+            "    if listener >= 0:\n" +
+            "        val _ = rt_io_tcp_close(listener)\n\n" +
             "fn main() -> i64:\n" +
             "    val listener = rt_io_tcp_bind(\"127.0.0.1:0\")\n" +
             "    if listener < 0:\n" +
             "        return -10\n" +
             "    val addr_opt = rt_io_tcp_local_addr(listener)\n" +
             "    if addr_opt == nil:\n" +
-            "        val _ = rt_io_tcp_close(listener)\n" +
+            "        _close_all(-1, -1, listener)\n" +
             "        return -11\n" +
             "    val addr = addr_opt!\n" +
             "    val client = rt_io_tcp_connect_timeout(addr, 2000)\n" +
             "    val server = rt_io_tcp_accept_timeout(listener, 2000)\n" +
             "    if client < 0 or server < 0:\n" +
-            "        val _ = rt_io_tcp_close(listener)\n" +
+            "        _close_all(server, client, listener)\n" +
             "        return -12\n" +
             "    val _ = rt_io_tcp_set_write_timeout(client, 2000)\n" +
             "    val _ = rt_io_tcp_set_read_timeout(client, 2000)\n" +
             "    val sent = rt_io_tcp_write_text(client, \"GET /media/low.ts HTTP/1.1\\r\\n\\r\\n\")\n" +
             "    if sent <= 0:\n" +
+            "        _close_all(server, client, listener)\n" +
             "        return -13\n" +
             "    val req_line = rt_io_tcp_read_line(server)\n" +
             "    if req_line == nil:\n" +
+            "        _close_all(server, client, listener)\n" +
             "        return -14\n" +
             "    val _ = rt_io_tcp_read_line(server)\n" +
             "    val ts_pkt: [u8] = [71u8, 64u8, 0u8, 16u8]\n" +
             "    val wrote = rt_io_tcp_write(server, ts_pkt)\n" +
             "    if wrote != 4:\n" +
+            "        _close_all(server, client, listener)\n" +
             "        return -15\n" +
-            "    val payload_opt = rt_io_tcp_read(client, 4)\n" +
-            "    val _ = rt_io_tcp_close(server)\n" +
-            "    val _ = rt_io_tcp_close(client)\n" +
-            "    val _ = rt_io_tcp_close(listener)\n" +
-            "    if payload_opt == nil:\n" +
-            "        return -16\n" +
-            "    val payload = payload_opt!\n" +
+            "    var payload: [u8] = []\n" +
+            "    var tries = 0\n" +
+            "    while payload.len() < 4 and tries < 8:\n" +
+            "        val chunk_opt = rt_io_tcp_read(client, 4 - payload.len())\n" +
+            "        if chunk_opt == nil:\n" +
+            "            _close_all(server, client, listener)\n" +
+            "            return -16\n" +
+            "        val chunk = chunk_opt!\n" +
+            "        if chunk.len() == 0:\n" +
+            "            break\n" +
+            "        for b in chunk:\n" +
+            "            payload.push(b)\n" +
+            "        tries = tries + 1\n" +
+            "    _close_all(server, client, listener)\n" +
             "    if payload.len() != 4:\n" +
             "        return -17\n" +
             "    payload[0] as i64\n"
