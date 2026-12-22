@@ -73,11 +73,20 @@ function compileSimulator(scope, argv, options, compiled) {
         'scv-revision-v2-' + 'c'.repeat(64), rel].join('/');
     const source = fs.readFileSync(sourceFile, 'utf8');
     assert.ok(source.includes('"' + name + '.entered"'));
+    const generic = name.startsWith('queue_generic_');
     if (scope === 'focused-api') {
         const providers = name.startsWith('queue_scope_')
-            ? ['queue_scope_submission.spl', 'queue_scope_completion.spl'] : ['queue_exports.spl', 'nvme_queue_config.spl'];
+            ? ['queue_scope_submission.spl', 'queue_scope_completion.spl']
+            : generic ? ['nvme_queue_config.spl'] : ['queue_exports.spl', 'nvme_queue_config.spl'];
         for (const selected of providers) {
             assert.equal(fs.statSync(path.join(path.dirname(sourceFile), selected)).isFile(), true);
+        }
+        if (generic) {
+            const args = { queue_generic_valid: 'id, depth', queue_generic_swapped: 'depth, id', queue_generic_raw: '7, depth' };
+            assert.ok(source.includes('use nvme_queue_config.{QueueId, QueueDepth, QueueConfig, configure_queue}'));
+            assert.ok(source.includes('    val id = apply_first([original.id], \\item: item)'));
+            assert.ok(source.includes('    val depth = apply_first([original.depth], \\item: item)'));
+            assert.equal(source.split('\n')[12], '    val config = configure_queue(' + args[name] + ')');
         }
     }
     const cache = path.join(root, '.builder-cache', 'native', name);
@@ -126,7 +135,7 @@ function compileSimulator(scope, argv, options, compiled) {
             : '[hir-fatal] HIR lowering error in ' + name + ' (' + snapshot + ':' + at + '): ' + message);
     } else {
         const crossScope = name === 'queue_scope_swapped';
-        const at = crossScope ? '15:21' : scope === 'focused-api' ? '20:34' : '13:21';
+        const at = crossScope ? '15:21' : generic ? '13:34' : scope === 'focused-api' ? '20:34' : '13:21';
         const found = crossScope ? 'CompletionId' : name.endsWith('raw') ? 'i64' : 'QueueDepth';
         const message = 'type mismatch: expected QueueId, found ' + found;
         log(check ? rel + ':' + at + ': error[E1003]: ' + message
@@ -273,6 +282,8 @@ function focused(t, scope, delegated = false) {
         const good = 'queue_exports_valid.compile.log';
         const direct = 'nvme_queue_config_valid.compile.log';
         const exportedLog = fs.readFileSync(path.join(evidence, good), 'utf8');
+        const generic = 'queue_generic_valid.compile.log';
+        const genericLog = fs.readFileSync(path.join(evidence, generic), 'utf8');
         const bad = 'sibling_qdepth.compile.log';
         const badLog = fs.readFileSync(path.join(evidence, bad), 'utf8');
         const expectedRejection = /expected one native module rejection with no infrastructure blocker/;
@@ -300,6 +311,17 @@ function focused(t, scope, delegated = false) {
             ['queue_scope_swapped.check.log', fs.readFileSync(path.join(evidence, 'queue_scope_swapped.check.log'), 'utf8')
                 .replace('15:21', '15:22')],
             ['queue_scope_swapped.entered', 'entered'],
+            [generic, genericLog.split('\n').filter(line => !line.includes('nvme_queue_config.spl')).join('\n'),
+                /expected queue source receipt/],
+            [generic, genericLog.replace('c'.repeat(64) + '/queue/queue_generic_valid/nvme_queue_config.spl',
+                'd'.repeat(64) + '/queue/queue_generic_valid/nvme_queue_config.spl'), /providers came from different snapshots/],
+            ['queue_generic_swapped.check.log', fs.readFileSync(path.join(evidence, 'queue_generic_swapped.check.log'), 'utf8')
+                .replace('13:34', '13:41')],
+            ['queue_generic_swapped.compile.log', fs.readFileSync(path.join(evidence, 'queue_generic_swapped.compile.log'), 'utf8')
+                .replace('13:34', '13:41')],
+            ['queue_generic_raw.compile.log', fs.readFileSync(path.join(evidence, 'queue_generic_raw.compile.log'), 'utf8')
+                .replace('found i64', 'found QueueDepth')],
+            ['queue_generic_swapped.entered', 'entered'], ['queue_generic_raw.exe', 'stale'],
         ];
         mutations.forEach(([name, value, error], index) => {
             const contents = path.join(root, 'contents-' + index);
