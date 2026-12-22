@@ -16,3 +16,9 @@
 | name | mode | plane | metric | value | unit | arch |
 |------|------|-------|--------|------:|------|------|
 | web_hot_path | interp | warm | ops/sec | 283286 | ops/sec | x86_64 |
+
+## Run: unix_1797957043961935
+
+| name | mode | plane | metric | value | unit | arch |
+|------|------|-------|--------|------:|------|------|
+| web_server_bench_emit_probe | warm | cpu | ops/sec | 572 | ops/sec | x86_64 |
