@@ -31,7 +31,7 @@ Hardware access, driver repair and new failures can extend that schedule.
 | 1577 | SPipe with MC/DC | 1–3 days | Run the tracked FAT32 scenarios and retain executed counts and MC/DC receipts. |
 | 1578 | Linux CUDA/Vulkan | 1–3 days | Execute CUDA compute and verify hardware Vulkan rendering with device evidence. |
 | 1579 | Native Windows | 1–2 days | Verify window creation, input and rendering on Windows. |
-| 1580 | FAT32 power-loss recovery | 1–2 days | Run the QEMU power-cut matrix and compare recovered data and namespace. |
+| 1580 | FAT32 power-loss recovery | one owner decision | QEMU matrix ran: 138 of 139 states recover (see below). Decide how a torn first journal header recovers, then rerun. |
 | 1581 | Performance | 1–3 days | Record boot, rendering and I/O results against release criteria. |
 | 1582 | Defensive security | 2–4 days | Verify isolation, permission enforcement and malformed input rejection. |
 | 1583 | Release CI | 0.5–2 days | Obtain a clean structural and contract check on the release candidate. |
@@ -63,6 +63,23 @@ realigned, and the guest defines the `rt_object_unscoped` and
 - Boot: QEMU `-kernel`, which is not real-firmware or board evidence.
 - Open gap: the ARM64 guest does not define `rt_enum_release_fresh`. An entry
   that drops a fresh `Result` or `Option` may fail to link.
+
+## FAT32 power-cut result (TODO 1580)
+
+`scripts/check/check-simpleos-arm64-fat32-replace-powercut.shs` ran 139
+power-cut states, each in a fresh ARM64 QEMU process with `-kernel` boot. In 138
+the volume mounted and the disk outside the journal matched the expected OLD or
+NEW disk byte for byte. The script reports `FAIL` because of the last one:
+
+- **Open defect:** if the very first journal header is torn, the volume does not
+  mount. See `doc/08_tracking/bug/fat32_torn_first_journal_header_blocks_mount_2026-12-22.md`.
+  The fix changes the recovery protocol, so the FAT32 owner decides it.
+- **Fixed on the way:** the ARM64 VirtIO driver could not write a sector, and
+  the guest runtime misread small `[u32]` values, compared arrays by address and
+  could not read bytes of raw C strings.
+- **Build trap:** `native-build` can restore an old kernel after a boot C change.
+  See `doc/08_tracking/bug/native_build_link_reuse_ignores_simpleos_boot_c_2026-12-22.md`.
+- **Not covered:** the public database protocol, real firmware, a physical board.
 
 ## Parallel execution
 
