@@ -1474,5 +1474,18 @@ over a white desktop lowest 4.97, over black 7.05, on the theme's wallpaper 7.05
 Composed CSS of liquid light, glass dark and glass light: byte-identical (sha256 before and after), and so are their
 served CSS files and gallery pages. For that reason `config/themes/raw/liquid_glass/DESIGN.md`, the design note that
 both liquid themes name as their source, is NOT regenerated here: it is part of both manifests, and its change would
-alter the fingerprint in liquid light's served CSS. `gen_design.js --check` reports that one file until the note is
-regenerated after the comparison.
+alter the fingerprint in liquid light's served CSS. It is regenerated in 17.19, where liquid light changes anyway.
+
+### 17.19 Last change to the liquid family before the comparison (2026-12-23, follow-up)
+
+| Item | Before | Now | Why |
+|---|---|---|---|
+| Sheen of both liquid themes | three layers: corner pool, wide ellipse, faint accent pool in the lower right corner | the first two | Faint vertical streaks on the shell. Measured in the comparison's still: 103 of 890 columns below the table departed from their neighbours in liquid light (64 in liquid dark), 2 in the reference libraries. The cause was not the saturation of the backdrop filter (100 % to 180 % all gave about 100 columns) but the accent pool: 10 % of a colour over 180 px is about 20 levels, and CSS gradients are not dithered, so every level shows as a ring. Without it: 6 of 890 in light, 1 in dark. The caustic line and the edge glow at the bottom stay. |
+| Heading on the shell | the plate geometry applied to it: radius 14 px and the width of the text, so its rule was a short line bent up at both ends | radius 0, full width of the column, 8 px above the rule | It looked like a mistake. The rule that fixes it doubles the class to outrank the plate rule. |
+| `--ui-titlebar-focus-border` | the hairline colour in all four | transparent in liquid, the hairline in glass | The structural sheet draws the separator of a focused title strip in this colour with a rule that outranks the package rule; liquid's package rule says none. Focused and idle now agree, and the chrome block's 0 is what Chromium draws. |
+| `raw/liquid_glass/DESIGN.md` | stale since 17.18 | regenerated | `gen_design.js --check` is clean. |
+
+Glass dark and glass light: composed CSS, served CSS and gallery pages byte-identical.
+State check rows added, failing before: the heading's rule in a window (liquid), and the same separator focused and idle.
+Open, glass only, because glass is frozen: a heading on the glass shell has the 4 px plate radius on its rule and no
+gap above it.

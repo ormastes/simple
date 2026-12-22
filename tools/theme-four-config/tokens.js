@@ -98,7 +98,7 @@ q("--ui-rim", "rgba(255,255,255,0.14)", "rgba(255,255,255,0.80)", "rgba(255,255,
 q("--ui-rim-strong", "rgba(255,255,255,0.24)", "rgba(255,255,255,0.95)", "rgba(255,255,255,0.18)", "#ffffff");
 q("--ui-glint", "linear-gradient(90deg, rgba(255,255,255,0) 0%, rgba(255,255,255,0.95) 22%, rgba(255,255,255,0.40) 60%, rgba(255,255,255,0) 100%)", "linear-gradient(90deg, rgba(255,255,255,0) 0%, #ffffff 22%, rgba(255,255,255,0.80) 60%, rgba(255,255,255,0) 100%)", "linear-gradient(90deg, rgba(255,255,255,0.26) 0%, rgba(255,255,255,0.26) 100%)", "linear-gradient(90deg, #ffffff 0%, #ffffff 100%)");
 q("--ui-caustic", "linear-gradient(90deg, rgba(98,198,255,0) 30%, rgba(98,198,255,0.85) 70%, rgba(98,198,255,0) 98%)", "linear-gradient(90deg, rgba(10,106,230,0) 30%, rgba(10,106,230,0.60) 70%, rgba(10,106,230,0) 98%)", "none", "none");
-q("--ui-sheen", "radial-gradient(circle at 0% 0%, rgba(255,255,255,0.03) 0px, rgba(255,255,255,0) 96px), radial-gradient(ellipse at 18% 0%, rgba(255,255,255,0.03) 0%, rgba(255,255,255,0) 60%), radial-gradient(circle at 100% 100%, rgba(98,198,255,0.12) 0px, rgba(98,198,255,0) 160px)", "radial-gradient(circle at 0% 0%, rgba(255,255,255,0.60) 0px, rgba(255,255,255,0) 110px), radial-gradient(ellipse at 18% 0%, rgba(255,255,255,0.34) 0%, rgba(255,255,255,0) 60%), radial-gradient(circle at 100% 100%, rgba(10,106,230,0.10) 0px, rgba(10,106,230,0) 180px)", "linear-gradient(180deg, rgba(255,255,255,0.05) 0%, rgba(255,255,255,0) 100%)", "linear-gradient(180deg, rgba(255,255,255,0.40) 0%, rgba(255,255,255,0) 100%)");
+q("--ui-sheen", "radial-gradient(circle at 0% 0%, rgba(255,255,255,0.03) 0px, rgba(255,255,255,0) 96px), radial-gradient(ellipse at 18% 0%, rgba(255,255,255,0.03) 0%, rgba(255,255,255,0) 60%)", "radial-gradient(circle at 0% 0%, rgba(255,255,255,0.60) 0px, rgba(255,255,255,0) 110px), radial-gradient(ellipse at 18% 0%, rgba(255,255,255,0.34) 0%, rgba(255,255,255,0) 60%)", "linear-gradient(180deg, rgba(255,255,255,0.05) 0%, rgba(255,255,255,0) 100%)", "linear-gradient(180deg, rgba(255,255,255,0.40) 0%, rgba(255,255,255,0) 100%)");
 q("--ui-control-highlight", "linear-gradient(180deg, rgba(255,255,255,0.18) 0px, rgba(255,255,255,0.18) 1px, rgba(255,255,255,0) 1px), radial-gradient(60% 36% at 30% 0%, rgba(255,255,255,0.03) 0%, rgba(255,255,255,0) 100%), linear-gradient(180deg, rgba(0,0,0,0) 62%, rgba(0,0,0,0.14) 100%)", "linear-gradient(180deg, rgba(255,255,255,0.95) 0px, rgba(255,255,255,0.95) 1px, rgba(255,255,255,0) 1px), radial-gradient(60% 46% at 30% 0%, rgba(255,255,255,0.70) 0%, rgba(255,255,255,0) 100%), linear-gradient(180deg, rgba(20,60,130,0) 62%, rgba(20,60,130,0.07) 100%)", "none", "none");
 q("--ui-glare",
   "none", "none",
@@ -223,7 +223,9 @@ all("--ui-titlebar-text", "var(--ui-fg)");
 all("--ui-titlebar-focus-text", "var(--ui-fg)");
 all("--ui-titlebar-background", "transparent");
 all("--ui-titlebar-border", "var(--app-border)");
-all("--ui-titlebar-focus-border", "var(--app-border)");
+// The structural sheet draws the separator of a focused title strip in this colour with a rule that outranks the
+// package rule, so it has to say what the package rule says: none in liquid, the hairline in glass.
+fam("--ui-titlebar-focus-border", "transparent", "var(--app-border)");
 all("--ui-titlebar-shadow", "none");
 all("--ui-titlebar-focus-shadow", "none");
 all("--ui-titlebar-backdrop-filter", "none");
