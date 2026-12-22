@@ -50,6 +50,8 @@ The seed's JIT has the same gap and falls back to the interpreter, with a log li
 - A captured `f32`: `cannot compile nested function ...`.
 - Captures together with an untyped parameter: `indirect callable lacks a proven function signature`.
 
-## Separate defect seen while testing, not fixed here
+## Related defect, fixed separately
 
-The LLVM text backend truncates a computed `f64` that is used in another basic block: the local gets a stack slot, the renamed definition has no recorded type, and the arithmetic is emitted as `i64`. It affects ordinary functions: `fn t(x: f64, c: bool) -> f64: x * 1.5 + (if c: 1.0 else: 2.0)` with `t(3.0, true)` gives 4.0 instead of 5.5. A self-call with a computed `f64` argument beside a capture, `f(n - 1, acc * 1.5)`, hits it too.
+A computed `f64` used in a later block lost its fraction on the LLVM backend, so a self-call such as
+`f(n - 1, acc * 1.5)` beside a capture gave a wrong value. See
+`selfhosted_llvm_float_truncated_across_blocks_2026-12-22`. The spec covers both together.
