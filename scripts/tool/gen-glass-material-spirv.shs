@@ -78,20 +78,67 @@ cat <<'HDR'
 #           8 bits on premultiplied channels, rows before columns.
 HDR
 echo "$sha_line"
-echo
-sh "$repo_root/scripts/tool/spirv-words-to-parts.shs" helper
-echo
-sh "$repo_root/scripts/tool/spirv-words-to-parts.shs" parts "$tmp/words" spirv_glass_material
 cat <<'FN'
-fn spirv_glass_material() -> [u8]:
-    """Validated SPIR-V bytecode for the glass material kernel.
 
-    Two blur dispatches and one composite leave the finished glass rect in the
-    first half of the binding-1 buffer. See the module header for the frozen
-    buffer and push-constant layout.
-    """
+extern fn rt_array_concat(a: [u8], b: [u8]) -> [u8]?
+
+fn _concat_spirv_parts(parts: [[u8]], name: text) -> [u8]:
+    if parts.len() == 0:
+        return []
+    var acc: [u8] = parts[0]
+    var i = 1
+    while i < parts.len():
+        if val joined = rt_array_concat(acc, parts[i]):
+            acc = joined
+        else:
+            panic("{name}: native rt_array_concat refused part (nil)")
+        i = i + 1
+    acc
 FN
-sh "$repo_root/scripts/tool/spirv-words-to-parts.shs" join "$tmp/words" spirv_glass_material
+
+awk '
+BEGIN {
+    letters = "abcdefghijklmnopqrstuvwxyz"
+    max_lines = 240
+    n = 0
+}
+{
+    lines[n++] = $0
+}
+END {
+    p = 0
+    for (start = 0; start < n; start += max_lines) {
+        p++
+        letter = substr(letters, p, 1)
+        printf "\nfn _spirv_glass_material_part_%s() -> [u8]:\n    [\n", letter
+        end = start + max_lines
+        if (end > n) end = n
+        for (i = start; i < end; i++) {
+            line = lines[i]
+            if (i == end - 1) sub(/,[[:space:]]*$/, "", line)
+            print line
+        }
+        print "    ]"
+    }
+    print ""
+    print "fn spirv_glass_material() -> [u8]:"
+    print "    \"\"\"Validated SPIR-V bytecode for the glass material kernel."
+    print ""
+    print "    Two blur dispatches and one composite leave the finished glass rect in the"
+    print "    first half of the binding-1 buffer. See the module header for the frozen"
+    print "    buffer and push-constant layout."
+    print "    \"\"\""
+    print "    _concat_spirv_parts(["
+    for (k = 1; k <= p; k++) {
+        letter = substr(letters, k, 1)
+        comma = (k < p) ? "," : ""
+        printf "        _spirv_glass_material_part_%s()%s\n", letter, comma
+    }
+    print "    ], \"spirv_glass_material\")"
+}
+' <<WORDS_EOF
+$(tail -n +2 "$tmp/words")
+WORDS_EOF
 } > "$out"
 
 echo "wrote $out"
