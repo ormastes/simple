@@ -2519,7 +2519,46 @@ pub fn parse_gradient_stops_on_line(raw: text, line_q10: i64, em_px: i32) -> [Gr
         i3 = i3 + 1
     stops
 
+val CSS_TIMING_LIST_MAX_ITEMS: i64 = 64
+
+fn timing_list_first(raw: text) -> text:
+    css_timing_list_items(raw)[0]
+
+fn timing_list_first_ms(raw: text) -> i32:
+    parse_css_time_ms(timing_list_first(raw))
+
+# "d1,d2|e1,e2" of a list-valued `animation` or `transition` shorthand, ""
+# for a single item (Style.animation_times).
+fn timing_list_times(raw: text) -> text:
+    val items = css_timing_list_items(raw)
+    if items.len() < 2:
+        return ""
+    var durations: [text] = []
+    var delays: [text] = []
+    for item in items:
+        durations.push("{parse_transition_nth_time_ms(item, 0)}")
+        delays.push("{parse_transition_nth_time_ms(item, 1)}")
+    durations.join(",") + "|" + delays.join(",")
+
+# `times` after a `*-duration` (part 0) or `*-delay` (part 1) longhand.
+fn timing_list_set_times(times: text, part: i64, raw: text, duration_ms: i32, delay_ms: i32) -> text:
+    var values: [text] = []
+    for item in css_timing_list_items(raw):
+        values.push("{parse_css_time_ms(item)}")
+    val old = if times == "": ["{duration_ms}", "{delay_ms}"] else: times.split("|")
+    val durations = if part == 0: values.join(",") else: old[0]
+    val delays = if part == 1: values.join(",") else: old[1]
+    if not durations.contains(",") and not delays.contains(","):
+        return ""
+    durations + "|" + delays
+
 fn parse_transition_property_name(raw: text) -> text:
+    val items = css_timing_list_items(raw)
+    if items.len() > 1:
+        var parsed: [text] = []
+        for item in items:
+            parsed.push(parse_transition_property_name(item))
+        return parsed.join(", ")
     for part in css_timing_shorthand_tokens(raw):
         val token = part.trim().lower()
         if (
@@ -2530,6 +2569,12 @@ fn parse_transition_property_name(raw: text) -> text:
     "all"
 
 fn parse_transition_timing(raw: text) -> text:
+    val items = css_timing_list_items(raw)
+    if items.len() > 1:
+        var parsed: [text] = []
+        for item in items:
+            parsed.push(parse_transition_timing(item))
+        return parsed.join(", ")
     for raw_token in css_timing_shorthand_tokens(raw):
         val token = raw_token.trim().lower()
         if parse_timing_function(token).is_some():
@@ -2565,6 +2610,12 @@ fn parse_animation_iteration_number_token(raw: text) -> f64?:
     None
 
 fn parse_animation_name(raw: text) -> text:
+    val items = css_timing_list_items(raw)
+    if items.len() > 1:
+        var parsed: [text] = []
+        for item in items:
+            parsed.push(parse_animation_name(item))
+        return parsed.join(", ")
     val parts = css_timing_shorthand_tokens(raw)
     for part in parts:
         val token = part.trim().lower()
@@ -2585,6 +2636,12 @@ fn parse_animation_name(raw: text) -> text:
     "none"
 
 fn parse_animation_iteration_count(raw: text) -> text:
+    val items = css_timing_list_items(raw)
+    if items.len() > 1:
+        var parsed: [text] = []
+        for item in items:
+            parsed.push(parse_animation_iteration_count(item))
+        return parsed.join(", ")
     val parts = css_timing_shorthand_tokens(raw)
     for part in parts:
         val token = part.trim().lower()
@@ -2670,6 +2727,14 @@ fn animation_declaration_value_is_valid(prop: text, raw: text) -> bool:
     val value = raw.trim().lower()
     if value.len() == 0:
         return false
+    val items = css_timing_list_items(value)
+    if items.len() > 1:
+        if items.len().to_i64() > CSS_TIMING_LIST_MAX_ITEMS:
+            return false
+        for item in items:
+            if not animation_declaration_value_is_valid(prop, item):
+                return false
+        return true
     if prop == "animation":
         return animation_shorthand_is_valid(value)
     if prop == "animation-name":
@@ -2737,6 +2802,19 @@ fn transition_declaration_value_is_valid(prop: text, raw: text) -> bool:
     val value = raw.trim().lower()
     if value.len() == 0:
         return false
+    val items = css_timing_list_items(value)
+    if items.len() > 1:
+        if items.len().to_i64() > CSS_TIMING_LIST_MAX_ITEMS:
+            return false
+        for item in items:
+            if not transition_declaration_value_is_valid(prop, item):
+                return false
+            # `none` stands alone (CSS Transitions 1 sec. 2.1 and 2.5).
+            if prop == "transition-property" and item == "none":
+                return false
+            if prop == "transition" and parse_transition_property_name(item) == "none":
+                return false
+        return true
     if prop == "transition":
         return transition_shorthand_is_valid(value)
     if prop == "transition-property":
