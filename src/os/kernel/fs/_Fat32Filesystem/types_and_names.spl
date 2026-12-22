@@ -624,7 +624,7 @@ fn fat32_name_needs_lfn(name: text) -> bool:
     while i < name.len():
         val c = name.char_code_at(i)
         if c == 0x2E:
-            if i != dot:
+            if i != dot or i == 0:
                 return true             # more than one dot, or a leading dot
         else:
             if c >= 97 and c <= 122:
@@ -833,3 +833,41 @@ fn fat32_make_dirent(field: [u8], attr: u8, cluster: u32, size: u32) -> [u8]:
     e
 
 # -- Driver state --------------------------------------------------------------
+
+fn fat32_encode_entry(name: text, field: [u8], nslots: i32, attr: u8, cluster: u32, size: u32) -> [u8]:
+    """Directory bytes for one name: its long-name slots, then the 8.3 entry.
+
+    LFN slots are stored highest-sequence FIRST, which is the order the read
+    side (fat32_dir_find_entry) prepends fragments in.
+    """
+    val csum = fat32_lfn_checksum(field)
+    var bytes: [u8] = []
+    var si = nslots
+    while si >= 1:
+        val slot = fat32_make_lfn_slot(name, si, nslots, csum)
+        var bi = 0
+        while bi < 32:
+            bytes.push(slot[bi])
+            bi = bi + 1
+        si = si - 1
+    val ent = fat32_make_dirent(field, attr, cluster, size)
+    var ei = 0
+    while ei < 32:
+        bytes.push(ent[ei])
+        ei = ei + 1
+    bytes
+
+fn fat32_name_storable(name: text) -> bool:
+    """True when lookup finds `name` again after it is written.
+
+    Lookup and listing stop at a long name they reject, so writing one hides
+    every later file in the directory. This refuses names that are too long,
+    end in a dot or space, or hold a character FAT32 forbids or the encoder
+    cannot write.
+    """
+    var field = fat32_short_field(name)
+    var nslots = 0
+    if fat32_name_needs_lfn(name):
+        field = fat32_gen_short_field(name, 1)
+        nslots = fat32_lfn_slot_count(name)
+    fat32_dir_find_entry(fat32_encode_entry(name, field, nslots, FAT32_ATTR_ARCHIVE, 0u32, 0u32), name) >= 0

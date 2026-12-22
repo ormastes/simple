@@ -136,8 +136,8 @@ impl Fat32Filesystem:
                 run_start = -1
             idx = idx + 1
         # Not enough contiguous room — grow the directory by one cluster. A
-        # name needs at most 21 slots and a cluster has at least 16, so two are
-        # enough unless the disk lost the zeroing writes.
+        # name of 255 characters needs 21 slots and a cluster has at least 16,
+        # so two are enough unless the disk lost the zeroing writes.
         if grown == 2:
             return Err(EIO)
         val ch = self._dir_chain(dev, dir_cluster)
@@ -199,24 +199,7 @@ impl Fat32Filesystem:
             return Err(ch_r.unwrap_err())
         val chain = ch_r.unwrap()
 
-        # LFN slots are stored highest-sequence FIRST, which is the order the
-        # read side (fat32_dir_find_entry) prepends fragments in.
-        val csum = fat32_lfn_checksum(field)
-        var bytes: [u8] = []
-        var si = nslots
-        while si >= 1:
-            val slot = fat32_make_lfn_slot(name, si, nslots, csum)
-            var bi = 0
-            while bi < 32:
-                bytes.push(slot[bi])
-                bi = bi + 1
-            si = si - 1
-        val ent = fat32_make_dirent(field, attr, cluster, size)
-        var ei = 0
-        while ei < 32:
-            bytes.push(ent[ei])
-            ei = ei + 1
-
+        val bytes = fat32_encode_entry(name, field, nslots, attr, cluster, size)
         val wr = self._write_dir_bytes(dev, chain, flat_off, bytes)
         if wr.is_err():
             return Err(wr.unwrap_err())
@@ -228,13 +211,16 @@ impl Fat32Filesystem:
         Ok(addr)
 
     fn _parent_dir_cluster(self, dev: BlockDevice, path: text) -> Result<u32, i32>:
-        """First cluster of the directory that should CONTAIN `path`.
+        """First cluster of the directory that should CONTAIN the new `path`.
+        EINVAL when its last component is not a name FAT32 can store.
 
         Single-component paths live in the root directory; anything deeper is
         located with resolve_path() on the parent prefix. Callers refuse a
         path without components.
         """
         val parts = fat32_split_path(path)
+        if not fat32_name_storable(parts[parts.len() - 1]):
+            return Err(EINVAL)
         if parts.len() == 1:
             return Ok(self.root_cluster)
         var parent = ""

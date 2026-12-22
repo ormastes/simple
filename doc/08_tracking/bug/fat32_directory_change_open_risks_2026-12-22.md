@@ -31,5 +31,13 @@ paths; these cases remain. Files are under `src/os/kernel/fs/`.
    mount could do it, but it must not hide a copy that is damaged for another
    reason.
 
+6. **Files hidden behind a broken long name.** Lookup and listing stop at a
+   long name they reject, so later files in that directory are invisible and
+   the entry cannot be deleted. The driver itself wrote such names until
+   2026-12-23, for example `a:b.txt`; it now refuses them
+   (`fat32_name_storable`). A volume that already holds one still needs a
+   repair. Names outside ASCII, such as `日本.txt`, are refused too, because the
+   driver cannot write UTF-16 yet.
+
 A failed delete can also leave clusters that no file uses. That wastes space
 and loses no data.
