@@ -769,7 +769,16 @@ impl Lowerer {
                 None => pos_iter.next(),
             };
             if let Some(expr) = provided_expr {
-                let value = self.lower_expr(expr, ctx)?;
+                // `flag: opt.?` into a `bool` slot is a test, not a value: the
+                // value form is `T?` and its nil word 3 reads back as true.
+                let bool_slot = registry_fields
+                    .as_ref()
+                    .is_some_and(|rf| rf.iter().any(|(f, t)| f == field_name && *t == TypeId::BOOL));
+                let value = if bool_slot && matches!(expr, Expr::ExistsCheck(_)) {
+                    self.lower_condition(expr, ctx)?
+                } else {
+                    self.lower_expr(expr, ctx)?
+                };
                 if let Some(field_ty) = trusted_field_types.as_ref().and_then(|t| t.get(field_index)) {
                     let slot = format!("field `{name}.{field_name}`");
                     self.reject_callable_for_enum_slot(*field_ty, &value, &slot)?;
