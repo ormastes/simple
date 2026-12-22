@@ -5,9 +5,8 @@
 # Needs mkfs.vfat and fsck.vfat; no root and no mount.
 # Verdict is the last line. Exit 0 PASS, 1 FAIL, 2 ERROR (nothing was checked).
 #
-# fsck.vfat findings that are allowed:
-#   everywhere: a wrong free-cluster count (the engine does not write FSInfo)
-#   after a cut: the "not clean" mark and clusters that no file uses
+# fsck.vfat findings that are allowed after a cut only: the "not clean" mark,
+# a wrong free-cluster count and clusters that no file uses.
 LC_ALL=C
 export LC_ALL
 tool=$1
@@ -34,7 +33,7 @@ fsck_clean() { # image, label, extra allowed pattern
     checks=$((checks + 1))
     # The images are smaller than the format asks for; that warning is expected.
     fsck.vfat -n -l "$1" > "$work/fsck" 2>&1
-    bad=$(grep -vE "^fsck\.fat |^Checking (file|we can)|^Free cluster summary|^ *\(?[0-9]+ (vs|\()|^Leaving filesystem|files?, [0-9]+/[0-9]+ clusters|Auto-(setting|correct)|^File |^Warning: Filesystem is FAT32 according|^  but has only [0-9]+ clusters|^  This may lead to problems on some|^  ?/|^$|^There (is|are) differences between boot|${3:-^$}" "$work/fsck")
+    bad=$(grep -vE "^fsck\.fat |^Checking (file|we can)|^Leaving filesystem|files?, [0-9]+/[0-9]+ clusters|Auto-(setting|correct)|^File |^Warning: Filesystem is FAT32 according|^  but has only [0-9]+ clusters|^  This may lead to problems on some|^  ?/|^$|^There (is|are) differences between boot|${3:-^$}" "$work/fsck")
     if [ -n "$bad" ]; then
         fail "$2: fsck.vfat says:"
         echo "$bad" | head -5
@@ -74,7 +73,7 @@ cut_test() { # label, preparing script, script to cut
         checks=$((checks + 1))
         found=$(grep -c ': ok size=' "$work/out")
         [ "$found" = "$5" ] || { fail "$1, cut after $stop writes: $found readable names, expected $5"; cat "$work/out"; }
-        fsck_clean "$work/cut.img" "$1, cut after $stop writes" "[Dd]irty bit|not properly unmounted|^Reclaimed|^Orphan|unused clusters?|^ +Contains a free cluster"
+        fsck_clean "$work/cut.img" "$1, cut after $stop writes" "^Free cluster summary|[Dd]irty bit|not properly unmounted|^Reclaimed|^Orphan|unused clusters?|^ +Contains a free cluster"
         stop=$((stop + 1))
     done
     [ "$done_at" -ge 1 ] || fail "$1: the change never finished"
@@ -88,7 +87,7 @@ cut_test "replace" 'put\t/KEEP.TXT\t1600\t65\nput\t/A.TXT\t600\t66' 'replace\t/A
 cut_test "delete" 'put\t/K.TXT\t600\t65\nput\t/A.TXT\t1600\t65' 'rm\t/A.TXT' 'cat\t/K.TXT' 1
 cut_test "mkdir" 'put\t/K.TXT\t600\t65' 'mkdir\t/DOCS' 'cat\t/K.TXT\nls\t/DOCS' 1
 
-# The mark that a cut replace leaves in the source entry (byte 12, 0x40): fsck.vfat
+# The mark that a cut replace leaves in the source entry (byte 12, 0x60): fsck.vfat
 # must not complain about it, and must keep it when it writes the volume back.
 new_image "$work/base.img"
 run_tool "$work/base.img" 'put\t/KEEP.TXT\t1600\t65\nput\t/A.TXT\t600\t66'
@@ -98,11 +97,11 @@ mark_byte() {
     od -An -tu1 -j $((at + 12)) -N 1 "$work/base.img" | tr -d ' '
 }
 checks=$((checks + 1))
-[ "$(mark_byte)" = 64 ] || fail "mark: the source entry is not marked ($(mark_byte))"
-fsck_clean "$work/base.img" "mark" "[Dd]irty bit|not properly unmounted"
+[ "$(mark_byte)" = 96 ] || fail "mark: the source entry is not marked ($(mark_byte))"
+fsck_clean "$work/base.img" "mark" "^Free cluster summary|[Dd]irty bit|not properly unmounted"
 fsck.vfat -a "$work/base.img" > "$work/fsck" 2>&1
 checks=$((checks + 1))
-[ "$(mark_byte)" = 64 ] || fail "mark: fsck.vfat -a changed it to $(mark_byte)"
+[ "$(mark_byte)" = 96 ] || fail "mark: fsck.vfat -a changed it to $(mark_byte)"
 run_tool "$work/base.img" 'cat\t/KEEP.TXT\ncat\t/A.TXT'
 expect_line "mark" "cat /KEEP.TXT: ok size=1600 sum=104000"
 expect_line "mark" "cat /A.TXT: ok size=600 sum=39600"

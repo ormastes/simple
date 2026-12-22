@@ -146,6 +146,9 @@ class Fat32Core:
     _block_cache_blocks: [[u8]]
     _block_cache_valid: bool
     _next_free_hint: u32
+    _fs_info_sector: u32        # 0: the volume has none
+    _free_count: i64            # free clusters; -1 means unknown
+    _free_count_saved: i64      # the same number as the disk has it
 
 impl Fat32Core:
     static fn new(device: BlockDevice) -> Fat32Core:
@@ -175,7 +178,10 @@ impl Fat32Core:
             _block_cache_start: 0,
             _block_cache_blocks: [],
             _block_cache_valid: false,
-            _next_free_hint: 2
+            _next_free_hint: 2,
+            _fs_info_sector: 0,
+            _free_count: -1,
+            _free_count_saved: -1
         )
 
     fn _zero_sector(size: u32) -> [u8]:
@@ -331,12 +337,14 @@ impl Fat32Core:
             Ok(acknowledged): acknowledged
             Err(_): false
         self.mounted = true
+        self._load_free_count(bpb.fs_info_sector.to_u32())
         fat32_finish_cut_renames(self)
         Ok(())
 
     me fn unmount() -> Result<(), text>:
         if self.mounted:
             self.flush_dirty_clusters()?
+            self._save_free_count()
             if self.durable_flush_supported:
                 val durable = self._device_flush()?
                 if not durable:
@@ -366,6 +374,9 @@ impl Fat32Core:
         self._block_cache_blocks = []
         self._block_cache_valid = false
         self._next_free_hint = 2
+        self._fs_info_sector = 0
+        self._free_count = -1
+        self._free_count_saved = -1
         Ok(())
 
     me fn read_fat_entry(cluster: u32) -> Result<u32, text>:
@@ -407,6 +418,41 @@ impl Fat32Core:
                 free_count = free_count + 1
             cluster = cluster + 1
         Ok(free_count)
+
+    # FSInfo holds the number of free clusters, for disk checkers and for systems
+    # that do not count themselves. It is only advice, so an error here is no
+    # error of the operation, and nothing in this engine relies on it.
+
+    me fn _load_free_count(sector: u32):
+        if sector == 0 or sector >= self.reserved_sectors:
+            return
+        val read = self._device_read_sector(sector.to_u64())
+        if read.is_err():
+            return
+        val info = read.unwrap()
+        if info.len() < 512 or _read_u32_le(info, 0) != 0x41615252 or _read_u32_le(info, 484) != 0x61417272:
+            return
+        self._fs_info_sector = sector
+        val count = _read_u32_le(info, 488).to_i64()
+        if count <= self.total_clusters.to_i64():
+            self._free_count = count
+            self._free_count_saved = count
+
+    me fn _save_free_count():
+        if self._fs_info_sector == 0 or self._free_count == self._free_count_saved:
+            return
+        val read = self._device_read_sector(self._fs_info_sector.to_u64())
+        if read.is_err() or read.unwrap().len() < 512:
+            return
+        var info = read.unwrap()
+        # The second number is the cluster that was given out last.
+        val numbers = [self._free_count, self._next_free_hint.to_i64() - 1]
+        var i = 0
+        while i < 8:
+            info[488 + i] = ((numbers[i / 4] >> ((i % 4) * 8)) & 0xFF).to_u8()
+            i = i + 1
+        if self._device_write_sector(self._fs_info_sector.to_u64(), info).is_ok():
+            self._free_count_saved = self._free_count
 
     # --- Cluster chain helpers ---
 
@@ -543,13 +589,16 @@ impl Fat32Core:
         Ok(())
 
     me fn sync() -> Result<(), text>:
-        self.flush_dirty_clusters()
+        self.flush_dirty_clusters()?
+        self._save_free_count()
+        Ok(())
 
     me fn sync_durable(handle: FileHandle) -> Result<(), text>:
         self.get_open_file(handle)?
         if not self.durable_flush_supported:
             return Err("FAT32 durable flush unavailable")
         self.flush_dirty_clusters()?
+        self._save_free_count()
         val durable = self._device_flush()?
         if not durable:
             return Err("FAT32 device rejected durable flush")
@@ -605,6 +654,7 @@ impl Fat32Core:
             Ok(value): value
             Err(_): return Err("failed to read FAT for write")
         val masked = value & 0x0FFFFFFF
+        val was_free = (_read_u32_le(buffer, entry_offset) & 0x0FFFFFFF) == FAT32_FREE
         buffer[entry_offset] = (masked & 0xFF).to_u8()
         buffer[entry_offset + 1] = ((masked >> 8) & 0xFF).to_u8()
         buffer[entry_offset + 2] = ((masked >> 16) & 0xFF).to_u8()
@@ -617,6 +667,11 @@ impl Fat32Core:
             val write_rc = self._device_write_sector(fat_sector + fat.to_u64() * self.fat_size.to_u64(), buffer)
             if write_rc.is_err():
                 return Err("failed to write FAT entry")
+            if fat == 0 and cluster >= 2 and self._free_count >= 0:
+                if was_free and masked != 0:
+                    self._free_count = self._free_count - 1
+                elif masked == 0 and not was_free:
+                    self._free_count = self._free_count + 1
             fat = fat + 1
         Ok(())
 

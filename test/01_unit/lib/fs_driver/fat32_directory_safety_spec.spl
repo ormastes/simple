@@ -390,19 +390,22 @@ describe "FAT32 replace":
                 expect(_ds_entry_byte(device.disk, 0x41u8, 12)).to_equal(0)
 
     it "removes the marked name only when one other name has the data":
+        # 0x60: marked, and the volume was clean before. Then it is clean again.
         for sharers in [1, 2]:
-            val device = DsDevice.new()
-            var core = _ds_core(device)
-            for name in ["/A.TXT", "/B.TXT", "/C.TXT"]:
-                _ds_write(core, name, [65u8])
-            val data = _ds_entry_byte(device.disk, 0x41u8, 26)
-            _ds_edit_entry(device.disk, 0x41u8, 12, 0x40)
-            _ds_edit_entry(device.disk, 0x42u8, 26, data)
-            if sharers == 2:
-                _ds_edit_entry(device.disk, 0x43u8, 26, data)
-            _ds_set_fat(device.disk, 1, 0x07FFFFFF)
-            var after = _ds_core(device)
-            expect(_ds_names(after, "/")).to_equal(if sharers == 1: "b.txt;c.txt;" else: "a.txt;b.txt;c.txt;")
+            for mark in [0x40, 0x60]:
+                val device = DsDevice.new()
+                var core = _ds_core(device)
+                for name in ["/A.TXT", "/B.TXT", "/C.TXT"]:
+                    _ds_write(core, name, [65u8])
+                val data = _ds_entry_byte(device.disk, 0x41u8, 26)
+                _ds_edit_entry(device.disk, 0x41u8, 12, mark)
+                _ds_edit_entry(device.disk, 0x42u8, 26, data)
+                if sharers == 2:
+                    _ds_edit_entry(device.disk, 0x43u8, 26, data)
+                _ds_set_fat(device.disk, 1, 0x07FFFFFF)
+                var after = _ds_core(device)
+                expect(_ds_names(after, "/")).to_equal(if sharers == 1: "b.txt;c.txt;" else: "a.txt;b.txt;c.txt;")
+                expect((_ds_disks[device.disk].sectors[DS_FAT][7].to_i64() & 0x08) != 0).to_equal(mark == 0x60)
 
     it "changes nothing on a volume that another system left not clean":
         val device = DsDevice.new()
@@ -424,6 +427,40 @@ describe "FAT32 replace":
             expect(_ds_error(core.rename("/A.TXT", name))).to_equal("no error")
         expect(_ds_names(core, "/")).to_equal("a.txt;")
         expect(_ds_first_byte(core, "/A.TXT")).to_equal(65)
+
+describe "FAT32 free cluster count":
+    it "is right on the disk after every change":
+        val device = DsDevice.new()
+        var state = _ds_disks[device.disk]
+        var boot = state.sectors[0]
+        boot[48] = 1u8
+        state.sectors[0] = boot
+        var info = _ds_put_u32(state.sectors[1], 0, 0x41615252)
+        info = _ds_put_u32(info, 484, 0x61417272)
+        state.sectors[1] = _ds_put_u32(info, 488, 219)
+        _ds_disks[device.disk] = state
+        var core = _ds_core(device)
+        var data: [u8] = []
+        while data.len() < 1200:
+            data.push(65u8)
+        _ds_write(core, "/A.TXT", data)
+        expect(_ds_disks[device.disk].sectors[1][488].to_i64()).to_equal(216)
+        _ds_write(core, "/B.TXT", [66u8])
+        expect(_ds_error(core.mkdir("/SUB"))).to_equal("no error")
+        expect(_ds_disks[device.disk].sectors[1][488].to_i64()).to_equal(214)
+        expect(_ds_error(core.replace("/B.TXT", "/A.TXT"))).to_equal("no error")
+        expect(_ds_disks[device.disk].sectors[1][488].to_i64()).to_equal(217)
+        expect(_ds_error(core.rmdir("/SUB"))).to_equal("no error")
+        expect(_ds_error(core.unlink("/A.TXT"))).to_equal("no error")
+        expect(_ds_disks[device.disk].sectors[1][488].to_i64()).to_equal(219)
+        expect(core.count_free_clusters().unwrap().to_i64()).to_equal(219)
+
+    it "stays unknown when the volume does not know it":
+        val device = DsDevice.new()
+        var core = _ds_core(device)
+        _ds_write(core, "/A.TXT", [65u8])
+        for byte in _ds_disks[device.disk].sectors[1]:
+            expect(byte.to_i64()).to_equal(0)
 
 describe "FAT32 allocation tables":
     it "keeps both copies equal":

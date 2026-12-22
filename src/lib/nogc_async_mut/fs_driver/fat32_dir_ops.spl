@@ -26,6 +26,9 @@ val _FAT32_CLEAN_VOLUME: u32 = 0x08000000
 # Set in byte 12 of the source entry of a rename or replace until it is deleted.
 # Windows uses the bits 0x01, 0x02, 0x08 and 0x10 of that byte.
 val _FAT32_RENAME_SOURCE: i64 = 0x40
+# The volume was marked clean before that rename.
+val _FAT32_RENAME_ON_CLEAN: i64 = 0x20
+val _FAT32_RENAME_BITS: i64 = 0x60
 
 struct Fat32Parent:
     """The directory that holds, or will hold, the last part of a path."""
@@ -104,6 +107,7 @@ fn _fat32_mark_deleted(mut core: Fat32Core, chain: [u32], record: Fat32DirRecord
 fn _fat32_free_clusters(mut core: Fat32Core, chain: [u32]) -> Result<(), text>:
     for cluster in chain:
         core.write_fat_entry(cluster, FAT32_FREE)?
+    core._save_free_count()
     Ok(())
 
 fn _fat32_name_is_free(mut core: Fat32Core, cluster: u32, name: text) -> Result<(), text>:
@@ -146,6 +150,7 @@ fn fat32_mkdir(mut core: Fat32Core, path: text) -> Result<(), text>:
     core._order_writes()?
     val placed = _fat32_place_entry(core, chain, image, slot, _fat32_new_entry(field, FAT32_ATTR_DIRECTORY, new_cluster))
     core.invalidate_dentry_cache()
+    core._save_free_count()
     placed
 
 fn _fat32_dot_field(dots: i64) -> [u8]:
@@ -238,7 +243,7 @@ fn fat32_replace(mut core: Fat32Core, source_path: text, target_path: text) -> R
         core._prepare_file_unlink(target.cluster)?
     val was_clean = _fat32_begin_rename(core, source_chain, source_image, source)?
     # Everything but the name comes from the source.
-    val target_flags = target_image[target.entry_offset + 12].to_i64() & (0xFF - _FAT32_RENAME_SOURCE)
+    val target_flags = target_image[target.entry_offset + 12].to_i64() & (0xFF - _FAT32_RENAME_BITS)
     var rest: [u8] = [source.attr, target_flags.to_u8()]
     var i: i64 = 13
     while i < FAT32_ENTRY_BYTES:
@@ -324,7 +329,8 @@ fn _fat32_begin_rename(mut core: Fat32Core, chain: [u32], image: [u8], source: F
     if was_clean:
         core.write_fat_entry(1u32, state - _FAT32_CLEAN_VOLUME)?
         core._order_writes()?
-    val flags = image[source.entry_offset + 12].to_i64() | _FAT32_RENAME_SOURCE
+    val mark = if was_clean: _FAT32_RENAME_BITS else: _FAT32_RENAME_SOURCE
+    val flags = (image[source.entry_offset + 12].to_i64() & (0xFF - _FAT32_RENAME_BITS)) | mark
     core._write_dir_range(chain, source.entry_offset + 12, [flags.to_u8()])?
     core._order_writes()?
     Ok(was_clean)
@@ -379,8 +385,11 @@ fn fat32_finish_cut_renames(mut core: Fat32Core):
     that is marked as not clean is searched, and only entries that a rename
     marked are changed. A marked entry goes when exactly one other entry has
     the same data; else only its mark goes. An empty file has no data to
-    compare, so it stays. The volume stays marked as not clean: clusters that
-    no file uses can be left, and this is not a disk checker.
+    compare, so it stays.
+
+    Then the volume is marked clean again if it was clean before the rename. If
+    not, or if the cut came at a moment that left no marked entry, only a disk
+    checker does that. Clusters that no file uses can be left in both cases.
     """
     val state = core.read_fat_entry(1u32)
     if state.is_err() or (state.unwrap() & _FAT32_CLEAN_VOLUME) != 0u32:
@@ -396,15 +405,19 @@ fn fat32_finish_cut_renames(mut core: Fat32Core):
     if second_walk.is_err():
         return
     val entries = second_walk.unwrap()
+    var finished = true
+    var was_clean = false
     for source in entries:
         if _fat32_is_rename_source(source):
-            _fat32_finish_one_rename(core, source, entries)
+            if (source.bytes[12].to_i64() & _FAT32_RENAME_ON_CLEAN) != 0:
+                was_clean = true
+            if _fat32_finish_one_rename(core, source, entries).is_err():
+                finished = false
     core.invalidate_dentry_cache()
+    _fat32_end_rename(core, finished and was_clean)
 
-fn _fat32_finish_one_rename(mut core: Fat32Core, source: Fat32FoundEntry, entries: [Fat32FoundEntry]):
-    val chain = core.follow_chain(source.directory)
-    if chain.is_err():
-        return
+fn _fat32_finish_one_rename(mut core: Fat32Core, source: Fat32FoundEntry, entries: [Fat32FoundEntry]) -> Result<(), text>:
+    val chain = core.follow_chain(source.directory)?
     var users = 0
     var other_directory: u32 = 0u32
     for entry in entries:
@@ -415,10 +428,9 @@ fn _fat32_finish_one_rename(mut core: Fat32Core, source: Fat32FoundEntry, entrie
     if users == 2 and other_directory >= 2u32:
         if (source.record.attr & FAT32_ATTR_DIRECTORY) != 0u8:
             _fat32_set_parent(core, source.record.cluster, other_directory)
-        val _removed = _fat32_mark_deleted(core, chain.unwrap(), source.record)
-        return
-    val flags = source.bytes[12].to_i64() & (0xFF - _FAT32_RENAME_SOURCE)
-    val _cleared = core._write_dir_range(chain.unwrap(), source.record.entry_offset + 12, [flags.to_u8()])
+        return _fat32_mark_deleted(core, chain, source.record)
+    val flags = source.bytes[12].to_i64() & (0xFF - _FAT32_RENAME_BITS)
+    core._write_dir_range(chain, source.record.entry_offset + 12, [flags.to_u8()])
 
 fn _fat32_set_parent(mut core: Fat32Core, directory: u32, parent: u32):
     """Correct the ".." of a directory that moved. An error is ignored: a
