@@ -171,6 +171,35 @@ jobs:
             tools/counterpart/sdk/c
           sparse-checkout-cone-mode: true
 
+      # The event payload's base.sha can lag the base GitHub actually merged
+      # (#19538: payload 5ec6fe9, merge parent f5de7b0), which failed the exact
+      # parent checks below before any gate ran. Take the base from GitHub's own
+      # merge commit, only when it descends from the event base and is on the
+      # target branch. The stale-candidate step at the end still requires it to
+      # be the live release tip.
+      - name: Bind the PR base to the merge commit under test
+        id: pr_base
+        if: github.event_name == 'pull_request'
+        shell: sh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -eu
+          [ "$(git rev-parse HEAD)" = "$GITHUB_SHA" ]
+          set -- $(git --no-replace-objects cat-file commit "$GITHUB_SHA" | sed -n '/^$/q; s/^parent //p')
+          [ "$#" -eq 2 ] && [ "$2" = "$HEAD_SHA" ] || { echo "PR candidate is not a merge of the author head"; exit 2; }
+          if [ "$1" != "$EVENT_BASE" ]; then
+            for _pair in "$EVENT_BASE...$1" "$1...$BASE_REF"; do
+              _st=$(gh api "repos/$GITHUB_REPOSITORY/compare/$_pair" --jq .status)
+              case "$_st" in ahead|identical) ;; *) echo "PR base not proven: $_pair is ${_st:-unknown}"; exit 2 ;; esac
+            done
+            echo "event base $EVENT_BASE lags merge base $1; using the merge base"
+          fi
+          echo "sha=$1" >> "$GITHUB_OUTPUT"
+
       # Release promotion (2026-11-27): a PR based on main whose head is already
       # published on a versioned release/<x.y> line, with main an ancestor of
       # it, carries no content that was not already gated by this same
@@ -188,7 +217,7 @@ jobs:
         shell: sh
         env:
           BASE_REF: ${{ github.event.pull_request.base.ref }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_SHA: ${{ steps.pr_base.outputs.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           rm -f "$RUNNER_TEMP/release-promotion-admitted"
@@ -254,7 +283,7 @@ jobs:
       - name: Provision guard tools and verify LLVM toolchain
         shell: sh
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_SHA: ${{ steps.pr_base.outputs.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PR_COMMITS: ${{ github.event.pull_request.commits }}
         run: |
@@ -372,7 +401,7 @@ jobs:
       - name: Exercise traceability enforcement on the candidate
         shell: sh
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_SHA: ${{ steps.pr_base.outputs.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           QUEUE_BASE_SHA: ${{ github.event.merge_group.base_sha }}
           QUEUE_HEAD_SHA: ${{ github.event.merge_group.head_sha }}
@@ -615,7 +644,7 @@ jobs:
       - name: Fast push-tier and contract gates on the PR range
         shell: sh
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_SHA: ${{ steps.pr_base.outputs.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           QUEUE_BASE_SHA: ${{ github.event.merge_group.base_sha }}
           QUEUE_HEAD_SHA: ${{ github.event.merge_group.head_sha }}
@@ -923,7 +952,7 @@ jobs:
         shell: sh
         env:
           RELEASE_REF: ${{ github.base_ref }}
-          EVENT_BASE: ${{ github.event.pull_request.base.sha }}
+          EVENT_BASE: ${{ steps.pr_base.outputs.sha }}
         run: |
           set -eu
           # Bind the seal verdict to the merge's first parent, even in a
