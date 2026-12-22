@@ -1,0 +1,53 @@
+#!/bin/sh
+# Spec for scripts/check/check-elf-no-ud2-stubs.shs.
+# Usage: sh test/00_unit/scripts/check/check_elf_no_ud2_stubs_spec.shs [checker]
+# Needs clang (x86_64 ELF assembler) and llvm-objdump/objdump.
+# Optional: UD2_STUB_SAMPLE_ELF=<elf> UD2_STUB_SAMPLE_COUNT=<n> also checks a
+# real kernel (the stale 2026-11-22 seed desktop ELF reports 119).
+set -eu
+
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+checker=${1:-$here/../../../../scripts/check/check-elf-no-ud2-stubs.shs}
+root=$(mktemp -d "${TMPDIR:-/tmp}/ud2-stub-spec.XXXXXX")
+trap 'rm -rf "$root"' EXIT HUP INT TERM
+
+cc=${CC_ASM:-clang}
+command -v "$cc" >/dev/null 2>&1 || { echo "ud2 stub spec: FAIL — need clang to assemble fixtures" >&2; exit 1; }
+
+asm() { # name body...
+    out=$1; shift
+    printf '%s\n' ".intel_syntax noprefix" ".text" "$@" >"$root/$out.s"
+    "$cc" --target=x86_64-unknown-none-elf -c "$root/$out.s" -o "$root/$out.o"
+}
+
+asm clean \
+    ".globl good_fn" "good_fn:" "push rbp" "mov rbp, rsp" "xor eax, eax" "pop rbp" "ret" \
+    ".globl trap_only" "trap_only:" "ud2"
+asm stubs \
+    ".globl good_fn" "good_fn:" "push rbp" "mov rbp, rsp" "xor eax, eax" "pop rbp" "ret" \
+    ".globl stub_a" "stub_a:" "push rbp" "mov rbp, rsp" "ud2" "int3" \
+    ".globl stub_b" "stub_b:" "push rbp" "mov rbp, rsp" "ud2"
+
+pass=0
+run() { set +e; out=$(sh "$checker" "$@" 2>&1); status=$?; set -e; }
+expect() { # status pattern desc
+    [ "$status" -eq "$1" ] || { echo "FAIL $3: status $status != $1"; echo "$out"; exit 1; }
+    case "$out" in *"$2"*) ;; *) echo "FAIL $3: missing '$2'"; echo "$out"; exit 1 ;; esac
+    pass=$((pass + 1))
+}
+
+run;                        expect 2 "usage"                 "no-arg usage error"
+run "$root/missing.o";      expect 2 "no such file"          "missing file error"
+run "$root/clean.o";        expect 0 "ud2_stub_count=0"      "clean object passes"
+run "$root/stubs.o";        expect 1 "ud2_stub_count=2"      "stub object fails with count"
+expect 1 "<stub_a>" "stub_a listed"
+expect 1 "<stub_b>" "stub_b listed"
+case "$out" in *"<good_fn>"*) echo "FAIL good_fn wrongly listed"; exit 1 ;; esac
+pass=$((pass + 1))
+export UD2_STUB_ALLOW=2; run "$root/stubs.o"; unset UD2_STUB_ALLOW; expect 0 "PASS" "allow threshold"
+
+if [ -n "${UD2_STUB_SAMPLE_ELF:-}" ]; then
+    run "$UD2_STUB_SAMPLE_ELF"
+    expect 1 "ud2_stub_count=${UD2_STUB_SAMPLE_COUNT:-119}" "saved stale-seed ELF"
+fi
+echo "check-elf-no-ud2-stubs spec: $pass/$pass pass"
