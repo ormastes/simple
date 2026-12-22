@@ -681,31 +681,35 @@ impl RuntimeValue {
                 Some(HeapObjectType::Channel) => Some(self),
                 // Immutable leaves: copy the bytes/value into a fresh heap
                 // object so the child's copy outlives the parent's original.
+                // Allocate only AFTER with_typed_ptr returns: it holds the
+                // registry shard lock, and registering a copy that hashes to
+                // the same shard would deadlock on it.
                 Some(HeapObjectType::String) => {
                     super::heap::with_typed_ptr::<super::collections::RuntimeString, _>(
                         self,
                         HeapObjectType::String,
-                        |ptr| unsafe {
-                            let bytes = (*ptr).as_bytes();
-                            super::collections::rt_string_new(bytes.as_ptr(), bytes.len() as u64)
-                        },
+                        |ptr| unsafe { (*ptr).as_bytes().to_vec() },
                     )
+                    .map(|bytes| super::collections::rt_string_new(bytes.as_ptr(), bytes.len() as u64))
                 }
                 Some(HeapObjectType::Float) => super::heap::with_typed_ptr::<super::heap::HeapFloat, _>(
                     self,
                     HeapObjectType::Float,
-                    |ptr| unsafe { RuntimeValue::from_float((*ptr).value) },
-                ),
+                    |ptr| unsafe { (*ptr).value },
+                )
+                .map(RuntimeValue::from_float),
                 Some(HeapObjectType::UInt) => super::heap::with_typed_ptr::<super::heap::HeapUInt, _>(
                     self,
                     HeapObjectType::UInt,
-                    |ptr| unsafe { RuntimeValue::from_u64((*ptr).value) },
-                ),
+                    |ptr| unsafe { (*ptr).value },
+                )
+                .map(RuntimeValue::from_u64),
                 Some(HeapObjectType::Int) => super::heap::with_typed_ptr::<super::heap::HeapInt, _>(
                     self,
                     HeapObjectType::Int,
-                    |ptr| unsafe { RuntimeValue::from_int((*ptr).value) },
-                ),
+                    |ptr| unsafe { (*ptr).value },
+                )
+                .map(RuntimeValue::from_int),
                 // Class/struct instances: a fresh object with the same class
                 // identity and every field independently cloned. A field that
                 // cannot be cloned (mutable container, cycle past the depth

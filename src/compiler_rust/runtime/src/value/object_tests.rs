@@ -1064,3 +1064,30 @@ fn option_release_local_respects_scope_tokens_and_quarantines_retired_scopes() {
     assert_eq!(paused_opt.heap_type(), None);
     assert_eq!(paused_wide.heap_type(), None);
 }
+
+// A copy that hashed to the source's registry shard (1 in 64) used to deadlock:
+// the clone allocated while still holding that shard's lock. 1000 copies of one
+// source make such a collision certain in practice.
+#[test]
+fn isolated_thread_leaf_clone_never_allocates_under_the_registry_lock() {
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let leaves = [
+            crate::value::rt_string_new(b"leaf".as_ptr(), 4),
+            RuntimeValue::from_float(0.1),
+            RuntimeValue::from_u64(u64::MAX),
+            RuntimeValue::from_int(i64::MAX),
+        ];
+        for leaf in leaves {
+            for _ in 0..1000 {
+                let copy = leaf.clone_for_isolated_thread().expect("leaf clones");
+                assert_ne!(copy.0, leaf.0);
+                assert_eq!(copy.heap_type(), leaf.heap_type());
+            }
+        }
+        done.send(()).unwrap();
+    });
+    finished
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("leaf clone deadlocked on its registry shard");
+}
