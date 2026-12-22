@@ -955,15 +955,114 @@ fn native_words_readable(addr: usize, words: usize) -> Option<bool> {
     Some(true)
 }
 
-#[cfg(not(windows))]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn native_words_readable(addr: usize, words: usize) -> Option<bool> {
+    extern "C" {
+        static mach_task_self_: libc::mach_port_t;
+        fn mach_vm_read_overwrite(
+            target_task: libc::vm_map_t,
+            address: u64,
+            size: u64,
+            data: u64,
+            out_size: *mut u64,
+        ) -> libc::kern_return_t;
+    }
+    let mut copy = vec![0usize; words];
+    let bytes = std::mem::size_of_val(copy.as_slice()) as u64;
+    let mut copied = 0u64;
+    let kr = unsafe {
+        mach_vm_read_overwrite(
+            mach_task_self_,
+            addr as u64 & !NATIVE_PTR_TAG_BITS,
+            bytes,
+            copy.as_mut_ptr() as u64,
+            &mut copied,
+        )
+    };
+    Some(kr == 0 && copied == bytes)
+}
+
+// One system call that never faults, whatever the number of mappings.
+// /proc/self/maps answers where a seccomp filter refuses it.
+#[cfg(target_os = "linux")]
+fn native_words_readable(addr: usize, words: usize) -> Option<bool> {
+    let start = (addr as u64 & !NATIVE_PTR_TAG_BITS) as usize;
+    let mut copy = vec![0usize; words];
+    let bytes = std::mem::size_of_val(copy.as_slice());
+    let to = libc::iovec {
+        iov_base: copy.as_mut_ptr().cast(),
+        iov_len: bytes,
+    };
+    let from = libc::iovec {
+        iov_base: start as *mut libc::c_void,
+        iov_len: bytes,
+    };
+    let got = unsafe { libc::process_vm_readv(libc::getpid(), &to, 1, &from, 1, 0) };
+    if got >= 0 {
+        return Some(got as usize == bytes);
+    }
+    if std::io::Error::last_os_error().raw_os_error() == Some(libc::EFAULT) {
+        return Some(false);
+    }
+    let Some(last) = start.checked_add(bytes - 1) else {
+        return Some(false);
+    };
+    Some(native_mapping_access(start)?.0 && native_mapping_access(last)?.0)
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos", target_os = "ios")))]
 fn native_words_readable(_addr: usize, _words: usize) -> Option<bool> {
     None
 }
 
+// (readable, executable) of the mapping that holds `addr`, both false when
+// nothing is mapped there, None when /proc/self/maps cannot be read. Unlike the
+// ELF segment probe this also sees JIT code and heap pages.
+// ponytail: walks every mapping, only for generated code that is not a
+// registered closure; the C twin remembers code pages, add that if spawn shows.
+#[cfg(target_os = "linux")]
+fn native_mapping_access(addr: usize) -> Option<(bool, bool)> {
+    let addr = addr as u64 & !NATIVE_PTR_TAG_BITS;
+    let maps = std::fs::read("/proc/self/maps").ok().filter(|maps| !maps.is_empty())?;
+    for line in maps.split(|byte| *byte == b'\n') {
+        // lo-hi rwxp offset ...
+        let mut fields = line.split(|byte| *byte == b' ');
+        let range = std::str::from_utf8(fields.next()?).ok()?;
+        let Some((lo, hi)) = range.split_once('-') else {
+            continue;
+        };
+        let hex = |digits| u64::from_str_radix(digits, 16).ok();
+        if (hex(lo)?..hex(hi)?).contains(&addr) {
+            let perms = fields.next()?;
+            return Some((perms.first() == Some(&b'r'), perms.get(2) == Some(&b'x')));
+        }
+    }
+    Some((false, false))
+}
+
+// Some(true) when `addr` is executable, Some(false) when it provably is not,
+// None when this host cannot tell. native_address_is_code already sees every
+// mapping on Windows and Darwin. On ELF hosts it sees loaded objects only, so a
+// miss may be JIT code: Linux asks /proc/self/maps, the BSDs have no probe here.
+unsafe fn native_entry_is_code(addr: usize) -> Option<bool> {
+    if native_address_is_code(addr) {
+        return Some(true);
+    }
+    #[cfg(target_os = "linux")]
+    return native_mapping_access(addr).map(|(_, executable)| executable);
+    #[cfg(any(windows, target_os = "macos", target_os = "ios"))]
+    return Some(false);
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos", target_os = "ios")))]
+    return None;
+}
+
 // The explicit kind decides the word's encoding; the record SHAPE (bare
 // entry / direct-function record / closure record) is then read from the
-// payload itself (code-segment test + the record's marker word). A record that
-// is provably not readable is rejected, never dereferenced.
+// payload itself (code-segment test + the record's marker word). The payload must
+// be code, or a readable record whose first word is code; anything else, for
+// example an ordinary integer, is refused and never dereferenced or run. Where
+// the host cannot tell, the word is taken as the spawner declared it.
+// bug: isolated_thread_closure_slot_integer_jump_2026-12-22
 unsafe fn native_callable(kind: i64, closure_arg: u64) -> Option<NativeCallable> {
     // A natively compiled non-capturing fn value is its BARE entry address, with
     // raw i64 args; tag-decoding it would jump to entry >> 3 or entry - 1. A
@@ -1013,28 +1112,31 @@ unsafe fn native_callable(kind: i64, closure_arg: u64) -> Option<NativeCallable>
     }
 
     if payload & 0x7 != 0 {
-        return Some(NativeCallable::DirectFunction {
+        // Too unaligned for a record.
+        return (native_entry_is_code(payload_addr) != Some(false)).then_some(NativeCallable::DirectFunction {
             entry: payload_addr,
             raw_worker_args,
         });
     }
 
-    if native_words_readable(payload_addr, 2 * NATIVE_RECORD_SLOT_WORDS) == Some(false) {
-        return None;
+    // Record first, so a record on an executable heap page is not run as code.
+    if native_words_readable(payload_addr, 2 * NATIVE_RECORD_SLOT_WORDS) != Some(false) {
+        let record = payload as *const u64;
+        let entry = usize::try_from(*record).unwrap_or(0);
+        if entry >= 4096 && native_entry_is_code(entry) != Some(false) {
+            return Some(if *record.add(1) == NATIVE_DIRECT_FUNCTION_RECORD_MARKER {
+                NativeCallable::DirectFunction { entry, raw_worker_args }
+            } else {
+                NativeCallable::ClosureRecord {
+                    entry,
+                    closure_ptr: payload,
+                    raw_worker_args,
+                }
+            });
+        }
     }
-    let Ok(entry) = usize::try_from(*(payload as *const u64)) else {
-        return None;
-    };
-    if entry < 4096 {
-        return None;
-    }
-    if *((payload as *const u64).add(1)) == NATIVE_DIRECT_FUNCTION_RECORD_MARKER {
-        return Some(NativeCallable::DirectFunction { entry, raw_worker_args });
-    }
-
-    Some(NativeCallable::ClosureRecord {
-        entry,
-        closure_ptr: payload,
+    (native_entry_is_code(payload_addr) == Some(true)).then_some(NativeCallable::DirectFunction {
+        entry: payload_addr,
         raw_worker_args,
     })
 }
@@ -1582,3 +1684,7 @@ mod tests;
 #[cfg(test)]
 #[path = "executor_lifetime_tests.rs"]
 mod lifetime_tests;
+
+#[cfg(test)]
+#[path = "executor_callable_tests.rs"]
+mod callable_tests;
