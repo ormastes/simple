@@ -1,0 +1,279 @@
+# Misuse and hostile-input cases for event_reclaim and ByteFifo (native).
+# Every case states its required exit: 0 = handled, 1 = the process stopped on
+# purpose (cases marked STOP must exit 1 and print "event_reclaim:"), 3 = the
+# defect is present (wrong data, or the program went on after a misuse).
+#
+#   reclaim_misuse_main fifo_overflow   0   ranges that overflow i64 are refused
+#   reclaim_misuse_main fifo_residue    0   no consumed byte stays in the buffer
+#   reclaim_misuse_main fifo_cost       0   64 MB through a 64 KB queue, prints ms
+#   reclaim_misuse_main root_class      0   a class root that holds the meter
+#   reclaim_misuse_main root_int        STOP
+#   reclaim_misuse_main root_text       STOP
+#   reclaim_misuse_main root_closure    STOP
+#   reclaim_misuse_main root_other      STOP  a class that does not hold the meter
+#   reclaim_misuse_main foreign         STOP  a callee ends the scope mid-event
+#   reclaim_misuse_main foreign_swap    STOP  a callee ends it and opens its own
+#   reclaim_misuse_main skipped         0   a skipped event_end makes the meter unhealthy
+#   reclaim_misuse_main closure_field   0   a closure kept in a root field keeps its capture
+
+use std.sffi.cli_args.{cli_get_args}
+use std.nogc_async_mut.sffi.transient.{transient_scope_begin, transient_scope_end}
+use std.nogc_async_mut.service.event_reclaim.{EventReclaim, event_begin, event_end}
+use std.nogc_async_mut.service.byte_fifo.{ByteFifo}
+use std.nogc_sync_mut.time_prim.{time_now_monotonic_ms}
+
+fn pushed(n: i64, seed: i64) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < n:
+        out.push(((seed + i) % 251).to_u8())
+        i = i + 1
+    out
+
+fn intact(data: [u8], n: i64, seed: i64) -> bool:
+    if data.len() != n:
+        return false
+    var i = 0
+    while i < n:
+        if (data[i] as i64) != (seed + i) % 251:
+            return false
+        i = i + 1
+    true
+
+# Allocates and drops, so freed blocks are reused and overwritten.
+fn churn(n: i64) -> i64:
+    var total = 0
+    var k = 0
+    while k < 8:
+        total = total + pushed(512, n + k).len()
+        k = k + 1
+    total
+
+class Pump:
+    meter: EventReclaim
+    kept: [u8]
+    pick: fn(i64) -> i64
+
+class Other:
+    kept: [u8]
+
+fn identity(x: i64) -> i64:
+    x
+
+fn new_pump() -> Pump:
+    Pump(meter: EventReclaim.new(0), kept: [], pick: identity)
+
+fn run_fifo_overflow() -> i64:
+    val fifo = ByteFifo.with_capacity(16)
+    val data = pushed(4, 1)
+    val a = fifo.append_range(data, 9223372036854775807, 1)
+    val b = fifo.append_range(data, 9223372036854775805, 4)
+    val c = fifo.append_range(data, 2, 9223372036854775807)
+    val d = fifo.append_range(data, 4, 1)
+    val e = fifo.append_range(data, 3, 1)
+    print "fifo_overflow from_max={a} from_max_minus2={b} n_max={c} past_end={d} last_byte={e} len={fifo.len()}"
+    if a or b or c or d or not e or fifo.len() != 1:
+        return 3
+    0
+
+fn secret_left(fifo: ByteFifo) -> i64:
+    var left = 0
+    var i = 0
+    while i < fifo.buf.len():
+        if (fifo.buf[i] as i64) == 165:
+            left = left + 1
+        i = i + 1
+    left
+
+fn secret(n: i64) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < n:
+        out.push(165u8)
+        i = i + 1
+    out
+
+fn run_fifo_residue() -> i64:
+    val fifo = ByteFifo.with_capacity(16)
+    fifo.append(secret(8))
+    fifo.take(8)
+    val after_take = secret_left(fifo)
+    fifo.append(secret(8))
+    fifo.discard(5)
+    val after_discard = secret_left(fifo)
+    fifo.append(secret(12))
+    fifo.clear()
+    val after_clear = secret_left(fifo)
+    # Wrapped: 12 in, 10 out, 12 in (wraps), all out.
+    fifo.append(secret(12))
+    fifo.discard(10)
+    fifo.append(secret(12))
+    fifo.take(14)
+    val after_wrap = secret_left(fifo)
+    print "fifo_residue after_take={after_take} after_discard={after_discard} (3 live) after_clear={after_clear} after_wrap={after_wrap}"
+    if after_take != 0 or after_discard != 3 or after_clear != 0 or after_wrap != 0:
+        return 3
+    0
+
+fn run_fifo_cost() -> i64:
+    val fifo = ByteFifo.with_capacity(65536)
+    val block = pushed(4096, 7)
+    val start = time_now_monotonic_ms()
+    var moved = 0
+    while moved < 67108864:
+        fifo.append(block)
+        moved = moved + fifo.discard(4096)
+    val discard_ms = time_now_monotonic_ms() - start
+    val start2 = time_now_monotonic_ms()
+    moved = 0
+    while moved < 67108864:
+        fifo.append(block)
+        moved = moved + fifo.take(4096).len()
+    val take_ms = time_now_monotonic_ms() - start2
+    print "fifo_cost bytes=67108864 append+discard_ms={discard_ms} append+take_ms={take_ms}"
+    0
+
+fn finish(what: text, meter: EventReclaim, wrong: i64) -> i64:
+    print "{what} events={meter.events} unscoped={meter.unscoped} poisoned={meter.poisoned} healthy={meter.healthy()} wrong={wrong}"
+    if wrong != 0:
+        return 3
+    0
+
+fn run_root_class() -> i64:
+    val pump = new_pump()
+    var wrong = 0
+    var n = 1
+    while n <= 200:
+        val began = event_begin(pump.meter)
+        pump.kept = pushed(64, n)
+        event_end(pump.meter, began, pump)
+        churn(n)
+        if not intact(pump.kept, 64, n):
+            wrong = wrong + 1
+        n = n + 1
+    if not pump.meter.healthy():
+        wrong = wrong + 1000
+    finish("root_class", pump.meter, wrong)
+
+# The four wrong roots: the pump's data hangs off `pump`, but event_end is
+# given something that does not reach it. Reaching the end is the defect.
+fn run_wrong_root(kind: text) -> i64:
+    val pump = new_pump()
+    val other = Other(kept: [])
+    val label = "label-{kind}"
+    val captured = pump.kept
+    val closure = \x: x + captured.len()
+    var wrong = 0
+    var n = 1
+    while n <= 200:
+        val began = event_begin(pump.meter)
+        pump.kept = pushed(64, n)
+        if kind == "root_int":
+            event_end(pump.meter, began, 5)
+        elif kind == "root_text":
+            event_end(pump.meter, began, label)
+        elif kind == "root_closure":
+            event_end(pump.meter, began, closure)
+        else:
+            event_end(pump.meter, began, other)
+        churn(n)
+        if not intact(pump.kept, 64, n):
+            wrong = wrong + 1
+        n = n + 1
+    print "{kind} CONTINUED after 200 events with a root that does not hold the pump: wrong={wrong}"
+    3
+
+fn careless_library(swap: bool) -> i64:
+    # A callee that believes the scope is its own.
+    val ended = transient_scope_end()
+    if swap:
+        transient_scope_begin()
+    if ended:
+        return 1
+    0
+
+fn run_foreign(swap: bool) -> i64:
+    val pump = new_pump()
+    var wrong = 0
+    var n = 1
+    while n <= 50:
+        val began = event_begin(pump.meter)
+        pump.kept = pushed(64, n)
+        if n == 3:
+            careless_library(swap)
+        event_end(pump.meter, began, pump)
+        churn(n)
+        if not intact(pump.kept, 64, n):
+            wrong = wrong + 1
+        n = n + 1
+    print "foreign CONTINUED after a callee ended the scope: wrong={wrong} poisoned={pump.meter.poisoned}"
+    3
+
+fn run_skipped() -> i64:
+    val pump = new_pump()
+    var n = 1
+    while n <= 4:
+        val began = event_begin(pump.meter)
+        pump.kept = pushed(64, n)
+        event_end(pump.meter, began, pump)
+        n = n + 1
+    val healthy_before = pump.meter.healthy()
+    # An early return in a handler: begin without end.
+    event_begin(pump.meter)
+    pump.kept = pushed(64, 0)
+    n = 1
+    while n <= 2000:
+        val began = event_begin(pump.meter)
+        pump.kept = pushed(4096, n)
+        event_end(pump.meter, began, pump)
+        n = n + 1
+    val healthy_after = pump.meter.healthy()
+    print "skipped healthy_before={healthy_before} healthy_after={healthy_after} unscoped={pump.meter.unscoped}"
+    if not healthy_before or healthy_after:
+        return 3
+    0
+
+fn make_adder(data: [u8]) -> fn(i64) -> i64:
+    \x: x + (data[x % 64] as i64)
+
+fn run_closure_field() -> i64:
+    val pump = new_pump()
+    var wrong = 0
+    var n = 1
+    while n <= 200:
+        val began = event_begin(pump.meter)
+        pump.pick = make_adder(pushed(64, n))
+        event_end(pump.meter, began, pump)
+        churn(n)
+        val f = pump.pick
+        var k = 0
+        while k < 64:
+            if f(k) != k + (n + k) % 251:
+                wrong = wrong + 1
+            k = k + 1
+        n = n + 1
+    finish("closure_field", pump.meter, wrong)
+
+fn main() -> i64:
+    val args = cli_get_args()
+    val which = if args.len() > 1: args[1] else: ""
+    if which == "fifo_overflow":
+        return run_fifo_overflow()
+    if which == "fifo_residue":
+        return run_fifo_residue()
+    if which == "fifo_cost":
+        return run_fifo_cost()
+    if which == "root_class":
+        return run_root_class()
+    if which == "root_int" or which == "root_text" or which == "root_closure" or which == "root_other":
+        return run_wrong_root(which)
+    if which == "foreign":
+        return run_foreign(false)
+    if which == "foreign_swap":
+        return run_foreign(true)
+    if which == "skipped":
+        return run_skipped()
+    if which == "closure_field":
+        return run_closure_field()
+    print "unknown case"
+    2
