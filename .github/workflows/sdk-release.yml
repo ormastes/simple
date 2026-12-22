@@ -1295,14 +1295,16 @@ jobs:
 
           if [ "$ADVANCE_INDEX" = "true" ]; then
             idx_tag="downloads-index-${CHANNEL}"
-            immutable_state=$(gh api "repos/${GITHUB_REPOSITORY}/immutable-releases" --jq '.enabled' 2>/dev/null || echo "unknown")
-            if gh release view "$idx_tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            idx_view_err="build/sdk/idx-view.stderr"
+            immutable_state=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" \
+              --jq 'if .immutable == true then "true" elif .immutable == false then "false" else "unknown" end' 2>/dev/null || echo "unknown")
+            if gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${idx_tag}" >/dev/null 2>"$idx_view_err"; then
               if [ "$immutable_state" = "true" ]; then
                 echo "Refusing to leave stale live $idx_tag under GitHub immutable releases; delete or retire the stale pointer before advancing." >&2
                 exit 1
               fi
               gh release upload "$idx_tag" --repo "$GITHUB_REPOSITORY" --clobber "$index_file"
-            else
+            elif grep -Eq 'HTTP 404|Not Found' "$idx_view_err"; then
               case "$immutable_state" in
                 true)
                   echo "::notice::$idx_tag is not created while GitHub immutable releases are enabled; verified simple-downloads-index-v1.sdn is published immutably on $RELEASE_TAG."
@@ -1315,9 +1317,13 @@ jobs:
                     "$index_file"
                   ;;
                 *)
-                  echo "Cannot determine repository immutable-releases state before creating $idx_tag; refusing to risk freezing a channel pointer tag." >&2
+                  echo "Cannot determine repository immutable-releases state from $RELEASE_TAG before creating $idx_tag; refusing to risk freezing a channel pointer tag." >&2
                   exit 1
                   ;;
               esac
+            else
+              echo "Failed to inspect existing $idx_tag release state (non-404 API error):" >&2
+              cat "$idx_view_err" >&2
+              exit 1
             fi
           fi
