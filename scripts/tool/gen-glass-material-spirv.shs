@@ -61,17 +61,21 @@ cat <<'HDR'
 #   src/lib/gc_async_mut/gpu/engine2d/shaders/glass_material.comp
 # Frozen contract, restated so a reader of this file need not open the GLSL:
 #   binding 0 = framebuffer uint[], index = y * fb_w + x (read only)
-#   binding 1 = output uint[], rw * rh words, index = py * rw + px
-#   push constants (60 bytes): fb_w, fb_h, rx, ry, rw, rh, corner_radius,
+#   binding 1 = work uint[], 2 * rw * rh words: the finished rect at
+#               py * rw + px, blurred rows in the second half
+#   push constants (64 bytes): fb_w, fb_h, rx, ry, rw, rh, corner_radius,
 #                              blur_radius, saturation_milli,
 #                              surface_alpha_milli, surface_color,
 #                              gradient_from, gradient_to,
-#                              gradient_enabled, gradient_layered
-#   dispatch: 2D, ceil(rw/16) x ceil(rh/16) workgroups of 16x16
+#                              gradient_enabled, gradient_layered, mode
+#   dispatch: mode 1 (rows) ceil(rh/256) x 1, mode 2 (columns)
+#             ceil(rw/256) x 1, mode 0 (composite) ceil(rw/16) x ceil(rh/16),
+#             in that order, with a barrier between them; blur_radius 0 runs
+#             mode 0 alone
 #   parity: the exact integer twin of
 #           engine2d_draw_ir_glass_material_pixels() in
-#           draw_ir_glass_material.spl, including the box blur's DOUBLE
-#           truncation (row average packed to 8 bits, then averaged).
+#           draw_ir_glass_material.spl: three box passes, each rounded to
+#           8 bits on premultiplied channels, rows before columns.
 HDR
 echo "$sha_line"
 cat <<'FN'
@@ -120,9 +124,9 @@ END {
     print "fn spirv_glass_material() -> [u8]:"
     print "    \"\"\"Validated SPIR-V bytecode for the glass material kernel."
     print ""
-    print "    One dispatch writes the whole blurred/saturated/tinted glass rect into the"
-    print "    binding-1 output buffer. See the module header for the frozen buffer and"
-    print "    push-constant layout."
+    print "    Two blur dispatches and one composite leave the finished glass rect in the"
+    print "    first half of the binding-1 buffer. See the module header for the frozen"
+    print "    buffer and push-constant layout."
     print "    \"\"\""
     print "    _concat_spirv_parts(["
     for (k = 1; k <= p; k++) {

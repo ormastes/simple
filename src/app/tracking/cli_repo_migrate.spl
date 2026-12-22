@@ -1,0 +1,1475 @@
+#![allow(primitive_api)] # CLI repo-split migration command returns process exit status (i64) and boolean validation predicates.
+# `simple tracking migrate-repo` subcommand: plan, export, and supersede
+# bug shards, todo rows, and feature rows across repository splits while
+# keeping `doc/08_tracking/bug/bug_db.sdn` byte-identical and preserving
+# original IDs, CSV escaping (`\"` and `""`), literal lines, and `.csm` seals.
+
+use std.io_runtime.{file_exists, is_dir, dir_create_all, read_file_text_result}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
+use std.nogc_sync_mut.database.atomic.{FileLock}
+use std.nogc_sync_mut.database.csm_seal.{
+    csm_verify, csm_strip_legacy_header, csm_seal_add, csm_seal_prune,
+    CSM_OK, CSM_CORRUPT, CSM_MERGED_UNSEALED, CSM_MISSING, CSM_LEGACY,
+    CSM_DEFAULT_ALGO
+}
+use app.tracking.cli_common.{
+    trk_sdn_quote, trk_parse_flag, trk_has_flag, trk_today_or_arg
+}
+
+val _TRK_RM_BUG_DB_BOOTSTRAP: text =
+    "strings |id, value|\n\nbugs |id, severity, status, title, file, line, reproducible_by, created_at, updated_at, valid|\n"
+
+val _TRK_RM_TODO_HEADER: text =
+    "todos |id, keyword, area, priority, description, file, line, issue, blocked, status, valid|"
+
+val _TRK_RM_FEATURE_HEADER: text =
+    "features |id, group, device, component, title, description, status, priority, source_file, requirement, research, plan, architecture, design, system_spec, spec_doc, implementation, unit_tests, integration_tests, guide, external_system, external_id, external_url, last_synced_at, created_at, updated_at, valid|"
+
+struct _TrkRmPlanItem:
+    tracker: text
+    id: text
+    status: text
+    priority: text
+    side_rows: i64
+    extra: text
+
+struct _TrkRmBugRecord:
+    id: text
+    status: text
+    severity: text
+    side_rows: i64
+    has_md: bool
+    raw_content: text
+
+struct _TrkRmTableExtract:
+    headers: Dict<text, text>
+    rows_by_table: Dict<text, [text]>
+    primary_meta: Dict<text, (text, text, text)>
+    side_counts: Dict<text, i64>
+
+fn _trk_rm_print_help():
+    print "Usage: simple tracking migrate-repo --mode=<plan|export|supersede> --donor=<dir> [--dest=<dir>] [--dest-repo=<owner/repo>] [options]"
+    print ""
+    print "Options:"
+    print "  --mode=<plan|export|supersede>  Migration phase to execute"
+    print "  --donor=<dir>                   Source repository root containing doc/08_tracking/"
+    print "  --dest=<dir>                    Destination repository root (required for --mode=export)"
+    print "  --dest-repo=<owner/repo>        GitHub destination repo slug (required for --mode=supersede)"
+    print "  --dest-sha=<40-hex>             Immutable 40-char lowercase commit SHA in destination repo (required for --mode=supersede)"
+    print "  --bugs=<id1,id2,...>            Bug shard IDs under doc/08_tracking/bug/db/<id>.sdn"
+    print "  --todos=<n1,n2,...>             Numeric TODO IDs in doc/08_tracking/todo/todo_db.sdn"
+    print "  --features=<f1,f2,...>          Feature IDs in doc/08_tracking/feature/feature_db.sdn"
+    print "  --date=<YYYY-MM-DD>             Override UTC date stamp for supersede metadata"
+    print "  --dry-run                       Validate and print SDN plan without writing files"
+
+fn _trk_rm_trim_slash(raw: text) -> text:
+    var out = raw.trim()
+    while out.len() > 1 and out.ends_with("/"):
+        val cs = out.chars()
+        var kept: [text] = []
+        var i = 0
+        while i < cs.len() - 1:
+            kept.push(cs[i])
+            i = i + 1
+        out = kept.join("")
+    out
+
+fn _trk_rm_is_valid_sha40(raw: text) -> bool:
+    val cs = raw.chars()
+    if cs.len() != 40:
+        return false
+    val hex = "0123456789abcdef"
+    for ch in cs:
+        if not hex.contains(ch):
+            return false
+    true
+
+fn _trk_rm_is_repo_slug_token(tok: text) -> bool:
+    if tok == "" or tok == "." or tok == "..":
+        return false
+    val allowed = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"
+    for ch in tok.chars():
+        if not allowed.contains(ch):
+            return false
+    true
+
+fn _trk_rm_is_valid_dest_repo(raw: text) -> bool:
+    val parts = raw.split("/")
+    if parts.len() != 2:
+        return false
+    _trk_rm_is_repo_slug_token(parts[0]) and _trk_rm_is_repo_slug_token(parts[1])
+
+fn _trk_rm_is_numeric_id(raw: text) -> bool:
+    val cs = raw.chars()
+    if cs.len() == 0:
+        return false
+    val digits = "0123456789"
+    for ch in cs:
+        if not digits.contains(ch):
+            return false
+    true
+
+fn _trk_rm_is_safe_bug_id(raw: text) -> bool:
+    if raw == "" or raw == "." or raw == ".." or raw == "bug_db":
+        return false
+    if raw.contains("/") or raw.contains("\\") or raw.contains("..") or raw.contains("\n") or raw.contains("\r") or raw.contains("\0"):
+        return false
+    for ch in raw.chars():
+        if ch == " " or ch == "\t":
+            return false
+    true
+
+fn _trk_rm_is_safe_feature_id(raw: text) -> bool:
+    if raw == "":
+        return false
+    not raw.contains("\n") and not raw.contains("\r") and not raw.contains("\0")
+
+fn _trk_rm_parse_id_csv(raw: text) -> [text]:
+    var out: [text] = []
+    if raw.trim() == "":
+        return out
+    var seen: Dict<text, bool> = {}
+    for part in raw.split(","):
+        val tok = part.trim()
+        if tok == "":
+            continue
+        if not seen.contains_key(tok):
+            seen[tok] = true
+            out.push(tok)
+    out
+
+# Quote-aware CSV/SDN row splitter that preserves each cell's exact raw text
+# (including leading spaces, surrounding quotes, `\"` backslash escapes, and
+# RFC 4180 `""` doubled-quote escapes). Fails closed on unterminated quotes.
+fn _trk_rm_split_csv_raw(line: text) -> Result<[text], text>:
+    var cells: [text] = []
+    var cur: [text] = []
+    var in_quotes = false
+    val cs = line.chars()
+    var i = 0
+    while i < cs.len():
+        val ch = cs[i]
+        if in_quotes:
+            if ch == "\\" and i + 1 < cs.len():
+                cur.push(ch)
+                cur.push(cs[i + 1])
+                i = i + 2
+                continue
+            if ch == "\"":
+                if i + 1 < cs.len() and cs[i + 1] == "\"":
+                    cur.push("\"")
+                    cur.push("\"")
+                    i = i + 2
+                    continue
+                cur.push("\"")
+                in_quotes = false
+                i = i + 1
+                continue
+            cur.push(ch)
+            i = i + 1
+        else:
+            if ch == "\"":
+                cur.push("\"")
+                in_quotes = true
+                i = i + 1
+            elif ch == ",":
+                cells.push(cur.join(""))
+                cur = []
+                i = i + 1
+            else:
+                cur.push(ch)
+                i = i + 1
+    if in_quotes:
+        return Err("unterminated quote in row: {line}")
+    if cur.len() > 0 or cells.len() > 0:
+        cells.push(cur.join(""))
+    Ok(cells)
+
+# Decode a single CSV/SDN cell: trims outer whitespace, strips surrounding `"..."`
+# if present, and unescapes both `\"`/`\\` and doubled `""` quotes.
+fn _trk_rm_unquote_cell(raw_cell: text) -> text:
+    val trimmed = raw_cell.trim()
+    val cs = trimmed.chars()
+    if cs.len() < 2 or cs[0] != "\"" or cs[cs.len() - 1] != "\"":
+        return trimmed
+    var out: [text] = []
+    var i = 1
+    val end_idx = cs.len() - 1
+    while i < end_idx:
+        val ch = cs[i]
+        if ch == "\\" and i + 1 < end_idx and (cs[i + 1] == "\"" or cs[i + 1] == "\\"):
+            out.push(cs[i + 1])
+            i = i + 2
+        elif ch == "\"" and i + 1 < end_idx and cs[i + 1] == "\"":
+            out.push("\"")
+            i = i + 2
+        else:
+            out.push(ch)
+            i = i + 1
+    out.join("")
+
+# Encode a string cell using RFC 4180 doubled quotes (`""`) so both
+# `SdnDatabase.load` and `check-sdn-row-shape.shs` parse quotes identically.
+fn _trk_rm_quote_doubled(value: text) -> text:
+    val one_line = value.replace("\r", " ").replace("\n", " ")
+    val escaped = one_line.replace("\"", "\"\"")
+    "\"" + escaped + "\""
+
+fn _trk_rm_disp_id_cell(item_id: text) -> text:
+    if item_id.contains(",") or item_id.contains("\""):
+        return _trk_rm_quote_doubled(item_id)
+    item_id
+
+fn _trk_rm_row_first_id(trimmed_line: text) -> Result<text, text>:
+    val cells = _trk_rm_split_csv_raw(trimmed_line)?
+    if cells.len() == 0:
+        return Ok("")
+    Ok(_trk_rm_unquote_cell(cells[0]))
+
+fn _trk_rm_parse_table_header_name(raw_line: text) -> text:
+    if raw_line.starts_with(" ") or raw_line.starts_with("\t"):
+        return ""
+    val trimmed = raw_line.trim()
+    if trimmed == "" or trimmed.starts_with("#") or not trimmed.contains("|"):
+        return ""
+    val parts = trimmed.split("|")
+    if parts.len() != 3 or parts[2].trim() != "":
+        return ""
+    parts[0].trim()
+
+fn _trk_rm_read_text(path: text) -> Result<text, text>:
+    match read_file_text_result(path):
+        case Ok(v): Ok(v)
+        case Err(_): Err("cannot read file: {path}")
+
+fn _trk_rm_check_no_pending_wal(path: text) -> Result<bool, text>:
+    val wal_path = path + ".wal"
+    if not file_exists(wal_path):
+        return Ok(true)
+    val wal_text = _trk_rm_read_text(wal_path)?
+    if wal_text.trim() != "":
+        return Err("pending WAL exists for {path}")
+    Ok(true)
+
+fn _trk_rm_glob_match(pattern: text, rel_path: text) -> bool:
+    val star = pattern.index_of("*")
+    if star < 0:
+        return rel_path == pattern
+    val head = pattern.substring(0, star)
+    var tail = pattern.substring(star)
+    while tail.starts_with("*") or tail.starts_with("/"):
+        tail = tail.substring(1)
+    rel_path.starts_with(head) and rel_path.ends_with(tail)
+
+# Check `<repo_root>/config/check/sdn_seal_policy.sdn` directly rather than
+# CWD so `--donor` and `--dest` seal policies never leak across repositories.
+fn _trk_rm_repo_policy_algo(repo_root: text, rel_path: text) -> text:
+    val policy_path = "{repo_root}/config/check/sdn_seal_policy.sdn"
+    if not file_exists(policy_path):
+        return ""
+    val policy_text = match read_file_text_result(policy_path):
+        case Ok(v): v
+        case Err(_): return ""
+    val norm = rel_path.replace("\\", "/")
+    for raw in policy_text.split("\n"):
+        val line = raw.replace("\r", "")
+        if not line.starts_with("    "):
+            continue
+        val row = line.trim()
+        if row == "" or row.starts_with("#"):
+            continue
+        val comma = row.index_of(",")
+        if comma < 0:
+            continue
+        val pat = row.substring(0, comma).trim()
+        val algo = row.substring(comma + 1).trim()
+        if _trk_rm_glob_match(pat, norm):
+            return algo
+    ""
+
+fn _trk_rm_verify_sdn_file(repo_root: text, rel_path: text, full_path: text) -> Result<(text, bool, text), text>:
+    val _wal_ok = _trk_rm_check_no_pending_wal(full_path)?
+    val raw = _trk_rm_read_text(full_path)?
+    val verdict = csm_verify(full_path, raw)
+    if verdict.state == CSM_CORRUPT:
+        return Err("corrupt .csm seal for {full_path}: {verdict.detail}")
+    val policy_algo = _trk_rm_repo_policy_algo(repo_root, rel_path)
+    if verdict.state == CSM_MISSING and policy_algo != "" and not rel_path.contains("*"):
+        return Err("missing required .csm seal for {full_path}")
+    val has_seal = verdict.state == CSM_OK or verdict.state == CSM_MERGED_UNSEALED or verdict.state == CSM_LEGACY or policy_algo != ""
+    val algo = if policy_algo != "":
+        policy_algo
+    elif verdict.algo != "":
+        verdict.algo
+    else:
+        CSM_DEFAULT_ALGO
+    val body = if verdict.state == CSM_LEGACY: csm_strip_legacy_header(raw) else: raw
+    Ok((body, has_seal, algo))
+
+fn _trk_rm_publish_sdn_body(full_path: text, updated: text, has_seal: bool, algo: text) -> Result<bool, text>:
+    if has_seal:
+        val seal_algo = if algo != "": algo else: CSM_DEFAULT_ALGO
+        val seal = csm_seal_add(full_path, updated, seal_algo)
+        if seal == "":
+            return Err("failed to write .csm seal for {full_path}")
+        if not file_atomic_write(full_path, updated):
+            return Err("failed atomic write for {full_path}")
+        csm_seal_prune(full_path, seal)
+        return Ok(true)
+    if not file_atomic_write(full_path, updated):
+        return Err("failed atomic write for {full_path}")
+    Ok(true)
+
+fn _trk_rm_default_side_header(tname: text) -> text:
+    match tname:
+        "todo_classification":
+            "todo_classification |todo_id, applicability, component_id, work_kind, confidence, root_owner_ref, review_ref, assessed_at, assessed_by|"
+        "todo_scope_selectors":
+            "todo_scope_selectors |todo_id, group_id, dimension, value|"
+        "todo_acceptance":
+            "todo_acceptance |todo_id, criterion_id, test_ref, route_ref, policy, requirement_ref|"
+        "todo_effort":
+            "todo_effort |todo_id, estimate_id, phase, metric, state, low_min, likely_min, high_min, confidence, unknown_reason, basis_ref, assessed_at, assessed_by|"
+        "todo_acceptance_receipts":
+            "todo_acceptance_receipts |todo_id, criterion_id, receipt_id, result, executed_count, environment_id, execution_mode, backend, stage, source_sha, artifact_digest, evidence_ref, recorded_at|"
+        "todo_blockers":
+            "todo_blockers |todo_id, blocker_id, kind, target_ref, resume_condition, recorded_at|"
+        "feature_classification":
+            "feature_classification |feature_id, applicability, component_id, work_kind, confidence, root_owner_ref, review_ref, assessed_at, assessed_by|"
+        "feature_effort":
+            "feature_effort |feature_id, estimate_id, phase, metric, state, low_min, likely_min, high_min, confidence, unknown_reason, basis_ref, assessed_at, assessed_by|"
+        "feature_intake":
+            "feature_intake |feature_id, intake_state, raw_status, recorded_at|"
+        "feature_scope_selectors":
+            "feature_scope_selectors |feature_id, group_id, dimension, value|"
+        _:
+            ""
+
+fn _trk_rm_inspect_donor_bug(donor: text, bug_id: text) -> Result<_TrkRmBugRecord, text>:
+    val rel_path = "doc/08_tracking/bug/db/{bug_id}.sdn"
+    val shard_path = "{donor}/{rel_path}"
+    if not file_exists(shard_path):
+        return Err("donor bug shard not found: {shard_path}")
+    val (body, _has_seal, _algo) = _trk_rm_verify_sdn_file(donor, rel_path, shard_path)?
+    val lf = body.replace("\r\n", "\n")
+    val lines = lf.split("\n")
+    var cur_table = ""
+    var found_primary = false
+    var status = ""
+    var severity = ""
+    var side_rows: i64 = 0
+    for raw in lines:
+        val trimmed = raw.trim()
+        if trimmed == "":
+            cur_table = ""
+            continue
+        if trimmed.starts_with("#"):
+            continue
+        val hname = _trk_rm_parse_table_header_name(raw)
+        if hname != "":
+            cur_table = hname
+            continue
+        if cur_table == "" or cur_table == "strings":
+            continue
+        val cells = _trk_rm_split_csv_raw(trimmed)?
+        if cells.len() == 0:
+            continue
+        val rid = _trk_rm_unquote_cell(cells[0])
+        if rid != bug_id:
+            continue
+        if cur_table == "bugs_active" or cur_table == "bugs":
+            if cells.len() < 10:
+                return Err("underwide primary bug row in {shard_path} (got {cells.len()} cols, expected >= 10)")
+            found_primary = true
+            severity = _trk_rm_unquote_cell(cells[1])
+            status = _trk_rm_unquote_cell(cells[2])
+        else:
+            side_rows = side_rows + 1
+    if not found_primary:
+        return Err("donor bug shard {shard_path} has no primary row for '{bug_id}'")
+    val has_md = file_exists("{donor}/doc/08_tracking/bug/{bug_id}.md")
+    Ok(_TrkRmBugRecord(
+        id: bug_id,
+        status: status,
+        severity: severity,
+        side_rows: side_rows,
+        has_md: has_md,
+        raw_content: body
+    ))
+
+fn _trk_rm_extract_donor_tables(
+    donor: text,
+    rel_path: text,
+    primary_table: text,
+    expected_primary_cols: i64,
+    exact_primary_width: bool,
+    side_tables: [text],
+    wanted_ids: [text],
+    kind_label: text
+) -> Result<_TrkRmTableExtract, text>:
+    val full_path = "{donor}/{rel_path}"
+    if not file_exists(full_path):
+        return Err("donor {kind_label} database not found: {full_path}")
+    val (body, _has_seal, _algo) = _trk_rm_verify_sdn_file(donor, rel_path, full_path)?
+    val lf = body.replace("\r\n", "\n")
+    val lines = lf.split("\n")
+
+    var wanted_set: Dict<text, bool> = {}
+    var side_counts: Dict<text, i64> = {}
+    for wid in wanted_ids:
+        wanted_set[wid] = true
+        side_counts[wid] = 0
+
+    var headers: Dict<text, text> = {}
+    var rows_by_table: Dict<text, [text]> = {}
+    var primary_meta: Dict<text, (text, text, text)> = {}
+    var cur_table = ""
+
+    for raw in lines:
+        val trimmed = raw.trim()
+        if trimmed == "":
+            cur_table = ""
+            continue
+        if trimmed.starts_with("#"):
+            continue
+        val hname = _trk_rm_parse_table_header_name(raw)
+        if hname != "":
+            cur_table = hname
+            headers[cur_table] = trimmed
+            continue
+        if cur_table == "":
+            continue
+        val is_primary = cur_table == primary_table
+        val is_side = side_tables.contains(cur_table)
+        if not is_primary and not is_side:
+            continue
+        val cells = _trk_rm_split_csv_raw(trimmed)?
+        if cells.len() == 0:
+            continue
+        val rid = _trk_rm_unquote_cell(cells[0])
+        if not wanted_set.contains_key(rid):
+            continue
+        if is_primary:
+            if exact_primary_width and cells.len() != expected_primary_cols:
+                return Err("donor {kind_label} '{rid}' in {full_path} has {cells.len()} cols (expected {expected_primary_cols})")
+            if not exact_primary_width and cells.len() < expected_primary_cols:
+                return Err("donor {kind_label} '{rid}' in {full_path} has {cells.len()} cols (expected >= {expected_primary_cols})")
+            if kind_label == "todo":
+                val st = _trk_rm_unquote_cell(cells[cells.len() - 2])
+                val pri = _trk_rm_unquote_cell(cells[3])
+                val area = _trk_rm_unquote_cell(cells[2])
+                primary_meta[rid] = (st, pri, area)
+            else:
+                val st = _trk_rm_unquote_cell(cells[6])
+                val pri = _trk_rm_unquote_cell(cells[7])
+                val comp = _trk_rm_unquote_cell(cells[3])
+                primary_meta[rid] = (st, pri, comp)
+        else:
+            side_counts[rid] = (side_counts[rid] ?? 0) + 1
+        var lst: [text] = if rows_by_table.contains_key(cur_table): rows_by_table[cur_table] else: []
+        lst.push("    " + trimmed)
+        rows_by_table[cur_table] = lst
+
+    for wid in wanted_ids:
+        if not primary_meta.contains_key(wid):
+            return Err("donor {kind_label} id '{wid}' not found in {full_path}")
+
+    Ok(_TrkRmTableExtract(
+        headers: headers,
+        rows_by_table: rows_by_table,
+        primary_meta: primary_meta,
+        side_counts: side_counts
+    ))
+
+# Append non-duplicate rows to `table_name` inside `lf_body`, preserving all
+# existing lines and blank-line chunk boundaries. Creates the table section
+# separated by `\n\n` if the header is not yet present.
+fn _trk_rm_append_rows_to_table_text(
+    lf_body: text,
+    table_name: text,
+    header_line: text,
+    rows_to_add: [text],
+    single_per_id: bool
+) -> Result<(text, i64), text>:
+    if rows_to_add.len() == 0:
+        return Ok((lf_body, 0))
+    val lines = lf_body.split("\n")
+    var out_lines: [text] = []
+    var in_target = false
+    var found_header = false
+    var flushed = false
+    var existing_ids: Dict<text, bool> = {}
+    var existing_lines: Dict<text, bool> = {}
+    var added: i64 = 0
+
+    for raw in lines:
+        val trimmed = raw.trim()
+        val hname = _trk_rm_parse_table_header_name(raw)
+        if hname == table_name:
+            if found_header:
+                return Err("duplicate '{table_name}' header found")
+            found_header = true
+            in_target = true
+            out_lines.push(raw)
+            continue
+        if in_target:
+            if trimmed == "" or hname != "":
+                if not flushed:
+                    for cand in rows_to_add:
+                        val ctrim = cand.trim()
+                        val cid = _trk_rm_row_first_id(ctrim)?
+                        val dup = if single_per_id: existing_ids.contains_key(cid) else: existing_lines.contains_key(ctrim)
+                        if not dup:
+                            out_lines.push("    " + ctrim)
+                            existing_ids[cid] = true
+                            existing_lines[ctrim] = true
+                            added = added + 1
+                    flushed = true
+                if hname != "":
+                    out_lines.push("")
+                    if hname == table_name:
+                        return Err("duplicate '{table_name}' header found")
+                in_target = false
+                out_lines.push(raw)
+                continue
+            if not trimmed.starts_with("#"):
+                val eid = _trk_rm_row_first_id(trimmed)?
+                if eid != "":
+                    existing_ids[eid] = true
+                existing_lines[trimmed] = true
+        out_lines.push(raw)
+
+    if in_target and not flushed:
+        for cand in rows_to_add:
+            val ctrim = cand.trim()
+            val cid = _trk_rm_row_first_id(ctrim)?
+            val dup = if single_per_id: existing_ids.contains_key(cid) else: existing_lines.contains_key(ctrim)
+            if not dup:
+                out_lines.push("    " + ctrim)
+                existing_ids[cid] = true
+                existing_lines[ctrim] = true
+                added = added + 1
+        flushed = true
+
+    if found_header:
+        return Ok((out_lines.join("\n"), added))
+
+    if header_line == "":
+        return Err("missing table header definition for '{table_name}'")
+    var deduped: [text] = []
+    for cand in rows_to_add:
+        val ctrim = cand.trim()
+        val cid = _trk_rm_row_first_id(ctrim)?
+        val dup = if single_per_id: existing_ids.contains_key(cid) else: existing_lines.contains_key(ctrim)
+        if not dup:
+            deduped.push("    " + ctrim)
+            existing_ids[cid] = true
+            existing_lines[ctrim] = true
+            added = added + 1
+    if deduped.len() == 0:
+        return Ok((lf_body, 0))
+    val block = header_line + "\n" + deduped.join("\n") + "\n"
+    if lf_body.trim() == "":
+        return Ok((block, added))
+    if lf_body.ends_with("\n\n"):
+        return Ok((lf_body + block, added))
+    if lf_body.ends_with("\n"):
+        return Ok((lf_body + "\n" + block, added))
+    Ok((lf_body + "\n\n" + block, added))
+
+# Upsert `<kind>_disposition` rows (replacing any prior row per ID, or appending
+# a new blank-line-separated table section if absent).
+fn _trk_rm_upsert_disposition_text(
+    lf_body: text,
+    table_name: text,
+    id_col: text,
+    disp_rows: [(text, text)]
+) -> Result<text, text>:
+    if disp_rows.len() == 0:
+        return Ok(lf_body)
+    val expected_header = "{table_name} |{id_col}, disposition, accepted_receipt_set, decision_ref, decided_at, decided_by|"
+    var replace_set: Dict<text, bool> = {}
+    for pair in disp_rows:
+        replace_set[pair.0] = true
+
+    val lines = lf_body.split("\n")
+    var out_lines: [text] = []
+    var in_target = false
+    var found_header = false
+    var flushed = false
+
+    for raw in lines:
+        val trimmed = raw.trim()
+        val hname = _trk_rm_parse_table_header_name(raw)
+        if hname == table_name:
+            if found_header or trimmed != expected_header:
+                return Err("malformed or duplicate '{table_name}' header")
+            found_header = true
+            in_target = true
+            out_lines.push(raw)
+            continue
+        if in_target:
+            if trimmed == "" or hname != "":
+                if not flushed:
+                    for pair in disp_rows:
+                        out_lines.push(pair.1)
+                    flushed = true
+                if hname != "":
+                    out_lines.push("")
+                in_target = false
+                out_lines.push(raw)
+                continue
+            if not trimmed.starts_with("#"):
+                val rid = _trk_rm_row_first_id(trimmed)?
+                if replace_set.contains_key(rid):
+                    continue
+        out_lines.push(raw)
+
+    if in_target and not flushed:
+        for pair in disp_rows:
+            out_lines.push(pair.1)
+        flushed = true
+
+    var updated = out_lines.join("\n")
+    if not found_header:
+        var new_lines: [text] = []
+        for pair in disp_rows:
+            new_lines.push(pair.1)
+        val block = expected_header + "\n" + new_lines.join("\n") + "\n"
+        if updated.trim() == "":
+            updated = block
+        elif updated.ends_with("\n\n"):
+            updated = updated + block
+        elif updated.ends_with("\n"):
+            updated = updated + "\n" + block
+        else:
+            updated = updated + "\n\n" + block
+    Ok(updated)
+
+fn _trk_rm_patch_bug_shard_primary_text(lf_body: text, bug_id: text, date: text) -> Result<text, text>:
+    val lines = lf_body.split("\n")
+    var out_lines: [text] = []
+    var cur_table = ""
+    var patched = false
+
+    for raw in lines:
+        val trimmed = raw.trim()
+        if trimmed == "":
+            cur_table = ""
+            out_lines.push(raw)
+            continue
+        if trimmed.starts_with("#"):
+            out_lines.push(raw)
+            continue
+        val hname = _trk_rm_parse_table_header_name(raw)
+        if hname != "":
+            cur_table = hname
+            out_lines.push(raw)
+            continue
+        if cur_table == "bugs_active" or cur_table == "bugs":
+            var cells = _trk_rm_split_csv_raw(trimmed)?
+            if cells.len() > 0 and _trk_rm_unquote_cell(cells[0]) == bug_id:
+                if cells.len() < 10:
+                    return Err("underwide bug row for '{bug_id}'")
+                val sp_st = if cells[2].starts_with(" "): " " else: ""
+                cells[2] = sp_st + "closed"
+                val up_idx = cells.len() - 2
+                val sp_up = if cells[up_idx].starts_with(" "): " " else: ""
+                cells[up_idx] = sp_up + date
+                out_lines.push("    " + cells.join(","))
+                patched = true
+                continue
+        out_lines.push(raw)
+
+    if not patched:
+        return Err("could not patch primary bug row for '{bug_id}'")
+    Ok(out_lines.join("\n"))
+
+fn _trk_rm_patch_todos_primary_text(
+    lf_body: text,
+    target_ids: [text],
+    dest_repo: text,
+    dest_sha: text,
+    date: text
+) -> Result<text, text>:
+    var target_set: Dict<text, bool> = {}
+    for tid in target_ids:
+        target_set[tid] = true
+    var patched_set: Dict<text, bool> = {}
+    val url = "https://github.com/{dest_repo}/blob/{dest_sha}/doc/08_tracking/todo/todo_db.sdn"
+    val note_fragment = "{date} repo-split-migration: superseded by {url}"
+
+    val lines = lf_body.split("\n")
+    var out_lines: [text] = []
+    var cur_table = ""
+
+    for raw in lines:
+        val trimmed = raw.trim()
+        if trimmed == "":
+            cur_table = ""
+            out_lines.push(raw)
+            continue
+        if trimmed.starts_with("#"):
+            out_lines.push(raw)
+            continue
+        val hname = _trk_rm_parse_table_header_name(raw)
+        if hname != "":
+            cur_table = hname
+            out_lines.push(raw)
+            continue
+        if cur_table == "todos":
+            var cells = _trk_rm_split_csv_raw(trimmed)?
+            if cells.len() > 0:
+                val rid = _trk_rm_unquote_cell(cells[0])
+                if target_set.contains_key(rid):
+                    if cells.len() < 11:
+                        return Err("underwide todo row for '{rid}'")
+                    val note_idx = cells.len() - 3
+                    val st_idx = cells.len() - 2
+                    val old_note = _trk_rm_unquote_cell(cells[note_idx])
+                    val next_note = if old_note == "":
+                        note_fragment
+                    elif old_note.contains(url):
+                        old_note
+                    else:
+                        old_note + " | " + note_fragment
+                    val sp_note = if cells[1].starts_with(" "): " " else: ""
+                    cells[note_idx] = sp_note + _trk_rm_quote_doubled(next_note)
+                    val sp_st = if cells[st_idx].starts_with(" ") or cells[1].starts_with(" "): " " else: ""
+                    cells[st_idx] = sp_st + "closed"
+                    out_lines.push("    " + cells.join(","))
+                    patched_set[rid] = true
+                    continue
+        out_lines.push(raw)
+
+    for tid in target_ids:
+        if not patched_set.contains_key(tid):
+            return Err("could not patch primary todo row for '{tid}'")
+    Ok(out_lines.join("\n"))
+
+fn _trk_rm_patch_features_primary_text(
+    lf_body: text,
+    target_ids: [text],
+    dest_repo: text,
+    dest_sha: text,
+    date: text
+) -> Result<text, text>:
+    var target_set: Dict<text, bool> = {}
+    for fid in target_ids:
+        target_set[fid] = true
+    var patched_set: Dict<text, bool> = {}
+    val url = "https://github.com/{dest_repo}/blob/{dest_sha}/doc/08_tracking/feature/feature_db.sdn"
+
+    val lines = lf_body.split("\n")
+    var out_lines: [text] = []
+    var cur_table = ""
+
+    for raw in lines:
+        val trimmed = raw.trim()
+        if trimmed == "":
+            cur_table = ""
+            out_lines.push(raw)
+            continue
+        if trimmed.starts_with("#"):
+            out_lines.push(raw)
+            continue
+        val hname = _trk_rm_parse_table_header_name(raw)
+        if hname != "":
+            cur_table = hname
+            out_lines.push(raw)
+            continue
+        if cur_table == "features":
+            var cells = _trk_rm_split_csv_raw(trimmed)?
+            if cells.len() > 0:
+                val rid = _trk_rm_unquote_cell(cells[0])
+                if target_set.contains_key(rid):
+                    if cells.len() != 27:
+                        return Err("feature row '{rid}' has {cells.len()} cols (expected 27)")
+                    val sp = if cells[1].starts_with(" "): " " else: ""
+                    cells[6] = sp + _trk_rm_quote_doubled("closed")
+                    cells[20] = sp + _trk_rm_quote_doubled("github")
+                    cells[21] = sp + _trk_rm_quote_doubled("{dest_repo}:{rid}")
+                    cells[22] = sp + _trk_rm_quote_doubled(url)
+                    cells[23] = sp + _trk_rm_quote_doubled(date)
+                    cells[25] = sp + _trk_rm_quote_doubled(date)
+                    out_lines.push("    " + cells.join(","))
+                    patched_set[rid] = true
+                    continue
+        out_lines.push(raw)
+
+    for fid in target_ids:
+        if not patched_set.contains_key(fid):
+            return Err("could not patch primary feature row for '{fid}'")
+    Ok(out_lines.join("\n"))
+
+# Match `^[ \t]*(-[ \t]*)?[*_]*[ \t]*[Ss]tatus[ \t]*[*_]*[ \t]*:[*_]*` (aligned
+# with `scripts/check/check-bug-status-consistency.shs`) and return the exact
+# prefix through `:` (plus trailing `**`/`__` when bold wraps the colon).
+fn _trk_rm_match_md_status_prefix(line: text) -> text?:
+    val cs = line.chars()
+    var i = 0
+    var prefix: [text] = []
+    while i < cs.len() and (cs[i] == " " or cs[i] == "\t"):
+        prefix.push(cs[i])
+        i = i + 1
+    if i < cs.len() and cs[i] == "-":
+        prefix.push(cs[i])
+        i = i + 1
+        while i < cs.len() and (cs[i] == " " or cs[i] == "\t"):
+            prefix.push(cs[i])
+            i = i + 1
+    while i < cs.len() and (cs[i] == "*" or cs[i] == "_"):
+        prefix.push(cs[i])
+        i = i + 1
+    while i < cs.len() and (cs[i] == " " or cs[i] == "\t"):
+        prefix.push(cs[i])
+        i = i + 1
+    if i + 6 > cs.len():
+        return None
+    var word_chars: [text] = []
+    var k = 0
+    while k < 6:
+        word_chars.push(cs[i + k])
+        k = k + 1
+    val word = word_chars.join("")
+    if word.lower() != "status":
+        return None
+    k = 0
+    while k < 6:
+        prefix.push(cs[i + k])
+        k = k + 1
+    i = i + 6
+    while i < cs.len() and (cs[i] == " " or cs[i] == "\t"):
+        prefix.push(cs[i])
+        i = i + 1
+    while i < cs.len() and (cs[i] == "*" or cs[i] == "_"):
+        prefix.push(cs[i])
+        i = i + 1
+    while i < cs.len() and (cs[i] == " " or cs[i] == "\t"):
+        prefix.push(cs[i])
+        i = i + 1
+    if i >= cs.len() or cs[i] != ":":
+        return None
+    prefix.push(":")
+    i = i + 1
+    while i < cs.len() and (cs[i] == "*" or cs[i] == "_"):
+        prefix.push(cs[i])
+        i = i + 1
+    Some(prefix.join(""))
+
+fn _trk_rm_patch_bug_markdown(md_path: text, bug_id: text, dest_repo: text, dest_sha: text) -> Result<bool, text>:
+    if not file_exists(md_path):
+        return Ok(false)
+    val raw = _trk_rm_read_text(md_path)?
+    val use_crlf = raw.contains("\r\n")
+    val lines = raw.replace("\r\n", "\n").split("\n")
+    var idx = 0
+    while idx < lines.len() and idx < 6:
+        val l = lines[idx]
+        if l.contains("**Generated:**") or l.starts_with("Generated:"):
+            return Ok(false)
+        idx = idx + 1
+
+    val url = "https://github.com/{dest_repo}/blob/{dest_sha}/doc/08_tracking/bug/db/{bug_id}.sdn"
+    val status_value = "SUPERSEDED (migrated to {url})"
+    var out_lines: [text] = []
+    var replaced = false
+    for line in lines:
+        if not replaced:
+            if val Some(pref) = _trk_rm_match_md_status_prefix(line):
+                out_lines.push(pref + " " + status_value)
+                replaced = true
+                continue
+        out_lines.push(line)
+
+    if not replaced:
+        var inserted: [text] = []
+        if out_lines.len() > 0 and out_lines[0].starts_with("#"):
+            inserted.push(out_lines[0])
+            inserted.push("")
+            inserted.push("Status: " + status_value)
+            var j = 1
+            while j < out_lines.len():
+                inserted.push(out_lines[j])
+                j = j + 1
+        else:
+            inserted.push("Status: " + status_value)
+            for l in out_lines:
+                inserted.push(l)
+        out_lines = inserted
+
+    val lf_updated = out_lines.join("\n")
+    val updated = if use_crlf: lf_updated.replace("\n", "\r\n") else: lf_updated
+    if not file_atomic_write(md_path, updated):
+        return Err("failed atomic write for {md_path}")
+    Ok(true)
+
+fn _trk_rm_bootstrap_dest_tracking(dest: text, dest_repo: text) -> Result<bool, text>:
+    val trk_dir = "{dest}/doc/08_tracking"
+    val bug_db_dir = "{trk_dir}/bug/db"
+    val todo_dir = "{trk_dir}/todo"
+    val feat_dir = "{trk_dir}/feature"
+    if not dir_create_all(bug_db_dir) or not dir_create_all(todo_dir) or not dir_create_all(feat_dir):
+        return Err("failed to create tracking directories under {trk_dir}")
+
+    val readme_path = "{trk_dir}/README.md"
+    if not file_exists(readme_path):
+        val repo_label = if dest_repo != "": dest_repo else: "this repository"
+        val readme_body =
+            "# Tracking\n\n" +
+            "Canonical SDN tracking databases for `{repo_label}`:\n\n" +
+            "- Bugs: `bug/bug_db.sdn` (frozen base) and `bug/db/<id>.sdn` (per-bug shards)\n" +
+            "- TODOs: `todo/todo_db.sdn`\n" +
+            "- Features: `feature/feature_db.sdn`\n"
+        if not file_atomic_write(readme_path, readme_body):
+            return Err("failed to bootstrap {readme_path}")
+
+    val bug_db_path = "{trk_dir}/bug/bug_db.sdn"
+    if not file_exists(bug_db_path):
+        val algo = _trk_rm_repo_policy_algo(dest, "doc/08_tracking/bug/bug_db.sdn")
+        val _ok = _trk_rm_publish_sdn_body(bug_db_path, _TRK_RM_BUG_DB_BOOTSTRAP, algo != "", algo)?
+
+    val todo_db_path = "{todo_dir}/todo_db.sdn"
+    if not file_exists(todo_db_path):
+        val algo = _trk_rm_repo_policy_algo(dest, "doc/08_tracking/todo/todo_db.sdn")
+        val _ok = _trk_rm_publish_sdn_body(todo_db_path, _TRK_RM_TODO_HEADER + "\n", algo != "", algo)?
+
+    val feat_db_path = "{feat_dir}/feature_db.sdn"
+    if not file_exists(feat_db_path):
+        val algo = _trk_rm_repo_policy_algo(dest, "doc/08_tracking/feature/feature_db.sdn")
+        val _ok = _trk_rm_publish_sdn_body(feat_db_path, _TRK_RM_FEATURE_HEADER + "\n", algo != "", algo)?
+
+    Ok(true)
+
+fn _trk_rm_locked_append_tables(
+    repo_root: text,
+    rel_path: text,
+    full_path: text,
+    ordered_tables: [(text, bool)],
+    donor_extract: _TrkRmTableExtract
+) -> Result<i64, text>:
+    var lock: FileLock = FileLock.for_file(full_path)
+    if not lock.try_acquire(5000):
+        return Err("could not acquire file lock for {full_path}")
+    val res = _trk_rm_append_tables_under_lock(repo_root, rel_path, full_path, ordered_tables, donor_extract)
+    lock.release()
+    res
+
+fn _trk_rm_append_tables_under_lock(
+    repo_root: text,
+    rel_path: text,
+    full_path: text,
+    ordered_tables: [(text, bool)],
+    donor_extract: _TrkRmTableExtract
+) -> Result<i64, text>:
+    val (body, has_seal, algo) = _trk_rm_verify_sdn_file(repo_root, rel_path, full_path)?
+    val use_crlf = body.contains("\r\n")
+    var lf_body = body.replace("\r\n", "\n")
+    var total_added: i64 = 0
+
+    for entry in ordered_tables:
+        val tname = entry.0
+        val single_per_id = entry.1
+        if not donor_extract.rows_by_table.contains_key(tname):
+            continue
+        val rows = donor_extract.rows_by_table[tname]
+        if rows.len() == 0:
+            continue
+        val hdr = if donor_extract.headers.contains_key(tname):
+            donor_extract.headers[tname]
+        else:
+            _trk_rm_default_side_header(tname)
+        val (next_lf, added) = _trk_rm_append_rows_to_table_text(lf_body, tname, hdr, rows, single_per_id)?
+        lf_body = next_lf
+        total_added = total_added + added
+
+    val updated = if use_crlf: lf_body.replace("\n", "\r\n") else: lf_body
+    if updated != body or (has_seal and csm_verify(full_path, updated).state != CSM_OK):
+        val _ok = _trk_rm_publish_sdn_body(full_path, updated, has_seal, algo)?
+    Ok(total_added)
+
+fn _trk_rm_locked_supersede_bug(
+    donor: text,
+    bug_id: text,
+    dest_repo: text,
+    dest_sha: text,
+    date: text
+) -> Result<bool, text>:
+    val rel_path = "doc/08_tracking/bug/db/{bug_id}.sdn"
+    val shard_path = "{donor}/{rel_path}"
+    var lock: FileLock = FileLock.for_file(shard_path)
+    if not lock.try_acquire(5000):
+        return Err("could not acquire file lock for {shard_path}")
+    val res = _trk_rm_supersede_bug_under_lock(donor, rel_path, shard_path, bug_id, dest_repo, dest_sha, date)
+    lock.release()
+    res?
+    val md_path = "{donor}/doc/08_tracking/bug/{bug_id}.md"
+    val _md_ok = _trk_rm_patch_bug_markdown(md_path, bug_id, dest_repo, dest_sha)?
+    Ok(true)
+
+fn _trk_rm_supersede_bug_under_lock(
+    donor: text,
+    rel_path: text,
+    shard_path: text,
+    bug_id: text,
+    dest_repo: text,
+    dest_sha: text,
+    date: text
+) -> Result<bool, text>:
+    val (body, has_seal, algo) = _trk_rm_verify_sdn_file(donor, rel_path, shard_path)?
+    val use_crlf = body.contains("\r\n")
+    var lf_body = body.replace("\r\n", "\n")
+    lf_body = _trk_rm_patch_bug_shard_primary_text(lf_body, bug_id, date)?
+    val url = "https://github.com/{dest_repo}/blob/{dest_sha}/doc/08_tracking/bug/db/{bug_id}.sdn"
+    val id_cell = _trk_rm_disp_id_cell(bug_id)
+    val disp_line = "    {id_cell}, superseded, , {url}, {date}, repo-split-migration"
+    lf_body = _trk_rm_upsert_disposition_text(lf_body, "bug_disposition", "bug_id", [(bug_id, disp_line)])?
+    val updated = if use_crlf: lf_body.replace("\n", "\r\n") else: lf_body
+    _trk_rm_publish_sdn_body(shard_path, updated, has_seal, algo)
+
+fn _trk_rm_locked_supersede_todos(
+    donor: text,
+    todo_ids: [text],
+    dest_repo: text,
+    dest_sha: text,
+    date: text
+) -> Result<bool, text>:
+    val rel_path = "doc/08_tracking/todo/todo_db.sdn"
+    val full_path = "{donor}/{rel_path}"
+    var lock: FileLock = FileLock.for_file(full_path)
+    if not lock.try_acquire(5000):
+        return Err("could not acquire file lock for {full_path}")
+    val res = _trk_rm_supersede_todos_under_lock(donor, rel_path, full_path, todo_ids, dest_repo, dest_sha, date)
+    lock.release()
+    res
+
+fn _trk_rm_supersede_todos_under_lock(
+    donor: text,
+    rel_path: text,
+    full_path: text,
+    todo_ids: [text],
+    dest_repo: text,
+    dest_sha: text,
+    date: text
+) -> Result<bool, text>:
+    val (body, has_seal, algo) = _trk_rm_verify_sdn_file(donor, rel_path, full_path)?
+    val use_crlf = body.contains("\r\n")
+    var lf_body = body.replace("\r\n", "\n")
+    lf_body = _trk_rm_patch_todos_primary_text(lf_body, todo_ids, dest_repo, dest_sha, date)?
+    val url = "https://github.com/{dest_repo}/blob/{dest_sha}/doc/08_tracking/todo/todo_db.sdn"
+    var disp_rows: [(text, text)] = []
+    for tid in todo_ids:
+        disp_rows.push((tid, "    {tid}, superseded, , {url}, {date}, repo-split-migration"))
+    lf_body = _trk_rm_upsert_disposition_text(lf_body, "todo_disposition", "todo_id", disp_rows)?
+    val updated = if use_crlf: lf_body.replace("\n", "\r\n") else: lf_body
+    _trk_rm_publish_sdn_body(full_path, updated, has_seal, algo)
+
+fn _trk_rm_locked_supersede_features(
+    donor: text,
+    feature_ids: [text],
+    dest_repo: text,
+    dest_sha: text,
+    date: text
+) -> Result<bool, text>:
+    val rel_path = "doc/08_tracking/feature/feature_db.sdn"
+    val full_path = "{donor}/{rel_path}"
+    var lock: FileLock = FileLock.for_file(full_path)
+    if not lock.try_acquire(5000):
+        return Err("could not acquire file lock for {full_path}")
+    val res = _trk_rm_supersede_features_under_lock(donor, rel_path, full_path, feature_ids, dest_repo, dest_sha, date)
+    lock.release()
+    res
+
+fn _trk_rm_supersede_features_under_lock(
+    donor: text,
+    rel_path: text,
+    full_path: text,
+    feature_ids: [text],
+    dest_repo: text,
+    dest_sha: text,
+    date: text
+) -> Result<bool, text>:
+    val (body, has_seal, algo) = _trk_rm_verify_sdn_file(donor, rel_path, full_path)?
+    val use_crlf = body.contains("\r\n")
+    var lf_body = body.replace("\r\n", "\n")
+    lf_body = _trk_rm_patch_features_primary_text(lf_body, feature_ids, dest_repo, dest_sha, date)?
+    val url = "https://github.com/{dest_repo}/blob/{dest_sha}/doc/08_tracking/feature/feature_db.sdn"
+    var disp_rows: [(text, text)] = []
+    for fid in feature_ids:
+        val id_cell = _trk_rm_disp_id_cell(fid)
+        disp_rows.push((fid, "    {id_cell}, superseded, , {url}, {date}, repo-split-migration"))
+    lf_body = _trk_rm_upsert_disposition_text(lf_body, "feature_disposition", "feature_id", disp_rows)?
+    val updated = if use_crlf: lf_body.replace("\n", "\r\n") else: lf_body
+    _trk_rm_publish_sdn_body(full_path, updated, has_seal, algo)
+
+fn _trk_rm_verify_bug_db_untouched(
+    donor_bug_db: text,
+    had_before: bool,
+    bytes_before: text
+) -> Result<bool, text>:
+    val has_now = file_exists(donor_bug_db)
+    if had_before != has_now:
+        return Err("fail-closed invariant violated: {donor_bug_db} existence changed")
+    if had_before:
+        val bytes_now = _trk_rm_read_text(donor_bug_db)?
+        if bytes_now != bytes_before:
+            return Err("fail-closed invariant violated: {donor_bug_db} was modified")
+    Ok(true)
+
+fn _trk_rm_render_sdn_report(
+    mode: text,
+    donor: text,
+    dest: text,
+    dest_repo: text,
+    dest_sha: text,
+    date: text,
+    dry_run: bool,
+    applied: bool,
+    bug_count: i64,
+    todo_count: i64,
+    feature_count: i64,
+    items: [_TrkRmPlanItem]
+) -> text:
+    val dry_txt = if dry_run: "true" else: "false"
+    val app_txt = if applied: "true" else: "false"
+    var lines: [text] = [
+        "migrate_repo_summary |mode, donor, dest, dest_repo, dest_sha, date, dry_run, applied, bugs_count, todos_count, features_count, bug_db_untouched|",
+        "    {mode}, " + trk_sdn_quote(donor) + ", " + trk_sdn_quote(dest) + ", " + trk_sdn_quote(dest_repo) + ", " + trk_sdn_quote(dest_sha) + ", {date}, {dry_txt}, {app_txt}, {bug_count}, {todo_count}, {feature_count}, true",
+        "",
+        "migrate_repo_items |tracker, id, status, priority, side_rows, extra|"
+    ]
+    for entry in items:
+        lines.push(
+            "    {entry.tracker}, " +
+            trk_sdn_quote(entry.id) + ", " +
+            trk_sdn_quote(entry.status) + ", " +
+            trk_sdn_quote(entry.priority) + ", " +
+            "{entry.side_rows}, " +
+            trk_sdn_quote(entry.extra)
+        )
+    lines.join("\n")
+
+pub fn trk_cmd_migrate_repo(args: [text]) -> i64:
+    for arg in args:
+        if arg == "-h" or arg == "--help":
+            _trk_rm_print_help()
+            return 0
+
+    val mode = trk_parse_flag(args, "mode", "").trim().lower()
+    if mode != "plan" and mode != "export" and mode != "supersede":
+        print "error[tracking migrate-repo]: invalid or missing --mode '{mode}'; expected plan|export|supersede"
+        return 1
+
+    val donor = _trk_rm_trim_slash(trk_parse_flag(args, "donor", ""))
+    if donor == "" or not is_dir(donor):
+        print "error[tracking migrate-repo]: --donor directory does not exist: '{donor}'"
+        return 1
+
+    val dest = _trk_rm_trim_slash(trk_parse_flag(args, "dest", ""))
+    if mode == "export":
+        if dest == "":
+            print "error[tracking migrate-repo]: --dest is required for --mode=export"
+            return 1
+        if dest == donor:
+            print "error[tracking migrate-repo]: --donor and --dest must be distinct directories"
+            return 1
+
+    val dest_repo = trk_parse_flag(args, "dest-repo", "").trim()
+    if mode == "supersede" and dest_repo == "":
+        print "error[tracking migrate-repo]: --dest-repo=<owner/repo> is required for --mode=supersede"
+        return 1
+    if dest_repo != "" and not _trk_rm_is_valid_dest_repo(dest_repo):
+        print "error[tracking migrate-repo]: invalid --dest-repo '{dest_repo}'; expected <owner>/<repo>"
+        return 1
+
+    # Do NOT lowercase or trim `--dest-sha`: fail-closed check must reject
+    # uppercase hex, whitespace, branch names, and short SHAs before any write.
+    val dest_sha = trk_parse_flag(args, "dest-sha", "")
+    if mode == "supersede":
+        if not _trk_rm_is_valid_sha40(dest_sha):
+            print "error[tracking migrate-repo]: --mode=supersede requires a 40-char lowercase hex --dest-sha (got '{dest_sha}')"
+            return 1
+    elif dest_sha != "" and not _trk_rm_is_valid_sha40(dest_sha):
+        print "error[tracking migrate-repo]: invalid --dest-sha '{dest_sha}'; expected 40-char lowercase hex"
+        return 1
+
+    val date = match trk_today_or_arg(trk_parse_flag(args, "date", "")):
+        Ok(d): d
+        Err(why):
+            print "error[tracking migrate-repo]: {why}"
+            return 1
+    val dry_run = trk_has_flag(args, "dry-run")
+
+    val bug_ids = _trk_rm_parse_id_csv(trk_parse_flag(args, "bugs", ""))
+    val todo_ids = _trk_rm_parse_id_csv(trk_parse_flag(args, "todos", ""))
+    val feature_ids = _trk_rm_parse_id_csv(trk_parse_flag(args, "features", ""))
+
+    if bug_ids.len() == 0 and todo_ids.len() == 0 and feature_ids.len() == 0:
+        print "error[tracking migrate-repo]: specify at least one item via --bugs, --todos, or --features"
+        return 1
+
+    for bid in bug_ids:
+        if not _trk_rm_is_safe_bug_id(bid):
+            print "error[tracking migrate-repo]: invalid bug id '{bid}'"
+            return 1
+    for tid in todo_ids:
+        if not _trk_rm_is_numeric_id(tid):
+            print "error[tracking migrate-repo]: invalid numeric todo id '{tid}'"
+            return 1
+    for fid in feature_ids:
+        if not _trk_rm_is_safe_feature_id(fid):
+            print "error[tracking migrate-repo]: invalid feature id '{fid}'"
+            return 1
+
+    # Snapshot donor `bug_db.sdn` to enforce fail-closed immutability across all modes.
+    val donor_bug_db = "{donor}/doc/08_tracking/bug/bug_db.sdn"
+    val had_donor_bug_db = file_exists(donor_bug_db)
+    var donor_bug_db_before = ""
+    if had_donor_bug_db:
+        match _trk_rm_read_text(donor_bug_db):
+            Ok(bytes): donor_bug_db_before = bytes
+            Err(why):
+                print "error[tracking migrate-repo]: {why}"
+                return 1
+        if csm_verify(donor_bug_db, donor_bug_db_before).state == CSM_CORRUPT:
+            print "error[tracking migrate-repo]: corrupt .csm seal on {donor_bug_db}"
+            return 1
+
+    val todo_side_tables = [
+        "todo_classification",
+        "todo_scope_selectors",
+        "todo_acceptance",
+        "todo_effort",
+        "todo_acceptance_receipts",
+        "todo_blockers"
+    ]
+    val feature_side_tables = [
+        "feature_classification",
+        "feature_effort",
+        "feature_intake",
+        "feature_scope_selectors"
+    ]
+
+    # Phase 1: Complete fail-closed validation of ALL requested donor items BEFORE any write.
+    var bug_records: [_TrkRmBugRecord] = []
+    var plan_items: [_TrkRmPlanItem] = []
+
+    for bid in bug_ids:
+        val rec = match _trk_rm_inspect_donor_bug(donor, bid):
+            Ok(r): r
+            Err(why):
+                print "error[tracking migrate-repo]: {why}"
+                return 1
+        bug_records.push(rec)
+        val md_note = if rec.has_md: "with_md" else: "shard_only"
+        plan_items.push(_TrkRmPlanItem(
+            tracker: "bug",
+            id: rec.id,
+            status: rec.status,
+            priority: rec.severity,
+            side_rows: rec.side_rows,
+            extra: md_note
+        ))
+
+    var todo_extract_opt: _TrkRmTableExtract? = None
+    if todo_ids.len() > 0:
+        val tex = match _trk_rm_extract_donor_tables(
+            donor,
+            "doc/08_tracking/todo/todo_db.sdn",
+            "todos",
+            11,
+            false,
+            todo_side_tables,
+            todo_ids,
+            "todo"
+        ):
+            Ok(e): e
+            Err(why):
+                print "error[tracking migrate-repo]: {why}"
+                return 1
+        for tid in todo_ids:
+            val meta = tex.primary_meta[tid]
+            val sc = tex.side_counts[tid] ?? 0
+            plan_items.push(_TrkRmPlanItem(
+                tracker: "todo",
+                id: tid,
+                status: meta.0,
+                priority: meta.1,
+                side_rows: sc,
+                extra: meta.2
+            ))
+        todo_extract_opt = Some(tex)
+
+    var feat_extract_opt: _TrkRmTableExtract? = None
+    if feature_ids.len() > 0:
+        val fex = match _trk_rm_extract_donor_tables(
+            donor,
+            "doc/08_tracking/feature/feature_db.sdn",
+            "features",
+            27,
+            true,
+            feature_side_tables,
+            feature_ids,
+            "feature"
+        ):
+            Ok(e): e
+            Err(why):
+                print "error[tracking migrate-repo]: {why}"
+                return 1
+        for fid in feature_ids:
+            val meta = fex.primary_meta[fid]
+            val sc = fex.side_counts[fid] ?? 0
+            plan_items.push(_TrkRmPlanItem(
+                tracker: "feature",
+                id: fid,
+                status: meta.0,
+                priority: meta.1,
+                side_rows: sc,
+                extra: meta.2
+            ))
+        feat_extract_opt = Some(fex)
+
+    if mode == "plan" or dry_run:
+        if val Err(why) = _trk_rm_verify_bug_db_untouched(donor_bug_db, had_donor_bug_db, donor_bug_db_before):
+            print "error[tracking migrate-repo]: {why}"
+            return 1
+        print _trk_rm_render_sdn_report(
+            mode, donor, dest, dest_repo, dest_sha, date,
+            dry_run, false, bug_ids.len(), todo_ids.len(), feature_ids.len(), plan_items
+        )
+        return 0
+
+    if mode == "export":
+        if val Err(why) = _trk_rm_bootstrap_dest_tracking(dest, dest_repo):
+            print "error[tracking migrate-repo]: {why}"
+            return 1
+
+        for rec in bug_records:
+            val dest_rel = "doc/08_tracking/bug/db/{rec.id}.sdn"
+            val dest_shard = "{dest}/{dest_rel}"
+            if file_exists(dest_shard):
+                val existing_text = match _trk_rm_read_text(dest_shard):
+                    Ok(t): t
+                    Err(why):
+                        print "error[tracking migrate-repo]: {why}"
+                        return 1
+                if csm_verify(dest_shard, existing_text).state == CSM_CORRUPT:
+                    print "error[tracking migrate-repo]: corrupt .csm seal on existing destination shard {dest_shard}"
+                    return 1
+            else:
+                val dest_algo = _trk_rm_repo_policy_algo(dest, dest_rel)
+                if val Err(why) = _trk_rm_publish_sdn_body(dest_shard, rec.raw_content, dest_algo != "", dest_algo):
+                    print "error[tracking migrate-repo]: {why}"
+                    return 1
+
+            if rec.has_md:
+                val donor_md = "{donor}/doc/08_tracking/bug/{rec.id}.md"
+                val dest_md = "{dest}/doc/08_tracking/bug/{rec.id}.md"
+                if not file_exists(dest_md):
+                    val md_text = match _trk_rm_read_text(donor_md):
+                        Ok(t): t
+                        Err(why):
+                            print "error[tracking migrate-repo]: {why}"
+                            return 1
+                    if not file_atomic_write(dest_md, md_text):
+                        print "error[tracking migrate-repo]: failed atomic write for {dest_md}"
+                        return 1
+
+        if val Some(tex) = todo_extract_opt:
+            val ordered_todo_tables: [(text, bool)] = [
+                ("todos", true),
+                ("todo_classification", true),
+                ("todo_scope_selectors", false),
+                ("todo_acceptance", false),
+                ("todo_effort", false),
+                ("todo_acceptance_receipts", false),
+                ("todo_blockers", false)
+            ]
+            val dest_todo_path = "{dest}/doc/08_tracking/todo/todo_db.sdn"
+            if val Err(why) = _trk_rm_locked_append_tables(dest, "doc/08_tracking/todo/todo_db.sdn", dest_todo_path, ordered_todo_tables, tex):
+                print "error[tracking migrate-repo]: {why}"
+                return 1
+
+        if val Some(fex) = feat_extract_opt:
+            val ordered_feat_tables: [(text, bool)] = [
+                ("features", true),
+                ("feature_classification", true),
+                ("feature_effort", false),
+                ("feature_intake", true),
+                ("feature_scope_selectors", false)
+            ]
+            val dest_feat_path = "{dest}/doc/08_tracking/feature/feature_db.sdn"
+            if val Err(why) = _trk_rm_locked_append_tables(dest, "doc/08_tracking/feature/feature_db.sdn", dest_feat_path, ordered_feat_tables, fex):
+                print "error[tracking migrate-repo]: {why}"
+                return 1
+
+        if val Err(why) = _trk_rm_verify_bug_db_untouched(donor_bug_db, had_donor_bug_db, donor_bug_db_before):
+            print "error[tracking migrate-repo]: {why}"
+            return 1
+
+        print _trk_rm_render_sdn_report(
+            mode, donor, dest, dest_repo, dest_sha, date,
+            false, true, bug_ids.len(), todo_ids.len(), feature_ids.len(), plan_items
+        )
+        return 0
+
+    # mode == "supersede"
+    var out_items: [_TrkRmPlanItem] = []
+    for rec in bug_records:
+        if val Err(why) = _trk_rm_locked_supersede_bug(donor, rec.id, dest_repo, dest_sha, date):
+            print "error[tracking migrate-repo]: {why}"
+            return 1
+        out_items.push(_TrkRmPlanItem(
+            tracker: "bug",
+            id: rec.id,
+            status: "closed",
+            priority: rec.severity,
+            side_rows: rec.side_rows,
+            extra: "superseded"
+        ))
+
+    if todo_ids.len() > 0:
+        if val Err(why) = _trk_rm_locked_supersede_todos(donor, todo_ids, dest_repo, dest_sha, date):
+            print "error[tracking migrate-repo]: {why}"
+            return 1
+        val tex = todo_extract_opt.unwrap()
+        for tid in todo_ids:
+            val meta = tex.primary_meta[tid]
+            val sc = tex.side_counts[tid] ?? 0
+            out_items.push(_TrkRmPlanItem(
+                tracker: "todo",
+                id: tid,
+                status: "closed",
+                priority: meta.1,
+                side_rows: sc,
+                extra: "superseded"
+            ))
+
+    if feature_ids.len() > 0:
+        if val Err(why) = _trk_rm_locked_supersede_features(donor, feature_ids, dest_repo, dest_sha, date):
+            print "error[tracking migrate-repo]: {why}"
+            return 1
+        val fex = feat_extract_opt.unwrap()
+        for fid in feature_ids:
+            val meta = fex.primary_meta[fid]
+            val sc = fex.side_counts[fid] ?? 0
+            out_items.push(_TrkRmPlanItem(
+                tracker: "feature",
+                id: fid,
+                status: "closed",
+                priority: meta.1,
+                side_rows: sc,
+                extra: "superseded"
+            ))
+
+    if val Err(why) = _trk_rm_verify_bug_db_untouched(donor_bug_db, had_donor_bug_db, donor_bug_db_before):
+        print "error[tracking migrate-repo]: {why}"
+        return 1
+
+    print _trk_rm_render_sdn_report(
+        mode, donor, dest, dest_repo, dest_sha, date,
+        false, true, bug_ids.len(), todo_ids.len(), feature_ids.len(), out_items
+    )
+    0
+
+export trk_cmd_migrate_repo

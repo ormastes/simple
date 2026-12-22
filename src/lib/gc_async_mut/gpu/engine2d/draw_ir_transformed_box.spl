@@ -1,0 +1,347 @@
+# A solid box fill and a one-colour solid border whose edges are NOT on whole
+# device px: a box under a CSS transform (browser_engine
+# simple_web_paint_transform_commands). The command carries its integer
+# rounded rect as usual, plus the exact box:
+#
+#   paint-box-milli     l,t,r,b     edges in device milli-px from the command x, y
+#   paint-border-milli  t,r,b,l     border widths in device milli-px
+#   paint-radius-milli  rx tl,tr,br,bl then ry tl,tr,br,bl in device milli-px
+#
+# The box paints as Chrome paints it: every edge px blends at its area
+# coverage. A rounded box is a path fill, whose horizontal edges Skia snaps to
+# a quarter px (SkAnalyticEdge SnapY); a square one keeps its exact edges.
+
+use std.common.ui.draw_ir.{DrawIrStyleProp}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.draw_ir_box_effects.{engine2d_path_fill_tiled_coverage}
+use std.common.math.math.{math_cos, math_sin}
+use std.nogc_sync_mut.sffi.host_heap.{heap_release_sole_array}
+
+val _E2D_TB_HALF_PI: f64 = 1.5707963267948966
+
+# The exact outline of one box in device px: edges and corner radii
+# (tl, tr, br, bl).
+class Engine2dTransformedRRect:
+    l: f64
+    t: f64
+    r: f64
+    b: f64
+    rx: [f64]
+    ry: [f64]
+
+fn _e2d_tb_ints(style: [DrawIrStyleProp], key: text) -> [f64]:
+    var out: [f64] = []
+    for prop in style:  # cpu-lane-loop-ok: one box's style props
+        if prop.key == key and prop.value != "":
+            for part in prop.value.split(","):  # cpu-lane-loop-ok: at most eight numbers
+                out.push((part.to_i64() as f64) / 1000.0)
+            return out
+    out
+
+fn engine2d_draw_ir_has_transformed_box(style: [DrawIrStyleProp]) -> bool:
+    for prop in style:  # cpu-lane-loop-ok: one box's style props
+        if prop.key == "paint-box-milli":
+            return true
+    false
+
+fn _e2d_tb_rounded(rr: Engine2dTransformedRRect) -> bool:
+    var i = 0
+    while i < 4:  # cpu-lane-loop-ok: four corners
+        if rr.rx[i] > 0.0 and rr.ry[i] > 0.0:
+            return true
+        i = i + 1
+    false
+
+fn _e2d_tb_quarter(v: f64) -> f64:
+    (v * 4.0 + 0.5).floor() / 4.0
+
+# The box of one command at (x, y), its radii reduced to fit (CSS Backgrounds
+# 3 sec. 5.5).
+fn engine2d_draw_ir_transformed_rrect(style: [DrawIrStyleProp], x: i32, y: i32) -> Engine2dTransformedRRect:
+    val e = _e2d_tb_ints(style, "paint-box-milli")
+    val rad = _e2d_tb_ints(style, "paint-radius-milli")
+    var rx: [f64] = [0.0, 0.0, 0.0, 0.0]
+    var ry: [f64] = [0.0, 0.0, 0.0, 0.0]
+    if rad.len() == 8:
+        rx = [rad[0], rad[1], rad[2], rad[3]]
+        ry = [rad[4], rad[5], rad[6], rad[7]]
+    if e.len() != 4:
+        return Engine2dTransformedRRect(l: 0.0, t: 0.0, r: 0.0, b: 0.0, rx: rx, ry: ry)
+    val fx = x as f64
+    val fy = y as f64
+    _e2d_tb_fit(Engine2dTransformedRRect(l: fx + e[0], t: fy + e[1], r: fx + e[2], b: fy + e[3], rx: rx, ry: ry))
+
+fn _e2d_tb_fit(rr: Engine2dTransformedRRect) -> Engine2dTransformedRRect:
+    val w = rr.r - rr.l
+    val h = rr.b - rr.t
+    var f = 1.0
+    if rr.rx[0] + rr.rx[1] > w: f = f.min(w / (rr.rx[0] + rr.rx[1]))
+    if rr.rx[3] + rr.rx[2] > w: f = f.min(w / (rr.rx[3] + rr.rx[2]))
+    if rr.ry[0] + rr.ry[3] > h: f = f.min(h / (rr.ry[0] + rr.ry[3]))
+    if rr.ry[1] + rr.ry[2] > h: f = f.min(h / (rr.ry[1] + rr.ry[2]))
+    if f >= 1.0:
+        return rr
+    Engine2dTransformedRRect(l: rr.l, t: rr.t, r: rr.r, b: rr.b,
+        rx: [rr.rx[0] * f, rr.rx[1] * f, rr.rx[2] * f, rr.rx[3] * f],
+        ry: [rr.ry[0] * f, rr.ry[1] * f, rr.ry[2] * f, rr.ry[3] * f])
+
+fn _e2d_tb_less(v: f64, d: f64) -> f64:
+    if v > d: v - d else: 0.0
+
+# `rr` moved in by t, r, b, l, each corner radius less the widths beside it.
+fn _e2d_tb_inset(rr: Engine2dTransformedRRect, bw: [f64]) -> Engine2dTransformedRRect:
+    Engine2dTransformedRRect(
+        l: rr.l + bw[3], t: rr.t + bw[0], r: rr.r - bw[1], b: rr.b - bw[2],
+        rx: [_e2d_tb_less(rr.rx[0], bw[3]), _e2d_tb_less(rr.rx[1], bw[1]), _e2d_tb_less(rr.rx[2], bw[1]), _e2d_tb_less(rr.rx[3], bw[3])],
+        ry: [_e2d_tb_less(rr.ry[0], bw[0]), _e2d_tb_less(rr.ry[1], bw[0]), _e2d_tb_less(rr.ry[2], bw[2]), _e2d_tb_less(rr.ry[3], bw[2])])
+
+# Overlap of px [p, p + 1) with [a, b), 0..1.
+fn _e2d_tb_cov1(p: i32, a: f64, b: f64) -> f64:
+    val lo = a.max(p as f64)
+    val hi = b.min((p + 1) as f64)
+    if hi > lo: hi - lo else: 0.0
+
+# Quads one Skia conic corner of radius r flattens into (tolerance 1/4 px).
+fn _e2d_tb_corner_quads(r: f64) -> i32:
+    if r <= 4.0: 1 elif r <= 16.0: 2 elif r <= 66.0: 4 else: 8
+
+# The rrect outline from grid origin (gx, gy), clockwise from the top-left
+# corner's lower end, as (verbs, xs, ys): 0 move, 1 line, 2 quad.
+fn _e2d_tb_path(shape: Engine2dTransformedRRect, gx: i32, gy: i32) -> ([i64], [f64], [f64]):
+    # A corner with one zero radius is square.
+    var rx4: [f64] = []
+    var ry4: [f64] = []
+    var c = 0
+    while c < 4:  # cpu-lane-loop-ok: four corners
+        val square = shape.rx[c] <= 0.0 or shape.ry[c] <= 0.0
+        rx4.push(if square: 0.0 else: shape.rx[c])
+        ry4.push(if square: 0.0 else: shape.ry[c])
+        c = c + 1
+    val rr = Engine2dTransformedRRect(l: shape.l, t: shape.t, r: shape.r, b: shape.b, rx: rx4, ry: ry4)
+    val ox = gx as f64
+    val oy = gy as f64
+    var verbs: [i64] = []
+    var xs: [f64] = []
+    var ys: [f64] = []
+    # Corner circle centres; each corner sweeps a quarter turn from `a0`.
+    val cx: [f64] = [rr.l + rr.rx[0], rr.r - rr.rx[1], rr.r - rr.rx[2], rr.l + rr.rx[3]]
+    val cy: [f64] = [rr.t + rr.ry[0], rr.t + rr.ry[1], rr.b - rr.ry[2], rr.b - rr.ry[3]]
+    # Start and end directions of each corner's arc, exact.
+    val sx: [f64] = [-1.0, 0.0, 1.0, 0.0]
+    val sy: [f64] = [0.0, -1.0, 0.0, 1.0]
+    var k = 0
+    while k < 4:  # cpu-lane-loop-ok: four corners
+        val n = (k + 1) % 4
+        val rx = rr.rx[k]
+        val ry = rr.ry[k]
+        verbs.push(if k == 0: 0 else: 1)
+        xs.push(cx[k] + sx[k] * rx - ox)
+        ys.push(cy[k] + sy[k] * ry - oy)
+        if rx > 0.0 and ry > 0.0:
+            val q = _e2d_tb_corner_quads(rx.max(ry))
+            val step = _E2D_TB_HALF_PI / (q as f64)
+            val reach = 1.0 / math_cos(step * 0.5)
+            var i = 0
+            while i < q:  # cpu-lane-loop-ok: at most eight quads of one corner
+                val am = step * ((i as f64) + 0.5)
+                val a1 = step * ((i + 1) as f64)
+                # direction = start * cos + end * sin
+                verbs.push(2)
+                xs.push(cx[k] + rx * reach * (sx[k] * math_cos(am) + sx[n] * math_sin(am)) - ox)
+                ys.push(cy[k] + ry * reach * (sy[k] * math_cos(am) + sy[n] * math_sin(am)) - oy)
+                if i == q - 1:
+                    xs.push(cx[k] + sx[n] * rx - ox)
+                    ys.push(cy[k] + sy[n] * ry - oy)
+                else:
+                    xs.push(cx[k] + rx * (sx[k] * math_cos(a1) + sx[n] * math_sin(a1)) - ox)
+                    ys.push(cy[k] + ry * (sy[k] * math_cos(a1) + sy[n] * math_sin(a1)) - oy)
+                i = i + 1
+        k = k + 1
+    verbs.push(1)
+    xs.push(xs[0])
+    ys.push(ys[0])
+    (verbs, xs, ys)
+
+# Coverage (0..255) of `rr` over the window; path coordinates are window-local.
+fn _e2d_tb_window_cov(rr: Engine2dTransformedRRect, rounded: bool, x0: i32, y0: i32, w: i32, h: i32) -> [i64]:
+    if rr.r <= rr.l or rr.b <= rr.t:
+        return [0; w * h]
+    if not rounded:
+        var out: [i64] = [0; w * h]
+        var py = 0
+        while py < h:  # cpu-lane-loop-ok: one corner window
+            val cv = _e2d_tb_cov1(y0 + py, rr.t, rr.b)
+            var px = 0
+            while px < w:  # cpu-lane-loop-ok: one corner window
+                out[py * w + px] = (cv * _e2d_tb_cov1(x0 + px, rr.l, rr.r) * 255.0 + 0.5).floor() as i64
+                px = px + 1
+            py = py + 1
+        return out
+    # The fill walks its whole grid, so the grid holds the whole outline.
+    engine2d_path_fill_tiled_coverage(_e2d_tb_clamped_path(rr, x0, y0, w, h), x0, y0, w, h)
+
+# The part of the outline that decides coverage inside the window: the far
+# edges are pulled to just past the window so one corner's grid stays small.
+fn _e2d_tb_clamped_path(rr: Engine2dTransformedRRect, x0: i32, y0: i32, w: i32, h: i32) -> ([i64], [f64], [f64]):
+    val wl = x0 as f64
+    val wt = y0 as f64
+    val wr = (x0 + w) as f64
+    val wb = (y0 + h) as f64
+    var out = Engine2dTransformedRRect(l: rr.l, t: rr.t, r: rr.r, b: rr.b,
+        rx: [rr.rx[0], rr.rx[1], rr.rx[2], rr.rx[3]], ry: [rr.ry[0], rr.ry[1], rr.ry[2], rr.ry[3]])
+    if out.l < wl:
+        out.l = wl
+        out.rx[0] = 0.0
+        out.rx[3] = 0.0
+    if out.r > wr:
+        out.r = wr
+        out.rx[1] = 0.0
+        out.rx[2] = 0.0
+    if out.t < wt:
+        out.t = wt
+        out.ry[0] = 0.0
+        out.ry[1] = 0.0
+    if out.b > wb:
+        out.b = wb
+        out.ry[2] = 0.0
+        out.ry[3] = 0.0
+    _e2d_tb_path(out, x0, y0)
+
+# One rect of constant coverage, clipped to the target.
+fn _e2d_tb_strip(engine: Engine2D, x: i32, y: i32, w: i32, h: i32, cov: f64, color: u32) -> Engine2D:
+    var eng = engine
+    val x0 = if x > 0: x else: 0
+    val y0 = if y > 0: y else: 0
+    val x1 = if x + w < eng.width(): x + w else: eng.width()
+    val y1 = if y + h < eng.height(): y + h else: eng.height()
+    if x1 <= x0 or y1 <= y0:
+        return eng
+    val ca = ((color >> 24) & 0xFFu32).to_i64()
+    val c = (cov * 255.0 + 0.5).floor() as i64
+    val a = (c * ca + 127) / 255
+    if a <= 0:
+        return eng
+    if a >= 255:
+        eng.draw_rect_filled(x0, y0, x1 - x0, y1 - y0, color)
+    else:
+        eng.draw_rect_blend(x0, y0, x1 - x0, y1 - y0, ((a as u32) << 24u32) | (color & 0xFFFFFFu32))
+    eng
+
+# One window whose coverage is `outer` less `inner`.
+fn _e2d_tb_window(engine: Engine2D, outer: Engine2dTransformedRRect, inner: Engine2dTransformedRRect, ring: bool, rounded: bool, x0: i32, y0: i32, w: i32, h: i32, color: u32) -> Engine2D:
+    var eng = engine
+    if w <= 0 or h <= 0 or x0 >= eng.width() or y0 >= eng.height() or x0 + w <= 0 or y0 + h <= 0:
+        return eng
+    val co = _e2d_tb_window_cov(outer, rounded, x0, y0, w, h)
+    var ci: [i64] = []
+    if ring:
+        ci = _e2d_tb_window_cov(inner, _e2d_tb_rounded(inner), x0, y0, w, h)
+    val ca = ((color >> 24) & 0xFFu32).to_i64()
+    val rgb = color & 0xFFFFFFu32
+    var pixels: [u32] = [0u32; w * h]
+    var i = 0
+    while i < w * h:  # cpu-lane-loop-ok: one corner window
+        val c = co[i] - (if ring: ci[i] else: 0)
+        if c > 0:
+            pixels[i] = ((((c * ca + 127) / 255) as u32) << 24u32) | rgb
+        i = i + 1
+    eng.draw_image_blend(x0, y0, w, h, pixels)
+    unsafe(capabilities: [ffi]):
+        heap_release_sole_array(pixels)
+    eng
+
+fn _e2d_tb_snapped(rr: Engine2dTransformedRRect, rounded: bool) -> Engine2dTransformedRRect:
+    if not rounded:
+        return rr
+    Engine2dTransformedRRect(l: rr.l, t: _e2d_tb_quarter(rr.t), r: rr.r, b: _e2d_tb_quarter(rr.b), rx: rr.rx, ry: rr.ry)
+
+# `outer`, less `inner` when `ring`: four corner windows, the straight sides
+# as rects of constant coverage per row / column, and (a fill) the middle.
+fn _e2d_tb_paint(engine: Engine2D, outer_in: Engine2dTransformedRRect, inner_in: Engine2dTransformedRRect, ring: bool, color: u32) -> Engine2D:
+    var eng = engine
+    if ((color >> 24) & 0xFFu32) == 0u32 or outer_in.r <= outer_in.l or outer_in.b <= outer_in.t:
+        return eng
+    val rounded = _e2d_tb_rounded(outer_in)
+    val outer = _e2d_tb_snapped(outer_in, rounded)
+    val inner = _e2d_tb_snapped(inner_in, rounded)
+    val x0 = outer.l.floor() as i32
+    val y0 = outer.t.floor() as i32
+    val x1 = outer.r.ceil() as i32
+    val y1 = outer.b.ceil() as i32
+    # The straight middle: past every corner radius and border width.
+    var ml = outer.l + outer.rx[0].max(outer.rx[3])
+    var mt = outer.t + outer.ry[0].max(outer.ry[1])
+    var mr = outer.r - outer.rx[1].max(outer.rx[2])
+    var mb = outer.b - outer.ry[3].max(outer.ry[2])
+    if ring:
+        ml = ml.max(inner.l + inner.rx[0].max(inner.rx[3]))
+        mt = mt.max(inner.t + inner.ry[0].max(inner.ry[1]))
+        mr = mr.min(inner.r - inner.rx[1].max(inner.rx[2]))
+        mb = mb.min(inner.b - inner.ry[3].max(inner.ry[2]))
+    val cx0 = ml.ceil() as i32
+    val cy0 = mt.ceil() as i32
+    val cx1 = mr.floor() as i32
+    val cy1 = mb.floor() as i32
+    if cx1 <= cx0 or cy1 <= cy0:
+        return _e2d_tb_window(eng, outer, inner, ring, rounded, x0, y0, x1 - x0, y1 - y0, color)
+    eng = _e2d_tb_window(eng, outer, inner, ring, rounded, x0, y0, cx0 - x0, cy0 - y0, color)
+    eng = _e2d_tb_window(eng, outer, inner, ring, rounded, cx1, y0, x1 - cx1, cy0 - y0, color)
+    eng = _e2d_tb_window(eng, outer, inner, ring, rounded, cx1, cy1, x1 - cx1, y1 - cy1, color)
+    eng = _e2d_tb_window(eng, outer, inner, ring, rounded, x0, cy1, cx0 - x0, y1 - cy1, color)
+    if not ring:
+        eng = _e2d_tb_strip(eng, cx0, cy0, cx1 - cx0, cy1 - cy0, 1.0, color)
+    eng = _e2d_tb_rows(eng, y0, cy0, cx0, cx1, outer, inner, ring, color)
+    eng = _e2d_tb_rows(eng, cy1, y1, cx0, cx1, outer, inner, ring, color)
+    eng = _e2d_tb_cols(eng, x0, cx0, cy0, cy1, outer, inner, ring, color)
+    _e2d_tb_cols(eng, cx1, x1, cy0, cy1, outer, inner, ring, color)
+
+# Rows [p0, p1) of a top or bottom side over columns [a, b).
+fn _e2d_tb_rows(engine: Engine2D, p0: i32, p1: i32, a: i32, b: i32, outer: Engine2dTransformedRRect, inner: Engine2dTransformedRRect, ring: bool, color: u32) -> Engine2D:
+    var eng = engine
+    var p = p0
+    while p < p1:  # cpu-lane-loop-ok: the rows of one box side, runs of equal coverage join
+        val cov = _e2d_tb_cov1(p, outer.t, outer.b) - (if ring: _e2d_tb_cov1(p, inner.t, inner.b) else: 0.0)
+        var q = p + 1
+        while q < p1 and _e2d_tb_cov1(q, outer.t, outer.b) - (if ring: _e2d_tb_cov1(q, inner.t, inner.b) else: 0.0) == cov:  # cpu-lane-loop-ok: same rows, each visited once
+            q = q + 1
+        eng = _e2d_tb_strip(eng, a, p, b - a, q - p, cov, color)
+        p = q
+    eng
+
+# Columns [p0, p1) of a left or right side over rows [a, b).
+fn _e2d_tb_cols(engine: Engine2D, p0: i32, p1: i32, a: i32, b: i32, outer: Engine2dTransformedRRect, inner: Engine2dTransformedRRect, ring: bool, color: u32) -> Engine2D:
+    var eng = engine
+    var p = p0
+    while p < p1:  # cpu-lane-loop-ok: the columns of one box side, runs of equal coverage join
+        val cov = _e2d_tb_cov1(p, outer.l, outer.r) - (if ring: _e2d_tb_cov1(p, inner.l, inner.r) else: 0.0)
+        var q = p + 1
+        while q < p1 and _e2d_tb_cov1(q, outer.l, outer.r) - (if ring: _e2d_tb_cov1(q, inner.l, inner.r) else: 0.0) == cov:  # cpu-lane-loop-ok: same columns, each visited once
+            q = q + 1
+        eng = _e2d_tb_strip(eng, p, a, q - p, b - a, cov, color)
+        p = q
+    eng
+
+# The background colour of a transformed box. Under an opaque border on a
+# rounded box the fill stops half way into the border, so it never bleeds
+# past it (Blink kBackgroundBleedShrinkBackground).
+fn engine2d_draw_ir_render_transformed_fill(engine: Engine2D, style: [DrawIrStyleProp], x: i32, y: i32, color: u32, border_color: u32) -> Engine2D:
+    var rr = engine2d_draw_ir_transformed_rrect(style, x, y)
+    val bw = _e2d_tb_ints(style, "paint-border-milli")
+    if bw.len() == 4 and ((border_color >> 24) & 0xFFu32) == 0xFFu32 and _e2d_tb_rounded(rr) and
+            bw[0] > 0.0 and bw[1] > 0.0 and bw[2] > 0.0 and bw[3] > 0.0:
+        rr = _e2d_tb_inset(rr, [bw[0] * 0.5, bw[1] * 0.5, bw[2] * 0.5, bw[3] * 0.5])
+    _e2d_tb_paint(engine, rr, rr, false, color)
+
+# A border of one solid colour as the ring between the outer and inner edges.
+fn engine2d_draw_ir_render_transformed_border(engine: Engine2D, style: [DrawIrStyleProp], x: i32, y: i32, color: u32) -> Engine2D:
+    val bw = _e2d_tb_ints(style, "paint-border-milli")
+    if bw.len() != 4 or (bw[0] <= 0.0 and bw[1] <= 0.0 and bw[2] <= 0.0 and bw[3] <= 0.0):
+        return engine
+    val rr = engine2d_draw_ir_transformed_rrect(style, x, y)
+    _e2d_tb_paint(engine, rr, _e2d_tb_inset(rr, bw), true, color)
+
+export Engine2dTransformedRRect
+export engine2d_draw_ir_has_transformed_box
+export engine2d_draw_ir_transformed_rrect
+export engine2d_draw_ir_render_transformed_fill
+export engine2d_draw_ir_render_transformed_border

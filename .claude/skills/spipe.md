@@ -2156,7 +2156,8 @@ by the lexer).
   instead. Bug: `doc/08_tracking/bug/match_bare_ident_const_irrefutable_2026-07-20.md`.
 - **`.split(sep, N)` ignores `N`** on the live seed (splits on every occurrence).
   A fixture parsing `key: https://host/path` this way keeps only `https`. Find
-  the first separator explicitly. Bug: `text-split-limit-ignored` in `bug_db.sdn`.
+  the first separator explicitly. Bug: `text-split-limit-ignored` in
+  `doc/08_tracking/bug/db/text-split-limit-ignored.sdn` (legacy row in frozen `bug_db.sdn`).
 
 Rule of thumb: when an assertion fails on a value that *looks* mangled rather
 than merely wrong (truncated at a brace, a URL cut at a colon, an empty string
@@ -3265,3 +3266,11 @@ are not evidence" and § "Reproduce-first for bug-fix specs" — read those too.
    § "Silent defaults" and the `check-c-runtime-compiles-push.shs` header).
    Redirect verbose output to a file, capture `rc=$?` on the very next line,
    then filter the file.
+
+## Tracking DBs (`doc/08_tracking/`) & split-repo ownership
+
+- **Bug DB (`doc/08_tracking/bug/`):** `bug_db.sdn` is **frozen legacy forever** (never append, edit, or prune rows there). Canonical mutable records are per-bug shards `doc/08_tracking/bug/db/<bug_id>.sdn`, each sealed with **exactly one** `*.xxh3_*.csm` sidecar (overrides matching legacy `id` on load per `src/lib/nogc_sync_mut/database/bug.spl`; canonical totals load `bug_db.sdn` + shard overrides so unsharded mono-only legacy rows are included). Always reseal edited shards via `sh scripts/check/reseal-sdn-crc32.shs doc/08_tracking/bug/db/<bug_id>.sdn`. Split-repo closures use `status=closed` + `bug_disposition=superseded` + immutable 40-hex GitHub blob URL (`https://github.com/ormastes/<dest_repo>/blob/<40-hex-sha>/doc/08_tracking/bug/db/<id>.sdn`), enforced fail-closed by `scripts/check/check-bug-close-evidence.shs`.
+- **TODO DB (`doc/08_tracking/todo/todo_db.sdn`):** single `.xxh3_*.csm` sidecar (`sh scripts/check/reseal-sdn-crc32.shs doc/08_tracking/todo/todo_db.sdn`). **Never renumber or delete numeric IDs** (preserves commit-log and `plan12` integrity); transferred items become `closed` tombstones with `todo_disposition=superseded` pointing to the destination repo's 40-hex blob URL.
+- **Feature DB (`doc/08_tracking/feature/feature_db.sdn`):** frozen 27-col `features` table + 8 `feature_*` v2 side tables (`feature_classification`, `feature_scope_selectors`, `feature_affected_components`, `feature_acceptance`, `feature_effort`, `feature_acceptance_receipts`, `feature_disposition`, `feature_blockers`); currently **no** `.csm` sidecar. **Never renumber or delete feature IDs**; transferred features become `status=closed` with `external_system=github`, `external_id=<dest_repo>:<id>`, `external_url` + `feature_disposition=superseded` pointing to the destination repo's 40-hex blob URL.
+- **Root-cause ownership (§6) & satellite repos:** compiler, toolchain, bootstrap seed, runtime, shared `src/lib/` stdlib, and `ormastes/simple`-owned P5 CI bugs/TODOs/features **stay in `ormastes/simple`** (cross-linked to product repos). Product-only records belong in their canonical satellite repo's `doc/08_tracking/` (`ormastes/simple-os`, `ormastes/simple-ide`, `ormastes/simple-browser`, `ormastes/simple-caret-suite`, `ormastes/simple-spostgre`, `ormastes/svllm`, `ormastes/simple-erp`, `ormastes/simple-payment`, `ormastes/simple-restaurant`, `ormastes/simple.nvim`).
+- **Migration tool & gates:** `simple tracking migrate-repo --mode=<plan|export|supersede> --donor=<dir> --dest=<dir> --dest-repo=<owner/repo> [--dest-sha=<40-hex>] [--bugs=...] [--todos=...] [--features=...] [--date=YYYY-MM-DD] [--dry-run]`. Workflow: `plan` -> `export` -> review/merge satellite PR -> capture 40-hex SHA -> `supersede` in `ormastes/simple` -> `reseal-sdn-crc32.shs` -> record receipt (e.g. `doc/03_plan/infra/ecosystem_presentation/repo_split_db_migration_receipt_2026-12-22.sdn`) -> run `scripts/check/{check-sdn-crc32-sealed.shs,check-sdn-row-shape.shs,check-tracking-db-unique-ids.shs,check-bug-close-evidence.shs,check-bug-status-consistency.shs}` and `scripts/check/bug-db-shard.shs check`. Full guide: `doc/07_guide/infra/tracking/repo_split_db_migration.md`.

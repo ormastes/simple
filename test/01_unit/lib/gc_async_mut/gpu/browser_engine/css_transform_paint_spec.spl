@@ -1,0 +1,266 @@
+"""
+## Purpose and audience
+Purpose: Pin CSS `transform` as a paint-time affine over the whole subtree
+(theme_pro_four_config design, sections 4, 10.7 and 14, work item RW-1). Layout keeps the
+untransformed boxes; children, text, borders, corners and shadows scale with
+their ancestor; a fractional translation keeps its sub-pixel edge coverage;
+hit testing goes through the inverse transform.
+
+Audience: engineers changing decl_apply, the paint transform modules or the
+Engine2D transformed box.
+
+Oracle: Electron 42.5.0 (Chromium), 320x220, device scale 1, software
+compositing. Edge pixels are blended coverage, compared per channel to +-2;
+interiors and backgrounds are exact.
+"""
+
+"""
+Traceability: REQ-WEB-003 - CSS transform is a paint-time affine about transform-origin.
+"""
+# @tag: unit, browser_engine, transform
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_paint_transform.spl 80%
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_paint_transform_commands.spl 60%
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
+    simple_web_layout_debug_layout_by_id, simple_web_layout_debug_style_by_id,
+    simple_web_layout_hit_test_target_at_time_with_animations,
+    simple_web_layout_render_html_software_pixels
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale
+}
+
+val W: i32 = 320
+val H: i32 = 220
+
+fn _doc(css: text, body: text) -> text:
+    "<!doctype html><html><head><meta charset=\"utf-8\"><style>*{{box-sizing:border-box}}html,body{{margin:0;padding:0;background:#ffffff;font:16px/24px sans-serif;color:#172033}}" + css + "</style></head><body>" + body + "</body></html>"
+
+fn _render(css: text, body: text) -> [u32]:
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale(_doc(css, body), W, H, 1, "cpu_simd")
+
+fn _chan(c: u32, s: u32) -> i32:
+    ((c >> s) & 0xFFu32) as i32
+
+# "ok", or the pixel found, when a channel is more than `tol` away from `want`.
+fn _near(px: [u32], x: i32, y: i32, want: u32, tol: i32) -> text:
+    val got = px[y * W + x]
+    for s in [0u32, 8u32, 16u32]:
+        val d = _chan(got, s) - _chan(want, s)
+        if d > tol or d < 0 - tol:
+            return "({x},{y}) r={_chan(got, 16u32)} g={_chan(got, 8u32)} b={_chan(got, 0u32)}"
+    "ok"
+
+# First and last row / column of ink darker than mid grey in a window.
+fn _dark_bounds(px: [u32], x0: i32, y0: i32, x1: i32, y1: i32) -> [i32]:
+    var out: [i32] = [100000, 100000, -1, -1]
+    var y = y0
+    while y < y1:
+        var x = x0
+        while x < x1:
+            if _chan(px[y * W + x], 8u32) < 128:
+                if x < out[0]: out[0] = x
+                if y < out[1]: out[1] = y
+                if x > out[2]: out[2] = x
+                if y > out[3]: out[3] = y
+            x = x + 1
+        y = y + 1
+    out
+
+fn _hit(css: text, body: text, x: i32, y: i32) -> text:
+    simple_web_layout_hit_test_target_at_time_with_animations(_doc(css, body), W, H, x, y, -1, [])
+
+val BLUE: u32 = 0xFF247BDEu32
+val ORANGE: u32 = 0xFFE58B21u32
+val WHITE: u32 = 0xFFFFFFFFu32
+
+val NESTED_CSS: text = ".p{{position:absolute;left:60px;top:40px;width:160px;height:100px;background:#d0dcf0;transform:translate(10px,6px) scale(1.5)}}.k{{position:absolute;left:20px;top:10px;width:60px;height:40px;background:#247bde;transform:translate(8px,4px) scale(0.5)}}.q{{position:absolute;left:100px;top:60px;width:40px;height:20px;background:#e58b21}}"
+val NESTED: text = "<div class=\"p\" id=\"p\"><div class=\"k\" id=\"k\"></div><div class=\"q\" id=\"q\"></div></div>"
+
+describe "CSS transform is not part of layout":
+    it "keeps the authored size and position of the box and of its siblings":
+        val css = "#a{{width:80px;height:40px;transform:translate(30px,20px) scale(2)}}#b{{width:80px;height:40px}}"
+        val html = _doc(css, "<div id=\"a\"></div><div id=\"b\"></div>")
+        expect(simple_web_layout_debug_style_by_id(html, "a", "width")).to_equal("80")
+        expect(simple_web_layout_debug_style_by_id(html, "a", "height")).to_equal("40")
+        expect(simple_web_layout_debug_layout_by_id(html, W, H, "a", "x")).to_equal("0")
+        expect(simple_web_layout_debug_layout_by_id(html, W, H, "a", "y")).to_equal("0")
+        expect(simple_web_layout_debug_layout_by_id(html, W, H, "b", "y")).to_equal("40")
+
+    it "leaves flex siblings of a scaled item where they were":
+        val css = ".r{{display:flex;gap:10px;padding:10px}}.r div{{width:60px;height:60px}}#m{{transform:scale(1.2)}}"
+        val html = _doc(css, "<div class=\"r\"><div id=\"l\"></div><div id=\"m\"></div><div id=\"n\"></div></div><div id=\"t\">t</div>")
+        expect(simple_web_layout_debug_layout_by_id(html, W, H, "n", "x")).to_equal("150")
+        expect(simple_web_layout_debug_layout_by_id(html, W, H, "t", "y")).to_equal("80")
+
+describe "CSS transform paints the subtree through one affine":
+    it "composes a nested translate and scale onto the children":
+        # .p maps x to 1.5 x' + 30, y to 1.5 y' + 21 of its own border box
+        # about its centre: 30..270 by 21..171. .k is 30 x 20 about (58, 34)
+        # of .p, so 94.5..139.5 by 57..87; .q is 180..240 by 111..141.
+        val px = _render(NESTED_CSS, NESTED)
+        expect(_near(px, 30, 21, 0xFFD0DCF0u32, 0)).to_equal("ok")
+        expect(_near(px, 29, 60, WHITE, 0)).to_equal("ok")
+        expect(_near(px, 269, 170, 0xFFD0DCF0u32, 0)).to_equal("ok")
+        expect(_near(px, 270, 100, WHITE, 0)).to_equal("ok")
+        expect(_near(px, 120, 57, BLUE, 0)).to_equal("ok")
+        expect(_near(px, 120, 56, 0xFFD0DCF0u32, 0)).to_equal("ok")
+        expect(_near(px, 138, 86, BLUE, 0)).to_equal("ok")
+        expect(_near(px, 180, 111, ORANGE, 0)).to_equal("ok")
+        expect(_near(px, 239, 140, ORANGE, 0)).to_equal("ok")
+        expect(_near(px, 240, 120, 0xFFD0DCF0u32, 0)).to_equal("ok")
+
+    it "scales about transform-origin":
+        val css = ".a{{position:absolute;width:80px;height:60px;background:#247bde}}.o1{{left:20px;top:20px;transform-origin:0 0;transform:scale(1.25)}}.o2{{left:180px;top:20px;transform-origin:100% 100%;transform:scale(0.75)}}.o3{{left:20px;top:140px;transform-origin:50% 60%;transform:scale(0.9)}}"
+        val px = _render(css, "<div class=\"a o1\"></div><div class=\"a o2\"></div><div class=\"a o3\"></div>")
+        expect(_near(px, 20, 20, BLUE, 0)).to_equal("ok")
+        expect(_near(px, 119, 94, BLUE, 0)).to_equal("ok")
+        expect(_near(px, 120, 95, WHITE, 0)).to_equal("ok")
+        expect(_near(px, 199, 40, WHITE, 0)).to_equal("ok")
+        expect(_near(px, 200, 35, BLUE, 0)).to_equal("ok")
+        expect(_near(px, 259, 79, BLUE, 0)).to_equal("ok")
+        # top edge 140 + 36 - 32.4 = 143.6: row 143 is 0.4 covered
+        expect(_near(px, 60, 143, 0xFFA7CAF2u32, 2)).to_equal("ok")
+        expect(_near(px, 60, 144, BLUE, 0)).to_equal("ok")
+
+    it "keeps the sub-pixel part of a translation as edge coverage":
+        val css = ".a{{position:absolute;left:20px;top:20px;width:80px;height:50px;background:#247bde;transform:translate(0.5px,0.25px)}}.b{{position:absolute;left:140px;top:20px;width:80px;height:50px;background:#e58b21;border-radius:12px;transform:translateY(2.4px)}}.c{{position:absolute;left:20px;top:110px;width:80px;height:50px;border:2px solid #0b3a75;background:#ffffff;transform:translateX(3.7px)}}"
+        val px = _render(css, "<div class=\"a\"></div><div class=\"b\"></div><div class=\"c\"></div>")
+        expect(_near(px, 20, 40, 0xFF91BCEEu32, 2)).to_equal("ok")
+        expect(_near(px, 100, 40, 0xFF91BCEEu32, 2)).to_equal("ok")
+        expect(_near(px, 50, 20, 0xFF5A9BE6u32, 2)).to_equal("ok")
+        expect(_near(px, 50, 70, 0xFFC8DEF7u32, 2)).to_equal("ok")
+        expect(_near(px, 60, 40, BLUE, 0)).to_equal("ok")
+        expect(_near(px, 180, 22, 0xFFF2C58Fu32, 2)).to_equal("ok")
+        expect(_near(px, 180, 72, 0xFFF2C58Fu32, 2)).to_equal("ok")
+        expect(_near(px, 23, 130, 0xFFB5C3D5u32, 2)).to_equal("ok")
+        expect(_near(px, 24, 130, 0xFF0B3A75u32, 0)).to_equal("ok")
+        expect(_near(px, 25, 130, 0xFF53749Eu32, 2)).to_equal("ok")
+
+    it "scales rounded corners and a child's border with the box":
+        val css = ".a{{position:absolute;left:30px;top:30px;width:240px;height:120px;background:#247bde;border-radius:20px;transform:scale(0.94)}}.b{{position:absolute;left:20px;top:20px;width:100px;height:40px;background:#ffffff;border:2px solid #0b3a75;border-radius:10px}}"
+        val px = _render(css, "<div class=\"a\"><div class=\"b\"></div></div>")
+        expect(_near(px, 37, 80, 0xFF4F95E4u32, 2)).to_equal("ok")
+        expect(_near(px, 262, 80, 0xFF5096E4u32, 2)).to_equal("ok")
+        expect(_near(px, 150, 33, 0xFF91BCEEu32, 2)).to_equal("ok")
+        expect(_near(px, 150, 146, 0xFF91BCEEu32, 2)).to_equal("ok")
+        expect(_near(px, 38, 35, WHITE, 0)).to_equal("ok")
+        expect(_near(px, 56, 70, 0xFF0B3A75u32, 0)).to_equal("ok")
+        expect(_near(px, 100, 70, WHITE, 0)).to_equal("ok")
+
+    it "resolves a percent translation against the box itself, before a scale":
+        # translate(-50%,-50%) translateY(8px) scale(0.94) of 200 x 100 at the
+        # centre: 188 x 94 about (160, 118).
+        val css = ".d{{position:absolute;left:50%;top:50%;width:200px;height:100px;background:#247bde;transform:translate(-50%,-50%) translateY(8px) scale(0.94)}}"
+        val px = _render(css, "<div class=\"d\"></div>")
+        expect(_near(px, 66, 71, BLUE, 0)).to_equal("ok")
+        expect(_near(px, 253, 164, BLUE, 0)).to_equal("ok")
+        expect(_near(px, 65, 100, WHITE, 0)).to_equal("ok")
+        expect(_near(px, 254, 100, WHITE, 0)).to_equal("ok")
+        expect(_near(px, 160, 70, WHITE, 0)).to_equal("ok")
+        expect(_near(px, 160, 165, WHITE, 0)).to_equal("ok")
+
+    it "scales text about the ancestor's origin":
+        val plain = _render(".a{{position:absolute;left:30px;top:30px;width:240px;height:60px;color:#000000}}", "<div class=\"a\">HHHHHH</div>")
+        val scaled = _render(".a{{position:absolute;left:30px;top:30px;width:240px;height:60px;color:#000000;transform:scale(2);transform-origin:0 0}}", "<div class=\"a\"><span>HHHHHH</span></div>")
+        val p = _dark_bounds(plain, 0, 0, W, H)
+        val s = _dark_bounds(scaled, 0, 0, W, H)
+        val cap = p[3] - p[1] + 1
+        val cap2 = s[3] - s[1] + 1
+        expect(cap2 >= 2 * cap - 1 and cap2 <= 2 * cap + 1).to_equal(true)
+        # baseline: 30 + 2 (b - 30), the last ink row is just above it
+        val base = 30 + 2 * (p[3] + 1 - 30)
+        expect(s[3] + 1 >= base - 1 and s[3] + 1 <= base + 1).to_equal(true)
+        val run = p[2] - p[0] + 1
+        val run2 = s[2] - s[0] + 1
+        expect(run2 >= 2 * run - 3 and run2 <= 2 * run + 3).to_equal(true)
+
+    it "clips an overflow box's children through its transform":
+        val css = ".a{{position:absolute;left:40px;top:30px;width:160px;height:100px;overflow:hidden;background:#d0dcf0;transform:scale(1.5);transform-origin:0 0}}.b{{position:absolute;left:100px;top:60px;width:120px;height:90px;background:#247bde}}"
+        val px = _render(css, "<div class=\"a\"><div class=\"b\"></div></div>")
+        expect(_near(px, 190, 120, BLUE, 0)).to_equal("ok")
+        expect(_near(px, 279, 179, BLUE, 0)).to_equal("ok")
+        expect(_near(px, 280, 150, WHITE, 0)).to_equal("ok")
+        expect(_near(px, 250, 180, WHITE, 0)).to_equal("ok")
+
+    it "paints a box that only its transform brings into the viewport":
+        val css = ".a{{position:absolute;left:-200px;top:20px;width:100px;height:50px;background:#247bde;transform:translateX(230px)}}"
+        val px = _render(css, "<div class=\"a\"><b></b></div>")
+        expect(_near(px, 30, 20, BLUE, 0)).to_equal("ok")
+        expect(_near(px, 129, 69, BLUE, 0)).to_equal("ok")
+        expect(_near(px, 130, 40, WHITE, 0)).to_equal("ok")
+
+    it "keeps device px at device scale 2":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(_doc(NESTED_CSS, NESTED), 160, 110, 2, "cpu_simd")
+        expect(px.len()).to_equal(W * H)
+        # .p from 60, 42; .k from 189, 114, whole px here.
+        expect(_near(px, 60, 42, 0xFFD0DCF0u32, 0)).to_equal("ok")
+        expect(_near(px, 59, 100, WHITE, 0)).to_equal("ok")
+        expect(_near(px, 189, 114, BLUE, 0)).to_equal("ok")
+        expect(_near(px, 188, 114, 0xFFD0DCF0u32, 0)).to_equal("ok")
+        expect(_near(px, 278, 173, BLUE, 0)).to_equal("ok")
+        expect(_near(px, 279, 173, 0xFFD0DCF0u32, 0)).to_equal("ok")
+
+    it "scales the subtree on the software raster lane too":
+        val px = simple_web_layout_render_html_software_pixels(_doc(NESTED_CSS, NESTED), W, H)
+        expect(_near(px, 30, 21, 0xFFD0DCF0u32, 0)).to_equal("ok")
+        expect(_near(px, 29, 60, WHITE, 0)).to_equal("ok")
+        expect(_near(px, 120, 57, BLUE, 0)).to_equal("ok")
+        expect(_near(px, 120, 87, 0xFFD0DCF0u32, 0)).to_equal("ok")
+        expect(_near(px, 180, 111, ORANGE, 0)).to_equal("ok")
+        expect(_near(px, 239, 140, ORANGE, 0)).to_equal("ok")
+
+    it "leaves an identity transform's page byte-identical":
+        val body = "<div class=\"c\">Hello text</div><p>Flow text</p>"
+        val base = ".c{{position:absolute;left:20px;top:16px;width:200px;height:100px;background:#247bde;border:2px solid #0b3a75;border-radius:14px;box-shadow:0 6px 18px rgba(0,0,0,0.3);color:#fff;padding:10px"
+        val a = _render(base + "}}", body)
+        val b = _render(base + ";transform:translate(0px,0px) scale(1)}}", body)
+        # Two blank images are equal too: the box must be there in both.
+        expect(_near(a, 100, 90, BLUE, 0)).to_equal("ok")
+        expect(_near(b, 100, 90, BLUE, 0)).to_equal("ok")
+        expect(_near(a, 310, 210, WHITE, 0)).to_equal("ok")
+        var diff = 0
+        var i = 0
+        while i < a.len():
+            if a[i] != b[i]:
+                diff = diff + 1
+            i = i + 1
+        expect(a.len()).to_equal(W * H)
+        expect(diff).to_equal(0)
+
+describe "known limit: free rotation and skew are not painted":
+    # Records today's output, NOT the CSS result: the paint lanes draw
+    # axis-aligned boxes only, so such a function is left out while the rest of
+    # the list still applies. Chrome turns the box. Replace this when the
+    # subtree is painted to a surface and resampled.
+    it "paints a rotate(45deg) box upright, with its translation":
+        val css = ".a{{position:absolute;left:100px;top:80px;width:80px;height:40px;background:#247bde;transform:translateX(20px) rotate(45deg)}}"
+        val px = _render(css, "<div class=\"a\"></div>")
+        expect(_near(px, 120, 80, BLUE, 0)).to_equal("ok")
+        expect(_near(px, 199, 119, BLUE, 0)).to_equal("ok")
+        expect(_near(px, 119, 100, WHITE, 0)).to_equal("ok")
+        expect(_near(px, 160, 79, WHITE, 0)).to_equal("ok")
+
+    it "paints a skewX(30deg) box unskewed":
+        val css = ".a{{position:absolute;left:100px;top:80px;width:80px;height:40px;background:#247bde;transform:skewX(30deg)}}"
+        val px = _render(css, "<div class=\"a\"></div>")
+        expect(_near(px, 100, 80, BLUE, 0)).to_equal("ok")
+        expect(_near(px, 179, 119, BLUE, 0)).to_equal("ok")
+        expect(_near(px, 180, 80, WHITE, 0)).to_equal("ok")
+
+    it "paints a quarter turn as CSS does":
+        # 80 x 40 about (140, 100) becomes 40 x 80: 120..160 by 60..140.
+        val css = ".a{{position:absolute;left:100px;top:80px;width:80px;height:40px;background:#247bde;transform:rotate(90deg)}}"
+        val px = _render(css, "<div class=\"a\"></div>")
+        expect(_near(px, 120, 60, BLUE, 0)).to_equal("ok")
+        expect(_near(px, 159, 139, BLUE, 0)).to_equal("ok")
+        expect(_near(px, 119, 100, WHITE, 0)).to_equal("ok")
+        expect(_near(px, 140, 140, WHITE, 0)).to_equal("ok")
+
+describe "hit testing goes through the transform":
+    it "hits the painted box, not the layout box":
+        expect(_hit(NESTED_CSS, NESTED, 120, 60)).to_equal("path:0/0")
+        expect(_hit(NESTED_CSS, NESTED, 185, 115)).to_equal("path:0/1")
+        expect(_hit(NESTED_CSS, NESTED, 35, 25)).to_equal("path:0")
+        # inside .k's layout box (80..140 by 50..90) but outside its paint
+        expect(_hit(NESTED_CSS, NESTED, 85, 60)).to_equal("path:0")

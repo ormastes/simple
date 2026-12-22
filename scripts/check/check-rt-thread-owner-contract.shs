@@ -1,5 +1,6 @@
 #!/bin/sh
-# Runner for src/runtime/test/rt_thread_owner_contract_selfcheck.c.
+# Runner for src/runtime/test/rt_thread_owner_contract_selfcheck.c and
+# src/runtime/test/rt_thread_raw_worker_arg_selfcheck.c.
 #
 # The C rt_thread_* family must stay a twin of the Rust owner because
 # --runtime-owner picks one of them per link. This compiles the core-C runtime
@@ -56,24 +57,32 @@ for name in $sources; do compile "$name" "$rt/$name.c"; done
 if [ "$msvc" = 0 ] && [ "$_rt_os" = linux ]; then
     for name in hosted_cocoa hosted_win32; do compile "$name" "$rt/$name.c"; done
 fi
-compile selfcheck "$rt/test/rt_thread_owner_contract_selfcheck.c"
+core_objs=$objs
 
-exe="$work/rt_thread_owner_contract_selfcheck$(host_exe_suffix 2>/dev/null || printf '')"
-if [ "$msvc" = 1 ]; then
-    case "$exe" in *.exe) ;; *) exe="$exe.exe" ;; esac
-    # shellcheck disable=SC2086
-    MSYS2_ARG_CONV_EXCL='*' clang-cl /nologo $objs "/Fe$exe" kernel32.lib user32.lib ws2_32.lib winhttp.lib bcrypt.lib \
-        advapi32.lib userenv.lib ntdll.lib d3d11.lib dxgi.lib pdh.lib netapi32.lib psapi.lib powrprof.lib \
-        dbghelp.lib ole32.lib oleaut32.lib shell32.lib crypt32.lib secur32.lib ncrypt.lib iphlpapi.lib \
-        gdi32.lib synchronization.lib > "$work/link.log" 2>&1
-else
-    # shellcheck disable=SC2086
-    "${CC:-clang}" $objs -o "$exe" -lpthread -ldl -lm > "$work/link.log" 2>&1
-fi
-status=$?
-[ "$status" -eq 0 ] || { echo "FAIL — selfcheck did not link (see $work/link.log)"; exit 1; }
+# Compile, link against the core-C objects, and run one selfcheck.
+run_selfcheck() {
+    check_name=$1
+    objs=$core_objs
+    compile "$check_name" "$rt/test/$check_name.c"
+    exe="$work/$check_name$(host_exe_suffix 2>/dev/null || printf '')"
+    if [ "$msvc" = 1 ]; then
+        case "$exe" in *.exe) ;; *) exe="$exe.exe" ;; esac
+        # shellcheck disable=SC2086
+        MSYS2_ARG_CONV_EXCL='*' clang-cl /nologo $objs "/Fe$exe" kernel32.lib user32.lib ws2_32.lib winhttp.lib bcrypt.lib \
+            advapi32.lib userenv.lib ntdll.lib d3d11.lib dxgi.lib pdh.lib netapi32.lib psapi.lib powrprof.lib \
+            dbghelp.lib ole32.lib oleaut32.lib shell32.lib crypt32.lib secur32.lib ncrypt.lib iphlpapi.lib \
+            gdi32.lib synchronization.lib > "$work/$check_name.link.log" 2>&1
+    else
+        # shellcheck disable=SC2086
+        "${CC:-clang}" $objs -o "$exe" -lpthread -ldl -lm > "$work/$check_name.link.log" 2>&1
+    fi
+    status=$?
+    [ "$status" -eq 0 ] || { echo "FAIL — $check_name did not link (see $work/$check_name.link.log)"; exit 1; }
+    "$exe"
+    status=$?
+    [ "$status" -eq 0 ] || { echo "FAIL — $check_name exited $status"; exit 1; }
+}
 
-"$exe"
-status=$?
-[ "$status" -eq 0 ] || { echo "FAIL — rt_thread_owner_contract_selfcheck exited $status"; exit 1; }
-echo "PASS — 1 selfcheck executed (thread owner contract), $(printf '%s' "$sources" | wc -w | tr -d ' ') core-C objects linked"
+run_selfcheck rt_thread_owner_contract_selfcheck
+run_selfcheck rt_thread_raw_worker_arg_selfcheck
+echo "PASS — 2 selfchecks executed (thread owner contract, raw worker arguments), $(printf '%s' "$sources" | wc -w | tr -d ' ') core-C objects linked"

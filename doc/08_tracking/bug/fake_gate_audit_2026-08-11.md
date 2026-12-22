@@ -775,3 +775,68 @@ wave-4 files were left stale, matching the wave-1..3 precedent
 (`spipe-docgen` regeneration needs the self-hosted binary, unavailable in this
 worktree). Execution verification deferred for the same reason; the edits use
 only forms already exercised in the same files.
+
+## 2026-12-22 V2 constant-assertion sweep — wave 5 (lane as5-m, work/as5-m-20261222, Windows host)
+
+TODO 1265 wave 5 — final core-family wave. Worked the wave-4 recorded queue:
+the 9 remaining untagged compiler_core twins
+`branch_coverage_{15,16,17,18,20,21,23,25,28}_spec.spl`, with the identical
+verification-first splice for the 8 template twins and one in-place idiom fix
+for the outlier. **compiler_core `branch_coverage_*` V2 core family is now
+COMPLETE** (except `@tag:in-development`-blocked files).
+
+### Fixed (9 specs, cap reached — core family complete)
+
+1-8. `test/01_unit/compiler_core/branch_coverage_{15,16,17,18,20,21,23,25}_spec.spl`
+    — verification-first splice, provenance = same-numbered wave-1..3-fixed
+    `test/01_unit/app/branch_coverage_N_spec.spl`. Twin check before splicing:
+    each target's three template sections (Boolean/Comparison/Arithmetic
+    Branch Coverage) proven byte-identical to the fixed app twin's sections
+    under the inverse val-binding transform (`val vN = <lit>` lines removed,
+    `vN` tokens substituted back, mappings scoped per `it` block) — 8/8 proofs
+    passed before any edit. Out-of-section differences are only core-specific
+    extra oracle `it` blocks (step/`# @req:`/real `expect` assertions) and
+    header comments, preserved untouched (core 25 is a whole-file twin; the
+    other 7 carry those extra oracle blocks, same as the wave-4 cores).
+    All 8 spliced sections share md5 `01c0dfe49ebb992b4db2f96b9bae729b`.
+9. `test/01_unit/compiler_core/branch_coverage_28_spec.spl` — NOT a template
+    twin (unique "Boundary Conditions / Edge Case Expressions" spec; no
+    same-numbered app or compiler/coverage file exists). 15 of its `it` blocks
+    are straight-line all-constant-expression blocks (inline literal
+    comparisons, e.g. `check(10 / 1 == 10)`, `check(5 == 5)`), 15 V2 findings.
+    Fixed in place with the same Z2 val-binding idiom (per-block `val vN`
+    bindings, identical literals share one val — matching the wave-1..4 fixed
+    sections' style); semantics preserved by construction, no splice
+    provenance applicable. All other blocks untouched.
+
+### Scanner before/after (scoped, `check-vacuous-specs.shs --report-only` over copies of the touched files)
+
+- 9 files, **295 flagged → 0 flagged** (8 × 35 + 15 = 295 V2_CONST_ASSERT
+  removed).
+- Post-fix selftest line: `24/24 fixtures behaved correctly`.
+- Whole-family re-scan of all 36 `compiler_core/branch_coverage_*` files: the
+  only remaining flagged files are the 14 `@tag:in-development` tagged ones
+  ({3,4,7,9,10,19,22,24,26,27,29,30,34,35} — re-verified still tagged this
+  wave, 22/24 re-checked) plus 31/33/36 with 1 header-docstring finding each
+  (not V2). All 18 fixed files (waves 4-5) report 0 findings.
+- `git diff` on each touched file touches only the three template sections
+  (twins) or the 15 flagged blocks (28); trailing newline preserved.
+
+### Still triaged (remaining non-family queue)
+
+- **compiler_core `branch_coverage_*` core family: COMPLETE.** 18/18 untagged
+  V2-carrying files fixed (waves 4-5); 14 tagged `@tag:in-development` files
+  stay blocked on the nested-struct declaration parse bug; 31/33/36 carry only
+  a header-docstring finding (not V2).
+- `auto_coverage_*` arm-binding family (`test/01_unit/{app,compiler_core}/`)
+  and the per-example semantic-review suites (`simple_distributed_textual_databases`,
+  `type_inference_v2`, `conformance_suite`, `arithmetic`) — unchanged from the
+  ca-a triage; these are the remaining non-family queue.
+- compiler/coverage `branch_coverage_{1..25}` and app `branch_coverage_{1..25}`
+  were already fully fixed in waves 1-4.
+
+Generated manuals under `doc/06_spec/**/branch_coverage_*_spec.md` for the
+wave-5 files were left stale, matching the wave-1..4 precedent
+(`spipe-docgen` regeneration needs the self-hosted binary, unavailable in this
+worktree). Execution verification deferred for the same reason; the edits use
+only forms already exercised in the same files.

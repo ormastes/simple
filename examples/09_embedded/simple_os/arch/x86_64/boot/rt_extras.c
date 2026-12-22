@@ -82,6 +82,7 @@ extern RuntimeValue rt_array_new(RuntimeValue cap);
 extern int8_t rt_array_push(RuntimeValue arr, RuntimeValue val);
 extern RuntimeValue rt_array_get(RuntimeValue arr, RuntimeValue idx);
 extern RuntimeValue rt_array_len(RuntimeValue arr);
+extern RuntimeValue rt_array_copy(RuntimeValue arr);
 extern RuntimeValue rt_native_eq(RuntimeValue a, RuntimeValue b);
 extern RuntimeValue rt_enum_new(RuntimeValue eid, RuntimeValue disc, RuntimeValue payload);
 extern RuntimeValue rt_print(RuntimeValue val);
@@ -102,6 +103,29 @@ static RuntimeArray *_decode_arr(RuntimeValue v) {
     return a;
 }
 
+/* Two layouts share the HEAP_ARRAY tag on x86_64, and _decode_arr admits both:
+ *   array (baremetal_stubs.c, and what compiled code inlines):
+ *     u64 len @8, u64 cap @16, items POINTER @24
+ *   tuple (rt_tuple_new below, the RuntimeArray struct of this TU):
+ *     u32 len @8, u32 cap @12, slots INLINE @16
+ * Reading an array through `a->items[i]` yields cap and the items pointer as
+ * elements 0 and 1 and never reaches the last two, so ["cuda", ..., "cpu"]
+ * did not "contain" cpu and every cpu-pinned desktop text run was refused
+ * (bug=simpleos_x86_64_desktop_no_text_array_runtime_2026-12-22). A non-empty
+ * tuple has cap == len != 0 where an array has the high half of its u64 len. */
+static int _arr_is_tuple(RuntimeArray *a) {
+    return a->cap != 0;
+}
+
+/* Element i (i < a->len) of an array or tuple, as a tagged value. */
+static RuntimeValue _arr_get(RuntimeArray *a, uint32_t i) {
+    if (_arr_is_tuple(a)) return a->items[i];
+    const uint8_t *items = *(const uint8_t **)((uint8_t *)a + 24);
+    if (!items) items = (const uint8_t *)a + 32;
+    if (a->hdr.gc_flags & BAREMETAL_GC_BYTE_PACKED) return ENCODE_INT((int64_t)items[i]);
+    return ((const RuntimeValue *)items)[i];
+}
+
 
 /* ===================================================================
  * 2. GENUINELY IMPLEMENTED — value ops, volatile, ptr, tuple, etc.
@@ -113,9 +137,14 @@ RuntimeValue rt_value_int(RuntimeValue i) {
     return ENCODE_INT(i);
 }
 
-RuntimeValue rt_value_float(RuntimeValue f_raw) {
-    /* f_raw is a raw double bit-cast to i64 */
-    return (RuntimeValue)(((uint64_t)f_raw & ~TAG_MASK) | TAG_FLOAT);
+/* Real f64 ABI, as compiled code calls it (runtime_sffi.rs: rt_value_float
+ * [F64] -> [I64], rt_value_as_float [I64] -> [F64]): the double travels in
+ * xmm0. These took and returned its bits in integer registers, so boxing
+ * stored whatever rdi held. Every [f64] element write was garbage, and the
+ * glyph rasterizer's crossing lists filled letters solid or left them empty
+ * (bug=simpleos_x86_64_desktop_no_text_array_runtime_2026-12-22). */
+RuntimeValue rt_value_float(double f) {
+    return ENCODE_FLOAT(f);
 }
 
 RuntimeValue rt_value_bool(RuntimeValue b) {
@@ -131,14 +160,8 @@ RuntimeValue rt_value_as_int(RuntimeValue v) {
     return 0;
 }
 
-RuntimeValue rt_value_as_float(RuntimeValue v) {
-    if (IS_FLOAT(v)) {
-        double f = DECODE_FLOAT(v);
-        RuntimeValue r;
-        __builtin_memcpy(&r, &f, 8);
-        return r;
-    }
-    return 0;
+double rt_value_as_float(RuntimeValue v) {
+    return IS_FLOAT(v) ? DECODE_FLOAT(v) : 0.0;
 }
 
 RuntimeValue rt_value_as_bool(RuntimeValue v) {
@@ -224,9 +247,10 @@ RuntimeValue rt_value_clone(RuntimeValue v) {
     }
     if (h->type == HEAP_ARRAY) {
         RuntimeArray *a = (RuntimeArray *)h;
+        if (!_arr_is_tuple(a)) return rt_array_copy(v);
         RuntimeValue new_arr = rt_array_new(ENCODE_INT(a->cap));
         for (uint32_t i = 0; i < a->len; i++) {
-            rt_array_push(new_arr, a->items[i]);
+            rt_array_push(new_arr, _arr_get(a, i));
         }
         return new_arr;
     }
@@ -1339,7 +1363,7 @@ RuntimeValue rt_contains(RuntimeValue haystack, RuntimeValue needle) {
     RuntimeArray *a = _decode_arr(haystack);
     if (a) {
         for (uint32_t i = 0; i < a->len; i++) {
-            if (rt_native_eq(a->items[i], needle)) return 1;
+            if (rt_native_eq(_arr_get(a, i), needle)) return 1;
         }
         return 0;
     }
@@ -1407,7 +1431,7 @@ RuntimeValue rt_slice(RuntimeValue collection, RuntimeValue start, RuntimeValue 
         }
         RuntimeValue result = rt_array_new(ENCODE_INT(e > s ? e - s : 0));
         for (int64_t i = s; (stride > 0) ? (i < e) : (i > e); i += stride) {
-            rt_array_push(result, (a->hdr.gc_flags & 0x08 /* BYTE_PACKED */) ? ENCODE_INT((int64_t)((const uint8_t *)a->items)[i]) : a->items[i]);
+            rt_array_push(result, _arr_get(a, (uint32_t)i));
         }
         return result;
     }
@@ -1514,7 +1538,7 @@ RuntimeValue rt_bytes_to_text(RuntimeValue arr_rv) {
         if (rt_array_bytes_copy_checked(arr_rv, (uint8_t *)s->data, (int64_t)a->len) != (int64_t)a->len) return NIL_VALUE;
     } else {
         for (uint32_t i = 0; i < a->len; i++)
-            s->data[i] = (char)(int64_t)DECODE_INT(a->items[i]);
+            s->data[i] = (char)(int64_t)DECODE_INT(_arr_get(a, i));
     }
     s->data[a->len] = '\0';
     return ENCODE_PTR(s);

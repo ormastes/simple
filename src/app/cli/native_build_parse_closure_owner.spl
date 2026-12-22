@@ -32,6 +32,10 @@ use compiler.driver.driver_build.native_entry_closure_receipt.{NativeEntryClosur
     NativeEntryClosureSelectionV1, native_entry_closure_publish_records_v1}
 use compiler.driver.driver_build.native_entry_closure_owner.{NativeEntryClosureRequestV1,
     native_entry_closure_request_publish_v1, native_entry_closure_admit_v1}
+use compiler.driver.scv.compile_source_inventory.{
+    compile_source_inventory_snapshot_cache_root_v1,
+    compile_source_inventory_generation_pin_acquire_v1,
+    compile_source_inventory_generation_pin_release_v1}
 
 # The no-cache request is transport, not a frontend cache. The caller owns
 # this securely-created parent for the complete coordinator invocation.
@@ -230,11 +234,24 @@ fn native_build_parse_closure_write_v1(source_root: text, roots: [text],
     # Keep the independent final byte/generation/manifest authentication. Its
     # inventory no longer overlaps the earlier authority, walker or selection
     # scratch. No cached proof replaces a fresh physical admission.
+    # Pin the admitted source-inventory generation under this coordinator's PID
+    # before final admission so concurrent publish-time sweeps on a shared
+    # build/scv store cannot delete the generation while file workers read it.
+    val inv_cache_root = compile_source_inventory_snapshot_cache_root_v1(
+        source_root, authority.snapshot.snapshot_root, authority.snapshot.revision_id)
+    val inv_pinned = if inv_cache_root != "":
+        compile_source_inventory_generation_pin_acquire_v1(
+            inv_cache_root, authority.source_inventory_digest)
+    else:
+        false
     val readmission_start_ms = native_build_coordinator_span_start_v1()
     val admitted = native_entry_closure_admit_v1(source_root, authority.snapshot,
         authority.source_inventory_digest, authority.inventory_generation,
         selection.binding, selection.records)
     if admitted.is_err():
+        if inv_pinned:
+            val _unpinned = compile_source_inventory_generation_pin_release_v1(
+                inv_cache_root, authority.source_inventory_digest)
         if not pre_existing_root and not keep_request:
             val _cleaned = dir_remove_all(request_root)
         return NativeBuildParseClosurePublicationV1("", "", 0,
@@ -243,6 +260,9 @@ fn native_build_parse_closure_write_v1(source_root: text, roots: [text],
     val record_publish_start_ms = native_build_coordinator_span_start_v1()
     val published = native_entry_closure_publish_records_v1(selection_path, admitted.unwrap())
     if published.is_err():
+        if inv_pinned:
+            val _unpinned = compile_source_inventory_generation_pin_release_v1(
+                inv_cache_root, authority.source_inventory_digest)
         if not pre_existing_root and not keep_request:
             val _cleaned = dir_remove_all(request_root)
         return NativeBuildParseClosurePublicationV1("", "", 0,
@@ -256,6 +276,9 @@ fn native_build_parse_closure_write_v1(source_root: text, roots: [text],
         alias_path = request_root + "/alias-map.v2"
         val alias_published = preclosed_alias_map_publish_v2(alias_path, map)
         if alias_published.is_err():
+            if inv_pinned:
+                val _unpinned = compile_source_inventory_generation_pin_release_v1(
+                    inv_cache_root, authority.source_inventory_digest)
             if not pre_existing_root and not keep_request:
                 val _cleaned = dir_remove_all(request_root)
             return NativeBuildParseClosurePublicationV1("", "", 0, alias_published.unwrap_err())
@@ -270,6 +293,9 @@ fn native_build_parse_closure_write_v1(source_root: text, roots: [text],
     val request_path = request_root + "/request.v1"
     val request_digest = native_entry_closure_request_publish_v1(request_path, request)
     if request_digest.is_err():
+        if inv_pinned:
+            val _unpinned = compile_source_inventory_generation_pin_release_v1(
+                inv_cache_root, authority.source_inventory_digest)
         if not pre_existing_root and not keep_request:
             val _cleaned = dir_remove_all(request_root)
         return NativeBuildParseClosurePublicationV1("", "", 0,

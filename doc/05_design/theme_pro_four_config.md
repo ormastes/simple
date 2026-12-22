@@ -128,8 +128,8 @@ The motion runtime (section 10.6) mirrors pointer and keyboard state into the th
 | Translucent `rgba()` fills, 1 px rounded borders, per-corner integer radii | now | `engine2d/draw_ir_adv.spl:905`, `simple_web_css_box_effects.spl:83` |
 | Outer multi-layer shadows with spread (elevation, keyline, focus ring, pulse ring) | now | `simple_web_css_box_effects.spl:399`, `engine2d/draw_ir_box_effects.spl:590` |
 | `backdrop-filter: blur(Npx) saturate(N%)` on the generic CSS path, unclamped | now | `…_foundation.spl:179`, `engine2d/draw_ir_adv.spl:1385` |
-| Same on the WM-material path (host WM, CPU WM, SimpleOS) | work RW-8 | blur clamped to 4 px, box kernel, binary corner mask |
-| Sheen and glare as gradient layers over the tint | now on the generic path; work RW-8 on the WM-material path | WM material admits one two-stop linear gradient |
+| Same on the WM-material path (host WM, CPU WM, SimpleOS) | RW-8 implemented, verification pending | three-pass Gaussian up to 135 px, anti-aliased corners: `engine2d/draw_ir_glass_material.spl`, `engine2d/helpers/blur_kernel.spl` |
+| Sheen and glare as gradient layers over the tint | now on the generic path; RW-8 implemented on the WM-material path, verification pending | multi-stop gradient layer over the tint; the generated theme snapshot still carries two stops |
 | Glint and caustic as 1 px absolutely positioned pseudo-elements | now | `…_foundation.spl:1630` |
 | Window-control glyphs as literal `content` and gradient-drawn boxes | now | same |
 | State by attribute hooks | now | `…_core_selectors.spl:340` |
@@ -1170,7 +1170,7 @@ Objective and subjective rows are reported in separate tables and never summed t
 | RW-5 | Moving the inner glow into the parity tier | Real inset shadows: offset, blur falloff, rounded inner edge; stop skipping them in the raster lane | `src/lib/gc_async_mut/gpu/engine2d/draw_ir_box_effects.spl` (≈1212–1281), `browser_engine/simple_web_html_layout_renderer_paint_primitives.spl` (≈832) |
 | RW-6 | Optional | Rounded `outline` | `engine2d/draw_ir_adv.spl` (≈945–974), `simple_web_html_layout_renderer_paint_raster.spl` (≈1750) |
 | RW-7 | Optional; removes the need for the state mirror in the renderer | Match `:hover`, `:active`, `:focus`, `:focus-visible` from session input state | `browser_engine/simple_web_html_layout_renderer_core_selectors.spl` (≈514–534) |
-| RW-8 | Steps 4–6 (host WM, CPU WM, SimpleOS): the material itself | Lift the 4 px blur clamp to at least 56 px with a Gaussian (three box passes); anti-aliased rounded mask instead of the binary inside test; admit a multi-stop gradient layer (sheen, glare); paint every outer shadow layer | `browser_engine/simple_web_html_layout_renderer_foundation.spl` (208, 223), `engine2d/draw_ir_glass_material.spl` (152, 353), `engine2d/backend_vulkan.spl` (≈3797), `engine2d/backend_directx.spl` (≈1374), `engine2d/shaders/glass_material.comp`, `src/lib/common/ui/theme_draw_ir_material.spl` (58, 134, `_theme_draw_ir_engine_shadow`), `browser_engine/simple_web_html_layout_renderer_paint_draw_ir.spl` (250–299, 588–615) |
+| RW-8 (implemented, verification pending) | Steps 4–6 (host WM, CPU WM, SimpleOS): the material itself | Lift the 4 px blur clamp to at least 56 px with a Gaussian (three box passes); anti-aliased rounded mask instead of the binary inside test; admit a multi-stop gradient layer (sheen, glare); paint every outer shadow layer | `browser_engine/simple_web_html_layout_renderer_foundation.spl` (208, 223), `engine2d/draw_ir_glass_material.spl` (152, 353), `engine2d/backend_vulkan.spl` (≈3797), `engine2d/backend_directx.spl` (≈1374), `engine2d/shaders/glass_material.comp`, `src/lib/common/ui/theme_draw_ir_material.spl` (58, 134, `_theme_draw_ir_engine_shadow`), `browser_engine/simple_web_html_layout_renderer_paint_draw_ir.spl` (250–299, 588–615) |
 | RW-9 | Optional | `prefers-reduced-transparency` and `prefers-contrast` media features, and a setter beside `simple_web_configure_media_preferences` | `browser_engine/simple_web_html_layout_renderer_core_css_rules.spl` (≈581–695, 1057) |
 | RW-10 | Glass typeface, medium weights | Bundle Inter through a fetch script (no binary in the repository); distinct 500 and 600 weights; confirm `@font-face` | `src/lib/nogc_sync_mut/text_layout/font_provider.spl` (≈344–422), `simple_web_html_layout_renderer_decl_apply.spl` (≈2299–2305) |
 | RW-11 | Full tier in the renderer, later | Route the web backdrop path to the optical model (squircle mask, rim-confined refraction) that already exists for the native compositor | `src/lib/common/ui/liquid_glass_optical.spl`, `engine2d/draw_ir_adv.spl` (≈1052–1213) |
@@ -1203,7 +1203,7 @@ The dialog is centred by the adapter with `transform: translate(-50%, -50%)`. It
 - Whether the session JS engine exposes scroll position and scroll events to the runtime was not checked. If it does not, the scroll effects of 10.5 are Electron-only until it does, with no edge fade as the fallback.
 - `rgba(var(--ui-accent-rgb), a)` resolution in the renderer was not checked.
 - Electron is pinned at 42.5.0 in `tools/electron-shell/package.json`; the public schedule lists Chromium 148 for Electron 42. Stored comparison captures were made with Chrome 151 and renderer comments target Chrome 159. Fix one reference version before setting pixel baselines.
-- The WM-material path (steps 4–6) cannot show this design until RW-8; until then those steps show a 4 px box blur, the tint and one gradient.
+- The WM-material path (steps 4–6) had a 4 px box blur, the tint and one gradient before RW-8. RW-8 is implemented and awaits verification.
 - Frame-time budgets are targets, not measurements.
 - Which backdrop path a page takes decides every "now" in section 4. The WM-material attributes (`data-wm-theme-material-mode`, `data-wm-theme-fallback`, `data-wm-theme-bg`) are emitted by `src/os/compositor/simple_web_window_renderer.spl` and `src/app/browser/gui_theme_v1.spl`; no emitter was found in `src/app/ui.web/` or `src/app/ui.render/`. So the gallery of step 3 should take the generic path, and the WM pages of steps 4–6 take the WM-material path. Confirm from the Draw IR property `backdrop-filter-capability` of one rendered frame per step.
 - Fonts. The renderer's font candidate list ends with `Nunito[wght].ttf` as a fallback, but nothing read here shows that the family name "Nunito" selects it first, or that weight 700 uses the variable axis instead of synthetic bold. Chromium uses the axis. Check one bold and one regular line before any text equality run.
@@ -1377,3 +1377,31 @@ clipping box (reported as OUTSIDE; it fails on the scene before the toolbar fix)
 State check: a hover must change at least 40 pixels of the control by more than 24 levels in sum, for fields, tabs,
 segments, pills, rows and bar items (it fails 22 times on the commit before). A submenu opened by the class `open`
 has the same display, animation and paint as one opened by hover, and no animation under reduced motion.
+
+### 17.11 Tab hover (2026-12-22, follow-up)
+
+The comparison measured the hover of an unselected tab on the application's own surface: largest summed RGB change 19
+(glass light), 36 (liquid light), 52 (liquid dark), 85 (glass dark) of 765. The state check had counted the same tab over
+the worst backdrop of the contrast rule (black behind a light theme), where a white tint shows more than on the real
+wallpaper, and so passed.
+
+| Item | Before | Now |
+|---|---|---|
+| Hover of an unselected tab, segment or pill | `--ui-row-hover` | `--ui-tab-hover`: `rgba(255,255,255,0.14)`, `rgba(10,20,40,0.10)`, `rgba(255,255,255,0.18)`, `rgba(17,19,24,0.11)` (a neutral tint; the selected one keeps the accent fill and bold) |
+| `--ui-row-hover`, glass light | `rgba(255,255,255,0.51)` | `rgba(17,19,24,0.08)` |
+| State check | hover counted over the worst backdrop only | also on the page as the application shows it (the theme's wallpaper), for a tab on a card and a tab in a window; a tab must change by at least 45; a hovered tab must differ from the selected one |
+
+Largest change now: 104 (liquid dark), 73 (liquid light), 124 (glass dark), 73 (glass light).
+
+### 17.12 Disabled tabs (2026-12-22, follow-up)
+
+The renderer marks a disabled tab with `aria-disabled="true"` on `.tab-item`, `.tab-bar-item` and `.ws-tab`. Such a
+tab has the disabled look of a button (45 % opacity, no fill), the default cursor, and no hover or pressed state.
+State check: opacity under 0.6, cursor `default`, and not one pixel changes on hover or press (12 failures before the rule).
+
+### 17.13 Keyboard focus on toggles (2026-12-22, follow-up)
+
+With the renderer's tab stops, a focused switch, checkbox or radio showed two marks: the theme ring on the track or box
+and the browser's own outline around the whole row. The row now has a transparent outline (still painted under forced
+colours); the ring on the mark is the one focus mark. State check: with page focus emulated, switch, checkbox, radio and
+tab are focused as the keyboard does; each must show the ring and no second outline (12 failures before the rule).

@@ -116,11 +116,21 @@ fn imported_defaults_required_local_parameter_does_not_acquire_import_default() 
     let dir = create_test_project();
     let src = dir.path().join("src");
     fs::write(src.join("owner.spl"), "fn f(x: text = \"imported\") -> text:\n    x\n").unwrap();
-    let source = "use owner.{f as imported_f}\nfn f(x: text) -> text:\n    x\nfn probe() -> text:\n    f()\nfn imported_probe() -> text:\n    imported_f()\n";
+    let source_missing = "use owner.{f as imported_f}\nfn f(x: text) -> text:\n    x\nfn probe() -> text:\n    f()\nfn imported_probe() -> text:\n    imported_f()\n";
+    let ast_missing = Parser::new(source_missing).parse().unwrap();
+    let resolver_missing = ModuleResolver::new(dir.path().to_path_buf(), src.clone());
+    let err = Lowerer::with_module_resolver(resolver_missing, src.join("main.spl"))
+        .lower_module(&ast_missing)
+        .expect_err("local f() without default must fail arity check instead of borrowing imported default");
+    assert!(
+        err.to_string().contains("requires argument(s) x"),
+        "unexpected error: {err}"
+    );
+
+    let source = "use owner.{f as imported_f}\nfn f(x: text) -> text:\n    x\nfn imported_probe() -> text:\n    imported_f()\n";
     let ast = Parser::new(source).parse().unwrap();
     let resolver = ModuleResolver::new(dir.path().to_path_buf(), src.clone());
     let module = Lowerer::with_module_resolver(resolver, src.join("main.spl")).lower_module(&ast).unwrap();
-    assert!(call_args(&module, "probe").is_empty());
     let args = call_args(&module, "imported_probe");
     assert_eq!(args.len(), 1);
     assert!(matches!(&args[0].kind, HirExprKind::String(s) if s == "imported"));

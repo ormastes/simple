@@ -14,7 +14,7 @@ int64_t rt_closure_func_ptr(int64_t closure) { (void)closure; return 0; }
 int64_t rt_closure_retain(int64_t closure) { (void)closure; return 0; }
 int64_t rt_closure_release(int64_t closure) { (void)closure; return 0; }
 int64_t rt_value_int(int64_t v) { return v << 3; }
-int64_t rt_value_unbox_int(int64_t v) { return v >> 3; }
+int64_t rt_value_unbox_int(int64_t v) { return ((uint64_t)v & 7u) == 0 ? v >> 3 : v; } /* no wide boxes here */
 
 static atomic_int g_invocations = 0;
 

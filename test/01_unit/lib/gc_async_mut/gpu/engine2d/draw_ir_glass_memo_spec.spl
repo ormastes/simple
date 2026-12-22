@@ -1,0 +1,429 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-LIQUID-003
+# design: doc/05_design/theme_pro_four_config.md
+
+"""The CPU glass path reuses its last result only while the backdrop is unchanged.
+
+Every reuse is proven against the pixels under the box, so an animation above
+the glass does not blur again and any changed backdrop pixel does. The fast
+blur passes and the per-pixel tail work on raw array slots; the indexed passes
+and the indexed tail are their references.
+"""
+use std.spec.step
+
+use std.spec.*
+use std.gc_async_mut.gpu.engine2d.draw_ir_glass_material.{
+    Engine2dGlassMaterialConfig,
+    engine2d_draw_ir_glass_material_pixels,
+    engine2d_draw_ir_glass_material_pixels_indexed_tail,
+    engine2d_draw_ir_glass_material_pixels_memo,
+    engine2d_glass_memo_clear,
+    engine2d_glass_memo_held_pixels,
+    engine2d_glass_memo_hits,
+    engine2d_glass_memo_misses
+}
+use std.gc_async_mut.gpu.engine2d.backend_software.{SoftwareBackend}
+use std.gc_async_mut.gpu.engine2d.helpers.blur_kernel.{
+    engine2d_blur_slot_shift,
+    engine2d_glass_blur_region,
+    engine2d_glass_blur_region_indexed
+}
+use std.nogc_sync_mut.sffi.host_heap.{heap_arrays_owned_by_value}
+use std.gc_async_mut.gpu.engine2d.helpers.glass_tail_slots.{engine2d_glass_tail_slots}
+use common.ui.theme_render_snapshot.{ThemeRenderSnapshot}
+use common.ui.generated.aetheric_dark_theme_snapshot.{aetheric_dark_theme_render_snapshot}
+use common.ui.generated.aqua_dark_theme_snapshot.{aqua_dark_theme_render_snapshot}
+use common.ui.generated.aqua_light_theme_snapshot.{aqua_light_theme_render_snapshot}
+use common.ui.generated.fluid_dark_theme_snapshot.{fluid_dark_theme_render_snapshot}
+use common.ui.generated.fluid_light_theme_snapshot.{fluid_light_theme_render_snapshot}
+use common.ui.generated.liquid_dark_theme_snapshot.{liquid_dark_theme_render_snapshot}
+use common.ui.generated.liquid_light_theme_snapshot.{liquid_light_theme_render_snapshot}
+
+fn _memo_config(w: i32, h: i32, blur: i32, tint: u32) -> Engine2dGlassMaterialConfig:
+    Engine2dGlassMaterialConfig(
+        framebuffer_width: w, framebuffer_height: h,
+        x: 0, y: 0, width: w, height: h,
+        radius: 6, blur_radius: blur, saturation_milli: 1800,
+        surface_alpha_milli: 300, surface_color: tint,
+        gradient_from: 0u32, gradient_to: 0u32,
+        gradient_enabled: false, gradient_layered_over_surface: false)
+
+# `_memo_config(64, 48, 28, 0xFF204060)` with one theme value changed.
+fn _memo_theme(radius: i32, saturation: i32, alpha: i32, gradient: bool, layered: bool) -> Engine2dGlassMaterialConfig:
+    val from_color: u32 = if gradient: 0x80FFFFFFu32 else: 0u32
+    val to_color: u32 = if gradient: 0x20000000u32 else: 0u32
+    Engine2dGlassMaterialConfig(
+        framebuffer_width: 64, framebuffer_height: 48,
+        x: 0, y: 0, width: 64, height: 48,
+        radius: radius, blur_radius: 28, saturation_milli: saturation,
+        surface_alpha_milli: alpha, surface_color: 0xFF204060u32,
+        gradient_from: from_color,
+        gradient_to: to_color,
+        gradient_enabled: gradient, gradient_layered_over_surface: layered)
+
+# A fresh array on every call: the memo takes ownership of what it is given.
+fn _memo_backdrop(w: i32, h: i32, seed: i32) -> [u32]:
+    val n = (w as i64) * (h as i64)
+    var px: [u32] = [0xFF000000u32; n]
+    var i: i64 = 0
+    while i < n:
+        val x = i % (w as i64)
+        val y = i / (w as i64)
+        val r = ((x * 9 + (seed as i64) * 31) & 0xFF) as u32
+        val g = ((y * 13) & 0xFF) as u32
+        val b: u32 = if (x / 5 + y / 5) % 2 == 0: 0xE0u32 else: 0x20u32
+        px[i] = 0xFF000000u32 | (r << 16) | (g << 8) | b
+        i = i + 1
+    px
+
+fn _memo_differing(a: [u32], b: [u32]) -> i64:
+    if a.len() != b.len() or a.len() == 0:
+        return -1
+    var count: i64 = 0
+    var i: i64 = 0
+    while i < a.len():
+        if a[i] != b[i]:
+            count = count + 1
+        i = i + 1
+    count
+
+fn _memo_colours(px: [u32]) -> i64:
+    var seen: [u32] = []
+    for c in px:
+        if seen.len() < 9 and not seen.contains(c):
+            seen.push(c)
+    seen.len()
+
+# One frame of two glass boxes over `back`; the second overlaps the first.
+fn _memo_two_boxes(surface: SoftwareBackend, back: [u32], memo: bool) -> [u32]:
+    var s = surface
+    s.draw_image(0, 0, 100, 70, back)
+    for at in [10, 40]:
+        val cfg = _memo_config(50, 40, 28, 0xFF204060u32)
+        val under = s.read_pixels_region_raw(at, at / 2, 50, 40)
+        if memo:
+            s.draw_image(at, at / 2, 50, 40, engine2d_draw_ir_glass_material_pixels_memo(under, cfg).pixels)
+        else:
+            s.draw_image(at, at / 2, 50, 40, engine2d_draw_ir_glass_material_pixels(under, cfg))
+    s.read_pixels_region_raw(0, 0, 100, 70)
+
+# Hard edges, every channel different, optionally a translucent quarter.
+fn _slot_frame(w: i32, h: i32, translucent: bool) -> [u32]:
+    var px = _memo_backdrop(w, h, 7)
+    var i: i64 = 0
+    while i < px.len():
+        val x = i % (w as i64)
+        val y = i / (w as i64)
+        if (x * 7 + y * 11) % 13 == 0:
+            px[i] = 0xFFFFFFFFu32
+        if translucent and x * 2 > (w as i64) and y * 2 > (h as i64):
+            px[i] = ((((x * 5) & 0xFF) as u32) << 24) | (px[i] & 0x00FFFFFFu32)
+        i = i + 1
+    px
+
+describe "Glass blur slot passes":
+    it "knows the slot layout from values a wrong guess would change":
+        # -1 (indexed passes only) is right for the interpreter alone here.
+        val shift = engine2d_blur_slot_shift()
+        if heap_arrays_owned_by_value():
+            expect(shift).to_equal(-1)
+        else:
+            expect(shift == 3 or shift == 0).to_equal(true)
+
+    it "equals the indexed passes at every radius, crop and frame edge":
+        var wrong = 0
+        var compared = 0
+        var painted = 0
+        for translucent in [false, true]:
+            val frame = _slot_frame(90, 70, translucent)
+            for sigma in [0, 1, 2, 3, 4, 28, 44, 56, 67, 135]:
+                # x, y, w, h: whole frame, each edge, inside, and regions
+                # narrower than the kernel down to one pixel.
+                for box in [[0, 0, 90, 70], [0, 5, 41, 30], [49, 5, 41, 30], [20, 0, 61, 47],
+                            [20, 23, 61, 47], [33, 9, 7, 60], [3, 60, 80, 5], [40, 2, 1, 66],
+                            [1, 40, 88, 1], [89, 69, 1, 1]]:
+                    val fast = engine2d_glass_blur_region(
+                        frame, 90, box[0], box[1], box[2], box[3], sigma)
+                    val safe = engine2d_glass_blur_region_indexed(
+                        frame, 90, box[0], box[1], box[2], box[3], sigma)
+                    compared = compared + 1
+                    if fast.len() != box[2] * box[3] or _memo_differing(fast, safe) != 0:
+                        wrong = wrong + 1
+                        print "slot passes differ: sigma={sigma} box={box[0]},{box[1]},{box[2]}x{box[3]} translucent={translucent} count={_memo_differing(fast, safe)}"
+                    if _memo_colours(safe) > 1:
+                        painted = painted + 1
+        expect(compared).to_equal(200)
+        expect(wrong).to_equal(0)
+        # Most cases must hold a picture, or equality would prove nothing.
+        expect(painted > 120).to_equal(true)
+
+    it "leaves the frame it reads unchanged":
+        val frame = _slot_frame(60, 40, true)
+        val before = _slot_frame(60, 40, true)
+        engine2d_glass_blur_region(frame, 60, 0, 0, 60, 40, 28)
+        expect(_memo_differing(frame, before)).to_equal(0)
+
+# One glass of a 130 x 100 frame. gradient: 0 none, 1 over the surface, 2 alone.
+fn _tail_config(w: i32, h: i32, radius: i32, blur: i32, saturation: i32, fill: u32, gradient: i32, from_color: u32, to_color: u32) -> Engine2dGlassMaterialConfig:
+    Engine2dGlassMaterialConfig(
+        framebuffer_width: 130, framebuffer_height: 100,
+        x: 130 - w, y: (100 - h) / 2, width: w, height: h,
+        radius: radius, blur_radius: blur, saturation_milli: saturation,
+        surface_alpha_milli: (((fill >> 24) & 0xFFu32) as i64 * 1000 / 255) as i32,
+        surface_color: fill, gradient_from: from_color, gradient_to: to_color,
+        gradient_enabled: gradient > 0, gradient_layered_over_surface: gradient == 1)
+
+# Pixels on which the slot tail and the indexed tail disagree; each case prints
+# its own line, so a wrong tail cannot be taken for a wrong blur.
+fn _tail_wrong(label: text, frame: [u32], cfg: Engine2dGlassMaterialConfig) -> i64:
+    val fast = engine2d_draw_ir_glass_material_pixels(frame, cfg)
+    val safe = engine2d_draw_ir_glass_material_pixels_indexed_tail(frame, cfg)
+    val wrong = _memo_differing(fast, safe)
+    if wrong != 0:
+        print "TAIL differs: {label} box={cfg.width}x{cfg.height} radius={cfg.radius} saturation={cfg.saturation_milli} count={wrong} of {safe.len()}"
+    wrong
+
+describe "Glass tail over slots":
+    it "paints the spans itself, and refuses what it cannot paint exactly":
+        val w: i64 = 40
+        val blurred = _slot_frame(40, 30, false)
+        var out: [u32] = [0u32; 1200]
+        val tints: [u32] = [0x40FFFFFFu32; 30]
+        val taken = engine2d_glass_tail_slots(blurred, out, w, 30, 6, 1800, 0x80204060u32, tints)
+        if engine2d_blur_slot_shift() < 0:
+            expect(taken).to_equal(false)
+        else:
+            expect(taken).to_equal(true)
+            # Corner squares stay untouched, everything else is opaque.
+            var untouched = 0
+            var opaque = 0
+            for c in out:
+                if c == 0u32:
+                    untouched = untouched + 1
+                if (c >> 24) == 255u32:
+                    opaque = opaque + 1
+            expect(untouched).to_equal(4 * 36)
+            expect(opaque).to_equal(1200 - 4 * 36)
+        expect(engine2d_glass_tail_slots(_slot_frame(40, 30, true), out, w, 30, 6, 1800, 0x80204060u32, tints)).to_equal(false)
+        expect(engine2d_glass_tail_slots(blurred, out, w, 30, 16, 1800, 0x80204060u32, tints)).to_equal(false)
+        expect(engine2d_glass_tail_slots(blurred, out, w, 30, 6, 3001, 0x80204060u32, tints)).to_equal(false)
+        expect(engine2d_glass_tail_slots(blurred, out, w, 29, 6, 1800, 0x80204060u32, tints)).to_equal(false)
+
+    it "equals the indexed tail for every theme's window and title bar, corners included":
+        val frame = _slot_frame(130, 100, false)
+        val snapshots: [ThemeRenderSnapshot] = [
+            aetheric_dark_theme_render_snapshot(), aqua_dark_theme_render_snapshot(),
+            aqua_light_theme_render_snapshot(), fluid_dark_theme_render_snapshot(),
+            fluid_light_theme_render_snapshot(), liquid_dark_theme_render_snapshot(),
+            liquid_light_theme_render_snapshot()]
+        var wrong: i64 = 0
+        var compared = 0
+        for snapshot in snapshots:
+            val m = snapshot.material
+            val body = if m.window_gradient_available: 1 else: 0
+            val sat = m.backdrop_saturation_milli
+            val radius = m.corner_radius_px
+            val blur = m.backdrop_blur_px
+            wrong = wrong + _tail_wrong(snapshot.id + " window", frame, _tail_config(
+                110, 90, radius, blur, sat, m.window_fill_rgba, body,
+                m.window_gradient_start_rgba, m.window_gradient_end_rgba))
+            wrong = wrong + _tail_wrong(snapshot.id + " title", frame, _tail_config(
+                110, 28, radius, blur, sat, m.active_title_fill_rgba, 0, 0u32, 0u32))
+            wrong = wrong + _tail_wrong(snapshot.id + " inactive title", frame, _tail_config(
+                110, 28, radius, blur, sat, m.inactive_title_fill_rgba, 0, 0u32, 0u32))
+            compared = compared + 3
+        expect(compared).to_equal(21)
+        expect(wrong).to_equal(0)
+
+    it "equals the indexed tail at the limits of every value":
+        var wrong: i64 = 0
+        var compared = 0
+        for translucent in [false, true]:
+            val frame = _slot_frame(130, 100, translucent)
+            # Blur 0 keeps the hard colours, the strongest input for saturation.
+            for saturation in [0, 1, 999, 1000, 1001, 1800, 3000, 9000]:
+                for fill in [0x00FFFFFFu32, 0x01FF0000u32, 0x9A204060u32, 0xFFFFFFFFu32]:
+                    for gradient in [0, 1, 2]:
+                        wrong = wrong + _tail_wrong("limits fill={fill} gradient={gradient} translucent={translucent}", frame,
+                            _tail_config(60, 41, 9, 0, saturation, fill, gradient, 0xFF00FF80u32, 0x00FF0010u32))
+                        compared = compared + 1
+            # Square, pill, larger than half, one pixel, one row, one column.
+            for box in [[60, 41, 0], [60, 40, 20], [41, 60, 99], [1, 1, 5], [90, 1, 0], [1, 90, 0], [3, 3, 1]]:
+                wrong = wrong + _tail_wrong("shape translucent={translucent}", frame,
+                    _tail_config(box[0] as i32, box[1] as i32, box[2] as i32, 28, 1800, 0x80204060u32, 1, 0x40FFFFFFu32, 0x10FFFFFFu32))
+                compared = compared + 1
+        expect(compared).to_equal(206)
+        expect(wrong).to_equal(0)
+
+describe "Glass backdrop memo":
+    it "returns the uncached pixels for an unchanged backdrop without blurring again":
+        engine2d_glass_memo_clear()
+        val cfg = _memo_config(64, 48, 28, 0xFF204060u32)
+        val direct = engine2d_draw_ir_glass_material_pixels(_memo_backdrop(64, 48, 1), cfg)
+        expect(_memo_colours(direct)).to_equal(9)
+        val misses = engine2d_glass_memo_misses()
+        val hits = engine2d_glass_memo_hits()
+        val first = engine2d_draw_ir_glass_material_pixels_memo(_memo_backdrop(64, 48, 1), cfg)
+        expect(_memo_differing(first.pixels, direct)).to_equal(0)
+        val second = engine2d_draw_ir_glass_material_pixels_memo(_memo_backdrop(64, 48, 1), cfg)
+        expect(_memo_differing(second.pixels, direct)).to_equal(0)
+        expect(engine2d_glass_memo_misses() - misses).to_equal(1)
+        expect(engine2d_glass_memo_hits() - hits).to_equal(1)
+
+    it "blurs again when one backdrop pixel changes, at a corner, an edge or inside":
+        val cfg = _memo_config(64, 48, 44, 0xFF204060u32)
+        for at in [0, 63, 24 * 64, 24 * 64 + 32, 64 * 48 - 1]:
+            engine2d_glass_memo_clear()
+            engine2d_draw_ir_glass_material_pixels_memo(_memo_backdrop(64, 48, 2), cfg)
+            var changed = _memo_backdrop(64, 48, 2)
+            changed[at] = changed[at] ^ 0x00FFFFFFu32
+            var again = _memo_backdrop(64, 48, 2)
+            again[at] = again[at] ^ 0x00FFFFFFu32
+            val direct = engine2d_draw_ir_glass_material_pixels(again, cfg)
+            val hits = engine2d_glass_memo_hits()
+            val got = engine2d_draw_ir_glass_material_pixels_memo(changed, cfg)
+            expect(engine2d_glass_memo_hits() - hits).to_equal(0)
+            expect(_memo_differing(got.pixels, direct)).to_equal(0)
+
+    it "blurs again when the blur, the tint or the box size changes":
+        engine2d_glass_memo_clear()
+        engine2d_draw_ir_glass_material_pixels_memo(
+            _memo_backdrop(64, 48, 3), _memo_config(64, 48, 28, 0xFF204060u32))
+        val hits = engine2d_glass_memo_hits()
+        val blur = engine2d_draw_ir_glass_material_pixels_memo(
+            _memo_backdrop(64, 48, 3), _memo_config(64, 48, 44, 0xFF204060u32))
+        val tint = engine2d_draw_ir_glass_material_pixels_memo(
+            _memo_backdrop(64, 48, 3), _memo_config(64, 48, 28, 0xFFFFFFFFu32))
+        val size = engine2d_draw_ir_glass_material_pixels_memo(
+            _memo_backdrop(48, 64, 3), _memo_config(48, 64, 28, 0xFF204060u32))
+        expect(engine2d_glass_memo_hits() - hits).to_equal(0)
+        expect(_memo_differing(blur.pixels, tint.pixels) > 0).to_equal(true)
+        expect(size.pixels.len()).to_equal(48 * 64)
+
+    it "blurs once while content above the glass moves":
+        engine2d_glass_memo_clear()
+        # 4 px keeps the backdrop's detail visible in the row checked below.
+        val cfg = _memo_config(60, 40, 4, 0xFF204060u32)
+        val back = _memo_backdrop(100, 70, 4)
+        var surface = SoftwareBackend.create()
+        expect(surface.init(100, 70)).to_equal(true)
+        val misses = engine2d_glass_memo_misses()
+        val hits = engine2d_glass_memo_hits()
+        var glass_ref: [u32] = []
+        var frame = 0
+        while frame < 6:
+            surface.draw_image(0, 0, 100, 70, back)
+            val under = surface.read_pixels_region_raw(20, 15, 60, 40)
+            val glass = engine2d_draw_ir_glass_material_pixels_memo(under, cfg)
+            surface.draw_image(20, 15, 60, 40, glass.pixels)
+            surface.draw_rect_filled(24 + frame * 5, 20, 8, 8, 0xFFFF0000u32)
+            # A row of the box that the moving square never touches.
+            val row = surface.read_pixels_region_raw(20, 40, 60, 1)
+            if frame == 0:
+                glass_ref = row
+                expect(_memo_colours(row) > 4).to_equal(true)
+            else:
+                expect(_memo_differing(row, glass_ref)).to_equal(0)
+            frame = frame + 1
+        expect(engine2d_glass_memo_misses() - misses).to_equal(1)
+        expect(engine2d_glass_memo_hits() - hits).to_equal(5)
+
+    it "does not blur again for a change outside the box, which the glass never samples":
+        # 28 px reaches 78 px, but CSS mirrors at the box edge: a neighbour one
+        # pixel outside cannot show through, so reuse is exact here too.
+        engine2d_glass_memo_clear()
+        val cfg = _memo_config(40, 30, 28, 0xFF204060u32)
+        var surface = SoftwareBackend.create()
+        expect(surface.init(100, 70)).to_equal(true)
+        val back = _memo_backdrop(100, 70, 6)
+        surface.draw_image(0, 0, 100, 70, back)
+        engine2d_draw_ir_glass_material_pixels_memo(surface.read_pixels_region_raw(30, 20, 40, 30), cfg)
+        val hits = engine2d_glass_memo_hits()
+        var step = 0
+        while step < 5:
+            surface.draw_image(0, 0, 100, 70, back)
+            # Ends one pixel left of the box at x = 30.
+            surface.draw_rect_filled(18 + step, 24, 8, 8, 0xFFFF0000u32)
+            val got = engine2d_draw_ir_glass_material_pixels_memo(surface.read_pixels_region_raw(30, 20, 40, 30), cfg)
+            val whole = Engine2dGlassMaterialConfig(
+                framebuffer_width: 100, framebuffer_height: 70,
+                x: 30, y: 20, width: 40, height: 30,
+                radius: 6, blur_radius: 28, saturation_milli: 1800,
+                surface_alpha_milli: 300, surface_color: 0xFF204060u32,
+                gradient_from: 0u32, gradient_to: 0u32,
+                gradient_enabled: false, gradient_layered_over_surface: false)
+            val direct = engine2d_draw_ir_glass_material_pixels(surface.read_pixels_region_raw(0, 0, 100, 70), whole)
+            expect(_memo_differing(got.pixels, direct)).to_equal(0)
+            step = step + 1
+        expect(engine2d_glass_memo_hits() - hits).to_equal(5)
+        # One step further the square enters the box, and the glass follows.
+        surface.draw_rect_filled(23, 24, 8, 8, 0xFFFF0000u32)
+        engine2d_draw_ir_glass_material_pixels_memo(surface.read_pixels_region_raw(30, 20, 40, 30), cfg)
+        expect(engine2d_glass_memo_hits() - hits).to_equal(5)
+
+    it "follows a theme change of any material value":
+        val base = _memo_config(64, 48, 28, 0xFF204060u32)
+        val themes = [
+            _memo_theme(6, 1250, 300, false, false),
+            _memo_theme(6, 1800, 700, false, false),
+            _memo_theme(14, 1800, 300, false, false),
+            _memo_theme(6, 1800, 300, true, false),
+            _memo_theme(6, 1800, 300, true, true)]
+        engine2d_glass_memo_clear()
+        val first = engine2d_draw_ir_glass_material_pixels_memo(_memo_backdrop(64, 48, 8), base)
+        val hits = engine2d_glass_memo_hits()
+        for theme in themes:
+            val direct = engine2d_draw_ir_glass_material_pixels(_memo_backdrop(64, 48, 8), theme)
+            val got = engine2d_draw_ir_glass_material_pixels_memo(_memo_backdrop(64, 48, 8), theme)
+            expect(_memo_differing(got.pixels, direct)).to_equal(0)
+            expect(_memo_differing(got.pixels, first.pixels) > 0).to_equal(true)
+        expect(engine2d_glass_memo_hits() - hits).to_equal(0)
+
+    it "follows a resize step by step":
+        engine2d_glass_memo_clear()
+        val hits = engine2d_glass_memo_hits()
+        for w in [40, 41, 60, 39]:
+            val cfg = _memo_config(w, 30, 28, 0xFF204060u32)
+            val direct = engine2d_draw_ir_glass_material_pixels(_memo_backdrop(w, 30, 9), cfg)
+            val got = engine2d_draw_ir_glass_material_pixels_memo(_memo_backdrop(w, 30, 9), cfg)
+            expect(_memo_differing(got.pixels, direct)).to_equal(0)
+        expect(engine2d_glass_memo_hits() - hits).to_equal(0)
+
+    it "keeps two overlapping boxes right when only the lower one changes":
+        engine2d_glass_memo_clear()
+        var surface = SoftwareBackend.create()
+        expect(surface.init(100, 70)).to_equal(true)
+        val back = _memo_backdrop(100, 70, 10)
+        val direct = _memo_two_boxes(surface, back, false)
+        val hits = engine2d_glass_memo_hits()
+        expect(_memo_differing(_memo_two_boxes(surface, back, true), direct)).to_equal(0)
+        expect(engine2d_glass_memo_hits() - hits).to_equal(0)
+        expect(_memo_differing(_memo_two_boxes(surface, back, true), direct)).to_equal(0)
+        expect(engine2d_glass_memo_hits() - hits).to_equal(2)
+        # x = 12, y = 8 lies under the first box only; the second box sees the
+        # change through the first one's blurred result.
+        var changed = _memo_backdrop(100, 70, 10)
+        var i: i64 = 0
+        while i < 12 * 20:
+            changed[(8 + i / 20) * 100 + 12 + i % 20] = 0xFFFF00FFu32
+            i = i + 1
+        val changed_direct = _memo_two_boxes(surface, changed, false)
+        expect(_memo_differing(changed_direct, direct) > 0).to_equal(true)
+        expect(_memo_differing(_memo_two_boxes(surface, changed, true), changed_direct)).to_equal(0)
+        expect(engine2d_glass_memo_hits() - hits).to_equal(2)
+
+    it "stays within its slots and still answers correctly after evicting":
+        engine2d_glass_memo_clear()
+        var w = 20
+        while w < 34:
+            engine2d_draw_ir_glass_material_pixels_memo(
+                _memo_backdrop(w, 20, 5), _memo_config(w, 20, 4, 0xFF204060u32))
+            w = w + 1
+        # Eight slots, each the backdrop and the result of its box: 26..33 wide.
+        expect(engine2d_glass_memo_held_pixels()).to_equal((26 + 27 + 28 + 29 + 30 + 31 + 32 + 33) * 20 * 2)
+        val cfg = _memo_config(20, 20, 4, 0xFF204060u32)
+        val direct = engine2d_draw_ir_glass_material_pixels(_memo_backdrop(20, 20, 5), cfg)
+        val got = engine2d_draw_ir_glass_material_pixels_memo(_memo_backdrop(20, 20, 5), cfg)
+        expect(_memo_differing(got.pixels, direct)).to_equal(0)
+        engine2d_glass_memo_clear()
+        expect(engine2d_glass_memo_held_pixels()).to_equal(0)

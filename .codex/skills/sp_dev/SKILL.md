@@ -599,8 +599,9 @@ tasks must start from a baseline, run
 `bin/simple run src/app/optimize/main.spl <file> --full --level=O3` on touched
 `.spl` files, preserve behavior, and rerun both correctness tests and the same
 perf script. Do not rewrite Simple features in C/Rust to claim C-level speed; if
-parity is blocked by runtime/compiler behavior, record a measured blocker under
-`doc/08_tracking/bug/`.
+parity is blocked by runtime/compiler behavior, record a measured blocker shard
+under `doc/08_tracking/bug/db/<bug_id>.sdn` (never edit frozen `bug_db.sdn`) and
+reseal via `sh scripts/check/reseal-sdn-crc32.shs doc/08_tracking/bug/db/<bug_id>.sdn`.
 
 Performance and memory lanes use the four-tier contract in
 `doc/07_guide/compiler/performance_diagnostics.md`: fast typed lints, MIR
@@ -965,6 +966,11 @@ Before marking a feature tracking row `status=done`, fill `requirement`,
 `implementation`, `unit_tests`, `integration_tests`, and `guide`, then run
 `<runtime> lint doc/08_tracking/feature/feature_db.sdn`.
 
+Follow the sharded & split-repo tracking DB contract (`doc/07_guide/infra/tracking/repo_split_db_migration.md`, `doc/00_llm_process/llm_wiki.md` §"Tracking DBs (bug / todo / feature) & split-repo ownership"):
+- **Bug DB:** `doc/08_tracking/bug/bug_db.sdn` is **frozen legacy forever** (never append, edit, or prune). Mutate only per-bug shards `doc/08_tracking/bug/db/<bug_id>.sdn` (one `*.xxh3_*.csm` sidecar each; overrides legacy row on load per `src/lib/nogc_sync_mut/database/bug.spl`; canonical totals load `bug_db.sdn` + shard overrides; reseal via `sh scripts/check/reseal-sdn-crc32.shs doc/08_tracking/bug/db/<bug_id>.sdn`).
+- **TODO & Feature DBs:** `doc/08_tracking/todo/todo_db.sdn` has one `.xxh3_*.csm` sidecar (`reseal-sdn-crc32.shs`); `doc/08_tracking/feature/feature_db.sdn` has frozen 27-col `features` + 8 `feature_*` v2 side tables and currently **no** `.csm` sidecar. **Never renumber or delete** numeric TODO IDs or feature IDs.
+- **Root-cause ownership (§6) & migration:** compiler, toolchain, bootstrap seed, runtime, shared `src/lib/`, and `ormastes/simple`-owned P5 CI records stay in `ormastes/simple`; product-only items live in their canonical satellite repo (`ormastes/simple-os`, `ormastes/simple-ide`, `ormastes/simple-browser`, `ormastes/simple-caret-suite`, `ormastes/simple-spostgre`, `ormastes/svllm`, `ormastes/simple-erp`, `ormastes/simple-payment`, `ormastes/simple-restaurant`, `ormastes/simple.nvim`). Transfer via `simple tracking migrate-repo --mode=<plan|export|supersede> --donor=<dir> --dest=<dir> --dest-repo=<owner/repo> [--dest-sha=<40-hex>] [--bugs=...] [--todos=...] [--features=...] [--date=YYYY-MM-DD] [--dry-run]` (`plan` -> `export` -> merge satellite PR -> capture 40-hex SHA -> `supersede` -> reseal -> receipt -> run `check-sdn-crc32-sealed.shs`, `check-sdn-row-shape.shs`, `check-tracking-db-unique-ids.shs`, `check-bug-close-evidence.shs`, `check-bug-status-consistency.shs`, `bug-db-shard.shs check`), leaving `closed` + `*_disposition=superseded` tombstones pointing to the destination repo's immutable 40-hex GitHub blob URL (plus `external_system=github`, `external_id=<dest_repo>:<id>`, `external_url` on `feature_db.sdn`).
+
 When a workflow or tool contract changes, update the matching `doc/07_guide`,
 `doc/06_spec`, `.codex/skills/`, `.agents/skills/`, `.claude/skills/`,
 `.claude/agents/spipe/`, and `.gemini/commands/` instructions before handoff. Treat stale process docs
@@ -1057,7 +1063,9 @@ For SPipe LLM-backed app/server work, use the fine-tune registry commands under
 `.spipe/llm-finetune-process/`. If an artifact exists but misses its target eval,
 record the failed eval, create or link the retry attempt, and file remaining
 retry/verification/safety/deployment work in `doc/08_tracking/todo/todo_db.sdn`
-and `doc/08_tracking/feature/` before reporting the handoff state.
+(resealing its `.xxh3_*.csm` sidecar; never renumber/delete IDs) and
+`doc/08_tracking/feature/feature_db.sdn` (or the canonical satellite repo's
+`doc/08_tracking/` for product-only items) before reporting the handoff state.
 
 ## Reference: SimpleOS LLVM/Clang toolchain
 

@@ -1,0 +1,36 @@
+# @cover src/lib/common/video/avc_headers.spl
+
+use std.spec.{describe, it, expect}
+use std.common.video.avc_headers.{
+    AvcHeaderError, avc_read_baseline_sps_prefix, avc_read_slice_header_prefix
+}
+
+describe "AVC parameter set and slice header prefixes":
+    it "reads a baseline SPS index, constraint flags and level":
+        val prefix = avc_read_baseline_sps_prefix([66u8, 0xc0u8, 30u8, 0x40u8]).unwrap()
+        expect(prefix.id.value).to_equal(1)
+        expect(prefix.constraints.bits).to_equal(192)
+        expect(prefix.level.value).to_equal(30)
+        expect(prefix.next_bit.value).to_equal(27)
+
+    it "ignores the reserved SPS bits":
+        val prefix = avc_read_baseline_sps_prefix([66u8, 0xc3u8, 30u8, 0x40u8]).unwrap()
+        expect(prefix.constraints.bits).to_equal(192)
+        expect(prefix.id.value).to_equal(1)
+
+    it "rejects other profiles, out-of-range SPS IDs and truncated prefixes":
+        expect(avc_read_baseline_sps_prefix([100u8, 0u8, 30u8, 0x80u8])).to_equal(Err(AvcHeaderError.UnsupportedProfile))
+        expect(avc_read_baseline_sps_prefix([66u8, 0u8, 30u8, 0x04u8, 0x20u8])).to_equal(Err(AvcHeaderError.InvalidSequenceParameterSetId))
+        expect(avc_read_baseline_sps_prefix([66u8, 0u8])).to_equal(Err(AvcHeaderError.TruncatedSequenceParameterSet))
+
+    it "reads the first macroblock address, coded slice type and PPS ID in order":
+        # Binary 1 | 011 | 00100 encodes 0, 2, 3.
+        val prefix = avc_read_slice_header_prefix([0xb2u8, 0u8]).unwrap()
+        expect(prefix.first_macroblock.value).to_equal(0)
+        expect(prefix.slice_type.value).to_equal(2)
+        expect(prefix.picture_parameter_set.value).to_equal(3)
+        expect(prefix.next_bit.value).to_equal(9)
+
+    it "rejects illegal slice types and an incomplete PPS ID":
+        expect(avc_read_slice_header_prefix([0x8bu8])).to_equal(Err(AvcHeaderError.InvalidSliceType))
+        expect(avc_read_slice_header_prefix([0xb2u8]).is_err()).to_equal(true)

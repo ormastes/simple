@@ -82,3 +82,32 @@ before enabling Windows external SSH paths.
   exact idempotent pending records, changed-pin refusals and transport/store
   cleanup ownership. Qualify the actual authenticated SSH send/receive path;
   authored callback code is not successful live-exchange evidence.
+
+## 2026-12-22 — first live Linux run of the retained store (Rust seed, diagnostic)
+
+Host `thor` (Linux aarch64), seed sha256 `ff153e6b44e2671e6d658796214e49bc480986dabc777b7d80d3321064e531d4`. The Linux store is
+implemented; `identity-store-host-unsupported` is only its non-Linux arm.
+Fixtures were disposable directories under a 0700 parent in the user's home
+(every ancestor owned by the user or root, no group/other write), removed after
+the run. The store root and its `journal` were created 0700 beforehand.
+
+| Spec | Result |
+|---|---|
+| `host_identity_store_profile_locator_v1_spec` | 3/3 PASS |
+| `host_identity_store_v1_spec`, unsafe ancestry and unsafe leaf examples (run alone) | 2/2 PASS |
+| `host_identity_store_v1_spec`, persist without replace | FAIL on the seed: no ABI contract for `fchmod` (`host_identity_store_linux_v1.spl:525`) |
+| `host_identity_v1_spec`, `_store_text`, `_store_leaf`, `_store_secret_wipe` | 27/27, 2/2, 2/2, 3/3 PASS |
+
+The seed interpreter dispatches a fixed libc list
+(`src/compiler_rust/compiler/src/interpreter_extern/posix_abi.rs`,
+`LINUX_NAMES`) that lacks `mkdirat`, `fchmod`, `linkat` and `unlinkat`, all
+used by the store. So publication, no-replace and first-time root creation
+cannot run on the seed. That stop happens while the store gate is held, so the
+next example in the same process waits forever; run the spec with a timeout.
+
+Next for Linux: add those four names to the seed list or use an admitted
+self-hosted binary, then run the whole spec. Fixture variables:
+`SIMPLE_HOST_IDENTITY_FIXTURE_ROOT`, `_FIXTURE_PUBLIC_LINE`, `_UNSAFE_ROOT`
+(below a mode 0777 directory), `_UNSAFE_LEAF_ROOT` (`journal/b*64.key` is a
+symlink), `_PROFILE_LOCATOR_ROOT`/`_LEAF` (`journal/<sha256>.profile`) and
+`_PROFILE_UNSAFE_ROOT` (`journal/b*64.profile` is a symlink).

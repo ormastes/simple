@@ -65,6 +65,7 @@ function table(theme, overrides) {
   row("Secondary text on chrome under top sheen", 4.5, s => ratio(c("--ui-dim-on-shell"), over(sheen, P(s))));
   row("Label on chrome under top sheen", 4.5, s => ratio(c("--ui-fg"), over(sheen, P(s))));
   row("Label on secondary well", 4.5, on("--ui-fg", s => s.well2));
+  row("Tab label, hovered, on its tray", 4.5, on("--ui-fg", st("--ui-tab-hover", s => s.well2)));
   const SH = s => over(sheen, s.shell);
   row("Control label, rest, on chrome under sheen", 4.5, on("--ui-fg", st("--ui-control-background", SH)));
   row("Control label, hover, on chrome under sheen", 4.5, on("--ui-fg", st("--ui-control-hover-background", SH)));

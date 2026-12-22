@@ -12,6 +12,28 @@ an authenticated release provider. The manifest binds the archive length
 and digest checked before extraction. Local archive and manifest inputs
 can be used without a network connection.
 
+To fetch the SDK of every platform, use `--platform=all`:
+
+```text
+spm install sdk --channel=rc --platform=all --cache-dir=/srv/simple-sdk
+```
+
+`spm sdk install --platform=all` and
+`spm simple install --profile=sdk --platform=all` are equivalent. Each archive
+passes the same length, SHA-256, tar listing and inventory checks as an install
+and is kept at `<cache-dir>/<release tag>/<asset name>`. Nothing is installed,
+so the active SDK is unchanged; a later install with the same `--cache-dir`
+reuses the archive for its platform. Supported platforms that the release does
+not publish are listed under `Not downloaded` with their manifest state. The
+command stops and exits 1 at the first published platform that fails a check,
+keeping the archives already verified, and also exits 1 if the release
+publishes no SDK. `--dry-run` shows the plan. `--abi`, `--archive` and
+`--install-dir` are refused with `--platform=all`.
+
+An install with `--platform=<other platform>` does activate that platform's
+SDK, replacing the one in the install directory. Pass a separate
+`--install-dir` when installing for another machine.
+
 ## Registry implementation status
 
 The current contract is [Simple Registry, Package Manager, and Release

@@ -77,5 +77,12 @@ research
 - About 30 GPU facade functions have no definition at link time. 16 of them (6 CUDA, 10 oneAPI) need a typed review that two audits demand; asked the user, not answered. Test builds use a local, uncommitted trap patch, and their results must say so.
 - SimpleOS: the call-arity errors are fixed on release (9462d433ff1). Seed and kernel rebuild is running, build only. More boots still need the user.
 - No renderer pixel result from a native build yet.
-
 - Theme lane, third pass (2026-12-22): plates by default inside shells, glass dark steps, soft edge light instead of the streak, toggle hover and press, scrim as a layer under the dialog, natural button width, colour scheme, six more glyphs. Tools in `tools/theme-four-config/`: compose.js, contrast_sweep.js, frames.js, sync_static_tokens.js. Details: design brief section 17.8.
+
+### 2026-12-22 18:05 - integration and window manager plan
+
+- theme-pro eaa525f3d3a19 holds the current themes and the bridge and motion fixes; pushed, 17 blocking gates passed. All nine Electron test files pass on it (66 tests in Electron 42.5.0).
+- Known limit for the first host window manager build: hover, press and focus states jump instead of fade. The compositor adds the theme CSS when it paints, so the page session never sees the transition rules. Follow-up design: hosted_wm_session_owned_page_frame.md on the hostwm branch (the session owns the themed page).
+- The earlier native host window manager spec run (13 of 13) lost its logs and must be repeated before it counts.
+- RW-8: glass 16/16 and memo 12/12 native; exact against the safe version. CPU frame at 1024x720 glass: 12-13 ms with a still backdrop, 199-242 ms with a changing one. Not yet run inside the real renderer.
+- RW-4: linear() 10/10 native. RW-5: coverage 31/32, one curved-edge pixel under investigation with the limit kept at 1. RW-2/3: value tests 13/14, last fix rebuilding.

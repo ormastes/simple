@@ -1,0 +1,47 @@
+"""
+## Purpose and audience
+The compiler honours `SIMPLE_MCDC_OWNER_BYTES` and `SIMPLE_MCDC_GLOBAL_BYTES`.
+The recorder inside a native spec must use the same sizes, or a long spec drops
+evaluations. Audience: maintainers of native MC/DC runs.
+"""
+# @manual_section: mcdc-recorder-size
+use std.spec.{describe, it, expect, step}
+use std.common.mcdc.model.{McdcEvaluation, McdcMode, mcdc_default_policy}
+use app.test_runner.nogc_sync_mut.test_runner_mcdc_runtime.{test_runner_mcdc_distinct_evaluations, test_runner_mcdc_sized_policy}
+
+fn evaluation(decision: i64, sequence: i64, outcome: bool, true_mask: i64) -> McdcEvaluation:
+    McdcEvaluation(decision_id: decision, owner_id: 1, sequence: sequence, outcome: outcome,
+        evaluated_mask0: 3, evaluated_mask1: 0, evaluated_mask2: 0, evaluated_mask3: 0,
+        true_mask0: true_mask, true_mask1: 0, true_mask2: 0, true_mask3: 0,
+        masked_mask0: 0, masked_mask1: 0, masked_mask2: 0, masked_mask3: 0)
+
+describe "MC/DC recorder size":
+    it "uses the requested recorder sizes":
+        # @req REQ-MCDC-RECORDER-001
+        # @capture(action_trace): sizes after applying the settings
+        step("Apply both settings to the default policy")
+        val base = mcdc_default_policy(McdcMode.StaticOn)
+        val sized = test_runner_mcdc_sized_policy(base, "8388608", "134217728")
+        expect(sized.owner_bytes).to_equal(8388608)  # oracle: requested owner size
+        expect(sized.global_bytes).to_equal(134217728)  # oracle: requested global size
+
+    it "keeps the defaults for unset or invalid sizes":
+        # @req REQ-MCDC-RECORDER-002
+        # @capture(action_trace): sizes after unusable settings
+        step("Apply empty, malformed and too small settings")
+        val base = mcdc_default_policy(McdcMode.StaticOn)
+        for unusable in ["", "abc", "0", "-5"]:
+            val sized = test_runner_mcdc_sized_policy(base, unusable, unusable)
+            expect(sized.owner_bytes).to_equal(base.owner_bytes)
+            expect(sized.global_bytes).to_equal(base.global_bytes)
+
+    it "keeps the first of each repeated condition vector":
+        # @req REQ-MCDC-RECORDER-003
+        # @capture(action_trace): evaluations left after removing repeats
+        step("Filter a loop's repeats mixed with distinct vectors")
+        val kept = test_runner_mcdc_distinct_evaluations([
+            evaluation(7, 1, true, 3), evaluation(7, 2, true, 3), evaluation(7, 3, false, 1),
+            evaluation(8, 4, true, 3), evaluation(7, 5, true, 3), evaluation(7, 6, false, 2)])
+        var sequences = ""
+        for row in kept: sequences = sequences + "{row.sequence} "
+        expect(sequences).to_equal("1 3 4 6 ")
