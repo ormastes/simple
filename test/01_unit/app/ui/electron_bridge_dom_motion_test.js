@@ -496,6 +496,25 @@ test('a glass retarget cannot overshoot, whatever speed it enters with', () => {
   }
 });
 
+test('a glass retarget is symmetric, also onto its current position', () => {
+  const spec = { curve: 'glass-move', duration: 160 };
+  for (const v0 of [800, -800]) {
+    for (let t = 0; t <= 600; t += 4) {
+      assert(Math.abs(motion.trackAt(spec, 100, 100, v0, t).value - 100) < 1e-9, `v0=${v0} leaves the target at ${t}`);
+      // Mirrored start, target and speed give the mirrored path.
+      for (const from of [0, 60, 100, 100.4, 180]) {
+        const a = motion.trackAt(spec, from, 100, v0, t).value - 100;
+        const b = motion.trackAt(spec, 200 - from, 100, -v0, t).value - 100;
+        assert(Math.abs(a + b) < 1e-9, `from ${from}, v0=${v0} at ${t}: ${a} and ${b}`);
+      }
+    }
+  }
+});
+
+test('whole pixels round half away from zero', () => {
+  assert.deepStrictEqual([0.4, 0.5, 1.7, 2.5, -0.5, -1.4, -1.5].map(motion.quant.px).map(v => v + 0), [0, 1, 2, 3, -1, -1, -2]);
+});
+
 function rootHarness(attrs, reducedMedia) {
   const h = { time: 0, frames: [] };
   h.runtime = motion.createMotionRuntime({
