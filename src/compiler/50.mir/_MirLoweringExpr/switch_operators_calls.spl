@@ -9976,6 +9976,61 @@ impl MirLowering:
             return true
         false
 
+    me remember_erased_scalar_call_result(result: LocalId, callee: SymbolId, args: [HirCallArg], call_param_types: [HirType], source_locals: Dict<i64, i64>):
+        """A bare `-> T` result whose binder this call binds to one integer,
+        float or bool type (`fn idt<T>(v: T) -> T` called as `idt(n)`): record
+        that type for the result local. The word stays tagged and the local
+        stays `T`-typed, so every consumer that already decodes it is
+        unchanged; `decode_erased_binop_operands` reads the record when BOTH
+        operands are such results (`idt(a) + idt(b)` added the two boxes:
+        native_generic_result_pair_arithmetic_on_tagged_words_2026-12-22).
+        Every positional argument in a bare `T` slot of that binder must
+        carry the same scalar type; any other evidence records nothing."""
+        var binder = ""
+        if val return_hir = self.resolved_call_hir_return_type(callee):
+            match return_hir.kind:
+                case HirTypeKind.TypeParam(return_binder, _): binder = return_binder
+                case _: ()
+        if binder == "": return
+        var bound: HirType? = None
+        var index = 0
+        while index < args.len() and index < call_param_types.len():
+            val call_arg: HirCallArg = args[index]
+            val declared_param: HirType = call_param_types[index]
+            var binds = false
+            match declared_param.kind:
+                case HirTypeKind.TypeParam(param_binder, _): binds = param_binder == binder
+                case _: ()
+            if binds:
+                if call_arg.has_name: return
+                if not source_locals.contains(index): return
+                val arg_local = LocalId(id: source_locals[index])
+                var found: HirType? = None
+                if self.erased_scalar_result_types.contains(arg_local.id):
+                    # `idt(idt(n))`: the inner result is still `T`-typed.
+                    found = Some(self.erased_scalar_result_types[arg_local.id])
+                else:
+                    var actual = self.construct_field_source_hir_type(call_arg.value, arg_local, call_arg.value.span)
+                    match actual.kind:
+                        case HirTypeKind.Error | HirTypeKind.Infer(_, _):
+                            actual = self.arithmetic_result_hir_type(call_arg.value, arg_local) ?? actual
+                        case _: ()
+                    found = self.erased_scalar_hir_type_v1(actual)
+                if found == None: return
+                val scalar: HirType = found.unwrap()
+                if val prior = bound:
+                    if not hir_types_equal(prior, scalar): return
+                else:
+                    bound = Some(scalar)
+            index = index + 1
+        if val scalar_type = bound:
+            self.erased_scalar_result_types[result.id] = scalar_type
+
+    fn erased_scalar_hir_type_v1(ty: HirType) -> HirType?:
+        match ty.kind:
+            case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool: Some(ty)
+            case _: None
+
     fn erased_result_dict_of_v1(arg_type: HirType?, element_binder: bool) -> HirType?:
         """The Dict an argument type binds: itself, or its element when the
         declared parameter is `[T]`. None for any other shape."""
@@ -12773,6 +12828,7 @@ impl MirLowering:
             result = self.extern_runtime_tuple_array_to_native(result, direct_symbol)
             self.remember_call_hir_return(result, direct_symbol)
             self.infer_erased_call_result_records(result, direct_symbol, source_call_args, source_call_types, source_arg_operands, arg_source_locals)
+            self.remember_erased_scalar_call_result(result, direct_symbol, source_call_args, source_call_types, arg_source_locals)
             if stamped_struct_name != "" and not self.struct_value_syms.contains(result.id):
                 self.struct_value_syms[result.id] = stamped_struct_name
             if stamped_return != None:

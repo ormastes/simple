@@ -1343,7 +1343,7 @@ RuntimeValue rt_platform_name(void) {
 }
 
 
-/* ---- rt_method_not_found / rt_contains / rt_unwrap_or_self ---- */
+/* ---- rt_method_not_found / rt_contains ---- */
 
 RuntimeValue rt_method_not_found(RuntimeValue name) {
     serial_puts("FATAL: method not found: ");
@@ -1382,19 +1382,6 @@ RuntimeValue rt_contains(RuntimeValue haystack, RuntimeValue needle) {
         }
     }
     return 0;
-}
-
-RuntimeValue rt_unwrap_or_self(RuntimeValue val) {
-    if (IS_NIL(val)) return NIL_VALUE;
-    /* If it's an enum (Optional), unwrap payload */
-    if (IS_HEAP(val)) {
-        HeapHeader *h = (HeapHeader *)DECODE_PTR(val);
-        if (h && h->type == HEAP_ENUM) {
-            RuntimeEnum *e = (RuntimeEnum *)h;
-            if (!IS_NIL(e->payload)) return e->payload;
-        }
-    }
-    return val;
 }
 
 RuntimeValue rt_range(RuntimeValue start, RuntimeValue end) {
