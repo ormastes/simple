@@ -1,0 +1,181 @@
+# @cover src/compiler/20.hir/hir_lowering/statements.spl
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @cover src/compiler/70.backend/backend/interpreter_calls.spl
+# @req REQ-SSPEC-UNIT
+"""
+# A function declared inside a function can call itself
+
+Reproducer and prevention for
+`selfhosted_nested_fn_self_call_unresolved_2026-12-22`: `fn NAME(...)` in
+statement position is a `val` binding of a lambda, and the name was not in scope
+in the lambda body.
+
+Every program runs twice: on the HIR interpreter, and as LLVM IR built with
+clang and run. The native run links a C stand-in for the closure and float-box
+runtime functions, so it checks the generated code and not the shipped runtime.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_write, dir_create_all, cwd_process, process_run_timeout}
+use compiler.common.config.{Logger}
+use compiler.core.ast.{ast_reset}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.types.type_infer.*
+use compiler.types.type_infer_types.{HmInferContext}
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir_opt.mod.{optimize_module, OptLevel}
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.backend.llvm_capability.{find_clang_portable}
+
+val CLOSURE_C = "#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n" +
+    "typedef struct \{ int64_t magic, fn, cap[16]; \} C;\n" +
+    "static C pool[64]; static int used;\n" +
+    "int64_t rt_closure_new(int64_t fn, int64_t n) \{ if (used == 64 || n > 16) abort(); pool[used].fn = fn; return (int64_t)&pool[used++]; \}\n" +
+    "int64_t rt_closure_func_ptr(int64_t c) \{ return c >= (int64_t)pool && c < (int64_t)(pool + 64) ? ((C*)c)->fn : 0; \}\n" +
+    "int64_t rt_closure_set_capture(int64_t c, int64_t i, int64_t v) \{ ((C*)c)->cap[i] = v; return 1; \}\n" +
+    "int64_t rt_closure_get_capture(int64_t c, int64_t i) \{ if (!rt_closure_func_ptr(c)) abort(); return ((C*)c)->cap[i]; \}\n" +
+    "int64_t rt_value_float(double v) \{ double* p = malloc(8); *p = v; return (int64_t)p; \}\n" +
+    "double rt_value_as_float(int64_t v) \{ return *(double*)v; \}\n"
+
+fn nfs_hir_errors(source: text) -> text:
+    val ast = parse_full_frontend(source, "nfs.spl", "nfs", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("nfs.spl")
+    val hir = hir_lowering.lower_module(ast)
+    var out = ""
+    for error in hir_lowering.errors:
+        out = out + error.message + "\n"
+    out
+
+fn nfs_interpret(source: text) -> text:
+    val errors = nfs_hir_errors(source)
+    if errors != "":
+        return "hir: " + errors
+    val ast = parse_full_frontend(source, "nfs.spl", "nfs", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("nfs.spl")
+    val hir = hir_lowering.lower_module(ast)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.Int(n))): n.to_text()
+        case Ok(_): "other"
+        case Err(e): "error: " + e.message
+
+fn nfs_native(source: text, name: text) -> text:
+    """Exit-checked stdout of the clang-built program, or the first error."""
+    val ast = parse_full_frontend(source, name + ".spl", name, Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(name + ".spl")
+    val hir = hir_lowering.lower_module(ast)
+    for error in hir_lowering.errors:
+        return "hir: " + error.message
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val mir = optimize_module(mir_lowering.lower_module(hir), OptLevel.NoOpt)
+    for error in mir_lowering.errors:
+        return "mir: " + error.message
+    var llvm = MirToLlvm.create(name, CodegenTarget.Host, None)
+    var ir = llvm.translate_module(mir)
+    if llvm.codegen_errors.len() > 0:
+        return "llvm: " + llvm.codegen_errors[0]
+    val dir = cwd_process() + "/build/test/nested_fn_self_call"
+    expect(dir_create_all(dir)).to_equal(true)
+    val base = dir + "/" + name
+    val entry = CLOSURE_C + "extern int64_t answer(void) __asm__(\"" + name + ".answer\");\n" +
+        "int main(void) \{ printf(\"%lld\", (long long)answer()); return 0; \}\n"
+    expect(file_write(base + ".ll", ir)).to_equal(true)
+    expect(file_write(base + ".c", entry)).to_equal(true)
+    val clang = find_clang_portable()
+    expect(clang == "").to_equal(false)
+    val (_, cerr, crc) = process_run_timeout(clang, ["-O1", "-Wno-override-module", base + ".ll", base + ".c", "-o", base + ".exe"], 120000)
+    if crc != 0:
+        return "clang: " + cerr
+    val (out, err, rc) = process_run_timeout(base + ".exe", [], 60000)
+    if rc != 0: "exit " + rc.to_text() + err else: out
+
+fn nfs_type_errors(source: text) -> i64:
+    ast_reset()
+    val ast = parse_full_frontend(source, "nfs.spl", "nfs", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("nfs.spl")
+    val hir = hir_lowering.lower_module(ast)
+    expect(hir_lowering.errors.len()).to_equal(0)
+    var inference = HmInferContext.with_builtins()
+    inference.infer_module(hir)
+    inference.errors.len()
+
+fn nfs_both(name: text, helpers: text, body: text) -> text:
+    val interpreted = nfs_interpret(helpers + "fn main() -> i64:\n" + body)
+    val native = nfs_native(helpers + "pub fn answer() -> i64:\n" + body, name)
+    interpreted + " | " + native
+
+describe "nested function self-calls":
+    it "recurses without captures":
+        expect(nfs_both("nfs_fact", "", "    fn fact(n: i64) -> i64:\n        if n <= 1:\n            return 1\n        n * fact(n - 1)\n    fact(5)\n")).to_equal("120 | 120")
+
+    it "keeps the captured values at every depth":
+        step("both captures are frozen when the function is declared")
+        val body = "    var base = 7\n    val scale = 10\n" +
+            "    fn total(n: i64) -> i64:\n        if n <= 0:\n            return base\n        n * scale + total(n - 1)\n" +
+            "    base = 1000\n    total(4)\n"
+        expect(nfs_both("nfs_capture", "", body)).to_equal("107 | 107")
+
+    it "passes its own name as a value":
+        val helper = "fn apply(f: fn(i64) -> i64, x: i64) -> i64:\n    f(x)\n"
+        val plain = "    fn down(n: i64) -> i64:\n        if n <= 0:\n            return 3\n        1 + apply(down, n - 1)\n    down(4)\n"
+        expect(nfs_both("nfs_value", helper, plain)).to_equal("7 | 7")
+        val capturing = "    val k = 50\n    fn down(n: i64) -> i64:\n        if n <= 0:\n            return k\n        1 + apply(down, n - 1)\n    apply(down, 4)\n"
+        expect(nfs_both("nfs_value_capture", helper, capturing)).to_equal("54 | 54")
+
+    it "recurses through a lambda in its body":
+        val helper = "fn apply(f: fn(i64) -> i64, x: i64) -> i64:\n    f(x)\n"
+        val body = "    val k = 5\n    fn walk(n: i64) -> i64:\n        if n <= 0:\n            return k\n        apply(\\m: walk(m) + 1, n - 1)\n    walk(3)\n"
+        expect(nfs_both("nfs_inner_lambda", helper, body)).to_equal("8 | 8")
+
+    it "supports me NAME, with its declared return type":
+        val body = "    me even(n: i64) -> bool:\n        if n < 0:\n            return false\n        if n == 0:\n            return true\n        even(n - 2)\n" +
+            "    me sum(n: i64) -> i64:\n        if n <= 0:\n            return 0\n        n + sum(n - 1)\n" +
+            "    if even(6) and not even(7):\n        return sum(4)\n    0 - 1\n"
+        expect(nfs_both("nfs_me", "", body)).to_equal("10 | 10")
+
+    it "wins over a module function of the same name":
+        val helper = "fn count(n: i64) -> i64:\n    1000\n"
+        val body = "    fn count(n: i64) -> i64:\n        if n <= 0:\n            return 0\n        1 + count(n - 1)\n    count(3)\n"
+        expect(nfs_both("nfs_shadow_module", helper, body)).to_equal("3 | 3")
+
+    it "wins over an outer nested function of the same name":
+        val body = "    fn step(n: i64) -> i64:\n        fn step(m: i64) -> i64:\n            if m <= 0:\n                return 0\n            2 + step(m - 1)\n        if n <= 0:\n            return 100\n        step(n)\n" +
+            "    step(3)\n"
+        expect(nfs_both("nfs_shadow_nested", "", body)).to_equal("6 | 6")
+
+    it "recurses twice in one expression":
+        val body = "    val one = 1\n    fn fib(n: i64) -> i64:\n        if n < 2:\n            return n * one\n        fib(n - 1) + fib(n - 2)\n    fib(10)\n"
+        expect(nfs_both("nfs_fib", "", body)).to_equal("55 | 55")
+
+    it "keeps a captured f64":
+        val body = "    val k = 2.25\n    fn rise(n: i64) -> f64:\n        if n <= 0:\n            return k\n        1.0 + rise(n - 1)\n    (rise(5) * 100.0) as i64\n"
+        expect(nfs_both("nfs_f64", "", body)).to_equal("725 | 725")
+
+    it "types the self-call with the declared signature":
+        val head = "fn main() -> i64:\n    val k = 1\n    fn down(n: i64) -> i64:\n        if n <= 0:\n            return k\n"
+        expect(nfs_type_errors(head + "        down(n - 1)\n    down(3)\n")).to_equal(0)
+        expect(nfs_type_errors(head + "        down(\"x\")\n    down(3)\n") > 0).to_equal(true)
+
+describe "names around a nested function":
+    it "leaves an ordinary lambda binding without its own name":
+        val errors = nfs_hir_errors("fn main() -> i64:\n    val f = \\x: f(x)\n    f(1)\n")
+        expect(errors).to_contain("unresolved name: f")
+
+    it "still resolves an outer function inside an ordinary lambda":
+        val helper = "fn twice(x: i64) -> i64:\n    x * 2\n"
+        expect(nfs_native(helper + "pub fn answer() -> i64:\n    val twice = \\x: twice(x) + 1\n    twice(4)\n", "nfs_lambda_outer")).to_equal("9")
+
+    it "reports a call to a nested function declared later":
+        val errors = nfs_hir_errors("fn main() -> i64:\n    fn ping(n: i64) -> i64:\n        pong(n)\n    fn pong(n: i64) -> i64:\n        ping(n)\n    ping(1)\n")
+        expect(errors).to_contain("unresolved name: pong")
+        expect(errors).to_not_contain("unresolved name: ping")

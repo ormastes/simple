@@ -47,7 +47,7 @@ use compiler.core.ast.{EXPR_BINARY, EXPR_UNARY, EXPR_CALL, EXPR_METHOD_CALL, EXP
 use compiler.core.ast.{decl_get_fields, decl_get_field_types, decl_get_field_defaults, DECL_STRUCT, expr_struct_lit, expr_array_lit, expr_ident, expr_call, expr_binary, expr_nil_lit, expr_field_access, expr_bool_lit, expr_string_lit}
 use compiler.core.ast.{expr_int_lit, expr_float_lit, DECL_ENUM}
 use compiler.core.ast.{expr_array_repeat}
-use compiler.core.ast_expr.{expr_mark_colon_block}
+use compiler.core.ast_expr.{expr_mark_colon_block, expr_mark_named_fn}
 use compiler.core.ast.{expr_if_expr, expr_for_expr, expr_while_expr, expr_match_expr}
 use compiler.core.ast.{expr_pass, expr_pass_with_msg, expr_pass_todo, expr_pass_todo_call, expr_pass_do_nothing, expr_pass_dn}
 use compiler.core.ast.{expr_unit, expr_block, expr_lambda}
@@ -1480,11 +1480,12 @@ fn parse_statement() -> i64:
             parser_advance()
             val representation_owner = representation_declaration_begin_v1("nested_callable")
             val previous_collection_owner = parser_collection_site_owner_push(me_stmt_name)
-            val me_stmt_lambda = parse_fn_lambda_after_kw()
+            val (me_stmt_lambda, me_stmt_type) = parse_fn_lambda_after_kw_typed()
+            expr_mark_named_fn(me_stmt_lambda)
             parser_collection_site_owner_restore(previous_collection_owner)
             lex_snapshot_commit(me_snap)
             representation_declaration_end_v1(representation_owner, -1, me_stmt_name)
-            return stmt_val_decl(me_stmt_name, 0, me_stmt_lambda, 0)
+            return stmt_val_decl(me_stmt_name, me_stmt_type, me_stmt_lambda, 0)
         lex_snapshot_rollback(me_snap)
         parser_tok_restore(me_tok_nums, me_tok_text)
 
@@ -1495,12 +1496,10 @@ fn parse_statement() -> i64:
     # identifier (name) here vs. `(` there (handled by parse_fn_lambda_after_kw
     # via parse_expr's primary-expr fallback below).
     # Desugars to `val NAME = fn(...): body` (a local binding of the lambda).
-    # Seed-semantics note (verified with bin/simple run on the Rust seed):
-    # named nested fns work when called normally (interpreter resolves by
-    # name; JIT/HIR lowering falls back to the interpreter for this shape),
-    # but self-recursive calls fail seed-wide ("function X not found" — the
-    # seed never pre-binds the name before evaluating the body). This
-    # desugar matches that: it supports the non-recursive case only.
+    # The lambda is marked, so HIR lowering puts NAME in scope in the body and
+    # the function can call itself, as on the seed interpreter (the seed JIT
+    # declines the shape and falls back to it). `val NAME = \x: ...` stays
+    # unmarked: its own name is not in scope in its initializer.
     if kind == TOK_KW_FN:
         val representation_owner = representation_declaration_begin_v1("nested_callable")
         parser_advance()  # consume fn
@@ -1510,6 +1509,7 @@ fn parse_statement() -> i64:
             parser_advance()  # consume name
             val previous_collection_owner = parser_collection_site_owner_push(nested_fn_name)
             val (nested_lambda, nested_fn_type) = parse_fn_lambda_after_kw_typed()
+            expr_mark_named_fn(nested_lambda)
             parser_collection_site_owner_restore(previous_collection_owner)
             representation_declaration_end_v1(representation_owner, -1, nested_fn_name)
             return stmt_val_decl(nested_fn_name, nested_fn_type, nested_lambda, 0)
