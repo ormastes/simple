@@ -1,0 +1,137 @@
+# @cover src/lib/gc_async_mut/web/browser_session_runtime.spl
+# @cover src/lib/gc_async_mut/gpu/browser_engine/script/layout_readback.spl
+"""
+## Purpose and audience
+A running CSS transition must be visible in the pixels of
+`BrowserSession.render_to_pixels` and `render`, not only in getComputedStyle.
+Readers: web platform maintainers changing the animation clock or the render path.
+## Operator workflow
+bin/simple test test/01_unit/browser_engine/css_transition_pixels_spec.spl
+## Compatibility and limitations
+Time is virtual. The opacities are chosen so that red over white gives whole
+numbers: 1, 0.8 and 0.6 leave 0, 51 and 102 in the green channel.
+"""
+use std.spec
+use std.gc_async_mut.web.browser_session.{BrowserSession}
+use std.gc_async_mut.web.browser_session_runtime.*
+use std.gc_async_mut.web.browser_session_loading.*
+use std.js.types.js_types.{JsValue}
+
+val TP_W: i32 = 64
+val TP_H: i32 = 48
+val TP_BOX_PIXEL: i64 = 10 * 64 + 10
+
+val TP_OPACITY_PAGE = r"<style>html,body{margin:0;background:#ffffff} #b{width:32px;height:32px;background-color:#ff0000;opacity:1;transition:opacity 200ms linear}</style><div id='b'></div><p id='other'></p>"
+val TP_STATIC_PAGE = r"<style>html,body{margin:0;background:#ffffff} #b{width:32px;height:32px;background-color:#ff0000;opacity:0.8}</style><div id='b'></div><p id='other'></p>"
+val TP_COLOR_PAGE = r"<style>html,body{margin:0;background:#ffffff} #b{width:60px;height:40px;font-size:32px;line-height:40px;color:#ff0000;transition:color 200ms linear}</style><div id='b'>MM</div>"
+
+fn tp_open(html: text, epoch_ms: i64) -> BrowserSession:
+    var session = BrowserSession.new()
+    if epoch_ms > 0:
+        val _ = session.advance_time(epoch_ms)
+    if val Err(e) = session.open_html("https://fx.test/index.html", html):
+        fail("page did not load: {e}")
+    session
+
+fn tp_eval(mut session: BrowserSession, script: text) -> text:
+    match session.eval_script(script):
+        Ok(JsValue.String(s)): s
+        Ok(JsValue.Number(n)): "{n}"
+        Ok(_): "[other]"
+        Err(e): "Error: {e}"
+
+fn tp_frame(mut session: BrowserSession) -> [u32]:
+    val pixels = session.render_to_pixels(TP_W, TP_H).pixel_data
+    expect(pixels.len()).to_equal(TP_W * TP_H)
+    pixels
+
+fn tp_green(pixels: [u32]) -> i64:
+    if pixels.len().to_i64() <= TP_BOX_PIXEL:
+        return -1
+    ((pixels[TP_BOX_PIXEL] >> 8) & 255u32).to_i64()
+
+fn tp_differing(a: [u32], b: [u32]) -> i64:
+    if a.len() != b.len():
+        return -1
+    var count: i64 = 0
+    var i = 0
+    while i < a.len():
+        if a[i] != b[i]:
+            count = count + 1
+        i = i + 1
+    count
+
+# Pixels whose red channel is clearly darker than the white page or red glyph.
+fn tp_not_red(pixels: [u32]) -> i64:
+    var count: i64 = 0
+    for p in pixels:
+        if ((p >> 16) & 255u32).to_i64() < 200:
+            count = count + 1
+    count
+
+describe "CSS transitions in rendered pixels":
+    it "paints an opacity transition at the start, the middle and the end":
+        step("Fade a red box from opacity 1 to 0.6 over 200 ms")
+        var s = tp_open(TP_OPACITY_PAGE, 0)
+        expect(tp_green(tp_frame(s))).to_equal(0)
+        val _ = tp_eval(s, r"var b=document.getElementById('b'); getComputedStyle(b).opacity; b.style.opacity='0.6'; 'x'")
+        expect(tp_green(tp_frame(s))).to_equal(0)
+        val _1 = s.advance_time(100)
+        expect(tp_green(tp_frame(s))).to_equal(51)
+        val _2 = s.advance_time(200)
+        expect(tp_green(tp_frame(s))).to_equal(102)
+
+    it "negative control: jumps to the end value when the transition list is emptied":
+        var s = tp_open(TP_OPACITY_PAGE, 0)
+        val _ = tp_eval(s, r"var b=document.getElementById('b'); getComputedStyle(b).opacity; b.style.opacity='0.6'; 'x'")
+        s.css_transitions = []
+        val first = tp_frame(s)
+        expect(tp_green(first)).to_equal(102)
+        val _1 = s.advance_time(100)
+        expect(tp_differing(first, tp_frame(s))).to_equal(0)
+        val _2 = s.advance_time(200)
+        expect(tp_differing(first, tp_frame(s))).to_equal(0)
+
+    it "paints the same values through render":
+        var s = tp_open(TP_OPACITY_PAGE, 0)
+        val _ = tp_eval(s, r"var b=document.getElementById('b'); getComputedStyle(b).opacity; b.style.opacity='0.6'; 'x'")
+        val _1 = s.advance_time(100)
+        val pixels = s.render(TP_W, TP_H).pixel_data
+        expect(pixels.len()).to_equal(TP_W * TP_H)
+        expect(tp_green(pixels)).to_equal(51)
+
+    it "uses the session clock when the page opened later than time zero":
+        var s = tp_open(TP_OPACITY_PAGE, 1000)
+        val _ = tp_eval(s, r"var b=document.getElementById('b'); getComputedStyle(b).opacity; b.style.opacity='0.6'; 'x'")
+        val _1 = s.advance_time(1100)
+        expect(tp_green(tp_frame(s))).to_equal(51)
+
+    it "keeps target and end time when an unrelated element is restyled halfway":
+        step("Restyle another element at 100 ms; the fade still ends at 200 ms with 0.6")
+        var s = tp_open(TP_OPACITY_PAGE, 0)
+        val _ = tp_eval(s, r"var b=document.getElementById('b'); getComputedStyle(b).opacity; b.style.opacity='0.6'; 'x'")
+        val _1 = s.advance_time(100)
+        val _2 = tp_eval(s, r"document.getElementById('other').style.color='#00ff00'; 'x'")
+        val _3 = s.advance_time(150)
+        expect(tp_eval(s, r"getComputedStyle(b).opacity")).to_equal("0.7")
+        val _4 = s.advance_time(200)
+        expect(tp_eval(s, r"getComputedStyle(b).opacity")).to_equal("0.6")
+
+    it "recolours the glyphs of inherited text during a color transition":
+        step("Red text turns black; dark pixels appear only after the change has progressed")
+        var s = tp_open(TP_COLOR_PAGE, 0)
+        val _ = tp_eval(s, r"var b=document.getElementById('b'); getComputedStyle(b).color; b.style.color='#000000'; 'x'")
+        val start = tp_frame(s)
+        expect(tp_not_red(start)).to_equal(0)
+        val _1 = s.advance_time(100)
+        val mid = tp_frame(s)
+        expect(tp_not_red(mid)).to_be_greater_than(0)
+        val _2 = s.advance_time(200)
+        expect(tp_differing(mid, tp_frame(s))).to_be_greater_than(0)
+
+    it "leaves a page without a running transition unchanged over time":
+        var s = tp_open(TP_STATIC_PAGE, 0)
+        val first = tp_frame(s)
+        expect(tp_green(first)).to_equal(51)
+        val _ = s.advance_time(100)
+        expect(tp_differing(first, tp_frame(s))).to_equal(0)

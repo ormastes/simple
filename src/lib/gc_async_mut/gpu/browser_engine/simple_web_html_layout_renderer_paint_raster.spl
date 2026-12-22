@@ -474,13 +474,31 @@ fn build_ancestor_clip_cache(nodes: [HNode], styles: [Style], bx: [i32], by: [i3
         return PaintClipCache(has_node_clips: false, default_clip: default_clip, clips: [], sources: [])
     val node_count = nodes.len()
     var clips: [ClipRect] = [default_clip; node_count]
+    val sources = clip_source_chain(nodes, styles)
+    var i = 0
+    # cpu-lane-loop-ok: single forward pass over the node list building each node's clip from its already-computed clip source (parent or containing block); this loop IS the bulk idiom that replaces a per-node ancestor walk, bound is node_count
+    while i < node_count:
+        val src = sources[i]
+        # The source's own clip, narrowed to its padding box when it clips.
+        if src >= 0:
+            var clip = clips[src]
+            val sst = styles[src]
+            if _clips_children(nodes[src], sst):
+                clip = clip_intersect(clip, bx[src] + sst.border_l, by[src] + sst.border_t, bx[src] + bw[src] - sst.border_r, by[src] + bh[src] - sst.border_b)
+            clips[i] = clip
+        i = i + 1
+    PaintClipCache(has_node_clips: true, default_clip: default_clip, clips: clips, sources: sources)
+
+# Per node, the box whose clip it inherits (`PaintClipCache.sources`).
+fn clip_source_chain(nodes: [HNode], styles: [Style]) -> [i32]:
+    val node_count = nodes.len()
     var sources: [i32] = [-1; node_count]
     # Nearest box (self included) that contains abspos descendants.
     var abs_cb: [i32] = [-1; node_count]
     # The same for fixed descendants: the nearest transformed box.
     var fixed_cb: [i32] = [-1; node_count]
     var i = 0
-    # cpu-lane-loop-ok: single forward pass over the node list building each node's clip from its already-computed clip source (parent or containing block); this loop IS the bulk idiom that replaces a per-node ancestor walk, bound is node_count
+    # cpu-lane-loop-ok: single forward pass carrying each node's containing blocks from its parent's; bound is node_count
     while i < node_count:
         val st = styles[i]
         val p = nodes[i].parent
@@ -498,15 +516,8 @@ fn build_ancestor_clip_cache(nodes: [HNode], styles: [Style], bx: [i32], by: [i3
         if style_establishes_fixed_containing_block(st):
             fixed_cb[i] = i
         sources[i] = src
-        # The source's own clip, narrowed to its padding box when it clips.
-        if src >= 0:
-            var clip = clips[src]
-            val sst = styles[src]
-            if _clips_children(nodes[src], sst):
-                clip = clip_intersect(clip, bx[src] + sst.border_l, by[src] + sst.border_t, bx[src] + bw[src] - sst.border_r, by[src] + bh[src] - sst.border_b)
-            clips[i] = clip
         i = i + 1
-    PaintClipCache(has_node_clips: true, default_clip: default_clip, clips: clips, sources: sources)
+    sources
 
 fn paint_clip_at(cache: PaintClipCache, i: i32) -> ClipRect:
     if cache.has_node_clips:

@@ -1,0 +1,619 @@
+# Applies the paint-time CSS transform (simple_web_paint_transform.spl) to the
+# Draw IR commands of transformed nodes. The commands were emitted from the
+# untransformed layout; each is moved and scaled on its own, so children,
+# text, borders and shadows all scale with their subtree.
+#
+# A whole-px translation only offsets the command. Any other matrix rewrites
+# it in device px: the integer rect is the rounded mapped rect, and a box
+# whose exact edges are off the px grid also carries them
+# (`paint-box-milli`, engine2d draw_ir_transformed_box.spl). At device scale
+# k > 1 the finished device command travels under `device-space`
+# (common/ui/draw_ir_device_scale.spl), so the device pass does not scale it
+# again.
+#
+# ponytail: text is not turned or mirrored, only placed and scaled; images and
+# gradients use rounded edges; an iframe's document is moved, not scaled.
+# Upgrade path: paint such a subtree to a surface and resample it.
+
+use common.ui.draw_ir.{
+    DrawIrCommand, DrawIrPoint, DrawIrRect, DrawIrStyleProp, DrawEdge,
+    DRAW_IR_COMMAND_RECT, DRAW_IR_COMMAND_TEXT, DRAW_IR_COMMAND_PATH,
+    draw_ir_rect_translate, draw_ir_style_prop}
+use common.ui.draw_ir_device_scale.{draw_ir_command_at_device_scale}
+use std.common.encoding.utf8.{text_codepoints}
+use std.common.math.math.{math_sqrt}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{font_milli_round_px, spaced_advances_milli}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_style.{Style}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_paint_gradients_text.{ClipRect}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_paint_primitives.{clip_intersect}
+use std.gc_async_mut.gpu.browser_engine.simple_web_paint_transform.{
+    SimpleWebPaintTransforms, SimpleWebTransformClips, simple_web_paint_transform_on, simple_web_transform_at_scale,
+    simple_web_transform_point, simple_web_transform_rect, simple_web_transform_round}
+use std.nogc_sync_mut.text_layout.font_provider.{browser_font_family_for_style}
+use std.nogc_sync_mut.text_layout.font_renderer.{browser_face_ascent_descent_milli_px, resolve_font_metrics_with_language_milli}
+
+# One axis-aligned device-px matrix, taken apart.
+class _WptMap:
+    m: [f64]
+    # Scale of the box's own x and y axis; `swap`: x is painted along y.
+    sx: f64
+    sy: f64
+    swap: bool
+
+fn _wpt_abs(v: f64) -> f64:
+    if v < 0.0: 0.0 - v else: v
+
+fn _wpt_map(m: [f64]) -> _WptMap:
+    _WptMap(m: m, sx: _wpt_abs(m[0]) + _wpt_abs(m[1]), sy: _wpt_abs(m[2]) + _wpt_abs(m[3]), swap: m[0] == 0.0 and m[1] != 0.0)
+
+# Scale of a length with no axis (a blur, a corner radius, an outline).
+fn _wpt_mean(map: _WptMap) -> f64:
+    if map.sx == map.sy: map.sx else: math_sqrt(map.sx * map.sy)
+
+fn _wpt_whole(v: f64) -> bool:
+    val d = v - (simple_web_transform_round(v) as f64)
+    d < 0.0005 and d > -0.0005
+
+fn _wpt_is_whole_move(m: [f64]) -> bool:
+    m[0] == 1.0 and m[1] == 0.0 and m[2] == 0.0 and m[3] == 1.0 and _wpt_whole(m[4]) and _wpt_whole(m[5])
+
+fn _wpt_prop(style: [DrawIrStyleProp], key: text) -> text:
+    for prop in style:  # cpu-lane-loop-ok: one command's props
+        if prop.key == key:
+            return prop.value
+    ""
+
+fn _wpt_num(value: text) -> f64:
+    if value == "": 0.0 else: value.to_i64() as f64
+
+fn _wpt_nums(value: text) -> [f64]:
+    var out: [f64] = []
+    if value != "":
+        for part in value.split(","):  # cpu-lane-loop-ok: one prop's numbers
+            out.push(part.to_i64() as f64)
+    out
+
+fn _wpt_csv(values: [f64]) -> text:
+    var out: [text] = []
+    for v in values:  # cpu-lane-loop-ok: one prop's numbers
+        out.push("{(v + 0.5).floor() as i64}")
+    out.join(",")
+
+# A scaled length in whole px; a visible one never vanishes.
+fn _wpt_len_text(value: text, scale: f64) -> text:
+    val v = _wpt_num(value)
+    val r = simple_web_transform_round(v * scale)
+    if r == 0 and v > 0.0 and scale > 0.0: "1" else: "{r}"
+
+fn _wpt_scaled_text(value: text, scale: f64) -> text:
+    "{(_wpt_num(value) * scale + 0.5).floor() as i64}"
+
+# ---- sides and corners under a turn or mirror ----
+
+# The painted side of the box's side `s`.
+fn _wpt_side(map: _WptMap, s: text) -> text:
+    val x = if s == "left": -1.0 elif s == "right": 1.0 else: 0.0
+    val y = if s == "top": -1.0 elif s == "bottom": 1.0 else: 0.0
+    val px = map.m[0] * x + map.m[2] * y
+    val py = map.m[1] * x + map.m[3] * y
+    if px < 0.0: "left" elif px > 0.0: "right" elif py < 0.0: "top" else: "bottom"
+
+fn _wpt_corner(map: _WptMap, vertical: text, horizontal: text) -> text:
+    val a = _wpt_side(map, vertical)
+    val b = _wpt_side(map, horizontal)
+    if a == "top" or a == "bottom": a + "-" + b else: b + "-" + a
+
+# "border-<side>-..." and "border-<corner>-radius" under the map.
+fn _wpt_border_key(map: _WptMap, key: text) -> text:
+    for v in ["top", "bottom"]:  # cpu-lane-loop-ok: two rows of corners
+        for h in ["left", "right"]:  # cpu-lane-loop-ok: two corners
+            if key == "border-{v}-{h}-radius":
+                return "border-" + _wpt_corner(map, v, h) + "-radius"
+    for s in ["top", "right", "bottom", "left"]:  # cpu-lane-loop-ok: four sides
+        val head = "border-{s}-"
+        if key.starts_with(head):
+            return "border-" + _wpt_side(map, s) + "-" + key.substring(head.byte_len(), key.byte_len())
+    key
+
+# A CSS gradient angle (0 = up, clockwise) under a turn or mirror.
+fn _wpt_angle(map: _WptMap, value: text) -> text:
+    val a = value.to_i64()
+    var out = a
+    if map.swap:
+        val down = map.m[1] > 0.0
+        val right = map.m[2] > 0.0
+        out = if down and not right: a + 90 elif right and not down: a - 90 elif right: 270 - a else: 90 - a
+    elif map.m[0] < 0.0 and map.m[3] < 0.0:
+        out = a + 180
+    elif map.m[0] < 0.0:
+        out = 0 - a
+    elif map.m[3] < 0.0:
+        out = 180 - a
+    "{((out % 360) + 360) % 360}"
+
+# ---- Q10 gradient geometry, relative to the command origin ----
+
+class _WptQ10:
+    map: _WptMap
+    # Old and new command origin, device px.
+    x: f64
+    y: f64
+    nx: f64
+    ny: f64
+
+fn _wpt_q10_point(q: _WptQ10, x: f64, y: f64) -> [f64]:
+    val p = simple_web_transform_point(q.map.m, q.x + x / 1024.0, q.y + y / 1024.0)
+    [(p[0] - q.nx) * 1024.0, (p[1] - q.ny) * 1024.0]
+
+# x, y, w, h; `whole` keeps the edges on whole px.
+fn _wpt_q10_rect(q: _WptQ10, x: f64, y: f64, w: f64, h: f64, whole: bool) -> [f64]:
+    val r = simple_web_transform_rect(q.map.m,
+        q.x + x / 1024.0, q.y + y / 1024.0, q.x + (x + w) / 1024.0, q.y + (y + h) / 1024.0)
+    var e = r
+    if whole:
+        e = [simple_web_transform_round(r[0]) as f64, simple_web_transform_round(r[1]) as f64,
+            simple_web_transform_round(r[2]) as f64, simple_web_transform_round(r[3]) as f64]
+    [(e[0] - q.nx) * 1024.0, (e[1] - q.ny) * 1024.0, (e[2] - e[0]) * 1024.0, (e[3] - e[1]) * 1024.0]
+
+# Radii rx, ry of an ellipse.
+fn _wpt_q10_radii(q: _WptQ10, rx: f64, ry: f64) -> [f64]:
+    if q.map.swap: [ry * q.map.sy, rx * q.map.sx] else: [rx * q.map.sx, ry * q.map.sy]
+
+fn _wpt_radial_geometry(q: _WptQ10, value: text) -> text:
+    val v = _wpt_nums(value)
+    if v.len() != 8:
+        return value
+    _wpt_csv(_wpt_q10_point(q, v[0], v[1]) + _wpt_q10_radii(q, v[2], v[3]) + _wpt_q10_rect(q, v[4], v[5], v[6], v[7], true))
+
+fn _wpt_layer_geometry(q: _WptQ10, value: text, stops: text) -> text:
+    val v = _wpt_nums(value)
+    val kinds = stops.split(";")
+    if v.len() != 4 + 4 * kinds.len():
+        return value
+    var out = _wpt_q10_rect(q, v[0], v[1], v[2], v[3], true)
+    var i = 0
+    while i < kinds.len():  # cpu-lane-loop-ok: one box's gradient layers
+        val g = 4 + 4 * i
+        out = out + _wpt_q10_point(q, v[g], v[g + 1])
+        out = out + (if kinds[i].starts_with("R"): _wpt_q10_radii(q, v[g + 2], v[g + 3]) else: _wpt_q10_point(q, v[g + 2], v[g + 3]))
+        i = i + 1
+    _wpt_csv(out)
+
+fn _wpt_layer_tiles(q: _WptQ10, value: text) -> text:
+    val v = _wpt_nums(value)
+    var out: [f64] = []
+    var i = 0
+    while i + 3 < v.len():  # cpu-lane-loop-ok: one box's gradient layers
+        out = out + _wpt_q10_rect(q, v[i], v[i + 1], v[i + 2], v[i + 3], false)
+        i = i + 4
+    _wpt_csv(out)
+
+# tl, tr, br, bl of the painted box from the box's own corner values.
+fn _wpt_corner_values(map: _WptMap, v: [f64]) -> [f64]:
+    val from = ["top-left", "top-right", "bottom-right", "bottom-left"]
+    var out = [0.0, 0.0, 0.0, 0.0]
+    var i = 0
+    while i < 4:  # cpu-lane-loop-ok: four corners
+        val name = if i == 0: _wpt_corner(map, "top", "left") elif i == 1: _wpt_corner(map, "top", "right") elif i == 2: _wpt_corner(map, "bottom", "right") else: _wpt_corner(map, "bottom", "left")
+        var j = 0
+        while j < 4:  # cpu-lane-loop-ok: four corners
+            if from[j] == name:
+                out[j] = v[i]
+            j = j + 1
+        i = i + 1
+    out
+
+# ---- style props ----
+
+fn _wpt_is_mean_length(key: text) -> bool:
+    key == "border-radius" or key == "outline-width" or key == "outline-offset" or key == "stroke-width" or
+        key == "box-shadow-blur-radius" or key == "backdrop-filter-realized-blur-radius-px" or
+        (key.starts_with("box-shadow-layer-") and (key.ends_with("-blur-radius") or key.ends_with("-spread-radius")))
+
+# "<x>px <y>px <colour>" with the offset turned and scaled.
+fn _wpt_shadow_text(map: _WptMap, value: text) -> text:
+    val p = value.split(" ")
+    if p.len() < 3 or not p[0].ends_with("px") or not p[1].ends_with("px"):
+        return value
+    val x = _wpt_num(p[0].replace("px", ""))
+    val y = _wpt_num(p[1].replace("px", ""))
+    val nx = simple_web_transform_round(map.m[0] * x + map.m[2] * y)
+    val ny = simple_web_transform_round(map.m[1] * x + map.m[3] * y)
+    var out = "{nx}px {ny}px"
+    var i = 2
+    while i < p.len():  # cpu-lane-loop-ok: the colour's tokens
+        out = out + " " + p[i]
+        i = i + 1
+    out
+
+fn _wpt_style(style: [DrawIrStyleProp], q: _WptQ10) -> [DrawIrStyleProp]:
+    val map = q.map
+    val mean = _wpt_mean(map)
+    # background-tile-* and background-shape-* are rects in page px.
+    var rects: [[i32]] = []
+    for head in ["background-tile-", "background-shape-"]:  # cpu-lane-loop-ok: two rects
+        if _wpt_prop(style, head + "width") == "":
+            rects.push([])
+        else:
+            val x = _wpt_num(_wpt_prop(style, head + "x"))
+            val y = _wpt_num(_wpt_prop(style, head + "y"))
+            val r = simple_web_transform_rect(map.m, x, y,
+                x + _wpt_num(_wpt_prop(style, head + "width")), y + _wpt_num(_wpt_prop(style, head + "height")))
+            val x0 = simple_web_transform_round(r[0])
+            val y0 = simple_web_transform_round(r[1])
+            rects.push([x0, y0, _wpt_at_least_one(simple_web_transform_round(r[2]) - x0), _wpt_at_least_one(simple_web_transform_round(r[3]) - y0)])
+    var out: [DrawIrStyleProp] = []
+    for prop in style:  # cpu-lane-loop-ok: one command's props
+        val key = prop.key
+        var value = prop.value
+        var name = key
+        if value == "":
+            pass_do_nothing
+        elif key.starts_with("border-") and (key.ends_with("-width") or key.ends_with("-color") or key.ends_with("-style") or key.ends_with("-radius")):
+            name = _wpt_border_key(map, key)
+            if key.ends_with("-radius"):
+                value = _wpt_len_text(value, mean)
+            elif key.ends_with("-width"):
+                value = _wpt_len_text(value, if key == "border-left-width" or key == "border-right-width": map.sx elif key == "border-width": mean else: map.sy)
+        elif _wpt_is_mean_length(key):
+            value = "{simple_web_transform_round(_wpt_num(value) * mean)}"
+        elif key == "backdrop-filter-blur-milli":
+            value = _wpt_scaled_text(value, mean)
+        elif key.starts_with("box-shadow-layer-") and key.ends_with("-offset-x"):
+            val y = _wpt_num(_wpt_prop(style, key.replace("-offset-x", "-offset-y")))
+            value = "{simple_web_transform_round(map.m[0] * _wpt_num(value) + map.m[2] * y)}"
+        elif key.starts_with("box-shadow-layer-") and key.ends_with("-offset-y"):
+            val x = _wpt_num(_wpt_prop(style, key.replace("-offset-y", "-offset-x")))
+            value = "{simple_web_transform_round(map.m[1] * x + map.m[3] * _wpt_num(value))}"
+        elif key == "box-shadow":
+            value = _wpt_shadow_text(map, value)
+        elif key == "background-gradient-angle-deg":
+            value = _wpt_angle(map, value)
+        elif key == "background-gradient-radial-geometry":
+            value = _wpt_radial_geometry(q, value)
+        elif key == "background-gradient-layer-geometry":
+            value = _wpt_layer_geometry(q, value, _wpt_prop(style, "background-gradient-layer-stops"))
+        elif key == "background-gradient-layer-tiles":
+            value = _wpt_layer_tiles(q, value)
+        elif key == "background-gradient-layer-clip-radii":
+            var radii = _wpt_nums(value)
+            if radii.len() == 4:
+                var i = 0
+                while i < 4:  # cpu-lane-loop-ok: four corners
+                    radii[i] = radii[i] * mean
+                    i = i + 1
+                value = _wpt_csv(_wpt_corner_values(map, radii))
+        elif key.starts_with("background-tile-") or key.starts_with("background-shape-"):
+            val r = if key.starts_with("background-tile-"): rects[0] else: rects[1]
+            if r.len() == 4:
+                val at = if key.ends_with("-x"): 0 elif key.ends_with("-y"): 1 elif key.ends_with("-width"): 2 else: 3
+                value = "{r[at]}"
+        elif key.starts_with("background-radius-"):
+            value = _wpt_len_text(value, mean)
+        elif key == "dash-runs":
+            value = _wpt_dash_runs(map, value)
+        out.push(draw_ir_style_prop(name, value))
+    out
+
+fn _wpt_at_least_one(v: i32) -> i32:
+    if v < 1: 1 else: v
+
+# "<vertical 0|1>,<offset>,<length>,<colour>...", offsets along the side.
+# ponytail: a mirrored dash pattern keeps its phase from the far end.
+fn _wpt_dash_runs(map: _WptMap, value: text) -> text:
+    val p = value.split(",")
+    val vertical = p[0] == "1"
+    val s = if vertical: map.sy else: map.sx
+    var out: [text] = [if vertical != map.swap: "1" else: "0"]
+    var i = 1
+    while i + 2 < p.len():  # cpu-lane-loop-ok: one border side's dashes
+        val a = simple_web_transform_round(_wpt_num(p[i]) * s)
+        val b = simple_web_transform_round((_wpt_num(p[i]) + _wpt_num(p[i + 1])) * s)
+        out.push("{a}")
+        out.push("{b - a}")
+        out.push(p[i + 2])
+        i = i + 3
+    out.join(",")
+
+# ---- commands (device px in, device px out) ----
+
+fn _wpt_rect(map: _WptMap, r: DrawIrRect) -> DrawIrRect:
+    if not r.present:
+        return r
+    val e = simple_web_transform_rect(map.m, r.x as f64, r.y as f64, (r.x + r.width) as f64, (r.y + r.height) as f64)
+    val x = simple_web_transform_round(e[0])
+    val y = simple_web_transform_round(e[1])
+    DrawIrRect(present: true, x: x, y: y, width: simple_web_transform_round(e[2]) - x, height: simple_web_transform_round(e[3]) - y)
+
+fn _wpt_points(map: _WptMap, points: [DrawIrPoint], units: f64) -> [DrawIrPoint]:
+    var out: [DrawIrPoint] = []
+    for p in points:  # cpu-lane-loop-ok: one path's vertices
+        val q = simple_web_transform_point(map.m, (p.x as f64) / units, (p.y as f64) / units)
+        var np = p
+        np.x = simple_web_transform_round(q[0] * units)
+        np.y = simple_web_transform_round(q[1] * units)
+        out.push(np)
+    out
+
+fn _wpt_milli(v: f64) -> f64:
+    v * 1000.0
+
+# The exact box of a rect command, when its edges, borders or corners are off
+# the px grid; [] when the whole-px command already says it all.
+fn _wpt_exact_props(style: [DrawIrStyleProp], map: _WptMap, e: [f64], nx: i32, ny: i32) -> [DrawIrStyleProp]:
+    # A gradient, glass or dashed box paints on whole px.
+    if _wpt_prop(style, "wm-material-request") != "" or _wpt_prop(style, "dash-runs") != "":
+        return []
+    var exact = _wpt_whole(e[0]) and _wpt_whole(e[1]) and _wpt_whole(e[2]) and _wpt_whole(e[3])
+    var border = [0.0, 0.0, 0.0, 0.0]
+    val sides = ["top", "right", "bottom", "left"]
+    var i = 0
+    while i < 4:  # cpu-lane-loop-ok: four sides
+        val w = _wpt_num(_wpt_prop(style, "border-{sides[i]}-width")) * (if i % 2 == 1: map.sx else: map.sy)
+        exact = exact and _wpt_whole(w)
+        val to = _wpt_side(map, sides[i])
+        var j = 0
+        while j < 4:  # cpu-lane-loop-ok: four sides
+            if sides[j] == to:
+                border[j] = _wpt_milli(w)
+            j = j + 1
+        i = i + 1
+    var r = [_wpt_num(_wpt_prop(style, "border-radius")), 0.0, 0.0, 0.0]
+    r = [r[0], r[0], r[0], r[0]]
+    val corners = ["top-left", "top-right", "bottom-right", "bottom-left"]
+    i = 0
+    while i < 4:  # cpu-lane-loop-ok: four corners
+        val own = _wpt_prop(style, "border-{corners[i]}-radius")
+        if own != "":
+            r[i] = _wpt_num(own)
+        exact = exact and _wpt_whole(r[i] * map.sx) and _wpt_whole(r[i] * map.sy)
+        i = i + 1
+    val round_oval = map.sx != map.sy and (r[0] > 0.0 or r[1] > 0.0 or r[2] > 0.0 or r[3] > 0.0)
+    if exact and not round_oval:
+        return []
+    r = _wpt_corner_values(map, r)
+    var rx: [f64] = []
+    var ry: [f64] = []
+    for v in r:  # cpu-lane-loop-ok: four corners
+        rx.push(_wpt_milli(v * (if map.swap: map.sy else: map.sx)))
+        ry.push(_wpt_milli(v * (if map.swap: map.sx else: map.sy)))
+    val x = nx as f64
+    val y = ny as f64
+    [
+        draw_ir_style_prop("paint-box-milli", _wpt_csv([_wpt_milli(e[0] - x), _wpt_milli(e[1] - y), _wpt_milli(e[2] - x), _wpt_milli(e[3] - y)])),
+        draw_ir_style_prop("paint-border-milli", _wpt_csv(border)),
+        draw_ir_style_prop("paint-radius-milli", _wpt_csv(rx + ry))
+    ]
+
+fn _wpt_text_command(command: DrawIrCommand, st: Style, map: _WptMap) -> DrawIrCommand:
+    var out = command
+    val style = command.computed_style
+    val old_px = _wpt_num(_wpt_prop(style, "font-size")) as i32
+    val old_milli_text = _wpt_prop(style, "font-size-milli")
+    val old_milli = if old_milli_text != "": _wpt_num(old_milli_text) else: (old_px as f64) * 1000.0
+    val scaled = map.sx != 1.0 or map.sy != 1.0
+    # ponytail: under a quarter turn the run stays upright at the mapped
+    # corner. Upgrade: rotated glyph runs.
+    val size_milli = (old_milli * map.sy + 0.5).floor() as i64
+    val new_px = if scaled: font_milli_round_px(size_milli as i32) else: old_px
+    val old_face = browser_face_ascent_descent_milli_px(st.font_family, st.bold, st.font_style_italic, old_px * 1000)
+    val new_face = if scaled: browser_face_ascent_descent_milli_px(st.font_family, st.bold, st.font_style_italic, new_px * 1000) else: old_face
+    val old_ascent = if old_face.len() == 2: old_face[0] else: old_px * 7 / 8
+    val new_ascent = if new_face.len() == 2: new_face[0] else: new_px * 7 / 8
+    val box = simple_web_transform_rect(map.m, command.x as f64, command.y as f64,
+        (command.x + command.width) as f64, (command.y + command.height) as f64)
+    val pen = _wpt_num(_wpt_prop(style, "pen-origin-milli")) / 1000.0
+    val flipped = map.swap or map.m[0] < 0.0 or map.m[3] < 0.0
+    val start = if flipped: box[0] + pen * map.sx else: map.m[0] * ((command.x as f64) + pen) + map.m[4]
+    # The baseline sits on a whole px, as Skia draws upright text.
+    val baseline = if flipped: box[1] + (old_ascent as f64) * map.sy else: map.m[3] * ((command.y + old_ascent) as f64) + map.m[5]
+    out.x = (start + 0.0005).floor() as i32
+    out.y = simple_web_transform_round(baseline) - new_ascent
+    val pen_milli = ((start - (out.x as f64)) * 1000.0 + 0.5).floor() as i64
+    if scaled:
+        var width: i32 = 0
+        var advances: [i32] = []
+        val letter = _wpt_num(_wpt_prop(style, "letter-spacing-milli")) * map.sx
+        val word = _wpt_num(_wpt_prop(style, "word-spacing-milli")) * map.sx
+        if command.advance_widths.len() > 0 and command.glyph_run.glyph_ids.len() == 0 and map.sx == map.sy:
+            # Measured at the painted size: the pens Chrome scales are exact,
+            # not the whole-px ones of the unscaled run.
+            val metrics = resolve_font_metrics_with_language_milli(
+                browser_font_family_for_style(st.font_family, st.bold, st.font_style_italic), command.text_value, size_milli as i32, "und")
+            if metrics.valid and metrics.advances.len() == command.advance_widths.len():
+                advances = metrics.advances
+                if letter != 0.0 or word != 0.0:
+                    advances = spaced_advances_milli(advances, text_codepoints(command.text_value),
+                        (letter + 0.5).floor() as i32, (word + 0.5).floor() as i32)
+        if advances.len() == 0:
+            var sum = 0.0
+            var prev: i32 = 0
+            for a in command.advance_widths:  # cpu-lane-loop-ok: one run's advances
+                sum = sum + (a as f64) * map.sx
+                val at = simple_web_transform_round(sum)
+                advances.push(at - prev)
+                prev = at
+        for a in advances:  # cpu-lane-loop-ok: one run's advances
+            width = width + a
+        out.advance_widths = advances
+        out.width = if advances.len() > 0: width else: simple_web_transform_round((command.width as f64) * map.sx)
+        out.height = _wpt_at_least_one(simple_web_transform_round((command.height as f64) * map.sy))
+        var run = command.glyph_run
+        run.xs = _wpt_scaled_ints(command.glyph_run.xs, map.sx)
+        run.ys = _wpt_scaled_ints(command.glyph_run.ys, map.sy)
+        out.glyph_run = run
+    var props: [DrawIrStyleProp] = []
+    for prop in style:  # cpu-lane-loop-ok: one command's props
+        val key = prop.key
+        if key == "pen-origin-milli":
+            continue
+        if not scaled:
+            props.push(prop)
+        elif key == "font-size-milli" or key == "font-size-nano" or key == "text-hinting":
+            continue
+        elif key == "font-size":
+            props.push(draw_ir_style_prop(key, "{new_px}"))
+        elif key == "line-height" or key == "text-decoration-thickness" or key == "text-underline-offset":
+            props.push(draw_ir_style_prop(key, _wpt_len_text(prop.value, map.sy)))
+        elif key == "text-shadow-blur-px":
+            props.push(draw_ir_style_prop(key, "{simple_web_transform_round(_wpt_num(prop.value) * map.sy)}"))
+        elif key == "letter-spacing" or key == "word-spacing" or key == "letter-spacing-milli" or key == "word-spacing-milli" or key == "bitmap-glyph-advance":
+            props.push(draw_ir_style_prop(key, _wpt_scaled_text(prop.value, map.sx)))
+        elif key == "font-advance-widths":
+            var csv: [text] = []
+            for a in out.advance_widths:  # cpu-lane-loop-ok: one run's advances
+                csv.push("{a}")
+            props.push(draw_ir_style_prop(key, csv.join(",")))
+        elif key == "glyph-pen-q4":
+            var pens = _wpt_nums(prop.value)
+            var i = 0
+            while i < pens.len():  # cpu-lane-loop-ok: one run's glyphs
+                pens[i] = pens[i] * map.sx
+                i = i + 1
+            props.push(draw_ir_style_prop(key, _wpt_csv(pens)))
+        else:
+            props.push(prop)
+    if scaled:
+        if size_milli % 1000 != 0:
+            props.push(draw_ir_style_prop("font-size-milli", "{size_milli}"))
+        # Skia does not hint glyphs drawn through a scale.
+        props.push(draw_ir_style_prop("text-hinting", "none"))
+    if pen_milli != 0:
+        props.push(draw_ir_style_prop("pen-origin-milli", "{pen_milli}"))
+    out.computed_style = props
+    out
+
+fn _wpt_scaled_ints(values: [i32], scale: f64) -> [i32]:
+    var out: [i32] = []
+    for v in values:  # cpu-lane-loop-ok: one run's glyphs
+        out.push(simple_web_transform_round((v as f64) * scale))
+    out
+
+fn _wpt_map_command(command: DrawIrCommand, st: Style, map: _WptMap) -> DrawIrCommand:
+    if command.kind == DRAW_IR_COMMAND_TEXT:
+        return _wpt_text_command(command, st, map)
+    var out = command
+    val e = simple_web_transform_rect(map.m, command.x as f64, command.y as f64,
+        (command.x + command.width) as f64, (command.y + command.height) as f64)
+    out.x = simple_web_transform_round(e[0])
+    out.y = simple_web_transform_round(e[1])
+    out.width = simple_web_transform_round(e[2]) - out.x
+    out.height = simple_web_transform_round(e[3]) - out.y
+    if command.width > 0 and e[2] > e[0]: out.width = _wpt_at_least_one(out.width)
+    if command.height > 0 and e[3] > e[1]: out.height = _wpt_at_least_one(out.height)
+    val units_text = _wpt_prop(command.computed_style, "path-units")
+    val units = if command.kind == DRAW_IR_COMMAND_PATH and units_text != "": _wpt_num(units_text) else: 1.0
+    out.points = _wpt_points(map, command.points, if units > 0.0: units else: 1.0)
+    out.computed_style = _wpt_style(command.computed_style, _WptQ10(
+        map: map, x: command.x as f64, y: command.y as f64, nx: out.x as f64, ny: out.y as f64))
+    if command.kind == DRAW_IR_COMMAND_RECT:
+        for prop in _wpt_exact_props(command.computed_style, map, e, out.x, out.y):  # cpu-lane-loop-ok: three props
+            out.computed_style.push(prop)
+    if val edge = command.edge:
+        var mapped: DrawEdge = edge
+        mapped.points = _wpt_points(map, edge.points, 1.0)
+        mapped.style = _wpt_style(edge.style, _WptQ10(map: map, x: 0.0, y: 0.0, nx: 0.0, ny: 0.0))
+        out.edge = mapped
+    out
+
+# The command moved by whole px; every other prop is relative to it.
+fn _wpt_move_command(command: DrawIrCommand, dx: i32, dy: i32) -> DrawIrCommand:
+    var out = command
+    out.x = command.x + dx
+    out.y = command.y + dy
+    out.border_rect = draw_ir_rect_translate(command.border_rect, dx, dy)
+    out.content_rect = draw_ir_rect_translate(command.content_rect, dx, dy)
+    out.hit_rect = draw_ir_rect_translate(command.hit_rect, dx, dy)
+    val shift_map = _wpt_map([1.0, 0.0, 0.0, 1.0, dx as f64, dy as f64])
+    if command.points.len() > 0:
+        val units_text = _wpt_prop(command.computed_style, "path-units")
+        val units = if command.kind == DRAW_IR_COMMAND_PATH and units_text != "": _wpt_num(units_text) else: 1.0
+        out.points = _wpt_points(shift_map, command.points, if units > 0.0: units else: 1.0)
+    if _wpt_prop(command.computed_style, "background-tile-width") != "":
+        var props: [DrawIrStyleProp] = []
+        for prop in command.computed_style:  # cpu-lane-loop-ok: one command's props
+            if prop.key == "background-tile-x" or prop.key == "background-shape-x":
+                props.push(draw_ir_style_prop(prop.key, "{prop.value.to_i64() + (dx as i64)}"))
+            elif prop.key == "background-tile-y" or prop.key == "background-shape-y":
+                props.push(draw_ir_style_prop(prop.key, "{prop.value.to_i64() + (dy as i64)}"))
+            else:
+                props.push(prop)
+        out.computed_style = props
+    if val edge = command.edge:
+        var moved: DrawEdge = edge
+        moved.points = _wpt_points(shift_map, edge.points, 1.0)
+        out.edge = moved
+    out
+
+fn _wpt_floor_div(v: i32, k: i32) -> i32:
+    if v >= 0: v / k else: 0 - ((0 - v + k - 1) / k)
+
+# A finished device-px command as the CSS-px one the compose stages see.
+fn _wpt_device_command(dev: DrawIrCommand, clip: ClipRect, k: i32) -> DrawIrCommand:
+    var out = dev
+    out.x = _wpt_floor_div(dev.x, k)
+    out.y = _wpt_floor_div(dev.y, k)
+    out.width = _wpt_floor_div(dev.x + dev.width + k - 1, k) - out.x
+    out.height = _wpt_floor_div(dev.y + dev.height + k - 1, k) - out.y
+    val cx = _wpt_floor_div(clip.x0, k)
+    val cy = _wpt_floor_div(clip.y0, k)
+    val cw = _wpt_floor_div(clip.x1 + k - 1, k) - cx
+    val ch = _wpt_floor_div(clip.y1 + k - 1, k) - cy
+    out.clip_rect = DrawIrRect(present: true, x: cx, y: cy, width: cw, height: ch)
+    out.border_rect = DrawIrRect(present: false, x: 0, y: 0, width: 0, height: 0)
+    out.content_rect = out.border_rect
+    out.hit_rect = out.border_rect
+    out.computed_style.push(draw_ir_style_prop("device-space",
+        "{dev.x - out.x * k},{dev.y - out.y * k},{dev.width},{dev.height},{clip.x0 - out.x * k},{clip.y0 - out.y * k},{clip.x1 - clip.x0},{clip.y1 - clip.y0}"))
+    out
+
+# Every command of a transformed node, through its matrix and its painted
+# clip; the others come back as they are. `owners[i]` is the node of
+# `commands[i]`.
+fn simple_web_transform_commands(
+    commands: [DrawIrCommand], owners: [i32], styles: [Style],
+    xf: SimpleWebPaintTransforms, clips: SimpleWebTransformClips, k: i32
+) -> ([DrawIrCommand], [i32]):
+    if not xf.active or owners.len() != commands.len() or clips.painted.len() != styles.len():
+        return (commands, owners)
+    var out: [DrawIrCommand] = []
+    var out_owners: [i32] = []
+    var i = 0
+    while i < commands.len():  # cpu-lane-loop-ok: one visit per emitted command, only on a page with a transform
+        val o = owners[i]
+        val command = commands[i]
+        if not simple_web_paint_transform_on(xf, o):
+            out.push(command)
+            out_owners.push(o)
+            i = i + 1
+            continue
+        val m = xf.m[o]
+        # The clip of the laid-out command, painted, inside the node's own.
+        var clip = clips.painted[o]
+        if command.clip_rect.present:
+            val kf = k as f64
+            val c = simple_web_transform_rect(m,
+                command.clip_rect.x as f64, command.clip_rect.y as f64,
+                (command.clip_rect.x + command.clip_rect.width) as f64, (command.clip_rect.y + command.clip_rect.height) as f64)
+            clip = clip_intersect(clip,
+                simple_web_transform_round(c[0] * kf), simple_web_transform_round(c[1] * kf),
+                simple_web_transform_round(c[2] * kf), simple_web_transform_round(c[3] * kf))
+        if clip.x1 > clip.x0 and clip.y1 > clip.y0:
+            if k == 1:
+                var done = if _wpt_is_whole_move(m):
+                    _wpt_move_command(command, simple_web_transform_round(m[4]), simple_web_transform_round(m[5]))
+                else:
+                    _wpt_map_command(command, styles[o], _wpt_map(m))
+                done.clip_rect = DrawIrRect(present: true, x: clip.x0, y: clip.y0, width: clip.x1 - clip.x0, height: clip.y1 - clip.y0)
+                out.push(done)
+            else:
+                val dm = simple_web_transform_at_scale(m, k)
+                val dev = draw_ir_command_at_device_scale(command, k)
+                val done = if _wpt_is_whole_move(dm):
+                    _wpt_move_command(dev, simple_web_transform_round(dm[4]), simple_web_transform_round(dm[5]))
+                else:
+                    _wpt_map_command(dev, styles[o], _wpt_map(dm))
+                out.push(_wpt_device_command(done, clip, k))
+            out_owners.push(o)
+        i = i + 1
+    (out, out_owners)
