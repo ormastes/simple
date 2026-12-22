@@ -1,0 +1,28 @@
+# @cover src/lib/common/media/dash_vod.spl 80%
+use std.spec.{describe, it, expect}
+use std.common.media.dash_vod.{select_dash_rendition}
+use std.nogc_sync_mut.io_runtime.{file_read_bytes}
+use std.common.base_encoding.utilities.{validated_utf8_bytes_to_text_linear}
+
+fn manifest() -> text:
+    validated_utf8_bytes_to_text_linear(file_read_bytes("test/fixtures/media/dash/master.mpd")).unwrap()
+
+describe "bounded static DASH SegmentList selection":
+    it "selects the highest eligible explicit segment list for the caller":
+        val low = select_dash_rendition(manifest(),299999,["avc1.42c00a"]).unwrap()
+        expect(low.id).to_equal("low")
+        expect(low.initialization).to_equal("low-init.mp4")
+        expect(low.segments).to_equal(["low.m4s"])
+        val high = select_dash_rendition(manifest(),300000,["avc1.42c00a"]).unwrap()
+        expect(high.id).to_equal("high")
+        expect(high.segments).to_equal(["high.m4s"])
+
+    it "requires a supported codec and a sufficient bandwidth budget":
+        expect(select_dash_rendition(manifest(),199999,["avc1.42c00a"]).is_err()).to_equal(true)
+        expect(select_dash_rendition(manifest(),300000,["vp09"]).is_err()).to_equal(true)
+
+    it "rejects unsupported manifest features and nonlocal references":
+        expect(select_dash_rendition(manifest().replace("static","dynamic"),300000,["avc1.42c00a"]).is_err()).to_equal(true)
+        expect(select_dash_rendition(manifest().replace("low.m4s","../low.m4s"),300000,["avc1.42c00a"]).is_err()).to_equal(true)
+        expect(select_dash_rendition(manifest().replace("<Period>","<Period><ContentProtection/>"),300000,["avc1.42c00a"]).is_err()).to_equal(true)
+        expect(select_dash_rendition(manifest().replace("90000","0"),300000,["avc1.42c00a"]).is_err()).to_equal(true)

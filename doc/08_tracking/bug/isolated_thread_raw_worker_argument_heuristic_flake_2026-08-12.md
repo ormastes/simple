@@ -298,12 +298,14 @@ compiler/runtime; a Rust-seed result cannot establish self-hosted qualification.
 
 ## Wide i64 arguments reached raw workers as heap handles (2026-12-22)
 
-Host: Linux aarch64, clang 23.1.8. Fix commit `16169e3a720d85614d5590ffee9ae077c115c8f8` (C runtime only).
+Host: Linux aarch64, clang 23.1.8. Fix commit `a6de5cd4285c47c1686e2c8c47ef7e2e843e41be` (C runtime only).
 
 **The original flake stays fixed in the C owner.** Before today's change, 40
 seeds of shuffled cases (13,921 checks, all values inside the 61-bit payload)
 had 0 mismatches over heap records with allocation churn, static records and
-low records whose `addr << 3` is also a live address.
+low records whose `addr << 3` is also a live address. That count came from an
+uncommitted variant of the selfcheck's first draft with the wide values filtered
+out; the committed selfcheck always includes them, so it prints other totals.
 
 **A related defect was still open in both runtimes.** The spawner boxes an i64
 with |v| >= 2^60 on the heap (`rt_value_int_wide`). `rt_native_worker_arg` (C)
@@ -324,21 +326,24 @@ order dependent.
   "scoped box" case.
 - `check-rt-thread-owner-contract.shs` now runs both selfchecks: PASS.
 
-**Rust owner: still open.** Measured by linking a C probe to a prebuilt
-`libsimple_runtime.a` (sha256 `e948a8f8af48...`, runtime sources identical to
-this tree):
+**Rust owner: fixed in `5efeb4a10b4945bc8da46778ee003007c17bfbfb`.** Measured before the fix with a C probe linked to
+a prebuilt `libsimple_runtime.a` (sha256 `e948a8f8af48...`), and after it with
+`cargo test -p simple-runtime --lib`:
 
-| Case | C owner after the fix | Rust owner |
+| Case | Before | After |
 |---|---|---|
-| raw record, 2^62 or INT64_MIN | exact | box handle |
-| bare code address as the closure | runs | SIGSEGV |
-| legacy `(0, closure)` | runs | rejected (0) |
-| ADDRESS kind with an unboxed odd word | passed through | rejected (0) |
+| raw record, wide i64 | 66 of 222 wrong | 0 of 222 wrong |
+| wide i64, spawner scope already closed | 64 of 64 wrong | 0 of 64 wrong |
+| bare code address as the closure | crash | 0 of 148 wrong |
 
-The Rust fix is: decode before the spawn, including `as_heap_i64`, and accept a
-bare code address before the tag decode. It needs a cargo build to verify, so it
-was not committed. The Rust family is selected on Windows COFF links with
-`--runtime-owner=rust` and wherever `libsimple_runtime` owns the symbols.
+The counts include the Rust-only `rt_thread_spawn_limited` entries. The full crate
+suite passes with one test thread (1741 passed, 13 ignored), and so does the
+thread-local provider test (C and Rust halves).
+
+Three differences from the C owner remain: Rust deep copies text, float, enum and
+u64 arguments and rejects mutable arrays, where C shares the handle; Rust does not
+accept the legacy `(0, closure)` order; and under kind ADDRESS, Rust rejects an
+unboxed argument word whose low bits look like a heap tag, where C passes it on.
 
 **What the runtime still cannot tell apart**, by design of the entry points:
 
@@ -351,13 +356,10 @@ was not committed. The Rust family is selected on Windows COFF links with
 - A bare code address wins over an int-tagged record at `address >> 3`. The
   selfcheck pins this; it needs an object mapped at exactly that address.
 
-**Separate findings, not fixed here:**
+**Separate rows:** `isolated_thread_closure_slot_integer_jump_2026-12-22`,
+`isolated_thread_done_flag_data_race_2026-12-22`,
+`isolated_thread_leaf_clone_registry_deadlock_2026-12-22` (fixed).
 
-- An integer in the closure slot whose payload is not 8-aligned is jumped to
-  (SIGBUS in both runtimes) instead of being rejected.
-- TSan reports a data race on the plain `td->done` between the worker and
-  `rt_thread_is_done`.
-
-**Remaining:** Rust parity above; the Stage 2/3 rebuild that must turn
-`thread_spawn_with_args_native.spl` green (last receipt: fail); the board run.
-Status stays `verification_pending`.
+**Remaining:** the Stage 2/3 rebuild that must turn
+`thread_spawn_with_args_native.spl` green (last receipt: fail), and the board
+run. Status stays `verification_pending`.

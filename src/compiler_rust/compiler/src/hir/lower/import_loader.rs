@@ -1278,6 +1278,8 @@ impl Lowerer {
                     // (79 such symbols from builtin_blocks_helpers'
                     // `JsonValue as BlockJsonValue` in the core-C Stage 2 link).
                     if self.dependency_import_depth == 0 {
+                        self.direct_type_aliases
+                            .insert(alias_name.clone(), (original_name.clone(), type_id));
                         self.globals.insert(alias_name.clone(), type_id);
                     }
                 }
@@ -2371,8 +2373,29 @@ impl Lowerer {
                 _ => {}
             }
         }
+        self.reassert_direct_type_aliases();
 
         Ok(())
+    }
+
+    /// Loading imports shares one bare-name type table between the module being
+    /// lowered and its dependencies, so a dependency's own `class Core` rebinds
+    /// a `use m.{Shared as Core}` made here. The module's own `use` decides
+    /// what the name means in its body.
+    fn reassert_direct_type_aliases(&mut self) {
+        let mut aliases: Vec<_> = self.direct_type_aliases.iter().map(|(a, (o, t))| (a.clone(), o.clone(), *t)).collect();
+        aliases.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        for (alias, original, type_id) in aliases {
+            let mapped = self.resolve_type_alias(&alias) == Some(original.as_str());
+            if mapped && self.module.types.lookup(&alias) == Some(type_id) {
+                continue;
+            }
+            self.module.types.register_alias(alias.clone(), type_id);
+            self.globals.insert(alias.clone(), type_id);
+            if !mapped {
+                self.register_type_alias_mapping(alias, original);
+            }
+        }
     }
 
     fn load_imported_types_with_private_externs(

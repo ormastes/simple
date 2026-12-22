@@ -148,3 +148,39 @@ does not move any L-row. The DB program keeps its own plan at
 `doc/03_plan/agent_tasks/simple_distributed_textual_databases.md`. This record
 stays OPEN; the shard `db/scv_distributed_textual_db_missing_production_boundaries_2026-09-13.sdn`
 already reads `open` with the reopen rows and needs no change.
+
+## 2026-12-22 — network remote origin check fixed; the program stays open
+
+`src/compiler/80.driver/scv/network_remote.spl` judged a URL by a host the
+client would not connect to:
+
+- `http://127.0.0.1:80@evil.example` counted as loopback, so plain http was
+  accepted, and `https://good.example:443@10.0.0.1/p` as the origin `good.example`.
+- `10.evil.example` and `fd-evil.example` counted as private addresses, so TLS
+  verification could be switched off for them.
+- A missing port matched any port, a `HTTP://` pack URL skipped the check, and
+  `http://[::1]` was not recognised as loopback.
+
+The authority is now parsed once (user info ends at the last `@`, bracketed
+IPv6, default ports), ambiguous authorities are refused, and private ranges
+apply to address literals only. `scv_network_origin_authority_spec`: 3/9 before,
+9/9 after (Rust seed, diagnostic). This hardens part of L6/L8 only: auth and
+HTTP(S) settlement in that file are still simulated.
+
+Review follow-up, same day: `://` is now accepted only directly after an `http`
+or `https` scheme, so `http:/evil.example/x://127.0.0.1` has no usable host. The
+private exception takes strict IPv4 literals (`010.0.0.1` is refused, some
+parsers read it as 8.0.0.1) and `fc00::/7` IPv6 literals (`[fc::1]` is refused).
+A port must be a number from 1 to 65535, and brackets may hold only IPv6. Same
+spec: 9/13 before the follow-up, 13/13 after.
+
+**Behaviour change:** a base URL without a port now means the scheme's default
+port (443 or 80). A pack URL on any other port, for example
+`https://good.example:8443/p` for the base `https://good.example`, is refused
+with `ERROR ssrf port mismatch`. Before, a missing port matched every port. A
+remote that serves packs on another port must name that port in its base URL.
+
+Measured for L10 on the seed interpreter: one `insert_batch` of 512, 1024, 2048
+and 4096 rows took 1.2, 2.4, 5.1 and 10.5 s, so batch import is linear. Ten
+thousand rows need three batches (limit 4096) and about 26 s at that rate, over
+the 5 s of NFR-004; a native measurement is still missing.

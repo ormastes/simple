@@ -105,11 +105,11 @@ The Simple ARP guest, built with the admitted Stage 2 `fa574743` and
 same Stage 2 binary: `unbound extern function: spl_mutex_create`. Bind it in the
 interpreter ABI before retrying. PR #19535 does not include it.
 
-Still failing, unchanged: `check-arm64-user-trampoline-alignment.shs`. It expects
-`arm64_enter_user_virtual` to take two user arguments in `x5` and `x6`. Neither
-this tree nor `simple-os` implements that, and nothing reads
-`arm64_user_entry_arg0` or `arm64_user_entry_arg1`. Decide whether EL0 entry
-arguments are required, then implement them or retire the check.
+`check-arm64-user-trampoline-alignment.shs` now passes. It expected program
+arguments in `x5` and `x6`, which no code used: `argc` and `argv` go on the user
+stack. The real defect was that both EL0 entry paths left kernel values in the
+registers, including the page-table root. They now clear all general and vector
+registers, and `el1-permissions` checks this from a running EL0 program.
 
 ## FAT32 power-cut result (TODO 1580)
 
@@ -121,11 +121,16 @@ NEW disk byte for byte. The script reports `FAIL` because of the last one:
 - **Open defect:** if the very first journal header is torn, the volume does not
   mount. See `doc/08_tracking/bug/fat32_torn_first_journal_header_blocks_mount_2026-12-22.md`.
   The fix changes the recovery protocol, so the FAT32 owner decides it.
+- **Load-sensitive:** a repeat on a busy disk failed six more states, which passed
+  when rerun alone. The driver times out by poll count, so a slow host flush looks
+  like a failed mount. Fix that before using the matrix as a release gate.
 - **Fixed on the way:** the ARM64 VirtIO driver could not write a sector, and
   the guest runtime misread small `[u32]` values, compared arrays by address and
   could not read bytes of raw C strings.
 - **Build trap:** `native-build` can restore an old kernel after a boot C change.
   See `doc/08_tracking/bug/native_build_link_reuse_ignores_simpleos_boot_c_2026-12-22.md`.
+- **Not rerun:** the matrix used the guest built before the review fixes to
+  framebuffer readback, nested array comparison and nil text reads.
 - **Not covered:** the public database protocol, real firmware, a physical board.
 
 ## Parallel execution

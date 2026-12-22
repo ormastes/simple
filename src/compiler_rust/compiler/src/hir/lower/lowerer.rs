@@ -192,6 +192,11 @@ pub struct Lowerer {
     /// imported explicitly. Any later load (incl. dependency-only) of a same-named
     /// enum from another file must not replace it in the bare-name registry.
     pub(super) direct_enum_owners: HashMap<String, PathBuf>,
+    /// Type aliases bound by the `use` lines of the module being lowered:
+    /// alias -> (original name, aliased type). A dependency may declare or
+    /// import another type under the alias name while it loads, so these are
+    /// restored once every import is in (`reassert_direct_type_aliases`).
+    pub(super) direct_type_aliases: HashMap<String, (String, TypeId)>,
     /// Enum names some `use` of the module being lowered requests explicitly.
     pub(super) direct_enum_wanted: HashSet<String>,
     /// Active `load_imported_types` import keys, outermost first.
@@ -686,6 +691,7 @@ impl Lowerer {
             resolved_import_paths: std::cell::RefCell::new(HashMap::new()),
             dependency_import_depth: 0,
             direct_enum_owners: HashMap::new(),
+            direct_type_aliases: HashMap::new(),
             direct_enum_wanted: HashSet::new(),
             import_key_stack: Vec::new(),
             enum_loads: HashMap::new(),
@@ -836,6 +842,7 @@ impl Lowerer {
             resolved_import_paths: std::cell::RefCell::new(HashMap::new()),
             dependency_import_depth: 0,
             direct_enum_owners: HashMap::new(),
+            direct_type_aliases: HashMap::new(),
             direct_enum_wanted: HashSet::new(),
             import_key_stack: Vec::new(),
             enum_loads: HashMap::new(),
@@ -1009,6 +1016,7 @@ impl Lowerer {
             resolved_import_paths: std::cell::RefCell::new(HashMap::new()),
             dependency_import_depth: 0,
             direct_enum_owners: HashMap::new(),
+            direct_type_aliases: HashMap::new(),
             direct_enum_wanted: HashSet::new(),
             import_key_stack: Vec::new(),
             enum_loads: HashMap::new(),

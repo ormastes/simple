@@ -1,0 +1,281 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/array_move/rc_retain_v1.spl
+# @tag: unit, compiler, mir, memory
+"""
+# Stage-3 RC: accumulators, borrowed byte reads, direct array holders, +1 returns
+
+Leaks left at `SIMPLE_NATIVE_TEXT_RC=3` by
+caret_cs_jit_lane_never_frees_rss_growth_2026-11-14:
+
+- `var r = ""; r = r + x; r`: the free text_accum_release_v1 emits before the
+  copy-back kept `r` out of the counts, so its last value never became an rc
+  root and nobody could free it. Stage 3 drops that free and counts `r`.
+- `s.byte_at(i)` / `s.ord()` lower to `__simple_rt_string_*`, which were not
+  known to borrow: every read retained `s` and never released it.
+- `val a = f()` written straight into the named local still retained, so the
+  explicit `rt_array_free(a)` refused at rc 2.
+
+The last group pins the contract those rely on: every stage-3 function hands
+back one count, also for a returned parameter, field or array element.
+"""
+
+use std.spec.*
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_types.{SymbolId}
+use compiler.hir.function_cold_attrs_v1.{function_cold_attrs_v1}
+use compiler.mir.mir_data.*
+use compiler.mir.array_move.rc_retain_v1.{rc_text_release_v1}
+
+fn dummy_span() -> Span:
+    Span(start: 0, end: 0, line: 1, col: 1, file: "", length: 0)
+
+fn str_type() -> MirType:
+    MirType(kind: MirTypeKind.Opaque("str"))
+
+fn text_array_type() -> MirType:
+    MirType(kind: MirTypeKind.Array(str_type(), 0))
+
+fn copy_op(id: i64) -> MirOperand:
+    MirOperand(kind: MirOperandKind.Copy(LocalId(id: id)))
+
+fn call_op(name: text, origin: MirCallOrigin) -> MirOperand:
+    MirOperand(
+        kind: MirOperandKind.Const(
+            MirConstValue.Str(name),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType.i64(), is_variadic: false)))
+        ),
+        call_origin: origin
+    )
+
+fn call_inst(dest_id: i64, name: text, origin: MirCallOrigin, args: [MirOperand]) -> MirInst:
+    val dest: LocalId? = if dest_id >= 0: Some(LocalId(id: dest_id)) else: None
+    MirInst(kind: MirInstKind.Call(dest, call_op(name, origin), args), span: nil)
+
+fn const_ret() -> MirOperand:
+    MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(0), MirType.i64()))
+
+fn make_fn(name: text, params: [MirType], locals: [MirLocal], insts: [MirInst], ret: MirOperand) -> MirFunction:
+    MirFunction(
+        symbol: SymbolId(id: 950),
+        name: name,
+        signature: MirSignature(params: params, return_type: MirType.i64(), is_variadic: false),
+        locals: locals,
+        blocks: [MirBlock(
+            id: BlockId(id: 0),
+            label: Some("entry"),
+            instructions: insts,
+            terminator: MirTerminator.Ret(Some(ret))
+        )],
+        entry_block: BlockId(id: 0),
+        span: dummy_span(),
+        generic_params: [],
+        is_generic_template: false,
+        specialization_of: nil,
+        type_bindings: {},
+        layout_phase: nil,
+        is_kernel: false,
+        gpu_target: "",
+        gpu_backend_order: "",
+        is_export_c: false,
+        export_name: "",
+        cold: function_cold_attrs_v1(None, None, None, None),
+        has_fast_math: false,
+        unroll_factor: 0,
+        pipeline_ii: 0,
+        memory_banks: 0
+    )
+
+fn operand_local_id(op: MirOperand) -> i64:
+    match op.kind:
+        case Copy(local): local.id
+        case Move(local): local.id
+        case _: -1
+
+fn count_rc_calls(func: MirFunction, fn_name: text, target_local: i64) -> i64:
+    var count = 0
+    for block in func.blocks:
+        for inst in block.instructions:
+            match inst.kind:
+                case Call(_, callee, args):
+                    val matched_name = match callee.kind:
+                        case Const(value, _):
+                            match value:
+                                case Str(n): n == fn_name
+                                case _: false
+                        case _: false
+                    if matched_name:
+                        if target_local < 0:
+                            count = count + 1
+                        elif args.len() > 0 and operand_local_id(args[0]) == target_local:
+                            count = count + 1
+                case _: ()
+    count
+
+fn text_local(id: i64, name: text?, kind: LocalKind) -> MirLocal:
+    MirLocal(id: LocalId(id: id), name: name, type_: str_type(), kind: kind, is_ghost: false)
+
+fn int_local(id: i64, kind: LocalKind) -> MirLocal:
+    MirLocal(id: LocalId(id: id), name: nil, type_: MirType.i64(), kind: kind, is_ghost: false)
+
+fn array_local(id: i64, kind: LocalKind) -> MirLocal:
+    MirLocal(id: LocalId(id: id), name: Some("arr"), type_: text_array_type(), kind: kind, is_ghost: false)
+
+fn copy_inst(dest: i64, src: i64) -> MirInst:
+    MirInst(kind: MirInstKind.Copy(LocalId(id: dest), LocalId(id: src)), span: nil)
+
+fn rt(dest: i64, name: text, args: [MirOperand]) -> MirInst:
+    call_inst(dest, name, MirCallOrigin.Runtime, args)
+
+# var r = ""; c = strcat(r, p); rt_string_free(r); r = c; <extra>; ret
+fn accum_fn(extra: [MirInst], ret: MirOperand) -> MirFunction:
+    var insts: [MirInst] = [
+        MirInst(kind: MirInstKind.Const(LocalId(id: 1), MirConstValue.Str("seed"), str_type()), span: nil),
+        rt(2, "rt_strcat_tagged", [copy_op(1), copy_op(0)]),
+        rt(-1, "rt_string_free", [copy_op(1)]),
+        copy_inst(1, 2)
+    ]
+    for e in extra:
+        insts.push(e)
+    make_fn("accum", [str_type()], [
+        text_local(0, Some("p"), LocalKind.Arg(0)),
+        text_local(1, Some("r"), LocalKind.Var),
+        text_local(2, nil, LocalKind.Temp),
+        text_local(3, Some("alias"), LocalKind.Var),
+        int_local(4, LocalKind.Temp)
+    ], insts, ret)
+
+fn rc3(f: MirFunction) -> MirFunction:
+    rc_text_release_v1(f, 3, {}, true)
+
+# Counts the function adds to `id` minus those it drops, plus the birth.
+fn net_count(f: MirFunction, id: i64) -> i64:
+    count_rc_calls(f, "rt_rc_retain_value", id) + count_rc_calls(f, "rt_rc_share_fresh_value", id) - count_rc_calls(f, "rt_rc_release_value", id)
+
+describe "stage 3 text accumulator":
+    it "counts the accumulator instead of freeing it by hand, and returns its last value with one count":
+        val out = rc3(accum_fn([], copy_op(1)))
+        expect(count_rc_calls(out, "rt_string_free", -1)).to_equal(0)
+        expect(count_rc_calls(out, "rt_rc_share_fresh_value", 2)).to_equal(1)
+        expect(count_rc_calls(out, "rt_rc_release_value", 1)).to_equal(0)
+        # Birth temp and holder carry the same value: one count is left.
+        expect(net_count(out, 1) + net_count(out, 2)).to_equal(1)
+
+    it "releases the last value at exit when it is not returned":
+        val out = rc3(accum_fn([], const_ret()))
+        expect(count_rc_calls(out, "rt_rc_release_value", 1)).to_equal(1)
+        expect(net_count(out, 1) + net_count(out, 2)).to_equal(0)
+
+    it "keeps one extra count for a holder the last value escaped to":
+        val store = MirInst(kind: MirInstKind.StoreGlobal(SymbolId(id: 77), copy_op(1)), span: nil)
+        val out = rc3(accum_fn([store], copy_op(1)))
+        expect(net_count(out, 1) + net_count(out, 2)).to_equal(2)
+        val pushed = rc3(accum_fn([copy_inst(3, 1)], copy_op(3)))
+        expect(net_count(pushed, 1) + net_count(pushed, 2) + net_count(pushed, 3)).to_equal(1)
+        expect(count_rc_calls(pushed, "rt_rc_retain_value", 3)).to_equal(1)
+
+    it "leaves the frees alone when another explicit free reaches the accumulator":
+        val direct = rc3(accum_fn([rt(-1, "rt_string_free", [copy_op(1)])], const_ret()))
+        expect(count_rc_calls(direct, "rt_string_free", 1)).to_equal(2)
+        expect(count_rc_calls(direct, "rt_rc_share_fresh_value", -1)).to_equal(0)
+        expect(count_rc_calls(direct, "rt_rc_release_value", 1)).to_equal(0)
+        val aliased = rc3(accum_fn([copy_inst(3, 1), rt(-1, "rt_string_free", [copy_op(3)])], const_ret()))
+        expect(count_rc_calls(aliased, "rt_string_free", 1)).to_equal(1)
+        expect(count_rc_calls(aliased, "rt_rc_share_fresh_value", -1)).to_equal(0)
+
+    it "leaves the frees alone when the accumulator is moved out of":
+        val move_out = MirOperand(kind: MirOperandKind.Move(LocalId(id: 1)))
+        val out = rc3(accum_fn([], move_out))
+        expect(count_rc_calls(out, "rt_string_free", 1)).to_equal(1)
+
+    it "leaves the frees alone below stage 3 and in the retain-only fallback":
+        val out2 = rc_text_release_v1(accum_fn([], copy_op(1)), 2, {}, false)
+        expect(count_rc_calls(out2, "rt_string_free", 1)).to_equal(1)
+        # Yield is not modelled: nothing is released, so the free must stay.
+        val no_value: MirOperand? = None
+        val unmodelled = MirInst(kind: MirInstKind.Yield(no_value), span: nil)
+        val fallback = rc3(accum_fn([unmodelled], copy_op(1)))
+        expect(count_rc_calls(fallback, "rt_string_free", 1)).to_equal(1)
+        expect(count_rc_calls(fallback, "rt_rc_release_value", -1)).to_equal(0)
+
+describe "stage 3 byte and code point reads":
+    it "borrows the receiver of the reserved text read names":
+        for name in ["__simple_rt_string_byte_at", "__simple_rt_string_char_code_at"]:
+            val f = make_fn("read", [str_type(), MirType.i64()], [
+                text_local(0, Some("s"), LocalKind.Arg(0)),
+                int_local(1, LocalKind.Arg(1)),
+                int_local(2, LocalKind.Temp)
+            ], [rt(2, name, [copy_op(0), copy_op(1)])], const_ret())
+            val out = rc3(f)
+            expect(count_rc_calls(out, "rt_rc_retain_value", 0)).to_equal(1)
+            expect(count_rc_calls(out, "rt_rc_release_value", 0)).to_equal(1)
+
+    it "still retains for a runtime reader the pass does not know":
+        val f = make_fn("read", [str_type()], [
+            text_local(0, Some("s"), LocalKind.Arg(0)),
+            int_local(2, LocalKind.Temp)
+        ], [call_inst(2, "unknown_runtime_reader", MirCallOrigin.Runtime, [copy_op(0)])], const_ret())
+        expect(count_rc_calls(rc3(f), "rt_rc_retain_value", 0)).to_equal(2)
+
+fn direct_free_fn(origin: MirCallOrigin, extra: [MirInst]) -> MirFunction:
+    var insts: [MirInst] = [
+        call_inst(1, "mk_arr", origin, [copy_op(0)]),
+        rt(2, "rt_array_len", [copy_op(1)])
+    ]
+    for e in extra:
+        insts.push(e)
+    insts.push(rt(-1, "rt_array_free", [copy_op(1)]))
+    make_fn("direct", [MirType.i64()], [
+        int_local(0, LocalKind.Arg(0)),
+        array_local(1, LocalKind.Var),
+        int_local(2, LocalKind.Temp),
+        array_local(3, LocalKind.Var)
+    ], insts, const_ret())
+
+describe "stage 3 user-call array written straight into its named local":
+    it "adopts the callee count for the explicit free":
+        val out = rc3(direct_free_fn(MirCallOrigin.Source, []))
+        expect(count_rc_calls(out, "rt_rc_retain_value", 1)).to_equal(0)
+        expect(count_rc_calls(out, "rt_array_free", 1)).to_equal(1)
+
+    it "still retains for every other holder and for runtime results":
+        val stored = MirInst(kind: MirInstKind.StoreGlobal(SymbolId(id: 77), copy_op(1)), span: nil)
+        expect(count_rc_calls(rc3(direct_free_fn(MirCallOrigin.Source, [stored])), "rt_rc_retain_value", 1)).to_equal(1)
+        expect(count_rc_calls(rc3(direct_free_fn(MirCallOrigin.Source, [copy_inst(3, 1)])), "rt_rc_retain_value", 3)).to_equal(1)
+        expect(count_rc_calls(rc3(direct_free_fn(MirCallOrigin.Runtime, [])), "rt_rc_retain_value", 1)).to_equal(1)
+
+describe "stage 3 return contract: the caller always gets one count":
+    it "hands back a parameter with its entry count":
+        val f = make_fn("ret_param", [str_type()], [text_local(0, Some("p"), LocalKind.Arg(0))], [], copy_op(0))
+        val out = rc3(f)
+        expect(count_rc_calls(out, "rt_rc_retain_value", 0)).to_equal(1)
+        expect(count_rc_calls(out, "rt_rc_release_value", 0)).to_equal(0)
+
+    it "retains for the caller when the parameter was reassigned":
+        val f = make_fn("ret_param_w", [str_type(), str_type()], [
+            text_local(0, Some("p"), LocalKind.Arg(0)),
+            text_local(1, Some("q"), LocalKind.Arg(1))
+        ], [copy_inst(0, 1)], copy_op(0))
+        val out = rc3(f)
+        val net = net_count(out, 0)
+        expect(net >= 1).to_equal(true)
+        expect(net_count(out, 1)).to_equal(0)
+
+    it "retains a returned field":
+        for kind in [LocalKind.Var, LocalKind.Temp]:
+            val f = make_fn("ret_field", [MirType.i64()], [
+                int_local(0, LocalKind.Arg(0)),
+                text_local(1, Some("f"), kind)
+            ], [MirInst(kind: MirInstKind.GetField(LocalId(id: 1), copy_op(0), 0), span: nil)], copy_op(1))
+            expect(net_count(rc3(f), 1)).to_equal(1)
+
+    it "retains a returned array element, typed or erased":
+        for erased in [false, true]:
+            val elem = if erased: int_local(1, LocalKind.Temp) else: text_local(1, nil, LocalKind.Temp)
+            val f = make_fn("ret_elem", [text_array_type(), MirType.i64()], [
+                array_local(0, LocalKind.Arg(0)),
+                elem,
+                int_local(2, LocalKind.Arg(1))
+            ], [rt(1, "rt_array_get", [copy_op(0), copy_op(2)])], copy_op(1))
+            val out = rc3(f)
+            expect(net_count(out, 1)).to_equal(1)
+            expect(net_count(out, 0)).to_equal(0)

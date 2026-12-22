@@ -3,8 +3,9 @@
  *   src/runtime/test/windows_thread_code_dispatch_test.c \
  *   src/runtime/runtime_memtrack.c -o windows_thread_code_dispatch_test.exe
  * Include the real owner to exercise its private address classifier too.
- * Whole-program optimization removes unrelated pool entrypoints; no runtime
- * dependency stubs or replacement implementations are linked. */
+ * Whole-program optimization removes unrelated pool entrypoints. The closure
+ * registry and rt_value_unbox_int are stubbed below unless the real core
+ * runtime is linked (SIMPLE_TEST_CORE_RUNTIME). */
 #ifdef NDEBUG
 #error Assertions must remain enabled
 #endif
