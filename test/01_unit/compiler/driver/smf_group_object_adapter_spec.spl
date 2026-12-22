@@ -316,6 +316,26 @@ fn group_test_zeros(count: i64) -> [u8]:
         out.push(0)
     out
 
+# count one-byte code sections aligned to 64 KiB, the last holding last_size
+# bytes. The symbol's section index is invalid, which ends parsing before any
+# alignment padding is written.
+fn group_test_elf_aligned_code_object(count: i64, last_size: i64) -> [u8]:
+    var sections: [ElfWriterSection] = []
+    for index in 0..count:
+        sections.push(ElfWriterSection(".text", 1, 6, [195], 0, 0))
+    val raw = elf_write_object(elf_writer_config_x86_64(), sections,
+        [ElfWriterSymbol("group_alpha", 0x12, 0, 60000, 0, 1)], [])
+    var bytes: [u8] = []
+    for byte in raw:
+        bytes.push(byte as u8)
+    val headers = group_test_u32_at(bytes, 40)
+    val alignment = group_test_u32([], 65536)
+    for index in 0..count:
+        for part in 0..4:
+            bytes[headers + (index + 1) * 64 + 48 + part] = alignment[part]
+    bytes[headers + count * 64 + 32] = last_size as u8
+    bytes
+
 describe "group object SMF adapter":
     it "round-trips two ELF functions and a real external relocation":
         step("Package the emitted ELF object and read its function extents and relocation")
@@ -434,6 +454,16 @@ describe "group object SMF adapter":
         expect(smf_group_object_from_bytes_v1(
             group_test_elf_bss_object([section_cap, section_cap]),
             "linux", "x86_64").unwrap_err()).to_equal("object sections exceed total size bound")
+
+    it "bounds aligned code layout before writing its padding":
+        step("1025 sections ending at exactly 64 MiB pass and reach the bad symbol")
+        expect(smf_group_object_from_bytes_v1(
+            group_test_elf_aligned_code_object(1025, 0),
+            "linux", "x86_64").unwrap_err()).to_equal("ELF symbol has unsupported section index")
+        step("One code byte past 64 MiB is refused")
+        expect(smf_group_object_from_bytes_v1(
+            group_test_elf_aligned_code_object(1025, 1),
+            "linux", "x86_64").unwrap_err()).to_equal("object has no bounded machine code")
 
     it "keeps local function relocation targets private and index-addressable":
         step("Package a local ELF function referenced by another code symbol")

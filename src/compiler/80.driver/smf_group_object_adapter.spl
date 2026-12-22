@@ -18,6 +18,9 @@ use std.common.encoding.external_text.{bytes_to_text_checked}
 # size (smf_group_batch_load.spl), so a larger object could never be loaded.
 val GROUP_OBJECT_MAX_TOTAL_SECTION_BYTES: i64 = 134217728
 
+# Code bytes of one object laid out in .text, alignment padding included.
+val GROUP_OBJECT_MAX_CODE_BYTES: i64 = 67108864
+
 # kind: 0=ignored, 1=code, 2=writable data, 3=read-only data.
 struct GroupObjectSectionV1:
     name: text
@@ -92,6 +95,16 @@ fn group_object_align(value: i64, alignment: i64) -> Result<i64, text>:
     if value > 2147483647 - padding:
         return Err("object code layout exceeds bound")
     Ok(value + padding)
+
+# Lays code out as group_object_writer does, without writing the padding.
+fn group_object_check_code_layout(sections: [GroupObjectSectionV1]) -> Result<i64, text>:
+    var end = 0
+    for section in sections:
+        if section.kind == 1:
+            end = group_object_align(end, section.alignment)? + section.data.len()
+            if end > GROUP_OBJECT_MAX_CODE_BYTES:
+                return Err("object has no bounded machine code")
+    Ok(end)
 
 fn group_object_empty_symbol() -> GroupObjectSymbolV1:
     GroupObjectSymbolV1("", -1, 0, 0, 0, 0, false)
@@ -203,6 +216,7 @@ fn group_object_parse_elf(bytes: [u8], expected_arch: Arch) -> Result<GroupObjec
         index = index + 1
     if code_count == 0:
         return Err("ELF object has no allocated code section")
+    _ = group_object_check_code_layout(sections)?
     var symbols: [GroupObjectSymbolV1] = []
     index = 0
     for symbol in object.symbols:
@@ -411,6 +425,7 @@ fn group_object_parse_coff(bytes: [u8]) -> Result<GroupObjectV1, text>:
         i = i + 1
     if code_count == 0:
         return Err("COFF object has no executable section")
+    _ = group_object_check_code_layout(sections)?
     var symbols: [GroupObjectSymbolV1] = []
     i = 0
     while i < sym_count:
@@ -569,7 +584,7 @@ fn group_object_writer(image: GroupObjectV1,
                 code.push(byte as i64)
             if section.alignment > max_code_alignment:
                 max_code_alignment = section.alignment
-    if code.len() == 0 or code.len() > 67108864:
+    if code.len() == 0 or code.len() > GROUP_OBJECT_MAX_CODE_BYTES:
         return Err("object has no bounded machine code")
     writer.sections.push(SmfSection(".text", SectionType.Code,
         SECTION_FLAG_READ + SECTION_FLAG_EXEC, code, max_code_alignment))
