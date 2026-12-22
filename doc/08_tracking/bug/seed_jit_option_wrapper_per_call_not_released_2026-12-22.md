@@ -1,6 +1,6 @@
 # Seed JIT: an optional passed to an untyped parameter leaks its `Option` wrapper
 
-**Status:** OPEN (P3)
+Status: open
 
 Split from `seed_jit_erased_float_arg_heap_box_per_call_never_released_2026-11-27`
 (2026-12-22). P3, open. Leak only, values are right.

@@ -1,6 +1,6 @@
 # Compiled lanes: a negative `i32` returned by a libc extern reads as positive
 
-**Status:** OPEN (P1)
+Status: open
 
 Found 2026-12-22. P1 (silent wrong branch), open, Rust seed compiler.
 
