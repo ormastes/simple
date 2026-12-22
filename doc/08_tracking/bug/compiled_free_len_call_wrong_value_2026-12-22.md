@@ -27,16 +27,18 @@ The self-hosted MIR redirect for `len` also took over calls to a program's own `
 
 ## Still different, not fixed here
 
-- A value with no `len` (`len(7)`, a struct, an Option) is an error in the seed interpreter, but the seed JIT prints `<value:0xffffffffffffffff>`.
+- A value with no `len` (`len(7)`, a struct) is an error in the seed interpreter, but the seed JIT prints `<value:0xffffffffffffffff>`.
 - A user type with its own `len()`: the interpreter rejects `len(x)`, the JIT calls the method.
 - `len(tuple)` is `unresolved method call` on the self-hosted compiler; the seed gives the count.
+- An optional list: see `compiled_optional_len_wrong_value_2026-12-22`.
 
 `hir_tui_builtin_len_resolution_2026_10_10` is closed for the TUI owners, which were changed to call `.len()`; it did not cover the free call itself.
 
 ## Which lengths, lanes and callers (2026-12-22, linux-aarch64, seed of 2026-12-20)
 
 The seed's Cranelift and LLVM native binaries were wrong in the same way as its JIT. In the
-JIT, of the lengths 0 to 33, only these were wrong:
+JIT, an untyped `val n = len(xs)` was wrong for every length from 1 to 59, the longest tried.
+Stored as `i64`, of the lengths 0 to 33 only these were wrong:
 
 | Length | Result |
 |---|---|
@@ -45,8 +47,8 @@ JIT, of the lengths 0 to 33, only these were wrong:
 | 11 | 1 |
 | 19 | 0 |
 
-`[i64]`, `[text]`, `[f64]`, `[u8]`, a generic `[T]` and text were all hit. Small test data often
-passes. `in: len(xs) > 0` on a two-item list failed and stopped the program.
+`[i64]`, `[text]`, `[f64]`, `[u8]`, a generic `[T]` and text were all hit. With a typed result,
+small test data often passes. `in: len(xs) > 0` on a two-item list failed and stopped the program.
 
 Free `len(..)` calls by text search, comments, strings and files with their own `len` left out:
 none in `src/compiler`, `src/app` or `src/os`; 396 in 32 files of `src/lib`, of which 55 in four
