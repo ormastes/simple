@@ -1,7 +1,9 @@
 # Browser (simple_browser)
 
-Pointer doc for the Simple browser. Source of truth is in-tree; no separate
-GitHub releases are published for the browser.
+Pointer doc for the Simple browser. The source of truth for
+`src/app/browser/**` is [ormastes/simple-browser](https://github.com/ormastes/simple-browser);
+the in-tree files linked below are a frozen compatibility copy, so do not edit
+them here.
 
 ## Sources
 

@@ -535,6 +535,9 @@ PR owns it until it is merged or closed:
 
 ### Which repo, which tip, which reviewer (owner rules, 2026-12-22)
 
+For web, GUI, browser and window-manager work these rules override steps 1 and
+3 above, which describe a PR to `main` of this repo.
+
 1. **Land in the repo that owns the path.** Check the
    [ownership map](../../doc/03_plan/infra/ecosystem_presentation/repository_ownership.md)
    before editing. For web/GUI work:
@@ -546,11 +549,14 @@ PR owns it until it is merged or closed:
    | `src/lib/**` (web engine, 2D, DOM), `src/app/ui.web/**` (host WM) | `ormastes/simple`, `release/1.0.0` |
 
    The copies of the first two rows in this repo are frozen
-   (`push-frozen-migrated-sources`). Never add an
-   `Allow-Frozen-Legacy-Update` trailer to get past that gate. Work that spans
-   repos becomes one PR per repo, each from its own worktree.
-2. **Rebase on that repo's current tip** before the push, and read its recent
-   commits first: another session may already have landed the fix.
+   (`push-frozen-migrated-sources`). The
+   `Allow-Frozen-Legacy-Update: <id>` trailer is only for a release maintenance
+   backport with its exception id and an upstream reference; never use it to get
+   ordinary product work past the gate. Work that spans repos becomes one PR per repo, each from its own worktree.
+2. **Rebase on that repo's current tip** before the first push, and read its
+   recent commits first: another session may already have landed the fix. Once
+   the PR is open, merge the base in instead, so the reviewed commits keep
+   their shas.
 3. **Fable reviews the exact head before the merge.** An Opus review does not
    replace it unless the owner says so for that batch.
 4. **After the merge, compare content, not only ancestry.** Another lander can

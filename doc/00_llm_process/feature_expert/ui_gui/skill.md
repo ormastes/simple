@@ -134,8 +134,10 @@ Table and method: `doc/10_metrics/ui/gpu_offload/rebaseline_seed_a02ac5ab_2026-1
 ## Host WM input (`src/app/ui.web`, 2026-12-22)
 
 - **Logic is in Simple.** `wm.js` forwards raw pointer frames and runs
-  animation only. Routing, dedupe and denial state live in `HostWmPointerLane`
-  (`wm_bridge.spl`), one per WebSocket connection.
+  animation. Routing and press pairing live in `WmBridge`; hover dedupe and
+  denial state live in `HostWmPointerLane` (one per WebSocket connection), both
+  in `wm_bridge.spl`. The titlebar drag still starts in `wm.js`; moving it to
+  Simple is the target state.
 - **Never hold an input event for a later frame.** The `/ui` loop blocks on
   reads and has no idle tick, so a held event is lost when input stops. #19315
   broke this for hover; the fix is on `work/wm-pointer-lane-followup-20261222`.
