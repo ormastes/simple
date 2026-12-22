@@ -40,15 +40,28 @@ The same run also reports a race in the selfcheck's own `slow_entry`, which poll
 | `refs` | both | atomic (already) |
 | all others | spawner, before the handle is published | handle-table lock |
 
-Not covered: `rt_thread_free` while another thread is still inside a call on the same
-handle. That is a use after free in both owners and stays a caller error.
+## Join against free (`78f5d301cae79fa8a2fa4d2eeeac912805872de0`)
+
+The first fix let a join that lost the swap return at once. `thread_join_by_id` then
+frees the handle, and the winning join read `result` from freed memory. Now every
+`rt_thread_*` call holds a reference to the thread data, taken under the handle-table
+lock and not held across the join. `rt_thread_free` removes the handle from the table
+atomically. A handle also carries a generation of its slot: both callers free, and
+without it the second free released whichever new thread had taken the slot.
+
+`concurrent_join_then_free` in the selfcheck runs two such callers for 200 rounds while
+other threads start. Before: ASan reports heap-use-after-free in `rt_thread_join`, and
+without a sanitizer a new thread gets the handle still in use. After: no report.
+
+A caller that arrives after the winner has freed the handle gets 0, not nil, as for any
+dead handle. The Rust owner still frees its handle under a running join.
 
 **Evidence** (Linux aarch64, clang 23.1.8; `rt_thread_owner_contract_selfcheck`):
 
 | Run | Before | After |
 |---|---|---|
 | TSan | 10 race reports, exit 66 | 0 reports, 20 of 20 runs |
-| no sanitizer | deadlock in the concurrent-join case | 200 of 200 runs pass |
+| no sanitizer | deadlock in the concurrent-join case | 200 of 200 runs pass (repeated for the join/free fix) |
 | ASan (leak check off) | not run to completion | 20 of 20 runs pass |
 
 "Before" is the new test linked with the old `runtime_thread.c`. The `slow_entry`

@@ -1,7 +1,7 @@
 # web_render_scale_origin_top_left_not_centre_2026-11-29
 
 - Bug ID: `web_render_scale_origin_top_left_not_centre_2026-11-29`
-- Status: wait-verify
+- Status: FIXED (closed 2026-12-22, lane-vp-5)
 - Priority: P3
 - Canonical record: [doc/08_tracking/bug/db/web_render_scale_origin_top_left_not_centre_2026-11-29.sdn](db/web_render_scale_origin_top_left_not_centre_2026-11-29.sdn) (exact ID `web_render_scale_origin_top_left_not_centre_2026-11-29`).
 - Source: [src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_decl_apply.spl](../../../src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_decl_apply.spl); historical source line `1505`.
@@ -36,3 +36,11 @@ This is a registration index for the existing canonical record, not a new defect
 - **Live failing in-flow probe:** `R=20..79 20..49 B=20..59 50..59` (`rc=0`).
 - **Why no minimal fix:** `decl_apply.spl:1646-1665` only shifts origin for positioned boxes while folding `scale` into `width_v`/`height_v` (`size_fold_*`, unfolded by `layout_readback.spl`). Promoting static boxes to `position:relative` would still push siblings, and switching in-flow scale to paint-time requires HTML paint-time scale infrastructure plus updating shared `css_scale_fractional_height_chrome159_spec.spl` `AC-3`.
 - **Evidence:** [wave_l2_web_render_fixes_2026-12-21.md](../evidence/wave_l2_web_render_fixes_2026-12-21.md).
+
+## 2026-12-22 Closure Verification (`lane-vp-5`, `linux_aarch64`)
+
+- **Status:** `closed` (`fixed`) on `source_sha=209b2a75a3a916d11b21120f51ce8936fa42be07` (seed SHA-256 `8fa24ec3f70f7103e1b59f238edf6d55e88568f2faa5bcbda5d64ee35d58eb11`).
+- **Fix:** Implemented paint-time `transform: scale(...)` for in-flow boxes about `transform-origin` without changing layout size or pushing siblings (`simple_web_html_layout_renderer_{core,decl_apply,layout_engine,layout_foundation,style}.spl`, `script/layout_readback.spl`).
+- **Reproducer spec:** `test/01_unit/browser_engine/css_scale_inflow_origin_chrome159_spec.spl` -> **4/4 PASS** (`--mode=interpreter`).
+- **Prevention specs:** `test/01_unit/browser_engine/css_scale_decimal_chrome159_spec.spl` (**6/6 PASS**), `test/01_unit/browser_engine/css_scale_float_precision_chrome159_spec.spl` (**2/2 PASS**), `test/01_unit/browser_engine/css_scale_fractional_height_chrome159_spec.spl` (**3/3 PASS**, AC-3 updated to Chrome 159), `test/01_unit/lib/gc_async_mut/gpu/browser_engine/css_decl_apply_transform_spec.spl` (**61/61 PASS**).
+- **Evidence:** [doc/08_tracking/evidence/vp_close_wave1_lane5_2026-12-22.md](../evidence/vp_close_wave1_lane5_2026-12-22.md)

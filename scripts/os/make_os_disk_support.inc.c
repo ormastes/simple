@@ -149,6 +149,24 @@ static void write_atomic_replace_descriptor(void)
     write_u32(descriptor, 16, SECTOR_SIZE);
     write_u32(descriptor, 20, 0U);
     write_u32(descriptor, 20, crc32c_bytes(descriptor, SECTOR_SIZE));
+
+    /* An empty DONE record in bank 1, so that a torn first header in bank 0 has
+     * a valid bank to fall back to. The fixed CRC keeps it identical to
+     * fat32_replace_empty_journal_header in fat32_atomic_replace.spl, whose
+     * spec expects the same value. A driver refuses any other record. */
+    unsigned char *bank1 = g_image +
+        (size_t)(SIMPLEOS_REPLACE_JOURNAL_START +
+                 SIMPLEOS_REPLACE_JOURNAL_SECTORS / 2) * SECTOR_SIZE;
+    memset(bank1, 0, SECTOR_SIZE);
+    write_u32(bank1, 0, 0x4A524153U); /* "SARJ", little endian */
+    write_u32(bank1, 4, 1U);
+    write_u32(bank1, 8, 1U);  /* bank */
+    write_u32(bank1, 12, 3U); /* DONE */
+    write_u32(bank1, 24, SECTOR_SIZE);
+    uint32_t crc = crc32c_bytes(bank1, SECTOR_SIZE);
+    if (crc != 0x14462B6AU)
+        die("empty replace journal does not match the SimpleOS driver");
+    write_u32(bank1, 172, crc);
 }
 
 static size_t cluster_offset(int cluster)

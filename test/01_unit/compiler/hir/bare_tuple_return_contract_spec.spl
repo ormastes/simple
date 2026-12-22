@@ -1,0 +1,88 @@
+"""Contract and prevention spec for bare `-> tuple` return arity inference.
+
+Bug: stage2_bare_tuple_return_type_index_arity_2026-11-07. Verifies:
+- MatchCase arm tuple literals (e.g. ml_kem_kpke.kpke_keygen_params pattern)
+  infer the widest returned tuple arity instead of collapsing to Tuple([]).
+- Loop-body early `return` tuple literals and nested `if`/`else` (`IfChain`)
+  tuple literals infer their widest arity (with `any` fallback where
+  `infer_simple_type_name_ast` does not track locals or bool literals).
+- Explicit element annotations keep their declared element types unchanged.
+- Forwarding-call bare `-> tuple` wrappers stay explicitly pinned at arity 0
+  until interprocedural tuple-return inference or explicit annotations land.
+"""
+
+use std.spec.{describe, expect, it}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_types.{HirTypeKind}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+
+fn bare_tuple_hir_signature(source: text, fn_name: text) -> text:
+    """Return 'arity:kind0,kind1,...' for `fn_name`, or 'MISSING' / 'NOT_TUPLE'."""
+    val parsed = parse_full_frontend(source, "{fn_name}.spl", fn_name, Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("{fn_name}.spl")
+    val hir = hir_lowering.lower_module(parsed)
+    var result = "MISSING"
+    for function_ in hir.functions.values():
+        if function_.name == fn_name:
+            match function_.return_type.kind:
+                case HirTypeKind.Tuple(elems):
+                    var names: [text] = []
+                    for elem in elems:
+                        val kind_name = match elem.kind:
+                            case HirTypeKind.Int(_, _): "int"
+                            case HirTypeKind.Str: "text"
+                            case HirTypeKind.Bool: "bool"
+                            case HirTypeKind.Any: "any"
+                            case _: "other"
+                        names.push(kind_name)
+                    result = "{elems.len()}:" + names.join(",")
+                case _:
+                    result = "NOT_TUPLE"
+    result
+
+describe "bare tuple return contract and prevention":
+    it "infers arity 5 from a match arm tuple literal fallback":
+        val src = "enum R:\n    Ok(v: i64)\n    Err(e: text)\n\n" +
+            "fn bt_match(r: R) -> tuple:\n" +
+            "    match r:\n" +
+            "        case Ok(v): v\n" +
+            "        case Err(_): ([], [], [], [], [])\n"
+        expect(bare_tuple_hir_signature(src, "bt_match")).to_equal("5:any,any,any,any,any")
+
+    it "picks the widest tuple literal across match arms":
+        val src = "enum K:\n    A\n    B\n\n" +
+            "fn bt_match_wide(k: K) -> tuple:\n" +
+            "    match k:\n" +
+            "        case A: (1, \"x\")\n" +
+            "        case B: (1, \"x\", true, 4)\n"
+        expect(bare_tuple_hir_signature(src, "bt_match_wide")).to_equal("4:int,text,any,int")
+
+    it "infers arity from an early return inside a loop":
+        val src = "fn bt_loop(n: i64) -> tuple:\n" +
+            "    var i = 0\n" +
+            "    while i < n:\n" +
+            "        return (i, \"hit\", true)\n" +
+            "    (0, \"miss\", false)\n"
+        expect(bare_tuple_hir_signature(src, "bt_loop")).to_equal("3:any,text,any")
+
+    it "infers the widest arity across nested if/else branches (IfChain)":
+        val src = "fn bt_nested_if(a: i64, b: i64) -> tuple:\n" +
+            "    if a > 0:\n" +
+            "        (a, \"pos\")\n" +
+            "    else:\n" +
+            "        if b > 0:\n" +
+            "            (b, \"b\", true)\n" +
+            "        else:\n" +
+            "            (0, \"z\")\n"
+        expect(bare_tuple_hir_signature(src, "bt_nested_if")).to_equal("3:int,text,any")
+
+    it "preserves explicit tuple element types":
+        val src = "fn bt_explicit(a: i64, s: text) -> (i64, text, bool):\n    (a, s, true)\n"
+        expect(bare_tuple_hir_signature(src, "bt_explicit")).to_equal("3:int,text,bool")
+
+    it "documents forwarding-call bare tuple wrappers stay arity 0 without annotation":
+        val src = "fn bt_inner(a: i64) -> tuple:\n    (a, 2)\n\n" +
+            "fn bt_wrap(a: i64) -> tuple:\n    bt_inner(a)\n"
+        expect(bare_tuple_hir_signature(src, "bt_wrap")).to_equal("0:")

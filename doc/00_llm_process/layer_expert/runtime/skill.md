@@ -232,8 +232,12 @@ box can belong to the spawner's transient scope. Coverage:
 `executor.rs`, covered by `executor_tests.rs`. Never allocate a runtime object
 inside a `with_typed_ptr` closure: it holds a registry shard lock.
 
-The closure word must name code or a readable record of code; `spl_worker_callable`
-returns 0 for anything else. On Linux that needs `/proc/self/maps`, because JIT code
+The closure word of a spawn or pool submit must name code or a readable record of
+code. `spl_native_callable_shape` (`rt_native_code_probe_private.h`) is the one check;
+spawn and `rt_pool_submit` return 0 for anything else, state submits -3. Callers must
+test the handle: 0 never ran the closure. On Linux that needs `/proc/self/maps`, because JIT code
 is in no ELF segment. The BSDs cannot tell and take the word as given. `done` is
 release/acquire and `joined` is swapped: keep any new field of `RtThreadData`
-either atomic or written before the handle is published.
+either atomic or written before the handle is published. Reach it only through
+`spl_thread_data_acquire`, which holds a reference: another thread may free the handle
+during a join.
