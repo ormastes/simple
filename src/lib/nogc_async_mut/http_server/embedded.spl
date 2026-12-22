@@ -44,6 +44,8 @@ use std.nogc_async_mut.io.tcp_backend.{
 }
 use std.nogc_async_mut.io.time_ops.{current_time_ms}
 use std.io_runtime.{thread_sleep}
+use std.nogc_sync_mut.io_runtime.{file_read_bytes_at}
+use std.nogc_sync_mut.sosix.network.{sosix_tcp_write}
 use std.common.base_encoding.{bytes_to_text}
 use std.http_server.connection.{Connection, DEFAULT_MAX_KEEPALIVE_REQUESTS}
 use std.http_server.response.{build_error, status_reason}
@@ -53,7 +55,8 @@ use std.http_server.shared.{
 use std.http_server.types.{
     ConnectionAction, HttpRequestData, HttpResponseData, default_response_data
 }
-use std.nogc_async_mut.io.file_ops.{file_read_text, file_exists, file_size}
+use std.nogc_async_mut.io.file_ops.{file_read_text, file_size}
+use std.http_server.static_file.{static_file_real_path}
 
 extern fn rt_io_tcp_accept(fd: i64) -> i64
 extern fn rt_io_tcp_accept_timeout(fd: i64, ms: i64) -> i64
@@ -80,6 +83,22 @@ fn _embedded_write_all(fd: i64, wire: text) -> bool:
             attempts = attempts + 1
             thread_sleep(1)
     offset >= total
+
+fn _embedded_write_all_bytes(fd: i64, wire: [u8]) -> bool:
+    """As _embedded_write_all, for a response that is not text."""
+    var offset: i64 = 0
+    var attempts: i64 = 0
+    while offset < wire.len() and attempts < 64:
+        val end = if wire.len() - offset > 8192: offset + 8192 else: wire.len()
+        val written = unsafe(capabilities: [ffi]):
+            sosix_tcp_write(fd, wire.slice(offset, end))
+        if written > 0:
+            offset = offset + written
+            attempts = 0
+        else:
+            attempts = attempts + 1
+            thread_sleep(1)
+    offset >= wire.len()
 
 # ============================================================================
 # Route Entry
@@ -329,8 +348,14 @@ class EmbeddedHttpServer:
                             val resp = match conn.request:
                                 Some(req): self._dispatch_request(req)
                                 None: build_error(500, "No request data")
-                            conn.set_response(resp, keepalive_s)
-                            if not _embedded_write_all(fd, conn.get_response_bytes()):
+                            var sent = false
+                            if resp.body_bytes.len() > 0:
+                                conn.set_response_bytes(resp, keepalive_s)
+                                sent = _embedded_write_all_bytes(fd, conn.get_response_bytes_buf())
+                            else:
+                                conn.set_response(resp, keepalive_s)
+                                sent = _embedded_write_all(fd, conn.get_response_bytes())
+                            if not sent:
                                 keep_conn = false
                             else:
                                 action = conn.on_write_complete(now)
@@ -433,11 +458,20 @@ class EmbeddedHttpServer:
             var file_path = request.path
             if file_path == "/":
                 file_path = "/index.html"
-            val full_path = self.static_root + file_path
-            if file_exists(full_path):
+            val full_path = static_file_real_path(self.static_root, self.static_root + file_path)
+            if full_path != "":
                 val content = file_read_text(full_path)
                 val ctype = embedded_mime_type(file_path)
-                return self._response_with_type(200, content, ctype)
+                var resp = self._response_with_type(200, content, ctype)
+                val size = file_size(full_path)
+                if content.byte_len() != size:
+                    # Not text (the text read yields ""): send the file's own bytes.
+                    val raw = file_read_bytes_at(full_path, 0, size)
+                    if raw.is_none():
+                        return build_error(500, "file could not be read")
+                    resp.body = ""
+                    resp.body_bytes = raw ?? []
+                return resp
 
         self._response_with_type(404, "Not Found", "text/plain")
 

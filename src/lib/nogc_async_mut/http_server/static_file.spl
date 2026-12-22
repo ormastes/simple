@@ -28,7 +28,9 @@ use std.http_server.response.{
 use std.http_server.error.{HttpServerError}
 use std.http_server.compression.{compress_response_body, supported_encodings}
 use std.nogc_async_mut.http.accept_encoding.{negotiate_encoding}
-use std.nogc_async_mut.io.file_ops.{file_exists, file_size, file_read_text, file_stat}
+use std.nogc_async_mut.io.file_ops.{file_size, file_read_text, file_stat}
+use std.nogc_sync_mut.fs.host_path.{host_path_native, host_path_canonical}
+use std.nogc_sync_mut.sffi.fs.{file_canonicalize}
 use std.nogc_async_mut.io.dir_ops.{is_dir}
 use std.crypto.types.{crypto_text_to_bytes as text_to_bytes}
 
@@ -381,8 +383,9 @@ class StaticFileHandler:
         if is_dir(file_path):
             actual_path = file_path + "/" + self.index_file
 
-        # Check file exists
-        if not file_exists(actual_path):
+        # Check file exists, inside the root
+        actual_path = static_file_real_path(root_dir, actual_path)
+        if actual_path == "":
             return build_not_found()
 
         # Get file size and MIME type
@@ -487,10 +490,15 @@ class StaticFileHandler:
         var base_resp: HttpResponseData
         if size <= 65536:
             val content = file_read_text(actual_path)
-            val accept = _get_header_ci(request.headers, "accept-encoding")
-            base_resp = self.cache.serve_compressed_or_plain_variant(
-                content, mime, actual_path, accept, etag
-            )
+            if content.byte_len() != size:
+                # Not text (the text read yields ""): send the file's own bytes
+                # without polluting the compression cache with an empty entry.
+                base_resp = build_file_response(actual_path, mime, size)
+            else:
+                val accept = _get_header_ci(request.headers, "accept-encoding")
+                base_resp = self.cache.serve_compressed_or_plain_variant(
+                    content, mime, actual_path, accept, etag
+                )
         else:
             base_resp = build_file_response(actual_path, mime, size)
 
@@ -747,6 +755,28 @@ fn resolve_path(root: text, relative: text) -> text:
         root + relative
     else:
         root + "/" + relative
+
+pub fn static_file_real_path(root: text, path: text) -> text:
+    """The real path of `path` if it lies inside `root`, else "".
+
+    Every static route goes through here. Symbolic links are resolved on both
+    sides, so a link cannot lead out of the root. An empty root serves nothing,
+    and so does a host without realpath.
+
+    The file is opened by the returned path afterwards. Whoever can replace a
+    directory of the root by a link between the two still wins; the runtime
+    cannot open first and then name the opened file.
+    """
+    if root == "":
+        return ""
+    val raw_root = file_canonicalize(host_path_native(root)) ?? ""
+    val raw = file_canonicalize(host_path_native(path)) ?? ""
+    if raw_root == "" or raw == "":
+        return ""
+    val real_root = host_path_canonical(raw_root)
+    val real = host_path_canonical(raw)
+    val inside = if real_root.ends_with("/"): real_root else: real_root + "/"
+    if real.starts_with(inside): real else: ""
 
 fn is_safe_path(resolved: text, root: text) -> bool:
     """Check that resolved path doesn't escape root directory.
