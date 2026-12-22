@@ -53,3 +53,11 @@ research
   real Simple process not done yet.
 - hostwm lane: branch work/rel100-theme-hostwm-20261222. simpleos lane: work/rel100-theme-simpleos-20261222
   (768-row paint and degraded windows; another session owns baremetal_stubs.c, rt_extras.c, engine.spl).
+
+### 2026-12-22 16:00 — evidence rules after the rc.71 interpreter fault
+
+- Fault: in the rc.71 interpreter (all of `simple run`, whatever SIMPLE_EXECUTION_MODE says) `arr[i] = v` turns every element of that array into unknown. Dict writes by key and `push` are fine. Negative and truthiness checks on such arrays can pass falsely.
+- Pixel, input and timing evidence for steps 3-5 must come from native builds (`native-build --entry-closure --backend llvm --target x86_64-pc-windows-gnu`, llvm-mingw). Proven on an import-free script only so far.
+- Not accepted as verification: the SimpleOS lane's `draw_ir_glass_material_spec` 8/8 and `draw_ir_adv_spec` 63/71. They ran on the Rust seed, which AGENTS.md:334 does not allow for tests. To be rerun in a native build after the RW-8 merge.
+- Step 6: both faults OPEN. 6 of 6 cycles used, no clean boot. More boots need the user. Kernel build is blocked by two call-arity errors that the "Landing status check" session is fixing.
+- Frozen paths (src/os, examples/09_embedded/simple_os, src/app/browser): no Allow-Frozen-Legacy-Update trailer without the user's approval. Requested, not answered.
