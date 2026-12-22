@@ -2058,12 +2058,19 @@ impl CodegenEmitter for LlvmEmitter<'_> {
                     .build_int_truncate(int_val, rv_type, "trunc")
                     .map_err(|e| format!("trunc failed: {}", e))?;
             }
-            let three = rv_type.const_int(3, false);
-            let boxed = self
-                .builder
-                .build_left_shift(int_v, three, "box_shl")
-                .map_err(|e| format!("shl failed: {}", e))?;
-            self.set(dest, boxed.into());
+            let boxed = if rv_width == 64 {
+                // Delegate to runtime `rt_value_int` so inline values keep
+                // `(i << 3) | TAG_INT(0)` and wide (>61-bit signed) values are
+                // heap-boxed without truncation, matching `functions.rs`.
+                self.call_runtime("rt_value_int", &[int_v.into()])?
+            } else {
+                let three = rv_type.const_int(3, false);
+                self.builder
+                    .build_left_shift(int_v, three, "box_shl")
+                    .map_err(|e| format!("shl failed: {}", e))?
+                    .into()
+            };
+            self.set(dest, boxed);
         } else {
             self.set(dest, val);
         }
