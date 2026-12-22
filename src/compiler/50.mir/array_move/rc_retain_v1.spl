@@ -150,6 +150,18 @@ fn rc_retain_v1(func: MirFunction, level: i64 = 1) -> MirFunction:
                 if alias.src >= 0 and text_local.contains(alias.src):
                     text_local[alias.dest] = true
         round = round + 1
+    # Stages 2-3 release, so every store the release pass treats as a holder
+    # (a global, a dict or any other unknown runtime call) must retain here too.
+    # Which runtime calls only borrow does not depend on the level: ask as 3.
+    var edges: [RcrAlias] = []
+    var modelled = true
+    if level >= 2:
+        for block in func.blocks:
+            for inst in block.instructions:
+                edges.push(rcr_alias_of(inst))
+                if not rcs_inst_shape(inst).modelled:
+                    modelled = false
+    val may_rc: Dict<i64, bool> = if level >= 2 and modelled: rcs_may_be_rc_locals(func, edges) else: {}
     var changed = false
     var blocks: [MirBlock] = []
     for block in func.blocks:
@@ -160,8 +172,8 @@ fn rc_retain_v1(func: MirFunction, level: i64 = 1) -> MirFunction:
                 insts.push(rcr_retain_inst(a, entry_span))
                 changed = true
         for inst in block.instructions:
-            for v in rcr_stored_values(inst):
-                if v >= 0 and (text_local.contains(v) or word_local.contains(v)):
+            for v in (if level >= 2: rcs_escaping_values(inst, 3) else: rcr_stored_values(inst)):
+                if v >= 0 and (level < 2 or not modelled or may_rc.contains(v)) and (text_local.contains(v) or word_local.contains(v)):
                     insts.push(rcr_retain_inst(v, inst.span))
                     changed = true
             insts.push(inst)
