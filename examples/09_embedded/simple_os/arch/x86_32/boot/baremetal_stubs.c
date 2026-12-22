@@ -489,6 +489,14 @@ RuntimeValue rt_string_new(RuntimeValue data, RuntimeValue len_val)
 /* The heap is 4 MiB, so keep the cache small. */
 #define TEXT_LITERAL_CACHE_SIZE 1024u
 #include "../../common/boot/baremetal_text_literal_cache.h"
+#include "../../common/boot/text_codepoint_runtime.h"
+
+/* n.chr(): takes the raw code point; an invalid one gives an empty text. */
+RuntimeValue rt_char_from_code(int64_t code)
+{
+    RuntimeValue text = text_dot_from_char_code(code);
+    return IS_NIL(text) ? rt_string_new(0, 0) : text;
+}
 
 RuntimeValue rt_string_from_cstr(const char *cstr)
 {
