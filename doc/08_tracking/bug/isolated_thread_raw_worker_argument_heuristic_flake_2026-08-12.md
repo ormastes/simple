@@ -345,6 +345,10 @@ u64 arguments and rejects mutable arrays, where C shares the handle; Rust does n
 accept the legacy `(0, closure)` order; and under kind ADDRESS, Rust rejects an
 unboxed argument word whose low bits look like a heap tag, where C passes it on.
 
+A fourth difference was missed when this list was first written: C pinned a
+registered closure until the worker was done and Rust did not. Fixed in `db605a07ef7cfac494ee627271642f8656f4ea06`,
+see `isolated_thread_inputs_freed_by_spawner_scope_2026-12-22`.
+
 **What the runtime still cannot tell apart**, by design of the entry points:
 
 - Under kind VALUE the arguments must be boxed. An unboxed multiple of 8 is read

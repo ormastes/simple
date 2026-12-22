@@ -141,6 +141,15 @@ pub enum LowerError {
     )]
     ResultMethodNotFound { method: String },
 
+    /// `len(o)` / `o.len()` / `o.length()` directly on an optional `T?` or
+    /// `Option<T>` receiver. Without this check compiled lowering yields silent
+    /// wrong values (raw counts decoded as tagged words or `-1`).
+    /// doc/08_tracking/bug/compiled_optional_len_wrong_value_2026-12-22.md
+    #[error(
+        "SIMPLE_JIT_STRICT: no method `{method}` on `Option<..>`; unwrap or match the Option first (e.g. `o.unwrap().{method}(..)` or `o!.{method}(..)`)"
+    )]
+    OptionMethodNotFound { method: String },
+
     /// An untyped value (unannotated parameter or return) reached a typed use
     /// outside `unsafe` / script mode. A warning by default; an error under
     /// `SIMPLE_STRICT_ANY=1`, where the strict marker keeps the JIT catch site

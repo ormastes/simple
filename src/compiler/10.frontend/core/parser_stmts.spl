@@ -47,7 +47,7 @@ use compiler.core.ast.{EXPR_BINARY, EXPR_UNARY, EXPR_CALL, EXPR_METHOD_CALL, EXP
 use compiler.core.ast.{decl_get_fields, decl_get_field_types, decl_get_field_defaults, DECL_STRUCT, expr_struct_lit, expr_array_lit, expr_ident, expr_call, expr_binary, expr_nil_lit, expr_field_access, expr_bool_lit, expr_string_lit}
 use compiler.core.ast.{expr_int_lit, expr_float_lit, DECL_ENUM}
 use compiler.core.ast.{expr_array_repeat}
-use compiler.core.ast_expr.{expr_mark_colon_block}
+use compiler.core.ast_expr.{expr_mark_colon_block, expr_mark_named_fn}
 use compiler.core.ast.{expr_if_expr, expr_for_expr, expr_while_expr, expr_match_expr}
 use compiler.core.ast.{expr_pass, expr_pass_with_msg, expr_pass_todo, expr_pass_todo_call, expr_pass_do_nothing, expr_pass_dn}
 use compiler.core.ast.{expr_unit, expr_block, expr_lambda}
@@ -229,6 +229,12 @@ fn normalize_wildcard_pattern(pattern_idx: i64) -> i64:
     if rationale == "":
         return pattern_idx
     expr_ident("_", 0)
+
+# The `case _` arm the parser adds itself when it lowers `if val` / `while val` /
+# `val ... else` to a match. No source `case _` exists for the author to explain,
+# so the arm states its own rationale and the required_comment lint accepts it.
+fn synthesized_fallthrough_arm(body: [i64]) -> i64:
+    arm_new_with_binding_and_rationale(expr_ident("_", 0), -1, body, "", "parser-generated fallthrough arm")
 
 fn is_mut_pattern_marker(pattern_idx: i64) -> bool:
     if pattern_idx < 0:
@@ -1480,11 +1486,12 @@ fn parse_statement() -> i64:
             parser_advance()
             val representation_owner = representation_declaration_begin_v1("nested_callable")
             val previous_collection_owner = parser_collection_site_owner_push(me_stmt_name)
-            val me_stmt_lambda = parse_fn_lambda_after_kw()
+            val (me_stmt_lambda, me_stmt_type) = parse_fn_lambda_after_kw_typed()
+            expr_mark_named_fn(me_stmt_lambda)
             parser_collection_site_owner_restore(previous_collection_owner)
             lex_snapshot_commit(me_snap)
             representation_declaration_end_v1(representation_owner, -1, me_stmt_name)
-            return stmt_val_decl(me_stmt_name, 0, me_stmt_lambda, 0)
+            return stmt_val_decl(me_stmt_name, me_stmt_type, me_stmt_lambda, 0)
         lex_snapshot_rollback(me_snap)
         parser_tok_restore(me_tok_nums, me_tok_text)
 
@@ -1495,12 +1502,10 @@ fn parse_statement() -> i64:
     # identifier (name) here vs. `(` there (handled by parse_fn_lambda_after_kw
     # via parse_expr's primary-expr fallback below).
     # Desugars to `val NAME = fn(...): body` (a local binding of the lambda).
-    # Seed-semantics note (verified with bin/simple run on the Rust seed):
-    # named nested fns work when called normally (interpreter resolves by
-    # name; JIT/HIR lowering falls back to the interpreter for this shape),
-    # but self-recursive calls fail seed-wide ("function X not found" — the
-    # seed never pre-binds the name before evaluating the body). This
-    # desugar matches that: it supports the non-recursive case only.
+    # The lambda is marked, so HIR lowering puts NAME in scope in the body and
+    # the function can call itself, as on the seed interpreter (the seed JIT
+    # declines the shape and falls back to it). `val NAME = \x: ...` stays
+    # unmarked: its own name is not in scope in its initializer.
     if kind == TOK_KW_FN:
         val representation_owner = representation_declaration_begin_v1("nested_callable")
         parser_advance()  # consume fn
@@ -1510,6 +1515,7 @@ fn parse_statement() -> i64:
             parser_advance()  # consume name
             val previous_collection_owner = parser_collection_site_owner_push(nested_fn_name)
             val (nested_lambda, nested_fn_type) = parse_fn_lambda_after_kw_typed()
+            expr_mark_named_fn(nested_lambda)
             parser_collection_site_owner_restore(previous_collection_owner)
             representation_declaration_end_v1(representation_owner, -1, nested_fn_name)
             return stmt_val_decl(nested_fn_name, nested_fn_type, nested_lambda, 0)
@@ -1690,8 +1696,7 @@ fn parse_refutable_val_else_stmt(ctor_name: text) -> i64:
     var then_body: [i64] = []
     then_body.push(stmt_expr_stmt(expr_ident(bind_name, 0), 0))
     arm_indices.push(arm_new_with_binding_and_rationale(pattern, -1, then_body, "", ""))
-    val wildcard = expr_ident("_", 0)
-    arm_indices.push(arm_new_with_binding_and_rationale(wildcard, -1, else_body, "", ""))
+    arm_indices.push(synthesized_fallthrough_arm(else_body))
     val match_expr = expr_match_expr(init, arm_indices, 0)
     stmt_val_decl(bind_name, 0, match_expr, 0)
 
@@ -2111,7 +2116,7 @@ fn parse_if_stmt() -> i64:
             var wildcard_body = tail
             if wildcard_body.len() == 0:
                 wildcard_body.push(stmt_expr_stmt(expr_unit(0), 0))
-            arm_indices.push(arm_new_with_binding_and_rationale(expr_ident("_", 0), -1, wildcard_body, "", ""))
+            arm_indices.push(synthesized_fallthrough_arm(wildcard_body))
             current_stmt = stmt_match_stmt(arm_init[ai], arm_indices, decision_span)
         tail = []
         tail.push(current_stmt)
@@ -2247,7 +2252,7 @@ fn parse_while_stmt() -> i64:
             arm_indices.push(arm_new_with_binding_and_rationale(stored_pattern, -1, body, "", rationale))
             var wildcard_body: [i64] = []
             wildcard_body.push(stmt_break_stmt(0))
-            arm_indices.push(arm_new_with_binding_and_rationale(expr_ident("_", 0), -1, wildcard_body, "", ""))
+            arm_indices.push(synthesized_fallthrough_arm(wildcard_body))
             val match_span = flat_span_new(decision_start, lex_token_start_get(), decision_line, decision_col)
             val match_stmt = stmt_match_stmt(init_expr, arm_indices, match_span)
             var loop_body: [i64] = []
@@ -3021,10 +3026,9 @@ fn parse_if_expr() -> i64:
                 var then_arm_body: [i64] = []
                 then_arm_body.push(stmt_expr_stmt(arm_thens[ai], 0))
                 arm_indices.push(arm_new_with_binding_and_rationale(stored_pattern, -1, then_arm_body, "", rationale))
-                val wildcard_pattern = expr_ident("_", 0)
                 var wildcard_body: [i64] = []
                 wildcard_body.push(stmt_expr_stmt(result, 0))
-                arm_indices.push(arm_new_with_binding_and_rationale(wildcard_pattern, -1, wildcard_body, "", ""))
+                arm_indices.push(synthesized_fallthrough_arm(wildcard_body))
                 result = expr_match_expr(arm_inits[ai], arm_indices, 0)
             else:
                 val span_id = flat_span_new(arm_starts[ai], arm_ends[ai], arm_lines[ai], arm_cols[ai])
@@ -3233,6 +3237,7 @@ export var_no_init_default_expr, fixed_array_no_init_default_expr
 export struct_zero_expr_v1
 export set_noinit_robust_mode_v1, noinit_robust_mode_v1
 export set_noinit_kernel_module_v1
+export synthesized_fallthrough_arm
 export parse_if_stmt, parse_for_stmt, parse_while_stmt
 export parse_match_stmt_tail, parse_match_expr_tail, g33_kw_ident_follow
 export parse_unsafe_block_expr_if_present

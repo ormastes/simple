@@ -1,6 +1,6 @@
 use super::super::super::types::*;
 use super::super::*;
-use super::parse_and_lower;
+use super::{parse_and_lower, parse_and_lower_lenient};
 use simple_parser::{Parser, Type};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -2562,4 +2562,69 @@ fn arrow_update_lowers_to_assign_in_stmt_and_block_in_value_position() {
         "value-position arrow update must lower to Block([Assign, target]), got {:?}",
         val_expr.kind
     );
+}
+
+// Bug: compiled_free_len_call_wrong_value_2026-12-22.
+#[test]
+fn free_len_is_the_len_method_and_an_i64() {
+    let returned = |source: &str| {
+        let module = parse_and_lower_lenient(source).expect("free len fixture");
+        let probe = module.functions.iter().find(|f| f.name == "probe").expect("probe");
+        match probe.body.last() {
+            Some(HirStmt::Return(Some(value))) => value.clone(),
+            other => panic!("expected a return, got {other:?}"),
+        }
+    };
+    for ty in ["[i64]", "[text]", "text", "any"] {
+        let free = returned(&format!("fn probe(x: {ty}) -> i64:\n    return len(x)\n"));
+        let method = returned(&format!("fn probe(x: {ty}) -> i64:\n    return x.len()\n"));
+        assert_eq!(free.ty, TypeId::I64, "len({ty}) returns a raw i64");
+        assert_eq!(format!("{:?}", free.kind), format!("{:?}", method.kind), "len({ty})");
+    }
+    let user = returned("fn len(x: i64) -> bool:\n    return x > 0\n\nfn probe(x: i64) -> bool:\n    return len(x)\n");
+    assert_eq!(user.ty, TypeId::BOOL, "a declared len must win over the builtin");
+}
+
+// Bug: compiled_optional_len_wrong_value_2026-12-22.
+#[test]
+fn len_and_length_on_optional_are_rejected_while_unwrapped_forms_lower() {
+    for (ty, expr) in [
+        ("[i64]?", "len(o)"),
+        ("[i64]?", "o.len()"),
+        ("[i64]?", "o.length()"),
+        ("[i64]?", "o.len"),
+        ("[i64]?", "o.length"),
+        ("text?", "len(o)"),
+        ("text?", "o.len()"),
+        ("text?", "o.len"),
+        ("text?", "o.length"),
+        ("Option<[i64]>", "len(o)"),
+        ("Option<[i64]>", "o.len()"),
+        ("Option<[i64]>", "o.len"),
+        ("Option<[i64]>", "o.length"),
+    ] {
+        let err = parse_and_lower(&format!(
+            "fn bad(o: {ty}) -> i64:\n    return {expr}\n"
+        ))
+        .expect_err(&format!("{expr} on {ty} must be rejected"));
+        let msg = format!("{err}");
+        assert!(msg.contains("SIMPLE_JIT_STRICT:"), "{ty} {expr}: {msg}");
+        assert!(msg.contains("no method `") && msg.contains("Option<..>"), "{ty} {expr}: {msg}");
+    }
+
+    // An unrelated struct defining `len` must not bypass the Option check.
+    let shadowed = "struct Box:\n    n: i64\n\nimpl Box:\n    fn len(self) -> i64:\n        self.n\n\nfn bad(o: [i64]?) -> i64:\n    return o.len()\n";
+    let err = parse_and_lower(shadowed).expect_err("unrelated Box.len must not bypass Option.len rejection");
+    assert!(format!("{err}").contains("Option<..>"), "{err}");
+
+    // Unwrapped / coalesced / matched forms remain admitted.
+    for body in [
+        "return len(o!)",
+        "return o.unwrap().len()",
+        "return (o ?? []).len()",
+        "if val Some(xs) = o:\n        return len(xs)\n    return 0",
+    ] {
+        parse_and_lower(&format!("fn ok(o: [i64]?) -> i64:\n    {body}\n"))
+            .unwrap_or_else(|e| panic!("`{body}` must lower: {e}"));
+    }
 }
