@@ -162,6 +162,64 @@ static void concurrent_joins_have_one_winner(void) {
     }
 }
 
+/* thread_join_by_id (src/lib/nogc_sync_mut/concurrent/thread.spl) joins and then
+ * frees. Two such callers on one handle: the one that loses the join frees while
+ * the other still joins, and both free. Meanwhile new threads take the freed
+ * slot; the second free must not hit them.
+ * bug: isolated_thread_done_flag_data_race_2026-12-22 */
+#ifdef _WIN32
+static DWORD WINAPI join_free_main(LPVOID raw) {
+#else
+static void* join_free_main(void* raw) {
+#endif
+    Joiner* j = (Joiner*)raw;
+    j->got = rt_thread_join(j->handle);
+    rt_thread_free(j->handle);
+    return 0;
+}
+static void concurrent_join_then_free(void) {
+    static int64_t rec[2];
+    rec[0] = (int64_t)(intptr_t)&nap_entry;
+    rec[1] = DIRECT_MARKER;
+    for (int round = 0; round < 200; round++) {
+        Joiner j[2];
+        int64_t h = rt_thread_spawn_isolated_kind(KIND_ADDRESS, (int64_t)(intptr_t)rec, 4242);
+        assert(h != 0);
+#ifdef _WIN32
+        HANDLE t[2];
+#else
+        pthread_t t[2];
+#endif
+        for (int i = 0; i < 2; i++) {
+            j[i] = (Joiner){ h, -1 };
+#ifdef _WIN32
+            t[i] = CreateThread(NULL, 0, join_free_main, &j[i], 0, NULL);
+            assert(t[i] != NULL);
+#else
+            const int rc = pthread_create(&t[i], NULL, join_free_main, &j[i]);
+            assert(rc == 0);
+#endif
+        }
+        for (int i = 0; i < 4; i++) {
+            const int64_t other = rt_thread_spawn_isolated_kind(KIND_ADDRESS, (int64_t)(intptr_t)rec, 77 + i);
+            assert(other != 0 && other != h);
+            assert(rt_thread_join(other) == 77 + i);
+            rt_thread_free(other);
+        }
+        for (int i = 0; i < 2; i++) {
+#ifdef _WIN32
+            WaitForSingleObject(t[i], INFINITE);
+            CloseHandle(t[i]);
+#else
+            pthread_join(t[i], NULL);
+#endif
+        }
+        /* The loser gets nil, or 0 when the winner had already freed h. */
+        assert((j[0].got == 4242) + (j[1].got == 4242) == 1);
+        assert(rt_thread_join(h) == 0);
+    }
+}
+
 int main(void) {
     static int64_t record[2];
     static int64_t direct[2];
@@ -229,6 +287,7 @@ int main(void) {
 
     done_publishes_worker_writes();
     concurrent_joins_have_one_winner();
+    concurrent_join_then_free();
 
     /* Explicit worker-closure kind (isolated_thread_raw_worker_argument_
      * heuristic_flake_2026-08-12): the spawner's kind decides, never the
