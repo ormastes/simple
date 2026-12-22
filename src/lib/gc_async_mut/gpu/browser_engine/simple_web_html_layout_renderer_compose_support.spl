@@ -20,7 +20,7 @@ use common.ui.web_render_api.{WebRenderMaterialFallbackProvenance}
 use std.common.crypto.sha256.{sha256_text}
 use std.common.animation.timing.{parse_timing_function}
 use std.gc_async_mut.gpu.browser_engine.simple_web_css_animation_tracks.{WebAnimationItem, web_style_animation_items}
-use std.gc_async_mut.gpu.browser_engine.style_block_parse.{KeyframeRegistry}
+use std.gc_async_mut.gpu.browser_engine.style_block_parse.{KeyframeEntry, KeyframeRegistry}
 use std.gc_async_mut.gpu.browser_engine.style.animation.{BrowserCssAnimationInstance, browser_css_animation_capacity_available}
 
 pub struct SimpleWebInputTextHitMap:
@@ -716,17 +716,68 @@ fn _css_animation_next_frame_ms(current_time_ms: i64) -> i64:
         return -1
     next_ms
 
+# Whether an @keyframes rule animates a property that may move boxes. Every
+# property counts except the three that are known only to change paint.
+fn _simple_web_keyframes_need_layout(entry: KeyframeEntry) -> bool:
+    for frame in entry.frames:  # cpu-lane-loop-ok: the frames of one @keyframes entry; bound is the declared frame count
+        for declaration in frame.properties:  # cpu-lane-loop-ok: the declarations of one keyframe
+            val property = declaration.property.trim().lower()
+            if property != "background-color" and property != "color" and property != "opacity":
+                return true
+    false
+
+# Whether a listed CSS transition moves boxes: only these four of the
+# transitioned properties take part in layout.
+pub fn simple_web_layout_transitions_need_layout(
+    instances: [BrowserCssAnimationInstance]
+) -> bool:
+    for instance in instances:  # cpu-lane-loop-ok: the live instance list
+        if instance.transition.len() > 0:
+            val property = instance.transition[0].property
+            if property == "width" or property == "height" or property == "left" or property == "top":
+                return true
+    false
+
+# Whether every transition in `current` was already in `drawn`, the list of
+# the last drawn frame. Both lists keep the order in which transitions start;
+# another order only costs one extra frame.
+pub fn simple_web_layout_transitions_all_drawn(
+    drawn: [BrowserCssAnimationInstance], current: [BrowserCssAnimationInstance]
+) -> bool:
+    var at: i64 = 0
+    for instance in current:  # cpu-lane-loop-ok: one merge walk over the two live instance lists
+        if instance.transition.len() > 0:
+            var found = false
+            while at < drawn.len() and not found:  # cpu-lane-loop-ok: `at` only advances, so the walk is linear in both lists
+                val old = drawn[at]
+                if old.transition.len() > 0:
+                    found = (
+                        old.target_key == instance.target_key and
+                        old.transition[0].property == instance.transition[0].property and
+                        old.start_time_ms == instance.start_time_ms and
+                        old.delay_ms == instance.delay_ms and
+                        old.duration_ms == instance.duration_ms
+                    )
+                at = at + 1
+            if not found:
+                return false
+    true
+
 fn _simple_web_animation_frame_index(
     nodes: [HNode], child_index: HtmlChildIndex,
     registry: KeyframeRegistry,
     instances: [BrowserCssAnimationInstance]
 ) -> _SimpleWebAnimationFrameIndex:
     var keyframes_by_name: Dict<text, i32> = {}
+    var layout_keyframes: [bool] = []
     var keyframe_index = 0
     while keyframe_index < registry.entries.len():  # cpu-lane-loop-ok: builds the keyframe-name to index dict; bound is the declared @keyframes count
         keyframes_by_name[registry.entries[keyframe_index].name] = (
             keyframe_index
         )
+        layout_keyframes.push(_simple_web_keyframes_need_layout(
+            registry.entries[keyframe_index]
+        ))
         keyframe_index = keyframe_index + 1
 
     var instances_by_target: Dict<text, i32> = {}
@@ -741,6 +792,7 @@ fn _simple_web_animation_frame_index(
     _SimpleWebAnimationFrameIndex(
         target_keys: _simple_web_animation_target_keys(nodes, child_index),
         keyframes_by_name: keyframes_by_name,
+        layout_keyframes: layout_keyframes,
         instances_by_target: instances_by_target
     )
 
@@ -885,13 +937,19 @@ fn _simple_web_layout_animation_schedule(
 ) -> _SimpleWebAnimationSchedule:
     var latest_end: i64 = -1
     var next_change: i64 = -1
+    var layout_required = simple_web_layout_transitions_need_layout(
+        animation_instances
+    )
     var style_index = 0
     while style_index < styles.len():  # cpu-lane-loop-ok: one pass over styles computing the frame's animation end/next timestamps; bound is the style count, once per animation-schedule build
         val st = styles[style_index]
         val items: [WebAnimationItem] = if st.animation_name == "none": [] else: web_style_animation_items(st)
         for item in items:  # cpu-lane-loop-ok: one element's animation-name list
-            if (frame_index.keyframes_by_name.get(item.name) ?? -1) < 0:
+            val keyframes = frame_index.keyframes_by_name.get(item.name) ?? -1
+            if keyframes < 0:
                 continue
+            if frame_index.layout_keyframes[keyframes]:
+                layout_required = true
             val matched_index = frame_index.instances_by_target.get(
                 _css_animation_instance_key(
                     frame_index.target_keys[style_index], item.index
@@ -965,7 +1023,8 @@ fn _simple_web_layout_animation_schedule(
                     next_change = candidate
     _SimpleWebAnimationSchedule(
         animation_end_ms: latest_end,
-        animation_next_ms: next_change
+        animation_next_ms: next_change,
+        layout_required: layout_required
     )
 
 # reason: viewport width/height in px mirror the cascade evaluator extract_css_vw(text, i32, bool, i32)
