@@ -1,0 +1,26 @@
+# FAT32 directory changes: open data-loss risks
+
+Status: open. Found by review of PR #19636. That PR fixed the related I/O-error
+paths; these cases remain. Files are under `src/os/kernel/fs/`.
+
+1. **Power cut during a rename.** The new name is written before the old one is
+   deleted. A cut in between leaves two names on the same clusters. Deleting
+   one name then frees the clusters of the other. After an I/O error in the
+   same place, `_undo_rename` removes one name. If that also fails, changes are
+   blocked, but a new mount or a recovery lifts the block while both names are
+   still there. A fix needs a journal record for renames, or a check for a
+   second name before clusters are freed.
+2. **Reused directory slot.** `_dirent_matches` compares the cluster and size,
+   not the file. If a file is deleted and a new file gets the same slot, first
+   cluster and size, a handle to the old file can still write to the new one.
+   A fix needs the handle to know when its entry was deleted.
+3. **No flush inside a delete.** The name is deleted before its clusters are
+   freed, but the disk is not flushed in between. A disk that reorders writes
+   can leave a live name on freed clusters after a power cut.
+4. **Changes stay blocked after a failed replacement.** `changes_blocked`,
+   which a failed rename can also set, is cleared by `fat32_atomic_replace_recover` or a new mount. No production code
+   calls that function yet, so after one failed replacement the volume accepts
+   no changes until it is mounted again.
+
+A failed delete can also leave clusters that no file uses. That wastes space
+and loses no data.
