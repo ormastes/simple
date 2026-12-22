@@ -2155,6 +2155,15 @@ static only, with no refcount and no struct header:
 - To time the HIR interpreter on a loaded host, compare user CPU seconds over alternated runs, not wall time.
 - Bug: `selfhosted_u64_divide_and_order_signed_2026-12-23`. Spec: `test/01_unit/compiler/mir/u64_unsigned_ordering_spec.spl`.
 
+### A bare `T` in generic code (2026-12-23)
+
+- A bare `T` field of a generic **struct** always holds the tagged word: the constructor boxes, a read through a known scalar instance decodes, a write boxes. A generic **class** keeps raw words in fields and methods (`is_class_erased_container_owner_v1`); free generic code over a class field is still wrong (`native_generic_class_field_raw_word_in_generic_code_2026-12-23`).
+- `+` on two `T` words calls `rt_tagged_add`, not `rt_any_add`: the C `rt_any_add` adds the words, which is wrong for a heap box and past ±2^60.
+- A join of `T` arms (`if`, `match`) must be recorded as a `T` word (`remember_join_of_type_param_words_v1`), or the return boxes it twice.
+- `~` on a `T` is an integer operator (decode, complement, box). `**` on a `T` is refused (`E-MIR-GENERIC-POW`).
+- A generic result whose call bound `T` to a narrow integer is decoded by that type before a cast (`erased_scalar_result_types`).
+- Probe f64, text and struct results with `~/.claude/handover/rel100-bugfix-c21f/bin/irprobe.sh <file> <n>`: it runs `answer(k)` on the HIR interpreter and as LLVM IR linked against the C runtime. The spec harness with a C stand-in runtime covers integers only.
+
 ### `~` and `-` keep the operand's type (2026-12-22)
 
 - HIR types `-x` and `~x` with the type of a narrow operand, signed or unsigned, and with `u64` for a `u64`; the interpreter wraps, and native code already lowered at the operand's type. `~0u32` is 4294967295 on both self-hosted lanes.
