@@ -1,0 +1,43 @@
+# `X = X + y` must stay an assignment for every kind of place.
+#
+# Bug: doc/08_tracking/bug/rc71_native_self_add_rewritten_to_merge_2026-12-22.md
+# The desugar once rewrote it to `X.merge(y)` when y was a name, field, call,
+# index or cast. Native code then lost module variable stores, corrupted f64
+# fields and added y >> 3 to integer array elements.
+#
+# The pipeline is written out in every `it`, as in collection_desugar_gate_spec.
+use std.spec
+use compiler.common.config.Logger
+use compiler.frontend.frontend.parse_full_frontend
+use compiler.frontend.desugar.collection_desugar.{collection_desugar_rewrite_count}
+
+describe "self-add statements and the collection desugar":
+    it "leaves a module variable alone":
+        val src = "var g_total: i64 = 0\nfn add(y: i64):\n    g_total = g_total + y\n"
+        val parsed = parse_full_frontend(src, "testdata/self_add_global.spl", "self_add_global", Logger(level: 0))
+        expect(parsed.functions.contains("add")).to_equal(true)
+        expect(collection_desugar_rewrite_count()).to_equal(0)
+
+    it "leaves an f64 field alone":
+        val src = "struct Pen:\n    x: f64\nfn move_pen(p: Pen, dx: f64):\n    p.x = p.x + dx\n"
+        val parsed = parse_full_frontend(src, "testdata/self_add_field.spl", "self_add_field", Logger(level: 0))
+        expect(parsed.functions.contains("move_pen")).to_equal(true)
+        expect(collection_desugar_rewrite_count()).to_equal(0)
+
+    it "leaves an array element with a variable index alone":
+        val src = "fn shift(a: [i32], i: i64, dx: i32):\n    a[i] = a[i] + dx\n"
+        val parsed = parse_full_frontend(src, "testdata/self_add_index.spl", "self_add_index", Logger(level: 0))
+        expect(parsed.functions.contains("shift")).to_equal(true)
+        expect(collection_desugar_rewrite_count()).to_equal(0)
+
+    it "leaves call and cast addends alone":
+        val src = "var g_n: i64 = 0\nfn size() -> i64:\n    3\nfn add(y: i32):\n    g_n = g_n + size()\n    g_n = g_n + (y as i64)\n"
+        val parsed = parse_full_frontend(src, "testdata/self_add_call.spl", "self_add_call", Logger(level: 0))
+        expect(parsed.functions.contains("add")).to_equal(true)
+        expect(collection_desugar_rewrite_count()).to_equal(0)
+
+    it "still rewrites an append of an array literal":
+        val src = "fn grow(y: i64) -> i64:\n    var a: [i64] = []\n    a = a + [y]\n    a.len()\n"
+        val parsed = parse_full_frontend(src, "testdata/self_add_append.spl", "self_add_append", Logger(level: 0))
+        expect(parsed.functions.contains("grow")).to_equal(true)
+        expect(collection_desugar_rewrite_count()).to_equal(1)
