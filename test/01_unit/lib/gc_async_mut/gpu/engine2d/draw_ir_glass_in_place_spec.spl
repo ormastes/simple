@@ -7,13 +7,15 @@
 
 A full-window glass at 3840 x 2160 holds 63 MB per plane. The digests below
 were printed by the three-plane code before the change, so a pixel that depends
-on an already painted one shows up here.
+on an already painted one shows up here. A surface too large for the memo is
+painted over the backdrop copy itself, which the memo must then never keep.
 """
 
 use std.spec.*
-use std.gc_async_mut.gpu.engine2d.draw_ir_glass_material.{Engine2dGlassMaterialConfig, engine2d_draw_ir_glass_material_pixels, engine2d_draw_ir_glass_material_pixels_indexed_tail}
+use std.gc_async_mut.gpu.engine2d.draw_ir_glass_material.{Engine2dGlassMaterialConfig, engine2d_draw_ir_glass_material_pixels, engine2d_draw_ir_glass_material_pixels_indexed_tail, engine2d_draw_ir_glass_material_own_plane, engine2d_draw_ir_glass_material_pixels_memo, engine2d_glass_memo_clear, engine2d_glass_memo_held_pixels, engine2d_glass_memo_hits}
 use std.gc_async_mut.gpu.engine2d.helpers.blur_kernel.{engine2d_blur_slot_shift}
 use std.gc_async_mut.gpu.engine2d.helpers.glass_tail_slots.{engine2d_glass_tail_slots}
+use std.nogc_sync_mut.sffi.host_heap.{heap_arrays_owned_by_value}
 use std.common.render_scene.executor.{set_effect_engine_override}
 
 # Hard edges, every channel different. kind 0: opaque; 1: a translucent
@@ -123,6 +125,33 @@ fn gip_override_check() -> i64:
     set_effect_engine_override("")
     gip_wrong("override", [by_int, by_float], GIP_OVERRIDE)
 
+fn gip_copy(px: [u32]) -> [u32]:
+    var out: [u32] = [0u32; px.len()]
+    out.write_span(px, 0, 0, px.len())
+    out
+
+# Wrong pixels, wrong hits and wrong sharing around one surface painted with the
+# blend engine `kind` while the memo holds the same backdrop.
+fn gip_override_memo(kind: text) -> i64:
+    engine2d_glass_memo_clear()
+    val cfg = gip_config(40, 30, 40, 30, 6, 28, 1800, 1)
+    val plain = engine2d_draw_ir_glass_material_pixels(gip_frame(40, 30, 0), cfg)
+    engine2d_draw_ir_glass_material_pixels_memo(gip_frame(40, 30, 0), cfg)
+    set_effect_engine_override(kind)
+    val expected = engine2d_draw_ir_glass_material_pixels(gip_frame(40, 30, 0), cfg)
+    val got = engine2d_draw_ir_glass_material_pixels_memo(gip_frame(40, 30, 0), cfg)
+    set_effect_engine_override("")
+    var wrong = gip_differing(got.pixels, expected)
+    if got.shared:
+        wrong = wrong + 10000
+    val hits = engine2d_glass_memo_hits()
+    val after = engine2d_draw_ir_glass_material_pixels_memo(gip_frame(40, 30, 0), cfg)
+    if engine2d_glass_memo_hits() - hits != 1:
+        wrong = wrong + 20000
+    wrong = wrong + gip_differing(after.pixels, plain)
+    engine2d_glass_memo_clear()
+    wrong
+
 describe "Glass painted into its blurred copy":
     it "gives the pixels of the three-plane code on an opaque backdrop":
         expect(gip_check("opaque", 0, true)).to_equal(0)
@@ -166,3 +195,69 @@ describe "Glass painted into its blurred copy":
             var plane = gip_frame(40, 30, kind)
             expect(engine2d_glass_tail_slots(plane, plane, 40, 30, 6, 1800, 0x80204060u32, tints)).to_equal(false)
             expect(gip_differing(plane, gip_frame(40, 30, kind))).to_equal(0)
+
+describe "Glass painted over the backdrop copy it owns":
+    it "equals the path that keeps the backdrop":
+        var wrong: i64 = 0
+        var compared: i64 = 0
+        for kind in [0, 1, 2]:
+            for size in [[1, 1], [1, 60], [60, 1], [3, 5], [61, 47], [40, 41]]:
+                for blur in [0, 1, 28, 56]:
+                    for radius in [0, 1, 7, 200]:
+                        val w = size[0]
+                        val h = size[1]
+                        val saturation: i64 = if compared % 2 == 0: 1800 else: 1000
+                        val gradient = compared % 3
+                        val cfg = gip_config(w as i32, h as i32, w as i32, h as i32, radius as i32, blur as i32, saturation as i32, gradient as i32)
+                        val expected = engine2d_draw_ir_glass_material_pixels_indexed_tail(gip_frame(w, h, kind), cfg)
+                        val got = engine2d_draw_ir_glass_material_own_plane(gip_frame(w, h, kind), cfg)
+                        if gip_differing(got, expected) != 0:
+                            wrong = wrong + 1
+                        compared = compared + 1
+        expect(compared).to_equal(288)
+        expect(wrong).to_equal(0)
+
+    it "refuses a plane that is not the whole box, and leaves it as it was":
+        val plane = gip_frame(44, 34, 0)
+        # An inner box, a box larger than the plane, an empty one.
+        expect(engine2d_draw_ir_glass_material_own_plane(plane, gip_config(44, 34, 40, 30, 6, 28, 1800, 1)).len()).to_equal(0)
+        expect(engine2d_draw_ir_glass_material_own_plane(plane, gip_config(44, 35, 44, 35, 6, 28, 1800, 1)).len()).to_equal(0)
+        expect(engine2d_draw_ir_glass_material_own_plane(plane, gip_config(0, 34, 0, 34, 6, 28, 1800, 1)).len()).to_equal(0)
+        expect(gip_differing(plane, gip_frame(44, 34, 0))).to_equal(0)
+
+    it "never keeps a painted backdrop in the memo, at and just over its limit":
+        # 2048 x 1024 with its result is exactly the memo's limit; one more row
+        # is over it. Two million pixels are too many for the interpreter.
+        if heap_arrays_owned_by_value():
+            print("GLASS memo limit: not checked in the interpreter, two million pixels per surface")
+        else:
+            for kind in [0, 1, 2]:
+                for radius in [0, 16]:
+                    for h in [1024, 1025]:
+                        engine2d_glass_memo_clear()
+                        val cfg = gip_config(2048, h as i32, 2048, h as i32, radius as i32, 28, 1800, 1)
+                        val expected = engine2d_draw_ir_glass_material_pixels_indexed_tail(gip_frame(2048, h, kind), cfg)
+                        val hits = engine2d_glass_memo_hits()
+                        val first = engine2d_draw_ir_glass_material_pixels_memo(gip_frame(2048, h, kind), cfg)
+                        expect(first.shared).to_equal(h == 1024)
+                        expect(gip_differing(first.pixels, expected)).to_equal(0)
+                        # The result as a new backdrop: a hit would mean that a
+                        # painted plane was kept as one.
+                        val over = engine2d_draw_ir_glass_material_pixels_memo(gip_copy(expected), cfg)
+                        expect(engine2d_glass_memo_hits() - hits).to_equal(0)
+                        expect(gip_differing(over.pixels, engine2d_draw_ir_glass_material_pixels_indexed_tail(expected, cfg))).to_equal(0)
+                        # The same backdrop again gives the same pixels, from
+                        # the memo only under the limit.
+                        engine2d_glass_memo_clear()
+                        engine2d_draw_ir_glass_material_pixels_memo(gip_frame(2048, h, kind), cfg)
+                        val again = engine2d_draw_ir_glass_material_pixels_memo(gip_frame(2048, h, kind), cfg)
+                        val kept: i64 = if h == 1024: 1 else: 0
+                        expect(engine2d_glass_memo_hits() - hits).to_equal(kept)
+                        expect(gip_differing(again.pixels, expected)).to_equal(0)
+                        expect(engine2d_glass_memo_held_pixels()).to_equal(kept * 2 * 2048 * 1024)
+            engine2d_glass_memo_clear()
+
+    it "keeps the memo's planes apart from a surface painted with other blend rules":
+        # Another blend engine never uses the memo, so it paints over its copy.
+        expect(gip_override_memo("int")).to_equal(0)
+        expect(gip_override_memo("float")).to_equal(0)
