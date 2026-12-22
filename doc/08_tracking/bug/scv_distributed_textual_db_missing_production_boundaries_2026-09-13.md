@@ -210,9 +210,10 @@ rows (3 of 6 files imported read as `files=3`, and a refused symbol was
 counted). Both now count stored rows only and add `,refused=<k>` when a line is
 malformed or refused, and `,save=failed` when the snapshot was not written.
 A comma, a pipe or paired quotes inside a value still work.
-The snapshot codec itself (`quote_if_needed` in
-`src/lib/nogc_sync_mut/database/core.spl`) is shared with the bug, todo and
-feature databases and is unchanged; its todo row is linked to this record.
+Later the same day the shared codecs were fixed too (todo 1595): the snapshot
+writer picks the bare or the quoted cell, whichever reads back exactly, and
+`save` refuses a value that has neither; WAL replay no longer takes a backslash
+as an escape, so `a\"b"` is now stored instead of refused.
 
 **A file id could be given out twice** (`identity.spl`). The next id came only
 from `.scv/meta/file_identity_seq`. When that file was lost, empty or damaged,
