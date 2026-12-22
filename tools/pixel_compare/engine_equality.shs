@@ -1,11 +1,11 @@
 #!/bin/sh
 # Build the page renderer natively and rerun the whole Electron/CPU/Vulkan
 # comparison. Everything after the options goes to engine_equality_run.js.
-#   sh tools/pixel_compare/engine_equality.shs [--build] [--build-script] [runner options]
-# --build / --build-script rebuild the static / scripted renderer first; later
-# pages need no rebuild.
+#   sh tools/pixel_compare/engine_equality.shs [--build] [runner options]
+# --build rebuilds the render program first; new pages need no rebuild.
 # Env: ELECTRON_BIN, SIMPLE_VULKAN_PROVIDER_PATH, VK_DRIVER_FILES, and
-#   SIMPLE_SPL_RUN     queued, memory-capped launcher: <worktree> <label> <capGB> "<args>" [sec]
+#   RENDER_JOBS_EXE    use this build of render_jobs.spl instead of the local one
+#   SIMPLE_BIG_RUN     memory-capped build launcher: <worktree> <label> <capGB> "<args>"
 #   SIMPLE_SLOT_RUN    queue for the render phase: <label> <command...> (optional)
 #   SIMPLE_CAPPED_PS1  see engine_equality_run.js
 set -eu
@@ -14,29 +14,13 @@ cd "$root"
 out=build/engine_equality
 mkdir -p "$out"
 
-# The compiler wants the entry under a source root; the shim exists only while
-# building.
-build() { # <module> <main function> <exe name>
-    : "${SIMPLE_SPL_RUN:?set SIMPLE_SPL_RUN to the memory-capped launcher}"
-    shim=src/lib/zz_vkeq_$3.spl
-    trap 'rm -f "$root/$shim"' EXIT INT TERM
-    printf 'use std.gc_async_mut.gpu.browser_engine.%s.{%s}\n\nfn main() -> i64:\n    %s()\n' "$1" "$2" "$2" >"$shim"
-    rc=0
-    sh "$SIMPLE_SPL_RUN" "$root" "vkeq_build_$3" "${SIMPLE_BUILD_CAP_GB:-16}" "native-build --source src/lib --entry $shim --entry-closure --strip --backend llvm --target x86_64-pc-windows-gnu --threads 4 --cache-dir build/ncache --mode one-binary --output $out/$3.exe" 5400 || rc=$?
-    rm -f "$shim"
-    [ "$rc" -eq 0 ] || { echo "build $3 failed rc=$rc (build/runs/vkeq_build_$3)"; exit "$rc"; }
-}
-
-while [ $# -gt 0 ]; do
-    case $1 in
-        --build) build page_frame_job page_frame_job_main frame ;;
-        --build-script) build page_frame_script_job page_frame_script_job_main frame_script ;;
-        *) break ;;
-    esac
+if [ "${1:-}" = --build ]; then
     shift
-done
+    : "${SIMPLE_BIG_RUN:?set SIMPLE_BIG_RUN to the memory-capped build launcher}"
+    sh "$SIMPLE_BIG_RUN" "$root" vkeq_render_jobs "${SIMPLE_BUILD_CAP_GB:-32}" "native-build --source src/lib --entry src/lib/gc_async_mut/gpu/browser_engine/render_jobs.spl --entry-closure --strip --backend llvm --target x86_64-pc-windows-gnu --low-memory --threads 2 --cache-dir build/ncache --mode one-binary --output $out/render_jobs.exe"
+fi
 
-set -- node tools/pixel_compare/engine_equality_run.js --exe "$out/frame.exe" --script-exe "$out/frame_script.exe" "$@"
+set -- node tools/pixel_compare/engine_equality_run.js --exe "${RENDER_JOBS_EXE:-$out/render_jobs.exe}" "$@"
 if [ -n "${SIMPLE_SLOT_RUN:-}" ]; then
     exec sh "$SIMPLE_SLOT_RUN" vkeq_render "$@"
 fi
