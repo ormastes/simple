@@ -205,6 +205,24 @@ expect(out).to_contain("exit=0")
 
 </details>
 
+#### rejects a refs response whose pack_url uses an upper-case scheme to name a different host
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 5 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+val script = "set -eu\nREPO=$(pwd)\nDST=$(mktemp -d /tmp/scv-net-ssrf-case-dst.XXXXXX)\nREMOTE_DIR=$(mktemp -d /tmp/scv-net-ssrf-case-remote.XXXXXX)\nmkdir -p \"$REMOTE_DIR/branches/main\"\nprintf 'format: scv-remote-refs-v1\\nmain|commit_abc123def456abc123def456abc123def456abc1|HTTP://internal-corp/secret/pack.gz\\n' > \"$REMOTE_DIR/refs.sdn\"\ncd \"$DST\"\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" init >/dev/null\nset +e\nBAD=$(SIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" network-pull \"http://127.0.0.1\" \"$REMOTE_DIR\" main)\nBAD_CODE=$?\nset -e\nprintf '%s\\nbad_code=%s\\n' \"$BAD\" \"$BAD_CODE\"\ntest \"$BAD_CODE\" -ne 0\n"
+val out = _run_net_remote_script(script)
+expect(out).to_contain("ERROR ssrf")
+expect(out).to_contain("bad_code=1")
+expect(out).to_contain("exit=0")
+```
+
+</details>
+
 #### rejects a refs response whose pack_url redirects to an RFC1918 address
 
 <details>
