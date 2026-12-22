@@ -252,7 +252,7 @@ Blocked destinations:
 
 Also refused: numeric IPv4 spellings such as `http://2130706433/` or `http://0x7f.1/`, and raw internationalized names. Convert those names to punycode (`xn--...`) first, in list entries too. Entries of `allowed_hosts` and `blocked_hosts` match whatever their case, trailing dot or IPv6 spelling.
 
-A list entry is a plain host: no scheme, port, path or wildcard (`evil.example:443` and `*.evil.example` are errors). While `blocked_hosts` holds such an entry, `validate` refuses every URL with `invalid blocked_hosts entry: '...'`. A malformed `allowed_hosts` entry allows nothing.
+A list entry is a plain host: no scheme, port, path or wildcard (`evil.example:443` and `*.evil.example` are errors). CIDR ranges (`10.0.0.0/8`) and IPv6 zone ids (`fe80::1%eth0`) are not supported and are errors too: list each address. While `blocked_hosts` holds such an entry, `validate` refuses every URL with `invalid blocked_hosts entry: '...'`. A malformed `allowed_hosts` entry allows nothing.
 
 The check reads only the URL. A public name can still resolve to a private address, so check the resolved address as well where that matters.
 

@@ -20,7 +20,8 @@
 
 use app.io.mod (file_exists, file_read, dir_create)
 use std.nogc_sync_mut.io.file_ops.{file_append}
-use compiler.driver.scv.core.{scv_meta_dir}
+use std.convert.{try_parse_int}
+use compiler.driver.scv.core.{scv_meta_dir, scv_metadata_path_safe}
 use compiler.driver.scv.store.{scv_write_text}
 
 val SCV_IDENTITY_MATCHER_VERSION = "fim-1"
@@ -83,20 +84,35 @@ fn scv_identity_current_path(root: text, file_id: text) -> text:
     ""
 
 fn scv_identity_next_id(root: text) -> text:
-    # Monotonic sequence — an id is never reused, deleted or not.
+    # Monotonic sequence — an id is never reused, deleted or not. Rows keep
+    # deleted ids, so a lost or damaged sequence file restarts after the highest
+    # row. "" means that the sequence was not stored, so no id is given out.
     dir_create(scv_meta_dir(root), true)
     val path = scv_identity_seq_path(root)
-    var next = 1
+    var last = 0
     if file_exists(path):
-        next = (file_read(path).trim().to_int() ?? 0) + 1
-    scv_write_text(path, "{next}")
+        last = try_parse_int(file_read(path)) ?? 0
+    for row in scv_identity_rows(root):
+        val id = scv_identity_row_field(row, 0)
+        if id.starts_with("file_"):
+            val used = try_parse_int(id["file_".len():]) ?? 0
+            if used > last:
+                last = used
+    val next = last + 1
+    if not scv_write_text(path, "{next}"):
+        return ""
     "file_{next}"
 
 fn scv_identity_allocate_with_origin(root: text, path: text, commit: text, origin: text) -> text:
+    # A "|" or line break in the path would shift the row's fields.
+    if not scv_metadata_path_safe(path):
+        return ""
     val existing = scv_identity_lookup_by_path(root, path)
     if existing != "":
         return existing
     val id = scv_identity_next_id(root)
+    if id == "":
+        return ""
     var rows = scv_identity_rows(root)
     rows.push("{id}|{path}|{commit}|{origin}|live")
     scv_identity_write_rows(root, rows)
@@ -104,12 +120,15 @@ fn scv_identity_allocate_with_origin(root: text, path: text, commit: text, origi
     id
 
 # Allocate a new repo-unique FileEntityId for a new logical file at `path`.
+# Returns "" when the path cannot be stored or the sequence cannot be written.
 fn scv_identity_allocate(root: text, path: text, commit: text) -> text:
     scv_identity_allocate_with_origin(root, path, commit, "new")
 
 # Record a move edge. Only status=accepted updates current_path; a
 # status=suggested edge is evidence only and moves nothing.
 fn scv_identity_record_move(root: text, old_path: text, new_path: text, commit: text, evidence: text, confidence_milli: i64, status: text) -> text:
+    if not scv_metadata_path_safe(new_path):
+        return ""
     val id = scv_identity_lookup_by_path(root, old_path)
     if id == "":
         return ""
@@ -132,6 +151,8 @@ fn scv_identity_record_copy(root: text, src_path: text, new_path: text, commit: 
     if src_id == "":
         return ""
     val new_id = scv_identity_allocate_with_origin(root, new_path, commit, "copied_from:{src_id}")
+    if new_id == "":
+        return ""
     scv_identity_append_line(scv_identity_edges_path(root), "{src_id}|{new_id}|copy|{commit}|1000|{evidence}|{SCV_IDENTITY_MATCHER_VERSION}|accepted")
     new_id
 

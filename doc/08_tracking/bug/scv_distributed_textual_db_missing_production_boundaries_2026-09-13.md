@@ -184,3 +184,32 @@ Measured for L10 on the seed interpreter: one `insert_batch` of 512, 1024, 2048
 and 4096 rows took 1.2, 2.4, 5.1 and 10.5 s, so batch import is linear. Ten
 thousand rows need three batches (limit 4096) and about 26 s at that rate, over
 the 5 s of NFR-004; a native measurement is still missing.
+
+## 2026-12-22 — two L1 storage defects fixed; the program stays open
+
+**One accepted row could make the whole metadata store unreadable**
+(`metadata_db.spl`). `insert` accepted values that the text formats cannot give
+back, and every later open then failed:
+
+| Value | Result before |
+|---|---|
+| line feed in any value, single `insert` | WAL refused on reopen: `missing CRC32 trailer`, 0 rows |
+| odd number of `"` in a value, `insert` and `insert_batch` | snapshot refused after `save`: `corrupt metadata snapshot`, 0 rows |
+| a comma with a final backslash | row lost without an error |
+| `"quoted"` or outer spaces | value changed without an error |
+| key with `\|` in it, single `insert` | row stored under another key |
+
+`insert` and `insert_batch` now share one check. It refuses such a row before
+the first WAL write. A comma, a pipe or paired quotes inside a value still work.
+The snapshot codec itself (`quote_if_needed` in
+`src/lib/nogc_sync_mut/database/core.spl`) is shared with the bug, todo and
+feature databases and is unchanged; its todo row is linked to this record.
+
+**A file id could be given out twice** (`identity.spl`). The next id came only
+from `.scv/meta/file_identity_seq`. When that file was lost, empty or damaged,
+allocation started again at `file_1`. It now goes on after the highest id in the
+rows, which also keep deleted ids. A path with `|` or a line break shifted the
+fields of its row; allocate, move and copy now return `""` for it.
+
+Specs on the Rust seed (diagnostic): `scv_metadata_db_spec` 7/8 before, 8/8
+after; `scv_file_identity_spec` 8/10 before, 10/10 after.

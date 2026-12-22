@@ -29,7 +29,7 @@ use std.convert.{try_parse_int}
 use std.io_runtime.{getpid, process_is_running}
 use std.nogc_sync_mut.database.atomic.{atomic_write}
 use std.nogc_sync_mut.sosix.fs_v1.{file_create_excl}
-use std.database.core (SdnDatabase, SdnTable, SdnRow, new_sdn_database, load_sdn_database)
+use std.database.core (SdnDatabase, SdnTable, SdnRow, new_sdn_database, load_sdn_database, split_sdn_row, strip_quotes, quote_if_needed)
 use nogc_sync_mut.database.wal (WriteAheadLog, WalEntry, WalEntryType, row_to_wal_payload, wal_entry_from_line)
 use compiler.driver.scv.core.{scv_meta_dir}
 use compiler.driver.scv.identity.{scv_identity_rows_path, scv_identity_edges_path}
@@ -229,6 +229,24 @@ fn scv_metadb_columns(table: text) -> [text]:
     else:
         []
 
+# A row is storable when both text formats give every value back unchanged.
+# Open refuses the whole database after one broken record, so a value that
+# cannot come back is refused before the first write. The WAL needs one line per
+# record and a key without "|". The snapshot reads a line that starts with "#" as a
+# comment, does not escape quotes, and trims the spaces around a value.
+fn _metadb_values_storable(values: [text]) -> bool:
+    if values[0] == "" or values[0].contains("|") or values[0].starts_with("#"):
+        return false
+    for value in values:
+        if value.contains("\n") or value.contains("\r") or value != value.trim():
+            return false
+        # Only a quote or a backslash can break the snapshot's cell.
+        if value.contains("\"") or value.contains("\\"):
+            val cells = split_sdn_row(quote_if_needed(value) + ",end")
+            if cells.len() != 2 or strip_quotes(cells[0].trim()) != value:
+                return false
+    true
+
 class ScvMetaDb:
     root: text
     db: SdnDatabase
@@ -311,6 +329,8 @@ class ScvMetaDb:
             return false
         if not self.db.get_table(table).?:
             return false
+        if not _metadb_values_storable(values):
+            return false
         # Admission boundary (bug scv_distributed_textual_db_missing_production_
         # boundaries_2026-09-13): the first column is a permanent primary key.
         # SdnTable.add_row always appends and re-points the index, so a key that
@@ -367,12 +387,12 @@ class ScvMetaDb:
             var row = SdnRow.empty()
             var index = 0
             for value in item.values:
-                if value.len() > remaining or value.contains("\n") or value.contains("\r"):
+                if value.len() > remaining:
                     return false
                 remaining = remaining - value.len()
                 row.set(columns[index], value)
                 index = index + 1
-            if item.values[0] == "" or item.values[0].contains("|"):
+            if not _metadb_values_storable(item.values):
                 return false
             # Same admission boundary as insert: refuse keys already settled in
             # the table and duplicates within this batch, before any WAL append.
