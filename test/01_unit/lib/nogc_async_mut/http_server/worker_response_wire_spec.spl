@@ -1,0 +1,75 @@
+"""What a worker puts on a connection: the response rules hold whichever way the
+answer was made, and TLS stays TLS."""
+
+use std.spec
+use std.concurrent.channel.{channel_new}
+use std.http_server.connection.{Connection}
+use std.http_server.handler.{HandlerRegistry}
+use std.http_server.router.{AsyncRouter}
+use std.http_server.server.{build_default_pipeline}
+use std.http_server.types.{HttpResponseData, default_response_data, default_server_config}
+use std.http_server.worker_owner.{Worker}
+use std.http_server.worker_wire.{TlsSessionState}
+use std.nogc_sync_mut.io.tcp.{TcpStream}
+use std.nogc_async_mut.io.tls_common.{TlsSessionKeys}
+
+fn with_worker(port: i64, http2: bool, check: fn(Worker, i64)):
+    """Runs `check` with a worker and the descriptor of a connection to it."""
+    var config = default_server_config()
+    config.listen_addr = "127.0.0.1:{port}"
+    config.http2 = http2
+    match Worker.create(0, config, AsyncRouter.new([]), build_default_pipeline(), HandlerRegistry.new(), channel_new(), None):
+        Ok(created):
+            var worker = created
+            match TcpStream.connect(config.listen_addr):
+                Ok(client): check(worker, client.fd)
+                Err(_): expect("client").to_equal("connected")
+            worker.abort_start()
+        Err(_): expect("worker").to_equal("created")
+
+fn wire_for(worker: Worker, fd: i64, method: text, response: HttpResponseData) -> text:
+    var w = worker
+    var connection = Connection.new(fd, "127.0.0.1", 0)
+    val read = connection.on_data_received("{method} / HTTP/1.1\r\nHost: a\r\n\r\n", 0)
+    w.connections[fd] = connection
+    w.send_response(fd, response, 0)
+    w.connections[fd].get_response_bytes()
+
+describe "a worker's response on the wire":
+    it "has no body for HEAD":
+        with_worker(18966, false, \w, fd:
+            val head = wire_for(w, fd, "HEAD", default_response_data(200, "OK", "hello"))
+            expect(head).to_contain("Content-Length: 5\r\n")
+            expect(head.ends_with("\r\n\r\n")).to_equal(true)
+            expect(wire_for(w, fd, "GET", default_response_data(200, "OK", "hello")).ends_with("\r\n\r\nhello")).to_equal(true)
+        )
+
+    it "does not open a file for HEAD":
+        with_worker(18967, false, \w, fd:
+            var file = default_response_data(200, "OK", "")
+            file.body_file = "CLAUDE.md"
+            file.body_length = 10
+            val head = wire_for(w, fd, "HEAD", file)
+            expect(head).to_contain("Content-Length: 10\r\n")
+            expect(w.sendfile_pending.contains_key(fd)).to_equal(false)
+        )
+
+    it "refuses a handler's header with a line break":
+        with_worker(18968, false, \w, fd:
+            var split = default_response_data(302, "Found", "")
+            split.headers = [("Location", "/x\r\nSet-Cookie: sid=evil")]
+            val wire = wire_for(w, fd, "GET", split)
+            expect(wire).to_start_with("HTTP/1.1 500 ")
+            expect(wire.contains("evil")).to_equal(false)
+        )
+
+    it "does not leave TLS for a cleartext HTTP/2 preface":
+        with_worker(18969, true, \w, fd:
+            w.tls_sessions[fd] = TlsSessionState(keys: TlsSessionKeys(client_write_key: "", server_write_key: "", client_write_iv: "",
+                server_write_iv: "", client_write_mac_key: "", server_write_mac_key: ""),
+                cipher_suite: 49199, client_seq: 1, server_seq: 1)
+            w.connections[fd] = Connection.new(fd, "127.0.0.1", 0)
+            val preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+            w.handle_recv(fd, preface, preface.bytes(), 0)
+            expect(w.h2_connections.contains_key(fd)).to_equal(false)
+        )
