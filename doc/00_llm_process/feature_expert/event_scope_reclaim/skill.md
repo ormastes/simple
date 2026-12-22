@@ -35,3 +35,12 @@ loop that calls them, or `scripts/check/check-event-scope-module-state.shs`.
 - An out-of-range read returns 0 and continues; a write or a panic exits 1.
 - The seed reports `functional == false`; only the native program proves reclaim.
 - SimpleOS: sshd is kernel-linked today and the kernel stubs have no scope. For user-space payloads the real link was not performable here; a synthetic aarch64 link resolves the seven scope symbols from the C runtime, and which runtime owns arrays and the scope is unsettled (design §10).
+
+## Changed 2026-12-23 (review fixes)
+
+- The root must be a class object holding the `EventReclaim`; the first event runs unscoped while that is proven. Wrong root or a scope ended inside the event: the process stops (`event_reclaim: ...`, exit 1).
+- `healthy()` is false after any unscoped event and while a scope is open longer than `max_open_ms`. Read it between events.
+- `SIMPLE_TRANSIENT_PTRMAP=enforce|1`: `functional == false`.
+- `ByteFifo` wipes what it removes and moves bytes in bulk (about 400 MB/s on rc.78).
+- Traps: `[fn]` element calls crash on rc.78; an allocation failure in a constructor is SIGSEGV at address 0 (clean stop, not a use after free); `text.to_int()` as an index misbehaved natively, parse bytes instead.
+- Native checks: `sh test/03_system/native_reclaim/pump_reclaim_native_test.shs <simple>` (component `event-reclaim-native`, skipped in CI until an x86_64 compiler qualifies); cases in `reclaim_misuse_main.spl`.

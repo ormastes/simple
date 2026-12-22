@@ -52,8 +52,9 @@ class EventReclaim
     fn retained_bytes() -> i64     # container buffer bytes kept since new/rebase
     fn retained_objects() -> i64   # heap objects kept since new/rebase
     fn over_budget() -> bool
-    fn healthy() -> bool           # functional and not poisoned and not over budget
-    fields: functional, poisoned, events, unscoped
+    fn healthy() -> bool           # functional, not poisoned, unscoped == 0, within budget,
+                                   # and no scope open longer than max_open_ms
+    fields: functional, poisoned, events, unscoped, max_open_ms (60000), root_proven
 
 fn event_begin(meter: EventReclaim) -> bool
 fn event_end<T>(meter: EventReclaim, began: bool, root: T) -> bool
@@ -72,23 +73,50 @@ class ByteFifo
     me clear()
 ```
 
-Read `retained_*` between events; inside an event they include its garbage.
+Read `retained_*` and `healthy()` between events; inside an event the
+counters include its garbage.
+
+The first event of a meter runs without a scope. Its `event_end` (or first
+`event_checkpoint`) proves, in a scope of its own and by heap counter only,
+that the root reaches the meter; from then on events are scoped. That first
+event is not counted in `unscoped`.
+
+`ByteFifo` moves bytes in bulk (`write_span`, `fill_span`, slice) and
+overwrites with zero whatever `take`, `discard` and `clear` remove: every
+position outside the live range is zero at all times (it never compacts, so
+there is no stale tail). `peek` and `take` return copies the caller owns and
+must wipe if they hold a secret. rc.78 native, 64 MB through a 64 KB queue in
+4 KB blocks, wipe included: append+discard 407 MB/s, append+take 390 MB/s
+(per-byte loops: 12 and 7 MB/s; without the wipe they were 20 and 10 MB/s).
+`at` and `index_of` are still per byte. A faster path would need one runtime
+function that copies between two byte arrays with wrap-around; not added.
 
 ## 4. Safety argument and its limits
 
-Every failure leaves memory allocated; none frees.
+Every failure the module can see either leaves memory allocated or stops the
+process. It frees memory that is still in use only through the five holes
+listed after the table, none of which it can see, and never when: the root
+is a class object holding the meter, nothing inside the event ends the
+scope, and `SIMPLE_TRANSIENT_PTRMAP` is not `enforce`.
 
 | Situation | Result |
 |---|---|
+| root is an int, a text, a closure, or an object that does not reach the meter | process stops at the first `event_end`, before any scope of that meter has freed anything |
+| the scope open at `event_end`/`event_checkpoint` is not the one `event_begin` opened (a callee ended or replaced it) | process stops: values of the event may already be freed and nothing can be trusted |
+| `SIMPLE_TRANSIENT_PTRMAP=enforce` or `1` in the environment | `functional == false`: the keep walk would skip words declared scalar, which the runtime says may hold allocations (`rt_ptrmap.h`). No wrong free was observed with it (pump, shapes, u64, kdf, closure field), so this is a refusal on the runtime's own statement, not on a reproduced fault |
+| any event ran unscoped | `healthy() == false` from then on |
+| a scope open longer than `max_open_ms` | `healthy() == false` until it ends |
 | scope already open on this thread (nested), or held by another thread | event runs unscoped, `unscoped` + 1: leak |
 | pause, keep or end fails | meter poisoned, scope left as it is, all later events unscoped: leak |
 | `event_end` called without a scope | poisoned, nothing freed |
 | runtime scope is a stub or cannot be measured | `functional == false`, no scope is ever opened, `healthy() == false` |
 | `event_end` skipped | scope stays open: everything since is kept: leak |
 
-A library that opens its own scope inside an event (Argon2id, `sha256_text`)
-gets `false` from its `begin` and must then not call `end`; both do this.
-Measured with the Argon2id shape (tag allocated before the inner scope, 74
+A library that opens its own scope inside an event gets `false` from its
+`begin` and must then not call `end`. `sha256_text` does this today.
+Argon2id opens a scope only once PR 19702 lands; until then it is not a
+scope user, and what follows was measured with a model of its shape, not
+with the library. Measured with the Argon2id shape (tag allocated before the inner scope, 74
 blocks inside): inner begin false in 12 of 12 nested logins, outer scope
 still open afterwards, 0 wrong tag bytes, and peak RSS equal to the
 un-nested run (615 MB in both, because `[0u8; n]` costs 8 bytes per element,
@@ -129,7 +157,13 @@ What this does NOT protect, and how each hole is covered:
    `i64`; error text goes into a field of the root.
 3. **Values handed to another thread** or stored behind an extern handle.
    Not detectable here. Do not do it from inside an event.
-4. **A value-struct root.** The root must be a class object.
+4. **A different root later.** The root is proven once. Passing another
+   object to a later `event_end` is not detected. A closure as the root is
+   refused: its captures are not followed when it is passed as a generic
+   argument (measured: a closure over the pump fails the proof, cases
+   `closure_whole`, `closure_part`), while a closure stored in a field of the
+   root keeps its captures (`closure_field`, 200 events, 0 wrong). The cause
+   in the compiler is not established; the proof makes it irrelevant.
 5. **Caches inside the C runtime.** Not checked statically. Evidence only:
    1000000 events with `MALLOC_PERTURB_=165` (freed memory is overwritten)
    ran with no wrong byte.
@@ -194,12 +228,23 @@ event memory. The rc.78 binary's runtime was not diffed against that source.
 8. Do not bind an inner array to a local (`val x = obj.rows[i]` copies it:
    2.3 s and 517 MB for 1000 x 64 KB, measured by lane L1). Pass it as an
    argument or slice it.
-9. If `not meter.healthy()` at start: refuse to run as a long-lived server.
+9. No array of closures (`[fn(..) -> ..]`): calling an element crashes on
+   rc.78, with or without a scope
+   (`native_fn_array_element_call_crashes_rc78_2026-12-23`). A closure in a
+   class field works.
+10. Nothing inside an event ends or replaces the scope, blocks on a peer, or
+   runs longer than `max_open_ms`. Set `max_open_ms` above the poll timeout
+   if the pump polls inside a batch scope.
+11. If `not meter.healthy()` at start: refuse to run as a long-lived server.
    Later: stop accepting, drain, exit for the supervisor to restart. State
    that must survive the restart (login throttle, audit chain position) is on
    disk before the exit.
 
 ### Pump integration (lane L1)
+
+The root passed to `event_end` is the pump itself and must hold the meter in
+a field, or the process stops at the first `event_end`. The first
+`run_once` runs unscoped while that is proven.
 
 `ServicePump` gains `reclaim: EventReclaim` (created in `ServicePump.new`,
 before any scope; `rebase()` once the slots are filled), `run_error: text`
@@ -295,6 +340,36 @@ per second (a 256 MB budget lasts 4 seconds); with no per-connection buffers
 about 0.6 MB per second (7 minutes); with slot reuse and the rules above, 0. An attacker can open and close connections
 cheaply, so the budget is a safety net only: slot reuse is required, and the
 budget should sit far above anything rule-following code retains.
+
+### Can a client make the meter unhealthy?
+
+`healthy()` stays false after one unscoped event, so every cause matters.
+
+| Cause of an unscoped event or a poisoned meter | Reachable by a client? |
+|---|---|
+| another thread holds the scope when `event_begin` runs (a password check, hash or any scope user on a worker thread) | yes, at will, if such a thread exists. Avoid: section 8, one thread |
+| a scope left open on the pump thread between events (a library that returns on an error path without ending the scope it opened) | only during the first, unscoped event, or in code that runs between events; later events own the scope and libraries get `false`. Avoid: no scope users outside events after start |
+| `event_end` skipped (early return, `?`, or a panic caught above the wrapper) | yes, if any input makes the wrapper leave early. Avoid: rule 1, one wrapper, body returns `i64` |
+| keep step fails for lack of memory (poisoned) | only by exhausting memory, which the budget and connection limits bound |
+| budget exceeded | yes, by design, at the rates of section 7 |
+| a scope open longer than `max_open_ms` | not permanent. Yes if a handler blocks on a peer inside an event. Read `healthy()` between events, where this term is always false |
+| handler opens its own scope inside an event; nested Argon2id; timers | no: the inner `begin` returns false and the meter is untouched; timers run as events |
+
+On a single-threaded pump that follows rule 1, no request content makes an
+event unscoped.
+
+### Memory running out
+
+A failed allocation stops the process; it does not free anything in use.
+Two sweeps under an address-space limit (58 and 245 runs, freed memory
+overwritten with 0xA5): every run either finished with correct data,
+stopped with `PANIC: text concat: allocation failed` or `registration
+failed`, or died with SIGSEGV at address 0. All 19 SIGSEGVs caught under a
+debugger stop on the first field store after `rt_alloc` returned null in a
+constructor (`native_rt_alloc_null_unchecked_before_field_store_rc78_2026-12-23`,
+reproducer `rc78_array_repro_main oom`); a stale pointer would fault at
+0xa5a5..., and none did. If the keep step itself fails, the meter is
+poisoned and the scope is never ended, so a partly kept graph is not freed.
 
 ## 8. Threads
 
@@ -481,11 +556,18 @@ MALLOC_PERTURB_=165 /usr/bin/time -v <out> pump 1000000 64 8192 5 1 0 1 64  # sc
 sh scripts/check/check-event-scope-module-state.shs --registered
 sh scripts/check/check-event-scope-module-state.shs \
   --entry test/03_system/native_reclaim/pump_reclaim_main.spl --build-log <out>.log
-<rc78_array_repro_main binary> drop|bind|zeros|ifexpr|u64box|oob            # bug records of 2026-12-23
+<rc78_array_repro_main binary> drop|bind|zeros|ifexpr|u64box|oob|fnarray field   # bug records of 2026-12-23
+(ulimit -v 65536; <rc78_array_repro_main binary> oom)                      # SIGSEGV at address 0
+<reclaim_misuse_main binary> <case>                                        # cases in its header
 ```
 
 Seed (interim): `simple test test/01_unit/lib/nogc_async_mut/service/event_reclaim_spec.spl`.
 On the seed the start-up probe reports `functional == false` (its heap counter
 does not move), so the spec exercises the unscoped path there; the reclaiming
 path, the nesting behaviour and every figure above are proven only by the
-native program, which no automated lane runs yet.
+native programs. `sh test/03_system/native_reclaim/pump_reclaim_native_test.shs
+<simple>` builds and runs them (100000 events inside 32 MB of address space,
+a control without a scope that must not fit, every misuse case). It is the
+component `event-reclaim-native` in `config/ci/components.sdn`; that
+workflow reports "skipped, not passed" until a proven x86_64 compiler
+qualifies, so today it runs only by hand (rc.78 aarch64: PASS).
