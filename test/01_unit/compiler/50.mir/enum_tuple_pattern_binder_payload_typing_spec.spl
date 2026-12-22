@@ -23,6 +23,10 @@ use compiler.frontend.core.lexer_types.{lex_span_empty}
 use compiler.mir.mir.*
 use compiler.mir.mir_lowering_types.{MirLowering}
 use compiler.mir._MirLowering.module_lowering.*
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
 
 fn bind_diagnostics(source: text) -> text:
     val filename = "enum_tuple_binder.spl"
@@ -104,3 +108,17 @@ describe "HmInferContext tuple-pattern operator inference without rebind workaro
         expect(ctx.infer_broadcast_op(mat_l, mat_l, sp).is_ok()).to_equal(true)
         expect(ctx.infer_broadcast_op(mat_l, i_ty, sp).is_ok()).to_equal(true)
         expect(ctx.infer_broadcast_op(i_ty, mat_l, sp).is_ok()).to_equal(true)
+
+    it "emits rt_array_get in MirToLlvm when indexing array payload binders from tuple-pattern enum arms":
+        val src = "struct TT:\n    tag: i64\n\nenum TK:\n    Function(params: [TT], ret: TT, effects: [i64])\n    Unit\n\nfn probe(a: TK, b: TK) -> i64:\n    match (a, b):\n        case (TK.Function(pf, rf, _), TK.Function(pg, rg, _)):\n            val x = pf[0]\n            val y = pg[0]\n            x.tag + y.tag + rf.tag + rg.tag\n        case _:\n            0\n"
+        val file = "testdata/tuple_binder_llvm.spl"
+        val mod_name = "testdata.tuple_binder_llvm"
+        val parsed = parse_full_frontend(src, file, mod_name, Logger(level: 0))
+        var hl = HirLowering.with_filename(file)
+        val hir = hl.lower_module(parsed)
+        expect(hl.errors.len()).to_equal(0)
+        var ml = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+        val mir = ml.lower_module(hir)
+        expect(ml.errors.len()).to_equal(0)
+        val ir = MirToLlvm.create(mod_name, CodegenTarget.AArch64, nil).translate_module(mir)
+        expect(ir).to_contain("@rt_array_get(")

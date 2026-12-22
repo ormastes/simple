@@ -14,6 +14,7 @@ extern int64_t rt_array_fill_span(int64_t array, int64_t offset, int64_t count, 
 extern int64_t rt_array_new(int64_t capacity);
 extern int64_t rt_object_unscoped(int64_t value);
 extern int64_t rt_object_release_ok(int64_t token);
+extern int64_t rt_raw_i64_to_string(int64_t raw);
 extern int64_t rt_string_unscoped(int64_t value);
 extern int64_t rt_string_release_fresh(int64_t value, int64_t unscoped);
 extern int64_t rt_string_slice_fresh(int64_t value, int64_t start, int64_t end, int64_t step);
@@ -33,6 +34,9 @@ extern int64_t rt_engine2d_simd_fill_row_u32(int64_t count, int64_t color);
 extern int64_t rt_engine2d_simd_blend_const_span_u32(int64_t dst, int64_t offset, int64_t count, int64_t color);
 extern int64_t rt_native_eq(int64_t left, int64_t right);
 extern int64_t rt_array_set(int64_t array, int64_t index, int64_t value);
+extern int64_t rt_enum_new(int64_t enum_id, int64_t discriminant, int64_t payload);
+extern int64_t rt_gui_set_fb_size(int64_t address, int64_t width, int64_t height);
+extern int64_t rt_arm64_baremetal_read_pixels_region(int64_t self, int32_t x, int32_t y, int32_t w, int32_t h);
 extern int8_t rt_typed_words_u64_set(int64_t array, int64_t index, int64_t value);
 extern int64_t rt_typed_bytes_u8_unchecked(int64_t array, int64_t index);
 extern int64_t rt_typed_bytes_u32_le_at(int64_t array, int64_t index);
@@ -110,7 +114,8 @@ static int check_byte_at(void)
         if (__simple_rt_string_byte_at(raw, i) != "S.DB"[i] ||
             __simple_rt_string_byte_at(heap, i) != "S.DB"[i]) return 0;
     return __simple_rt_string_byte_at(raw, 4) == 0 && __simple_rt_string_byte_at(heap, 4) == 0 &&
-        __simple_rt_string_byte_at(heap, -1) == 0;
+        __simple_rt_string_byte_at(heap, -1) == 0 &&
+        __simple_rt_string_byte_at(3, 0) == 0 && __simple_rt_string_byte_at(56, 0) == 0;
 }
 
 /* [u32]/[u64] slots are tagged whoever writes them; reads return raw words. */
@@ -138,6 +143,12 @@ static int check_words(void)
         if (rt_typed_words_u32_at(a, i) != w[3 - i] || rt_array_get(a, i) != rt_value_u64(w[3 - i]) ||
             (uint64_t)rt_typed_words_u64_at(c, i) != q[3 - i]) return 0;
     }
+    static uint32_t frame[2] = {0xff336698u, 0xff336699u};
+    int32_t backend[5] = {0, 0, 2, 0, 1};
+    rt_gui_set_fb_size((intptr_t)frame, 2, 1);
+    int64_t region = rt_arm64_baremetal_read_pixels_region((intptr_t)backend, 0, 0, 2, 1);
+    rt_gui_set_fb_size(0, 0, 0);
+    if (rt_typed_words_u32_at(region, 0) != frame[0] || rt_array_get(region, 1) != rt_value_u64(frame[1])) return 0;
     rt_engine2d_simd_fill_span_u32(a, 0, 2, 0x18);
     rt_engine2d_simd_blend_const_span_u32(a, 1, 1, 0x01000000);
     int64_t row = rt_engine2d_simd_fill_row_u32(2, 0x18);
@@ -158,6 +169,16 @@ static int check_array_equality(void)
     int64_t na = rt_array_push(rt_array_new(1), a), nb = rt_array_push(rt_array_new(1), b);
     if (!rt_native_eq(a, b) || !rt_native_eq(na, nb)) return 0;
     rt_array_set(b, 0, rt_value_u64(8));
+    int64_t ca = rt_array_push(rt_array_new(1), 0), cb = rt_array_push(rt_array_new(1), 0);
+    rt_array_set(ca, 0, ca);
+    rt_array_set(cb, 0, cb);
+    if (rt_native_eq(ca, cb)) return 0;
+    int64_t ea = 0, eb = 0;
+    for (int i = 0; i < 300; ++i) {
+        ea = rt_enum_new(7, 1, ea);
+        eb = rt_enum_new(7, 1, eb);
+    }
+    if (!rt_native_eq(ea, eb) || rt_native_eq(ea, rt_enum_new(7, 1, eb))) return 0;
     return !rt_native_eq(a, b) && !rt_native_eq(na, nb) &&
         !rt_native_eq(a, rt_string_new((intptr_t)"x", 1));
 }
@@ -230,6 +251,13 @@ void probe(void)
         rt_object_release_ok(1) != 1 || rt_object_release_ok(0) != 0 ||
         rt_object_release_ok(-1) != 0 || rt_object_release_ok(3) != 0) return;
     serial("ARM64 STRING OBJECT TOKENS OK\n");
+
+    /* Nine or more digits make the reversal loop worth merging or vectorizing. */
+    static const char digits[] = "-1234567890123456789";
+    int64_t expected = rt_string_new((intptr_t)digits, sizeof(digits) - 1);
+    int64_t number = rt_raw_i64_to_string(-1234567890123456789);
+    if (rt_strlen(number) != sizeof(digits) - 1 || !rt_string_eq(number, expected)) return;
+    serial("ARM64 STRING INTEGER OK\n");
 
     if (!check_fresh()) return;
     serial("ARM64 STRING FRESH SLICES OK\n");

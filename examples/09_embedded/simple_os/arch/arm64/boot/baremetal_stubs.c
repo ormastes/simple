@@ -1,3 +1,7 @@
+/* Boot code runs with the MMU off, where RAM is Device memory and any unaligned
+ * access faults even with SCTLR_EL1.A clear. Clang -O2 merges byte loads such as
+ * the FAT32 BPB fields into unaligned ones, so forbid that in every build lane. */
+#pragma clang attribute push(__attribute__((target("strict-align"))), apply_to = function)
 #include <stdint.h>
 #include "../../common/boot/freestanding_bool_abi.h"
 #include <stddef.h>
@@ -1428,9 +1432,14 @@ static int rt_native_eq_mixed_text(RuntimeValue a, RuntimeValue b)
     return -1;
 }
 
-RuntimeValue rt_native_eq(RuntimeValue a, RuntimeValue b)
+/* Array nesting past this limit, including a cycle, compares unequal. Enum
+ * payloads loop instead: a long equal enum chain is equal and uses no stack. */
+#define ARM_EQ_MAX_DEPTH 256
+static RuntimeValue arm_native_eq(RuntimeValue a, RuntimeValue b, int depth)
 {
+again:
     if (a == b) return 1;
+    if (depth >= ARM_EQ_MAX_DEPTH) return 0;
     if (IS_HEAP(a) && IS_HEAP(b)) {
         HeapHeader *ha = (HeapHeader *)DECODE_PTR(a);
         HeapHeader *hb = (HeapHeader *)DECODE_PTR(b);
@@ -1447,14 +1456,16 @@ RuntimeValue rt_native_eq(RuntimeValue a, RuntimeValue b)
             RuntimeEnum *ea = (RuntimeEnum *)ha;
             RuntimeEnum *eb = (RuntimeEnum *)hb;
             if (ea->enum_id != eb->enum_id || ea->discriminant != eb->discriminant) return 0;
-            return rt_native_eq(ea->payload, eb->payload);
+            a = ea->payload;
+            b = eb->payload;
+            goto again;
         }
         if (ha && hb && ha->type == HEAP_ARRAY && hb->type == HEAP_ARRAY) {
             RuntimeArray *aa = (RuntimeArray *)ha;
             RuntimeArray *ab = (RuntimeArray *)hb;
             if (aa->len != ab->len) return 0;
             for (uint64_t i = 0; i < aa->len; i++) {
-                if (!rt_native_eq(aa->items[i], ab->items[i])) return 0;
+                if (!arm_native_eq(aa->items[i], ab->items[i], depth + 1)) return 0;
             }
             return 1;
         }
@@ -1469,6 +1480,8 @@ RuntimeValue rt_native_eq(RuntimeValue a, RuntimeValue b)
     }
     return 0;
 }
+
+RuntimeValue rt_native_eq(RuntimeValue a, RuntimeValue b) { return arm_native_eq(a, b, 0); }
 
 RuntimeValue rt_native_neq(RuntimeValue a, RuntimeValue b)
 {
@@ -3714,7 +3727,7 @@ RuntimeValue rt_arm64_baremetal_read_pixels_with_source(RuntimeValue self_rv)
     if ((uint32_t)w == g_fb_w) {
         for (int64_t i = 0; i < total; i++) {
             uint32_t px = fb[i];
-            out[i] = (RuntimeValue)(uint64_t)px;
+            out[i] = ENCODE_INT(px);
             sum += (uint64_t)px;
         }
     } else {
@@ -3723,7 +3736,7 @@ RuntimeValue rt_arm64_baremetal_read_pixels_with_source(RuntimeValue self_rv)
             const volatile uint32_t *row = fb + (uint64_t)y * g_fb_w;
             for (int32_t x = 0; x < w; x++) {
                 uint32_t px = row[x];
-                out[dst_i++] = (RuntimeValue)(uint64_t)px;
+                out[dst_i++] = ENCODE_INT(px);
                 sum += (uint64_t)px;
             }
         }
@@ -3781,7 +3794,7 @@ RuntimeValue rt_arm64_baremetal_read_pixels_region(RuntimeValue self_rv, int32_t
         for (int32_t dx = 0; dx < rw; dx++) {
             int32_t sx = rx + dx;
             dst_row[dx] = (sx >= 0 && sx < fb_w && (uint32_t)sx < g_fb_w)
-                ? (RuntimeValue)(uint64_t)src_row[sx] : 0;
+                ? ENCODE_INT(src_row[sx]) : 0;
         }
     }
     return ENCODE_PTR(arr);
@@ -8580,7 +8593,7 @@ RuntimeValue rt_string_byte_at(RuntimeValue string, RuntimeValue index)
         len = s->len;
     } else {
         data = (const uint8_t *)(uintptr_t)string;
-        if (!data) return 0;
+        if (!_arm64_is_mapped_cstr_ptr((uintptr_t)data)) return 0;
         len = strlen((const char *)data);
     }
     if ((uint64_t)index >= len) return 0;
@@ -9705,3 +9718,5 @@ int64_t rt_engine2d_simd_blend_const_span_u32(int64_t dst, int64_t offset, int64
     g_arm64_neon_simd_hits++;
     return dst;
 }
+
+#pragma clang attribute pop

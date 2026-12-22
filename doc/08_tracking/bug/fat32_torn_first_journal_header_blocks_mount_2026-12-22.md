@@ -12,7 +12,9 @@ longer mounts, although `/SERVER.DB` and the namespace are still intact.
 Run `scripts/check/check-simpleos-arm64-fat32-replace-powercut.shs`. State
 `replace-009` has both payload sectors (LBA 17 and 18) in full, the first 128
 bytes of the header at LBA 16, and bank 1 (LBA 24) still zero. The guest prints
-`[far] fail mount`. The other 138 of 139 states recover.
+`[far] fail mount`. The other 138 states recovered in that run. A repeat on a busy
+disk failed six more (`replace-038` to `replace-043`), which passed when rerun
+alone; a slow host flush makes the driver time out.
 
 ## Cause
 
@@ -22,8 +24,8 @@ zero, or when at least one is valid. Here one is zero and one is invalid, so
 
 `doc/04_architecture/os/fat32_atomic_replace_recovery.md` says no sector-write
 atomicity is assumed, and that recovery uses the other bank after a torn write.
-Before the first commit there is no other valid bank. The unit specs corrupt a
-bank only when the other one is valid, so they do not cover this state.
+Before the first commit there is no other valid bank. The FAR-003 unit specs cover
+one valid bank and two invalid banks, but not one invalid and one zero bank.
 
 ## Fix options
 
@@ -33,6 +35,6 @@ bank only when the other one is valid, so they do not cover this state.
 - Treat "one zero bank, one invalid bank" as pristine. This is riskier: a
   COMMITTED header in bank 0 that is damaged after its directory images were
   partly written looks the same, and mounting would then expose a mixed
-  directory.
+  directory. FAR-003 requires two invalid banks to fail closed; keep that rule.
 
 The matrix passes when `replace-009` reads the OLD disk.

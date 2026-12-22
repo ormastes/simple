@@ -101,16 +101,48 @@ unset SIMPLE_FILE_WORKERS SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY SIMPLE_FILE_WORKE
   assert_line 'fixture_single=1' "$tmp/small12.log"
 )
 
+assert_refused_one_thread_pool() {
+  ar_log=$1
+  ar_rc=0
+  run_tool 1 > "$ar_log" 2>&1 || ar_rc=$?
+  [ "$ar_rc" = 2 ] || {
+    echo "FAIL: expected exit 2 refusal, got $ar_rc" >&2
+    cat "$ar_log" >&2
+    exit 1
+  }
+  grep -Fq 'one build thread cannot run the file -> obj per-file pool' "$ar_log" || {
+    echo 'FAIL: missing one-thread file -> obj pool refusal message' >&2
+    cat "$ar_log" >&2
+    exit 1
+  }
+  assert_no_line 'verification_memory_mode=small-host-single-unit-low-memory' "$ar_log"
+  if grep -Eq '^fixture_file_workers=' "$ar_log"; then
+    echo 'FAIL: refused one-thread build unexpectedly launched run_matrix_task' >&2
+    cat "$ar_log" >&2
+    exit 1
+  fi
+}
+
 # 2. Boundary: cap > 12582912 KiB does NOT activate small-host single-unit mode.
 (
   export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB=12582913
   export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_SOURCE=phase-policy
   export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_BOUND=small-host-one-worker
   export SIMPLE_BOOTSTRAP_RSS_CAP_MODE=enforce
+  assert_refused_one_thread_pool "$tmp/boundary-refused.log"
+)
+
+# 2b. Boundary with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 uses debug phased route.
+(
+  export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB=12582913
+  export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_SOURCE=phase-policy
+  export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_BOUND=small-host-one-worker
+  export SIMPLE_BOOTSTRAP_RSS_CAP_MODE=enforce
+  export SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1
   run_tool 1 > "$tmp/boundary.log"
   assert_line 'fixture_file_workers=0' "$tmp/boundary.log"
   assert_line 'fixture_single=absent' "$tmp/boundary.log"
-  assert_line 'verification_frontend_policy=SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=3000000' "$tmp/boundary.log"
+  assert_line 'verification_frontend_policy=SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=12582913' "$tmp/boundary.log"
   assert_no_line 'verification_memory_mode=small-host-single-unit-low-memory' "$tmp/boundary.log"
 )
 
@@ -120,32 +152,65 @@ unset SIMPLE_FILE_WORKERS SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY SIMPLE_FILE_WORKE
   export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_SOURCE=explicit-env
   export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_BOUND=small-host-one-worker
   export SIMPLE_BOOTSTRAP_RSS_CAP_MODE=enforce
+  assert_refused_one_thread_pool "$tmp/nonpolicy-refused.log"
+)
+
+# 3b. Non-phase-policy cap source with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 uses debug phased route.
+(
+  export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB=9684432
+  export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_SOURCE=explicit-env
+  export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_BOUND=small-host-one-worker
+  export SIMPLE_BOOTSTRAP_RSS_CAP_MODE=enforce
+  export SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1
   run_tool 1 > "$tmp/nonpolicy.log"
   assert_line 'fixture_file_workers=0' "$tmp/nonpolicy.log"
   assert_line 'fixture_single=absent' "$tmp/nonpolicy.log"
 )
 
-# 4. Explicit caller SIMPLE_FILE_WORKERS=0 still wins and is preserved.
+# 4. Explicit caller SIMPLE_FILE_WORKERS=0 is refused without debug opt-in and preserved.
 (
   export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB=9684432
   export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_SOURCE=phase-policy
   export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_BOUND=small-host-one-worker
   export SIMPLE_BOOTSTRAP_RSS_CAP_MODE=enforce
   export SIMPLE_FILE_WORKERS=0
+  optout_rc=0
+  run_tool 1 > "$tmp/optout-refused.log" 2>&1 || optout_rc=$?
+  [ "$optout_rc" = 2 ] || {
+    echo "FAIL: expected exit 2 refusal for explicit SIMPLE_FILE_WORKERS=0, got $optout_rc" >&2
+    cat "$tmp/optout-refused.log" >&2
+    exit 1
+  }
+  grep -Fq 'SIMPLE_FILE_WORKERS=0 selects the phased HIR/MIR route, which is debug-only' "$tmp/optout-refused.log" || {
+    echo 'FAIL: missing SIMPLE_FILE_WORKERS=0 debug-only refusal message' >&2
+    cat "$tmp/optout-refused.log" >&2
+    exit 1
+  }
+  [ "$SIMPLE_FILE_WORKERS" = 0 ] || { echo 'FAIL: explicit SIMPLE_FILE_WORKERS=0 not restored' >&2; exit 1; }
+)
+
+# 4b. Explicit caller SIMPLE_FILE_WORKERS=0 with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 still wins and is preserved.
+(
+  export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB=9684432
+  export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_SOURCE=phase-policy
+  export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_BOUND=small-host-one-worker
+  export SIMPLE_BOOTSTRAP_RSS_CAP_MODE=enforce
+  export SIMPLE_FILE_WORKERS=0
+  export SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1
   run_tool 1 > "$tmp/optout.log"
   assert_line 'fixture_file_workers=0' "$tmp/optout.log"
   assert_line 'fixture_single=absent' "$tmp/optout.log"
   [ "$SIMPLE_FILE_WORKERS" = 0 ] || { echo 'FAIL: explicit SIMPLE_FILE_WORKERS=0 not restored' >&2; exit 1; }
 )
 
-# 5. All guard opt-outs prevent small-host single-unit activation:
-#    monitor mode, clamp=0, MIR/HIR/parse sharding=0, HIR cache=0, whole-program=1, unit=1.
+# 5. All active guard opt-outs prevent small-host single-unit activation:
+#    monitor mode, clamp=0, MIR/HIR sharding=0, HIR cache=0, whole-program=1, unit=1.
+#    (SIMPLE_PARSE_SHARDING env was removed from phase-c-backend-commands.shs.)
 for guard_pair in \
     SIMPLE_BOOTSTRAP_RSS_CAP_MODE=monitor \
     SIMPLE_SHARD_MEM_CLAMP=0 \
     SIMPLE_MIR_SHARDING=0 \
     SIMPLE_HIR_CACHE=0 \
-    SIMPLE_PARSE_SHARDING=0 \
     SIMPLE_HIR_SHARDING=0 \
     SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 \
     SIMPLE_FILE_WORKER_UNIT=1; do
@@ -155,6 +220,15 @@ for guard_pair in \
     export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_BOUND=small-host-one-worker
     export SIMPLE_BOOTSTRAP_RSS_CAP_MODE=enforce
     export "$guard_pair"
+    assert_refused_one_thread_pool "$tmp/guard-refused.log"
+  )
+  (
+    export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB=9684432
+    export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_SOURCE=phase-policy
+    export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_BOUND=small-host-one-worker
+    export SIMPLE_BOOTSTRAP_RSS_CAP_MODE=enforce
+    export "$guard_pair"
+    export SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1
     run_tool 1 > "$tmp/guard.log"
     assert_line 'fixture_file_workers=0' "$tmp/guard.log"
     assert_line 'fixture_single=absent' "$tmp/guard.log"
@@ -188,23 +262,49 @@ done
   assert_no_line 'verification_memory_mode=small-host-single-unit-low-memory' "$tmp/diag.log"
 )
 
-# 6. Ambient SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY=1 is still rejected even on a small host.
+# 6. SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY=1 is accepted when small-host single-unit
+#    mode is active (tree-rss-policy.shs pre-exports it before calling
+#    bootstrap_phase_c_run_tool_build), and rejected when small-host mode is not
+#    active or when the selector value is invalid.
 (
   export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB=9684432
   export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_SOURCE=phase-policy
   export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_BOUND=small-host-one-worker
   export SIMPLE_BOOTSTRAP_RSS_CAP_MODE=enforce
   export SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY=1
-  if run_tool 1 > "$tmp/ambient.log" 2>&1; then
-    echo 'FAIL: ambient SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY=1 was accepted' >&2
-    exit 1
-  fi
-  grep -Fq 'requires the explicit diagnostic owner' "$tmp/ambient.log" || {
-    echo 'FAIL: missing diagnostic owner refusal message' >&2
-    cat "$tmp/ambient.log" >&2
-    exit 1
-  }
+  run_tool 1 > "$tmp/preexported-small.log"
+  assert_line 'verification_memory_mode=small-host-single-unit-low-memory' "$tmp/preexported-small.log"
+  assert_line 'fixture_file_workers=1' "$tmp/preexported-small.log"
+  assert_line 'fixture_single=1' "$tmp/preexported-small.log"
 )
+
+for ambient_case in \
+    "12582913:1:1:" \
+    "9684432:2:1:" \
+    "9684432:1:1:0" \
+    "9684432:1:2:"; do
+  ac_cap=$(printf '%s' "$ambient_case" | cut -d: -f1)
+  ac_threads=$(printf '%s' "$ambient_case" | cut -d: -f2)
+  ac_single=$(printf '%s' "$ambient_case" | cut -d: -f3)
+  ac_fw=$(printf '%s' "$ambient_case" | cut -d: -f4)
+  (
+    export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB=$ac_cap
+    export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_SOURCE=phase-policy
+    export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_BOUND=small-host-one-worker
+    export SIMPLE_BOOTSTRAP_RSS_CAP_MODE=enforce
+    export SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY=$ac_single
+    [ -z "$ac_fw" ] || export SIMPLE_FILE_WORKERS=$ac_fw
+    if run_tool "$ac_threads" > "$tmp/ambient.log" 2>&1; then
+      echo "FAIL: invalid ambient SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY=$ac_single (cap=$ac_cap threads=$ac_threads fw=${ac_fw:-unset}) was accepted" >&2
+      exit 1
+    fi
+    grep -Fq 'requires the explicit diagnostic owner' "$tmp/ambient.log" || {
+      echo 'FAIL: missing diagnostic owner refusal message' >&2
+      cat "$tmp/ambient.log" >&2
+      exit 1
+    }
+  )
+done
 
 # 6b. Real end-to-end policy check against production tree-rss-policy.shs,
 #     product-frontend-policy.shs, and command-snapshot.shs on a simulated
