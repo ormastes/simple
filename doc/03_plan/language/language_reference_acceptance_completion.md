@@ -994,7 +994,7 @@ $env:SIMPLE_NO_BOOTSTRAP_DELEGATE = '1'
 powershell.exe -NoProfile -File scripts/check/measure-compact-callbacks.ps1 -SimpleBinary $cli -Samples 3
 ```
 
-Keep the printed `results.sdn` path, adjacent stdout and stderr logs, and the harness exit status. A qualifying run requires exit code zero and 36 passing rows in `simple-compact-callback-measurement-v2`. The harness reports warmup failures in its exit status.
+Keep the printed `results.sdn` path, adjacent stdout and stderr logs, and the harness exit status. A qualifying run requires exit code zero and 36 passing rows in `simple-compact-callback-measurement-v2`. The harness publishes the receipt only after warmups, samples, and input checks pass. For historical v2 receipts, check the original harness exit status because the measured rows omit warmups.
 
 Pair rows by case and iteration. Each of six cases uses the same callback and accumulator bodies for both runs. The zero-call control starts at index 128 and must print `0`. The workload starts at index 0, calls the callback 128 times and must print `8256`. Both assert their sums. The script warms all 12 programs, rotates pairs, and reverses each pair's order on successive passes. The LF-normalized fixture tree is `9b3736a0048870a096f33669c34d19844bbc3198`.
 
