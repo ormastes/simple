@@ -12,6 +12,9 @@ and aims clicks at the page as the compositor paints it.
 """
 
 use std.spec.*
+use common.window_protocol.compositor_methods.{COMP_CREATE_WINDOW}
+use common.window_protocol.geometry.{Size}
+use os.compositor.host_compositor_core.{HostCompositor}
 use os.hosted.hosted_web_content_session.{HostedWebContentRegistry}
 
 val WINDOW: i64 = 7
@@ -109,6 +112,90 @@ describe "hosted page hit testing":
         val _ = registry.advance_window(WINDOW, page, 200, 150, 0, false)
         val _ = registry.hover(WINDOW, 45, 20, 0)
         expect(marked_tag(registry, "data-ui-hover")).to_contain("id=\"edge\"")
+
+fn rows_html(count: i64) -> text:
+    var out = ""
+    var i: i64 = 0
+    while i < count:
+        out = out + "<div id='r{i}' tabindex='0' style='display:block;margin:0;height:50px'>row</div>"
+        i = i + 1
+    out
+
+fn scroll_range(theme: text, html: text, height: i32) -> i32:
+    var registry = HostedWebContentRegistry.create()
+    registry.page_theme_id = theme
+    val _ = registry.advance_window(WINDOW, html, 200, height, 0, false)
+    registry.max_scroll(WINDOW)
+
+describe "hosted page scroll range":
+    it "is the page height less the visible height":
+        expect(scroll_range("", page_html(), 150)).to_equal(170)
+        expect(scroll_range("", page_html(), 100)).to_equal(220)
+        expect(scroll_range("", "<style>body{margin:0}</style>" + rows_html(2), 150)).to_equal(0)
+
+    it "stays the same while the page is scrolled, and follows a resize":
+        var registry = opened()
+        registry.set_page_view(WINDOW, 170)
+        expect(registry.max_scroll(WINDOW)).to_equal(170)
+        val _ = registry.hover(WINDOW, 20, 140, 0)
+        expect(registry.max_scroll(WINDOW)).to_equal(170)
+        val _ = registry.advance_window(WINDOW, "", 200, 300, 1, false)
+        expect(registry.max_scroll(WINDOW)).to_equal(20)
+
+    it "follows the page when its content grows and shrinks":
+        val page = ("<style>body{margin:0}#x{height:400px}#x[data-hit]{height:100px}</style>" +
+            "<button id='x' style='position:absolute;top:0;left:0;width:90px' onclick='set-attr:data-hit=yes'>x</button>")
+        var registry = HostedWebContentRegistry.create()
+        val _ = registry.advance_window(WINDOW, page, 200, 150, 0, false)
+        expect(registry.max_scroll(WINDOW)).to_equal(250)
+        registry.set_page_view(WINDOW, 200)
+        val _ = registry.dispatch_pointer(1, WINDOW, "", 200, 150, 20, 60, true)
+        val _ = registry.dispatch_pointer(2, WINDOW, "", 200, 150, 20, 60, false)
+        expect(registry.max_scroll(WINDOW)).to_equal(0)
+
+    it "ends at the last row of a themed page":
+        expect(scroll_range("glass_light", rows_html(1), 150)).to_equal(0)
+        var registry = HostedWebContentRegistry.create()
+        registry.page_theme_id = "glass_light"
+        val _ = registry.advance_window(WINDOW, rows_html(20), 200, 150, 0, false)
+        val limit = registry.max_scroll(WINDOW)
+        expect(limit).to_be_greater_than(849)
+        expect(limit).to_be_less_than(950)
+        registry.set_page_view(WINDOW, limit)
+        val _ = registry.hover(WINDOW, 60, 150 - (limit - 850) / 2 - 25, 0)
+        expect(marked_tag(registry, "data-ui-hover")).to_contain("id=\"r19\"")
+
+    it "reports no range for a window without a page":
+        expect(HostedWebContentRegistry.create().max_scroll(WINDOW)).to_equal(-1)
+
+describe "hosted window wheel":
+    it "stops exactly at both ends of the page":
+        var comp = HostCompositor.new_headless(Size(width: 400u64, height: 300u64))
+        comp.apply_bridge_request(1, 1, COMP_CREATE_WINDOW.to_i64(), 0, "Page", 20, 20, 208, 186, page_html(), 1, "page")
+        val id = comp.windows[0].id
+        comp.pointer_x = 60
+        comp.pointer_y = 100
+        expect(comp.wheel_window_id()).to_equal(id)
+        comp.handle_mouse_wheel(0.0, -100.0, 170)
+        expect(comp.scroll_offset_for(id)).to_equal(0.0)
+        comp.handle_mouse_wheel(0.0, 100.0, 170)
+        expect(comp.scroll_offset_for(id)).to_equal(100.0)
+        comp.handle_mouse_wheel(0.0, 100.0, 170)
+        comp.handle_mouse_wheel(0.0, 100.0, 170)
+        expect(comp.scroll_offset_for(id)).to_equal(170.0)
+        comp.handle_mouse_wheel(0.0, -100.0, 170)
+        expect(comp.scroll_offset_for(id)).to_equal(70.0)
+        expect(comp.limit_scroll(id, 70)).to_equal(false)
+        expect(comp.limit_scroll(id, 20)).to_equal(true)
+        expect(comp.scroll_offset_for(id)).to_equal(20.0)
+
+    it "does not move a page that fits":
+        var comp = HostCompositor.new_headless(Size(width: 400u64, height: 300u64))
+        comp.apply_bridge_request(1, 1, COMP_CREATE_WINDOW.to_i64(), 0, "Page", 20, 20, 208, 186, "short", 1, "page")
+        comp.pointer_x = 60
+        comp.pointer_y = 100
+        comp.handle_mouse_wheel(0.0, 100.0, 0)
+        expect(comp.scroll_offset_for(comp.windows[0].id)).to_equal(0.0)
 
 describe "hosted page caret":
     it "describes the caret of the focused text box, and nothing otherwise":
