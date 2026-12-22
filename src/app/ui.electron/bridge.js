@@ -395,7 +395,12 @@ function startSimpleProcess({ simpleBin, simpleApp, entry }) {
     child.stderr.on('data', chunk => {
         process.stderr.write(`[simple-electron] ${chunk}`);
     });
+    // Input can still be on its way when the program ends; an unhandled write
+    // error would stop the window behind Electron's error box.
+    child.stdin.on('error', () => {});
     child.on('exit', code => {
+        if (simpleProcess === child) simpleProcess = null;
+        if (code) process.stderr.write(`[simple-electron] the UI program ended with exit code ${code}\n`);
         if (mainWindow) {
             mainWindow.webContents.executeJavaScript(`
                 window.__SIMPLE_ELECTRON_EXIT_CODE__ = ${Number(code || 0)};

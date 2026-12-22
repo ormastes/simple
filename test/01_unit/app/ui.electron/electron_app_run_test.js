@@ -114,6 +114,18 @@ test('the bridge starts a native UI program with the page only, and loads the bu
   });
 });
 
+test('input to a UI program that dies on it is dropped, reported, and does not stop the window', async () => {
+  const script = path.join(scratch, 'dies.js');
+  fs.writeFileSync(script, `console.log(JSON.stringify({ type: 'render', body_html: '<input id="t">' }));
+    process.stdin.once('data', () => { const end = Date.now() + 200; while (Date.now() < end); process.exit(3); });`);
+  await withApp(process.execPath, script, async a => {
+    await a.click('#t');
+    for (const text of 'abc') { await a.cdp('Input.insertText', { text }); await sleep(120); }
+    await until('the exit report', 5000, () => /exit code 3/.test(a.log()));
+    assert.strictEqual(await Promise.race([a.js(`document.getElementById('t').value`), sleep(5000)]), 'abc');
+  });
+});
+
 if (APP) {
   for (const theme of THEMES) {
     test(`${theme}: the gallery pages come out of the real program complete`, async () => {
@@ -151,20 +163,45 @@ if (APP) {
     });
   }
 
+  // The gallery captures use the Node mirror; it must write what the program writes.
+  test('the gallery mirror writes the same HTML as the program', async () => {
+    const { parseSdn, renderTree } = require(path.join(root, 'tools/electron-live-bitmap/theme_gallery_widgets.js'));
+    for (const name of ['controls', 'data', 'shell']) {
+      const file = page(name, 'liquid_dark');
+      const child = spawn(APP, [file], { cwd: root, stdio: ['pipe', 'pipe', 'ignore'] });
+      let out = '';
+      child.stdout.on('data', d => { out += d; });
+      const line = await until(`${name}: first line`, 30000, () => out.includes('\n') && out.split('\n').find(l => l.startsWith('{')));
+      child.kill();
+      const parts = html => html.split(/(?=<)/);
+      const doc = parseSdn(fs.readFileSync(file, 'utf8'));
+      const [real, mirror] = [parts(JSON.parse(line).body_html), parts(renderTree(doc.layout, doc.app))];
+      const at = real.findIndex((part, i) => part !== mirror[i]);
+      assert(at < 0 && real.length === mirror.length, `${name}, part ${at} of ${real.length}/${mirror.length}\nprogram ${real.slice(at, at + 3).join('')}\nmirror  ${mirror.slice(at, at + 3).join('')}`);
+    }
+  });
+
+  test('the program ends when its input closes', async () => {
+    const child = spawn(APP, [page('controls', 'liquid_dark')], { cwd: root, stdio: ['ignore', 'ignore', 'ignore'] });
+    const ended = await Promise.race([new Promise(resolve => child.on('exit', () => resolve(true))), sleep(10000)]);
+    if (!ended) child.kill();
+    assert(ended, 'still running 10 s after stdin was closed');
+  });
+
   test('typing and clicking go through the real program and come back', async () => {
     await withApp(APP, page('controls', 'liquid_dark'), async a => {
       await a.click('#search_input');
-      for (const text of 'Simple 1') await a.cdp('Input.insertText', { text });
+      for (const text of 'a "b" \\c') await a.cdp('Input.insertText', { text });
       await sleep(1500);
       const field = () => a.js(`(e => [e.value, e.getAttribute('value'), e.selectionStart, document.activeElement === e])(document.getElementById('search_input'))`);
-      assert.deepStrictEqual(await field(), ['Simple 1', 'Simple 1', 8, true]);
+      assert.deepStrictEqual(await field(), ['a "b" \\c', 'a "b" \\c', 8, true]);
       const checked = () => a.js(`document.getElementById('terms_cb').outerHTML`);
       const before = await checked();
       await a.click('#terms_cb');
       await until('the checkbox to change', 5000, async () => (await checked()) !== before);
       await a.click('#submit_btn');
       await sleep(300);
-      assert.strictEqual((await field())[0], 'Simple 1', 'a click elsewhere keeps the text');
+      assert.strictEqual((await field())[0], 'a "b" \\c', 'a click elsewhere keeps the text');
     });
   });
 }
