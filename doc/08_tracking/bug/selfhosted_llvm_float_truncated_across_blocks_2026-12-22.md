@@ -1,0 +1,43 @@
+# Self-hosted LLVM backend: a float used in a later block loses its value
+
+**Status:** VERIFICATION PENDING (P1): fixed in source, not yet run on a self-hosted compiler built from it
+**Date:** 2026-12-22
+
+```simple
+fn f(x: f64, c: bool) -> f64:
+    x * 1.5 + (if c: 1.0 else: 2.0)
+```
+
+`f(3.0, true)` is 5.5. A program built by rc.78 `native-build` (LLVM) gives 4.0, with no error.
+
+## Extent on rc.78
+
+`test/fixtures/repro/llvm_f64_cross_block/main.spl`, LLVM `native-build`:
+
+| Value used across blocks | Right | LLVM |
+|---|---|---|
+| `f64` `*`, `-`, `/`, negation | 5.5, 4.75, 2.5, 0.5 | 4.0, 5.0, 2.0, 1.0 |
+| `f32` `*` | 5.5 | 4.0 |
+| value rewritten in a loop | 7.625 | 3.5 |
+| struct field | 3.25 | raw bits |
+| indirect call result | 1.75 | raw bits |
+| direct call, array element, `as f64`, integers | right | right |
+
+`compile --backend=cranelift` and the interpreter are right.
+
+## Cause
+
+`ssa_alloca_transform_blocks` gives such a value a stack slot and computes it into a new temporary.
+The temporary was not in the function's list of locals, so the emitter used its default type, `i64`.
+Integers survive that, because `i64` arithmetic truncated into the slot gives the same bits.
+
+## Fix
+
+`remember_float_slot_temps` in `_MirToLlvm/core_codegen.spl` gives each temporary stored into a float
+slot the type of the slot. Constants keep their own type: the lowering seeds float slots with integer 0.
+
+Test: `test/01_unit/compiler/backend/llvm_float_slot_across_blocks_spec.spl`, 2/8 before and 8/8 after.
+
+## To close
+
+Build and run the fixture with a self-hosted compiler that contains the fix.

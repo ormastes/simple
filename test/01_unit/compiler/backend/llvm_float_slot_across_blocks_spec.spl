@@ -1,0 +1,104 @@
+# @cover src/compiler/70.backend/backend/_MirToLlvm/core_codegen.spl
+# @req REQ-SSPEC-UNIT
+"""
+# A computed float keeps its fraction when a later block uses it
+
+Reproducer and prevention for
+`selfhosted_llvm_float_truncated_across_blocks_2026-12-22`: such a value gets a
+stack slot, and the temporary that computes it had no recorded type, so the
+arithmetic was emitted on `i64`.
+
+Each program is lowered to LLVM IR, built with clang and run. Its answer is the
+expected value times 1000, as an integer.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_write, dir_create_all, cwd_process, process_run_timeout}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir_opt.mod.{optimize_module, OptLevel}
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend_types.*
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.backend.llvm_capability.{find_clang_portable}
+
+fn native_answer(name: text, source: text) -> text:
+    val hir_ast = parse_full_frontend(source, name + ".spl", name, Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(name + ".spl")
+    val hir = hir_lowering.lower_module(hir_ast)
+    for error in hir_lowering.errors:
+        return "hir: " + error.message
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val mir = optimize_module(mir_lowering.lower_module(hir), OptLevel.NoOpt)
+    for error in mir_lowering.errors:
+        return "mir: " + error.message
+    var llvm = MirToLlvm.create(name, CodegenTarget.Host, None)
+    val ir = llvm.translate_module(mir)
+    if llvm.codegen_errors.len() > 0:
+        return "llvm: " + llvm.codegen_errors[0]
+    val dir = cwd_process() + "/build/test/llvm_float_slot_across_blocks"
+    expect(dir_create_all(dir)).to_equal(true)
+    val base = dir + "/" + name
+    # Stand-ins for the runtime functions these programs call; 0 = plain function pointer.
+    val entry = "#include <stdio.h>\n#include <stdlib.h>\nvoid* rt_alloc(long long n) \{ return calloc(1, n); \}\n" +
+        "long long rt_closure_func_ptr(long long c) \{ return 0; \}\n_Bool rt_is_none(long long v) \{ return v == 0; \}\nextern long long answer(void) __asm__(\"" + name + ".answer\");\n" +
+        "int main(void) \{ printf(\"%lld\", answer()); return 0; \}\n"
+    expect(file_write(base + ".ll", ir)).to_equal(true)
+    expect(file_write(base + ".c", entry)).to_equal(true)
+    val (_, cerr, crc) = process_run_timeout(find_clang_portable(), ["-O1", "-Wno-override-module", base + ".ll", base + ".c", "-o", base + ".exe"], 120000)
+    if crc != 0:
+        return "clang: " + cerr
+    val (out, err, rc) = process_run_timeout(base + ".exe", [], 60000)
+    if rc != 0: "exit " + rc.to_text() + err else: out
+
+fn binary_case(name: text, expression: text) -> text:
+    native_answer(name, "fn f(x: f64, c: bool) -> f64:\n    " + expression + " + (if c: 1.0 else: 2.0)\n\n" +
+        "pub fn answer() -> i64:\n    (f(3.0, true) * 1000.0) as i64\n")
+
+describe "LLVM float values used across blocks":
+    it "keeps the fraction of f64 arithmetic":
+        expect(binary_case("slot_mul", "x * 1.5")).to_equal("5500")
+        expect(binary_case("slot_sub", "(x - 0.25)")).to_equal("3750")
+        expect(binary_case("slot_div", "x / 2.0")).to_equal("2500")
+
+    it "keeps the fraction of a negated f64":
+        expect(binary_case("slot_neg", "-(x / 2.0)")).to_equal("-500")
+
+    it "keeps the fraction of f32 arithmetic":
+        val source = "fn f(x: f32, c: bool) -> f32:\n    x * 1.5f32 + (if c: 1.0f32 else: 2.0f32)\n\n" +
+            "pub fn answer() -> i64:\n    (f(3.0f32, true) * 1000.0f32) as i64\n"
+        expect(native_answer("slot_f32", source)).to_equal("5500")
+
+    it "keeps the fraction of a value rewritten in a loop":
+        val source = "fn f(x: f64) -> f64:\n    var acc = x * 1.5\n    var i = 0\n    while i < 2:\n" +
+            "        acc = acc * 1.5 + (if i == 0: 0.25 else: 0.5)\n        i = i + 1\n    acc\n\n" +
+            "pub fn answer() -> i64:\n    (f(2.0) * 1000.0) as i64\n"
+        expect(native_answer("slot_loop", source)).to_equal("7625")
+
+    it "keeps the fraction of a call result":
+        val source = "fn third(v: f64) -> f64:\n    v / 4.0\n\n" +
+            "fn g(v: f64, c: bool) -> f64:\n    third(v) + (if c: 1.0 else: 2.0)\n\n"
+        expect(native_answer("slot_call", source + "pub fn answer() -> i64:\n    (g(3.0, true) * 1000.0) as i64\n")).to_equal("1750")
+
+    it "keeps the value of a struct field":
+        val source = "struct P:\n    x: f64\n\nfn f(p: P, c: bool) -> f64:\n    p.x + (if c: 1.0 else: 2.0)\n\n" +
+            "pub fn answer() -> i64:\n    (f(P(x: 2.25), true) * 1000.0) as i64\n"
+        expect(native_answer("slot_field", source)).to_equal("3250")
+
+    it "keeps the value of an indirect call result":
+        val source = "fn quarter(v: f64) -> f64:\n    v / 4.0\n\n" +
+            "fn f(h: fn(f64) -> f64, v: f64, c: bool) -> f64:\n    h(v) + (if c: 1.0 else: 2.0)\n\n" +
+            "pub fn answer() -> i64:\n    (f(quarter, 3.0, true) * 1000.0) as i64\n"
+        expect(native_answer("slot_indirect", source)).to_equal("1750")
+
+    it "leaves integer arithmetic unchanged":
+        val source = "fn f(x: i32, c: bool) -> i32:\n    x * 3 + (if c: 1 else: 2)\n\n" +
+            "pub fn answer() -> i64:\n    f(-3, false) as i64\n"
+        expect(native_answer("slot_int", source)).to_equal("-7")
