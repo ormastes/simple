@@ -16,6 +16,8 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
     empty_i32_lists, simple_web_layout_prepare_retained,
     web_html_layout_tree
 }
+use std.gc_async_mut.gpu.browser_engine.simple_web_paint_transform.{
+    simple_web_paint_transforms_build, simple_web_paint_transform_on, simple_web_transform_rect}
 use std.gc_async_mut.gpu.browser_engine.style.animation.{
     BrowserCssAnimationInstance
 }
@@ -186,46 +188,6 @@ pub fn layout_format_transform_matrix(raw: text) -> text:
     val e = layout_format_f64_clean(m[4])
     val f = layout_format_f64_clean(m[5])
     "matrix({a}, {b}, {c}, {d}, {e}, {f})"
-
-fn _layout_transformed_rect(
-    vp_left: f64, vp_top: f64, w: f64, h: f64, transform_raw: text
-) -> [f64]:
-    val trimmed = transform_raw.trim()
-    if trimmed == "" or trimmed.lower() == "none":
-        return [vp_left, vp_top, w, h]
-    val m = layout_compose_transform_2d(trimmed)
-    val a = m[0]
-    val b = m[1]
-    val c = m[2]
-    val d = m[3]
-    val e = m[4]
-    val f = m[5]
-    val cx = vp_left + w * 0.5
-    val cy = vp_top + h * 0.5
-    val xs = [vp_left, vp_left + w, vp_left, vp_left + w]
-    val ys = [vp_top, vp_top, vp_top + h, vp_top + h]
-    var min_x = 0.0
-    var max_x = 0.0
-    var min_y = 0.0
-    var max_y = 0.0
-    var ci = 0
-    while ci < 4:
-        val dx = xs[ci] - cx
-        val dy = ys[ci] - cy
-        val px = cx + a * dx + c * dy + e
-        val py = cy + b * dx + d * dy + f
-        if ci == 0:
-            min_x = px
-            max_x = px
-            min_y = py
-            max_y = py
-        else:
-            if px < min_x: min_x = px
-            if px > max_x: max_x = px
-            if py < min_y: min_y = py
-            if py > max_y: max_y = py
-        ci = ci + 1
-    [min_x, min_y, max_x - min_x, max_y - min_y]
 
 fn _layout_parse_css_num(raw: text) -> f64?:
     val t = raw.trim().lower()
@@ -539,6 +501,7 @@ pub fn layout_compute_dom_readback(
         _layout_neg_one_i32_list(node_count)
     )
 
+    val xf = simple_web_paint_transforms_build(nodes, styles, boxes, false)
     var snapshots: [LayoutElementSnapshot] = []
     var idx_map: Dict<text, i32> = {}
     pi = 0
@@ -546,15 +509,10 @@ pub fn layout_compute_dom_readback(
         val dnode = pairs_dom[pi]
         val hidx = pairs_hidx[pi]
         val st = styles[hidx]
-        val has_tx = st.transform_raw != "" and st.transform_raw != "none"
-        val raw_doc_left = boxes.bx[hidx]
-        val raw_doc_top = boxes.by[hidx]
-        val raw_bw = boxes.bw[hidx]
-        val raw_bh = boxes.bh[hidx]
-        val doc_left = if has_tx: raw_doc_left - st.transform_fold_dx_px else: raw_doc_left
-        val doc_top = if has_tx: raw_doc_top - st.transform_fold_dy_px else: raw_doc_top
-        val bw = if has_tx and st.size_fold_w > 0: st.size_fold_w else: raw_bw
-        val bh = if has_tx and st.size_fold_h > 0: st.size_fold_h else: raw_bh
+        val doc_left = boxes.bx[hidx]
+        val doc_top = boxes.by[hidx]
+        val bw = boxes.bw[hidx]
+        val bh = boxes.bh[hidx]
 
         # Offset coordinates relative to offsetParent (or root origin when body/html)
         val op_idx = _layout_offset_parent_index(hidx, nodes, styles)
@@ -579,10 +537,17 @@ pub fn layout_compute_dom_readback(
                 val max_top = sticky_cb_bottom - bh - scroll_y
                 vp_top = if st.top_px < max_top: st.top_px else: max_top
         val vp_left = doc_left - scroll_x
-        val rect = _layout_transformed_rect(
-            vp_left.to_f64(), vp_top.to_f64(),
-            bw.to_f64(), bh.to_f64(), st.transform_raw
-        )
+        # The box through its own and every ancestor's transform; layout
+        # itself (offset*, client*) never sees them. A stuck or scrolled box
+        # is the same box moved.
+        var rect = [vp_left.to_f64(), vp_top.to_f64(), bw.to_f64(), bh.to_f64()]
+        if simple_web_paint_transform_on(xf, hidx):
+            val r = simple_web_transform_rect(
+                xf.m[hidx], doc_left.to_f64(), doc_top.to_f64(),
+                (doc_left + bw).to_f64(), (doc_top + bh).to_f64())
+            rect = [
+                r[0] + (vp_left - doc_left).to_f64(), r[1] + (vp_top - doc_top).to_f64(),
+                r[2] - r[0], r[3] - r[1]]
 
         var width_text = "{bw}px"
         var height_text = "{bh}px"

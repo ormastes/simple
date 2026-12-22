@@ -9,6 +9,13 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_geometry
     _SimpleWebAnimationApplyResult,
     _SimpleWebAnimationSchedule
 }
+use std.gc_async_mut.gpu.browser_engine.simple_web_paint_transform.{
+    simple_web_paint_transforms_build, simple_web_paint_transform_on, simple_web_transform_clips,
+    simple_web_transform_rect, simple_web_transform_round}
+use std.gc_async_mut.gpu.browser_engine.simple_web_paint_transform_commands.{simple_web_transform_commands}
+use std.gc_async_mut.gpu.browser_engine.simple_web_paint_transform_raster.{simple_web_raster_layout}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_decl_apply.{css_transform_set}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_paint_raster.{clip_source_chain}
 use std.nogc_sync_mut.ui.host_frame_clock.{default_frame_clock}
 use std.gc_async_mut.gpu.engine2d.css_opacity_group.{css_opacity_group_surface_id}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_engine.{web_html_layout_tree, web_styles_with_painted_percent_padding, layout_sparse_blocks}
@@ -107,9 +114,11 @@ var _last_layout_hit_snapshot: SimpleWebCssHitSnapshot = SimpleWebCssHitSnapshot
 )
 
 fn _simple_web_record_layout_hit_snapshot(
-    html: text, width: i32, height: i32, nodes: [HNode], boxes: LayoutResult
+    html: text, width: i32, height: i32, nodes: [HNode], styles: [Style], boxes: LayoutResult
 ):
     val node_count = nodes.len()
+    # A transformed box is recorded where it is painted.
+    val xf = simple_web_paint_transforms_build(nodes, styles, boxes, false)
     var hit_boxes: [SimpleWebCssLayoutBox] = []
     var has_bounds = false
     var raw_bottom: i32 = 0
@@ -125,9 +134,14 @@ fn _simple_web_record_layout_hit_snapshot(
                 has_bounds = true
             val node_id = nodes[i].id_attr
             if node_id != "" and node_id != "browser_scroll_plane":
+                var at = [boxes.bx[i], boxes.by[i], boxes.bx[i] + bw, doc_bottom]
+                if simple_web_paint_transform_on(xf, i as i32):
+                    val r = simple_web_transform_rect(xf.m[i], at[0] as f64, at[1] as f64, at[2] as f64, at[3] as f64)
+                    at = [simple_web_transform_round(r[0]), simple_web_transform_round(r[1]),
+                        simple_web_transform_round(r[2]), simple_web_transform_round(r[3])]
                 hit_boxes.push(SimpleWebCssLayoutBox(
-                    id: node_id, x: boxes.bx[i], y: boxes.by[i],
-                    width: bw, height: bh
+                    id: node_id, x: at[0], y: at[1],
+                    width: at[2] - at[0], height: at[3] - at[1]
                 ))
         i = i + 1
     _last_layout_hit_snapshot = SimpleWebCssHitSnapshot(
@@ -630,7 +644,8 @@ fn _simple_web_backdrop_root_split(
                 prop.key == "border-top-left-radius" or
                 prop.key == "border-top-right-radius" or
                 prop.key == "border-bottom-right-radius" or
-                prop.key == "border-bottom-left-radius"
+                prop.key == "border-bottom-left-radius" or
+                prop.key == "device-space"
             ):
                 backdrop_props.push(prop)
             rest.push(prop)
@@ -901,14 +916,24 @@ fn _simple_web_layout_compose_retained(
         )
     # One ancestor clip cache per render, shared by the visibility mask and the
     # compose pass below. Both used to build their own from identical inputs.
-    val clip_cache = build_ancestor_clip_cache(
+    var clip_cache = build_ancestor_clip_cache(
         nodes, paint_styles, boxes.bx, boxes.by, boxes.bw, boxes.bh, width, height
     )
+    # CSS transforms: the passes below emit the untransformed layout through
+    # clips mapped back into it; the emitted commands are then transformed.
+    val device_k = layout_device_scale()
+    val paint_xf = simple_web_paint_transforms_build(nodes, paint_styles, boxes, true)
+    val paint_xf_clips = simple_web_transform_clips(
+        nodes, paint_styles, boxes, paint_xf, clip_cache,
+        if paint_xf.active: clip_source_chain(nodes, paint_styles) else: [],
+        _html_draw_ir_doc_bottom_y(boxes, clip_cache.default_clip), device_k
+    )
+    clip_cache = paint_xf_clips.cache
     val visible_nodes = _html_draw_ir_visible_nodes(
         nodes, paint_styles, boxes, clip_cache
     )
     val widget_mode = simple_web_layout_uses_legacy_widget_chrome(html)
-    val (commands, command_owner_nodes) = _html_draw_ir_commands(
+    val (laid_commands, laid_owner_nodes) = _html_draw_ir_commands(
         nodes, paint_styles, boxes, raw_boxes, width, height, vector_fonts,
         input_hit_build.target_keys, overlay, visible_nodes, images, clip_cache,
         element_scrolled.selected_index,
@@ -916,6 +941,9 @@ fn _simple_web_layout_compose_retained(
         element_scrolled.state.max_top,
         widget_mode,
         widget_chrome_text_active(nodes, widget_mode, width, height)
+    )
+    val (commands, command_owner_nodes) = simple_web_transform_commands(
+        laid_commands, laid_owner_nodes, paint_styles, paint_xf, paint_xf_clips, device_k
     )
     val canvas_color = _simple_web_layout_canvas_base(html, nodes, styles)
     val canvas = _html_draw_ir_canvas_command(width, height, canvas_color)
@@ -935,7 +963,7 @@ fn _simple_web_layout_compose_retained(
             opacity_command_roots,
             command_owner_nodes,
             opacity_root_parent,
-            styles, nodes.len(), width, height
+            styles, paint_xf, nodes.len(), width, height
         )
     else:
         _SimpleWebOpacityRootBounds(x: [], y: [], w: [], h: [], translate: [], painted: [], group: [])
@@ -1050,13 +1078,29 @@ fn _simple_web_layout_compose_retained(
             last_command_index_by_owner[owner] == command_index
         ):
             val st = styles[owner]
-            val content = draw_ir_rect_bounds(
+            var content = draw_ir_rect_bounds(
                 boxes.bx[owner] + st.border_l + st.pad_l,
                 boxes.by[owner] + st.border_t + st.pad_t,
                 if boxes.bw[owner] - st.border_l - st.border_r - st.pad_l - st.pad_r > 0: boxes.bw[owner] - st.border_l - st.border_r - st.pad_l - st.pad_r else: 0,
                 if boxes.bh[owner] - st.border_t - st.border_b - st.pad_t - st.pad_b > 0: boxes.bh[owner] - st.border_t - st.border_b - st.pad_t - st.pad_b else: 0
             )
-            val paint_clip = paint_clip_at(clip_cache, owner)
+            val document_w = content.width
+            val document_h = content.height
+            var paint_clip = paint_clip_at(clip_cache, owner)
+            if simple_web_paint_transform_on(paint_xf, owner):
+                # ponytail: the child document moves with its frame and is
+                # clipped to it, but is not scaled. Upgrade: a sampled layer.
+                val r = simple_web_transform_rect(
+                    paint_xf.m[owner], content.x as f64, content.y as f64,
+                    (content.x + content.width) as f64, (content.y + content.height) as f64)
+                val x0 = simple_web_transform_round(r[0])
+                val y0 = simple_web_transform_round(r[1])
+                content = draw_ir_rect_bounds(
+                    x0, y0, simple_web_transform_round(r[2]) - x0, simple_web_transform_round(r[3]) - y0)
+                val pc = paint_xf_clips.painted[owner]
+                paint_clip = ClipRect(
+                    x0: pc.x0 / device_k, y0: pc.y0 / device_k,
+                    x1: (pc.x1 + device_k - 1) / device_k, y1: (pc.y1 + device_k - 1) / device_k)
             val visible = draw_ir_rect_intersection(content,
                 draw_ir_rect_bounds(paint_clip.x0, paint_clip.y0,
                     paint_clip.x1 - paint_clip.x0, paint_clip.y1 - paint_clip.y0))
@@ -1082,7 +1126,7 @@ fn _simple_web_layout_compose_retained(
                     val child_html = _web_iframe_child_html(nodes[owner])
                     val child_rules = if attr_value(nodes[owner].attrs_raw, "space").trim().lower() == "shared": rules else: _web_empty_rules()
                     val child = _simple_web_layout_compose_document(
-                        child_html, content.width, content.height,
+                        child_html, document_w, document_h,
                         vector_fonts, animation_time_ms, 0, false, "", 0,
                         browser_text_input_overlay_empty(), [], [], child_rules,
                         depth + 1, child_deadline
@@ -1395,7 +1439,7 @@ fn _simple_web_layout_compose_document(
     )
     layout_set_images([])
     if depth == 0:
-        _simple_web_record_layout_hit_snapshot(html, width, height, nodes, raw_boxes)
+        _simple_web_record_layout_hit_snapshot(html, width, height, nodes, styles, raw_boxes)
     if _phase_on:
         print "[web-phase] phase=layout elapsed_ms={(default_frame_clock().now_micros() - render_start_us) / 1000}"
     val _phase_composed = _simple_web_layout_compose_retained(
@@ -1956,7 +2000,7 @@ pub fn simple_web_layout_render_html_software_result_with_images(html: text, wid
     var material_counts: [i64] = [0, 0]
     var cpu_material_nodes: [i32] = []
     var solid_material_nodes: [i32] = []
-    val styles = compute_styles_with_material(
+    val laid_styles = compute_styles_with_material(
         nodes, rules, child_index, false, true,
         material_entries, material_counts,
         cpu_material_nodes, solid_material_nodes, width, height)
@@ -1969,9 +2013,9 @@ pub fn simple_web_layout_render_html_software_result_with_images(html: text, wid
     val empty_starts = empty_i32_lists(node_count)
     val empty_ends = empty_i32_lists(node_count)
     layout_set_images(images)
-    val boxes = web_html_layout_tree(
+    val laid_boxes = web_html_layout_tree(
         nodes,
-        styles,
+        laid_styles,
         child_index,
         0,
         0,
@@ -1988,7 +2032,10 @@ pub fn simple_web_layout_render_html_software_result_with_images(html: text, wid
         neg_one_i32_list(node_count)
     )
     layout_set_images([])
-    _simple_web_record_layout_hit_snapshot(html, width, height, nodes, boxes)
+    _simple_web_record_layout_hit_snapshot(html, width, height, nodes, laid_styles, laid_boxes)
+    val raster = simple_web_raster_layout(nodes, laid_styles, laid_boxes)
+    val styles = raster.styles
+    val boxes = raster.boxes
     # Paint always gets a slice after layout so the viewport is never blanked by parse/style time.
     val post_layout_us = default_frame_clock().now_micros()
     val rem_paint_target = post_parse_us + rem_after_parse
@@ -2064,13 +2111,13 @@ pub fn simple_web_layout_render_html_gpu_frame(html: text, width: i32, height: i
     # rely on default-argument materialization.
     val rules = filter_rules_for_dom(extract_css_vw(html, width, false, height), nodes)
     val child_index = build_child_index(nodes)
-    val styles = compute_styles(nodes, rules, child_index, false, true, width, height)
+    val laid_styles = compute_styles(nodes, rules, child_index, false, true, width, height)
     val node_count = nodes.len() as i32
     val empty_starts = empty_i32_lists(node_count)
     val empty_ends = empty_i32_lists(node_count)
-    val boxes = web_html_layout_tree(
+    val laid_boxes = web_html_layout_tree(
         nodes,
-        styles,
+        laid_styles,
         child_index,
         0,
         0,
@@ -2086,6 +2133,9 @@ pub fn simple_web_layout_render_html_gpu_frame(html: text, width: i32, height: i
         empty_ends,
         neg_one_i32_list(node_count)
     )
+    val raster = simple_web_raster_layout(nodes, laid_styles, laid_boxes)
+    val styles = raster.styles
+    val boxes = raster.boxes
     val white = web_argb(255, 255, 255)
     val widget_mode = simple_web_layout_uses_legacy_widget_chrome(html)
     val base = if widget_mode: web_argb(245, 245, 245) else: _web_canvas_background(nodes, styles, white)
@@ -2143,6 +2193,7 @@ pub struct SimpleWebSparseCache:
     scrollbar_lowering: bool
     widget_mode: bool
     has_percent_padding: bool
+    has_transform: bool
     owner_head: [i32]
     cmd_next: [i32]
 
@@ -2161,6 +2212,7 @@ pub fn simple_web_sparse_cache_empty() -> SimpleWebSparseCache:
         scrollbar_lowering: false,
         widget_mode: false,
         has_percent_padding: false,
+        has_transform: false,
         owner_head: [],
         cmd_next: []
     )
@@ -2194,6 +2246,7 @@ fn _simple_web_sparse_init_cache(
     var has_any_float = false
     var scrollbar_lowering = false
     var has_percent_padding = false
+    var has_transform = false
     var i: i32 = 0
     # cpu-lane-loop-ok: one-time sparse cache index scan over DOM nodes; bound is node count
     while i < n:
@@ -2213,6 +2266,9 @@ fn _simple_web_sparse_init_cache(
             scrollbar_lowering = true
         if st.pad_l_pct != 0 or st.pad_t_pct != 0 or st.pad_r_pct != 0 or st.pad_b_pct != 0:
             has_percent_padding = true
+        if (css_transform_set(st.transform_raw) or css_transform_set(st.translate_raw) or
+            css_transform_set(st.scale_raw) or css_transform_set(st.rotate_raw)):
+            has_transform = true
         i = i + 1
     val boxes = prev.hit_index.boxes
     val clip_cache = build_ancestor_clip_cache(nodes, styles, boxes.bx, boxes.by, boxes.bw, boxes.bh, width, height)
@@ -2245,6 +2301,7 @@ fn _simple_web_sparse_init_cache(
         scrollbar_lowering: scrollbar_lowering,
         widget_mode: widget_mode,
         has_percent_padding: has_percent_padding,
+        has_transform: has_transform,
         owner_head: owner_head,
         cmd_next: cmd_next
     )
@@ -2345,7 +2402,10 @@ fn _simple_web_sparse_breaks_stacking(old_st: Style, st: Style) -> bool:
         old_st.position_absolute != st.position_absolute or
         old_st.position_fixed != st.position_fixed or
         old_st.position_sticky != st.position_sticky or
-        (old_st.transform_raw != "") != (st.transform_raw != "") or
+        old_st.transform_raw != st.transform_raw or
+        old_st.translate_raw != st.translate_raw or
+        old_st.scale_raw != st.scale_raw or
+        old_st.rotate_raw != st.rotate_raw or
         old_st.opacity_pct < 100
     )
 
@@ -2481,6 +2541,7 @@ fn simple_web_layout_apply_sparse_updates(
         not cache.has_any_float and
         not cache.widget_mode and
         not cache.has_percent_padding and
+        not cache.has_transform and
         not cache.scrollbar_lowering and
         prev.hit_index.styles.len() as i32 == n and
         prev.hit_index.boxes.bx.len() as i32 == n

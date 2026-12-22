@@ -5,6 +5,8 @@
 # name defined here.
 
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{HNode, HtmlChildIndex}
+use std.gc_async_mut.gpu.browser_engine.simple_web_paint_transform_raster.{simple_web_raster_layout}
+use std.gc_async_mut.gpu.browser_engine.simple_web_paint_transform.{SimpleWebPaintTransforms, simple_web_paint_transform_on, simple_web_transform_reach}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_geometry.{compute_styles, extract_css_vw, SIMPLE_WEB_STICKY_TOP_AUTO, Style, split_top_level_commas, shadow_length_prefix, web_canvas_background_authored, build_ancestor_clip_cache, paint_clip_at, input_accepts_text_overlay, input_text_paint_plan, input_text_paint_plan_with_overlay, paint, paint_tiled, layout, web_html_layout_tree, LayoutResult, TextWrapCache, zero_i32_list, neg_one_i32_list, shifted_i32_list, empty_i32_lists, browser_layout_framebuffer_filled}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_geometry.{_SimpleWebAnimationFrameIndex, _SimpleWebAnimationSchedule, _simple_web_hit_target_node}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{style_establishes_abs_containing_block, style_establishes_fixed_containing_block}
@@ -1240,7 +1242,7 @@ fn _simple_web_draw_ir_command_translatable(command: DrawIrCommand) -> bool:
 fn _simple_web_opacity_root_bounds(
     commands: [DrawIrCommand], command_roots: [i32], owners: [i32],
     root_parent: [i32],
-    styles: [Style], node_count: i32, width: i32, height: i32
+    styles: [Style], xf: SimpleWebPaintTransforms, node_count: i32, width: i32, height: i32
 ) -> _SimpleWebOpacityRootBounds:
     var x0: [i32] = [width; node_count]
     var y0: [i32] = [height; node_count]
@@ -1260,7 +1262,9 @@ fn _simple_web_opacity_root_bounds(
             # A shadow halo or an outline paints outside the command rect:
             # the surface rect grows by that reach.
             val owner = if i < owners.len(): owners[i] else: -1
-            val halo: [i32] = if owner >= 0 and owner < styles.len(): _simple_web_opacity_halo(styles[owner]) else: [0, 0, 0, 0]
+            var halo: [i32] = if owner >= 0 and owner < styles.len(): _simple_web_opacity_halo(styles[owner]) else: [0, 0, 0, 0]
+            if simple_web_paint_transform_on(xf, owner):
+                halo = simple_web_transform_reach(xf.m[owner], halo)
             val halo_known = halo.len() == 4
             var chain = root
             while chain >= 0:  # cpu-lane-loop-ok: folds the command into its root and every ancestor root; bound is the nest level cap
@@ -1454,15 +1458,18 @@ pub fn simple_web_layout_render_html_software_pixels_traced(html: text, width: i
     val child_index = build_child_index(nodes)
     val t_child_index = default_frame_clock().now_micros()
     print "[layout-trace] build_child_index_ms={(t_child_index - t2) / 1000}"
-    val styles = compute_styles(nodes, rules, child_index, true, true, width, height)
+    val laid_styles = compute_styles(nodes, rules, child_index, true, true, width, height)
     val t3 = default_frame_clock().now_micros()
     print "[layout-trace] compute_styles_ms={(t3 - t_child_index) / 1000}"
     val node_count = nodes.len() as i32
     val empty_starts = empty_i32_lists(node_count)
     val empty_ends = empty_i32_lists(node_count)
-    val boxes = web_html_layout_tree(nodes, styles, child_index, 0, 0, 0, width, width, height, zero_i32_list(node_count), zero_i32_list(node_count), zero_i32_list(node_count), zero_i32_list(node_count), empty_starts, empty_ends, neg_one_i32_list(node_count))
+    val laid_boxes = web_html_layout_tree(nodes, laid_styles, child_index, 0, 0, 0, width, width, height, zero_i32_list(node_count), zero_i32_list(node_count), zero_i32_list(node_count), zero_i32_list(node_count), empty_starts, empty_ends, neg_one_i32_list(node_count))
     val t4 = default_frame_clock().now_micros()
     print "[layout-trace] layout_ms={(t4 - t3) / 1000}"
+    val raster = simple_web_raster_layout(nodes, laid_styles, laid_boxes)
+    val styles = raster.styles
+    val boxes = raster.boxes
     var trace_i = 0
     while trace_i < node_count:  # cpu-lane-loop-ok: one pass over nodes printing the html/body/main box receipt; bound is node_count and this is the stage-timed diagnostic render entry point only
         val trace_node = nodes[trace_i]
@@ -1503,11 +1510,14 @@ pub fn simple_web_layout_render_html_software_pixels_tile_lane(
     val nodes = parse_html(html)
     val rules = extract_css_vw(html, width, false, height)
     val child_index = build_child_index(nodes)
-    val styles = compute_styles(nodes, rules, child_index, false, true, width, height)
+    val laid_styles = compute_styles(nodes, rules, child_index, false, true, width, height)
     val node_count = nodes.len() as i32
     val empty_starts = empty_i32_lists(node_count)
     val empty_ends = empty_i32_lists(node_count)
-    val boxes = web_html_layout_tree(nodes, styles, child_index, 0, 0, 0, width, width, height, zero_i32_list(node_count), zero_i32_list(node_count), zero_i32_list(node_count), zero_i32_list(node_count), empty_starts, empty_ends, neg_one_i32_list(node_count))
+    val laid_boxes = web_html_layout_tree(nodes, laid_styles, child_index, 0, 0, 0, width, width, height, zero_i32_list(node_count), zero_i32_list(node_count), zero_i32_list(node_count), zero_i32_list(node_count), empty_starts, empty_ends, neg_one_i32_list(node_count))
+    val raster = simple_web_raster_layout(nodes, laid_styles, laid_boxes)
+    val styles = raster.styles
+    val boxes = raster.boxes
     val white = web_argb(255, 255, 255)
     val widget_mode = simple_web_layout_uses_legacy_widget_chrome(html)
     val base = if widget_mode: web_argb(245, 245, 245) else: _web_canvas_background(nodes, styles, white)
@@ -1652,13 +1662,13 @@ pub fn simple_web_layout_render_html_software_pixels_at_scroll(html: text, width
     # rely on default-argument materialization.
     val rules = extract_css_vw(html, width, false, height)
     val child_index = build_child_index(nodes)
-    val styles = compute_styles(nodes, rules, child_index, false, true, width, height)
+    val laid_styles = compute_styles(nodes, rules, child_index, false, true, width, height)
     val node_count = nodes.len() as i32
     val empty_starts = empty_i32_lists(node_count)
     val empty_ends = empty_i32_lists(node_count)
     val boxes = web_html_layout_tree(
         nodes,
-        styles,
+        laid_styles,
         child_index,
         0,
         0,
@@ -1675,9 +1685,11 @@ pub fn simple_web_layout_render_html_software_pixels_at_scroll(html: text, width
         neg_one_i32_list(node_count)
     )
     val scrolled = _simple_web_scrolled_layout(
-        nodes, styles, boxes, width, height, scroll_y
+        nodes, laid_styles, boxes, width, height, scroll_y
     )
-    val shifted_boxes = scrolled.boxes
+    val raster = simple_web_raster_layout(nodes, laid_styles, scrolled.boxes)
+    val styles = raster.styles
+    val shifted_boxes = raster.boxes
     val white = web_argb(255, 255, 255)
     val widget_mode = simple_web_layout_uses_legacy_widget_chrome(html)
     val base = if widget_mode: web_argb(245, 245, 245) else: _web_canvas_background(nodes, styles, white)
