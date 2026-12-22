@@ -171,6 +171,11 @@ function selftest() {
     assert.notStrictEqual(notVulkan({ ...f, [k]: v }), "", k);
   }
   assert.notStrictEqual(notVulkan(undefined), "");
+  const same = compare(a, a);
+  assert.strictEqual(chooseReference(false, same, same), "live");
+  assert.strictEqual(chooseReference(true, same, same), "static");
+  assert.strictEqual(chooseReference(false, r, same), "unproven");
+  assert.strictEqual(chooseReference(false, same, r), "unproven");
   const two = parseFrameLines(line + "\n" + line.replace("t=50", "t=90"));
   assert.strictEqual(notVulkan(two["50"]), "");
   assert.strictEqual(notVulkan(two["90"]), "no compute submit"); // total unchanged since t=50
@@ -250,11 +255,11 @@ function badReference(ref, mode, pageSha) {
   return "";
 }
 
-function electronOnce(mode, html, w, h, times, output) {
+function electronOnce(mode, html, w, h, times, output, withStatic) {
   const proof = output.replace(/\.json$/, ".proof.json");
   fs.rmSync(proof, { force: true });
   const env = { ...process.env, ELECTRON_CAPTURE_HTML: html, ELECTRON_CAPTURE_WIDTH: String(w), ELECTRON_CAPTURE_HEIGHT: String(h),
-    ELECTRON_CAPTURE_OUTPUT: output, ELECTRON_CAPTURE_SEEK_MS: times.join(","), ELECTRON_CAPTURE_SETTLE_MS: "300", ELECTRON_CAPTURE_EVENT_PROOF: "0", ELECTRON_CAPTURE_PROOF_PATH: proof };
+    ELECTRON_CAPTURE_OUTPUT: output, ELECTRON_CAPTURE_SEEK_MS: times.join(","), ELECTRON_CAPTURE_SETTLE_MS: "300", ELECTRON_CAPTURE_EVENT_PROOF: "0", ELECTRON_CAPTURE_STATIC_EQUIVALENT: withStatic ? "1" : "", ELECTRON_CAPTURE_PROOF_PATH: proof };
   delete env.ELECTRON_RUN_AS_NODE;
   const args = (mode === "software" ? ["--disable-gpu"] : []).concat(path.join(repo, "tools/electron-live-bitmap/capture_html_argb.js"));
   const r = spawnSync(process.env.ELECTRON_BIN, args, { env, encoding: "utf8", timeout: 120000 });
@@ -266,6 +271,14 @@ function electronOnce(mode, html, w, h, times, output) {
   if (facts["event proof acted"] !== "no" || !facts.page_state_unchanged) throw new Error(`electron ${html}: the capture script changed the page (event proof acted: ${facts["event proof acted"]}, state unchanged: ${facts.page_state_unchanged})`);
   const gpu = ((facts.gpu_info || {}).auxAttributes || {}).glRenderer || "";
   return { mode: modeOf(facts.gpu_feature_status), gpu, scale: main.nativeWidth / w, pixels: main.pixels };
+}
+
+// Which Chromium picture is the reference at one time. While a scale or rotation
+// runs, the live frame depends on earlier frames; then it is Chromium's drawing
+// of the same state (static). Otherwise the live frame, when it is proven.
+function chooseReference(turning, liveTwice, liveVsStatic) {
+  if (turning) return "static";
+  return liveTwice.mismatches === 0 && liveVsStatic.mismatches === 0 ? "live" : "unproven";
 }
 
 const REST_MS = 1000; // --html pages: 0 ms is the start of motion, this one the page at rest (checked)
@@ -286,12 +299,25 @@ function captureElectron(p, page, out, mode) {
   }
   const record = path.join(dir, p.id + ".ref.json");
   fs.rmSync(record, { force: true });
-  const shot = electronOnce(mode, page, p.w, p.h, p.times, path.join(dir, p.id + ".json"));
+  const shot = electronOnce(mode, page, p.w, p.h, p.times, path.join(dir, p.id + ".json"), mode === "software");
   if (p.rest) {
     const moving = JSON.parse(fs.readFileSync(path.join(dir, `${p.id}_t${p.rest}.json`), "utf8")).unfinishedAnimations;
     if (moving !== 0) throw new Error(`electron ${p.id}: ${moving} finite animations unfinished at ${p.rest} ms, the page is not at rest`);
   }
-  fs.writeFileSync(record, JSON.stringify({ mode: shot.mode, gpu: shot.gpu, scale: shot.scale, untouched: true, ...captureSetup[mode], page: sha256(page) }, null, 1));
+  let frames;
+  if (mode === "software") {
+    electronOnce(mode, page, p.w, p.h, p.times, path.join(dir, p.id + "_again.json"));
+    frames = {};
+    for (const t of p.times) {
+      const file = x => path.join(dir, `${p.id}${x}.json`);
+      const live = readElectron(file("_t" + t));
+      const liveTwice = compare(live, readElectron(file("_again_t" + t)));
+      const liveVsStatic = compare(live, readElectron(file(`_t${t}_static`)));
+      const { turning } = JSON.parse(fs.readFileSync(file("_t" + t), "utf8"));
+      frames[t] = { reference: chooseReference(turning, liveTwice, liveVsStatic), turning, liveTwice, liveVsStatic };
+    }
+  }
+  fs.writeFileSync(record, JSON.stringify({ mode: shot.mode, gpu: shot.gpu, scale: shot.scale, untouched: true, ...captureSetup[mode], page: sha256(page), frames }, null, 1));
 }
 
 function reference(out, mode, p, page) {
@@ -353,6 +379,8 @@ function runSimple(p, page, backend, o) {
   return { frames: parseFrameLines(r.log), peakMB: r.peakMB, note: r.note };
 }
 
+const n = d => d ? `${d.mismatches} / ${d.over2} / ${d.mean.toFixed(3)} / ${d.max}` : "-";
+
 function main() {
   const o = options(process.argv.slice(2));
   if (o.selftest) return selftest();
@@ -375,10 +403,15 @@ function main() {
     for (const t of p.times) {
       const row = { page: p.id, t, notes: [] };
       rows.push(row);
-      const ref = readElectron(path.join(o.out, "electron", `${p.id}_t${t}.json`));
+      const live = readElectron(path.join(o.out, "electron", `${p.id}_t${t}.json`));
+      const chosen = (soft.ref.frames || {})[t];
+      if (!chosen) throw new Error(`refused reference of ${p.id}: no proof for t=${t}; capture it again without --skip-electron`);
+      const ref = chosen.reference === "static" ? readElectron(path.join(o.out, "electron", `${p.id}_t${t}_static.json`)) : live;
+      Object.assign(row, chosen);
+      if (chosen.reference === "unproven") row.notes.push(`REFERENCE-UNPROVEN live twice ${n(chosen.liveTwice)}, live vs static ${n(chosen.liveVsStatic)}`);
       row.electronColours = colours(ref);
       if (gpu.bad) row.notes.push("no Chromium GPU frame: " + gpu.bad);
-      else row.gpuVsSoftware = compare(ref, readElectron(path.join(o.out, "electron_gpu", `${p.id}_t${t}.json`)));
+      else row.gpuVsSoftware = compare(live, readElectron(path.join(o.out, "electron_gpu", `${p.id}_t${t}.json`)));
       const load = (lane, name) => {
         const file = path.join(o.out, "simple", `${p.id}_${name}_t${t}.argb`);
         if (!lane || !fs.existsSync(file)) return null;
@@ -409,18 +442,18 @@ function main() {
       else writeSheet(path.join(o.out, "sheets", `${p.id}_t${t}${noteTag}.png`), [ref], ref, ref);
     }
   }
-  const n = d => d ? `${d.mismatches} / ${d.over2} / ${d.mean.toFixed(3)} / ${d.max}` : "-";
-  const lines = ["| page | t ms | Electron colours | Chromium GPU vs software (px / px over 2 levels / mean / max) | CPU vs Vulkan | Electron vs CPU | Electron vs Vulkan | CPU ms | peak MB cpu/vk | device | notes |", "|---|---|---|---|---|---|---|---|---|---|---|"];
+  const lines = ["| page | t ms | reference | Electron colours | live Electron vs static | Chromium GPU vs software (px / px over 2 levels / mean / max) | CPU vs Vulkan | reference vs CPU | reference vs Vulkan | CPU ms | peak MB cpu/vk | device | notes |", "|---|---|---|---|---|---|---|---|---|---|---|---|---|"];
   lines.unshift(...[...setups].map(s => "- Chromium " + s), "");
+  lines.unshift("Differences are: px / px over 2 levels / mean / max. Reference `live` = the paused Electron page. Reference `static` = Chromium's drawing of the same state (a scale or rotation is running); a match there is not equality with the running Electron animation.", "");
   if (buildNote) lines.unshift("**" + buildNote + "**", "");
   for (const r of rows) {
     const dev = r.vulkan ? `${r.vulkan.device.split("|")[0]} (${r.vulkan.device_type}), ${r.vulkan.newSubmits == null ? "no" : r.vulkan.newSubmits} submits` : "-";
-    lines.push(`| ${r.page} | ${r.t} | ${r.electronColours} | ${n(r.gpuVsSoftware)} | ${n(r.cpuVsVulkan)} | ${n(r.electronVsCpu)} | ${n(r.electronVsVulkan)} | ${r.cpuMs == null ? "-" : r.cpuMs.toFixed(1)} | ${r.cpuPeakMB || "-"}/${r.vulkanPeakMB || "-"} | ${dev} | ${r.notes.join("; ")} |`);
+    lines.push(`| ${r.page} | ${r.t} | ${r.reference} | ${r.electronColours} | ${n(r.liveVsStatic)} | ${n(r.gpuVsSoftware)} | ${n(r.cpuVsVulkan)} | ${n(r.electronVsCpu)} | ${n(r.electronVsVulkan)} | ${r.cpuMs == null ? "-" : r.cpuMs.toFixed(1)} | ${r.cpuPeakMB || "-"}/${r.vulkanPeakMB || "-"} | ${dev} | ${r.notes.join("; ")} |`);
   }
   fs.writeFileSync(path.join(o.out, "table.md"), lines.join("\n") + "\n");
   fs.writeFileSync(path.join(o.out, "results.json"), JSON.stringify({ build: buildNote, chromium: [...setups], rows }, null, 1));
   console.log(lines.join("\n"));
-  const equal = rows.filter(r => r.electronVsVulkan && r.electronVsVulkan.mismatches === 0 && r.cpuVsVulkan && r.cpuVsVulkan.mismatches === 0).length;
+  const equal = rows.filter(r => r.reference !== "unproven" && r.electronVsVulkan && r.electronVsVulkan.mismatches === 0 && r.cpuVsVulkan && r.cpuVsVulkan.mismatches === 0).length;
   console.log(`equal_rows=${equal}/${rows.length}`);
   process.exitCode = equal === rows.length ? 0 : 1;
 }

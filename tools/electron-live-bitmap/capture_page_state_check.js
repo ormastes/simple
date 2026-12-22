@@ -16,7 +16,7 @@ function capture(name, body, eventProof, seek = "") {
   const proof = path.join(dir, name + ".proof.json");
   fs.writeFileSync(html, "<!doctype html><body style='margin:0;background:#fff'>" + body);
   const env = { ...process.env, ELECTRON_CAPTURE_HTML: html, ELECTRON_CAPTURE_WIDTH: "240", ELECTRON_CAPTURE_HEIGHT: "80",
-    ELECTRON_CAPTURE_OUTPUT: output, ELECTRON_CAPTURE_PROOF_PATH: proof, ELECTRON_CAPTURE_SETTLE_MS: "300", ELECTRON_CAPTURE_EVENT_PROOF: eventProof, ELECTRON_CAPTURE_SEEK_MS: seek };
+    ELECTRON_CAPTURE_OUTPUT: output, ELECTRON_CAPTURE_PROOF_PATH: proof, ELECTRON_CAPTURE_SETTLE_MS: "300", ELECTRON_CAPTURE_EVENT_PROOF: eventProof, ELECTRON_CAPTURE_SEEK_MS: seek, ELECTRON_CAPTURE_STATIC_EQUIVALENT: seek ? "1" : "" };
   delete env.ELECTRON_RUN_AS_NODE;
   const r = spawnSync(process.env.ELECTRON_BIN, ["--disable-gpu", path.join(__dirname, "capture_html_argb.js")], { env, encoding: "utf8", timeout: 60000 });
   assert.strictEqual(r.status, 0, `${name}: ${r.error || r.stderr}`);
@@ -45,6 +45,16 @@ try {
   const apart = still.at(1000).filter((v, i) => v !== atRest[i]).length;
   assert.strictEqual(apart, 0);
   assert.notDeepStrictEqual(rest.at(0), still.at(1000));
+  // The static equivalent must equal a page written by hand with the start values,
+  // also for a pseudo element, and must not keep the script or the animation.
+  const pseudo = x => `<style>@keyframes w { from { width: 20px } to { width: 90px } } p::before { content: ""; display: block; height: 9px; background: #369; ${x} }</style><p>x</p>`;
+  const moving = capture("moving", panel("animation: in 420ms both") + pseudo("animation: w 400ms linear both") + "<script>document.body.dataset.x = 1</script>", "0", "0");
+  const hand = capture("hand", panel("animation: none; transform: translateY(10px) scale(0.985)") + pseudo("width: 20px"), "0", "0");
+  assert.deepStrictEqual(moving.at("0_static"), hand.at(0));
+  const frozen = fs.readFileSync(path.join(dir, "moving_t0_static.html"), "utf8");
+  assert.ok(!frozen.includes("<script"));
+  const turning = (c, t) => JSON.parse(fs.readFileSync(path.join(dir, `${c}_t${t}.json`), "utf8")).turning;
+  assert.deepStrictEqual([turning("rest", 0), turning("rest", 1000), turning("still", 1000)], [true, false, false]);
   console.log("capture_page_state_check: PASS");
 } finally {
   fs.rmSync(dir, { recursive: true, force: true });

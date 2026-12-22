@@ -41,6 +41,9 @@ const seekTimesMs = (process.env.ELECTRON_CAPTURE_SEEK_MS || "")
 // The event proof clicks the first button and types into the first text field,
 // so the picture shows a changed page. Set 0 for a picture of the page as loaded.
 const runEventProof = !/^(0|false|no)$/i.test(process.env.ELECTRON_CAPTURE_EVENT_PROOF || "");
+// 1: for every seek time also write <output>_t<ms>_static.json, Chromium's
+// drawing of the same state in a fresh page without animation and script.
+const staticEquivalent = process.env.ELECTRON_CAPTURE_STATIC_EQUIVALENT === "1";
 const showWindow = /^(1|true|yes)$/i.test(process.env.ELECTRON_CAPTURE_SHOW_WINDOW || "");
 const auditSelectors = (process.env.ELECTRON_CAPTURE_AUDIT_SELECTORS || "")
   .split(",")
@@ -768,7 +771,76 @@ function pageState(win) {
   })`);
 }
 
+// Runs in the page at the paused time. All values come from getComputedStyle.
+function freezeState() {
+  const kebab = k => k.startsWith("--") ? k : k === "cssFloat" ? "float" : k === "cssOffset" ? "offset" : k.replace(/[A-Z]/g, c => "-" + c.toLowerCase());
+  const all = [...document.querySelectorAll("*")];
+  const notes = new Map(); // element index + pseudo -> properties
+  const add = (el, pseudo, props) => {
+    const key = all.indexOf(el) + (pseudo || "");
+    if (!notes.has(key)) notes.set(key, { i: all.indexOf(el), pseudo: pseudo || "", props: {} });
+    const style = getComputedStyle(el, pseudo || undefined);
+    for (const p of props) notes.get(key).props[p] = style.getPropertyValue(p);
+  };
+  // A scaled or rotated layer is drawn from an earlier raster, so the live
+  // frame depends on the frames before it.
+  let turning = false;
+  const turns = /scale|rotate|skew|matrix|perspective/;
+  for (const a of document.getAnimations()) {
+    if (!a.effect || !a.effect.target) continue;
+    const frames = a.effect.getKeyframes();
+    const props = [...new Set(frames.flatMap(f => Object.keys(f)))].filter(k => !["offset", "computedOffset", "easing", "composite"].includes(k));
+    add(a.effect.target, a.effect.pseudoElement, props.map(kebab));
+    if (Number(a.currentTime) < a.effect.getComputedTiming().endTime &&
+        frames.some(f => turns.test(f.transform || "") || f.scale || f.rotate)) turning = true;
+  }
+  for (const el of all) {
+    for (const pseudo of ["", "::before", "::after"]) {
+      const style = getComputedStyle(el, pseudo || undefined);
+      if (style.animationName !== "none") add(el, pseudo, []);
+    }
+    // Script motion has no Animation object, only an inline transform.
+    const m = window.__simpleMotion && el.style && el.style.transform ? new DOMMatrix(getComputedStyle(el).transform) : null;
+    if (m && (m.a !== 1 || m.b !== 0 || m.c !== 0 || m.d !== 1)) turning = true;
+  }
+  const root = document.documentElement.cloneNode(true);
+  const copy = [root, ...root.querySelectorAll("*")];
+  let rules = "";
+  for (const { i, pseudo, props } of notes.values()) {
+    const values = { ...props, animation: "none", transition: "none" };
+    if (pseudo) {
+      copy[i].setAttribute("data-frozen", i);
+      rules += '[data-frozen="' + i + '"]' + pseudo + "{" + Object.entries(values).map(([k, v]) => k + ":" + v + " !important").join(";") + "} ";
+    } else for (const [k, v] of Object.entries(values)) copy[i].style.setProperty(k, v, "important");
+  }
+  for (const script of root.querySelectorAll("script")) script.remove();
+  const head = root.querySelector("head");
+  const base = document.createElement("base");
+  base.href = document.baseURI;
+  head.prepend(base);
+  if (rules) head.append(Object.assign(document.createElement("style"), { textContent: rules }));
+  return { turning, html: (document.doctype ? "<!DOCTYPE html>" : "") + root.outerHTML };
+}
+
+async function captureStaticFrames(win, states) {
+  for (const [t, state] of states) {
+    const file = suffixedPath(outputPath, "_t" + t + "_static");
+    const page = file.replace(/\.json$/, "") + ".html";
+    fs.writeFileSync(page, state.html);
+    await withTimeout(win.loadFile(path.resolve(page)), loadTimeoutMs, "load-static");
+    await new Promise(r => setTimeout(r, settleMs));
+    const left = await win.webContents.executeJavaScript("document.fonts.ready.then(() => document.getAnimations().length)");
+    if (left) throw new Error("static-equivalent-has-" + left + "-animations");
+    const frame = bitmapToLogicalArgb(await win.capturePage({ x: 0, y: 0, width, height }));
+    fs.writeFileSync(file, JSON.stringify({
+      width, height, format: "argb-u32", producer: "electron-chromium-capture", seekMs: t, staticEquivalent: true,
+      pixels: Array.from(frame.pixels, v => v >>> 0),
+    }));
+  }
+}
+
 async function captureSeekFrames(win) {
+  const states = new Map();
   for (const t of seekTimesMs) {
     // Pause and seek so the frame depends on t, not on the wall clock.
     const animations = await win.webContents.executeJavaScript(`(async () => {
@@ -790,6 +862,7 @@ async function captureSeekFrames(win) {
       return { count: list.length, moving };
     })()`);
     const image = await win.capturePage({ x: 0, y: 0, width, height });
+    if (staticEquivalent) states.set(t, await win.webContents.executeJavaScript(`(${freezeState})()`));
     const frame = bitmapToLogicalArgb(image);
     const framePath = suffixedPath(outputPath, "_t" + t);
     fs.mkdirSync(path.dirname(framePath), { recursive: true });
@@ -801,6 +874,7 @@ async function captureSeekFrames(win) {
       seekMs: t,
       animationCount: animations.count,
       unfinishedAnimations: animations.moving,
+      turning: states.has(t) ? states.get(t).turning : undefined,
       pixels: Array.from(frame.pixels, v => v >>> 0),
     }));
     if (pngOutputPath) {
@@ -810,6 +884,7 @@ async function captureSeekFrames(win) {
     }
     console.log("seek_frame=" + t + " animations=" + animations.count + " unfinished=" + animations.moving);
   }
+  return states;
 }
 
 async function main() {
@@ -975,8 +1050,9 @@ async function main() {
     fs.mkdirSync(path.dirname(geometryOutputPath), { recursive: true });
     fs.writeFileSync(geometryOutputPath, JSON.stringify(geometry, null, 2));
   }
-  if (seekTimesMs.length) await captureSeekFrames(win);
+  const staticStates = seekTimesMs.length ? await captureSeekFrames(win) : new Map();
   const stateUnchanged = (await pageState(win)) === stateBefore;
+  if (staticStates.size) await captureStaticFrames(win, staticStates);
   if (proofPath) {
     fs.mkdirSync(path.dirname(proofPath), { recursive: true });
     fs.writeFileSync(proofPath, JSON.stringify({
