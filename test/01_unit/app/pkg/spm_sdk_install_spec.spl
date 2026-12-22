@@ -583,10 +583,43 @@ describe "SPM --profile=sdk Manifest-Driven Transactional Installer (app.pkg.sdk
 
 describe "SDK PATH hint (sdk_path_hint_lines)":
     it "prints PowerShell forms (never setx) on windows without touching PATH":
-        val text_out = sdk_path_hint_lines("C:/Users/a/AppData/Roaming/simple/sdk/", "windows").join("\n")
-        expect(text_out).to_contain("$env:Path = \"C:\\Users\\a\\AppData\\Roaming\\simple\\sdk\\bin;$env:Path\"")
-        expect(text_out).to_contain("SetEnvironmentVariable('Path'")
+        val lines = sdk_path_hint_lines("C:/Users/a/AppData/Roaming/simple/sdk/", "windows")
+        expect(lines.len()).to_equal(3)
+        val text_out = lines.join("\n")
+        expect(text_out).to_contain("$env:Path = 'C:\\Users\\a\\AppData\\Roaming\\simple\\sdk\\bin;' + $env:Path")
+        expect(text_out).to_contain("[Environment]::SetEnvironmentVariable('Path', 'C:\\Users\\a\\AppData\\Roaming\\simple\\sdk\\bin;' + [Environment]::GetEnvironmentVariable('Path', 'User'), 'User')")
         expect(text_out).not_to_contain("setx")
+
+        val bs_lines = sdk_path_hint_lines("C:\\Program Files\\Simple\\sdk\\", "windows")
+        expect(bs_lines.len()).to_equal(3)
+        expect(bs_lines[1]).to_equal("  PowerShell (this session): $env:Path = 'C:\\Program Files\\Simple\\sdk\\bin;' + $env:Path")
+        expect(bs_lines[2]).to_equal("  PowerShell (persistent):   [Environment]::SetEnvironmentVariable('Path', 'C:\\Program Files\\Simple\\sdk\\bin;' + [Environment]::GetEnvironmentVariable('Path', 'User'), 'User')")
+
     it "prints export PATH on posix":
-        val text_out = sdk_path_hint_lines("/opt/simple/sdk", "linux").join("\n")
-        expect(text_out).to_contain("export PATH=\"/opt/simple/sdk/bin:$PATH\"")
+        val lines = sdk_path_hint_lines("/opt/simple/sdk/", "linux")
+        expect(lines.len()).to_equal(2)
+        expect(lines[1]).to_equal("  export PATH='/opt/simple/sdk/bin':\"$PATH\"")
+
+    it "fails closed by returning empty list on empty dir or CR/LF/NUL characters":
+        expect(sdk_path_hint_lines("", "linux").len()).to_equal(0)
+        expect(sdk_path_hint_lines("", "windows").len()).to_equal(0)
+        expect(sdk_path_hint_lines("   ", "linux").len()).to_equal(0)
+        expect(sdk_path_hint_lines("   ", "windows").len()).to_equal(0)
+        expect(sdk_path_hint_lines("/opt/sdk\necho pwned", "linux").len()).to_equal(0)
+        expect(sdk_path_hint_lines("/opt/sdk\n", "linux").len()).to_equal(0)
+        expect(sdk_path_hint_lines("C:/sdk\r\nWrite-Host pwned", "windows").len()).to_equal(0)
+        expect(sdk_path_hint_lines("C:/sdk\r", "windows").len()).to_equal(0)
+        expect(sdk_path_hint_lines("/opt/sdk\0evil", "linux").len()).to_equal(0)
+        expect(sdk_path_hint_lines("C:/sdk\0evil", "windows").len()).to_equal(0)
+
+    it "escapes single quotes and keeps spaces, $var, and $(cmd) literal on windows and posix":
+        val win_lines = sdk_path_hint_lines("C:\\Users\\O'Brien\\My SDK\\$foo\\$(calc)", "windows")
+        expect(win_lines.len()).to_equal(3)
+        val expected_win_bin = "C:\\Users\\O''Brien\\My SDK\\$foo\\$(calc)\\bin"
+        expect(win_lines[1]).to_equal("  PowerShell (this session): $env:Path = '" + expected_win_bin + ";' + $env:Path")
+        expect(win_lines[2]).to_equal("  PowerShell (persistent):   [Environment]::SetEnvironmentVariable('Path', '" + expected_win_bin + ";' + [Environment]::GetEnvironmentVariable('Path', 'User'), 'User')")
+
+        val posix_lines = sdk_path_hint_lines("/home/o'brien/My SDK/$foo/$(calc)", "linux")
+        expect(posix_lines.len()).to_equal(2)
+        val expected_posix_root = "/home/o'\\''brien/My SDK/$foo/$(calc)"
+        expect(posix_lines[1]).to_equal("  export PATH='" + expected_posix_root + "/bin':\"$PATH\"")
