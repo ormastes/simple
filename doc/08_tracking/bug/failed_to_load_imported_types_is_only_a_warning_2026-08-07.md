@@ -1,6 +1,6 @@
 # `[WARN] Failed to load imported types` is fail-open: type checking proceeds on nothing
 
-Status: OPEN (P2)
+Status: CLOSED (P2)
 Status re-verified 2026-08-17 by source inspection (triage shard 01).
 **Filed:** 2026-08-07
 **Component:** `src/compiler_rust/compiler/src/hir/lower/module_lowering/module_pass.rs`
@@ -232,3 +232,14 @@ that a sibling providing the requested symbol still builds.
   - `src/compiler_rust/compiler/src/hir/lower/module_lowering/module_pass.rs` lines `2713-2721` and `3311-3315` (`Node::ExportUseStmt`) still discard `load_imported_types` errors with `let _ = ...`.
   - `src/compiler_rust/compiler/src/hir/lower/import_loader.rs` line `2263` (`dependency_import_depth > 0`) still discards transitive `load_imported_types` errors with `let _ = ...`.
   - Closing those remaining emit sites requires a Rust seed change and rebuild (`toolchain.bootstrap_seed`).
+
+## 2026-12-22 Verification & Closure (Wave Q1, `linux_aarch64`, `Q_BASE=6cf648788ca05b658d01734fd5a251a34648fc90`)
+
+- **Rust integration tests (`MemoryMax=8G`, `CARGO_BUILD_JOBS=2`):**
+  - `cargo test --manifest-path src/compiler_rust/Cargo.toml -p simple-compiler --test import_error_propagation`: **6 passed; 0 failed** (0.00s)
+  - `cargo test --manifest-path src/compiler_rust/Cargo.toml -p simple-compiler --test reserved_stdlib_root_sibling_module`: **2 passed; 0 failed** (0.00s)
+  - `cargo test --manifest-path src/compiler_rust/Cargo.toml -p simple-compiler --test float_into_int_method_slot_is_type_error`: **3 passed; 0 failed** (0.00s)
+- **Pure-Simple specs (frozen base seed `sha256:b971462491a23d668f82529274bed61f1fa738cad10d7ef8bcfbb326270668d5`, `--mode=interpreter`):**
+  - `test/01_unit/compiler/driver/native_build_closure_unresolved_dotted_import_spec.spl`: **3/3 PASS** (3666ms)
+  - `test/01_unit/compiler/driver/required_bare_imports_spec.spl`: **2/2 PASS** (2278ms)
+- **Closure:** Superseded 2026-12-18 failure receipt `rcpt_win_import_sibling_fail_20261218` marked `stale` (historical row preserved). `src/app/tracking/main.spl close --db ... --dry-run` returned `verdict: allowed_route_complete` (`rc=0`). Closed with `bug_disposition=fixed` and `bug_closure` row dated `2026-12-22`. Evidence: `doc/08_tracking/evidence/wave_q1_rust_seed_value_struct_and_imports_2026-12-22.md`.
