@@ -36,6 +36,7 @@
 #define SPL_LEGACY_VALUE_RUNTIME 1
 #define SIMPLE_RETAINED_PRIVATE_CREDENTIAL_IMPLEMENTATION
 #include "runtime_oom_private.h"
+#include "runtime_os_random_private.h"
 #include "runtime.h"
 /* The privilege drop provider belongs to this unity translation unit. */
 #include "runtime_privdrop_v1.c"
@@ -3065,37 +3066,9 @@ int64_t rt_time_now_seconds(void) {
 /* ---- rt_random_i64: cryptographically random i64 ----
  * Aborts when the source fails, see runtime_core_exports.c. */
 int64_t rt_random_i64(void) {
-#ifdef _WIN32
-    /* Windows: BCryptGenRandom */
     int64_t val = 0;
-    int ok = 0;
-    /* Link with bcrypt.lib; BCryptGenRandom is available on Vista+ */
-    typedef long (WINAPI *BCryptGenRandomFn)(void*, unsigned char*, unsigned long, unsigned long);
-    HMODULE hLib = LoadLibraryA("bcrypt.dll");
-    if (hLib) {
-        BCryptGenRandomFn fn = (BCryptGenRandomFn)GetProcAddress(hLib, "BCryptGenRandom");
-        if (fn) {
-            /* BCRYPT_USE_SYSTEM_PREFERRED_RNG = 0x00000002 */
-            ok = fn(NULL, (unsigned char*)&val, sizeof(val), 0x00000002) == 0;
-        }
-        FreeLibrary(hLib);
-    }
-    if (!ok) abort();
+    if (!rt_os_random_fill(&val, sizeof(val))) abort();
     return val;
-#else
-    /* Unix: /dev/urandom */
-    int64_t val = 0;
-    ssize_t n = -1;
-    int fd = open("/dev/urandom", O_RDONLY);
-    if (fd >= 0) {
-        do {
-            n = read(fd, &val, sizeof(val));
-        } while (n < 0 && errno == EINTR);
-        close(fd);
-    }
-    if (n != (ssize_t)sizeof(val)) abort();
-    return val;
-#endif
 }
 
 /* ---- Base64url (RFC 4648 section 5) ---- */

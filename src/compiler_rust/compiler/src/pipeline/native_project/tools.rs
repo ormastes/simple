@@ -730,6 +730,7 @@ fn build_c_runtime_library(
         "runtime_packed_span.h",
         "runtime_fork.h",
         "runtime_memtrack.h",
+        "runtime_os_random_private.h",
         "runtime_simd_dispatch.h",
         "runtime_thread.h",
         "platform/platform.h",

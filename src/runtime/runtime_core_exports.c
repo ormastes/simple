@@ -35,8 +35,8 @@
  *     entry out of range -> empty text; free is idempotent-safe on 0.
  *   - rt_mkdir: interpreter shim: 0 on success, -errno on failure
  *     (EEXIST stays an error, matching create_dir).
- *   - rt_random_i64: OS CSPRNG (interpreter uses OsRng; runtime.c uses
- *     /dev/urandom; Windows uses BCryptGenRandom).
+ *   - rt_random_i64: OS CSPRNG (interpreter uses OsRng; here and in
+ *     runtime.c: runtime_os_random_private.h).
  *   - rt_shell_output: runtime.c spl_shell_output: capture stdout
  *     verbatim (no newline trim), empty text on any failure.
  *
@@ -53,6 +53,7 @@
  */
 
 #include "runtime_oom_private.h"
+#include "runtime_os_random_private.h"
 #include "runtime.h"
 #include "runtime_core_text_arg.h"
 
@@ -209,40 +210,9 @@ int64_t rt_mkdir(int64_t path_value, int64_t mode) {
  * random bytes is never returned. */
 
 int64_t rt_random_i64(void) {
-#ifdef _WIN32
-    /* BCryptGenRandom via LoadLibrary: no bcrypt.lib link dependency. */
     int64_t val = 0;
-    int ok = 0;
-    typedef long (WINAPI *BCryptGenRandomFn)(void*, unsigned char*, unsigned long, unsigned long);
-    HMODULE hLib = LoadLibraryA("bcrypt.dll");
-    if (hLib) {
-        BCryptGenRandomFn fn = (BCryptGenRandomFn)GetProcAddress(hLib, "BCryptGenRandom");
-        if (fn) {
-            /* BCRYPT_USE_SYSTEM_PREFERRED_RNG */
-            ok = fn(NULL, (unsigned char*)&val, sizeof(val), 0x00000002) == 0;
-        }
-        FreeLibrary(hLib);
-    }
-    if (!ok) abort();
+    if (!rt_os_random_fill(&val, sizeof(val))) abort();
     return val;
-#else
-    int64_t val = 0;
-    size_t got = 0;
-    int fd = open("/dev/urandom", O_RDONLY);
-    if (fd >= 0) {
-        while (got < sizeof(val)) {
-            ssize_t n = read(fd, (unsigned char*)&val + got, sizeof(val) - got);
-            if (n <= 0) {
-                if (n < 0 && errno == EINTR) continue;
-                break;
-            }
-            got += (size_t)n;
-        }
-        close(fd);
-    }
-    if (got != sizeof(val)) abort();
-    return val;
-#endif
 }
 
 /* ---- shell output capture (self-contained: spl_shell_output lives in the
