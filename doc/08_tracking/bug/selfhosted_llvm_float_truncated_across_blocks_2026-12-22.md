@@ -30,6 +30,7 @@ fn f(x: f64, c: bool) -> f64:
 `ssa_alloca_transform_blocks` gives such a value a stack slot and computes it into a new temporary.
 The temporary was not in the function's list of locals, so the emitter used its default type, `i64`.
 Integers survive that, because `i64` arithmetic truncated into the slot gives the same bits.
+(Narrow integers that overflow have a separate bug, with or without a slot.)
 
 ## Fix
 
