@@ -1,0 +1,158 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Arithmetic on two results of a generic call uses the values, not their boxes
+
+Reproducer and prevention for
+`native_generic_result_pair_arithmetic_on_tagged_words_2026-12-22`: a free
+generic function returns its `T` as a tagged word. With a tagged word on both
+sides of an operator nothing decoded either, so `idt(5) + idt(7)` gave 96 in
+native code and `idt(5) * idt(7)` gave 2240.
+
+Every program runs twice: on the HIR interpreter, and as LLVM IR built with
+clang and run. The two i64 boxing calls of the runtime are replaced by
+stand-ins with the same small-integer encoding (value * 8).
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_write, dir_create_all, cwd_process, process_run_timeout}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir_opt.mod.{optimize_module, OptLevel}
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.backend.llvm_capability.{find_clang_portable}
+
+fn gr_interpret(source: text) -> text:
+    val ast = parse_full_frontend(source, "gr.spl", "gr", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("gr.spl")
+    val hir = hir_lowering.lower_module(ast)
+    for error in hir_lowering.errors:
+        return "hir: " + error.message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "other"
+        case Err(e): "error: " + e.message
+
+fn gr_native(source: text, name: text, count: i64, level: OptLevel) -> text:
+    """Exit-checked stdout of the clang-built program, or the first error."""
+    val ast = parse_full_frontend(source, name + ".spl", name, Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(name + ".spl")
+    val hir = hir_lowering.lower_module(ast)
+    for error in hir_lowering.errors:
+        return "hir: " + error.message
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val mir = optimize_module(mir_lowering.lower_module(hir), level)
+    for error in mir_lowering.errors:
+        return "mir: " + error.message
+    var llvm = MirToLlvm.create(name, CodegenTarget.Host, None)
+    val ir = llvm.translate_module(mir)
+    if llvm.codegen_errors.len() > 0:
+        return "llvm: " + llvm.codegen_errors[0]
+    val dir = cwd_process() + "/build/test/generic_result_arithmetic"
+    expect(dir_create_all(dir)).to_equal(true)
+    val base = dir + "/" + name
+    val entry = "#include <stdio.h>\nlong long rt_value_int_wide(long long v) \{ return v * 8; \}\nlong long rt_value_as_int_wide(long long v) \{ return v >> 3; \}\nextern long long answer(long long) __asm__(\"" + name + ".answer\");\n" +
+        "int main(void) \{ for (int i = 0; i < " + count.to_text() + "; i++) printf(i ? \" %lld\" : \"%lld\", answer(i)); return 0; \}\n"
+    expect(file_write(base + ".ll", ir)).to_equal(true)
+    expect(file_write(base + ".c", entry)).to_equal(true)
+    val clang = find_clang_portable()
+    expect(clang == "").to_equal(false)
+    val (_, cerr, crc) = process_run_timeout(clang, ["-O1", "-Wno-override-module", base + ".ll", base + ".c", "-o", base + ".exe"], 120000)
+    if crc != 0:
+        return "clang: " + cerr
+    val (out, err, rc) = process_run_timeout(base + ".exe", [], 60000)
+    if rc != 0: "exit " + rc.to_text() + err else: out
+
+fn gr_both(name: text, functions: text, answers: [text]) -> text:
+    gr_both_at(name, functions, answers, OptLevel.NoOpt)
+
+fn gr_both_at(name: text, functions: text, answers: [text], level: OptLevel) -> text:
+    """`answer(k)` returns the k-th answer; the interpreted `main` prints all."""
+    var program = functions + "\npub fn answer(k: i64) -> i64:\n"
+    var line = "fn main() -> text:\n    \""
+    var i = 0
+    for answer in answers:
+        program = program + "    if k == " + i.to_text() + ":\n        return " + answer + "\n"
+        line = line + (if i > 0: " " else: "") + "\{answer(" + i.to_text() + ")\}"
+        i = i + 1
+    program = program + "    0 - 1\n\n"
+    gr_interpret(program + line + "\"\n") + " | " + gr_native(program, name, answers.len(), level)
+
+
+fn gr_ir(source: text, name: text) -> text:
+    """LLVM IR text of the program (a boxed f64 needs the real runtime to run)."""
+    val ast = parse_full_frontend(source, name + ".spl", name, Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(name + ".spl")
+    val hir = hir_lowering.lower_module(ast)
+    expect(hir_lowering.errors.len()).to_equal(0)
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val mir = mir_lowering.lower_module(hir)
+    expect(mir_lowering.errors.len()).to_equal(0)
+    var llvm = MirToLlvm.create(name, CodegenTarget.Host, None)
+    llvm.translate_module(mir)
+
+fn gr_twice(expected: text) -> text:
+    expected + " | " + expected
+
+val GR_IDT = "fn idt<T>(v: T) -> T:\n    v\n\n"
+
+describe "arithmetic on two generic call results":
+    it "adds, subtracts and multiplies i32 results":
+        val functions = GR_IDT +
+            "fn add(a: i32, b: i32) -> i64:\n    (idt(a) + idt(b)) as i64\n\n" +
+            "fn sub(a: i32, b: i32) -> i64:\n    (idt(a) - idt(b)) as i64\n\n" +
+            "fn mul(a: i32, b: i32) -> i64:\n    (idt(a) * idt(b)) as i64\n\n" +
+            "fn rem(a: i32, b: i32) -> i64:\n    (idt(a) % idt(b)) as i64\n\n"
+        expect(gr_both("gr_i32", functions, ["add(5i32, 7i32)", "sub(5i32, 7i32)", "mul(5i32, 7i32)", "rem(17i32, 5i32)", "add(-5i32, 2i32)"])).to_equal(gr_twice("12 -2 35 2 -3"))
+
+    it "adds and multiplies i64 results":
+        val functions = GR_IDT +
+            "fn add(a: i64, b: i64) -> i64:\n    idt(a) + idt(b)\n\n" +
+            "fn mul(a: i64, b: i64) -> i64:\n    idt(a) * idt(b)\n\n" +
+            "fn shl(a: i64, b: i64) -> i64:\n    idt(a) << idt(b)\n\n"
+        expect(gr_both("gr_i64", functions, ["add(5, 7)", "mul(5, 7)", "shl(1, 4)", "mul(-5, 7)"])).to_equal(gr_twice("12 35 16 -35"))
+
+    it "keeps the values through a binding and a nested call":
+        val functions = GR_IDT +
+            "fn bound(a: i32, b: i32) -> i64:\n    val x = idt(a)\n    val y = idt(b)\n    (x * y) as i64\n\n" +
+            "fn nested(a: i32, b: i32) -> i64:\n    (idt(idt(a)) * idt(b)) as i64\n\n"
+        expect(gr_both("gr_bound", functions, ["bound(5i32, 7i32)", "nested(5i32, 7i32)"])).to_equal(gr_twice("35 35"))
+
+    it "leaves one generic result against a plain value as it was":
+        val functions = GR_IDT +
+            "fn one(a: i64) -> i64:\n    idt(a) * 3\n\n" +
+            "fn typed(a: i64) -> i64:\n    val n: i64 = idt(a)\n    n * 3\n\n"
+        expect(gr_both("gr_one", functions, ["one(5)", "typed(5)"])).to_equal(gr_twice("15 15"))
+
+    it "orders two results":
+        val functions = GR_IDT +
+            "fn less(a: i64, b: i64) -> i64:\n    if idt(a) < idt(b): 1 else: 0\n\n"
+        expect(gr_both("gr_cmp", functions, ["less(-5, 2)", "less(2, -5)", "less(3, 3)"])).to_equal(gr_twice("1 0 0"))
+
+    it "wraps the sum of two i32 results at 32 bits in native code":
+        val program = GR_IDT + "fn add(a: i32, b: i32) -> i64:\n    (idt(a) + idt(b)) as i64\n\n" +
+            "pub fn answer(k: i64) -> i64:\n    add(2147483647i32, 1i32)\n"
+        expect(gr_native(program, "gr_max", 1, OptLevel.NoOpt)).to_equal("-2147483648")
+
+    it "negates and inverts one result":
+        val functions = GR_IDT +
+            "fn neg(a: i64) -> i64:\n    -idt(a)\n\n" +
+            "fn inv(a: i64) -> i64:\n    ~idt(a)\n\n"
+        expect(gr_both("gr_unary", functions, ["neg(5)", "inv(5)"])).to_equal(gr_twice("-5 -6"))
+
+    it "decodes two f64 results before adding them":
+        val ir = gr_ir(GR_IDT + "pub fn answer(a: f64, b: f64) -> f64:\n    idt(a) + idt(b)\n", "gr_f64")
+        expect(ir.contains("fadd double")).to_equal(true)
+        expect(ir.contains("add nsw i64")).to_equal(false)

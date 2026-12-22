@@ -2118,6 +2118,14 @@ static only, with no refcount and no struct header:
 - `x = x + y` with a name on the right reaches HIR as `x.__plus_merge__(y)`, and a block tail loses its HIR type. Both need their own handling when a rule depends on a node's type.
 - Bug: `selfhosted_signed_narrow_int_no_wrap_2026-12-22`. Spec: `test/01_unit/compiler/mir/narrow_int_same_width_wrap_spec.spl`.
 
+### Two generic call results under one operator (2026-12-22)
+
+- A free generic `-> T` result is a tagged word and stays `T`-typed; its consumer decodes it. An operator decodes an erased operand to the type of the plain operand beside it (`decode_erased_binop_operands`).
+- Two erased operands have no plain side. `erased_scalar_result_types` holds, per result local, the scalar type the call bound `T` to from its arguments (`remember_erased_scalar_call_result`); both operands are decoded only when both have a record. Unary `-` and `~` read the same record. A `val` binding copies it, a `var` does not.
+- A new per-local table needs: the field, `module_lowering.spl` init, the reset in `function_lowering.spl`, both `saved_N` blocks (`expr_dispatch.spl`, `enum_payload_structural_eq_v1.spl`) and `native_trait_thunks.spl`.
+- Still open: an operator inside a generic body (`a + b` with `a, b: T`) computes on the boxes.
+- Bug: `native_generic_result_pair_arithmetic_on_tagged_words_2026-12-22`. Spec: `test/01_unit/compiler/mir/generic_result_arithmetic_spec.spl`.
+
 ### Named nested functions that call themselves (2026-12-22)
 
 - `fn NAME(...)` in statement position is `val NAME = <lambda>` with `Stmt.binds_named_fn`; HIR defines NAME before the body, so the body reads the binding's own symbol. Ask `hir_local_fn_calls_itself(symbol, init)`; do not infer it from names.

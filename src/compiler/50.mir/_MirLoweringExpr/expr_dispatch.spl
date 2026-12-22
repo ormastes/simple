@@ -3497,16 +3497,23 @@ impl MirLowering:
         an erased tagged word (`T` / Any, see local_needs_erased_decode) and
         the other is a plain raw scalar (I64/U64/F64/F32/Bool MIR type that
         is not itself a runtime handle), decode the erased side to that
-        scalar type. Both-erased and neither-erased pairs pass through
-        unchanged: there is no dynamic arithmetic runtime entry, and that
-        gap is reported, not guessed (generics = one erased body,
-        2026-10-31)."""
+        scalar type. Two erased operands are decoded only when each is the
+        result of a generic call that bound its `T` to a scalar at the call
+        site (erased_scalar_result_types). Every other both-erased pair and
+        every neither-erased pair pass through unchanged: there is no dynamic
+        arithmetic runtime entry, and that gap is reported, not guessed
+        (generics = one erased body, 2026-10-31)."""
         var left_erased = false
         if val left_hir = self.find_local_hir_type(left.id):
             left_erased = self.local_needs_erased_decode(left.id, left_hir)
         var right_erased = false
         if val right_hir = self.find_local_hir_type(right.id):
             right_erased = self.local_needs_erased_decode(right.id, right_hir)
+        if left_erased and right_erased:
+            if self.erased_scalar_result_types.contains(left.id) and self.erased_scalar_result_types.contains(right.id):
+                val left_scalar = self.lower_type(self.erased_scalar_result_types[left.id])
+                val right_scalar = self.lower_type(self.erased_scalar_result_types[right.id])
+                return (self.decode_runtime_value(left, left_scalar), self.decode_runtime_value(right, right_scalar))
         if left_erased == right_erased:
             return (left, right)
         val other = if left_erased: right else: left
@@ -4861,6 +4868,7 @@ impl MirLowering:
         val saved_21 = self.tagged_text_locals
         val saved_22 = self.fresh_text_temps
         val saved_23 = self.decoded_text_option_locals
+        val saved_erased_scalar_results = self.erased_scalar_result_types
         val saved_24 = self.exists_collection_locals
         val saved_25 = self.option_none_locals
         val saved_26 = self.empty_array_lit_locals
@@ -4931,6 +4939,7 @@ impl MirLowering:
         self.tagged_text_locals = saved_21
         self.fresh_text_temps = saved_22
         self.decoded_text_option_locals = saved_23
+        self.erased_scalar_result_types = saved_erased_scalar_results
         self.exists_collection_locals = saved_24
         self.option_none_locals = saved_25
         self.empty_array_lit_locals = saved_26
@@ -10665,11 +10674,18 @@ impl MirLowering:
                     val saved_temp_suppress = self.object_temp_suppress
                     if is_ref or is_ref_mut:
                         self.object_temp_suppress = true
-                    val operand_local = if is_logical_not:
+                    var operand_local = if is_logical_not:
                         self.lower_cond_operand(operand)
                     else:
                         self.lower_expr(operand)
                     self.object_temp_suppress = saved_temp_suppress
+                    # `-idt(n)` / `~idt(n)`: the operand is the tagged result of
+                    # a generic call that bound `T` to a scalar; negate the
+                    # value, not the box.
+                    if not is_logical_not and not is_ref and not is_ref_mut and self.erased_scalar_result_types.contains(operand_local.id):
+                        if val operand_hir = self.find_local_hir_type(operand_local.id):
+                            if self.local_needs_erased_decode(operand_local.id, operand_hir):
+                                operand_local = self.decode_runtime_value(operand_local, self.lower_type(self.erased_scalar_result_types[operand_local.id]))
                     var b = self.builder
                     val operand_type = self.local_mir_type_of(operand_local) ?? MirType.i64()
                     var unary_result: LocalId = 0
