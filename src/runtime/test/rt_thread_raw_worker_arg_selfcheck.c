@@ -67,7 +67,7 @@ static unsigned long g_checked, g_failed;
 static void check(const char* what, int64_t v, int64_t got, int64_t want) {
     g_checked++;
     if (got == want) return;
-    if (g_failed++ < 12) {
+    if (g_failed++ < 60) {
         printf("  MISMATCH %s v=0x%016" PRIx64 " got=0x%016" PRIx64 " want=0x%016" PRIx64 "\n",
                what, (uint64_t)v, (uint64_t)got, (uint64_t)want);
     }
@@ -319,9 +319,172 @@ static int hostile_shadow_record(void) {
     return 1;
 }
 
+/* ---- closure slot: only code and records of code may run ----
+ * isolated_thread_closure_slot_integer_jump_2026-12-22: an integer in the slot
+ * was jumped to, or read as a record. Each POSIX case runs in a child, so a
+ * crash is one counted failure instead of the end of the run. */
+#ifndef _WIN32
+#include <signal.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+enum { SLOT_ARGS1, SLOT_ARGS2, SLOT_LEGACY, SLOT_ADDRESS };
+static int64_t slot_spawn(int shape, int64_t word) {
+    switch (shape) {
+    case SLOT_ARGS1: return rt_thread_spawn_isolated(word, 5 << 3);
+    case SLOT_ARGS2: return rt_thread_spawn_isolated_with_args(word, 5 << 3, 6 << 3);
+    case SLOT_LEGACY: return rt_thread_spawn_isolated(0, word);
+    default: return rt_thread_spawn_isolated_kind(RT_WORKER_CLOSURE_ADDRESS, word, 5);
+    }
+}
+#define SLOT_SUM 11 /* 5 + 6, from an adding two-argument worker */
+#if defined(__linux__)
+static int64_t sum2(int64_t a, int64_t b) { return a + b; }
+#endif
+static int slot_outcome(int shape, int64_t word) { /* 0: rejected, SLOT_SUM: ran and added, 1: ran */
+    const int64_t h = slot_spawn(shape, word);
+    if (h == 0) return 0;
+    return join_free(h) == SLOT_SUM ? SLOT_SUM : 1;
+}
+static void slot_case(const char* what, int shape, int64_t word, int want) {
+#ifdef _WIN32
+    check(what, word, slot_outcome(shape, word), want);
+#else
+    fflush(stdout);
+    const pid_t child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        signal(SIGSEGV, SIG_DFL); signal(SIGBUS, SIG_DFL); signal(SIGILL, SIG_DFL);
+        alarm(5); /* a wild jump may also spin */
+        _exit(slot_outcome(shape, word));
+    }
+    int status = 0;
+    assert(waitpid(child, &status, 0) == child);
+    /* got -N: died of signal N */
+    check(what, word, WIFSIGNALED(status) ? -WTERMSIG(status) : WEXITSTATUS(status), want);
+#endif
+}
+static void reject(const char* what, int shape, int64_t word) { slot_case(what, shape, word, 0); }
+
+/* 1 when this host can tell mapped from unmapped and code from data. */
+static int slot_probe_available(void) {
+#if defined(_WIN32) || defined(__APPLE__)
+    return 1;
+#elif defined(__linux__)
+    FILE* f = fopen("/proc/self/maps", "r");
+    if (f) fclose(f);
+    return f != NULL;
+#else
+    return 0;
+#endif
+}
+
+static void closure_slot_rejects_non_callables(void) {
+    static int64_t bad_entry[2] = {1000003, DIRECT_MARKER};
+    static int64_t data_entry[2];
+    data_entry[0] = (int64_t)(intptr_t)static_slots;
+    int64_t* heap_bad = (int64_t*)malloc(2 * sizeof(int64_t));
+    assert(heap_bad);
+    heap_bad[0] = 1000003; heap_bad[1] = 0;
+    const uint8_t text[] = "not a closure";
+    const int64_t data = (int64_t)(intptr_t)static_slots;
+    const struct { const char* what; int64_t payload; } payloads[] = {
+        {"slot int unaligned", 1000003},
+        {"slot int 4 mod 8", 1000004},
+        {"slot int 8-aligned", 1000008},
+        {"slot int large", (INT64_C(1) << 45) + 3},
+        {"slot unaligned data address", data + 1},
+        {"slot static record, integer entry", (int64_t)(intptr_t)bad_entry},
+        {"slot heap record, integer entry", (int64_t)(intptr_t)heap_bad},
+        {"slot record, data entry", (int64_t)(intptr_t)data_entry},
+    };
+    for (size_t i = 0; i < sizeof(payloads) / sizeof(payloads[0]); i++) {
+        const int64_t p = payloads[i].payload;
+        reject(payloads[i].what, SLOT_ARGS1, p << 3);
+        reject(payloads[i].what, SLOT_ARGS2, p << 3);
+        reject(payloads[i].what, SLOT_LEGACY, p << 3);
+        reject(payloads[i].what, SLOT_ADDRESS, p);
+    }
+    /* heap handles that are not closures */
+    const int64_t handles[] = {rt_string_new(text, sizeof(text) - 1), rt_array_new(4), rt_value_int(INT64_MAX)};
+    for (size_t i = 0; i < sizeof(handles) / sizeof(handles[0]); i++) {
+        reject("slot non-closure handle", SLOT_ARGS1, handles[i]);
+        reject("slot non-closure handle", SLOT_ARGS2, handles[i]);
+        reject("slot non-closure handle", SLOT_LEGACY, handles[i]);
+    }
+#if defined(__linux__)
+    /* Out of file descriptors the probe cannot answer; a real record still runs. */
+    heap_bad[0] = (int64_t)(intptr_t)sum2; heap_bad[1] = DIRECT_MARKER;
+    struct rlimit limit, none;
+    assert(getrlimit(RLIMIT_NOFILE, &limit) == 0);
+    none = limit;
+    none.rlim_cur = 0;
+    assert(setrlimit(RLIMIT_NOFILE, &none) == 0);
+    slot_case("slot record, probe unavailable", SLOT_ARGS2, (int64_t)(intptr_t)heap_bad << 3, SLOT_SUM);
+    assert(setrlimit(RLIMIT_NOFILE, &limit) == 0);
+#endif
+    free(heap_bad);
+}
+
+/* Generated code on its own page, outside every loaded object: the reason an
+ * unaligned payload could not simply be refused. Returns 0 when this host has
+ * no machine code here or refuses the page. */
+#if !defined(_WIN32) && !defined(__APPLE__) && (defined(__aarch64__) || defined(__x86_64__))
+static int closure_slot_accepts_jit_code(int probe) {
+    const size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    uint8_t* at = (uint8_t*)mmap(NULL, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (at == MAP_FAILED) return 0;
+#if defined(__aarch64__)
+    const uint32_t add2[] = {0x8b010000u, 0xd65f03c0u}; /* add x0, x0, x1; ret */
+#else
+    const uint8_t add2[] = {0x48, 0x8d, 0x04, 0x37, 0xc3}; /* lea rax, [rdi + rsi]; ret */
+#endif
+    for (size_t i = 0; i < sizeof(add2); i++) {
+        at[4 + i] = ((const uint8_t*)add2)[i];
+        at[32 + i] = ((const uint8_t*)add2)[i];
+    }
+    if (mprotect(at, page, PROT_READ | PROT_EXEC) != 0) { munmap(at, 2 * page); return 0; }
+    __builtin___clear_cache((char*)at, (char*)at + page);
+    const int64_t code = (int64_t)(intptr_t)at;
+    check("jit unaligned, VALUE", 0, join_free(rt_thread_spawn_isolated_with_args((code + 4) << 3, 5 << 3, 6 << 3)), 11);
+    check("jit unaligned, ADDRESS", 0, join_free(rt_thread_spawn_isolated_with_args_kind(RT_WORKER_CLOSURE_ADDRESS, code + 4, 5, 6)), 11);
+    int64_t* rec = (int64_t*)malloc(2 * sizeof(int64_t));
+    assert(rec);
+    rec[0] = code + 32; rec[1] = DIRECT_MARKER;
+    check("jit entry in a record", 0, join_free(rt_thread_spawn_isolated_with_args((int64_t)(intptr_t)rec << 3, 5 << 3, 6 << 3)), 11);
+    if (probe) { /* needs the mapping probe: 8-aligned code used to be read as a record */
+        reject("jit neighbour data page", SLOT_ADDRESS, code + (int64_t)page + 4);
+        reject("jit neighbour, second word out of reach", SLOT_ADDRESS, code + 2 * (int64_t)page - 8);
+        slot_case("jit aligned, VALUE", SLOT_ARGS2, (code + 32) << 3, SLOT_SUM);
+        assert(mprotect(at, page, PROT_NONE) == 0);
+        reject("jit page made inaccessible", SLOT_ADDRESS, code + 4);
+        reject("jit page made inaccessible", SLOT_ADDRESS, code + 32);
+        assert(munmap(at, page) == 0);
+        reject("jit page unmapped", SLOT_ADDRESS, code + 4);
+        reject("jit page unmapped", SLOT_ADDRESS, code + 32);
+        munmap(at + page, page);
+    } else {
+        munmap(at, 2 * page);
+    }
+    free(rec);
+    return 1;
+}
+#else
+static int closure_slot_accepts_jit_code(int probe) { (void)probe; return 0; }
+#endif
+
 int main(int argc, char** argv) {
     const uint64_t first = argc > 1 ? strtoull(argv[1], NULL, 0) : 1;
     const uint64_t count = argc > 2 ? strtoull(argv[2], NULL, 0) : 4;
+
+    /* First, while this process has one thread: the cases fork. */
+    fill(static_slots);
+    const int probe = slot_probe_available();
+    if (probe) closure_slot_rejects_non_callables();
+    else puts("  NOTE no mapping probe on this host; closure-slot rejections did not run");
+    if (!closure_slot_accepts_jit_code(probe)) puts("  NOTE generated-code page unavailable; that case did not run");
+    printf("  closure slot: checked=%lu failed=%lu\n", g_checked, g_failed);
 
     for (uintptr_t at = 0x10030000u; at < 0x70000000u && !low_page_x8; at += 0x01000000u) {
         low_page = (int64_t*)map_low(at);
@@ -329,7 +492,6 @@ int main(int argc, char** argv) {
     }
     /* ASan and similar may own the low range; say so instead of hiding it. */
     if (!low_page_x8) puts("  NOTE low dual-decodable pages unavailable; heap/static placement only");
-    fill(static_slots);
     if (low_page_x8) {
         /* Word (low_page + 48) << 3 is also the address of this other record. */
         fill(low_page);

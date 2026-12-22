@@ -1,6 +1,6 @@
 # Data race on the isolated-thread done flag
 
-Status: open (P3). C owner only. Linux aarch64, clang 23.1.8, 2026-12-22.
+Status: fix implemented, verification pending (P3). C owner only. Linux aarch64, clang 23.1.8, 2026-12-22.
 
 ThreadSanitizer on `rt_thread_owner_contract_selfcheck` (exit 66):
 
@@ -17,3 +17,42 @@ one-line change. The file's `scalar_tls_counter_*` helpers show the pattern.
 
 The same run also reports a race in the selfcheck's own `slow_entry`, which polls a
 `volatile` variable. That one is a test defect.
+
+## Fix (2026-12-22, `714aa1d3b0236eadac17c3a318ce33fbe36a11a3`)
+
+- `done` is a release store in both wrappers and an acquire load in
+  `rt_thread_is_done`: `__atomic_*` on pthread, `Interlocked*` on Windows, the same
+  split `refs` already used. A reader that sees 1 also sees `result` and every
+  other write the worker made.
+- `joined` had the same defect between handle holders. Two concurrent joins both
+  read 0 and both called `pthread_join` on one thread; the new test case deadlocked
+  on the old code. It is now an atomic swap, as in the Rust owner: one join waits and
+  gets the result, the others return nil at once.
+- On Windows `rt_thread_join` closed and cleared `thread` while `rt_thread_id` could
+  read it. The handle is now closed when the thread data is freed, so
+  `rt_thread_id` keeps answering after a join, as it does on pthread.
+
+| Field | Written by | Ordering |
+|---|---|---|
+| `result` | worker, before `done` | `done` release/acquire, or the OS join |
+| `done` | worker | release/acquire |
+| `joined` | handle holders | atomic swap |
+| `refs` | both | atomic (already) |
+| all others | spawner, before the handle is published | handle-table lock |
+
+Not covered: `rt_thread_free` while another thread is still inside a call on the same
+handle. That is a use after free in both owners and stays a caller error.
+
+**Evidence** (Linux aarch64, clang 23.1.8; `rt_thread_owner_contract_selfcheck`):
+
+| Run | Before | After |
+|---|---|---|
+| TSan | 10 race reports, exit 66 | 0 reports, 20 of 20 runs |
+| no sanitizer | deadlock in the concurrent-join case | 200 of 200 runs pass |
+| ASan (leak check off) | not run to completion | 20 of 20 runs pass |
+
+"Before" is the new test linked with the old `runtime_thread.c`. The `slow_entry`
+poll in the test, a race of its own, is atomic now.
+
+**Not verified:** the Windows path was compiled against llvm-mingw headers (x86_64 and
+aarch64, no warnings) but not run. No macOS, FreeBSD, x86_64 Linux or board run.

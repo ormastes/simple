@@ -231,3 +231,9 @@ box can belong to the spawner's transient scope. Coverage:
 `check-rt-thread-owner-contract.shs`. The Rust twin is `native_worker_arg` in
 `executor.rs`, covered by `executor_tests.rs`. Never allocate a runtime object
 inside a `with_typed_ptr` closure: it holds a registry shard lock.
+
+The closure word must name code or a readable record of code; `spl_worker_callable`
+returns 0 for anything else. On Linux that needs `/proc/self/maps`, because JIT code
+is in no ELF segment. The BSDs cannot tell and take the word as given. `done` is
+release/acquire and `joined` is swapped: keep any new field of `RtThreadData`
+either atomic or written before the handle is published.
