@@ -1,0 +1,111 @@
+# Bounded clear VOD profile. Segment names resolve beside the manifest.
+@allow(primitive_api) # HLS syntax represents segment names as text and EXTINF durations as integer milliseconds.
+pub struct VodSegment:
+    name: text
+    duration_ms: i64
+
+@allow(primitive_api) # HLS syntax represents segment names as text and EXTINF durations as integer milliseconds.
+pub struct VodPlaylist:
+    segments: [VodSegment]
+    duration_ms: i64
+
+fn decimal(s: text) -> i64:
+    if s.byte_len() == 0 or s.byte_len() > 6:
+        return -1
+    var n: i64 = 0
+    for b in s.bytes():
+        if b < 48 or b > 57:
+            return -1
+        n = n * 10 + (b as i64) - 48
+    n
+
+fn milliseconds(field: text) -> i64:
+    if field.byte_len() == 0:
+        return -1
+    val parts = field.split(".")
+    val seconds = decimal(parts[0])
+    if seconds < 0 or parts.len() > 2:
+        return -1
+    var ms = seconds * 1000
+    if parts.len() == 2:
+        val digits = parts[1]
+        val fraction = decimal(digits)
+        if fraction < 0 or digits.byte_len() > 3:
+            return -1
+        if digits.byte_len() == 1:
+            return ms + fraction * 100
+        if digits.byte_len() == 2:
+            return ms + fraction * 10
+        ms = ms + fraction
+    ms
+
+fn local_name(name: text) -> bool:
+    if name.byte_len() == 0 or name.byte_len() > 255 or name.starts_with("."):
+        return false
+    for b in name.bytes():
+        val alpha = (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+        if not alpha and not (b >= 48 and b <= 57) and b != 45 and b != 46 and b != 95:
+            return false
+    true
+
+@allow(primitive_api) # HLS syntax represents segment names as text and EXTINF durations as integer milliseconds.
+pub fn read_clear_vod(manifest: text) -> Result<VodPlaylist, text>:
+    if manifest.byte_len() > 65536:
+        return Err("playlist exceeds byte budget")
+    var segments: [VodSegment] = []
+    var total: i64 = 0
+    var pending: i64 = 0
+    var target: i64 = 0
+    var version_seen = false
+    var type_seen = false
+    var header = false
+    var ended = false
+    for raw in manifest.split("\n"):
+        var line = raw
+        if line.ends_with("\r"):
+            line = line.slice(0, line.byte_len() - 1)
+        if not header:
+            if line != "#EXTM3U":
+                return Err("missing EXTM3U")
+            header = true
+        elif line == "":
+            continue
+        elif ended:
+            return Err("content after ENDLIST")
+        elif line.starts_with("#EXT-X-VERSION:"):
+            val version = decimal(line.slice(15, line.byte_len()))
+            if version_seen or pending != 0 or version < 1 or version > 3:
+                return Err("unsupported playlist version")
+            version_seen = true
+        elif line == "#EXT-X-PLAYLIST-TYPE:VOD":
+            if type_seen or pending != 0:
+                return Err("duplicate or misplaced playlist type")
+            type_seen = true
+        elif line.starts_with("#EXT-X-TARGETDURATION:"):
+            if target != 0 or pending != 0:
+                return Err("duplicate or misplaced target")
+            target = decimal(line.slice(22, line.byte_len()))
+            if target <= 0:
+                return Err("invalid target")
+        elif line.starts_with("#EXTINF:"):
+            val fields = line.slice(8, line.byte_len()).split(",")
+            if fields.len() < 2 or pending != 0 or target == 0:
+                return Err("misplaced or malformed EXTINF")
+            pending = milliseconds(fields[0])
+            if pending <= 0 or (pending + 500) / 1000 > target:
+                return Err("invalid segment duration")
+        elif line == "#EXT-X-ENDLIST":
+            if pending != 0 or segments.len() == 0:
+                return Err("incomplete playlist")
+            ended = true
+        elif line.starts_with("#") or pending == 0 or not local_name(line):
+            return Err("unsupported tag or segment name")
+        else:
+            if segments.len() >= 256:
+                return Err("segment budget exceeded")
+            segments.push(VodSegment(name: line, duration_ms: pending))
+            total = total + pending
+            pending = 0
+    if not ended:
+        return Err("missing ENDLIST")
+    Ok(VodPlaylist(segments: segments, duration_ms: total))
