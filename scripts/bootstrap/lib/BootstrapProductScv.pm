@@ -12,7 +12,7 @@ sub bytes {
     local $/; return <$file>;
 }
 sub verified_product_scv_members {
-    my ($overlay) = @_;
+    my ($overlay, $overlay_head) = @_;
     my $base = "$overlay/build/scv";
     for my $dir ("$overlay/build", $base, "$base/snapshots", "$base/receipts") {
         -d $dir && !-l $dir or die "SCV directory missing or linked\n";
@@ -69,7 +69,7 @@ sub verified_product_scv_members {
         $allowed{"$relative/SCV_COMPILE_INVENTORY"} = 1;
         $allowed{$receipt} = 1;
     }
-    admit_auxiliary($overlay, \%allowed, \%chunk_sizes);
+    admit_auxiliary($overlay, \%allowed, \%chunk_sizes, $overlay_head);
     return \%allowed;
 }
 
@@ -90,7 +90,9 @@ sub source_path {
         or die "unsafe SCV source identity\n";
 }
 sub admit_auxiliary {
-    my ($overlay, $allowed, $chunks) = @_;
+    my ($overlay, $allowed, $chunks, $overlay_head) = @_;
+    defined($overlay_head) && $overlay_head =~ /\A[0-9a-f]{40}\z/
+        or die "SCV verification requires the selected overlay Git HEAD\n";
     my $base = "$overlay/build/scv";
     for my $name (names("$base/objects/chunks")) {
         $name =~ /\A(sha256_[0-9a-f]{64})\.blob\z/ or die "invalid SCV chunk name\n";
@@ -186,6 +188,8 @@ sub admit_auxiliary {
             $cursor{git_head} =~ /\A[0-9a-f]{40}\z/ && $cursor{filesystem_rows} =~ /\A[0-9]+\z/ &&
                 $cursor{inventory_digest} eq $sha && $cursor{inventory_generation} eq $generations{$sha}
                 or die "SCV cursor identity differs\n";
+            $cursor{git_head} eq $overlay_head
+                or die "SCV cursor Git HEAD differs from selected overlay\n";
             for my $key (grep { /_digest\z/ } @keys) {
                 $cursor{$key} =~ /\A[0-9a-f]{64}\z/ or die "invalid SCV cursor digest\n";
             }
