@@ -1,0 +1,208 @@
+# FileBlockDevice: a BlockDevice whose sectors live in one regular host file.
+#
+# The file keeps its size: every access is checked against the sector count
+# taken when the device was opened. A write is durable only after flush().
+# One owner at a time: the file is not locked against other processes.
+
+use std.fs_driver.block_device.{BlockDevice}
+use std.common.path_pure.{path_dirname}
+use std.nogc_sync_mut.io.file.{FileHandle}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_is_regular_no_follow, file_publish_noreplace, secure_temp_dir}
+use std.nogc_sync_mut.sffi.fs.{dir_sync}
+use std.common.io.types.{FileMode, SeekFrom}
+
+val FILE_BLOCK_DEVICE_MAX_SECTOR_SIZE: u32 = 1048576u32
+val FILE_BLOCK_DEVICE_MAX_BYTES: u64 = 9223372036854775807u64
+val FILE_BLOCK_DEVICE_ZERO_CHUNK: i64 = 65536
+
+# The image length in bytes. It fits i64, so no later offset can overflow.
+fn _file_bd_byte_length(sector_count: u64, sector_size: u32) -> Result<i64, text>:
+    if sector_size == 0u32 or sector_size > FILE_BLOCK_DEVICE_MAX_SECTOR_SIZE:
+        return Err("FileBlockDevice: sector size must be 1 to {FILE_BLOCK_DEVICE_MAX_SECTOR_SIZE} bytes")
+    if sector_count == 0u64:
+        return Err("FileBlockDevice: sector count must not be zero")
+    if sector_count > FILE_BLOCK_DEVICE_MAX_BYTES / sector_size.to_u64():
+        return Err("FileBlockDevice: image is too large")
+    Ok((sector_count * sector_size.to_u64()).to_i64())
+
+fn _file_bd_write_zeros(handle: FileHandle, byte_length: i64) -> Result<bool, text>:
+    val chunk = [0u8; FILE_BLOCK_DEVICE_ZERO_CHUNK]
+    var remaining = byte_length
+    while remaining > 0:
+        val part = if remaining < chunk.len(): [0u8; remaining] else: chunk
+        match handle.write_all(part):
+            case Err(error): return Err(error.message)
+            case Ok(_): pass_dn
+        remaining = remaining - part.len()
+    match handle.flush():
+        case Err(error): Err(error.message)
+        case Ok(_): Ok(true)
+
+fn _file_bd_create_in(staging: text, path: text, byte_length: i64) -> Result<FileHandle, text>:
+    val staged = "{staging}/image"
+    var handle: FileHandle = match FileHandle.open(staged, FileMode.ReadWrite):
+        case Err(error): return Err(error.message)
+        case Ok(opened): opened
+    val failure = match _file_bd_write_zeros(handle, byte_length):
+        case Err(message): message
+        case Ok(_):
+            match file_publish_noreplace(staged, path):
+                case Err(message): message
+                case Ok(published): if published: "" else: "path already exists: {path}"
+    if failure != "":
+        val _ = handle.close()
+        return Err(failure)
+    Ok(handle)
+
+fn _file_bd_open(path: text, sector_size: u32, writable: bool) -> Result<FileBlockDevice, text>:
+    _file_bd_byte_length(1u64, sector_size)?
+    # Checked first: FileMode.ReadWrite would create a missing file.
+    # ponytail: between this check and the open, a link swapped in is followed
+    # and a file deleted is created again, empty. Closing the gap needs a
+    # no-follow open mode in FileHandle
+    # (file_handle_no_follow_writable_open_missing_2026-12-22).
+    if not file_is_regular_no_follow(path):
+        return Err("FileBlockDevice.open: not a regular file: {path}")
+    val mode = if writable: FileMode.ReadWrite else: FileMode.ReadOnly
+    var handle: FileHandle = match FileHandle.open(path, mode):
+        case Err(error): return Err("FileBlockDevice.open: {error.message}")
+        case Ok(opened): opened
+    val byte_length = match handle.size():
+        case Err(error): -1
+        case Ok(size): size
+    val sector_bytes = sector_size.to_i64()
+    if byte_length <= 0 or byte_length % sector_bytes != 0:
+        val _ = handle.close()
+        return Err("FileBlockDevice.open: {byte_length} bytes is not whole {sector_size}-byte sectors: {path}")
+    Ok(FileBlockDevice(
+        _handle: handle, _sector_size: sector_size,
+        _sector_count: (byte_length / sector_bytes).to_u64(),
+        _writable: writable, _dirty: false, _failure: ""))
+
+pub class FileBlockDevice:
+    _handle: FileHandle
+    _sector_size: u32
+    _sector_count: u64
+    _writable: bool
+    _dirty: bool
+    # Why written data may be lost; empty while nothing failed.
+    _failure: text
+
+@allow(primitive_api) # sector sizes and counts have the BlockDevice types
+impl FileBlockDevice:
+    static fn open(path: text, sector_size: u32) -> Result<FileBlockDevice, text>:
+        _file_bd_open(path, sector_size, true)
+
+    static fn open_read_only(path: text, sector_size: u32) -> Result<FileBlockDevice, text>:
+        _file_bd_open(path, sector_size, false)
+
+    # Makes a zero-filled image. An existing path, even a dangling link, is
+    # refused. The image is built in a private directory beside `path` and then
+    # moved into place, so the open handle always refers to the new file.
+    # ponytail: on Windows the move fails while the handle is open, so create
+    # returns an error there. It needs an exclusive open mode in FileHandle.
+    static fn create(path: text, sector_count: u64, sector_size: u32) -> Result<FileBlockDevice, text>:
+        val byte_length = _file_bd_byte_length(sector_count, sector_size)?
+        val dirname = path_dirname(path)
+        val parent = if dirname == "": "." else: dirname
+        val staging = secure_temp_dir(parent, ".simple-block-device")?
+        val created = _file_bd_create_in(staging, path, byte_length)
+        val cleaned = dir_remove_all(staging)
+        var handle: FileHandle = match created:
+            case Err(message): return Err("FileBlockDevice.create: {message}")
+            case Ok(opened): opened
+        if not cleaned or not dir_sync(parent):
+            val _ = handle.close()
+            return Err("FileBlockDevice.create: could not remove {staging} or sync {parent}; the image {path} exists")
+        Ok(FileBlockDevice(
+            _handle: handle, _sector_size: sector_size, _sector_count: sector_count,
+            _writable: true, _dirty: false, _failure: ""))
+
+    fn is_open() -> bool:
+        self._handle.is_open()
+
+    fn has_unflushed_writes() -> bool:
+        self._dirty
+
+    # Refuses to drop unflushed writes. After a failed write or flush nothing
+    # can save them, so the file is closed and the loss is reported.
+    me fn close() -> Result<bool, text>:
+        if not self._handle.is_open():
+            return Err("FileBlockDevice.close: device is closed")
+        if self._dirty and self._failure == "":
+            return Err("FileBlockDevice.close: unflushed writes; call flush first")
+        match self._handle.close():
+            case Err(error): return Err("FileBlockDevice.close: {error.message}")
+            case Ok(_): pass_dn
+        if self._failure != "":
+            return Err("FileBlockDevice.close: {self._failure}")
+        Ok(true)
+
+    # A failed flush leaves the device open; close() then closes it.
+    me fn flush_and_close() -> Result<bool, text>:
+        self.flush()?
+        self.close()
+
+    # Moves to a sector that lies wholly inside the file as it is now.
+    me fn _seek_to(lba: u64) -> Result<bool, text>:
+        if lba >= self._sector_count:
+            return Err("FileBlockDevice: sector {lba} is out of range")
+        match self._handle.size():
+            case Err(error): return Err("FileBlockDevice: {error.message}")
+            case Ok(size):
+                if size != (self._sector_count * self._sector_size.to_u64()).to_i64():
+                    return Err("FileBlockDevice: the file changed size")
+        val offset = (lba * self._sector_size.to_u64()).to_i64()
+        match self._handle.seek(SeekFrom.Start(offset)):
+            case Err(error): Err("FileBlockDevice: {error.message}")
+            case Ok(position):
+                if position != offset:
+                    return Err("FileBlockDevice: seek went to {position}, not {offset}")
+                Ok(true)
+
+@allow(primitive_api) # the trait sets these types
+impl BlockDevice for FileBlockDevice:
+    me fn read_sector(lba: u64) -> Result<[u8], text>:
+        self._seek_to(lba)?
+        match self._handle.read_exact(self._sector_size.to_i64()):
+            case Err(error): Err("FileBlockDevice.read_sector: {error.message}")
+            case Ok(bytes): Ok(bytes)
+
+    me fn write_sector(lba: u64, data: [u8]) -> Result<bool, text>:
+        if not self._writable:
+            return Err("FileBlockDevice.write_sector: device is read-only")
+        if data.len() != self._sector_size.to_i64():
+            return Err("FileBlockDevice.write_sector: got {data.len()} bytes, not one sector")
+        self._seek_to(lba)?
+        # Set first: a failed write may still have changed part of the sector.
+        self._dirty = true
+        match self._handle.write_all(data):
+            case Err(error):
+                if self._failure == "":
+                    self._failure = "an earlier write of sector {lba} failed; it may be partly written"
+                Err("FileBlockDevice.write_sector: {error.message}")
+            case Ok(_): Ok(true)
+
+    fn sector_size() -> u32:
+        self._sector_size
+
+    fn sector_count() -> u64:
+        self._sector_count
+
+    # Syncs the file data. A failed write or sync is final: the system may have
+    # dropped data, and a later sync could then succeed without it.
+    me fn flush() -> Result<bool, text>:
+        if not self._handle.is_open():
+            return Err("FileBlockDevice.flush: device is closed")
+        if self._failure != "":
+            return Err("FileBlockDevice.flush: {self._failure}")
+        if not self._writable:
+            return Ok(true)
+        match self._handle.flush():
+            case Err(error):
+                self._failure = "an earlier flush failed; written data may be lost"
+                Err("FileBlockDevice.flush: {error.message}")
+            case Ok(_):
+                self._dirty = false
+                Ok(true)
