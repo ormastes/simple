@@ -1,0 +1,32 @@
+# A narrow sum through a generic function is not wrapped
+
+**Status:** VERIFICATION PENDING (P2)
+**Date:** 2026-12-23
+
+`fn sum<T>(a: T, b: T) -> T: a + b`. `sum(200u8, 100u8)` is 44 by the narrow rule, since `T` is `u8`. Both seed lanes give 44. The self-hosted lanes:
+
+| use | native before | native after | HIR interpreter |
+|---|---|---|---|
+| `val r: u8 = sum(200u8, 100u8)` | 44 | 44 | 300 |
+| `sum(200u8, 100u8) as i64` | 300 | 44 | 300 |
+| `val r = sum(a, b)` with `u8` locals, then `r as i64` | 300 | 44 | 300 |
+| `val r: i8 = sum(100i8, 100i8)` | -56 | -56 | 200 |
+| `val r: u16 = sum(65000u16, 1000u16)` | 464 | 464 | 66000 |
+
+## Cause and fix
+
+The erased body adds two words and has no width. The call site knows the type: it records the scalar the call bound `T` to (`erased_scalar_result_types`). Two gaps in `src/compiler/50.mir`:
+
+- a cast of such a result (`.. as i64`) decoded the word as the target type; it now decodes by the bound narrow type first (`lower_cast_or_convert`);
+- a suffixed literal argument (`200u8`) reaches MIR as a cast of a literal and bound nothing; `remember_erased_scalar_call_result` takes the type from it.
+
+## Not fixed
+
+- The HIR interpreter does not wrap any of these (column 4). Narrow stores and casts in the interpreter belong to another lane; this record is the note for it.
+- A narrow result that is used without a cast, a typed binding or an operator (for example passed straight to `print`) keeps the unwrapped word.
+
+## Verification
+
+- `test/01_unit/compiler/mir/generic_body_operators_spec.spl` "wraps a narrow result at the type the call bound" (native half): red without the fix, green with it.
+- `test/fixtures/repro/rel100_value_gaps/generic_narrow_sum.spl`, 7 answers, native: before `44 300 -56 300 464 200 44`, after `44 44 -56 44 464 200 44`.
+- Pending: the reproducer on a self-hosted compiler built from this source.
