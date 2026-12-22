@@ -14269,12 +14269,36 @@ RuntimeValue rt_array_join(RuntimeValue arr, RuntimeValue sep)
     if (!a || a->hdr.type != HEAP_ARRAY || a->len == 0)
         return rt_string_from_cstr("");
     RuntimeValue *items = runtime_array_items(a);
-    RuntimeValue result = rt_value_to_string(items[0]);
-    for (uint32_t i = 1; i < a->len; i++) {
-        if (IS_HEAP(sep)) result = rt_string_concat(result, sep);
-        result = rt_string_concat(result, rt_value_to_string(items[i]));
+    if (a->len == 1) return rt_value_to_string(items[0]);
+    /* Measure, then write once: joining pairwise kept every intermediate text,
+     * 76 MB for one theme switch. */
+    RuntimeString *between = IS_HEAP(sep) ? (RuntimeString *)DECODE_PTR(sep) : (RuntimeString *)0;
+    uint64_t gap = between ? between->len : 0;
+    uint64_t total = gap * (a->len - 1);
+    for (uint32_t i = 0; i < a->len; i++) {
+        RuntimeValue part = rt_value_to_string(items[i]);
+        if (!IS_HEAP(part)) return NIL_VALUE;
+        total += ((RuntimeString *)DECODE_PTR(part))->len;
+        if (part != items[i]) free(DECODE_PTR(part)); /* made here for a number, nil, ... */
     }
-    return result;
+    if (total > UINT32_MAX - sizeof(RuntimeString) - 1) return NIL_VALUE;
+    RuntimeString *r = (RuntimeString *)malloc(sizeof(RuntimeString) + total + 1);
+    if (!r) return NIL_VALUE;
+    r->hdr.type = HEAP_STRING;
+    r->hdr.size = (uint32_t)(sizeof(RuntimeString) + total + 1);
+    r->len = (uint32_t)total;
+    char *out = r->data;
+    for (uint32_t i = 0; i < a->len; i++) {
+        if (i && gap) { __builtin_memcpy(out, between->data, gap); out += gap; }
+        RuntimeValue part = rt_value_to_string(items[i]);
+        if (!IS_HEAP(part)) { free(r); return NIL_VALUE; }
+        RuntimeString *text = (RuntimeString *)DECODE_PTR(part);
+        __builtin_memcpy(out, text->data, text->len);
+        out += text->len;
+        if (part != items[i]) free(text);
+    }
+    *out = '\0';
+    return ENCODE_PTR(r);
 }
 
 /* rt_array_concat(arr_a, arr_b) */

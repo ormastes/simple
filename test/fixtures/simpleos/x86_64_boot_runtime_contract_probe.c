@@ -42,6 +42,7 @@ extern RV rt_string_parse_int(RV s) __attribute__((weak));
 extern RV rt_value_float(double f);
 extern double rt_value_as_float(RV v);
 extern RV rt_string_to_float(RV s);
+extern RV rt_array_join(RV arr, RV sep);
 extern int64_t rt_option_float_tag(RV v) __attribute__((weak));
 extern int64_t rt_option_float_bits(RV v) __attribute__((weak));
 extern signed char rt_array_extend_i64(RV dst, RV src, int64_t count) __attribute__((weak));
@@ -666,6 +667,33 @@ static void array_equality_case(void)
     want("text or literal", (uint64_t)rt_text_eq_any(text("KeyA"), (RV)(uintptr_t)lit) & 0xFF, 1);
 }
 
+/* join built one text per element and released none: a theme switch lost
+ * 76 MB. Only the result may stay. */
+static void array_join_case(void)
+{
+    RV a = rt_array_new(TAG_INT(4));
+    want("join nothing", (uint64_t)rt_len(rt_array_join(a, text(", "))), 0);
+    want("join no array", (uint64_t)rt_len(rt_array_join(NIL_VALUE, text(", "))), 0);
+    rt_array_push(a, text("ab"));
+    want("join one", (uint64_t)rt_string_eq(rt_array_join(a, text(", ")), text("ab")) & 0xFF, 1);
+    rt_array_push(a, TAG_INT(-12));
+    rt_array_push(a, text(""));
+    rt_array_push(a, NIL_VALUE);
+    rt_array_push(a, text("z"));
+    want("join mixed", (uint64_t)rt_string_eq(rt_array_join(a, text(", ")), text("ab, -12, , nil, z")) & 0xFF, 1);
+    want("join empty separator", (uint64_t)rt_string_eq(rt_array_join(a, text("")), text("ab-12nilz")) & 0xFF, 1);
+    want("join nil separator", (uint64_t)rt_string_eq(rt_array_join(a, NIL_VALUE), text("ab-12nilz")) & 0xFF, 1);
+    if (!rt_baremetal_heap_live_bytes) return;
+    a = rt_array_new(TAG_INT(4));
+    for (int i = 0; i < 500; i++) rt_array_push(a, i & 1 ? text("0123456789") : TAG_INT(7));
+    RV sep = text(";");
+    uint64_t before = rt_baremetal_heap_live_bytes();
+    RV joined = rt_array_join(a, sep);
+    uint64_t kept = rt_baremetal_heap_live_bytes() - before;
+    want("join length", (uint64_t)rt_len(joined), 250 * 10 + 250 + 499);
+    want("join keeps only the result", kept < 4096, 1);
+}
+
 /* The per-frame heap line must count released memory inside the heap, not only
  * the high-water mark. */
 static void heap_report_case(void)
@@ -750,6 +778,8 @@ __attribute__((used)) static void probe_main(void)
     enum_equality_case();
     array_equality_case();
     rc |= report("simpleos_x86_64_value_equality");
+    array_join_case();
+    rc |= report("simpleos_x86_64_array_join");
     heap_report_case();
     rc |= report("simpleos_x86_64_heap_report");
     sys6(SYS_exit_group, rc, 0, 0, 0, 0, 0);
