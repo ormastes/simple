@@ -7,7 +7,11 @@ Audience: maintainers of the MC/DC instrumentation scope.
 # @manual_section: mcdc-snapshot-scope
 use std.spec.{describe, it, expect, step}
 use std.common.mcdc.model.{mcdc_authored_path_v1, mcdc_path_in_instrumentation_scope, mcdc_semantic_decision_id_v1}
+use std.io_runtime.{dir_create_all, file_write, file_delete, getpid}
+use std.nogc_sync_mut.io.env_ops.{env_get, env_set}
+use app.test_runner.nogc_async_mut.test_runner_args.{parse_test_args}
 use app.test_runner.nogc_sync_mut.native_compile_contract.{native_test_mcdc_scope_v1}
+use app.test_runner.nogc_sync_mut.test_executor_parsing.{build_coverage_wrapper}
 
 val AUTHORED = "src/os/kernel/fs/fat32.spl"
 val ABSOLUTE_COPY = "/work/repo/build/scv/snapshots/scv-revision-v2-e9ce/src/os/kernel/fs/fat32.spl"
@@ -43,7 +47,7 @@ describe "MC/DC scope declared by a spec":
         # @req REQ-MCDC-SNAPSHOT-004
         # @capture(action_trace): scope verdicts for declared and other files
         step("Build the scope from the cover lines, with and without a threshold")
-        val scope = native_test_mcdc_scope_v1(["src/os/kernel/fs/fat32.spl 80%", "src/lib/common/text.spl"])
+        val scope = native_test_mcdc_scope_v1(["src/os/kernel/fs/fat32.spl 80%", "src/lib/common/text.spl 95% (target; measured 66.7%)"])
         expect(scope).to_equal("src/os/kernel/fs/fat32.spl,src/lib/common/text.spl")
         step("Ask for a declared snapshot copy and for another product file")
         expect(mcdc_path_in_instrumentation_scope(ABSOLUTE_COPY, scope)).to_equal(true)
@@ -53,7 +57,30 @@ describe "MC/DC scope declared by a spec":
         # @req REQ-MCDC-SNAPSHOT-005
         # @capture(action_trace): scope verdicts without a usable declaration
         step("Build the scope without a usable cover line")
-        for covers in [[], ["fd_table"], ["src/app/test_runner/nogc_sync_mut/test_runner_mcdc_runtime.spl 80%"]]:
+        for covers in [[], ["fd_table"], ["src/os/kernel/fs/fat32"],
+                ["src/compiler/50.mir/a.spl 80%"], ["src/app/test_runner/nogc_sync_mut/test_runner_mcdc_runtime.spl 80%"]]:
             val scope = native_test_mcdc_scope_v1(covers)
             expect(mcdc_path_in_instrumentation_scope(ABSOLUTE_COPY, scope)).to_equal(false)
             expect(mcdc_path_in_instrumentation_scope("src/app/test_runner/nogc_sync_mut/test_runner_mcdc_runtime.spl", scope)).to_equal(false)
+
+    it "records evidence only for a spec that declares a file":
+        # @req REQ-MCDC-SNAPSHOT-006
+        # @capture(action_trace): generated wrapper for each kind of spec
+        val mode = env_get("SIMPLE_MCDC_MODE") ?? ""
+        val chosen = env_get("SIMPLE_MCDC_INCLUDE") ?? ""
+        env_set("SIMPLE_MCDC_MODE", "on")
+        env_set("SIMPLE_MCDC_INCLUDE", "")
+        dir_create_all("build/test_runner")
+        val path = "build/test_runner/mcdc_scope_{getpid()}_spec.spl"
+        step("Prepare a spec without a cover line")
+        file_write(path, "use std.spec.*\n")
+        val plain = build_coverage_wrapper(path, parse_test_args([path]))
+        step("Prepare the same spec with a cover line")
+        file_write(path, "# @cover src/os/kernel/fs/fat32.spl 80%\nuse std.spec.*\n")
+        val declared = build_coverage_wrapper(path, parse_test_args([path]))
+        env_set("SIMPLE_MCDC_MODE", mode)
+        env_set("SIMPLE_MCDC_INCLUDE", chosen)
+        file_delete(path)
+        if declared.1 != "": file_delete(declared.1)
+        expect(plain.0).to_equal(path)
+        expect(declared.0 == path).to_equal(false)

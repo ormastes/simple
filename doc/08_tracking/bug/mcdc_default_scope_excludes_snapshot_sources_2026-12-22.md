@@ -17,18 +17,19 @@ Spec: `test/01_unit/lib/common/mcdc/snapshot_scope_spec.spl`. The compiler uses
 this function, so the fix needs a rebuilt compiler.
 
 **Scope (approved by the project owner, 2026-12-22):** a spec is measured only
-against the files its `# @cover` lines declare (`native_test_mcdc_scope_v1`). A
-spec without a declaration has nothing to measure and reports `NO EVIDENCE`. The
-runtime, the recorder and the test runner are never in scope. Evaluations are
-collected before the manifest is parsed. `SIMPLE_MCDC_INCLUDE` still overrides
-the scope, and such a run does not use the shared executable cache.
+against the `src/` files or directories its `# @cover` lines declare
+(`native_test_mcdc_scope_v1`). The compiler, the runtime, the recorder and the
+test runner stay excluded, as before. A spec that declares nothing measurable
+runs without the recorder and reports `NO EVIDENCE`. Evaluations are collected
+before the manifest is parsed. `SIMPLE_MCDC_INCLUDE` still overrides the scope,
+and such a run does not use the shared executable cache.
 
 **Blocker:** this change must not merge until the owner decides what incomplete
 evidence means. A run without evidence passes, but a normal-profile run with
 evidence needs exact coverage (`enforce_mcdc_exact_coverage`). One spec rarely
 covers a whole file: the best FAT32 spec so far covers 112 of 812 conditions. So
 native specs with a `@cover` line that pass today would exit 1. A declared file
-without any condition also fails, with `MCDC-E-EVIDENCE-EMPTY`.
+without any condition also fails, with `MCDC-E-EVIDENCE-INVALID`.
 
 **Workaround until then:** set `SIMPLE_MCDC_INCLUDE`, for example
 `SIMPLE_MCDC_INCLUDE=src/os/kernel/fs/`.

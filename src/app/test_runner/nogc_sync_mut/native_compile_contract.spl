@@ -79,9 +79,10 @@ fn native_test_shared_artifact_key_v1(spec: text, source_digest: text, backend: 
     """Content address of one compiled native test closure. Pure and stable:
     no time, PID, or nonce component, so equal inputs name one shared slot."""
     # Epoch 2 binds the widened MC/DC IDs. Old executables and their manifests
-    # cannot share a slot with newly instrumented tests.
+    # cannot share a slot with newly instrumented tests. Epoch 3 binds the
+    # scope declared by the spec.
     sha256_text(
-        "native-shared-artifact-v2\n" +
+        "native-shared-artifact-v3\n" +
         spec.len().to_text() + ":" + spec + "\n" +
         source_digest + "\n" +
         backend + "\n" +
@@ -97,25 +98,30 @@ pub fn native_test_mcdc_scope_v1(covers: [text]) -> text:
     """MC/DC scope for a spec: only the files its `# @cover` lines declare.
 
     A spec without a declaration gets a scope that matches nothing. An empty
-    scope would instrument every product source instead. The evidence recorder
-    and the runtime cannot measure themselves, so they are never in scope.
+    scope would instrument every product source instead. The default exclusions
+    still apply: the compiler, the runtime, the recorder and the test runner.
+    A declaration is one path, then optional text such as `80%` or a note.
     """
     var paths: [text] = []
     for cover in covers:
-        var path = cover.trim()
-        val space = path.last_index_of(" ")
-        if space > 0 and path.ends_with("%"):
-            path = path.slice(0, space).trim()
-        if not path.starts_with("src/") or path.contains(","):
-            continue
-        var measured = true
-        for owner in ["src/runtime/", "src/lib/common/mcdc/", "src/lib/nogc_sync_mut/mcdc/",
+        val path = cover.trim().split(" ")[0]
+        # Matching is by substring, so a bare prefix would take in its siblings.
+        var measured = path.starts_with("src/") and not path.contains(",") and
+            (path.ends_with(".spl") or path.ends_with("/"))
+        for owner in ["src/compiler/", "src/runtime/", "src/lib/common/mcdc/", "src/lib/nogc_sync_mut/mcdc/",
                 "src/lib/nogc_sync_mut/test_runner/", "src/app/test_runner/"]:
             if path.starts_with(owner):
                 measured = false
         if measured:
             paths.push(path)
     if paths.len() == 0: MCDC_NOTHING_DECLARED else: paths.join(",")
+
+pub fn native_test_mcdc_measures_v1(include_csv: text, covers: [text]) -> bool:
+    """False when the spec declares nothing and the caller chose no scope.
+
+    Such a spec must run without the recorder. With it, the empty manifest
+    counts as invalid evidence and fails the run instead of `NO EVIDENCE`."""
+    include_csv != "" or native_test_mcdc_scope_v1(covers) != MCDC_NOTHING_DECLARED
 
 fn native_test_shared_artifact_path_v1(temp_dir: text, spec: text, source_digest: text,
         backend: text, producer: text, roots: [text], library_mode: text = "",
