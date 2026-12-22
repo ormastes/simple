@@ -10,19 +10,20 @@ extern tcuvidParseVideoData cuvidParseVideoData;
 extern tcuvidCreateDecoder cuvidCreateDecoder;
 extern tcuvidDestroyDecoder cuvidDestroyDecoder;
 extern tcuvidDecodePicture cuvidDecodePicture;
+extern tcuvidGetDecodeStatus cuvidGetDecodeStatus;
 extern tcuvidMapVideoFrame64 cuvidMapVideoFrame64;
 extern tcuvidUnmapVideoFrame64 cuvidUnmapVideoFrame64;
 
 struct job {
     CUvideodecoder decoder;
-    unsigned width, height, frames;
+    unsigned width, height, frames, pictures;
     unsigned char *out;
     int failed;
 };
 
 static int CUDAAPI sequence(void *user, CUVIDEOFORMAT *f) {
     struct job *j = user;
-    if (j->decoder || f->codec != cudaVideoCodec_H264 || !f->progressive_sequence ||
+    if (j->failed || j->decoder || f->codec != cudaVideoCodec_H264 || !f->progressive_sequence ||
         f->bit_depth_luma_minus8 || f->bit_depth_chroma_minus8 ||
         f->chroma_format != cudaVideoChromaFormat_420 ||
         f->coded_width != j->width || f->coded_height != j->height ||
@@ -46,7 +47,7 @@ static int CUDAAPI sequence(void *user, CUVIDEOFORMAT *f) {
 
 static int CUDAAPI picture(void *user, CUVIDPICPARAMS *params) {
     struct job *j = user;
-    if (!j->decoder || cuvidDecodePicture(j->decoder, params) != CUDA_SUCCESS) j->failed = 1;
+    if (j->failed || !j->decoder || j->pictures++ || cuvidDecodePicture(j->decoder, params) != CUDA_SUCCESS) j->failed = 1;
     return !j->failed;
 }
 
@@ -69,7 +70,9 @@ static int CUDAAPI display(void *user, CUVIDPARSERDISPINFO *info) {
     copy.dstHost = j->out;
     copy.dstPitch = copy.WidthInBytes = j->width;
     copy.Height = j->height + j->height / 2;
-    if (cuMemcpy2D(&copy) != CUDA_SUCCESS) j->failed = 1;
+    CUVIDGETDECODESTATUS status = {0};
+    if (cuvidGetDecodeStatus(j->decoder, info->picture_index, &status) != CUDA_SUCCESS ||
+        status.decodeStatus != cuvidDecodeStatus_Success || cuMemcpy2D(&copy) != CUDA_SUCCESS) j->failed = 1;
     if (cuvidUnmapVideoFrame64(j->decoder, address) != CUDA_SUCCESS) j->failed = 1;
     return !j->failed;
 }
@@ -87,10 +90,14 @@ int64_t simple_nvdec_avc_nv12(const void *bytes, int64_t size, int64_t width,
     if (r) return -10000 - (int64_t)r;
     r = cuDeviceGet(&dev, 0);
     if (r) return -20000 - (int64_t)r;
-    r = cuDevicePrimaryCtxRetain(&ctx, dev);
+    /* cuCtxCreate pushes the exclusively owned context on this thread. */
+#if CUDA_VERSION >= 13000
+    r = cuCtxCreate(&ctx, NULL, CU_CTX_SCHED_BLOCKING_SYNC, dev);
+#else
+    r = cuCtxCreate(&ctx, CU_CTX_SCHED_BLOCKING_SYNC, dev);
+#endif
     if (r) return -30000 - (int64_t)r;
     struct job j = {.width = width, .height = height, .out = output};
-    int pushed = cuCtxPushCurrent(ctx) == CUDA_SUCCESS;
     int ok = 0;
     CUVIDPARSERPARAMS p = {0};
     CUvideoparser parser;
@@ -100,7 +107,7 @@ int64_t simple_nvdec_avc_nv12(const void *bytes, int64_t size, int64_t width,
     p.pfnSequenceCallback = sequence;
     p.pfnDecodePicture = picture;
     p.pfnDisplayPicture = display;
-    if (pushed && cuvidCreateVideoParser(&parser, &p) == CUDA_SUCCESS) {
+    if (cuvidCreateVideoParser(&parser, &p) == CUDA_SUCCESS) {
         CUVIDSOURCEDATAPACKET pkt = {0};
         pkt.payload = bytes;
         pkt.payload_size = size;
@@ -111,7 +118,7 @@ int64_t simple_nvdec_avc_nv12(const void *bytes, int64_t size, int64_t width,
         if (cuvidDestroyVideoParser(parser)) ok = 0;
     }
     if (j.decoder && cuvidDestroyDecoder(j.decoder)) ok = 0;
-    if (pushed && cuCtxPopCurrent(&popped)) ok = 0;
-    if (cuDevicePrimaryCtxRelease(dev)) ok = 0;
+    if (cuCtxPopCurrent(&popped) || popped != ctx) ok = 0;
+    if (cuCtxDestroy(ctx)) ok = 0;
     return ok ? 0 : -3;
 }
