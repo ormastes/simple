@@ -1,0 +1,277 @@
+# Corner coverage of a rounded rect at its page position, as Chromium's CPU
+# raster gives it: one formula for a filled box, a rounded clip, the hole of an
+# inset shadow and a backdrop mask, and one for a border of 1 device px.
+#
+# The position matters: Skia keeps curve points in f32 page coordinates, so the
+# four corners of one box are neither equal nor mirror images of each other.
+# Fill: the box is one closed path (Skia's conic corners as quads) and goes
+# through the analytic walk of sfnt_glyf. Only the corner rows and columns are
+# walked, so the cost follows the radii, not the box.
+#
+# A leaf module without sin, cos or sqrt calls: SimpleOS has no libm. Boxes
+# that straddle a 256 px raster tile edge are not chopped there.
+use std.common.encoding.sfnt_glyf.{sfnt_aaa_fill_clipped_coverage}
+use std.gc_async_mut.gpu.engine2d.draw_ir_box_effects_cpu.{_e2d_sf}
+use std.nogc_sync_mut.sffi.host_heap.{heap_release_sole_array}
+
+fn _rc_max(a: i32, b: i32) -> i32:
+    if a > b: a else: b
+
+fn _rc_min(a: i32, b: i32) -> i32:
+    if a < b: a else: b
+
+# Weights of a quarter-circle conic after 0, 1, 2 .. halvings, as Skia gets
+# them: each from the one before in f32.
+val _RC_CONIC_W: [f64] = [0.7071067690849304, 0.9238795638084412, 0.9807853102684021, 0.9951847195625305, 0.9987954497337341, 0.9996988177299500]
+
+# Halvings Skia's edge builder gives a corner conic (computeQuadPOW2, 1/4 px),
+# on squared errors.
+fn _rc_conic_level(rx: f64, ry: f64) -> i32:
+    var err = 0.0018398282 * (rx * rx + ry * ry)
+    var level = 0
+    while err > 0.0625 and level < 5:
+        err = err * 0.0625
+        level = level + 1
+    level
+
+fn _rc_between(a: f64, b: f64, c: f64) -> bool:
+    (a - b) * (c - b) <= 0.0
+
+# Conic p = [x0, y0, x1, y1, x2, y2] as quads: 4 values [control, end] each.
+# SkConic::chopIntoQuadsPOW2 in f32, clamped so that y stays monotonic.
+fn _rc_conic_quads(p: [f64], depth: i32, level: i32) -> [f64]:
+    if depth >= level:
+        return [p[2], p[3], p[4], p[5]]
+    val w = _RC_CONIC_W[depth]
+    val scale = _e2d_sf(1.0 / _e2d_sf(1.0 + w))
+    val wx = _e2d_sf(w * p[2])
+    val wy = _e2d_sf(w * p[3])
+    val mx = _e2d_sf(_e2d_sf(_e2d_sf(_e2d_sf(p[0] + wx + wx) + p[4]) * scale) * 0.5)
+    var my = _e2d_sf(_e2d_sf(_e2d_sf(_e2d_sf(p[1] + wy + wy) + p[5]) * scale) * 0.5)
+    val ax = _e2d_sf(_e2d_sf(p[0] + wx) * scale)
+    var ay = _e2d_sf(_e2d_sf(p[1] + wy) * scale)
+    val bx = _e2d_sf(_e2d_sf(wx + p[4]) * scale)
+    var by = _e2d_sf(_e2d_sf(wy + p[5]) * scale)
+    if _rc_between(p[1], p[3], p[5]):
+        if not _rc_between(p[1], my, p[5]):
+            my = if (my - p[1]).abs() < (my - p[5]).abs(): p[1] else: p[5]
+        if not _rc_between(p[1], ay, my):
+            ay = p[1]
+        if not _rc_between(my, by, p[5]):
+            by = p[5]
+    var out = _rc_conic_quads([p[0], p[1], ax, ay, mx, my], depth + 1, level)
+    for v in _rc_conic_quads([mx, my, bx, by, p[4], p[5]], depth + 1, level):
+        out.push(v)
+    out
+
+# The conic [start, control, end] of corner `i` (TL, TR, BR, BL), clockwise.
+fn _rc_corner(i: i32, l: f64, t: f64, r: f64, b: f64, x: f64, y: f64) -> [f64]:
+    if i == 0:
+        return [l, t + y, l, t, l + x, t]
+    if i == 1:
+        return [r - x, t, r, t, r, t + y]
+    if i == 2:
+        return [r, b - y, r, b, r - x, b]
+    [l + x, b, l, b, l, b - y]
+
+# The straight middle of an axis is left out of the raster grid: [first px moved
+# up, px left out] for the box side lo .. hi with corners of size a and c.
+fn _rc_cut(lo: i32, hi: i32, a: i32, c: i32) -> [i32]:
+    [lo + a + 2, _rc_max(hi - c - lo - a - 4, 0)]
+
+# Page to grid; the grid starts 1 px before the box.
+fn _rc_at(v: i32, lo: i32, cut: [i32]) -> i32:
+    v - lo + 1 - (if v >= cut[0]: cut[1] else: 0)
+
+# Coverage 0..255 of the four corner blocks of the rounded rect
+# box = [x0, y0, x1, y1] (page px): TL, TR, BR, BL one after another, each
+# rx[i] x ry[i] cells, row by row, in its own orientation. The radii must fit
+# the box. Everything of the box outside the blocks is fully covered.
+# @allow(primitive_api): device-px geometry and raw coverage tables
+pub fn engine2d_rrect_corner_coverage(box: [i32], rx: [i32], ry: [i32]) -> [i32]:
+    val cx = _rc_cut(box[0], box[2], _rc_max(rx[0], rx[3]), _rc_max(rx[1], rx[2]))
+    val cy = _rc_cut(box[1], box[3], _rc_max(ry[0], ry[1]), _rc_max(ry[2], ry[3]))
+    val l = box[0].to_f64()
+    val t = box[1].to_f64()
+    val r = box[2].to_f64()
+    val b = box[3].to_f64()
+    var verbs: [i64] = []
+    var px: [f64] = []
+    var py: [f64] = []
+    var i = 0
+    while i < 4:
+        val x = rx[i].to_f64()
+        val y = ry[i].to_f64()
+        val c = _rc_corner(i, l, t, r, b, x, y)
+        verbs.push(if i == 0: 0 else: 1)
+        px.push(c[0])
+        py.push(c[1])
+        if rx[i] > 0 and ry[i] > 0:
+            val q = _rc_conic_quads(c, 0, _rc_conic_level(x, y))
+            var k = 0
+            while k + 3 < q.len():
+                verbs.push(2)
+                px.push(q[k])
+                py.push(q[k + 1])
+                px.push(q[k + 2])
+                py.push(q[k + 3])
+                k = k + 4
+        i = i + 1
+    var xs: [f64] = []
+    for v in px:
+        xs.push(v - (box[0] - 1 + (if v >= cx[0].to_f64(): cx[1] else: 0)).to_f64())
+    var ys: [f64] = []
+    for v in py:
+        ys.push(v - (box[1] - 1 + (if v >= cy[0].to_f64(): cy[1] else: 0)).to_f64())
+    val w = box[2] - box[0]
+    val h = box[3] - box[1]
+    val gw: i64 = _rc_at(box[2], box[0], cx) as i64
+    val gh: i64 = _rc_at(box[3], box[1], cy) as i64
+    val clip: [i64] = [1, 1, gw, gh]
+    # Skia's choices for the whole path: the mask blitter for a small shape, and
+    # no crossing tests when it has more than two points per row.
+    val mask = w <= 32 and (w + 3) / 4 * 4 * h <= 1024
+    val grid = sfnt_aaa_fill_clipped_coverage(verbs, xs, ys, gw, gh, mask, true, h * 2 < 17, clip)
+    var out: [i32] = []
+    i = 0
+    while i < 4:
+        val x0 = if i == 1 or i == 2: box[2] - rx[i] else: box[0]
+        val y0 = if i >= 2: box[3] - ry[i] else: box[1]
+        var y = y0
+        while y < y0 + ry[i]:
+            val row: i64 = (_rc_at(y, box[1], cy) as i64) * gw
+            var x = x0
+            while x < x0 + rx[i]:
+                out.push(grid[row + (_rc_at(x, box[0], cx) as i64)] as i32)
+                x = x + 1
+            y = y + 1
+        i = i + 1
+    unsafe(capabilities: [ffi]):
+        heap_release_sole_array(grid)
+    out
+
+# One pixel of a hairline block: what is left uncovered is multiplied down.
+fn _rc_hair_put(mut left: [i32], w: i64, h: i64, x: i64, y: i64, a: i64):
+    if a > 0 and x >= 0 and y >= 0 and x < w and y < h:
+        val at = y * w + x
+        left[at] = ((left[at] as i64) * (255 - a) / 255) as i32
+
+# One antialiased hairline segment (SkScan_Antihair), ends in 26.6 page
+# coordinates, into the block of w x h px whose top-left page px is (ox, oy).
+fn _rc_hair_line(mut left: [i32], w: i64, h: i64, ox: i64, oy: i64, ax: i64, ay: i64, bx: i64, by: i64):
+    val flat = (bx - ax).abs() > (by - ay).abs()
+    # u runs along the line, v across it.
+    var u0 = if flat: ax else: ay
+    var v0 = if flat: ay else: ax
+    var u1 = if flat: bx else: by
+    var v1 = if flat: by else: bx
+    if u0 == u1 and v0 == v1:
+        return
+    if u0 > u1:
+        val tu = u0
+        u0 = u1
+        u1 = tu
+        val tv = v0
+        v0 = v1
+        v1 = tv
+    val first = u0 >> 6
+    val stop = (u1 + 63) >> 6
+    var fv = v0 << 10
+    var slope: i64 = 0
+    if v0 != v1:
+        slope = ((v1 - v0) << 16) / (u1 - u0)
+        fv = fv + ((slope * (32 - (u0 & 63)) + 32) >> 6)
+    val single = stop - first == 1
+    var u = first
+    while u < stop:
+        var part: i64 = 64
+        if u == first:
+            part = if single: u1 - u0 else: 64 - (u0 & 63)
+        elif u == stop - 1 and (u1 & 63) > 0:
+            part = u1 & 63
+        val f = fv + 32768
+        val low = f >> 16
+        val a = (f >> 8) & 255
+        val a_low = if part >= 64: a else: (a * part) >> 6
+        val a_up = if part >= 64: 255 - a else: ((255 - a) * part) >> 6
+        if flat:
+            _rc_hair_put(left, w, h, u - ox, low - 1 - oy, a_up)
+            _rc_hair_put(left, w, h, u - ox, low - oy, a_low)
+        else:
+            _rc_hair_put(left, w, h, low - 1 - ox, u - oy, a_up)
+            _rc_hair_put(left, w, h, low - ox, u - oy, a_low)
+        fv = fv + slope
+        u = u + 1
+
+fn _rc_ceil(v: f64) -> i64:
+    val t = v.to_i64()
+    if t.to_f64() < v: t + 1 else: t
+
+fn _rc_fixed6(v: f64) -> i64:
+    val s = v * 64.0
+    s.to_i64()
+
+# Quad p = [x0, y0, x1, y1, x2, y2] as 2^level lines (hair_quad), the level
+# from the control point's distance to the middle of the chord.
+fn _rc_hair_quad(mut left: [i32], w: i64, h: i64, ox: i64, oy: i64, p: [f64]):
+    val hx = (p[0] + p[4]) * 0.5 - p[2]
+    val hy = (p[1] + p[5]) * 0.5 - p[3]
+    val dx = _rc_ceil(hx.abs())
+    val dy = _rc_ceil(hy.abs())
+    var d = if dx > dy: dx + (dy >> 1) else: dy + (dx >> 1)
+    var bits: i64 = 0
+    while d > 0:
+        bits = bits + 1
+        d = d >> 1
+    var level = (bits + 1) >> 1
+    if level > 5:
+        level = 5
+    val lines: i64 = 1 << level
+    var px = _rc_fixed6(p[0])
+    var py = _rc_fixed6(p[1])
+    var i: i64 = 1
+    while i <= lines:
+        val t = i.to_f64() / lines.to_f64()
+        val m = 1.0 - t
+        val x = m * m * p[0] + 2.0 * m * t * p[2] + t * t * p[4]
+        val y = m * m * p[1] + 2.0 * m * t * p[3] + t * t * p[5]
+        val qx = if i == lines: _rc_fixed6(p[4]) else: _rc_fixed6(x)
+        val qy = if i == lines: _rc_fixed6(p[5]) else: _rc_fixed6(y)
+        _rc_hair_line(left, w, h, ox, oy, px, py, qx, qy)
+        px = qx
+        py = qy
+        i = i + 1
+
+# Coverage 0..255 of the four corner blocks of a border of 1 device px on the
+# rounded rect box = [x0, y0, x1, y1] (page px), laid out as in
+# engine2d_rrect_corner_coverage; radii[i] x radii[i] cells each. Chromium
+# strokes the centre line, half a pixel inside the box, as a hairline.
+# @allow(primitive_api): device-px geometry and raw coverage tables
+pub fn engine2d_rrect_hairline_coverage(box: [i32], radii: [i32]) -> [i32]:
+    val l = box[0].to_f64() + 0.5
+    val t = box[1].to_f64() + 0.5
+    val r = box[2].to_f64() - 0.5
+    val b = box[3].to_f64() - 0.5
+    var out: [i32] = []
+    var i = 0
+    while i < 4:
+        val n = radii[i]
+        if n > 0:
+            val x0 = if i == 1 or i == 2: box[2] - n else: box[0]
+            val y0 = if i >= 2: box[3] - n else: box[1]
+            val q = n.to_f64() - 0.5
+            val c = _rc_corner(i, l, t, r, b, q, q)
+            var sx = c[0]
+            var sy = c[1]
+            val quads = _rc_conic_quads(c, 0, _rc_conic_level(q, q))
+            var left: [i32] = [255; n * n]
+            var k = 0
+            while k + 3 < quads.len():
+                _rc_hair_quad(left, n as i64, n as i64, x0 as i64, y0 as i64, [sx, sy, quads[k], quads[k + 1], quads[k + 2], quads[k + 3]])
+                sx = quads[k + 2]
+                sy = quads[k + 3]
+                k = k + 4
+            for v in left:
+                out.push(255 - v)
+        i = i + 1
+    out
