@@ -5,8 +5,12 @@
 # modes. When allowed_hosts is set, only those hosts are permitted.
 #
 # Blocked by default:
-#   IPv4: 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 127.0.0.0/8, 169.254.0.0/16
-#   IPv6: ::1, fd00::/8, fe80::/10
+#   IPv4: 0.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 127.0.0.0/8, 169.254.0.0/16
+#   IPv6: ::, ::1, fc00::/7, fe80::/10, and IPv4-mapped or -compatible forms of the above
+#   Hosts that clients may read as another address: numeric IPv4 spellings such as
+#   2130706433 or 0x7f.1, and non-ASCII names (use the punycode form).
+
+use std.common.net.addr.{Ipv4Addr, Ipv6Addr, ipv6_addr_embedded_ipv4, ipv6_addr_is_unique_local}
 
 # URL validator with configurable scheme allowlist and host blocking.
 class UrlValidator:
@@ -64,6 +68,9 @@ class UrlValidator:
         if (host ?? "") == "":
             return Err("no usable host in URL")
         if val h = host:
+            if not _host_is_unambiguous(h):
+                return Err("ambiguous host: {h}")
+
             # Check blocked hosts
             if self._is_blocked_host(h):
                 return Err("blocked host: {h}")
@@ -78,10 +85,17 @@ class UrlValidator:
 
             # Check allowlist (if configured)
             if self.allowed_hosts.len() > 0:
-                if not self.allowed_hosts.contains(h):
+                if not self._is_allowed_host(h):
                     return Err("host not in allowlist: {h}")
 
         Ok(())
+
+    # Internal: check if a host is in the allowlist.
+    fn _is_allowed_host(host: text) -> bool:
+        for allowed in self.allowed_hosts:
+            if host == allowed.lower():
+                return true
+        false
 
     # Internal: check if a host is in the blocked list.
     fn _is_blocked_host(host: text) -> bool:
@@ -93,8 +107,8 @@ class UrlValidator:
 
 # Check whether a host string is a private IP address.
 #
-# Covers: 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 127.0.0.0/8,
-#        169.254.0.0/16, fd00::/8, fe80::/10, ::1
+# Only address literals count: `10.example.com` and `fdroid.example` are names.
+# The ranges are listed at the top of this file.
 fn is_private_ip(host: text) -> bool:
     """
     Detects private/reserved IP addresses.
@@ -106,40 +120,19 @@ fn is_private_ip(host: text) -> bool:
         expect(is_private_ip("8.8.8.8")).to_equal(false)
         expect(is_private_ip("::1")).to_equal(true)
     """
-    val lower = host.lower()
-
-    # IPv6 private ranges
-    if lower == "::1" or lower == "[::1]":
-        return true
-    if lower.starts_with("fd") or lower.starts_with("[fd"):
-        return true
-    if lower.starts_with("fe80") or lower.starts_with("[fe80"):
-        return true
-
-    # IPv4 private ranges
-    if host.starts_with("10."):
-        return true
-    if host.starts_with("127."):
-        return true
-    if host.starts_with("169.254."):
-        return true
-    if host.starts_with("192.168."):
-        return true
-
-    # 172.16.0.0/12 = 172.16.x.x through 172.31.x.x
-    if host.starts_with("172."):
-        val parts = host.split(".")
-        if parts.len() >= 2:
-            val second_octet = _parse_int(parts[1])
-            if val octet = second_octet:
-                if octet >= 16 and octet <= 31:
-                    return true
-
-    # 0.0.0.0
-    if host == "0.0.0.0":
-        return true
-
-    false
+    if val v4 = _host_ipv4(host):
+        val first = v4.octets[0].to_i64()
+        val second = v4.octets[1].to_i64()
+        if first == 0 or first == 10 or first == 127:
+            return true
+        if first == 172:
+            return second >= 16 and second <= 31
+        return (first == 192 and second == 168) or (first == 169 and second == 254)
+    match Ipv6Addr.parse(_bare_host(host)):
+        case Ok(v6):
+            val link_local = v6.octets[0] == 254u8 and v6.octets[1] >= 128u8 and v6.octets[1] <= 191u8
+            link_local or ipv6_addr_is_unique_local(v6)
+        case Err(_): false
 
 # Check whether a host string refers to localhost.
 fn is_localhost(host: text) -> bool:
@@ -151,13 +144,10 @@ fn is_localhost(host: text) -> bool:
         expect(is_localhost("127.0.0.1")).to_equal(true)
         expect(is_localhost("example.com")).to_equal(false)
     """
-    val lower = host.lower()
-    lower == "localhost" or
-        lower == "127.0.0.1" or
-        lower == "::1" or
-        lower == "[::1]" or
-        lower == "0.0.0.0" or
-        lower.ends_with(".localhost")
+    if val v4 = _host_ipv4(host):
+        return v4.octets[0] == 127u8 or v4.octets[0] == 0u8
+    val name = _bare_host(host)
+    name == "localhost" or name.ends_with(".localhost")
 
 # Convenience: validate a URL with default settings.
 fn validate_url(url: text) -> Result<(), text>:
@@ -179,6 +169,46 @@ fn is_safe_url(url: text) -> bool:
 # Internal helpers
 # ---------------------------------------------------------------------------
 
+# Lower-case host without IPv6 brackets or the root dot of `localhost.`.
+fn _bare_host(host: text) -> text:
+    val bare = host.lower().replace("[", "").replace("]", "")
+    if bare.ends_with("."): bare.slice(0, bare.byte_len() - 1) else: bare
+
+# The IPv4 address a literal stands for, embedded IPv6 forms included.
+fn _host_ipv4(host: text) -> Ipv4Addr?:
+    val bare = _bare_host(host)
+    if bare.contains(":"):
+        return match Ipv6Addr.parse(bare):
+            case Ok(v6): ipv6_addr_embedded_ipv4(v6)
+            case Err(_): None
+    match Ipv4Addr.parse(bare):
+        case Ok(v4): Some(v4)
+        case Err(_): None
+
+# False when clients may resolve the host to something else than it spells. As
+# in the WHATWG URL rules, a last label that is a decimal, octal or hex number
+# makes the host an IPv4 address; only the plain dotted form is accepted here.
+fn _host_is_unambiguous(host: text) -> bool:
+    for i in 0..host.byte_len():
+        val b = host.byte_at(i) as i64
+        if b <= 32 or b >= 127:
+            return false
+    if host.starts_with("["):
+        return Ipv6Addr.parse(_bare_host(host)).is_ok()
+    val labels = host.split(".")
+    if labels.contains(""):
+        return false
+    not _is_ipv4_number(labels[labels.len() - 1]) or Ipv4Addr.parse(host).is_ok()
+
+fn _is_ipv4_number(label: text) -> bool:
+    val hex = label.starts_with("0x")
+    val digits = if hex: label.slice(2, label.byte_len()) else: label
+    val allowed = if hex: "0123456789abcdef" else: "0123456789"
+    for c in digits.chars():
+        if not allowed.contains("{c}"):
+            return false
+    true
+
 # Extract the scheme from a URL (e.g., "https" from "https://example.com").
 fn _extract_scheme(url: text) -> text?:
     if url.contains("://"):
@@ -193,7 +223,8 @@ fn _extract_scheme(url: text) -> text?:
             return parts[0]
     nil
 
-# Extract the host from a URL (e.g., "example.com" from "https://example.com/path").
+# Extract the host from a URL (e.g., "example.com" from "https://Example.com./path"):
+# lower case and without a trailing root dot. IPv6 literals keep their brackets.
 #
 # Security: strips userinfo (user@) prefix to prevent credential-smuggling attacks
 # like http://evil.com@trusted.com where the actual host is trusted.com.
@@ -215,22 +246,12 @@ fn _extract_host(url: text) -> text?:
                 val at_parts = host.split("@")
                 host = at_parts[at_parts.len() - 1]
             if host.starts_with("["):
-                return host.split("]")[0] + "]"
+                return host.split("]")[0].lower() + "]"
             if host.contains(":"):
                 host = host.split(":")[0]
             # Reject percent-encoded characters in the host — these are not valid
             # hostnames and are used to bypass IP-range checks (e.g. 127%2e0%2e0%2e1).
             if host.contains("%"):
                 return None
-            return host
+            return _bare_host(host)
     nil
-
-# Parse a string to an integer. Returns nil on failure.
-fn _parse_int(s: text) -> i64?:
-    var result: i64 = 0
-    for c in s.chars():
-        if c >= '0' and c <= '9':
-            result = result * 10 + (c.to_i64() - '0'.to_i64())
-        else:
-            return None
-    result
