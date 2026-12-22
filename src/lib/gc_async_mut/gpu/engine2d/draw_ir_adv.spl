@@ -47,7 +47,7 @@ use std.gc_async_mut.gpu.engine2d.backend.{Engine2DReadback, engine2d_readback, 
 use std.gc_async_mut.text_layout.font_renderer.{FontRenderBatch}
 use std.nogc_sync_mut.text_layout.font_advance_layout.{font_advances_codepoint_arity}
 use std.nogc_sync_mut.text_layout.font_types.{FONT_RENDER_MAX_SIZE_PX}
-use std.nogc_sync_mut.sffi.host_heap.{heap_release_sole_u32_array}
+use std.nogc_sync_mut.sffi.host_heap.{heap_release_sole_array, heap_release_sole_u32_array}
 use std.common.encoding.utf8.{text_codepoints, char_from_codepoint}
 use std.gc_async_mut.gpu.engine2d.draw_ir_glass_material.{
     Engine2dGlassExecutionResult,
@@ -2858,7 +2858,7 @@ fn _engine2d_draw_ir_plain_fill(command: DrawIrCommand) -> bool:
         return false
     not (command.fractional_geometry.is_some() or draw_ir_command_has_unsupported_v4_state(command))
 
-fn _engine2d_draw_ir_exact_plain_bounds(
+pub fn _engine2d_draw_ir_exact_plain_bounds(
     command: DrawIrCommand, offset_x: i32, offset_y: i32,
     active_clip: DrawIrRect, viewport_w: i32, viewport_h: i32
 ) -> DrawIrRect:
@@ -2881,7 +2881,7 @@ fn _engine2d_draw_ir_exact_plain_bounds(
     bounds
 
 fn _engine2d_draw_ir_prove_rect_covered_slice(
-    commands: [DrawIrCommand], tile_items: [i32], use_indices: bool,
+    commands: [DrawIrCommand], tile_items: [i32],
     start_index: i64, end_index: i64, target: DrawIrRect,
     offset_x: i32, offset_y: i32, active_clip: DrawIrRect,
     viewport_w: i32, viewport_h: i32, budget: i32
@@ -2894,14 +2894,19 @@ fn _engine2d_draw_ir_prove_rect_covered_slice(
             covered: false, remaining: 0, overflowed: true)
     var index = start_index
     while index < end_index:
-        val command = if use_indices:
-            commands[tile_items[index]]
-        else:
-            commands[index]
+        val command = commands[tile_items[index]]
         if command.? == None:
             index += 1
             continue
-        if ((command.color >> 24) & 0xFFu32) == 0xFFu32:
+        # Plain numbers first: the exact bounds lie inside this rectangle, and
+        # most commands of a page miss the target.
+        val command_x = offset_x.to_i64() + command.x.to_i64()
+        val command_y = offset_y.to_i64() + command.y.to_i64()
+        if (((command.color >> 24) & 0xFFu32) == 0xFFu32 and
+            command_x < target.x.to_i64() + target.width.to_i64() and
+            command_y < target.y.to_i64() + target.height.to_i64() and
+            command_x + command.width.to_i64() > target.x.to_i64() and
+            command_y + command.height.to_i64() > target.y.to_i64()):
             val occluder = _engine2d_draw_ir_exact_plain_bounds(
                 command, offset_x, offset_y, active_clip,
                 viewport_w, viewport_h)
@@ -2925,28 +2930,28 @@ fn _engine2d_draw_ir_prove_rect_covered_slice(
                         ix1, intersection.y, target_x1 - ix1,
                         intersection.height)
                     val top_proof = _engine2d_draw_ir_prove_rect_covered_slice(
-                        commands, tile_items, use_indices, index + 1, end_index,
+                        commands, tile_items, index + 1, end_index,
                         top, offset_x, offset_y, active_clip,
                         viewport_w, viewport_h, remaining)
                     if not top_proof.covered:
                         return top_proof
                     remaining = top_proof.remaining
                     val bottom_proof = _engine2d_draw_ir_prove_rect_covered_slice(
-                        commands, tile_items, use_indices, index + 1, end_index,
+                        commands, tile_items, index + 1, end_index,
                         bottom, offset_x, offset_y, active_clip,
                         viewport_w, viewport_h, remaining)
                     if not bottom_proof.covered:
                         return bottom_proof
                     remaining = bottom_proof.remaining
                     val left_proof = _engine2d_draw_ir_prove_rect_covered_slice(
-                        commands, tile_items, use_indices, index + 1, end_index,
+                        commands, tile_items, index + 1, end_index,
                         left, offset_x, offset_y, active_clip,
                         viewport_w, viewport_h, remaining)
                     if not left_proof.covered:
                         return left_proof
                     remaining = left_proof.remaining
                     val right_proof = _engine2d_draw_ir_prove_rect_covered_slice(
-                        commands, tile_items, use_indices, index + 1, end_index,
+                        commands, tile_items, index + 1, end_index,
                         right, offset_x, offset_y, active_clip,
                         viewport_w, viewport_h, remaining)
                     if not right_proof.covered:
@@ -2958,23 +2963,35 @@ fn _engine2d_draw_ir_prove_rect_covered_slice(
     Engine2dOcclusionProof(
         covered: false, remaining: budget, overflowed: false)
 
-fn _engine2d_draw_ir_prove_rect_covered(
-    commands: [DrawIrCommand], start_index: i64, target: DrawIrRect,
-    offset_x: i32, offset_y: i32, active_clip: DrawIrRect,
-    viewport_w: i32, viewport_h: i32, budget: i32
-) -> Engine2dOcclusionProof:
-    _engine2d_draw_ir_prove_rect_covered_slice(
-        commands, [], false, start_index, commands.len(), target,
-        offset_x, offset_y, active_clip, viewport_w, viewport_h, budget)
+# Only an opaque plain fill can hide a command. Listing them once keeps the
+# proofs from testing every command again for every fill.
+pub fn _engine2d_draw_ir_occluders(commands: [DrawIrCommand]) -> [i32]:
+    var occluders: [i32] = []
+    var index: i32 = 0
+    for command in commands:
+        if (_engine2d_draw_ir_plain_fill(command) and
+            ((command.color >> 24) & 0xFFu32) == 0xFFu32):
+            occluders.push(index)
+        index = index + 1
+    occluders
 
-fn _engine2d_draw_ir_prove_rect_covered_indexed(
+# The first listed fill painted after `command_index`; earlier ones lie below.
+pub fn _engine2d_draw_ir_next_occluder(
+    occluders: [i32], from_position: i64, command_index: i64
+) -> i64:
+    var position = from_position
+    while position < occluders.len() and occluders[position].to_i64() <= command_index:
+        position = position + 1
+    position
+
+pub fn _engine2d_draw_ir_prove_rect_covered_indexed(
     commands: [DrawIrCommand], tile_items: [i32],
     start_index: i64, end_index: i64, target: DrawIrRect,
     offset_x: i32, offset_y: i32, active_clip: DrawIrRect,
     viewport_w: i32, viewport_h: i32, budget: i32
 ) -> Engine2dOcclusionProof:
     _engine2d_draw_ir_prove_rect_covered_slice(
-        commands, tile_items, true, start_index, end_index, target,
+        commands, tile_items, start_index, end_index, target,
         offset_x, offset_y, active_clip, viewport_w, viewport_h, budget)
 
 fn _engine2d_draw_ir_command_geometry(command: DrawIrCommand,
@@ -3932,9 +3949,16 @@ fn _engine2d_draw_ir_render_command_plan(engine: Engine2D, command_plan: Engine2
     var eng = engine
     eng.set_lcd_text(lcd_enabled)
     var state = _Engine2dDrawIrLoopState.create(eng, css_background_pixel_work_budget)
+    val occluders: [i32] = if prove_occlusion:
+        _engine2d_draw_ir_occluders(command_plan.commands)
+    else:
+        []
+    var next_occluder: i64 = 0
     var command_index: i64 = 0
     for command in command_plan.commands:
         val current_index = command_index
+        next_occluder = _engine2d_draw_ir_next_occluder(
+            occluders, next_occluder, current_index)
         val command_weight = if command_plan.logical_weights.len() == 0:
             1
         else:
@@ -3946,8 +3970,9 @@ fn _engine2d_draw_ir_render_command_plan(engine: Engine2D, command_plan: Engine2
             command, offset_x, offset_y, active_clip,
             state.surface_fb_w, state.surface_fb_h)
         if prove_occlusion and exact_bounds.present:
-            val proof = _engine2d_draw_ir_prove_rect_covered(
-                command_plan.commands, current_index + 1, exact_bounds,
+            val proof = _engine2d_draw_ir_prove_rect_covered_indexed(
+                command_plan.commands, occluders, next_occluder,
+                occluders.len(), exact_bounds,
                 offset_x, offset_y, active_clip,
                 state.surface_fb_w, state.surface_fb_h,
                 ENGINE2D_DRAW_IR_OCCLUSION_PROOF_BUDGET)
@@ -3958,6 +3983,7 @@ fn _engine2d_draw_ir_render_command_plan(engine: Engine2D, command_plan: Engine2
         state.execute_valid_command(
             command, command_weight, offset_x, offset_y, images,
             blend_images, metal_device_glass_required, active_clip, lcd_enabled)
+    heap_release_sole_array(occluders)
     state.to_outcome()
 
 fn _engine2d_draw_ir_find_full_tile_barrier(
