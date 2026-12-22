@@ -538,7 +538,7 @@ use std.nogc_sync_mut.text_layout.font_vector_data.{vf_glyph_commands, vf_glyph_
 use std.nogc_sync_mut.text_layout.font_advance_layout.{font_batch_apply_advances, font_batch_center_marks, font_text_has_cluster_extend}
 use std.nogc_sync_mut.io.font_sffi.{font_face_ascent, free_font, font_face_identity, font_face_is_live, load_font}
 use std.nogc_sync_mut.sffi.io.{file_read_bytes, file_exists, file_size}
-use std.nogc_sync_mut.io.env_ops.{env_get}
+use std.nogc_sync_mut.io.env_ops.{env_get, host_is_simpleos}
 use std.nogc_sync_mut.io.time_ops.{time_now_micros}
 # Glyph iteration is by CODEPOINT. `text.len()` is a UTF-8 BYTE count while
 # `char_code_at(i)` is CODEPOINT indexed, so `while ci < content.len()` walked
@@ -1605,6 +1605,22 @@ class GlyphCache:
 # Keep `VULKAN_FONT_ATLAS_MIRROR_MAX` at least this large: an owner the
 # producer still holds but the consumer has dropped repacks in full too.
 pub val FONT_ATLAS_PARK_MAX: i64 = 11
+
+# SimpleOS runs on a bump heap that never frees, and every parked owner keeps a
+# full 8 MiB atlas (FONT_ATLAS_WIDTH * FONT_ATLAS_HEIGHT u32 slots), so 11 parks
+# + 1 active cost up to 96 MiB of the 512 MiB x86_64 heap
+# (simpleos_x86_64_font_atlas_park_8mib_per_owner_2026-12-22). Keep only a few
+# there; an evicted owner re-rasterises on return. Eviction only drops the
+# park's reference: a staged FontRenderBatch that still holds that atlas keeps
+# it alive, nothing is freed or zeroed in place.
+pub val FONT_ATLAS_PARK_MAX_BUMP_HEAP: i64 = 2
+
+# reason: a park count, the same i64 as FONT_ATLAS_PARK_MAX
+# @allow(primitive_api)
+pub fn font_atlas_park_max() -> i64:
+    if host_is_simpleos():
+        return FONT_ATLAS_PARK_MAX_BUMP_HEAP
+    FONT_ATLAS_PARK_MAX
 
 class FontAtlasPark:
     key: text
@@ -4201,7 +4217,8 @@ class FontRenderer:
                 if park.key != outgoing_key:
                     kept = kept.push(park)
             # Index 0 is least recently used; drop from the front when full.
-            while kept.len() >= FONT_ATLAS_PARK_MAX:
+            val park_max = font_atlas_park_max()
+            while kept.len() >= park_max:
                 # The evicted owner's atlas is gone, and its runs with it.
                 self._retain_staged_runs(kept[0].key, kept[0].key, -1, false)
                 var tail: [FontAtlasPark] = []
