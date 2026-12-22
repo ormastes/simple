@@ -1,8 +1,7 @@
 # Compiled lanes: a negative `i32` returned by a libc extern reads as positive
 
-Status: open
-
-Found 2026-12-22. P1 (silent wrong branch), open, Rust seed compiler.
+Found 2026-12-22. P1 (silent wrong branch), fixed in 275b06ea2b7, waiting for a
+landed-seed run.
 
 ```simple
 extern fn close(fd: i32) -> i32
@@ -24,8 +23,11 @@ fn main():
 | returned by a Simple `-> i32` wrapper | ok | wrong | wrong | wrong |
 
 The wrong value is 4294967295. A Simple function returning `i32` is right.
-Same on the seeds built from `e5b03157716`, so it predates this lane's work.
+The table is the state before the fix, the same on the seeds built from `e5b03157716`, so it predates this lane's work.
 Effect: an error check on an `i32` extern may never fire.
 
-Lead, not confirmed: `codegen/instr/calls.rs` zero-extends a narrow extern
-result when the destination register has no known signedness.
+The MIR call now narrows the result to the declared width. On LLVM this also
+needs `seed_llvm_int_narrowing_cast_is_noop_2026-12-22.md`. All four lanes agree.
+
+Spec: `test/01_unit/compiler/jit/seed_i32_extern_return_sign_spec.spl`, 0/2
+before, 2/2 after.
