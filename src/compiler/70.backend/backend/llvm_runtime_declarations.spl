@@ -20,3 +20,15 @@ pub fn llvm_pure_mutex_intrinsic_v1(name: text, ret: text, params: [text]) -> te
     if name == "spl_pure_mutex_unlock_v1" and ret == "void" and params.len() == 1 and params[0] == "i64":
         return "define internal void @spl_pure_mutex_unlock_v1(i64 %address) alwaysinline nounwind willreturn {\n  %ptr = inttoptr i64 %address to ptr\n  store atomic i64 0, ptr %ptr release, align 8\n  ret void\n}"
     ""
+
+# @allow(primitive_api) reason: This emitter returns LLVM text for one integer width and exponent signedness.
+pub fn llvm_int_pow_body_v1(name: text, ty: text, signed_exponent: bool, stop_name: text) -> text:
+    """Module-local `ty ** i64` by squaring, wrapping at the width of `ty`.
+
+    A local body needs no runtime provider, so every target links. A negative
+    exponent calls `stop_name`, which does not return."""
+    val enter = if signed_exponent: "  %negative = icmp slt i64 %exp, 0\n  br i1 %negative, label %stop, label %loop\nstop:\n  call void @{stop_name}()\n  unreachable\n" else: "  br label %loop\n"
+    val head = "define internal {ty} @{name}({ty} %base, i64 %exp) \{\nentry:\n" + enter
+    val phis = "loop:\n  %acc = phi {ty} [ 1, %entry ], [ %next_acc, %body ]\n  %cur = phi {ty} [ %base, %entry ], [ %next_cur, %body ]\n  %left = phi i64 [ %exp, %entry ], [ %half, %body ]\n  %more = icmp ne i64 %left, 0\n  br i1 %more, label %body, label %done\n"
+    val step = "body:\n  %bit = and i64 %left, 1\n  %odd = icmp ne i64 %bit, 0\n  %times = mul {ty} %acc, %cur\n  %next_acc = select i1 %odd, {ty} %times, {ty} %acc\n  %next_cur = mul {ty} %cur, %cur\n  %half = lshr i64 %left, 1\n  br label %loop\n"
+    head + phis + step + "done:\n  ret {ty} %acc\n\}"

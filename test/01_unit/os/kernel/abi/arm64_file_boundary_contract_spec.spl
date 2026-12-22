@@ -43,40 +43,42 @@ describe "ARM64 file syscall boundary":
         expect(_path_text(escaped)).to_equal("/UNGRANTED")
 
         val syscall = file_read("src/os/kernel/ipc/syscall_file.spl")
-        val open_body = syscall.split("fn _handle_file_open")[1].split("fn _handle_file_read")[0]
-        expect(open_body).to_contain("path_resolve(current.id, raw)")
-        expect(open_body).to_contain("check_file_access(")
-        expect(open_body.split("_fs_copy_user_bytes").len()).to_equal(2)
+        val gate_body = syscall.split("fn file_path_authorize_v1")[1].split("fn _handle_file_read")[0]
+        expect(gate_body).to_contain("path_resolve(current.id, raw)")
+        expect(gate_body).to_contain("check_file_access(current, resolved_path, perms)")
+        expect(gate_body.split("_fs_copy_user_bytes").len()).to_equal(2)
 
         val shim = file_read("src/os/kernel/abi/syscall_shim_file.spl")
         expect(shim.contains("user_copyin_bytes")).to_equal(false)
         expect(shim).to_contain("case 30: true")
 
     it "authorizes exact-path open and rename after one kernel copy":
+        val handlers = file_read("src/os/kernel/ipc/syscall_file.spl")
+        val open_body = handlers.split("fn _handle_file_open")[1].split(
+            "fn file_path_authorize_v1")[0]
+        expect(open_body.contains("_fs_copy_user_bytes")).to_equal(false)
+        expect(open_body).to_contain(
+            "file_path_authorize_v1(\n        args.arg0 as u64, args.arg1 as u64, _open_permissions(flags), scheduler, ipc)")
+
+        val rename_body = handlers.split("fn _handle_file_rename")[1].split(
+            "fn _handle_file_rmdir")[0]
+        expect(rename_body.contains("_fs_copy_user_bytes")).to_equal(false)
+        expect(rename_body).to_contain(
+            "args.arg0 as u64, args.arg1 as u64, \"w\", scheduler, ipc)")
+        expect(rename_body).to_contain(
+            "args.arg2 as u64, args.arg3 as u64, \"wc\", scheduler, ipc)")
+
+        val unlink_body = handlers.split("fn _handle_file_unlink")[1].split(
+            "fn _handle_file_rename")[0]
+        expect(unlink_body).to_contain(
+            "args.arg0 as u64, args.arg1 as u64, \"w\", scheduler, ipc)")
+
+    it "leaves the path decision to the handlers, not a blanket dispatcher check":
         val dispatch = file_read("src/os/kernel/ipc/syscall.spl")
         val open_case = dispatch.split("case 30:")[1].split("case 31:")[0]
         val rename_case = dispatch.split("case 44:")[1].split("case 45:")[0]
         expect(open_case.contains("FileRead(path_prefix: \"\")")).to_equal(false)
         expect(rename_case.contains("FileWrite(path_prefix: \"\")")).to_equal(false)
-
-        val handlers = file_read("src/os/kernel/ipc/syscall_file.spl")
-        val open_body = handlers.split("fn _handle_file_open")[1].split(
-            "fn _handle_file_read")[0]
-        expect(open_body.split("_fs_copy_user_bytes").len()).to_equal(2)
-        expect(open_body).to_contain(
-            "sched.current_managed_file_capability_decide_v1(\n            resolved_path, _open_permissions(flags))")
-        expect(open_body).to_contain(
-            "elif not ipc_mgr.cap_manager.check_file_access(")
-
-        val rename_body = handlers.split("fn _handle_file_rename")[1].split(
-            "fn _handle_file_rmdir")[0]
-        expect(rename_body.split("_fs_copy_user_bytes").len()).to_equal(3)
-        expect(rename_body).to_contain(
-            "sched.current_managed_file_capability_decide_v1(\n            old_resolved, \"w\")")
-        expect(rename_body).to_contain(
-            "sched.current_managed_file_capability_decide_v1(\n            new_resolved, \"wc\")")
-        expect(rename_body).to_contain(
-            "elif (not ipc_mgr.cap_manager.check_file_access(")
 
     it "selects the caller fd context before a cross-task close":
         # @req REQ-SSPEC-OS

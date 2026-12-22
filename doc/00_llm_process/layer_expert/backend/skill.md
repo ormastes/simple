@@ -1062,3 +1062,22 @@ symbol-table index it names, never by name alone:
   (verification pending a Stage 2 rebuild). Interim inline: Mach-O
   `_macho_trie_insert` returns the node array; dead-strip marks `live` in the
   caller.
+
+## Bare function names and integer `**` (2026-12-22)
+
+- **`HirModule.functions` holds methods too, under their bare name.** A lookup by
+  a bare name must skip entries with `is_method` or `is_static`; a method is
+  found by receiver (`method_by_key`) or symbol id. The interpreter and the JIT
+  interpreter got this wrong in eight places. Spec:
+  `test/01_unit/compiler/backend/interpreter_free_fn_method_name_collision_spec.spl`.
+  Open: `doc/08_tracking/bug/jit_interpreter_keys_compiled_code_by_bare_name_2026-12-22.md`.
+- **LLVM integer `**` calls a body inside the module**, `simple.ipow.<s|u>.<type>`
+  (`llvm_int_pow_body_v1`). Do not call `__simple_pow`: only the hosted C runtime
+  has it, and it answers 0 for a negative exponent. A new callee in `MirToLlvm`
+  must be entered in `unknown_func_decls`, because the preamble in
+  `llvm_backend.spl` is not used on this path. Spec:
+  `test/01_unit/compiler/backend/llvm_int_pow_local_body_spec.spl`.
+- **Same-width `u8`/`u16`/`u32` operands of `+ - * **` reach every backend narrow.**
+  A backend that calls an `i64` helper must widen them and narrow the answer.
+  The llvm-lib plugin does this in `llvm_lib_int_pow`. Spec:
+  `test/01_unit/compiler/backend/llvm_lib_int_pow_width_spec.spl`.

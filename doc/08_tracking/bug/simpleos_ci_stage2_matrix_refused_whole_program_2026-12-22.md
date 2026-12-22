@@ -54,3 +54,12 @@ of being refused. `platform-wide-rc.yml` should also upload the bootstrap logs o
 
 Related one-worker records: `phase2_windows_one_thread_plan_cannot_run_file_obj_2026-12-16` and
 `phase2_one_thread_mir_admission_frontend_share_2026-12-15`.
+
+## 2026-12-22 Fix Applied (Kept `open` Pending 16 GB CI Verification)
+
+- `scripts/bootstrap/bootstrap-phase-verification.shs`: `unset SIMPLE_BOOTSTRAP_WHOLE_PROGRAM` inside `if [ "$phase" = stage2 ]` (Stage 2 production, sanity probes, Stage 3, and Stage 4 retain caller env; protected `scripts/bootstrap/bootstrap-from-scratch.sh` is left untouched).
+- `scripts/bootstrap/admit-built-stage2-compiler-tests.shs`: `unset SIMPLE_BOOTSTRAP_WHOLE_PROGRAM` inside `admit_plan_build()` right before `bootstrap_tree_rss_whole_build_export`.
+- `scripts/bootstrap/phase-c-backend-commands.shs` and `scripts/bootstrap/lib/tree-rss-policy.shs` predicates left untouched so `bootstrap_phase_c_small_host_single_unit_test.shs` continues to enforce rejection when callers set `SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1`.
+- `.github/workflows/platform-wide-rc.yml`: added `id: pure_simple_bootstrap` to `"Build and deploy admitted pure-Simple host CLI"` and added `"Upload pure-Simple bootstrap failure logs"` (`uses: actions/upload-artifact@v6`, mirroring `.github/workflows/simpleos-build.yml`).
+- Added unit test `test/01_unit/scripts/bootstrap_stage2_matrix_whole_program_test.shs`.
+- Status remains `open` until a real 16 GB CI run proves the Stage 2 matrix passes on the small-host single-unit route.
