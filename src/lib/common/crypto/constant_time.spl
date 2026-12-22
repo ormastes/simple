@@ -4,8 +4,12 @@ use std.common.crypto.types.{crypto_text_to_bytes as text_to_bytes}
 
 # The runtime's optimization barrier. Cranelift cannot fold across an external
 # call, so a value routed through it stays opaque.
-@unsafe(reason: "Constant-time comparison utilities to prevent timing side-channel attacks.; contract: the operation status", capabilities: [ffi])
-extern fn rt_black_box(value: i64) -> i64?
+#
+# The result is `i64`, not `i64?`: the runtime returns a plain integer, and
+# reading that as an optional decodes it as a tagged value. 19, the tagged word
+# for `false`, became 0, and secrets whose differences OR to 19 were "equal".
+@unsafe(reason: "Constant-time comparison utilities to prevent timing side-channel attacks.; contract: total, returns the plain integer it was given, never nil", capabilities: [ffi])
+extern fn rt_black_box(value: i64) -> i64
 
 # Optimization barrier — returns its argument unchanged.
 #
@@ -13,15 +17,29 @@ extern fn rt_black_box(value: i64) -> i64?
 # is the whole point: an XOR-accumulate compare like
 #
 #     while i < n: diff = diff | (a[i] ^ b[i])
-#     black_box(diff) == 0
+#     black_box_is_zero(diff)
 #
 # would otherwise be free to be rewritten into an early-exit branch on
 # `diff != 0`, reintroducing exactly the data-dependent timing the accumulate
 # loop exists to avoid. Wrap the accumulator at the final compare, not inside
 # the loop.
+#
+# Never decide "equal" from `black_box(diff) == 0`: a stubbed barrier that
+# returns 0 would accept every input. Use black_box_is_zero.
 pub fn black_box(value: i64) -> i64:
     unsafe(capabilities: [ffi]):
-        rt_black_box(value) ?? value
+        rt_black_box(value)
+
+# The verdict on `diff == 0` from the barrier's answers for diff + 1 and
+# diff + 2. Only an identity barrier gives 1 and 2; a stub that returns the
+# same value for both, whatever it is, is rejected. No branch on either value.
+pub fn ct_barrier_says_zero(first: i64, second: i64) -> bool:
+    ((first ^ 1) | (second ^ 2)) == 0
+
+# True iff `diff`, an XOR/OR accumulator, is zero. Fails closed: false when the
+# barrier is stubbed.
+pub fn black_box_is_zero(diff: i64) -> bool:
+    ct_barrier_says_zero(black_box(diff + 1), black_box(diff + 2))
 
 # Compare two text values in constant time (timing-safe equality check).
 # Returns true iff the values are equal. Comparing strings of different
@@ -38,7 +56,7 @@ pub fn constant_time_compare(a: text, b: text) -> bool:
     while i < la:
         diff = diff | (ab[i] ^ bb[i])
         i = i + 1
-    black_box(diff) == 0
+    black_box_is_zero(diff)
 
 # Compare two byte arrays in constant time.
 # Returns true iff both arrays are equal (same length and same bytes).
@@ -52,6 +70,6 @@ pub fn constant_time_compare_bytes(a: [u8], b: [u8]) -> bool:
     while i < la:
         diff = diff | ((a[i] as i64) ^ (b[i] as i64))
         i = i + 1
-    black_box(diff) == 0
+    black_box_is_zero(diff)
 
-export black_box, constant_time_compare, constant_time_compare_bytes
+export black_box, black_box_is_zero, ct_barrier_says_zero, constant_time_compare, constant_time_compare_bytes
