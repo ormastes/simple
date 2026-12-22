@@ -187,6 +187,19 @@ function Get-ThemeColors([string]$ThemeId) {
     }
     $out
 }
+# The renderer's order trace names every compute flush and the first operation that fell back to the CPU.
+# Returns the finished flushes that had work, and every line that shows a fallback or a failed flush.
+function Read-VulkanWork([string[]]$Lines) {
+    $done = 0; $bad = @()
+    foreach ($line in $Lines) {
+        if ($line -match '\[vk-order\] (cpu-fallback-first|flush-fail) ') { $bad += $line; continue }
+        if ($line -notmatch '\[vk-order\] flush site=\S* rc=(-?\d+) pending_n=(\d+) font_n=(\d+) ') { continue }
+        $rc = [int]$Matches[1]; $work = [int]$Matches[2] + [int]$Matches[3]
+        if ($rc -le 0 -or $line -match 'cpu_fallback=true') { $bad += $line } elseif ($work -gt 0) { $done++ }
+    }
+    return @{ Done = $done; Bad = $bad }
+}
+
 function Test-ThemeContent($Frame, [int]$PageX, [int]$PageY, [string]$ThemeId) {
     $c = Get-ThemeColors $ThemeId
     $accent = $Frame.Count($PageX + 344, $PageY + 96, 40, 36, $c.accent); $fg = $Frame.Count($PageX + 344, $PageY + 144, 40, 36, $c.fg)
@@ -202,6 +215,17 @@ function Get-ScreenVerdict([bool]$Ok, [string]$NoScreen) {
     if ($Ok) { 'pass' } elseif ($NoScreen) { "not run: $NoScreen" } else { 'FAIL' }
 }
 if ($SelfTest) {
+    $good = '[vk-order] flush site=present rc=1 pending_n=12 font_n=0 dirty=true cpu_fallback=false completion_unknown=false'
+    $vkCases = @(
+        @{ Lines = @($good); Done = 1; Bad = 0 }, @{ Lines = @('no trace'); Done = 0; Bad = 0 }
+        @{ Lines = @(($good -replace 'pending_n=12', 'pending_n=0')); Done = 0; Bad = 0 }, @{ Lines = @(($good -replace 'rc=1', 'rc=-1')); Done = 0; Bad = 1 }
+        @{ Lines = @($good, '[vk-order] cpu-fallback-first reason=gradient'); Done = 1; Bad = 1 }, @{ Lines = @(($good -replace 'cpu_fallback=false', 'cpu_fallback=true')); Done = 0; Bad = 1 }
+    )
+    foreach ($c in $vkCases) {
+        $w = Read-VulkanWork $c.Lines
+        if ($w.Done -ne $c.Done -or $w.Bad.Count -ne $c.Bad) { "self-test FAIL vulkan work: $($c.Lines -join ' / ') gave done=$($w.Done) bad=$($w.Bad.Count)"; exit 1 }
+    }
+    "vulkan work reader: $($vkCases.Count) cases right"
     $cases = @(($true, 'no', 'on', 'pass'), ($false, 'no', 'on', 'FAIL'), ($false, 'unknown', 'unknown', 'FAIL'), ($false, 'yes', 'on', 'not run: session locked'),
         ($false, 'no', 'off', 'not run: display off'), ($false, 'yes', 'off', 'not run: session locked'), ($true, 'yes', 'off', 'pass'))
     foreach ($c in $cases) {
@@ -259,7 +283,7 @@ function Invoke-BackendRun([string]$Name, [string]$ThemeId) {
         SIMPLE_WM_EVIDENCE_SNAPSHOT_PATH = $snap; SIMPLE_WM_EVIDENCE_CAPTURE_PATH = $cap
         SIMPLE_WM_EVIDENCE_INPUT_FIFO = $cmd; SIMPLE_WM_FRAME_SAMPLES_PATH = $samples; SIMPLE_LIB = "$Root/src"
     }
-    if ($Name -eq 'vulkan-window') { $vars.VK_DRIVER_FILES = $VulkanIcd; $vars.SIMPLE_VULKAN_PROVIDER_PATH = $VulkanProvider }
+    if ($Name -eq 'vulkan-window') { $vars.VK_DRIVER_FILES = $VulkanIcd; $vars.SIMPLE_VULKAN_PROVIDER_PATH = $VulkanProvider; if ($FirstFrameOnly) { $vars.SIMPLE_VK_ORDER_TRACE = '1' } }  # traced only where no times are taken
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $proc = Start-Process -FilePath $Exe -WorkingDirectory $work -PassThru -Environment $vars -RedirectStandardOutput "$dir/stdout.log" -RedirectStandardError "$dir/stderr.log"
     $null = $proc.Handle; $peak = 0L; $hwnd = [IntPtr]::Zero
@@ -509,6 +533,10 @@ function Invoke-BackendRun([string]$Name, [string]$ThemeId) {
             $device = @($log -match '\[hosted-wm\] vulkan-device ') | Select-Object -First 1
             $result.vulkan_device = "$device" -replace '^.*vulkan-device ', ''
             Record 'backend' ($adopted -ge 1 -and $fellBack.Count -eq 0 -and "$lastBackend" -match 'vulkan' -and $device -match 'name=.+ type=\S+') "adopted=$adopted fallback_lines=$($fellBack.Count) engine2d=$lastBackend $($result.vulkan_device)"
+            if ($FirstFrameOnly) {
+                $work = Read-VulkanWork $log
+                Record 'vulkan-work' ($work.Done -gt 0 -and $work.Bad.Count -eq 0) "finished flushes with work=$($work.Done) fallback or failed=$($work.Bad.Count) $($work.Bad | Select-Object -First 1)"
+            }
         } else {
             Record 'backend' ($adopted -eq 0 -and $fellBack.Count -eq 0 -and $lastBackend -eq $Name) "engine2d=$lastBackend fallback_lines=$($fellBack.Count)"
         }
