@@ -40,7 +40,7 @@ The rule follows the seed, with the exceptions listed below. `narrow_int_result_
 
 - `u8` and `u16` `<<` (see `interp_uint_mixed_int_arith_diverges_from_jit_2026-11-06`).
 - A negated or suffixed literal: `x + -1`, `x + 1i64`.
-- A negative signed value compared with a `u64`. Both operands compare as `i64`, as before for values that fit. A `u64` of 2^63 or more is still compared as negative.
+- A negative signed value compared with a `u64`. Both operands compare as `i64`, as before for values that fit. A `u64` of 2^63 or more is still compared as negative. Fixed for `< <= > >=` under `selfhosted_u64_divide_and_order_signed_2026-12-23`.
 
 A literal that does not fit stays wide by decision. The seed wraps some of these: `100i8 + 200` is 44 and `5i32 + 5000000000` is 705032709.
 

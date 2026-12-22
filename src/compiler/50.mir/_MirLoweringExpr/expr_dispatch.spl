@@ -9727,6 +9727,41 @@ impl MirLowering:
                     match op:
                         case Add | Sub | Mul | Div | Mod | Pow | BitAnd | BitOr | BitXor: result_type = right_binop_type
                         case _: ()
+                # A signed value ordered against a u64 compares by value: a
+                # negative one is below every u64, and otherwise both compare
+                # unsigned. The unsigned compare alone made `-1 < 5u64` false.
+                # A plain literal that is not negative already compares unsigned.
+                # Bug: selfhosted_u64_divide_and_order_signed_2026-12-23
+                var mixed_signed_side = 0
+                match op:
+                    case Lt | LtEq | Gt | GtEq:
+                        if left_binop_type_known and right_binop_type_known:
+                            if right_binop_type.kind == MirTypeKind.U64 and mir_type_is_signed_int_v1(left_binop_type) and hir_plain_int_literal(left.kind) < 0:
+                                mixed_signed_side = 1
+                            elif left_binop_type.kind == MirTypeKind.U64 and mir_type_is_signed_int_v1(right_binop_type) and hir_plain_int_literal(right.kind) < 0:
+                                mixed_signed_side = 2
+                    case _: ()
+                if mixed_signed_side != 0:
+                    val signed_local = if mixed_signed_side == 1: left_binop else: right_binop
+                    # true when a negative signed side decides the answer as true
+                    val negative_wins = match op:
+                        case Lt | LtEq: mixed_signed_side == 1
+                        case _: mixed_signed_side == 2
+                    var mixed_builder = self.builder
+                    val mixed_zero = mixed_builder.emit_const_int(0)
+                    val signed_as_u64 = mixed_builder.emit_cast(mir_operand_copy(signed_local), MirType(kind: MirTypeKind.U64))
+                    val mixed_left = if mixed_signed_side == 1: signed_as_u64 else: left_binop
+                    val mixed_right = if mixed_signed_side == 2: signed_as_u64 else: right_binop
+                    val unsigned_order = mixed_builder.emit_binop(self.lower_binop(op), mir_operand_copy(mixed_left), mir_operand_copy(mixed_right), MirType.bool())
+                    var mixed_result = unsigned_order
+                    if negative_wins:
+                        val is_negative = mixed_builder.emit_binop(MirBinOp.Lt, mir_operand_copy(signed_local), mir_operand_copy(mixed_zero), MirType.bool())
+                        mixed_result = mixed_builder.emit_binop(MirBinOp.BitOr, mir_operand_copy(is_negative), mir_operand_copy(unsigned_order), MirType.bool())
+                    else:
+                        val not_negative = mixed_builder.emit_binop(MirBinOp.Ge, mir_operand_copy(signed_local), mir_operand_copy(mixed_zero), MirType.bool())
+                        mixed_result = mixed_builder.emit_binop(MirBinOp.BitAnd, mir_operand_copy(not_negative), mir_operand_copy(unsigned_order), MirType.bool())
+                    self.builder = mixed_builder
+                    return mixed_result
                 # Same-width unsigned + - * ** wraps at the operand width.
                 # Preserve that width in MIR before either native backend
                 # widens operands to the destination. Other result inference
@@ -12619,3 +12654,8 @@ fn unit_range_bound_i64(bound_text: text) -> i64:
     if radix_ok[0]:
         return bits
     parse_i64(bound_text)
+
+fn mir_type_is_signed_int_v1(type_: MirType) -> bool:
+    match type_.kind:
+        case MirTypeKind.I8 | MirTypeKind.I16 | MirTypeKind.I32 | MirTypeKind.I64: true
+        case _: false

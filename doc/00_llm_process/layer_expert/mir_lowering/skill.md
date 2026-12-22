@@ -2143,6 +2143,12 @@ static only, with no refcount and no struct header:
 - To run generated IR against the real C runtime in a probe, link a `libsimple_rt.a` with `-Wl,--allow-multiple-definition`; the spec's C entry only stands in for the integer lane.
 - Bug: `native_generic_body_operator_on_tagged_words_2026-12-23`. Spec: `test/01_unit/compiler/mir/generic_body_operators_spec.spl`.
 
+### u64 `/ % < <= > >=` (2026-12-23)
+
+- The HIR interpreter reads signedness from the operand expression's type, and a bare name has none. HIR lowering stamps the operands (`int_typed_operand_v1`) when one side is `u64`; `eval_binop_values` then divides unsigned (`interp_u64_div`) and orders by value (`interp_mixed_order`).
+- Native code was already unsigned for two `u64` operands. A signed operand against a `u64` is lowered as "signed side negative" joined with the unsigned compare; a single unsigned compare made `-1 < 5u64` false.
+- Bug: `selfhosted_u64_divide_and_order_signed_2026-12-23`. Spec: `test/01_unit/compiler/mir/u64_unsigned_ordering_spec.spl`.
+
 ### `~` and `-` keep the operand's type (2026-12-22)
 
 - HIR types `-x` and `~x` with the type of a narrow operand, signed or unsigned, and with `u64` for a `u64`; the interpreter wraps, and native code already lowered at the operand's type. `~0u32` is 4294967295 on both self-hosted lanes.
