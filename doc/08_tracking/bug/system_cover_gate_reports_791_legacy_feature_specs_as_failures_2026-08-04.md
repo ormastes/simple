@@ -251,3 +251,12 @@ the legacy owner coverage migration. No exemptions were added.
   - `test/01_unit/app/test_runner_new/cover_admission_preservation_spec.spl`: 3/3 PASS
 - **Remaining Stage-3 blocker (held `verification_pending`, TODO 1294):**
   - `SIMPLE_BIN=/dev/shm/plan15-p3p4/bin/simple-p3 sh scripts/check/check-test-runner-cover-admission.shs --root /tmp/carbon-p2w4-20261217`: failed (`exit 124`) with `ERROR — nothing was checked (sequential runner failed to execute, rc=143)`.
+
+## 2026-12-22 Wave S4 Verification (`linux_aarch64`, `source_sha=f9cad8f87e6452e170d8f3ae1db2c0830dd396a1`)
+
+- **Disposition:** Held `verification_pending` (P2); `tracking close --dry-run` refused (`rc=1`, `verification_pending`).
+- Verified on frozen bootstrap seed `<tip-seed>` (SHA-256 `b971462491a23d668f82529274bed61f1fa738cad10d7ef8bcfbb326270668d5`):
+  - `test/01_unit/app/test_runner_new/cover_admission_spec.spl`: `PASS` (`11/11`, `rc=0`).
+  - `test/01_unit/app/test_runner_new/cover_admission_preservation_spec.spl`: `PASS` (`3/3`, `rc=0`).
+  - `SIMPLE_BIN=<tip-seed> SIMPLE_LIB=src sh scripts/check/check-test-runner-cover-admission.shs --root <worktree>`: `PASS` (`6 coverage-admission policy cases checked`, `rc=0`).
+- **Remaining blocker:** Stage-3 `simple-p3` binary is unavailable on this lane; `crit_cover_gate_stage3` (`not_run` receipt) and `blk_p2w4_b7_stage3_cover` (TODO 1294) remain open.
