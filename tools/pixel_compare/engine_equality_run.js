@@ -179,6 +179,13 @@ function notVulkan(f) {
   return "";
 }
 
+// A feature the engine says it left out of the frame (not_applied=round-clip), or "".
+// Such a frame is never a pass, whatever its pixels are.
+function notSupported(f) {
+  const v = (f && f.not_applied) || "";
+  return v ? "not supported: " + v.replace(/-/g, " ") : "";
+}
+
 function selftest() {
   const same0 = () => ({ mismatches: 0, over2: 0, mean: 0, max: 0, bbox: null });
   const assert = require("assert");
@@ -219,6 +226,11 @@ function selftest() {
     assert.notStrictEqual(notVulkan({ ...f, [k]: v }), "", k);
   }
   assert.notStrictEqual(notVulkan(undefined), "");
+  assert.strictEqual(notSupported(f), ""); // a build without the key
+  assert.strictEqual(notSupported(parseFrameLines(line.replace(" submits=", " not_applied= submits="))["50"]), "");
+  const clip = parseFrameLines(line.replace(" submits=", " not_applied=round-clip not applied submits="))["50"];
+  assert.strictEqual(notSupported(clip), "not supported: round clip");
+  assert.strictEqual(clip.submits, "4");
   const same = compare(a, a);
   assert.strictEqual(chooseReference(false, same, same), "live");
   assert.strictEqual(chooseReference(true, same, same), "static");
@@ -502,7 +514,7 @@ function main() {
         else {
           row.electronVsCpu = compare(ref, c);
           row.cpuApart = compareApart(ref, c, textRects);
-          row.cpuVerdict = verdict(row.electronVsCpu, row.cpuApart, row.hasText, otherRasteriser);
+          row.cpuVerdict = notSupported(cpu.frames[t]) || verdict(row.electronVsCpu, row.cpuApart, row.hasText, otherRasteriser);
         }
       }
       if (vk) {
@@ -513,7 +525,7 @@ function main() {
         else if (v) {
           row.electronVsVulkan = compare(ref, v);
           row.vulkanApart = compareApart(ref, v, textRects);
-          row.vulkanVerdict = verdict(row.electronVsVulkan, row.vulkanApart, row.hasText, otherRasteriser);
+          row.vulkanVerdict = notSupported(vk.frames[t]) || verdict(row.electronVsVulkan, row.vulkanApart, row.hasText, otherRasteriser);
           if (c) row.cpuVsVulkan = compare(c, v);
         }
       }
