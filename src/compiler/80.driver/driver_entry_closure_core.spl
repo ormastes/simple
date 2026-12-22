@@ -184,6 +184,9 @@ var _g_resolved_source_root_import_cache: Dict<text, text> = {}
 var _g_resolved_entry_import_cache: Dict<text, text> = {}
 var _g_last_scv_snapshot_root: text = ""
 var _g_last_resolver_cwd: text = ""
+# Root (with "/") of the installed package that ships the stdlib, or "" inside a
+# checkout. Set once per scan: the env getter retains ~31 KiB per call.
+var _g_installed_library_prefix: text = ""
 # Set once sha256_text has run outside any scratch scope in this process.
 var _g_scratch_sha256_warm: bool = false
 # Scalar diagnostics only; no source or scratch object escapes the worker.
@@ -323,6 +326,13 @@ pub fn driver_entry_sync_resolver_cwd_v1():
         driver_entry_resolver_cache_release_v1()
         _g_last_scv_snapshot_root = snap
         _g_last_resolver_cwd = cur_cwd
+        _g_installed_library_prefix = ""
+        # The released wrapper exports SIMPLE_ASSET_ROOT; a checkout's own stdlib wins.
+        if snap == "" and not dir_exists("src/lib/common"):
+            val asset_root = sosix_env_get_nullable("SIMPLE_ASSET_ROOT") ?? ""
+            val installed = if asset_root == "": "" else: (unsafe(capabilities: [ffi]): rt_path_absolute(asset_root)) ?? ""
+            if installed != "" and dir_exists(installed + "/src/lib/common"):
+                _g_installed_library_prefix = installed.replace("\\", "/") + "/"
 
 pub fn driver_entry_scan_cache_release():
     """Release build-local scan payloads while retaining diagnostic counters."""
@@ -335,6 +345,7 @@ pub fn driver_entry_scan_cache_release():
     # invokes this right after transient session retirement frees session-allocated strings.
     _g_last_scv_snapshot_root = ""
     _g_last_resolver_cwd = ""
+    _g_installed_library_prefix = ""
 
 pub fn driver_entry_scan_cache_reset():
     """Start a build with no source payload or counters from a prior build."""
@@ -1644,6 +1655,9 @@ fn _driver_entry_import_checkout_prefix(entry_dir: text) -> text:
     # This is a bounded environment/path check, with no directory walk.
     val snapshot = _driver_canonical_source_path(sosix_env_get_nullable("SIMPLE_SCV_SNAPSHOT_ROOT") ?? "")
     if snapshot == "":
+        if _g_installed_library_prefix != "" and
+            _driver_canonical_source_path(entry_dir).starts_with(_g_installed_library_prefix + "src/"):
+            return _g_installed_library_prefix
         return ""
     val importer = _driver_canonical_source_path(entry_dir)
     if importer == snapshot or importer.starts_with(snapshot + "/"):
@@ -1999,7 +2013,8 @@ fn _driver_resolve_entry_import_exact(module_path: text, entry_dir: text) -> tex
     if numbered_compiler != "":
         return numbered_compiler
 
-    val library_root = _driver_entry_import_checkout_prefix(entry_dir) + "src/lib/"
+    val library_prefix = _driver_entry_import_checkout_prefix(entry_dir)
+    val library_root = (if library_prefix != "": library_prefix else: _g_installed_library_prefix) + "src/lib/"
     if not module_path.starts_with("std."):
         val lib_base = library_root + rel
         val lib_spl_path = lib_base + ".spl"
