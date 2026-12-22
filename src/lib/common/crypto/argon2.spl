@@ -28,6 +28,9 @@
 #   The G compression function requires modular 64-bit arithmetic. All word
 #   arrays use u64 (not i64) so that + and * wrap rather than panic.
 #   Byte buffers use [u8].
+#   Every `>>` of a word that can reach 2^63 is masked to the bits a logical
+#   shift leaves: natively compiled code may shift an inferred u64
+#   arithmetically (seen on rc.78, 2026-12-22), which corrupts every tag.
 #
 # INTERPRETER PERFORMANCE
 #   Argon2id is memory-hard by design. RFC 9106 §5.3 uses m=32 KiB / t=3 / p=4
@@ -212,7 +215,8 @@ fn _a2_h0(parallelism: i64, tag_len: i64, m_cost: i64, t_cost: i64,
 # ============================================================================
 
 fn _a2_rotr64(x: u64, n: u64) -> u64:
-    ((x >> n) | (x << (64 - n))) & 0xFFFFFFFFFFFFFFFF
+    # 1 <= n <= 63; the mask drops any sign bits the right shift brought in.
+    ((x >> n) & ((1u64 << (64 - n)) - 1)) | (x << (64 - n))
 
 fn _a2_p_g(v: [u64], a: i64, b: i64, c: i64, d: i64) -> [u64]:
     """Argon2 GB mixing function (RFC 9106 §3.6).
@@ -533,8 +537,8 @@ pub fn argon2id_bytes_ks(password: [u8], salt: [u8], key: [u8], assoc_data: [u8]
                                 w_size = w_size - 1
 
                     # x = (J1^2) >> 32; y = (W * x) >> 32; z = W - 1 - y
-                    val x = (j1 * j1) >> 32
-                    val y_term = (w_size.to_u64() * x) >> 32
+                    val x = ((j1 * j1) >> 32) & 0xFFFFFFFF
+                    val y_term = ((w_size.to_u64() * x) >> 32) & 0xFFFFFFFF
                     val z = w_size.to_u64() - 1 - y_term
 
                     # Starting position in reference lane
