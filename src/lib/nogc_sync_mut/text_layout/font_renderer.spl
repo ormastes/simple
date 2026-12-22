@@ -1072,15 +1072,21 @@ fn _managed_face_load(ttf_path: text) -> FontFaceBytes:
     _browser_default_font_lock_release(store_lock)
     face
 
+# The bytes get no local name on the way out, here and in the callers below: the
+# seed copies a whole font for each name it is given. The caller may therefore hold
+# the registered array itself. Registered font bytes are never changed or released.
 fn _registered_selected_font_bytes(path: text) -> ([u8], bool):
     val active_lock = _browser_default_font_lock_acquire()
     var index: i64 = 0
-    while index < _registered_selected_font_paths.len():
+    var found: i64 = -1
+    while index < _registered_selected_font_paths.len() and found < 0:
         if _registered_selected_font_paths[index] == path:
-            val blob = _registered_selected_font_blobs[index]
-            _browser_default_font_lock_release(active_lock)
-            return (blob, true)
+            found = index
         index = index + 1
+    if found >= 0:
+        val held = (_registered_selected_font_blobs[found], true)
+        _browser_default_font_lock_release(active_lock)
+        return held
     _browser_default_font_lock_release(active_lock)
     if font_face_spec_weight(path) > 0:
         return _registered_font_at_weight(path)
@@ -1088,6 +1094,8 @@ fn _registered_selected_font_bytes(path: text) -> ([u8], bool):
 
 # Weights made from registered bytes and kept: nothing is freed on SimpleOS, so
 # there are at most this many. A further weight takes the nearest one made.
+# For Nunito a weight keeps about 360 KB there: 206 KB of font, and 150 KB of
+# working memory that is kept too, not freed. Four weights are about 1.4 MB.
 val REGISTERED_FONT_WEIGHT_MAX: i64 = 4
 var _registered_font_weight_count: i64 = 0
 var _registered_font_weight_full_told: bool = false
@@ -1268,10 +1276,9 @@ fn _browser_default_font_rebuild_from_path(font_path: text) -> (FontRenderer, bo
     resolved: registered bytes first, then (unless registered-bytes-only is
     active) the runtime/dlopen TTF loader."""
     val registered = _registered_selected_font_bytes(font_path)
-    val registered_blob = registered.0
-    if registered.1 and registered_blob.len() > 0:
+    if registered.1 and registered.0.len() > 0:
         var renderer = FontRenderer.new()
-        if renderer.try_load_selected_bytes(font_path, registered_blob):
+        if renderer.try_load_selected_bytes(font_path, registered.0):
             return (renderer, true)
     if not font_renderer_registered_selected_bytes_only():
         var renderer = FontRenderer.new()
@@ -1288,11 +1295,9 @@ fn _browser_default_font_load_with_path(family: text) -> (FontRenderer, text, bo
     val candidates = browser_font_candidates_for_family(family)
     for font_path in candidates:
         val registered = _registered_selected_font_bytes(font_path)
-        val registered_blob = registered.0
-        val has_registered_blob = registered_blob.len() > 0
-        if has_registered_blob:
+        if registered.0.len() > 0:
             var renderer = FontRenderer.new()
-            if renderer.try_load_selected_bytes(font_path, registered_blob):
+            if renderer.try_load_selected_bytes(font_path, registered.0):
                 return (renderer, font_path, true)
         if not registered_only:
             var renderer = FontRenderer.new()
