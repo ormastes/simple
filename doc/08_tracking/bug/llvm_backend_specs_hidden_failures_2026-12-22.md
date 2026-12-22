@@ -16,7 +16,7 @@ In none of the nine did the self-hosted compiler give a wrong result. One was a 
 | `mir/collection_literal_membership_spec.spl` | 9/13 | 13/13 | Wrong fixture: the seed reads `{1: 10}` in a string as a format width. Also `Any` is reported since `4b88aebf00b` (MIR) and `239775fd85c` (HIR, 2026-10-25). |
 | `mir/string_temp_drop_spec.spl` | 11/12 | 12/12 | Stale. Since `71dbad18ee2` (2026-12-05) and `7272b6c56cf` (2026-12-07) an interpolated `text?` branches on presence, and the fresh string of either branch is freed after the merge. |
 | `backend/llvm_direct_extern_abi_spec.spl` | 14/15 | 15/15 | Stale when written: function names carry their module since `59cba6907ad` (2026-09-22), so the callee is `ordinary.identity`. |
-| `codegen/value_feature_llvm_shapes_spec.spl` | 7/8 | 9/9 | Stale. `33dd836c9fe` (2026-10-11) refuses a closure that assigns a captured local. |
+| `codegen/value_feature_llvm_shapes_spec.spl` | 7/8 | 9/9 | Wrong fixture: its inline lambda had an assignment as body, which HIR turns into an error node (`inline_lambda_assignment_body_error_node_2026-12-22`). The capture rule was not the cause. |
 | `backend/llvm_struct_receiver_guard_spec.spl` | 0/3 | 0/3 | The guard was never on main: `llvm_struct_receiver_guard_never_on_main_2026-12-22`. |
 
 The commits are older than the 2026-12-18 squash. `origin/work/release/1.0.0-msvc-phase4-20261207` still has them.
@@ -27,11 +27,13 @@ How the expectations changed:
   spec is stricter: its `ret void` could no longer fail, because the helper always supplied one.
 - The membership spec requires exactly the two `Any` reports and nothing else.
 - The temporary string spec accepts a merged string only when every branch made a fresh one that nothing else frees.
-- The closure fixture writes a field of a captured object instead, and a new example checks the refusal.
+- The closure fixture writes a field of a captured object instead. A new example with a block lambda requires the
+  parser error `cannot assign to captured variable`; it fails with `SIMPLE_CAPTURE_WRITE_CHECK=off`.
 
 rc.78 (`run`, `compile --backend=cranelift`, `native-build`) gives the right answer for array slices with negative
 bounds, the scalar `+=`, int-keyed `contains_key` and repeated `text?` interpolation.
 
 Found on the way: `interp_text_bracket_slice_cuts_bytes_2026-12-22`,
 `native_closure_index_write_reaches_captured_array_2026-12-22`,
-`seed_interpolation_reads_int_dict_literal_as_format_2026-12-22`.
+`seed_interpolation_reads_int_dict_literal_as_format_2026-12-22`,
+`inline_lambda_assignment_body_error_node_2026-12-22`.
