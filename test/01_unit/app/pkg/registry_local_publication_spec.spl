@@ -36,7 +36,7 @@ use std.common.base_encoding.utilities.{text_to_bytes_linear}
 use std.common.binary_inspect.{hex_char_value}
 use std.common.sdn.encode.{sdn_encode_canonical}
 use std.common.sdn.value.{SdnValue}
-use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_exists, file_lock, file_unlock, file_read_under_root_bytes, file_write_bytes_under_root}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_exists, file_delete, file_lock, file_unlock, file_read_under_root_bytes, file_write_bytes_under_root}
 use std.nogc_sync_mut.io.retained_file.{retained_directory_open_trusted_v1}
 use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
 use std.nogc_sync_mut.env.platform.{get_temp_dir}
@@ -283,6 +283,23 @@ describe "protected local registry publication":
         expect(file_write_bytes_under_root(roots.public_root, object, [0u8])).to_be(true)
         expect(publish_package_snapshot_locally_v1(roots, window, fixture.unsigned, fixture.signed, repeat_approval, current).is_err()).to_be(true)
         expect(file_read_under_root_bytes(roots.public_root, "snapshot.sdn", 1048576).unwrap()).to_equal(recorded)
+
+    it "returns the lock leaf's own read error, and refuses a lock leaf that has content":
+        val roots = _local_fixture_roots().unwrap()
+        val fixture = _publication_fixture()
+        val now = fixture.approval.signing_scope.now_unix_seconds
+        val window = PackageLocalPublicationWindowV1(not_before_unix_seconds: now, expires_unix_seconds: now + 600)
+        val empty = PackageRegistryPublicationStateV1.Uninitialized
+        val approval = _fixture_approval(roots, window, fixture, empty).unwrap()
+        step("Give the lock leaf content")
+        expect(file_write_bytes_under_root(roots.public_root, ".publication.lock", [1u8])).to_equal(true)
+        val filled = publish_package_snapshot_locally_v1(roots, window, fixture.unsigned, fixture.signed, approval, empty)
+        expect(filled.unwrap_err()).to_equal("local_lock_leaf_invalid")
+        step("Remove the lock leaf")
+        expect(file_delete(roots.public_root + "/.publication.lock")).to_equal(true)
+        val missing = publish_package_snapshot_locally_v1(roots, window, fixture.unsigned, fixture.signed, approval, empty)
+        expect(missing.unwrap_err()).to_equal("SCVDB_FILE_OPEN")
+        expect(file_exists(roots.public_root + "/snapshot.sdn")).to_equal(false)
 
     it "activates a second generation and refuses a competing approval before writing its objects":
         val roots = _local_fixture_roots().unwrap()
