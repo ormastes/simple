@@ -178,6 +178,8 @@ class TcpStream with Read, Write, Close:
     """
     fd: i64
     open: bool
+    # Epoch microseconds after which read/read_exact time out; 0 = none.
+    read_deadline_us: i64 = 0
 
     static fn from_accepted_fd(fd: i64) -> TcpStream:
         TcpStream(fd: fd, open: fd >= 0)
@@ -224,6 +226,22 @@ class TcpStream with Read, Write, Close:
 
     # --- Read trait ---
 
+    me set_read_deadline(ms: i64):
+        """Bound all following read/read_exact calls together to `ms` from now.
+
+        A per-read timeout only limits the gap between bytes, so a dripping
+        peer never trips it. 0 clears the deadline; the socket then keeps the
+        last armed per-read timeout, so set that again if it matters.
+        """
+        self.read_deadline_us = if ms > 0: sosix_time_now_unix_micros() + ms * 1000 else: 0
+
+    fn read_deadline_armed() -> bool:
+        """Give the next read only the time left; false once none is."""
+        if self.read_deadline_us == 0:
+            return true
+        val remaining_ms = (self.read_deadline_us - sosix_time_now_unix_micros()) / 1000
+        remaining_ms > 0 and self.set_read_timeout_status(remaining_ms)
+
     pub fn read(size: i64) -> Result<[u8], IoError>:
         """Read up to size bytes from stream.
 
@@ -235,6 +253,8 @@ class TcpStream with Read, Write, Close:
         """
         if not self.open:
             return Err(IoError(kind: IoErrorKind.Other, message: "stream is closed", source: None))
+        if not self.read_deadline_armed():
+            return Err(IoError(kind: IoErrorKind.TimedOut, message: "read deadline exceeded", source: None))
         val data = unsafe(capabilities: [ffi]):
             sosix_tcp_read(self.fd, size)
         if data == nil:
@@ -255,6 +275,8 @@ class TcpStream with Read, Write, Close:
         var buf: [u8] = []
         var remaining = size
         while remaining > 0:
+            if not self.read_deadline_armed():
+                return Err(IoError(kind: IoErrorKind.TimedOut, message: "read_exact deadline exceeded", source: None))
             val chunk = unsafe(capabilities: [ffi]):
                 sosix_tcp_read(self.fd, remaining)
             if chunk == nil:
@@ -541,9 +563,11 @@ class TcpStream with Read, Write, Close:
         """
         val addr = unsafe(capabilities: [ffi]):
             sosix_tcp_peer_addr(self.fd)
-        if addr == nil:
-            return Err(IoError(kind: IoErrorKind.Other, message: "peer_addr failed", source: None))
-        Ok(addr)
+        # Bind the payload explicitly, as local_addr() below: `Ok(addr)` kept
+        # the Some box, so remote_addr read "Option::Some(127.0.0.1:N)".
+        if val peer = addr:
+            return Ok(peer)
+        Err(IoError(kind: IoErrorKind.Other, message: "peer_addr failed", source: None))
 
     pub fn local_addr() -> Result<text, IoError>:
         """Get local address.
@@ -754,6 +778,11 @@ fn tcp_backend_set_nodelay(fd: i64, enabled: bool) -> bool:
 fn tcp_backend_local_addr(fd: i64) -> text?:
     unsafe(capabilities: [ffi]):
         sosix_tcp_local_addr(fd)
+
+@allow(primitive_api)  # same raw descriptor as the other tcp_backend functions
+pub fn tcp_backend_peer_addr(fd: i64) -> text?:
+    unsafe(capabilities: [ffi]):
+        sosix_tcp_peer_addr(fd)
 
 export use std.nogc_sync_mut.io.tcp_socket.{TcpSocket, tcp_socket_create_resource}
 

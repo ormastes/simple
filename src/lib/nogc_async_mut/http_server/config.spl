@@ -38,7 +38,7 @@ server:
 use std.sdn.{parse, parse_file, SdnValue}
 use std.http_server.types.{
     ServerConfig, LocationConfig, UpstreamConfig, UpstreamServer,
-    LoadBalanceStrategy, default_server_config, default_location_config
+    LoadBalanceStrategy, default_server_config
 }
 use std.http_server.error.{HttpServerError}
 
@@ -55,11 +55,9 @@ fn load_config(path: text) -> Result<ServerConfig, HttpServerError>:
     Returns:
         Parsed ServerConfig or ConfigError
     """
-    val content = parse_file(path)
-    if content.?:
-        parse_server_config(content)
-    else:
-        Err(HttpServerError.ConfigError("Failed to read config file: {path}"))
+    match parse_file(path):
+        Ok(root): parse_server_config(root)
+        Err(e): Err(HttpServerError.ConfigError("Failed to read config file {path}: {e}"))
 
 fn parse_config_text(source: text) -> Result<ServerConfig, HttpServerError>:
     """Parse server configuration from an SDN text string.
@@ -70,11 +68,48 @@ fn parse_config_text(source: text) -> Result<ServerConfig, HttpServerError>:
     Returns:
         Parsed ServerConfig or ConfigError
     """
-    val value = parse(source)
-    if value.?:
-        parse_server_config(value)
-    else:
-        Err(HttpServerError.ConfigError("Failed to parse SDN config"))
+    match parse(source):
+        Ok(root): parse_server_config(root)
+        Err(e): Err(HttpServerError.ConfigError("Failed to parse SDN config: {e}"))
+
+# ============================================================================
+# Typed lookups: a missing key keeps the fallback, a wrong type is an error.
+# ============================================================================
+
+fn _wrong_type(key: text, wanted: text) -> HttpServerError:
+    HttpServerError.ConfigError("'{key}' must be {wanted}")
+
+fn _text_or(block: SdnValue, key: text, fallback: text) -> Result<text, HttpServerError>:
+    match block.get(key):
+        None: Ok(fallback)
+        Some(v):
+            match v.as_str():
+                Some(s): Ok(s)
+                None: Err(_wrong_type(key, "text"))
+
+fn _int_or(block: SdnValue, key: text, fallback: i64) -> Result<i64, HttpServerError>:
+    match block.get(key):
+        None: Ok(fallback)
+        Some(v):
+            match v.as_i64():
+                Some(n): Ok(n)
+                None: Err(_wrong_type(key, "an integer"))
+
+fn _bool_or(block: SdnValue, key: text, fallback: bool) -> Result<bool, HttpServerError>:
+    match block.get(key):
+        None: Ok(fallback)
+        Some(v):
+            match v.as_bool():
+                Some(b): Ok(b)
+                None: Err(_wrong_type(key, "true or false"))
+
+fn _list_of(block: SdnValue, key: text) -> Result<[SdnValue], HttpServerError>:
+    match block.get(key):
+        None: Ok([])
+        Some(v):
+            match v.as_array():
+                Some(items): Ok(items)
+                None: Err(_wrong_type(key, "a list"))
 
 # ============================================================================
 # Parsing
@@ -82,394 +117,87 @@ fn parse_config_text(source: text) -> Result<ServerConfig, HttpServerError>:
 
 fn parse_server_config(root: SdnValue) -> Result<ServerConfig, HttpServerError>:
     """Parse top-level server block."""
-    val server = root.get("server")
-    if not server.?:
-        return Err(HttpServerError.ConfigError("Missing 'server' block"))
+    val server = match root.get("server"):
+        Some(block): block
+        None: return Err(HttpServerError.ConfigError("Missing 'server' block"))
 
     var config = default_server_config()
+    config.listen_addr = _text_or(server, "listen", config.listen_addr)?
+    config.server_name = _text_or(server, "server_name", config.server_name)?
+    config.worker_count = _int_or(server, "worker_count", config.worker_count)?
+    config.max_connections = _int_or(server, "max_connections", config.max_connections)?
+    config.client_max_body_size = _int_or(server, "client_max_body_size", config.client_max_body_size)?
+    config.access_log = _text_or(server, "access_log", config.access_log)?
+    config.error_log = _text_or(server, "error_log", config.error_log)?
+    config.drain_timeout_ms = _int_or(server, "drain_timeout", config.drain_timeout_ms)?
 
-    val listen = server.get_text("listen")
-    if listen.?:
-        config = ServerConfig(
-            listen_addr: listen,
-            worker_count: config.worker_count,
-            max_connections: config.max_connections,
-            keepalive_timeout_ms: config.keepalive_timeout_ms,
-            read_timeout_ms: config.read_timeout_ms,
-            write_timeout_ms: config.write_timeout_ms,
-            client_max_body_size: config.client_max_body_size,
-            server_name: config.server_name,
-            locations: config.locations,
-            upstreams: config.upstreams,
-            access_log: config.access_log,
-            error_log: config.error_log,
-            idle_timeout_ms: config.idle_timeout_ms,
-            tls_enabled: config.tls_enabled,
-            tls_cert_path: config.tls_cert_path,
-            tls_key_path: config.tls_key_path,
-            tls_min_version: config.tls_min_version,
-            drain_timeout_ms: config.drain_timeout_ms
-        )
+    match server.get("timeouts"):
+        None: pass
+        Some(timeouts):
+            config.keepalive_timeout_ms = _int_or(timeouts, "keepalive", config.keepalive_timeout_ms)?
+            config.read_timeout_ms = _int_or(timeouts, "read", config.read_timeout_ms)?
+            config.write_timeout_ms = _int_or(timeouts, "write", config.write_timeout_ms)?
+            config.idle_timeout_ms = _int_or(timeouts, "idle", config.idle_timeout_ms)?
 
-    val server_name = server.get_text("server_name")
-    if server_name.?:
-        config = ServerConfig(
-            listen_addr: config.listen_addr,
-            worker_count: config.worker_count,
-            max_connections: config.max_connections,
-            keepalive_timeout_ms: config.keepalive_timeout_ms,
-            read_timeout_ms: config.read_timeout_ms,
-            write_timeout_ms: config.write_timeout_ms,
-            client_max_body_size: config.client_max_body_size,
-            server_name: server_name,
-            locations: config.locations,
-            upstreams: config.upstreams,
-            access_log: config.access_log,
-            error_log: config.error_log,
-            idle_timeout_ms: config.idle_timeout_ms,
-            tls_enabled: config.tls_enabled,
-            tls_cert_path: config.tls_cert_path,
-            tls_key_path: config.tls_key_path,
-            tls_min_version: config.tls_min_version,
-            drain_timeout_ms: config.drain_timeout_ms
-        )
+    match server.get("tls"):
+        None: pass
+        Some(tls):
+            config.tls_enabled = _bool_or(tls, "enabled", false)?
+            config.tls_cert_path = _text_or(tls, "cert_path", "")?
+            config.tls_key_path = _text_or(tls, "key_path", "")?
+            config.tls_min_version = _text_or(tls, "min_version", "1.2")?
 
-    val wc = server.get_int("worker_count")
-    if wc.?:
-        config = ServerConfig(
-            listen_addr: config.listen_addr,
-            worker_count: wc,
-            max_connections: config.max_connections,
-            keepalive_timeout_ms: config.keepalive_timeout_ms,
-            read_timeout_ms: config.read_timeout_ms,
-            write_timeout_ms: config.write_timeout_ms,
-            client_max_body_size: config.client_max_body_size,
-            server_name: config.server_name,
-            locations: config.locations,
-            upstreams: config.upstreams,
-            access_log: config.access_log,
-            error_log: config.error_log,
-            idle_timeout_ms: config.idle_timeout_ms,
-            tls_enabled: config.tls_enabled,
-            tls_cert_path: config.tls_cert_path,
-            tls_key_path: config.tls_key_path,
-            tls_min_version: config.tls_min_version,
-            drain_timeout_ms: config.drain_timeout_ms
-        )
-
-    val mc = server.get_int("max_connections")
-    if mc.?:
-        config = ServerConfig(
-            listen_addr: config.listen_addr,
-            worker_count: config.worker_count,
-            max_connections: mc,
-            keepalive_timeout_ms: config.keepalive_timeout_ms,
-            read_timeout_ms: config.read_timeout_ms,
-            write_timeout_ms: config.write_timeout_ms,
-            client_max_body_size: config.client_max_body_size,
-            server_name: config.server_name,
-            locations: config.locations,
-            upstreams: config.upstreams,
-            access_log: config.access_log,
-            error_log: config.error_log,
-            idle_timeout_ms: config.idle_timeout_ms,
-            tls_enabled: config.tls_enabled,
-            tls_cert_path: config.tls_cert_path,
-            tls_key_path: config.tls_key_path,
-            tls_min_version: config.tls_min_version,
-            drain_timeout_ms: config.drain_timeout_ms
-        )
-
-    val body_size = server.get_int("client_max_body_size")
-    if body_size.?:
-        config = ServerConfig(
-            listen_addr: config.listen_addr,
-            worker_count: config.worker_count,
-            max_connections: config.max_connections,
-            keepalive_timeout_ms: config.keepalive_timeout_ms,
-            read_timeout_ms: config.read_timeout_ms,
-            write_timeout_ms: config.write_timeout_ms,
-            client_max_body_size: body_size,
-            server_name: config.server_name,
-            locations: config.locations,
-            upstreams: config.upstreams,
-            access_log: config.access_log,
-            error_log: config.error_log,
-            idle_timeout_ms: config.idle_timeout_ms,
-            tls_enabled: config.tls_enabled,
-            tls_cert_path: config.tls_cert_path,
-            tls_key_path: config.tls_key_path,
-            tls_min_version: config.tls_min_version,
-            drain_timeout_ms: config.drain_timeout_ms
-        )
-
-    # Parse timeouts block
-    if val Some(timeouts) = server.get("timeouts"):
-        config = parse_timeouts(config, timeouts)
-
-    val al = server.get_text("access_log")
-    if al.?:
-        config = ServerConfig(
-            listen_addr: config.listen_addr,
-            worker_count: config.worker_count,
-            max_connections: config.max_connections,
-            keepalive_timeout_ms: config.keepalive_timeout_ms,
-            read_timeout_ms: config.read_timeout_ms,
-            write_timeout_ms: config.write_timeout_ms,
-            client_max_body_size: config.client_max_body_size,
-            server_name: config.server_name,
-            locations: config.locations,
-            upstreams: config.upstreams,
-            access_log: al,
-            error_log: config.error_log,
-            idle_timeout_ms: config.idle_timeout_ms,
-            tls_enabled: config.tls_enabled,
-            tls_cert_path: config.tls_cert_path,
-            tls_key_path: config.tls_key_path,
-            tls_min_version: config.tls_min_version,
-            drain_timeout_ms: config.drain_timeout_ms
-        )
-
-    val el = server.get_text("error_log")
-    if el.?:
-        config = ServerConfig(
-            listen_addr: config.listen_addr,
-            worker_count: config.worker_count,
-            max_connections: config.max_connections,
-            keepalive_timeout_ms: config.keepalive_timeout_ms,
-            read_timeout_ms: config.read_timeout_ms,
-            write_timeout_ms: config.write_timeout_ms,
-            client_max_body_size: config.client_max_body_size,
-            server_name: config.server_name,
-            locations: config.locations,
-            upstreams: config.upstreams,
-            access_log: config.access_log,
-            error_log: el,
-            idle_timeout_ms: config.idle_timeout_ms,
-            tls_enabled: config.tls_enabled,
-            tls_cert_path: config.tls_cert_path,
-            tls_key_path: config.tls_key_path,
-            tls_min_version: config.tls_min_version,
-            drain_timeout_ms: config.drain_timeout_ms
-        )
-
-    # Parse locations
-    val locs = server.get_list("locations")
-    if locs.?:
+    val location_blocks = _list_of(server, "locations")?
+    if location_blocks.len() > 0:
         var locations: [LocationConfig] = []
-        for loc in locs:
-            locations.push(parse_location(loc))
-        config = ServerConfig(
-            listen_addr: config.listen_addr,
-            worker_count: config.worker_count,
-            max_connections: config.max_connections,
-            keepalive_timeout_ms: config.keepalive_timeout_ms,
-            read_timeout_ms: config.read_timeout_ms,
-            write_timeout_ms: config.write_timeout_ms,
-            client_max_body_size: config.client_max_body_size,
-            server_name: config.server_name,
-            locations: locations,
-            upstreams: config.upstreams,
-            access_log: config.access_log,
-            error_log: config.error_log,
-            idle_timeout_ms: config.idle_timeout_ms,
-            tls_enabled: config.tls_enabled,
-            tls_cert_path: config.tls_cert_path,
-            tls_key_path: config.tls_key_path,
-            tls_min_version: config.tls_min_version,
-            drain_timeout_ms: config.drain_timeout_ms
-        )
+        for block in location_blocks:
+            locations.push(parse_location(block)?)
+        config.locations = locations
 
-    # Parse upstreams
-    val ups = server.get_list("upstreams")
-    if ups.?:
+    val upstream_blocks = _list_of(server, "upstreams")?
+    if upstream_blocks.len() > 0:
         var upstreams: [UpstreamConfig] = []
-        for u in ups:
-            upstreams.push(parse_upstream(u))
-        config = ServerConfig(
-            listen_addr: config.listen_addr,
-            worker_count: config.worker_count,
-            max_connections: config.max_connections,
-            keepalive_timeout_ms: config.keepalive_timeout_ms,
-            read_timeout_ms: config.read_timeout_ms,
-            write_timeout_ms: config.write_timeout_ms,
-            client_max_body_size: config.client_max_body_size,
-            server_name: config.server_name,
-            locations: config.locations,
-            upstreams: upstreams,
-            access_log: config.access_log,
-            error_log: config.error_log,
-            idle_timeout_ms: config.idle_timeout_ms,
-            tls_enabled: config.tls_enabled,
-            tls_cert_path: config.tls_cert_path,
-            tls_key_path: config.tls_key_path,
-            tls_min_version: config.tls_min_version,
-            drain_timeout_ms: config.drain_timeout_ms
-        )
-
-    # Parse TLS block
-    if val Some(tls) = server.get("tls"):
-        config = parse_tls_config(config, tls)
-
-    # Parse drain timeout
-    val drain = server.get_int("drain_timeout")
-    if drain.?:
-        config = ServerConfig(
-            listen_addr: config.listen_addr,
-            worker_count: config.worker_count,
-            max_connections: config.max_connections,
-            keepalive_timeout_ms: config.keepalive_timeout_ms,
-            read_timeout_ms: config.read_timeout_ms,
-            write_timeout_ms: config.write_timeout_ms,
-            idle_timeout_ms: config.idle_timeout_ms,
-            client_max_body_size: config.client_max_body_size,
-            server_name: config.server_name,
-            locations: config.locations,
-            upstreams: config.upstreams,
-            access_log: config.access_log,
-            error_log: config.error_log,
-            tls_enabled: config.tls_enabled,
-            tls_cert_path: config.tls_cert_path,
-            tls_key_path: config.tls_key_path,
-            tls_min_version: config.tls_min_version,
-            drain_timeout_ms: drain
-        )
+        for block in upstream_blocks:
+            upstreams.push(parse_upstream(block)?)
+        config.upstreams = upstreams
 
     Ok(config)
 
-fn parse_tls_config(config: ServerConfig, tls: SdnValue) -> ServerConfig:
-    """Parse TLS sub-block."""
-    val enabled = tls.get_bool("enabled") ?? false
-    val cert = tls.get_text("cert_path") ?? ""
-    val key = tls.get_text("key_path") ?? ""
-    val min_ver = tls.get_text("min_version") ?? "1.2"
-
-    ServerConfig(
-        listen_addr: config.listen_addr,
-        worker_count: config.worker_count,
-        max_connections: config.max_connections,
-        keepalive_timeout_ms: config.keepalive_timeout_ms,
-        read_timeout_ms: config.read_timeout_ms,
-        write_timeout_ms: config.write_timeout_ms,
-        idle_timeout_ms: config.idle_timeout_ms,
-        client_max_body_size: config.client_max_body_size,
-        server_name: config.server_name,
-        locations: config.locations,
-        upstreams: config.upstreams,
-        access_log: config.access_log,
-        error_log: config.error_log,
-        tls_enabled: enabled,
-        tls_cert_path: cert,
-        tls_key_path: key,
-        tls_min_version: min_ver,
-        drain_timeout_ms: config.drain_timeout_ms
-    )
-
-fn parse_timeouts(config: ServerConfig, timeouts: SdnValue) -> ServerConfig:
-    """Parse timeouts sub-block."""
-    var ka = config.keepalive_timeout_ms
-    var rd = config.read_timeout_ms
-    var wr = config.write_timeout_ms
-    var idle = config.idle_timeout_ms
-
-    val ka_val = timeouts.get_int("keepalive")
-    if ka_val.?:
-        ka = ka_val
-
-    val rd_val = timeouts.get_int("read")
-    if rd_val.?:
-        rd = rd_val
-
-    val wr_val = timeouts.get_int("write")
-    if wr_val.?:
-        wr = wr_val
-
-    val idle_val = timeouts.get_int("idle")
-    if idle_val.?:
-        idle = idle_val
-
-    ServerConfig(
-        listen_addr: config.listen_addr,
-        worker_count: config.worker_count,
-        max_connections: config.max_connections,
-        keepalive_timeout_ms: ka,
-        read_timeout_ms: rd,
-        write_timeout_ms: wr,
-        idle_timeout_ms: idle,
-        client_max_body_size: config.client_max_body_size,
-        server_name: config.server_name,
-        locations: config.locations,
-        upstreams: config.upstreams,
-        access_log: config.access_log,
-        error_log: config.error_log,
-        tls_enabled: config.tls_enabled,
-        tls_cert_path: config.tls_cert_path,
-        tls_key_path: config.tls_key_path,
-        tls_min_version: config.tls_min_version,
-        drain_timeout_ms: config.drain_timeout_ms
-    )
-
-fn parse_location(loc: SdnValue) -> LocationConfig:
+fn parse_location(loc: SdnValue) -> Result<LocationConfig, HttpServerError>:
     """Parse a single location block."""
-    val pattern = loc.get_text("pattern") ?? "/"
-    val match_type = loc.get_text("match") ?? "prefix"
-    val handler_type = loc.get_text("handler") ?? "static"
-    val root = loc.get_text("root") ?? "."
-    val proxy_pass = loc.get_text("proxy_pass") ?? ""
-
     var middlewares: [text] = []
-    val mw_list = loc.get_list("middlewares")
-    if mw_list.?:
-        for mw in mw_list:
-            val name = mw.as_text()
-            if name.?:
-                middlewares.push(name)
-
-    LocationConfig(
-        pattern: pattern,
-        match_type: match_type,
-        handler_type: handler_type,
-        root: root,
-        proxy_pass: proxy_pass,
+    for item in _list_of(loc, "middlewares")?:
+        match item.as_str():
+            Some(name): middlewares.push(name)
+            None: return Err(_wrong_type("middlewares", "a list of names"))
+    Ok(LocationConfig(
+        pattern: _text_or(loc, "pattern", "/")?,
+        match_type: _text_or(loc, "match", "prefix")?,
+        handler_type: _text_or(loc, "handler", "static")?,
+        root: _text_or(loc, "root", ".")?,
+        proxy_pass: _text_or(loc, "proxy_pass", "")?,
         middlewares: middlewares
-    )
+    ))
 
-fn parse_upstream(u: SdnValue) -> UpstreamConfig:
+fn parse_upstream(u: SdnValue) -> Result<UpstreamConfig, HttpServerError>:
     """Parse a single upstream block."""
-    val name = u.get_text("name") ?? "default"
-    val strategy_str = u.get_text("strategy") ?? "round_robin"
-    val strategy = match strategy_str:
+    val strategy = match _text_or(u, "strategy", "round_robin")?:
+        "round_robin": LoadBalanceStrategy.RoundRobin
         "least_connections": LoadBalanceStrategy.LeastConnections
         "ip_hash": LoadBalanceStrategy.IpHash
-        _: LoadBalanceStrategy.RoundRobin
-
+        other: return Err(HttpServerError.ConfigError("unknown strategy '{other}'"))
     var servers: [UpstreamServer] = []
-    val srv_list = u.get_list("servers")
-    if srv_list.?:
-        for s in srv_list:
-            servers.push(parse_upstream_server(s))
-
-    val health_check_interval_ms = u.get_int("health_check_interval_ms") ?? 5000
-    val health_check_max_probes = u.get_int("health_check_max_probes") ?? 3
-
-    UpstreamConfig(
-        name: name,
+    for block in _list_of(u, "servers")?:
+        servers.push(UpstreamServer(
+            addr: _text_or(block, "addr", "127.0.0.1:8080")?,
+            weight: _int_or(block, "weight", 1)?,
+            max_fails: _int_or(block, "max_fails", 3)?,
+            fail_timeout_ms: _int_or(block, "fail_timeout", 10000)?
+        ))
+    Ok(UpstreamConfig(
+        name: _text_or(u, "name", "default")?,
         servers: servers,
         strategy: strategy,
-        health_check_interval_ms: health_check_interval_ms,
-        health_check_max_probes: health_check_max_probes
-    )
-
-fn parse_upstream_server(s: SdnValue) -> UpstreamServer:
-    """Parse a single upstream server entry."""
-    val addr = s.get_text("addr") ?? "127.0.0.1:8080"
-    val weight = s.get_int("weight") ?? 1
-    val max_fails = s.get_int("max_fails") ?? 3
-    val fail_timeout = s.get_int("fail_timeout") ?? 10000
-
-    UpstreamServer(
-        addr: addr,
-        weight: weight,
-        max_fails: max_fails,
-        fail_timeout_ms: fail_timeout
-    )
+        health_check_interval_ms: _int_or(u, "health_check_interval_ms", 5000)?,
+        health_check_max_probes: _int_or(u, "health_check_max_probes", 3)?
+    ))
