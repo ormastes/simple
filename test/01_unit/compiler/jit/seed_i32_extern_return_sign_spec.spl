@@ -1,0 +1,69 @@
+# @tag: unit, compiler, jit
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_expr_call.rs
+"""Regression guard for seed_i32_extern_return_not_sign_extended_2026-12-22.
+
+A negative `i32` returned by a libc extern read as 4294967295 in compiled code,
+so an error check never fired. Runs the same program under the interpreter,
+strict JIT and Cranelift native.
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{run_under_engine, simple_binary}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.io_runtime.{env_get, env_set, env_remove_process, file_write, dir_create_all, dir_remove_all, getpid, time_now_unix_micros}
+use app.io.process_ops.{process_run_timeout}
+
+val PROGRAM = """extern fn close(fd: i32) -> i32
+
+fn wrap(fd: i32) -> i32:
+    unsafe:
+        close(fd)
+
+fn main():
+    unsafe:
+        val r = close(-1 as i32)
+        print "direct={close(-1 as i32)} {close(-1 as i32) < 0} local={r} {r < 0} wide={r as i64}"
+    print "wrap={wrap(-1 as i32)} {wrap(-1 as i32) < 0}"
+"""
+val EXPECTED = "direct=-1 true local=-1 true wide=-1\nwrap=-1 true"
+
+fn _with_env(name: text, value: text, body: fn() -> (text, text, i64)) -> (text, text, i64):
+    val prev = env_get(name) ?? ""
+    env_set(name, value)
+    val result = body()
+    if prev == "":
+        val _ = env_remove_process(name)
+    else:
+        env_set(name, prev)
+    result
+
+fn _fixture(tag: text) -> text:
+    val dir = get_temp_dir() + "/i32_extern_{tag}_{getpid()}_{time_now_unix_micros()}"
+    val _ = dir_create_all(dir)
+    val _ = file_write(dir + "/main.spl", PROGRAM)
+    dir
+
+describe "a negative i32 extern result keeps its sign":
+    it "agrees on the interpreter and strict JIT":
+        val dir = _fixture("jit")
+        val path = dir + "/main.spl"
+        val (iout, _ierr, irc) = run_under_engine(path, "interpret")
+        val (jout, jerr, jrc) = _with_env("SIMPLE_JIT_STRICT", "1", \: run_under_engine(path, "jit"))
+        val _ = dir_remove_all(dir)
+        if jrc != 0: print "jit failed rc={jrc} err={jerr}"
+        expect(irc).to_equal(0)
+        expect(iout.trim()).to_equal(EXPECTED)
+        expect(jrc).to_equal(0)
+        expect(jout.trim()).to_equal(EXPECTED)
+
+    it "agrees in a Cranelift native binary":
+        val dir = _fixture("native")
+        val binary = dir + "/main.bin"
+        val args = ["native-build", "--entry", dir + "/main.spl", "--entry-closure", "--backend", "cranelift", "-o", binary]
+        val (bout, berr, brc) = _with_env("SIMPLE_NATIVE_BUILD_RUST", "1", \: process_run_timeout(simple_binary(), args, 300000))
+        if brc != 0: print "build failed rc={brc} out={bout} err={berr}"
+        expect(brc).to_equal(0)
+        val (out, _err, rc) = process_run_timeout(binary, [], 60000)
+        val _ = dir_remove_all(dir)
+        expect(rc).to_equal(0)
+        expect(out.trim()).to_equal(EXPECTED)
