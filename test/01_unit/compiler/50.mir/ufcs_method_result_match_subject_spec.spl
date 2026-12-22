@@ -1,0 +1,69 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# Bare payload arms on the result of a free function called as a method
+
+Reproducer for stage2_ufcs_method_result_untyped_match_payload_2026-11-07:
+`match x.take(..): case Code(bytes, at)` had an untyped subject when `take` is
+a free function, so its arms could not be resolved against an enum that shares
+a variant name.
+"""
+
+# @tag: unit, compiler, mir
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+
+fn lower_pair_errors(provider: text, consumer: text) -> text:
+    val log = Logger(level: 0)
+    val data_ast = parse_full_frontend(provider, "lib/taker.spl", "lib.taker", log)
+    val consumer_ast = parse_full_frontend(consumer, "app/main.spl", "app.main", log)
+    var modules: Dict<text, ParserModule> = {}
+    modules["lib.taker"] = data_ast
+    val sources = [SourceFile(path: "lib/taker.spl", content: provider, module_name: "lib.taker")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var data_lowering = hirlowering_for_module("lib.taker", surfaces)
+    var consumer_lowering = hirlowering_for_module("app.main", surfaces)
+    val data_hir = data_lowering.lower_module(data_ast)
+    val consumer_hir = consumer_lowering.lower_module(consumer_ast)
+    var mir_lowering = MirLowering.new(consumer_hir.symbols)
+    var prescan: Dict<text, HirModule> = {}
+    prescan["data_hir"] = data_hir
+    prescan["consumer_hir"] = consumer_hir
+    mir_lowering.prescan_module_struct_names(prescan, "data_hir")
+    mir_lowering.prescan_module_struct_names(prescan, "consumer_hir")
+    mir_lowering.prescan_module_functions_v1(prescan, "data_hir", "lib.taker", data_hir.symbols)
+    val mir = mir_lowering.lower_module(consumer_hir, [data_hir, consumer_hir])
+    var out = ""
+    # A harness that lowers no function proves nothing.
+    if mir.functions.len() == 0:
+        out = out + "harness: zero MIR functions lowered\n"
+    for e in data_lowering.errors:
+        out = out + "provider hir: " + e.message + "\n"
+    for e in consumer_lowering.errors:
+        out = out + "hir: " + e.message + "\n"
+    for e in mir_lowering.errors:
+        out = out + "mir: " + e.message + "\n"
+    out
+
+val provider = "pub enum TakeResult:\n    Code([u8], i64)\n    Error(text)\n\npub struct Taker:\n    base: i64\n\npub fn taker_take(t: Taker, name: text, n: i64) -> TakeResult:\n    if n > 0:\n        return TakeResult.Code([1, 2, 3], t.base + n)\n    TakeResult.Error(name)\n"
+val collision = "use lib.taker.*\n\nenum Other:\n    Code(i64)\n    Error(i64)\n\n"
+val arms = "        case Code(bytes, at): bytes.len() + at\n        case Error(msg): msg.len()\n"
+
+describe "UFCS method result as a match subject":
+    it "types the arms for an imported free function":
+        val body = "fn size_of(t: Taker, name: text) -> i64:\n    match t.taker_take(name, 1):\n" + arms
+        expect(lower_pair_errors(provider, collision + body)).to_equal("")
+
+    it "types the arms when the receiver is itself a call result":
+        val body = "struct Loader:\n    taker: Taker\n\nfn loader_taker(l: Loader) -> Taker:\n    l.taker\n\nfn size_of(l: Loader, name: text) -> i64:\n    match loader_taker(l).taker_take(name, 1):\n" + arms
+        expect(lower_pair_errors(provider, collision + body)).to_equal("")

@@ -1,0 +1,44 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# A tuple literal written directly as an enum payload
+
+Reproducer for a174_enum_tuple_literal_provenance_2026_10_16: the constructor
+did not keep the tuple type of an inline literal, so `W.TupleOnly((7, 9))`
+needed a typed local first. The native twin is
+test/fixtures/native_stage2_workaround_shapes/enum_tuple_literal_payload.spl.
+"""
+
+# @tag: unit, compiler, mir
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+
+fn lower_errors(source: text) -> text:
+    val parsed = parse_full_frontend(source, "tuple_payload.spl", "tuple_payload", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("tuple_payload.spl")
+    val hir = hir_lowering.lower_module(parsed)
+    var lowering = MirLowering.new(hir.symbols)
+    val mir = lowering.lower_module(hir)
+    var out = ""
+    if mir.functions.len() == 0:
+        out = out + "harness: zero MIR functions lowered\n"
+    for e in hir_lowering.errors:
+        out = out + "hir: " + e.message + "\n"
+    for e in lowering.errors:
+        out = out + "mir: " + e.message + "\n"
+    out
+
+describe "tuple literal as an enum payload":
+    it "lowers the inline literal like the typed local in the native fixture":
+        expect(lower_errors(file_read("test/fixtures/native_stage2_workaround_shapes/enum_tuple_literal_payload.spl"))).to_equal("")
+
+    it "still rejects a tuple literal of the wrong shape":
+        val source = "enum W:\n    TupleOnly((i64, i64))\n\nfn make() -> W:\n    W.TupleOnly((7, \"nine\"))\n"
+        expect(lower_errors(source).contains("mir: ")).to_equal(true)
