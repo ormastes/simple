@@ -354,7 +354,7 @@ val results = bench.compare_default({
 })
 
 val speedup = results["old"].mean_ns / results["new"].mean_ns
-print "Speedup: {speedup:.2f}x"
+print "Speedup: {format_fixed(speedup, 2)}x"
 ```
 
 ### Optimization Workflow
