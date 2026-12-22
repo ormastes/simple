@@ -1,0 +1,40 @@
+use std.common.media.hls_vod.{read_clear_vod, VodSegment}
+use std.common.media.hls_rendition.{select_hls_rendition, HlsRendition}
+use std.common.base_encoding.utilities.{validated_utf8_bytes_to_text_linear}
+use std.nogc_sync_mut.http_client.bounded_endpoint_v1.{BoundedHttpTargetV1, bounded_http_target_validate_v1}
+use std.nogc_sync_mut.http_client.bounded_transport_v1.{bounded_hls_get_bytes}
+
+pub struct AcquiredHlsSegment:
+    rendition: HlsRendition
+    segment: VodSegment
+    payload: [u8]
+
+fn sibling(master: BoundedHttpTargetV1, name: text) -> BoundedHttpTargetV1:
+    var slash = master.path.byte_len() - 1
+    while slash > 0 and master.path.byte_at(slash) != 47:
+        slash = slash - 1
+    BoundedHttpTargetV1(tls: master.tls, host: master.host, address: master.address,
+        port: master.port, path: master.path.slice(0, slash + 1) + name)
+
+# @allow(primitive_api) reason: bandwidth is bits per second and segment index is a zero-based manifest position.
+pub fn acquire_hls_ts_segment(master: BoundedHttpTargetV1, bandwidth: i64, codecs: [text], index: i64) -> Result<AcquiredHlsSegment, text>:
+    bounded_http_target_validate_v1(master)?
+    if index < 0 or index >= 256 or bandwidth <= 0:
+        return Err("invalid HLS segment selection")
+    val playlist_type = "application/vnd.apple.mpegurl"
+    val master_bytes = bounded_hls_get_bytes(master, playlist_type, 5000, 65536)?
+    val master_text = validated_utf8_bytes_to_text_linear(master_bytes)?
+    val rendition = select_hls_rendition(master_text, bandwidth, codecs)?
+    val media_target = sibling(master, rendition.name)
+    val media_bytes = bounded_hls_get_bytes(media_target, playlist_type, 5000, 65536)?
+    val media_text = validated_utf8_bytes_to_text_linear(media_bytes)?
+    val playlist = read_clear_vod(media_text)?
+    if index >= playlist.segments.len():
+        return Err("segment outside playlist")
+    val segment = playlist.segments[index]
+    val payload = bounded_hls_get_bytes(sibling(media_target, segment.name), "video/mp2t", 5000, 3145728)?
+    if payload.len() == 0:
+        return Err("empty media segment")
+    Ok(AcquiredHlsSegment(rendition: rendition, segment: segment, payload: payload))
+
+export AcquiredHlsSegment, acquire_hls_ts_segment

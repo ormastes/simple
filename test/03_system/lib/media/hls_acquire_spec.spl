@@ -1,0 +1,107 @@
+# @cover src/lib/nogc_sync_mut/media/hls_acquire.spl 80%
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io_runtime.{file_read_bytes}
+use std.nogc_sync_mut.io.tcp.{TcpListener}
+use std.nogc_sync_mut.http_client.bounded_endpoint_v1.{bounded_http_target_v1}
+use std.nogc_sync_mut.media.mod.{AcquiredHlsSegment, acquire_hls_ts_segment}
+use std.concurrent.thread.{thread_spawn_with_args, thread_sleep}
+
+fn _http_response(content_type: text, body: [u8]) -> [u8]:
+    val head = "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {body.len()}\r\nConnection: close\r\n\r\n"
+    var out: [u8] = []
+    for b in head.bytes():
+        out.push(b)
+    for b in body:
+        out.push(b)
+    out
+
+fn _http_404() -> [u8]:
+    val msg = "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    msg.bytes()
+
+fn _serve_hls_origin(addr: text, expected_requests: i64, low_ts: [u8], high_ts: [u8]) -> i64:
+    val h = thread_spawn_with_args(addr, expected_requests, \bind_addr, limit:
+        match TcpListener.bind(bind_addr):
+            Err(_): return 0
+            Ok(listener):
+                val master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=10528,CODECS=\"avc1\"\nlow.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=21056,CODECS=\"avc1\"\nhigh.m3u8\n".bytes()
+                val low_m3u8 = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nlow.ts\n#EXT-X-ENDLIST\n".bytes()
+                val high_m3u8 = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nhigh.ts\n#EXT-X-ENDLIST\n".bytes()
+                var served: i64 = 0
+                while served < limit:
+                    match listener.accept_timeout(15000):
+                        Err(_): break
+                        Ok(client):
+                            served = served + 1
+                            val req = match client.read_line_bounded(512):
+                                Ok(t): t
+                                Err(_): ""
+                            var hdr_done = false
+                            var hdr_count = 0
+                            while not hdr_done and hdr_count < 32:
+                                hdr_count = hdr_count + 1
+                                match client.read_line_bounded(512):
+                                    Err(_): hdr_done = true
+                                    Ok(line):
+                                        if line == "" or line == "\r\n" or line == "\n":
+                                            hdr_done = true
+                            val resp =
+                                if req.starts_with("GET /media/master.m3u8 "):
+                                    _http_response("application/vnd.apple.mpegurl", master)
+                                elif req.starts_with("GET /media/low.m3u8 "):
+                                    _http_response("application/vnd.apple.mpegurl", low_m3u8)
+                                elif req.starts_with("GET /media/high.m3u8 "):
+                                    _http_response("application/vnd.apple.mpegurl", high_m3u8)
+                                elif req.starts_with("GET /media/low.ts "):
+                                    _http_response("video/mp2t", low_ts)
+                                elif req.starts_with("GET /media/high.ts "):
+                                    _http_response("video/mp2t", high_ts)
+                                elif req.starts_with("GET /bad/master.m3u8 "):
+                                    _http_response("text/plain", master)
+                                elif req.starts_with("GET /empty/master.m3u8 "):
+                                    _http_response("application/vnd.apple.mpegurl", master)
+                                elif req.starts_with("GET /empty/low.m3u8 "):
+                                    _http_response("application/vnd.apple.mpegurl", low_m3u8)
+                                elif req.starts_with("GET /empty/low.ts "):
+                                    _http_response("video/mp2t", [])
+                                else:
+                                    _http_404()
+                            val _ = client.write_all(resp)
+                            val _ = client.close()
+                val _ = listener.close()
+                served
+    )
+    h.handle
+
+describe "bounded HLS segment acquisition through sync media facade":
+    it "rejects invalid selection indices and nonpositive bandwidth before connecting":
+        val target = bounded_http_target_v1("http://127.0.0.1:47661/media/master.m3u8", "", true).unwrap()
+        expect(acquire_hls_ts_segment(target, 10528, ["avc1"], -1).unwrap_err()).to_equal("invalid HLS segment selection")
+        expect(acquire_hls_ts_segment(target, 10528, ["avc1"], 256).unwrap_err()).to_equal("invalid HLS segment selection")
+        expect(acquire_hls_ts_segment(target, 0, ["avc1"], 0).unwrap_err()).to_equal("invalid HLS segment selection")
+
+    it "acquires both renditions verbatim and enforces MIME, range, and nonempty segment checks":
+        val low_ts = file_read_bytes("test/fixtures/media/hls/low.ts")
+        val high_ts = file_read_bytes("test/fixtures/media/hls/high.ts")
+        val port: i32 = 47662
+        val addr = "127.0.0.1:{port}"
+        val h = _serve_hls_origin(addr, 12, low_ts, high_ts)
+        expect(h >= 0).to_equal(true)
+        thread_sleep(50)
+
+        val media_target = bounded_http_target_v1("http://{addr}/media/master.m3u8", "", true).unwrap()
+        val low: AcquiredHlsSegment = acquire_hls_ts_segment(media_target, 10528, ["avc1"], 0).unwrap()
+        expect(low.rendition.bandwidth).to_equal(10528)
+        expect(low.payload).to_equal(low_ts)
+
+        val high: AcquiredHlsSegment = acquire_hls_ts_segment(media_target, 21056, ["avc1"], 0).unwrap()
+        expect(high.rendition.bandwidth).to_equal(21056)
+        expect(high.payload).to_equal(high_ts)
+
+        expect(acquire_hls_ts_segment(media_target, 10528, ["avc1"], 1).unwrap_err()).to_equal("segment outside playlist")
+
+        val bad_target = bounded_http_target_v1("http://{addr}/bad/master.m3u8", "", true).unwrap()
+        expect(acquire_hls_ts_segment(bad_target, 10528, ["avc1"], 0).is_err()).to_equal(true)
+
+        val empty_target = bounded_http_target_v1("http://{addr}/empty/master.m3u8", "", true).unwrap()
+        expect(acquire_hls_ts_segment(empty_target, 10528, ["avc1"], 0).unwrap_err()).to_equal("empty media segment")
