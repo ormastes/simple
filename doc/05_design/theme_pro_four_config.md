@@ -1392,3 +1392,9 @@ wallpaper, and so passed.
 | State check | hover counted over the worst backdrop only | also on the page as the application shows it (the theme's wallpaper), for a tab on a card and a tab in a window; a tab must change by at least 45; a hovered tab must differ from the selected one |
 
 Largest change now: 104 (liquid dark), 73 (liquid light), 124 (glass dark), 73 (glass light).
+
+### 17.12 Disabled tabs (2026-12-22, follow-up)
+
+The renderer marks a disabled tab with `aria-disabled="true"` on `.tab-item`, `.tab-bar-item` and `.ws-tab`. Such a
+tab has the disabled look of a button (45 % opacity, no fill), the default cursor, and no hover or pressed state.
+State check: opacity under 0.6, cursor `default`, and not one pixel changes on hover or press (12 failures before the rule).

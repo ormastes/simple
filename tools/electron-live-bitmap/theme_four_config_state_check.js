@@ -41,7 +41,7 @@ const BODY = `
 <button class="wm-top-menu-item primary" id="f_top">Simple</button><div class="wm-taskbar-item" id="f_task">Files</div></div>
 <div class="widget-segmented-control" id="pill_strip" data-ui-pill="on"><div class="segment-item active" id="pill_active" data-ui-hover="true">A</div><div class="segment-item">B</div></div>
 <select class="widget-dropdown" id="dd"><option>One</option></select>
-<div class="widget-card" style="width:420px"><div class="card-content"><input type="text" class="widget-input" id="h_in" value="Text"><textarea class="widget-textarea" id="h_ta">Notes</textarea><select class="widget-dropdown" id="h_sel"><option>One</option></select><div class="widget-tabs"><span class="tab-item" id="h_tab">One</span><span class="tab-item active">Two</span></div><div class="widget-segmented-control"><div class="segment-item" id="h_seg">Day</div><div class="segment-item segment-active">Week</div></div><div class="widget-selection-pill"><div class="pill-item" id="h_pill">All</div></div><ul class="widget-list"><li class="list-item" id="h_row">Row</li></ul></div></div>
+<div class="widget-card" style="width:420px"><div class="card-content"><input type="text" class="widget-input" id="h_in" value="Text"><textarea class="widget-textarea" id="h_ta">Notes</textarea><select class="widget-dropdown" id="h_sel"><option>One</option></select><div class="widget-tabs"><span class="tab-item" id="h_tab">One</span><span class="tab-item active">Two</span></div><div class="widget-tabs"><span class="tab-item" id="d_tab" aria-disabled="true">Off</span><span class="tab-item" id="d_tab_ref">On</span></div><div class="widget-tab-bar"><div class="tab-bar-item" id="d_tabbar" aria-disabled="true"><span class="tab-bar-label">Off</span></div></div><div class="widget-workspace-tabs"><div class="ws-tab" id="d_ws" aria-disabled="true">Off</div></div><div class="widget-segmented-control"><div class="segment-item" id="h_seg">Day</div><div class="segment-item segment-active">Week</div></div><div class="widget-selection-pill"><div class="pill-item" id="h_pill">All</div></div><ul class="widget-list"><li class="list-item" id="h_row">Row</li></ul></div></div>
 <div class="wm-window focused" style="position:relative;width:420px;height:120px;display:flex;flex-direction:column" id="w_tabs"><div class="wm-titlebar"><span class="wm-title">Tabs</span></div><div class="wm-body"><div class="widget-tabs"><span class="tab-item" id="w_tab">One</span><span class="tab-item active" id="w_tab_sel">Two</span></div></div></div>
 <div class="wm-window focused" style="position:relative;width:300px;height:80px"><div class="wm-titlebar"><div class="wm-traffic-lights"><button class="wm-btn-close"></button><button class="wm-btn-minimize"></button><button class="wm-btn-maximize" id="max"></button></div></div></div>
 </div>`;
@@ -146,6 +146,22 @@ async function main() {
       const a = getComputedStyle(u), b = getComputedStyle(s); const out = { hoverFill: a.backgroundColor, selectedFill: b.backgroundColor, hoverWeight: a.fontWeight, selectedWeight: b.fontWeight, hoverMark: a.boxShadow, selectedMark: b.boxShadow }; u.removeAttribute("data-ui-hover"); return out; })()`);
     check(tabs.hoverFill !== "rgba(0, 0, 0, 0)" && (tabs.hoverFill !== tabs.selectedFill || tabs.hoverMark !== tabs.selectedMark) && tabs.hoverWeight !== tabs.selectedWeight, `${theme}: a hovered tab is not mistaken for the selected one`, JSON.stringify(tabs));
     await js(`(() => { document.getElementById("backdrop").disabled = false; return true; })()`);
+    // A disabled tab (aria-disabled="true") looks disabled, shows the default cursor and has no hover or pressed state.
+    for (const id of ["d_tab", "d_tabbar", "d_ws"]) {
+      const r = await js(`(() => { const e = document.getElementById("${id}"); e.scrollIntoView({ block: "center" }); const q = e.getBoundingClientRect(); const c = getComputedStyle(e); return { x: q.left, y: q.top, w: q.width, h: q.height, opacity: c.opacity, cursor: c.cursor }; })()`);
+      const a = await grab(); let worst = 0;
+      for (const attr of ["data-ui-hover", "data-ui-pressed"]) {
+        await js(`document.getElementById("${id}").setAttribute("${attr}", "true")`);
+        const b = await grab();
+        await js(`document.getElementById("${id}").removeAttribute("${attr}")`);
+        const k = a.w / 900;
+        for (let y = Math.max(0, Math.floor((r.y - 6) * k)); y < Math.ceil((r.y + r.h + 6) * k); y++) for (let x = Math.max(0, Math.floor((r.x - 6) * k)); x < Math.ceil((r.x + r.w + 6) * k); x++) {
+          const i = (y * a.w + x) * 4; if (i + 2 >= a.b.length) continue;
+          worst = Math.max(worst, Math.abs(a.b[i] - b.b[i]) + Math.abs(a.b[i + 1] - b.b[i + 1]) + Math.abs(a.b[i + 2] - b.b[i + 2]));
+        }
+      }
+      check(Number(r.opacity) < 0.6 && r.cursor === "default" && worst === 0, `${theme}: disabled #${id} looks disabled and does not react to hover or press`, JSON.stringify({ opacity: r.opacity, cursor: r.cursor, largestChange: worst }));
+    }
     await js("window.scrollTo(0, 0)");
 
     // A dialog inside its scrim must blur what is behind the scrim: the scrim may not be a backdrop root at rest
