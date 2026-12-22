@@ -5,7 +5,8 @@ session and simple-query behavior backed by pure-Simple `PureDatabase`.
 
 Compatibility currently covers startup metadata, authentication-ok semantics,
 simple queries, row sets, command completion, SQLSTATE errors, transaction
-status, and termination. It is not yet a drop-in network PostgreSQL server.
+status, and termination. It is not a
+drop-in PostgreSQL server: see "Network server" for what clients can use.
 
 Compiled application entrypoints should use `postgres_mimic_open`,
 `postgres_mimic_startup`, `postgres_mimic_simple_query`, and
@@ -19,3 +20,29 @@ compiled artifact. Direct source execution is a development fallback only.
 Compiled entrypoint source: `src/app/postgres_mimic_server/main.spl`. Build it
 to `build/database/postgres_mimic_server.smf` (or a native executable), cache
 the artifact, and invoke it with `--db <path> --query <sql>`.
+
+## Network server
+
+```bash
+MAIN=src/app/postgres_mimic_server/main.spl
+PGPASSWORD=... simple run $MAIN --make-user erp >> users.scram   # no password is stored
+simple run $MAIN --pgwire 127.0.0.1:5432 --db data/company.pdb --auth-file users.scram
+```
+
+- Without `--auth-file` every user is accepted and only loopback may be bound.
+- There is no TLS. Passwords are never sent, but statements and results are
+  readable on the network: stay on loopback or use an SSH/VPN tunnel.
+- Every authenticated user has full access to the database.
+- Clients must use the simple query protocol. Drivers that prepare statements
+  get SQLSTATE 0A000.
+- A result over 8 MiB is refused (54000), a statement over 1 MiB closes the
+  connection, and there are at most 128 connections.
+- Run one server per database file. Nothing prevents a second one; its writes
+  are refused (40001) but it answers queries from outdated data.
+- Do not set `SIMPLE_EXECUTION_MODE=interpret` for real use: it is 25-90 times
+  slower. The default JIT lane keeps growing in memory, so restart the server
+  regularly; see
+  `doc/08_tracking/bug/pgwire_server_open_gaps_2026-12-22.md`.
+
+`--listen` is a different, unauthenticated benchmark protocol (one command per
+connection) and binds loopback only.

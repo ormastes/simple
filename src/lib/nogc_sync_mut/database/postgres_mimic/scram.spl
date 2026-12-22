@@ -1,0 +1,120 @@
+"""Server side of SCRAM-SHA-256 (RFC 5802, RFC 7677) for the pgwire listener.
+
+Credentials are PostgreSQL's own `pg_authid` verifiers, so no file holds a
+password: `SCRAM-SHA-256$<iterations>:<salt>$<StoredKey>:<ServerKey>`, with
+base64 fields. Channel binding is refused: the listener has no TLS.
+"""
+
+use std.crypto.pbkdf2.{pbkdf2_sha256_bytes}
+use std.crypto.hmac.{hmac_sha256_bytes}
+use std.crypto.sha256.{sha256_bytes}
+use std.common.crypto.constant_time.{constant_time_compare_bytes}
+use std.common.base_encoding.base64.{base64_encode_bytes, base64_decode_bytes}
+
+const PG_SCRAM_ITERATIONS: i64 = 4096
+const PG_SCRAM_MECHANISM: text = "SCRAM-SHA-256"
+
+struct PgScramVerifier:
+    iterations: i64
+    salt: text
+    stored_key: [u8]
+    server_key: [u8]
+
+fn _scram_bytes(value: text) -> [u8]:
+    var out: [u8] = []
+    for byte in value.bytes(): out.push(byte.to_u8())
+    out
+
+fn pg_scram_make_verifier(password: text, salt: [u8]) -> text:
+    val salted = pbkdf2_sha256_bytes(_scram_bytes(password), salt, PG_SCRAM_ITERATIONS, 32)
+    val stored = sha256_bytes(hmac_sha256_bytes(salted, _scram_bytes("Client Key")))
+    val server = hmac_sha256_bytes(salted, _scram_bytes("Server Key"))
+    "{PG_SCRAM_MECHANISM}$" + "{PG_SCRAM_ITERATIONS}:" + base64_encode_bytes(salt) + "$" +
+        base64_encode_bytes(stored) + ":" + base64_encode_bytes(server)
+
+fn pg_scram_parse_verifier(encoded: text) -> PgScramVerifier?:
+    val parts = encoded.split("$")
+    if parts.len() != 3 or parts[0] != PG_SCRAM_MECHANISM: return None
+    val cost = parts[1].split(":")
+    val keys = parts[2].split(":")
+    if cost.len() != 2 or keys.len() != 2: return None
+    val iterations = cost[0].to_int() ?? 0
+    val stored = base64_decode_bytes(keys[0])
+    val server = base64_decode_bytes(keys[1])
+    if iterations < PG_SCRAM_ITERATIONS or base64_decode_bytes(cost[1]).len() == 0 or
+            stored.len() != 32 or server.len() != 32: return None
+    Some(PgScramVerifier(iterations: iterations, salt: cost[1], stored_key: stored, server_key: server))
+
+fn pg_scram_parse_users(content: text) -> Result<Dict<text, PgScramVerifier>, text>:
+    """One `user:verifier` per line; blank lines and `#` comments are skipped."""
+    var users: Dict<text, PgScramVerifier> = {}
+    var number = 0
+    for raw in content.split("\n"):
+        number = number + 1
+        val line = raw.trim()
+        if line != "" and not line.starts_with("#"):
+            val colon = line.index_of(":") ?? -1
+            if colon < 1: return Err("line {number}: expected user:verifier")
+            val verifier = pg_scram_parse_verifier(line.slice(colon + 1, line.byte_len()))
+            if verifier.is_none(): return Err("line {number}: invalid SCRAM-SHA-256 verifier")
+            users[line.slice(0, colon)] = verifier.unwrap()
+    if users.len() == 0: return Err("no users")
+    Ok(users)
+
+class PgScramExchange:
+    verifier: PgScramVerifier
+    # False for an unknown user: the exchange runs to the end with a made-up
+    # salt and then fails exactly like a wrong password.
+    known: bool
+    header: text
+    client_first_bare: text
+    server_first: text
+    nonce: text
+
+    static fn start(users: Dict<text, PgScramVerifier>, user: text, decoy_secret: [u8]) -> PgScramExchange:
+        val known = users.contains_key(user)
+        var verifier = if known: users[user] else: _pg_scram_decoy(user, decoy_secret)
+        # Answer with a real user's iteration count, or the count gives it away.
+        if not known and users.len() > 0: verifier.iterations = users[users.keys()[0]].iterations
+        PgScramExchange(verifier: verifier, known: known, header: "", client_first_bare: "",
+            server_first: "", nonce: "")
+
+    me first(message: text, server_nonce: text) -> Result<text, text>:
+        val parts = message.split(",")
+        if parts.len() < 4 or (parts[0] != "n" and parts[0] != "y") or parts[1] != "":
+            return Err("unsupported SCRAM channel binding or authorization identity")
+        if not parts[2].starts_with("n=") or not parts[3].starts_with("r=") or parts[3].byte_len() < 3:
+            return Err("malformed SCRAM client-first message")
+        self.header = parts[0] + ",,"
+        self.client_first_bare = message.slice(self.header.byte_len(), message.byte_len())
+        self.nonce = parts[3].slice(2, parts[3].byte_len()) + server_nonce
+        self.server_first = "r={self.nonce},s={self.verifier.salt},i={self.verifier.iterations}"
+        Ok(self.server_first)
+
+    # The server-final message, or None when the proof does not match.
+    fn finish(message: text) -> text?:
+        val parts = message.split(",")
+        if parts.len() != 3 or not parts[2].starts_with("p="): return None
+        if parts[0] != "c=" + base64_encode_bytes(_scram_bytes(self.header)): return None
+        if self.nonce == "" or parts[1] != "r=" + self.nonce: return None
+        val proof = base64_decode_bytes(parts[2].slice(2, parts[2].byte_len()))
+        if proof.len() != 32: return None
+        val signed = _scram_bytes(self.client_first_bare + "," + self.server_first + "," + parts[0] + "," + parts[1])
+        val signature = hmac_sha256_bytes(self.verifier.stored_key, signed)
+        var client_key: [u8] = []
+        var i = 0
+        while i < 32:
+            client_key.push((proof[i].to_i64() ^ signature[i].to_i64()).to_u8())
+            i = i + 1
+        val matches = constant_time_compare_bytes(sha256_bytes(client_key), self.verifier.stored_key)
+        if not matches or not self.known: return None
+        Some("v=" + base64_encode_bytes(hmac_sha256_bytes(self.verifier.server_key, signed)))
+
+fn _pg_scram_decoy(user: text, secret: [u8]) -> PgScramVerifier:
+    # The salt must not change between attempts, or it would tell users apart.
+    val key = hmac_sha256_bytes(secret, _scram_bytes(user))
+    PgScramVerifier(iterations: PG_SCRAM_ITERATIONS, salt: base64_encode_bytes(key.slice(0, 16)),
+        stored_key: key, server_key: key)
+
+export PgScramVerifier, PgScramExchange, PG_SCRAM_MECHANISM
+export pg_scram_make_verifier, pg_scram_parse_verifier, pg_scram_parse_users
