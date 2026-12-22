@@ -1,0 +1,37 @@
+# In-process privilege drop in COMPILED code; the interpreted twin is
+# test/01_unit/lib/nogc_sync_mut/io/privdrop_v1_root_spec.spl. Needs uid 0, for
+# which a user namespace is enough:
+#   bin/simple native-build --source src/lib --entry-closure --entry <this> -o /tmp/pd
+#   podman unshare /tmp/pd
+# Prints "privdrop: ok" and exits 0, or says what is wrong.
+use std.nogc_sync_mut.io.privdrop_v1.{PosixUidV1, PosixGidV1, PrivCredentialV1, privdrop_self_v1}
+
+@unsafe(reason: "effective user id, read independently of the module under test; contract: never fails", capabilities: [ffi])
+extern fn geteuid() -> u32
+
+fn target() -> PrivCredentialV1:
+    PrivCredentialV1(uid: PosixUidV1(value: 1234), gid: PosixGidV1(value: 1235), groups: [PosixGidV1(value: 1235), PosixGidV1(value: 1236)])
+
+fn uid_now() -> i64:
+    unsafe(capabilities: [ffi]):
+        geteuid() as i64
+
+fn main() -> i64:
+    if uid_now() != 0:
+        print "privdrop: start this as uid 0"
+        return 4
+    match privdrop_self_v1(target()):
+        case Err(error):
+            print "privdrop: refused at {error.step} errno {error.errno}"
+            return 1
+        case Ok(_): ()
+    if uid_now() != 1234:
+        print "privdrop: Ok, but the uid is {uid_now()}"
+        return 2
+    match privdrop_self_v1(target()):
+        case Ok(_):
+            print "privdrop: a process without privilege dropped again"
+            return 3
+        case Err(_): ()
+    print "privdrop: ok"
+    0

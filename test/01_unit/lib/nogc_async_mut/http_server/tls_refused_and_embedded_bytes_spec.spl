@@ -1,0 +1,57 @@
+"""What the server cannot do it says at once, and the embedded server sends a
+file that is not text as it is."""
+
+use std.spec
+use std.http_server.embedded.{EmbeddedHttpServer, _embedded_write_all_bytes}
+use std.http_server.server.{HttpServer}
+use std.http_server.types.{HttpRequestData, default_server_config}
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+use std.nogc_sync_mut.io_runtime.{dir_create_all, file_write_bytes}
+
+val DIR = "build/test_embedded_bytes"
+val IMAGE = [137u8, 80u8, 0u8, 255u8, 10u8]
+
+describe "a server configured for TLS":
+    it "refuses to start and names the record":
+        var config = default_server_config()
+        config.listen_addr = "127.0.0.1:18978"
+        config.worker_count = 1
+        config.tls_enabled = true
+        config.tls_cert_path = "test/fixtures/crypto/x25519mlkem768/localhost_ed25519_cert.pem"
+        config.tls_key_path = "test/fixtures/crypto/x25519mlkem768/localhost_ed25519_key.pem"
+        var server = HttpServer.new(config)
+        match server.start():
+            Ok(_): expect("start").to_equal("refused")
+            Err(error):
+                expect("{error}").to_contain("TLS is not available")
+                expect("{error}").to_contain("async_http_tls_listener_incomplete_2026-12-22.md")
+        match TcpListener.bind(config.listen_addr):
+            Ok(listener): listener.close()
+            Err(_): expect("port").to_equal("free")
+
+describe "the embedded server":
+    it "answers with the bytes of a file that is not text":
+        dir_create_all(DIR)
+        file_write_bytes("{DIR}/a.png", IMAGE)
+        file_write_bytes("{DIR}/a.txt", "plain".bytes())
+        var server = EmbeddedHttpServer.new("127.0.0.1:18979")
+        server.set_static_root(DIR)
+        val request = HttpRequestData(method: "GET", path: "/a.png", query: "", version: "HTTP/1.1", headers: [], body: "", params: {}, peer_addr: "")
+        val image = server._dispatch_request(request)
+        expect(image.status).to_equal(200)
+        expect(image.body_bytes).to_equal(IMAGE)
+        request.path = "/a.txt"
+        expect(server._dispatch_request(request).body).to_equal("plain")
+
+    it "writes every byte, in windows":
+        var data: [u8] = []
+        for i in 0..20000:
+            data.push((i * 7 % 256) as u8)
+        val listener = TcpListener.bind("127.0.0.1:18979").unwrap()
+        val client = TcpStream.connect("127.0.0.1:18979").unwrap()
+        val accepted = listener.accept().unwrap()
+        expect(_embedded_write_all_bytes(accepted.fd, data)).to_equal(true)
+        expect(client.read_exact(20000).unwrap() == data).to_equal(true)
+        accepted.close()
+        client.close()
+        listener.close()
