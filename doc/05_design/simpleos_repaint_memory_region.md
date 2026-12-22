@@ -1,6 +1,7 @@
 # SimpleOS: give back the memory of a repaint
 
-Status: written, off by default, NOT yet built or run. Only the C syntax was checked.
+Status: written, off by default. The self-check passes on the host. No kernel has
+been built with it yet.
 Problem: `doc/08_tracking/bug/simpleos_desktop_repaint_heap_growth_2026-12-23.md`
 
 ## Goal
@@ -76,8 +77,10 @@ page tables and device rings. This was found by reading the callers, not by a te
 ## Cost
 
 Marking touches every live byte that is not skipped. The boot C files are compiled
-without optimisation, so the scan loop is written in assembler. Time per
-collection has not been measured. Above about 8 ms it must run only when idle.
+without optimisation, so the scan loop is written in assembler. Artificial
+heaps on a Windows host took 11 to 16 ms with 20 MB of pixels and 43 to 49 ms with
+200 MB, each with 50,000 objects. That is above 8 ms, so a collection waits for a
+pause in the input unless the reserve is reached. The kernel is not measured yet.
 
 ## Tests
 
@@ -91,8 +94,18 @@ Still to do, with the desktop kernel as a host process: 300 drag repaints, 20 th
 switches and 20 F11 pairs in modes 2 and 3, every frame byte-identical to mode 0;
 the live heap after each collection; time per collection at 1440x900 and 3840x2160.
 
+## The peak
+
+F11 at 3840x2160 peaked at 408 MB with 218 MB live afterwards (old base). Reusing
+buffers between repaints would not lower that: the large blocks are needed at the
+same time. Besides the 66 MB scratch surface and the 62 MB web surface, one glass
+box over the whole window holds three buffers of 62 MB in
+`draw_ir_glass_material.spl`: the backdrop, the horizontally blurred copy and the
+result. The second pass reads only 2r+2 rows of the blurred copy at a time, so a
+ring of that many rows could replace it and save about 62 MB. Proposed, not done.
+
 ## Open
 
-- The peak: F11 and theme switches allocate large pixel buffers before the old ones
-  can be freed. Reusing those buffers is a separate step.
-- Port to the separate simple-os repository.
+- Pixel buffers hold no addresses but are scanned. Marking them when they are
+  allocated would shorten a collection. Decide with the kernel's real times.
+- Port to the simple-os repository: committed locally there, not pushed or built.
