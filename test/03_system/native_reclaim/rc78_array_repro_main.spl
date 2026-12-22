@@ -1,0 +1,241 @@
+# Reproducers for native array defects measured on rc.78 (bug records name the
+# case). Run under `/usr/bin/time -v` and compare "Maximum resident set size"
+# with the `none` case.
+#
+#   rc78_array_repro_main none
+#   rc78_array_repro_main drop      1000 dropped local arrays of 64 KB are never freed
+#   rc78_array_repro_main bind      `val x = holder.rows[i]` copies the 64 KB element, 1000 times
+#   rc78_array_repro_main argument  the same element passed as an argument: no copy
+#   rc78_array_repro_main zeros     [0u8; 8388608] costs 8 bytes per element
+#   rc78_array_repro_main pushed    the same array built by push costs 1 byte per element
+#   rc78_array_repro_main ifexpr    a [u8] out of an `if` expression costs 8 bytes per element
+#   rc78_array_repro_main direct    the same [u8] used directly
+#   rc78_array_repro_main u64box    stores of u64 >= 2^60 into one [u64] of 8 elements allocate a box each
+#   rc78_array_repro_main u64small  the same stores with small values
+#   rc78_array_repro_main oob       out-of-range reads return a value and the program continues
+#   rc78_array_repro_main fnarray <push|field|store>   an array of closures: push only, call an
+#                                   element of a class field, or assign an element. Expected sum=9.
+#   rc78_array_repro_main oom       run under `ulimit -v 65536`: objects are allocated until memory
+#                                   runs out; a failed allocation must stop cleanly, not write to address 0
+#   rc78_array_repro_main oomzeros  under `ulimit -v 65536`: `[0u8; 20000000]` (160 MB) cannot be allocated;
+#                                   expected a stop, observed length is printed
+#   rc78_array_repro_main oomgrow   under `ulimit -v 65536`: push bytes until memory runs out; expected a
+#                                   stop, a mismatch between pushes and len() is exit 3
+#   rc78_array_repro_main oobdyn <u8push|i64push|zeros|slice|field> <index>
+#                                   one read at a run-time index of a 4-element array that
+#                                   sits between two 4096-element arrays of 171
+
+use std.sffi.cli_args.{cli_get_args}
+
+fn filled(n: i64, value: i64) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < n:
+        out.push(value.to_u8())
+        i = i + 1
+    out
+
+class Holder:
+    rows: [[u8]]
+
+fn first_plus_len(data: [u8]) -> i64:
+    data.len() + (data[0] as i64)
+
+fn bind_once(holder: Holder) -> i64:
+    val row = holder.rows[0]
+    row.len() + (row[0] as i64)
+
+fn run_oob() -> i64:
+    val before = filled(4096, 171)
+    val small = filled(4, 7)
+    val after = filled(4096, 171)
+    var nonzero_high = 0
+    var i = 4
+    while i < 70000:
+        if (small[i] as i64) != 0:
+            nonzero_high = nonzero_high + 1
+        i = i + 1
+    var nonzero_low = 0
+    i = 5
+    while i < 70000:
+        if (small[0 - i] as i64) != 0:
+            nonzero_low = nonzero_low + 1
+        i = i + 1
+    val last = small[0 - 1] as i64
+    val cut = small[2:100]
+    print "oob u8: {nonzero_high} non-zero of 69996 reads above the end, {nonzero_low} non-zero of 69995 reads below -len, small[-1]={last}"
+    print "oob u8: small[2:100].len()={cut.len()}; neighbours intact={before[0] as i64},{after[4095] as i64}"
+    val words: [i64] = [11, 22, 33]
+    print "oob i64: words[-1]={words[0 - 1]}"
+    val word_high = words[9]
+    print "oob i64: words[9]={word_high} (no trap)"
+    if nonzero_high != 0 or nonzero_low != 0:
+        return 1
+    0
+
+# Not text.to_int(): on rc.78 its result used as an i64 index arrives as 8 * n.
+fn signed_arg(s: text) -> i64:
+    var out = 0
+    var negative = false
+    for b in s.bytes():
+        val d = (b as i64) - 48
+        if d >= 0 and d <= 9:
+            out = out * 10 + d
+        else:
+            negative = true
+    if negative:
+        return 0 - out
+    out
+
+class Packet:
+    body: [u8]
+
+class Cell:
+    a: i64
+    b: i64
+    c: i64
+
+class Hooks:
+    hooks: [fn(i64) -> i64]
+
+fn run_fnarray(how: text) -> i64:
+    val base = filled(5, 1)
+    var hooks: [fn(i64) -> i64] = []
+    hooks.push(\x: x + 1)
+    hooks.push(\x: x + base.len())
+    if how == "push":
+        print "fnarray push len={hooks.len()}"
+        return 0
+    if how == "field":
+        val holder = Hooks(hooks: hooks)
+        val sum = holder.hooks[0](1) + holder.hooks[1](2)
+        print "fnarray field sum={sum}"
+        return if sum == 9: 0 else: 3
+    hooks[0] = \x: x * 2
+    val sum = hooks[0](1) + hooks[1](2)
+    print "fnarray store sum={sum}"
+    if sum == 9: 0 else: 3
+
+fn run_oomzeros() -> i64:
+    val big = [0u8; 20000000]
+    print "oomzeros len={big.len()} (asked for 20000000)"
+    if big.len() != 20000000:
+        return 3
+    0
+
+fn run_oomgrow() -> i64:
+    var data: [u8] = []
+    var n = 0
+    while n < 400000000:
+        data.push(7u8)
+        n = n + 1
+        if n % 1048576 == 0 and data.len() != n:
+            print "oomgrow pushes={n} len={data.len()}"
+            return 3
+    print "oomgrow: {n} bytes without running out of memory (set ulimit -v)"
+    0
+
+fn run_oom() -> i64:
+    var cells: [Cell] = []
+    var n = 0
+    while n < 100000000:
+        cells.push(Cell(a: n, b: n, c: n))
+        n = n + 1
+    print "oom: {n} objects without running out of memory (set ulimit -v)"
+    0
+
+fn i64_filled(n: i64, value: i64) -> [i64]:
+    var out: [i64] = []
+    var i = 0
+    while i < n:
+        out.push(value)
+        i = i + 1
+    out
+
+fn run_oob_dynamic(kind: text, index: i64) -> i64:
+    var got = 0 - 777
+    if kind == "u8push":
+        val before = filled(4096, 171)
+        val small = filled(4, 7)
+        val after = filled(4096, 171)
+        got = small[index] as i64
+    elif kind == "i64push":
+        val before = i64_filled(4096, 171)
+        val small = i64_filled(4, 7)
+        val after = i64_filled(4096, 171)
+        got = small[index]
+    elif kind == "zeros":
+        val before = filled(4096, 171)
+        var small: [u8] = [0u8; 4]
+        small[0] = 7u8
+        small[3] = 7u8
+        val after = filled(4096, 171)
+        got = small[index] as i64
+    elif kind == "slice":
+        val whole = filled(4096, 171)
+        val small = whole[100:104]
+        got = small[index] as i64
+    elif kind == "field":
+        val before = filled(4096, 171)
+        val packet = Packet(body: filled(4, 7))
+        val after = filled(4096, 171)
+        got = packet.body[index] as i64
+    print "oobdyn {kind}[{index}] = {got}"
+    0
+
+fn main() -> i64:
+    val args = cli_get_args()
+    if args.len() > 3 and args[1] == "oobdyn":
+        return run_oob_dynamic(args[2], signed_arg(args[3]))
+    val which = if args.len() > 1: args[1] else: "none"
+    if which == "oob":
+        return run_oob()
+    if which == "fnarray":
+        return run_fnarray(args[2])
+    if which == "oomzeros":
+        return run_oomzeros()
+    if which == "oomgrow":
+        return run_oomgrow()
+    if which == "oom":
+        return run_oom()
+    val block = filled(65536, 120)
+    val holder = Holder(rows: [block])
+    var total = 0
+    if which == "zeros":
+        var zeros: [u8] = [0u8; 8388608]
+        var at = 0
+        while at < 8388608:
+            zeros[at] = 1u8
+            at = at + 4096
+        total = zeros.len()
+    elif which == "pushed":
+        total = filled(8388608, 1).len()
+    elif which == "u64box" or which == "u64small":
+        val base = if which == "u64box": 1152921504606846976 else: 1000
+        var state: [u64] = []
+        var k = 0
+        while k < 8:
+            state.push(0u64)
+            k = k + 1
+        var n = 0
+        while n < 1000000:
+            state[n % 8] = (base + n) as u64
+            n = n + 1
+        total = state[7] as i64
+    else:
+        var n = 0
+        while n < 1000:
+            if which == "drop":
+                total = total + filled(65536, n).len()
+            elif which == "bind":
+                total = total + bind_once(holder)
+            elif which == "argument":
+                total = total + first_plus_len(holder.rows[0])
+            elif which == "ifexpr":
+                val part = if block.len() > 0: block else: block[0:1]
+                total = total + first_plus_len(part)
+            elif which == "direct":
+                total = total + first_plus_len(block)
+            n = n + 1
+    print "case={which} total={total}"
+    0
