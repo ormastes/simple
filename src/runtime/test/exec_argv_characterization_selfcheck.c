@@ -21,6 +21,7 @@
 int64_t rt_process_spawn_async(const char* cmd, const char** args, int64_t arg_count);
 int64_t rt_process_spawn_guarded(const char* cmd, const char** args, int64_t arg_count);
 
+#ifndef CHAR_PLATFORM_SPAWN /* that build links exec_argv_platform_spawn.c */
 /* runtime_legacy_core.c references these from the full runtime; the spawn
  * entry points under test never call them. */
 void* rt_array_new(void) { return 0; }
@@ -32,6 +33,7 @@ int64_t rt_text_slice_audit_level(void) { return 0; }
 void rt_text_slice_audit_note(void) {}
 int64_t rt_time_now_monotonic_ms(void) { return char_now_ms(); }
 int64_t rt_value_bool(void) { return 0; }
+#endif
 
 static char g_out[4096];
 
@@ -130,6 +132,9 @@ static void t_guarded(void) {
     CHECK(rt_process_spawn_guarded("/bin/true", one, -1) == -1);   /* arg_count < 0 */
     CHECK(rt_process_spawn_guarded("/bin/true", one, INT64_MIN) == -1);
     CHECK(rt_process_spawn_guarded("/bin/true", NULL, 1) == -1);
+    const char* withnull[] = { "x", NULL };
+    CHECK(rt_process_spawn_guarded("/bin/true", withnull, 2) == -1);
+    CHECK(rt_process_spawn_guarded("/bin/true", one, 32769) == -1); /* gate before deref */
     check_zero_args(rt_process_spawn_guarded);
     check_argv_roundtrip(rt_process_spawn_guarded, "guarded");
     check_argv_many(rt_process_spawn_guarded);
