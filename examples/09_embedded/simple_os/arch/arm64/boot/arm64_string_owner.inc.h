@@ -2,9 +2,11 @@
  * compiler's length and byte offsets remain unchanged. Only an exact live
  * handle may release storage. Borrowed pointers never serve as metadata. */
 typedef struct ArmStringOwner {
-    struct ArmStringOwner *next;
+    /* Keep next last so refs does not abut RuntimeString.hdr.type and get
+     * merged by -O2 into an unaligned 8-byte store when the MMU is off. */
     uint32_t bytes;
     uint32_t refs;
+    struct ArmStringOwner *next;
 } ArmStringOwner;
 _Static_assert(sizeof(ArmStringOwner) == 16, "preserve heap alignment");
 
