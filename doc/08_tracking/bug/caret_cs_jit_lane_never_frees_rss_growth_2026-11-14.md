@@ -899,3 +899,14 @@ Honest boundaries (remain open):
   - `stage4-current` (Dec-16 binary) parsed, resolved, and HIR-lowered all `413/413` modules with `0` errors (`succeeded=413 failed=0`, including `rc_retain_v1.spl` and `rc_stage3_fresh_and_borrowing_text_spec.spl`), then crashed post-HIR with `-1073741819` (`0xC0000005`, `elapsed_ms=609000`).
   - Scratch `rc.76 native-build` probe refused immediately by `SCV-E-ADMISSION` (`entry and --source dirs must live under the git checkout root C:/dev/simple`, `PROBE_BUILD_RC=1`).
 - **Status:** Remains `open` pending rebuilt Stage-2/3/4 native execution of `rc_stage3_fresh_and_borrowing_text_spec.spl` and `cs_sim`/`cs_main` RSS re-measurement.
+
+### 2026-12-22: user-call array consumed by `rt_array_free` no longer double-counted (goal-cjit, Linux aarch64)
+
+- **Probe method.** A full `cs_main` native build did not finish within 30 min on this host (HIR 111/1378 modules), so leak classes were isolated with standalone micro probes built by a Stage 2 copy (s2w6, includes the 12-18 and 12-20 changes) at `SIMPLE_NATIVE_TEXT_RC=3`, each printing its own `VmHWM`. Bytes/call = (HWM at 100k - HWM at 20k) / 80k.
+- **Fixed class: `val a = user_fn(); ...; rt_array_free(a)`** (634 B/call for a 40-element `[i64]`). The callee returns the array with one Ret count, the Copy into the named holder retained it again (rc 2), and `rt_array_free` only decrements a count above 1 and refuses, so the whole array leaked. `rc_text_release_v1` (`src/compiler/50.mir/array_move/rc_retain_v1.spl`) now lets the single-use pass-through chain of a stage-3 user-call array birth that an explicit `rt_array_free` consumes adopt the callee count. It applies only at level 3 and only to non-`rt_*` callees, so it can never free more than RC=0 already does.
+  - Native evidence (hand-patched IR: that one retain removed, same objects relinked): 500k calls, `VmHWM` 68,740 kB -> 1,392 kB (20k 3,904 -> 1,376; 100k 15,904 -> 1,388).
+  - Spec: `test/01_unit/compiler/50.mir/rc_stage3_user_array_explicit_free_spec.spl`, 4/4 on the seed. Its positive case fails without the fix.
+- **Still open (micro-probe bytes/call):**
+  - **Returned accumulator `var` (not fixed).** When the old value is `rt_string_free`-d on overwrite, the final value is never made an rc root, so the caller's release is a no-op: `var r = ""; r = "{r}ab"; r` 54; `_cs_fit_impl`-shaped `cs_fit` 332; `styled` / `style_to_ansi` 260. Sharing at `Ret` is unsafe without proving that the value is not also held unrooted elsewhere.
+  - **Other classes.** `text_codepoints(line).len()` unbound leaks 152, a different class that has not been classified. `make_style` + `styled` leaks 472.
+- **Status:** stays `open`. Native execution of the compiler fix is pending a Stage 2 rebuild that includes it, followed by `cs` re-measurement.
