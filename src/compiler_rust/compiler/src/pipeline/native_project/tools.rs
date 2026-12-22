@@ -725,8 +725,6 @@ fn build_c_runtime_library(
         "runtime_workspace_storage_v1.h",
         "runtime_value.h",
         "runtime.h",
-        "runtime_aes256_gcm_core_impl.h",
-        "runtime_crypto_sffi_v2_impl.h",
         "runtime_core_intrinsics_impl.h",
         "runtime_shared_parse_cell_private.h",
         "runtime_packed_span.h",
