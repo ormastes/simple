@@ -6398,6 +6398,7 @@ impl BrowserSession:
             script.contains("transitioncancel")
 
     me _compute_current_layout_readback() -> LayoutReadbackResult:
+        self.layout_pass_count = self.layout_pass_count + 1
         val vw = if self.css_animation_viewport_width > 0: self.css_animation_viewport_width else: self.viewport_width
         val vh: i32 = self.viewport_height
         val html = self.render_html_document()
@@ -6542,14 +6543,45 @@ impl BrowserSession:
             self.runtime_state = Some(state)
 
     me _ensure_layout_readback_published():
-        if not self.layout_readback_dirty and self.last_layout_snapshots.len() > 0:
+        if self.last_layout_snapshots.len() > 0:
+            # A pending change must be compared here: publishing it without
+            # detection would clear the flag and lose its transitions.
+            if self.layout_readback_dirty:
+                self._refresh_layout_and_detect_transitions()
             return
         val res = self._compute_current_layout_readback()
-        if self.last_layout_snapshots.len() == 0:
-            self.last_layout_snapshots = res.snapshots
-            self.last_layout_idx_by_nid = res.snapshot_index_by_node_id
+        self.last_layout_snapshots = res.snapshots
+        self.last_layout_idx_by_nid = res.snapshot_index_by_node_id
         self._publish_layout_readback_to_runtime(res)
         self.layout_readback_dirty = false
+
+    # A host that changes style state itself (hover, press, focus) calls this
+    # once before the first change of an input event, after advancing the
+    # clock, and `finish_style_state_change` once after the last one.
+    me begin_style_state_change():
+        """Settle earlier changes and store the styles transitions start from."""
+        if self._html_has_css_fx():
+            self.layout_readback_active = true
+            self._ensure_layout_readback_published()
+
+    me finish_style_state_change():
+        """Start, keep or reverse the transitions of the changes since `begin`."""
+        if self._html_has_css_fx() and self.layout_readback_dirty:
+            self._refresh_layout_and_detect_transitions()
+
+    fn needs_animation_frames() -> bool:
+        """True while a transition or CSS animation still changes the page. The
+        host draws one more frame after this turns false: the end state."""
+        if self.css_transitions.len() > 0:
+            return true
+        if self.css_animation_reconcile_pending and self._html_has_keyframes():
+            return true
+        for inst in self.css_animation_instances:
+            if not inst.paused and inst.duration_ms > 0:
+                val end_ms = browser_css_animation_end_mono_ms(inst, self.animation_start_time_ms)
+                if end_ms < 0 or self.monotonic_time_ms < end_ms:
+                    return true
+        false
 
     me _ensure_layout_readback_published_for_script(script: text):
         self._note_css_fx_listened_types(script)
