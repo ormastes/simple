@@ -21,7 +21,7 @@ use compiler.backend.codegen_types.{Codegen, CodegenOutput, CodegenOutputKind}
 use compiler.backend.runtime_compiler.{_get_temp_dir}
 use compiler.backend.cranelift_gemm_fusion.{GemmAddFusion, detect_gemm_add_pair, is_gemm_add_candidate}
 use compiler.backend.cranelift_global_address.*
-use compiler.backend.cranelift_runtime_imports.{translate_runtime_import_call_f64_i64, translate_runtime_import_call_i64_f64, translate_runtime_import_call_i64_i64_f64_i64, translate_runtime_import_call_i64, translate_runtime_import_call_i8, translate_runtime_import_call_void, cl_declare_import_function, cl_import_ledger_begin, cl_import_ledger_end, cl_jit_refuse_call_abi, cl_jit_import_refused, cl_aot_call_abi_begin, cl_aot_call_abi_end, cl_aot_refuse_call_abi}
+use compiler.backend.cranelift_runtime_imports.{translate_runtime_import_call_f64_i64, translate_runtime_import_call_i64_f64, translate_runtime_import_call_i64_i64_f64_i64, translate_runtime_import_call_i64, translate_runtime_import_call_i8, translate_runtime_import_call_void, cl_declare_import_function, cl_import_ledger_begin, cl_import_ledger_end, cl_jit_refuse_call_abi, cl_jit_import_refused, cl_aot_call_abi_begin, cl_aot_call_abi_end, cl_aot_refuse_call_abi, cl_runtime_is_hosted}
 use compiler.backend.mir_target_context_provider.{backend_requested_aot_target_triple}
 use compiler.backend.aot_target_normalization.{backend_normalize_requested_aot_target}
 use compiler.backend.linker.platform_defaults.{resolve_hardening}
@@ -330,6 +330,15 @@ pub fn cranelift_simpleos_ssp_compile_guard(
         return Err(compileerror_backend_error(BackendKind.Cranelift, policy.refusal_reason))
     Ok(true)
 
+pub fn cranelift_links_hosted_runtime(target_triple: text, bare_metal: bool) -> bool:
+    """Whether the hosted C or Rust runtime is linked. An empty triple is the
+    host. Same rule as `int_pow_stop_symbol` of the LLVM lowering."""
+    if bare_metal: return false
+    if target_triple == "": return true
+    for hosted in ["linux", "freebsd", "darwin", "macos", "windows"]:
+        if target_triple.contains(hosted): return true
+    false
+
 fn cranelift_resolve_aot_target_triple(target: CodegenTarget, retained_target_triple: text?) -> text:
     if val triple = retained_target_triple:
         return backend_normalize_requested_aot_target(triple)
@@ -472,7 +481,7 @@ pub fn cranelift_compile_module_direct(options: BackendCompileOptions, module: M
         return Err(compileerror_backend_error(BackendKind.Cranelift,
             "Failed to declare module statics"))
 
-    cl_aot_call_abi_begin(cl_module)
+    cl_aot_call_abi_begin(cl_module, cranelift_links_hosted_runtime(target_triple, bare_metal))
     val failed_function = cranelift_declare_and_compile_functions(cl_module, module, global_handles, false)
     # Reported before a function failure: the placeholder a refused call
     # leaves behind may be what failed that function.
@@ -533,7 +542,7 @@ impl Codegen for CraneliftCodegenAdapter:
         # recorded, not fatal: every function is still lowered so the module
         # reports all of its refusals, and the module fails below -- before
         # any object is emitted -- instead of aborting the codegen worker.
-        cl_aot_call_abi_begin(cl_module)
+        cl_aot_call_abi_begin(cl_module, cranelift_links_hosted_runtime(target_triple, self.bare_metal))
         var failed_function = ""
         for func in mir_module_functions_sorted(module):
             if failed_function == "":
@@ -1965,7 +1974,7 @@ fn cl_translate_binop(ctx: i64, cl_module: i64, op: MirBinOp, left_value: i64, r
             if is_float:
                 cl_translate_float_binary_import(ctx, cl_module, "rt_math_pow", a, b, float_type)
             else:
-                cl_translate_integer_power(ctx, a, b, operand_is_unsigned(right_operand, func))
+                cl_translate_integer_power(ctx, cl_module, a, b, operand_is_unsigned(right_operand, func))
         case BitAnd:
             cranelift_band(ctx, a, b)
         case BitOr:
@@ -2053,9 +2062,10 @@ fn cl_mask_shift_count(ctx: i64, count: i64, result_type: MirType) -> i64:
         case _: 63
     cranelift_band(ctx, count, cranelift_iconst(ctx, CL_TYPE_I64, mask))
 
-fn cl_translate_integer_power(ctx: i64, base: i64, exponent: i64, unsigned_exponent: bool) -> i64:
+fn cl_translate_integer_power(ctx: i64, cl_module: i64, base: i64, exponent: i64, unsigned_exponent: bool) -> i64:
     # Emit wrapping I64 multiplication, avoiding the signed C intrinsic's
     # overflow and signed-exponent ABI. Unsigned exponents consume all 64 bits.
+    # A negative signed exponent is a runtime error, as on every other lane.
     val zero = cranelift_iconst(ctx, CL_TYPE_I64, 0)
     val one = cranelift_iconst(ctx, CL_TYPE_I64, 1)
     val base_addr = cranelift_stack_addr(ctx, cranelift_stack_slot(ctx, 8, 8), 0)
@@ -2074,8 +2084,9 @@ fn cl_translate_integer_power(ctx: i64, base: i64, exponent: i64, unsigned_expon
         val is_negative = cranelift_icmp(ctx, CL_CMP_SLT, exponent, zero)
         cranelift_brif(ctx, is_negative, negative, header)
         cranelift_switch_to_block(ctx, negative)
-        cranelift_store(ctx, zero, result_addr, 0)
-        cranelift_jump(ctx, done)
+        if cl_runtime_is_hosted(cl_module):
+            translate_runtime_import_call_void(ctx, cl_module, "rt_trap_negative_exponent", [])
+        cranelift_trap(ctx, 1)
     else:
         cranelift_jump(ctx, header)
     cranelift_switch_to_block(ctx, header)
