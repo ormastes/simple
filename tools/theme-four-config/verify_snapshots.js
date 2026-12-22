@@ -47,6 +47,8 @@ for (const id of process.argv.slice(2).length ? process.argv.slice(2) : ["liquid
   chk("font_size_px", parseInt(plain(titleDecl("font-size"), /^\d+px$/) || tok(base, "--font-size-base"), 10));
   chk("font_weight", parseInt(plain(titleDecl("font-weight"), /^\d+$/) || tok(base, "--font-weight-normal") || "400", 10));
   say(new RegExp(`id: "${id}", family_id: "${famId}"`).test(gen), `${id}: id and family ${famId}`);
+  // The desktop chrome block: every field against the rules of the package CSS; absent where the package asks for none.
+  { const r = require("./snapshot_chrome.js").check(id, false); say(r.ok, `${id}: desktop chrome, ${r.messages.join("; ")}`); }
   say(gen.includes(`source_reference: "${sdnRoot(theme, "source_raw_reference")}"`), `${id}: source reference`);
 }
 console.log(bad ? `FAILED: ${bad}` : "all snapshot checks passed");

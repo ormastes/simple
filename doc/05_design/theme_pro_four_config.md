@@ -1449,3 +1449,35 @@ package CSS and falls back to the base tokens. It accepts a plain number only. T
 Not changed: aetheric, fluid and aqua declare `font-weight: var(--font-weight-bold)` (650 or 600) on `.wm-title`, and
 their snapshots say 400 too. An existing assertion pins 400 for the default theme and other lanes hold baselines of those
 themes, so they keep the base weight until that is decided.
+
+### 17.17 Desktop chrome block in the snapshots (2026-12-23)
+
+Design of the reader: `doc/05_design/ui/wm_chrome_from_theme_snapshot.md` (SimpleOS lane). `ThemeRenderSnapshot.chrome`
+(`ThemeDesktopChrome`, 52 fields) carries wallpaper layers, the focused and idle window surface, title strip, window
+buttons, content well, top bar and dock. It is outside `material`; `material_sha256`, `source_manifest_sha256` and the
+composed CSS do not change.
+
+- **Source:** the exact `.wm-*` rules of the composed package CSS with `var()` resolved, never a size token by name
+  (`.wm-window` is 26 px where `--radius-lg` is 20 px). Rules inside at-rules do not count; a comma inside `:is()` does
+  not split a selector list.
+- **Switch:** a package gets the block when its own `base.css` declares `--ui-solid-shell`. Only the four configs do.
+  A dedicated token is better and waits until the CSS is no longer frozen; a manifest key would change the
+  fingerprint written into the served CSS.
+- **Code:** resolver `_desktop_chrome_from_css` in `theme_package.spl`; print code in `theme_sync.spl`; reference
+  `tools/theme-four-config/chrome_model.js`; check and stand-in writer `snapshot_chrome.js`, also run by
+  `verify_snapshots.js` (all 52 fields of the four, and no trace of the block in the other five files).
+- **Wire:** `theme_render_snapshot_wire_v2_*`: the version 1 fields, then `semantic.*` and `chrome.*`. Version 1 is
+  unchanged; it never carried the semantic colours.
+
+What the block cannot say (listed by `node tools/theme-four-config/snapshot_chrome.js --notes`):
+
+| Theme | Not in the block |
+|---|---|
+| liquid dark, liquid light | the sheen of a window (a gradient image on `.wm-window`); the highlight of the window buttons (a gradient image) |
+| glass dark, glass light | the dock dot is 12 x 2 px, the block has one size (the height, 2) |
+| all four | glint and caustic lines (pseudo-elements); hover, pressed and focus states; the label plate under a title |
+| liquid, focused window | Chromium draws a 1 px separator under the title strip in the colour `--ui-titlebar-focus-border`, through a rule of the structural sheet that is more specific than the package rule. The package rule says transparent, and the block carries 0. |
+
+Chromium check of the scene (computed styles of the focused window, bar and dock in liquid light and glass dark):
+radius, rim, fill, blur, shadows, title height and padding, button size and gap, bar and dock rect all equal the block.
+Bar and dock are `border-box`: the bar is 40 / 36 px high, the dock 56 / 54 px (item 44, padding, 1 px border).

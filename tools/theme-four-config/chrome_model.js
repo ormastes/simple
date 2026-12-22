@@ -149,11 +149,11 @@ function chrome(id) {
   const notes = [];                                   // what the block cannot say or could not resolve
   const present = /^\s*--ui-solid-shell\s*:/m.test(pkg.base);
   const block = { present, wallpaper: [], window_focused: DEFAULT_SURFACE(), window_idle: DEFAULT_SURFACE(),
-    title_height_px: 0, title_pad_left_px: 0, title_pad_right_px: 0, title_gap_px: 0, title_separator_rgba: 0, title_icon_px: 0, title_icon_fill_rgba: 0,
+    title_height_px: 0, title_pad_left_px: 0, title_pad_right_px: 0, title_gap_px: 0, title_separator_rgba: 0, title_icon_px: 0, title_icon_fill_rgba: 0, icon_radius_px: 0,
     button_width_px: 0, button_height_px: 0, button_gap_px: 0, button: DEFAULT_SURFACE(), button_group: DEFAULT_SURFACE(), button_glyph_rgba: 0, button_glyph_idle_opacity_milli: 1000,
     content_margin_x_px: 0, content_margin_bottom_px: 0, content_radius_top_px: 0, content_radius_bottom_px: 0, content_fill_rgba: 0, content_padding_px: 0,
-    bar: DEFAULT_SURFACE(), bar_left_px: 0, bar_right_px: 0, bar_top_px: 0, bar_height_px: 0, bar_padding_x_px: 0, bar_item_padding_x_px: 0, bar_font_size_px: 0,
-    dock: DEFAULT_SURFACE(), dock_bottom_px: 0, dock_padding_x_px: 0, dock_padding_y_px: 0, dock_gap_px: 0, dock_item_px: 0, dock_item_padding_x_px: 0, dock_item_radius_px: 0,
+    bar: DEFAULT_SURFACE(), bar_left_px: 0, bar_right_px: 0, bar_top_px: 0, bar_height_px: 0, bar_padding_x_px: 0, bar_item_padding_x_px: 0, item_border_px: 0, bar_font_size_px: 0,
+    dock: DEFAULT_SURFACE(), dock_bottom_px: 0, dock_padding_x_px: 0, dock_padding_y_px: 0, dock_gap_px: 0, dock_item_px: 0, dock_item_padding_x_px: 0, dock_item_gap_px: 0, dock_item_radius_px: 0,
     dock_icon_px: 0, dock_font_size_px: 0, dock_active_fill_rgba: 0, dock_dot_px: 0, dock_dot_bottom_px: 0, dock_dot_active_rgba: 0, dock_dot_running_rgba: 0 };
   if (!present) return { id, block, notes };
   const D = sel => declarations(pkg, sel);
@@ -200,6 +200,7 @@ function chrome(id) {
   block.title_separator_rgba = tb["border-bottom-color"] ? col("title separator", R(tb, "border-bottom-color")) : 0;
   block.title_icon_px = num("title icon size", px(R(D(".wm-titlebar-icon"), "width")));
   block.title_icon_fill_rgba = col("title icon fill", R(D(".wm-round-icon"), "background-color"));
+  block.icon_radius_px = num("icon radius", px(R(D(".wm-round-icon"), "border-radius")));
 
   const lights = D(".wm-traffic-lights"), btn = D(".wm-traffic-lights button"), glyph = D(".wm-traffic-lights button::after");
   block.button_width_px = num("button width", px(R(btn, "width")));
@@ -228,6 +229,7 @@ function chrome(id) {
   block.bar_height_px = num("bar height", px(R(top, "min-height")));
   block.bar_padding_x_px = num("bar padding x", px(R(top, "padding-left")));
   block.bar_item_padding_x_px = num("bar item padding x", px(R(topItem, "padding-left")));
+  block.item_border_px = num("item border width", px(R(topItem, "border-width")));
   block.bar_font_size_px = num("bar font size", px(R(topItem, "font-size")));
 
   const dock = D("#wm-taskbar"), item = D(".wm-taskbar-item"), dotA = D(".wm-taskbar-item.running::after"), dotR = D(".wm-taskbar-item.running:not(.active)::after");
@@ -238,6 +240,8 @@ function chrome(id) {
   block.dock_gap_px = num("dock gap", px(R(dock, "gap")));
   block.dock_item_px = num("dock item size", px(R(item, "min-height")));
   block.dock_item_padding_x_px = num("dock item padding x", px(R(item, "padding-left")));
+  block.dock_item_gap_px = num("dock item gap", px(R(item, "gap")));
+  if (R(item, "border-width") !== R(topItem, "border-width")) notes.push(`item border: the dock item has ${R(item, "border-width")}, the bar item ${R(topItem, "border-width")}; item_border_px carries the bar item`);
   block.dock_item_radius_px = num("dock item radius", px(R(item, "border-radius")));
   block.dock_icon_px = num("dock icon size", px(R(D(".wm-taskbar-icon"), "width")));
   block.dock_font_size_px = num("dock font size", px(R(D(".wm-taskbar-label"), "font-size")));

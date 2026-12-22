@@ -7,7 +7,7 @@ use common.ui.simple_theme.{SimpleTheme}
 use common.ui.glass.tokens.{GlassDesignTokens}
 use common.ui.style.{UITheme, UIThemeColors, Spacing, BorderStyle, FontStyle}
 use common.ui.color.{UIColor}
-use common.ui.theme_render_snapshot.{ThemeShadowLayer, ThemeMaterialSemantics, ThemeSemanticColors, ThemeRenderSnapshot, theme_material_sha256}
+use common.ui.theme_render_snapshot.{ThemeShadowLayer, ThemeMaterialSemantics, ThemeSemanticColors, ThemeRenderSnapshot, ThemeGradientLayer, ThemeChromeSurface, ThemeDesktopChrome, theme_material_sha256}
 use common.ui.native_scalar_text.{ui_native_i64_text}
 use std.common.crypto.sha256.{sha256_text}
 use std.io_runtime.{env_get, file_exists, file_read, read_file}
@@ -277,7 +277,8 @@ fn load_theme_package(theme_id: text) -> ResolvedThemePackage:
                 _css_var(base_css, "--ui-error", ""),
                 0xFFEF4444u32
             )
-        )
+        ),
+        chrome: _desktop_chrome_from_css(base_css, shape_css, composed_css)
     )
 
     val pkg = ResolvedThemePackage(
@@ -875,6 +876,511 @@ fn _wm_window_background_css(composed_css: text) -> text:
             if trimmed.starts_with("background:"):
                 background = trimmed["background:".len():].trim()
     background
+
+# =========================================================================
+# Desktop chrome block (ThemeDesktopChrome)
+#
+# Resolved from the rules of the composed package CSS, never from size
+# tokens by name: `.wm-window` says 26px where `--radius-lg` says 20px.
+# tools/theme-four-config/chrome_model.js is the reference; both must give
+# the same values, and tools/theme-four-config/snapshot_chrome.js compares.
+#
+# Reading rules (same as the reference):
+# - a rule counts when one selector of its list equals the wanted selector;
+#   a comma inside :is(...) does not split the list
+# - rules inside @media, @supports, @container and @keyframes do not count
+# - later rules win per property; !important is dropped
+# - a shorthand sets its longhands (padding, margin, border, border-bottom,
+#   background)
+# - var() is resolved against base.css, then shape.css; a value that does
+#   not resolve keeps the field's default
+# A package asks for the block by declaring --ui-solid-shell in its own
+# base.css. The structural sheet and the other themes do not define it.
+# =========================================================================
+
+fn _chrome_strip_comments(css: text) -> text:
+    var out = ""
+    var rest = css
+    var guard = 0
+    while guard < 100000:
+        guard = guard + 1
+        val start = rest.index_of("/*")
+        if start < 0:
+            return out + rest
+        out = out + rest[0:start]
+        val tail = rest[start + 2:]
+        val finish = tail.index_of("*/")
+        if finish < 0:
+            return out
+        rest = tail[finish + 2:]
+    out
+
+fn _chrome_split_top(value: text, separator: text) -> [text]:
+    # Split at `separator` outside parentheses; empty parts are dropped.
+    var out: [text] = []
+    var current = ""
+    var depth = 0
+    for ch in value.chars():
+        if ch == "(":
+            depth = depth + 1
+            current = current + ch
+        elif ch == ")":
+            if depth > 0:
+                depth = depth - 1
+            current = current + ch
+        elif ch == separator and depth == 0:
+            if current.trim() != "":
+                out.push(current.trim())
+            current = ""
+        else:
+            current = current + ch
+    if current.trim() != "":
+        out.push(current.trim())
+    out
+
+fn _chrome_rules(composed_css: text) -> [text]:
+    # Selector list and body in turn: [head0, body0, head1, body1, ...].
+    var out: [text] = []
+    var in_at_rule = false
+    for piece in _chrome_strip_comments(composed_css).split("}"):
+        val open = piece.index_of("{{")
+        if open < 0:
+            in_at_rule = false
+            continue
+        val head = piece[0:open].trim()
+        if head.starts_with("@"):
+            in_at_rule = true
+            continue
+        if in_at_rule:
+            continue
+        out.push(head)
+        out.push(piece[open + 1:])
+    out
+
+fn _chrome_selector_list_has(selector_list: text, target: text) -> bool:
+    for selector in _chrome_split_top(selector_list, ","):
+        if selector == target:
+            return true
+    false
+
+fn _chrome_words(value: text) -> [text]:
+    var out: [text] = []
+    for word in value.trim().split(" "):
+        if word.trim() != "":
+            out.push(word.trim())
+    out
+
+fn _chrome_box_side(value: text, side: i64) -> text:
+    # CSS 1 to 4 value box: side 0 top, 1 right, 2 bottom, 3 left.
+    val parts = _chrome_words(value)
+    if parts.len() == 0:
+        return ""
+    if parts.len() == 1:
+        return parts[0]
+    if parts.len() == 2:
+        if side == 0 or side == 2:
+            return parts[0]
+        return parts[1]
+    if parts.len() == 3:
+        if side == 0:
+            return parts[0]
+        if side == 2:
+            return parts[2]
+        return parts[1]
+    parts[side]
+
+fn _chrome_side_index(name: text) -> i64:
+    if name.ends_with("-top"):
+        return 0
+    if name.ends_with("-right"):
+        return 1
+    if name.ends_with("-bottom"):
+        return 2
+    3
+
+fn _chrome_after_words(value: text, skip: i64) -> text:
+    # The value without its first `skip` words (the colour of a border shorthand).
+    val parts = _chrome_words(value)
+    var out = ""
+    var index = skip
+    while index < parts.len():
+        if out != "":
+            out = out + " "
+        out = out + parts[index]
+        index = index + 1
+    out
+
+fn _chrome_longhand(key: text, raw: text, property: text) -> text:
+    if key == property:
+        return raw
+    if key == "padding" and property.starts_with("padding-"):
+        return _chrome_box_side(raw, _chrome_side_index(property))
+    if key == "margin" and property.starts_with("margin-"):
+        return _chrome_box_side(raw, _chrome_side_index(property))
+    if key == "border" and _chrome_words(raw).len() >= 3:
+        if property == "border-width":
+            return _chrome_words(raw)[0]
+        if property == "border-color":
+            return _chrome_after_words(raw, 2)
+    if key == "border-bottom" and _chrome_words(raw).len() >= 3:
+        if property == "border-bottom-width":
+            return _chrome_words(raw)[0]
+        if property == "border-bottom-color":
+            return _chrome_after_words(raw, 2)
+    if key == "background":
+        if property == "background-color" and not raw.contains("gradient("):
+            return raw
+        if property == "background-image":
+            if raw.contains("gradient("):
+                return raw
+            return "none"
+    ""
+
+fn _chrome_decl(rules: [text], selector: text, property: text) -> text:
+    # The declared value of `property` for the exact selector, "" when no rule sets it.
+    var value = ""
+    var index = 0
+    while index + 1 < rules.len():
+        if _chrome_selector_list_has(rules[index], selector):
+            for declaration in _chrome_split_top(rules[index + 1], ";"):
+                val colon = declaration.index_of(":")
+                if colon < 0:
+                    continue
+                val key = declaration[0:colon].trim()
+                var raw = declaration[colon + 1:].trim()
+                if raw.ends_with("!important"):
+                    raw = raw[0:raw.len() - 10].trim()
+                val found = _chrome_longhand(key, raw, property)
+                if found != "":
+                    value = found
+        index = index + 2
+    value
+
+fn _chrome_resolve(value: text, base_css: text, shape_css: text) -> text:
+    # var(--x) and var(--x, fallback), nested; "" when a reference does not resolve.
+    var out = value
+    var guard = 0
+    while guard < 24:
+        guard = guard + 1
+        val start = out.index_of("var(")
+        if start < 0:
+            return out.trim()
+        var index = start + 4
+        var depth = 1
+        while index < out.len() and depth > 0:
+            val ch = out.char_at(index)
+            if ch == "(":
+                depth = depth + 1
+            elif ch == ")":
+                depth = depth - 1
+            index = index + 1
+        val parts = _css_top_level_parts(out[start + 4:index - 1])
+        if parts.len() == 0:
+            return ""
+        var replacement = _css_var(base_css, parts[0], "")
+        if replacement == "":
+            replacement = _css_var(shape_css, parts[0], "")
+        if replacement == "":
+            if parts.len() < 2:
+                return ""
+            var fallback = ""
+            var part_index = 1
+            while part_index < parts.len():
+                if fallback != "":
+                    fallback = fallback + ","
+                fallback = fallback + parts[part_index]
+                part_index = part_index + 1
+            replacement = fallback
+        out = out[0:start] + replacement + out[index:]
+    ""
+
+fn _chrome_value(rules: [text], selector: text, property: text, base_css: text, shape_css: text) -> text:
+    val declared = _chrome_decl(rules, selector, property)
+    if declared == "":
+        return ""
+    _chrome_resolve(declared, base_css, shape_css)
+
+fn _chrome_px(value: text, fallback: i32) -> i32:
+    val trimmed = value.trim()
+    if trimmed == "0":
+        return 0
+    if not trimmed.ends_with("px"):
+        return fallback
+    _parse_decimal_i64(trimmed[0:trimmed.len() - 2], fallback as i64) as i32
+
+fn _chrome_color(value: text) -> u32:
+    val trimmed = value.trim()
+    if trimmed == "" or trimmed == "transparent":
+        return 0u32
+    _argb_from_css(trimmed, 0u32)
+
+fn _chrome_permille(value: text, fallback: i32) -> i32:
+    val trimmed = value.trim()
+    if not trimmed.ends_with("%"):
+        return fallback
+    val percent = _parse_decimal_i64(trimmed[0:trimmed.len() - 1], -1)
+    if percent < 0:
+        return fallback
+    (percent * 10) as i32
+
+fn _chrome_blur_px(filter: text) -> i32:
+    val args = _css_first_function_arguments(filter, "blur")
+    if args == "":
+        return 0
+    _chrome_px(args, 0)
+
+fn _chrome_saturation_milli(filter: text) -> i32:
+    val args = _css_first_function_arguments(filter, "saturate")
+    if args == "":
+        return 1000
+    _saturation_milli(args, 1000)
+
+fn _chrome_surface(
+    rules: [text],
+    selector: text,
+    solid: u32,
+    border_color_override: text,
+    shadow_override: text,
+    base_css: text,
+    shape_css: text
+) -> ThemeChromeSurface:
+    val border_color = if border_color_override != "": border_color_override else: _chrome_value(rules, selector, "border-color", base_css, shape_css)
+    val shadow = if shadow_override != "": shadow_override else: _chrome_value(rules, selector, "box-shadow", base_css, shape_css)
+    val filter = _chrome_value(rules, selector, "backdrop-filter", base_css, shape_css)
+    ThemeChromeSurface(
+        fill_rgba: _chrome_color(_chrome_value(rules, selector, "background-color", base_css, shape_css)),
+        solid_rgba: solid,
+        border_width_px: _chrome_px(_chrome_value(rules, selector, "border-width", base_css, shape_css), 0),
+        border_rgba: _chrome_color(border_color),
+        radius_px: _chrome_px(_chrome_value(rules, selector, "border-radius", base_css, shape_css), 0),
+        blur_px: _chrome_blur_px(filter),
+        saturation_milli: _chrome_saturation_milli(filter),
+        shadows: _shadow_layers(shadow)
+    )
+
+fn _chrome_stop_positions(raw: [i32]) -> [i32]:
+    # CSS defaults for stops without a position: first 0, last 1000, the
+    # others evenly between their positioned neighbours.
+    var out: [i32] = []
+    val count = raw.len()
+    var index = 0
+    while index < count:
+        var value = raw[index]
+        if value < 0:
+            if index == 0:
+                value = 0
+            elif index == count - 1:
+                value = 1000
+            else:
+                var next_index = index + 1
+                while next_index < count - 1 and raw[next_index] < 0:
+                    next_index = next_index + 1
+                val after = if raw[next_index] < 0: 1000 else: raw[next_index]
+                val before = out[index - 1]
+                val steps = (next_index - index + 1) as i32
+                value = before + (after - before + steps / 2) / steps
+        out.push(value)
+        index = index + 1
+    out
+
+fn _chrome_gradient_layers(value: text) -> [ThemeGradientLayer]:
+    var out: [ThemeGradientLayer] = []
+    val trimmed_value = value.trim()
+    if trimmed_value == "" or trimmed_value == "none":
+        return out
+    for raw_layer in _css_top_level_parts(trimmed_value):
+        val layer = raw_layer.trim()
+        var radial = false
+        var args = ""
+        if layer.starts_with("radial-gradient("):
+            radial = true
+            args = _css_first_function_arguments(layer, "radial-gradient")
+        elif layer.starts_with("linear-gradient("):
+            args = _css_first_function_arguments(layer, "linear-gradient")
+        else:
+            continue
+        val parts = _css_top_level_parts(args)
+        if parts.len() < 2:
+            continue
+        var first = 0
+        var circle = false
+        var angle: i32 = 0
+        var center_x: i32 = 500
+        var center_y: i32 = 500
+        var supported = true
+        val head = parts[0].trim()
+        if radial:
+            if not (head.starts_with("rgb") or head.starts_with("#")):
+                first = 1
+                circle = head.contains("circle")
+                val at = head.index_of("at ")
+                if at >= 0:
+                    val coords = _chrome_words(head[at + 3:])
+                    if coords.len() >= 2:
+                        center_x = _chrome_permille(coords[0], -1)
+                        center_y = _chrome_permille(coords[1], -1)
+                        if center_x < 0 or center_y < 0:
+                            supported = false
+                    else:
+                        supported = false
+        else:
+            angle = 180
+            if head.ends_with("deg"):
+                angle = _parse_decimal_i64(head[0:head.len() - 3], 180) as i32
+                first = 1
+            elif head == "to bottom":
+                first = 1
+            elif head == "to top":
+                angle = 0
+                first = 1
+            elif head == "to right":
+                angle = 90
+                first = 1
+            elif head == "to left":
+                angle = 270
+                first = 1
+            elif head.starts_with("to "):
+                supported = false
+        var colors: [u32] = []
+        var raw_positions: [i32] = []
+        var part_index = first
+        while part_index < parts.len():
+            val stop = parts[part_index].trim()
+            var color_text = stop
+            var position_text = ""
+            if stop.starts_with("rgb"):
+                val close = stop.index_of(")")
+                if close >= 0:
+                    color_text = stop[0:close + 1]
+                    position_text = stop[close + 1:].trim()
+            else:
+                val space = stop.index_of(" ")
+                if space >= 0:
+                    color_text = stop[0:space]
+                    position_text = stop[space + 1:].trim()
+            colors.push(_chrome_color(color_text))
+            if position_text == "":
+                raw_positions.push(-1)
+            elif position_text.ends_with("%"):
+                raw_positions.push(_chrome_permille(position_text, -1))
+            else:
+                # A stop position in px has no field: the layer is left out.
+                supported = false
+            part_index = part_index + 1
+        if not supported or colors.len() == 0:
+            continue
+        out.push(ThemeGradientLayer(
+            radial: radial,
+            circle: circle,
+            angle_deg: angle,
+            center_x_permille: center_x,
+            center_y_permille: center_y,
+            colors: colors,
+            positions_permille: _chrome_stop_positions(raw_positions)
+        ))
+    out
+
+fn _chrome_token(name: text, base_css: text, shape_css: text) -> text:
+    var declared = _css_var(base_css, name, "")
+    if declared == "":
+        declared = _css_var(shape_css, name, "")
+    if declared == "":
+        return ""
+    _chrome_resolve(declared, base_css, shape_css)
+
+fn _desktop_chrome_from_css(base_css: text, shape_css: text, composed_css: text) -> ThemeDesktopChrome:
+    if _css_var(base_css, "--ui-solid-shell", "") == "":
+        return ThemeDesktopChrome()
+    val rules = _chrome_rules(composed_css)
+    val solid = _chrome_color(_chrome_token("--ui-solid-shell", base_css, shape_css))
+
+    var wallpaper: [ThemeGradientLayer] = []
+    for layer in _chrome_gradient_layers(_chrome_token("--ui-desktop-backdrop-after", base_css, shape_css)):
+        wallpaper.push(layer)
+    for layer in _chrome_gradient_layers(_chrome_token("--app-background-image", base_css, shape_css)):
+        wallpaper.push(layer)
+
+    val window_idle = _chrome_surface(rules, ".wm-window", solid, "", "", base_css, shape_css)
+    val window_focused = _chrome_surface(
+        rules, ".wm-window", solid,
+        _chrome_value(rules, ".wm-window.focused", "border-color", base_css, shape_css),
+        _chrome_value(rules, ".wm-window.focused", "box-shadow", base_css, shape_css),
+        base_css, shape_css
+    )
+
+    val separator = _chrome_value(rules, ".wm-titlebar", "border-bottom-color", base_css, shape_css)
+    val lights = ".wm-traffic-lights"
+    val button_selector = ".wm-traffic-lights button"
+    val has_group = (
+        _chrome_decl(rules, lights, "background-color") != "" or
+        _chrome_decl(rules, lights, "border-width") != "" or
+        _chrome_decl(rules, lights, "border-radius") != ""
+    )
+    val button_group = if has_group: _chrome_surface(rules, lights, 0u32, "", "", base_css, shape_css) else: ThemeChromeSurface()
+    val idle_opacity = _chrome_value(
+        rules, ".wm-window:not(.focused):not(.focus-acquired) .wm-traffic-lights button::after",
+        "opacity", base_css, shape_css
+    )
+
+    val body = ".wm-window > .wm-body"
+    val content_radius = _chrome_value(rules, body, "border-radius", base_css, shape_css)
+    val bar = ".wm-top-menu-bar"
+    val dock = "#wm-taskbar"
+    val item = ".wm-taskbar-item"
+    val dot = ".wm-taskbar-item.running::after"
+
+    ThemeDesktopChrome(
+        present: true,
+        wallpaper: wallpaper,
+        window_focused: window_focused,
+        window_idle: window_idle,
+        title_height_px: _chrome_px(_chrome_value(rules, ".wm-titlebar", "min-height", base_css, shape_css), 0),
+        title_pad_left_px: _chrome_px(_chrome_value(rules, ".wm-titlebar", "padding-left", base_css, shape_css), 0),
+        title_pad_right_px: _chrome_px(_chrome_value(rules, ".wm-titlebar", "padding-right", base_css, shape_css), 0),
+        title_gap_px: _chrome_px(_chrome_value(rules, ".wm-titlebar", "gap", base_css, shape_css), 0),
+        title_separator_rgba: _chrome_color(separator),
+        title_icon_px: _chrome_px(_chrome_value(rules, ".wm-titlebar-icon", "width", base_css, shape_css), 0),
+        title_icon_fill_rgba: _chrome_color(_chrome_value(rules, ".wm-round-icon", "background-color", base_css, shape_css)),
+        icon_radius_px: _chrome_px(_chrome_value(rules, ".wm-round-icon", "border-radius", base_css, shape_css), 0),
+        button_width_px: _chrome_px(_chrome_value(rules, button_selector, "width", base_css, shape_css), 0),
+        button_height_px: _chrome_px(_chrome_value(rules, button_selector, "height", base_css, shape_css), 0),
+        button_gap_px: _chrome_px(_chrome_value(rules, lights, "gap", base_css, shape_css), 0),
+        button: _chrome_surface(rules, button_selector, 0u32, "", "", base_css, shape_css),
+        button_group: button_group,
+        button_glyph_rgba: _chrome_color(_chrome_value(rules, ".wm-traffic-lights button::after", "color", base_css, shape_css)),
+        button_glyph_idle_opacity_milli: (if idle_opacity == "": 1000 else: _decimal_milli(idle_opacity, 1000)),
+        content_margin_x_px: _chrome_px(_chrome_value(rules, body, "margin-left", base_css, shape_css), 0),
+        content_margin_bottom_px: _chrome_px(_chrome_value(rules, body, "margin-bottom", base_css, shape_css), 0),
+        content_radius_top_px: _chrome_px(_chrome_box_side(content_radius, 0), 0),
+        content_radius_bottom_px: _chrome_px(_chrome_box_side(content_radius, 2), 0),
+        content_fill_rgba: _chrome_color(_chrome_value(rules, body, "background-color", base_css, shape_css)),
+        content_padding_px: _chrome_px(_chrome_value(rules, body, "padding-left", base_css, shape_css), 0),
+        bar: _chrome_surface(rules, bar, solid, "", "", base_css, shape_css),
+        bar_left_px: _chrome_px(_chrome_token("--ui-top-menu-left", base_css, shape_css), 0),
+        bar_right_px: _chrome_px(_chrome_token("--ui-top-menu-right", base_css, shape_css), 0),
+        bar_top_px: _chrome_px(_chrome_token("--ui-top-menu-top", base_css, shape_css), 0),
+        bar_height_px: _chrome_px(_chrome_value(rules, bar, "min-height", base_css, shape_css), 0),
+        bar_padding_x_px: _chrome_px(_chrome_value(rules, bar, "padding-left", base_css, shape_css), 0),
+        bar_item_padding_x_px: _chrome_px(_chrome_value(rules, ".wm-top-menu-item", "padding-left", base_css, shape_css), 0),
+        item_border_px: _chrome_px(_chrome_value(rules, ".wm-top-menu-item", "border-width", base_css, shape_css), 0),
+        bar_font_size_px: _chrome_px(_chrome_value(rules, ".wm-top-menu-item", "font-size", base_css, shape_css), 0),
+        dock: _chrome_surface(rules, dock, solid, "", "", base_css, shape_css),
+        dock_bottom_px: _chrome_px(_chrome_token("--ui-taskbar-bottom", base_css, shape_css), 0),
+        dock_padding_x_px: _chrome_px(_chrome_value(rules, dock, "padding-left", base_css, shape_css), 0),
+        dock_padding_y_px: _chrome_px(_chrome_value(rules, dock, "padding-top", base_css, shape_css), 0),
+        dock_gap_px: _chrome_px(_chrome_value(rules, dock, "gap", base_css, shape_css), 0),
+        dock_item_px: _chrome_px(_chrome_value(rules, item, "min-height", base_css, shape_css), 0),
+        dock_item_padding_x_px: _chrome_px(_chrome_value(rules, item, "padding-left", base_css, shape_css), 0),
+        dock_item_gap_px: _chrome_px(_chrome_value(rules, item, "gap", base_css, shape_css), 0),
+        dock_item_radius_px: _chrome_px(_chrome_value(rules, item, "border-radius", base_css, shape_css), 0),
+        dock_icon_px: _chrome_px(_chrome_value(rules, ".wm-taskbar-icon", "width", base_css, shape_css), 0),
+        dock_font_size_px: _chrome_px(_chrome_value(rules, ".wm-taskbar-label", "font-size", base_css, shape_css), 0),
+        dock_active_fill_rgba: _chrome_color(_chrome_value(rules, ".wm-taskbar-item.active", "background-color", base_css, shape_css)),
+        dock_dot_px: _chrome_px(_chrome_value(rules, dot, "height", base_css, shape_css), 0),
+        dock_dot_bottom_px: _chrome_px(_chrome_value(rules, dot, "bottom", base_css, shape_css), 0),
+        dock_dot_active_rgba: _chrome_color(_chrome_value(rules, dot, "background-color", base_css, shape_css)),
+        dock_dot_running_rgba: _chrome_color(_chrome_value(rules, ".wm-taskbar-item.running:not(.active)::after", "background-color", base_css, shape_css))
+    )
 
 fn _wm_title_declaration_css(composed_css: text, property: text) -> text:
     # The window manager and SimpleOS draw window titles from the material's
