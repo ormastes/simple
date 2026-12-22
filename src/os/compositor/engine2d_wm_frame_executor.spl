@@ -75,6 +75,7 @@ use common.ui.render_opt.damage_plan.{
     DamagePlan, DamagePlanPolicy, build_damage_plan, DAMAGE_PLAN_FULL,
     DAMAGE_PLAN_LOCAL, DAMAGE_FALLBACK_INVALID
 }
+use os.compositor.frame_repaint_reason.{wm_full_repaint_reason}
 use os.drivers.framebuffer.fb_driver.{FramebufferDriver}
 use os.kernel.boot.monotonic_hardware.{boot_monotonic_deadline_us, boot_monotonic_elapsed_us, boot_monotonic_now_us}
 use os.lib.gpu_bridge.host_gpu_ivshmem.{
@@ -1202,6 +1203,12 @@ class Engine2dWmFrameExecutor:
         val taskbar_key = engine2d_wm_taskbar_layout_key(taskbar)
         val clock_rect = engine2d_wm_clock_rect(local_composition)
         val retained_plan = self.retained_scene_damage_plan(scene, background_key, scene_revision, taskbar_revision, clock_label, clock_rect, taskbar_key, good_content_frames)
+        # Read before record_successful_scene replaces the retained state.
+        var full_reason = wm_full_repaint_reason(
+            self.last_successful_scene_revision <= 0,
+            background_key != self.last_successful_background_key,
+            retained_plan.mode, retained_plan.fallback_reason,
+            retained_plan.rects.len() / 4)
         if retained_plan.mode == DAMAGE_PLAN_LOCAL and retained_plan.rects.len() > 0:
             var has_parent_material = false
             for batch in local_composition.batches:
@@ -1234,7 +1241,9 @@ class Engine2dWmFrameExecutor:
                     _engine2d_wm_log("[wm-frame] content-presented scene_revision={scene_revision} path=software-retained-damage window_id={frame.window_id} status={frame.engine2d_status} backend={frame.engine2d_backend} fallback={frame.material_fallback_kind} material={frame.material_fallback_sha256} theme={frame.theme_id} source={frame.theme_source_manifest_sha256}")
                 self.record_successful_scene(scene, background_key, scene_revision, taskbar_revision, clock_label, clock_rect, taskbar_key, good_content_frames)
                 self.last_present_path = "software-retained-damage"
+                _engine2d_wm_log("[wm-frame] repaint=local scene_revision={scene_revision} rects={retained_plan.output_rect_count} pixels={retained_plan.planned_pixels} rendered={replay_ops_rendered}")
                 return scene_revision
+            full_reason = "replay-failed:{replay_reason}"
             # Fail closed: an unsupported or empty retained replay must not
             # be presented; repaint everything through the full lane instead.
             _engine2d_wm_log("[wm-frame] retained-damage-fallback reason={replay_reason} rendered={replay_ops_rendered} scene_revision={scene_revision}")
@@ -1256,4 +1265,5 @@ class Engine2dWmFrameExecutor:
             _engine2d_wm_log("[wm-frame] content-presented scene_revision={scene_revision} path=software window_id={frame.window_id} status={frame.engine2d_status} backend={frame.engine2d_backend} fallback={frame.material_fallback_kind} material={frame.material_fallback_sha256} theme={frame.theme_id} source={frame.theme_source_manifest_sha256}")
         self.record_successful_scene(scene, background_key, scene_revision, taskbar_revision, clock_label, clock_rect, taskbar_key, good_content_frames)
         self.last_present_path = "software"
+        _engine2d_wm_log("[wm-frame] repaint=full scene_revision={scene_revision} reason={full_reason} rendered={result.rendered_command_count} skipped={result.skipped_command_count}")
         scene_revision
