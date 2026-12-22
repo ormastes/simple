@@ -102,10 +102,11 @@ function compileSimulator(scope, argv, options, compiled) {
         if (check) log('Semantic check passed with complete syntax and semantic coverage (1 file(s))');
         else {
             fs.writeFileSync(argv.at(-1), 'synthetic');
-            const scopeProviders = name === 'queue_scope_valid' ? ['queue_scope_submission', 'queue_scope_completion'] : [];
-            log('[file-workers] 0 reused / ' + (1 + scopeProviders.length) + ' rebuilt / link=relinked');
+            const providers = name === 'queue_scope_valid' ? ['queue_scope_submission', 'queue_scope_completion']
+                : scope === 'focused-api' ? ['nvme_queue_config'] : [];
+            log('[file-workers] 0 reused / ' + (1 + providers.length) + ' rebuilt / link=relinked');
             log('[file-worker-unit-reuse] unit=' + snapshot + ' action=recompiled cache_key=' + 'a'.repeat(64));
-            for (const provider of scopeProviders) {
+            for (const provider of providers) {
                 const unit = snapshot.slice(0, -name.length - '.spl'.length) + provider + '.spl';
                 log('[file-worker-unit-reuse] unit=' + unit + ' action=recompiled cache_key=' + 'b'.repeat(64));
             }
@@ -270,6 +271,8 @@ function focused(t, scope, delegated = false) {
 
         const expected = gate.focusedFiles(scope);
         const good = 'queue_exports_valid.compile.log';
+        const direct = 'nvme_queue_config_valid.compile.log';
+        const exportedLog = fs.readFileSync(path.join(evidence, good), 'utf8');
         const bad = 'sibling_qdepth.compile.log';
         const badLog = fs.readFileSync(path.join(evidence, bad), 'utf8');
         const expectedRejection = /expected one native module rejection with no infrastructure blocker/;
@@ -278,7 +281,11 @@ function focused(t, scope, delegated = false) {
             ['sibling_qid.exe', ''], ['sibling_qdepth.entered', 'entered'],
             ['queue_exports_qid.entered', 'entered'],
             [reExport, fs.readFileSync(path.join(evidence, reExport), 'utf8').replace('20:53', '20:34')],
-            [good, fs.readFileSync(path.join(evidence, good), 'utf8').replace('worker-unit-reuse', 'other')],
+            [good, exportedLog.replace('worker-unit-reuse', 'other')],
+            [direct, fs.readFileSync(path.join(evidence, direct), 'utf8')
+                .split('\n').filter(line => !line.includes('/nvme_queue_config.spl')).join('\n'), /expected queue source receipt/],
+            [good, exportedLog.replace('c'.repeat(64) + '/queue/queue_exports_valid/nvme_queue_config.spl',
+                'd'.repeat(64) + '/queue/queue_exports_valid/nvme_queue_config.spl'), /providers came from different snapshots/],
             [bad, badLog.replace('link blocked', 'linked'), expectedRejection],
             [bad, badLog.replace('failed_modules=1', 'failed_modules=0'), expectedRejection],
             [bad, badLog.replace('blocked=;',
