@@ -348,6 +348,14 @@ Object.assign(GLYPH, {
   profile: "%3Ccircle cx='8' cy='5.5' r='2.5'/%3E%3Cpath d='M3 13.500c.6-2.600 2.600-4 5-4s4.400 1.400 5 4'/%3E",
   generic: "%3Crect x='3' y='3' width='10' height='10' rx='2.5'/%3E%3Ccircle cx='8' cy='8' r='1'/%3E",
 });
+Object.assign(GLYPH, {
+  help: "%3Ccircle cx='8' cy='8' r='5.5'/%3E%3Cpath d='M6.300 6.300a1.800 1.800 0 1 1 2.600 1.600c-.6.300-.9.700-.9 1.300M8 11.200v.1'/%3E",
+  info: "%3Ccircle cx='8' cy='8' r='5.5'/%3E%3Cpath d='M8 7.300v3.500M8 5.200v.1'/%3E",
+  empty: "%3Cpath d='M2.500 9.500 4.300 4a.8.800 0 0 1 .8-.5h5.800a.8.800 0 0 1 .8.500l1.800 5.500V12a.5.500 0 0 1-.5.500H3a.5.500 0 0 1-.5-.5z'/%3E%3Cpath d='M2.500 9.500h3.200l.8 1.500h3l.8-1.500h3.200'/%3E",
+  star: "%3Cpath d='M8 2.500 9.700 6l3.800.5-2.800 2.600.7 3.800L8 11.100l-3.400 1.800.7-3.800L2.500 6.500 6.300 6z'/%3E",
+  tag: "%3Cpath d='M2.500 3.500a1 1 0 0 1 1-1h4l6 6-5 5-6-6z'/%3E%3Ccircle cx='5.500' cy='5.500' r='.800'/%3E",
+  layers: "%3Cpath d='M8 2.500 13.500 5.500 8 8.500 2.500 5.500z'/%3E%3Cpath d='M2.500 8.500 8 11.500l5.500-3M2.500 11 8 14l5.500-3'/%3E",
+});
 GLYPH.settings = GLYPH.inspector;
 // Every label in these themes is --ui-fg in every state, so a glyph in that colour follows the text of active and inactive items alike.
 const FG = ["f3f7ff", "0a1428", "eeeef1", "111318"];
