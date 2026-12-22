@@ -7,6 +7,8 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundati
     WEB_BUDGET_SITE_PAINT_ABSOLUTE_LOW_Z, WEB_BUDGET_SITE_PAINT_ABSOLUTE_HIGH_Z,
     WEB_BUDGET_SITE_PAINT_SCROLLBARS, WEB_BUDGET_SITE_PAINT_TEXT
 }
+use std.gc_async_mut.gpu.browser_engine.simple_web_round_clip.{
+    simple_web_round_clip_cuts, simple_web_round_clip_raster_cut, simple_web_round_clip_raster_keep}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_style.{Style, split_top_level_commas, shadow_length_prefix, shadow_layer_alpha, text_indent_exact_milli, text_indent_round_px, html_resolved_text}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{style_establishes_abs_containing_block, style_establishes_fixed_containing_block}
 use std.gc_async_mut.gpu.browser_engine.form_control_chrome.{chrome_checkable_spans, chrome_disc_spans, chrome_frame_spans}
@@ -1699,7 +1701,19 @@ fn _raster_paint_li_marker(mut out: [u32], fbw: i32, fbh: i32, nodes: [HNode], s
             return _fb_chrome_spans_clip_in_place(out, fbw, fbh, spans, mx0, my0, clip)
     _fb_aa_circle_clip(out, fbw, fbh, mx0, my0, side, false, st.fg, clip)
 
+# The paint of one node, cut at the rounded corners of its overflow clips.
 fn _raster_paint_node_box_and_img(
+    mut out: [u32], fbw: i32, fbh: i32, nodes: [HNode], styles: [Style],
+    bx: [i32], by: [i32], bw: [i32], bh: [i32], i: i32,
+    clip_cache: PaintClipCache, canvas_src: i32,
+    has_widget_panel: bool, widget_mode: bool, defer_outline: bool
+) -> [u32]:
+    val kept = simple_web_round_clip_raster_keep(out, fbw, fbh, nodes, styles, bx, by, bw, bh, i, clip_cache)
+    out = _raster_paint_node_box_and_img_square(
+        out, fbw, fbh, nodes, styles, bx, by, bw, bh, i, clip_cache, canvas_src, has_widget_panel, widget_mode, defer_outline)
+    if kept.blocks.len() == 0: out else: simple_web_round_clip_raster_cut(out, fbw, kept, styles[i].bg)
+
+fn _raster_paint_node_box_and_img_square(
     mut out: [u32], fbw: i32, fbh: i32, nodes: [HNode], styles: [Style],
     bx: [i32], by: [i32], bw: [i32], bh: [i32], i: i32,
     clip_cache: PaintClipCache, canvas_src: i32,
@@ -1778,6 +1792,16 @@ fn _raster_paint_node_scrollbar(
     bx: [i32], by: [i32], bw: [i32], bh: [i32], i: i32,
     clip_cache: PaintClipCache, widget_mode: bool
 ) -> [u32]:
+    val kept = simple_web_round_clip_raster_keep(out, fbw, fbh, nodes, styles, bx, by, bw, bh, i, clip_cache)
+    out = _raster_paint_node_scrollbar_square(
+        out, fbw, fbh, nodes, styles, bx, by, bw, bh, i, clip_cache, widget_mode)
+    if kept.blocks.len() == 0: out else: simple_web_round_clip_raster_cut(out, fbw, kept, 0u32)
+
+fn _raster_paint_node_scrollbar_square(
+    mut out: [u32], fbw: i32, fbh: i32, nodes: [HNode], styles: [Style],
+    bx: [i32], by: [i32], bw: [i32], bh: [i32], i: i32,
+    clip_cache: PaintClipCache, widget_mode: bool
+) -> [u32]:
     if widget_mode:
         return out
     val nd = nodes[i]
@@ -1793,6 +1817,16 @@ fn _raster_paint_node_scrollbar(
     out
 
 fn _raster_paint_node_text_or_control(
+    mut out: [u32], fbw: i32, fbh: i32, nodes: [HNode], styles: [Style],
+    bx: [i32], by: [i32], bw: [i32], bh: [i32], wrap_cache: TextWrapCache,
+    i: i32, clip_cache: PaintClipCache, widget_mode: bool, chrome_widget_text: bool
+) -> [u32]:
+    val kept = simple_web_round_clip_raster_keep(out, fbw, fbh, nodes, styles, bx, by, bw, bh, i, clip_cache)
+    out = _raster_paint_node_text_or_control_square(
+        out, fbw, fbh, nodes, styles, bx, by, bw, bh, wrap_cache, i, clip_cache, widget_mode, chrome_widget_text)
+    if kept.blocks.len() == 0: out else: simple_web_round_clip_raster_cut(out, fbw, kept, 0u32)
+
+fn _raster_paint_node_text_or_control_square(
     mut out: [u32], fbw: i32, fbh: i32, nodes: [HNode], styles: [Style],
     bx: [i32], by: [i32], bw: [i32], bh: [i32], wrap_cache: TextWrapCache,
     i: i32, clip_cache: PaintClipCache, widget_mode: bool, chrome_widget_text: bool
@@ -2204,7 +2238,10 @@ fn _paint_passes(nodes: [HNode], styles: [Style], bx: [i32], by: [i32], bw: [i32
     for oi in flow_outlines:
         val ost = styles[oi]
         if _outline_overlaps_positioned(nodes, styles, bx, by, bw, bh, oi):
+            val kept = simple_web_round_clip_raster_keep(out, fbw, fbh, nodes, styles, bx, by, bw, bh, oi, clip_cache)
             out = _fb_outline_clip_in_place(out, fbw, fbh, bx[oi], by[oi], bw[oi], bh[oi], ost.outline_w, ost.outline_offset_px, ost.outline_color, paint_clip_at(clip_cache, oi))
+            if kept.blocks.len() > 0:
+                out = simple_web_round_clip_raster_cut(out, fbw, kept, 0u32)
         else:
             late_outlines.push(oi)
     var k = 0
@@ -2247,7 +2284,10 @@ fn _paint_passes(nodes: [HNode], styles: [Style], bx: [i32], by: [i32], bw: [i32
     # cpu-lane-loop-ok: paints Layer 0 outlines over Layer 0 text and under Layer 1/2 overlays; bound is late_outlines.len()
     for oi in late_outlines:
         val ost = styles[oi]
+        val kept = simple_web_round_clip_raster_keep(out, fbw, fbh, nodes, styles, bx, by, bw, bh, oi, clip_cache)
         out = _fb_outline_clip_in_place(out, fbw, fbh, bx[oi], by[oi], bw[oi], bh[oi], ost.outline_w, ost.outline_offset_px, ost.outline_color, paint_clip_at(clip_cache, oi))
+        if kept.blocks.len() > 0:
+            out = simple_web_round_clip_raster_cut(out, fbw, kept, 0u32)
     # Layer 1: z == 0 / auto positioned subtrees (boxes -> descendants -> scrollbars -> text/controls) in tree order.
     if has_root_zero_z:
         out = _raster_paint_sc_children(
@@ -2377,6 +2417,7 @@ fn _tile_box_op(
     # `bg` occludes nothing.
     val opaque = (
         visible_box and paint_bg and not paint_panel and
+        not simple_web_round_clip_cuts(nodes, styles, bx, by, bw, bh, i, clip_cache) and
         not checkable_author_box_hidden(nd, st) and
         not paint_shadow and not paint_outline and not paint_border and
         not paint_body_radial and
