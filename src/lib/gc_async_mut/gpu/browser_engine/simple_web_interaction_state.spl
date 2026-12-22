@@ -16,17 +16,44 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core_sel
     class_words_has
 }
 
+# How the focused element got its focus. It decides :focus-visible for elements
+# that do not always show it, such as buttons and links.
+pub enum SimpleWebFocusOrigin:
+    Pointer
+    Keyboard
+
+# What happened to the focus, as a host sees it.
+pub enum SimpleWebFocusEvent:
+    PointerFocus
+    KeyPress
+    ScriptFocus
+
+# The origin after one event. A page starts with Keyboard. Measured in
+# Chromium 156 with real input: a focus set by script shows :focus-visible,
+# unless the user's last focus was made by pointer and no key was pressed
+# since; so script keeps the origin. Any key press (a letter, Shift) makes it
+# Keyboard, also for an element that already has focus. A press that focuses
+# nothing is no PointerFocus, and blur() changes nothing.
+pub fn simple_web_focus_origin_after(
+    before: SimpleWebFocusOrigin, event: SimpleWebFocusEvent
+) -> SimpleWebFocusOrigin:
+    match event:
+        SimpleWebFocusEvent.PointerFocus: SimpleWebFocusOrigin.Pointer
+        SimpleWebFocusEvent.KeyPress: SimpleWebFocusOrigin.Keyboard
+        SimpleWebFocusEvent.ScriptFocus: before
+
 # "" in a key means no element.
 pub struct SimpleWebInteractionState:
     hovered_key: text
     pressed_key: text
     focused_key: text
-    # reason: a plain yes/no fact of the input event that moved the focus
-    # @allow(primitive_api)
-    focus_from_keyboard: bool
+    focus_origin: SimpleWebFocusOrigin
 
 pub fn simple_web_interaction_none() -> SimpleWebInteractionState:
-    SimpleWebInteractionState(hovered_key: "", pressed_key: "", focused_key: "", focus_from_keyboard: false)
+    SimpleWebInteractionState(
+        hovered_key: "", pressed_key: "", focused_key: "",
+        focus_origin: SimpleWebFocusOrigin.Keyboard
+    )
 
 fn _interaction_is_none(state: SimpleWebInteractionState) -> bool:
     state.hovered_key == "" and state.pressed_key == "" and state.focused_key == ""
@@ -42,13 +69,13 @@ pub fn simple_web_interaction_arm(state: SimpleWebInteractionState):
 pub fn simple_web_interaction_disarm():
     _armed = simple_web_interaction_none()
 
-# reason: a predicate
+# reason: true means a state with at least one element waits for the next style pass
 # @allow(primitive_api)
 pub fn simple_web_interaction_armed() -> bool:
     not _interaction_is_none(_armed)
 
 # State bits for the document being styled; empty when nothing is armed.
-# reason: per-node selector state bits, consumed by compute_styles().
+# reason: internal bit mask, one i32 per node on the style path; wrapper cost not measured
 # @allow(primitive_api)
 pub fn simple_web_interaction_take(nodes: [HNode], child_index: HtmlChildIndex) -> [i32]:
     val state = _armed
@@ -151,7 +178,7 @@ fn _focus_always_visible(node: HNode) -> bool:
     )
 
 # One set of STATE_* bits per node; empty when no named element exists.
-# reason: per-node selector state bits, consumed by compute_styles().
+# reason: internal bit mask, one i32 per node on the style path; wrapper cost not measured
 # @allow(primitive_api)
 pub fn simple_web_interaction_bits(
     nodes: [HNode], child_index: HtmlChildIndex, state: SimpleWebInteractionState
@@ -168,7 +195,7 @@ pub fn simple_web_interaction_bits(
     _mark_chain(nodes, bits, pressed, STATE_ACTIVE)
     _mark_chain(nodes, bits, focused, STATE_FOCUS_WITHIN)
     if focused >= 0:
-        val ring: i32 = if state.focus_from_keyboard or _focus_always_visible(nodes[focused]): STATE_FOCUS_VISIBLE else: 0
+        val ring: i32 = if state.focus_origin == SimpleWebFocusOrigin.Keyboard or _focus_always_visible(nodes[focused]): STATE_FOCUS_VISIBLE else: 0
         val own = bits[focused] | STATE_FOCUS | ring
         bits[focused] = own
     bits
@@ -183,10 +210,10 @@ pub fn simple_web_interaction_bits(
 # One compound that tests `bit`. `any` = the compound could not be reduced to
 # a tag, id and classes, so it may test any element.
 pub class SimpleWebStateRule:
-    # reason: one STATE_* selector bit
+    # reason: internal bit mask (one STATE_* bit), compared once per rule; no type was tried
     # @allow(primitive_api)
     bit: i32
-    # reason: a plain yes/no property of the compound
+    # reason: true means the compound may test any element, so tag, id and classes are not used
     # @allow(primitive_api)
     any: bool
     tag: text
@@ -256,7 +283,7 @@ pub fn simple_web_state_rules(css: text) -> [SimpleWebStateRule]:
     out
 
 # Can a rule that tests one of `bits` apply to this element?
-# reason: takes the STATE_* bit set of a state change.
+# reason: internal bit mask of STATE_* bits; true means a rule may match, so a restyle is needed
 # @allow(primitive_api)
 pub fn simple_web_state_rules_touch(
     rules: [SimpleWebStateRule], bits: i32, tag: text, id: text, class_attr: text

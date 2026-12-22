@@ -22,7 +22,7 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
     simple_web_layout_reconcile_animation_instances
 }
 use std.gc_async_mut.gpu.browser_engine.simple_web_interaction_state.{
-    SimpleWebInteractionState, SimpleWebStateRule,
+    SimpleWebFocusOrigin, SimpleWebInteractionState, SimpleWebStateRule,
     simple_web_interaction_arm, simple_web_interaction_disarm,
     simple_web_state_rules, simple_web_state_rules_touch
 }
@@ -5372,7 +5372,7 @@ impl BrowserSession:
         self.interaction_hovered = None
         self.interaction_pressed = None
         self.interaction_focused = None
-        self.interaction_focus_from_keyboard = false
+        self.interaction_focus_origin = SimpleWebFocusOrigin.Keyboard
         self.interaction_rules = []
         self.interaction_rules_css = ""
         self.text_selection_route = nil
@@ -5399,28 +5399,28 @@ impl BrowserSession:
     # -- :hover, :active, :focus, :focus-visible, :focus-within ------------
     #
     # Once per input event a host names the element under the pointer, the
-    # pressed one and the focused one (none where there is none) and whether
-    # the keyboard moved the focus. This call opens no style-change pair of
-    # its own. To start transitions, a host brackets it, when
-    # interaction_state_would_restyle() says so:
+    # pressed one and the focused one (none where there is none) and how the
+    # focus was made; simple_web_focus_origin_after() has the rule for that.
+    # This call opens no style-change pair of its own. To start transitions, a
+    # host brackets it, when interaction_state_would_restyle() says so:
     #   begin_style_state_change() / set_interaction_state() /
     #   finish_style_state_change()
 
     # Records the state. True when an element's style may have changed: the
     # style revision then moves, so the next render restyles the page.
-    # reason: focus_from_keyboard is a plain yes/no fact of the input event
+    # reason: true means a style may have changed and the page needs a repaint
     # @allow(primitive_api)
     me set_interaction_state(
         hovered: DomNodeRoute?, pressed: DomNodeRoute?,
-        focused: DomNodeRoute?, focus_from_keyboard: bool
+        focused: DomNodeRoute?, focus_origin: SimpleWebFocusOrigin
     ) -> bool:
         val restyles = self.interaction_state_would_restyle(
-            hovered, pressed, focused, focus_from_keyboard
+            hovered, pressed, focused, focus_origin
         )
         self.interaction_hovered = hovered
         self.interaction_pressed = pressed
         self.interaction_focused = focused
-        self.interaction_focus_from_keyboard = focus_from_keyboard
+        self.interaction_focus_origin = focus_origin
         if restyles:
             self.interaction_restyle_count = self.interaction_restyle_count + 1
             self._advance_style_revision()
@@ -5432,16 +5432,16 @@ impl BrowserSession:
     # Would this state change the style of any element? Costs no style pass:
     # only elements whose state changes are compared with the page's rules
     # that test a state.
-    # reason: focus_from_keyboard is a plain yes/no fact of the input event
+    # reason: true means at least one element's style may change with this state
     # @allow(primitive_api)
     me interaction_state_would_restyle(
         hovered: DomNodeRoute?, pressed: DomNodeRoute?,
-        focused: DomNodeRoute?, focus_from_keyboard: bool
+        focused: DomNodeRoute?, focus_origin: SimpleWebFocusOrigin
     ) -> bool:
         val same_hover = _browser_session_same_optional_route(self.interaction_hovered, hovered)
         val same_press = _browser_session_same_optional_route(self.interaction_pressed, pressed)
         val same_focus = _browser_session_same_optional_route(self.interaction_focused, focused)
-        val same_ring = same_focus and self.interaction_focus_from_keyboard == focus_from_keyboard
+        val same_ring = same_focus and self.interaction_focus_origin == focus_origin
         if same_hover and same_press and same_ring:
             return false
         self._refresh_interaction_rules()
@@ -5523,7 +5523,7 @@ impl BrowserSession:
             hovered_key: self._interaction_key(self.interaction_hovered),
             pressed_key: self._interaction_key(self.interaction_pressed),
             focused_key: self._interaction_key(self.interaction_focused),
-            focus_from_keyboard: self.interaction_focus_from_keyboard
+            focus_origin: self.interaction_focus_origin
         )
 
     me prepare_css_animation_instances(width: i32):

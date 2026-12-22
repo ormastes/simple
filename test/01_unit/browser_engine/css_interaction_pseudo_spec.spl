@@ -25,6 +25,7 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core.{
     simple_web_layout_debug_selector_parse_equivalence_with_state
 }
 use std.gc_async_mut.gpu.browser_engine.simple_web_interaction_state.{
+    SimpleWebFocusEvent, SimpleWebFocusOrigin, simple_web_focus_origin_after,
     SimpleWebInteractionState, simple_web_interaction_arm,
     simple_web_interaction_armed, simple_web_interaction_bits,
     simple_web_interaction_none, simple_web_interaction_take,
@@ -144,10 +145,37 @@ fn is_key(nodes: [HNode], id: text) -> text:
         current = parent
     "path:" + path
 
+fn is_origin(keyboard: bool) -> SimpleWebFocusOrigin:
+    if keyboard:
+        return SimpleWebFocusOrigin.Keyboard
+    SimpleWebFocusOrigin.Pointer
+
+# Recorded in Chromium 156: what the user and the page did, one letter each
+# (p pointer focus, k key press, s script focus), and whether the button or
+# div that ends up focused matched :focus-visible.
+val IS_FOCUS_ROWS: [text] = [
+    "s|1", "p,s|0", "p,k|1", "p,k,s|1", "k,s|1", "k,p,s|0", "p,s,s|0", "p|0", "k|1"
+]
+
+fn is_focus_ring(events: text) -> text:
+    var origin = SimpleWebFocusOrigin.Keyboard
+    for event in events.split(","):
+        if event == "p":
+            origin = simple_web_focus_origin_after(origin, SimpleWebFocusEvent.PointerFocus)
+        elif event == "k":
+            origin = simple_web_focus_origin_after(origin, SimpleWebFocusEvent.KeyPress)
+        elif event == "s":
+            origin = simple_web_focus_origin_after(origin, SimpleWebFocusEvent.ScriptFocus)
+    val nodes = parse_html(is_page("", "<button id=f>x</button>"))
+    val state = SimpleWebInteractionState(
+        hovered_key: "", pressed_key: "", focused_key: is_key(nodes, "f"), focus_origin: origin)
+    val bits = simple_web_interaction_bits(nodes, build_child_index(nodes), state)
+    if is_ids(nodes, bits, ":focus-visible") == "f": "1" else: "0"
+
 fn is_state(nodes: [HNode], hovered: text, pressed: text, focused: text, keyboard: bool) -> SimpleWebInteractionState:
     SimpleWebInteractionState(
         hovered_key: is_key(nodes, hovered), pressed_key: is_key(nodes, pressed),
-        focused_key: is_key(nodes, focused), focus_from_keyboard: keyboard)
+        focused_key: is_key(nodes, focused), focus_origin: is_origin(keyboard))
 
 # Ids that match, in document order, joined with "+"; both matcher paths.
 fn is_ids(nodes: [HNode], bits: [i32], selector: text) -> text:
@@ -198,7 +226,7 @@ fn is_hover(body: text, id: text, selector: text) -> text:
 # Id of the element a target key names.
 fn is_at(page: text, key: text) -> text:
     val nodes = parse_html(page)
-    val state = SimpleWebInteractionState(hovered_key: "", pressed_key: "", focused_key: key, focus_from_keyboard: false)
+    val state = SimpleWebInteractionState(hovered_key: "", pressed_key: "", focused_key: key, focus_origin: SimpleWebFocusOrigin.Pointer)
     is_ids(nodes, simple_web_interaction_bits(nodes, build_child_index(nodes), state), ":focus")
 
 describe "interaction pseudo-classes against Chromium":
@@ -287,7 +315,7 @@ describe "interaction state of a document":
         val children = build_child_index(nodes)
         expect(simple_web_interaction_bits(nodes, children, simple_web_interaction_none()).len()).to_equal(0)
         for key in ["path:7", "path:0/3", "path:x", "nonsense", "path:-1"]:
-            val state = SimpleWebInteractionState(hovered_key: key, pressed_key: "", focused_key: "", focus_from_keyboard: false)
+            val state = SimpleWebInteractionState(hovered_key: key, pressed_key: "", focused_key: "", focus_origin: SimpleWebFocusOrigin.Pointer)
             expect(simple_web_interaction_bits(nodes, children, state).len()).to_equal(0)
 
     it "is taken once, so a nested document never sees it":
@@ -320,6 +348,12 @@ describe "interaction state of a document":
         val editable = parse_html(is_page("", "<div id=e contenteditable>x</div>"))
         val bits = simple_web_interaction_bits(editable, build_child_index(editable), is_state(editable, "-", "-", "e", false))
         expect(is_ids(editable, bits, ":focus-visible")).to_equal("e")
+
+describe "how the focus was made":
+    it "shows the ring after a script focus as Chromium does":
+        for row in IS_FOCUS_ROWS:
+            val events = row.split("|")[0]
+            expect(events + "|" + is_focus_ring(events)).to_equal(row)
 
 describe "which elements a state change can restyle":
     it "finds no rule in a page that does not test state":
