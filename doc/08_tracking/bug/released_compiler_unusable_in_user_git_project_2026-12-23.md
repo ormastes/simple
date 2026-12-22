@@ -24,14 +24,14 @@ from the executable.
 - The import resolver looked for `src/lib` only in the project's SCV snapshot.
   It now falls back to the package under `SIMPLE_ASSET_ROOT` when neither the
   project nor its snapshot has a stdlib.
-- `native-build` accepts only sources inside the project's snapshot
+- With a frozen snapshot (the default), `native-build` accepts only sources in it
   (`visibility-manifest-source-binding-invalid`), so a packaged stdlib file is
   refused even when resolved. Admitting the package as a second root changes the
   SCV trust boundary and needs an owner decision.
 - `--entry-closure` without `--source` hands off default roots (`src/app`, ...)
   that a user project does not have.
 - The SDK assembler shipped `src/lib` and `src/app` but not `src/runtime`, so an
-  SDK could not link any native program. Fixed with this record.
+  SDK is expected to fail native links (not measured). Fixed with this record.
 
 ## Workaround
 
@@ -45,6 +45,6 @@ succeed for both files. The SDK install qualification should include this case.
 ## Related limits
 
 - `spm simple install --profile=bootstrap` copies only `bin/`, without `src/lib`.
-- Windows release packages have no launcher that sets `SIMPLE_ASSET_ROOT`.
+- Windows packages other than debug have no launcher that sets `SIMPLE_ASSET_ROOT`.
 - `use std.spec.*` loads 108 modules; a one-line spec took about 131 s and
   1.3 GB with the rc.81 compiler.
