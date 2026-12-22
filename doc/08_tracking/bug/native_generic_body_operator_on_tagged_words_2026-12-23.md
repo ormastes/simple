@@ -32,6 +32,7 @@ The same cause in a caller, found in the review of `native_generic_result_pair_a
 
 - `lower_erased_dynamic_binop_v1` (`expr_dispatch.spl`): `+ - * / %` and `< <= > >=` with a bare `T` operand call `rt_any_add/sub/mul/div/mod` and `rt_any_lt/gt/le/ge`, the helpers the Rust seed emits for the same operands; they exist in the C runtime, the Rust runtime and `simple_core/core_any_ops.spl`. A plain int or float beside a `T` is boxed first. The arithmetic result stays a tagged `T`.
 - Unary `-` on a bare `T` is `rt_any_sub(0, a)`.
+- `& | ^ << >>` with a bare `T` operand decode the words to integers, as the seed does, and box the result back (`both(6, 3)`, `either(6, 3)`, `up(3, 2)` gave 16, 56 and 1572864 on rc.78 Cranelift; right is 2, 7 and 12).
 - `remember_join_of_type_param_words_v1` (`mir_lowering_stmts.spl`): an `if` or `if`-chain whose arms are all a bare `T` joins to that `T`.
 - `lower_compound_combine`: a tagged right-hand side with a known scalar type is decoded; a place that holds a bare `T` is combined by the same helpers and keeps its type.
 
@@ -41,10 +42,11 @@ The same cause in a caller, found in the review of `native_generic_result_pair_a
 - A generic struct's getter: `Box(v: 5).get()` gives 0 in native code. See `native_generic_struct_getter_int_field_zero_2026-12-23`.
 - A `u8` sum that leaves the type: `sum(200u8, 100u8)` is 44 on the seed and 300 on both self-hosted lanes.
 - `match` arms that are all a bare `T` were not checked.
+- `**` and `~` on a bare `T` were not changed and not run.
 
 ## Verification
 
-- `test/01_unit/compiler/mir/generic_body_operators_spec.spl` on the Rust seed running `src/compiler` as source: 2 of 9 pass without the fix, 9 of 9 with it. Integer programs run on the HIR interpreter and as LLVM IR built with clang; the C entry stands in for `rt_any_*` with integer-only versions, so that run proves the calls and their operands.
+- `test/01_unit/compiler/mir/generic_body_operators_spec.spl` on the Rust seed running `src/compiler` as source: 2 of 9 pass without the fix, 9 of 9 with it; a tenth case for `& | ^ << >>` was added with its fix. Integer programs run on the HIR interpreter and as LLVM IR built with clang; the C entry stands in for `rt_any_*` with integer-only versions, so that run proves the calls and their operands.
 - The same IR linked once, by hand, against a C runtime archive built from release source on 2026-12-22 (`libsimple_rt.a`): 33 of 36 answers equal the interpreter's, among them f64 and f32 sums, products and ordering, text concatenation and ordering, a struct result, a generic method on f64, `var` with `+=`, and i64 `- *` and ordering at 2^62. The three that differ are the two wide `+` cases and the getter above.
 - A text scan of the first 8 body lines of the 690 generic functions in `src/compiler`, `src/lib`, `src/app` and `src/os` finds no operator between two bare-`T` parameters.
 - Pending: the reproducer on a self-hosted compiler built from this source, with `compile --backend=cranelift` and `native-build --backend llvm`, prints the reference lines.

@@ -26,6 +26,7 @@ Specs under `test/01_unit/compiler` that fail on the release line at `41bf79135e
 
 ## Related records
 
+- `jit_tuple_get_returns_raw_tagged_word_to_i64_sink_2026-08-17` (fixed) names the width matrix spec for the JIT arm, which passes. The failing arm is the seed interpreter, where `tuple.get` is not found.
 - `interpreter_dict_int_keys_rejected_2026-12-12` says "fixed in source" for the dict key spec; two of its tests fail on release.
 - `backend_spec_groupB_remaining_reds_2026-11-06` names `stage4_contracts_provider` in a list, without this test.
 
