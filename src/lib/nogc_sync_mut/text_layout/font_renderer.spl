@@ -1618,9 +1618,16 @@ pub val FONT_ATLAS_PARK_MAX_BUMP_HEAP: i64 = 2
 # reason: a park count, the same i64 as FONT_ATLAS_PARK_MAX
 # @allow(primitive_api)
 pub fn font_atlas_park_max() -> i64:
-    if host_is_simpleos():
-        return FONT_ATLAS_PARK_MAX_BUMP_HEAP
-    FONT_ATLAS_PARK_MAX
+    val base = if host_is_simpleos(): FONT_ATLAS_PARK_MAX_BUMP_HEAP else: FONT_ATLAS_PARK_MAX
+    val raw = env_get("SIMPLE_FONT_ATLAS_PARK_MAX") ?? ""
+    if raw == "":
+        return base
+    val parsed = raw.parse_i64() ?? base
+    if parsed <= 0:
+        return 0
+    if parsed > FONT_ATLAS_PARK_MAX:
+        return FONT_ATLAS_PARK_MAX
+    parsed
 
 class FontAtlasPark:
     key: text
@@ -4172,7 +4179,10 @@ class FontRenderer:
         FontTextPayload(valid: true, width: width, height: height, offset_x: min_x, offset_y: min_y, pixels: pixels)
 
     me _reset_font_atlas(face_generation: i64, font_identity: text):
-        self.atlas_live = FontAtlasPixels(pixels: [0u32; FONT_ATLAS_WIDTH * FONT_ATLAS_HEIGHT])
+        # Allocate the 8 MiB backing array lazily on first glyph insertion so
+        # font owners created or switched without packing any glyph do not burn
+        # permanent bump-heap memory on freestanding SimpleOS targets.
+        self.atlas_live = FontAtlasPixels(pixels: [])
         # Only the runs of the atlas wiped here (and of the owner it now
         # starts for); a parked owner's atlas, and so its runs, are intact.
         self._retain_staged_runs(self.atlas_active_park_key, font_atlas_park_key(font_identity, face_generation), -1, false)
@@ -4218,6 +4228,9 @@ class FontRenderer:
                     kept = kept.push(park)
             # Index 0 is least recently used; drop from the front when full.
             val park_max = font_atlas_park_max()
+            if park_max <= 0:
+                self._reset_font_atlas(face_generation, font_identity)
+                return
             while kept.len() >= park_max:
                 # The evicted owner's atlas is gone, and its runs with it.
                 self._retain_staged_runs(kept[0].key, kept[0].key, -1, false)
@@ -4332,6 +4345,8 @@ class FontRenderer:
             row_height = 0
         if y + padded_height > FONT_ATLAS_HEIGHT:
             return -1
+        if self.atlas_live.pixels.len() == 0:
+            self.atlas_live = FontAtlasPixels(pixels: [0u32; FONT_ATLAS_WIDTH * FONT_ATLAS_HEIGHT])
         # An `lcd_a8_gray` cell is written gray: its coverage alone.
         val lcd = not self.lcd_a8_gray and glyph.lcd_pixels.len() == glyph.width.to_i64() * glyph.height.to_i64() * 3
         val _probe_glyph_nz = self.atlas_live.write_glyph_rows(glyph.pixels, glyph.lcd_pixels, lcd,
