@@ -1,52 +1,59 @@
 ---
-name: Prism Hydro — Optical Liquid Glass v2
+name: Liquid
 family: liquid
+design_brief: doc/05_design/theme_pro_four_config.md
 variants:
-  - liquid_light (Crystal Daylight)
-  - liquid_dark (Abyssal Prism)
+  - liquid_light (Pearl drop)
+  - liquid_dark (Ink drop)
 optical:
   ior_milli: 1490
-  bevel_px: 12
+  bevel_px: 8
   dispersion_milli: 28
   fresnel_milli: 780
   specular_power: 36
   min_contrast_milli: 7000
 colors:
-  crystal_daylight:
-    ui_bg: '#eef3fa'
-    app_bg: '#f6f9fe'
-    ui_fg: '#091326'
-    ui_accent: '#0062d6'
-    app_surface: 'rgba(255, 255, 255, 0.68)'
-    glass_surface: 'rgba(255, 255, 255, 0.68)'
-    backdrop_saturation: '185%'
-    error: '#ba1a1a'
-    success: '#007a5a'
-    warning: '#a85d00'
-    info: '#0062d6'
-  abyssal_prism:
-    ui_bg: '#060a14'
-    app_bg: '#091020'
-    ui_fg: '#f2f7ff'
-    ui_accent: '#5cc2ff'
-    app_surface: 'rgba(14, 23, 42, 0.66)'
-    glass_surface: 'rgba(14, 23, 42, 0.66)'
-    backdrop_saturation: '190%'
-    error: '#ff5f57'
-    success: '#2ee59d'
-    warning: '#ffb84d'
-    info: '#5cc2ff'
+  liquid_light:
+    ui_bg: '#eef4fc'
+    app_bg: '#edf3fb'
+    ui_fg: '#0a1428'
+    ui_dim: '#34425c'
+    ui_accent: '#0a6ae6'
+    ui_accent_cta: '#0a62d8'
+    app_surface: 'rgba(244,249,255,0.56)'
+    app_content_well: 'rgba(255,255,255,0.56)'
+    app_surface_elevated: 'rgba(248,251,255,0.78)'
+    ui_error: '#9c0f1a'
+    ui_success: '#005a3a'
+    ui_warning: '#703d00'
+    ui_focus_ring: '#083f96'
+  liquid_dark:
+    ui_bg: '#060a18'
+    app_bg: '#0f1629'
+    ui_fg: '#f3f7ff'
+    ui_dim: '#b7c3d9'
+    ui_accent: '#62c6ff'
+    ui_accent_cta: '#62c6ff'
+    app_surface: 'rgba(12,18,36,0.68)'
+    app_content_well: 'rgba(4,8,18,0.32)'
+    app_surface_elevated: 'rgba(10,15,30,0.82)'
+    ui_error: '#ffb9b9'
+    ui_success: '#4be3a4'
+    ui_warning: '#ffc861'
+    ui_focus_ring: '#9bdcff'
 typography:
-  font_main: '"Plus Jakarta Sans", "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif'
-  font_code: '"JetBrains Mono", "Fira Code", monospace'
+  font_main: '"Nunito", system-ui, sans-serif'
+  font_code: '"Noto Sans Mono", monospace'
   font_size_base: 14px
+  line_height: 1.5
   font_weight_normal: 400
-  font_weight_bold: 650
+  font_weight_bold: 700
 rounded:
+  xs: 6px
   sm: 10px
   md: 14px
-  lg: 22px
-  xl: 30px
+  lg: 20px
+  xl: 26px
   pill: 999px
 spacing:
   xs: 4px
@@ -55,61 +62,51 @@ spacing:
   lg: 16px
   xl: 24px
 blur:
-  subtle: 16px
+  subtle: 12px
   surface: 28px
   elevated: 40px
+  saturation: '180%'
 motion:
-  fast: 140ms
-  normal: 260ms
-  spring_ease: 'cubic-bezier(0.22, 1.18, 0.36, 1)'
+  fast: 120ms
+  normal: 220ms
+  slow: 360ms
+  ease: 'cubic-bezier(0.22, 1, 0.36, 1)'
+  exit: 'cubic-bezier(0.5, 0, 0.9, 0.4)'
+  move: 'cubic-bezier(0.5, 0, 0.2, 1)'
 ---
 
-## Brand & Style
+## Idea
 
-**Prism Hydro — Optical Liquid Glass v2** advances Simple OS from flat translucent panels to physically grounded optical glass lenses. Every window, floating bar, and interactive control behaves like precision-milled borosilicate crown glass (`n = 1.490`) suspended over a luminous aurora field.
+A thick, clear, tinted drop poured on the desktop. Large concentric radii, capsule controls, a chromatic tint at low alpha, and a backdrop that keeps the colour of whatever is behind it (blur 28 px, saturation 180%).
 
-Rather than relying on static white opacity or flat drop shadows, surfaces separate from their backdrop through four coordinated optical cues:
+This file is the raw reference of the `liquid_dark` and `liquid_light` packages. The normative design, with every token, state and motion track, is `doc/05_design/theme_pro_four_config.md`; the values above are written from the same table as `base.css` and `shape.css`.
 
-1. **Refractive Backdrop Saturation**: High-chroma backdrop blur (`16px / 28px / 40px` paired with `185%–190%` saturation boost) preserves vivid depth behind glass without muddying foreground typography.
-2. **Specular Bevel & Fresnel Rim**: A `12px` optical edge bevel and `780` milli grazing Fresnel response produce crisp top-edge specular highlights (`inset 0 1px 0`) and refractive border separation.
-3. **Chromatic Caustic Elevation**: Multi-layer elevation shadows pair a deep ambient caustic spread with a tight tinted contact glow and an inner specular top catchlight.
-4. **Concentric Nesting & Spring Dynamics**: Nested radii step mathematically (`30px -> 22px -> 14px -> 10px`) across `4 / 8 / 12 / 16 / 24px` spacing tiers, animated by a responsive spring curve (`cubic-bezier(0.22, 1.18, 0.36, 1)`) with full `@media (prefers-reduced-motion: reduce)` fallbacks.
+## What makes it liquid, without relying on blur
 
-## Optical Physics Parameters
+| Cue | Liquid |
+|---|---|
+| Geometry | Window and panel radius 26 px, wells 20 px, rows 14 px, controls and bars are capsules |
+| Rim | 1 px white rim; an off-centre glint on the top edge that fades towards the corners; an accent caustic on the bottom edge |
+| Sheen | A soft radial pool of light from the top-left |
+| Shadow | Soft, long, tinted by the desktop |
+| Accent | Azure (`#62c6ff` dark, `#0a6ae6` light) |
+| Window controls | Three separate capsules at the right end of the titlebar; neutral fills, glyphs only, close turns to the error fill on hover |
+| Motion | Springs with a small overshoot on position and size; pills and thumbs stretch; 120 / 220 / 360 ms |
 
-| Token | Value | Physical Role |
-|---|---|---|
-| `--optical-ior-milli` | `1490` | Index of refraction (`1.490`, PMMA/crown optical glass) |
-| `--optical-bevel-px` | `12` | Curved perimeter lens bevel depth in pixels |
-| `--optical-dispersion-milli` | `28` | Spectral edge chromatic dispersion factor (`0.028`) |
-| `--optical-fresnel-milli` | `780` | Grazing-angle Fresnel rim reflectance (`0.780`) |
-| `--optical-specular-power` | `36` | Specular highlight exponent for tight top-edge glints |
-| `--optical-min-contrast-milli` | `7000` | Minimum 7.0:1 foreground-to-solid-fallback contrast target |
+## Material layers
 
-## Color Modes
+| Layer | Token | liquid_dark | liquid_light |
+|---|---|---|---|
+| Shell (windows, bars, dock) | `--app-surface` | `rgba(12,18,36,0.68)` | `rgba(244,249,255,0.56)` |
+| Well (content, lists, tables) | `--app-content-well` | `rgba(4,8,18,0.32)` | `rgba(255,255,255,0.56)` |
+| Secondary well (trays, headers) | `--app-content-well-secondary` | `rgba(4,8,18,0.16)` | `rgba(255,255,255,0.28)` |
+| Elevated (dialogs, menus, toasts) | `--app-surface-elevated` | `rgba(10,15,30,0.82)` | `rgba(248,251,255,0.78)` |
 
-### Liquid Glass Light — Crystal Daylight (`liquid_light`)
-- **Canvas & Backdrop**: Cool pearl mist (`#eef3fa` / `#f6f9fe`) layered with radial pearl, cerulean, and glacier aurora pools.
-- **Glass Material**: Frosted crystal white (`rgba(255, 255, 255, 0.68)`) with `185%` backdrop saturation.
-- **Ink & Accents**: Deep midnight navy foreground (`#091326`, exceeding 7:1 contrast), Cerulean Sapphire accent (`#0062d6`), Emerald (`#007a5a`), Amber (`#a85d00`), and Crimson (`#ba1a1a`).
+Body text sits only on a well or an elevated surface, where it keeps at least 7:1 against any backdrop; labels on the shell keep at least 4.5:1. Each floating surface has exactly one backdrop filter; everything inside it has none. With reduced transparency the layers become the solid `--ui-solid-*` colours and the rim, glint, shadow and geometry stay.
 
-### Liquid Glass Dark — Abyssal Prism (`liquid_dark`)
-- **Canvas & Backdrop**: Deep ocean obsidian (`#060a14` / `#091020`) layered with abyssal sapphire, cyan, and indigo aurora currents.
-- **Glass Material**: Smoked deep-slate crystal (`rgba(14, 23, 42, 0.66)`) with `190%` backdrop saturation.
-- **Ink & Accents**: Crisp glacier white foreground (`#f2f7ff`, exceeding 7:1 contrast), Prism Cyan accent (`#5cc2ff`), Mint (`#2ee59d`), Gold (`#ffb84d`), and Coral Red (`#ff5f57`).
+## Rules
 
-## Shape, Concentric Geometry & Components
-
-- **Windows & Panels (`.wm-window`, `.widget-panel`, `.widget-dialog`, `.widget-card`)**: `22px` (`--radius-lg`) corner radius, hairline border, `28px` surface blur, two-stop vertical glass luminance gradient on `.wm-window`, and multi-layer caustic elevation.
-- **Menubars & Titlebars (`.widget-menubar`, `.wm-titlebar`)**: `22px` outer radius, `28px` blur, inset top specular sheen, and crisp focus-state rim intensification.
-- **Statusbars & Docks (`.widget-statusbar`, `#wm-taskbar`)**: Elevated `40px` blur pill surfaces (`--radius-lg` / `--radius-pill`) floating cleanly over window chrome.
-- **Controls & Inputs (`.widget-button`, `.widget-input`, `.widget-textfield`, `.widget-textarea`, `.widget-tab-bar`)**: `14px` (`--radius-md`) concentric inner radius (`22px - 8px`), spring micro-lift on hover (`translateY(-1px)`), spring tactile press (`scale(0.97)`), and instant suppression under `prefers-reduced-motion: reduce`.
-
-## Verified Pure-Simple Captures (Carbon Cycle-4 `30 / 30 PASS`)
-
-**Status:** Verified (`7.25 ms` full composite, `2.27 ms` incremental, `17.43:1` dark / `18.35:1` light WCAG AAA body contrast, `0` patent violations).
-
-![Liquid Dark Showcase](showcase_liquid_dark.png)
-![Liquid Light Showcase](showcase_liquid_light.png)
-![Liquid Dark WM Desktop](wm_desktop_liquid_dark.png)
-![Liquid Light WM Desktop](wm_desktop_liquid_light.png)
+- Window controls are geometric capsules with neutral fills. No coloured dots.
+- The dock does not magnify: hover is a 2 px lift and a fill change, and neighbours do not move.
+- Keyboard focus is a two-layer ring (a 2 px gap in the surface colour, then a 2 px ring), drawn as a shadow so it follows the radius.
+- All motion is a function of time since its trigger, so any frame can be reproduced; reduced motion removes every transform and keeps 80 ms opacity fades.
