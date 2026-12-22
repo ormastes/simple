@@ -13,10 +13,12 @@ states did not mount. All 15 failures of the first run passed when rerun alone.
 **Reproduced** with a host flush of fixed length (ARM64 QEMU TCG, one state). The
 driver accepted a first flush of 400 ms and failed at 500 ms per flush.
 
-**Fix:** 100,000,000 polls. The same state now accepts a first flush of 40 s and
+**Fix:** 100,000,000 polls for a request. The device reset keeps 1,000,000. The same state now accepts a first flush of 40 s and
 fails at 70 s. The full matrix passes 141 of 141 with the images on disk.
 
-**Limit:** the wait still counts polls, so it is shorter on a faster CPU and a dead
-device takes up to a minute to report under TCG. Use the architecture timer if a
+**Limit:** the wait still counts polls, so it is shorter on a faster CPU. Under TCG
+it lasts 40 to 70 s. The driver then resets the device, and QEMU does not finish
+the reset until the host request ends, so a stalled host delays the error further.
+Boot and `fsync` wait with interrupts masked. Use the architecture timer if a
 target needs an exact limit. No regression test covers it, because the test needs
 a QEMU with a slowed flush.

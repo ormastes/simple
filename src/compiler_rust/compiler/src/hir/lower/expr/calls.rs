@@ -1424,6 +1424,18 @@ impl Lowerer {
                     })
                 || self.flatten_call_site_candidates(name).is_some();
 
+            // `len(x)` is `x.len()`. Without this it reached the generic runtime
+            // call, whose untyped result was read as a tagged value: `len("abc")`
+            // became nil.
+            if name == "len"
+                && args.len() == 1
+                && args[0].name.is_none()
+                && !has_user_binding
+                && !self.extern_fn_names.contains(name)
+            {
+                return self.lower_method_call(&args[0].value, "len", &[], ctx);
+            }
+
             // Check for spawn
             if name == BUILTIN_SPAWN && args.len() == 1 && !has_user_binding {
                 let body_hir = Box::new(self.lower_expr(&args[0].value, ctx)?);
