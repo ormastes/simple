@@ -103,12 +103,7 @@ fn channel_new_with_capacity(capacity: usize) -> RuntimeValue {
     let layout = std::alloc::Layout::from_size_align(size, 8).unwrap();
 
     unsafe {
-        let ptr = std::alloc::alloc_zeroed(layout) as *mut RuntimeChannel;
-        if ptr.is_null() {
-            // Clean up on allocation failure
-            drop(Box::from_raw(state));
-            return RuntimeValue::NIL;
-        }
+        let ptr = crate::oom::alloc_zeroed("channel", layout) as *mut RuntimeChannel;
 
         (*ptr).header = HeapHeader::new(HeapObjectType::Channel, size as u32);
         (*ptr).state = state;
