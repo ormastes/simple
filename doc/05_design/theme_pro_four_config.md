@@ -1426,3 +1426,26 @@ State check rows, all failing before: a disabled checkbox, switch, button, field
 real pointer (moved on, then pressed); a pressed tab and segment differ from the hovered one by at least 45; a focused
 field has exactly one accent line. Contrast table and spec: label of a pressed tab; the field ring against its fill, the
 well and the shell.
+
+### 17.16 Window-title typography in the snapshots (2026-12-23, follow-up)
+
+The window manager and SimpleOS draw window titles from the font fields of the snapshot's material. The generator took
+them from the base tokens (`--font-weight-normal`, `--font-size-base`), so the snapshots said weight 400 while the
+package CSS makes `.wm-title` bold.
+
+| Value | Package CSS, `.wm-title` (all four) | Snapshot before | Snapshot now |
+|---|---|---|---|
+| weight | 700 | 400 | 700 |
+| size | 14 px | 14 | 14 |
+| colour | `var(--ui-fg)` | `text_rgba` = `--ui-fg` | same |
+| family | inherited `--font-main` (Nunito) | `--font-main` | same |
+| line height | 20 px | no field | no field |
+| letter spacing | normal | no field | no field |
+
+The generator (`_material_from_css`) now reads weight and size from the last exact `.wm-title` rule of the composed
+package CSS and falls back to the base tokens. It accepts a plain number only. The composed CSS is unchanged.
+`verify_snapshots.js` and `snapshot_title_font.js` compare both and fail on the old files.
+
+Not changed: aetheric, fluid and aqua declare `font-weight: var(--font-weight-bold)` (650 or 600) on `.wm-title`, and
+their snapshots say 400 too. An existing assertion pins 400 for the default theme and other lanes hold baselines of those
+themes, so they keep the base weight until that is decided.
