@@ -31,3 +31,9 @@ Stage 2 sha256 `96b20877db57c5a96084907d8a8d8fc883313f2768f7d812bd3c139cbb646d34
 ## Not the same as
 
 `BUG-INT-POW-NARROW-WIDTH-NO-WRAP-20261209` concerns the Rust seed's backends. `llvm_power_declaration_workaround_2026-10-14.md` describes the same missing declaration in an older producer; it has no database row.
+
+## 2026-12-22 Fix Applied (Kept `open` Pending Rebuilt Stage 2 Verification)
+
+- `src/compiler/70.backend/backend/_MirToLlvm/core_codegen.spl` (`case Pow:` integer arm): registers `__simple_pow` return type, parameter types `["i64", "i64"]`, and `self.unknown_func_decls["__simple_pow"] = true` (matching the fixed C ABI `int64_t __simple_pow(int64_t, int64_t)` on both 32-bit and 64-bit targets). When `ty != "i64"`, widens/converts each operand to `i64` with per-operand signedness (`get_operand_unsigned(left)` / `get_operand_unsigned(right)`) via `value_as_type_signed`, calls `@__simple_pow`, and casts the result back to `ty` (`trunc` when narrower, `sext`/`zext` gated on `left_unsigned` when wider).
+- Added unit spec `test/01_unit/compiler/backend/llvm_int_pow_decl_spec.spl` covering `i64`, `u8`, `i8`, mixed `i8 ** u8`, `u16`, `i32`, single declaration dedup, `f64`, and 32-bit `CodegenTarget.X86`.
+- Status remains `open` until verified end-to-end with a rebuilt Stage 2 binary.

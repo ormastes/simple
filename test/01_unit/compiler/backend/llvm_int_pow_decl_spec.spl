@@ -1,0 +1,170 @@
+"""Emitted LLVM declaration and width handling for integer and float Pow ops."""
+
+use std.spec
+use std.spec.step
+use compiler.backend.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_types.{SymbolId}
+use compiler.mir.mir.*
+use compiler.mir.mir_instruction_support.{BlockId}
+
+fn make_pow_fn(sym_id: i64, name: text, lhs_ty: MirType, rhs_ty: MirType, dst_ty: MirType) -> MirFunction:
+    val l0 = LocalId(id: 0)
+    val l1 = LocalId(id: 1)
+    val l2 = LocalId(id: 2)
+    MirFunction(
+        symbol: SymbolId(id: sym_id),
+        name: name,
+        signature: MirSignature(params: [lhs_ty, rhs_ty], return_type: dst_ty, is_variadic: false),
+        locals: [
+            MirLocal(id: l0, name: Some("a"), type_: lhs_ty, kind: LocalKind.Arg(0), is_ghost: false),
+            MirLocal(id: l1, name: Some("b"), type_: rhs_ty, kind: LocalKind.Arg(1), is_ghost: false),
+            MirLocal(id: l2, name: Some("out"), type_: dst_ty, kind: LocalKind.Temp, is_ghost: false)
+        ],
+        blocks: [MirBlock(
+            id: BlockId.entry(),
+            label: Some("entry"),
+            instructions: [
+                MirInst(
+                    kind: MirInstKind.BinOp(l2, MirBinOp.Pow, mir_operand_copy(l0), mir_operand_copy(l1)),
+                    span: nil
+                )
+            ],
+            terminator: MirTerminator.Ret(Some(mir_operand_copy(l2)))
+        )],
+        entry_block: BlockId.entry(),
+        span: Span.empty(),
+        generic_params: [],
+        is_generic_template: false,
+        specialization_of: nil,
+        type_bindings: {},
+        layout_phase: nil,
+        is_kernel: false,
+        gpu_target: "",
+        gpu_backend_order: "",
+        is_export_c: false,
+        export_name: "",
+        has_fast_math: false
+    )
+
+fn make_pow_module(name: text, funcs: [MirFunction]) -> MirModule:
+    var fn_map: Dict<SymbolId, MirFunction> = {}
+    for f in funcs:
+        fn_map[f.symbol] = f
+    MirModule(name: name, functions: fn_map, statics: {}, constants: {}, types: {})
+
+fn count_lines_matching(ir: text, exact: text) -> i64:
+    var count = 0
+    for line in ir.split("\n"):
+        if line == exact:
+            count = count + 1
+    count
+
+fn translate_ir(module: MirModule) -> text:
+    MirToLlvm.create(module.name, CodegenTarget.X86_64, nil).translate_module(module)
+
+describe "LLVM integer Pow declaration and width conversion":
+    it "declares @__simple_pow for i64 ** i64 and calls it directly":
+        step("Translate a module containing i64 ** i64")
+        val i64_t = MirType(kind: MirTypeKind.I64)
+        val ir = translate_ir(make_pow_module("pow_i64", [
+            make_pow_fn(1, "pow_i64_fn", i64_t, i64_t, i64_t)
+        ]))
+        expect(ir.contains("codegen error")).to_equal(false)
+        expect(count_lines_matching(ir, "declare i64 @__simple_pow(i64, i64)")).to_equal(1)
+        expect(ir).to_contain("call i64 @__simple_pow(i64 %l0, i64 %l1)")
+        expect(ir.contains("trunc i64")).to_equal(false)
+
+    it "zero-extends u8 operands, calls @__simple_pow, and truncates back to i8":
+        step("Translate a module containing u8 ** u8")
+        val u8_t = MirType(kind: MirTypeKind.U8)
+        val ir = translate_ir(make_pow_module("pow_u8", [
+            make_pow_fn(2, "pow_u8_fn", u8_t, u8_t, u8_t)
+        ]))
+        expect(ir.contains("codegen error")).to_equal(false)
+        expect(count_lines_matching(ir, "declare i64 @__simple_pow(i64, i64)")).to_equal(1)
+        expect(ir).to_contain("zext i8 %l0 to i64")
+        expect(ir).to_contain("zext i8 %l1 to i64")
+        expect(ir).to_contain("call i64 @__simple_pow(")
+        expect(ir).to_contain("trunc i64")
+        expect(ir).to_contain("to i8")
+
+    it "sign-extends i8 operands, calls @__simple_pow, and truncates back to i8":
+        step("Translate a module containing i8 ** i8")
+        val i8_t = MirType(kind: MirTypeKind.I8)
+        val ir = translate_ir(make_pow_module("pow_i8", [
+            make_pow_fn(3, "pow_i8_fn", i8_t, i8_t, i8_t)
+        ]))
+        expect(ir.contains("codegen error")).to_equal(false)
+        expect(count_lines_matching(ir, "declare i64 @__simple_pow(i64, i64)")).to_equal(1)
+        expect(ir).to_contain("sext i8 %l0 to i64")
+        expect(ir).to_contain("sext i8 %l1 to i64")
+        expect(ir).to_contain("call i64 @__simple_pow(")
+        expect(ir).to_contain("trunc i64")
+        expect(ir).to_contain("to i8")
+
+    it "uses per-operand signedness for mixed i8 ** u8":
+        step("Translate a module with signed i8 base and unsigned u8 exponent")
+        val i8_t = MirType(kind: MirTypeKind.I8)
+        val u8_t = MirType(kind: MirTypeKind.U8)
+        val ir = translate_ir(make_pow_module("pow_mixed", [
+            make_pow_fn(4, "pow_mixed_fn", i8_t, u8_t, i8_t)
+        ]))
+        expect(ir.contains("codegen error")).to_equal(false)
+        expect(count_lines_matching(ir, "declare i64 @__simple_pow(i64, i64)")).to_equal(1)
+        expect(ir).to_contain("sext i8 %l0 to i64")
+        expect(ir).to_contain("zext i8 %l1 to i64")
+        expect(ir).to_contain("trunc i64")
+        expect(ir).to_contain("to i8")
+
+    it "handles u16 and i32 and declares @__simple_pow once across multiple integer widths":
+        step("Translate one module with i64, u8, i8, u16, and i32 Pow functions")
+        val i64_t = MirType(kind: MirTypeKind.I64)
+        val u8_t = MirType(kind: MirTypeKind.U8)
+        val i8_t = MirType(kind: MirTypeKind.I8)
+        val u16_t = MirType(kind: MirTypeKind.U16)
+        val i32_t = MirType(kind: MirTypeKind.I32)
+        val ir = translate_ir(make_pow_module("pow_multi", [
+            make_pow_fn(10, "p_i64", i64_t, i64_t, i64_t),
+            make_pow_fn(11, "p_u8", u8_t, u8_t, u8_t),
+            make_pow_fn(12, "p_i8", i8_t, i8_t, i8_t),
+            make_pow_fn(13, "p_u16", u16_t, u16_t, u16_t),
+            make_pow_fn(14, "p_i32", i32_t, i32_t, i32_t)
+        ]))
+        expect(ir.contains("codegen error")).to_equal(false)
+        expect(count_lines_matching(ir, "declare i64 @__simple_pow(i64, i64)")).to_equal(1)
+        expect(ir).to_contain("zext i16 %l0 to i64")
+        expect(ir).to_contain("to i16")
+        expect(ir).to_contain("sext i32 %l0 to i64")
+        expect(ir).to_contain("to i32")
+
+    it "keeps float Pow on @llvm.pow.f64 without declaring @__simple_pow":
+        step("Translate a module containing f64 ** f64")
+        val f64_t = MirType(kind: MirTypeKind.F64)
+        val ir = translate_ir(make_pow_module("pow_f64", [
+            make_pow_fn(20, "pow_f64_fn", f64_t, f64_t, f64_t)
+        ]))
+        expect(ir.contains("codegen error")).to_equal(false)
+        expect(count_lines_matching(ir, "declare double @llvm.pow.f64(double, double) nounwind memory(none) willreturn")).to_equal(1)
+        expect(count_lines_matching(ir, "declare i64 @__simple_pow(i64, i64)")).to_equal(0)
+        expect(ir).to_contain("call double @llvm.pow.f64(double %l0, double %l1)")
+
+    it "keeps @__simple_pow at fixed i64 ABI on 32-bit X86 targets without truncating i64 operands":
+        step("Translate i64 and u8 Pow functions targeting 32-bit X86")
+        val i64_t = MirType(kind: MirTypeKind.I64)
+        val u8_t = MirType(kind: MirTypeKind.U8)
+        val module = make_pow_module("pow_x86_32", [
+            make_pow_fn(30, "p32_i64", i64_t, i64_t, i64_t),
+            make_pow_fn(31, "p32_u8", u8_t, u8_t, u8_t)
+        ])
+        val ir = MirToLlvm.create(module.name, CodegenTarget.X86, nil).translate_module(module)
+        expect(ir.contains("codegen error")).to_equal(false)
+        expect(count_lines_matching(ir, "declare i64 @__simple_pow(i64, i64)")).to_equal(1)
+        expect(ir.contains("declare i32 @__simple_pow")).to_equal(false)
+        expect(ir).to_contain("call i64 @__simple_pow(i64 %l0, i64 %l1)")
+        expect(ir.contains("trunc i64 %l0 to i32")).to_equal(false)
+        expect(ir).to_contain("zext i8 %l0 to i64")
+        expect(ir).to_contain("zext i8 %l1 to i64")
+        expect(ir).to_contain("trunc i64")
+        expect(ir).to_contain("to i8")

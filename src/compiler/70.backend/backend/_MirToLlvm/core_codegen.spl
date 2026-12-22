@@ -3129,9 +3129,9 @@ impl MirTextCodegen for MirToLlvm:
                 else:
                     self.emit_signed_div_or_rem(dest_name, ty, left_val, right_val, true)
             case Pow:
-                val left_val = self.value_as_type_signed(left_raw, self.get_operand_type(left), ty, bin_unsigned)
-                val right_val = self.value_as_type_signed(right_raw, self.get_operand_type(right), ty, bin_unsigned)
                 if is_float_type(ty):
+                    val left_val = self.value_as_type_signed(left_raw, self.get_operand_type(left), ty, bin_unsigned)
+                    val right_val = self.value_as_type_signed(right_raw, self.get_operand_type(right), ty, bin_unsigned)
                     val fsuffix = if ty == "double": "f64" else: "f32"
                     val pow_name = "llvm.pow.{fsuffix}"
                     self.remember_function_return_type(pow_name, ty)
@@ -3139,8 +3139,28 @@ impl MirTextCodegen for MirToLlvm:
                     self.unknown_func_decls[pow_name] = true
                     self.builder.emit("  {dest_name} = call {ty} @{pow_name}({ty} {left_val}, {ty} {right_val})")
                 else:
-                    val nit = self.native_int()
-                    self.builder.emit("  {dest_name} = call {nit} @__simple_pow({nit} {left_val}, {nit} {right_val})")
+                    # __simple_pow has fixed C ABI int64_t __simple_pow(int64_t, int64_t)
+                    # on both 32-bit and 64-bit targets.
+                    val pow_ty = "i64"
+                    val pow_name = "__simple_pow"
+                    self.remember_function_return_type(pow_name, pow_ty)
+                    self.remember_function_param_types(pow_name, [pow_ty, pow_ty])
+                    self.unknown_func_decls[pow_name] = true
+                    val left_unsigned = self.get_operand_unsigned(left)
+                    val right_unsigned = self.get_operand_unsigned(right)
+                    val pow_left = self.value_as_type_signed(left_raw, self.get_operand_type(left), pow_ty, left_unsigned)
+                    val pow_right = self.value_as_type_signed(right_raw, self.get_operand_type(right), pow_ty, right_unsigned)
+                    if ty == pow_ty:
+                        self.builder.emit("  {dest_name} = call {pow_ty} @{pow_name}({pow_ty} {pow_left}, {pow_ty} {pow_right})")
+                    else:
+                        val pow_raw = self.builder.fresh_local()
+                        self.builder.emit("  {pow_raw} = call {pow_ty} @{pow_name}({pow_ty} {pow_left}, {pow_ty} {pow_right})")
+                        val cast_inst = self.select_cast_instruction(pow_ty, ty)
+                        val final_cast = if left_unsigned and cast_inst == "sext": "zext" else: cast_inst
+                        if final_cast.len() == 0:
+                            self.codegen_error("unsupported LLVM pow result conversion from {pow_ty} to {ty} function={self.current_function_name}")
+                        else:
+                            self.builder.emit("  {dest_name} = {final_cast} {pow_ty} {pow_raw} to {ty}")
             case BitAnd:
                 val left_val = self.value_as_type_signed(left_raw, self.get_operand_type(left), ty, bin_unsigned)
                 val right_val = self.value_as_type_signed(right_raw, self.get_operand_type(right), ty, bin_unsigned)
