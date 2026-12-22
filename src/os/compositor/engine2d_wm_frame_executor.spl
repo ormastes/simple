@@ -64,12 +64,13 @@ use std.nogc_sync_mut.ui.window_scene_draw_ir_font.{
 use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
 use std.gc_async_mut.gpu.engine2d.draw_ir_adv.{
     Engine2dResolvedDrawIrImage,
-    engine2d_draw_ir_adv_batch_owner_with_images,
+    engine2d_draw_ir_adv_composition_owner_device_resident_with_images,
     engine2d_draw_ir_adv_composition_present_with_images,
     engine2d_draw_ir_command_samples_parent,
     engine2d_draw_ir_render_composition_damaged_with_images,
     engine2d_resolved_draw_ir_image
 }
+use std.nogc_sync_mut.sffi.host_heap.{heap_release_sole_u32_array}
 use common.ui.render_opt.damage_tiles.{DirtyTilePyramid}
 use common.ui.render_opt.damage_plan.{
     DamagePlan, DamagePlanPolicy, build_damage_plan, DAMAGE_PLAN_FULL,
@@ -187,6 +188,14 @@ struct _WmRetainedParentReplay:
     ops_rendered: i32
     ops_skipped: i32
     reason: text
+    # The scratch surface, handed back for the next local repaint. Empty when
+    # the replay failed or the target is a device.
+    scratch: [Engine2D] = []
+
+fn _wm_replay_target_copies_at_once(name: text) -> bool:
+    """True when draw_image has read its pixels before it returns. A device
+    backend may still have the upload queued."""
+    name == "baremetal" or name == "software" or name == "cpu" or name == "cpu_simd"
 
 fn _wm_rect_overlaps_bounds(
     rx: i64, ry: i64, rw: i64, rh: i64,
@@ -380,7 +389,8 @@ fn _wm_replay_parent_sampling_composition(
     engine: Engine2D,
     local_composition: DrawIrComposition,
     images: [Engine2dResolvedDrawIrImage],
-    damage_rects: [i64]
+    damage_rects: [i64],
+    kept_scratch: [Engine2D]
 ) -> _WmRetainedParentReplay:
     """Replay clipped local damage when batches include parent-sampling glass material.
 
@@ -452,12 +462,26 @@ fn _wm_replay_parent_sampling_composition(
     # smaller bbox causes negative/oversized bounds that fail
     # _engine2d_draw_ir_fresh_device_reason and break fills_target_exactly
     # parent-backdrop sampling on Vulkan.
+    # A full-frame surface and its font atlas are too large to build for every
+    # local repaint, so the last one is cleared and used again.
     var scratch = engine
-    match engine.draw_ir_create_offscreen_engine(w64.to_i32(), h64.to_i32()):
-        Err(reason):
-            return _WmRetainedParentReplay(engine: engine, ok: false, ops_rendered: 0, ops_skipped: 0, reason: "parent-material-offscreen-unavailable:{reason}")
-        Ok(created):
-            scratch = created
+    var reused = false
+    if kept_scratch.len() > 0:
+        val kept = kept_scratch[0]
+        if kept.width().to_i64() == w64 and kept.height().to_i64() == h64:
+            scratch = kept
+            scratch.clear_clip()
+            scratch.clear_mask()
+            scratch.clear(0x00000000u32)
+            reused = true
+        else:
+            kept.shutdown()
+    if not reused:
+        match engine.draw_ir_create_offscreen_engine(w64.to_i32(), h64.to_i32()):
+            Err(reason):
+                return _WmRetainedParentReplay(engine: engine, ok: false, ops_rendered: 0, ops_skipped: 0, reason: "parent-material-offscreen-unavailable:{reason}")
+            Ok(created):
+                scratch = created
     val active_font = engine.selected_font_identity()
     if active_font != "":
         val _font_ok = scratch.select_font_identity(active_font)
@@ -484,7 +508,15 @@ fn _wm_replay_parent_sampling_composition(
         if batch_to_run.commands.len() == 0:
             bi = bi + 1
             continue
-        val b_res = engine2d_draw_ir_adv_batch_owner_with_images(scratch, batch_to_run, false, images)
+        # Only the damaged rects are read, once, after the last batch. A
+        # readback per batch copied the whole surface each time.
+        val batch_comp = draw_ir_composition(
+            local_composition.composition_id,
+            local_composition.scene_key,
+            local_composition.backend_target,
+            [batch_to_run]
+        )
+        val b_res = engine2d_draw_ir_adv_composition_owner_device_resident_with_images(scratch, batch_comp, images)
         scratch = b_res.engine
         if b_res.result.fallback_required or b_res.result.skipped_command_count != 0 or b_res.result.rendered_command_count <= 0:
             scratch.shutdown()
@@ -516,13 +548,24 @@ fn _wm_replay_parent_sampling_composition(
         patches_h.push(rh)
         patches_pixels.push(patch_rb.pixels)
         ri = ri + 4
-    scratch.shutdown()
     var eng = engine
+    val copies_at_once = _wm_replay_target_copies_at_once(eng.backend_name())
+    var next_scratch: [Engine2D] = []
+    if copies_at_once:
+        next_scratch.push(scratch)
+    else:
+        scratch.shutdown()
     if is_vulkan and not eng.stage_present_damage(damage_rects):
         return _WmRetainedParentReplay(engine: eng, ok: false, ops_rendered: 0, ops_skipped: 0, reason: "vulkan-damage-stage-rejected")
     var pi: i64 = 0
     while pi < patches_x.len():
         eng.draw_image(patches_x[pi], patches_y[pi], patches_w[pi], patches_h[pi], patches_pixels[pi])
+        if copies_at_once:
+            # A fresh array from read_pixels_region, and draw_image has read
+            # it. No local for it: a local would be a copy, and the copy would
+            # be released in its place.
+            unsafe(capabilities: [ffi]):
+                heap_release_sole_u32_array(patches_pixels[pi])
         pi = pi + 1
     if is_vulkan:
         if val Some(vk) = eng.vulkan_backend:
@@ -531,7 +574,7 @@ fn _wm_replay_parent_sampling_composition(
                 return _WmRetainedParentReplay(engine: eng, ok: false, ops_rendered: 0, ops_skipped: 0, reason: vk_reason)
     if not eng.finalize_compute_frame_no_readback():
         eng.present()
-    _WmRetainedParentReplay(engine: eng, ok: true, ops_rendered: total_ops, ops_skipped: 0, reason: "none")
+    _WmRetainedParentReplay(engine: eng, ok: true, ops_rendered: total_ops, ops_skipped: 0, reason: "none", scratch: next_scratch)
 
 class Engine2dWmFrameExecutor:
     engine: Engine2D
@@ -589,6 +632,8 @@ class Engine2dWmFrameExecutor:
     # a changed URI damages only that window's rect.
     last_successful_content_ids: [text] = []
     last_successful_content_uris: [text] = []
+    # Zero or one full-frame scratch surface of the parent-sampling replay.
+    parent_scratch: [Engine2D] = []
     damage_tiles: DirtyTilePyramid
 
     static fn create(engine: Engine2D, framebuffer: FramebufferDriver, fb_w: i64 = 0, fb_h: i64 = 0, cpu_simd_enabled: bool = false) -> Engine2dWmFrameExecutor:
@@ -1220,8 +1265,9 @@ class Engine2dWmFrameExecutor:
             var replay_ops_skipped: i32 = 0
             var replay_reason = "none"
             if has_parent_material:
-                val parent_outcome = _wm_replay_parent_sampling_composition(self.engine, local_composition, images, retained_plan.rects)
+                val parent_outcome = _wm_replay_parent_sampling_composition(self.engine, local_composition, images, retained_plan.rects, self.parent_scratch)
                 self.engine = parent_outcome.engine
+                self.parent_scratch = parent_outcome.scratch
                 replay_ok = parent_outcome.ok
                 replay_ops_rendered = parent_outcome.ops_rendered
                 replay_ops_skipped = parent_outcome.ops_skipped

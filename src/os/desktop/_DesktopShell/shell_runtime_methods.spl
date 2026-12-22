@@ -12,11 +12,11 @@ fn _release_web_cache_pixels(cache: WebRenderPixelArtifactCache):
     The painted frame of a window shares this array. So this runs only when no
     frame is in flight: when a window closes, or for the first use of its cache
     in a pass. The executor paints synchronously and keeps no content pixels.
-    The field is cleared first, so the cache never names a freed array.
+    The array is not bound to a local: that would copy it, and the copy would
+    be released in its place. The field is cleared right after.
     """
-    val retired = cache.pixel_cache.last_pixels
+    heap_release_sole_u32_array(cache.pixel_cache.last_pixels)
     cache.pixel_cache.last_pixels = []
-    heap_release_sole_u32_array(retired)
 
 impl DesktopShell:
     me run(executor: Engine2dWmFrameExecutor):
@@ -507,6 +507,18 @@ impl DesktopShell:
                             if self.baremetal_web_cache_ids[cache_scan] == surface.id as i64:
                                 cache_index = cache_scan
                             cache_scan = cache_scan + 1
+                        val content_revision = simple_web_content_revision_with_theme(
+                            content_theme_id, surface.title, surface.content_html,
+                            content_w, content_h, surface.scroll_y
+                        )
+                        # The revision covers theme, title, html, size and
+                        # scroll. An unchanged window keeps its frame, so no
+                        # html text is built and no pixels are copied.
+                        if cache_index >= 0 and content_revision > 0:
+                            if self.baremetal_web_frames[cache_index].content_revision == content_revision:
+                                self.baremetal_web_frames[cache_index].scene_revision = scene_revision
+                                frames.push(self.baremetal_web_frames[cache_index])
+                                continue
                         var cache = if cache_index >= 0:
                             self.baremetal_web_caches[cache_index]
                         else:
@@ -514,18 +526,17 @@ impl DesktopShell:
                         if cache.width != content_w or cache.height != render_h:
                             _release_web_cache_pixels(cache)
                             cache = WebRenderPixelArtifactCache.create(content_w, render_h, "software")
-                        val content_revision = simple_web_content_revision_with_theme(
-                            content_theme_id, surface.title, surface.content_html,
-                            content_w, content_h, surface.scroll_y
-                        )
-                        frames.push(simple_web_content_frame_cached(
+                        val web_frame = simple_web_content_frame_cached(
                             cache, "{surface.id}", scene_revision, content_revision,
                             content_theme_id, surface.title, surface.content_html,
                             content_w, content_h, surface.scroll_y
-                        ))
+                        )
+                        frames.push(web_frame)
                         if cache_index >= 0:
                             self.baremetal_web_caches[cache_index] = cache
+                            self.baremetal_web_frames[cache_index] = web_frame
                         else:
+                            self.baremetal_web_frames.push(web_frame)
                             self.baremetal_web_cache_ids.push(surface.id as i64)
                             self.baremetal_web_caches.push(cache)
                     elif surface.content_kind == WM_CONTENT_KIND_PIXEL_SURFACE:
@@ -630,6 +641,7 @@ impl DesktopShell:
         """Release and drop retained baremetal web pixel cache entries on window close."""
         var kept_ids: [i64] = []
         var kept_caches: [WebRenderPixelArtifactCache] = []
+        var kept_frames: [WmContentFrame] = []
         var i: i64 = 0
         while i < self.baremetal_web_cache_ids.len():
             val cid = self.baremetal_web_cache_ids[i]
@@ -639,6 +651,8 @@ impl DesktopShell:
             else:
                 kept_ids.push(cid)
                 kept_caches.push(cache)
+                kept_frames.push(self.baremetal_web_frames[i])
             i = i + 1
         self.baremetal_web_cache_ids = kept_ids
         self.baremetal_web_caches = kept_caches
+        self.baremetal_web_frames = kept_frames
