@@ -12,6 +12,7 @@ use os.kernel.fs.fat32.{Fat32Filesystem, fat32_mount_publish, fat32_mount_clear}
 use os.kernel.ipc.capability.{CapabilityManager}
 use os.kernel.ipc.ipc.{IpcManager}
 use os.kernel.ipc.syscall_file.{
+    _open_permissions,
     _handle_file_mkdir, _handle_file_readdir, _handle_file_rmdir, _handle_file_stat,
     _handle_file_unlink, cwd_set
 }
@@ -318,7 +319,18 @@ describe "file status":
             for path in ["/", "/dbfs", "/dbfs/work", output]:
                 expect(mgr.check_file_inspect(task, path)).to_equal(true)
             expect(mgr.check_file_inspect(task, "/usr/include")).to_equal(false)
-            expect(mgr.check_file_inspect(task, "/dbfs/work/other.c")).to_equal(false)
+            # Write covers the work folder, so its names can be looked up.
+            expect(mgr.check_file_inspect(task, "/dbfs/work/other.c")).to_equal(
+                recipe != SPAWN_RECIPE_CLANG_HELLO_DBFS)
+            step("LLVM writes a temporary file and renames it; reads stay exact")
+            if recipe != SPAWN_RECIPE_CLANG_HELLO_DBFS:
+                expect(mgr.check_file_access(task, output + "-1a2b3c.tmp", _open_permissions(194u32))).to_equal(true)
+                expect(mgr.check_file_access(task, output, "wc")).to_equal(true)
+                expect(mgr.check_file_access(task, output + "-1a2b3c.tmp", "r")).to_equal(false)
+                expect(mgr.check_file_access(task, "/dbfs/work/other.c", "r")).to_equal(false)
+                for outside in ["/dbfs/workshop/a", "/dbfs/other/a", "/dbfs/a", "/a"]:
+                    expect(mgr.check_file_access(task, outside, "w")).to_equal(false)
+                    expect(mgr.check_file_access(task, outside, "c")).to_equal(false)
         step("The bring-up launcher gives its programs the full record")
         val launched = TaskId(id: 8u64)
         var full = CapabilityManager.new()
