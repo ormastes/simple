@@ -64,3 +64,10 @@ one developer guide (`doc/07_guide/crypto/secure_coding.md`) govern every choice
   `src/os/crypto/`, and `test/` must import `std.common.crypto.purpose` or
   `std.common.crypto.typed`, not low-level primitive modules directly.
 - `SEQ-004`: Never discard authentication/open/verify results with `val _ =`.
+
+## TLS 1.2 key derivation (2026-12-23)
+
+`std.nogc_sync_mut.tls.cipher` derives keys over byte lists (`[i64]`) or hex
+text; its hashes come from `std.common.crypto`, never from a local copy. Vectors:
+`test/01_unit/lib/nogc_sync_mut/tls/tls12_key_derivation_spec.spl`.
+History: `doc/08_tracking/bug/tls12_helpers_wrong_or_aborting_2026-12-23.md`.
