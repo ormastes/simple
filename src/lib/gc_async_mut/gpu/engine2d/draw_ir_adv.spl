@@ -56,6 +56,7 @@ use std.gc_async_mut.gpu.engine2d.draw_ir_glass_material.{
     engine2d_glass_execution_cpu,
     engine2d_glass_execution_unavailable,
     engine2d_draw_ir_glass_material_pixels,
+    engine2d_draw_ir_glass_material_pixels_memo,
     engine2d_glass_material_sample_window
 }
 use std.common.gpu.font_atlas_composite.{font_atlas_subrect_pixels, font_destination_origin}
@@ -1188,21 +1189,31 @@ fn _engine2d_draw_ir_render_glass_material(engine: Engine2D, command: DrawIrComm
             sampled.framebuffer_width, sampled.framebuffer_height)
     else:
         eng.read_pixels()
+    if region_native:
+        # These backends' `draw_image` copies the rows and keeps nothing, and
+        # the memo owns the snapshot from here on.
+        val glass = engine2d_draw_ir_glass_material_pixels_memo(glass_snapshot, sampled)
+        val complete = glass.pixels.len() == glass_w.to_i64() * glass_h.to_i64()
+        if complete:
+            eng.draw_image(glass_x, glass_y, glass_w, glass_h, glass.pixels)
+        else if cap_is_contract_len:
+            print "[engine2d-glass] not-composited reason=cpu-glass-pixels len={glass.pixels.len()} expected={glass_w.to_i64() * glass_h.to_i64()}"
+        if not glass.shared:
+            unsafe(capabilities: [ffi]):
+                heap_release_sole_u32_array(glass.pixels)
+        return Engine2dDrawIrGlassOutcome(
+            engine: eng, composited: complete,
+            execution: if complete: engine2d_glass_execution_cpu() else: unavailable)
     val pixels = engine2d_draw_ir_glass_material_pixels(glass_snapshot, sampled)
-    # On a host-memory backend the snapshot is a fresh copy
-    # (`_sw_snapshot_buffer`) that the glass filter only reads and never
-    # returns, so this call is its only holder. CUDA's `read_pixels` is fresh
-    # too: a new download whose copy (never the array) refreshes the host
-    # mirror, or a `_sw_snapshot_buffer` of the mirror; and its `draw_image`
-    # copies the pixels to a host staging buffer or into the mirror. Without
-    # the release the JIT kept two frames per cuda GUI frame
-    # (cuda_gui_frame_memory_spec). Other backends' `read_pixels` are not
-    # proven fresh here and keep theirs.
-    val glass_backend = eng.backend_name()
-    val glass_frames_sole = (glass_backend == "cpu" or
-        glass_backend == "cpu_simd" or glass_backend == "software" or
-        glass_backend == "cuda" or glass_backend == "baremetal" or
-        glass_backend == "directx")
+    # The glass filter only reads the snapshot and never returns it, so this
+    # call is its only holder where `read_pixels` is fresh. CUDA's is: a new
+    # download whose copy (never the array) refreshes the host mirror, or a
+    # `_sw_snapshot_buffer` of the mirror; and its `draw_image` copies the
+    # pixels to a host staging buffer or into the mirror. Without the release
+    # the JIT kept two frames per cuda GUI frame (cuda_gui_frame_memory_spec).
+    # Other backends' `read_pixels` are not proven fresh here and keep theirs.
+    val glass_frames_sole = (snapshot_backend == "cuda" or
+        snapshot_backend == "directx")
     if glass_frames_sole:
         unsafe(capabilities: [ffi]):
             heap_release_sole_u32_array(glass_snapshot)

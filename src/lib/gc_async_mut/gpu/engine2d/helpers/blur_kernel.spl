@@ -1,7 +1,9 @@
 # Skia-matched blur kernels (Chrome 159): the backdrop-filter region blur and
 # the 1-D blurred-step profile used by box shadows. A leaf module, so both the
 # Draw IR painters and the Engine2D backends can import it.
-use std.nogc_sync_mut.sffi.host_heap.{heap_release_sole_array}
+use std.nogc_sync_mut.sffi.host_heap.{heap_arrays_owned_by_value, heap_release_sole_array}
+use std.nogc_sync_mut.ptr.raw.{rt_ptr_read_i64, rt_ptr_write_i64}
+use std.gc_async_mut.gpu.engine2d.framebuffer_hooks.{framebuffer_pixels_address}
 use std.common.ui.glass_blur_limits.{GLASS_BLUR_MAX_RADIUS_PX, glass_blur_box_px}
 
 # No libm here: `.ceil()` and `math_exp` lower to `rt_math_*`, which halt the
@@ -767,6 +769,248 @@ fn _e2d_unpremul8(c: u32) -> u32:
     val b = ((c & 0xFFu32) * 255u32 + a / 2u32) / a
     (a << 24) | ((if r > 255u32: 255u32 else: r) << 16) | ((if g > 255u32: 255u32 else: g) << 8) | (if b > 255u32: 255u32 else: b)
 
+# ---------------------------------------------------------------------------
+# The same passes over array slots. An indexed `[i64]` read or write is about
+# four runtime calls in compiled code (length, bounds check, access, boxing),
+# some 25 times per blurred pixel; through the slots each is one. `shift` is
+# the slot layout: 3 for tagged integers (value << 3), 0 for raw words. Lanes
+# stay below 2^56, far inside the tagged range, so every slot written is a
+# valid integer and the arrays stay ordinary arrays. The arithmetic is exactly
+# `_e2d_lane3_box`'s.
+#
+# Unsafe because slots are not bounds-checked. `_e2d_glass_blur_slots` is the
+# entry: it derives every offset from the lengths checked there, touches
+# only arrays allocated by this file in the same call (one owner, never grown,
+# released after the last slot access), and refuses anything else.
+# ---------------------------------------------------------------------------
+
+@unsafe(reason: "raw runtime ABI: address of the first slot of an array", capabilities: [ffi])
+extern fn rt_array_data_ptr(values: [i64]) -> i64
+
+# How this runtime stores integers in an array: 3, 0, or -1 when the slots
+# cannot be used (the interpreter, or a layout this file does not know). Both
+# directions are tried, with values a wrong guess would change.
+# @allow(primitive_api): slot layout code read by the blur spec
+pub fn engine2d_blur_slot_shift() -> i64:
+    if heap_arrays_owned_by_value():
+        return -1
+    val values: [i64] = [0, 1, 255, 72057594037927935, -5]
+    var probe: [i64] = [0; 5]
+    var i: i64 = 0
+    while i < 5:  # cpu-lane-loop-ok: five probe values
+        probe[i] = values[i]
+        i = i + 1
+    var shift: i64 = -1
+    unsafe(capabilities: [ffi]):
+        val at = rt_array_data_ptr(probe)
+        if at > 0:
+            val one = rt_ptr_read_i64(at, 8)
+            if one == 8:
+                shift = 3
+            if one == 1:
+                shift = 0
+        i = 0
+        while shift >= 0 and i < 5:  # cpu-lane-loop-ok: five probe values
+            if rt_ptr_read_i64(at, i * 8) != (values[i] << shift):
+                shift = -1
+            else:
+                rt_ptr_write_i64(at, i * 8, values[4 - i] << shift)
+            i = i + 1
+    if shift < 0:
+        return -1
+    # The write at slot i replaced it, so the array now reads reversed.
+    i = 0
+    while i < 5:  # cpu-lane-loop-ok: five probe values
+        if probe[i] != values[4 - i]:
+            shift = -1
+        i = i + 1
+    shift
+
+# dst[i] = rounded mean of src[i .. i + d - 1], i in 0..count; slot addresses.
+fn _e2d_slot_box(src: i64, dst: i64, count: i64, d: i64, shift: i64):
+    val scale: i64 = 16777216 / d
+    val span = d * 8
+    val stop = src + count * 8
+    var sum: i64 = 0
+    var at = src
+    unsafe(capabilities: [ffi]):
+        # cpu-lane-loop-ok: initial box window; bound d
+        while at < src + span:
+            sum = sum + rt_ptr_read_i64(at, 0)
+            at = at + 8
+        at = src
+        var out_at = dst
+        # cpu-lane-loop-ok: sliding box window along one line; bound count
+        while at < stop:
+            val s = sum >> shift
+            val b = ((s & 0xFFFFF) * scale + 8388608) >> 24
+            val g = (((s >> 20) & 0xFFFFF) * scale + 8388608) >> 24
+            val r = (((s >> 40) & 0xFFFFF) * scale + 8388608) >> 24
+            rt_ptr_write_i64(out_at, 0, ((r << 40) | (g << 20) | b) << shift)
+            sum = sum - rt_ptr_read_i64(at, 0) + rt_ptr_read_i64(at, span)
+            at = at + 8
+            out_at = out_at + 8
+
+# One line of `len` lanes at slots line[m ..]; the blurred line lands in tmp[0 ..].
+fn _e2d_slot_line(line: i64, tmp: i64, len: i64, m: i64, d: i64, shift: i64):
+    val mid = line + m * 8
+    var i: i64 = 0
+    unsafe(capabilities: [ffi]):
+        # cpu-lane-loop-ok: mirror margins of one line; bound the blur reach
+        while i < m:
+            val left = _e2d_mirror((i - m) as i32, len as i32) as i64
+            val right = _e2d_mirror((len + i) as i32, len as i32) as i64
+            rt_ptr_write_i64(line, i * 8, rt_ptr_read_i64(mid, left * 8))
+            rt_ptr_write_i64(mid, (len + i) * 8, rt_ptr_read_i64(mid, right * 8))
+            i = i + 1
+    val lo_a = d / 2
+    val lo_b = (d - 1) / 2
+    val d_c = if d % 2 == 0: d + 1 else: d
+    val n2 = len + d_c - 1
+    _e2d_slot_box(line + (m - lo_a - lo_b - d_c / 2) * 8, tmp, n2 + d - 1, d, shift)
+    _e2d_slot_box(tmp, line, n2, d, shift)
+    _e2d_slot_box(line, tmp, len, d_c, shift)
+
+# The slot layout of `rect`, or -1 when its slots cannot be used.
+fn _e2d_rect_slot_shift(rect: [u32]) -> i64:
+    val n = rect.len()
+    val shift = if n > 0: engine2d_blur_slot_shift() else: -1
+    if shift < 0:
+        return -1
+    val at = framebuffer_pixels_address(rect) as i64
+    if at <= 0:
+        return -1
+    var known = false
+    unsafe(capabilities: [ffi]):
+        known = (rt_ptr_read_i64(at, 0) == ((rect[0] as i64) << shift) and
+            rt_ptr_read_i64(at, (n - 1) * 8) == ((rect[n - 1] as i64) << shift))
+    if known: shift else: -1
+
+fn _e2d_rect_opaque(rect: [u32], shift: i64) -> bool:
+    val n = rect.len()
+    var p: i64 = 0
+    if shift < 0:
+        # cpu-lane-loop-ok: one alpha test per pixel of the rect; bound w*h
+        while p < n:
+            if (rect[p] >> 24) != 255u32:
+                return false
+            p = p + 1
+        return true
+    val at = framebuffer_pixels_address(rect) as i64
+    val least = 0xFF000000 << shift
+    var opaque = true
+    unsafe(capabilities: [ffi]):
+        # cpu-lane-loop-ok: one alpha test per pixel of the rect; bound w*h
+        while opaque and p < n:
+            if rt_ptr_read_i64(at, p * 8) < least:
+                opaque = false
+            p = p + 1
+    # A read of the array itself keeps it alive to here.
+    opaque and rect.len() == n
+
+# All passes over the premultiplied rect `rect` (w * h pixels, the caller's own
+# fresh array), in place. `shift` is its slot layout. False, with nothing
+# changed, when the slots or the geometry do not fit.
+fn _e2d_glass_blur_slots(rect: [u32], w: i64, h: i64, m: i64, d: i64, passes: i32, shift: i64) -> bool:
+    if shift < 0 or w <= 0 or h <= 0 or rect.len() != w * h or d < 2 or m != 3 * (d / 2) + 1:
+        return false
+    val px = framebuffer_pixels_address(rect) as i64
+    val longest = if w > h: w else: h
+    var line_buf: [i64] = [0; longest + 2 * m]
+    var tmp_buf: [i64] = [0; longest + 2 * m]
+    val strip: i64 = 16
+    val col_stride = (h + 2 * m) * 8
+    var cols_buf: [i64] = [0; strip * (h + 2 * m)]
+    var line: i64 = 0
+    var tmp: i64 = 0
+    var cols: i64 = 0
+    unsafe(capabilities: [ffi]):
+        line = rt_array_data_ptr(line_buf)
+        tmp = rt_array_data_ptr(tmp_buf)
+        cols = rt_array_data_ptr(cols_buf)
+    val ready = line > 0 and tmp > 0 and cols > 0
+    val row_bytes = w * 8
+    var pass_index = 0
+    # cpu-lane-loop-ok: colour lanes, then alpha when needed; bound 2
+    while ready and pass_index < passes:
+        val alpha_pass = pass_index == 1
+        # With one pass the rect is opaque and the alpha byte is a constant.
+        val solid = passes == 1
+        var row: i64 = 0
+        unsafe(capabilities: [ffi]):
+            # cpu-lane-loop-ok: horizontal blur, one row per step; bound h
+            while row < h:
+                val base = px + row * row_bytes
+                var off: i64 = 0
+                var flat = true
+                val first = rt_ptr_read_i64(base, 0)
+                while off < row_bytes:
+                    val slot = rt_ptr_read_i64(base, off)
+                    if slot != first:
+                        flat = false
+                    val c = slot >> shift
+                    val v = if alpha_pass: (c >> 24) & 0xFF else: ((c & 0xFF0000) << 24) | ((c & 0xFF00) << 12) | (c & 0xFF)
+                    rt_ptr_write_i64(line, m * 8 + off, v << shift)
+                    off = off + 8
+                # A constant line is a fixed point of every pass.
+                if not flat:
+                    _e2d_slot_line(line, tmp, w, m, d, shift)
+                    off = 0
+                    while off < row_bytes:
+                        val v = rt_ptr_read_i64(tmp, off) >> shift
+                        val rgb = ((v >> 24) & 0xFF0000) | ((v >> 12) & 0xFF00) | (v & 0xFF)
+                        var c: i64 = 0xFF000000 | rgb
+                        if not solid:
+                            val prior = rt_ptr_read_i64(base, off) >> shift
+                            c = if alpha_pass: (prior & 0xFFFFFF) | ((v & 0xFF) << 24) else: (prior & 0xFF000000) | rgb
+                        rt_ptr_write_i64(base, off, c << shift)
+                        off = off + 8
+                row = row + 1
+            var x0: i64 = 0
+            # cpu-lane-loop-ok: vertical blur, one strip of columns per step; bound w / 16
+            while x0 < w:
+                val sw = if x0 + strip > w: w - x0 else: strip
+                row = 0
+                while row < h:
+                    val base = px + row * row_bytes + x0 * 8
+                    val into = cols + (m + row) * 8
+                    var k: i64 = 0
+                    while k < sw:
+                        val c = rt_ptr_read_i64(base, k * 8) >> shift
+                        val v = if alpha_pass: (c >> 24) & 0xFF else: ((c & 0xFF0000) << 24) | ((c & 0xFF00) << 12) | (c & 0xFF)
+                        rt_ptr_write_i64(into, k * col_stride, v << shift)
+                        k = k + 1
+                    row = row + 1
+                var col: i64 = 0
+                while col < sw:
+                    _e2d_slot_line(cols + col * col_stride, tmp, h, m, d, shift)
+                    val base = px + (x0 + col) * 8
+                    row = 0
+                    while row < h:
+                        val v = rt_ptr_read_i64(tmp, row * 8) >> shift
+                        val rgb = ((v >> 24) & 0xFF0000) | ((v >> 12) & 0xFF00) | (v & 0xFF)
+                        var c: i64 = 0xFF000000 | rgb
+                        if not solid:
+                            val prior = rt_ptr_read_i64(base, row * row_bytes) >> shift
+                            c = if alpha_pass: (prior & 0xFFFFFF) | ((v & 0xFF) << 24) else: (prior & 0xFF000000) | rgb
+                        rt_ptr_write_i64(base, row * row_bytes, c << shift)
+                        row = row + 1
+                    col = col + 1
+                x0 = x0 + strip
+        pass_index = pass_index + 1
+    unsafe(capabilities: [ffi]):
+        heap_release_sole_array(line_buf)
+        heap_release_sole_array(tmp_buf)
+        heap_release_sole_array(cols_buf)
+    ready
+
+fn _e2d_unpremul_all(mut px: [u32]):
+    var p: i64 = 0
+    # cpu-lane-loop-ok: unpremultiply the rect once; bound w*h
+    while p < px.len():
+        px[p] = _e2d_unpremul8(px[p])
+        p = p + 1
+
 # Straight-ARGB pixels of the rect (x, y, w, h) of `fb` blurred with CSS
 # `blur(sigma_px px)`: sigma in device px, mirrored at the rect edges, nothing
 # outside the rect sampled. Memory: the returned rect plus line scratch; the
@@ -776,33 +1020,44 @@ fn _e2d_unpremul8(c: u32) -> u32:
 # reason: raw ARGB framebuffer and device-px rect shared with the glass painters
 # @allow(primitive_api)
 pub fn engine2d_glass_blur_region(fb: [u32], fb_w: i64, x: i64, y: i64, w: i64, h: i64, sigma_px: i32) -> [u32]:
+    _e2d_glass_blur_region(fb, fb_w, x, y, w, h, sigma_px, true)
+
+# The same region through indexed access only: the reference for the slot path,
+# and what runs where the slots are not usable.
+# reason: raw ARGB framebuffer and device-px rect shared with the glass painters
+# @allow(primitive_api)
+pub fn engine2d_glass_blur_region_indexed(fb: [u32], fb_w: i64, x: i64, y: i64, w: i64, h: i64, sigma_px: i32) -> [u32]:
+    _e2d_glass_blur_region(fb, fb_w, x, y, w, h, sigma_px, false)
+
+fn _e2d_glass_blur_region(fb: [u32], fb_w: i64, x: i64, y: i64, w: i64, h: i64, sigma_px: i32, slots: bool) -> [u32]:
     val n = w * h
     var out: [u32] = [0u32; n]
     val sigma = if sigma_px > GLASS_BLUR_MAX_RADIUS_PX: GLASS_BLUR_MAX_RADIUS_PX else: sigma_px
-    var opaque = true
     var row: i64 = 0
-    # cpu-lane-loop-ok: premultiply the rect once; bound w*h
+    # cpu-lane-loop-ok: one bulk span per row; bound h
     while row < h:
-        val src_base = (y + row) * fb_w + x
-        val dst_base = row * w
-        var px: i64 = 0
-        while px < w:
-            val c: u32 = fb[src_base + px]
-            if (c >> 24) != 255u32:
-                opaque = false
-                out[dst_base + px] = if sigma > 0: _e2d_premul8(c) else: c
-            else:
-                out[dst_base + px] = c
-            px = px + 1
+        out.write_span(fb, row * w, (y + row) * fb_w + x, w)
         row = row + 1
     if sigma <= 0:
         return out
     val d = glass_blur_box_px(sigma) as i64
     val m = if d == 0: 3 else: 3 * (d / 2) + 1
+    val shift: i64 = if slots: _e2d_rect_slot_shift(out) else: -1
+    val opaque = _e2d_rect_opaque(out, shift)
+    if not opaque:
+        var p: i64 = 0
+        # cpu-lane-loop-ok: premultiply the rect once; bound w*h
+        while p < n:
+            out[p] = _e2d_premul8(out[p])
+            p = p + 1
+    val passes = if opaque: 1 else: 2
+    if _e2d_glass_blur_slots(out, w, h, m, d, passes, shift):
+        if not opaque:
+            _e2d_unpremul_all(out)
+        return out
     val longest = if w > h: w else: h
     var line: [i64] = [0; longest + 2 * m]
     var tmp: [i64] = [0; longest + 2 * m]
-    val passes = if opaque: 1 else: 2
     var pass_index = 0
     # cpu-lane-loop-ok: colour lanes, then alpha when needed; bound 2
     while pass_index < passes:
@@ -881,9 +1136,5 @@ pub fn engine2d_glass_blur_region(fb: [u32], fb_w: i64, x: i64, y: i64, w: i64, 
         heap_release_sole_array(tmp)
         heap_release_sole_array(cols)
     if not opaque:
-        var p: i64 = 0
-        # cpu-lane-loop-ok: unpremultiply the rect once; bound w*h
-        while p < n:
-            out[p] = _e2d_unpremul8(out[p])
-            p = p + 1
+        _e2d_unpremul_all(out)
     out

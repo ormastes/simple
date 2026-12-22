@@ -381,6 +381,114 @@ pub fn engine2d_draw_ir_glass_material_pixels(framebuffer: [u32], config: Engine
         heap_release_sole_u32_array(blurred_px)
     output
 
+# ---------------------------------------------------------------------------
+# Backdrop memo. The material is a pure function of the pixels under the box
+# and of its config, so a frame that changes neither (an opacity or transform
+# animation of content above the glass, a moved cursor elsewhere) reuses the
+# last result. Every hit is proven by comparing the actual backdrop pixels, so
+# there is no invalidation call to forget. Bounded by entries and by pixels;
+# painted from the render thread, like the glyph memos in engine.spl.
+# ---------------------------------------------------------------------------
+
+val _GLASS_MEMO_SLOTS: i64 = 8
+val _GLASS_MEMO_MAX_PIXELS: i64 = 4194304
+
+struct _GlassMemoEntry:
+    config: Engine2dGlassMaterialConfig
+    backdrop: [u32]
+    pixels: [u32]
+
+struct Engine2dGlassPixels:
+    pixels: [u32]
+    # True when the memo keeps `pixels`: read them, never write or release them.
+    shared: bool
+
+var _glass_memo: [_GlassMemoEntry] = []
+var _glass_memo_hits: i64 = 0
+var _glass_memo_misses: i64 = 0
+
+fn _glass_same_config(a: Engine2dGlassMaterialConfig, b: Engine2dGlassMaterialConfig) -> bool:
+    (a.framebuffer_width == b.framebuffer_width and
+        a.framebuffer_height == b.framebuffer_height and
+        a.x == b.x and a.y == b.y and
+        a.width == b.width and a.height == b.height and
+        a.radius == b.radius and a.blur_radius == b.blur_radius and
+        a.saturation_milli == b.saturation_milli and
+        a.surface_alpha_milli == b.surface_alpha_milli and
+        a.surface_color == b.surface_color and
+        a.gradient_from == b.gradient_from and
+        a.gradient_to == b.gradient_to and
+        a.gradient_enabled == b.gradient_enabled and
+        a.gradient_layered_over_surface == b.gradient_layered_over_surface)
+
+fn _glass_release_pixels(pixels: [u32]):
+    unsafe(capabilities: [ffi]):
+        heap_release_sole_u32_array(pixels)
+
+fn engine2d_glass_memo_hits() -> i64:
+    _glass_memo_hits
+
+fn engine2d_glass_memo_misses() -> i64:
+    _glass_memo_misses
+
+# Counted from the entries themselves (at most `_GLASS_MEMO_SLOTS`), so the
+# bound cannot drift from what is held.
+fn _glass_memo_held_from(first: i64) -> i64:
+    var held: i64 = 0
+    var i = first
+    while i < _glass_memo.len():
+        val entry = _glass_memo[i]
+        held = held + entry.backdrop.len() + entry.pixels.len()
+        i = i + 1
+    held
+
+fn engine2d_glass_memo_held_pixels() -> i64:
+    _glass_memo_held_from(0)
+
+fn engine2d_glass_memo_clear():
+    for entry in _glass_memo:
+        _glass_release_pixels(entry.backdrop)
+        _glass_release_pixels(entry.pixels)
+    _glass_memo = []
+
+# Takes ownership of `backdrop`, which must be the caller's own fresh copy.
+fn engine2d_draw_ir_glass_material_pixels_memo(
+    backdrop: [u32], config: Engine2dGlassMaterialConfig
+) -> Engine2dGlassPixels:
+    # An active override paints with colours the config does not carry, so it
+    # neither reads nor fills the memo.
+    val memo_usable = effect_engine_override_code() == 0
+    var i: i64 = 0
+    while memo_usable and i < _glass_memo.len():
+        val entry = _glass_memo[i]
+        i = i + 1
+        if _glass_same_config(entry.config, config) and entry.backdrop == backdrop:
+            _glass_memo_hits = _glass_memo_hits + 1
+            _glass_release_pixels(backdrop)
+            return Engine2dGlassPixels(pixels: entry.pixels, shared: true)
+    _glass_memo_misses = _glass_memo_misses + 1
+    val pixels = engine2d_draw_ir_glass_material_pixels(backdrop, config)
+    val held = backdrop.len() + pixels.len()
+    if not memo_usable or pixels.len() == 0 or held > _GLASS_MEMO_MAX_PIXELS:
+        _glass_release_pixels(backdrop)
+        return Engine2dGlassPixels(pixels: pixels, shared: false)
+    # Oldest entries leave first until the new one fits.
+    var drop: i64 = 0
+    while (drop < _glass_memo.len() and
+        (_glass_memo.len() - drop >= _GLASS_MEMO_SLOTS or
+            _glass_memo_held_from(drop) + held > _GLASS_MEMO_MAX_PIXELS)):
+        val old = _glass_memo[drop]
+        _glass_release_pixels(old.backdrop)
+        _glass_release_pixels(old.pixels)
+        drop = drop + 1
+    var kept: [_GlassMemoEntry] = []
+    while drop < _glass_memo.len():
+        kept.push(_glass_memo[drop])
+        drop = drop + 1
+    kept.push(_GlassMemoEntry(config: config, backdrop: backdrop, pixels: pixels))
+    _glass_memo = kept
+    Engine2dGlassPixels(pixels: pixels, shared: true)
+
 export Engine2dGlassMaterialConfig
 export Engine2dGlassExecutionResult
 export engine2d_glass_execution_unavailable
@@ -391,3 +499,9 @@ export engine2d_glass_corner_radius
 export ENGINE2D_GLASS_MAX_WORK_PIXELS
 export engine2d_glass_execution_cpu
 export engine2d_draw_ir_glass_material_pixels
+export Engine2dGlassPixels
+export engine2d_draw_ir_glass_material_pixels_memo
+export engine2d_glass_memo_hits
+export engine2d_glass_memo_misses
+export engine2d_glass_memo_held_pixels
+export engine2d_glass_memo_clear
