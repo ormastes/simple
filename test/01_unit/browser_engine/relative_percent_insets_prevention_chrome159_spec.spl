@@ -3,11 +3,9 @@
 Purpose: Second distinct prevention spec for `web_render_relative_percent_insets_resolved_as_px_2026-11-29`,
 exercising the exact bug reproducer (`100x50` CB with `left:10%;top:10%` relative child),
 logical percentage insets (`inset-inline-*` / `inset-block-*`), explicit `0` beating end `%`
-in LTR, auto-height containing block ignoring `bottom:%`, and fractional `%` insets.
-
-Note: Grid `%` top/bottom (CB height passed as 0 in `layout_engine.spl`) and flex `min-height`
-(treated as definite height) remain tracked as open follow-ups on the bug shard and are NOT
-asserted as fixed here.
+in LTR, auto-height containing block ignoring `bottom:%`, fractional `%` insets, grid `%`
+top/bottom against the grid area height (including `min-height` stretched auto rows), and flex
+containers with only `min-height` treating relative `%` bottom as `auto` (0).
 Audience: layout (`simple_web_html_layout_renderer_decl_apply.spl`,
 `simple_web_html_layout_renderer_layout_foundation.spl`,
 `simple_web_html_layout_renderer_layout_engine.spl`).
@@ -90,3 +88,41 @@ describe "Relative percentage insets prevention cases":
         val auto_bot = _box(1, 140, 60, 260, 120, "R")
         val frac = _box(1, 140, 130, 310, 210, "B")
         expect("{zero_wins} | {auto_bot} | {frac}").to_equal("150..189 10..29 | 150..189 70..89 | 170..209 155..174")
+
+# Grid min-height stretched auto row + grid definite height bottom% + flex
+# min-height-only bottom% (row and column). Chrome 159.0.8154.108 (2026-12-22):
+#   p1 (grid min-height:40px auto row, top:20% at 10,10) -> 10,18
+#   p2 (grid 100x40 auto row, bottom:25% at 130,20) -> 130,10
+#   p3 (flex row min-height:50px, bottom:20% at 10,70) -> 10,70
+#   p4 (flex column min-height:50px, bottom:20% at 130,70) -> 130,70
+val GF_PREV_W: i32 = 240
+val GF_PREV_H: i32 = 130
+val PAGE_GF_PREV: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff}}.r{{position:relative;width:40px;height:20px}}</style></head><body><div style=\"position:absolute;left:10px;top:10px;width:100px;min-height:40px;display:grid\"><div class=\"r\" style=\"top:20%;background:#aa0000\"></div></div><div style=\"position:absolute;left:130px;top:20px;width:100px;height:40px;display:grid\"><div class=\"r\" style=\"bottom:25%;background:#0000aa\"></div></div><div style=\"position:absolute;left:10px;top:70px;width:100px;min-height:50px;display:flex\"><div class=\"r\" style=\"bottom:20%;background:#aa0000\"></div></div><div style=\"position:absolute;left:130px;top:70px;width:100px;min-height:50px;display:flex;flex-direction:column\"><div class=\"r\" style=\"bottom:20%;background:#0000aa\"></div></div></body></html>"
+
+fn _box_gf_prev(k: i32, px: [u32], x0: i32, y0: i32, x1: i32, y1: i32, want: text) -> text:
+    val w = GF_PREV_W * k
+    var min_x = 1000000
+    var max_x = -1
+    var min_y = 1000000
+    var max_y = -1
+    var y = y0 * k
+    while y < y1 * k:
+        var x = x0 * k
+        while x < x1 * k:
+            if _color_tag(px[y * w + x]) == want:
+                if x < min_x: min_x = x
+                if x > max_x: max_x = x
+                if y < min_y: min_y = y
+                if y > max_y: max_y = y
+            x = x + 1
+        y = y + 1
+    "{min_x}..{max_x} {min_y}..{max_y}"
+
+describe "Grid/flex vertical % inset follow-ups prevention":
+    it "AC-5: grid resolves top/bottom % against grid area height and flex min-height-only ignores bottom % (k=1)":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE_GF_PREV, GF_PREV_W, GF_PREV_H, 1, "cpu_simd")
+        val g_minh = _box_gf_prev(1, px, 0, 0, 120, 60, "R")
+        val g_bot = _box_gf_prev(1, px, 120, 0, 230, 65, "B")
+        val f_row = _box_gf_prev(1, px, 0, 60, 120, 130, "R")
+        val f_col = _box_gf_prev(1, px, 120, 60, 230, 130, "B")
+        expect("{g_minh} | {g_bot} | {f_row} | {f_col}").to_equal("10..49 18..37 | 130..169 10..29 | 10..49 70..89 | 130..169 70..89")

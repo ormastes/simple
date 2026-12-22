@@ -22,7 +22,7 @@ use os.apps.smux.api.{smux_create_session, smux_list_sessions,
     smux_send_text, smux_capture, smux_capture_styled,
     smux_paste_text}
 use std.nogc_sync_mut.io.thread.{thread_sleep_ms}
-use app.io.mod.{env_get, env_set, file_write, file_remove, dir_remove, process_spawn_async, process_wait}
+use app.io.mod.{env_get, env_set, file_write, file_remove, file_exists, file_is_regular_no_follow, dir_list, file_rename, file_lock, file_unlock, dir_remove, process_spawn_async, process_wait}
 use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
 use std.nogc_sync_mut.package_sffi.{set_permissions}
 
@@ -246,8 +246,75 @@ fn posix_exec_line(cmd: text, args: [text], stderr_path: text) -> text:
 # bootstrap shell may read ahead or flush queued input when it execs the
 # requested child (observed with FreeBSD sh), losing the first pane command.
 # The private directory is 0700; TMPDIR must permit executable files.
+# Failed retirement is kept for a bounded retry on a later pane lifecycle operation.
+var _pending_hook_retirement: [text] = []
+
+fn _hook_staging_name(name: text) -> bool:
+    val prefix = ".simple-under-root-"
+    if not name.starts_with(prefix) or not name.ends_with(".tmp") or name.byte_len() > 127:
+        return false
+    val fields = name.substring(prefix.byte_len(), name.byte_len() - 4).split("-")
+    if fields.len() != 3: return false
+    var index = 0
+    for field in fields:
+        if field == "": return false
+        val alphabet = if index == 2: "0123456789abcdef" else: "0123456789"
+        var offset = 0
+        while offset < field.byte_len():
+            if not alphabet.contains(field.substring(offset, offset + 1)): return false
+            offset = offset + 1
+        index = index + 1
+    true
+
+fn _retire_hook_directory(directory: text) -> bool:
+    val slash = directory.last_index_of("/")
+    val parent = directory.substring(0, slash + 1)
+    val basename = directory.substring(slash + 1, directory.byte_len())
+    var retired = directory
+    if not basename.starts_with("cs-retired-"):
+        val destination = secure_temp_dir(parent, "cs-retired-" + basename + "-")
+        if destination.is_err(): return false
+        retired = destination.unwrap()
+        if not file_rename(directory, retired):
+            val _empty = dir_remove(retired, false)
+            return false
+    # The public path no longer exists. An earlier writer may still hold a
+    # directory descriptor, so acquire its original marker inode before unlink.
+    val lock = file_lock(retired + "/checkpoint.lock", 1)
+    if lock >= 0:
+        val _file = file_remove(retired + "/launch")
+        val _checkpoint = file_remove(retired + "/checkpoint.sdn")
+        # Killed atomic writers can leave their exclusive staging file behind.
+        var inspected = 0
+        for name in dir_list(retired):
+            if inspected >= 64: break
+            inspected = inspected + 1
+            if _hook_staging_name(name):
+                val staging = retired + "/" + name
+                if file_is_regular_no_follow(staging):
+                    val _staging = file_remove(staging)
+        val _marker = file_remove(retired + "/checkpoint.lock")
+        val removed = dir_remove(retired, false)
+        val _released = file_unlock(lock)
+        if removed: return true
+    if retired != directory:
+        _pending_hook_retirement.push(retired)
+        return true
+    false
+
+fn _retry_hook_retirement():
+    if _pending_hook_retirement.len() > 0:
+        val directory = _pending_hook_retirement[0]
+        _pending_hook_retirement = _pending_hook_retirement[1:]
+        if not _retire_hook_directory(directory):
+            _pending_hook_retirement.push(directory)
+
 fn posix_pane_launcher_remove(directory: text):
     if directory != "":
+        if file_exists(directory + "/checkpoint.lock"):
+            if not _retire_hook_directory(directory):
+                _pending_hook_retirement.push(directory)
+            return
         val _file = file_remove(directory + "/launch")
         val _dir = dir_remove(directory, false)
 
@@ -270,7 +337,7 @@ fn posix_pane_launcher_create(cmd: text, args: [text], stderr_path: text) -> tex
     if shell == "":
         posix_pane_launcher_remove(directory)
         return ""
-    val script = ("#!" + shell + "\n/bin/rm -f -- " + posix_quote_arg(path) + " || exit 126\n" +
+    val script = ("#!" + shell + "\nunset CS_HOOK_LAUNCH_DIR\n/bin/rm -f -- " + posix_quote_arg(path) + " || exit 126\n" +
         posix_exec_line("env", ["-u", "TMUX", "-u", "TMUX_PANE",
             "TERM=xterm-256color", cmd] + args, stderr_path) + "\n")
     if not file_write(path, script) or not set_permissions(path, 0o700):
@@ -328,11 +395,11 @@ fn posix_pane_exec_env_line(cmd: text, args: [text], env_pairs: [text], stderr_p
         line = line + " 2>>" + posix_quote_arg(stderr_path)
     Ok(line)
 
-fn posix_pane_launcher_create_env(cmd: text, args: [text], env_pairs: [text], stderr_path: text) -> Result<text, text>:
+fn posix_pane_launcher_create_env(cmd: text, args: [text], env_pairs: [text], stderr_path: text, hook_launch: bool = false) -> Result<text, text>:
     """Create a private 0700 POSIX launcher script with validated per-pane env pairs."""
-    val exec_line_res = posix_pane_exec_env_line(cmd, args, env_pairs, stderr_path)
-    if exec_line_res.is_err():
-        return Err(exec_line_res.unwrap_err())
+    for pair in env_pairs:
+        if pair.starts_with("CS_HOOK_LAUNCH_DIR="):
+            return Err("CS_HOOK_LAUNCH_DIR is reserved")
     var parent = env_get("TMPDIR") ?? ""
     if parent == "":
         parent = "/tmp"
@@ -342,12 +409,20 @@ fn posix_pane_launcher_create_env(cmd: text, args: [text], env_pairs: [text], st
     if made.is_err():
         return Err("could not create secure launcher directory")
     val directory = made.unwrap()
+    if hook_launch and not file_write(directory + "/checkpoint.lock", "cs-hook-lock-v1\n"):
+        posix_pane_launcher_remove(directory)
+        return Err("could not create provider hook checkpoint lock")
+    val child_env = if hook_launch: env_pairs + ["CS_HOOK_LAUNCH_DIR=" + directory] else: env_pairs
+    val exec_line_res = posix_pane_exec_env_line(cmd, args, child_env, stderr_path)
+    if exec_line_res.is_err():
+        posix_pane_launcher_remove(directory)
+        return Err(exec_line_res.unwrap_err())
     val path = directory + "/launch"
     val shell = (sosix_pty_native_exec_argv("").unwrap_or([""]))[0]
     if shell == "":
         posix_pane_launcher_remove(directory)
         return Err("could not resolve POSIX shell")
-    val script = ("#!" + shell + "\n/bin/rm -f -- " + posix_quote_arg(path) + " || exit 126\n" +
+    val script = ("#!" + shell + "\nunset CS_HOOK_LAUNCH_DIR\n/bin/rm -f -- " + posix_quote_arg(path) + " || exit 126\n" +
         exec_line_res.unwrap() + "\n")
     if not file_write(path, script) or not set_permissions(path, 0o700):
         posix_pane_launcher_remove(directory)
@@ -526,9 +601,20 @@ struct SmuxPaneInfo:
     pid: i64
     generation: i64
     launcher_dir: text
+    hook_launch: bool
 
 var _smux_info: [SmuxPaneInfo] = []
 var _smux_next_generation: i64 = 1
+
+fn pane_hook_launch_dir(session: text, pane_id: text, pid: i64) -> text:
+    if pid <= 0:
+        return ""
+    for info in _smux_info:
+        if info.hook_launch and info.session == session and info.pane_id == pane_id and info.pid == pid:
+            val scope = _smux_scope(session)
+            if smux_pane_alive(scope.session_id, scope.window_id, pane_id).unwrap_or(false):
+                return info.launcher_dir
+    ""
 
 fn pane_current_generation(session: text, pane_id: text) -> i64:
     for info in _smux_info:
@@ -584,12 +670,13 @@ fn _no_pane(title: text, reason: text) -> Pane:
 
 fn _smux_spawn_core(session: text, title: text, cmd: text, args: [text],
         env_pairs: [text], use_env_launcher: bool, cols: i64, rows: i64,
-        stderr_path: text) -> Result<Pane, text>:
+        stderr_path: text, hook_launch: bool = false) -> Result<Pane, text>:
+    _retry_hook_retirement()
     var line = windows_spawn_command_line(cmd, args)
     var launcher_dir = ""
     if not _is_windows():
         if use_env_launcher:
-            val made = posix_pane_launcher_create_env(cmd, args, env_pairs, stderr_path)
+            val made = posix_pane_launcher_create_env(cmd, args, env_pairs, stderr_path, hook_launch)
             if made.is_err():
                 return Err(made.unwrap_err())
             launcher_dir = made.unwrap()
@@ -627,7 +714,7 @@ fn _smux_spawn_core(session: text, title: text, cmd: text, args: [text],
     val pane_generation = _smux_next_generation
     _smux_next_generation = _smux_next_generation + 1
     _smux_info = _smux_info + [SmuxPaneInfo(session: session, pane_id: pane_id, title: title,
-        pid: spawned.unwrap(), generation: pane_generation, launcher_dir: launcher_dir)]
+        pid: spawned.unwrap(), generation: pane_generation, launcher_dir: launcher_dir, hook_launch: hook_launch)]
     val _f = smux_focus_pane(scope.session_id, scope.window_id, pane_id)
     Ok(Pane(pane_id: pane_id, title: title, pid: spawned.unwrap(), active: true, zoomed: false, error: ""))
 
@@ -1069,9 +1156,13 @@ fn pane_spawn(session: text, title: text, cmd: text, args: [text]) -> Pane:
 # default) and, when `stderr_path` is non-empty, its stderr appended to that
 # file. Windows children keep their stderr on the console.
 fn pane_spawn_at(session: text, title: text, cmd: text, args: [text], cols: i64,
-        rows: i64, stderr_path: text) -> Pane:
+        rows: i64, stderr_path: text, hook_launch: bool = false) -> Pane:
     if session == "" or cmd == "":
         return _no_pane(title, "pane spawn needs a session and a command")
+    if hook_launch and not _is_windows() and not _use_tmux():
+        match _smux_spawn_core(session, title, cmd, args, [], true, cols, rows, stderr_path, true):
+            case Ok(pane): return pane
+            case Err(err): return _no_pane(title, err)
     if not _use_tmux():
         return _smux_spawn(session, title, cmd, args, cols, rows, stderr_path)
     var argv: [text] = []
@@ -1104,7 +1195,7 @@ fn pane_spawn_at(session: text, title: text, cmd: text, args: [text], cols: i64,
     _no_pane(title, "tmux does not list the new pane: " + pane_id)
 
 fn pane_spawn_at_env(session: text, title: text, cmd: text, args: [text],
-        env_pairs: [text], cols: i32, rows: i32, stderr_path: text) -> Result<Pane, text>:
+        env_pairs: [text], cols: i32, rows: i32, stderr_path: text, hook_launch: bool = false) -> Result<Pane, text>:
     """Spawn a pane with validated per-pane env pairs isolated from the host env."""
     if session == "" or cmd == "":
         return Err("pane spawn needs a session and a command")
@@ -1116,7 +1207,7 @@ fn pane_spawn_at_env(session: text, title: text, cmd: text, args: [text],
             return Err("per-pane env isolation is not supported on Windows ConPTY without mutating host environment")
         return _smux_spawn_core(session, title, cmd, args, [], false, cols as i64, rows as i64, stderr_path)
     if not _use_tmux():
-        return _smux_spawn_core(session, title, cmd, args, env_pairs, true, cols as i64, rows as i64, stderr_path)
+        return _smux_spawn_core(session, title, cmd, args, env_pairs, true, cols as i64, rows as i64, stderr_path, hook_launch)
     var argv: [text] = []
     if pane_list(session).len() == 0:
         argv = ["new-session", "-d", "-s", session, "-P", "-F", "#{{pane_id}}"]
@@ -1142,6 +1233,7 @@ fn pane_spawn_at_env(session: text, title: text, cmd: text, args: [text],
     Err("tmux does not list the new pane: " + pane_id)
 
 fn pane_cleanup_session(session: text):
+    _retry_hook_retirement()
     if session == "":
         return
     if not _use_tmux():
@@ -1166,7 +1258,7 @@ export windows_quote_arg, windows_command_line, windows_spawn_command_line, wind
 export start_outliving_process
 export posix_quote_arg, posix_command_line, posix_exec_line, posix_pane_exec_env_line
 export env_pair_is_valid_key, posix_pane_launcher_create, posix_pane_launcher_create_env, posix_pane_launcher_remove, posix_pane_launcher_line
-export pane_backend_name
+export pane_hook_launch_dir, pane_backend_name
 export pane_list, pane_select, pane_zoom, pane_spawn, pane_spawn_at, pane_spawn_at_env, pane_resize
 export pane_kill, pane_cleanup_session, pane_send, pane_send_raw, pane_capture, pane_capture_styled
 export pane_send_key, pane_key_bytes, pane_key_tmux_name

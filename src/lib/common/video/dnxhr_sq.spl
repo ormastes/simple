@@ -49,3 +49,207 @@ pub fn dnxhr_sq_row_windows(packet: [u8]) -> Result<[DnxHrRowWindow], CodecError
         windows.push(DnxHrRowWindow(first_byte: start, end_byte: end))
         start = end
     Ok(windows)
+
+@allow(primitive_api) # Quantizer, signed DC and packet-relative bit cursor are coded integers.
+pub struct DnxHrFirstDc:
+    quantizer: i64
+    coefficient: i64
+    next_bit: i64
+
+fn _row_bit(packet: [u8], bit: i64) -> i64:
+    ((packet[bit / 8] as i64) >> (7 - bit % 8)) & 1
+
+@allow(primitive_api) # The packet is a demuxed byte unit and row selects its macroblock row.
+pub fn dnxhr_sq_first_luma_dc(packet: [u8], row: i64) -> Result<DnxHrFirstDc, CodecError>:
+    val windows = dnxhr_sq_row_windows(packet)?
+    if row < 0 or row >= windows.len():
+        return Err(CodecError.InvalidHeader("DNxHR row outside scan index"))
+    return _sq_first_dc(packet, windows[row])
+
+fn _sq_first_dc(packet: [u8], window: DnxHrRowWindow) -> Result<DnxHrFirstDc, CodecError>:
+    if (packet[6] & 32u8) != 0:
+        return Err(CodecError.UnsupportedProfile("DNxHR adaptive field macroblock"))
+    val limit = window.end_byte * 8
+    var pos = window.first_byte * 8
+    if limit - pos < 12:
+        return Err(CodecError.InvalidHeader("DNxHR incomplete macroblock header"))
+    val prefix = _be16(packet, window.first_byte)
+    val quantizer = prefix >> 5
+    if (prefix & 16) != 0:
+        return Err(CodecError.InvalidHeader("DNxHR unexpected color transform"))
+    pos = pos + 12
+    # SQ DC differences are classified by magnitude width, including zero.
+    val codes: [i64] = [0, 12, 13, 1, 2, 3, 4, 5, 14, 30, 62, 63]
+    val lengths: [i64] = [3, 4, 4, 3, 3, 3, 3, 3, 4, 5, 6, 6]
+    var code: i64 = 0
+    for width in 1..7:
+        if pos >= limit:
+            return Err(CodecError.InvalidHeader("DNxHR incomplete DC prefix"))
+        code = (code << 1) | _row_bit(packet, pos)
+        pos = pos + 1
+        for category in 0..12:
+            if lengths[category] == width and codes[category] == code:
+                if limit - pos < category:
+                    return Err(CodecError.InvalidHeader("DNxHR incomplete DC amplitude"))
+                var delta: i64 = 0
+                for i in 0..category:
+                    delta = (delta << 1) | _row_bit(packet, pos)
+                    pos = pos + 1
+                if category > 0 and delta < (1 << (category - 1)):
+                    delta = delta - ((1 << category) - 1)
+                return Ok(DnxHrFirstDc(quantizer: quantizer, coefficient: 1024 + delta, next_bit: pos))
+    Err(CodecError.InvalidHeader("DNxHR unknown DC category"))
+
+# Fixed VC-3 SQ canonical VLC populations and symbol assignments.
+# Cross-checked against FFmpeg libavcodec/dnxhddata.c (dnxhd_1237_*).
+# CID 1273 uses the 1237 luma weighting and coefficient alphabet.
+
+fn _ac_counts() -> [i64]:
+    [0, 2, 2, 1, 2, 4, 2, 5, 5, 6, 8, 10, 11, 16, 17, 166]
+
+fn _run_counts() -> [i64]:
+    [1, 0, 1, 2, 3, 5, 2, 1, 13, 34]
+
+fn _ac_levels() -> [i64]:
+    [
+        3, 3, 5, 0, 7, 9, 5, 11, 13, 15, 7, 17, 19, 21, 23, 25,
+        9, 11, 27, 29, 31, 33, 13, 35, 37, 39, 41, 43, 15, 45, 47, 49,
+        51, 53, 55, 17, 19, 57, 59, 61, 63, 65, 67, 69, 21, 23, 25, 71,
+        73, 75, 77, 79, 81, 83, 27, 29, 31, 33, 85, 87, 89, 91, 93, 95,
+        97, 99, 101, 103, 105, 35, 37, 39, 41, 43, 107, 109, 111, 113, 115, 117,
+        119, 121, 123, 129, 3, 45, 47, 49, 51, 53, 55, 125, 127, 5, 7, 9,
+        11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31, 33, 35, 37, 39, 41,
+        43, 45, 47, 49, 51, 53, 55, 57, 59, 61, 63, 65, 67, 69, 71, 73,
+        75, 77, 79, 81, 83, 85, 87, 89, 91, 93, 95, 97, 99, 101, 103, 105,
+        107, 109, 111, 113, 115, 117, 119, 121, 123, 125, 127, 129, 57, 59, 61, 63,
+        65, 67, 69, 71, 73, 75, 77, 79, 81, 83, 85, 87, 89, 91, 93, 95,
+        97, 99, 101, 103, 105, 107, 109, 111, 113, 115, 117, 119, 121, 123, 125, 127,
+        129, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31,
+        33, 35, 37, 39, 41, 43, 45, 47, 49, 51, 53, 55, 57, 59, 61, 63,
+        65, 67, 69, 71, 73, 75, 77, 79, 81, 83, 85, 87, 89, 91, 93, 95,
+        97, 99, 101, 103, 105, 107, 109, 111, 113, 115, 117, 119, 121, 123, 125, 127,
+        129,
+    ]
+
+fn _ac_flags() -> [i64]:
+    [
+        0, 2, 0, 0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0, 0, 0,
+        2, 2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 2, 0, 0, 0,
+        0, 0, 0, 2, 2, 0, 0, 0, 0, 0, 0, 0, 2, 2, 2, 0,
+        0, 0, 0, 0, 0, 0, 2, 2, 2, 2, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 2, 2, 2, 2, 2, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 1, 2, 2, 2, 2, 2, 2, 0, 0, 1, 1, 1,
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2,
+        2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+        2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+        2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+        3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+        3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+        3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+        3,
+    ]
+
+fn _run_values() -> [i64]:
+    [
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+        17, 18, 19, 20, 21, 53, 57, 58, 59, 60, 61, 62, 22, 23, 24, 25,
+        26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41,
+        42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 54, 55, 56,
+    ]
+
+fn _luma_weights() -> [i64]:
+    [
+        0, 32, 33, 34, 34, 36, 37, 36, 36, 37, 38, 38, 38, 39, 41, 44,
+        43, 41, 40, 41, 46, 49, 47, 46, 47, 49, 51, 54, 60, 62, 59, 55,
+        54, 56, 58, 61, 65, 66, 64, 63, 66, 73, 78, 79, 80, 79, 78, 78,
+        82, 87, 89, 90, 93, 95, 96, 97, 97, 100, 104, 102, 98, 98, 99, 99,
+    ]
+
+struct SqVlc:
+    symbol: i64
+    next_bit: i64
+
+fn _sq_vlc(packet: [u8], start: i64, limit: i64, counts: [i64]) -> Result<SqVlc, CodecError>:
+    var offset: i64 = 0
+    var first: i64 = 0
+    var prefix: i64 = 0
+    var pos = start
+    for count in counts:
+        if pos >= limit:
+            return Err(CodecError.InvalidHeader("DNxHR incomplete VLC"))
+        prefix = (prefix << 1) | _row_bit(packet, pos)
+        pos = pos + 1
+        if prefix < first + count:
+            return Ok(SqVlc(symbol: offset + prefix - first, next_bit: pos))
+        offset = offset + count
+        first = (first + count) << 1
+    Err(CodecError.InvalidHeader("DNxHR unknown VLC"))
+
+@allow(primitive_api) # Natural-order dequantized signed DCT coefficients and packet-relative bit cursor.
+pub struct DnxHrLumaBlock:
+    coefficients: [i64]
+    next_bit: i64
+
+@allow(primitive_api) # A demuxed coding unit and its zero-based scan-index row.
+pub fn dnxhr_sq_first_luma_block(packet: [u8], row: i64) -> Result<DnxHrLumaBlock, CodecError>:
+    val windows = dnxhr_sq_row_windows(packet)?
+    if row < 0 or row >= windows.len():
+        return Err(CodecError.InvalidHeader("DNxHR row outside scan index"))
+    val dc = _sq_first_dc(packet, windows[row])?
+    val limit = windows[row].end_byte * 8
+    val zigzag: [i64] = [
+        0,1,8,16,9,2,3,10,17,24,32,25,18,11,4,5,
+        12,19,26,33,40,48,41,34,27,20,13,6,7,14,21,28,
+        35,42,49,56,57,50,43,36,29,22,15,23,30,37,44,51,
+        58,59,52,45,38,31,39,46,53,60,61,54,47,55,62,63]
+    val ac_counts = _ac_counts()
+    val run_counts = _run_counts()
+    val runs = _run_values()
+    val levels = _ac_levels()
+    val flags = _ac_flags()
+    val weights = _luma_weights()
+    var values: [i64] = [dc.coefficient]
+    for i in 1..64:
+        values.push(0)
+    var pos = dc.next_bit
+    var scan: i64 = 0
+    while pos < limit:
+        val ac = _sq_vlc(packet, pos, limit, ac_counts)?
+        pos = ac.next_bit
+        if ac.symbol == 3:
+            return Ok(DnxHrLumaBlock(coefficients: values, next_bit: pos))
+        if pos >= limit:
+            return Err(CodecError.InvalidHeader("DNxHR missing AC sign"))
+        val sign = _row_bit(packet, pos)
+        pos = pos + 1
+        val flag = flags[ac.symbol]
+        var level = levels[ac.symbol]
+        if (flag & 1) != 0:
+            if limit - pos < 4:
+                return Err(CodecError.InvalidHeader("DNxHR truncated level extension"))
+            var extension: i64 = 0
+            for bit in 0..4:
+                extension = (extension << 1) | _row_bit(packet, pos)
+                pos = pos + 1
+            level = level + (extension << 7)
+        if (flag & 2) != 0:
+            val run = _sq_vlc(packet, pos, limit, run_counts)?
+            scan = scan + runs[run.symbol]
+            pos = run.next_bit
+        scan = scan + 1
+        if scan > 63:
+            return Err(CodecError.InvalidHeader("DNxHR AC run exceeds block"))
+        val weight = weights[scan]
+        val scale = dc.quantizer * weight
+        var product = level * scale + (scale >> 1)
+        if weight != 32:
+            product = product + 32
+        val magnitude = product >> 6
+        if sign == 1:
+            values[zigzag[scan]] = -magnitude
+        else:
+            values[zigzag[scan]] = magnitude
+    Err(CodecError.InvalidHeader("DNxHR missing end of block"))

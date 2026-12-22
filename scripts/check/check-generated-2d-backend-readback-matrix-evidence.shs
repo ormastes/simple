@@ -76,7 +76,10 @@ is_unsigned_decimal() {
 
 is_positive_decimal() {
     is_unsigned_decimal "$1" || return 1
-    [ "$1" != "0" ]
+    case "$1" in
+        *[1-9]*) return 0 ;;
+        *) return 1 ;;
+    esac
 }
 
 is_required_backend() {
@@ -119,6 +122,7 @@ vulkan_op_proof() {
         is_unsigned_decimal "${actual:-}" || return 1
         [ "$expected" = "$actual" ] || return 1
         [ "${mismatch:-}" = "0" ] || return 1
+        [ "$(value_of "$env_file" "vulkan_engine2d_readback_${op}_source")" = "device_readback" ] || return 1
     done
 }
 
@@ -247,6 +251,8 @@ run_backend() {
         submit_attempted="$(value_of "$env_file" "vulkan_engine2d_readback_present_exercised")"
         readback_available="$(value_of "$env_file" "vulkan_engine2d_readback_readback_exercised")"
         backend_name="$(value_of "$env_file" "vulkan_engine2d_readback_backend_name")"
+        device_identity="$(value_of "$env_file" "vulkan_engine2d_readback_clear_device_identity")"
+        rect_device_identity="$(value_of "$env_file" "vulkan_engine2d_readback_rect_device_identity")"
     fi
     required_path="${required_path:-$(default_required_path "$backend")}"
 
@@ -289,6 +295,11 @@ run_backend() {
         report_proof=false
         if [ -s "$backend_report" ]; then
             report_proof=true
+        fi
+    elif [ "$backend" = "vulkan" ]; then
+        device_identity_proof=false
+        if is_positive_decimal "$device_identity" && [ "$device_identity" = "$rect_device_identity" ]; then
+            device_identity_proof=true
         fi
     fi
 
@@ -612,10 +623,14 @@ vulkan_engine2d_readback_clear_status=pass
 vulkan_engine2d_readback_clear_expected_checksum=0
 vulkan_engine2d_readback_clear_actual_checksum=0
 vulkan_engine2d_readback_clear_mismatches=0
+vulkan_engine2d_readback_clear_source=device_readback
+vulkan_engine2d_readback_clear_device_identity=123
 vulkan_engine2d_readback_rect_status=pass
 vulkan_engine2d_readback_rect_expected_checksum=1
 vulkan_engine2d_readback_rect_actual_checksum=1
 vulkan_engine2d_readback_rect_mismatches=0
+vulkan_engine2d_readback_rect_source=device_readback
+vulkan_engine2d_readback_rect_device_identity=123
 EOF
 SH
     cat >"$self_dir/vulkan_pass_missing_clear.shs" <<'SH'
@@ -628,10 +643,14 @@ vulkan_engine2d_readback_reason=fake-pass-without-clear-proof
 vulkan_engine2d_readback_present_exercised=true
 vulkan_engine2d_readback_readback_exercised=true
 vulkan_engine2d_readback_backend_name=vulkan
+vulkan_engine2d_readback_clear_source=device_readback
+vulkan_engine2d_readback_clear_device_identity=123
 vulkan_engine2d_readback_rect_status=pass
 vulkan_engine2d_readback_rect_expected_checksum=1
 vulkan_engine2d_readback_rect_actual_checksum=1
 vulkan_engine2d_readback_rect_mismatches=0
+vulkan_engine2d_readback_rect_source=device_readback
+vulkan_engine2d_readback_rect_device_identity=123
 EOF
 SH
     cat >"$self_dir/vulkan_pass_bad_mismatch.shs" <<'SH'
@@ -648,10 +667,14 @@ vulkan_engine2d_readback_clear_status=pass
 vulkan_engine2d_readback_clear_expected_checksum=0
 vulkan_engine2d_readback_clear_actual_checksum=0
 vulkan_engine2d_readback_clear_mismatches=0
+vulkan_engine2d_readback_clear_source=device_readback
+vulkan_engine2d_readback_clear_device_identity=123
 vulkan_engine2d_readback_rect_status=pass
 vulkan_engine2d_readback_rect_expected_checksum=1
 vulkan_engine2d_readback_rect_actual_checksum=1
 vulkan_engine2d_readback_rect_mismatches=1
+vulkan_engine2d_readback_rect_source=device_readback
+vulkan_engine2d_readback_rect_device_identity=123
 EOF
 SH
     cat >"$self_dir/vulkan_pass_software_backend.shs" <<'SH'
@@ -668,10 +691,14 @@ vulkan_engine2d_readback_clear_status=pass
 vulkan_engine2d_readback_clear_expected_checksum=0
 vulkan_engine2d_readback_clear_actual_checksum=0
 vulkan_engine2d_readback_clear_mismatches=0
+vulkan_engine2d_readback_clear_source=device_readback
+vulkan_engine2d_readback_clear_device_identity=123
 vulkan_engine2d_readback_rect_status=pass
 vulkan_engine2d_readback_rect_expected_checksum=1
 vulkan_engine2d_readback_rect_actual_checksum=1
 vulkan_engine2d_readback_rect_mismatches=0
+vulkan_engine2d_readback_rect_source=device_readback
+vulkan_engine2d_readback_rect_device_identity=123
 EOF
 SH
     cat >"$self_dir/metal_unavailable.shs" <<'SH'
@@ -951,7 +978,8 @@ SH
         echo "self_test_reason=vulkan-missing-clear-pass-was-accepted"
         exit 1
     fi
-    if ! grep -q '^generated_2d_backend_matrix_vulkan_per_op_proof=false$' "$self_dir/vulkan_missing_clear_run/evidence.env"; then
+    if ! grep -qx 'generated_2d_backend_matrix_vulkan_per_op_proof=false' "$self_dir/vulkan_missing_clear_run/evidence.env" \
+        || ! grep -qx 'generated_2d_backend_matrix_vulkan_device_identity_proof=true' "$self_dir/vulkan_missing_clear_run/evidence.env"; then
         echo "self_test_status=fail"
         echo "self_test_reason=missing-vulkan-per-op-proof-false"
         exit 1
@@ -1006,7 +1034,7 @@ SH
             PORTABLE_TOOLCHAIN_SCRIPT="$self_dir/no-toolchain.shs" \
             CUDA_READBACK_SCRIPT="$self_dir/cuda_pass_with_proof.shs" \
             OPENCL_READBACK_SCRIPT="$self_dir/opencl_pass_with_proof.shs" \
-            VULKAN_READBACK_SCRIPT="$self_dir/vulkan_pass_with_proof.shs" \
+            VULKAN_READBACK_SCRIPT="${3:-$self_dir/vulkan_pass_with_proof.shs}" \
             METAL_READBACK_SCRIPT="$self_dir/metal_unavailable.shs" \
             ROCM_READBACK_SCRIPT="$self_dir/rocm_unavailable.shs" \
             sh "$0" >"$2/stdout.log" 2>"$2/stderr.log"
@@ -1016,6 +1044,8 @@ SH
     if ! run_scope_fixture "$(printf ' cuda\topencl\n vulkan  ')" "$scope_dir" \
         || ! grep -qx 'generated_2d_backend_matrix_status=pass' "$scope_dir/evidence.env" \
         || ! grep -qx 'generated_2d_backend_matrix_required_backends=cuda opencl vulkan' "$scope_dir/evidence.env" \
+        || ! grep -qx 'generated_2d_backend_matrix_vulkan_device_identity=123' "$scope_dir/evidence.env" \
+        || ! grep -qx 'generated_2d_backend_matrix_vulkan_device_identity_proof=true' "$scope_dir/evidence.env" \
         || ! grep -qx 'generated_2d_backend_matrix_metal_verdict=host-unavailable' "$scope_dir/evidence.env"; then
         echo "self_test_status=fail"
         echo "self_test_reason=valid-explicit-required-backends-failed"
@@ -1038,6 +1068,23 @@ SH
     reject_scope_fixture scope-unknown 'cuda opencl vulkan metall' 'unknown required backend: metall'
     reject_scope_fixture scope-duplicate 'cuda opencl vulkan cuda' 'duplicate required backend: cuda'
     reject_scope_fixture scope-empty '' 'required backend list is empty'
+
+    sed '/^vulkan_engine2d_readback_clear_device_identity=/d' \
+        "$self_dir/vulkan_pass_with_proof.shs" >"$self_dir/vulkan_missing_identity.shs"
+    sed 's/^vulkan_engine2d_readback_rect_device_identity=123$/vulkan_engine2d_readback_rect_device_identity=456/' \
+        "$self_dir/vulkan_pass_with_proof.shs" >"$self_dir/vulkan_mixed_identity.shs"
+    for identity_case in vulkan_missing_identity vulkan_mixed_identity; do
+        identity_case_dir="$self_dir/$identity_case"
+        mkdir -p "$identity_case_dir"
+        if run_scope_fixture 'cuda opencl vulkan' "$identity_case_dir" "$self_dir/$identity_case.shs" \
+            || ! grep -qx 'generated_2d_backend_matrix_vulkan_verdict=fail' "$identity_case_dir/evidence.env" \
+            || ! grep -qx 'generated_2d_backend_matrix_vulkan_per_op_proof=true' "$identity_case_dir/evidence.env" \
+            || ! grep -qx 'generated_2d_backend_matrix_vulkan_device_identity_proof=false' "$identity_case_dir/evidence.env"; then
+            echo "self_test_status=fail"
+            echo "self_test_reason=unbound-vulkan-readback-accepted:$identity_case"
+            exit 1
+        fi
+    done
 
     set +e
     BUILD_DIR="$self_dir/optional_run" \

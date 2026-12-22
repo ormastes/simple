@@ -2,7 +2,7 @@
 
 **Date:** 2026-07-06
 **Area:** os/llvm_self_hosting, cross toolchain, SimpleOS Phase 4 (clang_static)
-Status: OPEN (P2) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
+Status: CLOSED (P2) — 2026-12-22: Fixed toolchain resolution in `scripts/os/build_simpleos_llvm_image.shs` to support `SIMPLEOS_CROSS_CLANG`/`SIMPLEOS_CROSS_LLD` overrides and fall back cleanly to LLVM 23/21/19/18/host `clang` when the broken `clang-20` cross binary is absent; verified freestanding C (`-O0/-O1/-O2/-O3`) and C++ virtual dispatch (`-O0/-O1/-O2/-O3`) compile with exit 0 on `thor` (`clang-23` 23.1.8 and `clang-18` 18.1.3).
 Status re-verified 2026-08-17 by source inspection (triage shard 00).
 
 **Repro attempt 2026-08-17 (live, not inspection).** The repro's `$CC` does not

@@ -1273,8 +1273,8 @@ sub reaper_quiesce {
 # zombies, nonzero-parent zombies, and negative IDs on live tasks fail-closed.
 sub parse_proc_stat_record {
     my ($pid, $line, $page_kib) = @_;
-    my ($state, $parent, $group, $session, $start, $rss) =
-        $line =~ /\A\Q$pid\E \(.*\) (\S) (\d+) (-?\d+) (-?\d+) (?:\S+ ){15}(\d+) \S+ (-?\d+) /s;
+    my ($state, $parent, $group, $session, $start, $vsize, $rss) =
+        $line =~ /\A\Q$pid\E \(.*\) (\S) (\d+) (-?\d+) (-?\d+) (?:\S+ ){15}(\d+) (\d+) (-?\d+) /s;
     my $malformed = sub {
         die "malformed /proc/$pid/stat (bytes=" . length($line) .
             " prefix_hex=" . unpack('H*', substr($line, 0, 256)) . ")\n";
@@ -1286,6 +1286,12 @@ sub parse_proc_stat_record {
     }
     if ($state eq 'Z' && $parent == 0 && $group == -1 && $session == -1) {
         $malformed->() unless $rss == 0;
+        return undef;
+    }
+    # The same !pid_alive triple on a task still reporting S/D/R: it is past
+    # exit and auto-reaped, its mm already gone (observed: "(sleep) S 0 -1 -1",
+    # vsize=0, rss=0). Only that exact empty shape is dead; any memory fails closed.
+    if ($parent == 0 && $group == -1 && $session == -1 && $vsize == 0 && $rss == 0) {
         return undef;
     }
     $malformed->() if $group < 0 || $session < 0;

@@ -277,6 +277,8 @@ jobs:
     if: needs.resolve.outputs.cross_platforms_json != '[]'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 340
+    outputs:
+      cold_start: ${{ steps.producer.outputs.cold_start }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -445,7 +447,7 @@ jobs:
           fi
       - name: Build fresh host compiler from target commit
         id: host_build
-        if: (github.event_name == 'schedule' || inputs.build_host_from_commit != false)
+        if: (github.event_name == 'schedule' || inputs.build_host_from_commit != false) && steps.producer.outputs.cold_start != 'true'
         timeout-minutes: 300
         env:
           # The file worker pool expects the legacy sharding overrides unset.
@@ -486,7 +488,7 @@ jobs:
           cp build/platform-rc/host-out/bin/simple build/platform-rc/host-compiler
           chmod +x build/platform-rc/host-compiler
       - name: Use downloaded RC directly when build_host_from_commit=false
-        if: github.event_name != 'schedule' && inputs.build_host_from_commit == false
+        if: (github.event_name != 'schedule' && inputs.build_host_from_commit == false) || steps.producer.outputs.cold_start == 'true'
         run: |
           mkdir -p build/platform-rc
           cp "${{ steps.producer.outputs.rc_bin }}" build/platform-rc/host-compiler
@@ -686,14 +688,14 @@ jobs:
       # makes stage4_bin_requested() false in cross-compile-platform-rc.shs: no
       # Stage 4 link runs and --runtime-path is never validated, so skip the archive.
       - name: Install bootstrap Rust toolchain
-        if: matrix.platform == 'linux-aarch64' && !(matrix.variant == 'release' && (github.event_name == 'schedule' || inputs.build_host_from_commit != false))
+        if: matrix.platform == 'linux-aarch64' && !(matrix.variant == 'release' && (github.event_name == 'schedule' || inputs.build_host_from_commit != false || needs.host-compiler.outputs.cold_start == 'true'))
         uses: dtolnay/rust-toolchain@nightly
         with:
           toolchain: nightly-2026-09-15
           components: rustfmt, clippy
       - name: Build compiler backfill archive (aarch64-unknown-linux-gnu)
         id: backfill_archive
-        if: matrix.platform == 'linux-aarch64' && !(matrix.variant == 'release' && (github.event_name == 'schedule' || inputs.build_host_from_commit != false))
+        if: matrix.platform == 'linux-aarch64' && !(matrix.variant == 'release' && (github.event_name == 'schedule' || inputs.build_host_from_commit != false || needs.host-compiler.outputs.cold_start == 'true'))
         working-directory: src/compiler_rust
         env:
           CC: clang
@@ -714,6 +716,7 @@ jobs:
           PLATFORM: ${{ matrix.platform }}
           VARIANT: ${{ matrix.variant }}
           BUILD_HOST_FROM_COMMIT: ${{ github.event_name == 'schedule' && 'true' || inputs.build_host_from_commit }}
+          HOST_COLD_START: ${{ needs.host-compiler.outputs.cold_start || 'false' }}
           INPUT_BACKENDS: ${{ inputs.backends || 'c,wasm' }}
           BUILD_THREADS: ${{ inputs.build_threads || '2' }}
           FILE_WORKERS: ${{ inputs.file_workers || 'auto' }}
@@ -741,7 +744,9 @@ jobs:
           fi
           if [ "$VARIANT" = "release" ]; then
             set -- "$@" --backends "$INPUT_BACKENDS"
-            if [ "$PLATFORM" = "linux-aarch64" ] && [ "$BUILD_HOST_FROM_COMMIT" = "true" ]; then
+            if [ "$PLATFORM" = "linux-aarch64" ] && [ "$HOST_COLD_START" = "true" ]; then
+              set -- "$@" --reuse-bin build/platform-rc/host/host-compiler --phase 2
+            elif [ "$PLATFORM" = "linux-aarch64" ] && [ "$BUILD_HOST_FROM_COMMIT" = "true" ]; then
               set -- "$@" --reuse-bin build/platform-rc/host/host-compiler
             fi
           else
@@ -978,6 +983,7 @@ jobs:
         timeout-minutes: 300
         env:
           VARIANT: ${{ matrix.variant }}
+          COLD_START: ${{ steps.producer.outputs.cold_start || 'false' }}
           # No SIMPLE_HIR_SHARDING=0 here: with the per-file worker pool it is
           # refused ("HIR sharding is disabled ... No fallback"), and rc.76+
           # producers already carry the HIR shard-pool fix (26393ba3b19).
@@ -1007,6 +1013,9 @@ jobs:
           fi
           if [ "$VARIANT" = "release" ]; then
             set -- "$@" --backends "$INPUT_BACKENDS"
+            if [ "$COLD_START" = "true" ]; then
+              set -- "$@" --reuse-bin "${{ steps.producer.outputs.rc_bin }}" --phase 2
+            fi
           else
             set -- "$@" --skip-dynlibs
           fi
@@ -1134,7 +1143,7 @@ jobs:
             echo "rc_bin=$bin" >> "$GITHUB_OUTPUT"
             echo "cold_start=false" >> "$GITHUB_OUTPUT"
           elif [ -z "$INPUT_DARWIN_RC_TAG" ] && [ "$ALLOW_COLD_START" = "true" ]; then
-            echo "no darwin-arm64 RC package found; allow_cold_start_bootstrap=true — bootstrapping Stage 3 producer from scratch"
+            echo "no darwin-arm64 RC package found; allow_cold_start_bootstrap=true — bootstrapping admitted Stage 2 producer from scratch"
             command -v cargo >/dev/null 2>&1 || { echo "cold-start bootstrap requires Rust toolchain (cargo) on PATH" >&2; exit 1; }
             llvm_version=$("$LLVM_PREFIX/bin/llvm-config" --version)
             case "$llvm_version" in
@@ -1170,46 +1179,26 @@ jobs:
             unset SIMPLE_PROJECT_ROOT
             export SIMPLE_BOOTSTRAP_LIVE_TREE=1
             export SIMPLE_BOOTSTRAP_SCHEDULER_CPU_SLOTS=1
-            export BOOTSTRAP_STAGE2_TEST_DELEGATE=1
-            export SIMPLE_MCDC_OFF_WAIVER_REASON="interim-delegated-seed-2026-09-26 stage2 spec rows delegate run to the frozen authority seed which cannot execute MC/DC probes"
-            export SIMPLE_MCDC_OFF_WAIVER_REVIEWER="ormastes"
-            export SIMPLE_MCDC_OFF_WAIVER_REVIEW_ID="owner-interim-2026-09-26-delegated-seed"
-            export SIMPLE_MCDC_OFF_WAIVER_VERSION="1"
+            rc=0
             SIMPLE_COMPILE_FAIL_FAST=${SIMPLE_COMPILE_FAIL_FAST:-1} sh scripts/bootstrap/bootstrap-from-scratch.sh \
               --backend=llvm \
               --mode=dynload \
               --full-bootstrap \
               --stop-after-stage2 \
+              --defer-stage2-compiler-tests \
               --no-mcp \
               --output="$cold_out" \
-              --jobs=1 || {
-              rc=$?
+              --jobs=1 || rc=$?
+            if [ "$rc" -ne 0 ]; then
               dump_cold_start_diag
               exit "$rc"
-            }
-            stage2=$(find "$cold_out/stage2" -type f -name simple -print -quit)
-            [ -n "$stage2" ] || { echo "cold-start bootstrap missing Stage 2 compiler under $cold_out/stage2" >&2; exit 1; }
-            stage3_receipt="$cold_out/cold-start-stage3-planner-admission-v2.env"
-            sh scripts/bootstrap/produce-bootstrap-planner-admission-v2.shs \
-              --target=//bootstrap:stage3 \
-              --reason=verify-landed-compiler-fix \
-              --parent-compiler="$stage2" \
-              --bootstrap-output="$cold_out" \
-              --out="$stage3_receipt"
-            SIMPLE_COMPILE_FAIL_FAST=${SIMPLE_COMPILE_FAIL_FAST:-1} sh scripts/bootstrap/bootstrap-from-scratch.sh \
-              --bootstrap-receipt="$stage3_receipt" \
-              --resume-stage3-from-admitted="$cold_out" \
-              --output="$cold_out" || {
-              rc=$?
-              dump_cold_start_diag
-              exit "$rc"
-            }
-            bin="$cold_out/stage3/aarch64-apple-darwin/simple"
-            [ -f "$bin" ] || bin=$(find "$cold_out/stage3" -type f -name simple | head -n 1)
-            [ -n "$bin" ] && [ -f "$bin" ] || { echo "cold-start bootstrap missing Stage 3 compiler under $cold_out/stage3" >&2; exit 1; }
+            fi
+            bin="$cold_out/stage2/aarch64-apple-darwin/simple"
+            [ -f "$bin" ] || bin=$(find "$cold_out/stage2" -type f -name simple -print -quit)
+            [ -n "$bin" ] && [ -f "$bin" ] || { echo "cold-start bootstrap missing Stage 2 compiler under $cold_out/stage2" >&2; exit 1; }
             chmod +x "$bin"
             "$bin" --version
-            echo "rc_tag=cold-start-bootstrap" >> "$GITHUB_OUTPUT"
+            echo "rc_tag=cold-start-stage2" >> "$GITHUB_OUTPUT"
             echo "rc_bin=$bin" >> "$GITHUB_OUTPUT"
             echo "cold_start=true" >> "$GITHUB_OUTPUT"
           else
@@ -1234,6 +1223,7 @@ jobs:
         env:
           PLATFORM: ${{ matrix.platform }}
           VARIANT: ${{ matrix.variant }}
+          COLD_START: ${{ steps.producer.outputs.cold_start || 'false' }}
           INPUT_BACKENDS: ${{ inputs.backends || 'c,wasm' }}
           BUILD_THREADS: 1
           FILE_WORKERS: ${{ inputs.file_workers || 'auto' }}
@@ -1264,6 +1254,9 @@ jobs:
           fi
           if [ "$VARIANT" = "release" ]; then
             set -- "$@" --backends "$INPUT_BACKENDS"
+            if [ "$COLD_START" = "true" ]; then
+              set -- "$@" --reuse-bin "${{ steps.producer.outputs.rc_bin }}" --phase 2
+            fi
           else
             set -- "$@" --skip-dynlibs
           fi
@@ -1507,6 +1500,7 @@ jobs:
         timeout-minutes: 300
         env:
           VARIANT: ${{ matrix.variant }}
+          COLD_START: ${{ steps.producer.outputs.cold_start || 'false' }}
           INPUT_BACKENDS: ${{ inputs.backends || 'c,wasm' }}
           BUILD_THREADS: ${{ inputs.build_threads || '2' }}
           LIBRARY_UNITS: ${{ inputs.library_units || '0' }}
@@ -1529,6 +1523,9 @@ jobs:
           fi
           if [ "$VARIANT" = "release" ]; then
             set -- "$@" --backends "$INPUT_BACKENDS"
+            if [ "$COLD_START" = "true" ]; then
+              set -- "$@" --reuse-bin "${{ steps.producer.outputs.rc_bin }}" --phase 2
+            fi
           else
             set -- "$@" --skip-dynlibs
           fi

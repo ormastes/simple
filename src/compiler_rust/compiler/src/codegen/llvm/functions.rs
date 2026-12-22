@@ -5019,6 +5019,72 @@ mod tests {
         backend.verify().unwrap();
     }
     #[test]
+    fn shared_emitter_box_int_uses_runtime_helper() {
+        let backend = LlvmBackend::new(Target::new(TargetArch::X86_64, TargetOS::Windows)).unwrap();
+        backend.create_module("box_int_rt").unwrap();
+        {
+            let module_ref = backend.module.borrow();
+            let module = module_ref.as_ref().unwrap();
+            let builder_ref = backend.builder.borrow();
+            let builder = builder_ref.as_ref().unwrap();
+            let ty = backend.runtime_int_type();
+            let function = module.add_function("box_val", ty.fn_type(&[ty.into()], false), None);
+            builder.position_at_end(backend.context_ref().append_basic_block(function, "entry"));
+            let mut values = HashMap::new();
+            values.insert(VReg(0), function.get_first_param().unwrap());
+            backend
+                .compile_emitter_simd_instruction(
+                    &MirInst::BoxInt {
+                        dest: VReg(1),
+                        value: VReg(0),
+                    },
+                    &mut values,
+                    &HashMap::new(),
+                    builder,
+                    module,
+                )
+                .unwrap();
+            builder.build_return(Some(&values[&VReg(1)])).unwrap();
+        }
+        let ir = backend.get_ir().unwrap();
+        assert!(ir.contains("call i64 @rt_value_int(i64"), "{ir}");
+        assert!(
+            !ir.contains("shl"),
+            "shared emitter BoxInt must not open-code shift: {ir}"
+        );
+        backend.verify().unwrap();
+    }
+    #[test]
+    fn global_wide_int_array_init_uses_rt_value_int() {
+        let backend = LlvmBackend::new(Target::new(TargetArch::X86_64, TargetOS::Windows)).unwrap();
+        backend.create_module("global_wide_int_arr").unwrap();
+        let mut mir_module = crate::mir::MirModule::new();
+        mir_module
+            .globals
+            .push(("WIDE_ARR".to_string(), crate::hir::TypeId::I64, false));
+        mir_module.local_globals.insert("WIDE_ARR".to_string());
+        mir_module.global_init_arrays.insert(
+            "WIDE_ARR".to_string(),
+            crate::hir::HirGlobalArrayInit {
+                element_type: crate::hir::TypeId::I64,
+                values: vec![1i64 << 61],
+                string_values: None,
+            },
+        );
+        backend.declare_globals(&mir_module);
+        backend.generate_module_init(&mir_module).unwrap();
+        let ir = backend.get_ir().unwrap();
+        assert!(
+            ir.contains("@rt_value_int(i64 2305843009213693952)"),
+            "global int array init must call rt_value_int with wide value: {ir}"
+        );
+        assert!(
+            !ir.contains("shl i64"),
+            "global int array init must not open-code shl: {ir}"
+        );
+        backend.verify().unwrap();
+    }
+    #[test]
     fn text_float_cast_parses_and_unboxes_instead_of_converting_handle() {
         for (method, result_ty) in [
             ("to_float", crate::hir::TypeId::F64),

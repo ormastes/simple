@@ -1268,10 +1268,17 @@ pub use value::{
     rt_unique_needs_trace,
     rt_unique_new,
     rt_unique_set,
+    // ML-KEM NTT SIMD operations (portable scalar fallback in Rust seed)
+    rt_mlkem_ntt_simd_backend,
+    rt_mlkem_ntt_simd_batch,
+    rt_mlkem_ntt_simd_hits,
+    rt_mlkem_ntt_simd_observed_rvv_vlen_bits,
+    rt_mlkem_ntt_simd_reset,
     // Value extraction
     rt_value_as_bool,
     rt_value_as_float,
     rt_value_as_int,
+    rt_value_as_int_wide,
     rt_value_as_u64,
     // Value creation
     rt_value_bool,
