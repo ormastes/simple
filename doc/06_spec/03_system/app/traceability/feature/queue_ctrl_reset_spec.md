@@ -8,7 +8,7 @@ The [pilot declaration](../../../../../08_tracking/trace/features/queue_ctrl_pil
 
 ## S2 reset pending
 
-**REQ-QUEUE-0043 · AC-QUEUE-02**. Enqueue three commands and complete one. Dispatch Reset through `queue_ctrl_apply_cmd_v1`. Verify that all three commands have completed, none remain pending and none were rejected. A second reset must leave the completion count at three.
+**REQ-QUEUE-0043 · AC-QUEUE-99**. Enqueue three commands and complete one. Dispatch Reset through `queue_ctrl_apply_cmd_v1`. Verify that all three commands have completed, none remain pending and none were rejected. A second reset must leave the completion count at three.
 
 ## Collect and check the two cases
 
