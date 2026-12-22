@@ -57,3 +57,9 @@ Live `native-build src/app/mcp/main.spl` CLI verification still requires a compi
 ## 2026-12-08 ARM64 Linux verification (A3-V2)
 
 - **Status:** `wait-verify` — `native_build_49gb_pool_admission_spec.spl` 4/4 PASS and `file_worker_pool_per_file_price_spec.spl` 4/4 PASS; awaits live compiled self-hosted `native-build src/app/mcp/main.spl` CLI verification.
+
+## 2026-12-22 ARM64 Linux verification (`lane-vp-5`)
+
+- **Status:** `wait-verify` (HELD — `verification_pending`)
+- native_build_49gb_pool_admission_spec.spl 4/4 PASS (pre-merge, identical src/test); awaits live compiled self-hosted native-build src/app/mcp/main.spl CLI run on a < 91 GB host.
+- **Evidence:** [doc/08_tracking/evidence/vp_close_wave1_lane5_2026-12-22.md](../evidence/vp_close_wave1_lane5_2026-12-22.md)

@@ -422,12 +422,8 @@ fn translate_binop_llvm(ctx: i64, mod_: i64, builder: i64, tm: LlvmLibTypeMapper
                         print "[llvm-lib] warning: float pow (**) function not found, producing zero"
                         llvm_const_null(dest_ty)
             else:
-                val pow_fn = llvm_get_named_function(mod_, "__simple_pow")
-                if pow_fn != 0:
-                    llvm_build_call2(builder, llvm_global_get_value_type(pow_fn), pow_fn, [lhs, rhs], "pow")
-                else:
-                    print "[llvm-lib] warning: integer pow (**) function not found, producing zero"
-                    llvm_const_null(dest_ty)
+                llvm_lib_int_pow(ctx, mod_, builder, lhs, rhs,
+                    left_is_unsigned, get_operand_unsigned(right, local_unsigned), dest_ty)
 
         case BitAnd: llvm_build_and(builder, lhs, rhs, "and")
         case BitOr: llvm_build_or(builder, lhs, rhs, "or")
@@ -513,6 +509,28 @@ fn translate_binop_llvm(ctx: i64, mod_: i64, builder: i64, tm: LlvmLibTypeMapper
 
     set_raw_handle(local_value_map, dest_id, result)
     local_value_map
+
+# @allow(primitive_api) reason: Every argument is a raw LLVM C API handle.
+pub fn llvm_lib_int_pow(ctx: i64, mod_: i64, builder: i64, lhs: i64, rhs: i64,
+                        left_unsigned: bool, right_unsigned: bool, dest_ty: i64) -> i64:
+    val pow_fn = llvm_get_named_function(mod_, "__simple_pow")
+    if pow_fn == 0:
+        print "[llvm-lib] warning: integer pow (**) function not found, producing zero"
+        return llvm_const_null(dest_ty)
+    # `__simple_pow` is i64 (i64, i64); operands and answer may be narrower.
+    val base = widen_int_to_i64(ctx, builder, lhs, left_unsigned)
+    val exponent = widen_int_to_i64(ctx, builder, rhs, right_unsigned)
+    val wide = llvm_build_call2(builder, llvm_global_get_value_type(pow_fn), pow_fn, [base, exponent], "pow")
+    if is_int_type_ref(ctx, dest_ty) and llvm_get_int_type_width(dest_ty) < 64:
+        return llvm_build_trunc(builder, wide, dest_ty, "pow_narrow")
+    wide
+
+fn widen_int_to_i64(ctx: i64, builder: i64, value: i64, unsigned: bool) -> i64:
+    val ty = llvm_type_of(value)
+    if not is_int_type_ref(ctx, ty) or llvm_get_int_type_width(ty) >= 64:
+        return value
+    val i64_ty = llvm_int64_type_in_context(ctx)
+    if unsigned: llvm_build_zext(builder, value, i64_ty, "pow_zext") else: llvm_build_sext(builder, value, i64_ty, "pow_sext")
 
 fn maybe_zext(builder: i64, ctx: i64, cmp_val: i64, dest_ty: i64) -> i64:
     val i1_ty = llvm_int1_type_in_context(ctx)

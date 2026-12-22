@@ -30,7 +30,7 @@ How each host tells code from data:
 
 | Host | Code | Readable record |
 |---|---|---|
-| Linux | ELF segments, then `/proc/self/maps` (JIT) | `/proc/self/maps` |
+| Linux | ELF segments, then `/proc/self/maps` (JIT) | ELF segments, `process_vm_readv`, then `/proc/self/maps` |
 | Windows | `VirtualQuery` (sees JIT) | `VirtualQuery` |
 | Darwin | `mach_vm_region_recurse` (sees JIT) | `mach_vm_read_overwrite` |
 | FreeBSD, NetBSD, OpenBSD | ELF segments only; **cannot tell JIT from data** | **no probe** |
@@ -56,15 +56,29 @@ The 52nd case (a record while no descriptor is free) was added after the "before
 Cost, one run on a loaded host: spawn plus join of a heap record went from 24 to 37 us.
 Bare code addresses and registered closures do not reach the new probe.
 
+**Cheaper record probe (`78f5d301cae79fa8a2fa4d2eeeac912805872de0`).** Whether a record is readable is now one
+`process_vm_readv` on the own process; `/proc/self/maps` is the fallback when a seccomp
+filter forbids it, and decides whether an address is executable. Pages it found executable
+are remembered while they stay readable. Spawn from a record, best of 200, in us:
+
+| Extra mappings | compiled entry, before | after | JIT entry, before | after | JIT entry, first spawn after |
+|---|---|---|---|---|---|
+| 0 | 15 | 5 | 32 | 6 | 58 |
+| 1,000 | 282 | 11 | 562 | 12 | 496 |
+| 30,000 | 8,773 | 11 | 17,606 | 12 | 9,574 |
+
+The first spawn from each JIT page still walks the maps. A page that was unmapped and
+then reused for data passes as code until its table entry is replaced.
+
 **Rust owner, not changed here.** `native_callable` still jumps to an unaligned
 payload, `native_words_readable` answers "unknown" off Windows, and a record's entry is
 only compared with 4096. So for these words C returns 0 and Rust crashes.
 
-**Same defect in the pool.** `rt_pool_state_try_submit_i64_v1(pool, 1000003 << 3, 1)`
-dies of SIGSEGV: `rt_pool_resolve_scalar_callable_v1`
-(`src/runtime/rt_native_code_probe_private.h`) dereferences the payload unchecked.
-Not fixed here and has no row yet.
+**Same defect in the pool.** Fixed separately with the same check, now shared as
+`spl_native_callable_shape`: [pool_submit_integer_callable_crash_2026-12-22](pool_submit_integer_callable_crash_2026-12-22.md).
 
 **Not verified:** Windows was compiled against llvm-mingw headers (x86_64 and aarch64)
-but not run. The Darwin branch was only read, there is no SDK here. FreeBSD was
+but not run. The Darwin branch was only read, there is no SDK here; on
+arm64e a signed code pointer would probably be refused, because only the top byte is
+stripped before the lookup. FreeBSD was
 syntax-checked. No x86_64 Linux or board run.
