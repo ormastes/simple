@@ -90,10 +90,20 @@ static int page(uint64_t root, uint64_t va, uint64_t pa, unsigned ap, int pxn, i
 }
 
 static uint64_t test_root;
-static uint64_t run_nested_program(void)
+#define USE_STACK(n) volatile char pad[n]; pad[0] = 0; __asm__ volatile("" : : "r"(pad) : "memory")
+static __attribute__((noinline)) int probe_deep_in_stack(void)
 {
+    USE_STACK(16384);
+    return rt_arm64_probe_recorded_user_handoff() == 1 && pad[0] == 0;
+}
+
+/* Prepare far below the stack pointer that enters the program: every stack
+ * page must be mapped, not only those near the preparing call. */
+static __attribute__((noinline)) uint64_t run_nested_program(void)
+{
+    USE_STACK(16384);
     rt_arm64_record_user_handoff(0x1000, 0x10ff0, test_root);
-    if (rt_arm64_probe_recorded_user_handoff() != 1) return 98;
+    if (!probe_deep_in_stack()) return 98;
     return arm64_enter_user_virtual(test_root, 0x1000, 0x10ff0, ARM64_MAIR_VALUE, ARM64_TCR_VALUE);
 }
 
