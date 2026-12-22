@@ -3,6 +3,22 @@
 
 use tooling.testing.runner.{TestRunResult, TestSuite}
 use tooling.testing.discovery.TestDiscovery
+use concurrency.threads.{ThreadHandle, spawn_isolated}
+
+extern fn rt_time_now_unix_micros() -> i64
+
+# The result of one work item. A refused spawn has handle 0 and never runs the
+# suite, so it is run here instead.
+pub fn work_item_result(thread: ThreadHandle, item: WorkItem,
+    runner: (TestSuite) -> TestRunResult
+) -> TestRunResult:
+    if thread.get_handle() <= 0:
+        return runner(item.suite)
+    val joined = thread.join()
+    thread.free()
+    if val result = joined:
+        return result
+    panic("test worker {item.id} stopped without a result")
 
 # Worker pool configuration
 pub class WorkerPoolConfig:
@@ -308,10 +324,7 @@ pub class ParallelExecutor:
             # 4x speedup on 4-core machine
             print("Completed in {result.duration_ms}ms")
         """
-        @extern("runtime", "rt_time_now_unix_micros")
-        fn _rt_time_now_unix_micros() -> i64
-
-        val start_time = _rt_time_now_unix_micros() / 1000  # Convert microseconds to milliseconds
+        val start_time = rt_time_now_unix_micros() / 1000  # Convert microseconds to milliseconds
 
         if self.verbose:
             print("Running {suites.len()} test suites on {self.config.workers} workers")
@@ -323,9 +336,9 @@ pub class ParallelExecutor:
         val results = self.execute_work_items(work_items, runner)
 
         # Aggregate results
-        val combined = self.aggregate_results(results)
+        var combined = self.aggregate_results(results)
 
-        val end_time = _rt_time_now_unix_micros() / 1000  # Convert microseconds to milliseconds
+        val end_time = rt_time_now_unix_micros() / 1000  # Convert microseconds to milliseconds
         combined.duration_ms = end_time - start_time
 
         if self.verbose:
@@ -342,7 +355,7 @@ pub class ParallelExecutor:
         Returns:
             Work items
         """
-        val items: List<WorkItem> = []
+        var items: List<WorkItem> = []
 
         for (i, suite) in suites.enumerate():
             items.append(WorkItem.new(i, suite))
@@ -381,34 +394,18 @@ pub class ParallelExecutor:
         Returns:
             Test results
         """
-        import concurrency.threads.{rt_thread_spawn_isolated, rt_thread_join, ThreadHandle}
+        var results: List<TestRunResult> = []
+        var running: List<(ThreadHandle, WorkItem)> = []
 
-        val results: List<TestRunResult> = []
-        var handles: List<(i64, WorkItem)> = []
-
-        # Spawn a thread for each work item (up to worker count)
-        var spawned = 0
         for item in work_items:
-            if spawned >= self.worker_count:
-                # Wait for one to complete before spawning more
-                if handles.len() > 0:
-                    val (handle, completed_item) = handles.remove(0)
-                    val thread = ThreadHandle(_handle: handle)
-                    val result = thread.join() as TestRunResult
-                    results.append(result)
-                    spawned -= 1
+            # At the worker limit, wait for the oldest one
+            if running.len() >= self.config.workers:
+                val (thread, started) = running.remove(0)
+                results.append(work_item_result(thread, started, runner))
+            running.append((spawn_isolated(item.suite, runner), item))
 
-            # Spawn worker thread
-            val work_fn = \: runner(item.suite)
-            val handle = rt_thread_spawn_isolated(work_fn, ())
-            handles.append((handle, item))
-            spawned += 1
-
-        # Wait for remaining threads
-        for (handle, item) in handles:
-            val thread = ThreadHandle(_handle: handle)
-            val result = thread.join() as TestRunResult
-            results.append(result)
+        for (thread, started) in running:
+            results.append(work_item_result(thread, started, runner))
 
         results
 
@@ -511,47 +508,6 @@ pub class ParallelExecutor:
         results
 
 
-# Helper functions for process-based parallelism
-fn serialize_work_item(path: text, item: WorkItem):
-    """Serialize work item to JSON file."""
-    @extern("runtime", "rt_file_write")
-    fn _rt_file_write(path_ptr: &u8, path_len: u64, data_ptr: &u8, data_len: u64) -> bool
-
-    val json = "{\"id\": {item.id}, \"suite\": \"{item.suite.name}\"}"
-    _rt_file_write(path.ptr(), path.len(), json.ptr(), json.len())
-
-fn parse_test_output(output: text) -> TestRunResult:
-    """Parse test result from subprocess output."""
-    # Simple parsing - expect JSON-like output
-    var result = TestRunResult.new()
-
-    if output.contains("\"passed\":"):
-        val passed_start = output.find("\"passed\":") + 9
-        val passed_end = output.find(",", passed_start)
-        result.passed = parse_int(output.substring(passed_start, passed_end))
-
-    if output.contains("\"failed\":"):
-        val failed_start = output.find("\"failed\":") + 9
-        val failed_end = output.find(",", failed_start)
-        result.failed = parse_int(output.substring(failed_start, failed_end))
-
-    result
-
-fn parse_int(s: text) -> i32:
-    """Parse integer from string."""
-    var result: i32 = 0
-    for ch in s.trim().chars():
-        if ch >= '0' and ch <= '9':
-            result = result * 10 + ((ch as i32) - ('0' as i32))
-        else:
-            break
-    result
-
-# Message types for actor-based parallelism
-enum ActorMessage:
-    WorkItem(WorkItem)
-    StopMessage
-
     fn aggregate_results(results: List<TestRunResult>) -> TestRunResult:
         """Aggregate parallel test results.
 
@@ -561,7 +517,7 @@ enum ActorMessage:
         Returns:
             Combined result
         """
-        val combined = TestRunResult.new()
+        var combined = TestRunResult.new()
 
         for result in results:
             combined.total_tests += result.total_tests
@@ -629,3 +585,44 @@ enum ActorMessage:
             suite_count
         else:
             cores
+
+# Helper functions for process-based parallelism
+fn serialize_work_item(path: text, item: WorkItem):
+    """Serialize work item to JSON file."""
+    @extern("runtime", "rt_file_write")
+    fn _rt_file_write(path_ptr: &u8, path_len: u64, data_ptr: &u8, data_len: u64) -> bool
+
+    val json = "{\"id\": {item.id}, \"suite\": \"{item.suite.name}\"}"
+    _rt_file_write(path.ptr(), path.len(), json.ptr(), json.len())
+
+fn parse_test_output(output: text) -> TestRunResult:
+    """Parse test result from subprocess output."""
+    # Simple parsing - expect JSON-like output
+    var result = TestRunResult.new()
+
+    if output.contains("\"passed\":"):
+        val passed_start = output.find("\"passed\":") + 9
+        val passed_end = output.find(",", passed_start)
+        result.passed = parse_int(output.substring(passed_start, passed_end))
+
+    if output.contains("\"failed\":"):
+        val failed_start = output.find("\"failed\":") + 9
+        val failed_end = output.find(",", failed_start)
+        result.failed = parse_int(output.substring(failed_start, failed_end))
+
+    result
+
+fn parse_int(s: text) -> i32:
+    """Parse integer from string."""
+    var result: i32 = 0
+    for ch in s.trim().chars():
+        if ch >= '0' and ch <= '9':
+            result = result * 10 + ((ch as i32) - ('0' as i32))
+        else:
+            break
+    result
+
+# Message types for actor-based parallelism
+enum ActorMessage:
+    WorkItem(WorkItem)
+    StopMessage

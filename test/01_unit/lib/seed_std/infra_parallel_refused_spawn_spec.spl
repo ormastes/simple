@@ -2,6 +2,7 @@
 # refused spawn (handle 0) never sends, so the caller waited forever.
 # doc/08_tracking/bug/refused_spawn_ignored_by_remaining_callers_2026-12-22.md
 use std.spec.*
+use std.io_runtime.{process_run}
 use compiler_rust.lib.std.src.infra.parallel.{par_chunk_result, par_map, par_filter, par_reduce}
 use compiler_rust.lib.std.src.concurrency.threads.{ThreadHandle, spawn_isolated_with_args}
 
@@ -9,12 +10,12 @@ describe "infra.parallel":
     it "works on a chunk itself when its thread was refused":
         val refused = ThreadHandle(_handle: 0)
         val doubled = par_chunk_result(refused, [1, 2, 3], \chunk: chunk.map(\x: x * 2))
-        expect(doubled).to_equal([2, 4, 6])
+        expect(doubled ?? []).to_equal([2, 4, 6])
 
     it "takes the thread's result when it was started":
         val started = spawn_isolated_with_args([1, 2, 3], 0, \data, _: data.len())
         expect(started.get_handle() > 0).to_equal(true)
-        expect(par_chunk_result(started, [1, 2, 3], \chunk: -1)).to_equal(3)
+        expect(par_chunk_result(started, [1, 2, 3], \chunk: -1) ?? 0).to_equal(3)
 
     it "keeps item order across chunks, including a short last chunk":
         val items = [1, 2, 3, 4, 5, 6, 7]
@@ -26,3 +27,12 @@ describe "infra.parallel":
         # Every chunk reduces to nil; combining the partials then gives 7.
         val reducer = \_, x: (if x == nil: 7 else: nil)
         expect(par_reduce([1, 2, 3, 4, 5], 0, reducer, 2)).to_equal(7)
+
+    it "gives the same results in the JIT, over many sizes and thread counts":
+        # The seed's JIT returned 5 for the free len() of a 40-item list.
+        val run = "SIMPLE_EXECUTION_MODE=jit bin/simple run test/fixtures/concurrency/infra_parallel_jit_probe.spl"
+        val (out, err, code) = process_run("/bin/sh", ["-c", run])
+        if code != 0:
+            print err
+        expect(code).to_equal(0)
+        expect(out.trim()).to_equal("bad 0")

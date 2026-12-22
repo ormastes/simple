@@ -39,20 +39,18 @@ trait ParIter<T>:
     # Apply a function for side effects in parallel.
     fn par_for_each(f: fn(T))
 
-# The result of one chunk. A refused spawn has handle 0 and never runs its
-# closure, so the chunk is worked on here instead.
-pub fn par_chunk_result<T, R>(handle: ThreadHandle, chunk: [T], work: fn([T]) -> R) -> R:
+# The result of one chunk, nil if its worker died. A refused spawn has handle 0
+# and never runs its closure, so the chunk is worked on here instead.
+pub fn par_chunk_result<T, R>(handle: ThreadHandle, chunk: [T], work: fn([T]) -> R) -> R?:
     if handle.get_handle() <= 0:
         return work(chunk)
     val result = handle.join()
     handle.free()
-    if result == nil:
-        panic("parallel worker stopped without a result")
     return result
 
 # Runs work on contiguous chunks of items, one thread each, in item order.
 fn par_run_chunks<T, R>(items: [T], threads: i64, work: fn([T]) -> R) -> [R]:
-    val n = len(items)
+    val n = items.len()
     val chunk_size = (n + threads - 1) / threads
     var chunks = []
     var handles = []
@@ -62,9 +60,16 @@ fn par_run_chunks<T, R>(items: [T], threads: i64, work: fn([T]) -> R) -> [R]:
         chunks.push(chunk)
         handles.push(spawn_isolated_with_args(chunk, 0, \data, _: work(data)))
         start = start + chunk_size
+    # Take every result before failing, so no worker outlives the call.
     var results = []
-    for i in range(len(chunks)):
-        results.push(par_chunk_result(handles[i], chunks[i], work))
+    var lost = false
+    for i in range(chunks.len()):
+        if val result = par_chunk_result(handles[i], chunks[i], work):
+            results.push(result)
+        else:
+            lost = true
+    if lost:
+        panic("a parallel worker stopped without a result")
     return results
 
 /**
@@ -78,8 +83,9 @@ Divides work across multiple threads.
 [1, 4, 9, 16, 25, 36, 49, 64]
 ```
 */
-fn par_map<T, R>(items: [T], func: fn(T) -> R, num_threads: i64 = 0) -> [R]:
-    val n = len(items)
+@allow(primitive_api)
+pub fn par_map<T, R>(items: [T], func: fn(T) -> R, num_threads: i64 = 0) -> [R]:
+    val n = items.len()
     if n == 0:
         return []
 
@@ -114,8 +120,9 @@ Parallel filter over a list.
 [2, 4, 6, 8]
 ```
 */
-fn par_filter<T>(items: [T], predicate: fn(T) -> bool, num_threads: i64 = 0) -> [T]:
-    val n = len(items)
+@allow(primitive_api)
+pub fn par_filter<T>(items: [T], predicate: fn(T) -> bool, num_threads: i64 = 0) -> [T]:
+    val n = items.len()
     if n == 0:
         return []
 
@@ -151,13 +158,14 @@ Parallel reduce over a list.
 36
 ```
 */
-fn par_reduce<T, R>(
+@allow(primitive_api)
+pub fn par_reduce<T, R>(
     items: [T],
     initial: R,
     reducer: fn(R, T) -> R,
     num_threads: i64 = 0
 ) -> R:
-    val n = len(items)
+    val n = items.len()
     if n == 0:
         return initial
 
@@ -195,8 +203,9 @@ Executes function for side effects.
 15
 ```
 */
-fn par_for_each<T>(items: [T], func: fn(T), num_threads: i64 = 0):
-    val n = len(items)
+@allow(primitive_api)
+pub fn par_for_each<T>(items: [T], func: fn(T), num_threads: i64 = 0):
+    val n = items.len()
     if n == 0:
         return
 
@@ -222,7 +231,7 @@ Parallel find - find first element matching predicate.
 Note: Returns first found, not necessarily first in order.
 */
 fn par_find<T>(items: [T], predicate: fn(T) -> bool, num_threads: i64 = 0) -> Option<T>:
-    val n = len(items)
+    val n = items.len()
     if n == 0:
         return Option.None
 
@@ -297,7 +306,7 @@ fn par_chunks<T, R>(
     processor: fn([T]) -> R,
     num_threads: i64 = 0
 ) -> [R]:
-    val n = len(items)
+    val n = items.len()
     if n == 0:
         return []
 
