@@ -25,6 +25,9 @@ static uint64_t char_now_ms(void) { return (uint64_t)GetTickCount64(); }
 #else
 #include <pthread.h>
 #include <sched.h>
+#include <signal.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 typedef pthread_t char_thread_t;
@@ -360,6 +363,94 @@ static void case_bad_function_words(void) {
     CHECK_EQ(rt_pool_submitted_count(), 0);
     CHECK_EQ(rt_pool_state_close_v1(s), 1);
     CHECK_EQ(rt_pool_state_destroy_v1(s), 1);
+}
+
+/* Every submit entry must refuse a word that names neither code nor a record of
+ * code (pool_submit_integer_callable_crash_2026-12-22): it used to be read, or
+ * jumped to on a worker. POSIX runs each case in a child, before this process
+ * has threads, so a crash is one failure. Not run where the host has no way to
+ * tell (rt_native_code_probe_private.h). */
+enum { ENTRY_V1, ENTRY_KIND_VALUE, ENTRY_KIND_ADDRESS, ENTRY_LEGACY_ARG0, ENTRY_LEGACY_ARG1, ENTRY_COUNT };
+#define REFUSED 0
+#define RAN 1
+#define WRONG_CODE 2
+static int submit_outcome(int entry, int64_t payload) {
+    if (entry == ENTRY_LEGACY_ARG0 || entry == ENTRY_LEGACY_ARG1) {
+        int64_t h = entry == ENTRY_LEGACY_ARG0 ? rt_pool_submit(payload, 0) : rt_pool_submit(0, payload);
+        if (h == 0) return REFUSED;
+        return rt_pool_join(h) == payload + 1 ? RAN : WRONG_CODE;
+    }
+    int64_t s = rt_pool_state_create_v1(2);
+    int64_t t = entry == ENTRY_V1 ? rt_pool_state_try_submit_i64_v1(s, (int64_t)((uint64_t)payload << 3), 41) :
+        entry == ENTRY_KIND_VALUE ? rt_pool_state_try_submit_i64_kind_v1(s, KIND_VALUE, (int64_t)((uint64_t)payload << 3), 41) :
+        rt_pool_state_try_submit_i64_kind_v1(s, KIND_ADDRESS, payload, 41);
+    if (t == -3) return rt_pool_state_outstanding_v1(s) == 0 ? REFUSED : WRONG_CODE;
+    if (t <= 0) return WRONG_CODE;
+    return rt_pool_task_join_i64_v1(t) == 42 ? RAN : WRONG_CODE;
+}
+static void check_submit(const char* what, int64_t payload, int want) {
+    for (int entry = 0; entry < ENTRY_COUNT; entry++) {
+#if defined(_WIN32) || defined(_WIN64)
+        int got = submit_outcome(entry, payload);
+#else
+        fflush(NULL);
+        pid_t child = fork();
+        if (child == 0) {
+            signal(SIGSEGV, SIG_DFL); signal(SIGBUS, SIG_DFL); signal(SIGILL, SIG_DFL);
+            alarm(5);
+            _exit(submit_outcome(entry, payload));
+        }
+        int status = 0;
+        if (child < 0 || waitpid(child, &status, 0) != child) { perror("fork/waitpid"); exit(2); }
+        int got = WIFSIGNALED(status) ? -WTERMSIG(status) : WEXITSTATUS(status);
+#endif
+        ++g_checks;
+        if (got != want) {
+            ++g_failures;
+            fprintf(stderr, "FAIL case=%s: %s entry=%d got=%d want=%d\n", g_case, what, entry, got, want);
+        }
+    }
+}
+static int mapping_probe_available(void) {
+#if defined(_WIN32) || defined(_WIN64) || defined(__APPLE__)
+    return 1;
+#elif defined(__linux__)
+    return access("/proc/self/maps", R_OK) == 0;
+#else
+    return 0;
+#endif
+}
+static void case_non_callable_words(void) {
+    g_case = "non_callable_words";
+    if (!mapping_probe_available()) { puts("info: non_callable_words skipped, no mapping probe on this host"); return; }
+    static int64_t int_entry[2] __attribute__((aligned(16))) = {1000003, DIRECT_MARKER};
+    static int64_t data_entry[2] __attribute__((aligned(16)));
+    data_entry[0] = W(rec_plus_one); data_entry[1] = DIRECT_MARKER;
+    int64_t* heap = (int64_t*)malloc(2 * sizeof(int64_t));
+    if (!heap) exit(2);
+    heap[0] = (int64_t)(intptr_t)t_plus_one; heap[1] = DIRECT_MARKER;
+    check_submit("heap record", W(heap), RAN);
+    check_submit("static record", W(rec_plus_one), RAN);
+    heap[0] = 1000003;
+    check_submit("heap record, integer entry", W(heap), REFUSED);
+    check_submit("static record, integer entry", W(int_entry), REFUSED);
+    check_submit("static record, data entry", W(data_entry), REFUSED);
+    check_submit("integer, unaligned", 1000003, REFUSED);
+    check_submit("integer, 4 mod 8", 1000004, REFUSED);
+    check_submit("integer, 8-aligned", 1000008, REFUSED);
+    check_submit("data address, unaligned", W(rec_plus_one) + 1, REFUSED);
+#if !defined(_WIN32) && !defined(_WIN64)
+    /* the record's second word is on an inaccessible page */
+    const size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    char* two = (char*)mmap(NULL, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (two == MAP_FAILED || mprotect(two + page, page, PROT_NONE) != 0) exit(2);
+    int64_t* tail = (int64_t*)(void*)(two + page - sizeof(int64_t));
+    *tail = (int64_t)(intptr_t)t_plus_one;
+    check_submit("record cut by an inaccessible page", W(tail), REFUSED);
+    munmap(two, 2 * page);
+    check_submit("unmapped address", W(two), REFUSED); /* a fixed large integer may be sanitizer shadow */
+#endif
+    free(heap);
 }
 
 /* ---- phase 1: exactly one worker --------------------------------------- */
@@ -825,6 +916,7 @@ static void case_global_balance(void) {
 int main(int argc, char** argv) {
     int quick = argc > 1 && argv[1][0] == 'q'; /* sanitizer runs use smaller stress */
     init_records();
+    case_non_callable_words(); /* first: it forks */
     case_clamp_bounds();
     case_initial_counters();
     case_invalid_handles();

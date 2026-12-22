@@ -16,6 +16,10 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
     empty_i32_lists, simple_web_layout_prepare_retained,
     web_html_layout_tree
 }
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{
+    inflow_unfolded_box_has, inflow_unfolded_bx_at, inflow_unfolded_by_at,
+    inflow_unfolded_bw_at, inflow_unfolded_bh_at, style_transform_bounds_milli
+}
 use std.gc_async_mut.gpu.browser_engine.style.animation.{
     BrowserCssAnimationInstance
 }
@@ -547,14 +551,15 @@ pub fn layout_compute_dom_readback(
         val hidx = pairs_hidx[pi]
         val st = styles[hidx]
         val has_tx = st.transform_raw != "" and st.transform_raw != "none"
-        val raw_doc_left = boxes.bx[hidx]
-        val raw_doc_top = boxes.by[hidx]
-        val raw_bw = boxes.bw[hidx]
-        val raw_bh = boxes.bh[hidx]
+        val has_inflow_fold = inflow_unfolded_box_has(hidx)
+        val raw_doc_left = if has_inflow_fold: inflow_unfolded_bx_at(hidx) else: boxes.bx[hidx]
+        val raw_doc_top = if has_inflow_fold: inflow_unfolded_by_at(hidx) else: boxes.by[hidx]
+        val raw_bw = if has_inflow_fold: inflow_unfolded_bw_at(hidx) else: boxes.bw[hidx]
+        val raw_bh = if has_inflow_fold: inflow_unfolded_bh_at(hidx) else: boxes.bh[hidx]
         val doc_left = if has_tx: raw_doc_left - st.transform_fold_dx_px else: raw_doc_left
         val doc_top = if has_tx: raw_doc_top - st.transform_fold_dy_px else: raw_doc_top
-        val bw = if has_tx and st.size_fold_w > 0: st.size_fold_w else: raw_bw
-        val bh = if has_tx and st.size_fold_h > 0: st.size_fold_h else: raw_bh
+        val bw = if has_tx and st.size_fold_applied and st.size_fold_w > 0: st.size_fold_w else: raw_bw
+        val bh = if has_tx and st.size_fold_applied and st.size_fold_h > 0: st.size_fold_h else: raw_bh
 
         # Offset coordinates relative to offsetParent (or root origin when body/html)
         val op_idx = _layout_offset_parent_index(hidx, nodes, styles)
@@ -579,10 +584,19 @@ pub fn layout_compute_dom_readback(
                 val max_top = sticky_cb_bottom - bh - scroll_y
                 vp_top = if st.top_px < max_top: st.top_px else: max_top
         val vp_left = doc_left - scroll_x
-        val rect = _layout_transformed_rect(
-            vp_left.to_f64(), vp_top.to_f64(),
-            bw.to_f64(), bh.to_f64(), st.transform_raw
-        )
+        val rect = if st.size_fold_on and not has_tx:
+            val b = style_transform_bounds_milli(st, (bw as i64) * 1000, (bh as i64) * 1000)
+            [
+                vp_left.to_f64() + (b[0] as f64) / 1000.0,
+                vp_top.to_f64() + (b[2] as f64) / 1000.0,
+                ((b[1] - b[0]) as f64) / 1000.0,
+                ((b[3] - b[2]) as f64) / 1000.0
+            ]
+        else:
+            _layout_transformed_rect(
+                vp_left.to_f64(), vp_top.to_f64(),
+                bw.to_f64(), bh.to_f64(), st.transform_raw
+            )
 
         var width_text = "{bw}px"
         var height_text = "{bh}px"
