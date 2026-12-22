@@ -4276,8 +4276,10 @@ RuntimeValue rt_typed_bytes_u8_push(RuntimeValue array, RuntimeValue value) {
 }
 RuntimeValue rt_typed_bytes_u8_unchecked(void) { return ENCODE_INT(0); }
 RuntimeValue rt_typed_words_u32_at(void) { return ENCODE_INT(0); }
+/* `value` is raw. Compiled code stores into free capacity itself and calls
+ * this only when the array must grow. */
 RuntimeValue rt_typed_words_u32_push(RuntimeValue array, RuntimeValue value) {
-    return rt_array_push(array, ENCODE_INT(DECODE_INT(value) & 0xFFFFFFFFULL)) ? TRUE_VALUE : FALSE_VALUE;
+    return rt_array_push(array, ENCODE_INT(((uint64_t)value) & 0xFFFFFFFFULL)) ? TRUE_VALUE : FALSE_VALUE;
 }
 RuntimeValue rt_typed_words_u32_set(void) { return TRUE_VALUE; }
 RuntimeValue rt_utf8_count_codepoints(RuntimeValue value) { return rt_string_len(value); }

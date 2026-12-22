@@ -49,6 +49,7 @@ extern int64_t rt_option_float_bits(RV v) __attribute__((weak));
 extern signed char rt_array_extend_i64(RV dst, RV src, int64_t count) __attribute__((weak));
 extern RV rt_bytes_alloc(RV len);
 extern RV rt_array_clear(RV arr);
+extern RV rt_typed_words_u32_push(RV arr, RV raw);
 extern void rt_typed_words_byte_write_trap(void) __attribute__((weak));
 extern void rt_typed_f64_store_type_trap(void) __attribute__((weak));
 extern int64_t rt_value_not_callable(int64_t callee) __attribute__((weak));
@@ -528,6 +529,21 @@ static void slice_case(void)
     want("text slice", (uint64_t)rt_native_eq((RV)rt_slice_text_bytes((int64_t)text("window"), 1, 4, 1), text("ind")) & 0xFF, 1);
 }
 
+/* `list.push(x)` on [u32]: compiled code stores into free capacity itself and
+ * hands the raw x to the runtime only when the array must grow. Decoding that
+ * as a tagged value divided elements 16, 128, 256, ... by eight. */
+static void typed_push_case(void)
+{
+    RV a = rt_array_new(TAG_INT(16));
+    for (uint64_t i = 0; i < 300; i++) rt_typed_words_u32_push(a, (RV)(0x8C28F000u + i));
+    want("typed push length", (uint64_t)rt_len(a), 300);
+    want("typed push first", (uint64_t)rt_index_get(a, TAG_INT(0)), (uint64_t)0x8C28F000u << 3);
+    want("typed push at growth", (uint64_t)rt_index_get(a, TAG_INT(16)), (uint64_t)0x8C28F010u << 3);
+    want("typed push last", (uint64_t)rt_index_get(a, TAG_INT(299)), (uint64_t)0x8C28F12Bu << 3);
+    rt_typed_words_u32_push(a, (RV)0xFFFFFFFFu);
+    want("typed push keeps 32 bits", (uint64_t)rt_index_get(a, TAG_INT(300)), (uint64_t)0xFFFFFFFFu << 3);
+}
+
 static void trap_case(void)
 {
     want("type traps are defined", rt_typed_words_byte_write_trap && rt_typed_f64_store_type_trap
@@ -790,6 +806,7 @@ __attribute__((used)) static void probe_main(void)
     clear_case();
     extend_case();
     trap_case();
+    typed_push_case();
     rc |= report("simpleos_x86_64_array_extend");
     enum_equality_case();
     array_equality_case();
