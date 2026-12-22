@@ -1,0 +1,176 @@
+#!/usr/bin/env simple
+# E1052 fn-method-self-mutation-semantic (Fable ruling 2026-12-14).
+#
+# Bug: doc/08_tracking/bug/fn_method_self_mutation_lane_divergence_2026-12-14.md
+#
+# Compile-time semantic check in the self-hosted compiler for direct stores
+# through `self` (`self.f = v`, `self[i] = v`, `self.inner.f = v`, `self.f += v`)
+# inside a plain `fn` method of a `struct`:
+# - Strict mode (`SafetyChecker.create()` / `SafetyPassSeverity.Deny`): emits E1052 error.
+# - `me` methods on a `struct`: allowed (0 E1052).
+# - Plain `fn` methods on a `class` (reference receiver): allowed (0 E1052).
+# - Local `var copy = self; copy.x = v` and mutator calls (`self.xs.push(1)`): allowed (0 E1052).
+# - Lenient mode (`SafetyChecker.with_lenient_mode()`, `SafetyPassSeverity.Warn` / `Advisory`):
+#   bypasses errors and records a warning so unmigrated corpus tests stay green.
+#
+# NOTE: inline the `parse_full_frontend -> HirLowering -> SafetyChecker` pipeline
+# in each `it` block (same harness rule as `param_mutability_semantic_spec.spl`).
+
+use std.spec
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.semantics.safety_checker.{
+    SafetyChecker, SafetyError,
+    safetychecker_check_module, safetychecker_warnings
+}
+use compiler.driver.driver_safety_severity.{SafetyPassSeverity}
+use compiler.driver.hir_semantic_consumer_v1.{collect_module_safety_receipt_v1}
+use compiler.common.assurance.policy_schema.{AssuranceStrictness}
+use compiler.common.parallel_policy.policy_schema.{ResolvedParallelPolicyV1}
+
+fn count_e1052(items: [SafetyError]) -> i64:
+    var n = 0
+    for e in items:
+        match e:
+            case Other(message, _):
+                if message.starts_with("E1052:"):
+                    n = n + 1
+            case _:
+                pass
+    n
+
+fn first_e1052_message(items: [SafetyError]) -> text:
+    for e in items:
+        match e:
+            case Other(message, _):
+                if message.starts_with("E1052:"):
+                    return message
+            case _:
+                pass
+    ""
+
+fn count_receipt_e1052(lines: [text]) -> i64:
+    var n = 0
+    for line in lines:
+        if line.contains("E1052:"):
+            n = n + 1
+    n
+
+describe "E1052 plain fn struct method self-mutation semantic check":
+    it "emits E1052 in strict mode for self.x = v in a plain fn struct impl method":
+        val src = "struct P:\n" +
+            "    x: i64\n" +
+            "    xs: [i64]\n" +
+            "\n" +
+            "impl P:\n" +
+            "    fn set(v: i64):\n" +
+            "        self.x = v\n"
+        val parsed = parse_full_frontend(src, "testdata/e1052_struct_impl_fn.spl", "e1052_struct_impl_fn", Logger(level: 0))
+        var hir_lowering = HirLowering.with_filename("testdata/e1052_struct_impl_fn.spl")
+        val hir = hir_lowering.lower_module(parsed)
+        val checker = SafetyChecker.create()
+        val errors = safetychecker_check_module(checker, hir)
+        expect(count_e1052(errors)).to_equal(1)
+        val msg = first_e1052_message(errors)
+        expect(msg).to_contain("E1052: cannot modify self in immutable fn method 'set'")
+        expect(msg).to_contain("Use `me` instead of `fn`")
+
+    it "emits E1052 in strict mode for inline struct fn, indexed, nested, and compound stores":
+        val src = "struct Inner:\n" +
+            "    count: i64\n" +
+            "\n" +
+            "struct Table:\n" +
+            "    n: i64\n" +
+            "    rows: [i64]\n" +
+            "    inner: Inner\n" +
+            "    fn inline_set(v: i64):\n" +
+            "        self.n = v\n" +
+            "\n" +
+            "impl Table:\n" +
+            "    fn update_all(i: i64, v: i64):\n" +
+            "        self.rows[i] = v\n" +
+            "        self.inner.count = v\n" +
+            "        self.n += v\n"
+        val parsed = parse_full_frontend(src, "testdata/e1052_struct_shapes.spl", "e1052_struct_shapes", Logger(level: 0))
+        var hir_lowering = HirLowering.with_filename("testdata/e1052_struct_shapes.spl")
+        val hir = hir_lowering.lower_module(parsed)
+        val checker = SafetyChecker.create()
+        val errors = safetychecker_check_module(checker, hir)
+        expect(count_e1052(errors)).to_equal(4)
+
+    it "allows self mutation inside struct me methods, local var copies, and frame-local mutator calls":
+        val src = "struct P:\n" +
+            "    x: i64\n" +
+            "    xs: [i64]\n" +
+            "    me inline_bump():\n" +
+            "        self.x = self.x + 1\n" +
+            "\n" +
+            "impl P:\n" +
+            "    me set(v: i64):\n" +
+            "        self.x = v\n" +
+            "        self.xs[0] = v\n" +
+            "    fn with_x(v: i64) -> P:\n" +
+            "        var copy = self\n" +
+            "        copy.x = v\n" +
+            "        copy\n" +
+            "    fn scratch() -> i64:\n" +
+            "        self.xs.clear()\n" +
+            "        self.xs.push(1)\n" +
+            "        self.xs.len()\n"
+        val parsed = parse_full_frontend(src, "testdata/e1052_me_ok.spl", "e1052_me_ok", Logger(level: 0))
+        var hir_lowering = HirLowering.with_filename("testdata/e1052_me_ok.spl")
+        val hir = hir_lowering.lower_module(parsed)
+        val checker = SafetyChecker.create()
+        val errors = safetychecker_check_module(checker, hir)
+        expect(count_e1052(errors)).to_equal(0)
+
+    it "allows self mutation inside plain fn methods on a class (reference receiver)":
+        val src = "class Box:\n" +
+            "    x: i64\n" +
+            "    xs: [i64]\n" +
+            "    fn set_inline(v: i64):\n" +
+            "        self.x = v\n" +
+            "\n" +
+            "impl Box:\n" +
+            "    fn set_impl(i: i64, v: i64):\n" +
+            "        self.x = v\n" +
+            "        self.xs[i] = v\n"
+        val parsed = parse_full_frontend(src, "testdata/e1052_class_ok.spl", "e1052_class_ok", Logger(level: 0))
+        var hir_lowering = HirLowering.with_filename("testdata/e1052_class_ok.spl")
+        val hir = hir_lowering.lower_module(parsed)
+        val checker = SafetyChecker.create()
+        val errors = safetychecker_check_module(checker, hir)
+        expect(count_e1052(errors)).to_equal(0)
+
+    it "bypasses errors and records an E1052 warning in lenient mode and driver Advisory/Warn severities":
+        val src = "struct P:\n" +
+            "    x: i64\n" +
+            "\n" +
+            "impl P:\n" +
+            "    fn set(v: i64):\n" +
+            "        self.x = v\n"
+        val parsed = parse_full_frontend(src, "testdata/e1052_lenient.spl", "e1052_lenient", Logger(level: 0))
+        var hir_lowering = HirLowering.with_filename("testdata/e1052_lenient.spl")
+        val hir = hir_lowering.lower_module(parsed)
+
+        val lenient_checker = SafetyChecker.with_lenient_mode()
+        val lenient_errors = safetychecker_check_module(lenient_checker, hir)
+        val lenient_warnings = safetychecker_warnings(lenient_checker)
+        expect(count_e1052(lenient_errors)).to_equal(0)
+        expect(count_e1052(lenient_warnings)).to_equal(1)
+        expect(first_e1052_message(lenient_warnings)).to_contain("E1052: cannot modify self in immutable fn method 'set'")
+
+        val parallel = ResolvedParallelPolicyV1.for_assurance(AssuranceStrictness.Moderate)
+        val advisory = collect_module_safety_receipt_v1("e1052_lenient", hir, SafetyPassSeverity.Advisory, parallel)
+        expect(count_receipt_e1052(advisory.errors)).to_equal(0)
+        expect(count_receipt_e1052(advisory.warnings)).to_equal(0)
+        expect(count_receipt_e1052(advisory.messages)).to_equal(1)
+
+        val warn = collect_module_safety_receipt_v1("e1052_lenient", hir, SafetyPassSeverity.Warn, parallel)
+        expect(count_receipt_e1052(warn.errors)).to_equal(0)
+        expect(count_receipt_e1052(warn.warnings)).to_equal(1)
+
+        val deny = collect_module_safety_receipt_v1("e1052_lenient", hir, SafetyPassSeverity.Deny, parallel)
+        expect(count_receipt_e1052(deny.errors)).to_equal(1)
