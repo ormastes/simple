@@ -243,4 +243,5 @@ is in no ELF segment. The BSDs cannot tell and take the word as given. `done` is
 release/acquire and `joined` is swapped: keep any new field of `RtThreadData`
 either atomic or written before the handle is published. Reach it only through
 `spl_thread_data_acquire`, which holds a reference: another thread may free the handle
-during a join.
+during a join. The Rust twins are `native_callable` and `thread_of` in `executor.rs`;
+isolated and limited threads share one table there.

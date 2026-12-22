@@ -1,6 +1,6 @@
 # Data race on the isolated-thread done flag
 
-Status: fix implemented, verification pending (P3). C owner only. Linux aarch64, clang 23.1.8, 2026-12-22.
+Status: fix implemented in both owners, verification pending (P3). Linux aarch64, clang 23.1.8, 2026-12-22.
 
 ThreadSanitizer on `rt_thread_owner_contract_selfcheck` (exit 66):
 
@@ -54,7 +54,20 @@ other threads start. Before: ASan reports heap-use-after-free in `rt_thread_join
 without a sanitizer a new thread gets the handle still in use. After: no report.
 
 A caller that arrives after the winner has freed the handle gets 0, not nil, as for any
-dead handle. The Rust owner still frees its handle under a running join.
+dead handle.
+
+## Rust owner (`f16d6ae257dd35526b63b8288c4399e362ddff2e`)
+
+The Rust owner had no race on `done`, but its handle was the address of a box, so a free
+during a join, a second free or any use of a stale handle touched freed memory. Handles
+are now thread ids that are never reused, looked up in a table; each call holds a
+reference to the entry. Limited threads share the table, because callers join them with
+`rt_thread_join`. `rt_thread_is_done` now answers 0 while another thread joins a worker
+that still runs, as in C; it used to answer 1.
+
+`executor_handle_tests.rs`: the old code failed both tests it can build (2 of 2), by a
+signal or because a stale handle named a new thread; 3 of 3 pass now. A dead handle
+joins as nil in Rust and as 0 in C.
 
 **Evidence** (Linux aarch64, clang 23.1.8; `rt_thread_owner_contract_selfcheck`):
 

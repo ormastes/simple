@@ -1,6 +1,6 @@
 # An integer in the closure slot is jumped to
 
-Status: C owner fixed, verification pending; Rust owner open (P3). Linux aarch64, 2026-12-22.
+Status: both owners fixed, verification pending (P3). Linux aarch64, 2026-12-22.
 
 `rt_thread_spawn_isolated_with_args(1000003 << 3, 8, 8)` kills the process with
 SIGBUS (signal 7). Both owners do it: `spl_worker_callable`
@@ -70,14 +70,22 @@ are remembered while they stay readable. Spawn from a record, best of 200, in us
 The first spawn from each JIT page still walks the maps. A page that was unmapped and
 then reused for data passes as code until its table entry is replaced.
 
-**Rust owner, not changed here.** `native_callable` still jumps to an unaligned
-payload, `native_words_readable` answers "unknown" off Windows, and a record's entry is
-only compared with 4096. So for these words C returns 0 and Rust crashes.
+## Rust owner fix (`f79fa1a4e8adbe1b86be4d24fdd91850d9c56379`)
+
+`native_callable` (`executor.rs`) now applies the same rule with the same probes, for
+all four spawn forms, the limited ones included. On the new
+`executor_callable_tests.rs` the old code died of SIGBUS or SIGSEGV in 3 of 3 tests;
+now 3 of 3 pass. They cover integers, data addresses, records of either, heap handles
+that are not closures, generated code and its neighbouring pages, and real workers
+while `/proc/self/maps` cannot be opened.
+
+Unlike C it does not remember code pages, so every spawn of generated code that is not
+a registered closure walks `/proc/self/maps`. JIT closures are registered and never do.
 
 **Same defect in the pool.** Fixed separately with the same check, now shared as
 `spl_native_callable_shape`: [pool_submit_integer_callable_crash_2026-12-22](pool_submit_integer_callable_crash_2026-12-22.md).
 
-**Not verified:** Windows was compiled against llvm-mingw headers (x86_64 and aarch64)
+**Not verified:** the Rust Darwin and Windows branches were not compiled. For C, Windows was compiled against llvm-mingw headers (x86_64 and aarch64)
 but not run. The Darwin branch was only read, there is no SDK here; on
 arm64e a signed code pointer would probably be refused, because only the top byte is
 stripped before the lookup. FreeBSD was
