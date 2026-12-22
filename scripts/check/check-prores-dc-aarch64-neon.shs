@@ -1,0 +1,29 @@
+#!/bin/sh
+# Execute the Simple provider on physical Linux AArch64 ASIMD hardware.
+set -eu
+test "$(uname -s)/$(uname -m)" = Linux/aarch64
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+compiler=${SIMPLE_BIN:-bin/simple}
+SIMPLE_NO_STUB_FALLBACK=1 "$compiler" native-build --emit-object \
+    --target aarch64-unknown-linux-gnu --source test/fixtures/compiler/prores_neon \
+    --source src/lib/nogc_sync_mut/video/aarch64 --entry-closure \
+    --entry test/fixtures/compiler/prores_neon/main.spl --output "$out/probe.o"
+cat >"$out/launch.c" <<'C'
+#include <asm/hwcap.h>
+#include <sys/auxv.h>
+extern long __simple_main(void);
+int main(void) {
+    if (!(getauxval(AT_HWCAP) & HWCAP_ASIMD)) return 2;
+    return (int)__simple_main();
+}
+C
+"${CC:-cc}" "$out/launch.c" "$out/probe.o" -o "$out/probe"
+"$out/probe"
+echo "PASS ProRes NEON executed 65536 packed vectors on Linux AArch64 ASIMD"
+SIMPLE_NO_STUB_FALLBACK=1 "$compiler" native-build \
+    --target aarch64-unknown-linux-gnu --source test/fixtures/compiler/prores_neon_batch \
+    --source src/lib --entry-closure --entry test/fixtures/compiler/prores_neon_batch/main.spl \
+    --output "$out/batch"
+"$out/batch"
+echo "PASS ProRes NEON checked batch, FFmpeg vectors, tail and range rejection"

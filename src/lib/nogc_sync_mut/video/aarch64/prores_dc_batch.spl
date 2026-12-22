@@ -1,0 +1,27 @@
+use std.common.media.core.{CodecError}
+use std.nogc_sync_mut.video.aarch64.prores_dc_neon.{prores_dc_neon_four}
+
+# Input is already inverse-quantized DC, one coefficient per proven DC-only
+# block. Callers select this provider on native AArch64 with ASIMD.
+@allow(primitive_api) # Four signed transform inputs produce four 10-bit sample codes.
+pub fn prores_reconstruct_weighted_dc_neon(weighted: [i64]) -> Result<[i64], CodecError>:
+    var samples: [i64] = []
+    var start: i64 = 0
+    while start < weighted.len():
+        var packed: i64 = 0
+        var count: i64 = 0
+        while count < 4 and count < weighted.len() - start:
+            val dc = weighted[start + count]
+            if dc < -32768 or dc > 32767:
+                return Err(CodecError.UnsupportedProfile("ProRes weighted DC exceeds signed 16 bits"))
+            packed = packed | ((dc & 65535) << (16 * count))
+            count = count + 1
+        val result = prores_dc_neon_four(packed)
+        if result < 0:
+            return Err(CodecError.UnsupportedProfile("AArch64 ProRes NEON unavailable"))
+        var lane: i64 = 0
+        while lane < count:
+            samples.push((result >> (16 * lane)) & 65535)
+            lane = lane + 1
+        start = start + count
+    Ok(samples)
