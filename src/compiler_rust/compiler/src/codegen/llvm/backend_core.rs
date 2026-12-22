@@ -631,6 +631,17 @@ impl LlvmBackend {
 
     #[cfg(feature = "llvm")]
     pub(in crate::codegen::llvm) fn declare_globals(&self, module_ir: &MirModule) {
+        // HIR records an f32 initializer as f32 bits in the low half. A word of
+        // this backend carries an f32 as the bits of its f64 value (see
+        // `coerce_value_to_type`), so raw f32 bits read back as 0.0.
+        // doc/08_tracking/bug/float_slot_assign_width_mismatch_2026-12-22.md
+        let global_init_word = |ty: crate::hir::TypeId, raw: i64| -> u64 {
+            if ty == crate::hir::TypeId::F32 {
+                f64::from(f32::from_bits(raw as u32)).to_bits()
+            } else {
+                raw as u64
+            }
+        };
         let m = self.module.borrow();
         let Some(m) = m.as_ref() else {
             return;
@@ -663,7 +674,7 @@ impl LlvmBackend {
             false
         };
 
-        for (name, _ty, is_mutable) in &module_ir.globals {
+        for (name, ty, is_mutable) in &module_ir.globals {
             // Extern/runtime functions are modeled as globals in MIR so GlobalLoad
             // can treat them as values, but they must not become LLVM data globals.
             // A same-named data global makes later call lowering add suffixed
@@ -690,7 +701,7 @@ impl LlvmBackend {
                 let init = module_ir
                     .global_init_values
                     .get(name)
-                    .map(|v| rv_type.const_int(*v as u64, true))
+                    .map(|v| rv_type.const_int(global_init_word(*ty, *v), true))
                     .unwrap_or_else(|| rv_type.const_zero());
                 global.set_initializer(&init);
                 global.set_linkage(inkwell::module::Linkage::External);
@@ -715,9 +726,9 @@ impl LlvmBackend {
                             }
                         }
                     }
-                    let (name, is_store) = match inst {
-                        crate::mir::MirInst::GlobalLoad { global_name, .. } => (global_name, false),
-                        crate::mir::MirInst::GlobalStore { global_name, .. } => (global_name, true),
+                    let (name, ty, is_store) = match inst {
+                        crate::mir::MirInst::GlobalLoad { global_name, ty, .. } => (global_name, *ty, false),
+                        crate::mir::MirInst::GlobalStore { global_name, ty, .. } => (global_name, *ty, true),
                         _ => continue,
                     };
                     if module_ir.extern_fn_names.contains(name) {
@@ -736,7 +747,7 @@ impl LlvmBackend {
                     let global = m.add_global(rv_type, None, name);
                     global.set_constant(!is_store);
                     if let Some(value) = local_init {
-                        global.set_initializer(&rv_type.const_int(*value as u64, true));
+                        global.set_initializer(&rv_type.const_int(global_init_word(ty, *value), true));
                     }
                     global.set_linkage(inkwell::module::Linkage::External);
                 }
@@ -2120,6 +2131,26 @@ mod tests {
                 "{entry} link status mismatch: {}",
                 String::from_utf8_lossy(&link.stderr)
             );
+        }
+    }
+
+    /// float_slot_assign_width_mismatch_2026-12-22: HIR records an f32 global's
+    /// initializer as f32 bits; this backend reads the slot as f64 bits.
+    #[test]
+    fn f32_global_initializer_is_stored_as_its_f64_word() {
+        let mut backend = LlvmBackend::new(Target::new(TargetArch::X86_64, TargetOS::Linux)).unwrap();
+        backend.create_module("f32_global").unwrap();
+        let mut mir = MirModule::new();
+        for (name, ty, bits) in [("G", TypeId::F32, 1.5f32.to_bits() as i64), ("D", TypeId::F64, 2.5f64.to_bits() as i64)] {
+            mir.globals.push((name.to_string(), ty, true));
+            mir.local_globals.insert(name.to_string());
+            mir.global_init_values.insert(name.to_string(), bits);
+        }
+        backend.declare_globals(&mir);
+        let ir = backend.get_ir().unwrap();
+        for (name, value) in [("G", 1.5f64), ("D", 2.5f64)] {
+            let want = format!("@{name} = global i64 {}", value.to_bits() as i64);
+            assert!(ir.contains(&want), "missing `{want}` in {ir}");
         }
     }
 

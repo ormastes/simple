@@ -118,6 +118,7 @@ fn jit_loop_over_erased_float_and_optional_float_does_not_leak_heap_floats() {
     jit.compile_module(&mir_module).expect("JIT compile");
 
     let live_before = rt_heap_live_count_by_kind(HeapObjectType::Float as i64);
+    let enums_before = rt_heap_live_count_by_kind(HeapObjectType::Enum as i64);
     let result = unsafe { jit.call_i64_void("main").expect("run") };
     let live_after = rt_heap_live_count_by_kind(HeapObjectType::Float as i64);
 
@@ -127,6 +128,10 @@ fn jit_loop_over_erased_float_and_optional_float_does_not_leak_heap_floats() {
         "expected O(1) live HeapFloats across 80000 erased calls, delta={}",
         live_after - live_before
     );
+    // `opt_some` crosses the call as `Option::Some(HeapFloat)`; the wrapper is
+    // the caller's temporary too. The None carrier (`opt_none`) is not covered.
+    let enums = rt_heap_live_count_by_kind(HeapObjectType::Enum as i64) - enums_before;
+    assert!(enums <= 20100, "Option::Some wrappers leaked: delta={enums}");
 }
 
 const REPLACED_ADD: &str = r#"fn rt_any_add(x: any, y: any) -> any:
