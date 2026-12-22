@@ -350,3 +350,18 @@ Evidence, binary identity and exact remaining SSpecs are recorded in
 This supplements JIT evidence only: the separate root record remains pending
 its previously outstanding LLVM AOT and broader verification. No status or
 claim change to this root record.
+
+## 2026-12-22 Wave O1 — `mir_interpreter.rs` and `llvm/emitter.rs` fixed; held at `verification_pending`
+
+- **Branch:** `work/rel100-carbon-wave-o1-rust-box-int-wide-20261222` (base `e884b5cb2911625f48d82396a800d86e74ad9ae2`)
+- **Rebuilt seed:** `sha256:b971462491a23d668f82529274bed61f1fa738cad10d7ef8bcfbb326270668d5`
+- **Evidence:** `doc/08_tracking/evidence/wave_o1_rust_box_int_wide_2026-12-22.md`
+- Fixed `src/compiler_rust/compiler/src/codegen/mir_interpreter.rs` (`emit_box_int` / `emit_unbox_int`) to delegate to `RuntimeValue::from_int` and `RuntimeValue::from_raw(...).as_int()`, with new unit test `box_unbox_int_wide_roundtrip` in `interpreter_tests.rs`.
+- Fixed `src/compiler_rust/compiler/src/codegen/llvm/emitter.rs` (`emit_box_int`) to call `rt_value_int` for 64-bit runtime ints, matching `functions.rs` and `emit_unbox_int` (note: `LlvmEmitter` is constructed directly in `codegen/llvm/functions.rs:4433`).
+- Verified:
+  - `cargo test --release -p simple-runtime --test boxed_int_wide_roundtrip` -> `7 passed; 0 failed` (`RC=0`)
+  - `cargo test -p simple-compiler --lib codegen::codegen_shared_tests::interpreter_tests` -> `40 passed; 0 failed` (`RC=0`)
+  - `cargo check -p simple-compiler --features llvm` against LLVM 23.1.0 -> `RC=0` (zero `emitter.rs` warnings)
+  - `wide_int_box_roundtrip_class_spec.spl` -> `3/3 PASS` (`RC=0`) on rebuilt seed
+  - `wide_int_boundary_class_spec.spl` -> `3/3 PASS` (`RC=0`) on rebuilt seed
+- **Status:** remains `verification_pending`. Blocker narrowed strictly to end-to-end LLVM AOT execution (static LLVM link exceeds conservative 8 GiB seed-lane scope) and auditing `src/compiler_rust/compiler/src/codegen/llvm/backend_core.rs:1114` (global-array-init `<< 3`).
