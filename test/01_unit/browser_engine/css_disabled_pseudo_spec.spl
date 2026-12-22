@@ -1,0 +1,88 @@
+"""
+## Purpose and audience
+Which elements `:disabled` matches. Readers: maintainers of selector matching.
+Every expected list was read from Chromium 156 (`Element.matches`) on the
+same markup.
+## Compatibility and limitations
+`:enabled` is not supported and still matches nothing.
+"""
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_core_selectors.spl
+use std.spec
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{
+    build_child_index, build_selector_context, parse_html
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core_selectors.{
+    parse_selector_group, selector_group_matches_node_parsed,
+    selector_group_matches_node_parts, selector_group_parts, simple_match
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core.{
+    simple_web_layout_debug_style_by_id
+}
+
+val DP_CONTROLS =
+    "<button id=b>b</button><button id=bd disabled>d</button>" +
+    "<button id=bu DISABLED=''>u</button>" +
+    "<input id=t><input id=ih type=hidden disabled>" +
+    "<input id=cd type=checkbox data-disabled=1><input id=ar aria-disabled=true>" +
+    "<div id=dd disabled>div</div><a id=ad disabled href='#x'>a</a>" +
+    "<textarea id=ta disabled></textarea>" +
+    "<select id=se><option id=op1>a</option><option id=op2 disabled>b</option>" +
+    "<optgroup id=og disabled label=g><option id=op3>c</option></optgroup></select>" +
+    "<select id=sd disabled><option id=op4>a</option></select>"
+
+val DP_FIELDSET =
+    "<fieldset id=fs disabled><legend id=lg><input id=fl></legend>" +
+    "<legend id=lg2><input id=fl2></legend><p><input id=fi></p>" +
+    "<label id=la>x</label><a id=fa href='#'>z</a>" +
+    "<fieldset id=fsi><legend><input id=fn></legend></fieldset></fieldset>" +
+    "<fieldset id=fe><input id=fo></fieldset>"
+
+# Ids of the elements that match, by both matcher paths; a disagreement is
+# reported instead of a list.
+fn dp_ids(body: text, selector: text) -> text:
+    val nodes = parse_html("<html><body>" + body + "</body></html>")
+    val ctx = build_selector_context(nodes, build_child_index(nodes))
+    val parts = selector_group_parts(selector)
+    val parsed = parse_selector_group(parts)
+    var out: [text] = []
+    var i: i32 = 0
+    while i < nodes.len() as i32:
+        val by_text = selector_group_matches_node_parts(nodes, ctx, i, parts)
+        if by_text != selector_group_matches_node_parsed(nodes, ctx, i, parsed):
+            return "PATHS DISAGREE at node {i}"
+        if by_text and nodes[i].id_attr != "":
+            out.push(nodes[i].id_attr)
+        i = i + 1
+    out.join(" ")
+
+describe ":disabled":
+    it "matches a control with the attribute, and only controls":
+        expect(dp_ids(DP_CONTROLS, ":disabled")).to_equal("bd bu ih ta op2 og op3 sd")
+
+    it "matches the controls of a disabled fieldset except in its first legend":
+        expect(dp_ids(DP_FIELDSET, ":disabled")).to_equal("fs fl2 fi fsi fn")
+
+    it "works inside :not(), :is(), :where() and :has()":
+        expect(dp_ids(DP_CONTROLS, "button:not(:disabled)")).to_equal("b")
+        expect(dp_ids(DP_FIELDSET, "input:not(:disabled)")).to_equal("fl fo")
+        expect(dp_ids(DP_CONTROLS, "button:is(:disabled)")).to_equal("bd bu")
+        expect(dp_ids(DP_FIELDSET, "input:where(:disabled, .none)")).to_equal("fl2 fi fn")
+        expect(dp_ids(DP_FIELDSET, "p:has(:disabled) > input")).to_equal("fi")
+
+    it "works on an ancestor and on a sibling":
+        expect(dp_ids(DP_FIELDSET, "fieldset:disabled input")).to_equal("fl fl2 fi fn")
+        expect(dp_ids(DP_CONTROLS, "#bd:disabled + button")).to_equal("bu")
+
+    it "without a document context uses the element's own attribute":
+        expect(simple_match("button:disabled", "button", "", [], "", "disabled")).to_equal(true)
+        expect(simple_match("button:disabled", "button", "", [], "", "")).to_equal(false)
+        expect(simple_match("button:not(:disabled)", "button", "", [], "", "disabled")).to_equal(false)
+        expect(simple_match("div:disabled", "div", "", [], "", "disabled")).to_equal(false)
+
+    it "leaves :enabled unsupported":
+        expect(dp_ids(DP_CONTROLS, ":enabled")).to_equal("")
+
+    it "reaches the computed style":
+        val page = "<html><head><style>button\{width:10px} button:disabled\{width:33px}</style></head><body>" + DP_CONTROLS + "</body></html>"
+        expect(simple_web_layout_debug_style_by_id(page, "bd", "width")).to_equal("33")
+        expect(simple_web_layout_debug_style_by_id(page, "b", "width")).to_equal("10")
