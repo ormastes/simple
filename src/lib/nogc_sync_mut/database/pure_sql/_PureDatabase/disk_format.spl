@@ -1,0 +1,575 @@
+# Durable form of a PureDatabase: the image, and the write-ahead log of
+# transactions committed since that image.
+#
+# Image (v3): magic, payload length, payload SHA-256, then one record per line:
+#   table | schema | constraints | index | fts | row
+# `constraints` and `index` records appear only for tables that have any.
+#
+# Log: `#puredb-wal-v2|<image sha256>|<sha256 of what precedes it>`, then one
+# `TX|<length>|<sha256>|<operations>` line per transaction. The header's own
+# checksum separates a damaged log, which must not be opened, from one left
+# behind by a crash between publishing a new image and removing the old log,
+# whose transactions the image already contains.
+use std.database.sql.types.{DbValue}
+use std.common.crypto.sha256.{sha256_text}
+use nogc_sync_mut.database.pure_sql.schema.{PureColumnTypeV1, _pure_column_type_v1_from_tag}
+use nogc_sync_mut.database.pure_sql._PureDatabase.cell_values.*
+use nogc_sync_mut.database.pure_sql._PureDatabase.table_store.*
+use nogc_sync_mut.database.pure_sql._PureDatabase.row_value_helpers.{
+    _find_idx, _split_csv, _serialize_row_v2, _deserialize_row_v2, _deserialize_row,
+    _pdb_v2_escape, _pdb_v2_unescape, _pdb_escape_fast, _pdb_unescape_fast,
+    _pdb_v2_decimal_length, _pdb_v3_row_encoding_is_canonical
+}
+
+# Version 1 headers had no checksum. Its reader takes any header it cannot match
+# for a leftover and drops the log, so new logs must not carry its magic.
+val _WAL_MAGIC: text = "#puredb-wal-v2|"
+val _WAL_MAGIC_V1: text = "#puredb-wal-v1|"
+
+# ── Image ────────────────────────────────────────────────────────────────
+
+fn _encode_cells(cells: [DbValue]) -> text:
+    _pdb_escape_fast(_serialize_row_v2(cells))
+
+fn _texts(values: [text]) -> [DbValue]:
+    var out: [DbValue] = []
+    for value in values: out.push(DbValue.Text(value: value))
+    out
+
+fn _image_of(store: _PureStore, with_rows: bool) -> text:
+    var lines: [text] = []
+    for table in store.tables:
+        val owner = "|" + _encode_cells([DbValue.Text(value: table.name)]) + "|"
+        lines.push("table" + owner + _encode_cells(_texts(table.cols)))
+        var schema: [DbValue] = [DbValue.Text(value: "legacy-unknown")]
+        if table.schema_known:
+            schema = [DbValue.Text(value: "known-v1"), DbValue.Integer(value: table.pk_ci as i64)]
+            for declared in table.types: schema.push(DbValue.Text(value: declared.canonical_tag()))
+        lines.push("schema" + owner + _encode_cells(schema))
+        if _has_constraints(table):
+            lines.push("constraints" + owner + _encode_cells(_constraint_cells(table)))
+        for index in table.indexes:
+            if index.origin != _INDEX_HELPER and not _is_pk_index(table, index):
+                var cells = _texts([index.name])
+                cells.push(DbValue.Integer(value: if index.unique: 1 else: 0))
+                cells.push(DbValue.Integer(value: index.origin as i64))
+                for ci in index.columns: cells.push(DbValue.Text(value: table.cols[ci]))
+                lines.push("index" + owner + _encode_cells(cells))
+        var searched: [text] = []
+        for name in table.fts_columns:
+            if _find_idx(table.cols, name) >= 0 and not searched.contains(name): searched.push(name)
+        if searched.len() > 0:
+            lines.push("fts" + owner + _encode_cells(_texts(searched)))
+        if not with_rows:
+            continue
+        val row_prefix = "row" + owner
+        for pos in 0..table.rows.len():
+            if table.live[pos]: lines.push(row_prefix + _encode_cells(table.rows[pos]))
+    val payload = lines.join("\n")
+    "simple-pure-db-v3\n" + payload.byte_len().to_text() + "\n" + sha256_text(payload) + "\n" + payload
+
+# "" when the schema, written as an image, loads again; else what is wrong.
+fn _schema_problem(store: _PureStore) -> text:
+    match _image_load(_store_new(), _image_of(store, false)):
+        Ok(_): ""
+        Err(problem): problem
+
+# The index every primary key has; implied by the schema record.
+fn _is_pk_index(table: _PureTable, index: _PureIndex) -> bool:
+    index.origin == _INDEX_CONSTRAINT and index.columns.len() == 1 and index.columns[0] == table.pk_ci
+
+fn _has_constraints(table: _PureTable) -> bool:
+    if table.autoincrement:
+        return true
+    for ci in 0..table.cols.len():
+        if table.not_null[ci] or table.has_default[ci]:
+            return true
+    false
+
+# AUTOINCREMENT flag, highest id ever used, then flags and default per column.
+fn _constraint_cells(table: _PureTable) -> [DbValue]:
+    var cells: [DbValue] = [
+        DbValue.Integer(value: if table.autoincrement: 1 else: 0),
+        DbValue.Integer(value: if table.autoincrement: table.top_rowid else: 0)
+    ]
+    for ci in 0..table.cols.len():
+        cells.push(DbValue.Integer(value: (if table.not_null[ci]: 1 else: 0) + (if table.has_default[ci]: 2 else: 0)))
+        cells.push(table.defaults[ci])
+    cells
+
+fn _cell_as_text(cell: DbValue) -> text?:
+    match cell:
+        DbValue.Text(value): Some(value)
+        _: None
+
+fn _cell_as_integer(cell: DbValue) -> i64?:
+    match cell:
+        DbValue.Integer(value): Some(value)
+        _: None
+
+# Cells of a metadata record, which must be spelled exactly as written.
+fn _decode_cells(payload: text) -> [DbValue]?:
+    if val Some(cells) = _deserialize_row_v2(payload):
+        if _serialize_row_v2(cells) == payload:
+            return Some(cells)
+    None
+
+fn _decode_names(cells: [DbValue], from: i64) -> [text]?:
+    var names: [text] = []
+    var i = from
+    while i < cells.len():
+        if val Some(name) = _cell_as_text(cells[i]):
+            if name == "" or _find_idx(names, name) >= 0:
+                return None
+            names.push(name)
+        else:
+            return None
+        i = i + 1
+    Some(names)
+
+# Fills `store` from a complete image; Err leaves it unusable.
+fn _image_load(store: _PureStore, content: text) -> Result<bool, text>:
+    val lines = content.split("\n")
+    val format = lines[0]
+    val v3 = format == "simple-pure-db-v3"
+    val framed = v3 or format == "simple-pure-db-v2"
+    var i: i64 = 1
+    if framed:
+        if lines.len() < 4:
+            return Err("truncated pure database envelope")
+        val header_length = format.byte_len() + lines[1].byte_len() + lines[2].byte_len() + 3
+        val payload = content.slice(header_length, content.byte_len())
+        val declared = _pdb_v2_decimal_length(lines[1])
+        if declared.is_none():
+            return Err("invalid pure database payload length")
+        if payload.byte_len() != declared.unwrap() as i64 or sha256_text(payload) != lines[2]:
+            return Err("truncated or corrupt pure database payload")
+        i = 3
+    elif format != "simple-pure-db-v1":
+        return Err("unsupported pure database format")
+    var described: Dict<text, bool> = {}
+    # Rows of one table share the text of their owner field.
+    var owner_field = ""
+    var owner = ""
+    while i < lines.len():
+        val line = if framed: lines[i] else: lines[i].trim()
+        i = i + 1
+        if line == "":
+            continue
+        val parts = line.split("|")
+        if parts.len() != 3:
+            return Err("malformed pure database record")
+        val kind = parts[0]
+        var payload = parts[2]
+        if parts[1] != owner_field or owner == "":
+            owner_field = parts[1]
+            owner = owner_field
+            if framed:
+                val decoded = _pdb_v2_unescape(owner_field)
+                if decoded.is_none():
+                    return Err("invalid pure database record escape")
+                owner = decoded.unwrap()
+            if v3:
+                if _pdb_v2_escape(owner) != owner_field:
+                    return Err("noncanonical pure database v3 record escape")
+                val cells = _decode_cells(owner)
+                if cells.is_none() or cells.unwrap().len() != 1:
+                    return Err("invalid pure database v3 table owner")
+                val name = _cell_as_text(cells.unwrap()[0])
+                if name.is_none():
+                    return Err("non-text pure database v3 table owner")
+                owner = name.unwrap()
+        if framed:
+            val decoded = _pdb_unescape_fast(payload)
+            if decoded.is_none():
+                return Err("invalid pure database record escape")
+            if v3 and _pdb_escape_fast(decoded.unwrap()) != payload:
+                return Err("noncanonical pure database v3 record escape")
+            payload = decoded.unwrap()
+        if kind == "table":
+            if owner == "" or store.by_name.has(owner):
+                return Err("duplicate or empty pure database table")
+            var cols: [text] = []
+            if v3:
+                val cells = _decode_cells(payload)
+                val names = if cells.is_some(): _decode_names(cells.unwrap(), 0) else: None
+                if names.is_none():
+                    return Err("invalid pure database v3 column metadata")
+                cols = names.unwrap()
+            else:
+                cols = _split_csv(payload)
+            if cols.len() == 0:
+                return Err("pure database table has no columns")
+            _load_table(store, _table_new(owner, cols, [], false, -1))
+            continue
+        if not store.by_name.has(owner):
+            return Err("pure database record references unknown table")
+        val at = store.by_name[owner]
+        val table = store.tables[at]
+        if v3 and kind != "schema" and not described.has(owner):
+            return Err("pure database v3 schema must precede table data")
+        if kind == "row":
+            if v3 and not _pdb_v3_row_encoding_is_canonical(payload):
+                return Err("noncanonical pure database v3 row")
+            var row: [DbValue] = []
+            if framed:
+                val decoded = _deserialize_row_v2(payload)
+                if decoded.is_none():
+                    return Err("invalid pure database framed row")
+                row = decoded.unwrap()
+            else:
+                row = _deserialize_row(payload)
+            if row.len() != table.cols.len():
+                return Err("pure database row arity mismatch")
+            _load_row(store, table, row)
+        elif kind == "schema" and v3:
+            if described.has(owner):
+                return Err("duplicate pure database schema record")
+            val problem = _load_schema(store, at, payload)
+            if problem != "":
+                return Err(problem)
+            described[owner] = true
+        elif kind == "constraints" and v3:
+            if not _load_constraints(table, payload):
+                return Err("invalid pure database v3 constraint metadata")
+        elif kind == "index" and v3:
+            if not _load_index(store, table, payload):
+                return Err("invalid pure database v3 index metadata")
+        elif kind == "fts":
+            if v3:
+                val cells = _decode_cells(payload)
+                val names = if cells.is_some(): _decode_names(cells.unwrap(), 0) else: None
+                if names.is_none():
+                    return Err("invalid pure database v3 FTS metadata")
+                for name in names.unwrap():
+                    if _find_idx(table.cols, name) < 0:
+                        return Err("invalid pure database v3 FTS column")
+                table.fts_columns = names.unwrap()
+            else:
+                table.fts_columns = _split_csv(payload)
+        else:
+            return Err("unknown pure database record kind")
+    if v3:
+        for table in store.tables:
+            if not described.has(table.name):
+                return Err("missing pure database v3 schema record")
+    _undo_forget(store)
+    Ok(true)
+
+fn _load_table(store: _PureStore, table: _PureTable):
+    store.by_name[table.name] = store.tables.len() as i32
+    store.tables.push(table)
+
+fn _undo_forget(store: _PureStore):
+    store.undo = []
+
+# Files written before column types were applied may hold a number in a TEXT
+# column (and the reverse); loading converts it like any other write.
+fn _load_row(store: _PureStore, table: _PureTable, given: [DbValue]):
+    var row = given
+    for ci in 0..row.len():
+        row[ci] = _cell_apply(table.affinity[ci], row[ci])
+    _row_append(store, table, row)
+    if store.undo.len() >= 1024:
+        store.undo = []
+
+fn _load_schema(store: _PureStore, at: i32, payload: text) -> text:
+    val decoded = _decode_cells(payload)
+    if decoded.is_none():
+        return "invalid pure database v3 schema metadata"
+    val cells = decoded.unwrap()
+    val table = store.tables[at]
+    val marker = if cells.len() > 0: _cell_as_text(cells[0]) ?? "" else: ""
+    if cells.len() == 1 and marker == "legacy-unknown":
+        return ""
+    if marker != "known-v1":
+        return "unknown pure database v3 schema marker"
+    if cells.len() != table.cols.len() + 2:
+        return "pure database v3 schema type count mismatch"
+    val pk = _cell_as_integer(cells[1]) ?? -2
+    if pk < -1 or pk >= table.cols.len():
+        return "invalid pure database v3 primary-key index"
+    var types: [PureColumnTypeV1] = []
+    for ci in 0..table.cols.len():
+        val declared = _pure_column_type_v1_from_tag(_cell_as_text(cells[ci + 2]) ?? "")
+        if declared.is_none():
+            return "unknown pure database v3 column type"
+        types.push(declared.unwrap())
+    store.tables[at] = _table_new(table.name, table.cols, types, true, pk as i32)
+    ""
+
+fn _load_constraints(table: _PureTable, payload: text) -> bool:
+    val decoded = _decode_cells(payload)
+    if decoded.is_none():
+        return false
+    val cells = decoded.unwrap()
+    if cells.len() != 2 + 2 * table.cols.len() or table.rows.len() > 0:
+        return false
+    val autoincrement = _cell_as_integer(cells[0]) ?? -1
+    val top = _cell_as_integer(cells[1]) ?? -1
+    if autoincrement < 0 or autoincrement > 1 or (autoincrement == 1 and not table.rowid_pk):
+        return false
+    table.autoincrement = autoincrement == 1
+    table.top_rowid = top
+    for ci in 0..table.cols.len():
+        val flags = _cell_as_integer(cells[2 + 2 * ci]) ?? -1
+        if flags < 0 or flags > 3:
+            return false
+        table.not_null[ci] = flags % 2 == 1
+        table.has_default[ci] = flags >= 2
+        table.defaults[ci] = cells[3 + 2 * ci]
+    true
+
+fn _load_index(store: _PureStore, table: _PureTable, payload: text) -> bool:
+    val decoded = _decode_cells(payload)
+    if decoded.is_none():
+        return false
+    val cells = decoded.unwrap()
+    if cells.len() < 4:
+        return false
+    val name = _cell_as_text(cells[0])
+    val unique = _cell_as_integer(cells[1]) ?? -1
+    val origin = _cell_as_integer(cells[2]) ?? -1
+    val names = _decode_names(cells, 3)
+    if name.is_none() or names.is_none() or unique < 0 or unique > 1:
+        return false
+    if origin != _INDEX_DECLARED as i64 and origin != _INDEX_CONSTRAINT as i64:
+        return false
+    if origin == _INDEX_DECLARED as i64 and _store_find_index(store, name.unwrap()).0 >= 0:
+        return false
+    var columns: [i32] = []
+    for column in names.unwrap():
+        val ci = _find_idx(table.cols, column)
+        if ci < 0:
+            return false
+        columns.push(ci)
+    table.indexes.push(_index_new(name.unwrap(), columns, unique == 1, origin as i32))
+    true
+
+# ── Write-ahead log ──────────────────────────────────────────────────────
+# P|table|row        append a row
+# X|table|pos|row    replace the row at a position
+# Y|table|pos        delete the row at a position
+# U, R and D address a row by primary key; only older logs contain them.
+
+fn _wal_header(image_sha: text) -> text:
+    val identity = _WAL_MAGIC + image_sha
+    identity + "|" + sha256_text(identity) + "\n"
+
+val _WAL_CURRENT: i32 = 0
+val _WAL_STALE: i32 = 1
+val _WAL_DAMAGED: i32 = 2
+# Line that takes back the transaction before it, whose commit was refused.
+val _WAL_VOID = "VOID"
+# Names another image, without a checksum to show that it is meant to.
+val _WAL_UNMATCHED: i32 = 3
+
+fn _wal_header_state(line: text, image_sha: text) -> i32:
+    val parts = line.split("|")
+    if line.starts_with(_WAL_MAGIC):
+        if parts.len() != 3 or sha256_text(_WAL_MAGIC + parts[1]) != parts[2]:
+            return _WAL_DAMAGED
+        return if parts[1] == image_sha: _WAL_CURRENT else: _WAL_STALE
+    if not line.starts_with(_WAL_MAGIC_V1) or parts.len() != 2 or parts[1].byte_len() != 64:
+        return _WAL_DAMAGED
+    if parts[1] == image_sha: _WAL_CURRENT else: _WAL_UNMATCHED
+
+# What one key's row must be after a log: `cells` where `known`, or no row.
+class _PureLogKey:
+    table: _PureTable
+    key: text
+    present: bool
+    cells: [DbValue]
+    known: [bool]
+
+# A log of an earlier version whose header names another image is either left
+# over from an interrupted checkpoint or has a damaged header. "" when the image
+# already shows what the log's transactions lead to, so that ignoring it loses
+# nothing in either case; else why that cannot be shown.
+fn _old_log_doubt(store: _PureStore, lines: [text]) -> text:
+    var keys: [_PureLogKey] = []
+    var found: Dict<text, i64> = {}
+    for i in 1..lines.len() - 1:
+        val frame = _wal_frame_ops(lines[i])
+        if frame.is_none():
+            return "transaction {i} in it is damaged"
+        for op in frame.unwrap():
+            if op == "":
+                continue
+            val parts = op.split("|")
+            val kind = parts[0]
+            val arity = if kind == "P": 3 elif kind == "U": 6 elif kind == "R": 5 elif kind == "D": 4 else: 0
+            if parts.len() != arity:
+                return "transaction {i} in it is malformed"
+            val name = _pdb_v2_unescape(parts[1]) ?? ""
+            # Schema changes always published an image, so a log never names
+            # what its own image lacks: this image is the later one.
+            if not store.by_name.has(name):
+                return ""
+            val table = store.tables[store.by_name[name]]
+            val width = table.cols.len()
+            var row: [DbValue] = []
+            if kind == "P": row = _wal_cells(parts[2])
+            elif kind == "R": row = _wal_cells(parts[4])
+            if row.len() != width and (kind == "P" or kind == "R"):
+                return ""
+            if table.pk_ci < 0:
+                return "table {name} has no primary key to compare its rows by"
+            for ci in 0..row.len(): row[ci] = _cell_apply(table.affinity[ci], row[ci])
+            var key_cell = DbValue.Null
+            if kind == "P":
+                key_cell = row[table.pk_ci]
+            else:
+                val given = _wal_cells(parts[3])
+                if given.len() != 1:
+                    return "transaction {i} in it is malformed"
+                key_cell = _cell_apply(table.affinity[table.pk_ci], given[0])
+            if key_cell.is_null():
+                return "a row of table {name} has no key to compare it by"
+            val key = _cell_key(key_cell)
+            val slot = name + "|" + key
+            if not found.has(slot):
+                found[slot] = keys.len()
+                var unknown: [bool] = []
+                for ci in 0..width: unknown.push(false)
+                keys.push(_PureLogKey(table: table, key: key, present: true, cells: table.defaults, known: unknown))
+            val entry = keys[found[slot]]
+            var known = entry.known
+            if kind == "D":
+                entry.present = false
+            elif kind == "P" or (kind == "R" and entry.present):
+                for ci in 0..width: known[ci] = true
+                entry.present = true
+                entry.cells = row
+                entry.known = known
+            elif kind == "U" and entry.present:
+                val ci = _find_idx(table.cols, _pdb_v2_unescape(parts[4]) ?? "")
+                val changed = _wal_cells(parts[5])
+                if ci < 0:
+                    return ""
+                if changed.len() != 1 or ci == table.pk_ci:
+                    return "transaction {i} in it changes a primary key"
+                var cells = entry.cells
+                cells[ci] = _cell_apply(table.affinity[ci], changed[0])
+                known[ci] = true
+                entry.cells = cells
+                entry.known = known
+    for entry in keys:
+        val matches = _index_rows(entry.table, entry.table.indexes[0], entry.key)
+        if not entry.present:
+            if matches.len() > 0:
+                return "a row it deletes from table {entry.table.name} is still there"
+            continue
+        if matches.len() == 0:
+            return "a row it writes to table {entry.table.name} is missing"
+        val stored = entry.table.rows[matches[matches.len() - 1]]
+        for ci in 0..stored.len():
+            if entry.known[ci] and _serialize_row_v2([stored[ci]]) != _serialize_row_v2([entry.cells[ci]]):
+                return "a row it writes to table {entry.table.name} differs"
+    ""
+
+# The changes recorded since undo position `mark`, as one log line. Each row is
+# written once, in its final state, however often it changed. An AUTOINCREMENT
+# counter that moved is written too: the row that moved it may be gone already.
+fn _wal_frame(store: _PureStore, mark: i64) -> text:
+    var ops: [text] = []
+    var written: Dict<text, bool> = {}
+    for i in mark..store.undo.len():
+        val entry = store.undo[i]
+        val table = entry.table
+        val owner = "|" + _pdb_v2_escape(table.name)
+        val key = entry.pos.to_text() + "|" + table.name
+        val counter = "|" + table.name
+        if table.autoincrement and entry.top_rowid != table.top_rowid and not written.has(counter):
+            written[counter] = true
+            ops.push("I" + owner + "|" + _encode_cells([DbValue.Integer(value: table.top_rowid)]))
+        if entry.kind == _UNDO_INSERT:
+            written[key] = true
+            ops.push("P" + owner + "|" + _encode_cells(table.rows[entry.pos]))
+        elif entry.kind == _UNDO_REPLACE and not written.has(key):
+            written[key] = true
+            ops.push("X" + owner + "|" + entry.pos.to_text() + "|" + _encode_cells(table.rows[entry.pos]))
+        elif entry.kind == _UNDO_DELETE:
+            ops.push("Y" + owner + "|" + entry.pos.to_text())
+    val payload = _pdb_escape_fast(ops.join("\n"))
+    "TX|" + payload.byte_len().to_text() + "|" + sha256_text(payload) + "|" + payload + "\n"
+
+# Operations of one frame line, or None when it is not intact.
+fn _wal_frame_ops(line: text) -> [text]?:
+    val parts = line.split("|")
+    if parts.len() != 4 or parts[0] != "TX":
+        return None
+    val declared = _pdb_v2_decimal_length(parts[1])
+    if declared.is_none() or parts[3].byte_len() != declared.unwrap() as i64 or sha256_text(parts[3]) != parts[2]:
+        return None
+    if val Some(payload) = _pdb_unescape_fast(parts[3]):
+        return Some(payload.split("\n"))
+    None
+
+fn _wal_cells(field: text) -> [DbValue]:
+    if val Some(payload) = _pdb_unescape_fast(field):
+        if val Some(cells) = _deserialize_row_v2(payload):
+            return cells
+    []
+
+# Applies one operation; returns "" or what is wrong with it.
+fn _wal_apply(store: _PureStore, op: text) -> text:
+    val parts = op.split("|")
+    if parts.len() < 3:
+        return "malformed WAL operation"
+    val kind = parts[0]
+    val name = _pdb_v2_unescape(parts[1]) ?? ""
+    if not store.by_name.has(name):
+        return "WAL references unknown table: " + name
+    val table = store.tables[store.by_name[name]]
+    val width = table.cols.len()
+    if kind == "P" and parts.len() == 3:
+        val row = _wal_cells(parts[2])
+        if row.len() != width:
+            return "invalid WAL put"
+        _load_row(store, table, row)
+        return ""
+    if kind == "I" and parts.len() == 3:
+        val cells = _wal_cells(parts[2])
+        if cells.len() != 1 or not table.autoincrement:
+            return "invalid WAL counter"
+        val top = _cell_as_integer(cells[0]) ?? 0
+        if top > table.top_rowid: table.top_rowid = top
+        return ""
+    if (kind == "X" and parts.len() == 4) or (kind == "Y" and parts.len() == 3):
+        val pos = _pdb_v2_decimal_length(parts[2]) ?? -1
+        if pos < 0 or pos >= table.rows.len() as i32 or not table.live[pos]:
+            return "invalid WAL row position"
+        if kind == "Y":
+            _row_delete(store, table, pos)
+            return ""
+        val row = _wal_cells(parts[3])
+        if row.len() != width:
+            return "invalid WAL replacement row"
+        _row_replace(store, table, pos, row)
+        return ""
+    if (kind == "U" and parts.len() == 6) or (kind == "R" and parts.len() == 5) or (kind == "D" and parts.len() == 4):
+        val key = _wal_cells(parts[3])
+        if key.len() != 1 or table.pk_ci < 0:
+            return "invalid WAL key"
+        val cell = _cell_apply(table.affinity[table.pk_ci], key[0])
+        val matches = _index_rows(table, table.indexes[0], if cell.is_null(): "" else: _cell_key(cell))
+        if matches.len() == 0:
+            return ""
+        val pos = matches[matches.len() - 1]
+        if kind == "D":
+            _row_delete(store, table, pos)
+            return ""
+        var row = if kind == "R": _wal_cells(parts[4]) else: table.rows[pos]
+        if kind == "U":
+            val ci = _find_idx(table.cols, _pdb_v2_unescape(parts[4]) ?? "")
+            val changed = _wal_cells(parts[5])
+            if ci < 0 or changed.len() != 1:
+                return "invalid WAL column update"
+            row[ci] = changed[0]
+        if row.len() != width:
+            return "invalid WAL replacement row"
+        for ci in 0..row.len(): row[ci] = _cell_apply(table.affinity[ci], row[ci])
+        _row_replace(store, table, pos, row)
+        return ""
+    "unknown WAL operation kind"

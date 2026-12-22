@@ -5,9 +5,9 @@
 # Design: doc/05_design/ui/web/simple_web_server_lib_api.md
 
 use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
-use std.nogc_sync_mut.http_server.types.{HttpRequest, HttpResponse, HttpStatus}
+use std.nogc_sync_mut.http_server.types.{HttpRequest, HttpResponse, HttpStatus, http_method_to_text}
 use std.nogc_sync_mut.http_server.parser.{parse_request_with_policy_limits, MAX_REQUEST_LINE, MAX_HEADER_COUNT, MAX_HEADER_LINE, MAX_BODY_SIZE}
-use std.nogc_sync_mut.http_server.response.{write_response_limited, write_error_limited, with_default_security_headers}
+use std.nogc_sync_mut.http_server.response.{write_response_limited_for_method, write_error_limited, with_default_security_headers}
 use std.nogc_sync_mut.http_server.router.{Router}
 use std.nogc_sync_mut.http_server.request_parser.{HttpRequestParserV1, http_request_parser_parse_owned_v1}
 use std.nogc_sync_mut.atomic.{AtomicI64, MemoryOrdering, atomic_i64_new}
@@ -358,6 +358,8 @@ class SimpleHttpServer:
                 return _http_connection_owned_result_v1(
                     false, false, 0, 0, [], self.request_parser,
                     "peer-address-failed")
+        # The whole request, not each read, must arrive within the timeout.
+        stream.set_read_deadline(self.policy.read_timeout_ms)
         var parsed_request: HttpRequest? = None
         var parse_error = ""
         var buffered_remainder: [u8] = []
@@ -388,13 +390,16 @@ class SimpleHttpServer:
             request.remote_addr = remote_addr
             if self.has_stream_handler:
                 val streamer = self.stream_handler
+                stream.set_read_deadline(0)
+                val _ = stream.set_read_timeout_status(self.policy.read_timeout_ms)
                 if streamer(request, stream):
                     val _ = stream.close()
                     return _http_connection_owned_result_v1(
                         true, provider_used, provider_attempts, provider_successes,
                         buffered_remainder, self.request_parser, "request-handled")
             val resp = with_default_security_headers(self.router.dispatch(request), false)
-            if not write_response_limited(stream, resp, self.policy.max_response_bytes):
+            if not write_response_limited_for_method(stream, resp,
+                    http_method_to_text(request.method), self.policy.max_response_bytes):
                 val _ = stream.close()
                 return _http_connection_owned_result_v1(
                     false, provider_used, provider_attempts, provider_successes,

@@ -32,14 +32,43 @@ server.stop()
 
 use std.concurrent.channel.{Channel, channel_new}
 use std.thread_sffi.{
-    spl_thread_create, spl_thread_join,
     spl_thread_sleep,
     mutex_raw_create, mutex_raw_lock, mutex_raw_unlock
 }
+use std.nogc_sync_mut.concurrent.thread.{thread_join_by_id, thread_spawn_with_i64_args_id}
 use std.nogc_async_mut.io.time_ops.{current_time_ms}
 
 fn _http_time_now_ms() -> i64:
     current_time_ms()
+
+fn _event_loop_reports_ready() -> bool:
+    """False when a loopback listener with a waiting client is never reported.
+
+    ponytail: delete once the deployed seed carries the fix for
+    doc/08_tracking/bug/jit_event_loop_poll_never_reports_ready_2026-12-22.md
+    """
+    val listen_fd = tcp_backend_bind("127.0.0.1:0")
+    if listen_fd < 0:
+        return true
+    val addr = tcp_backend_local_addr(listen_fd) ?? ""
+    var ready = true
+    # Without a loopback client there is nothing to observe: do not refuse.
+    match TcpStream.connect_timeout(addr, 500):
+        Err(_):
+            ready = true
+        Ok(client):
+            val driver = IoDriver.new()
+            driver.submit_accept(listen_fd)
+            driver.flush()
+            val completions = driver.poll(1, 1000)
+            ready = completions.len() > 0
+            for c in completions:
+                if c.result >= 0:
+                    tcp_backend_close(c.result)
+            driver.close()
+            client.close()
+    tcp_backend_close(listen_fd)
+    ready
 
 fn _http_live_probe_addr(addr: text) -> text:
     if addr.starts_with("0.0.0.0:"):
@@ -68,7 +97,8 @@ use std.http_server.error.{HttpServerError}
 use std.nogc_async_mut.io.tls_common.{TlsConfig}
 use std.tls.certificate.{TlsCertificateChain, TlsPrivateKey}
 use std.nogc_async_mut.io.file_ops.{file_exists}
-use std.nogc_sync_mut.io.tcp.{TcpStream}
+use std.nogc_sync_mut.io.tcp.{TcpStream, tcp_backend_bind, tcp_backend_close, tcp_backend_local_addr}
+use std.nogc_async_mut.io.driver.{IoDriver}
 use std.common.contracts.execution.simpleos_capability_v1.{ProtocolCapabilityManifestV1}
 use std.common.contracts.execution.simpleos_server_protocol_capabilities.{simpleos_http_capability_manifests_configured, SimpleosHttpConfiguredBoundsV1}
 
@@ -105,6 +135,10 @@ fn worker_thread_entry(slot_id: i64):
         _free_worker_slots.push(slot_id)
     mutex_raw_unlock(_worker_registry_mutex)
 
+fn _worker_thread_main(slot: i64, _unused: i64) -> i64:
+    worker_thread_entry(slot)
+    0
+
 fn spawn_worker(worker: Worker) -> Result<i64, HttpServerError>:
     """Spawn a worker in a new OS thread.
 
@@ -133,16 +167,14 @@ fn spawn_worker(worker: Worker) -> Result<i64, HttpServerError>:
     _workers[slot] = worker
     mutex_raw_unlock(_worker_registry_mutex)
 
-    val closure = \: worker_thread_entry(slot)
-    var handle: i64 = 0
-    unsafe(capabilities: [ffi]):
-        handle = spl_thread_create(closure, 0)
+    # Not spl_thread_create: its entry is a raw C code address, never a closure.
+    val handle = thread_spawn_with_i64_args_id(slot, 0, \s, u: _worker_thread_main(s, u))
     if handle <= 0:
         if mutex_raw_lock(_worker_registry_mutex):
             _workers.remove(slot)
             _free_worker_slots.push(slot)
             mutex_raw_unlock(_worker_registry_mutex)
-        return Err(HttpServerError.Internal("worker thread creation failed"))
+        return Err(HttpServerError.Internal("worker thread creation failed; retry with SIMPLE_EXECUTION_MODE=interpret"))
     Ok(handle)
 
 fn _http_server_supervisor() -> Supervisor:
@@ -256,6 +288,9 @@ class HttpServer:
             return Err(HttpServerError.ConfigError("client_max_body_size must not be negative"))
         if self.generation >= MAX_HTTP_SERVER_GENERATION:
             return Err(HttpServerError.Internal("server generation exhausted"))
+        if not _event_loop_reports_ready():
+            return Err(HttpServerError.Internal(
+                "the runtime event loop does not report ready sockets in this run mode (JIT), so no request would be answered; run with SIMPLE_EXECUTION_MODE=interpret"))
 
         val worker_count = self.config.worker_count
         self.supervisor = _http_server_supervisor()
@@ -500,8 +535,7 @@ class HttpServer:
         """Block until all workers exit."""
         for wh in self.workers:
             if wh.is_alive:
-                unsafe(capabilities: [ffi]):
-                    spl_thread_join(wh.thread_handle)
+                val _joined = thread_join_by_id(wh.thread_handle)
         self.mark_workers_stopped()
 
     fn is_running() -> bool:
@@ -642,8 +676,7 @@ class HttpServer:
 
         for wh in self.workers:
             if wh.is_alive:
-                unsafe(capabilities: [ffi]):
-                    spl_thread_join(wh.thread_handle)
+                val _joined = thread_join_by_id(wh.thread_handle)
 
     me cleanup_failed_start(channels: [Channel]):
         self.stop_workers(channels)
