@@ -1,9 +1,9 @@
 # SimpleOS file calls that still have no permission check
 
-Every file call that takes a path now checks the caller's permission record:
+The path handlers in `src/os/kernel/ipc/syscall_file.spl`, and the ARM64 C ones,
+now check the caller's permission record (`chdir` and the x86-64 mode below do not):
 open, unlink and rename, and (second change, same day) `stat`, `mkdir`, `rmdir`
-and `readdir`. The checks live in `src/os/kernel/ipc/syscall_file.spl`. A refused
-`stat` answers "no such file"; the others answer "not permitted".
+and `readdir`. A refused `stat` answers "no such file"; the others answer "not permitted".
 
 These still have no check:
 
