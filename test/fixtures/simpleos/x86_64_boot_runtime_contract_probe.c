@@ -1,0 +1,305 @@
+/* Runs the PRODUCTION SimpleOS x86_64 boot runtime as an ordinary user process.
+ *
+ * Port I/O is privileged, so each in/out instruction traps with SIGSEGV; the
+ * handler below emulates the few ports the runtime touches: the UART status
+ * register, PCI config space with one VGA device, and the Bochs dispi
+ * registers. That lets the probe go through the same public entry points a
+ * guest uses, instead of writing the runtime's globals directly. */
+#define _GNU_SOURCE
+#include <signal.h>
+#include <stdint.h>
+#include <sys/syscall.h>
+#include <ucontext.h>
+
+typedef int64_t RV;
+
+extern RV rt_string_new(RV ptr, RV len);
+extern RV rt_dict_new(RV capacity);
+extern RV rt_dict_len(RV dict);
+extern RV rt_dict_keys(RV dict);
+extern RV rt_index_set(RV coll, RV key, RV value);
+extern RV rt_index_get(RV coll, RV key);
+extern RV rt_contains(RV coll, RV key);
+extern RV rt_len(RV coll);
+extern RV rt_gui_set_fb(RV addr, RV width);
+extern RV rt_gui_fill4(RV xy, RV wh, RV color, RV unused);
+extern RV rt_index_of(RV coll, RV needle);
+extern RV rt_string_find(RV s, RV needle);
+extern RV rt_string_rfind(RV s, RV needle);
+/* Weak: the kernel link binds a missing one to a silent "return 0" stub, so
+ * absence has to be reported here instead of crashing the probe. */
+extern signed char rt_dict_contains(RV dict, RV key) __attribute__((weak));
+extern RV rt_dict_copy(RV dict) __attribute__((weak));
+extern RV rt_string_parse_int(RV s) __attribute__((weak));
+/* Real f64 signatures, as compiled code calls them (runtime_sffi.rs). */
+extern RV rt_value_float(double f);
+extern double rt_value_as_float(RV v);
+extern RV rt_string_to_float(RV s);
+extern int64_t rt_option_float_tag(RV v) __attribute__((weak));
+extern int64_t rt_option_float_bits(RV v) __attribute__((weak));
+/* Height-carrying form (arm64 already has it). Optional: a runtime may instead
+ * keep the mode the driver programmed. */
+extern RV rt_gui_set_fb_size(RV addr, RV width, RV height) __attribute__((weak));
+
+#define FB_ADDR 0x40000000UL
+#define TAG_INT(v) ((RV)((uint64_t)(v) << 3))
+#define TRUE_VALUE ((RV)11)
+#define NIL_VALUE ((RV)3)
+
+static long sys6(long n, long a, long b, long c, long d, long e, long f)
+{
+    register long r10 __asm__("r10") = d;
+    register long r8 __asm__("r8") = e;
+    register long r9 __asm__("r9") = f;
+    long r;
+    __asm__ volatile("syscall" : "=a"(r)
+                     : "a"(n), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8), "r"(r9)
+                     : "rcx", "r11", "memory");
+    return r;
+}
+
+static void put(const char *s)
+{
+    long n = 0;
+    while (s[n]) n++;
+    sys6(SYS_write, 1, (long)s, n, 0, 0, 0);
+}
+
+static void put_num(uint64_t v)
+{
+    char b[24];
+    int i = 23;
+    b[i] = 0;
+    do { b[--i] = (char)('0' + v % 10); v /= 10; } while (v);
+    put(b + i);
+}
+
+static uint16_t g_dispi[16];
+static uint16_t g_dispi_index;
+static uint32_t g_pci_addr;
+
+static void port_out(uint16_t port, uint32_t v)
+{
+    if (port == 0x1CE) g_dispi_index = (uint16_t)(v & 15);
+    else if (port == 0x1CF) g_dispi[g_dispi_index] = (uint16_t)v;
+    else if (port == 0xCF8) g_pci_addr = v;
+}
+
+static uint32_t port_in(uint16_t port)
+{
+    if (port == 0x3FD) return 0x60; /* transmitter empty, no input */
+    if (port == 0x1CF) return g_dispi[g_dispi_index];
+    if (port == 0xCFC) {
+        if (((g_pci_addr >> 11) & 31) != 1) return 0xFFFFFFFFu;
+        switch (g_pci_addr & 0xFC) {
+        case 0x00: return 0x11111234u;
+        case 0x08: return 0x03000000u;
+        case 0x10: return (uint32_t)FB_ADDR;
+        default: return 0;
+        }
+    }
+    return 0;
+}
+
+static void on_trap(int sig, siginfo_t *info, void *ctx)
+{
+    (void)info;
+    greg_t *r = ((ucontext_t *)ctx)->uc_mcontext.gregs;
+    const uint8_t *p = (const uint8_t *)r[REG_RIP];
+    int word = 0, n = 0;
+    if (p[n] == 0x66) { word = 1; n++; }
+    uint8_t op = p[n++];
+    uint16_t port = (uint16_t)r[REG_RDX];
+    if (op >= 0xE4 && op <= 0xE7) port = p[n++];
+    else if (op < 0xEC || op > 0xEF) {
+        put("probe: unexpected fault signal=");
+        put_num((uint64_t)sig);
+        put(" rip=");
+        put_num((uint64_t)r[REG_RIP]);
+        put("\n");
+        sys6(SYS_exit_group, 3, 0, 0, 0, 0, 0);
+    }
+    uint64_t mask = !(op & 1) ? 0xFF : word ? 0xFFFF : 0xFFFFFFFF;
+    if (op & 2) port_out(port, (uint32_t)((uint64_t)r[REG_RAX] & mask));
+    else {
+        uint64_t keep = mask == 0xFFFFFFFF ? 0 : (uint64_t)r[REG_RAX] & ~mask;
+        r[REG_RAX] = (greg_t)(keep | (port_in(port) & mask));
+    }
+    r[REG_RIP] += n;
+}
+
+__asm__(".globl probe_restorer\nprobe_restorer:\n mov $15, %eax\n syscall\n");
+extern void probe_restorer(void);
+struct kernel_sigaction { void *handler; unsigned long flags; void *restorer; unsigned long mask; };
+
+static int g_bad;
+
+static void want(const char *what, uint64_t got, uint64_t expected)
+{
+    if (got == expected) return;
+    g_bad = 1;
+    put("  mismatch: ");
+    put(what);
+    put(" got=");
+    put_num(got);
+    put(" want=");
+    put_num(expected);
+    put("\n");
+}
+
+static RV text(const char *s)
+{
+    long n = 0;
+    while (s[n]) n++;
+    return rt_string_new((RV)(uintptr_t)s, n);
+}
+
+static uint32_t px(uint64_t w, uint64_t x, uint64_t y)
+{
+    return ((volatile uint32_t *)FB_ADDR)[y * w + x];
+}
+
+/* The driver has programmed w x h; the hand-off to the runtime must keep that
+ * mode, and a full-screen fill must reach the last row and stop there. */
+static void scanout_case(uint32_t w, uint32_t h)
+{
+    g_dispi[4] = 0;
+    g_dispi[1] = (uint16_t)w;
+    g_dispi[2] = (uint16_t)h;
+    g_dispi[3] = 32;
+    g_dispi[6] = (uint16_t)w;
+    g_dispi[4] = 0x41;
+    if (rt_gui_set_fb_size) rt_gui_set_fb_size((RV)FB_ADDR, w, h);
+    else rt_gui_set_fb((RV)FB_ADDR, w);
+    ((volatile uint32_t *)FB_ADDR)[(uint64_t)h * w] = 0x55u;
+    rt_gui_fill4(0, (RV)(((uint64_t)w << 32) | (h + 100u)), (RV)(0x00100000u + h), 0);
+    want("display mode width", g_dispi[1], w);
+    want("display mode height", g_dispi[2], h);
+    want("display enabled", g_dispi[4] & 1, 1);
+    want("first row pixel", px(w, 0, 0), 0x00100000u + h);
+    want("last row pixel", px(w, w - 1, h - 1), 0x00100000u + h);
+    want("pixel after the last row", px(w, 0, h), 0x55u);
+}
+
+static void dict_case(void)
+{
+    RV d = rt_dict_new(0);
+    want("new dict length", (uint64_t)rt_len(d), 0);
+    want("new dict contains key", (uint64_t)rt_contains(d, text("div")) & 0xFF, 0);
+    /* d[key] = true, the presence-set idiom of filter_rules_for_dom */
+    rt_index_set(d, text("div"), TRUE_VALUE);
+    want("length after one write", (uint64_t)rt_len(d), 1);
+    want("dict_len after one write", (uint64_t)rt_dict_len(d), 1);
+    /* a different string object with equal content */
+    want("contains equal key", (uint64_t)rt_contains(d, text("div")) & 0xFF, 1);
+    want("contains absent key", (uint64_t)rt_contains(d, text("span")) & 0xFF, 0);
+    want("reads bool back", (uint64_t)rt_index_get(d, text("div")), (uint64_t)TRUE_VALUE);
+    rt_index_set(d, text("div"), TAG_INT(5));
+    want("overwrite keeps length", (uint64_t)rt_len(d), 1);
+    want("overwrite value", (uint64_t)rt_index_get(d, text("div")), (uint64_t)TAG_INT(5));
+    /* integer keys, and enough of them to force growth */
+    RV e = rt_dict_new(8);
+    for (int i = 0; i < 100; i++) rt_index_set(e, TAG_INT(i), TAG_INT(i * 3));
+    want("length after 100 writes", (uint64_t)rt_len(e), 100);
+    want("value 99 after growth", (uint64_t)rt_index_get(e, TAG_INT(99)), (uint64_t)TAG_INT(297));
+    want("contains int key", (uint64_t)rt_contains(e, TAG_INT(64)) & 0xFF, 1);
+    want("keys length", (uint64_t)rt_len(rt_dict_keys(e)), 100);
+    want("dicts are independent", (uint64_t)rt_len(d), 1);
+    want("rt_dict_contains is defined", rt_dict_contains != 0, 1);
+    if (rt_dict_contains) {
+        want("dict_contains equal key", rt_dict_contains(d, text("div")) != 0, 1);
+        want("dict_contains absent key", rt_dict_contains(d, text("p")) != 0, 0);
+    }
+    want("rt_dict_copy is defined", rt_dict_copy != 0, 1);
+    if (rt_dict_copy) {
+        RV c = rt_dict_copy(d);
+        rt_index_set(c, text("p"), TAG_INT(1));
+        want("copy has both keys", (uint64_t)rt_len(c), 2);
+        want("copy leaves the source alone", (uint64_t)rt_len(d), 1);
+    }
+}
+
+static uint64_t bits_of(double d)
+{
+    uint64_t u;
+    __builtin_memcpy(&u, &d, 8);
+    return u;
+}
+
+/* CSS colours: channels box and unbox an f64, alpha is `parse_f64()` read
+ * through the inline-optional helpers (tag & 3 != 0 means present). */
+static void float_case(void)
+{
+    /* Check the boxed word itself, and clear xmm0 before unboxing: with an
+     * integer-register signature a bare round trip still "passes", because the
+     * argument is left behind in xmm0. 2 is the float tag. */
+    want("box 255.0", (uint64_t)rt_value_float(255.0), bits_of(255.0) | 2);
+    __asm__ volatile("xorps %%xmm0, %%xmm0" ::: "xmm0");
+    want("unbox 255.0", bits_of(rt_value_as_float((RV)(bits_of(255.0) | 2))), bits_of(255.0));
+    RV half = rt_string_to_float(text("0.5"));
+    want("parse 0.5", bits_of(rt_value_as_float(half)), bits_of(0.5));
+    want("parse of non-number", (uint64_t)rt_string_to_float(text("x")), (uint64_t)NIL_VALUE);
+    want("rt_option_float_tag is defined", rt_option_float_tag != 0, 1);
+    want("rt_option_float_bits is defined", rt_option_float_bits != 0, 1);
+    if (rt_option_float_tag && rt_option_float_bits) {
+        want("present optional", (rt_option_float_tag(half) & 3) != 0, 1);
+        want("optional value", (uint64_t)rt_option_float_bits(half), bits_of(0.5));
+        want("absent optional", (rt_option_float_tag(NIL_VALUE) & 3) != 0, 0);
+    }
+}
+
+static void text_case(void)
+{
+    RV css = text("blur(var(--b)) var(--c)");
+    want("find", (uint64_t)rt_string_find(css, text("var(")), 5);
+    want("find at 0", (uint64_t)rt_string_find(css, text("blur")), 0);
+    want("find absent", (uint64_t)rt_string_find(css, text("calc(")), (uint64_t)-1);
+    want("find needle longer than text", (uint64_t)rt_string_find(text("a"), text("ab")), (uint64_t)-1);
+    want("rfind", (uint64_t)rt_string_rfind(css, text("var(")), 15);
+    want("rfind absent", (uint64_t)rt_string_rfind(css, text("calc(")), (uint64_t)-1);
+    /* `css.index_of("var(") >= 0` guards the whole var() pass */
+    want("index_of", (uint64_t)rt_index_of(css, text("var(")), 5);
+    want("rt_string_parse_int is defined", rt_string_parse_int != 0, 1);
+    if (rt_string_parse_int) {
+        want("parse 24", (uint64_t)rt_string_parse_int(text("24")), (uint64_t)TAG_INT(24));
+        want("parse padded -7", (uint64_t)rt_string_parse_int(text(" -7 ")), (uint64_t)TAG_INT(-7));
+        want("parse 24px", (uint64_t)rt_string_parse_int(text("24px")), (uint64_t)NIL_VALUE);
+        want("parse empty", (uint64_t)rt_string_parse_int(text("")), (uint64_t)NIL_VALUE);
+    }
+}
+
+static int report(const char *name)
+{
+    int bad = g_bad;
+    put(name);
+    put(bad ? "=fail\n" : "=pass\n");
+    g_bad = 0;
+    return bad;
+}
+
+__attribute__((used)) static void probe_main(void)
+{
+    struct kernel_sigaction sa = {(void *)on_trap, SA_SIGINFO | 0x04000000UL, (void *)probe_restorer, 0};
+    sys6(SYS_rt_sigaction, SIGSEGV, (long)&sa, 0, 8, 0, 0);
+    /* PROT_READ|WRITE, MAP_PRIVATE|ANONYMOUS|FIXED_NOREPLACE */
+    if (sys6(SYS_mmap, (long)FB_ADDR, 64L << 20, 3, 0x100022, -1, 0) != (long)FB_ADDR) {
+        put("probe: cannot map the framebuffer\n");
+        sys6(SYS_exit_group, 3, 0, 0, 0, 0, 0);
+    }
+    int rc = 0;
+    scanout_case(1024, 768);
+    rc |= report("simpleos_x86_64_scanout_1024x768");
+    scanout_case(1920, 1080);
+    rc |= report("simpleos_x86_64_scanout_1920x1080");
+    scanout_case(3840, 2160);
+    rc |= report("simpleos_x86_64_scanout_3840x2160");
+    dict_case();
+    rc |= report("simpleos_x86_64_dict");
+    text_case();
+    rc |= report("simpleos_x86_64_text_search");
+    float_case();
+    rc |= report("simpleos_x86_64_float_abi");
+    sys6(SYS_exit_group, rc, 0, 0, 0, 0, 0);
+}
+
+__asm__(".globl _start\n_start:\n xor %ebp, %ebp\n and $-16, %rsp\n call probe_main\n hlt\n");

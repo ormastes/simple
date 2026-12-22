@@ -1,0 +1,46 @@
+#!/bin/sh
+# Executes the production x86_64 SimpleOS boot runtime (baremetal_stubs.c and
+# rt_extras.c) on the host and checks four contracts the desktop depends on:
+#   - the framebuffer hand-off keeps the scanout mode, so fills reach the last
+#     row instead of stopping at 768;
+#   - Dict works. With no-op dicts filter_rules_for_dom sees no wanted
+#     selectors and drops every class/id/tag rule;
+#   - text search and integer parsing work. With a constant -1 index_of, no
+#     CSS var() is resolved.
+#   - f64 values cross the ABI in xmm0 and parsed floats read as present.
+#     Otherwise every rgba() colour becomes opaque black.
+# Any of the last three leaves WM content without a theme material, which the
+# desktop reports as window-degraded.
+# Exit: 0 all pass, 1 a contract failed, 2 nothing was executed.
+set -u
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+BOOT="$ROOT/examples/09_embedded/simple_os/arch/x86_64/boot"
+PROBE="$ROOT/test/fixtures/simpleos/x86_64_boot_runtime_contract_probe.c"
+
+blocked() { echo "simpleos_x86_64_boot_runtime_contract=blocked reason=$1" >&2; exit 2; }
+
+[ "$(uname -s)-$(uname -m)" = Linux-x86_64 ] || blocked host-is-not-linux-x86_64
+for tool in clang ld.lld; do
+    command -v "$tool" >/dev/null 2>&1 || blocked "missing-$tool"
+done
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT INT TERM
+
+FLAGS="-O2 -ffreestanding -fno-pie -mno-red-zone -ffunction-sections -fdata-sections -w"
+for unit in baremetal_stubs rt_extras; do
+    clang $FLAGS -D_start=bare_runtime_start -c "$BOOT/$unit.c" -o "$WORK/$unit.o" || blocked "compile-$unit"
+done
+clang $FLAGS -c "$PROBE" -o "$WORK/probe.o" || blocked compile-probe
+# The two units overlap; the kernel link also takes the first definition.
+# Kernel-only symbols stay unresolved; reaching one faults, which the probe
+# reports as an unexpected fault.
+ld.lld -m elf_x86_64 --gc-sections -static -z muldefs --unresolved-symbols=ignore-all -e _start \
+    "$WORK/probe.o" "$WORK/baremetal_stubs.o" "$WORK/rt_extras.o" -o "$WORK/probe" || blocked link
+
+"$WORK/probe"
+rc=$?
+case $rc in
+    0) echo "simpleos_x86_64_boot_runtime_contract=pass"; exit 0 ;;
+    1) echo "simpleos_x86_64_boot_runtime_contract=fail"; exit 1 ;;
+    *) blocked "probe-exit-$rc" ;;
+esac

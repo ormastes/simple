@@ -1,7 +1,7 @@
 # SimpleOS-WM cell: frame renders correctly but is rejected — `material_fallback_kind=none`, empty material digest
 
 - **ID:** simpleos_wm_content_provenance_material_fallback_none_2026-07-25
-- **Status:** OPEN — pending re-run; the suspected cause was fixed upstream (5a01603505b, fd935c8d9ad) after the analysed run
+- **Status:** OPEN — x86_64 boot-runtime causes found 2026-12-22, runtime not changed yet; two later blockers remain (see the 2026-12-22 section)
 - **Severity:** medium — blocks the `SimpleOS-WM × QEMU` showcase-matrix cell at
   the *render-provenance* stage, which is the stage after disk staging (now
   passing)
@@ -301,3 +301,41 @@ codegen/runtime defects need fixing:
 
 Until (1) is fixed, `SimpleOS-WM x QEMU` stays `reason=guest-render-fault` with
 `fallback=none`, and that verdict is honest.
+
+## 2026-12-22: why the material is empty on x86_64
+
+The renderer is right; the freestanding boot runtime under it is not. Missing
+`rt_*` symbols link to weak `return 0` stubs, so none of this fails the build.
+Files are in `examples/09_embedded/simple_os/arch/x86_64/boot/`.
+
+| runtime function | state | effect in the guest |
+|---|---|---|
+| `rt_dict_new/get/set/len/keys/values/clear` (`baremetal_stubs.c`), `rt_dict_contains`, `rt_dict_copy`, map arm of `rt_contains` (`rt_extras.c`) | no-op, missing, missing, missing | `filter_rules_for_dom` keeps 3 of 26 rules (only `:root`) |
+| `rt_string_find`, `rt_string_rfind` (`baremetal_stubs.c`) | constant -1, so `index_of` always misses | `_css_resolve_vars` is never called; `var()` stays raw |
+| `rt_string_parse_int` | missing | lengths and filter amounts do not parse |
+| `rt_value_float` (`rt_extras.c`) | takes the f64 in an integer register | colour channels box garbage |
+| `rt_option_float_tag`, `rt_option_float_bits` | missing | `parse_f64()` looks absent, so alpha becomes 255 |
+
+`rt_native_eq` compares string content; it is not a cause.
+
+Evidence, with candidate versions injected into the VM's memory by a debugger
+(not a rebuilt kernel):
+
+- dict and integer parsing only: `var()` still raw, material rejected;
+- plus text search: `backdrop_admitted` true, but every colour is `0xFF000000`;
+- plus the float functions: `cpu-entries-ready count=1` for all three windows and
+  no `material-not-ready`.
+
+Still open after that, so no boot without degraded windows has been seen:
+
+1. `[web-material-provenance] witness-unconverted cpu_witness=1 cpu_executed=0`
+   for all three windows. The witness exists but the Draw IR executor counts no
+   composited material, and none of the `[engine2d-glass]` receipts print. Cause
+   unknown.
+2. The 512 MiB guest heap runs out at 3840x2160 before the frame completes
+   (`heap_off=0x1dba9420 req=0x3f48020 limit=0x20000000`).
+
+Regression test: `test/01_unit/os/x86_64_boot_runtime_contract_test.shs` runs the
+production boot runtime on a Linux host. It fails until the runtime is fixed. It
+also covers the framebuffer hand-off: `rt_gui_set_fb` reprograms the display to
+768 rows, so a 3840x2160 desktop is painted only down to row 767.
