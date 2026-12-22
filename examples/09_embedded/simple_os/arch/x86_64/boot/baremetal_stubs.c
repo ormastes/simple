@@ -14236,7 +14236,8 @@ RuntimeValue rt_is_none_variant(RuntimeValue value)
     if (!IS_HEAP(value)) return 0;
     RuntimeEnum *e = (RuntimeEnum *)DECODE_PTR(value);
     if (!e || e->hdr.type != HEAP_ENUM) return 0;
-    if (e->hdr.size == (uint32_t)sizeof(NamedNoneEnum)) return 1;
+    if (e->hdr.size == (uint32_t)sizeof(NamedNoneEnum) &&
+        ((NamedNoneEnum *)e)->named_none == 1) return 1;
     return e->enum_id == 1u ? rt_is_none(value) : 0;
 }
 
