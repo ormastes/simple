@@ -17,7 +17,8 @@ children create independent results; the owner validates and commits them.
 `StructuredOwnerV1`, `RuntimeStructuredTaskGroupV1`, `StructuredScalarWorker`,
 `StructuredTaskFailureV1` and `structured_task_wire_words`. They are a design
 (`doc/05_design/language/concurrency/parent_commit_parallel_apps.md`) and are not
-in `src`. Their spec, `structured_owner_task_lifecycle_spec.spl`, is tagged
+in the standard library (checked 2026-12-22; commit `fcbec1c3b62` removed their
+modules). Code that uses them does not compile. Their spec, `structured_owner_task_lifecycle_spec.spl`, is tagged
 in-development. There is no task group with a bounded `map`, `join_all`,
 `cancel_task` or `cancel_all`; keep the handles and join each of them.
 
