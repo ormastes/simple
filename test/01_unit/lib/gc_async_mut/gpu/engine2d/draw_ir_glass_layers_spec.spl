@@ -39,14 +39,18 @@ fn _row_delta(sigma_milli: i32, expected: [i32]) -> i32:
 
 # Largest difference over a 10x10 corner of an inset shadow (4 px outside to
 # 6 px inside the hole), blurred as a coverage plane.
-fn _corner_delta(sigma_milli: i32, expected: [i32]) -> i32:
+# `hole` holds the 8x8 coverage at the hole's corner, [] for a square one.
+fn _corner_delta(sigma_milli: i32, hole: [i32], expected: [i32]) -> i32:
     val side: i64 = 34
     var plane: [i64] = [255; side * side]
-    var y: i64 = 14
+    # The block starts 4 px outside a square hole, at a rounded one's corner.
+    val origin: i64 = if hole.len() == 64: 10 else: 14
+    var y: i64 = origin
     while y < side:
-        var x: i64 = 14
+        var x: i64 = origin
         while x < side:
-            plane[y * side + x] = 0
+            val rounded = hole.len() == 64 and x < origin + 8 and y < origin + 8
+            plane[y * side + x] = if rounded: hole[(y - origin) * 8 + x - origin] as i64 else: 0
             x = x + 1
         y = y + 1
     val got = engine2d_blur_coverage(plane, 34, 34, sigma_milli)
@@ -177,7 +181,7 @@ describe "Window material layers and shadows":
         # @req REQ-LIQUID-003
         # 10x10 px around the corner of an inset shadow, blur 1, 2 and 3 px.
         step("blurs a small inset shadow's corner like Chromium")
-        expect(_corner_delta(500, [
+        expect(_corner_delta(500, [], [
             255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
             255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
             255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
@@ -188,7 +192,7 @@ describe "Window material layers and shadows":
             255, 255, 255, 230, 25, 0, 0, 0, 0, 0,
             255, 255, 255, 230, 25, 0, 0, 0, 0, 0,
             255, 255, 255, 230, 25, 0, 0, 0, 0, 0])).to_be_less_than(2)
-        expect(_corner_delta(1000, [
+        expect(_corner_delta(1000, [], [
             255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
             255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
             255, 255, 254, 252, 245, 243, 242, 242, 242, 242,
@@ -199,7 +203,7 @@ describe "Window material layers and shadows":
             255, 255, 242, 188, 67, 13, 0, 0, 0, 0,
             255, 255, 242, 188, 67, 13, 0, 0, 0, 0,
             255, 255, 242, 188, 67, 13, 0, 0, 0, 0])).to_be_less_than(2)
-        expect(_corner_delta(1500, [
+        expect(_corner_delta(1500, [], [
             255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
             255, 255, 254, 252, 249, 247, 246, 246, 246, 246,
             255, 254, 250, 243, 232, 225, 221, 220, 220, 220,
@@ -211,13 +215,38 @@ describe "Window material layers and shadows":
             255, 246, 220, 165, 90, 35, 9, 0, 0, 0,
             255, 246, 220, 165, 90, 35, 9, 0, 0, 0])).to_be_less_than(2)
 
+    it "blurs a small rounded inset shadow's corner like Chromium":
+        # @req REQ-LIQUID-003
+        # Hole radius 8 px, blur 3 px: Chromium's unblurred mask in, its
+        # blurred shadow out.
+        step("blurs a small rounded inset shadow's corner like Chromium")
+        expect(_corner_delta(1500, [
+            255, 255, 255, 255, 198, 104, 63, 20,
+            255, 255, 255, 117, 0, 0, 0, 0,
+            255, 255, 52, 0, 0, 0, 0, 0,
+            255, 122, 0, 0, 0, 0, 0, 0,
+            204, 0, 0, 0, 0, 0, 0, 0,
+            95, 0, 0, 0, 0, 0, 0, 0,
+            55, 0, 0, 0, 0, 0, 0, 0,
+            12, 0, 0, 0, 0, 0, 0, 0], [
+            248, 237, 215, 187, 157, 131, 113, 101, 94, 91,
+            237, 211, 173, 131, 94, 68, 52, 43, 38, 36,
+            216, 174, 122, 77, 45, 26, 17, 13, 10, 9,
+            188, 132, 77, 39, 17, 7, 3, 1, 1, 0,
+            157, 95, 45, 17, 4, 1, 0, 0, 0, 0,
+            131, 68, 27, 7, 1, 0, 0, 0, 0, 0,
+            111, 51, 17, 3, 0, 0, 0, 0, 0, 0,
+            100, 42, 12, 1, 0, 0, 0, 0, 0, 0,
+            94, 37, 10, 0, 0, 0, 0, 0, 0, 0,
+            91, 36, 9, 0, 0, 0, 0, 0, 0, 0])).to_be_less_than(2)
+
     it "blurs small shadows without libm, which halts the freestanding kernel":
         # @req REQ-LIQUID-003
         # A 3 px shadow blur is sigma 1.5. Expected values: one edge row of a
         # rounded shadow captured from Chromium's software raster.
         step("blurs small shadows without libm, which halts the freestanding kernel")
         expect(engine2d_blur_step_profile(0, 20, -5, 6, 1500)).to_equal([0, 0, 9, 35, 90, 165, 220, 246, 255, 255, 255])
-        for path in ["helpers/blur_kernel.spl", "draw_ir_glass_material.spl", "gradient_tiles.spl"]:
+        for path in ["helpers/blur_kernel.spl", "helpers/glass_tail_slots.spl", "draw_ir_glass_material.spl", "gradient_tiles.spl"]:
             val source = file_read("src/lib/gc_async_mut/gpu/engine2d/" + path)
             expect(source.len()).to_be_greater_than(1000)
             expect(source.contains("math.math")).to_equal(false)

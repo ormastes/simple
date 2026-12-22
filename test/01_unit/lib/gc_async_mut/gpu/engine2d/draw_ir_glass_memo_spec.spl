@@ -6,7 +6,8 @@
 
 Every reuse is proven against the pixels under the box, so an animation above
 the glass does not blur again and any changed backdrop pixel does. The fast
-blur passes work on raw array slots; the indexed passes are their reference.
+blur passes and the per-pixel tail work on raw array slots; the indexed passes
+and the indexed tail are their references.
 """
 use std.spec.step
 
@@ -14,6 +15,7 @@ use std.spec.*
 use std.gc_async_mut.gpu.engine2d.draw_ir_glass_material.{
     Engine2dGlassMaterialConfig,
     engine2d_draw_ir_glass_material_pixels,
+    engine2d_draw_ir_glass_material_pixels_indexed_tail,
     engine2d_draw_ir_glass_material_pixels_memo,
     engine2d_glass_memo_clear,
     engine2d_glass_memo_held_pixels,
@@ -27,6 +29,15 @@ use std.gc_async_mut.gpu.engine2d.helpers.blur_kernel.{
     engine2d_glass_blur_region_indexed
 }
 use std.nogc_sync_mut.sffi.host_heap.{heap_arrays_owned_by_value}
+use std.gc_async_mut.gpu.engine2d.helpers.glass_tail_slots.{engine2d_glass_tail_slots}
+use common.ui.theme_render_snapshot.{ThemeRenderSnapshot}
+use common.ui.generated.aetheric_dark_theme_snapshot.{aetheric_dark_theme_render_snapshot}
+use common.ui.generated.aqua_dark_theme_snapshot.{aqua_dark_theme_render_snapshot}
+use common.ui.generated.aqua_light_theme_snapshot.{aqua_light_theme_render_snapshot}
+use common.ui.generated.fluid_dark_theme_snapshot.{fluid_dark_theme_render_snapshot}
+use common.ui.generated.fluid_light_theme_snapshot.{fluid_light_theme_render_snapshot}
+use common.ui.generated.liquid_dark_theme_snapshot.{liquid_dark_theme_render_snapshot}
+use common.ui.generated.liquid_light_theme_snapshot.{liquid_light_theme_render_snapshot}
 
 fn _memo_config(w: i32, h: i32, blur: i32, tint: u32) -> Engine2dGlassMaterialConfig:
     Engine2dGlassMaterialConfig(
@@ -151,6 +162,98 @@ describe "Glass blur slot passes":
         val before = _slot_frame(60, 40, true)
         engine2d_glass_blur_region(frame, 60, 0, 0, 60, 40, 28)
         expect(_memo_differing(frame, before)).to_equal(0)
+
+# One glass of a 130 x 100 frame. gradient: 0 none, 1 over the surface, 2 alone.
+fn _tail_config(w: i32, h: i32, radius: i32, blur: i32, saturation: i32, fill: u32, gradient: i32, from_color: u32, to_color: u32) -> Engine2dGlassMaterialConfig:
+    Engine2dGlassMaterialConfig(
+        framebuffer_width: 130, framebuffer_height: 100,
+        x: 130 - w, y: (100 - h) / 2, width: w, height: h,
+        radius: radius, blur_radius: blur, saturation_milli: saturation,
+        surface_alpha_milli: (((fill >> 24) & 0xFFu32) as i64 * 1000 / 255) as i32,
+        surface_color: fill, gradient_from: from_color, gradient_to: to_color,
+        gradient_enabled: gradient > 0, gradient_layered_over_surface: gradient == 1)
+
+# Pixels on which the slot tail and the indexed tail disagree; each case prints
+# its own line, so a wrong tail cannot be taken for a wrong blur.
+fn _tail_wrong(label: text, frame: [u32], cfg: Engine2dGlassMaterialConfig) -> i64:
+    val fast = engine2d_draw_ir_glass_material_pixels(frame, cfg)
+    val safe = engine2d_draw_ir_glass_material_pixels_indexed_tail(frame, cfg)
+    val wrong = _memo_differing(fast, safe)
+    if wrong != 0:
+        print "TAIL differs: {label} box={cfg.width}x{cfg.height} radius={cfg.radius} saturation={cfg.saturation_milli} count={wrong} of {safe.len()}"
+    wrong
+
+describe "Glass tail over slots":
+    it "paints the spans itself, and refuses what it cannot paint exactly":
+        val w: i64 = 40
+        val blurred = _slot_frame(40, 30, false)
+        var out: [u32] = [0u32; 1200]
+        val tints: [u32] = [0x40FFFFFFu32; 30]
+        val taken = engine2d_glass_tail_slots(blurred, out, w, 30, 6, 1800, 0x80204060u32, tints)
+        if engine2d_blur_slot_shift() < 0:
+            expect(taken).to_equal(false)
+        else:
+            expect(taken).to_equal(true)
+            # Corner squares stay untouched, everything else is opaque.
+            var untouched = 0
+            var opaque = 0
+            for c in out:
+                if c == 0u32:
+                    untouched = untouched + 1
+                if (c >> 24) == 255u32:
+                    opaque = opaque + 1
+            expect(untouched).to_equal(4 * 36)
+            expect(opaque).to_equal(1200 - 4 * 36)
+        expect(engine2d_glass_tail_slots(_slot_frame(40, 30, true), out, w, 30, 6, 1800, 0x80204060u32, tints)).to_equal(false)
+        expect(engine2d_glass_tail_slots(blurred, out, w, 30, 16, 1800, 0x80204060u32, tints)).to_equal(false)
+        expect(engine2d_glass_tail_slots(blurred, out, w, 30, 6, 3001, 0x80204060u32, tints)).to_equal(false)
+        expect(engine2d_glass_tail_slots(blurred, out, w, 29, 6, 1800, 0x80204060u32, tints)).to_equal(false)
+
+    it "equals the indexed tail for every theme's window and title bar, corners included":
+        val frame = _slot_frame(130, 100, false)
+        val snapshots: [ThemeRenderSnapshot] = [
+            aetheric_dark_theme_render_snapshot(), aqua_dark_theme_render_snapshot(),
+            aqua_light_theme_render_snapshot(), fluid_dark_theme_render_snapshot(),
+            fluid_light_theme_render_snapshot(), liquid_dark_theme_render_snapshot(),
+            liquid_light_theme_render_snapshot()]
+        var wrong: i64 = 0
+        var compared = 0
+        for snapshot in snapshots:
+            val m = snapshot.material
+            val body = if m.window_gradient_available: 1 else: 0
+            val sat = m.backdrop_saturation_milli
+            val radius = m.corner_radius_px
+            val blur = m.backdrop_blur_px
+            wrong = wrong + _tail_wrong(snapshot.id + " window", frame, _tail_config(
+                110, 90, radius, blur, sat, m.window_fill_rgba, body,
+                m.window_gradient_start_rgba, m.window_gradient_end_rgba))
+            wrong = wrong + _tail_wrong(snapshot.id + " title", frame, _tail_config(
+                110, 28, radius, blur, sat, m.active_title_fill_rgba, 0, 0u32, 0u32))
+            wrong = wrong + _tail_wrong(snapshot.id + " inactive title", frame, _tail_config(
+                110, 28, radius, blur, sat, m.inactive_title_fill_rgba, 0, 0u32, 0u32))
+            compared = compared + 3
+        expect(compared).to_equal(21)
+        expect(wrong).to_equal(0)
+
+    it "equals the indexed tail at the limits of every value":
+        var wrong: i64 = 0
+        var compared = 0
+        for translucent in [false, true]:
+            val frame = _slot_frame(130, 100, translucent)
+            # Blur 0 keeps the hard colours, the strongest input for saturation.
+            for saturation in [0, 1, 999, 1000, 1001, 1800, 3000, 9000]:
+                for fill in [0x00FFFFFFu32, 0x01FF0000u32, 0x9A204060u32, 0xFFFFFFFFu32]:
+                    for gradient in [0, 1, 2]:
+                        wrong = wrong + _tail_wrong("limits fill={fill} gradient={gradient} translucent={translucent}", frame,
+                            _tail_config(60, 41, 9, 0, saturation, fill, gradient, 0xFF00FF80u32, 0x00FF0010u32))
+                        compared = compared + 1
+            # Square, pill, larger than half, one pixel, one row, one column.
+            for box in [[60, 41, 0], [60, 40, 20], [41, 60, 99], [1, 1, 5], [90, 1, 0], [1, 90, 0], [3, 3, 1]]:
+                wrong = wrong + _tail_wrong("shape translucent={translucent}", frame,
+                    _tail_config(box[0] as i32, box[1] as i32, box[2] as i32, 28, 1800, 0x80204060u32, 1, 0x40FFFFFFu32, 0x10FFFFFFu32))
+                compared = compared + 1
+        expect(compared).to_equal(206)
+        expect(wrong).to_equal(0)
 
 describe "Glass backdrop memo":
     it "returns the uncached pixels for an unchanged backdrop without blurring again":

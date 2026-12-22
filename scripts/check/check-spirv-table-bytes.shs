@@ -1,0 +1,116 @@
+#!/bin/sh
+# check-spirv-table-bytes.shs -- every embedded SPIR-V table keeps its exact
+# bytes, and no literal is large enough to cost gigabytes in a native build.
+#
+#   sh scripts/check/check-spirv-table-bytes.shs [--selftest | --write]
+#
+# Compares each public table function with config/check/spirv_table_bytes.txt:
+#   <file> <function> <bytes> <sha256 of the bytes as lower-case hex text>
+# and fails when one literal holds more than 480 bytes.
+#
+# This proves that the bytes did not change. It does not prove that they belong
+# to the GLSL: the check-*-spirv-pinned.shs scripts do that, for the shaders
+# they cover. After an intended shader change run the generator, then --write.
+#
+# Last line: PASS exit 0, FAIL exit 1, ERROR (nothing was checked) exit 2.
+set -eu
+_hs_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$_hs_root/scripts/lib/host.shs"
+dir="$_hs_root/src/lib/gc_async_mut/gpu/engine2d"
+pins="$_hs_root/config/check/spirv_table_bytes.txt"
+limit=480
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/spirv_tables.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+
+# list_tables <dir> : one line per public table, "<file> <function> <bytes> <hex>"
+list_tables() {
+    for f in "$1"/backend_vulkan*spirv*.spl; do
+        [ -f "$f" ] || continue
+        tr -d '\r' < "$f" | awk -v file="$(basename "$f")" -v limit="$limit" '
+        function value(n, depth,    out, k, c) {
+            if (depth > 8) { print "BAD " file " " n " recursion"; return "" }
+            if (n in lit) return lit[n]
+            out = ""
+            for (k = 1; k <= calls[n]; k++) { c = call[n, k]; if (c in known) out = out value(c, depth + 1); else print "BAD " file " " n " calls missing " c }
+            return out
+        }
+        /^(pub )?fn / {
+            name = $0; sub(/^(pub )?fn /, "", name); sub(/\(.*/, "", name)
+            known[name] = 1; order[++count] = name; doc = 0; inlit = 0; next
+        }
+        name == "" { next }
+        /^    """/ { if (gsub(/"""/, "&") == 1) doc = !doc; next }
+        doc { next }
+        { sub(/#.*/, "") }
+        /^    \[[[:space:]]*$/ { inlit = 1; body = ""; next }
+        inlit && /^    \]/ {
+            inlit = 0; lit[name] = body
+            if (length(body) / 2 > limit) print "BAD " file " " name " literal of " length(body) / 2 " bytes, limit " limit
+            next
+        }
+        inlit {
+            m = split($0, w, ",")
+            for (k = 1; k <= m; k++) {
+                x = w[k]; gsub(/[[:space:]]/, "", x); sub(/u8$/, "", x)
+                if (x == "") continue
+                if (x !~ /^0x[0-9A-Fa-f][0-9A-Fa-f]$/) { print "BAD " file " " name " unreadable value " x; continue }
+                body = body tolower(substr(x, 3))
+            }
+            next
+        }
+        {
+            rest = $0
+            while (match(rest, /_?spirv_[a-z0-9_]+\(\)/)) {
+                c = substr(rest, RSTART, RLENGTH - 2); rest = substr(rest, RSTART + RLENGTH)
+                call[name, ++calls[name]] = c
+            }
+        }
+        END {
+            for (i = 1; i <= count; i++) if (order[i] ~ /^spirv_/) {
+                v = value(order[i], 0); print "TABLE " file " " order[i] " " length(v) / 2 " " v
+            }
+        }'
+    done
+}
+
+# scan <dir> <out> : writes the comparable list; returns 1 after printing problems
+scan() {
+    list_tables "$1" > "$tmp/raw"
+    : > "$2"
+    while read -r tag file fn size hex; do
+        [ "$tag" = TABLE ] || continue
+        printf '%s' "$hex" > "$tmp/one"
+        echo "$file $fn $size $(host_sha256_file "$tmp/one")" >> "$2"
+    done < "$tmp/raw"
+    ! grep '^BAD ' "$tmp/raw"
+}
+
+compare() { # <dir> <pins>
+    scan "$1" "$tmp/now" || return 1
+    [ -s "$tmp/now" ] || return 2
+    diff "$2" "$tmp/now"
+}
+
+case "${1:-}" in
+--write)
+    scan "$dir" "$tmp/new" && [ -s "$tmp/new" ] || { echo "ERROR — nothing was written"; exit 2; }
+    cp "$tmp/new" "$pins"; echo "wrote $(wc -l < "$pins" | tr -d ' ') tables to $pins"; exit 0 ;;
+--selftest)
+    mkdir "$tmp/t"; cp "$dir"/backend_vulkan*spirv*.spl "$tmp/t/"; f="$tmp/t/backend_vulkan_font_spirv.spl"; cp "$f" "$tmp/good"
+    compare "$tmp/t" "$pins" > /dev/null || { echo "FAIL — selftest: the unchanged copy does not pass"; exit 1; }
+    try() { if compare "$tmp/t" "$pins" > /dev/null; then echo "FAIL — selftest: $1 was not noticed"; exit 1; fi; cp "$tmp/good" "$f"; }
+    awk '!d && /^        0x/ { b = substr($0, 11, 2); sub(/0x[0-9A-Fa-f][0-9A-Fa-f]/, (b == "00" ? "0x01" : "0x00")); d = 1 } { print }' "$tmp/good" > "$f"; try "a changed byte"
+    awk '!d && /^        0x/ { d = 1; next } { print }' "$tmp/good" > "$f"; try "a missing row"
+    awk '!d && /^        _spirv_font.*_part_[a-z]+\(\),/ { d = 1; next } { print }' "$tmp/good" > "$f"; try "a missing part"
+    awk '!d && /^        0x/ { for (i = 0; i < 41; i++) print; d = 1; next } { print }' "$tmp/good" > "$f"
+    compare "$tmp/t" "$pins" | grep -q 'literal of' || { echo "FAIL — selftest: an oversized literal was not named"; exit 1; }
+    echo "PASS — selftest: changed byte, missing row, missing part and oversized literal are all refused"; exit 0 ;;
+"") ;;
+*) echo "ERROR — nothing was checked (unknown option $1)"; exit 2 ;;
+esac
+
+[ -s "$pins" ] || { echo "ERROR — nothing was checked (no $pins)"; exit 2; }
+rc=0; compare "$dir" "$pins" || rc=$?
+[ "$rc" -eq 2 ] && { echo "ERROR — nothing was checked (no tables found)"; exit 2; }
+[ "$rc" -eq 0 ] || { echo "FAIL — a table changed, is missing, or has a literal over $limit bytes"; exit 1; }
+echo "PASS — $(wc -l < "$tmp/now" | tr -d ' ') tables, $(awk '{ s += $3 } END { print s }' "$tmp/now") bytes, no literal over $limit"
