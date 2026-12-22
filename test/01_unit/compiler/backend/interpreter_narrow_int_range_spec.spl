@@ -37,6 +37,26 @@ fn run_pure_hir_interp(source: text) -> text:
                 case _: "err:"
             kind_tag + err.message
 
+fn lowering_errors(source: text) -> text:
+    val file = "testdata/interpreter_narrow_int_range.spl"
+    val parsed = parse_full_frontend(source, file, "interpreter_narrow_int_range", Logger(level: 0))
+    var lowering = HirLowering.with_filename(file)
+    lowering.lower_module(parsed)
+    var out = ""
+    for error in lowering.errors:
+        out = out + error.message
+    out
+
+fn int_literal(value: i64) -> HirExpr:
+    HirExpr(kind: HirExprKind.IntLit(value, None), has_type_: false, type_: HirType(kind: HirTypeKind.Int(64, true), span: Span.default()), span: Span.default())
+
+fn compound_lowering_errors(bits: i64, signed: bool, op: HirAssignOp, operand: i64) -> i64:
+    val sp = Span.default()
+    val target = HirExpr(kind: HirExprKind.NamedVar(SymbolId.new(1), "x"), has_type_: true, type_: HirType(kind: HirTypeKind.Int(bits, signed), span: sp), span: sp)
+    var lowering = HirLowering.with_filename("compound.spl")
+    lowering.validate_contextual_integer_assignment(target, Some(op), int_literal(operand))
+    lowering.errors.len()
+
 describe "REQ-1147 pure-Simple HIR interpreter narrow integer range (E1003)":
     it "accepts valid boundary literals across u8, i8, i32, Option, Array, and calls":
         step("Execute boundary literals 0/255 (u8), -128/127 (i8), and -2147483648/2147483647 (i32)")
@@ -73,24 +93,47 @@ describe "REQ-1147 pure-Simple HIR interpreter narrow integer range (E1003)":
         # 0 + 255 + (-128) + 127 + 255 + 255 + 1024 + (-128 - 1) + 255 + 0 = 1914
         expect(run_pure_hir_interp(source)).to_equal("ok-int:1914")
 
-    it "allows explicit narrowing casts, compound assignments, and inferred array writes":
-        step("Execute explicit casts, compound assignment operands, and an inferred array element write")
+    it "wraps explicit narrowing casts and in-range compound operands":
+        step("Execute explicit casts and compound assignments whose operand fits the slot")
         val source =
             "fn main() -> i64:\n" +
-            "    val wrapped: u8 = 256 as u8\n" +
-            "    var x: i8 = 127\n" +
-            "    x -= 200\n" +
-            "    var xs = [0 as u8]\n" +
-            "    xs[0] = 256\n" +
-            "    var declared_xs: [u8] = [0]\n" +
-            "    declared_xs[0] += 258\n" +
-            "    (wrapped as i64) + (x as i64) + (xs[0] as i64) + (declared_xs[0] as i64)\n"
-        # 256 + (-73) + 256 + 2 = 441. Only the last term changed: `+= 258` on a
-        # u8 element was pinned as 258; the seed interpreter, the seed JIT and
-        # native code store 2. The two 256 terms are today's interpreter, not
-        # the right answer: native code gives 0 for both. Open in
-        # selfhosted_signed_narrow_int_no_wrap_2026-12-22.
-        expect(run_pure_hir_interp(source)).to_equal("ok-int:441")
+            "    val wrapped: u8 = 257 as u8\n" +
+            "    var x: i8 = -100\n" +
+            "    x -= 100\n" +
+            "    var xs = [200 as u8]\n" +
+            "    xs[0] += 100\n" +
+            "    var declared_xs: [u8] = [200]\n" +
+            "    declared_xs[0] += 101\n" +
+            "    var y: i32 = 1\n" +
+            "    y *= 2147483647\n" +
+            "    y += 2\n" +
+            "    (wrapped as i64) + (x as i64) * 10 + (xs[0] as i64) * 1000 + (declared_xs[0] as i64) * 100000 + (y as i64) * 10000000\n"
+        # 1, -200 -> 56, 300 -> 44, 301 -> 45, 2^31 + 1 -> -2147483647.
+        expect(run_pure_hir_interp(source)).to_equal("ok-int:-21474836465455439")
+
+    it "rejects an out-of-range literal in an inferred slot and as a compound operand":
+        step("An array written [0 as u8] is a [u8]: 256 is refused as in a declared one")
+        expect(run_pure_hir_interp("fn main() -> i64:\n    var xs = [0 as u8]\n    xs[0] = 256\n    0\n")).to_equal("type-err:E1003: literal 256 is out of range for u8")
+        expect(run_pure_hir_interp("fn main() -> i64:\n    var xs = [0 as u8; 3]\n    xs[1] = -1\n    0\n")).to_equal("type-err:E1003: literal -1 is out of range for u8")
+        expect(run_pure_hir_interp("fn main() -> i64:\n    var x = 1 as u8\n    x = 256\n    0\n")).to_equal("type-err:E1003: literal 256 is out of range for u8")
+        step("The operand of a compound assignment is held to the same range")
+        expect(run_pure_hir_interp("fn main() -> i64:\n    var xs: [u8] = [0]\n    xs[0] += 258\n    0\n")).to_equal("type-err:E1003: literal 258 is out of range for u8")
+        expect(run_pure_hir_interp("fn main() -> i64:\n    var xs = [0 as u8]\n    xs[0] += 258\n    0\n")).to_equal("type-err:E1003: literal 258 is out of range for u8")
+        expect(run_pure_hir_interp("fn main() -> i64:\n    var x: i8 = 127\n    x -= 200\n    0\n")).to_equal("type-err:E1003: literal 200 is out of range for i8")
+        step("HIR lowering reports each of them, so a native build refuses it too")
+        for body in ["var xs = [0 as u8]\n    xs[0] = 256", "var xs = [0 as u8; 3]\n    xs[1] = 256", "var x = 1 as u8\n    x = 256", "var xs: [u8] = [0]\n    xs[0] += 256"]:
+            expect(lowering_errors("fn main() -> i64:\n    " + body + "\n    0\n")).to_contain("256")
+        expect(lowering_errors("fn main() -> i64:\n    var xs = [0 as u8]\n    xs[0] = 255\n    xs[0] += 255\n    var w = [0]\n    w[0] = 256\n    0\n")).to_equal("")
+
+    it "accepts a bit pattern wider than the slot as the operand of a bit operation":
+        # No lane has syntax for `^=`, `|=` or `<<=` yet, and the interpreter
+        # refuses them as not implemented, so HIR lowering is asked directly.
+        step("x ^= 0x80000000 on an i32 and x |= 0x1F0 on a u8 raise no E1003")
+        expect(compound_lowering_errors(32, true, HirAssignOp.BitXor, 2147483648)).to_equal(0)
+        expect(compound_lowering_errors(8, false, HirAssignOp.BitOr, 496)).to_equal(0)
+        step("The same literals are refused as arithmetic operands")
+        expect(compound_lowering_errors(32, true, HirAssignOp.Sub, 2147483648)).to_equal(1)
+        expect(compound_lowering_errors(8, false, HirAssignOp.Mul, 496)).to_equal(1)
 
     it "rejects out-of-range u8 and i8 Let bindings with E1003":
         step("Reject 256 and -1 for u8, and 128 and -129 for i8")

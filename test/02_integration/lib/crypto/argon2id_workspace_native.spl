@@ -1,0 +1,90 @@
+# Argon2id through reused workspaces, as a standalone program for the
+# native-compiled lane. Run by argon2id_native_vectors_test.shs.
+#
+#   argon2id_workspace_native               141 cases in mixed order on six
+#                                           workspaces; prints one line per case
+#   argon2id_workspace_native loop <m> <t> <p> <n>   n hashes on one workspace,
+#                                           nothing else after the first; the
+#                                           caller compares heap use across n
+#
+# Provenance: the SHA-256 in argon2id_native_vectors_test.shs is of the output
+# of this program after every line was compared with the reference library
+# (libargon2.so.1, argon2id_ctx, 2026-12-23).
+use std.sffi.cli_args.{cli_get_args}
+use std.common.crypto.argon2.{argon2id_bytes_ks, argon2id_workspace, argon2id_hash_with}
+use std.common.crypto.argon2.{Argon2Workspace, Argon2Cost, Argon2Passes, Argon2MemoryKib, Argon2Lanes, Argon2Status}
+use std.common.crypto.types.{bytes_to_hex}
+
+fn _pattern(case_index: i64, factor: i64, count: i64) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < count:
+        out.push(((case_index * 31 + i * factor + count) & 255).to_u8())
+        i = i + 1
+    out
+
+fn _cost(t: i64, m: i64, p: i64) -> Argon2Cost:
+    Argon2Cost(passes: Argon2Passes(value: t), memory: Argon2MemoryKib(value: m), lanes: Argon2Lanes(value: p))
+
+fn _hashed(status: Argon2Status) -> bool:
+    match status:
+        case Argon2Status.Hashed: true
+        case _: false
+
+fn _compare() -> i64:
+    val memories = [8, 16, 32, 64, 256, 1027]
+    val lanes = [1, 1, 4, 2, 3, 2]
+    val tag_lengths = [4, 5, 16, 32, 37, 63, 64, 65, 96, 100, 1024]
+    var workspaces: [Argon2Workspace] = []
+    var w = 0
+    while w < 6:
+        match argon2id_workspace(_cost(1, memories[w], lanes[w])):
+            case Some(ws): workspaces.push(ws)
+            case None: return 1
+        w = w + 1
+    var bad = 0
+    var c = 0
+    while c < 141:
+        val at = (c * 5) % 6
+        val t = 1 + c % 3
+        val m = memories[at]
+        val p = lanes[at]
+        val password = _pattern(c, 7, (c * 37) % 300)
+        val salt = _pattern(c, 11, 8 + c % 25)
+        val key = _pattern(c, 13, if c % 2 == 0: 0 else: (c * 5) % 64)
+        val assoc = _pattern(c, 17, if c % 3 == 0: 0 else: (c * 3) % 150)
+        val tag_len = tag_lengths[c % 11]
+        var tag: [u8] = [0u8; tag_len]
+        if not _hashed(argon2id_hash_with(workspaces[at], _cost(t, m, p), password, salt, key, assoc, tag)):
+            print "FAIL case {c}: refused"
+            bad = bad + 1
+        if bytes_to_hex(tag) != bytes_to_hex(argon2id_bytes_ks(password, salt, key, assoc, t, m, p, tag_len)):
+            print "FAIL case {c}: the workspace changes the tag"
+            bad = bad + 1
+        print "{c} t={t} m={m} p={p} {bytes_to_hex(password)}/{bytes_to_hex(salt)}/{bytes_to_hex(key)}/{bytes_to_hex(assoc)} {bytes_to_hex(tag)}"
+        c = c + 1
+    bad
+
+fn _loop(m: i64, t: i64, p: i64, count: i64) -> i64:
+    val cost = _cost(t, m, p)
+    val password = _pattern(1, 7, 20)
+    val salt = _pattern(1, 11, 16)
+    val empty: [u8] = []
+    var tag: [u8] = [0u8; 32]
+    match argon2id_workspace(cost):
+        case None: return 1
+        case Some(ws):
+            var done = 0
+            var good = 0
+            while done < count:
+                if _hashed(argon2id_hash_with(ws, cost, password, salt, empty, empty, tag)):
+                    good = good + 1
+                done = done + 1
+            print "{good} {bytes_to_hex(tag)}"
+            return if good == count: 0 else: 1
+
+fn main() -> i64:
+    val args = cli_get_args()
+    if args.len() >= 6 and args[1] == "loop":
+        return _loop(args[2].to_int() ?? 0, args[3].to_int() ?? 0, args[4].to_int() ?? 0, args[5].to_int() ?? 0)
+    _compare()

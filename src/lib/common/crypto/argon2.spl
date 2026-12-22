@@ -10,6 +10,8 @@
 # Public API:
 #   argon2id_bytes(password, salt, t_cost, m_cost, parallelism, tag_len) -> [u8]
 #   argon2id_bytes_ks(password, salt, key, assoc_data, t_cost, m_cost, parallelism, tag_len) -> [u8]
+#   argon2id_workspace(cost), argon2id_hash_with(workspace, cost, ..., tag): the
+#     same hash without heap use, for a heap that does not give memory back
 #
 # Parameters (RFC 9106 §3.1, with this module's upper limits):
 #   t_cost      — number of passes (1..1024)
@@ -30,9 +32,9 @@
 #   arithmetically (seen on rc.78, 2026-12-22), which corrupts every tag.
 #
 # SECRETS
-#   The H_0 input (it contains the password), C, the derived bytes and the
-#   block matrix are zeroed before returning. What BLAKE2b and G leave in
-#   registers, on the stack or in the 16-word round scratch is not.
+#   The password goes straight into BLAKE2b's block buffer. That buffer, the
+#   hash states, C, the derived bytes, the block matrix and all scratch objects
+#   are zeroed before returning. What stays in registers or on the stack is not.
 #
 # PERFORMANCE
 #   Memory is m KiB plus about 8 MiB. Hosted runtimes free it on return if a
@@ -49,8 +51,7 @@
 #   RFC 9106 §3.6 — Permutation P (one BLAKE2b round)
 #   RFC 9106 Appendix B.4 — Argon2id test vector
 
-use std.common.crypto.secure_memory.{secure_zero_u8_slots}
-use std.common.crypto.blake2.{blake2b_512_bytes, _blake2b_core}
+use std.common.crypto.blake2.{_Blake2bState, _blake2b_new_state, _blake2b_init, _blake2b_compress, _blake2b_digest_byte}
 # The scratch-scope wrappers of the sibling module, not the std.*.sffi.transient
 # facade: SimpleOS closures reach this file through crypto.purpose, and their
 # runtimes do not define the session-heap externs that facade also declares.
@@ -72,10 +73,6 @@ fn _a2_version() -> i64:
 # Endianness helpers — RFC 9106 uses little-endian throughout
 # ============================================================================
 
-# Buffers that hold the password or key material are allocated at their final
-# size and written in place: growing or copying one would leave a stale copy
-# that the wipe at the end cannot reach.
-
 fn _a2_put_le32(mut buf: [u8], off: i64, x: i64):
     """Write the low 32 bits of x at buf[off..off+4]."""
     buf[off] = (x & 255).to_u8()
@@ -83,13 +80,9 @@ fn _a2_put_le32(mut buf: [u8], off: i64, x: i64):
     buf[off + 2] = ((x >> 16) & 255).to_u8()
     buf[off + 3] = ((x >> 24) & 255).to_u8()
 
-fn _a2_put_bytes(mut buf: [u8], off: i64, src: [u8]):
-    """Copy src to buf[off..off+src.len()]."""
-    val n = src.len() as i64
-    var i: i64 = 0
-    while i < n:
-        buf[off + i] = src[i]
-        i = i + 1
+fn _a2_wipe(mut buf: [u8]):
+    """Zero the whole buffer. secure_zero_u8_slots would allocate a report."""
+    buf.fill_span(0, buf.len() as i64, 0u8)
 
 fn _a2_xor_u64_le(mut buf: [u8], off: i64, x: u64):
     """XOR x, little-endian, into buf[off..off+8]."""
@@ -108,6 +101,69 @@ fn _a2_read_u64_le(buf: [u8], off: i64) -> u64:
     w
 
 # ============================================================================
+# Streaming BLAKE2b on reused buffers
+#
+# Secrets go from the caller's array straight into `block`, so no other copy of
+# the password exists.
+# ============================================================================
+
+class _A2Hash:
+    var state: _Blake2bState
+    var block: [u8]      # 128 bytes
+    var filled: i64      # bytes waiting in block
+    var total: i64       # bytes compressed before block
+    var size: i64        # digest length
+
+fn _a2_new_hash() -> _A2Hash:
+    _A2Hash(state: _blake2b_new_state(), block: [0u8; 128], filled: 0, total: 0, size: 64)
+
+fn _a2_hash_start(h: _A2Hash, size: i64):
+    """Begin a digest of `size` bytes, 1..64. The size is part of the hash's
+    parameter block, so a short digest is not a prefix of a longer one."""
+    _blake2b_init(h.state, size)
+    h.filled = 0
+    h.total = 0
+    h.size = size
+
+fn _a2_hash_byte(h: _A2Hash, value: u8):
+    if h.filled == 128:
+        h.total = h.total + 128
+        _blake2b_compress(h.state, h.block, 0, 128, h.total, false)
+        h.filled = 0
+    h.block[h.filled] = value
+    h.filled = h.filled + 1
+
+fn _a2_hash_bytes(h: _A2Hash, src: [u8]):
+    val n = src.len() as i64
+    var i: i64 = 0
+    while i < n:
+        _a2_hash_byte(h, src[i])
+        i = i + 1
+
+fn _a2_hash_le32(h: _A2Hash, x: i64):
+    _a2_hash_byte(h, (x & 255).to_u8())
+    _a2_hash_byte(h, ((x >> 8) & 255).to_u8())
+    _a2_hash_byte(h, ((x >> 16) & 255).to_u8())
+    _a2_hash_byte(h, ((x >> 24) & 255).to_u8())
+
+fn _a2_hash_sized(h: _A2Hash, src: [u8]):
+    """LE32(length) || src"""
+    _a2_hash_le32(h, src.len() as i64)
+    _a2_hash_bytes(h, src)
+
+fn _a2_hash_finish(h: _A2Hash, mut out: [u8]):
+    """Write the digest to the start of out."""
+    _blake2b_compress(h.state, h.block, 0, h.filled, h.total + h.filled, true)
+    var i: i64 = 0
+    while i < h.size:
+        out[i] = _blake2b_digest_byte(h.state, i).to_u8()
+        i = i + 1
+
+fn _a2_wipe_hash(h: _A2Hash):
+    _a2_wipe(h.block)
+    _blake2b_init(h.state, 64)
+
+# ============================================================================
 # H' — variable-length BLAKE2b-based hash (RFC 9106 §3.3)
 #
 # H'^T(A):
@@ -120,86 +176,34 @@ fn _a2_read_u64_le(buf: [u8], off: i64) -> u64:
 #     output = V_1[0:32] || V_2[0:32] || ... || V_r[0:32] || V_{r+1}
 # ============================================================================
 
-fn _a2_blake2b_n(data: [u8], out_len: i64) -> [u8]:
-    """BLAKE2b with a digest of out_len bytes, 1..64.
-
-    The digest length is part of the hash's parameter block, so a short digest
-    is not a prefix of a longer one.
-    """
-    _blake2b_core(data, out_len)
-
-fn _a2_h_prime(input: [u8], t_len: i64) -> [u8]:
-    """Variable-length hash H'^T(A) per RFC 9106 §3.3. Wipes its copies."""
-    # LE32(T) || A
-    var prefixed: [u8] = [0u8; (input.len() as i64) + 4]
-    _a2_put_le32(prefixed, 0, t_len)
-    _a2_put_bytes(prefixed, 4, input)
-
+fn _a2_h_prime(h: _A2Hash, mut v: [u8], input: [u8], mut out: [u8]):
+    """out = H'^T(input), T = out.len(). v holds V_k: 64 bytes, not wiped here."""
+    val t_len = out.len() as i64
+    _a2_hash_start(h, if t_len <= 64: t_len else: 64)
+    _a2_hash_le32(h, t_len)
+    _a2_hash_bytes(h, input)
     if t_len <= 64:
-        val short = _a2_blake2b_n(prefixed, t_len)
-        secure_zero_u8_slots(prefixed)
-        return short
+        _a2_hash_finish(h, out)
+        return
+    _a2_hash_finish(h, v)
 
-    # Long-output path: r = ceil(T/32) - 2; final_len = T - 32*r
     val r: i64 = (t_len + 31) / 32 - 2
-    var out: [u8] = [0u8; t_len]
-    var v = blake2b_512_bytes(prefixed)
-    secure_zero_u8_slots(prefixed)
-
-    # First 32 bytes of each of V_1 .. V_r
     var k: i64 = 0
     while k < r:
+        # First 32 bytes of each of V_1 .. V_r
         var i: i64 = 0
         while i < 32:
             out[k * 32 + i] = v[i]
             i = i + 1
         # The last block, V_{r+1}, takes all that remains: 33..64 bytes.
-        val next_len = if k == r - 1: t_len - 32 * r else: 64
-        val next = _a2_blake2b_n(v, next_len)
-        secure_zero_u8_slots(v)
-        v = next
+        _a2_hash_start(h, if k == r - 1: t_len - 32 * r else: 64)
+        _a2_hash_bytes(h, v)
+        _a2_hash_finish(h, v)
         k = k + 1
-    _a2_put_bytes(out, 32 * r, v)
-    secure_zero_u8_slots(v)
-    out
-
-# ============================================================================
-# H_0 — initial 64-byte hash (RFC 9106 §3.2)
-#
-# H_0 = BLAKE2b-64(
-#   LE32(p) || LE32(T) || LE32(m) || LE32(t) || LE32(v) || LE32(y)
-#   || LE32(|P|) || P || LE32(|S|) || S || LE32(|K|) || K || LE32(|X|) || X
-# )
-# ============================================================================
-
-fn _a2_h0(parallelism: i64, tag_len: i64, m_cost: i64, t_cost: i64,
-          password: [u8], salt: [u8], key: [u8], assoc: [u8]) -> [u8]:
-    val pwd_len = password.len() as i64
-    val salt_len = salt.len() as i64
-    val key_len = key.len() as i64
-    val assoc_len = assoc.len() as i64
-    var buf: [u8] = [0u8; 40 + pwd_len + salt_len + key_len + assoc_len]
-    _a2_put_le32(buf, 0, parallelism)
-    _a2_put_le32(buf, 4, tag_len)
-    _a2_put_le32(buf, 8, m_cost)
-    _a2_put_le32(buf, 12, t_cost)
-    _a2_put_le32(buf, 16, _a2_version())
-    _a2_put_le32(buf, 20, _a2_type_id())
-    var off: i64 = 24
-    _a2_put_le32(buf, off, pwd_len)
-    _a2_put_bytes(buf, off + 4, password)
-    off = off + 4 + pwd_len
-    _a2_put_le32(buf, off, salt_len)
-    _a2_put_bytes(buf, off + 4, salt)
-    off = off + 4 + salt_len
-    _a2_put_le32(buf, off, key_len)
-    _a2_put_bytes(buf, off + 4, key)
-    off = off + 4 + key_len
-    _a2_put_le32(buf, off, assoc_len)
-    _a2_put_bytes(buf, off + 4, assoc)
-    val h0 = blake2b_512_bytes(buf)
-    secure_zero_u8_slots(buf)
-    h0
+    var j: i64 = 32 * r
+    while j < t_len:
+        out[j] = v[j - 32 * r]
+        j = j + 1
 
 # ============================================================================
 # Block storage
@@ -380,181 +384,296 @@ fn _a2_zero_block() -> _A2Block:
         w120: 0, w121: 0, w122: 0, w123: 0, w124: 0, w125: 0, w126: 0, w127: 0
     )
 
+fn _a2_wipe_round(s: _A2Round):
+    s.v0 = 0
+    s.v1 = 0
+    s.v2 = 0
+    s.v3 = 0
+    s.v4 = 0
+    s.v5 = 0
+    s.v6 = 0
+    s.v7 = 0
+    s.v8 = 0
+    s.v9 = 0
+    s.v10 = 0
+    s.v11 = 0
+    s.v12 = 0
+    s.v13 = 0
+    s.v14 = 0
+    s.v15 = 0
+
 fn _a2_zero_round() -> _A2Round:
     _A2Round(
         v0: 0, v1: 0, v2: 0, v3: 0, v4: 0, v5: 0, v6: 0, v7: 0,
         v8: 0, v9: 0, v10: 0, v11: 0, v12: 0, v13: 0, v14: 0, v15: 0
     )
 
-fn _a2_bytes_to_block(buf: [u8]) -> _A2Block:
+fn _a2_load_block(b: _A2Block, buf: [u8]):
     """1024 bytes (little-endian) -> 128 u64 words."""
-    _A2Block(
-        w0: _a2_read_u64_le(buf, 0), w1: _a2_read_u64_le(buf, 8), w2: _a2_read_u64_le(buf, 16), w3: _a2_read_u64_le(buf, 24),
-        w4: _a2_read_u64_le(buf, 32), w5: _a2_read_u64_le(buf, 40), w6: _a2_read_u64_le(buf, 48), w7: _a2_read_u64_le(buf, 56),
-        w8: _a2_read_u64_le(buf, 64), w9: _a2_read_u64_le(buf, 72), w10: _a2_read_u64_le(buf, 80), w11: _a2_read_u64_le(buf, 88),
-        w12: _a2_read_u64_le(buf, 96), w13: _a2_read_u64_le(buf, 104), w14: _a2_read_u64_le(buf, 112), w15: _a2_read_u64_le(buf, 120),
-        w16: _a2_read_u64_le(buf, 128), w17: _a2_read_u64_le(buf, 136), w18: _a2_read_u64_le(buf, 144), w19: _a2_read_u64_le(buf, 152),
-        w20: _a2_read_u64_le(buf, 160), w21: _a2_read_u64_le(buf, 168), w22: _a2_read_u64_le(buf, 176), w23: _a2_read_u64_le(buf, 184),
-        w24: _a2_read_u64_le(buf, 192), w25: _a2_read_u64_le(buf, 200), w26: _a2_read_u64_le(buf, 208), w27: _a2_read_u64_le(buf, 216),
-        w28: _a2_read_u64_le(buf, 224), w29: _a2_read_u64_le(buf, 232), w30: _a2_read_u64_le(buf, 240), w31: _a2_read_u64_le(buf, 248),
-        w32: _a2_read_u64_le(buf, 256), w33: _a2_read_u64_le(buf, 264), w34: _a2_read_u64_le(buf, 272), w35: _a2_read_u64_le(buf, 280),
-        w36: _a2_read_u64_le(buf, 288), w37: _a2_read_u64_le(buf, 296), w38: _a2_read_u64_le(buf, 304), w39: _a2_read_u64_le(buf, 312),
-        w40: _a2_read_u64_le(buf, 320), w41: _a2_read_u64_le(buf, 328), w42: _a2_read_u64_le(buf, 336), w43: _a2_read_u64_le(buf, 344),
-        w44: _a2_read_u64_le(buf, 352), w45: _a2_read_u64_le(buf, 360), w46: _a2_read_u64_le(buf, 368), w47: _a2_read_u64_le(buf, 376),
-        w48: _a2_read_u64_le(buf, 384), w49: _a2_read_u64_le(buf, 392), w50: _a2_read_u64_le(buf, 400), w51: _a2_read_u64_le(buf, 408),
-        w52: _a2_read_u64_le(buf, 416), w53: _a2_read_u64_le(buf, 424), w54: _a2_read_u64_le(buf, 432), w55: _a2_read_u64_le(buf, 440),
-        w56: _a2_read_u64_le(buf, 448), w57: _a2_read_u64_le(buf, 456), w58: _a2_read_u64_le(buf, 464), w59: _a2_read_u64_le(buf, 472),
-        w60: _a2_read_u64_le(buf, 480), w61: _a2_read_u64_le(buf, 488), w62: _a2_read_u64_le(buf, 496), w63: _a2_read_u64_le(buf, 504),
-        w64: _a2_read_u64_le(buf, 512), w65: _a2_read_u64_le(buf, 520), w66: _a2_read_u64_le(buf, 528), w67: _a2_read_u64_le(buf, 536),
-        w68: _a2_read_u64_le(buf, 544), w69: _a2_read_u64_le(buf, 552), w70: _a2_read_u64_le(buf, 560), w71: _a2_read_u64_le(buf, 568),
-        w72: _a2_read_u64_le(buf, 576), w73: _a2_read_u64_le(buf, 584), w74: _a2_read_u64_le(buf, 592), w75: _a2_read_u64_le(buf, 600),
-        w76: _a2_read_u64_le(buf, 608), w77: _a2_read_u64_le(buf, 616), w78: _a2_read_u64_le(buf, 624), w79: _a2_read_u64_le(buf, 632),
-        w80: _a2_read_u64_le(buf, 640), w81: _a2_read_u64_le(buf, 648), w82: _a2_read_u64_le(buf, 656), w83: _a2_read_u64_le(buf, 664),
-        w84: _a2_read_u64_le(buf, 672), w85: _a2_read_u64_le(buf, 680), w86: _a2_read_u64_le(buf, 688), w87: _a2_read_u64_le(buf, 696),
-        w88: _a2_read_u64_le(buf, 704), w89: _a2_read_u64_le(buf, 712), w90: _a2_read_u64_le(buf, 720), w91: _a2_read_u64_le(buf, 728),
-        w92: _a2_read_u64_le(buf, 736), w93: _a2_read_u64_le(buf, 744), w94: _a2_read_u64_le(buf, 752), w95: _a2_read_u64_le(buf, 760),
-        w96: _a2_read_u64_le(buf, 768), w97: _a2_read_u64_le(buf, 776), w98: _a2_read_u64_le(buf, 784), w99: _a2_read_u64_le(buf, 792),
-        w100: _a2_read_u64_le(buf, 800), w101: _a2_read_u64_le(buf, 808), w102: _a2_read_u64_le(buf, 816), w103: _a2_read_u64_le(buf, 824),
-        w104: _a2_read_u64_le(buf, 832), w105: _a2_read_u64_le(buf, 840), w106: _a2_read_u64_le(buf, 848), w107: _a2_read_u64_le(buf, 856),
-        w108: _a2_read_u64_le(buf, 864), w109: _a2_read_u64_le(buf, 872), w110: _a2_read_u64_le(buf, 880), w111: _a2_read_u64_le(buf, 888),
-        w112: _a2_read_u64_le(buf, 896), w113: _a2_read_u64_le(buf, 904), w114: _a2_read_u64_le(buf, 912), w115: _a2_read_u64_le(buf, 920),
-        w116: _a2_read_u64_le(buf, 928), w117: _a2_read_u64_le(buf, 936), w118: _a2_read_u64_le(buf, 944), w119: _a2_read_u64_le(buf, 952),
-        w120: _a2_read_u64_le(buf, 960), w121: _a2_read_u64_le(buf, 968), w122: _a2_read_u64_le(buf, 976), w123: _a2_read_u64_le(buf, 984),
-        w124: _a2_read_u64_le(buf, 992), w125: _a2_read_u64_le(buf, 1000), w126: _a2_read_u64_le(buf, 1008), w127: _a2_read_u64_le(buf, 1016)
-    )
+    b.w0 = _a2_read_u64_le(buf, 0)
+    b.w1 = _a2_read_u64_le(buf, 8)
+    b.w2 = _a2_read_u64_le(buf, 16)
+    b.w3 = _a2_read_u64_le(buf, 24)
+    b.w4 = _a2_read_u64_le(buf, 32)
+    b.w5 = _a2_read_u64_le(buf, 40)
+    b.w6 = _a2_read_u64_le(buf, 48)
+    b.w7 = _a2_read_u64_le(buf, 56)
+    b.w8 = _a2_read_u64_le(buf, 64)
+    b.w9 = _a2_read_u64_le(buf, 72)
+    b.w10 = _a2_read_u64_le(buf, 80)
+    b.w11 = _a2_read_u64_le(buf, 88)
+    b.w12 = _a2_read_u64_le(buf, 96)
+    b.w13 = _a2_read_u64_le(buf, 104)
+    b.w14 = _a2_read_u64_le(buf, 112)
+    b.w15 = _a2_read_u64_le(buf, 120)
+    b.w16 = _a2_read_u64_le(buf, 128)
+    b.w17 = _a2_read_u64_le(buf, 136)
+    b.w18 = _a2_read_u64_le(buf, 144)
+    b.w19 = _a2_read_u64_le(buf, 152)
+    b.w20 = _a2_read_u64_le(buf, 160)
+    b.w21 = _a2_read_u64_le(buf, 168)
+    b.w22 = _a2_read_u64_le(buf, 176)
+    b.w23 = _a2_read_u64_le(buf, 184)
+    b.w24 = _a2_read_u64_le(buf, 192)
+    b.w25 = _a2_read_u64_le(buf, 200)
+    b.w26 = _a2_read_u64_le(buf, 208)
+    b.w27 = _a2_read_u64_le(buf, 216)
+    b.w28 = _a2_read_u64_le(buf, 224)
+    b.w29 = _a2_read_u64_le(buf, 232)
+    b.w30 = _a2_read_u64_le(buf, 240)
+    b.w31 = _a2_read_u64_le(buf, 248)
+    b.w32 = _a2_read_u64_le(buf, 256)
+    b.w33 = _a2_read_u64_le(buf, 264)
+    b.w34 = _a2_read_u64_le(buf, 272)
+    b.w35 = _a2_read_u64_le(buf, 280)
+    b.w36 = _a2_read_u64_le(buf, 288)
+    b.w37 = _a2_read_u64_le(buf, 296)
+    b.w38 = _a2_read_u64_le(buf, 304)
+    b.w39 = _a2_read_u64_le(buf, 312)
+    b.w40 = _a2_read_u64_le(buf, 320)
+    b.w41 = _a2_read_u64_le(buf, 328)
+    b.w42 = _a2_read_u64_le(buf, 336)
+    b.w43 = _a2_read_u64_le(buf, 344)
+    b.w44 = _a2_read_u64_le(buf, 352)
+    b.w45 = _a2_read_u64_le(buf, 360)
+    b.w46 = _a2_read_u64_le(buf, 368)
+    b.w47 = _a2_read_u64_le(buf, 376)
+    b.w48 = _a2_read_u64_le(buf, 384)
+    b.w49 = _a2_read_u64_le(buf, 392)
+    b.w50 = _a2_read_u64_le(buf, 400)
+    b.w51 = _a2_read_u64_le(buf, 408)
+    b.w52 = _a2_read_u64_le(buf, 416)
+    b.w53 = _a2_read_u64_le(buf, 424)
+    b.w54 = _a2_read_u64_le(buf, 432)
+    b.w55 = _a2_read_u64_le(buf, 440)
+    b.w56 = _a2_read_u64_le(buf, 448)
+    b.w57 = _a2_read_u64_le(buf, 456)
+    b.w58 = _a2_read_u64_le(buf, 464)
+    b.w59 = _a2_read_u64_le(buf, 472)
+    b.w60 = _a2_read_u64_le(buf, 480)
+    b.w61 = _a2_read_u64_le(buf, 488)
+    b.w62 = _a2_read_u64_le(buf, 496)
+    b.w63 = _a2_read_u64_le(buf, 504)
+    b.w64 = _a2_read_u64_le(buf, 512)
+    b.w65 = _a2_read_u64_le(buf, 520)
+    b.w66 = _a2_read_u64_le(buf, 528)
+    b.w67 = _a2_read_u64_le(buf, 536)
+    b.w68 = _a2_read_u64_le(buf, 544)
+    b.w69 = _a2_read_u64_le(buf, 552)
+    b.w70 = _a2_read_u64_le(buf, 560)
+    b.w71 = _a2_read_u64_le(buf, 568)
+    b.w72 = _a2_read_u64_le(buf, 576)
+    b.w73 = _a2_read_u64_le(buf, 584)
+    b.w74 = _a2_read_u64_le(buf, 592)
+    b.w75 = _a2_read_u64_le(buf, 600)
+    b.w76 = _a2_read_u64_le(buf, 608)
+    b.w77 = _a2_read_u64_le(buf, 616)
+    b.w78 = _a2_read_u64_le(buf, 624)
+    b.w79 = _a2_read_u64_le(buf, 632)
+    b.w80 = _a2_read_u64_le(buf, 640)
+    b.w81 = _a2_read_u64_le(buf, 648)
+    b.w82 = _a2_read_u64_le(buf, 656)
+    b.w83 = _a2_read_u64_le(buf, 664)
+    b.w84 = _a2_read_u64_le(buf, 672)
+    b.w85 = _a2_read_u64_le(buf, 680)
+    b.w86 = _a2_read_u64_le(buf, 688)
+    b.w87 = _a2_read_u64_le(buf, 696)
+    b.w88 = _a2_read_u64_le(buf, 704)
+    b.w89 = _a2_read_u64_le(buf, 712)
+    b.w90 = _a2_read_u64_le(buf, 720)
+    b.w91 = _a2_read_u64_le(buf, 728)
+    b.w92 = _a2_read_u64_le(buf, 736)
+    b.w93 = _a2_read_u64_le(buf, 744)
+    b.w94 = _a2_read_u64_le(buf, 752)
+    b.w95 = _a2_read_u64_le(buf, 760)
+    b.w96 = _a2_read_u64_le(buf, 768)
+    b.w97 = _a2_read_u64_le(buf, 776)
+    b.w98 = _a2_read_u64_le(buf, 784)
+    b.w99 = _a2_read_u64_le(buf, 792)
+    b.w100 = _a2_read_u64_le(buf, 800)
+    b.w101 = _a2_read_u64_le(buf, 808)
+    b.w102 = _a2_read_u64_le(buf, 816)
+    b.w103 = _a2_read_u64_le(buf, 824)
+    b.w104 = _a2_read_u64_le(buf, 832)
+    b.w105 = _a2_read_u64_le(buf, 840)
+    b.w106 = _a2_read_u64_le(buf, 848)
+    b.w107 = _a2_read_u64_le(buf, 856)
+    b.w108 = _a2_read_u64_le(buf, 864)
+    b.w109 = _a2_read_u64_le(buf, 872)
+    b.w110 = _a2_read_u64_le(buf, 880)
+    b.w111 = _a2_read_u64_le(buf, 888)
+    b.w112 = _a2_read_u64_le(buf, 896)
+    b.w113 = _a2_read_u64_le(buf, 904)
+    b.w114 = _a2_read_u64_le(buf, 912)
+    b.w115 = _a2_read_u64_le(buf, 920)
+    b.w116 = _a2_read_u64_le(buf, 928)
+    b.w117 = _a2_read_u64_le(buf, 936)
+    b.w118 = _a2_read_u64_le(buf, 944)
+    b.w119 = _a2_read_u64_le(buf, 952)
+    b.w120 = _a2_read_u64_le(buf, 960)
+    b.w121 = _a2_read_u64_le(buf, 968)
+    b.w122 = _a2_read_u64_le(buf, 976)
+    b.w123 = _a2_read_u64_le(buf, 984)
+    b.w124 = _a2_read_u64_le(buf, 992)
+    b.w125 = _a2_read_u64_le(buf, 1000)
+    b.w126 = _a2_read_u64_le(buf, 1008)
+    b.w127 = _a2_read_u64_le(buf, 1016)
 
-fn _a2_block_words(b: _A2Block) -> [u64]:
-    """The 128 words as an array, for indexed reads."""
-    var out: [u64] = []
-    out.push(b.w0)
-    out.push(b.w1)
-    out.push(b.w2)
-    out.push(b.w3)
-    out.push(b.w4)
-    out.push(b.w5)
-    out.push(b.w6)
-    out.push(b.w7)
-    out.push(b.w8)
-    out.push(b.w9)
-    out.push(b.w10)
-    out.push(b.w11)
-    out.push(b.w12)
-    out.push(b.w13)
-    out.push(b.w14)
-    out.push(b.w15)
-    out.push(b.w16)
-    out.push(b.w17)
-    out.push(b.w18)
-    out.push(b.w19)
-    out.push(b.w20)
-    out.push(b.w21)
-    out.push(b.w22)
-    out.push(b.w23)
-    out.push(b.w24)
-    out.push(b.w25)
-    out.push(b.w26)
-    out.push(b.w27)
-    out.push(b.w28)
-    out.push(b.w29)
-    out.push(b.w30)
-    out.push(b.w31)
-    out.push(b.w32)
-    out.push(b.w33)
-    out.push(b.w34)
-    out.push(b.w35)
-    out.push(b.w36)
-    out.push(b.w37)
-    out.push(b.w38)
-    out.push(b.w39)
-    out.push(b.w40)
-    out.push(b.w41)
-    out.push(b.w42)
-    out.push(b.w43)
-    out.push(b.w44)
-    out.push(b.w45)
-    out.push(b.w46)
-    out.push(b.w47)
-    out.push(b.w48)
-    out.push(b.w49)
-    out.push(b.w50)
-    out.push(b.w51)
-    out.push(b.w52)
-    out.push(b.w53)
-    out.push(b.w54)
-    out.push(b.w55)
-    out.push(b.w56)
-    out.push(b.w57)
-    out.push(b.w58)
-    out.push(b.w59)
-    out.push(b.w60)
-    out.push(b.w61)
-    out.push(b.w62)
-    out.push(b.w63)
-    out.push(b.w64)
-    out.push(b.w65)
-    out.push(b.w66)
-    out.push(b.w67)
-    out.push(b.w68)
-    out.push(b.w69)
-    out.push(b.w70)
-    out.push(b.w71)
-    out.push(b.w72)
-    out.push(b.w73)
-    out.push(b.w74)
-    out.push(b.w75)
-    out.push(b.w76)
-    out.push(b.w77)
-    out.push(b.w78)
-    out.push(b.w79)
-    out.push(b.w80)
-    out.push(b.w81)
-    out.push(b.w82)
-    out.push(b.w83)
-    out.push(b.w84)
-    out.push(b.w85)
-    out.push(b.w86)
-    out.push(b.w87)
-    out.push(b.w88)
-    out.push(b.w89)
-    out.push(b.w90)
-    out.push(b.w91)
-    out.push(b.w92)
-    out.push(b.w93)
-    out.push(b.w94)
-    out.push(b.w95)
-    out.push(b.w96)
-    out.push(b.w97)
-    out.push(b.w98)
-    out.push(b.w99)
-    out.push(b.w100)
-    out.push(b.w101)
-    out.push(b.w102)
-    out.push(b.w103)
-    out.push(b.w104)
-    out.push(b.w105)
-    out.push(b.w106)
-    out.push(b.w107)
-    out.push(b.w108)
-    out.push(b.w109)
-    out.push(b.w110)
-    out.push(b.w111)
-    out.push(b.w112)
-    out.push(b.w113)
-    out.push(b.w114)
-    out.push(b.w115)
-    out.push(b.w116)
-    out.push(b.w117)
-    out.push(b.w118)
-    out.push(b.w119)
-    out.push(b.w120)
-    out.push(b.w121)
-    out.push(b.w122)
-    out.push(b.w123)
-    out.push(b.w124)
-    out.push(b.w125)
-    out.push(b.w126)
-    out.push(b.w127)
-    out
+fn _a2_put_halves(mut out: [i64], at: i64, w: u64):
+    out[at] = (w & 0xFFFFFFFF).to_i64()
+    out[at + 1] = ((w >> 32) & 0xFFFFFFFF).to_i64()
+
+fn _a2_block_halves(mut out: [i64], b: _A2Block):
+    """The 128 words as J1, J2 pairs, for indexed reads. An array element that
+    can reach 2^60 would be boxed on the heap; these stay below 2^32."""
+    _a2_put_halves(out, 0, b.w0)
+    _a2_put_halves(out, 2, b.w1)
+    _a2_put_halves(out, 4, b.w2)
+    _a2_put_halves(out, 6, b.w3)
+    _a2_put_halves(out, 8, b.w4)
+    _a2_put_halves(out, 10, b.w5)
+    _a2_put_halves(out, 12, b.w6)
+    _a2_put_halves(out, 14, b.w7)
+    _a2_put_halves(out, 16, b.w8)
+    _a2_put_halves(out, 18, b.w9)
+    _a2_put_halves(out, 20, b.w10)
+    _a2_put_halves(out, 22, b.w11)
+    _a2_put_halves(out, 24, b.w12)
+    _a2_put_halves(out, 26, b.w13)
+    _a2_put_halves(out, 28, b.w14)
+    _a2_put_halves(out, 30, b.w15)
+    _a2_put_halves(out, 32, b.w16)
+    _a2_put_halves(out, 34, b.w17)
+    _a2_put_halves(out, 36, b.w18)
+    _a2_put_halves(out, 38, b.w19)
+    _a2_put_halves(out, 40, b.w20)
+    _a2_put_halves(out, 42, b.w21)
+    _a2_put_halves(out, 44, b.w22)
+    _a2_put_halves(out, 46, b.w23)
+    _a2_put_halves(out, 48, b.w24)
+    _a2_put_halves(out, 50, b.w25)
+    _a2_put_halves(out, 52, b.w26)
+    _a2_put_halves(out, 54, b.w27)
+    _a2_put_halves(out, 56, b.w28)
+    _a2_put_halves(out, 58, b.w29)
+    _a2_put_halves(out, 60, b.w30)
+    _a2_put_halves(out, 62, b.w31)
+    _a2_put_halves(out, 64, b.w32)
+    _a2_put_halves(out, 66, b.w33)
+    _a2_put_halves(out, 68, b.w34)
+    _a2_put_halves(out, 70, b.w35)
+    _a2_put_halves(out, 72, b.w36)
+    _a2_put_halves(out, 74, b.w37)
+    _a2_put_halves(out, 76, b.w38)
+    _a2_put_halves(out, 78, b.w39)
+    _a2_put_halves(out, 80, b.w40)
+    _a2_put_halves(out, 82, b.w41)
+    _a2_put_halves(out, 84, b.w42)
+    _a2_put_halves(out, 86, b.w43)
+    _a2_put_halves(out, 88, b.w44)
+    _a2_put_halves(out, 90, b.w45)
+    _a2_put_halves(out, 92, b.w46)
+    _a2_put_halves(out, 94, b.w47)
+    _a2_put_halves(out, 96, b.w48)
+    _a2_put_halves(out, 98, b.w49)
+    _a2_put_halves(out, 100, b.w50)
+    _a2_put_halves(out, 102, b.w51)
+    _a2_put_halves(out, 104, b.w52)
+    _a2_put_halves(out, 106, b.w53)
+    _a2_put_halves(out, 108, b.w54)
+    _a2_put_halves(out, 110, b.w55)
+    _a2_put_halves(out, 112, b.w56)
+    _a2_put_halves(out, 114, b.w57)
+    _a2_put_halves(out, 116, b.w58)
+    _a2_put_halves(out, 118, b.w59)
+    _a2_put_halves(out, 120, b.w60)
+    _a2_put_halves(out, 122, b.w61)
+    _a2_put_halves(out, 124, b.w62)
+    _a2_put_halves(out, 126, b.w63)
+    _a2_put_halves(out, 128, b.w64)
+    _a2_put_halves(out, 130, b.w65)
+    _a2_put_halves(out, 132, b.w66)
+    _a2_put_halves(out, 134, b.w67)
+    _a2_put_halves(out, 136, b.w68)
+    _a2_put_halves(out, 138, b.w69)
+    _a2_put_halves(out, 140, b.w70)
+    _a2_put_halves(out, 142, b.w71)
+    _a2_put_halves(out, 144, b.w72)
+    _a2_put_halves(out, 146, b.w73)
+    _a2_put_halves(out, 148, b.w74)
+    _a2_put_halves(out, 150, b.w75)
+    _a2_put_halves(out, 152, b.w76)
+    _a2_put_halves(out, 154, b.w77)
+    _a2_put_halves(out, 156, b.w78)
+    _a2_put_halves(out, 158, b.w79)
+    _a2_put_halves(out, 160, b.w80)
+    _a2_put_halves(out, 162, b.w81)
+    _a2_put_halves(out, 164, b.w82)
+    _a2_put_halves(out, 166, b.w83)
+    _a2_put_halves(out, 168, b.w84)
+    _a2_put_halves(out, 170, b.w85)
+    _a2_put_halves(out, 172, b.w86)
+    _a2_put_halves(out, 174, b.w87)
+    _a2_put_halves(out, 176, b.w88)
+    _a2_put_halves(out, 178, b.w89)
+    _a2_put_halves(out, 180, b.w90)
+    _a2_put_halves(out, 182, b.w91)
+    _a2_put_halves(out, 184, b.w92)
+    _a2_put_halves(out, 186, b.w93)
+    _a2_put_halves(out, 188, b.w94)
+    _a2_put_halves(out, 190, b.w95)
+    _a2_put_halves(out, 192, b.w96)
+    _a2_put_halves(out, 194, b.w97)
+    _a2_put_halves(out, 196, b.w98)
+    _a2_put_halves(out, 198, b.w99)
+    _a2_put_halves(out, 200, b.w100)
+    _a2_put_halves(out, 202, b.w101)
+    _a2_put_halves(out, 204, b.w102)
+    _a2_put_halves(out, 206, b.w103)
+    _a2_put_halves(out, 208, b.w104)
+    _a2_put_halves(out, 210, b.w105)
+    _a2_put_halves(out, 212, b.w106)
+    _a2_put_halves(out, 214, b.w107)
+    _a2_put_halves(out, 216, b.w108)
+    _a2_put_halves(out, 218, b.w109)
+    _a2_put_halves(out, 220, b.w110)
+    _a2_put_halves(out, 222, b.w111)
+    _a2_put_halves(out, 224, b.w112)
+    _a2_put_halves(out, 226, b.w113)
+    _a2_put_halves(out, 228, b.w114)
+    _a2_put_halves(out, 230, b.w115)
+    _a2_put_halves(out, 232, b.w116)
+    _a2_put_halves(out, 234, b.w117)
+    _a2_put_halves(out, 236, b.w118)
+    _a2_put_halves(out, 238, b.w119)
+    _a2_put_halves(out, 240, b.w120)
+    _a2_put_halves(out, 242, b.w121)
+    _a2_put_halves(out, 244, b.w122)
+    _a2_put_halves(out, 246, b.w123)
+    _a2_put_halves(out, 248, b.w124)
+    _a2_put_halves(out, 250, b.w125)
+    _a2_put_halves(out, 252, b.w126)
+    _a2_put_halves(out, 254, b.w127)
 
 fn _a2_xor_block_into(mut out: [u8], b: _A2Block):
     """XOR the block, as 1024 little-endian bytes, into out."""
@@ -1514,10 +1633,10 @@ fn _a2_g_xor_into(out: _A2Block, x: _A2Block, y: _A2Block, q: _A2Block, s: _A2Ro
 # Argon2i address blocks (RFC 9106 §3.4.1.2)
 # ============================================================================
 
-fn _a2_address_words(pass_idx: i64, lane: i64, slice: i64, total_blocks: i64,
-                     total_passes: i64, counter: i64, q: _A2Block, s: _A2Round) -> [u64]:
-    """G(0, G(0, Z)) for the Argon2i input block Z: 128 J1/J2 pairs."""
-    val input = _a2_zero_block()
+fn _a2_address_block(ws: Argon2Workspace, pass_idx: i64, lane: i64, slice: i64, total_blocks: i64,
+                     total_passes: i64, counter: i64):
+    """ws.address = G(0, G(0, Z)) for the Argon2i input block Z: 128 J1/J2 pairs."""
+    val input = ws.address_input
     input.w0 = pass_idx.to_u64()
     input.w1 = lane.to_u64()
     input.w2 = slice.to_u64()
@@ -1525,54 +1644,144 @@ fn _a2_address_words(pass_idx: i64, lane: i64, slice: i64, total_blocks: i64,
     input.w4 = total_passes.to_u64()
     input.w5 = _a2_type_id().to_u64()
     input.w6 = counter.to_u64()
-    val zero = _a2_zero_block()
-    val first = _a2_zero_block()
-    val address = _a2_zero_block()
-    _a2_g_xor_into(first, zero, input, q, s)
-    _a2_g_xor_into(address, zero, first, q, s)
-    _a2_block_words(address)
+    # _a2_g_xor_into adds to its target, so both targets start at zero.
+    _a2_wipe_block(ws.address_first)
+    _a2_wipe_block(ws.address_block)
+    _a2_g_xor_into(ws.address_first, ws.zero, input, ws.scratch, ws.round)
+    _a2_g_xor_into(ws.address_block, ws.zero, ws.address_first, ws.scratch, ws.round)
+    _a2_block_halves(ws.address, ws.address_block)
+
+# ============================================================================
+# Workspace — everything a derivation writes to
+# ============================================================================
+
+struct Argon2Passes:
+    """t: number of passes, 1..1024."""
+    value: i64
+
+struct Argon2MemoryKib:
+    """m: memory in KiB, 8 * lanes .. 4194304."""
+    value: i64
+
+struct Argon2Lanes:
+    """p: number of lanes, 1 .. m / 8."""
+    value: i64
+
+class Argon2Cost:
+    """The cost parameters. Create one and keep it: it is an object too."""
+    val passes: Argon2Passes
+    val memory: Argon2MemoryKib
+    val lanes: Argon2Lanes
+
+enum Argon2Status:
+    Hashed        # the tag is in the output buffer
+    BadParameters # outside RFC 9106 or this module's limits
+    OtherCost     # memory or lanes are not those of the workspace
+    Busy          # the workspace is in use
+
+class Argon2Workspace:
+    """The block matrix and every temporary, for one memory cost and lane count.
+
+    Make it with argon2id_workspace and hash with argon2id_hash_with. A hash
+    allocates nothing, and the workspace holds only zeros between hashes.
+    It belongs to one thread: `busy` refuses a second use, but two threads
+    that start at the same instant can both see it clear.
+    """
+    var busy: bool
+    val m_cost: i64
+    val parallelism: i64
+    val blocks: [_A2Block]
+    val scratch: _A2Block
+    val round: _A2Round
+    val zero: _A2Block
+    val address_input: _A2Block
+    val address_first: _A2Block
+    val address_block: _A2Block
+    var address: [i64]   # 256: J1, J2 pairs
+    val hash: _A2Hash
+    var digest: [u8]     # 64
+    var seed: [u8]       # 72: H_0 || LE32(column) || LE32(lane)
+    var bytes: [u8]      # 1024: one block
+
+fn _a2_new_workspace(m_cost: i64, parallelism: i64) -> Argon2Workspace:
+    # m' = floor(m / (4*p)) * 4*p blocks. This is the only per-block allocation.
+    val m_prime = (m_cost / (4 * parallelism)) * (4 * parallelism)
+    var blocks: [_A2Block] = []
+    var i: i64 = 0
+    while i < m_prime:
+        blocks.push(_a2_zero_block())
+        i = i + 1
+    Argon2Workspace(
+        busy: false, m_cost: m_cost, parallelism: parallelism, blocks: blocks,
+        scratch: _a2_zero_block(), round: _a2_zero_round(), zero: _a2_zero_block(),
+        address_input: _a2_zero_block(), address_first: _a2_zero_block(), address_block: _a2_zero_block(),
+        address: [0; 256], hash: _a2_new_hash(),
+        digest: [0u8; 64], seed: [0u8; 72], bytes: [0u8; 1024]
+    )
+
+fn _a2_wipe_workspace(ws: Argon2Workspace):
+    """Zero all that a derivation wrote."""
+    val count = ws.blocks.len() as i64
+    var i: i64 = 0
+    while i < count:
+        _a2_wipe_block(ws.blocks[i])
+        i = i + 1
+    _a2_wipe_block(ws.scratch)
+    _a2_wipe_block(ws.address_input)
+    _a2_wipe_block(ws.address_first)
+    _a2_wipe_block(ws.address_block)
+    _a2_block_halves(ws.address, ws.zero)
+    _a2_wipe_round(ws.round)
+    _a2_wipe_hash(ws.hash)
+    _a2_wipe(ws.digest)
+    _a2_wipe(ws.seed)
+    _a2_wipe(ws.bytes)
 
 # ============================================================================
 # Argon2id main routine (with explicit key/ad support)
 # ============================================================================
 
-fn _a2_derive(password: [u8], salt: [u8], key: [u8], assoc_data: [u8],
-              t_cost: i64, m_cost: i64, parallelism: i64, tag_len: i64) -> [u8]:
-    """The Argon2id computation on validated parameters."""
+fn _a2_derive(ws: Argon2Workspace, password: [u8], salt: [u8], key: [u8], assoc_data: [u8],
+              t_cost: i64, mut tag: [u8]):
+    """The Argon2id computation on validated parameters and a zeroed workspace."""
+    # ws.blocks is read in place below: a local bound to it copies the array natively.
+    val scratch = ws.scratch
+    val round = ws.round
     # Step 2: m' = floor(m / (4*p)) * 4*p
-    val p = parallelism
-    val four_p = 4 * p
-    val m_prime = (m_cost / four_p) * four_p
+    val p = ws.parallelism
+    val m_prime = ws.blocks.len() as i64
     val q = m_prime / p          # blocks per lane
     val sl = q / 4               # segment length (4 slices per lane)
 
-    # Step 1: H_0
-    var h0_bytes = _a2_h0(p, tag_len, m_cost, t_cost, password, salt, key, assoc_data)
-    var seed: [u8] = [0u8; 72]   # H_0 || LE32(column) || LE32(lane)
-    _a2_put_bytes(seed, 0, h0_bytes)
-    secure_zero_u8_slots(h0_bytes)
+    # Step 1: H_0 = BLAKE2b-64(
+    #   LE32(p) || LE32(T) || LE32(m) || LE32(t) || LE32(v) || LE32(y)
+    #   || LE32(|P|) || P || LE32(|S|) || S || LE32(|K|) || K || LE32(|X|) || X)
+    val h = ws.hash
+    _a2_hash_start(h, 64)
+    _a2_hash_le32(h, p)
+    _a2_hash_le32(h, tag.len() as i64)
+    _a2_hash_le32(h, ws.m_cost)
+    _a2_hash_le32(h, t_cost)
+    _a2_hash_le32(h, _a2_version())
+    _a2_hash_le32(h, _a2_type_id())
+    _a2_hash_sized(h, password)
+    _a2_hash_sized(h, salt)
+    _a2_hash_sized(h, key)
+    _a2_hash_sized(h, assoc_data)
+    _a2_hash_finish(h, ws.seed)
 
     # Step 3: B[i][0] and B[i][1] from H'; every other block starts at zero.
-    # Layout: blocks[i * q + j] = B[i][j]. This is the only per-block allocation.
-    var blocks: [_A2Block] = []
+    # Layout: blocks[i * q + j] = B[i][j].
     var lane: i64 = 0
     while lane < p:
         var j: i64 = 0
-        while j < q:
-            if j < 2:
-                _a2_put_le32(seed, 64, j)
-                _a2_put_le32(seed, 68, lane)
-                var first = _a2_h_prime(seed, 1024)
-                blocks.push(_a2_bytes_to_block(first))
-                secure_zero_u8_slots(first)
-            else:
-                blocks.push(_a2_zero_block())
+        while j < 2:
+            _a2_put_le32(ws.seed, 64, j)
+            _a2_put_le32(ws.seed, 68, lane)
+            _a2_h_prime(h, ws.digest, ws.seed, ws.bytes)
+            _a2_load_block(ws.blocks[lane * q + j], ws.bytes)
             j = j + 1
         lane = lane + 1
-    secure_zero_u8_slots(seed)
-
-    val scratch = _a2_zero_block()
-    val round = _a2_zero_round()
 
     # Step 4: Passes
     var pass_r: i64 = 0
@@ -1584,28 +1793,26 @@ fn _a2_derive(password: [u8], salt: [u8], key: [u8], assoc_data: [u8],
 
             var ln: i64 = 0
             while ln < p:
-                var address: [u64] = []
-
                 # The first two columns of a lane are already filled in pass 0.
                 val first_col: i64 = if pass_r == 0 and slice_s == 0: 2 else: 0
                 var col_in_seg: i64 = first_col
                 while col_in_seg < sl:
                     val j: i64 = slice_s * sl + col_in_seg
                     val prev_j = if j == 0: q - 1 else: j - 1
-                    val prev_block = blocks[ln * q + prev_j]
+                    val prev_block = ws.blocks[ln * q + prev_j]
 
                     # J1, J2 for reference block selection
-                    var word: u64 = 0
+                    var j1: u64 = 0
+                    var j2: u64 = 0
                     if use_argon2i:
                         val pair = col_in_seg % 128
                         if pair == 0 or col_in_seg == first_col:
-                            address = _a2_address_words(pass_r, ln, slice_s, m_prime, t_cost,
-                                                        col_in_seg / 128 + 1, scratch, round)
-                        word = address[pair]
+                            _a2_address_block(ws, pass_r, ln, slice_s, m_prime, t_cost, col_in_seg / 128 + 1)
+                        j1 = ws.address[2 * pair].to_u64()
+                        j2 = ws.address[2 * pair + 1].to_u64()
                     else:
-                        word = prev_block.w0
-                    val j1: u64 = word & 0xFFFFFFFF
-                    val j2: u64 = (word >> 32) & 0xFFFFFFFF
+                        j1 = prev_block.w0 & 0xFFFFFFFF
+                        j2 = (prev_block.w0 >> 32) & 0xFFFFFFFF
 
                     # Map (J1, J2) to reference lane and column (RFC §3.4.1.2)
                     var ref_lane: i64 = 0
@@ -1642,31 +1849,21 @@ fn _a2_derive(password: [u8], salt: [u8], key: [u8], assoc_data: [u8],
                         start_pos = ((slice_s + 1) * sl) % q
                     val ref_j: i64 = (start_pos + z.to_i64()) % q
 
-                    _a2_g_xor_into(blocks[ln * q + j], prev_block, blocks[ref_lane * q + ref_j], scratch, round)
+                    _a2_g_xor_into(ws.blocks[ln * q + j], prev_block, ws.blocks[ref_lane * q + ref_j], scratch, round)
                     col_in_seg = col_in_seg + 1
                 ln = ln + 1
             slice_s = slice_s + 1
         pass_r = pass_r + 1
 
     # Step 5: C = XOR of all B[i][q-1]
-    var c_bytes: [u8] = [0u8; 1024]
+    _a2_wipe(ws.bytes)
     var li: i64 = 0
     while li < p:
-        _a2_xor_block_into(c_bytes, blocks[li * q + (q - 1)])
+        _a2_xor_block_into(ws.bytes, ws.blocks[li * q + (q - 1)])
         li = li + 1
 
-    # The matrix may outlive this call (see argon2id_bytes_ks) and its last
-    # column yields the tag, so it is zeroed before the final hash.
-    var bi: i64 = 0
-    while bi < m_prime:
-        _a2_wipe_block(blocks[bi])
-        bi = bi + 1
-    _a2_wipe_block(scratch)
-
     # Step 6: Tag = H'(C, tag_len)
-    val tag = _a2_h_prime(c_bytes, tag_len)
-    secure_zero_u8_slots(c_bytes)
-    tag
+    _a2_h_prime(h, ws.digest, ws.bytes, tag)
 
 fn _a2_params_ok(t_cost: i64, m_cost: i64, parallelism: i64, tag_len: i64, salt_len: i64) -> bool:
     """RFC 9106 §3.1 lower bounds, and upper bounds that keep a hostile
@@ -1681,6 +1878,45 @@ fn _a2_params_ok(t_cost: i64, m_cost: i64, parallelism: i64, tag_len: i64, salt_
     if tag_len < 4 or tag_len > 1024:
         return false
     salt_len >= 8
+
+pub fn argon2id_workspace(cost: Argon2Cost) -> Option<Argon2Workspace>:
+    """A workspace for the memory and lanes of cost; any passes may use it.
+    None when the cost is out of range."""
+    val m_cost = cost.memory.value
+    val parallelism = cost.lanes.value
+    if not _a2_params_ok(cost.passes.value, m_cost, parallelism, 32, 8):
+        return None
+    Some(_a2_new_workspace(m_cost, parallelism))
+
+fn _a2_refusal(ws: Argon2Workspace, cost: Argon2Cost, salt: [u8], tag: [u8]) -> Argon2Status:
+    """Why this hash may not run, or Hashed when it may."""
+    if ws.busy:
+        return Argon2Status.Busy
+    if cost.memory.value != ws.m_cost or cost.lanes.value != ws.parallelism:
+        return Argon2Status.OtherCost
+    if not _a2_params_ok(cost.passes.value, ws.m_cost, ws.parallelism, tag.len() as i64, salt.len() as i64):
+        return Argon2Status.BadParameters
+    Argon2Status.Hashed
+
+pub fn argon2id_hash_with(ws: Argon2Workspace, cost: Argon2Cost, password: [u8], salt: [u8],
+                          key: [u8], assoc_data: [u8], mut tag: [u8]) -> Argon2Status:
+    """Argon2id (RFC 9106 §3.4) in a reused workspace, without heap use.
+
+    Fills all of tag (4..1024 bytes) with what argon2id_bytes_ks returns for the
+    same inputs. Any status but Hashed means no derivation ran, and tag is
+    zeroed. The workspace is zeroed again before this returns.
+    """
+    val refusal = _a2_refusal(ws, cost, salt, tag)
+    match refusal:
+        case Argon2Status.Hashed: ()
+        case _:
+            _a2_wipe(tag)
+            return refusal
+    ws.busy = true
+    _a2_derive(ws, password, salt, key, assoc_data, cost.passes.value, tag)
+    _a2_wipe_workspace(ws)
+    ws.busy = false
+    refusal
 
 pub fn argon2id_bytes_ks(password: [u8], salt: [u8], key: [u8], assoc_data: [u8],
                      t_cost: i64, m_cost: i64, parallelism: i64,
@@ -1708,15 +1944,12 @@ pub fn argon2id_bytes_ks(password: [u8], salt: [u8], key: [u8], assoc_data: [u8]
     # on SimpleOS runtimes, whose scope calls do nothing, the matrix leaks.
     var tag: [u8] = [0u8; tag_len]
     val scoped = _sha256_scope_begin()
-    var derived = _a2_derive(password, salt, key, assoc_data, t_cost, m_cost, parallelism, tag_len)
-    val complete = (derived.len() as i64) == tag_len
-    if complete:
-        _a2_put_bytes(tag, 0, derived)
-    secure_zero_u8_slots(derived)
+    val ws = _a2_new_workspace(m_cost, parallelism)
+    _a2_derive(ws, password, salt, key, assoc_data, t_cost, tag)
+    # The matrix may outlive this call (see above) and yields the tag.
+    _a2_wipe_workspace(ws)
     if scoped:
         _sha256_scope_end()
-    if not complete:
-        return []
     tag
 
 pub fn argon2id_bytes(password: [u8], salt: [u8], t_cost: i64, m_cost: i64,
@@ -1737,3 +1970,5 @@ pub fn argon2id_bytes(password: [u8], salt: [u8], t_cost: i64, m_cost: i64,
     argon2id_bytes_ks(password, salt, empty, empty, t_cost, m_cost, parallelism, tag_len)
 
 export argon2id_bytes, argon2id_bytes_ks
+export argon2id_workspace, argon2id_hash_with
+export Argon2Workspace, Argon2Cost, Argon2Passes, Argon2MemoryKib, Argon2Lanes, Argon2Status
