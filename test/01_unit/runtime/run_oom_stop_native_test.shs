@@ -1,0 +1,28 @@
+#!/bin/sh
+# A native Simple program that runs out of memory must stop with one message
+# (test/03_system/native_oom_stop/oom_stop_main.spl).
+#
+# usage: run_oom_stop_native_test.shs <compiled program>
+#   build it with: simple native-build --source src/lib --entry-closure \
+#                  --entry test/03_system/native_oom_stop/oom_stop_main.spl -o <program>
+# Each mode runs under a 128 MB address-space limit.
+# Last stdout line: PASS / FAIL / ERROR - nothing was checked. Exit 0 / 1 / 2.
+set -u
+program=${1:-}
+[ -x "$program" ] || { echo "ERROR - nothing was checked (no program: ${program:-none given})"; exit 2; }
+log=$(mktemp "${TMPDIR:-/tmp}/rt-oom-native.XXXXXX") || exit 2
+trap 'rm -f "$log"' EXIT
+bad=0; checked=0
+for mode in zeros grow objects concat slice dict map; do
+    checked=$((checked + 1))
+    ( ulimit -v 131072; exec timeout 100 "$program" "$mode" ) >"$log" 2>&1
+    rc=$?
+    if [ "$rc" -eq 1 ] && grep -q '^panic: out of memory: .* bytes$' "$log"; then
+        echo "ok   $mode: $(grep '^panic: out of memory: ' "$log")"
+    else
+        bad=$((bad + 1))
+        echo "FAIL $mode: exit $rc: $(tail -n 1 "$log")"
+    fi
+done
+if [ "$bad" -eq 0 ]; then echo "PASS - $checked modes stopped with the message"; exit 0; fi
+echo "FAIL - $bad of $checked modes did not stop with the message"; exit 1

@@ -30,6 +30,7 @@
  *          -L/usr/local/cuda-13.0/targets/x86_64-linux/lib -lcublas -lcudart -ldl
  */
 
+#include "../runtime_oom_private.h"
 #include "scilib_shim.h"
 
 #include <cublas_v2.h>
@@ -346,13 +347,8 @@ int64_t rt_scilib_cuda_ddot_bits(int64_t x_bits_addr,
     if (n <= 0) return scilib_double_to_bits(0.0);
 
     int64_t bytes = n * (int64_t)sizeof(double);
-    int64_t *x_host = (int64_t *)malloc((size_t)bytes);
-    int64_t *y_host = (int64_t *)malloc((size_t)bytes);
-    if (x_host == NULL || y_host == NULL) {
-        free(x_host);
-        free(y_host);
-        return scilib_double_to_bits(0.0);
-    }
+    int64_t *x_host = (int64_t *)rt_oom_malloc("vector copy", (size_t)bytes);
+    int64_t *y_host = (int64_t *)rt_oom_malloc("vector copy", (size_t)bytes);
     for (int64_t i = 0; i < n; ++i) {
         x_host[i] = scilib_read_i64_arg(x_bits_addr, i);
         y_host[i] = scilib_read_i64_arg(y_bits_addr, i);

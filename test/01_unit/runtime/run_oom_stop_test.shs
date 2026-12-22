@@ -1,0 +1,37 @@
+#!/bin/sh
+# Every allocation path of the hosted C runtime must stop with
+# `panic: out of memory: ...` when memory runs out (runtime_oom_stop_test.c),
+# in both compositions: with runtime_memory.c as the allocator owner (what
+# native-build links) and with runtime_native.c's own allocator.
+#
+# usage: run_oom_stop_test.shs [bench]
+# Last stdout line: PASS / FAIL / ERROR - nothing was checked. Exit 0 / 1 / 2.
+set -u
+root=$(cd "$(dirname "$0")/../../.." && pwd) || exit 2
+cc=${CC:-clang}
+[ "$(uname -s)" = Linux ] || { echo "ERROR - nothing was checked (needs glibc malloc interposition)"; exit 2; }
+command -v "$cc" >/dev/null 2>&1 || { echo "ERROR - nothing was checked (no compiler: $cc)"; exit 2; }
+out=$(mktemp -d "${TMPDIR:-/tmp}/rt-oom-stop.XXXXXX") || exit 2
+trap 'rm -rf "$out"' EXIT
+src="$root/test/01_unit/runtime/runtime_oom_stop_test.c"
+flags="-std=gnu11 -D_GNU_SOURCE -O2 -ffunction-sections -fdata-sections -fno-builtin-malloc -I$root/src/runtime -Wl,--gc-sections"
+build() {
+    # shellcheck disable=SC2086
+    "$cc" $flags "$@" -lm -lpthread -ldl >"$out/build.log" 2>&1 || {
+        head -20 "$out/build.log"
+        echo "ERROR - nothing was checked (build failed)"
+        exit 2
+    }
+}
+rt="$root/src/runtime"
+build -DSIMPLE_RUNTIME_MEMORY_OWNER=1 "$src" "$rt/runtime_memory.c" "$rt/runtime_legacy_core.c" "$rt/runtime_memtrack.c" "$rt/runtime_simd_utf8.c" -o "$out/owner"
+build "$src" "$rt/runtime_legacy_core.c" "$rt/runtime_memtrack.c" "$rt/runtime_simd_utf8.c" -o "$out/standalone"
+bad=0
+for lane in owner standalone; do
+    "$out/$lane" "$@" >"$out/$lane.txt" 2>&1
+    rc=$?
+    sed "s/^/$lane: /" "$out/$lane.txt"
+    [ "$rc" -eq 0 ] || bad=1
+done
+[ "$bad" -eq 0 ] || { echo "FAIL - an allocation failure did not stop the process"; exit 1; }
+echo "PASS - 2 compositions checked, every allocation failure stopped with its message"

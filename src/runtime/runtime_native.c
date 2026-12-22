@@ -15,6 +15,7 @@
 #include <ws2tcpip.h>
 #endif
 #include "runtime_alloc_observer.h"
+#include "runtime_oom_private.h"
 #include "xray/xray_startup_owned_threads_v1.h"
 #if defined(SIMPLE_ALLOC_OBSERVER_V1) && SIMPLE_ALLOC_OBSERVER_V1
 const volatile int rt_alloc_observer_native_owner_v1 = 1;
@@ -254,8 +255,7 @@ int64_t rt_random_hex(int64_t len) {
     size_t byte_len = (size_t)len;
     unsigned char* random_bytes = NULL;
     if (byte_len > 0) {
-        random_bytes = (unsigned char*)rt_observed_malloc_v1(byte_len);
-        if (!random_bytes) return 3;
+        random_bytes = (unsigned char*)rt_oom_malloc("random hex", byte_len);
 #if defined(_WIN32)
         typedef long (WINAPI *BCryptGenRandomFn)(void*, unsigned char*, unsigned long, unsigned long);
         if (byte_len > 0xffffffffu) { free(random_bytes); return 3; }
@@ -282,8 +282,7 @@ int64_t rt_random_hex(int64_t len) {
         rt_crt_close(fd);
 #endif
     }
-    char* encoded = (char*)rt_observed_malloc_v1(byte_len * 2 + 1);
-    if (!encoded) { free(random_bytes); return 3; }
+    char* encoded = (char*)rt_oom_malloc("random hex", byte_len * 2 + 1);
     for (size_t i = 0; i < byte_len; i++) {
         encoded[i * 2] = hex[random_bytes[i] >> 4];
         encoded[i * 2 + 1] = hex[random_bytes[i] & 0x0f];
@@ -751,8 +750,7 @@ const char* rt_fd_read_until(int64_t fd, uint8_t stop_byte, int64_t max) {
     return "";
 #else
     if (fd < 0 || max <= 0) return "";
-    char* buf = (char*)rt_observed_malloc_v1((size_t)max + 1);
-    if (!buf) return "";
+    char* buf = (char*)rt_oom_malloc("read", (size_t)max + 1);
     int64_t count = 0;
     while (count < max) {
         char ch = 0;
@@ -846,8 +844,7 @@ static char* rt_text_cstr_dup(int64_t value) {
     const char* data;
     size_t len;
     if (!rt_text_view_abi(value, &data, &len) || len == SIZE_MAX) return NULL;
-    char* out = (char*)rt_observed_malloc_v1(len + 1);
-    if (!out) return NULL;
+    char* out = (char*)rt_oom_malloc("text", len + 1);
     if (len) memcpy(out, data, len);
     out[len] = '\0';
     return out;
@@ -1069,8 +1066,7 @@ typedef struct RtCoreAtomicInt {
 } RtCoreAtomicInt;
 
 SPL_CORE_C_WEAK int64_t rt_atomic_int_new(int64_t initial) {
-    RtCoreAtomicInt* value = (RtCoreAtomicInt*)rt_observed_malloc_v1(sizeof(RtCoreAtomicInt));
-    if (!value) return 0;
+    RtCoreAtomicInt* value = (RtCoreAtomicInt*)rt_oom_malloc("atomic int new", sizeof(RtCoreAtomicInt));
     atomic_init(&value->value, initial);
     return (int64_t)(intptr_t)value;
 }
@@ -1128,8 +1124,7 @@ typedef struct RtCoreAtomicBool {
 } RtCoreAtomicBool;
 
 SPL_CORE_C_WEAK int64_t rt_atomic_bool_new(bool initial) {
-    RtCoreAtomicBool* value = (RtCoreAtomicBool*)rt_observed_malloc_v1(sizeof(RtCoreAtomicBool));
-    if (!value) return 0;
+    RtCoreAtomicBool* value = (RtCoreAtomicBool*)rt_oom_malloc("atomic bool new", sizeof(RtCoreAtomicBool));
     atomic_init(&value->value, initial);
     return (int64_t)(intptr_t)value;
 }
@@ -1880,12 +1875,11 @@ static int core_session_reserve(size_t extra) {
     }
     size_t next_cap = rt_core_session_heap_object_cap ? rt_core_session_heap_object_cap : 64;
     while (next_cap < need) {
-        if (next_cap > SIZE_MAX / 2 / sizeof(void*)) return 0;
+        if (next_cap > SIZE_MAX / 2 / sizeof(void*)) rt_oom_panic_size("session object list", (int64_t)next_cap, sizeof(void*));
         next_cap *= 2;
     }
-    void** next = (void**)rt_observed_realloc_v1(
+    void** next = (void**)rt_oom_realloc("session object list",
         rt_core_session_heap_objects, next_cap * sizeof(void*));
-    if (!next) return 0;
     rt_core_session_heap_objects = next;
     rt_core_session_heap_object_cap = next_cap;
     return 1;
@@ -1940,19 +1934,14 @@ static int core_transient_scope_reserve(size_t extra) {
         : rt_core_transient_heap_scope_object_cap;
     while (next_cap < need) {
         if (next_cap > SIZE_MAX / 2 || next_cap * 2 > SIZE_MAX / sizeof(void*)) {
-            return 0;
+            rt_oom_panic_size("transient object list", (int64_t)next_cap, sizeof(void*));
         }
         next_cap *= 2;
     }
-    uint32_t* next_scopes = (uint32_t*)rt_observed_realloc_v1(
+    uint32_t* next_scopes = (uint32_t*)rt_oom_realloc("transient object list",
         rt_core_transient_heap_scope_object_scopes, next_cap * sizeof(uint32_t));
-    if (!next_scopes) return 0;
-    void** next = (void**)rt_observed_realloc_v1(
+    void** next = (void**)rt_oom_realloc("transient object list",
         rt_core_transient_heap_scope_objects, next_cap * sizeof(void*));
-    if (!next) {
-        rt_core_transient_heap_scope_object_scopes = next_scopes;
-        return 0;
-    }
     rt_core_transient_heap_scope_object_scopes = next_scopes;
     rt_core_transient_heap_scope_objects = next;
     rt_core_transient_heap_scope_object_cap = next_cap;
@@ -2097,7 +2086,7 @@ static int rt_core_register_mutex(RtCoreMutex* mutex) {
         RtCoreMutex** next = (RtCoreMutex**)rt_observed_realloc_v1(rt_core_mutex_registry, next_cap * sizeof(RtCoreMutex*));
         if (!next) {
             atomic_flag_clear_explicit(&rt_core_mutex_registry_lock, memory_order_release);
-            return 0;
+            rt_oom_panic("mutex", next_cap * sizeof(RtCoreMutex*));
         }
         rt_core_mutex_registry = next;
         rt_core_mutex_registry_cap = next_cap;
@@ -2134,7 +2123,7 @@ static int rt_core_register_rwlock(RtCoreRwLock* rw) {
         RtCoreRwLock** next = (RtCoreRwLock**)rt_observed_realloc_v1(rt_core_rwlock_registry, next_cap * sizeof(RtCoreRwLock*));
         if (!next) {
             atomic_flag_clear_explicit(&rt_core_rwlock_registry_lock, memory_order_release);
-            return 0;
+            rt_oom_panic("rwlock", next_cap * sizeof(RtCoreRwLock*));
         }
         rt_core_rwlock_registry = next;
         rt_core_rwlock_registry_cap = next_cap;
@@ -3402,7 +3391,7 @@ static int rt_core_register_immortal_ptr(void* ptr) {
         }
         if (!rt_core_immortal_registry_resize(s, new_cap)) {
             core_immortal_shard_release(s);
-            return 0;
+            rt_oom_panic_size("object registry", (int64_t)new_cap, sizeof(uintptr_t));
         }
     }
     int inserted = rt_core_immortal_registry_insert_raw(s, (uintptr_t)ptr);
@@ -4980,16 +4969,9 @@ char* rt_stdin_read_line(void) {
         }
         got_any = 1;
         if (length == capacity) {
-            if (capacity > (size_t)INT64_MAX / 2) {
-                failed = 1;
-                break;
-            }
+            if (capacity > (size_t)INT64_MAX / 2) rt_oom_panic("line read", capacity);
             size_t next_capacity = capacity ? capacity * 2 : 256;
-            uint8_t *next = (uint8_t *)rt_observed_realloc_v1(bytes, next_capacity);
-            if (!next) {
-                failed = 1;
-                break;
-            }
+            uint8_t *next = (uint8_t *)rt_oom_realloc("stdin read line", bytes, next_capacity);
             bytes = next;
             capacity = next_capacity;
         }
@@ -5043,16 +5025,9 @@ int64_t rt_read_stdin_line(void) {
             break;
         }
         if (length == capacity) {
-            if (capacity > (size_t)INT64_MAX / 2) {
-                failed = 1;
-                break;
-            }
+            if (capacity > (size_t)INT64_MAX / 2) rt_oom_panic("line read", capacity);
             size_t next_capacity = capacity ? capacity * 2 : 256;
-            uint8_t *next = (uint8_t *)rt_observed_realloc_v1(bytes, next_capacity);
-            if (!next) {
-                failed = 1;
-                break;
-            }
+            uint8_t *next = (uint8_t *)rt_oom_realloc("read stdin line", bytes, next_capacity);
             bytes = next;
             capacity = next_capacity;
         }
@@ -5079,8 +5054,7 @@ int64_t rt_stdin_read_line_text(void) {
         if (stdin_raw_byte(&ch) <= 0) break;
         if (length == capacity) {
             size_t next_capacity = capacity ? capacity * 2 : 256;
-            uint8_t *next = (uint8_t *)rt_observed_realloc_v1(bytes, next_capacity);
-            if (!next) break;
+            uint8_t *next = (uint8_t *)rt_oom_realloc("stdin read line text", bytes, next_capacity);
             bytes = next;
             capacity = next_capacity;
         }
@@ -5096,10 +5070,7 @@ int64_t rt_stdin_read_chars_text(int64_t count) {
     if (count <= 0) {
         return rt_string_new(NULL, 0);
     }
-    char* buf = (char*)rt_observed_malloc_v1((size_t)count);
-    if (!buf) {
-        return rt_string_new(NULL, 0);
-    }
+    char* buf = (char*)rt_oom_malloc("stdin read chars text", (size_t)count);
     size_t n = 0;
     while (n < (size_t)count) {
         uint8_t ch = 0;
@@ -5177,10 +5148,17 @@ void (__cdecl *rt_win_set_binary_stdio_ptr)(void) = rt_win_set_binary_stdio_ctor
 /* Shared read opens use the Windows long-path helper on Windows and stdio on
  * other platforms. Keep this selector outside the Windows-only setup block. */
 #if defined(_WIN32)
-#define RT_FOPEN_READ_SHARED(p) rt_win_fopen_read_shared(p)
+#define RT_FOPEN_READ_SHARED(p) rt_fopen_checked(rt_win_fopen_read_shared(p))
 #else
-#define RT_FOPEN_READ_SHARED(p) fopen((p), "rb")
+#define RT_FOPEN_READ_SHARED(p) rt_fopen_checked(fopen((p), "rb"))
 #endif
+
+/* The readers answer nil for a file that cannot be opened; no memory for the
+ * stream is not that. */
+static FILE* rt_fopen_checked(FILE* f) {
+    if (!f && errno == ENOMEM) rt_oom_panic("file open", sizeof(FILE));
+    return f;
+}
 
 int64_t rt_stdout_write_text(const char* s) {
     if (!s) return 0;
@@ -5281,11 +5259,7 @@ int64_t rt_value_int_wide(int64_t value) {
     if (rt_core_int_fits_tagged(value)) {
         return (int64_t)(((uint64_t)value << 3) | RT_VALUE_TAG_INT);
     }
-    RtCoreWideInt* n = (RtCoreWideInt*)rt_observed_malloc_v1(sizeof(RtCoreWideInt));
-    if (!n) {
-        /* OOM: the truncating form is still wrong, but crashing here is worse. */
-        return (int64_t)(((uint64_t)value << 3) | RT_VALUE_TAG_INT);
-    }
+    RtCoreWideInt* n = (RtCoreWideInt*)rt_oom_malloc("integer", sizeof(RtCoreWideInt));
     n->kind = RT_VALUE_HEAP_INT;
     n->transient_scope_id = 0;
     n->value = value;
@@ -5335,8 +5309,7 @@ int64_t rt_value_as_int_wide(int64_t value) {
  * degrade-don't-crash choice rt_value_int_wide and rt_value_float already make,
  * and it is only reachable on OOM. */
 int64_t rt_value_u64(int64_t bits) {
-    RtCoreUInt* u = (RtCoreUInt*)rt_observed_malloc_v1(sizeof(RtCoreUInt));
-    if (!u) return (int64_t)(((uint64_t)bits << 3) | RT_VALUE_TAG_INT);
+    RtCoreUInt* u = (RtCoreUInt*)rt_oom_malloc("integer", sizeof(RtCoreUInt));
     u->kind = RT_VALUE_HEAP_UINT;
     u->transient_scope_id = 0;
     u->value = (uint64_t)bits;
@@ -5481,11 +5454,7 @@ int64_t rt_value_float(double value_f64) {
         }
     }
 #endif
-    RtCoreFloat* f = (RtCoreFloat*)rt_observed_malloc_v1(sizeof(RtCoreFloat));
-    if (!f) {
-        /* OOM: fall back to the legacy lossy inline form rather than crash. */
-        return (int64_t)(((uint64_t)raw_bits & ~RT_VALUE_TAG_MASK) | RT_VALUE_TAG_FLOAT);
-    }
+    RtCoreFloat* f = (RtCoreFloat*)rt_oom_malloc("float", sizeof(RtCoreFloat));
     f->kind = RT_VALUE_HEAP_FLOAT;
     memcpy(&f->value, &raw_bits, sizeof(f->value));
     if (!rt_core_register_float(f)) {
@@ -5679,10 +5648,9 @@ int64_t rt_interp_call(const uint8_t* name, uint64_t len, int64_t argc, const ui
 static int64_t rt_string_new_uncached_impl(
     const uint8_t* bytes, uint64_t len, int persistent) {
     if (!bytes && len > 0) return rt_core_nil();
-    if (len > SIZE_MAX - sizeof(RtCoreString) - 1) return rt_core_nil();
+    if (len > SIZE_MAX - sizeof(RtCoreString) - 1) rt_oom_panic("text", len);
 
-    RtCoreString* s = (RtCoreString*)rt_observed_malloc_v1(sizeof(RtCoreString) + (size_t)len + 1);
-    if (!s) return rt_core_nil();
+    RtCoreString* s = (RtCoreString*)rt_oom_malloc("text", sizeof(RtCoreString) + (size_t)len + 1);
     s->kind = RT_VALUE_HEAP_STRING;
     s->reserved = 0;
     s->len = len;
@@ -6039,8 +6007,7 @@ static RtStringBuilder* rt_string_builder_from_handle(int64_t handle) {
 }
 
 int64_t rt_string_builder_new(void) {
-    RtStringBuilder* builder = (RtStringBuilder*)rt_observed_calloc_v1(1, sizeof(RtStringBuilder));
-    if (!builder) return 0;
+    RtStringBuilder* builder = (RtStringBuilder*)rt_oom_calloc("text builder", 1, sizeof(RtStringBuilder));
     builder->magic = RT_STRING_BUILDER_MAGIC;
     return (int64_t)(uintptr_t)builder;
 }
@@ -6058,7 +6025,7 @@ int64_t rt_string_builder_push(int64_t handle, int64_t string) {
         return 0;
     }
     if (src_len == 0) return 1;
-    if (src_len > SIZE_MAX - builder->len) return 0;
+    if (src_len > SIZE_MAX - builder->len) rt_oom_panic("text builder", src_len);
 
     size_t required = builder->len + src_len;
     if (required > builder->cap) {
@@ -6070,8 +6037,7 @@ int64_t rt_string_builder_push(int64_t handle, int64_t string) {
             }
             next_cap *= 2;
         }
-        uint8_t* next = (uint8_t*)rt_observed_realloc_v1(builder->data, next_cap);
-        if (!next) return 0;
+        uint8_t* next = (uint8_t*)rt_oom_realloc("text builder", builder->data, next_cap);
         builder->data = next;
         builder->cap = next_cap;
     }
@@ -6323,7 +6289,7 @@ static int64_t rt_core_concat_bytes_v1(const uint8_t* left, uint64_t left_len,
     else
 #endif
     out = (RtCoreString*)rt_observed_malloc_v1(sizeof(RtCoreString) + (size_t)length + 1);
-    if (!out) spl_panic("text concat: allocation failed");
+    if (!out) rt_oom_panic("text concat", sizeof(RtCoreString) + (uint64_t)length + 1);
     out->kind = RT_VALUE_HEAP_STRING;
     out->reserved = 0;
     out->len = length;
@@ -7742,8 +7708,7 @@ int64_t rt_slice(int64_t value, int64_t start, int64_t end, int64_t step) {
                 i += w;
             }
         }
-        RtCoreString* out = (RtCoreString*)rt_observed_malloc_v1(sizeof(RtCoreString) + (size_t)out_len + 1);
-        if (!out) return rt_core_nil();
+        RtCoreString* out = (RtCoreString*)rt_oom_malloc("text slice", sizeof(RtCoreString) + (size_t)out_len + 1);
         out->kind = RT_VALUE_HEAP_STRING;
         out->reserved = 0;
         out->len = out_len;
@@ -8015,8 +7980,7 @@ int64_t rt_string_rfind(int64_t value, int64_t needle) {
 }
 
 int64_t rt_mutex_new(int64_t initial) {
-    RtCoreMutex* mutex = (RtCoreMutex*)rt_observed_calloc_v1(1, sizeof(RtCoreMutex));
-    if (!mutex) return rt_core_nil();
+    RtCoreMutex* mutex = (RtCoreMutex*)rt_oom_calloc("mutex", 1, sizeof(RtCoreMutex));
     mutex->kind = RT_VALUE_HEAP_MUTEX;
     atomic_flag_clear(&mutex->lock);
     mutex->value = initial;
@@ -8152,8 +8116,7 @@ static int64_t rt_core_rwlock_snapshot(int64_t handle, int exclusive, int blocki
 }
 
 int64_t rt_rwlock_new(int64_t initial) {
-    RtCoreRwLock* rw = (RtCoreRwLock*)rt_observed_calloc_v1(1, sizeof(RtCoreRwLock));
-    if (!rw) return rt_core_nil();
+    RtCoreRwLock* rw = (RtCoreRwLock*)rt_oom_calloc("rwlock", 1, sizeof(RtCoreRwLock));
     if ((((uintptr_t)rw) & RT_VALUE_TAG_MASK) != 0) {
         free(rw);
         return rt_core_nil();
@@ -8240,8 +8203,7 @@ static int rt_string_promote_raw_receiver(int64_t value, int64_t* out);
 
 static int64_t rt_string_ascii_case(int64_t value, int to_lower) {
     RT_STRING_RECV_OR_PROMOTE(s, value, rt_core_nil(), rt_string_ascii_case(promoted, to_lower))
-    RtCoreString* out = (RtCoreString*)rt_observed_malloc_v1(sizeof(RtCoreString) + (size_t)s->len + 1);
-    if (!out) return rt_core_nil();
+    RtCoreString* out = (RtCoreString*)rt_oom_malloc("string ascii case", sizeof(RtCoreString) + (size_t)s->len + 1);
     out->kind = RT_VALUE_HEAP_STRING;
     out->reserved = 0;
     out->len = s->len;
@@ -8500,8 +8462,7 @@ int64_t rt_string_join(int64_t array_value, int64_t separator) {
     if (!array || !sep) return rt_core_nil();
     RtCoreString** items = NULL;
     if (array->len > 0) {
-        items = (RtCoreString**)rt_observed_malloc_v1((size_t)array->len * sizeof(RtCoreString*));
-        if (!items) return rt_core_nil();
+        items = (RtCoreString**)rt_oom_malloc("string join", (size_t)array->len * sizeof(RtCoreString*));
     }
     uint64_t total = 0;
     for (int64_t i = 0; i < array->len; i++) {
@@ -8513,11 +8474,7 @@ int64_t rt_string_join(int64_t array_value, int64_t separator) {
         if (item) total += item->len;
         if (i + 1 < array->len) total += sep->len;
     }
-    RtCoreString* out = (RtCoreString*)rt_observed_malloc_v1(sizeof(RtCoreString) + (size_t)total + 1);
-    if (!out) {
-        free(items);
-        return rt_core_nil();
-    }
+    RtCoreString* out = (RtCoreString*)rt_oom_malloc("string join", sizeof(RtCoreString) + (size_t)total + 1);
     out->kind = RT_VALUE_HEAP_STRING;
     out->reserved = 0;
     out->len = total;
@@ -8571,8 +8528,7 @@ int64_t rt_array_join_any(int64_t array_value, int64_t separator) {
      * once, then join those handles. */
     int64_t* rendered = NULL;
     if ((array->flags & (RT_CORE_ARRAY_FLAG_BYTES | RT_CORE_ARRAY_FLAG_U64_PACKED)) && array->len > 0) {
-        rendered = (int64_t*)rt_observed_malloc_v1((size_t)array->len * sizeof(int64_t));
-        if (!rendered) return rt_string_new(NULL, 0);
+        rendered = (int64_t*)rt_oom_malloc("array join", (size_t)array->len * sizeof(int64_t));
         for (int64_t i = 0; i < array->len; i++) {
             int64_t value = spl_core_slot_value(array, i);
             rendered[i] = rt_to_string(value);
@@ -8594,8 +8550,7 @@ int64_t rt_array_join_any(int64_t array_value, int64_t separator) {
             total += sep_len;
         }
     }
-    RtCoreString* out = (RtCoreString*)rt_observed_malloc_v1(sizeof(RtCoreString) + total + 1);
-    if (!out) goto done;
+    RtCoreString* out = (RtCoreString*)rt_oom_malloc("array join", sizeof(RtCoreString) + total + 1);
     out->kind = RT_VALUE_HEAP_STRING;
     out->reserved = 0;
     out->len = (uint64_t)total;
@@ -8779,8 +8734,7 @@ int64_t rt_option_float_tag(int64_t value) {
 }
 
 static int64_t rt_enum_new_raw_f64_option(int64_t bits) {
-    RtCoreEnum* value = (RtCoreEnum*)rt_observed_calloc_v1(1, sizeof(RtCoreEnum));
-    if (!value) return rt_core_nil();
+    RtCoreEnum* value = (RtCoreEnum*)rt_oom_calloc("enum", 1, sizeof(RtCoreEnum));
     value->kind = RT_VALUE_HEAP_ENUM;
     value->enum_id = (uint32_t)RT_OPTION_ENUM_ID;
     value->discriminant = 0;
@@ -8981,11 +8935,10 @@ int64_t rt_string_repeat(int64_t value, int64_t count) {
     if (count == 1) return value;
 
     uint64_t n = (uint64_t)count;
-    if (s->len != 0 && n > (uint64_t)SIZE_MAX / s->len) return rt_core_nil();
+    if (n > ((uint64_t)SIZE_MAX - sizeof(RtCoreString) - 1) / s->len) rt_oom_panic_size("string repeat", count, s->len);
     uint64_t out_len = s->len * n;
 
-    RtCoreString* out = (RtCoreString*)rt_observed_malloc_v1(sizeof(RtCoreString) + (size_t)out_len + 1);
-    if (!out) return rt_core_nil();
+    RtCoreString* out = (RtCoreString*)rt_oom_malloc("string repeat", sizeof(RtCoreString) + (size_t)out_len + 1);
     out->kind = RT_VALUE_HEAP_STRING;
     out->reserved = 0;
     out->len = out_len;
@@ -9106,8 +9059,7 @@ int64_t rt_string_to_digit(int64_t value) {
 int64_t rt_string_capitalize(int64_t value) {
     RT_STRING_RECV_OR_PROMOTE(s, value, value, rt_string_capitalize(promoted))
     if (s->len == 0) return rt_string_new((const uint8_t*)"", 0);
-    char* out = (char*)rt_observed_malloc_v1((size_t)s->len);
-    if (!out) return value;
+    char* out = (char*)rt_oom_malloc("string capitalize", (size_t)s->len);
     uint64_t first = rt_utf8_width(s->data, 0, s->len);
     for (uint64_t i = 0; i < s->len; i++) {
         unsigned char c = (unsigned char)s->data[i];
@@ -9123,8 +9075,7 @@ int64_t rt_string_capitalize(int64_t value) {
 int64_t rt_string_swapcase(int64_t value) {
     RT_STRING_RECV_OR_PROMOTE(s, value, value, rt_string_swapcase(promoted))
     if (s->len == 0) return rt_string_new((const uint8_t*)"", 0);
-    char* out = (char*)rt_observed_malloc_v1((size_t)s->len);
-    if (!out) return value;
+    char* out = (char*)rt_oom_malloc("string swapcase", (size_t)s->len);
     for (uint64_t i = 0; i < s->len; i++) {
         unsigned char c = (unsigned char)s->data[i];
         if (c >= 'A' && c <= 'Z') out[i] = rt_ascii_lower(c);
@@ -9142,8 +9093,7 @@ int64_t rt_string_swapcase(int64_t value) {
 int64_t rt_string_title(int64_t value) {
     RT_STRING_RECV_OR_PROMOTE(s, value, value, rt_string_title(promoted))
     if (s->len == 0) return rt_string_new((const uint8_t*)"", 0);
-    char* out = (char*)rt_observed_malloc_v1((size_t)s->len);
-    if (!out) return value;
+    char* out = (char*)rt_oom_malloc("string title", (size_t)s->len);
     int capitalize_next = 1;
     for (uint64_t i = 0; i < s->len; i++) {
         unsigned char c = (unsigned char)s->data[i];
@@ -9231,8 +9181,7 @@ int64_t rt_string_squeeze(int64_t value, int64_t set) {
     RT_STRING_RECV_OR_PROMOTE(s, value, value, rt_string_squeeze(promoted, set))
     if (s->len == 0) return rt_string_new((const uint8_t*)"", 0);
     RtCoreString* set_s = rt_core_as_string(set);
-    char* out = (char*)rt_observed_malloc_v1((size_t)s->len);
-    if (!out) return value;
+    char* out = (char*)rt_oom_malloc("string squeeze", (size_t)s->len);
     uint64_t out_len = 0;
     uint64_t prev_off = 0, prev_w = 0; /* previous character, empty until set */
     for (uint64_t i = 0; i < s->len;) {
@@ -9309,8 +9258,7 @@ int64_t rt_string_pad_left(int64_t value, int64_t width, int64_t pad) {
     uint64_t n = (uint64_t)(width - current);
     uint64_t npw = rt_checked_mul_u64(n, pw, "rt_string_pad_left: length overflow");
     uint64_t out_len = rt_checked_add_u64(npw, s->len, "rt_string_pad_left: length overflow");
-    char* out = (char*)rt_observed_malloc_v1((size_t)out_len);
-    if (!out) return value;
+    char* out = (char*)rt_oom_malloc("string pad left", (size_t)out_len);
     for (uint64_t i = 0; i < n; i++) memcpy(out + i * pw, pc, (size_t)pw);
     memcpy(out + n * pw, s->data, (size_t)s->len);
     int64_t result = rt_string_new((const uint8_t*)out, out_len);
@@ -9327,8 +9275,7 @@ int64_t rt_string_pad_right(int64_t value, int64_t width, int64_t pad) {
     uint64_t n = (uint64_t)(width - current);
     uint64_t npw = rt_checked_mul_u64(n, pw, "rt_string_pad_right: length overflow");
     uint64_t out_len = rt_checked_add_u64(s->len, npw, "rt_string_pad_right: length overflow");
-    char* out = (char*)rt_observed_malloc_v1((size_t)out_len);
-    if (!out) return value;
+    char* out = (char*)rt_oom_malloc("string pad right", (size_t)out_len);
     memcpy(out, s->data, (size_t)s->len);
     for (uint64_t i = 0; i < n; i++) memcpy(out + s->len + i * pw, pc, (size_t)pw);
     int64_t result = rt_string_new((const uint8_t*)out, out_len);
@@ -9348,8 +9295,7 @@ int64_t rt_string_center(int64_t value, int64_t width, int64_t pad) {
     uint64_t lr_pw = rt_checked_mul_u64(rt_checked_add_u64(left, right, "rt_string_center: length overflow"),
                                          pw, "rt_string_center: length overflow");
     uint64_t out_len = rt_checked_add_u64(lr_pw, s->len, "rt_string_center: length overflow");
-    char* out = (char*)rt_observed_malloc_v1((size_t)out_len);
-    if (!out) return value;
+    char* out = (char*)rt_oom_malloc("string center", (size_t)out_len);
     uint64_t o = 0;
     for (uint64_t i = 0; i < left; i++, o += pw) memcpy(out + o, pc, (size_t)pw);
     memcpy(out + o, s->data, (size_t)s->len); o += s->len;
@@ -9368,8 +9314,7 @@ int64_t rt_string_zfill(int64_t value, int64_t width) {
     uint64_t sign = (s->len > 0 && (s->data[0] == '+' || s->data[0] == '-')) ? 1 : 0;
     uint64_t zeros = (uint64_t)(width - current);
     uint64_t out_len = rt_checked_add_u64(s->len, zeros, "rt_string_zfill: length overflow");
-    char* out = (char*)rt_observed_malloc_v1((size_t)out_len);
-    if (!out) return value;
+    char* out = (char*)rt_oom_malloc("string zfill", (size_t)out_len);
     if (sign) out[0] = s->data[0];
     memset(out + sign, '0', (size_t)zeros);
     memcpy(out + sign + zeros, s->data + sign, (size_t)(s->len - sign));
@@ -9474,8 +9419,7 @@ static int64_t spl_core_array_value_at(SplArray* a, int64_t idx) {
 /* Reverse the CHARACTERS of a runtime string (helper, no receiver check). */
 static int64_t rt_string_reverse_chars(RtCoreString* s) {
     if (s->len == 0) return rt_string_new((const uint8_t*)"", 0);
-    char* out = (char*)rt_observed_malloc_v1((size_t)s->len);
-    if (!out) return rt_core_nil();
+    char* out = (char*)rt_oom_malloc("string reverse chars", (size_t)s->len);
     uint64_t o = s->len;
     for (uint64_t i = 0; i < s->len;) {
         uint64_t w = rt_utf8_width(s->data, i, s->len);
@@ -10145,10 +10089,9 @@ int64_t rt_string_sorted(int64_t value) {
     /* Collect codepoint spans, insertion-sort them by codepoint value, emit. */
     uint64_t n = 0;
     for (uint64_t i = 0; i < s->len; i += rt_utf8_width(s->data, i, s->len)) n++;
-    uint64_t* off = (uint64_t*)rt_observed_malloc_v1((size_t)n * sizeof(uint64_t));
-    uint64_t* wid = (uint64_t*)rt_observed_malloc_v1((size_t)n * sizeof(uint64_t));
-    uint32_t* cp  = (uint32_t*)rt_observed_malloc_v1((size_t)n * sizeof(uint32_t));
-    if (!off || !wid || !cp) { free(off); free(wid); free(cp); return value; }
+    uint64_t* off = (uint64_t*)rt_oom_malloc("string sorted", (size_t)n * sizeof(uint64_t));
+    uint64_t* wid = (uint64_t*)rt_oom_malloc("string sorted", (size_t)n * sizeof(uint64_t));
+    uint32_t* cp  = (uint32_t*)rt_oom_malloc("string sorted", (size_t)n * sizeof(uint32_t));
     uint64_t k = 0;
     for (uint64_t i = 0; i < s->len;) {
         uint64_t w = rt_utf8_width(s->data, i, s->len);
@@ -10169,8 +10112,7 @@ int64_t rt_string_sorted(int64_t value) {
         while (j >= 0 && cp[j] > c) { off[j+1] = off[j]; wid[j+1] = wid[j]; cp[j+1] = cp[j]; j--; }
         off[j+1] = o; wid[j+1] = w; cp[j+1] = c;
     }
-    char* out = (char*)rt_observed_malloc_v1((size_t)s->len);
-    if (!out) { free(off); free(wid); free(cp); return value; }
+    char* out = (char*)rt_oom_malloc("string sorted", (size_t)s->len);
     uint64_t o = 0;
     for (uint64_t i = 0; i < n; i++) { memcpy(out + o, s->data + off[i], (size_t)wid[i]); o += wid[i]; }
     int64_t result = rt_string_new((const uint8_t*)out, o);
@@ -10242,8 +10184,7 @@ int64_t rt_string_replace_first(int64_t value, int64_t pattern, int64_t replacem
         if (memcmp(s->data + i, p->data, (size_t)p->len) != 0) continue;
         uint64_t out_len = rt_checked_add_u64(s->len - p->len, r->len,
                                                "rt_string_replace_first: length overflow");
-        char* out = (char*)rt_observed_malloc_v1((size_t)out_len > 0 ? (size_t)out_len : 1);
-        if (!out) return value;
+        char* out = (char*)rt_oom_malloc("string replace first", (size_t)out_len > 0 ? (size_t)out_len : 1);
         memcpy(out, s->data, (size_t)i);
         memcpy(out + i, r->data, (size_t)r->len);
         memcpy(out + i + r->len, s->data + i + p->len, (size_t)(s->len - i - p->len));
@@ -10290,14 +10231,13 @@ int64_t rt_string_replace(int64_t value, int64_t old_value, int64_t new_value) {
     uint64_t out_len = s->len;
     if (new_s->len >= old_s->len) {
         uint64_t growth = new_s->len - old_s->len;
-        if (growth > (UINT64_MAX - out_len) / count) return rt_core_nil();
+        if (growth > (UINT64_MAX - out_len) / count) rt_oom_panic_size("string replace", (int64_t)count, growth);
         out_len += count * growth;
     } else {
         out_len -= count * (old_s->len - new_s->len);
     }
-    if (out_len > SIZE_MAX - sizeof(RtCoreString) - 1) return rt_core_nil();
-    RtCoreString* out = (RtCoreString*)rt_observed_malloc_v1(sizeof(RtCoreString) + (size_t)out_len + 1);
-    if (!out) return rt_core_nil();
+    if (out_len > SIZE_MAX - sizeof(RtCoreString) - 1) rt_oom_panic("string replace", out_len);
+    RtCoreString* out = (RtCoreString*)rt_oom_malloc("string replace", sizeof(RtCoreString) + (size_t)out_len + 1);
     out->kind = RT_VALUE_HEAP_STRING;
     out->reserved = 0;
     out->len = out_len;
@@ -10399,8 +10339,7 @@ int64_t rt_string_to_int(int64_t value) {
     char* buf = stack_buf;
     if (s->len >= sizeof(stack_buf)) {
         if (s->len > SIZE_MAX - 1) return 0;
-        buf = (char*)rt_observed_malloc_v1((size_t)s->len + 1);
-        if (!buf) return 0;
+        buf = (char*)rt_oom_malloc("string to int", (size_t)s->len + 1);
     }
     if (s->len > 0) memcpy(buf, s->data, (size_t)s->len);
     buf[s->len] = '\0';
@@ -10729,11 +10668,7 @@ void rt_set_args_wide(int argc, const wchar_t** argv) {
         spl_init_args(argc > 0 ? argc : 0, NULL);
         return;
     }
-    char** utf8_argv = (char**)rt_observed_calloc_v1((size_t)argc, sizeof(char*));
-    if (!utf8_argv) {
-        spl_init_args(0, NULL);
-        return;
-    }
+    char** utf8_argv = (char**)rt_oom_calloc("set args wide", (size_t)argc, sizeof(char*));
     for (int i = 0; i < argc; i++) {
         const wchar_t* wide = argv[i];
         if (!wide) {
@@ -10745,11 +10680,7 @@ void rt_set_args_wide(int argc, const wchar_t** argv) {
             utf8_argv[i] = _strdup("");
             continue;
         }
-        char* converted = (char*)rt_observed_malloc_v1((size_t)needed);
-        if (!converted) {
-            utf8_argv[i] = _strdup("");
-            continue;
-        }
+        char* converted = (char*)rt_oom_malloc("set args wide", (size_t)needed);
         WideCharToMultiByte(CP_UTF8, 0, wide, -1, converted, needed, NULL, NULL);
         utf8_argv[i] = converted;
     }
@@ -10971,7 +10902,7 @@ static int rt_core_raw_register_alloc(void* ptr, size_t size) {
 }
 
 static void* rt_core_alloc_registered(int64_t size, uint64_t ptrmap) {
-    if (size < 0) return NULL;
+    if (size < 0) rt_oom_panic_size("allocation", size, 1);
     const size_t stored = rt_ptrmap_pack((size_t)size, ptrmap);
     if (rt_mem_guard_should_sample((size_t)size)) {
         void* guarded = rt_mem_guard_alloc_sampled((size_t)size);
@@ -10983,21 +10914,15 @@ static void* rt_core_alloc_registered(int64_t size, uint64_t ptrmap) {
              * could not classify a tagged raw root that happened to be
              * sampled, so it refused, and a promoted live graph was reported
              * unpromotable under SIMPLE_MEM_GUARD_RATE. */
-            if (!rt_core_raw_register_alloc(guarded, stored)) {
-                rt_mem_guard_free_sampled(guarded);
-                return NULL;
-            }
+            if (!rt_core_raw_register_alloc(guarded, stored)) rt_oom_panic("allocation registry", (uint64_t)size);
             return guarded;
         }
         /* mmap/mprotect failed (or the slot table is full) -- fall through
          * to the normal allocator below rather than returning NULL for a
          * sampling decision that isn't itself an OOM. */
     }
-    void* ptr = rt_observed_calloc_v1(1, (size_t)size);
-    if (ptr && !rt_core_raw_register_alloc(ptr, stored)) {
-        free(ptr);
-        return NULL;
-    }
+    void* ptr = rt_oom_calloc("allocation", 1, (size_t)size);
+    if (!rt_core_raw_register_alloc(ptr, stored)) rt_oom_panic("allocation registry", (uint64_t)size);
     return ptr;
 }
 
@@ -11022,23 +10947,17 @@ int32_t spl_transient_ptrmap_mode_v1(int32_t mode) {
 }
 
 void* rt_struct_alloc(int64_t size) {
-    if (size <= 0) return NULL;
+    if (size == 0) return NULL;
     void* ptr = rt_alloc(size);
-    if (ptr && !rt_struct_alloc_register(ptr, (size_t)size)) {
-        rt_free(ptr);
-        return NULL;
-    }
+    if (!rt_struct_alloc_register(ptr, (size_t)size)) rt_oom_panic("object registry", (uint64_t)size);
     return ptr;
 }
 
 void* rt_struct_alloc_typed(int64_t size, int64_t type_id) {
-    if (size <= 0) return NULL;
+    if (size == 0) return NULL;
     void* ptr = rt_alloc(size);
-    if (ptr && type_id != 0) {
-        if (!rt_struct_type_register_ptr(ptr, (uint64_t)type_id)) {
-            rt_free(ptr);
-            return NULL;
-        }
+    if (type_id != 0 && !rt_struct_type_register_ptr(ptr, (uint64_t)type_id)) {
+        rt_oom_panic("object registry", (uint64_t)size);
     }
     return ptr;
 }
@@ -11094,7 +11013,7 @@ int8_t rt_struct_receiver_valid(int64_t receiver, int64_t byte_offset, int64_t a
 }
 
 void* rt_realloc(void* ptr, int64_t size) {
-    if (size < 0) return NULL;
+    if (size < 0) rt_oom_panic_size("reallocation", size, 1);
     if (!ptr) return rt_alloc(size);
     size_t persistent_old_size = 0;
     int persistent_tracked = rt_persistent_raw_lookup_size(ptr, &persistent_old_size);
@@ -11115,7 +11034,6 @@ void* rt_realloc(void* ptr, int64_t size) {
             return NULL;
         }
         void* next = rt_struct_alloc(size);
-        if (!next) return NULL;
         if (tracked_found) {
             RtCoreTransientRawAlloc* next_t = rt_core_transient_raw_lookup((uintptr_t)next);
             if (next_t) {
@@ -11125,14 +11043,12 @@ void* rt_realloc(void* ptr, int64_t size) {
             if (tracked_owned) {
                 rt_persistent_raw_unregister(next);
             } else if (!rt_persistent_raw_register(next, (size_t)size)) {
-                rt_free(next);
-                return NULL;
+                rt_oom_panic("allocation registry", (uint64_t)size);
             }
         } else if (persistent_tracked) {
             rt_core_transient_raw_erase(next);
             if (!rt_persistent_raw_register(next, (size_t)size)) {
-                rt_free(next);
-                return NULL;
+                rt_oom_panic("allocation registry", (uint64_t)size);
             }
         }
         memcpy(next, ptr, struct_bytes < (size_t)size ? struct_bytes : (size_t)size);
@@ -11154,18 +11070,14 @@ void* rt_realloc(void* ptr, int64_t size) {
             rt_mem_guard_free_sampled(ptr);
             return NULL;
         }
-        void* next = rt_observed_calloc_v1(1, (size_t)size);
-        if (!next) return NULL;
+        void* next = rt_oom_calloc("reallocation", 1, (size_t)size);
         if (tracked_found) {
             if (!rt_core_transient_raw_register_state(next, (size_t)size, tracked_owned) ||
                     (!tracked_owned && !rt_persistent_raw_register(next, (size_t)size))) {
-                rt_core_transient_raw_erase(next);
-                free(next);
-                return NULL;
+                rt_oom_panic("allocation registry", (uint64_t)size);
             }
         } else if (persistent_tracked && !rt_persistent_raw_register(next, (size_t)size)) {
-            free(next);
-            return NULL;
+            rt_oom_panic("allocation registry", (uint64_t)size);
         }
         memcpy(next, ptr, old_size < (size_t)size ? old_size : (size_t)size);
         rt_persistent_raw_unregister(ptr);
@@ -11178,12 +11090,12 @@ void* rt_realloc(void* ptr, int64_t size) {
             rt_free(ptr);
             return NULL;
         }
-        void* next = rt_observed_realloc_v1(ptr, (size_t)size);
-        if (next && persistent_tracked) {
+        void* next = rt_oom_realloc("reallocation", ptr, (size_t)size);
+        if (persistent_tracked) {
             if ((uintptr_t)next != (uintptr_t)ptr) {
                 rt_persistent_raw_unregister(ptr);
             }
-            (void)rt_persistent_raw_register(next, (size_t)size);
+            if (!rt_persistent_raw_register(next, (size_t)size)) rt_oom_panic("allocation registry", (uint64_t)size);
             if ((size_t)size > persistent_old_size) {
                 memset((uint8_t*)next + persistent_old_size, 0,
                        (size_t)size - persistent_old_size);
@@ -11197,13 +11109,10 @@ void* rt_realloc(void* ptr, int64_t size) {
         free(ptr);
         return NULL;
     }
-    void* next = rt_observed_calloc_v1(1, (size_t)size);
-    if (!next) return NULL;
+    void* next = rt_oom_calloc("reallocation", 1, (size_t)size);
     if (!rt_core_transient_raw_register_state(next, (size_t)size, tracked_owned) ||
             (!tracked_owned && !rt_persistent_raw_register(next, (size_t)size))) {
-        rt_core_transient_raw_erase(next);
-        free(next);
-        return NULL;
+        rt_oom_panic("allocation registry", (uint64_t)size);
     }
     memcpy(next, ptr, tracked_old_size < (size_t)size ? tracked_old_size : (size_t)size);
     rt_persistent_raw_unregister(ptr);
@@ -11793,15 +11702,14 @@ static SplArray* rt_core_array_publish_owned_data(RtCoreArray* a) {
 static SplArray* rt_core_array_new_fill(int64_t cap, uint8_t flags, int zero_items) {
     int64_t actual_cap = cap > 4 ? cap : 4;
     if (!rt_core_array_capacity_valid(actual_cap, flags)) {
-        return NULL;
+        rt_oom_panic_size("array", actual_cap, (flags & RT_CORE_ARRAY_FLAG_BYTES) ? 1 : 8);
     }
-    RtCoreArray* a = (RtCoreArray*)rt_observed_calloc_v1(1, sizeof(RtCoreArray));
-    if (!a) return NULL;
+    RtCoreArray* a = (RtCoreArray*)rt_oom_calloc("array", 1, sizeof(RtCoreArray));
     a->kind = RT_VALUE_HEAP_ARRAY;
     a->flags = flags;
     a->cap = actual_cap;
     size_t elem_size = (flags & RT_CORE_ARRAY_FLAG_BYTES) ? sizeof(uint8_t) : sizeof(int64_t);
-    a->data = zero_items ? rt_observed_calloc_v1((size_t)actual_cap, elem_size) : rt_observed_malloc_v1((size_t)actual_cap * elem_size);
+    a->data = zero_items ? rt_oom_calloc("array", (size_t)actual_cap, elem_size) : rt_oom_malloc("array", (size_t)actual_cap * elem_size);
     return rt_core_array_publish_owned_data(a);
 }
 
@@ -13146,9 +13054,7 @@ int64_t rt_heap_graph_bytes(int64_t value) {
 }
 
 SplArray* rt_byte_array_new(uint64_t cap) {
-    if (cap > (uint64_t)INT64_MAX) {
-        return NULL;
-    }
+    if (cap > (uint64_t)INT64_MAX) rt_oom_panic_size("byte array", (int64_t)cap, 1);
     return rt_core_array_new((int64_t)cap, RT_CORE_ARRAY_FLAG_BYTES);
 }
 
@@ -13237,8 +13143,7 @@ int64_t rt_entropy_fill(uint64_t count) {
 }
 
 SplArray* rt_bytes_alloc(int64_t len) {
-    if (len < 0) return NULL;
-    return rt_byte_array_new_len((uint64_t)len);
+    return rt_byte_array_new_len((uint64_t)len); /* a negative length stops there */
 }
 
 int64_t rt_text_to_bytes(int64_t text_value) {
@@ -13394,8 +13299,7 @@ int64_t rt_tls13_sha256(int64_t data_value) {
 typedef struct { uint32_t state[8]; uint8_t block[64]; uint64_t total; int failed; } RtSha256Ctx;
 
 int64_t rt_sha256_new(void) {
-    RtSha256Ctx* ctx = (RtSha256Ctx*)calloc(1, sizeof(RtSha256Ctx));
-    if (!ctx) return -1;
+    RtSha256Ctx* ctx = (RtSha256Ctx*)rt_oom_calloc("sha256 new", 1, sizeof(RtSha256Ctx));
     static const uint32_t iv[8] = { 0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
                                     0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u };
     memcpy(ctx->state, iv, sizeof(iv));
@@ -13656,12 +13560,11 @@ static int64_t spl_pbkdf2_hmac_sha2_512_family(
         (uint64_t)salt_len > SIZE_MAX - 4u) return rt_core_nil();
     uint32_t rounds = iterations <= 0 ? 1u :
         ((uint64_t)iterations > UINT32_MAX ? UINT32_MAX : (uint32_t)iterations);
-    uint8_t* password = (uint8_t*)malloc(password_len ? (size_t)password_len : 1u);
-    uint8_t* salt = (uint8_t*)malloc((size_t)salt_len + 4u);
+    uint8_t* password = (uint8_t*)rt_oom_malloc("pbkdf2 password", (size_t)password_len);
+    uint8_t* salt = (uint8_t*)rt_oom_malloc("pbkdf2 salt", (size_t)salt_len + 4u);
     uint8_t key_block[128] = {0}, u[64], accumulated[64];
     uint64_t inner[8], outer[8], state[8];
     int64_t result = rt_core_nil();
-    if (!password || !salt) goto cleanup;
     if (rt_array_bytes_copy_checked(password_value, password, password_len) != password_len ||
         rt_array_bytes_copy_checked(salt_value, salt, salt_len) != salt_len) goto cleanup;
     if (password_len > 128) {
@@ -13828,12 +13731,11 @@ static int64_t spl_pbkdf2_hmac_32bit_family(
         (uint64_t)salt_len > SIZE_MAX - 4u) return rt_core_nil();
     uint32_t rounds = iterations <= 0 ? 1u :
         ((uint64_t)iterations > UINT32_MAX ? UINT32_MAX : (uint32_t)iterations);
-    uint8_t* password = (uint8_t*)malloc(password_len ? (size_t)password_len : 1u);
-    uint8_t* salt = (uint8_t*)malloc((size_t)salt_len + 4u);
+    uint8_t* password = (uint8_t*)rt_oom_malloc("pbkdf2 password", (size_t)password_len);
+    uint8_t* salt = (uint8_t*)rt_oom_malloc("pbkdf2 salt", (size_t)salt_len + 4u);
     uint8_t key_block[64] = {0}, u[32], accumulated[32];
     uint32_t inner[8], outer[8], state[8];
     int64_t result = rt_core_nil();
-    if (!password || !salt) goto cleanup;
     if (rt_array_bytes_copy_checked(password_value, password, password_len) != password_len ||
         rt_array_bytes_copy_checked(salt_value, salt, salt_len) != salt_len) goto cleanup;
     if (password_len > 64) {
@@ -13923,8 +13825,7 @@ int64_t rt_bytes_to_text(int64_t bytes_value) {
     }
     int64_t length = rt_core_array_bytes_validate(bytes_value);
     if (length <= 0) return SPL_UTF8_TEXT_REJECTED; /* bad element: NIL like Rust */
-    uint8_t* narrowed = (uint8_t*)rt_observed_malloc_v1((size_t)length);
-    if (!narrowed) return rt_string_new(NULL, 0);
+    uint8_t* narrowed = (uint8_t*)rt_oom_malloc("bytes to text", (size_t)length);
     int64_t copied = rt_core_array_bytes_copy_checked(bytes_value, narrowed, length);
     int64_t result = copied > 0 ? spl_text_from_utf8_strict(narrowed, (size_t)copied) : SPL_UTF8_TEXT_REJECTED;
     free(narrowed);
@@ -13940,8 +13841,7 @@ int64_t rt_tls_wire_from_bytes(int64_t bytes_value) {
     }
     int64_t length = rt_core_array_bytes_validate(bytes_value);
     if (length <= 0) return rt_string_new(NULL, 0);
-    uint8_t* narrowed = (uint8_t*)rt_observed_malloc_v1((size_t)length);
-    if (!narrowed) return rt_string_new(NULL, 0);
+    uint8_t* narrowed = (uint8_t*)rt_oom_malloc("tls wire from bytes", (size_t)length);
     int64_t copied = rt_core_array_bytes_copy_checked(bytes_value, narrowed, length);
     int64_t result = copied > 0 ? rt_string_new(narrowed, (uint64_t)copied) : rt_string_new(NULL, 0);
     free(narrowed);
@@ -14329,7 +14229,7 @@ int8_t rt_array_push(SplArray* a, int64_t val) {
 int64_t rt_range(int64_t start, int64_t end) {
     if (end <= start) return (int64_t)(uintptr_t)rt_array_new(0);
     uint64_t len = (uint64_t)end - (uint64_t)start;
-    if (len > (uint64_t)INT64_MAX) return rt_core_nil();
+    if (len > (uint64_t)INT64_MAX) rt_oom_panic("range", len);
     /* FAIL FAST on an absurd bound. rt_range MATERIALISES its range -- one
      * rt_array_push per element -- so a bogus `end` does not error, it spins
      * for hours while allocating, which reads as a compiler HANG with no
@@ -14411,7 +14311,7 @@ int8_t rt_array_reserve(SplArray* a, int64_t additional) {
     RtCoreArray* array = rt_core_array_ptr(a);
     if (!array) return 0;
     if (additional <= 0) return 1;
-    if (array->len > INT64_MAX - additional) return 0;
+    if (array->len > INT64_MAX - additional) rt_oom_panic_size("array reserve", additional, 8);
     return rt_core_array_reserve(a, array->len + additional);
 }
 
@@ -14536,13 +14436,13 @@ int64_t rt_array_get_i64_raw(SplArray* a, int64_t index) {
 SplArray* rt_array_concat(SplArray* a, SplArray* b) {
     RtCoreArray* left = rt_core_array_ptr(a);
     RtCoreArray* right = rt_core_array_ptr(b);
-    if (!left || !right || left->len > INT64_MAX - right->len) return NULL;
+    if (!left || !right) return NULL;
 
     int64_t total = left->len + right->len;
     int left_bytes = (left->flags & RT_CORE_ARRAY_FLAG_BYTES) != 0;
     int right_bytes = (right->flags & RT_CORE_ARRAY_FLAG_BYTES) != 0;
-    if (!rt_core_array_capacity_valid(total,
-            left_bytes && right_bytes ? RT_CORE_ARRAY_FLAG_BYTES : 0)) return NULL;
+    /* Each length is within the capacity limit, so the sum cannot overflow;
+     * a sum over the limit stops in the array constructor. */
     /* Packed f64 + packed f64 stays packed (raw word copy). Packed f64 with
      * anything else -- a [u64] included, reachable only through any/unsafe --
      * concatenates as the boxed array it stands for: both sides' elements are
@@ -15021,21 +14921,16 @@ int8_t rt_array_set_len_known_text(int64_t header_ptr, int64_t len) {
 
 static int8_t rt_core_array_reserve_ptr(RtCoreArray* array, int64_t min_cap) {
     if (!array) return 0;
-    if (!rt_core_array_capacity_valid(min_cap, array->flags)) return 0;
     if (array->cap >= min_cap) return 1;
+    size_t elem_size = (array->flags & RT_CORE_ARRAY_FLAG_BYTES) ? sizeof(uint8_t) : sizeof(int64_t);
+    if (!rt_core_array_capacity_valid(min_cap, array->flags)) rt_oom_panic_size("array growth", min_cap, elem_size);
     int64_t new_cap = array->cap > 0 ? array->cap : 4;
     int64_t limit = rt_core_array_capacity_limit(array->flags);
     while (new_cap < min_cap) {
         new_cap = new_cap > limit / 2 ? limit : new_cap * 2;
     }
-    if (!rt_core_array_capacity_valid(new_cap, array->flags)) return 0;
-    size_t elem_size = (array->flags & RT_CORE_ARRAY_FLAG_BYTES) ? sizeof(uint8_t) : sizeof(int64_t);
     int64_t old_bytes = core_aux_array_data_bytes(array);
-    void* data = rt_observed_realloc_v1(array->data, (size_t)new_cap * elem_size);
-    if (!data) {
-        /* C realloc leaves array->data untouched on failure; preserve len/cap/aux accounting. */
-        return 0;
-    }
+    void* data = rt_oom_realloc("array growth", array->data, (size_t)new_cap * elem_size);
     array->data = data;
     array->cap = new_cap;
     core_aux_note_array(core_aux_array_data_bytes(array) - old_bytes);
@@ -15674,8 +15569,7 @@ static int64_t enum_new_unit_singleton(int32_t enum_id, int32_t discriminant, in
     int64_t existing = enum_unit_singleton_find(head, NULL, enum_id, discriminant, payload);
     if (existing) return existing;
 
-    RtCoreEnum* value = (RtCoreEnum*)rt_observed_calloc_v1(1, sizeof(RtCoreEnum));
-    if (!value) return rt_core_nil();
+    RtCoreEnum* value = (RtCoreEnum*)rt_oom_calloc("enum", 1, sizeof(RtCoreEnum));
     value->kind = RT_VALUE_HEAP_ENUM;
     value->enum_id = (uint32_t)enum_id;
     value->discriminant = (uint32_t)discriminant;
@@ -15686,12 +15580,7 @@ static int64_t enum_new_unit_singleton(int32_t enum_id, int32_t discriminant, in
         return rt_core_nil();
     }
     int64_t tagged = (int64_t)(((uint64_t)(uintptr_t)value) | RT_VALUE_TAG_HEAP);
-    RtEnumUnitSingleton* node = (RtEnumUnitSingleton*)calloc(1, sizeof(RtEnumUnitSingleton));
-    if (!node) {
-        rt_core_unregister_immortal_ptr(value);
-        free(value);
-        return rt_core_nil();
-    }
+    RtEnumUnitSingleton* node = (RtEnumUnitSingleton*)rt_oom_calloc("enum", 1, sizeof(RtEnumUnitSingleton));
     node->enum_id = (uint32_t)enum_id;
     node->discriminant = (uint32_t)discriminant;
     node->payload = payload;
@@ -15728,8 +15617,7 @@ int64_t rt_enum_new(int32_t enum_id, int32_t discriminant, int64_t payload) {
         int64_t interned = enum_intern_find(enum_id, discriminant, payload);
         if (interned) return interned;
     }
-    RtCoreEnum* value = (RtCoreEnum*)rt_observed_calloc_v1(1, sizeof(RtCoreEnum));
-    if (!value) return rt_core_nil();
+    RtCoreEnum* value = (RtCoreEnum*)rt_oom_calloc("enum", 1, sizeof(RtCoreEnum));
     value->kind = RT_VALUE_HEAP_ENUM;
     value->enum_id = (uint32_t)enum_id;
     value->discriminant = (uint32_t)discriminant;
@@ -16000,10 +15888,9 @@ static int64_t rt_core_closure_create(int64_t func_ptr, int64_t capture_count, u
     if (!func_ptr || capture_count < 0) return rt_core_nil();
     size_t count = (size_t)capture_count;
     size_t extra = text_word ? sizeof(text_word) : 0;
-    if (count > (SIZE_MAX - sizeof(RtCoreClosure) - extra) / sizeof(int64_t)) return rt_core_nil();
+    if (count > (SIZE_MAX - sizeof(RtCoreClosure) - extra) / sizeof(int64_t)) rt_oom_panic_size("closure", capture_count, sizeof(int64_t));
     RtCoreClosure* closure =
-        (RtCoreClosure*)rt_observed_calloc_v1(1, sizeof(RtCoreClosure) + count * sizeof(int64_t) + extra);
-    if (!closure) return rt_core_nil();
+        (RtCoreClosure*)rt_oom_calloc("closure", 1, sizeof(RtCoreClosure) + count * sizeof(int64_t) + extra);
     closure->kind = RT_VALUE_HEAP_CLOSURE;
     closure->returns_native_i64_v1 = flags;
     if (text_word) {
@@ -16244,7 +16131,7 @@ int64_t rt_closure_retain(int64_t closure_value) {
                 (RtCoreClosurePin*)rt_observed_realloc_v1(rt_core_closure_pins, cap * sizeof(RtCoreClosurePin));
             if (!grown) {
                 rt_core_heap_lifecycle_release();
-                return 0;
+                rt_oom_panic("closure pins", cap * sizeof(RtCoreClosurePin));
             }
             rt_core_closure_pins = grown;
             rt_core_closure_pin_cap = cap;
@@ -16937,8 +16824,7 @@ static int64_t splc_utf8_array_to_bytes(int64_t value, uint8_t** out) {
     if (len < 0) return -1;
     if (len == 0) return 0;
     if (!array->data) return -1;
-    uint8_t* buf = (uint8_t*)rt_observed_malloc_v1((size_t)len);
-    if (!buf) return -1;
+    uint8_t* buf = (uint8_t*)rt_oom_malloc("text", (size_t)len);
     for (int64_t i = 0; i < len; i++) {
         int64_t elem;
         if (array->flags & RT_CORE_ARRAY_FLAG_BYTES) {
@@ -17649,8 +17535,7 @@ static void rt_core_dict_resize(RtCoreDict* d, int64_t new_cap) {
      * that saw removes regains the ordered-view fast path. */
     int64_t live = 0;
     int64_t* order = core_dict_ordered_slots(d, &live);
-    RtCoreDictEntry* fresh = (RtCoreDictEntry*)rt_observed_calloc_v1((size_t)new_cap, sizeof(RtCoreDictEntry));
-    if (!fresh) { free(order); return; }
+    RtCoreDictEntry* fresh = (RtCoreDictEntry*)rt_oom_calloc("dict growth", (size_t)new_cap, sizeof(RtCoreDictEntry));
     core_dict_read_advance(d);
     if (d->read_backing == INT64_MAX) d->read_epoch = 0;
     else d->read_backing++;
@@ -17796,8 +17681,7 @@ static int rt_core_dict_del(RtCoreDict* d, int64_t key, int64_t* removed) {
 }
 
 int64_t rt_dict_new(int64_t cap_hint) {
-    RtCoreDict* d = (RtCoreDict*)rt_observed_calloc_v1(1, sizeof(RtCoreDict));
-    if (!d) return rt_core_nil();
+    RtCoreDict* d = (RtCoreDict*)rt_oom_calloc("dict", 1, sizeof(RtCoreDict));
     d->kind = RT_VALUE_HEAP_DICT;
     int64_t init_cap = RT_CORE_DICT_INIT_CAP;
     if (cap_hint > 0) {
@@ -17809,11 +17693,7 @@ int64_t rt_dict_new(int64_t cap_hint) {
     d->cap = init_cap;
     d->len = 0;
     d->tombstones = 0;
-    d->entries = (RtCoreDictEntry*)rt_observed_calloc_v1((size_t)d->cap, sizeof(RtCoreDictEntry));
-    if (!d->entries) {
-        free(d);
-        return rt_core_nil();
-    }
+    d->entries = (RtCoreDictEntry*)rt_oom_calloc("dict", (size_t)d->cap, sizeof(RtCoreDictEntry));
     /* Sole RtCoreDict allocation site -- registering here is what lets
      * rt_core_as_dict test membership before dereferencing ->kind. An
      * unregistered dict would read back as "not a dict", so a failed
@@ -18027,18 +17907,11 @@ static int core_dict_order_cmp(const void* a, const void* b) {
  * the last clear/resize the stamps are exactly 0..len-1, so each slot lands
  * at out[stamp]. Otherwise sort by stamp, O(n log n). Allocation failure is
  * fatal: a non-empty dict must never read back as empty. */
-static void core_dict_order_oom(int64_t len) {
-    fprintf(stderr, "rt_dict: out of memory building ordered view (len=%lld)\n", (long long)len);
-    fflush(stderr);
-    abort();
-}
-
 static int64_t* core_dict_ordered_slots(RtCoreDict* d, int64_t* count) {
     *count = 0;
     if (!d || !d->entries || d->len <= 0) return NULL;
     int64_t n = d->len;
-    int64_t* slots = (int64_t*)rt_observed_malloc_v1((size_t)n * sizeof(int64_t));
-    if (!slots) core_dict_order_oom(n);
+    int64_t* slots = (int64_t*)rt_oom_malloc("dict order", (size_t)n * sizeof(int64_t));
     if (d->next_seq == n) {
         int dense = 1;
         int64_t placed = 0;
@@ -18055,8 +17928,7 @@ static int64_t* core_dict_ordered_slots(RtCoreDict* d, int64_t* count) {
             return slots;
         }
     }
-    RtCoreDictOrderSlot* order = (RtCoreDictOrderSlot*)rt_observed_malloc_v1((size_t)n * sizeof(RtCoreDictOrderSlot));
-    if (!order) core_dict_order_oom(n);
+    RtCoreDictOrderSlot* order = (RtCoreDictOrderSlot*)rt_oom_malloc("dict order", (size_t)n * sizeof(RtCoreDictOrderSlot));
     int64_t m = 0;
     for (int64_t i = 0; i < d->cap && m < n; i++) {
         if (d->entries[i].occupied != 1) continue;
@@ -18906,11 +18778,10 @@ static int64_t io_file_read_all_impl(int64_t fd, bool binary_descriptor) {
     size_t reserved_cap = cap;
 #endif
     size_t planned_length = 0;
-    uint8_t* bytes = (uint8_t*)rt_observed_malloc_v1(cap);
-    if (!bytes) return rt_core_nil();
+    uint8_t* bytes = (uint8_t*)rt_oom_malloc("file read", cap);
     for (;;) {
         if (len == cap) {
-            if (cap > SIZE_MAX / 2) { free(bytes); return rt_core_nil(); }
+            if (cap > SIZE_MAX / 2) rt_oom_panic("file read", cap);
             size_t next_cap = cap * 2;
 #if defined(_WIN32)
             if (cap == 4096) {
@@ -18967,7 +18838,7 @@ static int64_t io_file_read_all_impl(int64_t fd, bool binary_descriptor) {
                 next_cap = cap * 2;
                 grown = (uint8_t*)rt_observed_realloc_v1(bytes, next_cap);
             }
-            if (!grown) { free(bytes); return rt_core_nil(); }
+            if (!grown) rt_oom_panic("file read", next_cap);
             bytes = grown;
             cap = next_cap;
         }
@@ -18989,8 +18860,7 @@ static int64_t io_file_read_all_impl(int64_t fd, bool binary_descriptor) {
          * On shrink failure the input buffer still belongs to the copy path. */
         uint8_t* owned = (uint8_t*)rt_observed_realloc_v1(bytes, len);
         if (owned) {
-            RtCoreArray* array = (RtCoreArray*)rt_observed_calloc_v1(1, sizeof(RtCoreArray));
-            if (!array) { free(owned); return rt_core_nil(); }
+            RtCoreArray* array = (RtCoreArray*)rt_oom_calloc("file read", 1, sizeof(RtCoreArray));
             array->kind = RT_VALUE_HEAP_ARRAY;
             array->flags = RT_CORE_ARRAY_FLAG_BYTES;
             array->len = (int64_t)len;
@@ -19049,8 +18919,7 @@ int64_t rt_io_file_read(int64_t fd, int64_t size) {
     uint64_t usize = (uint64_t)size;
     uint8_t* buf = NULL;
     if (usize != 0) {
-        buf = (uint8_t*)rt_observed_malloc_v1((size_t)usize);
-        if (!buf) return rt_core_nil();
+        buf = (uint8_t*)rt_oom_malloc("file read", (size_t)usize);
     }
 #if defined(_WIN32)
     int n = 0;
@@ -19082,8 +18951,7 @@ int64_t rt_io_file_read(int64_t fd, int64_t size) {
 int64_t rt_io_file_read_line(int64_t fd) {
     if (fd < 0 || fd > INT_MAX) return rt_core_nil();
     size_t cap = 64, len = 0;
-    uint8_t* line = (uint8_t*)rt_observed_malloc_v1(cap);
-    if (!line) return rt_core_nil();
+    uint8_t* line = (uint8_t*)rt_oom_malloc("file read", cap);
     for (;;) {
         uint8_t byte_val;
 #if defined(_WIN32)
@@ -19096,8 +18964,7 @@ int64_t rt_io_file_read_line(int64_t fd) {
         if (n < 0) { free(line); return rt_core_nil(); }
         if (len == cap) {
             size_t next_cap = cap * 2;
-            uint8_t* grown = (uint8_t*)rt_observed_realloc_v1(line, next_cap);
-            if (!grown) { free(line); return rt_core_nil(); }
+            uint8_t* grown = (uint8_t*)rt_oom_realloc("file read", line, next_cap);
             line = grown;
             cap = next_cap;
         }
@@ -19322,8 +19189,8 @@ bool rt_io_file_delete(const uint8_t* path_ptr, uint64_t path_len) {
 
 /* Byte-count read to EOF, shared with runtime.c; this lane routes the
  * growable buffer through the allocation observer. */
-#define RT_FILE_SLURP_MALLOC(n) rt_observed_malloc_v1(n)
-#define RT_FILE_SLURP_REALLOC(p, n) rt_observed_realloc_v1((p), (n))
+#define RT_FILE_SLURP_MALLOC(n) rt_oom_malloc("file read", (n))
+#define RT_FILE_SLURP_REALLOC(p, n) rt_oom_realloc("file read", (p), (n))
 #include "runtime_file_slurp_impl.h"
 
 /* (ptr, len) -> RuntimeValue: see rt_text_arg_to_path above.
@@ -19869,7 +19736,7 @@ int64_t rt_path_absolute(const uint8_t* path_ptr, uint64_t path_len) {
                 size_t cwd_len = strlen(cwd);
                 if (cwd_len <= SIZE_MAX - 2 &&
                         (size_t)path_len <= SIZE_MAX - cwd_len - 2) {
-                    absolute = (char*)rt_observed_malloc_v1(cwd_len + (size_t)path_len + 2);
+                    absolute = (char*)rt_oom_malloc("path absolute", cwd_len + (size_t)path_len + 2);
                 }
                 if (absolute) {
                     memcpy(absolute, cwd, cwd_len);
@@ -21229,8 +21096,7 @@ int64_t rt_file_size(const uint8_t* path_ptr, uint64_t path_len) {
 
 static char* rt_core_text_arg_to_cstr(const uint8_t* ptr, uint64_t len) {
     if ((!ptr && len != 0) || len > (uint64_t)SIZE_MAX - 1 || len > (uint64_t)INT64_MAX) return NULL;
-    char* out = (char*)rt_observed_malloc_v1((size_t)len + 1);
-    if (!out) return NULL;
+    char* out = (char*)rt_oom_malloc("text", (size_t)len + 1);
     if (len != 0) memcpy(out, ptr, (size_t)len);
     out[len] = '\0';
     return out;
@@ -21274,8 +21140,7 @@ int64_t rt_path_join(
     if (separator_len > SIZE_MAX - right_len) return rt_core_nil();
     if (left_len > SIZE_MAX - right_len - separator_len) return rt_core_nil();
     size_t joined_len = (size_t)(left_len + right_len + separator_len);
-    uint8_t* joined = (uint8_t*)rt_observed_malloc_v1(joined_len);
-    if (!joined) return rt_core_nil();
+    uint8_t* joined = (uint8_t*)rt_oom_malloc("path join", joined_len);
     memcpy(joined, left, (size_t)left_len);
     if (separator_len) joined[left_len] = '/';
     memcpy(joined + left_len + separator_len, right, (size_t)right_len);
@@ -21316,8 +21181,7 @@ static int64_t rt_env_get_cstr(const char* key) {
         free(wide_key);
         return error == ERROR_SUCCESS ? rt_string_new((const uint8_t*)"", 0) : rt_core_nil();
     }
-    wchar_t* wide = (wchar_t*)rt_observed_malloc_v1((size_t)capacity * sizeof(wchar_t));
-    if (!wide) { free(wide_key); return rt_core_nil(); }
+    wchar_t* wide = (wchar_t*)rt_oom_malloc("env get cstr", (size_t)capacity * sizeof(wchar_t));
     SetLastError(ERROR_SUCCESS);
     DWORD length = GetEnvironmentVariableW(wide_key, wide, capacity);
     DWORD read_error = GetLastError();
@@ -21387,8 +21251,7 @@ static uint64_t rt_lexer_first_char_byte(const uint8_t* bytes, uint64_t len) {
 bool rt_lexer_source_set(const uint8_t* source_ptr, uint64_t source_len) {
     if (!source_ptr && source_len != 0) return false;
     if (source_len > (uint64_t)(SIZE_MAX - 1)) return false;
-    uint8_t* replacement = (uint8_t*)rt_observed_malloc_v1((size_t)source_len + 1);
-    if (!replacement) return false;
+    uint8_t* replacement = (uint8_t*)rt_oom_malloc("lexer source set", (size_t)source_len + 1);
     if (source_len != 0) memcpy(replacement, source_ptr, (size_t)source_len);
     replacement[source_len] = 0;
     bool is_ascii = (source_len == 0) || spl_text_bytes_ascii(replacement, source_len);
@@ -21870,8 +21733,7 @@ int64_t rt_file_read_lines(const uint8_t* path_ptr, uint64_t path_len) {
     if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return rt_core_nil(); }
     long size = ftell(f);
     if (size < 0 || fseek(f, 0, SEEK_SET) != 0) { fclose(f); return rt_core_nil(); }
-    char* content = (char*)rt_observed_malloc_v1((size_t)size + 1);
-    if (!content) { fclose(f); return rt_core_nil(); }
+    char* content = (char*)rt_oom_malloc("file read", (size_t)size + 1);
     size_t got = size > 0 ? fread(content, 1, (size_t)size, f) : 0;
     fclose(f);
     if (got != (size_t)size) { free(content); return rt_core_nil(); }
@@ -23093,8 +22955,7 @@ int64_t rt_file_list_dir(int64_t path_value) {
     if (!path) return rt_core_nil();
 #if defined(_WIN32)
     size_t path_len = strlen(path);
-    char* pattern = (char*)rt_observed_malloc_v1(path_len + 3);
-    if (!pattern) { free(path); return rt_core_nil(); }
+    char* pattern = (char*)rt_oom_malloc("file list dir", path_len + 3);
     memcpy(pattern, path, path_len);
     /* Tolerate a trailing separator so "dir\" and "dir" behave alike. */
     if (path_len > 0 && (path[path_len - 1] == '\\' || path[path_len - 1] == '/')) path_len--;
@@ -23124,8 +22985,7 @@ int64_t rt_file_list_dir(int64_t path_value) {
         if (wcscmp(data.cFileName, L".") == 0 || wcscmp(data.cFileName, L"..") == 0) continue;
         int utf8_len = WideCharToMultiByte(CP_UTF8, 0, data.cFileName, -1, NULL, 0, NULL, NULL);
         if (utf8_len <= 1) continue;
-        char* name = (char*)rt_observed_malloc_v1((size_t)utf8_len);
-        if (!name) continue;
+        char* name = (char*)rt_oom_malloc("file list dir", (size_t)utf8_len);
         if (WideCharToMultiByte(CP_UTF8, 0, data.cFileName, -1, name, utf8_len, NULL, NULL) > 0)
             rt_array_push(out, rt_string_new((const uint8_t*)name, (uint64_t)utf8_len - 1));
         free(name);
@@ -23201,11 +23061,7 @@ const char* rt_file_read_text_at(const char* path_value, int64_t offset, int64_t
     free(path);
     if (fd < 0) return "";
 
-    char* buffer = (char*)rt_observed_malloc_v1((size_t)size + 1);
-    if (!buffer) {
-        rt_crt_close(fd);
-        return "";
-    }
+    char* buffer = (char*)rt_oom_malloc("file read", (size_t)size + 1);
 
     ssize_t bytes_read = rt_file_read_at_fd(fd, buffer, (size_t)size, offset);
     rt_crt_close(fd);
@@ -23255,11 +23111,7 @@ int64_t rt_file_read_text_at_checked(int64_t path_value, int64_t offset, int64_t
         return rt_string_new(NULL, 0);
     }
 
-    uint8_t* buffer = (uint8_t*)rt_observed_malloc_v1((size_t)size);
-    if (!buffer) {
-        rt_crt_close(fd);
-        return rt_core_nil();
-    }
+    uint8_t* buffer = (uint8_t*)rt_oom_malloc("file read", (size_t)size);
     ssize_t bytes_read = rt_file_read_at_fd(fd, buffer, (size_t)size, offset);
     rt_crt_close(fd);
     if (bytes_read < 0) {
@@ -23342,8 +23194,7 @@ int64_t rt_env_cwd(void) {
 #if defined(_WIN32)
     DWORD capacity = GetCurrentDirectoryW(0, NULL);
     if (!capacity) return rt_core_nil();
-    wchar_t* wide = (wchar_t*)rt_observed_malloc_v1((size_t)capacity * sizeof(wchar_t));
-    if (!wide) return rt_core_nil();
+    wchar_t* wide = (wchar_t*)rt_oom_malloc("env cwd", (size_t)capacity * sizeof(wchar_t));
     DWORD length = GetCurrentDirectoryW(capacity, wide);
     int64_t result = length > 0 && length < capacity ?
         native_host_text_from_wide(wide, length) : rt_core_nil();
@@ -25110,23 +24961,20 @@ SHELL_C_WEAK int64_t rt_shell_exec(int64_t cmd_value) {
     rt_shell_last_status = -1;
     RtCoreString* cmd = rt_core_as_string(cmd_value);
     if (!cmd || memchr(cmd->data, '\0', (size_t)cmd->len)) return rt_core_nil();
-    char* command = (char*)rt_observed_malloc_v1((size_t)cmd->len + 1u);
-    if (!command) return rt_core_nil();
+    char* command = (char*)rt_oom_malloc("shell command", (size_t)cmd->len + 1u);
     memcpy(command, cmd->data, (size_t)cmd->len);
     command[cmd->len] = '\0';
     FILE* pipe = popen(command, "r");
     free(command);
     if (!pipe) return rt_core_nil();
     size_t cap = 4096, len = 0;
-    uint8_t* buf = (uint8_t*)rt_observed_malloc_v1(cap);
-    if (!buf) { pclose(pipe); return rt_core_nil(); }
+    uint8_t* buf = (uint8_t*)rt_oom_malloc("shell output", cap);
     size_t got;
     while ((got = fread(buf + len, 1, cap - len, pipe)) > 0) {
         len += got;
         if (len == cap) {
-            if (cap > SIZE_MAX / 2) { free(buf); buf = NULL; break; }
-            uint8_t* grown = (uint8_t*)rt_observed_realloc_v1(buf, cap * 2);
-            if (!grown) { free(buf); buf = NULL; break; }
+            if (cap > SIZE_MAX / 2) rt_oom_panic("shell output", cap);
+            uint8_t* grown = (uint8_t*)rt_oom_realloc("shell output", buf, cap * 2);
             buf = grown;
             cap *= 2;
         }
@@ -26974,11 +26822,7 @@ int64_t rt_dns_lookup_timeout_ms(int64_t hostname_value, int64_t timeout_ms) {
         atomic_fetch_sub(&rt_dns_in_flight, 1);
         return rt_string_new(NULL, 0);
     }
-    RtDnsJob* job = (RtDnsJob*)calloc(1, sizeof(RtDnsJob));
-    if (!job) {
-        atomic_fetch_sub(&rt_dns_in_flight, 1);
-        return rt_string_new(NULL, 0);
-    }
+    RtDnsJob* job = (RtDnsJob*)rt_oom_calloc("dns lookup timeout ms", 1, sizeof(RtDnsJob));
     memcpy(job->host, host_bytes, (size_t)host_len);
     atomic_init(&job->refs, 2);
     atomic_init(&job->done, 0);
@@ -27068,12 +26912,7 @@ static int64_t rt_channel_alloc_with_limit(int max_capacity) {
             pthread_mutex_init(&ch->lock, NULL);
             pthread_cond_init(&ch->not_empty, NULL);
             int init_cap = (max_capacity > 0 && max_capacity < RT_CHAN_QSIZE) ? max_capacity : RT_CHAN_QSIZE;
-            ch->queue = (int64_t*)rt_observed_malloc_v1(sizeof(int64_t) * init_cap);
-            if (!ch->queue) {
-                pthread_cond_destroy(&ch->not_empty);
-                pthread_mutex_destroy(&ch->lock);
-                return -1;
-            }
+            ch->queue = (int64_t*)rt_oom_malloc("channel", sizeof(int64_t) * init_cap);
             ch->capacity = init_cap;
             ch->max_capacity = max_capacity > 0 ? max_capacity : 0;
             ch->head = ch->tail = ch->count = 0;
@@ -27118,8 +26957,7 @@ int64_t rt_channel_send_checked(int64_t id, int64_t value) {
         int64_t* grown = (int64_t*)rt_observed_malloc_v1(sizeof(int64_t) * new_capacity);
         if (!grown) {
             pthread_mutex_unlock(&ch->lock);
-            fprintf(stderr, "rt_channel_send: failed to grow channel buffer\n");
-            abort();
+            rt_oom_panic("channel growth", sizeof(int64_t) * (uint64_t)new_capacity);
         }
         for (int i = 0; i < ch->count; i++) {
             grown[i] = ch->queue[(ch->head + i) % ch->capacity];

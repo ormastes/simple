@@ -8,6 +8,7 @@
  * Build: cc -c -fPIC -O2 -std=gnu11 runtime_db.c -o runtime_db.o
  */
 
+#include "runtime_oom_private.h"
 #include <stdint.h>
 #include <inttypes.h>
 #include <stdlib.h>
@@ -46,10 +47,7 @@ extern int64_t rt_string_new(const uint8_t* bytes, uint64_t len);
  * table's internal strdup/strcmp machinery stays unchanged. Caller frees. */
 static char* db_text_dup(const uint8_t* ptr, int64_t len) {
     if ((!ptr && len != 0) || len < 0 || (uint64_t)len > SIZE_MAX - 1) return NULL;
-    char* out = (char*)malloc((size_t)len + 1);
-    if (!out) {
-        return NULL;
-    }
+    char* out = (char*)rt_oom_malloc("text", (size_t)len + 1);
     if (len > 0) {
         memcpy(out, ptr, (size_t)len);
     }

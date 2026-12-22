@@ -7,6 +7,7 @@
  * and identifies itself as non-real through rt_scilib_is_real().
  */
 
+#include "../runtime_oom_private.h"
 #include "scilib_shim.h"
 
 #include <stdint.h>
@@ -63,13 +64,8 @@ int64_t rt_scilib_cuda_ddot_bits(int64_t x_bits_addr,
 {
     const int64_t *x_bits = (const int64_t *)(uintptr_t)x_bits_addr;
     const int64_t *y_bits = (const int64_t *)(uintptr_t)y_bits_addr;
-    double *x = (double *)malloc(sizeof(double) * (size_t)n);
-    double *y = (double *)malloc(sizeof(double) * (size_t)n);
-    if (x == NULL || y == NULL) {
-        free(x);
-        free(y);
-        return scilib_double_to_bits(0.0);
-    }
+    double *x = (double *)rt_oom_malloc("vector copy", sizeof(double) * (size_t)n);
+    double *y = (double *)rt_oom_malloc("vector copy", sizeof(double) * (size_t)n);
     for (int64_t i = 0; i < n; ++i) {
         x[i] = scilib_bits_to_double(x_bits[i]);
         y[i] = scilib_bits_to_double(y_bits[i]);
@@ -188,8 +184,7 @@ int64_t rt_scilib_openblas_dnrm2_bits(int64_t x_bits_addr, int64_t n)
 {
     const int64_t *x_bits = (const int64_t *)(uintptr_t)x_bits_addr;
     if (n < 0) return scilib_double_to_bits(0.0);
-    double *x = (double *)malloc(sizeof(double) * (size_t)n);
-    if (x == NULL) return scilib_double_to_bits(0.0);
+    double *x = (double *)rt_oom_malloc("vector copy", sizeof(double) * (size_t)n);
     for (int64_t i = 0; i < n; ++i) x[i] = scilib_bits_to_double(x_bits[i]);
     double result = rt_blas_dnrm2(n, x, 1);
     free(x);
