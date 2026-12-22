@@ -1,4 +1,6 @@
 # Compiled lanes: a negative `i32` returned by a libc extern reads as positive
+Status: verification_pending
+
 
 Found 2026-12-22. P1 (silent wrong branch), fixed in 275b06ea2b7, waiting for a
 landed-seed run.

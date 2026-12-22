@@ -1,4 +1,6 @@
 # Compiled lanes: an f32 literal operand keeps its f64 value
+Status: verification_pending
+
 
 Found 2026-12-22. P1, fixed in aaa76f271ae, waiting for a landed-seed run.
 

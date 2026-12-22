@@ -1,4 +1,6 @@
 # Native specs: expect(1.5).to_equal(1.5) fails
+Status: verification_pending
+
 
 Found 2026-12-22. P2, fixed in 461a249ff49, waiting for a landed-seed run.
 

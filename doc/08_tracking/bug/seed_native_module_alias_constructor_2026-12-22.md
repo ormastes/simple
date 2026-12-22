@@ -1,4 +1,6 @@
 # Seed native: constructing a class through a module alias fails
+Status: open
+
 
 Found 2026-12-22. P2, open.
 

@@ -1,4 +1,6 @@
 # Seed LLVM native: a runtime f64 result is read from the integer register
+Status: verification_pending
+
 
 Found 2026-12-22. P1, fixed in 351eadd1a28, waiting for a landed-seed run.
 

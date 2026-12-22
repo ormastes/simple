@@ -1,4 +1,6 @@
 # Assignment stores a float with the value's width, not the slot's
+Status: verification_pending
+
 
 Status: verification_pending
 
