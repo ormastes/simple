@@ -56,3 +56,6 @@ x86-64 bare-exec, still open after the third change:
   (`/dbfs/work`, `/nvfs/work`): a file found only in the root is refused unless
   its root name is granted too. No guest clang has run with these
   grants yet.
+- An exclusive create needs no read permission, because the open handlers refuse
+  a file that exists. No passing test proves that refusal in the Simple handler:
+  `syscall_file_open_flag_honesty_spec.spl` fails 2 of 2, before this change too.
