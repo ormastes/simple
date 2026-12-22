@@ -3,7 +3,7 @@
 - **Base SHA (`origin/release/1.0.0`):** `9e86f3a1f377cf847b353e6b6d0589b11ddd8e01` (post-`#19625`)
 - **Host:** Linux `aarch64` (`MemoryMax=4G -p MemorySwapMax=0` per `simple` invocation)
 - **Stage 2 (`rc-1.0.0-rc.78` `linux-aarch64` `PHASE=1`):** `bin/simple-runtime` SHA-256 `737153014fed8853d82bcb003a9786ddc26317362cd1adb2531edc4f75829a08` (supports `run`, SMF `compile`, and real ARM64 ELF native compile via `--format=native --backend=cranelift`; `--backend=llvm` unavailable in this `rc.78` build)
-- **Local Rust seed (`/home/yoon/dev/simple/bin/simple`):** SHA-256 `8fa24ec3f70f7103e1b59f238edf6d55e88568f2faa5bcbda5d64ee35d58eb11`
+- **Local Rust seed (`bin/simple`):** SHA-256 `8fa24ec3f70f7103e1b59f238edf6d55e88568f2faa5bcbda5d64ee35d58eb11`
 
 ## Summary
 
@@ -25,7 +25,7 @@
 
 ## Exact Commands Run
 
-- Interpreter specs: `SIMPLE_LIB=src systemd-run --user --scope -p MemoryMax=4G -p MemorySwapMax=0 timeout 90 /home/yoon/dev/simple/bin/simple test <spec> --mode=interpreter`
+- Interpreter specs: `SIMPLE_LIB=src systemd-run --user --scope -p MemoryMax=4G -p MemorySwapMax=0 timeout 90 bin/simple test <spec> --mode=interpreter`
 - `rc.78` native Cranelift probes: `SIMPLE_LIB=src systemd-run --user --scope -p MemoryMax=4G -p MemorySwapMax=0 timeout 120 $RC78 compile <probe.spl> --format=native --backend=cranelift -o <out> && <out>`
   - `text_slice_probe.spl`: `omitted_mid=bcd omitted_zero=abcd omitted_end= explicit_neg=bc empty_omitted= sig=12345`, `SLICE_RUN_RC=0` (9.07s)
   - `bare_enum_probe.spl`: `other=false fn=true nil=false`, `BARE_ENUM_RC=0` (0.54s)
