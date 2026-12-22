@@ -497,8 +497,6 @@ Current status:
 - TLS 1.2 record-layer (decrypt/encrypt): **implemented**
 - TLS 1.3 and ALPN negotiation: **in progress**
 
-For low-level TLS details (record framing, cipher suites, handshake state machine) see [`doc/07_guide/library/tls_baremetal.md`](tls_baremetal.md).
-
 ---
 
 ## Security Lint Rules
