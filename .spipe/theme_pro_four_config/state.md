@@ -61,3 +61,11 @@ research
 - Not accepted as verification: the SimpleOS lane's `draw_ir_glass_material_spec` 8/8 and `draw_ir_adv_spec` 63/71. They ran on the Rust seed, which AGENTS.md:334 does not allow for tests. To be rerun in a native build after the RW-8 merge.
 - Step 6: both faults OPEN. 6 of 6 cycles used, no clean boot. More boots need the user. Kernel build is blocked by two call-arity errors that the "Landing status check" session is fixing.
 - Frozen paths (src/os, examples/09_embedded/simple_os, src/app/browser): no Allow-Frozen-Legacy-Update trailer without the user's approval. Requested, not answered.
+
+### 2026-12-22 17:40 - renderer gaps found from source, builds on rc.71
+
+- New items RW-13 (hover, press, focus states never match) and RW-14 (opacity held as whole percent). RW-13 has a lane, branch work/rel100-theme-states-20261222; RW-14 is open and has no owner yet.
+- `--low-memory` panics in HIR at lib.common.types on rc.71 (3 of 3 builds that reached it). Big builds use --threads 4 without it.
+- About 30 GPU facade functions have no definition at link time. 16 of them (6 CUDA, 10 oneAPI) need a typed review that two audits demand; asked the user, not answered. Test builds use a local, uncommitted trap patch, and their results must say so.
+- SimpleOS: the call-arity errors are fixed on release (9462d433ff1). Seed and kernel rebuild is running, build only. More boots still need the user.
+- No renderer pixel result from a native build yet.
