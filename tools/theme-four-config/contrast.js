@@ -56,6 +56,8 @@ function table(theme, overrides) {
   row("Placeholder in field", 4.5, on("--ui-dim", st("--ui-input-background", W)));
   row("Secondary text on elevated", 4.5, on("--ui-dim", E));
   row("Label on chrome (on its plate)", 4.5, on("--ui-fg", P));
+  // A status chip on the shell: on the plate in liquid, on its own tint in glass (which has no plate).
+  for (const k of ["info", "success", "warning", "error"]) row(`Status chip label on chrome (${k})`, 4.5, s => ratio(c("--ui-fg"), c("--ui-label-plate")[3] > 0 ? P(s) : over(c("--ui-chip-" + k), s.shell)));
   // Status text, breadcrumbs and captions use the secondary colour on the shell, too.
   row("Secondary text on chrome (on its plate)", 4.5, on("--ui-dim", P));
   row("Secondary text on chrome under top sheen", 4.5, s => ratio(c("--ui-dim"), over(sheen, P(s))));

@@ -139,6 +139,7 @@ if (mode === "scene") {
 #cols > * { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; gap: 12px; }
 #confirm_dialog, #sheet, #toast_msg, #cmd_palette, #ctx_menu { position: relative !important; inset: auto !important; left: auto !important; top: auto !important; transform: none !important; animation: none !important; }
 .widget-dialog-overlay, .widget-sheet-overlay { position: static !important; background: transparent !important; animation: none !important; }
+.widget-dialog-overlay::before, .widget-sheet-overlay::before { display: none !important; }
 #demo_scroll { height: 180px; max-height: 180px !important; overflow: auto !important; }
 `;
   const pagesDir = opt("--pages", "");
