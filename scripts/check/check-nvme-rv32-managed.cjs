@@ -37,6 +37,8 @@ const DIRECT_EXECUTION_PINS = ['clang', 'objcopy', 'nm', 'builtins'];
 const DIRECT_GENERATION_PINS = ['shell', 'sed'];
 const GHDL_SIMULATION_PINS = ['ghdl', 'readobj', 'awk', 'timeout-tool'];
 const GHDL_SIMULATION = 'scripts/check/rv32-nand-simulation.cjs';
+const QEMU_SIMULATION = 'scripts/check/rv32-qemu-host-simulation.cjs';
+const QEMU_SIMULATION_PINS = ['qemu', 'gdb', 'readobj', 'awk', 'timeout-tool', 'unshare', 'ip', 'ss', 'ldd'];
 const WINDOWS = process.platform === 'win32';
 const COMPILER = WINDOWS ? 'simple.exe' : 'simple';
 const EXECUTION_PINS = ['compiler', 'tools', 'snapshot', 'ar', 'linker'];
@@ -390,13 +392,17 @@ function qualify(args, profile) {
     const roots = args['linux-delegated-cgroup'];
     const authority = sourceAuthority(fs.realpathSync(process.cwd()), roots !== undefined, direct);
     const simulateService = profile === DIRECT_PROFILES.service && args['simulate-service'];
-    const simulate = (profile === DIRECT_PROFILES.nand && args.simulate) || simulateService;
+    const simulateQemu = profile === DIRECT_PROFILES['qemu-host'] && args['simulate-qemu-host'];
+    const simulate = (profile === DIRECT_PROFILES.nand && args.simulate) || simulateService || simulateQemu;
+    const simulationPins = simulateQemu ? QEMU_SIMULATION_PINS : GHDL_SIMULATION_PINS;
     let simulation;
     let simulationInputs;
     if (simulate) {
-        requireThat(process.platform === 'linux', `managed ${simulateService ? 'resident-service' : 'NAND'} simulation requires Linux`);
-        verifyGitInputs({ ...authority, inventory: [GHDL_SIMULATION] });
-        simulation = require(path.join(authority.checkout, GHDL_SIMULATION));
+        requireThat(process.platform === 'linux',
+            `managed ${profile === DIRECT_PROFILES.nand ? 'NAND' : profile.name} simulation requires Linux`);
+        const source = simulateQemu ? QEMU_SIMULATION : GHDL_SIMULATION;
+        verifyGitInputs({ ...authority, inventory: simulateQemu ? [GHDL_SIMULATION, source] : [source] });
+        simulation = require(path.join(authority.checkout, source));
         simulationInputs = simulateService ? simulation.residentServiceInputs() : simulation.simulationInputs();
         verifyGitInputs({ ...authority, inventory: simulationInputs });
     }
@@ -406,19 +412,23 @@ function qualify(args, profile) {
     const helper = path.join(authority.checkout, CAPACITY_HELPER);
     const helperDigest = roots === undefined ? undefined : sha256File(helper);
     const capacity = roots === undefined ? undefined : require(helper).delegatedCapacity(roots);
-    const selectedPins = simulate ? [...qualificationPins, ...GHDL_SIMULATION_PINS] : qualificationPins;
+    const selectedPins = simulate ? [...qualificationPins, ...simulationPins] : qualificationPins;
     const local = Object.fromEntries(selectedPins.map(key => [key, pinned(args[key], args[`${key}-sha`])]));
     const nativeTools = ['ar', 'linker', ...(direct ? [...DIRECT_EXECUTION_PINS, ...DIRECT_GENERATION_PINS] : []),
-        ...(simulate ? GHDL_SIMULATION_PINS : [])];
+        ...(simulate ? simulationPins : [])];
     requireThat(nativeTools.every(key => path.isAbsolute(args[key])),
         'native tool authorities must use absolute paths to the resolved regular binaries');
     requireThat(/\bLLVM version\b/.test(checked([local.ar, '--version']).toString('utf8')),
         'admitted archive tool must identify as LLVM');
     const simulationTools = simulate ? Object.fromEntries(
-        [...GHDL_SIMULATION_PINS, 'shell', 'sed', 'nm', 'objcopy', 'linker']
+        [...simulationPins, ...(simulateQemu ? ['shell', 'nm'] : ['shell', 'sed', 'nm', 'objcopy', 'linker'])]
             .map(key => [key, { path: local[key], digest: args[key + '-sha'] }])) : undefined;
-    const ghdlRuntime = simulate ? { path: args['ghdl-runtime'], digest: args['ghdl-runtime-sha'] } : undefined;
-    if (simulate) {
+    const ghdlRuntime = simulate && !simulateQemu ? { path: args['ghdl-runtime'], digest: args['ghdl-runtime-sha'] } : undefined;
+    const qemuRuntime = simulateQemu ? {
+        gdbLib: args['gdb-lib'], gdbData: args['gdb-data'], gdbDataSha256: args['gdb-data-sha'],
+        dependencySha256: args['qemu-dependencies-sha'],
+    } : undefined;
+    if (simulate && !simulateQemu) {
         simulation.pinSimulationTools(simulationTools);
         simulation.pinGhdlRuntime(ghdlRuntime.path, ghdlRuntime.digest);
     }
@@ -578,6 +588,18 @@ function qualify(args, profile) {
         const executable = directArtifacts[1];
         const expectedElfSha256 = createHash('sha256').update(executable).digest('hex');
         const inputs = { authority, work, executable, expectedElfSha256, toolAuthority: simulationTools, ghdlRuntime };
+        if (simulateQemu) {
+            const result = simulation.runQemuHostSimulation({
+                ...inputs, qualification, qualificationSha256: approvedDigests.qualification, runtime: qemuRuntime,
+            });
+            for (const [key, file] of Object.entries(approved)) pinned(file, approvedDigests[key]);
+            verifyGitInputs({ ...authority, inventory: simulationInputs });
+            const simulationReceipt = simulation.encodeQemuHostReceipt(
+                authority, expectedElfSha256, simulationTools, qemuRuntime, approvedDigests, result);
+            fs.writeFileSync(path.join(work, 'qemu-host-simulation', 'receipt.sdn'), simulationReceipt, { flag: 'wx' });
+            console.log('STATUS: PASS RV32 managed QEMU-host qualification (simulation only)');
+            return;
+        }
         const result = simulateService
             ? simulation.runResidentServiceSimulation({
                 ...inputs, qualification, qualificationSha256: approvedDigests.qualification,
@@ -611,7 +633,8 @@ function main([mode, ...argv]) {
     const worker = mode === 'worker' || match?.[1] === 'worker';
     const simulationOption = worker ? undefined
         : profile === DIRECT_PROFILES.nand ? 'simulate'
-        : profile === DIRECT_PROFILES.service ? 'simulate-service' : undefined;
+        : profile === DIRECT_PROFILES.service ? 'simulate-service'
+        : profile === DIRECT_PROFILES['qemu-host'] ? 'simulate-qemu-host' : undefined;
     requireThat(direct || worker || mode === 'qualify',
         'usage: check-nvme-rv32-managed.cjs qualify|worker|qualify-nand|worker-nand|qualify-service|worker-service|qualify-qemu-host|worker-qemu-host|verify-linked');
     const pins = worker ? [...EXECUTION_PINS, 'archiver'] : [...QUALIFICATION_PINS];
@@ -624,16 +647,15 @@ function main([mode, ...argv]) {
     }
     const options = Object.fromEntries(names.map(name => [name, { type: 'string' }]));
     if (!worker) options['linux-delegated-cgroup'] = { type: 'string', multiple: true };
+    const simulationNames = simulationOption === 'simulate-qemu-host'
+        ? [...QEMU_SIMULATION_PINS.flatMap(key => [key, key + '-sha']), 'gdb-lib', 'gdb-data', 'gdb-data-sha', 'qemu-dependencies-sha']
+        : [...GHDL_SIMULATION_PINS, 'ghdl-runtime'].flatMap(key => [key, key + '-sha']);
     if (simulationOption) {
         options[simulationOption] = { type: 'boolean' };
-        for (const key of [...GHDL_SIMULATION_PINS, 'ghdl-runtime']) {
-            options[key] = { type: 'string' };
-            options[key + '-sha'] = { type: 'string' };
-        }
+        for (const key of simulationNames) options[key] = { type: 'string' };
     }
     const { values } = parseArgs({ args: argv, options });
     if (simulationOption) {
-        const simulationNames = [...GHDL_SIMULATION_PINS, 'ghdl-runtime'].flatMap(key => [key, key + '-sha']);
         if (values[simulationOption]) names.push(...simulationNames);
         else requireThat(simulationNames.every(name => values[name] === undefined), 'simulation tools require --' + simulationOption);
     }
