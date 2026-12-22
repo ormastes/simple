@@ -79,7 +79,7 @@ function collect(options, { api, runGit = spawnSync }) {
     const output = path.resolve(options.output);
     requireThat(!fs.lstatSync(output, { throwIfNoEntry: false }), 'source output already exists');
     const identityOptions = sourceIdentityOptions(options);
-    const selected = snapshotIdentity(api, identityOptions);
+    const selected = snapshotIdentity(api, identityOptions, 'before fetching source');
     const snapshot = snapshotRecord(identityOptions, selected);
     const scratch = fs.mkdtempSync(path.join(path.dirname(output), '.release-source-'));
     try {
@@ -111,7 +111,7 @@ function collect(options, { api, runGit = spawnSync }) {
             fs.closeSync(fd);
         }
         const packSha = packDigest(pack);
-        requireThat(snapshotRecord(identityOptions, snapshotIdentity(api, identityOptions)) === snapshot,
+        requireThat(snapshotRecord(identityOptions, snapshotIdentity(api, identityOptions, 'before publishing source')) === snapshot,
             'official pull request snapshot changed during source packaging');
         fs.writeFileSync(path.join(payload, 'snapshot.sdn'), snapshot, { flag: 'wx', mode: 0o600 });
         const receipt = [
