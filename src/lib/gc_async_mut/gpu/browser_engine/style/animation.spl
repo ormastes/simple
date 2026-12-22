@@ -74,7 +74,21 @@ pub class CssAnimEventTrack:
     target_key: text
     name: text
     phase: i64
-    active_ms: i64
+    # Timing as of the last sample; the cancel elapsedTime is derived from it.
+    start_mono_ms: i64
+    delay_ms: i64
+    total_ms: i64
+    paused: bool
+    paused_elapsed_ms: i64
+
+    fn active_ms_at(now_ms: i64) -> i64:
+        val local_ms = if self.paused: self.paused_elapsed_ms else: now_ms - self.start_mono_ms
+        var active = local_ms - self.delay_ms
+        if active < 0:
+            active = 0
+        if self.total_ms >= 0 and active > self.total_ms:
+            active = self.total_ms
+        active
 
 # reason: ms clock values and CSS names mirror the DOM AnimationEvent/TransitionEvent fields (elapsedTime, animationName); engine-internal, no domain type exists
 # @allow(primitive_api)
@@ -85,10 +99,14 @@ pub class CssAnimEventStep:
 fn _css_anim_event(target_key: text, event_type: text, name: text, elapsed_ms: i64) -> CssFxEvent:
     CssFxEvent(target_key: target_key, node_id: -1, event_type: event_type, name: name, elapsed_ms: elapsed_ms)
 
+fn _css_anim_track_matches(tr: CssAnimEventTrack, inst: BrowserCssAnimationInstance) -> bool:
+    tr.target_key == inst.target_key and tr.name == inst.name
+
 # Sample every instance once at `now_ms` and report animationstart /
 # animationiteration / animationcancel (CSS Animations 2, "event dispatch").
 # At most one iteration event per instance per sample; no iteration event when
-# the sample also reaches the end. Allocation is bounded by instance count.
+# the sample also reaches the end. Steady state (tracks aligned with instances,
+# no phase or timing change) allocates nothing but the output lists.
 # reason: ms clock values and CSS names mirror the DOM AnimationEvent/TransitionEvent fields (elapsedTime, animationName); engine-internal, no domain type exists
 # @allow(primitive_api)
 pub fn browser_css_animation_event_step(
@@ -99,29 +117,31 @@ pub fn browser_css_animation_event_step(
         return CssAnimEventStep(events: [], tracks: [])
     var events: [CssFxEvent] = []
     var next_tracks: [CssAnimEventTrack] = []
-    var seen: Dict<text, bool> = {}
+    var aligned = true
     var prev_by_key: Dict<text, i64> = {}
-    var ti: i64 = 0
-    while ti < tracks.len():
-        prev_by_key[tracks[ti].key] = ti
-        ti = ti + 1
     for inst in instances:
         if inst.name == "" or inst.duration_ms <= 0:
             continue
-        val key = inst.target_key + "\u001f" + inst.name
-        if seen.contains_key(key):
-            continue
-        seen[key] = true
+        val j = next_tracks.len()
+        var prev_index: i64 = -1
+        if aligned and j < tracks.len() and _css_anim_track_matches(tracks[j], inst):
+            prev_index = j
+        else:
+            if aligned:
+                aligned = false
+                var ti: i64 = 0
+                while ti < tracks.len():
+                    prev_by_key[tracks[ti].key] = ti
+                    ti = ti + 1
+            prev_index = prev_by_key.get(inst.target_key + "\u001f" + inst.name) ?? -1
         var phase: i64 = -1
-        val prev_index = prev_by_key.get(key) ?? -1
         if prev_index >= 0:
             phase = tracks[prev_index].phase
-        val local_ms = if inst.paused: inst.paused_elapsed_ms else: now_ms - (epoch_ms + inst.start_time_ms)
+        val start_mono = epoch_ms + inst.start_time_ms
+        val local_ms = if inst.paused: inst.paused_elapsed_ms else: now_ms - start_mono
         val active = local_ms - inst.delay_ms
         val total_ms = browser_css_animation_total_ms(inst)
-        var active_ms: i64 = if active > 0: active else: 0
-        if total_ms >= 0 and active_ms > total_ms:
-            active_ms = total_ms
+        val old_phase = phase
         if active >= 0 and phase != -2:
             val start_elapsed = if inst.delay_ms < 0: 0 - inst.delay_ms else: 0
             if total_ms >= 0 and active >= total_ms:
@@ -137,13 +157,27 @@ pub fn browser_css_animation_event_step(
                 elif iter > phase:
                     events.push(_css_anim_event(inst.target_key, "animationiteration", inst.name, iter * inst.duration_ms))
                     phase = iter
+        if prev_index >= 0:
+            val prev = tracks[prev_index]
+            if (phase == old_phase and prev.start_mono_ms == start_mono and
+                prev.delay_ms == inst.delay_ms and prev.total_ms == total_ms and
+                prev.paused == inst.paused and prev.paused_elapsed_ms == inst.paused_elapsed_ms):
+                next_tracks.push(prev)
+                continue
         next_tracks.push(CssAnimEventTrack(
-            key: key, target_key: inst.target_key, name: inst.name,
-            phase: phase, active_ms: active_ms
+            key: inst.target_key + "\u001f" + inst.name,
+            target_key: inst.target_key, name: inst.name, phase: phase,
+            start_mono_ms: start_mono, delay_ms: inst.delay_ms,
+            total_ms: total_ms, paused: inst.paused,
+            paused_elapsed_ms: inst.paused_elapsed_ms
         ))
-    for tr in tracks:
-        if not seen.contains_key(tr.key) and tr.phase >= 0:
-            events.push(_css_anim_event(tr.target_key, "animationcancel", tr.name, tr.active_ms))
+    if not (aligned and next_tracks.len() == tracks.len()):
+        var live: Dict<text, bool> = {}
+        for tr in next_tracks:
+            live[tr.key] = true
+        for tr in tracks:
+            if tr.phase >= 0 and not live.contains_key(tr.key):
+                events.push(_css_anim_event(tr.target_key, "animationcancel", tr.name, tr.active_ms_at(now_ms)))
     CssAnimEventStep(events: events, tracks: next_tracks)
 
 # ---------------------------------------------------------------------------

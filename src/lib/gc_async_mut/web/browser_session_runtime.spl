@@ -102,7 +102,7 @@ fn _admitted_blocks_have_js(blocks: [BrowserScriptBlock]) -> bool:
         if b.script_type != "text/simple" and not agent_script_is_type(b.script_type):
             return true
     false
-use std.gc_async_mut.web.browser_session.{BROWSER_LAYOUT_READBACK_JS, BrowserDomSyncResult, BrowserRenderSnapshot, BrowserRenderRevisions, BrowserScriptBlock, _browser_dom_listener_bucket_key, _browser_dom_listener_view, _browser_dom_route_key, _browser_session_inline_fetch_url, _browser_session_inline_fetch_option, BrowserSession, BrowserRuntimeState, BrowserDomCallableListener, BrowserLoadState, BrowserRequest, BrowserHistoryEntry, BrowserOriginStorage, BrowserImageSource, BROWSER_IMAGE_ADMITTED, BROWSER_IMAGE_FAILED, BROWSER_IMAGE_LIMIT, browser_history_push_bounded, _ensure_runtime_worker_api, _browser_dom_needs_eager_bind, _browser_source_needs_dom_bridge, _browser_source_needs_worker_api}
+use std.gc_async_mut.web.browser_session.{BROWSER_LAYOUT_READBACK_JS, BROWSER_WAAPI_JS, BrowserDomSyncResult, BrowserRenderSnapshot, BrowserRenderRevisions, BrowserScriptBlock, _browser_dom_listener_bucket_key, _browser_dom_listener_view, _browser_dom_route_key, _browser_session_inline_fetch_url, _browser_session_inline_fetch_option, BrowserSession, BrowserRuntimeState, BrowserDomCallableListener, BrowserLoadState, BrowserRequest, BrowserHistoryEntry, BrowserOriginStorage, BrowserImageSource, BROWSER_IMAGE_ADMITTED, BROWSER_IMAGE_FAILED, BROWSER_IMAGE_LIMIT, browser_history_push_bounded, _ensure_runtime_worker_api, _browser_dom_needs_eager_bind, _browser_source_needs_dom_bridge, _browser_source_needs_worker_api}
 use std.gc_async_mut.web.browser_session_storage.{sync_storage_runtime_state, pair_value, upsert_pair, is_storage_api_property, is_storage_internal_property, storage_public_key_from_internal, js_value_to_storage_text, storage_pairs_enforce_quota}
 use std.common.js.types.pair.{Pair}
 use std.gc_async_mut.web.browser_session_url.{
@@ -5125,6 +5125,8 @@ impl BrowserSession:
     me _sync_waapi_style_css():
         # element.animate() registers its keyframes as `@keyframes` text on
         # document.__simple_waapi_css; the CSS animation engine runs them.
+        if not self._waapi_active():
+            return
         if val Some(state) = self.runtime_state:
             val css = match state.runtime.get_host_property(state.document_id, "__simple_waapi_css"):
                 JsValue.String(s): s
@@ -5221,6 +5223,8 @@ impl BrowserSession:
         self.pending_css_fx_events = []
         self.css_fx_listened_types = []
         self.waapi_style_css = ""
+        self.waapi_in_use = false
+        self.waapi_checked_doc_seq = -1
         self.layout_readback_active = false
         self.layout_readback_dirty = true
         self.viewport_scroll_x = 0
@@ -5500,6 +5504,8 @@ impl BrowserSession:
         self.pending_css_fx_events = []
         self.css_fx_listened_types = []
         self.waapi_style_css = ""
+        self.waapi_in_use = false
+        self.waapi_checked_doc_seq = -1
         self.layout_readback_active = false
         self.layout_readback_dirty = true
         self.viewport_scroll_x = 0
@@ -6438,6 +6444,17 @@ impl BrowserSession:
             if not shim_ready:
                 val _ = runtime.eval(BROWSER_LAYOUT_READBACK_JS)
                 runtime.set_host_property(state.document_id, "__simple_layout_shim_ready", JsValue.Boolean(v: true))
+            if self._waapi_active():
+                val waapi_ready = match runtime.get_host_property(state.document_id, "__simple_waapi_shim_ready"):
+                    JsValue.Boolean(b): b
+                    _: false
+                if not waapi_ready:
+                    val _ = runtime.eval(BROWSER_WAAPI_JS)
+                    runtime.set_host_property(state.document_id, "__simple_waapi_shim_ready", JsValue.Boolean(v: true))
+                runtime.set_host_property(
+                    state.document_id, "__simple_timeline_ms",
+                    JsValue.Number(v: self._document_timeline_ms().to_f64())
+                )
             val rules_obj_id = match runtime.get_host_property(state.document_id, "__simple_var_rules"):
                 JsValue.Object(existing_id): existing_id
                 _:
@@ -6550,10 +6567,6 @@ impl BrowserSession:
                     runtime.set_host_property(el_id, "__simple_style_base_map", JsValue.Object(id: bmap_id))
                     runtime.set_host_property(el_id, "__simple_laid_sig", JsValue.Undefined)
                 idx = idx + 1
-            runtime.set_host_property(
-                state.document_id, "__simple_timeline_ms",
-                JsValue.Number(v: self._document_timeline_ms().to_f64())
-            )
             state.runtime = runtime
             self.runtime_state = Some(state)
 
@@ -6688,7 +6701,7 @@ impl BrowserSession:
         ran
 
     me _publish_document_timeline():
-        if not self.layout_readback_active:
+        if not self._waapi_active():
             return
         if val Some(state) = self.runtime_state:
             var runtime = state.runtime
@@ -6714,7 +6727,23 @@ impl BrowserSession:
             self.runtime_state = Some(state)
         self._drain_runtime_microtasks_and_async_rounds()
 
+    me _waapi_active() -> bool:
+        # Per-frame WAAPI work (timeline publish, keyframes sync) runs only on
+        # documents whose source or eval'd scripts use it; the source scan
+        # runs once per document.
+        if self.waapi_in_use:
+            return true
+        if self.waapi_checked_doc_seq != self.current_document_seq:
+            self.waapi_checked_doc_seq = self.current_document_seq
+            val src = self.source_html
+            self.waapi_in_use = src.contains("animate(") or src.contains("getAnimations") or src.contains("timeline")
+        self.waapi_in_use
+
     me _note_css_fx_listened_types(script: text):
+        if not self.waapi_in_use and (script.contains("animate(") or script.contains("getAnimations") or script.contains("timeline")):
+            self.waapi_in_use = true
+            # Republish before this script so the WAAPI prelude is loaded.
+            self.layout_readback_dirty = true
         # Only these types are gated; animationend/transitionend always fire.
         if not (script.contains("animation") or script.contains("transition")):
             return
