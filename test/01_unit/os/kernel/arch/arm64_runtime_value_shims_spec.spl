@@ -12,6 +12,8 @@ use std.spec.{describe, it, expect}
 use std.io_runtime.{file_read_text}
 
 val SHIMS = "src/os/kernel/arch/arm64/runtime_value_shims.spl"
+val TEXT_SHIMS = "src/os/kernel/arch/arm64/text_runtime_shims.spl"
+val OWNER_CHECK = "scripts/check/check-simpleos-arm64-runtime-owner-contract.shs"
 val ENTRY = "examples/09_embedded/simple_os/arch/arm64/fs_exec_entry.spl"
 
 describe "arm64 kernel runtime value shims":
@@ -46,6 +48,17 @@ describe "arm64 kernel runtime value shims":
         expect(shims.contains("fn rt_string_free(")).to_equal(false)
         expect(boot.contains("arm64_string_owner.inc.h")).to_equal(true)
         expect(owner.contains("int64_t rt_string_free(int64_t value)")).to_equal(true)
+
+    it "retains owned heap strings on the full-length rt_slice_text_bytes fast path":
+        step("Check rt_slice_text_bytes retains aliased heap strings against rt_string_free reclamation")
+        val text_shims = file_read_text(TEXT_SHIMS)
+        val owner = file_read_text("examples/09_embedded/simple_os/arch/arm64/boot/arm64_string_owner.inc.h")
+        val contract = file_read_text(OWNER_CHECK)
+        expect(owner.contains("int8_t rt_rc_retain(int64_t value)")).to_equal(true)
+        expect(text_shims.contains("extern fn rt_rc_retain(value: i64) -> i8")).to_equal(true)
+        expect(text_shims.contains("if lo == 0 and hi == len and _a64_heap_string(value) != 0:\n        rt_rc_retain(value)\n        return value")).to_equal(true)
+        expect(text_shims.contains("if lo == 0 and hi == len and _a64_heap_string(value) != 0:\n        return value")).to_equal(false)
+        expect(contract.contains("clang --target=aarch64-none-elf -fuse-ld=lld -O2")).to_equal(true)
 
     it "unwraps Option/Result with a default like the rt_unwrap_or_trap twin":
         step("repro: src/os/port/initramfs_validate references rt_unwrap_or_value(value, default) -> i64")

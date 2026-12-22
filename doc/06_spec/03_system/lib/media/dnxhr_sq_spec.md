@@ -1,6 +1,6 @@
 # DNxHR SQ coding-unit specification
 
-The media row index accepts progressive SQ packets with a 640-byte header. The last row window ends before the four-byte trailer and can include padding. The fixtures are single packets produced by FFmpeg’s DNxHD encoder using the DNxHR SQ profile.
+The media row index and progressive frame decoder accept CID 1273 8-bit YUV 4:2:2 SQ packets with a 640-byte header. The last row window ends before the four-byte trailer and can include padding. The fixtures are single packets produced by FFmpeg’s DNxHD encoder using the DNxHR SQ profile.
 
 ## indexes eight macroblock rows of an FFmpeg encoded progressive frame
 
@@ -91,4 +91,47 @@ packet[373] = 0u8
 packet[374] = 0u8
 packet[375] = 5u8
 expect(dnxhr_sq_first_luma_block(packet, 0).is_err()).to_equal(true)
+```
+
+## decodes all three visible planes of the 258x130 independent FFmpeg frame
+
+```simple
+val root = "test/03_system/lib/media/fixtures/dnxhr_sq_frame_pattern"
+val frame = decode_dnxhr_sq_frame(file_read_bytes(root + ".vc3"), ResourceBudget.strict_embedded()).unwrap()
+expect(frame.width).to_equal(258)
+expect(frame.height).to_equal(130)
+expect(frame.y_plane).to_equal(file_read_bytes(root + ".y8"))
+expect(frame.u_plane).to_equal(file_read_bytes(root + ".u8"))
+expect(frame.v_plane).to_equal(file_read_bytes(root + ".v8"))
+```
+
+## decodes the complete independent 256x128 flat frame
+
+```simple
+val frame = decode_dnxhr_sq_frame(sq_fixture(), ResourceBudget.strict_embedded()).unwrap()
+val y: [u8] = [96u8; 32768]
+val uv: [u8] = [128u8; 16384]
+expect(frame.y_plane).to_equal(y)
+expect(frame.u_plane).to_equal(uv)
+expect(frame.v_plane).to_equal(uv)
+```
+
+## rejects exhausted output budget before frame allocation
+
+```simple
+var budget = ResourceBudget.strict_embedded()
+budget.max_output_bytes = 100
+expect(decode_dnxhr_sq_frame(sq_fixture(), budget).is_err()).to_equal(true)
+```
+
+## rejects lossless-alpha header flag and out-of-range IDCT coefficients
+
+```simple
+var packet = sq_fixture()
+packet[7] = packet[7] | 2u8
+expect(decode_dnxhr_sq_frame(packet, ResourceBudget.strict_embedded()).is_err()).to_equal(true)
+var bad = [0; 64]
+bad[0] = 40000
+expect(dnxhr_sq_idct_pixels(bad)).to_equal([])
+expect(dnxhr_sq_idct_pixels([])).to_equal([])
 ```

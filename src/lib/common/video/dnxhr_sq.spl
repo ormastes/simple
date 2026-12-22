@@ -1,5 +1,6 @@
 # Progressive DNxHR SQ packets with the 640-byte VC-3 header.
-use std.common.media.core.{CodecError}
+use std.common.media.core.{CodecError, ResourceBudget}
+use std.common.video.dnxhr_idct.{dnxhr_sq_idct_pixels}
 
 @allow(primitive_api) # Packet-relative byte offsets from the VC-3 scan index.
 pub struct DnxHrRowWindow:
@@ -71,13 +72,21 @@ fn _sq_first_dc(packet: [u8], window: DnxHrRowWindow) -> Result<DnxHrFirstDc, Co
         return Err(CodecError.UnsupportedProfile("DNxHR adaptive field macroblock"))
     val limit = window.end_byte * 8
     var pos = window.first_byte * 8
+    val q = _sq_quantizer(packet, pos, limit)?
+    return _sq_dc(packet, pos + 12, limit, q, 1024)
+
+fn _sq_quantizer(packet: [u8], pos: i64, limit: i64) -> Result<i64, CodecError>:
     if limit - pos < 12:
         return Err(CodecError.InvalidHeader("DNxHR incomplete macroblock header"))
-    val prefix = _be16(packet, window.first_byte)
-    val quantizer = prefix >> 5
-    if (prefix & 16) != 0:
+    var q: i64 = 0
+    for i in 0..11:
+        q = (q << 1) | _row_bit(packet, pos + i)
+    if _row_bit(packet, pos + 11) != 0:
         return Err(CodecError.InvalidHeader("DNxHR unexpected color transform"))
-    pos = pos + 12
+    Ok(q)
+
+fn _sq_dc(packet: [u8], start: i64, limit: i64, quantizer: i64, predictor: i64) -> Result<DnxHrFirstDc, CodecError>:
+    var pos = start
     # SQ DC differences are classified by magnitude width, including zero.
     val codes: [i64] = [0, 12, 13, 1, 2, 3, 4, 5, 14, 30, 62, 63]
     val lengths: [i64] = [3, 4, 4, 3, 3, 3, 3, 3, 4, 5, 6, 6]
@@ -97,7 +106,7 @@ fn _sq_first_dc(packet: [u8], window: DnxHrRowWindow) -> Result<DnxHrFirstDc, Co
                     pos = pos + 1
                 if category > 0 and delta < (1 << (category - 1)):
                     delta = delta - ((1 << category) - 1)
-                return Ok(DnxHrFirstDc(quantizer: quantizer, coefficient: 1024 + delta, next_bit: pos))
+                return Ok(DnxHrFirstDc(quantizer: quantizer, coefficient: predictor + delta, next_bit: pos))
     Err(CodecError.InvalidHeader("DNxHR unknown DC category"))
 
 # Fixed VC-3 SQ canonical VLC populations and symbol assignments.
@@ -200,6 +209,17 @@ pub fn dnxhr_sq_first_luma_block(packet: [u8], row: i64) -> Result<DnxHrLumaBloc
         return Err(CodecError.InvalidHeader("DNxHR row outside scan index"))
     val dc = _sq_first_dc(packet, windows[row])?
     val limit = windows[row].end_byte * 8
+    return _sq_block(packet, dc, limit, _sq_tables(), _luma_weights())
+
+struct SqTables:
+    zigzag: [i64]
+    ac_counts: [i64]
+    run_counts: [i64]
+    runs: [i64]
+    levels: [i64]
+    flags: [i64]
+
+fn _sq_tables() -> SqTables:
     val zigzag: [i64] = [
         0,1,8,16,9,2,3,10,17,24,32,25,18,11,4,5,
         12,19,26,33,40,48,41,34,27,20,13,6,7,14,21,28,
@@ -210,14 +230,16 @@ pub fn dnxhr_sq_first_luma_block(packet: [u8], row: i64) -> Result<DnxHrLumaBloc
     val runs = _run_values()
     val levels = _ac_levels()
     val flags = _ac_flags()
-    val weights = _luma_weights()
-    var values: [i64] = [dc.coefficient]
-    for i in 1..64:
-        values.push(0)
+
+    SqTables(zigzag: zigzag, ac_counts: ac_counts, run_counts: run_counts, runs: runs, levels: levels, flags: flags)
+
+fn _sq_block(packet: [u8], dc: DnxHrFirstDc, limit: i64, tables: SqTables, weights: [i64]) -> Result<DnxHrLumaBlock, CodecError>:
+    var values: [i64] = [0; 64]
+    values[0] = dc.coefficient
     var pos = dc.next_bit
     var scan: i64 = 0
     while pos < limit:
-        val ac = _sq_vlc(packet, pos, limit, ac_counts)?
+        val ac = _sq_vlc(packet, pos, limit, tables.ac_counts)?
         pos = ac.next_bit
         if ac.symbol == 3:
             return Ok(DnxHrLumaBlock(coefficients: values, next_bit: pos))
@@ -225,8 +247,8 @@ pub fn dnxhr_sq_first_luma_block(packet: [u8], row: i64) -> Result<DnxHrLumaBloc
             return Err(CodecError.InvalidHeader("DNxHR missing AC sign"))
         val sign = _row_bit(packet, pos)
         pos = pos + 1
-        val flag = flags[ac.symbol]
-        var level = levels[ac.symbol]
+        val flag = tables.flags[ac.symbol]
+        var level = tables.levels[ac.symbol]
         if (flag & 1) != 0:
             if limit - pos < 4:
                 return Err(CodecError.InvalidHeader("DNxHR truncated level extension"))
@@ -236,8 +258,8 @@ pub fn dnxhr_sq_first_luma_block(packet: [u8], row: i64) -> Result<DnxHrLumaBloc
                 pos = pos + 1
             level = level + (extension << 7)
         if (flag & 2) != 0:
-            val run = _sq_vlc(packet, pos, limit, run_counts)?
-            scan = scan + runs[run.symbol]
+            val run = _sq_vlc(packet, pos, limit, tables.run_counts)?
+            scan = scan + tables.runs[run.symbol]
             pos = run.next_bit
         scan = scan + 1
         if scan > 63:
@@ -249,7 +271,89 @@ pub fn dnxhr_sq_first_luma_block(packet: [u8], row: i64) -> Result<DnxHrLumaBloc
             product = product + 32
         val magnitude = product >> 6
         if sign == 1:
-            values[zigzag[scan]] = -magnitude
+            values[tables.zigzag[scan]] = -magnitude
         else:
-            values[zigzag[scan]] = magnitude
+            values[tables.zigzag[scan]] = magnitude
     Err(CodecError.InvalidHeader("DNxHR missing end of block"))
+
+fn _chroma_weights() -> [i64]:
+    [
+    0,  32,  36,  39, 39, 38, 39,  41,
+    45,  51,  57,  58, 53, 48, 47,  51,
+    55,  58,  66,  75, 81, 83, 82,  78,
+    73,  72,  74,  77, 83, 85, 83,  82,
+    89,  99,  96,  90, 94, 97, 99, 105,
+   109, 105,  95,  89, 92, 95, 94,  93,
+    92,  88,  89,  90, 93, 95, 96,  97,
+    97, 100, 104, 102, 98, 98, 99,  99,
+    ]
+
+# Tightly packed visible 8-bit Y, U, V planes. Chroma width rounds up.
+@allow(primitive_api) # Codec output dimensions and unsigned byte planes.
+pub struct DnxHrSqFrame:
+    width: i64
+    height: i64
+    y_plane: [u8]
+    u_plane: [u8]
+    v_plane: [u8]
+
+@allow(primitive_api) # The input is exactly one demuxed packet.
+pub fn decode_dnxhr_sq_frame(packet: [u8], budget: ResourceBudget) -> Result<DnxHrSqFrame, CodecError>:
+    budget.check_input_bytes(packet.len())?
+    if budget.max_frames < 1 or budget.max_scratch_bytes < 32768:
+        return Err(CodecError.ResourceLimitExceeded("DNxHR needs one frame and 32 KiB working space"))
+    val windows = dnxhr_sq_row_windows(packet)?
+    if (packet[6] & 32u8) != 0 or (packet[7] & 3u8) != 0:
+        return Err(CodecError.UnsupportedProfile("DNxHR adaptive fields or alpha"))
+    val height = _be16(packet, 24)
+    val width = _be16(packet, 26)
+    val pixels = budget.check_dimensions(width, height)?
+    val cw = (width + 1) / 2
+    budget.check_output_bytes(pixels + 2 * cw * height)?
+    var yp: [u8] = [0u8; pixels]
+    var up: [u8] = [0u8; cw * height]
+    var vp: [u8] = [0u8; cw * height]
+    val tables = _sq_tables()
+    val luma = _luma_weights()
+    val chroma = _chroma_weights()
+    for row in 0..windows.len():
+        var pos = windows[row].first_byte * 8
+        val limit = windows[row].end_byte * 8
+        var previous: [i64] = [1024, 1024, 1024]
+        for mb in 0..((width + 15) / 16):
+            val q = _sq_quantizer(packet, pos, limit)?
+            pos = pos + 12
+            for n in 0..8:
+                var component: i64 = 0
+                var weights = luma
+                var x0 = mb * 16 + (n & 1) * 8
+                var stride = width
+                if (n & 2) != 0:
+                    component = 1 + (n & 1)
+                    weights = chroma
+                    x0 = mb * 8
+                    stride = cw
+                val y0 = row * 16 + (n / 4) * 8
+                val dc = _sq_dc(packet, pos, limit, q, previous[component])?
+                if dc.coefficient < -32768 or dc.coefficient > 32767:
+                    return Err(CodecError.InvalidHeader("DNxHR DC out of transform range"))
+                previous[component] = dc.coefficient
+                val block = _sq_block(packet, dc, limit, tables, weights)?
+                pos = block.next_bit
+                for coefficient in block.coefficients:
+                    if coefficient < -32768 or coefficient > 32767:
+                        return Err(CodecError.InvalidHeader("DNxHR coefficient out of transform range"))
+                val samples = dnxhr_sq_idct_pixels(block.coefficients)
+                for y in 0..8:
+                    if y0 + y < height:
+                        for x in 0..8:
+                            if x0 + x < stride:
+                                val dest = (y0 + y) * stride + x0 + x
+                                val sample = samples[y * 8 + x]
+                                if component == 0:
+                                    yp[dest] = sample
+                                elif component == 1:
+                                    up[dest] = sample
+                                else:
+                                    vp[dest] = sample
+    Ok(DnxHrSqFrame(width: width, height: height, y_plane: yp, u_plane: up, v_plane: vp))

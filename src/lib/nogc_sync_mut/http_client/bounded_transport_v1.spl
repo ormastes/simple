@@ -114,9 +114,19 @@ pub fn bounded_https_get_bytes_v1(target: BoundedHttpTargetV1, media_type: text,
     bounded_http_target_validate_v1(target)?
     if media_type != "application/sdn" and media_type != "application/octet-stream":
         return Err("http_media_type_refused")
+    _bounded_get_bytes(target, media_type, timeout_ms, max_body)
+
+# @allow(primitive_api) reason: MIME, deadline and byte budget are HTTP wire parameters.
+pub fn bounded_hls_get_bytes(target: BoundedHttpTargetV1, media_type: text, timeout_ms: i64, max_body: i64) -> Result<[u8], text>:
+    bounded_http_target_validate_v1(target)?
+    if media_type != "application/vnd.apple.mpegurl" and media_type != "video/mp2t":
+        return Err("http_hls_media_refused")
+    _bounded_get_bytes(target, media_type, timeout_ms, max_body)
+
+fn _bounded_get_bytes(target: BoundedHttpTargetV1, media_type: text, timeout_ms: i64, max_body: i64) -> Result<[u8], text>:
     if max_body < 0 or max_body > BOUNDED_HTTP_BODY_LIMIT_V1: return Err("http_body_limit")
     if timeout_ms < 1 or timeout_ms > 60000: return Err("http_timeout_invalid")
-    if detect_os() == "windows":
+    if target.tls and detect_os() == "windows":
         val url = "https://{target.host}:{target.port}{target.path}"
         val response = win_https_get_bounded_raw_v1(url, target.address,
             ["Accept: {media_type}", "Accept-Encoding: identity", "Connection: close"], timeout_ms, max_body)
@@ -126,6 +136,19 @@ pub fn bounded_https_get_bytes_v1(target: BoundedHttpTargetV1, media_type: text,
     if now < 0 or now > 9223372036854775807 - timeout_ms: return Err("http_clock_invalid")
     val deadline = now + timeout_ms
     val request = "GET {target.path} HTTP/1.1\r\nHost: {target.host}:{target.port}\r\nAccept: {media_type}\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
+    if not target.tls:
+        var stream = match TcpStream.connect_timeout("{target.address}:{target.port}", bounded_http_remaining_v1(deadline)?):
+            case Ok(value): value
+            case Err(_): return Err("http_connect_failed")
+        val outcome = bounded_http_exchange_bytes_v1(request, max_body, media_type, deadline,
+            \data, ms: bounded_tcp_write_v1(stream, data, ms),
+            \count, ms: bounded_tcp_read_v1(stream, count, ms))
+        val close_res = stream.close()
+        if outcome.is_err():
+            return outcome
+        if close_res.is_err():
+            return Err("http_close_failed")
+        return outcome
     val handle = match tls_stream_connect_address(target.address, target.port, target.host, bounded_http_remaining_v1(deadline)?):
         case Ok(value): value
         case Err(_): return Err("http_tls_connect_failed")
@@ -144,4 +167,4 @@ fn _win_bounded_https_response_v1(status: i64, raw_headers: text, body: [u8], me
     if body.len() != declared: return Err("http_body_length_mismatch")
     Ok(body)
 
-export bounded_http_post_v1, bounded_http_post_with_request_limit_v1, bounded_https_get_bytes_v1
+export bounded_hls_get_bytes, bounded_http_post_v1, bounded_http_post_with_request_limit_v1, bounded_https_get_bytes_v1

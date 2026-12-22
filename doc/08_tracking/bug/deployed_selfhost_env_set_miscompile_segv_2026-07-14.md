@@ -754,3 +754,12 @@ This binary holds no `nounwind willreturn` LLVM prelude attributes (tip has
 them since `7c845d21b87`, 2026-12-07), so its source is inferred to predate the
 release tip. `test --help` on it exits 1 (`unknown command 'test'`). The five release-closure receipts above still need a Phase 4 full
 CLI and the tagged asset; this P1 stays OPEN.
+
+## 2026-12-22 Wave Q3 verification & false-close hole fix (`linux_aarch64`)
+
+- Base commit: `6cf648788ca05b658d01734fd5a251a34648fc90`, frozen bootstrap seed SHA-256 `b971462491a23d668f82529274bed61f1fa738cad10d7ef8bcfbb326270668d5`.
+- `sh scripts/check/check-env-runtime-abi.shs`: `PASS` (`env_runtime_abi_source=pass`, `env_runtime_abi_runtime=not_checked`, `rc=0`).
+- `test/01_unit/compiler/backend/text_extern_abi_ptr_len_registry_spec.spl` (`--mode=interpreter --no-session-daemon`): `5 total, 5 passed, 0 failed` (`16143ms`, `rc=0`).
+- `test/01_unit/compiler/backend/env_runtime_abi_lowering_spec.spl` (`--mode=interpreter --no-session-daemon`): `1 total, 1 passed, 0 failed` (`7671ms`, `rc=0`).
+- **False-close hole plugged:** `tracking close bug deployed_selfhost_env_set_miscompile_segv_2026-07-14 --dry-run` previously returned `allowed_route_complete` (`rc=0`) despite zero blockers and unmet Issue `#497` release gates. Added explicit non-vacuous `bug_scope_selectors` matching every `route_ref`, 3 explicit Issue `#497` acceptance criteria (`issue497_phase4_cli_surface`, `issue497_consumer_sspec`, `issue497_tagged_release_asset`) with `not_run` receipts, and 3 matching `bug_blockers` rows.
+- Remains `verification_pending` (`tracking close` now refuses: `verification_pending`, `rc=1`). Evidence: `doc/08_tracking/evidence/wave_q3_vp_bug_drain_2026-12-22.md`.

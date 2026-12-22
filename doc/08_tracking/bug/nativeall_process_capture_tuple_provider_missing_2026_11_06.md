@@ -167,3 +167,11 @@ artifacts were preserved byte-identically with a hash manifest before reuse.
 - `cargo test --manifest-path src/compiler_rust/Cargo.toml -p simple-runtime --lib unbounded_tuple_facade_`: `2 passed; 0 failed` (`exit 0`).
 - `test/01_unit/lib/nogc_sync_mut/process_capture_owned_result_spec.spl --mode=interpreter` on tip Rust seed (`f42cbb8e6bfcac00`): `5 total, 3 passed, 2 failed` (the 2 `only-compiled` examples lack `rt_process_run_tuple` in interp; `simple_test_runner.exe` hit `E1034`).
 - `native-build` of `test/fixtures/compiler/process_capture_owned_block/main.spl` on tip Rust seed (without `SIMPLE_NATIVE_BUILD_RUST=1`): `TIMEOUT` (>50m, PID 36068 terminated). Kept `verification_pending` per `blk_windows_nativeall_and_p2_compiled`.
+
+## 2026-12-22 Wave Q3 verification & false-close hole fix (`linux_aarch64`)
+
+- Base commit: `6cf648788ca05b658d01734fd5a251a34648fc90`, frozen bootstrap seed SHA-256 `b971462491a23d668f82529274bed61f1fa738cad10d7ef8bcfbb326270668d5`.
+- `test/01_unit/lib/nogc_sync_mut/process_capture_owned_result_spec.spl` (`--mode=interpreter --no-session-daemon`): `5 total, 3 passed, 2 failed` (`306ms`, `rc=1`; the 2 `only-compiled` examples fail with `semantic: unknown extern function: rt_process_run_tuple`).
+- `sh scripts/check/check-process-tuple-owner-free.shs`: `ERROR — nothing was checked (test is macOS-only: malloc_zone_statistics)` (`rc=2`).
+- **False-close hole plugged:** `tracking close bug nativeall_process_capture_tuple_provider_missing_2026_11_06 --dry-run` previously returned `allowed_route_complete` (`rc=0`) because the `cargo test` receipt (`qsw_w3_20261218_win_unbounded_facade`, 2/2) satisfied the combined criterion despite unrun P2 compiled SSpec and timed-out Windows native-all `proc_owned` link/run. Added explicit `bug_scope_selectors`, 2 unmet acceptance criteria (`process_capture_p2_compiled_sspec`, `process_capture_windows_nativeall_link_run`) with `not_run` receipts, and matching `bug_blockers` rows (`blk_windows_nativeall_link_run`, `blk_p2_compiled_sspec`).
+- Remains `verification_pending` (`tracking close` now refuses: `verification_pending`, `rc=1`). Evidence: `doc/08_tracking/evidence/wave_q3_vp_bug_drain_2026-12-22.md`.

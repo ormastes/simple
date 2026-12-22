@@ -1,7 +1,10 @@
 # @cover src/lib/common/video/dnxhr_sq.spl 80%
+# @cover src/lib/common/video/dnxhr_idct.spl 80%
 use std.spec.{describe, it, expect}
+use std.common.media.core.{ResourceBudget}
 use std.io_runtime.{file_read_bytes}
-use std.common.video.dnxhr_sq.{dnxhr_sq_row_windows, dnxhr_sq_first_luma_dc, dnxhr_sq_first_luma_block}
+use std.common.video.dnxhr_sq.{dnxhr_sq_row_windows, dnxhr_sq_first_luma_dc, dnxhr_sq_first_luma_block, decode_dnxhr_sq_frame}
+use std.common.video.dnxhr_idct.{dnxhr_sq_idct_pixels}
 
 fn sq_fixture() -> [u8]:
     file_read_bytes("test/03_system/lib/media/fixtures/dnxhr_sq_256x128.vc3")
@@ -67,3 +70,34 @@ describe "DNxHR SQ coding unit":
         packet[374] = 0u8
         packet[375] = 5u8
         expect(dnxhr_sq_first_luma_block(packet, 0).is_err()).to_equal(true)
+
+    it "decodes all three visible planes of the 258x130 independent FFmpeg frame":
+        val root = "test/03_system/lib/media/fixtures/dnxhr_sq_frame_pattern"
+        val frame = decode_dnxhr_sq_frame(file_read_bytes(root + ".vc3"), ResourceBudget.strict_embedded()).unwrap()
+        expect(frame.width).to_equal(258)
+        expect(frame.height).to_equal(130)
+        expect(frame.y_plane).to_equal(file_read_bytes(root + ".y8"))
+        expect(frame.u_plane).to_equal(file_read_bytes(root + ".u8"))
+        expect(frame.v_plane).to_equal(file_read_bytes(root + ".v8"))
+
+    it "decodes the complete independent 256x128 flat frame":
+        val frame = decode_dnxhr_sq_frame(sq_fixture(), ResourceBudget.strict_embedded()).unwrap()
+        val y: [u8] = [96u8; 32768]
+        val uv: [u8] = [128u8; 16384]
+        expect(frame.y_plane).to_equal(y)
+        expect(frame.u_plane).to_equal(uv)
+        expect(frame.v_plane).to_equal(uv)
+
+    it "rejects exhausted output budget before frame allocation":
+        var budget = ResourceBudget.strict_embedded()
+        budget.max_output_bytes = 100
+        expect(decode_dnxhr_sq_frame(sq_fixture(), budget).is_err()).to_equal(true)
+
+    it "rejects lossless-alpha header flag and out-of-range IDCT coefficients":
+        var packet = sq_fixture()
+        packet[7] = packet[7] | 2u8
+        expect(decode_dnxhr_sq_frame(packet, ResourceBudget.strict_embedded()).is_err()).to_equal(true)
+        var bad = [0; 64]
+        bad[0] = 40000
+        expect(dnxhr_sq_idct_pixels(bad)).to_equal([])
+        expect(dnxhr_sq_idct_pixels([])).to_equal([])
