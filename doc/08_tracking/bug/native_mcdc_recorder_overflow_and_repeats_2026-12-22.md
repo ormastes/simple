@@ -1,6 +1,6 @@
 # Native MC/DC loses evaluations and overflows the runner's output limit
 
-**Status:** fixed. Found 2026-12-22 while working on TODO 1577.
+**Status:** partly fixed; long specs still overflow the default recorder. Found 2026-12-22 while working on TODO 1577.
 
 **Symptom:** `fat32_atomic_replace_recovery_spec.spl` passes natively, but its
 evidence reports `counters|25976|0`: 25,976 of 32,484 evaluations were dropped.
@@ -15,7 +15,12 @@ evidence reports `counters|25976|0`: 25,976 of 32,484 evaluations were dropped.
   list of missing conditions is unchanged.
 
 The default recorder is still 1 MiB, so a long spec must set
-`SIMPLE_MCDC_OWNER_BYTES`. Removing repeats while recording would avoid that.
+`SIMPLE_MCDC_OWNER_BYTES`. Still to do: remove repeats while recording.
+
+**Related, not fixed:** the shared native test cache key
+(`native_compile_contract.spl`) omits `SIMPLE_MCDC_INCLUDE`,
+`SIMPLE_MCDC_EXCLUDE` and the MC/DC mode, so changing the scope can reuse an old
+binary. Clear cached test binaries when changing it.
 
 **Spec:** `test/01_unit/app/test_runner/mcdc_recorder_size_spec.spl`.
 
@@ -32,4 +37,6 @@ directly and its output given to `test_mcdc_lane_main.spl`.
 | `fat32_atomic_replace_recovery_spec.spl` | 19 of 19 | 42 of 812 |
 | Both | 38 of 38 | at least 58 of 812 |
 
-The combined figure is a lower bound: conditions missing from both reports.
+The combined figure is a lower bound: it excludes only conditions missing from
+both reports. The report tool could not merge the two runs directly, because they
+came from different snapshots and their decision IDs differ.
