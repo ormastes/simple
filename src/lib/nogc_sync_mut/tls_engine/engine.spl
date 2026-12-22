@@ -21,7 +21,11 @@
 # - Open, on a server: the client's Finished is verified. Before Open, on both
 #   sides, no byte is read out and none is taken for sending.
 # - Only TlsRead.CleanEnd says that the peer's data is complete. A stream that
-#   stops without close_notify is an Err, and what was not read by then is gone.
+#   stops without close_notify is an Err.
+# - A failure of any kind drops the decrypted bytes that were not read yet.
+# - A close_notify of the peer is answered at once, also when its data is not
+#   read yet: it can still be read, but nothing can be written any more. TLS 1.3
+#   would allow a half-closed connection; this engine has none.
 # - After our own close() the peer's data no longer counts: reading is an Err,
 #   and Closed does not say whether the peer had finished.
 #
@@ -31,6 +35,7 @@
 # - 128 KiB of input that the owner has not read out;
 # - 256 KiB of output that the owner has not taken (write_plain takes less
 #   before that, so only a peer that forces answers can get there);
+# - 32 key updates (or other handshake messages) in a row without data;
 # - a record above the size TLS allows.
 #
 # Behind it: OpenSSL (runtime_https_openssl_core.c). TLS 1.2 with ECDHE and an
@@ -75,7 +80,8 @@ extern fn rt_tls_engine_name(engine: i64, what: i64) -> text?
 pub enum TlsState:
     Handshaking
     Open
-    # Our close_notify is written, the peer's has not arrived.
+    # Our close_notify is written, and either the peer's has not arrived, or it
+    # has and data from before it waits for read_plain.
     Closing
     Closed
     # The alert sent or received; NO_ALERT when the failure has none.
@@ -140,7 +146,11 @@ pub class TlsEngineConfig:
         and `alpn()` is "".
 
         The key is read once from exactly this path. It cannot be read back and
-        is in no message.
+        is in no message. The file must belong to this user or to root and
+        have no permission for group or others. A key that is shared through a
+        group (Debian: root:ssl-cert, 0640) is refused: give the service its own
+        copy, owned by its user, mode 0600. A link as the last part of the path
+        is refused; links in the directories before it are followed.
         """
         if alpn.len() == 0:
             return Err(config_failure(-6))

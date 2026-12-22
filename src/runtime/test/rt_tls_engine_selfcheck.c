@@ -216,31 +216,37 @@ static void floods(int64_t config) {
     SSL_CTX_set_ciphersuites(ctx, "TLS_AES_128_GCM_SHA256");
     Raw raw;
 
-    /* KeyUpdate, each asking for one in return. */
-    for (int taking = 0; taking < 2; ++taking) {
+    /* KeyUpdate, each asking for one in return: 32 in a row, no more. Data
+     * starts the count again. From `taking` 2
+     * on a byte comes after every tenth; then only the output has a limit. */
+    for (int taking = 0; taking < 4; ++taking) {
         int64_t server = rt_tls_engine_new(config);
         raw_open(&raw, ctx, server);
         CHECK(state(server) == 1);
         int64_t begin = now_ms(), in = 0, out = 0;
         int sent = 0;
-        while (sent < 100000 && state(server) == 1) {
-            for (int i = 0; i < 1000; ++i, ++sent) {
+        while (sent < (taking >= 2 ? 100000 : 33) && state(server) == 1) {
+            for (int i = 0; i < (taking >= 2 ? 1000 : 1); ++i, ++sent) {
                 SSL_key_update(raw.ssl, SSL_KEY_UPDATE_REQUESTED);
                 SSL_do_handshake(raw.ssl);
+                if (taking >= 2 && i % 10 == 0) SSL_write(raw.ssl, "x", 1);
             }
             int n = BIO_read(raw.out, wire.data, sizeof(wire.data));
             in += n;
+            if (taking < 2) CHECK(state(server) == 1);
             feed(server, wire.data, n);
-            if (taking) {
+            if (taking >= 2) while (get(server, NULL, 1000) > 0) {}
+            if (taking == 1 || taking == 2) {
                 take(server, &wire);
                 out += wire.len;
             }
         }
         printf("  %d KeyUpdates, output %s: %lld bytes in, %lld out, %lld ms, state %lld \"%s\"\n", sent,
-               taking ? "taken" : "never taken", (long long)in, (long long)out, (long long)(now_ms() - begin),
+               taking == 1 || taking == 2 ? "taken" : "never taken", (long long)in, (long long)out, (long long)(now_ms() - begin),
                (long long)state(server), name(server, 3));
-        /* Nobody takes the answers: stopped by the limit of the output. */
-        if (!taking) CHECK(state(server) == 4);
+        CHECK(taking == 2 ? sent == 100000 && state(server) == 1 : state(server) == 4);
+        CHECK(taking >= 2 || sent == 33);
+        CHECK(taking != 3 || strstr(name(server, 3), "too much output"));
         SSL_free(raw.ssl);
         rt_tls_engine_free(server);
     }
@@ -397,7 +403,9 @@ static void in_memory(const char *cert, const char *key, int engines) {
     /* Data, close_notify and end of input at once, before anything is read. */
     CHECK(rt_tls_engine_finish(server, 0) == 1);
     carry(server, client);
-    CHECK(rt_tls_engine_finish(client, 1) == 1 && state(client) == 1);
+    take(client, &wire); /* the answer, before anything is read */
+    CHECK(wire.len > 0 && state(client) == 2 && put(client, "x", 1) == -1);
+    CHECK(rt_tls_engine_finish(client, 1) == 1 && state(client) == 2);
     char got[10];
     CHECK(get(client, got, 10) == 3 && memcmp(got, "abc", 3) == 0);
     for (int i = 0; i < 3; ++i) CHECK(get(client, NULL, 10) == 0 && clean_end(client) == 1 && state(client) == 3);

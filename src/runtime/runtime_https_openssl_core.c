@@ -792,6 +792,8 @@ int64_t rt_net_https_openssl_local_probe(void) {
 /* More than a TLS record adds to its plain bytes. */
 #define TLS_ENGINE_RECORD_ROOM 256
 #define TLS_ENGINE_RECORD_BYTES (16 * 1024)
+/* A peer may renew its keys, but not keep the engine busy with nothing else. */
+#define TLS_ENGINE_MAX_IDLE_MESSAGES 32
 #define TLS_ENGINE_MAX_KEY_FILE (64 * 1024)
 #define TLS_ENGINE_SLOT_BITS 20
 
@@ -822,6 +824,7 @@ typedef struct TlsEngine {
     int input_ended;
     int alert;
     size_t handshake_bytes;
+    int idle_messages; /* handshake messages since the last data, once open */
     uint8_t *plain;
     size_t plain_at, plain_end, plain_cap;
     char reason[160]; /* of the last call when that failed, else empty */
@@ -970,6 +973,12 @@ static void tls_engine_info(const SSL *ssl, int where, int value) {
     if ((value >> 8) == SSL3_AL_FATAL) engine->alert = value & 0xff;
 }
 
+static void tls_engine_message(int writing, int version, int type, const void *bytes, size_t len, SSL *ssl, void *arg) {
+    TlsEngine *engine = (TlsEngine *)SSL_get_app_data(ssl);
+    (void)version; (void)bytes; (void)len; (void)arg;
+    if (engine && engine->opened && !writing && type == SSL3_RT_HANDSHAKE) engine->idle_messages++;
+}
+
 static int tls_engine_choose_alpn(SSL *ssl, const unsigned char **out, unsigned char *out_len,
                                   const unsigned char *offered, unsigned int offered_len, void *arg) {
     TlsEngineConfig *config = (TlsEngineConfig *)arg;
@@ -1091,6 +1100,7 @@ static SSL_CTX *tls_engine_ctx(const SSL_METHOD *method) {
     SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_OFF);
     SSL_CTX_set_mode(ctx, SSL_MODE_RELEASE_BUFFERS);
     SSL_CTX_set_info_callback(ctx, tls_engine_info);
+    SSL_CTX_set_msg_callback(ctx, tls_engine_message);
     SSL_CTX_set_default_passwd_cb(ctx, tls_no_passphrase);
     if (SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION) != 1 ||
         SSL_CTX_set_max_proto_version(ctx, TLS1_3_VERSION) != 1 ||
@@ -1177,11 +1187,9 @@ static void tls_engine_handshake(TlsEngine *engine) {
     }
 }
 
-/* The peer has closed and its bytes are read: answer and be Closed. */
+/* The peer has closed: Closing while its bytes wait, then Closed. */
 static void tls_engine_finish_peer(TlsEngine *engine) {
-    if (engine->state == TLS_OPEN && engine->peer_closed && engine->plain_at == engine->plain_end) {
-        (void)SSL_shutdown(engine->ssl);
-        ERR_clear_error();
+    if (engine->state == TLS_CLOSING && engine->peer_closed && engine->plain_at == engine->plain_end) {
         engine->state = TLS_CLOSED;
     }
 }
@@ -1218,7 +1226,13 @@ static void tls_engine_advance(TlsEngine *engine) {
     if (engine->state == TLS_HANDSHAKING) tls_engine_handshake(engine);
     while ((engine->state == TLS_OPEN || engine->state == TLS_CLOSING) && !engine->peer_closed) {
         size_t got = 0;
-        if (SSL_read_ex(engine->ssl, record, sizeof(record), &got) == 1) {
+        int read = SSL_read_ex(engine->ssl, record, sizeof(record), &got);
+        if (engine->idle_messages > TLS_ENGINE_MAX_IDLE_MESSAGES) {
+            tls_engine_fail(engine, "too many key updates without data");
+            break;
+        }
+        if (read == 1) {
+            engine->idle_messages = 0;
             if (got > used) used = got;
             /* After our close the peer's bytes no longer count. */
             if (engine->state == TLS_OPEN) tls_plain_append(engine, record, got);
@@ -1231,7 +1245,11 @@ static void tls_engine_advance(TlsEngine *engine) {
             break;
         }
         engine->peer_closed = 1;
-        if (engine->state == TLS_CLOSING) engine->state = TLS_CLOSED;
+        if (engine->state == TLS_OPEN) {
+            /* TLS 1.2 demands the answer at once. */
+            (void)SSL_shutdown(engine->ssl);
+            engine->state = TLS_CLOSING;
+        }
     }
     OPENSSL_cleanse(record, used);
     tls_engine_finish_peer(engine);
@@ -1440,12 +1458,17 @@ int8_t rt_tls_engine_finish(int64_t handle, int64_t what) {
             if (SSL_shutdown(engine->ssl) < 0) {
                 tls_engine_fail_ssl(engine);
             } else {
-                engine->state = engine->peer_closed ? TLS_CLOSED : TLS_CLOSING;
+                engine->state = TLS_CLOSING;
             }
+        } else if (engine->state == TLS_CLOSING && engine->peer_closed) {
+            /* The owner does not want what the peer sent before its close. */
+            engine->closed_by_us = 1;
+            tls_plain_drop(engine);
+            engine->state = TLS_CLOSED;
         }
     } else if (what == 1) {
         engine->input_ended = 1;
-        if (engine->state == TLS_CLOSING) engine->state = TLS_CLOSED;
+        if (engine->state == TLS_CLOSING && !engine->peer_closed) engine->state = TLS_CLOSED;
         if (engine->state != TLS_CLOSED && !engine->peer_closed) {
             tls_engine_fail(engine, "the stream ended without close_notify");
         }
