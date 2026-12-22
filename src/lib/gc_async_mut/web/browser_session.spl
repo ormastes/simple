@@ -72,6 +72,9 @@ use std.gc_async_mut.gpu.browser_engine.net.entity.request_types.{
     browser_resource_size_allowed, BROWSER_MAX_DOCUMENT_SUBRESOURCES,
     BROWSER_MAX_RESOURCE_BYTES
 }
+use std.gc_async_mut.gpu.browser_engine.simple_web_interaction_state.{
+    SimpleWebFocusOrigin, SimpleWebInteractionState, SimpleWebStateRule
+}
 use std.gc_async_mut.gpu.browser_engine.style.animation.{
     BrowserCssAnimationInstance, CssAnimEventTrack, CssFxEvent
 }
@@ -1266,6 +1269,8 @@ pub struct BrowserRenderSnapshot:
     revisions: BrowserRenderRevisions
     document_html: text?
     resources_changed: bool
+    # None = no element is hovered, pressed or focused.
+    interaction: SimpleWebInteractionState? = None
 
 fn browser_history_push_bounded(
     history: [BrowserHistoryEntry], current_index: i32,
@@ -5085,6 +5090,31 @@ class BrowserOriginStorage:
     origin: text
     entries: [Pair<text, text>]
 
+# Style and frame a host puts around every page of a session when it is
+# rendered. The page's own DOM and scripts never see them.
+class BrowserHostStyle:
+    css: text
+    # Attribute text of `<html>` and of the two elements around the body's children.
+    root_attributes: text
+    outer_attributes: text
+    content_attributes: text
+
+    static fn none() -> BrowserHostStyle:
+        BrowserHostStyle(css: "", root_attributes: "", outer_attributes: "", content_attributes: "")
+
+    fn is_none() -> bool:
+        self.css == "" and self.root_attributes == "" and
+            self.outer_attributes == "" and self.content_attributes == ""
+
+    fn equals(other: BrowserHostStyle) -> bool:
+        self.css == other.css and self.root_attributes == other.root_attributes and
+            self.outer_attributes == other.outer_attributes and
+            self.content_attributes == other.content_attributes
+
+# Elements between <body> and its children in the rendered document.
+val BROWSER_HOST_FRAME_DEPTH: i32 = 2
+val _HOST_FRAME_KEY: text = "path:0/0"
+
 class BrowserSession:
     current_url: text
     document_url: text
@@ -5169,6 +5199,10 @@ class BrowserSession:
     text_selection_focus_byte: i64
     ui_access_revision: i64
     style_revision: i64
+    host_style: BrowserHostStyle
+    host_style_framed: bool
+    host_style_has_transition: bool
+    host_style_has_keyframes: bool
     resource_revision: i64
     dom_callback_count: i64
     monotonic_time_ms: i64
@@ -5215,6 +5249,17 @@ class BrowserSession:
     layout_generation: i64
     viewport_scroll_x: i32
     viewport_scroll_y: i32
+    # Set by the host through set_interaction_state(); page script and page
+    # CSS cannot read or write it.
+    interaction_hovered: DomNodeRoute?
+    interaction_pressed: DomNodeRoute?
+    interaction_focused: DomNodeRoute?
+    interaction_focus_origin: SimpleWebFocusOrigin
+    # The state-testing rules of `interaction_rules_css`, kept between moves.
+    interaction_rules: [SimpleWebStateRule]
+    interaction_rules_css: text
+    # Style passes requested by interaction changes since the session began.
+    interaction_restyle_count: i64
 
     static fn new() -> BrowserSession:
         BrowserSession._create(true).unwrap()
@@ -5315,6 +5360,10 @@ class BrowserSession:
             text_selection_focus_byte: 0,
             ui_access_revision: 0,
             style_revision: 0,
+            host_style: BrowserHostStyle.none(),
+            host_style_framed: false,
+            host_style_has_transition: false,
+            host_style_has_keyframes: false,
             resource_revision: 0,
             dom_callback_count: 0,
             monotonic_time_ms: 0,
@@ -5359,7 +5408,14 @@ class BrowserSession:
             layout_readback_dirty: true,
             layout_generation: 0,
             viewport_scroll_x: 0,
-            viewport_scroll_y: 0
+            viewport_scroll_y: 0,
+            interaction_hovered: None,
+            interaction_pressed: None,
+            interaction_focused: None,
+            interaction_focus_origin: SimpleWebFocusOrigin.Keyboard,
+            interaction_rules: [],
+            interaction_rules_css: "",
+            interaction_restyle_count: 0
         ))
 
 impl BrowserSession:
@@ -5396,7 +5452,7 @@ impl BrowserSession:
         if expected_generation.value != self.dom_generation.value:
             return Err("stale_target")
         if val Some(index) = self.dom_identity_index:
-            return index.route_for_layout_target_key(target_key)
+            return index.route_for_layout_target_key(self._page_layout_key(target_key))
         Err("invalid_document")
 
     fn layout_target_key_for_route(
@@ -5410,9 +5466,32 @@ impl BrowserSession:
             return Err("stale_target")
         if val Some(index) = self.dom_identity_index:
             match index.layout_target_key_for_route(route):
-                Some(key): return Ok(key)
+                Some(key): return Ok(self._rendered_layout_key(key))
                 nil: return Err("target_not_found")
         Err("invalid_document")
+
+    fn _is_host_frame_key(key: text) -> bool:
+        self.host_style_framed and (key == "path:0" or key == _HOST_FRAME_KEY)
+
+    fn _page_layout_key(key: text) -> text:
+        """Key of the page element for a key of the rendered document; the
+        host's own frame belongs to the body."""
+        if not self.host_style_framed:
+            return key
+        if self._is_host_frame_key(key):
+            return "path:"
+        val frame = _HOST_FRAME_KEY + "/"
+        if key.starts_with(frame):
+            return "path:" + key.slice(frame.byte_len(), key.byte_len())
+        # Nothing else below <body> is painted.
+        if key.starts_with("path:") and key != "path:":
+            return "path:-"
+        key
+
+    fn _rendered_layout_key(key: text) -> text:
+        if not self.host_style_framed or not key.starts_with("path:") or key == "path:":
+            return key
+        _HOST_FRAME_KEY + "/" + key.slice(5, key.byte_len())
 
     fn author_id_for_route(
         route: DomNodeRoute, expected_generation: DomDocumentGeneration
@@ -5471,6 +5550,10 @@ impl BrowserSession:
         self.runtime_state = next_runtime_state
         if replace_document:
             self.pending_space_activation_route = nil
+            self.interaction_hovered = None
+            self.interaction_pressed = None
+            self.interaction_focused = None
+            self.interaction_focus_origin = SimpleWebFocusOrigin.Keyboard
             self.text_selection_route = nil
             self.text_selection_anchor_byte = 0
             self.text_selection_focus_byte = 0

@@ -1003,6 +1003,24 @@ class HtmlChildIndex:
     next_sibling: [i32]
     child_count: [i32]
 
+# Does this node count for the ordinals of a layout target key?
+fn _simple_web_layout_element(node: HNode) -> bool:
+    (
+        node.tag != "#text" and node.tag != "style" and
+        node.tag != "script" and node.tag != "title" and
+        node.tag != "head" and node.tag != "meta" and
+        node.tag != "link" and node.tag != "base" and
+        # Pseudo-element boxes (`::marker`, synthesised as every <li>'s FIRST
+        # child) are not DOM elements: Chrome's querySelectorAll walk cannot
+        # see them, so counting them here shifted the nth-path ordinal of
+        # every real child inside a list item by one. The geometry differ
+        # already excludes them from its own key scheme
+        # (doc/08_tracking/bug/web_layout_geometry_differ_counts_marker_boxes_
+        # as_elements_2026-09-12.md); these hit-test / animation target keys
+        # claim to mirror that scheme byte-for-byte and did not.
+        not node.tag.starts_with("::")
+    )
+
 class SelectorContext:
     child_index: HtmlChildIndex
     element_position: [i32]
@@ -1018,6 +1036,8 @@ class SelectorContext:
     # Unique per build_selector_context() call; keys the pass-scoped selector
     # caches so they can never serve another document.
     pass_id: i64
+    # Interaction state of each node (STATE_* bits); empty = none has any.
+    state_bits: [i32] = []
 
 class ClassFlags:
     has_widget_class: bool
@@ -1092,7 +1112,7 @@ fn build_child_index(nodes: [HNode]) -> HtmlChildIndex:
 
 var _selector_pass_counter: i64 = 0
 
-fn build_selector_context(nodes: [HNode], child_index: HtmlChildIndex) -> SelectorContext:
+fn build_selector_context(nodes: [HNode], child_index: HtmlChildIndex, state_bits: [i32] = []) -> SelectorContext:
     _selector_pass_counter = _selector_pass_counter + 1
     val node_count = nodes.len()
     var element_position: [i32] = [1; node_count]
@@ -1134,7 +1154,7 @@ fn build_selector_context(nodes: [HNode], child_index: HtmlChildIndex) -> Select
                 type_count[child] = type_seen.get(nodes[child].tag) ?? 1
             child = child_index.next_sibling[child]
         parent = parent + 1
-    SelectorContext(child_index: child_index, element_position: element_position, element_sibling_count: element_sibling_count, has_content_child: has_content_child, type_position: type_position, type_count: type_count, prev_element: prev_element, pass_id: _selector_pass_counter)
+    SelectorContext(child_index: child_index, element_position: element_position, element_sibling_count: element_sibling_count, has_content_child: has_content_child, type_position: type_position, type_count: type_count, prev_element: prev_element, pass_id: _selector_pass_counter, state_bits: state_bits)
 
 # ---------------------------------------------------------------------------
 # Attribute extraction (reads class/id/style out of the raw tag inner text)

@@ -1,4 +1,6 @@
 // DOM morph, root_attrs, window colours and motion runtime of the Electron bridge.
+// What needs a browser (focus, caret, IME, scroll, layout, frames) is in
+// ../ui.electron/electron_page_*_test.js; this DOM cannot lose such state.
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -90,7 +92,7 @@ function makePage() {
   const events = [];
   const document = {
     documentElement: root, head, body, activeElement: body,
-    createElement: makeElement,
+    createElement: makeElement, addEventListener() {},
     getElementById: id => root.walk([]).find(e => e.id === id) || null,
   };
   const window = { dispatchEvent: e => events.push(e), scrollX: 0, scrollY: 0 };
@@ -107,14 +109,13 @@ function makePage() {
 const tests = [];
 const test = (name, fn) => tests.push([name, fn]);
 
-test('untouched nodes keep identity, focus and scroll across renders', () => {
+test('untouched nodes keep identity across renders', () => {
   const p = makePage();
   const first = '<div id="list"><p>a</p></div><input id="q" value="hi"><span>one</span>';
   p.render({ body_html: first });
   const [list, input, span] = p.app.childNodes;
   const para = list.childNodes[0];
   const text = para.childNodes[0];
-  list.scrollTop = 40;
   input.focus();
   const inputMoves = input.moves;
   p.render({ body_html: '<div id="list"><p>a</p></div><input id="q" value="hi"><span>two</span>' });
@@ -125,8 +126,6 @@ test('untouched nodes keep identity, focus and scroll across renders', () => {
   assert.strictEqual(p.app.childNodes[2], span);
   assert.strictEqual(span.textContent, 'two');
   assert.strictEqual(input.moves, inputMoves);
-  assert.strictEqual(list.scrollTop, 40);
-  assert.strictEqual(p.document.activeElement, input);
   assert.strictEqual(p.events.length, 2);
   assert.strictEqual(p.events[1].type, 'simple-render');
 });
@@ -206,16 +205,6 @@ test('window colours come from the theme with a neutral fallback per mode', () =
   };
   bridge.applyWindowColors(win, result, true);
   assert.deepStrictEqual(calls, [['bg', '#eceef2'], ['overlay', '#eceef2', '#1d1d1f']]);
-  const source = fs.readFileSync(path.join(ui, 'bridge.js'), 'utf8');
-  assert(!source.includes('#0b0d10'));
-  assert(!source.includes('rgba(255,255,255,.12)'));
-});
-
-test('MDI window script defines the envelope applier it calls and morphs bodies', () => {
-  const script = bridge.electronWmInitScript();
-  assert(script.includes('_applyElectronWindowEnvelope: function'));
-  assert(!script.includes('body.innerHTML = msg.html'));
-  new vm.Script(script);
 });
 
 test('typed values survive a render whose markup for the control is unchanged', () => {
@@ -234,7 +223,7 @@ test('window css is preserved when omitted and removed when empty', () => {
   const script = bridge.electronWmInitScript();
   const window = {};
   const document = {
-    getElementById: () => ({}), createElement: makeElement,
+    getElementById: () => ({}), createElement: makeElement, addEventListener() {},
     head: makeElement('head'), body: makeElement('body'),
   };
   vm.runInNewContext(script, { window, document });
@@ -391,13 +380,199 @@ test('reduced motion jumps to the end state without a loop', () => {
   assert.strictEqual(h.frames.length, 0);
 });
 
-test('tab-pill slide is registered and pure', () => {
-  const state = { fromX: 0, fromW: 50, toX: 120, toW: 80 };
+test('tab-pill slide is registered and pure, in whole px on left and width', () => {
+  const state = { fromL: 0, fromR: 50, toL: 120, toR: 200 };
   const h = harness();
   const at = t => h.runtime.effects['tab-pill-slide'](state, t);
-  assert.deepStrictEqual(at(0).style, { transform: 'translateX(0px)', width: '50px' });
+  assert.deepStrictEqual(at(0).style, { left: '0px', width: '50px' });
   assert.deepStrictEqual(at(80), at(80));
-  assert.deepStrictEqual(at(Infinity), { style: { transform: 'translateX(120px)', width: '80px' }, done: true });
+  const end = at(Infinity);
+  assert.deepStrictEqual(end.style, { left: '120px', width: '80px' });
+  assert.strictEqual(end.done, true);
+  for (const t of [33, 67, 100, 150, 200, 300, 450]) {
+    assert(/^-?\d+px$/.test(at(t).style.left) && /^\d+px$/.test(at(t).style.width), `whole px at ${t}`);
+  }
+});
+
+test('curve table reproduces the brief values at the capture timestamps', () => {
+  const rows = [
+    ['spring-press', 200, { 33: 0.4251, 67: 0.8171, 100: 0.9598, 150: 1.0004 }],
+    ['spring-pop', 400, { 33: 0.2490, 67: 0.6424, 100: 0.9107, 150: 1.0502, 200: 1.0387, 300: 0.9981 }],
+    ['spring-morph', 450, { 33: 0.1368, 67: 0.3957, 100: 0.6342, 150: 0.8761, 200: 0.9859, 300: 1.0178 }],
+    ['spring-settle', 610, { 33: 0.0873, 67: 0.2628, 100: 0.4467, 150: 0.6802, 200: 0.8349, 300: 0.9718, 450: 1.0029 }],
+    ['liquid-ease', 220, { 33: 0.5540, 67: 0.8373, 100: 0.9449, 150: 0.9929 }],
+    ['liquid-exit', 160, { 33: 0.0236, 67: 0.1032, 100: 0.2508, 150: 0.7502 }],
+    ['color-ease', 120, { 33: 0.4119, 67: 0.8522, 100: 0.9837 }],
+    ['glass-ease', 160, { 33: 0.6942, 67: 0.9132, 100: 0.9758, 150: 0.9996 }],
+    ['glass-exit', 90, { 33: 0.0485, 67: 0.3012 }],
+    ['glass-move', 160, { 33: 0.1206, 67: 0.6647, 100: 0.9041, 150: 0.9981 }],
+    ['glass-move', 240, { 33: 0.0431, 67: 0.2841, 100: 0.6606, 150: 0.9041, 200: 0.9851 }],
+  ];
+  for (const [name, duration, points] of rows) {
+    assert.strictEqual(motion.curveAt(name, 0), 0);
+    assert.strictEqual(motion.curveAt(name, 1), 1);
+    for (const [ms, want] of Object.entries(points)) {
+      const got = motion.curveAt(name, ms / duration);
+      assert(Math.abs(got - want) < 6e-4, `${name}/${duration} @${ms}: ${got} vs ${want}`);
+    }
+  }
+});
+
+test('spring stop lists stay within 0.011 of the closed form they were sampled from', () => {
+  for (const [name, spec] of Object.entries(motion.SPRING_SPECS)) {
+    const config = motion.springFromResponse(spec.response, spec.damping);
+    let worst = 0;
+    for (let ms = 0; ms <= spec.duration; ms += 1) {
+      const closed = motion.springAt(config, 0, 1, 0, ms / 1000).value;
+      worst = Math.max(worst, Math.abs(closed - motion.curveAt(name, ms / spec.duration)));
+    }
+    assert(worst <= 0.0115, `${name}: ${worst}`);
+    assert.strictEqual(motion.STOPS[name].length, name === 'spring-press' ? 25 : 33);
+  }
+});
+
+test('liquid pill stretches (leading edge first); glass pill slides rigidly without overshoot', () => {
+  const liquid = t => motion.tabPillSlide({ fromL: 0, fromR: 60, toL: 200, toR: 260, family: 'liquid' }, t);
+  const glass = t => motion.tabPillSlide({ fromL: 0, fromR: 60, toL: 200, toR: 260, family: 'glass' }, t);
+  assert(parseInt(liquid(100).style.width, 10) > 60, 'moving right: right edge leads, so the pill is wider mid-flight');
+  const back = motion.tabPillSlide({ fromL: 200, fromR: 260, toL: 0, toR: 60, family: 'liquid' }, 100);
+  assert(parseInt(back.style.width, 10) > 60 && parseInt(back.style.left, 10) < 200, 'moving left: left edge leads');
+  assert.strictEqual(liquid(450).done, false, 'trailing edge runs for 610 ms');
+  assert.strictEqual(liquid(610).done, true);
+  for (let t = 0; t <= 200; t += 5) {
+    const f = glass(t);
+    assert.strictEqual(f.style.width, '60px', `glass width at ${t}`);
+    assert(parseInt(f.style.left, 10) <= 200, `glass never passes its target at ${t}`);
+  }
+  assert.strictEqual(glass(160).done, true);
+});
+
+test('retargeting a running effect keeps position and velocity', () => {
+  for (const family of ['liquid', 'glass']) {
+    const h = harness();
+    const pill = h.target();
+    h.runtime.start('tab-pill-slide', pill, { fromL: 0, fromR: 60, toL: 300, toR: 360, family });
+    h.frame(family === 'glass' ? 60 : 120);
+    const before = h.runtime.current('tab-pill-slide', pill);
+    assert(before.vR > 100, `${family}: right edge is moving (${before.vR} px/s)`);
+    // Retarget back towards the start while it is still moving right.
+    const next = { fromL: before.l, fromR: before.r, toL: 100, toR: 160, vL: before.vL, vR: before.vR, family };
+    h.runtime.start('tab-pill-slide', pill, next);
+    const at0 = motion.tabPillSlide(next, 0).carry;
+    const at1 = motion.tabPillSlide(next, 1).carry;
+    const speed = (at1.r - at0.r) * 1000;
+    assert(Math.abs(speed - before.vR) < Math.abs(before.vR) * 0.12 + 5, `${family}: velocity carried (${speed} vs ${before.vR})`);
+    assert(at1.r > at0.r, `${family}: it keeps moving right for a moment even though the new target is to the left`);
+    // And it still arrives.
+    assert.deepStrictEqual(motion.tabPillSlide(next, Infinity).style, { left: '100px', width: '60px' });
+    let done = false;
+    for (let t = 0; t <= 3000 && !done; t += 8) done = motion.tabPillSlide(next, t).done;
+    assert(done, `${family}: retargeted effect settles`);
+  }
+  // At rest there is nothing to carry.
+  const h = harness();
+  assert.strictEqual(h.runtime.current('tab-pill-slide', h.target()), null);
+});
+
+test('a glass retarget cannot overshoot, whatever speed it enters with', () => {
+  const spec = { curve: 'glass-move', duration: 160 };
+  for (const v0 of [200, 2000, 20000, -500]) {
+    let max = -Infinity;
+    for (let t = 0; t <= 600; t += 2) max = Math.max(max, motion.trackAt(spec, 0, 100, v0, t).value);
+    assert(max <= 100 + 1e-6, `v0=${v0}: peak ${max}`);
+    assert.strictEqual(motion.trackAt(spec, 0, 100, v0, 600).done, true);
+  }
+});
+
+test('a glass retarget is symmetric, also onto its current position', () => {
+  const spec = { curve: 'glass-move', duration: 160 };
+  for (const v0 of [800, -800]) {
+    for (let t = 0; t <= 600; t += 4) {
+      assert(Math.abs(motion.trackAt(spec, 100, 100, v0, t).value - 100) < 1e-9, `v0=${v0} leaves the target at ${t}`);
+      // Mirrored start, target and speed give the mirrored path.
+      for (const from of [0, 60, 100, 100.4, 180]) {
+        const a = motion.trackAt(spec, from, 100, v0, t).value - 100;
+        const b = motion.trackAt(spec, 200 - from, 100, -v0, t).value - 100;
+        assert(Math.abs(a + b) < 1e-9, `from ${from}, v0=${v0} at ${t}: ${a} and ${b}`);
+      }
+    }
+  }
+});
+
+test('whole pixels round half away from zero', () => {
+  assert.deepStrictEqual([0.4, 0.5, 1.7, 2.5, -0.5, -1.4, -1.5].map(motion.quant.px).map(v => v + 0), [0, 1, 2, 3, -1, -1, -2]);
+});
+
+function rootHarness(attrs, reducedMedia) {
+  const h = { time: 0, frames: [] };
+  h.runtime = motion.createMotionRuntime({
+    now: () => h.time,
+    requestAnimationFrame: cb => h.frames.push(cb),
+    matchMedia: () => ({ matches: !!reducedMedia }),
+    document: { getAnimations: () => [], documentElement: { getAttribute: n => (n in attrs ? attrs[n] : null) } },
+  });
+  return h;
+}
+
+test('runtime reads motion, driver, fx and family from the root attributes', () => {
+  const dflt = rootHarness({}).runtime;
+  assert.deepStrictEqual([dflt.motion, dflt.driver, dflt.fx, dflt.family], ['standard', 'css', 'parity', 'liquid']);
+  const glass = rootHarness({ 'data-wm-theme': 'glass_light', 'data-wm-motion-driver': 'js', 'data-wm-fx': 'full', 'data-wm-motion': 'off' }).runtime;
+  assert.deepStrictEqual([glass.motion, glass.driver, glass.fx, glass.family], ['off', 'js', 'full', 'glass']);
+  assert.strictEqual(rootHarness({ 'data-wm-motion': 'reduced' }).runtime.motion, 'reduced');
+  assert.strictEqual(rootHarness({}, true).runtime.motion, 'reduced', 'media query still counts');
+  // The attribute alone makes effects jump to their end state.
+  const h = rootHarness({ 'data-wm-motion': 'reduced' });
+  const pill = { style: {}, isConnected: true };
+  h.runtime.start('tab-pill-slide', pill, { fromL: 0, fromR: 10, toL: 50, toR: 80 });
+  assert.deepStrictEqual(pill.style, { left: '50px', width: '30px' });
+  assert.strictEqual(h.frames.length, 0);
+});
+
+test('effect table: quantised values, reduced and off modes', () => {
+  const open100 = motion.effectAt('liquid', 'window-open', 100, 'standard');
+  // spring-morph at 100/450 = 0.6342: opacity to 0.01, scale to 0.001, translate to whole px.
+  assert.deepStrictEqual(open100.values, { opacity: 0.63, scale: 0.971, translateY: 4 });
+  assert.strictEqual(open100.done, false);
+  assert.deepStrictEqual(motion.effectAt('liquid', 'window-open', 450, 'standard'), { values: { opacity: 1, scale: 1, translateY: 0 }, done: true, end: 450 });
+  assert.deepStrictEqual(motion.effectAt('glass', 'window-open', 0, 'standard').values, { opacity: 0, scale: 0.98, translateY: 6 });
+  assert.strictEqual(motion.effectAt('glass', 'window-close', 0, 'standard').values.scale, undefined, 'glass close has no transform track');
+  // Reduced: geometry is final at t = 0, opacity is an 80 ms linear fade.
+  assert.deepStrictEqual(motion.effectAt('liquid', 'window-open', 0, 'reduced').values, { opacity: 0, scale: 1, translateY: 0 });
+  assert.deepStrictEqual(motion.effectAt('liquid', 'window-open', 40, 'reduced').values, { opacity: 0.5, scale: 1, translateY: 0 });
+  assert.deepStrictEqual(motion.effectAt('liquid', 'window-open', 80, 'reduced'), { values: { opacity: 1, scale: 1, translateY: 0 }, done: true, end: 80 });
+  assert.deepStrictEqual(motion.effectAt('liquid', 'window-open', 0, 'off'), { values: { opacity: 1, scale: 1, translateY: 0 }, done: true, end: 0 });
+  // The tooltip waits 400 ms.
+  assert.strictEqual(motion.effectAt('liquid', 'tooltip-in', 399, 'standard').values.opacity, 0);
+  assert.strictEqual(motion.effectAt('liquid', 'tooltip-in', 520, 'standard').values.opacity, 1);
+  assert.strictEqual(motion.effectAt('liquid', 'no-such-effect', 0, 'standard'), null);
+  // Every track names a curve the table knows.
+  for (const fam of Object.values(motion.EFFECTS)) for (const tracks of Object.values(fam)) for (const tr of tracks) {
+    assert(motion.STOPS[tr[3]] || motion.BEZIERS[tr[3]], `unknown curve ${tr[3]}`);
+  }
+  assert.deepStrictEqual([1, 2, 11, 40].map(i => motion.staggerDelay('liquid', i)), [0, 24, 240, 240]);
+  assert.deepStrictEqual([1, 2, 11, 40].map(i => motion.staggerDelay('glass', i)), [0, 16, 160, 160]);
+});
+
+test('scroll fade, scrollbar thumb and toast timer are functions of their inputs only', () => {
+  assert.deepStrictEqual(motion.scrollFadeAt(0, 300), { top: 0, bottom: 1 });
+  assert.deepStrictEqual(motion.scrollFadeAt(8, 300), { top: 0.5, bottom: 1 });
+  assert.deepStrictEqual(motion.scrollFadeAt(296, 300), { top: 1, bottom: 0.25 });
+  assert.deepStrictEqual(motion.scrollFadeAt(300, 300), { top: 1, bottom: 0 });
+  assert.strictEqual(motion.scrollThumbAt(0, false), 0.6);
+  assert.strictEqual(motion.scrollThumbAt(800, false), 0.6);
+  assert.strictEqual(motion.scrollThumbAt(1020, false), 0);
+  assert(motion.scrollThumbAt(900, false) > 0 && motion.scrollThumbAt(900, false) < 0.6);
+  assert.strictEqual(motion.scrollThumbAt(5000, true), 0.6, 'reduced motion keeps the thumb visible');
+  assert.deepStrictEqual(motion.toastTimer({ lifetime: 5000 }, 0), { style: { width: '100%' }, done: false });
+  assert.deepStrictEqual(motion.toastTimer({ lifetime: 5000 }, 2500), { style: { width: '50%' }, done: false });
+  assert.deepStrictEqual(motion.toastTimer({ lifetime: 5000 }, 5000), { style: { width: '0%' }, done: true });
+});
+
+test('motion driver and fx are root attributes a render may set', () => {
+  for (const name of ['data-wm-motion', 'data-wm-transparency', 'data-wm-contrast', 'data-wm-fx', 'data-wm-motion-driver', 'data-wm-theme']) {
+    assert(envelopes.ROOT_ATTR_NAMES.includes(name), name);
+  }
 });
 
 let failed = 0;

@@ -53,6 +53,14 @@ research
   real Simple process not done yet.
 - hostwm lane: branch work/rel100-theme-hostwm-20261222. simpleos lane: work/rel100-theme-simpleos-20261222
   (768-row paint and degraded windows; another session owns baremetal_stubs.c, rt_extras.c, engine.spl).
+- theme-css lane (work/rel100-theme-css-20261222): four packages implemented from the brief and iterated on
+  Electron 42.5.0 captures; brief section 17 lists every change with its reason. glass is a family, glass_light a
+  package. app.ui.web.html.generate_css serves the four configs through the structural adapter (the compatibility
+  sheet under them broke wallpaper, bar and button geometry); other themes are unchanged. Motion runtime: curve
+  table, two-edge pill, velocity-carrying retarget, effect table, state mirror, scroll fades, toast timer.
+  rc.71 interpreter cannot run the widget store or the theme loader (array index-assign reads back as unknown;
+  text + char fails), so snapshots and the Simple render go through native builds. Edits to the frozen paths
+  src/app/browser and src/os are kept in separate last commits and wait for the owner's approval.
 
 ### 2026-12-22 16:00 — evidence rules after the rc.71 interpreter fault
 
@@ -61,3 +69,19 @@ research
 - Not accepted as verification: the SimpleOS lane's `draw_ir_glass_material_spec` 8/8 and `draw_ir_adv_spec` 63/71. They ran on the Rust seed, which AGENTS.md:334 does not allow for tests. To be rerun in a native build after the RW-8 merge.
 - Step 6: both faults OPEN. 6 of 6 cycles used, no clean boot. More boots need the user. Kernel build is blocked by two call-arity errors that the "Landing status check" session is fixing.
 - Frozen paths (src/os, examples/09_embedded/simple_os, src/app/browser): no Allow-Frozen-Legacy-Update trailer without the user's approval. Requested, not answered.
+
+### 2026-12-22 17:40 - renderer gaps found from source, builds on rc.71
+
+- New items RW-13 (hover, press, focus states never match) and RW-14 (opacity held as whole percent). RW-13 has a lane, branch work/rel100-theme-states-20261222; RW-14 is open and has no owner yet.
+- `--low-memory` panics in HIR at lib.common.types on rc.71 (3 of 3 builds that reached it). Big builds use --threads 4 without it.
+- About 30 GPU facade functions have no definition at link time. 16 of them (6 CUDA, 10 oneAPI) need a typed review that two audits demand; asked the user, not answered. Test builds use a local, uncommitted trap patch, and their results must say so.
+- SimpleOS: the call-arity errors are fixed on release (9462d433ff1). Seed and kernel rebuild is running, build only. More boots still need the user.
+- No renderer pixel result from a native build yet.
+
+### 2026-12-22 18:05 - integration and window manager plan
+
+- theme-pro eaa525f3d3a19 holds the current themes and the bridge and motion fixes; pushed, 17 blocking gates passed. All nine Electron test files pass on it (66 tests in Electron 42.5.0).
+- Known limit for the first host window manager build: hover, press and focus states jump instead of fade. The compositor adds the theme CSS when it paints, so the page session never sees the transition rules. Follow-up design: hosted_wm_session_owned_page_frame.md on the hostwm branch (the session owns the themed page).
+- The earlier native host window manager spec run (13 of 13) lost its logs and must be repeated before it counts.
+- RW-8: glass 16/16 and memo 12/12 native; exact against the safe version. CPU frame at 1024x720 glass: 12-13 ms with a still backdrop, 199-242 ms with a changing one. Not yet run inside the real renderer.
+- RW-4: linear() 10/10 native. RW-5: coverage 31/32, one curved-edge pixel under investigation with the limit kept at 1. RW-2/3: value tests 13/14, last fix rebuilding.
