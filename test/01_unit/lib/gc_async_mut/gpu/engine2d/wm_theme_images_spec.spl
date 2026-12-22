@@ -8,11 +8,15 @@ within one step per channel where nothing lies over the wallpaper.
 
 use std.spec.{describe, it, expect}
 use common.ui.generated.fluid_light_theme_snapshot.{fluid_light_theme_render_snapshot}
+use common.ui.draw_ir.{DRAW_IR_BACKEND_CPU, DRAW_IR_SOURCE_WM_SCENE, DrawIrComposition, draw_ir_batch_with_source, draw_ir_composition, draw_ir_embedding_config, draw_ir_source_info}
+use common.ui.generated.liquid_dark_theme_snapshot.{liquid_dark_theme_render_snapshot}
 use common.ui.generated.liquid_light_theme_snapshot.{liquid_light_theme_render_snapshot}
-use common.ui.theme_render_snapshot.{ThemeDesktopChrome, ThemeGradientLayer}
+use common.ui.theme_render_snapshot.{ThemeChromeSurface, ThemeDesktopChrome, ThemeGradientLayer, ThemeShadowLayer}
 use common.ui.window_scene_draw_ir.{wm_theme_wallpaper_uri}
-use common.ui.wm_chrome_theme.{apply_theme_render_snapshot_to_wm_chrome, reset_wm_chrome_theme}
-use std.gc_async_mut.gpu.engine2d.wm_theme_images.{WmThemeImages, wm_theme_corner_pixels, wm_theme_gradient_geometry_q10, wm_theme_wallpaper_pixels}
+use common.ui.wm_chrome_theme.{active_wm_theme_snapshot_unchecked, apply_theme_render_snapshot_to_wm_chrome, reset_wm_chrome_theme}
+use common.ui.wm_theme_chrome_draw_ir.{wm_theme_shadow_commands, wm_theme_shadow_picture}
+use common.ui.wm_theme_chrome_layout.{WmChromeBox}
+use std.gc_async_mut.gpu.engine2d.wm_theme_images.{WmThemeImages, wm_theme_shadow_pixels, wm_theme_corner_pixels, wm_theme_gradient_geometry_q10, wm_theme_wallpaper_pixels}
 
 fn _liquid_layers() -> [ThemeGradientLayer]:
     [
@@ -42,6 +46,10 @@ fn _difference(a: u32, b: u32) -> i32:
         if d > worst:
             worst = d
     worst
+
+fn _shadow_frame(width: i32) -> DrawIrComposition:
+    val commands = wm_theme_shadow_commands(active_wm_theme_snapshot_unchecked(), "s", "focused", WmChromeBox(x: 100, y: 100, width: width, height: 400), 1)
+    draw_ir_composition("test", "test", DRAW_IR_BACKEND_CPU, [draw_ir_batch_with_source("shadow-1", DRAW_IR_BACKEND_CPU, draw_ir_embedding_config("s", "s", 0, 0, 1440, 900, 10, 1000, true), commands, draw_ir_source_info(DRAW_IR_SOURCE_WM_SCENE, "test", "", "", "", "", "test", "1"))])
 
 describe "window manager theme images":
     it "ends circles and ellipses at the farthest corner":
@@ -116,4 +124,41 @@ describe "window manager theme images":
         expect(images.prepare(50, 30)).to_be(true)
         expect(images.paint_count).to_equal(2)
         expect(images.images[0].pixels.len()).to_equal(1500)
+        reset_wm_chrome_theme()
+
+    it "blurs a box as a Gaussian of half the CSS blur does":
+        # 200 x 200, radius 12, 0 8px 32px. Reference: the box in 8 x 8 samples
+        # per pixel, blurred with sigma 16 in floating point.
+        val surface = ThemeChromeSurface(radius_px: 12, shadows: [ThemeShadowLayer(offset_x_px: 0, offset_y_px: 8, blur_radius_px: 32, spread_radius_px: 0, rgba: 0xFF000000u32, inset: false)])
+        val shot = wm_theme_shadow_picture(surface, 200, 200, 1)
+        val pixels = wm_theme_shadow_pixels([], surface, 200, 200, 1)
+        expect(pixels.len()).to_equal((shot.width * shot.height) as i64)
+        val points = [[40, 82, 80], [24, 16, 0], [44, 36, 22], [50, 42, 48], [117, 12, 3], [117, 38, 70], [117, 175, 195], [117, 179, 174], [117, 201, 46], [189, 181, 66], [117, 109, 255]]
+        for point in points:
+            val alpha = (pixels[point[1] * shot.width + point[0]] >> 24) as i32
+            val off = if alpha > point[2]: alpha - point[2] else: point[2] - alpha
+            expect(off).to_be_less_than(2)
+
+    it "draws a ring for a layer without blur":
+        val surface = ThemeChromeSurface(radius_px: 0, shadows: [ThemeShadowLayer(offset_x_px: 0, offset_y_px: 0, blur_radius_px: 0, spread_radius_px: 1, rgba: 0x80FF0000u32, inset: false)])
+        val shot = wm_theme_shadow_picture(surface, 3, 3, 1)
+        val pixels = wm_theme_shadow_pixels([], surface, 3, 3, 1)
+        expect(pixels[0]).to_equal(0x80FF0000u32)
+        expect(pixels[shot.width * 4 + 4]).to_equal(0x80FF0000u32)
+
+    it "keeps the shadow pictures and overwrites them for the next theme":
+        val images = WmThemeImages()
+        apply_theme_render_snapshot_to_wm_chrome(liquid_light_theme_render_snapshot())
+        expect(images.prepare_shadows(_shadow_frame(600)).len()).to_equal(1)
+        expect(images.prepare_shadows(_shadow_frame(900)).len()).to_equal(1)
+        expect(images.paint_count).to_equal(1)
+        val first = images.shadows.len()
+        apply_theme_render_snapshot_to_wm_chrome(liquid_dark_theme_render_snapshot())
+        expect(images.prepare_shadows(_shadow_frame(600)).len()).to_equal(1)
+        expect(images.paint_count).to_equal(2)
+        expect(images.shadows.len()).to_equal(first)
+        # A window narrower than two corners has its own picture, same buffer.
+        expect(images.prepare_shadows(_shadow_frame(90)).len()).to_equal(1)
+        expect(images.prepare_shadows(_shadow_frame(91)).len()).to_equal(1)
+        expect(images.shadows.len()).to_equal(first)
         reset_wm_chrome_theme()

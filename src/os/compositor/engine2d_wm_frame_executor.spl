@@ -56,6 +56,7 @@ use common.ui.window_scene_draw_ir.{
     shared_wm_content_frame_for_window,
     shared_wm_content_frame_image_uri,
     shared_wm_nested_content_frames,
+    shared_wm_window_paint_insets,
     shared_wm_scene_window_content_rect_with_titlebar
 }
 use std.nogc_sync_mut.ui.window_scene_draw_ir_font.{
@@ -907,6 +908,15 @@ class Engine2dWmFrameExecutor:
             case Some(port): port.pending_header.is_some()
             case None: false
 
+    # A window's rectangle and what it paints around it.
+    # reason: window bounds in px, as the damage tiles take them.
+    # @allow(primitive_api)
+    me _mark_window_damage(x: i64, y: i64, w: i64, h: i64):
+        val paint = shared_wm_window_paint_insets(1)
+        self.damage_tiles.mark_rect(
+            x - paint.left.to_i64(), y - paint.top.to_i64(),
+            w + (paint.left + paint.right).to_i64(), h + (paint.top + paint.bottom).to_i64())
+
     # Retained old/new damage plan. Admission requires a successful prior
     # frame and an unchanged background identity; a changed scene revision
     # marks BOTH the retained old window extents and the current extents
@@ -960,7 +970,7 @@ class Engine2dWmFrameExecutor:
             var old: i64 = 0
             while old + 4 < self.last_successful_window_rects.len():
                 if self.last_successful_window_rects[old + 4] != 0:
-                    self.damage_tiles.mark_rect(
+                    self._mark_window_damage(
                         self.last_successful_window_rects[old],
                         self.last_successful_window_rects[old + 1],
                         self.last_successful_window_rects[old + 2],
@@ -972,7 +982,7 @@ class Engine2dWmFrameExecutor:
                     # borders, titlebar, and chrome are drawn across the whole
                     # window.x/y/width/height extent, and a moved window must
                     # repaint the vacated chrome too (external review F3).
-                    self.damage_tiles.mark_rect(
+                    self._mark_window_damage(
                         window.x.to_i64(), window.y.to_i64(),
                         window.width.to_i64(), window.height.to_i64())
         # The frame key pins WHICH windows resolved content; an updated
@@ -1085,6 +1095,8 @@ class Engine2dWmFrameExecutor:
             elif occ_mat.corner_radius_px > 0:
                 occluder_corner_inset = occ_mat.corner_radius_px
         if _WM_TRACE: _engine2d_wm_log("[wm-exec] at=window-loop-begin windows={dbg_window_total} content_frames={content_frames.len()}")
+        # A window is hidden only when its shadow is hidden too.
+        val paint = shared_wm_window_paint_insets(1)
         var wi: i64 = 0
         while wi < dbg_window_total:
             val window = scene.windows[wi]
@@ -1118,7 +1130,7 @@ class Engine2dWmFrameExecutor:
                                 oh.push(uh)
                     oj = oj + 1
                 if ox.len() > 0:
-                    occluded = _wm_exec_rect_covered(window.x, window.y, window.width + 5, window.height + 6, ox, oy, ow, oh, 0)
+                    occluded = _wm_exec_rect_covered(window.x - paint.left, window.y - paint.top, window.width + paint.left + paint.right, window.height + paint.top + paint.bottom, ox, oy, ow, oh, 0)
             if occluded:
                 wi = wi + 1
                 continue
@@ -1183,6 +1195,10 @@ class Engine2dWmFrameExecutor:
                     host_images.push(simpleos_host_gpu_image_resource(theme_image.image_uri, theme_image.width, theme_image.height, theme_image.pixels))
         if _WM_TRACE: _engine2d_wm_log("[wm-exec] at=composition-begin")
         val composition = shared_wm_scene_draw_ir_composition_with_content_font(filtered_scene, taskbar, good_content_frames, self.draw_ir_backend_target, 1000, clock_label, 0)
+        for shadow_image in self.theme_images.prepare_shadows(composition):
+            images.push(shadow_image)
+            if self.host_gpu_base != 0u64:
+                host_images.push(simpleos_host_gpu_image_resource(shadow_image.image_uri, shadow_image.width, shadow_image.height, shadow_image.pixels))
         if _WM_TRACE: _engine2d_wm_log("[wm-exec] at=composition-end")
         if has_ivshmem:
             if self._render_host_gpu(composition, host_images, scene_revision):
