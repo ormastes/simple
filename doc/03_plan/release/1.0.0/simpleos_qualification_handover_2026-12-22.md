@@ -64,6 +64,38 @@ realigned, and the guest defines the `rt_object_unscoped` and
 - Open gap: the ARM64 guest does not define `rt_enum_release_fresh`. An entry
   that drops a fresh `Result` or `Option` may fail to link.
 
+## ARM64 guest C alignment and host checks (22 December, later pass)
+
+The FAT32 flush-retry check timed out after its first sector read. The cause was
+not the flush injection: the default mode and the commit that added the check
+hang the same way. Before the MMU is on, RAM is Device memory, and an unaligned
+access faults even with `SCTLR_EL1.A` clear. Clang 23 at `-O2` merges the FAT32
+BPB byte loads into an unaligned `ldrh` in `rt_arm_fat32_probe_bpb_from_virtio`
+(ESR `0x96000021`). The production compile command had the same exposure, so the
+fix is in the source: `baremetal_stubs.c` is compiled with strict alignment
+through one `#pragma clang attribute`. The object grows from 236,574 to 291,362
+bytes at `-O2`.
+
+Host: aarch64 Linux, clang 23.1.0, QEMU 11.1.1. Same commit, before and after:
+
+| Check | Before | After |
+|---|---|---|
+| `virtio-fat32-persistence` (both modes), `gpu-scanout` | guest fault, timeout | pass |
+| `virtio-net-dhcp` (both modes) | guest fault, timeout | pass, with the same rule in the two test fixtures |
+| `el0-fsync`, `el1-permissions`, `fd-flags`, `load-segments`, `mmap-exhaustion`, `ram-fd` | did not link: the host clang default linker, mold, rejects the kernel script | pass, with LLD selected in the check |
+| `fat32-preopen`, `fat32-reject` | `mcopy` missing on the host | pass, with LLD selected and `mtools` on PATH |
+| `runtime-owner-contract` (both modes), `arm64-virtio-input-preflight` | pass | pass |
+| `unified-boot-contract` | no firmware found | pass under EDK2 and `-kernel` with QEMU's bundled `edk2-aarch64-code.fd` in `AAVMF_CODE` and `edk2-arm-vars.fd` in `AAVMF_VARS` |
+
+The boot contract uses a small probe, not the Simple guest. None of this is
+board evidence.
+
+Still failing, unchanged: `check-arm64-user-trampoline-alignment.shs`. It expects
+`arm64_enter_user_virtual` to take two user arguments in `x5` and `x6`. Neither
+this tree nor `simple-os` implements that, and nothing reads
+`arm64_user_entry_arg0` or `arm64_user_entry_arg1`. Decide whether EL0 entry
+arguments are required, then implement them or retire the check.
+
 ## Parallel execution
 
 - Run compiler and CI investigation independently. The SPipe runner progressed
