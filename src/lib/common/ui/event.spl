@@ -6,7 +6,7 @@
 use common.ui.widget.{UIMode, UIEvent, UIState, UITree, WidgetNode, WidgetRect}
 use common.ui.mode.{switch_mode, resolve_keybinding}
 use common.ui.layout.{compute_pixel_layout}
-use common.ui.widget_store_ops.{widget_store_revision}
+use common.ui.widget_store_ops.{widget_layout_revision}
 use common.ui.native_scalar_text.{ui_native_i64_text}
 use common.ui.widget_hit.{
     widget_set_pressed,
@@ -20,7 +20,6 @@ use common.ui.widget_hit.{
     widget_dispatch_pointer_up,
     widget_scrollbar_pointer_down,
     widget_scrollbar_pointer_move,
-    widget_scrollbar_pointer_up,
     widget_hit_test,
     widget_dispatch_composition_update,
     widget_dispatch_composition_commit
@@ -284,25 +283,26 @@ fn handle_action(state: UIState, name: text) -> UIState:
 # =========================================================================
 
 # Layout is a pure function of the widget store, the root id and the
-# viewport. Hover moves that change nothing (same hovered widget) write no
-# prop, so the store revision stays put and the previous layout is still
-# exact. Only the move path reads it; the rect list is never mutated.
-var _move_layout_root: text = ""
-var _move_layout_w: i32 = -1
-var _move_layout_h: i32 = -1
-var _move_layout_revision: i64 = -1
-var _move_layout_rects: [WidgetRect] = []
+# viewport. Hover, press, capture and scroll-offset writes touch props layout
+# never reads, so the layout revision stays put across a whole
+# move/down/up/wheel sequence and the previous layout is still exact. Every
+# other store write bumps it. The rect list is never mutated.
+var _pointer_layout_root: text = ""
+var _pointer_layout_w: i32 = -1
+var _pointer_layout_h: i32 = -1
+var _pointer_layout_revision: i64 = -1
+var _pointer_layout_rects: [WidgetRect] = []
 
-fn _pointer_move_layout(root: WidgetNode, w: i32, h: i32) -> [WidgetRect]:
-    val revision = widget_store_revision()
-    if revision == _move_layout_revision and w == _move_layout_w and h == _move_layout_h and root.id == _move_layout_root:
-        return _move_layout_rects
+fn _pointer_layout(root: WidgetNode, w: i32, h: i32) -> [WidgetRect]:
+    val revision = widget_layout_revision()
+    if revision == _pointer_layout_revision and w == _pointer_layout_w and h == _pointer_layout_h and root.id == _pointer_layout_root:
+        return _pointer_layout_rects
     val rects = compute_pixel_layout(root, 0, 0, w, h)
-    _move_layout_root = root.id
-    _move_layout_w = w
-    _move_layout_h = h
-    _move_layout_revision = revision
-    _move_layout_rects = rects
+    _pointer_layout_root = root.id
+    _pointer_layout_w = w
+    _pointer_layout_h = h
+    _pointer_layout_revision = revision
+    _pointer_layout_rects = rects
     rects
 
 fn handle_pointer(state: UIState, x: i32, y: i32, kind: text) -> UIState:
@@ -314,18 +314,16 @@ fn handle_pointer(state: UIState, x: i32, y: i32, kind: text) -> UIState:
     val root = state.tree.root_node()
     val w = _viewport_dim(state, "viewport_w", 640)
     val h = _viewport_dim(state, "viewport_h", 480)
+    # One layout per event, shared by every dispatch call below. The writes
+    # they make do not change it (see _pointer_layout).
+    val layout = _pointer_layout(root, w, h)
     if kind == "move":
-        val layout = _pointer_move_layout(root, w, h)
         widget_scrollbar_pointer_move(root, w, h, y, layout)
         widget_dispatch_pointer_move(root, w, h, x, y, layout)
         return state
     if kind == "up":
-        widget_scrollbar_pointer_up(root)
-        widget_dispatch_pointer_up(root, w, h, x, y, [])
+        widget_dispatch_pointer_up(root, w, h, x, y, layout)
         return state
-    # down — compute layout once and share it across all pointer dispatch calls
-    # (scrollbar + context menus/dropdowns/floating windows + buttons/inputs).
-    val layout = compute_pixel_layout(root, 0, 0, w, h)
     widget_scrollbar_pointer_down(root, w, h, x, y, layout)
     val hit = widget_dispatch_pointer_down(root, w, h, x, y, layout)
     if hit != "":
@@ -337,7 +335,7 @@ fn handle_scroll(state: UIState, x: i32, y: i32, dy: i32) -> UIState:
     val root = state.tree.root_node()
     val w = _viewport_dim(state, "viewport_w", 640)
     val h = _viewport_dim(state, "viewport_h", 480)
-    widget_dispatch_scroll(root, w, h, x, y, dy)
+    widget_dispatch_scroll(root, w, h, x, y, dy, _pointer_layout(root, w, h))
     return state
 
 # =========================================================================

@@ -1288,6 +1288,29 @@ fn _wm_content_button_command(component_id: text, bx: i32, by: i32, size: i32) -
     cmd.hit_rect = draw_ir_rect_bounds(bx, by, size, size)
     cmd
 
+# Index of the window that owns (x, y): highest z_index, later window on equal
+# z (the one Draw IR paints on top); -1 when no visible window contains it.
+fn _wm_topmost_window_at(scene: SharedWmScene, x: i32, y: i32) -> i32:
+    var window_index = -1
+    var best_z = 0
+    var i = 0
+    while i < scene.windows.len():
+        val candidate = scene.windows[i]
+        if not candidate.minimized and x >= candidate.x and x < candidate.x + candidate.width and y >= candidate.y and y < candidate.y + candidate.height:
+            if window_index < 0 or candidate.z_index >= best_z:
+                window_index = i
+                best_z = candidate.z_index
+        i = i + 1
+    window_index
+
+# Window-local y below which no titlebar button extends.
+fn _wm_content_button_strip_height(dpi_scale_milli: i32) -> i32:
+    if _shared_wm_is_carbon_studio(dpi_scale_milli):
+        return _shared_wm_titlebar_height(dpi_scale_milli)
+    val close_bottom = WM_TITLEBAR_CLOSE_Y + WM_TITLEBAR_CLOSE_SIZE
+    val traffic_bottom = WM_TITLEBAR_TRAFFIC_Y + WM_TITLEBAR_TRAFFIC_SIZE
+    if close_bottom > traffic_bottom: close_bottom else: traffic_bottom
+
 # Lifts window body + titlebar close/minimize/maximize hit regions into the shared 2D
 # interaction core (D1/D2 of the 2026-07-30 unified 2D event plan): one batch
 # per visible window, embedding layer = window.z_index so the topmost window
@@ -1308,52 +1331,59 @@ fn _wm_content_button_rect_command(component_id: text, rect: SharedWmRect) -> Dr
     cmd.hit_rect = draw_ir_rect_bounds(rect.x, rect.y, rect.width, rect.height)
     cmd
 
+#
+# Every window's body covers its whole (clipped) batch, so the topmost window
+# containing the point always owns it: only that window's batch is lifted, and
+# below its button strip the body is the only possible hit. Lifting every
+# window on each press cost ~7 ms in the interpreter for two windows.
 fn _wm_content_hit_window(scene: SharedWmScene, x: i32, y: i32, dpi_scale_milli: i32 = 1000) -> (i32, text):
+    val top_index = _wm_topmost_window_at(scene, x, y)
+    if top_index < 0:
+        return (-1, "")
+    val top_window = scene.windows[top_index]
+    if top_window.chrome_kind == WM_CHROME_KIND_BORDERLESS or y - top_window.y >= _wm_content_button_strip_height(dpi_scale_milli):
+        return (top_index, "body")
     var batches: [DrawIrBatch] = []
     var body_ids: Dict<i64, i32> = {}
     var close_ids: Dict<i64, i32> = {}
     var minimize_ids: Dict<i64, i32> = {}
     var maximize_ids: Dict<i64, i32> = {}
     val use_carbon = _shared_wm_is_carbon_studio(dpi_scale_milli)
-    var i = 0
-    val window_count = scene.windows.len()
-    while i < window_count:
-        val window = scene.windows[i]
-        if not window.minimized:
-            val body_cid = "wm-content-{i}-body"
-            var commands: [DrawIrCommand] = [_wm_content_body_command(body_cid, window)]
-            body_ids[draw_ir_node_id(body_cid)] = i
-            if window.chrome_kind != WM_CHROME_KIND_BORDERLESS:
-                if use_carbon:
-                    val min_r = _shared_wm_csd_button_rect(window.width, "minimize", dpi_scale_milli)
-                    val max_r = _shared_wm_csd_button_rect(window.width, "maximize", dpi_scale_milli)
-                    val close_r = _shared_wm_csd_button_rect(window.width, "close", dpi_scale_milli)
-                    val minimize_cid = "wm-content-{i}-minimize"
-                    val maximize_cid = "wm-content-{i}-maximize"
-                    val close_btn_cid = "wm-content-{i}-close-btn"
-                    commands.push(_wm_content_button_rect_command(minimize_cid, min_r))
-                    commands.push(_wm_content_button_rect_command(maximize_cid, max_r))
-                    commands.push(_wm_content_button_rect_command(close_btn_cid, close_r))
-                    minimize_ids[draw_ir_node_id(minimize_cid)] = i
-                    maximize_ids[draw_ir_node_id(maximize_cid)] = i
-                    close_ids[draw_ir_node_id(close_btn_cid)] = i
-                else:
-                    val close_x = window.width - WM_TITLEBAR_CLOSE_X_OFFSET_FROM_RIGHT
-                    val close_btn_cid = "wm-content-{i}-close-btn"
-                    val close_traffic_cid = "wm-content-{i}-close-traffic"
-                    val minimize_cid = "wm-content-{i}-minimize"
-                    val maximize_cid = "wm-content-{i}-maximize"
-                    commands.push(_wm_content_button_command(close_btn_cid, close_x, WM_TITLEBAR_CLOSE_Y, WM_TITLEBAR_CLOSE_SIZE))
-                    commands.push(_wm_content_button_command(close_traffic_cid, WM_TITLEBAR_TRAFFIC_RED_X, WM_TITLEBAR_TRAFFIC_Y, WM_TITLEBAR_TRAFFIC_SIZE))
-                    commands.push(_wm_content_button_command(minimize_cid, WM_TITLEBAR_TRAFFIC_YELLOW_X, WM_TITLEBAR_TRAFFIC_Y, WM_TITLEBAR_TRAFFIC_SIZE))
-                    commands.push(_wm_content_button_command(maximize_cid, WM_TITLEBAR_TRAFFIC_GREEN_X, WM_TITLEBAR_TRAFFIC_Y, WM_TITLEBAR_TRAFFIC_SIZE))
-                    close_ids[draw_ir_node_id(close_btn_cid)] = i
-                    close_ids[draw_ir_node_id(close_traffic_cid)] = i
-                    minimize_ids[draw_ir_node_id(minimize_cid)] = i
-                    maximize_ids[draw_ir_node_id(maximize_cid)] = i
-            val embedding = draw_ir_embedding_config(body_cid, body_cid, window.x, window.y, window.width, window.height, window.z_index, 1000, true)
-            batches.push(draw_ir_batch(body_cid, "", embedding, commands))
-        i = i + 1
+    val i = top_index
+    val window = top_window
+    val body_cid = "wm-content-{i}-body"
+    var commands: [DrawIrCommand] = [_wm_content_body_command(body_cid, window)]
+    body_ids[draw_ir_node_id(body_cid)] = i
+    if window.chrome_kind != WM_CHROME_KIND_BORDERLESS:
+        if use_carbon:
+            val min_r = _shared_wm_csd_button_rect(window.width, "minimize", dpi_scale_milli)
+            val max_r = _shared_wm_csd_button_rect(window.width, "maximize", dpi_scale_milli)
+            val close_r = _shared_wm_csd_button_rect(window.width, "close", dpi_scale_milli)
+            val minimize_cid = "wm-content-{i}-minimize"
+            val maximize_cid = "wm-content-{i}-maximize"
+            val close_btn_cid = "wm-content-{i}-close-btn"
+            commands.push(_wm_content_button_rect_command(minimize_cid, min_r))
+            commands.push(_wm_content_button_rect_command(maximize_cid, max_r))
+            commands.push(_wm_content_button_rect_command(close_btn_cid, close_r))
+            minimize_ids[draw_ir_node_id(minimize_cid)] = i
+            maximize_ids[draw_ir_node_id(maximize_cid)] = i
+            close_ids[draw_ir_node_id(close_btn_cid)] = i
+        else:
+            val close_x = window.width - WM_TITLEBAR_CLOSE_X_OFFSET_FROM_RIGHT
+            val close_btn_cid = "wm-content-{i}-close-btn"
+            val close_traffic_cid = "wm-content-{i}-close-traffic"
+            val minimize_cid = "wm-content-{i}-minimize"
+            val maximize_cid = "wm-content-{i}-maximize"
+            commands.push(_wm_content_button_command(close_btn_cid, close_x, WM_TITLEBAR_CLOSE_Y, WM_TITLEBAR_CLOSE_SIZE))
+            commands.push(_wm_content_button_command(close_traffic_cid, WM_TITLEBAR_TRAFFIC_RED_X, WM_TITLEBAR_TRAFFIC_Y, WM_TITLEBAR_TRAFFIC_SIZE))
+            commands.push(_wm_content_button_command(minimize_cid, WM_TITLEBAR_TRAFFIC_YELLOW_X, WM_TITLEBAR_TRAFFIC_Y, WM_TITLEBAR_TRAFFIC_SIZE))
+            commands.push(_wm_content_button_command(maximize_cid, WM_TITLEBAR_TRAFFIC_GREEN_X, WM_TITLEBAR_TRAFFIC_Y, WM_TITLEBAR_TRAFFIC_SIZE))
+            close_ids[draw_ir_node_id(close_btn_cid)] = i
+            close_ids[draw_ir_node_id(close_traffic_cid)] = i
+            minimize_ids[draw_ir_node_id(minimize_cid)] = i
+            maximize_ids[draw_ir_node_id(maximize_cid)] = i
+    val embedding = draw_ir_embedding_config(body_cid, body_cid, window.x, window.y, window.width, window.height, window.z_index, 1000, true)
+    batches.push(draw_ir_batch(body_cid, "", embedding, commands))
     val comp = draw_ir_composition("wm-content-hit", "", "", batches)
     val forest = draw_ir_hit_forest(comp)
     val result = hit_stack(forest.proxies, forest.parents, x, y)
@@ -1425,17 +1455,7 @@ pub fn shared_wm_route_content_pointer(scene: SharedWmScene, content_area: Share
     # Taskbar / command lane own their pixels even where a window extends under them.
     if not _shared_wm_rect_contains(content_area, x, y):
         return _shared_wm_content_route_none()
-    var window_index = -1
-    var best_z = 0
-    var i = 0
-    while i < scene.windows.len():
-        val candidate = scene.windows[i]
-        if not candidate.minimized and x >= candidate.x and x < candidate.x + candidate.width and y >= candidate.y and y < candidate.y + candidate.height:
-            # `>=`: equal z -> the later window, which Draw IR paints on top.
-            if window_index < 0 or candidate.z_index >= best_z:
-                window_index = i
-                best_z = candidate.z_index
-        i = i + 1
+    val window_index = _wm_topmost_window_at(scene, x, y)
     if window_index < 0:
         return _shared_wm_content_route_none()
     val window = scene.windows[window_index]

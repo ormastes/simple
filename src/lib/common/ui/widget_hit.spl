@@ -83,6 +83,16 @@ fn widget_clear_pressed(root: WidgetNode):
         if id != "" and _kind_of(id) == "button":
             WidgetNode(id: id).set_prop("ui_pressed", "false")
 
+# Release: `widget_clear_pressed` plus `widget_scrollbar_pointer_up` in one walk.
+fn _hit_release_all(root: WidgetNode):
+    for id in root.collect_ids():
+        if id != "":
+            val kind = _kind_of(id)
+            if kind == "button":
+                WidgetNode(id: id).set_prop("ui_pressed", "false")
+            elif kind == "scroll":
+                WidgetNode(id: id).set_prop("ui_scrollbar_dragging", "false")
+
 # Hover: mark the hit widget hovered, clear hover on all others.
 fn widget_dispatch_hover(root: WidgetNode, w: i32, h: i32, px: i32, py: i32, layout: [WidgetRect] = []) -> text:
     val rects = if layout.len() > 0: layout else: compute_pixel_layout(root, 0, 0, w, h)
@@ -496,15 +506,6 @@ fn _hit_find_rect_idx(rects: [WidgetRect], id: text) -> i64:
         i = i + 1
     -1
 
-fn _hit_collect_floating(node: WidgetNode, mut out: [WidgetNode]):
-    if not node.is_visible():
-        return
-    if _hit_is_floating_node(node):
-        out.push(node)
-        return
-    for child in node.children():
-        _hit_collect_floating(child, out)
-
 fn _hit_sort_floating_asc(mut nodes: [WidgetNode]):
     var i: i32 = 1
     while i < nodes.len() as i32:
@@ -705,13 +706,27 @@ fn _hit_find_in_floating_children(node: WidgetNode, rects: [WidgetRect], ox_delt
                 return Some(node)
     None
 
-fn _hit_collect_main_excluded(node: WidgetNode, mut excluded: [text], inside_excluded: bool):
-    val is_excl = inside_excluded or _hit_is_floating_node(node) or node.kind_name() == "context_menu"
+# One pre-order walk for pointer-down. Collects the visible outermost floating
+# nodes, and the ids the main (non-floating) hit scan must skip. Returns
+# whether the tree holds any context_menu/dropdown: without one the popup
+# walks cannot hit or write anything, so the caller skips them.
+fn _hit_scan_tree(node: WidgetNode, reachable: bool, inside_excluded: bool, mut floating: [WidgetNode], mut excluded: [text]) -> bool:
+    val rec = node.record()
+    val kind = rec.kind
+    val is_floating = _hit_is_floating_kind(node, kind)
+    val is_reachable = reachable and rec.visible
+    if is_reachable and is_floating:
+        floating.push(node)
+    val is_excl = inside_excluded or is_floating or kind == "context_menu"
     if is_excl:
         excluded.push(node.id)
-    val child_excl = is_excl or node.kind_name() == "dropdown"
+    var has_popup = kind == "context_menu" or kind == "dropdown"
+    val child_reachable = is_reachable and not is_floating
+    val child_excl = is_excl or kind == "dropdown"
     for child in node.children():
-        _hit_collect_main_excluded(child, excluded, child_excl)
+        if _hit_scan_tree(child, child_reachable, child_excl, floating, excluded):
+            has_popup = true
+    has_popup
 
 fn _hit_in_list(list: [text], item: text) -> bool:
     for entry in list:
@@ -726,20 +741,24 @@ fn widget_dispatch_pointer_down(root: WidgetNode, w: i32, h: i32, px: i32, py: i
     root.set_prop("ui_drag_node_id", "")
     root.set_prop("ui_captured_id", "")
 
-    val ctx_hit = _hit_dispatch_open_context_menus(root, rects, w, h, px, py, true)
-    if ctx_hit != "":
-        root.set_prop("ui_captured_id", ctx_hit)
-        return ctx_hit
-
-    val drop_popup_hit = _hit_dispatch_open_dropdowns(root, rects, 0, 0, w, h, px, py, true)
-    if drop_popup_hit != "":
-        root.set_prop("ui_captured_id", drop_popup_hit)
-        return drop_popup_hit
-
-    val prev_open_drop = _hit_close_open_popups(root)
-
     var floating: [WidgetNode] = []
-    _hit_collect_floating(root, floating)
+    var excluded: [text] = []
+    val has_popup = _hit_scan_tree(root, true, false, floating, excluded)
+
+    var prev_open_drop = ""
+    if has_popup:
+        val ctx_hit = _hit_dispatch_open_context_menus(root, rects, w, h, px, py, true)
+        if ctx_hit != "":
+            root.set_prop("ui_captured_id", ctx_hit)
+            return ctx_hit
+
+        val drop_popup_hit = _hit_dispatch_open_dropdowns(root, rects, 0, 0, w, h, px, py, true)
+        if drop_popup_hit != "":
+            root.set_prop("ui_captured_id", drop_popup_hit)
+            return drop_popup_hit
+
+        prev_open_drop = _hit_close_open_popups(root)
+
     _hit_sort_floating_asc(floating)
 
     var idx: i32 = (floating.len() as i32) - 1
@@ -777,8 +796,6 @@ fn widget_dispatch_pointer_down(root: WidgetNode, w: i32, h: i32, px: i32, py: i
             return fnode.id
         idx = idx - 1
 
-    var excluded: [text] = []
-    _hit_collect_main_excluded(root, excluded, false)
     var r_i: i64 = rects.len() - 1
     while r_i >= 0:
         val r = rects[r_i]
@@ -842,7 +859,7 @@ fn widget_dispatch_pointer_up(root: WidgetNode, w: i32, h: i32, px: i32, py: i32
     val captured_id = drag_capture[1]
     root.set_prop("ui_drag_node_id", "")
     root.set_prop("ui_captured_id", "")
-    widget_clear_pressed(root)
+    _hit_release_all(root)
     if drag_id != "":
         return drag_id
     val rects = if layout.len() > 0: layout else: compute_pixel_layout(root, 0, 0, w, h)

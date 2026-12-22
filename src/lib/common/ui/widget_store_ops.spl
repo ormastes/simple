@@ -53,6 +53,7 @@ var _widget_site_buckets: [[WidgetProp]] = []
 var _widget_registry_ready: bool = false
 var _widget_props_ready: bool = false
 var _widget_store_revision: i64 = 0
+var _widget_layout_revision: i64 = 0
 var _widget_dup_diagnostics: [WidgetDupDiagnostic] = []
 var _widget_dup_ready: bool = false
 var _widget_store_strict: bool = false
@@ -173,8 +174,37 @@ fn _set_widget_site(id: text, site: text):
 pub fn widget_store_revision() -> i64:
     _widget_store_revision
 
+# @allow(primitive_api): opaque monotonic counter, same shape as widget_store_revision
+pub fn widget_layout_revision() -> i64:
+    """Revision of the store contents that pixel layout can read. Equal values
+    mean `compute_pixel_layout` of the same root and viewport is unchanged."""
+    _widget_layout_revision
+
 fn bump_widget_store_revision():
     _widget_store_revision = _widget_store_revision + 1
+    _widget_layout_revision = _widget_layout_revision + 1
+
+# Pointer-interaction props that `common/ui/layout.spl` never reads. Writing
+# one repaints but moves no widget, so it leaves the layout revision alone.
+# Fail-safe: any key not listed here bumps it. When layout starts reading one
+# of these, remove it here (`pointer_layout_revision_spec` checks the list).
+val WIDGET_LAYOUT_NEUTRAL_PROPS: [text] = [
+    "ui_hover", "ui_pressed", "ui_focus", "ui_captured_id", "ui_drag_node_id",
+    "ui_drag_offset_x", "ui_drag_offset_y", "ui_action_pending",
+    "click_count", "last_clicked", "ui_scrollbar_dragging",
+    "ui_scrollbar_drag_origin_y", "ui_scrollbar_drag_origin_offset",
+    "scroll_offset"
+]
+
+pub fn widget_layout_neutral_props() -> [text]:
+    WIDGET_LAYOUT_NEUTRAL_PROPS
+
+fn _bump_revision_for_prop(key: text):
+    for neutral in WIDGET_LAYOUT_NEUTRAL_PROPS:
+        if neutral == key:
+            _widget_store_revision = _widget_store_revision + 1
+            return
+    bump_widget_store_revision()
 
 fn parse_widget_kind(name: text) -> WidgetKind:
     return WidgetKind.from_wire(name)
@@ -434,13 +464,13 @@ fn set_internal_prop(node_id: text, key: text, value: text):
                     entry.props[pi] = new_prop
                     bucket[ni] = entry
                     _widget_prop_buckets[b] = bucket
-                    bump_widget_store_revision()
+                    _bump_revision_for_prop(key)
                     return
                 pi = pi + 1
             entry.props.push(new_prop)
             bucket[ni] = entry
             _widget_prop_buckets[b] = bucket
-            bump_widget_store_revision()
+            _bump_revision_for_prop(key)
             return
         ni = ni + 1
     if key == "ui_children":
