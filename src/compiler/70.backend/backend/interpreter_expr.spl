@@ -4,10 +4,11 @@ use compiler.backend.backend_types.{BackendError, Value, backend_value_option_v1
 # Split from interpreter.spl to bound the largest physical parser surface.
 
 use compiler.hir.hir.*
+use compiler.hir.hir_definitions.{hir_narrow_int_code}
 use compiler.hir.hir_types.{SymbolId}
 use compiler.common.diagnostics.span.{Span}
 use compiler.backend.backend_types.*
-use compiler.backend.env.{EvalContext}
+use compiler.backend.env.{EnvScope, EvalContext}
 use compiler.backend.interpreter.{
     InterpreterBackendImpl,
     interp_hir_expr_unsigned,
@@ -17,6 +18,7 @@ use compiler.backend.interpreter.{
     interp_enum_discriminant_raw
 }
 use compiler.backend.interpreter_calls.*
+use compiler.backend.interpreter_calls.{interp_wrap_narrow_result}
 use compiler.semantics.perf_facts.builtin_collection.{resolve_builtin_collection_operation}
 
 # `Enum.Unit` as the EnumLit arm would build it, for an enum the current module
@@ -50,8 +52,8 @@ fn interp_local_closure(name: text, ctx: EvalContext) -> bool:
     val slot = ctx.env.resolve_scope_index_peek(name)
     if slot < 0:
         return false
-    val scope: Dict<text, Value> = ctx.env.scopes[slot]
-    match scope[name]:
+    val scope: EnvScope = ctx.env.scopes[slot]
+    match scope.vars[name]:
         case Value.Closure(_): true
         case _: false
 
@@ -307,7 +309,7 @@ impl InterpreterBackendImpl:
                 val bo_res = self.eval_binop_values(bin_op_t, lv, rv, left_u, right_u, ctx, expr.span)
                 if tracing:
                     itrace("[EE] Binary eval_binop returned nil={bo_res == nil}")
-                bo_res
+                if expr.has_type_: interp_wrap_narrow_result(bo_res, hir_narrow_int_code(expr.type_)) else: bo_res
 
             case HirExprKind.Unary(op, operand):
                 if tracing:
@@ -330,7 +332,8 @@ impl InterpreterBackendImpl:
                         val v = match raw_u:
                             case Value.Ref(_, _): self.deref_value(raw_u, ctx)
                             case _: raw_u
-                        return self.eval_unaryop(op_t, v, expr.span)
+                        val un_res = self.eval_unaryop(op_t, v, expr.span)
+                        return if expr.has_type_: interp_wrap_narrow_result(un_res, hir_narrow_int_code(expr.type_)) else: un_res
 
             case HirExprKind.If(cond, then_, else_):
                 if tracing:

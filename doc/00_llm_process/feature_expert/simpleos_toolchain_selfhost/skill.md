@@ -210,6 +210,10 @@ target-native bootstrap; resume rows are Todo 834-836.
    (`RING3_RESUME_MAX_DEPTH = 4`) replacing the single-slot savepoint. **cr3-restore
    correctness is reasoning-only, unverified.** This is why AC-5 invokes `ld.lld`
    as a **direct absolute-path FS-exec**, never through the clang driver.
+   **(2026-12-22)** `_bare_exec_handle` now asks the program's permission record
+   (`spl_shim_file_kernel_path_authorize`), checks every program address, and is
+   switched off when the exec token ends. A new handler case must use
+   `_bare_authorize` for paths and `_bare_user_ok` for addresses.
 7. **Memory layout is load-bearing:** kernel links at 128 MB
    (`linker_128mb.ld`), `.bss` `[0x08000000, ~0x16400000)`; ring-3 link
    `0x40000000`; mmap `0x50000000`. Clang lanes need `QEMU_MEM=2G` or more.

@@ -7,6 +7,8 @@
 # - value_to_string
 
 use compiler.hir.hir.*
+use compiler.hir.hir_operators.{narrow_int_wrap}
+use compiler.hir.hir_definitions.{hir_narrow_int_code}
 use compiler.hir.hir_enum_discriminant_v1.{enum_semantic_checked_discriminant_v1}
 use compiler.hir.hir_types.{HirSymbol, HirModule, HirType, HirTypeKind, SymbolId, SymbolKind}
 use compiler.hir.binding_annotation_provenance.{hir_local_annotation_state}
@@ -1467,6 +1469,16 @@ pub fn interp_guest_tuple_len(value: Value) -> Result<Value, BackendError>:
         case Value.Tuple(items): Ok(Value.Int(items.len()))
         case Value.Array(items): Ok(Value.Int(items.len()))
         case _: Ok(Value.Int(-1))
+
+# `Value.Int` has no width, so a result that HIR typed narrow is wrapped here.
+# `code` is `hir_narrow_int_code` of that type; 0 leaves the value alone.
+@allow(primitive_api)
+pub fn interp_wrap_narrow_result(result: Result<Value, BackendError>, code: i64) -> Result<Value, BackendError>:
+    if code == 0:
+        return result
+    match result:
+        case Ok(Value.Int(v)): Ok(Value.Int(narrow_int_wrap(v, code)))
+        case _: result
 
 impl InterpreterBackendImpl:
     fn resolve_function_by_name(name: text, ctx: EvalContext) -> HirFunction?:
@@ -3283,7 +3295,7 @@ impl InterpreterBackendImpl:
                     return Ok(backend_value_option_v1(some_v))
                 Err(e)
 
-    fn apply_assign_op(op: HirAssignOp, left: Value, right: Value, span: Span, ctx: EvalContext) -> Result<Value, BackendError>:
+    fn apply_assign_op(op: HirAssignOp, left: Value, right: Value, target: HirExpr, span: Span, ctx: EvalContext) -> Result<Value, BackendError>:
         # Compound-assign operands arrive as bare Values with no static type, so
         # unsigned-ness is unknown here; pass signed (false/false) — matches the
         # pre-existing behavior. Mixed u64/float compound assignment is not part
@@ -3307,13 +3319,14 @@ impl InterpreterBackendImpl:
             if val bop = bin_op:
                 if val dunder_res = self.eval_binop_dunder(bop, left, right, ctx):
                     return dunder_res
-        match op:
+        val combined = match op:
             case HirAssignOp.Add: self.eval_binop(HirBinOp.Add, left, right, span, false, false)
             case HirAssignOp.Sub: self.eval_binop(HirBinOp.Sub, left, right, span, false, false)
             case HirAssignOp.Mul: self.eval_binop(HirBinOp.Mul, left, right, span, false, false)
             case HirAssignOp.Div: self.eval_binop(HirBinOp.Div, left, right, span, false, false)
             case HirAssignOp.Mod: self.eval_binop(HirBinOp.Mod, left, right, span, false, false)
             case _: Err(BackendError.not_implemented("assignment operator not implemented"))
+        if target.has_type_: interp_wrap_narrow_result(combined, hir_narrow_int_code(target.type_)) else: combined
 
     @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in try_call_builtin", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
     fn try_call_builtin(name: text, args: [Value]) -> Result<Value, BackendError>?:

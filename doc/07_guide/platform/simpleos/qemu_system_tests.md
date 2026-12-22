@@ -869,6 +869,7 @@ Run the following commands from the repository root with an AArch64-capable Clan
 | `sh scripts/check/check-simpleos-arm64-ram-fd.shs` | Access modes, shared file size, zero fill, descriptor width, seek limits, and unlinked files held open |
 | `sh scripts/check/check-simpleos-arm64-ram-fd.shs --open-flags-only` | Exclusive creation, truncation and append after seeking |
 | `sh scripts/check/check-simpleos-arm64-file-permission.shs` | Refused open, delete and rename; per-program descriptors, closed on exit. The permission owner is a stand-in; the real one is covered by `test/01_unit/os/kernel/abi/arm64_file_path_authorize_spec.spl` |
+| `sh scripts/check/check-simpleos-x86_64-bare-exec-file-permission.shs` | The same for the x86_64 bare-exec handlers, plus program-supplied addresses, a root file reached through a folder name, `/dev/urandom`, and a second program that must see none of the first one's files. The permission owner is a stand-in |
 | `sh scripts/check/check-simpleos-arm64-fat32-preopen.shs` | Bounded data write, failed flush and retry, whole-image comparison, grant cleanup and read-only reboot |
 | `sh scripts/check/check-simpleos-arm64-mmap-exhaustion.shs` | Physical and page-table exhaustion followed by a smaller successful allocation at the original address |
 

@@ -48,6 +48,8 @@ use compiler.mir.mir_data.*
 use compiler.mir._MirLoweringExpr.function_signature_owner.*
 use compiler.hir.hir_types.*
 use compiler.hir.hir_definitions.*
+use compiler.hir.hir_definitions.{hir_plain_int_literal}
+use compiler.hir.hir_operators.{narrow_int_result_code}
 use compiler.hir.hir_lowering.type_equality.{hir_types_equal}
 use compiler.common.diagnostics.span.{Span}
 use compiler.common.dependency.visibility.{Visibility}
@@ -230,6 +232,17 @@ fn mir_narrow_unsigned_integer_common_type(left: MirType, right: MirType) -> Mir
     if left.kind == MirTypeKind.U64 or right.kind == MirTypeKind.U64:
         return Some(MirType(kind: MirTypeKind.U64))
     Some(MirType.i64())
+
+# The `narrow_int_result_code` width code of a MIR type.
+fn mir_narrow_int_code(kind: MirTypeKind) -> i64:
+    match kind:
+        case MirTypeKind.I8: 8
+        case MirTypeKind.I16: 16
+        case MirTypeKind.I32: 32
+        case MirTypeKind.U8: -8
+        case MirTypeKind.U16: -16
+        case MirTypeKind.U32: -32
+        case _: 0
 
 fn hir_type_has_unresolved_type_param(ty: HirType) -> bool:
     """True when `ty` still carries a bare, uninstantiated `TypeParam`
@@ -9600,7 +9613,7 @@ impl MirLowering:
                 # CUDA kernels need it too: the PTX store check requires the
                 # value type to match the pointee (u32 + u32 stored to [u32]).
                 # Vulkan keeps its own u32 promotion below.
-                var same_unsigned_arithmetic = false
+                var same_narrow_arithmetic = false
                 if self.current_gpu_lowering_caps.preserves_narrow_unsigned_binops:
                     match op:
                         case Add | Sub | Mul | Pow:
@@ -9608,8 +9621,32 @@ impl MirLowering:
                                 case MirTypeKind.U8 | MirTypeKind.U16 | MirTypeKind.U32:
                                     if left_binop_type.kind == right_binop_type.kind:
                                         result_type = left_binop_type
-                                        same_unsigned_arithmetic = true
+                                        same_narrow_arithmetic = true
                                 case _: ()
+                        case _: ()
+                # Two operands of one narrow integer type (or one and a plain
+                # literal that fits) give that type. `+ - * **` are computed
+                # at that width and wrap; every other operator cannot leave
+                # the width except by `<<` and MIN / -1, so it is computed in
+                # 64 bits as before and narrowed after the operation.
+                # Bug: selfhosted_signed_narrow_int_no_wrap_2026-12-22
+                var narrow_result = 0
+                if not same_narrow_arithmetic and not self.current_gpu_lowering_caps.is_gpu_kernel and (left_narrow_int or right_narrow_int):
+                    if not self.is_runtime_value_local(left_binop.id) and not self.is_runtime_value_local(right_binop.id):
+                        narrow_result = narrow_int_result_code(op, mir_narrow_int_code(left_binop_type.kind), mir_narrow_int_code(right_binop_type.kind), hir_plain_int_literal(left.kind), hir_plain_int_literal(right.kind))
+                var narrow_result_type = MirType.i64()
+                if narrow_result != 0:
+                    val left_has_result_type = mir_narrow_int_code(left_binop_type.kind) == narrow_result
+                    narrow_result_type = if left_has_result_type: left_binop_type else: right_binop_type
+                    match op:
+                        case Add | Sub | Mul | Pow:
+                            if not left_has_result_type:
+                                left_binop = self.builder.emit_cast(mir_operand_copy(left_binop), narrow_result_type)
+                            elif mir_narrow_int_code(right_binop_type.kind) != narrow_result:
+                                right_binop = self.builder.emit_cast(mir_operand_copy(right_binop), narrow_result_type)
+                            result_type = narrow_result_type
+                            narrow_result = 0
+                            same_narrow_arithmetic = true
                         case _: ()
                 var result_f64 = false
                 match result_type.kind:
@@ -9684,7 +9721,7 @@ impl MirLowering:
                 val integer_numeric_op = match op:
                     case Add | Sub | Mul | Div | Mod | Pow | BitAnd | BitOr | BitXor | Shl | Shr | Eq | NotEq | Is | IsNot | Lt | LtEq | Gt | GtEq: true
                     case _: false
-                val integer_common_type = if integer_numeric_op and left_binop_type_known and right_binop_type_known and not same_unsigned_arithmetic and not self.current_gpu_lowering_caps.is_gpu_kernel and not self.is_runtime_value_local(left_binop.id) and not self.is_runtime_value_local(right_binop.id):
+                val integer_common_type = if integer_numeric_op and left_binop_type_known and right_binop_type_known and not same_narrow_arithmetic and not self.current_gpu_lowering_caps.is_gpu_kernel and not self.is_runtime_value_local(left_binop.id) and not self.is_runtime_value_local(right_binop.id):
                     mir_narrow_unsigned_integer_common_type(left_binop_type, right_binop_type)
                 else: None
                 if val widened_integer_type = integer_common_type:
@@ -9693,6 +9730,15 @@ impl MirLowering:
                     # comparisons; never truncate the signed peer to u8.
                     left_binop = self.builder.emit_cast(mir_operand_copy(left_binop), widened_integer_type)
                     right_binop = self.builder.emit_cast(mir_operand_copy(right_binop), widened_integer_type)
+                elif comparison and left_int and right_int and not self.current_gpu_lowering_caps.is_gpu_kernel:
+                    # Signed operands of different widths compare in 64 bits:
+                    # truncating the wider one lost its high bits. A U64 peer
+                    # of a signed value compares as i64 for the same reason.
+                    if left_binop_type.kind != right_binop_type.kind and (left_narrow_int or right_narrow_int):
+                        if left_binop_type.kind != MirTypeKind.I64:
+                            left_binop = self.builder.emit_cast(mir_operand_copy(left_binop), MirType.i64())
+                        if right_binop_type.kind != MirTypeKind.I64:
+                            right_binop = self.builder.emit_cast(mir_operand_copy(right_binop), MirType.i64())
                 elif comparison and left_narrow_int and right_i64:
                     right_binop = self.builder.emit_cast(mir_operand_copy(right_binop), left_binop_type)
                 elif comparison and left_i64 and right_narrow_int:
@@ -9714,7 +9760,9 @@ impl MirLowering:
                     case _: ()
                 if int_div_or_mod and not self.hir_kind_is_nonzero_int_literal_v1(right.kind):
                     self.emit_int_div_zero_trap_v1(right_binop, op == HirBinOp.Mod)
-                self.builder.emit_binop(mir_op, mir_operand_copy(left_binop), mir_operand_copy(right_binop), result_type)
+                val binop_result = self.builder.emit_binop(mir_op, mir_operand_copy(left_binop), mir_operand_copy(right_binop), result_type)
+                if narrow_result == 0: binop_result
+                else: self.builder.emit_cast(mir_operand_copy(binop_result), narrow_result_type)
 
 
     me payload_decode_failed(variant: text, span: Span):

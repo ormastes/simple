@@ -1,0 +1,97 @@
+# Remote cache quota: which writes the gateway accepts and which it refuses.
+# The byte rule is the driver cache's own (cache/gc/admission.spl): a tier is
+# full at max_bytes minus the 5 % reserve.
+# @cover src/app/cache_gateway/quota.spl
+# @cover src/compiler/80.driver/cache/gc/admission.spl
+
+use std.spec.*
+use std.common.types.{ByteSize}
+use std.nogc_sync_mut.io.disk_bound.{disk_bound_parse_byte_cap_v1}
+use compiler.driver.cache.metadata.cache_limits.{CacheLimits, cache_limits_default}
+use compiler.driver.cache.gc.admission.{admission_check_bytes}
+use app.cache_gateway.quota.{
+    GatewayQuota, gateway_quota_admit, gateway_quota_default, gateway_quota_expiry_for,
+    gateway_quota_record, gateway_quota_used
+}
+
+val I64_MAX: i64 = 9223372036854775807
+
+# main 1000 bytes (full at 950), branch 100, cas 100; plenty of disk.
+fn quota_with_main_used(used: i64) -> GatewayQuota:
+    gateway_quota_record(gateway_quota_default(1000, 100, 100, 1000000, 2000000), "main", used, 0)
+
+fn quota_with_main_max(max_bytes: i64) -> GatewayQuota:
+    gateway_quota_default(max_bytes, 100, 100, 1000000, 2000000)
+
+describe "remote cache quota admission":
+    it "accepts a write that fits":
+        val d = gateway_quota_admit(quota_with_main_used(0), "main", 100, 0)
+        expect(d.accepted).to_equal(true)
+        expect(d.run_gc).to_equal(false)
+
+    it "accepts a write that ends exactly at the quota and refuses one byte more":
+        val at = gateway_quota_admit(quota_with_main_used(900), "main", 50, 0)
+        expect(at.accepted).to_equal(true)
+        val over = gateway_quota_admit(quota_with_main_used(900), "main", 51, 0)
+        expect(over.accepted).to_equal(false)
+        expect(over.reason).to_contain("under_min_free_reserve")
+
+    it "asks for a GC from the high watermark on":
+        expect(gateway_quota_admit(quota_with_main_used(800), "main", 99, 0).run_gc).to_equal(false)
+        val d = gateway_quota_admit(quota_with_main_used(800), "main", 100, 0)
+        expect(d.accepted).to_equal(true)
+        expect(d.run_gc).to_equal(true)
+        expect(d.quota.gc_requested).to_equal(true)
+
+    it "refuses a write over the hard limit and asks for a GC":
+        val d = gateway_quota_admit(quota_with_main_used(0), "main", 100000, 0)
+        expect(d.accepted).to_equal(false)
+        expect(d.run_gc).to_equal(true)
+        expect(d.reason).to_contain("over_hard_limit")
+
+    it "counts each tier against its own budget":
+        val q = gateway_quota_record(quota_with_main_used(0), "branch", 95, 0)
+        expect(gateway_quota_admit(q, "branch", 1, 0).accepted).to_equal(false)
+        expect(gateway_quota_admit(q, "main", 1, 0).accepted).to_equal(true)
+
+    it "refuses a write larger than the free disk space":
+        val q = gateway_quota_default(1000, 100, 100, 50, 2000)
+        expect(gateway_quota_admit(q, "main", 50, 0).accepted).to_equal(true)
+        expect(gateway_quota_admit(q, "main", 51, 0).accepted).to_equal(false)
+
+    it "refuses every write when the limit is unreadable, missing or negative":
+        for limit in [disk_bound_parse_byte_cap_v1("lots"), disk_bound_parse_byte_cap_v1(""),
+                      disk_bound_parse_byte_cap_v1("99999999999999999999"), 0, -5]:
+            val d = gateway_quota_admit(quota_with_main_max(limit), "main", 0, 0)
+            expect(d.accepted).to_equal(false)
+            expect(d.run_gc).to_equal(false)
+            expect(d.reason).to_contain("missing or invalid")
+        expect(gateway_quota_admit(quota_with_main_max(1000), "nonexistent", 1, 0).accepted).to_equal(false)
+
+    it "refuses a negative size":
+        val d = gateway_quota_admit(quota_with_main_used(0), "main", -1, 0)
+        expect(d.accepted).to_equal(false)
+        expect(d.reason).to_contain("invalid_size")
+
+    it "refuses a size whose sum with the used bytes overflows":
+        val d = gateway_quota_admit(quota_with_main_used(900), "main", I64_MAX, 0)
+        expect(d.accepted).to_equal(false)
+        expect(admission_check_bytes(ByteSize(value: 900), cache_limits_default(), ByteSize(value: I64_MAX)).reason).to_equal("over_hard_limit")
+
+    it "keeps a tier full when recorded bytes overflow or are negative":
+        val q = gateway_quota_record(quota_with_main_used(900), "main", I64_MAX, 0)
+        expect(gateway_quota_used(q, "main")).to_equal(I64_MAX)
+        expect(gateway_quota_admit(q, "main", 1, 0).accepted).to_equal(false)
+        expect(gateway_quota_used(quota_with_main_used(-7), "main")).to_equal(I64_MAX)
+
+    it "refuses limits with ratios out of range":
+        val l = cache_limits_default()
+        val no_reserve = CacheLimits(max_bytes: 1000, high_watermark: l.high_watermark,
+            low_watermark: l.low_watermark, min_free_ratio: -1.0, hard_limit_ratio: l.hard_limit_ratio,
+            tmp_hours: l.tmp_hours, quarantine_days: l.quarantine_days)
+        expect(admission_check_bytes(ByteSize(value: 0), no_reserve, ByteSize(value: 1)).reason).to_equal("invalid_limits")
+
+    it "expires branch entries after seven days and main entries never":
+        val q = quota_with_main_used(0)
+        expect(gateway_quota_expiry_for(q, "branch", 1000)).to_equal(1000 + 7 * 86400)
+        expect(gateway_quota_expiry_for(q, "main", 1000)).to_equal(0)
