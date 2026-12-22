@@ -22,5 +22,14 @@ paths; these cases remain. Files are under `src/os/kernel/fs/`.
    calls that function yet, so after one failed replacement the volume accepts
    no changes until it is mounted again.
 
+5. **Power cut between the two FAT copies.** Every FAT change writes the first
+   copy, then the second. After a cut in between, the copies disagree. The
+   driver then refuses to follow that chain (`_read_fat_entry`), so the file or
+   directory cannot be read, and a later allocation that meets the entry fails
+   too. No data is lost: copying the first FAT over the second repairs it, as
+   `fat32_faults_spec.spl` shows. Nothing in SimpleOS does that repair yet. A
+   mount could do it, but it must not hide a copy that is damaged for another
+   reason.
+
 A failed delete can also leave clusters that no file uses. That wastes space
 and loses no data.
