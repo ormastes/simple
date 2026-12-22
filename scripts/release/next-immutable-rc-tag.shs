@@ -37,13 +37,29 @@ select_tag() {
             ;;
     esac
 
+    _nl='
+'
+    _cr=$(printf '\r')
+    case "$_base" in
+        *"$_nl"*|*"$_cr"*)
+            echo "next-immutable-rc-tag: invalid base version (contains newline or CR)" >&2
+            return 2
+            ;;
+    esac
+    case "$_requested" in
+        *"$_nl"*|*"$_cr"*)
+            echo "next-immutable-rc-tag: invalid requested tag (contains newline or CR)" >&2
+            return 2
+            ;;
+    esac
+
     if ! printf '%s\n' "$_base" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
         echo "next-immutable-rc-tag: invalid base version '$_base' (expected X.Y.Z)" >&2
         return 2
     fi
 
     _base_dots=$(printf '%s\n' "$_base" | sed 's/\./\\./g')
-    _highest=$(tr -d '\r' | sed -n "s/^${_prefix}-${_base_dots}-rc\\.\\([1-9][0-9]*\\)$/\\1/p" | sort -n | tail -n 1 || true)
+    _highest=$(tr -d '\r' | sed -n "s/^${_prefix}-${_base_dots}-rc\\.\\([1-9][0-9]*\\)$/\\1/p" | awk 'length($0) <= 9' | sort -n | tail -n 1)
     if [ -z "$_highest" ]; then
         _highest=0
     fi
@@ -63,12 +79,12 @@ select_tag() {
     fi
 
     if [ "$_allow_compiler_v" -eq 1 ] && \
-       printf '%s\n' "$_requested" | grep -Eq '^compiler-v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[1-9][0-9]*)?$'; then
+       printf '%s\n' "$_requested" | grep -Eq '^compiler-v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[1-9][0-9]{0,8})?$'; then
         printf '%s\n' "$_requested"
         return 0
     fi
 
-    if printf '%s\n' "$_requested" | grep -Eq "^${_prefix}-${_base_dots}-rc\\.[1-9][0-9]*$"; then
+    if printf '%s\n' "$_requested" | grep -Eq "^${_prefix}-${_base_dots}-rc\\.[1-9][0-9]{0,8}$"; then
         _req_num=$(printf '%s\n' "$_requested" | sed -n "s/^${_prefix}-${_base_dots}-rc\\.\\([1-9][0-9]*\\)$/\\1/p")
         if [ -n "$_req_num" ] && [ "$_req_num" -ge "$_next_num" ]; then
             printf '%s\n' "$_requested"
@@ -90,10 +106,17 @@ run_selftest() {
         _expected=$2
         _input=$3
         shift 3
-        _actual=$(printf '%s' "$_input" | select_tag "$@") || {
-            echo "FAIL [$_label]: command failed unexpectedly" >&2
-            exit 1
-        }
+        if [ -n "$_input" ]; then
+            _actual=$(printf '%s\n' "$_input" | select_tag "$@") || {
+                echo "FAIL [$_label]: command failed unexpectedly" >&2
+                exit 1
+            }
+        else
+            _actual=$(select_tag "$@" </dev/null) || {
+                echo "FAIL [$_label]: command failed unexpectedly" >&2
+                exit 1
+            }
+        fi
         if [ "$_actual" != "$_expected" ]; then
             echo "FAIL [$_label]: expected '$_expected', got '$_actual'" >&2
             exit 1
@@ -104,20 +127,27 @@ run_selftest() {
         _label=$1
         _input=$2
         shift 2
-        if printf '%s' "$_input" | select_tag "$@" >/dev/null 2>&1; then
-            echo "FAIL [$_label]: expected failure, got success" >&2
-            exit 1
+        if [ -n "$_input" ]; then
+            if printf '%s\n' "$_input" | select_tag "$@" >/dev/null 2>&1; then
+                echo "FAIL [$_label]: expected failure, got success" >&2
+                exit 1
+            fi
+        else
+            if select_tag "$@" </dev/null >/dev/null 2>&1; then
+                echo "FAIL [$_label]: expected failure, got success" >&2
+                exit 1
+            fi
         fi
     }
 
     # 1. empty stdin + rc 1.0.0 -> rc-1.0.0-rc.78
     _expect_eq "empty-rc-1.0.0" "rc-1.0.0-rc.78" "" "rc" "1.0.0" "" 0
     # 2. stdin rc-1.0.0-rc.10 -> rc-1.0.0-rc.78
-    _expect_eq "below-floor-rc-1.0.0" "rc-1.0.0-rc.78" "$(printf 'rc-1.0.0-rc.10\n')" "rc" "1.0.0" "" 0
+    _expect_eq "below-floor-rc-1.0.0" "rc-1.0.0-rc.78" "rc-1.0.0-rc.10" "rc" "1.0.0" "" 0
     # 3. stdin rc-1.0.0-rc.78 / rc-1.0.0-rc.79 -> rc-1.0.0-rc.80
-    _expect_eq "above-floor-rc-1.0.0" "rc-1.0.0-rc.80" "$(printf 'rc-1.0.0-rc.78\nrc-1.0.0-rc.79\n')" "rc" "1.0.0" "" 0
+    _expect_eq "above-floor-rc-1.0.0" "rc-1.0.0-rc.80" "$(printf 'rc-1.0.0-rc.78\nrc-1.0.0-rc.79')" "rc" "1.0.0" "" 0
     # 4. numeric sort: rc-1.0.0-rc.9 / rc-1.0.0-rc.100 -> rc-1.0.0-rc.101
-    _expect_eq "numeric-sort" "rc-1.0.0-rc.101" "$(printf 'rc-1.0.0-rc.9\nrc-1.0.0-rc.100\n')" "rc" "1.0.0" "" 0
+    _expect_eq "numeric-sort" "rc-1.0.0-rc.101" "$(printf 'rc-1.0.0-rc.9\nrc-1.0.0-rc.100')" "rc" "1.0.0" "" 0
     # 5. empty stdin + rc 1.0.1 -> rc-1.0.1-rc.1
     _expect_eq "empty-rc-1.0.1" "rc-1.0.1-rc.1" "" "rc" "1.0.1" "" 0
     # 6. empty stdin + sdk 1.0.0 -> sdk-1.0.0-rc.1
@@ -133,8 +163,16 @@ run_selftest() {
     # 11. --requested compiler-v1.0.0-rc.1 -> pass with --allow-compiler-v, fail without
     _expect_eq "req-compiler-v-allowed" "compiler-v1.0.0-rc.1" "" "rc" "1.0.0" "compiler-v1.0.0-rc.1" 1
     _expect_fail "req-compiler-v-denied" "" "rc" "1.0.0" "compiler-v1.0.0-rc.1" 0
+    # 12. multiline / CR injection rejections
+    _expect_fail "req-multiline-rc" "" "rc" "1.0.0" "$(printf 'rc-1.0.0-rc.80\nversion=injected')" 0
+    _expect_fail "req-multiline-compiler-v" "" "rc" "1.0.0" "$(printf 'compiler-v1.0.0-rc.1\nversion=injected')" 1
+    _expect_fail "base-multiline" "" "rc" "$(printf '1.0.0\nevil')" "" 0
+    _expect_fail "req-cr" "" "rc" "1.0.0" "$(printf 'rc-1.0.0-rc.80\r')" 0
+    # 13. >9-digit RC number rejection and stdin overflow guard
+    _expect_fail "req-too-many-digits" "" "rc" "1.0.0" "rc-1.0.0-rc.1000000000" 0
+    _expect_eq "stdin-overflow-ignored" "rc-1.0.0-rc.78" "rc-1.0.0-rc.999999999999999999999" "rc" "1.0.0" "" 0
 
-    echo "next-immutable-rc-tag: PASS (12 assertions)"
+    echo "next-immutable-rc-tag: PASS (18 assertions)"
 }
 
 prefix=""
