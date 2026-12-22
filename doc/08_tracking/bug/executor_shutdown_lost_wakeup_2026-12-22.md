@@ -1,6 +1,6 @@
 # Executor shutdown can hang forever
 
-Status: verification_pending (P2), fixed in `4ccd3c9e2598aab24da04a4d822185a6b9dfc71b`. Linux aarch64, 2026-12-22.
+Status: closed (P2), fixed in `4ccd3c9e2598aab24da04a4d822185a6b9dfc71b`. Linux aarch64, 2026-12-22.
 
 `FutureExecutor::shutdown` set its flag and called `notify_all` without the queue lock. A
 worker that had read the flag as false but was not waiting yet missed the wakeup, waited
@@ -32,3 +32,12 @@ join that worker itself, as before.
   lock before joining them. Fixed the same way; compiled, but no test forces that path.
 - `src/runtime/platform/async_macos.c` sets the flag before it takes the lock and broadcasts
   under it. No wakeup is lost, but the flag is written without the lock. Not changed.
+
+## Closure
+
+Closed `fixed` on 2026-12-22 (Wave 3 Lane 15, `source_sha=74429d68da761606c3f342959f78ca95ace33d47`, PR `#19667`):
+
+- `cargo test -p simple-runtime --lib -- executor linux_seccomp_filter_applies_to_existing_threads`: 59/59 PASS (incl. `shutdown_wakes_a_worker_that_is_about_to_wait`).
+- `test/01_unit/lib/nogc_async_mut/isolated_thread_barrier_spec.spl`: 3/3 PASS.
+- `test/01_unit/runtime/executor_shutdown_lost_wakeup_prevention_spec.spl`: 2/2 PASS.
+- Evidence: `doc/08_tracking/evidence/vp_close_wave3_lane15_2026-12-22.md`.

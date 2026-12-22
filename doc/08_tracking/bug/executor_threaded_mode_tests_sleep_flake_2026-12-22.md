@@ -1,6 +1,6 @@
 # Executor threaded-mode tests depend on timing
 
-Status: verification_pending (P3), fixed in `db605a07ef7cfac494ee627271642f8656f4ea06`. This row covers the
+Status: closed (P3), fixed in `db605a07ef7cfac494ee627271642f8656f4ea06`. This row covers the
 fixed waits in the tests. The faster tests exposed a real hang in the executor:
 [executor_shutdown_lost_wakeup_2026-12-22](executor_shutdown_lost_wakeup_2026-12-22.md).
 
@@ -20,3 +20,12 @@ After: 0 failures in 400 runs of the executor and thread tests at 16 threads her
 hang in 200 in review. With the shutdown fix as well: 0 failures in 400.
 
 Results were measured on the commit before the rebase, with an identical patch.
+
+## Closure
+
+Closed `fixed` on 2026-12-22 (Wave 3 Lane 15, `source_sha=74429d68da761606c3f342959f78ca95ace33d47`, PR `#19667`):
+
+- `cargo test -p simple-runtime --lib -- executor linux_seccomp_filter_applies_to_existing_threads`: 59/59 PASS (incl. `test_threaded_mode`, `test_threaded_mode_current_task_id`, `test_worker_survives_panicking_task`).
+- `test/01_unit/lib/nogc_async_mut/isolated_thread_spawn_barrier_spec.spl`: 2/2 PASS.
+- `test/01_unit/runtime/executor_threaded_mode_channel_sync_prevention_spec.spl`: 2/2 PASS.
+- Evidence: `doc/08_tracking/evidence/vp_close_wave3_lane15_2026-12-22.md`.

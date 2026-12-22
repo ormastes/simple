@@ -1,6 +1,6 @@
 # An integer in the closure slot is jumped to
 
-Status: both owners fixed, verification pending (P3). Linux aarch64, 2026-12-22.
+Status: closed (fixed in both owners; verified 2026-12-22 in Wave 3 Lane 15). Linux aarch64, 2026-12-22.
 
 `rt_thread_spawn_isolated_with_args(1000003 << 3, 8, 8)` kills the process with
 SIGBUS (signal 7). Both owners do it: `spl_worker_callable`
@@ -95,3 +95,13 @@ but not run. The Darwin branch was only read, there is no SDK here; on
 arm64e a signed code pointer would probably be refused, because only the top byte is
 stripped before the lookup. FreeBSD was
 syntax-checked. No x86_64 Linux or board run.
+
+## Closure
+
+Closed `fixed` on 2026-12-22 (Wave 3 Lane 15, `source_sha=74429d68da761606c3f342959f78ca95ace33d47`, PR `#19667`):
+
+- `cargo test -p simple-runtime --lib -- executor linux_seccomp_filter_applies_to_existing_threads`: 59/59 PASS (`rc=0`).
+- `sh scripts/check/check-rt-thread-owner-contract.shs`: PASS (`closure slot: checked=52 failed=0`, `rt_thread_raw_worker_arg_selfcheck: ok seeds=1..4 checked=4983 failed=0`).
+- `test/01_unit/lib/nogc_async_mut/isolated_thread_spawn_barrier_spec.spl`: 2/2 PASS.
+- `test/01_unit/runtime/isolated_thread_closure_slot_guard_prevention_spec.spl`: 2/2 PASS.
+- Evidence: `doc/08_tracking/evidence/vp_close_wave3_lane15_2026-12-22.md`.
