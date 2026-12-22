@@ -23,7 +23,7 @@ let themesRoot = themesRepo;
 const out = path.join(path.resolve(arg("out", "C:/dev/wt/theme-gallery-out")), "compare");
 const electron = process.env.ELECTRON_BIN || path.join(repo, "tools/electron-shell/node_modules/electron/dist/electron.exe");
 const only = arg("only", "");
-const passes = arg("passes", "stills,contrast,states,keys,reduced,motion,frames,montage").split(",");
+const passes = arg("passes", "stills,contrast,states,keys,reduced,motion,motiondrop,frames,montage").split(",");
 const runs = Number(arg("runs", "3"));
 const posix = p => p.replace(/\\/g, "/");
 const nm = path.join(refs, "node_modules");
@@ -292,6 +292,8 @@ const display = () => {
   return { display: state, idleSeconds: Number(idle) };
 };
 const loads = [];
+// A second part of the same run keeps the load records of the first.
+try { loads.push(...(JSON.parse(fs.readFileSync(path.join(out, "meta.json"), "utf8")).loads || [])); } catch {}
 function recordLoad(pass) {
   const load = { pass, ...display(), ...hostLoad() };
   loads.push(load);
@@ -333,19 +335,24 @@ function electronRun(env, flags) {
   const targets = arg("targets", "");
   if (targets) base.THEME_COMPARE_TARGETS = targets;
   const onePass = pass => { recordLoad(pass); console.log(pass, "exit", electronRun({ ...base, THEME_COMPARE_PASS: pass }, [])); };
+  const redo = arg("redo", "");
   if (passes.includes("frames")) {
     // Three runs per setting, column order rotated, throttled (vsync) and unthrottled.
     for (let r = 0; r < runs; r++) {
       for (const [tag, flags] of [["vsync", []], ["unthrottled", ["--disable-frame-rate-limit", "--disable-gpu-vsync"]]]) {
-        recordLoad(`frames ${tag} ${r}`);
+        // --redo vsync-0,unthrottled-2 measures those rounds again and replaces their values.
+        if (redo && !redo.split(",").includes(`${tag}-${r}`)) continue;
+        recordLoad(`frames ${tag} ${r}${redo ? " (repeat, replaces the first)" : ""}`);
         console.log("frames", tag, r, "exit", electronRun({ ...base, THEME_COMPARE_PASS: "frames", THEME_COMPARE_RUN: `${tag}-${r}`, THEME_COMPARE_ROTATE: String(Math.round(r * cfg.columns.length / runs)) }, flags));
       }
     }
   }
-  if (passes.includes("motion")) onePass("motiondrop");
+  if (passes.includes("motiondrop")) onePass("motiondrop");
+  // Load and display state once more, after the last load-sensitive pass.
+  if (passes.includes("frames") || passes.includes("motiondrop")) recordLoad("end of timing");
   console.log("load-sensitive passes ended", new Date().toTimeString().slice(0, 8));
   if (passes.includes("motion")) onePass("motion");
-  for (const pass of passes.filter(p => !["frames", "motion", "montage"].includes(p))) onePass(pass);
+  for (const pass of passes.filter(p => !["frames", "motion", "motiondrop", "montage"].includes(p))) onePass(pass);
   fs.writeFileSync(cfgFile, JSON.stringify({ ...cfg, columns: all }, null, 1));
   if (passes.includes("montage")) console.log("montage exit", electronRun({ ...base, THEME_COMPARE_PASS: "montage" }, []));
   require("./theme_compare_sheet.js").write(out);
