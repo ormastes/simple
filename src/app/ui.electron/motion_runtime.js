@@ -164,7 +164,7 @@
         if (!Number.isFinite(t)) return { value: to, velocity: 0, done: true };
         const duration = spec.duration;
         if (!v0) {
-            if (t >= duration) return { value: to, velocity: 0, done: true };
+            if (t >= duration || from === to) return { value: to, velocity: 0, done: true };
             const p = Math.max(0, t) / duration;
             return {
                 value: from + (to - from) * curveAt(spec.curve, p),
@@ -182,7 +182,9 @@
             config = { stiffness: omega * omega, damping: 2 * omega, mass: 1 };
             const y0 = from - to;
             const limit = omega * Math.abs(y0);
-            if (y0 > 0) velocity = Math.max(velocity, -limit); else velocity = Math.min(velocity, limit);
+            // On the target already, any entry speed would overshoot (limit is 0).
+            if (y0 >= 0) velocity = Math.max(velocity, -limit);
+            if (y0 <= 0) velocity = Math.min(velocity, limit);
         }
         const s = springAt(config, from, to, velocity, Math.max(0, t) / 1000);
         const settled = s.done || t >= duration * 3 || (Math.abs(s.value - to) < 0.05 && Math.abs(s.velocity) < 2);
@@ -326,6 +328,19 @@
         return Math.min(Math.max(index, 1) - 1, 10) * (family === 'glass' ? 16 : 24);
     }
 
+    // Keyframe for the tracks of an effect that map to CSS on the element itself.
+    // `base` is the transform the theme already gives the element.
+    function drivenKeyframe(values, base) {
+        const frame = {};
+        if ('opacity' in values) frame.opacity = values.opacity;
+        const parts = [];
+        if ('translateY' in values) parts.push(`translateY(${values.translateY}px)`);
+        if ('translateYPercent' in values) parts.push(`translateY(${values.translateYPercent}%)`);
+        if ('scale' in values) parts.push(`scale(${values.scale})`);
+        if (parts.length) frame.transform = (base ? [base, ...parts] : parts).join(' ');
+        return frame;
+    }
+
     function createMotionRuntime(env) {
         const effects = { 'tab-pill-slide': tabPillSlide, 'toast-timer': toastTimer };
         const active = [];
@@ -348,11 +363,39 @@
         const fx = () => (rootAttr('data-wm-fx') === 'full' ? 'full' : 'parity');
         const animations = () => (env.document && env.document.getAnimations ? env.document.getAnimations() : []);
 
+        // Value of an item at t ms: { style, done, carry? }.
+        function frameAt(item, t) {
+            if (!item.holder) return effects[item.name](item.state, t);
+            const effect = api.effectAt(item.name, t);
+            // The root switched to a family without this effect: nothing to draw.
+            if (!effect) return { style: {}, done: true };
+            return { style: drivenKeyframe(effect.values, item.state.base), done: effect.done, carry: effect.values };
+        }
+
+        // The only place that writes values: a frame tick, start() and seek() all
+        // evaluate the effect at their own t, so none of them can show a sample
+        // taken at another time.
         function paint(item, t) {
-            const frame = effects[item.name](item.state, t);
-            Object.assign(item.target.style, frame.style);
-            item.carry = frame.carry || null;
+            const frame = frameAt(item, t);
+            if (item.holder) {
+                const text = JSON.stringify(frame.style);
+                if (item.shown !== text) item.holder.effect.setKeyframes([frame.style, frame.style]);
+                item.shown = text;
+            } else {
+                Object.assign(item.target.style, frame.style);
+            }
             return frame.done;
+        }
+
+        function dropDisconnected() {
+            for (let i = active.length - 1; i >= 0; i--) if (active[i].target.isConnected === false) active.splice(i, 1);
+        }
+
+        function remove(match) {
+            const at = active.findIndex(match);
+            if (at < 0) return;
+            const [item] = active.splice(at, 1);
+            if (item.holder) item.holder.cancel();
         }
 
         function schedule() {
@@ -365,11 +408,12 @@
             scheduled = false;
             if (frozenAt !== null) return;
             const now = env.now();
+            dropDisconnected();
             for (let i = active.length - 1; i >= 0; i--) {
                 const item = active[i];
-                if (item.target.isConnected === false || paint(item, now - item.startedAt)) {
-                    active.splice(i, 1);
-                }
+                if (item.done || !paint(item, now - item.startedAt)) continue;
+                // A driven effect stays listed so that it can be sought after its end.
+                if (item.holder) item.done = true; else active.splice(i, 1);
             }
             schedule();
         }
@@ -392,26 +436,44 @@
             // for a retarget that must not lose momentum. null when at rest.
             current(name, target) {
                 const item = active.find(it => it.name === name && it.target === target);
-                if (!item) return null;
+                if (!item || (item.done && frozenAt === null)) return null;
                 const t = frozenAt === null ? env.now() - item.startedAt : frozenAt;
-                return effects[name](item.state, t).carry || null;
+                return frameAt(item, t).carry || null;
             },
             // Starts (or retargets) effect `name` on `target`.
             start(name, target, state) {
-                const old = active.findIndex(item => item.name === name && item.target === target);
-                if (old >= 0) active.splice(old, 1);
+                dropDisconnected();
+                remove(item => item.name === name && item.target === target);
                 const item = { name, target, state, startedAt: env.now() };
                 if (reduced()) {
                     paint(item, Infinity);
                     return;
                 }
+                // Done at once (start and target are the same): nothing is in motion.
+                if (paint(item, frozenAt === null ? 0 : frozenAt) && frozenAt === null) return;
                 active.push(item);
-                paint(item, frozenAt === null ? 0 : frozenAt);
                 schedule();
+            },
+            // Plays table effect `name` on `target` (driven mode), one at a time per
+            // element. A paused animation holds the current value, because a render
+            // rewrites the inline style of server nodes. It has no timing of its own:
+            // paint() replaces its keyframes, so its currentTime never matters.
+            play(name, target, base) {
+                if (!target.animate || !api.effectAt(name, 0)) return false;
+                dropDisconnected();
+                remove(item => item.holder && item.target === target);
+                const holder = target.animate([{}, {}], { duration: 1, fill: 'both' });
+                holder.pause();
+                const item = { name, target, state: { base: base || '' }, startedAt: env.now(), holder };
+                active.push(item);
+                item.done = paint(item, frozenAt === null ? 0 : frozenAt) && frozenAt === null;
+                schedule();
+                return true;
             },
             // Freezes every effect and document animation at local time ms.
             seek(ms) {
                 frozenAt = Number(ms) || 0;
+                dropDisconnected();
                 for (const animation of animations()) {
                     if (!stateBeforeSeek.has(animation)) stateBeforeSeek.set(animation, animation.playState);
                     animation.pause();
@@ -422,7 +484,9 @@
             resume() {
                 if (frozenAt === null) return;
                 const now = env.now();
-                for (const item of active) item.startedAt = now - frozenAt;
+                for (const item of active) {
+                    if (item.done) paint(item, Infinity); else item.startedAt = now - frozenAt;
+                }
                 frozenAt = null;
                 for (const [animation, state] of stateBeforeSeek) {
                     if (state === 'paused' || state === 'idle') continue;
@@ -449,6 +513,33 @@
     const PILL_STRIPS = '.widget-tabs,.widget-tab-bar,.widget-segmented-control,.widget-selection-pill,.widget-workspace-tabs';
     const PILL_ACTIVE = ':scope>.tab-item.active,:scope>.tab-bar-item-active,:scope>.segment-item.active,:scope>.pill-item.active,:scope>.ws-tab.active';
 
+    // Calls onResize(owner) when `owner` or one of its children changes size, for
+    // layout changes that come without a render. The observer goes with its owner:
+    // removing a visible element is itself reported as a size change; one that was
+    // hidden reports nothing and goes with the next render (prune).
+    function watchSizes(win, onResize) {
+        const watched = new Map(); // owner -> { elements, observer }
+        const drop = owner => {
+            if (!watched.has(owner)) return;
+            watched.get(owner).observer.disconnect();
+            watched.delete(owner);
+        };
+        return {
+            drop,
+            prune() { for (const owner of [...watched.keys()]) if (!owner.isConnected) drop(owner); },
+            watch(owner) {
+                if (!win.ResizeObserver) return;
+                const elements = [owner, ...owner.children].filter(el => el === owner || !el.hasAttribute('data-simple-owned'));
+                const old = watched.get(owner);
+                if (old && old.elements.length === elements.length && old.elements.every((el, i) => el === elements[i])) return;
+                drop(owner);
+                const observer = new win.ResizeObserver(() => { if (owner.isConnected) onResize(owner); else drop(owner); });
+                watched.set(owner, { elements, observer });
+                for (const el of elements) observer.observe(el);
+            }
+        };
+    }
+
     // The pill has no look of its own: it is only created where the theme sets
     // --simple-tab-pill-background on the strip, and the family file styles it.
     function bindTabPills(runtime, win) {
@@ -458,39 +549,48 @@
         style.textContent = `:where(${PILL_STRIPS}):where(:has(>.simple-tab-pill)){position:relative;isolation:isolate}`
             + '.simple-tab-pill{position:absolute;left:0;z-index:-1;pointer-events:none;border-radius:inherit;background-color:var(--simple-tab-pill-background)}';
         doc.head.appendChild(style);
-        win.addEventListener('simple-render', () => {
-            for (const strip of doc.querySelectorAll(PILL_STRIPS)) {
-                let pill = strip.querySelector(':scope>.simple-tab-pill');
-                const tab = strip.querySelector(PILL_ACTIVE);
-                const enabled = win.getComputedStyle(strip).getPropertyValue('--simple-tab-pill-background').trim();
-                if (!tab || !enabled) {
-                    if (pill) pill.remove();
-                    strip.removeAttribute('data-ui-pill');
-                    continue;
-                }
-                const fresh = !pill;
-                if (fresh) {
-                    pill = doc.createElement('span');
-                    pill.className = 'simple-tab-pill';
-                    pill.setAttribute('data-simple-owned', '');
-                    strip.prepend(pill);
-                }
-                // The render rewrote the strip's attributes: mark it again.
-                strip.setAttribute('data-ui-pill', 'on');
-                pill.style.top = `${tab.offsetTop}px`;
-                pill.style.height = `${tab.offsetHeight}px`;
-                const toL = tab.offsetLeft;
-                const toR = tab.offsetLeft + tab.offsetWidth;
-                const last = pill.__simpleTarget;
-                if (last && last.l === toL && last.r === toR) continue;
-                // Retarget from where the pill is right now, keeping its speed.
-                const moving = fresh ? null : runtime.current('tab-pill-slide', pill);
-                const from = moving || (last ? { l: last.l, r: last.r, vL: 0, vR: 0 } : { l: toL, r: toR, vL: 0, vR: 0 });
-                pill.__simpleTarget = { l: toL, r: toR };
-                runtime.start('tab-pill-slide', pill, {
-                    fromL: from.l, fromR: from.r, toL, toR, vL: from.vL, vR: from.vR, family: runtime.family
-                });
+        // resized: the layout moved, not the selection. A pill at rest jumps with it.
+        const place = (strip, resized) => {
+            let pill = strip.querySelector(':scope>.simple-tab-pill');
+            const tab = strip.querySelector(PILL_ACTIVE);
+            const enabled = win.getComputedStyle(strip).getPropertyValue('--simple-tab-pill-background').trim();
+            if (!tab || !enabled) {
+                if (pill) pill.remove();
+                strip.removeAttribute('data-ui-pill');
+                sizes.drop(strip);
+                return;
             }
+            // Hidden: there is no geometry, and showing it is a resize again.
+            if (resized && !strip.offsetWidth) return;
+            const fresh = !pill;
+            if (fresh) {
+                pill = doc.createElement('span');
+                pill.className = 'simple-tab-pill';
+                pill.setAttribute('data-simple-owned', '');
+                strip.prepend(pill);
+            }
+            // The render rewrote the strip's attributes: mark it again.
+            strip.setAttribute('data-ui-pill', 'on');
+            pill.style.top = `${tab.offsetTop}px`;
+            pill.style.height = `${tab.offsetHeight}px`;
+            sizes.watch(strip);
+            const toL = tab.offsetLeft;
+            const toR = tab.offsetLeft + tab.offsetWidth;
+            const last = pill.__simpleTarget;
+            if (last && last.l === toL && last.r === toR) return;
+            // Retarget from where the pill is right now, keeping its speed.
+            const moving = fresh ? null : runtime.current('tab-pill-slide', pill);
+            const rest = last && !resized ? last : { l: toL, r: toR };
+            const from = moving || { l: rest.l, r: rest.r, vL: 0, vR: 0 };
+            pill.__simpleTarget = { l: toL, r: toR };
+            runtime.start('tab-pill-slide', pill, {
+                fromL: from.l, fromR: from.r, toL, toR, vL: from.vL, vR: from.vR, family: runtime.family
+            });
+        };
+        const sizes = watchSizes(win, strip => place(strip, true));
+        win.addEventListener('simple-render', () => {
+            sizes.prune();
+            for (const strip of doc.querySelectorAll(PILL_STRIPS)) place(strip, false);
             // Animations created by this render must obey an active freeze.
             if (runtime.frozenAt !== null) runtime.seek(runtime.frozenAt);
         });
@@ -544,64 +644,54 @@
         const make = cls => {
             const el = doc.createElement('span');
             el.className = 'simple-scroll-fade ' + cls;
+            // The theme positions it sticky, which leaves a span inline and without size.
+            el.style.display = 'block';
             el.setAttribute('data-simple-owned', '');
             el.setAttribute('aria-hidden', 'true');
             return el;
         };
         doc.addEventListener('scroll', ev => { if (ev.target && ev.target.matches && ev.target.matches(SCROLLERS)) update(ev.target); }, true);
-        win.addEventListener('simple-render', () => {
-            for (const el of doc.querySelectorAll(SCROLLERS)) {
-                if (el.scrollHeight <= el.clientHeight) continue;
-                if (!el.querySelector(':scope>.simple-scroll-fade.top')) {
-                    el.prepend(make('top'));
-                    el.append(make('bottom'));
-                }
-                update(el);
+        const refresh = el => {
+            sizes.watch(el);
+            // Fades that exist are updated also when the content no longer overflows.
+            if (el.scrollHeight > el.clientHeight && !el.querySelector(':scope>.simple-scroll-fade.top')) {
+                el.prepend(make('top'));
+                el.append(make('bottom'));
             }
+            update(el);
+        };
+        const sizes = watchSizes(win, refresh);
+        win.addEventListener('simple-render', () => {
+            sizes.prune();
+            for (const el of doc.querySelectorAll(SCROLLERS)) refresh(el);
         });
     }
 
     // Toast lifetime bar: an owned 2 px bar whose width is a function of the
-    // time since the toast was mounted.
+    // time since the toast was mounted, or since its message changed: a server may
+    // reuse the element (same id) for the next toast.
     function bindToastTimers(runtime, win) {
         const doc = win.document;
         win.addEventListener('simple-render', () => {
             for (const toast of doc.querySelectorAll('.widget-toast')) {
-                if (toast.querySelector(':scope>.simple-toast-timer')) continue;
-                const bar = doc.createElement('span');
-                bar.className = 'simple-toast-timer';
-                bar.setAttribute('data-simple-owned', '');
-                toast.append(bar);
+                const message = toast.textContent;
+                let bar = toast.querySelector(':scope>.simple-toast-timer');
+                if (bar && bar.__simpleMessage === message) continue;
+                if (!bar) {
+                    bar = doc.createElement('span');
+                    bar.className = 'simple-toast-timer';
+                    bar.setAttribute('data-simple-owned', '');
+                    toast.append(bar);
+                }
+                bar.__simpleMessage = message;
                 runtime.start('toast-timer', bar, { lifetime: 5000 });
             }
         });
     }
 
-    // Driven mode (data-wm-motion-driver="js"): a class-triggered effect plays
-    // through the Web Animations API from frames sampled from effectAt, so the
-    // values are the quantised ones every engine is given and a render cannot
-    // overwrite them.
-    function drivenKeyframes(runtime, name, base) {
-        const first = runtime.effectAt(name, 0);
-        if (!first) return null;
-        const frames = [];
-        const end = Math.max(1, first.end);
-        const steps = Math.max(1, Math.ceil(end / (1000 / 60)));
-        for (let i = 0; i <= steps; i++) {
-            const v = runtime.effectAt(name, (end * i) / steps).values;
-            const frame = { offset: i / steps, easing: 'step-end' };
-            if ('opacity' in v) frame.opacity = v.opacity;
-            const parts = [];
-            if (base) parts.push(base);
-            if ('translateY' in v) parts.push(`translateY(${v.translateY}px)`);
-            if ('translateYPercent' in v) parts.push(`translateY(${v.translateYPercent}%)`);
-            if ('scale' in v) parts.push(`scale(${v.scale})`);
-            if (parts.length) frame.transform = parts.join(' ');
-            frames.push(frame);
-        }
-        return { frames, duration: end };
-    }
-
+    // Driven mode (data-wm-motion-driver="js"): a class-triggered effect is played
+    // by the runtime from effectAt, so its values are the quantised ones every
+    // engine is given.
     function bindDriven(runtime, win) {
         const doc = win.document;
         const WINDOW_CLASSES = { opening: 'window-open', closing: 'window-close', 'snap-committed': 'snap-settle' };
@@ -609,12 +699,7 @@
             ['.widget-context-menu,.widget-command-palette,.widget-dropdown-popup', 'popup-in', ''], ['.widget-dialog-overlay', 'scrim-in', '']];
         const played = new WeakMap();
         const play = (el, name, base) => {
-            if (!el.animate || played.get(el) === name) return;
-            const k = drivenKeyframes(runtime, name, base);
-            if (!k) return;
-            played.set(el, name);
-            el.animate(k.frames, { duration: k.duration, fill: 'both' });
-            if (runtime.frozenAt !== null) runtime.seek(runtime.frozenAt);
+            if (played.get(el) !== name && runtime.play(name, el, base)) played.set(el, name);
         };
         win.addEventListener('simple-render', () => {
             if (runtime.driver !== 'js') return;

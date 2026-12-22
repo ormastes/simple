@@ -1175,6 +1175,8 @@ Objective and subjective rows are reported in separate tables and never summed t
 | RW-10 | Glass typeface, medium weights | Bundle Inter through a fetch script (no binary in the repository); distinct 500 and 600 weights; confirm `@font-face` | `src/lib/nogc_sync_mut/text_layout/font_provider.spl` (≈344–422), `simple_web_html_layout_renderer_decl_apply.spl` (≈2299–2305) |
 | RW-11 | Full tier in the renderer, later | Route the web backdrop path to the optical model (squircle mask, rim-confined refraction) that already exists for the native compositor | `src/lib/common/ui/liquid_glass_optical.spl`, `engine2d/draw_ir_adv.spl` (≈1052–1213) |
 | RW-12 | Pointer specular and per-element parameters in parity | Element-scoped custom properties | `simple_web_html_layout_renderer_core_css_rules.spl` (≈208–246, 1229) |
+| RW-13 | Interactive states | `:hover`, `:active`, `:focus`, `:focus-visible`, `:focus-within` and `:disabled` match from session-owned state; today they never match in the renderer. Until then the window manager sets the `data-ui-*` attributes | `simple_web_html_layout_renderer_core_selectors.spl` (512, ~1462), `simple_web_html_layout_renderer_core_rule_index.spl` |
+| RW-14 | Opacity precision | `opacity_pct` holds whole percent, so 0.375 is painted as a rounded value and can miss Chromium by one or two levels; affects static pages and every fade. Store a finer value from parse to blend | `simple_web_html_layout_renderer_decl_apply.spl` (1439-1448), `simple_web_html_layout_renderer_compose_support.spl` (1104, 1424), `script/layout_readback.spl` (522, 589) |
 
 Order: RW-1, then RW-8 (blocks steps 4–6), then RW-4, RW-2, RW-3, RW-5. Glass reaches equality with RW-1 alone in driven mode; liquid the same, because driven mode carries the spring lists.
 
@@ -1274,7 +1276,18 @@ Everything above was written before any pixel existed. The items below were chan
 | Hovered or pressed active item while the pill exists | own fill on top of the pill | transparent, like the resting active item | Double fill. |
 | Glare sweep and indeterminate progress (10.4 G10, 10.5 L33) | `left` keyframes | `transform: translateX()` keyframes | Compositor-only motion in Chromium. In the in-house renderer keyframed transforms wait for RW-3, where `left` worked today; the brief's RW table already lists RW-3 for transform keyframes. |
 
-### 17.5 Known limits found while rendering
+| Edge glows (`--ui-glint-glow`, `--ui-caustic-glow`) | `radial-gradient(ellipse at …)`, farthest-corner size | explicit radius `26% 100%`, zero inside the pseudo-element; the caustic line ends at 98% | The glow was still visible where the pseudo-element ends before the corner, which drew a straight vertical cut. |
+| Window controls (7.4) | minimise, maximise, close by token `--ui-traffic-order` only | the family file orders the three buttons minimise, maximise, close at the right end; the DOM order (close first) is unchanged | The token moves the group, not the buttons, so they read close, minimise, maximise. |
+| Segmented control, selected | `.segment-item.active` | also `.segment-item.segment-active` | That is the class `html_widgets.spl` emits. The runtime's pill selector still looks for `.active` there (bridge lane). |
+| Primary button | class `.primary` that nothing emitted | a button node with `variant: primary` or `variant: danger` gets the class | No page could show the leading action. |
+
+### 17.5 Production path and tools
+
+- `app.ui.web.html.generate_css` served every theme as the compatibility sheet (about 290 KB of legacy paint and layout) followed by the package, with no adapter. The four configs are written against the adapter of `html_css.spl`, as section 6.1 assumes; under the compatibility sheet their wallpaper, bars and buttons came out wrong (capture `build/theme_css/shots/compat0`). The four ids now take the adapter path; every other theme is unchanged.
+- The rc.71 interpreter cannot run the theme loader or the widget store (an array index write makes the array unreadable; `text + char` fails), and `app.cli.theme_sync` does not build natively because of `std.play.wm.mod`. Snapshots were produced by the three generator functions of `theme_sync.spl`, copied by script into an untracked native entry, and checked against the source files by `build/theme_css/verify_snapshots.js`.
+- Edits to `src/os` and `src/app/browser` (the four ids resolving to themselves in the compositor, the SimpleOS bootstrap, the theme service and the browser theme) are on the local branch `work/rel100-theme-css-frozen-20261222`; those paths are frozen and need the owner's approval.
+
+### 17.6 Known limits found while rendering
 
 - The worst-case rule of section 12 (white behind dark themes, black behind light ones) caps how much shows through: the liquid shell passes 32% (dark) and 44% (light) of the backdrop and cannot go lower without failing "control label, hover, on chrome".
 - The wallpaper shows Chromium's gradient dither (neighbouring pixels differ by 1 to 2 levels) when magnified. It is not banding: there are no flat steps.

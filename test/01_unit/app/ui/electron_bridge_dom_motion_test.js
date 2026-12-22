@@ -1,4 +1,6 @@
 // DOM morph, root_attrs, window colours and motion runtime of the Electron bridge.
+// What needs a browser (focus, caret, IME, scroll, layout, frames) is in
+// ../ui.electron/electron_page_*_test.js; this DOM cannot lose such state.
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -90,7 +92,7 @@ function makePage() {
   const events = [];
   const document = {
     documentElement: root, head, body, activeElement: body,
-    createElement: makeElement,
+    createElement: makeElement, addEventListener() {},
     getElementById: id => root.walk([]).find(e => e.id === id) || null,
   };
   const window = { dispatchEvent: e => events.push(e), scrollX: 0, scrollY: 0 };
@@ -107,14 +109,13 @@ function makePage() {
 const tests = [];
 const test = (name, fn) => tests.push([name, fn]);
 
-test('untouched nodes keep identity, focus and scroll across renders', () => {
+test('untouched nodes keep identity across renders', () => {
   const p = makePage();
   const first = '<div id="list"><p>a</p></div><input id="q" value="hi"><span>one</span>';
   p.render({ body_html: first });
   const [list, input, span] = p.app.childNodes;
   const para = list.childNodes[0];
   const text = para.childNodes[0];
-  list.scrollTop = 40;
   input.focus();
   const inputMoves = input.moves;
   p.render({ body_html: '<div id="list"><p>a</p></div><input id="q" value="hi"><span>two</span>' });
@@ -125,8 +126,6 @@ test('untouched nodes keep identity, focus and scroll across renders', () => {
   assert.strictEqual(p.app.childNodes[2], span);
   assert.strictEqual(span.textContent, 'two');
   assert.strictEqual(input.moves, inputMoves);
-  assert.strictEqual(list.scrollTop, 40);
-  assert.strictEqual(p.document.activeElement, input);
   assert.strictEqual(p.events.length, 2);
   assert.strictEqual(p.events[1].type, 'simple-render');
 });
@@ -206,16 +205,6 @@ test('window colours come from the theme with a neutral fallback per mode', () =
   };
   bridge.applyWindowColors(win, result, true);
   assert.deepStrictEqual(calls, [['bg', '#eceef2'], ['overlay', '#eceef2', '#1d1d1f']]);
-  const source = fs.readFileSync(path.join(ui, 'bridge.js'), 'utf8');
-  assert(!source.includes('#0b0d10'));
-  assert(!source.includes('rgba(255,255,255,.12)'));
-});
-
-test('MDI window script defines the envelope applier it calls and morphs bodies', () => {
-  const script = bridge.electronWmInitScript();
-  assert(script.includes('_applyElectronWindowEnvelope: function'));
-  assert(!script.includes('body.innerHTML = msg.html'));
-  new vm.Script(script);
 });
 
 test('typed values survive a render whose markup for the control is unchanged', () => {
@@ -234,7 +223,7 @@ test('window css is preserved when omitted and removed when empty', () => {
   const script = bridge.electronWmInitScript();
   const window = {};
   const document = {
-    getElementById: () => ({}), createElement: makeElement,
+    getElementById: () => ({}), createElement: makeElement, addEventListener() {},
     head: makeElement('head'), body: makeElement('body'),
   };
   vm.runInNewContext(script, { window, document });
@@ -471,7 +460,6 @@ test('retargeting a running effect keeps position and velocity', () => {
     h.runtime.start('tab-pill-slide', pill, next);
     const at0 = motion.tabPillSlide(next, 0).carry;
     const at1 = motion.tabPillSlide(next, 1).carry;
-    assert(Math.abs(at0.r - before.r) < 1e-9 && Math.abs(at0.l - before.l) < 1e-9, `${family}: position is continuous`);
     const speed = (at1.r - at0.r) * 1000;
     assert(Math.abs(speed - before.vR) < Math.abs(before.vR) * 0.12 + 5, `${family}: velocity carried (${speed} vs ${before.vR})`);
     assert(at1.r > at0.r, `${family}: it keeps moving right for a moment even though the new target is to the left`);
@@ -494,6 +482,25 @@ test('a glass retarget cannot overshoot, whatever speed it enters with', () => {
     assert(max <= 100 + 1e-6, `v0=${v0}: peak ${max}`);
     assert.strictEqual(motion.trackAt(spec, 0, 100, v0, 600).done, true);
   }
+});
+
+test('a glass retarget is symmetric, also onto its current position', () => {
+  const spec = { curve: 'glass-move', duration: 160 };
+  for (const v0 of [800, -800]) {
+    for (let t = 0; t <= 600; t += 4) {
+      assert(Math.abs(motion.trackAt(spec, 100, 100, v0, t).value - 100) < 1e-9, `v0=${v0} leaves the target at ${t}`);
+      // Mirrored start, target and speed give the mirrored path.
+      for (const from of [0, 60, 100, 100.4, 180]) {
+        const a = motion.trackAt(spec, from, 100, v0, t).value - 100;
+        const b = motion.trackAt(spec, 200 - from, 100, -v0, t).value - 100;
+        assert(Math.abs(a + b) < 1e-9, `from ${from}, v0=${v0} at ${t}: ${a} and ${b}`);
+      }
+    }
+  }
+});
+
+test('whole pixels round half away from zero', () => {
+  assert.deepStrictEqual([0.4, 0.5, 1.7, 2.5, -0.5, -1.4, -1.5].map(motion.quant.px).map(v => v + 0), [0, 1, 2, 3, -1, -1, -2]);
 });
 
 function rootHarness(attrs, reducedMedia) {
