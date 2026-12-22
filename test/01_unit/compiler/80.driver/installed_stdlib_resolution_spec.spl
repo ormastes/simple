@@ -1,0 +1,47 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# An installed compiler finds the standard library it ships
+
+The released wrapper exports `SIMPLE_ASSET_ROOT`; the package holds `src/lib`.
+Imports used to resolve only below the working directory, so `use std.*` failed
+everywhere except inside a checkout. A checkout's own `src/lib` still wins.
+"""
+
+# @tag: unit, compiler, driver, resolver
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.env_ops.{env_get, env_set}
+use std.sffi.env.{env_cwd_raw, env_set_cwd_raw}
+use compiler.driver.driver_entry_closure_core.{_driver_resolve_entry_import, driver_entry_scan_cache_release, driver_entry_sync_resolver_cwd_v1}
+
+fn resolve_from(dir: text, asset_root: text, module_path: text, importer_dir: text) -> text:
+    val home = env_cwd_raw()
+    val saved = env_get("SIMPLE_ASSET_ROOT") ?? ""
+    env_set("SIMPLE_ASSET_ROOT", asset_root)
+    val moved = env_set_cwd_raw(dir)
+    driver_entry_scan_cache_release()
+    driver_entry_sync_resolver_cwd_v1()
+    val found = if moved: _driver_resolve_entry_import(module_path, importer_dir) else: "chdir failed"
+    env_set_cwd_raw(home)
+    env_set("SIMPLE_ASSET_ROOT", saved)
+    driver_entry_scan_cache_release()
+    found.replace("\\", "/")
+
+describe "std imports outside a checkout":
+    it "resolve in the installed package, through the wrapper's bin/.. root":
+        val root = env_cwd_raw()
+        expect(resolve_from("/", root + "/bin/..", "std.common.string_core", "/tmp")).to_equal(root + "/src/lib/common/string_core.spl")
+
+    it "resolve between installed library modules":
+        val root = env_cwd_raw()
+        expect(resolve_from("/", root, "lib.common.string_core", root + "/src/lib/common")).to_equal(root + "/src/lib/common/string_core.spl")
+
+    it "resolve through a relative package root":
+        val root = env_cwd_raw()
+        expect(resolve_from(root + "/bin", "./..", "std.common.string_core", "/tmp")).to_equal(root + "/src/lib/common/string_core.spl")
+
+    it "stay unresolved without an installed package":
+        expect(resolve_from("/", "", "std.common.string_core", "/tmp")).to_equal("")
+
+    it "keep the checkout's own library first":
+        expect(resolve_from(env_cwd_raw(), env_cwd_raw(), "std.common.string_core", "src/app")).to_equal("src/lib/common/string_core.spl")
