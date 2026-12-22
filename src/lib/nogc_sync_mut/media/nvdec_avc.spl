@@ -1,0 +1,55 @@
+# Optional native profile; caller links the NVDEC provider and supplies one aligned PES.
+use std.common.video.ts_avc.{AvcPesPayload}
+use std.common.video.avc_input.{AvcSampleBudget, AvcSampleByteLimit, AvcNalCountLimit, AvcNalLengthWidth, avc_parse_length_prefixed_sample}
+use std.nogc_sync_mut.ptr.raw.{rt_ptr_write_u8}
+
+@unsafe(reason: "provider writes NV12 only inside the validated packed output buffer", capabilities: [ffi, raw_ptr])
+extern fn simple_nvdec_avc_nv12(input: i64, size: i64, width: i64, height: i64, output: i64, capacity: i64) -> i64
+@unsafe(reason: "allocate owned packed storage for a synchronous provider call", capabilities: [ffi, raw_ptr])
+extern fn rt_byte_array_new_len(length: i64) -> [u8]?
+@unsafe(reason: "borrow packed storage until synchronous provider return", capabilities: [ffi, raw_ptr])
+extern fn rt_array_data_ptr_text(collection: [u8]) -> i64
+
+@allow(primitive_api) # Coded dimensions are pixel counts passed to the NVDEC ABI after bounds validation.
+pub struct NvdecPictureExtent:
+    width: i64
+    height: i64
+
+@allow(primitive_api) # The provider returns contiguous NV12 bytes and a diagnostic on failure.
+pub fn decode_nvdec_avc_pes(pes: AvcPesPayload, extent: NvdecPictureExtent) -> Result<[u8], text>:
+    val width = extent.width
+    val height = extent.height
+    if width < 64 or height < 64 or width > 4096 or height > 4096 or width % 16 != 0 or height % 16 != 0:
+        return Err("NVDEC requires a supported macroblock-aligned extent")
+    val size = pes.length_prefixed.len()
+    if size <= 0 or size > 16777216:
+        return Err("NVDEC access-unit size out of range")
+    val budget = AvcSampleBudget(max_sample_bytes: AvcSampleByteLimit(value: 16777216), max_nal_units: AvcNalCountLimit(value: 4096))
+    val parsed = avc_parse_length_prefixed_sample(pes.length_prefixed, AvcNalLengthWidth.FourBytes, budget)
+    if parsed.is_err():
+        return Err("invalid AVC access-unit lengths")
+    val capacity = width * height * 3 / 2
+    val input = rt_byte_array_new_len(size)
+    val output = rt_byte_array_new_len(capacity)
+    if input.is_none() or output.is_none():
+        return Err("NVDEC packed allocation failed")
+    val source = input.unwrap()
+    val pixels = output.unwrap()
+    val src = rt_array_data_ptr_text(source)
+    val dst = rt_array_data_ptr_text(pixels)
+    if src <= 0 or dst <= 0:
+        return Err("NVDEC packed buffer unavailable")
+    for unit in parsed.unwrap():
+        val begin = unit.start.value
+        rt_ptr_write_u8(src, begin - 4, 0)
+        rt_ptr_write_u8(src, begin - 3, 0)
+        rt_ptr_write_u8(src, begin - 2, 0)
+        rt_ptr_write_u8(src, begin - 1, 1)
+        var i = begin
+        while i < unit.end_exclusive.value:
+            rt_ptr_write_u8(src, i, pes.length_prefixed[i] as i64)
+            i = i + 1
+    val status = simple_nvdec_avc_nv12(src, size, width, height, dst, capacity)
+    if status != 0:
+        return Err("NVDEC provider failed ({status})")
+    Ok(pixels)
