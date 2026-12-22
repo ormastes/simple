@@ -27,7 +27,7 @@ Hardware access, driver repair and new failures can extend that schedule.
 
 | TODO | Work | Estimate | Completion evidence |
 |---|---|---:|---|
-| 1576 | ARM64 guest link and boot | internal linker check | LLD link, QEMU boot and Simple ARP receipt captured (see below). Repeat with the default internal linker. |
+| 1576 | ARM64 guest link and boot | done in QEMU | Default internal linker and LLD links, QEMU boot and Simple ARP receipts captured (see below). |
 | 1577 | SPipe with MC/DC | 1–3 days | Run the tracked FAT32 scenarios and retain executed counts and MC/DC receipts. |
 | 1578 | Linux CUDA/Vulkan | 1–3 days | Execute CUDA compute and verify hardware Vulkan rendering with device evidence. |
 | 1579 | Native Windows | 1–2 days | Verify window creation, input and rendering on Windows. |
@@ -51,8 +51,13 @@ realigned, and the guest defines the `rt_object_unscoped` and
   `77ef6faed7fd5554`). The deployed `bin/simple` of 2026-12-02 does not
   recognize dotted `.spl_start` names. Its image links with LLD, then boots to
   `No spl_start() found`. Redeploy before using it for guest builds.
-- Linker: `SIMPLE_LINKER=lld`. With the deployed compiler, the default internal
-  linker did not finish within 550 seconds.
+- Linker: both the default internal linker and `SIMPLE_LINKER=lld` pass with that
+  compiler. With the deployed compiler, the internal linker did not finish
+  within 550 seconds.
+- Linker script: `--linker-script` is ignored for this target, and a changed
+  script selection reuses a cached link. See the
+  [GOT placement bug](../../../08_tracking/bug/boot_linker_nested_got_placed_after_nobits_2026-12-22.md)
+  before testing another script.
 - Mode: not a sealed build. `SIMPLE_NO_STUB_FALLBACK=1` also forbids `malloc`
   and `rt_alloc`, which this guest implements and uses.
 - Boot: QEMU `-kernel`, which is not real-firmware or board evidence.
@@ -61,7 +66,6 @@ realigned, and the guest defines the `rt_object_unscoped` and
 
 ## Parallel execution
 
-- Finish 1576 by linking the same guest with the default internal linker.
 - Run compiler and CI investigation independently. The SPipe runner progressed
   through source admission and worker allocation, then failed because explicit
   streaming requires MC/DC off. Qualify an execution route that preserves
