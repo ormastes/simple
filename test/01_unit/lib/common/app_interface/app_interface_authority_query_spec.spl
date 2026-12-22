@@ -14,7 +14,7 @@ Audience: Security, loader, and app-interface engineers.
 use std.spec.*
 use std.spipe.*
 use std.common.app_interface.contracts.{AppOpKind, ReleaseAudience}
-use std.common.app_interface.authority.{AuthorityGate, authority_result_cache_key}
+use std.common.app_interface.authority.{AuthorityGate, authority_result_cache_key, authority_parse_policy_sdn}
 use std.common.app_interface.query_ir.{ChangeEventKind, BoundedChangeJournal, query_parse_restricted_spl}
 use std.common.app_interface.runtime.{HandlerGenerationOwner}
 use app.llm_caret.a2ui.cs_app_interface.{caret_default_authority_policy}
@@ -80,3 +80,23 @@ describe "App Interface Authority, QueryIR, and Hot-Swap Execution Leases":
         broker.test_simulate_user_accept(r_intent)
         expect(broker.test_sign(r_intent, p).hmac.len()).to_equal(32)
         expect(broker.request_approval(a_intent, p).ok).to_equal(false)
+
+    # Regression: cli_closure_required_field_init_omitted_2026-12-12. The parser
+    # built its AuthorityPolicy without six required fields.
+    it "REQ-A2UI-007: a parsed policy sets every field and grants no standing permission":
+        val rest = "  default: \"deny\"\n  revision: 3\nregions:\n  root:\n    parent: null\n    ceiling: [\"read\"]\n"
+        val named = authority_parse_policy_sdn("policy:\n  id: \"p1\"\n  publisher: \"acme\"\n  schema_version: 1\n" + rest)
+        expect(named.is_ok()).to_equal(true)
+        val policy = named.unwrap()
+        expect(policy.id).to_equal("p1")
+        expect(policy.publisher).to_equal("acme")
+        expect(policy.schema_version).to_equal(1)
+        expect(policy.model_snapshot_release_allowed).to_equal(false)
+        expect(policy.new_executable_code_allowed).to_equal(false)
+        expect(policy.policy_changes_allowed).to_equal(false)
+        val bare = authority_parse_policy_sdn("policy:\n" + rest).unwrap()
+        expect(bare.id).to_equal("")
+        expect(bare.schema_version).to_equal(1)
+        expect(authority_parse_policy_sdn("policy:\n  id: 7\n" + rest).is_err()).to_equal(true)
+        for flag in ["model_snapshot_release_allowed", "new_executable_code_allowed", "policy_changes_allowed"]:
+            expect(authority_parse_policy_sdn("policy:\n  " + flag + ": true\n" + rest).is_err()).to_equal(true)

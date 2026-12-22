@@ -539,6 +539,13 @@ fn _opt_text_field(entry: Dict<text, SdnValue>, key: text, label: text) -> Resul
         case SdnValue.Array(a): _parse_text_array(a, label)
         case _: Err("invalid_" + key + ":" + label)
 
+fn _policy_optional_text(policy_map: Dict<text, SdnValue>, key: text) -> Result<text, text>:
+    if not policy_map.contains_key(key):
+        return Ok("")
+    match policy_map[key]:
+        case SdnValue.String(value): Ok(value)
+        case _: Err("authority_policy_" + key + "_must_be_text")
+
 pub fn authority_parse_policy_sdn(sdn_source: text) -> Result<AuthorityPolicy, text>:
     val limits = sdn_strict_limits_v1()
     val doc = match sdn_parse_strict_v1(sdn_source, limits):
@@ -566,6 +573,21 @@ pub fn authority_parse_policy_sdn(sdn_source: text) -> Result<AuthorityPolicy, t
                 revision = rev
             case _:
                 return Err("authority_policy_revision_must_be_int")
+    var schema_version: i64 = 1
+    if policy_map.contains_key("schema_version"):
+        match policy_map["schema_version"]:
+            case SdnValue.Int(version):
+                schema_version = version
+            case _:
+                return Err("authority_policy_schema_version_must_be_int")
+    val policy_id = _policy_optional_text(policy_map, "id")?
+    val publisher = _policy_optional_text(policy_map, "publisher")?
+    # A policy document cannot grant these; refuse it rather than ignore it.
+    for flag in ["model_snapshot_release_allowed", "new_executable_code_allowed", "policy_changes_allowed"]:
+        if policy_map.contains_key(flag):
+            match policy_map[flag]:
+                case SdnValue.Bool(false): ()
+                case _: return Err("authority_policy_cannot_grant:" + flag)
     val regions = authority_parse_regions_sdn(sdn_source)?
     var resource_rules: [ResourcePolicyRule] = []
     if root.contains_key("resource_rules"):
@@ -653,11 +675,17 @@ pub fn authority_parse_policy_sdn(sdn_source: text) -> Result<AuthorityPolicy, t
             ))
             oi = oi + 1
     Ok(AuthorityPolicy(
+        id: policy_id,
+        schema_version: schema_version,
         revision: revision,
         default_deny: true,
+        publisher: publisher,
         regions: regions,
         resource_rules: resource_rules,
-        operation_rules: operation_rules
+        operation_rules: operation_rules,
+        model_snapshot_release_allowed: false,
+        new_executable_code_allowed: false,
+        policy_changes_allowed: false
     ))
 
 export RegionPolicy, ResourcePolicyRule, OperationPolicyRule, AuthorityPolicy
