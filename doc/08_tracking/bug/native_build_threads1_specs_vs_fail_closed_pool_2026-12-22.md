@@ -1,6 +1,6 @@
 # `native-build --threads 1` in specs vs the fail-closed per-file worker pool (2026-12-22)
 
-- **Status:** open, owner decision. **Severity:** P2.
+- **Status:** verification_pending (spec-side fix applied across all 36 matched specs; fail-closed pool policy preserved). **Severity:** P2.
 - **Host:** aarch64-linux. **Tree:** `release/1.0.0` @ `d1e6b8052f9`.
 - **Binary:** s2tip Rust seed `bootstrap/simple`, 225253920 B, built 2026-12-20 12:17.
 
@@ -81,3 +81,17 @@ Spec-side options:
 - Or set `SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY=1`, an explicit one-worker pool admission. This is read by `native_file_worker_single_unit_low_memory_admitted_v1` in `src/compiler/80.driver/driver_build/native_file_worker_v1.spl:200`. It was not measured here.
 
 The policy-side alternative is to treat an explicit `--threads 1` as an admitted one-worker pool, which would reuse the same admission. That would change the two pinned refusal specs, and it would also change the test runner's default `native_test_compile_threads("") = 1` path. The owner has to decide that.
+
+## Spec-Side Fix Applied (2026-12-22)
+
+Owner selected the spec-side fix (`SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1`), preserving the fail-closed per-file worker pool policy (`src/app/cli/file_worker_pool_refusal.spl` and `src/app/cli/native_build_main.spl` untouched).
+
+- **Updated specs:** `36 / 36` listed specs updated; re-running the static matcher across `test/**/*_spec.spl` yields `0` remaining subprocess `native-build --threads 1` specs without `SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1`.
+- **Intentional pool-refusal exceptions:** `0` among the 36 listed specs (none of the 36 test `"per-file worker pool refused"`; the two refusal specs `test/01_unit/compiler/driver/native_build_pool_refusal_spec.spl` and `test/01_unit/app/cli/file_worker_pool_address_space_spec.spl` were left untouched and verified green: `20/20` PASS and `17/17` PASS).
+- **Multi-worker / sharding scoping:**
+  - `test/02_integration/compiler/driver/native_build_hir_sharding_spec.spl`: `SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1` is set only when `threads == "1"` (the unsharded `--threads 1` control build `plain.bin`) and unset for `threads == "2"` so the 2-worker HIR sharding example stays unperturbed. Flagged caveat: example 2 asserts byte-identity (`file_read(sharded.bin) == file_read(plain.bin)`) between a 2-worker sharded build and the single-process whole-program build, which requires live Stage-2/3 native compiler verification.
+  - `test/02_integration/compiler/driver/native_build_no_cache_closure_transport_spec.spl`: `SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1` is scoped strictly inside example 1 (`--threads 1`, restored via `env_restore(saved)`), leaving example 2 (`--threads 2` grouped closure transport) untouched.
+- **Windows-safe environment injection:** Windows and cross-platform specs (`pure_simple_windows_argv_exit_provider_spec.spl`, `windows_release_1_0_0_native_verification_acceptance_spec.spl`, `native_reexport_enum_array_spec.spl`, `returned_array_len_zero_native_spec.spl`, `backend_aot_error_message_full_text_native_spec.spl`, `glob_private_fn_unmangled_extern_native_spec.spl`, `text_predicate_argument_shapes_native_spec.spl`, `coverage_retained_parse_owner_spec.spl`) use in-process `env_set`/`env_set_process` with `env_remove_process`/`env_unset` restoration rather than `/usr/bin/env`.
+- **Remaining caveats (`verification_pending`):**
+  1. Nested `native-build` execution under `SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1` on the Rust bootstrap seed takes ~277 s, exceeding the 120 s per-build bound in specs such as `field_index_erased_receiver_spec.spl` and `inferred_return_diagnostic_cli_spec.spl`; end-to-end green execution requires an admitted native Stage-2/3 compiler (`SIMPLE_BIN` / `SIMPLE_BINARY` / `SIMPLE_NATIVE_COMPILER`).
+  2. Windows-only live execution in `pure_simple_windows_argv_exit_provider_spec.spl` and `windows_release_1_0_0_native_verification_acceptance_spec.spl` requires verification on a Windows host with an admitted Windows native binary.
