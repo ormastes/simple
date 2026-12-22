@@ -1,7 +1,6 @@
 # Windows materialized consumer rejects the full tracked HEAD inventory
 
-Status: fix implemented; focused native regression passes; canonical bootstrap
-verification remains pending. This is not Stage2 admission or seed qualification.
+Status: closed (fixed) — verified on GH Actions `platform-wide-rc.yml` run `50833650081` job `156920840601` (2026-12-22; `doc/08_tracking/evidence/goal_win_ci_50833650081_closures_2026-12-22.md`).
 
 At frozen source `5fffbebf99d651e86fc3e57e2089537250916004`, canonical MSVC
 seed-refresh attempt4 stopped before Cargo with `stage3-materialized-consumer:
@@ -53,3 +52,11 @@ Verification: `sh scripts/check/check-materialized-consumer-output-bounds-window
 - `sh scripts/check/check-materialized-consumer-output-bounds-windows.shs --selftest`: `PASS - 2 selftest fixture(s) checked` (`exit 0`).
 - `sh scripts/check/check-materialized-consumer-output-bounds-windows.shs`: `PASS - valid >16MiB inventory, ordinary bound, tree bound and real exit42 failure (OK 4 0)` (`exit 0`).
 - Kept `verification_pending` per `blk_w2_canonical_msvc_consumer`.
+
+## 2026-12-22 Closure Verification (`platform-wide-rc.yml` run `50833650081`, job `156920840601`)
+
+- Frozen `headSha`: `4af595689489deda85d34081f67395cbf5f31844` (zero diff vs `HEAD` in `scripts/bootstrap/bootstrap-from-scratch.sh`, `scripts/bootstrap/bootstrap-materialized-startup.shs`, and `scripts/check/lib/bootstrap-stage3/authority.shs`).
+- Cold-start bootstrap (`SIMPLE_BOOTSTRAP_LIVE_TREE=1`) unconditionally ran `bootstrap_materialized_startup` -> `bootstrap_stage3_materialized_git_state` (`>/dev/null`) -> `[Stage3MaterializedConsumer]::Run()` -> `HeadLinks` -> `git ls-tree -rz -r --full-tree HEAD` under `MaxTreeOutput = 64 * 1024 * 1024`.
+- Log L1611 (`2026-12-21T16:44:30.0634387Z`): `Windows materialization receipt verified: /d/a/simple/simple/build/platform-rc/cold-start-bootstrap/materialized-links/windows-materialized-links.2035.env` (~14.1s after `materialize-symlinks-windows: created=56`).
+- Log L1633-L1640 (`2026-12-21T16:45:04.826Z` - `17:01:17.859Z`): reached Cargo and completed Rust seed build (`event=step name=cargo-build-or-skip elapsed_s=973`).
+- Closed (fixed) in `doc/08_tracking/bug/db/windows_materialized_consumer_head_inventory_bound_2026-11-08.sdn` (`doc/08_tracking/evidence/goal_win_ci_50833650081_closures_2026-12-22.md`).

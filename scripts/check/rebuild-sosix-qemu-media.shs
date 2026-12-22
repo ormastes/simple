@@ -37,7 +37,7 @@ publish_symlink_atomic() {
     mkdir -p "$(dirname -- "$public")"
     tmp_link="${public}.sosix-qemu-publish.$$"
     [ ! -e "$tmp_link" ] && [ ! -L "$tmp_link" ] || fail "unsafe publish temp exists: $tmp_link"
-    ln -s "$source" "$tmp_link"
+    host_symlink "$source" "$tmp_link" || fail "host cannot create symlinks; atomic publish refused: $source -> $tmp_link"
     mv -f "$tmp_link" "$public"
 }
 
@@ -170,7 +170,10 @@ self_test() {
     grep -q 'put_dir_entry(apps,.*"SIMPLE     ".*simple_apps_cluster' scripts/os/make_os_disk.c || fail "compiler /sys/apps alias absent"
     grep -q '"AUTHHELLO.ELF"' scripts/os/make_os_disk.c || fail "immutable authenticated RV64 ELF absent"
     grep -q 'SIMPLEOS_AUTHHELLO_TRUST_ROOT' scripts/os/make_os_disk.c || fail "authenticated trust-root sidecar absent"
-    grep -q 'open_for_execute("/SYS/APPS/AUTHHELLO.ELF"' src/os/kernel/loader/riscv64_authenticated_media_fixture.spl || fail "authenticated loader does not execute-open immutable ELF"
+    grep -q 'vfs_open_authenticated_executable_v1' src/os/kernel/loader/riscv64_authenticated_media_fixture.spl ||
+        fail "authenticated loader does not execute-open immutable ELF"
+    grep -q '"/SYS/APPS/AUTHHELLO.ELF"' src/os/kernel/loader/riscv64_authenticated_media_fixture.spl ||
+        fail "authenticated loader does not execute-open immutable ELF"
     if grep -q '__SIMPLEOS_FS_EXEC_NONCE_SLOT_V1__' scripts/os/build_rv64_authenticated_hello.shs; then
         fail "immutable authenticated ELF contains mutable nonce slot"
     fi
@@ -213,16 +216,25 @@ self_test() {
     grep -q 'publish_symlink_atomic "$image" "$public_image"' "$0" || fail "image atomic publish absent"
     test_root=$(mktemp -d "${TMPDIR:-/tmp}/sosix-qemu-publish-test.XXXXXX")
     printf 'ELF' > "$test_root/artifact"
-    publish_symlink_atomic "$test_root/artifact" "$test_root/public" "$test_root"
-    [ -L "$test_root/public" ] && [ "$(cat "$test_root/public")" = ELF ] || fail "atomic symlink publish failed"
-    if (publish_symlink_atomic /etc/passwd "$test_root/escape" "$test_root") >/dev/null 2>&1; then
+    if host_symlink "$test_root/artifact" "$test_root/.symlink-capability-probe"; then
+        rm -f "$test_root/.symlink-capability-probe"
+        publish_symlink_atomic "$test_root/artifact" "$test_root/public" "$test_root"
+        [ -L "$test_root/public" ] && [ "$(cat "$test_root/public")" = ELF ] || fail "atomic symlink publish failed"
+        printf 'hostile' > "$test_root/hostile-target"
+        host_symlink "$test_root/hostile-target" "$test_root/public.sosix-qemu-publish.$$" ||
+            fail "host cannot create the hostile publish-temp probe"
+        if (publish_symlink_atomic "$test_root/artifact" "$test_root/public" "$test_root") >/dev/null 2>&1; then
+            fail "hostile publish temp symlink accepted"
+        fi
+        rm -f "$test_root/public.sosix-qemu-publish.$$" "$test_root/public" "$test_root/hostile-target"
+    else
+        rm -f "$test_root/.symlink-capability-probe"
+        echo "SKIP sosix QEMU symlink publish legs: host cannot create symlinks"
+    fi
+    if (publish_symlink_atomic /etc/passwd "$test_root/escape2" "$test_root") >/dev/null 2>&1; then
         fail "out-of-owner publish accepted"
     fi
-    ln -s /etc/passwd "$test_root/public.sosix-qemu-publish.$$"
-    if (publish_symlink_atomic "$test_root/artifact" "$test_root/public" "$test_root") >/dev/null 2>&1; then
-        fail "hostile publish temp symlink accepted"
-    fi
-    rm -f "$test_root/public.sosix-qemu-publish.$$" "$test_root/public" "$test_root/artifact"
+    rm -f "$test_root/artifact"
     rmdir "$test_root"
     echo "PASS sosix QEMU selected-row rebuild contract self-test rows=$self_test_rows"
 }

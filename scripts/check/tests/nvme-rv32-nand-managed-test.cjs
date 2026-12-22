@@ -8,6 +8,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
 const { compilerReceipt, sourceAuthority, verifyNandElf, verifyReceipt, DIRECT_PROFILES, directStartupArgs, verifyDirectStartupReceipt } = require('../check-nvme-rv32-managed.cjs');
+const { residentServiceInputs, verifyResidentServiceHandoff } = require('../rv32-nand-simulation.cjs');
 
 const OWNER = 'examples/09_embedded/simpleos_nvme_fw/fw_rv32';
 const LINKER = 'examples/09_embedded/fpga_riscv/rtl/nvme_fw_rv32_bram.ld';
@@ -202,6 +203,60 @@ test('service profile refuses receipts issued for the other transport', t => {
             assert.throws(() => verifyReceipt(receipt, archive, other), /does not match/);
         }
     }
+});
+
+test('managed resident-service GHDL option is isolated from other profiles', () => {
+    const script = path.resolve(__dirname, '..', 'check-nvme-rv32-managed.cjs');
+    const cli = (mode, option) => spawnSync(process.execPath, [script, mode, option], { encoding: 'utf8' });
+    const service = cli('qualify-service', '--simulate-service');
+    assert.equal(service.status, 1);
+    assert.match(service.stderr, /missing required option --compiler\b/);
+    for (const mode of ['qualify-nand', 'qualify-qemu-host', 'worker-service']) {
+        const other = cli(mode, '--simulate-service');
+        assert.equal(other.status, 1);
+        assert.match(other.stderr, /unknown option.*--simulate-service/i);
+    }
+    const legacy = cli('qualify-service', '--simulate');
+    assert.equal(legacy.status, 1);
+    assert.match(legacy.stderr, /unknown option.*--simulate/i);
+});
+
+test('managed resident-service handoff binds the reviewed source and exact output before launch', t => {
+    const root = fixture(t);
+    const sha = data => createHash('sha256').update(data).digest('hex');
+    const authority = { revision: 'a'.repeat(40), tree: 'b'.repeat(40) };
+    const executable = Buffer.from('handoff fixture only; no executable launched');
+    const expectedElfSha256 = sha(executable);
+    const qualification = path.join(root, 'qualification.sdn');
+    const fields = {
+        recipe_source_sha: authority.revision, recipe_tree_sha: authority.tree, profile: 'resident-service',
+        entry: 'src/firmware/nvme_fw_direct_entry.spl', target: 'riscv32-unknown-none', backend: 'llvm',
+        startup_defines: '-DNVME_RV32_SERVICE=1', linked_elf_sha256: expectedElfSha256,
+    };
+    function publish(changes = {}) {
+        const body = Object.entries({ ...fields, ...changes })
+            .map(([name, value]) => name + ': ' + JSON.stringify(value)).join('\n') + '\n';
+        fs.writeFileSync(qualification, body);
+        return { authority, qualification, qualificationSha256: sha(body), executable, expectedElfSha256 };
+    }
+    assert.equal(verifyResidentServiceHandoff(publish()).script, 'ghdl_rv32_nvme_fw_in_loop.shs');
+    const sources = residentServiceInputs();
+    assert.ok(sources.includes('examples/09_embedded/fpga_riscv/rtl/tb_rv32_nvme_fw_in_loop.vhd'));
+    assert.ok(!sources.some(file => /k26|qemu|bram_soc/.test(file)));
+    for (const profile of ['qemu-host', 'nand-direct']) {
+        assert.throws(() => verifyResidentServiceHandoff(publish({ profile })), /mismatch: profile/);
+    }
+    assert.throws(() => verifyResidentServiceHandoff(publish({ recipe_source_sha: 'c'.repeat(40) })), /mismatch: recipe_source_sha/);
+    assert.throws(() => verifyResidentServiceHandoff(publish({ recipe_tree_sha: 'c'.repeat(40) })), /mismatch: recipe_tree_sha/);
+    assert.throws(() => verifyResidentServiceHandoff(publish({ startup_defines: '-DNVME_RV32_QEMU_HOST=1' })), /mismatch: startup_defines/);
+    assert.throws(() => verifyResidentServiceHandoff(publish({ linked_elf_sha256: '1'.repeat(64) })), /mismatch: linked_elf_sha256/);
+    assert.throws(() => verifyResidentServiceHandoff({ ...publish(), executable: Buffer.alloc(0) }), /verified BuildRunner result/);
+    const input = publish();
+    fs.appendFileSync(qualification, 'profile: "qemu-host"\n');
+    assert.throws(() => verifyResidentServiceHandoff(input), /SHA-256 mismatch/);
+    assert.throws(() => verifyResidentServiceHandoff({
+        ...input, qualificationSha256: sha(fs.readFileSync(qualification)),
+    }), /mismatch: profile/);
 });
 
 test('service post-link checks reject absent or unmapped service code and NAND state', () => {

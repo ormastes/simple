@@ -301,6 +301,66 @@ for writer in claim sync; do
     fi
 done
 
+# Publish a real sealed update after claim's merged read and before its own write.
+STALE_FX="$WORK/stale-plan"
+mkdir -p "$STALE_FX/db" "$STALE_FX/bin" || exit 2
+cp "$FX/bug_db.sdn" "$STALE_FX/bug_db.sdn" && cp "$FX/db/"* "$STALE_FX/db/" || exit 2
+awk '/^    SHARD-A,/ { sub(/open/, "fixed") } { print }' "$FX/m1.sdn" > "$STALE_FX/winner.sdn" || exit 2
+STALE_AWK=$(command -v awk) || exit 2
+cat > "$STALE_FX/bin/awk" <<'SH'
+#!/bin/sh
+"$STALE_AWK" "$@" || exit $?
+case "${SHARD_MANIFEST:-}" in
+    */.manifest)
+        [ -f "${SHARD_MANIFEST%/*}/SHARD-A.sdn" ] && [ ! -e "${SHARD_MANIFEST%/*}/SHARD-B.sdn" ] || exit 2
+        unset SHARD_MANIFEST
+        sh "$SHARD_SCRIPT" write SHARD-A "$STALE_FX/winner.sdn" "$STALE_FX/bug_db.sdn" > "$STALE_FX/winner.out" 2>&1 ||
+            exit 2
+        cp -R "$STALE_FX/db" "$STALE_FX/winner-db" || exit 2
+        ;;
+esac
+SH
+chmod +x "$STALE_FX/bin/awk" || exit 2
+stale_rc=0
+PATH="$STALE_FX/bin:$PATH" STALE_AWK="$STALE_AWK" SHARD_SCRIPT="$SHARD_SCRIPT" STALE_FX="$STALE_FX" \
+    BUG_CLAIM_DB="$STALE_FX/bug_db.sdn" BUG_CLAIM_NOW=2026-12-18T00:00:00Z \
+    sh "$CLAIM_SCRIPT" claim SHARD-A win-session > "$WORK/stale-plan.out" 2>&1 || stale_rc=$?
+if [ "$stale_rc" -ne 0 ] && grep -q 'target shard changed since merge' "$WORK/stale-plan.out" &&
+        grep -q 'SHARD-A, P1, fixed,' "$STALE_FX/db/SHARD-A.sdn" &&
+        ! grep -q '^CLAIMED' "$WORK/stale-plan.out" &&
+        diff -r "$STALE_FX/winner-db" "$STALE_FX/db" &&
+        cmp -s "$FX/bug_db.sdn" "$STALE_FX/bug_db.sdn" &&
+        sh "$SHARD_SCRIPT" check "$STALE_FX/bug_db.sdn" > "$STALE_FX/check.out" 2>&1; then
+    pass_case
+else
+    fail_case stale_plan "expected claim to preserve the intervening sealed update (rc=$stale_rc): $(cat "$WORK/stale-plan.out")"
+fi
+
+STALE_OBSERVED="$STALE_FX/observed"
+mkdir "$STALE_OBSERVED" || exit 2
+sh "$SHARD_SCRIPT" merged "$STALE_FX/bug_db.sdn" "$STALE_OBSERVED" SHARD-A > "$STALE_FX/view.sdn" || exit 2
+assert_rc_with_last_line "shard_outside_snapshot" 2 "SHARD-B is outside the merged snapshot" \
+    sh "$SHARD_SCRIPT" write SHARD-B "$FX/m1.sdn" "$STALE_FX/bug_db.sdn" "$STALE_OBSERVED"
+mv "$STALE_FX/db" "$STALE_FX/displaced-db" || exit 2
+assert_rc_with_last_line "shard_layout_disappeared" 2 "shard directory disappeared" \
+    sh "$SHARD_SCRIPT" write SHARD-A "$STALE_FX/view.sdn" "$STALE_FX/bug_db.sdn" "$STALE_OBSERVED"
+if [ -e "$STALE_FX/db" ] || ! diff -r "$STALE_FX/winner-db" "$STALE_FX/displaced-db"; then
+    fail_case snapshot_scope "out-of-scope or displaced shard data changed"
+fi
+
+# A legacy row can still become the first physical shard in an existing directory.
+mkdir "$STALE_FX/db" || exit 2
+if BUG_CLAIM_DB="$STALE_FX/bug_db.sdn" BUG_CLAIM_NOW=2026-12-18T00:00:00Z \
+        sh "$CLAIM_SCRIPT" claim SHARD-A win-session > "$WORK/snapshot-create.out" 2>&1 &&
+        grep -q '^CLAIMED: SHARD-A' "$WORK/snapshot-create.out" &&
+        grep -q 'SHARD-A, P1, in_progress,' "$STALE_FX/db/SHARD-A.sdn" &&
+        cmp -s "$FX/bug_db.sdn" "$STALE_FX/bug_db.sdn" &&
+        sh "$SHARD_SCRIPT" check "$STALE_FX/bug_db.sdn" >> "$WORK/snapshot-create.out" 2>&1; then
+    pass_case
+else
+    fail_case snapshot_create "expected first shard publication: $(cat "$WORK/snapshot-create.out")"
+fi
+
 # An idle checkpoint stays byte-identical across a successful sealed replacement.
 write_wal '1|Checkpoint||||0' "$WAL_TARGET.wal" || exit 2
 cp "$WAL_TARGET.wal" "$WORK/checkpoint.before" || exit 2
