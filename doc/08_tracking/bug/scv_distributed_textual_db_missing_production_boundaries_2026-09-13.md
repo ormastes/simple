@@ -196,11 +196,20 @@ back, and every later open then failed:
 | line feed in any value, single `insert` | WAL refused on reopen: `missing CRC32 trailer`, 0 rows |
 | odd number of `"` in a value, `insert` and `insert_batch` | snapshot refused after `save`: `corrupt metadata snapshot`, 0 rows |
 | a comma with a final backslash | row lost without an error |
+| a backslash directly before a paired `"`, for example `a\"b"` | WAL replay dropped the row without an error, and the next `save` made the loss permanent |
 | `"quoted"` or outer spaces | value changed without an error |
 | key with `\|` in it, single `insert` | row stored under another key |
 
 `insert` and `insert_batch` now share one check. It refuses such a row before
-the first WAL write. A comma, a pipe or paired quotes inside a value still work.
+the first WAL write. The first version of this check only modelled the snapshot
+codec and still accepted the backslash case; it now also encodes the row as a
+WAL line and compares every value that replay gives back.
+
+`scv_metadb_migrate_identity` and `scv_symbol_ingest` did not report refused
+rows (3 of 6 files imported read as `files=3`, and a refused symbol was
+counted). Both now count stored rows only and add `,refused=<k>` when a line is
+malformed or refused, and `,save=failed` when the snapshot was not written.
+ A comma, a pipe or paired quotes inside a value still work.
 The snapshot codec itself (`quote_if_needed` in
 `src/lib/nogc_sync_mut/database/core.spl`) is shared with the bug, todo and
 feature databases and is unchanged; its todo row is linked to this record.
@@ -208,8 +217,15 @@ feature databases and is unchanged; its todo row is linked to this record.
 **A file id could be given out twice** (`identity.spl`). The next id came only
 from `.scv/meta/file_identity_seq`. When that file was lost, empty or damaged,
 allocation started again at `file_1`. It now goes on after the highest id in the
-rows, which also keep deleted ids. A path with `|` or a line break shifted the
+rows and in the append-only edge log, which both keep deleted ids, so losing the
+rows file as well does not reuse an id. A negative or too large sequence gives
+out no id. A path with `|` or a line break shifted the
 fields of its row; allocate, move and copy now return `""` for it.
 
-Specs on the Rust seed (diagnostic): `scv_metadata_db_spec` 7/8 before, 8/8
-after; `scv_file_identity_spec` 8/10 before, 10/10 after.
+Specs on the Rust seed (diagnostic), new cases fail before each fix:
+`scv_metadata_db_spec` 9/9, `scv_file_identity_spec` 12/12,
+`scv_symbol_entity_spec` 4/4, `scv_metadata_batch_spec` 8/8.
+
+**Still open in these two stores:** `identity.spl` takes no lock, so two
+concurrent writers can give out the same id or lose a row; and a store that was
+already damaged by one of these defects is only refused, there is no repair path.

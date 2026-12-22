@@ -30,7 +30,7 @@ use std.io_runtime.{getpid, process_is_running}
 use std.nogc_sync_mut.database.atomic.{atomic_write}
 use std.nogc_sync_mut.sosix.fs_v1.{file_create_excl}
 use std.database.core (SdnDatabase, SdnTable, SdnRow, new_sdn_database, load_sdn_database, split_sdn_row, strip_quotes, quote_if_needed)
-use nogc_sync_mut.database.wal (WriteAheadLog, WalEntry, WalEntryType, row_to_wal_payload, wal_entry_from_line)
+use nogc_sync_mut.database.wal (WriteAheadLog, WalEntry, WalEntryType, row_to_wal_payload, wal_payload_to_row, wal_entry_from_line, wal_entry_to_line)
 use compiler.driver.scv.core.{scv_meta_dir}
 use compiler.driver.scv.identity.{scv_identity_rows_path, scv_identity_edges_path}
 
@@ -233,8 +233,10 @@ fn scv_metadb_columns(table: text) -> [text]:
 # Open refuses the whole database after one broken record, so a value that
 # cannot come back is refused before the first write. The WAL needs one line per
 # record and a key without "|". The snapshot reads a line that starts with "#" as a
-# comment, does not escape quotes, and trims the spaces around a value.
-fn _metadb_values_storable(values: [text]) -> bool:
+# comment, does not escape quotes, and trims the spaces around a value. The WAL
+# doubles quotes but its splitter also takes \" as an escape, so replay can drop
+# a row that the snapshot would keep: both codecs are run, not modelled.
+fn _metadb_values_storable(table: text, columns: [text], values: [text]) -> bool:
     if values[0] == "" or values[0].contains("|") or values[0].starts_with("#"):
         return false
     for value in values:
@@ -245,7 +247,22 @@ fn _metadb_values_storable(values: [text]) -> bool:
             val cells = split_sdn_row(quote_if_needed(value) + ",end")
             if cells.len() != 2 or strip_quotes(cells[0].trim()) != value:
                 return false
-    true
+    _metadb_wal_gives_back(table, columns, values)
+
+fn _metadb_wal_gives_back(table: text, columns: [text], values: [text]) -> bool:
+    var row = SdnRow.empty()
+    for i in 0..columns.len():
+        row.set(columns[i], values[i])
+    val entry = WalEntry(sequence: 1, entry_type: WalEntryType.Insert, table_name: table, row_key: values[0], data: row_to_wal_payload(row, columns), timestamp: 0)
+    if val Some(replayed) = wal_entry_from_line(wal_entry_to_line(entry).trim()):
+        if replayed.row_key != values[0]:
+            return false
+        if val Some(back) = wal_payload_to_row(replayed.data, columns):
+            for i in 0..columns.len():
+                if (back.get(columns[i]) ?? "") != values[i]:
+                    return false
+            return true
+    false
 
 class ScvMetaDb:
     root: text
@@ -329,7 +346,7 @@ class ScvMetaDb:
             return false
         if not self.db.get_table(table).?:
             return false
-        if not _metadb_values_storable(values):
+        if not _metadb_values_storable(table, cols, values):
             return false
         # Admission boundary (bug scv_distributed_textual_db_missing_production_
         # boundaries_2026-09-13): the first column is a permanent primary key.
@@ -392,7 +409,7 @@ class ScvMetaDb:
                 remaining = remaining - value.len()
                 row.set(columns[index], value)
                 index = index + 1
-            if not _metadb_values_storable(item.values):
+            if not _metadb_values_storable(item.table, columns, item.values):
                 return false
             # Same admission boundary as insert: refuse keys already settled in
             # the table and duplicates within this batch, before any WAL append.
@@ -535,11 +552,14 @@ fn scv_metadb_open(root: text) -> ScvMetaDb:
 
 # Migrate the pipe-delimited identity indexes into relational rows.
 # Returns "files=<n>,edges=<m>". Idempotent by key: a file_id or edge key
-# already present is skipped, never duplicated.
+# already present is skipped, never duplicated. A line that is malformed or that
+# the db refuses is not imported and adds ",refused=<k>"; a snapshot that was
+# not written adds ",save=failed".
 fn scv_metadb_migrate_identity(root: text, meta: ScvMetaDb) -> text:
     var m = meta
     var files = 0
     var edges = 0
+    var refused = 0
     val rows_path = scv_identity_rows_path(root)
     if file_exists(rows_path):
         for line in file_read(rows_path).split("\n"):
@@ -548,11 +568,14 @@ fn scv_metadb_migrate_identity(root: text, meta: ScvMetaDb) -> text:
                 continue
             val p = t.split("|")
             if p.len() < 5:
+                refused = refused + 1
                 continue
             if m.row("file_entity", p[0]).?:
                 continue
             if m.insert("file_entity", [p[0], p[1], p[2], p[3], p[4]]):
                 files = files + 1
+            else:
+                refused = refused + 1
     val edges_path = scv_identity_edges_path(root)
     if file_exists(edges_path):
         var n = 0
@@ -562,6 +585,7 @@ fn scv_metadb_migrate_identity(root: text, meta: ScvMetaDb) -> text:
                 continue
             val p = t.split("|")
             if p.len() < 8:
+                refused = refused + 1
                 continue
             n = n + 1
             val key = "rel_{n}"
@@ -569,8 +593,11 @@ fn scv_metadb_migrate_identity(root: text, meta: ScvMetaDb) -> text:
                 continue
             if m.insert("identity_relation", [key, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]]):
                 edges = edges + 1
-    m.save()
-    "files={files},edges={edges}"
+            else:
+                refused = refused + 1
+    val saved = if m.save(): "" else: ",save=failed"
+    val lost = if refused > 0: ",refused={refused}" else: ""
+    "files={files},edges={edges}{lost}{saved}"
 
 export SCV_METADB_SCHEMA_VERSION
 export ScvMetaDb

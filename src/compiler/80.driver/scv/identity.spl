@@ -83,19 +83,45 @@ fn scv_identity_current_path(root: text, file_id: text) -> text:
             return scv_identity_row_field(row, 1)
     ""
 
+# The number in a sequence file or after "file_": 0 when it is not a number, -1
+# when it is negative or too large to count on from.
+fn _scv_identity_number(raw: text) -> i64:
+    val t = raw.trim()
+    val digits = if t.starts_with("-"): t.substring(1) else: t
+    if digits == "":
+        return 0
+    for c in digits.chars():
+        if not "0123456789".contains(c):
+            return 0
+    if t.starts_with("-") or digits.len() > 18:
+        return -1
+    try_parse_int(digits) ?? -1
+
 fn scv_identity_next_id(root: text) -> text:
-    # Monotonic sequence — an id is never reused, deleted or not. Rows keep
-    # deleted ids, so a lost or damaged sequence file restarts after the highest
-    # row. "" means that the sequence was not stored, so no id is given out.
+    # Monotonic sequence — an id is never reused, deleted or not. Rows and the
+    # append-only edge log keep every id, so a lost or damaged sequence file (or
+    # rows file) restarts after the highest one. "" means that the sequence is
+    # unusable or was not stored, so no id is given out.
     dir_create(scv_meta_dir(root), true)
     val path = scv_identity_seq_path(root)
     var last = 0
     if file_exists(path):
-        last = try_parse_int(file_read(path)) ?? 0
+        last = _scv_identity_number(file_read(path))
+        if last < 0:
+            return ""
+    var ids: [text] = []
     for row in scv_identity_rows(root):
-        val id = scv_identity_row_field(row, 0)
+        ids.push(scv_identity_row_field(row, 0))
+    val edges_path = scv_identity_edges_path(root)
+    if file_exists(edges_path):
+        for line in file_read(edges_path).split("\n"):
+            ids.push(scv_identity_row_field(line, 0))
+            ids.push(scv_identity_row_field(line, 1))
+    for id in ids:
         if id.starts_with("file_"):
-            val used = try_parse_int(id["file_".len():]) ?? 0
+            val used = _scv_identity_number(id["file_".len():])
+            if used < 0:
+                return ""
             if used > last:
                 last = used
     val next = last + 1
