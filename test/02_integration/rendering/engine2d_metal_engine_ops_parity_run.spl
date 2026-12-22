@@ -1,0 +1,119 @@
+# CPU vs Metal parity through the public Engine2D API, for the operations that
+# engine.spl routes to dedicated Metal device paths: box shadow, rounded
+# outline, blended scaled image, device layer and CSS opacity group composite.
+# The backend-level twin is engine2d_cpu_metal_parity_run.spl.
+#
+# Native build only (the Metal provider refuses interpreter mode), macOS only.
+# Last line is `ENGINE PARITY: pass` or `ENGINE PARITY: fail failures=<n>`.
+
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+
+val W: i32 = 64
+val H: i32 = 64
+val LW: i32 = 24
+val LH: i32 = 20
+
+fn sprite() -> [u32]:
+    var px: [u32] = []
+    var i = 0
+    while i < 64:
+        px.push(if i % 3 == 0: 0x80FF4020u32 else: 0xFF2060C0u32)
+        i = i + 1
+    px
+
+fn background(e: Engine2D):
+    e.clear(0xFF203040u32)
+    e.draw_rect_filled(0, 32, 64, 32, 0xFFD0C0A0u32)
+
+fn layer_scene(e: Engine2D):
+    e.clear(0x00000000u32)
+    e.draw_rect_filled(2, 3, 12, 9, 0xFFE04020u32)
+    e.draw_rect_filled(8, 8, 14, 10, 0xFF20C060u32)
+
+fn scene(e: Engine2D, name: text):
+    background(e)
+    if name == "shadow_blur":
+        e.draw_shadow_rect(12, 14, 30, 24, 3, 4, 6, 0x90203050u32)
+    elif name == "shadow_sharp":
+        e.draw_shadow_rect(12, 14, 30, 24, 3, 4, 0, 0xFF203050u32)
+    elif name == "outline":
+        e.draw_rounded_rect_outline(6, 8, 44, 40, 10, 0xFFF0F0F0u32, 3)
+        e.draw_rounded_rect_outline(14, 16, 28, 24, 6, 0x80FF8000u32, 2)
+    elif name == "image_scaled_blend":
+        e.draw_image_scaled_blend(10, 12, 30, 34, 8, 8, sprite())
+
+fn compare(name: text, cpu: [u32], metal: [u32], source: text) -> i64:
+    if source != "device_readback":
+        print "{name}: DIVERGE reason=not-device-readback source={source}"
+        return 1
+    if cpu.len() != metal.len() or cpu.len() == 0:
+        print "{name}: DIVERGE reason=length cpu={cpu.len()} metal={metal.len()}"
+        return 1
+    var mism = 0
+    var first = -1
+    var i = 0
+    while i < cpu.len():
+        if cpu[i] != metal[i]:
+            if first < 0:
+                first = i
+            mism = mism + 1
+        i = i + 1
+    if mism == 0:
+        print "{name}: MATCH mismatches=0/{cpu.len()}"
+        return 0
+    print "{name}: DIVERGE mismatches={mism}/{cpu.len()} first_idx={first} cpu={cpu[first]} metal={metal[first]}"
+    1
+
+fn scene_parity(name: text) -> i64:
+    var c = Engine2D.create_with_backend(W, H, "software")
+    scene(c, name)
+    val cpu = c.read_pixels_with_source()
+    c.shutdown()
+    var m = Engine2D.create_with_backend_fast(W, H, "metal")
+    scene(m, name)
+    val metal = m.read_pixels_with_source()
+    m.shutdown()
+    compare(name, cpu.pixels, metal.pixels, metal.source)
+
+# The CPU side takes the readback composite, which is the documented fallback
+# of the device composite and must paint the same pixels.
+fn layer_parity(name: text, css_group: bool, opacity_milli: i32) -> i64:
+    var c = Engine2D.create_with_backend(W, H, "software")
+    background(c)
+    var cl = Engine2D.create_with_backend(LW, LH, "software")
+    layer_scene(cl)
+    val crb = cl.read_pixels_with_source()
+    val cpu_ok = if css_group: c.draw_ir_composite_readback_css_group(9, 22, LW, LH, crb, opacity_milli) else: c.draw_ir_composite_readback(9, 22, LW, LH, crb, opacity_milli)
+    val cpu = c.read_pixels_with_source()
+    cl.shutdown()
+    c.shutdown()
+
+    var m = Engine2D.create_with_backend_fast(W, H, "metal")
+    background(m)
+    val made = m.create_shared_metal_offscreen(LW, LH)
+    if made.is_err():
+        print "{name}: DIVERGE reason=shared-metal-offscreen"
+        return 1
+    var ml = made.unwrap()
+    layer_scene(ml)
+    val dev_ok = if css_group: m.draw_ir_composite_device_css_group(ml, 9, 22, LW, LH, opacity_milli) else: m.draw_ir_composite_device_milli(ml, 9, 22, LW, LH, opacity_milli)
+    val metal = m.read_pixels_with_source()
+    ml.shutdown()
+    m.shutdown()
+    if not cpu_ok or not dev_ok:
+        print "{name}: DIVERGE reason=composite-declined cpu={cpu_ok} device={dev_ok}"
+        return 1
+    compare(name, cpu.pixels, metal.pixels, metal.source)
+
+fn main() -> i64:
+    var failures = 0
+    for name in ["background", "shadow_blur", "shadow_sharp", "outline", "image_scaled_blend"]:
+        failures = failures + scene_parity(name)
+    failures = failures + layer_parity("layer_opaque", false, 1000)
+    failures = failures + layer_parity("layer_half", false, 500)
+    failures = failures + layer_parity("css_group_half", true, 500)
+    if failures == 0:
+        print "ENGINE PARITY: pass"
+        return 0
+    print "ENGINE PARITY: fail failures={failures}"
+    1

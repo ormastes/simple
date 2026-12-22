@@ -23,9 +23,9 @@ so these are upper bounds); frame checksums are unchanged:
 
 | Step | Before | After |
 |---|---|---|
-| `read_pixels()` 3840x2160 | 455 ms | 14.9 ms |
+| `read_pixels()` 3840x2160 | 455 ms | 16 ms |
 | `read_pixels()` 1920x1080 | 113 ms | 3.7 ms |
-| Upload pack 3840x2160 | 145 ms | 28.9 ms |
+| Upload pack 3840x2160 | 146 ms | 32 ms |
 
 ## Phase 1: host-side cost (this change)
 
