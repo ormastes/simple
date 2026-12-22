@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 12 | 12 | 0 | 0 |
+| 13 | 13 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -211,6 +211,30 @@ expect(prores_decode_ac_plane([0u8], 9, 9, 1).is_err()).to_equal(true)
 
 </details>
 
+#### reconstructs the single horizontal frequency of four FFmpeg ProRes blocks
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 11 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# FFmpeg prores_ks standard, 16x16 yuv422p10le, U=V=512. In each row,
+# repeat Y=[592,432,432,592,592,432,432,592]. FFmpeg selected QScale=6.
+val plane: [u8] = [0x82u8, 0x30u8, 0x7au8, 0x02u8, 0x32u8, 0x04u8, 0xa4u8, 0x25u8, 0x21u8, 0x28u8]
+val dc = prores_decode_dc_plane(plane, 0, 80, 4).unwrap()
+expect(dc.next_bit).to_equal(12)
+val ac = prores_decode_ac_plane(plane, dc.next_bit, 80, 4).unwrap()
+for slot in 0..256:
+    if slot % 64 == 16:
+        expect(ac[slot]).to_equal(71)
+    else:
+        expect(ac[slot]).to_equal(0)
+```
+
+</details>
+
 ## At a Glance
 
 | Field | Value |
@@ -230,8 +254,8 @@ Tests covering ProRes slice entropy.
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 12 |
-| Active scenarios | 12 |
+| Total scenarios | 13 |
+| Active scenarios | 13 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
