@@ -973,6 +973,9 @@ mod interp_ast_guard {
                             return Some(err);
                         }
                     }
+                    if let Some(err) = self.check_is_nil_method_call(receiver, method) {
+                        return Some(err);
+                    }
                     self.check_option_method_call(receiver, method, args)
                 }
                 Expr::OptionalMethodCall { receiver, args, .. } => {
@@ -1105,6 +1108,40 @@ mod interp_ast_guard {
                     None
                 }
                 _ => None,
+            }
+        }
+
+        fn check_is_nil_method_call(&self, receiver: &Expr, method: &str) -> Option<String> {
+            if method != "is_nil" {
+                return None;
+            }
+            if matches!(receiver, Expr::Nil) {
+                return Some(crate::hir::lower::error::is_nil_method_error_message(Some("nil")));
+            }
+            let recv_shape = self.infer_expr_shape(receiver);
+            match &recv_shape {
+                AstShape::Unknown => {
+                    let has_any_user_is_nil = self.symbols.user_methods.values().any(|m| m.contains("is_nil"));
+                    if has_any_user_is_nil {
+                        None
+                    } else {
+                        Some(crate::hir::lower::error::is_nil_method_error_message(None))
+                    }
+                }
+                AstShape::Optional(_) => Some(crate::hir::lower::error::is_nil_method_error_message(None)),
+                AstShape::Struct(name) | AstShape::UserEnum(name) => {
+                    if self
+                        .symbols
+                        .user_methods
+                        .get(name)
+                        .is_some_and(|methods| methods.contains("is_nil"))
+                    {
+                        None
+                    } else {
+                        Some(crate::hir::lower::error::is_nil_method_error_message(Some(name)))
+                    }
+                }
+                other => Some(crate::hir::lower::error::is_nil_method_error_message(other.kind_name())),
             }
         }
 

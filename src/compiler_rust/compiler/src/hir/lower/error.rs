@@ -11,6 +11,24 @@ use super::memory_warning::{MemoryWarningCode, MemoryWarningCollector};
 /// `jit_failure_must_propagate`), so `simple run` exits non-zero.
 pub const LOWERING_TYPE_ERROR_TAG: &str = "error[E1003]";
 
+/// Shared diagnostic text for unresolved `.is_nil()` calls on ordinary
+/// receivers. Matches pure-Simple `35.semantics/resolve_strategies.spl` and
+/// `50.mir/_MirLoweringExpr/method_calls_literals.spl`.
+pub const IS_NIL_BUILTIN_DIAGNOSTIC: &str =
+    "'is_nil' is not a language builtin; use '== nil' or '.?' instead";
+
+/// Format the compile-time/pre-check error for an unresolved `.is_nil()` call.
+pub fn is_nil_method_error_message(type_name: Option<&str>) -> String {
+    match type_name {
+        Some(ty) => format!(
+            "{LOWERING_TYPE_ERROR_TAG}: unresolved method call: is_nil for type '{ty}' ({IS_NIL_BUILTIN_DIAGNOSTIC})"
+        ),
+        None => format!(
+            "{LOWERING_TYPE_ERROR_TAG}: unresolved method call: is_nil ({IS_NIL_BUILTIN_DIAGNOSTIC})"
+        ),
+    }
+}
+
 /// Explicit type arguments on a value callee: `IDENT<types>(` is always a
 /// generic call, so a comparison chain `a < xs[i] > (c)` reaches the call
 /// path as a generic call on `a`. Shared by HIR lowering and the interpreter
