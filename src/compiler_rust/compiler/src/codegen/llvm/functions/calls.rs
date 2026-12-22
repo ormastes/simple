@@ -2848,14 +2848,15 @@ impl LlvmBackend {
                     // An `F64` slot is a C `double`: declared as a word, the argument
                     // travels in an integer register while the callee reads a float
                     // register (`rt_cranelift_fconst` got every constant as garbage).
-                    // Scope: `I64`/`F64` params, `I64` return. See
+                    // The same holds for an `F64` return (`sqrt(1.25)` gave 1.25).
+                    // Scope: `I64`/`F64` params, `I64`/`F64` return. See
                     // doc/08_tracking/bug/seed_llvm_extern_f64_param_passed_in_integer_register_2026-12-01.md
-                    let f64_params_as_double = {
+                    let f64_as_double = {
                         use cranelift_codegen::ir::types::{F64, I64};
                         self.runtime_int_type().get_bit_width() == 64
                             && spec.returns.len() == 1
-                            && spec.returns[0] == I64
-                            && spec.params.iter().any(|ty| *ty == F64)
+                            && (spec.returns[0] == F64
+                                || (spec.returns[0] == I64 && spec.params.iter().any(|ty| *ty == F64)))
                             && spec.params.iter().all(|ty| *ty == I64 || *ty == F64)
                     };
                     let param_types: Vec<inkwell::types::BasicMetadataTypeEnum> = spec
@@ -2868,7 +2869,7 @@ impl LlvmBackend {
                                 context.i16_type().into()
                             } else if *ty == cranelift_codegen::ir::types::I32 {
                                 i32_type.into()
-                            } else if f64_params_as_double && *ty == cranelift_codegen::ir::types::F64 {
+                            } else if f64_as_double && *ty == cranelift_codegen::ir::types::F64 {
                                 context.f64_type().into()
                             } else {
                                 i64_type.into()
@@ -2880,6 +2881,9 @@ impl LlvmBackend {
                         [ret] if *ret == cranelift_codegen::ir::types::I8 => i8_type.fn_type(&param_types, false),
                         [ret] if *ret == cranelift_codegen::ir::types::I16 => context.i16_type().fn_type(&param_types, false),
                         [ret] if *ret == cranelift_codegen::ir::types::I32 => i32_type.fn_type(&param_types, false),
+                        [ret] if f64_as_double && *ret == cranelift_codegen::ir::types::F64 => {
+                            context.f64_type().fn_type(&param_types, false)
+                        }
                         _ => i64_type.fn_type(&param_types, false),
                     };
                     module.add_function(sffi_name, fn_type, None)

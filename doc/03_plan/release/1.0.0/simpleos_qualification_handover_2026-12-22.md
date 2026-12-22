@@ -12,7 +12,7 @@ Production qualification remains open. The tracking update merged at
 | FAT32 journal | #19165, #19387 | Focused native disk images covered read errors, interrupted mirror updates, pending transactions and mounted cache refresh. |
 | ARM64 VirtIO networking | #19165, #19339 | QEMU DHCP and tagged-array runtime ARP passed. The complete Simple guest passes since #19516 (see below). |
 | ARM64 string ownership | #19414 | Seven QEMU lifetime checks passed. The complete filesystem guest link remains unverified. |
-| Release tracking | #19473 | TODOs 1576–1583 recorded as blocked with resume conditions. The 1576 row predates its QEMU pass and still needs updating. |
+| Release tracking | #19473 | TODOs 1576–1583 recorded as blocked with resume conditions. 1576 and 1580 have since passed in QEMU. |
 
 Linux X11 window lifecycle and occlusion passed under software rendering.
 Build evidence is retained under `build/arm64-virtio-poll-dispatch/`,
@@ -31,9 +31,9 @@ Hardware access, driver repair and new failures can extend that schedule.
 | 1577 | SPipe with MC/DC | 1–3 days | Run the tracked FAT32 scenarios and retain executed counts and MC/DC receipts. |
 | 1578 | Linux CUDA/Vulkan | 1–3 days | Execute CUDA compute and verify hardware Vulkan rendering with device evidence. |
 | 1579 | Native Windows | 1–2 days | Verify window creation, input and rendering on Windows. |
-| 1580 | FAT32 power-loss recovery | one owner decision | QEMU matrix ran: 138 of 139 states recover (see below). Decide how a torn first journal header recovers, then rerun. |
-| 1581 | Performance | 1–3 days | Record boot, rendering and I/O results against release criteria. |
-| 1582 | Defensive security | 2–4 days | Verify isolation, permission enforcement and malformed input rejection. |
+| 1580 | FAT32 power-loss recovery | done in QEMU | All 141 power-cut states recover (see below). |
+| 1581 | Performance (now tracked in simple-os) | 1–3 days | Record boot, rendering and I/O results against release criteria. |
+| 1582 | Defensive security (now tracked in simple-os) | 2–4 days | Verify isolation, permission enforcement and malformed input rejection. |
 | 1583 | Release CI | 0.5–2 days | Obtain a clean structural and contract check on the release candidate. |
 
 ## ARM64 guest result (TODO 1576)
@@ -113,24 +113,28 @@ registers, and `el1-permissions` checks this from a running EL0 program.
 
 ## FAT32 power-cut result (TODO 1580)
 
-`scripts/check/check-simpleos-arm64-fat32-replace-powercut.shs` ran 139
-power-cut states, each in a fresh ARM64 QEMU process with `-kernel` boot. In 138
-the volume mounted and the disk outside the journal matched the expected OLD or
-NEW disk byte for byte. The script reports `FAIL` because of the last one:
+`scripts/check/check-simpleos-arm64-fat32-replace-powercut.shs` ran 141
+power-cut states, each in a fresh ARM64 QEMU process with `-kernel` boot. All of
+them passed: the volume mounted, and the disk outside the journal matched the
+expected OLD or NEW disk byte for byte. The guest was built with the admitted
+Stage 2 compiler (`77ef6fae`) and `SIMPLE_LINKER=lld` from the
+sources of #19622, with `JOBS=3 BOOT_TIMEOUT=240`. The acceptance spec passes 10 of 10 on the Rust seed.
 
-- **Open defect:** if the very first journal header is torn, the volume does not
-  mount. See `doc/08_tracking/bug/fat32_torn_first_journal_header_blocks_mount_2026-12-22.md`.
-  The fix changes the recovery protocol, so the FAT32 owner decides it.
-- **Load-sensitive:** a repeat on a busy disk failed six more states, which passed
-  when rerun alone. The driver times out by poll count, so a slow host flush looks
-  like a failed mount. Fix that before using the matrix as a release gate.
+- **Fixed:** a torn first journal header stopped the volume from mounting. Setup
+  now writes an empty journal record, which the owner approved. An older volume
+  that is already in that state still refuses to mount. See
+  `doc/08_tracking/bug/fat32_torn_first_journal_header_blocks_mount_2026-12-22.md`.
+- **Fixed:** the VirtIO block driver gave up after less than 0.5 s, so a slow host
+  flush looked like a failed mount and up to 16 states failed on a busy disk. See
+  `doc/08_tracking/bug/virtio_blk_timeout_counts_polls_not_time_2026-12-22.md`.
+- **Known limit:** if a sector of the older journal bank accepts writes but cannot
+  be read, the next replacement fails and the volume then refuses to mount until
+  the sector is readable. No data is lost.
 - **Fixed on the way:** the ARM64 VirtIO driver could not write a sector, and
   the guest runtime misread small `[u32]` values, compared arrays by address and
   could not read bytes of raw C strings.
 - **Build trap:** `native-build` can restore an old kernel after a boot C change.
   See `doc/08_tracking/bug/native_build_link_reuse_ignores_simpleos_boot_c_2026-12-22.md`.
-- **Not rerun:** the matrix used the guest built before the review fixes to
-  framebuffer readback, nested array comparison and nil text reads.
 - **Not covered:** the public database protocol, real firmware, a physical board.
 
 ## Parallel execution

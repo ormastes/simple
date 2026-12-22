@@ -4224,6 +4224,33 @@ impl<'a> MirLowerer<'a> {
         }
     }
 
+    /// Convert a raw float to the width of the raw float slot it is assigned
+    /// to, returning the value and the type its store must carry. `f32_slot =
+    /// f32 + 1.5` has an F64 right side: storing it as F64 wrote 8 bytes into a
+    /// 4-byte slot on LLVM, and into a module global on every backend.
+    /// Anything but an f32/f64 width mismatch is returned unchanged.
+    /// doc/08_tracking/bug/float_slot_assign_width_mismatch_2026-12-22.md
+    pub(super) fn convert_float_for_slot(
+        &mut self,
+        slot_ty: TypeId,
+        value_ty: TypeId,
+        value: VReg,
+    ) -> MirLowerResult<(VReg, TypeId)> {
+        if !matches!((slot_ty, value_ty), (TypeId::F32, TypeId::F64) | (TypeId::F64, TypeId::F32)) {
+            return Ok((value, value_ty));
+        }
+        self.with_func(|func, current_block| {
+            let dest = func.new_vreg();
+            func.block_mut(current_block).unwrap().instructions.push(MirInst::Cast {
+                dest,
+                source: value,
+                from_ty: value_ty,
+                to_ty: slot_ty,
+            });
+            (dest, slot_ty)
+        })
+    }
+
     pub(super) fn unbox_scalar_for_raw_slot(
         &mut self,
         declared_ty: TypeId,

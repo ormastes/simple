@@ -42,9 +42,13 @@ evaluated mask and true mask. Untouched bits mean NotEvaluated. A fixed nesting
 stack aborts throwing evaluations without inventing an outcome.
 
 Each owner uses a preallocated power-of-two SPSC ring (default 1 MiB; global cap
-default 64 MiB). A record write is O(1): no heap, names, formatting, I/O, global
+default 64 MiB). A record write is expected O(1): no heap, names, formatting, I/O, global
 lock, loader lookup, or provider dispatch. Overflow is explicit drop-newest or
-overwrite-oldest; normal+ treats saturation as incomplete evidence.
+overwrite-oldest; normal+ treats saturation as incomplete evidence. Drop-newest
+skips an evaluation that is already recorded, so a hot loop does not fill the
+buffer. Its lookup table adds at most 32 bytes per 160-byte record (128 KiB for the
+default buffer) outside the byte caps. The overhead limit has not been measured
+again since this change.
 
 The analyzer builds bounded per-condition signature buckets while ingesting E
 evaluations. It retains the lexicographically earliest validated opposite outcome,

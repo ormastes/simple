@@ -44,13 +44,7 @@ Already handled before this change: `group_native_thread_capability.spl` (fails 
 JoinError), `thread_pool.spl` (panics), `multicore_green.spl` (runs inline),
 `thread_pool_state.spl` (status -3) and `host_io.spl` (counts fewer threads).
 
-Still losing it, in the seed's Rust-tree std (`src/compiler_rust/lib/std/src`):
-`infra/parallel.spl` waits on a channel nobody fills, `spec/property/runner.spl` and
-`tooling/testing/parallel.spl` take the nil of the failed join as a result.
-
-Still losing it, in frozen sources: `src/app/office/sheets/calc_session_host.spl` and
-`calc_access_session_host.spl` (no keyboard input, no message) and
-`src/os/port/build_tools/simple_make.spl` (the target counts as built).
+The callers still losing it are tracked in `refused_spawn_ignored_by_remaining_callers_2026-12-22`.
 
 **Not verified:** Windows was compiled against llvm-mingw headers but not run, FreeBSD was
 syntax-checked, Darwin was only read. No x86_64 or board run. The UI server branches have no

@@ -16818,7 +16818,8 @@ void rt_bdd_expect_eq_rv(int64_t actual, int64_t expected) {
         (expected == 1 && (actual == 16 || actual == (int64_t)rt_core_from_special(RT_VALUE_SPECIAL_TRUE))) ||
         (actual == 0 && (expected == 24 || expected == (int64_t)rt_core_from_special(RT_VALUE_SPECIAL_FALSE))) ||
         (expected == 0 && (actual == 24 || actual == (int64_t)rt_core_from_special(RT_VALUE_SPECIAL_FALSE)));
-    int64_t equal = (actual_string || expected_string || actual_array || expected_array)
+    int64_t equal = (actual_string || expected_string || actual_array || expected_array ||
+                     rt_core_as_heap_float(actual) || rt_core_as_heap_float(expected))
         ? rt_native_eq(actual, expected)
         : (bool_equal || rt_core_numeric_arg(actual) == rt_core_numeric_arg(expected));
     if (equal != 1) {

@@ -6,7 +6,7 @@
 # channel and are printed to stdout.
 
 use std.nogc_async_mut.concurrent.channel.{Channel}
-use std.nogc_async_mut.concurrent.thread.{thread_sleep}
+use std.nogc_async_mut.concurrent.thread.{ThreadHandle, thread_sleep}
 use common.ui.widget.{UIEvent}
 use app.ui.ipc.protocol.{parse_ipc_message, build_ipc_render}
 
@@ -17,7 +17,7 @@ extern fn rt_stdin_read_line() -> text?
 # IPC Reader — stdin → event_channel
 # =========================================================================
 
-fn start_ipc_reader(event_channel: Channel):
+pub fn start_ipc_reader(event_channel: Channel):
     """Read stdin lines in a loop, parse each as an IPC message, and
     send the resulting UIEvent to event_channel.
     Stops on a quit message, channel close, or EOF."""
@@ -58,7 +58,7 @@ fn ipc_writer_message(render_payload: text) -> text:
         return render_payload
     build_ipc_render(render_payload)
 
-fn start_ipc_writer(render_channel: Channel):
+pub fn start_ipc_writer(render_channel: Channel):
     """Read render payloads from render_channel and print IPC render messages.
     Stops when the channel is closed and drained."""
     while true:
@@ -68,3 +68,34 @@ fn start_ipc_writer(render_channel: Channel):
             return
         val ipc_msg = ipc_writer_message(render_payload!)
         print ipc_msg
+
+# =========================================================================
+# Both threads
+# =========================================================================
+
+pub struct IpcThreads:
+    reader: ThreadHandle
+    writer: ThreadHandle
+
+pub fn start_ipc_threads(event_channel: Channel, render_channel: Channel, spawn: fn(fn() -> i64) -> ThreadHandle) -> IpcThreads?:
+    """Start the writer, then the reader. None when either was refused; no
+    thread is left running then.
+
+    The reader comes last because it blocks on stdin and cannot be stopped: a
+    reader started before a refused writer would hold up shutdown until the
+    shell sent another line."""
+    var writer = spawn(\:
+        start_ipc_writer(render_channel)
+        0
+    )
+    if writer.handle <= 0:
+        return None
+    val reader = spawn(\:
+        start_ipc_reader(event_channel)
+        0
+    )
+    if reader.handle <= 0:
+        render_channel.close()
+        writer.join()
+        return None
+    Some(IpcThreads(reader: reader, writer: writer))

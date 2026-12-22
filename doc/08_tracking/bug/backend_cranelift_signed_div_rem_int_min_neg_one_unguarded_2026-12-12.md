@@ -1,6 +1,6 @@
 # pure-Simple Cranelift backend emits signed Div and Rem with no INT_MIN by -1 guard
 
-Status: fix-implemented-verification-pending (P2)
+Status: closed.
 Date: 2026-12-12
 
 ## Symptom
@@ -57,3 +57,11 @@ operand. Spec: `test/01_unit/compiler/mir/cranelift_codegen_state_div_guard_spec
   - `test/01_unit/compiler/mir/cranelift_signed_div_guard_prevention_spec.spl`: **1/1 PASS** (`362ms`, `RC=0`, interpreter mode).
   - `src/runtime/runtime_cranelift_bridge_stub.c:158-162`: `rt_cranelift_new_signature` still calls `rt_trap_unimplemented("rt_cranelift_new_signature")`, blocking live native Cranelift execution on `core-c-bootstrap`.
 - **Disposition:** Held `verification_pending`. Added explicit `bug_classification`, `bug_scope_selectors`, `bug_acceptance`, `bug_acceptance_receipts`, and `bug_blockers` so `tracking close --dry-run` refuses cleanly (`rc=1`) instead of `needs_triage`. Evidence: [doc/08_tracking/evidence/wave_r4_cuda_gb10_and_vp_drain_2026-12-22.md](../evidence/wave_r4_cuda_gb10_and_vp_drain_2026-12-22.md).
+
+## 2026-12-22 Linux aarch64 Verification (wave3-lane5, `rc-1.0.0-rc.78`)
+
+- **Status:** closed (fixed).
+- **Evidence:** [vp_close_wave3_lane5_2026-12-22.md](../evidence/vp_close_wave3_lane5_2026-12-22.md)
+- Disassembly confirms `rc.78` `bin/simple-runtime` (SHA-256 `737153014fed8853d82bcb003a9786ddc26317362cd1adb2531edc4f75829a08`) links the real Rust Cranelift AOT bridge (not `src/runtime/runtime_cranelift_bridge_stub.c`).
+- Live ARM64 native Cranelift ELF probe (`compile --format=native --backend=cranelift`) across signed `INT_MIN / -1` and `INT_MIN % -1` (`i8`/`i16`/`i32`/`i64`): `COMPILE_RC=0`, `RUN_RC=0` (`i8=128,0`, `i16=32768,0`, `i32=2147483648,0`, `i64=-9223372036854775808,0`). Emitted ARM64 disassembly confirms `mov x9, #-1; cmp x7, x9; b.eq` guard before `sdiv x11, x6, x7` in `div64` and `div8`.
+- Seed interpreter specs (seed SHA-256 `8fa24ec3f70f7103e1b59f238edf6d55e88568f2faa5bcbda5d64ee35d58eb11`): `cranelift_codegen_state_div_guard_spec.spl` 5/5 PASS, `cranelift_signed_div_guard_prevention_spec.spl` 1/1 PASS, `int_div_guard_inline_spec.spl` 11/11 PASS.

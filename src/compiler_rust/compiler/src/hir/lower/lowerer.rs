@@ -1749,12 +1749,18 @@ impl Lowerer {
     ) -> super::error::LowerResult<Option<&'a ScopedExternDecl>> {
         use super::error::LowerError;
 
-        if !self.has_extern_aliases {
-            return Ok(None);
-        }
         let owner = self.current_function_owner.as_deref();
         let importer = owner.unwrap_or("<entry>");
         let binding = self.flatten_owner_import_bindings.get(importer).and_then(|bindings| bindings.get(name));
+        // `use m.{close as native_close}` of a plain extern: the link symbol is
+        // the DECLARED name. `function_aliases` only holds the entry module's
+        // own aliases, so an imported module's rename reached codegen as an
+        // undefined `native_close`.
+        let renamed = binding.is_some_and(|(_, source_name)| source_name != name)
+            && !self.hidden_private_extern_aliases.contains(name);
+        if !self.has_extern_aliases && !renamed {
+            return Ok(None);
+        }
         let aliases = self.flatten_extern_owner_links.get(name).into_iter().flatten();
         if !aliases.clone().any(|decl| decl.aliased) && binding.is_none() {
             return Ok(None);
@@ -1828,7 +1834,7 @@ impl Lowerer {
             }
         }
         if let Some(decl) = resolved {
-            return Ok(decl.aliased.then_some(decl));
+            return Ok((decl.aliased || renamed).then_some(decl));
         }
         if aliases.clone().any(|decl| decl.aliased) {
             return Err(LowerError::UnknownVariable(format!("extern alias '{name}' is outside this module's scope")));

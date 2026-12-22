@@ -6,7 +6,7 @@ evidence found in the body. This is bookkeeping, not verification.
 
 **Date:** 2026-07-17
 **Severity:** Critical (silent wrong output escalating to crash; core string-indexing feature)
-**Status:** partial — native safety/source fix added; dual-backend execution and UTF-8 semantics remain pending
+**Status:** closed.
 **Task:** #178 native text interpolation + string ops verification round 2 (lane S47)
 
 ## Symptom
@@ -146,3 +146,11 @@ than reaching the raw-pointer `emit_gep`/`emit_load` fallback.
   `NATIVE_PARITY_CASES=text_bracket_index sh scripts/check/check-native-seed-parity.shs`
   (case at scripts/check/check-native-seed-parity.shs:2258, strict dual-backend,
   exact-output compared).
+
+## Verification 2026-12-22 (wave3-lane6, `rc-1.0.0-rc.78` `linux-aarch64`)
+
+- **Status:** closed (fixed).
+- **Evidence:** [vp_close_wave3_lane6_2026-12-22.md](../evidence/vp_close_wave3_lane6_2026-12-22.md)
+- Completes dual-backend acceptance alongside the 2026-12-18 `plan15-lane-b` LLVM Stage-3 PASS (previously held solely because Cranelift was unavailable in `simple-p3`).
+- `rc.78` Cranelift ARM64 ELF (`compile --format=native --backend=cranelift`) Repro 1 (`"café"[0]`, `"café"[3]`) + Repro 2 (`"hello"[1] == "e"`) + tagged concat (`("wo" + "rld")[2]`): `COMPILE_RC=0`, `REPROS_RC=0`, stdout `L2:c|END`, `L3:é|END`, `MATCH|END`, `raw=e/1;tagged=r/1;eq=true`.
+- Seed interpreter specs (seed SHA-256 `8fa24ec3f70f7103e1b59f238edf6d55e88568f2faa5bcbda5d64ee35d58eb11`): `test/01_unit/compiler/mir/text_bracket_slice_codepoint_lowering_spec.spl` 11/11 PASS, `test/01_unit/bugs/text_bracket_slice_char_index_spec.spl` 16/16 PASS.

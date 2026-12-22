@@ -6,6 +6,7 @@
  * everything else is refused. "AS/OK" is a relative name for /OK/A: the caller
  * must use the path it gets back, not the one the program passed. */
 static __typeof__(g_svc_fds[0]) left_open;
+#ifndef NO_OWNER
 int64_t spl_shim_file_path_authorize(uint64_t operation, uint64_t user_path, uint64_t len, uint64_t flags,
     uint64_t out, uint64_t cap)
 {
@@ -17,12 +18,19 @@ int64_t spl_shim_file_path_authorize(uint64_t operation, uint64_t user_path, uin
         /* As if a nested launch had been prepared: exit must not trust this. */
         arm64_recorded_user_root = 0x1000;
     }
+    if (operation == 34) { /* stat: also the way to a granted file, else "no such file" */
+        if (!__builtin_strncmp(path, "/OK/", 4) || !__builtin_strncmp(path, "/RO/", 4) ||
+            !__builtin_strcmp(path, "/")) return (int64_t)len;
+        __builtin_strcpy(path, "/OK/A");
+        return -2;
+    }
     if (!__builtin_strncmp(path, "/OK/", 4) ||
         (!__builtin_strncmp(path, "/RO/", 4) && operation == 30 && !(flags & (SVC_O_ACCMODE | SVC_O_CREAT))))
         return (int64_t)len;
     __builtin_strcpy(path, "/OK/A"); /* a refused caller must not use this */
     return -1;
 }
+#endif
 
 #define CALL(n) "mov x8, #" #n "\nsvc #0\n"
 #define STEP(n) "mov x20, #" #n "\n"
@@ -32,10 +40,13 @@ int64_t spl_shim_file_path_authorize(uint64_t operation, uint64_t user_path, uin
 #define OPEN(name, flags) "adr x0, " #name "\nmov x1, #5\nmov x2, #" #flags "\n" CALL(30)
 #define UNLINK(name) "adr x0, " #name "\nmov x1, #5\n" CALL(39)
 #define RENAME(old, new) "adr x0, " #old "\nmov x1, #5\nadr x2, " #new "\nmov x3, #5\n" CALL(44)
+#define STAT(name, len) "adr x0, " #name "\nmov x1, #" #len "\nmov x2, #0x10000\nmov x3, #0\n" CALL(34)
+#define HIDDEN "cmn x0, #2\n" EXPECT("eq")
 #define IO(fd, n) "mov x0, " fd "\nmov x1, #0x10000\nmov x2, #4\n" CALL(n)
 #define NAMES "ok_a: .ascii \"/OK/A\"\nok_b: .ascii \"/OK/B\"\nok_z: .ascii \"/OK/Z\"\n" \
-    "ro_f: .ascii \"/RO/F\"\nno_s: .ascii \"/NO/S\"\nno_n: .ascii \"/NO/N\"\nalias: .ascii \"AS/OK\"\n"
+    "ro_f: .ascii \"/RO/F\"\nno_s: .ascii \"/NO/S\"\nno_n: .ascii \"/NO/N\"\nalias: .ascii \"AS/OK\"\nslash: .ascii \"/\"\n"
 extern const unsigned char first_begin[], first_end[], second_begin[], second_end[];
+extern const unsigned char unowned_begin[], unowned_end[];
 __asm__(
     ".pushsection .rodata.user,\"a\"\n.balign 4\nfirst_begin:\n"
     STEP(1) OPEN(ok_a, 66) "cmp x0, #3\n" EXPECT("eq") IO("#3", 32) "cmp x0, #4\n" EXPECT("eq")
@@ -43,6 +54,10 @@ __asm__(
     STEP(3) OPEN(no_n, 66) REFUSED OPEN(no_n, 0) REFUSED
     STEP(4) OPEN(no_s, 577) REFUSED              /* must not truncate it either */
     STEP(5) OPEN(alias, 0) "cmp x0, #4\n" EXPECT("eq") IO("#4", 31) "cmp x0, #4\n" EXPECT("eq")
+    /* A refused file and a missing one must look the same. */
+    STEP(13) STAT(no_s, 5) HIDDEN STAT(no_n, 5) HIDDEN
+    STEP(14) STAT(ro_f, 5) DONE STAT(slash, 1) DONE
+    STEP(15) STAT(alias, 5) DONE "mov x1, #0x10000\nldr w1, [x1, #48]\ncmp w1, #4\n" EXPECT("eq")
     STEP(6) UNLINK(no_s) REFUSED
     STEP(7) RENAME(ok_a, no_s) REFUSED RENAME(no_s, ok_b) REFUSED
     STEP(8) OPEN(ro_f, 0) "cmp x0, #5\n" EXPECT("eq")
@@ -57,7 +72,12 @@ __asm__(
     STEP(20) IO("#9", 31) "cmn x0, #9\n" EXPECT("eq") IO("#9", 32) "cmn x0, #9\n" EXPECT("eq")
     STEP(21) "mov x0, #9\nmov x1, #0\n" CALL(43) "cmn x0, #9\n" EXPECT("eq")
     STEP(22) "mov x0, #9\n" CALL(33) "cmn x0, #9\n" EXPECT("eq")
-    "mov x0, #0\n" CALL(0) "b .\nsecond_end:\n.popsection\n");
+    "mov x0, #0\n" CALL(0) "b .\nsecond_end:\n"
+    /* No permission check linked in: everything is refused. */
+    ".balign 4\nunowned_begin:\n"
+    STEP(30) "adr x0, u_f\nmov x1, #5\nmov x2, #0\n" CALL(30) REFUSED
+    STEP(31) STAT(u_f, 5) HIDDEN STAT(u_root, 1) HIDDEN
+    "mov x0, #0\n" CALL(0) "b .\nu_f: .ascii \"/RO/F\"\nu_root: .ascii \"/\"\nunowned_end:\n.popsection\n");
 
 static int seed(int slot, const char *path)
 {
@@ -90,6 +110,9 @@ static uint64_t run(const unsigned char *begin, const unsigned char *end)
 static uint64_t check(void)
 {
     if (!seed(0, "/NO/S") || !seed(1, "/RO/F")) return 80;
+#ifdef NO_OWNER
+    return run(unowned_begin, unowned_end);
+#endif
     uint64_t failure = run(first_begin, first_end);
     if (failure) return failure;
     int secret = svc_ram_find("/NO/S");

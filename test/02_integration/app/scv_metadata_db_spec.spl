@@ -15,7 +15,8 @@ Audience: Maintainers of the SCV metadata layer.
 """
 # @req: REQ-SCV-METADATA-DB-001
 use std.spec.{describe, it, expect, step}
-use app.io.mod (file_exists, dir_create)
+use app.io.mod (file_exists, dir_create, file_write)
+use compiler.driver.scv.core.{scv_meta_dir}
 use compiler.driver.scv.store.{scv_init_repo}
 use compiler.driver.scv.identity.{scv_identity_allocate, scv_identity_record_move, scv_identity_record_copy}
 use compiler.driver.scv.metadata_db.{ScvMetaInsert, scv_metadb_open, scv_metadb_path, scv_metadb_tables, scv_metadb_columns, scv_metadb_migrate_identity}
@@ -159,3 +160,51 @@ describe "scv metadata db (SdnDatabase backend, WAL)":
         expect(m.count("identity_relation")).to_equal(4)
         expect(m.wal.entries.len()).to_equal(4)
         expect(m.wal.sequence_counter).to_equal(4)
+
+    it "refuses a value that the WAL or the snapshot cannot give back":
+        step("Settle one good row, then offer rows that would damage the store")
+        val root = _repo("unstorable")
+        var m = scv_metadb_open(root)
+        expect(m.save()).to_equal(true)
+        expect(m.insert("logical_change", ["ch_1", "good", "open", "1"])).to_equal(true)
+        for title in ["two\nlines", "two\rlines", "one \" quote", "one \", quote", "\"quoted\"", "comma, end\\", " lead", "trail ", "a\\\"b\"", "x\\\", y\""]:
+            expect(m.insert("logical_change", ["ch_2", title, "open", "1"])).to_equal(false)
+            expect(m.insert_batch([ScvMetaInsert(table: "logical_change", values: ["ch_2", title, "open", "1"])])).to_equal(false)
+        for key in ["", "a|b", "#ch", "a\nb"]:
+            expect(m.insert("logical_change", [key, "title", "open", "1"])).to_equal(false)
+            expect(m.insert_batch([ScvMetaInsert(table: "logical_change", values: [key, "title", "open", "1"])])).to_equal(false)
+        step("Every refusal left the WAL alone, so both reopens still find the good row")
+        expect(m.wal.sequence_counter).to_equal(2)
+        var replayed = scv_metadb_open(root)
+        expect(replayed.open_error).to_equal("")
+        expect(replayed.count("logical_change")).to_equal(1)
+        expect(replayed.save()).to_equal(true)
+        var saved = scv_metadb_open(root)
+        expect(saved.open_error).to_equal("")
+        expect(saved.count("logical_change")).to_equal(1)
+
+    it "counts the identity lines that a migration could not import":
+        val root = _repo("mig_refused")
+        val dir = scv_meta_dir(root)
+        file_write(dir + "/file_identity.sdn", "file_1|a.txt|c1|new|live\nfile_2|q\"x|c1|new|live\nfile_3|short\n")
+        file_write(dir + "/identity_edges.sdn", "file_1|file_1|create|c1|1000|new|fim-1|accepted\nfile_2|file_2|create|c1|1000|q\"x|fim-1|accepted\n")
+        var m = scv_metadb_open(root)
+        expect(scv_metadb_migrate_identity(root, m)).to_equal("files=1,edges=1,refused=3")
+        expect(scv_metadb_open(root).count("file_entity")).to_equal(1)
+
+    it "gives commas, pipes and paired quotes back unchanged from the WAL and the snapshot":
+        val root = _repo("storable")
+        val titles = ["a, b", "a|b", "x |y, z|", "say \"hi\", x", "back\\slash", "", "# note", "일본"]
+        var m = scv_metadb_open(root)
+        expect(m.save()).to_equal(true)
+        for i in 0..titles.len():
+            expect(m.insert("logical_change", ["ch_{i}", titles[i], "open", "1"])).to_equal(true)
+        var replayed = scv_metadb_open(root)
+        expect(replayed.open_error).to_equal("")
+        for i in 0..titles.len():
+            expect(replayed.row("logical_change", "ch_{i}").unwrap().get("title") ?? "<none>").to_equal(titles[i])
+        expect(replayed.save()).to_equal(true)
+        var saved = scv_metadb_open(root)
+        expect(saved.open_error).to_equal("")
+        for i in 0..titles.len():
+            expect(saved.row("logical_change", "ch_{i}").unwrap().get("title") ?? "<none>").to_equal(titles[i])
