@@ -2630,6 +2630,7 @@ class FontRenderer:
             if not stepped:
                 self.atlas_owner_sequence = self.atlas_owner_sequence + 1
             self.atlas_unpublished_mutation = false
+            self.staged_atlas_empty = font_atlas_pixel_count(self.atlas_live) == 0
             self.staged_atlas_generation = self.atlas_generation
             self.staged_atlas_owner_sequence = self.atlas_owner_sequence
             var dirty = self.staged_dirty_rects
@@ -4723,15 +4724,23 @@ class FontRenderer:
         # glyph on the interpreter lane) was never drawn.
         # A tile plan (`stage_atlas_tile_plan`) defers nothing: it stages no cells.
         # An A8 run (`lcd_a8`) defers nothing: its cells are not the LCD frame.
-        self.lcd_defer_cells = not self.tile_plan_mode and not self.lcd_a8 and (self._lcd_applies(config.size) or self._gray_applies(config.size))
+        val defer_cells = not self.tile_plan_mode and not self.lcd_a8 and (self._lcd_applies(config.size) or self._gray_applies(config.size))
+        self.lcd_defer_cells = defer_cells
         self._stage_text_with_advances_active(content, advance_widths, color, config, pen_origin_milli, size_milli, letter_milli, word_milli)
         if self.lcd_defer_cells:
             self.lcd_defer_cells = false
             if not self._lcd_resolve_deferred_cells(config.size):
-                # Atlas full: start it over and stage with every cell up
-                # front, as `_stage_text_active` does on its own overflow.
+                # Atlas full: start over on an empty atlas with deferral kept
+                # so phased/fractional runs do not double-pack unused phase-0
+                # cells; fall back to non-deferred staging only if a cell still
+                # overflows (so `_stage_text_active` sets `staged_atlas_overflow`).
                 self._reset_font_atlas(self.atlas_face_generation, self.atlas_font_identity)
+                self.lcd_defer_cells = defer_cells
                 self._stage_text_with_advances_active(content, advance_widths, color, config, pen_origin_milli, size_milli, letter_milli, word_milli)
+                self.lcd_defer_cells = false
+                if not self._lcd_resolve_deferred_cells(config.size):
+                    self._reset_font_atlas(self.atlas_face_generation, self.atlas_font_identity)
+                    self._stage_text_with_advances_active(content, advance_widths, color, config, pen_origin_milli, size_milli, letter_milli, word_milli)
         self._apply_staged_config(config)
         if run_key != "":
             self._keep_staged_run(run_key, advance_widths)
