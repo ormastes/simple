@@ -54,11 +54,22 @@ fn unsigned_binop_probe(left_kind: MirTypeKind, right_kind: MirTypeKind,
     if result_type == None:
         fail("real binary lowering did not retain its result type")
         return UnsignedBinopProbe(result_kind: MirTypeKind.Unit, operand_kinds: [])
+    # A quotient, remainder, bit operation or shift of a narrow type is computed
+    # as i64 and then narrowed: look through that cast to the operation.
+    var operation_id = result.id
+    for instruction in lowering.builder.instructions:
+        match instruction.kind:
+            case MirInstKind.Cast(destination, source, _):
+                if destination.id == result.id:
+                    match source.kind:
+                        case MirOperandKind.Copy(local): operation_id = local.id
+                        case _: ()
+            case _: ()
     var operands: [MirTypeKind] = []
     for instruction in lowering.builder.instructions:
         match instruction.kind:
             case MirInstKind.BinOp(destination, lowered_op, lhs, rhs):
-                if destination.id == result.id:
+                if destination.id == operation_id:
                     if op == HirBinOp.Is: expect(lowered_op).to_equal(MirBinOp.Eq)
                     if op == HirBinOp.IsNot: expect(lowered_op).to_equal(MirBinOp.Ne)
                     for operand in [lhs, rhs]:
@@ -220,11 +231,32 @@ describe "same-width unsigned MIR arithmetic":
                 for op in [HirBinOp.Lt, HirBinOp.Eq, HirBinOp.NotEq]:
                     unsigned_annotated_binding_probe(kind, signed_word, op)
 
-    it "preserves the existing mixed-width and signed arithmetic policies":
+    it "preserves the existing mixed-width arithmetic policy":
         for op in [HirBinOp.Add, HirBinOp.Sub, HirBinOp.Mul]:
             expect(unsigned_binop_probe(MirTypeKind.U8, MirTypeKind.U16, op).result_kind).to_equal(MirTypeKind.I64)
             expect(unsigned_binop_probe(MirTypeKind.U8, MirTypeKind.I64, op).result_kind).to_equal(MirTypeKind.I64)
-            expect(unsigned_binop_probe(MirTypeKind.I8, MirTypeKind.I8, op).result_kind).to_equal(MirTypeKind.I64)
+            expect(unsigned_binop_probe(MirTypeKind.I8, MirTypeKind.I32, op).result_kind).to_equal(MirTypeKind.I64)
+            expect(unsigned_binop_probe(MirTypeKind.I32, MirTypeKind.I64, op).result_kind).to_equal(MirTypeKind.I64)
+
+    # This spec used to pin I8 op I8 -> I64. That was the defect: the sum kept
+    # bits i8 cannot hold, so a division or comparison of it was wrong
+    # (selfhosted_signed_narrow_int_no_wrap_2026-12-22).
+    it "retains each signed width at every arithmetic operation":
+        for op in [HirBinOp.Add, HirBinOp.Sub, HirBinOp.Mul]:
+            for kind in [MirTypeKind.I8, MirTypeKind.I16, MirTypeKind.I32]:
+                val result = unsigned_binop_probe(kind, kind, op)
+                expect(result.result_kind).to_equal(kind)
+                expect(result.operand_kinds).to_equal([kind, kind])
+            val word = unsigned_binop_probe(MirTypeKind.I64, MirTypeKind.I64, op)
+            expect(word.result_kind).to_equal(MirTypeKind.I64)
+            expect(word.operand_kinds).to_equal([MirTypeKind.I64, MirTypeKind.I64])
+
+    it "never truncates the wider operand of a signed comparison":
+        for op in [HirBinOp.Eq, HirBinOp.NotEq, HirBinOp.Lt, HirBinOp.LtEq, HirBinOp.Gt, HirBinOp.GtEq]:
+            for (narrow, wide) in [(MirTypeKind.I8, MirTypeKind.I32), (MirTypeKind.I16, MirTypeKind.I64), (MirTypeKind.I32, MirTypeKind.I64), (MirTypeKind.I32, MirTypeKind.U64)]:
+                expect(unsigned_binop_probe(narrow, wide, op).operand_kinds).to_equal([MirTypeKind.I64, MirTypeKind.I64])
+                expect(unsigned_binop_probe(wide, narrow, op).operand_kinds).to_equal([MirTypeKind.I64, MirTypeKind.I64])
+            expect(unsigned_binop_probe(MirTypeKind.I32, MirTypeKind.I32, op).operand_kinds).to_equal([MirTypeKind.I32, MirTypeKind.I32])
 
     it "widens narrow unsigned comparisons without discarding signed values or bounds":
         for op in [HirBinOp.Eq, HirBinOp.NotEq, HirBinOp.Is, HirBinOp.IsNot, HirBinOp.Lt, HirBinOp.LtEq, HirBinOp.Gt, HirBinOp.GtEq]:
@@ -245,11 +277,20 @@ describe "same-width unsigned MIR arithmetic":
             for kind in [MirTypeKind.U8, MirTypeKind.U16, MirTypeKind.U32]:
                 val forward = unsigned_binop_probe(kind, MirTypeKind.I64, op)
                 val reverse = unsigned_binop_probe(MirTypeKind.I64, kind, op)
-                expect(forward.result_kind).to_equal(MirTypeKind.I64)
+                # A shift has the type of its left operand whatever the count
+                # is; `<<` on u8 and u16 stays wide (the seed's interpreter and
+                # JIT disagree on it).
+                val shift_result = match op:
+                    case HirBinOp.Shr: kind
+                    case HirBinOp.Shl: if kind == MirTypeKind.U32: kind else: MirTypeKind.I64
+                    case _: MirTypeKind.I64
+                expect(forward.result_kind).to_equal(shift_result)
                 expect(forward.operand_kinds).to_equal([MirTypeKind.I64, MirTypeKind.I64])
                 expect(reverse.operand_kinds).to_equal([MirTypeKind.I64, MirTypeKind.I64])
+        # Still divided as i64, but the quotient of two u16 is a u16: left as
+        # i64, `(x / y) * z` did not wrap where the seed wraps it.
         val division = unsigned_binop_probe(MirTypeKind.U16, MirTypeKind.U16, HirBinOp.Div)
-        expect(division.result_kind).to_equal(MirTypeKind.I64)
+        expect(division.result_kind).to_equal(MirTypeKind.U16)
         expect(division.operand_kinds).to_equal([MirTypeKind.I64, MirTypeKind.I64])
 
     it "retains operand width for unsigned negation and complement":

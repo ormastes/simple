@@ -1,8 +1,8 @@
 # Explicit payload owners survive import-surface projection.
 use compiler.hir.hir_types.{SymbolId, HirType, HirTypeKind}
 use compiler.common.layout_attributes.{layoutattr_default_}
-use compiler.hir.hir_definitions.{HirExpr, HirExprKind}
-use compiler.hir.hir_operators.{HirBinOp}
+use compiler.hir.hir_definitions.{HirExpr, HirExprKind, hir_narrow_int_code, hir_type_is_u64, hir_plain_int_literal}
+use compiler.hir.hir_operators.{HirBinOp, HirUnaryOp}
 use compiler.hir.bracket_local_capture.{bracket_predicate_captures, bracket_presence_comparison, bracket_default_kind, bracket_comparison_types, bracket_negated_literal_kind}
 # HIR lowering - Core expression dispatch.
 use compiler.common.dependency.visibility.{Visibility}
@@ -1774,6 +1774,9 @@ impl HirLowering:
                                         type_: HirType(kind: HirTypeKind.Array(mc_dict_value, None), span: e.span),
                                         span: e.span)
                                 case _: ()
+                    if method_name_t == "__plus_merge__":
+                        return HirExpr(kind: HirExprKind.MethodCall(self.narrow_typed_plus_merge_receiver(mc_lowered_receiver, hir_args), method_name_t, hir_args, mc_resolution),
+                            has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: e.span), span: e.span)
                     # Fast-path guard: skip by-value receiver copy for ordinary method calls.
                     if method_name_t == "attributed_at_site" or method_name_t == "attributed_with_prior_at_site":
                         self.validate_attributed_collection_factory(
@@ -2310,6 +2313,34 @@ impl HirLowering:
                             self.check_char_condition(lowered_right)
                         case _: pass
                     self.check_char_int_binary(hir_op, lowered_left, lowered_right, e.span)
+                    # A narrow result keeps its type, so the interpreter wraps
+                    # it and a `val` bound to it has that type.
+                    val narrow_type: HirType = self.narrow_int_result_type(hir_op, lowered_left, lowered_right)
+                    match narrow_type.kind:
+                        case HirTypeKind.Int(_, _):
+                            return HirExpr(kind: HirExprKind.Binary(hir_op, lowered_left, lowered_right), has_type_: true, type_: narrow_type, span: e.span)
+                        case _: ()
+                    # u64 arithmetic and a u64 shift keep the type, and the
+                    # left operand of a u64 shift carries it: the interpreter
+                    # reads the sign of `>>` from the operand's type, which a
+                    # bare name does not carry on its own.
+                    # Bug: selfhosted_u64_shift_right_sign_fills_2026-12-22
+                    match hir_op:
+                        case HirBinOp.Shl | HirBinOp.Shr:
+                            val shifted_type: HirType = self.binding_source_type(lowered_left)
+                            if hir_type_is_u64(shifted_type):
+                                val typed_left = if lowered_left.has_type_: lowered_left else: HirExpr(kind: lowered_left.kind, has_type_: true, type_: shifted_type, span: lowered_left.span)
+                                return HirExpr(kind: HirExprKind.Binary(hir_op, typed_left, lowered_right), has_type_: true, type_: shifted_type, span: e.span)
+                        case HirBinOp.Add | HirBinOp.Sub | HirBinOp.Mul | HirBinOp.Div | HirBinOp.Mod | HirBinOp.Pow | HirBinOp.BitAnd | HirBinOp.BitOr | HirBinOp.BitXor:
+                            # A plain literal takes the type of the u64 beside it
+                            # (`a + 1`, `a * 31`, `a | 1`).
+                            val wide_left_type: HirType = self.binding_source_type(lowered_left)
+                            val wide_right_type: HirType = self.binding_source_type(lowered_right)
+                            if hir_type_is_u64(wide_left_type) and (hir_type_is_u64(wide_right_type) or hir_plain_int_literal(lowered_right.kind) >= 0):
+                                return HirExpr(kind: HirExprKind.Binary(hir_op, lowered_left, lowered_right), has_type_: true, type_: wide_left_type, span: e.span)
+                            if hir_type_is_u64(wide_right_type) and hir_plain_int_literal(lowered_left.kind) >= 0:
+                                return HirExpr(kind: HirExprKind.Binary(hir_op, lowered_left, lowered_right), has_type_: true, type_: wide_right_type, span: e.span)
+                        case _: ()
                     HirExprKind.Binary(hir_op, lowered_left, lowered_right)
 
             case ExprKind.Unary(op, operand):
@@ -2319,6 +2350,15 @@ impl HirLowering:
                 val un_lowered: HirExpr = self.lower_hir_expr(un_operand_t)
                 match hir_op:
                     case HirUnaryOp.Not: self.check_char_condition(un_lowered)
+                    case HirUnaryOp.Neg | HirUnaryOp.BitNot:
+                        val un_type: HirType = self.binding_source_type(un_lowered)
+                        val un_code = hir_narrow_int_code(un_type)
+                        # `-` and `~` keep the operand's type, so the interpreter
+                        # wraps the result as native code does: `~0u32` is
+                        # 4294967295. A u64 keeps its type for a later `>>`.
+                        # Bug: selfhosted_unsigned_bitnot_lanes_disagree_2026-12-22
+                        if un_code != 0 or hir_type_is_u64(un_type):
+                            return HirExpr(kind: HirExprKind.Unary(hir_op, un_lowered), has_type_: true, type_: un_type, span: e.span)
                     case _: pass
                 HirExprKind.Unary(hir_op, un_lowered)
 
@@ -2400,7 +2440,10 @@ impl HirLowering:
                                     type_: HirType(kind: HirTypeKind.Array(fb_dict_value, None), span: e.span),
                                     span: e.span)
                             case _: ()
-                HirExprKind.MethodCall(lowered_method_receiver, method_name_t, hir_args, fallback_resolution)
+                if method_name_t == "__plus_merge__":
+                    HirExprKind.MethodCall(self.narrow_typed_plus_merge_receiver(lowered_method_receiver, hir_args), method_name_t, hir_args, fallback_resolution)
+                else:
+                    HirExprKind.MethodCall(lowered_method_receiver, method_name_t, hir_args, fallback_resolution)
 
             case ExprKind.MatchCase(scrutinee, arms):
                 # The scrutinee is lowered FIRST and OUTSIDE every arm scope:

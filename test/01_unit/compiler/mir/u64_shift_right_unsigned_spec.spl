@@ -1,0 +1,130 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/70.backend/backend/interpreter_binop.spl
+# @req REQ-SSPEC-UNIT
+"""
+# `>>` of a u64 is a logical shift wherever the value comes from
+
+Reproducer and prevention for
+`selfhosted_u64_shift_right_sign_fills_2026-12-22`: a u64 of 2^63 or more read
+from a local, a literal or a sum was shifted as an i64.
+
+Every program runs twice: on the HIR interpreter, and as LLVM IR built with
+clang and run. The expected values are those of the Rust seed.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_write, dir_create_all, cwd_process, process_run_timeout}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir_opt.mod.{optimize_module, OptLevel}
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.backend.llvm_capability.{find_clang_portable}
+
+fn us_interpret(source: text) -> text:
+    val ast = parse_full_frontend(source, "us.spl", "us", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("us.spl")
+    val hir = hir_lowering.lower_module(ast)
+    for error in hir_lowering.errors:
+        return "hir: " + error.message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "other"
+        case Err(e): "error: " + e.message
+
+fn us_native(source: text, name: text, count: i64, level: OptLevel) -> text:
+    """Exit-checked stdout of the clang-built program, or the first error."""
+    val ast = parse_full_frontend(source, name + ".spl", name, Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(name + ".spl")
+    val hir = hir_lowering.lower_module(ast)
+    for error in hir_lowering.errors:
+        return "hir: " + error.message
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val mir = optimize_module(mir_lowering.lower_module(hir), level)
+    for error in mir_lowering.errors:
+        return "mir: " + error.message
+    var llvm = MirToLlvm.create(name, CodegenTarget.Host, None)
+    val ir = llvm.translate_module(mir)
+    if llvm.codegen_errors.len() > 0:
+        return "llvm: " + llvm.codegen_errors[0]
+    val dir = cwd_process() + "/build/test/u64_shift_right_unsigned"
+    expect(dir_create_all(dir)).to_equal(true)
+    val base = dir + "/" + name
+    val entry = "#include <stdio.h>\nextern long long answer(long long) __asm__(\"" + name + ".answer\");\n" +
+        "int main(void) \{ for (int i = 0; i < " + count.to_text() + "; i++) printf(i ? \" %lld\" : \"%lld\", answer(i)); return 0; \}\n"
+    expect(file_write(base + ".ll", ir)).to_equal(true)
+    expect(file_write(base + ".c", entry)).to_equal(true)
+    val clang = find_clang_portable()
+    expect(clang == "").to_equal(false)
+    val (_, cerr, crc) = process_run_timeout(clang, ["-O1", "-Wno-override-module", base + ".ll", base + ".c", "-o", base + ".exe"], 120000)
+    if crc != 0:
+        return "clang: " + cerr
+    val (out, err, rc) = process_run_timeout(base + ".exe", [], 60000)
+    if rc != 0: "exit " + rc.to_text() + err else: out
+
+fn us_both(name: text, functions: text, answers: [text]) -> text:
+    us_both_at(name, functions, answers, OptLevel.NoOpt)
+
+fn us_both_at(name: text, functions: text, answers: [text], level: OptLevel) -> text:
+    """`answer(k)` returns the k-th answer; the interpreted `main` prints all."""
+    var program = functions + "\npub fn answer(k: i64) -> i64:\n"
+    var line = "fn main() -> text:\n    \""
+    var i = 0
+    for answer in answers:
+        program = program + "    if k == " + i.to_text() + ":\n        return " + answer + "\n"
+        line = line + (if i > 0: " " else: "") + "\{answer(" + i.to_text() + ")\}"
+        i = i + 1
+    program = program + "    0 - 1\n\n"
+    us_interpret(program + line + "\"\n") + " | " + us_native(program, name, answers.len(), level)
+
+
+fn us_twice(expected: text) -> text:
+    expected + " | " + expected
+
+val US_TOP = "9223372036854775807"
+
+describe "u64 right shift":
+    it "is logical for a parameter and for a cast":
+        val functions = "fn param(w: u64, n: u64) -> u64:\n    w >> n\n\n" +
+            "fn cast(a: i64) -> i64:\n    ((a as u64) >> 1u64) as i64\n\n"
+        expect(us_both("us_param", functions, ["param(18446744073709551615u64, 1u64) as i64", "cast(-2)"])).to_equal(us_twice(US_TOP + " " + US_TOP))
+
+    it "is logical for a typed local":
+        val functions = "fn carry(a: u32, b: u32) -> i64:\n    val wide: u64 = (a as u64) * (b as u64)\n    (wide >> 32u64) as i64\n\n" +
+            "fn lit() -> i64:\n    val big: u64 = 18446744073709551615\n    (big >> 1) as i64\n\n" +
+            "fn mutable(a: u64) -> i64:\n    var w: u64 = a\n    w = w + 1u64\n    (w >> 63u64) as i64\n\n"
+        expect(us_both("us_local", functions, ["carry(4000000000u32, 4000000000u32)", "lit()", "mutable(9223372036854775807u64)"])).to_equal(us_twice("3725290298 " + US_TOP + " 1"))
+
+    it "is logical for the result of u64 arithmetic":
+        val functions = "fn sum(a: u64, b: u64) -> i64:\n    ((a + b) >> 60u64) as i64\n\n" +
+            "fn twice(a: u64) -> i64:\n    ((a >> 1u64) >> 1u64) as i64\n\n"
+        expect(us_both("us_expr", functions, ["sum(9223372036854775808u64, 9223372036854775807u64)", "twice(18446744073709551615u64)"])).to_equal(us_twice("15 4611686018427387903"))
+
+    it "stays arithmetic for i64":
+        val functions = "fn signed(a: i64) -> i64:\n    val w: i64 = a\n    w >> 1\n\n"
+        expect(us_both("us_signed", functions, ["signed(-8)"])).to_equal(us_twice("-4"))
+
+    it "is logical when the other operand is a plain literal":
+        val functions = "fn plus(a: u64) -> i64:\n    ((a + 1) >> 60u64) as i64\n\n" +
+            "fn times(a: u64) -> i64:\n    ((a * 31) >> 7u64) as i64\n\n" +
+            "fn bits(a: u64) -> i64:\n    ((a | 1) >> 1u64) as i64\n\n" +
+            "fn first(a: u64) -> i64:\n    ((1 + a) >> 60u64) as i64\n\n" +
+            "fn signed(a: i64) -> i64:\n    (a + 1) >> 1\n\n"
+        expect(us_both("us_mixed", functions, ["plus(9223372036854775808u64)", "times(9223372036854775808u64)", "bits(9223372036854775808u64)", "first(9223372036854775808u64)", "signed(-9)"])).to_equal(us_twice("8 72057594037927936 4611686018427387904 8 -4"))
+
+    it "is logical in optimised native code":
+        val functions = "fn lit() -> i64:\n    val big: u64 = 18446744073709551615\n    (big >> 1) as i64\n\n" +
+            "fn sum(a: u64, b: u64) -> i64:\n    ((a + b) >> 60u64) as i64\n\n" +
+            "fn carry(a: u32, b: u32) -> i64:\n    val wide: u64 = (a as u64) * (b as u64)\n    (wide >> 32u64) as i64\n\n"
+        expect(us_both_at("us_speed", functions, ["lit()", "sum(9223372036854775808u64, 9223372036854775807u64)", "carry(4000000000u32, 4000000000u32)"], OptLevel.Speed)).to_equal(us_twice(US_TOP + " 15 3725290298"))
+

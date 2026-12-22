@@ -19,7 +19,7 @@
 #     only an accepted move updates current_path
 
 use app.io.mod (file_exists, file_read, dir_create)
-use std.nogc_sync_mut.io.file_ops.{file_append}
+use std.nogc_sync_mut.io.file_ops.{file_append, file_lock, file_unlock}
 use std.convert.{try_parse_int}
 use compiler.driver.scv.core.{scv_meta_dir, scv_metadata_path_safe}
 use compiler.driver.scv.store.{scv_write_text}
@@ -36,6 +36,17 @@ fn scv_identity_edges_path(root: text) -> text:
 
 fn scv_identity_seq_path(root: text) -> text:
     "{scv_meta_dir(root)}/file_identity_seq"
+
+fn scv_identity_lock_path(root: text) -> text:
+    "{scv_meta_dir(root)}/identity.lock"
+
+fn scv_identity_lock_acquire(root: text) -> i64:
+    dir_create(scv_meta_dir(root), true)
+    file_lock(scv_identity_lock_path(root), 30)
+
+fn scv_identity_lock_release(handle: i64):
+    if handle >= 0:
+        file_unlock(handle)
 
 fn scv_identity_append_line(path: text, line: text) -> bool:
     # Append-only: never read+rewrite the edge log.
@@ -187,6 +198,8 @@ fn _scv_identity_assign(root: text, paths: [text], commit: text, origin: text, s
     var missing = 0
     for path in paths:
         val id = _scv_identity_live_id(rows, path)
+        if split_id != "" and id != "":
+            return []
         out.push(id)
         if id == "":
             missing = missing + 1
@@ -210,12 +223,25 @@ fn _scv_identity_assign(root: text, paths: [text], commit: text, origin: text, s
     out
 
 fn scv_identity_allocate_with_origin(root: text, path: text, commit: text, origin: text) -> text:
+    val lock_h = scv_identity_lock_acquire(root)
+    if lock_h < 0:
+        return ""
     val ids = _scv_identity_assign(root, [path], commit, origin, "")
+    scv_identity_lock_release(lock_h)
     if ids.len() == 1: ids[0] else: ""
+
+# Unlocked split helper for callers already holding scv_identity_lock_acquire(root).
+fn scv_identity_split_rows_unlocked(root: text, file_id: text, path_a: text, path_b: text, commit: text) -> [text]:
+    _scv_identity_assign(root, [path_a, path_b], commit, "new", file_id)
 
 # End `file_id` as `split` and give both paths an id, or [] and no row changed.
 fn scv_identity_split_rows(root: text, file_id: text, path_a: text, path_b: text, commit: text) -> [text]:
-    _scv_identity_assign(root, [path_a, path_b], commit, "new", file_id)
+    val lock_h = scv_identity_lock_acquire(root)
+    if lock_h < 0:
+        return []
+    val ids = scv_identity_split_rows_unlocked(root, file_id, path_a, path_b, commit)
+    scv_identity_lock_release(lock_h)
+    ids
 
 # Why a path got no id, for messages.
 fn scv_identity_refusal(root: text, path: text) -> text:
@@ -233,8 +259,12 @@ fn scv_identity_allocate(root: text, path: text, commit: text) -> text:
 fn scv_identity_record_move(root: text, old_path: text, new_path: text, commit: text, evidence: text, confidence_milli: i64, status: text) -> text:
     if not scv_metadata_path_safe(new_path):
         return ""
+    val lock_h = scv_identity_lock_acquire(root)
+    if lock_h < 0:
+        return ""
     val id = scv_identity_lookup_by_path(root, old_path)
     if id == "":
+        scv_identity_lock_release(lock_h)
         return ""
     val relation = if confidence_milli >= 1000: "move" else: "move_edit"
     scv_identity_append_line(scv_identity_edges_path(root), "{id}|{id}|{relation}|{commit}|{confidence_milli}|{evidence}|{SCV_IDENTITY_MATCHER_VERSION}|{status}")
@@ -247,23 +277,35 @@ fn scv_identity_record_move(root: text, old_path: text, new_path: text, commit: 
                 rows[i] = "{id}|{new_path}|{scv_identity_row_field(r, 2)}|{scv_identity_row_field(r, 3)}|{scv_identity_row_field(r, 4)}"
             i = i + 1
         scv_identity_write_rows(root, rows)
+    scv_identity_lock_release(lock_h)
     id
 
 # A copy allocates a NEW id with a copied_from edge back to the source id.
 fn scv_identity_record_copy(root: text, src_path: text, new_path: text, commit: text, evidence: text) -> text:
+    val lock_h = scv_identity_lock_acquire(root)
+    if lock_h < 0:
+        return ""
     val src_id = scv_identity_lookup_by_path(root, src_path)
     if src_id == "":
+        scv_identity_lock_release(lock_h)
         return ""
-    val new_id = scv_identity_allocate_with_origin(root, new_path, commit, "copied_from:{src_id}")
-    if new_id == "":
+    val ids = _scv_identity_assign(root, [new_path], commit, "copied_from:{src_id}", "")
+    if ids.len() != 1 or ids[0] == "":
+        scv_identity_lock_release(lock_h)
         return ""
+    val new_id = ids[0]
     scv_identity_append_line(scv_identity_edges_path(root), "{src_id}|{new_id}|copy|{commit}|1000|{evidence}|{SCV_IDENTITY_MATCHER_VERSION}|accepted")
+    scv_identity_lock_release(lock_h)
     new_id
 
 # Delete is terminal: the id keeps its row (state=deleted) and is never reused.
 fn scv_identity_record_delete(root: text, path: text, commit: text) -> text:
+    val lock_h = scv_identity_lock_acquire(root)
+    if lock_h < 0:
+        return ""
     val id = scv_identity_lookup_by_path(root, path)
     if id == "":
+        scv_identity_lock_release(lock_h)
         return ""
     var rows = scv_identity_rows(root)
     var i = 0
@@ -274,6 +316,7 @@ fn scv_identity_record_delete(root: text, path: text, commit: text) -> text:
         i = i + 1
     scv_identity_write_rows(root, rows)
     scv_identity_append_line(scv_identity_edges_path(root), "{id}|{id}|delete|{commit}|1000|tree_delete|{SCV_IDENTITY_MATCHER_VERSION}|accepted")
+    scv_identity_lock_release(lock_h)
     id
 
 # Ordered relation history for one id: rows "commit|path_or_relation_target|relation|status".
@@ -294,6 +337,8 @@ fn scv_identity_history(root: text, file_id: text) -> [text]:
     out
 
 export SCV_IDENTITY_MATCHER_VERSION
-export scv_identity_rows_path, scv_identity_edges_path, scv_identity_split_rows, scv_identity_refusal
+export scv_identity_rows_path, scv_identity_edges_path, scv_identity_lock_path
+export scv_identity_lock_acquire, scv_identity_lock_release
+export scv_identity_split_rows, scv_identity_split_rows_unlocked, scv_identity_refusal
 export scv_identity_allocate, scv_identity_lookup_by_path, scv_identity_state, scv_identity_current_path
 export scv_identity_record_move, scv_identity_record_copy, scv_identity_record_delete, scv_identity_history

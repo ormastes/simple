@@ -406,15 +406,22 @@ my ($independent_checks, $independent_oom_kills) = (0, 0);
 # leaf alone does not bound the outer supervisor. No configurable filesystem or
 # proof fixture is accepted by production; tests inject into a private copy.
 sub bounded_read {
-    my ($path, $protected) = @_;
-    sysopen(my $fh, $path, O_RDONLY | O_NOFOLLOW) or die "cannot read $path";
+    my ($path, $protected, $allow_vanished) = @_;
+    my $fh;
+    if (!sysopen($fh, $path, O_RDONLY | O_NOFOLLOW)) {
+        return undef if $allow_vanished && ($! == ENOENT || $! == ESRCH);
+        die "cannot read $path";
+    }
     my @info = stat($fh);
     @info && (!$protected || ($info[4] == 0 && !($info[2] & 0022)))
         or die "unprotected cgroup control: $path";
     my $text = '';
     while (1) {
         my $n = sysread($fh, my $chunk, 4096);
-        defined($n) or die "cannot read $path";
+        if (!defined($n)) {
+            return undef if $allow_vanished && ($! == ENOENT || $! == ESRCH);
+            die "cannot read $path";
+        }
         last unless $n;
         $text .= $chunk;
         length($text) <= 262144 or die "oversized proof: $path";
@@ -485,7 +492,13 @@ sub verify_independent_cgroup {
     my @pids = ($$);
     push @pids, members($all) if $all;
     for my $pid (@pids) {
-        my $membership = bounded_read("/proc/$pid/cgroup", 0);
+        my $is_self = ($pid == $$);
+        my $membership = bounded_read("/proc/$pid/cgroup", 0, !$is_self);
+        if (!defined($membership)) {
+            next if !$is_self;
+            die "cannot read /proc/$pid/cgroup";
+        }
+        next if !$is_self && $membership eq '' && proc_task_exited($pid);
         $membership =~ /\A0::\Q$relative\E\/(?:supervisor|worker)\z/
             or die "process $pid is outside the independent parent";
     }
@@ -1273,8 +1286,8 @@ sub reaper_quiesce {
 # zombies, nonzero-parent zombies, and negative IDs on live tasks fail-closed.
 sub parse_proc_stat_record {
     my ($pid, $line, $page_kib) = @_;
-    my ($state, $parent, $group, $session, $start, $vsize, $rss) =
-        $line =~ /\A\Q$pid\E \(.*\) (\S) (\d+) (-?\d+) (-?\d+) (?:\S+ ){15}(\d+) (\d+) (-?\d+) /s;
+    my ($state, $parent, $group, $session, $threads, $start, $vsize, $rss) =
+        $line =~ /\A\Q$pid\E \(.*\) (\S) (\d+) (-?\d+) (-?\d+) (?:\S+ ){13}(\d+) \S+ (\d+) (\d+) (-?\d+) /s;
     my $malformed = sub {
         die "malformed /proc/$pid/stat (bytes=" . length($line) .
             " prefix_hex=" . unpack('H*', substr($line, 0, 256)) . ")\n";
@@ -1296,14 +1309,17 @@ sub parse_proc_stat_record {
     }
     $malformed->() if $group < 0 || $session < 0;
     return { parent => 0+$parent, group => 0+$group, session => 0+$session,
-             rss => $rss * $page_kib, zombie => ($state eq 'Z' ? 1 : 0),
-             identity => "t$start" };
+             threads => 0+$threads, rss => $rss * $page_kib,
+             zombie => ($state eq 'Z' ? 1 : 0), identity => "t$start" };
 }
 
 # The kernel samples a task's memory before its IDs. A task released in between
 # reports parent 0 and IDs -1 beside its old memory (seen: "(clang-23) R 0 -1 -1",
 # rss 97 MiB). It has already left the PID table, so opening the path again
 # settles it: gone, or a new record. A shape that stays fails closed in the parser.
+# When a thread-group leader exits while sibling threads keep running, Linux
+# reports state Z and rss 0 in /proc/<pid>/stat with num_threads > 1; read a
+# live sibling under task/<tid>/stat so the shared mm RSS and liveness remain visible.
 sub observe_proc_task {
     my ($path, $pid, $page_kib) = @_;
     for my $attempt (1 .. 3) {
@@ -1312,7 +1328,28 @@ sub observe_proc_task {
         close($stat);
         return undef unless defined($line) && length($line);  # exited after open
         next if $attempt < 3 && $line =~ /\A\Q$pid\E \(.*\) \S 0 -1 -1 /s;
-        return parse_proc_stat_record($pid, $line, $page_kib);
+        my $record = parse_proc_stat_record($pid, $line, $page_kib);
+        return $record unless defined($record) && $record->{zombie} && $record->{threads} > 1;
+        my $task_dir = $path;
+        return $record unless $task_dir =~ s{/stat\z}{/task};
+        my $tdh;
+        if (!opendir($tdh, $task_dir)) {
+            return undef if $! == ENOENT || $! == ESRCH;
+            return $record;
+        }
+        my @tids = grep { /\A[0-9]+\z/ && $_ ne $pid } readdir($tdh);
+        closedir($tdh);
+        for my $tid (@tids) {
+            open(my $tstat, '<', "$task_dir/$tid/stat") or next;
+            my $tline = read_proc_stat_record($tstat);
+            close($tstat);
+            next unless defined($tline) && length($tline);
+            next if $tline =~ /\A\Q$tid\E \(.*\) \S 0 -1 -1 /s;
+            my $trec = parse_proc_stat_record($tid, $tline, $page_kib);
+            next unless defined($trec) && !$trec->{zombie};
+            return { %$record, rss => $trec->{rss}, zombie => 0 };
+        }
+        return $record if $attempt == 3;
     }
 }
 
@@ -1663,13 +1700,15 @@ sub read_small_file {
 # compiler measured file_mapped=0 with its binary text resident). undef =
 # not dedicated or unreadable.
 # A task gone from /proc, released mid-read (IDs 0 -1 -1, see observe_proc_task)
-# or in state Z/X holds no memory. comm may contain
-# ") Z ", so anchor on the LAST ")" like parse_proc_stat_record.
+# or in state X / single-threaded Z holds no memory. A thread-group leader in
+# state Z with num_threads > 1 still has live sibling threads sharing its mm.
+# comm may contain ") Z ", so anchor on the LAST ")" like parse_proc_stat_record.
 sub proc_task_exited {
     my ($pid) = @_;
     my $stat = read_small_file("/proc/$pid/stat");
     return 1 if !defined($stat) || $stat =~ /\A\d+ \(.*\) \S 0 -1 -1 /s;
-    my ($state) = $stat =~ /\A\d+ \(.*\) (\S) /s;
+    my ($state, $threads) = $stat =~ /\A\d+ \(.*\) (\S) (?:\S+ ){16}(\d+) /s;
+    return 0 if defined($state) && $state eq 'Z' && defined($threads) && $threads > 1;
     return defined($state) && ($state eq 'Z' || $state eq 'X') ? 1 : 0;
 }
 
@@ -1725,6 +1764,23 @@ sub pss_charge_kib {
     my $sum = 0;
     for my $pid (@live) {
         my $rollup = read_small_file("/proc/$pid/smaps_rollup");
+        if (!defined($rollup) || $rollup eq '') {
+            my $stat = read_small_file("/proc/$pid/stat");
+            if (defined($stat)) {
+                my ($state, $threads) = $stat =~ /\A\d+ \(.*\) (\S) (?:\S+ ){16}(\d+) /s;
+                if (defined($state) && $state eq 'Z' && defined($threads) && $threads > 1 &&
+                    opendir(my $tdh, "/proc/$pid/task")) {
+                    for my $tid (grep { /\A[0-9]+\z/ && $_ ne $pid } readdir($tdh)) {
+                        my $cand = read_small_file("/proc/$pid/task/$tid/smaps_rollup");
+                        if (defined($cand) && $cand ne '') {
+                            $rollup = $cand;
+                            last;
+                        }
+                    }
+                    closedir($tdh);
+                }
+            }
+        }
         if (!defined($rollup) || $rollup eq '') {
             next if proc_task_exited($pid);  # exited since the snapshot
             return undef;
