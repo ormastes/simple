@@ -5,7 +5,8 @@
 #
 #   reclaim_misuse_main fifo_overflow   0   ranges that overflow i64 are refused
 #   reclaim_misuse_main fifo_residue    0   no consumed byte stays in the buffer
-#   reclaim_misuse_main fifo_cost       0   64 MB through a 64 KB queue, prints ms
+#   reclaim_misuse_main fifo_model      0   200000 random operations against a model
+#   reclaim_misuse_main fifo_cost       0   64 MB through a 64 KB queue at >= 100 MB/s, wipe included
 #   reclaim_misuse_main root_class      0   a class root that holds the meter
 #   reclaim_misuse_main root_int        STOP
 #   reclaim_misuse_main root_text       STOP
@@ -119,22 +120,122 @@ fn run_fifo_residue() -> i64:
         return 3
     0
 
+# 64 MB through a 64 KB queue in 4 KB blocks, wipe included. Exit 3 under
+# 100 MB/s on either path: per-byte work in Simple manages about 12 MB/s.
 fn run_fifo_cost() -> i64:
     val fifo = ByteFifo.with_capacity(65536)
     val block = pushed(4096, 7)
+    val total = 67108864
     val start = time_now_monotonic_ms()
     var moved = 0
-    while moved < 67108864:
+    while moved < total:
         fifo.append(block)
         moved = moved + fifo.discard(4096)
-    val discard_ms = time_now_monotonic_ms() - start
+    val discard_ms = time_now_monotonic_ms() - start + 1
     val start2 = time_now_monotonic_ms()
     moved = 0
-    while moved < 67108864:
+    var sum = 0
+    while moved < total:
         fifo.append(block)
-        moved = moved + fifo.take(4096).len()
-    val take_ms = time_now_monotonic_ms() - start2
-    print "fifo_cost bytes=67108864 append+discard_ms={discard_ms} append+take_ms={take_ms}"
+        val got = fifo.take(4096)
+        sum = sum + (got[4095] as i64)
+        moved = moved + got.len()
+    val take_ms = time_now_monotonic_ms() - start2 + 1
+    val discard_rate = total / 1048576 * 1000 / discard_ms
+    val take_rate = total / 1048576 * 1000 / take_ms
+    print "fifo_cost bytes={total} append+discard_ms={discard_ms} ({discard_rate} MB/s) append+take_ms={take_ms} ({take_rate} MB/s) check={sum}"
+    if discard_rate < 100 or take_rate < 100 or sum != 16384 * ((7 + 4095) % 251):
+        return 3
+    0
+
+fn lcg(x: i64) -> i64:
+    (x * 1103515245 + 12345) % 2147483648
+
+fn outside_live_nonzero(fifo: ByteFifo) -> i64:
+    val cap = fifo.buf.len()
+    var bad = 0
+    var k = fifo.count
+    while k < cap:
+        if (fifo.buf[(fifo.head + k) % cap] as i64) != 0:
+            bad = bad + 1
+        k = k + 1
+    bad
+
+# ByteFifo against a plain model over random operations. Model bytes are
+# never zero, so a stale byte outside the live range shows.
+fn run_fifo_model() -> i64:
+    val cap = 37
+    val fifo = ByteFifo.with_capacity(cap)
+    var model: [u8] = []
+    var head = 0
+    var wrong = 0
+    var dirty = 0
+    var seed = 12345
+    var step = 0
+    while step < 200000:
+        seed = lcg(seed)
+        val op = (seed / 65536) % 6
+        seed = lcg(seed)
+        val n = (seed / 65536) % 45
+        val have = model.len() - head
+        if op == 0 or op == 1:
+            var data: [u8] = []
+            var k = 0
+            while k < n + 3:
+                data.push((1 + (step + k) % 250).to_u8())
+                k = k + 1
+            val fits = n <= cap - have
+            if fifo.append_range(data, 3, n) != fits:
+                wrong = wrong + 1
+            if fits:
+                k = 0
+                while k < n:
+                    model.push(data[3 + k])
+                    k = k + 1
+        elif op == 2 or op == 3:
+            val want = if n < have: n else: have
+            val got = if op == 2: fifo.take(n) else: fifo.peek(n)
+            if got.len() != want:
+                wrong = wrong + 1
+            else:
+                var k = 0
+                while k < want:
+                    if got[k] != model[head + k]:
+                        wrong = wrong + 1
+                    k = k + 1
+            if op == 2:
+                head = head + want
+        elif op == 4:
+            val want = if n < have: n else: have
+            if fifo.discard(n) != want:
+                wrong = wrong + 1
+            head = head + want
+        else:
+            if fifo.len() != have or fifo.free_space() != cap - have:
+                wrong = wrong + 1
+            if have > 0:
+                if fifo.at(have - 1) != model[model.len() - 1] or fifo.at(0) != model[head]:
+                    wrong = wrong + 1
+                if fifo.index_of(model[head]) != 0:
+                    wrong = wrong + 1
+            if fifo.at(have) != 0u8 or fifo.at(0 - 1) != 0u8:
+                wrong = wrong + 1
+            if step % 997 == 0:
+                fifo.clear()
+                head = model.len()
+        dirty = dirty + outside_live_nonzero(fifo)
+        if head > 4096:
+            var fresh: [u8] = []
+            var k = head
+            while k < model.len():
+                fresh.push(model[k])
+                k = k + 1
+            model = fresh
+            head = 0
+        step = step + 1
+    print "fifo_model steps={step} wrong={wrong} nonzero_outside_live={dirty} len={fifo.len()} cap={fifo.capacity()}"
+    if wrong != 0 or dirty != 0:
+        return 3
     0
 
 fn finish(what: text, meter: EventReclaim, wrong: i64) -> i64:
@@ -308,6 +409,8 @@ fn main() -> i64:
         return run_fifo_overflow()
     if which == "fifo_residue":
         return run_fifo_residue()
+    if which == "fifo_model":
+        return run_fifo_model()
     if which == "fifo_cost":
         return run_fifo_cost()
     if which == "root_class":
