@@ -37,6 +37,10 @@ directly and its output given to `test_mcdc_lane_main.spl`.
 | `fat32_atomic_replace_recovery_spec.spl` | 19 of 19 | 42 of 812 |
 | Both | 38 of 38 | at least 58 of 812 |
 
+These figures are too low. The manifest used the wrong offsets after non-ASCII
+text, so many recorded evaluations were not counted. See
+`mcdc_manifest_character_offsets_2026-12-22.md`.
+
 The combined figure is a lower bound: it excludes only conditions missing from
 both reports. The report tool could not merge the two runs directly, because they
 came from different snapshots and their decision IDs differ.

@@ -140,6 +140,32 @@ mod tests {
         assert_eq!(registry.lookup("Length"), Some(id));
     }
 
+    /// `use m.{Shared as Core}` binds "Core" to Shared's id; a later `class Core`
+    /// must get its own id instead of overwriting Shared.
+    #[test]
+    fn update_named_over_import_alias_does_not_rewrite_the_aliased_class() {
+        let class = |name: &str, field: &str| HirType::Struct {
+            name: name.to_string(),
+            fields: vec![(field.to_string(), TypeId::I64)],
+            has_snapshot: false,
+            generic_params: vec![],
+            is_generic_template: false,
+            type_bindings: std::collections::HashMap::new(),
+        };
+        let mut registry = TypeRegistry::new();
+        let shared = registry.update_named("Shared".to_string(), class("Shared", "next"));
+        registry.register_alias("Core".to_string(), shared);
+
+        let core = registry.update_named("Core".to_string(), class("Core", "blocks"));
+
+        assert_ne!(core, shared);
+        assert_eq!(registry.get(shared), Some(&class("Shared", "next")));
+        assert_eq!(registry.lookup("Shared"), Some(shared));
+        assert_eq!(registry.lookup("Core"), Some(core));
+        // A repeated declaration of the same class still updates in place.
+        assert_eq!(registry.update_named("Core".to_string(), class("Core", "blocks")), core);
+    }
+
     #[test]
     fn optional_provenance_survives_clone_and_alias_but_not_replacement() {
         let mut registry = TypeRegistry::new();

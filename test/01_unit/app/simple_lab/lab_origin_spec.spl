@@ -1,0 +1,40 @@
+"""Simple Lab WebSocket origin check: which pages may open the event stream.
+
+Without `SIMPLE_LAB_ALLOWED_ORIGINS` only pages served from this machine may
+connect. The host must match in full: a public name that merely starts with
+`127.0.0.1` or `localhost` belongs to someone else.
+Design: doc/05_design/app/tools/notebook_lanes_architecture.md, section 8.2.
+"""
+use std.spec.{describe, it, expect, step}
+use app.simple_lab.lab_hardening.{LabHardeningConfig, lab_origin_allowed}
+
+fn lab_config(allowed_origins: [text]) -> LabHardeningConfig:
+    LabHardeningConfig(token: "t", allow_remote: false, allowed_origins: allowed_origins,
+        max_body_bytes: 1024, max_cell_bytes: 1024, max_cells_per_session: 1, max_output_bytes: 1024,
+        max_ws_frame_bytes: 1024, max_pending_events: 1, max_sessions: 1)
+
+describe "Simple Lab default origin rule":
+    it "refuses public hosts that only start like a loopback host":
+        for origin in ["http://127.0.0.1.evil.example", "http://localhost.evil.example", "https://localhostevil.example",
+                "http://127.0.0.10", "http://127.0.0.1.evil.example:8888"]:
+            step("Open the event stream from {origin}")
+            expect(lab_origin_allowed(origin, lab_config([]))).to_equal(false)
+
+    it "refuses user info and malformed ports after a loopback host":
+        for origin in ["http://localhost@evil.example", "http://127.0.0.1:80@evil.example", "http://localhost:80@evil.example:80",
+                "http://localhost:", "http://localhost:evil", "http://localhost:70000"]:
+            step("Open the event stream from {origin}")
+            expect(lab_origin_allowed(origin, lab_config([]))).to_equal(false)
+
+    it "keeps local pages and clients without an origin working":
+        for origin in ["", "http://127.0.0.1", "http://127.0.0.1:8888", "https://127.0.0.1:8443", "http://localhost",
+                "http://localhost:8888", "https://localhost", "HTTP://LocalHost:8888"]:
+            step("Open the event stream from '{origin}'")
+            expect(lab_origin_allowed(origin, lab_config([]))).to_equal(true)
+
+describe "Simple Lab configured origins":
+    it "accepts only exact matches and drops the loopback default":
+        val config = lab_config(["http://allowed.example"])
+        expect(lab_origin_allowed("http://allowed.example", config)).to_equal(true)
+        expect(lab_origin_allowed("http://allowed.example.evil.example", config)).to_equal(false)
+        expect(lab_origin_allowed("http://localhost:8888", config)).to_equal(false)

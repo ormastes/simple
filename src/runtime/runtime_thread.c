@@ -47,6 +47,7 @@
     #include <errno.h>
     #include <limits.h>
     #if defined(__linux__)
+        #include <fcntl.h>
         #include <sys/syscall.h>
         #include <linux/futex.h>
     #endif
@@ -802,6 +803,27 @@ extern int64_t rt_closure_func_ptr(int64_t closure_value);
 extern int64_t rt_closure_retain(int64_t closure_value);
 extern int64_t rt_closure_release(int64_t closure_value);
 
+/* A flag shared between threads. store_release/load_acquire: a reader that
+ * sees the flag set also sees everything written before it was set. swap: the
+ * one caller that gets 0 back owns the transition. */
+#ifdef SPL_THREAD_PTHREAD
+typedef int SplThreadFlag;
+static void spl_thread_flag_store_release(SplThreadFlag* f, int v) { __atomic_store_n(f, v, __ATOMIC_RELEASE); }
+static int spl_thread_flag_load_acquire(SplThreadFlag* f) { return __atomic_load_n(f, __ATOMIC_ACQUIRE); }
+static int spl_thread_flag_swap(SplThreadFlag* f, int v) { return __atomic_exchange_n(f, v, __ATOMIC_ACQ_REL); }
+#else
+typedef volatile LONG SplThreadFlag;
+static void spl_thread_flag_store_release(SplThreadFlag* f, int v) { InterlockedExchange(f, v); }
+static int spl_thread_flag_load_acquire(SplThreadFlag* f) { return (int)InterlockedExchangeAdd(f, 0); }
+static int spl_thread_flag_swap(SplThreadFlag* f, int v) { return (int)InterlockedExchange(f, v); }
+#endif
+
+/* Who may touch a field after the worker starts:
+ *   result       worker writes, then sets done; readers go through join or done
+ *   done         worker sets (release), any handle holder reads (acquire)
+ *   joined       handle holders only; swapped, so one of them joins or detaches
+ *   refs         atomic
+ *   the rest     written before the handle is published, read-only afterwards */
 typedef struct {
     rt_closure_fn_t  entry;
     rt_closure2_fn_t entry2;
@@ -815,8 +837,8 @@ typedef struct {
     int64_t          data2;
     int              arity;
     int64_t          result;
-    int              done;
-    int              joined;
+    SplThreadFlag    done;
+    SplThreadFlag    joined;
     /* Two owners: the worker and the public handle. Whichever releases
      * last frees td, so free() before the worker finishes is safe. */
 #ifdef SPL_THREAD_PTHREAD
@@ -839,6 +861,9 @@ static int rt_thread_data_release(RtThreadData* td) {
 /* Frees td and drops the worker pin on its closure, exactly once. */
 static void spl_thread_data_free(RtThreadData* td) {
     if (td->pinned_closure) rt_closure_release(td->pinned_closure);
+#ifdef SPL_THREAD_WINDOWS
+    if (td->thread) CloseHandle(td->thread);
+#endif
     SPL_FREE(td);
 }
 
@@ -857,9 +882,75 @@ static int spl_worker_closure_word(int64_t kind, int64_t word, int64_t* payload,
     return rt_native_function_word_decode(kind, word, payload, raw_worker_args);
 }
 
+#if defined(__linux__)
+#define SPL_MAPPING_READ 1
+#define SPL_MAPPING_EXEC 2
+/* SPL_MAPPING_* bits of the mapping that holds addr, 0 when nothing readable or
+ * executable is mapped there, -1 when /proc/self/maps cannot be read (no /proc,
+ * a sandbox). Unlike the ELF segment probe this also sees JIT code and heap
+ * pages. Not cached: mappings change. The kernel lists mappings in address
+ * order and never omits one that exists for the whole walk. */
+static int spl_linux_address_access(uint64_t addr) {
+    const int saved_errno = errno;
+    int fd;
+    do { fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+    if (fd < 0) {
+        errno = saved_errno;
+        return -1;
+    }
+    addr &= ~(uint64_t)RT_NATIVE_PTR_TAG_BITS;
+    enum { IN_LO, IN_HI, IN_PERMS, IN_REST } field = IN_LO;
+    uint64_t lo = 0, hi = 0;
+    int access = 0, perm = 0, lines = 0, answer = -1, found = 0;
+    char buf[4096];
+    while (!found) {
+        const ssize_t n = read(fd, buf, sizeof(buf));
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            if (n == 0 && lines > 0) answer = 0;
+            break;
+        }
+        for (ssize_t i = 0; i < n && !found; i++) {
+            const char c = buf[i];
+            const uint64_t digit = (uint64_t)(c <= '9' ? c - '0' : c - 'a' + 10);
+            switch (field) {
+            case IN_LO: /* lo-hi rwxp offset ... */
+                if (c == '-') field = IN_HI;
+                else lo = (lo << 4) | digit;
+                break;
+            case IN_HI:
+                if (c == ' ') field = IN_PERMS;
+                else hi = (hi << 4) | digit;
+                break;
+            case IN_PERMS:
+                if (c == 'r') access |= SPL_MAPPING_READ;
+                if (c == 'x') access |= SPL_MAPPING_EXEC;
+                if (++perm < 3) break;
+                if (addr < hi) {
+                    answer = addr >= lo ? access : 0;
+                    found = 1;
+                }
+                field = IN_REST;
+                break;
+            case IN_REST:
+                if (c != '\n') break;
+                lines++;
+                lo = hi = 0;
+                access = perm = 0;
+                field = IN_LO;
+                break;
+            }
+        }
+    }
+    close(fd);
+    errno = saved_errno;
+    return answer;
+}
+#endif
+
 /* 1 when two machine words at addr are committed and readable, 0 when they
- * provably are not, -1 when this host has no fault-free probe. Twin of
- * executor.rs native_words_readable. */
+ * provably are not, -1 when this host has no fault-free probe: the BSDs, and
+ * Linux without a readable /proc/self/maps. */
 static int spl_native_record_readable(int64_t addr) {
 #if defined(_WIN32) || defined(_WIN64)
     uintptr_t cur = (uintptr_t)addr;
@@ -876,8 +967,39 @@ static int spl_native_record_readable(int64_t addr) {
         cur = region_end;
     }
     return 1;
+#elif defined(__linux__)
+    const uint64_t last = (uint64_t)addr + 2 * sizeof(int64_t) - 1;
+    const int first_access = spl_linux_address_access((uint64_t)addr);
+    if (first_access < 0) return -1;
+    if (!(first_access & SPL_MAPPING_READ)) return 0;
+    if (((uint64_t)addr >> 12) == (last >> 12)) return 1;
+    const int last_access = spl_linux_address_access(last);
+    return last_access < 0 ? -1 : (last_access & SPL_MAPPING_READ) != 0;
+#elif defined(__APPLE__)
+    int64_t words[2];
+    mach_vm_size_t copied = 0;
+    return mach_vm_read_overwrite(mach_task_self(),
+                                  (mach_vm_address_t)((uint64_t)addr & ~(uint64_t)RT_NATIVE_PTR_TAG_BITS),
+                                  sizeof(words), (mach_vm_address_t)(uintptr_t)words, &copied) == KERN_SUCCESS &&
+           copied == sizeof(words);
 #else
     (void)addr;
+    return -1;
+#endif
+}
+
+/* 1 when addr is executable, 0 when it provably is not, -1 when this host
+ * cannot tell. rt_native_address_is_code already sees every mapping on Windows
+ * and Darwin. On ELF hosts it sees loaded objects only, so a miss may be JIT
+ * code: Linux asks /proc/self/maps, the BSDs have no probe here. */
+static int spl_native_entry_is_code(int64_t addr) {
+    if (rt_native_address_is_code(addr)) return 1;
+#if defined(_WIN32) || defined(_WIN64) || defined(__APPLE__)
+    return 0;
+#elif defined(__linux__)
+    const int access = spl_linux_address_access((uint64_t)addr);
+    return access < 0 ? -1 : (access & SPL_MAPPING_EXEC) != 0;
+#else
     return -1;
 #endif
 }
@@ -922,7 +1044,7 @@ static void* rt_isolated_wrapper(void* raw) {
 #if defined(SIMPLE_XRAY_CONTEXT_HOOKS_V1)
     pthread_cleanup_pop(1);
 #endif
-    td->done = 1;
+    spl_thread_flag_store_release(&td->done, 1);
     if (rt_thread_data_release(td)) spl_thread_data_free(td);
     return NULL;
 }
@@ -942,7 +1064,7 @@ static DWORD WINAPI rt_isolated_wrapper_win(LPVOID raw) {
     } else {
         td->result = td->entry(td->data1);
     }
-    td->done = 1;
+    spl_thread_flag_store_release(&td->done, 1);
     if (rt_thread_data_release(td)) spl_thread_data_free(td);
     return 0;
 }
@@ -960,8 +1082,10 @@ static DWORD WINAPI rt_isolated_wrapper_win(LPVOID raw) {
  *   join(h)               waits once and returns the result; a repeat join
  *                         returns nil. The handle stays valid until free.
  *   free(h)               releases the handle (detaching an unjoined thread).
- *   id(h)                 C reports the OS thread id (0 after join on
- *                         Windows), Rust a spawn counter.
+ *                         Of several concurrent joins one waits and gets the
+ *                         result, the others return nil at once.
+ *   id(h)                 C reports the OS thread id (also after join), Rust
+ *                         a spawn counter.
  * Known divergence: Rust deep-copies `data` (clone_for_isolated_thread); C
  * shares `data`. Both lanes decode the closure word by its declared kind and
  * honour the resulting raw-argument ABI for one- and two-argument workers. */
@@ -1006,17 +1130,33 @@ static int spl_worker_callable(int64_t kind, int64_t word, int64_t* entry, int64
     int64_t payload = 0;
     if (!spl_worker_closure_word(kind, word, &payload, raw)) return 0;
     *closure_ptr = 0;
-    if (rt_native_address_is_code(payload) || ((uint64_t)payload & TAG_MASK) != 0) {
+    /* The payload must name code or a readable record whose word 0 names code;
+     * an ordinary integer in this slot names neither. Where the host cannot
+     * tell (-1), the word is taken as the spawner declared it.
+     * bug: isolated_thread_closure_slot_integer_jump_2026-12-22 */
+    if (rt_native_address_is_code(payload)) {
         *entry = payload;
         return 1;
     }
-    if (spl_native_record_readable(payload) == 0) return 0;
-    int64_t record_entry = *(int64_t *)(intptr_t)payload;
-    if (record_entry < 4096) return 0;
-    int64_t marker = *(((int64_t *)(intptr_t)payload) + 1);
-    *entry = record_entry;
-    if (marker != RT_NATIVE_DIRECT_FUNCTION_RECORD_MARKER) *closure_ptr = payload;
-    return 1;
+    if (((uint64_t)payload & TAG_MASK) != 0) { /* too unaligned for a record */
+        if (spl_native_entry_is_code(payload) == 0) return 0;
+        *entry = payload;
+        return 1;
+    }
+    if (spl_native_record_readable(payload) != 0) {
+        const int64_t* record = (const int64_t*)(intptr_t)payload;
+        if (record[0] >= 4096 && spl_native_entry_is_code(record[0]) != 0) {
+            *entry = record[0];
+            if (record[1] != RT_NATIVE_DIRECT_FUNCTION_RECORD_MARKER) *closure_ptr = payload;
+            return 1;
+        }
+    }
+    /* Record first, so a record on an executable heap page is not run as code. */
+    if (spl_native_entry_is_code(payload) == 1) {
+        *entry = payload;
+        return 1;
+    }
+    return 0;
 }
 
 /* A registered heap closure (tagged) is pinned until the worker is done, so
@@ -1035,6 +1175,9 @@ static int spl_thread_pin_closure(RtThreadData* td, int64_t closure_ptr) {
 }
 
 static int64_t spl_thread_start(RtThreadData* td) {
+#ifdef SPL_THREAD_WINDOWS
+    td->thread = NULL; /* spl_thread_data_free closes it when set */
+#endif
     int64_t handle = reserve_handle();
     if (handle <= 0) {
         spl_thread_data_free(td);
@@ -1118,22 +1261,19 @@ int64_t rt_thread_spawn_isolated_with_args(int64_t fn_ptr, int64_t data1, int64_
 int64_t rt_thread_join(int64_t handle) {
     RtThreadData* td = (RtThreadData*)get_handle(handle, HANDLE_THREAD);
     if (!td) return 0;
-    if (td->joined) return (int64_t)RT_NIL;
+    if (spl_thread_flag_swap(&td->joined, 1)) return (int64_t)RT_NIL;
 #ifdef SPL_THREAD_PTHREAD
     pthread_join(td->thread, NULL);
 #else
     WaitForSingleObject(td->thread, INFINITE);
-    CloseHandle(td->thread);
-    td->thread = NULL;
 #endif
-    td->joined = 1;
     return td->result;
 }
 
 int64_t rt_thread_is_done(int64_t handle) {
     RtThreadData* td = (RtThreadData*)get_handle(handle, HANDLE_THREAD);
     if (!td) return 1;
-    return td->done ? 1 : 0;
+    return spl_thread_flag_load_acquire(&td->done) ? 1 : 0;
 }
 
 int64_t rt_thread_id(int64_t handle) {
@@ -1150,13 +1290,12 @@ void rt_thread_free(int64_t handle) {
     RtThreadData* td = (RtThreadData*)get_handle(handle, HANDLE_THREAD);
     if (!td) return;
     free_handle(handle);
-    if (!td->joined) {
+    const int was_joined = spl_thread_flag_swap(&td->joined, 1);
 #ifdef SPL_THREAD_PTHREAD
-        pthread_detach(td->thread);
+    if (!was_joined) pthread_detach(td->thread);
 #else
-        CloseHandle(td->thread);
+    (void)was_joined; /* the thread handle is closed with td */
 #endif
-    }
     /* An unjoined worker may still be running: it frees td on exit. */
     if (rt_thread_data_release(td)) spl_thread_data_free(td);
 }
