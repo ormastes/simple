@@ -25,3 +25,7 @@ kernels are not a valid reference.
 
 Test: `test/01_unit/os/x86_64_boot_runtime_contract_test.shs`, "typed push". It
 fails without the repair and passes with it.
+
+Other element types, 2026-12-23: 300 pushes each of u8, i8, u16, i16, i32, u64,
+i64, f32, f64 and bool gave correct values in the x86_64 kernel code run as a
+Linux process. Only `[u32]` had the fault.
