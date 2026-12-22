@@ -18,3 +18,7 @@ Also open:
   `FileWrite("")` before open and rename. A program with narrow grants is
   refused there before the path decision runs. The spec
   `arm64_file_boundary_contract_spec.spl` has a failing case for it.
+- The shared unlink handler makes no `/srv/data` namespace decision. Open and
+  rename do. The ARM64 C handlers refuse every `/srv/data` path.
+- `shim_init` resets the positioned read and write route. An ARM64 program that
+  launches another one gets its other owners back, but not that route.
