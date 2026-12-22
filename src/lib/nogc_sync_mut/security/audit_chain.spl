@@ -18,6 +18,7 @@ use std.io_runtime.{file_exists, file_read, file_write}
 # audit_log.spl already declares this extern; re-declare here for direct use
 # (Simple's resolver doesn't transitively expose `extern` decls across modules).
 use std.io_runtime.{file_append_text}
+use std.nogc_sync_mut.io.file_ops.{file_fsync}
 
 # ============================================================================
 # AuditError encoding
@@ -77,6 +78,8 @@ fn _decode_payload(result: i64) -> i64:
 # and update this state.
 var _audit_chain_path: text = ""
 var _audit_chain_next_seq: i64 = 1
+# One 32-byte array for the life of the process, changed in place: an array made
+# while an entry is appended must not be kept here.
 var _audit_chain_last_hash: [u8] = []
 var _audit_chain_initialized: bool = false
 var _audit_chain_fsync_each: bool = false
@@ -86,47 +89,54 @@ var _audit_chain_fsync_each: bool = false
 ## Genesis: if the file is missing or empty, `next_seq=1`,
 ## `last_hash=[0u8;32]`.
 ##
-## Recovery: if the file exists and is non-empty, scan only the LAST line
-## (O(1) ish — full read but constant work after that), parse its
-## `entry_hash`, set `last_hash` to it, and `next_seq = last_seq + 1`.
-fn audit_chain_init(file_path: text, fsync_each: bool):
+## Recovery: if the file exists and is non-empty, check only the LAST line and
+## continue after it. Err means that line is incomplete or damaged, for example
+## torn by a power loss: starting over would break the chain for good and hide
+## the event. The file is left as it is and appends fail until an init
+## succeeds.
+@allow(primitive_api)  # durability switch of the chain
+pub fn audit_chain_init(file_path: text, fsync_each: bool) -> Result<(), text>:
     _audit_chain_path = file_path
     _audit_chain_fsync_each = fsync_each
+    _audit_chain_initialized = false
+    _audit_chain_next_seq = 1
+    if _audit_chain_last_hash.len() != 32:
+        _audit_chain_last_hash = _zero_hash()
+    _set_last_hash(_zero_hash())
+    val content = if file_exists(file_path): file_read(file_path) else: ""
+    if content != "":
+        val (seq, ts_ms, sev_rank, event_json, prev_hash, entry_hash) = _parse_chained_line(_last_nonempty_line(content))
+        # Every entry ends with a newline, so its absence is a torn write.
+        if seq <= 0 or not content.ends_with("\n") or
+            not _hashes_equal(sha256_bytes(_build_hash_input_raw(seq, ts_ms, sev_rank, event_json, prev_hash)), entry_hash):
+            return Err("audit chain: last entry is incomplete or damaged: {file_path}")
+        _audit_chain_next_seq = seq + 1
+        _set_last_hash(entry_hash)
     _audit_chain_initialized = true
-    if not file_exists(file_path):
-        _audit_chain_next_seq = 1
-        _audit_chain_last_hash = _zero_hash()
-        return
-    val content = file_read(file_path)
-    if content.len() == 0:
-        _audit_chain_next_seq = 1
-        _audit_chain_last_hash = _zero_hash()
-        return
-    val last_line = _last_nonempty_line(content)
-    if last_line.len() == 0:
-        _audit_chain_next_seq = 1
-        _audit_chain_last_hash = _zero_hash()
-        return
-    val (seq, hash) = _extract_seq_and_hash(last_line)
-    if seq <= 0:
-        # Malformed — fall back to genesis. A subsequent verify() will catch.
-        _audit_chain_next_seq = 1
-        _audit_chain_last_hash = _zero_hash()
-        return
-    _audit_chain_next_seq = seq + 1
-    _audit_chain_last_hash = hash
+    Ok(())
+
+fn _set_last_hash(hash: [u8]):
+    var i = 0
+    while i < 32:
+        _audit_chain_last_hash[i] = hash[i]
+        i = i + 1
 
 ## Append `entry` to the chain. Mutates `entry` in-place: fills
 ## `entry.seq`, `entry.prev_hash`, `entry.entry_hash`. Then writes one JSON
 ## line to the chain file (the existing audit_log JSON format extended with
 ## `seq`, `prev_hash_hex`, `entry_hash_hex`).
-fn audit_chain_append(entry: AuditEntry, config: AuditConfig):
+##
+## Err means the entry is not safely stored. After a failed write the chain
+## does not advance, so the next append reuses the sequence number; after a
+## failed fsync the line is in the file but may not survive a power loss.
+## Also Err unless a preceding `audit_chain_init` succeeded.
+pub fn audit_chain_append(entry: AuditEntry, config: AuditConfig) -> Result<(), text>:
     if not _audit_chain_initialized:
-        # If user calls append without init, bind to config.log_file lazily.
-        audit_chain_init(config.log_file, false)
+        return Err("audit chain is not initialised")
 
     entry.seq = _audit_chain_next_seq
-    entry.prev_hash = _audit_chain_last_hash
+    # A copy: the module array changes with the next entry.
+    entry.prev_hash = _audit_chain_last_hash[0:32]
 
     val event_json = format_audit_entry(entry, config.mask_secrets)
     val hash_input = _build_hash_input(entry.seq, entry.timestamp_ms, entry.severity, event_json, entry.prev_hash)
@@ -135,14 +145,19 @@ fn audit_chain_append(entry: AuditEntry, config: AuditConfig):
     entry.entry_hash = hash
 
     val line = _build_chained_line(entry, event_json)
-    file_append_text(_audit_chain_path, line + "\n")
+    if not file_append_text(_audit_chain_path, line + "\n"):
+        return Err("audit append failed: {_audit_chain_path}")
 
-    _audit_chain_last_hash = hash
+    _set_last_hash(hash)
     _audit_chain_next_seq = entry.seq + 1
+    if _audit_chain_fsync_each and not file_fsync(_audit_chain_path):
+        return Err("audit fsync failed: {_audit_chain_path}")
+    Ok(())
 
 ## Verify the entire chain at `path`. Returns the count of valid entries on
 ## success, or a negative AuditError-encoded value on the first break.
-fn audit_chain_verify(path: text) -> i64:
+@allow(primitive_api)  # entry count, or a negative packed error code (existing contract)
+pub fn audit_chain_verify(path: text) -> i64:
     if not file_exists(path):
         return _encode_err(AUDIT_ERR_IO, 0)
     val content = file_read(path)
