@@ -4,8 +4,7 @@
 - **Severity:** P2 (feature-scale gap; blocks SMF benchmark/run of any workload whose hot path
   uses string interpolation or other interp-routed constructs — e.g. the web http server)
 - **Found:** 2026-06-14, AC-5 web benchmark SMF emission (perf-opt umbrella).
-- **Status:** OPEN (re-triaged 2026-09-13 — see the note at the end of this file) — honestly omitted; `web_bench_driver` graceful-skips the smf plane with a
-  printed reason (no fabricated rows). Script-plane rows still emit.
+- **Status:** CLOSED (P2) — verified 2026-12-22 in Wave P1 (PR #7517 5/5 Rust tests PASS, reproducer + prevention CU-015 specs PASS under default `TMPDIR` and `TMPDIR=/tmp/` with 0 leaks). See `doc/08_tracking/evidence/wave_p1_rust_smf_close_and_llvm_wide_2026-12-22.md`.
 
 ## Symptom
 `bin/simple compile X.spl -o X.smf && bin/simple run X.smf` aborts at runtime with
@@ -88,3 +87,19 @@ compilable; interpolation-heavy ops (http serialize) stay honestly omitted.
   (`-> i64` callee answering 7 reached the caller as 56). The dest is now
   stamped from `function_return_types` exactly like a plain `Call`
   (`boxed_result` returns stay unstamped and boxed).
+
+## 2026-12-22 — Wave P1 Verification and Closure (`CLOSED (P2)`)
+
+- **Branch:** `work/rel100-carbon-wave-p1-rust-smf-close-and-llvm-wide-20261222` (base `5f1e910f36e351bc89c58959a4b08dbde7eb362b`)
+- **Seed SHA-256 (unchanged):** `b971462491a23d668f82529274bed61f1fa738cad10d7ef8bcfbb326270668d5`
+- **Evidence:** `doc/08_tracking/evidence/wave_p1_rust_smf_close_and_llvm_wide_2026-12-22.md`
+- **PR #7517 Rust tests (5/5 PASS):**
+  - `pipeline::execution::tests::file_backed_smf_with_interp_fallback_embeds_snapshot_section` (`ok`, rc=0)
+  - `pipeline::execution::tests::interp_snapshot_requires_a_file_backed_entry_and_is_absent_without_fallback` (`ok`, rc=0)
+  - `pipeline::execution::tests::interp_snapshot_payload_round_trips_and_rejects_unknown_version` (`ok`, rc=0)
+  - `exec_core::jit_top_level_statement_tests::smf_with_interp_fallback_function_runs_through_embedded_snapshot` (`ok`, rc=0)
+  - `exec_core::jit_top_level_statement_tests::smf_interp_snapshot_survives_source_removal_and_is_absent_without_fallback` (`ok`, rc=0)
+- **CU-015 specs (both PASS under default `TMPDIR` and `TMPDIR=/tmp/`, 0 `/tmp` leaks, 0 `W-STR-BRACE-001/002`):**
+  - Reproducer: `test/01_unit/compiler/backend/smf_standalone_interp_fallback_repro_spec.spl` (1/1 PASS)
+  - Prevention: `test/01_unit/compiler/backend/smf_standalone_interp_fallback_prevention_spec.spl` (2/2 PASS)
+- **Disposition:** `CLOSED (P2)` (`fixed`).
