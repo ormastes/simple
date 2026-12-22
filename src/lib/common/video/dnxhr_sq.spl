@@ -1,0 +1,51 @@
+# Progressive DNxHR SQ packets with the 640-byte VC-3 header.
+use std.common.media.core.{CodecError}
+
+@allow(primitive_api) # Packet-relative byte offsets from the VC-3 scan index.
+pub struct DnxHrRowWindow:
+    first_byte: i64
+    end_byte: i64
+
+fn _be16(packet: [u8], at: i64) -> i64:
+    (packet[at] as i64) * 256 + (packet[at + 1] as i64)
+
+fn _be32(packet: [u8], at: i64) -> i64:
+    _be16(packet, at) * 65536 + _be16(packet, at + 2)
+
+# The caller supplies exactly one demuxed coding unit. The last window
+# includes payload padding and excludes the four-byte end marker.
+@allow(primitive_api) # The demuxer supplies a bounded encoded byte packet.
+pub fn dnxhr_sq_row_windows(packet: [u8]) -> Result<[DnxHrRowWindow], CodecError>:
+    val size = packet.len()
+    if size < 645:
+        return Err(CodecError.InvalidHeader("DNxHR truncated coding unit"))
+    if _be32(packet, 0) != 640 or packet[4] != 3 or _be32(packet, 40) != 1273:
+        return Err(CodecError.UnsupportedProfile("DNxHR SQ 640-byte header required"))
+    if (packet[5] & 2u8) != 0 or (packet[33] >> 5) != 1 or (packet[44] & 65u8) != 0:
+        return Err(CodecError.UnsupportedProfile("DNxHR progressive 8-bit 4:2:2 required"))
+    val height = _be16(packet, 24)
+    val width = _be16(packet, 26)
+    val count = _be16(packet, 364)
+    if width == 0 or height == 0 or count != (height + 15) / 16 or count > 68:
+        return Err(CodecError.InvalidHeader("DNxHR scan table geometry"))
+    val macroblocks = count * ((width + 15) / 16)
+    val scaled = macroblocks * 18944 / 255
+    var unit_size = ((scaled + 2048) / 4096) * 4096
+    if unit_size < 8192:
+        unit_size = 8192
+    if size != unit_size:
+        return Err(CodecError.InvalidHeader("DNxHR SQ coding-unit size"))
+    val payload_end = size - 4
+    if _be32(packet, payload_end) != 0x600dc0de or _be32(packet, 368) != 0:
+        return Err(CodecError.InvalidHeader("DNxHR coding unit boundaries"))
+    var windows: [DnxHrRowWindow] = []
+    var start: i64 = 640
+    for row in 0..count:
+        var end = payload_end
+        if row + 1 < count:
+            end = 640 + _be32(packet, 368 + 4 * (row + 1))
+        if end <= start or end > payload_end:
+            return Err(CodecError.InvalidHeader("DNxHR scan index outside payload"))
+        windows.push(DnxHrRowWindow(first_byte: start, end_byte: end))
+        start = end
+    Ok(windows)
