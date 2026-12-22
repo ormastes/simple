@@ -66,8 +66,7 @@ use std.tls.certificate.{TlsCertificateChain, TlsPrivateKey}
 use std.nogc_async_mut.io.file_ops.{file_read_text, file_exists, file_size}
 use std.http_server.range.{
     find_header, parse_range_header,
-    build_range_response, build_multipart_range_response,
-    generate_boundary
+    build_range_response
 }
 use std.nogc_async_mut.io.time_ops.{current_time_ms}
 use std.http_server.protocol_handler.{ProtocolKind, protocol_from_alpn}
@@ -511,7 +510,9 @@ pub class Worker:
         val range_hdr = find_header(request.headers, "Range")
         if range_hdr.?:
             # If-Range: only honor Range when ETag matches
-            var honor_range = true
+            # Several ranges are answered with the whole file (RFC 9110, 14.2):
+            # a list of overlapping ones would multiply the bytes sent.
+            var honor_range = not ("" + range_hdr).contains(",")
             val if_range_val = find_header(request.headers, "If-Range")
             if if_range_val.?:
                 val ir = "" + if_range_val
@@ -522,11 +523,7 @@ pub class Worker:
                 val parsed = parse_range_header(range_hdr, size)
                 match parsed:
                     Ok(ranges):
-                        if ranges.len() == 1:
-                            return build_range_response(ranges, size, ctype, full_path, etag)
-                        else:
-                            val boundary = generate_boundary()
-                            return build_multipart_range_response(ranges, size, ctype, boundary, full_path, etag)
+                        return build_range_response(ranges, size, ctype, full_path, etag)
                     Err(e):
                         # 416 Range Not Satisfiable
                         return HttpResponseData(
