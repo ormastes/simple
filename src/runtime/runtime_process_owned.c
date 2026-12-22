@@ -5221,11 +5221,13 @@ static bool owned_run_bounded_v2_impl(const char* cmd, const char* const* argv,
     uint64_t applied_limits_mask = 0;
     uint64_t limit_violations = 0;
     int64_t cancel_after_ms = limits ? limits->cancel_after_ms : 0;
+#ifndef RT_OWNED_DARWIN_V4
     int64_t posix_mem_limit = 0;
+#endif
     if (limits) {
+#ifndef RT_OWNED_DARWIN_V4
         posix_mem_limit = limits->max_job_memory_bytes > 0
             ? limits->max_job_memory_bytes : limits->max_process_memory_bytes;
-#ifndef RT_OWNED_DARWIN_V4
         if (posix_mem_limit > 0) applied_limits_mask |= RT_PROCESS_APPLIED_LIMIT_PROCESS_MEMORY;
 #endif
         if (limits->max_cpu_ms > 0) applied_limits_mask |= RT_PROCESS_APPLIED_LIMIT_CPU_TIME;
