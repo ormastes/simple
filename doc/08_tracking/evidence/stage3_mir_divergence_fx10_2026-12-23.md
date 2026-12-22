@@ -43,6 +43,7 @@ Method: ~15-min cadence polls of `grep '[fx9-driver]' /d/tmp/fx9/driver.log`
 | 01:55 | P3a in SCV decode (`decode progress=20000/21922`); build-mode=file, threads=12, link=one-binary, spy=1 |
 
 | 01:57 | lane-close sample: P2 verdict lines + P3a banner confirmed in driver/p3a logs (`Building Stage 3 (file mode, link=one-binary, spy=1, threads=12) -> /d/wb/build/phased-selfhost/phase3-a/simple.exe`); **landing decision: land P2-verified + P3a-compiling progress; the trace-catch moves to the next lane** |
+| 02:02 | post-landing sample: P3a `phase=load_sources done=2421/2421 remaining=0 succeeded=2421 cached=0 failed=0` (stage3-a.log) — hir/mir rounds next |
 
 ## 3. Trace verdict
 
