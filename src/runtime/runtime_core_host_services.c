@@ -24,6 +24,7 @@
 #endif
 
 #include "runtime_oom_private.h"
+#include "runtime_os_random_private.h"
 #include "runtime.h"
 #include "runtime_core_text_arg.h"
 
@@ -1630,39 +1631,12 @@ int64_t rt_thread_current_cpu(void) {
     return -1;
 #endif
 }
-/* OS CSPRNG fill -- same provider shape as rt_random_hex in runtime_native.c
- * (BCryptGenRandom via bcrypt.dll on Windows, /dev/urandom elsewhere).
- * Returns 0 on failure; never degrades to a weak source. */
-static int core_host_entropy(unsigned char* out, size_t len) {
-#if defined(_WIN32)
-    typedef long (WINAPI *BCryptGenRandomFn)(void*, unsigned char*, unsigned long, unsigned long);
-    if (len > 0xffffffffu) return 0;
-    HMODULE library = LoadLibraryA("bcrypt.dll");
-    if (!library) return 0;
-    BCryptGenRandomFn fill = (BCryptGenRandomFn)GetProcAddress(library, "BCryptGenRandom");
-    long status = fill ? fill(NULL, out, (unsigned long)len, 0x00000002) : -1;
-    FreeLibrary(library);
-    return status == 0;
-#else
-    int fd = open("/dev/urandom", O_RDONLY);
-    if (fd < 0) return 0;
-    size_t offset = 0;
-    while (offset < len) {
-        ssize_t count = read(fd, out + offset, len - offset);
-        if (count < 0 && errno == EINTR) continue;
-        if (count <= 0) { close(fd); return 0; }
-        offset += (size_t)count;
-    }
-    close(fd);
-    return 1;
-#endif
-}
 
 /* RFC 4122 version-4 UUID from the OS CSPRNG, lowercase 8-4-4-4-12.
  * Empty text on entropy failure (the facade treats empty as failure). */
 int64_t rt_uuid_v4(void) {
     unsigned char bytes[16];
-    if (!core_host_entropy(bytes, sizeof(bytes))) return rt_string_new(NULL, 0);
+    if (!rt_os_random_fill(bytes, sizeof(bytes))) return rt_string_new(NULL, 0);
     bytes[6] = (unsigned char)(0x40 | (bytes[6] & 0x0f));
     bytes[8] = (unsigned char)(0x80 | (bytes[8] & 0x3f));
     char buf[37];

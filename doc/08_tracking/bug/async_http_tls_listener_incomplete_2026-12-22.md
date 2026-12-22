@@ -1,6 +1,7 @@
 # The async HTTP server cannot complete a TLS handshake
 
 **Status:** open. Found 2026-12-22. Put a TLS-terminating proxy in front.
+Since 2026-12-23 `HttpServer.start()` refuses `tls_enabled` and names this record.
 
 **Owner:** `src/lib/nogc_async_mut/io/tls_io.spl`, `tls_handshake.spl`.
 

@@ -397,6 +397,25 @@ Write tests in `test/` using SPipe. Cover:
 
 ---
 
+### FAT32: after a crash or a power cut
+
+Mount the volume with SimpleOS first, before a disk checker runs on it. FAT has
+no atomic rename, so a cut can leave the old and the new name on the same data.
+`Fat32Core` marks the old entry and removes it at the next mount.
+
+`fsck.vfat -a` does not know the mark. When it runs before that mount, it empties
+the entry that comes second in the directory:
+
+- after a cut `rename`, one of the two names has the content, the other is empty;
+- after a cut `replace`, the target can be empty, neither old nor new. The new
+  content is then under the source name, for an upload the temporary name.
+
+`replace` is safe when the SimpleOS mount comes first: the target then has the
+old or the new content. This needs a disk that honours flush.
+
+The volume stays marked as "not clean" after such a repair. Run a disk checker
+after the mount to free clusters that no file uses.
+
 ## 7. Decision Tree: What If My FS Needs Feature X?
 
 ```

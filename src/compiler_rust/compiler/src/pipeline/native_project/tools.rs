@@ -732,6 +732,7 @@ fn build_c_runtime_library(
         "runtime_packed_span.h",
         "runtime_fork.h",
         "runtime_memtrack.h",
+        "runtime_os_random_private.h",
         "runtime_simd_dispatch.h",
         "runtime_thread.h",
         "platform/platform.h",
@@ -1907,6 +1908,8 @@ fn find_stage4_nm_tool(target: simple_common::target::Target) -> Option<String> 
 /// record's index unchanged.  LLD then follows the stale index (or crashes on
 /// an out-of-range one).  Resolve the compiler-generated `.weak.*.default.*`
 /// fallback by name and rewrite the aux index before objcopy sees the object.
+/// A weak *reference* (`extern __attribute__((weak))` with no definition) has
+/// an ABSOLUTE zero fallback and goes stale the same way.
 fn repair_coff_weak_fallback_indices(path: &Path) -> Result<(), String> {
     use object::read::coff::{CoffFile, CoffHeader, ImageSymbol};
 
@@ -1935,11 +1938,20 @@ fn repair_coff_weak_fallback_indices(path: &Path) -> Result<(), String> {
         let Ok(name) = symbol.name(strings) else { continue };
         let Ok(name) = std::str::from_utf8(name) else { continue };
         let prefix = format!(".weak.{name}.default.");
-        let matches: Vec<usize> = named
-            .iter()
-            .filter(|(_, candidate, section)| *section > 0 && candidate.starts_with(&prefix))
-            .map(|(candidate_index, _, _)| *candidate_index)
-            .collect();
+        let candidates = |wanted: fn(i32) -> bool| -> Vec<usize> {
+            named
+                .iter()
+                .filter(|(_, candidate, section)| wanted(*section) && candidate.starts_with(&prefix))
+                .map(|(candidate_index, _, _)| *candidate_index)
+                .collect()
+        };
+        // A definition wins over weak references; absolute-zero reference
+        // fallbacks are interchangeable, so any one of them will do.
+        let mut matches = candidates(|section| section > 0);
+        if matches.is_empty() {
+            matches = candidates(|section| section == object::pe::IMAGE_SYM_ABSOLUTE);
+            matches.truncate(1);
+        }
         match matches.as_slice() {
             [fallback] => repairs.push((index.0 + 1, *fallback)),
             [] => {}
@@ -1963,6 +1975,50 @@ fn repair_coff_weak_fallback_indices(path: &Path) -> Result<(), String> {
     }
     std::fs::write(path, bytes)
         .map_err(|err| format!("failed to repair COFF closure {}: {err}", path.display()))
+}
+
+/// Weak references that nothing in the object defines (absolute-zero
+/// fallback). llvm-nm prints them as `W`, but they are not definitions: they
+/// must neither be localized nor counted as capsule globals.
+fn coff_absent_weak_references(path: &Path) -> Result<BTreeSet<String>, String> {
+    use object::read::coff::{CoffFile, CoffHeader, ImageSymbol};
+
+    let bytes = std::fs::read(path)
+        .map_err(|err| format!("failed to read COFF object {}: {err}", path.display()))?;
+    let coff: CoffFile<'_> = CoffFile::parse(&*bytes)
+        .map_err(|err| format!("failed to parse COFF object {}: {err}", path.display()))?;
+    let table = coff.coff_symbol_table();
+    let strings = table.strings();
+    let primary_indices: BTreeSet<usize> = table.iter().map(|(index, _)| index.0).collect();
+    let mut absent = BTreeSet::new();
+    for (index, symbol) in table.iter() {
+        if symbol.storage_class() != object::pe::IMAGE_SYM_CLASS_WEAK_EXTERNAL
+            || symbol.section_number() != object::pe::IMAGE_SYM_UNDEFINED
+            || symbol.number_of_aux_symbols() == 0
+        {
+            continue;
+        }
+        let aux = table
+            .get::<object::pe::ImageAuxSymbolWeak>(index, 1)
+            .map_err(|err| format!("invalid COFF WeakExternal aux record: {err}"))?;
+        let fallback_index = aux.weak_default_sym_index.get(object::LittleEndian) as usize;
+        if !primary_indices.contains(&fallback_index) {
+            continue; // diagnosed by the weak-alias passes
+        }
+        let fallback = table
+            .symbol(object::SymbolIndex(fallback_index))
+            .map_err(|err| format!("invalid COFF WeakExternal fallback: {err}"))?;
+        if fallback.section_number() == object::pe::IMAGE_SYM_ABSOLUTE
+            && fallback.value.get(object::LittleEndian) == 0
+        {
+            if let Ok(name) = symbol.name(strings) {
+                if let Ok(name) = std::str::from_utf8(name) {
+                    absent.insert(name.to_string());
+                }
+            }
+        }
+    }
+    Ok(absent)
 }
 
 fn coff_defined_weak_symbols(path: &Path) -> Result<BTreeSet<String>, String> {
@@ -3643,7 +3699,15 @@ fn project_stage4_archive_closure(
         }
 
         reject_partial_link_tombstones(&closure_object, "Stage4 runtime capsule")?;
-        let (closure_defined, closure_undefined) = archive_global_symbols(&closure_object)?;
+        let (mut closure_defined, mut closure_undefined) = archive_global_symbols(&closure_object)?;
+        let absent_weak = if coff_partial {
+            coff_absent_weak_references(&closure_object)?
+        } else {
+            BTreeSet::new()
+        };
+        closure_defined.retain(|symbol, _| !absent_weak.contains(symbol));
+        // Same classification as ELF `w`: an undefined reference, still gated.
+        closure_undefined.extend(absent_weak.iter().cloned());
         for symbol in &requested {
             let count: usize = closure_defined
                 .iter()
@@ -3762,7 +3826,10 @@ fn project_stage4_archive_closure(
             let weak_names = weaken_text.lines().map(str::to_owned).collect();
             super::coff_weak_projection::project(&localized_object, &weak_names)?;
         }
-        let (localized_defined, localized_undefined) = archive_global_symbols(&localized_object)?;
+        let (mut localized_defined, mut localized_undefined) = archive_global_symbols(&localized_object)?;
+        localized_defined.retain(|symbol, _| !absent_weak.contains(symbol));
+        // Same classification as ELF `w`: an undefined reference, still gated.
+        localized_undefined.extend(absent_weak.iter().cloned());
         // LLVM 18 llvm-nm reports GNU objcopy's COFF WeakExternal symbols as
         // strong `T`. Inspect Windows GNU output with the matching GNU reader.
         let stage4_nm = find_stage4_nm_tool(target);
@@ -3854,7 +3921,10 @@ fn project_stage4_archive_closure(
                 member_names.join(", ")
             ));
         }
-        let (output_defined, output_undefined) = archive_global_symbols(&output)?;
+        let (mut output_defined, mut output_undefined) = archive_global_symbols(&output)?;
+        output_defined.retain(|symbol, _| !absent_weak.contains(symbol));
+        // Same classification as ELF `w`: an undefined reference, still gated.
+        output_undefined.extend(absent_weak.iter().cloned());
         if output_defined != localized_defined || output_undefined != localized_undefined {
             return Err("Stage4 runtime capsule symbol table changed while archiving".to_string());
         }
@@ -5534,6 +5604,34 @@ mod llvm_tool_policy_tests {
             .unwrap();
         assert!(compile.status.success(), "{}", String::from_utf8_lossy(&compile.stderr));
         assert!(!super::coff_defined_weak_symbols(&unresolved_object)
+            .unwrap()
+            .contains("missing"));
+        assert!(super::coff_absent_weak_references(&unresolved_object)
+            .unwrap()
+            .contains("missing"));
+
+        // Regression: `ld -r` leaves this reference's index stale, and its
+        // fallback is ABSOLUTE rather than section-defined.
+        let mut bytes = std::fs::read(&unresolved_object).unwrap();
+        let coff: CoffFile<'_> = CoffFile::parse(&*bytes).unwrap();
+        let table = coff.coff_symbol_table();
+        let strings = table.strings();
+        let weak_index = table
+            .iter()
+            .find_map(|(index, symbol)| {
+                (symbol.storage_class() == object::pe::IMAGE_SYM_CLASS_WEAK_EXTERNAL
+                    && symbol.name(strings).ok() == Some(b"missing"))
+                .then_some(index.0)
+            })
+            .unwrap();
+        let symbol_offset = coff.coff_header().pointer_to_symbol_table() as usize;
+        drop(coff);
+        let aux_offset = symbol_offset + (weak_index + 1) * object::pe::IMAGE_SIZEOF_SYMBOL;
+        bytes[aux_offset..aux_offset + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        std::fs::write(&unresolved_object, bytes).unwrap();
+        assert!(super::coff_defined_weak_symbols(&unresolved_object).is_err());
+        super::repair_coff_weak_fallback_indices(&unresolved_object).unwrap();
+        assert!(super::coff_absent_weak_references(&unresolved_object)
             .unwrap()
             .contains("missing"));
     }
