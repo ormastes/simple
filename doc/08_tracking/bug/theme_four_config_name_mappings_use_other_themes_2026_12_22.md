@@ -16,6 +16,10 @@
 | `src/lib/common/ui/widget_draw_ir.spl`, `_widget_draw_ir_theme_from_name` | `liquid_light` and `liquid` drew with the fluid light palette, `liquid_dark` with fluid dark. Used by the functions without a snapshot argument when the tree carries `ui_tree_theme`. |
 | `src/lib/common/ui/style.spl`, `_is_light_ui_theme_name` | `liquid` counted as light, while `config/themes/theme.sdn` maps `liquid` to `liquid_dark`. |
 
+Two more places read the family name `liquid` as light: the ANSI palette choice in `style.spl` (`UITheme.ansi`)
+and the design-metadata choice in `glass_css.spl` (`generate_glass_css`). Both now read `liquid`, `liquid_glass` and
+`liquid_glass_dark` as dark and `liquid_glass_light` as light. They have no assertion of their own in the spec.
+
 The render snapshot path does not use these functions, so pictures made from a snapshot are not affected.
 
 ## Fix
