@@ -6,7 +6,7 @@
 # model: a border lies inside the box and moves its content.
 
 use common.layout.text_metrics.{text_cell_width}
-use common.ui.theme_render_snapshot.{ThemeDesktopChrome}
+use common.ui.theme_render_snapshot.{ThemeDesktopChrome, ThemeShadowLayer}
 use common.ui.wm_chrome_theme.{active_wm_theme_snapshot_present, active_wm_theme_snapshot_unchecked}
 
 # Smallest width and height of a click target, in CSS px.
@@ -229,6 +229,64 @@ fn wm_theme_reserved_top(chrome: ThemeDesktopChrome, scale: i32) -> i32:
 fn wm_theme_reserved_bottom(chrome: ThemeDesktopChrome, scale: i32) -> i32:
     chrome.dock_bottom_px * scale + wm_theme_dock_height(chrome, scale)
 
+# ---- shadows -----------------------------------------------------------------
+# A CSS blur of b px is a Gaussian of sigma b / 2; past 3 sigma its share is
+# below one step of an 8-bit channel.
+
+fn _wm_theme_shadow_side(shadow: ThemeShadowLayer, shift: i32) -> i32:
+    val reach = shadow.blur_radius_px * 3 / 2 + shadow.spread_radius_px + shift
+    if reach > 0: reach else: 0
+
+# reason: whole-number device scale, lengths in px
+# @allow(primitive_api)
+fn wm_theme_shadow_insets(shadows: [ThemeShadowLayer], scale: i32) -> WmChromeInsets:
+    """How far the outer shadows of a box reach past each of its edges."""
+    var out = WmChromeInsets(left: 0, top: 0, right: 0, bottom: 0)
+    for shadow in shadows:
+        if not shadow.inset:
+            out = _wm_theme_wider_insets(out, WmChromeInsets(
+                left: _wm_theme_shadow_side(shadow, 0 - shadow.offset_x_px) * scale,
+                top: _wm_theme_shadow_side(shadow, 0 - shadow.offset_y_px) * scale,
+                right: _wm_theme_shadow_side(shadow, shadow.offset_x_px) * scale,
+                bottom: _wm_theme_shadow_side(shadow, shadow.offset_y_px) * scale))
+    out
+
+fn _wm_theme_wider_insets(a: WmChromeInsets, b: WmChromeInsets) -> WmChromeInsets:
+    WmChromeInsets(
+        left: if a.left > b.left: a.left else: b.left,
+        top: if a.top > b.top: a.top else: b.top,
+        right: if a.right > b.right: a.right else: b.right,
+        bottom: if a.bottom > b.bottom: a.bottom else: b.bottom)
+
+# What a window paints past its own edges, focused or not: one answer for damage
+# and occlusion, so a change of focus needs no second rectangle.
+# reason: whole-number device scale
+# @allow(primitive_api)
+fn wm_theme_window_shadow_insets(chrome: ThemeDesktopChrome, scale: i32) -> WmChromeInsets:
+    _wm_theme_wider_insets(wm_theme_shadow_insets(chrome.window_focused.shadows, scale), wm_theme_shadow_insets(chrome.window_idle.shadows, scale))
+
+# reason: lengths in px and whole-number device scale
+# @allow(primitive_api)
+fn wm_theme_shadow_core(shadows: [ThemeShadowLayer], radius: i32, scale: i32) -> i32:
+    """Distance from a box corner, along an edge, from which on the shadow of
+    that edge no longer changes. `radius` is in device px."""
+    var core = radius
+    for shadow in shadows:
+        if not shadow.inset:
+            val ox = if shadow.offset_x_px < 0: 0 - shadow.offset_x_px else: shadow.offset_x_px
+            val oy = if shadow.offset_y_px < 0: 0 - shadow.offset_y_px else: shadow.offset_y_px
+            val reach = radius + (shadow.blur_radius_px * 3 / 2 + (if ox > oy: ox else: oy)) * scale + 1
+            if reach > core:
+                core = reach
+    core
+
+# A long edge needs only its two ends and one pixel between them.
+# reason: lengths in px
+# @allow(primitive_api)
+fn wm_theme_shadow_picture_length(length: i32, core: i32) -> i32:
+    if length > core * 2 + 1: core * 2 + 1 else: length
+
+export wm_theme_shadow_insets, wm_theme_window_shadow_insets, wm_theme_shadow_core, wm_theme_shadow_picture_length
 export WmChromeBox, WmChromeInsets, wm_theme_chrome_present, wm_theme_chrome_unchecked
 export wm_theme_note_text_width, wm_theme_text_width, wm_theme_text_width_known, wm_theme_title_height, wm_theme_content_insets, wm_theme_content_row_cuts
 export wm_theme_button_box, wm_theme_button_group_box, wm_theme_title_icon_box, wm_theme_min_hit_box
