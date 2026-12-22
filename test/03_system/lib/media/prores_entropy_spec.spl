@@ -1,6 +1,6 @@
 # @cover src/lib/common/video/prores_entropy.spl 80%
 use std.spec.{describe, it, expect}
-use std.common.video.prores_entropy.{prores_decode_symbol, prores_first_dc, prores_decode_dc_plane}
+use std.common.video.prores_entropy.{prores_decode_symbol, prores_first_dc, prores_decode_dc_plane, prores_decode_ac_plane}
 
 describe "ProRes slice entropy":
     it "consumes a Rice prefix and suffix at a non-byte boundary":
@@ -37,3 +37,32 @@ describe "ProRes slice entropy":
 
     it "rejects an incomplete final delta despite padding in the backing byte":
         expect(prores_decode_dc_plane([0x82u8, 0x52u8, 0x60u8], 0, 18, 5).is_err()).to_equal(true)
+
+    it "interleaves signed AC levels across blocks in scan order":
+        # Run 0, level 1, positive (110), then run 0, level 1, negative (111).
+        val ac = prores_decode_ac_plane([0xdcu8], 0, 8, 2).unwrap()
+        expect(ac.len()).to_equal(128)
+        expect(ac[1]).to_equal(1)
+        expect(ac[65]).to_equal(-1)
+        expect(ac[2]).to_equal(0)
+
+    it "accepts the empty AC section of an independently encoded flat slice":
+        # FFmpeg prores_ks standard slice used by the DC test, all 48 bits used by DC.
+        val plane = [0x08u8, 0x7eu8, 0x3fu8, 0xffu8, 0xffu8, 0xffu8]
+        val dc = prores_decode_dc_plane(plane, 0, 48, 32).unwrap()
+        val ac = prores_decode_ac_plane(plane, dc.next_bit, 48, 32).unwrap()
+        expect(ac.len()).to_equal(2048)
+        for value in ac:
+            expect(value).to_equal(0)
+
+    it "rejects a level whose sign belongs to the next plane":
+        expect(prores_decode_ac_plane([0xc0u8], 0, 2, 1).is_err()).to_equal(true)
+
+    it "admits the last scan position and rejects a run one coefficient longer":
+        val ac = prores_decode_ac_plane([0x07u8, 0xf0u8], 0, 13, 1).unwrap()
+        expect(ac[63]).to_equal(1)
+        expect(prores_decode_ac_plane([0x02u8, 0x04u8], 0, 15, 1).is_err()).to_equal(true)
+
+    it "rejects a nonzero unfinished tail and empty ranges past the plane":
+        expect(prores_decode_ac_plane([0xc1u8], 0, 8, 1).is_err()).to_equal(true)
+        expect(prores_decode_ac_plane([0u8], 9, 9, 1).is_err()).to_equal(true)

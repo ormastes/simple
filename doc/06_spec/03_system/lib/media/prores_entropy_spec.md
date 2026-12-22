@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 7 | 7 | 0 | 0 |
+| 12 | 12 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -127,6 +127,90 @@ expect(prores_decode_dc_plane([0x82u8, 0x52u8, 0x60u8], 0, 18, 5).is_err()).to_e
 
 </details>
 
+#### interleaves signed AC levels across blocks in scan order
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 6 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# Run 0, level 1, positive (110), then run 0, level 1, negative (111).
+val ac = prores_decode_ac_plane([0xdcu8], 0, 8, 2).unwrap()
+expect(ac.len()).to_equal(128)
+expect(ac[1]).to_equal(1)
+expect(ac[65]).to_equal(-1)
+expect(ac[2]).to_equal(0)
+```
+
+</details>
+
+#### accepts the empty AC section of an independently encoded flat slice
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 7 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# FFmpeg prores_ks standard slice used by the DC test, all 48 bits used by DC.
+val plane = [0x08u8, 0x7eu8, 0x3fu8, 0xffu8, 0xffu8, 0xffu8]
+val dc = prores_decode_dc_plane(plane, 0, 48, 32).unwrap()
+val ac = prores_decode_ac_plane(plane, dc.next_bit, 48, 32).unwrap()
+expect(ac.len()).to_equal(2048)
+for value in ac:
+    expect(value).to_equal(0)
+```
+
+</details>
+
+#### rejects a level whose sign belongs to the next plane
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 1 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+expect(prores_decode_ac_plane([0xc0u8], 0, 2, 1).is_err()).to_equal(true)
+```
+
+</details>
+
+#### admits the last scan position and rejects a run one coefficient longer
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 3 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+val ac = prores_decode_ac_plane([0x07u8, 0xf0u8], 0, 13, 1).unwrap()
+expect(ac[63]).to_equal(1)
+expect(prores_decode_ac_plane([0x02u8, 0x04u8], 0, 15, 1).is_err()).to_equal(true)
+```
+
+</details>
+
+#### rejects a nonzero unfinished tail and empty ranges past the plane
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 2 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+expect(prores_decode_ac_plane([0xc1u8], 0, 8, 1).is_err()).to_equal(true)
+expect(prores_decode_ac_plane([0u8], 9, 9, 1).is_err()).to_equal(true)
+```
+
+</details>
+
 ## At a Glance
 
 | Field | Value |
@@ -146,8 +230,8 @@ Tests covering ProRes slice entropy.
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 7 |
-| Active scenarios | 7 |
+| Total scenarios | 12 |
+| Active scenarios | 12 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
