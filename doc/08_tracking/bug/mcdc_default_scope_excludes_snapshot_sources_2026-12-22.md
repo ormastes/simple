@@ -1,6 +1,6 @@
 # Native MC/DC runs collect no evidence: snapshot sources are out of scope
 
-**Status:** source fixed; end-to-end run with a rebuilt compiler is pending.
+**Status:** open. The path fix is ready but must not merge alone; see "Blocker".
 Found 2026-12-22 while working on TODO 1577.
 
 **Symptom:** a native spec run with `SIMPLE_MCDC_MODE=on` passes, then reports
@@ -16,7 +16,15 @@ contained the snapshot path and changed with each revision.
 Spec: `test/01_unit/lib/common/mcdc/snapshot_scope_spec.spl`. The compiler uses
 this function, so the fix needs a rebuilt compiler.
 
-**Workaround for older compilers:** set `SIMPLE_MCDC_INCLUDE`, for example
+**Blocker:** the test runner turns MC/DC on by default. A run without evidence
+passes, but a run with incomplete evidence fails. With product code back in scope,
+native specs that pass today would exit 1, because the scope also covers `src/lib`
+and the runner's own helpers. Review estimates about 5,600 conditions for
+`fat32_alloc_spec.spl`, and parsing the manifest alone would overflow the recorder.
+Before merging: collect evaluations before parsing the manifest, exclude
+`src/app/test_runner/` and generated spec entries, and decide the default scope.
+
+**Workaround until then:** set `SIMPLE_MCDC_INCLUDE`, for example
 `SIMPLE_MCDC_INCLUDE=src/os/kernel/fs/`.
 
 **Older test runners lose the evidence as well.** The runner built from
