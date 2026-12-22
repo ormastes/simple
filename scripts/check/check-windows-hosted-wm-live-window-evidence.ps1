@@ -32,7 +32,10 @@ if (!$WinitDll -or !(Test-Path -LiteralPath $WinitDll)) { throw 'Set -WinitDll o
 $OutDir = (New-Item -ItemType Directory -Force -Path $OutDir).FullName
 
 Add-Type -AssemblyName System.Drawing
-Add-Type -ReferencedAssemblies System.Drawing.Common, System.Drawing.Primitives, System.Collections, System.Runtime -TypeDefinition @'
+# Newer PowerShell builds split System.Drawing.Common's interfaces into these.
+$drawingRefs = @('System.Drawing.Common', 'System.Drawing.Primitives', 'System.Collections', 'System.Runtime') +
+    @(Get-ChildItem -Path $PSHOME -Filter 'System.Private.Windows.*.dll' | ForEach-Object FullName)
+Add-Type -ReferencedAssemblies $drawingRefs -TypeDefinition @'
 using System; using System.Collections.Generic; using System.Drawing; using System.Drawing.Imaging;
 using System.IO; using System.Runtime.InteropServices; using System.Text;
 public class WmFrame {
