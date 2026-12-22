@@ -47,6 +47,7 @@ use std.nogc_sync_mut.platform.{is_windows}
 use std.nogc_sync_mut.sffi.env.{env_cwd_raw}
 use std.io_runtime.{dir_create_all}
 use std.io_runtime.{file_exists}
+use std.io_runtime.{file_write}
 use std.io_runtime.{read_file_text}
 
 describe "spipe-docgen generates a page for a real committed spec":
@@ -152,3 +153,39 @@ describe "spipe-docgen generates a page for a real committed spec":
         dir_create_all(out_dir + "/INDEX.md")
         expect(run_spipe_docgen([source, "--output", out_dir, "--no-index"])).to_equal(0)
         expect(run_spipe_docgen([source, "--output", out_dir])).to_equal(1)
+
+    it "refuses an input that collides with INDEX.md unless --no-index is passed":
+        # @req: REQ-APP-SPIPEDOCGEN-001
+        val fix_dir = ".build/spipe_docgen_index_collision_in"
+        val out_dir = ".build/spipe_docgen_index_collision_out"
+        dir_create_all(fix_dir)
+        val index_spec = fix_dir + "/INDEX.spl"
+        file_write(index_spec, "describe \"index collision\":\n    it \"checks collision\":\n        expect(true).to_equal(true)\n")
+        # Negative control: with index generation enabled, refuse before writing INDEX.md
+        expect(run_spipe_docgen([index_spec, "--output", out_dir])).to_equal(1)
+        expect(file_exists(out_dir + "/INDEX.md")).to_equal(false)
+        # Positive control: --no-index allows publishing INDEX.md directly
+        expect(run_spipe_docgen([index_spec, "--output", out_dir, "--no-index"])).to_equal(0)
+        expect(file_exists(out_dir + "/INDEX.md")).to_equal(true)
+
+    it "refuses distinct inputs that normalize to the same output path":
+        # @req: REQ-APP-SPIPEDOCGEN-001
+        val out_dir = ".build/spipe_docgen_dup_dest_out"
+        val distinct_out = ".build/spipe_docgen_distinct_out"
+        val dir_a = ".build/spipe_docgen_dup_a/test"
+        val dir_b = ".build/spipe_docgen_dup_b/test"
+        dir_create_all(dir_a)
+        dir_create_all(dir_b)
+        val spec_a = dir_a + "/same_spec.spl"
+        val spec_b = dir_b + "/same_spec.spl"
+        val spec_c = dir_b + "/other_spec.spl"
+        file_write(spec_a, "describe \"dup a\":\n    it \"a\":\n        expect(true).to_equal(true)\n")
+        file_write(spec_b, "describe \"dup b\":\n    it \"b\":\n        expect(true).to_equal(true)\n")
+        file_write(spec_c, "describe \"other\":\n    it \"c\":\n        expect(true).to_equal(true)\n")
+        # Negative control: two distinct inputs normalizing to same_spec.md refuse before writing
+        expect(run_spipe_docgen([spec_a, spec_b, "--output", out_dir, "--no-index"])).to_equal(1)
+        expect(file_exists(out_dir + "/same_spec.md")).to_equal(false)
+        # Positive control: distinct destinations succeed
+        expect(run_spipe_docgen([spec_a, spec_c, "--output", distinct_out, "--no-index"])).to_equal(0)
+        expect(file_exists(distinct_out + "/same_spec.md")).to_equal(true)
+        expect(file_exists(distinct_out + "/other_spec.md")).to_equal(true)

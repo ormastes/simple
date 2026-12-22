@@ -385,6 +385,43 @@ fn run_spipe_docgen(raw_args: [text]) -> i64:
             spipe_err("cannot hash docgen provenance inputs")
             return 1
 
+    # Parse all specs and preflight destination collisions before creating output_dir or writing files.
+    var planned_docs: [SspecDoc] = []
+    var planned_outputs: Dict<text, text> = {}
+    val index_key = if generate_index: docgen_receipt_path_key(output_dir + "/INDEX.md") else: ""
+    for file_path in spec_files:
+        spipe_dbg("processing: {file_path}")
+        val parse_result = parse_spipe_file(file_path)
+        spipe_dbg("parse complete for: {file_path}")
+        match parse_result:
+            case Err(e):
+                spipe_err("Failed to parse {file_path}: {e}")
+                had_error = true
+            case Ok(parsed):
+                spipe_dbg("matched Ok, extracting metadata")
+                val metadata = extract_metadata(parsed)
+                spipe_dbg("metadata extracted")
+                val doc_with_meta = SspecDoc(
+                    file_path: parsed.file_path,
+                    raw_content: parsed.raw_content,
+                    doc_blocks: parsed.doc_blocks,
+                    feature_title: parsed.feature_title,
+                    feature_ids: parsed.feature_ids,
+                    metadata: metadata
+                )
+                val dest_path = output_path_for_doc(doc_with_meta, output_dir)
+                val dest_key = docgen_receipt_path_key(dest_path)
+                if generate_index and dest_key != "" and dest_key == index_key:
+                    spipe_err("docgen output path collision: {file_path} writes to {dest_path}, which collides with INDEX.md (use --no-index to suppress index generation)")
+                    return 1
+                if dest_key != "" and planned_outputs.contains_key(dest_key):
+                    val existing_source = planned_outputs[dest_key]
+                    spipe_err("docgen output path collision: {existing_source} and {file_path} both write to {dest_path}")
+                    return 1
+                if dest_key != "":
+                    planned_outputs[dest_key] = file_path
+                planned_docs.push(doc_with_meta)
+
     # Create output directory (ignore errors if it already exists)
     native_fs_create_dir(output_dir)
 
@@ -398,117 +435,96 @@ fn run_spipe_docgen(raw_args: [text]) -> i64:
     var stats = DocStats.empty()
     var entries = []
 
-    # Parse and process all spipe files
-    for file_path in spec_files:
-        spipe_dbg("processing: {file_path}")
-        val parse_result = parse_spipe_file(file_path)
-        spipe_dbg("parse complete for: {file_path}")
-        match parse_result:
+    # Process all preflight-checked spipe docs
+    for doc_with_meta in planned_docs:
+        val file_path = doc_with_meta.file_path
+        val validation = validate_spec(doc_with_meta)
+
+        # Update stats
+        stats = DocStats(
+            total_specs: stats.total_specs + 1,
+            specs_with_docs: stats.specs_with_docs + (if validation.docs_present: 1 else: 0),
+            specs_without_docs: stats.specs_without_docs + (if validation.docs_present: 0 else: 1),
+            total_doc_lines: stats.total_doc_lines + validation.doc_lines,
+            total_warnings: stats.total_warnings + validation.warnings.len()
+        )
+
+        # Print progress
+        print_spec_status(doc_with_meta, validation)
+
+        # Generate individual doc
+        val file_name = get_file_stem(file_path)
+        var output_filename = "{file_name}.md"
+        val gen_result = if provenance_receipt == "":
+            generate_feature_doc_semantic_v1(doc_with_meta, output_dir, semantic_options)
+        else:
+            if sha256_text(doc_with_meta.raw_content) != receipt_spec_sha256:
+                spipe_err("docgen provenance source differs from the parsed snapshot")
+                return 1
+            if not validation.docs_present:
+                spipe_err("docgen provenance requires one successful non-stub manual")
+                return 1
+            if docgen_receipt_overlaps(provenance_receipt, [output_path_for_doc(doc_with_meta, output_dir)]):
+                spipe_err("docgen provenance receipt path overlaps the manual")
+                return 1
+            match generate_feature_doc_with_hash_v1(doc_with_meta, output_dir, semantic_options):
+                case Err(e): Err(e)
+                case Ok((path, digest)):
+                    receipt_manual_path = path
+                    receipt_manual_sha256 = digest
+                    Ok(path)
+        match gen_result:
             case Err(e):
-                spipe_err("Failed to parse {file_path}: {e}")
+                spipe_warn("Failed to generate doc for {file_path}: {e}")
                 had_error = true
-            case Ok(parsed):
-                spipe_dbg("matched Ok, extracting metadata")
-                # Extract metadata
-                val metadata = extract_metadata(parsed)
-                spipe_dbg("metadata extracted")
-                val doc_with_meta = SspecDoc(
-                    file_path: parsed.file_path,
-                    raw_content: parsed.raw_content,
-                    doc_blocks: parsed.doc_blocks,
-                    feature_title: parsed.feature_title,
-                    feature_ids: parsed.feature_ids,
-                    metadata: metadata
-                )
+                continue
+            case Ok(path):
+                if not native_fs_exists(path):
+                    spipe_err("docgen reported success but produced no manual: {path}")
+                    had_error = true
+                    continue
+                output_filename = relative_path_from_output(output_dir, path)
 
-                # Validate
-                val validation = validate_spec(doc_with_meta)
+        # Create feature entry for INDEX
+        var title = humanize_filename(file_name)
+        if doc_with_meta.feature_title != "":
+            title = doc_with_meta.feature_title
+        var category = infer_category_from_path(file_path)
+        if doc_with_meta.metadata.category != "":
+            category = doc_with_meta.metadata.category
 
-                # Update stats
-                stats = DocStats(
-                    total_specs: stats.total_specs + 1,
-                    specs_with_docs: stats.specs_with_docs + (if validation.docs_present: 1 else: 0),
-                    specs_without_docs: stats.specs_without_docs + (if validation.docs_present: 0 else: 1),
-                    total_doc_lines: stats.total_doc_lines + validation.doc_lines,
-                    total_warnings: stats.total_warnings + validation.warnings.len()
-                )
+        # Compute test counts for status
+        val test_counts = count_test_items(doc_with_meta.raw_content)
+        val total_it = test_counts[0]
+        val skip_it = test_counts[1]
+        val pending_it = test_counts[2]
 
-                # Print progress
-                print_spec_status(doc_with_meta, validation)
-
-                # Generate individual doc
-                val file_name = get_file_stem(file_path)
-                var output_filename = "{file_name}.md"
-                val gen_result = if provenance_receipt == "":
-                    generate_feature_doc_semantic_v1(doc_with_meta, output_dir, semantic_options)
+        var status_str = doc_with_meta.metadata.status
+        if status_str == "":
+            status_str = "Auto-generated"
+            if validation.docs_present:
+                if validation.doc_lines >= 200:
+                    status_str = "Complete"
+                elif validation.doc_lines >= 50:
+                    status_str = "Partial"
                 else:
-                    if sha256_text(parsed.raw_content) != receipt_spec_sha256:
-                        spipe_err("docgen provenance source differs from the parsed snapshot")
-                        return 1
-                    if not validation.docs_present:
-                        spipe_err("docgen provenance requires one successful non-stub manual")
-                        return 1
-                    if docgen_receipt_overlaps(provenance_receipt, [output_path_for_doc(doc_with_meta, output_dir)]):
-                        spipe_err("docgen provenance receipt path overlaps the manual")
-                        return 1
-                    match generate_feature_doc_with_hash_v1(doc_with_meta, output_dir, semantic_options):
-                        case Err(e): Err(e)
-                        case Ok((path, digest)):
-                            receipt_manual_path = path
-                            receipt_manual_sha256 = digest
-                            Ok(path)
-                match gen_result:
-                    case Err(e):
-                        spipe_warn("Failed to generate doc for {file_path}: {e}")
-                        had_error = true
-                        continue
-                    case Ok(path):
-                        if not native_fs_exists(path):
-                            spipe_err("docgen reported success but produced no manual: {path}")
-                            had_error = true
-                            continue
-                        output_filename = relative_path_from_output(output_dir, path)
+                    status_str = "Minimal"
 
-                # Create feature entry for INDEX
-                var title = humanize_filename(file_name)
-                if doc_with_meta.feature_title != "":
-                    title = doc_with_meta.feature_title
-                var category = infer_category_from_path(file_path)
-                if metadata.category != "":
-                    category = metadata.category
+        var difficulty_str = "N/A"
+        if doc_with_meta.metadata.difficulty != "":
+            difficulty_str = doc_with_meta.metadata.difficulty
+        val coverage_val = calculate_coverage(validation.doc_lines)
 
-                # Compute test counts for status
-                val test_counts = count_test_items(parsed.raw_content)
-                val total_it = test_counts[0]
-                val skip_it = test_counts[1]
-                val pending_it = test_counts[2]
-
-                var status_str = metadata.status
-                if status_str == "":
-                    status_str = "Auto-generated"
-                    if validation.docs_present:
-                        if validation.doc_lines >= 200:
-                            status_str = "Complete"
-                        elif validation.doc_lines >= 50:
-                            status_str = "Partial"
-                        else:
-                            status_str = "Minimal"
-
-                var difficulty_str = "N/A"
-                if metadata.difficulty != "":
-                    difficulty_str = metadata.difficulty
-                val coverage_val = calculate_coverage(validation.doc_lines)
-
-                entries.push(FeatureEntry(
-                    title: title,
-                    filename: output_filename,
-                    status: status_str,
-                    difficulty: difficulty_str,
-                    coverage: "{coverage_val}%",
-                    doc_lines: validation.doc_lines,
-                    category: category,
-                    test_count: total_it + skip_it + pending_it
-                ))
+        entries.push(FeatureEntry(
+            title: title,
+            filename: output_filename,
+            status: status_str,
+            difficulty: difficulty_str,
+            coverage: "{coverage_val}%",
+            doc_lines: validation.doc_lines,
+            category: category,
+            test_count: total_it + skip_it + pending_it
+        ))
 
     # Generate INDEX.md
     if generate_index and not had_error:
