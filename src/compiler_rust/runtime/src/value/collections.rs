@@ -390,7 +390,29 @@ const TRANSIENT_UNTRACK_WINDOW: usize = 64;
 /// `join_point_attr_dirty_fn_names` header, which scope end then freed).
 #[inline]
 pub(crate) fn transient_untrack_freed_addr(addr: usize) {
+    super::objects::heap_pin_unorphan(addr);
     transient_untrack_freed(RuntimeValue(addr as u64 | super::tags::TAG_HEAP));
+}
+
+/// Hand the orphans among a joined worker's `inputs` to this thread's scope or
+/// session (or, without one, to the process), when its `result` may refer to
+/// them: the joiner reads it after their pins are gone. The result is never
+/// walked, because other threads may still be writing to it. A leaf refers to
+/// nothing but itself; any other heap object may refer to every input.
+pub(crate) fn adopt_joined_orphans(result: RuntimeValue, inputs: &[RuntimeValue]) {
+    let leaf = match super::heap::registered_heap_type(result) {
+        // Not a heap object, or a raw i64 result that only looks like one.
+        None => return,
+        Some(kind) => matches!(
+            kind,
+            HeapObjectType::String | HeapObjectType::Float | HeapObjectType::UInt | HeapObjectType::Int
+        ),
+    };
+    for input in inputs.iter().filter(|input| !leaf || input.0 == result.0) {
+        if super::objects::heap_pin_unorphan(input.as_heap_ptr() as usize) {
+            track_transient_heap(*input);
+        }
+    }
 }
 
 /// Hot free path: one thread-local access per slot, inlined; the scope work
@@ -4201,7 +4223,10 @@ fn transient_heap_children(value: RuntimeValue) -> Option<Vec<RuntimeValue>> {
     }
 }
 
-fn free_transient_heap(value: RuntimeValue) {
+pub(crate) fn free_transient_heap(value: RuntimeValue) {
+    if value.is_heap() && super::objects::heap_pin_defer_free(value.as_heap_ptr() as usize) {
+        return; // pinned by a pending consumer; its last release frees it
+    }
     match value.heap_type() {
         Some(HeapObjectType::String) => {
             let _ = rt_string_free(value);
@@ -4218,11 +4243,6 @@ fn free_transient_heap(value: RuntimeValue) {
             | HeapObjectType::Int,
         ) => unsafe {
             let ptr = value.as_heap_ptr();
-            if value.heap_type() == Some(HeapObjectType::Closure)
-                && super::objects::closure_pin_defer_free(ptr as usize)
-            {
-                return; // pinned by a pending consumer; its last release frees it
-            }
             let size = (*ptr).size as usize;
             if let Ok(layout) = std::alloc::Layout::from_size_align(size, 8) {
                 if unregister_heap_ptr_checked(ptr) {
@@ -4483,13 +4503,20 @@ fn free_transient_objects(objects: &[RuntimeValue]) {
     // validation always missed its cache and probed the process-wide set cold.
     // Exactly the objects `free_transient_heap` would free are erased here;
     // shared strings stay registered, as `rt_string_free` leaves them, and
-    // closures take the per-object path below so a pinned one is orphaned
-    // (`closure_pin_defer_free`) rather than freed.
+    // closures and pinned objects take the per-object path below, where a
+    // pinned one is orphaned (`heap_pin_defer_free`) rather than freed. An
+    // isolated thread's argument copies are pinned by the thread that owns
+    // this scope, so none can become pinned while the sweep runs.
     let mut erased = Vec::with_capacity(objects.len());
-    let mut closures = Vec::new();
+    let mut single = Vec::new();
+    let pinned = super::objects::heap_pinned_addrs();
     super::heap::unregister_heap_ptrs_batch(
         objects,
         |value, ptr| unsafe {
+            if pinned.as_ref().is_some_and(|addrs| addrs.contains(&(ptr as usize))) {
+                single.push(value);
+                return false;
+            }
             match (*ptr).object_type {
                 HeapObjectType::String => (*ptr).reserved & RT_STRING_FLAG_SHARED == 0,
                 HeapObjectType::Array | HeapObjectType::Tuple | HeapObjectType::Dict => true,
@@ -4499,7 +4526,7 @@ fn free_transient_objects(objects: &[RuntimeValue]) {
                 | HeapObjectType::UInt
                 | HeapObjectType::Int => std::alloc::Layout::from_size_align((*ptr).size as usize, 8).is_ok(),
                 HeapObjectType::Closure => {
-                    closures.push(value);
+                    single.push(value);
                     false
                 }
                 _ => false,
@@ -4511,8 +4538,8 @@ fn free_transient_objects(objects: &[RuntimeValue]) {
     for (ptr, kind) in erased {
         unsafe { dealloc_erased_transient(ptr, kind) };
     }
-    for closure in closures {
-        free_transient_heap(closure);
+    for value in single {
+        free_transient_heap(value);
     }
 }
 

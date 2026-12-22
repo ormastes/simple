@@ -1420,8 +1420,10 @@ spl_driver* spl_driver_create_epoll(int64_t queue_depth) {
     for (int i = 0; i < ed->pool_size; i++) {
         if (pthread_create(&ed->pool_threads[i], NULL, pool_worker, ed) != 0) {
             /* Partial thread creation — shut down what we started */
+            pthread_mutex_lock(&ed->work_mutex); /* or a worker misses the wakeup */
             ed->shutdown = 1;
             pthread_cond_broadcast(&ed->work_cond);
+            pthread_mutex_unlock(&ed->work_mutex);
             for (int j = 0; j < i; j++) {
                 pthread_join(ed->pool_threads[j], NULL);
             }
