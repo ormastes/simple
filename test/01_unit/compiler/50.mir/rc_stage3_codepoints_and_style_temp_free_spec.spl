@@ -1,0 +1,502 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/array_move/rc_retain_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl
+# @tag: unit, compiler, mir, memory
+"""
+# Stage-3 RC: unbound `text_codepoints(line).len()` borrow and `make_style`/`styled` struct temp free
+
+Regression spec for `caret_cs_jit_lane_never_frees_rss_growth_2026-11-14` under
+`SIMPLE_NATIVE_TEXT_RC=3`:
+1. `__simple_rt_string_byte_at` / `__simple_rt_string_char_code_at` (emitted by
+   pure-Simple MIR for `s.byte_at(i)` / `s.char_code_at(i)` in `text_codepoints`)
+   and `rt_len` (untyped `.len()` fallback) borrow their inputs at level 3
+   without escaping retains, while keeping aliased/returned/escaping values alive
+   and leaving levels 0-2 unchanged.
+2. Fresh value-struct factory results (`make_style(...)` -> `Style` + 2 `RgbColor`
+   inner blocks, or RC-fielded structs) passed inline or bound to a local `val`
+   and lent only to `literal_lend_params` callees (`styled(line, s)`, read-only
+   leaf borrows) are freed with their owned inner blocks and RC-field releases
+   both within a module and across modules, while returned, aliased, `mut`,
+   stashed, captured, and generic uses stay alive.
+"""
+
+use std.spec.*
+use std.env.variables.{env_get, env_has, env_set, env_unset}
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.hir.hir_types.*
+use compiler.hir.function_cold_attrs_v1.{function_cold_attrs_v1}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.mir.mir_data.*
+use compiler.mir.mir_instructions.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.array_move.rc_retain_v1.{rc_text_release_v1}
+
+fn dummy_span() -> Span:
+    Span(start: 0, end: 0, line: 1, col: 1, file: "", length: 0)
+
+fn str_type() -> MirType:
+    MirType(kind: MirTypeKind.Opaque("str"))
+
+fn i64_array_type() -> MirType:
+    MirType(kind: MirTypeKind.Array(MirType.i64(), 0))
+
+fn text_array_type() -> MirType:
+    MirType(kind: MirTypeKind.Array(str_type(), 0))
+
+fn copy_op(id: i64) -> MirOperand:
+    MirOperand(kind: MirOperandKind.Copy(LocalId(id: id)))
+
+fn const_i64_op(v: i64) -> MirOperand:
+    MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(v), MirType.i64()))
+
+fn call_op(name: text, origin: MirCallOrigin) -> MirOperand:
+    MirOperand(
+        kind: MirOperandKind.Const(
+            MirConstValue.Str(name),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType.i64(), is_variadic: false)))
+        ),
+        call_origin: origin
+    )
+
+fn call_inst(dest_id: i64, name: text, origin: MirCallOrigin, args: [MirOperand]) -> MirInst:
+    val dest: LocalId? = if dest_id >= 0: Some(LocalId(id: dest_id)) else: None
+    MirInst(kind: MirInstKind.Call(dest, call_op(name, origin), args), span: nil)
+
+fn make_unit_fn(name: text, ret_ty: MirType, ret_op: MirOperand, params: [MirType], locals: [MirLocal], insts: [MirInst]) -> MirFunction:
+    MirFunction(
+        symbol: SymbolId(id: 960),
+        name: name,
+        signature: MirSignature(params: params, return_type: ret_ty, is_variadic: false),
+        locals: locals,
+        blocks: [MirBlock(
+            id: BlockId(id: 0),
+            label: Some("entry"),
+            instructions: insts,
+            terminator: MirTerminator.Ret(Some(ret_op))
+        )],
+        entry_block: BlockId(id: 0),
+        span: dummy_span(),
+        generic_params: [],
+        is_generic_template: false,
+        specialization_of: nil,
+        type_bindings: {},
+        layout_phase: nil,
+        is_kernel: false,
+        gpu_target: "",
+        gpu_backend_order: "",
+        is_export_c: false,
+        export_name: "",
+        cold: function_cold_attrs_v1(None, None, None, None),
+        has_fast_math: false,
+        unroll_factor: 0,
+        pipeline_ii: 0,
+        memory_banks: 0
+    )
+
+fn operand_local_id(op: MirOperand) -> i64:
+    match op.kind:
+        case Copy(local): local.id
+        case Move(local): local.id
+        case _: -1
+
+fn count_fn_rc_calls(func: MirFunction, fn_name: text, target_local: i64) -> i64:
+    var count = 0
+    for block in func.blocks:
+        for inst in block.instructions:
+            match inst.kind:
+                case Call(_, callee, args):
+                    val matched = match callee.kind:
+                        case Const(MirConstValue.Str(n), _): n == fn_name
+                        case _: false
+                    if matched:
+                        if target_local < 0:
+                            count = count + 1
+                        elif args.len() > 0 and operand_local_id(args[0]) == target_local:
+                            count = count + 1
+                case _: ()
+    count
+
+val STYLE_LIB_SRC = """
+pub struct RgbColor:
+    r: i64
+    g: i64
+    b: i64
+
+pub struct Style:
+    fg: i64
+    bg: i64
+    bold: bool
+    italic: bool
+    underline: bool
+    dim: bool
+    fg_rgb: RgbColor
+    bg_rgb: RgbColor
+
+pub struct LabeledStyle:
+    tag: text
+    fg: i64
+    rgb: RgbColor
+
+pub var STASH_STYLES: [Style] = []
+
+pub fn make_style(fg: i64, bg: i64, bold: bool, italic: bool, underline: bool, dim: bool) -> Style:
+    Style(
+        fg: fg,
+        bg: bg,
+        bold: bold,
+        italic: italic,
+        underline: underline,
+        dim: dim,
+        fg_rgb: RgbColor(r: 0, g: 0, b: 0),
+        bg_rgb: RgbColor(r: 0, g: 0, b: 0)
+    )
+
+pub fn make_labeled_style(prefix: text, n: i64) -> LabeledStyle:
+    LabeledStyle(tag: prefix + n.to_text(), fg: n, rgb: RgbColor(r: n, g: 0, b: 0))
+
+fn fg_ansi_code(color: i64) -> text:
+    if color == -1:
+        return ""
+    val code = 30 + color
+    "\x1b[" + code.to_text() + "m"
+
+fn fg_rgb_ansi_code(rgb: RgbColor) -> text:
+    "\x1b[38;2;" + rgb.r.to_text() + ";" + rgb.g.to_text() + ";" + rgb.b.to_text() + "m"
+
+pub fn style_to_ansi(s: Style) -> text:
+    var result = ""
+    if s.bold:
+        result = result + "\x1b[1m"
+    if s.fg == -2:
+        result = result + fg_rgb_ansi_code(s.fg_rgb)
+    elif s.fg != -1:
+        result = result + fg_ansi_code(s.fg)
+    result
+
+pub fn styled(content: text, s: Style) -> text:
+    val prefix = style_to_ansi(s)
+    if prefix == "":
+        return content
+    prefix + content + "\x1b[0m"
+
+pub fn leaf_fg(s: Style) -> i64:
+    s.fg + s.fg_rgb.r
+
+pub fn read_labeled(ls: LabeledStyle) -> i64:
+    ls.tag.len() + ls.fg + ls.rgb.r
+
+pub fn bump_style(mut s: Style) -> i64:
+    s.fg = s.fg + 1
+    s.fg
+
+pub fn stash_style(s: Style) -> i64:
+    STASH_STYLES.push(s)
+    s.fg
+
+pub fn id_val<T>(x: T) -> T:
+    x
+
+pub fn text_codepoints(s: text) -> [i64]:
+    val n = s.byte_len()
+    if n == 0:
+        return []
+    var result: [i64] = []
+    var i = 0
+    while i < n:
+        val b0 = s.byte_at(i) as i64
+        result.push(b0)
+        i = i + 1
+    result
+
+pub fn same_mod_style_let(line: text) -> text:
+    val s = make_style(6, -1, true, false, false, false)
+    styled(line, s)
+"""
+
+val APP_CONSUMER_SRC = """
+use app.style_lib.{Style, LabeledStyle, make_style, make_labeled_style, styled, leaf_fg, read_labeled, bump_style, stash_style, id_val, text_codepoints}
+
+fn xmod_cp_len(line: text) -> i64:
+    text_codepoints(line).len()
+
+fn xmod_cp_aliased_return(line: text) -> [i64]:
+    val cps = text_codepoints(line)
+    val alias = cps
+    val _n = cps.len()
+    alias
+
+fn xmod_style_inline(line: text) -> text:
+    styled(line, make_style(6, -1, true, false, false, false))
+
+fn xmod_style_leaf_inline() -> i64:
+    leaf_fg(make_style(2, -1, false, false, false, false))
+
+fn xmod_style_let(line: text) -> text:
+    val s = make_style(6, -1, true, false, false, false)
+    val _f = leaf_fg(s)
+    styled(line, s)
+
+fn xmod_labeled_inline(line: text) -> i64:
+    read_labeled(make_labeled_style(line, 3))
+
+fn xmod_labeled_let(line: text) -> i64:
+    val ls = make_labeled_style(line, 4)
+    read_labeled(ls)
+
+# ---- negatives (must stay alive: 0 caller frees) ----
+
+fn xmod_style_returned(line: text) -> Style:
+    val s = make_style(6, -1, true, false, false, false)
+    val _out = styled(line, s)
+    s
+
+fn xmod_style_aliased(line: text) -> i64:
+    val s = make_style(6, -1, true, false, false, false)
+    val alias = s
+    val _out = styled(line, s)
+    alias.fg
+
+fn xmod_style_mut_inline() -> i64:
+    bump_style(make_style(1, -1, false, false, false, false))
+
+fn xmod_style_mut_let() -> i64:
+    val s = make_style(1, -1, false, false, false, false)
+    bump_style(s)
+
+fn xmod_style_stash_inline() -> i64:
+    stash_style(make_style(1, -1, false, false, false, false))
+
+fn xmod_style_stash_let() -> i64:
+    val s = make_style(1, -1, false, false, false, false)
+    stash_style(s)
+
+fn xmod_style_generic_inline() -> i64:
+    val r = id_val(make_style(1, -1, false, false, false, false))
+    r.fg
+
+fn xmod_style_captured() -> i64:
+    val s = make_style(5, -1, false, false, false, false)
+    val f = \: s.fg
+    f()
+"""
+
+struct LoweredPair:
+    lib_mir: MirModule
+    app_mir: MirModule
+
+fn lower_pair_with_rc(rc_level: text) -> LoweredPair:
+    val had = env_has("SIMPLE_NATIVE_TEXT_RC")
+    val prev = env_get("SIMPLE_NATIVE_TEXT_RC") ?? ""
+    val _set_ok = env_set("SIMPLE_NATIVE_TEXT_RC", rc_level)
+
+    val ast_lib = parse_full_frontend(STYLE_LIB_SRC, "app/style_lib.spl", "app.style_lib", Logger(level: 0))
+    val ast_app = parse_full_frontend(APP_CONSUMER_SRC, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, Module> = {}
+    modules["app.style_lib"] = ast_lib
+    modules["app.main"] = ast_app
+    val sources = [
+        SourceFile(path: "app/style_lib.spl", content: STYLE_LIB_SRC, module_name: "app.style_lib"),
+        SourceFile(path: "app/main.spl", content: APP_CONSUMER_SRC, module_name: "app.main")
+    ]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var hl_lib = hirlowering_for_module("app.style_lib", surfaces)
+    val hir_lib = hl_lib.lower_module(ast_lib)
+    var hl_app = hirlowering_for_module("app.main", surfaces)
+    val hir_app = hl_app.lower_module(ast_app)
+
+    var providers: Dict<text, HirModule> = {}
+    providers["app.style_lib"] = hir_lib
+    providers["app.main"] = hir_app
+
+    var ml_lib = MirLowering.new(hir_lib.symbols)
+    ml_lib.free_returned_structs = true
+    ml_lib.free_param_struct_copies = true
+    ml_lib.prescan_module_struct_names(providers, "app.style_lib")
+    ml_lib.prescan_module_struct_names(providers, "app.main")
+    ml_lib.prescan_literal_lend_closure_v1(providers)
+    val mir_lib = ml_lib.lower_module(hir_lib)
+
+    var ml_app = MirLowering.new(hir_app.symbols)
+    ml_app.free_returned_structs = true
+    ml_app.free_param_struct_copies = true
+    ml_app.prescan_module_struct_names(providers, "app.style_lib")
+    ml_app.prescan_module_struct_names(providers, "app.main")
+    ml_app.prescan_literal_lend_closure_v1(providers)
+    val mir_app = ml_app.lower_module(hir_app)
+
+    if had:
+        val _rest = env_set("SIMPLE_NATIVE_TEXT_RC", prev)
+    else:
+        val _rest = env_unset("SIMPLE_NATIVE_TEXT_RC")
+    LoweredPair(lib_mir: mir_lib, app_mir: mir_app)
+
+var _CACHED_PAIR_RC3: LoweredPair? = nil
+var _CACHED_PAIR_RC0: LoweredPair? = nil
+
+fn pair_rc3() -> LoweredPair:
+    if not _CACHED_PAIR_RC3.?:
+        _CACHED_PAIR_RC3 = Some(lower_pair_with_rc("3"))
+    _CACHED_PAIR_RC3.unwrap()
+
+fn pair_rc0() -> LoweredPair:
+    if not _CACHED_PAIR_RC0.?:
+        _CACHED_PAIR_RC0 = Some(lower_pair_with_rc("0"))
+    _CACHED_PAIR_RC0.unwrap()
+
+fn name_is(name: text, target: text) -> bool:
+    name == target or name.ends_with(".{target}") or name.ends_with("__{target}")
+
+fn find_mir_fn(mir: MirModule, target: text) -> MirFunction?:
+    for f in mir.functions.values():
+        if name_is(f.name, target):
+            return Some(f)
+    None
+
+fn count_mir_calls(mir: MirModule, fn_name: text, callee_target: text) -> i64:
+    val fn_opt = find_mir_fn(mir, fn_name)
+    if not fn_opt.?:
+        return -1
+    val f = fn_opt.unwrap()
+    var count = 0
+    for block in f.blocks:
+        for inst in block.instructions:
+            match inst.kind:
+                case MirInstKind.Call(_, callee, _):
+                    match callee.kind:
+                        case MirOperandKind.Const(MirConstValue.Str(n), _):
+                            if n == callee_target:
+                                count = count + 1
+                        case _: ()
+                case _: ()
+    count
+
+describe "stage-3 RC: unbound text_codepoints(line).len() and make_style/styled temporaries":
+    it "borrows __simple_rt_string_byte_at, __simple_rt_string_char_code_at, and rt_len at level 3 only":
+        val f_bytes = make_unit_fn(
+            "scan_bytes",
+            MirType.i64(),
+            const_i64_op(0),
+            [MirType.i64()],
+            [
+                MirLocal(id: LocalId(id: 0), name: Some("idx"), type_: MirType.i64(), kind: LocalKind.Arg(0), is_ghost: false),
+                MirLocal(id: LocalId(id: 1), name: Some("line"), type_: str_type(), kind: LocalKind.Var, is_ghost: false),
+                MirLocal(id: LocalId(id: 2), name: Some("arr"), type_: i64_array_type(), kind: LocalKind.Temp, is_ghost: false),
+                MirLocal(id: LocalId(id: 3), name: nil, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false),
+                MirLocal(id: LocalId(id: 4), name: nil, type_: MirType.i64(), kind: LocalKind.Return, is_ghost: false)
+            ],
+            [
+                call_inst(1, "rt_raw_i64_to_string", MirCallOrigin.Runtime, [copy_op(0)]),
+                call_inst(3, "__simple_rt_string_byte_at", MirCallOrigin.Runtime, [copy_op(1), copy_op(0)]),
+                call_inst(3, "__simple_rt_string_char_code_at", MirCallOrigin.Runtime, [copy_op(1), copy_op(0)]),
+                call_inst(2, "text_codepoints", MirCallOrigin.Source, [copy_op(1)]),
+                call_inst(3, "rt_len", MirCallOrigin.Runtime, [copy_op(2)])
+            ]
+        )
+        val out3 = rc_text_release_v1(f_bytes, 3, {}, true)
+        expect(count_fn_rc_calls(out3, "rt_rc_share_fresh_value", 1)).to_equal(1)
+        expect(count_fn_rc_calls(out3, "rt_rc_retain_value", 1)).to_equal(0)
+        expect(count_fn_rc_calls(out3, "rt_rc_retain_value", 2)).to_equal(0)
+        expect(count_fn_rc_calls(out3, "rt_rc_release_value", 1)).to_equal(1)
+        expect(count_fn_rc_calls(out3, "rt_rc_release_value", 2)).to_equal(1)
+
+        # Level 2 stays unchanged (__simple_rt_string_byte_at / rt_len remain conservative there).
+        val out2 = rc_text_release_v1(f_bytes, 2, {}, false)
+        expect(count_fn_rc_calls(out2, "rt_rc_retain_value", 1)).to_equal(2)
+
+    it "preserves clean-array status across rt_len and keeps escaping/aliased arrays alive":
+        val f_clean = make_unit_fn(
+            "clean_with_rt_len",
+            MirType.i64(),
+            const_i64_op(0),
+            [MirType.i64()],
+            [
+                MirLocal(id: LocalId(id: 0), name: Some("n"), type_: MirType.i64(), kind: LocalKind.Arg(0), is_ghost: false),
+                MirLocal(id: LocalId(id: 1), name: Some("rows"), type_: text_array_type(), kind: LocalKind.Var, is_ghost: false),
+                MirLocal(id: LocalId(id: 2), name: Some("s"), type_: str_type(), kind: LocalKind.Var, is_ghost: false),
+                MirLocal(id: LocalId(id: 3), name: nil, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false),
+                MirLocal(id: LocalId(id: 4), name: nil, type_: MirType.i64(), kind: LocalKind.Return, is_ghost: false)
+            ],
+            [
+                call_inst(1, "rt_array_new", MirCallOrigin.Runtime, [const_i64_op(1)]),
+                call_inst(2, "rt_raw_i64_to_string", MirCallOrigin.Runtime, [copy_op(0)]),
+                call_inst(-1, "rt_array_push", MirCallOrigin.Runtime, [copy_op(1), copy_op(2)]),
+                call_inst(3, "rt_len", MirCallOrigin.Runtime, [copy_op(1)]),
+                call_inst(-1, "rt_array_set", MirCallOrigin.Runtime, [copy_op(1), const_i64_op(0), copy_op(2)])
+            ]
+        )
+        val out_clean = rc_text_release_v1(f_clean, 3, {}, true)
+        # Displaced element read + release proves `rows` stayed a clean array across `rt_len`.
+        expect(count_fn_rc_calls(out_clean, "rt_array_get", -1)).to_equal(1)
+        expect(count_fn_rc_calls(out_clean, "rt_rc_retain_value", 1)).to_equal(0)
+
+        # Negative: passing unbound user array to an unknown/escaping call still retains it.
+        val f_escape = make_unit_fn(
+            "escape_arr",
+            MirType.i64(),
+            const_i64_op(0),
+            [str_type()],
+            [
+                MirLocal(id: LocalId(id: 0), name: Some("line"), type_: str_type(), kind: LocalKind.Arg(0), is_ghost: false),
+                MirLocal(id: LocalId(id: 1), name: nil, type_: i64_array_type(), kind: LocalKind.Temp, is_ghost: false),
+                MirLocal(id: LocalId(id: 2), name: nil, type_: MirType.i64(), kind: LocalKind.Return, is_ghost: false)
+            ],
+            [
+                call_inst(1, "text_codepoints", MirCallOrigin.Source, [copy_op(0)]),
+                call_inst(-1, "rt_unknown_stash", MirCallOrigin.Runtime, [copy_op(1)])
+            ]
+        )
+        val out_escape = rc_text_release_v1(f_escape, 3, {}, true)
+        expect(count_fn_rc_calls(out_escape, "rt_rc_retain_value", 1)).to_equal(1)
+        expect(count_fn_rc_calls(out_escape, "rt_rc_release_value", 1)).to_equal(1)
+
+    it "eliminates per-byte retains on s in lowered text_codepoints and releases unbound xmod_cp_len":
+        val pair3 = pair_rc3()
+        val cp_fn = find_mir_fn(pair3.lib_mir, "text_codepoints").unwrap()
+        # Arg `s` (LocalId 1) gets 1 entry retain and 1 exit release per Ret block, never a retain at byte_at.
+        expect(count_fn_rc_calls(cp_fn, "rt_rc_retain_value", 1)).to_equal(1)
+
+        val xcp_fn = find_mir_fn(pair3.app_mir, "xmod_cp_len").unwrap()
+        # Local 2 is the unbound [i64] temp from text_codepoints(line): 0 retains, 1 release.
+        expect(count_fn_rc_calls(xcp_fn, "rt_rc_retain_value", 2)).to_equal(0)
+        expect(count_fn_rc_calls(xcp_fn, "rt_rc_release_value", 2)).to_equal(1)
+
+        # Negative: aliased & returned codepoints array retains once for the alias and releases the first local.
+        val xalias_fn = find_mir_fn(pair3.app_mir, "xmod_cp_aliased_return").unwrap()
+        expect(count_fn_rc_calls(xalias_fn, "rt_rc_retain_value", -1)).to_be_greater_than(1)
+
+    it "frees inline and let-bound make_style temporaries across modules and releases RC fields at RC=3":
+        val pair3 = pair_rc3()
+        # Style outer block + fg_rgb + bg_rgb = 3 rt_free calls each.
+        expect(count_mir_calls(pair3.lib_mir, "same_mod_style_let", "rt_free")).to_equal(3)
+        expect(count_mir_calls(pair3.app_mir, "xmod_style_inline", "rt_free")).to_equal(3)
+        expect(count_mir_calls(pair3.app_mir, "xmod_style_leaf_inline", "rt_free")).to_equal(3)
+        expect(count_mir_calls(pair3.app_mir, "xmod_style_let", "rt_free")).to_equal(3)
+
+        # LabeledStyle outer block + rgb inner block = 2 rt_free calls, plus rt_rc_release_value on `tag`.
+        expect(count_mir_calls(pair3.app_mir, "xmod_labeled_inline", "rt_free")).to_equal(2)
+        expect(count_mir_calls(pair3.app_mir, "xmod_labeled_inline", "rt_rc_release_value")).to_be_greater_than(1)
+        expect(count_mir_calls(pair3.app_mir, "xmod_labeled_let", "rt_free")).to_equal(2)
+        expect(count_mir_calls(pair3.app_mir, "xmod_labeled_let", "rt_rc_release_value")).to_be_greater_than(1)
+
+    it "never frees returned, aliased, mut, stashed, generic, or captured style values, and stays off at RC=0":
+        val pair3 = pair_rc3()
+        expect(count_mir_calls(pair3.app_mir, "xmod_style_returned", "rt_free")).to_equal(0)
+        expect(count_mir_calls(pair3.app_mir, "xmod_style_aliased", "rt_free")).to_equal(0)
+        expect(count_mir_calls(pair3.app_mir, "xmod_style_mut_inline", "rt_free")).to_equal(0)
+        expect(count_mir_calls(pair3.app_mir, "xmod_style_mut_let", "rt_free")).to_equal(0)
+        expect(count_mir_calls(pair3.app_mir, "xmod_style_stash_inline", "rt_free")).to_equal(0)
+        expect(count_mir_calls(pair3.app_mir, "xmod_style_stash_let", "rt_free")).to_equal(0)
+        expect(count_mir_calls(pair3.app_mir, "xmod_style_generic_inline", "rt_free")).to_equal(0)
+        expect(count_mir_calls(pair3.app_mir, "xmod_style_captured", "rt_free")).to_equal(0)
+
+        val pair0 = pair_rc0()
+        expect(count_mir_calls(pair0.lib_mir, "same_mod_style_let", "rt_free")).to_equal(0)
+        expect(count_mir_calls(pair0.app_mir, "xmod_style_inline", "rt_free")).to_equal(0)
+        expect(count_mir_calls(pair0.app_mir, "xmod_style_let", "rt_free")).to_equal(0)
