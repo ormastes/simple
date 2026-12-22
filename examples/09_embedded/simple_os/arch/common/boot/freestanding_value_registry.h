@@ -8,6 +8,7 @@
 #define SIMPLEOS_FV_ABI_VERSION 1u
 #define SIMPLEOS_FV_UINT_MAGIC 0x55494E54u
 #define SIMPLEOS_FV_KIND_UINT 1u
+#define SIMPLEOS_FV_KIND_INT 2u /* an i64 that does not fit an immediate */
 #define SIMPLEOS_FV_REGISTRY_CAP 4096u
 #ifndef HEAP_ENUM
 #define HEAP_ENUM 7
@@ -31,6 +32,9 @@ _Static_assert(sizeof(SimpleOsFreestandingWideValueV1) == 16,
                "freestanding wide-value ABI v1 must remain 16 bytes");
 
 int simpleos_fv_register_enum(void *ptr, size_t bytes);
+/* The 64 bits of a boxed number and its kind, or 0 when `value` is no box. */
+int simpleos_fv_wide(RuntimeValue value, uint64_t *bits);
+RuntimeValue simpleos_fv_wide_int(int64_t number);
 RuntimeValue rt_value_u64(RuntimeValue bits);
 RuntimeValue rt_value_as_u64(RuntimeValue value);
 RuntimeValue rt_value_unbox_int(RuntimeValue value);

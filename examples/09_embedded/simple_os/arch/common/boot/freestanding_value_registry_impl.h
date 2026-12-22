@@ -106,11 +106,20 @@ static SimpleOsFreestandingWideValueV1 *simpleos_fv_as_uint(RuntimeValue value)
     SimpleOsFreestandingWideValueV1 *box = (SimpleOsFreestandingWideValueV1 *)raw;
     if (box->magic != SIMPLEOS_FV_UINT_MAGIC ||
         box->abi_version != SIMPLEOS_FV_ABI_VERSION ||
-        box->kind != SIMPLEOS_FV_KIND_UINT) return 0;
+        (box->kind != SIMPLEOS_FV_KIND_UINT &&
+         box->kind != SIMPLEOS_FV_KIND_INT)) return 0;
     return box;
 }
 
-RuntimeValue rt_value_u64(RuntimeValue bits)
+int simpleos_fv_wide(RuntimeValue value, uint64_t *bits)
+{
+    SimpleOsFreestandingWideValueV1 *box = simpleos_fv_as_uint(value);
+    if (!box) return 0;
+    *bits = box->payload;
+    return box->kind;
+}
+
+static RuntimeValue simpleos_fv_box(uint64_t bits, uint16_t kind)
 {
     SimpleOsFreestandingWideValueV1 *box =
         (SimpleOsFreestandingWideValueV1 *)SIMPLEOS_FV_ALLOC(sizeof(*box));
@@ -126,9 +135,19 @@ RuntimeValue rt_value_u64(RuntimeValue bits)
     if (!box) SIMPLEOS_FV_PANIC("wide-value allocation failed");
     box->magic = SIMPLEOS_FV_UINT_MAGIC;
     box->abi_version = SIMPLEOS_FV_ABI_VERSION;
-    box->kind = SIMPLEOS_FV_KIND_UINT;
-    box->payload = (uint64_t)bits;
+    box->kind = kind;
+    box->payload = bits;
     return ENCODE_PTR(box);
+}
+
+RuntimeValue rt_value_u64(RuntimeValue bits)
+{
+    return simpleos_fv_box((uint64_t)bits, SIMPLEOS_FV_KIND_UINT);
+}
+
+RuntimeValue simpleos_fv_wide_int(int64_t number)
+{
+    return simpleos_fv_box((uint64_t)number, SIMPLEOS_FV_KIND_INT);
 }
 
 RuntimeValue rt_value_as_u64(RuntimeValue value)

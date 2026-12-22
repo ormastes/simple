@@ -133,8 +133,15 @@ static RuntimeValue _arr_get(RuntimeArray *a, uint32_t i) {
 
 /* ---- rt_value_* (Value boxing/unboxing) ---- */
 
+/* From freestanding_value_registry.c. */
+extern int simpleos_fv_wide(RuntimeValue value, uint64_t *bits);
+extern RuntimeValue simpleos_fv_wide_int(int64_t number);
+
+/* An immediate holds 61 bits. A number outside them gets a box, as in the
+ * hosted runtime; shifting it lost its top bits, so INT64_MAX read as -1. */
 RuntimeValue rt_value_int(RuntimeValue i) {
-    return ENCODE_INT(i);
+    RuntimeValue immediate = ENCODE_INT(i);
+    return (immediate >> 3) == i ? immediate : simpleos_fv_wide_int(i);
 }
 
 /* Real f64 ABI, as compiled code calls it (runtime_sffi.rs: rt_value_float
@@ -158,7 +165,8 @@ RuntimeValue rt_value_nil(void) {
 RuntimeValue rt_value_as_int(RuntimeValue v) {
     /* Signed: DECODE_INT shifts in zeros and loses the sign. */
     if (IS_INT(v)) return v >> 3;
-    return 0;
+    uint64_t bits;
+    return simpleos_fv_wide(v, &bits) ? (RuntimeValue)bits : 0;
 }
 
 double rt_value_as_float(RuntimeValue v) {

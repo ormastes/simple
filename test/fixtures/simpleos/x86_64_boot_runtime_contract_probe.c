@@ -56,6 +56,9 @@ extern signed char rt_any_gt(RV l, RV r) __attribute__((weak));
 extern signed char rt_any_ge(RV l, RV r) __attribute__((weak));
 extern int64_t rt_any_cast_int(RV v) __attribute__((weak));
 extern int64_t rt_value_unbox_int(RV v);
+extern RV rt_native_eq(RV a, RV b);
+extern RV rt_value_int(RV i);
+extern RV rt_value_u64(RV bits);
 extern RV rt_value_as_int(RV v);
 extern RV rt_value_as_bool(RV v);
 extern RV rt_value_truthy(RV v);
@@ -396,6 +399,21 @@ static void value_case(void)
     want("as_bool false", (uint64_t)rt_value_as_bool(FALSE_VALUE) & 0xFF, 0);
     want("as_bool true", (uint64_t)rt_value_as_bool(TRUE_VALUE) & 0xFF, 1);
     want("truthy raw 1", (uint64_t)rt_value_truthy(1) & 0xFF, 1);
+    /* Numbers that do not fit the 61 bits of an immediate. */
+    RV most = rt_value_int(INT64_MAX), big = rt_value_int(1L << 60);
+    want("INT64_MAX survives", (uint64_t)rt_value_unbox_int(most), INT64_MAX);
+    want("INT64_MIN survives", (uint64_t)rt_value_unbox_int(rt_value_int(INT64_MIN)), (uint64_t)INT64_MIN);
+    want("2^60 survives", (uint64_t)rt_value_unbox_int(big), 1UL << 60);
+    want("as_int of 2^60", (uint64_t)rt_value_as_int(big), 1UL << 60);
+    want("2^60-1 stays immediate", (uint64_t)rt_value_int((1L << 60) - 1), ((1UL << 60) - 1) << 3);
+    want("-2^60 stays immediate", (uint64_t)rt_value_int(-(1L << 60)), 1UL << 63);
+    want("equal wide numbers", (uint64_t)rt_native_eq(big, rt_value_int(1L << 60)) & 0xFF, 1);
+    want("different wide numbers", (uint64_t)rt_native_eq(big, most) & 0xFF, 0);
+    want("text of 2^60", (uint64_t)rt_contains(rt_value_to_string(big), text("1152921504606846976")) & 0xFF, 1);
+    want("text of a wide u64", (uint64_t)rt_contains(rt_value_to_string(rt_value_u64(-1)), text("18446744073709551615")) & 0xFF, 1);
+    want("any 2^60 - 1", (uint64_t)rt_any_sub(big, TAG_INT(1)), ((1UL << 60) - 1) << 3);
+    want("any 2^60 > 5", (uint64_t)rt_any_gt(big, TAG_INT(5)) & 0xFF, 1);
+    want("any 2^60 + 1", (uint64_t)rt_value_unbox_int(rt_any_add(big, TAG_INT(1))), (1UL << 60) + 1);
     want("as_bool raw 1", (uint64_t)rt_value_as_bool(1) & 0xFF, 1);
 }
 

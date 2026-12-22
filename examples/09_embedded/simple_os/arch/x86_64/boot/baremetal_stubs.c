@@ -702,6 +702,9 @@ RuntimeValue rt_string_from_cstr(const char *cstr);
 RuntimeValue rt_string_new(RuntimeValue data, RuntimeValue len_val);
 RuntimeValue rt_for_iterable(RuntimeValue collection);
 RuntimeValue rt_string_char_code_at(RuntimeValue str, RuntimeValue idx);
+/* A number too wide for an immediate (freestanding_value_registry.c). Weak:
+ * some contract tests link this file alone. */
+extern int simpleos_fv_wide(RuntimeValue value, uint64_t *bits) __attribute__((weak));
 RuntimeValue rt_native_eq(RuntimeValue a, RuntimeValue b);
 int64_t rt_pool_safepoint(void);
 RuntimeValue rt_value_to_string(RuntimeValue val);
@@ -1478,6 +1481,10 @@ RuntimeValue rt_value_to_string(RuntimeValue val)
         if (h && h->object_type == HEAP_STRING) return val;
         if (h && h->object_type == HEAP_ARRAY) return rt_string_from_cstr("<array>");
         if (h && h->type == HEAP_MAP) return rt_string_from_cstr("<map>");
+        uint64_t bits;
+        int kind = simpleos_fv_wide ? simpleos_fv_wide(val, &bits) : 0;
+        if (kind == 1) return rt_raw_u64_to_string((RuntimeValue)bits);
+        if (kind) return _int_to_string((int64_t)bits);
         return rt_string_from_cstr("<object>");
     }
     /* 3. nil (0x3) */
@@ -1803,6 +1810,11 @@ static int rt_native_eq_mixed_text(RuntimeValue a, RuntimeValue b)
     return -1;
 }
 
+static int wide_number(RuntimeValue v, uint64_t *bits)
+{
+    return IS_HEAP(v) && simpleos_fv_wide ? simpleos_fv_wide(v, bits) : 0;
+}
+
 RuntimeValue rt_native_eq(RuntimeValue a, RuntimeValue b)
 {
     /* Fast path: bitwise identical (same int, same pointer, both nil) */
@@ -1820,7 +1832,9 @@ RuntimeValue rt_native_eq(RuntimeValue a, RuntimeValue b)
             }
             return 1;
         }
-        return 0;
+        uint64_t wa, wb;
+        int kind = wide_number(a, &wa);
+        return kind && kind == wide_number(b, &wb) && wa == wb;
     }
     {
         int mixed = rt_native_eq_mixed_text(a, b);
@@ -16264,12 +16278,21 @@ RuntimeValue rt_array_new_with_cap_u64(int64_t cap)
     return rt_array_new_with_cap(cap);
 }
 
+extern RuntimeValue rt_value_int(RuntimeValue i) __attribute__((weak));
+
 /* Operands of an operator on `any`. Signed on purpose: DECODE_INT shifts in
  * zeros, so it turns a negative number into a huge one. */
 static int64_t any_to_int(int64_t v)
 {
     if (IS_INT(v)) return v >> 3;
+    uint64_t bits;
+    if (wide_number(v, &bits)) return (int64_t)bits;
     return v == TRUE_VALUE ? 1 : 0;
+}
+
+static int64_t any_from_int(uint64_t n)
+{
+    return rt_value_int ? rt_value_int((RuntimeValue)n) : ENCODE_INT(n);
 }
 
 static double any_to_double(int64_t v)
@@ -16302,12 +16325,16 @@ int64_t rt_any_add(int64_t left, int64_t right)
      * `rt_any_add` implementations (src/runtime/runtime_native.c,
      * src/runtime/simple_core/core_string.spl), which already dispatch to
      * string concatenation when either operand is a heap value. */
-    if (IS_HEAP(left) || IS_HEAP(right)) {
+    uint64_t bits;
+    if ((IS_HEAP(left) && !wide_number(left, &bits)) ||
+        (IS_HEAP(right) && !wide_number(right, &bits))) {
         return rt_string_concat(left, right);
     }
     if (IS_FLOAT(left) || IS_FLOAT(right)) {
         return any_from_double(any_to_double(left) + any_to_double(right));
     }
+    if (IS_HEAP(left) || IS_HEAP(right))
+        return any_from_int((uint64_t)any_to_int(left) + (uint64_t)any_to_int(right));
     return left + right;
 }
 
@@ -16318,14 +16345,14 @@ int64_t rt_any_sub(int64_t left, int64_t right)
 {
     if (IS_FLOAT(left) || IS_FLOAT(right))
         return any_from_double(any_to_double(left) - any_to_double(right));
-    return ENCODE_INT((uint64_t)any_to_int(left) - (uint64_t)any_to_int(right));
+    return any_from_int((uint64_t)any_to_int(left) - (uint64_t)any_to_int(right));
 }
 
 int64_t rt_any_mul(int64_t left, int64_t right)
 {
     if (IS_FLOAT(left) || IS_FLOAT(right))
         return any_from_double(any_to_double(left) * any_to_double(right));
-    return ENCODE_INT((uint64_t)any_to_int(left) * (uint64_t)any_to_int(right));
+    return any_from_int((uint64_t)any_to_int(left) * (uint64_t)any_to_int(right));
 }
 
 int64_t rt_any_div(int64_t left, int64_t right)
@@ -16334,7 +16361,7 @@ int64_t rt_any_div(int64_t left, int64_t right)
         return any_from_double(any_to_double(left) / any_to_double(right));
     int64_t l = any_to_int(left), r = any_to_int(right);
     if (r == 0 || (l == INT64_MIN && r == -1)) return ENCODE_INT(0);
-    return ENCODE_INT(l / r);
+    return any_from_int((uint64_t)(l / r));
 }
 
 int8_t rt_any_gt(int64_t left, int64_t right)
