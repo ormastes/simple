@@ -642,8 +642,8 @@ jobs:
                   { echo "fast-gates: could not fetch the PR endpoints"; exit 1; }
             fi
             # A PR that merges another line makes the depth-bounded clone
-            # over-count BASE..HEAD (5,094 vs 61 on #12180); every range gate
-            # below would scan the excess. No fetch when the count is exact.
+            # over-count the author range BASE..HEAD (5,094 vs 61 on #12180).
+            # Hydrate exact author history before running the range gates.
             sh scripts/check/pr-range-exact-fetch.shs --selftest ||
                 { echo "fast-gates: pr-range-exact-fetch selftest failed"; exit 1; }
             sh scripts/check/pr-range-exact-fetch.shs "$BASE_SHA" "$HEAD_SHA" "$PR_COMMITS" ||
@@ -734,8 +734,13 @@ jobs:
             _run_unified=2
           elif [ -z "$BASE_SHA" ] || [ -z "$HEAD_SHA" ]; then
             _run_unified=1
-          elif git diff --name-only "$BASE_SHA" "$HEAD_SHA" | grep -Eq '^(scripts/bootstrap/|scripts/check/check-bootstrap-unified-scripts-contract\.shs$|scripts/check/fast-verify-bootstrap-scripts\.shs$|scripts/check/check-protected-bootstrap-user-permission\.shs$)'; then
-            _run_unified=1
+          else
+            if ! _unified_paths=$(git --no-replace-objects diff --name-only "$_candidate_range"); then
+              echo "fast-gates: could not read bootstrap changes in the exact PR candidate"
+              _bg_fail=1
+            elif printf '%s\n' "$_unified_paths" | grep -Eq '^(scripts/bootstrap/|scripts/check/check-bootstrap-unified-scripts-contract\.shs$|scripts/check/fast-verify-bootstrap-scripts\.shs$|scripts/check/check-protected-bootstrap-user-permission\.shs$)'; then
+              _run_unified=1
+            fi
           fi
           if [ "$_run_unified" -eq 1 ]; then
             if [ -n "$BASE_SHA" ] && git show "$BASE_SHA:config/check/must_check_gates.sdn" 2>/dev/null | grep -q 'local-bootstrap-unified-scripts-contract'; then
@@ -753,7 +758,7 @@ jobs:
             fi
           elif [ "$_run_unified" -eq 2 ]; then
             echo "fast-gates: release promotion; the unified-contract sweep ran on the release line and is not repeated"
-          else
+          elif [ "$_bg_fail" -eq 0 ]; then
             echo "fast-gates: no bootstrap unified-contract paths changed in range; skipping standalone duplicate unified-contract sweep"
           fi
 
