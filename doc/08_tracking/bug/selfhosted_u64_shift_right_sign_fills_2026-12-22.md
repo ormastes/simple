@@ -30,6 +30,11 @@ Both native backends and the HIR interpreter read the sign of `>>` from the type
 
 Not the same defect, so that record stays closed. It is about the Rust seed's interpreter, and its program is right on the seed today (both lanes print the values above). This record is about the self-hosted lanes, where the seed's fix has no effect.
 
+## Follow-up (2026-12-23)
+
+- A plain literal beside a u64 takes its type, in HIR and in MIR. Before this, `((a + 1) >> 60u64)`, `((a * 31) >> 7u64)`, `((a | 1) >> 1u64)` and `((1 + a) >> 60u64)` with `a` = 2^63 were -8, -72057594037927936, -4611686018427387904 and -8 on both lanes.
+- The spec has 6 cases now, one of them at `OptLevel.Speed`; 6 of 6 pass.
+
 ## Not fixed
 
 - On the HIR interpreter `/`, `%` and `< <= > >=` of two u64 values are still signed: for `wide` = 16000000000000000000, `wide / 4294967296` is -569676997, `wide % 1000` is -616 and `wide > 5` is false (rc.78 `run` and the current source). Both native lanes are right there. `Value.Int` has no sign, and those operators take no type from their operands.
