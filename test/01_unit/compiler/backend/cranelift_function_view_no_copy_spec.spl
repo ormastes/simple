@@ -1,0 +1,72 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-COMPILER
+# Prevention for stage2_cranelift_codegen_copies_function_per_call_2026-12-22.
+#
+# MirFunction is a value struct. A callee that also writes a `mut` Dict gets a
+# deep copy of it on entry, so a per-instruction helper that takes one makes
+# code generation memory grow with instructions x function size. The helpers
+# take the shared ClFunctionView instead.
+use std.spec
+use std.spec.step
+use std.nogc_sync_mut.io.file_ops.{file_read}
+
+val ADAPTER = "src/compiler/70.backend/backend/cranelift_codegen_adapter.spl"
+
+# Run once per function, or public entry points that build the view.
+val ONCE_PER_FUNCTION = [
+    "cranelift_function_linkage", "cl_function_view", "compile_function",
+    "cranelift_ssa_phi_dest_ids", "cranelift_address_taken_locals",
+    "cranelift_promoted_scalar_locals", "cranelift_cross_block_locals",
+    "cranelift_local_slot_sizes", "cl_translate_instruction", "cl_translate_terminator"
+]
+
+fn function_name(line: text) -> text:
+    var rest = line
+    if rest.starts_with("pub "):
+        rest = rest.substring(4, rest.len())
+    if not rest.starts_with("fn "):
+        return ""
+    rest.substring(3, rest.len()).split("(")[0]
+
+fn takers_of(source: text, needle: text) -> [text]:
+    var found: [text] = []
+    var current = ""
+    var in_signature = false
+    for line in source.split("\n"):
+        val name = function_name(line)
+        if name != "":
+            current = name
+            in_signature = true
+        if in_signature:
+            if line.contains(needle):
+                found.push(current)
+            if line.trim().ends_with(":"):
+                in_signature = false
+    found
+
+describe "Cranelift codegen shares the function it reads":
+    it "gives no per-instruction helper a MirFunction by value":
+        # @req REQ-SSPEC-COMPILER
+        step("lists every function of the adapter that takes a MirFunction")
+        val takers = takers_of(file_read(ADAPTER), "func: MirFunction")
+        expect(takers.len()).to_equal(ONCE_PER_FUNCTION.len())
+        for name in takers:
+            expect(ONCE_PER_FUNCTION.contains(name)).to_equal(true)
+
+    it "passes the shared view to the instruction helpers":
+        # @req REQ-SSPEC-COMPILER
+        step("checks the view is a class and the hot helpers take it")
+        val source = file_read(ADAPTER)
+        expect(source.contains("\nclass ClFunctionView:")).to_equal(true)
+        val takers = takers_of(source, "func: ClFunctionView")
+        for name in ["cl_record_local_write", "cl_translate_instruction_with_promotion", "cl_translate_terminator_with_promotion", "cl_translate_operand_promoted", "local_type", "operand_type", "cl_import_call_abi_error"]:
+            expect(takers.contains(name)).to_equal(true)
+
+    it "asks the fusion detector only about candidate pairs":
+        # @req REQ-SSPEC-COMPILER
+        step("checks the opcode screen comes before the call that takes the function")
+        val source = file_read(ADAPTER)
+        val screen = source.index_of("if is_gemm_add_candidate(inst, next_inst):") ?? -1
+        val detect = source.index_of("detect_gemm_add_pair(func, inst, next_inst)") ?? -1
+        expect(screen > 0).to_equal(true)
+        expect(detect > screen).to_equal(true)
