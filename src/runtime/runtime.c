@@ -3062,11 +3062,13 @@ int64_t rt_time_now_seconds(void) {
     return (int64_t)time(NULL);
 }
 
-/* ---- rt_random_i64: cryptographically random i64 ---- */
+/* ---- rt_random_i64: cryptographically random i64 ----
+ * Aborts when the source fails, see runtime_core_exports.c. */
 int64_t rt_random_i64(void) {
 #ifdef _WIN32
     /* Windows: BCryptGenRandom */
     int64_t val = 0;
+    int ok = 0;
     /* Link with bcrypt.lib; BCryptGenRandom is available on Vista+ */
     typedef long (WINAPI *BCryptGenRandomFn)(void*, unsigned char*, unsigned long, unsigned long);
     HMODULE hLib = LoadLibraryA("bcrypt.dll");
@@ -3074,20 +3076,24 @@ int64_t rt_random_i64(void) {
         BCryptGenRandomFn fn = (BCryptGenRandomFn)GetProcAddress(hLib, "BCryptGenRandom");
         if (fn) {
             /* BCRYPT_USE_SYSTEM_PREFERRED_RNG = 0x00000002 */
-            fn(NULL, (unsigned char*)&val, sizeof(val), 0x00000002);
+            ok = fn(NULL, (unsigned char*)&val, sizeof(val), 0x00000002) == 0;
         }
         FreeLibrary(hLib);
     }
+    if (!ok) abort();
     return val;
 #else
     /* Unix: /dev/urandom */
     int64_t val = 0;
+    ssize_t n = -1;
     int fd = open("/dev/urandom", O_RDONLY);
     if (fd >= 0) {
-        ssize_t n = read(fd, &val, sizeof(val));
-        (void)n;
+        do {
+            n = read(fd, &val, sizeof(val));
+        } while (n < 0 && errno == EINTR);
         close(fd);
     }
+    if (n != (ssize_t)sizeof(val)) abort();
     return val;
 #endif
 }

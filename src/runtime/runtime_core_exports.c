@@ -202,38 +202,45 @@ int64_t rt_mkdir(int64_t path_value, int64_t mode) {
 #endif
 }
 
-/* ---- cryptographically random i64 (mirrors runtime.c) ---- */
+/* ---- cryptographically random i64 (mirrors runtime.c) ----
+ * Session ids, salts, IVs and TLS randoms are built from this value and the
+ * ABI has no error channel, so a failing source aborts, as it does in
+ * runtime_tls_hosted.c and in the interpreter. A 0 or a value with only some
+ * random bytes is never returned. */
 
 int64_t rt_random_i64(void) {
 #ifdef _WIN32
     /* BCryptGenRandom via LoadLibrary: no bcrypt.lib link dependency. */
     int64_t val = 0;
+    int ok = 0;
     typedef long (WINAPI *BCryptGenRandomFn)(void*, unsigned char*, unsigned long, unsigned long);
     HMODULE hLib = LoadLibraryA("bcrypt.dll");
     if (hLib) {
         BCryptGenRandomFn fn = (BCryptGenRandomFn)GetProcAddress(hLib, "BCryptGenRandom");
         if (fn) {
             /* BCRYPT_USE_SYSTEM_PREFERRED_RNG */
-            fn(NULL, (unsigned char*)&val, sizeof(val), 0x00000002);
+            ok = fn(NULL, (unsigned char*)&val, sizeof(val), 0x00000002) == 0;
         }
         FreeLibrary(hLib);
     }
+    if (!ok) abort();
     return val;
 #else
     int64_t val = 0;
+    size_t got = 0;
     int fd = open("/dev/urandom", O_RDONLY);
     if (fd >= 0) {
-        size_t got = 0;
         while (got < sizeof(val)) {
             ssize_t n = read(fd, (unsigned char*)&val + got, sizeof(val) - got);
             if (n <= 0) {
                 if (n < 0 && errno == EINTR) continue;
-                break; /* short read: partial entropy is still better than 0 */
+                break;
             }
             got += (size_t)n;
         }
         close(fd);
     }
+    if (got != sizeof(val)) abort();
     return val;
 #endif
 }
