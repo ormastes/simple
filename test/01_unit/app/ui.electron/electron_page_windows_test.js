@@ -96,4 +96,12 @@ test('a window render restores scroll, focus and caret of a node it had to repla
     [true, true, 2, 4, 120]);
 });
 
+test('the title bar takes its colours from the theme, with a neutral fallback', async p => {
+  await open(p);
+  const bar = () => p.js(`(s => [s.backgroundColor, s.color, s.height])(getComputedStyle(document.querySelector('.wm-titlebar')))`);
+  assert.deepStrictEqual(await bar(), ['rgba(127, 127, 127, 0.14)', 'rgb(0, 0, 0)', '46px']);
+  await p.render({ css: ':root{--ui-titlebar-background:rgb(1,2,3);--ui-titlebar-text:rgb(4,5,6);--ui-titlebar-height:36px}', body_html: '<p>main</p>' });
+  assert.deepStrictEqual(await bar(), ['rgb(1, 2, 3)', 'rgb(4, 5, 6)', '36px']);
+});
+
 run(__filename, tests);

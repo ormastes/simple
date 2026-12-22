@@ -75,6 +75,15 @@ for (const [kind, html] of Object.entries(KINDS)) {
     assert.strictEqual(await p.js(`(q => q.isContentEditable ? q.textContent : q.value)(document.getElementById('q'))`), 'a');
   });
 
+  test(`${kind}: without focus an unanswered keystroke is no reason to ignore the server`, async p => {
+    await p.render(html(''));
+    await focus(p);
+    await type(p, 'abc');
+    await p.js(`document.activeElement.blur(); 1`);
+    await p.render(html('ab'));
+    assert.strictEqual((await p.js(`(q => q.isContentEditable ? q.textContent : q.value)(document.getElementById('q'))`)), 'ab');
+  });
+
   test(`${kind}: Korean composition is not touched by echoes, attribute changes or moved siblings`, async p => {
     await p.render(html('') + '<p id="s1">1</p><p id="s2">2</p>');
     await focus(p);

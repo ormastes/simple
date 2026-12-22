@@ -181,6 +181,8 @@ test('state marks follow real pointer and key events and survive a render', asyn
 
 test('with the css driver the runtime plays no table effects', async p => {
   await start(p, 'liquid_dark', '<div class="widget-toast">x</div><div class="wm-window opening">w</div>');
+  await p.js(`document.querySelector('.wm-window').classList.add('closing'); 1`);
+  await p.frames();
   assert.strictEqual(await p.js('document.getAnimations().length'), 0);
 });
 

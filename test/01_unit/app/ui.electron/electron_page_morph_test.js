@@ -115,7 +115,7 @@ test('checkbox, radio, select and textarea follow a changed server state after t
   const read = () => p.js(`['c', 'r'].map(i => document.getElementById(i).checked).concat(document.getElementById('s').value, document.getElementById('t').value)`);
   await p.render(html(false, 'x', 'one'));
   // Make every control dirty: from now on markup alone no longer moves it.
-  await p.js(`c.checked = true; c.checked = false; r.checked = true; r.checked = false; s.selectedIndex = 2; t.value = 'mine'; 1`);
+  await p.js(`c.checked = true; c.checked = false; r.checked = true; r.checked = false; s.selectedIndex = 0; s.selectedIndex = 1; s.selectedIndex = 2; t.value = 'mine'; 1`);
   await p.render(html(false, 'x', 'one') + '<p>1</p>');
   assert.deepStrictEqual(await read(), [false, false, 'z', 'mine'], 'an unrelated render changes nothing');
   await p.render(html(true, 'y', 'two'));
