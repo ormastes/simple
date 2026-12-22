@@ -7,6 +7,7 @@ use super::super::{
     instantiate_class, Enums, ImplMethods,
 };
 use crate::error::{codes, CompileError, ErrorContext};
+use crate::interpreter::interpreter_helpers::normalize_index;
 use crate::value::{Env, Value};
 use simple_parser::ast::{Argument, ClassDef, Expr, FunctionDef};
 use std::collections::HashMap;
@@ -679,16 +680,13 @@ pub fn handle_array_methods(
             Value::array(new_arr)
         }
         "slice" => {
-            let start = eval_arg_usize(args, 0, 0, env, functions, classes, enums, impl_methods)?;
-            let end = args
-                .get(1)
-                .map(|a| evaluate_expr(&a.value, env, functions, classes, enums, impl_methods))
-                .transpose()?
-                .map(|v| v.as_int().unwrap_or(arr.len() as i64) as usize)
-                .unwrap_or(arr.len());
-            let end = end.min(arr.len());
-            let start = start.min(end);
-            Value::array(arr[start..end].to_vec())
+            // A negative bound counts from the end, as `arr[a:b]` and `rt_slice` do.
+            let len = arr.len() as i64;
+            let start = eval_arg(args, 0, Value::Int(0), env, functions, classes, enums, impl_methods)?;
+            let end = eval_arg(args, 1, Value::Int(len), env, functions, classes, enums, impl_methods)?;
+            let start = normalize_index(start.as_int().unwrap_or(0), len);
+            let end = normalize_index(end.as_int().unwrap_or(len), len).max(start);
+            Value::array(arr[start as usize..end as usize].to_vec())
         }
         "map" => {
             let func = eval_arg(args, 0, Value::Nil, env, functions, classes, enums, impl_methods)?;
