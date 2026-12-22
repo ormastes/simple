@@ -235,7 +235,7 @@ Dispositions:
 | deleted, owner decision | `gc_async_mut/gpu/session/adapter_honesty_spec` (4 `backend_*_adapter` modules deleted by `88aac2ffe28`, 2026-10-01 release transplant); `engine/signal_spec` (`common.engine.signal.event_bus`) and `math/field/fe25519_spec` (`common.math.field.fe25519`), whose newest non-merge deletion is `2cca0bc59c4` (2026-05-13). `--diff-filter=D` skips merge commits, so a later merge-side loss of the 2026-08-04 implementation is not ruled out | **left red, not tagged.** A deleted module is not in-development. Restore it or delete the spec (owner) |
 
 Update 2026-12-22: `std.fs_driver.file_block_device` is back and `file_block_device_spec` is no
-longer tagged (13/13 on the seed interpreter). `file_block_device_owner_contract_spec` stays red:
+longer tagged (14/14 on the seed interpreter). `file_block_device_owner_contract_spec` stays red:
 it pins an authority table and a no-follow open mode that the new module does not use.
 
 Notes:
