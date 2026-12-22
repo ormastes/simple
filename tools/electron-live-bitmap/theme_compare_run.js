@@ -18,7 +18,7 @@ const arg = (name, dflt) => { const i = process.argv.indexOf("--" + name); retur
 const refs = path.resolve(arg("refs", process.env.THEME_REFS_DIR || path.join(os.tmpdir(), "theme-refs")));
 const themesRepo = path.resolve(arg("themes-root", "C:/dev/wt/theme-css-20261222"));
 const themesRef = arg("themes-ref", "");
-const composeJs = path.resolve(arg("compose", "C:/dev/wt/theme-css-20261222/build/theme_css/compose.js"));
+const composeJs = path.resolve(arg("compose", path.join(themesRepo, "tools/theme-four-config/compose.js")));
 let themesRoot = themesRepo;
 const out = path.join(path.resolve(arg("out", "C:/dev/wt/theme-gallery-out")), "compare");
 const electron = process.env.ELECTRON_BIN || path.join(repo, "tools/electron-shell/node_modules/electron/dist/electron.exe");
@@ -58,10 +58,15 @@ const frame = (mode, body, extraHead, htmlAttrs) => `<!doctype html><html ${html
 <body><script>if(location.search==="?stripes")document.documentElement.classList.add("stripes")</script><div id="wall"></div>${body}</body></html>`;
 
 // ---- ours ----
-// compose.js is untracked tooling (with its adapter CSS and fonts), so it has its own path.
+// compose.js is the theme work's committed composer. Its adapter CSS and fonts come
+// from its own checkout; the package files and motion runtime come from --themes-ref.
 // Loaded only when an "ours" column is built, so references run without it.
 if ((!only || only.split(",").some(id => id.startsWith("ours"))) && !fs.existsSync(composeJs)) {
   console.error("cannot build the 'ours' columns: composer not found at " + composeJs + ". Pass --compose <file>, or leave them out explicitly with --only.");
+  process.exit(2);
+}
+if ((!only || only.split(",").some(id => id.startsWith("ours"))) && !themesRef) {
+  console.error("cannot build the 'ours' columns: pass --themes-ref <commit>, or leave them out explicitly with --only.");
   process.exit(2);
 }
 const ours = require(path.join(desc, "page_ours.js"));
@@ -69,7 +74,20 @@ const oursMeta = { themesRoot: posix(themesRepo), ref: themesRef || "working fil
 const git = a => cp.spawnSync("git", ["-C", themesRepo, ...a], { encoding: "utf8" }).stdout.trim();
 oursMeta.head = git(["rev-parse", "--short", themesRef || "HEAD"]);
 oursMeta.dirtyFiles = themesRef ? 0 : git(["status", "--porcelain"]).split("\n").filter(Boolean).length;
-oursMeta.cssRoute = "adapter_extracted.css/adapter_real.css + families/<fam>/shape.css + widgets/defaults.css + <theme>/base.css (compose.js; <theme>/widgets/ is not included)";
+// The composer and its adapter are read from the theme root's files, so for our
+// columns that root must be a clean checkout of exactly the ref (a worktree of our own).
+if (!only || only.split(",").some(id => id.startsWith("ours"))) {
+  const head = git(["rev-parse", "HEAD"]), want = git(["rev-parse", themesRef + "^{commit}"]), changed = git(["status", "--porcelain", "--untracked-files=no"]);
+  if (head !== want || changed) {
+    console.error("cannot build the 'ours' columns: " + themesRepo + " must be a clean checkout of " + themesRef + " (git worktree add --detach <dir> " + themesRef + "); HEAD is " + head.slice(0, 13) + (changed ? ", with changed files" : ""));
+    process.exit(2);
+  }
+}
+oursMeta.cssRoute = "committed compose.js: bundled @font-face + html_css.spl adapter (composer checkout) + families/<fam>/shape.css + widgets/defaults.css + <theme>/base.css (ref); <theme>/widgets/ is not included";
+if (fs.existsSync(composeJs)) {
+  const at = a => cp.spawnSync("git", ["-C", path.dirname(composeJs), ...a], { encoding: "utf8" }).stdout.trim();
+  oursMeta.composer = { path: posix(composeJs), head: at(["rev-parse", "--short", "HEAD"]), changedFiles: at(["status", "--porcelain", "--", composeJs, path.join(path.dirname(composeJs), "../../src/app/ui.web/html_css.spl")]) };
+}
 function buildOurs(fam, mode, page) {
   const theme = `${fam}_${mode}`;
   for (const rel of [`config/themes/families/${fam}/shape.css`, `config/themes/families/${fam}/widgets/defaults.css`, `config/themes/${theme}/base.css`]) {
@@ -178,8 +196,8 @@ const unknown = only.split(",").filter(id => id && !COLUMNS.some(c => c.id === i
 if (unknown.length) throw new Error("unknown --only column: " + unknown.join(", "));
 
 const FONTS = {
-  "ours-liquid": "none injected; CSS asks for Nunito, the host fallback is used unless the theme commit loads it",
-  "ours-glass": "none injected; CSS asks for Nunito, the host fallback is used unless the theme commit loads it",
+  "ours-liquid": "@font-face for Nunito and Noto Sans Mono from the committed composer (bundled files; bridge.js at the ref names the same two)",
+  "ours-glass": "@font-face for Nunito and Noto Sans Mono from the committed composer (bundled files; bridge.js at the ref names the same two)",
   fluent: "none injected; Segoe UI from the host",
   material: "INJECTED by the harness: @fontsource/roboto 400/500/700 (Material Web ships no font)",
   radix: "none injected; host system stack",
@@ -259,6 +277,10 @@ function electronRun(env, flags) {
   for (const c of COLUMNS) {
     try { await buildColumn(c); built.push(c); } catch (e) { failures.push({ column: c.id, step: "build", error: String(e.message || e).slice(0, 600) }); console.error(c.id, e.message || e); }
   }
+  if (failures.length) {
+    console.error("not running: " + failures.length + " column(s) failed to build: " + failures.map(f => f.column + " (" + f.error.split("\n")[0] + ")").join("; "));
+    process.exit(2);
+  }
   const cfgFile = path.join(out, "config.json");
   // With --only, columns captured earlier stay in the montage and the sheet.
   const earlier = only && fs.existsSync(cfgFile) ? JSON.parse(fs.readFileSync(cfgFile, "utf8")).columns : [];
@@ -270,7 +292,9 @@ function electronRun(env, flags) {
   fs.writeFileSync(path.join(out, "meta.json"), JSON.stringify({ electron: version, electronBin: posix(electron), ours: oursMeta, licences: licences(), buildFailures: failures, host: { cpus: os.cpus().length }, fontInjection: FONTS, wallpaper: { light: "liquid_light --app-background-image", dark: "liquid_dark --app-background-image" } }, null, 1));
   console.log("built " + built.length + " columns, electron " + version);
   const base = { THEME_COMPARE_CFG: cfgFile };
-  for (const pass of passes.filter(p => p !== "frames" && p !== "montage")) { recordLoad(pass); console.log(pass, "exit", electronRun({ ...base, THEME_COMPARE_PASS: pass }, [])); }
+  // The load-sensitive passes (frames, then motion) come first, so other heavy
+  // work only has to be kept away from the start of the run.
+  const onePass = pass => { recordLoad(pass); console.log(pass, "exit", electronRun({ ...base, THEME_COMPARE_PASS: pass }, [])); };
   if (passes.includes("frames")) {
     // Three runs per setting, column order rotated, throttled (vsync) and unthrottled.
     for (let r = 0; r < runs; r++) {
@@ -280,6 +304,9 @@ function electronRun(env, flags) {
       }
     }
   }
+  if (passes.includes("motion")) onePass("motion");
+  console.log("load-sensitive passes ended", new Date().toTimeString().slice(0, 8));
+  for (const pass of passes.filter(p => !["frames", "motion", "montage"].includes(p))) onePass(pass);
   fs.writeFileSync(cfgFile, JSON.stringify({ ...cfg, columns: all }, null, 1));
   if (passes.includes("montage")) console.log("montage exit", electronRun({ ...base, THEME_COMPARE_PASS: "montage" }, []));
   require("./theme_compare_sheet.js").write(out);
