@@ -384,9 +384,18 @@ static int submit_outcome(int entry, int64_t payload) {
     int64_t t = entry == ENTRY_V1 ? rt_pool_state_try_submit_i64_v1(s, (int64_t)((uint64_t)payload << 3), 41) :
         entry == ENTRY_KIND_VALUE ? rt_pool_state_try_submit_i64_kind_v1(s, KIND_VALUE, (int64_t)((uint64_t)payload << 3), 41) :
         rt_pool_state_try_submit_i64_kind_v1(s, KIND_ADDRESS, payload, 41);
-    if (t == -3) return rt_pool_state_outstanding_v1(s) == 0 ? REFUSED : WRONG_CODE;
-    if (t <= 0) return WRONG_CODE;
-    return rt_pool_task_join_i64_v1(t) == 42 ? RAN : WRONG_CODE;
+    int outcome;
+    if (t == -3) {
+        outcome = rt_pool_state_outstanding_v1(s) == 0 ? REFUSED : WRONG_CODE;
+    } else if (t <= 0) {
+        outcome = WRONG_CODE;
+    } else {
+        outcome = rt_pool_task_join_i64_v1(t) == 42 ? RAN : WRONG_CODE;
+        if (rt_pool_task_release_i64_v1(t) != 1) outcome = WRONG_CODE;
+    }
+    rt_pool_state_close_v1(s);
+    if (rt_pool_state_destroy_v1(s) != 1) outcome = WRONG_CODE;
+    return outcome;
 }
 static void check_submit(const char* what, int64_t payload, int want) {
     for (int entry = 0; entry < ENTRY_COUNT; entry++) {
@@ -916,7 +925,9 @@ static void case_global_balance(void) {
 int main(int argc, char** argv) {
     int quick = argc > 1 && argv[1][0] == 'q'; /* sanitizer runs use smaller stress */
     init_records();
+#if !defined(_WIN32) && !defined(_WIN64)
     case_non_callable_words(); /* first: it forks */
+#endif
     case_clamp_bounds();
     case_initial_counters();
     case_invalid_handles();
@@ -949,6 +960,9 @@ int main(int argc, char** argv) {
     case_stress(16, m, 256);
     case_stress(64, quick ? 50 : 500, 1024);
     case_stress(8, m, 8); /* capacity pressure: -1 retries */
+#if defined(_WIN32) || defined(_WIN64)
+    case_non_callable_words();
+#endif
     case_global_balance();
     case_worker_active();
     printf("%s: %u checks, %u failures\n", g_failures ? "FAIL" : "PASS", g_checks, g_failures);
