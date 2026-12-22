@@ -8,7 +8,7 @@
 | Linux SDK (Codex rollout 2026-12-21 02:31) | `build/linux-x86_64-sdk-handover.md` (shared checkout, untracked) | Qualified Linux x86-64 GNU SDK, downloadable from Simply and installable with standalone SPM |
 | GPU, media and display (Codex rollout 2026-12-20 13:17) | `doc/09_report/simple_gpgpu_media_display_handover_2026-12-22.md` (shared checkout, untracked) | Shared compute, pure-Simple codecs, display scanout, browser playback |
 
-## Status update, 22 December 15:00 KST
+## Status update, 22 December 15:20 KST
 
 This section overrides the older state below.
 
@@ -16,7 +16,8 @@ This section overrides the older state below.
 | --- | --- |
 | #19471 AAC-LC and AVC headers | Closed at the draft time limit with the required gate failing and full decoding still open. The gate failure was a stale PR merge parent, not a code finding. Continued on `work/rel100-aac-avc-headers-20261222`: 15 of 15 spec examples pass on the admitted Stage 2 `fa574743`. Scale factors, spectral data and slice decoding are still open |
 | #19472 D3D12 tickets | Closed at the draft time limit with the required gate failing. Branch kept at `7db2649fdfec`. The Windows DLL and AMD adapter checks need a Windows host |
-| #19495 adaptive HLS, #19499 DASH | Open drafts owned by the CS and media merged plan (`work/codex-merged-plan-20261222`) session, which stopped at 14:04 KST. The HLS worktree `simple-mrg-hls` has an unpushed fix, `b87cab7b6d1`, that still needs its final replay and review. Do not start a second copy |
+| #19495 adaptive HLS | Merged 15:16 KST at `944c9e8bc03`. The review fix `b87cab7b6d1` was never pushed and is not on release; it needs a follow-up PR |
+| #19499 DASH | Open draft at `7a56814b79a`, owned by the CS and media merged plan session (`work/codex-merged-plan-20261222`). Do not start a second copy |
 | #19500 NVDEC | Closed at the draft time limit with the required gate failing on stale merge parents. Branch kept at `74504143bc9a` |
 | #19461 local ProRes | Closed at the draft time limit with the required gate failing. No scenario has run: the compile timed out at 129 of 829 modules. Also needs a `simple-browser` change. Branch kept at `ab240c9d5ffb` |
 | SDK backports #19375, #19032 | Landed on release with #19538 |
