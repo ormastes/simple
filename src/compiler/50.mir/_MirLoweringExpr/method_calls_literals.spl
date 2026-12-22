@@ -822,17 +822,6 @@ impl MirLowering:
             case HirExprKind.Field(field_base, _, _): self.hir_place_is_pure_v1(field_base)
             case _: false
 
-    me method_receiver_roots_at_bound_local_v1(receiver: HirExpr) -> bool:
-        """True when the receiver is a function-local binding, or a field
-        chain rooted at one (`xs`, `module.friends`). Such a receiver is a
-        runtime value: it can never be a type name whose identity was lost,
-        so it must not be recovered through a static-method leaf lookup."""
-        match receiver.kind:
-            case HirExprKind.Var(symbol): self.symbol_bound_local(symbol.id).id >= 0
-            case HirExprKind.NamedVar(symbol, _): self.symbol_bound_local(symbol.id).id >= 0
-            case HirExprKind.Field(field_base, _, _): self.method_receiver_roots_at_bound_local_v1(field_base)
-            case _: false
-
     me try_lower_tuple_get_v1(receiver: HirExpr, receiver_local: LocalId, index: HirExpr) -> LocalId?:
         """`t.get(N)` on a tuple with a literal N lowers exactly like `t[N]`.
         Returns nil (caller keeps its loud unresolved path) unless the
@@ -3826,9 +3815,6 @@ impl MirLowering:
         var has_prelowered_method_receiver = false
         var option_method_receiver = false
         val trait_receiver_type = self.scalar_trait_receiver_type_v1(receiver)
-        var proven_scalar_receiver = false
-        if val scalar_receiver_type = trait_receiver_type:
-            proven_scalar_receiver = mir_scalar_trait_owner_key_v1(scalar_receiver_type.kind) != ""
         val declared_option_receiver = self.option_inner_hir_type(receiver) != None
         val option_method_shape =
             (method == "is_some" and args.len() == 0) or
@@ -5061,7 +5047,7 @@ impl MirLowering:
 
         return self.lower_method_call_by_resolution_v1(receiver, method, args, resolution,
             static_receiver_name, resolved_static_receiver_symbol, resolution_is_unresolved,
-            proven_scalar_receiver, trait_receiver_type, declared_text_receiver,
+            trait_receiver_type, declared_text_receiver,
             predicate_has_custom_owner, chr_has_custom_owner, chr_method_shape,
             prelowered_method_receiver, has_prelowered_method_receiver,
             wb_kind, wb_base, wb_index, wb_field_idx, wb_receiver, chain_depth_here)
@@ -6017,7 +6003,7 @@ impl MirLowering:
     me lower_method_call_by_resolution_v1(receiver: HirExpr, method: text, args: [HirCallArg],
             resolution: MethodResolution, static_receiver_name: text,
             resolved_static_receiver_symbol: i64, resolution_is_unresolved: bool,
-            proven_scalar_receiver: bool, trait_receiver_type: HirType?,
+            trait_receiver_type: HirType?,
             declared_text_receiver: bool, predicate_has_custom_owner: bool,
             chr_has_custom_owner: bool, chr_method_shape: bool,
             prelowered_receiver_in: LocalId, has_prelowered_receiver_in: bool,
@@ -6281,7 +6267,7 @@ impl MirLowering:
                 result
 
             case Unresolved:
-                var known_record_owner = self.declared_record_receiver_owner(receiver)
+                val known_record_owner = self.declared_record_receiver_owner(receiver)
                 if mir_mc_trace_state == 1:
                     eprint("[mir-method-call] resolution-arm=unresolved method={method}\n")
                 # Bug #138/#156 keystone: minimal-viable native resolution of
@@ -6324,29 +6310,6 @@ impl MirLowering:
                                 match static_candidate_symbol.kind:
                                     case SymbolKind.Function: static_method_id = Some(static_candidate_id)
                                     case _: ()
-                # The receiver aggregate is already corrupt on the failing
-                # self-host lane, so a second match cannot recover its owner.
-                # Use the symbol table's exact owner-qualified index only when
-                # the method leaf identifies one unique static Function.
-                # The former `static_receiver_kind_disc < 0` guard assumed
-                # rt_enum_discriminant returns -1 when it cannot identify the
-                # receiver's ExprKind. Measured 2026-08-17 under native-build it
-                # returns a garbage POSITIVE constant (1337030607) for every
-                # receiver shape -- Var, NamedVar and trait-typed local alike --
-                # so the guard never fired and this recovery was dead code on the
-                # native lane. It also forced every method call through an unsafe
-                # payload-enum discriminant read before dispatch; under Stage-3
-                # native lowering that read can loop while allocating. Avoid the
-                # discriminant entirely. `static_receiver_name == ""` is the condition that
-                # was actually meant: it is non-empty exactly when the receiver
-                # was successfully identified as a bare Class/Struct/Enum/Import
-                # name, so an empty one means the owner could not be determined
-                # and the unique-static-method fallback is the intended recovery.
-                # Without it `Widget.stat(2)` fell through to lowering the bare
-                # class name as a value -> "undefined variable Widget".
-                # lookup_unique_static_method is itself conservative (it resolves
-                # only when the leaf names exactly ONE static Function), so
-                # widening the guard cannot mis-dispatch an instance method.
                 # NAME-DERIVED OWNER LOOKUP (native_build_static_method_owner_
                 # unresolved_2026-08-17, second half). Recovering the owner NAME
                 # is not enough: the branch above looks the method up via
@@ -6368,40 +6331,9 @@ impl MirLowering:
                                 match nd_static_symbol.kind:
                                     case SymbolKind.Function: static_method_id = Some(nd_static_candidate)
                                     case _: ()
-                # A proven scalar is a runtime value, never a lost class
-                # name. A globally unique static leaf cannot own this call.
-                # stage3_array_copy_unique_static_leaf_2026-11-19: neither is a
-                # function-local binding (or a field chain rooted at one). With
-                # `MirOperand.copy` the only static leaf named `copy`,
-                # `friend_modules.copy()` on a `[text]` local lowered to a
-                # zero-argument call of that static and stored its record where
-                # an array handle was expected. Checked before the leaf scan,
-                # so value receivers also skip the whole-table walk.
-                if static_method_id.is_none() and static_receiver_name == "" and known_record_owner < 0 and not proven_scalar_receiver and not self.method_receiver_roots_at_bound_local_v1(receiver):
-                    if val unique_static_method = self.symbols.lookup_unique_static_method(method):
-                        # A call result is a runtime receiver, not a lost type
-                        # name. Its declared return owner becomes available
-                        # when lowered; retain it before accepting a foreign
-                        # globally unique static leaf (ByteSpan.slice.equals).
-                        var nested_value_receiver = false
-                        match receiver.kind:
-                            case Call(_, _, _) | MethodCall(_, _, _, _): nested_value_receiver = true
-                            case _: ()
-                        if nested_value_receiver:
-                            if not has_prelowered_method_receiver:
-                                if (method == "push" or method == "append") and args.len() == 1 and chain_depth_here > 1:
-                                    self.push_chain_copy_depth = chain_depth_here - 1
-                                prelowered_method_receiver = self.lower_expr(receiver)
-                                self.push_chain_copy_depth = 0
-                                has_prelowered_method_receiver = true
-                            if val nested_receiver_type = self.receiver_declared_or_result_type(receiver, prelowered_method_receiver):
-                                match nested_receiver_type.kind:
-                                    case Named(nested_owner, _):
-                                        if self.symbols.record_owner_identity_scalar_raw(nested_owner.id) != "":
-                                            known_record_owner = nested_owner.id
-                                    case _: ()
-                        if known_record_owner < 0:
-                            static_method_id = Some(unique_static_method)
+                # Nothing else may name the static: a leaf that is unique in the
+                # symbol table says nothing about this receiver. That guess sent
+                # `ROWS[0].total()` to an unrelated `Counter.total()`.
                 if mir_mc_trace_state == 1:
                     eprint("[mir-method-call] unresolved-static method={method}\n")
                 if val resolved_static_method_id = static_method_id:

@@ -16,6 +16,7 @@
 #endif
 #include "runtime_alloc_observer.h"
 #include "runtime_oom_private.h"
+#include "runtime_os_random_private.h"
 #include "xray/xray_startup_owned_threads_v1.h"
 #if defined(SIMPLE_ALLOC_OBSERVER_V1) && SIMPLE_ALLOC_OBSERVER_V1
 const volatile int rt_alloc_observer_native_owner_v1 = 1;
@@ -256,31 +257,7 @@ int64_t rt_random_hex(int64_t len) {
     unsigned char* random_bytes = NULL;
     if (byte_len > 0) {
         random_bytes = (unsigned char*)rt_oom_malloc("random hex", byte_len);
-#if defined(_WIN32)
-        typedef long (WINAPI *BCryptGenRandomFn)(void*, unsigned char*, unsigned long, unsigned long);
-        if (byte_len > 0xffffffffu) { free(random_bytes); return 3; }
-        HMODULE library = LoadLibraryA("bcrypt.dll");
-        if (!library) { free(random_bytes); return 3; }
-        BCryptGenRandomFn fill = (BCryptGenRandomFn)GetProcAddress(library, "BCryptGenRandom");
-        long status = fill ? fill(NULL, random_bytes, (unsigned long)byte_len, 0x00000002) : -1;
-        FreeLibrary(library);
-        if (status != 0) { free(random_bytes); return 3; }
-#else
-        int fd = open("/dev/urandom", O_RDONLY);
-        if (fd < 0) { free(random_bytes); return 3; }
-        size_t offset = 0;
-        while (offset < byte_len) {
-            ssize_t count = read(fd, random_bytes + offset, byte_len - offset);
-            if (count < 0 && errno == EINTR) continue;
-            if (count <= 0) {
-                rt_crt_close(fd);
-                free(random_bytes);
-                return 3;
-            }
-            offset += (size_t)count;
-        }
-        rt_crt_close(fd);
-#endif
+        if (!rt_os_random_fill(random_bytes, byte_len)) { free(random_bytes); return 3; }
     }
     char* encoded = (char*)rt_oom_malloc("random hex", byte_len * 2 + 1);
     for (size_t i = 0; i < byte_len; i++) {
@@ -2492,7 +2469,7 @@ static _Thread_local struct {
  *   through rt_core_immortal_registry_erase; a resize or fork freeze keeps
  *   every live pointer, so neither needs to clear the cache. */
 #define RT_CORE_IMMORTAL_ST_RECENT 4 /* core_immortal_st_recent_has is unrolled for 4 */
-SPL_BSS_SECTION("spl_immortal_recent") _Alignas(64) _Atomic uintptr_t rt_seed_closure_st_recent_v1[RT_CORE_IMMORTAL_ST_RECENT];
+SPL_BSS_SECTION("spl_immortal_recent") _Alignas(64) _Atomic uintptr_t rt_seed_closure_st_recent_v1[RT_CORE_IMMORTAL_ST_RECENT] = {0};
 #define core_immortal_st_recent rt_seed_closure_st_recent_v1
 #if defined(RT_IMMORTAL_TABLE_PROBE_COUNTER)
 /* Selfcheck only: table probes that the recent-member cache did not answer. */
@@ -13077,53 +13054,7 @@ int64_t rt_random_bytes_c(uint64_t count) {
     uint8_t* bytes = (uint8_t*)array->data;
     size_t length = (size_t)count;
     if (length == 0) return (int64_t)(uintptr_t)result;
-#if defined(_WIN32)
-    typedef long (WINAPI *RtBCryptGenRandomFn)(void*, unsigned char*, unsigned long, unsigned long);
-    wchar_t bcrypt_path[MAX_PATH];
-    static const wchar_t bcrypt_leaf[] = L"\\bcrypt.dll";
-    UINT system_len = GetSystemDirectoryW(bcrypt_path, MAX_PATH);
-    HMODULE bcrypt = NULL;
-    if (system_len != 0 &&
-        system_len <= MAX_PATH - (sizeof(bcrypt_leaf) / sizeof(bcrypt_leaf[0]))) {
-        memcpy(bcrypt_path + system_len, bcrypt_leaf, sizeof(bcrypt_leaf));
-        bcrypt = LoadLibraryW(bcrypt_path);
-    }
-    RtBCryptGenRandomFn fill = bcrypt ?
-        (RtBCryptGenRandomFn)GetProcAddress(bcrypt, "BCryptGenRandom") : NULL;
-    int ok = fill != NULL;
-    size_t offset = 0;
-    while (ok && offset < length) {
-        unsigned long chunk = (unsigned long)((length - offset) > 1048576u ? 1048576u : (length - offset));
-        ok = fill(NULL, bytes + offset, chunk, 0x00000002) == 0;
-        offset += chunk;
-    }
-    if (bcrypt) FreeLibrary(bcrypt);
-#else
-    int ok = 1;
-    int fd = -1;
-    if (length != 0) {
-#ifdef O_CLOEXEC
-        fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
-#else
-        fd = open("/dev/urandom", O_RDONLY);
-        if (fd >= 0 && fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
-            rt_crt_close(fd);
-            fd = -1;
-        }
-#endif
-        ok = fd >= 0;
-    }
-    size_t offset = 0;
-    while (ok && offset < length) {
-        size_t chunk = length - offset > 1048576u ? 1048576u : length - offset;
-        ssize_t n = read(fd, bytes + offset, chunk);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) { ok = 0; break; }
-        offset += (size_t)n;
-    }
-    if (fd >= 0) close(fd);
-#endif
-    if (!ok) {
+    if (!rt_os_random_fill(bytes, length)) {
         volatile uint8_t* wipe = bytes;
         for (size_t i = 0; i < length; i++) wipe[i] = 0;
         rt_array_free(result);
@@ -13133,9 +13064,8 @@ int64_t rt_random_bytes_c(uint64_t count) {
 }
 
 /* Platform entropy owner ABI (std.nogc_sync_mut.crypto.entropy_platform):
- * `count` fresh OS CSPRNG bytes (BCryptGenRandom on Windows, /dev/urandom
- * elsewhere via rt_random_bytes_c), or NIL on provider failure or a request
- * over 1 MiB. Fails closed: never a zero-filled stand-in. Rust lane:
+ * `count` fresh OS CSPRNG bytes (runtime_os_random_private.h), or NIL on
+ * provider failure or a request over 1 MiB. Fails closed: never a zero-filled stand-in. Rust lane:
  * src/compiler_rust/runtime/src/value/sffi/random.rs. */
 int64_t rt_entropy_fill(uint64_t count) {
     if (count > (1u << 20)) return rt_core_nil();
@@ -23418,17 +23348,13 @@ static char* rt_slurp_stream_bytes(FILE* stream, size_t* out_len) {
     if (!stream) return NULL;
     size_t cap = 4096;
     size_t len = 0;
-    char* buf = (char*)rt_observed_malloc_v1(cap);
-    if (!buf) return NULL;
+    char* buf = (char*)rt_oom_malloc("process output", cap);
     for (;;) {
         size_t avail = cap - len;
         if (avail <= 1) {
-            if (cap > SIZE_MAX / 2) break;
-            size_t next_cap = cap * 2;
-            char* grown = (char*)rt_observed_realloc_v1(buf, next_cap);
-            if (!grown) break;
-            buf = grown;
-            cap = next_cap;
+            if (cap > SIZE_MAX / 2) rt_oom_panic("process output", SIZE_MAX);
+            cap *= 2;
+            buf = (char*)rt_oom_realloc("process output", buf, cap);
             avail = cap - len;
         }
         size_t got = fread(buf + len, 1, avail - 1, stream);

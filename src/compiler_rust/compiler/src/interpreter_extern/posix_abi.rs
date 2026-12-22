@@ -73,6 +73,8 @@ pub const LINUX_NAMES: &[&str] = &[
     "getuid",
     "getgid",
     "getegid",
+    "setuid",
+    "setgid",
     "gettid",
     "getpid",
     "readlinkat",
@@ -280,6 +282,7 @@ pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, CompileError> {
         // Fixed four-argument form: the declaration always passes `mode`.
         "openat" if cfg!(target_os = "linux") => &[4],
         "geteuid" | "getuid" | "getgid" | "getegid" | "gettid" | "getpid" if cfg!(target_os = "linux") => &[0],
+        "setuid" | "setgid" if cfg!(target_os = "linux") => &[1],
         "readlinkat" if cfg!(target_os = "linux") => &[4],
         "fstatfs" if cfg!(target_os = "linux") => &[2],
         // libc `ioctl` is variadic: linux_machine_policy_abi_v1.spl declares
@@ -346,6 +349,11 @@ pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, CompileError> {
             "getgid" => libc::getgid() as i64,
             #[cfg(target_os = "linux")]
             "getegid" => libc::getegid() as i64,
+            // privdrop_v1.spl tries to become root again after a drop.
+            #[cfg(target_os = "linux")]
+            "setuid" => libc::setuid(a[0] as libc::uid_t) as i64,
+            #[cfg(target_os = "linux")]
+            "setgid" => libc::setgid(a[0] as libc::gid_t) as i64,
             #[cfg(target_os = "linux")]
             "gettid" => libc::gettid() as i64,
             #[cfg(target_os = "linux")]
@@ -527,6 +535,19 @@ mod tests {
         assert_eq!(pages, unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) } as i64);
         assert!(pages > 0);
         assert!(dispatch("sysconf", &[]).is_err());
+    }
+
+    /// privdrop_v1.spl reads -1 as "root cannot be regained". Skipped when the
+    /// tests run as root, where the call would change the test process.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn setuid_and_setgid_to_root_are_refused_without_privilege() {
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        assert_eq!(int_of(dispatch("setuid", &[Value::Int(0)])), -1);
+        assert_eq!(int_of(dispatch("setgid", &[Value::Int(0)])), -1);
+        assert!(dispatch("setuid", &[]).is_err());
     }
 
     #[cfg(target_os = "linux")]

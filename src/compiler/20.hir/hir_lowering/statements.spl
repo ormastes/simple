@@ -17,7 +17,7 @@ use compiler.hir.hir_lowering.expressions.*
 use compiler.hir.hir_lowering._Expressions.expression_support.{hir_expr_kind_disc, _hir_expr_symbol_or_invalid}
 use compiler.hir.exhaustiveness.char_condition.{cc_message, cc_env_name, cc_mode_resolve, cc_is_char_type}
 use compiler.hir.exhaustiveness.char_int_context.{ci_message, ci_env_name, ci_mode_resolve, ci_is_int_conversion_method}
-use compiler.hir.hir_operators.{HirBinOp, narrow_int_result_code}
+use compiler.hir.hir_operators.{HirBinOp, HirAssignOp, narrow_int_result_code}
 use compiler.hir.tile_cooperative_binding.{CooperativeTilePipelineBinding, bind_cooperative_tile_pipeline, tile_resolves_pipeline}
 use compiler.hir.hir_lowering.receiver_copy_write.{receiver_copy_write_is_bare_self_assign, receiver_copy_write_self_assign_warning}
 
@@ -128,10 +128,10 @@ impl HirLowering:
             return receiver
         HirExpr(kind: receiver.kind, has_type_: true, type_: sum_type, span: receiver.span)
 
-    # The interpreter wraps `x += y` at the type of `x`, which a bare name
-    # does not carry on its own.
-    me narrow_typed_compound_target(target: HirExpr, op: HirAssignOp?) -> HirExpr:
-        if op.is_none() or target.has_type_:
+    # The interpreter wraps `x += y` and a stored value at the type of `x`,
+    # which a bare name does not carry on its own.
+    me narrow_typed_assign_target(target: HirExpr) -> HirExpr:
+        if target.has_type_:
             return target
         val target_type: HirType = self.binding_source_type(target)
         if hir_narrow_int_code(target_type) == 0:
@@ -187,6 +187,11 @@ impl HirLowering:
             case HirExprKind.Cast(_, target):
                 if hir_const_type_settled(target): return target
                 return unknown
+            # `[0 as u8]` and `[0 as u8; n]` are `[u8]`, as if declared so.
+            case HirExprKind.ArrayLit(elements, _):
+                return self.binding_narrow_cast_array_type(elements, span)
+            case HirExprKind.ArrayRepeat(element, _, _):
+                return self.binding_narrow_cast_array_type([element], span)
             # An `if` with an else branch whose branch tails join to a fully
             # known Result is typed by that join. Untyped, `val r = if c:
             # Ok(x) else: Err(y)` made a later bare `case Ok(..)` ambiguous
@@ -233,6 +238,23 @@ impl HirLowering:
         if val method_return = hir_binding_method_call_return_kind(source_kind, self.symbols):
             return method_return
         unknown
+
+    # `[T]` when every element is a cast to one narrow integer type `T`.
+    fn binding_narrow_cast_array_type(elements: [HirExpr], span: Span) -> HirType:
+        val unknown = HirType(kind: HirTypeKind.Error, span: span)
+        var code = 0
+        var element_type = unknown
+        for raw_element in elements:
+            val element: HirExpr = raw_element
+            match element.kind:
+                case HirExprKind.Cast(_, target):
+                    val element_code = hir_narrow_int_code(target)
+                    if element_code == 0 or (code != 0 and element_code != code):
+                        return unknown
+                    code = element_code
+                    element_type = target
+                case _: return unknown
+        if code == 0: unknown else: HirType(kind: HirTypeKind.Array(element_type, None), span: span)
 
     # Branch-tail / payload type for the `if` join (`type_` is read only when
     # `has_type_` is true):
@@ -934,6 +956,16 @@ impl HirLowering:
         false
 
     me validate_contextual_integer_assignment(target: HirExpr, op: HirAssignOp?, value: HirExpr):
+        # The operand of `x += n` is held to `x`'s type as well. A literal of
+        # `x ^= n` or a shift is a bit pattern or a count.
+        match op:
+            case Some(HirAssignOp.BitAnd) | Some(HirAssignOp.BitOr) | Some(HirAssignOp.BitXor) | Some(HirAssignOp.Shl) | Some(HirAssignOp.Shr): return
+            case _: ()
+        # A type written by a cast (`[0 as u8]`) binds like a declared one.
+        val narrow_target: HirType = self.binding_source_type(target)
+        if hir_narrow_int_code(narrow_target) != 0:
+            self.validate_contextual_integer_slot(value, narrow_target)
+            return
         if op.?:
             return
         match target.kind:
@@ -1012,7 +1044,7 @@ impl HirLowering:
                             case HirExprKind.Field(afbase, afname, _):
                                 self.record_field_handle_capability(afbase, afname, self.resolve_read_only_handle_of_expr(acc_rhs))
                             case _: ()
-                        return HirStmtKind.Assign(self.narrow_typed_compound_target(acc_lhs, hir_op), hir_op, acc_rhs)
+                        return HirStmtKind.Assign(self.narrow_typed_assign_target(acc_lhs), hir_op, acc_rhs)
                 case _: ()
         val lhs = self.lower_hir_expr(target)
         self.flag_immutable_view_write(lhs, span)
@@ -1037,7 +1069,7 @@ impl HirLowering:
             self.warning(receiver_copy_write_self_assign_warning(), span)
         # Preserve the optional operator through the declared optional slot:
         # absence means a plain write; presence means a compound assignment.
-        HirStmtKind.Assign(self.narrow_typed_compound_target(lhs, hir_op), hir_op, rhs)
+        HirStmtKind.Assign(self.narrow_typed_assign_target(lhs), hir_op, rhs)
 
     # True only for the parser's encoded `val/var (a, b) = ...` statement
     # shape. Keep the marker test identical to lower_hir_stmt_multi: the flat
@@ -1446,7 +1478,7 @@ impl HirLowering:
                     HirExpr(kind: HirExprKind.IntLit(i, None), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: span), span: span)
                 ), has_type_: i < ta_elem_types.len(), type_: ta_idx_type, span: span)
                 stmts = stmts.push(HirStmt(kind: HirStmtKind.Assign(
-                    self.lower_hir_expr(targets[i]), None, ta_idx_expr), span: span))
+                    self.narrow_typed_assign_target(self.lower_hir_expr(targets[i])), None, ta_idx_expr), span: span))
             i = i + 1
         HirStmt(kind: HirStmtKind.Block(HirBlock(stmts: stmts, has: false, value: HirExpr(kind: HirExprKind.NilLit, has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: span), span: span), span: span)), span: span)
 
