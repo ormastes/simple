@@ -1,0 +1,144 @@
+# Purpose and audience: compiler engineers who own cross-module symbol identity
+# in HIR and MIR lowering.
+# @req REQ-SSPEC-COMPILER
+"""
+# An import alias stays on its own class when a same-named class is loaded
+
+`use lib.shared.\{Shared as Core\}` while another import reaches a class that
+is really named `Core`: in the importing file `Core` must stay `Shared`, for
+the receiver class and the field index, with the import lines in either order. The Rust seed rebound the alias
+(bug=seed_import_alias_rebound_by_same_named_class_2026-12-22); this is the
+pure-Simple guard for the same shape.
+
+`lib.core.Core` also declares `next`, at another index than `Shared.next`, so a
+rebound alias would lower without any diagnostic and only the index would tell.
+The index is read from the layout row the consumer keys by the receiver's own
+identity, and from the `GetField` that MIR lowering emits for `d.next`.
+"""
+
+# @tag:unit
+# @tag:compiler
+# @tag:hir
+# @tag:imports
+
+use std.spec.{describe, it, expect, step}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+
+val core_src = "pub class Core:\n    next: i64\n    blocks: i64\n\nimpl Core:\n    fn open(path: text) -> i64:\n        self.blocks\n\npub fn core_limit() -> i64:\n    8\n"
+val shared_src = "use lib.core.\{Core\}\n\npub class Shared:\n    inner: Core\n    mounted: bool\n    next: i64\n\nimpl Shared:\n    fn open(path: text, flags: i64) -> i64:\n        self.next + flags\n"
+# A different import list than lib.shared's, so `Core` is reached a second way.
+val other_src = "use lib.core.\{Core, core_limit\}\n\npub fn blocks_of(c: Core) -> i64:\n    c.blocks\n"
+
+val alias_line = "use lib.shared.\{Shared as Core\}\n"
+val other_line = "use lib.other.\{blocks_of\}\n"
+val glob_line = "use lib.core.*\n"
+val body = "\nfn probe(d: Core) -> i64:\n    d.open(\"x\", 2) + d.next\n"
+
+struct AliasLowered:
+    hir_errors: text
+    receiver: text
+    next_index: i64
+    field_indices: [i64]
+    mir_errors: text
+
+fn alias_lower(imports: text) -> AliasLowered:
+    val log = Logger(level: 0)
+    val main_src = imports + body
+    val core_ast = parse_full_frontend(core_src, "lib/core.spl", "lib.core", log)
+    val shared_ast = parse_full_frontend(shared_src, "lib/shared.spl", "lib.shared", log)
+    val other_ast = parse_full_frontend(other_src, "lib/other.spl", "lib.other", log)
+    val main_ast = parse_full_frontend(main_src, "app/main.spl", "app.main", log)
+    var modules: Dict<text, ParserModule> = {}
+    modules["lib.core"] = core_ast
+    modules["lib.shared"] = shared_ast
+    modules["lib.other"] = other_ast
+    modules["app.main"] = main_ast
+    val sources = [SourceFile(path: "lib/core.spl", content: core_src, module_name: "lib.core"), SourceFile(path: "lib/shared.spl", content: shared_src, module_name: "lib.shared"), SourceFile(path: "lib/other.spl", content: other_src, module_name: "lib.other"), SourceFile(path: "app/main.spl", content: main_src, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var core_lowering = hirlowering_for_module("lib.core", surfaces)
+    var shared_lowering = hirlowering_for_module("lib.shared", surfaces)
+    var other_lowering = hirlowering_for_module("lib.other", surfaces)
+    var main_lowering = hirlowering_for_module("app.main", surfaces)
+    val core_hir = core_lowering.lower_module(core_ast)
+    val shared_hir = shared_lowering.lower_module(shared_ast)
+    val other_hir = other_lowering.lower_module(other_ast)
+    val main_hir = main_lowering.lower_module(main_ast)
+    var hir_errors = ""
+    for e in main_lowering.errors:
+        hir_errors = hir_errors + e.message + "\n"
+    var receiver = ""
+    var next_index = -1
+    for f in main_hir.functions.values():
+        if f.name == "probe":
+            match f.params[0].type_.kind:
+                case HirTypeKind.Named(sym, _):
+                    val found: HirSymbol = main_hir.symbols.symbols[sym.id]
+                    receiver = (found.defining_module ?? "?") + "::" + found.name
+                    val owner = main_hir.symbols.record_owner_identity_scalar_raw(sym.id)
+                    if main_lowering.struct_field_order_by_name.contains_key(owner):
+                        val fields: [text] = main_lowering.struct_field_order_by_name[owner]
+                        var i = 0
+                        while i < fields.len():
+                            if fields[i] == "next":
+                                next_index = i
+                            i = i + 1
+                case _: receiver = "<not named>"
+    var hir_modules: Dict<text, HirModule> = {}
+    hir_modules["lib.core"] = core_hir
+    hir_modules["lib.shared"] = shared_hir
+    hir_modules["lib.other"] = other_hir
+    hir_modules["app.main"] = main_hir
+    var mir_lowering = MirLowering.new(main_hir.symbols)
+    for module_key in hir_modules.keys():
+        mir_lowering.prescan_module_struct_names(hir_modules, module_key)
+    val mir = mir_lowering.lower_module(main_hir, [core_hir, shared_hir, other_hir, main_hir])
+    var mir_errors = ""
+    for e in mir_lowering.errors:
+        mir_errors = mir_errors + e.message + "\n"
+    var field_indices: [i64] = []
+    for function in mir.functions.values():
+        if function.name.ends_with("probe"):
+            for block in function.blocks:
+                for inst in block.instructions:
+                    match inst.kind:
+                        case MirInstKind.GetField(_, _, field_index):
+                            field_indices = field_indices + [field_index]
+                        case _: ()
+    print "alias_lower [{imports}] receiver={receiver} next_index={next_index} fields={field_indices} hir=[{hir_errors}] mir=[{mir_errors}]"
+    AliasLowered(hir_errors: hir_errors, receiver: receiver, next_index: next_index, field_indices: field_indices, mir_errors: mir_errors)
+
+fn expect_stays_shared(imports: text):
+    val lowered = alias_lower(imports)
+    expect(lowered.receiver).to_equal("lib.shared::Shared")
+    # `next` is the third field of Shared and the first of Core.
+    expect(lowered.next_index).to_equal(2)
+    expect(lowered.hir_errors).to_equal("")
+    expect(lowered.field_indices).to_equal([2])
+    expect(lowered.mir_errors).to_equal("")
+
+describe "import alias beside a same-named class":
+    it "keeps the aliased class when the alias is imported first":
+        step("alias, then a module that imports the real Core")
+        expect_stays_shared(alias_line + other_line)
+
+    it "keeps the aliased class when the real Core is reached first":
+        step("a module that imports the real Core, then the alias")
+        expect_stays_shared(other_line + alias_line)
+
+    it "keeps the aliased class over a glob that also offers Core, alias first":
+        step("an explicit alias outranks a glob import")
+        expect_stays_shared(alias_line + glob_line)
+
+    it "keeps the aliased class over a glob that also offers Core, glob first":
+        step("an explicit alias outranks an earlier glob import")
+        expect_stays_shared(glob_line + alias_line)
