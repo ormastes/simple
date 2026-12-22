@@ -4,7 +4,7 @@ use std.common.math.ieee754_bits.{math_f64_round_to_f32_bits, math_f32_widen_bit
 use std.nogc_async_mut.io.env_ops.{cwd}
 # Part 1 of src/compiler/70.backend/backend/mir_to_llvm.spl
 use compiler.backend.mir_to_llvm.*
-use compiler.backend.backend.llvm_runtime_declarations.{llvm_pure_mutex_intrinsic_v1}
+use compiler.backend.backend.llvm_runtime_declarations.{llvm_pure_mutex_intrinsic_v1, llvm_int_pow_body_v1}
 use compiler.backend.llvm_xray_semantic_rows.{llvm_xray_semantic_attachment_v1}
 use compiler.backend.native.layout_solver.{layout_link_order}
 # MIR to LLVM IR Translation
@@ -2396,6 +2396,14 @@ impl MirTextCodegen for MirToLlvm:
             return bootstrap_mir_function_return_unsigned_at(bootstrap_index)
         false
 
+    me int_pow_stop_symbol() -> text:
+        """Only the hosted runtimes define `rt_trap_negative_exponent`; SimpleOS,
+        WASI, wasm and bare-metal images link none of them."""
+        for hosted in ["linux", "freebsd", "darwin", "macos", "windows"]:
+            if self.target_os.starts_with(hosted):
+                return "rt_trap_negative_exponent"
+        "llvm.trap"
+
     me external_declare_line(name: text) -> text:
         """`declare <ret> @name(<params>)` for a callee this module does not
         define. The return type is the one this module ALREADY remembered for
@@ -2429,6 +2437,8 @@ impl MirTextCodegen for MirToLlvm:
                     return "define internal i64 @spl_f64_to_bits(double %value) alwaysinline nounwind memory(none) willreturn {\n  %bits = bitcast double %value to i64\n  ret i64 %bits\n}"
                 if name == "spl_bits_to_f64" and params[0] == "i64" and ret_ty == "double":
                     return "define internal double @spl_bits_to_f64(i64 %bits) alwaysinline nounwind memory(none) willreturn {\n  %value = bitcast i64 %bits to double\n  ret double %value\n}"
+        if name.starts_with("simple.ipow."):
+            return llvm_int_pow_body_v1(name, ret_ty, name.starts_with("simple.ipow.s."), self.int_pow_stop_symbol())
         if name.starts_with("spl_pure_mutex_") and self.builder.size_type == "i64" and self.function_param_types.has(name):
             val body = llvm_pure_mutex_intrinsic_v1(name, ret_ty, self.function_param_types[name])
             if body != "":
@@ -3129,9 +3139,9 @@ impl MirTextCodegen for MirToLlvm:
                 else:
                     self.emit_signed_div_or_rem(dest_name, ty, left_val, right_val, true)
             case Pow:
-                val left_val = self.value_as_type_signed(left_raw, self.get_operand_type(left), ty, bin_unsigned)
-                val right_val = self.value_as_type_signed(right_raw, self.get_operand_type(right), ty, bin_unsigned)
                 if is_float_type(ty):
+                    val left_val = self.value_as_type_signed(left_raw, self.get_operand_type(left), ty, bin_unsigned)
+                    val right_val = self.value_as_type_signed(right_raw, self.get_operand_type(right), ty, bin_unsigned)
                     val fsuffix = if ty == "double": "f64" else: "f32"
                     val pow_name = "llvm.pow.{fsuffix}"
                     self.remember_function_return_type(pow_name, ty)
@@ -3139,8 +3149,22 @@ impl MirTextCodegen for MirToLlvm:
                     self.unknown_func_decls[pow_name] = true
                     self.builder.emit("  {dest_name} = call {ty} @{pow_name}({ty} {left_val}, {ty} {right_val})")
                 else:
-                    val nit = self.native_int()
-                    self.builder.emit("  {dest_name} = call {nit} @__simple_pow({nit} {left_val}, {nit} {right_val})")
+                    # Each operand widens by its own sign: `(-3) ** e` with an
+                    # unsigned `e` keeps its base, and a u8 exponent of 200
+                    # is not negative.
+                    val exp_unsigned = self.get_operand_unsigned(right)
+                    val base_val = self.value_as_type_signed(left_raw, self.get_operand_type(left), ty, self.get_operand_unsigned(left))
+                    val exp_val = self.value_as_type_signed(right_raw, self.get_operand_type(right), "i64", exp_unsigned)
+                    val sign = if exp_unsigned: "u" else: "s"
+                    val pow_name = "simple.ipow.{sign}.{ty}"
+                    self.remember_function_return_type(pow_name, ty)
+                    self.unknown_func_decls[pow_name] = true
+                    if not exp_unsigned:
+                        val stop_name = self.int_pow_stop_symbol()
+                        self.remember_function_return_type(stop_name, "void")
+                        self.remember_function_param_types(stop_name, [])
+                        self.unknown_func_decls[stop_name] = true
+                    self.builder.emit("  {dest_name} = call {ty} @{pow_name}({ty} {base_val}, i64 {exp_val})")
             case BitAnd:
                 val left_val = self.value_as_type_signed(left_raw, self.get_operand_type(left), ty, bin_unsigned)
                 val right_val = self.value_as_type_signed(right_raw, self.get_operand_type(right), ty, bin_unsigned)

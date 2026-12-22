@@ -1,0 +1,150 @@
+# @cover src/compiler/70.backend/backend/_MirToLlvm/core_codegen.spl
+# @cover src/compiler/70.backend/backend/llvm_runtime_declarations.spl
+# @req REQ-SSPEC-UNIT
+"""
+# LLVM lowering of integer `**` defines every symbol it calls
+
+Reproducer and prevention for
+`selfhosted_llvm_int_pow_undeclared_simple_pow_2026-12-22`: the integer arm
+called `@__simple_pow`, which no declaration in the module named. Each example
+lowers source text to a whole LLVM module. The value examples then build and run
+that module with clang and compare with the answers of the seed.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_write, dir_create_all, cwd_process, process_run_timeout}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir_opt.mod.{optimize_module, OptLevel}
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.backend.llvm_capability.{find_clang_portable}
+
+fn ipow_mir(source: text, name: text) -> MirModule:
+    val ast = parse_full_frontend(source, name + ".spl", name, Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(name + ".spl")
+    val hir = hir_lowering.lower_module(ast)
+    expect(hir_lowering.errors.len()).to_equal(0)
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val mir = mir_lowering.lower_module(hir)
+    expect(mir_lowering.errors.len()).to_equal(0)
+    optimize_module(mir, OptLevel.NoOpt)
+
+fn ipow_ir(source: text, name: text, target: CodegenTarget, baremetal: bool) -> text:
+    val mir = ipow_mir(source, name)
+    var llvm = if baremetal: MirToLlvm.create_baremetal(name, target, None) else: MirToLlvm.create(name, target, None)
+    val ir = llvm.translate_module(mir)
+    expect(llvm.codegen_errors.len()).to_equal(0)
+    ir
+
+fn ipow_missing_callees(ir: text) -> [text]:
+    """Names the module calls and neither declares nor defines."""
+    val lines = ir.split("\n")
+    var known: Dict<text, bool> = {}
+    for line in lines:
+        if line.starts_with("declare ") or line.starts_with("define "):
+            val at = line.index_of("@") + 1
+            val rest = line.substring(at, line.byte_len())
+            known[rest.substring(0, rest.index_of("("))] = true
+    var missing: [text] = []
+    for line in lines:
+        val call_at = line.index_of("call ")
+        if call_at >= 0 and line.starts_with("  "):
+            val tail = line.substring(call_at, line.byte_len())
+            val at = tail.index_of("@")
+            if at >= 0:
+                val rest = tail.substring(at + 1, tail.byte_len())
+                val callee = rest.substring(0, rest.index_of("("))
+                if not known.has(callee) and not missing.contains(callee):
+                    missing.push(callee)
+    missing
+
+# One i64 result per case, written by a small LLVM `main` appended to the module.
+fn ipow_run(name: text, cases: [text], calls: [text]) -> (text, text, i64):
+    var source = ""
+    for case_text in cases:
+        source = source + case_text
+    var ir = ipow_ir(source, name, CodegenTarget.Host, false)
+    ir = ir + "\n@ipow_fmt = private constant [6 x i8] c\"%lld\\0A\\00\"\n"
+    ir = ir + "declare i32 @printf(ptr, ...)\n"
+    # The hosted runtime reports and exits 1; this stand-in keeps only the exit.
+    ir = ir.replace("declare void @rt_trap_negative_exponent()", "declare void @exit(i32)\ndefine void @rt_trap_negative_exponent() {\n  call void @exit(i32 1)\n  ret void\n}")
+    ir = ir + "define i32 @main() {\n"
+    var i = 0
+    for call_text in calls:
+        ir = ir + "  %r{i} = call i64 @{name}.{call_text}\n  %p{i} = call i32 (ptr, ...) @printf(ptr @ipow_fmt, i64 %r{i})\n"
+        i = i + 1
+    ir = ir + "  ret i32 0\n}\n"
+    val dir = cwd_process() + "/build/test/llvm_int_pow_local_body"
+    expect(dir_create_all(dir)).to_equal(true)
+    val ll = dir + "/" + name + ".ll"
+    val exe = dir + "/" + name + ".exe"
+    expect(file_write(ll, ir)).to_equal(true)
+    val clang = find_clang_portable()
+    expect(clang == "").to_equal(false)
+    val (_, cerr, crc) = process_run_timeout(clang, ["-O1", "-Wno-override-module", ll, "-o", exe], 120000)
+    if crc != 0:
+        return ("clang: " + cerr, cerr, crc as i64)
+    val (out, err, rc) = process_run_timeout(exe, [], 60000)
+    (out, err, rc as i64)
+
+val IPOW_I64 = "pub fn pow_i64(b: i64, e: i64) -> i64:\n    b ** e\n"
+
+describe "LLVM lowering of integer power":
+    it "calls no undeclared symbol for i64 and u8":
+        step("the bug document's two programs")
+        val source = IPOW_I64 + "pub fn pow_u8(b: u8, e: u8) -> u8:\n    b ** e\n"
+        val ir = ipow_ir(source, "ipow_decl", CodegenTarget.X86_64, false)
+        expect(ir).to_contain("pow")
+        expect(ipow_missing_callees(ir)).to_equal([])
+
+    it "needs no runtime symbol on targets without a hosted runtime":
+        for target in [CodegenTarget.Riscv64, CodegenTarget.Riscv32, CodegenTarget.AArch64]:
+            val ir = ipow_ir(IPOW_I64, "ipow_bare", target, true)
+            expect(ipow_missing_callees(ir)).to_equal([])
+            expect(ir.contains("__simple_pow")).to_equal(false)
+            expect(ir.contains("rt_trap_negative_exponent")).to_equal(false)
+            expect(ir).to_contain("llvm.trap")
+
+    it "computes i64 powers and wraps modulo 2^64":
+        val (out, _, rc) = ipow_run("ipow_wide", [IPOW_I64], [
+            "pow_i64(i64 0, i64 0)", "pow_i64(i64 0, i64 5)", "pow_i64(i64 7, i64 0)",
+            "pow_i64(i64 -7, i64 2)", "pow_i64(i64 -3, i64 3)", "pow_i64(i64 2, i64 62)",
+            "pow_i64(i64 2, i64 64)", "pow_i64(i64 3, i64 41)", "pow_i64(i64 -3, i64 41)"
+        ])
+        expect(rc).to_equal(0)
+        expect(out).to_equal("1\n0\n1\n49\n-27\n4611686018427387904\n0\n-420491770248316829\n420491770248316829\n")
+
+    it "wraps narrow powers at the declared width":
+        val narrow = [
+            "fn pu8(b: u8, e: u8) -> u8:\n    b ** e\n",
+            "fn pu16(b: u16, e: u16) -> u16:\n    b ** e\n",
+            "fn pu32(b: u32, e: u32) -> u32:\n    b ** e\n",
+            "fn pi32(b: i32, e: i32) -> i32:\n    b ** e\n",
+            "pub fn w1() -> i64:\n    pu8(2, 8) as i64\n",
+            "pub fn w2() -> i64:\n    pu8(3, 5) as i64\n",
+            "pub fn w3() -> i64:\n    pu16(256, 2) as i64\n",
+            "pub fn w4() -> i64:\n    pu32(65536, 2) as i64\n",
+            "pub fn w5() -> i64:\n    pi32(46341, 2) as i64\n",
+            "pub fn w6() -> i64:\n    pi32(-3, 3) as i64\n",
+            "pub fn w7() -> i64:\n    val a: u8 = 2\n    val b: u8 = 8\n    val c = a ** b\n    c as i64\n"
+        ]
+        val (out, _, rc) = ipow_run("ipow_narrow", narrow, ["w1()", "w2()", "w3()", "w4()", "w5()", "w6()", "w7()"])
+        expect(rc).to_equal(0)
+        expect(out).to_equal("0\n243\n0\n0\n-2147479015\n-27\n0\n")
+
+    it "reads an unsigned exponent above the signed range as positive":
+        val source = "fn pu8(b: u8, e: u8) -> u8:\n    b ** e\npub fn big() -> i64:\n    pu8(3, 200) as i64\n"
+        val (out, _, rc) = ipow_run("ipow_unsigned", [source], ["big()"])
+        expect(rc).to_equal(0)
+        expect(out).to_equal("161\n")
+
+    it "stops on a negative exponent like the interpreter":
+        val (out, _, rc) = ipow_run("ipow_negative", [IPOW_I64], ["pow_i64(i64 2, i64 -1)"])
+        expect(rc).to_equal(1)
+        expect(out).to_equal("")

@@ -1,6 +1,6 @@
 # Self-hosted LLVM native build of integer `**` fails: `@__simple_pow` is never declared
 
-**Status:** OPEN (P2)
+**Status:** VERIFICATION PENDING (P2): fixed in source 2026-12-22, not yet run on a rebuilt Stage 2
 **Date:** 2026-12-22
 
 ## Symptom
@@ -31,3 +31,26 @@ Stage 2 sha256 `96b20877db57c5a96084907d8a8d8fc883313f2768f7d812bd3c139cbb646d34
 ## Not the same as
 
 `BUG-INT-POW-NARROW-WIDTH-NO-WRAP-20261209` concerns the Rust seed's backends. `llvm_power_declaration_workaround_2026-10-14.md` describes the same missing declaration in an older producer; it has no database row.
+
+## Root cause (2026-12-22)
+
+The integer arm emitted a call to a symbol that nothing in the module declared. The preamble in `llvm_backend.spl` (`generate_runtime_declarations`) has the declaration, but the translator does not use that preamble.
+
+Declaring it would not have been enough:
+
+- `__simple_pow` is defined only in the hosted C runtime (`runtime_core_intrinsics.c`, `runtime.c`). The Rust runtime, `simple_core`, bare-metal, SimpleOS and wasm images do not define it.
+- It answers 0 for a negative exponent. The seed and both interpreters stop with `negative exponent not supported for integers`, exit 1.
+- The call used the native word type for the result, whatever the declared width.
+
+## Fix
+
+- The LLVM module now carries its own power body, `simple.ipow.<s|u>.<type>`, so no target needs a runtime symbol for it. It squares at the declared width with plain `mul`, so overflow wraps; `x ** 0` is 1, including `0 ** 0`.
+- A negative exponent calls `rt_trap_negative_exponent` on hosted systems and executes a trap instruction elsewhere. An unsigned exponent is never negative.
+- `val c = a ** b` on two locals of the same `u8`, `u16` or `u32` type now has that type in MIR, as `+ - *` already had.
+- `simple_core` gained `rt_trap_negative_exponent`, which only the C and Rust runtimes had.
+
+Spec: `test/01_unit/compiler/backend/llvm_int_pow_local_body_spec.spl`, 0 of 6 pass before, 6 of 6 after. It lowers source to a whole LLVM module, then builds and runs that module with clang 23 on aarch64 Linux. Evidence is P1-seed: the Rust seed ran the compiler's `.spl` sources. No self-hosted `native-build` has run.
+
+An `i32` local without a type annotation is still computed as `i64`, for `**` as for `+ - *`. That is older than this bug and is not changed here.
+
+Still open: `selfhosted_int_pow_negative_exponent_answers_zero_2026-12-22.md` and `llvm_function_operators_call_missing_runtime_2026-12-22.md`.
