@@ -15,6 +15,9 @@
 #   2130706433 or 0x7f.1, and non-ASCII names (use the punycode form).
 #
 # List entries match by host, whatever their case, trailing dot or IPv6 spelling.
+# An entry is a plain host: no scheme, port, path, wildcard or blank. A malformed
+# blocked_hosts entry would protect nothing, so validate() refuses every URL and
+# names the entry. A malformed allowed_hosts entry allows nothing.
 
 use std.common.net.addr.{Ipv4Addr, Ipv6Addr}
 
@@ -55,6 +58,10 @@ class UrlValidator:
             expect(v.validate("javascript:alert(1)").is_err()).to_equal(true)
             expect(v.validate("http://127.0.0.1/admin").is_err()).to_equal(true)
         """
+        for entry in self.blocked_hosts:
+            if not _host_is_unambiguous(_entry_host(entry)):
+                return Err("invalid blocked_hosts entry: '{entry}'")
+
         val trimmed = url.trim()
         if trimmed == "":
             return Err("empty URL")
@@ -161,6 +168,12 @@ fn _bare_host(host: text) -> text:
         return lower.slice(1, lower.byte_len() - 1)
     if lower.ends_with("."): lower.slice(0, lower.byte_len() - 1) else: lower
 
+# A list entry in the form a URL gives its host: IPv6 in brackets.
+fn _entry_host(entry: text) -> text:
+    if entry.contains(":") and not entry.starts_with("["):
+        return "[" + entry + "]"
+    if entry.starts_with("["): entry else: _bare_host(entry)
+
 # One spelling per host, so that equal hosts compare equal.
 fn _host_key(host: text) -> text:
     val bare = _bare_host(host)
@@ -202,12 +215,11 @@ fn _is_public_ipv6(v6: Ipv6Addr) -> bool:
 # in the WHATWG URL rules, a last label that is a decimal, octal or hex number
 # makes the host an IPv4 address; only the plain dotted form is accepted here.
 fn _host_is_unambiguous(host: text) -> bool:
-    for i in 0..host.byte_len():
-        val b = host.byte_at(i) as i64
-        if b <= 32 or b >= 127:
-            return false
     if host.starts_with("["):
-        return Ipv6Addr.parse(_bare_host(host)).is_ok()
+        return host.ends_with("]") and Ipv6Addr.parse(_bare_host(host)).is_ok()
+    for c in host.chars():
+        if not "abcdefghijklmnopqrstuvwxyz0123456789-_.".contains("{c}"):
+            return false
     val labels = host.split(".")
     if labels.contains(""):
         return false

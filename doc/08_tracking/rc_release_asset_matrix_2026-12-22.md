@@ -17,7 +17,7 @@ Windows-awaiting todo row remains blocked on publication of a Windows RC asset.
    compiler candidates: `rc-1.0.0-rc.78` only; tools candidates: **none**.
 4. `sh scripts/release/deploy-gh-rc-local.shs --dry-run` on this host:
    `PLATFORM=windows-x86_64-msvc TRIPLE=x86_64-pc-windows-msvc`.
-5. Scratch deploy (NOT the repo `bin/`): `sh scripts/release/deploy-gh-rc-local.shs --root /d/dev/simple/.claude/tmp/rc-deploy`
+5. Scratch deploy (NOT the repo `bin/`): `sh scripts/release/deploy-gh-rc-local.shs --root .claude/tmp/rc-deploy`
    — failed closed as designed. Full result:
 
 ```
@@ -88,6 +88,6 @@ All five probed rows keep their current status; each received a
 
 - `gh release list --repo ormastes/simple --limit 100` → 1 release (`rc-1.0.0-rc.78`).
 - `gh release view rc-1.0.0-rc.78 --json assets` → asset table above (verbatim names/sizes).
-- Downloaded `.sha256` sidecars to scratch `/d/dev/simple/.claude/tmp/rc-deploy/` and recorded hashes above; scratch deploy receipt
+- Downloaded `.sha256` sidecars to scratch `.claude/tmp/rc-deploy/` and recorded hashes above; scratch deploy receipt
   `GH_RC_DEPLOY.sdn` written by the failed-closed deploy (all three binaries `missing`).
 - No binary was deployed anywhere; repo `bin/` untouched by this probe.
