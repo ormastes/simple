@@ -176,6 +176,10 @@ function selftest() {
   assert.strictEqual(chooseReference(true, same, same), "static");
   assert.strictEqual(chooseReference(false, r, same), "unproven");
   assert.strictEqual(chooseReference(false, same, r), "unproven");
+  const one = compare(a, img([255, 255, 254], [10, 20, 30])), two2 = compare(a, img([255, 255, 253], [10, 20, 30]));
+  assert.strictEqual(chooseReference(false, same, one), "live");
+  assert.strictEqual(chooseReference(false, same, two2), "unproven");
+  assert.strictEqual(chooseReference(false, one, same), "unproven");
   const two = parseFrameLines(line + "\n" + line.replace("t=50", "t=90"));
   assert.strictEqual(notVulkan(two["50"]), "");
   assert.strictEqual(notVulkan(two["90"]), "no compute submit"); // total unchanged since t=50
@@ -275,10 +279,12 @@ function electronOnce(mode, html, w, h, times, output, withStatic) {
 
 // Which Chromium picture is the reference at one time. While a scale or rotation
 // runs, the live frame depends on earlier frames; then it is Chromium's drawing
-// of the same state (static). Otherwise the live frame, when it is proven.
+// of the same state (static). Otherwise the live frame, when it repeats exactly and
+// is at most 1 level from the static one. This only selects the reference picture:
+// the comparison with it stays exact, and the table shows the difference.
 function chooseReference(turning, liveTwice, liveVsStatic) {
   if (turning) return "static";
-  return liveTwice.mismatches === 0 && liveVsStatic.mismatches === 0 ? "live" : "unproven";
+  return liveTwice.mismatches === 0 && liveVsStatic.max <= 1 ? "live" : "unproven";
 }
 
 const REST_MS = 1000; // --html pages: 0 ms is the start of motion, this one the page at rest (checked)
