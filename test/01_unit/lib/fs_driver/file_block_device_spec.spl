@@ -1,14 +1,15 @@
-# @tag:in-development
-# Tracks: doc/08_tracking/bug/lib_specs_import_133_modules_that_do_not_exist_2026-08-04.md — missing std.fs_driver.file_block_device; set aside from src/lib by fcbec1c3b62/e9da588ee61 (2026-08-30 share-history merge rollback; work kept in the merge commits + wtsync/* branches, re-merge pending)
 use std.spipe.*
+use std.io_runtime.{getpid}
 use std.fs_driver.file_block_device.{FileBlockDevice}
 use std.fs_driver.block_device.{BlockDevice}
 use std.io.file.{File}
+use std.fs_driver.block_device_owner.{fs_block_device_owner_set, fs_block_device_owner_read, fs_block_device_owner_write, fs_block_device_owner_flush}
 use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.package_sffi.{create_symlink}
 
 val TMP_ROOT: text = get_temp_dir().replace("\\", "/")
 
-val FILE_BLOCK_DEVICE_SPEC_PATH = "{TMP_ROOT}/simple_file_block_device_spec.img"
+val FILE_BLOCK_DEVICE_SPEC_PATH = "{TMP_ROOT}/simple_file_block_device_spec_{getpid()}.img"
 
 fn filled_sector(size: i64, value: u8) -> [u8]:
     var bytes: [u8] = []
@@ -58,3 +59,111 @@ describe "FileBlockDevice":
     it "rejects invalid and overflowing image geometry":
         expect(FileBlockDevice.create(FILE_BLOCK_DEVICE_SPEC_PATH, 1u64, 0u32).is_err()).to_equal(true)
         expect(FileBlockDevice.create(FILE_BLOCK_DEVICE_SPEC_PATH, 9223372036854775807u64, 512u32).is_err()).to_equal(true)
+
+    it "refuses sectors at and past the end, up to the largest number":
+        val _ = File.delete(FILE_BLOCK_DEVICE_SPEC_PATH)
+        var device = FileBlockDevice.create(FILE_BLOCK_DEVICE_SPEC_PATH, 2u64, 512u32).unwrap()
+        # lba * 512 wraps to 0 for 2^55 and 2^63.
+        for lba in [2u64, 36028797018963968u64, 9223372036854775808u64, 18446744073709551615u64]:
+            expect(device.read_sector(lba).is_err()).to_equal(true)
+            expect(device.write_sector(lba, filled_sector(512, 1u8)).is_err()).to_equal(true)
+        expect(device.has_unflushed_writes()).to_equal(false)
+        expect(device.close().unwrap()).to_equal(true)
+        expect(File.read_bytes(FILE_BLOCK_DEVICE_SPEC_PATH).unwrap()).to_equal(filled_sector(1024, 0u8))
+        val _ = File.delete(FILE_BLOCK_DEVICE_SPEC_PATH)
+
+    it "changes only the written sector":
+        val _ = File.delete(FILE_BLOCK_DEVICE_SPEC_PATH)
+        val _ = File.write_bytes(FILE_BLOCK_DEVICE_SPEC_PATH, filled_sector(1536, 0x11u8))
+        var device = FileBlockDevice.open(FILE_BLOCK_DEVICE_SPEC_PATH, 512u32).unwrap()
+        expect(device.write_sector(1u64, filled_sector(512, 0x22u8)).unwrap()).to_equal(true)
+        expect(device.flush_and_close().unwrap()).to_equal(true)
+        val expected = filled_sector(512, 0x11u8) + filled_sector(512, 0x22u8) + filled_sector(512, 0x11u8)
+        expect(File.read_bytes(FILE_BLOCK_DEVICE_SPEC_PATH).unwrap()).to_equal(expected)
+        val _ = File.delete(FILE_BLOCK_DEVICE_SPEC_PATH)
+
+    it "opens only a regular file of whole sectors, and never creates one":
+        val _ = File.delete(FILE_BLOCK_DEVICE_SPEC_PATH)
+        expect(FileBlockDevice.open(FILE_BLOCK_DEVICE_SPEC_PATH, 512u32).is_err()).to_equal(true)
+        expect(FileBlockDevice.open_read_only(FILE_BLOCK_DEVICE_SPEC_PATH, 512u32).is_err()).to_equal(true)
+        expect(File.exists(FILE_BLOCK_DEVICE_SPEC_PATH)).to_equal(false)
+        for size in [0, 1, 511, 513, 1023]:
+            val _ = File.write_bytes(FILE_BLOCK_DEVICE_SPEC_PATH, filled_sector(size, 1u8))
+            expect(FileBlockDevice.open(FILE_BLOCK_DEVICE_SPEC_PATH, 512u32).is_err()).to_equal(true)
+        expect(FileBlockDevice.open(FILE_BLOCK_DEVICE_SPEC_PATH, 0u32).is_err()).to_equal(true)
+        expect(FileBlockDevice.open_read_only(TMP_ROOT, 512u32).is_err()).to_equal(true)
+        val _ = File.delete(FILE_BLOCK_DEVICE_SPEC_PATH)
+
+    it "does not overwrite an existing file on create":
+        val _ = File.delete(FILE_BLOCK_DEVICE_SPEC_PATH)
+        val _ = File.write_bytes(FILE_BLOCK_DEVICE_SPEC_PATH, filled_sector(700, 9u8))
+        expect(FileBlockDevice.create(FILE_BLOCK_DEVICE_SPEC_PATH, 2u64, 512u32).is_err()).to_equal(true)
+        expect(File.read_bytes(FILE_BLOCK_DEVICE_SPEC_PATH).unwrap()).to_equal(filled_sector(700, 9u8))
+        val _ = File.delete(FILE_BLOCK_DEVICE_SPEC_PATH)
+
+    it "reads but does not write in read-only mode":
+        val _ = File.delete(FILE_BLOCK_DEVICE_SPEC_PATH)
+        val _ = File.write_bytes(FILE_BLOCK_DEVICE_SPEC_PATH, filled_sector(1024, 5u8))
+        var device = FileBlockDevice.open_read_only(FILE_BLOCK_DEVICE_SPEC_PATH, 512u32).unwrap()
+        expect(device.read_sector(1u64).unwrap()).to_equal(filled_sector(512, 5u8))
+        expect(device.write_sector(1u64, filled_sector(512, 6u8)).unwrap_err()).to_contain("read-only")
+        expect(device.flush().unwrap()).to_equal(true)
+        expect(device.close().unwrap()).to_equal(true)
+        expect(File.read_bytes(FILE_BLOCK_DEVICE_SPEC_PATH).unwrap()).to_equal(filled_sector(1024, 5u8))
+        val _ = File.delete(FILE_BLOCK_DEVICE_SPEC_PATH)
+
+    it "reports a file that shrank instead of reading short or growing it":
+        val _ = File.delete(FILE_BLOCK_DEVICE_SPEC_PATH)
+        var device = FileBlockDevice.create(FILE_BLOCK_DEVICE_SPEC_PATH, 2u64, 512u32).unwrap()
+        # Truncates the same file, then leaves 700 bytes in it.
+        val _ = File.write_bytes(FILE_BLOCK_DEVICE_SPEC_PATH, filled_sector(700, 1u8))
+        expect(device.read_sector(1u64).unwrap_err()).to_contain("changed size")
+        expect(device.write_sector(1u64, filled_sector(512, 2u8)).unwrap_err()).to_contain("changed size")
+        expect(device.close().unwrap()).to_equal(true)
+        expect(File.read_bytes(FILE_BLOCK_DEVICE_SPEC_PATH).unwrap().len()).to_equal(700)
+        val _ = File.delete(FILE_BLOCK_DEVICE_SPEC_PATH)
+
+    it "reports failed writes and flushes, and use after close":
+        val _ = File.delete(FILE_BLOCK_DEVICE_SPEC_PATH)
+        val _ = File.write_bytes(FILE_BLOCK_DEVICE_SPEC_PATH, filled_sector(512, 1u8))
+        # A descriptor without write access makes the system calls themselves fail.
+        var device = FileBlockDevice.open_read_only(FILE_BLOCK_DEVICE_SPEC_PATH, 512u32).unwrap()
+        device._writable = true
+        expect(device.write_sector(0u64, filled_sector(512, 2u8)).unwrap_err()).to_contain("write_all failed")
+        expect(device.has_unflushed_writes()).to_equal(true)
+        expect(device.close().unwrap_err()).to_contain("unflushed")
+        device._sync_failed = true
+        expect(device.flush().unwrap_err()).to_contain("earlier flush failed")
+        expect(device.close().unwrap_err()).to_contain("may be lost")
+        expect(device.is_open()).to_equal(false)
+        expect(device.read_sector(0u64).is_err()).to_equal(true)
+        expect(device.flush().is_err()).to_equal(true)
+        val _ = File.delete(FILE_BLOCK_DEVICE_SPEC_PATH)
+
+    it "serves the filesystem device owner through the trait":
+        val _ = File.delete(FILE_BLOCK_DEVICE_SPEC_PATH)
+        var device = FileBlockDevice.create(FILE_BLOCK_DEVICE_SPEC_PATH, 2u64, 512u32).unwrap()
+        fs_block_device_owner_set(device)
+        expect(fs_block_device_owner_write(1u64, filled_sector(512, 7u8)).unwrap()).to_equal(true)
+        expect(fs_block_device_owner_flush().unwrap()).to_equal(true)
+        expect(fs_block_device_owner_read(1u64).unwrap()).to_equal(filled_sector(512, 7u8))
+        expect(device.has_unflushed_writes()).to_equal(false)
+        expect(device.close().unwrap()).to_equal(true)
+        val _ = File.delete(FILE_BLOCK_DEVICE_SPEC_PATH)
+
+    it "never follows a symbolic link":
+        val target = "{FILE_BLOCK_DEVICE_SPEC_PATH}.target"
+        val link = "{FILE_BLOCK_DEVICE_SPEC_PATH}.link"
+        val _ = File.delete(target)
+        val _ = File.delete(link)
+        expect(create_symlink(target, link)).to_equal(true)
+        # The link dangles: create must not make the target.
+        expect(FileBlockDevice.create(link, 1u64, 512u32).is_err()).to_equal(true)
+        expect(File.exists(target)).to_equal(false)
+        val _ = File.write_bytes(target, filled_sector(512, 3u8))
+        expect(FileBlockDevice.create(link, 1u64, 512u32).is_err()).to_equal(true)
+        expect(FileBlockDevice.open(link, 512u32).is_err()).to_equal(true)
+        expect(FileBlockDevice.open_read_only(link, 512u32).is_err()).to_equal(true)
+        expect(File.read_bytes(target).unwrap()).to_equal(filled_sector(512, 3u8))
+        val _ = File.delete(link)
+        val _ = File.delete(target)
