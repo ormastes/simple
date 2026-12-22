@@ -1,0 +1,59 @@
+"""
+## Purpose and audience
+Purpose: Pin that the FIRST run staged by a fresh `FontRenderer` publishes its
+atlas. The atlas buffer is allocated by the first cell inserted, and an LCD or
+gray run defers its cells until after `_stage_batch` recorded whether the atlas
+was empty. The stale answer made Engine2D draw the run from an empty atlas and
+refuse it as "transparent-atlas": the first browser window title of the
+SimpleOS desktop.
+Bug: simpleos_x86_64_desktop_no_text_array_runtime_2026-12-22
+Audience: text-layout / Engine2D font maintainers.
+"""
+
+"""
+Traceability: REQ-TEXT-LAYOUT-FIRST-RUN-ATLAS-001 — a staged run whose cells are in the atlas hands that atlas to its consumer, whichever pass inserted the cells.
+"""
+# @tag: unit, text_layout, font, engine2d
+# @cover src/lib/nogc_sync_mut/text_layout/font_renderer.spl 1%
+use std.spec.*
+use std.nogc_sync_mut.text_layout.font_renderer.{FontRenderer, font_render_config_default_for_size}
+
+val SANS = "assets/fonts/google-fonts/ofl/nunito/Nunito[wght].ttf"
+val MONO = "assets/fonts/google-fonts/ofl/notosansmono/NotoSansMono[wdth,wght].ttf"
+val BLACK = 0xff000000u32
+
+fn lcd_renderer() -> FontRenderer:
+    var r = FontRenderer.new()
+    assert_true(r.try_load_runtime_ttf(SANS))
+    r.set_lcd_text(true)
+    r
+
+fn stage(r: FontRenderer, content: text, size: i32):
+    val adv = r.measure_text_advances(content, size)
+    r.stage_text_with_advances_configured(content, adv, BLACK, font_render_config_default_for_size(size))
+
+fn atlas_reaches_consumer(r: FontRenderer) -> bool:
+    r.staged_quads.len() > 0 and r.receipt_staged_atlas_has_alpha() and r.staged_batch().atlas.pixels.len() > 0
+
+describe "the first run staged on a fresh atlas":
+    it "publishes the atlas of an LCD-size run":
+        var r = lcd_renderer()
+        stage(r, "Simple Web Browser", 12)
+        expect(atlas_reaches_consumer(r)).to_equal(true)
+
+    it "publishes the atlas of a gray run above the LCD cutoff":
+        var r = lcd_renderer()
+        stage(r, "Simple Web Browser", 32)
+        expect(atlas_reaches_consumer(r)).to_equal(true)
+
+    it "publishes the fresh atlas a face switch starts":
+        var r = lcd_renderer()
+        stage(r, "warm", 32)
+        assert_true(r.try_load_runtime_ttf(MONO))
+        stage(r, "Simple Web Browser", 32)
+        expect(atlas_reaches_consumer(r)).to_equal(true)
+
+    it "still reports an empty atlas for a run without cells":
+        var r = lcd_renderer()
+        stage(r, "", 32)
+        expect(r.receipt_staged_atlas_nonempty()).to_equal(false)
