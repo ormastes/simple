@@ -2134,6 +2134,12 @@ static only, with no refcount and no struct header:
 - Still open: `/ %` and ordering of two u64 on the HIR interpreter are signed.
 - Bug: `selfhosted_u64_shift_right_sign_fills_2026-12-22`. Spec: `test/01_unit/compiler/mir/u64_shift_right_unsigned_spec.spl`.
 
+### `~` and `-` keep the operand's type (2026-12-22)
+
+- HIR types `-x` and `~x` with the type of a narrow operand, signed or unsigned, and with `u64` for a `u64`; the interpreter wraps, and native code already lowered at the operand's type. `~0u32` is 4294967295 on both self-hosted lanes.
+- The Rust seed differs (-1) and its two lanes disagree with each other on a following shift, so it is not the reference here.
+- Bug: `selfhosted_unsigned_bitnot_lanes_disagree_2026-12-22`. Spec: `test/01_unit/compiler/mir/unsigned_bitnot_width_spec.spl`.
+
 ### Named nested functions that call themselves (2026-12-22)
 
 - `fn NAME(...)` in statement position is `val NAME = <lambda>` with `Stmt.binds_named_fn`; HIR defines NAME before the body, so the body reads the binding's own symbol. Ask `hir_local_fn_calls_itself(symbol, init)`; do not infer it from names.
