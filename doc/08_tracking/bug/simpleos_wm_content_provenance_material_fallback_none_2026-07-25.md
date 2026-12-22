@@ -1,7 +1,7 @@
 # SimpleOS-WM cell: frame renders correctly but is rejected — `material_fallback_kind=none`, empty material digest
 
 - **ID:** simpleos_wm_content_provenance_material_fallback_none_2026-07-25
-- **Status:** OPEN — x86_64 boot-runtime causes fixed in source 2026-12-22; not yet confirmed by a clean boot (see the 2026-12-22 section)
+- **Status:** OPEN — x86_64 boot-runtime changes committed 2026-12-22, unproven in the guest (see the 2026-12-22 section)
 - **Severity:** medium — blocks the `SimpleOS-WM × QEMU` showcase-matrix cell at
   the *render-provenance* stage, which is the stage after disk staging (now
   passing)
@@ -341,7 +341,7 @@ boot are not evidence of a lost material. They come from
 IR is still being built and always passes an executed count of 0. The heap ran
 out before any verdict on the windows was logged.
 
-### Fix (source only so far)
+### Changes committed, unproven in the guest
 
 - The functions in the table are implemented; `rt_value_float` came with PR
   #19562.
@@ -350,8 +350,32 @@ out before any verdict on the windows was logged.
 - `rt_array_free` releases the array; the glass filter reads only its box plus
   the blur margin on backends with a native region read.
 
-Not shown yet: a boot of a rebuilt kernel with no degraded windows, or that the
-4K frame now fits the heap.
+No kernel with these changes has been booted. Not shown: windows without
+degradation, a 4K frame that fits the heap, or visible window text.
+
+`rt_array_free` was a no-op in every earlier kernel, so a wrong release in Simple
+code was harmless there and now is not. It is shallow and trusts its caller: it
+has no reference count and no registry of live arrays, which the hosted runtime
+checks. The host test covers reuse after release, a grown (out-of-line) buffer,
+an immediate second release, nil, a string and a surviving neighbour. It does not
+cover borrowed or shared arrays, use after release, or a second release after the
+block has been reused, which would free the new owner's array.
+
+The sampled window assumes the filter's blur limit of 4 px. It must follow that
+limit if it is raised.
+
+### The six boots (limit reached)
+
+All used a debugger to change or trace the guest; none is a clean proof.
+
+| boot | purpose | result |
+|---|---|---|
+| 1 | trace the CSS rule filter | 26 rules in, 3 out |
+| 2 | inject dict, integer parsing, scanout height | scanout header 3840x2160; windows degraded |
+| 3 | trace `var()` resolution | never called |
+| 4 | also inject text search | all 2160 rows painted; `var()` resolved; colours `0xFF000000`; 3 windows degraded, none visible |
+| 5 | PR #19562 kernel plus all candidates of that time | material ready for 3 windows; heap exhausted before the first frame |
+| 6 | move the heap in guest memory | failed setup: NVMe bring-up faulted; no result |
 
 Regression tests: `test/01_unit/os/x86_64_boot_runtime_contract_test.shs` runs the
 production boot runtime on a Linux host;
