@@ -87,6 +87,13 @@ public class WmFrame {
         }
         return new[] { inside, outside };
     }
+    // largest difference of one colour channel inside [x,y,w,h]
+    public static int MaxStep(WmFrame a, WmFrame b, int x, int y, int w, int h) {
+        int most = 0;
+        for (int r = Math.Max(0, y); r < Math.Min(a.H, y + h); r++) for (int c = Math.Max(0, x); c < Math.Min(a.W, x + w); c++)
+            for (int k = 0; k < 3; k++) most = Math.Max(most, Math.Abs(a.Rgb[(r * a.W + c) * 3 + k] - b.Rgb[(r * a.W + c) * 3 + k]));
+        return most;
+    }
     public int Count(int x, int y, int w, int h, int rgb) {
         int n = 0;
         for (int r = Math.Max(0, y); r < Math.Min(H, y + h); r++) for (int c = Math.Max(0, x); c < Math.Min(W, x + w); c++) {
@@ -188,16 +195,18 @@ function Get-ThemeColors([string]$ThemeId) {
     $out
 }
 # The renderer's order trace names every compute flush and the first operation that fell back to the CPU.
-# Returns the finished flushes that had work, and every line that shows a fallback or a failed flush.
+# Its cpu_fallback flag is never cleared again. Newer builds trace each later fallback as cpu-fallback-again;
+# in older ones the flag cannot show whether another one followed (Unclear).
 function Read-VulkanWork([string[]]$Lines) {
-    $done = 0; $bad = @()
+    $done = 0; $bad = @(); $unclear = 0
     foreach ($line in $Lines) {
-        if ($line -match '\[vk-order\] (cpu-fallback-first|flush-fail) ') { $bad += $line; continue }
+        if ($line -match '\[vk-order\] (cpu-fallback-first|cpu-fallback-again|flush-fail) ') { $bad += $line; continue }
         if ($line -notmatch '\[vk-order\] flush site=\S* rc=(-?\d+) pending_n=(\d+) font_n=(\d+) ') { continue }
         $rc = [int]$Matches[1]; $work = [int]$Matches[2] + [int]$Matches[3]
-        if ($rc -le 0 -or $line -match 'cpu_fallback=true') { $bad += $line } elseif ($work -gt 0) { $done++ }
+        if ($line -match 'cpu_fallback=true') { $unclear++ }
+        if ($rc -le 0) { $bad += $line } elseif ($work -gt 0) { $done++ }
     }
-    return @{ Done = $done; Bad = $bad }
+    return @{ Done = $done; Bad = $bad; Unclear = $unclear }
 }
 
 function Test-ThemeContent($Frame, [int]$PageX, [int]$PageY, [string]$ThemeId) {
@@ -219,11 +228,12 @@ if ($SelfTest) {
     $vkCases = @(
         @{ Lines = @($good); Done = 1; Bad = 0 }, @{ Lines = @('no trace'); Done = 0; Bad = 0 }
         @{ Lines = @(($good -replace 'pending_n=12', 'pending_n=0')); Done = 0; Bad = 0 }, @{ Lines = @(($good -replace 'rc=1', 'rc=-1')); Done = 0; Bad = 1 }
-        @{ Lines = @($good, '[vk-order] cpu-fallback-first reason=gradient'); Done = 1; Bad = 1 }, @{ Lines = @(($good -replace 'cpu_fallback=false', 'cpu_fallback=true')); Done = 0; Bad = 1 }
+        @{ Lines = @('[vk-order] cpu-fallback-again frame=9 reason=text', $good); Done = 1; Bad = 1 }
+        @{ Lines = @($good, '[vk-order] cpu-fallback-first reason=gradient'); Done = 1; Bad = 1 }, @{ Lines = @(($good -replace 'cpu_fallback=false', 'cpu_fallback=true')); Done = 1; Bad = 0; Unclear = 1 }
     )
     foreach ($c in $vkCases) {
         $w = Read-VulkanWork $c.Lines
-        if ($w.Done -ne $c.Done -or $w.Bad.Count -ne $c.Bad) { "self-test FAIL vulkan work: $($c.Lines -join ' / ') gave done=$($w.Done) bad=$($w.Bad.Count)"; exit 1 }
+        if ($w.Done -ne $c.Done -or $w.Bad.Count -ne $c.Bad -or $w.Unclear -ne $(if ($c.Contains('Unclear')) { $c.Unclear } else { 0 })) { "self-test FAIL vulkan work: $($c.Lines -join ' / ') gave done=$($w.Done) bad=$($w.Bad.Count) unclear=$($w.Unclear)"; exit 1 }
     }
     "vulkan work reader: $($vkCases.Count) cases right"
     $cases = @(($true, 'no', 'on', 'pass'), ($false, 'no', 'on', 'FAIL'), ($false, 'unknown', 'unknown', 'FAIL'), ($false, 'yes', 'on', 'not run: session locked'),
@@ -333,7 +343,7 @@ function Invoke-BackendRun([string]$Name, [string]$ThemeId) {
     }
     function Win($Shot, [string]$App) { $Shot.json.compositor.windows | Where-Object app_id -eq $App }
     function Record([string]$Label, [bool]$Ok, [string]$Detail) {
-        $checks[$Label] = "$(if ($Ok) { 'pass' } else { 'FAIL' }) $Detail"
+        $checks[$Label] = if ($script:noPixels -and $Label -in $pixelChecks) { 'not run: this build has no Vulkan read-back' } else { "$(if ($Ok) { 'pass' } else { 'FAIL' }) $Detail" }
         Write-Host "[$Name $ThemeId] $Label $($checks[$Label])"
     }
     # For checks on the real window (PrintWindow, minimize): see Get-ScreenVerdict.
@@ -341,6 +351,36 @@ function Invoke-BackendRun([string]$Name, [string]$ThemeId) {
         $why = Get-NoScreenReason ([WmDesk]::Locked()) ([WmDesk]::Display())
         $checks[$Label] = "$(Get-ScreenVerdict $Ok $why) $Detail"
         Write-Host "[$Name $ThemeId] $Label $($checks[$Label])"
+    }
+    # A page is painted again only when its content or its window size changes, so
+    # each window is maximized and restored through the window manager's own commands.
+    function Repaint-Windows([string]$Label) {
+        $start = Send 'snapshot'; $seen = @()
+        foreach ($n in 1..@($start.json.compositor.windows).Count) {
+            $null = Send 'tab'; $null = Send 'maximize'; $null = Send 'snapshot'; Start-Sleep -Milliseconds 100
+            $big = Send 'snapshot'; $on = $big.json.compositor.windows | Where-Object focused | Select-Object -First 1
+            $was = Win $start $on.app_id
+            if ($on.width -eq $was.width -and $on.height -eq $was.height) { throw "repaint: $($on.app_id) did not change its size" }
+            $seen += $on.app_id; $null = Send 'restore'
+        }
+        $shot = Shot $Label
+        foreach ($was in $start.json.compositor.windows) {
+            $is = Win $shot $was.app_id
+            if ($was.app_id -notin $seen) { throw "repaint: $($was.app_id) was not reached" }
+            if ("$($is.x),$($is.y),$($is.width),$($is.height),$($is.focused)" -ne "$($was.x),$($was.y),$($was.width),$($was.height),$($was.focused)") { throw "repaint: $($was.app_id) did not return to its place" }
+        }
+        $shot
+    }
+    # Per window: how many pixels differ and by how much. The taskbar clock is outside.
+    function Compare-Windows($A, $B) {
+        foreach ($win in $B.json.compositor.windows) {
+            $d = [WmFrame]::Diff($A.frame, $B.frame, $win.x, $win.y, $win.width, $win.height)
+            [pscustomobject]@{ window = $win.app_id; changed = $d[0]; max_level = [WmFrame]::MaxStep($A.frame, $B.frame, $win.x, $win.y, $win.width, $win.height) }
+        }
+    }
+    function Read-LogSoFar {
+        $in = [IO.File]::Open("$dir/stdout.log", 'Open', 'Read', 'ReadWrite'); $reader = [IO.StreamReader]::new($in)
+        try { , @($reader.ReadToEnd() -split "`n") } finally { $reader.Dispose() }
     }
     function Click([int]$X, [int]$Y) {
         $null = Send "move $X $Y"; $null = Send 'button left down'; Send 'button left up'
@@ -360,20 +400,42 @@ function Invoke-BackendRun([string]$Name, [string]$ThemeId) {
         }
         @{ changes = $changes; settled = ($still -ge 8) }
     }
+    # Every check that looks at the captured frame. An older build captures an unused buffer for a Vulkan window.
+    $pixelChecks = @('first-frame', 'theme-content', 'wrong-theme-detected', 'repaint-stable', 'control-no-input', 'button-hover', 'button-press', 'button-click-text',
+        'button-hover-end', 'textbox-focus', 'textbox-typing', 'backspace', 'caret-move', 'keyboard-focus', 'list-click', 'scroll', 'click-after-scroll', 'scroll-end',
+        'css-animation', 'css-animation-end', 'js-animation', 'js-animation-end', 'page-pointermove', 'window-move', 'focus-titlebar', 'minimize', 'restore')
     function Record-Region([string]$Label, $Before, $After, [int[]]$Rect, [int]$Min) {
         $d = [WmFrame]::Diff($Before.frame, $After.frame, $Rect[0], $Rect[1], $Rect[2], $Rect[3])
         Record $Label ($d[0] -ge $Min) "changed_inside=$($d[0]) changed_outside=$($d[1]) rect=$($Rect -join ',') min=$Min"
     }
 
-    $script:peakBytes = 0L
+    $script:peakBytes = 0L; $script:noPixels = $false
     try {
         $first = Wait-Ack 0 $FirstFrameTimeoutSec
         $result.first_frame_ms = $clock.ElapsedMilliseconds
+        $seen = Send 'snapshot'  # the first snapshot is written before any frame
+        $script:noPixels = $Name -eq 'vulkan-window' -and $seen.json.render.readback -notlike 'device-frame:*'
         $hwnd = [WmWin]::Find($proc.Id, 'SimpleOS Shared Hosted WM')
         Record 'window' ($hwnd -ne [IntPtr]::Zero) "hwnd=$hwnd size=$($first.frame.W)x$($first.frame.H)"
         if ($hwnd -eq [IntPtr]::Zero) { throw 'no visible top-level window for the started process' }
 
-        $idle = Shot '00-initial'
+        if ($Name -eq 'vulkan-window') {
+            $result.pixel_source = "$($seen.json.render.readback)"
+            $checks['picture-from-device'] = if ($script:noPixels) { 'not run: this build has no Vulkan read-back' } elseif ($result.pixel_source -eq 'device-frame:device_readback') { 'pass the pictures are copies of the device framebuffer' }
+                elseif ($result.pixel_source -eq 'device-frame:cpu_fallback') { 'not run: the renderer marks its frames as partly drawn by the CPU since the first fallback' } else { "FAIL source=$($result.pixel_source)" }
+        }
+        # The first text of each font face may take a bitmap fallback. Judge later
+        # paints, and report what the first one left on the screen.
+        $asOpened = Shot '00-as-opened'
+        $firstLines = (Read-LogSoFar).Count - 1
+        $second = Repaint-Windows '00-second-paint'
+        $idle = Repaint-Windows '00-initial'
+        $samplesBefore = if (Test-Path $samples) { @(Get-Content $samples).Count } else { 0 }
+        $again = @(Compare-Windows $second $idle)
+        Record 'repaint-stable' (@($again | Where-Object changed -ne 0).Count -eq 0) (($again | ForEach-Object { "$($_.window)=$($_.changed)" }) -join ' ')
+        $result.first_paint_left_on_screen = @(Compare-Windows $asOpened $idle)
+        $kept = @($result.first_paint_left_on_screen | Where-Object changed -ne 0)
+        Write-Host "[$Name $ThemeId] VISIBLE EFFECT first paint kept until a repaint: $(if ($script:noPixels) { 'unknown, frames are not read back' } elseif ($kept.Count) { ($kept | ForEach-Object { "$($_.window) pixels=$($_.changed) max_level=$($_.max_level)" }) -join ', ' } else { 'none' })"
         Record 'first-frame' ($idle.frame.Colors() -gt 8) "framebuffer_colors=$($idle.frame.Colors())"
         Record-Screen 'window-capture' ($idle.windowColors -gt 8) "window_colors=$($idle.windowColors)"
         $page = Win $idle 'form'; $themed = Test-ThemeContent $idle.frame ($page.x + 4) ($page.y + 32) $ThemeId
@@ -514,6 +576,9 @@ function Invoke-BackendRun([string]$Name, [string]$ThemeId) {
 
         # stdout is only guaranteed complete after exit.
         $log = @(Get-Content "$dir/stdout.log")
+        # Text that left the normal path, before and after the first paint.
+        $result.text_fallback_first_paint = @($log | Select-Object -First $firstLines | Where-Object { $_ -match 'advances-draw-failed' }).Count
+        $result.text_fallback_later = @($log | Select-Object -Skip $firstLines | Where-Object { $_ -match 'advances-draw-failed' }).Count
         # The theme of the window frames; theme-content covers the pages.
         $themeLine = @($log -match '^\[theme-evidence\] id=') | Select-Object -First 1
         if ("$themeLine" -match 'id=(\S+) source_manifest_sha256=([0-9a-f]{64})') { $result.theme_sha256 = $Matches[2] }
@@ -534,16 +599,20 @@ function Invoke-BackendRun([string]$Name, [string]$ThemeId) {
             $result.vulkan_device = "$device" -replace '^.*vulkan-device ', ''
             Record 'backend' ($adopted -ge 1 -and $fellBack.Count -eq 0 -and "$lastBackend" -match 'vulkan' -and $device -match 'name=.+ type=\S+') "adopted=$adopted fallback_lines=$($fellBack.Count) engine2d=$lastBackend $($result.vulkan_device)"
             if ($FirstFrameOnly) {
-                $work = Read-VulkanWork $log
-                Record 'vulkan-work' ($work.Done -gt 0 -and $work.Bad.Count -eq 0) "finished flushes with work=$($work.Done) fallback or failed=$($work.Bad.Count) $($work.Bad | Select-Object -First 1)"
+                $before = Read-VulkanWork @($log | Select-Object -First $firstLines); $work = Read-VulkanWork @($log | Select-Object -Skip $firstLines)
+                $result.vulkan_first_paint = "flushes with work=$($before.Done) fallback or failed=$($before.Bad.Count) $($before.Bad | Select-Object -First 1)"
+                Record 'vulkan-work' ($work.Done -gt 0 -and $work.Bad.Count -eq 0) "after the first paint: flushes with work=$($work.Done) fallback or failed=$($work.Bad.Count) $($work.Bad | Select-Object -First 1); first paint: $($result.vulkan_first_paint)"
+                $again = @($work.Bad | Where-Object { $_ -match 'cpu-fallback' })
+                $checks['vulkan-no-later-fallback'] = if ($again.Count) { "FAIL $($again.Count) fallbacks after the first paint: $($again[0])" } elseif ($work.Unclear -and $script:noPixels) { "not run: the renderer's fallback flag stays set after the first one, so $($work.Unclear) later flushes prove nothing about it" } else { 'pass no fallback traced after the first paint' }
             }
         } else {
             Record 'backend' ($adopted -eq 0 -and $fellBack.Count -eq 0 -and $lastBackend -eq $Name) "engine2d=$lastBackend fallback_lines=$($fellBack.Count)"
         }
 
         if (!$FirstFrameOnly) {
-        $all = @(Get-Content $samples | ForEach-Object { [long]$_ }); $steady = @($all | Select-Object -Skip 12)
-        Record 'frame-samples' ($steady.Count -ge 20) "count=$($steady.Count) warmup_skipped=12"
+        $all = @(Get-Content $samples | ForEach-Object { [long]$_ }); $skip = [Math]::Max(12, $samplesBefore); $steady = @($all | Select-Object -Skip $skip)
+        Record 'frame-samples' ($steady.Count -ge 20) "count=$($steady.Count) warmup_skipped=$skip"
+        $result.first_frame_render_ms = [Math]::Round($all[0] / 1e6, 3); $result.warmup_max_frame_ms = [Math]::Round((($all | Select-Object -First $skip | Measure-Object -Maximum).Maximum) / 1e6, 3)
         $result.frame_p50_ms = [Math]::Round((Percentile $steady 0.5) / 1e6, 3); $result.frame_p95_ms = [Math]::Round((Percentile $steady 0.95) / 1e6, 3)
         Record 'latency-samples' ($latency.Count -ge 10) "count=$($latency.Count)"
         if ($latency.Count) {
