@@ -93,6 +93,32 @@ fn _pure_simple_font_generation_for_identity(identity: text) -> i64:
     _pure_simple_font_generations.push(next_gen)
     next_gen
 
+# Provider paths that failed to open in this process. A face switch asks every
+# candidate path again (15 of them), and a failed open of a missing library
+# costs about 0.8 ms on Windows: 12 ms per switch, 725 ms of a 1 s 8K text
+# frame with 61 switches. A provider installed after the first failed open is
+# picked up by the next process. Replaced whole, never edited in place: a lost
+# update costs one repeated open.
+var _font_provider_absent_paths: [text] = []
+var _font_provider_open_attempts: i64 = 0
+
+# reason: diagnostic event count read by the face-switch cost spec
+# @allow(primitive_api)
+pub fn font_provider_open_attempts() -> i64:
+    """Native font provider opens tried by this process (absent paths count once)."""
+    _font_provider_open_attempts
+
+fn _font_provider_open(dylib_path: text) -> i64:
+    for absent in _font_provider_absent_paths:
+        if absent == dylib_path:
+            return 0
+    _font_provider_open_attempts = _font_provider_open_attempts + 1
+    val h = unsafe(capabilities: [ffi]):
+        spl_dlopen(dylib_path)
+    if h <= 0:
+        _font_provider_absent_paths = _font_provider_absent_paths + [dylib_path]
+    h
+
 fn _fonts_is_pure_hir_interpreter() -> bool:
     unsafe(capabilities: [ffi]):
         val probe = rt_atomic_int_new(0)
@@ -382,8 +408,7 @@ impl FontRasterizer:
             return FontRasterizer.invalid()
         if _fonts_is_pure_hir_interpreter():
             return FontRasterizer.invalid()
-        val h = unsafe(capabilities: [ffi]):
-            spl_dlopen(dylib_path)
+        val h = _font_provider_open(dylib_path)
         if h <= 0:
             return FontRasterizer.invalid()
         val selected = selected_font_asset_candidate_for_path(ttf_path)
