@@ -323,7 +323,9 @@ static int8_t _simpleos_log_write_cstr(int64_t level, const char *msg)
 #define DECODE_PTR(v)  ((void*)((uint64_t)(v) & ~TAG_MASK))
 
 #define IS_INT(v)      (((uint64_t)(v) & TAG_MASK) == TAG_INT)
-#define IS_HEAP(v)     (((uint64_t)(v) & TAG_MASK) == TAG_HEAP)
+/* Raw integers reach these functions too, and one in eight ends in the heap
+ * tag. No object lives in the first 64 KiB, so a small one is never a pointer. */
+#define IS_HEAP(v)     (((uint64_t)(v) & TAG_MASK) == TAG_HEAP && (uint64_t)(v) >= 0x10000ULL)
 #define IS_FLOAT(v)    (((uint64_t)(v) & TAG_MASK) == TAG_FLOAT)
 #define IS_NIL(v)      ((v) == (RuntimeValue)TAG_SPECIAL)
 
@@ -8701,10 +8703,8 @@ RuntimeValue rt_string_to_int(RuntimeValue s)
 int64_t rt_to_int_dynamic(int64_t value)
 {
     RuntimeValue v = (RuntimeValue)value;
-    if (IS_HEAP(v)) {
-        HeapHeader *h = (HeapHeader *)DECODE_PTR(v);
-        if (h && h->object_type == HEAP_STRING) return (int64_t)rt_string_to_int(v);
-    }
+    /* A raw integer arrives here too; one ending in 1 looks like a pointer. */
+    if (_is_heap_string_val(v)) return (int64_t)rt_string_to_int(v);
     return value;
 }
 RuntimeValue rt_option_map(RuntimeValue o, RuntimeValue f) { (void)o; (void)f; return NIL_VALUE; }

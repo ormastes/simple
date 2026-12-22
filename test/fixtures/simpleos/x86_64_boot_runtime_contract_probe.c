@@ -63,6 +63,7 @@ extern RV rt_value_as_int(RV v);
 extern RV rt_value_as_bool(RV v);
 extern RV rt_value_truthy(RV v);
 extern RV rt_value_to_string(RV v);
+extern int64_t rt_to_int_dynamic(int64_t v);
 extern uint64_t rt_baremetal_heap_free_bytes(void) __attribute__((weak));
 extern void rt_baremetal_heap_report(int64_t revision) __attribute__((weak));
 extern uint64_t rt_baremetal_heap_live_bytes(void) __attribute__((weak));
@@ -444,6 +445,12 @@ static void any_case(void)
     want("cast one ASCII digit is its code point", (uint64_t)rt_any_cast_int(text("7")), 55);
     want("cast one multi-byte character", (uint64_t)rt_any_cast_int(text("\xE2\x82\xAC")), 0x20AC);
     want("cast longer text parses", (uint64_t)rt_any_cast_int(text("42")), 42);
+    want("to_int of text", (uint64_t)rt_to_int_dynamic(text("42")), 42);
+    /* `"y".ord().to_i64()` hands over a raw 121, which carries the heap tag */
+    want("to_int of a raw 121 reads no memory", (uint64_t)rt_to_int_dynamic(121), 121);
+    /* `text.byte_at(i) == 60` compares raw bytes; '!' is 33 */
+    want("raw 33 == raw 60 reads no memory", (uint64_t)rt_native_eq(33, 60) & 0xFF, 0);
+    want("raw 33 == raw 33", (uint64_t)rt_native_eq(33, 33) & 0xFF, 1);
     want("cast true", (uint64_t)rt_any_cast_int(TRUE_VALUE), 1);
     want("cast false", (uint64_t)rt_any_cast_int(FALSE_VALUE), 0);
 }
