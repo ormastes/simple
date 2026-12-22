@@ -23,4 +23,12 @@ Both compilers lower `len(x)` as `x.len()` in HIR, unless a function, import or 
 
 Specs: `test/01_unit/compiler/jit/free_len_call_spec.spl` (seed) and `test/01_unit/compiler/hir/free_math_builtin_lowering_spec.spl` (self-hosted lowering).
 
+The self-hosted MIR redirect for `len` also took over calls to a program's own `len`. It now applies only when the name did not resolve.
+
+## Still different, not fixed here
+
+- A value with no `len` (`len(7)`, a struct, an Option) is an error in the seed interpreter, but the seed JIT prints `<value:0xffffffffffffffff>`.
+- A user type with its own `len()`: the interpreter rejects `len(x)`, the JIT calls the method.
+- `len(tuple)` is `unresolved method call` on the self-hosted compiler; the seed gives the count.
+
 `hir_tui_builtin_len_resolution_2026_10_10` is closed for the TUI owners, which were changed to call `.len()`; it did not cover the free call itself.

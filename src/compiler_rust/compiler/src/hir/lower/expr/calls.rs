@@ -1427,7 +1427,12 @@ impl Lowerer {
             // `len(x)` is `x.len()`. Without this it reached the generic runtime
             // call, whose untyped result was read as a tagged value: `len("abc")`
             // became nil.
-            if name == "len" && args.len() == 1 && args[0].name.is_none() && !has_user_binding {
+            if name == "len"
+                && args.len() == 1
+                && args[0].name.is_none()
+                && !has_user_binding
+                && !self.extern_fn_names.contains(name)
+            {
                 return self.lower_method_call(&args[0].value, "len", &[], ctx);
             }
 
