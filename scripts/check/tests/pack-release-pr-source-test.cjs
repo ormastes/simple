@@ -227,7 +227,8 @@ test('head-pinned collection waits for a new official merge after the release ba
         }
         const value = f.api(endpoint);
         if (isPull(endpoint)) {
-            if (++pulls <= 2) return { ...value, mergeable: null };
+            if (++pulls === 1) return value;
+            if (pulls === 2) return { ...value, mergeable: null };
             return { ...value, base: { ...value.base, sha: base }, merge_commit_sha: candidate };
         }
         if (endpoint.includes('/branches/')) return { ...value, commit: { sha: base } };
@@ -244,12 +245,17 @@ test('head-pinned collection waits for a new official merge after the release ba
         ['snapshot.sdn', 'source.pack', 'source.sdn']);
 });
 
-test('only literal pending mergeability gets bounded retries on the same pinned PR', async (t) => {
+test('only pending mergeability or a stale published base gets bounded retries on the same pinned PR', async (t) => {
     const f = fixture(t);
     const cases = [
         [() => ({ mergeable: null }), [1000, 2000, 4000, 8000], /still pending/],
         [() => ({ mergeable: false }), [], /expected a mergeable pull request/],
         [() => ({ mergeable: undefined }), [], /expected a mergeable pull request/],
+        [value => ({ base: { ...value.base, sha: 'a'.repeat(40) } }), [1000, 2000, 4000, 8000], /base is still stale/],
+        [value => ({ base: { ...value.base, sha: 'malformed' } }), [], /invalid pull request base/],
+        [value => ({ mergeable: null, base: { ...value.base, sha: 'malformed' } }), [], /invalid pull request base/],
+        [(value, n) => ({ base: { ...value.base, sha: 'a'.repeat(40) }, id: value.id + (n > 1 ? 1 : 0) }),
+            [1000], /identity changed/],
         [(value) => ({ mergeable: null, head: { ...value.head, sha: f.base } }), [], /identity changed/],
         [(value, n) => ({ mergeable: null, id: value.id + (n > 1 ? 1 : 0) }), [1000], /identity changed/],
         [(value, n) => n === 1 ? { mergeable: null }
@@ -264,7 +270,9 @@ test('only literal pending mergeability gets bounded retries on the same pinned 
             if (!isPull(endpoint)) return value;
             return { ...value, ...mutation(value, ++pulls) };
         };
-        await assert.rejects(collectSelectedSource(headPinned(f), { api, wait: async ms => waits.push(ms) }), diagnostic);
+        await assert.rejects(collectSelectedSource(headPinned(f), {
+            api, wait: async ms => waits.push(ms), runGit: () => assert.fail('an unselected candidate must not reach Git'),
+        }), diagnostic);
         assert.deepEqual(waits, expectedWaits);
         assert.equal(pulls, expectedWaits.length + 1);
         assert.ok(!fs.existsSync(f.options.output));
@@ -361,6 +369,11 @@ test('old exact-SHA route never waits, and the CLI requires exactly one selector
         return isPull(endpoint) ? { ...value, mergeable: null } : value;
     };
     await assert.rejects(collectSelectedSource(f.options, { api, wait }), /before fetching source: .*mergeability is pending/);
+    const stale = endpoint => {
+        const value = f.api(endpoint);
+        return isPull(endpoint) ? { ...value, base: { ...value.base, sha: 'a'.repeat(40) } } : value;
+    };
+    await assert.rejects(collectSelectedSource(f.options, { api: stale, wait }), /pull request base is stale/);
     await assert.rejects(collectSelectedSource({ ...f.options, candidateSha: 'a'.repeat(40) }, { api: f.api, wait }),
         /does not match the exact requested candidate/);
     const producer = path.join(__dirname, '../pack-release-pr-source.cjs');
