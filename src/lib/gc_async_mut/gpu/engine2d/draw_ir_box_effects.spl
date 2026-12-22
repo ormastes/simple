@@ -1472,6 +1472,48 @@ fn _e2d_corner_table_blend(engine: Engine2D, color: u32, table: [i32], gw: i32, 
         heap_release_sole_array(pixels)
     eng
 
+# Corner tables of the boxes on screen, kept between frames: the same few
+# radii and box sizes are painted in every frame, and building one table goes
+# through one array per line segment.
+val _E2D_CORNER_TABLES_MAX: i64 = 64
+var _e2d_corner_table_keys: [i64] = []
+var _e2d_corner_tables: [[i32]] = []
+
+fn _e2d_corner_table_slot(key: i64) -> i64:
+    var i: i64 = 0
+    # cpu-lane-loop-ok: at most _E2D_CORNER_TABLES_MAX keys
+    while i < _e2d_corner_table_keys.len():
+        if _e2d_corner_table_keys[i] == key:
+            return i
+        i = i + 1
+    -1
+
+fn _e2d_corner_table_keep(key: i64, table: [i32]) -> i64:
+    if _e2d_corner_table_keys.len() >= _E2D_CORNER_TABLES_MAX:
+        var old: i64 = 0
+        while old < _e2d_corner_tables.len():
+            unsafe(capabilities: [ffi]):
+                heap_release_sole_array(_e2d_corner_tables[old])
+            old = old + 1
+        _e2d_corner_table_keys = []
+        _e2d_corner_tables = []
+    _e2d_corner_table_keys = _e2d_corner_table_keys.push(key)
+    _e2d_corner_tables = _e2d_corner_tables.push(table)
+    _e2d_corner_table_keys.len() - 1
+
+fn _e2d_hair_corner_slot(r: i32) -> i64:
+    val key = 0 - r.to_i64()
+    val found = _e2d_corner_table_slot(key)
+    if found >= 0: found else: _e2d_corner_table_keep(key, _e2d_hair_corner_cov(r))
+
+fn _e2d_rrect_fill_slot(width: i32, height: i32, r: i32) -> i64:
+    val key = (width.to_i64() * 131072 + height.to_i64()) * 32768 + r.to_i64()
+    if width >= 131072 or height >= 131072 or r >= 32768:
+        # Too large for the key: kept under one that is never looked up.
+        return _e2d_corner_table_keep(1 << 62, engine2d_rrect_fill_aaa_corner_cells(width, height, r, r, r, r))
+    val found = _e2d_corner_table_slot(key)
+    if found >= 0: found else: _e2d_corner_table_keep(key, engine2d_rrect_fill_aaa_corner_cells(width, height, r, r, r, r))
+
 # Hairline corner coverage (0..255) of radius `r`, top-left orientation.
 fn _e2d_hair_corner_cov(r: i32) -> [i32]:
     var grid = _e2d_hair_corner_grid(r)
@@ -1514,14 +1556,11 @@ fn engine2d_draw_ir_render_hairline_rrect_border(
     eng.draw_rect_filled(x + bl, y + height - 1, width - bl - br, 1, color)
     eng.draw_rect_filled(x, y + tl, 1, height - tl - bl, color)
     eng.draw_rect_filled(x + width - 1, y + tr, 1, height - tr - br, color)
-    val t_tl = _e2d_hair_corner_cov(tl)
-    val t_tr = if tr == tl: t_tl else: _e2d_hair_corner_cov(tr)
-    val t_br = if br == tl: t_tl elif br == tr: t_tr else: _e2d_hair_corner_cov(br)
-    val t_bl = if bl == tl: t_tl elif bl == tr: t_tr elif bl == br: t_br else: _e2d_hair_corner_cov(bl)
-    eng = _e2d_corner_table_blend(eng, color, t_tl, tl + 1, 255u32, x, y, false, false)
-    eng = _e2d_corner_table_blend(eng, color, t_tr, tr + 1, 255u32, x + width - tr - 1, y, true, false)
-    eng = _e2d_corner_table_blend(eng, color, t_br, br + 1, 255u32, x + width - br - 1, y + height - br - 1, true, true)
-    _e2d_corner_table_blend(eng, color, t_bl, bl + 1, 255u32, x, y + height - bl - 1, false, true)
+    # One lookup per corner: a miss may start the cache over.
+    eng = _e2d_corner_table_blend(eng, color, _e2d_corner_tables[_e2d_hair_corner_slot(tl)], tl + 1, 255u32, x, y, false, false)
+    eng = _e2d_corner_table_blend(eng, color, _e2d_corner_tables[_e2d_hair_corner_slot(tr)], tr + 1, 255u32, x + width - tr - 1, y, true, false)
+    eng = _e2d_corner_table_blend(eng, color, _e2d_corner_tables[_e2d_hair_corner_slot(br)], br + 1, 255u32, x + width - br - 1, y + height - br - 1, true, true)
+    _e2d_corner_table_blend(eng, color, _e2d_corner_tables[_e2d_hair_corner_slot(bl)], bl + 1, 255u32, x, y + height - bl - 1, false, true)
 
 # Coverage (0..256) of pixel (px, py) of a top-left corner block by the
 # quarter disc of radius `r` centred at (c, c) (sampled 16 x 16), only the
@@ -1634,22 +1673,21 @@ fn engine2d_draw_ir_render_aa_rrect_fill(
     if width - 2 * r > 0:
         eng.draw_rect_filled(x + r, y, width - 2 * r, r, color)
         eng.draw_rect_filled(x + r, y + height - r, width - 2 * r, r, color)
-    val cells = engine2d_rrect_fill_aaa_corner_cells(width, height, r, r, r, r)
+    val slot = _e2d_rrect_fill_slot(width, height, r)
     val n = r * r
-    val block0 = _rrf_block(cells, 0, r)
+    val block0 = _rrf_block(_e2d_corner_tables[slot], 0, r)
     eng = _e2d_corner_table_blend(eng, color, block0, r, 256u32, x, y, false, false)
-    val block1 = _rrf_block(cells, n, r)
+    val block1 = _rrf_block(_e2d_corner_tables[slot], n, r)
     eng = _e2d_corner_table_blend(eng, color, block1, r, 256u32, x + width - r, y, false, false)
-    val block2 = _rrf_block(cells, 2 * n, r)
+    val block2 = _rrf_block(_e2d_corner_tables[slot], 2 * n, r)
     eng = _e2d_corner_table_blend(eng, color, block2, r, 256u32, x + width - r, y + height - r, false, false)
-    val block3 = _rrf_block(cells, 3 * n, r)
+    val block3 = _rrf_block(_e2d_corner_tables[slot], 3 * n, r)
     eng = _e2d_corner_table_blend(eng, color, block3, r, 256u32, x, y + height - r, false, false)
     unsafe(capabilities: [ffi]):
         heap_release_sole_array(block0)
         heap_release_sole_array(block1)
         heap_release_sole_array(block2)
         heap_release_sole_array(block3)
-        heap_release_sole_array(cells)
     eng
 
 # ---------------------------------------------------------------------------
