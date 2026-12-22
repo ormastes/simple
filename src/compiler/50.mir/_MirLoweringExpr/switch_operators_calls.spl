@@ -10832,7 +10832,7 @@ impl MirLowering:
                 None
             case _: None
 
-    me lower_lambda_value_for_type(lam: HirExpr, declared: HirType?, runtime_any_abi: bool = false, param_records: [text] = [], erased_opt_ret_inner: HirType? = None, erased_opt_ret_auto: bool = false) -> MirOperand?:
+    me lower_lambda_value_for_type(lam: HirExpr, declared: HirType?, runtime_any_abi: bool = false, param_records: [text] = [], erased_opt_ret_inner: HirType? = None, erased_opt_ret_auto: bool = false, self_symbol_id: i64 = -1) -> MirOperand?:
         if runtime_any_abi and declared != None:
             self.error_fatal("lambda cannot combine declared and contextual tagged ABI authority", Some(lam.span))
             return None
@@ -10855,6 +10855,11 @@ impl MirLowering:
         the lifted function receives that handle as a hidden first argument.
         Unsupported expression/capture shapes return None and retain the existing
         loud failure instead of creating a partial environment.
+
+        `self_symbol_id` names the binding of a nested function that calls
+        itself. It is not a capture (the value does not exist yet): in the body
+        it is the environment the function was entered with, or its own code
+        pointer when it has none.
         """
         match lam.kind:
             case Lambda(params, body, _captures):
@@ -10867,16 +10872,22 @@ impl MirLowering:
                 if captures and not self.lambda_capture_scan_supported(body):
                     return None
                 val free_syms = self.collect_free_var_syms(body, param_syms, [])
+                # A nested function that calls itself has no inline form to
+                # fall back on, so its f64 captures are boxed too.
+                val boxes_f64 = runtime_any_abi or self_symbol_id >= 0
                 var capture_syms: [i64] = []
                 var ci = 0
                 while ci < free_syms.len():
                     val fsid = free_syms[ci]
+                    if fsid == self_symbol_id:
+                        ci = ci + 1
+                        continue
                     val capture_live = self.lambda_binding_local(fsid)
                     if capture_live.id >= 0:
                         val capture_ty = self.lookup_local_type(capture_live)
                         match capture_ty.kind:
                             case MirTypeKind.F64:
-                                if not runtime_any_abi: return None
+                                if not boxes_f64: return None
                                 capture_syms = capture_syms.push(fsid)
                             case MirTypeKind.F32:
                                 # No Float32 boxing/environment decoder has
@@ -11273,7 +11284,7 @@ impl MirLowering:
                         var loaded_local = loaded.unwrap()
                         val capture_sid = capture_syms[cap_i]
                         val source_local = self.lambda_binding_local(capture_sid)
-                        if runtime_any_abi and self.lookup_local_type(source_local).kind == MirTypeKind.F64:
+                        if boxes_f64 and self.lookup_local_type(source_local).kind == MirTypeKind.F64:
                             lw.mark_runtime_value_local(loaded_local.id)
                             loaded_local = lw.decode_runtime_value(loaded_local, MirType.f64())
                         if runtime_any_abi and self.lookup_local_type(source_local).kind == MirTypeKind.Bool:
@@ -11283,7 +11294,7 @@ impl MirLowering:
                         lw.bind_local(capture_sid, loaded_local)
                         if val capture_hir = self.find_local_hir_type(source_local.id):
                             lw.remember_local_hir_type(loaded_local.id, capture_hir, 0, 0)
-                        if self.is_runtime_value_local(source_local.id) and not (runtime_any_abi and self.lookup_local_type(source_local).kind == MirTypeKind.F64):
+                        if self.is_runtime_value_local(source_local.id) and not (boxes_f64 and self.lookup_local_type(source_local).kind == MirTypeKind.F64):
                             lw.mark_runtime_value_local(loaded_local.id)
                         val capture_struct = self.struct_value_syms.get(source_local.id)
                         if capture_struct != None:
@@ -11318,6 +11329,18 @@ impl MirLowering:
                         if self.local_is_str(source_local):
                             lw.mark_tagged_text_local(loaded_local.id)
                         cap_i = cap_i + 1
+                if self_symbol_id >= 0:
+                    var self_local = LocalId(id: offset - 1)
+                    if not needs_closure_env:
+                        var self_builder = lw.builder
+                        self_local = self_builder.emit_cast(MirOperand(kind: MirOperandKind.Const(
+                            MirConstValue.Str(gen_name),
+                            MirType(kind: MirTypeKind.FuncPtr(sig))
+                        )), MirType(kind: MirTypeKind.FuncPtr(sig)))
+                        lw.builder = self_builder
+                    lw.bind_local(self_symbol_id, self_local)
+                    if val self_type = declared:
+                        lw.remember_local_hir_type(self_local.id, self_type, 0, 0)
                 # Clear outer call receiver bindings before lowering the lifted
                 # lambda body so unrelated or nested generic calls start fresh.
                 val body_saved_hir_bindings = erased_callback_hir_bindings_swap_v1({})
@@ -11547,7 +11570,7 @@ impl MirLowering:
                     # A presence-bit int word is captured as the Option handle
                     # its bit describes: the lifted body has no bit to read.
                     var capture_value = self.presence_optional_value_handle(self.lambda_binding_local(capture_syms[set_i]))
-                    if runtime_any_abi and self.lookup_local_type(capture_value).kind == MirTypeKind.F64:
+                    if boxes_f64 and self.lookup_local_type(capture_value).kind == MirTypeKind.F64:
                         capture_value = self.box_runtime_value(capture_value)
                     var set_b = self.builder
                     val index_local = set_b.emit_const_int(set_i)

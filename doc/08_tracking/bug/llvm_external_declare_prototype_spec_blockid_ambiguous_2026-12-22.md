@@ -1,6 +1,6 @@
 # llvm_external_declare_prototype_spec runs no example: `BlockId` is ambiguous
 
-**Status:** VERIFICATION PENDING (P3): fixed in source; the spec runs and passes on the seed
+**Status:** CLOSED (P3): fixed in PR `#19647` (`dfbc125a68b`) and verified on `linux_aarch64`
 **Date:** 2026-12-22
 
 `test/01_unit/compiler/backend/llvm_external_declare_prototype_spec.spl` stops before its first example (`executed=0`):
@@ -18,4 +18,8 @@ Measured on the Rust seed (`ff153e6b44e2`, aarch64 Linux). It failed the same wa
 ## Fix
 
 The same clash stopped at least 28 other LLVM and MIR specs. The class in `mir_test_builder_full.spl` is now `MirTestBlockId`.
-Nine of those specs that now start have failing examples: see `llvm_backend_specs_hidden_failures_2026-12-22`.
+## Closure (2026-12-22, wave3-lane11)
+
+- Pure-Simple fix landed in PR `#19647` (`dfbc125a68b`, `compiler_codegen` `2.0.0`): renamed `BlockId` -> `MirTestBlockId` in `src/compiler/70.backend/backend/mir_test_builder_full.spl` and re-exports.
+- Verified on `linux_aarch64`: `test/01_unit/compiler/backend/llvm_external_declare_prototype_spec.spl` 3/3 PASS, `test/01_unit/compiler/backend/mir_builder_intensive_spec.spl` 4/4 PASS, `test/01_unit/compiler/backend/mir_instruction_complete_spec.spl` 4/4 PASS.
+- Evidence: `doc/08_tracking/evidence/vp_close_wave3_lane11_2026-12-22.md`.
