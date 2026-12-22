@@ -303,7 +303,9 @@ Host: Linux aarch64, clang 23.1.8. Fix commit `16169e3a720d85614d5590ffee9ae077c
 **The original flake stays fixed in the C owner.** Before today's change, 40
 seeds of shuffled cases (13,921 checks, all values inside the 61-bit payload)
 had 0 mismatches over heap records with allocation churn, static records and
-low records whose `addr << 3` is also a live address.
+low records whose `addr << 3` is also a live address. That count came from an
+uncommitted variant of the selfcheck's first draft with the wide values filtered
+out; the committed selfcheck always includes them, so it prints other totals.
 
 **A related defect was still open in both runtimes.** The spawner boxes an i64
 with |v| >= 2^60 on the heap (`rt_value_int_wide`). `rt_native_worker_arg` (C)
