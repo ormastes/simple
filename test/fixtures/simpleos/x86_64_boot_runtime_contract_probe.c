@@ -55,6 +55,11 @@ extern RV rt_any_div(RV l, RV r) __attribute__((weak));
 extern signed char rt_any_gt(RV l, RV r) __attribute__((weak));
 extern signed char rt_any_ge(RV l, RV r) __attribute__((weak));
 extern int64_t rt_any_cast_int(RV v) __attribute__((weak));
+extern int64_t rt_value_unbox_int(RV v);
+extern RV rt_value_as_int(RV v);
+extern RV rt_value_as_bool(RV v);
+extern RV rt_value_truthy(RV v);
+extern RV rt_value_to_string(RV v);
 /* Height-carrying form (arm64 already has it). Optional: a runtime may instead
  * keep the mode the driver programmed. */
 extern RV rt_gui_set_fb_size(RV addr, RV width, RV height) __attribute__((weak));
@@ -367,6 +372,27 @@ static void array_free_case(void)
 
 static RV boxed(double d) { return (RV)((bits_of(d) & ~7UL) | 2); }
 
+/* Conversions out of a tagged value: false that reads as true and -1 that
+ * reads as 2^61-1 are silent. A raw C 1 must stay true. */
+static void value_case(void)
+{
+    want("unbox -1", (uint64_t)rt_value_unbox_int(TAG_INT(-1)), (uint64_t)-1);
+    want("unbox 7", (uint64_t)rt_value_unbox_int(TAG_INT(7)), 7);
+    want("as_int -5", (uint64_t)rt_value_as_int(TAG_INT(-5)), (uint64_t)-5);
+    want("text of -5", (uint64_t)rt_contains(rt_value_to_string(TAG_INT(-5)), text("-5")) & 0xFF, 1);
+    want("truthy false", (uint64_t)rt_value_truthy(FALSE_VALUE) & 0xFF, 0);
+    want("truthy true", (uint64_t)rt_value_truthy(TRUE_VALUE) & 0xFF, 1);
+    want("truthy nil", (uint64_t)rt_value_truthy(NIL_VALUE) & 0xFF, 0);
+    want("truthy 0", (uint64_t)rt_value_truthy(TAG_INT(0)) & 0xFF, 0);
+    want("truthy 0.0", (uint64_t)rt_value_truthy(boxed(0.0)) & 0xFF, 0);
+    want("truthy 0.5", (uint64_t)rt_value_truthy(boxed(0.5)) & 0xFF, 1);
+    want("truthy text", (uint64_t)rt_value_truthy(text("")) & 0xFF, 1);
+    want("as_bool false", (uint64_t)rt_value_as_bool(FALSE_VALUE) & 0xFF, 0);
+    want("as_bool true", (uint64_t)rt_value_as_bool(TRUE_VALUE) & 0xFF, 1);
+    want("truthy raw 1", (uint64_t)rt_value_truthy(1) & 0xFF, 1);
+    want("as_bool raw 1", (uint64_t)rt_value_as_bool(1) & 0xFF, 1);
+}
+
 /* Operations on `any` values against the hosted runtime's answers. A missing
  * one is linked as "return 0". */
 static void any_case(void)
@@ -486,6 +512,8 @@ __attribute__((used)) static void probe_main(void)
     rc |= report("simpleos_x86_64_float_abi");
     array_free_case();
     rc |= report("simpleos_x86_64_array_free");
+    value_case();
+    rc |= report("simpleos_x86_64_value_conversions");
     any_case();
     rc |= report("simpleos_x86_64_any_values");
     clear_case();

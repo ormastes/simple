@@ -156,7 +156,8 @@ RuntimeValue rt_value_nil(void) {
 }
 
 RuntimeValue rt_value_as_int(RuntimeValue v) {
-    if (IS_INT(v)) return DECODE_INT(v);
+    /* Signed: DECODE_INT shifts in zeros and loses the sign. */
+    if (IS_INT(v)) return v >> 3;
     return 0;
 }
 
@@ -166,8 +167,9 @@ double rt_value_as_float(RuntimeValue v) {
 
 RuntimeValue rt_value_as_bool(RuntimeValue v) {
     if (IS_INT(v)) return DECODE_INT(v) ? 1 : 0;
-    if (IS_NIL(v)) return 0;
-    return 1;
+    /* Tagged false is a special value of its own, not nil. */
+    if (IS_NIL(v) || v == FALSE_VALUE) return 0;
+    return 1; /* also a raw C 1 */
 }
 
 RuntimeValue rt_value_as_string(RuntimeValue v) {
@@ -175,9 +177,10 @@ RuntimeValue rt_value_as_string(RuntimeValue v) {
 }
 
 RuntimeValue rt_value_truthy(RuntimeValue v) {
-    if (IS_NIL(v)) return 0;
+    if (IS_NIL(v) || v == FALSE_VALUE) return 0;
     if (IS_INT(v)) return DECODE_INT(v) ? 1 : 0;
-    return 1;
+    if (IS_FLOAT(v)) return DECODE_FLOAT(v) != 0.0;
+    return 1; /* also a raw C 1 */
 }
 
 RuntimeValue rt_value_is_nil(RuntimeValue v) {

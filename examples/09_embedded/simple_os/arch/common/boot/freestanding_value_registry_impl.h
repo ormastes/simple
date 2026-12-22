@@ -142,7 +142,8 @@ RuntimeValue rt_value_unbox_int(RuntimeValue value)
 {
     SimpleOsFreestandingWideValueV1 *box = simpleos_fv_as_uint(value);
     if (box) return (RuntimeValue)box->payload;
-    if (IS_INT(value)) return DECODE_INT(value);
+    /* Signed: DECODE_INT shifts in zeros, so -1 came out as 2^61-1. */
+    if (IS_INT(value)) return value >> 3;
     if (value == 11) return 1;
     if (value == 19) return 0;
     return value;

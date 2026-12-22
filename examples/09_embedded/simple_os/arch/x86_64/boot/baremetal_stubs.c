@@ -1384,7 +1384,7 @@ RuntimeValue rt_value_to_string(RuntimeValue val)
 {
     /* 1. Tagged integer (BoxInt: low 3 bits = 0, TAG_INT) */
     if (IS_INT(val)) {
-        return _int_to_string(DECODE_INT(val));
+        return _int_to_string((int64_t)val >> 3); /* signed, unlike DECODE_INT */
     }
     /* 2. Heap object (string, array, map) */
     if (IS_HEAP(val)) {
@@ -10101,7 +10101,7 @@ RuntimeValue rt_value_format_string(RuntimeValue val, RuntimeValue fmt_ptr_rv, R
     int raw_len = 0;
 
     int64_t int_val = 0;
-    if (IS_INT(val)) int_val = DECODE_INT(val);
+    if (IS_INT(val)) int_val = (int64_t)val >> 3; /* signed, unlike DECODE_INT */
 
     switch (type_code) {
     case 'd': {
