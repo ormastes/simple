@@ -1,0 +1,42 @@
+# Lowers small bodies with the MIR lowering itself compiled (seed JIT).
+# Used by static_method_scalar_result_shape_spec.spl.
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+val TYPES = "struct Counter:\n    n: i64\n    static fn total() -> i64: 111\n    static fn make(n: i64) -> Counter: Counter(n: n)\n\nclass Box:\n    n: i64\n    static fn make(n: i64) -> Box: Box(n: n)\n\nstruct Bare:\n    n: i64\n\nstruct Row:\n    n: i64\n    fn total() -> i64: self.n * 10\n\nval ROWS: [Row] = [Row(n: 1), Row(n: 2)]\nval BARE: [Bare] = [Bare(n: 1)]\nval BY_NAME: Dict<text, Row> = {\"a\": Row(n: 3)}\nval PAIR: (Row, i64) = (Row(n: 4), 0)\n\n"
+# (rendered body of `probe`, HIR and MIR error messages)
+fn lower_probe(expression: text) -> (text, text):
+    val source = TYPES + "fn probe() -> i64:\n    " + expression + "\n\nfn main():\n    print probe()\n"
+    val ast = parse_full_frontend(source, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, ParserModule> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: source, module_name: "app.main")]
+    var lowering = hirlowering_for_module("app.main", module_surfaces_from_modules(modules, sources).unwrap())
+    val hir = lowering.lower_module(ast)
+    var mir_lowering = MirLowering.new(hir.symbols)
+    var prescan: Dict<text, HirModule> = {}
+    prescan["main_hir"] = hir
+    mir_lowering.prescan_module_struct_names(prescan, "main_hir")
+    val mir = mir_lowering.lower_module(hir, [hir])
+    var errors = ""
+    for error in lowering.errors:
+        errors = errors + error.message + "\n"
+    for error in mir_lowering.errors:
+        errors = errors + error.message + "\n"
+    for function in mir.functions.values():
+        if function.name.ends_with("probe"):
+            return ("{function.blocks}", errors)
+    ("", errors)
+
+fn main():
+    for expression in ["Counter.total() + 1", "Counter.make(3).n + 1", "ROWS[0].total()", "BARE[0].total()"]:
+        val (body, errors) = lower_probe(expression)
+        print "CASE {expression} concat={body.contains("concat")} add={body.contains("Add")} counter={body.contains("Counter.total")} unresolved={errors.contains("unresolved method call: total")}"

@@ -1,4 +1,21 @@
 # x86_32 CPL3 filesystem execution owner is missing
+## Update 2026-12-23: the owner exists and the lane passes in QEMU
+
+The x86_32 runtime now has its own GDT and TSS, an `iret` entry to ring 3, a
+one-shot return and an execution token bound to task, generation and CR3. A
+kernel built from release/1.0.0 plus the fixes below loads `/FSEXEC.ELF` from the
+FAT32 image, runs it in ring 3, reaps exit code 37 exactly once, catches the GP
+and PF probes and prints `TEST PASSED` (QEMU TCG, `qemu32` with PAE and NX).
+
+The lane did not build or boot before these fixes:
+`simpleos_x86_32_fs_exec_entry_did_not_build_2026-12-23`,
+`simpleos_32bit_multi_argument_call_width_mismatch_2026-12-23` and
+`simpleos_32bit_text_replace_needs_division_helper_2026-12-23`.
+
+Not covered: the run used the rc.81 compiler package, not an admitted Stage 4
+build, and the probe entry owns the task, not the scheduler. The text below is
+the earlier state.
+
 ## Open 2026-09-16 — needs owner triage
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
