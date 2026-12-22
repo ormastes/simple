@@ -44,6 +44,48 @@ function motionRuntimeScript() {
 
 // Paint the native window with the colours the rendered theme resolved to.
 // Sits in the render chain, so a native failure must not stop what follows.
+// The font files the themes name (--font-main, --font-code), shipped in assets/.
+const BUNDLED_FONTS = [
+    { family: 'Nunito', file: 'nunito/Nunito[wght].ttf', weight: '200 1000', stretch: '100%' },
+    { family: 'Noto Sans Mono', file: 'notosansmono/NotoSansMono[wdth,wght].ttf', weight: '100 900', stretch: '62.5% 100%' }
+];
+
+// Folders that may hold assets/: the checkout, or the resources folder of a
+// packaged app (inside or next to app.asar; Electron's fs reads both).
+function assetRoots() {
+    const resources = process.resourcesPath || '';
+    return [repoRoot, resources && path.join(resources, 'app.asar'), resources].filter(Boolean);
+}
+
+function bundledFonts(roots = assetRoots()) {
+    const fonts = [];
+    const missing = [];
+    for (const font of BUNDLED_FONTS) {
+        const file = roots.map(dir => path.join(dir, 'assets/fonts/google-fonts/ofl', font.file)).find(name => fs.existsSync(name));
+        if (file) fonts.push(Object.assign({}, font, { data: fs.readFileSync(file).toString('base64') }));
+        else missing.push(font.family);
+    }
+    return { fonts, missing };
+}
+
+// The bytes are handed to the page as FontFace objects. A URL would not work
+// everywhere: the page's origin is opaque (data:) or a server whose policy allows
+// only its own sources.
+function bundledFontsScript() {
+    const { fonts, missing } = bundledFonts();
+    if (missing.length) process.stderr.write(`[simple-electron] bundled fonts not found: ${missing.join(', ')}\n`);
+    return `(${function (list) {
+        if (window.__simpleFonts) return window.__simpleFonts;
+        window.__simpleFonts = Promise.all(list.map(function (font) {
+            const bytes = Uint8Array.from(atob(font.data), function (c) { return c.charCodeAt(0); });
+            const face = new FontFace(font.family, bytes, { weight: font.weight, stretch: font.stretch });
+            document.fonts.add(face);
+            return face.load();
+        })).then(function () { return true; });
+        return window.__simpleFonts;
+    }})(${JSON.stringify(fonts)})`;
+}
+
 function applyWindowColors(win, colors, overlay = titleBarOverlayEnabled) {
     if (!win || !colors) return;
     const neutral = neutralColors(isDarkTheme(colors));
@@ -944,7 +986,7 @@ if (app) app.whenReady().then(() => {
         });
     }
 
-    // Once per loaded page; the runtime itself ignores a second injection.
+    // Once per loaded page; both ignore a second injection.
     mainWindow.webContents.on('did-finish-load', () => {
         mainWindow.webContents.executeJavaScript(motionRuntimeScript()).catch(err => {
             process.stderr.write(`[simple-electron] motion runtime: ${err}\n`);
@@ -953,6 +995,9 @@ if (app) app.whenReady().then(() => {
 
     mainWindow.loadURL(shellUrl());
     mainWindow.webContents.once('did-finish-load', () => {
+        mainWindow.webContents.executeJavaScript(bundledFontsScript()).catch(err => {
+            process.stderr.write(`[simple-electron] fonts: ${err}\n`);
+        });
         startSimpleProcess(options.simpleBin, options.entry);
     });
 
@@ -1024,5 +1069,7 @@ module.exports = {
     parseCliArgs,
     renderEnvelopeMetadata,
     renderEnvelopeScript,
+    bundledFonts,
+    bundledFontsScript,
     simpleProcessArgs
 };
