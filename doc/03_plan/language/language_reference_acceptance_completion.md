@@ -1399,7 +1399,35 @@ and stdout SHA-256 was
 The `loader-production-5f0fd92/evidence/evidence.sha256` manifest hash was
 `ced901b316b303640c1ff8482a3bd5efb9bfde91a53df8a21d62928ed036aa68`.
 
-The standalone pre-open constructor test still requires a source-bound
+### Linux checked admission while the original provider stays open
+
+On Linux x86_64 at `d877759dc40895a77da1643a3c0dba05abdb7c8d`, a C caller
+kept provider A open and replaced its path with provider B. Given A's digest,
+`spl_dynlib_admit_exact_checked_v1` returned status 4 and cleared the output
+handle. B's constructor marker remained absent. Given B's own digest, the
+loader admitted B. The caller observed the exact marker bytes before looking
+up B's query symbol. A returned 42 before replacement, after refusal and
+after B's admission. Both closes succeeded.
+
+The [receipt](../../08_tracking/evidence/langref_linux_checked_loader_preopen/receipt.sdn)
+records one native execution and its [output](../../08_tracking/evidence/langref_linux_checked_loader_preopen/run.stdout).
+The [C observer](../../08_tracking/evidence/langref_linux_checked_loader_preopen/observe.c)
+uses the stock selfcheck's C string adapter. It does not exercise Simple value
+conversion or provider policy. The marker records occurrence only.
+
+Run the [replay](../../08_tracking/evidence/langref_linux_checked_loader_preopen/replay.shs)
+from a Linux checkout containing the recorded commit, with Ubuntu Clang 18,
+GNU ld and executable shared memory. The replay archives the pinned runtime
+and fixtures and writes fresh manifests alongside its results.
+
+```sh
+evidence=doc/08_tracking/evidence/langref_linux_checked_loader_preopen
+run_root=$(mktemp -d /dev/shm/checked-loader.XXXXXXXX)
+sh "$evidence/replay.shs" "$PWD" "$run_root/run"
+cmp "$evidence/run.stdout" "$run_root/run/run.stdout"
+```
+
+The standalone Simple pre-open constructor test still requires a source-bound
 native `APP_BIN`. Live Simple rebinding, transactional rollback and
 reclamation of successful snapshots still require their own execution
 evidence.

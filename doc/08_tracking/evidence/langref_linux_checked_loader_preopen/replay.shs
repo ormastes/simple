@@ -1,0 +1,71 @@
+#!/bin/sh
+# Reproduce the Linux C checked-admission observation on the recorded owners.
+set -eu
+[ "$#" -eq 2 ] || { echo 'usage: sh replay.shs REPOSITORY FRESH_DIRECTORY' >&2; exit 2; }
+export LC_ALL=C PATH=/usr/bin:/bin
+unset LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT CPATH C_INCLUDE_PATH LIBRARY_PATH GCC_EXEC_PREFIX COMPILER_PATH
+fixture=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+repo=$(CDPATH= cd -- "$1" && pwd -P)
+revision=d877759dc40895a77da1643a3c0dba05abdb7c8d
+cc=/usr/lib/llvm-18/bin/clang
+test -x "$cc"
+mkdir -- "$2"
+cd -- "$2"
+mkdir tmp
+export TMPDIR="$PWD/tmp"
+cp "$fixture/observe.c" "$fixture/replay.shs" .
+set -- src/runtime/runtime.h src/runtime/runtime_any_ops.h \
+    src/runtime/runtime_dynload.c src/runtime/runtime_dynload_snapshot_private.h \
+    src/runtime/runtime_fork.h src/runtime/runtime_memtrack.h \
+    src/runtime/runtime_privdrop_v1.h src/runtime/runtime_process_tree.h \
+    src/runtime/runtime_retained_private_credential_v1.h src/runtime/runtime_string_ffi.h \
+    src/runtime/runtime_thread.h src/runtime/runtime_workspace_storage_v1.h \
+    src/runtime/simple_gpu_provider_abi_v1.h src/runtime/simple_gpu_provider_identity_v1.h \
+    src/runtime/simple_gpu_provider_receipt_v1.h src/runtime/test/rt_dynload_exact_selfcheck.c \
+    src/runtime/test/rt_dynload_exact_lifecycle_provider_fixture.c \
+    test/fixtures/os/smf/provider_preopen_constructor.c
+git --no-replace-objects -C "$repo" -c core.autocrlf=false archive "$revision" -- "$@" > source.tar
+test "$(git get-tar-commit-id < source.tar)" = "$revision"
+git --no-replace-objects -C "$repo" ls-tree -r --full-tree "$revision" -- "$@" > source-blobs.txt
+test "$(wc -l < source-blobs.txt)" -eq "$#"
+tar -xf source.tar
+{
+    printf 'source=%s\n' "$revision"
+    uname -srm
+    "$cc" --version | head -n 2
+    ld --version | head -n 1
+} > toolchain.txt
+sha256sum source.tar source-blobs.txt toolchain.txt replay.shs observe.c "$@" > inputs.sha256
+(
+    set -x
+    "$cc" -std=c11 -Wall -Wextra -Werror -shared -fPIC -O2 -DFIXTURE_VALUE=42 \
+        src/runtime/test/rt_dynload_exact_lifecycle_provider_fixture.c -o a.so
+    "$cc" -std=c11 -Wall -Wextra -Werror -shared -fPIC -O2 \
+        '-DSIMPLE_PROVIDER_MARKER_PATH="provider.marker"' \
+        test/fixtures/os/smf/provider_preopen_constructor.c -o b.so
+    set -- -std=c11 -Wall -Wextra -Werror -D_GNU_SOURCE -I src/runtime -ffunction-sections -fdata-sections
+    "$cc" "$@" -c src/runtime/runtime_dynload.c -o loader.o
+    "$cc" "$@" -Dmain=stock_selfcheck_main -c src/runtime/test/rt_dynload_exact_selfcheck.c -o support.o
+    "$cc" "$@" -c observe.c -o observe.o
+    "$cc" -Wl,--gc-sections loader.o support.o observe.o -ldl -pthread -o observe
+) > build.log 2>&1
+cp a.so active.so
+cp b.so replacement.so
+pin_a=$(sha256sum a.so | cut -d' ' -f1)
+pin_b=$(sha256sum b.so | cut -d' ' -f1)
+test "$pin_a" != "$pin_b"
+rc=0
+env -i PATH=/usr/bin:/bin LC_ALL=C timeout 15s ./observe "$pin_a" "$pin_b" \
+    > run.stdout 2> run.stderr || rc=$?
+printf '%s\n' "$rc" > run.status
+test "$rc" -eq 0
+test ! -s run.stderr
+cmp b.so active.so
+printf 'constructor-ran\n' | cmp - provider.marker
+cat > expected.stdout <<'EXPECTED'
+stale_digest_status=4 stale_handle=0 marker=absent a_before=42 a_after_refusal=42
+correct_digest_status=0 marker=exact_before_lookup a_after_admission=42 closes=ok
+EXPECTED
+cmp expected.stdout run.stdout
+sha256sum inputs.sha256 build.log a.so b.so observe run.stdout run.stderr run.status provider.marker > outputs.sha256
+cat run.stdout
