@@ -347,7 +347,7 @@ quietly.
 
 What SimpleOS needs, in order:
 
-0. The six symbols on every architecture (`rt_transient_array_scope_begin`,
+0. These symbols on every architecture (`rt_transient_array_scope_begin`,
    `_pause`, `_end`, `_state_v1`, `rt_transient_heap_promote`,
    `rt_heap_aux_live_bytes`, `rt_heap_registry_count`), honest stubs first:
    begin false, counters 0. Services then link and refuse long-lived mode.
