@@ -1,0 +1,150 @@
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_css_animation_tracks.spl
+"""
+## Purpose and audience
+Sampling of @keyframes tracks and the comma lists of animation-* and
+transition-*. Readers: maintainers of CSS animation.
+## Operator workflow
+bin/simple test test/01_unit/browser_engine/css_animation_tracks_spec.spl
+## Compatibility and limitations
+Expected values were measured in Chromium 148 with the same rules.
+"""
+use std.spec
+use std.common.animation.timing.{TimingFunction, parse_timing_function}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_style.{renderer_default_style}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_declarations.{apply_decls}
+use std.gc_async_mut.gpu.browser_engine.style_block_parse.{extract_keyframes}
+use std.gc_async_mut.gpu.browser_engine.simple_web_css_animation_tracks.{
+    WebAnimationItem, web_animation_phase, web_keyframe_track_value, web_keyframe_tracks, web_style_animation_items, web_style_transition_items}
+use std.gc_async_mut.gpu.browser_engine.style.value_interpolation.{web_anim_num_text, web_anim_value_text}
+
+fn at_timing(raw: text) -> TimingFunction:
+    match parse_timing_function(raw):
+        Some(f): f
+        None: TimingFunction.Linear
+
+# One property of one @keyframes rule at progress `p`; "" = underlying value.
+fn at_track(css: text, property: text, p: f64, timing: text, base: text) -> text:
+    val rules = extract_keyframes(css)
+    val all = web_keyframe_tracks(rules.entries[0].frames)
+    val st = apply_decls(renderer_default_style(), base, 16)
+    for track in all.tracks:
+        if track.property == property:
+            for v in web_keyframe_track_value(all, track, p, at_timing(timing), false, st):
+                return web_anim_value_text(v)
+            return ""
+    "no track"
+
+# Directed progress of a 200 ms animation, "-" while it has no effect.
+fn at_phase(direction: text, fill: text, iterations: f64, elapsed_ms: i64) -> text:
+    val item = WebAnimationItem(
+        index: 0, name: "k", duration_ms: 200, delay_ms: 0, timing: "linear", iteration: "",
+        direction: direction, fill_mode: fill, play_state: "running")
+    if val phase = web_animation_phase(item, elapsed_ms, iterations):
+        return web_anim_num_text(phase.directed)
+    "-"
+
+describe "iteration edges and fill modes":
+    it "has no effect outside the active time without a fill mode":
+        expect(at_phase("normal", "none", 1.0, -1)).to_equal("-")
+        expect(at_phase("normal", "none", 1.0, 0)).to_equal("0")
+        expect(at_phase("normal", "none", 1.0, 199)).to_equal("0.995")
+        expect(at_phase("normal", "none", 1.0, 200)).to_equal("-")
+
+    it "fills backwards and forwards":
+        expect(at_phase("normal", "backwards", 1.0, -1)).to_equal("0")
+        expect(at_phase("reverse", "backwards", 1.0, -1)).to_equal("1")
+        expect(at_phase("normal", "backwards", 1.0, 200)).to_equal("-")
+        expect(at_phase("normal", "forwards", 1.0, -1)).to_equal("-")
+        expect(at_phase("normal", "both", 1.0, 5000)).to_equal("1")
+        expect(at_phase("alternate", "forwards", 2.0, 400)).to_equal("0")
+        expect(at_phase("normal", "forwards", 1.5, 300)).to_equal("0.5")
+        expect(at_phase("normal", "forwards", 0.0, 0)).to_equal("0")
+
+    it "starts the next iteration exactly on the boundary":
+        expect(at_phase("normal", "none", 2.0, 200)).to_equal("0")
+        expect(at_phase("alternate", "none", 2.0, 200)).to_equal("1")
+        expect(at_phase("alternate", "none", 2.0, 250)).to_equal("0.75")
+        expect(at_phase("alternate-reverse", "none", -1.0, 50)).to_equal("0.75")
+        expect(at_phase("normal", "none", -1.0, 1000050)).to_equal("0.25")
+
+describe "keyframe tracks":
+    it "applies each keyframe's timing function to its own interval":
+        val css = "@keyframes k{0%{opacity:0;animation-timing-function:ease-in}50%{opacity:1;animation-timing-function:steps(2,end)}100%{opacity:0}}"
+        expect(at_track(css, "opacity", 0.125, "linear", "").substring(0, 6)).to_equal("0.0934")
+        expect(at_track(css, "opacity", 0.25, "linear", "").substring(0, 6)).to_equal("0.3153")
+        expect(at_track(css, "opacity", 0.375, "linear", "").substring(0, 6)).to_equal("0.6218")
+        expect(at_track(css, "opacity", 0.5, "linear", "")).to_equal("1")
+        expect(at_track(css, "opacity", 0.7, "linear", "")).to_equal("1")
+        expect(at_track(css, "opacity", 0.875, "linear", "")).to_equal("0.5")
+        expect(at_track(css, "opacity", 1.0, "linear", "")).to_equal("0")
+
+    it "applies the animation's timing function per interval, not to the whole":
+        val css = "@keyframes k{0%{opacity:0}50%{opacity:1}100%{opacity:0}}"
+        expect(at_track(css, "opacity", 0.25, "ease-in", "").substring(0, 6)).to_equal("0.3153")
+        expect(at_track(css, "opacity", 0.75, "ease-in", "").substring(0, 6)).to_equal("0.6846")
+
+    it "interpolates transform and box-shadow":
+        val css = "@keyframes k{from{transform:translateX(10px);box-shadow:none}to{transform:translateX(30px) scale(2);box-shadow:0 8px 8px #000}}"
+        expect(at_track(css, "transform", 0.25, "linear", "")).to_equal("translate(15px, 0px) scale(1.25, 1.25)")
+        expect(at_track(css, "transform", 0.75, "linear", "")).to_equal("translate(25px, 0px) scale(1.75, 1.75)")
+        expect(at_track(css, "box-shadow", 0.25, "linear", "")).to_equal("rgba(0, 0, 0, 0.25) 0px 2px 2px 0px")
+        expect(at_track(css, "box-shadow", 0.5, "linear", "")).to_equal("rgba(0, 0, 0, 0.5) 0px 4px 4px 0px")
+
+    it "starts from the element's own value without a from keyframe":
+        val css = "@keyframes k{to{transform:translateY(20px)}}"
+        expect(at_track(css, "transform", 0.25, "linear", "transform:translateY(4px)")).to_equal("translate(0px, 8px)")
+        expect(at_track(css, "transform", 0.75, "linear", "transform:translateY(4px)")).to_equal("translate(0px, 16px)")
+
+    it "resolves currentcolor and an omitted shadow colour against color":
+        val css = "@keyframes k{from{box-shadow:none}to{box-shadow:0 8px 8px}}"
+        expect(at_track(css, "box-shadow", 1.0, "linear", "color:#ff0000")).to_equal("rgb(255, 0, 0) 0px 8px 8px 0px")
+
+    it "expands border-color to its sides":
+        val css = "@keyframes k{from{border-color:#000}to{border-color:rgb(200,100,40)}}"
+        expect(at_track(css, "border-left-color", 0.5, "linear", "")).to_equal("rgb(100, 50, 20)")
+
+describe "animation and transition lists":
+    it "reads one item per name and repeats the shorter lists":
+        val st = apply_decls(renderer_default_style(), "animation-name:a,b,c;animation-duration:100ms,200ms;animation-delay:10ms;animation-direction:normal,reverse;animation-timing-function:cubic-bezier(0.1,0.2,0.3,0.4),linear", 16)
+        val items = web_style_animation_items(st)
+        expect(items.len()).to_equal(3)
+        expect(items[0].name + items[1].name + items[2].name).to_equal("abc")
+        expect(items[1].duration_ms).to_equal(200)
+        expect(items[2].duration_ms).to_equal(100)
+        expect(items[2].delay_ms).to_equal(10)
+        expect(items[1].direction).to_equal("reverse")
+        expect(items[2].direction).to_equal("normal")
+        expect(items[1].timing).to_equal("linear")
+        expect(items[2].timing.starts_with("cubic-bezier")).to_equal(true)
+
+    it "reads the animation shorthand list":
+        val st = apply_decls(renderer_default_style(), "animation:spin 1s linear infinite, fade 2s ease-in 500ms both", 16)
+        val items = web_style_animation_items(st)
+        expect(items.len()).to_equal(2)
+        expect(items[0].name).to_equal("spin")
+        expect(items[0].duration_ms).to_equal(1000)
+        expect(items[0].iteration).to_equal("infinite")
+        expect(items[1].name).to_equal("fade")
+        expect(items[1].duration_ms).to_equal(2000)
+        expect(items[1].delay_ms).to_equal(500)
+        expect(items[1].timing).to_equal("ease-in")
+        expect(items[1].iteration).to_equal("1")
+        expect(items[1].fill_mode).to_equal("both")
+
+    it "reads the transition shorthand list and cycles the longhands":
+        val short = web_style_transition_items(apply_decls(renderer_default_style(), "transition:opacity 200ms linear, left 400ms linear 100ms, transform 100ms", 16))
+        expect(short.len()).to_equal(3)
+        expect(short[1].property).to_equal("left")
+        expect(short[1].duration_ms).to_equal(400)
+        expect(short[1].delay_ms).to_equal(100)
+        expect(short[2].timing).to_equal("ease")
+        val long = web_style_transition_items(apply_decls(renderer_default_style(), "transition-property:opacity,left,color;transition-duration:100ms,200ms;transition-timing-function:linear", 16))
+        expect(long[1].duration_ms).to_equal(200)
+        expect(long[2].duration_ms).to_equal(100)
+
+    it "drops the whole declaration when one item is invalid":
+        val st = apply_decls(renderer_default_style(), "transition:opacity 200ms linear;transition:left 100ms, opacity 1s 2s 3s", 16)
+        val items = web_style_transition_items(st)
+        expect(items.len()).to_equal(1)
+        expect(items[0].property).to_equal("opacity")
+        expect(web_style_transition_items(apply_decls(renderer_default_style(), "transition:none, opacity 1s", 16)).len()).to_equal(0)
