@@ -2,7 +2,7 @@
  * scripts/check/check-simpleos-reclaim-heap.shs. */
 #include <stdio.h>
 #include <string.h>
-#include "../../../examples/09_embedded/simple_os/arch/common/simpleos_heap_collect.h"
+#include "../../../../examples/09_embedded/simple_os/arch/common/simpleos_heap_collect.h"
 
 #define CAPACITY (4u << 20)
 static _Alignas(4096) unsigned char storage[CAPACITY];

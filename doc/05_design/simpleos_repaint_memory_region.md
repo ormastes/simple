@@ -84,7 +84,7 @@ pause in the input unless the reserve is reached. The kernel is not measured yet
 
 ## Tests
 
-`src/runtime/test/simpleos_heap_collect_selfcheck.c`, run by
+`test/01_unit/os/kernel/simpleos_heap_collect_selfcheck.c`, run by
 `scripts/check/check-simpleos-reclaim-heap.shs`: each address form; survivors
 reached through older blocks; a pinned device buffer; grown array storage; a
 deliberately hidden (XORed) pointer that the pattern mode must report; refusals; a
