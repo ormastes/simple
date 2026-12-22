@@ -134,10 +134,28 @@ typedef enum {
 
 typedef struct {
     HandleType type;
+    uint32_t gen; /* counts frees of this slot; part of the handle */
     void* ptr;
 } HandleEntry;
 
+/* handle = gen * MAX_HANDLES + slot. A handle kept after its free never names
+ * the slot's next user: two concurrent join-then-free callers both free. */
 static HandleEntry g_handles[MAX_HANDLES];
+
+static int64_t handle_of_slot(int64_t slot) {
+    return (int64_t)g_handles[slot].gen * MAX_HANDLES + slot;
+}
+
+/* Keeps handles far below the range that needs a boxed integer. */
+static uint32_t next_gen(uint32_t gen) { return (gen + 1) & 0x7fffffffU; }
+
+/* The slot a live handle names, 0 (never a slot) for any other word. The
+ * caller holds the table lock. */
+static int64_t slot_of_handle(int64_t handle) {
+    if (handle <= 0) return 0;
+    const int64_t slot = handle % MAX_HANDLES;
+    return handle == handle_of_slot(slot) ? slot : 0;
+}
 
 /* Freelist stack for O(1) handle alloc/free */
 static int64_t g_freelist[MAX_HANDLES];
@@ -190,9 +208,10 @@ static int64_t reserve_handle(void) {
 
     int64_t handle = 0;
     if (g_freelist_top >= 0) {
-        handle = g_freelist[g_freelist_top--];
-        g_handles[handle].type = HANDLE_RESERVED;
-        g_handles[handle].ptr = NULL;
+        const int64_t slot = g_freelist[g_freelist_top--];
+        handle = handle_of_slot(slot);
+        g_handles[slot].type = HANDLE_RESERVED;
+        g_handles[slot].ptr = NULL;
     }
 
     HANDLE_WRUNLOCK();
@@ -201,31 +220,26 @@ static int64_t reserve_handle(void) {
 }
 
 static void publish_handle(int64_t handle, HandleType type, void* ptr) {
-    if (handle <= 0 || handle >= MAX_HANDLES) {
-        return;
-    }
-
     HANDLE_WRLOCK();
+    const int64_t slot = slot_of_handle(handle);
 
-    if (g_handles[handle].type == HANDLE_RESERVED) {
-        g_handles[handle].type = type;
-        g_handles[handle].ptr = ptr;
+    if (slot && g_handles[slot].type == HANDLE_RESERVED) {
+        g_handles[slot].type = type;
+        g_handles[slot].ptr = ptr;
     }
 
     HANDLE_WRUNLOCK();
 }
 
 static void cancel_reserved_handle(int64_t handle) {
-    if (handle <= 0 || handle >= MAX_HANDLES) {
-        return;
-    }
-
     HANDLE_WRLOCK();
+    const int64_t slot = slot_of_handle(handle);
 
-    if (g_handles[handle].type == HANDLE_RESERVED) {
-        g_handles[handle].type = HANDLE_FREE;
-        g_handles[handle].ptr = NULL;
-        g_freelist[++g_freelist_top] = handle;
+    if (slot && g_handles[slot].type == HANDLE_RESERVED) {
+        g_handles[slot].type = HANDLE_FREE;
+        g_handles[slot].ptr = NULL;
+        g_handles[slot].gen = next_gen(g_handles[slot].gen);
+        g_freelist[++g_freelist_top] = slot;
     }
 
     HANDLE_WRUNLOCK();
@@ -237,9 +251,10 @@ static int64_t alloc_handle(HandleType type, void* ptr) {
 
     int64_t handle = 0;
     if (g_freelist_top >= 0) {
-        handle = g_freelist[g_freelist_top--];
-        g_handles[handle].type = type;
-        g_handles[handle].ptr = ptr;
+        const int64_t slot = g_freelist[g_freelist_top--];
+        handle = handle_of_slot(slot);
+        g_handles[slot].type = type;
+        g_handles[slot].ptr = ptr;
     }
 
     HANDLE_WRUNLOCK();
@@ -248,15 +263,12 @@ static int64_t alloc_handle(HandleType type, void* ptr) {
 }
 
 static void* get_handle(int64_t handle, HandleType expected_type) {
-    if (handle <= 0 || handle >= MAX_HANDLES) {
-        return NULL;
-    }
-
     HANDLE_RDLOCK();
+    const int64_t slot = slot_of_handle(handle);
 
     void* ptr = NULL;
-    if (g_handles[handle].type == expected_type) {
-        ptr = g_handles[handle].ptr;
+    if (slot && g_handles[slot].type == expected_type) {
+        ptr = g_handles[slot].ptr;
     }
 
     HANDLE_RDUNLOCK();
@@ -265,19 +277,37 @@ static void* get_handle(int64_t handle, HandleType expected_type) {
 }
 
 static void free_handle(int64_t handle) {
-    if (handle <= 0 || handle >= MAX_HANDLES) {
-        return;
-    }
-
     HANDLE_WRLOCK();
+    const int64_t slot = slot_of_handle(handle);
 
-    if (g_handles[handle].type != HANDLE_FREE) {
-        g_handles[handle].type = HANDLE_FREE;
-        g_handles[handle].ptr = NULL;
-        g_freelist[++g_freelist_top] = handle;
+    if (slot && g_handles[slot].type != HANDLE_FREE) {
+        g_handles[slot].type = HANDLE_FREE;
+        g_handles[slot].ptr = NULL;
+        g_handles[slot].gen = next_gen(g_handles[slot].gen);
+        g_freelist[++g_freelist_top] = slot;
     }
 
     HANDLE_WRUNLOCK();
+}
+
+/* get_handle and free_handle in one step: exactly one of several callers that
+ * free the same handle gets the pointer. */
+static void* take_handle(int64_t handle, HandleType expected_type) {
+    HANDLE_WRLOCK();
+    const int64_t slot = slot_of_handle(handle);
+
+    void* ptr = NULL;
+    if (slot && g_handles[slot].type == expected_type) {
+        ptr = g_handles[slot].ptr;
+        g_handles[slot].type = HANDLE_FREE;
+        g_handles[slot].ptr = NULL;
+        g_handles[slot].gen = next_gen(g_handles[slot].gen);
+        g_freelist[++g_freelist_top] = slot;
+    }
+
+    HANDLE_WRUNLOCK();
+
+    return ptr;
 }
 
 /* Scalar TLS has a raw i64 ABI, distinct from the tagged RuntimeValue TLS.
@@ -838,8 +868,9 @@ typedef struct {
     int64_t          result;
     SplThreadFlag    done;
     SplThreadFlag    joined;
-    /* Two owners: the worker and the public handle. Whichever releases
-     * last frees td, so free() before the worker finishes is safe. */
+    /* Owners: the worker, the public handle, and each call that is using td.
+     * Whichever releases last frees td, so free() is safe before the worker
+     * finishes and while another thread is joining. */
 #ifdef SPL_THREAD_PTHREAD
     int              refs;
     pthread_t        thread;
@@ -857,6 +888,24 @@ static int rt_thread_data_release(RtThreadData* td) {
 #endif
 }
 
+/* td behind a live handle, with one more reference, or NULL. The table lock
+ * keeps the handle's own reference alive while this one is added, so a
+ * concurrent rt_thread_free cannot free td under the caller. */
+static RtThreadData* spl_thread_data_acquire(int64_t handle) {
+    HANDLE_RDLOCK();
+    const int64_t slot = slot_of_handle(handle);
+    RtThreadData* td = slot && g_handles[slot].type == HANDLE_THREAD ? (RtThreadData*)g_handles[slot].ptr : NULL;
+    if (td) {
+#ifdef SPL_THREAD_PTHREAD
+        __atomic_add_fetch(&td->refs, 1, __ATOMIC_RELAXED);
+#else
+        InterlockedIncrement(&td->refs);
+#endif
+    }
+    HANDLE_RDUNLOCK();
+    return td;
+}
+
 /* Frees td and drops the worker pin on its closure, exactly once. */
 static void spl_thread_data_free(RtThreadData* td) {
     if (td->pinned_closure) rt_closure_release(td->pinned_closure);
@@ -864,6 +913,10 @@ static void spl_thread_data_free(RtThreadData* td) {
     if (td->thread) CloseHandle(td->thread);
 #endif
     SPL_FREE(td);
+}
+
+static void spl_thread_data_unref(RtThreadData* td) {
+    if (rt_thread_data_release(td)) spl_thread_data_free(td);
 }
 
 /* rt_native_address_is_code is defined in rt_native_code_probe_private.h and
@@ -958,9 +1011,10 @@ static DWORD WINAPI rt_isolated_wrapper_win(LPVOID raw) {
  *                         entries are the Simple-facing ones: kind VALUE.
  *   join(h)               waits once and returns the result; a repeat join
  *                         returns nil. The handle stays valid until free.
- *   free(h)               releases the handle (detaching an unjoined thread).
  *                         Of several concurrent joins one waits and gets the
  *                         result, the others return nil at once.
+ *   free(h)               releases the handle (detaching an unjoined thread),
+ *                         also while another thread is still joining it.
  *   id(h)                 C reports the OS thread id (also after join), Rust
  *                         a spawn counter.
  * Known divergence: Rust deep-copies `data` (clone_for_isolated_thread); C
@@ -1120,37 +1174,44 @@ int64_t rt_thread_spawn_isolated_with_args(int64_t fn_ptr, int64_t data1, int64_
 }
 
 int64_t rt_thread_join(int64_t handle) {
-    RtThreadData* td = (RtThreadData*)get_handle(handle, HANDLE_THREAD);
+    RtThreadData* td = spl_thread_data_acquire(handle);
     if (!td) return 0;
-    if (spl_thread_flag_swap(&td->joined, 1)) return (int64_t)RT_NIL;
+    int64_t result = (int64_t)RT_NIL;
+    if (!spl_thread_flag_swap(&td->joined, 1)) {
 #ifdef SPL_THREAD_PTHREAD
-    pthread_join(td->thread, NULL);
+        pthread_join(td->thread, NULL);
 #else
-    WaitForSingleObject(td->thread, INFINITE);
+        WaitForSingleObject(td->thread, INFINITE);
 #endif
-    return td->result;
+        result = td->result;
+    }
+    spl_thread_data_unref(td);
+    return result;
 }
 
 int64_t rt_thread_is_done(int64_t handle) {
-    RtThreadData* td = (RtThreadData*)get_handle(handle, HANDLE_THREAD);
+    RtThreadData* td = spl_thread_data_acquire(handle);
     if (!td) return 1;
-    return spl_thread_flag_load_acquire(&td->done) ? 1 : 0;
+    const int done = spl_thread_flag_load_acquire(&td->done);
+    spl_thread_data_unref(td);
+    return done ? 1 : 0;
 }
 
 int64_t rt_thread_id(int64_t handle) {
-    RtThreadData* td = (RtThreadData*)get_handle(handle, HANDLE_THREAD);
+    RtThreadData* td = spl_thread_data_acquire(handle);
     if (!td) return 0;
 #ifdef SPL_THREAD_PTHREAD
-    return (int64_t)(intptr_t)td->thread;
+    const int64_t id = (int64_t)(intptr_t)td->thread;
 #else
-    return (int64_t)GetThreadId(td->thread);
+    const int64_t id = (int64_t)GetThreadId(td->thread);
 #endif
+    spl_thread_data_unref(td);
+    return id;
 }
 
 void rt_thread_free(int64_t handle) {
-    RtThreadData* td = (RtThreadData*)get_handle(handle, HANDLE_THREAD);
+    RtThreadData* td = (RtThreadData*)take_handle(handle, HANDLE_THREAD);
     if (!td) return;
-    free_handle(handle);
     const int was_joined = spl_thread_flag_swap(&td->joined, 1);
 #ifdef SPL_THREAD_PTHREAD
     if (!was_joined) pthread_detach(td->thread);
@@ -1158,7 +1219,7 @@ void rt_thread_free(int64_t handle) {
     (void)was_joined; /* the thread handle is closed with td */
 #endif
     /* An unjoined worker may still be running: it frees td on exit. */
-    if (rt_thread_data_release(td)) spl_thread_data_free(td);
+    spl_thread_data_unref(td);
 }
 
 #if defined(SIMPLE_RUNTIME_THREAD_RUST_OWNER)

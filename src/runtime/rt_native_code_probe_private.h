@@ -19,6 +19,8 @@
     #if defined(__linux__)
         #include <errno.h>
         #include <fcntl.h>
+        #include <sys/syscall.h>
+        #include <sys/uio.h>
         #include <unistd.h>
     #endif
     #if defined(__APPLE__)
@@ -184,6 +186,27 @@ static inline int spl_linux_address_access(uint64_t addr) {
 }
 #endif
 
+#if defined(__linux__)
+/* 1 when two words at addr can be read, 0 when not, -1 when the kernel or a
+ * seccomp filter does not offer the call. Never faults. */
+static inline int spl_linux_two_words_readable(uint64_t addr) {
+#if defined(SYS_process_vm_readv)
+    int64_t words[2];
+    struct iovec to = {words, sizeof(words)};
+    struct iovec from = {(void*)(uintptr_t)(addr & ~(uint64_t)RT_NATIVE_PTR_TAG_BITS), sizeof(words)};
+    const int saved_errno = errno;
+    const long got = syscall(SYS_process_vm_readv, (long)getpid(), &to, 1L, &from, 1L, 0L);
+    const int failure = errno;
+    errno = saved_errno;
+    if (got >= 0) return got == (long)sizeof(words);
+    return failure == EFAULT ? 0 : -1;
+#else
+    (void)addr;
+    return -1;
+#endif
+}
+#endif
+
 /* 1 when two machine words at addr are committed and readable, 0 when they
  * provably are not, -1 when this host has no fault-free probe: the BSDs, and
  * Linux without a readable /proc/self/maps. */
@@ -208,6 +231,9 @@ static inline int spl_native_record_readable(int64_t addr) {
     }
     return 1;
 #elif defined(__linux__)
+    /* One system call, whatever the number of mappings. */
+    const int probed = spl_linux_two_words_readable((uint64_t)addr);
+    if (probed >= 0) return probed;
     const uint64_t last = (uint64_t)addr + 2 * sizeof(int64_t) - 1;
     const int first_access = spl_linux_address_access((uint64_t)addr);
     if (first_access < 0) return -1;
@@ -237,8 +263,20 @@ static inline int spl_native_entry_is_code(int64_t addr) {
 #if defined(_WIN32) || defined(_WIN64) || defined(__APPLE__)
     return 0;
 #elif defined(__linux__)
+    /* The walk costs milliseconds in a process with tens of thousands of
+     * mappings, so pages it found executable are remembered, and trusted while
+     * they are still readable. Only a page that was unmapped and then reused
+     * for data is wrongly accepted. A miss is never remembered, so new JIT
+     * code is always seen. */
+    static uint64_t code_pages[256];
+    const uint64_t start = ((uint64_t)addr & ~(uint64_t)RT_NATIVE_PTR_TAG_BITS) & ~4095ULL;
+    uint64_t* seen = &code_pages[(start >> 12) % 256];
+    if (__atomic_load_n(seen, __ATOMIC_RELAXED) == start && spl_linux_two_words_readable(start) == 1) return 1;
     const int access = spl_linux_address_access((uint64_t)addr);
-    return access < 0 ? -1 : (access & SPL_MAPPING_EXEC) != 0;
+    if (access < 0) return -1;
+    if (!(access & SPL_MAPPING_EXEC)) return 0;
+    __atomic_store_n(seen, start, __ATOMIC_RELAXED);
+    return 1;
 #else
     return -1;
 #endif
