@@ -774,38 +774,16 @@ kernel void kernel_draw_rounded_rect(
 
 // ---- kernel_draw_rounded_rect_outline ----
 
-// Bit-exact membership test for CPU sw_corner_arc(radius=rad) at
-// quadrant-local offset (ax, ay) (both >= 0): replays the same midpoint
-// circle recurrence sw_corner_arc uses and checks whether (ax,ay) or the
-// swapped (ay,ax) point was emitted. sw_corner_arc draws a THIN 1px ring,
-// not a filled disc/annulus, so this cannot be replaced by a distance test.
-inline bool _rr_ring_hit(int rad, int ax, int ay) {
-    if (rad < 0) return false;
-    int px = rad;
-    int py = 0;
-    int d = 1 - rad;
-    while (px >= py) {
-        if ((px == ax && py == ay) || (py == ax && px == ay)) return true;
-        py += 1;
-        if (d <= 0) {
-            d += 2 * py + 1;
-        } else {
-            px -= 1;
-            d += 2 * py - 2 * px + 1;
-        }
-    }
-    return false;
+// Fourth power for the large-radius (squircle) corner, else the square.
+static inline long _rr_axis(long v, bool quartic) {
+    long s = v * v;
+    return quartic ? s * s : s;
 }
 
-// Thick rounded-rect OUTLINE. Matches CPU
-// SoftwareBackend.draw_rounded_rect_outline: straight edges of `thickness`
-// width/height, plus, for each of the `thickness` offsets, a THIN
-// midpoint-circle corner ring at radius (r-off) (sw_corner_arc) — NOT a
-// filled annulus. 2D dispatch over the [0,w) x [0,h) bounding box; each
-// pixel is set if it is covered by the union of those primitives. Since
-// every primitive writes the same opaque color, the per-pixel union test is
-// bit-exact with the CPU loop (which overwrites covered pixels). Integer
-// arithmetic only — no float/sqrt.
+// Thick rounded-rect outline: twin of SoftwareBackend.draw_rounded_rect_outline.
+// Straight edges are solid; a corner pixel is blended by its 4x4 subpixel hits
+// between the inner and outer radius (sw_corner_arc_aa, Q2 integer units).
+// A translucent colour is blended once per pixel, also where edges overlap.
 kernel void kernel_draw_rounded_rect_outline(
     device uint* fb                         [[buffer(0)]],
     constant RoundedRectOutlineParams& p    [[buffer(1)]],
@@ -817,6 +795,7 @@ kernel void kernel_draw_rounded_rect_outline(
     if (lx >= p.w || ly >= p.h) return;
 
     int r = p.radius;
+    if (r < 0) r = 0;
     if (r > p.w / 2) r = p.w / 2;
     if (r > p.h / 2) r = p.h / 2;
     int t = p.thickness;
@@ -836,61 +815,34 @@ kernel void kernel_draw_rounded_rect_outline(
     // Right edge: rect(x+w-t, y+r, t, span_h) -> cols [w-t, w)
     if (span_h > 0 && lx >= p.w - t && lx < p.w && ly >= r && ly < r + span_h) covered = true;
 
-    // Corner rings: for ax,ay in [0, r] (quadrant-local offset from the
-    // corner center), covered if (ax,ay) is on the sw_corner_arc ring for
-    // ANY of the t radii r, r-1, ..., r-t+1. Corner centers (local coords):
-    //   TL = (r, r)            TR = (w-1-r, r)
-    //   BL = (r, h-1-r)        BR = (w-1-r, h-1-r)
+    uint ca = (p.color >> 24) & 255u;
     if (!covered) {
-        int tlx = r;
-        int tly = r;
-        int trx = p.w - 1 - r;
-        int bry = p.h - 1 - r;
-        // top-left: ax = tlx-lx, ay = tly-ly
-        if (!covered) {
-            int ax = tlx - lx; int ay = tly - ly;
-            if (ax >= 0 && ax <= r && ay >= 0 && ay <= r) {
-                for (int off = 0; off < t; off++) {
-                    if (_rr_ring_hit(r - off, ax, ay)) { covered = true; break; }
-                }
+        // Offsets from the nearest corner centre; both must point outwards.
+        int ax = max(r - lx, lx - (p.w - 1 - r));
+        int ay = max(r - ly, ly - (p.h - 1 - r));
+        if (r <= 0 || t <= 0 || ax < 1 || ay < 1) return;
+        int r_in = max(r - t, 0);
+        bool quartic = r >= 16 && r <= 200;
+        long outer = _rr_axis((long)r * 4 + 2, quartic);
+        long inner = _rr_axis(max((long)r_in * 4 - 2, 0L), quartic);
+        uint hits = 0u;
+        for (int sy = 0; sy < 4; sy++) {
+            long y2 = _rr_axis((long)ay * 4 - 2 + sy, quartic);
+            for (int sx = 0; sx < 4; sx++) {
+                long d = _rr_axis((long)ax * 4 - 2 + sx, quartic) + y2;
+                if (d >= inner && d <= outer) hits++;
             }
         }
-        // top-right: ax = lx-trx, ay = tly-ly
-        if (!covered) {
-            int ax = lx - trx; int ay = tly - ly;
-            if (ax >= 0 && ax <= r && ay >= 0 && ay <= r) {
-                for (int off = 0; off < t; off++) {
-                    if (_rr_ring_hit(r - off, ax, ay)) { covered = true; break; }
-                }
-            }
-        }
-        // bottom-left: ax = tlx-lx, ay = ly-bry
-        if (!covered) {
-            int ax = tlx - lx; int ay = ly - bry;
-            if (ax >= 0 && ax <= r && ay >= 0 && ay <= r) {
-                for (int off = 0; off < t; off++) {
-                    if (_rr_ring_hit(r - off, ax, ay)) { covered = true; break; }
-                }
-            }
-        }
-        // bottom-right: ax = lx-trx, ay = ly-bry
-        if (!covered) {
-            int ax = lx - trx; int ay = ly - bry;
-            if (ax >= 0 && ax <= r && ay >= 0 && ay <= r) {
-                for (int off = 0; off < t; off++) {
-                    if (_rr_ring_hit(r - off, ax, ay)) { covered = true; break; }
-                }
-            }
-        }
+        ca = (ca * hits + 8u) / 16u;
     }
-
-    if (!covered) return;
+    if (ca == 0u) return;
 
     int px = p.x + lx;
     int py = p.y + ly;
     if (px < 0 || px >= p.fb_w || py < 0 || py >= p.fb_h) return;
     if (!inside_clip(px, py, clip)) return;
-    fb[py * p.fb_w + px] = p.color;
+    int idx = py * p.fb_w + px;
+    fb[idx] = blend_src_over((p.color & 0x00FFFFFFu) | (ca << 24), fb[idx]);
 }
 
 // ---- kernel_draw_triangle_filled ----
@@ -1065,6 +1017,113 @@ kernel void kernel_composite_image(
     uint scaled_alpha = (alpha * opacity + 500u) / 1000u;
     uint scaled = (color & 0x00FFFFFFu) | (scaled_alpha << 24);
     fb[dst_idx] = blend_src_over_image(scaled, fb[dst_idx]);
+}
+
+// ---- kernel_shadow_rect ----
+// Metal twin of shaders/shadow_rect.comp and emu_draw_shadow_rect: the host
+// uploads the two 1-D coverage profiles (prof_x then prof_y); each thread
+// blends its own framebuffer pixel in place.
+struct ShadowRectParams {
+    int mx;
+    int my;
+    int mw;
+    int mh;
+    int fb_w;
+    int fb_h;
+    uint color; // alpha already normalised by the host
+};
+
+static inline int shadow_premul_over(int s, int cov, int d, int ida, int inv, int oa) {
+    int p = (s * cov + 127) / 255 + (((d * ida + 127) / 255) * inv + 127) / 255;
+    int v = (p * 255 + oa / 2) / oa;
+    return v > 255 ? 255 : v;
+}
+
+kernel void kernel_shadow_rect(
+    device uint* fb                       [[buffer(0)]],
+    constant ShadowRectParams& p          [[buffer(1)]],
+    device const uint* prof               [[buffer(2)]],
+    constant ClipParams& clip             [[buffer(4)]],
+    uint2 tid                             [[thread_position_in_grid]]
+) {
+    int px = (int)tid.x;
+    int py = (int)tid.y;
+    if (px >= p.mw || py >= p.mh) return;
+    int fx = p.mx + px;
+    int fy = p.my + py;
+    if (fx < 0 || fx >= p.fb_w || fy < 0 || fy >= p.fb_h) return;
+    if (!inside_clip(fx, fy, clip)) return;
+    int sa = (int)((p.color >> 24) & 255u);
+    int cov = (((int)prof[px] * (int)prof[p.mw + py] + 127) / 255 * sa + 127) / 255;
+    if (cov <= 0) return;
+    int idx = fy * p.fb_w + fx;
+    uint dstv = fb[idx];
+    int da = (int)((dstv >> 24) & 255u);
+    if (da != 255 && (cov >= 255 || da == 0)) {
+        fb[idx] = ((uint)min(cov, 255) << 24) | (p.color & 0x00FFFFFFu);
+        return;
+    }
+    int inv = 255 - cov;
+    int oa = da == 255 ? 255 : cov + (da * inv + 127) / 255;
+    uint outv = (uint)oa << 24;
+    for (int shift = 16; shift >= 0; shift -= 8) {
+        int s = (int)((p.color >> shift) & 255u);
+        int d = (int)((dstv >> shift) & 255u);
+        int r = da == 255 ? (s * cov + d * inv) / 255 : shadow_premul_over(s, cov, d, da, inv, oa);
+        outv |= (uint)r << shift;
+    }
+    fb[idx] = outv;
+}
+
+// ---- kernel_css_group_restore ----
+// Metal twin of shaders/css_group_restore.comp and
+// css_opacity_group_composite_pixel (Chrome saveLayerAlpha restore).
+struct CssGroupParams {
+    int x0;
+    int y0;
+    int w;
+    int h;
+    int fb_w;
+    int fb_h;
+    int alpha8;
+};
+
+kernel void kernel_css_group_restore(
+    device uint* fb                       [[buffer(0)]],
+    constant CssGroupParams& p            [[buffer(1)]],
+    device const uint* layer              [[buffer(2)]],
+    constant ClipParams& clip             [[buffer(4)]],
+    uint2 tid                             [[thread_position_in_grid]]
+) {
+    int lx = (int)tid.x;
+    int ly = (int)tid.y;
+    if (lx >= p.w || ly >= p.h) return;
+    int fx = p.x0 + lx;
+    int fy = p.y0 + ly;
+    if (fx < 0 || fx >= p.fb_w || fy < 0 || fy >= p.fb_h) return;
+    if (!inside_clip(fx, fy, clip)) return;
+    uint s = layer[ly * p.w + lx];
+    int la = (int)((s >> 24) & 255u);
+    if (la == 0 || p.alpha8 <= 0) return;
+    int fi = fy * p.fb_w + fx;
+    uint d = fb[fi];
+    int da = (int)((d >> 24) & 255u);
+    int sc = p.alpha8 + 1;
+    int q = 0xFFFF - la * sc;
+    int ds = (q + (q >> 8)) >> 8;
+    int oa = da >= 255 ? 255 : ((la * sc + da * ds) >> 8);
+    uint outv = (uint)oa << 24;
+    for (int shift = 16; shift >= 0; shift -= 8) {
+        int l = (int)((s >> shift) & 255u);
+        int dc = (int)((d >> shift) & 255u);
+        if (la < 255) l = (l * la + 127) / 255;
+        if (da < 255) dc = (dc * da + 127) / 255;
+        int c = (l * sc + dc * ds) >> 8;
+        if (oa <= 0) c = 0;
+        else if (oa < 255) c = min((c * 255 + oa / 2) / oa, 255);
+        outv |= (uint)c << shift;
+    }
+    fb[fi] = outv;
 }
 
 // lut_lookup: GpuLut dense-kind lookup (design GpuLut §3.1/§3.2).

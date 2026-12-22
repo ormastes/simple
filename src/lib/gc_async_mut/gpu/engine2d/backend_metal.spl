@@ -6,7 +6,9 @@
 
 use std.gc_async_mut.gpu.engine2d.backend.{RenderBackend, Engine2DExtended, Engine2DReadback, engine2d_readback, engine2d_readback_with_identity, ReadbackSource, readback_source_label}
 use std.gpu.engine2d.backend_software.{SoftwareBackend}
-use std.gpu.engine2d.backend_emu_adv.{emu_draw_image_blend}
+use std.gpu.engine2d.backend_emu_adv.{emu_draw_image_blend, emu_draw_image_scaled, emu_scaled_image_block}
+use std.gc_async_mut.gpu.engine2d.css_opacity_group.{css_opacity_group_alpha8_milli}
+use std.gpu.engine2d.helpers.blur_kernel.{engine2d_blur_step_profile}
 use std.gpu.engine2d.backend_probe.{BackendProbeResult}
 use std.gpu.engine2d.glyph.{glyph_height, glyph_advance, glyph_atlas_dense_values, glyph_atlas_index_for_char_code}
 use std.gpu.engine2d.backend_metal_runtime_ops.{metal_buffer_download_ptr, metal_buffer_upload_ptr, metal_set_bytes_ptr, metal_u32s_from_ptr, metal_write_u32s_to_ptr, gpu_lut_pack_dense, gpu_lut_free, gpu_lut_dense_byte_len}
@@ -228,6 +230,28 @@ fn metal_host_read_i64(ptr: i64, offset: i64) -> i64:
 fn _metal_env_flag(name: text) -> bool:
     (env_get(name) ?? "") == "1"
 
+# Pack `count` u32 pixels into a host buffer of exactly `count` words. The
+# one-call copy is the default (SIMPLE_ONE_CALL_UPLOAD=0 forces the scalar
+# loop). It writes EVERY array element, so it is only taken when the array
+# length equals `count`: a longer array would run past the host buffer.
+fn _metal_pack_pixels(host: i64, pixels: [u32], count: i64) -> bool:
+    if host == 0 or count <= 0 or pixels.len().to_i64() < count:
+        return false
+    if (env_get("SIMPLE_BULK_UPLOAD") ?? "") == "cdylib":
+        # Loud error, never a silent per-pixel fallback, on an explicit request.
+        if bulk_upload_u32s(host, pixels, count):
+            return true
+        print "backend_metal: SIMPLE_BULK_UPLOAD=cdylib requested but libspl_gpu_transfer could not be loaded — build it with: sh scripts/build/build_spl_gpu_transfer.shs (or set SIMPLE_SPL_GPU_TRANSFER_PATH)"
+        return false
+    if (env_get("SIMPLE_ONE_CALL_UPLOAD") ?? "") != "0" and pixels.len().to_i64() == count:
+        if metal_write_u32s_to_ptr(host, pixels) == count:
+            return true
+    var i: i64 = 0
+    while i < count:
+        metal_host_write_i32(host, i * 4, pixels[i as i32].to_i64())
+        i = i + 1
+    true
+
 enum MetalErrorKind:
     NotAvailable
     DeviceLost
@@ -316,6 +340,7 @@ class MetalBackend:
     clip_w: i32
     clip_h: i32
     clip_enabled: bool
+    readback_checksum: i64
     dirty: bool
     initialized: bool
     gpu_frame_complete: bool
@@ -371,6 +396,7 @@ fn make_metal_backend() -> MetalBackend:
         clip_w: 0,
         clip_h: 0,
         clip_enabled: false,
+        readback_checksum: -1,
         gpu_only: false,
         device_identity: 0,
         last_image_blend_target: "",
@@ -883,7 +909,8 @@ impl RenderBackend for MetalBackend:
                 return engine2d_readback([], "completion_unknown")
         if self.gpu_frame_complete:
             val need_ck = self.cpu_composite_reason == ""
-            val (gpu_pixels, ck) = self._read_pixels_gpu_only_with_checksum(need_ck)
+            val gpu_pixels = self._read_pixels_gpu_only_with_checksum(need_ck)
+            val ck = self.readback_checksum
             if gpu_pixels.len() == (self.w * self.h):
                 val source = metal_resolve_gpu_only_readback_source(self.cpu_composite_reason)
                 if self.cpu_composite_reason != "":
@@ -1182,28 +1209,32 @@ impl MetalBackend:
         self.readback_host_cap = need_bytes
         ptr
 
-    me _read_pixels_gpu_only_with_checksum(compute_checksum: bool) -> ([u32], i64):
+    # The checksum lands in `readback_checksum` (-1 when not computed or failed)
+    # instead of a ([u32], i64) result: unpacking the array out of a tuple makes
+    # native codegen copy it element by element (~53 ns/px, 440 ms at 4K).
+    me _read_pixels_gpu_only_with_checksum(compute_checksum: bool) -> [u32]:
+        self.readback_checksum = -1
         if not self._flush_metal_shape_batch():
             self.gpu_frame_complete = false
-            return ([], -1)
+            return []
         if self.font.flush() < 0 or self.font.completion_unknown:
             self.gpu_frame_complete = false
             self.last_error = "Metal deferred font batch failed to submit before readback"
-            return ([], -1)
+            return []
         if not self.initialized or self.d_framebuffer == 0:
             self.last_error = "Metal GPU-only readback unavailable: backend not initialized or framebuffer missing"
-            return ([], -1)
+            return []
         val total_i32 = self.w * self.h
         val total_pixels = _metal_i64(total_i32)
         val byte_size = total_pixels * 4
         val host = self._acquire_readback_host(byte_size + 8)
         if host == 0:
             self.last_error = "Metal GPU-only readback host allocation failed"
-            return ([], -1)
+            return []
         val ok = metal_buffer_download_ptr(host, self.d_framebuffer, byte_size)
         if ok == 0:
             self.last_error = "Metal GPU-only framebuffer download failed"
-            return ([], -1)
+            return []
         val ck = if compute_checksum: metal_sffi_u32_checksum_raw(host, total_pixels) else: -1
         # Default-on one-call bulk readback (`rt_u32s_from_raw`); set
         # SIMPLE_ONE_CALL_READBACK=0 to force the scalar fallback path.
@@ -1212,9 +1243,10 @@ impl MetalBackend:
             val fast_pixels = metal_u32s_from_ptr(host, total_pixels)
             if fast_pixels.len() != total_i32:
                 self.last_error = "Metal GPU-only one-call conversion length mismatch"
-                return ([], -1)
+                return []
             self.last_error = ""
-            return (fast_pixels, ck)
+            self.readback_checksum = ck
+            return fast_pixels
         var pixels: [u32] = [0u32; total_i32]
         var i: i64 = 0
         while i < total_pixels:
@@ -1225,11 +1257,11 @@ impl MetalBackend:
                 pixels[i as i32] = ((pair >> 32) & 0xFFFFFFFF) as u32
                 i = i + 1
         self.last_error = ""
-        (pixels, ck)
+        self.readback_checksum = ck
+        pixels
 
     me read_pixels_gpu_only() -> [u32]:
-        val (pixels, _ck) = self._read_pixels_gpu_only_with_checksum(false)
-        pixels
+        self._read_pixels_gpu_only_with_checksum(false)
 
     # Disable CPU mirror rasterization. At native Retina resolution the mirror
     # would duplicate millions of pixels of work per op under the interpreter.
@@ -1483,15 +1515,9 @@ impl MetalBackend:
         val host = metal_host_alloc(byte_size)
         if host == 0:
             return false
-        if _metal_env_flag("SIMPLE_ONE_CALL_UPLOAD"):
-            if metal_write_u32s_to_ptr(host, self.mirror.buf) != total_pixels:
-                metal_host_free(host)
-                return false
-        else:
-            var i: i64 = 0
-            while i < total_pixels:
-                metal_host_write_i32(host, i * 4, self.mirror.buf[i as i32].to_i64())
-                i = i + 1
+        if not _metal_pack_pixels(host, self.mirror.buf, total_pixels):
+            metal_host_free(host)
+            return false
         val uploaded = metal_buffer_upload_ptr(self.d_framebuffer, host, byte_size) != 0
         metal_host_free(host)
         if uploaded and self.cpu_composite_reason == "":
@@ -1604,19 +1630,9 @@ impl MetalBackend:
         val host = metal_host_alloc(byte_size)
         if host == 0:
             return false
-        if _metal_env_flag("SIMPLE_ONE_CALL_UPLOAD"):
-            if metal_write_u32s_to_ptr(host, pixels) != total_pixels:
-                metal_host_free(host)
-                return false
-        elif (env_get("SIMPLE_BULK_UPLOAD") ?? "") == "cdylib":
-            if not bulk_upload_u32s(host, pixels, total_pixels):
-                metal_host_free(host)
-                return false
-        else:
-            var i: i64 = 0
-            while i < total_pixels:
-                metal_host_write_i32(host, i * 4, pixels[i as i32].to_i64())
-                i = i + 1
+        if not _metal_pack_pixels(host, pixels, total_pixels):
+            metal_host_free(host)
+            return false
 
         val src_buf = metal_sffi_alloc_buffer(self.session.device, byte_size)
         if src_buf == 0:
@@ -1698,6 +1714,130 @@ impl MetalBackend:
         self.pending_composite_source = 0
         true
 
+    # Submit one 28-byte-params kernel that reads `source` (buffer 2) and writes
+    # the framebuffer, and wait. Always frees `params`; frees `source` when owned.
+    # The caller must have flushed. False before submission leaves the frame
+    # untouched; a failed submission also clears `initialized`.
+    me _run_metal_source_kernel(pipeline: i64, params: i64, source: i64, owns_source: bool, grid_w: i32, grid_h: i32, label: text) -> bool:
+        val owned = if owns_source: source else: 0
+        val cmd = metal_sffi_create_command_buffer(self.command_queue)
+        val encoder = if cmd != 0: metal_sffi_create_compute_encoder(cmd) else: 0
+        var encoded = encoder != 0 and metal_sffi_set_buffer(encoder, self.d_framebuffer, 0, 0)
+        encoded = encoded and (metal_set_bytes_ptr(encoder, params, 28, 1) != 0)
+        encoded = encoded and metal_sffi_set_buffer(encoder, source, 0, 2)
+        encoded = encoded and self._bind_metal_clip(encoder)
+        encoded = encoded and metal_sffi_dispatch_compute(encoder, pipeline,
+            (grid_w.to_i64() + 15) / 16, (grid_h.to_i64() + 15) / 16, 1, 16, 16, 1)
+        encoded = encoded and metal_sffi_end_compute_encoder(encoder)
+        metal_host_free(params)
+        if not encoded:
+            metal_sffi_release_uncommitted_submission(cmd, encoder, owned)
+            return false
+        val done = self._submit_and_wait_metal_command(cmd, encoder, owned,
+            label + " commit failed", label + " completion unknown")
+        self.gpu_frame_complete = done
+        self.dirty = self.dirty or done
+        done
+
+    # Blurred box shadow on the device: the host builds the two 1-D coverage
+    # profiles with the same function emu_draw_shadow_rect uses, the kernel
+    # blends the pixels. False means nothing was drawn (take the CPU path).
+    me draw_shadow_rect_device(x: i32, y: i32, w: i32, h: i32, offset_x: i32, offset_y: i32, blur_r: i32, color: u32) -> bool:
+        if (not self.initialized or not self.gpu_frame_complete or self.d_framebuffer == 0 or
+            self.session.pipe_shadow_rect == 0 or self.mirror.mask_buf.len() > 0 or
+            w <= 0 or h <= 0 or blur_r <= 0):
+            return false
+        val sx = x + offset_x
+        val sy = y + offset_y
+        val pad = 2 * blur_r
+        # Only the in-frame part of the padded region is profiled and drawn.
+        val x0: i32 = if sx - pad > 0: sx - pad else: 0
+        val y0: i32 = if sy - pad > 0: sy - pad else: 0
+        val x1: i32 = if sx + w + pad < self.w: sx + w + pad else: self.w
+        val y1: i32 = if sy + h + pad < self.h: sy + h + pad else: self.h
+        if x1 <= x0 or y1 <= y0:
+            return true
+        if not self._flush_metal_shape_batch() or self.font.flush() < 0:
+            return false
+        if self.pending_composite_command != 0:
+            return false
+        var prof: [u32] = []
+        for v in engine2d_blur_step_profile(sx, sx + w, x0, x1, blur_r * 500):
+            prof.push(v as u32)
+        for v in engine2d_blur_step_profile(sy, sy + h, y0, y1, blur_r * 500):
+            prof.push(v as u32)
+        val words = (x1 - x0).to_i64() + (y1 - y0).to_i64()
+        val host = metal_host_alloc(words * 4)
+        if host == 0:
+            return false
+        val source = if _metal_pack_pixels(host, prof, words): metal_sffi_alloc_buffer(self.session.device, words * 4) else: 0
+        val uploaded = source != 0 and metal_buffer_upload_ptr(source, host, words * 4) != 0
+        metal_host_free(host)
+        val params = if uploaded: metal_host_alloc(28) else: 0
+        if params == 0:
+            if source != 0:
+                metal_sffi_free_buffer(source)
+            return false
+        # A zero alpha byte means a bare 0x00RRGGBB, opaque, as in the CPU path.
+        val opaque_color: u32 = if ((color >> 24) & 0xFFu32) == 0u32: color | 0xFF000000u32 else: color
+        metal_host_write_i32(params, 0, x0.to_i64())
+        metal_host_write_i32(params, 4, y0.to_i64())
+        metal_host_write_i32(params, 8, (x1 - x0).to_i64())
+        metal_host_write_i32(params, 12, (y1 - y0).to_i64())
+        metal_host_write_i32(params, 16, self.w.to_i64())
+        metal_host_write_i32(params, 20, self.h.to_i64())
+        metal_host_write_i32(params, 24, opaque_color.to_i64())
+        val drawn = self._run_metal_source_kernel(self.session.pipe_shadow_rect,
+            params, source, true, x1 - x0, y1 - y0, "Metal shadow")
+        if drawn and not self.gpu_only:
+            self.mirror.draw_shadow_rect(x, y, w, h, offset_x, offset_y, blur_r, color)
+        drawn
+
+    # Composite another MetalBackend's framebuffer onto this one on the device:
+    # no readback, no upload. `css_group` picks the Chrome group-restore rule, else
+    # the milli composite of _dispatch_metal_image_composite. Either kernel
+    # bounds-checks each pixel, so a partly off-frame layer is fine.
+    # False means nothing was drawn and the caller may take the readback path;
+    # a failed submit also clears `initialized`.
+    me draw_layer_device(mut layer: MetalBackend, x: i32, y: i32, opacity_milli: i32, css_group: bool) -> bool:
+        val pipeline = if css_group: self.session.pipe_css_group_restore else: self.session.pipe_image_composite
+        # The CPU mirror is not updated here, so a mirrored backend is declined.
+        if (not self.gpu_only or not self.initialized or not self.gpu_frame_complete or
+            not layer.initialized or not layer.gpu_frame_complete or
+            pipeline == 0 or
+            self.d_framebuffer == 0 or layer.d_framebuffer == 0 or
+            layer.d_framebuffer == self.d_framebuffer or
+            layer.session.device != self.session.device or
+            self._gpu_only_mask_emulation_active() or
+            layer.mirror.mask_buf.len() > 0 or
+            opacity_milli <= 0 or opacity_milli > 1000):
+            return false
+        if not layer._flush_metal_shape_batch() or layer.font.flush() < 0 or layer.font.completion_unknown:
+            return false
+        if not self._flush_metal_shape_batch() or self.font.flush() < 0:
+            return false
+        if self.pending_composite_command != 0:
+            return false
+        val params = metal_host_alloc(28)
+        if params == 0:
+            return false
+        metal_host_write_i32(params, 0, x.to_i64())
+        metal_host_write_i32(params, 4, y.to_i64())
+        metal_host_write_i32(params, 8, layer.w.to_i64())
+        metal_host_write_i32(params, 12, layer.h.to_i64())
+        metal_host_write_i32(params, 16, self.w.to_i64())
+        metal_host_write_i32(params, 20, self.h.to_i64())
+        val opacity = if css_group: css_opacity_group_alpha8_milli(opacity_milli) else: opacity_milli
+        metal_host_write_i32(params, 24, opacity.to_i64())
+        # The layer keeps ownership of its framebuffer.
+        val done = self._run_metal_source_kernel(pipeline,
+            params, layer.d_framebuffer, false, layer.w, layer.h, "Metal layer composite")
+        if done:
+            # A layer that went through a CPU round trip taints the receipt.
+            if self.cpu_composite_reason == "":
+                self.cpu_composite_reason = layer.cpu_composite_reason
+        done
+
     # Draw a host RGBA pixel block (w x h, u32/pixel, row-major, same layout as
     # SoftwareBackend.draw_image) into the GPU framebuffer at (x, y) via the
     # kernel_blit_image compute pipeline. Packs the [u32] Simple array into a
@@ -1714,38 +1854,9 @@ impl MetalBackend:
         val host = metal_host_alloc(byte_size)
         if host == 0:
             return false
-        # One-call pack: copy the whole [u32] block into the host buffer
-        # Rust-side. The per-pixel metal_host_write_i32 loop below costs one
-        # interpreted FFI round-trip per pixel (~480K for one 800x600 frame —
-        # minutes of pure dispatch overhead). Gated on its OWN opt-in flag
-        # (SIMPLE_ONE_CALL_UPLOAD), NOT on SIMPLE_ONE_CALL_READBACK: the
-        # download extern (rt_u32s_from_raw) and the upload extern
-        # (rt_write_u32s_to_raw) were added to the runtime at different times,
-        # and a deployed runtime can export the first without the second (bit-
-        # verified 2026-07-06: readback one-call works while draw_image upload
-        # hard-errors "unknown extern function: rt_write_u32s_to_raw" mid-
-        # frame). Unknown externs are a hard error at call time, so each fast
-        # path must be gated by a flag that pins exactly its own extern.
-        if _metal_env_flag("SIMPLE_ONE_CALL_UPLOAD"):
-            val wrote = metal_write_u32s_to_ptr(host, pixels)
-            if wrote < total_pixels:
-                metal_host_free(host)
-                return false
-        elif (env_get("SIMPLE_BULK_UPLOAD") ?? "") == "cdylib":
-            # Sibling-cdylib bulk staging (16 px per FFI call) — works on the
-            # DEPLOYED binary, which lacks the rt_write_u32s_to_raw one-call
-            # upload extern. Loud error (not a silent per-pixel fallback) if the
-            # cdylib is missing while the mode is explicitly requested.
-            if not bulk_upload_u32s(host, pixels, total_pixels):
-                metal_host_free(host)
-                print "backend_metal: SIMPLE_BULK_UPLOAD=cdylib requested but libspl_gpu_transfer could not be loaded — build it with: sh scripts/build/build_spl_gpu_transfer.shs (or set SIMPLE_SPL_GPU_TRANSFER_PATH)"
-                return false
-        else:
-            var i: i64 = 0
-            while i < total_pixels:
-                val v = pixels[i as i32] as i64
-                metal_host_write_i32(host, i * 4, v)
-                i = i + 1
+        if not _metal_pack_pixels(host, pixels, total_pixels):
+            metal_host_free(host)
+            return false
         val ok = self._dispatch_metal_blit(x, y, w, h, host, byte_size)
         metal_host_free(host)
         ok
@@ -2544,6 +2655,11 @@ impl MetalBackend:
         self.gpu_frame_complete = false
 
     me draw_rounded_rect_outline(x: i32, y: i32, w: i32, h: i32, radius: i32, color: u32, thickness: i32):
+        if self._gpu_only_mask_emulation_active():
+            self.mirror.draw_rounded_rect_outline(x, y, w, h, radius, color, thickness)
+            self.cpu_composite_reason = "gpu-only-mask-emulation"
+            self.dirty = true
+            return
         if not self.gpu_only:
             self.mirror.draw_rounded_rect_outline(x, y, w, h, radius, color, thickness)
         if self.initialized and self.d_framebuffer != 0 and self.session.pipe_rounded_rect_outline != 0:
@@ -2595,16 +2711,21 @@ impl MetalBackend:
             self.gpu_frame_complete = false
 
     me draw_image_scaled(dst_x: i32, dst_y: i32, dst_w: i32, dst_h: i32, src_w: i32, src_h: i32, pixels: [u32]):
-        if self.gpu_only:
-            if not self._begin_gpu_only_cpu_composite():
+        if self._gpu_only_mask_emulation_active():
+            if self._begin_gpu_only_cpu_composite():
+                self.mirror.draw_image_scaled(dst_x, dst_y, dst_w, dst_h, src_w, src_h, pixels)
+                self.gpu_frame_complete = self._commit_gpu_only_cpu_composite()
+            else:
                 self.gpu_frame_complete = false
-                return
-            self.mirror.draw_image_scaled(dst_x, dst_y, dst_w, dst_h, src_w, src_h, pixels)
-            self.gpu_frame_complete = self._commit_gpu_only_cpu_composite()
             return
-        if not self.gpu_only:
-            self.mirror.draw_image_scaled(dst_x, dst_y, dst_w, dst_h, src_w, src_h, pixels)
-        self.gpu_frame_complete = false
+        # Resample on the host, then blit only the destination block. The old
+        # path read the WHOLE frame back and uploaded it again per image.
+        emu_draw_image_scaled(self, dst_x, dst_y, dst_w, dst_h, src_w, src_h, pixels)
+
+    me draw_image_scaled_blend(dst_x: i32, dst_y: i32, dst_w: i32, dst_h: i32, src_w: i32, src_h: i32, pixels: [u32]):
+        val block = emu_scaled_image_block(dst_x, dst_y, dst_w, dst_h, src_w, src_h, pixels)
+        if block.len() > 0:
+            self.draw_image_blend(dst_x, dst_y, dst_w, dst_h, block)
 
     me draw_triangle_outline(x1: i32, y1: i32, x2: i32, y2: i32, x3: i32, y3: i32, color: u32, thickness: i32):
         if self.gpu_only:
