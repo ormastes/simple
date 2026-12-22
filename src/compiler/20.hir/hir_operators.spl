@@ -77,3 +77,35 @@ enum HirAssignOp:
     BitXor
     Shl
     Shr
+
+# A narrow integer type has a width code: 8/16/32 when signed, negated when
+# unsigned; every other type (i64 and u64 included) is 0. This is the code of
+# `left op right`, 0 when the result is not narrow. Two
+# operands of one narrow type give that type, and so does a plain non-negative
+# literal that fits beside a narrow operand. A shift has the type of its left
+# operand; `<<` on u8 and u16 stays wide, because the seed's interpreter and
+# JIT disagree on it (interp_uint_mixed_int_arith_diverges_from_jit_2026-11-06).
+# The HIR interpreter and MIR lowering both ask here, so they agree on which
+# results wrap. A literal argument is -1 when that operand is not one.
+@allow(primitive_api)
+pub fn narrow_int_result_code(op: HirBinOp, left: i64, right: i64, left_literal: i64, right_literal: i64) -> i64:
+    match op:
+        case HirBinOp.Shl:
+            if left > 0 or left == -32: left else: 0
+        case HirBinOp.Shr: left
+        case HirBinOp.Add | HirBinOp.Sub | HirBinOp.Mul | HirBinOp.Div | HirBinOp.Mod | HirBinOp.Pow | HirBinOp.BitAnd | HirBinOp.BitOr | HirBinOp.BitXor:
+            if left != 0 and (left == right or narrow_int_literal_fits(right_literal, left)): left
+            elif right != 0 and narrow_int_literal_fits(left_literal, right): right
+            else: 0
+        case _: 0
+
+fn narrow_int_literal_fits(literal: i64, code: i64) -> bool:
+    val magnitude_bits = if code > 0: code - 1 else: -code
+    literal >= 0 and (literal >> magnitude_bits) == 0
+
+@allow(primitive_api)
+pub fn narrow_int_wrap(value: i64, code: i64) -> i64:
+    if code > 0:
+        val shift = 64 - code
+        return (value << shift) >> shift
+    value & ((1 << -code) - 1)

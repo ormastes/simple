@@ -188,3 +188,9 @@ draft, verification pending, and must not land over these findings.
 - `test/01_unit/compiler/mir/same_width_unsigned_binop_spec.spl`: `8/8` PASS (`RC=0`)
 - `test/01_unit/compiler/backend/narrow_unsigned_consumer_widening_spec.spl`: `11/12` (`RC=1`; `preserves high-bit indices in the bounds-check intrinsic` expects `@__simple_intrinsic_bounds_check` while `aggregate_intrinsics.spl` emits `@simple.bounds.guard`)
 - Remaining gate: native LLVM/Cranelift 56-check differential verification and mixed-literal promotion residuals.
+
+## 2026-12-22: `u8` and `u16` `<<` also diverge, with matching operand types
+
+Measured on seed sha256 `cd0ff39649dd…`: `200u8 << 1u8` is 400 interpreted and 144 in the JIT; the `u16` case is 120000 and 54464. The count's type makes no difference. `i8`, `i16`, `i32` and `u32` wrap at the left operand's width in both lanes.
+
+The self-hosted compiler now follows the seed for those four and leaves `u8` and `u16` `<<` wide (`narrow_int_result_code`, see `selfhosted_signed_narrow_int_no_wrap_2026-12-22`). This question stays open here.

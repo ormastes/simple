@@ -2108,3 +2108,12 @@ static only, with no refcount and no struct header:
 
 - **Filter/reduce `[f64]` & mixed literals (`_MirLoweringExpr/builtin_method_extras.spl`, `method_calls_literals.spl`, `expr_dispatch.spl`, `switch_operators_calls.spl`):** Contextual float lookup and typed `[f64]` filter/reduce predicates preserve native `f64` slots without redundant loop-body boxing (`array_filter_f64_callback_spec.spl`, `hosted_simple_core_packed_f64`, `hosted_simple_core_scalar_reducer`).
 - **Fresh text loop accum & returned-struct wrapper release (`array_move/text_accum_release_v1.spl`, `_MirLowering/returned_struct_free_v1.spl`):** Creation-time ownership tokens guard transient-scope struct/text releases before `mir_lowering_stmts.spl` cleanup.
+
+## Narrow integer results (2026-12-22)
+
+- `narrow_int_result_code` (`20.hir/hir_operators.spl`) is the one rule for which `left op right` is narrow. HIR lowering types the node with it and MIR picks the destination type with it, so the HIR interpreter and native code wrap the same results. Change it there, not in one lane.
+- `+ - * **` run at the narrow type. Division, remainder, bit operations and shifts run in 64 bits and are cast afterwards, which also covers MIN / -1 and over-wide shift counts.
+- A comparison of different widths widens the narrow side. Casting the wide side down made `5i32 < 4294967296` false.
+- LLVM `nsw` is for `i64` only.
+- `x = x + y` with a name on the right reaches HIR as `x.__plus_merge__(y)`, and a block tail loses its HIR type. Both need their own handling when a rule depends on a node's type.
+- Bug: `selfhosted_signed_narrow_int_no_wrap_2026-12-22`. Spec: `test/01_unit/compiler/mir/narrow_int_same_width_wrap_spec.spl`.
