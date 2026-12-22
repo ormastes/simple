@@ -26,7 +26,15 @@ function parseSdn(source) {
 }
 
 const prop = (n, k) => (typeof n[k] === "string" ? n[k] : "");
-const kidsOf = n => Object.entries(n.children || n.items || {}).map(([key, v]) => ({ ...v, id: v.id || key }));
+// html_icon: a name becomes an element the theme draws, anything else is text.
+const icon = v => (/^[a-z][a-z0-9_-]+$/.test(v) ? `<span class="icon icon-${v}" data-icon="${v}" aria-hidden="true"></span>` : esc(v));
+const kidsOf = n => Object.values(n.children || n.items || {});
+// A node without an id gets its path (build_widget_node in common/ui/parse/sdn_tree.spl).
+const named = (n, at) => {
+  const kids = n.children ? "children" : "items";
+  const inner = Object.entries(n[kids] || {}).map(([key, v]) => [key, named(v, `${at}_${kids}_${key}`)]);
+  return { ...n, id: n.id || at, [kids]: Object.fromEntries(inner) };
+};
 const int = (s, d) => (/^-?\d+$/.test(s) ? Number(s) : d);
 const esc = s => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 
@@ -59,7 +67,7 @@ function renderTree(root, app) {
     const id = n.id;
     const p = k => prop(n, k);
     const disabled = p("disabled") === "true" ? " disabled" : "";
-    const field = () => ` value="${p("value")}" placeholder="${p("placeholder")}" data-target-id="${id}"`;
+    const field = () => ` value="${esc(p("value"))}" placeholder="${esc(p("placeholder"))}" data-target-id="${id}"`;
     switch (p("type")) {
       case "vbox": return box(n, "column", id === "root");
       case "hbox": return box(n, "row", p("flex") !== "" || id === "main_hbox");
@@ -90,14 +98,14 @@ function renderTree(root, app) {
         return `<div class="menu-item has-submenu">${prop(c, "label")}<div class="menu-submenu">${sub}</div></div>`;
       })}</div>`;
       case "statusbar": {
-        const expand = s => s.split("{app.mode}").join("normal").split("{app.title}").join(app.title || "");
+        const expand = s => s.split("{app.mode}").join("NORMAL").split("{app.title}").join(app.title || "");
         return `<div class="widget-statusbar" id="${id}"><span class="status-left">${expand(p("left"))}</span><span class="status-right">${expand(p("right"))}</span></div>`;
       }
       case "input": return `<input class="widget-input" id="${id}"${field()}${disabled} />`;
       case "textfield": return `<input type="text" class="widget-textfield" id="${id}"${field()}${disabled} />`;
-      case "textarea": return `<textarea class="widget-textarea" id="${id}" placeholder="${p("placeholder")}" data-target-id="${id}" rows="${p("rows") || "4"}"${disabled}>${p("value")}</textarea>`;
+      case "textarea": return `<textarea class="widget-textarea" id="${id}" placeholder="${esc(p("placeholder"))}" data-target-id="${id}" rows="${p("rows") || "4"}"${disabled}>${esc(p("value"))}</textarea>`;
       case "tabs": return `<div class="widget-tabs" id="${id}">${items(n, "active_index", 0, (c, i, on) => `<span class="tab-item${on ? " active" : ""}" id="ui_action_tab_${id}_${i}" data-index="${i}" data-action="tab_${id}_${i}">${prop(c, "label")}</span>`)}</div>`;
-      case "button": return `<button type="button" class="widget-button" id="${esc(id)}" data-action="${esc(p("action"))}"${disabled}>${esc(p("label"))}</button>`;
+      case "button": return `<button type="button" class="widget-button${["primary", "danger"].includes(p("variant")) ? " " + p("variant") : ""}" id="${esc(id)}" data-action="${esc(p("action"))}"${disabled}>${esc(p("label"))}</button>`;
       case "checkbox": {
         const on = p("checked") === "true";
         return `<div class="widget-checkbox${on ? " checked" : ""}${disabled}" id="${id}" data-action="toggle_${id}"><div class="check-box">${on ? "\u2713" : ""}</div><span>${p("label")}</span></div>`;
@@ -118,7 +126,7 @@ function renderTree(root, app) {
       case "navigation_bar": return `<nav class="widget-navigation-bar" id="${id}"><div class="nav-left"></div><div class="nav-title">${p("title")}</div><div class="nav-right"></div></nav>`;
       case "tab_bar": return `<div class="widget-tab-bar" id="${id}">${items(n, "active_index", 0, (c, i, on) => {
         const badge = prop(c, "badge") && prop(c, "badge") !== "0" ? `<span class="tab-bar-badge">${prop(c, "badge")}</span>` : "";
-        return `<div class="tab-bar-item${on ? " tab-bar-item-active" : ""}" data-action="tab_${id}_${i}"><span class="tab-bar-icon">${prop(c, "icon")}${badge}</span><span class="tab-bar-label">${prop(c, "label")}</span></div>`;
+        return `<div class="tab-bar-item${on ? " tab-bar-item-active" : ""}" data-action="tab_${id}_${i}"><span class="tab-bar-icon">${icon(prop(c, "icon"))}${badge}</span><span class="tab-bar-label">${prop(c, "label")}</span></div>`;
       })}</div>`;
       case "card": {
         const header = p("title") ? `<div class="card-header"><div class="card-title">${p("title")}</div></div>` : "";
@@ -126,24 +134,25 @@ function renderTree(root, app) {
       }
       case "switch": return `<div class="widget-switch${p("on") === "true" ? " switch-on" : ""}${disabled}" id="${id}" data-action="${p("action")}"><span class="switch-label">${p("label")}</span><div class="switch-track"><div class="switch-thumb"></div></div></div>`;
       case "segmented_control": return `<div class="widget-segmented-control" id="${id}">${items(n, "active_index", 0, (c, i, on) => `<div class="segment-item${on ? " segment-active" : ""}" data-action="segment_${id}_${i}">${prop(c, "label")}</div>`)}</div>`;
-      case "search_bar": return `<div class="widget-search-bar" id="${id}"><span class="search-icon">\u{1F50D}</span><input class="search-input" type="text" placeholder="${p("placeholder")}" value="${p("value")}" data-action="change_${id}" /></div>`;
+      case "search_bar": return `<div class="widget-search-bar" id="${id}"><span class="search-icon">\u{1F50D}</span><input class="search-input" type="text" placeholder="${esc(p("placeholder"))}" value="${esc(p("value"))}" data-action="change_${id}" /></div>`;
       case "glass_title_bar": return `<div class="widget-glass-title-bar" id="${id}"><div class="titlebar-title">${p("title")}</div>${all(n)}</div>`;
       case "sidebar": return `<div class="widget-sidebar" id="${id}">${all(n)}</div>`;
       case "command_bar": return `<div class="widget-command-bar" id="${id}">${all(n)}</div>`;
       case "workspace_tabs": return `<div class="widget-workspace-tabs" id="${id}">${items(n, "active_index", 0, (c, i, on) => `<div class="ws-tab${on ? " active" : ""}" data-action="ws_tab_${id}_${i}">${prop(c, "label")}</div>`)}</div>`;
-      case "command_palette": return `<div class="widget-command-palette" id="${id}"><input class="palette-input" placeholder="${p("placeholder")}" data-action="palette_input_${id}" /><div class="palette-results">${map(n, c => `<div class="palette-item" data-action="${prop(c, "action")}">${prop(c, "label")}</div>`)}</div></div>`;
+      case "command_palette": return `<div class="widget-command-palette" id="${id}"><input class="palette-input" placeholder="${esc(p("placeholder"))}" data-action="palette_input_${id}" /><div class="palette-results">${map(n, c => `<div class="palette-item" data-action="${prop(c, "action")}">${prop(c, "label")}</div>`)}</div></div>`;
       case "toast": return `<div class="widget-toast${p("status") ? " " + p("status") : ""}" id="${id}">${p("message") || p("label")}</div>`;
       case "sheet_modal": return `<div class="widget-sheet-modal" id="${id}"><div class="sheet-handle"></div><div class="sheet-title">${p("title")}</div><div class="sheet-content">${all(n)}</div></div>`;
       case "context_menu": return `<div class="widget-context-menu" id="${id}">${map(n, c => `<div class="context-item" data-action="${prop(c, "action")}">${prop(c, "label")}</div>`)}</div>`;
       case "inspector": return `<div class="widget-inspector" id="${id}">${p("title") ? `<div class="inspector-title">${p("title")}</div>` : ""}<div class="inspector-content">${all(n)}</div></div>`;
-      case "utility_rail": return `<div class="widget-utility-rail" id="${id}">${items(n, "active_index", -1, (c, i, on) => `<div class="rail-icon${on ? " active" : ""}" data-action="rail_${id}_${i}">${prop(c, "icon") || prop(c, "label")}</div>`)}</div>`;
+      case "utility_rail": return `<div class="widget-utility-rail" id="${id}">${items(n, "active_index", -1, (c, i, on) => `<div class="rail-icon${on ? " active" : ""}" data-action="rail_${id}_${i}">${icon(prop(c, "icon")) || prop(c, "label")}</div>`)}</div>`;
       case "status_chip": return `<span class="widget-status-chip${p("status") ? " " + p("status") : ""}" id="${id}">${p("label")}</span>`;
       case "selection_pill": return `<div class="widget-selection-pill" id="${id}">${items(n, "selected_index", 0, (c, i, on) => `<div class="pill-item${on ? " active" : ""}" data-action="pill_${id}_${i}">${prop(c, "label")}</div>`)}</div>`;
-      case "empty_state": return `<div class="widget-empty-state" id="${id}">${p("icon") ? `<div class="empty-icon">${p("icon")}</div>` : ""}<div class="empty-title">${p("title")}</div>${p("subtitle") ? `<div class="empty-subtitle">${p("subtitle")}</div>` : ""}</div>`;
+      case "empty_state": return `<div class="widget-empty-state" id="${id}">${p("icon") ? `<div class="empty-icon">${icon(p("icon"))}</div>` : ""}<div class="empty-title">${p("title")}</div>${p("subtitle") ? `<div class="empty-subtitle">${p("subtitle")}</div>` : ""}</div>`;
       default: throw new Error(`unsupported widget type '${p("type")}' for ${id}`);
     }
   }
-  return render(root);
+  // The first focusable node, the root layout, starts focused.
+  return render(named(root, "layout")).replace(/^<div class="layout-(\w+)"/, '<div class="layout-$1 focused"');
 }
 
 // Same document shell as web_render_full_html (common/ui/web_render_api.spl).
