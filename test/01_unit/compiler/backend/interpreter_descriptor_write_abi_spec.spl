@@ -1,0 +1,108 @@
+# @req REQ-SSPEC-COMPILER
+# Reproducer for selfhosted_interpreter_descriptor_write_unbound_2026-12-22:
+# every FileTextSession / FileHandle write goes through
+# `std.nogc_sync_mut.sffi.descriptor_write`, whose externs had no arm in the
+# self-hosted interpreter ABI ("unbound extern function: rt_array_bytes_basis_len").
+#
+# The first case interprets the real descriptor_write.spl source, so an extern
+# that owner starts calling without an arm fails here by name.
+#
+# @cover src/compiler/70.backend/backend/interpreter_run_abi.spl
+use std.spec.{describe, it, expect, fail, step}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.backend.backend_types.{BackendResult, Value, BackendError}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.backend.interpreter_run_abi.{interpreter_run_abi}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+use std.nogc_sync_mut.io.file_ops.{file_read_text, secure_temp_dir}
+use std.nogc_sync_mut.sffi.fs.{io_file_open, io_file_close}
+
+val DW_SOURCE = "src/lib/nogc_sync_mut/sffi/descriptor_write.spl"
+val DW_OWNER = "lib.nogc_sync_mut.sffi.descriptor_write"
+
+fn _dw_fixture(prefix: text) -> text:
+    val parent = "build/test-artifacts/interpreter-descriptor-write"
+    if not dir_create_all(parent):
+        fail("Cannot create descriptor write fixture parent")
+    match secure_temp_dir(parent, prefix):
+        case Ok(root): "{root}/payload.txt"
+        case Err(message):
+            fail(message)
+            ""
+
+fn _dw_interpret(main_body: text) -> text:
+    val src = file_read_text(DW_SOURCE) + "\nfn main() -> i64:\n" + main_body
+    val module = parse_full_frontend(src, DW_SOURCE, DW_OWNER, Logger(level: 0))
+    var lowering = HirLowering.with_filename(DW_SOURCE)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(lowering.lower_module(module)):
+        case Ok(BackendResult.Value(Value.Int(n))): "int={n}"
+        case Ok(_): "unexpected result"
+        case Err(error): error.message
+
+fn _dw_call(name: text, args: [Value]) -> text:
+    match interpreter_run_abi(name, DW_OWNER, true, args, []):
+        case Some(Ok(Value.Int(n))): "int={n}"
+        case Some(Ok(Value.Bool(b))): "bool={b}"
+        case Some(Ok(Value.Unit)): "unit"
+        case Some(Ok(_)): "unexpected value"
+        case Some(Err(error)): error.message
+        case _: "unbound"
+
+fn _dw_alloc(size: i64) -> i64:
+    match interpreter_run_abi("rt_alloc", DW_OWNER, true, [Value.Int(size)], []):
+        case Some(Ok(Value.Int(n))): n
+        case _: -1
+
+describe "Self-hosted interpreter descriptor write ABI":
+    it "runs the real descriptor_write owner: write, write_all, empty write, bad descriptor":
+        val path = _dw_fixture("run-")
+        val fd = io_file_open(path, 1)
+        expect(fd >= 0).to_equal(true)
+        step("io_file_write returns the byte count and io_file_write_all succeeds")
+        expect(_dw_interpret("    io_file_write({fd}, [104u8, 101u8, 108u8])\n")).to_equal("int=3")
+        expect(_dw_interpret("    if io_file_write_all({fd}, [108u8, 111u8]): 1 else: 0\n")).to_equal("int=1")
+        step("An empty write is a successful no-op")
+        expect(_dw_interpret("    io_file_write({fd}, [])\n")).to_equal("int=0")
+        expect(_dw_interpret("    if io_file_write_all({fd}, []): 1 else: 0\n")).to_equal("int=1")
+        expect(io_file_close(fd)).to_equal(true)
+        expect(file_read_text(path)).to_equal("hello")
+        step("An OS failure on a closed descriptor reports the runtime sentinel")
+        expect(_dw_interpret("    if io_file_write_all(2147483647, [65u8]): 1 else: 0\n")).to_equal("int=0")
+        expect(_dw_interpret("    io_file_write(2147483647, [65u8])\n")).to_equal("int=-1")
+
+    it "checks scratch spans and raises the seed's contract errors":
+        val path = _dw_fixture("abi-")
+        val fd = io_file_open(path, 1)
+        expect(fd >= 0).to_equal(true)
+        val bytes = Value.Array([Value.Int(97), Value.Int(0), Value.Int(255)])
+        step("An interpreted array never has packed native backing")
+        expect(_dw_call("rt_array_bytes_basis_len", [bytes])).to_equal("int=-1")
+        step("Copy validates capacity, element range and the destination")
+        val buffer = _dw_alloc(3)
+        expect(buffer > 0).to_equal(true)
+        expect(_dw_alloc(0)).to_equal(0)
+        expect(_dw_call("rt_array_bytes_copy_checked", [bytes, Value.Int(buffer), Value.Int(2)])).to_equal("int=-22")
+        expect(_dw_call("rt_array_bytes_copy_checked", [Value.Array([Value.Int(256)]), Value.Int(buffer), Value.Int(3)])).to_equal("int=-22")
+        expect(_dw_call("rt_array_bytes_copy_checked", [bytes, Value.Int(0), Value.Int(3)])).to_equal("int=-22")
+        expect(_dw_call("rt_array_bytes_copy_checked", [bytes, Value.Int(buffer), Value.Int(3)])).to_equal("int=3")
+        step("Write reads exactly the requested prefix of a live span")
+        expect(_dw_call("rt_io_file_write", [Value.Int(fd), Value.Int(buffer), Value.Int(1)])).to_equal("int=1")
+        expect(_dw_call("rt_io_file_write_all", [Value.Int(fd), Value.Int(buffer), Value.Int(1)])).to_equal("bool=true")
+        expect(_dw_call("rt_io_file_write", [Value.Int(fd), Value.Int(buffer), Value.Int(4)])).to_contain("outside a live scratch buffer")
+        expect(_dw_call("rt_io_file_write", [Value.Int(fd), Value.Int(0), Value.Int(1)])).to_equal("rt_io_file_write: invalid byte span (pointer 0, length 1)")
+        expect(_dw_call("rt_io_file_write_all", [Value.Int(-1), Value.Int(buffer), Value.Int(1)])).to_equal("rt_io_file_write_all: argument 0 must be a valid file descriptor")
+        step("Flush, as FileHandle.flush and BufferedWriter use it, is bound for a live descriptor")
+        expect(_dw_call("rt_io_file_flush", [Value.Int(fd)])).to_equal("bool=true")
+        expect(_dw_call("rt_io_file_flush", [Value.Int(-1)])).to_equal("rt_io_file_flush: argument 0 must be a valid file descriptor")
+        step("A released buffer cannot be written or released again")
+        expect(_dw_call("rt_free", [Value.Int(buffer)])).to_equal("unit")
+        expect(_dw_call("rt_io_file_write", [Value.Int(fd), Value.Int(buffer), Value.Int(1)])).to_contain("outside a live scratch buffer")
+        expect(_dw_call("rt_free", [Value.Int(buffer)])).to_contain("not a live scratch buffer")
+        expect(_dw_call("rt_free", [Value.Int(0)])).to_equal("unit")
+        expect(io_file_close(fd)).to_equal(true)
+        expect(file_read_text(path)).to_equal("aa")
+        step("Other owners do not receive scratch handles as native pointers")
+        expect(interpreter_run_abi("rt_alloc", "lib.nogc_sync_mut.torch.sffi", true, [Value.Int(8)], []).is_none()).to_equal(true)

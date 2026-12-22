@@ -10,7 +10,8 @@ use std.nogc_sync_mut.sffi.collection_capture.{
 }
 
 use std.nogc_sync_mut.io.retained_file_abi.{rt_file_open_under_root_read_v1}
-use std.nogc_sync_mut.sffi.fs.{io_file_open, io_file_close, io_file_seek, io_file_read_all_binary}
+use std.nogc_sync_mut.sffi.fs.{io_file_open, io_file_close, io_file_flush, io_file_seek, io_file_read_all_binary}
+use std.nogc_sync_mut.sffi.descriptor_write.{io_file_write, io_file_write_all}
 use std.sffi.system_env_core.{env_remove}
 use std.nogc_sync_mut.sffi.host_target_code.{get_host_target_code}
 use std.sffi.platform.{package_host_evidence_raw, platform_name_raw}
@@ -270,6 +271,12 @@ fn interpreter_io_abi(name: text, args: [Value]) -> Result<Value, BackendError>?
         if data_opt.is_none():
             return Some(Ok(backend_value_option_v1(None)))
         return Some(Ok(_interp_abi_byte_array(data_opt.unwrap())))
+    if name == "rt_io_file_flush":
+        val ints = match interp_abi_ints(name, args, 1):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        if ints[0] < 0: return _interp_io_fd_error(name)
+        return Some(Ok(Value.Bool(io_file_flush(ints[0]))))
     if name == "rt_io_file_close":
         val ints = match interp_abi_ints(name, args, 1):
             case Ok(v): v
@@ -544,6 +551,82 @@ fn _interp_abi_bytes(v: Value) -> [u8]?:
                     case _: return None
         case _: return None
     Some(bytes)
+
+# `sffi/descriptor_write` copies a generic [u8] into an rt_alloc scratch buffer
+# and passes (fd, pointer, length) to the descriptor write. Interpreted arrays
+# have no native bytes, so its pointers are opaque handles into this table.
+# Only that owner is bound: other rt_alloc callers hand the address to native
+# code. Handles are never reused, so a stale one is reported.
+class InterpWriteScratch:
+    handle: i64
+    capacity: i64
+    bytes: [u8]
+
+var interp_write_scratch: [InterpWriteScratch] = []
+var interp_write_scratch_next: i64 = 4194304
+
+fn _interp_write_scratch_index(handle: i64) -> i64:
+    for i in 0..interp_write_scratch.len():
+        if interp_write_scratch[i].handle == handle: return i
+    -1
+
+fn interpreter_descriptor_write_abi(name: text, args: [Value]) -> Result<Value, BackendError>?:
+    if name == "rt_array_bytes_basis_len":
+        if args.len() != 1: return Some(Err(BackendError.runtime_error("rt_array_bytes_basis_len takes one argument", None)))
+        return Some(Ok(Value.Int(-1)))
+    if name == "rt_alloc":
+        val ints = match interp_abi_ints(name, args, 1):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        if ints[0] <= 0: return Some(Ok(Value.Int(0)))
+        val handle = interp_write_scratch_next
+        interp_write_scratch_next = handle + 1
+        interp_write_scratch.push(InterpWriteScratch(handle: handle, capacity: ints[0], bytes: []))
+        return Some(Ok(Value.Int(handle)))
+    if name == "rt_free":
+        val ints = match interp_abi_ints(name, args, 1):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        if ints[0] == 0: return Some(Ok(Value.Unit))
+        val index = _interp_write_scratch_index(ints[0])
+        if index < 0:
+            return Some(Err(BackendError.runtime_error("rt_free: {ints[0]} is not a live scratch buffer", None)))
+        interp_write_scratch.remove(index)
+        return Some(Ok(Value.Unit))
+    if name == "rt_array_bytes_copy_checked":
+        if args.len() != 3: return Some(Err(BackendError.runtime_error("rt_array_bytes_copy_checked takes 3 argument(s)", None)))
+        val ints = match interp_abi_ints(name, [args[1], args[2]], 2):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        # -22 (-EINVAL) is the runtime's own rejection value.
+        val bytes = _interp_abi_bytes(args[0]) ?? return Some(Ok(Value.Int(-22)))
+        if ints[1] < bytes.len(): return Some(Ok(Value.Int(-22)))
+        if bytes.len() == 0: return Some(Ok(Value.Int(0)))
+        val index = _interp_write_scratch_index(ints[0])
+        if index < 0 or bytes.len() > interp_write_scratch[index].capacity: return Some(Ok(Value.Int(-22)))
+        val target = interp_write_scratch[index]
+        interp_write_scratch[index] = InterpWriteScratch(handle: target.handle, capacity: target.capacity, bytes: bytes)
+        return Some(Ok(Value.Int(bytes.len())))
+    if name == "rt_io_file_write" or name == "rt_io_file_write_all":
+        val ints = match interp_abi_ints(name, args, 3):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        if ints[0] < 0: return _interp_io_fd_error(name)
+        val address = ints[1]
+        val length = ints[2]
+        if length < 0 or (length > 0 and address == 0):
+            return Some(Err(BackendError.runtime_error("{name}: invalid byte span (pointer {address}, length {length})", None)))
+        var data: [u8] = []
+        if length > 0:
+            val index = _interp_write_scratch_index(address)
+            if index < 0 or length > interp_write_scratch[index].bytes.len():
+                return Some(Err(BackendError.runtime_error("{name}: byte span (pointer {address}, length {length}) is outside a live scratch buffer", None)))
+            data = interp_write_scratch[index].bytes
+            if length < data.len(): data = data[0..length]
+        if name == "rt_io_file_write":
+            return Some(Ok(Value.Int(io_file_write(ints[0], data))))
+        return Some(Ok(Value.Bool(io_file_write_all(ints[0], data))))
+    None
 
 # The runtime consumes real byte arrays. Interpreted array elements must be
 # unboxed and checked before crossing the runtime boundary.
@@ -3424,6 +3507,8 @@ fn interpreter_run_abi_typed(name: text, owner: text, external: bool, args: [Val
         match args[0]:
             case Value.String(path): return Some(Ok(Value.Bool(dir_is_real_no_follow(path))))
             case _: return Some(Err(BackendError.type_error("No-follow directory probe path must be text", None)))
+    if module_name == "lib.nogc_sync_mut.sffi.descriptor_write":
+        if val written = interpreter_descriptor_write_abi(name, args): return Some(written)
     if name == "rt_process_run_bounded_bytes" or name.starts_with("rt_io_file_"):
         if val r = interpreter_process_abi(name, args): return Some(r)
         return interpreter_io_abi(name, args)
