@@ -47,6 +47,15 @@ Optional:
 EOF
 }
 
+# The compiler admits only Git projects with sources under src/ (SCV), so the
+# fixtures that compile are such a project.
+git_project_fixture() {
+  git -C "$1" init -q
+  git -C "$1" add src
+  git -C "$1" -c user.name=qualify -c user.email=qualify@example.invalid commit -q -m init
+}
+in_g4() { (cd "$_tmp_work/work/g4" && "$@"); }
+
 text_has_seed_banner() {
   _thsb_lower=$(printf '%s\n' "$1" | tr 'A-Z' 'a-z')
   case "$_thsb_lower" in
@@ -350,8 +359,8 @@ qualify_archive() {
       _g1_count=$((_g1_count + 1))
 
       # Prepare gate 1 fixtures
-      mkdir -p "$_tmp_work/work/g1"
-      cat > "$_tmp_work/work/g1/valid.spl" <<'EOF'
+      mkdir -p "$_tmp_work/work/g1/src"
+      cat > "$_tmp_work/work/g1/src/valid.spl" <<'EOF'
 fn main() -> i64:
     val x: i64 = 42
     print "ok:{x}"
@@ -368,7 +377,8 @@ fn unused_helper() -> i64:
 EOF
 
       # 1b. check
-      if "$_simple_cmd" check "$_tmp_work/work/g1/valid.spl" 2>&1; then
+      git_project_fixture "$_tmp_work/work/g1"
+      if (cd "$_tmp_work/work/g1" && "$_simple_cmd" check src/valid.spl) 2>&1; then
         _g1_count=$((_g1_count + 1))
       else
         echo "FAIL: simple check failed on valid.spl"
@@ -786,20 +796,21 @@ EOF
     _g4_ok=1
     {
       echo "=== Gate 4: native_interp_loader ==="
-      mkdir -p "$_tmp_work/work/g4/mod"
-      cat > "$_tmp_work/work/g4/mod/greeter.spl" <<'EOF'
+      mkdir -p "$_tmp_work/work/g4/src"
+      cat > "$_tmp_work/work/g4/src/greeter.spl" <<'EOF'
 pub fn greet(name: text) -> text:
     "hello-{name}"
 EOF
-      cat > "$_tmp_work/work/g4/hello.spl" <<'EOF'
+      cat > "$_tmp_work/work/g4/src/hello.spl" <<'EOF'
 use greeter.{greet}
 fn main() -> i64:
     print greet("sdk")
     0
 EOF
+      git_project_fixture "$_tmp_work/work/g4"
       # 4a. Native compile/link & execute Hello + imported module
-      if "$_simple_cmd" native-build "$_tmp_work/work/g4/hello.spl" --source "$_tmp_work/work/g4/mod" -o "$_tmp_work/work/g4/hello_bin${_exe}" 2>&1 || \
-         "$_simple_cmd" compile "$_tmp_work/work/g4/hello.spl" -o "$_tmp_work/work/g4/hello_bin${_exe}" 2>&1; then
+      if in_g4 "$_simple_cmd" native-build "$_tmp_work/work/g4/src/hello.spl" --source src -o "$_tmp_work/work/g4/hello_bin${_exe}" 2>&1 || \
+         in_g4 "$_simple_cmd" compile "$_tmp_work/work/g4/src/hello.spl" -o "$_tmp_work/work/g4/hello_bin${_exe}" 2>&1; then
         _nat_out=$("$_tmp_work/work/g4/hello_bin${_exe}" 2>&1) || { echo "FAIL: native binary crashed"; _g4_ok=0; }
         echo "native output: $_nat_out"
         printf '%s\n' "$_nat_out" | grep -Fq 'hello-sdk' || { echo "FAIL: unexpected native output"; _g4_ok=0; }
@@ -810,7 +821,7 @@ EOF
       fi
 
       # 4b. Interpreter route explicitly
-      _int_out=$("$_simple_cmd" run "$_tmp_work/work/g4/hello.spl" 2>&1 || "$_simple_cmd" -c 'print "hello-sdk"' 2>&1) || {
+      _int_out=$(in_g4 "$_simple_cmd" run "$_tmp_work/work/g4/src/hello.spl" 2>&1 || in_g4 "$_simple_cmd" -c 'print "hello-sdk"' 2>&1) || {
         echo "FAIL: interpreter execution failed"
         _g4_ok=0
       }
@@ -823,8 +834,8 @@ EOF
       _g4_count=$((_g4_count + 1))
 
       # 4c. Load & call packaged/compiled SMF module
-      if "$_simple_cmd" compile "$_tmp_work/work/g4/hello.spl" -o "$_tmp_work/work/g4/hello.smf" 2>&1 && \
-         "$_simple_cmd" smf-run "$_tmp_work/work/g4/hello.smf" 2>&1 | grep -Fq 'hello-sdk'; then
+      if in_g4 "$_simple_cmd" compile "$_tmp_work/work/g4/src/hello.spl" -o "$_tmp_work/work/g4/hello.smf" 2>&1 && \
+         in_g4 "$_simple_cmd" smf-run "$_tmp_work/work/g4/hello.smf" 2>&1 | grep -Fq 'hello-sdk'; then
         echo "loader smf-run: PASS"
         _g4_count=$((_g4_count + 1))
       else
@@ -833,7 +844,7 @@ EOF
       fi
 
       # 4d. Reject incompatible/missing module with non-zero diagnostic
-      if "$_simple_cmd" smf-run "$_tmp_work/work/g4/nonexistent_bad.smf" 2>&1; then
+      if in_g4 "$_simple_cmd" smf-run "$_tmp_work/work/g4/nonexistent_bad.smf" 2>&1; then
         echo "FAIL: loader accepted missing/incompatible module"
         _g4_ok=0
       else
