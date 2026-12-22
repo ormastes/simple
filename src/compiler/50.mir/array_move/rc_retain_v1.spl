@@ -221,6 +221,9 @@ fn rc_retain_v1(func: MirFunction, level: i64 = 1) -> MirFunction:
 #   - stage 2+: a user-call result in an erased i64 / u64 word (generic `T`)
 #     is a holder too, so a discarded or word-bound result drops the callee's
 #     Ret count at overwrite / exit (rt_* names excluded).
+#   - stage 3: a user call's array result consumed by an explicit
+#     rt_array_free gives the free the callee's Ret count: its single-use
+#     pass-through chain does not retain (the free refused at rc 2).
 # Fail closed: a function with an unmodelled instruction kind or terminator
 # gets stage 1 retains only. A local an existing explicit free touches
 # (RCS_FREE_FNS, with its aliases) is never shared or released.
@@ -289,6 +292,19 @@ fn rcs_local_is_array(l: MirLocal) -> bool:
         case Array(_, _): true
         case Slice(_): true
         case _: false
+
+fn rcs_local_is_array_type(t: MirType?) -> bool:
+    if val ty = t:
+        return match ty.kind:
+            case Array(_, _): true
+            case Slice(_): true
+            case _: false
+    false
+
+fn rcs_birth_callee_name(inst: MirInst) -> text:
+    match inst.kind:
+        case Call(_, func_op, _): rcs_const_name(func_op)
+        case _: ""
 
 fn rcs_word_type(t: MirType) -> bool:
     match t.kind:
@@ -1221,6 +1237,7 @@ fn rc_text_release_v1(func: MirFunction, level: i64, fresh_tuples: Dict<text, i6
     var use_pos: Dict<i64, RcsPos> = {}
     var freed: Dict<i64, bool> = {}
     var deep_freed: Dict<i64, bool> = {}
+    var array_freed: Dict<i64, bool> = {}
     var alias_edges: [RcrAlias] = []
     var bi = 0
     for block in func.blocks:
@@ -1252,6 +1269,8 @@ fn rc_text_release_v1(func: MirFunction, level: i64, fresh_tuples: Dict<text, i6
                     if RCS_FREE_FNS.contains(name):
                         for r in rcs_ops(args):
                             freed[r] = true
+                            if name == "rt_array_free":
+                                array_freed[r] = true
                             # rt_array_free is shallow (buffer and header
                             # only): it never touches an element's count.
                             if name != "rt_array_free":
@@ -1307,6 +1326,10 @@ fn rc_text_release_v1(func: MirFunction, level: i64, fresh_tuples: Dict<text, i6
                 deep_freed[e.dest] = true
             if deep_freed.contains(e.dest):
                 deep_freed[e.src] = true
+            if array_freed.contains(e.src):
+                array_freed[e.dest] = true
+            if array_freed.contains(e.dest):
+                array_freed[e.src] = true
         round = round + 1
     # Counted holders: EVERY local carrying a counted value (named or not; a
     # `val` binding is often a temporary bound by name, so a Var-only rule let
@@ -1338,6 +1361,7 @@ fn rc_text_release_v1(func: MirFunction, level: i64, fresh_tuples: Dict<text, i6
     var share_after: Dict<text, i64> = {}
     var adopt_at: Dict<text, i64> = {}
     var store_adopt: Dict<text, i64> = {}
+    var free_adopt_at: Dict<text, i64> = {}
     # rt_is_some / rt_unwrap_or_self reads of an adopted `text?` birth: they
     # only borrow it (the unwrap result is adopted), so they do not retain.
     var opt_borrow: Dict<text, bool> = {}
@@ -1393,6 +1417,24 @@ fn rc_text_release_v1(func: MirFunction, level: i64, fresh_tuples: Dict<text, i6
                     if not has_pop and sp.block == bi and sp.index >= 0 and rcs_slot_store_of(func.blocks[sp.block].instructions[sp.index], cur, clean):
                         store_adopt["{sp.block}:{sp.index}"] = cur
                         share_after["{bi}:{ii}"] = start
+            elif level >= 3 and start >= 0 and user and array_freed.contains(start) and rcs_local_is_array_type(local_type.get(start)) and not rcs_birth_callee_name(inst).starts_with("rt_"):
+                # Stage 3: a user call's array result that an explicit
+                # rt_array_free consumes (`val a = f()`, later freed by rt_array_free):
+                # the free is the owner's release of the callee's Ret count, so
+                # the single-use pass-through chain into its holder must not
+                # retain (rc 2 made the free refuse and leak the whole array).
+                var fcur = start
+                var fhops = 0
+                while fhops < 6 and (use_count.get(fcur) ?? 0) == 1:
+                    val fp = use_pos[fcur]
+                    if fp.block != bi or fp.index < 0:
+                        break
+                    val fnext = rcs_chain_step(func.blocks[fp.block].instructions[fp.index], fcur)
+                    if fnext < 0:
+                        break
+                    free_adopt_at["{fp.block}:{fp.index}"] = fnext
+                    fcur = fnext
+                    fhops = fhops + 1
             # Stage 3: a fresh `text?` birth adopted by the holder its Some
             # arm unwraps into (see RCS_FRESH_OPTION_FNS).
             if level >= 3:
@@ -1515,7 +1557,7 @@ fn rc_text_release_v1(func: MirFunction, level: i64, fresh_tuples: Dict<text, i6
                 insts.push(inst)
                 # A moved-out (uncounted, stage 3) holder still retains at
                 # def and never releases: it leaks rather than dangles.
-                if d >= 0 and (is_var.contains(d) or moved.contains(d)) and text_local.contains(d) and may_rc.contains(d) and not rcs_def_is_non_rc(inst, may_rc):
+                if d >= 0 and (is_var.contains(d) or moved.contains(d)) and text_local.contains(d) and may_rc.contains(d) and not rcs_def_is_non_rc(inst, may_rc) and (free_adopt_at.get(key) ?? -1) != d:
                     insts.push(rcr_retain_inst(d, inst.span))
             if val shared = share_after.get(key):
                 insts.push(rcs_call_inst(RCS_SHARE_FN, shared, inst.span))
