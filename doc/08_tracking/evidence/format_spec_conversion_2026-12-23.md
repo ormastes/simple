@@ -118,14 +118,25 @@ All 55458 `.spl` files of the tree were parsed with the new parser (282 have a p
 strings were not seen). The warning came on the 20 frozen sites, on 34 lines of the two files above and on one
 test title in `format_spec.spl`, and on no CSS, JavaScript, JSON or dict text.
 
+Before a seed with this change is deployed: simple-os must have converted its 20 sites (blocker
+`blk_fmtspec_seed_deploy` of `python_style_format_specs_literal_on_self_hosted_2026-12-23`). With the new seed
+they print their source text instead of the number. This search gives 20 matches on 2026-12-23 when it is
+run with `-o`, and must give none in the simple-os repository:
+
+    git grep -n -E '\{[A-Za-z_][A-Za-z0-9_.]*:#?[0-9]*x\}' -- src/os examples/09_embedded/simple_os
+
 Limits:
 
-- `{n:5}`, `{x:1.5}`, `{x:100%}` and `{x:5s}` stay literal without a warning. CSS and JavaScript texts have
-  the same form. A search found no such format spec in the tree.
+- `{n:5}`, `{x:1.5}`, `{x:100%}`, `{s:5s}`, `{n + 1:5}` and `{n:-x}` stay literal without a warning. The old
+  seed applied all six. CSS, JavaScript and shell texts have the same form. A search found no such format spec
+  in the tree.
 - The seed never supported `{x:?}`: it kept the text with a warning, and still does. The self-hosted compiler
   prints the debug form.
 - The seed's code that formats a value by a spec (`ExprWithFormat` in the AST, `rt_value_format_string`) has
-  no source form that reaches it now. It is still there.
+  no source form that reaches it now. It is still there:
+  `seed_unreachable_format_spec_code_2026-12-23`.
+- A test with a placeholder inside a spec was replaced, not converted. The converted form fails on both seeds:
+  `seed_placeholder_nested_call_in_interpolation_2026-12-23`.
 
 Specs with CSS or JavaScript in their strings, old seed and new seed:
 
