@@ -4,6 +4,23 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <stdio.h>
+
+#if !defined(_WIN32)
+#include <sys/wait.h>
+#include <unistd.h>
+/* An allocation that cannot be served stops the process with status 1. */
+static int struct_alloc_stops(int64_t size) {
+    pid_t child = fork();
+    if (child == 0) {
+        (void)!freopen("/dev/null", "w", stderr);
+        rt_struct_alloc(size);
+        _exit(3);
+    }
+    int status = 0;
+    return child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 1;
+}
+#endif
 
 enum { STRUCT_REGISTRY_GROWTH_ALLOCS = 384 };
 
@@ -15,7 +32,9 @@ void rt_struct_registry_set_max_cap_for_test(size_t max_cap);
 #endif
 
 int main(void) {
-    assert(rt_struct_alloc(-1) == NULL);
+#if !defined(_WIN32)
+    assert(struct_alloc_stops(-1));
+#endif
     int64_t* empty = (int64_t*)rt_struct_alloc(0);
     assert(empty == NULL);
 
@@ -89,10 +108,9 @@ int main(void) {
     assert(extra0 != NULL);
     assert((size_t)rt_struct_registry_len() == ceiling_cap - 1);
 
-    int64_t failures_before_sat = rt_struct_registry_failures();
-    void* extra1 = rt_struct_alloc(16);
-    assert(extra1 == NULL);
-    assert(rt_struct_registry_failures() == failures_before_sat + 1);
+#if !defined(_WIN32)
+    assert(struct_alloc_stops(16)); /* saturated */
+#endif
     assert(rt_struct_receiver_valid(INT64_C(0x1800000010), 0, 8) == 0);
 
     rt_free(extra0);

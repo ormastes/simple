@@ -68,9 +68,9 @@ static int expect_failure(int route, int fault, const char* expected) {
            (count = read(fds[0], message + used, sizeof(message) - 1 - used)) > 0)
         used += (size_t)count;
     close(fds[0]);
-    int status;
+    int status; /* out of memory exits by itself; the others reach this spl_panic (101) */
     if (waitpid(child, &status, 0) != child) return 0;
-    return WIFEXITED(status) && WEXITSTATUS(status) == 101 &&
+    return WIFEXITED(status) && WEXITSTATUS(status) == (fault == 1 ? 1 : 101) &&
         strcmp(message, expected) == 0;
 }
 
@@ -87,7 +87,7 @@ int main(void) {
         int64_t blank = concat(route, empty, empty);
         CHECK(text_is(blank, (const uint8_t*)"", 0));
         CHECK(rt_string_free(blank) == 1);
-        CHECK(expect_failure(route, 1, "text concat: allocation failed\n"));
+        CHECK(expect_failure(route, 1, "panic: out of memory: text concat: 26 bytes\n"));
         CHECK(expect_failure(route, 2, "text concat: registration failed (immortal pointer registry)\n"));
         CHECK(expect_failure(route, 5, "text concat: registration failed (transient object list)\n"));
         CHECK(expect_failure(route, 6, "text concat: registration failed (session object list)\n"));

@@ -1,4 +1,5 @@
 #include "runtime_alloc_observer.h"
+#include "runtime_oom_private.h"
 #if defined(SIMPLE_ALLOC_OBSERVER_V1) && SIMPLE_ALLOC_OBSERVER_V1
 const volatile int rt_alloc_observer_memory_owner_v1 = 1;
 #endif
@@ -611,15 +612,13 @@ static int rt_raw_register_alloc(void* ptr, size_t size) {
 
 /* rt_alloc with the registry size word chosen by the caller. */
 static uint8_t* rt_alloc_registered(int64_t size, uint64_t ptrmap) {
-    if (size <= 0) return NULL;
+    if (size < 0) rt_oom_panic_size("allocation", size, 1);
+    if (size == 0) return NULL;
     const size_t stored = rt_ptrmap_pack((size_t)size, ptrmap);
     if (rt_mem_guard_should_sample((size_t)size)) {
         void* guarded = rt_mem_guard_alloc_sampled((size_t)size);
         if (guarded != NULL) {
-            if (!rt_raw_register_alloc(guarded, stored)) {
-                rt_mem_guard_free_sampled(guarded);
-                return NULL;
-            }
+            if (!rt_raw_register_alloc(guarded, stored)) rt_oom_panic("allocation registry", (uint64_t)size);
             return (uint8_t*)guarded;
         }
         /* mmap/mprotect failed (or the slot table is full) -- fall through
@@ -628,21 +627,14 @@ static uint8_t* rt_alloc_registered(int64_t size, uint64_t ptrmap) {
     }
     if (rt_mem_harden_enabled()) {
         size_t total = (size_t)size + RT_MEM_HARDEN_HEADER_BYTES;
-        uint8_t* base = (uint8_t*)rt_observed_calloc_v1(1, total);
-        if (!base) return NULL;
+        uint8_t* base = (uint8_t*)rt_oom_calloc("allocation", 1, total);
         *(size_t*)base = (size_t)size;
         uint8_t* user = base + RT_MEM_HARDEN_HEADER_BYTES;
-        if (!rt_raw_register_alloc(user, stored)) {
-            free(base);
-            return NULL;
-        }
+        if (!rt_raw_register_alloc(user, stored)) rt_oom_panic("allocation registry", (uint64_t)size);
         return user;
     }
-    uint8_t* ptr = (uint8_t*)rt_observed_calloc_v1(1, (size_t)size);
-    if (ptr && !rt_raw_register_alloc(ptr, stored)) {
-        free(ptr);
-        return NULL;
-    }
+    uint8_t* ptr = (uint8_t*)rt_oom_calloc("allocation", 1, (size_t)size);
+    if (!rt_raw_register_alloc(ptr, stored)) rt_oom_panic("allocation registry", (uint64_t)size);
     return ptr;
 }
 
@@ -719,23 +711,17 @@ int32_t spl_persistent_raw_unregister_v1(uintptr_t ptr) {
 }
 
 uint8_t* rt_struct_alloc(int64_t size) {
-    if (size <= 0) return NULL;
+    if (size == 0) return NULL;
     uint8_t* ptr = rt_alloc(size);
-    if (ptr && !rt_struct_alloc_register(ptr, (size_t)size)) {
-        rt_free(ptr);
-        return NULL;
-    }
+    if (!rt_struct_alloc_register(ptr, (size_t)size)) rt_oom_panic("object registry", (uint64_t)size);
     return ptr;
 }
 
 uint8_t* rt_struct_alloc_typed(int64_t size, int64_t type_id) {
-    if (size <= 0) return NULL;
+    if (size == 0) return NULL;
     uint8_t* ptr = rt_alloc(size);
-    if (ptr && type_id != 0) {
-        if (!rt_struct_type_register_ptr(ptr, (uint64_t)type_id)) {
-            rt_free(ptr);
-            return NULL;
-        }
+    if (type_id != 0 && !rt_struct_type_register_ptr(ptr, (uint64_t)type_id)) {
+        rt_oom_panic("object registry", (uint64_t)size);
     }
     return ptr;
 }
@@ -791,20 +777,8 @@ int8_t rt_struct_receiver_valid(
     return valid;
 }
 
-static void rt_free_struct_unregistered_checked(uint8_t* ptr, int harden_check);
-
-/* Release rt_realloc's just-allocated `next` after its registry bookkeeping
- * failed (OOM while re-registering). `next` came from rt_alloc in this call,
- * but the failed path may already have erased it from the raw registry, so
- * the HARDEN membership check would misreport it as an untracked pointer. */
-static void rt_realloc_abandon_next(uint8_t* next) {
-    rt_struct_alloc_unregister(next);
-    rt_struct_type_unregister_ptr(next);
-    rt_free_struct_unregistered_checked(next, 0);
-}
-
 void* rt_realloc(void* ptr, int64_t size) {
-    if (size < 0) return NULL;
+    if (size < 0) rt_oom_panic_size("reallocation", size, 1);
     if (!ptr) return rt_alloc(size);
     /* A transient scope is process-exclusive and thread-affine.  Reject a
      * foreign-thread resize while its owner may trace or reclaim the pointer;
@@ -843,26 +817,22 @@ void* rt_realloc(void* ptr, int64_t size) {
             rt_transient_raw_erase(next_ptr); \
             if (!rt_transient_raw_register_state( \
                     next_ptr, (size_t)size, transient_owned != 0)) { \
-                rt_realloc_abandon_next((uint8_t*)(next_ptr)); \
-                return NULL; \
+                rt_oom_panic("allocation registry", (uint64_t)size); \
             } \
             if (transient_owned) { \
                 rt_persistent_raw_unregister(next_ptr); \
             } else if (!rt_persistent_raw_register(next_ptr, (size_t)size)) { \
-                rt_realloc_abandon_next((uint8_t*)(next_ptr)); \
-                return NULL; \
+                rt_oom_panic("allocation registry", (uint64_t)size); \
             } \
         } else if (persistent_tracked) { \
             if (!rt_transient_raw_promote((uintptr_t)(next_ptr)) || \
                     !rt_persistent_raw_register(next_ptr, (size_t)size)) { \
-                rt_realloc_abandon_next((uint8_t*)(next_ptr)); \
-                return NULL; \
+                rt_oom_panic("allocation registry", (uint64_t)size); \
             } \
         } \
     } while (0)
     if (rt_struct_alloc_lookup_size(ptr, &old_size)) {
         void* next = rt_struct_alloc(size);
-        if (!next) return NULL;
         RT_PRESERVE_TRANSIENT_REALLOC(next);
         memcpy(next, ptr, old_size < (size_t)size ? old_size : (size_t)size);
         rt_free((uint8_t*)ptr);
@@ -873,7 +843,6 @@ void* rt_realloc(void* ptr, int64_t size) {
     if (guard_slot != NULL) {
         old_size = guard_slot->size;
         void* next = rt_alloc(size);
-        if (!next) return NULL;
         RT_PRESERVE_TRANSIENT_REALLOC(next);
         memcpy(next, ptr, old_size < (size_t)size ? old_size : (size_t)size);
         rt_free((uint8_t*)ptr);
@@ -885,7 +854,6 @@ void* rt_realloc(void* ptr, int64_t size) {
         uint8_t* base = (uint8_t*)ptr - RT_MEM_HARDEN_HEADER_BYTES;
         old_size = *(size_t*)base;
         void* next = rt_alloc(size);
-        if (!next) return NULL;
         RT_PRESERVE_TRANSIENT_REALLOC(next);
         memcpy(next, ptr, old_size < (size_t)size ? old_size : (size_t)size);
         rt_free((uint8_t*)ptr);
@@ -895,19 +863,18 @@ void* rt_realloc(void* ptr, int64_t size) {
     if (transient_tracked) {
         old_size = (size_t)transient_bytes;
         void* next = rt_alloc(size);
-        if (!next) return NULL;
         RT_PRESERVE_TRANSIENT_REALLOC(next);
         memcpy(next, ptr, old_size < (size_t)size ? old_size : (size_t)size);
         rt_free((uint8_t*)ptr);
         return next;
     }
 
-    void* next = rt_observed_realloc_v1(ptr, (size_t)size);
-    if (next && persistent_tracked) {
+    void* next = rt_oom_realloc("reallocation", ptr, (size_t)size);
+    if (persistent_tracked) {
         if ((uintptr_t)next != (uintptr_t)ptr) {
             rt_persistent_raw_unregister(ptr);
         }
-        (void)rt_persistent_raw_register(next, (size_t)size);
+        if (!rt_persistent_raw_register(next, (size_t)size)) rt_oom_panic("allocation registry", (uint64_t)size);
         if ((size_t)size > persistent_old_size) {
             memset((uint8_t*)next + persistent_old_size, 0,
                    (size_t)size - persistent_old_size);
@@ -918,9 +885,8 @@ void* rt_realloc(void* ptr, int64_t size) {
 }
 
 /* rt_free after the struct-registry entry is gone: the caller already passed
- * the owner-thread check and unregistered `ptr`. `harden_check` is 0 only
- * for rt_realloc_abandon_next, whose block is known to come from rt_alloc. */
-static void rt_free_struct_unregistered_checked(uint8_t* ptr, int harden_check) {
+ * the owner-thread check and unregistered `ptr`. */
+static void rt_free_struct_unregistered(uint8_t* ptr) {
     if (rt_mem_guard_is_slot(ptr)) {
         /* Guard slots are never transient-scope-owned and never enter the
          * harden quarantine -- guard_free_sampled already PROT_NONEs the
@@ -931,7 +897,7 @@ static void rt_free_struct_unregistered_checked(uint8_t* ptr, int harden_check) 
         return;
     }
     if (rt_mem_harden_enabled()) {
-        if (harden_check) rt_mem_harden_require_tracked(ptr, "rt_free");
+        rt_mem_harden_require_tracked(ptr, "rt_free");
         rt_persistent_raw_unregister(ptr);
         rt_transient_raw_erase(ptr);
         uint8_t* base = ptr - RT_MEM_HARDEN_HEADER_BYTES;
@@ -943,10 +909,6 @@ static void rt_free_struct_unregistered_checked(uint8_t* ptr, int harden_check) 
     rt_persistent_raw_unregister(ptr);
     rt_transient_raw_erase(ptr);
     free(ptr);
-}
-
-static void rt_free_struct_unregistered(uint8_t* ptr) {
-    rt_free_struct_unregistered_checked(ptr, 1);
 }
 
 void rt_free(uint8_t* ptr) {

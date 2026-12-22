@@ -52,6 +52,7 @@
  * simple_compiler_backfill.lib when extending this file.
  */
 
+#include "runtime_oom_private.h"
 #include "runtime.h"
 #include "runtime_core_text_arg.h"
 
@@ -95,11 +96,9 @@ typedef struct {
 } rt_core_dir_listing;
 
 static rt_core_dir_listing* rt_core_dir_listing_new(void) {
-    rt_core_dir_listing* dl = (rt_core_dir_listing*)calloc(1, sizeof(rt_core_dir_listing));
-    if (!dl) return NULL;
+    rt_core_dir_listing* dl = (rt_core_dir_listing*)rt_oom_calloc("directory listing", 1, sizeof(rt_core_dir_listing));
     dl->cap = 64;
-    dl->entries = (char**)malloc(sizeof(char*) * (size_t)dl->cap);
-    if (!dl->entries) { free(dl); return NULL; }
+    dl->entries = (char**)rt_oom_malloc("directory listing", sizeof(char*) * (size_t)dl->cap);
     dl->count = 0;
     return dl;
 }
@@ -107,12 +106,10 @@ static rt_core_dir_listing* rt_core_dir_listing_new(void) {
 static void rt_core_dir_listing_push(rt_core_dir_listing* dl, const char* name) {
     if (dl->count >= dl->cap) {
         dl->cap *= 2;
-        char** grown = (char**)realloc(dl->entries, sizeof(char*) * (size_t)dl->cap);
-        if (!grown) return;
+        char** grown = (char**)rt_oom_realloc("directory listing", dl->entries, sizeof(char*) * (size_t)dl->cap);
         dl->entries = grown;
     }
-    char* copy = (char*)malloc(strlen(name) + 1);
-    if (!copy) return;
+    char* copy = (char*)rt_oom_malloc("directory listing", strlen(name) + 1);
     memcpy(copy, name, strlen(name) + 1);
     dl->entries[dl->count++] = copy;
 }
@@ -259,15 +256,13 @@ int64_t rt_shell_output(int64_t cmd_value) {
     free(cmd);
     if (!pipe) return rt_string_new(NULL, 0);
     size_t cap = 4096, pos = 0;
-    char* buf = (char*)malloc(cap);
-    if (!buf) { RT_CORE_PCLOSE(pipe); return rt_string_new(NULL, 0); }
+    char* buf = (char*)rt_oom_malloc("shell output", cap);
     char tmp[1024];
     size_t n;
     while ((n = fread(tmp, 1, sizeof(tmp), pipe)) > 0) {
         while (pos + n + 1 > cap) {
             cap *= 2;
-            char* grown = (char*)realloc(buf, cap);
-            if (!grown) { free(buf); RT_CORE_PCLOSE(pipe); return rt_string_new(NULL, 0); }
+            char* grown = (char*)rt_oom_realloc("shell output", buf, cap);
             buf = grown;
         }
         memcpy(buf + pos, tmp, n);
