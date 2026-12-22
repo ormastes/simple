@@ -24,6 +24,9 @@ extern RV rt_len(RV coll);
 extern RV rt_gui_set_fb(RV addr, RV width);
 extern RV rt_gui_fill4(RV xy, RV wh, RV color, RV unused);
 extern RV rt_index_of(RV coll, RV needle);
+extern RV rt_array_new(RV capacity);
+extern signed char rt_array_push(RV arr, RV value);
+extern void rt_array_free(RV arr) __attribute__((weak));
 extern RV rt_string_find(RV s, RV needle);
 extern RV rt_string_rfind(RV s, RV needle);
 /* Weak: the kernel link binds a missing one to a silent "return 0" stub, so
@@ -276,6 +279,29 @@ static void text_case(void)
     }
 }
 
+/* A released array must be reused, or full-frame scratch buffers leak. */
+static void array_free_case(void)
+{
+    want("rt_array_free is defined", rt_array_free != 0, 1);
+    if (!rt_array_free) return;
+    RV first = 0;
+    for (int round = 0; round < 600; round++) { /* 600 * 992 KiB > the 512 MiB heap */
+        RV a = rt_array_new(TAG_INT(0x1F000));
+        if (round == 0) first = a;
+        else if (a != first) { want("released array is reused", (uint64_t)a, (uint64_t)first); return; }
+        rt_array_free(a);
+    }
+    RV grown = rt_array_new(TAG_INT(16)); /* grown storage moves out of line */
+    for (int i = 0; i < 5000; i++) rt_array_push(grown, TAG_INT(i));
+    RV keep = rt_array_new(TAG_INT(16));
+    rt_array_push(keep, TAG_INT(7));
+    rt_array_free(grown);
+    rt_array_free(grown); /* second release is ignored */
+    rt_array_free(NIL_VALUE);
+    rt_array_free(text("not an array"));
+    want("neighbour survives", (uint64_t)rt_index_get(keep, TAG_INT(0)), (uint64_t)TAG_INT(7));
+}
+
 static int report(const char *name)
 {
     int bad = g_bad;
@@ -307,6 +333,8 @@ __attribute__((used)) static void probe_main(void)
     rc |= report("simpleos_x86_64_text_search");
     float_case();
     rc |= report("simpleos_x86_64_float_abi");
+    array_free_case();
+    rc |= report("simpleos_x86_64_array_free");
     sys6(SYS_exit_group, rc, 0, 0, 0, 0, 0);
 }
 

@@ -10272,6 +10272,22 @@ RuntimeValue rt_array_new(RuntimeValue cap_val)
     return ENCODE_PTR(a);
 }
 
+/* rt_array_free: release an array its caller holds alone (Simple:
+ * heap_release_sole_*). Without a definition the kernel linked a weak
+ * "return 0" stub, so every full-frame scratch buffer leaked. Shallow, like the
+ * hosted runtime; anything that is not a live heap array is left alone. The
+ * type byte is cleared first, so a second release is ignored. */
+void rt_array_free(RuntimeValue arr)
+{
+    RuntimeArray *a = runtime_array_from_abi(arr);
+    if (!a || (char *)a < _heap || (char *)a >= _heap + _heap_off) return;
+    RuntimeValue *items = runtime_array_items(a);
+    a->hdr.object_type = 0;
+    if (items != runtime_array_inline_items(a) &&
+        (char *)items >= _heap && (char *)items < _heap + _heap_off) free(items);
+    free(a);
+}
+
 /* rt_array_copy: value-semantics copy of an array (codegen's
  * spl_copy_container_* helpers call it for `var x = s`, typed `val xs: [T] =
  * s.field`, and struct values placed into array literals). Until 2026-12-21

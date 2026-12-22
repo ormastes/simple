@@ -15,8 +15,38 @@ use std.spec.*
 use std.gc_async_mut.gpu.engine2d.draw_ir_glass_material.{
 
     Engine2dGlassMaterialConfig,
-    engine2d_draw_ir_glass_material_pixels
+    engine2d_draw_ir_glass_material_pixels,
+    engine2d_glass_material_sample_window
 }
+
+fn window_config(x: i32, y: i32, width: i32, height: i32, blur: i32) -> Engine2dGlassMaterialConfig:
+    Engine2dGlassMaterialConfig(
+        framebuffer_width: 24, framebuffer_height: 18,
+        x: x, y: y, width: width, height: height,
+        radius: 2, blur_radius: blur, saturation_milli: 1400,
+        surface_alpha_milli: 600, surface_color: 0xFFF0F4FFu32,
+        gradient_from: 0x40FF0000u32, gradient_to: 0x400000FFu32,
+        gradient_enabled: true, gradient_layered_over_surface: true)
+
+# The filter over a cropped snapshot must equal the filter over the frame.
+fn window_matches_frame(config: Engine2dGlassMaterialConfig) -> bool:
+    var frame: [u32] = []
+    var i = 0
+    while i < 24 * 18:
+        frame.push(0xFF000000u32 | (((i * 7919 + i * i * 31) % 16777216) as u32))
+        i = i + 1
+    val sampled = engine2d_glass_material_sample_window(config)
+    var crop: [u32] = []
+    var row = 0
+    while row < sampled.framebuffer_height:
+        var col = 0
+        while col < sampled.framebuffer_width:
+            crop.push(frame[(config.y - sampled.y + row) * 24 + config.x - sampled.x + col])
+            col = col + 1
+        row = row + 1
+    val whole = engine2d_draw_ir_glass_material_pixels(frame, config)
+    val cropped = engine2d_draw_ir_glass_material_pixels(crop, sampled)
+    whole.len() == (config.width * config.height).to_i64() and whole == cropped
 
 describe "Engine2D Draw IR glass material pixels":
     # @manual scenario evidence
@@ -187,3 +217,25 @@ describe "Engine2D Draw IR glass material pixels":
         )
 
         expect(pixels).to_equal([0xFF3F0080u32])
+
+    it "gives the same pixels from the sampled window as from the whole frame":
+        # @req REQ-SSPEC-LIB
+        step("interior box, each frame edge, full frame and no blur")
+        expect(window_matches_frame(window_config(9, 7, 6, 5, 4))).to_equal(true)
+        expect(window_matches_frame(window_config(0, 0, 7, 6, 4))).to_equal(true)
+        expect(window_matches_frame(window_config(17, 12, 7, 6, 3))).to_equal(true)
+        expect(window_matches_frame(window_config(2, 3, 20, 14, 4))).to_equal(true)
+        expect(window_matches_frame(window_config(0, 0, 24, 18, 4))).to_equal(true)
+        expect(window_matches_frame(window_config(9, 7, 6, 5, 0))).to_equal(true)
+
+    it "samples only the box and its blur margin":
+        # @req REQ-SSPEC-LIB
+        step("a small box in a 4K frame does not need the whole frame")
+        var config = window_config(1000, 800, 640, 40, 4)
+        config.framebuffer_width = 3840
+        config.framebuffer_height = 2160
+        val sampled = engine2d_glass_material_sample_window(config)
+        expect(sampled.framebuffer_width).to_equal(648)
+        expect(sampled.framebuffer_height).to_equal(48)
+        expect(sampled.x).to_equal(4)
+        expect(sampled.y).to_equal(4)

@@ -54,7 +54,8 @@ use std.gc_async_mut.gpu.engine2d.draw_ir_glass_material.{
     Engine2dGlassMaterialConfig,
     engine2d_glass_execution_cpu,
     engine2d_glass_execution_unavailable,
-    engine2d_draw_ir_glass_material_pixels
+    engine2d_draw_ir_glass_material_pixels,
+    engine2d_glass_material_sample_window
 }
 use std.common.gpu.font_atlas_composite.{font_atlas_subrect_pixels, font_destination_origin}
 use std.gc_async_mut.gpu.engine2d.helpers.blur_kernel.{engine2d_backdrop_blur_pixels, engine2d_blur_coverage}
@@ -1173,8 +1174,20 @@ fn _engine2d_draw_ir_render_glass_material(engine: Engine2D, command: DrawIrComm
             print "[engine2d-glass] not-composited reason=device-glass-state-unknown"
         return Engine2dDrawIrGlassOutcome(
             engine: eng, composited: false, execution: device_execution)
-    val glass_snapshot = eng.read_pixels()
-    val pixels = engine2d_draw_ir_glass_material_pixels(glass_snapshot, config)
+    # Backends with a native region read copy only the pixels the filter
+    # samples; the others would read the whole frame and crop it.
+    val snapshot_backend = eng.backend_name()
+    val region_native = (snapshot_backend == "cpu" or
+        snapshot_backend == "cpu_simd" or snapshot_backend == "software" or
+        snapshot_backend == "baremetal")
+    val sampled = if region_native: engine2d_glass_material_sample_window(config) else: config
+    val glass_snapshot = if region_native:
+        eng.read_pixels_region_raw(
+            config.x - sampled.x, config.y - sampled.y,
+            sampled.framebuffer_width, sampled.framebuffer_height)
+    else:
+        eng.read_pixels()
+    val pixels = engine2d_draw_ir_glass_material_pixels(glass_snapshot, sampled)
     # On a host-memory backend the snapshot is a fresh copy
     # (`_sw_snapshot_buffer`) that the glass filter only reads and never
     # returns, so this call is its only holder. CUDA's `read_pixels` is fresh
