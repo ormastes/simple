@@ -35,8 +35,40 @@ function handleFormValueEvent(event) {
     sendInput(commonInputEnvelope('input', { target_id: el.id, value: el.value }));
 }
 
+// Left/Right (around the ends), Home and End select the next tab of a tab list
+// and take the focus along. Only the selected tab is a Tab stop.
+function moveInTabList(event) {
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) {
+        return false;
+    }
+    const tab = event.target && event.target.closest ? event.target.closest('[role="tab"]') : null;
+    const list = tab && tab.closest('[role="tablist"]');
+    if (!list) {
+        return false;
+    }
+    const tabs = Array.from(list.querySelectorAll('[role="tab"]')).filter(t => t.closest('[role="tablist"]') === list);
+    const to = {
+        ArrowLeft: (tabs.indexOf(tab) - 1 + tabs.length) % tabs.length,
+        ArrowRight: (tabs.indexOf(tab) + 1) % tabs.length,
+        Home: 0,
+        End: tabs.length - 1
+    }[event.key];
+    if (to === undefined) {
+        return false;
+    }
+    event.preventDefault();
+    if (tabs[to] !== tab) {
+        tabs[to].focus();
+        tabs[to].click();
+    }
+    return true;
+}
+
 function registerPreloadListeners(doc) {
     doc.addEventListener('keydown', event => {
+        if (moveInTabList(event)) {
+            return;
+        }
         const isFormControl = !!(event.target && event.target.matches && event.target.matches('input, textarea, select'));
         if (isFormControl) {
             if (event.key === 'Escape' || event.key === 'Tab') {

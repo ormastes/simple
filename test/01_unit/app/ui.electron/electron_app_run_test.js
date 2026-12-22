@@ -188,6 +188,55 @@ if (APP) {
     assert(ended, 'still running 10 s after stdin was closed');
   });
 
+// Tabs, tab bar and workspace tabs: one Tab stop, the arrow keys move the selection.
+  const KEYS = { ArrowLeft: 37, ArrowRight: 39, Home: 36, End: 35, ArrowDown: 40, Tab: 9 };
+  for (const [name, id] of [['data', 'nav_tabs'], ['controls', 'tab_bar'], ['shell', 'ws_tabs']]) {
+    test(`arrow keys, Home and End move the selection of ${id}, and it keeps the focus`, async () => {
+      await withApp(APP, page(name, 'liquid_dark'), async a => {
+        const key = async (k, modifiers = 0) => { for (const type of ['rawKeyDown', 'keyUp']) await a.cdp('Input.dispatchKeyEvent', { type, key: k, code: k, windowsVirtualKeyCode: KEYS[k], modifiers }); };
+        const look = () => a.js(`(() => { const list = document.getElementById('${id}'), tabs = [...list.children].filter(e => e.hasAttribute('data-action'));
+          const at = f => tabs.map((e, i) => (f(e) ? i : -1)).filter(i => i >= 0).join();
+          return { role: list.getAttribute('role'), roles: tabs.every(e => e.getAttribute('role') === 'tab'), count: tabs.length, active: at(e => /(^| )(active|tab-bar-item-active)( |$)/.test(e.className)),
+            selected: at(e => e.getAttribute('aria-selected') === 'true'), stop: at(e => e.tabIndex === 0), focus: at(e => e === document.activeElement) }; })()`);
+        const first = await look();
+        const at = i => ({ role: 'tablist', roles: true, count: first.count, active: String(i), selected: String(i), stop: String(i), focus: String(i) });
+        const becomes = async (what, i) => {
+          let last;
+          await until(what, 4000, async () => JSON.stringify(last = await look()) === JSON.stringify(at(i))).catch(() => assert.deepStrictEqual(last, at(i), what));
+        };
+        let i = Number(first.active);
+        await a.js(`document.getElementById('${id}').querySelectorAll('[data-action]')[${i}].focus()`);
+        await becomes('the selected tab takes the focus', i);
+        const n = first.count;
+        for (const [k, next] of [['Home', () => 0], ['ArrowRight', x => x + 1], ['End', () => n - 1], ['ArrowRight', () => 0], ['ArrowLeft', () => n - 1], ['ArrowLeft', x => x - 1]]) {
+          await key(k);
+          await becomes(`${k} from ${i}`, i = next(i));
+        }
+        // Keys that are not for tabs stay untouched, and Tab leaves in one step.
+        await key('ArrowDown');
+        await key('ArrowRight', 1);
+        await sleep(400);
+        await becomes('ArrowDown and Alt+ArrowRight change nothing', i);
+        await key('Tab');
+        await sleep(300);
+        assert.strictEqual((await look()).focus, '', 'Tab leaves the tabs');
+      });
+    });
+  }
+
+  test('a click selects a workspace tab, a segment, a pill and a rail icon', async () => {
+    for (const [name, id, active] of [['shell', 'ws_tabs', 'active'], ['shell', 'util_rail', 'active'], ['shell', 'sel_pill', 'active'], ['controls', 'view_seg', 'segment-active']]) {
+      await withApp(APP, page(name, 'liquid_dark'), async a => {
+        const selected = () => a.js(`[...document.querySelectorAll('#${id}>[data-action]')].map(e => e.classList.contains('${active}'))`);
+        const before = await selected();
+        const to = before.indexOf(false);
+        await a.js(`document.querySelectorAll('#${id}>[data-action]')[${to}].click()`);
+        const want = JSON.stringify(before.map((_, i) => i === to));
+        await until(`${id}: item ${to} selected, was ${JSON.stringify(before)}`, 4000, async () => JSON.stringify(await selected()) === want);
+      });
+    }
+  });
+
   test('typing and clicking go through the real program and come back', async () => {
     await withApp(APP, page('controls', 'liquid_dark'), async a => {
       await a.click('#search_input');
