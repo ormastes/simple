@@ -38,7 +38,7 @@ impl FlattenedResult:
 # Blend Functions
 # ============================================================================
 
-pub fn clamp_channel(v: i32) -> i32:
+fn _clamp_channel(v: i32) -> i32:
     """Clamp a color channel to 0..255."""
     if v < 0:
         return 0
@@ -46,29 +46,32 @@ pub fn clamp_channel(v: i32) -> i32:
         return 255
     v
 
+@allow(primitive_api) # reason: per-pixel kernel on 8-bit channels; a wrapper per channel would cost on every pixel
 pub fn pack_rgba(r: i32, g: i32, b: i32, a: i32) -> i64:
     """Pack RGBA channels into a single i64."""
-    val ri = clamp_channel(r).to_i64()
-    val gi = clamp_channel(g).to_i64()
-    val bi = clamp_channel(b).to_i64()
-    val ai = clamp_channel(a).to_i64()
+    val ri = _clamp_channel(r).to_i64()
+    val gi = _clamp_channel(g).to_i64()
+    val bi = _clamp_channel(b).to_i64()
+    val ai = _clamp_channel(a).to_i64()
     ri * 16777216 + gi * 65536 + bi * 256 + ai
 
+@allow(primitive_api) # reason: per-pixel kernel on 8-bit channels
 pub fn blend_normal(src_r: i32, src_g: i32, src_b: i32, src_a: i32, dst_r: i32, dst_g: i32, dst_b: i32, dst_a: i32) -> i64:
     """Normal alpha-composite blend: src over dst. Returns packed RGBA."""
     if src_a == 0:
         return pack_rgba(dst_r, dst_g, dst_b, dst_a)
     if src_a == 255:
         return pack_rgba(src_r, src_g, src_b, 255)
-    source_over_f(src_r.to_f64(), src_g.to_f64(), src_b.to_f64(), src_a, dst_r, dst_g, dst_b, dst_a)
+    _source_over_f(src_r.to_f64(), src_g.to_f64(), src_b.to_f64(), src_a, dst_r, dst_g, dst_b, dst_a)
 
+@allow(primitive_api) # reason: per-pixel rounding of one channel
 pub fn round_channel(v: f64) -> i32:
     """Round a non-negative channel value to the nearest integer (half up)."""
     if v <= 0.0:
         return 0
     (v + 0.5).to_i32()
 
-pub fn source_over_f(src_r: f64, src_g: f64, src_b: f64, src_a: i32, dst_r: i32, dst_g: i32, dst_b: i32, dst_a: i32) -> i64:
+fn _source_over_f(src_r: f64, src_g: f64, src_b: f64, src_a: i32, dst_r: i32, dst_g: i32, dst_b: i32, dst_a: i32) -> i64:
     """Porter-Duff source-over on straight channels, rounded once to 8 bits.
 
     Premultiplied form (W3C Compositing 1, 5.2): co = cs*as + cb*ab*(1-as),
@@ -86,23 +89,24 @@ pub fn source_over_f(src_r: f64, src_g: f64, src_b: f64, src_a: i32, dst_r: i32,
 
     pack_rgba(round_channel(out_r), round_channel(out_g), round_channel(out_b), round_channel(out_a * 255.0))
 
-pub fn multiply_mix(s: i32, d: i32, da: f64) -> f64:
+fn _multiply_mix(s: i32, d: i32, da: f64) -> f64:
     """W3C mixed source (1 - ab)*Cs + ab*B(Cb, Cs), with B = Cb*Cs."""
     val b = s.to_f64() * d.to_f64() / 255.0
     (1.0 - da) * s.to_f64() + da * b
 
+@allow(primitive_api) # reason: per-pixel kernel on 8-bit channels
 pub fn blend_multiply(src_r: i32, src_g: i32, src_b: i32, src_a: i32, dst_r: i32, dst_g: i32, dst_b: i32, dst_a: i32) -> i64:
     """Multiply blend (W3C Compositing 1, 10.1.2), then source-over. Returns packed RGBA."""
     if src_a == 0:
         return pack_rgba(dst_r, dst_g, dst_b, dst_a)
 
     val da = dst_a.to_f64() / 255.0
-    val mr = multiply_mix(src_r, dst_r, da)
-    val mg = multiply_mix(src_g, dst_g, da)
-    val mb = multiply_mix(src_b, dst_b, da)
+    val mr = _multiply_mix(src_r, dst_r, da)
+    val mg = _multiply_mix(src_g, dst_g, da)
+    val mb = _multiply_mix(src_b, dst_b, da)
     if src_a == 255:
         return pack_rgba(round_channel(mr), round_channel(mg), round_channel(mb), 255)
-    source_over_f(mr, mg, mb, src_a, dst_r, dst_g, dst_b, dst_a)
+    _source_over_f(mr, mg, mb, src_a, dst_r, dst_g, dst_b, dst_a)
 
 # ============================================================================
 # W3C separable blend modes (Compositing Level 1, section 10.1)
@@ -150,6 +154,7 @@ fn _mixed(mode: BlendMode, d: i32, s: i32, da: f64) -> f64:
     val cs = s.to_f64() / 255.0
     255.0 * ((1.0 - da) * cs + da * _blend_unit(mode, d.to_f64() / 255.0, cs))
 
+@allow(primitive_api) # reason: per-pixel kernel on packed RGBA words
 pub fn blend_word(mode: BlendMode, src: i64, src_alpha: i64, dst: i64) -> i64:
     """Composite one RGBA word over another, with src_alpha replacing its alpha."""
     if src_alpha <= 0:
@@ -170,7 +175,7 @@ pub fn blend_word(mode: BlendMode, src: i64, src_alpha: i64, dst: i64) -> i64:
             if kept == 0: 0 else: pack_rgba(dr, dg, db, kept)
         case _:
             val u = da.to_f64() / 255.0
-            source_over_f(_mixed(mode, dr, sr, u), _mixed(mode, dg, sg, u), _mixed(mode, db, sb, u), sa, dr, dg, db, da)
+            _source_over_f(_mixed(mode, dr, sr, u), _mixed(mode, dg, sg, u), _mixed(mode, db, sb, u), sa, dr, dg, db, da)
 
 # ============================================================================
 # Flatten
