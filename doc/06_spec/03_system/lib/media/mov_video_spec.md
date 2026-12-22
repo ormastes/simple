@@ -1,0 +1,5 @@
+# Unfragmented MOV video sample selection
+
+The SPipe spec reads a two-frame MOV containing 32×16 ProRes 422 pictures produced by FFmpeg. Its first scenario selects the second sample, checks the track timescale of 12,288 and the 512-tick decode time and duration, then decodes the packet through the Pure Simple decoder. All 512 visible luma samples should equal 640. The second scenario requests index 2 and expects a typed failure.
+
+The reader admits a single self-contained video track with 32-bit offsets and a uniform samples-per-chunk mapping. Edited, composition-shifted and fragmented timelines are outside the supported subset.
