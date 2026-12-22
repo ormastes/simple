@@ -1,25 +1,42 @@
 #!/bin/sh
-# QEMU-only driver test. The loader skips firmware and the SimpleOS network stack.
+# QEMU driver tests. Use --arp-array for the Simple runtime byte-array ABI.
 set -eu
 cd "$(dirname "$0")/../.."
+mode=${1:-}
+case "$mode" in
+    "") fixture=arm64_virtio_net_dhcp.c; memory=256M ;;
+    --arp-array) fixture=arm64_virtio_net_arp_array.c; memory=1G ;;
+    *) echo "usage: $0 [--arp-array]" >&2; exit 2 ;;
+esac
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-clang --target=aarch64-none-elf -O2 -ffunction-sections -fdata-sections \
-    -ffreestanding -fno-builtin -nostdlib -fno-vectorize -fno-slp-vectorize \
+if command -v "${CLANG:-clang}" >/dev/null 2>&1; then
+    set -- "${CLANG:-clang}" --target=aarch64-none-elf -fno-vectorize -fno-slp-vectorize
+else
+    set -- "${AARCH64_GCC:-aarch64-linux-gnu-gcc}" -static -no-pie -fno-tree-vectorize -mno-outline-atomics
+fi
+"$@" -O2 -ffunction-sections -fdata-sections -ffreestanding -fno-builtin -nostdlib \
     -Wl,--gc-sections,-Ttext=0x40200000,-e,probe_start \
-    test/fixtures/os/arm64_virtio_net_dhcp.c \
+    "test/fixtures/os/$fixture" \
     examples/09_embedded/simple_os/arch/arm64/boot/baremetal_stubs.c \
     -o "$work/net.elf"
-timeout 15 qemu-system-aarch64 -machine virt -cpu cortex-a57 -m 256M \
-    -nographic -monitor none -nodefaults -serial stdio \
-    -global virtio-mmio.force-legacy=false -netdev user,id=net0,restrict=on \
+timeout "${BOOT_TIMEOUT:-15}" "${QEMU_SYSTEM_AARCH64:-qemu-system-aarch64}" \
+    -machine virt -cpu cortex-a57 -m "$memory" -nographic -monitor none -nodefaults \
+    -serial stdio -global virtio-mmio.force-legacy=false -netdev user,id=net0,restrict=on \
     -device virtio-net-device,netdev=net0,mac=52:54:00:12:34:56 \
     -device loader,file="$work/net.elf",cpu-num=0 >"$work/serial.log" || {
         cat "$work/serial.log" >&2
         exit 1
     }
 cat "$work/serial.log"
-grep -Fxq 'RX EMPTY' "$work/serial.log"
-grep -Fxq 'DHCP OFFER 10.0.2.15' "$work/serial.log"
-grep -Fxq 'DHCP ACK 10.0.2.15' "$work/serial.log"
-echo 'PASS — ARM64 VirtIO-MMIO guest transmitted DISCOVER and REQUEST and received OFFER and ACK'
+if [ "$mode" = "--arp-array" ]; then
+    grep -Fxq 'ARP ARRAY RX EMPTY' "$work/serial.log"
+    grep -Fxq 'ARP ARRAY TX OK' "$work/serial.log"
+    grep -Fxq 'ARP ARRAY REPLY 10.0.2.2 TO 10.0.2.15' "$work/serial.log"
+    echo 'PASS — ARM64 VirtIO-MMIO tagged arrays sent ARP and received the gateway reply'
+else
+    grep -Fxq 'RX EMPTY' "$work/serial.log"
+    grep -Fxq 'DHCP OFFER 10.0.2.15' "$work/serial.log"
+    grep -Fxq 'DHCP ACK 10.0.2.15' "$work/serial.log"
+    echo 'PASS — ARM64 VirtIO-MMIO guest transmitted DISCOVER and REQUEST and received OFFER and ACK'
+fi

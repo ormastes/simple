@@ -89,7 +89,7 @@ expect(source).to_contain("arm64_net_repost_rx((uint16_t)elem.id)")
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 10 lines folded for reproduction.
+Runnable source: 15 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
@@ -101,6 +101,11 @@ expect(driver).to_contain("me init_arm64_mmio()")
 expect(driver).to_contain("VIRTIO_NET_TRANSPORT_ARM64_MMIO")
 expect(driver).to_contain("rt_arm64_virtio_net_send")
 expect(driver).to_contain("rt_arm64_virtio_net_recv")
+val frames = file_read("src/os/services/netstack/_NetstackService/frame_processing.spl")
+expect(driver).to_contain("rt_arm64_virtio_net_send_array(frame)")
+expect(driver).to_contain("rt_arm64_virtio_net_recv_array(buffer)")
+expect(frames).to_contain("self.driver.send_frame_bytes(frame)")
+expect(frames).to_contain("self.driver.recv_frame_bytes_poll(buf)")
 expect(init).to_contain("fn net_boot_init_arm64_mmio()")
 expect(init).to_contain("NetstackService.new(g_net_driver)")
 ```

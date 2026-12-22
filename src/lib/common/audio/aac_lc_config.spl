@@ -18,10 +18,39 @@ pub struct AacLcConfig:
     sample_rate: AacLcSampleRate
     channels: AacLcChannels
 
+pub enum AacLcAdtsError:
+    Truncated
+    InvalidSyncOrLayer
+    InvalidFrameLength
+    UnsupportedTransport
+    UnsupportedConfig(AacLcConfigError)
+
+pub struct AacAdtsByteLength:
+    value: i64
+
+pub struct AacLcAdtsFrame:
+    config: AacLcConfig
+    header_length: AacAdtsByteLength
+    frame_length: AacAdtsByteLength
+
 val _AAC_SAMPLE_RATES: [i64] = [
     96000, 88200, 64000, 48000, 44100, 32000, 24000,
     22050, 16000, 12000, 11025, 8000, 7350
 ]
+
+fn _aac_lc_config(object_type: i64, rate_index: i64, channel_config: i64) -> Result<AacLcConfig, AacLcConfigError>:
+    if object_type != 2:
+        return Err(AacLcConfigError.UnsupportedObjectType)
+    if rate_index >= _AAC_SAMPLE_RATES.len():
+        return Err(AacLcConfigError.UnsupportedSampleRate)
+    val channels = match channel_config:
+        case 1: AacLcChannels.Mono
+        case 2: AacLcChannels.Stereo
+        case _: return Err(AacLcConfigError.UnsupportedChannelLayout)
+    Ok(AacLcConfig(
+        sample_rate: AacLcSampleRate(hz: _AAC_SAMPLE_RATES[rate_index]),
+        channels: channels
+    ))
 
 pub fn aac_lc_parse_audio_specific_config(data: [u8]) -> Result<AacLcConfig, AacLcConfigError>:
     """Read the two-byte AAC-LC config for 1024-sample mono or stereo frames."""
@@ -29,19 +58,36 @@ pub fn aac_lc_parse_audio_specific_config(data: [u8]) -> Result<AacLcConfig, Aac
         return Err(AacLcConfigError.Truncated)
     val first = data[0] as i64
     val second = data[1] as i64
-    if (first >> 3) != 2:
-        return Err(AacLcConfigError.UnsupportedObjectType)
-    val rate_index = ((first & 7) << 1) | (second >> 7)
-    if rate_index >= _AAC_SAMPLE_RATES.len():
-        return Err(AacLcConfigError.UnsupportedSampleRate)
-    val channels = match (second >> 3) & 15:
-        case 1: AacLcChannels.Mono
-        case 2: AacLcChannels.Stereo
-        case _: return Err(AacLcConfigError.UnsupportedChannelLayout)
+    val config = _aac_lc_config(first >> 3, ((first & 7) << 1) | (second >> 7), (second >> 3) & 15)
+    if config.is_err():
+        return config
     # frameLengthFlag, dependsOnCoreCoder, and extensionFlag must be clear.
     if (second & 7) != 0 or data.len() != 2:
         return Err(AacLcConfigError.UnsupportedFrameConfig)
-    Ok(AacLcConfig(
-        sample_rate: AacLcSampleRate(hz: _AAC_SAMPLE_RATES[rate_index]),
-        channels: channels
+    config
+
+pub fn aac_lc_parse_adts_frame(data: [u8]) -> Result<AacLcAdtsFrame, AacLcAdtsError>:
+    """Inspect the first complete ADTS frame, supporting one block without CRC."""
+    if data.len() < 7:
+        return Err(AacLcAdtsError.Truncated)
+    val flags = data[1] as i64
+    if data[0] != 255u8 or (flags & 0xf6) != 0xf0:
+        return Err(AacLcAdtsError.InvalidSyncOrLayer)
+    if (flags & 1) == 0 or ((data[6] as i64) & 3) != 0:
+        return Err(AacLcAdtsError.UnsupportedTransport)
+    val profile = data[2] as i64
+    val channel_bits = data[3] as i64
+    val channels = ((profile & 1) << 2) | (channel_bits >> 6)
+    val frame_length = ((channel_bits & 3) << 11) | ((data[4] as i64) << 3) | ((data[5] as i64) >> 5)
+    if frame_length <= 7:
+        return Err(AacLcAdtsError.InvalidFrameLength)
+    if frame_length > data.len():
+        return Err(AacLcAdtsError.Truncated)
+    val config = match _aac_lc_config((profile >> 6) + 1, (profile >> 2) & 15, channels):
+        case Ok(value): value
+        case Err(error): return Err(AacLcAdtsError.UnsupportedConfig(error))
+    Ok(AacLcAdtsFrame(
+        config: config,
+        header_length: AacAdtsByteLength(value: 7),
+        frame_length: AacAdtsByteLength(value: frame_length)
     ))
