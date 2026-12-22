@@ -72,12 +72,20 @@ fn main() -> i64:
     check("bad private cleaned", not file_exists(bad_stage))
     check("bad final absent", not file_exists(bad_final))
 
-    # A corrupt existing final is preserved as evidence, never repaired in place.
+    # A corrupt existing final is replaced by the warm writer through a new
+    # inode (contract since 2026-11-13, scv_compile_snapshot_repair_chunk_v1).
     check("corrupt final installed", file_create_exclusive(bad_final, "corrupt"))
-    check("corrupt warm winner rejected", not scv_compile_snapshot_write_chunk_v1(cache, stage_a, bad_digest, text_to_utf8_bytes("expected")))
-    check("racing good stage", file_create_exclusive(bad_stage, "expected"))
-    check("corrupt racing winner rejected", not scv_compile_snapshot_publish_staged_chunk_v1(bad_stage, bad_final, bad_digest))
-    check("corrupt winner preserved", same_bytes(bad_final, "corrupt"))
+    check("corrupt warm winner repaired", scv_compile_snapshot_write_chunk_v1(cache, stage_a, bad_digest, text_to_utf8_bytes("expected")))
+    check("repaired winner has the named bytes", same_bytes(bad_final, "expected"))
+    check("repair stage cleaned", dir_list_or_empty(stage_a).len() == 0)
+    # A racing publisher owns no repair: it rejects a corrupt winner and
+    # leaves it untouched.
+    val race_digest = "sha256_" + sha256_text("race expected")
+    val race_final = chunks + "/" + race_digest + ".blob"
+    check("corrupt race final installed", file_create_exclusive(race_final, "corrupt"))
+    check("racing good stage", file_create_exclusive(bad_stage, "race expected"))
+    check("corrupt racing winner rejected", not scv_compile_snapshot_publish_staged_chunk_v1(bad_stage, race_final, race_digest))
+    check("corrupt winner preserved", same_bytes(race_final, "corrupt"))
     check("corrupt race stage cleaned", not file_exists(bad_stage))
 
     # Missing destination parent forces publication failure after stage hashing.
