@@ -1,0 +1,48 @@
+# Source censuses for "this is defined nowhere / only here" checks.
+#
+# A probe of one path cannot support such a claim: it stays green when the
+# code lands at any other path. These helpers ask git about tracked and new
+# files instead, and return a visible sentinel (never an empty list) when the
+# census itself did not run, so an absence check cannot pass on a dead scan.
+
+use std.io_runtime.{shell}
+
+val CENSUS_DID_NOT_RUN = "census did not run: control file not found"
+
+fn _lines(output: text) -> [text]:
+    var out: [text] = []
+    for raw in output.split("\n"):
+        val line = raw.trim()
+        if line != "":
+            out.push(line)
+    out
+
+fn _without_control(found: [text], control_file: text) -> [text]:
+    var hits: [text] = []
+    var control_seen = false
+    for path in found:
+        if path == control_file:
+            control_seen = true
+        else:
+            hits.push(path)
+    if not control_seen:
+        return [CENSUS_DID_NOT_RUN]
+    hits
+
+# Source files under `roots` (space separated) containing the literal `needle`.
+fn source_files_containing(needle: text, roots: text) -> [text]:
+    _lines(shell("git grep --untracked -l -F -e '{needle}' -- {roots}").stdout)
+
+# Same, for a needle expected to be absent. `control_needle` is known to be in
+# `control_file`; the census must find it for the result to mean anything.
+fn source_files_containing_checked(needle: text, control_needle: text, control_file: text, roots: text) -> [text]:
+    val found = _lines(shell("git grep --untracked -l -F -e '{needle}' -e '{control_needle}' -- {roots}").stdout)
+    _without_control(found, control_file)
+
+# Files on any of the git `pathspecs`, minus the known `control_file`.
+fn source_paths_matching_checked(pathspecs: [text], control_file: text) -> [text]:
+    var quoted = "'{control_file}'"
+    for spec in pathspecs:
+        quoted = quoted + " '{spec}'"
+    val found = _lines(shell("git ls-files --cached --others --exclude-standard -- {quoted}").stdout)
+    _without_control(found, control_file)
