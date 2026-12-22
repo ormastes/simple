@@ -243,23 +243,28 @@ function pinSimulationElf(filename, expected) {
     return pin(filename, expected);
 }
 
-function verifyResidentServiceHandoff({ authority, qualification, qualificationSha256, executable, expectedElfSha256 }) {
+function verifyManagedDirectHandoff({ authority, qualification, qualificationSha256, executable, expectedElfSha256 },
+    profile, startupDefines) {
     requireThat(/^[a-f0-9]{40}$/.test(authority.revision) && /^[a-f0-9]{40}$/.test(authority.tree),
-        'resident-service source identity is invalid');
+        profile + ' source identity is invalid');
     const records = lines(fs.readFileSync(pin(qualification, qualificationSha256), 'utf8'));
     const fields = {
         recipe_source_sha: authority.revision, recipe_tree_sha: authority.tree,
-        profile: SERVICE_LANE.id, entry: 'src/firmware/nvme_fw_direct_entry.spl',
-        target: 'riscv32-unknown-none', backend: 'llvm', startup_defines: '-DNVME_RV32_SERVICE=1',
+        profile, entry: 'src/firmware/nvme_fw_direct_entry.spl',
+        target: 'riscv32-unknown-none', backend: 'llvm', startup_defines: startupDefines,
         linked_elf_sha256: expectedElfSha256,
     };
     for (const [name, value] of Object.entries(fields)) {
         const matching = records.filter(line => line.startsWith(name + ':'));
         requireThat(matching.length === 1 && matching[0] === name + ': ' + JSON.stringify(value),
-            'resident-service qualification mismatch: ' + name);
+            profile + ' qualification mismatch: ' + name);
     }
     requireThat(createHash('sha256').update(executable).digest('hex') === expectedElfSha256,
-        'resident-service simulation ELF differs from the verified BuildRunner result');
+        profile + ' simulation ELF differs from the verified BuildRunner result');
+}
+
+function verifyResidentServiceHandoff(args) {
+    verifyManagedDirectHandoff(args, SERVICE_LANE.id, '-DNVME_RV32_SERVICE=1');
     return SERVICE_LANE;
 }
 
@@ -419,4 +424,5 @@ function encodeGhdlReceipt(revision, elfSha256, tools, producer, result, format,
 module.exports = {
     RUNNER_PINS, simulationInputs, pinSimulationTools, pinSimulationElf, createFreshLane, verifyAxiCheckpoints, verifyLaneEvidence, runNandSimulations, encodeSimulationReceipt, ghdlRuntimeInventory, pinGhdlRuntime, LANES,
     SERVICE_LANE, residentServiceInputs, verifyResidentServiceHandoff, runResidentServiceSimulation, encodeResidentServiceReceipt,
+    verifyManagedDirectHandoff,
 };
