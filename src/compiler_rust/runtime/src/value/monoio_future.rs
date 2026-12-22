@@ -156,12 +156,7 @@ fn monoio_future_ptr_mut(future: RuntimeValue) -> Option<*mut MonoioFuture> {
 #[no_mangle]
 pub extern "C" fn rt_monoio_future_new(io_handle: i64, operation_type: i64, ctx: RuntimeValue) -> RuntimeValue {
     let layout = Layout::new::<MonoioFuture>();
-    let ptr = unsafe { alloc(layout) as *mut MonoioFuture };
-
-    if ptr.is_null() {
-        tracing::error!("rt_monoio_future_new: allocation failed");
-        return RuntimeValue::NIL;
-    }
+    let ptr = unsafe { crate::oom::alloc("monoio future", layout) as *mut MonoioFuture };
 
     unsafe {
         ptr::write(

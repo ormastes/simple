@@ -10,9 +10,8 @@ use std.common.contracts.container.runtime_v1.{RuntimeIdentityV1}
 use std.common.binary_inspect.{bytes_to_hex, hex_char_value}
 use std.common.crypto.hmac.{hmac_sha256_bytes}
 use std.common.crypto.types.{crypto_text_to_bytes}
-use std.common.crypto.constant_time.{black_box}
+use std.common.crypto.constant_time.{constant_time_compare_bytes}
 use std.common.encoding.external_text.{bytes_to_text_checked}
-use std.nogc_sync_mut.io.process_ops.{process_runtime_is_aot_native_v1}
 use std.nogc_async_mut.container.providers.macos.native_admission_v1.{MACOS_NATIVE_SANDBOX_ENGINE_V1}
 
 pub const MAC_WORKER_MAX_PAYLOAD_V1: i64 = 65536
@@ -120,14 +119,11 @@ fn _mac_worker_shape(operation: i64, sequence: i64, length: i64) -> Result<bool,
         return Err("mac-worker-control-payload-forbidden")
     Ok(true)
 
-var _mac_worker_aot_mode: i64 = 0
-
-fn _mac_worker_black_box(value: i64) -> i64:
-    if _mac_worker_aot_mode == 0:
-        _mac_worker_aot_mode = if process_runtime_is_aot_native_v1(): 2 else: 1
-    if _mac_worker_aot_mode == 2:
-        return black_box(value)
-    value
+# Both values are 32 bytes. Both are compared whichever one differs.
+fn _mac_worker_authentic(frame: [u8], nonce_offset: i64, nonce: [u8], tag_offset: i64, tag: [u8]) -> bool:
+    val nonce_ok = constant_time_compare_bytes(frame[nonce_offset:nonce_offset + 32], nonce)
+    val tag_ok = constant_time_compare_bytes(frame[tag_offset:tag_offset + 32], tag)
+    nonce_ok and tag_ok
 
 fn _mac_worker_tag(key: [u8], context: [u8], frame: [u8], count: i64) -> [u8]:
     var message: [u8] = []
@@ -224,11 +220,7 @@ fn _mac_worker_verify_receipt_v1(secret: [u8], receipt_context: [u8], nonce: [u8
         return Err("mac-worker-receipt-replay-or-sequence-gap")
     val tag_offset = MAC_WORKER_RECEIPT_HEADER_V1 + phase_len + payload_len
     val tag = _mac_worker_tag(secret, receipt_context, frame, tag_offset)
-    var difference: i64 = 0
-    for index in 0..32:
-        difference = difference | ((frame[28 + index] as i64) ^ (nonce[index] as i64))
-        difference = difference | ((frame[tag_offset + index] as i64) ^ (tag[index] as i64))
-    if _mac_worker_black_box(difference) != 0:
+    if not _mac_worker_authentic(frame, 28, nonce, tag_offset, tag):
         return Err("mac-worker-receipt-authentication-failed")
     var phase_bytes: [u8] = []
     for index in 0..phase_len:
@@ -296,11 +288,7 @@ pub class MacWorkerSessionV1:
             return Err("mac-worker-replay-or-sequence-gap")
         val tag_offset = 42 + length
         val tag = _mac_worker_tag(self.secret, self.context, frame, tag_offset)
-        var difference: i64 = 0
-        for index in 0..32:
-            difference = difference | ((frame[10 + index] as i64) ^ (self.nonce[index] as i64))
-            difference = difference | ((frame[tag_offset + index] as i64) ^ (tag[index] as i64))
-        if _mac_worker_black_box(difference) != 0:
+        if not _mac_worker_authentic(frame, 10, self.nonce, tag_offset, tag):
             return Err("mac-worker-authentication-failed")
         if operation == MAC_WORKER_SUBMIT_V1 and self.submitted:
             return Err("mac-worker-attempt-already-submitted")

@@ -526,11 +526,11 @@ int64_t rt_thread_local_new(void) {
             SCALAR_TLS_WRUNLOCK();
             return 0;
         }
-        ScalarTlsEntry* entries = (ScalarTlsEntry*)SPL_REALLOC(
+        ScalarTlsEntry* entries = (ScalarTlsEntry*)spl_rt_try_realloc(
             g_scalar_tls_entries, capacity * sizeof(ScalarTlsEntry), "scalar_tls_keys");
         if (!entries) {
             SCALAR_TLS_WRUNLOCK();
-            return 0;
+            rt_oom_panic("scalar_tls_keys", capacity * sizeof(ScalarTlsEntry));
         }
         memset(entries + g_scalar_tls_capacity, 0,
                (capacity - g_scalar_tls_capacity) * sizeof(ScalarTlsEntry));

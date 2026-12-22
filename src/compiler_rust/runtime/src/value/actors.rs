@@ -33,10 +33,7 @@ fn alloc_actor(actor_id: usize) -> RuntimeValue {
     let layout = std::alloc::Layout::from_size_align(size, 8).unwrap();
 
     unsafe {
-        let ptr = std::alloc::alloc_zeroed(layout) as *mut RuntimeActor;
-        if ptr.is_null() {
-            return RuntimeValue::NIL;
-        }
+        let ptr = crate::oom::alloc_zeroed("actor", layout) as *mut RuntimeActor;
 
         (*ptr).header = HeapHeader::new(HeapObjectType::Actor, size as u32);
         (*ptr).actor_id = actor_id;

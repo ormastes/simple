@@ -1,0 +1,167 @@
+use std.spec.*
+use std.nogc_async_mut.service.event_reclaim.{EventReclaim, event_begin, event_end, event_checkpoint}
+use std.nogc_async_mut.service.byte_fifo.{ByteFifo}
+
+class SpecState:
+    queue: ByteFifo
+    last: [u8]
+    label: text
+    rows: [[u8]]
+    seen: i64
+
+fn spec_bytes(n: i64, seed: i64) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < n:
+        out.push(((seed + i) % 251).to_u8())
+        i = i + 1
+    out
+
+fn spec_step(state: SpecState, n: i64) -> i64:
+    val data = spec_bytes(64, n)
+    state.queue.append(data)
+    state.last = data
+    state.label = "event-{n}"
+    state.rows.push(spec_bytes(8, n))
+    state.seen = state.seen + 1
+    data.len()
+
+fn spec_event(meter: EventReclaim, state: SpecState, n: i64) -> i64:
+    val began = event_begin(meter)
+    val code = spec_step(state, n)
+    event_end(meter, began, state)
+    code
+
+fn spec_nested_event(meter: EventReclaim, inner: EventReclaim, state: SpecState, n: i64) -> i64:
+    val began = event_begin(meter)
+    val code = spec_event(inner, state, n)
+    event_end(meter, began, state)
+    code
+
+describe "ByteFifo":
+    it "keeps byte order across wrap-around without growing":
+        val q = ByteFifo.with_capacity(8)
+        expect(q.append([1u8, 2u8, 3u8, 4u8, 5u8, 6u8])).to_equal(true)
+        expect(q.take(4)).to_equal([1u8, 2u8, 3u8, 4u8])
+        expect(q.append([7u8, 8u8, 9u8, 10u8, 11u8])).to_equal(true)
+        expect(q.len()).to_equal(7)
+        expect(q.capacity()).to_equal(8)
+        expect(q.at(0)).to_equal(5u8)
+        expect(q.index_of(9u8)).to_equal(4)
+        expect(q.index_of(99u8)).to_equal(-1)
+        expect(q.peek(3)).to_equal([5u8, 6u8, 7u8])
+        expect(q.take(100)).to_equal([5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8])
+        expect(q.len()).to_equal(0)
+
+    it "refuses a range whose end overflows":
+        val q = ByteFifo.with_capacity(16)
+        val data = [1u8, 2u8, 3u8, 4u8]
+        expect(q.append_range(data, 9223372036854775807, 1)).to_equal(false)
+        expect(q.append_range(data, 9223372036854775805, 4)).to_equal(false)
+        expect(q.append_range(data, 2, 9223372036854775807)).to_equal(false)
+        expect(q.append_range(data, 4, 1)).to_equal(false)
+        expect(q.len()).to_equal(0)
+        expect(q.append_range(data, 3, 1)).to_equal(true)
+        expect(q.take(1)).to_equal([4u8])
+
+    it "leaves no consumed byte in the buffer":
+        val q = ByteFifo.with_capacity(8)
+        q.append([165u8, 165u8, 165u8, 165u8, 165u8, 165u8])
+        q.take(4)
+        expect(q.buf).to_equal([0u8, 0u8, 0u8, 0u8, 165u8, 165u8, 0u8, 0u8])
+        q.append([165u8, 165u8, 165u8, 165u8])
+        q.discard(3)
+        expect(q.buf).to_equal([165u8, 165u8, 0u8, 0u8, 0u8, 0u8, 0u8, 165u8])
+        q.clear()
+        expect(q.buf).to_equal([0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+
+    it "refuses what does not fit and stores nothing":
+        val q = ByteFifo.with_capacity(4)
+        expect(q.append([1u8, 2u8, 3u8])).to_equal(true)
+        expect(q.append([4u8, 5u8])).to_equal(false)
+        expect(q.len()).to_equal(3)
+        expect(q.append_range([9u8, 8u8, 7u8], 2, 1)).to_equal(true)
+        expect(q.append_range([9u8, 8u8, 7u8], 2, 2)).to_equal(false)
+        expect(q.append_range([9u8], -1, 1)).to_equal(false)
+        expect(q.take(4)).to_equal([1u8, 2u8, 3u8, 7u8])
+        expect(q.discard(5)).to_equal(0)
+        q.append([1u8])
+        q.clear()
+        expect(q.len()).to_equal(0)
+        expect(q.free_space()).to_equal(4)
+
+describe "event_begin / event_end":
+    it "keeps everything reachable from the root with no per-value call":
+        val meter = EventReclaim.new(0)
+        val state = SpecState(queue: ByteFifo.with_capacity(4096), last: [], label: "", rows: [], seen: 0)
+        var n = 0
+        while n < 50:
+            expect(spec_event(meter, state, n)).to_equal(64)
+            n = n + 1
+        expect(meter.events).to_equal(50)
+        expect(meter.poisoned).to_equal(false)
+        expect(state.seen).to_equal(50)
+        expect(state.label).to_equal("event-49")
+        expect(state.last).to_equal(spec_bytes(64, 49))
+        expect(state.rows.len()).to_equal(50)
+        expect(state.rows[7]).to_equal(spec_bytes(8, 7))
+        expect(state.queue.len()).to_equal(3200)
+        expect(state.queue.take(64)).to_equal(spec_bytes(64, 0))
+
+    it "runs a nested event unscoped and leaves the outer scope to its owner":
+        val outer = EventReclaim.new(0)
+        val inner = EventReclaim.new(0)
+        val state = SpecState(queue: ByteFifo.with_capacity(4096), last: [], label: "", rows: [], seen: 0)
+        expect(spec_nested_event(outer, inner, state, 3)).to_equal(64)
+        expect(inner.events).to_equal(1)
+        expect(outer.events).to_equal(1)
+        expect(inner.poisoned).to_equal(false)
+        expect(outer.poisoned).to_equal(false)
+        # Whatever the lane, the inner event never ran in a scope of its own
+        # when the outer one had a scope.
+        expect(inner.unscoped + outer.unscoped >= 1).to_equal(true)
+        expect(state.last).to_equal(spec_bytes(64, 3))
+
+    it "poisons the meter instead of freeing when end is called without a scope":
+        val meter = EventReclaim.new(0)
+        val state = SpecState(queue: ByteFifo.with_capacity(64), last: spec_bytes(16, 5), label: "kept", rows: [], seen: 0)
+        expect(event_end(meter, true, state)).to_equal(false)
+        expect(meter.poisoned).to_equal(true)
+        expect(meter.healthy()).to_equal(false)
+        expect(event_begin(meter)).to_equal(false)
+        expect(meter.unscoped).to_equal(1)
+        expect(state.last).to_equal(spec_bytes(16, 5))
+        expect(state.label).to_equal("kept")
+
+    it "keeps data across checkpoints of one batch scope":
+        val meter = EventReclaim.new(0)
+        val state = SpecState(queue: ByteFifo.with_capacity(8192), last: [], label: "", rows: [], seen: 0)
+        var began = event_begin(meter)
+        var n = 0
+        while n < 20:
+            spec_step(state, n)
+            began = event_checkpoint(meter, began, state, 0)
+            n = n + 1
+        event_end(meter, began, state)
+        expect(meter.poisoned).to_equal(false)
+        expect(state.rows.len()).to_equal(20)
+        expect(state.rows[19]).to_equal(spec_bytes(8, 19))
+        expect(state.label).to_equal("event-19")
+        expect(state.queue.take(64)).to_equal(spec_bytes(64, 0))
+        expect(event_checkpoint(meter, false, state, 0)).to_equal(false)
+
+    it "does not open scopes on a runtime whose scope does not reclaim":
+        val meter = EventReclaim.new(0)
+        if not meter.functional:
+            expect(meter.healthy()).to_equal(false)
+            expect(event_begin(meter)).to_equal(false)
+            expect(meter.unscoped).to_equal(1)
+        else:
+            expect(meter.healthy()).to_equal(true)
+
+    it "reports the budget":
+        val meter = EventReclaim.new(1024)
+        expect(meter.over_budget()).to_equal(false)
+        val held = spec_bytes(65536, 1)
+        expect(held.len()).to_equal(65536)
+        expect(meter.retained_bytes() >= 0).to_equal(true)

@@ -8,6 +8,7 @@ use std.nogc_sync_mut.http_server.vector_parser.{
 use std.nogc_sync_mut.http_server.request_parser.{HttpRequestParserV1}
 use os.smf.provider_loader.{ProviderAdmissionRequestV1}
 use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+use std.common.string_core.{text_to_utf8_bytes}
 
 fn _closed_parser() -> HttpVectorRequestParserV1:
     val opened = http_vector_parser_session_open_owned_v1(ProviderAdmissionRequestV1(
@@ -68,3 +69,16 @@ describe "HTTP vector parser UTF-8 validation":
         val wire: [u8] = [71u8, 69u8, 84u8, 32u8, 47u8, 32u8, 72u8, 84u8, 84u8, 80u8, 47u8, 49u8, 46u8, 49u8, 13u8, 10u8,
             88u8, 58u8, 32u8, 195u8, 40u8, 13u8, 10u8, 13u8, 10u8]
         expect(_parse_error(wire)).to_equal("400 Invalid request header encoding")
+
+describe "HTTP vector parser header lexical rules":
+    it "rejects whitespace before the colon instead of trimming it away":
+        val spaced = "POST / HTTP/1.1\r\nHost: a\r\nContent-Length : 4\r\n\r\nWiki"
+        expect(_parse_error(text_to_utf8_bytes(spaced))).to_equal("400 Invalid header name")
+        val tabbed = "POST / HTTP/1.1\r\nHost: a\r\nContent-Length\t: 4\r\n\r\nWiki"
+        expect(_parse_error(text_to_utf8_bytes(tabbed))).to_equal("400 Invalid header name")
+
+    it "rejects a control byte in a value and keeps HTAB":
+        val control = "GET / HTTP/1.1\r\nHost: a\r\nX-Test: safe\x01smuggled\r\n\r\n"
+        expect(_parse_error(text_to_utf8_bytes(control))).to_equal("400 Invalid header value")
+        val tab = "GET / HTTP/1.1\r\nHost: a\r\nX-Trace: one\ttwo\r\n\r\n"
+        expect(_parse_error(text_to_utf8_bytes(tab))).to_equal("")

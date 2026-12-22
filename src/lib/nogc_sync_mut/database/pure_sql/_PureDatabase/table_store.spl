@@ -1,0 +1,647 @@
+# In-memory tables of PureDatabase: rows at stable positions, hash indexes, and
+# the undo log that makes a statement or a transaction all-or-nothing.
+#
+# A deleted row keeps its position as a dead slot until a checkpoint compacts
+# the table, so a position names the same row in memory and in WAL replay.
+# Tables and indexes are classes (reference types): every write below changes
+# the one shared object in place, and never copies a table's rows.
+use std.database.sql.types.{DbValue, DbRow, DbError}
+use nogc_sync_mut.database.pure_sql.schema.{PureColumnTypeV1}
+use nogc_sync_mut.database.pure_sql._PureDatabase.cell_values.*
+use nogc_sync_mut.database.pure_sql._PureDatabase.row_value_helpers.{PureSearchResult, _build_col_map, _row_search_text}
+use nogc_sync_mut.db.dbfs_engine.fts.search.{FtsEngine}
+
+val _INDEX_DECLARED: i32 = 0    # CREATE INDEX
+val _INDEX_CONSTRAINT: i32 = 1  # PRIMARY KEY or UNIQUE in CREATE TABLE
+val _INDEX_HELPER: i32 = 2      # leading columns of a longer index; never stored
+
+# Hash index: key -> chain of row positions. Entries are added on write and
+# checked on read, so a changed or deleted row needs no removal.
+class _PureIndex:
+    name: text
+    columns: [i32]
+    unique: bool
+    origin: i32
+    ready: bool
+    head: Dict<text, i32>
+    entry_row: [i32]
+    entry_next: [i32]
+
+class _PureTable:
+    name: text
+    cols: [text]
+    col_idx: Dict<text, i32>
+    types: [PureColumnTypeV1]
+    # False for a v1/v2 image, whose declared types were never stored.
+    schema_known: bool
+    affinity: [i32]
+    pk_ci: i32
+    # The primary key is an INTEGER column, which doubles as the row id.
+    rowid_pk: bool
+    autoincrement: bool
+    not_null: [bool]
+    has_default: [bool]
+    defaults: [DbValue]
+    rows: [[DbValue]]
+    live: [bool]
+    live_count: i64
+    # Highest row id. With an INTEGER key it is recomputed on demand after the
+    # top row goes away, unless AUTOINCREMENT forbids reuse.
+    top_rowid: i64
+    top_stale: bool
+    # Positions in ascending key order; positions themselves while `pk_sorted`.
+    pk_sorted: bool
+    pk_order: [i32]
+    pk_order_ready: bool
+    indexes: [_PureIndex]
+    fts_index: FtsEngine
+    fts_valid: bool
+    fts_columns: [text]
+    fts_rows: [DbRow]
+    search_key: text
+    search_result: [PureSearchResult]
+    cached_sql: text
+    cached_version: i64
+    cached_rows: [DbRow]
+    cached_columns: [text]
+
+val _UNDO_INSERT: i32 = 1
+val _UNDO_DELETE: i32 = 2
+val _UNDO_REPLACE: i32 = 3
+val _UNDO_ADD_TABLE: i32 = 4
+val _UNDO_DROP_TABLE: i32 = 5
+val _UNDO_SWAP_TABLE: i32 = 6
+val _UNDO_SET_INDEXES: i32 = 7
+
+class _PureUndo:
+    kind: i32
+    table: _PureTable
+    pos: i32
+    row: [DbValue]
+    indexes: [_PureIndex]
+    # top_rowid and top_stale before the change.
+    top_rowid: i64
+    top_stale: bool
+
+class _PureStore:
+    tables: [_PureTable]
+    by_name: Dict<text, i32>
+    undo: [_PureUndo]
+    # Changes with every write; cached results are valid for one version.
+    version: i64
+    last_rowid: i64
+
+fn _store_new() -> _PureStore:
+    _PureStore(tables: [], by_name: {}, undo: [], version: 0, last_rowid: 0)
+
+fn _table_new(name: text, cols: [text], types: [PureColumnTypeV1], schema_known: bool, pk_ci: i32) -> _PureTable:
+    var affinity: [i32] = []
+    var not_null: [bool] = []
+    var has_default: [bool] = []
+    var defaults: [DbValue] = []
+    for i in 0..cols.len():
+        affinity.push(if schema_known: _cell_affinity(types[i]) else: _AFF_NONE)
+        not_null.push(false)
+        has_default.push(false)
+        defaults.push(DbValue.Null)
+    val table = _PureTable(
+        name: name, cols: cols, col_idx: _build_col_map(cols), types: types,
+        schema_known: schema_known, affinity: affinity, pk_ci: pk_ci,
+        rowid_pk: pk_ci >= 0 and affinity[pk_ci] == _AFF_INTEGER, autoincrement: false,
+        not_null: not_null, has_default: has_default, defaults: defaults,
+        rows: [], live: [], live_count: 0, top_rowid: 0, top_stale: false,
+        pk_sorted: true, pk_order: [], pk_order_ready: false, indexes: [],
+        fts_index: FtsEngine.new(), fts_valid: false, fts_columns: [], fts_rows: [],
+        search_key: "", search_result: [], cached_sql: "", cached_version: -1, cached_rows: [], cached_columns: []
+    )
+    if pk_ci >= 0:
+        table.indexes.push(_index_new("", [pk_ci], true, _INDEX_CONSTRAINT))
+    table
+
+fn _index_new(name: text, columns: [i32], unique: bool, origin: i32) -> _PureIndex:
+    _PureIndex(name: name, columns: columns, unique: unique, origin: origin,
+        ready: false, head: {}, entry_row: [], entry_next: [])
+
+# Table position by name: exact spelling, else ASCII case-insensitive.
+fn _store_find(store: _PureStore, name: text) -> i32:
+    if store.by_name.has(name):
+        return store.by_name[name]
+    val wanted = name.to_lower()
+    var i: i32 = 0
+    while i < store.tables.len() as i32:
+        if store.tables[i].name.to_lower() == wanted:
+            return i
+        i = i + 1
+    return -1
+
+fn _table_column(table: _PureTable, name: text) -> i32:
+    if table.col_idx.has(name):
+        return table.col_idx[name]
+    val wanted = name.to_lower()
+    var i: i32 = 0
+    while i < table.cols.len() as i32:
+        if table.cols[i].to_lower() == wanted:
+            return i
+        i = i + 1
+    return -1
+
+fn _store_reindex_names(store: _PureStore):
+    store.by_name = {}
+    var i: i32 = 0
+    while i < store.tables.len() as i32:
+        store.by_name[store.tables[i].name] = i
+        i = i + 1
+
+# ── Indexes ──────────────────────────────────────────────────────────────
+
+# "" when a key column is NULL: NULLs are never equal, so never indexed.
+fn _index_key(columns: [i32], row: [DbValue]) -> text:
+    if columns.len() == 1:
+        val cell = row[columns[0]]
+        if cell.is_null():
+            return ""
+        return _cell_key(cell)
+    var cells: [DbValue] = []
+    for ci in columns:
+        if row[ci].is_null():
+            return ""
+        cells.push(row[ci])
+    _cells_key(cells)
+
+fn _index_add(index: _PureIndex, key: text, pos: i32):
+    if key == "":
+        return
+    val next = if index.head.has(key): index.head[key] else: -1
+    index.head[key] = index.entry_row.len() as i32
+    index.entry_row.push(pos)
+    index.entry_next.push(next)
+
+# Entries of rows changed since are dead weight; drop the index, to be rebuilt
+# by its next reader, once they outnumber the live rows.
+fn _index_trim(table: _PureTable, index: _PureIndex):
+    if index.entry_row.len() > 2 * table.live_count + 64:
+        _index_drop(index)
+
+fn _index_drop(index: _PureIndex):
+    index.ready = false
+    index.head = {}
+    index.entry_row = []
+    index.entry_next = []
+
+fn _index_prepare(table: _PureTable, index: _PureIndex):
+    if index.ready:
+        return
+    var pos: i32 = 0
+    while pos < table.rows.len() as i32:
+        if table.live[pos]:
+            _index_add(index, _index_key(index.columns, table.rows[pos]), pos)
+        pos = pos + 1
+    index.ready = true
+
+# Live positions whose row has this key, ascending. Outdated entries met on the
+# way are unlinked, so a key rewritten many times does not grow its chain.
+fn _index_rows(table: _PureTable, index: _PureIndex, key: text) -> [i32]:
+    var found: [i32] = []
+    if key == "":
+        return found
+    _index_prepare(table, index)
+    if not index.head.has(key):
+        return found
+    var entry = index.head[key]
+    var previous: i32 = -1
+    var descending = true
+    while entry >= 0:
+        val pos = index.entry_row[entry]
+        val next = index.entry_next[entry]
+        val current = pos < table.rows.len() as i32 and table.live[pos] and
+            _index_key(index.columns, table.rows[pos]) == key
+        if current:
+            if found.len() > 0 and found[found.len() - 1] <= pos:
+                descending = false
+            found.push(pos)
+            previous = entry
+        elif previous >= 0:
+            index.entry_next[previous] = next
+        elif next >= 0:
+            index.head[key] = next
+        else:
+            index.head.remove(key)
+        entry = next
+    if found.len() < 2:
+        return found
+    if descending:
+        var ascending: [i32] = []
+        var i = found.len() as i32 - 1
+        while i >= 0:
+            ascending.push(found[i])
+            i = i - 1
+        return ascending
+    # A row can be listed twice when its key changed away and back.
+    var distinct: [i32] = []
+    for pos in _sort_positions(found):
+        if distinct.len() == 0 or distinct[distinct.len() - 1] != pos:
+            distinct.push(pos)
+    distinct
+
+fn _sort_positions(values: [i32]) -> [i32]:
+    var order = values
+    val n = order.len() as i32
+    var width: i32 = 1
+    while width < n:
+        var merged: [i32] = []
+        var low: i32 = 0
+        while low < n:
+            val mid = if low + width < n: low + width else: n
+            val high = if mid + width < n: mid + width else: n
+            var left = low
+            var right = mid
+            while left < mid or right < high:
+                if right >= high or (left < mid and order[left] <= order[right]):
+                    merged.push(order[left])
+                    left = left + 1
+                else:
+                    merged.push(order[right])
+                    right = right + 1
+            low = high
+        order = merged
+        width = width * 2
+    order
+
+# The index to answer equality on `columns`: a unique one fully covered, else
+# the one covering most columns. An index only partly covered from its first
+# column gets a helper index over that part. None when nothing applies.
+fn _index_for(table: _PureTable, columns: [i32]) -> _PureIndex?:
+    var best: i32 = -1
+    var best_width: i32 = 0
+    var i: i32 = 0
+    while i < table.indexes.len() as i32:
+        val index = table.indexes[i]
+        var width: i32 = 0
+        while width < index.columns.len() as i32 and columns.contains(index.columns[width]):
+            width = width + 1
+        val full = width == index.columns.len() as i32
+        if full and index.unique:
+            return Some(index)
+        if width > best_width or (width == best_width and width > 0 and full):
+            best = i
+            best_width = width
+        i = i + 1
+    if best < 0:
+        return None
+    val chosen = table.indexes[best]
+    if best_width == chosen.columns.len() as i32:
+        return Some(chosen)
+    var leading: [i32] = []
+    for ci in 0..best_width: leading.push(chosen.columns[ci])
+    val helper = _index_new("", leading, false, _INDEX_HELPER)
+    table.indexes.push(helper)
+    Some(helper)
+
+# ── Integer key order ────────────────────────────────────────────────────
+
+fn _pk_at(table: _PureTable, pos: i32) -> i64:
+    _cell_int(table.rows[pos][table.pk_ci])
+
+fn _pk_order_add(table: _PureTable, pos: i32):
+    if not table.rowid_pk:
+        return
+    if pos == 0:
+        # What is known about the order describes rows since undone.
+        table.pk_sorted = true
+        table.pk_order_ready = false
+        return
+    val id = _pk_at(table, pos)
+    if table.pk_sorted:
+        # Equal happens when a deleted top row's id is reused.
+        if id >= _pk_at(table, pos - 1):
+            return
+        table.pk_sorted = false
+        table.pk_order_ready = false
+    elif table.pk_order_ready:
+        if id > _pk_at(table, table.pk_order[table.pk_order.len() - 1]):
+            table.pk_order.push(pos)
+        else:
+            table.pk_order_ready = false
+
+fn _pk_prepare(table: _PureTable):
+    if table.pk_sorted or table.pk_order_ready:
+        return
+    var order: [i32] = []
+    var pos: i32 = 0
+    while pos < table.rows.len() as i32:
+        order.push(pos)
+        pos = pos + 1
+    val n = order.len() as i32
+    var width: i32 = 1
+    while width < n:
+        var merged: [i32] = []
+        var low: i32 = 0
+        while low < n:
+            val mid = if low + width < n: low + width else: n
+            val high = if mid + width < n: mid + width else: n
+            var left = low
+            var right = mid
+            while left < mid or right < high:
+                if right >= high or (left < mid and _pk_at(table, order[left]) <= _pk_at(table, order[right])):
+                    merged.push(order[left])
+                    left = left + 1
+                else:
+                    merged.push(order[right])
+                    right = right + 1
+            low = high
+        order = merged
+        width = width * 2
+    table.pk_order = order
+    table.pk_order_ready = true
+
+# First place in key order whose key is >= id.
+fn _pk_lower_bound(table: _PureTable, id: i64) -> i32:
+    _pk_prepare(table)
+    var low: i32 = 0
+    var high = table.rows.len() as i32
+    while low < high:
+        val mid = (low + high) / 2
+        val pos = if table.pk_sorted: mid else: table.pk_order[mid]
+        if _pk_at(table, pos) < id:
+            low = mid + 1
+        else:
+            high = mid
+    low
+
+fn _table_top_rowid(table: _PureTable) -> i64:
+    if table.top_stale:
+        table.top_stale = false
+        table.top_rowid = 0
+        var first = true
+        var pos: i32 = 0
+        while pos < table.rows.len() as i32:
+            if table.live[pos]:
+                val id = _pk_at(table, pos)
+                if first or id > table.top_rowid:
+                    table.top_rowid = id
+                    first = false
+            pos = pos + 1
+    table.top_rowid
+
+fn _top_rowid_forget(table: _PureTable, pos: i32):
+    if table.rowid_pk and not table.autoincrement and _pk_at(table, pos) == table.top_rowid:
+        table.top_stale = true
+
+fn _top_rowid_learn(table: _PureTable, pos: i32):
+    if not table.rowid_pk:
+        return
+    val id = _pk_at(table, pos)
+    if not table.top_stale and (id > table.top_rowid or (table.live_count == 0 and not table.autoincrement)):
+        table.top_rowid = id
+
+# ── Row changes ──────────────────────────────────────────────────────────
+# None of these checks a constraint: they are shared by statements (which check
+# first), WAL replay, image load and undo.
+
+# Call before the change.
+fn _remember(store: _PureStore, kind: i32, table: _PureTable, pos: i32, row: [DbValue]):
+    store.version = store.version + 1
+    store.undo.push(_PureUndo(kind: kind, table: table, pos: pos, row: row, indexes: [],
+        top_rowid: table.top_rowid, top_stale: table.top_stale))
+
+fn _index_row(table: _PureTable, pos: i32):
+    for index in table.indexes:
+        if index.ready:
+            _index_add(index, _index_key(index.columns, table.rows[pos]), pos)
+            _index_trim(table, index)
+
+fn _row_append(store: _PureStore, table: _PureTable, row: [DbValue]) -> i32:
+    val pos = table.rows.len() as i32
+    _remember(store, _UNDO_INSERT, table, pos, [])
+    table.rows.push(row)
+    table.live.push(true)
+    _top_rowid_learn(table, pos)
+    if not table.rowid_pk:
+        table.top_rowid = table.top_rowid + 1
+    table.live_count = table.live_count + 1
+    _pk_order_add(table, pos)
+    _index_row(table, pos)
+    if table.fts_valid:
+        # Appending keeps the search index usable; every other change drops it.
+        var engine = table.fts_index
+        engine.add_document(table.fts_rows.len(), _row_search_text(row, table.cols, table.fts_columns))
+        table.fts_index = engine
+        table.fts_rows.push(DbRow(columns: table.cols, values: row))
+    pos
+
+fn _row_delete(store: _PureStore, table: _PureTable, pos: i32):
+    _remember(store, _UNDO_DELETE, table, pos, [])
+    table.live[pos] = false
+    table.live_count = table.live_count - 1
+    _top_rowid_forget(table, pos)
+    table.fts_valid = false
+
+fn _row_put_at(table: _PureTable, pos: i32, row: [DbValue]):
+    if table.rowid_pk and _cell_int(row[table.pk_ci]) != _pk_at(table, pos):
+        _top_rowid_forget(table, pos)
+        table.rows[pos] = row
+        _top_rowid_learn(table, pos)
+        table.pk_sorted = false
+        table.pk_order_ready = false
+    else:
+        table.rows[pos] = row
+
+fn _row_replace(store: _PureStore, table: _PureTable, pos: i32, row: [DbValue]):
+    val old = table.rows[pos]
+    _remember(store, _UNDO_REPLACE, table, pos, old)
+    _row_put_at(table, pos, row)
+    for index in table.indexes:
+        if index.ready:
+            val key = _index_key(index.columns, row)
+            if key != _index_key(index.columns, old):
+                _index_add(index, key, pos)
+                _index_trim(table, index)
+    table.fts_valid = false
+
+fn _store_undo_one(store: _PureStore, entry: _PureUndo):
+    val table = entry.table
+    val pos = entry.pos
+    store.version = store.version + 1
+    table.fts_valid = false
+    if entry.kind == _UNDO_INSERT:
+        table.rows.pop()
+        table.live.pop()
+        table.live_count = table.live_count - 1
+        table.pk_order_ready = false
+    elif entry.kind == _UNDO_DELETE:
+        table.live[pos] = true
+        table.live_count = table.live_count + 1
+        _index_row(table, pos)
+    elif entry.kind == _UNDO_REPLACE:
+        _row_put_at(table, pos, entry.row)
+        _index_row(table, pos)
+    elif entry.kind == _UNDO_SET_INDEXES:
+        # Rows may have changed while an index was detached.
+        table.indexes = entry.indexes
+        for index in table.indexes: _index_drop(index)
+    else:
+        var tables: [_PureTable] = []
+        var i: i32 = 0
+        while i < store.tables.len() as i32:
+            if i == pos and entry.kind != _UNDO_ADD_TABLE:
+                tables.push(table)
+            if i != pos or entry.kind == _UNDO_DROP_TABLE:
+                tables.push(store.tables[i])
+            i = i + 1
+        if entry.kind == _UNDO_DROP_TABLE and pos == i:
+            tables.push(table)
+        store.tables = tables
+        _store_reindex_names(store)
+    table.top_rowid = entry.top_rowid
+    table.top_stale = entry.top_stale
+
+fn _store_undo_to(store: _PureStore, mark: i64):
+    while store.undo.len() > mark:
+        val entry = store.undo[store.undo.len() - 1]
+        store.undo.pop()
+        _store_undo_one(store, entry)
+
+# Drop dead slots. Moves rows, so only outside a transaction, and for a stored
+# table only together with a new image (WAL records name positions).
+fn _table_compact(table: _PureTable):
+    if table.live_count == table.rows.len():
+        return
+    var rows: [[DbValue]] = []
+    var live: [bool] = []
+    var sorted = true
+    var pos: i32 = 0
+    while pos < table.rows.len() as i32:
+        if table.live[pos]:
+            if table.rowid_pk and rows.len() > 0 and _cell_int(rows[rows.len() - 1][table.pk_ci]) > _pk_at(table, pos):
+                sorted = false
+            rows.push(table.rows[pos])
+            live.push(true)
+        pos = pos + 1
+    table.rows = rows
+    table.live = live
+    table.pk_sorted = sorted
+    table.pk_order_ready = false
+    for index in table.indexes: _index_drop(index)
+
+# ── Constrained writes ───────────────────────────────────────────────────
+
+fn _index_label(table: _PureTable, index: _PureIndex) -> text:
+    var parts: [text] = []
+    for ci in index.columns: parts.push(table.name + "." + table.cols[ci])
+    parts.join(", ")
+
+# The row as this table stores it, or why it cannot. An absent or NULL integer
+# key is filled in.
+fn _row_admit(table: _PureTable, given: [DbValue], or_replace: bool) -> Result<[DbValue], DbError>:
+    var row = given
+    for ci in 0..table.cols.len():
+        if row[ci].is_null() and or_replace and table.not_null[ci]:
+            row[ci] = table.defaults[ci]
+        row[ci] = _cell_apply(table.affinity[ci], row[ci])
+    if table.rowid_pk:
+        val key = row[table.pk_ci]
+        if key.is_null():
+            val top = _table_top_rowid(table)
+            if top == 9223372036854775807:
+                return Err(DbError.ConstraintViolation(message: "no row id left in " + table.name))
+            row[table.pk_ci] = DbValue.Integer(value: top + 1)
+        elif not _cell_is_int(key):
+            return Err(DbError.TypeMismatch(column: table.name + "." + table.cols[table.pk_ci], expected: "INTEGER", actual: _cell_type_name(key)))
+    for ci in 0..table.cols.len():
+        if table.not_null[ci] and row[ci].is_null():
+            return Err(DbError.ConstraintViolation(message: "NOT NULL constraint failed: " + table.name + "." + table.cols[ci]))
+    Ok(row)
+
+# Other rows holding a unique key of `row`: removed for OR REPLACE, else refused.
+fn _row_make_room(store: _PureStore, table: _PureTable, row: [DbValue], own_pos: i32, or_replace: bool) -> Result<bool, DbError>:
+    for index in table.indexes:
+        if index.unique:
+            for pos in _index_rows(table, index, _index_key(index.columns, row)):
+                if pos != own_pos:
+                    if not or_replace:
+                        return Err(DbError.ConstraintViolation(message: "UNIQUE constraint failed: " + _index_label(table, index)))
+                    _row_delete(store, table, pos)
+    Ok(true)
+
+fn _has_unique_key(table: _PureTable) -> bool:
+    for index in table.indexes:
+        if index.unique:
+            return true
+    false
+
+# Both leave a partial change behind on Err; the caller undoes the statement.
+fn _store_insert(store: _PureStore, table: _PureTable, given: [DbValue], or_replace: bool) -> Result<i32, DbError>:
+    val row = match _row_admit(table, given, or_replace):
+        Ok(admitted): admitted
+        Err(reason): return Err(reason)
+    if or_replace and table.cols.len() > 0 and not _has_unique_key(table):
+        # A table declared without any key replaces by its first column.
+        for pos in 0..table.rows.len():
+            if table.live[pos] and not row[0].is_null() and _cell_cmp(table.rows[pos][0], row[0]) == 0:
+                _row_delete(store, table, pos as i32)
+    match _row_make_room(store, table, row, -1, or_replace):
+        Ok(_): pass
+        Err(reason): return Err(reason)
+    val pos = _row_append(store, table, row)
+    store.last_rowid = if table.rowid_pk: _pk_at(table, pos) else: table.top_rowid
+    Ok(pos)
+
+fn _store_update(store: _PureStore, table: _PureTable, pos: i32, given: [DbValue]) -> Result<i32, DbError>:
+    if table.rowid_pk and given[table.pk_ci].is_null():
+        return Err(DbError.ConstraintViolation(message: "NOT NULL constraint failed: " + table.name + "." + table.cols[table.pk_ci]))
+    val row = match _row_admit(table, given, false):
+        Ok(admitted): admitted
+        Err(reason): return Err(reason)
+    match _row_make_room(store, table, row, pos, false):
+        Ok(_): pass
+        Err(reason): return Err(reason)
+    _row_replace(store, table, pos, row)
+    Ok(pos)
+
+# ── Schema changes ───────────────────────────────────────────────────────
+
+fn _store_add_table(store: _PureStore, table: _PureTable):
+    val pos = store.tables.len() as i32
+    _remember(store, _UNDO_ADD_TABLE, table, pos, [])
+    store.tables.push(table)
+    store.by_name[table.name] = pos
+
+fn _store_drop_table(store: _PureStore, pos: i32):
+    _remember(store, _UNDO_DROP_TABLE, store.tables[pos], pos, [])
+    var tables: [_PureTable] = []
+    for i in 0..store.tables.len():
+        if i != pos as i64: tables.push(store.tables[i])
+    store.tables = tables
+    _store_reindex_names(store)
+
+fn _store_swap_table(store: _PureStore, pos: i32, table: _PureTable):
+    _remember(store, _UNDO_SWAP_TABLE, store.tables[pos], pos, [])
+    store.tables[pos] = table
+
+fn _table_set_indexes(store: _PureStore, table: _PureTable, indexes: [_PureIndex]):
+    val entry = _PureUndo(kind: _UNDO_SET_INDEXES, table: table, pos: -1, row: [], indexes: table.indexes,
+        top_rowid: table.top_rowid, top_stale: table.top_stale)
+    store.version = store.version + 1
+    store.undo.push(entry)
+    table.indexes = indexes
+
+fn _table_has_duplicates(table: _PureTable, columns: [i32]) -> bool:
+    var seen: Dict<text, bool> = {}
+    for pos in 0..table.rows.len():
+        if table.live[pos]:
+            val key = _index_key(columns, table.rows[pos])
+            if key != "":
+                if seen.has(key):
+                    return true
+                seen[key] = true
+    false
+
+# (table position, index position) of a named index, or (-1, -1).
+fn _store_find_index(store: _PureStore, name: text) -> (i32, i32):
+    val wanted = name.to_lower()
+    for ti in 0..store.tables.len():
+        for ii in 0..store.tables[ti].indexes.len():
+            val index = store.tables[ti].indexes[ii]
+            if index.origin == _INDEX_DECLARED and index.name.to_lower() == wanted:
+                return (ti as i32, ii as i32)
+    (-1, -1)

@@ -13,6 +13,7 @@
 #error "runtime host-file exports have no admitted provider for this target"
 #endif
 
+#include "runtime_oom_private.h"
 #include "runtime.h"
 
 #include <limits.h>
@@ -42,8 +43,7 @@ static char* rt_host_file_copy_path(const uint8_t* path_ptr, uint64_t path_len) 
         return NULL;
     }
     if (memchr(path_ptr, 0, (size_t)path_len) != NULL) return NULL;
-    char* path = (char*)malloc((size_t)path_len + 1U);
-    if (!path) return NULL;
+    char* path = (char*)rt_oom_malloc("file path", (size_t)path_len + 1U);
     memcpy(path, path_ptr, (size_t)path_len);
     path[path_len] = 0;
     return path;
