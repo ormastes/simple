@@ -1,0 +1,67 @@
+# Native-lane check of app.portal.services.login_session: specs run on the
+# interpreter only. Exit 0 when every case holds, else the number that failed.
+use app.portal.services.login_session.{PortalLogins}
+
+fn _case(name: text, got: bool, want: bool) -> i64:
+    if got == want:
+        print "PASS {name}"
+        return 0
+    print "FAIL {name}: got {got}"
+    1
+
+fn _logins() -> PortalLogins:
+    PortalLogins.new("admin", "right", "0123456789abcdef0123456789abcdef")
+
+fn _begin(logins: PortalLogins, now: i64) -> text:
+    match logins.begin(now):
+        case Ok(cookie): cookie
+        case Err(why): "no session: {why}"
+
+fn main() -> i64:
+    val now = 1766480000
+    var bad = 0
+    var logins = _logins()
+    val cookie = _begin(logins, now)
+    val other = _begin(logins, now)
+    bad = bad + _case("two cookies differ", cookie == other, false)
+    bad = bad + _case("new session", logins.valid(cookie, now), true)
+    bad = bad + _case("last second", logins.valid(cookie, now + 43199), true)
+    bad = bad + _case("too old", logins.valid(cookie, now + 43200), false)
+    bad = bad + _case("before it began", logins.valid(cookie, now - 1), false)
+    bad = bad + _case("changed time", logins.valid("9" + cookie, now), false)
+    bad = bad + _case("other start value", _logins().valid(cookie, now), false)
+    logins.end(cookie, now)
+    bad = bad + _case("after logout", logins.valid(cookie, now), false)
+    bad = bad + _case("the other session stays", logins.valid(other, now), true)
+    bad = bad + _case("right password", logins.password_matches("admin", "right"), true)
+    bad = bad + _case("wrong password", logins.password_matches("admin", "wrong"), false)
+    bad = bad + _case("wrong user", logins.password_matches("root", "right"), false)
+
+    for i in 0..5:
+        bad = bad + _case("try {i}", logins.attempt_allowed("192.0.2.1:{4000 + i}", "", now), true)
+        logins.failed("192.0.2.1:{4000 + i}", "", now)
+    bad = bad + _case("sixth try", logins.attempt_allowed("192.0.2.1:9", "", now + 59), false)
+    bad = bad + _case("known browser", logins.attempt_allowed("192.0.2.1:9", cookie, now), true)
+    for i in 0..5:
+        logins.failed("192.0.2.1:9", cookie, now)
+    bad = bad + _case("known browser, sixth try", logins.attempt_allowed("192.0.2.1:9", cookie, now + 59), false)
+    bad = bad + _case("another known browser", logins.attempt_allowed("192.0.2.1:9", other, now), true)
+    bad = bad + _case("other address", logins.attempt_allowed("192.0.2.2:9", "", now), true)
+    bad = bad + _case("a minute later", logins.attempt_allowed("192.0.2.1:9", "", now + 60), true)
+
+    var v6 = _logins()
+    for i in 0..5:
+        v6.failed("[2001:db8:0:1::{i}]:4000", "", now)
+    bad = bad + _case("same /64", v6.attempt_allowed("[2001:db8:0:1:ffff::9]:1", "", now), false)
+    bad = bad + _case("other /64", v6.attempt_allowed("[2001:db8:0:2::1]:1", "", now), true)
+    for i in 0..5:
+        v6.failed("[::ffff:192.0.2.1]:4000", "", now)
+    bad = bad + _case("mapped IPv4", v6.attempt_allowed("192.0.2.1:1", "", now), false)
+    bad = bad + _case("other mapped IPv4", v6.attempt_allowed("[::ffff:192.0.2.2]:1", "", now), true)
+
+    var full = _logins()
+    for i in 0..1024:
+        full.failed("10.0.{i / 256}.{i % 256}:1", "", now)
+    bad = bad + _case("full table", full.attempt_allowed("192.0.2.1:1", "", now + 59), false)
+    bad = bad + _case("full table a minute later", full.attempt_allowed("192.0.2.1:1", "", now + 60), true)
+    bad
