@@ -8,7 +8,8 @@
 # simple_web_textarea_overlay_review_hard_stop_2026-07-27, blocker 1).
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_paint_text_control.{html_image_fit_size, input_uses_accent_color, input_is_checked, input_paints_text, input_text_for_paint, InputTextPaintPlan, input_value_vector_x, input_text_glyph_advance}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout.{LayoutResult, style_text_advance, style_space_advance, style_line_h, style_text_line_advance_width_with, text_line_aligned_x, text_line_needs_paint_width, text_rtl_run_starts_box, text_line_box_dx, text_line_box_w, style_run_byte_advances, compute_style_wrap_ranges, compute_wrap_ranges, ellipsize_text_for_width}
-use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{font_milli_round_px, spaced_advances_milli, spaced_extra_milli, spaced_glyph_xs_milli, backdrop_blur_milli, HNode, font_milli_of, web_argb, attr_value, parse_color, parse_color_any, parse_int, decl_get, svg_number_milli, svg_view_box_milli, simple_web_backdrop_admission, _wsc_on, _wsc_now_us, _wlay_add, attr_present, web_font_style_trace_enabled}
+use std.common.ui.glass_blur_limits.{GLASS_BLUR_REDUCTION_REASON}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{material_gradient_layers_admitted, font_milli_round_px, spaced_advances_milli, spaced_extra_milli, spaced_glyph_xs_milli, backdrop_blur_milli, HNode, font_milli_of, web_argb, attr_value, parse_color, parse_color_any, parse_int, decl_get, svg_number_milli, svg_view_box_milli, simple_web_backdrop_admission, _wsc_on, _wsc_now_us, _wlay_add, attr_present, web_font_style_trace_enabled}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_style.{Style, SIMPLE_WEB_STICKY_TOP_AUTO, _html_text_language, split_top_level_commas, text_indent_exact_milli, text_indent_round_px, html_resolved_text}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core_types.{renderer_default_style}
 use std.gc_async_mut.gpu.browser_engine.simple_web_css_box_effects.{parse_box_shadow_layers}
@@ -272,7 +273,13 @@ fn _html_draw_ir_style_props_uncached(node: HNode, st: Style, trace_on: bool, ha
         st.background_gradient_to != 0u32
     )
     val typed_stops_valid = typed_stops_absent or typed_stops_present
-    val raw_layers_empty = st.bg_layers_raw == ""
+    val layers_admitted = material_gradient_layers_admitted(
+        st.bg_layers_raw, st.background_image_uri, typed_stops_absent,
+        st.background_gradient_is_radial and st.border_radius_tl_px <= 0 and
+        st.border_radius_tr_px <= 0 and st.border_radius_br_px <= 0 and
+        st.border_radius_bl_px <= 0,
+        st.background_size_w_px == 0 and st.background_size_h_px == 0 and
+        st.background_position_x_px == 0 and st.background_position_y_px == 0)
     val need_backdrop = backdrop_requested or material_mode
     var backdrop_admitted = false
     var realized_blur = 0
@@ -282,21 +289,22 @@ fn _html_draw_ir_style_props_uncached(node: HNode, st: Style, trace_on: bool, ha
         backdrop_admitted = backdrop.admitted
         realized_blur = backdrop.realized_blur_px
         realized_saturation = backdrop.realized_saturation_milli
-    # The CPU material path supports a translucent base with at most one
-    # normalized linear-gradient layer. Extra/radial stacks remain fail-closed
-    # on the opaque command fallback instead of overstating layered parity.
+    # The material path supports a translucent base with one normalized
+    # linear-gradient layer, or a gradient layer list (sheen, glare) painted
+    # over the glass. Lists the layer painter cannot take remain fail-closed on
+    # the opaque command fallback instead of overstating layered parity.
     val material_ready = (
         material_mode and wm_solid_fallback and
         declared_fallback_opaque and backdrop_admitted and
         bg_alpha > 0u32 and bg_alpha < 255u32 and
-        raw_layers_empty and typed_stops_valid
+        layers_admitted and typed_stops_valid
     )
     if material_mode_attr != "" and not material_ready:
         # Bounded defect receipt (contract nodes only): this duplicated
         # admission re-derivation disagreeing with compute_styles_with_material
         # is exactly how a realized material executes zero cpu-composited
         # commands (witness-unconverted). Name the failing conjunct.
-        print "[web-paint] material-not-ready mode={material_mode} solid={wm_solid_fallback} declared_opaque={declared_fallback_opaque} declared_attr_len={declared_fallback_attr.len()} backdrop_admitted={backdrop_admitted} backdrop_len={st.backdrop_filter_raw.len()} bg_alpha={bg_alpha} layers_empty={raw_layers_empty} stops_valid={typed_stops_valid} gf={st.background_gradient_from} gt={st.background_gradient_to}"
+        print "[web-paint] material-not-ready mode={material_mode} solid={wm_solid_fallback} declared_opaque={declared_fallback_opaque} declared_attr_len={declared_fallback_attr.len()} backdrop_admitted={backdrop_admitted} backdrop_len={st.backdrop_filter_raw.len()} bg_alpha={bg_alpha} layers_admitted={layers_admitted} stops_valid={typed_stops_valid} gf={st.background_gradient_from} gt={st.background_gradient_to}"
     # GAP-2: project the N-stop / angled / radial gradient model onto flat
     # Draw IR props. Without these the stop-list branch in
     # engine2d/draw_ir_adv.spl (`_engine2d_draw_ir_gradient_stop_count >= 2`)
@@ -603,8 +611,9 @@ fn _html_draw_ir_style_props_uncached(node: HNode, st: Style, trace_on: bool, ha
         props.push(draw_ir_style_prop("backdrop-filter-realized", "blur({realized_blur}px) saturate({realized_saturation / 10}%)"))
         props.push(draw_ir_style_prop("backdrop-filter-realized-blur-radius-px", "{realized_blur}"))
         props.push(draw_ir_style_prop("backdrop-filter-realized-saturation-milli", "{realized_saturation}"))
-        if st.backdrop_filter_raw != "blur({realized_blur}px) saturate({realized_saturation / 10}%)":
-            props.push(draw_ir_style_prop("backdrop-filter-reduction-reason", "cpu-blur-radius-bounded-to-4"))
+        val requested_blur_milli = backdrop_blur_milli(st.backdrop_filter_raw) as i64
+        if requested_blur_milli > (realized_blur as i64) * 1000:
+            props.push(draw_ir_style_prop("backdrop-filter-reduction-reason", GLASS_BLUR_REDUCTION_REASON))
         if has_gradient:
             props.push(draw_ir_style_prop(
                 "background-image-composite-mode",

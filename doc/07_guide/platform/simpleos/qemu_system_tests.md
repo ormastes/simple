@@ -922,6 +922,42 @@ use. An unsupported recovery request on an ordinary unprovisioned volume
 returns an error and leaves that mount available. An I/O error on a previously
 admitted journal is a separate failure and withdraws the mount.
 
+### Power-cut matrix
+
+`scripts/check/check-simpleos-arm64-fat32-replace-powercut.shs` records every
+write and flush of one `/SERVER.DB` replacement with QEMU `blklogwrites`. It then
+boots a fresh guest on each disk a power cut could leave: every subset of the
+unflushed writes, and a torn copy of each written sector. It does the same for
+one interrupted recovery. Each guest must recover, and the disk outside the
+journal must equal the OLD or NEW disk that the script built itself.
+
+Build the guest, then run the matrix. It needs `mkfs.fat`, `fsck.fat` and LLVM 23.
+
+```sh
+SIMPLE_LIB=src SIMPLE_BOOT_MINIMAL=1 <simple> native-build --entry-closure \
+  --source src/os --source src/lib --source test/fixtures/os --backend llvm \
+  --entry test/fixtures/os/arm64_fat32_replace_probe_entry.spl \
+  --target aarch64-unknown-none --output build/far-probe.elf \
+  --linker-script examples/09_embedded/simple_os/arch/arm64/linker.ld
+PROBE_ELF=build/far-probe.elf \
+  sh scripts/check/check-simpleos-arm64-fat32-replace-powercut.shs
+```
+
+`native-build` can restore an old kernel after a change to the boot C files
+([bug](../../../08_tracking/bug/native_build_link_reuse_ignores_simpleos_boot_c_2026-12-22.md)).
+Build to a new output path after such a change.
+
+On 2026-12-22, 138 of 139 states recovered, so the script reports `FAIL`. A torn
+first journal header still
+[blocks the mount](../../../08_tracking/bug/fat32_torn_first_journal_header_blocks_mount_2026-12-22.md).
+
+Run it on an idle disk. The driver times out by poll count, so a host flush of
+about one second also shows up as a failed mount. Rerun such a state alone before
+treating it as a recovery failure.
+
+The matrix assumes 512-byte sectors and boots with QEMU `-kernel`. It does not
+cover the public database protocol, real firmware or a physical board.
+
 ## ARM64 string lifetime
 
 Run `sh scripts/check/check-simpleos-arm64-runtime-owner-contract.shs --string-lifetime`

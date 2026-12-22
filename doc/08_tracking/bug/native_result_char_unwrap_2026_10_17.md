@@ -3,7 +3,7 @@
 Date: 2026-10-17
 Bug: BUG-NATIVE-RESULT-CHAR-UNWRAP-20261017
 Database registration: pending; no admitted database tool available.
-Status: OPEN producer limitation; source workaround proposed, cycle2 UNRUN.
+**Status:** OPEN (P2; reproduced again 2026-12-22, see the last section)
 Intended-code recovery:29ef54b368901bc27116320b57e13576c85db36c.
 
 Exact0CD6 NativeChar feature cycle1 reached MIR97/97 modules:96 succeeded,1 failed. The only fatal is unicode_scalar_char_fixture.spl:7:27, unsupported Result unwrap payload type, at converted.unwrap() for actual Result<char,text>. Both complete worker stderr logs and the coordinator log remain preserved with SHA256 in external unicode-scalar-native-char-cycle1/terminal-failure-receipt.json. No native candidate was executed and no successful primitive qualification is claimed.
@@ -35,3 +35,9 @@ and the Result tuple element mapper also lack Char (`Result<char?,E>`, tuples).
 - **Changes made**:
   - Removed `# @workaround bug=BUG-NATIVE-RESULT-CHAR-UNWRAP-20261017` and the outer `match converted:` workaround in `test/01_unit/compiler/frontend/unicode_scalar_char_fixture.spl`, restoring `if converted.is_err(): ...` and `val character: char = converted.unwrap()` (recovering `29ef54b368901bc27116320b57e13576c85db36c` while retaining `: {reason}` detail).
   - Verified (`--mode=interpreter`): `test/01_unit/compiler/frontend/unicode_scalar_char_spec.spl` (1/1 pass) and `test/01_unit/compiler/wa_p8_test_workarounds_spec.spl` (runtime `unicode_scalar_to_char(cp).unwrap()` + two-module HIR/MIR/`mir_verify_module`/LLVM lowering `"hir=0 mir=0 mirv=0 llvm=0 void=0"` with `rt_strcat_tagged`). Note: native Stage2 execution of `unicode_scalar_char_native.spl` was not run in the `--mode=interpreter` seed environment (`native-build` disabled). `bug_db.sdn` left untouched to preserve `.sdn` CRC32 seals.
+
+## 2026-12-22 verification (linux_x86_64)
+
+Returned to open. Val c: char = mk(1).unwrap() on Result<char, text> now builds, but the value is wrong at run time: interpolating c prints char= with nothing after it, c == 'A' ends in SIGSEGV (exit 139), and match Ok(c) also prints an empty value. A plain char local prints A. The Char arm of lower_result_unwrap_core is in the compiler source used, so this is a remaining payload decode defect.
+
+Compiler source `3197bf1c1ab590d5eab8c6421a7bed2d05eb3b73`; details in `doc/08_tracking/evidence/rel100_bug_verify_2026-12-22.md`.

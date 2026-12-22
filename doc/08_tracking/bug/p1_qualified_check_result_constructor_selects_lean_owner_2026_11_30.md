@@ -43,3 +43,11 @@ Verified on ARM64 Linux (`bin/local/simple` seed `f900ca27a82`, `--mode=interpre
 
 - Re-verified on Windows x86-64 (`351bd663b0b347f6f3f6a3f826a2c9adffab923f`, `C:/dev/simple/src/compiler_rust/target/bootstrap/simple.exe`, SHA-256 `f9e2a738355ca9ee96f1258f79bc14e3dd7f00a6b8c2a263c7e11f3269fe6273`): `qualified_namespace_struct_owner_spec.spl` 3/3 PASS, `test/01_unit/compiler/verification/tool_checker_spec.spl` 3/3 PASS, `test/00_formal_verification/compiler/tool_checker_spec.spl` 11/11 PASS.
 - Kept `verification_pending` honestly: `src/compiler/90.tools/verify/checker.spl:68` still retains `ProofCheckResult` (both `tool_checker_spec.spl` files exercise `checker.ProofCheckResult`, not `checker.CheckResult`), and P1 native verification remains pending per `wave-d2` (2026-12-21). See `doc/08_tracking/evidence/goal_easy_f32_native_2026-12-22.md`.
+
+## 2026-12-22 Linux ARM64 Re-check (Lane VP-3)
+
+- Re-verified at `205bda09dc5ef79bfad6f29845e0e35584c1748b` on `bin/local/simple` (`380c1296513a66266a61d2ea6f57e28aea4a4a12`, SHA-256 `8fa24ec3f70f7103e1b59f238edf6d55e88568f2faa5bcbda5d64ee35d58eb11`):
+  - `test/01_unit/compiler/interpreter/qualified_namespace_struct_owner_spec.spl`: 3/3 PASS.
+  - `test/01_unit/compiler/verification/tool_checker_spec.spl`: 3/3 PASS.
+  - `test/00_formal_verification/compiler/tool_checker_spec.spl`: 11/11 PASS.
+- Live probe restoring `checker.CheckResult(file_results: [ok, bad]).summary()` passes in default/JIT `run` (`rc=0`), but fails in `run --mode=interpreter` (`rc=1`, `error: semantic: ambiguous type CheckResult`; `SIMPLE_DBG_COLLISION=1` shows `resolve_namespace_class` misses on flattened `import ... as checker` without `use ...{CheckResult}`). Kept `verification_pending` honestly pending interpreter alias-namespace fix, seed redeploy, P1/Stage-2 native verification, and `ProofCheckResult` retirement (`doc/08_tracking/evidence/lane_vp3_jit_interp_runtime_closures_2026-12-22.md`).

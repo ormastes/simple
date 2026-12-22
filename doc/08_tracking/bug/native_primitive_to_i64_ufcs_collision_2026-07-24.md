@@ -1,6 +1,6 @@
 # Native primitive `to_i64` collides with imported custom methods
 
-Status: fix-implemented-verification-pending (2026-11-10 `primitive_intrinsic_method_name_v1` fix landed; native-build of `primitive_to_i64_collision.spl` pending).
+**Status:** OPEN (P2; reproduced again 2026-12-22, see the last section)
 
 ## Reproduction
 
@@ -140,3 +140,9 @@ without proving that path executes for this entry.
 - **Native build (`STAGE2-8056804`, `519d0a7279b1594d`) of `test/03_system/native/primitive_to_i64_collision.spl`:** **FAILED**:
   - Default mode: HIR lowering error `E-CHAR-INT-CONTEXT: a char has no integer value (\`to_i64\`) at 51:21` (promoted to error under ADR-005 `173d57f74cc`).
   - With `SIMPLE_CHAR_INT_CONTEXT=warn`: HIR lowering passed (`2/2`), then MIR lowering failed at `56:8` (`valid.unwrap_or(0)` where `val valid = "42".to_i64()`): `MIR lowering error: unresolved method call: unwrap_or route=runtime-fallback key=::unwrap_or owner= struct_method_syms=no record_instance_method=n/a lookup_method_in_type=no (receiver_has_type=false receiver_type_kind=-1)`.
+
+## 2026-12-22 verification (linux_x86_64)
+
+Returned to open. Native-build of the reproducer test/03_system/native/primitive_to_i64_collision.spl still fails: by default with E-CHAR-INT-CONTEXT at 51:21 (the fixture calls to_i64 on a char, which is now forbidden), and with SIMPLE_CHAR_INT_CONTEXT=warn with MIR unresolved method call: unwrap_or. The original UFCS collision is therefore not reached natively.
+
+Compiler source `3197bf1c1ab590d5eab8c6421a7bed2d05eb3b73`; details in `doc/08_tracking/evidence/rel100_bug_verify_2026-12-22.md`.

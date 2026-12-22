@@ -4,6 +4,7 @@
 
 use std.common.convert.{try_parse_int}
 use std.common.mcdc.model.{McdcEvaluation, McdcExclusion, McdcMode, McdcPolicy}
+use std.nogc_sync_mut.io.env_ops.{env_get}
 use std.nogc_sync_mut.mcdc.static_probe.{mcdc_static_probe_configure, mcdc_static_probe_owner_ids, mcdc_static_probe_owner_recorded_count, mcdc_static_probe_owner_evaluation_at, mcdc_static_probe_owner_dropped_count, mcdc_static_probe_owner_overwritten_count}
 use std.nogc_sync_mut.mcdc.dynamic_probe.{mcdc_dynamic_probe_configure, mcdc_dynamic_probe_owner_ids, mcdc_dynamic_probe_owner_recorded_count, mcdc_dynamic_probe_owner_evaluation_at, mcdc_dynamic_probe_owner_dropped_count, mcdc_dynamic_probe_owner_overwritten_count}
 use app.test_runner.nogc_sync_mut.test_runner_mcdc_formal_context.{
@@ -23,8 +24,20 @@ struct RunnerMcdcObligation:
     strong_coupling: bool
     policy_reason: text
 
-pub fn test_runner_prepare_mcdc_recording(mode: McdcMode, policy: McdcPolicy) -> bool:
-    if policy.mode != mode: return false
+# Same settings and fallbacks as compiler_mcdc_owner_bytes_from_env and
+# compiler_mcdc_global_bytes_from_env: an invalid size keeps the default.
+pub fn test_runner_mcdc_sized_policy(base: McdcPolicy, owner_text: text, global_text: text) -> McdcPolicy:
+    var policy = base
+    val owner_bytes = try_parse_int(owner_text) ?? 0
+    if owner_bytes > 0: policy.owner_bytes = owner_bytes
+    val global_bytes = try_parse_int(global_text) ?? 0
+    if global_bytes >= policy.owner_bytes: policy.global_bytes = global_bytes
+    policy
+
+pub fn test_runner_prepare_mcdc_recording(mode: McdcMode, base: McdcPolicy) -> bool:
+    if base.mode != mode: return false
+    val policy = test_runner_mcdc_sized_policy(base,
+        env_get("SIMPLE_MCDC_OWNER_BYTES") ?? "", env_get("SIMPLE_MCDC_GLOBAL_BYTES") ?? "")
     match mode:
         McdcMode.StaticOff: true
         McdcMode.StaticOn: mcdc_static_probe_configure(policy)
@@ -108,6 +121,21 @@ fn runner_mcdc_obligations(manifest: text) -> [RunnerMcdcObligation]?:
     if not schema or obligations.len() == 0: return None
     Some(obligations)
 
+# A loop repeats the same condition vector many times. MC/DC pairs need each
+# vector once, and the repeats alone can exceed the runner's output limit.
+pub fn test_runner_mcdc_distinct_evaluations(rows: [McdcEvaluation]) -> [McdcEvaluation]:
+    var seen: Dict<text, bool> = {}
+    var distinct: [McdcEvaluation] = []
+    for row in rows:
+        val key = "{row.decision_id}|{row.outcome}|" +
+            "{row.evaluated_mask0}|{row.evaluated_mask1}|{row.evaluated_mask2}|{row.evaluated_mask3}|" +
+            "{row.true_mask0}|{row.true_mask1}|{row.true_mask2}|{row.true_mask3}|" +
+            "{row.masked_mask0}|{row.masked_mask1}|{row.masked_mask2}|{row.masked_mask3}"
+        if seen.contains_key(key): continue
+        seen[key] = true
+        distinct.push(row)
+    distinct
+
 pub fn test_runner_produce_mcdc_evidence_v1(
     mode: McdcMode, manifest: text, exclusions: [McdcExclusion]
 ) -> text:
@@ -115,7 +143,7 @@ pub fn test_runner_produce_mcdc_evidence_v1(
     if parsed == nil: return "MCDC-EVIDENCE-invalid"
     val obligations = parsed.unwrap()
     val snapshot = runner_mcdc_collect(mode)
-    val evaluations = snapshot.evaluations
+    val evaluations = test_runner_mcdc_distinct_evaluations(snapshot.evaluations)
     var lines: [text] = [
         "MCDC-EVIDENCE-v1",
         "counters|{snapshot.dropped_count}|{snapshot.overwritten_count}"

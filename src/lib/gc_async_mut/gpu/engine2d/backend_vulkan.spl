@@ -18,6 +18,7 @@
 # Usage:
 #   use std.gpu.engine2d.backend_vulkan.{VulkanBackend}
 
+use std.common.ui.glass_blur_limits.{glass_blur_realized_px}
 use std.gc_async_mut.gpu.engine2d.backend.{RenderBackend, Engine2DExtended, Engine2DReadback, engine2d_readback, engine2d_readback_with_identity}
 use std.gpu.engine2d.backend_capability.{
     BackendCapability, Engine2dBackendKind, backend_capability_default,
@@ -3777,7 +3778,9 @@ impl RenderBackend for VulkanBackend:
             self.last_error = "glass-device-work-budget-exceeded"
             return false
 
-        val out_bytes = pixel_count * 4
+        # Two planes: the finished rect first (what the copy-back reads), then
+        # the horizontally blurred rows the vertical pass reads.
+        val out_bytes = pixel_count * 8
         # One acquisition serves both roles: the kernel's output buffer and,
         # immediately after, the image source of the copy-back -- so the pool
         # owns its lifetime exactly as it does for an ordinary image upload.
@@ -3794,30 +3797,33 @@ impl RenderBackend for VulkanBackend:
             self.last_error = "glass-device-output-unavailable"
             return false
 
-        val blur = if config.blur_radius < 0:
-            0
-        elif config.blur_radius > 4:
-            4
-        else:
-            config.blur_radius
-        val pc = _pack_glass_material_pc(
-            self.w, self.h, config.x, config.y, config.width, config.height,
-            engine2d_glass_corner_radius(config), blur,
-            config.saturation_milli, config.surface_alpha_milli,
-            config.surface_color, config.gradient_from, config.gradient_to,
-            config.gradient_enabled, config.gradient_layered_over_surface)
+        val blur = glass_blur_realized_px(config.blur_radius as i64)
         val gx = (_i64(config.width) + 15) / 16
         val gy = (_i64(config.height) + 15) / 16
-        # Recorded rather than submitted, for the same reason as the blur twin
-        # above: every dispatch already carries a full memory barrier.
-        val produced = if self.frame_batching_enabled:
-            self._enqueue_image_composite(
-                self.session.pipe_glass_material, d_out, pc, gx, gy, 1)
-        else:
-            vulkan_dispatch_region_kernel_checked(
-                self.d_framebuffer, self.session.pipe_glass_material, d_out, pc, gx, gy, 1)
-        unsafe(capabilities: [ffi]):
-            heap_release_sole_array(pc)
+        # Rows, columns, composite; a zero radius composites the framebuffer
+        # directly. Recorded rather than submitted, for the same reason as the
+        # blur twin above: every dispatch already carries a full memory barrier.
+        val modes: [i32] = if blur > 0: [1, 2, 0] else: [0]
+        var produced: i64 = 1
+        for mode in modes:  # cpu-lane-loop-ok: at most three kernel passes of one glass rect
+            if produced > 0:
+                val pc = _pack_glass_material_pc(
+                    self.w, self.h, config.x, config.y, config.width, config.height,
+                    engine2d_glass_corner_radius(config), blur,
+                    config.saturation_milli, config.surface_alpha_milli,
+                    config.surface_color, config.gradient_from, config.gradient_to,
+                    config.gradient_enabled, config.gradient_layered_over_surface, mode)
+                # One blur invocation walks one line: ceil(lines / 256) groups.
+                val pass_gx = if mode == 1: (_i64(config.height) + 255) / 256 elif mode == 2: (_i64(config.width) + 255) / 256 else: gx
+                val pass_gy = if mode == 0: gy else: 1
+                produced = if self.frame_batching_enabled:
+                    self._enqueue_image_composite(
+                        self.session.pipe_glass_material, d_out, pc, pass_gx, pass_gy, 1)
+                else:
+                    vulkan_dispatch_region_kernel_checked(
+                        self.d_framebuffer, self.session.pipe_glass_material, d_out, pc, pass_gx, pass_gy, 1)
+                unsafe(capabilities: [ffi]):
+                    heap_release_sole_array(pc)
         if vulkan_order_trace_enabled():
             vulkan_order_trace("glass-device x={config.x} y={config.y} w={config.width} h={config.height} blur={blur} rc={produced} fb={self.d_framebuffer}")
         if produced <= 0:

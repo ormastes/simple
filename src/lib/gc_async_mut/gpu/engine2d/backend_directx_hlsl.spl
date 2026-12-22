@@ -1740,12 +1740,16 @@ void cs_glass_snapshot(uint3 gid : SV_DispatchThreadID) {
 """
 
 # ============================================================================
-# Slot 19: DX_SLOT_GLASS_MATERIAL (cs_glass_material)
-# Pass 2 of 2-pass glass (spl_dx_run_packed_frame bit 30:
-#   u0 = fb, t0 = snapshot/aux).
-# Exact integer twin of shaders/glass_material.comp & draw_ir_glass_material.spl
-# (double-truncated separable box blur + truncating _glass_blend_over).
-# cbuffer Params (80 bytes):
+# Glass material: three dispatches, the exact integer twin of
+# shaders/glass_material.comp and draw_ir_glass_material.spl. The helper texts
+# below are the GLSL functions of the same names with HLSL spellings.
+#   slot 22, mode 1: rows, framebuffer -> aux[rw*rh .. 2*rw*rh)
+#   slot 22, mode 2: columns, aux[rw*rh ..) -> aux[0 .. rw*rh)
+#   slot 23: saturate + tint + rounded coverage, aux[0 ..) -> framebuffer
+# aux holds 2 * rw * rh words of 8-bit premultiplied ARGB. With blur_radius 0
+# only slot 23 runs and it reads the framebuffer itself.
+# Slot 19 (cs_glass_material) is the composite under its historic entry name.
+# cbuffer Params of the composite (80 bytes):
 #   fb_w, fb_h, rx, ry, rw, rh, corner_radius, blur_radius,
 #   saturation_milli, surface_alpha_milli, surface_color, gradient_from,
 #   gradient_to, gradient_enabled, gradient_layered, clip_x,
@@ -1765,6 +1769,109 @@ uint pack_rgba_glass(int r, int g, int b, int a) {
          | (uint(clamp(r, 0, 255)) << 16u)
          | (uint(clamp(g, 0, 255)) << 8u)
          | uint(clamp(b, 0, 255));
+}
+"""
+
+
+@inline
+fn _hlsl_glass_blur_helpers() -> text:
+    r"""
+// Twin of _e2d_premul8() / _e2d_unpremul8() in helpers/blur_kernel.spl.
+uint premul8(uint c) {
+    uint a = c >> 24u;
+    if (a == 255u) return c;
+    uint r = (((c >> 16u) & 255u) * a + 127u) / 255u;
+    uint g = (((c >> 8u) & 255u) * a + 127u) / 255u;
+    uint b = ((c & 255u) * a + 127u) / 255u;
+    return (a << 24u) | (r << 16u) | (g << 8u) | b;
+}
+
+uint unpremul8(uint c) {
+    uint a = c >> 24u;
+    if (a == 255u) return c;
+    if (a == 0u) return 0u;
+    uint r = min((((c >> 16u) & 255u) * 255u + a / 2u) / a, 255u);
+    uint g = min((((c >> 8u) & 255u) * 255u + a / 2u) / a, 255u);
+    uint b = min(((c & 255u) * 255u + a / 2u) / a, 255u);
+    return (a << 24u) | (r << 16u) | (g << 8u) | b;
+}
+
+// Mirror index: -1 -> 0, len -> len - 1. The bias keeps the operand of % non
+// negative; the blur never reaches further than 382 px outside the line.
+int glass_mirror(int i, int len) {
+    int period = 2 * len;
+    int m = (i + period * 256) % period;
+    return (m >= len) ? (period - 1 - m) : m;
+}
+
+uint4 lanes(uint c) {
+    return uint4((c >> 16u) & 255u, (c >> 8u) & 255u, c & 255u, c >> 24u);
+}
+
+uint unlanes(uint4 v) {
+    return (v.w << 24u) | (v.x << 16u) | (v.y << 8u) | v.z;
+}
+
+// Skia's box average. sum <= 255 * d and scale = floor(2^24 / d), so the
+// product is at most 255 * 2^24 and the rounding bias still fits 32 bits.
+uint4 box_round(uint4 sum, uint scale) {
+    return (sum * scale + 8388608u) >> 24u;
+}
+
+"""
+
+@inline
+fn _hlsl_glass_coverage_helpers() -> text:
+    r"""
+// floor(128 * sqrt(n)) in 32 bits: the integer root, then seven more root
+// bits from the remainder.
+uint sqrt_q7(uint n) {
+    uint root = 0u;
+    uint rem = 0u;
+    [loop] for (int shift = 30; shift >= 0; shift -= 2) {
+        rem = (rem << 2u) | ((n >> uint(shift)) & 3u);
+        uint trial = (root << 2u) | 1u;
+        root = root << 1u;
+        if (rem >= trial) { rem -= trial; root |= 1u; }
+    }
+    [loop] for (int k = 0; k < 7; ++k) {
+        rem = rem << 2u;
+        uint trial = (root << 2u) | 1u;
+        root = root << 1u;
+        if (rem >= trial) { rem -= trial; root |= 1u; }
+    }
+    return root;
+}
+
+// Twin of rounded_rect_coverage256() for one uniform radius: 0..256.
+int coverage256(int px, int py) {
+    int r = corner_radius;
+    if (r <= 0) return 256;
+    int dx;
+    if (px < r) dx = r - 1 - px;
+    else if (px >= rw - r) dx = px - (rw - r);
+    else return 256;
+    int dy;
+    if (py < r) dy = r - 1 - py;
+    else if (py >= rh - r) dy = py - (rh - r);
+    else return 256;
+    uint ex = uint(2 * dx + 1);
+    uint ey = uint(2 * dy + 1);
+    return clamp(r * 256 + 128 - int(sqrt_q7(ex * ex + ey * ey)), 0, 256);
+}
+
+// Twin of _glass_mix256() and _glass_cover_alpha().
+uint mix256(uint inner, uint outer, uint c) {
+    uint rest = 256u - c;
+    uint a = ((inner >> 24u) * c + (outer >> 24u) * rest + 128u) >> 8u;
+    uint r = (((inner >> 16u) & 255u) * c + ((outer >> 16u) & 255u) * rest + 128u) >> 8u;
+    uint g = (((inner >> 8u) & 255u) * c + ((outer >> 8u) & 255u) * rest + 128u) >> 8u;
+    uint b = ((inner & 255u) * c + (outer & 255u) * rest + 128u) >> 8u;
+    return (a << 24u) | (r << 16u) | (g << 8u) | b;
+}
+
+uint cover_alpha(uint color, uint c) {
+    return (color & 0x00FFFFFFu) | ((((color >> 24u) * c + 128u) >> 8u) << 24u);
 }
 """
 
@@ -1797,6 +1904,7 @@ cbuffer Params : register(b0) {
 };
 """
 
+
 @inline
 fn _hlsl_glass_composite_helpers() -> text:
     r"""
@@ -1814,23 +1922,12 @@ uint glass_blend_over(uint s, uint d) {
     return pack_rgba_glass(out_r, out_g, out_b, out_a);
 }
 
-bool glass_inside_rounded(int px, int py) {
-    int r = corner_radius;
-    if (r <= 0) return true;
-    if (px >= r && px < rw - r) return true;
-    if (py >= r && py < rh - r) return true;
-    int cx = (px < r) ? r : (rw - r - 1);
-    int cy = (py < r) ? r : (rh - r - 1);
-    int dx = px - cx;
-    int dy = py - cy;
-    return dx * dx + dy * dy <= r * r;
-}
-
 int glass_lerp_ch(int from_val, int to_val, int row, int den) {
     if (den <= 0) return from_val;
     return (from_val * (den - row) + to_val * row) / den;
 }
 """
+
 
 @inline
 fn _hlsl_glass_material_prelude() -> text:
@@ -1842,8 +1939,15 @@ fn _hlsl_glass_material_prelude() -> text:
     int oy = ry + py;
     if (ox < 0 || ox >= fb_w || oy < 0 || oy >= fb_h) return;
     if (!in_clip(ox, oy, clip_x, clip_y, clip_w, clip_h, clip_enabled)) return;
-    if (!glass_inside_rounded(px, py)) return;
+
+    int cover = coverage256(px, py);
+    if (cover <= 0) return;
+    uint fb_index = uint(oy) * uint(fb_w) + uint(ox);
+    uint original = fb[fb_index];
+    uint blurred = original;
+    if (blur_radius > 0) blurred = unpremul8(srv0[uint(py) * uint(rw) + uint(px)]);
 """
+
 
 @inline
 fn _hlsl_glass_material_tail() -> text:
@@ -1865,90 +1969,56 @@ fn _hlsl_glass_material_tail() -> text:
     int surface_alpha = clamp(255 * clamp(surface_alpha_milli, 0, 1000) / 1000, 0, 255);
     uint tint = pack_rgba_glass(chan_r(surface_color), chan_g(surface_color),
                                 chan_b(surface_color), surface_alpha);
-    uint surface = glass_blend_over(tint, saturated);
-    uint result = surface;
+    uint grad_tint = 0u;
     if (gradient_enabled != 0) {
         int den = rh - 1;
         int grad_alpha = (gradient_layered != 0)
             ? glass_lerp_ch(chan_a(gradient_from), chan_a(gradient_to), py, den)
             : surface_alpha;
-        uint grad_tint = pack_rgba_glass(
+        grad_tint = pack_rgba_glass(
             glass_lerp_ch(chan_r(gradient_from), chan_r(gradient_to), py, den),
             glass_lerp_ch(chan_g(gradient_from), chan_g(gradient_to), py, den),
             glass_lerp_ch(chan_b(gradient_from), chan_b(gradient_to), py, den),
             grad_alpha);
-        uint grad_dst = (gradient_layered != 0) ? surface : saturated;
-        result = glass_blend_over(grad_tint, grad_dst);
     }
-    fb[uint(oy) * uint(fb_w) + uint(ox)] = result;
+    // The rounded shape clips the filtered backdrop and each paint over it.
+    if (cover < 256) {
+        saturated = mix256(saturated, original, uint(cover));
+        tint = cover_alpha(tint, uint(cover));
+        grad_tint = cover_alpha(grad_tint, uint(cover));
+    }
+    uint result;
+    if (gradient_enabled != 0) {
+        uint under = (gradient_layered != 0) ? glass_blend_over(tint, saturated) : saturated;
+        result = glass_blend_over(grad_tint, under);
+    } else {
+        result = glass_blend_over(tint, saturated);
+    }
+    fb[fb_index] = result;
 }
 """
 
-@inline
-pub fn dx_hlsl_glass_material() -> text:
-    val entry_head = r"""
-[numthreads(16, 16, 1)]
-void cs_glass_material(uint3 gid : SV_DispatchThreadID) {
-"""
-    val blur_body = r"""
-    int r = clamp(blur_radius, 0, 4);
-    int vr = 0;
-    int vg = 0;
-    int vb = 0;
-    int va = 0;
-    int vs = 0;
-    [loop]
-    for (int off = -r; off <= r; ++off) {
-        int fy = ry + py + off;
-        if (fy < 0 || fy >= fb_h) continue;
-        int hr = 0;
-        int hg = 0;
-        int hb = 0;
-        int ha = 0;
-        int hs = 0;
-        [loop]
-        for (int dxo = -r; dxo <= r; ++dxo) {
-            int fx = rx + px + dxo;
-            if (fx < 0 || fx >= fb_w) continue;
-            uint p = srv0[uint(fy) * uint(fb_w) + uint(fx)];
-            hr += chan_r(p);
-            hg += chan_g(p);
-            hb += chan_b(p);
-            ha += chan_a(p);
-            hs += 1;
-        }
-        uint row_avg = 0u;
-        if (hs > 0) {
-            row_avg = pack_rgba_glass(hr / hs, hg / hs, hb / hs, ha / hs);
-        }
-        vr += chan_r(row_avg);
-        vg += chan_g(row_avg);
-        vb += chan_b(row_avg);
-        va += chan_a(row_avg);
-        vs += 1;
-    }
 
-    uint blurred = 0u;
-    if (vs > 0) {
-        blurred = pack_rgba_glass(vr / vs, vg / vs, vb / vs, va / vs);
-    }
-"""
+@inline
+fn _hlsl_glass_composite_source(entry: text) -> text:
     (_hlsl_glass_material_header() +
      _hlsl_clip_helper() +
      _hlsl_glass_color_helpers() +
+     _hlsl_glass_blur_helpers() +
+     _hlsl_glass_coverage_helpers() +
      _hlsl_glass_composite_helpers() +
-     entry_head +
+     "\n[numthreads(16, 16, 1)]\nvoid " + entry + "(uint3 gid : SV_DispatchThreadID) {\n" +
      _hlsl_glass_material_prelude() +
-     blur_body +
      _hlsl_glass_material_tail())
 
-# ============================================================================
-# Slot 22: DX_SLOT_GLASS_BLUR_H (cs_glass_blur_h)
-# Pass 1 of 2-pass separable glass blur (bit 31: u0 = aux, t0 = src_fb).
-# Exact integer horizontal box blur over rw x (rh + 2*r) rows.
-# cbuffer Params (32 bytes): fb_w, fb_h, rx, ry, rw, rh, blur_radius, _pad0
-# ============================================================================
+@inline
+pub fn dx_hlsl_glass_material() -> text:
+    _hlsl_glass_composite_source("cs_glass_material")
 
+# Slot 22: DX_SLOT_GLASS_BLUR_H (cs_glass_blur_h), bit 31: u0 = aux, t0 = fb.
+# One line per thread: ceil(lines / 256) groups. Each sliding window adds one
+# sample and drops one, so the cost per pixel does not depend on the radius.
+# cbuffer Params (32 bytes): fb_w, fb_h, rx, ry, rw, rh, blur_radius, mode
 @inline
 pub fn dx_hlsl_glass_blur_h() -> text:
     val header = r"""RWStructuredBuffer<uint> aux : register(u0);
@@ -1962,81 +2032,110 @@ cbuffer Params : register(b0) {
     int rw;
     int rh;
     int blur_radius;
-    int _pad0;
+    int mode;
 };
 """
     val body = r"""
-[numthreads(16, 16, 1)]
-void cs_glass_blur_h(uint3 gid : SV_DispatchThreadID) {
-    int px = int(gid.x);
-    int row = int(gid.y);
-    int r = clamp(blur_radius, 0, 4);
-    int exp_h = rh + 2 * r;
-    if (rw <= 0 || rh <= 0 || px >= rw || row >= exp_h) return;
+uint line_read(int line_no, int i) {
+    if (mode == 1) {
+        int px = glass_mirror(i, rw);
+        return premul8(src_fb[uint((ry + line_no) * fb_w + rx + px)]);
+    }
+    int py = glass_mirror(i, rh);
+    return aux[uint(rw * rh + py * rw + line_no)];
+}
 
-    int ox = rx + px;
-    if (ox < 0 || ox >= fb_w) return;
-    int fy = ry + row - r;
-    uint out_idx = uint(row) * uint(rw) + uint(px);
-    if (fy < 0 || fy >= fb_h) {
-        aux[out_idx] = 0u;
+void line_write(int line_no, int i, uint v) {
+    if (mode == 1) {
+        aux[uint(rw * rh + line_no * rw + i)] = v;
+    } else {
+        aux[uint(i * rw + line_no)] = v;
+    }
+}
+
+static uint ring_a[256];
+static uint ring_b[256];
+
+// Twin of _e2d_glass_blur_line(): sigma >= 2 as three boxes d, d, d_c. The two
+// rings hold the first and second box averages until they leave the next window.
+void blur_line(int line_no, int len) {
+    if (blur_radius == 1) {
+        [loop] for (int i = 0; i < len; ++i) {
+            uint4 s = lanes(line_read(line_no, i)) * 65536u
+                + (lanes(line_read(line_no, i - 1)) + lanes(line_read(line_no, i + 1))) * 39750u
+                + (lanes(line_read(line_no, i - 2)) + lanes(line_read(line_no, i + 2))) * 8869u
+                + (lanes(line_read(line_no, i - 3)) + lanes(line_read(line_no, i + 3))) * 728u;
+            line_write(line_no, i, unlanes((s + 82115u) / 164230u));
+        }
         return;
     }
+    // floor(sigma * 3 * sqrt(2 * pi) / 4 + 0.5), glass_blur_box_px().
+    int d = (blur_radius * 1879971 + 500000) / 1000000;
+    int lo_a = d / 2;
+    int lo_b = (d - 1) / 2;
+    int d_c = ((d & 1) == 0) ? d + 1 : d;
+    int lo_c = d_c / 2;
+    uint scale = 16777216u / uint(d);
+    uint scale_c = 16777216u / uint(d_c);
 
-    int hr = 0, hg = 0, hb = 0, ha = 0, hs = 0;
-    [loop]
-    for (int dxo = -r; dxo <= r; ++dxo) {
-        int fx = ox + dxo;
-        if (fx < 0 || fx >= fb_w) continue;
-        uint p = src_fb[uint(fy) * uint(fb_w) + uint(fx)];
-        hr += chan_r(p);
-        hg += chan_g(p);
-        hb += chan_b(p);
-        ha += chan_a(p);
-        hs += 1;
+    int src = -(lo_a + lo_b + lo_c);
+    uint4 sum_a = uint4(0u, 0u, 0u, 0u);
+    uint4 sum_b = uint4(0u, 0u, 0u, 0u);
+    uint4 sum_c = uint4(0u, 0u, 0u, 0u);
+    [loop] for (int i = 0; i < d - 1; ++i) sum_a += lanes(line_read(line_no, src + i));
+
+    int steps = len + d_c - 1 + d - 1;
+    int slot_a = 0;
+    int slot_b = 0;
+    [loop] for (int t = 0; t < steps; ++t) {
+        sum_a += lanes(line_read(line_no, src + t + d - 1));
+        uint4 avg_a = box_round(sum_a, scale);
+        sum_a -= lanes(line_read(line_no, src + t));
+
+        sum_b += avg_a;
+        if (t >= d - 1) {
+            // The entry after slot_a is the oldest one still in the window
+            // (d is 4 or more here).
+            uint4 avg_b = box_round(sum_b, scale);
+            int oldest = slot_a + 1;
+            if (oldest == d) oldest = 0;
+            sum_c += avg_b;
+            int done_b = t - (d - 1);
+            if (done_b >= d_c - 1) {
+                line_write(line_no, done_b - (d_c - 1), unlanes(box_round(sum_c, scale_c)));
+                int oldest_b = slot_b + 1;
+                if (oldest_b == d_c) oldest_b = 0;
+                sum_c -= lanes(ring_b[oldest_b]);
+            }
+            ring_b[slot_b] = unlanes(avg_b);
+            slot_b = slot_b + 1;
+            if (slot_b == d_c) slot_b = 0;
+            sum_b -= lanes(ring_a[oldest]);
+        }
+        ring_a[slot_a] = unlanes(avg_a);
+        slot_a = slot_a + 1;
+        if (slot_a == d) slot_a = 0;
     }
-    aux[out_idx] = (hs > 0) ? pack_rgba_glass(hr / hs, hg / hs, hb / hs, ha / hs) : 0u;
+}
+
+[numthreads(256, 1, 1)]
+void cs_glass_blur_h(uint3 gid : SV_DispatchThreadID) {
+    int line_no = int(gid.x);
+    if (mode == 1) {
+        if (line_no < rh) blur_line(line_no, rw);
+    } else {
+        if (line_no < rw) blur_line(line_no, rh);
+    }
 }
 """
-    header + _hlsl_glass_color_helpers() + body
+    header + _hlsl_glass_blur_helpers() + body
 
-# ============================================================================
-# Slot 23: DX_SLOT_GLASS_BLUR_V (cs_glass_blur_v)
-# Pass 2 of 2-pass separable glass blur (bit 30: u0 = fb, t0 = aux row_avg).
-# Exact 80-byte cbuffer Params + composite tail as cs_glass_material.
-# ============================================================================
-
+# Slot 23: DX_SLOT_GLASS_BLUR_V (cs_glass_blur_v), bit 30: u0 = fb, t0 = aux.
+# The composite pass; the slot keeps the name it had when it also held the
+# vertical half of the 4 px box blur.
 @inline
 pub fn dx_hlsl_glass_blur_v() -> text:
-    val entry_head = r"""
-[numthreads(16, 16, 1)]
-void cs_glass_blur_v(uint3 gid : SV_DispatchThreadID) {
-"""
-    val blur_body = r"""
-    int r = clamp(blur_radius, 0, 4);
-    int vr = 0, vg = 0, vb = 0, va = 0, vs = 0;
-    [loop]
-    for (int off = -r; off <= r; ++off) {
-        int fy = ry + py + off;
-        if (fy < 0 || fy >= fb_h) continue;
-        int row = py + off + r;
-        uint row_avg = srv0[uint(row) * uint(rw) + uint(px)];
-        vr += chan_r(row_avg);
-        vg += chan_g(row_avg);
-        vb += chan_b(row_avg);
-        va += chan_a(row_avg);
-        vs += 1;
-    }
-    uint blurred = (vs > 0) ? pack_rgba_glass(vr / vs, vg / vs, vb / vs, va / vs) : 0u;
-"""
-    (_hlsl_glass_material_header() +
-     _hlsl_clip_helper() +
-     _hlsl_glass_color_helpers() +
-     _hlsl_glass_composite_helpers() +
-     entry_head +
-     _hlsl_glass_material_prelude() +
-     blur_body +
-     _hlsl_glass_material_tail())
+    _hlsl_glass_composite_source("cs_glass_blur_v")
 
 # ============================================================================
 # Slot 20: DX_SLOT_CSS_GROUP_RESTORE (cs_css_group_restore)

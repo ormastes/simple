@@ -73,3 +73,17 @@ Commands are projected from the canonical CLI registry (`src/app/cli/dispatch/ta
 - **DAP:** `simple dap` (local interpreter adapter supports breakpoints, stepping, reset/reload; unsupported reverse-step/watchpoint/address-breakpoint capabilities are explicitly disabled)
 - **REPL:** `simple repl` (persistent effect-isolated session; `:reset` or `:clear` resets bindings)
 - **MCP:** `simple mcp` / `@simple-lang/mcp-server` (see [ai_cli_registration.md](../app/llm/ai_cli_registration.md))
+
+---
+
+## 6. Windows (spm SDK install)
+
+1. **Get spm:** download `simple-spm-<ver>-<platform>.msi` from the GitHub release and run it.
+2. **Install the SDK:** `spm simple install --profile=sdk` (add `--channel=rc` for release candidates).
+3. **MSVC vs GNU:** the default is the GNU-ABI build (`windows-x86_64`). The MSVC build (`windows-x86_64-msvc`) is chosen automatically when `VCINSTALLDIR` or `VSINSTALLDIR` is set (a Visual Studio developer prompt), or explicitly with `SIMPLE_WINDOWS_ABI=msvc`. An explicit `SIMPLE_WINDOWS_ABI` (e.g. `gnu`) always wins over auto-detection.
+4. **Install dir:** `%APPDATA%\simple\sdk`; override with `SIMPLE_SDK_DIR`.
+5. **PATH:** spm does not edit PATH. After install it prints the exact commands; for the default dir:
+   - PowerShell, this session: `$env:Path = "$env:APPDATA\simple\sdk\bin;$env:Path"`
+   - PowerShell, persistent: `[Environment]::SetEnvironmentVariable('Path', "$env:APPDATA\simple\sdk\bin;" + [Environment]::GetEnvironmentVariable('Path','User'), 'User')`
+
+   On Linux/macOS the equivalent is `export PATH="<sdk dir>/bin:$PATH"`.

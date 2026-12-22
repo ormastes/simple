@@ -38,10 +38,10 @@ expectations still PASS (they must -- the host twin is the oracle) while
 `glass-device-unavailable`. That pair is what separates "the device did the
 work" from "something painted the right pixels".
 
-If pixels differ by exactly one in a channel, suspect the truncation shape: the
-blur kernel keeps RAW sums and divides ONCE, while the glass kernel packs each
-row average to 8 bits BEFORE the vertical pass. Swapping those two conventions
-is the single most likely way to break parity while still looking correct.
+If pixels differ by exactly one in a channel, suspect the rounding shape: the
+blur rect kernel keeps RAW sums and divides ONCE, while the glass kernel rounds
+each of its three box passes to 8 bits ((sum * scale + 2^23) >> 24), rows before
+columns, on premultiplied channels.
 """
 # Lifecycle: doc/08_tracking/bug/vulkan_glass_seed_host_roundtrip_2026-09-12.md
 # @manual_section: vulkan_device_glass_blur
@@ -251,6 +251,37 @@ describe "The Vulkan backdrop blur and glass material run on the device, pixel-f
         dev.shutdown()
         expect(outcome.applied).to_equal(true)
         expect(after - before).to_equal(0)
+
+    it "paints large blur radii, pill corners and translucent backdrops byte-identically to the CPU twin":
+        # @req REQ-LIQUID-003
+        # radius, blur, surface alpha per mille. 100 and 135 cross the 128-px
+        # box size; 1 is the 7-tap Gaussian; radius 40 is a full pill end.
+        val cases = [
+            [12, 28, 400], [40, 44, 400], [0, 56, 0], [18, 100, 300],
+            [18, 135, 300], [7, 1, 500], [7, 2, 500], [16, 0, 1000]]
+        for half in [false, true]:
+            for c in cases:
+                var config = glass_config()
+                config.radius = c[0]
+                config.blur_radius = c[1]
+                config.surface_alpha_milli = c[2]
+                config.saturation_milli = 1800
+                var dev = Engine2D.create_with_backend_fast(FB_W, FB_H, "vulkan")
+                if half:
+                    dev.clear(0x80336699u32)
+                    dev.draw_rect_filled(0, 0, 80, 120, 0x40C04020u32)
+                    dev.draw_rect_filled(40, 20, 30, 30, 0xFF20FF60u32)
+                else:
+                    dev = paint_backdrop(dev)
+                val before = dev.read_pixels()
+                val want = engine2d_draw_ir_glass_material_pixels(before, config)
+                val outcome = dev.draw_ir_apply_glass_material(config)
+                val after = dev.read_pixels()
+                dev.shutdown()
+                expect(outcome.execution_target).to_equal("vulkan-device-glass-v1")
+                expect(glass_region_mismatches(config, want, after)).to_equal(0)
+                expect(after[0]).to_equal(before[0])
+                expect(after[(FB_W * FB_H - 1).to_i64()]).to_equal(before[(FB_W * FB_H - 1).to_i64()])
 
     it "paints the WM material's 800 per-mille surface as 80 % opacity on the device, over opaque and half-alpha backdrops":
         # The Metal kernel (backend_metal_msl.spl kernel_glass_material) and

@@ -5,6 +5,7 @@
 # as metadata/fallback policy; real GPU plugin migration is a later backend job.
 
 use std.gc_async_mut.io.mod_stub.{env_get}
+use std.common.ui.glass_blur_limits.{glass_blur_reach_px}
 use std.common.ui.draw_ir.{
     draw_ir_command_has_unsupported_v4_state,
     DRAW_IR_COMMAND_IMAGE,
@@ -54,7 +55,9 @@ use std.gc_async_mut.gpu.engine2d.draw_ir_glass_material.{
     Engine2dGlassMaterialConfig,
     engine2d_glass_execution_cpu,
     engine2d_glass_execution_unavailable,
-    engine2d_draw_ir_glass_material_pixels
+    engine2d_draw_ir_glass_material_pixels,
+    engine2d_draw_ir_glass_material_pixels_memo,
+    engine2d_glass_material_sample_window
 }
 use std.common.gpu.font_atlas_composite.{font_atlas_subrect_pixels, font_destination_origin}
 use std.gc_async_mut.gpu.engine2d.helpers.blur_kernel.{engine2d_backdrop_blur_pixels, engine2d_blur_coverage}
@@ -1138,7 +1141,7 @@ fn _engine2d_draw_ir_render_glass_material(engine: Engine2D, command: DrawIrComm
     ) as u32
     val background_image = _engine2d_draw_ir_style_value(
         style, "background-image")
-    val gradient_enabled = background_image.starts_with("linear-gradient(")
+    val gradient_enabled = _engine2d_draw_ir_glass_kernel_gradient(style)
     val gradient_layered_over_surface = (
         _engine2d_draw_ir_style_value(
             style, "background-image-composite-mode") ==
@@ -1173,22 +1176,44 @@ fn _engine2d_draw_ir_render_glass_material(engine: Engine2D, command: DrawIrComm
             print "[engine2d-glass] not-composited reason=device-glass-state-unknown"
         return Engine2dDrawIrGlassOutcome(
             engine: eng, composited: false, execution: device_execution)
-    val glass_snapshot = eng.read_pixels()
-    val pixels = engine2d_draw_ir_glass_material_pixels(glass_snapshot, config)
-    # On a host-memory backend the snapshot is a fresh copy
-    # (`_sw_snapshot_buffer`) that the glass filter only reads and never
-    # returns, so this call is its only holder. CUDA's `read_pixels` is fresh
-    # too: a new download whose copy (never the array) refreshes the host
-    # mirror, or a `_sw_snapshot_buffer` of the mirror; and its `draw_image`
-    # copies the pixels to a host staging buffer or into the mirror. Without
-    # the release the JIT kept two frames per cuda GUI frame
-    # (cuda_gui_frame_memory_spec). Other backends' `read_pixels` are not
-    # proven fresh here and keep theirs.
-    val glass_backend = eng.backend_name()
-    val glass_frames_sole = (glass_backend == "cpu" or
-        glass_backend == "cpu_simd" or glass_backend == "software" or
-        glass_backend == "cuda" or glass_backend == "baremetal" or
-        glass_backend == "directx")
+    # Backends with a native region read copy only the pixels the filter
+    # samples; the others would read the whole frame and crop it.
+    val snapshot_backend = eng.backend_name()
+    val region_native = (snapshot_backend == "cpu" or
+        snapshot_backend == "cpu_simd" or snapshot_backend == "software" or
+        snapshot_backend == "baremetal")
+    val sampled = if region_native: engine2d_glass_material_sample_window(config) else: config
+    val glass_snapshot = if region_native:
+        eng.read_pixels_region_raw(
+            config.x - sampled.x, config.y - sampled.y,
+            sampled.framebuffer_width, sampled.framebuffer_height)
+    else:
+        eng.read_pixels()
+    if region_native:
+        # These backends' `draw_image` copies the rows and keeps nothing, and
+        # the memo owns the snapshot from here on.
+        val glass = engine2d_draw_ir_glass_material_pixels_memo(glass_snapshot, sampled)
+        val complete = glass.pixels.len() == glass_w.to_i64() * glass_h.to_i64()
+        if complete:
+            eng.draw_image(glass_x, glass_y, glass_w, glass_h, glass.pixels)
+        else if cap_is_contract_len:
+            print "[engine2d-glass] not-composited reason=cpu-glass-pixels len={glass.pixels.len()} expected={glass_w.to_i64() * glass_h.to_i64()}"
+        if not glass.shared:
+            unsafe(capabilities: [ffi]):
+                heap_release_sole_u32_array(glass.pixels)
+        return Engine2dDrawIrGlassOutcome(
+            engine: eng, composited: complete,
+            execution: if complete: engine2d_glass_execution_cpu() else: unavailable)
+    val pixels = engine2d_draw_ir_glass_material_pixels(glass_snapshot, sampled)
+    # The glass filter only reads the snapshot and never returns it, so this
+    # call is its only holder where `read_pixels` is fresh. CUDA's is: a new
+    # download whose copy (never the array) refreshes the host mirror, or a
+    # `_sw_snapshot_buffer` of the mirror; and its `draw_image` copies the
+    # pixels to a host staging buffer or into the mirror. Without the release
+    # the JIT kept two frames per cuda GUI frame (cuda_gui_frame_memory_spec).
+    # Other backends' `read_pixels` are not proven fresh here and keep theirs.
+    val glass_frames_sole = (snapshot_backend == "cuda" or
+        snapshot_backend == "directx")
     if glass_frames_sole:
         unsafe(capabilities: [ffi]):
             heap_release_sole_u32_array(glass_snapshot)
@@ -1315,6 +1340,149 @@ fn _engine2d_draw_ir_bg_clip_rect(
         x: bg_x, y: bg_y, w: bg_w, h: bg_h, corners: bg_corners,
         radius: bg_radius, nonuniform: bg_nonuniform, clipped: true)
 
+# Paint a box's resolved CSS gradient layer list. `box_color` is the colour
+# under the layers (0 = none, e.g. over a finished glass surface) and
+# `clip_radii` the "tl,tr,br,bl" of the rounded clip, "" for a square box.
+fn _engine2d_draw_ir_paint_gradient_layers(engine: Engine2D, style: [DrawIrStyleProp], x: i32, y: i32, bg: Engine2dDrawIrBgClipRect, box_color: u32, clip_radii: text) -> Engine2D:
+    var eng = engine
+    val layer_clip_radii = clip_radii
+    # A CSS gradient layer list resolved by the producer
+    # (`_html_draw_ir_gradient_layer_props`): the painting area, then per
+    # layer an ellipse (R) or a gradient line (L), Q10 px relative to this
+    # command's origin and device-scaled with it. The box colour paints
+    # first, then the layers bottom-up (the first listed is on top), each
+    # through the shared Engine2D evaluators and `draw_image_blend`.
+    val layer_geom = _engine2d_draw_ir_style_value(style, "background-gradient-layer-geometry")
+    val layer_stops = _engine2d_draw_ir_style_value(style, "background-gradient-layer-stops").split(";")
+    val lox = (x as i64) * 1024
+    val loy = (y as i64) * 1024
+    val pax = x + (_engine2d_draw_ir_nth_int(layer_geom, 0, 0) / 1024) as i32
+    val pay = y + (_engine2d_draw_ir_nth_int(layer_geom, 1, 0) / 1024) as i32
+    val paw = (_engine2d_draw_ir_nth_int(layer_geom, 2, 0) / 1024) as i32
+    val pah = (_engine2d_draw_ir_nth_int(layer_geom, 3, 0) / 1024) as i32
+    # Rounded clip: the painting area with the clip box radii, [] = square.
+    var shape: [i32] = []
+    if layer_clip_radii != "":
+        shape = [pax, pay, paw, pah,
+            _engine2d_draw_ir_nth_int(layer_clip_radii, 0, 0) as i32,
+            _engine2d_draw_ir_nth_int(layer_clip_radii, 1, 0) as i32,
+            _engine2d_draw_ir_nth_int(layer_clip_radii, 2, 0) as i32,
+            _engine2d_draw_ir_nth_int(layer_clip_radii, 3, 0) as i32]
+    # Rounded: the colour and every layer build ONE image of the clip
+    # rect (rx, ry, rw, rh) whose alpha takes the corner coverage once
+    # (the raster's `fb_gradient_layers_round_clip`); Chrome clips the
+    # whole background once.
+    val rx = if pax > 0: pax else: 0
+    val ry = if pay > 0: pay else: 0
+    val rx1 = if pax + paw > eng.w: eng.w else: pax + paw
+    val ry1 = if pay + pah > eng.h: eng.h else: pay + pah
+    val rw = if rx1 > rx: rx1 - rx else: 0
+    val rh = if ry1 > ry: ry1 - ry else: 0
+    val rounded = shape.len() == 8
+    val base_color = if _engine2d_draw_ir_has_visible_alpha(box_color): box_color else: 0u32
+    var acc: [u32] = [base_color; if rounded: rw * rh else: 0]
+    var layer_buf: [u32] = []
+    if not rounded and _engine2d_draw_ir_has_visible_alpha(box_color):
+        eng.draw_rect_filled(bg.x, bg.y, bg.w, bg.h, box_color)
+    val layer_tiles = _engine2d_draw_ir_style_value(style, "background-gradient-layer-tiles")
+    val layer_repeat = _engine2d_draw_ir_style_value(style, "background-gradient-layer-repeat").split(",")
+    var li: i32 = layer_stops.len() as i32 - 1
+    # cpu-lane-loop-ok: one box's own gradient layer list, bottom layer first; bound is that list
+    while li >= 0:
+        val fields = layer_stops[li].split(":")
+        layer_buf = [0u32; if rounded: rw * rh else: 0]
+        if fields.len() == 3:
+            val stop_n = fields[1].split(",").len()
+            var lcolors: [u32] = []
+            var lpositions: [i32] = []
+            var k: i32 = 0
+            # cpu-lane-loop-ok: one layer's stops; bound is its stop count
+            while k < stop_n:
+                lcolors.push(_engine2d_draw_ir_nth_int(fields[1], k, 0) as u32)
+                lpositions.push(_engine2d_draw_ir_nth_int(fields[2], k, 0) as i32)
+                k = k + 1
+            val g0 = _engine2d_draw_ir_nth_int(layer_geom, 4 + 4 * li, 0)
+            val g1 = _engine2d_draw_ir_nth_int(layer_geom, 5 + 4 * li, 0)
+            val g2 = _engine2d_draw_ir_nth_int(layer_geom, 6 + 4 * li, 0)
+            val g3 = _engine2d_draw_ir_nth_int(layer_geom, 7 + 4 * li, 0)
+            if layer_tiles != "":
+                # A tiled layer (`background-gradient-layer-tiles`): the
+                # gradient is painted once per tile over that tile's
+                # pixel span (`gradient_tile_spans`, the raster's grid),
+                # moved to the tile origin. Each tile takes the same
+                # Engine2D gradient call as an untiled layer, so the
+                # Vulkan device evaluates it or declines to the host.
+                val tx = lox + _engine2d_draw_ir_nth_int(layer_tiles, 4 * li, 0)
+                val ty = loy + _engine2d_draw_ir_nth_int(layer_tiles, 1 + 4 * li, 0)
+                val tw = _engine2d_draw_ir_nth_int(layer_tiles, 2 + 4 * li, 0)
+                val th = _engine2d_draw_ir_nth_int(layer_tiles, 3 + 4 * li, 0)
+                val rflags = if li < layer_repeat.len(): layer_repeat[li] else: "11"
+                val cx0 = if pax < 0: 0 else: pax
+                val cy0 = if pay < 0: 0 else: pay
+                val cx1 = if pax + paw > eng.w: eng.w else: pax + paw
+                val cy1 = if pay + pah > eng.h: eng.h else: pay + pah
+                val xs = gradient_tile_spans(cx0, cx1 - cx0, tx, tw, rflags.starts_with("1"))
+                # bug=pin_ends_with_i64_bool_arg_2026-11-21: frozen Phase 2 types ends_with as i64; branch instead of passing it as a bool.
+                var repeat_y = false
+                if rflags.ends_with("1"):
+                    repeat_y = true
+                val ys = gradient_tile_spans(cy0, cy1 - cy0, ty, th, repeat_y)
+                var yi = 0
+                # cpu-lane-loop-ok: one Engine2D gradient call per tile row of one layer; bound is the painted area over the tile size
+                while yi < ys.len():
+                    var xi = 0
+                    # cpu-lane-loop-ok: one Engine2D gradient call per tile of one row; bound is the painted width over the tile size
+                    while xi < xs.len():
+                        val dx = xs[xi + 2] * tw
+                        val dy = ys[yi + 2] * th
+                        val sx = xs[xi] as i32
+                        val sy = ys[yi] as i32
+                        val sw = (xs[xi + 1] - xs[xi]) as i32
+                        val sh = (ys[yi + 1] - ys[yi]) as i32
+                        if fields[0] == "R":
+                            if rounded:
+                                layer_buf = _engine2d_draw_ir_gradient_layer_into(layer_buf, rx, ry, rw, rh, true, sx, sy, sw, sh, lox + g0 + dx, loy + g1 + dy, g2, g3, lcolors, lpositions)
+                            else:
+                                eng = _engine2d_draw_ir_gradient_layer(eng, true, sx, sy, sw, sh, lox + g0 + dx, loy + g1 + dy, g2, g3, lcolors, lpositions)
+                        else:
+                            if rounded:
+                                layer_buf = _engine2d_draw_ir_gradient_layer_into(layer_buf, rx, ry, rw, rh, false, sx, sy, sw, sh, lox + g0 + dx, loy + g1 + dy, lox + g2 + dx, loy + g3 + dy, lcolors, lpositions)
+                            else:
+                                eng = _engine2d_draw_ir_gradient_layer(eng, false, sx, sy, sw, sh, lox + g0 + dx, loy + g1 + dy, lox + g2 + dx, loy + g3 + dy, lcolors, lpositions)
+                        xi = xi + 3
+                    yi = yi + 3
+            elif fields[0] == "R":
+                if rounded:
+                    layer_buf = _engine2d_draw_ir_gradient_layer_into(layer_buf, rx, ry, rw, rh, true, pax, pay, paw, pah, lox + g0, loy + g1, g2, g3, lcolors, lpositions)
+                else:
+                    eng = _engine2d_draw_ir_gradient_layer(eng, true, pax, pay, paw, pah, lox + g0, loy + g1, g2, g3, lcolors, lpositions)
+            else:
+                if rounded:
+                    layer_buf = _engine2d_draw_ir_gradient_layer_into(layer_buf, rx, ry, rw, rh, false, pax, pay, paw, pah, lox + g0, loy + g1, lox + g2, loy + g3, lcolors, lpositions)
+                else:
+                    eng = _engine2d_draw_ir_gradient_layer(eng, false, pax, pay, paw, pah, lox + g0, loy + g1, lox + g2, loy + g3, lcolors, lpositions)
+        if rounded:
+            acc = gradient_layer_stack_over(acc, layer_buf)
+        li = li - 1
+    if rounded and rw > 0 and rh > 0:
+        eng.draw_image_blend(rx, ry, rw, rh, gradient_pixels_round_clip(acc, rx, ry, rw, rh, shape))
+    eng
+
+# True when the glass kernel's own two-stop vertical gradient is exactly the
+# box's background image. Another angle, stop list or layer count paints as a
+# gradient layer list over the glass instead.
+fn _engine2d_draw_ir_glass_kernel_gradient(style: [DrawIrStyleProp]) -> bool:
+    if not _engine2d_draw_ir_style_value(style, "background-image").starts_with("linear-gradient("):
+        return false
+    if _engine2d_draw_ir_style_value(style, "background-gradient-layer-geometry") == "":
+        return true
+    val stops = _engine2d_draw_ir_style_value(style, "background-gradient-stops")
+    (_engine2d_draw_ir_gradient_stop_count(style) == 2 and
+        _engine2d_draw_ir_nth_int(
+            _engine2d_draw_ir_style_value(style, "background-gradient-angle-deg"), 0, 180) == 180 and
+        _engine2d_draw_ir_nth_int(stops, 2, -1) == 0 and
+        _engine2d_draw_ir_nth_int(stops, 3, -1) == 1000)
+
 # Render a single HTML/CSS box honestly instead of collapsing it to one flat
 # fill: box-shadow first (behind), then background (linear-gradient beats a solid
 # fill; a corner radius routes the solid fill to a rounded rect), then per-side
@@ -1371,8 +1539,11 @@ fn _engine2d_draw_ir_render_box(engine: Engine2D, command: DrawIrCommand, x: i32
     # the fill (padding-box / content-box) or the fill is translucent, read
     # the border-box rect before and after the shadows and restore what was
     # under the box.
+    # A glass material samples what is under the box, so its own shadow must
+    # not be there even when the command carries the opaque fallback colour.
     val knockout = (
-        (bg.clipped or ((command.color >> 24) & 0xFFu32) != 0xFFu32) and
+        (bg.clipped or ((command.color >> 24) & 0xFFu32) != 0xFFu32 or
+            _engine2d_draw_ir_style_value(style, "wm-material-request") != "") and
         engine2d_draw_ir_has_outer_shadow(
             typed_shadows.layers, shadow_admitted, style, x, y, w, h,
             fb_w, fb_h)
@@ -1473,6 +1644,14 @@ fn _engine2d_draw_ir_render_box(engine: Engine2D, command: DrawIrCommand, x: i32
             eng, command, x, y, w, h, radius, fb_w, fb_h)
     eng = glass.engine
     if glass.composited:
+        # Sheen / glare: gradient layers over the tinted glass, clipped to the
+        # same rounded shape, under the inset shadows and the border.
+        if (_engine2d_draw_ir_style_value(style, "background-gradient-layer-geometry") != "" and
+            not _engine2d_draw_ir_glass_kernel_gradient(style)):
+            val own_radii = _engine2d_draw_ir_style_value(style, "background-gradient-layer-clip-radii")
+            val sheen_radii = if own_radii != "" or radius <= 0: own_radii else: "{radius},{radius},{radius},{radius}"
+            eng = _engine2d_draw_ir_paint_gradient_layers(
+                eng, style, x, y, bg, 0u32, sheen_radii)
         if shadow_admitted:
             eng = engine2d_draw_ir_render_typed_inset_shadows(
                 eng, typed_shadows.layers, x, y, w, h, effective_corners, style)
@@ -1493,126 +1672,8 @@ fn _engine2d_draw_ir_render_box(engine: Engine2D, command: DrawIrCommand, x: i32
         eng = engine2d_draw_ir_render_typed_background(
             eng, command, bg.x, bg.y, bg.w, bg.h, bg.corners)
     elif layered:
-        # A CSS gradient layer list resolved by the producer
-        # (`_html_draw_ir_gradient_layer_props`): the painting area, then per
-        # layer an ellipse (R) or a gradient line (L), Q10 px relative to this
-        # command's origin and device-scaled with it. The box colour paints
-        # first, then the layers bottom-up (the first listed is on top), each
-        # through the shared Engine2D evaluators and `draw_image_blend`.
-        val layer_geom = _engine2d_draw_ir_style_value(style, "background-gradient-layer-geometry")
-        val layer_stops = _engine2d_draw_ir_style_value(style, "background-gradient-layer-stops").split(";")
-        val lox = (x as i64) * 1024
-        val loy = (y as i64) * 1024
-        val pax = x + (_engine2d_draw_ir_nth_int(layer_geom, 0, 0) / 1024) as i32
-        val pay = y + (_engine2d_draw_ir_nth_int(layer_geom, 1, 0) / 1024) as i32
-        val paw = (_engine2d_draw_ir_nth_int(layer_geom, 2, 0) / 1024) as i32
-        val pah = (_engine2d_draw_ir_nth_int(layer_geom, 3, 0) / 1024) as i32
-        # Rounded clip: the painting area with the clip box radii, [] = square.
-        var shape: [i32] = []
-        if layer_clip_radii != "":
-            shape = [pax, pay, paw, pah,
-                _engine2d_draw_ir_nth_int(layer_clip_radii, 0, 0) as i32,
-                _engine2d_draw_ir_nth_int(layer_clip_radii, 1, 0) as i32,
-                _engine2d_draw_ir_nth_int(layer_clip_radii, 2, 0) as i32,
-                _engine2d_draw_ir_nth_int(layer_clip_radii, 3, 0) as i32]
-        # Rounded: the colour and every layer build ONE image of the clip
-        # rect (rx, ry, rw, rh) whose alpha takes the corner coverage once
-        # (the raster's `fb_gradient_layers_round_clip`); Chrome clips the
-        # whole background once.
-        val rx = if pax > 0: pax else: 0
-        val ry = if pay > 0: pay else: 0
-        val rx1 = if pax + paw > eng.w: eng.w else: pax + paw
-        val ry1 = if pay + pah > eng.h: eng.h else: pay + pah
-        val rw = if rx1 > rx: rx1 - rx else: 0
-        val rh = if ry1 > ry: ry1 - ry else: 0
-        val rounded = shape.len() == 8
-        val base_color = if _engine2d_draw_ir_has_visible_alpha(command.color): command.color else: 0u32
-        var acc: [u32] = [base_color; if rounded: rw * rh else: 0]
-        var layer_buf: [u32] = []
-        if not rounded and _engine2d_draw_ir_has_visible_alpha(command.color):
-            eng.draw_rect_filled(bg.x, bg.y, bg.w, bg.h, command.color)
-        val layer_tiles = _engine2d_draw_ir_style_value(style, "background-gradient-layer-tiles")
-        val layer_repeat = _engine2d_draw_ir_style_value(style, "background-gradient-layer-repeat").split(",")
-        var li: i32 = layer_stops.len() as i32 - 1
-        # cpu-lane-loop-ok: one box's own gradient layer list, bottom layer first; bound is that list
-        while li >= 0:
-            val fields = layer_stops[li].split(":")
-            layer_buf = [0u32; if rounded: rw * rh else: 0]
-            if fields.len() == 3:
-                val stop_n = fields[1].split(",").len()
-                var lcolors: [u32] = []
-                var lpositions: [i32] = []
-                var k: i32 = 0
-                # cpu-lane-loop-ok: one layer's stops; bound is its stop count
-                while k < stop_n:
-                    lcolors.push(_engine2d_draw_ir_nth_int(fields[1], k, 0) as u32)
-                    lpositions.push(_engine2d_draw_ir_nth_int(fields[2], k, 0) as i32)
-                    k = k + 1
-                val g0 = _engine2d_draw_ir_nth_int(layer_geom, 4 + 4 * li, 0)
-                val g1 = _engine2d_draw_ir_nth_int(layer_geom, 5 + 4 * li, 0)
-                val g2 = _engine2d_draw_ir_nth_int(layer_geom, 6 + 4 * li, 0)
-                val g3 = _engine2d_draw_ir_nth_int(layer_geom, 7 + 4 * li, 0)
-                if layer_tiles != "":
-                    # A tiled layer (`background-gradient-layer-tiles`): the
-                    # gradient is painted once per tile over that tile's
-                    # pixel span (`gradient_tile_spans`, the raster's grid),
-                    # moved to the tile origin. Each tile takes the same
-                    # Engine2D gradient call as an untiled layer, so the
-                    # Vulkan device evaluates it or declines to the host.
-                    val tx = lox + _engine2d_draw_ir_nth_int(layer_tiles, 4 * li, 0)
-                    val ty = loy + _engine2d_draw_ir_nth_int(layer_tiles, 1 + 4 * li, 0)
-                    val tw = _engine2d_draw_ir_nth_int(layer_tiles, 2 + 4 * li, 0)
-                    val th = _engine2d_draw_ir_nth_int(layer_tiles, 3 + 4 * li, 0)
-                    val rflags = if li < layer_repeat.len(): layer_repeat[li] else: "11"
-                    val cx0 = if pax < 0: 0 else: pax
-                    val cy0 = if pay < 0: 0 else: pay
-                    val cx1 = if pax + paw > eng.w: eng.w else: pax + paw
-                    val cy1 = if pay + pah > eng.h: eng.h else: pay + pah
-                    val xs = gradient_tile_spans(cx0, cx1 - cx0, tx, tw, rflags.starts_with("1"))
-                    # bug=pin_ends_with_i64_bool_arg_2026-11-21: frozen Phase 2 types ends_with as i64; branch instead of passing it as a bool.
-                    var repeat_y = false
-                    if rflags.ends_with("1"):
-                        repeat_y = true
-                    val ys = gradient_tile_spans(cy0, cy1 - cy0, ty, th, repeat_y)
-                    var yi = 0
-                    # cpu-lane-loop-ok: one Engine2D gradient call per tile row of one layer; bound is the painted area over the tile size
-                    while yi < ys.len():
-                        var xi = 0
-                        # cpu-lane-loop-ok: one Engine2D gradient call per tile of one row; bound is the painted width over the tile size
-                        while xi < xs.len():
-                            val dx = xs[xi + 2] * tw
-                            val dy = ys[yi + 2] * th
-                            val sx = xs[xi] as i32
-                            val sy = ys[yi] as i32
-                            val sw = (xs[xi + 1] - xs[xi]) as i32
-                            val sh = (ys[yi + 1] - ys[yi]) as i32
-                            if fields[0] == "R":
-                                if rounded:
-                                    layer_buf = _engine2d_draw_ir_gradient_layer_into(layer_buf, rx, ry, rw, rh, true, sx, sy, sw, sh, lox + g0 + dx, loy + g1 + dy, g2, g3, lcolors, lpositions)
-                                else:
-                                    eng = _engine2d_draw_ir_gradient_layer(eng, true, sx, sy, sw, sh, lox + g0 + dx, loy + g1 + dy, g2, g3, lcolors, lpositions)
-                            else:
-                                if rounded:
-                                    layer_buf = _engine2d_draw_ir_gradient_layer_into(layer_buf, rx, ry, rw, rh, false, sx, sy, sw, sh, lox + g0 + dx, loy + g1 + dy, lox + g2 + dx, loy + g3 + dy, lcolors, lpositions)
-                                else:
-                                    eng = _engine2d_draw_ir_gradient_layer(eng, false, sx, sy, sw, sh, lox + g0 + dx, loy + g1 + dy, lox + g2 + dx, loy + g3 + dy, lcolors, lpositions)
-                            xi = xi + 3
-                        yi = yi + 3
-                elif fields[0] == "R":
-                    if rounded:
-                        layer_buf = _engine2d_draw_ir_gradient_layer_into(layer_buf, rx, ry, rw, rh, true, pax, pay, paw, pah, lox + g0, loy + g1, g2, g3, lcolors, lpositions)
-                    else:
-                        eng = _engine2d_draw_ir_gradient_layer(eng, true, pax, pay, paw, pah, lox + g0, loy + g1, g2, g3, lcolors, lpositions)
-                else:
-                    if rounded:
-                        layer_buf = _engine2d_draw_ir_gradient_layer_into(layer_buf, rx, ry, rw, rh, false, pax, pay, paw, pah, lox + g0, loy + g1, lox + g2, loy + g3, lcolors, lpositions)
-                    else:
-                        eng = _engine2d_draw_ir_gradient_layer(eng, false, pax, pay, paw, pah, lox + g0, loy + g1, lox + g2, loy + g3, lcolors, lpositions)
-            if rounded:
-                acc = gradient_layer_stack_over(acc, layer_buf)
-            li = li - 1
-        if rounded and rw > 0 and rh > 0:
-            eng.draw_image_blend(rx, ry, rw, rh, gradient_pixels_round_clip(acc, rx, ry, rw, rh, shape))
+        eng = _engine2d_draw_ir_paint_gradient_layers(
+            eng, style, x, y, bg, command.color, layer_clip_radii)
     elif _engine2d_draw_ir_gradient_stop_count(style) >= 2 and bg.radius <= 0:
         # GAP-2: an N-stop/angled/radial gradient was parsed at CSS-apply
         # time (simple_web_html_layout_renderer_decl_apply.spl) and threaded
@@ -4173,12 +4234,11 @@ fn _engine2d_draw_ir_parent_material_padding(batch: DrawIrBatch) -> i32:
                     "backdrop-filter-realized-blur-radius-px"), 0, 0) as i32
             if blur < 0:
                 blur = 0
-            # Material producers currently realize at 4px. Cap hostile input
-            # so a malformed style cannot force an unbounded parent snapshot.
-            if blur > 64:
-                blur = 64
-            if blur > padding:
-                padding = blur
+            # `glass_blur_reach_px` is bounded, so a malformed style cannot
+            # force an unbounded parent snapshot.
+            val reach = glass_blur_reach_px(blur as i64) as i32
+            if reach > padding:
+                padding = reach
     padding
 
 # Render one batch onto `engine`, honoring a real embedded render target when

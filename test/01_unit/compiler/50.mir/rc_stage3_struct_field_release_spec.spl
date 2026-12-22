@@ -1,0 +1,736 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl
+# @cover src/compiler/50.mir/array_move/rc_retain_v1.spl
+# @tag: unit, compiler, mir, memory
+"""
+# Stage-3 RC: a value read out of a freed struct stays alive
+
+Under `SIMPLE_NATIVE_TEXT_RC=3` a dead value struct releases the counts of its
+fields. A read of a `text` or array field takes its own count; a read of a
+`text?`, `Result` or enum field does not, so releasing that field freed the
+value the reader still held (bug
+rc3_struct_field_release_use_after_free_2026-12-22). A function whose only
+heap values are such words also stored them into a global without a count.
+
+Each example lowers source with the pure-Simple front end and runs the finished
+MIR on a small reference-count model of the C runtime: a text, array or enum box
+is a root with a count or an unrooted allocation, a struct block is freed by
+`rt_free`. Any use of a dead object is an error.
+"""
+
+use std.spec.*
+use std.env.variables.{env_get, env_set}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir_data.*
+use compiler.mir.mir_instructions.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+
+
+val SRC: text = """
+struct Opt:
+    note: text?
+    n: i64
+
+struct Arr:
+    items: [text]
+    n: i64
+
+struct OArr:
+    items: [text?]
+    n: i64
+
+enum Kind:
+    Word(w: text)
+    Nothing
+
+struct Ek:
+    kind: Kind
+    n: i64
+
+struct KArr:
+    items: [Kind]
+    n: i64
+
+struct Res:
+    r: Result<text, text>
+    n: i64
+
+struct Tup:
+    t: (text, i64)
+    n: i64
+
+struct Named:
+    name: text
+    n: i64
+
+struct Outer:
+    inner: Opt
+    n: i64
+
+struct OuterN:
+    inner: Named
+    n: i64
+
+struct OS:
+    inner: Named?
+    n: i64
+
+var G: text? = None
+var GK: Kind = Kind.Nothing
+
+impl Opt:
+    fn get(self) -> text?:
+        self.note
+
+    me take() -> text?:
+        self.note
+
+impl Named:
+    fn get(self) -> text:
+        self.name
+
+fn mo(k: text) -> Opt:
+    Opt(note: k + "z", n: 1)
+fn mos(k: text) -> Opt:
+    Opt(note: Some(k + "z"), n: 1)
+fn me_(k: text) -> Ek:
+    Ek(kind: Kind.Word(k + "z"), n: 1)
+fn mr(k: text) -> Res:
+    Res(r: Ok(k + "z"), n: 1)
+fn mt(k: text) -> Tup:
+    Tup(t: (k + "z", 1), n: 1)
+fn mn(k: text) -> Named:
+    Named(name: k + "z", n: 1)
+fn mou(k: text) -> Outer:
+    Outer(inner: Opt(note: k + "z", n: 1), n: 1)
+fn moun(k: text) -> OuterN:
+    OuterN(inner: Named(name: k + "z", n: 1), n: 1)
+fn mosn(k: text) -> OS:
+    OS(inner: Named(name: k + "z", n: 1), n: 1)
+
+fn opt_of(x: Opt) -> text?:
+    x.note
+fn opt_n(x: Opt) -> i64:
+    x.n
+fn opt_calls(x: Opt) -> text?:
+    val l = opt_n(x)
+    x.note
+fn opt_ifval(x: Opt) -> text:
+    if val t = x.note:
+        return t
+    "none"
+fn kind_of(x: Ek) -> Kind:
+    x.kind
+fn kind_pat(x: Ek) -> text:
+    match x.kind:
+        case Word(w): w
+        case Nothing: "n"
+fn res_of(x: Res) -> Result<text, text>:
+    x.r
+fn inner_note(x: Outer) -> text?:
+    x.inner.note
+fn stash(v: text?) -> i64:
+    G = v
+    1
+fn stash_of(x: Opt) -> i64:
+    G = x.note
+    1
+fn wrap(v: text?) -> Opt:
+    Opt(note: v, n: 2)
+
+fn t_opt_let(k: text) -> text?:
+    val m = mo(k)
+    m.note
+fn t_opts_let(k: text) -> text?:
+    val m = mos(k)
+    m.note
+fn t_opt_early(k: text) -> text?:
+    val m = mo(k)
+    if m.n > 0:
+        return m.note
+    None
+fn t_opt_bound(k: text) -> text?:
+    val m = mo(k)
+    val r = m.note
+    r
+fn t_opt_block(k: text) -> text:
+    var r: text? = None
+    if k.len() > 0:
+        val m = mo(k)
+        r = m.note
+    r ?? "none"
+fn t_opt_coalesce(k: text) -> text:
+    val m = mo(k)
+    m.note ?? "none"
+fn t_opt_ifval(k: text) -> text:
+    val m = mo(k)
+    if val t = m.note:
+        return t
+    "none"
+fn t_opts_ifval(k: text) -> text:
+    val m = mos(k)
+    if val t = m.note:
+        return t
+    "none"
+fn t_opt_match(k: text) -> text:
+    val m = mos(k)
+    match m.note:
+        case Some(t): t
+        case None: "none"
+fn t_opt_lit(k: text) -> text?:
+    val m = Opt(note: k + "z", n: 1)
+    m.note
+fn t_opt_stash(k: text) -> i64:
+    val m = mo(k)
+    stash(m.note)
+fn t_opt_push(k: text) -> [text?]:
+    var out: [text?] = []
+    val m = mo(k)
+    out.push(m.note)
+    out
+fn t_opt_rewrap(k: text) -> Opt:
+    val m = mo(k)
+    Opt(note: m.note, n: 3)
+fn t_opt_wrapcall(k: text) -> Opt:
+    val m = mo(k)
+    wrap(m.note)
+fn t_opt_arg(k: text) -> text?:
+    opt_of(mo(k))
+fn t_opt_arg_calls(k: text) -> text?:
+    opt_calls(mo(k))
+fn t_opt_arg_ifval(k: text) -> text:
+    opt_ifval(mos(k))
+fn t_opt_arg_stash(k: text) -> i64:
+    stash_of(mo(k))
+fn t_opt_arglit(k: text) -> text?:
+    opt_of(Opt(note: k + "z", n: 1))
+fn t_opt_lent(k: text) -> text?:
+    val m = mo(k)
+    val l = opt_n(m)
+    m.note
+fn t_opt_method(k: text) -> text?:
+    val m = mo(k)
+    m.get()
+fn t_opt_me(k: text) -> text?:
+    var m = mo(k)
+    m.take()
+fn t_opt_method_tmp(k: text) -> text?:
+    mo(k).get()
+fn t_opt_tmpfield(k: text) -> text?:
+    mo(k).note
+fn t_opt_loop(k: text) -> text?:
+    var r: text? = None
+    var i = 0
+    while i < 2:
+        val m = mo(k)
+        r = m.note
+        i = i + 1
+        if i == 1:
+            continue
+    r
+fn t_kind_let(k: text) -> Kind:
+    val m = me_(k)
+    m.kind
+fn t_kind_pat(k: text) -> text:
+    val m = me_(k)
+    match m.kind:
+        case Word(w): w
+        case Nothing: "n"
+fn t_kind_arg(k: text) -> Kind:
+    kind_of(me_(k))
+fn t_kind_argpat(k: text) -> text:
+    kind_pat(me_(k))
+fn t_res_let(k: text) -> Result<text, text>:
+    val m = mr(k)
+    m.r
+fn t_res_arg(k: text) -> Result<text, text>:
+    res_of(mr(k))
+fn t_tup_let(k: text) -> text:
+    val m = mt(k)
+    m.t.0
+fn t_named_let(k: text) -> text:
+    val m = mn(k)
+    m.name
+fn t_named_opt(k: text) -> text?:
+    val m = mn(k)
+    m.name
+fn t_named_method(k: text) -> text:
+    val m = mn(k)
+    m.get()
+fn t_nest_let(k: text) -> text?:
+    val m = mou(k)
+    m.inner.note
+fn t_nest_arg(k: text) -> text?:
+    inner_note(mou(k))
+fn t_nestn_let(k: text) -> text:
+    val m = moun(k)
+    m.inner.name
+fn t_os_let(k: text) -> Named?:
+    val m = mosn(k)
+    m.inner
+
+fn mxa(k: text) -> Arr:
+    var xs: [text] = []
+    xs.push(k + "z")
+    Arr(items: xs, n: 1)
+fn mxo(k: text) -> OArr:
+    var xs: [text?] = []
+    xs.push(k + "z")
+    OArr(items: xs, n: 1)
+fn mxk(k: text) -> KArr:
+    var xs: [Kind] = []
+    xs.push(Kind.Word(k + "z"))
+    KArr(items: xs, n: 1)
+fn t_fa_let(k: text) -> [text]:
+    val m = mxa(k)
+    m.items
+fn t_fa_elem(k: text) -> text:
+    val m = mxa(k)
+    m.items[0]
+fn t_fa_elemopt(k: text) -> text?:
+    val m = mxa(k)
+    m.items[0]
+fn t_fa_for(k: text) -> text:
+    val m = mxa(k)
+    var r = ""
+    for it in m.items:
+        r = it
+    r
+fn t_fo_elem(k: text) -> text?:
+    val m = mxo(k)
+    m.items[0]
+fn t_fo_elem_bound(k: text) -> text?:
+    val m = mxo(k)
+    val a = m.items
+    a[0]
+fn t_fo_for(k: text) -> text?:
+    val m = mxo(k)
+    var r: text? = None
+    for it in m.items:
+        r = it
+    r
+fn t_fo_stash(k: text) -> i64:
+    val m = mxo(k)
+    stash(m.items[0])
+fn t_fk_elem(k: text) -> Kind:
+    val m = mxk(k)
+    m.items[0]
+fn t_fk_pat(k: text) -> text:
+    val m = mxk(k)
+    match m.items[0]:
+        case Word(w): w
+        case Nothing: "n"
+fn stash_t(v: text) -> i64:
+    G = v
+    1
+fn t_pl_stash(k: text) -> i64:
+    var xs: [text?] = []
+    xs.push(k + "z")
+    stash(xs[0])
+fn t_pl_stash_direct(k: text) -> i64:
+    var xs: [text?] = []
+    xs.push(k + "z")
+    G = xs[0]
+    1
+fn t_pl_stash_text(k: text) -> i64:
+    var xs: [text] = []
+    xs.push(k + "z")
+    stash(xs[0])
+fn t_pl_stash_t(k: text) -> i64:
+    var xs: [text] = []
+    xs.push(k + "z")
+    stash_t(xs[0])
+fn t_pl_stash_k(k: text) -> i64:
+    var xs: [Kind] = []
+    xs.push(Kind.Word(k + "z"))
+    stash_k(xs[0])
+fn stash_k(v: Kind) -> i64:
+    GK = v
+    1
+fn t_fn_stash(k: text) -> i64:
+    val m = mn(k)
+    stash_t(m.name)
+fn t_fn_stasho(k: text) -> i64:
+    val m = mn(k)
+    stash(m.name)
+fn t_fa_stash(k: text) -> i64:
+    val m = mxa(k)
+    stash_t(m.items[0])
+fn t_fa_stasho(k: text) -> i64:
+    val m = mxa(k)
+    stash(m.items[0])
+"""
+
+fn short_name(name: text) -> text:
+    val dot = name.rfind(".")
+    if dot >= 0: name.substring(dot + 1, name.len()) else: name
+
+fn fn_table(m: MirModule) -> Dict<text, MirFunction>:
+    var out: Dict<text, MirFunction> = {}
+    for f in m.functions.values():
+        out[short_name(f.name)] = f
+    out
+
+# Object k has the address 1000 * k; object 0 is unused. rc -1 = not a root.
+class Heap:
+    alive: [bool]
+    is_text: [bool]
+    rc: [i64]
+    fields: [[i64]]
+    err: text
+    g: i64
+
+fn fail_(h: Heap, what: text):
+    if h.err == "":
+        h.err = what
+
+fn bad_op(h: Heap, name: text) -> i64:
+    fail_(h, "unmodelled operator in {name}")
+    0
+
+fn new_obj(h: Heap, is_text: bool, fields: [i64]) -> i64:
+    h.alive.push(true)
+    h.is_text.push(is_text)
+    h.rc.push(-1)
+    h.fields.push(fields)
+    (h.alive.len() - 1) * 1000
+
+fn obj_of(h: Heap, v: i64, what: text) -> i64:
+    """Index of the live object at address `v`, or 0 for a scalar / literal."""
+    if v < 1000 or v % 1000 != 0:
+        return 0
+    val o = v / 1000
+    if o >= h.alive.len():
+        return 0
+    if not h.alive[o]:
+        fail_(h, "{what} of a dead object")
+        return 0
+    o
+
+fn op_value(op: MirOperand, reg: Dict<i64, i64>) -> i64:
+    match op.kind:
+        case Copy(l): reg.get(l.id) ?? 0
+        case Move(l): reg.get(l.id) ?? 0
+        case Const(v, _): const_value(v)
+        case _: 0
+
+fn const_value(v: MirConstValue) -> i64:
+    match v:
+        case Int(n): n
+        case Bool(b): if b: 1 else: 0
+        # A literal is interned: never a root, never freed.
+        case Str(_): 1
+        case _: 0
+
+fn callee_text(op: MirOperand) -> text:
+    match op.kind:
+        case Const(value, _):
+            match value:
+                case Str(n): n
+                case _: ""
+        case _: ""
+
+fn runtime_call(h: Heap, name: text, a: [i64]) -> i64:
+    val a0 = if a.len() > 0: a[0] else: 0
+    if name == "rt_rc_retain_value":
+        val o = obj_of(h, a0, "retain")
+        if o > 0 and h.rc[o] > 0:
+            h.rc[o] = h.rc[o] + 1
+        return 0
+    if name == "rt_rc_release_value":
+        val o = obj_of(h, a0, "release")
+        if o > 0 and h.rc[o] > 0:
+            h.rc[o] = h.rc[o] - 1
+            if h.rc[o] == 0:
+                h.alive[o] = false
+                for c in h.fields[o]:
+                    if c >= 1000 and c % 1000 == 0 and c / 1000 < h.rc.len() and h.rc[c / 1000] > 0:
+                        runtime_call(h, "rt_rc_release_value", [c])
+        return 0
+    if name == "rt_rc_share_fresh_value":
+        val o = obj_of(h, a0, "share")
+        if o > 0 and h.is_text[o] and h.rc[o] < 0:
+            h.rc[o] = 1
+        return 0
+    if name == "rt_string_free":
+        val o = obj_of(h, a0, "string free")
+        if o > 0 and h.rc[o] > 1:
+            h.rc[o] = h.rc[o] - 1
+        elif o > 0:
+            h.alive[o] = false
+        return 0
+    if name == "rt_free":
+        val o = obj_of(h, a0, "block free")
+        if o > 0:
+            h.alive[o] = false
+        return 0
+    if name == "rt_strcat_tagged" or name == "rt_string_new":
+        for v in a:
+            obj_of(h, v, name)
+        return new_obj(h, true, [])
+    if name == "rt_string_char_count" or name == "rt_string_len" or name == "rt_len":
+        obj_of(h, a0, name)
+        return 4
+    if name == "rt_object_unscoped" or name == "rt_object_release_ok":
+        return 1
+    if name == "rt_is_none":
+        return 0
+    if name == "rt_array_new" or name == "rt_enum_new" or name == "rt_tuple_new" or name == "rt_array_new_with_cap":
+        val e: [i64] = []
+        val o = new_obj(h, true, e)
+        if name == "rt_enum_new" and a.len() > 0:
+            val p = a[a.len() - 1]
+            obj_of(h, p, "enum payload")
+            h.fields[o / 1000] = [p, if a.len() > 2: a[1] else: 0, a[0]]
+        return o
+    if name == "rt_array_push":
+        val o = obj_of(h, a0, "push")
+        obj_of(h, a[1], "push value")
+        var fs = h.fields[o]
+        fs.push(a[1])
+        h.fields[o] = fs
+        return 0
+    if name == "rt_array_free":
+        val o = obj_of(h, a0, "array free")
+        if o > 0 and h.rc[o] > 1:
+            h.rc[o] = h.rc[o] - 1
+        elif o > 0:
+            h.alive[o] = false
+        return 0
+    if name == "rt_array_set":
+        val o = obj_of(h, a0, "array set")
+        obj_of(h, a[2], "set value")
+        var fs = h.fields[o]
+        fs[a[1]] = a[2]
+        h.fields[o] = fs
+        return 0
+    if name == "rt_array_get" or name == "rt_index_get":
+        val o = obj_of(h, a0, "array get")
+        return if o > 0 and a[1] < h.fields[o].len(): h.fields[o][a[1]] else: 0
+    if name == "rt_array_len":
+        val o = obj_of(h, a0, "array len")
+        return h.fields[o].len()
+    if name == "rt_enum_payload":
+        val o = obj_of(h, a0, "payload")
+        return if o > 0 and h.fields[o].len() > 0: h.fields[o][0] else: a0
+    if name == "rt_enum_check_variant" or name == "rt_enum_check_discriminant" or name == "rt_enum_discriminant":
+        val o = obj_of(h, a0, "variant")
+        val dv = if o > 0: h.fields[o][1] else: 0
+        if name == "rt_enum_discriminant":
+            return dv
+        return if dv == a[a.len() - 1]: 1 else: 0
+    if name == "rt_unwrap_or_self" or name == "rt_interp_cstr" or name == "rt_string_unscoped" or name == "rt_unwrap_or_trap":
+        obj_of(h, a0, name)
+        return a0
+    if name == "rt_is_some" or name == "rt_is_present":
+        return if a0 != 0: 1 else: 0
+    if name == "rt_enum_id":
+        val o = obj_of(h, a0, name)
+        return if o > 0 and h.fields[o].len() == 3: h.fields[o][2] else: -1
+    if name == "rt_strlen":
+        obj_of(h, a0, name)
+        return 4
+    if name == "rt_text_eq_any":
+        return 0
+    fail_(h, "unmodelled runtime call {name}")
+    0
+
+fn run_fn(h: Heap, fns: Dict<text, MirFunction>, name: text, args: [i64], depth: i64) -> i64:
+    if not fns.has(name) or depth > 8:
+        fail_(h, "no function {name}")
+        return 0
+    val f = fns[name]
+    var reg: Dict<i64, i64> = {}
+    for l in f.locals:
+        match l.kind:
+            case LocalKind.Arg(i): reg[l.id.id] = if i < args.len(): args[i] else: 0
+            case _: ()
+    # Stack slots, by the negative address `Alloc` hands out.
+    var slots: Dict<i64, i64> = {}
+    var index_of: Dict<i64, i64> = {}
+    var k = 0
+    for b in f.blocks:
+        index_of[b.id.id] = k
+        k = k + 1
+    var cur = index_of[f.entry_block.id]
+    var steps = 0
+    while h.err == "" and steps < 200:
+        steps = steps + 1
+        for inst in f.blocks[cur].instructions:
+            match inst.kind:
+                case Const(d, v, _): reg[d.id] = const_value(v)
+                case Copy(d, s): reg[d.id] = reg.get(s.id) ?? 0
+                case Move(d, s): reg[d.id] = reg.get(s.id) ?? 0
+                case Cast(d, o, _): reg[d.id] = op_value(o, reg)
+                case Bitcast(d, o, _): reg[d.id] = op_value(o, reg)
+                case BinOp(d, op, l, r):
+                    val x = op_value(l, reg)
+                    val y = op_value(r, reg)
+                    reg[d.id] = match op:
+                        case Add: x + y
+                        case Sub: x - y
+                        case BitAnd: x & y
+                        case BitOr: x | y
+                        case Mul: x * y
+                        case Lt: if x < y: 1 else: 0
+                        case Gt: if x > y: 1 else: 0
+                        case Le: if x <= y: 1 else: 0
+                        case Ge: if x >= y: 1 else: 0
+                        case Eq: if x == y: 1 else: 0
+                        case Ne: if x != y: 1 else: 0
+                        case _: bad_op(h, "{name}: {op}")
+                case Alloc(d, _): reg[d.id] = -1 - d.id
+                case Store(p, o): slots[op_value(p, reg)] = op_value(o, reg)
+                case Load(d, p): reg[d.id] = slots.get(op_value(p, reg)) ?? 0
+                case Aggregate(d, ak, ops):
+                    val is_arr = match ak:
+                        case Array(_): true
+                        case _: false
+                    var fields: [i64] = []
+                    for o in ops:
+                        val v = op_value(o, reg)
+                        obj_of(h, v, "struct store")
+                        fields.push(v)
+                    reg[d.id] = new_obj(h, is_arr, fields)
+                case GetField(d, base, i):
+                    val o = obj_of(h, op_value(base, reg), "field read")
+                    val v = if o > 0 and i < h.fields[o].len(): h.fields[o][i] else: 0
+                    reg[d.id] = v
+                case Call(dest, fo, call_args):
+                    val callee = callee_text(fo)
+                    var vals: [i64] = []
+                    for x in call_args:
+                        vals.push(op_value(x, reg))
+                    val res = if fo.call_origin == MirCallOrigin.Source: run_fn(h, fns, short_name(callee), vals, depth + 1) else: runtime_call(h, callee, vals)
+                    if val d = dest:
+                        reg[d.id] = res
+                case SetField(base, i, o):
+                    val so = obj_of(h, op_value(base, reg), "field write")
+                    val sv = op_value(o, reg)
+                    obj_of(h, sv, "field store")
+                    var fs = h.fields[so]
+                    if so > 0 and i < fs.len():
+                        fs[i] = sv
+                        h.fields[so] = fs
+                case StoreGlobal(_, o): h.g = op_value(o, reg)
+                case LoadGlobal(d, _): reg[d.id] = h.g
+                case Intrinsic(_, _, _): ()
+                case UnaryOp(d, _, o): reg[d.id] = if op_value(o, reg) == 0: 1 else: 0
+                case ResultMatchSemantic(_, _, _, _, _, _, _): ()
+                case DebugValue(_, _): ()
+                case Nop: ()
+                case _: fail_(h, "unmodelled instruction in {name}: {inst.kind}")
+        match f.blocks[cur].terminator:
+            case Goto(t): cur = index_of[t.id]
+            case If(c, a, b): cur = if op_value(c, reg) != 0: index_of[a.id] else: index_of[b.id]
+            case Ret(v):
+                if val x = v:
+                    return op_value(x, reg)
+                return 0
+            case Switch(v, cases, dflt):
+                val sv = op_value(v, reg)
+                var nx = dflt.id
+                for c in cases:
+                    if c.value == sv:
+                        nx = c.target.id
+                cur = index_of[nx]
+            case _: fail_(h, "unmodelled terminator in {name}")
+    fail_(h, "no return from {name}")
+    0
+
+struct RunReport:
+    err: text
+    live_texts: i64
+    live_blocks: i64
+
+fn run_case(fns: Dict<text, MirFunction>, name: text) -> RunReport:
+    """Run `name` with a rooted argument the caller still holds, then drop
+    the result as a stage-3 caller does."""
+    val h = Heap(alive: [true], is_text: [false], rc: [-1], fields: [[]], err: "", g: 0)
+    val arg = new_obj(h, true, [])
+    h.rc[1] = 1
+    val res = run_fn(h, fns, name, [arg], 0)
+    obj_of(h, h.g, "global use")
+    obj_of(h, res, "result use")
+    val _r = runtime_call(h, "rt_rc_release_value", [res])
+    if not h.alive[1] or h.rc[1] != 1:
+        fail_(h, "the caller's argument count changed")
+    var texts = 0
+    var blocks = 0
+    var i = 2
+    while i < h.alive.len():
+        if h.alive[i] and h.is_text[i]:
+            texts = texts + 1
+        if h.alive[i] and not h.is_text[i]:
+            blocks = blocks + 1
+        i = i + 1
+    RunReport(err: h.err, live_texts: texts, live_blocks: blocks)
+
+fn lower_rc3() -> Dict<text, MirFunction>:
+    val prev = env_get("SIMPLE_NATIVE_TEXT_RC") ?? ""
+    env_set("SIMPLE_NATIVE_TEXT_RC", "3")
+    var hl = HirLowering.with_filename("app/fields.spl")
+    val hir = hl.lower_module(parse_full_frontend(SRC, "app/fields.spl", "app.fields", Logger(level: 0)))
+    var mods: Dict<text, HirModule> = {}
+    mods["app.fields"] = hir
+    var ml = MirLowering.new(hir.symbols)
+    ml.free_returned_structs = true
+    ml.free_param_struct_copies = true
+    ml.prescan_module_struct_names(mods, "app.fields")
+    ml.prescan_literal_lend_closure_v1(mods)
+    val fns = fn_table(ml.lower_module(hir))
+    env_set("SIMPLE_NATIVE_TEXT_RC", prev)
+    fns
+
+val READ_OUT: [text] = ["t_opt_let", "t_opts_let", "t_opt_early", "t_opt_bound", "t_opt_block",
+    "t_opt_lit", "t_opt_push", "t_opt_rewrap", "t_opt_wrapcall", "t_opt_loop",
+    "t_kind_let", "t_res_let", "t_tup_let", "t_nest_let", "t_nestn_let",
+    "t_os_let", "t_fn_stash"]
+val PATTERN: [text] = ["t_opt_coalesce", "t_opt_ifval", "t_opts_ifval", "t_opt_match", "t_kind_pat",
+    "t_kind_argpat"]
+val LENT: [text] = ["t_opt_arg", "t_opt_arg_calls", "t_opt_arg_ifval", "t_opt_arg_stash", "t_opt_arglit",
+    "t_opt_lent", "t_opt_method", "t_opt_me", "t_opt_method_tmp", "t_opt_tmpfield",
+    "t_kind_arg", "t_res_arg", "t_named_method", "t_nest_arg"]
+val ARRAYS: [text] = ["t_fa_let", "t_fa_elem", "t_fa_elemopt", "t_fa_for", "t_fo_elem",
+    "t_fo_elem_bound", "t_fo_for", "t_fk_elem", "t_fk_pat", "t_fa_stash"]
+val GLOBAL: [text] = ["t_pl_stash", "t_pl_stash_direct", "t_pl_stash_text", "t_pl_stash_t", "t_pl_stash_k",
+    "t_fn_stasho", "t_fa_stasho", "t_opt_stash", "t_fo_stash"]
+val TEXT_FIELD: [text] = ["t_named_let", "t_named_opt"]
+
+var FNS: [Dict<text, MirFunction>] = []
+
+fn errors_of(names: [text]) -> text:
+    if FNS.len() == 0:
+        FNS.push(lower_rc3())
+    var out = ""
+    for name in names:
+        val r = run_case(FNS[0], name)
+        if r.err != "":
+            out = out + "{name}: {r.err}; "
+    out
+
+describe "stage 3 value read out of a freed struct":
+    it "survives when the field is optional, Result, enum, tuple or nested":
+        expect(errors_of(READ_OUT)).to_equal("")
+
+    it "survives a payload binding taken from the field":
+        expect(errors_of(PATTERN)).to_equal("")
+
+    it "survives when the struct is an argument temporary, lent, or a receiver":
+        expect(errors_of(LENT)).to_equal("")
+
+    it "survives as an element of the struct's array field":
+        expect(errors_of(ARRAYS)).to_equal("")
+
+    it "keeps its own count when a callee stores it into a global":
+        expect(errors_of(GLOBAL)).to_equal("")
+
+    it "still releases a text field and the block":
+        expect(errors_of(TEXT_FIELD)).to_equal("")
+        val r = run_case(FNS[0], "t_named_let")
+        expect("{r.live_texts} {r.live_blocks}").to_equal("0 0")

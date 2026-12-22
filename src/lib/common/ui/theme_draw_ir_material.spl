@@ -4,6 +4,7 @@
 # backdrop sampling, masks, blur, device handles and execution receipts.
 
 use common.ui.draw_ir.{DrawIrStyleProp, draw_ir_style_prop}
+use common.ui.glass_blur_limits.{GLASS_BLUR_REDUCTION_REASON, glass_blur_realized_px}
 use common.ui.theme_render_snapshot.{ThemeRenderSnapshot, ThemeShadowLayer}
 
 fn _theme_draw_ir_opaque(color: u32) -> u32:
@@ -55,10 +56,28 @@ fn _theme_draw_ir_inset_shadow_raw(shadows: [ThemeShadowLayer]) -> text:
             index = index + 1
     if out == "": "none" else: out
 
-fn _theme_draw_ir_max_cpu_blur(family_id: text) -> i32:
-    if family_id == "liquid" or family_id == "aqua":
-        return 32
-    4
+# Typed outer shadow layers in the schema Engine2D paints
+# (`engine2d_draw_ir_typed_box_shadows`), first layer on top as in CSS. Inset
+# layers stay in `box-shadow-inset` until the inset painter lands (RW-5). At
+# most _THEME_MAX_SHADOW_LAYERS, the decoder's own bound.
+val _THEME_MAX_SHADOW_LAYERS: i32 = 24
+
+fn _theme_draw_ir_outer_shadow_props(shadows: [ThemeShadowLayer]) -> [DrawIrStyleProp]:
+    var props: [DrawIrStyleProp] = []
+    var index = 0
+    for shadow in shadows:
+        if not shadow.inset and index < _THEME_MAX_SHADOW_LAYERS:
+            val prefix = "box-shadow-layer-{index}"
+            props.push(draw_ir_style_prop("{prefix}-kind", "outer"))
+            props.push(draw_ir_style_prop("{prefix}-offset-x", shadow.offset_x_px.to_string()))
+            props.push(draw_ir_style_prop("{prefix}-offset-y", shadow.offset_y_px.to_string()))
+            props.push(draw_ir_style_prop("{prefix}-blur-radius", shadow.blur_radius_px.to_string()))
+            props.push(draw_ir_style_prop("{prefix}-spread-radius", shadow.spread_radius_px.to_string()))
+            props.push(draw_ir_style_prop("{prefix}-color", shadow.rgba.to_string()))
+            index = index + 1
+    props.push(draw_ir_style_prop("box-shadow-layer-schema", "web-box-shadow-layers-v1"))
+    props.push(draw_ir_style_prop("box-shadow-layer-count", index.to_string()))
+    props
 
 fn theme_draw_ir_surface_fallback_color(snapshot: ThemeRenderSnapshot, active: bool, part: text) -> u32:
     val material = snapshot.material
@@ -131,13 +150,12 @@ fn theme_draw_ir_surface_style(snapshot: ThemeRenderSnapshot, active: bool, part
         draw_ir_style_prop("backdrop-filter-fallback-reason", if device_glass: "metal-device-dispatch-unavailable-at-execution" elif cpu_glass: "native-device-backdrop-path-pending" else: "cpu-raster-backdrop-sampling-unavailable")
     ]
     if glass_requested:
-        val max_blur = _theme_draw_ir_max_cpu_blur(snapshot.family_id)
-        val realized_blur = if material.backdrop_blur_px < max_blur: material.backdrop_blur_px else: max_blur
+        val realized_blur = glass_blur_realized_px(material.backdrop_blur_px as i64)
         style.push(draw_ir_style_prop("backdrop-filter-realized", "blur({realized_blur}px) saturate({material.backdrop_saturation_milli / 10}%)"))
         style.push(draw_ir_style_prop("backdrop-filter-realized-blur-radius-px", realized_blur.to_string()))
         style.push(draw_ir_style_prop("backdrop-filter-realized-saturation-milli", material.backdrop_saturation_milli.to_string()))
         if material.backdrop_blur_px > realized_blur:
-            style.push(draw_ir_style_prop("backdrop-filter-reduction-reason", "cpu-blur-radius-bounded-to-{max_blur}"))
+            style.push(draw_ir_style_prop("backdrop-filter-reduction-reason", GLASS_BLUR_REDUCTION_REASON))
     if has_gradient:
         style.push(draw_ir_style_prop("background-image-source-css", material.window_gradient_source_css))
     if gradient_realized:
@@ -149,7 +167,8 @@ fn theme_draw_ir_surface_style(snapshot: ThemeRenderSnapshot, active: bool, part
         style.push(draw_ir_style_prop("box-shadow", _theme_draw_ir_engine_shadow(shadows)))
         style.push(draw_ir_style_prop("box-shadow-raw", _theme_draw_ir_shadow_raw(shadows)))
         style.push(draw_ir_style_prop("box-shadow-inset", _theme_draw_ir_inset_shadow_raw(shadows)))
-        style.push(draw_ir_style_prop("box-shadow-layer-count", shadows.len().to_string()))
+        for prop in _theme_draw_ir_outer_shadow_props(shadows):
+            style.push(prop)
         style.push(draw_ir_style_prop("box-shadow-blur-radius", _theme_draw_ir_engine_shadow_blur(shadows).to_string()))
     else:
         style.push(draw_ir_style_prop("color", material.text_rgba.to_string()))

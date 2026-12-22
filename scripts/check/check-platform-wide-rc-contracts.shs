@@ -86,6 +86,22 @@ check_repo_contracts() {
     return 1
   }
 
+  _p3_block=$(awk '/^  linux-phase3-build:/{f=1;next} /^  [a-zA-Z0-9_-]+:/{if(f)exit} f{print}' "$_rc_yml")
+  if printf '%s\n' "$_p3_block" | grep -Fq -- '--runtime-path'; then
+    printf '%s\n' "$_p3_block" | grep -Fq -- '-p simple-compiler-backfill' || {
+      echo "FAIL — $_rc_yml linux-phase3-build passes --runtime-path without building simple-compiler-backfill" >&2
+      return 1
+    }
+    printf '%s\n' "$_p3_block" | grep -Fq 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang' || {
+      echo "FAIL — $_rc_yml linux-phase3-build missing clang linker pin for x86_64-unknown-linux-gnu" >&2
+      return 1
+    }
+    printf '%s\n' "$_p3_block" | grep -Fq 'CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: clang' || {
+      echo "FAIL — $_rc_yml linux-phase3-build missing clang linker pin for aarch64-unknown-linux-gnu" >&2
+      return 1
+    }
+  fi
+
   if [ "$RUN_SELFTESTS" -eq 1 ]; then
     sh "$_cr_root/scripts/release/cross-compile-platform-rc.shs" --selftest
     sh "$_cr_root/scripts/release/native-platform-rc.shs" --selftest
@@ -130,7 +146,8 @@ run_self_tests() {
     "$_st_tmp/bad/.github/workflows" "$_st_tmp/bad/scripts/release" \
     "$_st_tmp/badflag/.github/workflows" "$_st_tmp/badflag/scripts/release" \
     "$_st_tmp/badcdev/.github/workflows" "$_st_tmp/badcdev/scripts/release" \
-    "$_st_tmp/badcdev_shs/.github/workflows" "$_st_tmp/badcdev_shs/scripts/release"
+    "$_st_tmp/badcdev_shs/.github/workflows" "$_st_tmp/badcdev_shs/scripts/release" \
+    "$_st_tmp/badp3backfill/.github/workflows" "$_st_tmp/badp3backfill/scripts/release"
 
   cat > "$_st_tmp/good/.github/workflows/platform-wide-rc.yml" <<'EOF'
 on:
@@ -149,6 +166,14 @@ jobs:
           if [ "$FILE_WORKERS" != "auto" ]; then set -- "$@" --file-workers "$FILE_WORKERS"; fi
           if [ "$LIBRARY_UNITS" = "1" ]; then set -- "$@" --library-units; else set -- "$@" --no-library-units; fi
           gh workflow run platform-wide-tools-rc.yml -f "build_threads=2" -f "file_workers=auto" -f "library_units=0"
+  linux-phase3-build:
+    steps:
+      - env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: clang
+        run: |
+          cargo build --locked -j 4 --profile bootstrap --target x86_64-unknown-linux-gnu -p simple-compiler-backfill
+          sh scripts/release/cross-compile-platform-rc.shs --runtime-path src/compiler_rust/target/x86_64-unknown-linux-gnu/bootstrap
 EOF
   cat > "$_st_tmp/good/.github/workflows/platform-wide-tools-rc.yml" <<'EOF'
 on:
@@ -176,6 +201,7 @@ EOF
     cp "$_st_tmp/good/scripts/release/$_sf" "$_st_tmp/badflag/scripts/release/$_sf"
     cp "$_st_tmp/good/scripts/release/$_sf" "$_st_tmp/badcdev/scripts/release/$_sf"
     cp "$_st_tmp/good/scripts/release/$_sf" "$_st_tmp/badcdev_shs/scripts/release/$_sf"
+    cp "$_st_tmp/good/scripts/release/$_sf" "$_st_tmp/badp3backfill/scripts/release/$_sf"
   done
 
   cp "$_st_tmp/good/.github/workflows/platform-wide-tools-rc.yml" "$_st_tmp/bad/.github/workflows/platform-wide-tools-rc.yml"
@@ -191,6 +217,9 @@ EOF
   cp "$_st_tmp/good/.github/workflows/platform-wide-rc.yml" "$_st_tmp/badcdev_shs/.github/workflows/platform-wide-rc.yml"
   cp "$_st_tmp/good/.github/workflows/platform-wide-tools-rc.yml" "$_st_tmp/badcdev_shs/.github/workflows/platform-wide-tools-rc.yml"
   printf 'LIBRARY_UNITS_FLAG=""\n' > "$_st_tmp/badcdev_shs/scripts/release/cross-compile-platform-tools.shs"
+
+  cp "$_st_tmp/good/.github/workflows/platform-wide-tools-rc.yml" "$_st_tmp/badp3backfill/.github/workflows/platform-wide-tools-rc.yml"
+  grep -v -- '-p simple-compiler-backfill' "$_st_tmp/good/.github/workflows/platform-wide-rc.yml" > "$_st_tmp/badp3backfill/.github/workflows/platform-wide-rc.yml"
 
   RUN_SELFTESTS=0
   check_repo_contracts "$_st_tmp/good" >/dev/null || { echo "SELFTEST FAIL: good fixture failed" >&2; exit 1; }
@@ -210,7 +239,11 @@ EOF
     echo "SELFTEST FAIL: badcdev_shs fixture missing CARET_DEVHUB_TOOLS passed unexpectedly" >&2
     exit 1
   fi
-  echo "PASS — check-platform-wide-rc-contracts selftest (5 fixtures)"
+  if check_repo_contracts "$_st_tmp/badp3backfill" >/dev/null 2>&1; then
+    echo "SELFTEST FAIL: badp3backfill fixture missing simple-compiler-backfill build passed unexpectedly" >&2
+    exit 1
+  fi
+  echo "PASS — check-platform-wide-rc-contracts selftest (6 fixtures)"
 }
 
 case "${1:-}" in
