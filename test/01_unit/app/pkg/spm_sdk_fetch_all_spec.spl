@@ -4,7 +4,8 @@ use std.spec.*
 use app.pkg.sdk_install.{
     SdkFetchAllResultV1,
     SdkInstallRequestV1,
-    fetch_all_sdk_platforms_v1
+    fetch_all_sdk_platforms_v1,
+    sdk_replaces_host_sdk_reason_v1
 }
 use app.pkg.tools_gh.{compute_file_sha256, supported_tools_platforms, tools_tar_command}
 use app.pkg.tools_gh_cli.{run_pkg_tools_command}
@@ -185,3 +186,20 @@ describe "SDK download for every platform (--platform=all)":
         val msg = _fa_err(fetch_all_sdk_platforms_v1(_fa_request("build/test-tmp", empty, "none", "")))
         expect(msg).to_contain("publishes no release SDK")
         expect(msg).to_contain("linux-riscv64 (missing)")
+
+    it "does not let another platform's SDK replace the one this host runs":
+        dir_create_all("build/test-tmp")
+        val root = _fa_text(secure_temp_dir("build/test-tmp", "sdk-guard-"))
+        expect(sdk_replaces_host_sdk_reason_v1("windows-x86_64", "linux-x86_64", root)).to_equal("")
+        dir_create_all(root + "/bin")
+        file_write(root + "/bin/simple", "host compiler\n")
+        expect(sdk_replaces_host_sdk_reason_v1("linux-x86_64", "linux-x86_64", root)).to_equal("")
+        expect(sdk_replaces_host_sdk_reason_v1("windows-x86_64", "linux-x86_64", root)).to_contain("--install-dir")
+        # Both Windows ABIs run on one host.
+        expect(sdk_replaces_host_sdk_reason_v1("windows-x86_64-msvc", "windows-x86_64", root)).to_equal("")
+        # The SDK already there is for the requested platform: an update.
+        file_write(root + "/sdk-install.sdn", "schema: simple-sdk-install/1\nprofile: sdk\nrelease_tag: {FA_TAG}\n" +
+            "archive_sha256: {FA_ZERO_SHA}\nplatform: windows-x86_64\ncap_scv_local: embedded:x\n")
+        expect(sdk_replaces_host_sdk_reason_v1("windows-x86_64", "linux-x86_64", root)).to_equal("")
+        expect(sdk_replaces_host_sdk_reason_v1("darwin-arm64", "linux-x86_64", root)).to_contain("--install-dir")
+        dir_remove_all(root)

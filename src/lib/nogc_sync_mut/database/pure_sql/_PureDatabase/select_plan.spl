@@ -1,0 +1,689 @@
+# SELECT execution over the in-memory tables.
+#
+# Conditions are split at AND and each is applied as soon as the tables it
+# reads are joined. Equality on an indexed column looks rows up; an integer
+# primary key also answers ranges and ORDER BY without a scan or a sort;
+# equality joins probe an index of the joined table, built for the statement
+# when it has none.
+use std.database.sql.types.{DbValue, DbRow, DbError}
+use nogc_sync_mut.db.dbfs_engine.sql_parser.{SqlExprKind, SqlExpr, SqlSelect, SqlJoin, JoinKind, SqlOrderDir}
+use nogc_sync_mut.database.pure_sql._PureDatabase.cell_values.*
+use nogc_sync_mut.database.pure_sql._PureDatabase.table_store.*
+use nogc_sync_mut.database.pure_sql._PureDatabase.expression.*
+use nogc_sync_mut.database.pure_sql._PureDatabase.bitmap_filter.*
+
+# How the last SELECT read its first table, for query_with_evidence_v1.
+class _PureSelectRun:
+    plan: text
+    examined: i64
+    bitmap: _PureBitmapFilter?
+    columns: [text]
+
+fn _select_error(message: text) -> DbError:
+    DbError.QueryFailed(sql: "SELECT", message: message)
+
+# ── Table access ─────────────────────────────────────────────────────────
+
+# Rows of one table that may satisfy the conditions: explicit positions, or a
+# run [from, to) of its rows in key order (or of positions, when not `keyed`).
+class _PureAccess:
+    positions: [i32]
+    listed: bool
+    from: i32
+    to: i32
+    keyed: bool
+    plan: text
+
+fn _px_eq_constant(px: _Px, offset: i32) -> bool:
+    px.op == _PX_EQ and px.args[0].op == _PX_SLOT and px.args[0].slot >= offset and
+        px.args[1].op == _PX_CONST and px.affinity == _AFF_NONE
+
+# `constant = column` as `column = constant`, likewise for the order operators.
+fn _px_column_first(px: _Px) -> _Px:
+    if px.op < _PX_EQ or px.op > _PX_GE or px.args[0].op != _PX_CONST or px.args[1].op != _PX_SLOT:
+        return px
+    val op = if px.op == _PX_LT: _PX_GT
+        elif px.op == _PX_LE: _PX_GE
+        elif px.op == _PX_GT: _PX_LT
+        elif px.op == _PX_GE: _PX_LE
+        else: px.op
+    val flipped = _px_node(op, [px.args[1], px.args[0]])
+    flipped.affinity = px.right_affinity
+    flipped.right_affinity = px.affinity
+    flipped
+
+fn _table_access(table: _PureTable, conditions: [_Px]) -> _PureAccess:
+    val access = _PureAccess(positions: [], listed: false, from: 0, to: table.rows.len() as i32, keyed: false, plan: "pure-sql:table-scan:")
+    var columns: [i32] = []
+    var values: [DbValue] = []
+    for px in conditions:
+        if _px_eq_constant(px, 0) and not columns.contains(px.args[0].slot):
+            columns.push(px.args[0].slot)
+            values.push(px.args[1].value)
+    if columns.len() > 0:
+        if val Some(index) = _index_for(table, columns):
+            var cells: [DbValue] = []
+            for ci in index.columns:
+                var i: i32 = 0
+                while columns[i] != ci: i = i + 1
+                cells.push(values[i])
+            access.listed = true
+            access.positions = _index_rows(table, index, _constant_key(cells))
+            access.plan = if index.columns.len() == 1 and index.columns[0] == table.pk_ci: "pure-sql:primary-key:" else: "pure-sql:index:"
+            return access
+    for px in conditions:
+        if px.op == _PX_IN and px.args[0].op == _PX_SLOT and px.top_slot == px.args[0].slot:
+            if val Some(index) = _index_for(table, [px.args[0].slot]):
+                if index.columns.len() == 1:
+                    return _access_members(table, index, px, access)
+    if table.rowid_pk:
+        _access_key_range(table, conditions, access)
+    access
+
+fn _constant_key(cells: [DbValue]) -> text:
+    for cell in cells:
+        if cell.is_null():
+            return ""
+    _cells_key(cells)
+
+fn _access_members(table: _PureTable, index: _PureIndex, px: _Px, access: _PureAccess) -> _PureAccess:
+    var found: [i32] = []
+    var i: i32 = 1
+    while i < px.args.len() as i32:
+        if px.args[i].op != _PX_CONST:
+            return access
+        for pos in _index_rows(table, index, _constant_key([px.args[i].value])): found.push(pos)
+        i = i + 1
+    var distinct: [i32] = []
+    for pos in _sort_positions(found):
+        if distinct.len() == 0 or distinct[distinct.len() - 1] != pos:
+            distinct.push(pos)
+    access.positions = distinct
+    access.listed = true
+    access.plan = "pure-sql:index:"
+    access
+
+# Narrow a scan by integer bounds on the primary key.
+fn _access_key_range(table: _PureTable, conditions: [_Px], access: _PureAccess):
+    val top: i64 = 9223372036854775807
+    for px in conditions:
+        if px.op >= _PX_LT and px.op <= _PX_GE and px.args[0].op == _PX_SLOT and
+                px.args[0].slot == table.pk_ci and px.args[1].op == _PX_CONST:
+            if val DbValue.Integer(bound) = px.args[1].value:
+                if not access.keyed:
+                    access.keyed = true
+                    access.plan = "pure-sql:primary-key-range:"
+                val inclusive = px.op == _PX_LE or px.op == _PX_GT
+                val edge = if inclusive and bound == top: table.rows.len() as i32
+                    else: _pk_lower_bound(table, if inclusive: bound + 1 else: bound)
+                if px.op == _PX_LT or px.op == _PX_LE:
+                    if edge < access.to: access.to = edge
+                elif edge > access.from: access.from = edge
+
+fn _conditions_hold(conditions: [_Px], row: [DbValue]) -> bool:
+    for px in conditions:
+        if _px_test(px, row) != 1:
+            return false
+    true
+
+# Positions satisfying every condition, ascending, for UPDATE and DELETE.
+fn _matching_positions(table: _PureTable, conditions: [_Px]) -> [i32]:
+    val access = _table_access(table, conditions)
+    var found: [i32] = []
+    if access.listed:
+        for pos in access.positions:
+            if _conditions_hold(conditions, table.rows[pos]): found.push(pos)
+        return found
+    var i = access.from
+    while i < access.to:
+        val pos = if access.keyed and not table.pk_sorted: table.pk_order[i] else: i
+        if table.live[pos] and _conditions_hold(conditions, table.rows[pos]): found.push(pos)
+        i = i + 1
+    if access.keyed and not table.pk_sorted: _sort_positions(found) else: found
+
+# AND-ed conditions of an expression, columns first in comparisons.
+fn _compile_conditions(expr: SqlExpr?, scope: _PxScope) -> [_Px]:
+    var out: [_Px] = []
+    if val Some(root) = expr:
+        for part in _split_and(_px_compile(root, scope)): out.push(_px_column_first(part))
+    out
+
+fn _split_and(px: _Px) -> [_Px]:
+    if px.op != _PX_AND:
+        return [px]
+    var out = _split_and(px.args[0])
+    for part in _split_and(px.args[1]): out.push(part)
+    out
+
+# ── Joins ────────────────────────────────────────────────────────────────
+
+fn _row_joined(left: [DbValue], right: [DbValue]) -> [DbValue]:
+    var out: [DbValue] = []
+    for cell in left: out.push(cell)
+    for cell in right: out.push(cell)
+    out
+
+fn _nulls(count: i64) -> [DbValue]:
+    var out: [DbValue] = []
+    var i: i64 = 0
+    while i < count:
+        out.push(DbValue.Null)
+        i = i + 1
+    out
+
+# From `a = b` and `b = constant` conclude `a = constant`, so that a condition
+# on one side of an inner join also narrows the other.
+fn _derive_constants(conditions: [_Px]) -> [_Px]:
+    var out = conditions
+    var i: i32 = 0
+    while i < out.len() as i32 and i < 64:
+        val known = out[i]
+        if _px_eq_constant(known, 0):
+            for px in conditions:
+                if px.op == _PX_EQ and px.args[0].op == _PX_SLOT and px.args[1].op == _PX_SLOT and
+                        px.affinity == _AFF_NONE and px.right_affinity == _AFF_NONE:
+                    var other: _Px = px.args[0]
+                    if px.args[0].slot == known.args[0].slot: other = px.args[1]
+                    elif px.args[1].slot != known.args[0].slot: continue
+                    var present = false
+                    for seen in out:
+                        if _px_eq_constant(seen, 0) and seen.args[0].slot == other.slot: present = true
+                    if not present:
+                        out.push(_px_node(_PX_EQ, [other, known.args[1]]))
+        i = i + 1
+    out
+
+fn _join(left_rows: [[DbValue]], table: _PureTable, offset: i32, kind: JoinKind, on: [_Px], candidates: [_Px]) -> [[DbValue]]:
+    # Equality between a column of the joined table and anything already joined.
+    var columns: [i32] = []
+    var sources: [_Px] = []
+    var conversions: [i32] = []
+    for px in candidates:
+        if px.op == _PX_EQ:
+            var side: i32 = -1
+            if px.args[1].op == _PX_SLOT and px.args[1].slot >= offset and px.args[0].top_slot < offset and px.right_affinity == _AFF_NONE:
+                side = 1
+            elif px.args[0].op == _PX_SLOT and px.args[0].slot >= offset and px.args[1].top_slot < offset and px.affinity == _AFF_NONE:
+                side = 0
+            if side >= 0 and px.args[side].top_slot < offset + table.cols.len() as i32 and not columns.contains(px.args[side].slot - offset):
+                columns.push(px.args[side].slot - offset)
+                sources.push(px.args[1 - side])
+                conversions.push(if side == 1: px.affinity else: px.right_affinity)
+    val outer_left = kind == JoinKind.Left or kind == JoinKind.Full
+    val outer_right = kind == JoinKind.Right or kind == JoinKind.Full
+    var out: [[DbValue]] = []
+    var matched: [bool] = []
+    if outer_right:
+        for _ in table.rows: matched.push(false)
+    var all: [i32] = []
+    var index = _index_new("", columns, false, _INDEX_HELPER)
+    if columns.len() == 0:
+        var pos: i32 = 0
+        while pos < table.rows.len() as i32:
+            if table.live[pos]: all.push(pos)
+            pos = pos + 1
+    elif val Some(existing) = _index_for(table, columns):
+        index = existing
+    # Position of each index column within the collected equalities.
+    var order: [i32] = []
+    for ci in index.columns:
+        var i: i32 = 0
+        while columns[i] != ci: i = i + 1
+        order.push(i)
+    for left in left_rows:
+        var positions = all
+        if columns.len() > 0:
+            var cells: [DbValue] = []
+            for i in order: cells.push(_cell_apply(conversions[i], _px_eval(sources[i], left)))
+            positions = _index_rows(table, index, _constant_key(cells))
+        var any = false
+        for pos in positions:
+            val row = _row_joined(left, table.rows[pos])
+            if _conditions_hold(on, row):
+                out.push(row)
+                any = true
+                if outer_right: matched[pos] = true
+        if outer_left and not any:
+            out.push(_row_joined(left, _nulls(table.cols.len())))
+    if outer_right:
+        var pos: i32 = 0
+        while pos < table.rows.len() as i32:
+            if table.live[pos] and not matched[pos]:
+                out.push(_row_joined(_nulls(offset as i64), table.rows[pos]))
+            pos = pos + 1
+    out
+
+# ── Aggregates ───────────────────────────────────────────────────────────
+
+class _AggregateState:
+    count: i64
+    int_sum: i64
+    real_sum: f64
+    has_real: bool
+    overflow: bool
+    best: DbValue
+    seen: Dict<text, bool>
+
+fn _aggregate_new() -> _AggregateState:
+    _AggregateState(count: 0, int_sum: 0, real_sum: 0.0, has_real: false, overflow: false, best: DbValue.Null, seen: {})
+
+# Returns true when this row became the minimum or maximum.
+fn _aggregate_add(state: _AggregateState, aggregate: _PxAggregate, row: [DbValue]) -> bool:
+    if aggregate.args.len() == 0:
+        state.count = state.count + 1
+        return false
+    val cell = _px_eval(aggregate.args[0], row)
+    if cell.is_null():
+        return false
+    if aggregate.distinct:
+        val key = _cell_key(cell)
+        if state.seen.has(key):
+            return false
+        state.seen[key] = true
+    state.count = state.count + 1
+    if aggregate.name == "min" or aggregate.name == "max":
+        val order = if state.best.is_null(): 0 else: _cell_cmp(cell, state.best)
+        if state.best.is_null() or (aggregate.name == "min" and order < 0) or (aggregate.name == "max" and order > 0):
+            state.best = cell
+            return true
+        return false
+    if aggregate.name != "count":
+        match _cell_measure(cell):
+            DbValue.Integer(value):
+                val sum = state.int_sum + value
+                if _add_overflows(state.int_sum, value, sum):
+                    state.overflow = true
+                state.int_sum = sum
+                state.real_sum = state.real_sum + (value as f64)
+            DbValue.Real(value):
+                state.has_real = true
+                state.real_sum = state.real_sum + value
+            _: pass
+    false
+
+fn _aggregate_value(state: _AggregateState, name: text) -> Result<DbValue, DbError>:
+    if name == "count":
+        return Ok(DbValue.Integer(value: state.count))
+    if name == "total":
+        return Ok(DbValue.Real(value: state.real_sum))
+    if state.count == 0:
+        return Ok(DbValue.Null)
+    if name == "min" or name == "max":
+        return Ok(state.best)
+    if name == "avg":
+        # An exact integer average of integers stays an INTEGER.
+        if not state.has_real and not state.overflow and state.int_sum % state.count == 0:
+            return Ok(DbValue.Integer(value: state.int_sum / state.count))
+        return Ok(DbValue.Real(value: state.real_sum / (state.count as f64)))
+    if state.has_real:
+        return Ok(DbValue.Real(value: state.real_sum))
+    if state.overflow:
+        return Err(_select_error("integer overflow in SUM"))
+    Ok(DbValue.Integer(value: state.int_sum))
+
+class _PureGroup:
+    row: [DbValue]
+    states: [_AggregateState]
+
+fn _group_new(row: [DbValue], count: i64) -> _PureGroup:
+    var states: [_AggregateState] = []
+    var i: i64 = 0
+    while i < count:
+        states.push(_aggregate_new())
+        i = i + 1
+    _PureGroup(row: row, states: states)
+
+# One row per group: the group's representative row, then its aggregates. With
+# a single MIN or MAX, bare columns come from the row that holds it.
+fn _grouped_rows(rows: [[DbValue]], width: i64, keys: [_Px], aggregates: [_PxAggregate]) -> Result<[[DbValue]], DbError>:
+    var groups: [_PureGroup] = []
+    var by_key: Dict<text, i32> = {}
+    if keys.len() == 0:
+        groups.push(_group_new(if rows.len() > 0: rows[0] else: _nulls(width), aggregates.len()))
+    val follow_best = aggregates.len() == 1 and (aggregates[0].name == "min" or aggregates[0].name == "max")
+    for row in rows:
+        var at: i32 = 0
+        if keys.len() > 0:
+            var cells: [DbValue] = []
+            for px in keys: cells.push(_px_eval(px, row))
+            val key = _cells_key(cells)
+            if by_key.has(key):
+                at = by_key[key]
+            else:
+                at = groups.len() as i32
+                by_key[key] = at
+                groups.push(_group_new(row, aggregates.len()))
+        val group = groups[at]
+        var i: i32 = 0
+        while i < aggregates.len() as i32:
+            if _aggregate_add(group.states[i], aggregates[i], row) and follow_best:
+                group.row = row
+            i = i + 1
+    var out: [[DbValue]] = []
+    for group in groups:
+        var row = group.row
+        var i: i32 = 0
+        while i < aggregates.len() as i32:
+            match _aggregate_value(group.states[i], aggregates[i].name):
+                Ok(cell): row.push(cell)
+                Err(reason): return Err(reason)
+            i = i + 1
+        out.push(row)
+    Ok(out)
+
+# ── Ordering ─────────────────────────────────────────────────────────────
+
+fn _keys_order(a: [DbValue], b: [DbValue], descending: [bool]) -> i64:
+    var i: i32 = 0
+    while i < descending.len() as i32:
+        val order = _cell_cmp(a[i], b[i])
+        if order != 0:
+            return if descending[i]: 0 - order else: order
+        i = i + 1
+    0
+
+# Indices of `keys` in sorted order. Bottom-up merge sort: stable, O(n log n).
+fn _sorted_order(keys: [[DbValue]], descending: [bool]) -> [i32]:
+    val n = keys.len() as i32
+    var order: [i32] = []
+    var fill: i32 = 0
+    while fill < n:
+        order.push(fill)
+        fill = fill + 1
+    var width: i32 = 1
+    while width < n:
+        var merged: [i32] = []
+        var low: i32 = 0
+        while low < n:
+            val mid = if low + width < n: low + width else: n
+            val high = if mid + width < n: mid + width else: n
+            var left = low
+            var right = mid
+            while left < mid or right < high:
+                if right >= high or (left < mid and _keys_order(keys[order[left]], keys[order[right]], descending) <= 0):
+                    merged.push(order[left])
+                    left = left + 1
+                else:
+                    merged.push(order[right])
+                    right = right + 1
+            low = high
+        order = merged
+        width = width * 2
+    order
+
+# ── SELECT ───────────────────────────────────────────────────────────────
+
+fn _output_name(expr: SqlExpr) -> text:
+    if expr.kind == SqlExprKind.Column:
+        val parts = expr.value.split(".")
+        return parts[parts.len() - 1]
+    if expr.kind == SqlExprKind.FunctionCall:
+        val name = expr.value.to_upper()
+        if expr.args.len() == 0:
+            return name + "()"
+        return name + "(" + expr.args[0].value + ")"
+    expr.value
+
+# GROUP BY and ORDER BY accept the 1-based number of an output column.
+fn _ordinal_column(expr: SqlExpr, outputs: [_Px], scope: _PxScope) -> _Px?:
+    if expr.kind != SqlExprKind.Literal:
+        return None
+    if val DbValue.Integer(number) = _px_literal(expr.value):
+        if number < 1 or number > outputs.len():
+            return Some(_px_fail(scope, "column number {number} is out of range"))
+        return Some(outputs[number - 1])
+    None
+
+fn _bound_count(literal: i64, param: i64, params: [DbValue], scope: _PxScope) -> i64:
+    if param < 0:
+        return literal
+    if param < params.len():
+        if val DbValue.Integer(count) = _cell_apply(_AFF_INTEGER, params[param]):
+            return count
+    scope.error = if scope.error != "": scope.error else: "LIMIT and OFFSET need an integer"
+    0
+
+fn _run_select(store: _PureStore, sel: SqlSelect, params: [DbValue], run: _PureSelectRun) -> Result<[DbRow], DbError>:
+    val scope = _px_scope(params)
+    var sources: [_PureTable] = []
+    var offsets: [i32] = []
+    var kinds: [JoinKind] = []
+    var outer = false
+    var from_right = false
+    if sel.from_table != "":
+        val base = _store_find(store, sel.from_table)
+        if base < 0:
+            return Err(_select_error("no such table: " + sel.from_table))
+        sources.push(store.tables[base])
+        offsets.push(0)
+        kinds.push(JoinKind.Inner)
+        _px_add_table(scope, if sel.from_alias != "": sel.from_alias else: sel.from_table, store.tables[base].cols, store.tables[base].affinity)
+    var ons: [[_Px]] = [[]]
+    for join in sel.joins:
+        val at = _store_find(store, join.table)
+        if at < 0:
+            return Err(_select_error("no such table: " + join.table))
+        val table = store.tables[at]
+        sources.push(table)
+        offsets.push(scope.names.len() as i32)
+        kinds.push(join.kind)
+        if join.kind == JoinKind.Right or join.kind == JoinKind.Full: from_right = true
+        if join.kind != JoinKind.Inner and join.kind != JoinKind.Cross: outer = true
+        _px_add_table(scope, if join.alias != "": join.alias else: join.table, table.cols, table.affinity)
+        ons.push(_compile_conditions(join.on_expr, scope))
+    val width = scope.names.len()
+
+    # Output columns, then the clauses that may refer to them.
+    var columns: [text] = []
+    var outputs: [_Px] = []
+    var named: [text] = []
+    var named_px: [_Px] = []
+    scope.allow_aggregates = true
+    for column in sel.columns:
+        var expr = column
+        var alias = ""
+        if column.kind == SqlExprKind.BinaryOp and column.value == "AS":
+            expr = column.left!
+            alias = column.right!.value
+        if expr.kind == SqlExprKind.Star:
+            val owner = if expr.value == "*": "" else: expr.value.slice(0, expr.value.byte_len() - 2).to_lower()
+            val before = outputs.len()
+            var si: i32 = 0
+            while si < sources.len() as i32:
+                var ci: i32 = 0
+                while ci < sources[si].cols.len() as i32:
+                    val slot = offsets[si] + ci
+                    if owner == "" or scope.tables[slot] == owner:
+                        columns.push(sources[si].cols[ci])
+                        outputs.push(_px_slot(slot, scope.affinities[slot]))
+                    ci = ci + 1
+                si = si + 1
+            if outputs.len() == before:
+                return Err(_select_error(if owner == "": "SELECT * requires a FROM table" else: "no such table: " + owner))
+        else:
+            val px = _px_compile(expr, scope)
+            columns.push(if alias != "": alias else: _output_name(expr))
+            outputs.push(px)
+            if alias != "":
+                named.push(alias)
+                named_px.push(px)
+    run.columns = columns
+    scope.alias_names = named
+    scope.aliases = named_px
+    scope.allow_aggregates = false
+    val where_conditions = _compile_conditions(sel.where_expr, scope)
+    for px in where_conditions:
+        if px.top_slot >= width: _px_fail(scope, "misuse of aggregate in WHERE")
+    var group_keys: [_Px] = []
+    for expr in sel.group_by:
+        if val Some(px) = _ordinal_column(expr, outputs, scope): group_keys.push(px)
+        else: group_keys.push(_px_compile(expr, scope))
+        if group_keys[group_keys.len() - 1].top_slot >= width:
+            _px_fail(scope, "aggregate functions are not allowed in the GROUP BY clause")
+    scope.allow_aggregates = true
+    val having = _compile_conditions(sel.having, scope)
+    var sort_keys: [_Px] = []
+    var descending: [bool] = []
+    for item in sel.order_by:
+        descending.push(item.dir == SqlOrderDir.Desc)
+        val alias = if item.expr.kind == SqlExprKind.Column: _px_alias(scope, item.expr.value) else: -1
+        if alias >= 0: sort_keys.push(scope.aliases[alias])
+        elif val Some(px) = _ordinal_column(item.expr, outputs, scope): sort_keys.push(px)
+        else: sort_keys.push(_px_compile(item.expr, scope))
+    val limit = _bound_count(sel.limit, sel.limit_param, params, scope)
+    val bound_offset = _bound_count(sel.offset, sel.offset_param, params, scope)
+    val offset = if bound_offset > 0: bound_offset else: 0
+    # End of the page, or -1 when there is none; the sum must not overflow.
+    val page_end = if limit < 0 or limit > 9223372036854775807 - offset: -1 else: offset + limit
+    if scope.error != "":
+        return Err(_select_error(scope.error))
+    val grouped = scope.aggregates.len() > 0 or group_keys.len() > 0
+    if sel.having.? and not grouped:
+        return Err(_select_error("HAVING requires GROUP BY or an aggregate"))
+
+    # First table.
+    var rows: [[DbValue]] = []
+    var sorted = sort_keys.len() == 0
+    if sources.len() == 0:
+        run.plan = "pure-sql:constant"
+        run.examined = 0
+        if _conditions_hold(where_conditions, []): rows.push([])
+    else:
+        val base = sources[0]
+        val base_width = base.cols.len() as i32
+        var known = where_conditions
+        if not outer and sources.len() > 1:
+            for on in ons:
+                for px in on: known.push(px)
+            known = _derive_constants(known)
+        var conditions: [_Px] = []
+        if not from_right:
+            for px in known:
+                if px.top_slot < base_width: conditions.push(px)
+        val access = _table_access(base, conditions)
+        val single = sources.len() == 1 and not grouped and not sel.distinct
+        var backwards = false
+        if single and not sorted and not access.listed and base.rowid_pk and
+                sort_keys[0].op == _PX_SLOT and sort_keys[0].slot == base.pk_ci:
+            # The key is unique, so later sort keys cannot matter.
+            _pk_prepare(base)
+            access.keyed = true
+            backwards = descending[0]
+            sorted = true
+        # Without a sort still to come, stop at the last row wanted.
+        val wanted = if single and sorted: page_end else: -1
+        if val Some(bitmap) = run.bitmap:
+            # A bitmap answers in row order, so it is no use for an ordered scan.
+            bitmap.allowed = single and not backwards and wanted < 0 and (not access.keyed or sort_keys.len() == 0)
+        rows = _base_rows(base, access, conditions, backwards, wanted, run)
+        if sources.len() > 1:
+            run.plan = "pure-sql:join:" + base.name
+            run.examined = -1
+        else:
+            run.plan = access.plan + base.name
+
+        # Joins, with every condition whose tables are all present.
+        var si: i32 = 1
+        while si < sources.len() as i32:
+            val inner = kinds[si] == JoinKind.Inner or kinds[si] == JoinKind.Cross
+            val next_width = offsets[si] + sources[si].cols.len() as i32
+            var ready: [_Px] = []
+            if not from_right or si == sources.len() as i32 - 1:
+                for px in known:
+                    if px.top_slot < next_width and (px.top_slot >= offsets[si] or from_right): ready.push(px)
+            var candidates = ons[si]
+            var on = ons[si]
+            if inner:
+                for px in ready:
+                    candidates.push(px)
+                    on.push(px)
+            rows = _join(rows, sources[si], offsets[si], kinds[si], on, candidates)
+            if not inner and ready.len() > 0:
+                var kept: [[DbValue]] = []
+                for row in rows:
+                    if _conditions_hold(ready, row): kept.push(row)
+                rows = kept
+            si = si + 1
+
+    if grouped:
+        rows = match _grouped_rows(rows, width, group_keys, scope.aggregates):
+            Ok(result): result
+            Err(reason): return Err(reason)
+        if having.len() > 0:
+            var kept: [[DbValue]] = []
+            for row in rows:
+                if _conditions_hold(having, row): kept.push(row)
+            rows = kept
+
+    # Projection; the sort sees the source row, not only what is selected.
+    var plain = outputs.len() == width
+    if plain:
+        for i in 0..outputs.len():
+            if outputs[i].op != _PX_SLOT or outputs[i].slot != i as i32: plain = false
+    var result: [DbRow] = []
+    var keys: [[DbValue]] = []
+    var seen: Dict<text, bool> = {}
+    for row in rows:
+        var cells: [DbValue] = []
+        if plain and not grouped:
+            cells = row
+        else:
+            for px in outputs: cells.push(_px_eval(px, row))
+        if sel.distinct:
+            val key = _cells_key(cells)
+            if seen.has(key):
+                continue
+            seen[key] = true
+        result.push(DbRow(columns: columns, values: cells))
+        if not sorted:
+            var row_keys: [DbValue] = []
+            for px in sort_keys: row_keys.push(_px_eval(px, row))
+            keys.push(row_keys)
+    if not sorted and result.len() > 1:
+        var ordered: [DbRow] = []
+        for i in _sorted_order(keys, descending):
+            if page_end >= 0 and ordered.len() >= page_end:
+                break
+            ordered.push(result[i])
+        result = ordered
+    if offset > 0 or limit >= 0:
+        var page: [DbRow] = []
+        var i = offset
+        while i < result.len() and (page_end < 0 or i < page_end):
+            page.push(result[i])
+            i = i + 1
+        result = page
+    Ok(result)
+
+fn _base_rows(table: _PureTable, access: _PureAccess, conditions: [_Px], backwards: bool, wanted: i64, run: _PureSelectRun) -> [[DbValue]]:
+    var rows: [[DbValue]] = []
+    var examined: i64 = 0
+    if wanted == 0:
+        run.examined = 0
+        return rows
+    if access.listed:
+        for pos in access.positions:
+            examined = examined + 1
+            if _conditions_hold(conditions, table.rows[pos]):
+                rows.push(table.rows[pos])
+                if rows.len() == wanted: break
+        run.examined = examined
+        return rows
+    if val Some(bitmap) = run.bitmap:
+        if _bitmap_applies(bitmap, table, conditions):
+            run.examined = table.live_count
+            for pos in _bitmap_positions(bitmap, table, conditions): rows.push(table.rows[pos])
+            return rows
+    val by_order = access.keyed and not table.pk_sorted
+    val step: i32 = if backwards: -1 else: 1
+    var i = if backwards: access.to - 1 else: access.from
+    while i >= access.from and i < access.to:
+        val pos = if by_order: table.pk_order[i] else: i
+        if table.live[pos]:
+            examined = examined + 1
+            if _conditions_hold(conditions, table.rows[pos]):
+                rows.push(table.rows[pos])
+                if rows.len() == wanted: break
+        i = i + step
+    run.examined = examined
+    rows

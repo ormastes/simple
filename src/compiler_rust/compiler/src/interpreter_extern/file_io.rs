@@ -4056,6 +4056,18 @@ pub fn rt_path_basename(args: &[Value]) -> Result<Value, CompileError> {
     Ok(Value::text(basename.to_string()))
 }
 
+/// Final path component, with the runtime's '/'-only rules
+pub fn rt_path_filename(args: &[Value]) -> Result<Value, CompileError> {
+    let path = extract_path(args, 0)?;
+    Ok(Value::text(simple_runtime::value::path_component(&path, false).to_string()))
+}
+
+/// Extension of the final path component, without the dot
+pub fn rt_path_extension(args: &[Value]) -> Result<Value, CompileError> {
+    let path = extract_path(args, 0)?;
+    Ok(Value::text(simple_runtime::value::path_component(&path, true).to_string()))
+}
+
 /// Get dirname
 pub fn rt_path_dirname(args: &[Value]) -> Result<Value, CompileError> {
     let path = extract_path(args, 0)?;

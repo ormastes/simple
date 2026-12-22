@@ -2086,6 +2086,7 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     insert_simple!("rt_math_exp", math::rt_math_exp_fn);
     insert_simple!("rt_math_floor", math::rt_math_floor_fn);
     insert_simple!("rt_math_fma", math::rt_math_fma_fn);
+    insert_simple!("rt_math_hypot", math::rt_math_hypot_fn);
     insert_simple!("rt_math_inf", math::rt_math_inf_fn);
     insert_simple!("rt_math_is_finite", math::rt_math_is_finite_fn);
     insert_simple!("rt_math_is_inf", math::rt_math_is_inf_fn);
@@ -2161,6 +2162,8 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     insert_simple!("rt_path_basename", file_io::rt_path_basename);
     insert_simple!("rt_path_dirname", file_io::rt_path_dirname);
     insert_simple!("rt_path_ext", file_io::rt_path_ext);
+    insert_simple!("rt_path_extension", file_io::rt_path_extension);
+    insert_simple!("rt_path_filename", file_io::rt_path_filename);
     insert_simple!("rt_path_join", file_io::rt_path_join);
     insert_simple!("rt_path_normalize", file_io::rt_path_normalize);
     insert_simple!("rt_path_relative", file_io::rt_path_relative);

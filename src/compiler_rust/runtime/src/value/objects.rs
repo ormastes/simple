@@ -94,10 +94,7 @@ pub extern "C" fn rt_object_new(class_id: u32, field_count: u32) -> RuntimeValue
     let layout = std::alloc::Layout::from_size_align(size, 8).unwrap();
 
     unsafe {
-        let ptr = std::alloc::alloc_zeroed(layout) as *mut RuntimeObject;
-        if ptr.is_null() {
-            return RuntimeValue::NIL;
-        }
+        let ptr = crate::oom::alloc_zeroed("object", layout) as *mut RuntimeObject;
 
         (*ptr).header = HeapHeader::new(HeapObjectType::Object, size as u32);
         (*ptr).class_id = class_id;
@@ -182,10 +179,7 @@ pub extern "C" fn rt_closure_new(func_ptr: *const u8, capture_count: u32) -> Run
     let layout = std::alloc::Layout::from_size_align(size, 8).unwrap();
 
     unsafe {
-        let ptr = std::alloc::alloc_zeroed(layout) as *mut RuntimeClosure;
-        if ptr.is_null() {
-            return RuntimeValue::NIL;
-        }
+        let ptr = crate::oom::alloc_zeroed("closure", layout) as *mut RuntimeClosure;
 
         (*ptr).header = HeapHeader::new(HeapObjectType::Closure, size as u32);
         (*ptr).func_ptr = func_ptr;
@@ -375,8 +369,8 @@ pub extern "C" fn rt_closure_release_fresh(closure: RuntimeValue) -> i64 {
     if super::collections::transient_or_session_heap_live() {
         return 0;
     }
-    if PINNED_CLOSURES.load(std::sync::atomic::Ordering::Acquire) != 0
-        && closure_pins().entries.iter().any(|e| e.addr == ptr as usize)
+    if PINNED_OBJECTS.load(std::sync::atomic::Ordering::Acquire) != 0
+        && heap_pins().entries.contains_key(&(ptr as usize))
     {
         return 0;
     }
@@ -410,70 +404,129 @@ pub extern "C" fn rt_closure_free(closure: RuntimeValue) {
 }
 
 // ============================================================================
-// Closure pins (twin of runtime_native.c RtCoreClosurePin)
+// Heap pins (closure pins: twin of runtime_native.c RtCoreClosurePin)
 // ============================================================================
 
-/// A consumer that runs a closure LATER (the PoolState v1 task queue in
-/// runtime_pool.c) pins it with `rt_closure_retain` and drops the pin exactly
-/// once with `rt_closure_release`. A closure dies only when its transient scope
-/// ends; the scope end marks a pinned closure orphaned instead of freeing it
-/// (`closure_pin_defer_free`), and the release that drops the last pin of an
-/// orphaned closure frees it. Captured heap objects are not pinned.
-struct ClosurePin {
-    addr: usize,
+/// A consumer that uses an object LATER pins it and drops the pin exactly once:
+/// the PoolState v1 task queue (runtime_pool.c) pins closures through
+/// `rt_closure_retain` / `rt_closure_release`, an isolated thread (executor.rs)
+/// pins its closure and the copies of its arguments. A scope end marks a pinned
+/// object orphaned instead of freeing it (`heap_pin_defer_free`), and the
+/// release that drops the last pin of an orphan frees it. Objects a pinned
+/// closure captured are not pinned.
+struct HeapPin {
     pins: i64,
     orphaned: bool,
 }
 
-struct ClosurePins {
-    entries: Vec<ClosurePin>,
+struct HeapPins {
+    entries: std::collections::BTreeMap<usize, HeapPin>,
     retains: i64,
     releases: i64,
 }
 
-static CLOSURE_PINS: std::sync::Mutex<ClosurePins> = std::sync::Mutex::new(ClosurePins {
-    entries: Vec::new(),
+static HEAP_PINS: std::sync::Mutex<HeapPins> = std::sync::Mutex::new(HeapPins {
+    entries: std::collections::BTreeMap::new(),
     retains: 0,
     releases: 0,
 });
 
-/// Entries in `CLOSURE_PINS` (written under its lock), so the common
-/// "nothing is pinned" case of `rt_closure_release_fresh` takes no lock.
-static PINNED_CLOSURES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Entries in `HEAP_PINS` and how many are orphaned (both written under its
+/// lock), so frees with nothing pinned or orphaned take no lock.
+static PINNED_OBJECTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static ORPHANED_OBJECTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-fn closure_pins() -> std::sync::MutexGuard<'static, ClosurePins> {
-    CLOSURE_PINS.lock().unwrap_or_else(|e| e.into_inner())
+fn heap_pins() -> std::sync::MutexGuard<'static, HeapPins> {
+    HEAP_PINS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Scope end: true when `addr` is a pinned closure, which is then orphaned
-/// and must NOT be freed by the caller.
-pub(crate) fn closure_pin_defer_free(addr: usize) -> bool {
-    let mut table = closure_pins();
-    match table.entries.iter_mut().find(|e| e.addr == addr) {
-        Some(entry) => {
-            entry.orphaned = true;
-            true
-        }
-        None => false,
+/// Scope end: true when `addr` is pinned; it is then orphaned and must NOT be
+/// freed by the caller.
+pub(crate) fn heap_pin_defer_free(addr: usize) -> bool {
+    let mut table = heap_pins();
+    let Some(entry) = table.entries.get_mut(&addr) else {
+        return false;
+    };
+    if !std::mem::replace(&mut entry.orphaned, true) {
+        ORPHANED_OBJECTS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }
+    true
+}
+
+/// The addresses pinned now; None when nothing is.
+pub(crate) fn heap_pinned_addrs() -> Option<std::collections::BTreeSet<usize>> {
+    if PINNED_OBJECTS.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return None;
+    }
+    Some(heap_pins().entries.keys().copied().collect())
+}
+
+/// Clear the orphan mark of `addr`: its last pin no longer frees it. True when
+/// it was orphaned. Also called for every object freed explicitly, whose
+/// address may be reused before the pin is released.
+pub(crate) fn heap_pin_unorphan(addr: usize) -> bool {
+    if ORPHANED_OBJECTS.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return false;
+    }
+    let mut table = heap_pins();
+    let Some(entry) = table.entries.get_mut(&addr) else {
+        return false;
+    };
+    let orphaned = std::mem::replace(&mut entry.orphaned, false);
+    if orphaned {
+        ORPHANED_OBJECTS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+    orphaned
+}
+
+/// Pin a heap object the caller knows to be live.
+pub(crate) fn heap_pin(value: RuntimeValue) {
+    let mut table = heap_pins();
+    let entry = table.entries.entry(value.as_heap_ptr() as usize);
+    entry
+        .or_insert(HeapPin {
+            pins: 0,
+            orphaned: false,
+        })
+        .pins += 1;
+    PINNED_OBJECTS.store(table.entries.len(), std::sync::atomic::Ordering::Release);
+}
+
+/// Drop one pin; the last pin of an orphan frees it. False = no pin held
+/// (never a double free).
+pub(crate) fn heap_unpin(value: RuntimeValue) -> bool {
+    let addr = value.as_heap_ptr() as usize;
+    let orphaned = {
+        let mut table = heap_pins();
+        let Some(entry) = table.entries.get_mut(&addr) else {
+            return false;
+        };
+        entry.pins -= 1;
+        if entry.pins != 0 {
+            return true;
+        }
+        let orphaned = entry.orphaned;
+        table.entries.remove(&addr);
+        PINNED_OBJECTS.store(table.entries.len(), std::sync::atomic::Ordering::Release);
+        if orphaned {
+            ORPHANED_OBJECTS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        }
+        orphaned
+    };
+    if orphaned {
+        super::collections::free_transient_heap(value);
+    }
+    true
 }
 
 /// Pin a closure for a deferred consumer. 1 = pinned; 0 = not a closure.
 #[no_mangle]
 pub extern "C" fn rt_closure_retain(closure: RuntimeValue) -> i64 {
-    let Some(ptr) = get_typed_ptr::<RuntimeClosure>(closure, HeapObjectType::Closure) else {
+    if get_typed_ptr::<RuntimeClosure>(closure, HeapObjectType::Closure).is_none() {
         return 0;
-    };
-    let addr = ptr as usize;
-    let mut table = closure_pins();
-    match table.entries.iter_mut().find(|e| e.addr == addr) {
-        Some(entry) => entry.pins += 1,
-        None => {
-            table.entries.push(ClosurePin { addr, pins: 1, orphaned: false });
-            PINNED_CLOSURES.store(table.entries.len(), std::sync::atomic::Ordering::Release);
-        }
     }
-    table.retains += 1;
+    heap_pin(closure);
+    heap_pins().retains += 1;
     1
 }
 
@@ -482,42 +535,17 @@ pub extern "C" fn rt_closure_retain(closure: RuntimeValue) -> i64 {
 /// (never a double free).
 #[no_mangle]
 pub extern "C" fn rt_closure_release(closure: RuntimeValue) -> i64 {
-    if !closure.is_heap() {
+    if !closure.is_heap() || !heap_unpin(closure) {
         return 0;
     }
-    let ptr = closure.as_heap_ptr();
-    let addr = ptr as usize;
-    let free_now = {
-        let mut table = closure_pins();
-        let Some(index) = table.entries.iter().position(|e| e.addr == addr) else {
-            return 0;
-        };
-        table.releases += 1;
-        table.entries[index].pins -= 1;
-        if table.entries[index].pins == 0 {
-            let orphaned = table.entries.swap_remove(index).orphaned;
-            PINNED_CLOSURES.store(table.entries.len(), std::sync::atomic::Ordering::Release);
-            orphaned
-        } else {
-            false
-        }
-    };
-    if free_now {
-        unsafe {
-            let size = (*ptr).size as usize;
-            if let Ok(layout) = std::alloc::Layout::from_size_align(size, 8) {
-                if super::heap::unregister_heap_ptr_checked(ptr) {
-                    std::alloc::dealloc(ptr as *mut u8, layout);
-                }
-            }
-        }
-    }
+    heap_pins().releases += 1;
     1
 }
 
-/// Test hook (not runtime ABI): (retains, releases, live pinned closures).
+/// Test hook (not runtime ABI): (closure retains, closure releases, live pinned
+/// objects of any kind).
 pub fn closure_pin_stats() -> (i64, i64, i64) {
-    let table = closure_pins();
+    let table = heap_pins();
     (table.retains, table.releases, table.entries.len() as i64)
 }
 
@@ -1076,10 +1104,7 @@ pub(crate) fn enum_new_with_flags(enum_id: u32, discriminant: u32, payload: Runt
     let layout = std::alloc::Layout::from_size_align(size, 8).unwrap();
 
     unsafe {
-        let ptr = std::alloc::alloc(layout) as *mut RuntimeEnum;
-        if ptr.is_null() {
-            return RuntimeValue::NIL;
-        }
+        let ptr = crate::oom::alloc("enum", layout) as *mut RuntimeEnum;
 
         (*ptr).header = HeapHeader::new(HeapObjectType::Enum, size as u32);
         (*ptr).header.reserved = flags;
@@ -1748,10 +1773,7 @@ pub extern "C" fn rt_unique_new(value: RuntimeValue) -> RuntimeValue {
     let layout = std::alloc::Layout::from_size_align(size, 8).unwrap();
 
     unsafe {
-        let ptr = std::alloc::alloc_zeroed(layout) as *mut RuntimeUnique;
-        if ptr.is_null() {
-            return RuntimeValue::NIL;
-        }
+        let ptr = crate::oom::alloc_zeroed("unique", layout) as *mut RuntimeUnique;
 
         (*ptr).header = HeapHeader::new(HeapObjectType::Unique, size as u32);
         (*ptr).value = value;
@@ -1869,10 +1891,7 @@ pub extern "C" fn rt_shared_new(value: RuntimeValue) -> RuntimeValue {
     let layout = std::alloc::Layout::from_size_align(size, 8).unwrap();
 
     unsafe {
-        let ptr = std::alloc::alloc_zeroed(layout) as *mut RuntimeShared;
-        if ptr.is_null() {
-            return RuntimeValue::NIL;
-        }
+        let ptr = crate::oom::alloc_zeroed("shared", layout) as *mut RuntimeShared;
 
         (*ptr).header = HeapHeader::new(HeapObjectType::Shared, size as u32);
         (*ptr).value = value;
@@ -1996,10 +2015,7 @@ pub extern "C" fn rt_weak_new(shared_value: RuntimeValue, shared_addr: u64) -> R
     let layout = std::alloc::Layout::from_size_align(size, 8).unwrap();
 
     unsafe {
-        let ptr = std::alloc::alloc_zeroed(layout) as *mut RuntimeWeak;
-        if ptr.is_null() {
-            return RuntimeValue::NIL;
-        }
+        let ptr = crate::oom::alloc_zeroed("weak", layout) as *mut RuntimeWeak;
 
         (*ptr).header = HeapHeader::new(HeapObjectType::Borrow, size as u32);
         (*ptr).shared_addr = shared_addr;
@@ -2116,10 +2132,7 @@ pub extern "C" fn rt_handle_new(value: RuntimeValue) -> RuntimeValue {
     let layout = std::alloc::Layout::from_size_align(size, 8).unwrap();
 
     unsafe {
-        let ptr = std::alloc::alloc_zeroed(layout) as *mut RuntimeHandle;
-        if ptr.is_null() {
-            return RuntimeValue::NIL;
-        }
+        let ptr = crate::oom::alloc_zeroed("handle", layout) as *mut RuntimeHandle;
 
         // Use a simple counter for pool index (in a real impl, this would be from a pool)
         static NEXT_POOL_INDEX: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);

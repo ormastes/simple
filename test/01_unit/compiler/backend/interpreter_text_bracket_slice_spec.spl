@@ -1,0 +1,48 @@
+# In the pure-Simple HIR (backend) interpreter, `s[a:b]` on text must cut by code
+# point and count a negative bound from the end, while `s.slice(a, b)` keeps byte
+# offsets (owner decision 2026-11-13). Both reach the interpreter as a `slice`
+# method call; only `HirExpr.bracket_slice` tells them apart.
+#
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn cut(expression: text) -> text:
+    val src = "fn main() -> text:\n    val t = \"héllo\"\n    " + expression + "\n"
+    val module = parse_full_frontend(src, "br_text.spl", "br_text", Logger(level: 0))
+    var lowering = HirLowering.with_filename("br_text.spl")
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(lowering.lower_module(module)):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "other"
+        case Err(e): "error:" + e.message
+
+describe "HIR interpreter text bracket slice":
+    it "cuts by code point":
+        expect(cut("t[1:3]")).to_equal("él")
+        expect(cut("t[:2]")).to_equal("hé")
+        expect(cut("t[2:]")).to_equal("llo")
+        expect(cut("t[3:]")).to_equal("lo")
+
+    it "counts a negative bound from the end":
+        expect(cut("t[-3:-1]")).to_equal("ll")
+        expect(cut("t[-2:]")).to_equal("lo")
+
+    it "clamps a bound past the end and gives empty text for a reversed range":
+        expect(cut("t[0:99]")).to_equal("héllo")
+        expect(cut("t[4:2]")).to_equal("")
+
+describe "HIR interpreter text.slice":
+    it "keeps byte offsets":
+        expect(cut("t.slice(1, 3)")).to_equal("é")
+
+    it "runs to the last byte when the end is omitted":
+        expect(cut("t.slice(3)")).to_equal("llo")

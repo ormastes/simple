@@ -39,6 +39,16 @@ fn _nil_expr(sp: Span) -> HirExpr:
 fn _empty_block(sp: Span) -> HirBlock:
     HirBlock(stmts: [], has: false, value: _nil_expr(sp), span: sp)
 
+fn _module(name: text, syms: SymbolTable) -> HirModule:
+    HirModule(
+        name: name, path: name + ".spl",
+        imports: [], exports: [], domain_blocks: [], symbols: syms, functions: {},
+        gpu_function_targets: {}, gpu_function_backend_orders: {},
+        classes: {}, structs: {}, enums: {}, bitfields: {}, traits: {}, impls: [],
+        constants: {}, static_asserts: [], aop_advices: [], di_bindings: [],
+        arch_rules: [], mock_decls: [], types: []
+    )
+
 fn _make_extern_fn(sym_id: i64, name: text, ret_type: HirType, sp: Span) -> HirFunction:
     HirFunction(
         symbol: SymbolId.new(sym_id),
@@ -125,7 +135,7 @@ describe "Interpreter Tier 2 ABI bindings":
         var syms = SymbolTable.new()
         val sym_bare = syms.define("rt_bytes_alloc", SymbolKind.Function, None, sp, Visibility.Public, false, "test.dbfs")
         val sym_opt = syms.define("rt_bytes_alloc", SymbolKind.Function, None, sp, Visibility.Public, false, "lib.common.memory.packed_span")
-        val mod = HirModule(name: "abi_fixture", path: "abi_fixture.spl", symbols: syms)
+        val mod = _module("abi_fixture", syms)
         val backend = InterpreterBackendImpl.new()
         val ctx = EvalContext(env: Environment.new(), module: mod, backend: backend, names: {}, fn_by_name: {}, has_fn_index: false)
 
@@ -142,7 +152,7 @@ describe "Interpreter unresolved object method dispatch":
         val sp = Span.default()
         var syms = SymbolTable.new()
         val fn_sym = syms.define("SampleObj::ping", SymbolKind.Method, None, sp, Visibility.Public, false, "obj_fixture")
-        val self_sym = syms.define("self", SymbolKind.Param, None, sp, Visibility.Private, false, "obj_fixture")
+        val self_sym = syms.define("self", SymbolKind.Parameter, None, sp, Visibility.Private, false, "obj_fixture")
         val ret_expr = HirExpr(kind: HirExprKind.IntLit(42, None), has_type_: false, type_: _unit_type(sp), span: sp)
         val ping_block = HirBlock(stmts: [], has: true, value: ret_expr, span: sp)
         val self_param = HirParam(symbol: self_sym, name: "self", type_: _unit_type(sp), has_default: false, default: _nil_expr(sp), span: sp, is_mutable: false)
@@ -181,7 +191,7 @@ describe "Interpreter unresolved object method dispatch":
         env.define("obj", Value.Object(ObjectValue(class_name: "SampleObj", handle: handle)))
         var names: Dict<i64, text> = {}
         names[1] = "obj"
-        val mod = HirModule(name: "obj_fixture", path: "obj_fixture.spl", symbols: syms)
+        val mod = _module("obj_fixture", syms)
         val backend = InterpreterBackendImpl.new()
         val ctx = EvalContext(
             env: env,
@@ -194,7 +204,7 @@ describe "Interpreter unresolved object method dispatch":
             has_method_index: true
         )
         val recv_expr = HirExpr(kind: HirExprKind.NamedVar(SymbolId.new(1), "obj"), has_type_: false, type_: _unit_type(sp), span: sp)
-        val call_res = backend.eval_builtin_method(recv_expr, "ping", [], ctx, sp)
+        val call_res = backend.eval_builtin_method(recv_expr, "ping", [], ctx, sp, false)
         expect(call_res).to_equal(Ok(Value.Int(42)))
 
     it "binds rt_path_* externs in interpreter_io_runtime_abi":
@@ -267,7 +277,7 @@ describe "Interpreter StructLit default field initialization":
         var structs: Dict<text, HirStruct> = {}
         structs["TaskCfg"] = cfg_struct
 
-        val owner_mod = HirModule(name: "cfg_owner", path: "cfg_owner.spl", symbols: owner_syms)
+        val owner_mod = _module("cfg_owner", owner_syms)
         val backend = InterpreterBackendImpl.new()
         val local_ctx = EvalContext(
             env: Environment.new(),
@@ -305,11 +315,11 @@ describe "Interpreter StructLit default field initialization":
 
         var caller_syms = SymbolTable.new()
         val caller_struct_sym = caller_syms.define("TaskCfg", SymbolKind.Struct, None, sp, Visibility.Public, false, "cfg_owner")
-        val caller_mod = HirModule(name: "cfg_caller", path: "cfg_caller.spl", symbols: caller_syms)
+        val caller_mod = _module("cfg_caller", caller_syms)
         var type_owner: Dict<text, HirModule> = {}
         type_owner["TaskCfg"] = owner_mod
         var mod_indexes: Dict<text, InterpModuleIndex> = {}
-        mod_indexes["cfg_owner"] = InterpModuleIndex(struct_by_name: structs, ready: true)
+        mod_indexes["cfg_owner"] = InterpModuleIndex(struct_by_name: structs, ready: true, module_path: "cfg_owner.spl")
         val caller_ctx = EvalContext(
             env: Environment.new(),
             module: caller_mod,
@@ -477,7 +487,7 @@ describe "Interpreter Ref, RefMut, and Deref":
         ctx.env.push_scope()
         ctx.env.define("r", borrowed)
         val push_arg = HirCallArg(has_name: false, name: "", value: _neg_int(3, sp), span: sp)
-        expect(backend.eval_builtin_method(_neg_var("r", sp), "push", [push_arg], ctx, sp)).to_equal(Ok(Value.Array([Value.Int(1), Value.Int(2), Value.Int(3)])))
+        expect(backend.eval_builtin_method(_neg_var("r", sp), "push", [push_arg], ctx, sp, false)).to_equal(Ok(Value.Array([Value.Int(1), Value.Int(2), Value.Int(3)])))
         ctx.env.pop_scope()
 
         expect(ctx.env.lookup("xs")).to_equal(Some(Value.Array([Value.Int(1), Value.Int(2), Value.Int(3)])))

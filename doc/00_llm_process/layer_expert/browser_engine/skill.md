@@ -104,6 +104,19 @@ CSS.
 - **Concurrent editing:** multiple agent sessions edit this file; back up each
   edit and re-verify content after any pause.
 
+## CSS animation events (2026-12-22)
+
+- #19367 landed `animationstart` / `animationiteration` / `animationcancel`
+  and `transitionrun` / `transitionstart` / `transitioncancel`. Spec:
+  `css_animation_events_spec.spl`.
+- That PR's title also names the Web Animations API, but `element.animate()`
+  and `document.timeline` were not on the merged head. Grep the base before
+  assuming they exist.
+- Transition start deadlines wake the timer only when `transitionstart` has a
+  listener, so `advance_time()` keeps intermediate `setTimeout` deadlines.
+
+Repo and review rules: [Which repo, which tip, which reviewer](../../../../.claude/skills/spipe.md#which-repo-which-tip-which-reviewer-owner-rules-2026-12-22).
+
 ## Update Rule
 
 When this layer's public contract, source ownership, tests, architecture, or

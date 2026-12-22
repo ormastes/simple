@@ -63,6 +63,7 @@ mod runtime_signature_scan;
 
 pub mod hir_core;
 pub mod sandbox_exit;
+mod oom;
 pub mod loader;
 pub mod aop;
 pub mod async_runtime;
@@ -157,6 +158,8 @@ fn register_static_runtime_symbols_with_abi() {
     register_static_runtime_symbols();
 }
 pub mod parallel;
+#[cfg(test)]
+mod own_process_test;
 pub mod phase_cell_wait;
 pub mod packed_byte_adapters;
 pub mod sdl_native_bridge;

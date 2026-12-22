@@ -54,13 +54,13 @@ use app.cli.native_build_main.{
 struct BoundedFakeInvoker:
     hir_queue: text
     mir_queue: text
-    crash_first: bool
+    first_code: i64
 
 impl CompileInvoker for BoundedFakeInvoker:
     fn run_unit(hir_owner: text, mir_owner: text) -> i64:
-        if self.crash_first:
+        if self.first_code != 0:
             val _c = hir_shard_recovery_claim(self.hir_queue, hir_owner, "crash.spl", "k")
-            return -11
+            return self.first_code
         val already = file_exists("{self.hir_queue}/{sha256_text("unit0.spl")}.claim")
         if already:
             val _d = file_write(worker_unit_drained_path_v1(self.hir_queue, hir_owner), hir_owner)
@@ -114,17 +114,28 @@ describe "Unified --entry and --entry-closure route admission & pool sizing":
         expect(dir_create_all(root + "/hir")).to_equal(true)
         expect(dir_create_all(root + "/mir")).to_equal(true)
         val ok_rc = native_file_unit_worker_loop_bounded_v1(
-            BoundedFakeInvoker(hir_queue: root + "/hir", mir_queue: root + "/mir", crash_first: false),
+            BoundedFakeInvoker(hir_queue: root + "/hir", mir_queue: root + "/mir", first_code: 0),
             "0/2", root + "/mir", root + "/hir", 4)
         expect(ok_rc).to_equal(0)
 
         expect(dir_create_all(root + "/hir2")).to_equal(true)
         expect(dir_create_all(root + "/mir2")).to_equal(true)
         val crash_rc = native_file_unit_worker_loop_bounded_v1(
-            BoundedFakeInvoker(hir_queue: root + "/hir2", mir_queue: root + "/mir2", crash_first: true),
+            BoundedFakeInvoker(hir_queue: root + "/hir2", mir_queue: root + "/mir2", first_code: -11),
             "0/2", root + "/mir2", root + "/hir2", 4)
         expect(crash_rc).to_equal(1)
         expect(native_file_worker_error_reason_read_v1(root + "/mir2", "0/2")).to_contain("crash=true")
+
+        # A unit stopped at the --timeout budget (-2) is a timeout, not a crash.
+        expect(dir_create_all(root + "/hir3")).to_equal(true)
+        expect(dir_create_all(root + "/mir3")).to_equal(true)
+        val timeout_rc = native_file_unit_worker_loop_bounded_v1(
+            BoundedFakeInvoker(hir_queue: root + "/hir3", mir_queue: root + "/mir3", first_code: -2),
+            "0/2", root + "/mir3", root + "/hir3", 4)
+        expect(timeout_rc).to_equal(1)
+        val timeout_reason = native_file_worker_error_reason_read_v1(root + "/mir3", "0/2")
+        expect(timeout_reason).to_contain("unit exit=-2 timeout=true")
+        expect(timeout_reason.contains("crash=true")).to_equal(false)
         val _rm = dir_remove_all(root)
 
 describe "DirectFastPath unified 0-dirty and 1-dirty measured timing":

@@ -24,7 +24,7 @@
 //! ```
 
 use std::cell::Cell;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
@@ -405,10 +405,12 @@ impl FutureExecutor {
 
     /// Shutdown the executor
     pub fn shutdown(&self) {
+        // Set the flag under the queue lock: a worker that has just read it as
+        // false holds the lock until it waits, so it cannot miss the wakeup.
+        let (lock, cvar) = &*self.task_queue;
+        let queue = lock.lock().unwrap_or_else(|e| e.into_inner());
         self.shutdown.store(true, Ordering::SeqCst);
-
-        // Wake up all workers
-        let (_, cvar) = &*self.task_queue;
+        drop(queue);
         cvar.notify_all();
 
         // Join all workers
@@ -590,18 +592,59 @@ pub extern "C" fn rt_executor_current_task_id() -> i64 {
 
 use crate::value::RuntimeValue;
 
-/// Handle for an isolated thread
-#[repr(C)]
-pub struct IsolatedThreadHandle {
-    /// Thread join handle (boxed to be SFFI-safe)
-    join_handle: Option<JoinHandle<RuntimeValue>>,
-    /// Thread ID
-    thread_id: u64,
-    /// Whether the thread has been joined
-    joined: AtomicBool,
+/// An isolated thread, with or without resource limits
+pub struct ThreadHandle {
+    /// The OS thread and what its worker was given. The one join that wins
+    /// takes both; otherwise they are dropped with the handle, which detaches.
+    worker: Mutex<Option<(JoinHandle<RuntimeValue>, Arc<WorkerInputs>)>>,
+    /// Set when the worker is done
+    done: Arc<AtomicBool>,
+    /// Only for a resource-limited thread
+    limits: Option<LimitState>,
 }
 
-// Track thread IDs
+/// Live handles by thread id. A handle is the id itself and is never reused, so
+/// one kept after its free names nothing. Every call works on its own reference:
+/// another thread may free the handle during a join. Twin of the generation
+/// handles in runtime_thread.c.
+/// The lock is held only to look up, add or remove an entry.
+///
+/// Isolated and limited threads share the table: callers may join or free a
+/// limited thread with the isolated functions.
+static THREADS: RwLock<BTreeMap<u64, Arc<ThreadHandle>>> = RwLock::new(BTreeMap::new());
+
+fn thread_of(handle: u64) -> Option<Arc<ThreadHandle>> {
+    THREADS.read().unwrap_or_else(|e| e.into_inner()).get(&handle).cloned()
+}
+
+impl ThreadHandle {
+    /// The worker's result; None when it panicked, and for every join but the
+    /// first. A limited thread records its violation whichever function joins it.
+    fn join(&self) -> Option<RuntimeValue> {
+        let worker = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let (thread, inputs) = worker?;
+        match thread.join() {
+            Ok(value) => {
+                // The worker's own pins are gone, so these are the last. Inputs that
+                // the spawner's scope left to the pins, and that the result may
+                // refer to, go to the joiner's scope.
+                crate::value::adopt_joined_orphans(value, &inputs.0);
+                Some(value)
+            }
+            Err(panic_info) => {
+                if let Some(limits) = &self.limits {
+                    limits.record(&*panic_info);
+                }
+                None
+            }
+        }
+    }
+
+    fn is_done(&self) -> bool {
+        self.done.load(Ordering::Acquire)
+    }
+}
+
 static NEXT_THREAD_ID: AtomicU64 = AtomicU64::new(1);
 
 // Twin of runtime_value.h rt_native_word_exceeds_user_va: a native closure
@@ -692,11 +735,131 @@ fn native_worker_closure_word(kind: i64, word: u64) -> Option<(u64, bool)> {
 /// immediate `v << 3` and the heap box of a wide |v|. Runs on the SPAWNER
 /// thread: the box may belong to the spawner's transient scope. Twin:
 /// runtime_thread.c rt_native_worker_arg.
-fn native_worker_arg(value: RuntimeValue, raw_worker_args: bool) -> Option<RuntimeValue> {
+fn native_worker_arg(
+    value: RuntimeValue,
+    raw_worker_args: bool,
+    created: &mut Vec<RuntimeValue>,
+) -> Option<RuntimeValue> {
     if raw_worker_args && (value.is_int() || value.as_heap_i64().is_some()) {
         return Some(RuntimeValue(value.as_int() as u64));
     }
-    value.clone_for_isolated_thread()
+    value.clone_for_isolated_thread_into(created)
+}
+
+/// The heap objects a worker was given: its registered closure and the copies
+/// of its arguments. They belong to the spawner's transient scope (or session),
+/// which may end first; the pins held here defer that until the worker is done
+/// AND its handle is joined or freed. Without a scope they are permanent, like
+/// any other object. Twin of the closure pin in runtime_thread.c RtThreadData.
+struct WorkerInputs(Vec<RuntimeValue>);
+
+impl Drop for WorkerInputs {
+    fn drop(&mut self) {
+        for value in &self.0 {
+            crate::value::heap_unpin(*value);
+        }
+    }
+}
+
+/// One accepted spawn: what the worker calls and what it is given.
+struct WorkerCall {
+    callable: NativeCallable,
+    args: Vec<RuntimeValue>,
+    /// Pinned until the worker returned and this call is dropped.
+    inputs: Arc<WorkerInputs>,
+    /// Told when the worker is done, also when it panicked.
+    done: Arc<AtomicBool>,
+}
+
+impl Drop for WorkerCall {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Release);
+    }
+}
+
+impl WorkerCall {
+    /// Runs on the SPAWNER thread. None = refused, with nothing kept.
+    fn prepare(kind: i64, closure_ptr: u64, args: &[RuntimeValue]) -> Option<Self> {
+        crate::value::note_user_threads_started();
+        let callable = unsafe { native_callable(kind, closure_ptr) }?;
+        let mut inputs = Vec::new();
+        let copies: Option<Vec<_>> = args
+            .iter()
+            .map(|arg| native_worker_arg(*arg, callable.raw_worker_args(), &mut inputs))
+            .collect();
+        let Some(args) = copies else {
+            inputs.into_iter().for_each(crate::value::free_transient_heap);
+            return None;
+        };
+        // Only a registered closure keeps its heap tag; a native record's
+        // address is 8-aligned and owned by the spawner's program.
+        if let NativeCallable::ClosureRecord { closure_ptr, .. } = callable {
+            if RuntimeValue(closure_ptr).is_heap() {
+                inputs.push(RuntimeValue(closure_ptr));
+            }
+        }
+        for value in &inputs {
+            crate::value::heap_pin(*value);
+        }
+        Some(Self {
+            callable,
+            args,
+            inputs: Arc::new(WorkerInputs(inputs)),
+            done: Arc::default(),
+        })
+    }
+
+    /// Run on a new OS thread, after `setup`. Answers the handle.
+    fn spawn(self, kind: &str, limits: Option<LimitState>, setup: impl FnOnce() + Send + 'static) -> u64 {
+        let id = NEXT_THREAD_ID.fetch_add(1, Ordering::SeqCst);
+        let inputs = Arc::clone(&self.inputs);
+        let done = Arc::clone(&self.done);
+        let worker = thread::Builder::new()
+            .name(format!("simple-{kind}-{id}"))
+            .spawn(move || {
+                setup();
+                self.run()
+            })
+            .expect("Failed to spawn isolated thread");
+        let thread = ThreadHandle {
+            worker: Mutex::new(Some((worker, inputs))),
+            done,
+            limits,
+        };
+        THREADS
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, Arc::new(thread));
+        id
+    }
+
+    /// Runs on the worker thread. A closure record's entry takes the record as
+    /// hidden first argument; a direct-function entry takes none (codegen calls
+    /// it with arg_vals[1..]). C twin: runtime_thread.c rt_isolated_wrapper.
+    fn run(self) -> RuntimeValue {
+        type Value = RuntimeValue;
+        unsafe {
+            match (&self.callable, self.args.as_slice()) {
+                (NativeCallable::ClosureRecord { entry, closure_ptr, .. }, &[a]) => {
+                    let func: extern "C" fn(u64, Value) -> Value = std::mem::transmute(*entry);
+                    func(*closure_ptr, a)
+                }
+                (NativeCallable::ClosureRecord { entry, closure_ptr, .. }, &[a, b]) => {
+                    let func: extern "C" fn(u64, Value, Value) -> Value = std::mem::transmute(*entry);
+                    func(*closure_ptr, a, b)
+                }
+                (NativeCallable::DirectFunction { entry, .. }, &[a]) => {
+                    let func: extern "C" fn(Value) -> Value = std::mem::transmute(*entry);
+                    func(a)
+                }
+                (NativeCallable::DirectFunction { entry, .. }, &[a, b]) => {
+                    let func: extern "C" fn(Value, Value) -> Value = std::mem::transmute(*entry);
+                    func(a, b)
+                }
+                _ => unreachable!("a worker takes one or two arguments"),
+            }
+        }
+    }
 }
 
 // True only when `addr` lies inside an executable PT_LOAD segment of a loaded
@@ -862,15 +1025,114 @@ fn native_words_readable(addr: usize, words: usize) -> Option<bool> {
     Some(true)
 }
 
-#[cfg(not(windows))]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn native_words_readable(addr: usize, words: usize) -> Option<bool> {
+    extern "C" {
+        static mach_task_self_: libc::mach_port_t;
+        fn mach_vm_read_overwrite(
+            target_task: libc::vm_map_t,
+            address: u64,
+            size: u64,
+            data: u64,
+            out_size: *mut u64,
+        ) -> libc::kern_return_t;
+    }
+    let mut copy = vec![0usize; words];
+    let bytes = std::mem::size_of_val(copy.as_slice()) as u64;
+    let mut copied = 0u64;
+    let kr = unsafe {
+        mach_vm_read_overwrite(
+            mach_task_self_,
+            addr as u64 & !NATIVE_PTR_TAG_BITS,
+            bytes,
+            copy.as_mut_ptr() as u64,
+            &mut copied,
+        )
+    };
+    Some(kr == 0 && copied == bytes)
+}
+
+// One system call that never faults, whatever the number of mappings.
+// /proc/self/maps answers where a seccomp filter refuses it.
+#[cfg(target_os = "linux")]
+fn native_words_readable(addr: usize, words: usize) -> Option<bool> {
+    let start = (addr as u64 & !NATIVE_PTR_TAG_BITS) as usize;
+    let mut copy = vec![0usize; words];
+    let bytes = std::mem::size_of_val(copy.as_slice());
+    let to = libc::iovec {
+        iov_base: copy.as_mut_ptr().cast(),
+        iov_len: bytes,
+    };
+    let from = libc::iovec {
+        iov_base: start as *mut libc::c_void,
+        iov_len: bytes,
+    };
+    let got = unsafe { libc::process_vm_readv(libc::getpid(), &to, 1, &from, 1, 0) };
+    if got >= 0 {
+        return Some(got as usize == bytes);
+    }
+    if std::io::Error::last_os_error().raw_os_error() == Some(libc::EFAULT) {
+        return Some(false);
+    }
+    let Some(last) = start.checked_add(bytes - 1) else {
+        return Some(false);
+    };
+    Some(native_mapping_access(start)?.0 && native_mapping_access(last)?.0)
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos", target_os = "ios")))]
 fn native_words_readable(_addr: usize, _words: usize) -> Option<bool> {
     None
 }
 
+// (readable, executable) of the mapping that holds `addr`, both false when
+// nothing is mapped there, None when /proc/self/maps cannot be read. Unlike the
+// ELF segment probe this also sees JIT code and heap pages.
+// ponytail: walks every mapping, only for generated code that is not a
+// registered closure; the C twin remembers code pages, add that if spawn shows.
+#[cfg(target_os = "linux")]
+fn native_mapping_access(addr: usize) -> Option<(bool, bool)> {
+    let addr = addr as u64 & !NATIVE_PTR_TAG_BITS;
+    let maps = std::fs::read("/proc/self/maps").ok().filter(|maps| !maps.is_empty())?;
+    for line in maps.split(|byte| *byte == b'\n') {
+        // lo-hi rwxp offset ...
+        let mut fields = line.split(|byte| *byte == b' ');
+        let range = std::str::from_utf8(fields.next()?).ok()?;
+        let Some((lo, hi)) = range.split_once('-') else {
+            continue;
+        };
+        let hex = |digits| u64::from_str_radix(digits, 16).ok();
+        if (hex(lo)?..hex(hi)?).contains(&addr) {
+            let perms = fields.next()?;
+            return Some((perms.first() == Some(&b'r'), perms.get(2) == Some(&b'x')));
+        }
+    }
+    Some((false, false))
+}
+
+// Some(true) when `addr` is executable, Some(false) when it provably is not,
+// None when this host cannot tell. native_address_is_code already sees every
+// mapping on Windows and Darwin. On ELF hosts it sees loaded objects only, so a
+// miss may be JIT code: Linux asks /proc/self/maps, the BSDs have no probe here.
+unsafe fn native_entry_is_code(addr: usize) -> Option<bool> {
+    if native_address_is_code(addr) {
+        return Some(true);
+    }
+    #[cfg(target_os = "linux")]
+    return native_mapping_access(addr).map(|(_, executable)| executable);
+    #[cfg(any(windows, target_os = "macos", target_os = "ios"))]
+    return Some(false);
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos", target_os = "ios")))]
+    return None;
+}
+
 // The explicit kind decides the word's encoding; the record SHAPE (bare
 // entry / direct-function record / closure record) is then read from the
-// payload itself (code-segment test + the record's marker word). A record that
-// is provably not readable is rejected, never dereferenced.
+// payload itself (code-segment test + the record's marker word). The payload must
+// be code, or a readable record whose first word is code; anything else, for
+// example an ordinary integer, is refused and never dereferenced or run. Where
+// the host cannot tell, the word is taken as the spawner declared it.
+// bug: isolated_thread_closure_slot_integer_jump_2026-12-22
 unsafe fn native_callable(kind: i64, closure_arg: u64) -> Option<NativeCallable> {
     // A natively compiled non-capturing fn value is its BARE entry address, with
     // raw i64 args; tag-decoding it would jump to entry >> 3 or entry - 1. A
@@ -920,28 +1182,31 @@ unsafe fn native_callable(kind: i64, closure_arg: u64) -> Option<NativeCallable>
     }
 
     if payload & 0x7 != 0 {
-        return Some(NativeCallable::DirectFunction {
+        // Too unaligned for a record.
+        return (native_entry_is_code(payload_addr) != Some(false)).then_some(NativeCallable::DirectFunction {
             entry: payload_addr,
             raw_worker_args,
         });
     }
 
-    if native_words_readable(payload_addr, 2 * NATIVE_RECORD_SLOT_WORDS) == Some(false) {
-        return None;
+    // Record first, so a record on an executable heap page is not run as code.
+    if native_words_readable(payload_addr, 2 * NATIVE_RECORD_SLOT_WORDS) != Some(false) {
+        let record = payload as *const u64;
+        let entry = usize::try_from(*record).unwrap_or(0);
+        if entry >= 4096 && native_entry_is_code(entry) != Some(false) {
+            return Some(if *record.add(1) == NATIVE_DIRECT_FUNCTION_RECORD_MARKER {
+                NativeCallable::DirectFunction { entry, raw_worker_args }
+            } else {
+                NativeCallable::ClosureRecord {
+                    entry,
+                    closure_ptr: payload,
+                    raw_worker_args,
+                }
+            });
+        }
     }
-    let Ok(entry) = usize::try_from(*(payload as *const u64)) else {
-        return None;
-    };
-    if entry < 4096 {
-        return None;
-    }
-    if *((payload as *const u64).add(1)) == NATIVE_DIRECT_FUNCTION_RECORD_MARKER {
-        return Some(NativeCallable::DirectFunction { entry, raw_worker_args });
-    }
-
-    Some(NativeCallable::ClosureRecord {
-        entry,
-        closure_ptr: payload,
+    (native_entry_is_code(payload_addr) == Some(true)).then_some(NativeCallable::DirectFunction {
+        entry: payload_addr,
         raw_worker_args,
     })
 }
@@ -972,42 +1237,14 @@ pub extern "C" fn rt_thread_spawn_isolated_kind(kind: i64, closure_ptr: u64, dat
 }
 
 fn spawn_isolated_kind(kind: i64, closure_ptr: u64, data: RuntimeValue) -> u64 {
-    crate::value::note_user_threads_started();
-    let Some(callable) = (unsafe { native_callable(kind, closure_ptr) }) else {
+    spawn_isolated_worker(kind, closure_ptr, &[data])
+}
+
+fn spawn_isolated_worker(kind: i64, closure_ptr: u64, args: &[RuntimeValue]) -> u64 {
+    let Some(call) = WorkerCall::prepare(kind, closure_ptr, args) else {
         return 0;
     };
-
-    let Some(copied_data) = native_worker_arg(data, callable.raw_worker_args()) else {
-        return 0;
-    };
-    let thread_id = NEXT_THREAD_ID.fetch_add(1, Ordering::SeqCst);
-
-    // Spawn the OS thread
-    let handle = thread::Builder::new()
-        .name(format!("simple-isolated-{}", thread_id))
-        .spawn(move || match callable {
-            NativeCallable::ClosureRecord { entry, closure_ptr, .. } => {
-                let func: extern "C" fn(u64, RuntimeValue) -> RuntimeValue = unsafe { std::mem::transmute(entry) };
-                func(closure_ptr, copied_data)
-            }
-            NativeCallable::DirectFunction { entry, .. } => {
-                // A direct-function entry takes no hidden environment
-                // argument (codegen calls it with arg_vals[1..]); C twin:
-                // runtime_thread.c rt_isolated_wrapper entry(data).
-                let func: extern "C" fn(RuntimeValue) -> RuntimeValue = unsafe { std::mem::transmute(entry) };
-                func(copied_data)
-            }
-        })
-        .expect("Failed to spawn isolated thread");
-
-    // Create and box the handle
-    let thread_handle = Box::new(IsolatedThreadHandle {
-        join_handle: Some(handle),
-        thread_id,
-        joined: AtomicBool::new(false),
-    });
-
-    Box::into_raw(thread_handle) as u64
+    call.spawn("isolated", None, || {})
 }
 
 /// Spawn an isolated thread with closure and explicit worker arguments.
@@ -1032,45 +1269,7 @@ pub extern "C" fn rt_thread_spawn_isolated_with_args_kind(
 }
 
 fn spawn_isolated_with_args_kind(kind: i64, closure_ptr: u64, data1: RuntimeValue, data2: RuntimeValue) -> u64 {
-    crate::value::note_user_threads_started();
-    let Some(callable) = (unsafe { native_callable(kind, closure_ptr) }) else {
-        return 0;
-    };
-
-    let Some(copied_data1) = native_worker_arg(data1, callable.raw_worker_args()) else {
-        return 0;
-    };
-    let Some(copied_data2) = native_worker_arg(data2, callable.raw_worker_args()) else {
-        return 0;
-    };
-    let thread_id = NEXT_THREAD_ID.fetch_add(1, Ordering::SeqCst);
-
-    // Spawn the OS thread
-    let handle = thread::Builder::new()
-        .name(format!("simple-isolated-{}", thread_id))
-        .spawn(move || match callable {
-            NativeCallable::ClosureRecord { entry, closure_ptr, .. } => {
-                let func: extern "C" fn(u64, RuntimeValue, RuntimeValue) -> RuntimeValue =
-                    unsafe { std::mem::transmute(entry) };
-                func(closure_ptr, copied_data1, copied_data2)
-            }
-            NativeCallable::DirectFunction { entry, .. } => {
-                // No hidden environment argument; C twin: entry(data1, data2).
-                let func: extern "C" fn(RuntimeValue, RuntimeValue) -> RuntimeValue =
-                    unsafe { std::mem::transmute(entry) };
-                func(copied_data1, copied_data2)
-            }
-        })
-        .expect("Failed to spawn isolated thread");
-
-    // Create and box the handle
-    let thread_handle = Box::new(IsolatedThreadHandle {
-        join_handle: Some(handle),
-        thread_id,
-        joined: AtomicBool::new(false),
-    });
-
-    Box::into_raw(thread_handle) as u64
+    spawn_isolated_worker(kind, closure_ptr, &[data1, data2])
 }
 
 /// Join an isolated thread and get its result.
@@ -1083,28 +1282,9 @@ fn spawn_isolated_with_args_kind(kind: i64, closure_ptr: u64, data1: RuntimeValu
 /// The result value from the thread, or NIL if already joined or invalid
 #[no_mangle]
 pub extern "C" fn rt_thread_join(handle: u64) -> RuntimeValue {
-    if handle == 0 {
-        return RuntimeValue::NIL;
-    }
-
-    let handle_ptr = handle as *mut IsolatedThreadHandle;
-
-    unsafe {
-        // Check if already joined
-        if (*handle_ptr).joined.swap(true, Ordering::SeqCst) {
-            return RuntimeValue::NIL;
-        }
-
-        // Take the join handle
-        if let Some(join_handle) = (*handle_ptr).join_handle.take() {
-            match join_handle.join() {
-                Ok(result) => result,
-                Err(_) => RuntimeValue::NIL, // Thread panicked
-            }
-        } else {
-            RuntimeValue::NIL
-        }
-    }
+    thread_of(handle)
+        .and_then(|thread| thread.join())
+        .unwrap_or(RuntimeValue::NIL)
 }
 
 /// Check if an isolated thread has completed without blocking.
@@ -1113,56 +1293,23 @@ pub extern "C" fn rt_thread_join(handle: u64) -> RuntimeValue {
 /// 1 if completed, 0 if still running
 #[no_mangle]
 pub extern "C" fn rt_thread_is_done(handle: u64) -> i64 {
-    if handle == 0 {
-        return 1;
-    }
-
-    let handle_ptr = handle as *mut IsolatedThreadHandle;
-
-    unsafe {
-        if (*handle_ptr).joined.load(Ordering::SeqCst) {
-            return 1;
-        }
-
-        // Check if the thread is finished (thread handle is_finished)
-        if let Some(ref join_handle) = (*handle_ptr).join_handle {
-            if join_handle.is_finished() {
-                1
-            } else {
-                0
-            }
-        } else {
-            1 // No handle means already joined
-        }
-    }
+    thread_of(handle).is_none_or(|thread| thread.is_done()) as i64
 }
 
 /// Get the thread ID of an isolated thread.
 #[no_mangle]
 pub extern "C" fn rt_thread_id(handle: u64) -> i64 {
-    if handle == 0 {
-        return 0;
-    }
-
-    let handle_ptr = handle as *mut IsolatedThreadHandle;
-
-    unsafe { (*handle_ptr).thread_id as i64 }
+    // The handle is the id.
+    thread_of(handle).map_or(0, |_| handle as i64)
 }
 
 /// Free an isolated thread handle.
 /// If the thread hasn't been joined, it will be detached.
 #[no_mangle]
 pub extern "C" fn rt_thread_free(handle: u64) {
-    if handle == 0 {
-        return;
-    }
-
-    let handle_ptr = handle as *mut IsolatedThreadHandle;
-
-    unsafe {
-        // Drop the boxed handle, which will detach the thread if not joined
-        drop(Box::from_raw(handle_ptr));
-    }
+    // Dropped outside the lock.
+    let thread = THREADS.write().unwrap_or_else(|e| e.into_inner()).remove(&handle);
+    drop(thread);
 }
 
 /// Get the number of available CPU cores.
@@ -1212,15 +1359,9 @@ const VIOLATION_FILE_DESCRIPTOR: i64 = 3;
 const VIOLATION_THREAD_LIMIT: i64 = 4;
 const VIOLATION_UNKNOWN: i64 = 5;
 
-/// Handle for a resource-limited thread
-#[repr(C)]
-pub struct LimitedThreadHandle {
-    /// Thread join handle
-    join_handle: Option<JoinHandle<RuntimeValue>>,
-    /// Thread ID
-    thread_id: u64,
-    /// Whether the thread has been joined
-    joined: AtomicBool,
+/// What a resource-limited thread was allowed, and what it exceeded
+#[derive(Default)]
+struct LimitState {
     /// Whether the thread was killed due to resource limit
     was_killed: AtomicBool,
     /// The violation type (if killed)
@@ -1230,8 +1371,30 @@ pub struct LimitedThreadHandle {
     /// Resource limits applied to this thread
     cpu_time_limit: Option<u64>,
     memory_limit: Option<u64>,
-    fd_limit: Option<u64>,
-    thread_limit: Option<u64>,
+}
+
+impl LimitState {
+    /// The worker panicked: guess from the message which limit it hit.
+    fn record(&self, panic_info: &(dyn std::any::Any + Send)) {
+        let message = panic_info.downcast_ref::<&str>().copied().unwrap_or_default();
+        let (kind, limit) = if message.contains("SIGXCPU") || message.contains("CPU time") {
+            (VIOLATION_CPU_TIME, self.cpu_time_limit)
+        } else if message.contains("memory") || message.contains("allocation") {
+            (VIOLATION_MEMORY, self.memory_limit)
+        } else {
+            (VIOLATION_UNKNOWN, None)
+        };
+        self.was_killed.store(true, Ordering::SeqCst);
+        self.violation_type.store(kind as u64, Ordering::SeqCst);
+        if let Some(limit) = limit {
+            self.violation_value.store(limit, Ordering::SeqCst);
+        }
+    }
+}
+
+/// One field of a limited thread; None for any other handle.
+fn limit_state<T>(handle: u64, read: impl FnOnce(&LimitState) -> T) -> Option<T> {
+    thread_of(handle)?.limits.as_ref().map(read)
 }
 
 /// Spawn a resource-limited isolated thread.
@@ -1258,15 +1421,18 @@ pub extern "C" fn rt_thread_spawn_limited(
     fd_limit: i64,
     thread_limit: i64,
 ) -> u64 {
-    crate::value::note_user_threads_started();
-    let Some(callable) = (unsafe { native_callable(RT_WORKER_CLOSURE_VALUE, closure_ptr) }) else {
-        return 0;
-    };
+    spawn_limited_worker(
+        closure_ptr,
+        &[data],
+        [cpu_seconds, memory_bytes, fd_limit, thread_limit],
+    )
+}
 
-    let Some(copied_data) = native_worker_arg(data, callable.raw_worker_args()) else {
+fn spawn_limited_worker(closure_ptr: u64, args: &[RuntimeValue], limits: [i64; 4]) -> u64 {
+    let [cpu_seconds, memory_bytes, fd_limit, thread_limit] = limits;
+    let Some(call) = WorkerCall::prepare(RT_WORKER_CLOSURE_VALUE, closure_ptr, args) else {
         return 0;
     };
-    let thread_id = NEXT_THREAD_ID.fetch_add(1, Ordering::SeqCst);
 
     // Prepare resource limits
     let cpu_limit = if cpu_seconds >= 0 {
@@ -1287,53 +1453,25 @@ pub extern "C" fn rt_thread_spawn_limited(
     };
 
     // Spawn the OS thread with resource limits
-    let handle = thread::Builder::new()
-        .name(format!("simple-limited-{}", thread_id))
-        .spawn(move || {
-            // Apply resource limits at the start of the thread
-            let limits = RustResourceLimits {
-                cpu_time: cpu_limit.map(Duration::from_secs),
-                memory: mem_limit,
-                file_descriptors: fd_lim,
-                threads: thread_lim,
-            };
-
-            if let Err(e) = apply_resource_limits(&limits) {
-                tracing::error!("Failed to apply resource limits: {}", e);
-                // Continue execution even if limits fail to apply
-            }
-
-            match callable {
-                NativeCallable::ClosureRecord { entry, closure_ptr, .. } => {
-                    let func: extern "C" fn(u64, RuntimeValue) -> RuntimeValue = unsafe { std::mem::transmute(entry) };
-                    func(closure_ptr, copied_data)
-                }
-                NativeCallable::DirectFunction { entry, .. } => {
-                    // A direct-function entry takes no hidden environment
-                    // argument (codegen calls it with arg_vals[1..]); C twin:
-                    // runtime_thread.c rt_isolated_wrapper entry(data).
-                    let func: extern "C" fn(RuntimeValue) -> RuntimeValue = unsafe { std::mem::transmute(entry) };
-                    func(copied_data)
-                }
-            }
-        })
-        .expect("Failed to spawn limited thread");
-
-    // Create and box the handle
-    let thread_handle = Box::new(LimitedThreadHandle {
-        join_handle: Some(handle),
-        thread_id,
-        joined: AtomicBool::new(false),
-        was_killed: AtomicBool::new(false),
-        violation_type: AtomicU64::new(VIOLATION_NONE as u64),
-        violation_value: AtomicU64::new(0),
+    let state = LimitState {
         cpu_time_limit: cpu_limit,
         memory_limit: mem_limit,
-        fd_limit: fd_lim,
-        thread_limit: thread_lim,
-    });
+        ..LimitState::default()
+    };
+    call.spawn("limited", Some(state), move || {
+        // Apply resource limits at the start of the thread
+        let limits = RustResourceLimits {
+            cpu_time: cpu_limit.map(Duration::from_secs),
+            memory: mem_limit,
+            file_descriptors: fd_lim,
+            threads: thread_lim,
+        };
 
-    Box::into_raw(thread_handle) as u64
+        if let Err(e) = apply_resource_limits(&limits) {
+            tracing::error!("Failed to apply resource limits: {}", e);
+            // Continue execution even if limits fail to apply
+        }
+    })
 }
 
 /// Spawn a resource-limited isolated thread with explicit worker arguments.
@@ -1347,84 +1485,11 @@ pub extern "C" fn rt_thread_spawn_limited_with_args(
     fd_limit: i64,
     thread_limit: i64,
 ) -> u64 {
-    crate::value::note_user_threads_started();
-    let Some(callable) = (unsafe { native_callable(RT_WORKER_CLOSURE_VALUE, closure_ptr) }) else {
-        return 0;
-    };
-
-    let Some(copied_data1) = native_worker_arg(data1, callable.raw_worker_args()) else {
-        return 0;
-    };
-    let Some(copied_data2) = native_worker_arg(data2, callable.raw_worker_args()) else {
-        return 0;
-    };
-    let thread_id = NEXT_THREAD_ID.fetch_add(1, Ordering::SeqCst);
-
-    // Prepare resource limits
-    let cpu_limit = if cpu_seconds >= 0 {
-        Some(cpu_seconds as u64)
-    } else {
-        None
-    };
-    let mem_limit = if memory_bytes >= 0 {
-        Some(memory_bytes as u64)
-    } else {
-        None
-    };
-    let fd_lim = if fd_limit >= 0 { Some(fd_limit as u64) } else { None };
-    let thread_lim = if thread_limit >= 0 {
-        Some(thread_limit as u64)
-    } else {
-        None
-    };
-
-    // Spawn the OS thread with resource limits
-    let handle = thread::Builder::new()
-        .name(format!("simple-limited-{}", thread_id))
-        .spawn(move || {
-            // Apply resource limits at the start of the thread
-            let limits = RustResourceLimits {
-                cpu_time: cpu_limit.map(Duration::from_secs),
-                memory: mem_limit,
-                file_descriptors: fd_lim,
-                threads: thread_lim,
-            };
-
-            if let Err(e) = apply_resource_limits(&limits) {
-                tracing::error!("Failed to apply resource limits: {}", e);
-            }
-
-            match callable {
-                NativeCallable::ClosureRecord { entry, closure_ptr, .. } => {
-                    let func: extern "C" fn(u64, RuntimeValue, RuntimeValue) -> RuntimeValue =
-                        unsafe { std::mem::transmute(entry) };
-                    func(closure_ptr, copied_data1, copied_data2)
-                }
-                NativeCallable::DirectFunction { entry, .. } => {
-                    // No hidden environment argument; C twin: entry(data1, data2).
-                    let func: extern "C" fn(RuntimeValue, RuntimeValue) -> RuntimeValue =
-                        unsafe { std::mem::transmute(entry) };
-                    func(copied_data1, copied_data2)
-                }
-            }
-        })
-        .expect("Failed to spawn limited thread");
-
-    // Create and box the handle
-    let thread_handle = Box::new(LimitedThreadHandle {
-        join_handle: Some(handle),
-        thread_id,
-        joined: AtomicBool::new(false),
-        was_killed: AtomicBool::new(false),
-        violation_type: AtomicU64::new(VIOLATION_NONE as u64),
-        violation_value: AtomicU64::new(0),
-        cpu_time_limit: cpu_limit,
-        memory_limit: mem_limit,
-        fd_limit: fd_lim,
-        thread_limit: thread_lim,
-    });
-
-    Box::into_raw(thread_handle) as u64
+    spawn_limited_worker(
+        closure_ptr,
+        &[data1, data2],
+        [cpu_seconds, memory_bytes, fd_limit, thread_limit],
+    )
 }
 
 /// Join a resource-limited thread and get its result.
@@ -1434,60 +1499,7 @@ pub extern "C" fn rt_thread_spawn_limited_with_args(
 /// The result value from the thread, or NIL if the thread was killed/failed
 #[no_mangle]
 pub extern "C" fn rt_thread_join_limited(handle: u64) -> RuntimeValue {
-    if handle == 0 {
-        return RuntimeValue::NIL;
-    }
-
-    let handle_ptr = handle as *mut LimitedThreadHandle;
-
-    unsafe {
-        // Check if already joined
-        if (*handle_ptr).joined.swap(true, Ordering::SeqCst) {
-            return RuntimeValue::NIL;
-        }
-
-        // Take the join handle
-        if let Some(join_handle) = (*handle_ptr).join_handle.take() {
-            match join_handle.join() {
-                Ok(result) => result,
-                Err(panic_info) => {
-                    // Thread panicked - check if it was due to a resource limit
-                    (*handle_ptr).was_killed.store(true, Ordering::SeqCst);
-
-                    // Try to determine the violation type from the panic message
-                    if let Some(msg) = panic_info.downcast_ref::<&str>() {
-                        if msg.contains("SIGXCPU") || msg.contains("CPU time") {
-                            (*handle_ptr)
-                                .violation_type
-                                .store(VIOLATION_CPU_TIME as u64, Ordering::SeqCst);
-                            if let Some(cpu_limit) = (*handle_ptr).cpu_time_limit {
-                                (*handle_ptr).violation_value.store(cpu_limit, Ordering::SeqCst);
-                            }
-                        } else if msg.contains("memory") || msg.contains("allocation") {
-                            (*handle_ptr)
-                                .violation_type
-                                .store(VIOLATION_MEMORY as u64, Ordering::SeqCst);
-                            if let Some(mem_limit) = (*handle_ptr).memory_limit {
-                                (*handle_ptr).violation_value.store(mem_limit, Ordering::SeqCst);
-                            }
-                        } else {
-                            (*handle_ptr)
-                                .violation_type
-                                .store(VIOLATION_UNKNOWN as u64, Ordering::SeqCst);
-                        }
-                    } else {
-                        (*handle_ptr)
-                            .violation_type
-                            .store(VIOLATION_UNKNOWN as u64, Ordering::SeqCst);
-                    }
-
-                    RuntimeValue::NIL
-                }
-            }
-        } else {
-            RuntimeValue::NIL
-        }
-    }
+    rt_thread_join(handle)
 }
 
 /// Check if a limited thread was killed due to a resource violation.
@@ -1496,19 +1508,7 @@ pub extern "C" fn rt_thread_join_limited(handle: u64) -> RuntimeValue {
 /// 1 if the thread was killed, 0 otherwise
 #[no_mangle]
 pub extern "C" fn rt_thread_was_killed(handle: u64) -> i64 {
-    if handle == 0 {
-        return 0;
-    }
-
-    let handle_ptr = handle as *mut LimitedThreadHandle;
-
-    unsafe {
-        if (*handle_ptr).was_killed.load(Ordering::SeqCst) {
-            1
-        } else {
-            0
-        }
-    }
+    limit_state(handle, |limits| limits.was_killed.load(Ordering::SeqCst)).unwrap_or(false) as i64
 }
 
 /// Get the violation type for a killed thread.
@@ -1517,13 +1517,7 @@ pub extern "C" fn rt_thread_was_killed(handle: u64) -> i64 {
 /// 0 = None, 1 = CPU time, 2 = Memory, 3 = FD, 4 = Thread, 5 = Unknown
 #[no_mangle]
 pub extern "C" fn rt_thread_get_violation_type(handle: u64) -> i64 {
-    if handle == 0 {
-        return VIOLATION_NONE;
-    }
-
-    let handle_ptr = handle as *mut LimitedThreadHandle;
-
-    unsafe { (*handle_ptr).violation_type.load(Ordering::SeqCst) as i64 }
+    limit_state(handle, |limits| limits.violation_type.load(Ordering::SeqCst) as i64).unwrap_or(VIOLATION_NONE)
 }
 
 /// Get the violation value for a killed thread (e.g., the limit that was exceeded).
@@ -1532,13 +1526,7 @@ pub extern "C" fn rt_thread_get_violation_type(handle: u64) -> i64 {
 /// The value associated with the violation (seconds, bytes, count, etc.)
 #[no_mangle]
 pub extern "C" fn rt_thread_get_violation_value(handle: u64) -> i64 {
-    if handle == 0 {
-        return 0;
-    }
-
-    let handle_ptr = handle as *mut LimitedThreadHandle;
-
-    unsafe { (*handle_ptr).violation_value.load(Ordering::SeqCst) as i64 }
+    limit_state(handle, |limits| limits.violation_value.load(Ordering::SeqCst) as i64).unwrap_or(0)
 }
 
 /// Check if a limited thread has completed without blocking.
@@ -1547,55 +1535,33 @@ pub extern "C" fn rt_thread_get_violation_value(handle: u64) -> i64 {
 /// 1 if completed, 0 if still running
 #[no_mangle]
 pub extern "C" fn rt_thread_is_done_limited(handle: u64) -> i64 {
-    if handle == 0 {
-        return 1;
-    }
-
-    let handle_ptr = handle as *mut LimitedThreadHandle;
-
-    unsafe {
-        if (*handle_ptr).joined.load(Ordering::SeqCst) {
-            return 1;
-        }
-
-        if let Some(ref join_handle) = (*handle_ptr).join_handle {
-            if join_handle.is_finished() {
-                1
-            } else {
-                0
-            }
-        } else {
-            1
-        }
-    }
+    rt_thread_is_done(handle)
 }
 
 /// Get the thread ID of a limited thread.
 #[no_mangle]
 pub extern "C" fn rt_thread_id_limited(handle: u64) -> i64 {
-    if handle == 0 {
-        return 0;
-    }
-
-    let handle_ptr = handle as *mut LimitedThreadHandle;
-
-    unsafe { (*handle_ptr).thread_id as i64 }
+    rt_thread_id(handle)
 }
 
 /// Free a limited thread handle.
 #[no_mangle]
 pub extern "C" fn rt_thread_free_limited(handle: u64) {
-    if handle == 0 {
-        return;
-    }
-
-    let handle_ptr = handle as *mut LimitedThreadHandle;
-
-    unsafe {
-        drop(Box::from_raw(handle_ptr));
-    }
+    rt_thread_free(handle)
 }
 
 #[cfg(test)]
 #[path = "executor_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "executor_lifetime_tests.rs"]
+mod lifetime_tests;
+
+#[cfg(test)]
+#[path = "executor_callable_tests.rs"]
+mod callable_tests;
+
+#[cfg(test)]
+#[path = "executor_handle_tests.rs"]
+mod handle_tests;

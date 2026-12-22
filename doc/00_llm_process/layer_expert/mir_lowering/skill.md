@@ -2121,6 +2121,28 @@ static only, with no refcount and no struct header:
 - `[0 as u8]` and `[0 as u8; n]` are `[u8]` (`binding_narrow_cast_array_type`). A literal that does not fit is E1003 in a declared or inferred slot and as an arithmetic compound operand, stricter than the seed; a bit pattern or shift count is not checked.
 - Bug: `selfhosted_hir_interp_narrow_cast_store_keeps_wide_2026-12-22`. Spec: `test/01_unit/compiler/backend/interpreter_narrow_cast_store_spec.spl`.
 
+### Two generic call results under one operator (2026-12-22)
+
+- A free generic `-> T` result is a tagged word and stays `T`-typed; its consumer decodes it. An operator decodes an erased operand to the type of the plain operand beside it (`decode_erased_binop_operands`).
+- Two erased operands have no plain side. `erased_scalar_result_types` holds, per result local, the scalar type the call bound `T` to from its arguments (`remember_erased_scalar_call_result`); both operands are decoded only when both have a record. Unary `-` and `~` read the same record. A `val` binding copies it, a `var` does not.
+- A new per-local table needs: the field, `module_lowering.spl` init, the reset in `function_lowering.spl`, both `saved_N` blocks (`expr_dispatch.spl`, `enum_payload_structural_eq_v1.spl`) and `native_trait_thunks.spl`.
+- Still open: an operator inside a generic body (`a + b` with `a, b: T`) computes on the boxes.
+- Bug: `native_generic_result_pair_arithmetic_on_tagged_words_2026-12-22`. Spec: `test/01_unit/compiler/mir/generic_result_arithmetic_spec.spl`.
+
+### u64 results keep the type (2026-12-22)
+
+- Both native backends and the HIR interpreter read the sign of `>>` from the type of the left operand; LLVM reads `/ %` and ordering from either operand.
+- `+ - * / % ** & | ^` of two u64 and `<< >>` of a u64 have MIR type u64 (they were i64, so `(a + b) >> n` was an arithmetic shift). An i64 initializer of a declared u64 binding is cast.
+- HIR puts the u64 type on those expressions and on the left operand of a u64 shift; a bare name carries no type in HIR.
+- Still open: `/ %` and ordering of two u64 on the HIR interpreter are signed.
+- Bug: `selfhosted_u64_shift_right_sign_fills_2026-12-22`. Spec: `test/01_unit/compiler/mir/u64_shift_right_unsigned_spec.spl`.
+
+### `~` and `-` keep the operand's type (2026-12-22)
+
+- HIR types `-x` and `~x` with the type of a narrow operand, signed or unsigned, and with `u64` for a `u64`; the interpreter wraps, and native code already lowered at the operand's type. `~0u32` is 4294967295 on both self-hosted lanes.
+- The Rust seed differs (-1) and its two lanes disagree with each other on a following shift, so it is not the reference here.
+- Bug: `selfhosted_unsigned_bitnot_lanes_disagree_2026-12-22`. Spec: `test/01_unit/compiler/mir/unsigned_bitnot_width_spec.spl`.
+
 ### Named nested functions that call themselves (2026-12-22)
 
 - `fn NAME(...)` in statement position is `val NAME = <lambda>` with `Stmt.binds_named_fn`; HIR defines NAME before the body, so the body reads the binding's own symbol. Ask `hir_local_fn_calls_itself(symbol, init)`; do not infer it from names.

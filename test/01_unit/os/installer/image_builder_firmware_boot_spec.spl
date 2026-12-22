@@ -1,0 +1,48 @@
+"""
+## Purpose and audience
+An x86_64 disk image from the SimpleOS image builder must hold what UEFI
+firmware needs to start it: a real loader and a config the loader can open.
+Audience: SimpleOS installer engineers. Needs a POSIX shell, clang and the
+fetched font asset (sh scripts/setup/fetch-large-assets.shs).
+"""
+# @tag:unix
+# @cover src/os/installer/image_builder.spl
+# @cover scripts/os/make_os_disk.c
+# bug: doc/08_tracking/bug/db/simpleos_image_builder_disk_not_firmware_bootable_2026-12-22.sdn
+
+use std.spec
+use std.spec.step
+use std.io_runtime.{env_get, env_set}
+use std.nogc_sync_mut.io.process_ops.{process_run}
+use os.installer.image_builder.{build_install_image, MIN_IMAGE_SIZE_MB_V1}
+use os.tools.pkg.pkg_format.{PkgArch}
+
+val _DIR = "build/test-artifacts/image-builder-firmware"
+
+fn shell(command: text) -> text:
+    val (out, _err, _code) = process_run("/bin/sh", ["-c", command])
+    out.trim()
+
+fn error_of(result: Result<text, text>) -> text:
+    match result:
+        Ok(_): ""
+        Err(message): message
+
+describe "x86_64 disk image firmware boot files":
+    it "stores the real loader and its config under the name the loader opens":
+        step("Build a disk image")
+        shell("rm -rf {_DIR} && mkdir -p {_DIR} && echo kernel > {_DIR}/kernel.elf")
+        val image = "{_DIR}/os.img"
+        expect(error_of(build_install_image(PkgArch.X86_64, "{_DIR}/kernel.elf", "", image, MIN_IMAGE_SIZE_MB_V1))).to_equal("")
+        step("Search the raw image")
+        expect(shell("grep -ac SIMPLEOS_UEFI_BOOTLOADER_MISSING {image}")).to_equal("0")
+        # Long names are UTF-16; the first name entry holds "limin".
+        expect(shell("LC_ALL=C grep -qaP 'l\\x00i\\x00m\\x00i\\x00n\\x00' {image} && echo found")).to_equal("found")
+
+    it "refuses to build when the loader cannot be found":
+        step("Point the loader at a missing file")
+        val saved = env_get("SIMPLEOS_UEFI_BOOTLOADER") ?? ""
+        env_set("SIMPLEOS_UEFI_BOOTLOADER", "{_DIR}/no-such-loader.efi")
+        val message = error_of(build_install_image(PkgArch.X86_64, "{_DIR}/kernel.elf", "", "{_DIR}/none.img", MIN_IMAGE_SIZE_MB_V1))
+        env_set("SIMPLEOS_UEFI_BOOTLOADER", saved)
+        expect(message).to_contain("UEFI bootloader not found")

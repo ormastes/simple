@@ -17,6 +17,7 @@
 #define _GNU_SOURCE
 #endif
 
+#include "../runtime_oom_private.h"
 #include "async_driver.h"
 
 #include <sys/epoll.h>
@@ -355,10 +356,9 @@ static bool done_queue_push_locked(epoll_driver* ed, spl_completion c) {
     int64_t used = ed->done_tail - ed->done_head;
     if (used >= ed->done_cap) {
         int64_t new_cap = ed->done_cap * 2;
-        spl_completion* next = (spl_completion*)malloc(
-            (size_t)new_cap * sizeof(spl_completion));
-        if (!next)
-            return false;
+        /* A dropped completion would leave its waiter waiting for ever. */
+        spl_completion* next = (spl_completion*)rt_oom_malloc(
+            "completion queue", (size_t)new_cap * sizeof(spl_completion));
         int64_t mask = ed->done_cap - 1;
         for (int64_t i = 0; i < used; i++) {
             next[i] = ed->done_queue[(ed->done_head + i) & mask];
@@ -1420,8 +1420,10 @@ spl_driver* spl_driver_create_epoll(int64_t queue_depth) {
     for (int i = 0; i < ed->pool_size; i++) {
         if (pthread_create(&ed->pool_threads[i], NULL, pool_worker, ed) != 0) {
             /* Partial thread creation — shut down what we started */
+            pthread_mutex_lock(&ed->work_mutex); /* or a worker misses the wakeup */
             ed->shutdown = 1;
             pthread_cond_broadcast(&ed->work_cond);
+            pthread_mutex_unlock(&ed->work_mutex);
             for (int j = 0; j < i; j++) {
                 pthread_join(ed->pool_threads[j], NULL);
             }

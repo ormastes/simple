@@ -244,8 +244,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PLATFORM: ${{ matrix.target.platform }}
           VARIANT: ${{ needs.select.outputs.variant }}
+          CHANNEL: ${{ needs.select.outputs.channel }}
           SIMPLE_RC_TAG: ${{ needs.select.outputs.simple_rc_tag }}
           TOOLS_RC_TAG: ${{ needs.select.outputs.tools_rc_tag }}
+          ALLOW_SIMPLE_FALLBACK: ${{ inputs.simple_rc_tag == '' && needs.select.outputs.channel == 'rc' && 'true' || 'false' }}
+          ALLOW_TOOLS_FALLBACK: ${{ inputs.tools_rc_tag == '' && needs.select.outputs.channel == 'rc' && 'true' || 'false' }}
         run: |
           set -euo pipefail
           . ./scripts/lib/host.shs
@@ -285,31 +288,118 @@ jobs:
             *) TRIPLE="$PLATFORM" ;;
           esac
 
+          BASE_VER=$(sed 's/-.*$//' VERSION | tr -d ' \r\n')
+          BASE_VER_RE=$(printf '%s' "$BASE_VER" | sed 's/\./\\./g')
+          RELEASES_INDEX=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | select(.draft != true) | .tag_name as $t | .prerelease as $p | .assets[].name | "\($t)\t\($p)\t\(.)"')
+
+          rank_rc_tags_desc() {
+            local _tag_re="$1"
+            printf '%s\n' "$RELEASES_INDEX" | _tag_re="$_tag_re" awk -F '\t' '
+              $2 == "true" && $1 ~ ENVIRON["_tag_re"] {
+                t = $1
+                if (seen[t]++) next
+                v = t
+                sub(/^(tools-v|tools-|compiler-v|rc-)/, "", v)
+                rc_num = 0; rc_sub = 0
+                if (v ~ /-rc\./) {
+                  split(v, parts, "-rc\\.")
+                  base = parts[1]
+                  split(parts[2], rcs, "\\.")
+                  rc_num = rcs[1] + 0
+                  rc_sub = (rcs[2] != "") ? (rcs[2] + 0) : 0
+                } else {
+                  base = v
+                }
+                split(base, nums, "\\.")
+                printf "%06d.%06d.%06d.%06d.%06d\t%s\n", nums[1]+0, nums[2]+0, nums[3]+0, rc_num, rc_sub, t
+              }
+            ' | LC_ALL=C sort -r | awk -F '\t' '{ print $2 }'
+          }
+
+          match_asset_in_tag() {
+            local _tag="$1" _asset_re="$2" _hit=""
+            if printf '%s\n' "$RELEASES_INDEX" | awk -F '\t' -v t="$_tag" '$1 == t { found = 1; exit } END { exit !found }'; then
+              _hit=$(printf '%s\n' "$RELEASES_INDEX" | awk -F '\t' -v t="$_tag" '$1 == t { print $3 }' \
+                | grep -E "$_asset_re" | head -n 1 || true)
+            else
+              _hit=$(gh release view "$_tag" --repo "$GITHUB_REPOSITORY" --json assets \
+                --jq '.assets[].name' | grep -E "$_asset_re" | head -n 1 || true)
+            fi
+            printf '%s\n' "$_hit"
+          }
+
+          find_release_asset() {
+            local _pref="$1" _allow_fb="$2" _tag_re="$3" _asset_re="$4" _asset="" _cand="" _ranked=""
+            _found_tag=""
+            _found_asset=""
+            if [ -n "$_pref" ]; then
+              _asset=$(match_asset_in_tag "$_pref" "$_asset_re")
+              if [ -n "$_asset" ]; then
+                _found_tag="$_pref"
+                _found_asset="$_asset"
+                return 0
+              fi
+            fi
+            if [ "$_allow_fb" != "true" ]; then
+              return 1
+            fi
+            _ranked=$(rank_rc_tags_desc "$_tag_re")
+            while IFS= read -r _cand; do
+              [ -n "$_cand" ] || continue
+              [ "$_cand" = "$_pref" ] && continue
+              _asset=$(printf '%s\n' "$RELEASES_INDEX" | awk -F '\t' -v t="$_cand" '$1 == t { print $3 }' \
+                | grep -E "$_asset_re" | head -n 1 || true)
+              if [ -n "$_asset" ]; then
+                _found_tag="$_cand"
+                _found_asset="$_asset"
+                return 0
+              fi
+            done <<< "$_ranked"
+            return 1
+          }
+
+          compiler_tag_re="^(rc-${BASE_VER_RE}-rc\\.[0-9]+(\\.[0-9]+)?|compiler-v${BASE_VER_RE}-rc\\.[0-9]+(\\.[0-9]+)?)$"
+          tools_tag_re="^(tools-${BASE_VER_RE}-rc\\.[1-9][0-9]*(\\.[1-9][0-9]*)?|tools-v${BASE_VER_RE}-rc\\.[1-9][0-9]*(\\.[1-9][0-9]*)?)$"
+
           spk_pat="^simple-bootstrap-.*-(${PLATFORM}|${TRIPLE})${var_sfx}\\.spk$"
-          spk_asset=$(gh release view "$SIMPLE_RC_TAG" --repo "$GITHUB_REPOSITORY" --json assets \
-            --jq '.assets[].name' | grep -E "$spk_pat" | head -n 1 || true)
-          [ -n "$spk_asset" ] || { echo "No compiler SPK matching $spk_pat in $SIMPLE_RC_TAG" >&2; exit 1; }
-          gh release download "$SIMPLE_RC_TAG" --repo "$GITHUB_REPOSITORY" \
+          spk_tag=""
+          spk_asset=""
+          if find_release_asset "$SIMPLE_RC_TAG" "$ALLOW_SIMPLE_FALLBACK" "$compiler_tag_re" "$spk_pat"; then
+            spk_tag="$_found_tag"
+            spk_asset="$_found_asset"
+          fi
+          [ -n "$spk_asset" ] || { echo "No compiler SPK matching $spk_pat in $SIMPLE_RC_TAG (fallback=$ALLOW_SIMPLE_FALLBACK, channel=$CHANNEL, base=$BASE_VER)" >&2; exit 1; }
+          if [ "$spk_tag" != "$SIMPLE_RC_TAG" ]; then
+            echo "::warning::Using compiler SPK $spk_asset from fallback release $spk_tag for $PLATFORM (preferred $SIMPLE_RC_TAG had no match)"
+          fi
+          gh release download "$spk_tag" --repo "$GITHUB_REPOSITORY" \
             -p "$spk_asset" -p "${spk_asset}.sha256" -D "$work/compiler_dl"
           verify_sha256_pair "$work/compiler_dl/$spk_asset" "$work/compiler_dl/${spk_asset}.sha256" || {
-            echo "SHA-256 verification failed for $spk_asset" >&2; exit 1
+            echo "SHA-256 verification failed for $spk_asset (from $spk_tag)" >&2; exit 1
           }
           "$tar_cmd" -xzf "$work/compiler_dl/$spk_asset" -C "$work/compiler"
           compiler_dir=$(find "$work/compiler" -mindepth 1 -maxdepth 1 -type d | head -n 1)
           [ -n "$compiler_dir" ] || compiler_dir="$work/compiler"
 
           tools_pat="^simple-tools-.*-(${PLATFORM}|${TRIPLE})${var_sfx}\\.tar\\.gz$"
+          tools_tag=""
           tools_asset=""
           tools_dir=""
           need_fallback_build="false"
           if [ -n "$TOOLS_RC_TAG" ]; then
-            tools_asset=$(gh release view "$TOOLS_RC_TAG" --repo "$GITHUB_REPOSITORY" --json assets \
-              --jq '.assets[].name' | grep -E "$tools_pat" | head -n 1 || true)
+            if find_release_asset "$TOOLS_RC_TAG" "$ALLOW_TOOLS_FALLBACK" "$tools_tag_re" "$tools_pat"; then
+              tools_tag="$_found_tag"
+              tools_asset="$_found_asset"
+            fi
             if [ -n "$tools_asset" ]; then
-              gh release download "$TOOLS_RC_TAG" --repo "$GITHUB_REPOSITORY" \
+              if [ "$tools_tag" != "$TOOLS_RC_TAG" ]; then
+                echo "::warning::Using tools archive $tools_asset from fallback release $tools_tag for $PLATFORM (preferred $TOOLS_RC_TAG had no match)"
+              fi
+              gh release download "$tools_tag" --repo "$GITHUB_REPOSITORY" \
                 -p "$tools_asset" -p "${tools_asset}.sha256" -D "$work/tools_dl"
               verify_sha256_pair "$work/tools_dl/$tools_asset" "$work/tools_dl/${tools_asset}.sha256" || {
-                echo "SHA-256 verification failed for $tools_asset" >&2; exit 1
+                echo "SHA-256 verification failed for $tools_asset (from $tools_tag)" >&2; exit 1
               }
               "$tar_cmd" -xzf "$work/tools_dl/$tools_asset" -C "$work/tools"
               tools_dir="$work/tools"
@@ -331,7 +421,7 @@ jobs:
               done
             else
               need_fallback_build="true"
-              echo "NOTE: No tools archive matching $tools_pat in $TOOLS_RC_TAG; will compile mandatory SDK binaries from pinned source SHA" >&2
+              echo "NOTE: No tools archive matching $tools_pat in $TOOLS_RC_TAG (fallback=$ALLOW_TOOLS_FALLBACK, channel=$CHANNEL, base=$BASE_VER); will compile mandatory SDK binaries from pinned source SHA" >&2
             fi
           else
             need_fallback_build="true"
@@ -339,15 +429,22 @@ jobs:
           fi
 
           libs_pat="^simple-libs-.*-(${PLATFORM}|${TRIPLE})\\.tar\\.gz$"
+          libs_pref="${tools_tag:-$TOOLS_RC_TAG}"
+          libs_tag=""
           libs_asset=""
-          if [ -n "$TOOLS_RC_TAG" ]; then
-            libs_asset=$(gh release view "$TOOLS_RC_TAG" --repo "$GITHUB_REPOSITORY" --json assets \
-              --jq '.assets[].name' | grep -E "$libs_pat" | head -n 1 || true)
+          if [ -n "$libs_pref" ]; then
+            if find_release_asset "$libs_pref" "$ALLOW_TOOLS_FALLBACK" "$tools_tag_re" "$libs_pat"; then
+              libs_tag="$_found_tag"
+              libs_asset="$_found_asset"
+            fi
             if [ -n "$libs_asset" ]; then
-              gh release download "$TOOLS_RC_TAG" --repo "$GITHUB_REPOSITORY" \
+              if [ "$libs_tag" != "$libs_pref" ]; then
+                echo "::warning::Using libs archive $libs_asset from fallback release $libs_tag for $PLATFORM (preferred $libs_pref had no match)"
+              fi
+              gh release download "$libs_tag" --repo "$GITHUB_REPOSITORY" \
                 -p "$libs_asset" -p "${libs_asset}.sha256" -D "$work/tools_dl"
               verify_sha256_pair "$work/tools_dl/$libs_asset" "$work/tools_dl/${libs_asset}.sha256" || {
-                echo "SHA-256 verification failed for $libs_asset" >&2; exit 1
+                echo "SHA-256 verification failed for $libs_asset (from $libs_tag)" >&2; exit 1
               }
               "$tar_cmd" -xzf "$work/tools_dl/$libs_asset" -C "$work/libs"
             fi
@@ -359,8 +456,11 @@ jobs:
           fi
 
           echo "compiler_dir=$compiler_dir" >> "$GITHUB_OUTPUT"
+          echo "spk_tag=$spk_tag" >> "$GITHUB_OUTPUT"
           echo "tools_dir=$tools_dir" >> "$GITHUB_OUTPUT"
+          echo "tools_tag=$tools_tag" >> "$GITHUB_OUTPUT"
           echo "lib_dir=$lib_dir" >> "$GITHUB_OUTPUT"
+          echo "libs_tag=$libs_tag" >> "$GITHUB_OUTPUT"
           echo "need_fallback_build=$need_fallback_build" >> "$GITHUB_OUTPUT"
       - name: Install Linux/cross toolchain (fallback SDK build)
         id: tc_linux
@@ -539,6 +639,7 @@ jobs:
           ASM_RUNNER: ${{ matrix.target.asm_runner }}
           VARIANT: ${{ needs.select.outputs.variant }}
           SIMPLE_RC_TAG: ${{ needs.select.outputs.simple_rc_tag }}
+          SPK_TAG: ${{ steps.dl.outputs.spk_tag }}
           COMPILER_DIR: ${{ steps.dl.outputs.compiler_dir }}
           SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB: ${{ matrix.target.asm_runner == 'ubuntu-24.04' && '12582912' || '' }}
         run: |
@@ -564,6 +665,7 @@ jobs:
           case "$ASM_RUNNER:$PLATFORM" in
             ubuntu-24.04:linux-x86_64|macos-15:darwin-arm64|windows-2025:windows-x86_64-msvc)
               host_bin=$(find_bin_in_dir "$COMPILER_DIR")
+              host_rc_tag="${SPK_TAG:-$SIMPLE_RC_TAG}"
               ;;
             *)
               case "$ASM_RUNNER" in
@@ -636,7 +738,7 @@ jobs:
           PLATFORM: ${{ matrix.target.platform }}
           VARIANT: ${{ needs.select.outputs.variant }}
           SOURCE_REVISION: ${{ needs.select.outputs.target_commit }}
-          TOOLS_RC_TAG: ${{ needs.select.outputs.tools_rc_tag }}
+          TOOLS_RC_TAG: ${{ steps.dl.outputs.tools_tag || needs.select.outputs.tools_rc_tag }}
           COMPILER_DIR: ${{ steps.dl.outputs.compiler_dir }}
           TOOLS_DIR: ${{ steps.fallback_tools.outputs.tools_dir || steps.dl.outputs.tools_dir }}
           LIB_DIR: ${{ steps.dl.outputs.lib_dir }}

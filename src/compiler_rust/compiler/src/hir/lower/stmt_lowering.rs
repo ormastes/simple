@@ -2647,6 +2647,14 @@ impl Lowerer {
                         self.expected_target_type = prev_expected;
                         lowered?
                     }
+                    // `flag = opt.?` on a `bool` place stores the test, not the
+                    // `T?` value whose nil word 3 reads back as true.
+                    None if target.ty == TypeId::BOOL
+                        && compound_assign_binop(assign.op).is_none()
+                        && matches!(assign.value, Expr::ExistsCheck(_)) =>
+                    {
+                        self.lower_condition(&assign.value, ctx)?
+                    }
                     None => self.lower_expr(&assign.value, ctx)?,
                 };
                 let value = if self.is_optional_source_type(target.ty) {

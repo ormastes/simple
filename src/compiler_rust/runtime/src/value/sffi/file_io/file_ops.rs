@@ -2063,9 +2063,7 @@ pub extern "C" fn rt_file_read_text_at_checked(path: i64, offset: i64, size: i64
         return string_to_tagged_text("");
     }
     let mut buf = Vec::new();
-    if buf.try_reserve_exact(size).is_err() {
-        return RuntimeValue::NIL.to_raw() as i64;
-    }
+    crate::oom::reserve("file read", &mut buf, size);
     buf.resize(size, 0);
     match file.read(&mut buf) {
         Ok(read_len) => {

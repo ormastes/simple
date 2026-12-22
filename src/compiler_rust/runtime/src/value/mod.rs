@@ -264,6 +264,10 @@ pub use hpcollections::{
     rt_btreeset_union,
 };
 
+// Object lifetime for isolated threads (executor.rs)
+pub(crate) use collections::{adopt_joined_orphans, free_transient_heap};
+pub(crate) use objects::{heap_pin, heap_unpin};
+
 // Re-export object SFFI functions
 pub use objects::{
     declared_variant_discriminant, enum_display_name, hash_variant_discriminant, register_enum_display_name, register_enum_variants, rt_closure_borrows_text, rt_closure_new_text_borrow, rt_closure_boundary_facts, rt_closure_func_ptr, rt_closure_set_boundary_facts, rt_closure_get_capture, rt_closure_new, rt_closure_release, rt_closure_release_fresh, rt_closure_unscoped,
@@ -560,6 +564,7 @@ pub use sffi::{
     rt_path_join,
     rt_path_normalize,
     normalize_lexical_path,
+    path_component,
 };
 
 // Re-export hash, TLS 1.3 HKDF/X25519, and Ed25519 seed-signing SFFI functions

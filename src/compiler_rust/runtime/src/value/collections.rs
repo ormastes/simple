@@ -390,7 +390,29 @@ const TRANSIENT_UNTRACK_WINDOW: usize = 64;
 /// `join_point_attr_dirty_fn_names` header, which scope end then freed).
 #[inline]
 pub(crate) fn transient_untrack_freed_addr(addr: usize) {
+    super::objects::heap_pin_unorphan(addr);
     transient_untrack_freed(RuntimeValue(addr as u64 | super::tags::TAG_HEAP));
+}
+
+/// Hand the orphans among a joined worker's `inputs` to this thread's scope or
+/// session (or, without one, to the process), when its `result` may refer to
+/// them: the joiner reads it after their pins are gone. The result is never
+/// walked, because other threads may still be writing to it. A leaf refers to
+/// nothing but itself; any other heap object may refer to every input.
+pub(crate) fn adopt_joined_orphans(result: RuntimeValue, inputs: &[RuntimeValue]) {
+    let leaf = match super::heap::registered_heap_type(result) {
+        // Not a heap object, or a raw i64 result that only looks like one.
+        None => return,
+        Some(kind) => matches!(
+            kind,
+            HeapObjectType::String | HeapObjectType::Float | HeapObjectType::UInt | HeapObjectType::Int
+        ),
+    };
+    for input in inputs.iter().filter(|input| !leaf || input.0 == result.0) {
+        if super::objects::heap_pin_unorphan(input.as_heap_ptr() as usize) {
+            track_transient_heap(*input);
+        }
+    }
 }
 
 /// Hot free path: one thread-local access per slot, inlined; the scope work
@@ -688,10 +710,17 @@ unsafe fn pack_tagged_words_in_place(arr: *mut RuntimeArray) -> bool {
 ///
 /// # Safety
 /// `arr` must point to a live `RuntimeArray`.
+#[inline(always)]
 pub(crate) unsafe fn unpack_lazy_words(arr: *mut RuntimeArray) {
-    if (*arr).header.gc_flags & gc_flags::LAZY_WORDS == 0 {
-        return;
+    if (*arr).header.gc_flags & gc_flags::LAZY_WORDS != 0 {
+        unpack_lazy_words_slow(arr);
     }
+}
+
+/// Out of line: every push checks the flag, few arrays carry it.
+#[cold]
+#[inline(never)]
+unsafe fn unpack_lazy_words_slow(arr: *mut RuntimeArray) {
     let len = (*arr).len as usize;
     for i in 0..len {
         let word = *((*arr).data as *const i64).add(i);
@@ -1207,16 +1236,13 @@ pub(crate) fn utf8_valid_prefix(bytes: &[u8]) -> &str {
 }
 
 /// Allocate a RuntimeString with given length (no data copied).
-/// Returns None if allocation fails.
+/// Always `Some`: a failed allocation stops the process.
 /// # Safety
 /// The caller must initialize the string data and hash.
 pub(crate) unsafe fn alloc_runtime_string(len: u64) -> Option<*mut RuntimeString> {
     let layout = crate::sandbox_exit::checked_layout(std::mem::size_of::<RuntimeString>().checked_add(len as usize), 8);
     let size = layout.size();
-    let ptr = std::alloc::alloc(layout) as *mut RuntimeString;
-    if ptr.is_null() {
-        return None;
-    }
+    let ptr = crate::oom::alloc("text", layout) as *mut RuntimeString;
     (*ptr).header = HeapHeader::new(HeapObjectType::String, size as u32);
     (*ptr).len = len;
     std::ptr::addr_of_mut!((*ptr).cp_len).write(std::sync::atomic::AtomicI64::new(STRING_CP_LEN_UNCOMPUTED));
@@ -1858,17 +1884,10 @@ pub extern "C" fn rt_array_new(capacity: u64) -> RuntimeValue {
     let header_layout = std::alloc::Layout::from_size_align(header_size, 8).unwrap();
 
     unsafe {
-        let ptr = std::alloc::alloc_zeroed(header_layout) as *mut RuntimeArray;
-        if ptr.is_null() {
-            return RuntimeValue::NIL;
-        }
+        let ptr = crate::oom::alloc_zeroed("array", header_layout) as *mut RuntimeArray;
 
         let data_layout = array_data_layout(capacity);
-        let data = std::alloc::alloc_zeroed(data_layout) as *mut RuntimeValue;
-        if data.is_null() {
-            std::alloc::dealloc(ptr as *mut u8, header_layout);
-            return RuntimeValue::NIL;
-        }
+        let data = crate::oom::alloc_zeroed("array", data_layout) as *mut RuntimeValue;
         note_aux_alloc(HeapObjectType::Array as u8, data_layout.size() as u64);
 
         (*ptr).header = HeapHeader::new(HeapObjectType::Array, header_size as u32);
@@ -1890,17 +1909,10 @@ pub(crate) fn rt_array_new_uninit(capacity: u64) -> RuntimeValue {
     let header_layout = std::alloc::Layout::from_size_align(header_size, 8).unwrap();
 
     unsafe {
-        let ptr = std::alloc::alloc(header_layout) as *mut RuntimeArray;
-        if ptr.is_null() {
-            return RuntimeValue::NIL;
-        }
+        let ptr = crate::oom::alloc("array", header_layout) as *mut RuntimeArray;
 
         let data_layout = array_data_layout(capacity);
-        let data = std::alloc::alloc(data_layout) as *mut RuntimeValue;
-        if data.is_null() {
-            std::alloc::dealloc(ptr as *mut u8, header_layout);
-            return RuntimeValue::NIL;
-        }
+        let data = crate::oom::alloc("array", data_layout) as *mut RuntimeValue;
         note_aux_alloc(HeapObjectType::Array as u8, data_layout.size() as u64);
 
         (*ptr).header = HeapHeader::new(HeapObjectType::Array, header_size as u32);
@@ -1949,17 +1961,10 @@ pub extern "C" fn rt_byte_array_new(capacity: u64) -> RuntimeValue {
     let header_layout = std::alloc::Layout::from_size_align(header_size, 8).unwrap();
 
     unsafe {
-        let ptr = std::alloc::alloc_zeroed(header_layout) as *mut RuntimeArray;
-        if ptr.is_null() {
-            return RuntimeValue::NIL;
-        }
+        let ptr = crate::oom::alloc_zeroed("array", header_layout) as *mut RuntimeArray;
 
         let data_layout = byte_array_data_layout(capacity);
-        let data = std::alloc::alloc_zeroed(data_layout) as *mut RuntimeValue;
-        if data.is_null() {
-            std::alloc::dealloc(ptr as *mut u8, header_layout);
-            return RuntimeValue::NIL;
-        }
+        let data = crate::oom::alloc_zeroed("array", data_layout) as *mut RuntimeValue;
         debug_assert_eq!(data as usize % BYTE_ARRAY_DATA_ALIGN, 0, "packed byte data must be 8-aligned");
         note_aux_alloc(HeapObjectType::Array as u8, data_layout.size() as u64);
 
@@ -2916,13 +2921,10 @@ pub extern "C" fn rt_typed_bytes_u8_push(array: RuntimeValue, value: i64) -> boo
             };
             let new_size = new_layout.size();
             let new_data = if (*arr).data.is_null() {
-                std::alloc::alloc_zeroed(new_layout) as *mut RuntimeValue
+                crate::oom::alloc_zeroed("array growth", new_layout) as *mut RuntimeValue
             } else {
-                std::alloc::realloc((*arr).data as *mut u8, old_layout, new_size) as *mut RuntimeValue
+                crate::oom::realloc("array growth", (*arr).data as *mut u8, old_layout, new_size) as *mut RuntimeValue
             };
-            if new_data.is_null() {
-                return false;
-            }
             let old_bytes = if (*arr).is_byte_packed() {
                 old_cap as usize
             } else {
@@ -2963,13 +2965,10 @@ pub extern "C" fn rt_typed_words_u32_push(array: RuntimeValue, value: i64) -> bo
             let old_layout = array_data_layout(old_cap);
             let new_size = array_data_layout(new_cap).size();
             let new_data = if (*arr).data.is_null() {
-                std::alloc::alloc_zeroed(array_data_layout(new_cap)) as *mut RuntimeValue
+                crate::oom::alloc_zeroed("array growth", array_data_layout(new_cap)) as *mut RuntimeValue
             } else {
-                std::alloc::realloc((*arr).data as *mut u8, old_layout, new_size) as *mut RuntimeValue
+                crate::oom::realloc("array growth", (*arr).data as *mut u8, old_layout, new_size) as *mut RuntimeValue
             };
-            if new_data.is_null() {
-                return false;
-            }
             let old_len_bytes = old_cap as usize * std::mem::size_of::<RuntimeValue>();
             if new_size > old_len_bytes {
                 std::ptr::write_bytes((new_data as *mut u8).add(old_len_bytes), 0, new_size - old_len_bytes);
@@ -3007,13 +3006,10 @@ fn push_raw_word(array: RuntimeValue, value: i64, encode_unpacked: fn(i64) -> Ru
             let old_layout = array_data_layout(old_cap);
             let new_size = array_data_layout(new_cap).size();
             let new_data = if (*arr).data.is_null() {
-                std::alloc::alloc_zeroed(array_data_layout(new_cap)) as *mut RuntimeValue
+                crate::oom::alloc_zeroed("array growth", array_data_layout(new_cap)) as *mut RuntimeValue
             } else {
-                std::alloc::realloc((*arr).data as *mut u8, old_layout, new_size) as *mut RuntimeValue
+                crate::oom::realloc("array growth", (*arr).data as *mut u8, old_layout, new_size) as *mut RuntimeValue
             };
-            if new_data.is_null() {
-                return false;
-            }
             let old_len_bytes = old_cap as usize * std::mem::size_of::<RuntimeValue>();
             if new_size > old_len_bytes {
                 std::ptr::write_bytes((new_data as *mut u8).add(old_len_bytes), 0, new_size - old_len_bytes);
@@ -3209,13 +3205,10 @@ pub extern "C" fn rt_array_push_grow(array: RuntimeValue, value: RuntimeValue) -
                 let old_layout = byte_array_data_layout(old_cap);
                 let new_size = byte_array_data_layout(new_cap).size();
                 let new_data = if (*arr).data.is_null() {
-                    std::alloc::alloc_zeroed(byte_array_data_layout(new_cap)) as *mut RuntimeValue
+                    crate::oom::alloc_zeroed("array growth", byte_array_data_layout(new_cap)) as *mut RuntimeValue
                 } else {
-                    std::alloc::realloc((*arr).data as *mut u8, old_layout, new_size) as *mut RuntimeValue
+                    crate::oom::realloc("array growth", (*arr).data as *mut u8, old_layout, new_size) as *mut RuntimeValue
                 };
-                if new_data.is_null() {
-                    return false;
-                }
                 let new_tail_bytes = new_size - old_cap as usize;
                 if new_tail_bytes > 0 {
                     std::ptr::write_bytes((new_data as *mut u8).add(old_cap as usize), 0, new_tail_bytes);
@@ -3236,13 +3229,10 @@ pub extern "C" fn rt_array_push_grow(array: RuntimeValue, value: RuntimeValue) -
                 let old_layout = array_data_layout(old_cap);
                 let new_size = array_data_layout(new_cap).size();
                 let new_data = if (*arr).data.is_null() {
-                    std::alloc::alloc_zeroed(array_data_layout(new_cap)) as *mut RuntimeValue
+                    crate::oom::alloc_zeroed("array growth", array_data_layout(new_cap)) as *mut RuntimeValue
                 } else {
-                    std::alloc::realloc((*arr).data as *mut u8, old_layout, new_size) as *mut RuntimeValue
+                    crate::oom::realloc("array growth", (*arr).data as *mut u8, old_layout, new_size) as *mut RuntimeValue
                 };
-                if new_data.is_null() {
-                    return false;
-                }
                 let old_len_bytes = old_cap as usize * std::mem::size_of::<RuntimeValue>();
                 if new_size > old_len_bytes {
                     std::ptr::write_bytes((new_data as *mut u8).add(old_len_bytes), 0, new_size - old_len_bytes);
@@ -3262,13 +3252,10 @@ pub extern "C" fn rt_array_push_grow(array: RuntimeValue, value: RuntimeValue) -
             let old_layout = array_data_layout(old_cap);
             let new_size = array_data_layout(new_cap).size();
             let new_data = if (*arr).data.is_null() {
-                std::alloc::alloc_zeroed(array_data_layout(new_cap)) as *mut RuntimeValue
+                crate::oom::alloc_zeroed("array growth", array_data_layout(new_cap)) as *mut RuntimeValue
             } else {
-                std::alloc::realloc((*arr).data as *mut u8, old_layout, new_size) as *mut RuntimeValue
+                crate::oom::realloc("array growth", (*arr).data as *mut u8, old_layout, new_size) as *mut RuntimeValue
             };
-            if new_data.is_null() {
-                return false;
-            }
             // Zero-init the newly grown tail so later reads of unwritten slots
             // return NIL instead of leaked memory.
             let old_len_bytes = old_cap as usize * std::mem::size_of::<RuntimeValue>();
@@ -3341,13 +3328,10 @@ pub extern "C" fn rt_array_extend_i64(dst: RuntimeValue, src: RuntimeValue, coun
                 let old_layout = byte_array_data_layout(old_cap);
                 let new_size = byte_array_data_layout(new_cap).size();
                 let new_data = if (*dst_arr).data.is_null() {
-                    std::alloc::alloc_zeroed(byte_array_data_layout(new_cap)) as *mut RuntimeValue
+                    crate::oom::alloc_zeroed("array growth", byte_array_data_layout(new_cap)) as *mut RuntimeValue
                 } else {
-                    std::alloc::realloc((*dst_arr).data as *mut u8, old_layout, new_size) as *mut RuntimeValue
+                    crate::oom::realloc("array growth", (*dst_arr).data as *mut u8, old_layout, new_size) as *mut RuntimeValue
                 };
-                if new_data.is_null() {
-                    return false;
-                }
                 let new_tail_bytes = new_size - old_cap as usize;
                 if new_tail_bytes > 0 {
                     std::ptr::write_bytes((new_data as *mut u8).add(old_cap as usize), 0, new_tail_bytes);
@@ -3372,13 +3356,10 @@ pub extern "C" fn rt_array_extend_i64(dst: RuntimeValue, src: RuntimeValue, coun
             let old_layout = array_data_layout(old_cap);
             let new_size = array_data_layout(new_cap).size();
             let new_data = if (*dst_arr).data.is_null() {
-                std::alloc::alloc_zeroed(array_data_layout(new_cap)) as *mut RuntimeValue
+                crate::oom::alloc_zeroed("array growth", array_data_layout(new_cap)) as *mut RuntimeValue
             } else {
-                std::alloc::realloc((*dst_arr).data as *mut u8, old_layout, new_size) as *mut RuntimeValue
+                crate::oom::realloc("array growth", (*dst_arr).data as *mut u8, old_layout, new_size) as *mut RuntimeValue
             };
-            if new_data.is_null() {
-                return false;
-            }
             let old_len_bytes = old_cap as usize * std::mem::size_of::<RuntimeValue>();
             let new_tail_bytes = new_size - old_len_bytes;
             if new_tail_bytes > 0 {
@@ -3878,8 +3859,7 @@ pub extern "C" fn rt_array_clear(array: RuntimeValue) -> bool {
 /// changes `len` or any element; it only reallocates the backing buffer when
 /// the current capacity is insufficient. The `RuntimeArray` header stays at a
 /// stable address across the grow (only `data` may move), so callers holding
-/// the array handle need no rebind. Returns false only when the grow
-/// allocation fails.
+/// the array handle need no rebind. A grow that fails stops the process.
 #[no_mangle]
 pub extern "C" fn rt_array_reserve(array: RuntimeValue, additional: i64) -> bool {
     let arr = as_typed_ptr_packed!(mut array, HeapObjectType::Array, RuntimeArray, false);
@@ -3898,13 +3878,10 @@ pub extern "C" fn rt_array_reserve(array: RuntimeValue, additional: i64) -> bool
             let old_layout = byte_array_data_layout(old_cap);
             let new_size = byte_array_data_layout(new_cap).size();
             let new_data = if (*arr).data.is_null() {
-                std::alloc::alloc_zeroed(byte_array_data_layout(new_cap)) as *mut RuntimeValue
+                crate::oom::alloc_zeroed("array growth", byte_array_data_layout(new_cap)) as *mut RuntimeValue
             } else {
-                std::alloc::realloc((*arr).data as *mut u8, old_layout, new_size) as *mut RuntimeValue
+                crate::oom::realloc("array growth", (*arr).data as *mut u8, old_layout, new_size) as *mut RuntimeValue
             };
-            if new_data.is_null() {
-                return false;
-            }
             let new_tail_bytes = new_size - old_cap as usize;
             if new_tail_bytes > 0 {
                 std::ptr::write_bytes((new_data as *mut u8).add(old_cap as usize), 0, new_tail_bytes);
@@ -3917,13 +3894,10 @@ pub extern "C" fn rt_array_reserve(array: RuntimeValue, additional: i64) -> bool
         let old_layout = array_data_layout(old_cap);
         let new_size = array_data_layout(new_cap).size();
         let new_data = if (*arr).data.is_null() {
-            std::alloc::alloc_zeroed(array_data_layout(new_cap)) as *mut RuntimeValue
+            crate::oom::alloc_zeroed("array growth", array_data_layout(new_cap)) as *mut RuntimeValue
         } else {
-            std::alloc::realloc((*arr).data as *mut u8, old_layout, new_size) as *mut RuntimeValue
+            crate::oom::realloc("array growth", (*arr).data as *mut u8, old_layout, new_size) as *mut RuntimeValue
         };
-        if new_data.is_null() {
-            return false;
-        }
         // Zero-init the newly grown tail so later reads of unwritten slots
         // return NIL instead of leaked memory.
         let old_len_bytes = old_cap as usize * std::mem::size_of::<RuntimeValue>();
@@ -4201,7 +4175,10 @@ fn transient_heap_children(value: RuntimeValue) -> Option<Vec<RuntimeValue>> {
     }
 }
 
-fn free_transient_heap(value: RuntimeValue) {
+pub(crate) fn free_transient_heap(value: RuntimeValue) {
+    if value.is_heap() && super::objects::heap_pin_defer_free(value.as_heap_ptr() as usize) {
+        return; // pinned by a pending consumer; its last release frees it
+    }
     match value.heap_type() {
         Some(HeapObjectType::String) => {
             let _ = rt_string_free(value);
@@ -4218,11 +4195,6 @@ fn free_transient_heap(value: RuntimeValue) {
             | HeapObjectType::Int,
         ) => unsafe {
             let ptr = value.as_heap_ptr();
-            if value.heap_type() == Some(HeapObjectType::Closure)
-                && super::objects::closure_pin_defer_free(ptr as usize)
-            {
-                return; // pinned by a pending consumer; its last release frees it
-            }
             let size = (*ptr).size as usize;
             if let Ok(layout) = std::alloc::Layout::from_size_align(size, 8) {
                 if unregister_heap_ptr_checked(ptr) {
@@ -4483,13 +4455,20 @@ fn free_transient_objects(objects: &[RuntimeValue]) {
     // validation always missed its cache and probed the process-wide set cold.
     // Exactly the objects `free_transient_heap` would free are erased here;
     // shared strings stay registered, as `rt_string_free` leaves them, and
-    // closures take the per-object path below so a pinned one is orphaned
-    // (`closure_pin_defer_free`) rather than freed.
+    // closures and pinned objects take the per-object path below, where a
+    // pinned one is orphaned (`heap_pin_defer_free`) rather than freed. An
+    // isolated thread's argument copies are pinned by the thread that owns
+    // this scope, so none can become pinned while the sweep runs.
     let mut erased = Vec::with_capacity(objects.len());
-    let mut closures = Vec::new();
+    let mut single = Vec::new();
+    let pinned = super::objects::heap_pinned_addrs();
     super::heap::unregister_heap_ptrs_batch(
         objects,
         |value, ptr| unsafe {
+            if pinned.as_ref().is_some_and(|addrs| addrs.contains(&(ptr as usize))) {
+                single.push(value);
+                return false;
+            }
             match (*ptr).object_type {
                 HeapObjectType::String => (*ptr).reserved & RT_STRING_FLAG_SHARED == 0,
                 HeapObjectType::Array | HeapObjectType::Tuple | HeapObjectType::Dict => true,
@@ -4499,7 +4478,7 @@ fn free_transient_objects(objects: &[RuntimeValue]) {
                 | HeapObjectType::UInt
                 | HeapObjectType::Int => std::alloc::Layout::from_size_align((*ptr).size as usize, 8).is_ok(),
                 HeapObjectType::Closure => {
-                    closures.push(value);
+                    single.push(value);
                     false
                 }
                 _ => false,
@@ -4511,8 +4490,8 @@ fn free_transient_objects(objects: &[RuntimeValue]) {
     for (ptr, kind) in erased {
         unsafe { dealloc_erased_transient(ptr, kind) };
     }
-    for closure in closures {
-        free_transient_heap(closure);
+    for value in single {
+        free_transient_heap(value);
     }
 }
 
@@ -5270,10 +5249,7 @@ fn canonical_unit_tuple() -> RuntimeValue {
     let mut addr = UNIT_TUPLE.load(Acquire);
     if addr == 0 {
         unsafe {
-            let ptr = std::alloc::alloc_zeroed(unit_tuple_layout()) as *mut RuntimeTuple;
-            if ptr.is_null() {
-                return RuntimeValue::NIL;
-            }
+            let ptr = crate::oom::alloc_zeroed("tuple", unit_tuple_layout()) as *mut RuntimeTuple;
             (*ptr).header = HeapHeader::new(HeapObjectType::Tuple, std::mem::size_of::<RuntimeTuple>() as u32);
             (*ptr).len = 0;
             match UNIT_TUPLE.compare_exchange(0, ptr as usize, AcqRel, Acquire) {
@@ -5313,10 +5289,7 @@ pub extern "C" fn rt_tuple_new(len: u64) -> RuntimeValue {
     let layout = std::alloc::Layout::from_size_align(size, 8).unwrap();
 
     unsafe {
-        let ptr = std::alloc::alloc_zeroed(layout) as *mut RuntimeTuple;
-        if ptr.is_null() {
-            return RuntimeValue::NIL;
-        }
+        let ptr = crate::oom::alloc_zeroed("tuple", layout) as *mut RuntimeTuple;
 
         (*ptr).header = HeapHeader::new(HeapObjectType::Tuple, size as u32);
         (*ptr).len = len;

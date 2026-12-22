@@ -1,0 +1,49 @@
+# @tag: unit, compiler, driver, scv
+# @cover src/compiler/80.driver/scv/identity_corrections.spl
+# @cover src/compiler/80.driver/scv/identity.spl
+"""Prevention guard for scv_identity_split_takes_live_path_2026-12-22.
+
+Ensures direct scv_identity_split_rows calls refuse any path already held by
+another live id without modifying the store, and keeps the live-holder checks
+wired in both scv_identity_correct_split and _scv_identity_assign.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, dir_create_all, dir_remove_all, getpid, time_now_unix_micros}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use compiler.driver.scv.store.{scv_init_repo}
+use compiler.driver.scv.core.{scv_meta_dir}
+use compiler.driver.scv.identity.{scv_identity_allocate, scv_identity_lookup_by_path, scv_identity_split_rows, scv_identity_state}
+
+fn _read_store(root: text) -> [text]:
+    val meta = scv_meta_dir(root)
+    [
+        file_read(meta + "/file_identity.sdn") ?? "",
+        file_read(meta + "/identity_edges.sdn") ?? "",
+        file_read(meta + "/file_identity_seq") ?? "",
+        file_read(meta + "/identity_corrections.sdn") ?? ""
+    ]
+
+describe "scv identity split live-path prevention":
+    it "returns [] with zero store changes from scv_identity_split_rows when another live id holds a path":
+        val root = get_temp_dir() + "/scv_split_prev_{getpid()}_{time_now_unix_micros()}"
+        val _ = dir_create_all(root)
+        scv_init_repo(root)
+        expect(scv_identity_allocate(root, "a.txt", "c1")).to_equal("file_1")
+        expect(scv_identity_allocate(root, "b.txt", "c1")).to_equal("file_2")
+        val before = _read_store(root)
+        expect(scv_identity_split_rows(root, "file_1", "b.txt", "y.txt", "c2").len()).to_equal(0)
+        expect(_read_store(root)).to_equal(before)
+        expect(scv_identity_split_rows(root, "file_1", "x.txt", "b.txt", "c2").len()).to_equal(0)
+        expect(_read_store(root)).to_equal(before)
+        expect(scv_identity_state(root, "file_1")).to_equal("live")
+        expect(scv_identity_lookup_by_path(root, "b.txt")).to_equal("file_2")
+        val _ = dir_remove_all(root)
+
+    it "keeps live-holder checks wired in identity_corrections.spl and identity.spl":
+        val corr = file_read("src/compiler/80.driver/scv/identity_corrections.spl") ?? ""
+        val ident = file_read("src/compiler/80.driver/scv/identity.spl") ?? ""
+        expect(corr).to_contain("val holder = scv_identity_lookup_by_path(root, path)")
+        expect(corr).to_contain("if holder != \"\" and holder != file_id:")
+        expect(ident).to_contain("if split_id != \"\" and id != \"\":")
+        expect(ident).to_contain("return []")

@@ -1,0 +1,58 @@
+# @tag: unit, compiler, driver, scv
+# @cover src/compiler/80.driver/scv/identity.spl
+# @cover src/compiler/80.driver/scv/identity_corrections.spl
+"""Reproducer for scv_identity_no_writer_lock_2026-12-22.
+
+Spawns two concurrent child processes that each allocate 8 distinct paths
+against the same SCV repository simultaneously, and verifies that both finish
+cleanly, all 16 allocated ids are unique, and all 16 rows survive in
+file_identity.sdn.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, file_write, dir_create_all, dir_remove_all, getpid, time_now_unix_micros}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use compiler.driver.scv.store.{scv_init_repo}
+use compiler.driver.scv.core.{scv_meta_dir}
+use compiler.driver.scv.identity.{scv_identity_rows, scv_identity_row_field, scv_identity_lookup_by_path}
+
+fn _worker_source(root: text, prefix: text, count: i64) -> text:
+    var out = "use compiler.driver.scv.identity." + "{" + "scv_identity_allocate" + "}" + "\n"
+    out = out + "fn main():\n"
+    for i in 0..count:
+        out = out + "    val id_{i} = scv_identity_allocate(\"{root}\", \"{prefix}_{i}.txt\", \"c1\")\n"
+        out = out + "    if id_{i} == \"\":\n"
+        out = out + "        print \"ALLOC_FAIL {prefix}_{i}.txt\"\n"
+    out = out + "    print \"WORKER_DONE {prefix}\"\n"
+    out
+
+describe "scv identity writer lock reproducer":
+    it "allocates unique ids and preserves all rows under two concurrent writer processes":
+        val root = get_temp_dir() + "/scv_lock_repro_{getpid()}_{time_now_unix_micros()}"
+        val _ = dir_create_all(root)
+        scv_init_repo(root)
+        val w0 = root + "/worker0.spl"
+        val w1 = root + "/worker1.spl"
+        val _ = file_write(w0, _worker_source(root, "p0", 8))
+        val _ = file_write(w1, _worker_source(root, "p1", 8))
+
+        val cmd = "SIMPLE_LIB=src bin/simple run \"$1\" > \"$1.out\" 2>&1 & p1=$!; SIMPLE_LIB=src bin/simple run \"$2\" > \"$2.out\" 2>&1 & p2=$!; wait $p1; r1=$?; wait $p2; r2=$?; echo \"R1=$r1 R2=$r2\"; cat \"$1.out\" \"$2.out\"; exit $((r1 + r2))"
+        val (out, err, rc) = process_run_bounded("sh", ["-c", cmd, "sh", w0, w1], 60000, 1048576)
+        expect(rc).to_equal(0)
+        expect(out).to_contain("R1=0 R2=0")
+        expect(out).to_contain("WORKER_DONE p0")
+        expect(out).to_contain("WORKER_DONE p1")
+        expect(out.contains("ALLOC_FAIL")).to_equal(false)
+
+        val rows = scv_identity_rows(root)
+        expect(rows.len()).to_equal(16)
+        var seen: [text] = []
+        for row in rows:
+            val fid = scv_identity_row_field(row, 0)
+            expect(seen.contains(fid)).to_equal(false)
+            seen.push(fid)
+        for i in 0..8:
+            expect(scv_identity_lookup_by_path(root, "p0_{i}.txt")).to_start_with("file_")
+            expect(scv_identity_lookup_by_path(root, "p1_{i}.txt")).to_start_with("file_")
+        val _ = dir_remove_all(root)
