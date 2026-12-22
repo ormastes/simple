@@ -1,6 +1,6 @@
 # Isolated-thread inputs die with the spawner's scope
 
-Status: verification_pending (P2), fixed in `db605a07ef7cfac494ee627271642f8656f4ea06`. Rust runtime only; the C
+Status: closed (P2), fixed in `db605a07ef7cfac494ee627271642f8656f4ea06`. Rust runtime only; the C
 owner pins the closure and shares the argument handles.
 
 Open a transient scope, spawn, close the scope, then let the worker read. The
@@ -52,3 +52,12 @@ in 0 of 10 now.
 - Lean proofs were not rechecked (no `lake` on this host).
 
 Results were measured on the commit before the rebase, with an identical patch.
+
+## Closure
+
+Closed `fixed` on 2026-12-22 (Wave 3 Lane 15, `source_sha=74429d68da761606c3f342959f78ca95ace33d47`, PR `#19667`):
+
+- `cargo test -p simple-runtime --lib -- executor linux_seccomp_filter_applies_to_existing_threads`: 59/59 PASS (incl. `executor::lifetime_tests`).
+- `test/01_unit/lib/nogc_async_mut/isolated_thread_barrier_spec.spl`: 3/3 PASS.
+- `test/01_unit/runtime/isolated_thread_inputs_lifetime_prevention_spec.spl`: 2/2 PASS.
+- Evidence: `doc/08_tracking/evidence/vp_close_wave3_lane15_2026-12-22.md`.

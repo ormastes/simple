@@ -1,6 +1,6 @@
 # Data race on the isolated-thread done flag
 
-Status: fix implemented in both owners, verification pending (P3). Linux aarch64, clang 23.1.8, 2026-12-22.
+Status: closed (fixed in both owners; verified 2026-12-22 in Wave 3 Lane 15). Linux aarch64, clang 23.1.8, 2026-12-22.
 
 ThreadSanitizer on `rt_thread_owner_contract_selfcheck` (exit 66):
 
@@ -91,3 +91,13 @@ poll in the test, a race of its own, is atomic now.
 
 **Not verified:** the Windows path was compiled against llvm-mingw headers (x86_64 and
 aarch64, no warnings) but not run. No macOS, FreeBSD, x86_64 Linux or board run.
+
+## Closure
+
+Closed `fixed` on 2026-12-22 (Wave 3 Lane 15, `source_sha=74429d68da761606c3f342959f78ca95ace33d47`, PR `#19667`):
+
+- `cargo test -p simple-runtime --lib -- executor linux_seccomp_filter_applies_to_existing_threads`: 59/59 PASS (`rc=0`).
+- `sh scripts/check/check-rt-thread-owner-contract.shs`: PASS (`rt_thread_owner_contract_selfcheck: ok`, 45 core-C objects linked).
+- `test/01_unit/lib/nogc_async_mut/isolated_thread_barrier_spec.spl`: 3/3 PASS.
+- `test/01_unit/runtime/isolated_thread_done_flag_sync_prevention_spec.spl`: 2/2 PASS.
+- Evidence: `doc/08_tracking/evidence/vp_close_wave3_lane15_2026-12-22.md`.
