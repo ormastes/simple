@@ -8,12 +8,22 @@
 # Two pixel sources are kept apart in the report:
 #   framebuffer = the pixel buffer the WM reports as presented (.ppm)
 #   window      = PrintWindow of this script's own HWND (.png)
+# The scene (four internal windows) and the theme are data: the scene is a file
+# that the WM reads, and each theme runs in its own working folder with a copy
+# of config/themes whose default theme is changed.
+#
+# Known limit: theme transitions are not painted in local windows yet, so hover,
+# press and focus jump (hover_transition=jump in the result; it does not fail).
+# See doc/05_design/ui/hosted_wm_session_owned_page_frame.md.
+#
 # A vulkan-window run passes only if the swapchain was adopted and never fell
 # back; the entry's own `fallback=false` text is a constant and is not used.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Exe,
     [ValidateSet('software', 'cpu', 'cpu_simd', 'vulkan-window')][string[]]$Backend = @('software', 'vulkan-window'),
+    [string[]]$Theme = @('liquid_light', 'liquid_dark', 'glass_light', 'glass_dark'),
+    [string]$Scene = 'test/fixtures/hosted_wm_live_scene.txt',
     [string]$WinitDll = $env:SIMPLE_SPL_WINIT_PATH,
     [string]$VulkanProvider = $env:SIMPLE_VULKAN_PROVIDER_PATH,
     [string]$VulkanIcd = $env:VK_DRIVER_FILES,
@@ -27,6 +37,8 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 if (-not $IsWindows) { throw 'Windows is required' }
 Set-Location (Join-Path $PSScriptRoot '../..')
+$Root = (Get-Location).Path
+$Scene = (Resolve-Path -LiteralPath $Scene).Path
 $Exe = (Resolve-Path -LiteralPath $Exe).Path
 if (!$WinitDll -or !(Test-Path -LiteralPath $WinitDll)) { throw 'Set -WinitDll or SIMPLE_SPL_WINIT_PATH to libspl_winit.dll' }
 $OutDir = (New-Item -ItemType Directory -Force -Path $OutDir).FullName
@@ -121,22 +133,36 @@ function Percentile([long[]]$Values, [double]$P) {
     $sorted[[int]$rank - 1]
 }
 
-function Invoke-BackendRun([string]$Name) {
-    $dir = (New-Item -ItemType Directory -Force -Path (Join-Path $OutDir $Name)).FullName
+# The WM reads themes and fonts relative to its working folder.
+function New-ThemeFolder([string]$ThemeId) {
+    $work = Join-Path $OutDir "work-$ThemeId"
+    $null = New-Item -ItemType Directory -Force -Path "$work/config"
+    if (Test-Path "$work/config/themes") { Remove-Item -Recurse -Force "$work/config/themes" }
+    Copy-Item -Recurse "$Root/config/themes" "$work/config/themes"
+    if (!(Test-Path "$work/assets")) { $null = New-Item -ItemType Junction -Path "$work/assets" -Target "$Root/assets" }
+    $registry = "$work/config/themes/theme.sdn"; $body = [IO.File]::ReadAllText($registry)
+    if ($body -notmatch "(?m)^    ${ThemeId}: ") { throw "theme $ThemeId is not in config/themes/theme.sdn" }
+    [IO.File]::WriteAllText($registry, ($body -replace '(?m)^default_theme: \S+', "default_theme: $ThemeId"))
+    $work
+}
+
+function Invoke-BackendRun([string]$Name, [string]$ThemeId) {
+    $work = New-ThemeFolder $ThemeId
+    $dir = (New-Item -ItemType Directory -Force -Path (Join-Path $OutDir "$Name-$ThemeId")).FullName
     Get-ChildItem -LiteralPath $dir -File | Remove-Item -Force
     $snap = "$dir/live.json"; $cap = "$dir/live.ppm"; $cmd = "$dir/command"; $samples = "$dir/frame_samples_ns.txt"
     $checks = [ordered]@{}; $latency = [Collections.Generic.List[long]]::new()
     $script:nonce = 0
-    $result = [ordered]@{ backend = $Name; status = 'fail'; reason = ''; }
+    $result = [ordered]@{ backend = $Name; theme = $ThemeId; theme_sha256 = ''; status = 'fail'; reason = ''; }
 
     $vars = @{
-        SIMPLE_GUI_BACKEND = $Name; SIMPLE_HOSTED_WM_LIVE_PROOF = 'widgets'; SIMPLE_SPL_WINIT_PATH = $WinitDll
+        SIMPLE_GUI_BACKEND = $Name; SIMPLE_HOSTED_WM_SCENE_PATH = $Scene; SIMPLE_HOSTED_WM_LIVE_SECONDS = '3000'; SIMPLE_SPL_WINIT_PATH = $WinitDll
         SIMPLE_WM_EVIDENCE_SNAPSHOT_PATH = $snap; SIMPLE_WM_EVIDENCE_CAPTURE_PATH = $cap
-        SIMPLE_WM_EVIDENCE_INPUT_FIFO = $cmd; SIMPLE_WM_FRAME_SAMPLES_PATH = $samples; SIMPLE_LIB = 'src'
+        SIMPLE_WM_EVIDENCE_INPUT_FIFO = $cmd; SIMPLE_WM_FRAME_SAMPLES_PATH = $samples; SIMPLE_LIB = "$Root/src"
     }
     if ($Name -eq 'vulkan-window') { $vars.VK_DRIVER_FILES = $VulkanIcd; $vars.SIMPLE_VULKAN_PROVIDER_PATH = $VulkanProvider }
     $clock = [Diagnostics.Stopwatch]::StartNew()
-    $proc = Start-Process -FilePath $Exe -PassThru -Environment $vars -RedirectStandardOutput "$dir/stdout.log" -RedirectStandardError "$dir/stderr.log"
+    $proc = Start-Process -FilePath $Exe -WorkingDirectory $work -PassThru -Environment $vars -RedirectStandardOutput "$dir/stdout.log" -RedirectStandardError "$dir/stderr.log"
     $null = $proc.Handle; $peak = 0L; $hwnd = [IntPtr]::Zero
 
     function Alive {
@@ -185,7 +211,25 @@ function Invoke-BackendRun([string]$Name) {
     function Win($Shot, [string]$App) { $Shot.json.compositor.windows | Where-Object app_id -eq $App }
     function Record([string]$Label, [bool]$Ok, [string]$Detail) {
         $checks[$Label] = "$(if ($Ok) { 'pass' } else { 'FAIL' }) $Detail"
-        Write-Host "[$Name] $Label $($checks[$Label])"
+        Write-Host "[$Name $ThemeId] $Label $($checks[$Label])"
+    }
+    function Click([int]$X, [int]$Y) {
+        $null = Send "move $X $Y"; $null = Send 'button left down'; Send 'button left up'
+    }
+    function Rect($W, [int]$X, [int]$Y, [int]$Width, [int]$Height) {
+        # A page rectangle on the desktop, widened because themes add padding.
+        , @(($W.x + 4 + $X - 12), ($W.y + 32 + $Y - 12), ($Width + 24), ($Height + 24))
+    }
+    # Samples a region until it is still; returns how often it changed.
+    function Watch-Region([int[]]$Rect, $Before, [int]$TimeoutSec) {
+        $t = [Diagnostics.Stopwatch]::StartNew(); $last = $Before.frame; $changes = 0; $still = 0
+        while ($t.Elapsed.TotalSeconds -lt $TimeoutSec -and ($changes -eq 0 -or $still -lt 8)) {
+            $now = (Send 'snapshot').frame
+            $d = [WmFrame]::Diff($last, $now, $Rect[0], $Rect[1], $Rect[2], $Rect[3])
+            if ($d[0] -gt 0) { $changes++; $still = 0; if ($changes -le 6) { $now.SavePng("$dir/$($script:watchLabel)-$changes.framebuffer.png") } } else { $still++ }
+            $last = $now
+        }
+        @{ changes = $changes; settled = ($still -ge 8) }
     }
     function Record-Region([string]$Label, $Before, $After, [int[]]$Rect, [int]$Min) {
         $d = [WmFrame]::Diff($Before.frame, $After.frame, $Rect[0], $Rect[1], $Rect[2], $Rect[3])
@@ -208,46 +252,100 @@ function Invoke-BackendRun([string]$Name) {
         $d = [WmFrame]::Diff($idle.frame, $control.frame, 0, 0, $idle.frame.W, $idle.frame.H)
         Record 'control-no-input' ($d[0] -eq 0) "changed=$($d[0])"
 
-        $w = Win $control 'widgets'; $cx = $w.x + 4; $cy = $w.y + 32
-        $null = Send "move $($cx + 70) $($cy + 16)"; $null = Send 'button left down'
-        $up = Send 'button left up'; $button = Shot '02-button'
-        Record-Region 'button-click' $control $button @($cx, $cy, ($w.width - 8), 50) 500
-        $blue = $button.frame.Count($cx, $cy, ($w.width - 8), 50, 0x2563eb)
-        Record 'button-handler-color' ($blue -gt 500) "pixels_2563eb=$blue target=$($up.json.input.receipt.semantic_target_id)"
+        # Each step names the change it must cause; a frame that did not change fails.
+        $w = Win $control 'form'; $go = Rect $w 24 24 160 44; $box = Rect $w 24 96 300 44; $nextRect = Rect $w 24 168 160 44
+        $goX = $w.x + 108; $goY = $w.y + 78; $boxY = $w.y + 150
+        $null = Send "move $goX $goY"; $script:watchLabel = '02-hover-over-time'
+        $watch = Watch-Region $go $control 20
+        $result.hover_frames_changed = $watch.changes
+        $result.hover_transition = if ($watch.changes -gt 1) { 'fade' } else { 'jump' }
+        $hover = Shot '02-button-hover'
+        Record 'hover-mark' ((Win $hover 'form').content -match 'id="go"[^>]*data-ui-hover="true"|data-ui-hover="true"[^>]*id="go"') 'theme hover attribute on the button'
+        Record-Region 'button-hover' $control $hover $go 100
+        $null = Send 'button left down'; $press = Shot '03-button-pressed'
+        Record 'press-mark' ((Win $press 'form').content -match 'data-ui-pressed="true"') 'theme press attribute'
+        Record-Region 'button-press' $hover $press $go 50
+        $null = Send 'button left up'; $clicked = Shot '04-button-clicked'
+        Record 'button-click' ((Win $clicked 'form').content -match '>applied 1<') 'page click handler ran once'
+        Record 'press-mark-removed' ((Win $clicked 'form').content -notmatch 'data-ui-pressed') 'after release'
+        Record-Region 'button-click-text' $press $clicked (Rect $w 210 24 180 44) 20
+        $null = Send 'move 10 700'; $away = Shot '05-pointer-away'
+        Record 'hover-mark-removed' ((Win $away 'form').content -notmatch 'data-ui-hover') 'pointer on the desktop'
+        Record-Region 'button-hover-end' $clicked $away $go 100
 
-        $null = Send "move $($cx + 60) $($cy + 52)"; $null = Send 'button left down'; $null = Send 'button left up'
-        $focusBox = Shot '03-textbox-focused'
+        $null = Click ($w.x + 240) $boxY; $null = Send 'move 10 700'; $focusBox = Shot '06-textbox-focused'
+        Record-Region 'textbox-focus' $away $focusBox $box 10
         $hex = -join ([Text.Encoding]::UTF8.GetBytes('hello wm') | ForEach-Object { $_.ToString('x2') })
-        $typedAck = Send "text $hex"; $typed = Shot '04-typed'
-        Record-Region 'textbox-typing' $focusBox $typed @($cx, ($cy + 32), ($w.width - 8), 60) 20
-        Record 'textbox-value' ((Win $typed 'widgets').content -match "value=['""]hello wm") "receipt_text=$($typedAck.json.input.receipt.last_text)"
+        $null = Send "text $hex"; $typed = Shot '07-typed'
+        Record 'textbox-value' ((Win $typed 'form').content -match 'value="hello wm"') 'hello wm'
+        Record-Region 'textbox-typing' $focusBox $typed $box 60
+        $null = Send 'key 8 down'; $null = Send 'key 8 up'; $erased = Shot '08-backspace'
+        Record 'backspace-value' ((Win $erased 'form').content -match 'value="hello w"') 'hello w'
+        Record-Region 'backspace' $typed $erased $box 10
+        # Only the caret may move here, so the change is small and the text stays.
+        $null = Send 'key 37 down'; $null = Send 'key 37 up'; $caret = Shot '09-caret-left'
+        $d = [WmFrame]::Diff($erased.frame, $caret.frame, $box[0], $box[1], $box[2], $box[3])
+        Record 'caret-move' ($d[0] -gt 0 -and $d[0] -le 400 -and (Win $caret 'form').content -match 'value="hello w"') "changed_inside=$($d[0]) max=400"
+        $null = Send 'text 58'; $inserted = Shot '10-insert-at-caret'
+        Record 'insert-at-caret' ((Win $inserted 'form').content -match 'value="hello Xw"') 'hello Xw'
+        $null = Send 'key 9 down'; $null = Send 'key 9 up'; $tabbed = Shot '11-keyboard-focus'
+        Record 'keyboard-focus-mark' ((Win $tabbed 'form').content -match 'id="next"[^>]*data-ui-focus-visible="true"|data-ui-focus-visible="true"[^>]*id="next"') 'Tab moved focus to the next button'
+        Record-Region 'keyboard-focus' $inserted $tabbed $nextRect 50
 
-        $null = Send "move $($cx + 100) $($cy + 120)"; $null = Send 'wheel 0 40000'; $scrolled = Shot '05-scrolled'
-        Record-Region 'scroll' $typed $scrolled @($cx, $cy, ($w.width - 8), ($w.height - 36)) 1000
+        # The same desktop point must hit the row that is painted there.
+        $l = Win $tabbed 'list'; $lx = $l.x + 100; $ly = $l.y + 32 + 75
+        $firstRow = (Click $lx $ly).json.input.receipt.semantic_target_id
+        $null = Send 'move 10 700'; $row = Shot '12-list-click'
+        $content = @(($l.x + 4), ($l.y + 32), ($l.width - 8), ($l.height - 36))
+        Record 'list-click' ($firstRow -match '^r\d+$' -and $row.frame.Count($content[0], $ly - 10, $content[2], 20, 0x2563eb) -gt 500) "row=$firstRow"
+        $null = Send "move $lx $ly"; $null = Send 'wheel 0 -2000'; $null = Send 'move 10 700'; $scrolled = Shot '13-scrolled'
+        Record-Region 'scroll' $row $scrolled $content 1000
+        $nextRow = (Click $lx $ly).json.input.receipt.semantic_target_id
+        $null = Send 'move 10 700'; $rowAfter = Shot '14-click-after-scroll'
+        $step = if ("$firstRow$nextRow" -match '^r(\d+)r(\d+)$') { [int]$Matches[2] - [int]$Matches[1] } else { -1 }
+        Record 'click-after-scroll' ($step -eq 4 -and $rowAfter.frame.Count($content[0], $ly - 10, $content[2], 20, 0x2563eb) -gt 500) "row=$firstRow->$nextRow rows_scrolled=$step"
 
-        $f = Win $scrolled 'files'
+        # Both ends of the list: the last row shows, and more wheel moves nothing.
+        $null = Send "move $lx $ly"; $null = Send 'wheel 0 -100000'; $null = Send 'move 10 700'; $end = Shot '14b-scroll-end'
+        $null = Send "move $lx $ly"; $null = Send 'wheel 0 -1000'; $null = Send 'move 10 700'; $past = Shot '14c-scroll-past-end'
+        $d = [WmFrame]::Diff($end.frame, $past.frame, $content[0], $content[1], $content[2], $content[3])
+        $lastRow = (Click $lx ($l.y + $l.height - 4 - 45)).json.input.receipt.semantic_target_id
+        Record 'scroll-end' ($d[0] -eq 0 -and $lastRow -eq 'r39') "last_row=$lastRow changed_past_end=$($d[0])"
+        $null = Send "move $lx $ly"; $null = Send 'wheel 0 100000'
+        $topRow = (Click $lx $ly).json.input.receipt.semantic_target_id
+        $null = Send 'move 10 700'; $rowAfter = Shot '14d-scroll-top'
+        Record 'scroll-top' ($topRow -eq $firstRow) "row=$topRow"
+
+        foreach ($kind in 'css', 'js') {
+            $a = Win $rowAfter $kind; $track = Rect $a 10 90 200 40; $before = Shot "15-$kind-before"
+            $null = Click ($a.x + 108) ($a.y + 74); $null = Send 'move 10 700'
+            $script:watchLabel = "16-$kind"
+            $watch = Watch-Region $track $before 60; $after = Shot "17-$kind-after"
+            Record "$kind-animation" ($watch.changes -ge 3 -and $watch.settled) "frames_changed=$($watch.changes) settled=$($watch.settled)"
+            Record "$kind-animation-end" ($after.frame.Count($a.x + 4 + 150, $a.y + 32 + 78, 80, 64, 0x16a34a) -gt 800) 'the box is at the right end'
+        }
+        $null = Send "move $($a.x + 4 + 190) $($a.y + 32 + 110)"; $moveSeen = Shot '18-page-pointermove'
+        Record 'page-pointermove' ($moveSeen.frame.Count($a.x + 4 + 150, $a.y + 32 + 78, 80, 64, 0x2563eb) -gt 800) 'page handler recoloured the box'
+
+        $f = Win $moveSeen 'js'
         $null = Send "move $($f.x + 60) $($f.y + 12)"; $null = Send 'button left down'
-        $null = Send "move $($f.x + 100) $($f.y + 92)"; $null = Send 'button left up'; $moved = Shot '06-moved'
-        $g = Win $moved 'files'
-        Record 'window-move-geometry' ($g.x -eq $f.x + 40 -and $g.y -eq $f.y + 80) "from=$($f.x),$($f.y) to=$($g.x),$($g.y)"
-        Record-Region 'window-move' $scrolled $moved @($f.x, $f.y, ($f.width + 40), ($f.height + 80)) 1000
+        $null = Send "move $($f.x - 100) $($f.y + 92)"; $null = Send 'button left up'; $moved = Shot '19-moved'
+        $g = Win $moved 'js'
+        Record 'window-move-geometry' ($g.x -eq $f.x - 160 -and $g.y -eq $f.y + 80) "from=$($f.x),$($f.y) to=$($g.x),$($g.y)"
+        Record-Region 'window-move' $moveSeen $moved @(($f.x - 160), $f.y, ($f.width + 160), ($f.height + 80)) 1000
 
-        $t = Win $moved 'terminal'
-        $null = Send "move $($t.x + 60) $($t.y + 12)"; $null = Send 'button left down'; $null = Send 'button left up'
-        $focused = Shot '07-focused'
-        Record 'focus-state' ((Win $focused 'terminal').focused -and -not (Win $focused 'files').focused) 'terminal takes focus from files'
+        $t = Win $moved 'list'
+        $null = Click ($t.x + 60) ($t.y + 12); $focused = Shot '20-focused'
+        Record 'focus-state' ((Win $focused 'list').focused -and -not (Win $focused 'js').focused) 'list takes focus from js'
         Record-Region 'focus-titlebar' $moved $focused @($t.x, $t.y, $t.width, 32) 20
 
         # Minimize and restore through the live key handler (M, then R).
-        $g = Win $focused 'files'
-        $null = Send "move $($g.x + 60) $($g.y + 12)"; $null = Send 'button left down'; $null = Send 'button left up'
-        $pre = Shot '08-before-minimize'
-        $null = Send 'key 77 down'; $null = Send 'key 77 up'; $min = Shot '09-minimized'
-        Record 'minimize-state' ([bool](Win $min 'files').minimized) 'files minimized by key M'
-        Record-Region 'minimize' $pre $min @($g.x, $g.y, $g.width, $g.height) 1000
-        $null = Send 'key 82 down'; $null = Send 'key 82 up'; $restored = Shot '10-restored'
-        Record 'restore-state' (-not (Win $restored 'files').minimized) 'files restored by key R'
-        Record-Region 'restore' $min $restored @($g.x, $g.y, $g.width, $g.height) 1000
+        $null = Send 'key 77 down'; $null = Send 'key 77 up'; $min = Shot '21-minimized'
+        Record 'minimize-state' ([bool](Win $min 'list').minimized) 'list minimized by key M'
+        Record-Region 'minimize' $focused $min @($t.x, $t.y, $t.width, $t.height) 1000
+        $null = Send 'key 82 down'; $null = Send 'key 82 up'; $restored = Shot '22-restored'
+        Record 'restore-state' (-not (Win $restored 'list').minimized) 'list restored by key R'
+        Record-Region 'restore' $min $restored @($t.x, $t.y, $t.width, $t.height) 1000
 
         # The host window itself, without activating it over the user's work.
         $r = [WmWin+RECT]::new(); $null = [WmWin]::GetWindowRect($hwnd, [ref]$r)
@@ -255,14 +353,14 @@ function Invoke-BackendRun([string]$Name) {
         $n = Send 'snapshot'
         Record 'host-window-move' ([Math]::Abs($n.json.surface.geometry.x - $first.json.surface.geometry.x) -ge 20) "geometry_x=$($first.json.surface.geometry.x)->$($n.json.surface.geometry.x)"
         $null = [WmWin]::ShowWindowAsync($hwnd, 7); Start-Sleep -Milliseconds 600; $iconic = [WmWin]::IsIconic($hwnd)
-        $null = [WmWin]::ShowWindowAsync($hwnd, 4); Start-Sleep -Milliseconds 600; $back = Shot '11-host-restored'
+        $null = [WmWin]::ShowWindowAsync($hwnd, 4); Start-Sleep -Milliseconds 600; $back = Shot '23-host-restored'
         Record 'host-minimize-restore' ($iconic -and -not [WmWin]::IsIconic($hwnd) -and $back.windowColors -gt 8) "iconic=$iconic window_colors=$($back.windowColors)"
 
         # Alternate textbox clicks and scrolls: each one is a semantic event
         # that the receipt times from handler entry to completed present.
-        $w = Win $back 'widgets'
+        $w = Win $back 'form'
         for ($i = 0; $i -lt $LatencyEvents; $i++) {
-            $null = Send "move $($w.x + 64) $($w.y + 84)"; $null = Send 'button left down'; $a = Send 'button left up'
+            $a = Click ($w.x + 60 + 4 * $i) $boxY
             $rc = $a.json.input.receipt
             if ($rc.event_id -gt 0 -and $rc.present_completed_us -gt 0) { $latency.Add([long]$rc.input_to_present_us) }
         }
@@ -275,6 +373,13 @@ function Invoke-BackendRun([string]$Name) {
 
         # stdout is only guaranteed complete after exit.
         $log = @(Get-Content "$dir/stdout.log")
+        # The running theme, not the requested one: an alias must not pass.
+        $themeLine = @($log -match '^\[theme-evidence\] id=') | Select-Object -First 1
+        if ("$themeLine" -match 'id=(\S+) source_manifest_sha256=([0-9a-f]{64})') { $result.theme_sha256 = $Matches[2] }
+        Record 'theme' ("$themeLine" -match "id=$ThemeId " -and $result.theme_sha256) "$themeLine"
+        Record 'scene' (@($log -match 'live-scene windows=4 ').Count -eq 1) 'four windows from the scene file'
+        $hoverUs = [long[]]@($log | ForEach-Object { if ($_ -match '\[hosted-wm\] hover window=\d+ micros=(\d+)') { $Matches[1] } })
+        if ($hoverUs.Count) { $result.hover_p50_ms = [Math]::Round((Percentile $hoverUs 0.5) / 1e3, 3); $result.hover_p95_ms = [Math]::Round((Percentile $hoverUs 0.95) / 1e3, 3) }
         $adopted = @($log -match 'raster-backend=vulkan-window-swapchain adopted=true').Count
         $fellBack = @($log -match 'vulkan-window-adoption-failed|draw-ir-rejected retry=compatibility|native-safe-fallback')
         $result.engine2d_backend = $lastBackend
@@ -311,8 +416,11 @@ function Invoke-BackendRun([string]$Name) {
     [pscustomobject]$result
 }
 
-$runs = foreach ($b in $Backend) { Invoke-BackendRun $b }
+$runs = @(foreach ($b in $Backend) { foreach ($id in $Theme) { Invoke-BackendRun $b $id } })
 $runs | ForEach-Object {
-    "windows_hosted_wm_live_window backend=$($_.backend) status=$($_.status) reason=$($_.reason)"
+    "windows_hosted_wm_live_window backend=$($_.backend) theme=$($_.theme) status=$($_.status) reason=$($_.reason)"
 }
+# Two themes with one source are one theme under two names.
+$shas = @($runs | Where-Object theme_sha256 | Group-Object theme_sha256 | Where-Object { @($_.Group.theme | Sort-Object -Unique).Count -gt 1 })
+if ($shas.Count) { "windows_hosted_wm_live_window status=fail reason=themes share one source: $(@($shas[0].Group.theme | Sort-Object -Unique) -join ', ')"; exit 1 }
 if (@($runs | Where-Object status -ne 'pass').Count) { exit 1 }
