@@ -31,6 +31,7 @@ function packageCss(theme) {
 const BODY = `
 <div id="app">
 <div class="widget-command-bar" id="bar"><button class="widget-button" id="b_rest">Rest</button><button class="widget-button" id="b_hover" data-ui-hover="true">Hover</button><button class="widget-button active" id="b_sel">Selected</button></div>
+<div class="widget-statusbar" id="sbar"><span class="status-left" id="lbl_status">Ready</span><span class="status-right">x</span></div>
 <div class="widget-menubar"><span class="menu-item" id="f_menu">File</span></div>
 <div class="widget-tabs"><span class="tab-item" id="f_tab">One</span><span class="tab-item active">Two</span></div>
 <div class="widget-tab-bar"><div class="tab-bar-item" id="f_tabbar"><span class="tab-bar-label">Home</span></div></div>
@@ -101,7 +102,7 @@ async function main() {
 
     // Finding 5: control labels under the sheen, measured from pixels over the worst-case backdrop.
     await js("new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))");
-    const rects = await js(`(() => { const out = {}; for (const id of ["b_rest", "b_hover", "b_sel"]) { const el = document.getElementById(id); const r = el.getBoundingClientRect(); out[id] = { x: r.left, y: r.top, w: r.width, h: r.height, color: getComputedStyle(el).color }; } return out; })()`);
+    const rects = await js(`(() => { const out = {}; for (const id of ["b_rest", "b_hover", "b_sel", "lbl_status", "f_menu"]) { const el = document.getElementById(id); const r = el.getBoundingClientRect(); out[id] = { x: r.left, y: r.top, w: r.width, h: r.height, color: getComputedStyle(el).color }; } return out; })()`);
     const image = await win.webContents.capturePage();
     const size = image.getSize(); const bmp = image.toBitmap(); const scale = size.width / 900;
     const px = (x, y) => { const i = (Math.round(y * scale) * size.width + Math.round(x * scale)) * 4; return [bmp[i + 2], bmp[i + 1], bmp[i]]; };
@@ -109,9 +110,10 @@ async function main() {
     for (const [id, r] of Object.entries(rects)) {
       const fg = r.color.match(/\d+/g).slice(0, 3).map(Number);
       // Above, beside and below the label: the label itself is never sampled.
-      const samples = [px(r.x + r.w / 2, r.y + 4), px(r.x + 9, r.y + r.h / 2), px(r.x + r.w / 2, r.y + r.h - 4)];
+      // Labels on the shell (status text, menu item) are measured on their plate (or the bare shell in glass), in the rows above and below the glyphs.
+      const samples = id.startsWith("b_") ? [px(r.x + r.w / 2, r.y + 4), px(r.x + 9, r.y + r.h / 2), px(r.x + r.w / 2, r.y + r.h - 4)] : [px(r.x + r.w / 2, r.y + 1), px(r.x + r.w / 2, r.y + r.h - 2)];
       const worst = Math.min(...samples.map(s => ratio(fg, s)));
-      check(worst >= 4.5, `${theme}: label of ${id} against its rendered fill under the sheen is ${worst.toFixed(2)}:1 (need 4.5)`, JSON.stringify(samples));
+      check(worst >= 4.5, `${theme}: label of ${id} against its rendered fill or plate over the worst-case backdrop is ${worst.toFixed(2)}:1 (need 4.5)`, JSON.stringify(samples));
     }
   }
   console.log(`${total - failed}/${total} passed`);

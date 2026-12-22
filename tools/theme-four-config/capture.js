@@ -81,7 +81,7 @@ function sceneBody(theme) {
 <header class="wm-top-menu-bar" role="menubar"><nav class="wm-top-menu-left">${menu("Simple", true)}${menu("Editor")}${menu("Widgets")}</nav><nav class="wm-top-menu-right">${menu("Wi-Fi")}${menu("Battery 96%")}${menu("Notifications")}${menu("09:41")}</nav></header>
 ${wmWindow("win_files", "Files", "Projects", false, [70, 84, 640, 470, 21], files)}
 ${wmWindow("win_inspector", "Inspector", theme, false, [930, 110, 440, 360, 22], inspector)}
-${wmWindow("win_editor", "Editor", "release_notes.md", true, [420, 250, 720, 500, 23], editor)}
+${wmWindow("win_editor", "Editor", "release_notes.md", true, [420, 226, 720, 560, 23], editor)}
 <div class="widget-toast success" id="scene_toast" style="position:absolute;right:36px;bottom:104px;z-index:40">Snapshot regenerated for 4 themes</div>
 <div class="widget-context-menu" id="scene_menu" style="position:absolute;left:150px;top:600px;z-index:41"><div class="context-item">Open</div><div class="context-item selected">Rename</div><div class="context-separator"></div><div class="context-item">Move to archive</div></div>
 <div id="wm-taskbar"><div class="wm-taskbar-section pinned">${taskItem("Files", "pinned")}${taskItem("Terminal", "pinned")}${taskItem("Browser", "pinned")}</div><div class="wm-taskbar-section running">${taskItem("Editor", "running active")}${taskItem("Inspector", "running")}</div></div>
@@ -161,13 +161,13 @@ if (mode === "scene") {
   const restart = sel => `{ const el = document.querySelector(${JSON.stringify(sel)}); el.style.animation = "none"; void el.offsetWidth; el.style.animation = ""; }`;
   const only = opt("--only", "");
   const EFFECTS = [
-    { name: "window_open", clip: [396, 226, 768, 548], end: [450, 160], trigger: `document.querySelector("#win_editor").classList.add("opening");` },
-    { name: "tab_pill", clip: [596, 288, 264, 50], end: [610, 160], runtime: true, trigger: `window.dispatchEvent(new Event("simple-render")); ${raf2} { const items = document.querySelectorAll("#scene_seg .segment-item"); items[0].classList.remove("segment-active"); items[2].classList.add("segment-active"); } window.dispatchEvent(new Event("simple-render"));` },
-    { name: "toggle", clip: [856, 288, 120, 50], end: [450, 160], trigger: `document.querySelector("#scene_sw").classList.remove("switch-on");` },
-    { name: "button_press", clip: [960, 284, 96, 58], end: [200, 90], trigger: `document.querySelector("#scene_cancel").setAttribute("data-ui-pressed", "true");` },
+    { name: "window_open", clip: [396, 202, 768, 608], end: [450, 160], trigger: `document.querySelector("#win_editor").classList.add("opening");` },
+    { name: "tab_pill", clip: [596, 264, 264, 50], end: [610, 160], runtime: true, trigger: `window.dispatchEvent(new Event("simple-render")); ${raf2} { const items = document.querySelectorAll("#scene_seg .segment-item"); items[0].classList.remove("segment-active"); items[2].classList.add("segment-active"); } window.dispatchEvent(new Event("simple-render"));` },
+    { name: "toggle", clip: [856, 264, 130, 50], end: [450, 160], trigger: `document.querySelector("#scene_sw").classList.remove("switch-on");` },
+    { name: "button_press", clip: [972, 260, 96, 58], end: [200, 90], trigger: `document.querySelector("#scene_cancel").setAttribute("data-ui-pressed", "true");` },
     { name: "menu", clip: [136, 586, 232, 166], end: [200, 90], trigger: restart("#scene_menu") },
     { name: "toast", clip: [1112, 724, 312, 96], end: [450, 160], trigger: restart("#scene_toast") },
-    { name: "focus_ring", clip: [1034, 284, 112, 58], end: [120, 90], trigger: `document.querySelector("#scene_apply").setAttribute("data-ui-focus-visible", "true");` },
+    { name: "focus_ring", clip: [1046, 260, 104, 58], end: [120, 90], trigger: `document.querySelector("#scene_apply").setAttribute("data-ui-focus-visible", "true");` },
     { name: "window_focus", clip: [56, 70, 668, 200], end: [220, 160], trigger: `document.querySelector("#win_editor").classList.remove("focused"); document.querySelector("#win_files").classList.add("focused");` },
   ].filter(e => !only || only.split(",").includes(e.name));
   const jobs = [], strips = [];

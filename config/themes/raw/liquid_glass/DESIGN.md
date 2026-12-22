@@ -20,8 +20,8 @@ colors:
     ui_dim: '#34425c'
     ui_accent: '#0a6ae6'
     ui_accent_cta: '#0a62d8'
-    app_surface: 'rgba(244,249,255,0.56)'
-    app_content_well: 'rgba(255,255,255,0.56)'
+    app_surface: 'rgba(244,249,255,0.35)'
+    app_content_well: 'rgba(255,255,255,0.70)'
     app_surface_elevated: 'rgba(248,251,255,0.78)'
     ui_error: '#9c0f1a'
     ui_success: '#005a3a'
@@ -34,8 +34,8 @@ colors:
     ui_dim: '#b7c3d9'
     ui_accent: '#62c6ff'
     ui_accent_cta: '#62c6ff'
-    app_surface: 'rgba(12,18,36,0.72)'
-    app_content_well: 'rgba(4,8,18,0.32)'
+    app_surface: 'rgba(12,18,36,0.45)'
+    app_content_well: 'rgba(4,8,18,0.60)'
     app_surface_elevated: 'rgba(10,15,30,0.82)'
     ui_error: '#ffb9b9'
     ui_success: '#4be3a4'
@@ -97,9 +97,9 @@ This file is the raw reference of the `liquid_dark` and `liquid_light` packages.
 
 | Layer | Token | liquid_dark | liquid_light |
 |---|---|---|---|
-| Shell (windows, bars, dock) | `--app-surface` | `rgba(12,18,36,0.72)` | `rgba(244,249,255,0.56)` |
-| Well (content, lists, tables) | `--app-content-well` | `rgba(4,8,18,0.32)` | `rgba(255,255,255,0.56)` |
-| Secondary well (trays, headers) | `--app-content-well-secondary` | `rgba(4,8,18,0.16)` | `rgba(255,255,255,0.28)` |
+| Shell (windows, bars, dock) | `--app-surface` | `rgba(12,18,36,0.45)` | `rgba(244,249,255,0.35)` |
+| Well (content, lists, tables) | `--app-content-well` | `rgba(4,8,18,0.60)` | `rgba(255,255,255,0.70)` |
+| Secondary well (trays, headers) | `--app-content-well-secondary` | `rgba(4,8,18,0.52)` | `rgba(255,255,255,0.50)` |
 | Elevated (dialogs, menus, toasts) | `--app-surface-elevated` | `rgba(10,15,30,0.82)` | `rgba(248,251,255,0.78)` |
 
 Body text sits only on a well or an elevated surface, where it keeps at least 7:1 against any backdrop; labels on the shell keep at least 4.5:1. Each floating surface has exactly one backdrop filter; everything inside it has none. With reduced transparency the layers become the solid `--ui-solid-*` colours and the rim, glint, shadow and geometry stay.
