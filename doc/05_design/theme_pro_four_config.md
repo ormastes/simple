@@ -1398,3 +1398,10 @@ Largest change now: 104 (liquid dark), 73 (liquid light), 124 (glass dark), 73 (
 The renderer marks a disabled tab with `aria-disabled="true"` on `.tab-item`, `.tab-bar-item` and `.ws-tab`. Such a
 tab has the disabled look of a button (45 % opacity, no fill), the default cursor, and no hover or pressed state.
 State check: opacity under 0.6, cursor `default`, and not one pixel changes on hover or press (12 failures before the rule).
+
+### 17.13 Keyboard focus on toggles (2026-12-22, follow-up)
+
+With the renderer's tab stops, a focused switch, checkbox or radio showed two marks: the theme ring on the track or box
+and the browser's own outline around the whole row. The row now has a transparent outline (still painted under forced
+colours); the ring on the mark is the one focus mark. State check: with page focus emulated, switch, checkbox, radio and
+tab are focused as the keyboard does; each must show the ring and no second outline (12 failures before the rule).
