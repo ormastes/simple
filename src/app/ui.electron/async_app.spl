@@ -15,7 +15,7 @@ use nogc_sync_mut.ui.session.{UISession}
 use nogc_sync_mut.ui.access_store.{ui_access_store_runtime_open, ui_access_store_runtime_open_with_override}
 use app.ui.electron.backend.{ElectronBackend, electron_render_ipc_json}
 use app.ui.electron.ipc.{parse_ipc_message}
-use app.ui.ipc.async_handler.{start_ipc_reader, start_ipc_writer}
+use app.ui.ipc.async_handler.{start_ipc_threads}
 use app.io.env_ops.{env_get}
 use common.window_protocol.geometry.{Size}
 use os.compositor.host_compositor_entry.{
@@ -104,17 +104,14 @@ class AsyncElectronApp:
         # Initial render
         self.send_render()
 
-        # Spawn IPC reader thread
-        val evt_ch = self.event_channel
-        val reader_handle = thread_spawn(\:
-            start_ipc_reader(evt_ch)
-        )
-
-        # Spawn IPC writer thread
-        val rnd_ch = self.render_channel
-        val writer_handle = thread_spawn(\:
-            start_ipc_writer(rnd_ch)
-        )
+        # stdout carries IPC, so failures go to stderr.
+        val started = start_ipc_threads(self.event_channel, self.render_channel, \body: thread_spawn(body))
+        if started.is_none():
+            eprint("Electron UI: an IPC thread could not be started; stopping")
+            self.event_channel.close()
+            self.render_channel.close()
+            return
+        val ipc = started!
 
         # Spawn file-watcher thread
         val file_ch = self.event_channel
@@ -130,12 +127,9 @@ class AsyncElectronApp:
                         last_content = current
                         file_ch.send(UIEvent.FileChanged)
                 thread_sleep(200)
+            0
         )
 
-        # stdout carries IPC, so failures go to stderr.
-        if reader_handle.handle <= 0 or writer_handle.handle <= 0:
-            eprint("Electron UI: an IPC thread could not be started; stopping")
-            self.running = false
         if watcher_handle.handle <= 0:
             eprint("Electron UI: file watcher could not be started; live reload is off")
 
@@ -159,8 +153,8 @@ class AsyncElectronApp:
         # Shutdown: close channels so worker threads exit
         self.event_channel.close()
         self.render_channel.close()
-        reader_handle.join()
-        writer_handle.join()
+        ipc.reader.join()
+        ipc.writer.join()
         watcher_handle.join()
 
     me reload_file():
