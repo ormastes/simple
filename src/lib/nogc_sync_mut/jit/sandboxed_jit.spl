@@ -51,6 +51,21 @@ extern fn rt_jit_entry_count(handle: i64, module_id: i64, function_index: i64) -
 
 pub val SANDBOXED_JIT_HOSTILE_DENIED = "script-jit-denied: hostile page source needs an import allow-list and a step budget in compiled code"
 
+# Why a compiled JIR module may not run, or "". An empty compile error is also
+# what a missing provider returns, so at least one function must exist.
+fn jit_ir_admission_error(budget_status: i64, compile_error: text, function_count: i64) -> text:
+    if compile_error != "":
+        return compile_error
+    if budget_status != 0:
+        return "E-JIR-013: the sandbox budget was not accepted"
+    if function_count <= 0:
+        return "E-JIR-013: the module has no compiled function"
+    ""
+
+# A call result is exactly [status, value]; anything else is a refusal.
+fn jit_call_result(result: [i64]) -> [i64]:
+    if result.len() != 2: [-1, 0] else: result
+
 pub class SandboxedJitModule:
     handle: i64
     error: text
@@ -93,18 +108,21 @@ pub class SandboxedJitModule:
         Works identically for Simple, Page-Simple, JS, and WASM without raw source."""
         var handle: i64 = 0
         var compile_error = ""
+        var budget_status: i64 = -1
         unsafe(capabilities: [ffi]):
             handle = rt_jit_sandbox_create(imports)
             if handle > 0:
-                rt_jit_sandbox_set_budget(handle, steps, task_micros, memory_bytes)
+                budget_status = rt_jit_sandbox_set_budget(handle, steps, task_micros, memory_bytes)
                 compile_error = rt_jit_compile_ir(handle, module_id, ir_bytes, limits_blob)
         if handle <= 0:
             return SandboxedJitModule(handle: 0, error: "E-JIR-013: invalid sandbox import allow-list")
-        if compile_error != "":
+        val module = SandboxedJitModule(handle: handle, error: "")
+        val refusal = jit_ir_admission_error(budget_status, compile_error, module.ir_function_count(module_id))
+        if refusal != "":
             unsafe(capabilities: [ffi]):
                 rt_jit_sandbox_cleanup(handle)
-            return SandboxedJitModule(handle: 0, error: compile_error)
-        SandboxedJitModule(handle: handle, error: "")
+            return SandboxedJitModule(handle: 0, error: refusal)
+        module
 
     static fn compile_jir_module(
         imports: text,
@@ -130,7 +148,7 @@ pub class SandboxedJitModule:
         var err = ""
         unsafe(capabilities: [ffi]):
             err = rt_jit_compile_ir(self.handle, module_id, ir_bytes, limits_blob)
-        err
+        jit_ir_admission_error(0, err, self.ir_function_count(module_id))
 
     fn set_budget(steps: i64, task_micros: i64, memory_bytes: i64) -> i64:
         if self.handle <= 0:
@@ -173,7 +191,7 @@ pub class SandboxedJitModule:
         var res: [i64] = [-1, 0]
         unsafe(capabilities: [ffi]):
             res = rt_jit_call_desc(self.handle, module_id, function_index, desc, args)
-        res
+        jit_call_result(res)
 
     fn ir_function_count(module_id: i64) -> i64:
         if not self.is_ready():
