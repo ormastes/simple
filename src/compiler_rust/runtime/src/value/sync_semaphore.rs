@@ -35,11 +35,7 @@ pub extern "C" fn rt_semaphore_new(initial_count: i64) -> RuntimeValue {
     let layout = std::alloc::Layout::from_size_align(size, 8).unwrap();
 
     unsafe {
-        let ptr = std::alloc::alloc_zeroed(layout) as *mut RuntimeSemaphore;
-        if ptr.is_null() {
-            drop(Box::from_raw(inner));
-            return RuntimeValue::NIL;
-        }
+        let ptr = crate::oom::alloc_zeroed("semaphore", layout) as *mut RuntimeSemaphore;
 
         (*ptr).header = HeapHeader::new(HeapObjectType::Semaphore, size as u32);
         (*ptr).inner = inner;

@@ -16,7 +16,7 @@ use std.nogc_sync_mut.http_server.types.{
 # constants and content_length_from_text at their historical path.
 export use std.common.net.http_core.{
     MAX_REQUEST_LINE, MAX_HEADER_COUNT, MAX_HEADER_LINE, MAX_BODY_SIZE,
-    content_length_from_text, body_decision
+    content_length_from_text, body_decision, header_field_line_decision
 }
 
 # The native C `rt_io_tcp_read_line` uses a 4096-byte buffer and silently
@@ -193,7 +193,8 @@ fn request_body_decode(bytes: [u8], content_type: text, lossy_text: bool) -> Res
 val OVERSIZED_DRAIN_CAP: i64 = 262144
 
 fn _drain_oversized_input(stream: TcpStream):
-    val _t = stream.set_read_timeout(Some(10))
+    # Total, not per read: a dripping peer must not outlive the request bound.
+    stream.set_read_deadline(100)
     var drained: i64 = 0
     while drained < OVERSIZED_DRAIN_CAP:
         match stream.read(SCALAR_READ_CHUNK):
@@ -203,6 +204,7 @@ fn _drain_oversized_input(stream: TcpStream):
                 if chunk.len() == 0:
                     break
                 drained = drained + chunk.len()
+    stream.set_read_deadline(0)
     val _r = stream.set_read_timeout(nil)
 
 # =============================================================================
@@ -296,26 +298,15 @@ fn parse_request_with_policy_limits(stream: TcpStream, max_request_line: i32, ma
             return Err("431 Header line too long: {header_payload.len()} bytes")
         if header_payload == "":
             break
-        if header_payload.starts_with(" ") or header_payload.starts_with("\t"):
-            return Err("400 Obsolete folded header is not supported")
-        val hl = header_payload.trim()
-        if hl == "":
-            return Err("400 Malformed whitespace-only header line")
         # AC-1 / finding 2: header count limit
         header_count = header_count + 1
         if header_count > max_header_count:
             _drain_oversized_input(stream)
             return Err("431 Too many headers: {header_count}")
-        val colon = hl.index_of(":")
-        if colon <= 0:
-            return Err("400 Malformed header line")
-        # A space before the colon is refused, not removed (RFC 9112, 5.1): a
-        # proxy that keeps it would not see this as the same field.
-        val name = hl.slice(0, colon)
-        val value = hl.slice(colon + 1, hl.byte_len()).trim()
-        if name == "" or name.contains(" ") or name.contains("\t"):
-            return Err("400 Invalid header name")
-        headers.push((name, value))
+        val field = sync_header_field_line_decision(header_payload)
+        if field.0 != "":
+            return Err(field.0)
+        headers.push((field.1, field.2))
 
     val decision = headers_decision(headers, max_body)
     if decision.0 != "":
@@ -346,6 +337,14 @@ fn parse_request_with_policy_limits(stream: TcpStream, max_request_line: i32, ma
         remote_addr: "",
         body_bytes: body_bytes
     ))
+
+# sync_header_field_line_decision parses one header line (terminator removed)
+# for the scalar and the vector parser: obsolete line folding is refused, then
+# the shared lexical rule decides. The raw line goes in, never a trimmed one.
+fn sync_header_field_line_decision(line: text) -> (text, text, text):
+    if line.starts_with(" ") or line.starts_with("\t"):
+        return ("400 Obsolete folded header is not supported", "", "")
+    header_field_line_decision(line)
 
 # headers_decision inspects parsed headers and decides how the body must be
 # handled. Returns (err, content_length): err is "" when the request is
@@ -419,6 +418,6 @@ fn to_i32_safe(s: text) -> i32:
 
 export parse_request, parse_request_with_limits, parse_request_with_policy_limits, parse_request_line
 export request_line_without_terminator
-export to_i32_safe, headers_decision
+export to_i32_safe, headers_decision, sync_header_field_line_decision
 export request_host_error, request_body_decode, request_body_binary_allowed, request_body_is_textual, request_content_type
 export RUNTIME_READ_LINE_CAP

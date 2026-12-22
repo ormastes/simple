@@ -30,6 +30,10 @@ while not shutdown:
 ```
 """
 
+# Worker's methods are split over three modules that call each other. Native
+# code resolves a method only through an import, so each imports the others.
+use std.nogc_async_mut.http_server.worker
+use std.nogc_async_mut.http_server.worker_connection_extensions
 use std.common.types.{Timestamp}
 use std.io.driver.{IoDriver}
 use std.io.net_backend.{NetBackendCapabilities, net_backend_summary}
@@ -37,7 +41,7 @@ use std.nogc_async_mut.io.tcp_backend.{
     tcp_backend_bind,
     tcp_backend_bind_with_reuseport,
     tcp_backend_close,
-    tcp_backend_local_addr,
+    tcp_backend_peer_addr,
     tcp_backend_set_nodelay,
     tcp_backend_set_nonblocking
 }
@@ -52,7 +56,8 @@ use std.http_server.connection.{Connection}
 use std.http_server.router.{AsyncRouter}
 use std.http_server.middleware.{MiddlewarePipeline}
 use std.http_server.response.{
-    serialize_response, response_for_wire, build_error, build_not_found, build_internal_error,
+    with_default_security_headers,
+    serialize_response, build_error, build_not_found, build_internal_error,
     build_phase_response
 }
 use std.http_server.handler.{HandlerRegistry}
@@ -349,8 +354,13 @@ pub class Worker:
             self.handle_tls_accept(client_fd, now)
             return
 
-        val peer = tcp_backend_local_addr(client_fd) ?? "unknown"
-        val conn = Connection.new(client_fd, peer, now)
+        self.start_h1_connection(client_fd, now)
+
+    pub(package) me start_h1_connection(client_fd: i64, now: i64):
+        """Track an accepted (and, for TLS, handshaken) HTTP/1 socket."""
+        val peer = tcp_backend_peer_addr(client_fd) ?? "unknown"
+        var conn = Connection.new(client_fd, peer, now)
+        conn.set_max_body(self.config.client_max_body_size)
 
         self.connections[client_fd] = conn
         self.active_count = self.active_count + 1
@@ -584,7 +594,7 @@ pub class Worker:
     # Response Sending
     # ========================================================================
 
-    pub(package) me send_response(fd: i64, answer: HttpResponseData, now: i64):
+    pub(package) me send_response(fd: i64, resp: HttpResponseData, now: i64):
         """Send a response on a connection.
 
         When a TLS session exists for this fd, the response bytes are chunked
@@ -598,25 +608,23 @@ pub class Worker:
         if not self.connections.contains_key(fd):
             return
 
-        val method = match self.connections[fd].request:
-            Some(request): request.method
-            None: ""
-        val resp = response_for_wire(answer, method)
-        var response = resp
+        # First, so a bodyless answer never opens or sends its file either.
+        val sendable = with_default_security_headers(self.connections[fd].response_for_request(resp), self.config.tls_enabled)
+        var response = sendable
 
         # TLS connections must use portable-read for file bodies (sendfile bypasses encryption)
         # NOTE: contains_key presence test, not .get() — Dict<K, class> .get()
         # returns a corrupt payload under native codegen.
         if self.tls_sessions.contains_key(fd):
-            if (worker_static_file_route(self.net_capabilities, resp) == "sendfile" or
-                worker_static_file_route(self.net_capabilities, resp) == "portable-read"):
-                response = worker_static_file_fallback_response(resp)
+            if (worker_static_file_route(self.net_capabilities, sendable) == "sendfile" or
+                worker_static_file_route(self.net_capabilities, sendable) == "portable-read"):
+                response = worker_static_file_fallback_response(sendable)
                 self.static_file_fallback_count = self.static_file_fallback_count + 1
         else:
-            if worker_static_file_route(self.net_capabilities, resp) == "portable-read":
-                response = worker_static_file_fallback_response(resp)
+            if worker_static_file_route(self.net_capabilities, sendable) == "portable-read":
+                response = worker_static_file_fallback_response(sendable)
                 self.static_file_fallback_count = self.static_file_fallback_count + 1
-            elif worker_static_file_route(self.net_capabilities, resp) == "sendfile":
+            elif worker_static_file_route(self.net_capabilities, sendable) == "sendfile":
                 self.static_file_sendfile_count = self.static_file_sendfile_count + 1
 
         var c = self.connections[fd]
@@ -677,7 +685,7 @@ pub class Worker:
         ALPN string. Logs the chosen protocol and routes accordingly.
 
         Routing:
-          - Http1 (or empty ALPN) → standard handle_accept() H1 path
+          - Http1 (or empty ALPN) → start_h1_connection()
           - Http2                 → handle_h2_accept(): H2 framing + SETTINGS
           - Unsupported           → reject (unknown ALPN or H3-on-TCP)
 
@@ -696,7 +704,8 @@ pub class Worker:
                 # this TCP/TLS owner and must arrive through a future QUIC owner.
                 tcp_backend_close(fd)
             ProtocolKind.Http1:
-                self.handle_accept(fd, now)
+                # Not handle_accept: that would start a second TLS handshake.
+                self.start_h1_connection(fd, now)
 
     pub(package) me reap_expired(now: i64):
         """Close connections that have exceeded their timeout."""

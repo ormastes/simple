@@ -23,6 +23,7 @@
 #define _GNU_SOURCE
 #endif
 
+#include "runtime_oom_private.h"
 #include "runtime.h"
 #include "runtime_core_text_arg.h"
 
@@ -64,8 +65,7 @@
 
 static char* core_host_strdup(const char* value) {
     size_t length = strlen(value);
-    char* result = (char*)malloc(length + 1);
-    if (!result) return NULL;
+    char* result = (char*)rt_oom_malloc("text", length + 1);
     memcpy(result, value, length + 1);
     return result;
 }
@@ -75,8 +75,7 @@ char* rt_hostname(void) {
     char buffer[256];
     DWORD length = (DWORD)sizeof(buffer);
     if (GetComputerNameA(buffer, &length)) {
-        char* result = (char*)malloc((size_t)length + 1);
-        if (!result) return NULL;
+        char* result = (char*)rt_oom_malloc("hostname", (size_t)length + 1);
         memcpy(result, buffer, (size_t)length);
         result[length] = '\0';
         return result;

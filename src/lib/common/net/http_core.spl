@@ -51,14 +51,13 @@ fn content_length_from_text(s: text) -> i32:
         if not is_digit:
             return -1
         i = i + 1
-    # At most 10 significant digits: to_i64 wraps, so a longer number could
-    # come back as a small one and split the request.
+    # to_i64 wraps past 64 bits ("18446744073709551616" reads as 0), so bound the
+    # significant digits first: 10 digits always fit i64, 11 exceed i32 anyway.
     var zeros = 0
     while zeros < n and trimmed.char_at(zeros) == "0":
         zeros = zeros + 1
     if n - zeros > 10:
         return -1
-    # i32 max = 2147483647; use i64 to detect overflow.
     val i32_max: i64 = 2147483647
     val result = trimmed.to_i64()
     if result > i32_max:
@@ -573,6 +572,59 @@ fn header_field_name_is_token(name: text) -> bool:
         i = i + 1
     true
 
+# header_field_line_decision validates one HTTP/1 field line (terminator
+# already removed) and returns (error, name, value); error is "" when the line
+# is acceptable. The wire spelling is checked BEFORE any trimming: whitespace
+# between name and colon ("Content-Length : 4") is a request-smuggling vector
+# (RFC 9112 section 5.1), and controls in a value must not vanish in a trim.
+# HTAB, SP, visible ASCII and obs-text are the only bytes a value may carry.
+fn header_field_line_decision(line: text) -> (text, text, text):
+    val colon = line.index_of(":")
+    if colon < 0:
+        return ("400 Malformed header line", "", "")
+    val name = line.slice(0, colon)
+    if not header_field_name_is_token(name):
+        return ("400 Invalid header name", "", "")
+    val raw_value = line.slice(colon + 1, line.byte_len())
+    val raw_len = raw_value.byte_len()
+    var i = 0
+    while i < raw_len:
+        val code = raw_value.byte_at(i) as i64
+        if (code < 32 and code != 9) or code == 127:
+            return ("400 Invalid header value", "", "")
+        i = i + 1
+    ("", name, raw_value.trim())
+
+# What one HTTP/1 response may put on the wire after its status line.
+class ResponseBodyFraming:
+    transfer_body: bool
+    emit_content_length: bool
+    emit_transfer_encoding: bool
+    emit_trailer_declaration: bool
+    # 205 forbids content but must still be framed: Content-Length: 0.
+    content_length_must_be_zero: bool
+
+# response_body_framing_decision applies RFC 9110 section 6.4.1 / 8.6 and
+# RFC 9112 section 6.3: HEAD, 1xx, 204, 205, 304 and a 2xx answer to CONNECT
+# never carry a body, whatever the handler produced. `chunked` states that the
+# selected representation would be sent with Transfer-Encoding: chunked.
+fn response_body_framing_decision(method: text, status: i64, chunked: bool) -> ResponseBodyFraming:
+    val tunnel = method == "CONNECT" and status >= 200 and status < 300
+    val lengthless = (status >= 100 and status < 200) or status == 204 or tunnel
+    val bodyless = lengthless or status == 205 or status == 304 or method == "HEAD"
+    ResponseBodyFraming(
+        transfer_body: not bodyless,
+        emit_content_length: status == 205 or (not lengthless and not chunked),
+        emit_transfer_encoding: chunked and not bodyless,
+        emit_trailer_declaration: chunked and not bodyless,
+        content_length_must_be_zero: status == 205)
+
+# header_field_injects: CR, LF or NUL in a response header would end the field
+# early and let its value write further headers or a second response.
+fn header_field_injects(name: text, value: text) -> bool:
+    (name.contains("\r") or name.contains("\n") or name.contains("\0") or
+        value.contains("\r") or value.contains("\n") or value.contains("\0"))
+
 fn _all_digits(s: text) -> bool:
     val n = s.len()
     var i = 0
@@ -701,9 +753,11 @@ fn request_authority_error(headers: [(text, text)], version: text, target: text)
 
 export MAX_REQUEST_LINE, MAX_HEADER_COUNT, MAX_HEADER_LINE, MAX_BODY_SIZE
 export content_length_from_text, body_decision, path_is_safe
+export header_field_line_decision, ResponseBodyFraming, response_body_framing_decision
 export header_field_name_is_token, http_authority_valid, request_authority_error
 export hex_chunk_size, decode_chunked_bounded, chunked_body_end_scan
 export match_route_pattern, extract_route_params
+export header_field_injects
 export HttpLimits, http_limits_default
 export HttpParseError, http_parse_error_status, http_parse_error_message
 export check_request_line, check_header_count, check_header_size, check_body_size
