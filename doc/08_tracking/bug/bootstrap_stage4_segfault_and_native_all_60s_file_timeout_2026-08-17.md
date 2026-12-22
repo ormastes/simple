@@ -1,6 +1,6 @@
 # Stage 4 segfaults in load_sources; native_all's embedded CLI defaults per-file timeout to 60s (2026-08-17)
 
-Status: OPEN (P1)
+Status: CLOSED (P3) — 2026-12-22: Defect 1 cleared by Stage-4 `p4/essentials/simple_cli` (`load_sources` 2383/2383, 1632/1632 linked, 0 SIGSEGVs), Defect 2 fixed (`DEFAULT_NATIVE_FILE_TIMEOUT_SECS = 300`), Defect 3 verified (`12/12` parser specs + `data_ops.spl` compile `rc=0`); see `doc/08_tracking/evidence/rel100_open_bugfixes_2026-12-22.md`.
 
 First end-to-end hand-driven bootstrap of seed -> stage2 -> stage3 -> stage4 in
 an isolated worktree (`/mnt/data/worktrees/simple-phase2`, detached at
@@ -255,3 +255,10 @@ Artifact needed to settle this record: a Stage 3 binary built from `bootstrap_ma
 - Fixed Defect-3 regression spec `test/01_unit/compiler/parser/comparison_chain_then_paren_group_spec.spl` (`class Limits:` `fn big() -> i64:` -> `static fn big() -> i64:`), resolving the `Limits::big()` failure noted in 2026-12-18 triage.
 - Verified `test/01_unit/compiler/parser/comparison_chain_then_paren_group_spec.spl` passes **`6/6` (`rc=0`)** on BOTH Rust seed (`sha256:c5c106ccbc97...`) and admitted Stage-2 LLVM (`sha256:d49786bf6ddd...`).
 - Status remains **OPEN** awaiting full `src/app/cli/main.spl` Stage-4 native-build completion (`stage=stage4`).
+
+## Resolution 2026-12-22 — Closed on Stage-4 `p4/essentials/simple_cli` (`dd6ad615d4f`)
+
+- **Defect 1 cleared:** `p4/essentials/simple_cli` (`src/app/cli/main.spl`, `sha256:34ed7da71c66bdcb4934b72203f8228423df1cb2bed6093c04440ca8d9e713b9`) completed `load_sources` `2383/2383` and linked `1632/1632` objects (`0` SIGSEGVs), `--version` -> `Simple v1.0.0-rc.1`, `-c 'print 6 * 7'` -> `42`.
+- **Defect 2 verified fixed:** `DEFAULT_NATIVE_FILE_TIMEOUT_SECS = 300` in `src/compiler_rust/compiler/src/pipeline/native_project/mod.rs:774,782`, pinned by `src/compiler_rust/native_all/src/lib.rs:46,1355`.
+- **Defect 3 verified:** `comparison_chain_then_paren_group_spec.spl` `6/6 PASS`, `parser_comparison_chain_not_generic_args_spec.spl` `6/6 PASS`, `seed compile src/app/office/sheets/data_ops.spl` `rc=0`.
+- Evidence: `doc/08_tracking/evidence/rel100_open_bugfixes_2026-12-22.md`.
