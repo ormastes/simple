@@ -675,3 +675,46 @@ left stale, matching the wave-1 precedent (manuals embed the pre-fix source;
 `spipe-docgen` regeneration needs the self-hosted binary, unavailable in this
 worktree). Execution verification deferred for the same reason; the edits use
 only forms already exercised in the same files.
+
+## 2026-12-22 V2 constant-assertion sweep — wave 3 (lane as3-i, work/as3-i-20261222, Windows host)
+
+TODO 1265 wave 3. Continued the as-f deferred queue with the identical Z2
+val-binding idiom, applied by a verification-first splice: for each target the
+Boolean/Comparison/Arithmetic section was proven byte-identical to the wave-2
+fixed section with the val-binding transform inverted (`val vN = <lit>` lines
+removed, `vN` tokens in `check(...)` substituted back) before the fixed section
+from `test/01_unit/app/branch_coverage_8_spec.spl` was spliced verbatim.
+File 8's tail also carries an "Additional behavior oracles" block that the
+16..25 family does not; only the three template sections were spliced, so the
+oracle block was not propagated.
+
+### Fixed (15 specs, cap reached)
+
+1-10. `test/01_unit/app/branch_coverage_{16..25}_spec.spl` — 35 constant
+    checks each rewritten as val-bound variable assertions.
+11-15. `test/01_unit/compiler/coverage/branch_coverage_{15..19}_spec.spl` —
+    same transform, 35 checks each.
+
+### Scanner before/after (scoped, `check-vacuous-specs.shs --report-only` over copies of the touched files)
+
+- 15 files, **525 flagged → 0 flagged** (15 × 35 V2_CONST_ASSERT removed).
+- Post-fix selftest line: `24/24 fixtures behaved correctly`.
+
+### Still triaged (unchanged from as-f, minus the 15 fixed here)
+
+- `branch_coverage_{20..25}` in `test/01_unit/compiler/coverage/` (6 files) —
+  identical template; same verbatim splice applies.
+- **compiler_core twins**: `test/01_unit/compiler_core/branch_coverage_*.spl`
+  copies are byte-identical twins of the app template (verified by md5: e.g.
+  core 16 == app 16 pre-fix). 20 untagged files carry 35 V2 findings each
+  ({1,2,5,6,8,11..18,20..25,28}); 10 tagged `@tag:in-development` skip; 31/33/36
+  carry only a header-docstring finding (not V2). The twin of each fixed app
+  file remains flagged — wave 4 can re-run the identical splice on core paths.
+- `auto_coverage_*` arm-binding family and the per-example semantic-review
+  suites — unchanged from the ca-a triage.
+
+Generated manuals under `doc/06_spec/**/branch_coverage_{16..25}_spec.md` (and
+compiler/coverage 15..19) were left stale, matching the wave-1/2 precedent
+(`spipe-docgen` regeneration needs the self-hosted binary, unavailable in this
+worktree). Execution verification deferred for the same reason; the edits use
+only forms already exercised in the same files.
