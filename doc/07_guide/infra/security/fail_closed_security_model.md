@@ -135,9 +135,11 @@ including `javascript:`, `data:`, `ftp:`, `gopher:`, `vbscript:`, `blob:`,
 
 - Scheme allowlist: only `http` and `https` by default.
 - SSRF: strips `user@` userinfo and rejects `%`-encoded hostnames.
-- Private IP ranges (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`,
-  `127.0.0.0/8`, `169.254.0.0/16`, `::1`, `fd00::/8`, `fe80::/10`) are blocked
-  by default.
+- IPv4 ranges that are not public, IPv6 outside `2000::/3` (so `::1`,
+  `fc00::/7` and `fe80::/10`), and IPv6 forms that carry an IPv4 address are
+  blocked by default. Full list: `doc/07_guide/infra/webapp_security.md`.
+- Hosts that clients may read differently are refused: numeric IPv4 spellings
+  (`2130706433`, `0x7f.1`) and raw internationalized names (use punycode).
 - When `allowed_hosts` is non-empty, only listed hosts are permitted.
 
 `_sanitize_log_field` in `src/lib/common/security/audit_log.spl` strips `\r`,

@@ -721,7 +721,7 @@ Reproduction: this block contains the complete executable scenario source.
 
 ```simple
 # @req REQ-SSPEC-UNIT
-for host in ["\u{FF11}\u{FF12}\u{FF17}.0.0.1", "loc\u{FF41}lhost", "[127.0.0.1]", "[fe80::1%25eth0]", "[::1", "."]:
+for host in ["\u{FF11}\u{FF12}\u{FF17}.0.0.1", "loc\u{FF41}lhost", "[127.0.0.1]", "[fe80::1%25eth0]", "[::1", ".", "[2001:db8::1", "[2001:db8::1]evil", "[2001:db8::1]."]:
     step("Validate a host that clients map or refuse")
     expect(validate_url("http://{host}/").is_err()).to_equal(true)
 ```
@@ -737,16 +737,91 @@ for host in ["\u{FF11}\u{FF12}\u{FF17}.0.0.1", "loc\u{FF41}lhost", "[127.0.0.1]"
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 6 lines folded for reproduction.
+Runnable source: 7 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
 # @req REQ-SSPEC-UNIT
 for host in ["fdroid.example", "fd-host.example", "fe80.example", "10.example.com", "127.0.0.1.example.com",
         "192.168.example.com", "localhost.example.com", "example.com.", "xn--bcher-kva.example", "my_host.example",
-        "0x7f.example", "8.8.8.8", "172.32.0.1", "11.0.0.1", "[2001:db8::1]", "[fc::1]", "[::ffff:8.8.8.8]"]:
+        "0x7f.example", "8.8.8.8", "172.32.0.1", "11.0.0.1", "[2001:db8::1]", "[2001:4860:4860::8888]:443", "[2003::1]", "100.63.0.1", "100.128.0.1", "192.0.1.1",
+        "198.17.0.1", "198.20.0.1", "223.255.255.1"]:
     step("Validate https://{host}/")
     expect(validate_url("https://{host}/")).to_equal(Ok(()))
+```
+
+</details>
+
+#### refuses IPv4 ranges that are not public
+
+- refuses IPv4 ranges that are not public
+   - Expected: Carrier NAT (with the metadata address `100.100.100.200`), benchmark, multicast, reserved and broadcast addresses are refused
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 5 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-SSPEC-UNIT
+for host in ["100.64.0.1", "100.100.100.200", "100.127.255.255", "192.0.0.170", "198.18.0.1", "198.19.255.255",
+        "224.0.0.1", "239.255.255.250", "240.0.0.1", "255.255.255.255"]:
+    step("Validate http://{host}/")
+    expect(validate_url("http://{host}/").is_err()).to_equal(true)
+```
+
+</details>
+
+#### refuses IPv6 forms that carry an IPv4 address and ranges that are not public
+
+- refuses IPv6 forms that carry an IPv4 address and ranges that are not public
+   - Expected: NAT64, 6to4, Teredo and mapped forms are refused, even `::ffff:8.8.8.8`; so are site-local and multicast addresses
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 5 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-SSPEC-UNIT
+for address in ["64:ff9b::7f00:1", "64:ff9b::10.0.0.1", "64:ff9b:1::a9fe:a9fe", "2002:7f00:1::", "2002:a00:1::1",
+        "::ffff:0:127.0.0.1", "::ffff:8.8.8.8", "2001:0:4136:e378::1", "fec0::1", "ff02::1", "fc::1"]:
+    step("Validate http://[{address}]/")
+    expect(validate_url("http://[{address}]/").is_err()).to_equal(true)
+```
+
+</details>
+
+#### matches list entries and URL hosts by the host they name
+
+- matches list entries and URL hosts by the host they name
+   - Expected: The entry `dot.example.` covers `dot.example`, and `[2001:db8::1]` covers `[2001:db8:0::1]`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 13 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-SSPEC-UNIT
+val blocking = UrlValidator(allowed_schemes: ["https"], allowed_hosts: [],
+    blocked_hosts: ["dot.example.", "Upper.example", "[2001:db8::1]", "2001:db8::2", "8.8.8.8."])
+for host in ["dot.example", "dot.example.", "upper.example.", "[2001:db8::1]", "[2001:db8:0::1]", "[2001:DB8:0:0:0:0:0:1]",
+        "[2001:db8::0002]", "8.8.8.8"]:
+    step("Ask for the blocked host {host}")
+    expect(blocking.validate("https://{host}/").is_err()).to_equal(true)
+expect(blocking.validate("https://[2001:db8::3]/").is_ok()).to_equal(true)
+val allowing = UrlValidator(allowed_schemes: ["https"], blocked_hosts: [], allowed_hosts: ["dot.example.", "2001:db8::1"])
+for host in ["dot.example", "[2001:db8:0::1]"]:
+    step("Ask for the allowed host {host}")
+    expect(allowing.validate("https://{host}/").is_ok()).to_equal(true)
+expect(allowing.validate("https://[2001:db8::2]/").is_err()).to_equal(true)
 ```
 
 </details>

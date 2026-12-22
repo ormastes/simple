@@ -245,7 +245,14 @@ fn action_fetch(ctx: ControllerContext) -> HttpResponseData:
     render_json(response.body)
 ```
 
-Blocked destinations: `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `127.0.0.0/8`, `169.254.0.0/16`, `::1`, `fd00::/8`
+Blocked destinations:
+
+- `localhost`, `*.localhost`, and IPv4 ranges that are not public: `0.0.0.0/8`, `10.0.0.0/8`, `100.64.0.0/10`, `127.0.0.0/8`, `169.254.0.0/16`, `172.16.0.0/12`, `192.0.0.0/24`, `192.168.0.0/16`, `198.18.0.0/15`, `224.0.0.0/3`
+- IPv6 outside `2000::/3` (for example `::1`, `fc00::/7`, `fe80::/10`, multicast), and every IPv6 form that carries an IPv4 address (mapped, NAT64, 6to4, Teredo), even when that address is public
+
+Also refused: numeric IPv4 spellings such as `http://2130706433/` or `http://0x7f.1/`, and raw internationalized names. Convert those names to punycode (`xn--...`) first, in list entries too. Entries of `allowed_hosts` and `blocked_hosts` match whatever their case, trailing dot or IPv6 spelling.
+
+The check reads only the URL. A public name can still resolve to a private address, so check the resolved address as well where that matters.
 
 ---
 
