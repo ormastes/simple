@@ -2,7 +2,6 @@
 set -eu
 
 src=examples/09_embedded/simple_os/arch/arm64/boot/crt0.S
-csrc=examples/09_embedded/simple_os/arch/arm64/boot/baremetal_stubs.c
 
 awk '
     /\.balign 4/ { aligned=NR }
@@ -16,22 +15,13 @@ awk '
     exit 1
 }
 
-body=$(awk '/^arm64_enter_user_virtual:/{inside=1} inside{print} /^[[:space:]]*\.size arm64_enter_user_virtual/{exit}' "$src")
-printf '%s\n' "$body" | grep -Eq '^[[:space:]]*mov[[:space:]]+x0,[[:space:]]*x5' || {
-    echo 'FAIL: trampoline does not preload user arg0 from x5' >&2; exit 1;
-}
-printf '%s\n' "$body" | grep -Eq '^[[:space:]]*mov[[:space:]]+x1,[[:space:]]*x6' || {
-    echo 'FAIL: trampoline does not preload user arg1 from x6' >&2; exit 1;
-}
-if printf '%s\n' "$body" | grep -Eq 'arm64_user_entry_arg|ldp[[:space:]]+x0,[[:space:]]*x1'; then
-    echo 'FAIL: trampoline retains a post-TTBR global argument load' >&2; exit 1
-fi
-grep -Fq 'uint64_t tcr, uint64_t user_arg0,' "$csrc" || {
-    echo 'FAIL: C declaration lacks seven-register handoff ABI' >&2; exit 1;
-}
-grep -Fq 'arm64_user_entry_arg0, arm64_user_entry_arg1);' "$csrc" || {
-    echo 'FAIL: C caller does not preload both user arguments' >&2; exit 1;
-}
+# argc/argv travel on the user stack; every register must be cleared before eret.
+for entry in arm64_enter_user_virtual arm64_enter_el0; do
+    last=$(awk -v name="$entry" '$0 == name ":" {inside=1} inside && /^[[:space:]]*eret/ {print prev; exit} inside {prev=$1}' "$src")
+    [ "$last" = clear_user_registers ] || {
+        echo "FAIL: $entry reaches eret without clear_user_registers" >&2; exit 1;
+    }
+done
 
 if [ "$#" -gt 0 ]; then
     elf=$1
@@ -59,13 +49,17 @@ if [ "$#" -gt 0 ]; then
         inside {print}
         inside && /eret/ {exit}
     ')
-    printf '%s\n' "$linked_body" | grep -Eq 'mov[[:space:]]+x0, x5' || {
-        echo 'FAIL: linked trampoline lacks x5 to x0 preload' >&2; exit 1;
-    }
-    printf '%s\n' "$linked_body" | grep -Eq 'mov[[:space:]]+x1, x6' || {
-        echo 'FAIL: linked trampoline lacks x6 to x1 preload' >&2; exit 1;
-    }
-    if printf '%s\n' "$linked_body" | grep -Eq 'ldp[[:space:]]+x0, x1|adrp'; then
+    for r in $(seq 0 30); do
+        printf '%s\n' "$linked_body" | grep -Eq "mov[[:space:]]+x$r, xzr" || {
+            echo "FAIL: linked trampoline does not clear x$r" >&2; exit 1;
+        }
+    done
+    for r in $(seq 0 31); do
+        printf '%s\n' "$linked_body" | grep -Eq "fmov[[:space:]]+d$r, xzr" || {
+            echo "FAIL: linked trampoline does not clear d$r" >&2; exit 1;
+        }
+    done
+    if printf '%s\n' "$linked_body" | grep -Eq 'adrp'; then
         echo 'FAIL: linked trampoline retains a post-switch memory dependency' >&2
         exit 1
     fi

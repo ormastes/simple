@@ -105,11 +105,11 @@ The Simple ARP guest, built with the admitted Stage 2 `fa574743` and
 same Stage 2 binary: `unbound extern function: spl_mutex_create`. Bind it in the
 interpreter ABI before retrying. PR #19535 does not include it.
 
-Still failing, unchanged: `check-arm64-user-trampoline-alignment.shs`. It expects
-`arm64_enter_user_virtual` to take two user arguments in `x5` and `x6`. Neither
-this tree nor `simple-os` implements that, and nothing reads
-`arm64_user_entry_arg0` or `arm64_user_entry_arg1`. Decide whether EL0 entry
-arguments are required, then implement them or retire the check.
+`check-arm64-user-trampoline-alignment.shs` now passes. It expected program
+arguments in `x5` and `x6`, which no code used: `argc` and `argv` go on the user
+stack. The real defect was that both EL0 entry paths left kernel values in the
+registers, including the page-table root. They now clear all general and vector
+registers, and `el1-permissions` checks this from a running EL0 program.
 
 ## FAT32 power-cut result (TODO 1580)
 
