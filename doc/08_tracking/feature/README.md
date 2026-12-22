@@ -8,7 +8,7 @@ this folder tracks workflow state and external task-system links.
 
 | File | Purpose |
 |------|---------|
-| `feature_db.sdn` | Source of truth for feature tracking rows |
+| `feature_db.sdn` | Source of truth for feature tracking rows (frozen 27-col `features` + 8 `feature_*` v2 side tables; currently no `.csm` sidecar; never renumber/delete IDs) |
 | `feature.md` | Generated compatibility group/status index |
 | `lifecycle_feature.md` | Generated canonical lifecycle counts, intake and per-ID raw status |
 | `request_feature.md` | Generated requested-feature list |
@@ -58,4 +58,10 @@ new local tracking folder for each external system.
 
 ## Tracking v2 Side Tables (`feature_*`)
 
-Explicit applicability, 14-dimension scope selectors, 18-family root/affected components, 16 work kinds, minute-based effort estimates, acceptance criteria/receipts, dispositions, and blockers are stored in the 8 `feature_*` side tables inside `feature_db.sdn` (`feature_classification`, `feature_scope_selectors`, `feature_affected_components`, `feature_acceptance`, `feature_effort`, `feature_acceptance_receipts`, `feature_disposition`, `feature_blockers`) under `FileLock` + byte-preserving atomic writes so the 27-column `features` layout remains unchanged. Manage via `simple tracking classify|estimate|acceptance|verify|close feature <id> ...` (see `doc/05_design/infra/tracking/tracking_db.md` and `doc/07_guide/infra/tracking/tracking_acceptance_policy.md`).
+Explicit applicability, 14-dimension scope selectors, 18-family root/affected components, 16 work kinds, minute-based effort estimates, acceptance criteria/receipts, dispositions, and blockers are stored in the 8 `feature_*` side tables inside `feature_db.sdn` (`feature_classification`, `feature_scope_selectors`, `feature_affected_components`, `feature_acceptance`, `feature_effort`, `feature_acceptance_receipts`, `feature_disposition`, `feature_blockers`) under `FileLock` + byte-preserving atomic writes so the 27-column `features` layout remains unchanged (`feature_db.sdn` currently carries **no** `.csm` sidecar). Manage via `simple tracking classify|estimate|acceptance|verify|close feature <id> ...` (see `doc/05_design/infra/tracking/tracking_db.md` and `doc/07_guide/infra/tracking/tracking_acceptance_policy.md`).
+
+## Split-Repo Ownership & Superseded Features
+
+- **Never renumber or delete feature IDs:** Preserves commit-log, spec, and requirement cross-reference integrity.
+- **Root-cause ownership (§6) & satellite repos:** Compiler, toolchain, bootstrap seed, runtime, shared `src/lib/` stdlib, and `ormastes/simple`-owned P5 CI features **stay in `ormastes/simple`** (with cross-links to product repos). Product-only features belong in their canonical satellite repo's `doc/08_tracking/feature/` (`ormastes/simple-os`, `ormastes/simple-ide`, `ormastes/simple-browser`, `ormastes/simple-caret-suite`, `ormastes/simple-spostgre`, `ormastes/svllm`, `ormastes/simple-erp`, `ormastes/simple-payment`, `ormastes/simple-restaurant`, `ormastes/simple.nvim`).
+- **Superseded tombstones:** Transferred features in `ormastes/simple` keep their ID with `status=closed`, `external_system=github`, `external_id=<dest_repo>:<id>`, `external_url` + `feature_disposition=superseded` pointing to the destination repo's immutable 40-hex GitHub blob URL via `simple tracking migrate-repo` (see [repo_split_db_migration.md](../../07_guide/infra/tracking/repo_split_db_migration.md) and `doc/03_plan/infra/ecosystem_presentation/repo_split_db_migration_receipt_2026-12-22.sdn`).
