@@ -1,17 +1,21 @@
 """
 ## Purpose and audience
-The path gate behind the ARM64 C file handlers: a program may open, delete or
+The path gate behind the ARM64 and x86_64 C file handlers: a program may open, delete or
 rename only what its permission record allows. Runs the real gate over simulated
 user memory, for kernel maintainers.
 """
 # @req REQ-SSPEC-OS
 use std.spec.{describe, it, expect, step}
-use os.kernel.abi.syscall_shim_file.{spl_shim_file_path_authorize}
+use os.kernel.abi.syscall_shim_file.{
+    spl_shim_file_path_authorize, spl_shim_file_kernel_path_authorize,
+    shim_file_authorize_bootstrap_caller_v1, shim_file_revoke_task_v1
+}
 use os.kernel.abi.syscall_shim_state.{g_shim_scheduler, g_shim_ipc}
 use os.kernel.boot.mmio.{mmio_reset_for_test, mmio_read8, mmio_write8, mmio_write64}
 use os.kernel.ipc.ipc.{IpcManager}
 use os.kernel.ipc.syscall_file.{cwd_set}
-use os.kernel.loader.arm64_fs_exec_spawn.{arm64_shim_bind_child_v1}
+use os.kernel.loader.fs_exec_child_shim.{fs_exec_shim_bind_child_v1}
+use os.kernel.loader.x86_64_fs_exec_spawn.{_x86_64_enter_authenticated_child_v2}
 use os.kernel.memory.vmm_core.{vmm_publish_kernel_pml4}
 use os.kernel.scheduler.scheduler.{Scheduler}
 use os.kernel.types.capability_types.{CapabilityKind, CapabilitySet, CapabilityToken}
@@ -25,6 +29,7 @@ val _RENAME_NEW: u64 = 4400
 val _USER: u64 = 0x7000
 val _DATA: u64 = 0x124000
 val _OUT: u64 = 0x200000
+val _KERNEL: u64 = 0x210000
 
 fn _token(kind: CapabilityKind, id: u64) -> CapabilityToken:
     CapabilityToken(kind: kind, generation: id, owner: 0u64, token_id: id,
@@ -67,6 +72,14 @@ fn _ask(operation: u64, path: text, flags: u64, cap: u64) -> i64:
         i = i + 1
     spl_shim_file_path_authorize(operation, _USER, path.byte_len() as u64, flags, _OUT, cap)
 
+fn _ask_kernel(operation: u64, path: text, flags: u64, cap: u64) -> i64:
+    # Byte writes: the simulated memory does not split a 64-bit write into bytes.
+    var i: u64 = 0
+    while i < path.byte_len() as u64:
+        mmio_write8(_KERNEL + i, path.byte_at(i as i64) as u8)
+        i = i + 1
+    spl_shim_file_kernel_path_authorize(operation, _KERNEL, path.byte_len() as u64, flags, _OUT, cap)
+
 fn _answer(length: i64) -> text:
     var out = ""
     var i: u64 = 0
@@ -75,7 +88,7 @@ fn _answer(length: i64) -> text:
         i = i + 1
     out
 
-describe "ARM64 file path gate":
+describe "C file handler path gate":
     it "allows a read grant to be read and nothing more":
         step("Open the granted file, then try every way to change it")
         _launch([CapabilityKind.FileRead(path_prefix: "/hello.spl")])
@@ -149,13 +162,72 @@ describe "ARM64 file path gate":
         val child = sched.create_task(0x1000, TaskPriority.Normal,
             _grants([CapabilityKind.FileRead(path_prefix: "/hello.spl")]))
         expect(sched.get_current()).to_equal(outer)
-        expect(arm64_shim_bind_child_v1(sched, child)).to_equal(true)
+        expect(fs_exec_shim_bind_child_v1(sched, child)).to_equal(true)
         expect(sched.get_current()).to_equal(child)
         expect(g_shim_scheduler.get_current()).to_equal(child)
         expect(_ask(_OPEN, "/hello.spl", 0, 127)).to_equal(10)
         expect(_ask(_OPEN, "/SYS/SRVDB.KEY", 0, 127)).to_equal(-1)
         expect(_ask(_UNLINK, "/hello.spl", 0, 127)).to_equal(-1)
-        expect(arm64_shim_bind_child_v1(sched, TaskId(id: 999u64))).to_equal(false)
+        expect(fs_exec_shim_bind_child_v1(sched, TaskId(id: 999u64))).to_equal(false)
+
+    it "binds a child that adoption already made current":
+        step("Picking a task again would switch away from the child")
+        _map_user_page()
+        var sched = Scheduler.new_bootstrap()
+        val child = sched.create_task(0x1000, TaskPriority.Normal,
+            _grants([CapabilityKind.FileRead(path_prefix: "/hello.spl")]))
+        val _first = sched.schedule()
+        expect(sched.get_current()).to_equal(child)
+        val waiting = sched.create_task(0x1000, TaskPriority.Normal, _grants([]))
+        expect(fs_exec_shim_bind_child_v1(sched, child)).to_equal(true)
+        expect(sched.get_current()).to_equal(child)
+        expect(_ask(_OPEN, "/hello.spl", 0, 127)).to_equal(10)
+        val _next = sched.schedule()
+        expect(sched.get_current()).to_equal(waiting)
+
+    it "gives the outer program its place back after an x86_64 launch":
+        step("This child has no user context, so the handoff itself is refused")
+        _launch([CapabilityKind.FileRead(path_prefix: "/outer")])
+        val outer = g_shim_scheduler.get_current()
+        var sched = g_shim_scheduler
+        val child = sched.create_task(0x1000, TaskPriority.Normal,
+            _grants([CapabilityKind.FileRead(path_prefix: "/hello.spl")]))
+        val _refused = _x86_64_enter_authenticated_child_v2(sched, child)
+        expect(sched.get_current()).to_equal(outer)
+        expect(g_shim_scheduler.get_current()).to_equal(outer)
+        expect(_ask(_OPEN, "/outer/a", 0, 127)).to_equal(8)
+        expect(_ask(_OPEN, "/hello.spl", 0, 127)).to_equal(-1)
+        val _missing = _x86_64_enter_authenticated_child_v2(sched, TaskId(id: 999u64))
+        expect(sched.get_current()).to_equal(outer)
+        expect(_ask(_OPEN, "/outer/a", 0, 127)).to_equal(8)
+
+    it "takes the bring-up launcher's full record away when its program ends":
+        step("A later task with the same id must start with nothing")
+        _launch([])
+        _drop_record()
+        shim_file_authorize_bootstrap_caller_v1()
+        expect(_ask(_OPEN, "/any", 66, 127)).to_equal(4)
+        shim_file_revoke_task_v1(g_shim_scheduler.get_current())
+        expect(_ask(_OPEN, "/any", 0, 127)).to_equal(-1)
+
+    it "decides the same for a path the x86_64 handlers already copied":
+        step("The copy lives in kernel memory, which the user copy-in refuses")
+        _launch([CapabilityKind.FileRead(path_prefix: "/hello.spl")])
+        expect(_ask_kernel(_OPEN, "/hello.spl", 0, 95)).to_equal(10)
+        expect(_answer(10)).to_equal("/hello.spl")
+        expect(_ask_kernel(_OPEN, "/x/../SYS/SRVDB.KEY", 0, 95)).to_equal(-1)
+        expect(_ask_kernel(_OPEN, "/hello.spl", 1, 95)).to_equal(-1)
+        expect(_ask_kernel(_OPEN, "/SYS/SRVDB.KEY", 0, 95)).to_equal(-1)
+        expect(_ask_kernel(_UNLINK, "/hello.spl", 0, 95)).to_equal(-1)
+        expect(_ask_kernel(_STAT, "/hello.spl", 0, 95)).to_equal(10)
+        expect(_ask_kernel(_STAT, "/SYS/SRVDB.KEY", 0, 95)).to_equal(-2)
+        expect(_ask_kernel(_OPEN, "/hello.spl", 0, 9)).to_equal(-36)
+        expect(_ask_kernel(31, "/hello.spl", 0, 95)).to_equal(-22)
+        expect(spl_shim_file_kernel_path_authorize(_OPEN, 0, 5, 0, _OUT, 95)).to_equal(-22)
+        expect(spl_shim_file_kernel_path_authorize(_OPEN, _KERNEL, 0, 0, _OUT, 95)).to_equal(-22)
+        expect(spl_shim_file_kernel_path_authorize(_OPEN, _KERNEL, 100000, 0, _OUT, 95)).to_equal(-36)
+        _drop_record()
+        expect(_ask_kernel(_OPEN, "/hello.spl", 0, 95)).to_equal(-1)
 
     it "refuses the launch and keeps the other task ready when it is picked first":
         step("Queue another task ahead of the child")
@@ -163,7 +235,7 @@ describe "ARM64 file path gate":
         var sched = Scheduler.new_bootstrap()
         val first = sched.create_task(0x1000, TaskPriority.Normal, _grants([]))
         val child = sched.create_task(0x1000, TaskPriority.Normal, _grants([]))
-        expect(arm64_shim_bind_child_v1(sched, child)).to_equal(false)
+        expect(fs_exec_shim_bind_child_v1(sched, child)).to_equal(false)
         val _next = sched.schedule()
         expect(sched.get_current()).to_equal(child)
         val _after = sched.schedule()
