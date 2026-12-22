@@ -1,0 +1,42 @@
+# formula.spl returned Some(CellValue...) from functions declared `-> CellValue`
+# for IF, RAND, TODAY and RANDBETWEEN. The Rust seed accepts that shape and gives
+# the same values, the self-hosted type check refuses the whole module. The
+# source check below is therefore the guard on the seed; on a self-hosted
+# compiler test/fixtures/repro/rel100_c21f_b/formula_plain_cell_return.spl
+# stops with the type error when the shape comes back.
+
+use std.spec.*
+use std.io_runtime.{file_read}
+use app.office.sheets.spreadsheet.{Sheet}
+use app.office.sheets.cell.{CellValue}
+use app.office.sheets.formula.{evaluate_formula}
+
+fn plain_number(expr: text) -> f64:
+    match evaluate_formula(expr, Sheet.new("f")):
+        case CellValue.NumberVal(value): value
+        case _: -1.0
+
+fn plain_error(expr: text) -> text:
+    match evaluate_formula(expr, Sheet.new("f")):
+        case CellValue.ErrorVal(message): message
+        case _: "no error"
+
+describe "formula functions that return a plain CellValue":
+    it "IF picks the branch":
+        expect(plain_number("IF(1, 7, 8)")).to_equal(7.0)
+        expect(plain_number("IF(0, 7, 8)")).to_equal(8.0)
+
+    it "RANDBETWEEN stays in its range and refuses a reversed one":
+        expect(plain_number("RANDBETWEEN(4, 4)")).to_equal(4.0)
+        expect(plain_error("RANDBETWEEN(5, 4)")).to_equal("RANDBETWEEN requires bottom <= top")
+
+    it "RAND is in [0, 1) and TODAY is a serial after 2026-01-01":
+        val r = plain_number("RAND()")
+        expect(r >= 0.0 and r < 1.0).to_equal(true)
+        expect(plain_number("TODAY()") > 46022.0).to_equal(true)
+
+    it "no function wraps its CellValue in Some":
+        val source = file_read("src/app/office/sheets/formula.spl")
+        expect(source).to_contain("fn _dispatch_function_5(")
+        expect(source.contains("-> CellValue?")).to_equal(false)
+        expect(source.contains("Some(CellValue")).to_equal(false)
