@@ -77,7 +77,9 @@ function fixture(variant = () => {}) {
 }
 
 test('verified fixture matches the protected diagnostic reader', () => {
-    assert.match(verify(fixture()), /^QUEUE_PILOT_INTAKE .* transport=caller-verified$/);
+    assert.match(verify(fixture(files => {
+        files['result.trace-events.sdnstream'] = files['result.trace-events.sdnstream'].replaceAll(`binary_digest: ${cli}`, `binary_digest: ${producer}`);
+    })), /^QUEUE_PILOT_INTAKE .* transport=caller-verified$/);
 });
 
 test('wrong candidate is refused', () => {
