@@ -8,15 +8,16 @@ within one step per channel where nothing lies over the wallpaper.
 
 use std.spec.{describe, it, expect}
 use common.ui.generated.fluid_light_theme_snapshot.{fluid_light_theme_render_snapshot}
-use common.ui.draw_ir.{DRAW_IR_BACKEND_CPU, DRAW_IR_SOURCE_WM_SCENE, DrawIrComposition, draw_ir_batch_with_source, draw_ir_composition, draw_ir_embedding_config, draw_ir_source_info}
+use common.ui.draw_ir.{DRAW_IR_BACKEND_CPU, DRAW_IR_SOURCE_WM_SCENE, DrawIrCommand, DrawIrComposition, draw_ir_image_command, draw_ir_batch_with_source, draw_ir_composition, draw_ir_embedding_config, draw_ir_source_info}
 use common.ui.generated.liquid_dark_theme_snapshot.{liquid_dark_theme_render_snapshot}
 use common.ui.generated.liquid_light_theme_snapshot.{liquid_light_theme_render_snapshot}
+use common.ui.theme_app_glyph.{ThemeAppGlyph}
 use common.ui.theme_render_snapshot.{ThemeChromeSurface, ThemeDesktopChrome, ThemeGradientLayer, ThemeShadowLayer}
 use common.ui.window_scene_draw_ir.{wm_theme_wallpaper_uri}
 use common.ui.wm_chrome_theme.{active_wm_theme_snapshot_unchecked, apply_theme_render_snapshot_to_wm_chrome, reset_wm_chrome_theme}
-use common.ui.wm_theme_chrome_draw_ir.{wm_theme_shadow_commands, wm_theme_shadow_picture}
+use common.ui.wm_theme_chrome_draw_ir.{wm_theme_glyph_uri, wm_theme_shadow_commands, wm_theme_shadow_picture}
 use common.ui.wm_theme_chrome_layout.{WmChromeBox}
-use std.gc_async_mut.gpu.engine2d.wm_theme_images.{WmThemeImages, wm_theme_shadow_pixels, wm_theme_corner_pixels, wm_theme_gradient_geometry_q10, wm_theme_wallpaper_pixels}
+use std.gc_async_mut.gpu.engine2d.wm_theme_images.{WmThemeImages, wm_theme_glyph_pixels, wm_theme_shadow_pixels, wm_theme_corner_pixels, wm_theme_gradient_geometry_q10, wm_theme_wallpaper_pixels}
 
 fn _liquid_layers() -> [ThemeGradientLayer]:
     [
@@ -50,6 +51,12 @@ fn _difference(a: u32, b: u32) -> i32:
 fn _shadow_frame(width: i32) -> DrawIrComposition:
     val commands = wm_theme_shadow_commands(active_wm_theme_snapshot_unchecked(), "s", "focused", WmChromeBox(x: 100, y: 100, width: width, height: 400), 1)
     draw_ir_composition("test", "test", DRAW_IR_BACKEND_CPU, [draw_ir_batch_with_source("shadow-1", DRAW_IR_BACKEND_CPU, draw_ir_embedding_config("s", "s", 0, 0, 1440, 900, 10, 1000, true), commands, draw_ir_source_info(DRAW_IR_SOURCE_WM_SCENE, "test", "", "", "", "", "test", "1"))])
+
+fn _glyph_frame(labels: [text]) -> DrawIrComposition:
+    var commands: [DrawIrCommand] = []
+    for label in labels:
+        commands.push(draw_ir_image_command("g", 0, 0, 16, 16, wm_theme_glyph_uri(active_wm_theme_snapshot_unchecked(), label, 1), []))
+    draw_ir_composition("test", "test", DRAW_IR_BACKEND_CPU, [draw_ir_batch_with_source("glyph-1", DRAW_IR_BACKEND_CPU, draw_ir_embedding_config("s", "s", 0, 0, 1440, 900, 10, 1000, true), commands, draw_ir_source_info(DRAW_IR_SOURCE_WM_SCENE, "test", "", "", "", "", "test", "1"))])
 
 describe "window manager theme images":
     it "ends circles and ellipses at the farthest corner":
@@ -161,4 +168,37 @@ describe "window manager theme images":
         expect(images.prepare_shadows(_shadow_frame(90)).len()).to_equal(1)
         expect(images.prepare_shadows(_shadow_frame(91)).len()).to_equal(1)
         expect(images.shadows.len()).to_equal(first)
+        reset_wm_chrome_theme()
+
+    it "draws a glyph's line with round ends":
+        # 2 px wide, from 4 to 12 px along the middle of a 16 px box.
+        val line = ThemeAppGlyph(ok: true, points: [1024, 2048, 3072, 2048], counts: [2])
+        val pixels = wm_theme_glyph_pixels([], line, 16, 512, 0xFF102030u32)
+        expect(pixels.len()).to_equal(256)
+        expect(pixels[7 * 16 + 4]).to_equal(0xFF102030u32)
+        expect(pixels[8 * 16 + 11]).to_equal(0xFF102030u32)
+        # Half a pixel past the end on both axes: 181 of 256 from the line.
+        expect(pixels[7 * 16 + 3]).to_equal(0xCA102030u32)
+        expect(pixels[7 * 16 + 2]).to_equal(0u32)
+        expect(pixels[6 * 16 + 8]).to_equal(0u32)
+        # Two equal points are a dot; an empty glyph leaves nothing behind.
+        val dot = wm_theme_glyph_pixels(pixels, ThemeAppGlyph(ok: true, points: [2048, 2048, 2048, 2048], counts: [2]), 16, 512, 0xFF102030u32)
+        expect(dot[7 * 16 + 7]).to_equal(0xCA102030u32)
+        expect(dot[7 * 16 + 4]).to_equal(0u32)
+        expect(wm_theme_glyph_pixels(dot, ThemeAppGlyph(), 16, 512, 0xFF102030u32)[7 * 16 + 7]).to_equal(0u32)
+
+    it "keeps one picture per app glyph and overwrites them":
+        val images = WmThemeImages()
+        apply_theme_render_snapshot_to_wm_chrome(liquid_light_theme_render_snapshot())
+        # Two editors share a picture; an unknown app has the default one.
+        expect(images.prepare_glyphs(_glyph_frame(["Editor", "Text Editor", "Zebra"])).len()).to_equal(2)
+        expect(images.prepare_glyphs(_glyph_frame(["Editor", "Quagga"])).len()).to_equal(2)
+        expect(images.paint_count).to_equal(2)
+        expect(images.glyphs[0].pixels == images.glyphs[1].pixels).to_equal(false)
+        apply_theme_render_snapshot_to_wm_chrome(liquid_dark_theme_render_snapshot())
+        expect(images.prepare_glyphs(_glyph_frame(["Editor", "Zebra"])).len()).to_equal(2)
+        expect(images.glyphs.len()).to_equal(2)
+        expect(images.paint_count).to_equal(4)
+        apply_theme_render_snapshot_to_wm_chrome(fluid_light_theme_render_snapshot())
+        expect(wm_theme_glyph_uri(fluid_light_theme_render_snapshot(), "Editor", 1)).to_equal("")
         reset_wm_chrome_theme()
