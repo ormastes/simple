@@ -1,0 +1,125 @@
+# @cover src/lib/gc_async_mut/gpu/browser_engine/script/layout_readback.spl
+# @cover src/lib/gc_async_mut/web/browser_session_runtime.spl
+"""
+## Purpose and audience
+CSS transitions of a scripted page: which start, how they reverse, and what
+getComputedStyle reports on the way. Readers: maintainers of CSS transitions.
+## Operator workflow
+bin/simple test test/01_unit/browser_engine/css_transition_session_spec.spl
+## Compatibility and limitations
+Expected values were measured in Chromium 148 with the same pages.
+"""
+use std.spec
+use std.gc_async_mut.web.browser_session.{BrowserSession}
+use std.gc_async_mut.web.browser_session_runtime.*
+use std.gc_async_mut.web.browser_session_loading.*
+use std.js.types.js_types.{JsValue}
+
+fn ts_open(css: text) -> BrowserSession:
+    var session = BrowserSession.new()
+    val html = "<style>#b{position:absolute;left:0px;width:100px;height:40px;" + css + "}</style><div id='b'></div>"
+    if val Err(e) = session.open_html("https://fx.test/index.html", html):
+        fail("page did not load: {e}")
+    val _ = ts_eval(session, "var b=document.getElementById('b'); getComputedStyle(b).opacity; 'x'")
+    session
+
+fn ts_eval(mut session: BrowserSession, script: text) -> text:
+    match session.eval_script(script):
+        Ok(JsValue.String(s)): s
+        Ok(JsValue.Number(n)): "{n}"
+        Ok(_): "[other]"
+        Err(e): "Error: {e}"
+
+fn ts_set(mut session: BrowserSession, name: text, value: text):
+    val _ = ts_eval(session, "b.style." + name + "='" + value + "'; 'x'")
+
+fn ts_get(mut session: BrowserSession, name: text) -> text:
+    ts_eval(session, "getComputedStyle(b)." + name)
+
+# The computed value at each time, joined with " | ".
+fn ts_over(mut session: BrowserSession, name: text, times: [i64]) -> text:
+    var out: [text] = []
+    for t in times:
+        val _ = session.advance_time(t)
+        out.push(ts_get(session, name))
+    out.join(" | ")
+
+describe "properties that transition":
+    it "moves color and background-color":
+        var s = ts_open("color:rgb(0,0,0);background-color:rgba(255,0,0,0);transition:color 200ms linear, background-color 200ms linear")
+        val _ = ts_eval(s, "b.style.color='rgb(100,200,50)'; b.style.backgroundColor='rgb(0,0,255)'; 'x'")
+        val _1 = s.advance_time(100)
+        expect(ts_get(s, "color")).to_equal("rgb(50, 100, 25)")
+        expect(ts_get(s, "backgroundColor").starts_with("rgba(0, 0, 255, 0.5")).to_equal(true)
+        val _2 = s.advance_time(200)
+        expect(ts_get(s, "backgroundColor")).to_equal("rgb(0, 0, 255)")
+
+    it "moves transform":
+        var s = ts_open("transition:transform 200ms linear")
+        ts_set(s, "transform", "translateY(-8px) scale(0.5)")
+        expect(ts_over(s, "transform", [50, 100, 150, 200])).to_equal(
+            "matrix(0.875, 0, 0, 0.875, 0, -2) | matrix(0.75, 0, 0, 0.75, 0, -4) | matrix(0.625, 0, 0, 0.625, 0, -6) | matrix(0.5, 0, 0, 0.5, 0, -8)")
+
+    it "waits for the delay":
+        var s = ts_open("opacity:0;transition:opacity 200ms linear 100ms")
+        ts_set(s, "opacity", "1")
+        expect(ts_over(s, "opacity", [0, 50, 100, 150, 200, 250, 300])).to_equal("0 | 0 | 0 | 0.25 | 0.5 | 0.75 | 1")
+
+    it "follows cubic-bezier()":
+        var s = ts_open("left:0px;transition:left 200ms cubic-bezier(0.2,0.8,0.2,1)")
+        ts_set(s, "left", "100px")
+        val _ = s.advance_time(100)
+        expect(ts_get(s, "left").starts_with("94.60")).to_equal(true)
+
+describe "transition lists":
+    it "gives each property its own times":
+        var s = ts_open("opacity:0;transition:opacity 200ms linear, left 400ms linear 100ms")
+        val _ = ts_eval(s, "b.style.opacity='1'; b.style.left='40px'; 'x'")
+        val _1 = s.advance_time(100)
+        expect(ts_get(s, "opacity") + " " + ts_get(s, "left")).to_equal("0.5 0px")
+        val _2 = s.advance_time(300)
+        expect(ts_get(s, "opacity") + " " + ts_get(s, "left")).to_equal("1 20px")
+
+    it "repeats a shorter duration list":
+        var s = ts_open("opacity:0;color:rgb(0,0,0);transition-property:opacity,left,color;transition-duration:100ms,200ms;transition-timing-function:linear")
+        val _ = ts_eval(s, "b.style.opacity='1'; b.style.left='40px'; b.style.color='rgb(100,200,50)'; 'x'")
+        val _1 = s.advance_time(50)
+        expect(ts_get(s, "opacity") + " " + ts_get(s, "left") + " " + ts_get(s, "color")).to_equal("0.5 10px rgb(50, 100, 25)")
+
+describe "reversing a running transition":
+    it "shortens the way back by the part already covered":
+        var s = ts_open("opacity:0;transition:opacity 200ms linear")
+        ts_set(s, "opacity", "1")
+        val _ = s.advance_time(50)
+        ts_set(s, "opacity", "0")
+        expect(ts_over(s, "opacity", [50, 75, 100])).to_equal("0.25 | 0.125 | 0")
+
+    it "counts from both reversals when it is reversed again":
+        var s = ts_open("opacity:0;transition:opacity 200ms linear")
+        ts_set(s, "opacity", "1")
+        val _ = s.advance_time(50)
+        ts_set(s, "opacity", "0")
+        val _1 = s.advance_time(75)
+        ts_set(s, "opacity", "1")
+        # 175 ms from 0.125 to 1.
+        expect(ts_over(s, "opacity", [75, 110, 180, 250])).to_equal("0.125 | 0.3 | 0.65 | 1")
+
+    it "keeps the whole duration for a new target":
+        var s = ts_open("left:0px;transition:left 200ms linear")
+        ts_set(s, "left", "200px")
+        val _ = s.advance_time(50)
+        ts_set(s, "left", "300px")
+        expect(ts_over(s, "left", [50, 150, 250])).to_equal("50px | 175px | 300px")
+
+describe "changes that do not transition":
+    it "applies an inset mismatch at once":
+        var s = ts_open("box-shadow:0 2px 4px #000;opacity:0;transition:all 200ms linear")
+        val _ = ts_eval(s, "b.style.boxShadow='inset 0 4px 8px #000'; b.style.opacity='1'; 'x'")
+        val _1 = s.advance_time(100)
+        expect(ts_get(s, "opacity")).to_equal("0.5")
+        expect(s.css_transitions.len()).to_equal(1)
+
+    it "ignores auto and an element that was not displayed":
+        var s = ts_open("top:auto;display:none;opacity:0;transition:all 200ms linear")
+        val _ = ts_eval(s, "b.style.top='20px'; b.style.opacity='1'; b.style.display='block'; 'x'")
+        expect(s.css_transitions.len()).to_equal(0)

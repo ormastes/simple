@@ -1,0 +1,307 @@
+#![allow(primitive_api)] # CSS names, px lengths and ms times of the cascade
+# CSS animation sampling for the Simple web renderer: the `animation-*` lists
+# of a style, its computed values as interpolation endpoints, and @keyframes
+# compiled to one track per property (CSS Animations 1 sec. 3 and 4).
+
+use std.common.animation.timing.{TimingFunction, evaluate_timing, parse_timing_function}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_style.{Style}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_text.{style_line_h}
+use std.gc_async_mut.gpu.browser_engine.style.animation.{Keyframe, CSSValue}
+use std.gc_async_mut.gpu.browser_engine.style.value_interpolation.{
+    WebAnimValue, web_anim_color, web_anim_color_argb, web_anim_discrete, web_anim_number,
+    web_anim_split, web_anim_value_at, web_anim_value_equal, web_anim_value_parse, web_anim_value_text}
+
+# ---------------------------------------------------------------------------
+# animation-* and transition-* lists
+# ---------------------------------------------------------------------------
+
+# One entry of `animation-name` with its values from the other lists.
+pub class WebAnimationItem:
+    index: i64
+    name: text
+    duration_ms: i64
+    delay_ms: i64
+    timing: text
+    iteration: text
+    direction: text
+    fill_mode: text
+    play_state: text
+
+# The entry a list gives to position `i`: short lists repeat.
+fn _wat_cycled(raw: text, i: i64) -> text:
+    if not raw.contains(","):
+        return raw
+    val items = web_anim_split(raw, ",")
+    items[i % items.len().to_i64()]
+
+# `times` is "d1,d2|e1,e2" in ms, or "" when neither list has a second entry.
+fn _wat_time(times: text, part: i64, i: i64, single_ms: i32) -> i64:
+    if times == "":
+        return single_ms.to_i64()
+    val lists = times.split("|")
+    if part >= lists.len().to_i64():
+        return single_ms.to_i64()
+    val items = lists[part].split(",")
+    items[i % items.len().to_i64()].to_i64()
+
+# The animations a style runs, in list order; `none` and zero durations are
+# left out but keep their list position.
+pub fn web_style_animation_items(st: Style) -> [WebAnimationItem]:
+    var out: [WebAnimationItem] = []
+    if st.animation_name == "none":
+        return out
+    val names = web_anim_split(st.animation_name, ",")
+    var i: i64 = 0
+    while i < names.len().to_i64():
+        val duration = _wat_time(st.animation_times, 0, i, st.animation_duration_ms)
+        if names[i] != "none" and duration > 0:
+            out.push(WebAnimationItem(
+                index: i, name: names[i], duration_ms: duration,
+                delay_ms: _wat_time(st.animation_times, 1, i, st.animation_delay_ms),
+                timing: _wat_cycled(st.animation_timing_function, i),
+                iteration: _wat_cycled(st.animation_iteration_count, i),
+                direction: _wat_cycled(st.animation_direction, i),
+                fill_mode: _wat_cycled(st.animation_fill_mode, i),
+                play_state: _wat_cycled(st.animation_play_state, i)))
+        i = i + 1
+    out
+
+# One entry of `transition-property`.
+pub class WebTransitionItem:
+    property: text
+    duration_ms: i64
+    delay_ms: i64
+    timing: text
+
+pub fn web_style_transition_items(st: Style) -> [WebTransitionItem]:
+    var out: [WebTransitionItem] = []
+    if st.transition_property == "none" or st.transition_property == "":
+        return out
+    if st.transition_times == "" and st.transition_duration_ms.to_i64() + st.transition_delay_ms.to_i64() <= 0:
+        return out
+    val names = web_anim_split(st.transition_property, ",")
+    var i: i64 = 0
+    while i < names.len().to_i64():
+        out.push(WebTransitionItem(
+            property: names[i].lower(),
+            duration_ms: _wat_time(st.transition_times, 0, i, st.transition_duration_ms),
+            delay_ms: _wat_time(st.transition_times, 1, i, st.transition_delay_ms),
+            timing: _wat_cycled(st.transition_timing_function, i)))
+        i = i + 1
+    out
+
+# ---------------------------------------------------------------------------
+# Computed values
+# ---------------------------------------------------------------------------
+
+fn _wat_px(px: i32) -> WebAnimValue:
+    web_anim_number(px.to_f64(), "px")
+
+fn _wat_inset(is_auto: bool, px: i32, milli: i32, pct: i32) -> WebAnimValue:
+    if is_auto:
+        return web_anim_discrete("auto")
+    if pct != 0 and px == 0 and milli == 0:
+        return web_anim_number(pct.to_f64() / 1000.0, "%")
+    web_anim_number(px.to_f64() + milli.to_f64() / 1000.0, "px")
+
+# Sizes hold a percentage as a negative number.
+fn _wat_size(is_auto: bool, px: i32, milli: i32) -> WebAnimValue:
+    if is_auto:
+        return web_anim_discrete("auto")
+    if px < 0:
+        return web_anim_number(0.0 - px.to_f64(), "%")
+    web_anim_number(px.to_f64() + (if milli > 0: milli.to_f64() / 1000.0 else: 0.0), "px")
+
+# The computed value of an animatable longhand as an endpoint; discrete with
+# empty text when this renderer keeps no computed value for the property.
+pub fn web_anim_style_value(st: Style, property: text) -> WebAnimValue:
+    if property == "opacity": return web_anim_number(st.opacity_pct.to_f64() / 100.0, "")
+    if property == "transform": return web_anim_value_parse(property, st.transform_raw, st.fg)
+    if property == "box-shadow": return web_anim_value_parse(property, st.box_shadow_raw, st.fg)
+    if property == "color": return web_anim_color_argb(st.fg)
+    if property == "background-color": return web_anim_color_argb(st.bg)
+    if property == "border-top-color": return web_anim_color_argb(st.border_color_t)
+    if property == "border-right-color": return web_anim_color_argb(st.border_color_r)
+    if property == "border-bottom-color": return web_anim_color_argb(st.border_color_b)
+    if property == "border-left-color": return web_anim_color_argb(st.border_color_l)
+    if property == "width": return _wat_size(st.width_px == 0 and not st.width_zero, st.width_px, st.width_milli)
+    if property == "height": return _wat_size(st.height_auto, st.height_px, st.height_milli)
+    if property == "left": return _wat_inset(st.left_auto, st.left_px, st.left_milli, st.left_pct)
+    if property == "top": return _wat_inset(st.top_auto, st.top_px, st.top_milli, st.top_pct)
+    if property == "right": return _wat_inset(st.right_auto, st.right_px, st.right_milli, st.right_pct)
+    if property == "bottom": return _wat_inset(st.bottom_auto, st.bottom_px, st.bottom_milli, st.bottom_pct)
+    if property == "min-width": return _wat_px(st.min_width_px)
+    if property == "max-width": return _wat_px(st.max_width_px)
+    if property == "min-height": return _wat_px(st.min_height_px)
+    if property == "max-height": return _wat_px(st.max_height_px)
+    if property == "margin-top": return _wat_px(st.margin_t)
+    if property == "margin-right": return _wat_px(st.margin_r)
+    if property == "margin-bottom": return _wat_px(st.margin_b)
+    if property == "margin-left": return _wat_px(st.margin_l)
+    if property == "padding-top": return _wat_px(st.pad_t)
+    if property == "padding-right": return _wat_px(st.pad_r)
+    if property == "padding-bottom": return _wat_px(st.pad_b)
+    if property == "padding-left": return _wat_px(st.pad_l)
+    if property == "border-top-width": return _wat_px(st.border_t)
+    if property == "border-right-width": return _wat_px(st.border_r)
+    if property == "border-bottom-width": return _wat_px(st.border_b)
+    if property == "border-left-width": return _wat_px(st.border_l)
+    if property == "border-top-left-radius": return _wat_px(st.border_radius_tl_px)
+    if property == "border-top-right-radius": return _wat_px(st.border_radius_tr_px)
+    if property == "border-bottom-right-radius": return _wat_px(st.border_radius_br_px)
+    if property == "border-bottom-left-radius": return _wat_px(st.border_radius_bl_px)
+    if property == "font-size": return _wat_px(st.font_size)
+    if property == "font-weight": return web_anim_discrete(if st.bold: "bold" else: "normal")
+    if property == "line-height": return _wat_px(style_line_h(st))
+    if property == "letter-spacing": return _wat_px(st.letter_spacing_px)
+    if property == "word-spacing": return _wat_px(st.word_spacing_px)
+    if property == "text-indent": return _wat_px(st.text_indent_px)
+    if property == "flex-grow": return web_anim_number(st.flex_grow.to_f64(), "")
+    if property == "flex-shrink": return web_anim_number(st.flex_shrink.to_f64(), "")
+    if property == "flex-basis": return _wat_px(st.flex_basis_px)
+    if property == "row-gap": return _wat_px(st.row_gap_px)
+    if property == "column-gap": return _wat_px(st.column_gap_px)
+    if property == "z-index": return web_anim_number(st.z_index.to_f64(), "")
+    web_anim_discrete("")
+
+fn _wat_nonnegative(property: text) -> bool:
+    (
+        property == "width" or property == "height" or property == "opacity" or
+        property == "font-size" or property == "line-height" or property == "flex-basis" or
+        property.starts_with("min-") or property.starts_with("max-") or
+        property.starts_with("padding") or property.starts_with("flex-") or
+        property.ends_with("-width") or property.ends_with("radius") or property.ends_with("gap"))
+
+# "property:value" for the style overlay. An overshooting timing function
+# is clamped to the property's range.
+pub fn web_anim_declaration(property: text, value: WebAnimValue) -> text:
+    val shown = if value.num < 0.0 and _wat_nonnegative(property): web_anim_number(0.0, value.unit) else: value
+    property + ":" + web_anim_value_text(shown, true)
+
+# ---------------------------------------------------------------------------
+# Keyframe tracks
+# ---------------------------------------------------------------------------
+
+pub class WebKeyframeTrack:
+    property: text
+    offsets: [f64]
+    values: [WebAnimValue]
+    # Authored text of a value that depends on the element's `color`, else "".
+    raws: [text]
+    # Index into WebKeyframeTracks.timings of the keyframe's own
+    # `animation-timing-function`; -1 = the animation's.
+    timing_at: [i64]
+
+pub class WebKeyframeTracks:
+    tracks: [WebKeyframeTrack]
+    timings: [TimingFunction]
+    frame_count: i64
+    declaration_count: i64
+
+fn _wat_keyframe_raw(value: CSSValue) -> text:
+    match value:
+        CSSValue.Keyword(v): v
+        _: ""
+
+fn _wat_keyframe_value(property: text, value: CSSValue) -> WebAnimValue:
+    match value:
+        CSSValue.Number(v): web_anim_number(v, "")
+        CSSValue.Length(v, unit): web_anim_number(v, unit)
+        CSSValue.Percentage(v): web_anim_number(v, "%")
+        CSSValue.Color(color): web_anim_color(color.r, color.g, color.b, color.a)
+        CSSValue.Keyword(v): web_anim_value_parse(property, v, 0xFF000000u32)
+        _: web_anim_discrete("")
+
+fn _wat_add(
+    mut tracks: [WebKeyframeTrack], mut at: Dict<text, i64>, property: text,
+    offset: f64, value: WebAnimValue, raw: text, timing_at: i64
+):
+    var i = at.get(property) ?? -1
+    if i < 0:
+        i = tracks.len().to_i64()
+        at[property] = i
+        tracks.push(WebKeyframeTrack(property: property, offsets: [], values: [], raws: [], timing_at: []))
+    val track = tracks[i]
+    val n = track.offsets.len()
+    if n > 0 and track.offsets[n - 1] == offset:
+        # The same property twice in one keyframe: the last one wins.
+        track.values[n - 1] = value
+        track.raws[n - 1] = raw
+        return
+    track.offsets.push(offset)
+    track.values.push(value)
+    track.raws.push(raw)
+    track.timing_at.push(timing_at)
+
+# Compile the frames (sorted by offset) of one @keyframes rule.
+pub fn web_keyframe_tracks(frames: [Keyframe]) -> WebKeyframeTracks:
+    var tracks: [WebKeyframeTrack] = []
+    var at: Dict<text, i64> = {}
+    var timings: [TimingFunction] = []
+    var declarations: i64 = 0
+    for frame in frames:
+        var timing_at: i64 = -1
+        for declaration in frame.properties:
+            if declaration.property.trim().lower() == "animation-timing-function":
+                if val timing = parse_timing_function(_wat_keyframe_raw(declaration.value)):
+                    timing_at = timings.len().to_i64()
+                    timings.push(timing)
+        for declaration in frame.properties:
+            declarations = declarations + 1
+            val property = declaration.property.trim().lower()
+            if property.starts_with("animation"):
+                continue
+            val value = _wat_keyframe_value(property, declaration.value)
+            var raw = ""
+            if property == "box-shadow":
+                raw = _wat_keyframe_raw(declaration.value)
+                if web_anim_value_equal(value, web_anim_value_parse(property, raw, 0xFFFFFFFFu32)):
+                    raw = ""
+            if property == "border-color":
+                for side in ["top", "right", "bottom", "left"]:
+                    _wat_add(tracks, at, "border-" + side + "-color", frame.offset, value, raw, timing_at)
+            else:
+                _wat_add(tracks, at, property, frame.offset, value, raw, timing_at)
+    WebKeyframeTracks(tracks: tracks, timings: timings, frame_count: frames.len().to_i64(), declaration_count: declarations)
+
+fn _wat_track_value(track: WebKeyframeTrack, i: i64, st: Style) -> WebAnimValue:
+    if track.raws[i] != "":
+        return web_anim_value_parse(track.property, track.raws[i], st.fg)
+    track.values[i]
+
+# The track's value at directed progress `p` of an iteration, as a list of
+# one, or [] while the property keeps its underlying value. `timing` applies
+# to intervals whose first keyframe names none; `before` as in CSS Easing.
+pub fn web_keyframe_track_value(
+    all: WebKeyframeTracks, track: WebKeyframeTrack, p: f64,
+    timing: TimingFunction, before: bool, st: Style
+) -> [WebAnimValue]:
+    val n = track.offsets.len().to_i64()
+    val open_start = track.offsets[0] > 0.0
+    val open_end = track.offsets[n - 1] < 1.0
+    var underlying = web_anim_discrete("")
+    var has_underlying = false
+    if open_start or open_end:
+        underlying = web_anim_style_value(st, track.property)
+        has_underlying = web_anim_value_text(underlying) != ""
+        if n == 1 and all.frame_count == 1 and not has_underlying:
+            return [_wat_track_value(track, 0, st)]
+    # `next` is the keyframe that ends the interval; n = the implicit one.
+    var next: i64 = 0
+    while next < n and track.offsets[next] <= p:
+        next = next + 1
+    if next == n and not open_end:
+        next = n - 1
+    val prev = next - 1
+    val from_offset = if prev >= 0: track.offsets[prev] else: 0.0
+    val to_offset = if next < n: track.offsets[next] else: 1.0
+    val own = if prev >= 0: track.timing_at[prev] else: -1
+    val local = (p - from_offset) / (to_offset - from_offset)
+    val eased = evaluate_timing(if own >= 0: all.timings[own] else: timing, local, before)
+    if (prev < 0 or next >= n) and not has_underlying:
+        if (prev < 0) == (eased < 0.5):
+            return []
+        return [_wat_track_value(track, if prev < 0: next else: prev, st)]
+    val a = if prev >= 0: _wat_track_value(track, prev, st) else: underlying
+    val b = if next < n: _wat_track_value(track, next, st) else: underlying
+    [web_anim_value_at(a, b, eased)]

@@ -1,0 +1,239 @@
+# @cover src/lib/gc_async_mut/gpu/browser_engine/style/value_interpolation.spl
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_css_animation_tracks.spl
+"""
+## Purpose and audience
+Interpolated values of colours, shadow lists and transform lists, and the
+sampling of @keyframes tracks. Readers: maintainers of CSS animation.
+## Operator workflow
+bin/simple test test/01_unit/browser_engine/css_value_interpolation_spec.spl
+## Compatibility and limitations
+Every expected value follows the CSS specifications and was also measured in
+Chromium 148 (paused Web Animations, getComputedStyle). Matrices are compared
+at four decimals; Chromium prints six significant digits.
+"""
+use std.spec
+use std.common.animation.timing.{TimingFunction, parse_timing_function}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_style.{renderer_default_style, Style}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{apply_decls}
+use std.gc_async_mut.gpu.browser_engine.style_block_parse.{extract_keyframes}
+use std.gc_async_mut.gpu.browser_engine.simple_web_css_animation_tracks.{
+    web_keyframe_track_value, web_keyframe_tracks, web_style_animation_items, web_style_transition_items}
+use std.gc_async_mut.gpu.browser_engine.style.value_interpolation.{
+    WebAnimTransition, WebAnimValue, _wav_matrix, web_anim_interpolable, web_anim_num_text,
+    web_anim_transition_value, web_anim_value_at, web_anim_value_parse, web_anim_value_text}
+
+val VI_BLACK: u32 = 0xFF000000u32
+
+fn vi_value(property: text, raw: text) -> WebAnimValue:
+    web_anim_value_parse(property, raw, VI_BLACK)
+
+# The values at 0, 25, 50, 75 and 100 %, one per line.
+fn vi_five(property: text, from_raw: text, to_raw: text) -> text:
+    val a = vi_value(property, from_raw)
+    val b = vi_value(property, to_raw)
+    var out: [text] = []
+    for t in [0.0, 0.25, 0.5, 0.75, 1.0]:
+        out.push(web_anim_value_text(web_anim_value_at(a, b, t)))
+    out.join("\n")
+
+fn vi_round4(v: f64) -> text:
+    web_anim_num_text((v * 10000.0).round() / 10000.0)
+
+# matrix(...) of a transform for a w x h box.
+fn vi_matrix(from_raw: text, to_raw: text, t: f64, w: f64, h: f64) -> text:
+    val v = web_anim_value_at(vi_value("transform", from_raw), vi_value("transform", to_raw), t)
+    var out: [text] = []
+    for m in _wav_matrix(v.fns, 0, w, h):
+        out.push(vi_round4(m))
+    out.join(" ")
+
+fn vi_timing(raw: text) -> TimingFunction:
+    match parse_timing_function(raw):
+        Some(f): f
+        None: TimingFunction.Linear
+
+fn vi_transition(property: text, from_raw: text, to_raw: text, duration: f64, delay: f64, timing: text, at: f64) -> text:
+    val tr = WebAnimTransition(
+        property: property, from_value: vi_value(property, from_raw), to_value: vi_value(property, to_raw),
+        duration_ms: duration, delay_ms: delay)
+    web_anim_value_text(web_anim_transition_value(tr, vi_timing(timing), at))
+
+# One property of one @keyframes rule at progress `p`; "" = underlying value.
+fn vi_track(css: text, property: text, p: f64, timing: text, base: text) -> text:
+    val rules = extract_keyframes(css)
+    val all = web_keyframe_tracks(rules.entries[0].frames)
+    val st = apply_decls(renderer_default_style(), base, 16)
+    for track in all.tracks:
+        if track.property == property:
+            for v in web_keyframe_track_value(all, track, p, vi_timing(timing), false, st):
+                return web_anim_value_text(v)
+            return ""
+    "no track"
+
+describe "colour interpolation":
+    it "mixes opaque colours per channel":
+        expect(vi_five("color", "rgb(0,0,0)", "rgb(100,200,50)")).to_equal(
+            "rgb(0, 0, 0)\nrgb(25, 50, 13)\nrgb(50, 100, 25)\nrgb(75, 150, 38)\nrgb(100, 200, 50)")
+        expect(vi_five("border-top-color", "#000", "rgb(200,100,40)")).to_equal(
+            "rgb(0, 0, 0)\nrgb(50, 25, 10)\nrgb(100, 50, 20)\nrgb(150, 75, 30)\nrgb(200, 100, 40)")
+
+    it "premultiplies by alpha":
+        expect(vi_five("background-color", "rgba(255,0,0,0)", "rgb(0,0,255)")).to_equal(
+            "rgba(255, 0, 0, 0)\nrgba(0, 0, 255, 0.25)\nrgba(0, 0, 255, 0.5)\nrgba(0, 0, 255, 0.75)\nrgb(0, 0, 255)")
+        expect(vi_five("background-color", "rgba(200,100,0,0.2)", "rgba(0,100,200,0.8)")).to_equal(
+            "rgba(200, 100, 0, 0.2)\nrgba(86, 100, 114, 0.35)\nrgba(40, 100, 160, 0.5)\nrgba(15, 100, 185, 0.65)\nrgba(0, 100, 200, 0.8)")
+
+describe "box-shadow interpolation":
+    it "pads the shorter list with transparent zero shadows":
+        val five = vi_five("box-shadow", "0 2px 4px rgba(0,0,0,0.5)", "0 10px 20px 4px #f00, 4px 4px 8px 2px #00f").split("\n")
+        expect(five[1]).to_equal("rgba(102, 0, 0, 0.627) 0px 4px 8px 1px, rgba(0, 0, 255, 0.25) 1px 1px 2px 0.5px")
+        expect(five[2]).to_equal("rgba(170, 0, 0, 0.753) 0px 6px 12px 2px, rgba(0, 0, 255, 0.5) 2px 2px 4px 1px")
+        expect(five[3]).to_equal("rgba(218, 0, 0, 0.875) 0px 8px 16px 3px, rgba(0, 0, 255, 0.75) 3px 3px 6px 1.5px")
+        expect(five[4]).to_equal("rgb(255, 0, 0) 0px 10px 20px 4px, rgb(0, 0, 255) 4px 4px 8px 2px")
+
+    it "grows a shadow out of none":
+        expect(vi_five("box-shadow", "none", "0 8px 16px 2px rgba(0,0,0,0.4)")).to_equal(
+            "none\nrgba(0, 0, 0, 0.1) 0px 2px 4px 0.5px\nrgba(0, 0, 0, 0.2) 0px 4px 8px 1px\nrgba(0, 0, 0, 0.3) 0px 6px 12px 1.5px\nrgba(0, 0, 0, 0.4) 0px 8px 16px 2px")
+
+    it "flips an inset mismatch at 50% and does not let a transition start on it":
+        val outer = "0 2px 4px rgba(0,0,0,1)"
+        val inner = "inset 0 4px 8px rgba(0,0,0,1)"
+        val five = vi_five("box-shadow", outer, inner).split("\n")
+        expect(five[1]).to_equal("rgb(0, 0, 0) 0px 2px 4px 0px")
+        expect(five[2]).to_equal("rgb(0, 0, 0) 0px 4px 8px 0px inset")
+        expect(web_anim_interpolable(vi_value("box-shadow", outer), vi_value("box-shadow", inner))).to_equal(false)
+
+describe "transform interpolation":
+    it "mixes matching lists function by function":
+        expect(vi_five("transform", "translateY(0) scale(1)", "translateY(-8px) scale(0.5)")).to_equal(
+            "translate(0px, 0px) scale(1, 1)\ntranslate(0px, -2px) scale(0.875, 0.875)\ntranslate(0px, -4px) scale(0.75, 0.75)\ntranslate(0px, -6px) scale(0.625, 0.625)\ntranslate(0px, -8px) scale(0.5, 0.5)")
+        expect(vi_five("transform", "rotate(0)", "rotate(360deg)")).to_equal(
+            "rotate(0deg)\nrotate(90deg)\nrotate(180deg)\nrotate(270deg)\nrotate(360deg)")
+
+    it "keeps percentages of the box":
+        expect(vi_matrix("translateX(100%)", "translateX(20px)", 0.25, 100.0, 40.0)).to_equal("1 0 0 1 80 0")
+        expect(vi_matrix("translateX(100%)", "translateX(20px)", 0.75, 100.0, 40.0)).to_equal("1 0 0 1 40 0")
+        expect(vi_matrix("translateY(100%)", "translateY(0)", 0.5, 100.0, 40.0)).to_equal("1 0 0 1 0 20")
+
+    it "pads none with identity functions":
+        expect(vi_matrix("none", "translate(20px,10px) rotate(90deg)", 0.25, 0.0, 0.0)).to_equal("0.9239 0.3827 -0.3827 0.9239 5 2.5")
+        expect(vi_matrix("none", "translate(20px,10px) rotate(90deg)", 0.5, 0.0, 0.0)).to_equal("0.7071 0.7071 -0.7071 0.7071 10 5")
+        expect(vi_matrix("none", "translate(20px,10px) rotate(90deg)", 0.75, 0.0, 0.0)).to_equal("0.3827 0.9239 -0.9239 0.3827 15 7.5")
+
+    it "decomposes matrices from the first mismatch on":
+        expect(vi_matrix("translateX(10px)", "rotate(90deg)", 0.25, 0.0, 0.0)).to_equal("0.9239 0.3827 -0.3827 0.9239 7.5 0")
+        expect(vi_matrix("translateX(10px)", "rotate(90deg)", 0.5, 0.0, 0.0)).to_equal("0.7071 0.7071 -0.7071 0.7071 5 0")
+        expect(vi_matrix("rotate(0deg) translateX(10px)", "rotate(90deg)", 0.25, 0.0, 0.0)).to_equal("0.9239 0.3827 -0.3827 0.9239 6.9291 2.8701")
+        expect(vi_matrix("translateX(50%)", "scale(2) translateX(10px)", 0.5, 100.0, 40.0)).to_equal("1.5 0 0 1.5 35 0")
+
+    it "decomposes skewed, mirrored and turned matrices like Chromium":
+        val skewed = "matrix(1,0.5,0.25,2,10,20)"
+        val turned = "rotate(60deg) scale(2)"
+        expect(vi_matrix(skewed, turned, 0.25, 0.0, 0.0)).to_equal("1.0975 0.7663 -0.2857 1.9444 7.5 15")
+        expect(vi_matrix(skewed, turned, 0.5, 0.0, 0.0)).to_equal("1.1349 1.0689 -0.8143 1.7586 5 10")
+        expect(vi_matrix(skewed, turned, 0.75, 0.0, 0.0)).to_equal("1.1043 1.3954 -1.3065 1.4419 2.5 5")
+        expect(vi_matrix("matrix(-1,0,0,1,0,0)", "matrix(1,0,0,-1,0,0)", 0.25, 0.0, 0.0)).to_equal("-0.5 0 0 0.5 0 0")
+        expect(vi_matrix("rotate(170deg) translateX(1px)", "matrix(1,0,0,1,0,0)", 0.25, 0.0, 0.0)).to_equal("-0.6088 0.7934 -0.7934 -0.6088 -0.7386 0.1302")
+        expect(vi_matrix("skewX(10deg)", "skewY(20deg)", 0.5, 0.0, 0.0)).to_equal("1.0164 0.1792 0.0896 1.0006 0 0")
+
+    it "flips a singular matrix at 50%":
+        val a = "scale(0) rotate(0deg)"
+        val b = "rotate(90deg) scale(2)"
+        expect(web_anim_interpolable(vi_value("transform", a), vi_value("transform", b))).to_equal(false)
+        expect(vi_matrix(a, b, 0.49, 0.0, 0.0)).to_equal("0 0 0 0 0 0")
+        expect(vi_matrix(a, b, 0.5, 0.0, 0.0)).to_equal("0 2 -2 0 0 0")
+
+describe "one transition over time":
+    it "holds the start value in the delay and the end value afterwards":
+        val expected = [[0.0, 0.0], [100.0, 0.0], [150.0, 0.25], [200.0, 0.5], [250.0, 0.75], [300.0, 1.0], [900.0, 1.0]]
+        for row in expected:
+            expect(vi_transition("opacity", "0", "1", 200.0, 100.0, "linear", row[0])).to_equal(web_anim_num_text(row[1]))
+        expect(vi_transition("opacity", "0", "1", 200.0, -50.0, "linear", 0.0)).to_equal("0.25")
+
+    it "follows cubic-bezier() and steps()":
+        expect(vi_transition("opacity", "0", "1", 200.0, 0.0, "cubic-bezier(0.2,0.8,0.2,1)", 50.0).substring(0, 6)).to_equal("0.7672")
+        expect(vi_transition("opacity", "0", "1", 200.0, 0.0, "cubic-bezier(0.2,0.8,0.2,1)", 100.0).substring(0, 6)).to_equal("0.9460")
+        expect(vi_transition("opacity", "0", "1", 200.0, 0.0, "steps(2,end)", 99.0)).to_equal("0")
+        expect(vi_transition("opacity", "0", "1", 200.0, 0.0, "steps(2,end)", 100.0)).to_equal("0.5")
+
+describe "keyframe tracks":
+    it "applies each keyframe's timing function to its own interval":
+        val css = "@keyframes k{0%{opacity:0;animation-timing-function:ease-in}50%{opacity:1;animation-timing-function:steps(2,end)}100%{opacity:0}}"
+        expect(vi_track(css, "opacity", 0.125, "linear", "").substring(0, 6)).to_equal("0.0934")
+        expect(vi_track(css, "opacity", 0.25, "linear", "").substring(0, 6)).to_equal("0.3153")
+        expect(vi_track(css, "opacity", 0.375, "linear", "").substring(0, 6)).to_equal("0.6218")
+        expect(vi_track(css, "opacity", 0.5, "linear", "")).to_equal("1")
+        expect(vi_track(css, "opacity", 0.7, "linear", "")).to_equal("1")
+        expect(vi_track(css, "opacity", 0.875, "linear", "")).to_equal("0.5")
+        expect(vi_track(css, "opacity", 1.0, "linear", "")).to_equal("0")
+
+    it "applies the animation's timing function per interval, not to the whole":
+        val css = "@keyframes k{0%{opacity:0}50%{opacity:1}100%{opacity:0}}"
+        expect(vi_track(css, "opacity", 0.25, "ease-in", "").substring(0, 6)).to_equal("0.3153")
+        expect(vi_track(css, "opacity", 0.75, "ease-in", "").substring(0, 6)).to_equal("0.6846")
+
+    it "interpolates transform and box-shadow":
+        val css = "@keyframes k{from{transform:translateX(10px);box-shadow:none}to{transform:translateX(30px) scale(2);box-shadow:0 8px 8px #000}}"
+        expect(vi_track(css, "transform", 0.25, "linear", "")).to_equal("translate(15px, 0px) scale(1.25, 1.25)")
+        expect(vi_track(css, "transform", 0.75, "linear", "")).to_equal("translate(25px, 0px) scale(1.75, 1.75)")
+        expect(vi_track(css, "box-shadow", 0.25, "linear", "")).to_equal("rgba(0, 0, 0, 0.25) 0px 2px 2px 0px")
+        expect(vi_track(css, "box-shadow", 0.5, "linear", "")).to_equal("rgba(0, 0, 0, 0.5) 0px 4px 4px 0px")
+
+    it "starts from the element's own value without a from keyframe":
+        val css = "@keyframes k{to{transform:translateY(20px)}}"
+        expect(vi_track(css, "transform", 0.25, "linear", "transform:translateY(4px)")).to_equal("translate(0px, 8px)")
+        expect(vi_track(css, "transform", 0.75, "linear", "transform:translateY(4px)")).to_equal("translate(0px, 16px)")
+
+    it "resolves currentcolor and an omitted shadow colour against color":
+        val css = "@keyframes k{from{box-shadow:none}to{box-shadow:0 8px 8px}}"
+        expect(vi_track(css, "box-shadow", 1.0, "linear", "color:#ff0000")).to_equal("rgb(255, 0, 0) 0px 8px 8px 0px")
+
+    it "expands border-color to its sides":
+        val css = "@keyframes k{from{border-color:#000}to{border-color:rgb(200,100,40)}}"
+        expect(vi_track(css, "border-left-color", 0.5, "linear", "")).to_equal("rgb(100, 50, 20)")
+
+describe "animation and transition lists":
+    it "reads one item per name and repeats the shorter lists":
+        val st = apply_decls(renderer_default_style(), "animation-name:a,b,c;animation-duration:100ms,200ms;animation-delay:10ms;animation-direction:normal,reverse;animation-timing-function:cubic-bezier(0.1,0.2,0.3,0.4),linear", 16)
+        val items = web_style_animation_items(st)
+        expect(items.len()).to_equal(3)
+        expect(items[0].name + items[1].name + items[2].name).to_equal("abc")
+        expect(items[1].duration_ms).to_equal(200)
+        expect(items[2].duration_ms).to_equal(100)
+        expect(items[2].delay_ms).to_equal(10)
+        expect(items[1].direction).to_equal("reverse")
+        expect(items[2].direction).to_equal("normal")
+        expect(items[1].timing).to_equal("linear")
+        expect(items[2].timing.starts_with("cubic-bezier")).to_equal(true)
+
+    it "reads the animation shorthand list":
+        val st = apply_decls(renderer_default_style(), "animation:spin 1s linear infinite, fade 2s ease-in 500ms both", 16)
+        val items = web_style_animation_items(st)
+        expect(items.len()).to_equal(2)
+        expect(items[0].name).to_equal("spin")
+        expect(items[0].duration_ms).to_equal(1000)
+        expect(items[0].iteration).to_equal("infinite")
+        expect(items[1].name).to_equal("fade")
+        expect(items[1].duration_ms).to_equal(2000)
+        expect(items[1].delay_ms).to_equal(500)
+        expect(items[1].timing).to_equal("ease-in")
+        expect(items[1].iteration).to_equal("1")
+        expect(items[1].fill_mode).to_equal("both")
+
+    it "reads the transition shorthand list and cycles the longhands":
+        val short = web_style_transition_items(apply_decls(renderer_default_style(), "transition:opacity 200ms linear, left 400ms linear 100ms, transform 100ms", 16))
+        expect(short.len()).to_equal(3)
+        expect(short[1].property).to_equal("left")
+        expect(short[1].duration_ms).to_equal(400)
+        expect(short[1].delay_ms).to_equal(100)
+        expect(short[2].timing).to_equal("ease")
+        val long = web_style_transition_items(apply_decls(renderer_default_style(), "transition-property:opacity,left,color;transition-duration:100ms,200ms;transition-timing-function:linear", 16))
+        expect(long[1].duration_ms).to_equal(200)
+        expect(long[2].duration_ms).to_equal(100)
+
+    it "drops the whole declaration when one item is invalid":
+        val st = apply_decls(renderer_default_style(), "transition:opacity 200ms linear;transition:left 100ms, opacity 1s 2s 3s", 16)
+        val items = web_style_transition_items(st)
+        expect(items.len()).to_equal(1)
+        expect(items[0].property).to_equal("opacity")
+        expect(web_style_transition_items(apply_decls(renderer_default_style(), "transition:none, opacity 1s", 16)).len()).to_equal(0)
