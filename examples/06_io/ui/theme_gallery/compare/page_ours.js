@@ -26,7 +26,7 @@ const layout = `
 function app() {
   const t = S.toolbar;
   return `<div class="wm-window focused win" data-h="win" style="position:fixed"><div class="wm-titlebar"><div class="wm-traffic-lights"><button class="wm-btn-close">x</button><button class="wm-btn-minimize">-</button><button class="wm-btn-maximize">+</button></div><div class="wm-title wm-title-text">${S.title}</div></div>
-<div class="wm-body" style="display:flex;flex-direction:row;min-height:0"><div class="widget-sidebar ours-side" data-h="sidebar"><ul class="widget-list"${group("listbox")}>${each(S.nav, (n, i) => `<li class="list-item${i === S.navActive ? " selected" : ""}" data-h="nav${i}"${S.roles.items ? item("option", "aria-selected", i === S.navActive, "select_nav_" + i) : ""}>${n}</li>`)}</ul></div>
+<div class="wm-body" style="display:flex;flex-direction:row;min-height:0"><div class="widget-sidebar ours-side" data-h="sidebar"><ul class="widget-list"${group("listbox")}>${each(S.nav, (n, i) => `<li class="list-item${i === S.navActive ? " selected" : ""}" data-h="nav${i}"${S.roles.items ? item("option", "aria-selected", i === S.navActive, "select_nav_" + i) : ""}>${i === S.navActive && S.roles.listPrefix ? "\u25b8 " : ""}${n}</li>`)}</ul></div>
 <div class="ours-main"><div class="widget-text dim">${S.crumb}</div><h2 class="widget-heading">${S.title}</h2>
 <div class="widget-command-bar ours-row" data-h="toolbar">${btn("btn-primary", t.primary, " primary")}${btn("btn-secondary", t.secondary)}${btn("btn-disabled", t.disabled, "", "disabled")}${btn("menu-trigger", t.menu)}${btn("dialog-trigger", t.dialog)}${btn("toast-trigger", t.toast)}</div>
 ${tabs()}${field("input", S.field.label, `value="${S.field.value}"`)}${field("search", S.search.label, `placeholder="${S.search.placeholder}"`)}
@@ -59,6 +59,7 @@ function wire(S) {
     if (option) {
       const radio = option.classList.contains("widget-radio-option");
       choose(option, option.parentElement.children, radio ? "checked" : "selected", radio ? "aria-checked" : "aria-selected");
+      if (!radio && S.roles.listPrefix) for (const t of option.parentElement.children) t.textContent = (t === option ? "\u25b8 " : "") + t.textContent.replace(/^\u25b8 /, "");
       if (radio) for (const t of option.parentElement.children) t.querySelector(".radio-mark").innerHTML = t === option ? '<div class="radio-dot"></div>' : "";
     }
     const h = e.target.closest("[data-h]");

@@ -92,7 +92,7 @@ if (fs.existsSync(composeJs)) {
 const refRoles = () => {
   const src = fs.readFileSync(path.join(themesRoot, "src/app/ui.render/html_widgets.spl"), "utf8");
   const items = src.includes("fn html_item_attrs");
-  return { items, controls: src.includes("fn html_control_attrs"), tabs: items || src.includes("fn html_tab_attrs") };
+  return { items, listPrefix: src.includes('val prefix = if idx == sel_idx'), controls: src.includes("fn html_control_attrs"), tabs: items || src.includes("fn html_tab_attrs") };
 };
 // The root attributes the product shell writes, read from the ref's html.spl.
 function rootAttrs(theme) {
@@ -317,7 +317,7 @@ function electronRun(env, flags) {
   // The app's own preload script, from the ref, for our columns only.
   const adds = now.map(c => ({ column: c.label, added: ADDS[c.ours ? "ours" : c.palette ? "palette" : c.id] }));
   const cfg = { out: posix(out), pages: posix(pages), columns: now, preload: oursBuilt ? posix(path.join(themesRoot, "src/app/ui.electron/preload.js")) : "" };
-  if (oursBuilt) oursMeta.appScripts = "preload.js and motion_runtime.js from " + themesRef + "; keyboard markup as the ref's renderer writes it: " + Object.entries(refRoles()).map(([k, v]) => k + (v ? " yes" : " no")).join(", ");
+  if (oursBuilt) oursMeta.appScripts = "preload.js and motion_runtime.js from " + themesRef + (git(["rev-list", "--parents", "-n", "1", "HEAD"]).split(" ").length > 2 ? " (local merge of " + git(["rev-list", "--parents", "-n", "1", "HEAD"]).split(" ").slice(1).map(p => p.slice(0, 13)).join(" and ") + ")" : "") + "; keyboard markup as the ref's renderer writes it: " + Object.entries(refRoles()).map(([k, v]) => k + (v ? " yes" : " no")).join(", ");
   fs.writeFileSync(cfgFile, JSON.stringify(cfg, null, 1));
   const version = fs.readFileSync(path.join(path.dirname(electron), "version"), "utf8").trim();
   fs.writeFileSync(path.join(out, "meta.json"), JSON.stringify({ electron: version, electronBin: posix(electron), ours: oursMeta, adds, licences: licences(), buildFailures: failures, host: { cpus: os.cpus().length }, fontInjection: FONTS, wallpaper: { light: "liquid_light --app-background-image", dark: "liquid_dark --app-background-image" } }, null, 1));

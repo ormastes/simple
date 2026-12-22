@@ -17,7 +17,7 @@ function summaries(m, cfg) {
   const refs = cfg.columns.filter(c => !c.id.startsWith("ours") && !PALETTES.includes(c.id));
   const at = (c, mode, k) => ((m[c] || {})[mode] || {})[k];
   const framesOf = (c, mode, key) => frames(m, c, mode, key === "dropped" ? "vsync" : "unthrottled", key);
-  const controls = { "btn-primary": "primary button", "btn-secondary": "secondary button", input: "input", "switch-off": "switch", "checkbox-off": "checkbox", tab1: "tab" };
+  const controls = { "btn-primary": "primary button", "btn-secondary": "secondary button", input: "input", "switch-off": "switch", "checkbox-off": "checkbox", tab1: "tab", radio: "radio group" };
   const categories = {
     Contrast: (o, r, mode) => {
       const a = at(o, mode, "contrast"), b = at(r, mode, "contrast");
@@ -26,6 +26,7 @@ function summaries(m, cfg) {
     "State changes": (o, r, mode) => {
       const a = at(o, mode, "states"), b = at(r, mode, "states"), lost = [];
       if (!a || !b) return lost;
+      for (const id of ["btn-disabled", "switch-disabled", "checkbox-disabled", "input-disabled"]) if (a[id] && b[id]) for (const [key, label] of [["hover", "reacts to hover"], ["pressed", "reacts to press"]]) if (a[id][key] > 0 && b[id][key] === 0) lost.push(`disabled ${id.split("-")[0]} ${label}`);
       for (const [id, name] of Object.entries(controls)) {
         for (const [key, label] of [["hover", "hover"], ["pressed", "press"], ["pressedVsHover", "press distinct from hover"], ["focus", "focus"]]) {
           if (a[id] && b[id] && (a[id][key] === 0 || typeof a[id][key] === "string") && b[id][key] > 0) lost.push(`${name} ${label}`);

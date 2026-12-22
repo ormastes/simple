@@ -10,6 +10,11 @@ const PASS = process.env.THEME_COMPARE_PASS;
 const out = cfg.out;
 app.commandLine.appendSwitch("force-device-scale-factor", "1");
 app.commandLine.appendSwitch("force-color-profile", "srgb");
+// With the display asleep or another window in front, Windows marks ours as
+// hidden and Chromium stops animation frames, so every capture would hang.
+app.commandLine.appendSwitch("disable-features", "CalculateNativeWinOcclusion");
+app.commandLine.appendSwitch("disable-backgrounding-occluded-windows");
+app.commandLine.appendSwitch("disable-renderer-backgrounding");
 // A host without a mouse reports (hover: none), which switches off every rule in
 // @media (hover: hover). Declare a fine, hovering pointer for all columns.
 app.commandLine.appendSwitch("blink-settings", "primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4");
@@ -222,7 +227,8 @@ async function contrast(col, mode) {
 }
 
 // ---- states (real pointer and keyboard input) ----
-const STATE_TARGETS = ["btn-primary", "btn-secondary", "input", "switch-off", "checkbox-off", "tab1"];
+const STATE_TARGETS = ["btn-primary", "btn-secondary", "input", "switch-off", "checkbox-off", "tab1", "radio",
+  "btn-disabled", "switch-disabled", "checkbox-disabled", "input-disabled"];
 // A clipped Page.captureScreenshot drops :hover for the captured frame, so take
 // the whole viewport and crop afterwards.
 async function crop(file, clip) {
