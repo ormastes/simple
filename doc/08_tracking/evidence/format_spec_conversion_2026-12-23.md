@@ -14,10 +14,13 @@ which both compilers run the same way.
 |---|---|---|---|
 | src outside frozen prefixes | 174 | 50 | converted |
 | src/os and examples/09_embedded/simple_os (frozen) | 20 | 5 | listed in the record for simple-os |
-| src/compiler_rust/lib/std (library of the seed) | 59 | 23 | open, needed before the seed changes |
-| test | 65 | 14 | open, needed before the seed changes |
+| src/compiler_rust/lib/std (library of the seed) | 79 | 26 | converted (second change) |
+| test | 25 | 7 | converted (second change) |
 
-The last two rows are counted by a text scan that skips single-quoted strings, not read by hand.
+The last two rows were read by hand. Tests that check the seed's own formatting stay until the seed
+changes: `f64_contains_and_format_spec_spec.spl` with `f64_contains_and_format_probe.spl` (18 sites) and
+`short_grammar_interpreter_spec.spl:40`. `{'':24}` and `{'':12}` in `cli/parser.spl` never worked on the
+seed either (help text showed the braces); they are spaces now.
 
 ## Old and new output for each kind
 
@@ -82,3 +85,15 @@ failed examples: `help_surface_production_parity` 1, `gc_core_mut_param` 1, `dri
 rc.78: `format_iso8601_from_micros` crashed once (signal 11, while it lowered the modules, before any
 program code ran), and then gave the right output in five of five repeated runs of the same tree. The cause
 of that crash is not known.
+
+## Second change: library of the seed and tests
+
+`format_octal` and `format_fixed_signed` are new, for `o` and `+.1f`. `format_spec.spl`: 43 of 45 passed
+before they existed, 45 of 45 after. The fixture has 20 groups now, 0 wrong on the seed and on rc.78.
+
+Real functions before and after, on the seed: `Color.to_hex`, `Utf8Error.description`,
+`DependencyStatistics.summary`, `IncrementalAnalysis.summary`, `TestSummary.summary`, `FileCoverage.summary`,
+`CoverageReport.summary`, `PackageFile.summary`, `OptimizationResult.summary` and `Arena.summary` give the
+same text. `MetricComparison.to_string` gave (14.1%) and gives (+14.1%): the seed's interpreter ignored the
+`+`, its JIT did not. `dashboard/charts.spl` did not parse (a parameter named `val`); it runs now. The other
+converted functions were not run.
