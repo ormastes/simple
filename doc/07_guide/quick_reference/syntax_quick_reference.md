@@ -1331,6 +1331,28 @@ see `doc/08_tracking/bug/match_statement_no_arm_silent_noop_2026-11-14.md`.
 
 ### Pattern Guards
 
+When a guard is false, matching continues to the next arm. This interpreter
+example checks the first arm, fallthrough to the second arm, and the default
+arm. Execution on the admitted release candidate is pending.
+[Pattern guard SSpec](../../../test/03_system/feature/usage/guard_clause_spec.spl)
+
+```simple:tag=example-pattern-guard-fallthrough
+fn classify(x: i64) -> text:
+    match x:
+        case n if n > 10:
+            "large"
+        case n if n > 0:
+            "small"
+        case _:
+            "non-positive"
+
+assert(classify(15) == "large")
+assert(classify(5) == "small")
+assert(classify(-5) == "non-positive")
+```
+
+These excerpts show the two spellings for a guarded match.
+
 ```text
 # Preferred: | -> with guards
 match value:
