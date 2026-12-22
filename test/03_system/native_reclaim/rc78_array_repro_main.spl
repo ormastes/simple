@@ -13,6 +13,9 @@
 #   rc78_array_repro_main u64box    stores of u64 >= 2^60 into one [u64] of 8 elements allocate a box each
 #   rc78_array_repro_main u64small  the same stores with small values
 #   rc78_array_repro_main oob       out-of-range reads return a value and the program continues
+#   rc78_array_repro_main oobdyn <u8push|i64push|zeros|slice|field> <index>
+#                                   one read at a run-time index of a 4-element array that
+#                                   sits between two 4096-element arrays of 171
 
 use std.sffi.cli_args.{cli_get_args}
 
@@ -62,8 +65,66 @@ fn run_oob() -> i64:
         return 1
     0
 
+# Not text.to_int(): on rc.78 its result used as an i64 index arrives as 8 * n.
+fn signed_arg(s: text) -> i64:
+    var out = 0
+    var negative = false
+    for b in s.bytes():
+        val d = (b as i64) - 48
+        if d >= 0 and d <= 9:
+            out = out * 10 + d
+        else:
+            negative = true
+    if negative:
+        return 0 - out
+    out
+
+class Packet:
+    body: [u8]
+
+fn i64_filled(n: i64, value: i64) -> [i64]:
+    var out: [i64] = []
+    var i = 0
+    while i < n:
+        out.push(value)
+        i = i + 1
+    out
+
+fn run_oob_dynamic(kind: text, index: i64) -> i64:
+    var got = 0 - 777
+    if kind == "u8push":
+        val before = filled(4096, 171)
+        val small = filled(4, 7)
+        val after = filled(4096, 171)
+        got = small[index] as i64
+    elif kind == "i64push":
+        val before = i64_filled(4096, 171)
+        val small = i64_filled(4, 7)
+        val after = i64_filled(4096, 171)
+        got = small[index]
+    elif kind == "zeros":
+        val before = filled(4096, 171)
+        var small: [u8] = [0u8; 4]
+        small[0] = 7u8
+        small[3] = 7u8
+        val after = filled(4096, 171)
+        got = small[index] as i64
+    elif kind == "slice":
+        val whole = filled(4096, 171)
+        val small = whole[100:104]
+        got = small[index] as i64
+    elif kind == "field":
+        val before = filled(4096, 171)
+        val packet = Packet(body: filled(4, 7))
+        val after = filled(4096, 171)
+        got = packet.body[index] as i64
+    print "oobdyn {kind}[{index}] = {got}"
+    0
+
 fn main() -> i64:
     val args = cli_get_args()
+    if args.len() > 3 and args[1] == "oobdyn":
+        return run_oob_dynamic(args[2], signed_arg(args[3]))
     val which = if args.len() > 1: args[1] else: "none"
     if which == "oob":
         return run_oob()

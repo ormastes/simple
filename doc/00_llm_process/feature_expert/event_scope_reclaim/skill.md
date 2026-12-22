@@ -34,4 +34,4 @@ loop that calls them, or `scripts/check/check-event-scope-module-state.shs`.
   worker threads.
 - An out-of-range read returns 0 and continues; a write or a panic exits 1.
 - The seed reports `functional == false`; only the native program proves reclaim.
-- SimpleOS user-space services get the hosted scope (all seven symbols link on aarch64); the kernel stubs have none. The aarch64 sysroot does not build today (design §10).
+- SimpleOS: sshd is kernel-linked today and the kernel stubs have no scope. For user-space payloads the real link was not performable here; a synthetic aarch64 link resolves the seven scope symbols from the C runtime, and which runtime owns arrays and the scope is unsettled (design §10).

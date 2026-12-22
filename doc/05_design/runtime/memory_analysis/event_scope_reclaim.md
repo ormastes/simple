@@ -113,12 +113,15 @@ What this does NOT protect, and how each hole is covered:
    Wiring: `--registered` scans every entry of
    `config/check/event_scope_entries.txt` from source (no build log; the
    textual closure was a superset of the native unit list in three builds:
-   89/79, 127/97, 153/125 files). A program with `fn main` that imports this
-   module and is not registered fails; the audit_chain program is registered
-   as `negative` and must keep failing. It runs in the extended CI job
+   89/79, 127/97, 153/125 files). A program with `fn main` that imports a
+   `marker` module directly and is not registered fails; a server that
+   reaches this module only through a pump is not seen until the pump's
+   module is added as a marker (do that when the pump integrates). The
+   audit_chain program is registered as `negative` and must keep failing. It runs in the extended CI job
    (`code-idiom-gates.yml`, every push to main and release, and `ci:full`
    PRs) and as advisory push row `push-event-scope-module-state`
-   (`MUST_CHECK_ADVISORY=1`); it cannot run in the required `fast-gates` job,
+   (`MUST_CHECK_ADVISORY=1`). Both report and neither blocks a merge: the
+   extended job is not a required check. It cannot run in the required `fast-gates` job,
    whose sparse checkout has no `src/lib`, and takes ~20 s, over the push
    budget. No lane keeps native build logs, so `--build-log` stays a manual
    cross-check. A new server adds one `entry` line and its reviewed list.
@@ -362,57 +365,82 @@ really frees (allocate 64 KB inside a scope, end it, read the counters) and
 sets `functional`; a service must refuse to run long-lived when
 `healthy()` is false.
 
-**Two link environments, two answers.**
+**Two link environments.** Today's sshd is in the second one: it is imported
+by the kernel entries `arch/x86_64/ssh_live_entry.spl`,
+`ssh_ring3_entry.spl` and the riscv64 `ssh_live_entry.spl` (simple-os
+26466c0), so the services this design is for have no scope at all today.
 
-*User-space services* (`scripts/os/build_simpleos_servers_payload.shs`: Simple
+*User-space payloads* (`scripts/os/build_simpleos_servers_payload.shs`: Simple
 objects + `libsimpleos_all.a` = SimpleOS libc + the hosted C runtime
 `src/runtime/runtime_native.c` cross-compiled + the pure-Simple simple-core
-objects). Link test, aarch64, simple release/1.0.0 at c8350b708a6, 2026-12-23
-(`test/03_system/native_reclaim/simpleos_link_probe_main.spl`, rc.78
-`native-build --backend llvm --target aarch64-unknown-simpleos`, then `ld.lld`
-against the sysroot script's own object list):
+objects). **The real link could not be performed on this host**: no
+simple-core archive exists here, and the sysroot script fails (below). A
+synthetic link was done instead, aarch64, simple release/1.0.0 at
+c8350b708a6, 2026-12-23: `test/03_system/native_reclaim/simpleos_link_probe_main.spl`
+compiled by rc.78 `native-build --backend llvm --target
+aarch64-unknown-simpleos` (5 objects), linked with `ld.lld` against `crt0.o`,
+`libsimpleos_c.a` and the sysroot script's C runtime object list, **without
+simple-core**, with `--allow-multiple-definition` (`spl_bits_to_f64` is in
+both libc and `runtime_memory.o`). It shows:
 
-- all seven symbols resolve, from `runtime_native.o`: the hosted scope is the
-  one a user-space service gets. simple-core has a pure-Simple twin of the
-  scope (`src/runtime/simple_core/core_memory.spl:838`) but no
-  `rt_heap_aux_live_bytes`; which of the two a full link picks was not
-  established, because the simple-core archive was not built on this host;
-- nine symbols needed by the module's import closure do not resolve without
-  simple-core: `rt_thread_free`, `rt_thread_id`, `rt_thread_is_done`,
+- the seven symbols resolve from `runtime_native.o`;
+- nine symbols of the module's import closure do not resolve:
+  `rt_thread_free`, `rt_thread_id`, `rt_thread_is_done`,
   `rt_thread_local_get/new/set`, `rt_thread_spawn_isolated`,
   `rt_thread_spawn_isolated_with_args` (through
   `std.nogc_sync_mut.sffi.concurrent`, which `sffi/transient.spl` imports for
   two atomics) and `rt_is_interpreter_runtime` (through `sffi/host_heap.spl`).
-  simple-core defines all nine (`core_thread.spl`, `core_process.spl`);
-- before any of that, the build stops twice: cranelift is refused for this
-  target on an aarch64 Linux host (`BUILD-MODE-E-CAPABILITY ... pass
-  --backend=llvm`), and `scripts/os/simpleos-sysroot-aarch64.shs` fails,
-  because `runtime_native.c` does not compile against the SimpleOS libc (15
-  errors: `openat`, `mkdirat`, `fstatat`, `renameat`, `unlinkat`,
-  `O_DIRECTORY`, `AT_SYMLINK_NOFOLLOW`, lines 22621-22934) and
-  `runtime_pool.c` does not either (`Dl_info`). The link above used scratch
-  objects compiled with those names shimmed. Neither failure is about this
-  module; both block every aarch64 user-space service.
+  By source grep, not link, simple-core defines them (`core_thread.spl`,
+  `core_process.spl`);
+- 33 more are undefined from the C runtime objects themselves, whatever the
+  service imports: sockets (`send`, `sendto`, `recv`, `recvfrom`,
+  `getaddrinfo`, `freeaddrinfo`, `getpeername`, `getsockname`, `getsockopt`,
+  `inet_ntop`, `inet_pton`), nine `rt_process_*`, four `rt_simd_has_*`,
+  `sscanf`, `fchmod`, `main`, `_exit`, and the five `*at` file calls that the
+  shim below declared (`openat`, `mkdirat`, `fstatat`, `renameat`,
+  `unlinkat`).
 
-Nothing was run: whether the scope frees on SimpleOS depends on its `malloc`
-/`free` and thread-local storage, and only the start-up probe on a booted
-image answers that.
+**Not established, and the first thing to settle:** which runtime owns the
+scope in a real payload. `libsimpleos_all.a` holds both `runtime_native.o` and
+the simple-core objects; the payload script requires exactly one owner of
+`rt_array_data_ptr` in the simple-core archive, so arrays are likely
+simple-core's. simple-core has its own `rt_transient_*`
+(`src/runtime/simple_core/core_memory.spl:838`) and no
+`rt_heap_aux_live_bytes` (grep). A C scope over simple-core arrays would tag
+nothing; duplicate definitions may fail the link or resolve by archive order.
+If the scope and the arrays have different owners, the start-up probe reports
+`functional == false` and the service refuses long-lived mode, which is the
+safe outcome, but nothing here has run.
 
-*Kernel-linked code* links per-architecture stubs instead, and has no working
-scope (simple-os 26466c0, read from source, not linked): x86_64
+Before the link, the build stops twice on this host: cranelift is refused for
+the target (`BUILD-MODE-E-CAPABILITY ... pass --backend=llvm`), and
+`scripts/os/simpleos-sysroot-aarch64.shs` fails because `runtime_native.c`
+does not compile against the SimpleOS libc (15 errors: `openat`, `mkdirat`,
+`fstatat`, `renameat`, `unlinkat`, `O_DIRECTORY`, `AT_SYMLINK_NOFOLLOW`,
+lines 22621-22934) and `runtime_pool.c` does not either (`Dl_info`; left out
+of the synthetic link). Neither is about this module; both block every
+aarch64 user-space payload at this base.
+
+*Kernel-linked code* links per-architecture stubs and has no working scope
+(simple-os 26466c0, read from source, not linked): x86_64
 `examples/simple_os/arch/x86_64/boot/baremetal_stubs.c:11025` and arm64
 `kernel/arch/arm64/text_runtime_shims.spl:239` return false from begin;
-riscv64 `examples/simple_os/arch/riscv64/boot/baremetal_runtime_core.inc.c:2177` returns true
-from every call and frees nothing (bump allocator). None defines the two heap
-counters; x86_64 and arm64 define neither pause nor promote.
+riscv64 `examples/simple_os/arch/riscv64/boot/baremetal_runtime_core.inc.c:2177`
+returns true from every call and frees nothing (bump allocator). None defines
+the two heap counters; x86_64 and arm64 define neither pause nor promote, so
+a kernel-linked service importing this module should fail to link there.
 
 **Work, in order.**
 
+0. Decide where sshd/ftpd/ssod run long-lived: as a user-space payload
+   (steps 1-3) or kernel-linked (step 4). Then settle one owner for arrays
+   and the scope in that environment (C runtime or simple-core, not both),
+   with the two counters in the same owner.
 1. Make the aarch64 sysroot build again (the `*at` file calls and `Dl_info`
-   for `__simpleos__`), build simple-core for the target, and link the probe
-   with the real script. Acceptance: `servers.elf`-style link of
-   `simpleos_link_probe_main.spl` with zero undefined symbols, on all three
-   architectures.
+   for `__simpleos__`), build simple-core for the target, and link
+   `simpleos_link_probe_main.spl` with the real payload recipe. Acceptance:
+   zero undefined symbols and one definition of each of the seven, on all
+   three architectures.
 2. First failing test: boot that probe under the real-firmware lane
    (`.claude/rules/board-runnable.md`) and require exit 0, i.e.
    `EventReclaim.new(...).healthy()`. Then `reclaim_probe_main` cases

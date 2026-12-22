@@ -527,3 +527,5 @@ a named `Option<[S]>`, `r.is_some()` / `r.is_none()` lower to `rt_is_some` / `rt
 `is_ok` / `is_err` on a `[S]?` lower to `rt_panic` (no user call either), but the exemption is now
 keyed to the wrapper (`rsf_variant_test_count_v1(.., enum_name)`: Option -> is_some/is_none,
 Result -> is_ok/is_err), so those reads stay escapes and keep the payload. Spec now 15 examples.
+
+- **See also (2026-12-23):** the rc.78 pure-Simple native lane still frees no dropped array at all: bug `native_dropped_array_never_freed_rc78_2026-12-23`.
