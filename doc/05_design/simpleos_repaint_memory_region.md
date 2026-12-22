@@ -72,7 +72,7 @@ Not recognised, with the reason it does not occur across a collection:
 | Form | Where | Why it is safe |
 |---|---|---|
 | Page number (address >> 12) | virtio queue register | buffer is pinned |
-| Address in the upper 32 bits | `rt_gui_draw_text` | not linked into this kernel; an argument only |
+| Address in the upper 32 bits | `rt_gui_draw_text` | linked, but nothing calls it; when it runs it sets `simpleos_packed_address_seen` and the collector refuses from then on |
 | Two 32-bit halves | virtio descriptors | halves are adjacent and form the 8-byte address |
 | Hash of an address | text literal cache | the full address is stored beside it |
 | Unaligned inside a heap block, or XORed | none found by reading; mode 3 is the test | - |

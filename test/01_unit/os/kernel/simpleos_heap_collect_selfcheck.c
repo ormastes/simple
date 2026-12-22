@@ -80,6 +80,48 @@ static void variables_at_every_byte(void)
     }
 }
 
+/* A block that keeps its only reference at an odd place: pattern mode must count
+ * it, or nobody would learn that blocks have to be read at every byte. */
+static void unaligned_place_in_a_block_is_reported(void)
+{
+    reset(1);
+    CHECK(simpleos_collect_arm(&col) == SIMPLEOS_COLLECT_OK);
+    unsigned char *holder = take(64), *kept = take(48), *below = take(32);
+    uint64_t value = raw(kept), deeper = raw(below) | 1;
+    root[0] = raw(holder);
+    memcpy(holder + 12, &value, 8);
+    memcpy(kept + 16, &deeper, 8);
+    CHECK(collect() == SIMPLEOS_COLLECT_OK);
+    CHECK(col.unaligned == 1 && col.kept_blocks == 3);
+    memcpy(holder + 12, &root[1], 8);
+    memcpy(holder + 16, &value, 8);
+    CHECK(collect() == SIMPLEOS_COLLECT_OK);
+    CHECK(col.unaligned == 0 && col.kept_blocks == 3);
+}
+
+/* References held only in pages of the page allocator. */
+static void pages_are_roots(void)
+{
+    static _Alignas(4096) unsigned char memory[3][4096];
+    reset(0);
+    CHECK(simpleos_collect_arm(&col) == SIMPLEOS_COLLECT_OK);
+    void *a = take(48), *b = take(48);
+    uint64_t va = raw(a), vb = raw(b);
+    memcpy(memory[1] + 4, &va, 8);
+    memcpy(memory[2] + 4088, &vb, 8);
+    uint64_t first = raw(memory) / 4096;
+    unsigned char bits[2] = {0, 0};
+    for (uint64_t p = first + 1; p < first + 3; p++) bits[p / 8 - first / 8] |= (unsigned char)(1 << (p % 8));
+    col.page_bitmap = (const void *)(uintptr_t)(raw(bits) - first / 8);
+    col.page_first = first;
+    col.page_end = first + 3;
+    CHECK(collect() == SIMPLEOS_COLLECT_OK);
+    CHECK(col.pages_read == 2 && col.kept_blocks == 2);
+    bits[(first + 1) / 8 - first / 8] &= (unsigned char)~(1 << ((first + 1) % 8));
+    CHECK(collect() == SIMPLEOS_COLLECT_OK);
+    CHECK(col.pages_read == 1 && col.kept_blocks == 1 && col.freed_blocks == 1);
+}
+
 static void survivors_through_older_blocks(void)
 {
     reset(0);
@@ -124,6 +166,7 @@ static void hidden_pointer_is_found(void)
     root[1] = raw(hidden); /* and now it is in plain sight again */
     CHECK(collect() == SIMPLEOS_COLLECT_OK);
     CHECK(col.held_written == 1 && col.held_reached == 1 && col.freed_blocks == 1);
+    CHECK(col.held_from_stack == 0 && col.held_word == (const void *)&root[1]);
 }
 
 /* Shared one-character texts: a static table filled on first use, which may
@@ -234,6 +277,8 @@ int main(void)
 {
     every_reference_form();
     variables_at_every_byte();
+    unaligned_place_in_a_block_is_reported();
+    pages_are_roots();
     survivors_through_older_blocks();
     hidden_pointer_is_found();
     shared_table_filled_late();

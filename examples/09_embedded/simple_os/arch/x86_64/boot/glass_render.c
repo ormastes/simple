@@ -2710,6 +2710,7 @@ static const VfCmd* vf_glyphs[95] = {
  * Simple uses tagged RuntimeValue for strings. The caller must pass
  * the raw char pointer and byte length separately.
  * If ptr is a RuntimeValue string, the Simple side extracts data+len. */
+int simpleos_packed_address_seen; /* the heap collector cannot read `ptr` in this form */
 RuntimeValue rt_gui_draw_text(RuntimeValue xy, RuntimeValue ptr_len,
                                RuntimeValue color_rv, RuntimeValue alpha_rv)
 {
@@ -2731,6 +2732,7 @@ RuntimeValue rt_gui_draw_text(RuntimeValue xy, RuntimeValue ptr_len,
 
     const char *text = (const char *)(uintptr_t)ptr_val;
     if (!text || len == 0) return 0;
+    simpleos_packed_address_seen = 1;
     if (len > 256) len = 256;
 
     uint32_t cx = x;

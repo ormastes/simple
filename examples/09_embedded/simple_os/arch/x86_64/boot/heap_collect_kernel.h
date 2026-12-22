@@ -11,6 +11,7 @@ extern char __bss_end[] __attribute__((weak));
 extern char __heap_start[] __attribute__((weak)), __heap_end[] __attribute__((weak));
 extern char _stack_top[] __attribute__((weak));
 extern int simpleos_fv_structs_registered __attribute__((weak));
+extern int simpleos_packed_address_seen __attribute__((weak));
 
 /* A host process that runs this kernel puts the end of its own stack here. */
 uint64_t simpleos_heap_collect_stack_top;
@@ -55,6 +56,8 @@ static const char *heap_collect_run_now(uint64_t *cycles)
     if (simpleos_ap_entry_count != 0) return "refused-other-processors";
     if (&simpleos_fv_structs_registered && simpleos_fv_structs_registered)
         return "refused-struct-registry";
+    if (&simpleos_packed_address_seen && simpleos_packed_address_seen)
+        return "refused-packed-address"; /* rt_gui_draw_text ran: an address in 32 bits */
     if (!__data_start || !__bss_end || !__heap_start || !__heap_end || !_stack_top)
         return "refused-no-symbols";
     uint64_t top = 0;
@@ -67,7 +70,8 @@ static const char *heap_collect_run_now(uint64_t *cycles)
     SimpleosCollectSpan roots[7];
     unsigned count = heap_collect_globals(roots, __data_start, __bss_end);
     roots[count++] = (SimpleosCollectSpan){__heap_start, __heap_end};
-    roots[count++] = (SimpleosCollectSpan){(void *)(uintptr_t)rsp, (void *)(uintptr_t)top};
+    heap_collector.stack = (SimpleosCollectSpan){(void *)(uintptr_t)rsp, (void *)(uintptr_t)top};
+    roots[count++] = heap_collector.stack;
     roots[count++] = (SimpleosCollectSpan){saved, saved + 6};
     __asm__ volatile("pushfq; popq %0; cli" : "=r"(flags) :: "memory");
     uint64_t begin = _bm_rdtsc();
@@ -99,6 +103,7 @@ static void heap_collect(const char *reason)
     _serial_puts_impl(" status=");
     _serial_puts_impl(status);
     heap_collect_field(" us=", us);
+    heap_collect_field(" cycles=", cycles);
     heap_collect_field(" longest_us=", longest);
     heap_collect_field(" before=", before);
     heap_collect_field(" after=", heap_live);
@@ -107,8 +112,30 @@ static void heap_collect(const char *reason)
     heap_collect_field(" freed_blocks=", heap_collector.freed_blocks);
     heap_collect_field(" held_written=", heap_collector.held_written);
     heap_collect_field(" held_reached=", heap_collector.held_reached);
+    if (heap_collector.pattern) {
+        const char *word = heap_collector.held_word;
+        heap_collect_field(" unaligned=", heap_collector.unaligned);
+        heap_collect_field(" held_stack=", heap_collector.held_from_stack);
+        heap_collect_field(" held_word=", (uint64_t)(uintptr_t)word);
+        if (word >= _heap && word < _heap + _heap_state.used) {
+            /* The block that holds the word. A free block is what release left. */
+            SimpleosHeapBlock *b = _heap_state.last;
+            while (b && (const char *)b > word) b = b->previous;
+            if (b) heap_collect_field(" held_in=", (uint64_t)(uintptr_t)b->free_next);
+            if (b) heap_collect_field(" held_at=", (uint64_t)(word - (const char *)(b + 1)));
+        }
+    }
+    if (heap_collector.page_bitmap) heap_collect_field(" pages=", heap_collector.pages_read);
     heap_collect_field(" held_owner=", (uint64_t)(uintptr_t)heap_collector.held_example_owner);
     _serial_puts_impl("\r\n");
+}
+
+/* Pages [first, end) of the page allocator, one bit each in `bitmap`, page 0 first. */
+void rt_baremetal_heap_collect_pages(int64_t bitmap, int64_t first, int64_t end)
+{
+    heap_collector.page_first = (uint64_t)first;
+    heap_collector.page_end = (uint64_t)end;
+    heap_collector.page_bitmap = (const void *)(uintptr_t)bitmap;
 }
 
 /* From here on new blocks may be freed; everything live now stays for good. */

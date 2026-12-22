@@ -49,11 +49,19 @@ typedef struct {
     uint32_t *pages;        /* SIMPLEOS_COLLECT_PAGES(capacity) */
     int armed, pattern;
     SimpleosHeapBlock *work;
+    const void *page_bitmap; /* pages of the page allocator to read as roots, or NULL */
+    uint64_t page_first, page_end, pages_read;
     /* results of the last run */
     uint64_t freed_bytes, freed_blocks, kept_bytes, kept_blocks;
     uint64_t held_written;  /* dead blocks somebody wrote to: a missed reference */
     uint64_t held_reached;  /* dead blocks a word now points to: suspicious */
+    uint64_t unaligned;     /* pattern mode: blocks only an unaligned word in a block names */
+    uint64_t held_from_stack; /* those of held_reached named by `stack`: left-over slots */
+    const void *held_word;    /* a place outside `stack` that names one */
     void *held_example_owner;
+    SimpleosCollectSpan stack; /* set by the caller, for held_from_stack */
+    const unsigned char *reading;
+    int audit;
 } SimpleosCollector;
 
 static inline size_t simpleos_collect_at(const SimpleosReclaimHeap *h, const SimpleosHeapBlock *b)
@@ -110,9 +118,18 @@ static inline SimpleosHeapBlock *simpleos_collect_find(const SimpleosCollector *
 static inline void simpleos_collect_reach(SimpleosCollector *c, SimpleosHeapBlock *b)
 {
     if (!b || !simpleos_collect_is_live(b)) return;
+    if (c->audit) {
+        if (b->free_previous) return;
+        c->unaligned++;
+        c->held_example_owner = b->free_next;
+        /* keep it, and count it once */
+    }
     if (b->free_previous == SIMPLEOS_COLLECT_HELD) {
         c->held_reached++;
         c->held_example_owner = b->free_next;
+        if (c->reading >= (const unsigned char *)c->stack.from &&
+            c->reading < (const unsigned char *)c->stack.to) c->held_from_stack++;
+        else c->held_word = c->reading;
         return;
     }
     if (b->free_previous) return; /* pinned or reached already */
@@ -172,6 +189,7 @@ static inline void simpleos_collect_words(SimpleosCollector *c, const unsigned c
 #endif
         uint64_t word;
         __builtin_memcpy(&word, p, 8);
+        c->reading = p;
         simpleos_collect_word(c, word);
         p += 8;
     }
@@ -183,12 +201,54 @@ static inline void simpleos_collect_block(SimpleosCollector *c, const SimpleosHe
                            (simpleos_reclaim_span(b) - sizeof(*b)) / 8);
 }
 
+static inline void simpleos_collect_mark(SimpleosCollector *c)
+{
+    while (c->work != SIMPLEOS_COLLECT_END) {
+        SimpleosHeapBlock *b = c->work;
+        c->work = b->free_previous;
+        b->free_previous = SIMPLEOS_COLLECT_END; /* reached and scanned */
+        simpleos_collect_block(c, b);
+    }
+}
+
+/* Is it true that blocks hold references at aligned places only? Reads every
+ * kept block at the seven other offsets as well. A block found only that way is
+ * kept and counted: then blocks must be read like roots. */
+static inline void simpleos_collect_audit(SimpleosCollector *c, SimpleosHeapBlock *first)
+{
+    c->audit = 1;
+    for (SimpleosHeapBlock *b = first; b; b = simpleos_reclaim_next(c->heap, b)) {
+        if (!simpleos_collect_is_live(b) || !b->free_previous ||
+            b->free_previous == SIMPLEOS_COLLECT_HELD) continue;
+        size_t bytes = simpleos_reclaim_span(b) - sizeof(*b);
+        for (size_t shift = 1; shift < 8; shift++)
+            simpleos_collect_words(c, (const unsigned char *)(b + 1) + shift, (bytes - shift) / 8);
+    }
+    c->audit = 0;
+    simpleos_collect_mark(c);
+}
+
 static inline void simpleos_collect_root(SimpleosCollector *c, SimpleosCollectSpan span)
 {
     const unsigned char *from = span.from;
     size_t bytes = (size_t)((const unsigned char *)span.to - from);
     for (size_t shift = 0; shift < 8 && shift + 8 <= bytes; shift++)
         simpleos_collect_words(c, from + shift, (bytes - shift) / 8);
+}
+
+/* The page allocator hands out identity-mapped pages: page tables, device rings,
+ * memory of processes. Every page marked in its bitmap is a root, so nothing has
+ * to be assumed about what they hold. */
+static inline void simpleos_collect_pages(SimpleosCollector *c)
+{
+    const unsigned char *bitmap = c->page_bitmap;
+    for (uint64_t page = c->page_first; page < c->page_end; page++) {
+        if (bitmap[page / 8] == 0) { page |= 7; continue; }
+        if (!(bitmap[page / 8] >> (page % 8) & 1)) continue;
+        const unsigned char *at = (const unsigned char *)(uintptr_t)(page * 4096);
+        simpleos_collect_root(c, (SimpleosCollectSpan){at, at + 4096});
+        c->pages_read++;
+    }
 }
 
 /* Never free this block. `payload` must be the address the allocator returned,
@@ -226,7 +286,9 @@ static inline SimpleosCollectStatus simpleos_collect_run(SimpleosCollector *c,
     const SimpleosCollectSpan *roots, unsigned count, void (*release)(void *))
 {
     c->freed_bytes = c->freed_blocks = c->kept_bytes = c->kept_blocks = 0;
-    c->held_written = c->held_reached = 0;
+    c->held_written = c->held_reached = c->unaligned = c->pages_read = 0;
+    c->held_from_stack = 0;
+    c->held_word = NULL;
     c->held_example_owner = NULL;
     if (!c->armed) return SIMPLEOS_COLLECT_UNARMED;
     if (!count) return SIMPLEOS_COLLECT_NO_ROOTS;
@@ -243,12 +305,9 @@ static inline SimpleosCollectStatus simpleos_collect_run(SimpleosCollector *c,
     for (SimpleosHeapBlock *b = first; b; b = simpleos_reclaim_next(h, b))
         if (simpleos_collect_is_live(b) && b->free_previous == SIMPLEOS_COLLECT_PIN)
             simpleos_collect_block(c, b);
-    while (c->work != SIMPLEOS_COLLECT_END) {
-        SimpleosHeapBlock *b = c->work;
-        c->work = b->free_previous;
-        b->free_previous = SIMPLEOS_COLLECT_END; /* reached and scanned */
-        simpleos_collect_block(c, b);
-    }
+    if (c->page_bitmap) simpleos_collect_pages(c);
+    simpleos_collect_mark(c);
+    if (c->pattern) simpleos_collect_audit(c, first);
 
     for (SimpleosHeapBlock *b = first; b;) {
         size_t span = simpleos_reclaim_span(b);
