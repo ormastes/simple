@@ -14,6 +14,7 @@ use std.common.encoding.sfnt_glyf.{sfnt_aaa_fill_path_coverage, sfnt_aaa_fill_pa
 use std.common.render_scene.executor.{effect_engine_override_code, effect_engine_override_gradient_color}
 use std.gc_async_mut.gpu.engine2d.draw_ir_box_effects_cpu.{_rrf_block, _E2D_STROKE_CONIC_W, _e2d_sf, _e2d_unit_div, _e2d_unit_quad_roots, _e2d_stroke_corner_conic, _e2d_conic_stroke, _e2d_corner_stroke_path}
 export use std.gc_async_mut.gpu.engine2d.draw_ir_box_effects_cpu.{engine2d_mix256, engine2d_backdrop_color_matrices, engine2d_backdrop_color_filter_pixels, engine2d_rrect_fill_aaa_corner_cells, engine2d_oval_fill_aaa_grid, engine2d_stroked_rrect_path, engine2d_stroked_rrect_corner_blocks}
+use std.gc_async_mut.gpu.engine2d.helpers.inset_shadow.{Engine2dInsetShadow, engine2d_inset_shadow, engine2d_inset_shadow_row}
 use std.nogc_sync_mut.sffi.host_heap.{heap_release_sole_array}
 
 val _E2D_BOX_MAX_STYLE_VALUE_BYTES: i64 = 65536
@@ -1209,6 +1210,56 @@ fn engine2d_draw_ir_render_typed_background(
         heap_release_sole_array(pixels)
     eng
 
+# One strip (padding-box px) of an inset shadow. `same_rows` says that every
+# row has the coverage of the first.
+fn _e2d_inset_strip(
+    engine: Engine2D, shadow: Engine2dInsetShadow, color: u32,
+    x: i32, y: i32, sx: i32, sy: i32, ex: i32, ey: i32, same_rows: bool
+) -> Engine2D:
+    var eng = engine
+    # Rows and columns outside the surface blend nothing.
+    val x0 = if x + sx < 0: 0 - x else: sx
+    val y0 = if y + sy < 0: 0 - y else: sy
+    val x1 = if x + ex > eng.w: eng.w - x else: ex
+    val y1 = if y + ey > eng.h: eng.h - y else: ey
+    if x1 <= x0 or y1 <= y0:
+        return eng
+    val sw = x1 - x0
+    val sh = y1 - y0
+    val alpha: i64 = ((color >> 24) & 0xFFu32) as i64
+    val rgb: i64 = (color & 0x00FFFFFFu32) as i64
+    var pixels: [u32] = [0u32; (sw as i64) * (sh as i64)]
+    var visible = false
+    var row = 0
+    # cpu-lane-loop-ok: rows of one strip of an inset shadow band
+    while row < sh:
+        val at = row * sw
+        var column = 0
+        if same_rows and row > 0:
+            while column < sw:
+                pixels[at + column] = pixels[column]
+                column = column + 1
+        else:
+            val cov = engine2d_inset_shadow_row(shadow, y0 + row, x0, x1)
+            while column < sw:
+                val a: i64 = (cov[column] * alpha + 127) / 255
+                if a > 0:
+                    val argb: i64 = (a << 24) | rgb
+                    pixels[at + column] = argb as u32
+                    visible = true
+                column = column + 1
+            unsafe(capabilities: [ffi]):
+                heap_release_sole_array(cov)
+        row = row + 1
+    if visible:
+        eng.draw_image_blend(x + x0, y + y0, sw, sh, pixels)
+    unsafe(capabilities: [ffi]):
+        heap_release_sole_array(pixels)
+    eng
+
+# Inset layers, last to first, over the background and under the border. The
+# box is the border box; `style` gives the border widths, since an inset shadow
+# lies inside the padding edge. Only the shadow band is rasterised.
 fn engine2d_draw_ir_render_typed_inset_shadows(
     engine: Engine2D,
     layers: [Engine2dDrawIrBoxShadowLayer],
@@ -1216,63 +1267,33 @@ fn engine2d_draw_ir_render_typed_inset_shadows(
     y: i32,
     width: i32,
     height: i32,
-    corners: Engine2dDrawIrCornerRadii
+    corners: Engine2dDrawIrCornerRadii,
+    style: [DrawIrStyleProp]
 ) -> Engine2D:
     var eng = engine
+    if not engine2d_draw_ir_has_inset_shadow(layers):
+        return eng
     if not engine2d_draw_ir_mask_geometry_safe(x, y, width, height):
         return eng
-    val work = (width as i64) * (height as i64)
-    val work_i32 = work as i32
+    var border: [i32] = []
+    for side in ["top", "right", "bottom", "left"]:
+        val side_w = _e2d_box_nth_int(_e2d_box_style_value(style, "border-{side}-width"), 0, 0)
+        border.push(if side_w > 0 and side_w <= _E2D_BOX_MAX_SHADOW_EXTENT: side_w as i32 else: 0)
+    val radii: [i32] = [corners.top_left, corners.top_right, corners.bottom_right, corners.bottom_left]
     var index = layers.len()
     while index > 0:
         index = index - 1
         val layer = layers[index]
         if layer.kind == "inset" and ((layer.color >> 24) & 0xFFu32) != 0u32:
-            var thickness64 = (
-                (layer.blur_radius as i64) +
-                (layer.spread_radius as i64)
-            )
-            if thickness64 < 0:
-                thickness64 = 0
-            if thickness64 > width.to_i64():
-                thickness64 = width.to_i64()
-            if thickness64 > height.to_i64():
-                thickness64 = height.to_i64()
-            if thickness64 > 0:
-                val thickness = thickness64 as i32
-                var pixels: [u32] = [0u32; work_i32]
-                var row = 0
-                while row < height:
-                    var column = 0
-                    while column < width:
-                        val left_distance = (
-                            (column as i64) - (layer.offset_x as i64))
-                        val right_distance = (
-                            (width as i64) - 1 - (column as i64) +
-                            (layer.offset_x as i64))
-                        val top_distance = (
-                            (row as i64) - (layer.offset_y as i64))
-                        val bottom_distance = (
-                            (height as i64) - 1 - (row as i64) +
-                            (layer.offset_y as i64))
-                        val edge = (
-                            (left_distance >= 0 and
-                                left_distance < thickness64) or
-                            (right_distance >= 0 and
-                                right_distance < thickness64) or
-                            (top_distance >= 0 and
-                                top_distance < thickness64) or
-                            (bottom_distance >= 0 and
-                                bottom_distance < thickness64)
-                        )
-                        if (edge and _e2d_box_inside_corners(
-                            column, row, width, height, corners)):
-                            pixels[row * width + column] = layer.color
-                        column = column + 1
-                    row = row + 1
-                eng.draw_image_blend(x, y, width, height, pixels)
-                unsafe(capabilities: [ffi]):
-                    heap_release_sole_array(pixels)
+            val s = engine2d_inset_shadow(
+                width, height, border, radii,
+                layer.offset_x, layer.offset_y, layer.blur_radius, layer.spread_radius)
+            val px = x + border[3]
+            val py = y + border[0]
+            eng = _e2d_inset_strip(eng, s, layer.color, px, py, 0, 0, s.width, s.clear_y0, false)
+            eng = _e2d_inset_strip(eng, s, layer.color, px, py, 0, s.clear_y0, s.clear_x0, s.clear_y1, true)
+            eng = _e2d_inset_strip(eng, s, layer.color, px, py, s.clear_x1, s.clear_y0, s.width, s.clear_y1, true)
+            eng = _e2d_inset_strip(eng, s, layer.color, px, py, 0, s.clear_y1, s.width, s.height, false)
     eng
 
 export Engine2dDrawIrBoxShadowLayer
