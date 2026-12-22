@@ -24,6 +24,7 @@ extern RV rt_len(RV coll);
 extern RV rt_gui_set_fb(RV addr, RV width);
 extern RV rt_gui_fill4(RV xy, RV wh, RV color, RV unused);
 extern RV rt_index_of(RV coll, RV needle);
+extern RV rt_collection_remove(RV coll, RV key);
 extern int64_t rt_slice_text_bytes(int64_t v, int64_t start, int64_t end, int64_t step);
 extern RV rt_array_new(RV capacity);
 extern signed char rt_array_push(RV arr, RV value);
@@ -505,6 +506,17 @@ static void slice_case(void)
     want("array slice past the end", (uint64_t)rt_len((RV)rt_slice_text_bytes((int64_t)a, 2, 99, 1)), 2);
     want("array slice from the end", (uint64_t)rt_index_get((RV)rt_slice_text_bytes((int64_t)a, -1, 4, 1), 0), 13 << 3);
     want("empty array slice", (uint64_t)rt_len((RV)rt_slice_text_bytes((int64_t)a, 3, 1, 1)), 0);
+    /* `items.remove(i)`; raising a window to the front goes through it */
+    want("array remove returns the element", (uint64_t)rt_collection_remove(a, 1 << 3), 11 << 3);
+    want("array remove length", (uint64_t)rt_len(a), 3);
+    want("array remove keeps the first", (uint64_t)rt_index_get(a, 0), 10 << 3);
+    want("array remove moves the next down", (uint64_t)rt_index_get(a, 1 << 3), 12 << 3);
+    want("array remove keeps the last", (uint64_t)rt_index_get(a, 2 << 3), 13 << 3);
+    RV d = rt_dict_new(4 << 3);
+    rt_index_set(d, text("a"), 1 << 3);
+    rt_index_set(d, text("b"), 2 << 3);
+    want("dict remove returns the value", (uint64_t)rt_collection_remove(d, text("a")), 1 << 3);
+    want("dict remove length", (uint64_t)rt_dict_len(d) & 0xFF, 1);
     want("text slice", (uint64_t)rt_native_eq((RV)rt_slice_text_bytes((int64_t)text("window"), 1, 4, 1), text("ind")) & 0xFF, 1);
 }
 

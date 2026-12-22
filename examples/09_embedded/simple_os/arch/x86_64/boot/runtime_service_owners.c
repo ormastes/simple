@@ -10,6 +10,7 @@
 
 extern RuntimeValue rt_boot_tcp_read_bytes(int64_t max_len);
 extern int64_t rt_net_stats(void);
+extern RuntimeValue rt_map_remove(RuntimeValue map, RuntimeValue key);
 
 static inline void service_owner_outb(uint16_t port, uint8_t value)
 {
@@ -31,11 +32,12 @@ static RuntimeArray *array_from_abi(RuntimeValue value)
     return array && array->hdr.type == HEAP_ARRAY ? array : (RuntimeArray *)0;
 }
 
+/* baremetal_runtime.h describes a tuple, with the elements at offset 16. An
+ * x86_64 array is 32 bytes, with the pointer to its elements at offset 24. */
 static RuntimeValue *array_items(RuntimeArray *array)
 {
-    return array->items
-        ? array->items
-        : (RuntimeValue *)((uint8_t *)array + sizeof(RuntimeArray));
+    RuntimeValue *items = *(RuntimeValue **)((uint8_t *)array + 24);
+    return items ? items : (RuntimeValue *)((uint8_t *)array + 32);
 }
 
 RuntimeValue rt_boot_tcp_read_bytes_for_fd(int64_t fd, int64_t max_len)
@@ -58,7 +60,7 @@ int64_t rt_net_rx_ready(void)
 RuntimeValue rt_collection_remove(RuntimeValue receiver, RuntimeValue key)
 {
     RuntimeArray *array = array_from_abi(receiver);
-    if (!array) return NIL_VALUE;
+    if (!array) return rt_map_remove(receiver, key); /* nil unless a dict */
     int64_t index = IS_INT(key) ? DECODE_INT(key) : (int64_t)key;
     if (index < 0 || (uint64_t)index >= array->len) return NIL_VALUE;
 

@@ -19,6 +19,7 @@ that returns 0. Nothing is reported, and the paint path then uses a wrong value.
 | `rt_value_to_string` | an f64 printed as its raw bits: `"{20.75}"` gave `4626533823448875010` |
 | `rt_to_int_dynamic`, `rt_native_eq` and others | took a small raw integer that ends in binary 001 for a pointer and read low memory |
 | `rt_slice_text_bytes` | native code sends `array.slice(a, b)` here too; every array slice came back broken |
+| `rt_collection_remove` | took the array payload at offset 16; `items.remove(i)` returned an address and destroyed the array, so raising a window lost the window list; dicts were ignored |
 
 The slice fault also hid in the material check. The visible part of the material
 list is cut with `slice`, so its SHA-256 was that of empty text (`e3b0c442...`)
@@ -46,5 +47,9 @@ boot runtime on a Linux host. Each case was red before its fix.
   The desktop kernel does not refer to it.
 - `{x:.2f}` on a float prints zeros (`rt_value_format_string`). The desktop
   kernel does not refer to it.
+- `baremetal_runtime.h` declares `RuntimeArray` with the elements at offset 16.
+  That is a tuple; an x86_64 array has a pointer at offset 24. `primitives.c`
+  still reads arrays that way in `array_get`, `array_set`, `sort_values` and one
+  byte copy. The desktop kernel does not call them.
 - `DECODE_INT` shifts in zeros, so negative numbers decode wrongly wherever it is
   used for a signed value. The arm64 runtime has the same macro.
