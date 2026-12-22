@@ -35,8 +35,9 @@ function handleFormValueEvent(event) {
     sendInput(commonInputEnvelope('input', { target_id: el.id, value: el.value }));
 }
 
-// Left/Right (around the ends), Home and End select the next tab of a tab list
-// and take the focus along. Only the selected tab is a Tab stop.
+// WAI-ARIA tabs pattern: Left/Right (around the ends), Home and End select the
+// next tab that is not disabled and take the focus along. Only the selected tab
+// is a Tab stop; the renderer marks it (html_tab_attrs in html_widgets.spl).
 function moveInTabList(event) {
     if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) {
         return false;
@@ -47,19 +48,22 @@ function moveInTabList(event) {
         return false;
     }
     const tabs = Array.from(list.querySelectorAll('[role="tab"]')).filter(t => t.closest('[role="tablist"]') === list);
-    const to = {
-        ArrowLeft: (tabs.indexOf(tab) - 1 + tabs.length) % tabs.length,
-        ArrowRight: (tabs.indexOf(tab) + 1) % tabs.length,
-        Home: 0,
-        End: tabs.length - 1
+    const at = tabs.indexOf(tab);
+    // The tabs in the order in which the key looks at them.
+    const order = {
+        ArrowLeft: () => [...tabs.slice(0, at).reverse(), ...tabs.slice(at + 1).reverse()],
+        ArrowRight: () => [...tabs.slice(at + 1), ...tabs.slice(0, at)],
+        Home: () => tabs,
+        End: () => [...tabs].reverse()
     }[event.key];
-    if (to === undefined) {
+    if (!order) {
         return false;
     }
     event.preventDefault();
-    if (tabs[to] !== tab) {
-        tabs[to].focus();
-        tabs[to].click();
+    const next = order().find(t => t.getAttribute('aria-disabled') !== 'true');
+    if (next && next !== tab) {
+        next.focus();
+        next.click();
     }
     return true;
 }
@@ -87,6 +91,9 @@ function registerPreloadListeners(doc) {
 
     doc.addEventListener('click', event => {
         const target = event.target;
+        if (target && target.closest && target.closest('[role="tab"][aria-disabled="true"]')) {
+            return;
+        }
         const action = target && target.closest
             ? target.closest('[data-action]')
             : null;

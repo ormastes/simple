@@ -224,6 +224,21 @@ if (APP) {
     });
   }
 
+  test('the arrow keys and a click pass over a tab that the page disables', async () => {
+    const entry = path.join(scratch, 'disabled_tab.ui.sdn');
+    const tab = (i, label, off) => `        ${i}:\n            label: "${label}"\n${off ? '            disabled: true\n' : ''}`;
+    fs.writeFileSync(entry, `app:\n    title: "Tabs"\nlayout:\n    type: tabs\n    id: tl\n    active_index: "0"\n    children:\n${tab(0, 'One')}${tab(1, 'Two', true)}${tab(2, 'Three')}`);
+    await withApp(APP, entry, async a => {
+      const look = () => a.js(`[...document.querySelectorAll('#tl [role="tab"]')].map(e => e.getAttribute('aria-selected') + ' ' + e.getAttribute('aria-disabled') + (e === document.activeElement ? ' focus' : ''))`);
+      assert.deepStrictEqual(await look(), ['true null', 'false true', 'false null']);
+      await a.js(`document.querySelectorAll('#tl [role="tab"]')[1].click(); document.querySelector('#tl [role="tab"]').focus()`);
+      await sleep(400);
+      assert.deepStrictEqual(await look(), ['true null focus', 'false true', 'false null'], 'a click on the disabled tab');
+      for (const type of ['rawKeyDown', 'keyUp']) await a.cdp('Input.dispatchKeyEvent', { type, key: 'ArrowRight', code: 'ArrowRight', windowsVirtualKeyCode: 39 });
+      await until('ArrowRight goes to the third tab', 4000, async () => (await look())[2] === 'true null focus');
+    });
+  });
+
   test('a click selects a workspace tab, a segment, a pill and a rail icon', async () => {
     for (const [name, id, active] of [['shell', 'ws_tabs', 'active'], ['shell', 'util_rail', 'active'], ['shell', 'sel_pill', 'active'], ['controls', 'view_seg', 'segment-active']]) {
       await withApp(APP, page(name, 'liquid_dark'), async a => {

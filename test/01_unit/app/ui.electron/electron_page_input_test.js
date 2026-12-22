@@ -186,4 +186,45 @@ test('composition inside an MDI window is protected too', async p => {
   assert.deepStrictEqual(await p.call(state), { value: '한', caret: 1, active: true, ends: 1 });
 });
 
+// The keyboard in a tab list, WAI-ARIA tabs pattern. electron_app_run_test.js does the same with the real program.
+const KEY = { ArrowLeft: 37, ArrowRight: 39, Home: 36, End: 35, Tab: 9 };
+const press = async (p, k) => { for (const type of ['rawKeyDown', 'keyUp']) await p.cdp('Input.dispatchKeyEvent', { type, key: k, code: k, windowsVirtualKeyCode: KEY[k] }); };
+const tabList = (selected, disabled) => `<div id="tl" role="tablist">${[0, 1, 2, 3, 4].map(i =>
+  `<span id="t${i}" role="tab" aria-selected="${i === selected}" tabindex="${i === selected ? 0 : -1}"${disabled.includes(i) ? ' aria-disabled="true"' : ''} data-action="tab_tl_${i}">T${i}</span>`).join('')}</div>`;
+const actions = p => p.sent().filter(e => e.event_type === 'action').map(e => e.value);
+
+test('arrow keys, Home and End skip disabled tabs and go around the ends', async p => {
+  await p.render(tabList(1, [0, 2, 4]));
+  await p.js(`document.getElementById('t1').focus()`);
+  for (const [k, to] of [['ArrowRight', 3], ['ArrowRight', 1], ['ArrowLeft', 3], ['ArrowLeft', 1], ['End', 3], ['Home', 1]]) {
+    const before = actions(p).length;
+    await press(p, k);
+    await settle(p);
+    assert.strictEqual(await p.js('document.activeElement.id'), `t${to}`, k);
+    assert.deepStrictEqual(actions(p).slice(before), [`tab_tl_${to}`], k);
+    await p.render(tabList(to, [0, 2, 4]));
+  }
+});
+
+test('from a selected tab that is disabled the arrow keys go to its neighbours', async p => {
+  for (const [k, to] of [['ArrowRight', 3], ['ArrowLeft', 1]]) {
+    await p.render(tabList(2, [2]));
+    await p.js(`document.getElementById('t2').focus()`);
+    await press(p, k);
+    await settle(p);
+    assert.strictEqual(await p.js('document.activeElement.id'), `t${to}`, k);
+  }
+});
+
+test('the arrow keys stay where they are when no other tab is enabled, and a click on a disabled tab sends nothing', async p => {
+  await p.render(tabList(1, [0, 2, 3, 4]));
+  await p.js(`document.getElementById('t1').focus()`);
+  const before = actions(p).length;
+  for (const k of ['ArrowRight', 'ArrowLeft', 'Home', 'End']) await press(p, k);
+  await p.js(`document.getElementById('t3').click()`);
+  await settle(p);
+  assert.strictEqual(await p.js('document.activeElement.id'), 't1');
+  assert.deepStrictEqual(actions(p).slice(before), []);
+});
+
 run(__filename, tests);
