@@ -1053,9 +1053,10 @@ Set `admitted_tool_dir` to the verified runtime bundle's `bin` directory or the 
   mkdir "$sample_root"
   /usr/bin/time --version >"$sample_root/time-version.txt"
   grep -q 'GNU Time' "$sample_root/time-version.txt"
-  sha256sum /usr/bin/time \
+  set -- \
     doc/07_guide/quick_reference/syntax_quick_reference.md \
-    doc/07_guide/language/syntax.md doc/07_guide/language/type_system.md \
+    doc/07_guide/language/syntax.md doc/07_guide/language/type_system.md
+  sha256sum /usr/bin/time "$@" \
     config/traceability/language-reference-examples.sdn >"$sample_root/input-sha256.txt"
   printf '%s\n' "$host_label" >"$sample_root/host.txt"
   uname -srm >>"$sample_root/host.txt"
@@ -1075,12 +1076,47 @@ Set `admitted_tool_dir` to the verified runtime bundle's `bin` directory or the 
     NR == 2 && /^peak_rss_kib: [0-9]+$/ && $2 > 0 { peak = 1 }
     END { exit !(NR == 2 && wall && peak) }
   ' "$sample_root/lane-time.sdn"
+
+  {
+    printf '%s\n' 'extractions |path, input_bytes, fences_per_call, register_calls, execute_calls, register_ns, execute_ns|'
+    for page do
+      name=${page##*/}
+      bytes=$(wc -c <"$page")
+      awk -F ', ' -v page="$page" -v bytes="$bytes" '
+        /^sdoctest_extract:/ {
+          sub(/\r$/, "")
+          register = ($1 == "sdoctest_extract: [\"register\"")
+          execute = ($1 == "sdoctest_extract: [\"execute\"")
+          if (NF != 5 || (!register && !execute) || $2 !~ /^[0-9]+$/ ||
+              $2 + 0 != bytes + 0 || $3 !~ /^[1-9][0-9]*$/ ||
+              $4 !~ /^[0-9]+$/ || $5 != "\"" page "\"]" ||
+              (records && $3 != fences)) {
+            rejected = 1
+            next
+          }
+          fences = $3
+          records++
+          if (register) { registrations++; registration_ns += $4 }
+          else { executions++; execution_ns += $4 }
+        }
+        END {
+          if (rejected || !records) {
+            print "missing or invalid extraction records for " page > "/dev/stderr"
+            exit 1
+          }
+          printf "  \"%s\", %d, %d, %d, %d, %.0f, %.0f\n", page, bytes, fences,
+                 registrations, executions, registration_ns, execution_ns
+        }
+      ' "$sample_root/receipts/md-${name%.md}.log"
+    done
+  } >"$sample_root/extractions.sdn.pending"
+  mv "$sample_root/extractions.sdn.pending" "$sample_root/extractions.sdn"
 )
 ```
 
 Keep the three per-page logs and SDN receipts, `md-language-reference-summary.sdn`, and the admission record with the timing files. Compare successful lanes with matching page and inventory hashes and identical executed IDs. GNU Time reports elapsed wall seconds and maximum resident set in KiB for the measured command. This whole-lane measurement includes resolver validation and receipt work. It does not sum concurrent process memory or give per-page elapsed times.
 
-Each per-page log contains `sdoctest_extract` records with path, phase, logical input bytes, fence count, and monotonic extraction time in nanoseconds. Count actual `register` and `execute` events for the page and compare their durations. A `list` event belongs to the separate listing route. Logical input bytes describe file size. Use the separate trace observer run for file-open or subprocess counts, and keep tracing outside the timed run. Measure the qualified baseline before changing extraction behavior.
+Keep `extractions.sdn` with the raw logs. The post-run check requires at least one valid extraction record per page and counts every `register` and `execute` event, including repeated events with identical values. Either phase can supply the only extraction after a change. A successful test verdict can coexist with missing profile records and does not establish a measurement by itself. The report's logical input bytes are the file size, and the fence count includes blocks before ignore filtering. Extraction times use the runner's monotonic clock and exclude later test execution. A `list` event belongs to the separate listing route. Use the separate trace observer run for file-open or subprocess counts, and keep tracing outside the timed run. Measure the qualified baseline before changing extraction behavior.
 
 ### Loader alias fixture on Windows
 
