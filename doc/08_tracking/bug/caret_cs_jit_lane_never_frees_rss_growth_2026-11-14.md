@@ -924,3 +924,13 @@ Honest boundaries (remain open):
   - `test/01_unit/compiler/50.mir/rc_stage3_codepoints_and_style_temp_free_spec.spl`: `5/5 PASS`
   - `test/01_unit/compiler/50.mir/returned_struct_arg_temp_free_spec.spl`, `rc_stage3_user_array_explicit_free_spec.spl`, `rc_stage3_fresh_and_borrowing_text_spec.spl`, `named_literal_arg_temp_free_spec.spl`: all PASS.
 - **Status:** Remains `open` honestly: merged in PR `#19464` (`f44a9429e0d`, head `2b8911c1b6d`, Neon `APPROVE_FOR_LAND`); returned-accumulator `var` strings (`style_to_ansi` `var result`, `_cs_fit_impl`) are intentionally untouched without a full alias proof, and native `cs_main` RSS re-measurement requires a Stage-2 compiler rebuild containing these `.spl` MIR fixes.
+
+### 2026-12-22: Stage-3 returned `var` string accumulator `Ret` sharing (`SIMPLE_NATIVE_TEXT_RC=3`)
+
+- **Change (`src/compiler/50.mir/array_move/rc_retain_v1.spl`, levels 0–2 unchanged):**
+  - Added private `rcs_fresh_only_ret_strings` and `rcs_freed_after_last_def_in_block` helpers (no public API change).
+  - At `Ret(r)` (`level >= 3`), when `r` is explicitly freed on overwrite (`freed.contains(r)`), not moved/counted/arg, non-array, whose entire definition and alias closure originates only from `Const(Str/Zero)` or proven-fresh string births (`RCS_FRESH_FNS`, `rt_strcat_tagged`, `rt_string_new`, `rt_array_join_any`, `rt_char_from_code`, `rt_interp_cstr`) with zero escaping uses and no post-def free in the returning block, emit `rt_rc_share_fresh_value(r)` instead of the no-op `rt_rc_retain_value(r)`.
+- **Verification (Rust seed interpreter):**
+  - New `test/01_unit/compiler/50.mir/rc_stage3_returned_var_accum_spec.spl`: **8/8 PASS** (simple overwrite, `_cs_fit_impl`-shaped loop, multi-branch const/concat, plus param-fed, user-call-fed, `StoreGlobal`-escaping, freed-after-last-def, and `level == 2` negatives).
+  - Sibling specs: `rc_stage3_codepoints_and_style_temp_free_spec.spl` **5/5**, `rc_stage3_user_array_explicit_free_spec.spl` **4/4**, `rc_stage3_fresh_and_borrowing_text_spec.spl` **5/5**, `named_literal_arg_temp_free_spec.spl` **2/2**, `returned_struct_arg_temp_free_spec.spl` **16/16 PASS**.
+- Status stays **`open`** honestly pending a rebuilt Stage-2/3/4 binary and `cs_main` RSS re-measurement.
