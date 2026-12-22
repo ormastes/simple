@@ -134,12 +134,24 @@ classify_log() {
 
     # The per-file verdict line must also be present and agree: a Results: line
     # on its own does not say WHICH file was executed.
-    _cl_verdict=$(printf '%s\n' "$_cl_clean" | grep -F "SPEC FILE VERDICT: $_cl_spec" | tail -n 1)
+    _cl_prefix="SPEC FILE VERDICT: $_cl_spec"
+    _cl_verdict=$(printf '%s\n' "$_cl_clean" | VERDICT_PREFIX="$_cl_prefix" awk '
+        BEGIN { prefix = ENVIRON["VERDICT_PREFIX"] }
+        $0 == prefix || index($0, prefix " outcome=") == 1 ||
+            index($0, prefix " declared>=") == 1 { last = $0 }
+        END { if (last != "") print last }')
     if [ -z "$_cl_verdict" ]; then
         echo "INCONCLUSIVE 0 0 0 0"
         return
     fi
-    _cl_outcome=$(printf '%s\n' "$_cl_verdict" | sed -n 's/.*outcome=\([A-Za-z]*\).*/\1/p')
+    _cl_fields=${_cl_verdict#"$_cl_prefix"}
+    _cl_outcome=""
+    case "$_cl_fields" in
+        " outcome="*)
+            _cl_outcome=${_cl_fields#" outcome="}
+            _cl_outcome=${_cl_outcome%%[[:space:]]*}
+            ;;
+    esac
 
     if [ "$_cl_failed" != "0" ] || [ "$_cl_outcome" != "OK" ]; then
         echo "FAILED $_cl_total $_cl_passed $_cl_failed $_cl_skipped"
@@ -151,6 +163,37 @@ classify_log() {
         return
     fi
     echo "OK $_cl_total $_cl_passed $_cl_failed $_cl_skipped"
+}
+
+record_spec_log() {
+    _ro_spec=$1
+    _ro_log=$2
+    set -- $(classify_log "$_ro_log" "$_ro_spec")
+    _ro_status=$1; _ro_total=$2; _ro_passed=$3; _ro_failed=$4; _ro_skipped=$5
+    N_SPECS=$((N_SPECS + 1))
+    case "$_ro_status" in
+        OK)
+            N_EXAMPLES=$((N_EXAMPLES + _ro_total))
+            N_SKIPPED_EXAMPLES=$((N_SKIPPED_EXAMPLES + _ro_skipped))
+            echo "    OK — $_ro_total example(s), $_ro_passed passed, $_ro_skipped skipped"
+            ;;
+        FAILED)
+            N_EXAMPLES=$((N_EXAMPLES + _ro_total))
+            N_FAILED=$((N_FAILED + _ro_failed))
+            FAILING="$FAILING $_ro_spec"
+            echo "    FAILED — spec verdict rejected, $_ro_failed of $_ro_total example(s) failed  (log: $_ro_log)"
+            ;;
+        *)
+            # INCONCLUSIVE is never a pass.
+            N_FAILED=$((N_FAILED + 1))
+            FAILING="$FAILING $_ro_spec(inconclusive)"
+            echo "    INCONCLUSIVE — no usable Results:/verdict line  (log: $_ro_log)"
+            ;;
+    esac
+}
+
+acceptance_has_failure() {
+    [ "$N_FAILED" -ne 0 ] || [ -n "$FAILING" ]
 }
 
 # --- selftest ---------------------------------------------------------------
@@ -273,6 +316,41 @@ warning[RAW-RT-001]: more noise
 SPEC FILE VERDICT: $SP outcome=OK declared>=1 executed=1 passed=1 failed=0 skipped=0 dropped=0
 Results: 1 total, 1 passed, 0 failed, 0 skipped"
 
+    _st_case "a green path sharing the requested prefix is INCONCLUSIVE" INCONCLUSIVE "$SP" \
+"SPEC FILE VERDICT: $SP.other outcome=OK declared>=1 executed=1 passed=1 failed=0 skipped=0 dropped=0
+Results: 1 total, 1 passed, 0 failed, 0 skipped"
+
+    _st_case "a whitespace-prefixed lookalike path is INCONCLUSIVE" INCONCLUSIVE "$SP" \
+"SPEC FILE VERDICT: $SP extra_spec.spl outcome=OK declared>=1 executed=1 passed=1 failed=0 skipped=0 dropped=0
+Results: 1 total, 1 passed, 0 failed, 0 skipped"
+
+    _st_case "an outcome token must equal OK" FAILED "$SP" \
+"SPEC FILE VERDICT: $SP outcome=OK_suffix declared>=1 executed=1 passed=1 failed=0 skipped=0 dropped=0
+Results: 1 total, 1 passed, 0 failed, 0 skipped"
+
+    _st_case "a later daemon-death record supersedes an earlier OK" FAILED "$SP" \
+"SPEC FILE VERDICT: $SP outcome=OK declared>=1 executed=1 passed=1 failed=0 skipped=0 dropped=0
+SPEC FILE VERDICT: $SP declared>=1 executed=0 passed=0 failed=0 dropped=1 timeout=0 inconclusive=1 reason=daemon-died
+Results: 1 total, 1 passed, 0 failed, 0 skipped"
+
+    _st_case "a later lookalike verdict cannot override the requested failure" FAILED "$SP" \
+"SPEC FILE VERDICT: $SP outcome=ERROR declared>=1 executed=1 passed=0 failed=1 skipped=0 dropped=0
+SPEC FILE VERDICT: $SP.other outcome=OK declared>=1 executed=1 passed=1 failed=0 skipped=0 dropped=0
+Results: 1 total, 1 passed, 0 failed, 0 skipped"
+
+    if (
+        N_SPECS=0 N_EXAMPLES=0 N_SKIPPED_EXAMPLES=0 N_FAILED=0 FAILING=""
+        printf '%s\n' "SPEC FILE VERDICT: $SP outcome=ERROR executed=2 passed=2 failed=0" \
+            "Results: 2 total, 2 passed, 0 failed, 0 skipped" > "$ST_TMP/log.txt"
+        record_spec_log "$SP" "$ST_TMP/log.txt" >/dev/null
+        [ "$N_SPECS" -eq 1 ] && [ "$N_EXAMPLES" -eq 2 ] && [ "$N_FAILED" -eq 0 ] &&
+            [ "$FAILING" = " $SP" ] && acceptance_has_failure
+    ); then
+        _st_ok "a failed file verdict blocks aggregate PASS with zero failed examples"
+    else
+        _st_ko "aggregate PASS masked a failed file verdict"
+    fi
+
     rm -rf "$ST_TMP"
     if [ "$ST_FAIL" -eq 0 ]; then
         echo "caret-acceptance selftest: PASS — $ST_PASS fixture(s)"
@@ -342,28 +420,7 @@ run_one() {
         > "$_ro_log" 2>&1
     # The exit code is deliberately NOT read: it has been measured lying in both
     # directions. Classification comes from the log's authoritative lines only.
-    set -- $(classify_log "$_ro_log" "$_ro_spec")
-    _ro_status=$1; _ro_total=$2; _ro_passed=$3; _ro_failed=$4; _ro_skipped=$5
-    N_SPECS=$((N_SPECS + 1))
-    case "$_ro_status" in
-        OK)
-            N_EXAMPLES=$((N_EXAMPLES + _ro_total))
-            N_SKIPPED_EXAMPLES=$((N_SKIPPED_EXAMPLES + _ro_skipped))
-            echo "    OK — $_ro_total example(s), $_ro_passed passed, $_ro_skipped skipped"
-            ;;
-        FAILED)
-            N_EXAMPLES=$((N_EXAMPLES + _ro_total))
-            N_FAILED=$((N_FAILED + _ro_failed))
-            FAILING="$FAILING $_ro_spec"
-            echo "    FAILED — $_ro_failed of $_ro_total example(s) failed  (log: $_ro_log)"
-            ;;
-        *)
-            # INCONCLUSIVE is never a pass.
-            N_FAILED=$((N_FAILED + 1))
-            FAILING="$FAILING $_ro_spec(inconclusive)"
-            echo "    INCONCLUSIVE — no usable Results:/verdict line  (log: $_ro_log)"
-            ;;
-    esac
+    record_spec_log "$_ro_spec" "$_ro_log"
 }
 
 echo "caret acceptance gate — binary $IDENT_BEFORE"
@@ -412,7 +469,7 @@ SKIP_NOTE=""
 [ -n "$SKIPS" ] && SKIP_NOTE=", skipped:$SKIPS"
 [ "$N_SKIPPED_EXAMPLES" -gt 0 ] && SKIP_NOTE="$SKIP_NOTE, $N_SKIPPED_EXAMPLES example(s) pending/BLOCKED"
 
-if [ "$N_FAILED" -ne 0 ]; then
+if acceptance_has_failure; then
     echo "FAIL — $N_SPECS spec(s), $N_EXAMPLES example(s), $N_FAILED failed (binary $BIN_SHA12)$SKIP_NOTE; failing:$FAILING"
     exit 1
 fi
