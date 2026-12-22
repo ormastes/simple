@@ -43,6 +43,19 @@ Use the exact deferred order in
 `doc/03_plan/sys_test/secure_pure_simple_servers.md`; historical seed-banner
 runs, hand-authored mirrors, and static fixtures are not substitutes.
 
+## Building an application on the async server (2026-12-23)
+
+`ormastes/simple-erp` (`src/server/`) runs natively on `std.http_server` with
+`PureDatabase`; copy its shape.
+
+- `HttpServer` with one worker, a handler in `HandlerRegistry`, loopback only,
+  TLS in a proxy. The server's own TLS listener does not work.
+- Native code never frees memory: scope read-only requests and exit at an RSS
+  limit. See `doc/08_tracking/bug/native_http_server_never_frees_memory_2026-12-23.md`.
+- Do not put an Option narrowed by `.?` in a tuple; native code keeps the
+  Option. See `native_narrowed_option_in_tuple_2026-12-23.md`.
+- Two processes can bind the same port (SO_REUSEPORT): probe it before serving.
+
 ## Update Rule
 
 Update this lane expert, guide, plan, manual, and `.spipe` state whenever a
