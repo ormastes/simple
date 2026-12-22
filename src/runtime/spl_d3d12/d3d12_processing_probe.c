@@ -70,8 +70,8 @@ int main(int argc, char **argv) {
     uint32_t width, height, stride, rx, ry, rw, rh, pixel_val;
     size_t dxil_len = 0;
     uint8_t *dxil_bytes = NULL;
-    int64_t dbg_ok, dev = 0, id = 0, cs = 0, uav_buf = 0, fence = 0, ts_q = 0, sub = 0;
-    int64_t dbg_errs = -1, fence_wait = -1, sub_wait = -1, sub_retire = -1;
+    int64_t dbg_ok, dev = 0, id = 0, cs = 0, uav_buf = 0, ts_q = 0, sub = 0;
+    int64_t dbg_errs = -1, sub_wait = -1, sub_retire = -1;
     int64_t ts_info[4] = {0, 0, 0, 0};
     int64_t ts_ns = 0;
     char adapter_name[256];
@@ -144,12 +144,18 @@ int main(int argc, char **argv) {
 
     rb_pixels = (uint32_t *)malloc(raw_bytes);
     if (!rb_pixels) goto cleanup;
-    memset(rb_pixels, 0x55, raw_bytes);
+    if (stride > width) {
+        /* The shader writes the canvas, leaving row padding untouched. */
+        memset(rb_pixels, 0, raw_bytes);
+        if (spl_d3d12_upload_buffer(dev, uav_buf, (int64_t)(uintptr_t)rb_pixels, (int64_t)raw_bytes) != 1) {
+            fprintf(stderr, "D3D12_PROCESSING_PROBE status=fail reason=initialize-padding-failed\n");
+            goto cleanup;
+        }
+    }
 
-    fence = spl_d3d12_create_fence(dev);
     ts_q = spl_d3d12_create_timestamp_query(dev);
-    if (fence <= 0 || ts_q <= 0) {
-        fprintf(stderr, "D3D12_PROCESSING_PROBE status=fail reason=fence-or-ts-create-failed\n");
+    if (ts_q <= 0) {
+        fprintf(stderr, "D3D12_PROCESSING_PROBE status=fail reason=ts-create-failed\n");
         goto cleanup;
     }
 
@@ -164,24 +170,30 @@ int main(int argc, char **argv) {
 
     gx = (width + 15u) / 16u;
     gy = (height + 15u) / 16u;
-    if (spl_d3d12_begin_timestamp_query(ts_q) != 1 ||
-        spl_d3d12_dispatch_uav_cbv(dev, cs, uav_buf, (int64_t)(uintptr_t)&cbuf, sizeof(cbuf), gx, gy, 1) != 1 ||
-        spl_d3d12_end_timestamp_query(ts_q) != 1) {
+    if (spl_d3d12_begin_timestamp_query(ts_q) != 1) {
+        fprintf(stderr, "D3D12_PROCESSING_PROBE status=fail reason=ts-begin-failed\n");
+        goto cleanup;
+    }
+    sub = spl_d3d12_submit_compute_uav_cbv(dev, cs, uav_buf, (int64_t)(uintptr_t)&cbuf, sizeof(cbuf), gx, gy, 1);
+    if (sub <= 0) {
         char err[512];
         spl_d3d12_last_error_into((int64_t)(uintptr_t)err, sizeof(err));
         fprintf(stderr, "D3D12_PROCESSING_PROBE status=fail reason=compute-dispatch-failed detail=%s\n", err);
         goto cleanup;
     }
 
-    ts_ns = spl_d3d12_resolve_timestamp_ns(ts_q, (int64_t)(uintptr_t)ts_info);
-    sub = spl_d3d12_submit_batch(dev);
-    fence_wait = spl_d3d12_wait_fence(fence, 5000);
     sub_wait = spl_d3d12_wait_submission(sub);
-    sub_retire = spl_d3d12_retire_submission(sub);
-    if (fence_wait != 1 || sub_wait != SPL_D3D12_SUBMISSION_COMPLETED || sub_retire != SPL_D3D12_SUBMISSION_RETIRED) {
-        fprintf(stderr, "D3D12_PROCESSING_PROBE status=fail reason=fence-completion-failed\n");
+    if (sub_wait != SPL_D3D12_SUBMISSION_COMPLETED) {
+        fprintf(stderr, "D3D12_PROCESSING_PROBE status=fail reason=compute-completion-unproven submission_id=%lld submission_phase=%lld\n",
+                (long long)sub, (long long)sub_wait);
         goto cleanup;
     }
+    sub_retire = spl_d3d12_retire_submission(sub);
+    if (sub_retire != SPL_D3D12_SUBMISSION_RETIRED || spl_d3d12_end_timestamp_query(ts_q) != 1) {
+        fprintf(stderr, "D3D12_PROCESSING_PROBE status=fail reason=compute-retire-or-ts-end-failed\n");
+        goto cleanup;
+    }
+    ts_ns = spl_d3d12_resolve_timestamp_ns(ts_q, (int64_t)(uintptr_t)ts_info);
 
     if (spl_d3d12_download_buffer(dev, uav_buf, (int64_t)(uintptr_t)rb_pixels, (int64_t)raw_bytes) != 1) {
         fprintf(stderr, "D3D12_PROCESSING_PROBE status=fail reason=readback-download-failed\n");
@@ -207,17 +219,17 @@ int main(int argc, char **argv) {
         goto cleanup;
     }
 
-    printf("D3D12_PROCESSING_PROBE status=pass adapter_name=%s adapter_identity=%lld debug_layer=%lld debug_errors=%lld queue_type=DIRECT fence_completed=%lld submission_id=%lld submission_phase=%lld ts_freq_hz=%lld ts_elapsed_ns=%lld width=%u height=%u stride=%u format=R8G8B8A8_UINT readback_source=device_readback_heap raw_bytes=%zu\n",
+    printf("D3D12_PROCESSING_PROBE status=pass adapter_name=%s adapter_identity=%lld debug_layer=%lld debug_errors=%lld queue_type=DIRECT fence_completed=1 submission_kind=retained_compute submission_id=%lld submission_phase=%lld ts_freq_hz=%lld ts_elapsed_ns=%lld width=%u height=%u stride=%u format=R8G8B8A8_UINT readback_source=device_readback_heap raw_bytes=%zu\n",
            adapter_name, (long long)id, (long long)dbg_ok, (long long)dbg_errs,
-           (long long)fence_wait, (long long)sub, (long long)sub_retire,
+           (long long)sub, (long long)sub_retire,
            (long long)ts_info[2], (long long)ts_ns,
            (unsigned)width, (unsigned)height, (unsigned)stride, raw_bytes);
     rc = 0;
 
 cleanup:
     if (rb_pixels) free(rb_pixels);
+    if (sub > 0 && sub_retire != SPL_D3D12_SUBMISSION_RETIRED) spl_d3d12_retire_submission(sub);
     if (ts_q > 0) spl_d3d12_destroy_timestamp_query(ts_q);
-    if (fence > 0) spl_d3d12_destroy_fence(fence);
     if (uav_buf > 0) spl_d3d12_free_buffer(uav_buf);
     if (cs > 0) spl_d3d12_destroy_cs(cs);
     if (dev > 0) spl_d3d12_destroy_device(dev);
