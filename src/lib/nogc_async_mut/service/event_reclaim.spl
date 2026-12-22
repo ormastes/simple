@@ -1,0 +1,279 @@
+#![allow(primitive_api)] # event, byte and millisecond counters of the memory scope, and its success flags
+# Event-scoped memory reclaim for long-running native servers.
+#
+# INTERIM. Native code does not free a dropped array, text, dict, object or
+# closure, so a server that allocates per event grows with traffic. Until the
+# compiler inserts drops for uniquely owned values (see
+# doc/05_design/runtime/memory_analysis/event_scope_reclaim.md, "Language-level fix"), a server
+# loop brackets each event with event_begin / event_end:
+#
+#   - everything allocated during the event is freed at event_end;
+#   - except what is reachable from ONE root object the loop names (the pump).
+#     event_end keeps that by itself: there is no per-value "promote" call for a
+#     service to forget. A value the root does not reach is freed.
+#
+# This is one trace from one explicit root at one program point. It is not a
+# general collector and must not grow into one: no other module may call the
+# transient scope runtime for server state, and services never see rt_*.
+#
+# What the caller must guarantee (checked by
+# scripts/check/check-event-scope-module-state.shs and by native specs run with
+# MALLOC_PERTURB_):
+#   1. The root is a class object that holds the EventReclaim in a field,
+#      directly or through other objects, and everything that must outlive the
+#      event hangs off it. Module-level `var`s, lazily filled module caches and
+#      values handed to another thread are NOT reachable from it.
+#   2. Nothing allocated in the event is returned past event_end: the bracketed
+#      function returns an i64. Error detail goes into a field of the root.
+#   3. event_begin and event_end are the first and last statement of one
+#      wrapper function, so an early return cannot skip event_end.
+#   4. Nothing called inside the event ends or replaces the scope.
+#
+# What it does not fix: a root-reachable value that is REPLACED (field = new
+# value, queue = queue[1:]) leaves the old one allocated for the life of the
+# process. Mutate long-lived containers in place (ByteFifo, push/pop/index) and
+# reuse per-connection objects. EventReclaim measures what still accumulates.
+#
+# When a rule is broken, memory that is still in use may already be free. The
+# module then STOPS THE PROCESS (panic, exit 1) rather than let a server go on
+# with wrong data:
+#   - rule 1, wrong root: the first event of a meter runs without a scope, and
+#     its event_end proves in a scope of its own that the root reaches the
+#     meter (a 4 KB marker stored in the meter must survive that scope). An
+#     int, a text, a closure or an object that does not hold the meter fails
+#     the proof. The type system cannot express "class that holds the meter"
+#     on rc.78, hence the run-time proof. Passing a different root later is
+#     not detected.
+#   - rule 4: event_begin records the scope's identity; event_end and
+#     event_checkpoint stop when the open scope is not that one.
+# Not detected at the moment it happens: rule 2, rule 1's module-level state
+# (the guard script), and a rule-4 violation between the foreign end and the
+# next event_end.
+#
+# What only leaks, and makes healthy() false: a scope that cannot be opened
+# (held by another thread or already open: `unscoped`), a skipped event_end
+# (the next events are unscoped; the scope is also open longer than
+# `max_open_ms`), a pause/keep/end that fails (`poisoned`), the budget.
+#
+# A runtime without a working scope (a stub that returns false, or one where
+# every call "succeeds" without freeing) must not pass for a reclaiming one.
+# EventReclaim.new therefore measures one scope: memory allocated in it must
+# be gone after its end. If not, `functional` is false, events run unscoped
+# and healthy() is false, so a service can refuse to run long-lived.
+#
+# The same holds when the environment sets SIMPLE_TRANSIENT_PTRMAP=enforce
+# (or 1): the keep walk would then skip words declared as scalars, which may
+# hold a live allocation. `functional` is false and nothing is ever freed.
+#
+# Threads: the runtime has ONE scope per process. While another thread holds
+# it, event_begin fails here and the event leaks (counted in `unscoped`).
+# Run at most one event loop per process; worker threads get no reclaim.
+
+use std.nogc_async_mut.sffi.transient.{transient_scope_begin, transient_scope_pause, transient_scope_end, transient_promote, transient_array_scope_state_v1, transient_array_scope_identity_v1}
+use std.nogc_sync_mut.sffi.host_heap.{heap_aux_live_bytes, heap_registry_count}
+use std.nogc_sync_mut.time_prim.{time_now_monotonic_ms}
+use std.sffi.system_env_core.{env_get_nilable}
+
+pub class EventReclaim:
+    budget_bytes: i64
+    base_bytes: i64
+    base_objects: i64
+    scope_base_bytes: i64
+    events: i64
+    unscoped: i64
+    poisoned: bool
+    functional: bool
+    # Identity of the scope event_begin opened; 0 when none is open.
+    scope_id: i64
+    opened_ms: i64
+    # A scope open longer than this makes healthy() false.
+    max_open_ms: i64
+    root_proven: bool
+    marker: [u8]
+
+    # budget_bytes <= 0 disables the budget. Call it outside any scope.
+    static fn new(budget_bytes: i64) -> EventReclaim:
+        val works = not _walk_skips_scalar_words() and _scope_reclaims()
+        EventReclaim(budget_bytes: budget_bytes, base_bytes: heap_aux_live_bytes(),
+            base_objects: heap_registry_count(), scope_base_bytes: 0, events: 0, unscoped: 0, poisoned: false,
+            functional: works, scope_id: 0, opened_ms: 0, max_open_ms: 60000, root_proven: false, marker: [])
+
+    # Restart the measurement, e.g. after pools are filled.
+    me rebase():
+        self.base_bytes = heap_aux_live_bytes()
+        self.base_objects = heap_registry_count()
+
+    # Container buffer bytes kept since new/rebase. Read it between events:
+    # inside an event it also counts that event's garbage.
+    fn retained_bytes() -> i64:
+        heap_aux_live_bytes() - self.base_bytes
+
+    # Heap objects (arrays, texts, dicts, closures, boxed values) kept since
+    # new/rebase. Same reading rule as retained_bytes.
+    fn retained_objects() -> i64:
+        heap_registry_count() - self.base_objects
+
+    fn over_budget() -> bool:
+        self.budget_bytes > 0 and self.retained_bytes() > self.budget_bytes
+
+    # A scope this meter opened has been open longer than max_open_ms: an
+    # event_end was skipped, or one event never finishes.
+    fn open_too_long() -> bool:
+        self.scope_id != 0 and time_now_monotonic_ms() - self.opened_ms > self.max_open_ms
+
+    # False: stop taking work, drain and let the supervisor restart; when it
+    # is false from the start, do not run as a long-lived server at all. Any
+    # event that ran without reclaim counts.
+    fn healthy() -> bool:
+        self.functional and not self.poisoned and self.unscoped == 0 and not self.over_budget() and not self.open_too_long()
+
+val _PROBE_BYTES: i64 = 65536
+val _MARKER_BYTES: i64 = 4096
+
+fn _fill(n: i64) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < n:
+        out.push(1u8)
+        i = i + 1
+    out
+
+fn _probe_fill() -> i64:
+    _fill(_PROBE_BYTES).len()
+
+# SIMPLE_TRANSIENT_PTRMAP=enforce (or 1) makes the keep walk skip every word
+# of an object that is declared a scalar. The runtime itself says an i64 field
+# may carry an allocation or a handle (rt_ptrmap.h), and such a value would be
+# freed while in use. A meter built under that setting never opens a scope.
+fn _walk_skips_scalar_words() -> bool:
+    val mode = env_get_nilable("SIMPLE_TRANSIENT_PTRMAP") ?? ""
+    mode == "enforce" or mode == "1"
+
+# True when a scope on this runtime really frees: the probe's bytes are counted
+# while it is open and gone after its end. A stub that answers true without
+# freeing, a counter that does not move, or a scope held elsewhere all give
+# false.
+fn _scope_reclaims() -> bool:
+    val before = heap_aux_live_bytes()
+    if not transient_scope_begin():
+        return false
+    val filled = _probe_fill()
+    val during = heap_aux_live_bytes()
+    if not transient_scope_end():
+        return false
+    val after = heap_aux_live_bytes()
+    filled == _PROBE_BYTES and during - before >= _PROBE_BYTES and after - before < _PROBE_BYTES / 16
+
+# No way on from here: memory in use may already be free, or would be at the
+# next event_end.
+fn _stop(why: text):
+    panic("event_reclaim: {why}; stopping before memory still in use is used after free")
+
+fn _require_own_scope(meter: EventReclaim, running: bool):
+    val state = transient_array_scope_state_v1()
+    if transient_array_scope_identity_v1() != meter.scope_id or (running and state != 1):
+        _stop("the scope opened by event_begin was ended or replaced inside the event")
+
+# True when everything `root` reaches survives a scope's end AND `root`
+# reaches the meter: a marker allocated in a scope of its own and stored in
+# the meter is still allocated afterwards. Read from the heap counter, never
+# from the marker, which is free when the answer is false.
+fn _root_holds_meter<T>(meter: EventReclaim, root: T) -> bool:
+    val before = heap_aux_live_bytes()
+    if not transient_scope_begin():
+        return false
+    meter.marker = _fill(_MARKER_BYTES)
+    if not transient_scope_pause():
+        return false
+    if not transient_promote(root):
+        return false
+    if not transient_scope_end():
+        return false
+    heap_aux_live_bytes() - before >= _MARKER_BYTES
+
+# Once per meter, outside any scope: stops the process unless `root` holds
+# the meter. Does nothing when the meter cannot reclaim anyway.
+fn _prove_root<T>(meter: EventReclaim, root: T):
+    if meter.root_proven or meter.poisoned or not meter.functional:
+        return
+    if transient_array_scope_state_v1() != 0:
+        # Inside somebody else's scope: nothing can be proven here.
+        meter.unscoped = meter.unscoped + 1
+        return
+    if not _root_holds_meter(meter, root):
+        _stop("the root given to event_end does not hold its EventReclaim (it must be a class object with the meter in a field)")
+    meter.root_proven = true
+
+# Opens the event's scope. False means the event runs without reclaim; pass
+# the result to event_end unchanged. The first event of a meter always runs
+# without one (its event_end proves the root instead).
+pub fn event_begin(meter: EventReclaim) -> bool:
+    if meter.poisoned or not meter.functional:
+        meter.unscoped = meter.unscoped + 1
+        return false
+    if not meter.root_proven:
+        return false
+    if meter.scope_id != 0:
+        # An event_end was skipped: the previous scope is still open.
+        _require_own_scope(meter, false)
+        meter.unscoped = meter.unscoped + 1
+        return false
+    if not transient_scope_begin():
+        meter.unscoped = meter.unscoped + 1
+        return false
+    meter.scope_id = transient_array_scope_identity_v1()
+    if meter.scope_id == 0:
+        _stop("the runtime opened a scope without an identity")
+    meter.opened_ms = time_now_monotonic_ms()
+    meter.scope_base_bytes = heap_aux_live_bytes()
+    true
+
+# Keeps everything reachable from `root`, frees the rest of the event. `root`
+# must be a class object that holds `meter`. Returns false when nothing was
+# freed. Stops the process when the root or the scope is not what rule 1 and
+# rule 4 require.
+pub fn event_end<T>(meter: EventReclaim, began: bool, root: T) -> bool:
+    meter.events = meter.events + 1
+    if not began:
+        _prove_root(meter, root)
+        return false
+    if meter.scope_id == 0:
+        # `began` was not event_begin's answer: this meter has no scope open,
+        # so nothing of its own can have been freed.
+        meter.poisoned = true
+        return false
+    _require_own_scope(meter, true)
+    if not transient_scope_pause():
+        meter.poisoned = true
+        return false
+    if not transient_promote(root):
+        # The scope stays paused for good: nothing of this event is freed.
+        meter.poisoned = true
+        return false
+    if not transient_scope_end():
+        meter.poisoned = true
+        return false
+    meter.scope_id = 0
+    true
+
+# For a loop that handles several events in one scope (cheaper: event_end
+# costs time proportional to everything the root reaches). Call it between
+# two events: when the open scope holds more than `high_water_bytes` of
+# container buffers (one key derivation is tens of megabytes), it ends the
+# scope and opens the next. Returns the `began` value to carry on with.
+pub fn event_checkpoint<T>(meter: EventReclaim, began: bool, root: T, high_water_bytes: i64) -> bool:
+    if not began:
+        if meter.root_proven:
+            return false
+        # First batch of this meter: prove the root, then start reclaiming.
+        _prove_root(meter, root)
+        return event_begin(meter)
+    if meter.scope_id == 0:
+        return false
+    _require_own_scope(meter, true)
+    if heap_aux_live_bytes() - meter.scope_base_bytes <= high_water_bytes:
+        return true
+    event_end(meter, began, root)
+    event_begin(meter)
+
+export EventReclaim, event_begin, event_end, event_checkpoint

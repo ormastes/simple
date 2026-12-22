@@ -241,6 +241,7 @@ run_selftest() {
 #!/bin/sh
 set -eu
 out=""
+args_line="$*"
 while [ "$#" -gt 0 ]; do
   case "$1" in
     -o) out=${2:?}; shift 2 ;;
@@ -251,6 +252,7 @@ done
 mkdir -p "$(dirname -- "$out")"
 printf 'CC=%s\nSIMPLE_CC=%s\nPATH=%s\nMACOSX_DEPLOYMENT_TARGET=%s\nLLVM_PREFIX=%s\n' \
   "${CC:-}" "${SIMPLE_CC:-}" "${PATH:-}" "${MACOSX_DEPLOYMENT_TARGET:-}" "${LLVM_PREFIX:-}" > "${out}.env"
+printf '%s\n' "$args_line" > "${out}.args"
 printf 'mock-binary\n' > "$out"
 EOF
   chmod +x "$_st_tmp/mock-darwin-compiler"
@@ -280,7 +282,21 @@ EOF
   _mac_override_env="$_st_tmp/mac-override/bin/simple.env"
   grep -Fqx "CC=$_mock_llvm_abs/bin/clang-override" "$_mac_override_env" || { echo "SELFTEST FAIL: expected CC override" >&2; exit 1; }
   grep -Fqx "SIMPLE_CC=$_mock_llvm_abs/bin/clang-override" "$_mac_override_env" || { echo "SELFTEST FAIL: expected SIMPLE_CC override" >&2; exit 1; }
-  echo "PASS — native-platform-rc selftest (3 native platforms + release/debug dry-run + --reuse-bin + darwin clang env verified)"
+  _mac_dynlib_rc=0
+  env -u SDKROOT -u MACOSX_DEPLOYMENT_TARGET -u CC -u SIMPLE_CC -u LLVM_BIN -u SIMPLE_LLVM_BIN \
+    LLVM_PREFIX="$_mock_llvm_abs" sh "$0" \
+    --platform darwin-arm64 \
+    --compiler "$_st_tmp/mock-darwin-compiler" \
+    --out "$_st_tmp/mac-dynlib" \
+    --variant release \
+    --reuse-bin "$_st_tmp/reused-bin" \
+    --phase 2 \
+    --backends c >/dev/null || _mac_dynlib_rc=$?
+  [ "$_mac_dynlib_rc" -eq 0 ] || { echo "SELFTEST FAIL: darwin backend dynlib mock build failed rc=$_mac_dynlib_rc" >&2; exit 1; }
+  _mac_dynlib_args="$_st_tmp/mac-dynlib/lib/libbackend_c-aarch64-apple-darwin-v1.dylib.args"
+  grep -Fq -- '--emit-shared' "$_mac_dynlib_args" || { echo "SELFTEST FAIL: dynlib missing --emit-shared" >&2; exit 1; }
+  grep -Fq -- '--runtime-bundle core-c-bootstrap' "$_mac_dynlib_args" || { echo "SELFTEST FAIL: dynlib missing --runtime-bundle core-c-bootstrap" >&2; exit 1; }
+  echo "PASS — native-platform-rc selftest (3 native platforms + release/debug dry-run + --reuse-bin + darwin clang env + dynlib runtime bundle verified)"
   exit 0
 }
 
@@ -835,6 +851,7 @@ if [ "$BUILD_DYNLIBS" -eq 1 ] && [ -n "$BACKENDS_CSV" ]; then
     run_native_build "dynlib-$_b" "$_dlog" "native-rc-dynlib-$T_PLATFORM-$_b" "$CACHE_DIR/dynlib-$_b" \
       --target "$T_TRIPLE" \
       --backend llvm \
+      --runtime-bundle core-c-bootstrap \
       --source src/compositions/kernel_llvm_cranelift \
       --source src/compiler \
       --source src/app \

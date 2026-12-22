@@ -1,0 +1,53 @@
+# Prevention spec for bootstrap_stage2_backend_object_path_status_2026_09_08:
+# unwrapping a nullable extern result must give the payload, not a value of
+# length -1. The reproducer is stage2_object_path_diagnostic_read_spec.spl,
+# which goes through one library reader; this one checks each unwrap form
+# directly, for a text and a [u8] payload.
+#
+# Only the native example covers the bug. It skips when the tool (SIMPLE_BIN or
+# bin/simple) is the Rust seed, whose native-build has no Stage 2 lane.
+
+use std.spec.*
+use std.spec.{skip}
+use std.io_runtime.{process_run, env_get, dir_create_all}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use app.io.sysinfo_ops.{getpid}
+
+val UNWRAP_PROBE = "test/02_integration/bootstrap/probe_nullable_extern_unwrap.spl"
+val UNWRAP_TEXT = "TEXT-UNWRAP 7 [payload]\nTEXT-BOUND 7 [payload]\nTEXT-COALESCE 7\nTEXT-ABSENT-NONE\n"
+val UNWRAP_BYTES = "BYTES-UNWRAP 3 97\nBYTES-BOUND 3 99\n"
+
+fn unwrap_tool() -> text:
+    val b = env_get("SIMPLE_BIN")
+    if b == "": "bin/simple" else: b
+
+fn unwrap_tool_is_seed() -> bool:
+    val r = process_run(unwrap_tool(), ["--version"])
+    val identity = r.0 + r.1
+    r.2 == 0 and (identity.contains("bootstrap seed only") or identity.contains("Simple Language v"))
+
+fn unwrap_root() -> text:
+    val root = "{get_temp_dir().replace("\\", "/")}/nullable_extern_unwrap_{getpid()}"
+    expect(dir_create_all(root)).to_equal(true)
+    root
+
+fn unwrap_run(file: text, command: text) -> (text, text, i64):
+    process_run("sh", ["-c", "PROBE_TEXT=payload PROBE_FILE=" + file + " " + command + " 2>/dev/null | grep -aE '^(TEXT|BYTES)-'"])
+
+describe "unwrapping a nullable extern result":
+    it "gives the payload when interpreted":
+        val got = unwrap_run("", "env SIMPLE_LIB=src " + unwrap_tool() + " run " + UNWRAP_PROBE)
+        expect(got.0).to_equal(UNWRAP_TEXT)
+
+    slow_it "gives the payload in a native build":
+        if unwrap_tool_is_seed():
+            skip("gives the payload in a native build", "the tool is the Rust seed; its native-build has no Stage 2 lane")
+            return
+        val root = unwrap_root()
+        val build = process_run("sh", ["-c",
+            "SIMPLE_CACHE=" + root + "/cache SIMPLE_LIB=src env -u SIMPLE_BINARY -u SIMPLE_MCDC_MODE " + unwrap_tool() +
+            " native-build --runtime-bundle core-c-bootstrap --threads 2 -o " + root + "/probe " + UNWRAP_PROBE + " 2>&1"])
+        expect(build.2).to_equal(0)
+        expect(process_run("sh", ["-c", "printf abc > " + root + "/f"]).2).to_equal(0)
+        val got = unwrap_run(root + "/f", root + "/probe")
+        expect(got.0).to_equal(UNWRAP_TEXT + UNWRAP_BYTES)

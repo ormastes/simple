@@ -557,6 +557,7 @@ printf 'SEEN_FW=%s\nSEEN_HS=%s\nSEEN_WP=%s\nSEEN_BUDGET=%s\n' \
 printf 'SEEN_RECLAIM=%s/%s/%s\n' "${SIMPLE_BATCH_MIR_RECLAIM:-unset}" \
   "${SIMPLE_RC_RAW_GRAPH:-unset}" "${SIMPLE_MIR_RETRACT_PROVIDER_TYPES:-unset}"
 printf 'SEEN_RT=%s\n' "${SIMPLE_RUNTIME_PATH:-unset}"
+printf 'SEEN_ARGS=%s\n' "$*"
 [ -n "$out" ] && printf 'mock-bin\n' > "$out"
 EOF
   chmod +x "$_st_tmp/mock-compiler"
@@ -708,7 +709,24 @@ EOF
     echo "SELFTEST FAIL: SIMPLE_RUNTIME_PATH was forwarded to a non-Stage 4 build" >&2
     exit 1
   }
-  echo "PASS — cross-compile-platform-rc selftest (excluded msvc/mac rejected, 10 cross platforms + release/debug dry-run + env-i HIR sharding, whole-program and MIR reclaim knob forwarding, Stage 4 runtime-path early-fail and forwarding verified)"
+  printf '#!/bin/sh\necho reused-simple\n' > "$_st_tmp/reused-bin"
+  chmod +x "$_st_tmp/reused-bin"
+  sh "$0" --platform linux-aarch64 --compiler "$_st_tmp/mock-compiler" \
+    --llvm-bin "$_st_tmp/llvm" --linux-sysroot "$_st_tmp/sysroot" \
+    --out "$_st_tmp/out-dynlib" --variant release \
+    --reuse-bin "$_st_tmp/reused-bin" --phase 2 --backends c >/dev/null || {
+    echo "SELFTEST FAIL: mock backend dynlib build failed" >&2
+    exit 1
+  }
+  grep -Fq -- '--emit-shared' "$_st_tmp/out-dynlib/logs/dynlib-backend_c.log" || {
+    echo "SELFTEST FAIL: cross dynlib missing --emit-shared" >&2
+    exit 1
+  }
+  grep -Fq -- '--runtime-bundle core-c-bootstrap' "$_st_tmp/out-dynlib/logs/dynlib-backend_c.log" || {
+    echo "SELFTEST FAIL: cross dynlib missing --runtime-bundle core-c-bootstrap" >&2
+    exit 1
+  }
+  echo "PASS — cross-compile-platform-rc selftest (excluded msvc/mac rejected, 10 cross platforms + release/debug dry-run + env-i HIR sharding, whole-program and MIR reclaim knob forwarding, Stage 4 runtime-path early-fail and forwarding, dynlib runtime bundle verified)"
   exit 0
 }
 
@@ -1351,6 +1369,7 @@ if [ "$BUILD_DYNLIBS" -eq 1 ] && [ -n "$BACKENDS_CSV" ]; then
     run_clean_native_build "dynlib-$_b" "$_dlog" "cross-rc-dynlib-$T_PLATFORM-$_b" "$CACHE_DIR/dynlib-$_b" \
       --target "$T_TRIPLE" \
       --backend llvm \
+      --runtime-bundle core-c-bootstrap \
       --source src/compositions/kernel_llvm_cranelift \
       --source src/compiler \
       --source src/app \
