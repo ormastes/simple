@@ -2271,12 +2271,30 @@ impl Lowerer {
         // supply each other's defaults.  MethodCall args exclude the receiver,
         // matching the method declaration's user-visible parameter list here.
         if args.iter().all(|arg| arg.name.is_none()) {
-            if let Some(owner) = self.module.types.get_type_name(receiver_hir.ty) {
+            if let Some(owner) = self.module.types.get_type_name(receiver_hir.ty).map(|s| s.to_string()) {
                 let key = format!("{}.{}", owner, method);
-                if let Some(params) = self.fn_param_defaults.get(&key)
+                let bare_owner = owner.split('<').next().unwrap_or(&owner);
+                let bare_owner = bare_owner.rsplit('.').next().unwrap_or(bare_owner);
+                let bare_key = format!("{bare_owner}.{method}");
+                let params = self.fn_param_defaults.get(&key)
                     .or_else(|| self.global_method_param_defaults.as_ref().and_then(|defs| defs.get(&key)))
-                    .cloned() {
-                    self.fill_omitted_default_args(&key, &params, &mut hir_args, ctx)?;
+                    .or_else(|| self.fn_param_defaults.get(&bare_key))
+                    .or_else(|| self.global_method_param_defaults.as_ref().and_then(|defs| defs.get(&bare_key)))
+                    .cloned();
+                if let Some(ref params) = params {
+                    self.fill_omitted_default_args(&key, params, &mut hir_args, ctx)?;
+                }
+                let names = self.method_param_names.get(&key)
+                    .or_else(|| self.method_param_names.get(&bare_key));
+                if let Some(names) = names.filter(|n| !n.is_empty()) {
+                    let has_spread = args.iter().any(|a| matches!(a.value, Expr::Spread(_)));
+                    Self::check_positional_call_arity(
+                        &key,
+                        names,
+                        params.as_deref(),
+                        hir_args.len(),
+                        has_spread,
+                    )?;
                 }
             }
         } else if !args.iter().any(|arg| matches!(arg.value, Expr::Spread(_))) {
