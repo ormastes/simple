@@ -6048,8 +6048,6 @@ extern char __arm64_ram_end[];
 #define ARM64_UAS_REGION_SIZE 0x00200000ULL
 #define ARM64_UAS_TABLE_BYTES 0x00100000ULL
 #define ARM64_UAS_MAX_SPACES 16U
-#define ARM64_USER_ENTRY_FRAME_BYTES 224ULL
-#define ARM64_LOWER_EL_FRAME_BYTES 272ULL
 #define ARM64_MAX_RECORDED_HANDOFFS 64U
 #define ARM64_PTE_VALID (1ULL << 0)
 #define ARM64_PTE_TABLE (1ULL << 1)
@@ -6138,6 +6136,7 @@ static uint64_t arm64_user_page_alloc(void)
 extern char _start[];
 extern char _vectors[];
 extern char _stack_top[];
+extern char _stack_bottom[];
 extern char _sbss[];
 extern char __arm64_rodata_start[];
 extern char __arm64_data_start[];
@@ -6233,8 +6232,6 @@ static int arm64_user_as_kernel_window_prepare(uint64_t root)
     uint64_t kernel_page = (uint64_t)(uintptr_t)_start & ~4095ULL;
     uint64_t kernel_end = ((uint64_t)(uintptr_t)_sbss + 4095ULL) & ~4095ULL;
     uint64_t stack_top = (uint64_t)(uintptr_t)_stack_top;
-    uint64_t current_sp = 0;
-    __asm__ volatile("mov %0, sp" : "=r"(current_sp));
 
     if (((rodata | data) & 4095ULL) || kernel_page >= rodata ||
         rodata > data || data > kernel_end) return 0;
@@ -6245,16 +6242,9 @@ static int arm64_user_as_kernel_window_prepare(uint64_t root)
         kernel_page += 4096ULL;
     }
     if (!arm64_user_as_map_identity_el1(root, uart, rw_el1_nx)) return 0;
-    if (!arm64_user_as_map_identity_el1(root, stack_top - 1ULL, rw_el1_nx)) return 0;
-    uint64_t return_stack_bytes = ARM64_USER_ENTRY_FRAME_BYTES + ARM64_LOWER_EL_FRAME_BYTES;
-    if (current_sp < return_stack_bytes) return 0;
-    uint64_t return_page = (current_sp - return_stack_bytes) & ~4095ULL;
-    uint64_t current_sp_page = current_sp & ~4095ULL;
-    while (return_page <= current_sp_page) {
-        if (!arm64_user_as_map_identity_el1(root, return_page, rw_el1_nx)) return 0;
-        if (return_page == current_sp_page) break;
-        return_page += 4096ULL;
-    }
+    /* The program may be entered from a higher stack pointer than this one. */
+    for (uint64_t page = (uint64_t)(uintptr_t)_stack_bottom & ~4095ULL; page < stack_top; page += 4096ULL)
+        if (!arm64_user_as_map_identity_el1(root, page, rw_el1_nx)) return 0;
     return 1;
 }
 
