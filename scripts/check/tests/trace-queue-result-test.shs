@@ -112,8 +112,8 @@ check_trace 0 'PASS (governed=0, docs_read=1)' --staged
 git -C "$repo" restore --staged --worktree -- "$controller"
 echo 'PASS - authored queue writer linkage'
 
-# Docgen uses fourth-level headings. Check their anchors independently of any
-# result data, and reject code, comments and duplicate headings.
+# Check authored and generated sections independently of any result data.
+# Docgen uses fourth-level headings, requirement lines and acceptance steps.
 git -C "$repo" show "$candidate:$manual" > "$tmp/manual"
 mode=--queue-result
 input=$tmp/missing-result
@@ -127,9 +127,19 @@ check_trace 1 'rule=R-QUEUE-ANCHOR-S2' --worktree
 {
     printf '~~~\n## S1-reset-idle\n~~~\n<!--\n## s2 reset pending\n-->\n'
     sed 's/^## \(S[12] \)/#### \1/' "$tmp/manual"
-} | awk '{ printf "%s\r\n", $0 }' > "$repo/$manual"
+} | awk '
+    /^\*\*REQ-QUEUE-0042 / {
+        print "_Requirements: `REQ-QUEUE-0042`_\r\n\r\n- AC-QUEUE-01 reset a busy controller\r"
+        next
+    }
+    /^\*\*REQ-QUEUE-0043 / {
+        print "_Requirements: `REQ-QUEUE-0043`_\r\n\r\n- AC-QUEUE-02 complete one command\r"
+        next
+    }
+    { printf "%s\r\n", $0 }
+' > "$repo/$manual"
 git -C "$repo" -c core.autocrlf=false add -- "$manual"
-git -C "$repo" commit -qm 'generated heading level and CRLF'
+git -C "$repo" commit -qm 'generated headings, section IDs and CRLF'
 check_trace 0 'PASS (governed=1, docs_read=3)' --range "$base..HEAD"
 check_gate 2 R-QUEUE-MISSING
 awk '/^## S1 reset idle$/ { print "~~~markdown\n#### S1 reset idle\n~~~"; next } { print }' \
@@ -160,6 +170,43 @@ GITHUB_EVENT_NAME=merge_group GITHUB_SHA="$broken" QUEUE_BASE_SHA="$candidate" Q
 check_trace 0 'PASS (governed=1, docs_read=3)' --worktree
 git -C "$repo" restore -- "$manual"
 git -C "$repo" checkout -q --detach "$candidate"
+
+# A committed manual-only AC swap leaves both original headings intact. A
+# correct pair quoted in a figure or in an unrelated section is insufficient.
+awk '
+    /^\*\*REQ-QUEUE-0043 / {
+        sub(/AC-QUEUE-02/, "AC-QUEUE-01")
+        print
+        print "\n~~~markdown\n**REQ-QUEUE-0043 · AC-QUEUE-02**.\n~~~"
+        next
+    }
+    { print }
+    END { print "\n## Reference example\n\n**REQ-QUEUE-0043 · AC-QUEUE-02**." }
+' "$tmp/manual" > "$repo/$manual"
+git -C "$repo" commit -qam 'swap only the S2 manual acceptance ID'
+diag="TRACE_DIAG code=TRACE-REF path=$manual rule=R-QUEUE-MANUAL-BINDING-S2"
+check_trace 1 "$diag" --range "$candidate..HEAD"
+check_gate 2 R-QUEUE-MANUAL-BINDING-S2
+awk '
+    /^\*\*REQ-QUEUE-0043 / {
+        print "This note <!-- already closed --> hides the ID pair <!--"
+        print "continued hidden note --> with another <!--"
+        print
+        print "-->"
+        next
+    }
+    { print }
+' "$tmp/manual" > "$repo/$manual"
+git -C "$repo" commit -qam 'hide the S2 manual IDs in a multiline inline comment'
+stale_manual=$(git -C "$repo" rev-parse HEAD)
+check_trace 1 "$diag" --range "$candidate..HEAD"
+check_gate 2 R-QUEUE-MANUAL-BINDING-S2
+cat "$tmp/manual" > "$repo/$manual"
+git -C "$repo" commit -qam 'restore the S2 manual acceptance ID'
+check_trace 0 'PASS (governed=1, docs_read=3)' --range "$stale_manual..HEAD"
+check_gate 2 R-QUEUE-MISSING
+git -C "$repo" checkout -q --detach "$candidate"
+
 git -C "$repo" show "$candidate:$decl" | sed 's/#s1-reset-idle/#s1-stale/' > "$repo/$decl"
 git -C "$repo" commit -qam 'break only the S1 declaration'
 check_trace 1 "TRACE_DIAG code=TRACE-REF path=$decl rule=R-QUEUE-MAPPING-S1" --range "$candidate..HEAD"

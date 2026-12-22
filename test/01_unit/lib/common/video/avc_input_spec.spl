@@ -2,8 +2,8 @@
 
 use std.spec.{describe, it, expect}
 use std.common.video.avc_input.{
-    AvcInputError, AvcNalCountLimit, AvcNalLengthWidth, AvcSampleBudget, AvcSampleByteLimit,
-    avc_parse_length_prefixed_sample
+    AvcInputError, AvcNalCountLimit, AvcNalLengthWidth, AvcSampleBudget, AvcSampleByteLimit, AvcRbspBitOffset,
+    avc_parse_length_prefixed_sample, avc_unescape_rbsp, avc_read_unsigned_golomb
 }
 
 fn sample_budget(bytes: i64, units: i64) -> AvcSampleBudget:
@@ -40,3 +40,29 @@ describe "AVC length-prefixed NAL input":
         expect(avc_parse_length_prefixed_sample([1u8, 0x78u8], AvcNalLengthWidth.OneByte, limit)).to_equal(Err(AvcInputError.UnsupportedNalUnitType))
         expect(avc_parse_length_prefixed_sample([1u8, 6u8, 1u8, 6u8], AvcNalLengthWidth.OneByte, limit)).to_equal(Err(AvcInputError.NalCountLimitExceeded))
         expect(avc_parse_length_prefixed_sample([1u8, 6u8], AvcNalLengthWidth.OneByte, sample_budget(1, 1))).to_equal(Err(AvcInputError.SampleByteLimitExceeded))
+
+describe "AVC RBSP bit input":
+    it "removes only legal emulation-prevention bytes from the NAL payload":
+        val ebsp: [u8] = [0u8, 0u8, 3u8, 0u8, 0u8, 3u8, 3u8, 4u8, 3u8]
+        val limit = AvcSampleByteLimit(value: ebsp.len())
+        expect(avc_unescape_rbsp(ebsp, limit).unwrap()).to_equal([0u8, 0u8, 0u8, 0u8, 3u8, 4u8, 3u8])
+        expect(avc_unescape_rbsp([0u8, 0u8, 3u8], limit).unwrap()).to_equal([0u8, 0u8])
+        expect(avc_unescape_rbsp([0u8, 0u8, 3u8, 4u8], limit)).to_equal(Err(AvcInputError.InvalidEmulationPreventionByte))
+        expect(avc_unescape_rbsp([0u8, 0u8, 1u8], limit)).to_equal(Err(AvcInputError.MissingEmulationPreventionByte))
+        expect(avc_unescape_rbsp(ebsp, AvcSampleByteLimit(value: 8))).to_equal(Err(AvcInputError.SampleByteLimitExceeded))
+
+    it "reads chained unsigned Exp-Golomb codes across byte boundaries":
+        # Binary prefix 1 | 010 | 00110 represents 0, 1, and 5.
+        val rbsp: [u8] = [0xa3u8, 0u8]
+        val first = avc_read_unsigned_golomb(rbsp, AvcRbspBitOffset(value: 0)).unwrap()
+        val second = avc_read_unsigned_golomb(rbsp, first.next_bit).unwrap()
+        val third = avc_read_unsigned_golomb(rbsp, second.next_bit).unwrap()
+        expect(first.code.value).to_equal(0)
+        expect(first.next_bit.value).to_equal(1)
+        expect(second.code.value).to_equal(1)
+        expect(second.next_bit.value).to_equal(4)
+        expect(third.code.value).to_equal(5)
+        expect(third.next_bit.value).to_equal(9)
+        expect(avc_read_unsigned_golomb([1u8], AvcRbspBitOffset(value: 6))).to_equal(Err(AvcInputError.TruncatedGolombCode))
+        expect(avc_read_unsigned_golomb([0u8, 0u8, 0u8, 0u8], AvcRbspBitOffset(value: 0))).to_equal(Err(AvcInputError.GolombCodeTooWide))
+        expect(avc_read_unsigned_golomb(rbsp, AvcRbspBitOffset(value: -1))).to_equal(Err(AvcInputError.InvalidBitOffset))
