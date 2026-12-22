@@ -1,0 +1,44 @@
+#!/bin/sh
+# Fetches the Linux Chromium text reference: Electron 42.5.0 (linux-x64) and Liberation fonts 2.1.5.
+# usage: sh linux_reference_fetch.shs <folder> [<folder with the platform fonts, e.g. /mnt/c/Windows/Fonts>]
+# Run inside Linux x64 (WSL too) as a normal user. Everything goes into <folder>; nothing is
+# installed. Both downloads are refused unless they have the pinned sha256: Electron's from the
+# release's SHASUMS256.txt, the font package's from Ubuntu 24.04's package index.
+# Never commit <folder>: it holds binaries and fonts.
+set -eu
+[ $# -ge 1 ] || { sed -n 3p "$0"; exit 2; }
+B=$1 PLATFORM_FONTS=${2:-} HERE=$(cd "$(dirname "$0")" && pwd)
+ZIP=electron-v42.5.0-linux-x64.zip
+ZIP_SHA=6705a9d0cc5c8f225d705d6e1c2607b2b5be8667d2befb18cdafe8b7b29b8008
+DEB=fonts-liberation_2.1.5-3_all.deb
+DEB_SHA=065c2ab1abc9108b17d401016dc594b79750904390f095845c93bb06e1153acc
+get() { # url file sha256
+    [ -f "$2" ] || { curl -fsSL -o "$2.part" "$1" && mv "$2.part" "$2"; }
+    echo "$3  $2" | sha256sum -c - >/dev/null || { echo "sha256 mismatch: $2" >&2; exit 1; }
+}
+mkdir -p "$B/dl" "$B/fonts" "$B/fonts_pin" "$B/deb"
+get "https://github.com/electron/electron/releases/download/v42.5.0/$ZIP" "$B/dl/$ZIP" $ZIP_SHA
+get "http://archive.ubuntu.com/ubuntu/pool/main/f/fonts-liberation/$DEB" "$B/dl/$DEB" $DEB_SHA
+if [ ! -f "$B/electron/version" ]; then
+    # python3, because unzip is often missing; it drops the execute bits
+    python3 -I -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' "$B/dl/$ZIP" "$B/electron"
+    chmod +x "$B/electron/electron" "$B/electron/chrome_crashpad_handler"
+fi
+dpkg-deb -x "$B/dl/$DEB" "$B/deb"
+find "$B/deb" -name 'Liberation*.ttf' -exec cp {} "$B/fonts_pin/" \;
+if [ -n "$PLATFORM_FONTS" ]; then
+    for f in arial arialbd ariali arialbi segoeui segoeuib consola; do
+        [ -f "$PLATFORM_FONTS/$f.ttf" ] || continue
+        cp "$PLATFORM_FONTS/$f.ttf" "$B/fonts/$f.ttf"
+        cmp "$PLATFORM_FONTS/$f.ttf" "$B/fonts/$f.ttf"
+    done
+fi
+CAPTURE=${REF_CAPTURE_JS:-$HERE/capture_html_argb.js}
+# An older capture script clicks a button and types text before the picture is taken.
+grep -q ELECTRON_CAPTURE_EVENT_PROOF "$CAPTURE" || {
+    echo "$CAPTURE has no ELECTRON_CAPTURE_EVENT_PROOF; set REF_CAPTURE_JS to a newer one" >&2; exit 1; }
+cp "$CAPTURE" "$B/capture_html_argb.js"
+cp "$HERE/linux_reference_fonts.conf.in" "$HERE/linux_reference_check.js" "$B/"
+if ldd "$B/electron/electron" | grep "not found"; then echo "libraries missing" >&2; exit 1; fi
+sha256sum "$B"/fonts/*.ttf "$B/fonts_pin/LiberationSans-Regular.ttf" 2>/dev/null | cut -c1-16,65- || true
+echo "ready: $B"
