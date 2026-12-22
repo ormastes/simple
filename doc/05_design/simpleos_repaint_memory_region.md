@@ -101,6 +101,62 @@ heaps on a Windows host took 11 to 16 ms with 20 MB of pixels and 43 to 49 ms wi
 200 MB, each with 50,000 objects. That is above 8 ms, so a collection waits for a
 pause in the input unless the reserve is reached. The kernel is not measured yet.
 
+## Sweeping in portions (designed, not built)
+
+Measured in mode 1 with the desktop kernel as a host process, 17 collections: 535
+to 715 ms. A straight line through them gives 249 ms per million freed blocks and
+94 ms for the rest, which is mostly marking. So freeing leaves the pause; marking
+stays in one piece, because compiled code reports no writes (no write barrier).
+
+A collection becomes two phases:
+
+1. **Mark**, between two events, interrupts masked, nothing on the stack. Every live
+   block ends up reached, pinned, or dead (`free_previous` NULL).
+2. **Sweep**, from low to high addresses, in portions: some blocks per idle tick, two
+   per allocation. `cursor` names the next block to judge. Blocks before it are done.
+
+### What must hold between the two
+
+| Rule | Reason |
+|---|---|
+| `cursor` names a LIVE block, or is NULL when the sweep is over | free neighbours merge; a merged block has no header in its middle for the cursor to name |
+| A block allocated at or after `cursor` is marked reached at once | its `free_previous` is NULL, so the sweep would take it for dead |
+| Before an explicit free or a realloc of the block at `cursor`, the cursor moves on to the next live block | the header may vanish by merging |
+| Dead blocks stay LIVE for the allocator until the sweep frees them | nothing unswept can be handed out |
+| A dead block cannot come back to life | no root or reached block named it, and a program can only copy addresses it has |
+| No mark starts while `cursor` is set | the marks of the last one are still needed. A request sweeps a portion instead |
+| When an allocation fails, the whole sweep is finished and the allocation tried once more | the marks are complete, so this is safe in the middle of a repaint |
+| A header that does not add up ends the sweep and disarms the collector | the check of all headers moves from the pause into the sweep |
+
+An interrupt handler must not allocate. That holds today and mode 2 checks it.
+
+### The index leaves the pause as well
+
+One bit per live block start is kept up to date by malloc, free and realloc. The
+pause then only derives the page table from the bits and visits no dead block.
+
+### When a collection starts
+
+- **Idle:** no input for 250 ms, and the live heap grew by 32 MB; or it grew by 8 MB
+  and fewer than five of the largest planes seen so far still fit into the free blocks.
+- **At once, after an event:** less than a quarter of the heap plus 32 MB is free; or
+  that event itself asked for such a plane and fewer than five still fit. A drag asks
+  for none, so the second case never falls into a drag.
+
+Five is the number of planes that one F11 at 3840x2160 holds at the same time. The
+total of free memory is not enough as a rule: the third F11 failed with 256 MB free
+and 61.7 MB in the largest piece, for a request of 62.0 MB.
+
+### Tests, written before the code
+
+- Self-check: allocate, free and realloc at, before and after the cursor, in every
+  order; free of the cursor's neighbours; a second request during the sweep; an
+  allocation that only fits after the sweep; a random graph with a portion of one
+  block between any two operations, compared with the collection in one piece.
+- Pattern mode with portions of a few blocks, so that repaints run in between.
+- Report the time of the mark and the longest portion separately. Target for a
+  portion: 8 ms.
+
 ## Tests
 
 `test/01_unit/os/kernel/simpleos_heap_collect_selfcheck.c`, run by
