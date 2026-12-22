@@ -514,6 +514,29 @@ The compiler includes 6 security lint rules (activated by `bin/simple build lint
 
 ---
 
+## Portal Credentials
+
+`src/app/portal` has no default for any credential:
+
+| Variable | Needed |
+|----------|--------|
+| `PORTAL_AUTH=1` | turns the login on |
+| `PORTAL_AUTH_USER`, `PORTAL_AUTH_PASSWORD` | with `PORTAL_AUTH=1` |
+| `PORTAL_AUTH_SECRET` | with `PORTAL_AUTH=1`; signs the session cookie, at least 32 bytes, for example from `openssl rand -hex 32` |
+
+Without them `PortalServer.start()` returns an error and binds no port. A new
+secret ends all sessions.
+
+**API tokens made before 2026-12-23 are not accepted any more.** They were made
+from the clock and could be guessed. Create new ones. `expires_at` is UTC in the
+form `YYYY-MM-DD HH:MM:SS`, empty means never; a value that cannot be read counts
+as expired.
+
+`src/app/simple_portal` runs playground code only when `SIMPLE_PORTAL_RUN_TOKEN`
+is set and the request carries it. There is no default token.
+
+---
+
 ## Example Application
 
 See `examples/06_io/webapp/` for a complete todo-list application demonstrating all features.
