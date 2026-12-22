@@ -1,0 +1,341 @@
+"""
+## Purpose and audience
+:hover, :active, :focus, :focus-visible and :focus-within against a live
+interaction state. Readers: maintainers of selector matching.
+IS_ROWS was recorded in Chromium 156 with real mouse and key events on the
+same page: which elements match each pseudo-class, and the computed order and
+z-index the state changes.
+## Compatibility and limitations
+Chromium keeps only the button itself :active while Space holds it down; this
+engine marks the ancestors of the pressed element for every kind of press.
+"""
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_interaction_state.spl
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_core_selectors.spl
+use std.spec
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{
+    HNode, build_child_index, build_selector_context, parse_html
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core_selectors.{
+    parse_selector_group, selector_group_matches_node_parsed,
+    selector_group_matches_node_parts, selector_group_parts,
+    selector_states_set_live, simple_match
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core.{
+    compute_styles, extract_css,
+    simple_web_layout_debug_selector_parse_equivalence_with_state
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_interaction_state.{
+    SimpleWebInteractionState, simple_web_interaction_arm,
+    simple_web_interaction_armed, simple_web_interaction_bits,
+    simple_web_interaction_none, simple_web_interaction_take,
+    simple_web_state_rules, simple_web_state_rules_touch
+}
+
+val IS_CSS =
+    "body\{margin:0;font:14px sans-serif}" +
+    ".box\{position:absolute;left:10px;width:200px;height:24px}" +
+    ".sp\{order:1} .sp:hover\{order:2} .sp.late\{order:3} .sp2:hover\{z-index:2} .sp2\{z-index:1}" +
+    "#o:not(:hover)\{order:9} #o:is(:hover,:focus)\{z-index:7} #o:where(:active)\{z-index:99}" +
+    ".menu:hover .item\{order:5} .menu:hover > .item:not(:hover)\{z-index:6}" +
+    ".sib:hover + .next\{order:4} .sib:hover ~ .later\{order:6} .par:has(:hover)\{order:11}"
+
+val IS_BODY =
+    "<div id='o' class='box' style='top:0;height:60px'><div id='m' style='height:40px'><span id='i' style='display:block;height:20px'>in</span></div></div>" +
+    "<label id='lab' for='cb' class='box' style='top:70px'>label text</label><div id='cbw' class='box' style='top:100px'><input id='cb' type='checkbox'></div>" +
+    "<label id='lab2' class='box' style='top:130px'><span id='lt'>wrapped</span> <input id='tx2' style='width:60px'></label>" +
+    "<button id='b' class='box' style='top:160px'>btn</button><button id='bd' disabled class='box' style='top:190px'><span id='bds'>dis</span></button>" +
+    "<input id='t' class='box' style='top:220px'><textarea id='ta' class='box' style='top:250px'></textarea>" +
+    "<a id='a' href='#x' class='box' style='top:280px'>link</a><div id='d' tabindex='0' class='box' style='top:310px'>divtab</div>" +
+    "<div id='s1' class='box sp' style='top:340px'>sp</div><div id='s2' class='box sp late' style='top:370px'>sp late</div><div id='s3' class='box sp2' style='top:400px'>sp2</div>" +
+    "<div id='menu' class='menu box' style='top:430px'><div id='it1' class='item' style='height:12px'>x</div><div id='it2' class='item' style='height:12px'>y</div></div>" +
+    "<select id='se' class='box' style='top:460px'><option id='op1'>a</option><option id='op2' disabled>b</option><optgroup id='og' disabled label='g'><option id='op3'>c</option></optgroup></select>" +
+    "<fieldset id='fs' disabled class='box' style='top:490px;height:60px;border:0;padding:0;margin:0'><legend id='lg'><input id='fl' style='width:40px'></legend><legend id='lg2'><input id='fl2' style='width:40px'></legend><input id='fi' style='width:40px'><label id='flab'>x</label><fieldset id='fsi'></fieldset><object id='ob'></object><a id='fa' href='#'>z</a></fieldset>" +
+    "<div id='dd' disabled class='box' style='top:560px'></div><input id='ih' type='hidden' disabled><input id='cd' type='checkbox' data-disabled='1' class='box' style='top:590px;width:20px'><input id='ro' readonly class='box' style='top:620px'>" +
+    "<label id='labd' for='bd2' class='box' style='top:650px'>for disabled</label><input id='bd2' disabled class='box' style='top:680px'>" +
+    "<div id='par' class='par box' style='top:710px'><i id='pi' style='display:block'>has</i></div>" +
+    "<div id='sib' class='sib box' style='top:740px'>sib</div><div id='next' class='next'></div><div id='later' class='later'></div>" +
+    "<label id='labb' for='b' class='box' style='top:770px'>for button</label>"
+
+val IS_ROWS: [text] = [
+    "none|-|-|-|0||||||",
+    "hover inner|i|-|-|0|html+body+o+m+i|||||o 0 7",
+    "hover middle|m|-|-|0|html+body+o+m|||||o 0 7",
+    "hover outer|o|-|-|0|html+body+o|||||o 0 7",
+    "hover label[for]|lab|-|-|0|html+body+lab+cb|||||",
+    "hover label wrapping, on text|lt|-|-|0|html+body+lab2+lt+tx2|||||",
+    "hover input in label|tx2|-|-|0|html+body+lab2+tx2|||||",
+    "hover checkbox|cb|-|-|0|html+body+cbw+cb|||||",
+    "hover disabled button|bd|-|-|0|html+body+bd|||||",
+    "hover label of disabled|labd|-|-|0|html+body+labd+bd2|||||",
+    "hover disabled input|bd2|-|-|0|html+body+bd2|||||",
+    "hover plain vs class .sp|s1|-|-|0|html+body+s1|||||s1 2 0",
+    "hover .sp.late|s2|-|-|0|html+body+s2|||||",
+    "hover .sp2 later plain rule|s3|-|-|0|html+body+s3|||||s3 0 2",
+    "hover menu item|it1|-|-|0|html+body+menu+it1|||||it1 5 0;it2 5 6",
+    "hover :has child|pi|-|-|0|html+body+par+pi|||||par 11 0",
+    "hover sibling|sib|-|-|0|html+body+sib|||||next 4 0;later 6 0",
+    "pointer on empty page|html|-|-|0|html|||||",
+    "mouse down button|b|b|b|0|html+body+b|html+body+b|b||html+body+b|",
+    "mouse up button|b|-|b|0|html+body+b||b||html+body+b|",
+    "mouse down disabled button|bd|bd|-|0|html+body+bd|html+body+bd||||",
+    "mouse up disabled button|bd|-|-|0|html+body+bd|||||",
+    "mouse down disabled input|bd2|bd2|-|0|html+body+bd2|html+body+bd2||||",
+    "mouse up disabled input|bd2|-|-|0|html+body+bd2|||||",
+    "mouse down text field|t|t|t|0|html+body+t|html+body+t|t|t|html+body+t|",
+    "mouse up text field|t|-|t|0|html+body+t||t|t|html+body+t|",
+    "mouse down textarea|ta|ta|ta|0|html+body+ta|html+body+ta|ta|ta|html+body+ta|",
+    "mouse up textarea|ta|-|ta|0|html+body+ta||ta|ta|html+body+ta|",
+    "mouse down readonly field|ro|ro|ro|0|html+body+ro|html+body+ro|ro|ro|html+body+ro|",
+    "mouse up readonly field|ro|-|ro|0|html+body+ro||ro|ro|html+body+ro|",
+    "mouse down link|a|a|a|0|html+body+a|html+body+a|a||html+body+a|",
+    "mouse up link|a|-|a|0|html+body+a||a||html+body+a|",
+    "mouse down div tabindex|d|d|d|0|html+body+d|html+body+d|d||html+body+d|",
+    "mouse up div tabindex|d|-|d|0|html+body+d||d||html+body+d|",
+    "mouse down checkbox|cb|cb|cb|0|html+body+cbw+cb|html+body+cbw+cb|cb||html+body+cbw+cb|",
+    "mouse up checkbox|cb|-|cb|0|html+body+cbw+cb||cb||html+body+cbw+cb|",
+    "mouse down label[for=checkbox]|lab|lab|-|0|html+body+lab+cb|html+body+lab+cb||||",
+    "mouse up label[for=checkbox]|lab|-|cb|0|html+body+lab+cb||cb||html+body+cbw+cb|",
+    "mouse down label[for=button]|labb|labb|-|0|html+body+b+labb|html+body+b+labb||||",
+    "mouse up label[for=button]|labb|-|b|0|html+body+b+labb||b||html+body+b|",
+    "mouse down label wrapping text field|lt|lt|-|0|html+body+lab2+lt+tx2|html+body+lab2+lt+tx2||||",
+    "mouse up label wrapping text field|lt|-|tx2|0|html+body+lab2+lt+tx2||tx2|tx2|html+body+lab2+tx2|",
+    "mouse down nested div|i|i|-|0|html+body+o+m+i|html+body+o+m+i||||o 0 7",
+    "mouse up nested div|i|-|-|0|html+body+o+m+i|||||o 0 7",
+    "mouse down select|se|se|se|0|html+body+se|html+body+se|se|se|html+body+se|",
+    "mouse up select|se|-|se|0|html+body+se||se|se|html+body+se|",
+    "press button, drag to link|a|b|b|0|html+body+a|html+body+b|b||html+body+b|",
+    "release on link|a|-|b|0|html+body+a||b||html+body+b|",
+    "Tab 1|html|-|cb|1|html||cb|cb|html+body+cbw+cb|",
+    "Tab 2|html|-|tx2|1|html||tx2|tx2|html+body+lab2+tx2|",
+    "Tab 3|html|-|b|1|html||b|b|html+body+b|",
+    "Tab 4|html|-|t|1|html||t|t|html+body+t|",
+    "Tab 5|html|-|ta|1|html||ta|ta|html+body+ta|",
+    "Tab 6|html|-|a|1|html||a|a|html+body+a|",
+    "Shift+Tab|html|-|ta|1|html||ta|ta|html+body+ta|"
+]
+
+fn is_page(css: text, body: text) -> text:
+    "<html id='html'><head><style>" + css + "</style></head><body id='body'>" + body + "</body></html>"
+
+# Target key of the element with this id, found the way the page's own DOM
+# walk numbers elements. "-" and unknown ids give "".
+fn is_key(nodes: [HNode], id: text) -> text:
+    if id == "html":
+        return "html:"
+    var i: i64 = 0
+    while i < nodes.len():
+        if nodes[i].id_attr == id:
+            break
+        i = i + 1
+    if i >= nodes.len():
+        return ""
+    val children = build_child_index(nodes)
+    var path = ""
+    var current = i
+    while nodes[current].tag != "body":
+        val parent = nodes[current].parent
+        var ordinal = 0
+        var child = children.first_child[parent]
+        while child >= 0 and child as i64 != current:
+            if nodes[child].tag != "#text":
+                ordinal = ordinal + 1
+            child = children.next_sibling[child]
+        path = if path == "": ordinal.to_string() else: ordinal.to_string() + "/" + path
+        current = parent
+    "path:" + path
+
+fn is_state(nodes: [HNode], hovered: text, pressed: text, focused: text, keyboard: bool) -> SimpleWebInteractionState:
+    SimpleWebInteractionState(
+        hovered_key: is_key(nodes, hovered), pressed_key: is_key(nodes, pressed),
+        focused_key: is_key(nodes, focused), focus_from_keyboard: keyboard)
+
+# Ids that match, in document order, joined with "+"; both matcher paths.
+fn is_ids(nodes: [HNode], bits: [i32], selector: text) -> text:
+    selector_states_set_live(bits.len() > 0)
+    val ctx = build_selector_context(nodes, build_child_index(nodes), bits)
+    val parts = selector_group_parts(selector)
+    val parsed = parse_selector_group(parts)
+    var out: [text] = []
+    var i: i32 = 0
+    while i < nodes.len() as i32:
+        val by_text = selector_group_matches_node_parts(nodes, ctx, i, parts)
+        if by_text != selector_group_matches_node_parsed(nodes, ctx, i, parsed):
+            out.push("PATHS-DISAGREE")
+        if by_text and nodes[i].id_attr != "":
+            out.push(nodes[i].id_attr)
+        i = i + 1
+    selector_states_set_live(false)
+    out.join("+")
+
+# "id order z-index" of the watched elements that differ from a page at rest.
+fn is_effects(page: text, nodes: [HNode], bits: [i32]) -> text:
+    val children = build_child_index(nodes)
+    val rest = compute_styles(nodes, extract_css(page), children, false, true, 700, 900)
+    val live = compute_styles(nodes, extract_css(page), children, false, true, 700, 900, bits)
+    var out: [text] = []
+    var i: i64 = 0
+    while i < nodes.len():
+        if rest[i].order != live[i].order or rest[i].z_index != live[i].z_index:
+            out.push("{nodes[i].id_attr} {live[i].order} {live[i].z_index}")
+        i = i + 1
+    out.join(";")
+
+# The row this engine produces for a recorded row's state.
+fn is_actual(page: text, nodes: [HNode], row: text) -> text:
+    val f = row.split("|")
+    val state = is_state(nodes, f[1], f[2], f[3], f[4] == "1")
+    val bits = simple_web_interaction_bits(nodes, build_child_index(nodes), state)
+    var out: [text] = [f[0], f[1], f[2], f[3], f[4]]
+    for pseudo in [":hover", ":active", ":focus", ":focus-visible", ":focus-within"]:
+        out.push(is_ids(nodes, bits, pseudo))
+    out.push(is_effects(page, nodes, bits))
+    out.join("|")
+
+fn is_hover(body: text, id: text, selector: text) -> text:
+    val nodes = parse_html(is_page("", body))
+    is_ids(nodes, simple_web_interaction_bits(nodes, build_child_index(nodes), is_state(nodes, id, "-", "-", false)), selector)
+
+# Id of the element a target key names.
+fn is_at(page: text, key: text) -> text:
+    val nodes = parse_html(page)
+    val state = SimpleWebInteractionState(hovered_key: "", pressed_key: "", focused_key: key, focus_from_keyboard: false)
+    is_ids(nodes, simple_web_interaction_bits(nodes, build_child_index(nodes), state), ":focus")
+
+describe "interaction pseudo-classes against Chromium":
+    it "matches the same elements and computes the same values in every recorded situation":
+        val page = is_page(IS_CSS, IS_BODY)
+        val nodes = parse_html(page)
+        var agreeing: i64 = 0
+        for row in IS_ROWS:
+            val actual = is_actual(page, nodes, row)
+            if actual == row:
+                agreeing = agreeing + 1
+            else:
+                print "ROW expected {row}"
+                print "ROW actual   {actual}"
+        expect(agreeing).to_equal(IS_ROWS.len())
+
+describe "interaction pseudo-classes in selectors":
+    it "work in lists, negations, combinators and :has()":
+        val body = "<ul id=u><li id=a class=k>1</li><li id=b class=k>2</li><li id=c>3</li></ul>"
+        expect(is_hover(body, "a", "li:not(:hover)")).to_equal("b+c")
+        expect(is_hover(body, "a", "li:is(:hover, .none)")).to_equal("a")
+        expect(is_hover(body, "a", "li:where(:hover)")).to_equal("a")
+        expect(is_hover(body, "a", "li:not(:is(:hover))")).to_equal("b+c")
+        expect(is_hover(body, "a", "ul:hover > .k:not(:hover)")).to_equal("b")
+        expect(is_hover(body, "a", "li:hover + li")).to_equal("b")
+        expect(is_hover(body, "a", "li:hover ~ li")).to_equal("b+c")
+        expect(is_hover(body, "a", "ul:has(> li:hover)")).to_equal("u")
+        expect(is_hover(body, "b", "li:hover:nth-child(2)")).to_equal("b")
+        expect(is_hover(body, "b", "li:nth-child(1 of :hover)")).to_equal("b")
+        expect(is_hover(body, "b", ".k:hover:focus")).to_equal("")
+
+    it "cannot be faked by attributes or class names":
+        val body = "<p id=a hover class='hover focused' data-hover data-focused=true aria-pressed=true>x</p><p id=b>y</p>"
+        expect(is_hover(body, "b", "p:hover")).to_equal("b")
+        expect(is_hover(body, "b", "p:focus")).to_equal("")
+
+    it "stay unsatisfied without a document context":
+        selector_states_set_live(true)
+        val plain = simple_match("a:hover", "a", "", [], "", "")
+        val list = simple_match("a:is(:hover)", "a", "", [], "", "")
+        val negated = simple_match("a:not(:hover)", "a", "", [], "", "")
+        selector_states_set_live(false)
+        expect(plain).to_equal(false)
+        expect(list).to_equal(false)
+        expect(negated).to_equal(true)
+
+    it "reach a generated box of the hovered element":
+        val css = "p::before\{content:'x';color:#010203} p:hover::before\{color:#040506}"
+        val page = is_page(css, "<p id=a>1</p><p id=b>2</p>")
+        val nodes = parse_html(page)
+        val bits = simple_web_interaction_bits(nodes, build_child_index(nodes), is_state(nodes, "b", "-", "-", false))
+        val rest = compute_styles(nodes, extract_css(page), build_child_index(nodes), false, true, 700, 900)
+        val live = compute_styles(nodes, extract_css(page), build_child_index(nodes), false, true, 700, 900, bits)
+        var changed = ""
+        var i: i64 = 0
+        while i < nodes.len():
+            if nodes[i].tag == "::before" and rest[i].fg != live[i].fg:
+                changed = changed + nodes[nodes[i].parent].id_attr
+            i = i + 1
+        expect(changed).to_equal("b")
+
+    it "agree between the text and the pre-parsed matcher in every state":
+        val css = ":hover\{color:red} a:not(:hover)\{color:red} :is(:focus,:active) b\{color:red} li:hover ~ li\{color:red} " +
+            "ul:has(:focus-within)\{color:red} :focus-visible\{color:red} .k:hover:not(:active)\{color:red} " +
+            ":hover::selection\{color:red} :hover::before\{content:'x'} :hover:visited\{color:red} *:where(:hover,.k)\{color:red}"
+        val body = "<ul id=u><li id=a class=k><a id=l href='#'><b id=x>1</b></a></li><li id=b class=k>2</li></ul><input id=t>"
+        val page = is_page(css, body)
+        val nodes = parse_html(page)
+        for id in ["html", "u", "a", "l", "x", "b", "t"]:
+            for keyboard in [false, true]:
+                val verdict = simple_web_layout_debug_selector_parse_equivalence_with_state(page, 0 - 1, is_state(nodes, id, "x", id, keyboard))
+                expect(verdict.starts_with("ok checked=")).to_equal(true)
+                expect(verdict.starts_with("ok checked=0 ")).to_equal(false)
+
+describe "interaction state of a document":
+    it "names elements by the ordinal hit testing uses":
+        val page = is_page("", "<style>p\{}</style><p id=a>1</p><script>1</script><ul><li id=b>x<i id=c>y</i></li></ul><table><tr><td id=d>z</td></tr></table>")
+        expect(is_at(page, "path:0")).to_equal("a")
+        expect(is_at(page, "path:1/0")).to_equal("b")
+        expect(is_at(page, "path:1/0/0")).to_equal("c")
+        expect(is_at(page, "path:2/0/0/0")).to_equal("d")
+        expect(is_at(page, "path:")).to_equal("body")
+
+    it "is empty for no state and for elements the document does not have":
+        val nodes = parse_html(is_page("", "<p id=a>1</p>"))
+        val children = build_child_index(nodes)
+        expect(simple_web_interaction_bits(nodes, children, simple_web_interaction_none()).len()).to_equal(0)
+        for key in ["path:7", "path:0/3", "path:x", "nonsense", "path:-1"]:
+            val state = SimpleWebInteractionState(hovered_key: key, pressed_key: "", focused_key: "", focus_from_keyboard: false)
+            expect(simple_web_interaction_bits(nodes, children, state).len()).to_equal(0)
+
+    it "is taken once, so a nested document never sees it":
+        val nodes = parse_html(is_page("", "<p id=a>1</p>"))
+        val children = build_child_index(nodes)
+        expect(simple_web_interaction_armed()).to_equal(false)
+        simple_web_interaction_arm(is_state(nodes, "a", "-", "-", false))
+        expect(simple_web_interaction_armed()).to_equal(true)
+        expect(simple_web_interaction_take(nodes, children).len()).to_equal(nodes.len())
+        expect(simple_web_interaction_armed()).to_equal(false)
+        expect(simple_web_interaction_take(nodes, children).len()).to_equal(0)
+
+    it "leaves no trace in the next style pass":
+        val page = is_page("p:hover\{order:4}", "<p id=a>1</p>")
+        val nodes = parse_html(page)
+        val children = build_child_index(nodes)
+        val bits = simple_web_interaction_bits(nodes, children, is_state(nodes, "a", "-", "-", false))
+        expect(is_effects(page, nodes, bits)).to_equal("a 4 0")
+        expect(is_effects(page, nodes, [])).to_equal("")
+
+    it "shows the focus of typing fields after a mouse click, and of nothing else":
+        val kinds = ["text", "search", "email", "url", "tel", "password", "number", "date", "time", "month", "week", "datetime-local", "bogus", "color", "range", "file", "radio", "checkbox", "submit", "reset", "button"]
+        var shown: [text] = []
+        for kind in kinds:
+            val nodes = parse_html(is_page("", "<input id=f type={kind}>"))
+            val bits = simple_web_interaction_bits(nodes, build_child_index(nodes), is_state(nodes, "-", "-", "f", false))
+            if is_ids(nodes, bits, ":focus-visible") == "f":
+                shown.push(kind)
+        expect(shown.join(" ")).to_equal("text search email url tel password number date time month week datetime-local bogus")
+        val editable = parse_html(is_page("", "<div id=e contenteditable>x</div>"))
+        val bits = simple_web_interaction_bits(editable, build_child_index(editable), is_state(editable, "-", "-", "e", false))
+        expect(is_ids(editable, bits, ":focus-visible")).to_equal("e")
+
+describe "which elements a state change can restyle":
+    it "finds no rule in a page that does not test state":
+        expect(simple_web_state_rules("a\{color:red} .b:first-child\{order:1}").len()).to_equal(0)
+        expect(simple_web_state_rules("@media (hover:hover) and (any-hover:hover)\{a\{color:red}}").len()).to_equal(0)
+        expect(simple_web_state_rules(".btn-hover:hover\{color:red}").len()).to_equal(1)
+
+    it "reduces a compound to its tag, id and classes":
+        val rules = simple_web_state_rules("body a.nav.on:hover > b, #go:focus-visible\{x:y} .card:not(.off):hover .title\{x:y}")
+        expect(rules.len()).to_equal(3)
+        expect(simple_web_state_rules_touch(rules, 1, "a", "", "on nav")).to_equal(true)
+        expect(simple_web_state_rules_touch(rules, 1, "a", "", "nav")).to_equal(false)
+        expect(simple_web_state_rules_touch(rules, 1, "b", "", "on nav")).to_equal(false)
+        expect(simple_web_state_rules_touch(rules, 8, "button", "go", "")).to_equal(true)
+        expect(simple_web_state_rules_touch(rules, 4, "button", "go", "")).to_equal(false)
+
+    it "treats a compound it cannot reduce as touching everything":
+        for css in [":hover\{}", "*:hover\{}", ".a:not(:hover)\{}", "a[href]:hover\{}", ".x\{&:hover\{}}", "b:is(.a, .c):hover\{}", ".a\\:b:hover\{}", "a/**/:hover\{}"]:
+            expect(simple_web_state_rules_touch(simple_web_state_rules(css), 1, "p", "", "")).to_equal(true)

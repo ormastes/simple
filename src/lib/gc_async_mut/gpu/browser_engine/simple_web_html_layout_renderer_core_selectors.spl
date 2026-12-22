@@ -335,7 +335,13 @@ fn _option_needs_ctx(opt: text) -> bool:
         opt.contains(":empty") or opt.contains(":has(") or
         # Decided from the ancestors. Outside a context match (`_sel_depth`
         # 0, `::selection` hosts) there is no later phase to defer to.
-        (_sel_depth > 0 and opt.contains(":disabled"))
+        (_sel_depth > 0 and (
+            opt.contains(":disabled") or
+            (_sel_states_live and (
+                opt.contains(":hover") or opt.contains(":active") or
+                opt.contains(":focus")
+            ))
+        ))
     )
 
 fn _pseudo_list_matches(
@@ -481,6 +487,9 @@ fn simple_match(
         elif pseudo == "disabled":
             if not _disabled_base_matches(tag, attr_selector_matches(attrs.lower(), "disabled")):
                 return false
+        elif _state_pseudo_deferred(pseudo):
+            # Decided by _pseudo_ctx_matches() from the pass's state bits.
+            pass
         elif _is_interaction_state_pseudo(pseudo, attrs):
             return false
         elif pseudo == "root":
@@ -556,6 +565,50 @@ fn _node_is_disabled(nodes: [HNode], ctx: SelectorContext, idx: i32) -> bool:
         child = anc
         anc = nodes[anc].parent as i32
     false
+
+# Interaction state of one style pass (:hover, :active, :focus...): one bit set
+# per node in SelectorContext.state_bits, filled by the caller from the live
+# session. `_sel_states_live` is on only while a pass WITH such bits runs; in
+# every other pass these pseudo-classes parse and match exactly as unsatisfied
+# ones, so a page without state costs and yields what it always did.
+val STATE_HOVER: i32 = 1
+val STATE_ACTIVE: i32 = 2
+val STATE_FOCUS: i32 = 4
+val STATE_FOCUS_VISIBLE: i32 = 8
+val STATE_FOCUS_WITHIN: i32 = 16
+var _sel_states_live: bool = false
+
+# Brackets a style pass. Must be set before the pass parses its selectors.
+# reason: internal switch between the style pass and the selector matcher.
+# @allow(primitive_api)
+pub fn selector_states_set_live(live: bool):
+    _sel_states_live = live
+
+# The state bit a pseudo-class name tests, 0 for every other name.
+# reason: internal bit code shared with the oracle and specs.
+# @allow(primitive_api)
+pub fn selector_state_bit(pseudo: text) -> i32:
+    if pseudo == "hover":
+        return STATE_HOVER
+    if pseudo == "active":
+        return STATE_ACTIVE
+    if pseudo == "focus":
+        return STATE_FOCUS
+    if pseudo == "focus-visible":
+        return STATE_FOCUS_VISIBLE
+    if pseudo == "focus-within":
+        return STATE_FOCUS_WITHIN
+    0
+
+# Without a document context (`_sel_depth` 0) no node is known, so the
+# pseudo-class stays unsatisfied there.
+fn _state_pseudo_deferred(pseudo: text) -> bool:
+    _sel_states_live and _sel_depth > 0 and selector_state_bit(pseudo) != 0
+
+fn _node_has_state(ctx: SelectorContext, idx: i32, bit: i32) -> bool:
+    if idx < 0 or idx >= ctx.state_bits.len():
+        return false
+    (ctx.state_bits[idx] & bit) != 0
 
 # Interaction/UA-state pseudo-classes a static renderer must treat as
 # unsatisfied. (`:disabled` never gets here from simple_match().)
@@ -1130,6 +1183,9 @@ fn _pseudo_ctx_matches(sel: text, nodes: [HNode], ctx: SelectorContext, idx: i32
         elif pseudo == "disabled":
             if not _node_is_disabled(nodes, ctx, idx):
                 return false
+        elif _state_pseudo_deferred(pseudo):
+            if not _node_has_state(ctx, idx, selector_state_bit(pseudo)):
+                return false
         elif not (
             pseudo == "root" or pseudo == "hover" or pseudo == "active" or
             pseudo == "focus" or pseudo == "focus-visible" or
@@ -1210,6 +1266,9 @@ val PSEUDO_FIRST_OF_TYPE: i32 = 16
 val PSEUDO_LAST_OF_TYPE: i32 = 17
 val PSEUDO_ONLY_OF_TYPE: i32 = 18
 val PSEUDO_DISABLED: i32 = 19
+# Interaction states: this base plus the state bit. Only parsed as such while
+# a pass has state (see _sel_states_live); otherwise the part is dead.
+val PSEUDO_STATE_BASE: i32 = 100
 
 # Attribute operators, in the order `attr_selector_matches` probes them.
 val ATTR_OP_PRESENT: i32 = 0     # bare [name]
@@ -1513,9 +1572,13 @@ fn _pseudo_code_for(name: text) -> i32:
         return PSEUDO_DISABLED
     if name == "has":
         return PSEUDO_HAS
-    # hover/active/focus/focus-visible/focus-within/visited/target/
-    # placeholder-shown/autofill are unconditionally unsatisfied for a static
-    # render, and every other name is unknown; both make the part dead.
+    if _sel_states_live:
+        val state_bit = selector_state_bit(name)
+        if state_bit != 0:
+            return PSEUDO_STATE_BASE + state_bit
+    # visited/target/placeholder-shown/autofill (and hover/active/focus... in a
+    # pass without state) are unsatisfied, and every other name is unknown;
+    # both make the part dead.
     0 - 1
 
 # Pre-decode an An+B argument with the shared evaluator (css_nth.spl):
@@ -1766,6 +1829,9 @@ fn simple_match_parsed(
         elif code == PSEUDO_DISABLED:
             if not _disabled_base_matches(tag, attr_selector_matches(attrs.lower(), "disabled")):
                 return false
+        elif code > PSEUDO_STATE_BASE:
+            if _sel_depth == 0:
+                return false
         elif code == PSEUDO_ROOT:
             if tag != "html":
                 return false
@@ -1833,6 +1899,9 @@ fn _pseudo_ctx_matches_parsed(
         elif code == PSEUDO_DISABLED:
             if not _node_is_disabled(nodes, ctx, idx):
                 return false
+        elif code > PSEUDO_STATE_BASE:
+            if not _node_has_state(ctx, idx, code - PSEUDO_STATE_BASE):
+                return false
         pi = pi + 1
     not _sel_budget_blown()
 
@@ -1884,6 +1953,9 @@ pub fn simple_match_parsed_node(p: ParsedSel, nd: HNode) -> bool:
                 return false
         elif code == PSEUDO_DISABLED:
             if not _disabled_base_matches(nd.tag, (nd.attr_mask & HNODE_ATTR_DISABLED_BIT) != 0u32):
+                return false
+        elif code > PSEUDO_STATE_BASE:
+            if _sel_depth == 0:
                 return false
         elif code == PSEUDO_ROOT:
             if nd.tag != "html":
