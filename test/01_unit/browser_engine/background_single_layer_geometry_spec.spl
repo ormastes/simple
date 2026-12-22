@@ -11,12 +11,19 @@ lists of several layers and one layer that repeats.
 Expected pictures are Chromium's (Electron 42.5.0, 300x40 box at 10,10):
 `50px 10px` at `20px 5px` paints 50x10 at 30,15; `3px 100%` at `9px 0px`
 paints 3x40 at 19,10; `100% 1px` at `0px 100%` paints 300x1 at 10,49.
+
+The `background` shorthand may name the colour inside its final layer, before
+or after the image. Chromium paints `#eeeeff linear-gradient(...) 20px 5px /
+50px 10px no-repeat` as the colour with one 50x10 tile at 30,15; we painted
+the colour without the tile, and with the colour last nothing at all. The
+layer is now read as the list form, the colour as its own last entry.
 Readers: maintainers of the background paint path.
 """
 # @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_foundation.spl
 use std.spec
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{
-    gradient_layer_list, gradient_layer_list_apply_longhands
+    gradient_layer_list, gradient_layer_list_apply_longhands, gradient_final_layer_color_split,
+    gradient_layer_list_color_text
 }
 
 fn sl_opaque() -> text:
@@ -76,3 +83,43 @@ describe "what is not a gradient layer":
     it "is not rewritten":
         expect(gradient_layer_list_apply_longhands("url(a.png)", "50px 10px", "20px 5px", "no-repeat")).to_equal("")
         expect(gradient_layer_list_apply_longhands("none", "50px 10px", "20px 5px", "no-repeat")).to_equal("")
+
+describe "the background shorthand with the colour inside its final layer":
+    it "takes the colour before the gradient":
+        val out = gradient_final_layer_color_split("#eeeeff " + sl_opaque() + " 20px 5px / 50px 10px no-repeat")
+        expect(out).to_equal(sl_opaque() + " 20px 5px / 50px 10px no-repeat, #eeeeff")
+        expect(gradient_layer_list_color_text(out)).to_equal("#eeeeff")
+        expect(gradient_layer_list(out).len()).to_equal(1)
+
+    it "takes the colour after the tail":
+        val out = gradient_final_layer_color_split(sl_opaque() + " 20px 5px / 50px 10px no-repeat #eeeeff")
+        expect(out).to_equal(sl_opaque() + " 20px 5px / 50px 10px no-repeat, #eeeeff")
+        expect(gradient_layer_list(out).len()).to_equal(1)
+
+    it "takes a colour function, a colour name and transparent":
+        expect(gradient_final_layer_color_split(sl_fading() + " 0px 100% / 100% 1px no-repeat rgba(238, 238, 255, 0.5)")).to_equal(sl_fading() + " 0px 100% / 100% 1px no-repeat, rgba(238, 238, 255, 0.5)")
+        expect(gradient_final_layer_color_split("white " + sl_opaque() + " no-repeat")).to_equal(sl_opaque() + " no-repeat, white")
+        expect(gradient_final_layer_color_split(sl_opaque() + " transparent")).to_equal(sl_opaque() + ", transparent")
+
+    it "splits only the final layer of a list":
+        val first = sl_fading() + " 0px 0px / 100% 1px no-repeat"
+        expect(gradient_final_layer_color_split(first + ", " + sl_opaque() + " 9px 0px / 3px 100% no-repeat #eeeeff")).to_equal(first + ", " + sl_opaque() + " 9px 0px / 3px 100% no-repeat, #eeeeff")
+
+    it "then gives the layer its tile like any other":
+        val split = gradient_final_layer_color_split("#eeeeff " + sl_opaque() + " 20px 5px / 50px 10px no-repeat")
+        expect(gradient_layer_list_apply_longhands(split, "", "", "")).to_equal(sl_opaque() + " 20px 5px / 50px 10px no-repeat, #eeeeff")
+
+    it "leaves alone what has no colour beside the gradient":
+        expect(gradient_final_layer_color_split(sl_opaque() + " 20px 5px / 50px 10px no-repeat")).to_equal("")
+        expect(gradient_final_layer_color_split(sl_opaque())).to_equal("")
+        expect(gradient_final_layer_color_split(sl_opaque() + ", #eeeeff")).to_equal("")
+        expect(gradient_final_layer_color_split("#eeeeff")).to_equal("")
+        expect(gradient_final_layer_color_split("")).to_equal("")
+
+    it "leaves alone what it cannot read":
+        # a keyword is not a colour
+        expect(gradient_final_layer_color_split(sl_opaque() + " left top no-repeat")).to_equal("")
+        # the colour between image and tail, a url layer, a box keyword in the tail
+        expect(gradient_final_layer_color_split(sl_opaque() + " #eeeeff 20px 5px no-repeat")).to_equal("")
+        expect(gradient_final_layer_color_split("#eeeeff url(a.png) no-repeat")).to_equal("")
+        expect(gradient_final_layer_color_split("#eeeeff " + sl_opaque() + " padding-box")).to_equal("")
