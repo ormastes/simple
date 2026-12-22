@@ -1681,6 +1681,16 @@ impl<'a> MirLowerer<'a> {
                         };
                         let stored_val = self.copy_control_flow_array_place(value, stored_val, target.ty, ty)?;
                         let stored_ty = if stored_val != val_reg { TypeId::ANY } else { ty };
+                        // `UnboxFloat` (a tagged value into a raw float global)
+                        // yields an f64.
+                        let float_ty = if stored_val != val_reg && self.slot_holds_tagged_value(ty) {
+                            TypeId::F64
+                        } else {
+                            ty
+                        };
+                        let (converted, converted_ty) = self.convert_float_for_slot(target.ty, float_ty, stored_val)?;
+                        let (stored_val, stored_ty) =
+                            if converted != stored_val { (converted, converted_ty) } else { (stored_val, stored_ty) };
                         self.with_func(|func, current_block| {
                             let block = func.block_mut(current_block).unwrap();
                             block.instructions.push(MirInst::GlobalStore {
@@ -1758,6 +1768,11 @@ impl<'a> MirLowerer<'a> {
                         } else {
                             self.unbox_scalar_for_raw_slot(target.ty, ty, store_val)?
                         };
+                        // Both unboxing arms above yield an f64.
+                        let float_ty = if target_is_float && store_val != val_reg { TypeId::F64 } else { ty };
+                        let (converted, converted_ty) = self.convert_float_for_slot(target.ty, float_ty, store_val)?;
+                        let (store_val, store_ty) =
+                            if converted != store_val { (converted, converted_ty) } else { (store_val, ty) };
                         // Bug jit_struct_assignment_aliases_not_copies: `b = a`
                         // re-assignment of an existing value-struct PLACE must
                         // copy, mirroring the Let arm's site G.
@@ -1896,7 +1911,7 @@ impl<'a> MirLowerer<'a> {
                             block.instructions.push(MirInst::Store {
                                 addr: addr_reg,
                                 value: store_val,
-                                ty,
+                                ty: store_ty,
                             });
                             if let Some(old) = old_val {
                                 if release_old_array {

@@ -20,7 +20,6 @@ Features:
 
 # Import thread operations from concurrency module
 use concurrency.threads.{spawn_isolated_with_args, available_parallelism, ThreadHandle}
-use concurrency.channels.Channel
 
 /**
 Parallel iterator trait.
@@ -40,6 +39,39 @@ trait ParIter<T>:
     # Apply a function for side effects in parallel.
     fn par_for_each(f: fn(T))
 
+# The result of one chunk, nil if its worker died. A refused spawn has handle 0
+# and never runs its closure, so the chunk is worked on here instead.
+pub fn par_chunk_result<T, R>(handle: ThreadHandle, chunk: [T], work: fn([T]) -> R) -> R?:
+    if handle.get_handle() <= 0:
+        return work(chunk)
+    val result = handle.join()
+    handle.free()
+    return result
+
+# Runs work on contiguous chunks of items, one thread each, in item order.
+fn par_run_chunks<T, R>(items: [T], threads: i64, work: fn([T]) -> R) -> [R]:
+    val n = items.len()
+    val chunk_size = (n + threads - 1) / threads
+    var chunks = []
+    var handles = []
+    var start = 0
+    while start < n:
+        val chunk = items[start:min(start + chunk_size, n)]
+        chunks.push(chunk)
+        handles.push(spawn_isolated_with_args(chunk, 0, \data, _: work(data)))
+        start = start + chunk_size
+    # A nil result fails only after every join. A worker panic ends the call at once.
+    var results = []
+    var lost = false
+    for i in range(chunks.len()):
+        if val result = par_chunk_result(handles[i], chunks[i], work):
+            results.push(result)
+        else:
+            lost = true
+    if lost:
+        panic("a parallel worker stopped without a result")
+    return results
+
 /**
 Parallel map over a list.
 
@@ -51,8 +83,9 @@ Divides work across multiple threads.
 [1, 4, 9, 16, 25, 36, 49, 64]
 ```
 */
-fn par_map<T, R>(items: [T], func: fn(T) -> R, num_threads: i64 = 0) -> [R]:
-    val n = len(items)
+@allow(primitive_api) # reason: stdlib primitive boundary
+pub fn par_map<T, R>(items: [T], func: fn(T) -> R, num_threads: i64 = 0) -> [R]:
+    val n = items.len()
     if n == 0:
         return []
 
@@ -63,46 +96,19 @@ fn par_map<T, R>(items: [T], func: fn(T) -> R, num_threads: i64 = 0) -> [R]:
 
     # For small workloads, run sequentially
     if n <= threads:
-        val results = []
+        var results = []
         for item in items:
             results.push(func(item))
         return results
 
-    # Divide into chunks
-    val chunk_size = (n + threads - 1) / threads
-    val result_channels = []
-    val handles = []
-
-    for i in range(threads):
-        val start = i * chunk_size
-        val end = min(start + chunk_size, n)
-        if start >= n:
-            break
-
-        val chunk = items[start:end]
-        val ch = Channel.new()
-        result_channels.push(ch)
-
-        val handle = spawn_isolated_with_args(chunk, ch) \data, result_ch:
-            val results = []
-            for item in data:
-                results.push(func(item))
-            result_ch.send(results)
-        handles.push(handle)
-
-    # Collect results
-    val results = []
-    for ch in result_channels:
-        # `recv()` is `Any?` (nil when the channel closed empty); an empty
-        # chunk contributes nothing, so fold nil to [].
-        val chunk_results = ch.recv() ?? []
-        results.extend(chunk_results)
-
-    # Cleanup
-    for handle in handles:
-        handle.join()
-        handle.free()
-
+    val work = \chunk:
+        var mapped = []
+        for item in chunk:
+            mapped.push(func(item))
+        mapped
+    var results = []
+    for part in par_run_chunks(items, threads, work):
+        results.extend(part)
     return results
 
 /**
@@ -114,8 +120,9 @@ Parallel filter over a list.
 [2, 4, 6, 8]
 ```
 */
-fn par_filter<T>(items: [T], predicate: fn(T) -> bool, num_threads: i64 = 0) -> [T]:
-    val n = len(items)
+@allow(primitive_api) # reason: stdlib primitive boundary
+pub fn par_filter<T>(items: [T], predicate: fn(T) -> bool, num_threads: i64 = 0) -> [T]:
+    val n = items.len()
     if n == 0:
         return []
 
@@ -125,45 +132,21 @@ fn par_filter<T>(items: [T], predicate: fn(T) -> bool, num_threads: i64 = 0) -> 
         num_threads
 
     if n <= threads:
-        val results = []
+        var results = []
         for item in items:
             if predicate(item):
                 results.push(item)
         return results
 
-    val chunk_size = (n + threads - 1) / threads
-    val result_channels = []
-    val handles = []
-
-    for i in range(threads):
-        val start = i * chunk_size
-        val end = min(start + chunk_size, n)
-        if start >= n:
-            break
-
-        val chunk = items[start:end]
-        val ch = Channel.new()
-        result_channels.push(ch)
-
-        val handle = spawn_isolated_with_args(chunk, ch) \data, result_ch:
-            val filtered = []
-            for item in data:
-                if predicate(item):
-                    filtered.push(item)
-            result_ch.send(filtered)
-        handles.push(handle)
-
-    val results = []
-    for ch in result_channels:
-        # `recv()` is `Any?` (nil when the channel closed empty); an empty
-        # chunk contributes nothing, so fold nil to [].
-        val chunk_results = ch.recv() ?? []
-        results.extend(chunk_results)
-
-    for handle in handles:
-        handle.join()
-        handle.free()
-
+    val work = \chunk:
+        var filtered = []
+        for item in chunk:
+            if predicate(item):
+                filtered.push(item)
+        filtered
+    var results = []
+    for part in par_run_chunks(items, threads, work):
+        results.extend(part)
     return results
 
 /**
@@ -175,13 +158,14 @@ Parallel reduce over a list.
 36
 ```
 */
-fn par_reduce<T, R>(
+@allow(primitive_api) # reason: stdlib primitive boundary
+pub fn par_reduce<T, R>(
     items: [T],
     initial: R,
     reducer: fn(R, T) -> R,
     num_threads: i64 = 0
 ) -> R:
-    val n = len(items)
+    val n = items.len()
     if n == 0:
         return initial
 
@@ -191,45 +175,19 @@ fn par_reduce<T, R>(
         num_threads
 
     if n <= threads:
-        val result = initial
+        var result = initial
         for item in items:
             result = reducer(result, item)
         return result
 
-    val chunk_size = (n + threads - 1) / threads
-    val result_channels = []
-    val handles = []
-
-    for i in range(threads):
-        val start = i * chunk_size
-        val end = min(start + chunk_size, n)
-        if start >= n:
-            break
-
-        val chunk = items[start:end]
-        val ch = Channel.new()
-        result_channels.push(ch)
-
-        val handle = spawn_isolated_with_args(chunk, ch) \data, result_ch:
-            val partial = initial
-            for item in data:
-                partial = reducer(partial, item)
-            result_ch.send(partial)
-            return nil
-        handles.push(handle)
-
-    # Combine partial results
-    val result = initial
-    for ch in result_channels:
-        # `recv()` is `Any?`; a closed-empty channel contributes no partial,
-        # so skip it rather than feeding nil to the reducer.
-        if val partial = ch.recv():
-            result = reducer(result, partial)
-
-    for handle in handles:
-        handle.join()
-        handle.free()
-
+    val work = \chunk:
+        var partial = initial
+        for item in chunk:
+            partial = reducer(partial, item)
+        [partial]  # boxed: a nil partial is a result, a nil join is not
+    var result = initial
+    for partial in par_run_chunks(items, threads, work):
+        result = reducer(result, partial[0])
     return result
 
 /**
@@ -245,8 +203,9 @@ Executes function for side effects.
 15
 ```
 */
-fn par_for_each<T>(items: [T], func: fn(T), num_threads: i64 = 0):
-    val n = len(items)
+@allow(primitive_api) # reason: stdlib primitive boundary
+pub fn par_for_each<T>(items: [T], func: fn(T), num_threads: i64 = 0):
+    val n = items.len()
     if n == 0:
         return
 
@@ -260,27 +219,12 @@ fn par_for_each<T>(items: [T], func: fn(T), num_threads: i64 = 0):
             func(item)
         return
 
-    val chunk_size = (n + threads - 1) / threads
-    val handles = []
-
-    for i in range(threads):
-        val start = i * chunk_size
-        val end = min(start + chunk_size, n)
-        if start >= n:
-            break
-
-        val chunk = items[start:end]
-        val ch = Channel.new()
-
-        val handle = spawn_isolated_with_args(chunk, ch) \data, _:
-            for item in data:
-                func(item)
-            return nil
-        handles.push(handle)
-
-    for handle in handles:
-        handle.join()
-        handle.free()
+    val work = \chunk:
+        for item in chunk:
+            func(item)
+        true
+    par_run_chunks(items, threads, work)
+    return
 
 /**
 Parallel find - find first element matching predicate.
@@ -288,7 +232,7 @@ Parallel find - find first element matching predicate.
 Note: Returns first found, not necessarily first in order.
 */
 fn par_find<T>(items: [T], predicate: fn(T) -> bool, num_threads: i64 = 0) -> Option<T>:
-    val n = len(items)
+    val n = items.len()
     if n == 0:
         return Option.None
 
@@ -363,11 +307,11 @@ fn par_chunks<T, R>(
     processor: fn([T]) -> R,
     num_threads: i64 = 0
 ) -> [R]:
-    val n = len(items)
+    val n = items.len()
     if n == 0:
         return []
 
-    val chunks = []
+    var chunks = []
     for i in range(0, n, chunk_size):
         val end = min(i + chunk_size, n)
         chunks.push(items[i:end])
@@ -381,7 +325,7 @@ Map and flatten results.
 */
 fn par_flat_map<T, R>(items: [T], func: fn(T) -> [R], num_threads: i64 = 0) -> [R]:
     val mapped = par_map(items, func, num_threads)
-    val results = []
+    var results = []
     for sub in mapped:
         results.extend(sub)
     return results

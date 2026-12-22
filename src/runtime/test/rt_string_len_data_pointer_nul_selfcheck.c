@@ -7,7 +7,7 @@
  * (SCV digested 4158 of 11465 bytes of identity_corrections.spl).
  * Bug doc: doc/08_tracking/bug/optional_text_unwrap_truncates_at_nul_2026-10-25.md
  *
- * Build/run (hosted): clang -O1 -I src/runtime -o rt_sl src/runtime/test/rt_string_len_data_pointer_nul_selfcheck.c src/runtime/runtime.c && ./rt_sl
+ * Build/run (hosted): run by test/01_unit/runtime/text_data_pointer_len_nul_spec.spl, which holds the command.
  * Exit 0 = PASS. */
 #include "../runtime_native.c"
 #include <assert.h>
