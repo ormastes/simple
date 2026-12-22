@@ -93,7 +93,7 @@ impl Fat32Filesystem:
         self.root_dir_data = out
         Ok(())
 
-    fn _alloc_dirent_slots(self, dev: BlockDevice, dir_cluster: u32, count: i32) -> Result<i32, i32>:
+    fn _alloc_dirent_slots(self, dev: BlockDevice, dir_cluster: u32, count: i32, grown: i32) -> Result<i32, i32>:
         """Reserve `count` CONSECUTIVE free 32-byte slots in a directory.
 
         A slot is free when its first byte is 0x00 (never used — and therefore
@@ -135,7 +135,11 @@ impl Fat32Filesystem:
                 run = 0
                 run_start = -1
             idx = idx + 1
-        # Not enough contiguous room — grow the directory by one cluster.
+        # Not enough contiguous room — grow the directory by one cluster. A
+        # name needs at most 21 slots and a cluster has at least 16, so two are
+        # enough unless the disk lost the zeroing writes.
+        if grown == 2:
+            return Err(EIO)
         val ch = self._dir_chain(dev, dir_cluster)
         if ch.is_err():
             return Err(ch.unwrap_err())
@@ -150,8 +154,7 @@ impl Fat32Filesystem:
         val ap = self.append_cluster(dev, chain[chain.len() - 1], nc)
         if ap.is_err():
             return Err(ap.unwrap_err())
-        # Every new cluster adds free slots at the end, so this terminates.
-        self._alloc_dirent_slots(dev, dir_cluster, count)
+        self._alloc_dirent_slots(dev, dir_cluster, count, grown + 1)
 
     fn _link_entry(self, dev: BlockDevice, dir_cluster: u32, name: text, attr: u8, cluster: u32, size: u32) -> Result<Fat32SlotAddr, i32>:
         """Create one named entry in `dir_cluster`, emitting an LFN chain when
@@ -187,7 +190,7 @@ impl Fat32Filesystem:
             nslots = 0
 
         val total_slots = nslots + 1
-        val fo_r = self._alloc_dirent_slots(dev, dir_cluster, total_slots)
+        val fo_r = self._alloc_dirent_slots(dev, dir_cluster, total_slots, 0)
         if fo_r.is_err():
             return Err(fo_r.unwrap_err())
         val flat_off = fo_r.unwrap()
