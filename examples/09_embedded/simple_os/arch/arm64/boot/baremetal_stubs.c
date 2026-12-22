@@ -9210,20 +9210,43 @@ int64_t rt_raw_f64_to_string(double value)
     return (int64_t)rt_string_from_cstr(buf);
 }
 
+/* A user enum variant named `None`. The larger hdr.size marks it; the
+ * RuntimeEnum layout the other accessors read is unchanged. */
+typedef struct {
+    RuntimeEnum base;
+    uint64_t    named_none;
+} NamedNoneEnum;
+
 int64_t rt_enum_new_none(int32_t enum_id, int32_t discriminant, int64_t payload)
 {
-    return (int64_t)rt_enum_new((RuntimeValue)enum_id, (RuntimeValue)discriminant, (RuntimeValue)payload);
+    NamedNoneEnum *e = (NamedNoneEnum *)malloc(sizeof(NamedNoneEnum));
+    if (!e) return NIL_VALUE;
+    e->base.hdr.type = HEAP_ENUM;
+    e->base.hdr.size = (uint32_t)sizeof(NamedNoneEnum);
+    e->base.enum_id = (uint32_t)enum_id;
+    e->base.discriminant = (uint32_t)discriminant;
+    e->base.payload = arm_string_pin((RuntimeValue)payload);
+    e->named_none = 1;
+    return (int64_t)ENCODE_PTR(e);
 }
 
+/* 1 for nil, Option None or a user `None` variant */
 int8_t rt_is_none_variant(int64_t value)
 {
-    return rt_is_none((RuntimeValue)value) ? 1 : 0;
+    if (IS_NIL((RuntimeValue)value)) return 1;
+    RuntimeEnum *e = _rt_enum_cast((RuntimeValue)value);
+    if (!e) return 0;
+    if (e->hdr.size == (uint32_t)sizeof(NamedNoneEnum) &&
+        ((NamedNoneEnum *)e)->named_none == 1) return 1;
+    return e->enum_id == 1u && rt_is_none((RuntimeValue)value) ? 1 : 0;
 }
 
+/* Option payload; any other value, including a user enum or a Result, is
+ * returned unchanged (hosted: runtime_native.c). */
 int64_t rt_unwrap_or_self(int64_t value)
 {
     RuntimeEnum *e = _rt_enum_cast((RuntimeValue)value);
-    if (e) return (int64_t)e->payload;
+    if (e && e->enum_id == 1u) return (int64_t)e->payload;
     return value;
 }
 
