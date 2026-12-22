@@ -1,0 +1,194 @@
+# Argon2id vectors as a standalone program, for the native-compiled lane.
+#
+#   argon2id_native_vectors                 all vectors; exit 1 on any mismatch
+#   argon2id_native_vectors quick                   the vectors with m <= 1 MiB
+#   argon2id_native_vectors time <m> <t> <p> [n]   n timed derivations (default 1);
+#                                           peak RSS must not grow with n
+#
+# The interpreter spec argon2id_vectors_spec.spl cannot see native codegen
+# defects: a compiled `u64 >> 32` that shifted arithmetically broke every tag
+# while the interpreter stayed right. Run through argon2id_native_vectors_test.shs.
+#
+# Provenance: "rfc" is RFC 9106 section 5.3; "phc" are the published vectors of
+# the PHC reference implementation (phc-winner-argon2 src/test.c, v=0x13);
+# "ref" were generated with that reference library (libargon2.so.1).
+use std.sffi.cli_args.{cli_get_args}
+use std.common.crypto.argon2.{argon2id_bytes, argon2id_bytes_ks}
+use std.common.crypto.blake2.{_blake2b_core}
+use std.common.crypto.blake2s.{blake2s_hash}
+use std.common.crypto.types.{bytes_to_hex, crypto_text_to_bytes}
+use std.nogc_sync_mut.io.time_ops.{current_time_ms}
+
+fn _fill(value: i64, count: i64) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < count:
+        out.push(value.to_u8())
+        i = i + 1
+    out
+
+fn _check(label: text, actual: text, expected: text) -> i64:
+    if actual == expected:
+        print "PASS {label}"
+        return 0
+    print "FAIL {label}: got {actual} want {expected}"
+    1
+
+fn _vector(label: text, t: i64, m: i64, p: i64, tag_len: i64, expected: text) -> i64:
+    val tag = argon2id_bytes(crypto_text_to_bytes("password"), crypto_text_to_bytes("somesalt"), t, m, p, tag_len)
+    _check(label, bytes_to_hex(tag), expected)
+
+fn _quick() -> i64:
+    var bad = 0
+    bad = bad + _check("rfc9106-5.3 m=32 t=3 p=4",
+        bytes_to_hex(argon2id_bytes_ks(_fill(1, 32), _fill(2, 16), _fill(3, 8), _fill(4, 12), 3, 32, 4, 32)),
+        "0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659")
+    # The smallest block matrix: two columns per segment.
+    bad = bad + _vector("ref m=8 t=1 p=1", 1, 8, 1, 32,
+        "f137f8e186a403a679ccd0606e5ab5dcdafe43c1640855ac8c6e33e9bd63eeb3")
+    bad = bad + _vector("phc m=256 t=2 p=1", 2, 256, 1, 32,
+        "9dfeb910e80bad0311fee20f9c0e2b12c17987b4cac90c2ef54d5b3021c68bfe")
+    bad = bad + _vector("phc m=256 t=2 p=2", 2, 256, 2, 32,
+        "6d093c501fd5999645e0ea3bf620d7b8be7fd2db59c20d9fff9539da2bf57037")
+    # Two Argon2i address blocks per segment.
+    bad = bad + _vector("ref m=1024 t=1 p=1", 1, 1024, 1, 32,
+        "c8e9aedc956f6a7dff0a4d42940df628623f328ea1235005abac933c57093e23")
+    bad = bad + _vector("ref m=1024 t=3 p=4", 3, 1024, 4, 32,
+        "e3c3ff0547f31c037b332f7539fe30f6be8aabc4cf765d10eb34847a8f3fa43c")
+    # m not a multiple of 4p: H0 takes m, the block matrix takes m' = 1024.
+    bad = bad + _vector("ref m=1027 t=1 p=2 taglen=96", 1, 1027, 2, 96,
+        "774c897d66330e1c9a17a43e127c54dd03e02c11f5056c8e8ad3f8aee2a5e9e66f3c36c38c2ded42f3be6fe3a8641f348b689cd5718a37f1d9eebb28be54f830bb249e1c117d787e1bb6de64de0a8ed3b657bf06fc7497b884b85b84353ea554")
+    bad
+
+fn _message() -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < 200:
+        out.push(((i * 7 + 3) & 255).to_u8())
+        i = i + 1
+    out
+
+# Same inputs as blake2_digest_sizes_spec.spl; values from python3 hashlib.
+fn _digest_sizes() -> i64:
+    var bad = 0
+    bad = bad + _check("blake2b size=1", bytes_to_hex(_blake2b_core(_message(), 1)),
+        "6d")
+    bad = bad + _check("blake2b size=3", bytes_to_hex(_blake2b_core(_message(), 3)),
+        "587bb3")
+    bad = bad + _check("blake2b size=4", bytes_to_hex(_blake2b_core(_message(), 4)),
+        "7729114f")
+    bad = bad + _check("blake2b size=5", bytes_to_hex(_blake2b_core(_message(), 5)),
+        "bf05475e3e")
+    bad = bad + _check("blake2b size=7", bytes_to_hex(_blake2b_core(_message(), 7)),
+        "8b5f6b67febe8d")
+    bad = bad + _check("blake2b size=8", bytes_to_hex(_blake2b_core(_message(), 8)),
+        "d8464c7ec940009d")
+    bad = bad + _check("blake2b size=9", bytes_to_hex(_blake2b_core(_message(), 9)),
+        "2e40e621bd1d489ae7")
+    bad = bad + _check("blake2b size=20", bytes_to_hex(_blake2b_core(_message(), 20)),
+        "6c2522035bd730a0a8b8b833b9db1a1e2d9ab2c3")
+    bad = bad + _check("blake2b size=31", bytes_to_hex(_blake2b_core(_message(), 31)),
+        "82e9867b06aa27befa8e1823d13191b8c12fbe2109c84a682ddad219def9d3")
+    bad = bad + _check("blake2b size=33", bytes_to_hex(_blake2b_core(_message(), 33)),
+        "c00fc06ae9ba402c1b4c166a426249b5a1043ef482522c93a79a631933d144d183")
+    bad = bad + _check("blake2b size=37", bytes_to_hex(_blake2b_core(_message(), 37)),
+        "2edf4bf2501168185a27cd76d23f8d3fe055fdc632c83a4b86c00b5c018768f1b0127b30b0")
+    bad = bad + _check("blake2b size=63", bytes_to_hex(_blake2b_core(_message(), 63)),
+        "c6bb343548d74746b3522b17358502450401b42245877192dd569845ccf335abe4dce19e4c9de9b8662de072aa9202fa26c64561bdea73311d59d47ad3b805")
+    bad = bad + _check("blake2b size=64", bytes_to_hex(_blake2b_core(_message(), 64)),
+        "dd82e80ef6e0facfb1ec5ba72c332ce8fad2a6dbbab6f91bd476934b3cd4f9be5032507da1db0ad87480720bb2d674712fc2fc1f0bfabc52dc1f5c4e91cae09e")
+    var key: [u8] = []
+    var i = 0
+    while i < 16:
+        key.push(i.to_u8())
+        i = i + 1
+    bad = bad + _check("blake2s size=1", bytes_to_hex(blake2s_hash(key, 1u32, _message())),
+        "10")
+    bad = bad + _check("blake2s size=2", bytes_to_hex(blake2s_hash(key, 2u32, _message())),
+        "b405")
+    bad = bad + _check("blake2s size=3", bytes_to_hex(blake2s_hash(key, 3u32, _message())),
+        "01d1f2")
+    bad = bad + _check("blake2s size=5", bytes_to_hex(blake2s_hash(key, 5u32, _message())),
+        "d46ad14c71")
+    bad = bad + _check("blake2s size=7", bytes_to_hex(blake2s_hash(key, 7u32, _message())),
+        "9045dababe3eec")
+    bad = bad + _check("blake2s size=17", bytes_to_hex(blake2s_hash(key, 17u32, _message())),
+        "33833574877b9d83d2f7ae5ffd9297d0e5")
+    bad = bad + _check("blake2s size=20", bytes_to_hex(blake2s_hash(key, 20u32, _message())),
+        "72dd581d83e87dd593b5b8f7632a3f3ea17b00d2")
+    bad = bad + _check("blake2s size=31", bytes_to_hex(blake2s_hash(key, 31u32, _message())),
+        "d7d4b9d9ded2b28d4e6da36b645b8c0f19e2b91e9c10f49f8c6a611ac4b845")
+    bad = bad + _check("blake2s size=32", bytes_to_hex(blake2s_hash(key, 32u32, _message())),
+        "bd5b81b7b206e7be7cfb875d10229a7bfa8070b4f651b0a3741fbc41d39ca6fd")
+    bad
+
+# Tags whose last BLAKE2b chunk ends inside a word.
+fn _tag_lengths() -> i64:
+    var bad = 0
+    bad = bad + _vector("ref m=16 t=1 p=1 taglen=4", 1, 16, 1, 4,
+        "a9dd8722")
+    bad = bad + _vector("ref m=16 t=1 p=1 taglen=5", 1, 16, 1, 5,
+        "95f34f2ab8")
+    bad = bad + _vector("ref m=16 t=1 p=1 taglen=7", 1, 16, 1, 7,
+        "2882088c9fcfb0")
+    bad = bad + _vector("ref m=16 t=1 p=1 taglen=20", 1, 16, 1, 20,
+        "ac44ac6b29b0046893b08019f051550989e8edb4")
+    bad = bad + _vector("ref m=16 t=1 p=1 taglen=37", 1, 16, 1, 37,
+        "00bb3b020e32350aaee20830b42d7800e343f02ac390d28e491f3de7dee89afa3cba3aff72")
+    bad = bad + _vector("ref m=16 t=1 p=1 taglen=63", 1, 16, 1, 63,
+        "01a52f5eba54f65264da9bed82ed21de834c5681ca61bf028bd280550e7cc0029585e21d7fb642da7d920e1b61c4ea9920454114e138da6e80a2f9a2f3ab6e")
+    bad = bad + _vector("ref m=16 t=1 p=1 taglen=64", 1, 16, 1, 64,
+        "bece5e6ce84c25be1ef6f2655a757a1e7c1726c41151361a6749329d8069e8924ac668fb2b251ce04b59b0d6ccb8f0de3d704da6d19d7843808eb03ad533b9f9")
+    bad = bad + _vector("ref m=16 t=1 p=1 taglen=65", 1, 16, 1, 65,
+        "e3c9690c6a3c835c7df44c3534f2dc45ba39e408b5ba6c20aae383f7c48f2ac94a49493245f84a1ca6e0650c3cee70b919c678aada99dbca7beaf7d5edde08fa24")
+    bad = bad + _vector("ref m=16 t=1 p=1 taglen=100", 1, 16, 1, 100,
+        "5cda8e426e892c87fdf7f752f7ee113cc798c25ddb387b2d140cb3a8c8eada854fda0e3c35dc5a7300a90213e4f0b885c2f4c78f152eca382a569228298fd00133a8755f6c2502456647e7ccef9fe69846a9f4e0766cea531cdb70e97308290e221cb70f")
+    bad
+
+# Out-of-range parameters return no tag, and return at once.
+fn _rejections() -> i64:
+    var bad = 0
+    bad = bad + _vector("reject t=1025", 1025, 256, 1, 32, "")
+    bad = bad + _vector("reject m=4194305", 1, 4194305, 1, 32, "")
+    bad = bad + _vector("reject taglen=1025", 1, 256, 1, 1025, "")
+    bad = bad + _vector("reject p=2^61", 1, 256, 2305843009213693952, 32, "")
+    bad = bad + _vector("reject p=2^62", 1, 256, 4611686018427387904, 32, "")
+    bad = bad + _vector("reject taglen=2^40", 1, 256, 1, 1099511627776, "")
+    bad = bad + _check("reject 7-byte salt",
+        bytes_to_hex(argon2id_bytes(_fill(1, 8), _fill(2, 7), 1, 16, 1, 32)), "")
+    bad
+
+fn _large() -> i64:
+    var bad = 0
+    bad = bad + _vector("ref m=1040 t=4 p=3", 4, 1040, 3, 32,
+        "2a6d19ad7c0d052b8425939317993d2b6b4a4cb26bfe3369a2669e543a6cd630")
+    bad = bad + _vector("phc m=65536 t=2 p=1", 2, 65536, 1, 32,
+        "09316115d5cf24ed5a15a31a3ba326e5cf32edc24702987c02b6566f61913cf7")
+    bad = bad + _vector("ref m=65536 t=3 p=4", 3, 65536, 4, 32,
+        "661fefbd6f29bcbc8f4646abc32a9d7a4645bb5c059537f8a5587f31adbecccd")
+    bad
+
+fn _timed(m: i64, t: i64, p: i64) -> i64:
+    val start = current_time_ms()
+    val tag = argon2id_bytes(crypto_text_to_bytes("password"), crypto_text_to_bytes("somesalt"), t, m, p, 32)
+    val spent = current_time_ms() - start
+    print "m={m} t={t} p={p} ms={spent} tag={bytes_to_hex(tag)}"
+    0
+
+fn main() -> i64:
+    val args = cli_get_args()
+    if args.len() >= 5 and args[1] == "time":
+        val count = if args.len() > 5: args[5].to_int() ?? 1 else: 1
+        var done = 0
+        while done < count:
+            _timed(args[2].to_int() ?? 0, args[3].to_int() ?? 0, args[4].to_int() ?? 0)
+            done = done + 1
+        return 0
+    var bad = _quick() + _digest_sizes() + _tag_lengths() + _rejections()
+    if args.len() < 2 or args[1] != "quick":
+        bad = bad + _large()
+    if bad > 0:
+        print "argon2id vectors: {bad} FAILED"
+        return 1
+    print "argon2id vectors: all passed"
+    0

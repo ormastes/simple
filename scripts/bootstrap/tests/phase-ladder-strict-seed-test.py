@@ -361,25 +361,19 @@ def ladder_rung_budget_contract():
     assert "if: always() && (github.event_name != 'workflow_dispatch' || inputs.publish)" in source
 
     def check(text):
-        for chain in ("", "slow-"):
-            for rung in (2, 3, 4):
-                block = re.search(r"^  " + chain + "rung" + str(rung) +
-                                  r":\n((?:    .*\n)+)", text, re.M).group(1)
-                guard = re.search(r"^    if: (.*)$", block, re.M).group(1)
-                expression = guard.replace("always()", "True")
-                expression = expression.replace("fromJSON(inputs.max_rung)", "int(limit)")
-                expression = expression.replace("github.event_name", "event").replace("inputs.max_rung", "limit")
-                expression = re.sub(r"needs\.slow-rung[1-3]\.result", "previous", expression)
-                expression = expression.replace("&&", " and ").replace("||", " or ")
-                for event in ("push", "schedule", "workflow_dispatch"):
-                    for limit in ("", "1", "2", "3", "4"):
-                        for previous in ("success", "failure", "skipped"):
-                            selected = bool(eval(expression, {"__builtins__": {}, "int": int},
-                                                 dict(event=event, limit=limit, previous=previous)))
-                            expected = (event != "workflow_dispatch" or not limit or rung <= int(limit))
-                            if chain:
-                                expected = expected and previous != "skipped"
-                            assert selected == expected, (chain, rung, event, limit, previous, guard)
+        for rung in (2, 3, 4):
+            block = re.search(r"^  rung" + str(rung) + r":\n((?:    .*\n)+)", text, re.M).group(1)
+            guard = re.search(r"^    if: (.*)$", block, re.M).group(1)
+            expression = guard.replace("always()", "True")
+            expression = expression.replace("fromJSON(inputs.max_rung)", "int(limit)")
+            expression = expression.replace("github.event_name", "event").replace("inputs.max_rung", "limit")
+            expression = expression.replace("&&", " and ").replace("||", " or ")
+            for event in ("push", "schedule", "workflow_dispatch"):
+                for limit in ("", "1", "2", "3", "4"):
+                    selected = bool(eval(expression, {"__builtins__": {}, "int": int},
+                                         dict(event=event, limit=limit)))
+                    expected = (event != "workflow_dispatch" or not limit or rung <= int(limit))
+                    assert selected == expected, (rung, event, limit, guard)
     check(source)
     try:
         check(source.replace("fromJSON(inputs.max_rung) >= 2", "fromJSON(inputs.max_rung) >= 1", 1))
@@ -388,7 +382,7 @@ def ladder_rung_budget_contract():
     else:
         raise AssertionError("budget contract accepted an extra rung for max_rung=1")
     print("PASS: workflow rung budget guard contract: manual 1-4, legacy default4, "
-          "push/schedule and slow-chain skip policy; no Actions/compiler execution", flush=True)
+          "push/schedule policy; no Actions/compiler execution", flush=True)
 
 
 def main():

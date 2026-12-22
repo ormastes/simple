@@ -330,3 +330,11 @@ impl header's token re-read does not double it. Array types, indexing (also
 inside `<`/`>` comparisons), slices and list literals never warn. Open:
 `const N: usize` generic params are rejected ("expected type parameter name").
 Spec: `test/01_unit/compiler/10.frontend/parser_bracket_generic_deprecation_spec.spl`.
+
+### A method defined twice is a parser error (2026-12-22)
+
+- The flat-AST bridge (`10.frontend/_FlatAstBridge/module_assembly.spl`) stores the methods of an impl block by name, so a second definition replaced the first with no message.
+- It now keeps a per-file table from definition key to line: type, trait of the impl block, static or not, name, written parameter types (`parser_callable_definition_key_v1` in `parser_types.spl`, `parser_type_signature_text_v1` in `parser_types_expr.spl`). The key takes an empty owner for a top-level function.
+- `@when` / `@else` alternatives are removed by `preprocess_conditionals` before parsing and never meet. Impl blocks of one type in different files are not compared.
+- Parsing a whole large part file on the seed is slow (12 files of 2,800 to 13,200 lines did not finish in 50 minutes together); scan those by text.
+- Bug: `selfhosted_duplicate_method_last_wins_2026-12-22`. Spec: `test/01_unit/compiler/10.frontend/duplicate_method_definition_spec.spl`.
