@@ -1377,3 +1377,18 @@ clipping box (reported as OUTSIDE; it fails on the scene before the toolbar fix)
 State check: a hover must change at least 40 pixels of the control by more than 24 levels in sum, for fields, tabs,
 segments, pills, rows and bar items (it fails 22 times on the commit before). A submenu opened by the class `open`
 has the same display, animation and paint as one opened by hover, and no animation under reduced motion.
+
+### 17.11 Tab hover (2026-12-22, follow-up)
+
+The comparison measured the hover of an unselected tab on the application's own surface: largest summed RGB change 19
+(glass light), 36 (liquid light), 52 (liquid dark), 85 (glass dark) of 765. The state check had counted the same tab over
+the worst backdrop of the contrast rule (black behind a light theme), where a white tint shows more than on the real
+wallpaper, and so passed.
+
+| Item | Before | Now |
+|---|---|---|
+| Hover of an unselected tab, segment or pill | `--ui-row-hover` | `--ui-tab-hover`: `rgba(255,255,255,0.14)`, `rgba(10,20,40,0.10)`, `rgba(255,255,255,0.18)`, `rgba(17,19,24,0.11)` (a neutral tint; the selected one keeps the accent fill and bold) |
+| `--ui-row-hover`, glass light | `rgba(255,255,255,0.51)` | `rgba(17,19,24,0.08)` |
+| State check | hover counted over the worst backdrop only | also on the page as the application shows it (the theme's wallpaper), for a tab on a card and a tab in a window; a tab must change by at least 45; a hovered tab must differ from the selected one |
+
+Largest change now: 104 (liquid dark), 73 (liquid light), 124 (glass dark), 73 (glass light).

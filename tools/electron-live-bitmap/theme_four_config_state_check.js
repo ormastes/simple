@@ -42,6 +42,7 @@ const BODY = `
 <div class="widget-segmented-control" id="pill_strip" data-ui-pill="on"><div class="segment-item active" id="pill_active" data-ui-hover="true">A</div><div class="segment-item">B</div></div>
 <select class="widget-dropdown" id="dd"><option>One</option></select>
 <div class="widget-card" style="width:420px"><div class="card-content"><input type="text" class="widget-input" id="h_in" value="Text"><textarea class="widget-textarea" id="h_ta">Notes</textarea><select class="widget-dropdown" id="h_sel"><option>One</option></select><div class="widget-tabs"><span class="tab-item" id="h_tab">One</span><span class="tab-item active">Two</span></div><div class="widget-segmented-control"><div class="segment-item" id="h_seg">Day</div><div class="segment-item segment-active">Week</div></div><div class="widget-selection-pill"><div class="pill-item" id="h_pill">All</div></div><ul class="widget-list"><li class="list-item" id="h_row">Row</li></ul></div></div>
+<div class="wm-window focused" style="position:relative;width:420px;height:120px;display:flex;flex-direction:column" id="w_tabs"><div class="wm-titlebar"><span class="wm-title">Tabs</span></div><div class="wm-body"><div class="widget-tabs"><span class="tab-item" id="w_tab">One</span><span class="tab-item active" id="w_tab_sel">Two</span></div></div></div>
 <div class="wm-window focused" style="position:relative;width:300px;height:80px"><div class="wm-titlebar"><div class="wm-traffic-lights"><button class="wm-btn-close"></button><button class="wm-btn-minimize"></button><button class="wm-btn-maximize" id="max"></button></div></div></div>
 </div>`;
 
@@ -63,7 +64,7 @@ async function main() {
     const dark = theme.endsWith("dark");
     // Worst-case backdrop of the contrast proof: white behind dark themes, black behind light ones.
     const html = `<!DOCTYPE html><html><head><meta charset="utf-8"><style>${adapter}\n${packageCss(theme)}</style>
-<style>html, body { background: ${dark ? "#ffffff" : "#000000"} !important; } body::before, body::after { display: none !important; }
+<style id="backdrop">html, body { background: ${dark ? "#ffffff" : "#000000"} !important; } body::before, body::after { display: none !important; }</style><style>
 #app { padding: 0 !important; gap: 8px; } #bar { border-radius: 0 !important; }</style><style id="still">* { transition: none !important; animation: none !important; }</style></head><body>${BODY}</body></html>`;
     const file = path.join(tmp, theme + ".html");
     fs.writeFileSync(file, html);
@@ -120,7 +121,12 @@ async function main() {
     // levels exists in the style sheet and is invisible on the screen). Fields change their edge, so text contrast stays.
     const grab = async () => { await js("new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(1))))"); const im = await win.webContents.capturePage(); return { w: im.getSize().width, b: im.toBitmap() }; };
     // Each control stands where it is used: fields, tabs, rows and trays on a card, bar items on their bar.
-    for (const id of ["h_in", "h_ta", "h_sel", "h_tab", "h_seg", "h_pill", "h_row", "f_menu", "f_ws", "f_tabbar"]) {
+    // Both backdrops count: the worst one of the contrast rule, and one like the theme's own wallpaper (bright behind a
+    // light theme, dark behind a dark one), where a white hover tint on a white pane changes almost nothing.
+    for (const behind of ["worst", "own"]) {
+    // "own" is the page as the application shows it: the theme's wallpaper, nothing forced behind it.
+    await js(`(() => { document.getElementById("backdrop").disabled = ${behind === "own"}; return true; })()`);
+    for (const id of ["h_in", "h_ta", "h_sel", "h_tab", "w_tab", "h_seg", "h_pill", "h_row", "f_menu", "f_ws", "f_tabbar"]) {
       const r = await js(`(() => { const e = document.getElementById("${id}"); e.scrollIntoView({ block: "center" }); const q = e.getBoundingClientRect(); return { x: q.left, y: q.top, w: q.width, h: q.height }; })()`);
       const a = await grab();
       await js(`document.getElementById("${id}").setAttribute("data-ui-hover", "true")`);
@@ -131,8 +137,15 @@ async function main() {
         const i = (y * a.w + x) * 4; if (i + 2 >= a.b.length) continue;
         const d = Math.abs(a.b[i] - b.b[i]) + Math.abs(a.b[i + 1] - b.b[i + 1]) + Math.abs(a.b[i + 2] - b.b[i + 2]); if (d > max) max = d; if (d > 24) n++;
       }
-      check(n >= 40, `${theme}: hover on #${id} is visible`, `${n} pixels over 24, largest change ${max}`);
+      check(n >= 40, `${theme}: hover on #${id} is visible over the ${behind} backdrop`, `${n} pixels over 24, largest change ${max}`);
+      // An unselected tab, segment or pill: not only just above the threshold on the application's own surface.
+      if (behind === "own" && /^(h_tab|w_tab|h_seg|h_pill)$/.test(id)) check(max >= 45, `${theme}: hover on #${id} is clear on the real surface`, `largest change ${max} of 765, ${n} pixels over 24`);
     }
+    }
+    const tabs = await js(`(() => { const u = document.getElementById("w_tab"), s = document.getElementById("w_tab_sel"); u.setAttribute("data-ui-hover", "true");
+      const a = getComputedStyle(u), b = getComputedStyle(s); const out = { hoverFill: a.backgroundColor, selectedFill: b.backgroundColor, hoverWeight: a.fontWeight, selectedWeight: b.fontWeight, hoverMark: a.boxShadow, selectedMark: b.boxShadow }; u.removeAttribute("data-ui-hover"); return out; })()`);
+    check(tabs.hoverFill !== "rgba(0, 0, 0, 0)" && (tabs.hoverFill !== tabs.selectedFill || tabs.hoverMark !== tabs.selectedMark) && tabs.hoverWeight !== tabs.selectedWeight, `${theme}: a hovered tab is not mistaken for the selected one`, JSON.stringify(tabs));
+    await js(`(() => { document.getElementById("backdrop").disabled = false; return true; })()`);
     await js("window.scrollTo(0, 0)");
 
     // A dialog inside its scrim must blur what is behind the scrim: the scrim may not be a backdrop root at rest
