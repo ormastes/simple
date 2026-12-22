@@ -405,10 +405,12 @@ impl FutureExecutor {
 
     /// Shutdown the executor
     pub fn shutdown(&self) {
+        // Set the flag under the queue lock: a worker that has just read it as
+        // false holds the lock until it waits, so it cannot miss the wakeup.
+        let (lock, cvar) = &*self.task_queue;
+        let queue = lock.lock().unwrap_or_else(|e| e.into_inner());
         self.shutdown.store(true, Ordering::SeqCst);
-
-        // Wake up all workers
-        let (_, cvar) = &*self.task_queue;
+        drop(queue);
         cvar.notify_all();
 
         // Join all workers

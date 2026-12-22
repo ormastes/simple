@@ -34,6 +34,31 @@ fn test_threaded_mode_current_task_id() {
     executor.shutdown();
 }
 
+/// The test plays a worker that has read the shutdown flag as false and still
+/// holds the queue lock when another thread shuts the executor down. Its wait
+/// must be woken; the old shutdown set the flag and notified without the lock.
+/// bug: executor_shutdown_lost_wakeup_2026-12-22
+#[test]
+fn shutdown_wakes_a_worker_that_is_about_to_wait() {
+    let executor = Arc::new(FutureExecutor::new(AsyncMode::Manual)); // no workers of its own
+    let (lock, cvar) = &*executor.task_queue;
+    let queue = lock.lock().unwrap();
+    assert!(!executor.shutdown.load(Ordering::SeqCst));
+    let stopper = thread::spawn({
+        let executor = executor.clone();
+        move || executor.shutdown()
+    });
+    // Time for an unlocked shutdown to finish; a locked one waits for us.
+    let start = std::time::Instant::now();
+    while !stopper.is_finished() && start.elapsed() < Duration::from_millis(300) {
+        thread::yield_now();
+    }
+    let (queue, wait) = cvar.wait_timeout(queue, Duration::from_secs(20)).unwrap();
+    assert!(!wait.timed_out(), "the worker missed the shutdown wakeup");
+    drop(queue);
+    stopper.join().unwrap();
+}
+
 #[test]
 fn test_manual_mode() {
     let executor = FutureExecutor::new(AsyncMode::Manual);
