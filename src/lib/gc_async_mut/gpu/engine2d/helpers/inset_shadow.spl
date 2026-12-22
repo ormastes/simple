@@ -9,7 +9,12 @@
 # The two rects separate into 1-D profiles and the four cut-outs are planes no
 # larger than a corner plus the blur reach: the cost follows the shadow band,
 # not the box area. Integer arithmetic only: no sin, cos or sqrt call.
-use std.gc_async_mut.gpu.engine2d.draw_ir_box_effects_cpu.{engine2d_rrect_fill_aaa_corner_cells}
+#
+# Without blur the curves match Chromium's CPU raster to the pixel: outer rect
+# and hole are one path, filled under the antialiased rounded clip.
+use std.common.encoding.sfnt_glyf.{sfnt_aaa_fill_clipped_coverage, sfnt_aaa_fill_clipped_rle_coverage}
+use std.gc_async_mut.gpu.engine2d.draw_ir_box_effects_cpu.{_e2d_sf}
+use std.gc_async_mut.gpu.engine2d.helpers.path_edge_clip.{engine2d_path_clip_open}
 use std.gc_async_mut.gpu.engine2d.helpers.blur_kernel.{engine2d_blur_step_profile, engine2d_blur_coverage}
 use std.nogc_sync_mut.sffi.host_heap.{heap_release_sole_array}
 
@@ -19,6 +24,7 @@ val _INSET_MAX_CUT_CELLS: i64 = 4194304
 # Coverage of one inset layer over a width x height padding box. `clear_*` is
 # the box-relative rectangle that the shadow does not reach (empty when x1 <=
 # x0 or y1 <= y0); every row in clear_y0 .. clear_y1 - 1 has the same coverage.
+# Within any one row, columns flat_x0 .. flat_x1 - 1 share one coverage.
 # @allow(primitive_api): device-px geometry and raw coverage tables
 struct Engine2dInsetShadow:
     width: i32
@@ -27,7 +33,7 @@ struct Engine2dInsetShadow:
     outer_y: [i32]
     hole_x: [i32]
     hole_y: [i32]
-    # Four corners (TL, TR, BR, BL) of x, y, w, h, first cell index.
+    # Per corner: x, y, w, h, first cell, and for `cut` also flip x, flip y.
     cut_at: [i32]
     cut: [i64]
     clip_at: [i32]
@@ -36,6 +42,8 @@ struct Engine2dInsetShadow:
     clear_y0: i32
     clear_x1: i32
     clear_y1: i32
+    flat_x0: i32
+    flat_x1: i32
 
 fn _inset_max(a: i32, b: i32) -> i32:
     if a > b: a else: b
@@ -68,84 +76,166 @@ fn _inset_fit_radii(radii: [i32], w: i32, h: i32) -> [i32]:
         i = i + 1
     [(tl * num / den) as i32, (tr * num / den) as i32, (br * num / den) as i32, (bl * num / den) as i32]
 
-fn _inset_isqrt(n: i64) -> i64:
-    if n <= 0:
-        return 0
-    var x = n
-    var y = (x + 1) / 2
-    # cpu-lane-loop-ok: integer Newton steps; about 20 for a corner-sized n
-    while y < x:
-        x = y
-        y = (x + n / x) / 2
-    x
+# Weights of a quarter-circle conic after 0, 1, 2 .. halvings, as Skia gets
+# them: each from the one before in f32, not the nearest f32 of the cosine.
+val _INSET_CONIC_W: [f64] = [0.7071067690849304, 0.9238795638084412, 0.9807853102684021, 0.9951847195625305, 0.9987954497337341, 0.9996988177299500]
 
-# Coverage 0..255 of the rx x ry corner block of an ellipse quarter (top-left
-# orientation, row major), for corners that uneven borders make elliptical.
-fn _inset_ellipse_cells(rx: i32, ry: i32) -> [i64]:
-    var out: [i64] = []
-    val sub: i64 = 16
-    val span: i64 = (ry as i64) * sub * 2
-    var y = 0
-    while y < ry:
-        # Left edge of the ellipse on each of 16 sub-rows, in 1/256 px.
-        var edges: [i64] = []
-        var s: i64 = 0
-        while s < sub:
-            val up: i64 = span - (((y as i64) * sub + s) * 2 + 1)
-            val half: i64 = _inset_isqrt((span * span - up * up) * 65536) * (rx as i64) / span
-            edges.push((rx as i64) * 256 - half)
-            s = s + 1
-        var x = 0
-        while x < rx:
-            val right: i64 = ((x as i64) + 1) * 256
-            var sum: i64 = 0
-            s = 0
-            while s < sub:
-                val inside: i64 = right - edges[s]
-                val part: i64 = if inside >= 256: 256 elif inside > 0: inside else: 0
-                sum = sum + part
-                s = s + 1
-            out.push((sum * 255 + 2048) / 4096)
-            x = x + 1
-        y = y + 1
+# Halvings Skia's edge builder gives a corner conic (computeQuadPOW2, 1/4 px),
+# on squared errors.
+fn _inset_conic_level(rx: f64, ry: f64) -> i32:
+    var err = 0.0018398282 * (rx * rx + ry * ry)
+    var level = 0
+    while err > 0.0625 and level < 5:
+        err = err * 0.0625
+        level = level + 1
+    level
+
+fn _inset_between(a: f64, b: f64, c: f64) -> bool:
+    (a - b) * (c - b) <= 0.0
+
+# Conic p = [x0, y0, x1, y1, x2, y2] as quads: 5 values [2, control, end] each.
+# SkConic::chopIntoQuadsPOW2 in f32, clamped so that y stays monotonic.
+fn _inset_conic_quads(p: [f64], depth: i32, level: i32) -> [f64]:
+    if depth >= level:
+        return [2.0, p[2], p[3], p[4], p[5]]
+    val w = _INSET_CONIC_W[depth]
+    val scale = _e2d_sf(1.0 / _e2d_sf(1.0 + w))
+    val wx = _e2d_sf(w * p[2])
+    val wy = _e2d_sf(w * p[3])
+    val mx = _e2d_sf(_e2d_sf(_e2d_sf(_e2d_sf(p[0] + wx + wx) + p[4]) * scale) * 0.5)
+    var my = _e2d_sf(_e2d_sf(_e2d_sf(_e2d_sf(p[1] + wy + wy) + p[5]) * scale) * 0.5)
+    val ax = _e2d_sf(_e2d_sf(p[0] + wx) * scale)
+    var ay = _e2d_sf(_e2d_sf(p[1] + wy) * scale)
+    val bx = _e2d_sf(_e2d_sf(wx + p[4]) * scale)
+    var by = _e2d_sf(_e2d_sf(wy + p[5]) * scale)
+    if _inset_between(p[1], p[3], p[5]):
+        if not _inset_between(p[1], my, p[5]):
+            my = if (my - p[1]).abs() < (my - p[5]).abs(): p[1] else: p[5]
+        if not _inset_between(p[1], ay, my):
+            ay = p[1]
+        if not _inset_between(my, by, p[5]):
+            by = p[5]
+    var out = _inset_conic_quads([p[0], p[1], ax, ay, mx, my], depth + 1, level)
+    for v in _inset_conic_quads([mx, my, bx, by, p[4], p[5]], depth + 1, level):
+        out.push(v)
     out
 
-# Coverage 0..255 of the four corner blocks of a w x h rounded rect, each in its
-# own orientation, concatenated TL, TR, BR, BL. A corner with rx or ry <= 0 is
-# square and has no cells.
-fn _inset_corner_cells(w: i32, h: i32, rx: [i32], ry: [i32]) -> [i64]:
-    var circ: [i32] = []
+# `path` plus one closed rounded rect contour, clockwise from the top-left
+# corner or, `reverse`, the same points backwards. box = [l, t, r, b] and the
+# radii TL, TR, BR, BL are device px. Verbs as in sfnt_aaa_fill_path_coverage.
+fn _inset_path_add(path: ([i64], [f64], [f64]), box: [i32], rx: [i32], ry: [i32], reverse: bool) -> ([i64], [f64], [f64]):
+    val l = box[0].to_f64()
+    val t = box[1].to_f64()
+    val r = box[2].to_f64()
+    val b = box[3].to_f64()
+    # 5 values per point run: kind (1 line, 2 quad), control, end.
+    var segs: [f64] = []
     var i = 0
     while i < 4:
-        circ.push(if rx[i] > 0 and rx[i] == ry[i]: rx[i] else: 0)
+        val x = rx[i].to_f64()
+        val y = ry[i].to_f64()
+        var c: [f64] = [l, t + y, l, t, l + x, t]
+        if i == 1:
+            c = [r - x, t, r, t, r, t + y]
+        elif i == 2:
+            c = [r, b - y, r, b, r - x, b]
+        elif i == 3:
+            c = [l + x, b, l, b, l, b - y]
+        segs.push(1.0)
+        segs.push(0.0)
+        segs.push(0.0)
+        segs.push(c[0])
+        segs.push(c[1])
+        if rx[i] > 0 and ry[i] > 0:
+            for v in _inset_conic_quads(c, 0, _inset_conic_level(x, y)):
+                segs.push(v)
         i = i + 1
-    val aaa = engine2d_rrect_fill_aaa_corner_cells(w, h, circ[0], circ[1], circ[2], circ[3])
+    # Fresh lists: the caller's path must not change.
+    var verbs: [i64] = []
+    for v in path.0:
+        verbs.push(v)
+    var xs: [f64] = []
+    for v in path.1:
+        xs.push(v)
+    var ys: [f64] = []
+    for v in path.2:
+        ys.push(v)
+    val n = segs.len() / 5
+    var k = 0
+    while k < n:
+        # Backwards, a run's control point leads to the end of the run before it.
+        val at = (if reverse: n - k else: k) * 5
+        val to = if reverse: (n - 1 - k) * 5 else: at
+        if k > 0 and segs[at] == 2.0:
+            verbs.push(2)
+            xs.push(segs[at + 1])
+            ys.push(segs[at + 2])
+        else:
+            verbs.push(if k == 0: 0 else: 1)
+        xs.push(segs[to + 3])
+        ys.push(segs[to + 4])
+        k = k + 1
+    (verbs, xs, ys)
+
+# The straight middle of an axis is left out of the raster grid: [first px moved
+# up, px left out], from the visible range lo .. hi, the end of the corners at
+# its start and the start of the corners at its end. `gap` px between them stay;
+# the first px moved is in the middle of these, because curve points overshoot
+# by a rounding step.
+fn _inset_axis_cut(lo: i32, hi: i32, near_end: i32, far_start: i32, gap: i32) -> [i32]:
+    val keep = _inset_max(lo, near_end)
+    [keep + gap / 2, _inset_max(_inset_min(hi, far_start) - keep - gap, 0)]
+
+# Page to grid. The grid starts 1 px before the clip box: a point just outside
+# it must not turn negative, where conversion to fixed point rounds up.
+fn _inset_axis_at(v: i32, lo: i32, cut: [i32]) -> i32:
+    v - lo + 1 - (if v >= cut[0]: cut[1] else: 0)
+
+# Fill `path` under the clip box `bounds` and return the coverage 0..255 of the
+# corner blocks of the rounded rect `box`, each in its own orientation,
+# concatenated TL, TR, BR, BL; px outside `bounds` are 0. `kind`: 0 one convex
+# contour, 1 the general walk, 2 the general walk under an antialiased clip.
+fn _inset_fill_corners(path: ([i64], [f64], [f64]), bounds: [i32], box: [i32], rx: [i32], ry: [i32], kind: i32) -> [i64]:
+    # The general walk tests whether the left and right curves cross on the next
+    # row; near a flat tangent that reaches a few radii.
+    val near_x = _inset_max(rx[0], rx[3])
+    val far_x = _inset_max(rx[1], rx[2])
+    val gap = if kind == 0: 4 else: 4 + 2 * (near_x + far_x)
+    val cx = _inset_axis_cut(bounds[0], bounds[2], box[0] + near_x, box[2] - far_x, gap)
+    val cy = _inset_axis_cut(bounds[1], bounds[3], box[1] + _inset_max(ry[0], ry[1]), box[3] - _inset_max(ry[2], ry[3]), 4)
+    var xs: [f64] = []
+    for v in path.1:
+        xs.push(v - (bounds[0] - 1 + (if v >= cx[0].to_f64(): cx[1] else: 0)).to_f64())
+    var ys: [f64] = []
+    for v in path.2:
+        ys.push(v - (bounds[1] - 1 + (if v >= cy[0].to_f64(): cy[1] else: 0)).to_f64())
+    val gw: i64 = _inset_axis_at(bounds[2], bounds[0], cx) as i64
+    val gh: i64 = _inset_axis_at(bounds[3], bounds[1], cy) as i64
+    val w: i64 = (bounds[2] - bounds[0]) as i64
+    val h: i64 = (bounds[3] - bounds[1]) as i64
+    val whole: [i64] = [1, 1, gw, gh]
+    # Skia's choices for the whole path: the mask blitter for a small shape, and
+    # no crossing tests when it has more than two points per row.
+    val mask = kind == 0 and w <= 32 and (w + 3) / 4 * 4 * h <= 1024
+    val dense = h * 2 < 17
+    val grid = if kind == 2: sfnt_aaa_fill_clipped_rle_coverage(path.0, xs, ys, gw, gh, dense, whole) else: sfnt_aaa_fill_clipped_coverage(path.0, xs, ys, gw, gh, mask, kind == 0, dense, whole)
     var out: [i64] = []
-    var at = 0
-    i = 0
+    var i = 0
     while i < 4:
-        if circ[i] > 0:
-            val n = circ[i] * circ[i]
-            var k = 0
-            while k < n:
-                val c: i64 = aaa[at + k] as i64
-                out.push(if c >= 256: 255 else: (c * 255 + 128) / 256)
-                k = k + 1
-            at = at + n
-        elif rx[i] > 0 and ry[i] > 0:
-            val cells = _inset_ellipse_cells(rx[i], ry[i])
-            val flip_x = i == 1 or i == 2
-            val flip_y = i >= 2
-            var y = 0
-            while y < ry[i]:
-                val sy = if flip_y: ry[i] - 1 - y else: y
-                var x = 0
-                while x < rx[i]:
-                    val sx = if flip_x: rx[i] - 1 - x else: x
-                    out.push(cells[sy * rx[i] + sx])
-                    x = x + 1
-                y = y + 1
+        val x0 = if i == 1 or i == 2: box[2] - rx[i] else: box[0]
+        val y0 = if i >= 2: box[3] - ry[i] else: box[1]
+        var y = y0
+        while y < y0 + ry[i]:
+            val row: i64 = (_inset_axis_at(y, bounds[1], cy) as i64) * gw
+            var x = x0
+            while x < x0 + rx[i]:
+                val inside = x >= bounds[0] and x < bounds[2] and y >= bounds[1] and y < bounds[3]
+                out.push(if inside: grid[row + (_inset_axis_at(x, bounds[0], cx) as i64)] else: 0)
+                x = x + 1
+            y = y + 1
         i = i + 1
+    unsafe(capabilities: [ffi]):
+        heap_release_sole_array(grid)
     out
 
 # First and last + 1 index where the outer rect and the hole both cover fully;
@@ -160,11 +250,12 @@ fn _inset_full_run(outer: [i32], hole: [i32], len: i32) -> [i32]:
     [a, b]
 
 # `border` is the border widths and `radii` the border-box radii. The
-# box given here is the border box, the rectangle an outer shadow is cast from.
+# box given here is the border box, the rectangle an outer shadow is cast from;
+# its position matters because Skia rounds curve points at their page position.
 # reason: device-px box, border widths, radii and shadow lengths from two painters
 # @allow(primitive_api)
 pub fn engine2d_inset_shadow(
-    box_w: i32, box_h: i32,
+    box_x: i32, box_y: i32, box_w: i32, box_h: i32,
     # top, right, bottom, left
     border: [i32],
     # TL, TR, BR, BL
@@ -191,12 +282,20 @@ pub fn engine2d_inset_shadow(
     val hx = _inset_blur_axis(hx0, if has_hole: hx0 + hw else: hx0, w, blur)
     val hy = _inset_blur_axis(hy0, if has_hole: hy0 + hh else: hy0, h, blur)
     var clip_at: [i32] = []
-    val clip = _inset_corner_cells(w, h, prx, pry)
+    # Page position of the padding box, and the box itself.
+    val page_x = box_x + border[3]
+    val page_y = box_y + border[0]
+    val pad: [i32] = [page_x, page_y, page_x + w, page_y + h]
+    val no_path: ([i64], [f64], [f64]) = ([], [], [])
+    var crx: [i32] = []
+    var cry: [i32] = []
     var at = 0
     var i = 0
     while i < 4:
         val rx = if pry[i] > 0: prx[i] else: 0
         val ry = if prx[i] > 0: pry[i] else: 0
+        crx.push(rx)
+        cry.push(ry)
         clip_at.push(if i == 1 or i == 2: w - rx else: 0)
         clip_at.push(if i >= 2: h - ry else: 0)
         clip_at.push(rx)
@@ -204,6 +303,9 @@ pub fn engine2d_inset_shadow(
         clip_at.push(at)
         at = at + rx * ry
         i = i + 1
+    var clip: [i64] = []
+    if at > 0 and w > 0 and h > 0:
+        clip = _inset_fill_corners(_inset_path_add(no_path, pad, crx, cry, false), pad, pad, crx, cry, 0)
     var cut_at: [i32] = []
     var cut: [i64] = []
     if has_hole:
@@ -218,8 +320,27 @@ pub fn engine2d_inset_shadow(
             hrx.push(if rx > 0 and ry > 0: rx else: 0)
             hry.push(if rx > 0 and ry > 0: ry else: 0)
             i = i + 1
-        val cells = _inset_corner_cells(hw, hh, hrx, hry)
+        # Coverage of outer rect minus hole on the hole's corner blocks.
+        var cells: [i64] = []
+        if hrx[0] + hrx[1] + hrx[2] + hrx[3] > 0:
+            val square: [i32] = [0, 0, 0, 0]
+            val hole: [i32] = [page_x + hx0, page_y + hy0, page_x + hx0 + hw, page_y + hy0 + hh]
+            if blur > 0:
+                val around: [i32] = [hole[0] - 2, hole[1] - 2, hole[2] + 2, hole[3] + 2]
+                val ring = _inset_path_add(_inset_path_add(no_path, around, square, square, false), hole, hrx, hry, true)
+                cells = _inset_fill_corners(ring, around, hole, hrx, hry, 1)
+            else:
+                val cast: [i32] = [
+                    page_x + _inset_min(0, offset_x) - grow, page_y + _inset_min(0, offset_y) - grow,
+                    pad[2] + _inset_max(0, offset_x) + grow, pad[3] + _inset_max(0, offset_y) + grow]
+                var ring = _inset_path_add(_inset_path_add(no_path, cast, square, square, false), hole, hrx, hry, true)
+                # Skia clips edges only of a path that leaves the clip.
+                if cast[0] < pad[0] or cast[1] < pad[1] or cast[2] > pad[2] or cast[3] > pad[3]:
+                    ring = engine2d_path_clip_open(ring, pad[0].to_f64(), pad[1].to_f64(), pad[2].to_f64(), pad[3].to_f64(), true)
+                cells = _inset_fill_corners(ring, pad, hole, hrx, hry, 2)
         val reach = if blur > 0: (3 * blur + 1) / 2 + 2 else: 0
+        # First cell of each corner's plane, -1 when it has none.
+        var first_cell: [i32] = []
         at = 0
         i = 0
         while i < 4:
@@ -233,13 +354,34 @@ pub fn engine2d_inset_shadow(
             # coverage step of the cut-out.
             val faint = blur >= 9 * _inset_max(rx, ry)
             val outside = px >= w or py >= h or px + pw <= 0 or py + ph <= 0
-            if rx > 0 and not faint and not outside and (pw as i64) * (ph as i64) <= _INSET_MAX_CUT_CELLS:
+            val right = i == 1 or i == 2
+            val low = i >= 2
+            # Equal corners share one blurred plane, mirrored. The search finds the
+            # corner that owns it: the first one with these radii.
+            var twin = -1
+            var j = 0
+            while blur > 0 and j < i and twin < 0:
+                if hrx[j] == rx and hry[j] == ry and first_cell[j] >= 0:
+                    twin = j
+                j = j + 1
+            first_cell.push(-1)
+            if rx > 0 and not faint and not outside and twin >= 0:
+                first_cell[i] = first_cell[twin]
+                cut_at.push(px)
+                cut_at.push(py)
+                cut_at.push(pw)
+                cut_at.push(ph)
+                cut_at.push(first_cell[twin])
+                cut_at.push(if right != (twin == 1 or twin == 2): 1 else: 0)
+                cut_at.push(if low != (twin >= 2): 1 else: 0)
+            elif rx > 0 and not faint and not outside and (pw as i64) * (ph as i64) <= _INSET_MAX_CUT_CELLS:
+                first_cell[i] = cut.len() as i32
                 var plane: [i64] = [0; (pw as i64) * (ph as i64)]
                 var y = 0
                 while y < ry:
                     var x = 0
                     while x < rx:
-                        val missing: i64 = 255 - cells[at + y * rx + x]
+                        val missing: i64 = cells[at + y * rx + x]
                         plane[(y + reach) * pw + x + reach] = missing
                         x = x + 1
                     y = y + 1
@@ -249,6 +391,8 @@ pub fn engine2d_inset_shadow(
                 cut_at.push(pw)
                 cut_at.push(ph)
                 cut_at.push(cut.len() as i32)
+                cut_at.push(0)
+                cut_at.push(0)
                 for v in soft:
                     cut.push(v)
                 unsafe(capabilities: [ffi]):
@@ -263,7 +407,8 @@ pub fn engine2d_inset_shadow(
     # Rows that a corner block touches are not plain band rows.
     var y0 = run_y[0]
     var y1 = run_y[1]
-    val mid = h / 2
+    var f0 = run_x[0]
+    var f1 = run_x[1]
     i = 0
     while i < clip_at.len() as i32:
         if clip_at[i + 3] > 0:
@@ -271,23 +416,38 @@ pub fn engine2d_inset_shadow(
                 y0 = _inset_max(y0, clip_at[i + 3])
             else:
                 y1 = _inset_min(y1, clip_at[i + 1])
+            if clip_at[i] == 0:
+                f0 = _inset_max(f0, clip_at[i + 2])
+            else:
+                f1 = _inset_min(f1, clip_at[i])
         i = i + 5
     i = 0
     while i < cut_at.len() as i32:
         val top = cut_at[i + 1]
         val bottom = top + cut_at[i + 3]
         if bottom > y0 and top < y1:
-            if top + bottom <= 2 * mid:
+            if top + bottom <= h:
                 y0 = bottom
             else:
                 y1 = top
-        i = i + 5
+        val left = cut_at[i]
+        val right = left + cut_at[i + 2]
+        if right > f0 and left < f1:
+            if left + right <= w:
+                f0 = right
+            else:
+                f1 = left
+        i = i + 7
     if y1 < y0:
         y1 = y0
+    if f1 <= f0:
+        f0 = w
+        f1 = w
     Engine2dInsetShadow(
         width: w, height: h, outer_x: ox, outer_y: oy, hole_x: hx, hole_y: hy,
         cut_at: cut_at, cut: cut, clip_at: clip_at, clip: clip,
-        clear_x0: run_x[0], clear_y0: y0, clear_x1: run_x[1], clear_y1: y1)
+        clear_x0: run_x[0], clear_y0: y0, clear_x1: run_x[1], clear_y1: y1,
+        flat_x0: f0, flat_x1: f1)
 
 # Coverage 0..255 of columns x0 .. x1 - 1 of row y (padding-box px).
 # @allow(primitive_api): device-px row range and raw coverage
@@ -309,14 +469,18 @@ pub fn engine2d_inset_shadow_row(s: Engine2dInsetShadow, y: i32, x0: i32, x1: i3
         val cy = y - s.cut_at[i + 1]
         if cy >= 0 and cy < s.cut_at[i + 3]:
             val left = s.cut_at[i]
-            val base = s.cut_at[i + 4] + cy * s.cut_at[i + 2]
+            val pw = s.cut_at[i + 2]
+            val line = if s.cut_at[i + 6] == 1: s.cut_at[i + 3] - 1 - cy else: cy
+            val step = if s.cut_at[i + 5] == 1: -1 else: 1
             x = _inset_max(x0, left)
-            val end = _inset_min(x1, left + s.cut_at[i + 2])
+            val end = _inset_min(x1, left + pw)
+            var cell = s.cut_at[i + 4] + line * pw + (if step < 0: pw - 1 - (x - left) else: x - left)
             while x < end:
-                val next: i64 = row[(x - x0) as i64] - s.cut[base + x - left]
+                val next: i64 = row[(x - x0) as i64] - s.cut[cell]
                 row[(x - x0) as i64] = next
+                cell = cell + step
                 x = x + 1
-        i = i + 5
+        i = i + 7
     x = x0
     while x < x1:
         val at = (x - x0) as i64

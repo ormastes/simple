@@ -1,0 +1,262 @@
+# Skia's SkEdgeClipper for lines and quads. A path not contained in the raster
+# clip gets its edges clipped: a quad is chopped at the clip line, so its
+# forward-differenced chords restart there, which moves the antialiasing of a
+# curve that crosses the clip. Segments: 7 values [kind, x0, y0, x1, y1, x2,
+# y2] (kind 1 line x0..x1, kind 2 quad x0..x2).
+use std.gc_async_mut.gpu.engine2d.draw_ir_box_effects_cpu.{_e2d_sf, _e2d_unit_div, _e2d_unit_quad_roots}
+
+# SkChopQuadAt: the 5 points (10 values) of the quad split at t.
+fn _e2d_chop_quad(q: [f64], t: f64) -> [f64]:
+    val p01x = _e2d_sf(q[0] + (q[2] - q[0]) * t)
+    val p01y = _e2d_sf(q[1] + (q[3] - q[1]) * t)
+    val p12x = _e2d_sf(q[2] + (q[4] - q[2]) * t)
+    val p12y = _e2d_sf(q[3] + (q[5] - q[3]) * t)
+    [q[0], q[1], p01x, p01y, _e2d_sf(p01x + (p12x - p01x) * t), _e2d_sf(p01y + (p12y - p01y) * t), p12x, p12y, q[4], q[5]]
+
+# SkChopQuadAtXExtrema / YExtrema (`axis` 0 x, 1 y): 1 or 2 monotonic quads.
+fn _e2d_quad_mono(q: [f64], axis: i32) -> [[f64]]:
+    val a = q[axis]
+    var b = q[2 + axis]
+    val c = q[4 + axis]
+    val ab = a - b
+    val bc = if ab < 0.0: c - b else: b - c
+    if ab == 0.0 or bc < 0.0:
+        val t = _e2d_unit_div(a - b, a - b - b + c)
+        if t.len() == 1:
+            var d = _e2d_chop_quad(q, t[0])
+            d[2 + axis] = d[4 + axis]
+            d[6 + axis] = d[4 + axis]
+            return [[d[0], d[1], d[2], d[3], d[4], d[5]], [d[4], d[5], d[6], d[7], d[8], d[9]]]
+        b = if (a - b).abs() < (b - c).abs(): a else: c
+    var m: [f64] = [q[0], q[1], q[2], q[3], q[4], q[5]]
+    m[2 + axis] = b
+    [m]
+
+# chopMonoQuadAt: t where the monotonic quad's `axis` coordinate is `target`.
+fn _e2d_mono_quad_t(q: [f64], axis: i32, target: f64) -> [f64]:
+    val c0 = q[axis]
+    val c1 = q[2 + axis]
+    val c2 = q[4 + axis]
+    val roots = _e2d_unit_quad_roots(c0 - c1 - c1 + c2, 2.0 * (c1 - c0), c0 - target)
+    if roots.len() == 0:
+        return []
+    [roots[0]]
+
+fn _e2d_seg_vline(x: f64, y0: f64, y1: f64, reverse: bool) -> [f64]:
+    if reverse:
+        return [1.0, x, y1, x, y0, 0.0, 0.0]
+    [1.0, x, y0, x, y1, 0.0, 0.0]
+
+fn _e2d_seg_quad(p: [f64], reverse: bool) -> [f64]:
+    if reverse:
+        return [2.0, p[4], p[5], p[2], p[3], p[0], p[1]]
+    [2.0, p[0], p[1], p[2], p[3], p[4], p[5]]
+
+# SkEdgeClipper::clipMonoQuad (can cull to the right).
+fn _e2d_clip_mono_quad(src: [f64], cl: f64, ct: f64, cr: f64, cb: f64, can_cull: bool) -> [f64]:
+    var out: [f64] = []
+    var reverse = src[1] > src[5]
+    var p: [f64] = if reverse: [src[4], src[5], src[2], src[3], src[0], src[1]] else: [src[0], src[1], src[2], src[3], src[4], src[5]]
+    if p[5] <= ct or p[1] >= cb:
+        return out
+    # chop_quad_in_Y
+    if p[1] < ct:
+        val t = _e2d_mono_quad_t(p, 1, ct)
+        if t.len() == 1:
+            val d = _e2d_chop_quad(p, t[0])
+            p = [d[4], ct, d[6], d[7].max(ct), d[8], d[9]]
+        else:
+            p = [p[0], p[1].max(ct), p[2], p[3].max(ct), p[4], p[5].max(ct)]
+    if p[5] > cb:
+        val t = _e2d_mono_quad_t(p, 1, cb)
+        if t.len() == 1:
+            val d = _e2d_chop_quad(p, t[0])
+            p = [d[0], d[1], d[2], d[3].min(cb), d[4], cb]
+        else:
+            p = [p[0], p[1].min(cb), p[2], p[3].min(cb), p[4], p[5].min(cb)]
+    if p[0] > p[4]:
+        p = [p[4], p[5], p[2], p[3], p[0], p[1]]
+        reverse = not reverse
+    if p[4] <= cl:
+        return _e2d_seg_vline(cl, p[1], p[5], reverse)
+    if p[0] >= cr:
+        if not can_cull:
+            return _e2d_seg_vline(cr, p[1], p[5], reverse)
+        return out
+    if p[0] < cl:
+        val t = _e2d_mono_quad_t(p, 0, cl)
+        if t.len() == 1:
+            val d = _e2d_chop_quad(p, t[0])
+            # cpu-lane-loop-ok: a few clipped stroke values (at most 21)
+            for v in _e2d_seg_vline(cl, d[1], d[5], reverse):
+                out.push(v)
+            p = [cl, d[5], d[6].max(cl), d[7], d[8], d[9]]
+        else:
+            return _e2d_seg_vline(cl, p[1], p[5], reverse)
+    if p[4] > cr:
+        val t = _e2d_mono_quad_t(p, 0, cr)
+        if t.len() == 1:
+            val d = _e2d_chop_quad(p, t[0])
+            # cpu-lane-loop-ok: a few clipped stroke values (at most 21)
+            for v in _e2d_seg_quad([d[0], d[1], d[2].min(cr), d[3], cr, d[5]], reverse):
+                out.push(v)
+            # cpu-lane-loop-ok: a few clipped stroke values (at most 21)
+            for v in _e2d_seg_vline(cr, d[5], d[9], reverse):
+                out.push(v)
+        else:
+            # cpu-lane-loop-ok: a few clipped stroke values (at most 21)
+            for v in _e2d_seg_quad([p[0], p[1], p[2].min(cr), p[3], p[4].min(cr), p[5]], reverse):
+                out.push(v)
+    else:
+        # cpu-lane-loop-ok: a few clipped stroke values (at most 21)
+        for v in _e2d_seg_quad(p, reverse):
+            out.push(v)
+    out
+
+# SkLineClipper::ClipLine (can cull to the right).
+fn _e2d_clip_line(x0: f64, y0: f64, x1: f64, y1: f64, cl: f64, ct: f64, cr: f64, cb: f64, can_cull: bool) -> [f64]:
+    val lo_y = y0.min(y1)
+    val hi_y = y0.max(y1)
+    if hi_y <= ct or lo_y >= cb:
+        return []
+    # x at a horizontal, in double, pinned to the segment's x range.
+    var ax = x0
+    var ay = y0
+    var bx = x1
+    var by = y1
+    val dy = y1 - y0
+    if y0 < y1:
+        if ay < ct:
+            ax = if dy.abs() < 0.000244140625: (x0 + x1) * 0.5 else: _e2d_sf((x0 + (ct - y0) * (x1 - x0) / dy).max(x0.min(x1)).min(x0.max(x1)))
+            ay = ct
+        if by > cb:
+            bx = if dy.abs() < 0.000244140625: (x0 + x1) * 0.5 else: _e2d_sf((x0 + (cb - y0) * (x1 - x0) / dy).max(x0.min(x1)).min(x0.max(x1)))
+            by = cb
+    else:
+        if by < ct:
+            bx = if dy.abs() < 0.000244140625: (x0 + x1) * 0.5 else: _e2d_sf((x0 + (ct - y0) * (x1 - x0) / dy).max(x0.min(x1)).min(x0.max(x1)))
+            by = ct
+        if ay > cb:
+            ax = if dy.abs() < 0.000244140625: (x0 + x1) * 0.5 else: _e2d_sf((x0 + (cb - y0) * (x1 - x0) / dy).max(x0.min(x1)).min(x0.max(x1)))
+            ay = cb
+    val reverse = not (x0 < x1)
+    val lx = if reverse: bx else: ax
+    val ly = if reverse: by else: ay
+    val rx = if reverse: ax else: bx
+    val ry = if reverse: ay else: by
+    if rx <= cl:
+        return [1.0, cl, ay, cl, by, 0.0, 0.0]
+    if lx >= cr:
+        if not can_cull:
+            return [1.0, cr, ay, cr, by, 0.0, 0.0]
+        return []
+    # Sorted left -> right; at most 3 points.
+    var px: [f64] = []
+    var py: [f64] = []
+    val dx = rx - lx
+    if lx < cl:
+        px.push(cl)
+        py.push(ly)
+        px.push(cl)
+        py.push(if dx.abs() < 0.000244140625: (ly + ry) * 0.5 else: _e2d_sf((ly + (cl - lx) * (ry - ly) / dx).max(ly.min(ry)).min(ly.max(ry))))
+    else:
+        px.push(lx)
+        py.push(ly)
+    if rx > cr:
+        px.push(cr)
+        py.push(if dx.abs() < 0.000244140625: (ly + ry) * 0.5 else: _e2d_sf((ly + (cr - lx) * (ry - ly) / dx).max(ly.min(ry)).min(ly.max(ry))))
+        px.push(cr)
+        py.push(ry)
+    else:
+        px.push(rx)
+        py.push(ry)
+    var out: [f64] = []
+    var i = 0
+    # cpu-lane-loop-ok: at most 3 clipped pieces of one line
+    while i + 1 < px.len():
+        if reverse:
+            val j = px.len() - 1 - i
+            out.push(1.0)
+            out.push(px[j])
+            out.push(py[j])
+            out.push(px[j - 1])
+            out.push(py[j - 1])
+        else:
+            out.push(1.0)
+            out.push(px[i])
+            out.push(py[i])
+            out.push(px[i + 1])
+            out.push(py[i + 1])
+        out.push(0.0)
+        out.push(0.0)
+        i = i + 1
+    out
+
+# A closed (verbs, xs, ys) path clipped to [cl, cr) x [ct, cb): every
+# clipped segment as an open contour (verb 4 move without implicit close).
+# `can_cull`: SkEdgeBuilder drops an edge wholly right of the clip only for a
+# non-convex path; a convex path keeps it as a vertical at the clip's right.
+# reason: device-px path coordinates and clip edges from two fill callers
+# @allow(primitive_api)
+pub fn engine2d_path_clip_open(path: ([i64], [f64], [f64]), cl: f64, ct: f64, cr: f64, cb: f64, can_cull: bool) -> ([i64], [f64], [f64]):
+    var segs: [f64] = []
+    var cx = path.1[0]
+    var cy = path.2[0]
+    var sx = cx
+    var sy = cy
+    var p = 1
+    var vi = 1
+    # cpu-lane-loop-ok: the few segments of one corner path
+    while vi <= path.0.len():
+        # A move or the end first closes the open contour back to its start.
+        val closing = vi == path.0.len() or path.0[vi] == 0
+        val verb: i64 = if closing: 1 else: path.0[vi]
+        if verb == 2:
+            val q: [f64] = [cx, cy, path.1[p], path.2[p], path.1[p + 1], path.2[p + 1]]
+            # cpu-lane-loop-ok: monotonic pieces of one stroke quad (at most 4)
+            for my in _e2d_quad_mono(q, 1):
+                for mq in _e2d_quad_mono(my, 0):
+                    for v in _e2d_clip_mono_quad(mq, cl, ct, cr, cb, can_cull):
+                        segs.push(v)
+            cx = path.1[p + 1]
+            cy = path.2[p + 1]
+            p = p + 2
+        else:
+            val nx = if closing: sx else: path.1[p]
+            val ny = if closing: sy else: path.2[p]
+            if ny != cy:
+                # cpu-lane-loop-ok: a few clipped stroke values (at most 21)
+                for v in _e2d_clip_line(cx, cy, nx, ny, cl, ct, cr, cb, can_cull):
+                    segs.push(v)
+            cx = nx
+            cy = ny
+            if not closing:
+                p = p + 1
+            elif vi < path.0.len():
+                cx = path.1[p]
+                cy = path.2[p]
+                sx = cx
+                sy = cy
+                p = p + 1
+        vi = vi + 1
+    var verbs: [i64] = []
+    var xs: [f64] = []
+    var ys: [f64] = []
+    var k = 0
+    # cpu-lane-loop-ok: the clipped segments of one corner path
+    while k < segs.len():
+        verbs.push(4)
+        xs.push(segs[k + 1])
+        ys.push(segs[k + 2])
+        if segs[k] == 2.0:
+            verbs.push(2)
+            xs.push(segs[k + 3])
+            ys.push(segs[k + 4])
+            xs.push(segs[k + 5])
+            ys.push(segs[k + 6])
+        else:
+            verbs.push(1)
+            xs.push(segs[k + 3])
+            ys.push(segs[k + 4])
+        k = k + 7
+    (verbs, xs, ys)
