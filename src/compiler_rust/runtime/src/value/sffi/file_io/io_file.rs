@@ -195,9 +195,7 @@ pub unsafe extern "C" fn rt_io_file_read(fd: i64, size: i64) -> RuntimeValue {
     };
     with_fd(fd, RuntimeValue::NIL, |file| {
         let mut buf = Vec::new();
-        if buf.try_reserve_exact(size).is_err() {
-            return RuntimeValue::NIL;
-        }
+        crate::oom::reserve("file read", &mut buf, size);
         buf.resize(size, 0);
         match file.read(&mut buf) {
             Ok(n) => {

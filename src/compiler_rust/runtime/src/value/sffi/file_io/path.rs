@@ -40,7 +40,7 @@ fn copy_path_component(path: RuntimeValue, extension: bool) -> Option<Vec<u8>> {
         let bytes = (*ptr).as_bytes();
         let component = path_component(std::str::from_utf8(bytes).ok()?, extension).as_bytes();
         let mut owned = Vec::new();
-        owned.try_reserve_exact(component.len()).ok()?;
+        crate::oom::reserve("path", &mut owned, component.len());
         owned.extend_from_slice(component);
         Some(owned)
     })?

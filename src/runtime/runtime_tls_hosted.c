@@ -10,6 +10,7 @@
  * C-string ABI consumed by the hosted Simple runtime.
  */
 
+#include "runtime_oom_private.h"
 #include "runtime.h"
 #include <limits.h>
 #include <stdint.h>
@@ -27,16 +28,8 @@
 #include <openssl/params.h>
 #endif
 
-/* These helpers return non-null text and have no error channel, so an
- * allocation failure fails closed instead of handing NULL to Simple text. */
-static char *tls_text_alloc_or_abort(size_t size) {
-    char *result = (char *)malloc(size);
-    if (!result) abort();
-    return result;
-}
-
 const char *rt_byte_char(int64_t value) {
-    char *result = tls_text_alloc_or_abort(2);
+    char *result = (char *)rt_oom_malloc("text", 2);
     result[0] = (char)(unsigned char)(value & 0xff);
     result[1] = '\0';
     return result;
@@ -108,8 +101,7 @@ const char *rt_rsa_decrypt_with_len(const char *ciphertext, int64_t ct_len,
         goto done;
     }
 
-    plaintext = (unsigned char *)malloc(plaintext_len + 1);
-    if (!plaintext) goto done;
+    plaintext = (unsigned char *)rt_oom_malloc("rsa plaintext", plaintext_len + 1);
     if (EVP_PKEY_decrypt(context, plaintext, &plaintext_len,
                          (const unsigned char *)ciphertext,
                          ciphertext_len) <= 0 ||
@@ -127,8 +119,7 @@ done:
     EVP_PKEY_free(private_key);
     BIO_free(key_bio);
     if (!result) {
-        empty = (char *)malloc(1);
-        if (!empty) return NULL;
+        empty = (char *)rt_oom_malloc("text", 1);
         empty[0] = '\0';
         result = empty;
     }
@@ -138,8 +129,8 @@ done:
 const char *rt_rsa_decrypt(const char *ciphertext,
                            const char *private_key_pem) {
     if (!ciphertext || !private_key_pem) {
-        char *empty = (char *)malloc(1);
-        if (empty) empty[0] = '\0';
+        char *empty = (char *)rt_oom_malloc("text", 1);
+        empty[0] = '\0';
         return empty;
     }
     return rt_rsa_decrypt_with_len(ciphertext, (int64_t)strlen(ciphertext),
@@ -152,13 +143,13 @@ const char *rt_wire_to_hex(const char *wire, int64_t wire_len) {
     size_t length;
 
     if (!wire || wire_len <= 0) {
-        result = tls_text_alloc_or_abort(1);
+        result = (char *)rt_oom_malloc("text", 1);
         result[0] = '\0';
         return result;
     }
     if ((uint64_t)wire_len > (SIZE_MAX - 1) / 2) abort();
     length = (size_t)wire_len;
-    result = tls_text_alloc_or_abort(length * 2 + 1);
+    result = (char *)rt_oom_malloc("text", length * 2 + 1);
     rt__shared_hex_encode_into((const uint8_t *)wire, length, result);
     return result;
 }
@@ -172,7 +163,7 @@ const char *rt_hex_to_wire(const char *hex) {
     hex_len = strlen(hex);
     if ((hex_len & 1u) != 0 || hex_len == SIZE_MAX) goto invalid;
     wire_len = hex_len / 2;
-    result = tls_text_alloc_or_abort(wire_len + 1);
+    result = (char *)rt_oom_malloc("text", wire_len + 1);
     if (rt__shared_hex_decode_into(hex, wire_len, (uint8_t *)result) != 0) {
         free(result);
         goto invalid;
@@ -181,7 +172,7 @@ const char *rt_hex_to_wire(const char *hex) {
     return result;
 
 invalid:
-    result = tls_text_alloc_or_abort(1);
+    result = (char *)rt_oom_malloc("text", 1);
     result[0] = '\0';
     return result;
 }

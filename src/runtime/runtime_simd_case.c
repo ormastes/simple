@@ -9,6 +9,7 @@
  * Build: cc -c -fPIC -O2 -std=gnu11 -I. runtime_simd_case.c
  */
 
+#include "runtime_oom_private.h"
 #include "runtime_simd_dispatch.h"
 #include "simple_vector_kernel_abi_v1.h"
 #include <stdlib.h>
@@ -196,8 +197,7 @@ int64_t rt_text_to_upper_ascii(int64_t value) {
 
     /* Allocate new RtCoreStringSimd */
     size_t total = sizeof(RtCoreStringSimd) + (size_t)s->len + 1;
-    RtCoreStringSimd* out = (RtCoreStringSimd*)malloc(total);
-    if (!out) return value;
+    RtCoreStringSimd* out = (RtCoreStringSimd*)rt_oom_malloc("text", total);
 
     out->kind = RT_VALUE_HEAP_STRING_SIMD;
     out->reserved = 0;
@@ -223,8 +223,7 @@ int64_t rt_text_to_lower_ascii(int64_t value) {
 
     /* Allocate new RtCoreStringSimd */
     size_t total = sizeof(RtCoreStringSimd) + (size_t)s->len + 1;
-    RtCoreStringSimd* out = (RtCoreStringSimd*)malloc(total);
-    if (!out) return value;
+    RtCoreStringSimd* out = (RtCoreStringSimd*)rt_oom_malloc("text", total);
 
     out->kind = RT_VALUE_HEAP_STRING_SIMD;
     out->reserved = 0;

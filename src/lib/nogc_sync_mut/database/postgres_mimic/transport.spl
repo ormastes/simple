@@ -65,6 +65,9 @@ class PgWireTransportDriver:
     events: [PgWireTransportEvent]
     max_buffer: i64
     closed: bool
+    # Bytes the pending frame needs, so a frame that arrives in many pieces is
+    # decoded once instead of once per piece.
+    needed: i64
     current_event: PgWireTransportEvent
 
     me emit_close(transport_error: PgWireTransportError, wire_error: PgWireErrorCode,
@@ -115,8 +118,10 @@ class PgWireTransportDriver:
         while not self.closed:
             val kind = self.connection.dispatch_kind(self.receive_buffer)
             if kind == PgWireActionKind.NeedMore:
+                self.needed = self.connection.action_required()
                 self.emit_connection_action(kind)
                 return
+            self.needed = 0
             val consumed = self.connection.action_consumed()
             if consumed > 0:
                 self.receive_buffer = pgwire_transport_tail(self.receive_buffer, consumed)
@@ -137,7 +142,7 @@ class PgWireTransportDriver:
         while i < bytes.len():
             self.receive_buffer.push(bytes[i])
             i = i + 1
-        self.drive()
+        if self.receive_buffer.len() >= self.needed: self.drive()
 
     me tls_established():
         if self.closed: return
@@ -199,7 +204,7 @@ fn pgwire_transport_driver(ssl_policy: PgWireSslPolicy,
         max_buffer: i64 = PGWIRE_DEFAULT_MAX_BUFFER) -> PgWireTransportDriver:
     var driver = PgWireTransportDriver(
         connection: pgwire_connection(ssl_policy, max_frame, max_parameters),
-        receive_buffer: [], events: [], max_buffer: max_buffer, closed: false,
+        receive_buffer: [], events: [], max_buffer: max_buffer, closed: false, needed: 0,
         current_event: pgwire_transport_event(PgWireTransportEventKind.None))
     if max_frame < 8 or max_parameters < 1 or max_buffer < max_frame:
         driver.emit_close(PgWireTransportError.InvalidLimit, PgWireErrorCode.InvalidLimit,

@@ -25,10 +25,19 @@ use std.http_server.types.{
     ServerConfig
 }
 use std.http_server.parser.{HttpRequestParser}
-use std.http_server.response.{serialize_response, serialize_response_bytes, add_keepalive_headers}
-use std.http_server.error.{HttpServerError}
+use std.http_server.response.{
+    serialize_response, serialize_response_bytes, add_keepalive_headers,
+    response_for_method, status_reason
+}
+use std.http_server.error.{HttpServerError, error_status_code}
 
 val DEFAULT_MAX_KEEPALIVE_REQUESTS: i64 = 1000
+val MAX_PARSER_BODY_BYTES: i64 = 2147483647
+
+fn _parse_error_action(err: HttpServerError) -> ConnectionAction:
+    """Answer a parser rejection with its own status (400, 413, 431, 501)."""
+    val status = error_status_code(err)
+    ConnectionAction.Error(status, status_reason(status))
 
 fn _conn_ascii_eq_ci(a: text, lower_b: text) -> bool:
     if a == lower_b:
@@ -84,6 +93,10 @@ class Connection:
     requests_count: i64
     max_requests: i64
     created_at: i64
+    # First byte of the request being read (accept time for the first one).
+    # Bounds the header phase, which last_activity cannot: a client dripping
+    # one header line per second is never idle.
+    request_started_at: i64
     last_activity: i64
     parts_scratch: [text] = []
     cached_ka_timeout_s: i64 = -1
@@ -111,6 +124,7 @@ class Connection:
             requests_count: 0,
             max_requests: DEFAULT_MAX_KEEPALIVE_REQUESTS,
             created_at: now,
+            request_started_at: now,
             last_activity: now,
             parts_scratch: [],
             cached_ka_timeout_s: -1,
@@ -137,6 +151,7 @@ class Connection:
         self.requests_count = 0
         self.max_requests = DEFAULT_MAX_KEEPALIVE_REQUESTS
         self.created_at = now
+        self.request_started_at = now
         self.last_activity = now
         if self.parts_scratch.len() > 0:
             self.parts_scratch.clear()
@@ -144,6 +159,18 @@ class Connection:
     me set_max_requests(limit: i64):
         """Bound how many keep-alive requests this connection may serve (<= 0 disables limit)."""
         self.max_requests = limit
+
+    me set_max_body(limit: i64):
+        """Reject a request whose body exceeds `limit` bytes with 413 as soon
+        as its declared or received length shows it."""
+        self.parser.max_body = (if limit > MAX_PARSER_BODY_BYTES: MAX_PARSER_BODY_BYTES else: limit).to_i32()
+
+    fn response_for_request(resp: HttpResponseData) -> HttpResponseData:
+        """`resp` without the body the current request's method forbids."""
+        val method = match self.request:
+            Some(req): req.method
+            None: "GET"
+        response_for_method(resp, method)
 
     me mark_force_close():
         """Force Connection: close after the current response."""
@@ -177,11 +204,12 @@ class Connection:
                         else:
                             return ConnectionAction.ContinueReading
                     Err(e):
-                        return ConnectionAction.Error(400, "Bad Request")
+                        return _parse_error_action(e)
 
             ConnectionState.KeepAlive:
                 # Data arrived on keep-alive connection = new request
                 self.state = ConnectionState.ReadingRequest
+                self.request_started_at = now
                 val result = self.parser.feed(data)
                 match result:
                     Ok(_):
@@ -192,22 +220,23 @@ class Connection:
                         else:
                             return ConnectionAction.ContinueReading
                     Err(e):
-                        return ConnectionAction.Error(400, "Bad Request")
+                        return _parse_error_action(e)
 
             _:
                 # Data received in unexpected state
                 ConnectionAction.Close
 
-    me set_response(resp: HttpResponseData, keepalive_timeout_s: i64):
+    me set_response(raw_resp: HttpResponseData, keepalive_timeout_s: i64):
         """Prepare a response for sending.
 
         Serializes the response directly via per-connection reusable scratch
         state without intermediate header array clones or lowercase copies.
 
         Args:
-            resp: Response to send
+            raw_resp: Response to send
             keepalive_timeout_s: Keep-alive timeout in seconds for header
         """
+        val resp = self.response_for_request(raw_resp)
         # Determine keepalive from request and bounded max_requests
         self.keepalive = self.should_keepalive()
 
@@ -282,7 +311,7 @@ class Connection:
             keepalive_timeout_s: Keep-alive timeout in seconds for header
         """
         self.keepalive = self.should_keepalive()
-        val final_resp = add_keepalive_headers(resp, self.keepalive, keepalive_timeout_s)
+        val final_resp = add_keepalive_headers(self.response_for_request(resp), self.keepalive, keepalive_timeout_s)
         self.response_bytes_buf = serialize_response_bytes(final_resp)
         self.response_bytes = ""
         self.write_offset = 0
@@ -326,6 +355,7 @@ class Connection:
             self.reset_for_keepalive()
             if self.parser.has_pending_data():
                 self.state = ConnectionState.ReadingRequest
+                self.request_started_at = now
                 val result = self.parser.feed("")
                 match result:
                     Ok(_):
@@ -335,8 +365,8 @@ class Connection:
                             return ConnectionAction.RequestReady
                         else:
                             return ConnectionAction.ContinueReading
-                    Err(_):
-                        return ConnectionAction.Error(400, "Bad Request")
+                    Err(e):
+                        return _parse_error_action(e)
             ConnectionAction.ContinueReading
         else:
             self.state = ConnectionState.Closing
@@ -373,11 +403,17 @@ class Connection:
                 false
 
     fn is_read_timeout(now: i64, timeout_ms: i64) -> bool:
-        """Check if request read has timed out."""
+        """Check if request read has timed out.
+
+        The whole request line + header block must arrive within the timeout;
+        a body may take longer as long as bytes keep coming.
+        """
         if timeout_ms <= 0:
             return false
         match self.state:
             ConnectionState.ReadingRequest:
+                if self.parser.reading_head():
+                    return (now - self.request_started_at) > timeout_ms
                 (now - self.last_activity) > timeout_ms
             _:
                 false
