@@ -2492,7 +2492,7 @@ static _Thread_local struct {
  *   through rt_core_immortal_registry_erase; a resize or fork freeze keeps
  *   every live pointer, so neither needs to clear the cache. */
 #define RT_CORE_IMMORTAL_ST_RECENT 4 /* core_immortal_st_recent_has is unrolled for 4 */
-SPL_BSS_SECTION("spl_immortal_recent") _Alignas(64) _Atomic uintptr_t rt_seed_closure_st_recent_v1[RT_CORE_IMMORTAL_ST_RECENT];
+SPL_BSS_SECTION("spl_immortal_recent") _Alignas(64) _Atomic uintptr_t rt_seed_closure_st_recent_v1[RT_CORE_IMMORTAL_ST_RECENT] = {0};
 #define core_immortal_st_recent rt_seed_closure_st_recent_v1
 #if defined(RT_IMMORTAL_TABLE_PROBE_COUNTER)
 /* Selfcheck only: table probes that the recent-member cache did not answer. */
