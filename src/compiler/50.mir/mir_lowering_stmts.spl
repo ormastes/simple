@@ -3437,9 +3437,20 @@ impl MirLowering:
                     # Read-modify-write through the same (receiver, field_index)
                     # place the emit_set_field below writes to.
                     val current_type = self.compound_field_mir_type(base, receiver, field_index, value_local)
+                    val place_tagged = self.field_holds_tagged_param_word_v1(base, receiver, field_index)
                     var b_load = self.builder
-                    val current_local = b_load.emit_get_field(mir_operand_copy(receiver), field_index, current_type)
+                    var current_local = b_load.emit_get_field(mir_operand_copy(receiver), field_index, if place_tagged: MirType.i64() else: current_type)
                     self.builder = b_load
+                    if place_tagged:
+                        # The field holds the tagged word of a bare `T`: with a
+                        # `T` on the right the operator is chosen at run time,
+                        # otherwise the word is decoded to the instance's type.
+                        self.mark_runtime_value_local(current_local.id)
+                        if self.local_is_unbound_type_param_word(value_local):
+                            if val value_hir = self.find_local_hir_type(value_local.id):
+                                self.remember_local_hir_type(current_local.id, value_hir, 0, 0)
+                        else:
+                            current_local = self.decode_runtime_value(current_local, current_type)
                     rhs_value = self.lower_compound_combine(current_local, op.unwrap(), value_local, current_type, self.hir_kind_is_nonzero_int_literal_v1(value_kind))
                 var assigned_field_value = rhs_value
                 val field_owner = self.resolve_base_struct_name(base, receiver)
@@ -3456,6 +3467,8 @@ impl MirLowering:
                                     assigned_field_value = self.ensure_option_handle(assigned_field_value, declared_field_type)
                                 case HirTypeKind.TypeParam(_, _):
                                     assigned_field_value = self.adapt_class_erased_field_store_v1(owner_name, assigned_field_value, base, receiver, declared_field_type)
+                                    if not self.is_class_erased_container_owner_v1(owner_name):
+                                        assigned_field_value = self.tag_param_field_value_v1(assigned_field_value)
                                 case _:
                                     ()
                 # Bug iso_transfer_sites_missing_move_return_assign_field

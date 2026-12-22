@@ -8065,6 +8065,7 @@ impl MirLowering:
         # (`r.origin.y`) resolve the inner field against the right struct
         # instead of silently defaulting to index 0.
         var field_type_names: [text] = []
+        var declared_field_type_names: [text] = []
         # Generic struct (BUG-IT-6): remember, per CONSTRUCTED INSTANCE, the
         # MIR type each type-param field actually holds, so `p.a` on a
         # `Pair<text, i64>` reads a str and `p.b` an i64 instead of a
@@ -8102,6 +8103,7 @@ impl MirLowering:
                             construct_bindings = self.bind_struct_type_params(field_hir_types[pre_fi], pre_hir, construct_type_param_names, construct_bindings)
                 pre_fi = pre_fi + 1
         var instance_field_types: [MirType] = []
+        var unboxed_field_type: MirType? = None
         # is_class_erased_container_owner_v1 scans every declared field of the
         # owner, so asking it once per field made construction quadratic in
         # the field count. Evaluated at first use, reused for this construct.
@@ -8376,6 +8378,17 @@ impl MirLowering:
                                 v = self.option_payload_for_int_sink(v, field_hir_types[fi])
                     if erased_owner_state < 0:
                         erased_owner_state = if self.is_class_erased_container_owner_v1(struct_name): 1 else: 0
+                    # A bare `T` field of a generic struct holds the tagged
+                    # word, like a `T` argument of a generic function: the
+                    # struct's methods and every generic function that reads
+                    # the field take it as one. A constructor with a concrete
+                    # value stored the raw word (`Box(v: 5).get()` gave 0).
+                    # Bug: native_generic_struct_getter_int_field_zero_2026-12-23
+                    if erased_owner_state == 0 and self.hir_type_is_bare_type_param(field_hir_types[fi]):
+                        val field_word = self.tag_param_field_value_v1(v)
+                        if field_word.id != v.id:
+                            unboxed_field_type = self.local_mir_type_of(v)
+                            v = field_word
                     if erased_owner_state == 1:
                         match field_hir_types[fi].kind:
                             case HirTypeKind.TypeParam(tp_name, _):
@@ -8411,21 +8424,31 @@ impl MirLowering:
                         owned_field_names.push(want)
                         self.consume_temp_object_mark_v1(v.id)
                 ops = ops.push(field_operand)
+                # A field declared as a bare `T` has no struct type of its own:
+                # the name of one instance's argument (`Box(v: P(..))`) made the
+                # erased methods of every `Box` copy the field as a `P`, which
+                # crashed `Box(v: 5).get()`.
+                # Bug: native_generic_struct_getter_int_field_zero_2026-12-23
                 val arg_struct = self.struct_value_syms.get(v.id)
+                val field_is_bare_param = fi < field_hir_types.len() and self.hir_type_is_bare_type_param(field_hir_types[fi])
                 field_type_names.push(arg_struct ?? "")
-                instance_field_types.push(self.local_mir_type_of(v) ?? MirType.i64())
+                declared_field_type_names.push(if field_is_bare_param: "" else: arg_struct ?? "")
+                # The instance's field type is the value's own type, not the
+                # tagged word it is stored as.
+                instance_field_types.push(unboxed_field_type ?? (self.local_mir_type_of(v) ?? MirType.i64()))
+                unboxed_field_type = None
             fi = fi + 1
         # Only record a non-trivial map (at least one nested struct field), and
         # only when a prior construction has not already recorded richer info.
         if not self.struct_field_type_name.has(struct_name):
-            self.struct_field_type_name[struct_name] = field_type_names
+            self.struct_field_type_name[struct_name] = declared_field_type_names
         else:
             # Merge: keep any previously-known non-empty field type name.
             val prev = self.struct_field_type_name[struct_name]
             var merged: [text] = []
             var mi = 0
-            while mi < field_type_names.len():
-                var name_i = field_type_names[mi]
+            while mi < declared_field_type_names.len():
+                var name_i = declared_field_type_names[mi]
                 if name_i == "" and mi < prev.len():
                     name_i = prev[mi]
                 merged.push(name_i)

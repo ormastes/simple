@@ -1,0 +1,142 @@
+# A bare `T` field of a generic struct holds the tagged word
+#
+# `struct Box<T>: v: T` has one erased body per method, and generic functions
+# read the field as a `T`. A constructor with a concrete value stored the raw
+# word, so `Box(v: 5).get()` gave 0 in native code, and a read through a known
+# instance took the word for the raw value. One instance built from a struct
+# (`Box(v: P(..))`) also made every `Box` method copy the field as that struct.
+#
+# Each program runs on the HIR interpreter and as LLVM IR built with clang.
+# The C entry stands in for the runtime with integer-only versions, so f64 and
+# text fields are not covered here; they were run against the real C runtime
+# (see the bug record).
+#
+# Bug: native_generic_struct_getter_int_field_zero_2026-12-23
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_write, dir_create_all, cwd_process, process_run_timeout}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir_opt.mod.{optimize_module, OptLevel}
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.backend.llvm_capability.{find_clang_portable}
+
+fn gs_interpret(source: text) -> text:
+    val ast = parse_full_frontend(source, "gs.spl", "gs", Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var hir_lowering = HirLowering.with_filename("gs.spl")
+    val hir = hir_lowering.lower_module(ast)
+    for error in hir_lowering.errors:
+        return "hir: " + error.message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "other"
+        case Err(e): "error: " + e.message
+
+fn gs_native(source: text, name: text, count: i64, level: OptLevel) -> text:
+    """Exit-checked stdout of the clang-built program, or the first error."""
+    val ast = parse_full_frontend(source, name + ".spl", name, Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var hir_lowering = HirLowering.with_filename(name + ".spl")
+    val hir = hir_lowering.lower_module(ast)
+    for error in hir_lowering.errors:
+        return "hir: " + error.message
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val mir = optimize_module(mir_lowering.lower_module(hir), level)
+    for error in mir_lowering.errors:
+        return "mir: " + error.message
+    var llvm = MirToLlvm.create(name, CodegenTarget.Host, None)
+    val ir = llvm.translate_module(mir)
+    if llvm.codegen_errors.len() > 0:
+        return "llvm: " + llvm.codegen_errors[0]
+    val dir = cwd_process() + "/build/test/generic_body_operators"
+    expect(dir_create_all(dir)).to_equal(true)
+    val base = dir + "/" + name
+    val entry = "#include <stdio.h>\n#include <stdlib.h>\nvoid *rt_alloc(long long n) \{ return calloc(1, n); \}\nint rt_is_none(long long v) \{ return 0; \}\nlong long rt_native_eq(long long a, long long b) \{ return a == b; \}\nlong long rt_value_int_wide(long long v) \{ return v * 8; \}\nlong long rt_value_as_int_wide(long long v) \{ return v >> 3; \}\nlong long rt_any_cast_int(long long v) \{ return v >> 3; \}\nlong long rt_any_add(long long a, long long b) \{ return a + b; \}\nlong long rt_any_sub(long long a, long long b) \{ return a - b; \}\nlong long rt_any_mul(long long a, long long b) \{ return ((a >> 3) * (b >> 3)) * 8; \}\nlong long rt_any_div(long long a, long long b) \{ return ((a >> 3) / (b >> 3)) * 8; \}\nlong long rt_any_mod(long long a, long long b) \{ return ((a >> 3) % (b >> 3)) * 8; \}\nlong long rt_any_lt(long long a, long long b) \{ return a < b; \}\nlong long rt_any_gt(long long a, long long b) \{ return a > b; \}\nlong long rt_any_le(long long a, long long b) \{ return a <= b; \}\nlong long rt_any_ge(long long a, long long b) \{ return a >= b; \}\nextern long long answer(long long) __asm__(\"" + name + ".answer\");\n" +
+        "int main(void) \{ for (int i = 0; i < " + count.to_text() + "; i++) printf(i ? \" %lld\" : \"%lld\", answer(i)); return 0; \}\n"
+    expect(file_write(base + ".ll", ir)).to_equal(true)
+    expect(file_write(base + ".c", entry)).to_equal(true)
+    val clang = find_clang_portable()
+    expect(clang == "").to_equal(false)
+    val (_, cerr, crc) = process_run_timeout(clang, ["-O1", "-Wno-override-module", base + ".ll", base + ".c", "-o", base + ".exe"], 120000)
+    if crc != 0:
+        return "clang: " + cerr
+    val (out, err, rc) = process_run_timeout(base + ".exe", [], 60000)
+    if rc != 0: "exit " + rc.to_text() + err else: out
+
+fn gs_both(name: text, functions: text, answers: [text]) -> text:
+    gs_both_at(name, functions, answers, OptLevel.NoOpt)
+
+fn gs_both_at(name: text, functions: text, answers: [text], level: OptLevel) -> text:
+    """`answer(k)` returns the k-th answer; the interpreted `main` prints all."""
+    var program = functions + "\npub fn answer(k: i64) -> i64:\n"
+    var line = "fn main() -> text:\n    \""
+    var i = 0
+    for answer in answers:
+        program = program + "    if k == " + i.to_text() + ":\n        return " + answer + "\n"
+        line = line + (if i > 0: " " else: "") + "\{answer(" + i.to_text() + ")\}"
+        i = i + 1
+    program = program + "    0 - 1\n\n"
+    gs_interpret(program + line + "\"\n") + " | " + gs_native(program, name, answers.len(), level)
+
+
+fn gs_ir(source: text, name: text) -> text:
+    """LLVM IR text of the program (a boxed f64 needs the real runtime to run)."""
+    val ast = parse_full_frontend(source, name + ".spl", name, Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var hir_lowering = HirLowering.with_filename(name + ".spl")
+    val hir = hir_lowering.lower_module(ast)
+    expect(hir_lowering.errors.len()).to_equal(0)
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val mir = mir_lowering.lower_module(hir)
+    expect(mir_lowering.errors.len()).to_equal(0)
+    var llvm = MirToLlvm.create(name, CodegenTarget.Host, None)
+    llvm.translate_module(mir)
+
+fn gs_twice(expected: text) -> text:
+    expected + " | " + expected
+
+
+val GS_TYPES = "struct P:\n    x: i64\n    y: i64\n\nstruct Box<T>:\n    v: T\n\nimpl<T> Box<T>:\n    fn get() -> T:\n        self.v\n\n    me set(n: T):\n        self.v = n\n\n    fn or_else(c: bool, d: T) -> T:\n        if c: self.v else: d\n\n    fn same(o: T) -> bool:\n        self.v == o\n\n    fn twice() -> T:\n        self.v + self.v\n\nstruct Pair<A, B>:\n    a: A\n    b: B\n\nimpl<A, B> Pair<A, B>:\n    fn left() -> A:\n        self.a\n\n    fn right() -> B:\n        self.b\n\n    fn swap() -> Pair<B, A>:\n        Pair(a: self.b, b: self.a)\n\nstruct Holder:\n    inner: Box<i64>\n    n: i64\n\nfn first<T>(b: Box<T>) -> T:\n    b.v\n\nfn wrap<T>(v: T) -> Box<T>:\n    Box(v: v)\n\n"
+
+describe "a bare T field of a generic struct":
+    it "reads the field through a getter":
+        val functions = GS_TYPES + "fn geti(a: i64) -> i64:\n    Box(v: a).get()\n\nfn sumi(a: i64, b: i64) -> i64:\n    Box(v: a).get() + Box(v: b).get()\n\nfn getb(a: bool) -> i64:\n    if Box(v: a).get(): 1 else: 0\n\nfn getp(a: i64) -> i64:\n    val p = Box(v: P(x: a, y: 250)).get()\n    p.x + p.y\n\n"
+        expect(gs_both("gs_0", functions, ["geti(5)", "geti(0 - 5)", "sumi(5, 7)", "getb(true) * 10 + getb(false)", "getp(5)"])).to_equal(gs_twice("5 -5 12 10 255"))
+
+    it "writes the field through a setter and directly":
+        val functions = GS_TYPES + "fn seti(a: i64, b: i64) -> i64:\n    var bx = Box(v: a)\n    bx.set(b)\n    bx.get() + bx.v\n\nfn write(a: i64, b: i64) -> i64:\n    var bx = Box(v: a)\n    bx.v = b\n    bx.v += 1\n    bx.get() * 100 + bx.v\n\nfn keeps(a: i64) -> i64:\n    val bx = Box(v: a)\n    var c = bx\n    c.set(9)\n    bx.get() * 10 + c.get()\n\n"
+        expect(gs_both("gs_1", functions, ["seti(5, 7)", "write(5, 7)", "keeps(5)"])).to_equal(gs_twice("14 808 59"))
+
+    it "reads the field of a known instance":
+        val functions = GS_TYPES + "fn direct(a: i64) -> i64:\n    val bx = Box(v: a)\n    bx.v * 2\n\nfn take(b: Box<i64>) -> i64:\n    b.v + b.get()\n\nfn holder(a: i64) -> i64:\n    val h = Holder(inner: Box(v: a), n: 2)\n    h.inner.get() + h.inner.v + h.n\n\nfn nested(a: i64) -> i64:\n    val bb = Box(v: Box(v: a))\n    bb.get().get() + bb.v.v\n\n"
+        expect(gs_both("gs_2", functions, ["direct(0 - 5)", "take(Box(v: 5))", "holder(5)", "nested(5)"])).to_equal(gs_twice("-10 10 12 10"))
+
+    it "uses the field inside generic methods and functions":
+        val functions = GS_TYPES + "fn ori(a: i64, b: i64) -> i64:\n    val bx = Box(v: a)\n    bx.or_else(true, b) * 10 + bx.or_else(false, b)\n\nfn same(a: i64, b: i64) -> i64:\n    if Box(v: a).same(b): 1 else: 0\n\nfn twice(a: i64) -> i64:\n    Box(v: a).twice()\n\nfn free(a: i64) -> i64:\n    first(Box(v: a))\n\nfn wrapped(a: i64) -> i64:\n    wrap(a).get() + wrap(a).v\n\n"
+        expect(gs_both("gs_3", functions, ["ori(5, 7)", "same(5, 5) * 10 + same(5, 7)", "twice(5)", "free(5)", "wrapped(5)"])).to_equal(gs_twice("57 10 10 5 10"))
+
+    it "keeps two type parameters apart":
+        val functions = GS_TYPES + "fn mix(a: i64, b: i64) -> i64:\n    val p = Pair(a: a, b: b)\n    p.left() * 1000 + p.right()\n\nfn swapped(a: i64, b: i64) -> i64:\n    val s = Pair(a: a, b: b).swap()\n    s.left() * 1000 + s.right()\n\n"
+        expect(gs_both("gs_4", functions, ["mix(5, 7)", "swapped(5, 7)"])).to_equal(gs_twice("5007 7005"))
+
+    it "stores the tagged word and decodes a read of a known instance":
+        val functions = GS_TYPES + "fn geti(a: i64) -> i64:\n    val bx = Box(v: a)\n    bx.v\n\n"
+        val ir = gs_ir(functions + "pub fn answer(k: i64) -> i64:\n    geti(k)\n", "gs_ir")
+        expect(ir.contains("call i64 @rt_value_int_wide(")).to_equal(true)
+        expect(ir.contains("call i64 @rt_value_as_int_wide(")).to_equal(true)
