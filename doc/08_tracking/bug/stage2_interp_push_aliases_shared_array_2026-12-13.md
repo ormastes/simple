@@ -195,3 +195,9 @@ Under `s2build.lock` (idle host, 3 alternating pairs of `B_60000.spl`):
 - RSS per call over the warm 10k to 80k window (`B_10000` to `B_80000`): lane `48.09 KB/call` (`698676 -> 4065300 KiB`) vs control `47.97 KB/call` (`697092 -> 4055204 KiB`), `+0.12 KB/call`.
 
 Evidence: `~/.claude/handover/sub4-20261213/s2new_136d0ad/`.
+
+## 2026-12-22 verification (linux_x86_64)
+
+Still `verification_pending`. On Stage 2: live probe b=[1, 2, 3] c=[1, 2, 3, 5], interpreter_push_value_semantics_spec.spl 13/13, interpreter_push_result_alias_direct_spec.spl 13/13, interpreter_frame_scope_push_alias_direct_spec.spl 8/8 PASS. The other required check, interpreter_backend_walker_slice1_spec.spl, was killed at the 4G memory cap (exit 143) before any case ran, so TODO 1232 is not satisfied.
+
+Compiler source `3197bf1c1ab590d5eab8c6421a7bed2d05eb3b73`; details in `doc/08_tracking/evidence/rel100_bug_verify_2026-12-22.md`.

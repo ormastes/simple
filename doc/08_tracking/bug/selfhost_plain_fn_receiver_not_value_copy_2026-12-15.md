@@ -63,3 +63,9 @@ Stage 2 `SIMPLE_BIN`.
   - `test/01_unit/compiler/backend/interpreter_push_result_alias_direct_spec.spl`: **13/13 PASS**
   - `test/01_unit/compiler/backend/interpreter_backend_walker_slice1_spec.spl`: **16/16 PASS**
 - Blocker: pinned `STAGE2` (`805680411c35`) predates `19e576a02c3` and running `InterpreterBackendImpl` from `src/` on `STAGE2 run` timed out at 120s (`surface_freeze` at 97.3s); re-run Stage-2 HIR specs once Stage 2 is rebuilt with `19e576a02c3`.
+
+## 2026-12-22 verification (linux_x86_64)
+
+Still `verification_pending`. selfhost_plain_fn_receiver_reproducer_spec.spl 1/1 PASS on Stage 2; selfhost_plain_fn_receiver_prevention_spec.spl was killed at the 4G memory cap (exit 143) before any case ran.
+
+Compiler source `3197bf1c1ab590d5eab8c6421a7bed2d05eb3b73`; details in `doc/08_tracking/evidence/rel100_bug_verify_2026-12-22.md`.

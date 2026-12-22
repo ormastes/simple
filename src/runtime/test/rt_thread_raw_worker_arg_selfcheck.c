@@ -30,6 +30,12 @@ extern int64_t rt_thread_spawn_isolated_with_args_kind(int64_t kind, int64_t clo
 extern int64_t rt_thread_join(int64_t handle);
 extern void rt_thread_free(int64_t handle);
 extern int64_t rt_value_int(int64_t value);
+extern int64_t rt_value_u64(int64_t bits);
+extern int64_t rt_value_float(double value);
+extern int64_t rt_value_bool(int64_t value);
+extern int64_t rt_string_new(const uint8_t* bytes, uint64_t len);
+extern int64_t rt_array_new(int64_t capacity);
+extern int64_t rt_enum_new(int32_t enum_id, int32_t discriminant, int64_t payload);
 extern int8_t rt_transient_array_scope_begin(void);
 extern int8_t rt_transient_array_scope_end(void);
 
@@ -264,6 +270,35 @@ static void concurrent_spawners(uint64_t seed, int nv, int rounds) {
     g_failed += failed;
 }
 
+/* Only the two boxed i64 forms are decoded on the raw path. Every other value
+ * reaches the worker as the very word the spawner passed, in either argument
+ * position and for each raw callable shape. */
+static void non_integer_values(void) {
+    const uint8_t text[] = "worker text";
+    const struct { const char* what; int64_t word; } cases[] = {
+        {"raw text handle", rt_string_new(text, sizeof(text) - 1)},
+        {"raw float box", rt_value_float(0.1)},
+        {"raw array handle", rt_array_new(4)},
+        {"raw enum handle", rt_enum_new(7, 1, NIL)},
+        {"raw u64 box", rt_value_u64((int64_t)UINT64_C(0x8000000000000001))},
+        {"raw true", rt_value_bool(1)},
+        {"raw false", rt_value_bool(0)},
+        {"raw nil", NIL},
+    };
+    const int64_t addr = (int64_t)(intptr_t)static_slots;
+    const int64_t wide = rt_value_int(INT64_MAX);
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const int64_t w = cases[i].word;
+        assert(((uint64_t)w & TAG_MASK) == (i < 5 ? TAG_HEAP : TAG_SPECIAL));
+        check(cases[i].what, w, join_free(rt_thread_spawn_isolated((addr + 32) << 3, w)), mix(w, 77));
+        check(cases[i].what, w, join_free(rt_thread_spawn_isolated((int64_t)(intptr_t)raw1, w)), mix(w, 77));
+        check(cases[i].what, w, join_free(rt_thread_spawn_isolated_with_args((addr + 48) << 3, w, wide)),
+              mix(w, INT64_MAX));
+        check(cases[i].what, w, join_free(rt_thread_spawn_isolated_with_args((addr + 16) << 3, wide, w)),
+              mix(INT64_MAX, w) + addr + 16);
+    }
+}
+
 /* The bare-entry word W is 64-aligned here, so it also reads as the int-tagged
  * form of a record at W >> 3. With a live hostile record there, W must still
  * run the function it names. Returns 0 when this host refuses the mapping. */
@@ -338,6 +373,7 @@ int main(int argc, char** argv) {
         concurrent_spawners(seed, nv, 4);
         free(heap);
     }
+    non_integer_values();
     const int shadow = hostile_shadow_record();
     if (!shadow) puts("  NOTE shadow-record mapping unavailable; that case did not run");
 

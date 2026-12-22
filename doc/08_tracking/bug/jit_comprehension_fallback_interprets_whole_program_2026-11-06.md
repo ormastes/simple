@@ -53,3 +53,9 @@ restores JIT for all importers. As a stopgap, rewrite the 4 skia sites as plain 
   - `test/01_unit/language/dict_comprehension_repro_spec.spl`: 2/2 PASS (`--mode=interpreter`).
   - `test/01_unit/language/dict_comprehension_prevention_spec.spl`: 2/2 PASS (`--mode=interpreter`).
 - **Pending:** Rebuild `bin/local/simple` from `src/compiler_rust` to verify `DictComprehension` end-to-end under `SIMPLE_JIT_STRICT=1` (note: stage2 pure-Simple `src/compiler/50.mir/_MirLoweringExpr/builtin_method_extras.spl:1735` still rejects non-List comprehensions).
+
+## 2026-12-22 verification (linux_x86_64)
+
+Independent x86_64 confirmation of the closure above. Behaviour under SIMPLE_JIT_STRICT=1: dict_comprehension_repro_spec.spl 2/2, and a three-file probe whose main imports a module with a dict comprehension that imports a module with a list comprehension prints jit=true total=18 (--mode=interpreter prints jit=false total=18). jit_list_comprehension_spec.spl 3/3 and jit_dict_comprehension_import_spec.spl 2/2 PASS; their child programs must report backend=jit. dict_comprehension_prevention_spec.spl 2/2 PASS only searches Rust source text, so it is not evidence that a comprehension ran on the JIT.
+
+Compiler source `3197bf1c1ab590d5eab8c6421a7bed2d05eb3b73`; details in `doc/08_tracking/evidence/rel100_bug_verify_2026-12-22.md`.

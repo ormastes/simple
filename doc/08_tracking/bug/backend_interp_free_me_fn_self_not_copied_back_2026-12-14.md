@@ -3,7 +3,7 @@
 - **Severity:** P2 (silent lost write: no error, no warning)
 - **Found:** 2026-12-14, Fable review of lane sub4-s2-me-topup
 - **Component:** `src/compiler/70.backend/backend/interpreter_calls.spl` `call_hir_function`
-- **Status:** open (predates the lane; found while reviewing it)
+- **Status:** CLOSED (2026-12-22; verified on linux_x86_64, see the last section)
 
 ## Reproduction
 
@@ -70,3 +70,9 @@ interpreter loses the loader's state changes.
 
 A direct spec with the free-`me` shape above prints `n=1 cfgx=9` on a Stage 2 binary, and
 a plain free `fn f(self: T)` still publishes nothing.
+
+## 2026-12-22 verification (linux_x86_64)
+
+Closed. interpreter_free_me_receiver_copyback_direct_spec.spl 3/3 PASS run directly by Stage 2; interpreter_free_me_receiver_positional_direct_spec.spl 4/4 PASS run directly by Stage 2. Section G shape on Stage 2 prints r4=1 n=1 cfgx=9 (the defect printed n=0 cfgx=0).
+
+Compiler source `3197bf1c1ab590d5eab8c6421a7bed2d05eb3b73`; details in `doc/08_tracking/evidence/rel100_bug_verify_2026-12-22.md`.

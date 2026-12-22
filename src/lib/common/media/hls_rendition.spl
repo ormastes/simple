@@ -46,13 +46,18 @@ fn read_attributes(line: text) -> Result<HlsRendition, text>:
         return Err("incomplete variant attributes")
     Ok(HlsRendition(name: "", bandwidth: bandwidth, codecs: codecs))
 
-@allow(primitive_api) # Accept HLS wire text, a bit/s budget and qualified codec identifiers.
-pub fn select_hls_rendition(master: text, budget: i64, supported: [text]) -> Result<HlsRendition, text>:
+# Best fits the budget; lowest is the slowest supported variant. Bandwidth 0 means none.
+struct HlsRenditionChoice:
+    best: HlsRendition
+    lowest: HlsRendition
+
+fn read_choice(master: text, budget: i64, supported: [text]) -> Result<HlsRenditionChoice, text>:
     if master.byte_len() > 65536 or budget <= 0:
         return Err("invalid master or bandwidth budget")
     var header = false
     var variants = 0
     var best = HlsRendition(name: "", bandwidth: 0, codecs: [])
+    var lowest = best
     var pending = best
     for raw in master.split("\n"):
         var line = raw
@@ -82,7 +87,24 @@ pub fn select_hls_rendition(master: text, budget: i64, supported: [text]) -> Res
                     eligible = false
             if eligible and pending.bandwidth <= budget and pending.bandwidth > best.bandwidth:
                 best = HlsRendition(name: line, bandwidth: pending.bandwidth, codecs: pending.codecs)
+            if eligible and (lowest.bandwidth == 0 or pending.bandwidth < lowest.bandwidth):
+                lowest = HlsRendition(name: line, bandwidth: pending.bandwidth, codecs: pending.codecs)
             pending = HlsRendition(name: "", bandwidth: 0, codecs: [])
-    if pending.bandwidth != 0 or best.bandwidth == 0:
+    if pending.bandwidth != 0 or lowest.bandwidth == 0:
         return Err("incomplete master or no eligible rendition")
-    Ok(best)
+    Ok(HlsRenditionChoice(best: best, lowest: lowest))
+
+@allow(primitive_api) # Accept HLS wire text, a bit/s budget and qualified codec identifiers.
+pub fn select_hls_rendition(master: text, budget: i64, supported: [text]) -> Result<HlsRendition, text>:
+    val choice = read_choice(master, budget, supported)?
+    if choice.best.bandwidth == 0:
+        return Err("incomplete master or no eligible rendition")
+    Ok(choice.best)
+
+# A measured budget can fall below every variant; playback then stays on the lowest one.
+@allow(primitive_api) # Accept HLS wire text, a measured bit/s budget and qualified codec identifiers.
+pub fn select_adaptive_hls_rendition(master: text, budget: i64, supported: [text]) -> Result<HlsRendition, text>:
+    val choice = read_choice(master, budget, supported)?
+    if choice.best.bandwidth == 0:
+        return Ok(choice.lowest)
+    Ok(choice.best)
