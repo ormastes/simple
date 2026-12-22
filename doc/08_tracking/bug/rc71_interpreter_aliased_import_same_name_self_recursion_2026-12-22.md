@@ -2,7 +2,7 @@
 
 - Status: fix-implemented-verification-pending (source on release/1.0.0 carries the change; no binary built from it was run for this record)
 - Severity: P1
-- Observed: 2026-12-22 on rc.71 `simple.exe run`, Windows x86_64 (sha256 3cc67ee38ab1fdf46576b671f47ae6fa429f18d30dd8dc2dacc66ff4490b183f, source 8d226d6a95bd)
+- Observed: 2026-12-22 on rc.71 `simple.exe run`, Windows x86_64 (sha256 3cc67ee38ab1fdf46576b671f47ae6fa429f18d30dd8dc2dacc66ff4490b183f, tag commit 8d226d6a95bd; the binary itself looks older)
 - Separate from `interpreter_index_store_leaves_unknown_value_rc71_2026-12-13`: the failing program below has no index store.
 
 ## Symptom

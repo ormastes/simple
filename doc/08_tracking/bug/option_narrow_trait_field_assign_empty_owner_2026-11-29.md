@@ -145,3 +145,24 @@ the item-2 static rejection (build fails with `E-OPTION-UNGUARDED-ASSIGN`), and
 a new `guarded_none` fixture exercises the runtime None early-return path
 (`r=-1`) through the `rt_unwrap_or_self` payload take. Not run locally: no
 runnable Simple runtime on the authoring host; CI runs the native spec.
+
+## Evidence from the rc.71 Windows binary (2026-12-22)
+
+`simple.exe` of rc-1.0.0-rc.71 (sha256 3cc67ee38ab1fdf46576b671f47ae6fa429f18d30dd8dc2dacc66ff4490b183f)
+fails on `src/lib/gc_async_mut/gpu/engine2d/engine.spl` in MIR with `fatal_count=2`,
+first `missing native trait implementation: lib.gc_async_mut.gpu.engine2d.backend::RenderBackend for `
+and an empty type name. Two places store a guarded `val x = self.<backend>` into the
+trait field: lines 2349/2356 and 4518/4523.
+
+This does not show that the fix is wrong. The binary does not contain the text
+"native narrowed optional trait conversion lacks payload", which 70037d6123bec
+(2026-11-29) added with the fix, while the other complete texts of that source file
+are in it. The source taken for rc.71 until now, 8d226d6a95bd, does have the text, so
+the binary was most likely built from older source. It carries no commit stamp;
+`--version` prints `Simple v1.0.0-rc.1`.
+
+`active.unwrap()` after the guard works on that binary: a native probe with a class,
+a trait field and `var` and `val` bindings gave 8, 9, 22 and 24 as expected, and a
+None input took the early return and kept the old backend. Field reads, a mutating
+method call and the store back into the optional field were also right without the
+unwrap; only the store into the trait field needs it.
