@@ -1,29 +1,82 @@
 # Prevention spec for seed_jit_erased_float_arg_heap_box_per_call_never_released_2026-11-27.
 #
-# Pins the runtime release primitive (`rt_float_release_fresh`) in both Rust
-# and C runtimes and the MIR non-escaping untyped-parameter summary and caller
-# release emission.
+# Measures the bug itself: how much resident memory a loop of calls with f64 /
+# `f64?` arguments into an untyped parameter keeps. The probe runs in a child
+# under strict JIT, because the interpreter never makes these boxes and would
+# pass with or without the release. One unreleased 24..48 byte box per call is
+# 45..180 MiB over the probe's calls; the released loop keeps a few hundred KiB.
 
 use std.spec.{describe, it, expect}
-use std.io_runtime.{file_read}
+use std.spec.engine_probe.{run_under_engine}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.io_runtime.{env_get, env_set, env_remove_process, file_write, dir_create_all, dir_remove_all, getpid, time_now_unix_micros}
+
+val GROWTH_LIMIT_KIB: i64 = 8192
+
+# `args` are the two arguments of the loop's calls; `kept` keeps each argument
+# in a global array, so nothing may be released and the loop must grow.
+fn _probe_source(declare: text, args: [text], kept: bool) -> text:
+    val body = if kept: "    kept.push(x)\n    1\n" else: "    match x:\n        case Some(_): 1\n        case None: 0\n"
+    "use std.io_runtime.\{file_read}\n\n" +
+    "var kept: [any] = []\n\n" +
+    "fn probe(x) -> i64:\n" + body + "\n" +
+    "fn rss_kib() -> i64:\n" +
+    "    for line in file_read(\"/proc/self/status\").split(\"\\n\"):\n" +
+    "        if line.starts_with(\"VmRSS:\"):\n" +
+    "            return line.replace(\"VmRSS:\", \"\").replace(\"kB\", \"\").trim().to_int() ?? -1\n" +
+    "    -1\n\n" +
+    "fn work(n: i64) -> i64:\n" + declare +
+    "    var acc: i64 = 0\n" +
+    "    var i: i64 = 0\n" +
+    "    while i < n:\n" +
+    "        acc = acc + probe({args[0]}) + probe({args[1]})\n" +
+    "        i = i + 1\n" +
+    "    acc\n\n" +
+    "fn main():\n" +
+    "    val warm = work(1000)\n" +
+    "    val before = rss_kib()\n" +
+    "    val total = work(1000000)\n" +
+    "    val after = rss_kib()\n" +
+    "    print \"warm=\{warm} total=\{total} before=\{before}\"\n" +
+    "    print \"growth=\{after - before}\"\n"
+
+# Resident growth in KiB of the loop under strict JIT, or -1 when the child did
+# not run or did not compute `total`.
+fn _growth_kib(tag: text, declare: text, args: [text], kept: bool, total: i64) -> i64:
+    val dir = get_temp_dir() + "/erased_float_" + tag + "_{getpid()}_{time_now_unix_micros()}"
+    val _ = dir_create_all(dir)
+    val path = dir + "/main.spl"
+    val _ = file_write(path, _probe_source(declare, args, kept))
+    val prev = env_get("SIMPLE_JIT_STRICT") ?? ""
+    env_set("SIMPLE_JIT_STRICT", "1")
+    val (out, err, rc) = run_under_engine(path, "jit")
+    if prev == "":
+        val _ = env_remove_process("SIMPLE_JIT_STRICT")
+    else:
+        env_set("SIMPLE_JIT_STRICT", prev)
+    val _ = dir_remove_all(dir)
+    if rc != 0 or not out.contains("total={total} ") or out.contains("before=-1"):
+        print "{tag} probe failed rc={rc} out={out} err={err}"
+        return -1
+    for line in out.split("\n"):
+        if line.starts_with("growth="):
+            print "{tag} {line} KiB"
+            return line.replace("growth=", "").trim().to_int() ?? -1
+    -1
 
 describe "erased float arg release prevention":
-    it "defines rt_float_release_fresh in Rust and C runtimes and symbol tables":
-        val rust_objects = file_read("src/compiler_rust/runtime/src/value/objects.rs")
-        val c_runtime = file_read("src/runtime/runtime_native.c")
-        val c_header = file_read("src/runtime/runtime.h")
-        val sffi = file_read("src/compiler_rust/compiler/src/codegen/runtime_sffi.rs")
-        val elf_utils = file_read("src/compiler_rust/compiler/src/elf_utils.rs")
-        expect(rust_objects).to_contain("pub extern \"C\" fn rt_float_release_fresh")
-        expect(c_runtime).to_contain("int64_t rt_float_release_fresh(int64_t value)")
-        expect(c_header).to_contain("rt_float_release_fresh")
-        expect(sffi).to_contain("rt_float_release_fresh")
-        expect(elf_utils).to_contain("rt_float_release_fresh")
+    it "keeps no box of an f64 passed to an untyped parameter that only reads it":
+        val growth = _growth_kib("plain", "    val a: f64 = 1.5\n    val b: f64 = 0.1\n", ["a", "b"], false, 2000000)
+        expect(growth >= 0).to_equal(true)
+        expect(growth).to_be_less_than(GROWTH_LIMIT_KIB)
 
-    it "tracks non-escaping untyped parameters and releases fresh BoxFloat args after call":
-        val array_move = file_read("src/compiler_rust/compiler/src/mir/lower/array_move.rs")
-        val call_lower = file_read("src/compiler_rust/compiler/src/mir/lower/lowering_expr_call.rs")
-        expect(array_move).to_contain("fn compute_non_escaping_any_params")
-        expect(array_move).to_contain("fn any_param_non_escaping")
-        expect(call_lower).to_contain("box_args_for_any_params_tracking_floats")
-        expect(call_lower).to_contain("rt_float_release_fresh")
+    it "keeps no box of an f64 inside a Some passed to such a parameter":
+        val growth = _growth_kib("some", "    val s: f64? = Some(0.1)\n    val t: f64? = Some(1.5)\n", ["s", "t"], false, 2000000)
+        expect(growth >= 0).to_equal(true)
+        expect(growth).to_be_less_than(GROWTH_LIMIT_KIB)
+
+    it "sees the growth when the parameter escapes":
+        # Control: the same measurement must exceed the limit when the boxes
+        # are really kept, or the two checks above could not fail.
+        val growth = _growth_kib("kept", "    val a: f64 = 1.5\n    val b: f64 = 0.1\n", ["a", "b"], true, 2000000)
+        expect(growth).to_be_greater_than(GROWTH_LIMIT_KIB)

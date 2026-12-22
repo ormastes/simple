@@ -1,0 +1,29 @@
+# @tag: unit, runtime, text
+# @cover src/runtime/runtime_native.c
+"""Prevention spec for optional_text_unwrap_truncates_at_nul_2026-10-25.
+
+Natively a `text?` unwrap hands on the raw data pointer of the heap string.
+`rt_string_len` / `rt_strlen` must recover the owner's length from it instead
+of stopping at the first NUL. The interpreter has no such pointer, so this
+builds the C selfcheck against the real runtime and runs it.
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.io_runtime.{file_delete, getpid, time_now_unix_micros}
+use app.io.process_ops.{process_run_timeout}
+
+describe "length of a raw text data pointer":
+    it "is the owning string's length, past an embedded NUL":
+        val binary = get_temp_dir() + "/text_data_pointer_{getpid()}_{time_now_unix_micros()}"
+        val build = ["-std=gnu11", "-O1", "-I", "src/runtime", "-ffunction-sections", "-fdata-sections", "-no-pie",
+            "-o", binary, "src/runtime/test/rt_string_len_data_pointer_nul_selfcheck.c", "src/runtime/runtime_legacy_core.c",
+            "-Wl,--gc-sections", "-Wl,--allow-multiple-definition", "-lm", "-lpthread", "-ldl"]
+        val (_bout, berr, brc) = process_run_timeout("clang", build, 300000)
+        if brc != 0: print "selfcheck build failed rc={brc}: {berr}"
+        expect(brc).to_equal(0)
+        val (out, err, rc) = process_run_timeout(binary, [], 60000)
+        val _ = file_delete(binary)
+        if rc != 0: print "selfcheck failed rc={rc}: {err}"
+        expect(rc).to_equal(0)
+        expect(out).to_contain("PASS rt_string_len data-pointer NUL selfcheck")
