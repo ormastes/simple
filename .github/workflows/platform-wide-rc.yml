@@ -1727,6 +1727,56 @@ jobs:
           "$bin" --version
           echo "rc_bin=$bin" >> "$GITHUB_OUTPUT"
           echo "available=true" >> "$GITHUB_OUTPUT"
+      # Stage 4 (cli/main.spl) links a capsule cut from libsimple_compiler_backfill.a;
+      # cross-compile-platform-rc.shs exits 2 without --runtime-path. Never gcc.
+      - name: Install bootstrap Rust toolchain
+        if: steps.producer.outputs.available == 'true'
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          toolchain: nightly-2026-09-15
+          components: rustfmt, clippy
+      - name: Build compiler backfill archive (${{ matrix.platform }})
+        if: steps.producer.outputs.available == 'true'
+        working-directory: src/compiler_rust
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          CC: clang
+          CXX: clang++
+          CFLAGS: -DSIMPLE_ABI_VERSION=1 -DSIMPLE_ABI_VERSION_DEFERRED=0
+          # Never gcc (repo rule). rustc's default linker driver is `cc`, which is GCC on
+          # Ubuntu runners. Pin both Linux host triples so build scripts and proc-macros
+          # link through clang on either ubuntu-24.04 or ubuntu-24.04-arm.
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: clang
+        run: |
+          set -euo pipefail
+          case "$PLATFORM" in
+            linux-x86_64) triple="x86_64-unknown-linux-gnu" ;;
+            linux-aarch64) triple="aarch64-unknown-linux-gnu" ;;
+            *) echo "unsupported Phase 3 platform: $PLATFORM" >&2; exit 2 ;;
+          esac
+          cargo build --locked -j 4 --profile bootstrap --target "$triple" -p simple-compiler-backfill
+          ls -l "target/$triple/bootstrap/libsimple_compiler_backfill.a"
+      - name: Configure swap for Phase 3 native build
+        if: steps.producer.outputs.available == 'true'
+        run: |
+          sudo swapoff -a || :
+          sudo rm -f /mnt/swapfile /mnt/ladder.swap /ladder.swap
+          swap_dir=/
+          best=$(df -B1 --output=avail / | tail -1 | tr -dc 0-9)
+          if [ -d /mnt ]; then
+            mnt_avail=$(df -B1 --output=avail /mnt | tail -1 | tr -dc 0-9)
+            if [ "$mnt_avail" -gt "$best" ]; then swap_dir=/mnt; best=$mnt_avail; fi
+          fi
+          avail=$((best / 1073741824))
+          size=$((avail - 10))
+          [ "$size" -gt 32 ] && size=32
+          [ "$size" -ge 8 ] || { echo "insufficient disk for swap (${avail} GiB free on $swap_dir)" >&2; exit 1; }
+          sudo fallocate -l "${size}G" "$swap_dir/ladder.swap"
+          sudo chmod 600 "$swap_dir/ladder.swap"
+          sudo mkswap "$swap_dir/ladder.swap"
+          sudo swapon "$swap_dir/ladder.swap"
+          free -g
       - name: Restore Phase 3 incremental cache
         if: steps.producer.outputs.available == 'true'
         uses: actions/cache/restore@v4
@@ -1736,6 +1786,12 @@ jobs:
           restore-keys: |
             platform-rc-p3-v1-${{ matrix.platform }}-${{ matrix.variant }}-${{ hashFiles('src/**/*.spl', 'src/runtime/**') }}-
             platform-rc-p3-v1-${{ matrix.platform }}-${{ matrix.variant }}-
+      - name: Prune stale worker peak records from restored cache
+        if: steps.producer.outputs.available == 'true'
+        run: |
+          if [ -d "build/platform-rc/cache-p3-${{ matrix.platform }}-${{ matrix.variant }}" ]; then
+            find "build/platform-rc/cache-p3-${{ matrix.platform }}-${{ matrix.variant }}" -type f -name '*.peak_kib' -print -delete || true
+          fi
       - name: Build Phase 3 simple binary (${{ matrix.platform }} / ${{ matrix.variant }})
         if: steps.producer.outputs.available == 'true'
         timeout-minutes: 300
