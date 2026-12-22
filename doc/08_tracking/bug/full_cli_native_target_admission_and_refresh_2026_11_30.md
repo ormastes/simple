@@ -66,3 +66,9 @@ current source and retained outcomes; it cannot promote these missing gates.
 
 - `test/01_unit/app/cli/full_cli_native_source_admission_spec.spl`: `9/9 PASS` (interpreter mode, ARM64).
 - Disposition: `wait-verify` (still gated on rebuilt native CLI compiler qualification for outside-`src` Hello and 7 ABI scenarios).
+
+## 2026-12-22 ARM64 Linux verification (`lane-vp-5`)
+
+- **Status:** `wait-verify` (HELD — `verification_pending`)
+- full_cli_native_source_admission_spec.spl 9/9 PASS (post-merge at 209b2a75a3a916d11b21120f51ce8936fa42be07); awaits rebuilt native CLI compiler qualification for outside-src Hello and 7 ABI scenarios.
+- **Evidence:** [doc/08_tracking/evidence/vp_close_wave1_lane5_2026-12-22.md](../evidence/vp_close_wave1_lane5_2026-12-22.md)
