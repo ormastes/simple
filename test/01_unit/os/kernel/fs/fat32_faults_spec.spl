@@ -276,7 +276,7 @@ fn _write(fs: Fat32Filesystem, dev: BlockDevice, path: text, offset: u64, count:
 
 val CHANGES: [text] = ["create", "create in a full directory", "overwrite", "extend", "extend past a gap",
     "first write", "mkdir", "unlink", "rmdir", "rename a file", "rename an empty file",
-    "move a directory", "flush"]
+    "move a file", "move a directory", "flush"]
 
 # Runs one change and tells whether it reported success.
 fn _change(what: text, fs: Fat32Filesystem, dev: BlockDevice) -> bool:
@@ -291,6 +291,7 @@ fn _change(what: text, fs: Fat32Filesystem, dev: BlockDevice) -> bool:
     if what == "rmdir": return fs.rmdir_at(dev, "/SUB/EMPTY").is_ok()
     if what == "rename a file": return fs.rename_at(dev, "/SUB/A.BIN", "/a long file name.bin").is_ok()
     if what == "rename an empty file": return fs.rename_at(dev, "/SUB/E.TXT", "/SUB/NEW.TXT").is_ok()
+    if what == "move a file": return fs.rename_at(dev, "/SUB/A.BIN", "/SUB/EMPTY/A.BIN").is_ok()
     if what == "move a directory": return fs.rename_at(dev, "/SUB/EMPTY", "/EMPTY").is_ok()
     val opened = fs.open_at(dev, "/SUB/A.BIN")
     if opened.is_err(): return false
@@ -371,7 +372,7 @@ describe "FAT32 volume under disk faults":
         _save()
         val dev: BlockDevice = FaultDisk(id: 1)
         step("After each failed write, fail each later read; two names are allowed only if changes stop")
-        for what in ["extend", "first write", "rename a file", "rename an empty file", "move a directory"]:
+        for what in ["extend", "first write", "rename a file", "rename an empty file", "move a file", "move a directory"]:
             _restore()
             expect(_change(what, _mounted(dev), dev)).to_equal(true)
             val writes = g_writes
@@ -639,6 +640,23 @@ describe "FAT32 damaged volumes and bad arguments":
         var stale = fs.open_at(dev, "/SUB/A.BIN").unwrap()
         stale.file_size = 10u64
         expect(fs.flush(dev, stale).unwrap_err()).to_equal(EIO)
+        step("Flush a handle that has no directory entry")
+        stale.dirent_sector = 0u64
+        expect(fs.flush(dev, stale).is_ok()).to_equal(true)
+
+    it "removes a file from a directory that lies before the root directory":
+        # @req REQ-OS-KERNEL-001
+        _volume()
+        step("Make cluster 4 the root and put the old root below it")
+        _set_boot(44, 4u8)
+        _put(4u32, 5, "OLD", DIR_ATTR, 2u32, 0u32)
+        val dev: BlockDevice = FaultDisk(id: 1)
+        val fs = _mounted(dev)
+        expect(fs.unlink_at(dev, "/OLD/KEEP.TXT").is_ok()).to_equal(true)
+        expect(fs.resolve_path(dev, "/OLD/KEEP.TXT").unwrap_err()).to_equal(ENOENT)
+        step("Find the root entries in the cache and on disk")
+        expect(fs.stat("/A.BIN").is_ok()).to_equal(true)
+        expect(_mounted(dev).stat("/A.BIN").is_ok()).to_equal(true)
 
     it "works without the cached root directory":
         # @req REQ-OS-KERNEL-001
