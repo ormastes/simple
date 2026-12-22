@@ -136,7 +136,7 @@ if (APP) {
         await shot(a, 'controls');
         const r = await a.js(`({ theme: document.documentElement.getAttribute('data-wm-theme'),
           submit: document.getElementById('submit_btn').className,
-          icons: [...document.querySelectorAll('#tab_bar .tab-bar-icon')].map(e => [e.textContent, e.querySelector('[data-icon]')?.dataset.icon]),
+          icons: [...document.querySelectorAll('#tab_bar .tab-bar-icon')].map(e => [e.firstChild.textContent, e.firstChild.dataset?.icon]),
           pill: document.querySelector('#view_seg>.simple-tab-pill')?.getBoundingClientRect().width > 0 })`);
         assert.strictEqual(r.theme, theme);
         assert(/\bprimary\b/.test(r.submit), `submit button class: ${r.submit}`);
