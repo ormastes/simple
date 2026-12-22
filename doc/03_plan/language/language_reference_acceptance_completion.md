@@ -1723,6 +1723,39 @@ git apply "$evidence/windows-fixture.patch"
 These results establish the Windows admission boundary. The authenticated GPU
 launches, maximum-size case, and CUDA throughput remain unverified.
 
+### Linux NVIDIA GB10 detached CUDA provider lifecycle
+
+The review of fixture revision `3a48104480f24b1ea3a9a6f1168348a17b7d64bf`
+records a physical NVIDIA GB10 pass with device identity
+`772183992204279858` and provider generation `1`. The probe authenticated
+an opt-in image with the bitmap ABI v1 table and detached CUDA exports through
+the core-C loader, retained the mapping, created a detached context, and
+required `SIMPLE_GPU_STATUS_BUSY`
+when releasing the active mapping. Scope entry and exit, confirmed context
+destruction, and final mapping release all succeeded.
+[Reviewed hardware result](https://github.com/ormastes/simple/pull/19490#pullrequestreview-6452663981)
+and [merged fixture](https://github.com/ormastes/simple/pull/19490).
+
+The fixture checks a separately supplied SHA-256 for the CUDA-enabled static
+runtime archive before linking. It checks the image's exported symbols and
+rejects a shared Simple runtime dependency. The probe supplies the generated
+image's digest to the loader. From the reviewed fixture revision on a Linux
+CUDA hardware host, use the trusted archive, its independently supplied digest,
+and a fresh absolute output path.
+
+```sh
+sh tools/check/cuda-detached/check.sh \
+  "$CUDA_RUNTIME_ARCHIVE" "$CUDA_RUNTIME_SHA256" "$fresh_evidence_dir"
+```
+
+Retain the archive's build revision and digest, compiler and driver versions,
+image and probe digests, and raw `lifecycle.log` with the fixture receipts.
+The public review does not include those run-specific artifacts. The reported
+result covers the detached C provider lifecycle. CUDA kernel submission,
+codec readback, uncertain retirement recovery, and a qualified Simple caller
+still require execution evidence.
+[Pinned fixture and output contract](https://github.com/ormastes/simple/tree/3a48104480f24b1ea3a9a6f1168348a17b7d64bf/tools/check/cuda-detached).
+
 ### Windows hardware Direct3D 11 C submission lifecycle
 
 At release source `24d2a1d9bbc115300ca326ddf849a59466e5aae7`, the stock C ABI
