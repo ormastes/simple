@@ -8,6 +8,17 @@ repo=Path(sys.argv[1])
 def digest(value): return hashlib.sha256(value).hexdigest()
 with tempfile.TemporaryDirectory(prefix='product-scv-aux-') as temporary:
     root=Path(temporary)
+    checkout=root/'selected-checkout'
+    checkout.mkdir()
+    def git(*args):
+        return subprocess.check_output([
+            'git','-C',str(checkout),'-c','user.name=Fixture','-c','user.email=fixture@example.invalid',
+            '-c','commit.gpgsign=false',*args],text=True).strip()
+    git('init','-q','--object-format=sha1')
+    git('commit','-qm','previous checkout','--allow-empty')
+    previous_head=git('rev-parse','HEAD')
+    git('commit','-qm','selected checkout','--allow-empty')
+    selected_head=git('rev-parse','HEAD')
     def put(path, data):
         p=root/path; p.parent.mkdir(parents=True,exist_ok=True); p.write_bytes(data); return p
     payload=b'fn main():\n    0\n'
@@ -21,14 +32,24 @@ with tempfile.TemporaryDirectory(prefix='product-scv-aux-') as temporary:
     membership=('simple-compile-untracked-membership-v1\ncount=3\n'+'\n'.join(source_paths)).encode()
     membership_sha=digest(membership)
     membership_file=put('build/scv/compile-events/untracked/'+membership_sha+'.paths',membership)
-    current=(generation_sha+'\nsimple-compile-event-cursor-v3\ngit_head='+'a'*40+'\nfilesystem_rows=0\nfilesystem_digest='+digest(b'')+'\ninventory_digest='+generation_sha+'\ninventory_generation=1\nuntracked_src_digest='+sha+'\nuntracked_test_digest='+digest(b'')+'\nuntracked_membership_digest='+membership_sha).encode()
+    current=(generation_sha+'\nsimple-compile-event-cursor-v3\ngit_head='+selected_head+'\nfilesystem_rows=0\nfilesystem_digest='+digest(b'')+'\ninventory_digest='+generation_sha+'\ninventory_generation=1\nuntracked_src_digest='+sha+'\nuntracked_test_digest='+digest(b'')+'\nuntracked_membership_digest='+membership_sha).encode()
     current_file=put('build/scv/source-inventory/CURRENT',current)
     lock=put('build/scv/compile-events/refresh.lock',b'')
     put('build/scv/source-inventory/publication.lock',b'')
-    script=r'use BootstrapProductScv; my %a; my %c=($ARGV[1]=>$ARGV[2]); BootstrapProductScv::admit_auxiliary($ARGV[0],\%a,\%c); print scalar(keys %a), "\n";'
-    def run(): return subprocess.run(['perl','-I'+str(repo/'scripts/bootstrap/lib'),'-e',script,str(root),'sha256_'+sha,str(len(payload))],capture_output=True,text=True)
+    script=r'use BootstrapProductScv; my %a; my %c=($ARGV[1]=>$ARGV[2]); BootstrapProductScv::admit_auxiliary($ARGV[0],\%a,\%c,$ARGV[3]); print scalar(keys %a), "\n";'
+    def run(overlay_head=selected_head): return subprocess.run(['perl','-I'+str(repo/'scripts/bootstrap/lib'),'-e',script,str(root),'sha256_'+sha,str(len(payload)),overlay_head],capture_output=True,text=True)
     good=run(); assert good.returncode==0 and good.stdout=='6\n',good.stderr
     checks=1
+    missing_head=run('')
+    assert missing_head.returncode!=0 and 'requires the selected overlay Git HEAD' in missing_head.stderr
+    checks+=1
+    def reject_stale_head(pointer):
+        current_file.write_bytes(pointer.replace(selected_head.encode(),previous_head.encode()))
+        stale=run()
+        assert stale.returncode!=0, f'accepted stale SCV cursor Git HEAD {previous_head} for {selected_head}'
+        assert 'SCV cursor Git HEAD differs from selected overlay' in stale.stderr,stale.stderr
+        current_file.write_bytes(pointer)
+    reject_stale_head(current); checks+=1
     # A dirty sidecar bound to its inventory digest is admitted even when it
     # names a deleted tracked path; a binding to another digest is not.
     dirty=put('build/scv/compile-events/dirty/'+generation_sha+'.paths',('simple-compile-dirty-tracked-v1\ninventory='+generation_sha+'\ncount=1\nsrc/app/deleted.spl').encode())
@@ -79,10 +100,14 @@ with tempfile.TemporaryDirectory(prefix='product-scv-aux-') as temporary:
     assert run().returncode!=0; checks+=1
     chunk.unlink(); chunk.write_bytes(original)
     # v4 cursor adds untracked_examples_tooling_digest; valid v4 passes and bad digest fails.
-    current_v4=(generation_sha+'\nsimple-compile-event-cursor-v4\ngit_head='+'a'*40+'\nfilesystem_rows=0\nfilesystem_digest='+digest(b'')+'\ninventory_digest='+generation_sha+'\ninventory_generation=1\nuntracked_src_digest='+sha+'\nuntracked_test_digest='+digest(b'')+'\nuntracked_membership_digest='+membership_sha+'\nuntracked_examples_tooling_digest='+digest(b'')).encode()
+    current_v4=(generation_sha+'\nsimple-compile-event-cursor-v4\ngit_head='+selected_head+'\nfilesystem_rows=0\nfilesystem_digest='+digest(b'')+'\ninventory_digest='+generation_sha+'\ninventory_generation=1\nuntracked_src_digest='+sha+'\nuntracked_test_digest='+digest(b'')+'\nuntracked_membership_digest='+membership_sha+'\nuntracked_examples_tooling_digest='+digest(b'')).encode()
     current_file.write_bytes(current_v4)
     good_v4=run(); assert good_v4.returncode==0 and good_v4.stdout=='6\n',good_v4.stderr; checks+=1
+    reject_stale_head(current_v4); checks+=1
     current_file.write_bytes(current_v4[:-1]+b'z')
     assert run().returncode!=0; checks+=1
+    # A generation-only legacy pointer has no Git cursor claim to compare.
+    current_file.write_bytes(generation_sha.encode())
+    legacy=run(); assert legacy.returncode==0 and legacy.stdout=='6\n',legacy.stderr; checks+=1
     print('PASS: '+str(checks)+' authenticated SCV auxiliary acceptance/rejection checks')
 PYTEST
