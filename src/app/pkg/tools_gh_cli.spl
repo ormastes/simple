@@ -9,10 +9,13 @@ use app.pkg.downloads_manifest.{
 }
 use app.pkg.sdk_install.{
     SDK_INSTALL_RECEIPT_FILE,
+    SDK_PLATFORM_ALL,
+    SdkFetchAllResultV1,
     SdkInstallReceiptV1,
     SdkInstallRequestV1,
     SdkInstallResultV1,
     default_sdk_install_dir,
+    fetch_all_sdk_platforms_v1,
     install_sdk_from_manifest_v1,
     load_sdk_manifest_for_request_v1,
     read_sdk_install_status_v1
@@ -68,6 +71,7 @@ pub fn print_pkg_tools_help():
     print "  --bundle=simple|tools|mcp|libs|backends|plugin  Archive bundle to download (default: tools; compiler->simple, stdlib->libs, plugin->backends)"
     print "  --profile=bootstrap|sdk      Simple profile (default: bootstrap; sdk uses manifest selection + transactional install)"
     print "  --platform=PLATFORM          Target platform (default: auto-detected host platform)"
+    print "                               all (--profile=sdk install only): download and verify every published platform, install none"
     print "  --abi=ABI                    Target ABI for --profile=sdk (e.g. gnu, msvc, macho, elf; exact match)"
     print "  --variant=release|debug      Binary variant (default: release)"
     print "  --channel=stable|rc          Release channel filter (default: stable unless --rc/--beta)"
@@ -90,6 +94,7 @@ pub fn print_pkg_tools_help():
     print "  simple pkg tools list --bundle=plugin"
     print "  simple spm simple list --profile=sdk --channel=rc"
     print "  simple spm simple install --profile=sdk --channel=rc"
+    print "  simple spm simple install --profile=sdk --channel=rc --platform=all"
     print "  simple spm simple install --profile=sdk --archive=sdk.spk --manifest=simple-downloads-v1.sdn"
     print "  simple spm simple status --profile=sdk"
     print "  simple pkg tools install"
@@ -296,6 +301,43 @@ fn _render_sdk_install_json(result: SdkInstallResultV1) -> text:
         ("install_dir", JsonValue.Str(result.install_dir)),
         ("receipt_path", JsonValue.Str(result.receipt_path))
     ]))
+
+fn _print_sdk_fetch_all(result: SdkFetchAllResultV1, as_json: bool):
+    if as_json:
+        var items: [JsonValue] = []
+        for a in result.archives:
+            items.push(json_value_object_from([
+                ("platform", JsonValue.Str(a.platform)),
+                ("abi", JsonValue.Str(a.abi)),
+                ("asset_name", JsonValue.Str(a.asset_name)),
+                ("archive_sha256", JsonValue.Str(a.archive_sha256)),
+                ("path", JsonValue.Str(a.path))
+            ]))
+        print json_value_serialize(json_value_object_from([
+            ("command", JsonValue.Str("pkg tools install")),
+            ("profile", JsonValue.Str("sdk")),
+            ("platform", JsonValue.Str(SDK_PLATFORM_ALL)),
+            ("status", JsonValue.Str(result.status)),
+            ("dry_run", JsonValue.Bool(result.dry_run)),
+            ("repo", JsonValue.Str(result.repo)),
+            ("release_tag", JsonValue.Str(result.release_tag)),
+            ("version", JsonValue.Str(result.version)),
+            ("channel", JsonValue.Str(result.channel)),
+            ("variant", JsonValue.Str(result.variant)),
+            ("download_dir", JsonValue.Str(result.download_dir)),
+            ("archives", JsonValue.Array(items)),
+            ("not_downloaded", json_value_str_array(result.not_downloaded))
+        ]))
+        return
+    val verb = if result.dry_run: "Would download" else: "Downloaded and verified"
+    print "{verb} Simple SDK {result.version} for {result.archives.len()} platform(s) from {result.release_tag}:"
+    for a in result.archives:
+        print "  {a.platform}/{a.abi}  sha256={a.archive_sha256}  {a.path}"
+    if result.not_downloaded.len() > 0:
+        print "Not downloaded ({result.not_downloaded.len()}):"
+        for item in result.not_downloaded:
+            print "  {item}"
+    print "Nothing was installed. Run the same command without --platform=all to install this host's SDK."
 
 fn _render_sdk_status_json(install_dir: text, receipt: SdkInstallReceiptV1) -> text:
     json_value_serialize(json_value_object_from([
@@ -719,6 +761,14 @@ fn _run_tools_install(args: [text], as_json: bool) -> i64:
             force: force,
             channel_mode: pre_policy.download_mode
         )
+        if str_to_lower(platform.trim()) == SDK_PLATFORM_ALL:
+            match fetch_all_sdk_platforms_v1(sdk_req):
+                case Ok(all_res):
+                    _print_sdk_fetch_all(all_res, as_json)
+                    return 0
+                case Err(reason):
+                    error("pkg", "pkg tools install: {reason}")
+                    return 1
         val sdk_res = match install_sdk_from_manifest_v1(sdk_req):
             case Ok(res): res
             case Err(reason):

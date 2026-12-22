@@ -102,6 +102,10 @@ pub struct SdkSelectionQueryV1:
     abi: text
     variant: text
 
+pub struct SdkPlatformPlanV1:
+    rows: [DownloadRowV1]
+    not_downloaded: [text]
+
 pub fn required_sdk_capabilities_v1() -> [text]:
     [
         "cap_compiler",
@@ -613,6 +617,10 @@ fn _dm_validate_sdk_receipts(manifest: DownloadsManifestV1, row: DownloadRowV1) 
             return Err("Qualified SDK row '{row.id}' is missing passing clean-install receipt '{criterion}' bound to ({row_sha}, {row_plat}, {row_abi})")
     Ok(())
 
+fn _dm_is_sdk_row(row: DownloadRowV1, variant: text) -> bool:
+    row.product_id.trim() == "simple-sdk" and str_to_lower(row.profile.trim()) == "sdk" and
+        str_to_lower(row.variant.trim()) == variant
+
 pub fn select_qualified_download_row_v1(manifest: DownloadsManifestV1, query: SdkSelectionQueryV1) -> Result<DownloadRowV1, text>:
     if manifest.schema != DOWNLOADS_MANIFEST_SCHEMA_V1:
         return Err("Unsupported downloads manifest schema '{manifest.schema}'")
@@ -664,6 +672,52 @@ pub fn select_qualified_download_row_v1(manifest: DownloadsManifestV1, query: Sd
         _dm_validate_sdk_receipts(manifest, row)?
 
     Ok(row)
+
+# Split `platforms` into the SDK rows that can be downloaded and a named reason
+# for every platform that cannot. Only the row's presence and `state` make a
+# platform "not published"; a row that claims `qualified` but fails the strict
+# selector is an error, never a quiet omission.
+pub fn plan_sdk_platform_downloads_v1(
+    manifest: DownloadsManifestV1,
+    platforms: [text],
+    variant: text
+) -> Result<SdkPlatformPlanV1, text>:
+    val q_variant = str_to_lower(variant.trim())
+    var rows: [DownloadRowV1] = []
+    var not_downloaded: [text] = []
+    for platform in platforms:
+        val abi = default_abi_for_platform_v1(platform)?
+        var state = "not in manifest"
+        var reason = ""
+        for row in manifest.rows:
+            if _dm_is_sdk_row(row, q_variant) and str_to_lower(row.platform.trim()) == platform and
+                    str_to_lower(row.abi.trim()) == abi and state != "qualified":
+                state = str_to_lower(row.state.trim())
+                reason = row.withdrawn_reason.trim()
+        if state == "qualified":
+            rows.push(select_qualified_download_row_v1(manifest, SdkSelectionQueryV1(
+                product_id: "simple-sdk",
+                profile: "sdk",
+                platform: platform,
+                abi: abi,
+                variant: q_variant
+            ))?)
+        elif state == "withdrawn" and not _dm_is_absent_val(reason):
+            not_downloaded.push("{platform} (withdrawn: {reason})")
+        else:
+            not_downloaded.push("{platform} ({state})")
+    for row in manifest.rows:
+        if not _dm_is_sdk_row(row, q_variant) or str_to_lower(row.state.trim()) != "qualified":
+            continue
+        val row_platform = str_to_lower(row.platform.trim())
+        val row_abi = str_to_lower(row.abi.trim())
+        var planned = false
+        for chosen in rows:
+            if str_to_lower(chosen.platform.trim()) == row_platform and str_to_lower(chosen.abi.trim()) == row_abi:
+                planned = true
+        if not planned:
+            not_downloaded.push("{row_platform}/{row_abi} (published, but unknown to this SPM version)")
+    Ok(SdkPlatformPlanV1(rows: rows, not_downloaded: not_downloaded))
 
 pub fn verify_downloads_index_entry_v1(
     index: DownloadsIndexV1,
