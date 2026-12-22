@@ -1,0 +1,103 @@
+#!/bin/sh
+# Unit test: Stage 2 compiler-tests verification narrows SIMPLE_BOOTSTRAP_WHOLE_PROGRAM
+# off without modifying the protected bootstrap-from-scratch.sh script or weakening
+# the raw small-host single-unit predicates.
+set -eu
+
+repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+cd "$repo_root"
+
+fail() {
+  echo "FAIL: $*" >&2
+  exit 1
+}
+
+# 1. Verify scripts/bootstrap/bootstrap-phase-verification.shs unsets
+#    SIMPLE_BOOTSTRAP_WHOLE_PROGRAM only inside `if [ "$phase" = stage2 ]`.
+bpv_count=$(grep -c '^[[:space:]]*unset SIMPLE_BOOTSTRAP_WHOLE_PROGRAM$' scripts/bootstrap/bootstrap-phase-verification.shs || true)
+[ "$bpv_count" = 1 ] || fail "expected exactly 1 unset SIMPLE_BOOTSTRAP_WHOLE_PROGRAM in bootstrap-phase-verification.shs, got $bpv_count"
+
+awk '
+  /^if \[ "\$phase" = stage2 \]; then$/ { in_s2 = 1; next }
+  in_s2 && /^fi$/ { in_s2 = 0; next }
+  /^[[:space:]]*unset SIMPLE_BOOTSTRAP_WHOLE_PROGRAM$/ {
+    if (in_s2) { found_in_s2++ } else { found_outside++ }
+  }
+  END {
+    if (found_in_s2 != 1 || found_outside != 0) {
+      printf "found_in_s2=%d found_outside=%d\n", found_in_s2, found_outside > "/dev/stderr"
+      exit 1
+    }
+  }
+' scripts/bootstrap/bootstrap-phase-verification.shs || fail "unset in bootstrap-phase-verification.shs must be inside stage2 branch only"
+
+# 2. Verify scripts/bootstrap/admit-built-stage2-compiler-tests.shs unsets
+#    SIMPLE_BOOTSTRAP_WHOLE_PROGRAM inside admit_plan_build() before
+#    bootstrap_tree_rss_whole_build_export.
+awk '
+  /^admit_plan_build\(\) \{$/ { in_fn = 1; next }
+  in_fn && /^\}$/ { in_fn = 0; next }
+  in_fn && /^[[:space:]]*unset SIMPLE_BOOTSTRAP_WHOLE_PROGRAM$/ { unset_ln = NR }
+  in_fn && /^[[:space:]]*bootstrap_tree_rss_whole_build_export / { export_ln = NR }
+  END {
+    if (!unset_ln || !export_ln || unset_ln >= export_ln) {
+      printf "unset_ln=%d export_ln=%d\n", unset_ln, export_ln > "/dev/stderr"
+      exit 1
+    }
+  }
+' scripts/bootstrap/admit-built-stage2-compiler-tests.shs || fail "admit-built-stage2-compiler-tests.shs must unset SIMPLE_BOOTSTRAP_WHOLE_PROGRAM inside admit_plan_build() before bootstrap_tree_rss_whole_build_export"
+
+# 3. Verify scripts/bootstrap/bootstrap-from-scratch.sh has NOT been given an
+#    unprotected unset SIMPLE_BOOTSTRAP_WHOLE_PROGRAM edit.
+bfs_unset_count=$(grep -c '^[[:space:]]*unset SIMPLE_BOOTSTRAP_WHOLE_PROGRAM$' scripts/bootstrap/bootstrap-from-scratch.sh || true)
+[ "$bfs_unset_count" = 0 ] || fail "bootstrap-from-scratch.sh must stay untouched (protected script), found $bfs_unset_count unset line(s)"
+
+# 4. Verify BOTH predicates remain intact and transition from refused/inactive
+#    with SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 to active after unset, clearing ambient vars.
+. scripts/bootstrap/phase-c-backend-commands.shs
+. scripts/bootstrap/lib/tree-rss-policy.shs
+(
+  unset SIMPLE_FILE_WORKERS SIMPLE_MIR_SHARDING SIMPLE_HIR_CACHE \
+    SIMPLE_HIR_SHARDING SIMPLE_SHARD_MEM_CLAMP SIMPLE_FILE_WORKER_UNIT \
+    SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY SIMPLE_ALLOW_PHASED_DEBUG_BUILD \
+    BOOTSTRAP_PHASE_C_SINGLE_UNIT_DIAGNOSTIC
+  export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB=9684432
+  export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_SOURCE=phase-policy
+  export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_BOUND=small-host-one-worker
+  export SIMPLE_BOOTSTRAP_RSS_CAP_MODE=enforce
+
+  export SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1
+  if bootstrap_phase_c_small_host_single_unit_active 1; then
+    fail "raw phase-c predicate must still refuse SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1"
+  fi
+  bootstrap_tree_rss_whole_build_export 1 "$repo_root" || fail "explicit cap tree-rss export failed with WHOLE_PROGRAM=1"
+  if [ "${SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY:-0}" = 1 ]; then
+    fail "tree-rss policy must not enable SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY with SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1"
+  fi
+
+  # Simulate the Stage 2 matrix narrowing.
+  unset SIMPLE_BOOTSTRAP_WHOLE_PROGRAM SIMPLE_FILE_WORKERS SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY
+  bootstrap_phase_c_small_host_single_unit_active 1 || fail "after Stage 2 unset, 1-worker small-host single-unit route must be active"
+  bootstrap_tree_rss_whole_build_export 1 "$repo_root" || fail "explicit cap tree-rss export failed after unset"
+  [ "${SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY:-0}" = 1 ] || fail "after unset, tree-rss policy must enable SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY=1"
+)
+
+# 5. Verify platform-wide-rc.yml attaches id and failure log upload step.
+awk '
+  /- name: Build and deploy admitted pure-Simple host CLI/ { in_build = 1; next }
+  in_build && /- name:/ { in_build = 0 }
+  in_build && /id:[[:space:]]*pure_simple_bootstrap/ { has_id = 1 }
+  /- name: Upload pure-Simple bootstrap failure logs/ { in_upload = 1; next }
+  in_upload && /- name:/ { in_upload = 0 }
+  in_upload && /steps\.pure_simple_bootstrap\.outcome == '\''failure'\''/ { has_cond = 1 }
+  in_upload && /uses:[[:space:]]*actions\/upload-artifact@v6/ { has_v6 = 1 }
+  in_upload && /steps\.pure_simple_bootstrap\.outputs\.bootstrap_root/ { has_root = 1 }
+  END {
+    if (!has_id || !has_cond || !has_v6 || !has_root) {
+      printf "has_id=%d has_cond=%d has_v6=%d has_root=%d\n", has_id, has_cond, has_v6, has_root > "/dev/stderr"
+      exit 1
+    }
+  }
+' .github/workflows/platform-wide-rc.yml || fail "platform-wide-rc.yml missing pure_simple_bootstrap id or failure log upload step"
+
+echo "PASS: bootstrap_stage2_matrix_whole_program_test"
