@@ -599,7 +599,8 @@ pub struct ThreadHandle {
     worker: Mutex<Option<(JoinHandle<RuntimeValue>, Arc<WorkerInputs>)>>,
     /// Set when the worker is done
     done: Arc<AtomicBool>,
-    limits: LimitState,
+    /// Only for a resource-limited thread
+    limits: Option<LimitState>,
 }
 
 /// Live handles by thread id. A handle is the id itself and is never reused, so
@@ -617,19 +618,26 @@ fn thread_of(handle: u64) -> Option<Arc<ThreadHandle>> {
 }
 
 impl ThreadHandle {
-    /// None for every join but the first.
-    fn join(&self) -> Option<thread::Result<RuntimeValue>> {
+    /// The worker's result; None when it panicked, and for every join but the
+    /// first. A limited thread records its violation whichever function joins it.
+    fn join(&self) -> Option<RuntimeValue> {
         let worker = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take();
         let (thread, inputs) = worker?;
-        let result = thread.join();
-        if let Ok(value) = result {
-            // The worker's own pins are gone, so these are the last. Inputs that
-            // the spawner's scope left to the pins, and that the result may
-            // refer to, go to the joiner's scope.
-            crate::value::adopt_joined_orphans(value, &inputs.0);
-            return Some(Ok(value));
+        match thread.join() {
+            Ok(value) => {
+                // The worker's own pins are gone, so these are the last. Inputs that
+                // the spawner's scope left to the pins, and that the result may
+                // refer to, go to the joiner's scope.
+                crate::value::adopt_joined_orphans(value, &inputs.0);
+                Some(value)
+            }
+            Err(panic_info) => {
+                if let Some(limits) = &self.limits {
+                    limits.record(&*panic_info);
+                }
+                None
+            }
         }
-        Some(result)
     }
 
     fn is_done(&self) -> bool {
@@ -802,7 +810,7 @@ impl WorkerCall {
     }
 
     /// Run on a new OS thread, after `setup`. Answers the handle.
-    fn spawn(self, kind: &str, limits: LimitState, setup: impl FnOnce() + Send + 'static) -> u64 {
+    fn spawn(self, kind: &str, limits: Option<LimitState>, setup: impl FnOnce() + Send + 'static) -> u64 {
         let id = NEXT_THREAD_ID.fetch_add(1, Ordering::SeqCst);
         let inputs = Arc::clone(&self.inputs);
         let done = Arc::clone(&self.done);
@@ -1236,7 +1244,7 @@ fn spawn_isolated_worker(kind: i64, closure_ptr: u64, args: &[RuntimeValue]) -> 
     let Some(call) = WorkerCall::prepare(kind, closure_ptr, args) else {
         return 0;
     };
-    call.spawn("isolated", LimitState::default(), || {})
+    call.spawn("isolated", None, || {})
 }
 
 /// Spawn an isolated thread with closure and explicit worker arguments.
@@ -1274,10 +1282,9 @@ fn spawn_isolated_with_args_kind(kind: i64, closure_ptr: u64, data1: RuntimeValu
 /// The result value from the thread, or NIL if already joined or invalid
 #[no_mangle]
 pub extern "C" fn rt_thread_join(handle: u64) -> RuntimeValue {
-    match thread_of(handle).and_then(|thread| thread.join()) {
-        Some(Ok(result)) => result,
-        _ => RuntimeValue::NIL, // Unknown handle, already joined, or panicked
-    }
+    thread_of(handle)
+        .and_then(|thread| thread.join())
+        .unwrap_or(RuntimeValue::NIL)
 }
 
 /// Check if an isolated thread has completed without blocking.
@@ -1366,6 +1373,30 @@ struct LimitState {
     memory_limit: Option<u64>,
 }
 
+impl LimitState {
+    /// The worker panicked: guess from the message which limit it hit.
+    fn record(&self, panic_info: &(dyn std::any::Any + Send)) {
+        let message = panic_info.downcast_ref::<&str>().copied().unwrap_or_default();
+        let (kind, limit) = if message.contains("SIGXCPU") || message.contains("CPU time") {
+            (VIOLATION_CPU_TIME, self.cpu_time_limit)
+        } else if message.contains("memory") || message.contains("allocation") {
+            (VIOLATION_MEMORY, self.memory_limit)
+        } else {
+            (VIOLATION_UNKNOWN, None)
+        };
+        self.was_killed.store(true, Ordering::SeqCst);
+        self.violation_type.store(kind as u64, Ordering::SeqCst);
+        if let Some(limit) = limit {
+            self.violation_value.store(limit, Ordering::SeqCst);
+        }
+    }
+}
+
+/// One field of a limited thread; None for any other handle.
+fn limit_state<T>(handle: u64, read: impl FnOnce(&LimitState) -> T) -> Option<T> {
+    thread_of(handle)?.limits.as_ref().map(read)
+}
+
 /// Spawn a resource-limited isolated thread.
 ///
 /// The thread will have resource limits applied via rlimit.
@@ -1427,7 +1458,7 @@ fn spawn_limited_worker(closure_ptr: u64, args: &[RuntimeValue], limits: [i64; 4
         memory_limit: mem_limit,
         ..LimitState::default()
     };
-    call.spawn("limited", state, move || {
+    call.spawn("limited", Some(state), move || {
         // Apply resource limits at the start of the thread
         let limits = RustResourceLimits {
             cpu_time: cpu_limit.map(Duration::from_secs),
@@ -1468,50 +1499,7 @@ pub extern "C" fn rt_thread_spawn_limited_with_args(
 /// The result value from the thread, or NIL if the thread was killed/failed
 #[no_mangle]
 pub extern "C" fn rt_thread_join_limited(handle: u64) -> RuntimeValue {
-    let Some(thread) = thread_of(handle) else {
-        return RuntimeValue::NIL;
-    };
-    match thread.join() {
-        Some(Ok(result)) => result,
-        None => RuntimeValue::NIL, // Already joined
-        Some(Err(panic_info)) => {
-            // Thread panicked - check if it was due to a resource limit
-            thread.limits.was_killed.store(true, Ordering::SeqCst);
-
-            // Try to determine the violation type from the panic message
-            if let Some(msg) = panic_info.downcast_ref::<&str>() {
-                if msg.contains("SIGXCPU") || msg.contains("CPU time") {
-                    thread
-                        .limits
-                        .violation_type
-                        .store(VIOLATION_CPU_TIME as u64, Ordering::SeqCst);
-                    if let Some(cpu_limit) = thread.limits.cpu_time_limit {
-                        thread.limits.violation_value.store(cpu_limit, Ordering::SeqCst);
-                    }
-                } else if msg.contains("memory") || msg.contains("allocation") {
-                    thread
-                        .limits
-                        .violation_type
-                        .store(VIOLATION_MEMORY as u64, Ordering::SeqCst);
-                    if let Some(mem_limit) = thread.limits.memory_limit {
-                        thread.limits.violation_value.store(mem_limit, Ordering::SeqCst);
-                    }
-                } else {
-                    thread
-                        .limits
-                        .violation_type
-                        .store(VIOLATION_UNKNOWN as u64, Ordering::SeqCst);
-                }
-            } else {
-                thread
-                    .limits
-                    .violation_type
-                    .store(VIOLATION_UNKNOWN as u64, Ordering::SeqCst);
-            }
-
-            RuntimeValue::NIL
-        }
-    }
+    rt_thread_join(handle)
 }
 
 /// Check if a limited thread was killed due to a resource violation.
@@ -1520,7 +1508,7 @@ pub extern "C" fn rt_thread_join_limited(handle: u64) -> RuntimeValue {
 /// 1 if the thread was killed, 0 otherwise
 #[no_mangle]
 pub extern "C" fn rt_thread_was_killed(handle: u64) -> i64 {
-    thread_of(handle).is_some_and(|thread| thread.limits.was_killed.load(Ordering::SeqCst)) as i64
+    limit_state(handle, |limits| limits.was_killed.load(Ordering::SeqCst)).unwrap_or(false) as i64
 }
 
 /// Get the violation type for a killed thread.
@@ -1529,9 +1517,7 @@ pub extern "C" fn rt_thread_was_killed(handle: u64) -> i64 {
 /// 0 = None, 1 = CPU time, 2 = Memory, 3 = FD, 4 = Thread, 5 = Unknown
 #[no_mangle]
 pub extern "C" fn rt_thread_get_violation_type(handle: u64) -> i64 {
-    thread_of(handle).map_or(VIOLATION_NONE, |thread| {
-        thread.limits.violation_type.load(Ordering::SeqCst) as i64
-    })
+    limit_state(handle, |limits| limits.violation_type.load(Ordering::SeqCst) as i64).unwrap_or(VIOLATION_NONE)
 }
 
 /// Get the violation value for a killed thread (e.g., the limit that was exceeded).
@@ -1540,7 +1526,7 @@ pub extern "C" fn rt_thread_get_violation_type(handle: u64) -> i64 {
 /// The value associated with the violation (seconds, bytes, count, etc.)
 #[no_mangle]
 pub extern "C" fn rt_thread_get_violation_value(handle: u64) -> i64 {
-    thread_of(handle).map_or(0, |thread| thread.limits.violation_value.load(Ordering::SeqCst) as i64)
+    limit_state(handle, |limits| limits.violation_value.load(Ordering::SeqCst) as i64).unwrap_or(0)
 }
 
 /// Check if a limited thread has completed without blocking.

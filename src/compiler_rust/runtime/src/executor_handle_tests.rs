@@ -133,3 +133,40 @@ fn a_freed_handle_names_nothing() {
         (family.free)(live);
     }
 }
+
+/// A limited worker that panicked, as a handle. A real worker's panic would
+/// abort at its `extern "C"` boundary.
+fn panicked_worker(message: &'static str) -> u64 {
+    let id = NEXT_THREAD_ID.fetch_add(1, Ordering::SeqCst);
+    let worker = thread::spawn(move || std::panic::panic_any(message));
+    let thread = ThreadHandle {
+        worker: Mutex::new(Some((worker, Arc::new(WorkerInputs(Vec::new()))))),
+        done: Arc::default(),
+        limits: Some(LimitState {
+            cpu_time_limit: Some(3),
+            memory_limit: Some(4096),
+            ..LimitState::default()
+        }),
+    };
+    THREADS.write().unwrap().insert(id, Arc::new(thread));
+    id
+}
+
+#[test]
+fn either_join_records_a_limit_violation() {
+    for family in &FAMILIES {
+        for (message, kind, value) in [
+            ("CPU time exceeded", VIOLATION_CPU_TIME, 3),
+            ("memory allocation failed", VIOLATION_MEMORY, 4096),
+            ("other", VIOLATION_UNKNOWN, 0),
+        ] {
+            let handle = panicked_worker(message);
+            assert_eq!(rt_thread_was_killed(handle), 0);
+            assert_eq!((family.join)(handle), RuntimeValue::NIL);
+            assert_eq!(rt_thread_was_killed(handle), 1);
+            assert_eq!(rt_thread_get_violation_type(handle), kind);
+            assert_eq!(rt_thread_get_violation_value(handle), value);
+            (family.free)(handle);
+        }
+    }
+}
