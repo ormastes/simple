@@ -26,6 +26,9 @@ use std.gc_async_mut.gpu.browser_engine.script.layout_readback.{
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
     SimpleWebLayoutDrawIrResult, SimpleWebSparseUpdate
 }
+use std.gc_async_mut.gpu.browser_engine.style.animation.{
+    BrowserCssAnimationInstance
+}
 use std.gc_async_mut.gpu.browser_engine.simple_web_render_session.{
     SimpleWebRenderSession
 }
@@ -52,15 +55,8 @@ fn rt_snapshot(html: text?, style_revision: i64) -> BrowserRenderSnapshot:
         resources_changed: false
     )
 
-fn rt_frame(
-    session: SimpleWebRenderSession, html: text?, running: [CssTransitionState],
-    time_ms: i64
-) -> SimpleWebLayoutDrawIrResult:
-    session.render(
-        rt_snapshot(html, 2), RT_W, RT_H, time_ms, 0,
-        browser_text_input_overlay_empty(),
-        layout_transition_overlays(running, time_ms, time_ms), []
-    )
+fn rt_list(running: [CssTransitionState], time_ms: i64) -> [BrowserCssAnimationInstance]:
+    layout_transition_overlays(running, time_ms, time_ms)
 
 fn rt_node(result: SimpleWebLayoutDrawIrResult, id: text) -> i64:
     var i: i64 = 0
@@ -84,11 +80,15 @@ fn rt_boxes(before: text, after: text, property: text, id: text) -> text:
     val html = rt_page(after, property)
     val running = rt_detect(rt_page(before, property), html)
     expect(running.len()).to_equal(1)
-    val session = SimpleWebRenderSession.create()
-    var out = rt_box(rt_frame(session, Some(html), running, 0), id)
-    for time_ms in [50, 100, 150, 200]:
-        out = out + " " + rt_box(rt_frame(session, None, running, time_ms), id)
-    out = out + " " + rt_box(rt_frame(session, None, [], 216), id)
+    var session = SimpleWebRenderSession.create()
+    var out = rt_box(session.render(
+        rt_snapshot(Some(html), 2), RT_W, RT_H, 0, 0, browser_text_input_overlay_empty(), rt_list(running, 0), []), id)
+    val times: [i64] = [50, 100, 150, 200]
+    for time_ms in times:
+        out = out + " " + rt_box(session.render(
+            rt_snapshot(None, 2), RT_W, RT_H, time_ms, 0, browser_text_input_overlay_empty(), rt_list(running, time_ms), []), id)
+    out = out + " " + rt_box(session.render(
+        rt_snapshot(None, 2), RT_W, RT_H, 216, 0, browser_text_input_overlay_empty(), rt_list([], 216), []), id)
     session.close()
     out
 
@@ -112,28 +112,50 @@ describe "a transition that moves boxes in the retained render session":
     it "lays out the end state when the last drawn frame was before the end":
         val html = rt_page("width:60px", "width")
         val running = rt_detect(rt_page("width:20px", "width"), html)
-        val session = SimpleWebRenderSession.create()
-        expect(rt_box(rt_frame(session, Some(html), running, 100), "b")).to_equal("0,0,40,10")
-        expect(rt_box(rt_frame(session, None, [], 216), "b")).to_equal("0,0,60,10")
+        var session = SimpleWebRenderSession.create()
+        expect(rt_box(session.render(
+            rt_snapshot(Some(html), 2), RT_W, RT_H, 100, 0, browser_text_input_overlay_empty(), rt_list(running, 100), []), "b")).to_equal("0,0,40,10")
+        expect(rt_box(session.render(
+            rt_snapshot(None, 2), RT_W, RT_H, 216, 0, browser_text_input_overlay_empty(), rt_list([], 216), []), "b")).to_equal("0,0,60,10")
         session.close()
 
     it "keeps an opacity transition on the paint path":
         val html = rt_page("opacity:0.5", "opacity")
         val running = rt_detect(rt_page("opacity:1", "opacity"), html)
         expect(running.len()).to_equal(1)
-        val session = SimpleWebRenderSession.create()
-        rt_frame(session, Some(html), running, 0)
-        rt_frame(session, None, running, 100)
+        var session = SimpleWebRenderSession.create()
+        session.render(
+            rt_snapshot(Some(html), 2), RT_W, RT_H, 0, 0, browser_text_input_overlay_empty(), rt_list(running, 0), [])
+        session.render(
+            rt_snapshot(None, 2), RT_W, RT_H, 100, 0, browser_text_input_overlay_empty(), rt_list(running, 100), [])
         expect(session.counters.paint_count).to_equal(2)
         expect(session.counters.layout_count).to_equal(1)
+        session.close()
+
+describe "the frames after a transition that only changes paint":
+    it "draws the end state once and then nothing":
+        val html = rt_page("opacity:0.5", "opacity")
+        val running = rt_detect(rt_page("opacity:1", "opacity"), html)
+        val done: [CssTransitionState] = []
+        var session = SimpleWebRenderSession.create()
+        session.render(rt_snapshot(Some(html), 2), RT_W, RT_H, 0, 0, browser_text_input_overlay_empty(), rt_list(running, 0), [])
+        val middle = session.render(rt_snapshot(None, 2), RT_W, RT_H, 100, 0, browser_text_input_overlay_empty(), rt_list(running, 100), [])
+        expect(middle.animation_next_ms).to_equal(116)
+        val last = session.render(rt_snapshot(None, 2), RT_W, RT_H, 216, 0, browser_text_input_overlay_empty(), rt_list(done, 216), [])
+        expect(last.animation_next_ms).to_equal(-1)
+        session.render(rt_snapshot(None, 2), RT_W, RT_H, 232, 0, browser_text_input_overlay_empty(), rt_list(done, 232), [])
+        session.render(rt_snapshot(None, 2), RT_W, RT_H, 248, 0, browser_text_input_overlay_empty(), rt_list(done, 248), [])
+        expect(session.counters.paint_count).to_equal(3)
+        expect(session.counters.reuse_count).to_equal(2)
         session.close()
 
 describe "a sparse update during a transition":
     it "keeps the running value and still reaches the end state":
         val html = rt_page("width:60px", "width")
         val running = rt_detect(rt_page("width:20px", "width"), html)
-        val session = SimpleWebRenderSession.create()
-        rt_frame(session, Some(html), running, 100)
+        var session = SimpleWebRenderSession.create()
+        session.render(
+            rt_snapshot(Some(html), 2), RT_W, RT_H, 100, 0, browser_text_input_overlay_empty(), rt_list(running, 100), [])
         val updated = session.render_sparse_updates(
             [SimpleWebSparseUpdate.set_style_prop_by_id("c", "height", "30px")],
             BrowserRenderRevisions(
@@ -142,38 +164,50 @@ describe "a sparse update during a transition":
         )
         expect(rt_box(updated, "b")).to_equal("0,0,40,10")
         expect(rt_box(updated, "c")).to_equal("0,10,96,30")
-        expect(rt_box(rt_frame(session, None, running, 150), "b")).to_equal("0,0,50,10")
-        expect(rt_box(rt_frame(session, None, [], 216), "b")).to_equal("0,0,60,10")
+        expect(rt_box(session.render(
+            rt_snapshot(None, 2), RT_W, RT_H, 150, 0, browser_text_input_overlay_empty(), rt_list(running, 150), []), "b")).to_equal("0,0,50,10")
+        expect(rt_box(session.render(
+            rt_snapshot(None, 2), RT_W, RT_H, 216, 0, browser_text_input_overlay_empty(), rt_list([], 216), []), "b")).to_equal("0,0,60,10")
         session.close()
 
 describe "a transition found after its style was drawn":
     it "starts from the old value at the same time":
         val html = rt_page("width:60px", "width")
         val running = rt_detect(rt_page("width:20px", "width"), html)
-        val session = SimpleWebRenderSession.create()
-        expect(rt_box(rt_frame(session, Some(html), [], 0), "b")).to_equal("0,0,60,10")
-        expect(rt_box(rt_frame(session, None, running, 0), "b")).to_equal("0,0,20,10")
-        expect(rt_box(rt_frame(session, None, running, 100), "b")).to_equal("0,0,40,10")
+        var session = SimpleWebRenderSession.create()
+        expect(rt_box(session.render(
+            rt_snapshot(Some(html), 2), RT_W, RT_H, 0, 0, browser_text_input_overlay_empty(), rt_list([], 0), []), "b")).to_equal("0,0,60,10")
+        expect(rt_box(session.render(
+            rt_snapshot(None, 2), RT_W, RT_H, 0, 0, browser_text_input_overlay_empty(), rt_list(running, 0), []), "b")).to_equal("0,0,20,10")
+        expect(rt_box(session.render(
+            rt_snapshot(None, 2), RT_W, RT_H, 100, 0, browser_text_input_overlay_empty(), rt_list(running, 100), []), "b")).to_equal("0,0,40,10")
         expect(session.counters.reuse_count).to_equal(0)
         session.close()
 
     it "is drawn when it is first handed over at a later time":
         val html = rt_page("width:60px", "width")
         val running = rt_detect(rt_page("width:20px", "width"), html)
-        val session = SimpleWebRenderSession.create()
-        rt_frame(session, Some(html), [], 0)
-        expect(rt_box(rt_frame(session, None, running, 50), "b")).to_equal("0,0,30,10")
+        var session = SimpleWebRenderSession.create()
+        session.render(
+            rt_snapshot(Some(html), 2), RT_W, RT_H, 0, 0, browser_text_input_overlay_empty(), rt_list([], 0), [])
+        expect(rt_box(session.render(
+            rt_snapshot(None, 2), RT_W, RT_H, 50, 0, browser_text_input_overlay_empty(), rt_list(running, 50), []), "b")).to_equal("0,0,30,10")
         session.close()
 
     it "draws no frame once the end state is on screen":
         val html = rt_page("width:60px", "width")
         val running = rt_detect(rt_page("width:20px", "width"), html)
-        val session = SimpleWebRenderSession.create()
-        rt_frame(session, Some(html), running, 0)
-        rt_frame(session, None, running, 200)
-        rt_frame(session, None, running, 216)
-        rt_frame(session, None, [], 232)
-        rt_frame(session, None, [], 248)
+        var session = SimpleWebRenderSession.create()
+        session.render(
+            rt_snapshot(Some(html), 2), RT_W, RT_H, 0, 0, browser_text_input_overlay_empty(), rt_list(running, 0), [])
+        session.render(
+            rt_snapshot(None, 2), RT_W, RT_H, 200, 0, browser_text_input_overlay_empty(), rt_list(running, 200), [])
+        session.render(
+            rt_snapshot(None, 2), RT_W, RT_H, 216, 0, browser_text_input_overlay_empty(), rt_list(running, 216), [])
+        session.render(
+            rt_snapshot(None, 2), RT_W, RT_H, 232, 0, browser_text_input_overlay_empty(), rt_list([], 232), [])
+        session.render(
+            rt_snapshot(None, 2), RT_W, RT_H, 248, 0, browser_text_input_overlay_empty(), rt_list([], 248), [])
         expect(session.counters.paint_count).to_equal(2)
         expect(session.counters.reuse_count).to_equal(3)
         session.close()
@@ -181,9 +215,11 @@ describe "a transition found after its style was drawn":
     it "reuses the frame of a running transition at an unchanged time":
         val html = rt_page("width:60px", "width")
         val running = rt_detect(rt_page("width:20px", "width"), html)
-        val session = SimpleWebRenderSession.create()
-        rt_frame(session, Some(html), running, 100)
-        rt_frame(session, None, running, 100)
+        var session = SimpleWebRenderSession.create()
+        session.render(
+            rt_snapshot(Some(html), 2), RT_W, RT_H, 100, 0, browser_text_input_overlay_empty(), rt_list(running, 100), [])
+        session.render(
+            rt_snapshot(None, 2), RT_W, RT_H, 100, 0, browser_text_input_overlay_empty(), rt_list(running, 100), [])
         expect(session.counters.paint_count).to_equal(1)
         expect(session.counters.reuse_count).to_equal(1)
         session.close()
