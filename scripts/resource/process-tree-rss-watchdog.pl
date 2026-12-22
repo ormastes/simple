@@ -1300,6 +1300,22 @@ sub parse_proc_stat_record {
              identity => "t$start" };
 }
 
+# The kernel samples a task's memory before its IDs. A task released in between
+# reports parent 0 and IDs -1 beside its old memory (seen: "(clang-23) R 0 -1 -1",
+# rss 97 MiB). It has already left the PID table, so opening the path again
+# settles it: gone, or a new record. A shape that stays fails closed in the parser.
+sub observe_proc_task {
+    my ($path, $pid, $page_kib) = @_;
+    for my $attempt (1 .. 3) {
+        open(my $stat, '<', $path) or return undef;  # exited since readdir
+        my $line = read_proc_stat_record($stat);
+        close($stat);
+        return undef unless defined($line) && length($line);  # exited after open
+        next if $attempt < 3 && $line =~ /\A\Q$pid\E \(.*\) \S 0 -1 -1 /s;
+        return parse_proc_stat_record($pid, $line, $page_kib);
+    }
+}
+
 # A completed, validated sample may be slow on a busy host. Monitor mode
 # records the measurement gap without converting telemetry into cancellation.
 # Broken/incomplete observations still fail at their original validation sites.
@@ -1416,13 +1432,8 @@ sub snapshot_body {
         my %all;
         opendir(my $proc, '/proc') or die "cannot open /proc";
         for my $pid (grep { /\A[0-9]+\z/ } readdir($proc)) {
-            open(my $stat, '<', "/proc/$pid/stat") or next;  # exited since readdir
-            my $line = read_proc_stat_record($stat);
-            close($stat);
-            next unless defined($line);  # exited after open, before read
-            next unless length($line);
-            my $record = parse_proc_stat_record($pid, $line, $proc_page_kib);
-            next unless defined($record);  # fully dead task after stat was opened
+            my $record = observe_proc_task("/proc/$pid/stat", $pid, $proc_page_kib);
+            next unless defined($record);  # exited, or fully dead after stat was opened
             $all{$pid} = $record;
             ++$observation_current{process_count};
         }
