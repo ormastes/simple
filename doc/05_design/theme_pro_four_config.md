@@ -1453,7 +1453,7 @@ themes, so they keep the base weight until that is decided.
 ### 17.17 Desktop chrome block in the snapshots (2026-12-23)
 
 Design of the reader: `doc/05_design/ui/wm_chrome_from_theme_snapshot.md` (SimpleOS lane). `ThemeRenderSnapshot.chrome`
-(`ThemeDesktopChrome`, 51 fields) carries wallpaper layers, the focused and idle window surface, title strip, window
+(`ThemeDesktopChrome`, 51 fields; 54 since 17.20) carries wallpaper layers, the focused and idle window surface, title strip, window
 buttons, content well, top bar and dock. It is outside `material`; `material_sha256`, `source_manifest_sha256` and the
 composed CSS do not change.
 
@@ -1519,3 +1519,63 @@ Glass dark and glass light: composed CSS, served CSS and gallery pages byte-iden
 State check rows added, failing before: the heading's rule in a window (liquid), and the same separator focused and idle.
 Open, glass only, because glass is frozen: a heading on the glass shell has the 4 px plate radius on its rule and no
 gap above it.
+
+### 17.20 App glyphs for window managers without SVG (2026-12-23)
+
+The window managers drew the first letter of an app label where the package CSS draws a glyph. A window manager in
+the kernel cannot read SVG, so the glyphs are flattened once, by a tool, into polylines.
+
+| Part | Where | Content |
+|---|---|---|
+| Table | `config/themes/app_glyphs.sdn` | the six glyphs and the label rules, for readers that are not Simple |
+| Generated module | `common.ui.generated.theme_app_glyphs` | `theme_app_glyph_text(name)`, `theme_app_glyph_names()`, `theme_app_glyph_name_for_label(label)`, `THEME_APP_GLYPH_BOX_256` = 4096, `THEME_APP_GLYPH_DEFAULT` = generic |
+| Parser, hand-written | `common.ui.theme_app_glyph` | `theme_app_glyph_parse(text)` and `theme_app_glyph(name)` give `ThemeAppGlyph(ok, points, counts)` |
+| Per theme | `ThemeDesktopChrome` | `glyph_rgba`, `glyph_stroke_256` (384 = 1.5 px), `glyph_px` (16), after `dock_dot_running_rgba` |
+
+- **Shapes are shared.** The six glyphs are the same drawing in all four configs; only the stroke colour differs.
+  `glyphs.js` stops if that ever changes. Glyphs: files, terminal, editor, inspector, browser (the ones the round
+  icons of title bar and dock use) and generic.
+- **Text of a glyph:** polylines separated by `;`, points separated by one space, a point is `x,y`, whole numbers in
+  1/256 px of the 16 px box (0 to 4096). A closed shape repeats its first point. The parser reads bytes, makes no
+  text pieces, sizes its lists once, and refuses anything else with `ok = false` and empty lists: other characters,
+  a trailing separator, a polyline of one point, more than four digits, more than 64 polylines or 1024 points.
+  `points` is flat (x0, y0, x1, y1, ...), `counts` has the number of points of each polyline. No nested lists.
+- **Unknown name:** `theme_app_glyph` gives the default glyph. **No rule for a label:**
+  `theme_app_glyph_name_for_label` gives "", and the first letter stays, as in the package CSS.
+- **Label rules:** the CSS matches a part of the label without regard to case, and a later rule wins. The list is in
+  the opposite order, so that the first match gives the same glyph: brows, web: browser; inspect, setting: inspector;
+  edit, note: editor; term, shell: terminal; file, finder: files.
+- **Stroke:** round caps and joins in every glyph. Colour and width are read from the `--ui-glyph-files` token of the
+  theme's `base.css`, the size from `background-size` of the round icon rule. The glyph is centred in its tile
+  (`title_icon_px` 20, `dock_icon_px` 26). `glyph_px` 0 means no glyphs.
+- **Wire:** the three fields are the last lines of the `chrome.*` part of version 2. Nothing read version 2 before
+  this change, so the version number stays.
+- **No SVG parser in Simple.** The Simple generator prints three numbers per theme and nothing of the shapes; the
+  module of shapes is written by `glyphs.js`, and `glyphs.js --check` (also run by `verify_snapshots.js`) fails when
+  the tokens in `base.css` and the two files differ.
+
+Flattening, measured by `tools/theme-four-config/test_glyphs.js` in Chromium (Electron 42.5.0), table against
+original SVG, largest difference of any pixel in levels of 255:
+
+| Segments per quarter turn / per cubic curve | 16 px | 20 px | 40 px |
+|---|---|---|---|
+| 4 / 8 | 20.6 | 34.8 | 68.6 |
+| 8 / 16 | 4.9 | 7.0 | 18.4 |
+| 16 / 32 (chosen) | 1.7 | 4.9 | 5.0 |
+
+- These are area figures: each drawing is made 16 times larger and averaged down, 256 samples per pixel. With the
+  chosen counts the table is as near to the original as Chromium's two ways of drawing the original are to each
+  other (a `rect` or `circle` element against the same outline as a path: up to 4.7).
+- Drawn directly at 16, 20 and 40 px the largest difference is 64 levels, and it does not fall with finer
+  flattening (the same with 64 segments). Chromium's antialiasing works in steps of 32 levels there, and its two
+  ways of drawing the original differ by up to 92 levels. So the direct figure does not measure the table.
+- At the largest radius (5.5 px) a chord of the chosen flattening is 0.007 px from the arc.
+- The same test checks the label rules: 16 labels, among them four that match two rules and two that match none,
+  get in all four configs the glyph that Chromium computes from the package CSS.
+
+Not done: the other ten glyphs of the packages (home, search, profile, settings as its own name, help, info, empty,
+star, tag, layers); one name in `glyphs.js` adds one.
+
+Native runs (rc.71, Windows): `theme_app_glyph_spec.spl` alone, 13 examples ok, 0 failed; the generator writes all
+nine snapshot files byte-identical to the committed ones, with the three fields. Not run natively yet: wire
+version 2 with the three fields (`theme_package_wire_chrome_spec.spl`).

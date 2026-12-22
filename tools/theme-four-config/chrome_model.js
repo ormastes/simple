@@ -154,7 +154,7 @@ function chrome(id) {
     content_margin_x_px: 0, content_margin_bottom_px: 0, content_radius_top_px: 0, content_radius_bottom_px: 0, content_fill_rgba: 0, content_padding_px: 0,
     bar: DEFAULT_SURFACE(), bar_left_px: 0, bar_right_px: 0, bar_top_px: 0, bar_height_px: 0, bar_padding_x_px: 0, bar_item_padding_x_px: 0, item_border_px: 0, bar_font_size_px: 0,
     dock: DEFAULT_SURFACE(), dock_bottom_px: 0, dock_padding_x_px: 0, dock_padding_y_px: 0, dock_gap_px: 0, dock_item_px: 0, dock_item_padding_x_px: 0, dock_item_gap_px: 0, dock_item_radius_px: 0,
-    dock_icon_px: 0, dock_font_size_px: 0, dock_active_fill_rgba: 0, dock_dot_px: 0, dock_dot_width_px: 0, dock_dot_bottom_px: 0, dock_dot_active_rgba: 0, dock_dot_running_rgba: 0 };
+    dock_icon_px: 0, dock_font_size_px: 0, dock_active_fill_rgba: 0, dock_dot_px: 0, dock_dot_width_px: 0, dock_dot_bottom_px: 0, dock_dot_active_rgba: 0, dock_dot_running_rgba: 0, glyph_rgba: 0, glyph_stroke_256: 0, glyph_px: 0 };
   if (!present) return { id, block, notes };
   const D = sel => declarations(pkg, sel);
   const R = (d, k) => resolve(pkg, d[k]);
@@ -251,6 +251,18 @@ function chrome(id) {
   block.dock_dot_bottom_px = num("dock dot bottom", px(R(dotA, "bottom")));
   block.dock_dot_active_rgba = col("dock dot active colour", R(dotA, "background-color"));
   block.dock_dot_running_rgba = col("dock dot running colour", R(dotR, "background-color"));
+  // App glyphs: stroke colour and width as the --ui-glyph-files token draws it, size from the rule that places a
+  // glyph in a round icon. The shapes are in the shared table (glyphs.js). All three 0: no glyphs.
+  { const token = (new RegExp("^\\s*--ui-glyph-files:\\s*(.*?);?\\s*$", "m").exec(pkg.base) || [])[1] || "";
+    const at = k => (new RegExp("\\b" + k + "='([^']*)'").exec(token) || [])[1] || "";
+    const size = px(String(R(D('.wm-round-icon[data-icon-source*="file" i]'), "background-size") || "").trim().split(/\s+/)[0]);
+    const stroke = at("stroke");
+    if (size > 0 && stroke.startsWith("%23")) {
+      block.glyph_rgba = col("glyph stroke colour", "#" + stroke.slice(3));
+      block.glyph_stroke_256 = Math.floor((Math.round(parseFloat(at("stroke-width") || "0") * 1000) * 256 + 500) / 1000);
+      block.glyph_px = size;
+    } else notes.push("glyphs: no --ui-glyph-files token or no round icon rule; the first letter is shown");
+  }
   return { id, block, notes };
 }
 

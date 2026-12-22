@@ -13,9 +13,12 @@ node tools/theme-four-config/gen_widgets.js
 node tools/theme-four-config/gen_design.js
 node tools/theme-four-config/contrast.js --min      # every row of the brief's contrast table, from the token values
 node tools/theme-four-config/verify_snapshots.js    # generated snapshots against the source files
+node tools/theme-four-config/glyphs.js              # app glyphs of the glyph tokens as polylines: table and Simple module
 ```
 
-Each `gen_*.js` takes `--check`: it writes nothing and exits 1 if a committed output differs.
+Each `gen_*.js` and `glyphs.js` takes `--check`: it writes nothing and exits 1 if a committed output differs.
+`electron tools/theme-four-config/test_glyphs.js` draws the glyph table against the original SVG in Chromium and
+checks the label rules against the package CSS (brief, 17.20).
 After any change, regenerate the snapshots under `src/lib/common/ui/generated/` with the theme compiler.
 Design: `doc/05_design/theme_pro_four_config.md`.
 
