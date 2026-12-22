@@ -73,6 +73,7 @@ const main = async () => {
     console.log(`${theme}: label rules, ${LABELS.length - wrong} of ${LABELS.length} labels get the glyph the package CSS gives`);
   }
   console.log(`${bad ? "FAILED" : "passed"}: largest difference of 255, table against original: area ${worst.area["T-O"]} (limit ${LIMIT}), direct ${worst.direct["T-O"]}; original against its own path form: area ${worst.area["O-P"]}, direct ${worst.direct["O-P"]}`);
+  console.log(`note: drawn directly, the table is up to ${worst.direct["T-O"]} of 255 from the original and is not pixel-equal to it. Finer flattening does not lower that figure: Chromium's antialiasing moves in steps of 32 levels at these sizes, and it draws the original's own rect and circle elements up to ${worst.direct["O-P"]} levels differently from the same outline as a path. The limit applies to the area figure.`);
   app.exit(bad ? 1 : 0);
 };
 // Every failure ends the process: an unhandled rejection would leave a window-less app running for ever.
