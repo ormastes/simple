@@ -1,5 +1,22 @@
 /* Verify the tables installed for a real EL0 round-trip, not ELF flags. */
+#define rt_arm64_handle_user_svc real_user_svc
 #include "../../../examples/09_embedded/simple_os/arch/arm64/boot/baremetal_stubs.c"
+#undef rt_arm64_handle_user_svc
+
+/* A system call may use any vector register and must run with default FP settings. */
+static int svc_fpcr_dirty;
+uint64_t rt_arm64_handle_user_svc(uint64_t id, uint64_t a0, uint64_t a1, uint64_t a2,
+    uint64_t a3, uint64_t a4, uint64_t elr, uint64_t esr)
+{
+    uint64_t fpcr, result = real_user_svc(id, a0, a1, a2, a3, a4, elr, esr);
+    __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));
+    if (fpcr) svc_fpcr_dirty = 1;
+    __asm__ volatile(".irp r,0,1,2,3,4,5,6,7,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31\n"
+        "movi v\\r\\().16b, #0xa5\n.endr\nmsr fpsr, %0" : : "r"(0x1fUL) :
+        "v0","v1","v2","v3","v4","v5","v6","v7","v16","v17","v18","v19","v20","v21","v22","v23",
+        "v24","v25","v26","v27","v28","v29","v30","v31");
+    return result;
+}
 
 extern const unsigned char user_begin[], user_end[];
 __asm__(
@@ -11,8 +28,18 @@ __asm__(
     ".irp r,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31\n"
     "umaxv s0, v\\r\\().4s\nfmov w1, s0\norr x0, x0, x1\n.endr\n"
     "cbz x0, 1f\nmov x0, #2\nmov x8, #0\nsvc #0\nb .\n1:\n"
+    /* v0-v31, FPCR and FPSR must survive a system call. */
+    ".irp r,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31\nmovi v\\r\\().16b, #(\\r + 1)\n.endr\n"
+    "mov x9, #0x400000\nmsr fpcr, x9\nmov x9, #1\nmsr fpsr, x9\n"
     "mov x8, #80\nsvc #0\n"  /* DevEnumerate: expected -1 */
-    "cmn x0, #1\ncset x0, ne\nmov x8, #0\nsvc #0\nb .\n"
+    "cmn x0, #1\ncset x0, ne\ncbnz x0, 2f\n"
+    "mrs x9, fpcr\neor x13, x9, #0x400000\nmrs x9, fpsr\neor x9, x9, #1\norr x13, x13, x9\n"
+    "mov x12, #0x0101010101010101\n"
+    ".irp r,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31\nmov x11, #(\\r + 1)\nmul x11, x11, x12\n"
+    "mov x9, v\\r\\().d[0]\neor x9, x9, x11\norr x13, x13, x9\n"
+    "mov x9, v\\r\\().d[1]\neor x9, x9, x11\norr x13, x13, x9\n.endr\n"
+    "cbz x13, 2f\nmov x0, #3\n"
+    "2:\nmov x8, #0\nsvc #0\nb .\n"
     "user_end:\n.popsection\n");
 
 /* call_checked(root, entry, sp, mair, tcr, enter): call enter with known values in
@@ -86,14 +113,22 @@ void spl_start(void)
     uint64_t status = call_checked(root, 0x1000, 0x10ff0, ARM64_MAIR_VALUE, ARM64_TCR_VALUE, (void *)arm64_enter_el0);
     if (status) {
         serial_puts(status & 256 ? "EL0_CALLEE_SAVED_LOST enter_el0\n" :
-            status == 2 ? "EL0_REGISTER_LEAK enter_el0\n" : "EL0_SYSCALL_RETURN_BAD enter_el0\n");
+            status == 2 ? "EL0_REGISTER_LEAK enter_el0\n" :
+            status == 3 ? "EL0_VECTORS_LOST enter_el0\n" : "EL0_SYSCALL_RETURN_BAD enter_el0\n");
         return;
     }
     DIRTY_VECTORS;
     status = call_checked(root, 0x1000, 0x10ff0, ARM64_MAIR_VALUE, ARM64_TCR_VALUE, (void *)arm64_enter_user_virtual);
     if (status) {
         serial_puts(status & 256 ? "EL0_CALLEE_SAVED_LOST enter_user_virtual\n" :
-            status == 2 ? "EL0_REGISTER_LEAK enter_user_virtual\n" : "EL0_SYSCALL_RETURN_BAD enter_user_virtual\n");
+            status == 2 ? "EL0_REGISTER_LEAK enter_user_virtual\n" :
+            status == 3 ? "EL0_VECTORS_LOST enter_user_virtual\n" : "EL0_SYSCALL_RETURN_BAD enter_user_virtual\n");
+        return;
+    }
+    uint64_t fpcr;
+    __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));
+    if (fpcr || svc_fpcr_dirty) {
+        serial_puts("EL0_FPCR_REACHED_KERNEL\n");
         return;
     }
     serial_puts("EL0_REGISTERS_CLEAR_OK\n");
