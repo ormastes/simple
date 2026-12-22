@@ -15,3 +15,5 @@
 `__simple_pow` (`src/runtime/runtime_core_intrinsics_impl.h`) returns 0 for a negative exponent. `test/fixtures/compiler/mir_integer_pow_abi_native.spl` expects the folded 0 for `7 ** -1` and `0 ** -2`, so it must change with the fold.
 
 Found by reading the source while fixing `selfhosted_llvm_int_pow_undeclared_simple_pow_2026-12-22`. Not run. The rule is in `int_pow_negative_exponent_lanes_differ_2026-12-09.md`.
+
+The LLVM-library backend has a second gap in the same place. `__simple_pow` is declared as `i64 (i64, i64)`, but a `u8`, `u16` or `u32` operand is passed without widening, and the `i64` result is not narrowed. Since 2026-12-22 MIR gives `a ** b` on two `u8`, `u16` or `u32` values that same narrow type, so the result slot is narrow as well. The C backend casts its result and is not affected.
