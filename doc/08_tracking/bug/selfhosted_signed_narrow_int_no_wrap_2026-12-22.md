@@ -51,7 +51,7 @@ One `i32` loop, `h = h * 31 + i`, 10^9 iterations, `clang -O2` on aarch64: 0.78 
 
 ## Changed expectation
 
-`interpreter_narrow_int_range_spec.spl` pinned 258 in a `u8` array element after `declared_xs[0] += 258`. PR #17651 (todo 1147) added it in a test of the E1003 literal check. No record found says 258 is intended. The seed interpreter and JIT both store 2, so the interpreter now does too.
+`interpreter_narrow_int_range_spec.spl` pinned 258 in a `u8` array element after `declared_xs[0] += 258`. PR #17651 (todo 1147) added it in a test of the E1003 literal check. No record found says 258 is intended. The seed interpreter, the seed JIT and an rc.78 LLVM `native-build` of the same program all store 2, so the HIR interpreter now does too.
 
 ## Verified
 
