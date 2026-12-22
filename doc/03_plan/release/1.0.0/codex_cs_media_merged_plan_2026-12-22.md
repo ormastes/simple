@@ -111,3 +111,4 @@ Ubuntu 26.04, SimpleOS, public and commercial streams.
 - 2026-12-22: wave 1 started (C1, C2, M1+M2).
 - 2026-12-22 13:33: M1 pushed at `67231a1ae72`, sent to Fable review. M2 started. Landing needs a re-merge and reseal of carbon_lib_packs.
 - 2026-12-22 13:35: user directed landing M1 (#19495), then M2 (#19499), each after its Fable review.
+- 2026-12-22 13:37: user directed landing C1 and C2 too, each after its Fable review.
