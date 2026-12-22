@@ -19,7 +19,8 @@ use std.fs_driver.fat32_dir_ops.{
 use std.fs_driver.fat32_consts.{
     FAT32_FREE, FAT32_EOC, FAT32_DIR_ENTRY_SIZE, FAT32_ATTR_DIRECTORY, FAT32_ATTR_LONG_NAME,
     FAT32_MAX_OPEN_FILES, FAT32_MAX_FILE_GENERATIONS, FAT32_FILE_GENERATION_MAX,
-    FAT32_HANDLE_GEN_SHIFT, FAT32_HANDLE_SLOT_MASK, FAT32_HANDLE_MAX_GENERATION, FAT32_MAX_PATH_BYTES
+    FAT32_HANDLE_GEN_SHIFT, FAT32_HANDLE_SLOT_MASK, FAT32_HANDLE_MAX_GENERATION, FAT32_MAX_PATH_BYTES,
+    FAT32_NO_RENAME_MARKS
 }
 
 @repr(C)
@@ -149,6 +150,7 @@ class Fat32Core:
     _fs_info_sector: u32        # 0: the volume has none
     _free_count: i64            # free clusters; -1 means unknown
     _free_count_saved: i64      # the same number as the disk has it
+    _no_rename_marks: bool      # the disk says FAT32_NO_RENAME_MARKS
 
 impl Fat32Core:
     static fn new(device: BlockDevice) -> Fat32Core:
@@ -181,7 +183,8 @@ impl Fat32Core:
             _next_free_hint: 2,
             _fs_info_sector: 0,
             _free_count: -1,
-            _free_count_saved: -1
+            _free_count_saved: -1,
+            _no_rename_marks: false
         )
 
     fn _zero_sector(size: u32) -> [u8]:
@@ -377,6 +380,7 @@ impl Fat32Core:
         self._fs_info_sector = 0
         self._free_count = -1
         self._free_count_saved = -1
+        self._no_rename_marks = false
         Ok(())
 
     me fn read_fat_entry(cluster: u32) -> Result<u32, text>:
@@ -433,26 +437,44 @@ impl Fat32Core:
         if info.len() < 512 or _read_u32_le(info, 0) != 0x41615252 or _read_u32_le(info, 484) != 0x61417272:
             return
         self._fs_info_sector = sector
+        self._no_rename_marks = _read_u32_le(info, 496) == FAT32_NO_RENAME_MARKS
         val count = _read_u32_le(info, 488).to_i64()
         if count <= self.total_clusters.to_i64():
             self._free_count = count
             self._free_count_saved = count
 
     me fn _save_free_count():
-        if self._fs_info_sector == 0 or self._free_count == self._free_count_saved:
+        if self._free_count == self._free_count_saved:
             return
-        val read = self._device_read_sector(self._fs_info_sector.to_u64())
-        if read.is_err() or read.unwrap().len() < 512:
-            return
-        var info = read.unwrap()
         # The second number is the cluster that was given out last.
-        val numbers = [self._free_count, self._next_free_hint.to_i64() - 1]
-        var i = 0
-        while i < 8:
-            info[488 + i] = ((numbers[i / 4] >> ((i % 4) * 8)) & 0xFF).to_u8()
-            i = i + 1
-        if self._device_write_sector(self._fs_info_sector.to_u64(), info).is_ok():
+        var numbers: [u32] = [self._free_count.to_u32()]
+        if self._next_free_hint > 2:
+            numbers.push(self._next_free_hint - 1)
+        if self._write_fs_info(488, numbers).is_ok():
             self._free_count_saved = self._free_count
+
+    me fn _set_no_rename_marks(none: bool) -> Result<(), text>:
+        """So that a volume which stays "not clean" is searched only once."""
+        if self._fs_info_sector == 0 or self._no_rename_marks == none:
+            return Ok(())
+        self._write_fs_info(496, [if none: FAT32_NO_RENAME_MARKS else: 0u32])?
+        self._no_rename_marks = none
+        Ok(())
+
+    me fn _write_fs_info(offset: i64, numbers: [u32]) -> Result<(), text>:
+        if self._fs_info_sector == 0:
+            return Err("FAT32 volume has no FSInfo sector")
+        var info = self._device_read_sector(self._fs_info_sector.to_u64())?
+        if info.len() < 512:
+            return Err("failed to read FSInfo")
+        var i = 0
+        while i < numbers.len() * 4:
+            info[offset + i] = ((numbers[i / 4] >> ((i % 4) * 8).to_u32()) & 0xFF).to_u8()
+            i = i + 1
+        val written = self._device_write_sector(self._fs_info_sector.to_u64(), info)
+        if written.is_err():
+            return Err("failed to write FSInfo")
+        Ok(())
 
     # --- Cluster chain helpers ---
 
@@ -660,6 +682,11 @@ impl Fat32Core:
         buffer[entry_offset + 2] = ((masked >> 16) & 0xFF).to_u8()
         # The top four bits are reserved and must stay as they are.
         buffer[entry_offset + 3] = (((masked >> 24) & 0x0F) | (buffer[entry_offset + 3].to_u32() & 0xF0)).to_u8()
+        val counts = cluster >= 2 and self._free_count >= 0 and was_free != (masked == FAT32_FREE)
+        if counts and self._free_count == self._free_count_saved:
+            # Unknown until _save_free_count; a cut must not leave a wrong count.
+            val _unknown = self._write_fs_info(488, [0xFFFFFFFF])
+            self._free_count_saved = -1
         self._chain_valid = false
         # Reads use the first FAT, so it is written first; the others are copies.
         var fat: u32 = 0
@@ -667,11 +694,8 @@ impl Fat32Core:
             val write_rc = self._device_write_sector(fat_sector + fat.to_u64() * self.fat_size.to_u64(), buffer)
             if write_rc.is_err():
                 return Err("failed to write FAT entry")
-            if fat == 0 and cluster >= 2 and self._free_count >= 0:
-                if was_free and masked != 0:
-                    self._free_count = self._free_count - 1
-                elif masked == 0 and not was_free:
-                    self._free_count = self._free_count + 1
+            if fat == 0 and counts:
+                self._free_count = self._free_count + (if was_free: -1 else: 1)
             fat = fat + 1
         Ok(())
 
