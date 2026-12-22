@@ -19,8 +19,11 @@ static unsigned checks, failures;
 static void release(void *p) { simpleos_reclaim_free(&heap, p); }
 static void *take(size_t n)
 {
+    /* The whole block, not n bytes: its padding can hold references left by an
+     * earlier owner. They keep memory too long, which is safe, but would blur
+     * the exact counts below. stale_padding_only_keeps covers that case. */
     void *p = simpleos_reclaim_alloc(&heap, n);
-    memset(p, 0, n);
+    memset(p, 0, simpleos_reclaim_span((SimpleosHeapBlock *)p - 1) - sizeof(SimpleosHeapBlock));
     return p;
 }
 static void reset(int pattern)
@@ -125,6 +128,18 @@ static void shared_table_filled_late(void)
     CHECK(collect() == SIMPLEOS_COLLECT_OK && text[39] == SIMPLEOS_COLLECT_PATTERN);
 }
 
+static void stale_padding_only_keeps(void)
+{
+    reset(0);
+    CHECK(simpleos_collect_arm(&col) == SIMPLEOS_COLLECT_OK);
+    uint64_t *owner = take(40), *target = take(64);
+    owner[5] = raw(target); /* bytes 40 to 47: behind what the owner asked for */
+    root[0] = raw(owner);
+    CHECK(collect() == SIMPLEOS_COLLECT_OK && col.kept_blocks == 2 && col.freed_blocks == 0);
+    owner[5] = 0;
+    CHECK(collect() == SIMPLEOS_COLLECT_OK && col.kept_blocks == 1 && col.freed_blocks == 1);
+}
+
 static void refuses_what_it_cannot_judge(void)
 {
     reset(0);
@@ -203,6 +218,7 @@ int main(void)
     survivors_through_older_blocks();
     hidden_pointer_is_found();
     shared_table_filled_late();
+    stale_padding_only_keeps();
     refuses_what_it_cannot_judge();
     random_graph();
     printf("%s simpleos heap collector: %u checks, %u failures\n",
