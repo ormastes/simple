@@ -60,6 +60,8 @@ extern RV rt_value_as_int(RV v);
 extern RV rt_value_as_bool(RV v);
 extern RV rt_value_truthy(RV v);
 extern RV rt_value_to_string(RV v);
+extern uint64_t rt_baremetal_heap_free_bytes(void) __attribute__((weak));
+extern void rt_baremetal_heap_report(int64_t revision) __attribute__((weak));
 /* Height-carrying form (arm64 already has it). Optional: a runtime may instead
  * keep the mode the driver programmed. */
 extern RV rt_gui_set_fb_size(RV addr, RV width, RV height) __attribute__((weak));
@@ -102,8 +104,12 @@ static uint16_t g_dispi[16];
 static uint16_t g_dispi_index;
 static uint32_t g_pci_addr;
 
+static char serial_text[8192]; /* COM1 output since serial_len was reset */
+static unsigned serial_len = 0;
+
 static void port_out(uint16_t port, uint32_t v)
 {
+    if (port == 0x3F8 && serial_len + 1 < sizeof serial_text) serial_text[serial_len++] = (char)v;
     if (port == 0x1CE) g_dispi_index = (uint16_t)(v & 15);
     else if (port == 0x1CF) g_dispi[g_dispi_index] = (uint16_t)v;
     else if (port == 0xCF8) g_pci_addr = v;
@@ -479,6 +485,39 @@ static void extend_case(void)
     want("slot 16 as a byte", (uint64_t)rt_index_get(packed, TAG_INT(401)), (uint64_t)TAG_INT(16));
 }
 
+static int serial_has(const char *s)
+{
+    serial_text[serial_len] = 0;
+    return (int)((uint64_t)rt_contains(text(serial_text), text(s)) & 0xFF);
+}
+
+/* The per-frame heap line must count released memory inside the heap, not only
+ * the high-water mark. */
+static void heap_report_case(void)
+{
+    int all = rt_baremetal_heap_free_bytes && rt_baremetal_heap_report;
+    want("heap report is defined", all, 1);
+    if (!all) return;
+    RV low = rt_array_new(TAG_INT(1000));
+    RV top = rt_array_new(TAG_INT(16)); /* keeps `low` inside the heap */
+    uint64_t before = rt_baremetal_heap_free_bytes();
+    rt_array_free(low);
+    uint64_t gained = rt_baremetal_heap_free_bytes() - before;
+    want("released memory counts as free", gained >= 8000 && gained < 9000, 1);
+    serial_len = 0;
+    rt_baremetal_heap_report(7);
+    want("the report allocates nothing", rt_baremetal_heap_free_bytes() - before, gained);
+    want("frame line", serial_has("[heap] frame revision=7 free="), 1);
+    want("owner lines", serial_has("[heap] live owner=0x"), 1);
+    /* 1000 slots given back and 2000 taken: the next line shows the loss */
+    RV kept = rt_array_new(TAG_INT(2000));
+    serial_len = 0;
+    rt_baremetal_heap_report(8);
+    want("a loss is a negative change", serial_has(" change=-1"), 1);
+    rt_array_free(kept);
+    rt_array_free(top);
+}
+
 static int report(const char *name)
 {
     int bad = g_bad;
@@ -520,6 +559,8 @@ __attribute__((used)) static void probe_main(void)
     extend_case();
     trap_case();
     rc |= report("simpleos_x86_64_array_extend");
+    heap_report_case();
+    rc |= report("simpleos_x86_64_heap_report");
     sys6(SYS_exit_group, rc, 0, 0, 0, 0, 0);
 }
 

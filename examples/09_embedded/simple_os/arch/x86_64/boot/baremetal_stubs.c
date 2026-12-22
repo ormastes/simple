@@ -755,6 +755,13 @@ static void *simpleos_heap_realloc_last(void *p, size_t old_sz, size_t new_sz)
     return realloc(p, new_sz);
 }
 
+/* Remember who allocated a live block, for the heap report. The free-list
+ * links of a live block are unused, and freeing it writes them again. */
+static inline void heap_tag_owner(void *p, void *owner)
+{
+    if (p) ((SimpleosHeapBlock *)p - 1)->free_next = (SimpleosHeapBlock *)owner;
+}
+
 void *malloc(size_t sz)
 {
     void *caller = __builtin_return_address(0);
@@ -801,7 +808,84 @@ void *malloc(size_t sz)
         serial_puts("\r\n");
         while (next_mark <= (uint64_t)_heap_off) next_mark += 0x2000000;
     }
+    heap_tag_owner(p, caller);
     return p;
+}
+
+/* Bytes the heap can still give out: the part never used plus every released
+ * block inside it. The high-water mark alone hides both leaks and releases. */
+uint64_t rt_baremetal_heap_free_bytes(void)
+{
+    uint64_t bytes = (uint64_t)(_heap_state.capacity - _heap_state.used);
+    for (unsigned bin = 0; bin < SIMPLEOS_HEAP_BINS; bin++)
+        for (SimpleosHeapBlock *b = _heap_state.bins[bin]; b; b = b->free_next)
+            bytes += simpleos_reclaim_span(b);
+    return bytes;
+}
+
+/* One line for a painted frame, then the owners of the most live memory:
+ *   [heap] frame revision=R free=F change=C high=H largest=L
+ *   [heap] live owner=0x... bytes=B blocks=N
+ * `change` is against the previous report; a loss that repeats is a leak, and
+ * the owner whose bytes grow with it is its source. Allocates nothing. */
+#define HEAP_REPORT_OWNERS 4096
+#define HEAP_REPORT_LINES 12
+void rt_baremetal_heap_report(int64_t revision)
+{
+    static struct { void *owner; uint64_t bytes, blocks; } table[HEAP_REPORT_OWNERS + 1];
+    static uint64_t previous_free = 0;
+    __builtin_memset(table, 0, sizeof(table));
+    uint64_t tail = (uint64_t)(_heap_state.capacity - _heap_state.used);
+    uint64_t free_bytes = tail, largest = tail;
+    for (size_t at = 0; at < _heap_state.used;) {
+        SimpleosHeapBlock *b = (SimpleosHeapBlock *)(_heap_state.storage + at);
+        size_t span = simpleos_reclaim_span(b);
+        if (span == 0) break; /* damaged heap: report what was read */
+        at += span;
+        if (!(b->span_flags & SIMPLEOS_HEAP_LIVE)) {
+            free_bytes += span;
+            if (span > largest) largest = span;
+            continue;
+        }
+        void *owner = (void *)b->free_next;
+        size_t slot = ((uintptr_t)owner * 0x9E3779B97F4A7C15ULL) >> 52;
+        int probes = 0;
+        while (table[slot].blocks && table[slot].owner != owner && probes++ < 64)
+            slot = (slot + 1) % HEAP_REPORT_OWNERS;
+        if (table[slot].blocks && table[slot].owner != owner) {
+            owner = NULL; /* table crowded: count it under the last entry */
+            slot = HEAP_REPORT_OWNERS;
+        }
+        table[slot].owner = owner;
+        table[slot].bytes += span;
+        table[slot].blocks++;
+    }
+    serial_puts("[heap] frame revision=");
+    serial_put_dec(revision);
+    serial_puts(" free=");
+    serial_put_dec((int64_t)free_bytes);
+    serial_puts(" change=");
+    serial_put_dec(previous_free ? (int64_t)(free_bytes - previous_free) : 0);
+    serial_puts(" high=");
+    serial_put_dec((int64_t)_heap_state.used);
+    serial_puts(" largest=");
+    serial_put_dec((int64_t)largest);
+    serial_puts("\r\n");
+    previous_free = free_bytes;
+    for (int line = 0; line < HEAP_REPORT_LINES; line++) {
+        size_t top = 0;
+        for (size_t i = 1; i <= HEAP_REPORT_OWNERS; i++)
+            if (table[i].bytes > table[top].bytes) top = i;
+        if (table[top].bytes == 0) break;
+        serial_puts("[heap] live owner=");
+        serial_put_hex((uint64_t)(uintptr_t)table[top].owner);
+        serial_puts(" bytes=");
+        serial_put_dec((int64_t)table[top].bytes);
+        serial_puts(" blocks=");
+        serial_put_dec((int64_t)table[top].blocks);
+        serial_puts("\r\n");
+        table[top].bytes = 0;
+    }
 }
 
 void free(void *p)
@@ -816,6 +900,7 @@ void *realloc(void *p, size_t sz)
         serial_puts("[PANIC] heap realloc exhausted\r\n");
         for (;;) outb(0xF4, 0);
     }
+    heap_tag_owner(n, __builtin_return_address(0));
     return n;
 }
 
@@ -842,6 +927,7 @@ RuntimeValue rt_alloc(RuntimeValue sz)
     if (bytes > 0x1000000) bytes = 0x1000000;
     void *p = malloc(bytes);
     if (!p) return 0;
+    heap_tag_owner(p, __builtin_return_address(0)); /* the compiled function */
     __builtin_memset(p, 0, bytes);  /* zero to avoid garbage in uninitialized fields */
     return (RuntimeValue)(uintptr_t)p;
 }
