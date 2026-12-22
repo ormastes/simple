@@ -56,3 +56,13 @@ Re-inspected on release/1.0.0 @ 1980cba75de (Windows host):
 ## 2026-12-18 Windows x86_64 Verification (carbon-w4)
 
 - Verification (`633d8910f376`, `windows_x86_64`): `coff_macho_alias_subsection_gc_spec.spl` and `_prevention_spec.spl` fail under `rc.71`. Remains `verification_pending` awaiting Windows COFF native link/run parity in `stubs.rs`.
+
+## 2026-12-22 Wave Q3 verification & false-close hole fix (`linux_aarch64`)
+
+- Base commit: `6cf648788ca05b658d01734fd5a251a34648fc90`, frozen bootstrap seed SHA-256 `b971462491a23d668f82529274bed61f1fa738cad10d7ef8bcfbb326270668d5`.
+- `test/01_unit/compiler/linker/coff_macho_alias_subsection_gc_spec.spl` (`--mode=interpreter --no-session-daemon`): `3 total, 3 passed, 0 failed` (`641ms`, `rc=0`).
+- `test/01_unit/compiler/linker/coff_macho_alias_subsection_prevention_spec.spl` (`--mode=interpreter --no-session-daemon`): `2 total, 2 passed, 0 failed` (`294ms`, `rc=0`).
+- `test/01_unit/compiler/linker/elf_alias_section_gc_spec.spl` (`--mode=interpreter --no-session-daemon`): `1 total, 1 passed, 0 failed` (`367ms`, `rc=0`).
+- Note: `scripts/check/check-nvme-fw-xc-build.shs` referenced by historical criterion `fw_xc_elf_6_targets` is absent at `Q_BASE` (historical row preserved).
+- **False-close hole plugged:** `tracking close bug compatibility_aliases_retained_unreachable_targets_2026-07-19 --dry-run` previously returned `allowed_route_complete` (`rc=0`) despite open blocker `win_coff_native_parity` and pending Mach-O Stage-4 projection. Added explicit non-vacuous `bug_scope_selectors` matching every `route_ref`, 2 unmet acceptance criteria (`win_coff_native_link_run`, `macho_stage4_projection_dead_strip`) with `not_run` receipts, and blocker `macho_stage4_projection`.
+- Remains `verification_pending` (`tracking close` now refuses: `verification_pending`, `rc=1`). Evidence: `doc/08_tracking/evidence/wave_q3_vp_bug_drain_2026-12-22.md`.
