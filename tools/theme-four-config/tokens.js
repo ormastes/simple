@@ -8,13 +8,14 @@ const fam = (name, l, g) => q(name, l, l, g, g);
 
 // ---- colour and material (6.1) ----
 q("--ui-bg", "#060a18", "#eef4fc", "#0b0c10", "#f3f3f5");
+q("--ui-color-scheme", "dark", "light", "dark", "light");
 q("--ui-fg", "#f3f7ff", "#0a1428", "#eeeef1", "#111318");
-q("--ui-dim", "#b7c3d9", "#34425c", "#b4b8c2", "#3d424e");
+q("--ui-dim", "#c6d0e2", "#2b3850", "#c2c6cf", "#353a46");
 q("--ui-accent", "#62c6ff", "#0a6ae6", "#9ba8ff", "#4450d0");
 q("--ui-accent-rgb", "98,198,255", "10,106,230", "155,168,255", "68,80,208");
 q("--ui-accent-dim", "rgba(98,198,255,0.14)", "rgba(10,106,230,0.14)", "rgba(155,168,255,0.16)", "rgba(68,80,208,0.12)");
-q("--ui-accent-cta", "#62c6ff", "#0a62d8", "#4f5bd5", "#4450d0");
-q("--ui-accent-cta-hover", "#86d4ff", "#1f72e4", "#5c68de", "#505cda");
+q("--ui-accent-cta", "#62c6ff", "#0858c8", "#4f5bd5", "#4450d0");
+q("--ui-accent-cta-hover", "#86d4ff", "#1466d8", "#5c68de", "#505cda");
 q("--ui-accent-cta-pressed", "#45b2f2", "#084fb4", "#434ec2", "#3943ba");
 q("--ui-accent-fg", "#7fd1ff", "#0046a8", "#aab5ff", "#323cae");
 q("--ui-accent-text", "#04121f", "#ffffff", "#ffffff", "#ffffff");
@@ -34,22 +35,22 @@ q("--ui-chip-success", "rgba(75,227,164,0.16)", "rgba(0,90,58,0.16)", "rgba(79,2
 q("--ui-chip-warning", "rgba(255,200,97,0.16)", "rgba(112,61,0,0.16)", "rgba(245,192,99,0.16)", "rgba(120,68,0,0.16)");
 q("--ui-chip-error", "rgba(255,185,185,0.16)", "rgba(156,15,26,0.16)", "rgba(255,138,138,0.16)", "rgba(161,22,29,0.16)");
 q("--app-bg", "#0f1629", "#edf3fb", "#16181d", "#e8eaf0");
-q("--app-surface", "rgba(12,18,36,0.45)", "rgba(244,249,255,0.35)", "rgba(20,22,27,0.76)", "rgba(232,234,240,0.72)");
-q("--glass-surface", "rgba(12,18,36,0.45)", "rgba(244,249,255,0.35)", "rgba(20,22,27,0.76)", "rgba(232,234,240,0.72)");
-q("--app-content-well", "rgba(4,8,18,0.60)", "rgba(255,255,255,0.70)", "rgba(9,10,13,0.46)", "rgba(255,255,255,0.50)");
-q("--app-content-well-secondary", "rgba(4,8,18,0.52)", "rgba(255,255,255,0.50)", "rgba(9,10,13,0.23)", "rgba(255,255,255,0.25)");
-q("--app-surface-elevated", "rgba(10,15,30,0.82)", "rgba(248,251,255,0.78)", "rgba(24,26,32,0.86)", "rgba(252,252,253,0.86)");
-q("--app-surface-hover", "rgba(255,255,255,0.07)", "rgba(255,255,255,0.80)", "rgba(255,255,255,0.12)", "rgba(255,255,255,0.85)");
+q("--app-surface", "rgba(12,18,36,0.45)", "rgba(244,249,255,0.35)", "rgba(30,33,41,0.84)", "rgba(232,234,240,0.72)");
+q("--glass-surface", "rgba(12,18,36,0.45)", "rgba(244,249,255,0.35)", "rgba(30,33,41,0.84)", "rgba(232,234,240,0.72)");
+q("--app-content-well", "rgba(4,8,18,0.60)", "rgba(255,255,255,0.70)", "rgba(8,9,12,0.42)", "rgba(255,255,255,0.50)");
+q("--app-content-well-secondary", "rgba(4,8,18,0.52)", "rgba(255,255,255,0.50)", "rgba(8,9,12,0.21)", "rgba(255,255,255,0.25)");
+q("--app-surface-elevated", "rgba(10,15,30,0.82)", "rgba(248,251,255,0.78)", "rgba(34,37,46,0.92)", "rgba(252,252,253,0.86)");
+q("--app-surface-hover", "rgba(255,255,255,0.07)", "rgba(255,255,255,0.80)", "rgba(255,255,255,0.16)", "rgba(255,255,255,0.85)");
 q("--ui-row-hover", "rgba(255,255,255,0.07)", "rgba(255,255,255,0.48)", "rgba(255,255,255,0.07)", "rgba(255,255,255,0.51)");
 q("--ui-state-pressed", "rgba(0,0,0,0.18)", "rgba(10,20,40,0.10)", "rgba(0,0,0,0.20)", "rgba(17,19,24,0.08)");
-q("--app-border", "rgba(255,255,255,0.10)", "rgba(10,20,40,0.10)", "rgba(255,255,255,0.08)", "rgba(17,19,24,0.10)");
+q("--app-border", "rgba(255,255,255,0.10)", "rgba(10,20,40,0.10)", "rgba(255,255,255,0.11)", "rgba(17,19,24,0.10)");
 q("--app-border-strong", "rgba(255,255,255,0.18)", "rgba(10,20,40,0.18)", "rgba(255,255,255,0.14)", "rgba(17,19,24,0.18)");
 all("--app-shadow", "var(--ui-shadow-3)");
 all("--glass-accent", "var(--ui-accent-dim)");
 fam("--glass-backdrop-saturation", "180%", "125%");
 q("--ui-solid-shell", "#0f1629", "#edf3fb", "#16181d", "#e8eaf0");
 q("--ui-solid-well", "#0a0f1e", "#fbfdff", "#101115", "#fcfcfd");
-q("--ui-solid-elevated", "#141c33", "#f6f9fe", "#1b1d23", "#f8f8fa");
+q("--ui-solid-elevated", "#141c33", "#f6f9fe", "#22252e", "#f8f8fa");
 fam("--ui-backdrop-elevated", "blur(40px) saturate(190%)", "blur(56px) saturate(120%)");
 q("--ui-scrollbar-thumb", "rgba(255,255,255,0.28)", "rgba(10,20,40,0.28)", "rgba(255,255,255,0.24)", "rgba(17,19,24,0.26)");
 q("--ui-text-selection", "rgba(98,198,255,0.32)", "rgba(10,106,230,0.22)", "rgba(155,168,255,0.32)", "rgba(68,80,208,0.20)");
@@ -77,11 +78,11 @@ q("--ui-desktop-backdrop-after",
 all("--ui-desktop-backdrop-opacity", "1");
 
 // ---- rim, glint, caustic, sheen (5.4) ----
-q("--ui-rim", "rgba(255,255,255,0.14)", "rgba(255,255,255,0.80)", "rgba(255,255,255,0.10)", "rgba(255,255,255,0.85)");
+q("--ui-rim", "rgba(255,255,255,0.14)", "rgba(255,255,255,0.80)", "rgba(255,255,255,0.14)", "rgba(255,255,255,0.85)");
 q("--ui-rim-strong", "rgba(255,255,255,0.24)", "rgba(255,255,255,0.95)", "rgba(255,255,255,0.18)", "#ffffff");
 q("--ui-glint", "linear-gradient(90deg, rgba(255,255,255,0) 0%, rgba(255,255,255,0.95) 22%, rgba(255,255,255,0.40) 60%, rgba(255,255,255,0) 100%)", "linear-gradient(90deg, rgba(255,255,255,0) 0%, #ffffff 22%, rgba(255,255,255,0.80) 60%, rgba(255,255,255,0) 100%)", "linear-gradient(90deg, rgba(255,255,255,0.26) 0%, rgba(255,255,255,0.26) 100%)", "linear-gradient(90deg, #ffffff 0%, #ffffff 100%)");
 q("--ui-caustic", "linear-gradient(90deg, rgba(98,198,255,0) 30%, rgba(98,198,255,0.85) 70%, rgba(98,198,255,0) 98%)", "linear-gradient(90deg, rgba(10,106,230,0) 30%, rgba(10,106,230,0.60) 70%, rgba(10,106,230,0) 98%)", "none", "none");
-q("--ui-sheen", "radial-gradient(circle at 0% 0%, rgba(255,255,255,0.03) 0px, rgba(255,255,255,0) 96px), radial-gradient(ellipse at 18% 0%, rgba(255,255,255,0.03) 0%, rgba(255,255,255,0) 60%), radial-gradient(circle at 100% 100%, rgba(98,198,255,0.12) 0px, rgba(98,198,255,0) 160px)", "radial-gradient(circle at 0% 0%, rgba(255,255,255,0.60) 0px, rgba(255,255,255,0) 110px), radial-gradient(ellipse at 18% 0%, rgba(255,255,255,0.34) 0%, rgba(255,255,255,0) 60%), radial-gradient(circle at 100% 100%, rgba(10,106,230,0.10) 0px, rgba(10,106,230,0) 180px)", "linear-gradient(115deg, rgba(255,255,255,0) 0%, rgba(255,255,255,0) 58%, rgba(255,255,255,0.035) 58%, rgba(255,255,255,0.035) 70%, rgba(255,255,255,0) 70%, rgba(255,255,255,0) 74%, rgba(255,255,255,0.02) 74%, rgba(255,255,255,0.02) 77%, rgba(255,255,255,0) 77%, rgba(255,255,255,0) 100%)", "linear-gradient(115deg, rgba(255,255,255,0) 0%, rgba(255,255,255,0) 58%, rgba(255,255,255,0.40) 58%, rgba(255,255,255,0.40) 70%, rgba(255,255,255,0) 70%, rgba(255,255,255,0) 74%, rgba(255,255,255,0.22) 74%, rgba(255,255,255,0.22) 77%, rgba(255,255,255,0) 77%, rgba(255,255,255,0) 100%)");
+q("--ui-sheen", "radial-gradient(circle at 0% 0%, rgba(255,255,255,0.03) 0px, rgba(255,255,255,0) 96px), radial-gradient(ellipse at 18% 0%, rgba(255,255,255,0.03) 0%, rgba(255,255,255,0) 60%), radial-gradient(circle at 100% 100%, rgba(98,198,255,0.12) 0px, rgba(98,198,255,0) 160px)", "radial-gradient(circle at 0% 0%, rgba(255,255,255,0.60) 0px, rgba(255,255,255,0) 110px), radial-gradient(ellipse at 18% 0%, rgba(255,255,255,0.34) 0%, rgba(255,255,255,0) 60%), radial-gradient(circle at 100% 100%, rgba(10,106,230,0.10) 0px, rgba(10,106,230,0) 180px)", "linear-gradient(180deg, rgba(255,255,255,0.05) 0%, rgba(255,255,255,0) 100%)", "linear-gradient(180deg, rgba(255,255,255,0.40) 0%, rgba(255,255,255,0) 100%)");
 q("--ui-control-highlight", "linear-gradient(180deg, rgba(255,255,255,0.18) 0px, rgba(255,255,255,0.18) 1px, rgba(255,255,255,0) 1px), radial-gradient(60% 36% at 30% 0%, rgba(255,255,255,0.03) 0%, rgba(255,255,255,0) 100%), linear-gradient(180deg, rgba(0,0,0,0) 62%, rgba(0,0,0,0.14) 100%)", "linear-gradient(180deg, rgba(255,255,255,0.95) 0px, rgba(255,255,255,0.95) 1px, rgba(255,255,255,0) 1px), radial-gradient(60% 46% at 30% 0%, rgba(255,255,255,0.70) 0%, rgba(255,255,255,0) 100%), linear-gradient(180deg, rgba(20,60,130,0) 62%, rgba(20,60,130,0.07) 100%)", "none", "none");
 q("--ui-glare",
   "none", "none",
@@ -143,8 +144,8 @@ fam("--ui-panel-content-padding", "16px", "12px");
 fam("--ui-control-min-height", "34px", "30px");
 fam("--ui-control-padding", "6px 16px", "5px 12px");
 all("--ui-control-text", "var(--ui-fg)");
-q("--ui-control-background", "rgba(37,40,49,0.54)", "rgba(255,255,255,0.55)", "rgba(255,255,255,0.07)", "rgba(255,255,255,0.60)");
-q("--ui-control-border", "rgba(255,255,255,0.12)", "rgba(10,20,40,0.14)", "rgba(255,255,255,0.10)", "rgba(17,19,24,0.14)");
+q("--ui-control-background", "rgba(37,40,49,0.54)", "rgba(255,255,255,0.55)", "rgba(255,255,255,0.10)", "rgba(255,255,255,0.60)");
+q("--ui-control-border", "rgba(255,255,255,0.12)", "rgba(10,20,40,0.14)", "rgba(255,255,255,0.18)", "rgba(17,19,24,0.14)");
 fam("--ui-control-radius", "999px", "6px");
 q("--ui-control-shadow", "none", "var(--ui-shadow-1)", "none", "var(--ui-shadow-1)");
 all("--ui-control-hover-text", "var(--ui-fg)");
@@ -161,7 +162,7 @@ all("--ui-selection-shadow", "none");
 fam("--ui-input-min-height", "34px", "30px");
 fam("--ui-input-padding", "7px 14px", "6px 10px");
 all("--ui-input-text", "var(--ui-fg)");
-q("--ui-input-background", "rgba(2,5,12,0.34)", "rgba(255,255,255,0.50)", "rgba(0,0,0,0.28)", "rgba(255,255,255,0.55)");
+q("--ui-input-background", "rgba(4,8,18,0.66)", "rgba(255,255,255,0.70)", "rgba(0,0,0,0.28)", "rgba(255,255,255,0.55)");
 all("--ui-input-border", "var(--ui-border-control)");
 fam("--ui-input-radius", "999px", "6px");
 all("--ui-input-shadow", "none");
@@ -189,6 +190,8 @@ all("--ui-progress-bar-shadow", "none");
 all("--ui-badge-text", "var(--ui-on-error)");
 all("--ui-badge-background", "var(--ui-error-fill)");
 all("--ui-badge-shadow", "none");
+q("--ui-toggle-halo", "rgba(98,198,255,0.24)", "rgba(8,88,200,0.16)", "rgba(170,181,255,0.22)", "rgba(68,80,208,0.15)");
+q("--ui-toggle-halo-pressed", "rgba(98,198,255,0.42)", "rgba(8,88,200,0.30)", "rgba(170,181,255,0.40)", "rgba(68,80,208,0.30)");
 q("--ui-dialog-overlay-background", "rgba(2,4,10,0.48)", "rgba(20,40,80,0.22)", "rgba(0,0,0,0.52)", "rgba(17,19,24,0.24)");
 all("--ui-dialog-overlay-backdrop-filter", "none");
 all("--ui-tree-toggle-color", "var(--ui-fg)");
@@ -276,7 +279,7 @@ all("--ui-reduced-motion-transition", "opacity 80ms linear");
 all("--simple-tab-pill-background", "var(--ui-accent-dim)");
 
 // ---- composite paint tokens used by the family widget files (widget CSS defines no tokens) ----
-q("--ui-well-layer", "linear-gradient(rgba(4,8,18,0.60), rgba(4,8,18,0.60))", "linear-gradient(rgba(255,255,255,0.70), rgba(255,255,255,0.70))", "linear-gradient(rgba(9,10,13,0.46), rgba(9,10,13,0.46))", "linear-gradient(rgba(255,255,255,0.50), rgba(255,255,255,0.50))");
+q("--ui-well-layer", "linear-gradient(rgba(4,8,18,0.60), rgba(4,8,18,0.60))", "linear-gradient(rgba(255,255,255,0.70), rgba(255,255,255,0.70))", "linear-gradient(rgba(8,9,12,0.42), rgba(8,9,12,0.42))", "linear-gradient(rgba(255,255,255,0.50), rgba(255,255,255,0.50))");
 q("--ui-error-layer", "linear-gradient(rgba(255,185,185,0.08), rgba(255,185,185,0.08))", "linear-gradient(rgba(156,15,26,0.08), rgba(156,15,26,0.08))", "linear-gradient(rgba(255,138,138,0.08), rgba(255,138,138,0.08))", "linear-gradient(rgba(161,22,29,0.08), rgba(161,22,29,0.08))");
 const chev = c => `linear-gradient(45deg, rgba(0,0,0,0) 50%, ${c} 50%), linear-gradient(135deg, ${c} 50%, rgba(0,0,0,0) 50%)`;
 q("--ui-dropdown-chevron", chev("#f3f7ff"), chev("#0a1428"), chev("#eeeef1"), chev("#111318"));
@@ -352,7 +355,7 @@ for (const [k, body] of Object.entries(GLYPH)) q("--ui-glyph-" + k, ...FG.map(c 
 
 // The Electron bridge styles MDI window titles with --ui-font-label.
 all("--ui-font-label", "var(--font-main)");
-q("--ui-label-plate", "rgba(4,8,18,0.50)", "rgba(255,255,255,0.34)", "rgba(0,0,0,0)", "rgba(0,0,0,0)");
-q("--ui-control-selected-background", "rgba(27,55,76,0.57)", "rgba(177,208,248,0.43)", "var(--ui-accent-dim)", "var(--ui-accent-dim)");
+q("--ui-label-plate", "rgba(4,8,18,0.56)", "rgba(255,255,255,0.46)", "rgba(0,0,0,0)", "rgba(0,0,0,0)");
+q("--ui-control-selected-background", "rgba(27,55,76,0.57)", "rgba(177,208,248,0.52)", "var(--ui-accent-dim)", "var(--ui-accent-dim)");
 q("--ui-control-pressed-background", "rgba(3,7,15,0.59)", "rgba(195,197,202,0.41)", "var(--ui-state-pressed)", "var(--ui-state-pressed)");
 module.exports = { T, THEMES: ["liquid_dark", "liquid_light", "glass_dark", "glass_light"] };

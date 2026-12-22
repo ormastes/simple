@@ -56,6 +56,9 @@ function table(theme, overrides) {
   row("Placeholder in field", 4.5, on("--ui-dim", st("--ui-input-background", W)));
   row("Secondary text on elevated", 4.5, on("--ui-dim", E));
   row("Label on chrome (on its plate)", 4.5, on("--ui-fg", P));
+  // Status text, breadcrumbs and captions use the secondary colour on the shell, too.
+  row("Secondary text on chrome (on its plate)", 4.5, on("--ui-dim", P));
+  row("Secondary text on chrome under top sheen", 4.5, s => ratio(c("--ui-dim"), over(sheen, P(s))));
   row("Label on chrome under top sheen", 4.5, s => ratio(c("--ui-fg"), over(sheen, P(s))));
   row("Label on secondary well", 4.5, on("--ui-fg", s => s.well2));
   const SH = s => over(sheen, s.shell);
@@ -66,6 +69,10 @@ function table(theme, overrides) {
   row("Control label, hover, on chrome", 4.5, on("--ui-fg", st("--ui-control-hover-background", S)));
   row("Control label, pressed, on chrome", 4.5, on("--ui-fg", st("--ui-control-pressed-background", S)));
   row("Control label, selected, on chrome", 4.5, on("--ui-fg", st("--ui-control-selected-background", S)));
+  // A field can sit on the thin shell (a search bar on a toolbar): its own fill has to carry it.
+  row("Input text in field on chrome", 7, on("--ui-fg", st("--ui-input-background", S)));
+  row("Placeholder in field on chrome", 4.5, on("--ui-dim", st("--ui-input-background", S)));
+  row("Field edge against the field fill, on chrome", 3, on("--ui-border-control", st("--ui-input-background", S)));
   row("Control label, rest, on well", 4.5, on("--ui-fg", st("--ui-control-background", W)));
   row("Control label, hover, on well", 4.5, on("--ui-fg", st("--ui-control-hover-background", W)));
   row("Control label, pressed, on well", 4.5, on("--ui-fg", st("--ui-control-pressed-background", W)));

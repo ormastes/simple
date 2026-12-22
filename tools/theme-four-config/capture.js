@@ -157,7 +157,8 @@ if (mode === "scene") {
   const TIMES = [0, 33, 67, 100, 150, 200, 300, 450, 610];
   const runtimeSrc = fs.readFileSync(path.join(repo, "src/app/ui.electron/motion_runtime.js"), "utf8");
   const raf2 = "await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));";
-  const seekCss = t => `${raf2} document.getAnimations().forEach(a => { a.pause(); a.currentTime = ${t}; });`;
+  // Chromium can keep the previous frame after a seek of a few ms, so seek 500 ms further first and then to the wanted time.
+  const seekCss = t => `${raf2} document.getAnimations().forEach(a => { a.pause(); a.currentTime = ${t} + 500; }); ${raf2} document.getAnimations().forEach(a => { a.currentTime = ${t}; });`;
   const restart = sel => `{ const el = document.querySelector(${JSON.stringify(sel)}); el.style.animation = "none"; void el.offsetWidth; el.style.animation = ""; }`;
   const only = opt("--only", "");
   const EFFECTS = [

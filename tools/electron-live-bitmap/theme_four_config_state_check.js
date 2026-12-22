@@ -117,10 +117,10 @@ async function main() {
     }
     // A dialog inside its scrim must blur what is behind the scrim: the scrim may not be a backdrop root at rest
     // (no opacity animation left in force, opacity 1, no filter of its own). Runs last: it lets animations run.
-    const scrim = await js(`(async () => { document.getElementById("still").remove(); const o = document.createElement("div"); o.className = "widget-dialog-overlay"; o.innerHTML = '<div class="widget-dialog"><div class="dialog-title">T</div></div>'; document.body.appendChild(o);
+    const scrim = await js(`(async () => { document.getElementById("still").remove(); document.documentElement.setAttribute("data-wm-fx", "full"); const o = document.createElement("div"); o.className = "widget-dialog-overlay"; o.innerHTML = '<div class="widget-dialog"><div class="dialog-title">T</div></div>'; document.body.appendChild(o);
       document.getAnimations().forEach(a => a.finish()); await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
-      const cs = getComputedStyle(o); const res = { opacityAnimations: o.getAnimations().filter(a => a.effect.getKeyframes().some(k => "opacity" in k)).length, opacity: cs.opacity, backdrop: cs.backdropFilter, dialogBlur: getComputedStyle(o.firstChild).backdropFilter }; o.remove(); return res; })()`);
-    check(scrim.opacityAnimations === 0 && scrim.opacity === "1" && scrim.backdrop === "none" && /blur/.test(scrim.dialogBlur), `${theme}: the dialog scrim is not a backdrop root, so the dialog blurs the page`, JSON.stringify(scrim));
+      const cs = getComputedStyle(o); const res = { opacityAnimations: o.getAnimations().filter(a => a.effect.target === o && !a.effect.pseudoElement && a.effect.getKeyframes().some(k => "opacity" in k)).length, opacity: cs.opacity, backdrop: cs.backdropFilter, filter: cs.filter, dialogBlur: getComputedStyle(o.firstChild).backdropFilter }; o.remove(); return res; })()`);
+    check(scrim.opacityAnimations === 0 && scrim.opacity === "1" && scrim.backdrop === "none" && scrim.filter === "none" && /blur/.test(scrim.dialogBlur), `${theme}: the dialog scrim is not a backdrop root, so the dialog blurs the page`, JSON.stringify(scrim));
 
   }
   console.log(`${total - failed}/${total} passed`);
