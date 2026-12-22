@@ -231,6 +231,9 @@ box can belong to the spawner's transient scope. Coverage:
 `check-rt-thread-owner-contract.shs`. The Rust twin is `native_worker_arg` in
 `executor.rs`, covered by `executor_tests.rs`. Never allocate a runtime object
 inside a `with_typed_ptr` closure: it holds a registry shard lock.
+An object a thread uses later must be pinned (`heap_pin` in `value/objects.rs`):
+the spawner's transient scope may end first. Tests that need exact live-object
+counts, or that cannot be undone, use `own_process_test.rs`, never `fork`.
 
 The closure word of a spawn or pool submit must name code or a readable record of
 code. `spl_native_callable_shape` (`rt_native_code_probe_private.h`) is the one check;
@@ -240,4 +243,5 @@ is in no ELF segment. The BSDs cannot tell and take the word as given. `done` is
 release/acquire and `joined` is swapped: keep any new field of `RtThreadData`
 either atomic or written before the handle is published. Reach it only through
 `spl_thread_data_acquire`, which holds a reference: another thread may free the handle
-during a join.
+during a join. The Rust twins are `native_callable` and `thread_of` in `executor.rs`;
+isolated and limited threads share one table there.
