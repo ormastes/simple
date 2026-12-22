@@ -18,7 +18,7 @@
 // wrapper (-W -Label -CapGB -File), used for every Simple run when set.
 //
 //      SCRIPT_SNAPSHOT_EXE = native build of script_snapshot_jobs.spl, for script pages.
-//      RENDER_JOBS_BUILD_NOTE is printed above the table (e.g. a local link aid).
+//      RENDER_JOBS_BUILD_NOTE labels the table and every sheet (e.g. a local link aid).
 //
 // Exact equality is the only pass. RGB is compared, not alpha.
 // A frame the CPU produced for a Vulkan request is reported as NOT-VULKAN.
@@ -85,6 +85,10 @@ function pngChunk(type, data) {
   return out;
 }
 
+// The build note goes into the file name (short) and into the PNG (whole).
+const buildNote = process.env.RENDER_JOBS_BUILD_NOTE || "";
+const noteTag = buildNote ? "__" + buildNote.replace(/[^A-Za-z0-9]+/g, "-").slice(0, 100).replace(/-$/, "") : "";
+
 // Panels side by side; the last one is |a-b| times 8 on black.
 function writeSheet(file, panels, a, b) {
   const { w, h } = a;
@@ -102,12 +106,13 @@ function writeSheet(file, panels, a, b) {
   ihdr.writeUInt32BE(W, 0);
   ihdr.writeUInt32BE(h, 4);
   fs.writeFileSync(file, Buffer.concat([Buffer.from("\x89PNG\r\n\x1a\n", "latin1"),
-    pngChunk("IHDR", ihdr), pngChunk("IDAT", zlib.deflateSync(raw)), pngChunk("IEND", Buffer.alloc(0))]));
+    pngChunk("IHDR", ihdr), ...(buildNote ? [pngChunk("tEXt", Buffer.from("Comment\0" + buildNote, "latin1"))] : []), pngChunk("IDAT", zlib.deflateSync(raw)), pngChunk("IEND", Buffer.alloc(0))]));
 }
 
 // One "ok ..." or "error ..." line per job; both carry the raw provenance.
 function parseFrameLines(log) {
   const frames = {};
+  let submitsBefore = 0; // the program prints a running total; a frame needs its own submit
   for (const line of log.split(/\r?\n/)) {
     if (!/^(ok|error) page=/.test(line)) continue;
     const [head, device] = line.split(" device=");
@@ -115,6 +120,10 @@ function parseFrameLines(log) {
     const reason = / reason=(.*?)(?: size=|$)/.exec(head);
     if (reason) f.reason = reason[1];
     for (const m of head.replace(/ reason=.*?(?= size=|$)/, "").matchAll(/(\w+)=(\S*)/g)) f[m[1]] = m[2];
+    if (f.lane === "vulkan" && f.submits !== undefined) {
+      f.newSubmits = Number(f.submits) - submitsBefore;
+      submitsBefore = Number(f.submits);
+    }
     frames[f.t] = f;
   }
   return frames;
@@ -129,7 +138,7 @@ function notVulkan(f) {
   if (f.resolved !== "vulkan") return "resolved=" + f.resolved;
   if (f.source !== "device_readback") return "source=" + f.source;
   if (!(Number(f.handle) > 0) || !(Number(f.identity) > 0)) return "no device handle";
-  if (!(Number(f.submits) > 0)) return "no compute submit";
+  if (!(f.newSubmits > 0)) return "no compute submit";
   if (f.material !== "none") return "material=" + f.material;
   if (f.degraded !== "false") return "degraded";
   return "";
@@ -155,10 +164,13 @@ function selftest() {
   const bad = parseFrameLines("error page=p t=0 lane=vulkan scale=1 out=x reason=FALLBACK source=cpu_fallback kept=true size=2x1 px=2 us=5 resolved=software device=d")["0"];
   assert.strictEqual(notVulkan(bad), "FALLBACK source=cpu_fallback kept=true");
   assert.strictEqual(bad.resolved, "software");
-  for (const [k, v] of [["resolved", "software"], ["source", "cpu_mirror"], ["handle", "0"], ["submits", "0"], ["material", "cpu-composited-material"], ["degraded", "true"], ["ok", false]]) {
+  for (const [k, v] of [["resolved", "software"], ["source", "cpu_mirror"], ["handle", "0"], ["newSubmits", 0], ["material", "cpu-composited-material"], ["degraded", "true"], ["ok", false]]) {
     assert.notStrictEqual(notVulkan({ ...f, [k]: v }), "", k);
   }
   assert.notStrictEqual(notVulkan(undefined), "");
+  const two = parseFrameLines(line + "\n" + line.replace("t=50", "t=90"));
+  assert.strictEqual(notVulkan(two["50"]), "");
+  assert.strictEqual(notVulkan(two["90"]), "no compute submit"); // total unchanged since t=50
   assert.strictEqual(modeOf({ rasterization: "disabled_software", gpu_compositing: "disabled_software" }), "software");
   assert.strictEqual(modeOf({ rasterization: "enabled", gpu_compositing: "enabled" }), "gpu");
   assert.match(modeOf({ rasterization: "disabled_software", gpu_compositing: "enabled" }), /^mixed/);
@@ -384,20 +396,20 @@ function main() {
         }
       }
       const shown = v || c;
-      if (shown) writeSheet(path.join(o.out, "sheets", `${p.id}_t${t}.png`), [ref, c, v].filter(Boolean), ref, shown);
-      else writeSheet(path.join(o.out, "sheets", `${p.id}_t${t}.png`), [ref], ref, ref);
+      if (shown) writeSheet(path.join(o.out, "sheets", `${p.id}_t${t}${noteTag}.png`), [ref, c, v].filter(Boolean), ref, shown);
+      else writeSheet(path.join(o.out, "sheets", `${p.id}_t${t}${noteTag}.png`), [ref], ref, ref);
     }
   }
   const n = d => d ? `${d.mismatches} / ${d.mean.toFixed(3)} / ${d.max}` : "-";
   const lines = ["| page | t ms | Electron colours | Chromium GPU vs software (px / mean / max) | CPU vs Vulkan | Electron vs CPU | Electron vs Vulkan | CPU ms | peak MB cpu/vk | device | notes |", "|---|---|---|---|---|---|---|---|---|---|---|"];
   lines.unshift(...[...setups].map(s => "- Chromium " + s), "");
-  if (process.env.RENDER_JOBS_BUILD_NOTE) lines.unshift(process.env.RENDER_JOBS_BUILD_NOTE, "");
+  if (buildNote) lines.unshift("**" + buildNote + "**", "");
   for (const r of rows) {
-    const dev = r.vulkan ? `${r.vulkan.device.split("|")[0]} (${r.vulkan.device_type})` : "-";
+    const dev = r.vulkan ? `${r.vulkan.device.split("|")[0]} (${r.vulkan.device_type}), ${r.vulkan.newSubmits == null ? "no" : r.vulkan.newSubmits} submits` : "-";
     lines.push(`| ${r.page} | ${r.t} | ${r.electronColours} | ${n(r.gpuVsSoftware)} | ${n(r.cpuVsVulkan)} | ${n(r.electronVsCpu)} | ${n(r.electronVsVulkan)} | ${r.cpuMs == null ? "-" : r.cpuMs.toFixed(1)} | ${r.cpuPeakMB || "-"}/${r.vulkanPeakMB || "-"} | ${dev} | ${r.notes.join("; ")} |`);
   }
   fs.writeFileSync(path.join(o.out, "table.md"), lines.join("\n") + "\n");
-  fs.writeFileSync(path.join(o.out, "results.json"), JSON.stringify({ chromium: [...setups], rows }, null, 1));
+  fs.writeFileSync(path.join(o.out, "results.json"), JSON.stringify({ build: buildNote, chromium: [...setups], rows }, null, 1));
   console.log(lines.join("\n"));
   const equal = rows.filter(r => r.electronVsVulkan && r.electronVsVulkan.mismatches === 0 && r.cpuVsVulkan && r.cpuVsVulkan.mismatches === 0).length;
   console.log(`equal_rows=${equal}/${rows.length}`);
