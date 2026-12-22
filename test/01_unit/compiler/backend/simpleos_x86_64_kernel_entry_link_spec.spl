@@ -1,0 +1,56 @@
+# @tag:unix
+"""
+## Purpose and audience
+Links small x86_64 SimpleOS kernels through the self-hosted compiler's own
+kernel linker, with the real boot files: the boot code must reach the entry
+function of the kernel module, whichever of the two entry names it uses.
+Audience: compiler and SimpleOS engineers. Needs `sh`, clang, ld.lld and nm.
+"""
+# @cover src/compiler/70.backend/backend/simpleos_native_symbols.spl
+# @cover src/compiler/70.backend/backend/simpleos_native_linkers.spl
+# bug: doc/08_tracking/bug/db/simpleos_x86_64_self_hosted_kernel_link_refused_2026-12-23.sdn
+
+use std.spec.*
+use std.nogc_sync_mut.io.process_ops.{shell}
+use compiler.backend.simpleos_native_linkers.{link_simpleos_x86_64_external}
+use compiler.backend.simpleos_native_symbols.{simpleos_x86_64_entry_defsym_v1}
+
+val WORK = "build/x86_64_kernel_entry_link_spec"
+
+fn kernel_object(name: text, symbols: [text]) -> text:
+    # The self-hosted compiler emits a module's function as `<module>.<name>`.
+    var body = ".text\n"
+    for symbol in symbols:
+        body = body + ".globl \"{symbol}\"\n.type \"{symbol}\", @function\n\"{symbol}\":\n    ret\n"
+    val made = shell("mkdir -p {WORK} && cat > {WORK}/{name}.s << 'ASM'\n{body}ASM\nclang --target=x86_64-unknown-none-elf -c -o {WORK}/{name}.o {WORK}/{name}.s")
+    expect(made.exit_code).to_equal(0)
+    WORK + "/" + name + ".o"
+
+fn alias_or_error(objects: [text]) -> text:
+    match simpleos_x86_64_entry_defsym_v1(objects):
+        case Ok(flag): flag
+        case Err(message): "error: " + message
+
+describe "SimpleOS x86_64 kernel entry":
+    it "aliases spl_start to the entry function of the kernel module":
+        val helper = kernel_object("helper", ["os.helper.run"])
+        expect(alias_or_error([helper, kernel_object("named", ["os.probe.spl_start"])])).to_equal("--defsym=spl_start=os.probe.spl_start")
+        expect(alias_or_error([helper, kernel_object("raw", ["os.probe._start"])])).to_equal("--defsym=spl_start=os.probe._start")
+        expect(alias_or_error([kernel_object("dunder", ["os__probe___start"])])).to_equal("--defsym=spl_start=os__probe___start")
+        expect(alias_or_error([kernel_object("both", ["os.probe._start", "os.probe.spl_start"])])).to_equal("--defsym=spl_start=os.probe.spl_start")
+        expect(alias_or_error([kernel_object("bare", ["spl_start"])])).to_equal("")
+
+    it "refuses a kernel without an entry or with two of them":
+        val first = kernel_object("first", ["os.first.spl_start"])
+        val second = kernel_object("second", ["os.second.spl_start"])
+        expect(alias_or_error([kernel_object("none", ["os.probe.restart"])])).to_start_with("error: no kernel entry")
+        expect(alias_or_error([first, second])).to_equal("error: ambiguous kernel entry: os.first.spl_start, os.second.spl_start")
+
+    it "links a kernel whose boot code calls the module's entry":
+        val object = kernel_object("kernel", ["os.probe._start"])
+        val output = WORK + "/kernel.elf"
+        match link_simpleos_x86_64_external([object], output):
+            case Ok(path): expect(path).to_equal(output)
+            case Err(message): expect("link failed: " + message).to_equal("linked")
+        val names = shell("nm {output} | awk '$3 == \"spl_start\" || $3 == \"os.probe._start\" {{ print $1 }}' | sort -u | wc -l | tr -d ' \\n'")
+        expect(names.stdout).to_equal("1")
