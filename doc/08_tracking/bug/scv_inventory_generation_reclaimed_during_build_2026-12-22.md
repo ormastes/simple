@@ -9,7 +9,15 @@
 Error: native-build closure selection rejected: entry-closure-inventory-generation-invalid
 ```
 
-A local `simple_test_runner` build on 2026-12-21 failed this way after 2 h 46 min.
+Two local builds on 2026-12-21 failed this way, in one shared checkout:
+
+- `simple_test_runner`, at 14:26 after 2 h 46 min;
+- `simple_build_runner` (isolated attempt), at 14:49 after about 44 min. That is under an hour, so only
+  the 600 s / newest-3 sweep below could have removed its generation.
+
+A separate `simple_build_runner` attempt failed on ``no field `index` `` in
+`src/app/compiler_entrypoint/inventory_events.spl`. That is a different defect, already fixed by
+`6c791d0b176`.
 
 - Raised at `src/compiler/80.driver/driver_build/native_entry_closure_owner.spl:173-176`, when the
   inventory generation named by the closure request cannot be read back or does not match.
@@ -18,7 +26,8 @@ A local `simple_test_runner` build on 2026-12-21 failed this way after 2 h 46 mi
 ## Cause
 
 The closure request binds one inventory digest for the whole build, and every file worker reads
-`build/scv/source-inventory/generations/<digest>.inventory` again. Each inventory publish
+`build/scv/source-inventory/generations/<digest>.inventory` again, from the checkout's shared store
+(`compile_source_inventory_snapshot_cache_root_v1`). Each inventory publish
 (`compile_source_inventory.spl:868-872`) also sweeps that directory:
 
 | Sweep | Deletes |
@@ -44,9 +53,9 @@ Interpreted, using the functions in `compile_source_inventory.spl`:
 ## Confirmed and inferred
 
 - **Confirmed:** the raise site, both sweeps, and the reproduction above.
-- **Inferred:** that this caused the 2026-12-21 failure. Its request and generation were gone before
+- **Inferred:** that this caused the 2026-12-21 failures. Their requests and generations were gone before
   they could be inspected, and the same error also covers a digest or generation mismatch.
-  Consistent with a mid-build change: earlier workers of that build got past this check, and other
+  Consistent with a mid-build change: earlier workers of the test-runner build got past this check, and other
   builds were publishing to the same `build/scv`.
 
 ## Options (owner decision)

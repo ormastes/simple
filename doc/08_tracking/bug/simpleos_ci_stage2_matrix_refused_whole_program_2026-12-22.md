@@ -39,8 +39,8 @@ The variable cannot take effect in those rows anyway: they start from `env -i`, 
 
 `test/01_unit/scripts/bootstrap_phase_c_small_host_single_unit_test.shs:150` lists this variable among
 the settings that must not select the single-unit route, so the predicate should stay as it is. That
-test is itself red on this tree (rc=2) and stops at line 110, before that case: it still expects the
-phased fallback (`fixture_file_workers=0`), which is now a refusal. Narrow where the variable applies
+test is itself red and never reaches that case, see
+`phase_c_small_host_test_expects_removed_phased_fallback_2026-12-22`. Narrow where the variable applies
 instead:
 
 1. In `bootstrap-phase-verification.shs`, unset it for the Stage 2 matrix. Narrowest: Stage 2
@@ -51,3 +51,6 @@ instead:
 Either needs one CI run to prove it, because the matrix would then start real one-worker builds instead
 of being refused. `platform-wide-rc.yml` should also upload the bootstrap logs on failure, as
 `simpleos-build.yml` does.
+
+Related one-worker records: `phase2_windows_one_thread_plan_cannot_run_file_obj_2026-12-16` and
+`phase2_one_thread_mir_admission_frontend_share_2026-12-15`.
