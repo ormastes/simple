@@ -1023,7 +1023,9 @@ int64_t rt_term_enable_ansi(void) {
 
 /* Argument gate shared by both spawn entry points. */
 static bool rt_legacy_spawn_args_ok(const char* cmd, const char** args, int64_t arg_count) {
-    return cmd && *cmd && arg_count >= 0 && (arg_count == 0 || args);
+    if (!cmd || !*cmd || arg_count < 0 || arg_count > 32768 || (arg_count > 0 && !args)) return false;
+    for (int64_t i = 0; i < arg_count; i++) if (!args[i]) return false;
+    return true;
 }
 
 int64_t rt_process_spawn_async(const char* cmd, const char** args, int64_t arg_count) {
@@ -1031,8 +1033,6 @@ int64_t rt_process_spawn_async(const char* cmd, const char** args, int64_t arg_c
 #if defined(_WIN32)
     return rt_process_spawn_async_owned_windows(cmd, args, arg_count);
 #else
-    if (arg_count > 32768) return -1;
-    for (int64_t i = 0; i < arg_count; i++) if (!args[i]) return -1;
     /* argv is built BEFORE fork: a multithreaded parent may hold the
      * allocator lock, so the child must not calloc (it used to). */
     char** argv = spawn_argv_build(cmd, args, arg_count);
