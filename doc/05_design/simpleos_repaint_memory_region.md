@@ -1,90 +1,98 @@
 # SimpleOS: give back the memory of a repaint
 
-Status: design only. Nothing here is built.
+Status: written, off by default, NOT yet built or run. Only the C syntax was checked.
 Problem: `doc/08_tracking/bug/simpleos_desktop_repaint_heap_growth_2026-12-23.md`
 
 ## Goal
 
 After warm-up, 300 repaints leave the live heap where it was. No object that is
-still in use is released.
+still in use is released, so every frame stays byte-identical.
 
-## What exists
+## This is a stopgap
 
-- `simpleos_reclaim_heap.h` frees single blocks. Its header states that it never
-  rewinds a frame, because objects of a frame can be kept.
-- The compiler inserts no releases in this kernel. The hosted runtime has a scope
-  for temporary arrays (`rt_transient_array_scope_begin/end`); on x86_64 SimpleOS
-  those are empty functions.
+The proper repair is in the compiler: it must release texts, structs and arrays
+when their owner goes away. The owner of the project decided for a
+reference-counted memory model. This collector does not replace that decision and
+must go once the compiler releases these objects. It exists because the lost
+memory comes from 4,823 call chains, so releasing by hand is not possible, and a
+rewind at the end of a frame would free cached objects.
+
+Nothing existing could be reused. `src/lib/*/gc.spl` manages only objects made in
+its own heap. The hosted `rt_transient_array_scope` needs a type registry that raw
+kernel structs lack. The kernel's `rt_gc_*` functions are empty.
 
 ## Design
 
-A repaint runs inside a region. Every block allocated while the region is open
-carries the region's number. At the end, blocks that something outside the region
-can still reach are kept; the others are freed.
+`arch/common/simpleos_heap_collect.h` marks and frees; it never moves a block.
+`arch/x86_64/boot/heap_collect_kernel.h` supplies roots, moment and report.
 
-1. `begin`: the heap stores a new region number in each block it hands out. The
-   block header has room in `free_next`, which a live block does not use.
-2. The repaint runs.
-3. `end`: mark, then free.
-   - Roots: module variables, and the shell object that owns the desktop state.
-   - Follow pointers from the roots. Blocks older than the region must be
-     followed too, since an old list may point to a new object.
-   - A value counts as a pointer only if it is the exact start of a live block.
-     A number that looks like one keeps a block too long, which is safe.
-   - Free every block of this region that was not marked.
+- Everything live when the desktop loop starts is pinned: kept and scanned for good.
+- The desktop loop calls the tick between two events. No repaint is on the stack.
+- A collection runs when the live heap grew by 32 MB and no input came for 250 ms,
+  or at once when less than a quarter of the heap plus 32 MB is free.
+- Interrupts are masked during a collection.
+- A damaged block header or an unusable root frees nothing and is reported.
 
-`end` is called from one place, the desktop main loop, between two events. There
-no repaint code is on the stack, so the stack needs no scan apart from the main
-loop's own variables, which are passed as roots.
+| `SIMPLEOS_HEAP_COLLECT` | |
+|---|---|
+| 0 (default) | no collector in the kernel |
+| 1 | collect as above |
+| 2 | the same; dead blocks are filled with 0xDB and held until the next collection, which counts blocks written to or reached again |
+| 3 | mode 2, and a collection after every event that changed the heap |
 
-### Why not a plain rewind
+### Roots
 
-Caches keep objects from inside a repaint: glyph atlas, font metrics, window
-content, glass material, the retained scratch surface. A rewind would free them.
+| Memory | Covered by |
+|---|---|
+| Module variables, C globals, caches | `__data_start` to `__bss_end`, without the heap and the two side tables |
+| Boot stacks of other processors, interrupt stack, system call stack, ring 3 resume buffer | same range, all in `.bss` |
+| Linker-script heap (16 MB) | `__heap_start` to `__heap_end` |
+| Current stack | stack pointer to `_stack_top` |
+| Saved registers | rbx, rbp, r12 to r15 |
+| Device memory whose address only a device knows | pinned in `nvme_alloc_aligned`, `rt_dma_alloc`, `rt_alloc_page_aligned` |
 
-### Cost
+It refuses to run when another processor was started, when the stack is unknown,
+or when the struct registry was used (it holds every struct's address for good).
 
-Marking touches every live object. Live data is dominated by a few pixel and font
-buffers without pointers inside; packed arrays are skipped by their type. If the
-time is too high, run `end` every n-th repaint or when free memory is low, not
-after every frame.
+### Forms of an address
 
-## Rules
+Recognised at every aligned 8-byte word, for any address inside a block or one
+past its end: raw; with tag bits 0 to 2; times 8 (tagged integer); tagged, then
+times 8. A number that looks like an address keeps a block too long, which is safe.
 
-- Memory that hardware uses, such as NVMe queues, must be a root or be allocated
-  outside a region. Only the driver knows those addresses.
-- Raw addresses kept in plain integers are found by the exact-start check only
-  when they point to the start of a block. `rt_dma_alloc` returns an aligned
-  address inside its block, so it must register the block.
-- Interrupt handlers must not allocate while `end` runs.
-- If marking meets a block it cannot read, `end` frees nothing and logs it.
+Not recognised, with the reason it does not occur across a collection:
 
-## Tests, written first
+| Form | Where | Why it is safe |
+|---|---|---|
+| Page number (address >> 12) | virtio queue register | buffer is pinned |
+| Address in the upper 32 bits | `rt_gui_draw_text` | not linked into this kernel; an argument only |
+| Two 32-bit halves | virtio descriptors | halves are adjacent and form the 8-byte address |
+| Hash of an address | text literal cache | the full address is stored beside it |
+| Unaligned or XORed | none found | - |
 
-On the Linux host, with the production boot runtime:
+Pages of the physical page allocator are not scanned. In this kernel they hold
+page tables and device rings. This was found by reading the callers, not by a test.
 
-1. An object made in a region and dropped is freed.
-2. An object made in a region and stored in an older array, dictionary, structure
-   or module variable survives, with its contents.
-3. The same through two levels, and through an enum payload and a closure.
-4. An array that grew in the region: the new storage survives, the old is freed.
-5. A number equal to a block address keeps the block; nothing breaks.
-6. An aligned DMA buffer inside its block survives.
-7. Region in region: `begin` twice is refused, not nested.
-8. Freed blocks are overwritten with a pattern in the test build, so a wrong
-   release shows as damaged data.
+## Cost
 
-With the desktop's repaint code on the host:
+Marking touches every live byte that is not skipped. The boot C files are compiled
+without optimisation, so the scan loop is written in assembler. Time per
+collection has not been measured. Above about 8 ms it must run only when idle.
 
-9. 300 repaints with drag, theme switches and maximize: live bytes after repaint
-   300 equal those after warm-up, and all frames are byte-identical to a run
-   without regions.
-10. Every expected window is present in each checked frame.
+## Tests
 
-## Open questions
+`src/runtime/test/simpleos_heap_collect_selfcheck.c`, run by
+`scripts/check/check-simpleos-reclaim-heap.shs`: each address form; survivors
+reached through older blocks; a pinned device buffer; grown array storage; a
+deliberately hidden (XORed) pointer that the pattern mode must report; refusals; a
+random object graph against a model.
 
-- Which variables of the main loop are roots? The compiler gives no list.
-- Do module variables lie in one address range in the kernel image? If not, the
-  linker script must collect them.
-- Does any code store a pointer in a changed form, for example shifted? Then the
-  exact-start check misses it, and a region must not be used until it is fixed.
+Still to do, with the desktop kernel as a host process: 300 drag repaints, 20 theme
+switches and 20 F11 pairs in modes 2 and 3, every frame byte-identical to mode 0;
+the live heap after each collection; time per collection at 1440x900 and 3840x2160.
+
+## Open
+
+- The peak: F11 and theme switches allocate large pixel buffers before the old ones
+  can be freed. Reusing those buffers is a separate step.
+- Port to the separate simple-os repository.

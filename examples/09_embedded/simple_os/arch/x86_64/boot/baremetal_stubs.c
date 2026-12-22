@@ -2,6 +2,14 @@
 #include "../../common/boot/freestanding_bool_abi.h"
 #include <stddef.h>
 #include "../../common/simpleos_reclaim_heap.h"
+/* Settings of one kernel build. Its build script writes the file into a folder
+ * of its own and names that in C_INCLUDE_PATH; other kernels have none. */
+#if __has_include(<simpleos_kernel_config.h>)
+#include <simpleos_kernel_config.h>
+#endif
+#ifndef SIMPLEOS_HEAP_COLLECT
+#define SIMPLEOS_HEAP_COLLECT 0
+#endif
 
 #include "embedded_ssh_host_rsa.h"
 #include "embedded_ssh_host_rsa_crt.h"
@@ -752,6 +760,10 @@ void *malloc(size_t sz);
 
 void *realloc(void *p, size_t sz);
 
+#if SIMPLEOS_HEAP_COLLECT
+static void heap_collect_pin(void *payload);
+#endif
+
 /* Array storage has a unique allocation owner. Preserve the stable header and
  * release replaced auxiliary storage; retained RuntimeValue objects are not
  * reclaimed implicitly. The allocator metadata owns the actual old extent. */
@@ -920,6 +932,10 @@ void rt_baremetal_heap_report(int64_t revision)
 
 void free(void *p)
 {
+#if SIMPLEOS_HEAP_COLLECT >= 2
+    if (p && ((SimpleosHeapBlock *)p - 1)->free_previous == (SimpleosHeapBlock *)(uintptr_t)3)
+        serial_puts("[heap] FAULT: free of a block the collector judged dead\r\n");
+#endif
     heap_live -= heap_span(p);
     simpleos_reclaim_free(&_heap_state, p);
 }
@@ -2162,6 +2178,9 @@ static void *nvme_alloc_aligned(size_t size, size_t alignment)
     size_t total = size + alignment + sizeof(nvme_aligned_alloc_header_t);
     void *raw = malloc(total);
     if (!raw) return (void *)0;
+#if SIMPLEOS_HEAP_COLLECT
+    heap_collect_pin(raw); /* the device may be the only one that knows it */
+#endif
     /* Align the pointer within the allocated region */
     uintptr_t addr = (uintptr_t)raw + sizeof(nvme_aligned_alloc_header_t);
     uintptr_t aligned = (addr + alignment - 1) & ~(alignment - 1);
@@ -15521,6 +15540,9 @@ RuntimeValue rt_alloc_page_aligned(RuntimeValue size)
     uint64_t rounded = (size64 + 4095ULL) & ~4095ULL;
     void *raw = malloc((size_t)(rounded + 4095ULL));
     if (!raw) return 0;
+#if SIMPLEOS_HEAP_COLLECT
+    heap_collect_pin(raw); /* the device may be the only one that knows it */
+#endif
     uintptr_t aligned = ((uintptr_t)raw + 4095ULL) & ~(uintptr_t)4095ULL;
     __builtin_memset((void *)aligned, 0, (size_t)rounded);
     return (RuntimeValue)(uint64_t)aligned;
@@ -18454,6 +18476,9 @@ __attribute__((weak)) RuntimeValue rt_dma_alloc(RuntimeValue size, RuntimeValue 
     if (alignment < 4096) alignment = 4096;
     void *raw = malloc((size_t)(requested + alignment));
     if (!raw) return 0;
+#if SIMPLEOS_HEAP_COLLECT
+    heap_collect_pin(raw); /* the device may be the only one that knows it */
+#endif
     uintptr_t base = (uintptr_t)raw;
     uintptr_t aligned = (base + (uintptr_t)(alignment - 1)) & ~(uintptr_t)(alignment - 1);
     return (RuntimeValue)aligned;
@@ -19889,3 +19914,11 @@ int64_t simpleos_x86_64_port_in_v1(int64_t width, int64_t port)
     if (width == 2) { uint16_t v; __asm__ volatile("inw %1, %0" : "=a"(v) : "Nd"(p)); return v; }
     uint32_t v; __asm__ volatile("inl %1, %0" : "=a"(v) : "Nd"(p)); return v;
 }
+
+#if SIMPLEOS_HEAP_COLLECT
+#include "heap_collect_kernel.h"
+static void heap_collect_pin(void *payload) { simpleos_collect_pin(&_heap_state, payload); }
+#else
+void rt_baremetal_heap_collect_arm(void) {}
+void rt_baremetal_heap_collect_tick(int64_t waiting) { (void)waiting; }
+#endif

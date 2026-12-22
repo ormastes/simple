@@ -47,5 +47,9 @@ These ten are 42 % of the loss, the first 34 functions 74 %.
 
 ## Repair
 
-Design: `doc/05_design/simpleos_repaint_memory_region.md`, a memory region per
-repaint. Not built yet.
+Stopgap: a collector that frees unreachable blocks between two events, off by
+default (`SIMPLEOS_HEAP_COLLECT`). Written, not yet built or run. Design:
+`doc/05_design/simpleos_repaint_memory_region.md`.
+
+Proper repair: the compiler releases texts, structs and arrays by ownership. The
+record stays open until then.
