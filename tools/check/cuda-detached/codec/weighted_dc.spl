@@ -1,0 +1,182 @@
+# Native Simple hardware pilot for preweighted ProRes DC samples.
+use std.nogc_sync_mut.ptr.raw.{raw_alloc, raw_free, raw_write_i64, rt_ptr_write_u8, rt_ptr_read_u8}
+extern fn rt_gpu_provider_loaded(backend: i64) -> i64
+extern fn rt_gpu_provider_identity(backend: i64) -> i64
+extern fn rt_gpu_provider_generation(backend: i64) -> i64
+extern fn rt_cuda_provider_mapping_retain_v1(identity: i64, generation: i64) -> i64
+extern fn rt_cuda_provider_mapping_release_v1(mapping: i64, identity: i64, generation: i64) -> i64
+extern fn rt_cuda_provider_mapping_selected_identity_v1(mapping: i64, identity: i64, generation: i64) -> i64
+extern fn rt_cuda_provider_context_create_detached_v1(mapping: i64, identity: i64, generation: i64) -> i64
+extern fn rt_cuda_provider_context_destroy_detached_v1(mapping: i64, identity: i64, generation: i64, ctx: i64) -> i64
+extern fn rt_cuda_provider_context_scope_enter_v1(mapping: i64, identity: i64, generation: i64, ctx: i64) -> i64
+extern fn rt_cuda_provider_context_scope_leave_v1(mapping: i64, identity: i64, generation: i64, scope: i64) -> i64
+extern fn rt_cuda_module_load_data_bytes(ptx: i64, length: i64) -> i64
+extern fn rt_cuda_launch_kernel_name(module: i64, name: i64, name_len: i64, gx: i64, gy: i64, gz: i64, bx: i64, by: i64, bz: i64, args: i64) -> i64
+extern fn rt_cuda_sync() -> i64
+extern fn rt_cuda_mem_alloc(size: i64) -> i64
+extern fn rt_cuda_memcpy_htod(dst: i64, src: i64, size: i64) -> i64
+extern fn rt_cuda_memcpy_dtoh(dst: i64, src: i64, size: i64) -> i64
+val WEIGHTED_DC_PTX = """
+.version 6.0
+.target sm_52
+.address_size 64
+.visible .entry prores_dc(.param .u64 addr, .param .u32 count) {
+.reg .pred p;
+.reg .b32 x,n,lane,g,b,t;
+.reg .b64 base,off;
+mov.u32 g,%ctaid.x;
+mov.u32 b,%ntid.x;
+mov.u32 t,%tid.x;
+mad.lo.u32 lane,g,b,t;
+ld.param.u32 n,[count];
+setp.ge.u32 p,lane,n;
+@p bra done;
+ld.param.u64 base,[addr];
+mul.wide.u32 off,lane,2;
+add.u64 base,base,off;
+ld.global.s16 x,[base];
+add.s32 x,x,1;
+shr.s32 x,x,1;
+add.s32 x,x,8;
+shr.s32 x,x,4;
+add.s32 x,x,512;
+max.s32 x,x,4;
+min.s32 x,x,1019;
+st.global.u16 [base],x;
+done:
+ret;
+}
+"""
+
+# Process-scoped owner. A nonzero terminal status ends this process. Never
+# issue a second destroy after a provider call with an uncertain disposition.
+class PilotOwner:
+    identity: i64
+    generation: i64
+    mapping: i64
+    context: i64
+    scope: i64
+
+    fn held(stage: text, status: i64) -> i32:
+        print "CUDA_DC_HELD stage={stage} status={status} mapping={self.mapping} generation={self.generation} context={self.context} scope={self.scope}"
+        2
+
+    me retire() -> i32:
+        if self.scope > 0:
+            val left = rt_cuda_provider_context_scope_leave_v1(self.mapping, self.identity, self.generation, self.scope)
+            if left != 0:
+                return self.held("leave", left)
+            self.scope = 0
+        if self.context > 0:
+            val destroyed = rt_cuda_provider_context_destroy_detached_v1(self.mapping, self.identity, self.generation, self.context)
+            if destroyed != 0:
+                return self.held("destroy", destroyed)
+            self.context = 0
+        val released = rt_cuda_provider_mapping_release_v1(self.mapping, self.identity, self.generation)
+        if released != 0:
+            return self.held("release", released)
+        self.mapping = 0
+        0
+
+    me rejected(stage: text, status: i64) -> i32:
+        val retired = self.retire()
+        if retired != 0:
+            return retired
+        print "CUDA_DC_REJECTED stage={stage} status={status}"
+        1
+
+fn retained_text_bytes(value: text) -> i64:
+    val bytes = value.bytes()
+    val ptr = raw_alloc(bytes.len() + 1)
+    if ptr != 0:
+        for i in 0..bytes.len():
+            rt_ptr_write_u8(ptr, i, bytes[i] as i64)
+        rt_ptr_write_u8(ptr, bytes.len(), 0)
+    ptr
+
+fn main() -> i32:
+    if rt_gpu_provider_loaded(1) != 1:
+        return 1
+    val identity = rt_gpu_provider_identity(1)
+    val generation = rt_gpu_provider_generation(1)
+    val mapping = rt_cuda_provider_mapping_retain_v1(identity, generation)
+    if mapping <= 0:
+        return 1
+    var owner = PilotOwner(identity: identity, generation: generation, mapping: mapping, context: 0, scope: 0)
+    val device = rt_cuda_provider_mapping_selected_identity_v1(mapping, identity, generation)
+    if device <= 0:
+        return owner.rejected("device", device)
+    val context = rt_cuda_provider_context_create_detached_v1(mapping, identity, generation)
+    if context == -8:
+        return owner.held("create", context)
+    if context <= 0:
+        return owner.rejected("create", context)
+    owner.context = context
+    val scope = rt_cuda_provider_context_scope_enter_v1(mapping, identity, generation, owner.context)
+    if scope == -8:
+        return owner.held("enter", scope)
+    if scope <= 0:
+        return owner.rejected("enter", scope)
+    owner.scope = scope
+    val ptx = retained_text_bytes(WEIGHTED_DC_PTX)
+    val name = retained_text_bytes("prores_dc")
+    val count: i64 = 65537
+    val size = count * 2
+    val host = raw_alloc(size)
+    val args = raw_alloc(32)
+    if ptx == 0 or name == 0 or host == 0 or args == 0:
+        return owner.rejected("staging", -1)
+    val module = rt_cuda_module_load_data_bytes(ptx, WEIGHTED_DC_PTX.len())
+    if module <= 0:
+        return owner.rejected("module", module)
+    val buffer = rt_cuda_mem_alloc(size)
+    if buffer <= 0:
+        return owner.rejected("allocation", buffer)
+    for i in 0..count:
+        val weighted = (i % 65536) - 32768
+        rt_ptr_write_u8(host, i*2, weighted & 255)
+        rt_ptr_write_u8(host, i*2+1, (weighted >> 8) & 255)
+    val uploaded = rt_cuda_memcpy_htod(buffer, host, size)
+    if uploaded != 0:
+        return owner.held("upload", uploaded)
+    raw_write_i64(args, 0, buffer)
+    raw_write_i64(args, 8, count)
+    raw_write_i64(args, 16, args)
+    raw_write_i64(args, 24, args + 8)
+    val launched = rt_cuda_launch_kernel_name(module, name, 9, (count+127)/128, 1, 1, 128, 1, 1, args+16)
+    if launched != 0:
+        return owner.held("launch", launched)
+    val completed = rt_cuda_sync()
+    if completed != 0:
+        return owner.held("sync", completed)
+    val readback = rt_cuda_memcpy_dtoh(host, buffer, size)
+    if readback != 0:
+        return owner.held("readback", readback)
+    var matches = true
+    for i in 0..count:
+        val weighted = (i % 65536) - 32768
+        val scaled = 512 + ((weighted + 17) >> 5)
+        val expected = if scaled < 4: 4 else: if scaled > 1019: 1019 else: scaled
+        val actual = rt_ptr_read_u8(host, i*2) + 256 * rt_ptr_read_u8(host, i*2+1)
+        if actual != expected:
+            matches = false
+    # Independent FFmpeg sample expectations from check_dc_only_vectors.py.
+    val ffmpeg_weighted: [i64] = [-4096, 15, -465, 528, -25600, 25500]
+    val ffmpeg_pixels: [i64] = [384, 513, 498, 529, 4, 1019]
+    for i in 0..ffmpeg_weighted.len():
+        val offset = (ffmpeg_weighted[i] + 32768) * 2
+        val actual = rt_ptr_read_u8(host, offset) + 256 * rt_ptr_read_u8(host, offset + 1)
+        if actual != ffmpeg_pixels[i]:
+            matches = false
+    val retired = owner.retire()
+    if retired != 0:
+        return retired
+    raw_free(host, size)
+    raw_free(args, 32)
+    raw_free(name, 10)
+    raw_free(ptx, WEIGHTED_DC_PTX.len() + 1)
+    if not matches:
+        print "CUDA_DC_MISMATCH"
+        return 3
+    print "CUDA_DC_MATCH device={device} generation={generation} samples={count} uploaded={size} readback={size}"
+    0
