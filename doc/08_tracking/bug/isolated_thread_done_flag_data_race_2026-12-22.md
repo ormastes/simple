@@ -40,7 +40,7 @@ The same run also reports a race in the selfcheck's own `slow_entry`, which poll
 | `refs` | both | atomic (already) |
 | all others | spawner, before the handle is published | handle-table lock |
 
-## Join against free (`9d553ac8fb404ebc5d8905720203844baba7eec8`)
+## Join against free (`78f5d301cae79fa8a2fa4d2eeeac912805872de0`)
 
 The first fix let a join that lost the swap return at once. `thread_join_by_id` then
 frees the handle, and the winning join read `result` from freed memory. Now every

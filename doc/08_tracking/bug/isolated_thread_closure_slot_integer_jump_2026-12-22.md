@@ -56,7 +56,7 @@ The 52nd case (a record while no descriptor is free) was added after the "before
 Cost, one run on a loaded host: spawn plus join of a heap record went from 24 to 37 us.
 Bare code addresses and registered closures do not reach the new probe.
 
-**Cheaper record probe (`9d553ac8fb404ebc5d8905720203844baba7eec8`).** Whether a record is readable is now one
+**Cheaper record probe (`78f5d301cae79fa8a2fa4d2eeeac912805872de0`).** Whether a record is readable is now one
 `process_vm_readv` on the own process; `/proc/self/maps` is the fallback when a seccomp
 filter forbids it, and decides whether an address is executable. Pages it found executable
 are remembered while they stay readable. Spawn from a record, best of 200, in us:

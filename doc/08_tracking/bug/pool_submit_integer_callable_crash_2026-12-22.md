@@ -1,6 +1,6 @@
 # An integer submitted as a pool callable crashes the process
 
-Status: both C pool owners fixed, verification pending; Rust not checked (P3). Linux aarch64, 2026-12-22.
+Status: both C pool owners fixed, verification pending; no separate Rust pool (P3). Linux aarch64, 2026-12-22.
 
 `rt_pool_state_try_submit_i64_v1(pool, 1000003 << 3, 1)` died of a signal.
 `rt_pool_resolve_scalar_callable_v1` read the decoded payload as an `[entry, marker]`
@@ -8,7 +8,9 @@ record without asking whether it is mapped, and `rt_pool_submit` did the same wi
 legacy record. A correct typed Simple program cannot reach this; it needs a wrong value
 passed to the raw extern. Same class as [isolated_thread_closure_slot_integer_jump_2026-12-22](isolated_thread_closure_slot_integer_jump_2026-12-22.md).
 
-## Fix (`35e1913958dd121f4d81dc41331dbcf134b48140`)
+The Rust runtime links `runtime_pool.c`, so it gets the same fix.
+
+## Fix (`828e065a3401790d10ef5ed08a0b41a83ccb2b19`)
 
 The check written for thread spawn is now `spl_native_callable_shape` in
 `src/runtime/rt_native_code_probe_private.h`. Thread spawn and every submit entry
@@ -28,7 +30,7 @@ the thread row apply here too: the BSDs, and Linux without `/proc/self/maps`, ca
 | after, repeated | 200 of 200 runs | 200 of 200 runs |
 
 Cost, best of 20 on a loaded host: 5.0 us for a heap record before, 5.2 us with the
-cheaper probe of `9d553ac8fb404ebc5d8905720203844baba7eec8` (25.3 us without it).
+cheaper probe of `78f5d301cae79fa8a2fa4d2eeeac912805872de0` (25.3 us without it).
 
 ## What callers do with a refused spawn or submit
 
@@ -36,6 +38,15 @@ Fixed, because the error was lost: `async_wrapper.spl` (the future never complet
 `thread_join_by_id` (answered 0, like a result), `elf_par.spl` (joined handle 0; now links
 serially), and the TUI, Tauri, Electron and web UI servers (ran on without a reader or
 dropped the connection silently).
+
+Already handled before this change: `group_native_thread_capability.spl` (fails the pair),
+`http_server/server.spl` (serves inline), `async_host/runtime.spl` (the task fails with a
+JoinError), `thread_pool.spl` (panics), `multicore_green.spl` (runs inline),
+`thread_pool_state.spl` (status -3) and `host_io.spl` (counts fewer threads).
+
+Still losing it, in the seed's Rust-tree std (`src/compiler_rust/lib/std/src`):
+`infra/parallel.spl` waits on a channel nobody fills, `spec/property/runner.spl` and
+`tooling/testing/parallel.spl` take the nil of the failed join as a result.
 
 Still losing it, in frozen sources: `src/app/office/sheets/calc_session_host.spl` and
 `calc_access_session_host.spl` (no keyboard input, no message) and
