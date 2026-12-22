@@ -35,6 +35,7 @@ use std.database.sql.types.{DbValue, DbError}
 # digest. `hmac_sha256_bytes` is the only definition of its name in the tree.
 # See doc/08_tracking/bug/hmac_sha256_name_collision_wrong_digest_2026-08-18.md
 use std.common.crypto.hmac.{hmac_sha256_bytes}
+use std.common.crypto.constant_time.{constant_time_compare}
 use std.common.crypto.types.{crypto_text_to_bytes as text_to_bytes}
 
 # ============================================================================
@@ -73,7 +74,7 @@ impl SessionStore:
                 "expires_at INTEGER NOT NULL, " +
                 "version INTEGER DEFAULT 1" +
                 ")"
-            val result = (self.db ?? Database.memory_unsafe()).exec(sql, [])
+            val result = self.db!.exec(sql, [])
             match result:
                 Ok(_): return Ok(())
                 Err(_e): return Err("Failed to create sessions table")
@@ -110,7 +111,7 @@ impl SessionStore:
                 DbValue.Integer(value: expires),
                 DbValue.Integer(value: 1)
             ]
-            val result = (self.db ?? Database.memory_unsafe()).exec(sql, params)
+            val result = self.db!.exec(sql, params)
             match result:
                 Ok(_): return Ok(sid)
                 Err(_e): return Err("Failed to create session")
@@ -150,7 +151,7 @@ impl SessionStore:
                 DbValue.Text(value: session_id),
                 DbValue.Integer(value: now)
             ]
-            val result = (self.db ?? Database.memory_unsafe()).query(sql, params)
+            val result = self.db!.query(sql, params)
             match result:
                 Ok(rows):
                     if rows.len() == 0:
@@ -205,7 +206,7 @@ impl SessionStore:
                         DbValue.Text(value: serialized),
                         DbValue.Text(value: session_id)
                     ]
-                    val result = (self.db ?? Database.memory_unsafe()).exec(sql, params)
+                    val result = self.db!.exec(sql, params)
                     match result:
                         Ok(_): return Ok(())
                         Err(_e): return Err("Failed to update session")
@@ -235,7 +236,7 @@ impl SessionStore:
         if self.backend_kind == "sqlite":
             val sql = "DELETE FROM sessions WHERE session_id = ?"
             val params: [DbValue] = [DbValue.Text(value: session_id)]
-            val result = (self.db ?? Database.memory_unsafe()).exec(sql, params)
+            val result = self.db!.exec(sql, params)
             match result:
                 Ok(_): return Ok(())
                 Err(_e): return Err("Failed to destroy session")
@@ -259,7 +260,7 @@ impl SessionStore:
         if self.backend_kind == "sqlite":
             val sql = "DELETE FROM sessions WHERE expires_at <= ?"
             val params: [DbValue] = [DbValue.Integer(value: now)]
-            val result = (self.db ?? Database.memory_unsafe()).exec(sql, params)
+            val result = self.db!.exec(sql, params)
             match result:
                 Ok(count): return Ok(count)
                 Err(_e): return Err("Failed to gc sessions")
@@ -293,7 +294,7 @@ impl SessionStore:
                 DbValue.Integer(value: expires),
                 DbValue.Text(value: session_id)
             ]
-            val result = (self.db ?? Database.memory_unsafe()).exec(sql, params)
+            val result = self.db!.exec(sql, params)
             match result:
                 Ok(_): return Ok(())
                 Err(_e): return Err("Failed to touch session")
@@ -465,7 +466,7 @@ impl SessionStore:
         if self.backend_kind == "sqlite":
             val sql = "SELECT version FROM sessions WHERE session_id = ? LIMIT 1"
             val params: [DbValue] = [DbValue.Text(value: session_id)]
-            val result = (self.db ?? Database.memory_unsafe()).query(sql, params)
+            val result = self.db!.query(sql, params)
             match result:
                 Ok(rows):
                     if rows.len() == 0:
@@ -502,12 +503,12 @@ impl SessionStore:
         if self.backend_kind == "sqlite":
             val sql = "UPDATE sessions SET version = version + 1 WHERE session_id = ?"
             val params: [DbValue] = [DbValue.Text(value: session_id)]
-            val result = (self.db ?? Database.memory_unsafe()).exec(sql, params)
+            val result = self.db!.exec(sql, params)
             match result:
                 Ok(_):
                     val q = "SELECT version FROM sessions WHERE session_id = ? LIMIT 1"
                     val qp: [DbValue] = [DbValue.Text(value: session_id)]
-                    val qr = (self.db ?? Database.memory_unsafe()).query(q, qp)
+                    val qr = self.db!.query(q, qp)
                     match qr:
                         Ok(rows):
                             if rows.len() > 0:
@@ -606,7 +607,7 @@ impl SignedCookieSession:
         val sig_part = cookie_value[dot_pos + 1:]
 
         val expected_sig = compute_signature(data_part, secret)
-        if sig_part != expected_sig:
+        if secret == "" or not constant_time_compare(sig_part, expected_sig):
             return nil
 
         Some(deserialize_session_data(data_part))

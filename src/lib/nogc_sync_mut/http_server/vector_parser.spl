@@ -12,6 +12,7 @@ use std.nogc_sync_mut.io.tcp_read_span.{
 use std.nogc_sync_mut.http_server.types.{HttpRequest, http_method_from_text}
 use std.nogc_sync_mut.http_server.parser.{
     parse_request_line, request_line_without_terminator, headers_decision,
+    sync_header_field_line_decision,
     request_host_error, request_body_decode, request_content_type, RUNTIME_READ_LINE_CAP
 }
 use std.nogc_sync_mut.http_server.request_parser.{
@@ -560,17 +561,6 @@ class _HttpVectorLinePayloadReadOwnedV1:
     complete: bool
     error: text
 
-fn _http_vector_trim_ows(s: text) -> text:
-    val n = s.byte_len()
-    if n == 0:
-        return s
-    val first = s.byte_at(0)
-    val last = s.byte_at(n - 1)
-    if first != 32 and first != 9 and first != 13 and first != 10 and
-            last != 32 and last != 9 and last != 13 and last != 10:
-        return s
-    s.trim()
-
 fn _http_vector_read_line_payload_owned_v1(reader: HttpVectorBufferedReaderV1,
         too_long_label: text, incomplete_error: text,
         invalid_encoding_error: text) -> _HttpVectorLinePayloadReadOwnedV1:
@@ -749,22 +739,13 @@ fn _http_vector_parse_request(reader: HttpVectorBufferedReaderV1,
         if payload.len() > max_header_line:
             return _http_vector_failure(out, "431 Header line too long: {payload.len()} bytes")
         if payload == "": break
-        if payload.starts_with(" ") or payload.starts_with("\t"):
-            return _http_vector_failure(out, "400 Obsolete folded header is not supported")
-        val header = _http_vector_trim_ows(payload)
-        if header == "":
-            return _http_vector_failure(out, "400 Malformed whitespace-only header line")
         header_count = header_count + 1
         if header_count > max_header_count:
             return _http_vector_failure(out, "431 Too many headers: {header_count}")
-        val colon = header.index_of(":")
-        if colon <= 0:
-            return _http_vector_failure(out, "400 Malformed header line")
-        val name = _http_vector_trim_ows(header.slice(0, colon))
-        val value = _http_vector_trim_ows(header.slice(colon + 1, header.byte_len()))
-        if name == "" or name.contains(" ") or name.contains("\t"):
-            return _http_vector_failure(out, "400 Invalid header name")
-        headers.push((name, value))
+        val field = sync_header_field_line_decision(payload)
+        if field.0 != "":
+            return _http_vector_failure(out, field.0)
+        headers.push((field.1, field.2))
 
     val decision = headers_decision(headers, max_body)
     if decision.0 != "": return _http_vector_failure(out, decision.0)
