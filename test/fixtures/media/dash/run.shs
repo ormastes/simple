@@ -1,0 +1,76 @@
+#!/bin/sh
+# Build the native client and origin, fetch both DASH renditions over loopback,
+# and compare the origin's own request log with the expected order.
+# SIMPLE_BIN  compiler to use (default bin/simple)
+# CC          clang (default clang)
+# OUT_DIR     keep binaries, logs and requests here instead of a temporary directory
+set -eu
+compiler=${SIMPLE_BIN:-bin/simple}
+cc=${CC:-clang}
+origin_pid=
+if [ -n "${OUT_DIR:-}" ]; then
+    out=$OUT_DIR
+    temporary=
+    mkdir -p "$out"
+else
+    out=$(mktemp -d)
+    temporary=$out
+fi
+cleanup() {
+    if [ -n "$origin_pid" ]; then
+        kill "$origin_pid" 2>/dev/null || :
+        wait "$origin_pid" 2>/dev/null || :
+    fi
+    if [ -n "$temporary" ]; then rm -rf "$temporary"; fi
+}
+trap cleanup EXIT
+trap 'exit 1' INT TERM
+
+"$cc" -O2 -fPIC -ffunction-sections -fdata-sections -DSIMPLE_CORE_HAS_OPENSSL=1 \
+    -c src/runtime/runtime_https_openssl_core.c -o "$out/tls.o"
+ssl=$("$cc" -print-file-name=libssl.so.3)
+crypto=$("$cc" -print-file-name=libcrypto.so.3)
+
+build() {
+    SIMPLE_LINK_OBJECTS="$out/tls.o:$ssl:$crypto" SIMPLE_NO_STUB_FALLBACK=1 SIMPLE_MCDC_MODE=off \
+        "$compiler" native-build --source "${1%/*}" --source src/lib --entry-closure \
+            --entry "$1" --output "$out/$2" >"$out/$2.build.log" 2>&1 || {
+        echo "native build of $1 failed" >&2
+        tail -n 20 "$out/$2.build.log" >&2
+        exit 1
+    }
+}
+build test/fixtures/media/static_origin/main.spl origin
+build test/fixtures/media/dash/verify_acquisition.spl client
+
+rm -rf "$out/www"
+mkdir -p "$out/www/test"
+for name in master.mpd low-init.mp4 low.m4s high-init.mp4 high.m4s; do
+    cp "test/fixtures/media/dash/$name" "$out/www/test/$name"
+done
+for name in master.mpd low-init.mp4 low.m4s master.mpd high-init.mp4 high.m4s; do
+    echo "/test/$name"
+done >"$out/expected.txt"
+
+rm -f "$out/port" "$out/requests.txt"
+"$out/origin" --root="$out/www" --log="$out/requests.txt" --portfile="$out/port" >"$out/origin.log" 2>&1 &
+origin_pid=$!
+tries=0
+until [ -s "$out/port" ]; do
+    tries=$((tries + 1))
+    if [ "$tries" -gt 30 ] || ! kill -0 "$origin_pid" 2>/dev/null; then
+        echo "origin did not start" >&2
+        cat "$out/origin.log" >&2
+        exit 1
+    fi
+    sleep 1
+done
+code=0
+timeout 60 "$out/client" "http://$(cat "$out/port")/test/master.mpd" || code=$?
+if [ "$code" -ne 0 ] || ! cmp -s "$out/expected.txt" "$out/requests.txt"; then
+    echo "DASH acquisition failed: client exit=$code; expected and observed requests:" >&2
+    diff "$out/expected.txt" "$out/requests.txt" >&2 || :
+    cat "$out/origin.log" >&2
+    exit 1
+fi
+echo "origin served $(wc -l <"$out/requests.txt" | tr -d ' ') requests in the expected order"

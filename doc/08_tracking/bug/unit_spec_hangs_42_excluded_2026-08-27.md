@@ -581,4 +581,29 @@ Binary: `<wave-r-base-seed>` (`b971462491a23d668f82529274bed61f1fa738cad10d7ef8b
 - `unicode_17_0_0_spec.spl` (1.11M-scalar loop) and `hwir_zca_target_trap_exhaustive_oracle_spec.spl` (262,144 × ~1,500-op HWIR evaluations) remain AST-interpreter throughput bound; `simple_web_renderer_spec.spl` (123 examples) and `browser_session_fetch_wasm_chain_spec.spl` (250 examples) were not re-run solo.
 - Status remains **`OPEN (P3)`** (`18/40` real specs remain non-passing `<60s` solo).
 
+---
+
+## Update 2026-12-22 (Wave S3, `linux_aarch64`, `FIX_SHA=f66b88c96e0f75d8047ca8760536f405e264a0c9`)
+
+Evidence: [wave_s3_web_renderer_p2_and_checksum_2026-12-22.md](../evidence/wave_s3_web_renderer_p2_and_checksum_2026-12-22.md).
+Binary: `<wave-s-base-seed>` (`b971462491a23d668f82529274bed61f1fa738cad10d7ef8bcfbb326270668d5`), `systemd-run --user --scope -q -p MemoryMax=4G env SIMPLE_LIB=src`.
+
+### Wave R3 P2 Cleanups Landed
+
+1. `src/lib/common/ui/theme_package_wire.spl`: removed unused `_theme_wire_hex_nibble_byte`; added O(1) `if encoded.byte_len() != n * 2: return Err(...)` guard in `_theme_wire_hex_encode`.
+2. `src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_core_{types,css_rules}.spl`: removed write-only dead fields `memo_names`/`memo_values`/`memo_count`; replaced `state.prop_index[prop_name] ?? -1` with explicit `if state.prop_index.has(prop_name): state.prop_index[prop_name] else: -1`.
+
+### Measured Spec Results
+
+- `test/01_unit/os/compositor/simple_web_window_renderer_spec.spl`: **`28 executed, 27 passed, 1 failed (rc=1)`**, **`69.39s`** (`Duration: 67655ms`, wrapper `MAXRSS=129920K`). Single failure: `keeps unchanged content identity stable and changes it on mutation` (`expected 2172276232888889231 to equal 2172276232893633702`).
+- Sibling unit specs (all **PASS**): `theme_package_wire_spec` (`17/17`, `55.71s`), `theme_wire_number_codepoint_bound_spec` (`6/6`, `0.95s`), `theme_package_wire_native_abi_probe_spec` (`2/2`, `3.58s`), `css_var_aetheric_theme_sheet_host_spec` (`2/2`, `4.28s`), `css_var_unresolved_fail_closed_spec` (`8/8`, `4.42s`), `css_box_shadow_and_supports_spec` (`22/22`, `1.94s`).
+
+### Root Cause of `first.checksum != second.checksum`
+
+**Not in frozen `src/os/` or `browser_engine/`.** Reproduced standalone via two consecutive `simple_web_layout_render_html_readback_engine2d_result("<html><body><b>same pixels</b></body></html>", 96, 48, "software")` calls (`591` differing pixels).
+- **Exact site:** `src/lib/nogc_sync_mut/text_layout/font_renderer.spl:2626-2639` (`FontRenderer._lcd_publish_cells`).
+- When `lcd_defer_cells = true` (`font_renderer.spl:4726`) on a cold `_glyph_raster_values` cache and fresh `FontRenderer`, `_stage_batch` (`font_renderer.spl:2719`) sets `self.staged_atlas_empty = true` because 0 cells were inserted before deferred resolution. After `_lcd_resolve_deferred_cells` inserts cells into `atlas_live`, `_lcd_publish_cells` never clears `self.staged_atlas_empty = false`. `Engine2D._draw_font_batch_staged` (`src/lib/gc_async_mut/gpu/engine2d/engine.spl:4251`) therefore passes an empty atlas, `_draw_font_batch_plan` rejects on `transparent-atlas` (`engine.spl:4355`), and `draw_ir_adv.spl:3388` falls back to bitmap glyphs. Render 2 hits module-level `_glyph_raster_values` (`font_renderer.spl:3161`), inserts cells before `_stage_batch`, and paints `FontRenderer` glyphs.
+- Not edited here because `src/lib/nogc_sync_mut/text_layout/font_renderer.spl` is outside Lane S3's owned files.
+- Status remains **`OPEN (P3)`** (`18/40` real specs remain non-passing `<60s` solo).
+
 

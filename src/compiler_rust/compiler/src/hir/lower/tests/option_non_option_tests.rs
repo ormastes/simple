@@ -942,3 +942,91 @@ fn presence_guard_narrows_a_tuple_payload() {
     let destructured = format!("{GUARD_PRELUDE}fn pick(t: (P?, i64)) -> i64:\n    val (a, b) = t\n    if a.?:\n        return a.kind\n    b\n");
     assert_eq!(local_shape(&destructured, "pick", "a"), "P", "tuple-destructured optional");
 }
+
+#[test]
+fn is_nil_rejected_in_dead_branch_and_live_calls_in_hir_and_interp_guard() {
+    let interp_guard_err = |source: &str| -> Option<String> {
+        let ast = simple_parser::Parser::new(source).parse().expect("parse");
+        crate::hir::lower::option_pattern_shape_diag::check_interpreter_option_shapes(&ast.items)
+    };
+    let diag = crate::hir::lower::error::IS_NIL_BUILTIN_DIAGNOSTIC;
+    let dead_cases = [
+        ("optional dead branch", "fn main() -> i64:\n    if false:\n        val x: i64? = nil\n        print x.is_nil()\n    0\n"),
+        ("nil literal dead branch", "fn main() -> i64:\n    if false:\n        print nil.is_nil()\n    0\n"),
+        ("i64 dead branch", "fn main() -> i64:\n    if false:\n        val x: i64 = 0\n        print x.is_nil()\n    0\n"),
+        ("any dead branch", "fn check(x: Any) -> bool:\n    if false:\n        return x.is_nil()\n    false\n"),
+        ("top-level dead branch with main", "if false:\n    val x: i64? = nil\n    print x.is_nil()\n\nfn main() -> i64:\n    0\n"),
+    ];
+    for (label, src) in dead_cases {
+        let interp_err = interp_guard_err(src).unwrap_or_else(|| panic!("{label}: expected interp guard error"));
+        assert!(interp_err.contains(diag), "{label}: interp guard missing diag: {interp_err}");
+        let hir_err = lower_err(src);
+        assert!(hir_err.contains(crate::hir::LOWERING_TYPE_ERROR_TAG), "{label}: HIR missing E1003: {hir_err}");
+        assert!(hir_err.contains(diag), "{label}: HIR missing diag: {hir_err}");
+    }
+    for (label, src) in [
+        ("untyped dead branch", "fn check(x) -> bool:\n    if false:\n        return x.is_nil()\n    false\n"),
+        ("top-level dead branch without main", "if false:\n    val x: i64? = nil\n    print x.is_nil()\n"),
+    ] {
+        let interp_err = interp_guard_err(src).unwrap_or_else(|| panic!("{label}: expected interp guard error"));
+        assert!(interp_err.contains(diag), "{label}: missing diag: {interp_err}");
+    }
+
+    let live_cases = [
+        ("i64", "fn check(x: i64) -> bool:\n    x.is_nil()\n"),
+        ("text", "fn check(x: text) -> bool:\n    x.is_nil()\n"),
+        ("array", "fn check(x: [i64]) -> bool:\n    x.is_nil()\n"),
+        ("optional", "fn check(x: i64?) -> bool:\n    x.is_nil()\n"),
+        ("struct without is_nil", "struct Pt:\n    x: i64\nfn check(p: Pt) -> bool:\n    p.is_nil()\n"),
+    ];
+    for (label, src) in live_cases {
+        let interp_err = interp_guard_err(src).unwrap_or_else(|| panic!("{label}: expected interp guard error"));
+        assert!(interp_err.contains(diag), "{label}: interp guard missing diag: {interp_err}");
+        let hir_err = lower_err(src);
+        assert!(hir_err.contains(crate::hir::LOWERING_TYPE_ERROR_TAG), "{label}: HIR missing E1003: {hir_err}");
+        assert!(hir_err.contains(diag), "{label}: HIR missing diag: {hir_err}");
+    }
+}
+
+#[test]
+fn user_defined_is_nil_method_is_preserved_in_hir_and_interp_guard() {
+    let interp_guard_err = |source: &str| -> Option<String> {
+        let ast = simple_parser::Parser::new(source).parse().expect("parse");
+        crate::hir::lower::option_pattern_shape_diag::check_interpreter_option_shapes(&ast.items)
+    };
+    let src = "\
+struct MyBox:
+    v: i64
+    fn is_nil() -> bool:
+        self.v == 0
+
+fn check(b: MyBox) -> bool:
+    b.is_nil()
+";
+    assert_eq!(interp_guard_err(src), None, "interp guard must allow user struct fn is_nil()");
+    super::parse_and_lower(src).expect("HIR lowering must allow user struct fn is_nil()");
+}
+
+#[test]
+fn user_defined_is_nil_does_not_suppress_rejection_on_optional_or_primitive() {
+    let interp_guard_err = |source: &str| -> Option<String> {
+        let ast = simple_parser::Parser::new(source).parse().expect("parse");
+        crate::hir::lower::option_pattern_shape_diag::check_interpreter_option_shapes(&ast.items)
+    };
+    let diag = crate::hir::lower::error::IS_NIL_BUILTIN_DIAGNOSTIC;
+    let src = "\
+struct MyBox:
+    v: i64
+    fn is_nil() -> bool:
+        self.v == 0
+
+fn check(b: MyBox, x: i64?) -> bool:
+    if false:
+        return x.is_nil()
+    b.is_nil()
+";
+    let interp_err = interp_guard_err(src).expect("optional x.is_nil() must still be rejected");
+    assert!(interp_err.contains(diag), "interp guard missing diag: {interp_err}");
+    let hir_err = lower_err(src);
+    assert!(hir_err.contains(diag), "HIR missing diag: {hir_err}");
+}
