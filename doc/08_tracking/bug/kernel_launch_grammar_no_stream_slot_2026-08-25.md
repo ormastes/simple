@@ -1,8 +1,6 @@
 # Kernel-launch grammar has no `stream:` / `shared:` slot — 2026-08-25
 
-Status: OPEN (P3) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
-grammar slot remains; interim API + `_ex` runtime symbol now exist. See
-addendum). Filed while porting
+Status: OPEN (P3) — 2026-12-22 grammar + AST + unit tests landed on both pure-Simple and Rust parsers (verification_pending: seed rebuild + CUDA hardware stream execution proof). Filed while porting
 `examples/08_gpu/simple_cuda_example/20.cuda_intermediate/22.Streams_and_Async`
 (clone of github.com/ormastes/simple_cuda_example) against the Rust seed.
 Per the repo rule ("when a short, safe grammar ... fails ... record a concrete
@@ -149,3 +147,23 @@ the compiler-frontend owner as a feature request.
 ## 2026-11-13 triage — lane live-p3-l2 (work/live-p3-l2-20261113, worktree lp2-wt, base origin/release/1.0.0 tip)
 
 **Verdict: LIVE (deferred).** Layer state unchanged at this base: runtime + SFFI (`rt_cuda_launch_kernel_ex`, `cuda_launch_on`) landed; the grammar slot is still absent (positional `KernelLaunch(Expr, Expr, Expr, [CallArg])` AST variant, no labelled-slot loop in `postfix.rs`). The slot ripples through generated AST files, HIR lowering, and every match site — a compiler-frontend feature, with the supported `cuda_launch_on` path already covering the use case.
+
+---
+
+## 2026-12-22 fix landed (`work/carbon-l3-kernel-stream-20261222`) — grammar + AST + unit specs
+
+**What landed:**
+- **Pure-Simple frontend (`src/compiler/10.frontend/core/parser_expr.spl` + `src/compiler/10.frontend/_FlatAstBridge/convert_nodes.spl`):**
+  - Added postfix `<<<...>>>(...)` recognition over adjacent `<`/`>` tokens (guarding `try_skip_ident_generic_args` against swallowing positional `k<<<g, b>>>(...)` and stopping `parse_comparison` / `parse_binary_from` at `>>>` while still allowing `>` and `>>` inside slot expressions).
+  - `parse_kernel_launch_tail` parses comma-separated labelled slots (`grid:`, `block:`, optional `stream:`, optional `shared:` in any order) and CUDA-ordered positional slots (`<<<grid, block[, shared[, stream]]>>>`), rejecting unknown slot names, duplicate slots, positional-after-named slots, and missing required `grid`/`block` slots with clear diagnostics.
+  - `_FlatAstBridge/convert_nodes.spl` lowers kernel launches to `ExprKind.KernelLaunch(kernel, grid, block, args)` (preserving optional `:stream` and `:shared` entries alongside call arguments without breaking the frozen 4-field `ExprKind.KernelLaunch` schema).
+- **Rust parser + AST + lowering/interpreter (`src/compiler_rust/`):**
+  - Extended `Expr::KernelLaunch` (`src/compiler_rust/parser/src/ast/nodes/core.rs`) with `stream: Option<Box<Expr>>` and `shared: Option<Box<Expr>>`.
+  - Replaced the fixed 2-slot parser in `src/compiler_rust/parser/src/expressions/postfix.rs` with the matching labelled/positional loop (recognizing `TokenKind::Grid`, `TokenKind::Shared`, identifiers, and soft keywords before `:`) plus inline unit tests (`kernel_launch_slot_tests`).
+  - Updated all 11 HIR/interpreter/driver/pipeline match sites to traverse `stream` and `shared`, and updated `eval_kernel_launch` (`calls.rs`) to evaluate and type-check `shared` (non-negative int byte count) and `stream` (non-negative int handle or `CudaStream`).
+- **Focused unit specs:**
+  - `test/01_unit/compiler/10.frontend/kernel_launch_stream_shared_slots_spec.spl` (8/8 passed via `SIMPLE_LIB=src`).
+  - `cargo test -p simple-parser --lib kernel_launch_slot_tests` (3/3 passed).
+
+**Why status remains `OPEN (P3)` (`verification_pending`):**
+- Full cold `compiler_rust` seed binary rebuild (exceeds 4 GiB / 180 s lane budget) and live CUDA device execution proof of `<<<..., stream: ..., shared: ...>>>` remain pending before final closure.

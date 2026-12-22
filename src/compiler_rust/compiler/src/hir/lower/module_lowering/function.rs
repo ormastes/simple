@@ -1246,8 +1246,17 @@ pub(crate) fn expr_any(expr: &ast::Expr, p: &AstProbe) -> bool {
             kernel,
             grid,
             block,
+            stream,
+            shared,
             args,
-        } => expr_any(kernel, p) || expr_any(grid, p) || expr_any(block, p) || args_any(args, p),
+        } => {
+            expr_any(kernel, p)
+                || expr_any(grid, p)
+                || expr_any(block, p)
+                || stream.as_deref().is_some_and(|e| expr_any(e, p))
+                || shared.as_deref().is_some_and(|e| expr_any(e, p))
+                || args_any(args, p)
+        }
         _ => false,
     }
 }

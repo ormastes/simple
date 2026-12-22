@@ -570,11 +570,19 @@ fn strip_inactive_cfg_arch_imports_in_stmts(stmts: &mut Vec<Node>, target_arch: 
                 kernel,
                 grid,
                 block,
+                stream,
+                shared,
                 args,
             } => {
                 strip_in_expr(kernel, target_arch);
                 strip_in_expr(grid, target_arch);
                 strip_in_expr(block, target_arch);
+                if let Some(s) = stream {
+                    strip_in_expr(s, target_arch);
+                }
+                if let Some(sh) = shared {
+                    strip_in_expr(sh, target_arch);
+                }
                 for arg in args {
                     strip_in_expr(&mut arg.value, target_arch);
                 }
