@@ -1,6 +1,8 @@
 # Specs assert against product files that do not exist — negative legs pass vacuously (2026-08-10)
 
-Status: **RED / OPEN**. 835 specs reference 949 distinct product paths that are
+Status: **RED / OPEN**. 126 specs hold 192 references to absent paths at
+`ebeee3bec33` (2026-12-22); the bug DB row has the current breakdown. As first
+measured, 835 specs referenced 949 distinct product paths that were
 absent from the committed tree. Two rename clusters are fixed (see Fixed
 below); the remaining ~849 paths are DELETED or NEVER-EXISTED and their specs
 are deliberately left RED.

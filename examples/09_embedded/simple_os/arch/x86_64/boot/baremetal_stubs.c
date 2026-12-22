@@ -1005,8 +1005,16 @@ RuntimeValue rt_string_new(RuntimeValue data, RuntimeValue len_val)
        len_val is the raw byte count, data is a raw pointer. */
     int64_t len = len_val;
     if (len < 0 || len > 0x100000) return NIL_VALUE;
-    /* len == 0 is valid: creates an empty string (used as f-string accumulator
-       by compile_fstring_format which calls rt_string_new(NULL, 0)) */
+    /* len == 0 is valid: every empty text is one shared object, as in the hosted
+       runtime. Text is immutable and never reclaimed here, so a poll loop that
+       evaluates "" would otherwise exhaust the heap while idle. The object must
+       come from _heap: _is_heap_string_val classifies text by that range. Two
+       CPUs racing on first use at worst leave one extra object. */
+    static RuntimeValue shared_empty;
+    if (len == 0) {
+        RuntimeValue seen = __atomic_load_n(&shared_empty, __ATOMIC_ACQUIRE);
+        if (seen) return seen;
+    }
     RuntimeString *s = (RuntimeString *)malloc(sizeof(RuntimeString) + (size_t)len + 1);
     if (!s) return NIL_VALUE;
     s->hdr.type = HEAP_STRING;
@@ -1016,6 +1024,7 @@ RuntimeValue rt_string_new(RuntimeValue data, RuntimeValue len_val)
     const char *src = (const char *)(uintptr_t)data;
     if (src && len > 0) __builtin_memcpy(s->data, src, (size_t)len);
     s->data[len] = '\0';
+    if (len == 0) __atomic_store_n(&shared_empty, ENCODE_PTR(s), __ATOMIC_RELEASE);
     return ENCODE_PTR(s);
 }
 
@@ -1023,6 +1032,7 @@ RuntimeValue rt_string_from_cstr(const char *cstr)
 {
     if (!cstr) return NIL_VALUE;
     size_t len = strlen(cstr);
+    if (len == 0) return rt_string_new(0, 0);
     RuntimeString *s = (RuntimeString *)malloc(sizeof(RuntimeString) + len + 1);
     if (!s) return NIL_VALUE;
     s->hdr.type = HEAP_STRING;
@@ -18310,13 +18320,54 @@ int64_t rt_x86_64_native_gui_process_render(void)
 
 #endif /* __x86_64__ || __i386__ */
 
-/* Interned string-literal ctor: codegen emits rt_string_new_literal for every
- * multi-byte literal (hosted interns by data ptr for perf). The freestanding
- * kernel has no intern table, so forward to rt_string_new — functionally
- * identical (a fresh heap string per call). Matches the riscv32 stub. */
 RuntimeValue rt_string_new(RuntimeValue data, RuntimeValue len_val);
+/* BEGIN literal intern cache */
+/* Interned string-literal ctor: codegen emits rt_string_new_literal for every
+ * literal, on every evaluation. This heap never reclaims text, so each literal
+ * site keeps one object, as in the hosted runtime and the arm64 port. */
+#define X86_STRLIT_CACHE_SIZE 4096u /* power of two */
+#define X86_STRLIT_PROBES 8u
+enum { X86_STRLIT_EMPTY = 0, X86_STRLIT_CLAIMED = 1, X86_STRLIT_READY = 2 };
+typedef struct {
+    uint32_t     state;
+    uint32_t     len;
+    uintptr_t    data_ptr;
+    RuntimeValue value;
+} X86StrLitSlot;
+static X86StrLitSlot g_x86_strlit_cache[X86_STRLIT_CACHE_SIZE];
+/* END literal intern cache */
+
+/* Lockless: a slot is claimed once by CAS, published by a release store and
+ * never changed again. A lost race, a full probe window or bytes that changed
+ * behind the address fall back to a fresh object, which is always correct. */
 RuntimeValue rt_string_new_literal(RuntimeValue data, RuntimeValue len_val)
 {
+    uintptr_t ptr = (uintptr_t)data;
+    if (ptr == 0 || len_val <= 0 || len_val > 0x100000) return rt_string_new(data, len_val);
+    uint32_t len = (uint32_t)len_val;
+    uint32_t hash = (uint32_t)(ptr ^ (ptr >> 12)) ^ (len * 0x9e3779b1u);
+    for (uint32_t probe = 0; probe < X86_STRLIT_PROBES; probe++) {
+        X86StrLitSlot *slot = &g_x86_strlit_cache[(hash + probe) & (X86_STRLIT_CACHE_SIZE - 1u)];
+        uint32_t state = __atomic_load_n(&slot->state, __ATOMIC_ACQUIRE);
+        if (state == X86_STRLIT_READY) {
+            if (slot->data_ptr != ptr || slot->len != len) continue;
+            RuntimeString *cached = (RuntimeString *)DECODE_PTR(slot->value);
+            if (__builtin_memcmp(cached->data, (const void *)ptr, len) == 0) return slot->value;
+            break;
+        }
+        if (state == X86_STRLIT_CLAIMED) continue;
+        RuntimeValue value = rt_string_new(data, len_val);
+        uint32_t expected = X86_STRLIT_EMPTY;
+        if (IS_HEAP(value) &&
+            __atomic_compare_exchange_n(&slot->state, &expected, X86_STRLIT_CLAIMED, 0,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            slot->data_ptr = ptr;
+            slot->len = len;
+            slot->value = value;
+            __atomic_store_n(&slot->state, X86_STRLIT_READY, __ATOMIC_RELEASE);
+        }
+        return value;
+    }
     return rt_string_new(data, len_val);
 }
 
