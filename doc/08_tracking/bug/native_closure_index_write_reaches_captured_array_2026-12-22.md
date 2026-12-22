@@ -1,0 +1,33 @@
+# Self-hosted native code lets a closure change a captured array
+
+**Status:** OPEN (P2)
+**Date:** 2026-12-22
+
+A closure captures enclosing locals by value (`.claude/rules/language.md`). After `xs[0] = 9` in a closure over
+`var xs = [1, 2]`, the outer `xs[0]` is:
+
+| Lane | `xs[0]` after the call |
+|---|---|
+| seed: interpreter, JIT, Cranelift, LLVM | 1 |
+| rc.78 `run` | 1 |
+| rc.78 `compile --backend=cranelift` and `native-build` | 9 |
+
+```
+fn main():
+    var xs = [1, 2]
+    val hook = fn() -> i64:
+        xs[0] = 9
+        xs[0]
+    val inside = hook()
+    print "{inside} {xs[0]}"
+```
+
+The same split shows with `\n:` lambdas and `ys[0] = ys[0] + n`. A write to a field of a captured class object is
+visible outside in every lane, as expected.
+
+`stage2_closure_capture_write_silently_dropped_2026-10-11.md` lists `xs[0] = 9` through a capture as "accepted,
+visible outside" on the seed of that date. The seed no longer does that. So the rule needs a decision first:
+copy the array on the first write, or reject the write as the assignment `xs = [7]` already is.
+
+Where to look: `snapshot_lambda_capture` in
+`src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl` copies the array handle, not the array.

@@ -60,7 +60,12 @@ use compiler.mir_opt.mir_opt.storage_projection_lowering.{lower_mir_storage_proj
 use compiler.mir_opt.mir_opt.typed_storage_view_producer.{produce_mir_typed_storage_views_v1}
 use compiler.mir.mir_debug_trace_injection.{inject_debug_trace}
 
-fn collection_literal_graph(source: text, budget: i64, level: i64 = 2, requested_target: text = "x86_64-unknown-linux-gnu") -> MirModule:
+struct LoweredProbe:
+    mir: MirModule
+    hir_messages: [text]
+    mir_messages: [text]
+
+fn collection_literal_lowered(source: text, budget: i64, level: i64, requested_target: text) -> LoweredProbe:
     val file = "collection_literal_membership.spl"
     val ast = parse_full_frontend(source, file, file, Logger(level: 0))
     var hl = HirLowering.with_filename(file)
@@ -70,10 +75,16 @@ fn collection_literal_graph(source: text, budget: i64, level: i64 = 2, requested
     target.collection_memory_budget_bytes = budget
     var ml = MirLowering.new_for_target(hir.symbols, target)
     val mir = ml.lower_module(hir)
-    expect(hl.errors.len()).to_equal(0)  # oracle: lowering the probe source to HIR must report no errors
-    expect(ml.errors.len()).to_equal(0)  # oracle: lowering the probe source to MIR must report no errors
-    mir
+    LoweredProbe(mir: mir, hir_messages: hl.errors.map(\e: e.message), mir_messages: ml.errors.map(\e: e.message))
 
+fn collection_literal_graph(source: text, budget: i64, level: i64 = 2, requested_target: text = "x86_64-unknown-linux-gnu") -> MirModule:
+    val lowered = collection_literal_lowered(source, budget, level, requested_target)
+    expect(lowered.hir_messages.len()).to_equal(0)  # oracle: lowering the probe source to HIR must report no errors
+    expect(lowered.mir_messages.len()).to_equal(0)  # oracle: lowering the probe source to MIR must report no errors
+    lowered.mir
+
+# Fixtures write a dict literal as `{{1: 10}}`: the seed reads `{1: 10}` in a
+# string as the value 1 with format width 10.
 fn collection_literal_mir(source: text, budget: i64, level: i64 = 2) -> text:
     serialize_mir_module(collection_literal_graph(source, budget, level))
 
@@ -92,7 +103,7 @@ fn collection_literal_fault_model(fail_first_insert: bool, empty: bool = false, 
     val source = if empty:
         "fn pick() -> bool:\n    {}.contains_key(1)\n"
     else:
-        "fn pick() -> bool:\n    {1: 10, 2: 20}.contains_key(1)\n"
+        "fn pick() -> bool:\n    {{1: 10, 2: 20}}.contains_key(1)\n"
     val module = collection_literal_graph(source, 384)
     for source_function in module.functions.values():
         if source_function.name == "pick" or source_function.name.ends_with(".pick"):
@@ -139,7 +150,7 @@ describe "literal dictionary membership physical consumer", tag: ["only-compiled
     it "keeps Original when an explicit target merely resembles host facts":
         # @req REQ-PSC-005
         step("Lower a parsed probe against a made-up target triple that only resembles the host")
-        val graph = collection_literal_graph("fn pick(key: i64) -> bool:\n    {1: 10}.contains_key(key)\n",
+        val graph = collection_literal_graph("fn pick(key: i64) -> bool:\n    {{1: 10}}.contains_key(key)\n",
             512, 2, "x86_64-madeup")
         val mir = serialize_mir_module(graph)
         expect(mir).to_contain("typed_mir=original")
@@ -149,7 +160,7 @@ describe "literal dictionary membership physical consumer", tag: ["only-compiled
     it "consumes bounded linear selection from real parsed parameter types":
         step("Lower parsed integer parameter membership to guarded MIR")
         # @req REQ-PSC-003 REQ-PSC-005
-        val mir = collection_literal_mir("fn pick(key: i64) -> bool:\n    {1: 10, 2: 20}.contains_key(key)\n", 384)
+        val mir = collection_literal_mir("fn pick(key: i64) -> bool:\n    {{1: 10, 2: 20}}.contains_key(key)\n", 384)
         expect(mir.contains("HIR_ERROR:")).to_equal(false)
         expect(mir.contains("MIR_ERROR:")).to_equal(false)
         expect(mir).to_contain("typed_mir=consumed")
@@ -160,25 +171,32 @@ describe "literal dictionary membership physical consumer", tag: ["only-compiled
 
     it "keeps original when scratch budget is one byte too small":
         step("Reject the candidate at the exact extra scratch boundary")
-        val mir = collection_literal_mir("fn pick(key: i64) -> bool:\n    {1: 10, 2: 20}.contains_key(key)\n", 383)
+        val mir = collection_literal_mir("fn pick(key: i64) -> bool:\n    {{1: 10, 2: 20}}.contains_key(key)\n", 383)
         expect(mir).to_contain("rt_dict_contains")
         expect(mir).to_contain("memory-budget-exceeded")
         expect(mir).to_contain("typed_mir=original")
 
     it "keeps original without a budget or at optimization level zero":
         step("Preserve Original without explicit optimization admission")
-        val source = "fn pick(key: i64) -> bool:\n    {1: 10}.contains_key(key)\n"
+        val source = "fn pick(key: i64) -> bool:\n    {{1: 10}}.contains_key(key)\n"
         expect(collection_literal_mir(source, -1)).to_contain("rt_dict_contains")
         expect(collection_literal_mir(source, 1024, 0)).to_contain("rt_dict_contains")
 
     it "rejects ambiguous probe types and noninteger keys":
         step("Reject absent primitive equality evidence")
-        expect(collection_literal_mir("fn pick(key: Any) -> bool:\n    {1: 10}.contains_key(key)\n", 1024)).to_contain("rt_dict_contains")
+        # A written `Any` is reported once by HIR and once where MIR erases it;
+        # nothing else may be reported, and the plan must still stay Original.
+        val any_probe = collection_literal_lowered("fn pick(key: Any) -> bool:\n    {{1: 10}}.contains_key(key)\n", 1024, 2, "x86_64-unknown-linux-gnu")
+        expect(any_probe.hir_messages.len()).to_equal(1)
+        expect(any_probe.hir_messages[0]).to_contain("W-ANY-COMPILE-001")
+        expect(any_probe.mir_messages.len()).to_equal(1)
+        expect(any_probe.mir_messages[0]).to_contain("E-MIR-TYPE-Any")
+        expect(serialize_mir_module(any_probe.mir)).to_contain("rt_dict_contains")
         expect(collection_literal_mir("fn pick(key: text) -> bool:\n    {\"x\": 10}.contains_key(key)\n", 1024)).to_contain("rt_dict_contains")
 
     it "retains construction before one side effecting typed probe call":
         step("Check construction and probe call count and order in emitted MIR")
-        val source = "fn probe() -> i64:\n    print 7\n    2\nfn pick() -> bool:\n    {1: 10, 2: 20}.contains_key(probe())\n"
+        val source = "fn probe() -> i64:\n    print 7\n    2\nfn pick() -> bool:\n    {{1: 10, 2: 20}}.contains_key(probe())\n"
         val mir = collection_literal_mir(source, 384)
         expect(mir).to_contain("typed_mir=consumed")
         expect(mir).to_contain("rt_dict_set")
@@ -201,7 +219,7 @@ describe "literal dictionary membership physical consumer", tag: ["only-compiled
 
     it "preserves duplicate insertion attempts with one guarded membership":
         step("Keep duplicate construction and explain the failure fallback")
-        val mir = collection_literal_mir("fn pick(key: i64) -> bool:\n    {1: 10, 2: 20, 1: 30}.contains_key(key)\n", 512)
+        val mir = collection_literal_mir("fn pick(key: i64) -> bool:\n    {{1: 10, 2: 20, 1: 30}}.contains_key(key)\n", 512)
         expect(mir).to_contain("typed_mir=consumed")
         expect(mir.split("rt_dict_set").len()).to_equal(4)  # oracle: the three literal entries, including the duplicate key, emit three insertions
         expect(mir).to_contain("fallback=original-on-materialization-failure")
@@ -234,7 +252,7 @@ describe "literal dictionary membership physical consumer", tag: ["only-compiled
 
     it "uses the runtime byte status in generated LLVM and the host preamble":
         step("Compare actual emitted and prefixed dictionary call signatures")
-        val source = "fn pick(key: i64) -> bool:\n    {1: 10, 2: 20}.contains_key(key)\n"
+        val source = "fn pick(key: i64) -> bool:\n    {{1: 10, 2: 20}}.contains_key(key)\n"
         val graph = collection_literal_graph(source, 384)
         var translator = MirToLlvm.create("collection_status", CodegenTarget.X86_64, nil)
         val llvm = translator.translate_module(graph)
@@ -246,7 +264,7 @@ describe "literal dictionary membership physical consumer", tag: ["only-compiled
 
     it "keeps ignored setters and ordinary membership on the same byte ABI":
         step("Lower preexisting mutation and membership callers through LLVM")
-        val source = "fn pick() -> bool:\n    val values = {1: 10}\n    values.set(2, 20)\n    values.contains_key(2)\n"
+        val source = "fn pick() -> bool:\n    val values = {{1: 10}}\n    values.set(2, 20)\n    values.contains_key(2)\n"
         val graph = collection_literal_graph(source, -1)
         var translator = MirToLlvm.create("collection_original_status", CodegenTarget.X86_64, nil)
         val llvm = translator.translate_module(graph)
@@ -257,7 +275,7 @@ describe "literal dictionary membership physical consumer", tag: ["only-compiled
 
     it "retains the actual consumed receipt through module reconstructions":
         step("Transform parsed membership MIR and compare the complete original receipt")
-        val source = "fn probe() -> i64:\n    1\nfn pick() -> bool:\n    {1: 10, 2: 20}.contains_key(probe())\n"
+        val source = "fn probe() -> i64:\n    1\nfn pick() -> bool:\n    {{1: 10, 2: 20}}.contains_key(probe())\n"
         val graph = collection_literal_graph(source, 384)
         expect(graph.functions.len()).to_be_greater_than(1)
         expect(graph.collection_plan_explanations.len()).to_equal(1)  # oracle: one consumed membership site produces one explanation receipt

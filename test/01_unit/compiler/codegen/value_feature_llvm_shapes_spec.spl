@@ -21,6 +21,7 @@ emitter fails the whole file loudly, which is the intended signal.
 use std.spec
 use compiler.common.config.Logger
 use compiler.frontend.frontend.parse_full_frontend
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
 use compiler.hir.hir_lowering.types.HirLowering
 use compiler.hir.hir_lowering.items.*
 use compiler.mir.mir.*
@@ -123,17 +124,32 @@ val struct_src = "struct Pt:\n" +
     "    val p = Pt(x: 1, y: 2)\n" +
     "    p.shifted(5).shifted(-1).norm1()\n"
 
-val closure_src = "fn make_adder(k: i64) -> fn(i64) -> i64:\n" +
+# A closure may write through a captured reference (`box.n = ..`); assigning the
+# captured local itself is a compile error (owner ruling 2026-09-27).
+val closure_src = "class Box:\n" +
+    "    n: i64\n" +
+    "\n" +
+    "fn make_adder(k: i64) -> fn(i64) -> i64:\n" +
     "    \\x: x + k\n" +
     "\n" +
     "fn apply_twice(f: fn(i64) -> i64, v: i64) -> i64:\n" +
     "    f(f(v))\n" +
     "\n" +
     "fn run() -> i64:\n" +
-    "    var acc = 0\n" +
-    "    val bump = \\n: acc = acc + n\n" +
+    "    val acc = Box(n: 0)\n" +
+    "    val bump = \\n:\n" +
+    "        acc.n = acc.n + n\n" +
+    "        acc.n\n" +
     "    bump(2)\n" +
-    "    apply_twice(make_adder(10), acc)\n"
+    "    apply_twice(make_adder(10), acc.n)\n"
+
+val captured_write_src = "fn run() -> i64:\n" +
+    "    var acc = 0\n" +
+    "    val bump = fn(n: i64) -> i64:\n" +
+    "        acc = acc + n\n" +
+    "        acc\n" +
+    "    bump(2)\n" +
+    "    acc\n"
 
 val option_result_src = "fn pick(flag: bool) -> i64?:\n" +
     "    if flag:\n" +
@@ -196,6 +212,13 @@ describe "LLVM codegen breadth: value features":
 
     it "emits well-formed IR for closures capturing by value and by mutation":
         expect_well_formed(closure_src, 3)
+
+    it "refuses a closure that assigns a captured local":
+        # The native parser owns this rule; HIR and MIR stay silent, so the
+        # assertion reads the parser errors (as closure_capture_write_spec does).
+        val _parsed = parse_full_frontend(captured_write_src, "testdata/fixture_llvm_shapes.spl", "fixture_llvm_shapes", Logger(level: 0))
+        expect(parser_has_errors()).to_equal(true)
+        expect(parser_get_errors().join("\n")).to_contain("cannot assign to captured variable `acc`")
 
     it "emits well-formed IR for Option/Result construction, ??, unwrap_or and match":
         expect_well_formed(option_result_src, 3)
