@@ -19,7 +19,10 @@ use std.spec.step
 use std.spec.{describe, it, assert_equal}
 use std.web_framework.auth_middleware.{JwtAuthConfig, verify_and_decode_jwt, compute_jwt_signature}
 use std.web_framework.password_reset.{PasswordResetService}
-use std.common.base_encoding.base64.{base64url_encode}
+use std.common.base_encoding.base64.{base64url_encode, base64url_encode_bytes}
+use std.common.crypto.hmac.{hmac_sha256_bytes}
+use std.common.crypto.types.{crypto_text_to_bytes as text_to_bytes}
+use std.common.jwt.claims.{current_timestamp}
 
 fn cfg() -> JwtAuthConfig:
     JwtAuthConfig(secret: "s3cret", algorithm: "HS256",
@@ -119,3 +122,25 @@ describe "password reset token rejects malformed base64url payload":
         step("DEFECT CLASS: residue-1 payload length is rejected")
         val svc = PasswordResetService.new("reset-key", 3600)
         assert_equal(svc.verify_token("QWJjZ.sig").is_ok(), false)
+
+describe "password reset token is single-use and needs a secret":
+
+    it "refuses a token that was already redeemed":
+        # @req REQ-SSPEC-LIB
+        step("refuses a token that was already redeemed")
+        val svc = PasswordResetService.new("reset-key", 3600)
+        val tok = svc.generate_token("bob").unwrap()
+        val other = svc.generate_token("alice").unwrap()
+        assert_equal(svc.verify_token(tok).is_ok(), true)
+        assert_equal(svc.verify_token(tok).is_ok(), false)
+        assert_equal(svc.verify_token(other).is_ok(), true)
+
+    it "refuses to mint or verify under an empty secret":
+        # @req REQ-SSPEC-LIB
+        step("refuses to mint or verify under an empty secret")
+        val svc = PasswordResetService.new("", 3600)
+        assert_equal(svc.generate_token("admin").is_ok(), false)
+        # Payload "admin|<now>|00" signed with the public empty key.
+        val payload = base64url_encode_bytes(text_to_bytes("admin|{current_timestamp().unwrap()}|00"))
+        val sig = base64url_encode_bytes(hmac_sha256_bytes(text_to_bytes(""), text_to_bytes(payload)))
+        assert_equal(svc.verify_token("{payload}.{sig}").is_ok(), false)

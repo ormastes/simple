@@ -269,10 +269,7 @@ impl RuntimeValue {
             return Self((i as u64) << 3);
         };
         unsafe {
-            let ptr = std::alloc::alloc(layout) as *mut super::heap::HeapInt;
-            if ptr.is_null() {
-                return Self((i as u64) << 3);
-            }
+            let ptr = crate::oom::alloc("boxed integer", layout) as *mut super::heap::HeapInt;
             (*ptr).header = HeapHeader::new(HeapObjectType::Int, size as u32);
             (*ptr).value = i;
             let boxed = Self::from_heap_ptr(ptr as *mut HeapHeader);
@@ -356,12 +353,7 @@ impl RuntimeValue {
             }
         };
         unsafe {
-            let ptr = std::alloc::alloc(layout) as *mut super::heap::HeapFloat;
-            if ptr.is_null() {
-                // OOM: fall back to the legacy lossy inline form rather than crash.
-                let bits = f.to_bits();
-                return Self::from_tag_payload(tags::TAG_FLOAT, bits >> 3);
-            }
+            let ptr = crate::oom::alloc("boxed float", layout) as *mut super::heap::HeapFloat;
             (*ptr).header = super::heap::HeapHeader::new(HeapObjectType::Float, size as u32);
             if super::collections::rt_allocation_owner_identity_v1() == 0 {
                 (*ptr).header.reserved |= super::heap::HeapFloat::FRESH_RELEASE_ALLOWED;
@@ -413,10 +405,7 @@ impl RuntimeValue {
             return Self::NIL;
         };
         unsafe {
-            let ptr = std::alloc::alloc(layout) as *mut super::heap::HeapUInt;
-            if ptr.is_null() {
-                return Self::NIL;
-            }
+            let ptr = crate::oom::alloc("boxed integer", layout) as *mut super::heap::HeapUInt;
             (*ptr).header = HeapHeader::new(HeapObjectType::UInt, size as u32);
             (*ptr).value = value;
             super::collections::track_transient_heap(Self::from_heap_ptr(ptr as *mut HeapHeader))

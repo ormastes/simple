@@ -1,0 +1,93 @@
+"""Statement splitting for PostgreSQL simple-query strings.
+
+One Query message may hold several statements and comments. The engine takes
+one uncommented statement at a time, and its own `exec_sql` splits on every
+`;`, including those inside a string literal.
+"""
+
+fn _pg_skip_quoted(bytes: [i64], start: i64, quote: i64) -> i64:
+    var i = start + 1
+    while i < bytes.len() and bytes[i] != quote:
+        i = i + 1
+    i + 1
+
+fn _pg_skip_block_comment(bytes: [i64], start: i64) -> i64:
+    # PostgreSQL block comments nest.
+    var depth = 1
+    var i = start + 2
+    while i < bytes.len() and depth > 0:
+        val next = if i + 1 < bytes.len(): bytes[i + 1] else: 0
+        if bytes[i] == 42 and next == 47:
+            depth = depth - 1
+            i = i + 2
+        elif bytes[i] == 47 and next == 42:
+            depth = depth + 1
+            i = i + 2
+        else:
+            i = i + 1
+    if i > bytes.len(): bytes.len() else: i
+
+fn pg_split_statements(sql: text) -> [text]:
+    """Non-empty statements of `sql`, without comments or separators."""
+    var out: [text] = []
+    if not sql.contains(";") and not sql.contains("--") and not sql.contains("/*"):
+        val only = sql.trim()
+        if only != "": out.push(only)
+        return out
+    val bytes = sql.bytes()
+    val end = sql.byte_len()
+    var current = ""
+    var from = 0
+    var i = 0
+    while i < end:
+        val byte = bytes[i]
+        val next = if i + 1 < end: bytes[i + 1] else: 0
+        if byte == 39 or byte == 34:
+            i = _pg_skip_quoted(bytes, i, byte)
+        elif byte == 59:
+            val statement = (current + sql.slice(from, i)).trim()
+            if statement != "": out.push(statement)
+            current = ""
+            i = i + 1
+            from = i
+        elif (byte == 45 and next == 45) or (byte == 47 and next == 42):
+            current = current + sql.slice(from, i) + " "
+            if byte == 47:
+                i = _pg_skip_block_comment(bytes, i)
+            else:
+                while i < end and bytes[i] != 10:
+                    i = i + 1
+            from = i
+        else:
+            i = i + 1
+    val last = if from < end: (current + sql.slice(from, end)).trim() else: current.trim()
+    if last != "": out.push(last)
+    out
+
+fn pg_first_keyword(sql: text) -> text:
+    """Upper-case leading word: `SELECT` for both `select 1` and `SELECT(1)`."""
+    val bytes = sql.bytes()
+    var i = 0
+    while i < bytes.len() and ((bytes[i] >= 65 and bytes[i] <= 90) or (bytes[i] >= 97 and bytes[i] <= 122)):
+        i = i + 1
+    sql.slice(0, i).to_upper()
+
+fn pg_transaction_command(sql: text) -> text:
+    """BEGIN, COMMIT or ROLLBACK for every spelling of those, else "".
+
+    Savepoint and two-phase forms are not translated; the engine rejects them.
+    """
+    val words = sql.replace("\n", " ").replace("\t", " ").replace("\r", " ").to_upper().split(" ").filter(\w: w != "")
+    if words.len() == 0: return ""
+    if words[0] == "BEGIN" or (words[0] == "START" and words.len() > 1 and words[1] == "TRANSACTION"):
+        return "BEGIN"
+    val plain = words.len() == 1 or (words.len() == 2 and (words[1] == "WORK" or words[1] == "TRANSACTION"))
+    if not plain: return ""
+    match words[0]:
+        "COMMIT": "COMMIT"
+        "END": "COMMIT"
+        "ROLLBACK": "ROLLBACK"
+        "ABORT": "ROLLBACK"
+        _: ""
+
+export pg_split_statements, pg_first_keyword, pg_transaction_command
