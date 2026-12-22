@@ -66,6 +66,12 @@ function table(theme, overrides) {
   row("Label on chrome under top sheen", 4.5, s => ratio(c("--ui-fg"), over(sheen, P(s))));
   row("Label on secondary well", 4.5, on("--ui-fg", s => s.well2));
   row("Tab label, hovered, on its tray", 4.5, on("--ui-fg", st("--ui-tab-hover", s => s.well2)));
+  row("Tab label, pressed, on its tray", 4.5, on("--ui-fg", st("--ui-tab-pressed", s => s.well2)));
+  // The focus ring of a field has the field fill inside and the surface it stands on outside.
+  row("Field focus ring against the field fill", 3, on("--ui-focus-ring", st("--ui-input-background", W)));
+  row("Field focus ring against the well", 3, on("--ui-focus-ring", W));
+  // Outside the ring is its own dark edge where the theme has one, the shell otherwise.
+  row("Field focus ring against what is outside it on chrome", 3, s => ratio(c("--ui-focus-ring"), /,\s*0 0 0 3px/.test(T("--ui-field-focus-shadow")) ? c("--ui-focus-gap") : s.shell));
   const SH = s => over(sheen, s.shell);
   row("Control label, rest, on chrome under sheen", 4.5, on("--ui-fg", st("--ui-control-background", SH)));
   row("Control label, hover, on chrome under sheen", 4.5, on("--ui-fg", st("--ui-control-hover-background", SH)));
