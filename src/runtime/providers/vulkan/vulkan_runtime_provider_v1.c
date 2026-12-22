@@ -1580,7 +1580,9 @@ static int create_device_for_index_locked(uint32_t idx) {
     LOAD_VK_DEV_FN(&api, dev, get_query_pool_results, "vkGetQueryPoolResults");
     LOAD_VK_DEV_FN(&api, dev, create_semaphore, "vkCreateSemaphore");
     LOAD_VK_DEV_FN(&api, dev, destroy_semaphore, "vkDestroySemaphore");
-#ifndef _WIN32
+#ifdef _WIN32
+    (void)ext_enabled; /* fd interop is non-Windows only */
+#else
     if (ext_enabled && rec->has_external_memory_fd_ext)
         LOAD_VK_DEV_FN(&api, dev, get_memory_fd_khr, "vkGetMemoryFdKHR");
     if (ext_enabled && rec->has_external_semaphore_fd_ext)

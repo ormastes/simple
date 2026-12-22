@@ -43,3 +43,7 @@ research
 
 ## Log
 - intake: state created; worktree and base recorded.
+- vulkan: software device works here via Mesa 26.3.2 lavapipe (llvmpipe, type CPU, API 1.4.363).
+  GT 705 is Fermi GF119: no supported NVIDIA driver exposes Vulkan. Provider DLL builds with the
+  llvm-mingw clang after marking a Windows-unused variable. The renderer has not yet run on it.
+  Strict physical-device gates reject CPU devices by design, so AC-4 evidence is software Vulkan only.
