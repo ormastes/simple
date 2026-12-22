@@ -1,0 +1,60 @@
+"""
+## Purpose and audience
+Purpose: Pin that the free-function math builtins the seed accepts without an
+import (`sqrt(x)`, `floor(x)`, `ceil(x)`, `abs(x)`) lower to the method form on
+the self-hosted compiler, and that a declared function of that name wins.
+Audience: compiler engineers keeping self-hosted and seed name resolution in
+parity.
+"""
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/expression_core.spl
+# Regression: selfhosted_bare_sqrt_call_unresolved_2026-12-22
+# @manual_section: free-math-builtin-lowering
+
+use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.common.mir_target_context.{mir_target_context_from}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir._MirLowering.module_lowering.*
+
+fn lower_fn(src: text, target_name: text) -> text:
+    val filename = "free_math_" + target_name + ".spl"
+    val module = parse_full_frontend(src, filename, filename, Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(filename)
+    val hir = hir_lowering.lower_module(module)
+    var result = ""
+    for error in hir_lowering.errors:
+        result = result + "HIR_ERROR:" + error.message + "\n"
+    if result != "":
+        return result
+    var mir_lowering = MirLowering.new_for_target(hir.symbols, mir_target_context_from("x86_64-unknown-linux-gnu", "unknown", "unknown", "llvm", -1))
+    val mir = mir_lowering.lower_module(hir)
+    for error in mir_lowering.errors:
+        result = result + "MIR_ERROR:" + error.message + "\n"
+    for function in mir.functions.values():
+        if function.name == target_name or function.name.ends_with("." + target_name):
+            result = result + serialize_mir_function(function)
+    result
+
+describe "free-function math builtins", tag: ["only-compiled"]:
+    it "lowers name(x) to the same code as x.name()":
+        # @req REQ-COMPILER-HIR-001
+        for name in ["sqrt", "floor", "ceil", "abs"]:
+            val free_form = lower_fn("fn probe(x: f64) -> f64:\n    " + name + "(x)\n", "probe")
+            val method_form = lower_fn("fn probe(x: f64) -> f64:\n    x." + name + "()\n", "probe")
+            expect(method_form).to_not_contain("_ERROR:")
+            expect(method_form).to_contain(name)
+            expect(free_form).to_equal(method_form)
+
+    it "calls a function the module declares instead":
+        # @req REQ-COMPILER-HIR-002
+        val mir = lower_fn("fn probe(x: f64) -> f64:\n    sqrt(x)\n\nfn sqrt(x: f64) -> f64:\n    x + 1.0\n", "probe")
+        expect(mir).to_not_contain("_ERROR:")
+        expect(mir).to_not_contain("rt_math_sqrt")
+
+    it "still rejects an unknown name":
+        # @req REQ-COMPILER-HIR-003
+        val mir = lower_fn("fn probe(x: f64) -> f64:\n    sqroot(x)\n", "probe")
+        expect(mir).to_contain("unresolved name: sqroot")
