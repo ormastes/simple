@@ -1,0 +1,134 @@
+#![allow(primitive_api)] # byte offsets and counts into one fixed buffer, on the per-event hot path
+# Fixed-capacity byte queue that never reallocates: bytes are copied in and
+# copied out, so a long-lived owner (a connection's receive line, its send
+# queue) neither grows nor replaces its buffer. See event_reclaim.spl.
+#
+# Queues carry passwords and keys, so a consumed byte does not stay in the
+# buffer: discard, take and clear overwrite what they remove with zero, and
+# every position outside the live range is zero at all times. The copies that
+# peek and take return are the caller's to wipe.
+#
+# Bytes move in bulk (write_span, fill_span, slice): per-byte loops in Simple
+# manage about 12 MB/s on rc.78. at() and index_of() are per byte.
+#
+# Arguments may come from a parser of hostile input. No sum of two arguments
+# is formed before each is known to be in range: head, count and every index
+# stay within 0..capacity, so `head + count` and `head + i` cannot overflow.
+
+pub class ByteFifo:
+    buf: [u8]
+    head: i64
+    count: i64
+
+    static fn with_capacity(capacity: i64) -> ByteFifo:
+        val size = if capacity > 0: capacity else: 1
+        # Filled by push: that gives the packed one-byte-per-element array.
+        # `[0u8; size]` builds a word-per-element array on rc.78: eight times
+        # the memory, and event_end then visits every element.
+        var buf: [u8] = []
+        var i = 0
+        while i < size:
+            buf.push(0u8)
+            i = i + 1
+        ByteFifo(buf: buf, head: 0, count: 0)
+
+    fn len() -> i64:
+        self.count
+
+    fn capacity() -> i64:
+        self.buf.len()
+
+    fn free_space() -> i64:
+        self.buf.len() - self.count
+
+    # Appends data[from .. from + n], all or nothing. False: it does not fit
+    # (or the range is invalid) and nothing was stored; apply backpressure or
+    # close the peer.
+    me append_range(data: [u8], from: i64, n: i64) -> bool:
+        # `from + n` can overflow i64; compare against what is left instead.
+        if n < 0 or from < 0 or from > data.len():
+            return false
+        if n > data.len() - from or n > self.buf.len() - self.count:
+            return false
+        if n == 0:
+            return true
+        val cap = self.buf.len()
+        val at = (self.head + self.count) % cap
+        # Up to the end of the buffer, then the rest from position 0.
+        val first = if n < cap - at: n else: cap - at
+        self.buf.write_span(data, at, from, first)
+        if n > first:
+            self.buf.write_span(data, 0, from + first, n - first)
+        self.count = self.count + n
+        true
+
+    me append(data: [u8]) -> bool:
+        self.append_range(data, 0, data.len())
+
+    # Byte at queue position i (0 = oldest); 0 when out of range.
+    fn at(i: i64) -> u8:
+        if i < 0 or i >= self.count:
+            return 0u8
+        self.buf[(self.head + i) % self.buf.len()]
+
+    # Position of the first `byte`, or -1.
+    fn index_of(byte: u8) -> i64:
+        val cap = self.buf.len()
+        var at = self.head
+        var i = 0
+        while i < self.count:
+            if self.buf[at] == byte:
+                return i
+            at = at + 1
+            if at == cap:
+                at = 0
+            i = i + 1
+        return -1
+
+    # Copy of the oldest min(n, len) bytes; the queue is unchanged.
+    fn peek(n: i64) -> [u8]:
+        var take = if n < self.count: n else: self.count
+        if take <= 0:
+            return []
+        val cap = self.buf.len()
+        # A slice gives a packed array of the right length in one copy; it is
+        # then overwritten in full with the live bytes, in at most two parts.
+        var out = self.buf[0:take]
+        val first = if take < cap - self.head: take else: cap - self.head
+        out.write_span(self.buf, 0, self.head, first)
+        if take > first:
+            out.write_span(self.buf, first, 0, take - first)
+        out
+
+    # Drops the oldest min(n, len) bytes and overwrites them with zero;
+    # returns how many.
+    me discard(n: i64) -> i64:
+        var take = if n < self.count: n else: self.count
+        if take < 0:
+            take = 0
+        if take == 0:
+            return 0
+        val cap = self.buf.len()
+        val first = if take < cap - self.head: take else: cap - self.head
+        # fill_span stores are volatile and fenced in the runtime: the wipe
+        # cannot be optimised away.
+        self.buf.fill_span(self.head, first, 0u8)
+        if take > first:
+            self.buf.fill_span(0, take - first, 0u8)
+        self.head = (self.head + take) % cap
+        self.count = self.count - take
+        if self.count == 0:
+            self.head = 0
+        take
+
+    # Removes and returns the oldest min(n, len) bytes.
+    me take(n: i64) -> [u8]:
+        val out = self.peek(n)
+        self.discard(out.len())
+        out
+
+    # Empties the queue; the dropped bytes are overwritten with zero.
+    me clear():
+        self.discard(self.count)
+
+export ByteFifo

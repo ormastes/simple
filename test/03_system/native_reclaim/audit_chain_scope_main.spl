@@ -1,0 +1,56 @@
+# Negative case for std.nogc_async_mut.service.event_reclaim: module-level
+# state is not reachable from the pump root. audit_chain_append ends with
+# `_audit_chain_last_hash = hash`; inside an event that hash is freed at
+# event_end and the next append chains to freed memory.
+#
+#   audit_chain_scope_main <scoped 0|1> <log path>
+#
+# scoped=0 must verify all entries. scoped=1 must NOT (until audit_chain keeps
+# its hash in place or under the root); run it with MALLOC_PERTURB_=165.
+# scripts/check/check-event-scope-module-state.shs is the static guard.
+
+use std.sffi.cli_args.{cli_get_args}
+use std.security.audit_chain.{audit_chain_init, audit_chain_append, audit_chain_verify}
+use std.security.audit_log.{AuditEntry, AuditConfig, SecurityEvent, SecuritySeverity}
+use std.nogc_async_mut.service.event_reclaim.{EventReclaim, event_begin, event_end}
+
+class AuditRoot:
+    meter: EventReclaim
+    config: AuditConfig
+    appended: i64
+
+fn audit_step(root: AuditRoot, n: i64) -> i64:
+    val entry = AuditEntry.new(event: SecurityEvent.AuthSuccess(user: "user-{n}", peer: "127.0.0.1"),
+        correlation_id: "corr-{n}", module_path: "native_reclaim")
+    audit_chain_append(entry, root.config)
+    root.appended = root.appended + 1
+    1
+
+fn audit_event(root: AuditRoot, n: i64) -> i64:
+    val began = event_begin(root.meter)
+    val code = audit_step(root, n)
+    event_end(root.meter, began, root)
+    code
+
+fn main() -> i64:
+    val args = cli_get_args()
+    if args.len() < 3:
+        print "usage: audit_chain_scope_main <scoped 0|1> <log path>"
+        return 2
+    val scoped = args[1] == "1"
+    val config = AuditConfig(enabled: true, min_severity: SecuritySeverity.Info, log_to_stdout: false,
+        log_file: args[2], mask_secrets: false)
+    audit_chain_init(args[2], false)
+    val root = AuditRoot(meter: EventReclaim.new(0), config: config, appended: 0)
+    var n = 0
+    while n < 200:
+        if scoped:
+            audit_event(root, n)
+        else:
+            audit_step(root, n)
+        n = n + 1
+    val verified = audit_chain_verify(args[2])
+    print "audit scoped={scoped} appended={root.appended} verified={verified}"
+    if verified == 200:
+        return 0
+    3
