@@ -5,7 +5,7 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
 python3 - "$root" <<'PY'
 import pathlib, subprocess, sys, tempfile
 root = pathlib.Path(sys.argv[1])
-source = (root / 'scripts/bootstrap/bootstrap-from-scratch.sh').read_text()
+source = (root / 'scripts/bootstrap/bootstrap-from-scratch.sh').read_text(encoding='utf-8')
 start = source.index('bootstrap_stage_sanity() (')
 end = source.index('\nbootstrap_native_build_main()', start)
 function = source[start:end]
@@ -17,8 +17,14 @@ llvm_features=llvm
 bootstrap_stage2_sanity_output_preflight() { return 0; }
 candidate_frontend_capture_setup() { CANDIDATE_FRONTEND_CAPTURE_PARENT=$1; }
 probe_mode=$2
-bootstrap_stage3_hash_file() { shasum -a 256 "$1" | cut -d ' ' -f 1; }
-bootstrap_stage3_hash_stream() { shasum -a 256 | cut -d ' ' -f 1; }
+bootstrap_stage3_hash_file() {
+    if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d ' ' -f 1
+    else shasum -a 256 "$1" | cut -d ' ' -f 1; fi
+}
+bootstrap_stage3_hash_stream() {
+    if command -v sha256sum >/dev/null 2>&1; then sha256sum | cut -d ' ' -f 1
+    else shasum -a 256 | cut -d ' ' -f 1; fi
+}
 bootstrap_stage3_canonical_version() { printf 'test-version\n'; }
 run_timeout() {
     shift
@@ -46,14 +52,18 @@ SIMPLE_RT_OBJ_CACHE_DIR= bootstrap_stage_sanity "$3" "$4" "$5" "$5" /usr/bin:/bi
 with tempfile.TemporaryDirectory(prefix='sanity-log-retention-') as tmp:
     work = pathlib.Path(tmp)
     script = work / 'harness.sh'
-    script.write_text(function + harness)
+    script.write_text(function + harness, encoding='utf-8')
     candidate = work / 'candidate'
-    candidate.write_text('fixture identity')
+    candidate.write_text('fixture identity', encoding='utf-8')
     for mode in ('long', 'empty', 'success', 'second-fail'):
         receipt = work / (mode + '.env')
-        result = subprocess.run(['sh', str(script), str(root), mode, str(candidate), str(receipt), str(work)], capture_output=True)
+        # The harness does POSIX path surgery (dirname/${var%/*}) on these
+        # paths inside sh; native Windows backslash paths from tempfile break
+        # it, so hand sh the forward-slash form.
+        result = subprocess.run(['sh', script.as_posix(), str(root), mode, candidate.as_posix(),
+                                 receipt.as_posix(), work.as_posix()], capture_output=True)
         assert result.returncode == (0 if mode == 'success' else 1), (mode, result.returncode, result.stderr)
-        assert ('status=pass' if mode == 'success' else 'status=fail') in receipt.read_text()
+        assert ('status=pass' if mode == 'success' else 'status=fail') in receipt.read_text(encoding='utf-8')
         durable = pathlib.Path(str(receipt) + '.frontend-failure.log')
         if mode == 'long':
             assert durable.read_bytes() == b'x' * 70000
@@ -62,8 +72,8 @@ with tempfile.TemporaryDirectory(prefix='sanity-log-retention-') as tmp:
         elif mode == 'empty':
             assert b'frontend smoke log is empty' in result.stderr
         elif mode == 'second-fail':
-            assert durable.read_text() == 'bootstrap mode failed\n'
-            assert 'frontend_smoke_bootstrap1_ran=true' in receipt.read_text()
+            assert durable.read_text(encoding='utf-8') == 'bootstrap mode failed\n'
+            assert 'frontend_smoke_bootstrap1_ran=true' in receipt.read_text(encoding='utf-8')
         else:
             assert not durable.exists()
             assert not list(work.glob('success.env.tmp.*.frontend'))
