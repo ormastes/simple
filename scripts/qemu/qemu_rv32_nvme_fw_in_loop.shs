@@ -5,6 +5,7 @@ set -eu
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
 WORK="$ROOT/build/qemu/rv32_nvme_fw_in_loop"
 FW_ELF="${FW_ELF:-}"
+MANAGED_RECEIPT="${QEMU_MANAGED_RECEIPT:-0}"
 if [ -z "${SIMPLE_BINARY:-}" ]; then
   STAGE3="$ROOT/build/bootstrap/stage3/x86_64-unknown-linux-gnu"
   if [ -x "$STAGE3/simple" ] &&
@@ -24,6 +25,9 @@ IDENTIFY=0x80240000
 PAYLOAD=0xA5C35A7E
 
 fail() { echo "STATUS: FAIL rv32-nvme-qemu-host-parity: $1" >&2; exit 1; }
+if [ "$MANAGED_RECEIPT" = 1 ] && [ -z "$FW_ELF" ]; then
+  fail "managed execution requires the verified QEMU-host ELF"
+fi
 for tool in qemu-system-riscv32 "$GDB" "$NM" sha256sum; do command -v "$tool" >/dev/null 2>&1 || fail "missing $tool"; done
 cd "$ROOT"
 . "$ROOT/scripts/fpga/rv32-bram-elf.shs"
@@ -52,7 +56,22 @@ qemu-system-riscv32 -machine virt -cpu rv32 -m 128M -nographic -bios none \
   -kernel "$FW_ELF" -gdb "tcp:127.0.0.1:$PORT" -serial none -monitor none \
   >"$QEMU_LOG" 2>&1 &
 qemu_pid=$!
-trap 'kill "$qemu_pid" 2>/dev/null || true; wait "$qemu_pid" 2>/dev/null || true' EXIT INT TERM
+stop_managed_qemu() {
+  [ -n "$qemu_pid" ] || return 0
+  requested=0
+  kill -TERM "$qemu_pid" 2>/dev/null && requested=1
+  rc=0
+  wait "$qemu_pid" 2>/dev/null || rc=$?
+  qemu_pid=
+  printf 'term_requested=%s\nwait_status=%s\n' "$requested" "$rc" >"$WORK/qemu-teardown.txt"
+}
+if [ "$MANAGED_RECEIPT" = 1 ]; then
+  trap stop_managed_qemu EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+else
+  trap 'kill "$qemu_pid" 2>/dev/null || true; wait "$qemu_pid" 2>/dev/null || true' EXIT INT TERM
+fi
 
 gdb_run() {
   body=$1
@@ -151,5 +170,9 @@ reads=$(read_word "$((nand_start + 84))")
 [ "$remap" = "0x00000001" ] || fail "remap count=$remap"
 [ "$reads" = "0x00000004" ] || fail "read count=$reads"
 
+if [ "$MANAGED_RECEIPT" = 1 ]; then
+  stop_managed_qemu
+  [ "$requested" -eq 1 ] && [ "$rc" -eq 0 ] || fail "QEMU did not complete the requested stop"
+fi
 echo "RV32_NVME_QEMU_HOST_PASS write=erase+program recovery=1 refresh=2 remap=1 reads=4"
 echo "STATUS: PASS rv32-nvme-qemu-host-parity firmware=real transport=qemu-gdb-mailbox"

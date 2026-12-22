@@ -74,3 +74,13 @@ a fresh Stage 2 built from this tree; none was built for this change.
 - Direct run of `test/fixtures/tldr_fallback_stderr/probe.spl`: rc=0; stdout `USER-FIRST row=true counted=1` (no tag); stderr `[tldr-fallback] module=probe.fallback_mod reason=unsupported:print("x")`.
 - `test/01_unit/compiler/driver/tldr_fallback_note_stderr_spec.spl`: 0/3 FAIL (rc=1) — `semantic: ambiguous call to 'env_get': 4 co-compiled definitions` under frozen seed (harness ambiguity, not stdout fallback regression).
 - Held pending rebuilt Stage 2/3/4 interpret CLI verification of `test/04_smoke/selfhosted_interp_seek_argv_probe.spl` and resolution of the `env_get` ambiguity in the spec. Evidence: `doc/08_tracking/evidence/wave_n2_p2_p3_seed_vp_2026-12-21.md`.
+
+## Wave O2 verification (2026-12-22, HELD `verification_pending`)
+
+- **Fixed:** `test/01_unit/compiler/driver/tldr_fallback_note_stderr_spec.spl` switched from `use std.io.{process_run, env_get}` to `use std.io_runtime.{process_run, env_get}`, eliminating the Wave N2 `env_get` ambiguity.
+- Frozen seed (`sha256: a8f042a865d3ff529da55ac11b299f76e706df66f61d987166fbea1752ef39e1`):
+  - `test/01_unit/compiler/driver/tldr_fallback_note_stderr_spec.spl`: `3/3 PASS` (`rc=0`; was `0/3 FAIL`).
+  - `test/01_unit/compiler/driver/module_tldr_lexical_sections_spec.spl`: `11/11 PASS` (`rc=0`).
+  - `scripts/audit/direct-env-runtime-guard.shs --working`: `STATUS: PASS` (`rc=0`).
+- **Remaining blocker:** `crit_n2_tldr_stage2_cli` (`stage2_cli`, `stage2`, `interpreter`, `llvm`) remains `not_run` (`artifact_digest=""`) awaiting rebuilt Stage 2/3/4 interpret CLI verification of `test/04_smoke/selfhosted_interp_seek_argv_probe.spl`.
+- Evidence: `doc/08_tracking/evidence/wave_o2_simple_fixes_and_vp_2026-12-22.md`.

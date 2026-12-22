@@ -151,3 +151,16 @@ Verified on Linux aarch64 (Rust seed `f43f68c218e`):
 - **Active live failure:** `examples/09_embedded/simpleos_nvme_fw/fw/task_pool_fail_closed_check.spl` still fails fast (`rc=70`) with `Runtime error: Function 'NvmeQueues.sq_effective_depth' not found`.
 - Unsatisfied criterion `crit_m2_b4_nvme_gen_e2e_native` remains `not_run` awaiting compiled self-hosted binary (`unknown_reason=missing_artifact`).
 - Evidence: `doc/08_tracking/evidence/wave_m2_p1_p3_seed_vp_2026-12-21.md`.
+
+## Verification Update (2026-12-22, Wave O2, `linux_aarch64`, `BASE=e884b5cb2911625f48d82396a800d86e74ad9ae2`)
+
+- **Disposition:** HELD `verification_pending`.
+- **Fixed:** `examples/09_embedded/simpleos_nvme_fw/fw/hil_queue.spl` now implements `NvmeQueues.sq_effective_depth()`, `cq_effective_depth()`, `sq_can_fetch()`, and `cq_is_full()`, adds `sq_nsid` preservation, adds invalid-slot and length-bounds guards in `sq_fetch()`/`cq_reap()`, and wraps ring indices with `% depth`.
+- Frozen seed (`sha256: a8f042a865d3ff529da55ac11b299f76e706df66f61d987166fbea1752ef39e1`):
+  - `examples/09_embedded/simpleos_nvme_fw/fw/task_pool_fail_closed_check.spl`: `TASK POOL CLOSED OK` (`rc=0`; was `rc=70`).
+  - `hil_queue_selftest()` (via trap-cleaned temp driver): `HIL_QUEUE_SELFTEST_FAILURES=0` (73/73 assertions PASS, `rc=0`).
+  - `test/01_unit/app/nvme_firmware/nvme_gen_budget_prevention_spec.spl`: `6/6 PASS` (`rc=0`).
+  - `test/01_unit/app/bug/seed_timeout_directive_spec.spl`: `1/1 PASS` (`rc=0`).
+  - `test/01_unit/examples/nvme_fw_pool_hardened_spec.spl`: `6/6 PASS` (`rc=0`).
+- **Remaining blocker:** `crit_m2_b4_nvme_gen_e2e_native` (`selfhosted_native`, `stage3`, `native`, `llvm`) remains `not_run` (`artifact_digest=""`) awaiting compiled self-hosted execution of `nvme_gen_*` specs.
+- Evidence: `doc/08_tracking/evidence/wave_o2_simple_fixes_and_vp_2026-12-22.md`.

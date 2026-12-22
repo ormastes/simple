@@ -63,17 +63,85 @@ shard_files() ( # legacy -> sorted shard paths (may be empty)
 
 AWK_ROWID='function rowid(s) { sub(/\r$/, "", s); sub(/^[ \t]+/, "", s); sub(/,.*/, "", s); sub(/[ \t]+$/, "", s); return s }'
 
+snapshot_merge_inputs() (
+    _paths=$1; _snapshot=$2
+    set --
+    while IFS= read -r _source; do
+        [ ! -L "$_source" ] && [ -f "$_source" ] && [ -r "$_source" ] || return 1
+        set -- "$@" "$_source"
+        if [ -e "$_source.wal" ] || [ -L "$_source.wal" ]; then
+            [ ! -L "$_source.wal" ] && [ -f "$_source.wal" ] && [ -r "$_source.wal" ] || return 1
+            set -- "$@" "$_source.wal"
+        fi
+        # One copy process per bounded batch, including large shard registries.
+        if [ "$#" -ge 64 ]; then
+            cp -P "$@" "$_snapshot" || return 1
+            set --
+        fi
+        printf '%s\n' "$_snapshot/${_source##*/}" || return 1
+    done < "$_paths" > "$_snapshot/.manifest"
+    [ "$#" -eq 0 ] || cp -P "$@" "$_snapshot" || return 1
+    for _copy in "$_snapshot/"*.sdn; do
+        [ -e "$_copy" ] || [ -L "$_copy" ] || continue
+        [ ! -L "$_copy" ] && [ ! -L "$_copy.wal" ] && [ -f "$_copy" ] || return 1
+    done
+)
+
+snapshot_merge_target() (
+    _paths=$1; _snapshot=$2; _source=$3
+    _copy="$_snapshot/${_source##*/}"
+    if SHARD_PATHS="$_paths" SHARD_SOURCE="$_source" SHARD_COPY="$_copy" awk '
+        BEGIN {
+            paths = ENVIRON["SHARD_PATHS"]
+            while ((rc = (getline path < paths)) > 0) {
+                if (path == ENVIRON["SHARD_SOURCE"]) {
+                    if (++matched > 1) exit 2
+                    path = ENVIRON["SHARD_COPY"]
+                }
+                print path
+            }
+            if (rc < 0) exit 2
+            if (!matched) exit 3
+        }
+    ' > "$_snapshot/.manifest"; then
+        capture_shard_file "$_source" "$_copy" && [ -f "$_copy" ] || return 1
+    else
+        [ "$?" -eq 3 ] && [ ! -e "$_source" ] && [ ! -L "$_source" ] || return 1
+    fi
+    capture_shard_file "$_source.wal" "$_copy.wal"
+)
+
 # merged: splice shards into the legacy body.
 # Pass shard paths via a manifest file rather than `-v shards=...`: BSD/macOS
 # awk rejects literal newlines inside `-v` variable values.
 cmd_merged() (
     _legacy=${1:-$DEFAULT_LEGACY}
+    _observed=${2:-}
+    _target=${3:-}
     [ -f "$_legacy" ] || die "$_legacy not found"
     [ -r "$_legacy" ] || die "$_legacy not readable"
+    if [ -n "$_observed" ]; then
+        _shard_dir=$(shard_dir_of "$_legacy")
+        [ -d "$_shard_dir" ] || die "merged: shard directory disappeared $_shard_dir"
+        case "$_target" in *[!A-Za-z0-9_.-]*) die "bad snapshot bug id '$_target'" ;; esac
+    fi
     _manifest=$(mktemp) || die "merged: cannot create shard manifest"
     trap 'rm -f "$_manifest"' 0
     shard_files "$_legacy" > "$_manifest" || die "merged: cannot list shards"
-    SHARD_MANIFEST="$_manifest" awk "$AWK_ROWID"'
+    _read_paths=$_manifest
+    if [ -n "$_observed" ]; then
+        # AWK consumes the same private copies the writer compares before publication.
+        [ -d "$_observed" ] && [ ! -L "$_observed" ] && [ ! -e "$_observed/.manifest" ] ||
+            die "merged: invalid snapshot directory"
+        if [ -n "$_target" ]; then
+            snapshot_merge_target "$_manifest" "$_observed" "$_shard_dir/$_target.sdn" ||
+                die "merged: cannot snapshot target shard $_target"
+        else
+            snapshot_merge_inputs "$_manifest" "$_observed" || die "merged: cannot snapshot shards"
+        fi
+        _read_paths="$_observed/.manifest"
+    fi
+    SHARD_MANIFEST="$_read_paths" awk "$AWK_ROWID"'
     function flush(    i, n) {
         if (cur != "" && (cur in extra_n)) {
             n = extra_n[cur]
@@ -119,7 +187,11 @@ cmd_merged() (
                 printf "\n"
             }
         }
-    }' "$_legacy"
+    }' "$_legacy" || exit $?
+    if [ -n "$_observed" ]; then
+        [ -d "$_shard_dir" ] || die "merged: shard directory disappeared $_shard_dir"
+        printf '%s\n%s\n' "$_legacy" "$_target" > "$_observed/.complete"
+    fi
 )
 
 # extract: the unsealed shard body for one id out of a merged file.
@@ -182,25 +254,46 @@ shard_wal_is_idle() (
 
 cmd_write() (
     _id=$1; _src=$2; _legacy=${3:-$DEFAULT_LEGACY}
+    _observed=${4:-}
     case "$_id" in *[!A-Za-z0-9_.-]*|"") die "bad bug id '$_id'" ;; esac
-    _d=$(shard_dir_of "$_legacy"); mkdir -p "$_d" || die "cannot create $_d"
+    _d=$(shard_dir_of "$_legacy")
+    if [ -n "$_observed" ]; then
+        [ -d "$_d" ] || die "shard directory disappeared $_d"
+    else
+        mkdir -p "$_d" || die "cannot create $_d"
+    fi
     _out="$_d/$_id.sdn"
     [ ! -d "$_out" ] && [ ! -L "$_out" ] || die "invalid shard destination $_out"
     _stage=$(mktemp -d "$_d/.shard-write.XXXXXXXX") || die "cannot stage shard $_out"
     trap 'rm -rf "$_stage"' 0
     # Ordinary shell callers hold the registry lease. SDK writers can publish
     # independently, so refuse observed pending journals or changed preimages.
-    capture_shard_file "$_out" "$_stage/previous" || die "cannot observe shard $_out"
-    capture_shard_file "$_out.wal" "$_stage/journal" || die "cannot read shard WAL $_out.wal"
-    shard_wal_is_idle "$_stage/journal" "$_stage/checkpoint" || die "pending or invalid shard WAL $_out.wal"
+    if [ -n "$_observed" ]; then
+        {
+            IFS= read -r _observed_legacy && IFS= read -r _observed_target
+        } < "$_observed/.complete" && [ "$_observed_legacy" = "$_legacy" ] ||
+            die "missing completed snapshot for $_legacy"
+        [ -z "$_observed_target" ] || [ "$_observed_target" = "$_id" ] ||
+            die "shard $_id is outside the merged snapshot"
+        _before="$_observed/$_id.sdn"
+        _journal="$_before.wal"
+        shard_file_matches_capture "$_out" "$_before" || die "target shard changed since merge $_out"
+        shard_file_matches_capture "$_out.wal" "$_journal" || die "shard WAL changed since merge $_out.wal"
+    else
+        _before="$_stage/previous"
+        _journal="$_stage/journal"
+        capture_shard_file "$_out" "$_before" || die "cannot observe shard $_out"
+        capture_shard_file "$_out.wal" "$_journal" || die "cannot read shard WAL $_out.wal"
+    fi
+    shard_wal_is_idle "$_journal" "$_stage/checkpoint" || die "pending or invalid shard WAL $_out.wal"
     _work="$_stage/$_id.sdn"
     cmd_extract "$_id" "$_src" > "$_work" || die "cannot write staged shard $_out"
     _alg=$(shard_algo) || die "cannot select seal algorithm for $_out"
     _hex=$(csm_hash_hex "$_alg" "$_work") || die "cannot hash staged shard $_out with $_alg"
     _new="$(csm_stem "$_out").${_alg}_$_hex.csm"
 
-    shard_file_matches_capture "$_out" "$_stage/previous" || die "target shard changed before publication $_out"
-    shard_file_matches_capture "$_out.wal" "$_stage/journal" || die "shard WAL changed before publication $_out.wal"
+    shard_file_matches_capture "$_out" "$_before" || die "target shard changed before publication $_out"
+    shard_file_matches_capture "$_out.wal" "$_journal" || die "shard WAL changed before publication $_out.wal"
 
     # Follow the legacy writer order. A reader may see both seals during the
     # replacement, which fails closed. Prune only after the bytes are published.

@@ -318,6 +318,41 @@ test('once pinned, a new base during packaging is refused without reselection', 
     assert.ok(!fs.existsSync(f.options.output));
 });
 
+test('an exact pull request refusal before fetching or publishing never retries or publishes', async (t) => {
+    const f = fixture(t);
+    const refusals = [
+        [{ state: 'closed', mergeable: null }, 'expected an open pull request'],
+        [{ mergeable: null }, 'mergeability is pending'],
+        [{ mergeable: false }, 'pull request is unmergeable'],
+        [{ mergeable: undefined }, 'invalid GitHub pull request mergeability value'],
+    ];
+    for (const [patch, diagnostic] of refusals) {
+        for (const final of [false, true]) {
+            let pulls = 0;
+            let fetches = 0;
+            let packed = false;
+            const api = endpoint => {
+                const value = f.api(endpoint);
+                if (!isPull(endpoint) || ++pulls === 1) return value;
+                return (final ? packed : true) ? { ...value, ...patch } : value;
+            };
+            const runGit = (exe, argv, config) => {
+                if (argv.includes('fetch')) fetches++;
+                const output = f.runGit(exe, argv, config);
+                if (argv.includes('pack-objects')) packed = true;
+                return output;
+            };
+            const wait = async () => assert.fail('a selected candidate must never wait or reselect');
+            const stage = final ? 'before publishing source' : 'before fetching source';
+            await assert.rejects(collectSelectedSource(headPinned(f), { api, runGit, wait }),
+                new RegExp(`${stage}: .*${diagnostic}`));
+            assert.equal(fetches, Number(final));
+            assert.equal(pulls, final ? 4 : 2);
+            assert.ok(!fs.existsSync(f.options.output));
+        }
+    }
+});
+
 test('old exact-SHA route never waits, and the CLI requires exactly one selector', async (t) => {
     const f = fixture(t);
     const wait = async () => assert.fail('exact SHA mode must never wait or reselect');
@@ -325,7 +360,7 @@ test('old exact-SHA route never waits, and the CLI requires exactly one selector
         const value = f.api(endpoint);
         return isPull(endpoint) ? { ...value, mergeable: null } : value;
     };
-    await assert.rejects(collectSelectedSource(f.options, { api, wait }), /expected an open, mergeable pull request/);
+    await assert.rejects(collectSelectedSource(f.options, { api, wait }), /before fetching source: .*mergeability is pending/);
     await assert.rejects(collectSelectedSource({ ...f.options, candidateSha: 'a'.repeat(40) }, { api: f.api, wait }),
         /does not match the exact requested candidate/);
     const producer = path.join(__dirname, '../pack-release-pr-source.cjs');

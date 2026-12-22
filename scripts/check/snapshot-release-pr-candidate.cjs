@@ -33,17 +33,19 @@ function sameDirectReleasePr(pull, options) {
         && pull.head?.repo?.id === options.repositoryId;
 }
 
-function candidateSample(api, prefix, options) {
+function candidateSample(api, prefix, options, stage) {
     const pull = api(`${prefix}/pulls/${options.pr}`);
     requireThat(positive(pull.id) && pull.number === options.pr && pull.state === 'open'
-        && pull.merged === false && pull.mergeable === true,
-    'expected an open, mergeable pull request');
+        && pull.merged === false, `${stage}: expected an open pull request with the requested identity`);
     requireThat(sameDirectReleasePr(pull, options),
-    'pull request must target the direct release branch from the same repository');
+        `${stage}: pull request must target the direct release branch from the same repository`);
     if (options.expectedHeadSha !== undefined) {
         requireThat(pull.head.sha === options.expectedHeadSha && pull.id === options.expectedPullId,
-            'head-pinned pull request identity changed after selection');
+            `${stage}: head-pinned pull request identity changed after selection`);
     }
+    requireThat(pull.mergeable !== null, `${stage}: GitHub pull request mergeability is pending for the exact candidate`);
+    requireThat(pull.mergeable !== false, `${stage}: GitHub reports the pull request is unmergeable`);
+    requireThat(pull.mergeable === true, `${stage}: invalid GitHub pull request mergeability value`);
     const branch = api(`${prefix}/branches/${encodeURIComponent(TARGET)}`);
     requireThat(branch.name === TARGET && branch.protected === true && SHA.test(branch.commit?.sha || ''),
         'expected an exact protected release tip');
@@ -84,21 +86,21 @@ async function selectFreshCandidate(api, options, wait = sleep) {
     throw new Refused('GitHub pull request mergeability is still pending after bounded retries');
 }
 
-function snapshotIdentity(api, options) {
+function snapshotIdentity(api, options, stage = 'verify exact pull request snapshot') {
     requireThat(REPOSITORY.test(options.repository || '') && positive(options.repositoryId) && positive(options.pr),
         'expected a repository, repository ID and pull request number');
     requireThat(SHA.test(options.candidateSha || '') && SHA.test(options.controlSha || '')
         && options.candidateSha !== options.controlSha, 'expected distinct exact candidate and control workflow SHAs');
     const prefix = 'repos/' + options.repository;
     verifyRepository(api, prefix, options);
-    const first = candidateSample(api, prefix, options);
+    const first = candidateSample(api, prefix, options, stage);
     protectedWorkflowRevision(api, prefix, options.controlSha);
     const commit = api(`${prefix}/git/commits/${first.candidate}`);
     requireThat(commit.sha === first.candidate && SHA.test(commit.tree?.sha || '')
         && Array.isArray(commit.parents) && commit.parents.length === 2
         && commit.parents[0]?.sha === first.base && commit.parents[1]?.sha === first.head,
     'candidate must be the exact commit with ordered release base and pull request head parents');
-    const last = candidateSample(api, prefix, options);
+    const last = candidateSample(api, prefix, options, stage);
     requireThat(last.pullId === first.pullId && last.base === first.base && last.head === first.head
         && last.candidate === first.candidate, 'pull request candidate changed during verification');
     return { ...first, tree: commit.tree.sha };

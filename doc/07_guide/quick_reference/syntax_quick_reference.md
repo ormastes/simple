@@ -885,6 +885,29 @@ Ada
 Anonymous
 ```
 
+### Nested Optional Access
+
+The interpreter example checks a complete chain, an absent intermediate
+field, and an absent receiver. Execution on the admitted release candidate is
+pending. [Safe navigation SSpec](../../../test/01_unit/compiler/hir/optional_chain_desugar_spec.spl)
+
+```simple:tag=example-optional-chain-short-circuit
+class OcBox:
+    v: i64
+    next: OcBox?
+
+val tail = OcBox(v: 3, next: nil)
+val head: OcBox? = Some(OcBox(v: 1, next: Some(tail)))
+val lone: OcBox? = Some(OcBox(v: 5, next: nil))
+val missing: OcBox? = nil
+
+assert((head?.next?.v ?? -1) == 3)
+assert((lone?.next?.v ?? -1) == -1)
+assert((missing?.next?.v ?? -1) == -1)
+```
+
+This excerpt illustrates a fallback across application fields.
+
 ```text
 # Try the profile first, then the account name, then a fallback.
 val display = user?.profile?.display_name ?? user?.name ?? "Anonymous"
@@ -1308,6 +1331,28 @@ see `doc/08_tracking/bug/match_statement_no_arm_silent_noop_2026-11-14.md`.
 
 ### Pattern Guards
 
+When a guard is false, matching continues to the next arm. This interpreter
+example checks the first arm, fallthrough to the second arm, and the default
+arm. Execution on the admitted release candidate is pending.
+[Pattern guard SSpec](../../../test/03_system/feature/usage/guard_clause_spec.spl)
+
+```simple:tag=example-pattern-guard-fallthrough
+fn classify(x: i64) -> text:
+    match x:
+        case n if n > 10:
+            "large"
+        case n if n > 0:
+            "small"
+        case _:
+            "non-positive"
+
+assert(classify(15) == "large")
+assert(classify(5) == "small")
+assert(classify(-5) == "non-positive")
+```
+
+These excerpts show the two spellings for a guarded match.
+
 ```text
 # Preferred: | -> with guards
 match value:
@@ -1445,6 +1490,11 @@ loop:
 ```
 
 ### With Statement (Context Managers)
+
+These excerpts illustrate the proposed context-manager syntax. The
+[context-manager SSpec](../../../test/03_system/feature/features/with_statement_basic_spec.spl)
+is marked in development, so automatic cleanup through `with` has no
+qualified execution mode in this reference.
 
 ```text
 with File.open("data.txt") as f:
@@ -1815,7 +1865,8 @@ defer file.close()
 
 ### with Statement for Resources
 
-Automatic cleanup with context managers:
+This illustrative excerpt shows how [context managers](#with-statement-context-managers)
+are intended to close one or more resources at scope exit.
 
 ```text
 # File automatically closed when block exits
@@ -1830,7 +1881,8 @@ with File.open("in.txt") as input, File.create("out.txt") as output:
 
 ### Async with Statement
 
-For async resources (network sockets, etc.):
+This illustrative excerpt shows the proposed async form for resources such
+as network sockets. It has no qualified execution mode in this reference.
 
 ```text
 async with await TcpStream.connect_str("127.0.0.1:8080") as stream:

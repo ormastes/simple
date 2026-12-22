@@ -51,6 +51,7 @@ typedef struct D3d12DeviceState {
     ID3D12Resource *uncertain_uav;
     ID3D12PipelineState *uncertain_pso;
     ID3D12RootSignature *uncertain_root_sig;
+    int64_t compute_ticket;
     ID3D12InfoQueue *info_queue;
     int64_t identity;
     char adapter_name[256];
@@ -82,6 +83,11 @@ typedef struct D3d12Submission {
     int phase;
     ID3D12Fence *fence;
     uint64_t target_value;
+    D3d12DeviceState *compute_owner;
+    ID3D12Resource *cbv;
+    ID3D12Resource *uav;
+    ID3D12PipelineState *pso;
+    ID3D12RootSignature *root_sig;
     struct D3d12Submission *next;
 } D3d12Submission;
 
@@ -502,6 +508,10 @@ static int d3d12_execute_and_wait_locked(D3d12DeviceState *ds) {
 
 static int d3d12_reset_cmd_list_locked(D3d12DeviceState *ds) {
     HRESULT hr;
+    if (ds->compute_ticket) {
+        d3d12_set_error("D3D12 compute ticket must retire before command recording");
+        return 0;
+    }
     if (ds->uncertain_cbv) {
         d3d12_set_error("D3D12 compute submission unresolved; destroy device before reuse");
         return 0;
@@ -753,6 +763,11 @@ int64_t spl_d3d12_destroy_device(int64_t dev) {
     D3d12DeviceState *ds;
     if (dev <= 0 || !d3d12_lock_enter()) return 0;
     ds = (D3d12DeviceState *)d3d12_handle_lookup_locked(dev, DX12_HANDLE_DEVICE);
+    if (ds && ds->compute_ticket) {
+        d3d12_set_error("D3D12 compute ticket must retire before device destruction");
+        d3d12_lock_leave();
+        return 0;
+    }
     if (ds && ds->uncertain_cbv && SUCCEEDED(ID3D12Device_GetDeviceRemovedReason(ds->device))) {
         uint64_t target = ds->next_fence_value++;
         HRESULT hr = ID3D12CommandQueue_Signal(ds->queue, ds->queue_fence, target);
@@ -1144,9 +1159,9 @@ int64_t spl_d3d12_destroy_cs(int64_t cs_handle) {
     return 1;
 }
 
-int64_t spl_d3d12_dispatch_uav_cbv(int64_t dev, int64_t cs_handle, int64_t uav0_buf,
+static int64_t d3d12_dispatch_uav_cbv(int64_t dev, int64_t cs_handle, int64_t uav0_buf,
                                    int64_t cbuf_ptr, int64_t cbuf_len,
-                                   int64_t gx, int64_t gy, int64_t gz) {
+                                   int64_t gx, int64_t gy, int64_t gz, int ticketed) {
     D3d12DeviceState *ds;
     D3d12ComputeShaderState *cs;
     D3d12BufferState *uav_bs;
@@ -1159,8 +1174,13 @@ int64_t spl_d3d12_dispatch_uav_cbv(int64_t dev, int64_t cs_handle, int64_t uav0_
     HRESULT hr;
     int ok = 0;
     int submitted = 0;
+    D3d12Submission *ticket = NULL;
+    int64_t result = 0;
 
     if (dev <= 0 || cs_handle <= 0 || uav0_buf <= 0 || gx <= 0 || gy <= 0 || gz <= 0) return 0;
+    if (ticketed && (gx > D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION ||
+                     gy > D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION ||
+                     gz > D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION)) return 0;
     if (cbuf_len < 0 || cbuf_len > SPL_D3D12_CBUF_MAX_BYTES) return 0;
     if (cbuf_len > 0 && !cbuf_src) return 0;
     if (cbuf_len > 0) {
@@ -1171,9 +1191,15 @@ int64_t spl_d3d12_dispatch_uav_cbv(int64_t dev, int64_t cs_handle, int64_t uav0_
     ds = (D3d12DeviceState *)d3d12_handle_lookup_locked(dev, DX12_HANDLE_DEVICE);
     cs = (D3d12ComputeShaderState *)d3d12_handle_lookup_locked(cs_handle, DX12_HANDLE_CS);
     uav_bs = (D3d12BufferState *)d3d12_handle_lookup_locked(uav0_buf, DX12_HANDLE_BUFFER);
-    if (!ds || !cs || !uav_bs || cs->dev_handle != dev || uav_bs->dev_handle != dev) {
+    if (!ds || !cs || !uav_bs || ds->compute_ticket || ds->uncertain_cbv ||
+        cs->dev_handle != dev || uav_bs->dev_handle != dev) {
         d3d12_lock_leave();
         return 0;
+    }
+    if (ticketed) {
+        if (ds->in_batch || g_next_sub_id == INT64_MAX || ds->next_fence_value == UINT64_MAX) goto done;
+        ticket = calloc(1, sizeof(*ticket));
+        if (!ticket) goto done;
     }
 
     hr = d3d12_create_committed_buffer(ds->device, D3D12_HEAP_TYPE_UPLOAD, cbv_size,
@@ -1202,6 +1228,33 @@ int64_t spl_d3d12_dispatch_uav_cbv(int64_t dev, int64_t cs_handle, int64_t uav0_
     uav_barrier.UAV.pResource = uav_bs->resource;
     ID3D12GraphicsCommandList_ResourceBarrier(ds->cmd_list, 1, &uav_barrier);
 
+    if (ticket) {
+        ID3D12CommandList *lists[] = {(ID3D12CommandList *)ds->cmd_list};
+        if (FAILED(ID3D12GraphicsCommandList_Close(ds->cmd_list))) goto done;
+        ticket->id = g_next_sub_id++;
+        ticket->compute_owner = ds;
+        ticket->fence = ds->queue_fence;
+        ticket->cbv = cbv_res;
+        ticket->uav = uav_bs->resource;
+        ticket->pso = cs->pso;
+        ticket->root_sig = cs->root_sig;
+        ID3D12Fence_AddRef(ticket->fence);
+        ID3D12Resource_AddRef(ticket->uav);
+        ID3D12PipelineState_AddRef(ticket->pso);
+        ID3D12RootSignature_AddRef(ticket->root_sig);
+        cbv_res = NULL;
+        ds->compute_ticket = ticket->id;
+        ticket->next = g_submissions;
+        g_submissions = ticket;
+        ID3D12CommandQueue_ExecuteCommandLists(ds->queue, 1, lists);
+        ticket->target_value = ds->next_fence_value++;
+        hr = ID3D12CommandQueue_Signal(ds->queue, ticket->fence, ticket->target_value);
+        ticket->phase = SUCCEEDED(hr) ? SPL_D3D12_SUBMISSION_SUBMITTED : SPL_D3D12_SUBMISSION_UNKNOWN;
+        result = ticket->id;
+        ticket = NULL;
+        goto done;
+    }
+
     ok = d3d12_execute_and_wait_with_submission_locked(ds, &submitted);
     if (ok && (ID3D12Fence_GetCompletedValue(ds->queue_fence) == UINT64_MAX ||
                FAILED(ID3D12Device_GetDeviceRemovedReason(ds->device)))) {
@@ -1219,11 +1272,23 @@ int64_t spl_d3d12_dispatch_uav_cbv(int64_t dev, int64_t cs_handle, int64_t uav0_
         ds->uncertain_root_sig = cs->root_sig;
         ID3D12RootSignature_AddRef(ds->uncertain_root_sig);
     }
+    result = ok ? 1 : 0;
 
 done:
+    free(ticket);
     if (cbv_res) ID3D12Resource_Release(cbv_res);
     d3d12_lock_leave();
-    return ok ? 1 : 0;
+    return result;
+}
+
+int64_t spl_d3d12_dispatch_uav_cbv(int64_t dev, int64_t cs, int64_t uav0_buf,
+                                  int64_t cbuf_ptr, int64_t cbuf_len, int64_t gx, int64_t gy, int64_t gz) {
+    return d3d12_dispatch_uav_cbv(dev, cs, uav0_buf, cbuf_ptr, cbuf_len, gx, gy, gz, 0);
+}
+
+int64_t spl_d3d12_submit_compute_uav_cbv(int64_t dev, int64_t cs, int64_t uav0_buf,
+                                         int64_t cbuf_ptr, int64_t cbuf_len, int64_t gx, int64_t gy, int64_t gz) {
+    return d3d12_dispatch_uav_cbv(dev, cs, uav0_buf, cbuf_ptr, cbuf_len, gx, gy, gz, 1);
 }
 
 /* --------------------------------------------------------------------------
@@ -1251,7 +1316,7 @@ int64_t spl_d3d12_begin_batch(int64_t dev) {
     D3d12DeviceState *ds;
     if (dev <= 0 || !d3d12_lock_enter()) return 0;
     ds = (D3d12DeviceState *)d3d12_handle_lookup_locked(dev, DX12_HANDLE_DEVICE);
-    if (!ds || ds->uncertain_cbv) {
+    if (!ds || ds->uncertain_cbv || ds->compute_ticket) {
         d3d12_lock_leave();
         return 0;
     }
@@ -1269,7 +1334,8 @@ int64_t spl_d3d12_submit_batch(int64_t dev) {
 
     if (dev <= 0 || !d3d12_lock_enter()) return 0;
     ds = (D3d12DeviceState *)d3d12_handle_lookup_locked(dev, DX12_HANDLE_DEVICE);
-    if (!ds || ds->uncertain_cbv || !ds->queue || !ds->queue_fence) {
+    if (!ds || ds->uncertain_cbv || ds->compute_ticket || !ds->queue || !ds->queue_fence ||
+        g_next_sub_id == INT64_MAX || ds->next_fence_value == UINT64_MAX) {
         d3d12_lock_leave();
         return 0;
     }
@@ -1300,6 +1366,20 @@ int64_t spl_d3d12_submit_batch(int64_t dev) {
 }
 
 static int d3d12_observe_submission_locked(D3d12Submission *sub) {
+    D3d12DeviceState *owner = sub->compute_owner;
+    if (owner && (sub->phase == SPL_D3D12_SUBMISSION_UNKNOWN ||
+                  sub->phase == SPL_D3D12_SUBMISSION_SUBMITTED) &&
+        FAILED(ID3D12Device_GetDeviceRemovedReason(owner->device))) {
+        sub->phase = SPL_D3D12_SUBMISSION_DEVICE_LOST;
+    }
+    if (sub->phase == SPL_D3D12_SUBMISSION_UNKNOWN &&
+        owner->next_fence_value != UINT64_MAX) {
+        uint64_t target = owner->next_fence_value++;
+        if (SUCCEEDED(ID3D12CommandQueue_Signal(owner->queue, sub->fence, target))) {
+            sub->target_value = target;
+            sub->phase = SPL_D3D12_SUBMISSION_SUBMITTED;
+        }
+    }
     if (sub->phase == SPL_D3D12_SUBMISSION_SUBMITTED) {
         uint64_t completed = ID3D12Fence_GetCompletedValue(sub->fence);
         if (completed == UINT64_MAX) {
@@ -1391,9 +1471,10 @@ int64_t spl_d3d12_retire_submission(int64_t sub_id) {
     while (*link) {
         if ((*link)->id == sub_id) {
             sub = *link;
-            if (d3d12_observe_submission_locked(sub) == SPL_D3D12_SUBMISSION_SUBMITTED) {
+            int phase = d3d12_observe_submission_locked(sub);
+            if (phase == SPL_D3D12_SUBMISSION_SUBMITTED || phase == SPL_D3D12_SUBMISSION_UNKNOWN) {
                 d3d12_lock_leave();
-                return SPL_D3D12_SUBMISSION_SUBMITTED;
+                return phase;
             }
             *link = sub->next;
             break;
@@ -1403,6 +1484,13 @@ int64_t spl_d3d12_retire_submission(int64_t sub_id) {
     if (!sub) {
         d3d12_lock_leave();
         return -1;
+    }
+    if (sub->compute_owner) {
+        ID3D12Resource_Release(sub->cbv);
+        ID3D12Resource_Release(sub->uav);
+        ID3D12PipelineState_Release(sub->pso);
+        ID3D12RootSignature_Release(sub->root_sig);
+        sub->compute_owner->compute_ticket = 0;
     }
     if (sub->fence) ID3D12Fence_Release(sub->fence);
     free(sub);

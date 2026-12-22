@@ -1,0 +1,61 @@
+#!/bin/sh
+# Physical GT 705 test of the released OpenCL and Direct3D font shader literals.
+set -eu
+[ "$#" -eq 2 ] || { echo "usage: $0 CANDIDATE_COMMIT NEW_ABSOLUTE_EVIDENCE_DIR" >&2; exit 2; }
+revision=$1
+destination=$2
+case "$destination" in /*|[A-Za-z]:/*) ;; *) echo 'absolute evidence path required' >&2; exit 2 ;; esac
+[ ! -e "$destination" ] && [ ! -L "$destination" ] || { echo 'fresh evidence path required' >&2; exit 2; }
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
+unset HOST_SHS_LOADED CL _CL_ LINK _LINK_
+. "$root/scripts/lib/host.shs"
+[ "$(host_os)" = windows ] || { echo 'Windows x64 developer environment required' >&2; exit 2; }
+[ "${VSCMD_ARG_TGT_ARCH:-}" = x64 ] || { echo 'initialize the MSVC x64 environment' >&2; exit 2; }
+check_source() {
+    [ "$(git --no-replace-objects -C "$root" rev-parse HEAD)" = "$revision" ] &&
+        git --no-replace-objects -C "$root" diff --quiet HEAD --
+}
+check_source || { echo 'exact clean tracked candidate required' >&2; exit 2; }
+command -v clang-cl >/dev/null && command -v node >/dev/null || { echo 'Clang-cl and Node.js required' >&2; exit 2; }
+
+mkdir -- "$destination"
+out=$(CDPATH= cd -- "$destination" && pwd -P)
+win_root=$(host_path_native "$root" w)
+win_out=$(host_path_native "$out" w)
+cd "$out"
+node "$root/scripts/check/fixtures/emit_windows_font_parity_sources.cjs" "$win_root" "$revision" "$win_out" > shaders.txt
+clang-cl --version > clang-version.txt
+sh "$root/scripts/build/build_spl_directx.shs" --msvc --no-selftest > build-dll.log 2>&1
+cp "$root/build/sffi/spl_directx.dll" .
+MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' clang-cl /nologo /std:c11 /O2 /W4 /WX \
+    "/I$win_root/src/runtime/spl_directx" "$win_root/src/runtime/tests/windows_font_gpu_parity_harness.c" \
+    "/Fe:$win_out/windows_font_gpu_parity.exe" /link "$win_root/build/sffi/spl_directx.lib" kernel32.lib dxgi.lib \
+    > build-harness.log 2>&1
+status=0
+MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' "$out/windows_font_gpu_parity.exe" \
+    "$win_out/font.cl" "$win_out/font.hlsl" > probe.log 2> probe.err || status=$?
+printf '%s\n' "$status" > probe.status
+[ "$status" -eq 0 ] || { cat probe.err >&2; exit "$status"; }
+tr -d '\r' < probe.log | awk '
+    /^pixel=/ { pixels++ }
+    /^font_parity=clip-left compared=30 changed=[1-9][0-9]* untouched=[1-9][0-9]*$/ { left++ }
+    /^font_parity=clip-bottom-right compared=30 changed=[1-9][0-9]* untouched=[1-9][0-9]*$/ { right++ }
+    /^PASS Windows physical OpenCL and Direct3D11 production font kernels$/ { pass++ }
+    END { exit !(pixels == 60 && left == 1 && right == 1 && pass == 1) }
+' || { echo 'incomplete font parity evidence' >&2; exit 1; }
+check_source || { echo 'candidate changed during probe' >&2; exit 2; }
+compiler_sha=$(host_sha256_file "$(command -v clang-cl)")
+provider_sha=$(host_sha256_file spl_directx.dll)
+harness_sha=$(host_sha256_file windows_font_gpu_parity.exe)
+pixel_log_sha=$(host_sha256_file probe.log)
+{
+    printf 'source_commit=%s\n' "$revision"
+    printf 'target=x86_64-pc-windows-msvc\n'
+    printf 'clang_cl_sha256=%s\n' "$compiler_sha"
+    printf 'spl_directx_sha256=%s\n' "$provider_sha"
+    printf 'harness_sha256=%s\n' "$harness_sha"
+    printf 'pixel_log_sha256=%s\n' "$pixel_log_sha"
+    cat shaders.txt
+    printf 'status=pass checked_pixels_per_backend=60\n'
+} > receipt.env
+cat receipt.env

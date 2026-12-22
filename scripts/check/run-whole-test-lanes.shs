@@ -43,6 +43,9 @@ ROOT="$DEFAULT_ROOT"
 DRY_RUN=0
 TRACE_QUEUE=0
 LANGUAGE_REFERENCE=0
+J03_SPEC=test/02_integration/app/fixtures/j03_authored_locator_snapshot_spec.spl
+J03_GATE=scripts/check/trace-enforce-gate.shs
+J03_TRACKED_INPUTS="$J03_SPEC $J03_GATE scripts/check/trace-queue-anchors.shs scripts/lib/host.shs config/simple.test.sdn"
 SUMMARY_FILE=whole-test-lanes.sdn
 SELFTEST=0
 PRODUCER_PHASE=""
@@ -59,7 +62,7 @@ BLOCKED_REASON=""
 
 usage() {
     cat <<'USAGE'
-usage: sh scripts/check/run-whole-test-lanes.shs --lane <all|md|comment|unit|sspec|typed-queue> [OPTIONS]
+usage: sh scripts/check/run-whole-test-lanes.shs --lane <all|md|comment|unit|sspec|typed-queue|j03-authored-locators> [OPTIONS]
 
 Options:
   --lane <name>            all (md, comment, unit, sspec), one lane, or typed-queue (attested native only)
@@ -75,6 +78,8 @@ Options:
   --compiler-source-commit <sha>  Full CLI source commit
   --producer-source-commit <sha>  Admitted producer source commit
   --trace-queue            Require fresh interpreter S1/S2 evidence before the attested sspec lane
+  --lane j03-authored-locators
+                           Explicit attested interpreter lane for typed snapshot extraction
   --language-reference     Profile three authored guides separately (md, interpreter, stamped
                            --compiler and explicit resolver outputs required, see below).
                            --root must be the clean Git checkout of --source-commit.
@@ -687,7 +692,7 @@ validate_compiler() {
         return 2
     fi
 
-    if [ "$LANGUAGE_REFERENCE" -eq 1 ] || [ "$TRACE_QUEUE" -eq 1 ]; then
+    if [ "$LANGUAGE_REFERENCE" -eq 1 ] || [ "$TRACE_QUEUE" -eq 1 ] || [ "$LANE" = j03-authored-locators ]; then
         resolve_focused_test_runner || return 2
     fi
     _vc_ver_out=$("$_vc_abs" --version 2>&1)
@@ -840,11 +845,16 @@ exec_lane_command() (
     shift 2
     export SIMPLE_BINARY="$_elc_compiler" SIMPLE_TEST_BINARY="$_elc_compiler"
     unset SIMPLE_SDOCTEST_REVIEWED_EVIDENCE
-    if [ "$LANGUAGE_REFERENCE" -eq 1 ] || [ "$TRACE_QUEUE" -eq 1 ]; then
+    if [ "$LANGUAGE_REFERENCE" -eq 1 ] || [ "$TRACE_QUEUE" -eq 1 ] || [ "$LANE" = j03-authored-locators ]; then
         # The admitted CLI must also execute any child source runs.
         export SIMPLE_NO_BOOTSTRAP_DELEGATE=1
         export_focused_test_tool_environment
         focused_test_runner_current || exit 2
+    fi
+    if [ "$LANE" = j03-authored-locators ]; then
+        export SIMPLE_LIB=src SIMPLE_J03_FIXTURE_MANIFEST_SHA256="$_rl_j03_manifest"
+        SIMPLE_J03_FIXTURE_READY=$(host_path_native "$_rl_j03_ready") || exit 2
+        export SIMPLE_J03_FIXTURE_READY
     fi
     if [ "$LANGUAGE_REFERENCE" -eq 1 ]; then
         export SIMPLE_LIB=src SIMPLE_SDOCTEST_PROFILE=1 SIMPLE_SDOCTEST_REVIEWED_EVIDENCE=1
@@ -922,6 +932,17 @@ whole_test_lane:
 EOF
         if [ -n "$RESOLVED_TEST_RUNNER_DIGEST" ]; then
             printf '  test_runner_digest: "%s"\n' "$RESOLVED_TEST_RUNNER_DIGEST"
+        fi
+        if [ "$_wls_lane" = j03-authored-locators ] && [ "$_wls_status" = pass ]; then
+            cat <<EOF
+  evidence_scope: typed-snapshot-extraction
+  fixture_ready: "${_rl_j03_ready#"$_rl_out"/}"
+  fixture_manifest_sha256: "$_rl_j03_manifest"
+  fixture_bundle_sha256: "$_rl_j03_bundle"
+  gate_sha256: "$_rl_j03_gate"
+  spec_sha256: "$_rl_j03_spec"
+  log_sha256: "$_rl_j03_log"
+EOF
         fi
     } > "$_wls_file"
 }
@@ -1054,6 +1075,19 @@ typed_queue_drivers_valid() (
 )
 
 # Bind the candidate to this checkout, independent of a caller's Git context.
+j03_fixture_identity() (
+    _jfi_root=$1
+    _jfi_ready=$2
+    [ -d "$_jfi_ready" ] && [ ! -L "$_jfi_ready" ] || exit 2
+    for _jfi_file in "$_jfi_ready/fixture.sdn" "$_jfi_ready/snapshots.bundle" \
+        "$_jfi_root/$J03_GATE" "$_jfi_root/$J03_SPEC"; do
+        [ -f "$_jfi_file" ] && [ ! -L "$_jfi_file" ] || exit 2
+        _jfi_hash=$(file_sha256 "$_jfi_file")
+        [ "${#_jfi_hash}" -eq 64 ] && ! printf '%s' "$_jfi_hash" | grep -q '[^0-9a-f]' || exit 2
+        printf '%s\n' "$_jfi_hash"
+    done
+)
+
 reference_checkout_valid() (
     unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
     CDPATH= cd -- "$1" || exit 1
@@ -1078,6 +1112,29 @@ reference_checkout_valid() (
             echo "ERROR — focused checkout has an unverifiable Markdown input: $_ref_unchecked" >&2
             exit 1
         fi
+    elif [ "$LANE" = j03-authored-locators ]; then
+        # Word splitting is intentional for the fixed, whitespace-free input paths.
+        _ref_entries=$(git -c core.fsmonitor=false ls-files -v --error-unmatch -- \
+            src $J03_TRACKED_INPUTS) || exit 1
+        if printf '%s\n' "$_ref_entries" | LC_ALL=C grep -q '^[a-zS] '; then
+            echo "ERROR — focused checkout has an unverifiable J03 input" >&2
+            exit 1
+        fi
+        for _ref_input in $J03_TRACKED_INPUTS; do
+            _ref_tree_entry=$(git ls-tree --format='%(objectmode) %(objectname)' "$SOURCE_COMMIT" -- "$_ref_input") || exit 1
+            if [ ! -f "$_ref_input" ] || [ -L "$_ref_input" ] ||
+                    ! _ref_raw_blob=$(git hash-object --no-filters -- "$_ref_input") ||
+                    { [ "$_ref_tree_entry" != "100644 $_ref_raw_blob" ] && [ "$_ref_tree_entry" != "100755 $_ref_raw_blob" ]; }; then
+                echo "ERROR — raw J03 input differs from committed regular file: $_ref_input" >&2
+                exit 1
+            fi
+        done
+        _ref_ignored=$(git -c core.quotePath=false ls-files --others --ignored --exclude-standard -- 'src/*.spl' 'test/*.spl') ||
+            exit 1
+        if [ -n "$_ref_ignored" ]; then
+            printf 'ERROR — ignored Simple source in J03 checkout:\n%s\n' "$_ref_ignored" >&2
+            exit 1
+        fi
     elif [ "$LANE" = typed-queue ] && ! typed_queue_drivers_valid; then
         echo "ERROR — focused checkout has missing or mismatched typed queue drivers" >&2
         exit 1
@@ -1100,13 +1157,13 @@ run_lanes() {
     case "$_rl_lane" in
         all) _rl_list="md comment unit sspec" ;;
         typed-queue) _rl_list="typed-queue-local typed-queue-api" ;;
-        md|comment|unit|sspec) _rl_list="$_rl_lane" ;;
+        md|comment|unit|sspec|j03-authored-locators) _rl_list="$_rl_lane" ;;
         *)
-            echo "ERROR — invalid --lane '$_rl_lane' (expected all|md|comment|unit|sspec|typed-queue)" >&2
+            echo "ERROR — invalid --lane '$_rl_lane' (see --help)" >&2
             return 2 ;;
     esac
 
-    if [ "$LANGUAGE_REFERENCE" -eq 1 ] || [ "$LANE" = typed-queue ]; then
+    if [ "$LANGUAGE_REFERENCE" -eq 1 ] || [ "$LANE" = typed-queue ] || [ "$LANE" = j03-authored-locators ]; then
         _rl_git_vars=$(git rev-parse --local-env-vars) || {
             write_blocked_receipts "$_rl_lane" "$_rl_mode" "$_rl_out" "cannot isolate focused checkout Git inputs"
             return 2
@@ -1137,7 +1194,8 @@ run_lanes() {
         return 2
     fi
 
-    if { [ "$LANGUAGE_REFERENCE" -eq 1 ] || [ "$LANE" = typed-queue ]; } && ! reference_checkout_valid "$_rl_root"; then
+    if { [ "$LANGUAGE_REFERENCE" -eq 1 ] || [ "$LANE" = typed-queue ] || [ "$LANE" = j03-authored-locators ]; } &&
+            ! reference_checkout_valid "$_rl_root"; then
         write_blocked_receipts "$_rl_lane" "$_rl_mode" "$_rl_out" "focused checkout must be clean at the candidate commit"
         return 2
     fi
@@ -1168,6 +1226,30 @@ run_lanes() {
             return 2
         fi
     fi
+    if [ "$LANE" = j03-authored-locators ]; then
+        if ! _rl_j03_dir=$(mktemp -d "$_rl_out/j03-fixture.XXXXXX") ||
+                ! (CDPATH= cd -- "$_rl_root" && sh "$J03_GATE" --selftest-j03-export "$_rl_j03_dir/handoff") \
+                    >"$_rl_out/j03-fixture-export.log" 2>&1 ||
+                ! _rl_j03_identity=$(j03_fixture_identity "$_rl_root" "$_rl_j03_dir/handoff/ready"); then
+            write_blocked_receipts "$_rl_lane" "$_rl_mode" "$_rl_out" "J03 fixture export failed (see j03-fixture-export.log)"
+            return 2
+        fi
+        _rl_j03_ready="$_rl_j03_dir/handoff/ready"
+        {
+            read -r _rl_j03_manifest
+            read -r _rl_j03_bundle
+            read -r _rl_j03_gate
+            read -r _rl_j03_spec
+        } <<EOF
+$_rl_j03_identity
+EOF
+        if ! reference_checkout_valid "$_rl_root" ||
+                [ "$(file_sha256 "$RESOLVED_COMPILER")" != "$RESOLVED_CLI_DIGEST" ] ||
+                ! focused_test_runner_current; then
+            write_blocked_receipts "$_rl_lane" "$_rl_mode" "$_rl_out" "J03 checkout or admitted tools changed before execution"
+            return 2
+        fi
+    fi
 
     _rl_dry_bool=false
     [ "$_rl_dry" -eq 1 ] && _rl_dry_bool=true
@@ -1191,6 +1273,7 @@ run_lanes() {
         _rl_total=$((_rl_total + 1))
         _rl_cur=$_rl_target
         _rl_kind=$_rl_target
+        _rl_single=0
         # Build the exact argv once for both the receipt and execution.
         case "$_rl_target" in
             *.md)
@@ -1207,6 +1290,7 @@ run_lanes() {
                 fi
                 set -- "$@" test/01_unit ;;
             sspec) set -- test test/02_integration test/03_system test/04_smoke ;;
+            j03-authored-locators) _rl_single=1; set -- test "$J03_SPEC" ;;
             typed-queue-local) set -- sh scripts/check/check-typed-queue.shs ;;
             typed-queue-api) set -- sh scripts/check/check-typed-queue.shs --api ;;
             *) return 2 ;;
@@ -1249,7 +1333,7 @@ run_lanes() {
             cat "$_rl_log"
             if [ "$_rl_lane" = typed-queue ] && [ "$_rl_rc" -ne 0 ]; then
                 echo "ERROR — $_rl_cur guard failed, no completed matrix credit" >&2
-            elif ! parse_lane_counts "$_rl_kind" "$_rl_log" && [ "$_rl_rc" -eq 0 ]; then
+            elif ! parse_lane_counts "$_rl_kind" "$_rl_log" "$_rl_single" && [ "$_rl_rc" -eq 0 ]; then
                 echo "ERROR — $_rl_cur did not report one complete, nonempty, passing lane summary" >&2
                 _rl_rc=2
             fi
@@ -1271,12 +1355,18 @@ run_lanes() {
             # A passing focused receipt can be consumed independently of the
             # summary. Check the checkout before publishing it.
             if [ -z "$_rl_blocked_reason" ] && [ "$_rl_rc" -eq 0 ] &&
-                    { [ "$LANGUAGE_REFERENCE" -eq 1 ] || [ "$_rl_lane" = typed-queue ] || [ "$TRACE_QUEUE" -eq 1 ]; }; then
+                    { [ "$LANGUAGE_REFERENCE" -eq 1 ] || [ "$_rl_lane" = typed-queue ] || [ "$TRACE_QUEUE" -eq 1 ] ||
+                      [ "$_rl_lane" = j03-authored-locators ]; }; then
                 if ! reference_checkout_valid "$_rl_root"; then
                     _rl_blocked_reason="focused checkout changed during execution"
                 elif [ "$TRACE_QUEUE" -eq 1 ] &&
                         { ! _rl_queue_after=$(trace_queue_evidence_snapshot "$_rl_out") || [ "$_rl_queue_after" != "$_rl_queue_snapshot" ]; }; then
                     _rl_blocked_reason="managed queue evidence missing or changed during SSpec"
+                elif [ "$_rl_lane" = j03-authored-locators ] &&
+                        { [ "$(j03_fixture_identity "$_rl_root" "$_rl_j03_ready")" != "$_rl_j03_identity" ] ||
+                          [ "$(file_sha256 "$RESOLVED_COMPILER")" != "$RESOLVED_CLI_DIGEST" ] ||
+                          ! _rl_j03_log=$(file_sha256 "$_rl_log") || [ "${#_rl_j03_log}" -ne 64 ]; }; then
+                    _rl_blocked_reason="J03 fixture or admitted CLI changed during SSpec, or raw log could not be pinned"
                 fi
             fi
             if [ -n "$_rl_blocked_reason" ]; then
@@ -1519,6 +1609,28 @@ mock_doctest_line() {
     fi
 }
 case "$*" in
+    *j03_authored_locator_snapshot_spec.spl*)
+        [ "$#" -eq 4 ] && [ "$1" = test ] &&
+            [ "$2" = test/02_integration/app/fixtures/j03_authored_locator_snapshot_spec.spl ] &&
+            [ "$3" = --no-db ] && [ "$4" = --mode=interpreter ] || exit 10
+        [ "${SIMPLE_LIB:-}" = src ] && [ "${SIMPLE_NO_BOOTSTRAP_DELEGATE:-}" = 1 ] &&
+            [ "${GIT_NO_REPLACE_OBJECTS:-}" = 1 ] && [ -z "${GIT_DIR:-}${GIT_CONFIG_COUNT:-}" ] || exit 11
+        j03_manifest="$SIMPLE_J03_FIXTURE_READY/fixture.sdn"
+        j03_bundle="$SIMPLE_J03_FIXTURE_READY/snapshots.bundle"
+        [ -s "$j03_manifest" ] && [ -s "$j03_bundle" ] &&
+            manifest_sum=$(sha256sum "$j03_manifest") && [ "${manifest_sum%% *}" = "$SIMPLE_J03_FIXTURE_MANIFEST_SHA256" ] &&
+            grep -Fq 'schema: "simple.trace-j03-git-fixture/v2"' "$j03_manifest" || exit 12
+        echo 'Files: 1 discovered, 1 executed'
+        case "${MOCK_J03_RESULT:-pass}" in
+            missing) ;;
+            zero) echo 'Results: 0 total, 0 passed, 0 failed' ;;
+            skipped) echo 'Results: 1 total, 1 passed, 0 failed, 1 skipped' ;;
+            duplicate) printf '%s\n' 'Results: 1 total, 1 passed, 0 failed' 'Results: 1 total, 1 passed, 0 failed' ;;
+            pass|changed)
+                if [ "${MOCK_J03_RESULT:-pass}" = changed ]; then printf 'drift\n' >> "$j03_bundle"; fi
+                echo 'Results: 1 total, 1 passed, 0 failed' ;;
+        esac
+        exit 0 ;;
     *--sdoctest*)
         case "${3:-}" in
             *.md)
@@ -1857,6 +1969,75 @@ EOF
     st_expect_grep "live-fail-comment-rc" "$_st_dir/out_live_fail/comment.sdn" "exit_code: 1"
     st_expect_grep "live-fail-ran-remaining" "$_st_dir/out_live_fail/sspec.sdn" "status: pass"
 
+    # J03 uses the stock export and a mock CLI for the wrapper/receipt boundary.
+    _st_j03_root="$_st_dir/j03-checkout"
+    _st_j03_out="$_st_dir/out-j03"
+    _st_j03_lane="$_st_j03_out/j03-authored-locators.sdn"
+    _st_j03_summary="$_st_j03_out/j03-authored-locators-summary.sdn"
+    mkdir -p "$_st_j03_root/scripts/check" "$_st_j03_root/scripts/lib" "$_st_j03_root/${J03_SPEC%/*}" \
+        "$_st_j03_root/src" "$_st_j03_root/config" || exit 2
+    cp "$DEFAULT_ROOT/$J03_SPEC" "$_st_j03_root/$J03_SPEC" &&
+        cp "$SCRIPT_DIR/../lib/host.shs" "$_st_j03_root/scripts/lib/" &&
+        cp "$DEFAULT_ROOT/$J03_GATE" "$SCRIPT_DIR/trace-queue-anchors.shs" "$_st_j03_root/scripts/check/" || exit 2
+    : > "$_st_j03_root/src/fixture_source.spl"
+    : > "$_st_j03_root/config/simple.test.sdn"
+    for _st_j03_file in $J03_TRACKED_INPUTS; do
+        printf '%s filter=j03-test\n' "$_st_j03_file"
+    done > "$_st_j03_root/.gitattributes"
+    git init -q "$_st_j03_root" &&
+        git -C "$_st_j03_root" config filter.j03-test.clean "sed '/^# filtered physical J03 bytes$/d'" &&
+        git -C "$_st_j03_root" -c core.autocrlf=false add .gitattributes scripts test src config &&
+        git -C "$_st_j03_root" -c core.hooksPath=/dev/null -c user.name=Fixture \
+            -c user.email=fixture@example.invalid commit -q --no-gpg-sign -m "J03 lane checkout" || exit 2
+    _st_j03_commit=$(git -C "$_st_j03_root" rev-parse HEAD) || exit 2
+    set -- sh "$_st_self" --lane j03-authored-locators --root "$_st_j03_root" \
+        --results-dir "$_st_j03_out" --compiler "$_st_dir/p4_pkg/bin/simple"
+    st_expect_rc "j03-unattested" 2 "$@"
+    st_expect_grep "j03-unattested-zero" "$_st_j03_summary" "executed: 0"
+    set -- env SIMPLE_TOOL_DIR="$_st_tool_dir" WHOLE_TEST_RUNNER_SHA256="$_st_runner_hash" \
+        SIMPLE_J03_FIXTURE_READY=wrong SIMPLE_J03_FIXTURE_MANIFEST_SHA256=wrong \
+        "$@" --source-commit "$_st_j03_commit" --compiler-source-commit "$_st_j03_commit" \
+        --producer-phase 4 --producer-digest "$_st_p4_sha" --producer-source-commit "$_st_j03_commit" \
+        --cli-digest "$_st_p4_sha"
+    st_expect_rc "j03-native-refused" 2 "$@" --mode native
+    for _st_j03_file in $J03_TRACKED_INPUTS; do
+        printf '%s\n' '# filtered physical J03 bytes' >> "$_st_j03_root/$_st_j03_file"
+        git -C "$_st_j03_root" -c core.autocrlf=false add -- "$_st_j03_file" || exit 2
+        st_expect_rc "j03-filter-is-invisible-to-status-$_st_j03_file" 0 \
+            test -z "$(git -C "$_st_j03_root" status --porcelain)"
+        st_expect_rc "j03-refuses-filtered-bytes-$_st_j03_file" 2 "$@"
+        st_expect_grep "j03-raw-byte-refusal-$_st_j03_file" "$_st_dir/last.err" \
+            "raw J03 input differs from committed regular file: $_st_j03_file"
+        st_expect_grep "j03-raw-byte-zero-$_st_j03_file" "$_st_j03_summary" "executed: 0"
+        git -C "$_st_j03_root" cat-file blob "$_st_j03_commit:$_st_j03_file" > "$_st_j03_root/$_st_j03_file" || exit 2
+        git -C "$_st_j03_root" -c core.autocrlf=false add -- "$_st_j03_file" || exit 2
+    done
+    mkdir "$_st_j03_root/src/ignored" || exit 2
+    printf '/src/ignored/\n' >> "$_st_j03_root/.git/info/exclude"
+    printf 'val hidden_source = true\n' > "$_st_j03_root/src/ignored/untracked.spl"
+    st_expect_rc "j03-ignored-spl-invisible-to-status" 0 test -z "$(git -C "$_st_j03_root" status --porcelain)"
+    st_expect_rc "j03-refuses-ignored-spl" 2 "$@"
+    st_expect_grep "j03-ignored-source-reason" "$_st_dir/last.err" "src/ignored/untracked.spl"
+    st_expect_grep "j03-ignored-source-zero" "$_st_j03_summary" "executed: 0"
+    rm -f "$_st_j03_root/src/ignored/untracked.spl"
+    st_expect_rc "j03-export-refused" 2 env TMPDIR="$_st_dir/absent-tmp" "$@"
+    st_expect_grep "j03-export-refused-zero" "$_st_j03_summary" "executed: 0"
+    st_expect_rc "j03-export-pass" 0 "$@"
+    if ! grep -Fxq '  status: pass' "$_st_j03_summary"; then
+        cat "$_st_j03_out/j03-fixture-export.log" >&2
+    fi
+    st_expect_grep "j03-pass-summary" "$_st_j03_summary" "status: pass"
+    st_expect_grep "j03-pass-count" "$_st_j03_lane" "executed: 1"
+    st_expect_grep "j03-pass-scope" "$_st_j03_lane" "evidence_scope: typed-snapshot-extraction"
+    st_expect_grep "j03-pass-runner" "$_st_j03_lane" "test_runner_digest: \"$_st_runner_hash\""
+    for _st_j03_result in missing zero skipped duplicate; do
+        st_expect_rc "j03-refuses-$_st_j03_result" 1 env MOCK_J03_RESULT="$_st_j03_result" "$@"
+        st_expect_grep "j03-nonpass-$_st_j03_result" "$_st_j03_lane" "status: fail"
+    done
+    st_expect_rc "j03-changed-evidence" 2 env MOCK_J03_RESULT=changed "$@"
+    st_expect_grep "j03-stale-evidence-blocked" "$_st_j03_summary" "J03 fixture or admitted CLI changed"
+    st_expect_rc "j03-stale-no-pass-scope" 1 grep -q evidence_scope "$_st_j03_lane"
+
     # 6. Attested digest verification, producer identity, count parsing, and blocked receipts
     st_expect_rc "digest-mismatch-refused" 2 sh "$_st_self" --lane unit --compiler "$_st_dir/p4_pkg/bin/simple" --cli-digest "0000000000000000000000000000000000000000000000000000000000000000" --root "$_st_dir/repo_no_00" --results-dir "$_st_dir/out_bad_digest" --dry-run
     st_expect_grep "digest-mismatch-msg" "$_st_dir/last.err" "CLI digest mismatch"
@@ -2188,6 +2369,16 @@ if [ "$LANE" = typed-queue ]; then
     fi
 fi
 
+if [ "$LANE" = j03-authored-locators ]; then
+    : "${RESULTS_DIR:=$ROOT/build/whole-test-lanes/j03-authored-locators}"
+    SUMMARY_FILE=j03-authored-locators-summary.sdn
+    if [ -z "$BLOCKED_REASON" ] &&
+            { [ "$MODE" != interpreter ] || [ "$DRY_RUN" -ne 0 ] || [ "$TRACE_QUEUE" -ne 0 ] ||
+              [ "$LANGUAGE_REFERENCE" -ne 0 ] || ! resolver_inputs_valid; }; then
+        BLOCKED_REASON="j03-authored-locators requires standalone interpreter execution and an attested CLI and producer for this candidate"
+    fi
+fi
+
 if [ "$LANGUAGE_REFERENCE" -eq 1 ]; then
     if [ "$LANE" != md ] || [ "$MODE" != interpreter ] || [ "$TRACE_QUEUE" -eq 1 ]; then
         echo "ERROR — --language-reference requires --lane md --mode interpreter without --trace-queue" >&2
@@ -2209,7 +2400,7 @@ if [ -n "$BLOCKED_REASON" ]; then
 fi
 
 if [ -z "$LANE" ]; then
-    echo "run-whole-test-lanes: --lane is required (all|md|comment|unit|sspec|typed-queue)" >&2
+    echo "run-whole-test-lanes: --lane is required (see --help)" >&2
     usage >&2
     exit 2
 fi

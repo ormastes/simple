@@ -17,7 +17,7 @@ on:
   workflow_dispatch:
     inputs:
       lanes:
-        description: 'Whole-test lane, language-reference interpreter or source collection, or typed queue'
+        description: 'Whole-test lane, language-reference interpreter or source collection, typed J03 locators, or typed queue'
         required: false
         default: 'all'
         type: choice
@@ -29,6 +29,7 @@ on:
           - 'sspec'
           - 'language-reference'
           - 'language-reference-source'
+          - 'j03-authored-locators'
           - 'typed-queue'
           - 'typed-queue-controls'
       mode:
@@ -295,7 +296,9 @@ jobs:
           set -eu
           bundle_dir="$PWD/build/whole-test-lanes/p4-cli-bundle"
           blocked=
-          if [ "$REQUESTED_LANE" = typed-queue ]; then
+          if [ "$REQUESTED_LANE" = j03-authored-locators ] && [ "$TEST_MODE" != interpreter ]; then
+            blocked="j03-authored-locators requires interpreter mode"
+          elif [ "$REQUESTED_LANE" = typed-queue ]; then
             # This checks fixture generation only. Native credit belongs to the lane.
             if ! sh scripts/check/check-typed-queue.shs --self-test; then
               blocked="typed queue fixture preflight failed"
@@ -357,7 +360,7 @@ jobs:
 
       - name: Run whole-test lane (${{ matrix.lane }})
         # A failed download still needs a focused, zero-execution receipt.
-        if: ${{ success() || (failure() && (matrix.lane == 'language-reference' || matrix.lane == 'typed-queue') && steps.download.outcome == 'failure') }}
+        if: ${{ success() || (failure() && (matrix.lane == 'language-reference' || matrix.lane == 'typed-queue' || matrix.lane == 'j03-authored-locators') && steps.download.outcome == 'failure') }}
         shell: sh
         env:
           LANE: ${{ matrix.lane }}
@@ -379,12 +382,14 @@ jobs:
           elif [ "$LANE" = typed-queue ]; then
             set -- --lane typed-queue --mode native
           fi
-          if [ "$LANE" = language-reference ] || [ "$LANE" = typed-queue ]; then
+          if [ "$LANE" = language-reference ] || [ "$LANE" = typed-queue ] || [ "$LANE" = j03-authored-locators ]; then
             block_focused_lane() {
               reason=$1
-              set -- --lane typed-queue --mode native
+              set -- --lane "$LANE" --mode "$TEST_MODE"
               if [ "$LANE" = language-reference ]; then
                 set -- --lane md --mode interpreter --language-reference
+              elif [ "$LANE" = typed-queue ]; then
+                set -- --lane typed-queue --mode native
               fi
               sh scripts/check/run-whole-test-lanes.shs "$@" \
                 --results-dir "build/whole-test-lanes/$LANE" --source-commit "$GITHUB_SHA" \
@@ -442,7 +447,7 @@ jobs:
           fi
           export SIMPLE_ASSET_ROOT="$bundle_dir"
           export SIMPLE_TOOL_DIR="$bundle_dir/bin"
-          if [ "$LANE" = language-reference ] || [ "$LANE" = sspec ]; then
+          if [ "$LANE" = language-reference ] || [ "$LANE" = sspec ] || [ "$LANE" = j03-authored-locators ]; then
             # Derive the sibling identity from the verified runtime archive.
             runner="$SIMPLE_TOOL_DIR/simple_test_runner"
             if [ ! -f "$runner" ] || [ -L "$runner" ] || ! runner_sum=$(sha256sum "$runner"); then
@@ -455,7 +460,7 @@ jobs:
           fi
           mkdir -p "build/whole-test-lanes/$LANE"
           if ! cp "$bundle_dir/resolution-receipt.sdn" "build/whole-test-lanes/$LANE/"; then
-            if [ "$LANE" = language-reference ] || [ "$LANE" = typed-queue ]; then
+            if [ "$LANE" = language-reference ] || [ "$LANE" = typed-queue ] || [ "$LANE" = j03-authored-locators ]; then
               block_focused_lane "resolution receipt copy failed"
             fi
             exit 1
