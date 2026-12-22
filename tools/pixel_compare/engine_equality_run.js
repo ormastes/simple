@@ -58,7 +58,7 @@ function colours(img) {
 
 function compare(a, b) {
   if (a.w !== b.w || a.h !== b.h) throw new Error(`size ${a.w}x${a.h} vs ${b.w}x${b.h}`);
-  let mismatches = 0, sum = 0, max = 0;
+  let mismatches = 0, over2 = 0, sum = 0, max = 0;
   let x0 = a.w, y0 = a.h, x1 = -1, y1 = -1;
   for (let i = 0; i < a.rgb.length; i += 3) {
     let worst = 0;
@@ -69,11 +69,12 @@ function compare(a, b) {
     }
     if (!worst) continue;
     mismatches++;
+    if (worst > 2) over2++;
     if (worst > max) max = worst;
     const x = (i / 3) % a.w, y = Math.floor(i / 3 / a.w);
     x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y);
   }
-  return { mismatches, mean: sum / a.rgb.length, max, bbox: mismatches ? [x0, y0, x1, y1] : null };
+  return { mismatches, over2, mean: sum / a.rgb.length, max, bbox: mismatches ? [x0, y0, x1, y1] : null };
 }
 
 function pngChunk(type, data) {
@@ -148,9 +149,11 @@ function selftest() {
   const assert = require("assert");
   const img = (...px) => ({ w: px.length, h: 1, rgb: Buffer.from(px.flat()) });
   const a = img([255, 255, 255], [10, 20, 30]);
-  assert.deepStrictEqual(compare(a, a), { mismatches: 0, mean: 0, max: 0, bbox: null });
+  assert.deepStrictEqual(compare(a, a), { mismatches: 0, over2: 0, mean: 0, max: 0, bbox: null });
   const r = compare(a, img([255, 255, 255], [13, 20, 24]));
   assert.strictEqual(r.mismatches, 1);
+  assert.strictEqual(r.over2, 1);
+  assert.strictEqual(compare(a, img([253, 255, 255], [10, 20, 30])).over2, 0);
   assert.strictEqual(r.max, 6); // the largest single channel, not the channel sum
   assert.strictEqual(r.mean, 1.5);
   assert.deepStrictEqual(r.bbox, [1, 0, 1, 0]);
@@ -178,7 +181,7 @@ function selftest() {
   assert.strictEqual(textSetting([0xffffffff, 0xff808080]), "greyscale");
   assert.strictEqual(textSetting([0xffffffff, 0xff80a0c0]), "LCD");
   assert.strictEqual(textSetting([0xffffffff]), "");
-  const good = { mode: "software", electron: "v1", scale: 1, text: "LCD", page: "x" };
+  const good = { mode: "software", electron: "v1", scale: 1, text: "LCD", page: "x", untouched: true };
   assert.strictEqual(badReference(good, "software", "x"), "");
   for (const k of Object.keys(good)) assert.match(badReference({ ...good, [k]: "" }, "software", "x"), new RegExp("lacks " + k));
   assert.match(badReference(null, "software", "x"), /no reference/);
@@ -204,7 +207,7 @@ function loadPages(o) {
   if (o.html) {
     const [w, h] = o.size.split("x").map(Number);
     list = fs.readdirSync(o.html).filter(f => f.endsWith(".html")).sort()
-      .map(f => ({ id: f.slice(0, -5), src: path.join(o.html, f), w, h, times: [0], mode: "static" }));
+      .map(f => ({ id: f.slice(0, -5), src: path.join(o.html, f), w, h, times: [0, REST_MS], rest: REST_MS, mode: "static" }));
   } else {
     const m = JSON.parse(fs.readFileSync(path.join(o.pages, "pages.json"), "utf8"));
     list = m.pages.map(p => ({ mode: "static", w: m.width, h: m.height, ...p, src: path.join(o.pages, p.id + ".html") }));
@@ -240,7 +243,7 @@ function textSetting(pixels) {
 // "" when the reference record names everything needed to repeat the capture.
 function badReference(ref, mode, pageSha) {
   if (!ref) return "no reference record";
-  const missing = ["mode", "electron", "scale", "text", "page"].filter(k => !ref[k]);
+  const missing = ["mode", "electron", "scale", "text", "page", "untouched"].filter(k => !ref[k]);
   if (missing.length) return "reference record lacks " + missing.join(", ");
   if (ref.mode !== mode) return `reference is ${ref.mode}, want ${mode}`;
   if (ref.page !== pageSha) return "reference was captured from another version of the page";
@@ -251,7 +254,7 @@ function electronOnce(mode, html, w, h, times, output) {
   const proof = output.replace(/\.json$/, ".proof.json");
   fs.rmSync(proof, { force: true });
   const env = { ...process.env, ELECTRON_CAPTURE_HTML: html, ELECTRON_CAPTURE_WIDTH: String(w), ELECTRON_CAPTURE_HEIGHT: String(h),
-    ELECTRON_CAPTURE_OUTPUT: output, ELECTRON_CAPTURE_SEEK_MS: times.join(","), ELECTRON_CAPTURE_SETTLE_MS: "300", ELECTRON_CAPTURE_PROOF_PATH: proof };
+    ELECTRON_CAPTURE_OUTPUT: output, ELECTRON_CAPTURE_SEEK_MS: times.join(","), ELECTRON_CAPTURE_SETTLE_MS: "300", ELECTRON_CAPTURE_EVENT_PROOF: "0", ELECTRON_CAPTURE_PROOF_PATH: proof };
   delete env.ELECTRON_RUN_AS_NODE;
   const args = (mode === "software" ? ["--disable-gpu"] : []).concat(path.join(repo, "tools/electron-live-bitmap/capture_html_argb.js"));
   const r = spawnSync(process.env.ELECTRON_BIN, args, { env, encoding: "utf8", timeout: 120000 });
@@ -260,10 +263,12 @@ function electronOnce(mode, html, w, h, times, output) {
   // The capture script forces device scale 1; a native frame of another size means it did not hold.
   if (main.nativeWidth !== w || main.nativeHeight !== h) throw new Error(`electron ${html}: native frame ${main.nativeWidth}x${main.nativeHeight}, want ${w}x${h}`);
   const facts = JSON.parse(fs.readFileSync(proof, "utf8"));
+  if (facts["event proof acted"] !== "no" || !facts.page_state_unchanged) throw new Error(`electron ${html}: the capture script changed the page (event proof acted: ${facts["event proof acted"]}, state unchanged: ${facts.page_state_unchanged})`);
   const gpu = ((facts.gpu_info || {}).auxAttributes || {}).glRenderer || "";
   return { mode: modeOf(facts.gpu_feature_status), gpu, scale: main.nativeWidth / w, pixels: main.pixels };
 }
 
+const REST_MS = 1000; // --html pages: 0 ms is the start of motion, this one the page at rest (checked)
 const captureSetup = {};
 function captureElectron(p, page, out, mode) {
   const dir = path.join(out, REF_DIR[mode]);
@@ -282,7 +287,11 @@ function captureElectron(p, page, out, mode) {
   const record = path.join(dir, p.id + ".ref.json");
   fs.rmSync(record, { force: true });
   const shot = electronOnce(mode, page, p.w, p.h, p.times, path.join(dir, p.id + ".json"));
-  fs.writeFileSync(record, JSON.stringify({ mode: shot.mode, gpu: shot.gpu, scale: shot.scale, ...captureSetup[mode], page: sha256(page) }, null, 1));
+  if (p.rest) {
+    const moving = JSON.parse(fs.readFileSync(path.join(dir, `${p.id}_t${p.rest}.json`), "utf8")).unfinishedAnimations;
+    if (moving !== 0) throw new Error(`electron ${p.id}: ${moving} finite animations unfinished at ${p.rest} ms, the page is not at rest`);
+  }
+  fs.writeFileSync(record, JSON.stringify({ mode: shot.mode, gpu: shot.gpu, scale: shot.scale, untouched: true, ...captureSetup[mode], page: sha256(page) }, null, 1));
 }
 
 function reference(out, mode, p, page) {
@@ -400,8 +409,8 @@ function main() {
       else writeSheet(path.join(o.out, "sheets", `${p.id}_t${t}${noteTag}.png`), [ref], ref, ref);
     }
   }
-  const n = d => d ? `${d.mismatches} / ${d.mean.toFixed(3)} / ${d.max}` : "-";
-  const lines = ["| page | t ms | Electron colours | Chromium GPU vs software (px / mean / max) | CPU vs Vulkan | Electron vs CPU | Electron vs Vulkan | CPU ms | peak MB cpu/vk | device | notes |", "|---|---|---|---|---|---|---|---|---|---|---|"];
+  const n = d => d ? `${d.mismatches} / ${d.over2} / ${d.mean.toFixed(3)} / ${d.max}` : "-";
+  const lines = ["| page | t ms | Electron colours | Chromium GPU vs software (px / px over 2 levels / mean / max) | CPU vs Vulkan | Electron vs CPU | Electron vs Vulkan | CPU ms | peak MB cpu/vk | device | notes |", "|---|---|---|---|---|---|---|---|---|---|---|"];
   lines.unshift(...[...setups].map(s => "- Chromium " + s), "");
   if (buildNote) lines.unshift("**" + buildNote + "**", "");
   for (const r of rows) {

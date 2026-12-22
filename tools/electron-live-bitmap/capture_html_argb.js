@@ -38,6 +38,9 @@ const seekTimesMs = (process.env.ELECTRON_CAPTURE_SEEK_MS || "")
   .filter(Boolean)
   .map(Number)
   .filter(t => Number.isFinite(t) && t >= 0);
+// The event proof clicks the first button and types into the first text field,
+// so the picture shows a changed page. Set 0 for a picture of the page as loaded.
+const runEventProof = !/^(0|false|no)$/i.test(process.env.ELECTRON_CAPTURE_EVENT_PROOF || "");
 const showWindow = /^(1|true|yes)$/i.test(process.env.ELECTRON_CAPTURE_SHOW_WINDOW || "");
 const auditSelectors = (process.env.ELECTRON_CAPTURE_AUDIT_SELECTORS || "")
   .split(",")
@@ -755,6 +758,15 @@ function suffixedPath(file, suffix) {
   return file.slice(0, file.length - ext.length) + suffix + ext;
 }
 
+// What an input event would change: the focused element and every field value.
+function pageState(win) {
+  return win.webContents.executeJavaScript(`JSON.stringify({
+    active: [...document.querySelectorAll("*")].indexOf(document.activeElement),
+    fields: [...document.querySelectorAll("input, textarea, select, [contenteditable]")]
+      .map(e => [String(e.value ?? e.textContent), Boolean(e.checked)]),
+  })`);
+}
+
 async function captureSeekFrames(win) {
   for (const t of seekTimesMs) {
     // Pause and seek so the frame depends on t, not on the wall clock.
@@ -769,7 +781,12 @@ async function captureSeekFrames(win) {
         await window.__simpleMotion.seek(${t});
       }
       await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
-      return list.length;
+      // Finite animations that have not reached their end: the page is not at rest.
+      const moving = document.getAnimations().filter(a => {
+        const end = a.effect ? a.effect.getComputedTiming().endTime : 0;
+        return Number.isFinite(end) && (a.playState === "running" || Number(a.currentTime) < end);
+      }).length;
+      return { count: list.length, moving };
     })()`);
     const image = await win.capturePage({ x: 0, y: 0, width, height });
     const frame = bitmapToLogicalArgb(image);
@@ -781,7 +798,8 @@ async function captureSeekFrames(win) {
       format: "argb-u32",
       producer: "electron-chromium-capture",
       seekMs: t,
-      animationCount: animations,
+      animationCount: animations.count,
+      unfinishedAnimations: animations.moving,
       pixels: Array.from(frame.pixels, v => v >>> 0),
     }));
     if (pngOutputPath) {
@@ -789,7 +807,7 @@ async function captureSeekFrames(win) {
       fs.mkdirSync(path.dirname(pngPath), { recursive: true });
       fs.writeFileSync(pngPath, image.toPNG());
     }
-    console.log("seek_frame=" + t + " animations=" + animations);
+    console.log("seek_frame=" + t + " animations=" + animations.count + " unfinished=" + animations.moving);
   }
 }
 
@@ -881,7 +899,16 @@ async function main() {
   const geometry = geometryOutputPath ? await collectGeometry(win) : null;
   stage("after-geometry");
   stage("before-event-proof");
-  const eventProof = await collectEventProof(win);
+  const stateBefore = await pageState(win);
+  const eventProof = runEventProof ? await collectEventProof(win) : { status: "skipped", reason: "disabled" };
+  if (!runEventProof) {
+    await win.webContents.insertCSS("*{caret-color:transparent !important}");
+    await win.webContents.executeJavaScript("document.fonts.ready.then(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(true)))))");
+  }
+  const eventProofActed = Boolean(eventProof.button_found && eventProof.input_found);
+  if (eventProofActed) {
+    console.log("event proof acted: yes (clicked the first button and typed into the first field; this picture does not show the page as loaded)");
+  }
   stage("after-event-proof");
   let image = null;
   if (useOffscreenPaint && latestPaintImage) {
@@ -925,6 +952,7 @@ async function main() {
   if (audit) payload.audit = audit;
   if (geometry) payload.geometry = geometry;
   payload.event_proof = eventProof;
+  payload["event proof acted"] = eventProofActed ? "yes" : "no";
 
   fs.mkdirSync(path.dirname(outputPath), { recursive: true });
   fs.writeFileSync(outputPath, JSON.stringify(payload));
@@ -941,6 +969,8 @@ async function main() {
     fs.mkdirSync(path.dirname(geometryOutputPath), { recursive: true });
     fs.writeFileSync(geometryOutputPath, JSON.stringify(geometry, null, 2));
   }
+  if (seekTimesMs.length) await captureSeekFrames(win);
+  const stateUnchanged = (await pageState(win)) === stateBefore;
   if (proofPath) {
     fs.mkdirSync(path.dirname(proofPath), { recursive: true });
     fs.writeFileSync(proofPath, JSON.stringify({
@@ -960,6 +990,8 @@ async function main() {
       browser_target_gpu_info_status: browserTargetGpuInfo && !browserTargetGpuInfo.error ? "pass" : (remoteDebuggingPort ? "fail" : "not-run"),
       remote_debugging_port: remoteDebuggingPort,
       event_proof: eventProof,
+      "event proof acted": eventProofActed ? "yes" : "no",
+      page_state_unchanged: stateUnchanged,
       event_status: eventProof.status,
       event_reason: eventProof.reason,
       event_sequence: Array.isArray(eventProof.sequence) ? eventProof.sequence.join(",") : "",
@@ -971,7 +1003,6 @@ async function main() {
       click_event_count: eventProof.click_count || 0,
     }));
   }
-  if (seekTimesMs.length) await captureSeekFrames(win);
   console.log("captured=" + outputPath);
   console.log("size=" + width + "x" + height);
   console.log("native=" + result.nativeWidth + "x" + result.nativeHeight);
