@@ -43,6 +43,15 @@ typedef enum {
     SIMPLEOS_COLLECT_NO_ROOTS, /* a root range is empty or reversed: nothing was freed */
 } SimpleosCollectStatus;
 
+/* Pattern mode: a word that names a block it should not name. */
+#define SIMPLEOS_COLLECT_FINDS 64
+typedef struct {
+    const unsigned char *word;
+    uint64_t value; /* now: the sweep changes the allocator's own words */
+    const SimpleosHeapBlock *target;
+    int unaligned;
+} SimpleosCollectFind;
+
 typedef struct {
     SimpleosReclaimHeap *heap;
     uint64_t *starts;       /* SIMPLEOS_COLLECT_BITS_WORDS(capacity) */
@@ -55,12 +64,17 @@ typedef struct {
     uint64_t freed_bytes, freed_blocks, kept_bytes, kept_blocks;
     uint64_t held_written;  /* dead blocks somebody wrote to: a missed reference */
     uint64_t held_reached;  /* dead blocks a word now points to: suspicious */
-    uint64_t unaligned;     /* pattern mode: blocks only an unaligned word in a block names */
+    /* Pattern mode: unaligned words in blocks that look like a reference to a
+     * block judged dead, and those of them that name the start of one. Chance
+     * makes some of both in text and number tables. */
+    uint64_t unaligned, unaligned_start;
     uint64_t held_from_stack; /* those of held_reached named by `stack`: left-over slots */
     const void *held_word;    /* a place outside `stack` that names one */
     void *held_example_owner;
     SimpleosCollectSpan stack; /* set by the caller, for held_from_stack */
     const unsigned char *reading;
+    SimpleosCollectFind finds[SIMPLEOS_COLLECT_FINDS]; /* the first ones of a run */
+    uint32_t find_count;
     int audit;
 } SimpleosCollector;
 
@@ -115,17 +129,32 @@ static inline SimpleosHeapBlock *simpleos_collect_find(const SimpleosCollector *
     return start ? (SimpleosHeapBlock *)(c->heap->storage + (size_t)(start - 1) * 16) : NULL;
 }
 
+static inline void simpleos_collect_note(SimpleosCollector *c, const SimpleosHeapBlock *b, int unaligned)
+{
+    if (c->find_count == SIMPLEOS_COLLECT_FINDS) return;
+    SimpleosCollectFind *f = &c->finds[c->find_count++];
+    f->word = c->reading;
+    __builtin_memcpy(&f->value, c->reading, 8);
+    f->target = b;
+    f->unaligned = unaligned;
+}
+
 static inline void simpleos_collect_reach(SimpleosCollector *c, SimpleosHeapBlock *b)
 {
     if (!b || !simpleos_collect_is_live(b)) return;
     if (c->audit) {
         if (b->free_previous) return;
+        uint64_t w, start = (uint64_t)(uintptr_t)(b + 1);
+        __builtin_memcpy(&w, c->reading, 8);
         c->unaligned++;
-        c->held_example_owner = b->free_next;
-        /* keep it, and count it once */
+        if ((w & ~(uint64_t)7) != start && w != start << 3) return;
+        c->unaligned_start++;
+        simpleos_collect_note(c, b, 1);
+        return; /* not kept: pattern mode must judge as the plain mode does */
     }
     if (b->free_previous == SIMPLEOS_COLLECT_HELD) {
         c->held_reached++;
+        simpleos_collect_note(c, b, 0);
         c->held_example_owner = b->free_next;
         if (c->reading >= (const unsigned char *)c->stack.from &&
             c->reading < (const unsigned char *)c->stack.to) c->held_from_stack++;
@@ -212,8 +241,7 @@ static inline void simpleos_collect_mark(SimpleosCollector *c)
 }
 
 /* Is it true that blocks hold references at aligned places only? Reads every
- * kept block at the seven other offsets as well. A block found only that way is
- * kept and counted: then blocks must be read like roots. */
+ * kept block at the seven other offsets as well and counts what it finds. */
 static inline void simpleos_collect_audit(SimpleosCollector *c, SimpleosHeapBlock *first)
 {
     c->audit = 1;
@@ -225,7 +253,6 @@ static inline void simpleos_collect_audit(SimpleosCollector *c, SimpleosHeapBloc
             simpleos_collect_words(c, (const unsigned char *)(b + 1) + shift, (bytes - shift) / 8);
     }
     c->audit = 0;
-    simpleos_collect_mark(c);
 }
 
 static inline void simpleos_collect_root(SimpleosCollector *c, SimpleosCollectSpan span)
@@ -286,9 +313,10 @@ static inline SimpleosCollectStatus simpleos_collect_run(SimpleosCollector *c,
     const SimpleosCollectSpan *roots, unsigned count, void (*release)(void *))
 {
     c->freed_bytes = c->freed_blocks = c->kept_bytes = c->kept_blocks = 0;
-    c->held_written = c->held_reached = c->unaligned = c->pages_read = 0;
+    c->held_written = c->held_reached = c->unaligned = c->unaligned_start = c->pages_read = 0;
     c->held_from_stack = 0;
     c->held_word = NULL;
+    c->find_count = 0;
     c->held_example_owner = NULL;
     if (!c->armed) return SIMPLEOS_COLLECT_UNARMED;
     if (!count) return SIMPLEOS_COLLECT_NO_ROOTS;

@@ -92,11 +92,9 @@ static void unaligned_place_in_a_block_is_reported(void)
     memcpy(holder + 12, &value, 8);
     memcpy(kept + 16, &deeper, 8);
     CHECK(collect() == SIMPLEOS_COLLECT_OK);
-    CHECK(col.unaligned == 1 && col.kept_blocks == 3);
-    memcpy(holder + 12, &root[1], 8);
-    memcpy(holder + 16, &value, 8);
-    CHECK(collect() == SIMPLEOS_COLLECT_OK);
-    CHECK(col.unaligned == 0 && col.kept_blocks == 3);
+    /* Judged dead all the same, as without the pattern. */
+    CHECK(col.unaligned == 1 && col.unaligned_start == 1 && col.kept_blocks == 1);
+    CHECK(kept[0] == SIMPLEOS_COLLECT_PATTERN);
 }
 
 /* References held only in pages of the page allocator. */

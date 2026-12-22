@@ -30,7 +30,10 @@ static SimpleosCollector heap_collector = {
 /* [from, to) without the heap and the two side tables. */
 static unsigned heap_collect_globals(SimpleosCollectSpan *out, const char *from, const char *to)
 {
-    const char *skip[3][2] = {
+    /* The records of the allocator and the collector own nothing. */
+    const char *skip[5][2] = {
+        {(const char *)&_heap_state, (const char *)(&_heap_state + 1)},
+        {(const char *)&heap_collector, (const char *)(&heap_collector + 1)},
         {_heap, _heap + sizeof(_heap)},
         {(const char *)heap_collect_starts, (const char *)heap_collect_starts + sizeof(heap_collect_starts)},
         {(const char *)heap_collect_pages, (const char *)heap_collect_pages + sizeof(heap_collect_pages)},
@@ -38,7 +41,7 @@ static unsigned heap_collect_globals(SimpleosCollectSpan *out, const char *from,
     unsigned count = 0;
     while (from < to) {
         const char *end = to, *next = to;
-        for (int i = 0; i < 3; i++)
+        for (int i = 0; i < 5; i++)
             if (skip[i][0] >= from && skip[i][0] < end) { end = skip[i][0]; next = skip[i][1]; }
         if (from < end) out[count++] = (SimpleosCollectSpan){from, end};
         from = next;
@@ -67,7 +70,7 @@ static const char *heap_collect_run_now(uint64_t *cycles)
              simpleos_heap_collect_stack_top - rsp < (64ULL << 20))
         top = simpleos_heap_collect_stack_top;
     if (top == 0) return "refused-unknown-stack";
-    SimpleosCollectSpan roots[7];
+    SimpleosCollectSpan roots[9];
     unsigned count = heap_collect_globals(roots, __data_start, __bss_end);
     roots[count++] = (SimpleosCollectSpan){__heap_start, __heap_end};
     heap_collector.stack = (SimpleosCollectSpan){(void *)(uintptr_t)rsp, (void *)(uintptr_t)top};
@@ -86,6 +89,31 @@ static void heap_collect_field(const char *name, uint64_t value)
 {
     _serial_puts_impl(name);
     serial_put_dec((int64_t)value);
+}
+
+/* Where the words lie that pattern mode wonders about: the block that holds each
+ * one, by the caller that asked for it, and the start of its contents. */
+static void heap_collect_print_finds(void)
+{
+    for (uint32_t i = 0; i < heap_collector.find_count; i++) {
+        SimpleosCollectFind f = heap_collector.finds[i];
+        uint64_t at = (uint64_t)((const char *)f.word - _heap);
+        _serial_puts_impl(f.unaligned ? "[heap] find unaligned" : "[heap] find dead");
+        heap_collect_field(" word=", (uint64_t)(uintptr_t)f.word);
+        heap_collect_field(" value=", f.value);
+        heap_collect_field(" target=", (uint64_t)(uintptr_t)(f.target + 1));
+        heap_collect_field(" owner=", (uint64_t)(uintptr_t)f.target->free_next);
+        if (at < _heap_state.used) {
+            const SimpleosHeapBlock *b = simpleos_collect_find(&heap_collector, (size_t)at);
+            const uint64_t *w = (const uint64_t *)(b + 1);
+            heap_collect_field(" in=", (uint64_t)(uintptr_t)b->free_next);
+            heap_collect_field(" span=", simpleos_reclaim_span(b));
+            heap_collect_field(" at=", (uint64_t)((const char *)f.word - (const char *)w));
+            for (int k = 0; k < 6 && (k + 1) * 8 + sizeof(*b) <= simpleos_reclaim_span(b); k++)
+                heap_collect_field(k ? "," : " words=", w[k]);
+        }
+        _serial_puts_impl("\r\n");
+    }
 }
 
 static uint64_t heap_collect_live_after;
@@ -113,21 +141,14 @@ static void heap_collect(const char *reason)
     heap_collect_field(" held_written=", heap_collector.held_written);
     heap_collect_field(" held_reached=", heap_collector.held_reached);
     if (heap_collector.pattern) {
-        const char *word = heap_collector.held_word;
         heap_collect_field(" unaligned=", heap_collector.unaligned);
+        heap_collect_field(" unaligned_start=", heap_collector.unaligned_start);
         heap_collect_field(" held_stack=", heap_collector.held_from_stack);
-        heap_collect_field(" held_word=", (uint64_t)(uintptr_t)word);
-        if (word >= _heap && word < _heap + _heap_state.used) {
-            /* The block that holds the word. A free block is what release left. */
-            SimpleosHeapBlock *b = _heap_state.last;
-            while (b && (const char *)b > word) b = b->previous;
-            if (b) heap_collect_field(" held_in=", (uint64_t)(uintptr_t)b->free_next);
-            if (b) heap_collect_field(" held_at=", (uint64_t)(word - (const char *)(b + 1)));
-        }
     }
     if (heap_collector.page_bitmap) heap_collect_field(" pages=", heap_collector.pages_read);
     heap_collect_field(" held_owner=", (uint64_t)(uintptr_t)heap_collector.held_example_owner);
     _serial_puts_impl("\r\n");
+    if (heap_collector.pattern) heap_collect_print_finds();
 }
 
 /* Pages [first, end) of the page allocator, one bit each in `bitmap`, page 0 first. */

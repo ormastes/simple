@@ -794,6 +794,18 @@ static inline void heap_live_add(uint64_t bytes)
     if (heap_live > heap_live_peak) heap_live_peak = heap_live;
 }
 
+/* The bytes past the size asked for still hold what was there before; the
+ * collector would read an old reference in them. */
+static inline void heap_clear_tail(void *p, size_t sz)
+{
+#if SIMPLEOS_HEAP_COLLECT
+    size_t room = p ? heap_span(p) - sizeof(SimpleosHeapBlock) : 0;
+    for (; sz < room; sz++) ((unsigned char *)p)[sz] = 0;
+#else
+    (void)p; (void)sz;
+#endif
+}
+
 void *malloc(size_t sz)
 {
     void *caller = __builtin_return_address(0);
@@ -842,6 +854,7 @@ void *malloc(size_t sz)
     }
     heap_tag_owner(p, caller);
     heap_live_add(heap_span(p));
+    heap_clear_tail(p, sz);
     return p;
 }
 
@@ -949,6 +962,7 @@ void *realloc(void *p, size_t sz)
         for (;;) outb(0xF4, 0);
     }
     heap_tag_owner(n, __builtin_return_address(0));
+    heap_clear_tail(n, sz);
     if (n == p) heap_live -= before; /* grown or shrunk in place */
     heap_live_add(heap_span(n));
     if (n != p) heap_live -= before; /* both were live during the copy */
