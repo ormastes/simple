@@ -1,0 +1,38 @@
+# @cover src/lib/gc_async_mut/web/browser_prores_frame.spl 80%
+use std.spec.{describe, it, expect}
+use std.gc_async_mut.web.browser_session.{BrowserSession, BrowserResponse}
+use std.gc_async_mut.web.browser_session_loading.*
+use std.gc_async_mut.web.browser_session_runtime.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{simple_web_layout_render_html_software_pixels_with_images}
+
+fn _document(policy: text) -> BrowserSession:
+    var session = BrowserSession.new()
+    session.begin_network_navigation("http://127.0.0.1/index.html", "GET", "", "", "").unwrap()
+    val doc = session.take_pending_request().unwrap()
+    session.commit_network_response(BrowserResponse.create(doc.id, "document", doc.url, 200, policy, "<html><body style='margin:0'><video width='128' height='96' src='/clip.prores'></video></body></html>", "")).unwrap()
+    session
+
+describe "Local progressive ProRes first-frame paint":
+    it "paints the decoded media surface inside the video box":
+        var session = _document("Content-Security-Policy: media-src 'self'; img-src 'none'")
+        val request = session.take_pending_request().unwrap()
+        expect(request.kind).to_equal("media")
+        # Independent prores_ks 128x96 frame: Y=384 and neutral chroma, BT.709 limited range.
+        val payload = "0000011c69637066009400004c61766300800060800002020100000304040505060707090404050607070909050506070709090a050506070709090a0506070708090a0c06070708090a0c0f060707090a0b0e110707090a0b0e111504040505060707090404050607070909050506070709090a050506070709090a0506070708090a0c06070708090a0c0f060707090a0b0e110707090a0b0e11154000000080000630001200120012001200120012300400060003087e3fffffff823fff823fff300400060003087e3fffffff823fff823fff300400060003087e3fffffff823fff823fff300400060003087e3fffffff823fff823fff300400060003087e3fffffff823fff823fff300400060003087e3fffffff823fff823fff"
+        session.commit_network_response(BrowserResponse.create(request.id, request.kind, request.url, 200, "Content-Type: video/prores", payload, "")).unwrap()
+        expect(session.image_resources.len()).to_equal(1)
+        expect(session.image_resources[0].pixels[0]).to_equal(0xff5d5d5du32)
+        val surface = simple_web_layout_render_html_software_pixels_with_images(session.render_html_document(), 160, 128, session.image_resources)
+        expect(surface[16 * 160 + 16]).to_equal(0xff5d5d5du32)
+
+    it "enforces the document media directive before fetching":
+        var session = _document("Content-Security-Policy: media-src 'none'; img-src 'self'")
+        expect(session.take_pending_request().is_none()).to_equal(true)
+        expect(session.image_resources.len()).to_equal(0)
+
+    it "rejects malformed media without retaining a decoded surface":
+        var session = _document("")
+        val request = session.take_pending_request().unwrap()
+        session.commit_network_response(BrowserResponse.create(request.id, request.kind, request.url, 200, "Content-Type: video/prores", "00", ""))
+        expect(session.image_resources.len()).to_equal(0)
+        expect(session.render_html_document().contains(request.image_resource_key)).to_equal(false)

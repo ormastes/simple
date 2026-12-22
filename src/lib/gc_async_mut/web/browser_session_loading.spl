@@ -33,7 +33,7 @@ use std.gc_async_mut.web.browser_session_modules.{
 use std.gc_async_mut.web.browser_session_modules_helpers.{
     text_in_list, append_unique_text, remove_text_once
 }
-use std.gc_async_mut.web.browser_session_context.{browser_csp_allows}
+use std.gc_async_mut.web.browser_session_context.{browser_csp_allows, browser_session_is_loopback_http}
 use std.gc_async_mut.gpu.browser_engine.script.canvas_api.{canvas_get_context_simple2d, canvas_get_context_simple3d}
 use std.gc_async_mut.gpu.browser_engine.script.event_loop.{
     event_loop_clock_micros
@@ -57,6 +57,8 @@ use std.common.gpu.simpleos_host_gpu_draw_ir.{
     SimpleOsHostGpuImageResource, simpleos_host_gpu_image_resource,
     simpleos_host_gpu_image_resources_validate
 }
+use std.gc_async_mut.web.browser_prores_frame.{browser_decode_prores_frame}
+use std.gc_async_mut.gpu.browser_engine.security.origin_policy.{origin_from_url_text, same_origin}
 use std.common.image.image_decode.{
     image_decoder_format, image_signature_valid, image_format_label,
     decode_image_to_argb_bounded
@@ -66,7 +68,7 @@ val BROWSER_MAX_IMAGE_HEX_BYTES: i64 = 524288
 
 fn _browser_kind_delays_load(kind: text) -> bool:
     kind == "style" or kind == "script" or kind == "module" or
-        kind == "wasm" or kind == "image"
+        kind == "wasm" or kind == "image" or kind == "media"
 
 fn _script_type_is_wasm(script_type: text) -> bool:
     val clean = script_type.trim().lower()
@@ -802,12 +804,15 @@ impl BrowserSession:
         val image_format = image_decoder_format(
             browser_header_media_type(response.headers)
         )
-        if image_format == "":
+        val media = response.kind == "media"
+        if media and browser_header_media_type(response.headers) != "video/prores":
+            return "media load error: unsupported content type"
+        if not media and image_format == "":
             return "image load error: unsupported content type"
         val bytes = match _image_hex_bytes(response.body):
             Ok(raw_bytes): raw_bytes
             Err(reason): return "image load error: {reason}"
-        if not image_signature_valid(image_format, bytes):
+        if not media and not image_signature_valid(image_format, bytes):
             return "image load error: invalid " +
                 image_format_label(image_format) + " signature"
 
@@ -818,9 +823,11 @@ impl BrowserSession:
                 retained.push(existing)
                 retained_pixels = retained_pixels + existing.pixels.len()
         val remaining_pixels = BROWSER_MAX_IMAGE_PIXELS - retained_pixels
-        val image = match decode_image_to_argb_bounded(
-            image_format, bytes, remaining_pixels
-        ):
+        val decoded = if media:
+            browser_decode_prores_frame(bytes, remaining_pixels)
+        else:
+            decode_image_to_argb_bounded(image_format, bytes, remaining_pixels)
+        val image = match decoded:
             Ok(decoded_img): decoded_img
             Err(reason): return "image load error: {reason}"
         val pixel_count = image.width.to_i64() * image.height.to_i64()
@@ -920,8 +927,12 @@ impl BrowserSession:
             _image_hsts_csp_url(source.resolved_url)
         else:
             source.resolved_url
+        val media = source.render_node_kind == "media-src"
+        val directive = if media: "media-src" else: "img-src"
+        if media and (not browser_session_is_loopback_http(source.resolved_url) or not same_origin(origin_from_url_text(self.document_url, "document"), origin_from_url_text(source.resolved_url, "media"))):
+            return Err("media load restricted to same-origin loopback")
         if not browser_csp_allows(
-            source.csp_policy, "img-src",
+            source.csp_policy, directive,
             self.document_url, csp_target_url, false
         ):
             self._record_node_image_render_key(
@@ -936,6 +947,7 @@ impl BrowserSession:
         for existing in self.admitted_image_sources:
             if (
                 existing.resolved_url == source.resolved_url and
+                (existing.render_node_kind == "media-src") == media and
                 existing.load_state == BROWSER_IMAGE_ADMITTED
             ):
                 self._record_node_image_render_key(
@@ -958,8 +970,9 @@ impl BrowserSession:
                 "image resource limit reached; additional images ignored"
             )
 
+        val render_key_prefix = if media: "simple-render-media:" else: "simple-render-image:"
         val render_resource_key = (
-            "simple-render-image:" + self._issue_image_key_id()
+            render_key_prefix + self._issue_image_key_id()
         )
         val bound_source = source.with_binding(
             BROWSER_IMAGE_ADMITTED, render_resource_key
@@ -1011,8 +1024,9 @@ impl BrowserSession:
                 self._remove_failed_image_source(render_resource_key)
                 return Err(warning)
             return Ok(false)
+        val kind = if media: "media" else: "image"
         var request = self._build_request(
-            "image", source.resolved_url, "GET", "", "", ""
+            kind, source.resolved_url, "GET", "", "", ""
         )
         request.image_resource_key = render_resource_key
         request.csp_policy = source.csp_policy

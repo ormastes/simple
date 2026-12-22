@@ -1,0 +1,33 @@
+# Pixel conversion for progressive 10-bit ProRes 422 web media.
+use std.common.image.image_request.{DecodedImage}
+use std.common.media.core.{ResourceBudget}
+use std.common.media.pixel.{ColorMatrix, ColorRange, yuv_u8_to_argb_pixel}
+use std.common.video.prores_frame.{prores_decode_progressive_422_frame}
+
+fn _to_byte(value: i64) -> u8:
+    val rounded = (value + 2) / 4
+    if rounded > 255:
+        return 255u8
+    rounded as u8
+
+@allow(primitive_api) # Input is the bounded wire payload and the remaining renderer pixel budget.
+pub fn browser_decode_prores_frame(bytes: [u8], max_pixels: i64) -> Result<DecodedImage, text>:
+    if bytes.len() < 25 or max_pixels <= 0:
+        return Err("missing frame header or pixel budget")
+    # Apple ProRes lists matrix coefficients in the frame header. Accept only
+    # an explicit BT.709 matrix in this limited-range 422 display path.
+    if bytes[24] != 1u8:
+        return Err("unsupported ProRes colour matrix")
+    var budget = ResourceBudget.strict_embedded()
+    if budget.max_pixels > max_pixels:
+        budget.max_pixels = max_pixels
+    val frame = match prores_decode_progressive_422_frame(bytes, budget):
+        Ok(decoded): decoded
+        Err(_): return Err("invalid or unsupported progressive ProRes 422 frame")
+    var pixels: [u32] = []
+    val chroma_width = (frame.width + 1) / 2
+    for y in 0..frame.height:
+        for x in 0..frame.width:
+            val ci = y * chroma_width + x / 2
+            pixels.push(yuv_u8_to_argb_pixel(_to_byte(frame.y[y * frame.width + x]), _to_byte(frame.u[ci]), _to_byte(frame.v[ci]), ColorMatrix.BT709, ColorRange.Limited))
+    Ok(DecodedImage(pixels: pixels, width: frame.width as i32, height: frame.height as i32))
