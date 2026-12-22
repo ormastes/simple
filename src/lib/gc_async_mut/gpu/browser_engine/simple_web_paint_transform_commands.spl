@@ -20,6 +20,7 @@ use common.ui.draw_ir.{
     DRAW_IR_COMMAND_RECT, DRAW_IR_COMMAND_TEXT, DRAW_IR_COMMAND_PATH,
     draw_ir_rect_translate, draw_ir_style_prop}
 use common.ui.draw_ir_device_scale.{draw_ir_command_at_device_scale}
+use common.ui.draw_ir_round_clip.{draw_ir_round_clip_map, draw_ir_round_clip_value, draw_ir_round_clip_with}
 use std.common.encoding.utf8.{text_codepoints}
 use std.common.math.math.{math_sqrt}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{font_milli_round_px, spaced_advances_milli}
@@ -567,6 +568,31 @@ fn _wpt_device_command(dev: DrawIrCommand, clip: ClipRect, k: i32) -> DrawIrComm
         "{dev.x - out.x * k},{dev.y - out.y * k},{dev.width},{dev.height},{clip.x0 - out.x * k},{clip.y0 - out.y * k},{clip.x1 - clip.x0},{clip.y1 - clip.y0}"))
     out
 
+# The rounded clips of a laid-out command (common/ui/draw_ir_round_clip.spl) as
+# painted, in device px: each through the matrix of the node that clips, which
+# may lie above the command's own transform.
+# ponytail: a circle under unequal scales stays a circle of the mean radius.
+fn _wpt_round_clips(value: text, xf: SimpleWebPaintTransforms, k: i32) -> text:
+    val identity: [f64] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+    val kf = k as f64
+    var out: [text] = []
+    for one in value.split(";"):  # cpu-lane-loop-ok: the few nested rounded clips of one command
+        val v = _wpt_nums(one)
+        if v.len() != 9:
+            continue
+        val node = v[0] as i32
+        val m: [f64] = if simple_web_paint_transform_on(xf, node): xf.m[node] else: identity
+        val map = _wpt_map(m)
+        val mean = _wpt_mean(map)
+        val e = simple_web_transform_rect(m, v[1], v[2], v[1] + v[3], v[2] + v[4])
+        val x = simple_web_transform_round(e[0] * kf)
+        val y = simple_web_transform_round(e[1] * kf)
+        var words: [text] = ["{node}", "{x}", "{y}", "{simple_web_transform_round(e[2] * kf) - x}", "{simple_web_transform_round(e[3] * kf) - y}"]
+        for radius in _wpt_corner_values(map, [v[5], v[6], v[7], v[8]]):  # cpu-lane-loop-ok: four corners
+            words.push("{simple_web_transform_round(radius * mean * kf)}")
+        out.push(words.join(","))
+    out.join(";")
+
 # Every command of a transformed node, through its matrix and its painted
 # clip; the others come back as they are. `owners[i]` is the node of
 # `commands[i]`.
@@ -599,12 +625,16 @@ fn simple_web_transform_commands(
                 simple_web_transform_round(c[0] * kf), simple_web_transform_round(c[1] * kf),
                 simple_web_transform_round(c[2] * kf), simple_web_transform_round(c[3] * kf))
         if clip.x1 > clip.x0 and clip.y1 > clip.y0:
+            val laid_round = draw_ir_round_clip_value(command.computed_style)
+            val round_clip: text = if laid_round == "": "" else: _wpt_round_clips(laid_round, xf, k)
             if k == 1:
                 var done: DrawIrCommand = if _wpt_is_whole_move(m):
                     _wpt_move_command(command, simple_web_transform_round(m[4]), simple_web_transform_round(m[5]))
                 else:
                     _wpt_map_command(command, styles[o], _wpt_map(m))
                 done.clip_rect = DrawIrRect(present: true, x: clip.x0, y: clip.y0, width: clip.x1 - clip.x0, height: clip.y1 - clip.y0)
+                if round_clip != "":
+                    done.computed_style = draw_ir_round_clip_with(done.computed_style, round_clip)
                 out.push(done)
             else:
                 val dm = simple_web_transform_at_scale(m, k)
@@ -613,7 +643,12 @@ fn simple_web_transform_commands(
                     _wpt_move_command(dev, simple_web_transform_round(dm[4]), simple_web_transform_round(dm[5]))
                 else:
                     _wpt_map_command(dev, styles[o], _wpt_map(dm))
-                out.push(_wpt_device_command(done, clip, k))
+                var css = _wpt_device_command(done, clip, k)
+                if round_clip != "":
+                    # In `device-space` it counts from the command's CSS origin.
+                    css.computed_style = draw_ir_round_clip_with(css.computed_style,
+                        draw_ir_round_clip_map(round_clip, 1, 0 - css.x * k, 0 - css.y * k))
+                out.push(css)
             out_owners.push(o)
         i = i + 1
     (out, out_owners)
