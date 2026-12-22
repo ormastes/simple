@@ -299,6 +299,20 @@ impl TypeRegistry {
                 self.name_to_id.insert(name, id);
                 return id;
             }
+            // The name is an import alias onto a DIFFERENT nominal type
+            // (`use m.{Shared as Core}`, then a dependency's own `class Core`).
+            // Updating in place would turn Shared into Core for every user of
+            // Shared, so the declaration gets its own id instead.
+            let declared = Self::nominal_name(&ty);
+            let is_foreign_alias = declared == Some(name.as_str())
+                && self
+                    .types
+                    .get(&existing_id)
+                    .and_then(Self::nominal_name)
+                    .is_some_and(|existing| existing != name);
+            if is_foreign_alias {
+                return self.register_named(name, ty);
+            }
             // Update in place - keep the same TypeId
             self.optional_type_ids.remove(&existing_id);
             self.merged_enum_ids.remove(&existing_id);
@@ -418,6 +432,13 @@ impl TypeRegistry {
                     .map(i64::from)
             }
             HirType::Pointer { inner, .. } if depth < 4 => self.declared_index_through(*inner, variant, depth + 1),
+            _ => None,
+        }
+    }
+
+    fn nominal_name(ty: &HirType) -> Option<&str> {
+        match ty {
+            HirType::Struct { name, .. } | HirType::Enum { name, .. } | HirType::Bitfield { name, .. } => Some(name),
             _ => None,
         }
     }
