@@ -1,6 +1,6 @@
 # Seccomp existing-threads test hangs in parallel runs
 
-Status: verification_pending (P3), fixed in `e1e6f71dd0ae601e0a20102ed72646f7d436f00c`. Test code only.
+Status: verification_pending (P3), fixed in `db605a07ef7cfac494ee627271642f8656f4ea06`. Test code only.
 
 `linux_seccomp_filter_applies_to_existing_threads` forked the multithreaded test
 binary and then started a thread in the child. Occasionally the child never

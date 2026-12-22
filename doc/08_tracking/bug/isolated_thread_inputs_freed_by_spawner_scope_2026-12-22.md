@@ -1,6 +1,6 @@
 # Isolated-thread inputs die with the spawner's scope
 
-Status: verification_pending (P2), fixed in `e1e6f71dd0ae601e0a20102ed72646f7d436f00c`. Rust runtime only; the C
+Status: verification_pending (P2), fixed in `db605a07ef7cfac494ee627271642f8656f4ea06`. Rust runtime only; the C
 owner pins the closure and shares the argument handles.
 
 Open a transient scope, spawn, close the scope, then let the worker read. The
@@ -39,6 +39,11 @@ in 0 of 10 now.
 
 - Without a scope or session the copies are permanent, like any other unscoped
   object, so each such spawn with a heap argument still keeps its copies.
+- **New cost.** A join with no scope or session open keeps the handed-over inputs for
+  the life of the process, once per join, so memory grows without bound in a loop. For
+  a returned object with an enum and a text inside, that is 5 objects per join, against
+  1 for a returned text. The old code freed these inputs, and could return freed ones.
+  Joining inside a scope avoids it.
 - Heap objects a closure captured are not pinned, in C or in Rust.
 - If the spawner's scope is still open when another thread joins, a returned input
   stays with that scope and dies with it. The old code did the same.
