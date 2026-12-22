@@ -228,5 +228,6 @@ and the heap box of |v| >= 2^60. `rt_native_worker_arg`
 (`src/runtime/runtime_thread.c`) does it once, on the spawner thread, because the
 box can belong to the spawner's transient scope. Coverage:
 `src/runtime/test/rt_thread_raw_worker_arg_selfcheck.c`, run by
-`check-rt-thread-owner-contract.shs`. The Rust twin (`executor.rs`) still lacks
-the heap form and the bare-code-address case.
+`check-rt-thread-owner-contract.shs`. The Rust twin is `native_worker_arg` in
+`executor.rs`, covered by `executor_tests.rs`. Never allocate a runtime object
+inside a `with_typed_ptr` closure: it holds a registry shard lock.
