@@ -148,6 +148,17 @@ fn _cuda_ctx_create_raw(ffi: CudaFfi?, device: i64) -> i64:
         return ffi.unwrap().ctx_create(device)
     cuda_ctx_create(device)
 
+# reason: raw cuCtxCreate result with optional spec driver hooks
+# @allow(primitive_api)
+fn _cuda_ctx_create_for_session(hooks: CudaSessionDriverHooks?, ffi: CudaFfi?, device: i64) -> i64:
+    match hooks:
+        case Some(driver):
+            if _cuda_ctx_take_injected_oom():
+                return -CUDA_CTX_CREATE_OOM_STATUS
+            return driver.ctx_create(device)
+        case None:
+            _cuda_ctx_create_raw(ffi, device)
+
 fn _cuda_ctx_sleep_ms(ms: i64):
     sleep_nanos(ms * 1000000)
 
@@ -253,6 +264,161 @@ struct CudaTileOuterProductBinding:
     relu_entry: text
     ready: bool
 
+# reason: scripted CUDA driver outcomes and call recorders for deterministic lifecycle specs
+# @allow(primitive_api)
+class CudaSessionDriverHooks:
+    available: bool
+    devices: i64
+    init_results: [i64]
+    init_calls: i64
+    create_results: [i64]
+    create_calls: i64
+    next_ctx_handle: i64
+    activate_results: [i64]
+    activate_calls: i64
+    sync_results: [i64]
+    sync_calls: i64
+    destroy_results: [i64]
+    destroyed_contexts: [i64]
+    module_load_results: [i64]
+    module_load_calls: i64
+    next_module_handle: i64
+    module_unload_results: [i64]
+    unloaded_modules: [i64]
+    alloc_results: [i64]
+    alloc_calls: i64
+    next_alloc_ptr: i64
+    freed_ptrs: [i64]
+    kernel_get_results: [i64]
+    kernel_get_calls: i64
+    next_kernel_handle: i64
+    launch_results: [i64]
+    launch_calls: i64
+
+    static fn create() -> CudaSessionDriverHooks:
+        CudaSessionDriverHooks(
+            available: true,
+            devices: 1,
+            init_results: [],
+            init_calls: 0,
+            create_results: [],
+            create_calls: 0,
+            next_ctx_handle: 4100,
+            activate_results: [],
+            activate_calls: 0,
+            sync_results: [],
+            sync_calls: 0,
+            destroy_results: [],
+            destroyed_contexts: [],
+            module_load_results: [],
+            module_load_calls: 0,
+            next_module_handle: 5100,
+            module_unload_results: [],
+            unloaded_modules: [],
+            alloc_results: [],
+            alloc_calls: 0,
+            next_alloc_ptr: 61000,
+            freed_ptrs: [],
+            kernel_get_results: [],
+            kernel_get_calls: 0,
+            next_kernel_handle: 7100,
+            launch_results: [],
+            launch_calls: 0
+        )
+
+    me driver_init() -> i64:
+        val idx = self.init_calls
+        self.init_calls = idx + 1
+        if idx < self.init_results.len():
+            return self.init_results[idx]
+        CUDA_SUCCESS
+
+    me ctx_create(device: i64) -> i64:
+        if device < 0:
+            return 0
+        val idx = self.create_calls
+        self.create_calls = idx + 1
+        if idx < self.create_results.len():
+            return self.create_results[idx]
+        val handle = self.next_ctx_handle
+        self.next_ctx_handle = handle + 1
+        handle
+
+    me ctx_set_current(ctx: i64) -> i64:
+        if ctx <= 0:
+            return 1
+        val idx = self.activate_calls
+        self.activate_calls = idx + 1
+        if idx < self.activate_results.len():
+            return self.activate_results[idx]
+        CUDA_SUCCESS
+
+    me sync() -> i64:
+        val idx = self.sync_calls
+        self.sync_calls = idx + 1
+        if idx < self.sync_results.len():
+            return self.sync_results[idx]
+        CUDA_SUCCESS
+
+    me ctx_destroy(ctx: i64) -> i64:
+        val idx = self.destroyed_contexts.len()
+        self.destroyed_contexts.push(ctx)
+        if idx < self.destroy_results.len():
+            return self.destroy_results[idx]
+        CUDA_SUCCESS
+
+    me module_load_data(ptx: text) -> i64:
+        if ptx == "":
+            return 0
+        val idx = self.module_load_calls
+        self.module_load_calls = idx + 1
+        if idx < self.module_load_results.len():
+            return self.module_load_results[idx]
+        val handle = self.next_module_handle
+        self.next_module_handle = handle + 1
+        handle
+
+    me module_unload(module: i64) -> i64:
+        val idx = self.unloaded_modules.len()
+        self.unloaded_modules.push(module)
+        if idx < self.module_unload_results.len():
+            return self.module_unload_results[idx]
+        CUDA_SUCCESS
+
+    me mem_alloc(size: i64) -> i64:
+        if size <= 0:
+            return 0
+        val idx = self.alloc_calls
+        self.alloc_calls = idx + 1
+        if idx < self.alloc_results.len():
+            return self.alloc_results[idx]
+        val ptr = self.next_alloc_ptr
+        self.next_alloc_ptr = ptr + 4096
+        ptr
+
+    me mem_free(ptr: i64):
+        self.freed_ptrs.push(ptr)
+
+    me module_get_function(module: i64, name: text) -> i64:
+        if module <= 0 or name == "":
+            return 0
+        val idx = self.kernel_get_calls
+        self.kernel_get_calls = idx + 1
+        if idx < self.kernel_get_results.len():
+            return self.kernel_get_results[idx]
+        val kernel_handle = self.next_kernel_handle
+        self.next_kernel_handle = kernel_handle + 1
+        kernel_handle
+
+    me launch_kernel(module: i64, name: text, gx: i64, gy: i64, gz: i64, bx: i64, by: i64, bz: i64, args_ptr: i64) -> i64:
+        if module <= 0 or name == "" or gx <= 0 or gy <= 0 or gz <= 0 or bx <= 0 or by <= 0 or bz <= 0:
+            return 1
+        val idx = self.launch_calls
+        self.launch_calls = idx + 1
+        if idx < self.launch_results.len():
+            return self.launch_results[idx]
+        CUDA_SUCCESS
+
 class CudaSession:
     """Shared CUDA GPU context: device + context + PTX module cache + default stream.
 
@@ -304,11 +470,16 @@ class CudaSession:
     ref_count: i64       # reference counting
     is_initialized: bool
     completion_unknown: bool
-    generation: i64      # stale-resource detection; incremented on init and cleanup
+    destroy_attempted: bool
+    retirement_unconfirmed: bool
+    generation: i64      # stale-resource detection; incremented on init and confirmed cleanup
     init_status: i64     # last init() CUresult status (0 = success)
     ctx_create_attempts: i64  # cuCtxCreate calls made by the last init()
     ctx_create_waited_ms: i64 # backoff slept by the last init()
+    ctx_destroy_attempts: i64 # cuCtxDestroy calls made in the current generation
+    last_destroy_status: i64  # last cuCtxDestroy status (0 = success or not attempted)
     ffi: CudaFfi?
+    driver_hooks: CudaSessionDriverHooks?
     tile_outer_product: CudaTileOuterProductBinding?
 
     static fn create() -> CudaSession:
@@ -351,11 +522,16 @@ class CudaSession:
             ref_count: 0,
             is_initialized: false,
             completion_unknown: false,
+            destroy_attempted: false,
+            retirement_unconfirmed: false,
             generation: 0,
             init_status: 0,
             ctx_create_attempts: 0,
             ctx_create_waited_ms: 0,
+            ctx_destroy_attempts: 0,
+            last_destroy_status: 0,
             ffi: None,
+            driver_hooks: None,
             tile_outer_product: None
         )
 
@@ -364,13 +540,25 @@ class CudaSession:
         session.ffi = ffi
         session
 
+    static fn create_with_driver_hooks(hooks: CudaSessionDriverHooks) -> CudaSession:
+        var session = CudaSession.create()
+        session.driver_hooks = Some(hooks)
+        session
+
     fn kind() -> BackendSessionKind:
         BackendSessionKind.Cuda
 
     fn is_available() -> bool:
+        match self.driver_hooks:
+            case Some(hooks):
+                return hooks.available
+            case None: pass
         if self.ffi.is_some():
             return self.ffi.is_available()
         cuda_available()
+
+    fn has_retained_unconfirmed_owner() -> bool:
+        self.ctx != 0 and (self.completion_unknown or self.destroy_attempted or self.retirement_unconfirmed)
 
     me init() -> i64:
         """Create CUDA device and context with ONE cuCtxCreate attempt (probe,
@@ -386,37 +574,51 @@ class CudaSession:
         self._init(true)
 
     me _init(retry: bool) -> i64:
-        if self.ctx != 0 or self.is_initialized or self.completion_unknown:
+        if self.ctx != 0 or self.is_initialized or self.completion_unknown or
+                self.destroy_attempted or self.retirement_unconfirmed:
             return 1
         self.init_status = 1
         self.ctx_create_attempts = 0
         self.ctx_create_waited_ms = 0
-        if self.ffi.is_some():
-            if not self.ffi.init():
-                return 1
-            if self.ffi.device_count() < 1:
-                return 1
-        else:
-            if not cuda_available():
-                return 1
+        match self.driver_hooks:
+            case Some(hooks):
+                if not hooks.available:
+                    return 1
+                val init_result = hooks.driver_init()
+                if init_result != CUDA_SUCCESS:
+                    self.init_status = init_result
+                    return init_result
+                if hooks.devices < 1:
+                    self.init_status = 100
+                    return 1
+            case None:
+                if self.ffi.is_some():
+                    if not self.ffi.init():
+                        return 1
+                    if self.ffi.device_count() < 1:
+                        return 1
+                else:
+                    if not cuda_available():
+                        return 1
 
-            val init_result = cuda_init()
-            if init_result != CUDA_SUCCESS:
-                self.init_status = init_result
-                return init_result
+                    val init_result = cuda_init()
+                    if init_result != CUDA_SUCCESS:
+                        self.init_status = init_result
+                        return init_result
 
-            if cuda_device_count() < 1:
-                self.init_status = 100
-                return 1
+                    if cuda_device_count() < 1:
+                        self.init_status = 100
+                        return 1
 
         # CUDA device (index 0 = first GPU)
         self.device = 0
 
         # Create a CUDA context on device 0 (retry only when requested).
+        val hooks = self.driver_hooks
         val ffi = self.ffi
         val device = self.device
         val clock = default_frame_clock()
-        val outcome = cuda_ctx_create_attempts(\: _cuda_ctx_create_raw(ffi, device), \ms: _cuda_ctx_sleep_ms(ms), \: clock.now_micros() / 1000, retry, _CUDA_CTX_CREATE_WAITED_MS)
+        val outcome = cuda_ctx_create_attempts(\: _cuda_ctx_create_for_session(hooks, ffi, device), \ms: _cuda_ctx_sleep_ms(ms), \: clock.now_micros() / 1000, retry, _CUDA_CTX_CREATE_WAITED_MS)
         self.ctx_create_attempts = outcome.attempts
         self.ctx_create_waited_ms = outcome.waited_ms
         self.init_status = outcome.status
@@ -426,25 +628,16 @@ class CudaSession:
             return outcome.status
         self.ctx = outcome.raw
 
-        self.module_cache = 0
-        self.ext_module_cache = 0
-        self.window_module_cache = 0
-        self.window_module_identity = ""
-        self.group_module_cache = 0
-        self.group_module_identity = ""
-        self.inner_join_module_cache = 0
-        self.inner_join_module_identity = ""
-        self.rank_module_cache = 0
-        self.rank_module_identity = ""
-        self.reduce_module_cache = 0
-        self.reduce_module_identity = ""
-        self.font_module_cache = 0
-        self.font_module_identity = ""
+        self._reset_cached_modules()
         self.kernel_cache = 0
         self.stream = 0
         self.ref_count = 1
         self.is_initialized = true
         self.completion_unknown = false
+        self.destroy_attempted = false
+        self.retirement_unconfirmed = false
+        self.ctx_destroy_attempts = 0
+        self.last_destroy_status = 0
         self.generation = self.generation + 1
         CUDA_SUCCESS
 
@@ -468,15 +661,20 @@ class CudaSession:
             self._cleanup()
 
     me is_valid() -> bool:
-        self.is_initialized and self.ctx != 0 and not self.completion_unknown
+        self.is_initialized and self.ctx != 0 and not self.completion_unknown and
+            not self.destroy_attempted and not self.retirement_unconfirmed
 
     me quarantine_completion_unknown():
-        """Reject further context work until cleanup destroys the context."""
+        """Reject further context work and retain the context owner until retirement is confirmed."""
         self.completion_unknown = true
 
     me activate() -> i64:
         if not self.is_valid():
             return 1
+        match self.driver_hooks:
+            case Some(hooks):
+                return hooks.ctx_set_current(self.ctx)
+            case None: pass
         if self.ffi.is_some():
             return if self.ffi.ctx_set_current(self.ctx): CUDA_SUCCESS else: 1
         cuda_ctx_set_current(self.ctx)
@@ -485,20 +683,14 @@ class CudaSession:
         """Load a PTX module and return its handle through the CUDA module facade."""
         if not self.is_valid():
             return 0
-        if self.ffi.is_some():
-            val module = self.ffi.module_load_ptx(ptx)
-            if module > 0:
-                if self.module_cache != 0:
-                    self.ffi.module_unload(self.module_cache)
-                    self.module_cache = 0
-                self.module_cache = module
-            return module
-        val module = cuda_module_load_data(ptx)
+        val module = self._module_load_raw(ptx)
         if module > 0:
             if self.module_cache != 0:
-                cuda_module_unload(self.module_cache)
+                val _ = self._module_unload_raw(self.module_cache)
                 self.module_cache = 0
             self.module_cache = module
+            return module
+        if self.ffi.is_some():
             return module
         0
 
@@ -547,10 +739,7 @@ class CudaSession:
             case CudaProcessingCompanion.SelectionPresenceV2:
                 if self.selection_presence_v2_module_cache != 0:
                     return self.selection_presence_v2_module_identity == identity
-        val module = if self.ffi.is_some():
-            self.ffi.module_load_ptx(ptx)
-        else:
-            cuda_module_load_data(ptx)
+        val module = self._module_load_raw(ptx)
         if module <= 0:
             return false
         match kind:
@@ -626,14 +815,7 @@ class CudaSession:
 
         if not self.is_valid() or module == 0 or args_ptr == 0 or blocks <= 0 or lanes <= 0:
             return 1
-        if self.ffi.is_some():
-            self.kernel_cache = self.ffi.kernel_get(module, entry)
-            if self.kernel_cache <= 0:
-                return 1
-            if self.ffi.launch_kernel(module, entry, blocks, 1, 1, lanes, 1, 1, args_ptr):
-                return CUDA_SUCCESS
-            return 1
-        cuda_launch_kernel(module, entry, blocks, 1, 1, lanes, 1, 1, args_ptr)
+        self._launch_module_raw(module, entry, blocks, 1, 1, lanes, 1, 1, args_ptr, true)
 
     me prepare_tile_outer_product(rows: i64, cols: i64, ptx: text, plain_entry: text, relu_entry: text):
         """Retain at most the first compact shape attempted in this context generation.
@@ -642,13 +824,10 @@ class CudaSession:
         plain/relu entry names; an empty `ptx` means the shape is not eligible."""
         if not self.is_valid() or self.tile_outer_product.is_some() or ptx == "":
             return
-        val module = if self.ffi.is_some(): self.ffi.module_load_ptx(ptx) else: cuda_module_load_data(ptx)
+        val module = self._module_load_raw(ptx)
         var ready = false
         if module > 0:
-            val (plain, relu) = if self.ffi.is_some():
-                (self.ffi.kernel_get(module, plain_entry), self.ffi.kernel_get(module, relu_entry))
-            else:
-                (cuda_module_get_function(module, plain_entry), cuda_module_get_function(module, relu_entry))
+            val (plain, relu) = (self._kernel_get_raw(module, plain_entry), self._kernel_get_raw(module, relu_entry))
             ready = plain > 0 and relu > 0 and plain != relu
         self.tile_outer_product = Some(CudaTileOuterProductBinding(module: module, context: self.ctx,
             generation: self.generation, rows: rows, cols: cols, plain_entry: plain_entry, relu_entry: relu_entry,
@@ -671,15 +850,12 @@ class CudaSession:
             case Some(value): value
             case None: return 1
         val entry = if relu: binding.relu_entry else: binding.plain_entry
-        if self.ffi.is_some():
-            return if self.ffi.launch_kernel(binding.module, entry, 1, 1, 1, binding.cols, binding.rows, 1, args_ptr):
-                CUDA_SUCCESS
-            else:
-                1
-        cuda_launch_kernel(binding.module, entry, 1, 1, 1, binding.cols, binding.rows, 1, args_ptr)
+        self._launch_module_raw(binding.module, entry, 1, 1, 1, binding.cols, binding.rows, 1, args_ptr, false)
 
     me install_font_module(ptx: text) -> bool:
         """Install one immutable Simple-generated font PTX companion."""
+        if not self.is_valid():
+            return false
         if (ptx.len() == 0 or ptx.len() > CUDA_FONT_PTX_MAX_BYTES or
             not ptx.contains(".version") or
             not ptx.contains(".entry " + FONT_ATLAS_COMPOSITE_ENTRY + "(")):
@@ -687,12 +863,7 @@ class CudaSession:
         val identity = "generated-ptx:" + sha256_text(ptx)
         if self.font_module_cache != 0:
             return self.font_module_identity == identity
-        if not self.is_valid():
-            return false
-        val module = if self.ffi.is_some():
-            self.ffi.module_load_ptx(ptx)
-        else:
-            cuda_module_load_data(ptx)
+        val module = self._module_load_raw(ptx)
         if module <= 0:
             return false
         self.font_module_cache = module
@@ -703,12 +874,7 @@ class CudaSession:
         """Synchronize the default CUDA stream. Returns CUDA error code (0 = success)."""
         if not self.is_valid():
             return 1
-        var rc = 1
-        if self.ffi.is_some():
-            if self.ffi.synchronize():
-                rc = 0
-        else:
-            rc = cuda_sync()
+        val rc = self._sync_raw()
         if rc != CUDA_SUCCESS:
             self.quarantine_completion_unknown()
         rc
@@ -729,13 +895,17 @@ class CudaSession:
         # Canonical Processing copy owns cuCtxCreate contexts and their
         # modules and cuMemAlloc storage. A successful context destroy
         # retires those resources together, even when another context is current.
-        if self.completion_unknown or self.ffi.is_some():
+        if self.ffi.is_some():
+            return false
+        if self.completion_unknown or self.destroy_attempted or self.retirement_unconfirmed:
+            if self.ctx != 0:
+                self.retirement_unconfirmed = true
             return false
         if self.ctx == 0:
             return not self.is_initialized and self.ref_count == 0
         if not self.is_valid() or self.ref_count != 1:
             return false
-        if cuda_ctx_destroy(self.ctx) != CUDA_SUCCESS:
+        if not self._try_destroy_context_once():
             return false
         self.ref_count = 0
         self._clear_context_state()
@@ -744,20 +914,33 @@ class CudaSession:
     @unsafe(reason: "adopts a detached context issued by the exact authenticated native CUDA mapping", capabilities: [ffi])
     me adopt_owned_detached_context(context: i64) -> bool:
         if context <= 0 or self.ctx != 0 or self.is_initialized or self.ref_count != 0 or
-                self.ffi.is_some() or self.completion_unknown:
+                self.ffi.is_some() or self.completion_unknown or
+                self.destroy_attempted or self.retirement_unconfirmed:
             return false
         # The native owner has already validated the device-handle-0 route.
         self.device = 0
         self.ctx = context
         self.ref_count = 1
         self.is_initialized = true
+        self.completion_unknown = false
+        self.destroy_attempted = false
+        self.retirement_unconfirmed = false
+        self.ctx_destroy_attempts = 0
+        self.last_destroy_status = 0
         self.generation = self.generation + 1
         true
 
     @unsafe(reason: "caller has proved native retirement of the exact exclusive detached context", capabilities: [ffi])
     me record_retired_native_context(expected_context: i64, expected_generation: i64) -> bool:
         if expected_context <= 0 or self.ctx != expected_context or self.generation != expected_generation or
-                self.ffi.is_some() or self.ref_count != 1 or not self.is_valid():
+                self.ffi.is_some() or not self.is_initialized:
+            return false
+        val quarantined_or_unconfirmed = self.completion_unknown or self.destroy_attempted or self.retirement_unconfirmed
+        val exclusive_owner = if quarantined_or_unconfirmed:
+            self.ref_count == 1 or self.ref_count == 0
+        else:
+            self.ref_count == 1
+        if not exclusive_owner:
             return false
         self.ref_count = 0
         self._clear_context_state()
@@ -767,13 +950,22 @@ class CudaSession:
         """Allocate device memory of `size` bytes. Returns device pointer or 0 on failure."""
         if size <= 0 or not self.is_valid():
             return 0
+        match self.driver_hooks:
+            case Some(hooks):
+                return hooks.mem_alloc(size)
+            case None: pass
         if self.ffi.is_some():
             return self.ffi.mem_alloc(size)
         cuda_mem_alloc(size)
 
     me free(ptr: i64):
         """Free device memory previously allocated with alloc()."""
-        if ptr != 0 and not self.completion_unknown:
+        if ptr != 0 and not self.completion_unknown and not self.destroy_attempted and not self.retirement_unconfirmed:
+            match self.driver_hooks:
+                case Some(hooks):
+                    hooks.mem_free(ptr)
+                    return
+                case None: pass
             if self.ffi.is_some():
                 self.ffi.mem_free(ptr)
             else:
@@ -788,14 +980,7 @@ class CudaSession:
         """
         if not self.is_valid() or self.module_cache == 0:
             return 1
-        if self.ffi.is_some():
-            self.kernel_cache = self.ffi.kernel_get(self.module_cache, name)
-            if self.kernel_cache <= 0:
-                return 1
-            if self.ffi.launch_kernel(self.module_cache, name, gx, gy, 1, bx, by, 1, 0):
-                return 0
-            return 1
-        cuda_launch_kernel(self.module_cache, name, gx, gy, 1, bx, by, 1, 0)
+        self._launch_module_raw(self.module_cache, name, gx, gy, 1, bx, by, 1, 0, true)
 
     me launch_kernel_args(name: text, gx: i64, gy: i64, gz: i64, bx: i64, by: i64, bz: i64, args_ptr: i64) -> i64:
         """Launch a named kernel from the cached module with prepared args."""
@@ -803,39 +988,24 @@ class CudaSession:
             return 1
         if args_ptr == 0:
             return 1
-        if self.ffi.is_some():
-            self.kernel_cache = self.ffi.kernel_get(self.module_cache, name)
-            if self.kernel_cache <= 0:
-                return 1
-            if self.ffi.launch_kernel(self.module_cache, name, gx, gy, gz, bx, by, bz, args_ptr):
-                return 0
-            return 1
-        cuda_launch_kernel(self.module_cache, name, gx, gy, gz, bx, by, bz, args_ptr)
+        self._launch_module_raw(self.module_cache, name, gx, gy, gz, bx, by, bz, args_ptr, true)
 
     me launch_font_kernel_args(gx: i64, gy: i64, gz: i64, bx: i64, by: i64, bz: i64, args_ptr: i64) -> i64:
         """Launch only the separately installed verified font companion."""
         val module = self.font_module_cache
         if not self.is_valid() or not self.font_module_ready() or args_ptr == 0:
             return 1
-        if self.ffi.is_some():
-            self.kernel_cache = self.ffi.kernel_get(module, FONT_ATLAS_COMPOSITE_ENTRY)
-            if self.kernel_cache <= 0:
-                return 1
-            if self.ffi.launch_kernel(module, FONT_ATLAS_COMPOSITE_ENTRY, gx, gy, gz, bx, by, bz, args_ptr):
-                return 0
-            return 1
-        cuda_launch_kernel(module, FONT_ATLAS_COMPOSITE_ENTRY, gx, gy, gz, bx, by, bz, args_ptr)
+        self._launch_module_raw(module, FONT_ATLAS_COMPOSITE_ENTRY, gx, gy, gz, bx, by, bz, args_ptr, true)
 
     me ensure_ext_module(ptx: text) -> i64:
         """Lazily load the clip-aware/AA extended PTX companion module."""
+        if not self.is_valid():
+            return 0
         if self.ext_module_cache != 0:
             return self.ext_module_cache
-        if not self.is_valid() or ptx == "":
+        if ptx == "":
             return 0
-        val module = if self.ffi.is_some():
-            self.ffi.module_load_ptx(ptx)
-        else:
-            cuda_module_load_data(ptx)
+        val module = self._module_load_raw(ptx)
         if module > 0:
             self.ext_module_cache = module
             return module
@@ -845,14 +1015,7 @@ class CudaSession:
         val module = self.ext_module_cache
         if not self.is_valid() or module == 0 or args_ptr == 0:
             return 1
-        if self.ffi.is_some():
-            self.kernel_cache = self.ffi.kernel_get(module, name)
-            if self.kernel_cache <= 0:
-                return 1
-            if self.ffi.launch_kernel(module, name, gx, gy, gz, bx, by, bz, args_ptr):
-                return 0
-            return 1
-        cuda_launch_kernel(module, name, gx, gy, gz, bx, by, bz, args_ptr)
+        self._launch_module_raw(module, name, gx, gy, gz, bx, by, bz, args_ptr, true)
 
     me launch_generated_2d(op: text, width: i64, height: i64, args_ptr: i64) -> i64:
         """Launch a generated portable 2D kernel from the cached CUDA module.
@@ -929,58 +1092,179 @@ class CudaSession:
         )
         self._evidence("readback", status.success, status.status_code, status.reason, 0, status.readback_available, expected_checksum, actual_checksum)
 
-    me _cleanup():
-        """Destroy all GPU objects. Called automatically by release() on zero refcount."""
-        if self.module_cache != 0 and not self.completion_unknown:
-            if self.ffi.is_some():
-                self.ffi.module_unload(self.module_cache)
-            else:
-                cuda_module_unload(self.module_cache)
-        self.module_cache = 0
-        if self.ext_module_cache != 0 and not self.completion_unknown:
-            if self.ffi.is_some():
-                self.ffi.module_unload(self.ext_module_cache)
-            else:
-                cuda_module_unload(self.ext_module_cache)
-        self.ext_module_cache = 0
-        if self.font_module_cache != 0 and not self.completion_unknown:
-            if self.ffi.is_some():
-                self.ffi.module_unload(self.font_module_cache)
-            else:
-                cuda_module_unload(self.font_module_cache)
-        self.font_module_cache = 0
-        self.font_module_identity = ""
-        if not self.completion_unknown:
-            for module in [self.window_module_cache, self.group_module_cache,
-                    self.rank_module_cache, self.inner_join_module_cache,
-                    self.reduce_module_cache,
-                    self.tile_prefix_module_cache, self.tile_prefix_max_module_cache, self.tile_prefix_min_module_cache,
-                    self.tile_two_slot_module_cache, self.tile_two_slot_wide_module_cache,
-                    self.tile_rows_module_cache, self.tile_rows_min_module_cache,
-                    self.selection_presence_v2_module_cache]:
-                if module > 0:
-                    if self.ffi.is_some():
-                        self.ffi.module_unload(module)
-                    else:
-                        cuda_module_unload(module)
+    me _module_load_raw(ptx: text) -> i64:
+        match self.driver_hooks:
+            case Some(hooks):
+                return hooks.module_load_data(ptx)
+            case None: pass
+        if self.ffi.is_some():
+            return self.ffi.module_load_ptx(ptx)
+        cuda_module_load_data(ptx)
 
+    me _module_unload_raw(module: i64) -> i64:
+        match self.driver_hooks:
+            case Some(hooks):
+                return hooks.module_unload(module)
+            case None: pass
+        if self.ffi.is_some():
+            return if self.ffi.module_unload(module): CUDA_SUCCESS else: 1
+        cuda_module_unload(module)
+
+    me _kernel_get_raw(module: i64, name: text) -> i64:
+        match self.driver_hooks:
+            case Some(hooks):
+                return hooks.module_get_function(module, name)
+            case None: pass
+        if self.ffi.is_some():
+            return self.ffi.kernel_get(module, name)
+        cuda_module_get_function(module, name)
+
+    me _launch_module_raw(module: i64, name: text, gx: i64, gy: i64, gz: i64, bx: i64, by: i64, bz: i64, args_ptr: i64, cache_kernel: bool) -> i64:
+        match self.driver_hooks:
+            case Some(hooks):
+                if cache_kernel:
+                    self.kernel_cache = hooks.module_get_function(module, name)
+                    if self.kernel_cache <= 0:
+                        return 1
+                return hooks.launch_kernel(module, name, gx, gy, gz, bx, by, bz, args_ptr)
+            case None: pass
+        if self.ffi.is_some():
+            if cache_kernel:
+                self.kernel_cache = self.ffi.kernel_get(module, name)
+                if self.kernel_cache <= 0:
+                    return 1
+            if self.ffi.launch_kernel(module, name, gx, gy, gz, bx, by, bz, args_ptr):
+                return CUDA_SUCCESS
+            return 1
+        cuda_launch_kernel(module, name, gx, gy, gz, bx, by, bz, args_ptr)
+
+    me _sync_raw() -> i64:
+        match self.driver_hooks:
+            case Some(hooks):
+                return hooks.sync()
+            case None: pass
+        if self.ffi.is_some():
+            return if self.ffi.synchronize(): CUDA_SUCCESS else: 1
+        cuda_sync()
+
+    me _ctx_destroy_raw(ctx: i64) -> i64:
+        match self.driver_hooks:
+            case Some(hooks):
+                return hooks.ctx_destroy(ctx)
+            case None: pass
+        if self.ffi.is_some():
+            return if self.ffi.ctx_destroy(ctx): CUDA_SUCCESS else: 1
+        cuda_ctx_destroy(ctx)
+
+    me _try_destroy_context_once() -> bool:
+        if self.ctx == 0:
+            return true
+        if self.completion_unknown or self.destroy_attempted or self.retirement_unconfirmed:
+            self.retirement_unconfirmed = true
+            return false
+        self.destroy_attempted = true
+        self.ctx_destroy_attempts = self.ctx_destroy_attempts + 1
+        val status = self._ctx_destroy_raw(self.ctx)
+        self.last_destroy_status = status
+        if status != CUDA_SUCCESS:
+            self.retirement_unconfirmed = true
+            return false
+        true
+
+    fn _has_any_cached_modules() -> bool:
+        if (self.module_cache != 0 or self.ext_module_cache != 0 or self.font_module_cache != 0 or
+                self.window_module_cache != 0 or self.group_module_cache != 0 or
+                self.inner_join_module_cache != 0 or self.rank_module_cache != 0 or
+                self.reduce_module_cache != 0 or self.tile_two_slot_module_cache != 0 or
+                self.tile_two_slot_wide_module_cache != 0 or self.tile_rows_module_cache != 0 or
+                self.tile_rows_min_module_cache != 0 or self.tile_prefix_module_cache != 0 or
+                self.tile_prefix_max_module_cache != 0 or self.tile_prefix_min_module_cache != 0 or
+                self.selection_presence_v2_module_cache != 0):
+            return true
+        match self.tile_outer_product:
+            case Some(binding): binding.module > 0
+            case None: false
+
+    me _unload_slot(module: i64) -> bool:
+        if module <= 0:
+            return true
+        if self._module_unload_raw(module) != CUDA_SUCCESS:
+            self.retirement_unconfirmed = true
+            return false
+        true
+
+    me _unload_all_cached_modules() -> bool:
+        if self.module_cache != 0:
+            if not self._unload_slot(self.module_cache): return false
+            self.module_cache = 0
+        if self.ext_module_cache != 0:
+            if not self._unload_slot(self.ext_module_cache): return false
+            self.ext_module_cache = 0
+        if self.font_module_cache != 0:
+            if not self._unload_slot(self.font_module_cache): return false
+            self.font_module_cache = 0
+            self.font_module_identity = ""
+        if self.window_module_cache != 0:
+            if not self._unload_slot(self.window_module_cache): return false
+            self.window_module_cache = 0
+            self.window_module_identity = ""
+        if self.group_module_cache != 0:
+            if not self._unload_slot(self.group_module_cache): return false
+            self.group_module_cache = 0
+            self.group_module_identity = ""
+        if self.rank_module_cache != 0:
+            if not self._unload_slot(self.rank_module_cache): return false
+            self.rank_module_cache = 0
+            self.rank_module_identity = ""
+        if self.inner_join_module_cache != 0:
+            if not self._unload_slot(self.inner_join_module_cache): return false
+            self.inner_join_module_cache = 0
+            self.inner_join_module_identity = ""
+        if self.reduce_module_cache != 0:
+            if not self._unload_slot(self.reduce_module_cache): return false
+            self.reduce_module_cache = 0
+            self.reduce_module_identity = ""
+        if self.tile_prefix_module_cache != 0:
+            if not self._unload_slot(self.tile_prefix_module_cache): return false
+            self.tile_prefix_module_cache = 0
+            self.tile_prefix_module_identity = ""
+        if self.tile_prefix_max_module_cache != 0:
+            if not self._unload_slot(self.tile_prefix_max_module_cache): return false
+            self.tile_prefix_max_module_cache = 0
+            self.tile_prefix_max_module_identity = ""
+        if self.tile_prefix_min_module_cache != 0:
+            if not self._unload_slot(self.tile_prefix_min_module_cache): return false
+            self.tile_prefix_min_module_cache = 0
+            self.tile_prefix_min_module_identity = ""
+        if self.tile_two_slot_module_cache != 0:
+            if not self._unload_slot(self.tile_two_slot_module_cache): return false
+            self.tile_two_slot_module_cache = 0
+            self.tile_two_slot_module_identity = ""
+        if self.tile_two_slot_wide_module_cache != 0:
+            if not self._unload_slot(self.tile_two_slot_wide_module_cache): return false
+            self.tile_two_slot_wide_module_cache = 0
+            self.tile_two_slot_wide_module_identity = ""
+        if self.tile_rows_module_cache != 0:
+            if not self._unload_slot(self.tile_rows_module_cache): return false
+            self.tile_rows_module_cache = 0
+            self.tile_rows_module_identity = ""
+        if self.tile_rows_min_module_cache != 0:
+            if not self._unload_slot(self.tile_rows_min_module_cache): return false
+            self.tile_rows_min_module_cache = 0
+            self.tile_rows_min_module_identity = ""
+        if self.selection_presence_v2_module_cache != 0:
+            if not self._unload_slot(self.selection_presence_v2_module_cache): return false
+            self.selection_presence_v2_module_cache = 0
+            self.selection_presence_v2_module_identity = ""
         match self.tile_outer_product:
             case Some(binding):
-                if binding.module > 0 and not self.completion_unknown:
-                    if self.ffi.is_some():
-                        self.ffi.module_unload(binding.module)
-                    else:
-                        cuda_module_unload(binding.module)
+                if binding.module > 0:
+                    if not self._unload_slot(binding.module): return false
+                self.tile_outer_product = None
             case None: pass
-        if self.ctx != 0:
-            if self.ffi.is_some():
-                self.ffi.ctx_destroy(self.ctx)
-            else:
-                cuda_ctx_destroy(self.ctx)
-        self._clear_context_state()
+        true
 
-    me _clear_context_state():
-        self.ctx = 0
+    me _reset_cached_modules():
         self.module_cache = 0
         self.ext_module_cache = 0
         self.window_module_cache = 0
@@ -1012,11 +1296,33 @@ class CudaSession:
         self.selection_presence_v2_module_cache = 0
         self.selection_presence_v2_module_identity = ""
         self.tile_outer_product = None
+
+    me _cleanup():
+        """Destroy all GPU objects. Called automatically by release() on zero refcount."""
+        if self.ctx == 0 and not self.is_initialized and not self.completion_unknown and
+                not self.destroy_attempted and not self.retirement_unconfirmed and
+                not self._has_any_cached_modules():
+            return
+        if self.ctx != 0 and (self.completion_unknown or self.destroy_attempted or self.retirement_unconfirmed):
+            self.retirement_unconfirmed = true
+            return
+        if not self.completion_unknown:
+            if not self._unload_all_cached_modules():
+                return
+        if not self._try_destroy_context_once():
+            return
+        self._clear_context_state()
+
+    me _clear_context_state():
+        self.ctx = 0
+        self._reset_cached_modules()
         self.device = 0
         self.kernel_cache = 0
         self.stream = 0
         self.is_initialized = false
         self.completion_unknown = false
+        self.destroy_attempted = false
+        self.retirement_unconfirmed = false
         self.generation = self.generation + 1
 
     fn _evidence(operation: text, success: bool, status_code: text, reason: text, kernel: i64, readback_available: bool, expected_checksum: i64, actual_checksum: i64) -> CudaSessionEvidence:
