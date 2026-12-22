@@ -88,8 +88,12 @@ if (fs.existsSync(composeJs)) {
   const at = a => cp.spawnSync("git", ["-C", path.dirname(composeJs), ...a], { encoding: "utf8" }).stdout.trim();
   oursMeta.composer = { path: posix(composeJs), head: at(["rev-parse", "--short", "HEAD"]), changedFiles: at(["status", "--porcelain", "--", composeJs, path.join(path.dirname(composeJs), "../../src/app/ui.web/html_css.spl")]) };
 }
-// The page follows the ref's renderer for what makes a tab reachable by keyboard.
-const tabRoles = () => fs.readFileSync(path.join(themesRoot, "src/app/ui.render/html_widgets.spl"), "utf8").includes("fn html_tab_attrs");
+// The page follows the ref's renderer for what a keyboard can reach.
+const refRoles = () => {
+  const src = fs.readFileSync(path.join(themesRoot, "src/app/ui.render/html_widgets.spl"), "utf8");
+  const items = src.includes("fn html_item_attrs");
+  return { items, controls: src.includes("fn html_control_attrs"), tabs: items || src.includes("fn html_tab_attrs") };
+};
 // The root attributes the product shell writes, read from the ref's html.spl.
 function rootAttrs(theme) {
   const src = fs.readFileSync(path.join(themesRoot, "src/app/ui.web/html.spl"), "utf8");
@@ -100,7 +104,7 @@ function rootAttrs(theme) {
   return out;
 }
 function buildOurs(fam, mode, page) {
-  S.tabRoles = tabRoles();
+  S.roles = refRoles();
   const theme = `${fam}_${mode}`;
   for (const rel of [`config/themes/families/${fam}/shape.css`, `config/themes/families/${fam}/widgets/defaults.css`, `config/themes/${theme}/base.css`]) {
     if (!fs.statSync(path.join(themesRoot, rel)).size) throw new Error("empty " + rel);
@@ -220,7 +224,7 @@ const FONTS = {
 };
 // What the harness adds to a column beyond the library (or product) itself.
 const ADDS = {
-  ours: "markup written by the harness as html_widgets.spl emits it; a wrapping label around text fields (the product emits none); window size and position, sidebar width, gaps and the two-column sheet grid; menu, dialog and toast inserted on click with harness positions (the product renders them from the server), then the product's 'simple-render' event; switch and tab classes updated on click (the product re-renders); the theme's desktop painting hidden so the shared wallpaper shows. Root attributes, preload.js and motion_runtime.js are the product's own",
+  ours: "markup written by the harness as html_widgets.spl emits it; a wrapping label around text fields (the product emits none); window size and position, sidebar width, gaps and the two-column sheet grid; menu, dialog and toast inserted on click with harness positions (the product renders them from the server), then the product's 'simple-render' event; switch, checkbox, radio, tab and list states updated on click (the product re-renders); the theme's desktop painting hidden so the shared wallpaper shows. Root attributes, preload.js and motion_runtime.js are the product's own",
   fluent: "window and sidebar surface, table styling and layout CSS from Fluent tokens (the library has no window or table component); text fields stretched to the column; dialog opened from a click handler",
   material: "window and sidebar surface and table styling from M3 tokens; a selected-state background on one md-list-item (the library has none); Roboto font; dark tokens generated from the baseline seed; menu and dialog opened from click handlers; no toast (the library has none)",
   radix: "window and sidebar surface from Radix tokens (no window component used); ghost button margin set to 0; no toast (the library has none)",
@@ -313,7 +317,7 @@ function electronRun(env, flags) {
   // The app's own preload script, from the ref, for our columns only.
   const adds = now.map(c => ({ column: c.label, added: ADDS[c.ours ? "ours" : c.palette ? "palette" : c.id] }));
   const cfg = { out: posix(out), pages: posix(pages), columns: now, preload: oursBuilt ? posix(path.join(themesRoot, "src/app/ui.electron/preload.js")) : "" };
-  if (oursBuilt) oursMeta.appScripts = "preload.js and motion_runtime.js from " + themesRef + "; tab keyboard markup " + (tabRoles() ? "as the ref's renderer writes it (role=tab, one Tab stop)" : "none: the ref's renderer gives tabs no tabindex");
+  if (oursBuilt) oursMeta.appScripts = "preload.js and motion_runtime.js from " + themesRef + "; keyboard markup as the ref's renderer writes it: " + Object.entries(refRoles()).map(([k, v]) => k + (v ? " yes" : " no")).join(", ");
   fs.writeFileSync(cfgFile, JSON.stringify(cfg, null, 1));
   const version = fs.readFileSync(path.join(path.dirname(electron), "version"), "utf8").trim();
   fs.writeFileSync(path.join(out, "meta.json"), JSON.stringify({ electron: version, electronBin: posix(electron), ours: oursMeta, adds, licences: licences(), buildFailures: failures, host: { cpus: os.cpus().length }, fontInjection: FONTS, wallpaper: { light: "liquid_light --app-background-image", dark: "liquid_dark --app-background-image" } }, null, 1));
