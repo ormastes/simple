@@ -8806,6 +8806,14 @@ impl MirLowering:
                     # scalar: decode the tagged word to the scalar's MIR type
                     # first. `ident(5) + 1` otherwise computes on `5 << 3`
                     # (the x8 class of PR #5661 in expression position).
+                    # `a ** b` on a bare `T`: integer and float power differ and
+                    # the one erased body cannot tell which `T` it runs for.
+                    val erased_pow = match op:
+                        case Pow: self.local_is_unbound_type_param_word(left_local) or self.local_is_unbound_type_param_word(right_local)
+                        case _: false
+                    if erased_pow:
+                        self.error_fatal("E-MIR-GENERIC-POW: `**` on a value of a bare type parameter has no single meaning in a generic body; take a concrete type (`fn pw(a: i64, b: i64)`) or pass the operation in", Some(expr_value.span))
+                        return left_local
                     if val dynamic_result = self.lower_erased_dynamic_binop_v1(op, left_local, right_local):
                         return dynamic_result
                     val erased_pair = self.decode_erased_binop_operands(left_local, right_local)
@@ -10924,6 +10932,18 @@ impl MirLowering:
                         if val negated_hir = self.find_local_hir_type(operand_local.id):
                             self.remember_local_hir_type(negated.id, negated_hir, 0, 0)
                         return negated
+                    # `~a` on a bare `T` is an integer operator, as `& | ^` are:
+                    # the word is decoded, complemented and boxed back.
+                    if op_disc == _sffi_enum_discriminant<HirUnaryOp>(HirUnaryOp.BitNot) and self.local_is_unbound_type_param_word(operand_local):
+                        val plain_operand = self.decode_runtime_value(operand_local, MirType.i64())
+                        var invert_builder = self.builder
+                        val inverted = invert_builder.emit_unary(self.lower_unaryop(op), mir_operand_copy(plain_operand), MirType.i64())
+                        self.builder = invert_builder
+                        val inverted_word = self.box_runtime_value(inverted)
+                        self.mark_runtime_value_local(inverted_word.id)
+                        if val inverted_hir = self.find_local_hir_type(operand_local.id):
+                            self.remember_local_hir_type(inverted_word.id, inverted_hir, 0, 0)
+                        return inverted_word
                     var b = self.builder
                     val operand_type = self.local_mir_type_of(operand_local) ?? MirType.i64()
                     var unary_result: LocalId = 0
