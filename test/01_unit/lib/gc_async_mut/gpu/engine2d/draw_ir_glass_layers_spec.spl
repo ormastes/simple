@@ -1,0 +1,226 @@
+"""
+## Purpose and audience
+For the Engine2D and theme maintainers: what a window-material surface paints
+around its blur. The kernel itself is covered by draw_ir_glass_material_spec;
+this file covers the page-level result: sheen layers over the glass, every
+outer shadow layer, and a backdrop that is sampled without the surface's own
+shadow.
+"""
+# @cover src/lib/gc_async_mut/gpu/engine2d/draw_ir_adv.spl 5%
+# @cover src/lib/common/ui/theme_draw_ir_material.spl 60%
+# @tag: unit, gpu, engine2d, glass, theme
+
+use std.spec.*
+use common.ui.theme_draw_ir_material.{theme_draw_ir_surface_style}
+use common.ui.generated.aetheric_dark_theme_snapshot.{aetheric_dark_theme_render_snapshot}
+use common.ui.theme_render_snapshot.{ThemeShadowLayer}
+use std.gc_async_mut.gpu.engine2d.draw_ir_box_effects.{engine2d_draw_ir_typed_box_shadows}
+use std.gc_async_mut.gpu.engine2d.helpers.blur_kernel.{engine2d_blur_step_profile, engine2d_blur_coverage}
+use std.io_runtime.{file_read}
+use std.gc_async_mut.gpu.browser_engine.simple_web_renderer.{
+    simple_web_render_html_to_pixels_with_resolved_engine2d_backend}
+
+val W: i32 = 120
+val H: i32 = 90
+
+# Largest difference between a blurred step and a captured edge row.
+fn _row_delta(sigma_milli: i32, expected: [i32]) -> i32:
+    val got = engine2d_blur_step_profile(0, 90, -8, 8, sigma_milli)
+    if got.len() != expected.len():
+        return 999
+    var worst = 0
+    var i = 0
+    while i < expected.len():
+        val d = if got[i] > expected[i]: got[i] - expected[i] else: expected[i] - got[i]
+        if d > worst:
+            worst = d
+        i = i + 1
+    worst
+
+# Largest difference over a 10x10 corner of an inset shadow (4 px outside to
+# 6 px inside the hole), blurred as a coverage plane.
+fn _corner_delta(sigma_milli: i32, expected: [i32]) -> i32:
+    val side: i64 = 34
+    var plane: [i64] = [255; side * side]
+    var y: i64 = 14
+    while y < side:
+        var x: i64 = 14
+        while x < side:
+            plane[y * side + x] = 0
+            x = x + 1
+        y = y + 1
+    val got = engine2d_blur_coverage(plane, 34, 34, sigma_milli)
+    if got.len() != side * side or expected.len() != 100:
+        return 999
+    var worst = 0
+    var i: i64 = 0
+    while i < 100:
+        val a = got[(10 + i / 10) * side + 10 + i % 10] as i32
+        val d = if a > expected[i]: a - expected[i] else: expected[i] - a
+        if d > worst:
+            worst = d
+        i = i + 1
+    worst
+
+fn _panel_page(background: text, extra: text) -> text:
+    ("<!DOCTYPE html><html><body style='margin:0;background:#204060'>" +
+     "<div style='position:absolute;left:0px;top:0px;width:50px;height:90px;background:#e0a030'></div>" +
+     "<section id='card' data-wm-theme-material-mode='engine2d-cpu-composited-material-v1' data-wm-theme-fallback='solid-material' data-wm-theme-bg='#123456' " +
+     "style='position:absolute;left:20px;top:15px;width:80px;height:50px;border-radius:12px;" + background + ";" + extra +
+     "backdrop-filter:blur(8px) saturate(140%)'></section></body></html>")
+
+fn _render(html: text) -> [u32]:
+    simple_web_render_html_to_pixels_with_resolved_engine2d_backend(html, W, H, "cpu_simd")
+
+fn _luma(c: u32) -> i32:
+    (((c >> 16) & 0xFFu32) + ((c >> 8) & 0xFFu32) + (c & 0xFFu32)) as i32
+
+fn _at(px: [u32], x: i32, y: i32) -> u32:
+    px[y * W + x]
+
+val TINT = "background:rgba(20,30,40,0.40)"
+
+# Distinct colours in the frame, up to 9. Equal frames prove nothing when both
+# are blank, so the equality examples ask for a painted one.
+fn _colour_count(px: [u32]) -> i64:
+    var seen: [u32] = []
+    var i: i64 = 0
+    while i < px.len() and seen.len() < 9:
+        val c: u32 = px[i]
+        if not seen.contains(c):
+            seen.push(c)
+        i = i + 1
+    seen.len()
+
+describe "Window material layers and shadows":
+    it "paints a multi-stop sheen over the glass and leaves its transparent part alone":
+        # @req REQ-LIQUID-003
+        step("paints a multi-stop sheen over the glass and leaves its transparent part alone")
+        val plain = _render(_panel_page(TINT, ""))
+        val sheen = _render(_panel_page(
+            "background:linear-gradient(90deg,rgba(255,255,255,0.60) 0%,rgba(255,255,255,0.60) 25%,rgba(255,255,255,0) 50%,rgba(255,255,255,0) 100%),rgba(20,30,40,0.40)", ""))
+        expect(_luma(_at(sheen, 30, 40)) - _luma(_at(plain, 30, 40))).to_be_greater_than(150)
+        expect(_colour_count(plain)).to_be_greater_than(8)
+        expect(_at(sheen, 90, 40)).to_equal(_at(plain, 90, 40))
+        # clipped to the same rounded shape, and nothing outside it
+        expect(_at(sheen, 20, 15)).to_equal(_at(plain, 20, 15))
+        expect(_at(sheen, 10, 40)).to_equal(_at(plain, 10, 40))
+
+    it "stacks a linear and a radial layer, first one on top":
+        # @req REQ-LIQUID-003
+        step("stacks a linear and a radial layer, first one on top")
+        val radial = "radial-gradient(circle at 50% 50%,#ff0000,#ff0000)"
+        val stacked = _render(_panel_page(
+            "background:linear-gradient(90deg,#00ff00 0%,#00ff00 50%,rgba(0,255,0,0) 50%,rgba(0,255,0,0) 100%)," + radial + ",rgba(20,30,40,0.40)", ""))
+        expect(_at(stacked, 40, 40)).to_equal(0xFF00FF00u32)
+        expect(_at(stacked, 80, 40)).to_equal(0xFFFF0000u32)
+
+    it "keeps the surface's own shadow out of the backdrop it blurs":
+        # @req REQ-LIQUID-003
+        step("keeps the surface's own shadow out of the backdrop it blurs")
+        val plain = _render(_panel_page(TINT, ""))
+        val shadowed = _render(_panel_page(TINT, "box-shadow:0 2px 4px rgba(0,0,0,0.9),0 10px 16px rgba(0,0,0,0.8);"))
+        expect(_colour_count(plain)).to_be_greater_than(8)
+        expect(_colour_count(shadowed)).to_be_greater_than(8)
+        var changed_inside = 0
+        var y = 15 + 12
+        while y < 65 - 12:
+            var x = 20
+            while x < 100:
+                if _at(plain, x, y) != _at(shadowed, x, y):
+                    changed_inside = changed_inside + 1
+                x = x + 1
+            y = y + 1
+        # top and bottom rows too, between the corners
+        var x = 32
+        while x < 88:
+            if _at(plain, x, 15) != _at(shadowed, x, 15) or _at(plain, x, 64) != _at(shadowed, x, 64):
+                changed_inside = changed_inside + 1
+            x = x + 1
+        expect(changed_inside).to_equal(0)
+        expect(_luma(_at(shadowed, 60, 67))).to_be_less_than(_luma(_at(plain, 60, 67)))
+
+    it "emits every outer theme shadow in the schema Engine2D decodes":
+        # @req REQ-LIQUID-003
+        step("emits every outer theme shadow in the schema Engine2D decodes")
+        var snapshot = aetheric_dark_theme_render_snapshot()
+        snapshot.material.active_shadows = [
+            ThemeShadowLayer(offset_x_px: 0, offset_y_px: 0, blur_radius_px: 0, spread_radius_px: 1, rgba: 0xB3000000u32, inset: false),
+            ThemeShadowLayer(offset_x_px: 0, offset_y_px: 1, blur_radius_px: 0, spread_radius_px: 0, rgba: 0x40FFFFFFu32, inset: true),
+            ThemeShadowLayer(offset_x_px: 0, offset_y_px: 8, blur_radius_px: 20, spread_radius_px: -2, rgba: 0x66000000u32, inset: false),
+            ThemeShadowLayer(offset_x_px: 0, offset_y_px: 28, blur_radius_px: 76, spread_radius_px: 0, rgba: 0x75000000u32, inset: false)]
+        val decoded = engine2d_draw_ir_typed_box_shadows(
+            theme_draw_ir_surface_style(snapshot, true, "body", "cpu"))
+        expect(decoded.schema_present).to_equal(true)
+        expect(decoded.valid).to_equal(true)
+        expect(decoded.layers.len()).to_equal(3)
+        expect(decoded.layers[0].spread_radius).to_equal(1)
+        expect(decoded.layers[1].blur_radius).to_equal(20)
+        expect(decoded.layers[1].spread_radius).to_equal(-2)
+        expect(decoded.layers[2].offset_y).to_equal(28)
+        expect(decoded.layers[2].color).to_equal(0x75000000u32)
+
+    it "matches Chromium's software mask blur below sigma 2":
+        # @req REQ-LIQUID-003
+        # Edge rows of a 90x60 rounded shadow captured with --disable-gpu at
+        # blur 0.5, 1, 1.5, 2, 3 and 3.9 px. A sampled Gaussian misses these by
+        # up to 18 levels; Chromium's GPU raster does use one.
+        step("matches Chromium's software mask blur below sigma 2")
+        expect(_row_delta(250, [0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255])).to_be_less_than(2)
+        expect(_row_delta(500, [0, 0, 0, 0, 0, 0, 0, 25, 230, 255, 255, 255, 255, 255, 255, 255])).to_be_less_than(2)
+        expect(_row_delta(750, [0, 0, 0, 0, 0, 0, 6, 49, 206, 249, 255, 255, 255, 255, 255, 255])).to_be_less_than(2)
+        expect(_row_delta(1000, [0, 0, 0, 0, 0, 0, 13, 67, 188, 242, 255, 255, 255, 255, 255, 255])).to_be_less_than(2)
+        expect(_row_delta(1500, [0, 0, 0, 0, 0, 9, 35, 90, 165, 220, 246, 255, 255, 255, 255, 255])).to_be_less_than(2)
+        expect(_row_delta(1950, [0, 0, 0, 0, 6, 22, 52, 100, 155, 203, 233, 249, 255, 255, 255, 255])).to_be_less_than(2)
+
+    it "blurs a small inset shadow's corner like Chromium":
+        # @req REQ-LIQUID-003
+        # 10x10 px around the corner of an inset shadow, blur 1, 2 and 3 px.
+        step("blurs a small inset shadow's corner like Chromium")
+        expect(_corner_delta(500, [
+            255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+            255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+            255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+            255, 255, 255, 253, 232, 230, 230, 230, 230, 230,
+            255, 255, 255, 232, 48, 25, 25, 25, 25, 25,
+            255, 255, 255, 230, 25, 0, 0, 0, 0, 0,
+            255, 255, 255, 230, 25, 0, 0, 0, 0, 0,
+            255, 255, 255, 230, 25, 0, 0, 0, 0, 0,
+            255, 255, 255, 230, 25, 0, 0, 0, 0, 0,
+            255, 255, 255, 230, 25, 0, 0, 0, 0, 0])).to_be_less_than(2)
+        expect(_corner_delta(1000, [
+            255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+            255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+            255, 255, 254, 252, 245, 243, 242, 242, 242, 242,
+            255, 255, 252, 237, 206, 191, 188, 188, 188, 188,
+            255, 255, 245, 206, 116, 77, 67, 67, 67, 67,
+            255, 255, 243, 191, 77, 25, 13, 13, 13, 13,
+            255, 255, 242, 188, 67, 13, 0, 0, 0, 0,
+            255, 255, 242, 188, 67, 13, 0, 0, 0, 0,
+            255, 255, 242, 188, 67, 13, 0, 0, 0, 0,
+            255, 255, 242, 188, 67, 13, 0, 0, 0, 0])).to_be_less_than(2)
+        expect(_corner_delta(1500, [
+            255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+            255, 255, 254, 252, 249, 247, 246, 246, 246, 246,
+            255, 254, 250, 243, 232, 225, 221, 220, 220, 220,
+            255, 252, 243, 223, 197, 177, 168, 165, 165, 165,
+            255, 249, 232, 197, 148, 113, 96, 90, 90, 90,
+            255, 247, 225, 177, 113, 65, 43, 35, 35, 35,
+            255, 246, 221, 168, 96, 43, 18, 9, 9, 9,
+            255, 246, 220, 165, 90, 35, 9, 0, 0, 0,
+            255, 246, 220, 165, 90, 35, 9, 0, 0, 0,
+            255, 246, 220, 165, 90, 35, 9, 0, 0, 0])).to_be_less_than(2)
+
+    it "blurs small shadows without libm, which halts the freestanding kernel":
+        # @req REQ-LIQUID-003
+        # A 3 px shadow blur is sigma 1.5. Expected values: one edge row of a
+        # rounded shadow captured from Chromium's software raster.
+        step("blurs small shadows without libm, which halts the freestanding kernel")
+        expect(engine2d_blur_step_profile(0, 20, -5, 6, 1500)).to_equal([0, 0, 9, 35, 90, 165, 220, 246, 255, 255, 255])
+        for path in ["helpers/blur_kernel.spl", "draw_ir_glass_material.spl", "gradient_tiles.spl"]:
+            val source = file_read("src/lib/gc_async_mut/gpu/engine2d/" + path)
+            expect(source.len()).to_be_greater_than(1000)
+            expect(source.contains("math.math")).to_equal(false)
+            expect(source.contains("rt_math_exp")).to_equal(false)
+            expect(source.contains(".ceil()" + " as")).to_equal(false)
+            expect(source.contains(".sqrt()")).to_equal(false)

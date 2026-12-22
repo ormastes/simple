@@ -456,6 +456,216 @@ fn test_isolated_thread_classifier_follows_kind_not_value() {
     }
 }
 
+// Worker arguments arrive bit-exact whatever the i64 looks like. `from_int`
+// boxes a value outside the 61-bit immediate on the heap; a raw i64 worker must
+// receive the number, never the box handle. Same value classes as the C twin,
+// src/runtime/test/rt_thread_raw_worker_arg_selfcheck.c.
+fn mix_words(a: i64, b: i64) -> u64 {
+    (a as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (b as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F).rotate_left(23)
+}
+
+extern "C" fn raw_mix1(a: i64) -> RuntimeValue {
+    RuntimeValue(mix_words(a, 77))
+}
+
+extern "C" fn raw_mix2(a: i64, b: i64) -> RuntimeValue {
+    RuntimeValue(mix_words(a, b))
+}
+
+extern "C" fn raw_record_mix1(env: u64, a: i64) -> RuntimeValue {
+    RuntimeValue(mix_words(a, 77).wrapping_add(env))
+}
+
+extern "C" fn raw_record_mix2(env: u64, a: i64, b: i64) -> RuntimeValue {
+    RuntimeValue(mix_words(a, b).wrapping_add(env))
+}
+
+extern "C" fn value_record_mix2(env: u64, a: RuntimeValue, b: RuntimeValue) -> RuntimeValue {
+    RuntimeValue(mix_words(a.as_int(), b.as_int()).wrapping_add(env))
+}
+
+fn adversarial_i64_values() -> Vec<i64> {
+    let live = Box::leak(Box::new([0u64; 2])).as_ptr() as i64;
+    let code = raw_mix2 as *const () as i64;
+    let mut values = vec![0, 1, -1, 2, 3, 7, 8, 9, 11, 19, -7, -8, -9, 4095, 4096, 4097, 80, 256];
+    values.extend([(1 << 60) - 1, 1 << 60, -(1 << 60), -(1 << 60) - 1, 1 << 61, 1 << 62]);
+    values.extend([i64::MAX, i64::MIN, i64::MIN + 1, 1_798_000_000_000_000_000]);
+    values.extend([live, live | 1, live | 3, live << 3, -live, live >> 3, code, code | 1]);
+    // The handle word of a live wide box, passed as a plain integer.
+    values.push(RuntimeValue::from_int(i64::MAX).0 as i64);
+    values
+}
+
+/// Join every (handle, expected word) and return how many results were wrong.
+fn count_wrong_results(spawned: Vec<(u64, u64)>) -> usize {
+    let mut wrong = 0;
+    // Reverse order, so joins do not follow spawn order.
+    for (handle, want) in spawned.into_iter().rev() {
+        assert_ne!(handle, 0, "spawn rejected");
+        wrong += usize::from(rt_thread_join(handle).0 != want);
+        rt_thread_free(handle);
+    }
+    wrong
+}
+
+#[test]
+fn test_isolated_thread_raw_record_args_are_exact_for_any_i64() {
+    let values = adversarial_i64_values();
+    let (mut checked, mut wrong) = (0, 0);
+    for (i, &a) in values.iter().enumerate() {
+        let b = values[(i * 7 + 3) % values.len()];
+        let (va, vb) = (RuntimeValue::from_int(a), RuntimeValue::from_int(b));
+        let direct1 = native_direct_function_record(raw_mix1 as *const ());
+        let direct2 = native_direct_function_record(raw_mix2 as *const ());
+        let record1 = native_closure_record(raw_record_mix1 as *const ());
+        let record2 = native_closure_record(raw_record_mix2 as *const ());
+        let word = |record: &[u64; 2]| (record.as_ptr() as u64) << 3;
+        let env = |record: &[u64; 2]| record.as_ptr() as u64;
+        let (one, two) = (mix_words(a, 77), mix_words(a, b));
+        let spawned = vec![
+            (rt_thread_spawn_isolated(word(&direct1), va), one),
+            (rt_thread_spawn_isolated_with_args(word(&direct2), va, vb), two),
+            (
+                rt_thread_spawn_isolated(word(&record1), va),
+                one.wrapping_add(env(&record1)),
+            ),
+            (
+                rt_thread_spawn_isolated_with_args(word(&record2), va, vb),
+                two.wrapping_add(env(&record2)),
+            ),
+            (rt_thread_spawn_limited(word(&direct1), va, -1, -1, -1, -1), one),
+            (
+                rt_thread_spawn_limited_with_args(word(&direct2), va, vb, -1, -1, -1, -1),
+                two,
+            ),
+        ];
+        checked += spawned.len();
+        wrong += count_wrong_results(spawned);
+    }
+    assert_eq!(wrong, 0, "{wrong} of {checked} raw-record results wrong");
+}
+
+#[test]
+fn test_isolated_thread_bare_code_address_runs_with_exact_raw_args() {
+    // Natively compiled code passes a non-capturing fn value as its bare entry
+    // address; the C twin accepts it, so this one must too.
+    let values = adversarial_i64_values();
+    let (entry1, entry2) = (raw_mix1 as *const () as u64, raw_mix2 as *const () as u64);
+    let (mut checked, mut wrong) = (0, 0);
+    for (i, &a) in values.iter().enumerate() {
+        let b = values[(i * 5 + 1) % values.len()];
+        let (va, vb) = (RuntimeValue::from_int(a), RuntimeValue::from_int(b));
+        let spawned = vec![
+            (rt_thread_spawn_isolated(entry1, va), mix_words(a, 77)),
+            (rt_thread_spawn_isolated_with_args(entry2, va, vb), mix_words(a, b)),
+            (rt_thread_spawn_limited(entry1, va, -1, -1, -1, -1), mix_words(a, 77)),
+            (
+                rt_thread_spawn_limited_with_args(entry2, va, vb, -1, -1, -1, -1),
+                mix_words(a, b),
+            ),
+        ];
+        checked += spawned.len();
+        wrong += count_wrong_results(spawned);
+    }
+    assert_eq!(wrong, 0, "{wrong} of {checked} bare-entry results wrong");
+}
+
+#[test]
+fn test_isolated_thread_value_abi_args_are_exact_for_any_i64() {
+    let values = adversarial_i64_values();
+    let (mut checked, mut wrong) = (0, 0);
+    for (i, &a) in values.iter().enumerate() {
+        let b = values[(i * 3 + 5) % values.len()];
+        let record = native_closure_record(value_record_mix2 as *const ());
+        let addr = record.as_ptr() as u64;
+        let (va, vb) = (RuntimeValue::from_int(a), RuntimeValue::from_int(b));
+        let want = mix_words(a, b).wrapping_add(addr);
+        let spawned = vec![
+            (rt_thread_spawn_isolated_with_args(addr | 1, va, vb), want),
+            (
+                rt_thread_spawn_isolated_with_args_kind(RT_WORKER_CLOSURE_ADDRESS, addr, va, vb),
+                want,
+            ),
+        ];
+        checked += spawned.len();
+        wrong += count_wrong_results(spawned);
+    }
+    assert_eq!(wrong, 0, "{wrong} of {checked} RuntimeValue-ABI results wrong");
+}
+
+#[test]
+fn test_isolated_thread_raw_wide_arg_outlives_spawner_scope() {
+    // The spawner's transient scope frees the box before the worker is joined,
+    // so the value must be decoded at spawn time.
+    let record = native_direct_function_record(raw_mix2 as *const ());
+    let word = (record.as_ptr() as u64) << 3;
+    let mut wrong = 0;
+    for i in 0..64i64 {
+        assert!(crate::value::rt_transient_array_scope_begin());
+        let (a, b) = (i64::MAX - i, i64::MIN + i);
+        let handle = rt_thread_spawn_isolated_with_args(word, RuntimeValue::from_int(a), RuntimeValue::from_int(b));
+        assert!(crate::value::rt_transient_array_scope_end());
+        wrong += count_wrong_results(vec![(handle, mix_words(a, b))]);
+    }
+    assert_eq!(wrong, 0, "{wrong} of 64 scoped results wrong");
+}
+
+#[test]
+fn test_isolated_thread_raw_abi_passes_heap_values_as_handles() {
+    // Only boxed i64 forms are decoded on the raw path. Unlike the C twin,
+    // which shares the handle, this owner deep-copies text, float, enum and u64
+    // values (same content, new handle) and rejects a mutable array.
+    use crate::value::{rt_array_free, rt_array_new, rt_enum_new, rt_string_new, HeapObjectType};
+    extern "C" fn describe(value: RuntimeValue, tag: i64) -> RuntimeValue {
+        assert_eq!(tag, i64::MAX);
+        let ok = match value.heap_type() {
+            Some(HeapObjectType::String) => {
+                crate::value::rt_string_eq(value, rt_string_new(b"worker text".as_ptr(), 11)) != 0
+            }
+            Some(HeapObjectType::Float) => value.as_float() == 0.1,
+            Some(HeapObjectType::UInt) => value.as_heap_u64() == Some(0x8000_0000_0000_0001),
+            Some(HeapObjectType::Enum) => crate::value::rt_enum_discriminant(value) == 1,
+            _ => false,
+        };
+        RuntimeValue::from_bool(ok)
+    }
+    let direct = native_direct_function_record(describe as *const ());
+    let words = [(direct.as_ptr() as u64) << 3, describe as *const () as u64];
+    let wide = RuntimeValue::from_int(i64::MAX);
+    let values = [
+        ("text", rt_string_new(b"worker text".as_ptr(), 11)),
+        ("float", RuntimeValue::from_float(0.1)),
+        ("u64", RuntimeValue::from_u64(0x8000_0000_0000_0001)),
+        ("enum", rt_enum_new(7, 1, RuntimeValue::NIL)),
+    ];
+    for word in words {
+        for (what, value) in values {
+            for handle in [
+                rt_thread_spawn_isolated_with_args(word, value, wide),
+                rt_thread_spawn_limited_with_args(word, value, wide, -1, -1, -1, -1),
+            ] {
+                assert_ne!(handle, 0, "{what}: spawn rejected");
+                assert_eq!(rt_thread_join(handle), RuntimeValue::TRUE, "{what}");
+                rt_thread_free(handle);
+            }
+        }
+        let array = rt_array_new(4);
+        assert_eq!(rt_thread_spawn_isolated_with_args(word, array, wide), 0);
+        assert_eq!(rt_thread_spawn_limited_with_args(word, array, wide, -1, -1, -1, -1), 0);
+        rt_array_free(array);
+    }
+}
+
+#[test]
+fn test_isolated_thread_raw_abi_keeps_non_integer_values() {
+    let direct = native_direct_function_record(raw_mix2 as *const ());
+    let word = (direct.as_ptr() as u64) << 3;
+    for value in [RuntimeValue::NIL, RuntimeValue::TRUE, RuntimeValue::FALSE] {
+        let handle = rt_thread_spawn_isolated_with_args(word, value, RuntimeValue::from_int(5));
+        assert_eq!(count_wrong_results(vec![(handle, mix_words(value.0 as i64, 5))]), 0);
+    }
+}
+
 #[cfg(windows)]
 #[test]
 fn test_isolated_thread_unmapped_word_fails_closed() {

@@ -1,0 +1,76 @@
+use std.nogc_sync_mut.http_client.bounded_endpoint_v1.{BoundedHttpTargetV1, bounded_http_target_v1}
+use std.nogc_sync_mut.io_runtime.{file_read_bytes, get_args}
+use std.nogc_sync_mut.media.hls_acquire.{acquire_next_hls_segment, HlsVodCursor}
+
+val LOW: i64 = 4000
+val HIGH: i64 = 32000
+
+fn target_of(origin: text, directory: text) -> BoundedHttpTargetV1:
+    bounded_http_target_v1("{origin}/{directory}/master.m3u8", "", true).unwrap()
+
+fn first_cursor() -> HlsVodCursor:
+    HlsVodCursor(index: 0, start_ms: 0, duration_ms: 0, bandwidth_bps: LOW)
+
+# Plays three segments from the lowest budget. Each later budget comes only from
+# the previous transfer, so the expected rates are what the origin's timing implies.
+fn play(origin: text, directory: text, rates: [i64]) -> bool:
+    val target = target_of(origin, directory)
+    var cursor = first_cursor()
+    for i in 0..3:
+        val result = acquire_next_hls_segment(target, cursor, ["avc1"]).unwrap()
+        val rate = result.acquired.rendition.bandwidth
+        val size = result.acquired.payload.len()
+        print "{directory} segment={i} rate={rate} budget={cursor.bandwidth_bps} start_ms={cursor.start_ms} bytes={size} ms={result.elapsed_ms}"
+        if rate != rates[i] or cursor.start_ms != i * 1000 or size != 1316:
+            return false
+        val tier = if rate == LOW: "low" else: "high"
+        if result.acquired.payload != file_read_bytes("test/fixtures/media/hls/{tier}.ts"):
+            return false
+        if i == 2:
+            if result.next.is_some():
+                return false
+        else:
+            cursor = result.next.unwrap()
+            val interval = if result.elapsed_ms > 0: result.elapsed_ms else: 1
+            if cursor.bandwidth_bps != 1316 * 6400 / interval:
+                return false
+    true
+
+fn refused(target: BoundedHttpTargetV1, cursor: HlsVodCursor, label: text) -> bool:
+    val result = acquire_next_hls_segment(target, cursor, ["avc1"])
+    if not result.is_err():
+        print "{label} was accepted"
+        return false
+    val reason = result.unwrap_err()
+    print "{label} refused: {reason}"
+    reason == "unaligned rendition timeline"
+
+# The measured low transfer selects the high rendition, whose playlist is misaligned.
+fn refuses_rendition(origin: text, directory: text) -> bool:
+    val target = target_of(origin, directory)
+    val first = acquire_next_hls_segment(target, first_cursor(), ["avc1"]).unwrap()
+    val cursor = first.next.unwrap()
+    if first.acquired.rendition.bandwidth != LOW or cursor.bandwidth_bps < HIGH:
+        return false
+    refused(target, cursor, directory)
+
+fn main() -> i32:
+    var origin = ""
+    for arg in get_args():
+        if arg.starts_with("http://127.0.0.1:"):
+            origin = arg
+    if origin == "":
+        return 2
+    if not play(origin, "held", [LOW, HIGH, LOW]):
+        return 3
+    if not play(origin, "steady", [LOW, HIGH, HIGH]):
+        return 4
+    val stale = HlsVodCursor(index: 1, start_ms: 999, duration_ms: 1000, bandwidth_bps: LOW)
+    if not refused(target_of(origin, "held"), stale, "stale_cursor"):
+        return 5
+    if not refuses_rendition(origin, "shifted"):
+        return 6
+    if not refuses_rendition(origin, "stretched"):
+        return 7
+    print "Adaptive HLS acquisition passed"
+    0

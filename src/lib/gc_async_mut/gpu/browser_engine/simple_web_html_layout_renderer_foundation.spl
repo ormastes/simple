@@ -1,5 +1,6 @@
 # HTML parsing, CSS cascade, and computed styles for the Simple web renderer.
 
+use std.common.ui.glass_blur_limits.{glass_blur_realized_px}
 use std.skia.feature.shaper.script_detect.{Script, script_of}
 use std.nogc_sync_mut.io.env_ops.{env_get}
 use std.common.encoding.utf8.{text_compose_kana_voicing}
@@ -205,7 +206,7 @@ fn simple_web_backdrop_admission(backdrop: text) -> SimpleWebBackdropAdmission:
     if next_term == input.len():
         return SimpleWebBackdropAdmission(
             admitted: true,
-            realized_blur_px: if blur_decimal.value > 4: 4 else: blur_decimal.value,
+            realized_blur_px: glass_blur_realized_px(blur_decimal.value) as i64,
             realized_saturation_milli: 1000)
     if not _simple_web_backdrop_bytes_match(input, next_term, " saturate("):
         return _simple_web_backdrop_rejected()
@@ -220,7 +221,7 @@ fn simple_web_backdrop_admission(backdrop: text) -> SimpleWebBackdropAdmission:
         return _simple_web_backdrop_rejected()
     SimpleWebBackdropAdmission(
         admitted: true,
-        realized_blur_px: if blur_decimal.value > 4: 4 else: blur_decimal.value,
+        realized_blur_px: glass_blur_realized_px(blur_decimal.value) as i64,
         realized_saturation_milli: saturation_decimal.value * 10)
 
 # Default wall-clock budget for one software render, in milliseconds. Sized
@@ -2306,6 +2307,26 @@ fn gradient_layer_list(raw: text) -> [text]:
             return []
         layers.push(split[0])
     layers
+
+# Whether a window-material box may carry this background layer list over its
+# translucent base colour: "" (no list) or gradients only, which Draw IR lowers
+# to `background-gradient-layer-*` and Engine2D paints over the glass. A list
+# with a url() layer, next to typed stops, or a lone radial on a square box
+# (it lowers to another property) stays on the opaque fallback. Shared by the
+# style receipt and the paint lane so the two admissions cannot disagree.
+fn material_gradient_layers_admitted(raw: text, image_uri: text, typed_stops_absent: bool, square_radial: bool, untiled_defaults: bool) -> bool:
+    if raw == "":
+        return true
+    if image_uri != "" or not typed_stops_absent or square_radial:
+        return false
+    if not untiled_defaults:
+        var tailed = false
+        for entry in gradient_layer_entries(raw):  # cpu-lane-loop-ok: one box's own background layer list
+            if gradient_layer_split(entry)[1] != "":
+                tailed = true
+        if not tailed:
+            return false
+    gradient_layer_list(raw).len() > 0
 
 # The image layers of a gradient-only background list with their tails,
 # whatever the tail holds; [] when any image layer is not a plain linear /

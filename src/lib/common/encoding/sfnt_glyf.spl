@@ -3808,7 +3808,9 @@ fn _aaa_cross(e: [i64], c: i64, ny: i64, nn: i64, fwd: bool) -> i64:
     if guard >= 0 and e[a] + e[a + 1] > e[b] + e[b + 1]: ny + 16384 else: nn
 
 # aaa_walk_edges (non-convex, nonzero winding).
-fn _aaa_walk(e: [i64], o: [i64], start_y: i64, stop_y: i64, left_clip: i64, right_clip: i64, skip_cross: bool, rec: [i64]):
+fn _aaa_walk(e: [i64], o: [i64], start_y: i64, stop_y: i64, left_clip: i64, right_clip: i64, skip_cross: bool, rec: [i64], force_rle: bool):
+    # `force_rle`: Skia's forceRLE (the fill goes through an antialiased clip);
+    # every row is accumulated and snapped, none written straight through.
     # `rec` non-empty: record every trapezoid row (gray phase replay).
     # The count stays in a local and is written once at the end: `rec[0]` is
     # read nowhere inside the walk, and each recorded row is one store.
@@ -3875,7 +3877,7 @@ fn _aaa_walk(e: [i64], o: [i64], start_y: i64, stop_y: i64, left_clip: i64, righ
                     if e[nxt + 4] < next_y:
                         val ndx = if e[nxt + 1] < 0: 0 - e[nxt + 1] else: e[nxt + 1]
                         if nx_x + 65536 >= e[nxt] - ndx: nbb = 1
-                val nrb = nba == 1 or nbb == 1
+                val nrb = force_rle or nba == 1 or nbb == 1
                 if rec_on:
                     # Phase replay record (see `_gray_aaa_replay`): raw, unclamped
                     # x, so another quarter phase re-derives the clamps and `nrb`.
@@ -3948,8 +3950,8 @@ fn _aaa_walk(e: [i64], o: [i64], start_y: i64, stop_y: i64, left_clip: i64, righ
             curr = nxt
         if inside:
             val lx = e[left_e]
-            var nrb = false
-            if full == 255:
+            var nrb = force_rle
+            if full == 255 and not force_rle:
                 val p = e[left_e + 20]
                 if p >= 0 and e[left_e + 4] < next_y:
                     val ldx = if e[left_e + 1] < 0: 0 - e[left_e + 1] else: e[left_e + 1]
@@ -4568,14 +4570,14 @@ fn _lcd_aaa_mask(commands: [SfntGlyfCommand], scale: f64, phase: f64, x0: i64, t
         # plane, a direct fill draws it with `_aaa_fat_rect`, not the walk.
         if convex or rec.len() == 0 or (moves == 1 and _aaa_rect(pv, px, py, np).len() == 4):
             val no_rec: [i64] = []
-            _aaa_walk(e, o, start_y, stop_y, left_b, right_b, np > (irb - irt) * 2, no_rec)
+            _aaa_walk(e, o, start_y, stop_y, left_b, right_b, np > (irb - irt) * 2, no_rec, false)
         else:
             # Path sample bounds in 16.16 and the row count, for the replay's
             # own ir and blitter choice.
             rec[1] = _floor_glyf(px.min() * 65536.0)
             rec[2] = _ceil_glyf(px.max() * 65536.0)
             rec[3] = irb - irt
-            _aaa_walk(e, o, start_y, stop_y, left_b, right_b, np > (irb - irt) * 2, rec)
+            _aaa_walk(e, o, start_y, stop_y, left_b, right_b, np > (irb - irt) * 2, rec, false)
     _aaa_flush(o)
     o
 
@@ -4592,7 +4594,7 @@ fn _lcd_aaa_mask(commands: [SfntGlyfCommand], scale: f64, phase: f64, x0: i64, t
 # browser_engine/media_control_chrome.spl.
 # @allow(primitive_api)
 pub fn sfnt_aaa_fill_path_coverage(verbs: [i64], xs: [f64], ys: [f64], w: i64, h: i64) -> [i64]:
-    _sfnt_aaa_fill_path(verbs, xs, ys, w, h, -1, -1, -1, [])
+    _sfnt_aaa_fill_path(verbs, xs, ys, w, h, -1, -1, -1, [], false)
 
 # The same fill of one closed PART of a larger non-convex path (e.g. one
 # corner block of a stroked rrect, closed along integer block edges), with
@@ -4603,7 +4605,7 @@ pub fn sfnt_aaa_fill_path_coverage(verbs: [i64], xs: [f64], ys: [f64], w: i64, h
 # engine2d/draw_ir_box_effects.spl (stroked rounded borders).
 # @allow(primitive_api)
 pub fn sfnt_aaa_fill_path_part_coverage(verbs: [i64], xs: [f64], ys: [f64], w: i64, h: i64, whole_mask: bool, whole_skip_cross: bool) -> [i64]:
-    _sfnt_aaa_fill_path(verbs, xs, ys, w, h, if whole_mask: 1 else: 0, if whole_skip_cross: 1 else: 0, -1, [])
+    _sfnt_aaa_fill_path(verbs, xs, ys, w, h, if whole_mask: 1 else: 0, if whole_skip_cross: 1 else: 0, -1, [], false)
 
 # The fill of a path whose edges were clipped to one raster tile
 # (SkEdgeClipper pieces, verb 4), with every choice Skia makes from the WHOLE
@@ -4616,7 +4618,16 @@ pub fn sfnt_aaa_fill_path_part_coverage(verbs: [i64], xs: [f64], ys: [f64], w: i
 # engine2d/draw_ir_box_effects.spl (the tiled `path-fill`).
 # @allow(primitive_api)
 pub fn sfnt_aaa_fill_clipped_coverage(verbs: [i64], xs: [f64], ys: [f64], w: i64, h: i64, whole_mask: bool, whole_convex: bool, whole_skip_cross: bool, box: [i64]) -> [i64]:
-    _sfnt_aaa_fill_path(verbs, xs, ys, w, h, if whole_mask: 1 else: 0, if whole_skip_cross: 1 else: 0, if whole_convex: 1 else: 0, box)
+    _sfnt_aaa_fill_path(verbs, xs, ys, w, h, if whole_mask: 1 else: 0, if whole_skip_cross: 1 else: 0, if whole_convex: 1 else: 0, box, false)
+
+# The general (non-convex) fill under an antialiased clip such as a rounded
+# rect: Skia then forces the run-length blitter (forceRLE), which accumulates
+# every row and snaps alphas below 8 to 0 and above 247 to 255. `box` as above.
+# reason: device-px path coordinates and a coverage grid; consumed by
+# engine2d/helpers/inset_shadow.spl (sharp inset box shadows).
+# @allow(primitive_api)
+pub fn sfnt_aaa_fill_clipped_rle_coverage(verbs: [i64], xs: [f64], ys: [f64], w: i64, h: i64, whole_skip_cross: bool, box: [i64]) -> [i64]:
+    _sfnt_aaa_fill_path(verbs, xs, ys, w, h, 0, if whole_skip_cross: 1 else: 0, 0, box, true)
 
 # Whether Skia takes the convex AAA walk for this WHOLE path (one contour and
 # convex), decided before any tile clip, the same test `_sfnt_aaa_fill_path`
@@ -4647,7 +4658,7 @@ pub fn sfnt_aaa_path_is_convex(verbs: [i64], xs: [f64], ys: [f64]) -> bool:
 # convex / general walk as the whole path decided (edges clipped to a tile).
 # box: [] or [left, top, right, bottom] replacing this path's own integer
 # bounds (a tile part: the whole path's bounds intersected with the clip).
-fn _sfnt_aaa_fill_path(verbs: [i64], xs: [f64], ys: [f64], w: i64, h: i64, mask_mode: i64, skip_mode: i64, convex_mode: i64, box: [i64]) -> [i64]:
+fn _sfnt_aaa_fill_path(verbs: [i64], xs: [f64], ys: [f64], w: i64, h: i64, mask_mode: i64, skip_mode: i64, convex_mode: i64, box: [i64], force_rle: bool) -> [i64]:
     var out: [i64] = [0; w * h]
     if w <= 0 or h <= 0 or xs.len() != ys.len():
         return out
@@ -4808,7 +4819,7 @@ fn _sfnt_aaa_fill_path(verbs: [i64], xs: [f64], ys: [f64], w: i64, h: i64, mask_
             else:
                 val no_rec: [i64] = []
                 val skip_cross = if skip_mode >= 0: skip_mode == 1 else: np > (irb - irt) * 2
-                _aaa_walk(e, o, start_y, stop_y, left_b, right_b, skip_cross, no_rec)
+                _aaa_walk(e, o, start_y, stop_y, left_b, right_b, skip_cross, no_rec, force_rle)
     _aaa_flush(o)
     val base = o[7]
     var y: i64 = 0

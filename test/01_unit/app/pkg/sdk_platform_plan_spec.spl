@@ -1,0 +1,78 @@
+# `--platform=all` planning: which manifest rows are downloaded and how every
+# other platform is named. Kept apart from sdk_downloads_manifest_spec.spl so
+# each file stays small enough for a memory-capped interpreter run.
+use std.spec.*
+use app.pkg.downloads_manifest.{
+    DownloadsManifestV1,
+    SdkPlatformPlanV1,
+    parse_downloads_manifest_v1,
+    plan_sdk_platform_downloads_v1
+}
+use app.pkg.tools_gh.{supported_tools_platforms}
+use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded}
+
+val FIXTURE_DIR = "test/fixtures/release/downloads_v1"
+
+fn _dm_is_ok<T, E>(r: Result<T, E>) -> bool:
+    match r:
+        case Ok(_): true
+        case Err(_): false
+
+fn _dm_err_msg<T>(r: Result<T, text>) -> text:
+    match r:
+        case Ok(_): ""
+        case Err(msg): msg
+
+fn _dm_read_fixture(name: text) -> text:
+    match file_read_regular_no_follow_bounded("{FIXTURE_DIR}/{name}", 1048576):
+        case Ok(txt): txt
+        case Err(msg):
+            fail("Failed reading fixture {name}: {msg}")
+            ""
+
+fn _dm_unwrap_manifest(r: Result<DownloadsManifestV1, text>) -> DownloadsManifestV1:
+    match r:
+        case Ok(m): m
+        case Err(msg):
+            fail(msg)
+            panic(msg)
+
+fn _dm_unwrap_plan(r: Result<SdkPlatformPlanV1, text>) -> SdkPlatformPlanV1:
+    match r:
+        case Ok(plan): plan
+        case Err(msg):
+            fail(msg)
+            panic(msg)
+
+describe "SDK all-platform download plan (--platform=all)":
+    it "plans each published platform and names every supported platform that is not published":
+        val two = _dm_unwrap_manifest(parse_downloads_manifest_v1(_dm_read_fixture("two_windows_abis.sdn")))
+        val win_plan = _dm_unwrap_plan(plan_sdk_platform_downloads_v1(two, supported_tools_platforms(), "release"))
+        expect(win_plan.rows.len()).to_equal(2)
+        expect(win_plan.rows[0].platform).to_equal("windows-x86_64")
+        expect(win_plan.rows[1].platform).to_equal("windows-x86_64-msvc")
+        expect(win_plan.not_downloaded.len()).to_equal(supported_tools_platforms().len() - 2)
+        expect(win_plan.not_downloaded.join(",")).to_contain("linux-x86_64 (not in manifest)")
+
+        val partial = _dm_unwrap_manifest(parse_downloads_manifest_v1(_dm_read_fixture("missing_windows_sdk.sdn")))
+        val lin_plan = _dm_unwrap_plan(plan_sdk_platform_downloads_v1(partial, supported_tools_platforms(), "release"))
+        expect(lin_plan.rows.len()).to_equal(1)
+        expect(lin_plan.rows[0].platform).to_equal("linux-x86_64")
+        val named = lin_plan.not_downloaded.join(",")
+        expect(named).to_contain("windows-x86_64 (missing)")
+        expect(named).to_contain("windows-x86_64-msvc (unqualified)")
+
+    it "names a published platform this client does not know":
+        val two = _dm_unwrap_manifest(parse_downloads_manifest_v1(_dm_read_fixture("two_windows_abis.sdn")))
+        val plan = _dm_unwrap_plan(plan_sdk_platform_downloads_v1(two, ["windows-x86_64"], "release"))
+        expect(plan.rows.len()).to_equal(1)
+        expect(plan.not_downloaded.len()).to_equal(1)
+        expect(plan.not_downloaded[0]).to_contain("windows-x86_64-msvc/msvc (published, but unknown")
+
+    it "fails instead of reporting a qualified row with a bad digest as not published":
+        val good = _dm_read_fixture("qualified_linux_sdk.sdn")
+        val sha = "1111111111111111111111111111111111111111111111111111111111111111"
+        val bad = _dm_unwrap_manifest(parse_downloads_manifest_v1(good.replace("    sha256: {sha}", "    sha256: not-a-digest")))
+        val plan = plan_sdk_platform_downloads_v1(bad, supported_tools_platforms(), "release")
+        expect(_dm_is_ok(plan)).to_equal(false)
+        expect(_dm_err_msg(plan)).to_contain("invalid sha256")

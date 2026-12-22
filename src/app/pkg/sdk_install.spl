@@ -16,6 +16,7 @@ use app.pkg.downloads_manifest.{
     default_abi_for_platform_v1,
     parse_downloads_index_v1,
     parse_downloads_manifest_v1,
+    plan_sdk_platform_downloads_v1,
     select_qualified_download_row_v1,
     verify_downloads_index_entry_v1
 }
@@ -27,6 +28,7 @@ use app.pkg.tools_gh.{
     detect_host_tools_platform,
     download_github_sdk_release_asset,
     list_github_sdk_releases_raw,
+    supported_tools_platforms,
     tools_host_data_dir,
     tools_tar_command,
     validate_gh_repo,
@@ -53,6 +55,8 @@ use std.nogc_sync_mut.io.process_ops.{process_run, process_run_bounded}
 
 pub val SDK_INSTALL_RECEIPT_SCHEMA = "simple-sdk-install/1"
 pub val SDK_INSTALL_RECEIPT_FILE = "sdk-install.sdn"
+# `--platform=all`: download every published platform, install none.
+pub val SDK_PLATFORM_ALL = "all"
 
 @allow(primitive_api) # reason: mirrors ToolsInstallRequest dry_run/force flags for --profile=sdk CLI parity
 pub struct SdkInstallRequestV1:
@@ -109,6 +113,26 @@ pub struct SdkInstallResultV1:
     install_dir: text
     receipt_path: text
     receipt: SdkInstallReceiptV1
+    dry_run: bool
+
+pub struct SdkFetchedArchiveV1:
+    platform: text
+    abi: text
+    asset_name: text
+    archive_sha256: text
+    path: text
+
+@allow(primitive_api) # reason: mirrors SdkInstallResultV1 dry_run status flag
+pub struct SdkFetchAllResultV1:
+    status: text
+    repo: text
+    release_tag: text
+    version: text
+    channel: text
+    variant: text
+    download_dir: text
+    archives: [SdkFetchedArchiveV1]
+    not_downloaded: [text]
     dry_run: bool
 
 fn _sdk_strip_trailing_slash(path: text) -> text:
@@ -351,7 +375,15 @@ pub fn load_sdk_manifest_for_request_v1(
                 dir_remove_all(tmp_dl)
                 manifest_text = read_res?
 
-    if has_index:
+    if has_index and resolved_platform == SDK_PLATFORM_ALL:
+        val plan = plan_sdk_platform_downloads_v1(
+            parse_downloads_manifest_v1(manifest_text)?, supported_tools_platforms(), resolved_variant
+        )?
+        for row in plan.rows:
+            verify_downloads_index_entry_v1(
+                index_obj, req.channel, row.platform, row.abi, resolved_variant, manifest_text
+            )?
+    elif has_index:
         verify_downloads_index_entry_v1(
             index_obj, req.channel, resolved_platform, resolved_abi, resolved_variant, manifest_text
         )?
@@ -451,6 +483,138 @@ pub fn promote_staged_sdk_dir_v1(payload_root: text, install_dir: text, backup_d
         return Err("Failed promoting staged SDK into '{clean_install}'; previous active installation preserved")
     Ok(())
 
+# Obtain one manifest row's archive in `scratch_dir` (cache, download or local
+# file) and run every check on it: byte length, SHA-256, tar listing and SDK
+# inventory. Returns (extracted payload root, archive URL). The caller owns and
+# removes `scratch_dir`.
+fn _sdk_fetch_verified_payload(
+    req: SdkInstallRequestV1,
+    repo: text,
+    release_tag: text,
+    row: DownloadRowV1,
+    cache_dir: text,
+    scratch_dir: text
+) -> Result<(text, text), text>:
+    val expected_sha = str_to_lower(row.sha256.trim())
+    val scratch_archive = scratch_dir + "/" + row.asset_name
+    var archive_url = row.asset_url
+
+    if req.local_archive.trim() != "":
+        val local_p = req.local_archive.trim()
+        if not file_exists(local_p):
+            return Err("Local SDK archive not found: '{local_p}'")
+        if not file_copy(local_p, scratch_archive):
+            return Err("Failed copying local SDK archive '{local_p}' into scratch dir")
+        archive_url = "file://" + local_p
+    else:
+        val cached_archive = cache_dir + "/" + release_tag + "/" + row.asset_name
+        var used_cache = false
+        if not req.force and file_is_regular_no_follow(cached_archive) and file_size(cached_archive) == row.byte_length:
+            match compute_file_sha256(cached_archive):
+                case Ok(cached_sha):
+                    if str_to_lower(cached_sha) == expected_sha:
+                        used_cache = file_copy(cached_archive, scratch_archive)
+                case Err(_): ()
+        if not used_cache:
+            match download_github_sdk_release_asset(repo, release_tag, row.asset_name, scratch_dir, req.github_cli):
+                case Ok(_): ()
+                case Err(msg):
+                    return Err("Failed downloading SDK archive '{row.asset_name}': {msg}")
+
+    val actual_length = file_size(scratch_archive)
+    if actual_length != row.byte_length:
+        return Err("SDK archive byte length mismatch for '{row.asset_name}': expected {row.byte_length}, got {actual_length}")
+    val actual_digest = compute_file_sha256(scratch_archive)?
+    val actual_sha = str_to_lower(actual_digest.trim())
+    if actual_sha != expected_sha:
+        return Err("SDK archive SHA-256 verification failed for '{row.asset_name}': expected {expected_sha}, got {actual_sha}")
+
+    val tar_cmd = tools_tar_command()
+    val list_res = process_run_bounded(tar_cmd, ["-tzf", scratch_archive], 120000, 16777216)
+    if list_res.2 != 0:
+        val detail = if list_res.1.trim() != "": list_res.1.trim() else: "exit {list_res.2}"
+        return Err("Failed listing SDK archive '{row.asset_name}': {detail}")
+    validate_tar_listing(list_res.0)?
+
+    val extract_dir = scratch_dir + "/extract"
+    if not dir_create_all(extract_dir):
+        return Err("Cannot create SDK extraction staging directory")
+    val extract_res = process_run(tar_cmd, ["-xzf", scratch_archive, "-C", extract_dir])
+    if extract_res.2 != 0:
+        val detail = if extract_res.1.trim() != "": extract_res.1.trim() else: "exit {extract_res.2}"
+        return Err("Failed extracting SDK archive '{row.asset_name}': {detail}")
+
+    val payload_root = _sdk_find_extracted_root(extract_dir)?
+    _sdk_verify_extracted_inventory(payload_root, row.platform, row)?
+    Ok((payload_root, archive_url))
+
+# Keep a verified scratch archive for reuse. Every later use verifies it again.
+fn _sdk_store_in_cache(scratch_dir: text, release_cache_dir: text, asset_name: text) -> bool:
+    if not dir_is_real_no_follow(release_cache_dir) and not dir_create_all(release_cache_dir):
+        return false
+    val source = scratch_dir + "/" + asset_name
+    val target = release_cache_dir + "/" + asset_name
+    file_rename(source, target) or file_copy(source, target)
+
+# `--platform=all`: download and verify the SDK of every platform the manifest
+# publishes, into `<cache-dir>/<release tag>/`. Nothing is installed, so the
+# active SDK is never replaced by a binary this host cannot run. The first
+# failed check fails the whole command.
+pub fn fetch_all_sdk_platforms_v1(req: SdkInstallRequestV1) -> Result<SdkFetchAllResultV1, text>:
+    if req.abi.trim() != "":
+        return Err("--platform=all uses each platform's own ABI; omit --abi")
+    if req.local_archive.trim() != "":
+        return Err("--platform=all cannot be combined with --archive, which names one platform's file")
+    if req.install_dir.trim() != "":
+        return Err("--platform=all downloads without installing; use --cache-dir to choose where the archives go")
+    val repo = validate_gh_repo(if req.repo.trim() == "": default_tools_repo() else: req.repo)?
+    val variant = validate_tools_variant(if req.variant.trim() == "": "release" else: req.variant)?
+    val cache_dir = _sdk_strip_trailing_slash(
+        if req.cache_dir.trim() == "": default_tools_cache_dir() else: req.cache_dir
+    )
+    val loaded = load_sdk_manifest_for_request_v1(req, SDK_PLATFORM_ALL, "", variant)?
+    val manifest = loaded.0
+    val release_tag = validate_gh_tools_tag(manifest.release_tag)?
+    val plan = plan_sdk_platform_downloads_v1(manifest, supported_tools_platforms(), variant)?
+    if plan.rows.len() == 0:
+        return Err("Release '{release_tag}' publishes no {variant} SDK: " + plan.not_downloaded.join(", "))
+
+    val download_dir = cache_dir + "/" + release_tag
+    if not req.dry_run and not dir_is_real_no_follow(download_dir):
+        if not dir_create_all(download_dir):
+            return Err("Cannot create SDK download directory '{download_dir}'")
+    var archives: [SdkFetchedArchiveV1] = []
+    for row in plan.rows:
+        if not req.dry_run:
+            val scratch_dir = secure_temp_dir(download_dir, ".simple-sdk-work-")?
+            val fetched = _sdk_fetch_verified_payload(req, repo, release_tag, row, cache_dir, scratch_dir)
+            val stored = fetched.is_ok() and _sdk_store_in_cache(scratch_dir, download_dir, row.asset_name)
+            dir_remove_all(scratch_dir)
+            match fetched:
+                case Ok(_): ()
+                case Err(msg): return Err("{row.platform}: {msg}")
+            if not stored:
+                return Err("{row.platform}: cannot store verified SDK archive in '{download_dir}'")
+        archives.push(SdkFetchedArchiveV1(
+            platform: row.platform,
+            abi: row.abi,
+            asset_name: row.asset_name,
+            archive_sha256: str_to_lower(row.sha256.trim()),
+            path: download_dir + "/" + row.asset_name
+        ))
+    Ok(SdkFetchAllResultV1(
+        status: if req.dry_run: "dry_run" else: "downloaded",
+        repo: repo,
+        release_tag: release_tag,
+        version: manifest.version,
+        channel: manifest.channel,
+        variant: variant,
+        download_dir: download_dir,
+        archives: archives,
+        not_downloaded: plan.not_downloaded,
+        dry_run: req.dry_run
+    ))
+
 pub fn install_sdk_from_manifest_v1(req: SdkInstallRequestV1) -> Result<SdkInstallResultV1, text>:
     val repo = validate_gh_repo(if req.repo.trim() == "": default_tools_repo() else: req.repo)?
     val variant = validate_tools_variant(if req.variant.trim() == "": "release" else: req.variant)?
@@ -526,88 +690,15 @@ pub fn install_sdk_from_manifest_v1(req: SdkInstallRequestV1) -> Result<SdkInsta
             return Err("Cannot create SDK parent directory '{parent_dir}'")
 
     val scratch_dir = secure_temp_dir(parent_dir, ".simple-sdk-work-")?
-    val scratch_archive = scratch_dir + "/" + row.asset_name
-    var archive_url = row.asset_url
-
-    if req.local_archive.trim() != "":
-        val local_p = req.local_archive.trim()
-        if not file_exists(local_p):
-            dir_remove_all(scratch_dir)
-            return Err("Local SDK archive not found: '{local_p}'")
-        if not file_copy(local_p, scratch_archive):
-            dir_remove_all(scratch_dir)
-            return Err("Failed copying local SDK archive '{local_p}' into scratch dir")
-        archive_url = "file://" + local_p
-    else:
-        val dl_cache_dir = cache_dir + "/" + manifest.release_tag
-        val cached_archive = dl_cache_dir + "/" + row.asset_name
-        var used_cache = false
-        if not req.force and file_is_regular_no_follow(cached_archive) and file_size(cached_archive) == row.byte_length:
-            match compute_file_sha256(cached_archive):
-                case Ok(cached_sha):
-                    if str_to_lower(cached_sha) == receipt.archive_sha256:
-                        if file_copy(cached_archive, scratch_archive):
-                            used_cache = true
-                case Err(_): ()
-        if not used_cache:
-            match download_github_sdk_release_asset(repo, manifest.release_tag, row.asset_name, scratch_dir, req.github_cli):
-                case Ok(_): ()
-                case Err(msg):
-                    dir_remove_all(scratch_dir)
-                    return Err("Failed downloading SDK archive '{row.asset_name}': {msg}")
-
-    val actual_length = file_size(scratch_archive)
-    if actual_length != row.byte_length:
-        dir_remove_all(scratch_dir)
-        return Err("SDK archive byte length mismatch for '{row.asset_name}': expected {row.byte_length}, got {actual_length}")
-
-    val actual_sha = match compute_file_sha256(scratch_archive):
-        case Ok(d): str_to_lower(d.trim())
+    val fetched = match _sdk_fetch_verified_payload(req, repo, manifest.release_tag, row, cache_dir, scratch_dir):
+        case Ok(pair): pair
         case Err(msg):
             dir_remove_all(scratch_dir)
             return Err(msg)
-    if actual_sha != receipt.archive_sha256:
-        dir_remove_all(scratch_dir)
-        return Err("SDK archive SHA-256 verification failed for '{row.asset_name}': expected {receipt.archive_sha256}, got {actual_sha}")
-
+    val payload_root = fetched.0
+    val archive_url = fetched.1
     if req.local_archive.trim() == "":
-        val dl_cache_dir = cache_dir + "/" + manifest.release_tag
-        if dir_is_real_no_follow(dl_cache_dir) or dir_create_all(dl_cache_dir):
-            val _cached = file_copy(scratch_archive, dl_cache_dir + "/" + row.asset_name)
-
-    val tar_cmd = tools_tar_command()
-    val list_res = process_run_bounded(tar_cmd, ["-tzf", scratch_archive], 120000, 16777216)
-    if list_res.2 != 0:
-        dir_remove_all(scratch_dir)
-        val detail = if list_res.1.trim() != "": list_res.1.trim() else: "exit {list_res.2}"
-        return Err("Failed listing SDK archive '{row.asset_name}': {detail}")
-    match validate_tar_listing(list_res.0):
-        case Ok(_): ()
-        case Err(msg):
-            dir_remove_all(scratch_dir)
-            return Err(msg)
-
-    val extract_dir = scratch_dir + "/extract"
-    if not dir_create_all(extract_dir):
-        dir_remove_all(scratch_dir)
-        return Err("Cannot create SDK extraction staging directory")
-    val extract_res = process_run(tar_cmd, ["-xzf", scratch_archive, "-C", extract_dir])
-    if extract_res.2 != 0:
-        dir_remove_all(scratch_dir)
-        val detail = if extract_res.1.trim() != "": extract_res.1.trim() else: "exit {extract_res.2}"
-        return Err("Failed extracting SDK archive '{row.asset_name}': {detail}")
-
-    val payload_root = match _sdk_find_extracted_root(extract_dir):
-        case Ok(root): root
-        case Err(msg):
-            dir_remove_all(scratch_dir)
-            return Err(msg)
-
-    match _sdk_verify_extracted_inventory(payload_root, platform, row):
-        case Ok(_): ()
-        case Err(msg):
-            dir_remove_all(scratch_dir)
-            return Err(msg)
+        val _cached = _sdk_store_in_cache(scratch_dir, cache_dir + "/" + manifest.release_tag, row.asset_name)
 
     val staged_receipt_path = payload_root + "/" + SDK_INSTALL_RECEIPT_FILE
     if not file_atomic_write(staged_receipt_path, _sdk_receipt_to_sdn(receipt)):
@@ -636,9 +727,34 @@ pub fn install_sdk_from_manifest_v1(req: SdkInstallRequestV1) -> Result<SdkInsta
         variant: row.variant,
         asset_name: row.asset_name,
         archive_url: archive_url,
-        archive_sha256: actual_sha,
+        archive_sha256: receipt.archive_sha256,
         install_dir: install_dir,
         receipt_path: receipt_path,
         receipt: receipt,
         dry_run: false
     ))
+
+# Shell instructions for putting <install_dir>/bin on PATH. Never edits PATH itself.
+# Fails closed (returns []) on empty paths or paths containing CR/LF/NUL.
+pub fn sdk_path_hint_lines(install_dir: text, host_os: text) -> [text]:
+    if install_dir.contains("\r") or install_dir.contains("\n") or install_dir.contains("\0"):
+        return []
+    val root = _sdk_strip_trailing_slash(install_dir)
+    if root == "" or root.contains("\r") or root.contains("\n") or root.contains("\0"):
+        return []
+    if host_os == "windows":
+        val win_root = if root == "/": "" else: root.replace("/", "\\")
+        val bin = win_root + "\\bin"
+        val bin_sq = bin.replace("'", "''")
+        [
+            "Add the SDK to PATH (not changed automatically):",
+            "  PowerShell (this session): $env:Path = '{bin_sq};' + $env:Path",
+            "  PowerShell (persistent):   [Environment]::SetEnvironmentVariable('Path', '{bin_sq};' + [Environment]::GetEnvironmentVariable('Path', 'User'), 'User')"
+        ]
+    else:
+        val posix_root = if root == "/": "" else: root
+        val root_sq = posix_root.replace("'", "'\\''")
+        [
+            "Add the SDK to PATH (not changed automatically):",
+            "  export PATH='{root_sq}/bin':\"$PATH\""
+        ]
