@@ -406,15 +406,22 @@ my ($independent_checks, $independent_oom_kills) = (0, 0);
 # leaf alone does not bound the outer supervisor. No configurable filesystem or
 # proof fixture is accepted by production; tests inject into a private copy.
 sub bounded_read {
-    my ($path, $protected) = @_;
-    sysopen(my $fh, $path, O_RDONLY | O_NOFOLLOW) or die "cannot read $path";
+    my ($path, $protected, $allow_vanished) = @_;
+    my $fh;
+    if (!sysopen($fh, $path, O_RDONLY | O_NOFOLLOW)) {
+        return undef if $allow_vanished && ($! == ENOENT || $! == ESRCH);
+        die "cannot read $path";
+    }
     my @info = stat($fh);
     @info && (!$protected || ($info[4] == 0 && !($info[2] & 0022)))
         or die "unprotected cgroup control: $path";
     my $text = '';
     while (1) {
         my $n = sysread($fh, my $chunk, 4096);
-        defined($n) or die "cannot read $path";
+        if (!defined($n)) {
+            return undef if $allow_vanished && ($! == ENOENT || $! == ESRCH);
+            die "cannot read $path";
+        }
         last unless $n;
         $text .= $chunk;
         length($text) <= 262144 or die "oversized proof: $path";
@@ -485,7 +492,13 @@ sub verify_independent_cgroup {
     my @pids = ($$);
     push @pids, members($all) if $all;
     for my $pid (@pids) {
-        my $membership = bounded_read("/proc/$pid/cgroup", 0);
+        my $is_self = ($pid == $$);
+        my $membership = bounded_read("/proc/$pid/cgroup", 0, !$is_self);
+        if (!defined($membership)) {
+            next if !$is_self;
+            die "cannot read /proc/$pid/cgroup";
+        }
+        next if !$is_self && $membership eq '' && proc_task_exited($pid);
         $membership =~ /\A0::\Q$relative\E\/(?:supervisor|worker)\z/
             or die "process $pid is outside the independent parent";
     }
