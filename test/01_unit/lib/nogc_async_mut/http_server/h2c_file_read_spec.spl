@@ -1,0 +1,97 @@
+"""A location with a handler never serves files. HTTP/2 with prior knowledge
+used to send every request to the static file code, so a client could read files
+from the server's working directory through a `hello` location."""
+
+use std.spec
+use std.http_server.handler.{HandlerRegistry}
+use std.http_server.server.{HttpServer}
+use std.http_server.types.{HttpRequestData, HttpResponseData, LocationConfig, default_location_config, default_response_data, default_server_config}
+use std.nogc_async_mut.io.time_ops.{sleep_ms}
+use std.nogc_sync_mut.io.tcp.{TcpStream}
+
+# First line of the repository's CLAUDE.md, the file the requests ask for.
+val FILE_TEXT = "# Simple Language Compiler"
+val PATHS = ["/CLAUDE.md", "/doc/../CLAUDE.md", "/../CLAUDE.md", "/etc/passwd", "//etc/passwd"]
+
+fn app(request: HttpRequestData, location: LocationConfig) -> HttpResponseData:
+    default_response_data(200, "OK", "from the handler")
+
+fn exchange(address: text, first: [u8], second: [u8]) -> text:
+    """Send both parts on one connection and return all that comes back in 700 ms."""
+    var answer = ""
+    match TcpStream.connect(address):
+        Err(_): answer = "no connection"
+        Ok(client):
+            val timed = client.set_read_timeout_status(700)
+            val sent = client.write_all(first)
+            if second.len() > 0:
+                sleep_ms(300)
+                val sent_more = client.write_all(second)
+            var open = timed
+            while open:
+                match client.read(65536):
+                    Err(_): open = false
+                    Ok(chunk):
+                        open = chunk.len() > 0
+                        for byte in chunk:
+                            # Printable bytes only: frames are binary.
+                            if byte >= 32 and byte < 127:
+                                answer = answer + (byte as i64).chr()
+            val closed = client.close_status()
+    answer
+
+fn http1(address: text, path: text) -> text:
+    exchange(address, "GET {path} HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n".bytes(), [])
+
+fn http2(address: text, path: text) -> text:
+    # Preface and SETTINGS, then HEADERS: GET, http, literal path, authority "a".
+    var preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".bytes()
+    for byte in [0, 0, 0, 4, 0, 0, 0, 0, 0]:
+        preface.push(byte as u8)
+    var block: [u8] = [130, 134, 4, path.byte_len() as u8]
+    for byte in path.bytes():
+        block.push(byte)
+    for byte in [1, 1, 97]:
+        block.push(byte as u8)
+    var headers: [u8] = [0, 0, block.len() as u8, 1, 5, 0, 0, 0, 1]
+    for byte in block:
+        headers.push(byte)
+    exchange(address, preface, headers)
+
+fn with_server(port: i64, use_server: fn(text)):
+    var location = default_location_config()
+    location.pattern = "/"
+    location.match_type = "prefix"
+    location.handler_type = "app"
+    var config = default_server_config()
+    config.listen_addr = "127.0.0.1:{port}"
+    config.worker_count = 1
+    config.locations = [location]
+    var registry = HandlerRegistry.new()
+    registry.register("app", app)
+    var server = HttpServer.new(config)
+    server.set_handler_registry(registry)
+    expect(server.start().is_ok()).to_equal(true)
+    use_server(config.listen_addr)
+    val stopped = server.stop()
+
+fn leaking(address: text, send: fn(text, text) -> text) -> [text]:
+    """The paths whose answer has the content of a file."""
+    var found: [text] = []
+    for path in PATHS:
+        val answer = send(address, path)
+        if answer.contains(FILE_TEXT) or answer.contains("root:x:"):
+            found.push(path)
+    found
+
+describe "a location with a handler":
+    it "never answers with a file over HTTP/1":
+        with_server(18951, \address:
+            expect(http1(address, "/CLAUDE.md")).to_contain("from the handler")
+            expect(leaking(address, http1)).to_equal([])
+        )
+
+    it "never answers with a file over HTTP/2":
+        with_server(18952, \address:
+            expect(leaking(address, http2)).to_equal([])
+        )
