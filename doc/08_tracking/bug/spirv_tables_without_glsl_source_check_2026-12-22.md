@@ -29,7 +29,15 @@ the rounded_rect in its own file. `spirv_blob_bare_hex_words_spec.spl` only chec
 ## Partly closed
 
 `check-spirv-table-bytes.shs` records the byte count and hash of all 22 tables, so a silent change is refused.
-It does not show that the bytes belong to the GLSL. It is not registered in config/check/must_check_gates.sdn yet.
+It does not show that the bytes belong to the GLSL.
+It runs by hand only and is not a push gate:
+
+    sh scripts/check/check-spirv-table-bytes.shs
+    sh scripts/check/check-spirv-table-bytes.shs --selftest
+    sh scripts/check/check-spirv-table-bytes.shs --write     (after an intended shader change)
+
+Suggestion for the owner: register it in `config/check/must_check_gates.sdn`. That is a rule for everybody,
+so it is left to the owner's decision.
 
 ## Open
 
