@@ -47,3 +47,9 @@ research
   GT 705 is Fermi GF119: no supported NVIDIA driver exposes Vulkan. Provider DLL builds with the
   llvm-mingw clang after marking a Windows-unused variable. The renderer has not yet run on it.
   Strict physical-device gates reject CPU devices by design, so AC-4 evidence is software Vulkan only.
+- electron-bridge: renders now patch the DOM in place, root_attrs apply, window colours come from the
+  theme, motion_runtime.js is injected with seek/resume. Four node test files pass on rerun.
+  Open: tab-pill retarget keeps position but drops velocity (REQ-LIQUID-007); end-to-end run with a
+  real Simple process not done yet.
+- hostwm lane: branch work/rel100-theme-hostwm-20261222. simpleos lane: work/rel100-theme-simpleos-20261222
+  (768-row paint and degraded windows; another session owns baremetal_stubs.c, rt_extras.c, engine.spl).

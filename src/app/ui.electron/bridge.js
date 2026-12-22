@@ -14,7 +14,7 @@ try {
 } catch (e) {
     electron = null;
 }
-const { app, BrowserWindow, ipcMain, dialog, Notification } = electron || {};
+const { app, BrowserWindow, ipcMain, dialog, Notification, nativeTheme } = electron || {};
 if (app && app.commandLine && typeof app.commandLine.appendSwitch === 'function') {
     app.commandLine.appendSwitch('force-color-profile', 'srgb');
 }
@@ -23,8 +23,12 @@ const { spawn } = require('child_process');
 const path = require('path');
 const {
     commonInputEnvelope,
+    cssColorToHex,
+    neutralColors,
+    parseRootAttrs,
     renderEnvelopeMetadata,
-    renderEnvelopeScript
+    renderEnvelopeScript,
+    simpleDomInstallScript
 } = require('./bridge_envelopes.js');
 
 let mainWindow = null;
@@ -32,6 +36,37 @@ let simpleProcess = null;
 let mdiProofInputFrames = [];
 let firstRenderShown = false;
 let captureQuitScheduled = false;
+let titleBarOverlayEnabled = false;
+
+function motionRuntimeScript() {
+    return fs.readFileSync(path.join(__dirname, 'motion_runtime.js'), 'utf8') + '\ntrue;';
+}
+
+// Paint the native window with the colours the rendered theme resolved to.
+// Sits in the render chain, so a native failure must not stop what follows.
+function applyWindowColors(win, colors, overlay = titleBarOverlayEnabled) {
+    if (!win || !colors) return;
+    const neutral = neutralColors(isDarkTheme(colors));
+    const background = cssColorToHex(colors.background) || neutral.background;
+    const symbolColor = cssColorToHex(colors.foreground) || neutral.foreground;
+    try {
+        if (typeof win.setBackgroundColor === 'function') {
+            win.setBackgroundColor(background);
+        }
+        if (overlay && typeof win.setTitleBarOverlay === 'function') {
+            win.setTitleBarOverlay({ color: background, symbolColor, height: 28 });
+        }
+    } catch (err) {
+        process.stderr.write(`[simple-electron] window colours: ${err}\n`);
+    }
+}
+
+// Light text means a dark theme. The OS scheme is only the last resort.
+function isDarkTheme(colors) {
+    const channels = String(colors.foreground || '').match(/[\d.]+/g);
+    if (!channels || channels.length < 3) return !!colors.dark;
+    return 0.299 * channels[0] + 0.587 * channels[1] + 0.114 * channels[2] > 127;
+}
 
 function formatElectronWindowTitle(rawTitle) {
     const trimmed = typeof rawTitle === 'string' ? rawTitle.trim() : '';
@@ -62,6 +97,7 @@ function handleSimpleMessageLine(line, win = mainWindow) {
             }
             const rendered = win.webContents
                 .executeJavaScript(renderEnvelopeScript(msg))
+                .then(colors => applyWindowColors(win, colors))
                 .then(() => win.webContents.executeJavaScript(electronWmInitScript()));
             if (process.env.SIMPLE_ELECTRON_PROOF_PATH) {
                 Promise.resolve(rendered)
@@ -327,12 +363,12 @@ function initialShellHtml() {
 }
 
 function electronWmInitScript() {
-    return `
+    return simpleDomInstallScript() + `
         (function() {
             if (!document.getElementById('simple-electron-wm-style')) {
                 var style = document.createElement('style');
                 style.id = 'simple-electron-wm-style';
-                style.textContent = '#wm-desktop{position:fixed;inset:0;overflow:hidden;isolation:isolate;pointer-events:none}#wm-desktop .wm-window{position:absolute;display:flex;flex-direction:column;overflow:hidden;pointer-events:auto}#wm-desktop .wm-body{flex:1;min-height:0;overflow:auto}#wm-desktop .wm-titlebar{display:flex;align-items:center;gap:8px;height:46px;padding:0 18px;background:linear-gradient(180deg,rgba(255,255,255,.12),rgba(255,255,255,.04));border-bottom:1px solid rgba(255,255,255,.12);user-select:none;cursor:grab}#wm-desktop .wm-titlebar:active{cursor:grabbing}#wm-desktop .wm-title{font:600 13px/1 var(--ui-font-label,system-ui,sans-serif);color:var(--ui-text,#e5e7eb);flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}#wm-desktop .wm-titlebar-widgets{display:flex;align-items:center;gap:6px;margin-left:auto}#wm-desktop .wm-titlebar-widgets [data-simple-titlebar-widget]{min-height:24px}';
+                style.textContent = '#wm-desktop{position:fixed;inset:0;overflow:hidden;isolation:isolate;pointer-events:none}#wm-desktop .wm-window{position:absolute;display:flex;flex-direction:column;overflow:hidden;pointer-events:auto}#wm-desktop .wm-body{flex:1;min-height:0;overflow:auto}:where(#wm-desktop .wm-titlebar){height:var(--ui-titlebar-height,46px);color:var(--ui-titlebar-text,var(--wm-fg,var(--ui-fg,inherit)));background:var(--ui-titlebar-background,var(--wm-surface-hover,var(--app-surface-hover,rgba(127,127,127,.14))));border-bottom:1px solid var(--ui-titlebar-border,var(--app-border,rgba(127,127,127,.28)))}#wm-desktop .wm-titlebar{display:flex;align-items:center;gap:8px;padding:0 18px;user-select:none;cursor:grab}#wm-desktop .wm-titlebar:active{cursor:grabbing}#wm-desktop .wm-title{font:600 13px/1 var(--ui-font-label,system-ui,sans-serif);color:inherit;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}#wm-desktop .wm-titlebar-widgets{display:flex;align-items:center;gap:6px;margin-left:auto}#wm-desktop .wm-titlebar-widgets [data-simple-titlebar-widget]{min-height:24px}';
                 document.head.appendChild(style);
             }
             var desktop = document.getElementById('wm-desktop');
@@ -572,6 +608,26 @@ function electronWmInitScript() {
                             self.sendWindowInput(id, self.elementId(target), target.isContentEditable ? target.textContent : target.value);
                         });
                     },
+                    _applyElectronWindowEnvelope: function(msg, body) {
+                        if (typeof msg.root_attrs === 'string') {
+                            window.__simpleDom.applyRootAttrs(msg.rootAttrMap || {});
+                        }
+                        // renderWindow usually omits css: keep the window's style.
+                        if (typeof msg.css !== 'string') return;
+                        var css = msg.css.trim();
+                        var style = body.querySelector('style[data-simple-window-css]');
+                        if (!css) {
+                            if (style) style.remove();
+                            return;
+                        }
+                        if (!style) {
+                            style = document.createElement('style');
+                            style.setAttribute('data-simple-window-css', '1');
+                            style.setAttribute('data-simple-owned', '');
+                            body.prepend(style);
+                        }
+                        if (style.textContent !== css) style.textContent = css;
+                    },
                     receiveElectronMessage: function(msg) {
                         if (!msg || !msg.type) return;
                         if (msg.type === 'openWindow') {
@@ -600,7 +656,7 @@ function electronWmInitScript() {
                                 title.textContent = msg.title || id;
                                 var body = document.createElement('div');
                                 body.className = 'wm-body';
-                                body.innerHTML = msg.html || '';
+                                window.__simpleDom.morphHtml(body, msg.html || '');
                                 titlebar.appendChild(lights);
                                 titlebar.appendChild(title);
                                 win.appendChild(titlebar);
@@ -611,13 +667,15 @@ function electronWmInitScript() {
                                 this.bindWindowEvents(id, win, body);
                                 this._applyElectronWindowEnvelope(msg, body);
                             } else {
-                                existing.body.innerHTML = msg.html || '';
+                                window.__simpleDom.morphHtml(existing.body, msg.html || '');
                                 existing.title.textContent = msg.title || id;
+                                this._applyElectronWindowEnvelope(msg, existing.body);
                             }
                             this.mountTitlebarWidgets(existing);
                             this.focus(id);
                         } else if (msg.type === 'renderWindow' && this.windows[msg.windowId]) {
-                            this.windows[msg.windowId].body.innerHTML = msg.html || '';
+                            window.__simpleDom.morphHtml(this.windows[msg.windowId].body, msg.html || '');
+                            this._applyElectronWindowEnvelope(msg, this.windows[msg.windowId].body);
                             this.mountTitlebarWidgets(this.windows[msg.windowId]);
                         } else if (msg.type === 'closeWindow' && this.windows[msg.windowId]) {
                             this.windows[msg.windowId].win.remove();
@@ -631,8 +689,11 @@ function electronWmInitScript() {
 }
 
 function electronWmMessageScript(msg) {
+    const payload = typeof msg.root_attrs === 'string'
+        ? Object.assign({}, msg, { rootAttrMap: parseRootAttrs(msg.root_attrs) })
+        : msg;
     return electronWmInitScript() + `
-        window.__SIMPLE_ELECTRON_WM__.receiveElectronMessage(${JSON.stringify(msg)});
+        window.__SIMPLE_ELECTRON_WM__.receiveElectronMessage(${JSON.stringify(payload)});
         ({
             count: Object.keys(window.__SIMPLE_ELECTRON_WM__.windows || {}).length,
             text: document.body.innerText,
@@ -826,16 +887,18 @@ if (app) app.whenReady().then(() => {
 
     const hideTitle = process.env.SIMPLE_ELECTRON_HIDE_TITLEBAR === '1';
     const lockedTitle = formatElectronWindowTitle(process.env.SIMPLE_ELECTRON_TITLE || 'Simple UI');
+    const initialColors = neutralColors(!!(nativeTheme && nativeTheme.shouldUseDarkColors));
+    titleBarOverlayEnabled = hideTitle && platform !== 'darwin';
     const winOptions = {
         width: Number(process.env.SIMPLE_ELECTRON_WIDTH) || 960,
         height: Number(process.env.SIMPLE_ELECTRON_HEIGHT) || 640,
         useContentSize: true,
         show: true,
         titleBarStyle: hideTitle ? (platform === 'darwin' ? 'hiddenInset' : 'hidden') : 'default',
-        titleBarOverlay: (hideTitle && platform !== 'darwin')
-            ? { color: '#0b0d10', symbolColor: '#ffffff', height: 28 }
+        titleBarOverlay: titleBarOverlayEnabled
+            ? { color: initialColors.background, symbolColor: initialColors.foreground, height: 28 }
             : undefined,
-        backgroundColor: '#0b0d10',
+        backgroundColor: initialColors.background,
         webPreferences: {
             nodeIntegration: false,
             contextIsolation: true,
@@ -872,6 +935,13 @@ if (app) app.whenReady().then(() => {
             mainWindow.webContents.setZoomFactor(zoomFactor);
         });
     }
+
+    // Once per loaded page; the runtime itself ignores a second injection.
+    mainWindow.webContents.on('did-finish-load', () => {
+        mainWindow.webContents.executeJavaScript(motionRuntimeScript()).catch(err => {
+            process.stderr.write(`[simple-electron] motion runtime: ${err}\n`);
+        });
+    });
 
     mainWindow.loadURL(shellUrl());
     mainWindow.webContents.once('did-finish-load', () => {
@@ -938,6 +1008,7 @@ if (app) app.on('window-all-closed', () => {
 });
 
 module.exports = {
+    applyWindowColors,
     commonInputEnvelope,
     electronWmInitScript,
     formatElectronWindowTitle,
