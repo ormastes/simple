@@ -10,10 +10,11 @@ value until the program is restarted. A button from which `disabled: true` was r
 
 ## Repro (native `src/app/ui.electron/app.spl`, page with one button)
 
-1. Start the program with a button `b` that has `variant: "danger"` and `disabled: true`.
+1. Start the program with a button `b`, label `Go`, that has `variant: "danger"` and `disabled: true`.
    It renders `class="widget-button danger" id="b" data-action="" disabled`.
-2. Delete both lines from the file and send one event, `{"type":"keypress","key":"x"}`.
-   It renders `class="widget-button danger" id="b" data-action="" disabled` again.
+2. Delete both lines, change the label to `Went`, and send one event, `{"type":"keypress","key":"x"}`.
+   The label is `Went`, so the file was read again, but the class is still `widget-button danger` and the button is still
+   `disabled`.
 3. Start the program anew with the same file. It renders `class="widget-button" id="b" data-action=""`.
 
 ## Cause

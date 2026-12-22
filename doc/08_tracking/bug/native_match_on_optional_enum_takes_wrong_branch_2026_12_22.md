@@ -1,6 +1,6 @@
 # Native: `match` on an optional enum value takes the wrong branch
 
-- **Status:** open (P1); handed to the compiler lane
+- **Status:** open (P1); the compiler lane confirmed it as a compiler fault and has not taken the fix
 - **Found:** 2026-12-22, bridge lane, in the first run of `src/app/ui.electron/app.spl` as a native program
 - **Toolchain:** released rc.71, `native-build --entry-closure --backend llvm --target x86_64-pc-windows-gnu --mode one-binary`
 
@@ -90,6 +90,13 @@ Result, the same for a variant without payload, with one text and with two `i32`
 Built and run in 3 minutes under 2 GB, without any import and without local patches. Not tested: the interpreter, the
 cranelift backend, optional structs, the pattern `Some(Ev.Key(name))`.
 
+## Where to look
+
+Named by the compiler lane from reading, not proven: `src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl`, the
+owner lookup for enum matches (about line 4070 to 4150) and the "fell through" message (line 6830). Whether the current
+`release/1.0.0` still has the fault is unknown: only the rc.71 binary was run. The expected behaviour is in
+`test/01_unit/compiler/interpreter/option_enum_match_variant_spec.spl`.
+
 ## Earlier records
 
 - `match_on_optional_enum_variant_falls_to_wildcard_2026-08-07` (closed as fixed): the same symptom for `match`, then
@@ -97,7 +104,8 @@ cranelift backend, optional structs, the pattern `Some(Ev.Key(name))`.
   the optional value. The native program of rc.71 is wrong, so the fault is not gone on this path.
 - `option_binding_passed_to_nonoptional_param_accepted_2026-12-13` (verification pending): an unguarded `T?` for a `T` is to
   be rejected, a guarded one is accepted. The call in the repro is guarded by `.is_some()`, so it is accepted on purpose
-  and the native program has to unwrap the value there.
+  and the native program has to unwrap the value there. The compiler lane reads that record more strictly (reject it), so
+  code should not rely on this form.
 
 ## To close
 
