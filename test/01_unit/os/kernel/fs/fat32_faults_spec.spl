@@ -757,6 +757,35 @@ describe "FAT32 damaged volumes and bad arguments":
         expect(again.resolve_path(dev, "/SUB/.TXT").is_ok()).to_equal(true)
         expect(again.resolve_path(dev, "/SUB/LATER.TXT").is_ok()).to_equal(true)
 
+    it "keeps names apart that differ only after an accented letter":
+        # @req REQ-OS-KERNEL-001
+        _volume()
+        val dev: BlockDevice = FaultDisk(id: 1)
+        val fs = _mounted(dev)
+        step("Create one name, then use a second one that differs in its last letter")
+        val created = fs.create_at(dev, "/SUB/café-1").is_ok()
+        expect(fs.unlink_at(dev, "/SUB/café-2").unwrap_err()).to_equal(ENOENT)
+        expect(fs.resolve_path(dev, "/SUB/café-1").is_ok()).to_equal(created)
+        step("Find a file below a directory path with an accented letter")
+        expect(fs.resolve_path(dev, "/é/../SUB/A.BIN").unwrap_err()).to_equal(ENOENT)
+        expect(fs.open("/KEEP.TXTé").unwrap_err()).to_equal(ENOENT)
+
+    it "refuses new names in a directory with a broken long name":
+        # @req REQ-OS-KERNEL-001
+        _volume()
+        step("Put a long-name slot without its other parts in SUB")
+        _put(4u32, 5, "BAD", 0x0Fu8, 0u32, 0u32)
+        _put(4u32, 6, "BAD.TXT", FILE_ATTR, 0u32, 0u32)
+        val dev: BlockDevice = FaultDisk(id: 1)
+        val fs = _mounted(dev)
+        expect(fs.create_at(dev, "/SUB/NEW.TXT").unwrap_err()).to_equal(EIO)
+        expect(fs.mkdir_at(dev, "/SUB/NEW").unwrap_err()).to_equal(EIO)
+        expect(fs.rename_at(dev, "/KEEP.TXT", "/SUB/KEEP.TXT").unwrap_err()).to_equal(EIO)
+        expect(g_writes).to_equal(0)  # oracle: nothing was written or allocated
+        expect(fs.resolve_path(dev, "/KEEP.TXT").is_ok()).to_equal(true)
+        step("Still change other directories")
+        expect(fs.create_at(dev, "/NEW.TXT").is_ok()).to_equal(true)
+
     it "frees every slot of a long name":
         # @req REQ-OS-KERNEL-001
         _volume()
