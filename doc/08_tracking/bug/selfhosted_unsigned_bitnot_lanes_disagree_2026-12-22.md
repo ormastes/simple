@@ -22,6 +22,8 @@
 - `selfhosted_signed_narrow_int_no_wrap_2026-12-22` made HIR leave `~` of an unsigned narrow value untyped "as the seed does", while MIR lowers it at the operand's type. So the two self-hosted lanes disagreed.
 - A `u32` cannot hold -1, and `-a` already keeps the type of an unsigned operand. Decision: `~` keeps the type of its operand, as native code already computes it. The library depends on nothing else: `sha256_core.spl:44`, `sha1.spl:38` mask the result with a `u32`, and `poly1305.spl:225` stores it in a `u32`.
 
+This reverses the rule that `selfhosted_signed_narrow_int_no_wrap_2026-12-22` (PR #19684) chose for unsigned `~`, and it differs from both seed lanes for `wide`. All 331 lines with `~` in `src/lib`, `src/compiler`, `src/app` and `src/os` were read: none widens or compares the result of `~` on an unsigned narrow value without a mask or a store.
+
 ## Fix
 
 HIR (`expression_core.spl`): `-` and `~` of a narrow integer, signed or unsigned, carry the operand's type, so the interpreter wraps the result. `-` and `~` of a `u64` carry `u64`, so a later `>>` is logical. Native code is unchanged.
@@ -32,5 +34,5 @@ HIR (`expression_core.spl`): `-` and `~` of a narrow integer, signed or unsigned
 
 ## Verification
 
-- `test/01_unit/compiler/mir/unsigned_bitnot_width_spec.spl` on the Rust seed running `src/compiler` as source (HIR interpreter, and LLVM IR built with clang and run): 0 of 3 pass without the fix, 3 of 3 with it. Without the fix the native half of every case was already right.
+- `test/01_unit/compiler/mir/unsigned_bitnot_width_spec.spl` on the Rust seed running `src/compiler` as source (HIR interpreter, and LLVM IR built with clang and run): 0 of 3 pass without the fix, 3 of 3 with it. A fourth case runs at `OptLevel.Speed`; 4 of 4 pass. Without the fix the native half of every case was already right.
 - Pending: the reproducer on a self-hosted compiler built from this source with `run` prints the first line of the table.
