@@ -28,7 +28,7 @@ Hardware access, driver repair and new failures can extend that schedule.
 | TODO | Work | Estimate | Completion evidence |
 |---|---|---:|---|
 | 1576 | ARM64 guest link and boot | done in QEMU | Default internal linker and LLD links, QEMU boot and Simple ARP receipts captured (see below). |
-| 1577 | SPipe with MC/DC | 1–3 days | Run the tracked FAT32 scenarios and retain executed counts and MC/DC receipts. |
+| 1577 | SPipe with MC/DC | 1–3 days | Rebuild the compiler and test runner, then run the tracked FAT32 scenarios and retain executed counts and MC/DC receipts. Earlier builds [collect no evidence](../../../08_tracking/bug/mcdc_default_scope_excludes_snapshot_sources_2026-12-22.md). |
 | 1578 | Linux CUDA/Vulkan | 1–3 days | Execute CUDA compute and verify hardware Vulkan rendering with device evidence. |
 | 1579 | Native Windows | 1–2 days | Verify window creation, input and rendering on Windows. |
 | 1580 | FAT32 power-loss recovery | one owner decision | QEMU matrix ran: 138 of 139 states recover (see below). Decide how a torn first journal header recovers, then rerun. |
