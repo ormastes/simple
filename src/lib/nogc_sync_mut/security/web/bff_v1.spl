@@ -17,6 +17,7 @@ use std.common.contracts.security.authority_v1.{
     AuditDurabilityObligation
 }
 use std.common.crypto.sha256.{sha256_text}
+use std.nogc_sync_mut.io.crypto_sffi.{random_hex}
 use std.nogc_sync_mut.security.sso.pkce_v1.{
     PkcePairV1,
     create_pkce_pair,
@@ -28,6 +29,13 @@ use std.nogc_sync_mut.security.workload.admission_v1.{
     admit_workload_execution
 }
 use std.nogc_sync_mut.security.ssod.authority_store_v1.{AuthorityStoreV1}
+
+# 32 bytes from the OS random source, in hex. No fallback: cookies, state and
+# CSRF tokens are bearer secrets, so without entropy there is no login.
+fn _bff_secret() -> Result<text, text>:
+    match random_hex(32):
+        case Some(value): Ok(value)
+        case None: Err("BFF_ENTROPY: no secure random source")
 
 pub struct BffLoginTransactionV1:
     tx_cookie: text
@@ -58,7 +66,6 @@ pub class WebBffServiceV1:
     origin: text
     client_id: text
     registered_redirect_uri: text
-    next_seq: i64
     transactions: Dict<text, BffLoginTransactionV1>
     sessions: Dict<text, BffSessionV1>
     ws_connections: Dict<text, text>
@@ -68,7 +75,6 @@ pub class WebBffServiceV1:
             origin: origin,
             client_id: client_id,
             registered_redirect_uri: redirect_uri,
-            next_seq: 1,
             transactions: {},
             sessions: {},
             ws_connections: {}
@@ -76,11 +82,9 @@ pub class WebBffServiceV1:
 
     pub me begin_login(code_verifier: text, now_sec: i64) -> Result<(BffLoginTransactionV1, BffCookiePolicyV1), text>:
         val pkce = create_pkce_pair(code_verifier)?
-        val seq = self.next_seq
-        self.next_seq = self.next_seq + 1
-        val tx_cookie = sha256_text("bff-tx|{seq}|{now_sec}")
-        val state = sha256_text("state|{seq}|{now_sec}")
-        val nonce = sha256_text("nonce|{seq}|{now_sec}")
+        val tx_cookie = _bff_secret()?
+        val state = _bff_secret()?
+        val nonce = _bff_secret()?
         val tx = BffLoginTransactionV1(
             tx_cookie: tx_cookie,
             state: state,
@@ -127,10 +131,8 @@ pub class WebBffServiceV1:
         tx.consumed = true
         self.transactions[tx_cookie] = tx
 
-        val seq = self.next_seq
-        self.next_seq = self.next_seq + 1
-        val sess_cookie = sha256_text("bff-sess|{seq}|{verified_principal}|{now_sec}")
-        val csrf = sha256_text("bff-csrf|{seq}|{sess_cookie}")
+        val sess_cookie = _bff_secret()?
+        val csrf = _bff_secret()?
         val sess = BffSessionV1(
             session_cookie: sess_cookie,
             principal_id: verified_principal,
