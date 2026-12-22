@@ -6917,11 +6917,19 @@ fn collect_identifiers_recursive(expr: &Expr, bound: &mut Vec<String>, identifie
             kernel,
             grid,
             block,
+            stream,
+            shared,
             args,
         } => {
             collect_identifiers_recursive(kernel, bound, identifiers);
             collect_identifiers_recursive(grid, bound, identifiers);
             collect_identifiers_recursive(block, bound, identifiers);
+            if let Some(s) = stream {
+                collect_identifiers_recursive(s, bound, identifiers);
+            }
+            if let Some(sh) = shared {
+                collect_identifiers_recursive(sh, bound, identifiers);
+            }
             for arg in args {
                 collect_identifiers_recursive(&arg.value, bound, identifiers);
             }

@@ -1811,6 +1811,7 @@ bootstrap_verdict_written=0
 # Set by a failure path that knows WHY it failed; the EXIT trap then names it
 # in the VERDICT line instead of repeating the milestone. [a-z0-9-] only.
 bootstrap_abort_reason=
+stage2_tests_attempt_id=
 bootstrap_verdict() {
   bootstrap_verdict_written=1
   line="VERDICT — $1"
@@ -1891,12 +1892,57 @@ bootstrap_reap_descendants() {
   # shellcheck disable=SC2086
   kill -KILL ${bootstrap_reap_left} 2>/dev/null || true
 }
+# This work root is reused. A timestamp or matching compiler hash cannot
+# distinguish concurrent or interrupted attempts. Use mktemp strictly for a
+# unique diagnostic identity; failure to allocate it omits the extra context.
+bootstrap_stage2_attempt_id() {
+  attempt_dir=$(mktemp -d "$1/stage2.XXXXXXXXXXXXXXXX" 2>/dev/null) || return 0
+  rmdir "$attempt_dir" 2>/dev/null || :
+  printf '%s' "${attempt_dir##*/}"
+}
+# Keep the outer signal and status authoritative. Report a completed tool
+# row only when this invocation and its admitted compiler own the summary.
+bootstrap_stage2_timeout_context() {
+  [ -n "${stage2_tests_attempt_id:-}" ] && [ -n "${stage2_tests_sha:-}" ] &&
+    [ -f "${stage2_tests_summary:-}" ] && [ ! -L "$stage2_tests_summary" ] || return 0
+  perl -e '
+    use strict;
+    my ($attempt, $sha, $path) = @ARGV;
+    open my $summary, "<", $path or exit;
+    my %header;
+    while (<$summary>) {
+      last unless s/\r?\n\z//;  # An interrupted append is not a complete row.
+      if (/\A(schema|phase|stage2_attempt_id|actual_compiler_sha256|compiler_hash_status)=(.*)\z/) {
+        exit if exists $header{$1};
+        $header{$1} = $2;
+      }
+      next unless /\Atask=compiler_cli_build\|/;
+      last unless $header{schema} eq "bootstrap-phase-verification-v1" &&
+        $header{phase} eq "stage2" && $header{stage2_attempt_id} eq $attempt &&
+        $header{actual_compiler_sha256} eq $sha && $header{compiler_hash_status} eq "PASS";
+      # Match the executable row emitted by run_matrix_task, including its
+      # terminal fields. Paths can contain "=" and are never printed.
+      if (/\Atask=compiler_cli_build\|result=TIMEOUT\|status=124\|elapsed_seconds=([0-9]{1,10})
+           \|max_rss_kib=(?:[0-9]+|unknown)\|log=[^|]+\|artifact=[^|]+
+           \|artifact_status=producer-failed\|artifact_sha256=-\|sanity_status=not-reviewed
+           \|behavior_qualified=0\|stage4_snapshot_before=not-applicable\|stage4_snapshot_after=not-applicable
+           \|executed=not-applicable\|passed=not-applicable\|failed=not-applicable\|skipped=not-applicable\z/x) {
+        print " prior_task=compiler_cli_build prior_result=TIMEOUT prior_status=124 prior_elapsed_seconds=$1";
+      }
+      last;
+    }
+  ' "$stage2_tests_attempt_id" "$stage2_tests_sha" "$stage2_tests_summary" 2>/dev/null || :
+}
 bootstrap_cleanup() {
   bootstrap_status=${1:-$?}
   trap - EXIT HUP INT QUIT TERM
   set +e
   if [ "${bootstrap_verdict_written}" -eq 0 ]; then
-    bootstrap_verdict "ABORTED: stage=${bootstrap_last_milestone} exit=${bootstrap_status} signal=${bootstrap_abnormal_signal:-none} reason=${bootstrap_abort_reason:-${bootstrap_last_milestone}}"
+    bootstrap_prior_context=
+    if [ "${bootstrap_last_milestone}" = stage2-compiler-tests ]; then
+      bootstrap_prior_context=$(bootstrap_stage2_timeout_context)
+    fi
+    bootstrap_verdict "ABORTED: stage=${bootstrap_last_milestone} exit=${bootstrap_status} signal=${bootstrap_abnormal_signal:-none} reason=${bootstrap_abort_reason:-${bootstrap_last_milestone}}${bootstrap_prior_context}"
   fi
   resume_stage4_release_continuation_lock
   if [ "${bootstrap_deploy_tx_active:-0}" -eq 1 ]; then
@@ -6448,7 +6494,12 @@ ${BOOTSTRAP_STAGE3_HOSTED_RUNTIME_RELATIVE_PATH}
     # the workers the host budget holds at the per-worker floor (it never
     # raises it, and never caps below the floor instead of reducing).
     stage2_tests_build_threads=${BOOTSTRAP_VERIFY_BUILD_THREADS:-}
-    if [ -z "${stage2_tests_build_threads}" ]; then
+    # phase2.shs already fitted the low-cap lane to one worker. Recover the
+    # ordinary host request for deadline accounting only. Keep the fit for
+    # admission, pricing and execution, including the explicit-cap path.
+    stage2_serial_request=
+    if [ -z "${stage2_tests_build_threads}" ] ||
+       [ "${SIMPLE_PHASE2_SERIAL_VERIFY_DEFAULT:-0}:${stage2_tests_build_threads}" = 1:1 ]; then
       if [ -n "${stage2_tests_free_kib}" ]; then
         # free_GB / 3, per the measured ~2.4-2.7 GB/worker above (3 GB divisor
         # leaves headroom rather than assuming the tightest measured figure).
@@ -6465,10 +6516,15 @@ ${BOOTSTRAP_STAGE3_HOSTED_RUNTIME_RELATIVE_PATH}
       # Hard ceiling regardless of how much memory is free -- this is a
       # native-build worker count, not a job-scheduling optimization target.
       [ "${stage2_tests_build_threads}" -le 8 ] || stage2_tests_build_threads=8
+      if [ "${SIMPLE_PHASE2_SERIAL_VERIFY_DEFAULT:-0}:${BOOTSTRAP_VERIFY_BUILD_THREADS:-}" = 1:1 ]; then
+        stage2_serial_request=${stage2_tests_build_threads}
+        stage2_tests_build_threads=1
+      fi
     fi
     echo "Stage 2: compiler tests (phase verification matrix, strategy=${stage2_tests_strategy}, profile=${stage2_tests_profile}, timeout=${stage2_tests_timeout_seconds}s before worker-fit scaling, build-threads=${stage2_tests_build_threads}, test-workers=${stage2_tests_workers})"
     # Without a milestone the progress watcher reads this multi-minute step as a
     # hang between Stage 2 and Stage 3.
+    stage2_tests_attempt_id=$(bootstrap_stage2_attempt_id "$stage2_tests_root")
     bootstrap_progress_mark stage2-compiler-tests \
       "$(absolute_path "${stage2_tests_log}")"
     stage2_tests_status=0
@@ -6564,6 +6620,10 @@ ${BOOTSTRAP_STAGE3_HOSTED_RUNTIME_RELATIVE_PATH}
         echo "error: ${bootstrap_tree_rss_refusal}" >&2
         exit 125
       }
+      if [ -n "${stage2_serial_request}" ]; then
+        bootstrap_tree_rss_plan_timeout_scale=$(bootstrap_tree_rss_timeout_scale "${stage2_serial_request}" "${BOOTSTRAP_VERIFY_BUILD_THREADS}")
+        bootstrap_tree_rss_plan_summary="${bootstrap_tree_rss_plan_summary}; Phase 2 serial default fitted ${stage2_serial_request} to ${BOOTSTRAP_VERIFY_BUILD_THREADS} workers"
+      fi
       # The time budgets above were calibrated for the requested worker count;
       # when the plan fits fewer workers, scale the native internal, row and
       # campaign (verifier default 7200 s) budgets by ceil(requested/fitted),
@@ -6587,6 +6647,7 @@ ${BOOTSTRAP_STAGE3_HOSTED_RUNTIME_RELATIVE_PATH}
         --strategy="${stage2_tests_strategy}" \
         --profile="${stage2_tests_profile}" \
         --hash-policy=canonical \
+        --stage2-attempt-id="${stage2_tests_attempt_id}" \
         --work-root="${stage2_tests_work}" \
         --cache-root="${stage2_tests_root}/cache" \
         --source-root="${repo_root}" \

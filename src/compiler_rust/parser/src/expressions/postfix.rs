@@ -1033,41 +1033,161 @@ impl<'a> Parser<'a> {
         })
     }
 
-    // TODO: (gpu) accept `stream:` and `shared:` slots -- `k<<<grid: g, block: b, stream: s,
-    // shared: n>>>(args)`. The runtime already supports both via rt_cuda_launch_kernel_ex,
-    // and std.io `cuda_launch_on` is the interim spelling. Deferred because the pure-Simple
-    // AST variant KernelLaunch(Expr, Expr, Expr, [CallArg]) is positional and every
-    // construction/match site ripples. See
-    // doc/08_tracking/bug/kernel_launch_grammar_no_stream_slot_2026-08-25.md
-    /// Parse CUDA kernel launch: kernel<<<grid: expr, block: expr>>>(args)
+    /// Parse CUDA kernel launch:
+    ///   kernel<<<grid: expr, block: expr[, stream: expr][, shared: expr]>>>(args)
+    ///   kernel<<<grid_expr, block_expr[, shared_expr[, stream_expr]]>>>(args)
     /// The `<<<` token has already been seen as the current token.
     fn parse_kernel_launch(&mut self, kernel: Expr) -> Result<Expr, ParseError> {
+        let launch_span = self.current.span;
         self.expect(&TokenKind::TripleLt)?; // consume <<<
 
-        // Parse grid expression: "grid:" expr
-        // Accept both named (grid: expr) and positional (expr, expr) forms
-        // Note: "grid" is a keyword (TokenKind::Grid), not an identifier
-        let grid = if self.check(&TokenKind::Grid) {
-            self.advance(); // consume "grid"
-            self.expect(&TokenKind::Colon)?;
-            self.parse_expression()?
-        } else {
-            self.parse_expression()?
-        };
+        let mut grid: Option<Expr> = None;
+        let mut block: Option<Expr> = None;
+        let mut stream: Option<Expr> = None;
+        let mut shared: Option<Expr> = None;
+        let mut positional_idx: usize = 0;
+        let mut saw_named = false;
 
-        self.expect(&TokenKind::Comma)?;
+        while self.check(&TokenKind::Newline)
+            || self.check(&TokenKind::Indent)
+            || self.check(&TokenKind::Dedent)
+        {
+            self.advance();
+        }
 
-        // Parse block expression: "block:" expr
-        // "block" is a regular identifier (not a keyword)
-        let block = if matches!(&self.current.kind, TokenKind::Identifier { name, .. } if name == "block") {
-            self.advance(); // consume "block"
-            self.expect(&TokenKind::Colon)?;
-            self.parse_expression()?
-        } else {
-            self.parse_expression()?
-        };
+        if self.check(&TokenKind::TripleGt) {
+            return Err(ParseError::syntax_error_with_span(
+                "kernel launch requires 'grid' and 'block' configuration slots",
+                self.current.span,
+            ));
+        }
+
+        while !self.check(&TokenKind::TripleGt) && !self.check(&TokenKind::Eof) {
+            while self.check(&TokenKind::Newline)
+                || self.check(&TokenKind::Indent)
+                || self.check(&TokenKind::Dedent)
+            {
+                self.advance();
+            }
+            if self.check(&TokenKind::TripleGt) {
+                break;
+            }
+
+            let slot_span = self.current.span;
+            let maybe_label: Option<String> = if self.peek_is(&TokenKind::Colon) {
+                match &self.current.kind {
+                    TokenKind::Identifier { name, .. } => Some(name.clone()),
+                    TokenKind::Grid => Some("grid".to_string()),
+                    TokenKind::Shared => Some("shared".to_string()),
+                    other => other.keyword_name().map(|s| s.to_string()),
+                }
+            } else {
+                None
+            };
+
+            if let Some(label) = maybe_label {
+                saw_named = true;
+                self.advance(); // consume slot label
+                self.expect(&TokenKind::Colon)?;
+                let value = self.parse_expression()?;
+                match label.as_str() {
+                    "grid" => {
+                        if grid.is_some() {
+                            return Err(ParseError::syntax_error_with_span(
+                                "duplicate kernel launch slot 'grid'",
+                                slot_span,
+                            ));
+                        }
+                        grid = Some(value);
+                    }
+                    "block" => {
+                        if block.is_some() {
+                            return Err(ParseError::syntax_error_with_span(
+                                "duplicate kernel launch slot 'block'",
+                                slot_span,
+                            ));
+                        }
+                        block = Some(value);
+                    }
+                    "stream" => {
+                        if stream.is_some() {
+                            return Err(ParseError::syntax_error_with_span(
+                                "duplicate kernel launch slot 'stream'",
+                                slot_span,
+                            ));
+                        }
+                        stream = Some(value);
+                    }
+                    "shared" => {
+                        if shared.is_some() {
+                            return Err(ParseError::syntax_error_with_span(
+                                "duplicate kernel launch slot 'shared'",
+                                slot_span,
+                            ));
+                        }
+                        shared = Some(value);
+                    }
+                    other => {
+                        return Err(ParseError::syntax_error_with_span(
+                            format!(
+                                "unknown kernel launch slot '{}'; expected 'grid', 'block', 'stream', or 'shared'",
+                                other
+                            ),
+                            slot_span,
+                        ));
+                    }
+                }
+            } else {
+                if saw_named {
+                    return Err(ParseError::syntax_error_with_span(
+                        "positional kernel launch slot cannot follow a named slot",
+                        slot_span,
+                    ));
+                }
+                let value = self.parse_expression()?;
+                match positional_idx {
+                    0 => grid = Some(value),
+                    1 => block = Some(value),
+                    2 => shared = Some(value),
+                    3 => stream = Some(value),
+                    _ => {
+                        return Err(ParseError::syntax_error_with_span(
+                            "too many kernel launch slots; expected at most 4 (grid, block, shared, stream)",
+                            slot_span,
+                        ));
+                    }
+                }
+                positional_idx += 1;
+            }
+
+            while self.check(&TokenKind::Newline)
+                || self.check(&TokenKind::Indent)
+                || self.check(&TokenKind::Dedent)
+            {
+                self.advance();
+            }
+
+            if self.check(&TokenKind::Comma) {
+                self.advance();
+            } else {
+                break;
+            }
+        }
 
         self.expect(&TokenKind::TripleGt)?; // consume >>>
+
+        let Some(grid) = grid else {
+            return Err(ParseError::syntax_error_with_span(
+                "kernel launch is missing required 'grid' slot",
+                launch_span,
+            ));
+        };
+        let Some(block) = block else {
+            return Err(ParseError::syntax_error_with_span(
+                "kernel launch is missing required 'block' slot",
+                launch_span,
+            ));
+        };
 
         // Parse the call arguments: (args)
         let args = self.parse_arguments()?;
@@ -1076,6 +1196,8 @@ impl<'a> Parser<'a> {
             kernel: Box::new(kernel),
             grid: Box::new(grid),
             block: Box::new(block),
+            stream: stream.map(Box::new),
+            shared: shared.map(Box::new),
             args,
         })
     }
@@ -1652,6 +1774,140 @@ mod generic_inst_tests {
                     args: vec![Type::Simple("f64".to_string())],
                 }],
             }
+        );
+    }
+}
+
+#[cfg(test)]
+mod kernel_launch_slot_tests {
+    use crate::ast::{Expr, Node};
+    use crate::Parser;
+
+    fn parse_launch_expr(source: &str) -> Result<Expr, String> {
+        let mut parser = Parser::new(source);
+        let module = parser.parse().map_err(|e| format!("{e}"))?;
+        let Node::Function(main_fn) = &module.items[0] else {
+            return Err("expected main function".to_string());
+        };
+        match &main_fn.body.statements[0] {
+            Node::Expression(e) => Ok(e.clone()),
+            Node::Let(l) => l.value.clone().ok_or_else(|| "expected let value".to_string()),
+            other => Err(format!("unexpected statement: {other:?}")),
+        }
+    }
+
+    #[test]
+    fn parses_existing_two_slot_labelled_and_positional_launches() {
+        let expr = parse_launch_expr(
+            "fn main():\n    scale_kernel<<<grid: (4, 1, 1), block: (64, 1, 1)>>>(data_dev, 2, n)\n",
+        )
+        .expect("2-slot labelled launch should parse");
+        let Expr::KernelLaunch {
+            kernel,
+            stream,
+            shared,
+            args,
+            ..
+        } = expr
+        else {
+            panic!("expected KernelLaunch, got {expr:?}");
+        };
+        assert_eq!(*kernel, Expr::Identifier("scale_kernel".to_string()));
+        assert!(stream.is_none());
+        assert!(shared.is_none());
+        assert_eq!(args.len(), 3);
+
+        let pos = parse_launch_expr("fn main():\n    k<<<16, 256>>>(x)\n")
+            .expect("2-slot positional launch should parse");
+        let Expr::KernelLaunch {
+            grid,
+            block,
+            stream,
+            shared,
+            args,
+            ..
+        } = pos
+        else {
+            panic!("expected KernelLaunch");
+        };
+        assert_eq!(*grid, Expr::Integer(16));
+        assert_eq!(*block, Expr::Integer(256));
+        assert!(stream.is_none());
+        assert!(shared.is_none());
+        assert_eq!(args.len(), 1);
+    }
+
+    #[test]
+    fn parses_stream_only_shared_only_and_both_named_slots() {
+        let stream_only = parse_launch_expr(
+            "fn main():\n    scale_kernel<<<grid: (grid_size, 1, 1), block: (block_size, 1, 1), stream: s>>>(data_dev, scale, n)\n",
+        )
+        .expect("stream-only launch should parse");
+        let Expr::KernelLaunch { stream, shared, .. } = stream_only else {
+            panic!("expected KernelLaunch");
+        };
+        assert_eq!(stream.as_deref(), Some(&Expr::Identifier("s".to_string())));
+        assert!(shared.is_none());
+
+        let shared_only = parse_launch_expr(
+            "fn main():\n    reduce_kernel<<<grid: 8, block: 128, shared: 1024>>>(buf)\n",
+        )
+        .expect("shared-only launch should parse");
+        let Expr::KernelLaunch { stream, shared, .. } = shared_only else {
+            panic!("expected KernelLaunch");
+        };
+        assert!(stream.is_none());
+        assert_eq!(shared.as_deref(), Some(&Expr::Integer(1024)));
+
+        let both = parse_launch_expr(
+            "fn main():\n    reduce_kernel<<<shared: 512, block: 64, stream: st, grid: 4>>>(a, b)\n",
+        )
+        .expect("order-independent 4-slot launch should parse");
+        let Expr::KernelLaunch {
+            grid,
+            block,
+            stream,
+            shared,
+            args,
+            ..
+        } = both
+        else {
+            panic!("expected KernelLaunch");
+        };
+        assert_eq!(*grid, Expr::Integer(4));
+        assert_eq!(*block, Expr::Integer(64));
+        assert_eq!(stream.as_deref(), Some(&Expr::Identifier("st".to_string())));
+        assert_eq!(shared.as_deref(), Some(&Expr::Integer(512)));
+        assert_eq!(args.len(), 2);
+    }
+
+    #[test]
+    fn rejects_unknown_and_duplicate_kernel_launch_slots() {
+        let unknown_err = parse_launch_expr(
+            "fn main():\n    k<<<grid: 1, block: 32, device: 0>>>(x)\n",
+        )
+        .expect_err("unknown slot must fail");
+        assert!(
+            unknown_err.contains("unknown kernel launch slot 'device'"),
+            "unexpected error: {unknown_err}"
+        );
+
+        let dup_stream = parse_launch_expr(
+            "fn main():\n    k<<<grid: 1, block: 32, stream: s1, stream: s2>>>(x)\n",
+        )
+        .expect_err("duplicate stream slot must fail");
+        assert!(
+            dup_stream.contains("duplicate kernel launch slot 'stream'"),
+            "unexpected error: {dup_stream}"
+        );
+
+        let dup_shared = parse_launch_expr(
+            "fn main():\n    k<<<grid: 1, block: 32, shared: 64, shared: 128>>>(x)\n",
+        )
+        .expect_err("duplicate shared slot must fail");
+        assert!(
+            dup_shared.contains("duplicate kernel launch slot 'shared'"),
+            "unexpected error: {dup_shared}"
         );
     }
 }

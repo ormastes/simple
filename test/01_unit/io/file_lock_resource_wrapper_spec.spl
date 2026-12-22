@@ -1,5 +1,3 @@
-# @tag:in-development
-# rt_file_lock/rt_file_unlock externs unimplemented in interpreter ABI (spec also updated FileLock -> SffiFileLock)
 # Purpose and audience: executable specification evidence for the owning engineering team.
 # @req REQ-SSPEC-UNIT
 # research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
@@ -41,7 +39,8 @@ use std.spec.step
 use std.spec
 use std.spec.step
 use std.nogc_sync_mut.sffi.io.{SffiFileLock, file_lock_acquire}
-use std.io.{file_lock, file_unlock}
+use std.io.{file_lock, file_unlock, file_exists, file_delete, dir_create}
+use std.io_runtime.{getpid}
 
 
 describe "FileLock resource wrapper":
@@ -81,18 +80,55 @@ describe "FileLock consuming close with double-close guard":
     # The guard's actual behavior -- `if self.handle != -1: unlock();
     # handle = -1` -- is proven safely below using the invalid sentinel
     # (-1), which the guard skips before ever reaching the extern call.
-    # Testing double-close on a genuinely-acquired lock needs a real
-    # `file_lock_acquire()` round trip against a real file and is left as a
-    # follow-up, same bug doc as above (filed to cover both wrappers).
+    # Live-handle double-close coverage below exercises a genuinely-acquired
+    # lock via `file_lock_acquire()` against a scratch file under `build/tmp/`.
+    # `file_lock_acquire()` intentionally returns a non-optional sentinel
+    # `SffiFileLock` rather than `SffiFileLock?` so `me fn close()` mutation
+    # always persists across runtime paths.
     it "close on invalid sentinel is safe":
         # @req REQ-SSPEC-UNIT
         step("close on invalid sentinel is safe")
-        val lock = SffiFileLock(handle: -1)
+        var lock = SffiFileLock(handle: -1)
         lock.close()
         assert_equal(lock.handle, -1)
         # No exception should occur
         lock.close()
         assert_equal(lock.handle, -1)
+
+    it "file_lock_acquire returns invalid sentinel on missing parent directory":
+        # @req REQ-SSPEC-UNIT
+        step("file_lock_acquire returns invalid sentinel on missing parent directory")
+        var lock = file_lock_acquire("build/tmp/nonexistent_dir_for_file_lock_spec/missing.lock", 0)
+        assert_false(lock.is_valid())
+        assert_equal(lock.handle, -1)
+        lock.close()
+        assert_equal(lock.handle, -1)
+
+    it "double-close on a live handle is a defined no-op":
+        # @req REQ-SSPEC-UNIT
+        step("double-close on a live handle is a defined no-op")
+        val dir = "build/tmp/file_lock_resource_wrapper/{getpid()}"
+        dir_create(dir, recursive: true)
+        val lock_path = "{dir}/live.lock"
+        if file_exists(lock_path):
+            file_delete(lock_path)
+        var lock = file_lock_acquire(lock_path, 1)
+        assert_true(lock.is_valid())
+        assert_true(lock.handle >= 0)
+        lock.close()
+        assert_equal(lock.handle, -1)
+        assert_false(lock.is_valid())
+        # Second close must not crash and must stay invalidated.
+        lock.close()
+        assert_equal(lock.handle, -1)
+        assert_false(lock.is_valid())
+        # Lock must be cleanly re-acquirable after close.
+        var reacquired = file_lock_acquire(lock_path, 1)
+        assert_true(reacquired.is_valid())
+        reacquired.close()
+        assert_equal(reacquired.handle, -1)
+        if file_exists(lock_path):
+            file_delete(lock_path)
 
 describe "Deprecated file_lock/file_unlock compatibility":
     it "file_lock (deprecated) still exists and is callable":

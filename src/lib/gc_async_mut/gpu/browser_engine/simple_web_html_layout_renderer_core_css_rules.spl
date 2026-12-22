@@ -264,26 +264,34 @@ fn _css_collect_scoped_custom_props(css: text, existing: text) -> text:
     var entries: [text] = []
     var pos: i64 = 0
     var guard = 0
+    var cached_brace: i64 = -2
+    var cached_close: i64 = -2
     val css_len = css.byte_len()
     while pos < css_len and guard <= css_len:  # cpu-lane-loop-ok: walks `--name:` declarations located by native find_from; pos advances every iteration, so the sheet's byte length bounds it; once per style invalidation
         guard = guard + 1
         val dd = find_from(css, "--", pos)
         if dd < 0:
             break
-        val brace = find_from(css, "{", dd)
+        # Fast-skip `--name` references inside `var(--name)` without
+        # searching for `{`, `:`, `;`, or `}` on every reference site.
+        if dd >= 4 and css.substring(dd - 4, dd) == "var(":
+            pos = dd + 2
+            continue
+        if cached_brace != -1 and cached_brace < dd:
+            cached_brace = find_from(css, "{", dd)
+        val brace = cached_brace
         val colon = find_from(css, ":", dd)
         if colon < 0:
             break
         # Only a declaration inside a block counts: if the next "{" comes
         # before the next ":", this "--" sits in a selector, not a body.
         if brace >= 0 and brace < colon:
-            pos = dd + 2
+            pos = brace + 1
             continue
         val semi = find_from(css, ";", colon)
-        if semi >= 0 and semi < colon:
-            pos = dd + 2
-            continue
-        val close = find_from(css, "}", colon)
+        if cached_close != -1 and cached_close < colon:
+            cached_close = find_from(css, "}", colon)
+        val close = cached_close
         var val_end = semi
         if val_end < 0 or (close >= 0 and close < val_end):
             val_end = close
@@ -391,16 +399,8 @@ fn _css_resolve_vars(
         val valid_var_name = (
             prop_name.byte_len() > 2 and prop_name_sw_portable
         )
-        # CSS declarations are last-wins. Search backwards so a matching
-        # :root variant (or a later base declaration) overrides an earlier
-        # custom property instead of being silently ignored.
-        var prop_idx = -1
-        var prop_scan = state.prop_count - 1
-        while prop_scan >= 0:  # cpu-lane-loop-ok: backward last-wins lookup of one custom-property name in the :root property table (one slot per pool line); searched backwards on purpose so a later :root variant overrides an earlier declaration
-            if state.prop_names[prop_scan] == prop_name:
-                prop_idx = prop_scan
-                break
-            prop_scan = prop_scan - 1
+        # CSS declarations are last-wins; prop_index keeps the last slot per name.
+        val prop_idx: i32 = state.prop_index[prop_name] ?? -1
         val prefix = css.substring(scan, open)
         chunks.push(prefix)
         var replacement = CssVarResolution.Invalid
@@ -417,16 +417,9 @@ fn _css_resolve_vars(
             if cycle:
                 replacement = CssVarResolution.Cycle
             else:
-                var memo_index = -1
-                var memo_scan = 0
-                while memo_scan < state.memo_count:  # cpu-lane-loop-ok: linear probe of the <=200-entry var() resolution memo table for one property name; the memo itself exists to stop repeated recursive re-resolution
-                    if state.memo_names[memo_scan] == prop_name:
-                        memo_index = memo_scan
-                        break
-                    memo_scan = memo_scan + 1
-                if memo_index >= 0:
+                if state.memo_dict.has(prop_name):
                     replacement = CssVarResolution.Resolved(
-                        value: state.memo_values[memo_index]
+                        value: state.memo_dict[prop_name]
                     )
                 else:
                     if active_count >= state.active_names.len():
@@ -439,6 +432,7 @@ fn _css_resolve_vars(
                     )
                     match replacement:
                         CssVarResolution.Resolved(resolved_value):
+                            state.memo_dict[prop_name] = resolved_value
                             if state.memo_count < state.memo_names.len():
                                 state.memo_names[state.memo_count] = prop_name
                                 state.memo_values[state.memo_count] = (
@@ -1218,11 +1212,12 @@ fn _extract_css_vw_with_rule_limit(
         _css_extract_cache_misses_count = _css_extract_cache_misses_count + 1
     val _ppc_t1 = if _ppc_on: time_now_micros() else: 0
     # First pass: collect CSS custom properties from all :root blocks
-    var custom_prop_parts: [text] = [""; 100]
-    var custom_prop_count = 0
+    # and retain stripped <style> contents so pass 2 never re-scans or re-strips.
+    var custom_prop_parts: [text] = []
+    var stripped_styles: [text] = []
     var pre_pos = 0
     var pre_guard = 0
-    while pre_guard < 100:  # cpu-lane-loop-ok: walks the `<style>` blocks of the document for the custom-property pre-pass, capped at 100 blocks; once per style invalidation
+    while pre_guard < 1000:  # cpu-lane-loop-ok: walks the `<style>` blocks of the document once (capped at 1000 blocks)
         pre_guard = pre_guard + 1
         val pre_sp = find_from(html, "<style", pre_pos)
         if pre_sp < 0:
@@ -1234,19 +1229,20 @@ fn _extract_css_vw_with_rule_limit(
         if pre_close < 0:
             break
         val pre_css = _css_strip_comments(html.substring(pre_open + 1, pre_close))
-        val collected_props = _css_collect_custom_props_vw(pre_css, root_attrs, viewport_w, viewport_h)
-        val scoped_props = _css_collect_scoped_custom_props(
-            pre_css, collected_props
-        )
-        if collected_props.len() == 0 and _web_style_trace_enabled():
-            print "[web-style-producer] css-props-stage1 block={pre_guard} pre_css_len={pre_css.len()} collected_len=0"
-        if collected_props.len() > 0 and custom_prop_count < custom_prop_parts.len():
-            custom_prop_parts[custom_prop_count] = collected_props
-            custom_prop_count = custom_prop_count + 1
-        if scoped_props.len() > 0 and custom_prop_count < custom_prop_parts.len():
-            custom_prop_parts[custom_prop_count] = scoped_props
-            custom_prop_count = custom_prop_count + 1
+        stripped_styles.push(pre_css)
+        if pre_guard <= 100:
+            val collected_props = _css_collect_custom_props_vw(pre_css, root_attrs, viewport_w, viewport_h)
+            val scoped_props = _css_collect_scoped_custom_props(
+                pre_css, collected_props
+            )
+            if collected_props.len() == 0 and _web_style_trace_enabled():
+                print "[web-style-producer] css-props-stage1 block={pre_guard} pre_css_len={pre_css.len()} collected_len=0"
+            if collected_props.len() > 0:
+                custom_prop_parts.push(collected_props)
+            if scoped_props.len() > 0:
+                custom_prop_parts.push(scoped_props)
         pre_pos = pre_close + 1
+    val custom_prop_count = custom_prop_parts.len()
     val root_inline_props = _css_collect_root_inline_custom_props(root_attrs)
     val base_custom_props = if custom_prop_count == 0: "" else: custom_prop_parts.join("")
     val custom_props = base_custom_props + root_inline_props
@@ -1258,21 +1254,12 @@ fn _extract_css_vw_with_rule_limit(
     var group_specificities: [[i32]] = []
     var decls: [text] = []
     var important_decls: [text] = []
-    var pos = 0
     var guard = 0
     var total_candidates = 0
-    while guard < 1000 and group_parts.len() < rule_limit:  # cpu-lane-loop-ok: walks the `<style>` blocks of the document for rule extraction, capped at 1000 blocks and by rule_limit; once per style invalidation
+    val style_count = stripped_styles.len()
+    while guard < style_count and group_parts.len() < rule_limit:  # cpu-lane-loop-ok: walks the cached stripped `<style>` blocks of the document, capped by rule_limit; once per style invalidation
+        val css_raw = stripped_styles[guard]
         guard = guard + 1
-        val sp = find_from(html, "<style", pos)
-        if sp < 0:
-            break
-        val open = find_from(html, ">", sp)
-        if open < 0:
-            break
-        val close = find_from(html, "</style", open)
-        if close < 0:
-            break
-        val css_raw = _css_strip_comments(html.substring(open + 1, close))
         val _ppc_tv = if _ppc_on: time_now_micros() else: 0
         val css_var_state = CssVarResolutionState.new(custom_props)
         var css = css_raw
@@ -1379,7 +1366,6 @@ fn _extract_css_vw_with_rule_limit(
             gi = gi + 1
         if _ppc_on:
             _ppc_append = _ppc_append + (time_now_micros() - _ppc_ta)
-        pos = close + 1
     if _ppc_on:
         print "[web-phase] css_sub ppc_tmpl_us={_ppc_tmpl} ppc_props_us={_ppc_props}" +
             " ppc_var_us={_ppc_var} ppc_scan_us={_ppc_scan}" +

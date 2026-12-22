@@ -286,11 +286,19 @@ pub(crate) fn walk_ast_nodes(nodes: &[simple_parser::ast::Node], visitor: &mut i
                 kernel,
                 grid,
                 block,
+                stream,
+                shared,
                 args,
             } => {
                 visit_expr(kernel, visitor);
                 visit_expr(grid, visitor);
                 visit_expr(block, visitor);
+                if let Some(s) = stream {
+                    visit_expr(s, visitor);
+                }
+                if let Some(sh) = shared {
+                    visit_expr(sh, visitor);
+                }
                 for arg in args {
                     visit_expr(&arg.value, visitor);
                 }

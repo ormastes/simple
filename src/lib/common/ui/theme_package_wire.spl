@@ -7,6 +7,7 @@
 
 use common.ui.theme_render_snapshot.{ThemeShadowLayer, ThemeMaterialSemantics, ThemeRenderSnapshot, theme_material_sha256}
 use std.common.base_encoding.utilities.{validated_utf8_bytes_to_text_linear}
+use std.common.text_bytes.{bytes_to_text}
 use common.string_builder.{StringBuilder}
 
 pub val THEME_RENDER_SNAPSHOT_WIRE_V1_MAGIC: text = "theme-render-snapshot-wire-v1"
@@ -60,12 +61,18 @@ fn _theme_wire_hex_byte_value(code: i64) -> i64:
         return code - 97 + 10
     -1
 
+val _THEME_WIRE_HEX_LUT: [u8] = [
+    48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
+    56u8, 57u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8
+]
+
 fn _theme_wire_text_to_bytes(value: text) -> [u8]:
-    val length = value.byte_len()
+    val raw = value.bytes()
+    val length = raw.len()
     var result: [u8] = [0u8; length]
     var i: i64 = 0
     while i < length:
-        result[i] = (value.byte_at(i) & 0xFF).to_u8()
+        result[i] = (raw[i] & 0xFF).to_u8()
         i = i + 1
     result
 
@@ -73,18 +80,28 @@ fn _theme_wire_hex_encode(value: text) -> Result<text, text>:
     val byte_len = value.byte_len()
     if byte_len > THEME_RENDER_SNAPSHOT_WIRE_V1_MAX_TEXT_BYTES:
         return Err("theme wire: text field exceeds byte limit")
-    val bytes = _theme_wire_text_to_bytes(value)
-    val restored = validated_utf8_bytes_to_text_linear(bytes)?
-    if restored != value or not _theme_wire_bytes_equal(_theme_wire_text_to_bytes(restored), bytes):
+    val raw = value.bytes()
+    val n = raw.len()
+    if n != byte_len:
         return Err("theme wire: text is not canonical UTF-8")
-    var hex_bytes: [u8] = [0u8; bytes.len() * 2]
-    var out_i = 0
-    for byte in bytes:
-        val value_i64 = byte.to_i64()
-        hex_bytes[out_i] = _theme_wire_hex_nibble_byte((value_i64 >> 4) & 15)
-        hex_bytes[out_i + 1] = _theme_wire_hex_nibble_byte(value_i64 & 15)
+    var hex_bytes: [u8] = [0u8; n * 2]
+    var has_non_ascii = false
+    var i: i64 = 0
+    var out_i: i64 = 0
+    while i < n:
+        val value_i64 = raw[i] & 0xFF
+        if value_i64 >= 0x80:
+            has_non_ascii = true
+        hex_bytes[out_i] = _THEME_WIRE_HEX_LUT[(value_i64 >> 4) & 15]
+        hex_bytes[out_i + 1] = _THEME_WIRE_HEX_LUT[value_i64 & 15]
+        i = i + 1
         out_i = out_i + 2
-    validated_utf8_bytes_to_text_linear(hex_bytes)
+    if has_non_ascii:
+        val bytes = _theme_wire_text_to_bytes(value)
+        val restored = validated_utf8_bytes_to_text_linear(bytes)?
+        if restored != value or not _theme_wire_bytes_equal(_theme_wire_text_to_bytes(restored), bytes):
+            return Err("theme wire: text is not canonical UTF-8")
+    Ok(bytes_to_text(hex_bytes))
 
 fn _theme_wire_hex_decode(value: text) -> Result<text, text>:
     val hex_len = value.byte_len()
@@ -93,17 +110,30 @@ fn _theme_wire_hex_decode(value: text) -> Result<text, text>:
     val byte_count = hex_len / 2
     if byte_count > THEME_RENDER_SNAPSHOT_WIRE_V1_MAX_TEXT_BYTES:
         return Err("theme wire: decoded text field exceeds byte limit")
+    val raw = value.bytes()
+    if raw.len() != hex_len:
+        return Err("theme wire: hex field is malformed or noncanonical")
     var bytes: [u8] = [0u8; byte_count]
+    var has_non_ascii = false
     var i: i64 = 0
-    var byte_index = 0
+    var byte_index: i64 = 0
     while i < hex_len:
-        val high = _theme_wire_hex_byte_value(value.byte_at(i) as i64)
-        val low = _theme_wire_hex_byte_value(value.byte_at(i + 1) as i64)
+        val hb = raw[i]
+        val lb = raw[i + 1]
+        val high = if hb >= 48 and hb <= 57: hb - 48 elif hb >= 97 and hb <= 102: hb - 87 else: -1
+        val low = if lb >= 48 and lb <= 57: lb - 48 elif lb >= 97 and lb <= 102: lb - 87 else: -1
         if high < 0 or low < 0:
             return Err("theme wire: hex field is malformed or noncanonical")
+        if high >= 8:
+            has_non_ascii = true
         bytes[byte_index] = ((high << 4) | low).to_u8()
         byte_index = byte_index + 1
         i = i + 2
+    if not has_non_ascii:
+        val decoded_ascii = bytes_to_text(bytes)
+        if decoded_ascii.byte_len() != byte_count:
+            return Err("theme wire: UTF-8 conversion changed decoded bytes")
+        return Ok(decoded_ascii)
     val decoded = match validated_utf8_bytes_to_text_linear(bytes):
         Err(error): return Err("theme wire: hex field does not decode to UTF-8: {error}")
         Ok(text_value): text_value
@@ -115,9 +145,12 @@ fn _theme_wire_hash_valid(value: text) -> bool:
     val n = value.byte_len()
     if n != 64:
         return false
+    val raw = value.bytes()
+    if raw.len() != n:
+        return false
     var i: i64 = 0
     while i < n:
-        if _theme_wire_hex_byte_value(value.byte_at(i) as i64) < 0:
+        if _theme_wire_hex_byte_value(raw[i]) < 0:
             return false
         i = i + 1
     true
@@ -227,12 +260,12 @@ fn _theme_wire_check_envelope(wire: text, magic: text) -> Result<[text], text>:
     val blen = wire.byte_len()
     if blen == 0 or blen > THEME_RENDER_SNAPSHOT_WIRE_V1_MAX_BYTES:
         return Err("theme wire: wire size is invalid")
-    var bi: i64 = 0
-    while bi < blen:
-        val code = wire.byte_at(bi) as i64
+    val raw = wire.bytes()
+    if raw.len() != blen:
+        return Err("theme wire: wire must be printable ASCII plus line feeds")
+    for code in raw:
         if code > 127 or (code < 32 and code != 10):
             return Err("theme wire: wire must be printable ASCII plus line feeds")
-        bi = bi + 1
     if not wire.ends_with("\n"):
         return Err("theme wire: missing final newline")
     val lines = wire.split("\n")
@@ -366,7 +399,7 @@ pub fn theme_render_snapshot_wire_v1_decode(wire: text) -> Result<ThemeRenderSna
     var active_shadows: [ThemeShadowLayer] = []
     var shadow_index = 0
     while shadow_index < active_count:
-        active_shadows = active_shadows.push(_theme_wire_decode_shadow(lines, index, "active_shadow.{shadow_index}")?)
+        active_shadows.push(_theme_wire_decode_shadow(lines, index, "active_shadow.{shadow_index}")?)
         index = index + 6
         shadow_index = shadow_index + 1
     val inactive_count = _theme_wire_parse_count(_theme_wire_required(lines, index, "inactive_shadow_count")?)?
@@ -374,7 +407,7 @@ pub fn theme_render_snapshot_wire_v1_decode(wire: text) -> Result<ThemeRenderSna
     var inactive_shadows: [ThemeShadowLayer] = []
     shadow_index = 0
     while shadow_index < inactive_count:
-        inactive_shadows = inactive_shadows.push(_theme_wire_decode_shadow(lines, index, "inactive_shadow.{shadow_index}")?)
+        inactive_shadows.push(_theme_wire_decode_shadow(lines, index, "inactive_shadow.{shadow_index}")?)
         index = index + 6
         shadow_index = shadow_index + 1
     val font_family = _theme_wire_required_text(lines, index, "font_family")?
