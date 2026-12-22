@@ -21,8 +21,8 @@
 #
 # Closure: `use` / `export use` lines, followed textually. `std.a.b.c` resolves
 # to a/b/c.spl, a/b/c/__init__.spl or a/b/c/mod.spl under src/lib and each
-# src/lib/<family>, and the same with the last segment dropped (it may be a
-# symbol); `lib.x` is src/lib/x, `app.x` is src/app/x, `compiler.x` is x under
+# src/lib/<family>, or, when none of those exists, the same with the last
+# segment dropped (it may be a symbol); `lib.x` is src/lib/x, `app.x` is src/app/x, `compiler.x` is x under
 # src/compiler or one of its numbered layers, any other name is a
 # sibling of the importing file; every existing candidate is taken (over-approximation). An import
 # that resolves to nothing is an ERROR: the closure would be incomplete.
@@ -32,8 +32,18 @@
 # NOT covered: caches inside the C runtime, and state behind an extern handle.
 #
 # Usage:
-#   sh check-event-scope-module-state.shs --entry FILE [--entry FILE ...] [--build-log FILE] [--root DIR] [--reviewed FILE] [--list]
+#   sh check-event-scope-module-state.shs --entry FILE [--entry FILE ...] [--build-log FILE] [--root DIR] [--reviewed FILE] [--list | --list-files]
+#   sh check-event-scope-module-state.shs --registered [FILE]
 #   sh check-event-scope-module-state.shs --selftest
+#
+# --registered scans every entry of config/check/event_scope_entries.txt (or
+# FILE), textually, each against its own reviewed list:
+#   marker <module path>   a file with `fn main` that imports this module must
+#                          be listed below, or the scan FAILs (a new server
+#                          cannot skip the check by not registering)
+#   entry <file>           must PASS
+#   negative <file>        must FAIL (a kept example of the hole: proves the
+#                          scan still sees it)
 #
 # Verdict (last line of stdout):
 #   PASS — <f> file(s) in the closure of <e> entry(ies), <d> module-state declaration(s), <r> reviewed, 0 new   exit 0
@@ -51,22 +61,27 @@ imports_of() {
 }
 
 # $1 root, $2 dotted module path, remaining: base directories. stdout: every
-# existing file the path can name, also with its last segment dropped.
+# existing file the path can name; if there is none, the same with its last
+# segment dropped (it may be a symbol).
 try_module_paths() {
     _troot=$1
     _path=$(printf '%s' "$2" | tr . /)
     shift 2
     _parent=${_path%/*}
+    _found=0
     for _b in "$@"; do
         for _c in "$_path.spl" "$_path/__init__.spl" "$_path/mod.spl"; do
-            [ -f "$_troot/$_b/$_c" ] && echo "$_b/$_c"
+            [ -f "$_troot/$_b/$_c" ] && { echo "$_b/$_c"; _found=1; }
         done
-        if [ "$_parent" != "$_path" ]; then
+    done
+    # Only when the full path names no module is its last segment a symbol.
+    if [ "$_found" = 0 ] && [ "$_parent" != "$_path" ]; then
+        for _b in "$@"; do
             for _c in "$_parent.spl" "$_parent/__init__.spl" "$_parent/mod.spl"; do
                 [ -f "$_troot/$_b/$_c" ] && echo "$_b/$_c"
             done
-        fi
-    done
+        done
+    fi
     return 0
 }
 
@@ -208,6 +223,7 @@ scan() {
     _new=$(wc -l < "$_work/new" | tr -d ' ')
     _rev=$((_decls - _new))
     if [ "$_list" = 1 ]; then cat "$_work/decls"; fi
+    if [ "$_list" = 2 ]; then cat "$_work/files"; fi
     _head="$_files file(s) in the closure of $_n_entries entry(ies), $_decls module-state declaration(s), $_rev reviewed"
     if [ "$_new" -eq 0 ]; then
         rm -rf "$_work"
@@ -295,11 +311,73 @@ FIX
     _out=$(scan "$_t" "" 0 src/app/svc/broken.spl); _rc=$?
     [ "$_rc" -eq 2 ] || { echo "selftest 9 (entry missing from build log must ERROR): rc=$_rc $_out"; _fails=$((_fails + 1)); }
     BUILD_LOG=""
+    printf '%s\n' "marker std.sec.chain" "entry src/app/svc/main.spl" > "$_t/reg.txt"
+    _out=$(scan_registered "$_t" "$_t/reg.txt"); _rc=$?
+    [ "$_rc" -eq 1 ] || { echo "selftest 10 (registered entry with new state must FAIL): rc=$_rc $_out"; _fails=$((_fails + 1)); }
+    cp "$_t/reviewed.txt" "$_t/src/app/svc/main.module_state_reviewed.txt"
+    _out=$(scan_registered "$_t" "$_t/reg.txt"); _rc=$?
+    [ "$_rc" -eq 0 ] || { echo "selftest 11 (registered reviewed entry must PASS): rc=$_rc $_out"; _fails=$((_fails + 1)); }
+    printf '%s\n' "use std.sec.chain.{chain_append}" "fn main() -> i64:" "    0" > "$_t/src/app/svc/second.spl"
+    _out=$(scan_registered "$_t" "$_t/reg.txt"); _rc=$?
+    case "$_rc:$_out" in 1:*"unregistered"*"src/app/svc/second.spl"*) ;; *) echo "selftest 12 (unregistered marker importer must FAIL): rc=$_rc $_out"; _fails=$((_fails + 1)) ;; esac
+    printf '%s\n' "marker std.sec.chain" "entry src/app/svc/main.spl" "negative src/app/svc/second.spl" > "$_t/reg.txt"
+    _out=$(scan_registered "$_t" "$_t/reg.txt"); _rc=$?
+    [ "$_rc" -eq 0 ] || { echo "selftest 13 (negative entry that fails must PASS): rc=$_rc $_out"; _fails=$((_fails + 1)); }
+    printf '%s\n' "negative src/app/svc/main.spl" > "$_t/reg.txt"
+    _out=$(scan_registered "$_t" "$_t/reg.txt"); _rc=$?
+    [ "$_rc" -eq 1 ] || { echo "selftest 14 (negative entry that passes must FAIL): rc=$_rc $_out"; _fails=$((_fails + 1)); }
+    : > "$_t/reg.txt"
+    _out=$(scan_registered "$_t" "$_t/reg.txt"); _rc=$?
+    [ "$_rc" -eq 2 ] || { echo "selftest 15 (empty registry must ERROR): rc=$_rc $_out"; _fails=$((_fails + 1)); }
     rm -rf "$_t"
     return "$_fails"
 }
 
+# $1 root, $2 registry file. Prints the verdict, returns its exit code.
+scan_registered() {
+    _rroot=$1; _reg=$2
+    [ -f "$_reg" ] || { echo "ERROR — nothing was checked (registry not found: $_reg)"; return 2; }
+    _rw=$(mktemp -d) || { echo "ERROR — nothing was checked (mktemp failed)"; return 2; }
+    sed -E 's/[[:space:]]*#.*$//' "$_reg" | awk 'NF >= 2' > "$_rw/rows"
+    _checked=0; _bad=""; _err=""
+    while read -r _kind _what; do
+        case "$_kind" in
+            entry|negative)
+                _rev=""
+                [ -f "$_rroot/${_what%.spl}.module_state_reviewed.txt" ] && _rev="$_rroot/${_what%.spl}.module_state_reviewed.txt"
+                _out=$(scan "$_rroot" "$_rev" 0 "$_what" < /dev/null); _rc=$?
+                _checked=$((_checked + 1))
+                if [ "$_rc" -eq 2 ]; then _err="$_err $_what: $_out;"; continue; fi
+                if [ "$_kind" = entry ] && [ "$_rc" -ne 0 ]; then _bad="$_bad $_what: $_out;"; fi
+                if [ "$_kind" = negative ] && [ "$_rc" -ne 1 ]; then _bad="$_bad $_what: negative entry no longer fails;"; fi
+                ;;
+            marker) echo "$_what" >> "$_rw/markers" ;;
+            *) _err="$_err unknown registry line: $_kind $_what;" ;;
+        esac
+    done < "$_rw/rows"
+    # Unregistered programs that import a marker module.
+    _unreg=""
+    if [ -f "$_rw/markers" ]; then
+        while IFS= read -r _m; do
+            for _f in $(cd "$_rroot" && grep -rlE --include='*.spl' "^[[:space:]]*(export[[:space:]]+)?use[[:space:]]+$(printf '%s' "$_m" | sed 's/[.]/[.]/g')([.{ ]|\$)" src test examples 2>/dev/null); do
+                grep -qE '^fn main\(' "$_rroot/$_f" || continue
+                grep -qE "^(entry|negative)[[:space:]]+$_f\$" "$_rw/rows" || _unreg="$_unreg $_f"
+            done
+        done < "$_rw/markers"
+    fi
+    rm -rf "$_rw"
+    if [ -n "$_err" ]; then echo "ERROR — nothing was checked ($_err)"; return 2; fi
+    if [ "$_checked" -eq 0 ]; then echo "ERROR — nothing was checked (registry $_reg lists no entry)"; return 2; fi
+    if [ -n "$_bad" ] || [ -n "$_unreg" ]; then
+        echo "FAIL — $_checked registered entry(ies) checked;$_bad${_unreg:+ unregistered program(s) importing a marker module:$_unreg}"
+        return 1
+    fi
+    echo "PASS — $_checked registered entry(ies) checked, 0 with new module state, 0 unregistered"
+    return 0
+}
+
 ROOT=""
+REGISTERED=""
 BUILD_LOG=""
 REVIEWED=""
 LIST=0
@@ -311,7 +389,10 @@ while [ $# -gt 0 ]; do
         --reviewed) [ $# -ge 2 ] || { echo "ERROR — nothing was checked (--reviewed needs a value)"; exit 2; }; REVIEWED=$2; shift 2 ;;
         --entry) [ $# -ge 2 ] || { echo "ERROR — nothing was checked (--entry needs a value)"; exit 2; }; ENTRIES="$ENTRIES $2"; shift 2 ;;
         --build-log) [ $# -ge 2 ] || { echo "ERROR — nothing was checked (--build-log needs a value)"; exit 2; }; BUILD_LOG=$2; shift 2 ;;
+        --registered) REGISTERED=default; shift
+            case "${1:-}" in ""|--*) ;; *) REGISTERED=$1; shift ;; esac ;;
         --list) LIST=1; shift ;;
+        --list-files) LIST=2; shift ;;
         --selftest) SELFTEST_ONLY=1; shift ;;
         *) echo "ERROR — nothing was checked (unknown argument: $1)"; exit 2 ;;
     esac
@@ -324,12 +405,18 @@ if ! selftest; then
     exit 2
 fi
 if [ "$SELFTEST_ONLY" = 1 ]; then
-    echo "PASS — 9 selftest fixture(s) checked"
+    echo "PASS — 15 selftest fixture(s) checked"
     exit 0
 fi
 BUILD_LOG=$USER_BUILD_LOG
 if [ -z "$ROOT" ]; then
     ROOT=$(git rev-parse --show-toplevel 2>/dev/null) || { echo "ERROR — nothing was checked (not in a git checkout; pass --root)"; exit 2; }
+fi
+if [ -n "$REGISTERED" ]; then
+    [ "$REGISTERED" = default ] && REGISTERED="$ROOT/config/check/event_scope_entries.txt"
+    BUILD_LOG=""
+    scan_registered "$ROOT" "$REGISTERED"
+    exit $?
 fi
 # Default reviewed list: beside the (single) entry, so each service states its
 # own review; one service's reasons do not hold for another.
