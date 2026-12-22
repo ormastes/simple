@@ -97,8 +97,8 @@ Ubuntu 26.04, SimpleOS, public and commercial streams.
 | --- | --- | --- | --- | --- |
 | C1 | in progress | Opus agent | - | 0 examples executed |
 | C2 | in progress | Opus agent | - | 233/4,482 modules in 3,655 s |
-| M1 | in progress | Opus agent | #19495 | source review passed; no execution |
-| M2 | queued after M1 | Opus agent | #19499 | timing spec 1/1; final AOT refused by the memory reserve, then stopped |
+| M1 | in Fable review | Opus agent | #19495 @ `67231a1ae72` | agent-reported: native run exit 0, 4000->32000->4000 with a 600 ms hold; SSpec wrapper not run |
+| M2 | in progress | Opus agent | #19499 | timing spec 1/1; final AOT refused by the memory reserve, then stopped |
 | M3 | ready (wave 2) | - | #19500 | C readback matched; hosted run exit 4 |
 | M4 | ready (wave 2) | - | #19461 closed; `work/browser-local-prores` @ `ab240c9d5ff` | 129/829 modules at 900 s |
 | M5 | closed: superseded by #19497 | - | #19458 closed | detached path matched 65,537 samples |
@@ -109,3 +109,4 @@ Ubuntu 26.04, SimpleOS, public and commercial streams.
 - 2026-12-22 13:04: plan written, evidence copied, CS handover added to the branch.
 - 2026-12-22: Fable review: APPROVE WITH CHANGES. All changes applied. M5 closed as superseded.
 - 2026-12-22: wave 1 started (C1, C2, M1+M2).
+- 2026-12-22 13:33: M1 pushed at `67231a1ae72`, sent to Fable review. M2 started. Landing needs a re-merge and reseal of carbon_lib_packs.
