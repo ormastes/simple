@@ -348,6 +348,18 @@ impl WmBridge:
     fn handle_host_wm_pointer_loop_step(self, x: i32, y: i32, button: text, kind: text, width: i32, height: i32) -> Result<text, AuthError>:
         self.handle_host_wm_pointer_event(x, y, button, kind, width, height, 0, 0)
 
+    fn reconcile_host_wm_press(self, kind: text, buttons: i32):
+        """Forget a held press whose release never reached us.
+
+        A hover or wheel that reports no button held (buttons == 0) proves the
+        press is over: it was released outside the browser window, or it was the
+        synthetic down a taskbar click sends after its mouseup. Without this the
+        chrome-press rule would swallow hover until some later release.
+        buttons < 0 means the client did not say; the press then stays held."""
+        val normalized_kind = _host_wm_normalize_pointer_kind(kind)
+        if buttons == 0 and (normalized_kind == "move" or normalized_kind == "wheel"):
+            self.session.host_wm_press_origin = ""
+
     fn handle_host_wm_pointer_event(self, x: i32, y: i32, button: text, kind: text, width: i32, height: i32, delta_x: i32, delta_y: i32) -> Result<text, AuthError>:
         """One host pointer event: chrome dispatch (button-down only), then
         delivery of hover / release / wheel / body click to the content of the
@@ -519,6 +531,8 @@ class HostWmPointerEvent:
     kind: text
     delta_x: i32
     delta_y: i32
+    # MouseEvent.buttons: bitmask of the buttons held now; -1 = not reported.
+    buttons: i32
 
 class HostWmPointerLane:
     has_last_move: bool
@@ -535,13 +549,18 @@ pub fn host_wm_pointer_lane_admit(mut lane: HostWmPointerLane, event: HostWmPoin
     if _host_wm_normalize_pointer_kind(event.kind) == "move":
         if lane.has_last_move and event.x == lane.last_move_x and event.y == lane.last_move_y:
             return out
-        lane.has_last_move = true
-        lane.last_move_x = event.x
-        lane.last_move_y = event.y
     else:
         lane.has_last_move = false
     out.push(event)
     out
+
+pub fn host_wm_pointer_lane_mark_delivered(mut lane: HostWmPointerLane, event: HostWmPointerEvent):
+    """Record a hover the WM accepted. A denied or swallowed hover must not be
+    recorded, or the same position would be dropped once hover is live again."""
+    if _host_wm_normalize_pointer_kind(event.kind) == "move":
+        lane.has_last_move = true
+        lane.last_move_x = event.x
+        lane.last_move_y = event.y
 
 @allow(primitive_api)  # yes/no decision: report this CAP_DENIED frame or suppress it
 pub fn host_wm_pointer_lane_report_denied(mut lane: HostWmPointerLane) -> bool:

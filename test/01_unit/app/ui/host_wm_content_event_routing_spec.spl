@@ -14,7 +14,9 @@
 # pairing and denial reporting are pinned here as Simple behaviour.
 use std.spec
 use std.io_runtime.{read_file}
-use app.ui.web.wm_bridge.{WmBridge, HostWmPointerEvent, HostWmPointerLane, host_wm_pointer_lane_admit, host_wm_pointer_lane_report_denied, host_wm_pointer_lane_mark_ok}
+use app.ui.web.wm_bridge.{WmBridge, HostWmPointerEvent, HostWmPointerLane, host_wm_pointer_lane_admit, host_wm_pointer_lane_mark_delivered, host_wm_pointer_lane_report_denied, host_wm_pointer_lane_mark_ok}
+use app.ui.web.ui_routes.{_handle_host_wm_pointer}
+use app.ui.web.bounded_channel.{BoundedChannel}
 use app.ui.web.taskbar_runtime.{host_taskbar_runtime_reset, host_taskbar_runtime_enable}
 use common.ui.builder.{column, label, build_tree_with_title}
 use common.ui.access_types.{UiAccessEvent}
@@ -59,7 +61,25 @@ fn _fresh_bridge() -> WmBridge:
     _bridge_for(UI_SURFACE_KIND_HEADLESS, "120")
 
 fn _ev(kind: text, x: i32, y: i32) -> HostWmPointerEvent:
-    HostWmPointerEvent(x: x, y: y, width: 800, height: 600, button: "left", kind: kind, delta_x: 0, delta_y: 0)
+    HostWmPointerEvent(x: x, y: y, width: 800, height: 600, button: "left", kind: kind, delta_x: 0, delta_y: 0, buttons: 0)
+
+# One raw frame as wm.js sends it. buttons is MouseEvent.buttons (bitmask of
+# buttons held right now); "" leaves the field out, as an older client does.
+fn _frame(kind: text, x: i32, y: i32, buttons: text) -> text:
+    val held = if buttons == "": "" else: ",\"buttons\":{buttons}"
+    "{{\"t\":\"host_wm_pointer\",\"payload\":{{\"x\":{x},\"y\":{y},\"width\":800,\"height\":600,\"button\":\"left\",\"kind\":\"{kind}\"{held},\"delta_x\":0,\"delta_y\":0}}}}"
+
+fn _drain(ch: BoundedChannel<text>) -> [text]:
+    var source = ch
+    var out: [text] = []
+    var item = source.try_recv()
+    while item.is_some():
+        out.push(item.unwrap())
+        item = source.try_recv()
+    out
+
+fn _hover_count(session: UISession) -> i64:
+    _content_events(session, "surf2", "mouse_move").len()
 
 describe "host WM content event routing":
     it "routes hover to the topmost window's content without changing focus":
@@ -246,6 +266,7 @@ describe "host WM content event routing":
         var lane = HostWmPointerLane.new()
         val first = host_wm_pointer_lane_admit(lane, _ev("move", 10, 10))
         expect(first.len()).to_equal(1)
+        host_wm_pointer_lane_mark_delivered(lane, first[0])
         # Same position as the delivered hover: dropped.
         expect(host_wm_pointer_lane_admit(lane, _ev("move", 10, 10)).len()).to_equal(0)
         # A press is always delivered and clears the dedupe.
@@ -277,6 +298,7 @@ describe "host WM content event routing":
         # Frame shape read by _handle_host_wm_pointer (ui_routes.spl).
         expect(js).to_contain("t: 'host_wm_pointer'")
         expect(js).to_contain("delta_x: Math.round(e.deltaX || 0),")
+        expect(js).to_contain("buttons: e.buttons,")
         expect(js).to_contain("delta_y: Math.round(e.deltaY || 0)")
         # Every raw down / move / up / wheel is forwarded unfiltered.
         expect(js).to_contain("this._sendHostWmPointer(e, 'move');")
@@ -294,3 +316,71 @@ describe "host WM content event routing":
         expect(bridge_src).to_contain("content=none press=chrome")
         val routes_src = read_file("src/app/ui.web/ui_routes.spl")
         expect(routes_src).to_contain("for ev in host_wm_pointer_lane_admit(lane, event):")
+
+describe "host WM raw pointer frames through the /ui route":
+    it "keeps hover alive after a taskbar click sends its down after the mouseup":
+        val session = _fresh_bridge().session
+        var ch: BoundedChannel<text> = BoundedChannel.new(256)
+        var lane = HostWmPointerLane.new()
+        # Browser order for a taskbar click: mouseup, then the click handler's
+        # down. No up follows that down.
+        _handle_host_wm_pointer(_frame("up", 200, 570, "0"), session, "s", ch, lane)
+        _handle_host_wm_pointer(_frame("down", 200, 570, "0"), session, "s", ch, lane)
+        val clicked = _drain(ch)
+        expect(clicked[clicked.len() - 1]).to_contain("command=launcher_launch")
+        _handle_host_wm_pointer(_frame("move", 200, 250, "0"), session, "s", ch, lane)
+        # The hover is routed again, to the launched window now on top.
+        val hovered = _drain(ch)
+        expect(hovered[0]).to_not_contain("press=chrome")
+        expect(hovered[0]).to_contain("content=dom-lane content_surface=host-surface-1")
+
+    it "resumes hover when a drag was released outside the browser window":
+        val session = _fresh_bridge().session
+        var ch: BoundedChannel<text> = BoundedChannel.new(256)
+        var lane = HostWmPointerLane.new()
+        _handle_host_wm_pointer(_frame("down", 200, 130, "1"), session, "s", ch, lane)
+        _handle_host_wm_pointer(_frame("move", 200, 250, "1"), session, "s", ch, lane)
+        expect(_hover_count(session)).to_equal(0)
+        # The up never arrives. The next move reports no button held, at the
+        # position of the swallowed move: that one was not delivered, so this
+        # one must not be deduplicated against it.
+        _handle_host_wm_pointer(_frame("move", 200, 250, "0"), session, "s", ch, lane)
+        expect(_hover_count(session)).to_equal(1)
+        expect(session.host_wm_press_origin).to_equal("")
+
+    it "keeps swallowing hover for a client that does not report held buttons":
+        val session = _fresh_bridge().session
+        var ch: BoundedChannel<text> = BoundedChannel.new(256)
+        var lane = HostWmPointerLane.new()
+        _handle_host_wm_pointer(_frame("down", 200, 130, ""), session, "s", ch, lane)
+        _handle_host_wm_pointer(_frame("move", 200, 250, ""), session, "s", ch, lane)
+        expect(_hover_count(session)).to_equal(0)
+
+    it "drops a repeated hover position until a wheel or a release":
+        val session = _fresh_bridge().session
+        var ch: BoundedChannel<text> = BoundedChannel.new(256)
+        var lane = HostWmPointerLane.new()
+        _handle_host_wm_pointer(_frame("move", 200, 250, "0"), session, "s", ch, lane)
+        _handle_host_wm_pointer(_frame("move", 200, 250, "0"), session, "s", ch, lane)
+        expect(_hover_count(session)).to_equal(1)
+        _handle_host_wm_pointer(_frame("wheel", 200, 250, "0"), session, "s", ch, lane)
+        _handle_host_wm_pointer(_frame("move", 200, 250, "0"), session, "s", ch, lane)
+        expect(_hover_count(session)).to_equal(2)
+        _handle_host_wm_pointer(_frame("up", 200, 250, "0"), session, "s", ch, lane)
+        _handle_host_wm_pointer(_frame("move", 200, 250, "0"), session, "s", ch, lane)
+        expect(_hover_count(session)).to_equal(3)
+
+    it "does not record a denied hover as delivered":
+        val session = _fresh_bridge().session
+        var ch: BoundedChannel<text> = BoundedChannel.new(256)
+        var lane = HostWmPointerLane.new()
+        host_taskbar_runtime_reset()
+        _handle_host_wm_pointer(_frame("move", 200, 250, "0"), session, "s", ch, lane)
+        _handle_host_wm_pointer(_frame("move", 201, 250, "0"), session, "s", ch, lane)
+        # Two denied frames, one report.
+        val denied = _drain(ch)
+        expect(denied.len()).to_equal(1)
+        expect(denied[0]).to_contain("CAP_DENIED")
+        host_taskbar_runtime_enable("embedded", false)
+        _handle_host_wm_pointer(_frame("move", 201, 250, "0"), session, "s", ch, lane)
+        expect(_hover_count(session)).to_equal(1)
