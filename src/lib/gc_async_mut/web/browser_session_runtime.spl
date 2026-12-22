@@ -22,7 +22,9 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
     simple_web_layout_reconcile_animation_instances
 }
 use std.gc_async_mut.gpu.browser_engine.style.animation.{
-    BrowserCssAnimationInstance
+    BrowserCssAnimationInstance, CssAnimEventTrack, CssFxEvent,
+    browser_css_animation_end_mono_ms, browser_css_animation_event_step,
+    browser_css_animation_total_ms
 }
 use std.gc_async_mut.gpu.browser_engine.dom.{
     BeDomNode, BeDomEvent, normalize_dom_event_type
@@ -1323,6 +1325,9 @@ class BrowserDomEventExecutor:
     data_transfer_map_id: i64
     wheel_delta_x: f64
     wheel_delta_y: f64
+    # AnimationEvent / TransitionEvent payload (animationName or propertyName).
+    fx_event_name: text
+    fx_event_elapsed_ms: i64
     worker_api_ready: bool
     origin_storage_allowed: bool
     error: text
@@ -1551,6 +1556,18 @@ class BrowserDomEventExecutor:
         self.runtime.set_host_property(
             event_id, "isTrusted", JsValue.Boolean(v: true)
         )
+        if self.fx_event_name != "":
+            val name_key = if event.event_type.starts_with("transition"): "propertyName" else: "animationName"
+            self.runtime.set_host_property(
+                event_id, name_key, JsValue.String(v: self.fx_event_name)
+            )
+            self.runtime.set_host_property(
+                event_id, "elapsedTime",
+                JsValue.Number(v: self.fx_event_elapsed_ms.to_f64() / 1000.0)
+            )
+            self.runtime.set_host_property(
+                event_id, "pseudoElement", JsValue.String(v: "")
+            )
         if event.input_type != "":
             val input_data = match event.input_data:
                 Some(value): JsValue.String(v: value)
@@ -2817,18 +2834,19 @@ impl BrowserSession:
                 if not task.is_animation_frame and due >= 0 and (earliest < 0 or due < earliest):
                     earliest = due
         for tr in self.css_transitions:
+            if not tr.fired_start and self._css_fx_event_wanted("transitionstart"):
+                val start_due = tr.start_time_ms + tr.delay_ms
+                if start_due >= 0 and (earliest < 0 or start_due < earliest):
+                    earliest = start_due
             if not tr.fired_end:
                 val due = tr.end_ms()
                 if due >= 0 and (earliest < 0 or due < earliest):
                     earliest = due
         for inst in self.css_animation_instances:
-            if not inst.paused and inst.iteration_count >= 0.0 and inst.duration_ms > 0:
-                val key = _browser_anim_end_key(inst)
-                if not self.fired_animation_end_keys.contains(key):
-                    val total_ms = inst.delay_ms + (inst.duration_ms.to_f64() * inst.iteration_count).round().to_i64()
-                    val due = self.animation_start_time_ms + inst.start_time_ms + total_ms
-                    if due >= 0 and (earliest < 0 or due < earliest):
-                        earliest = due
+            val due = browser_css_animation_end_mono_ms(inst, self.animation_start_time_ms)
+            if due >= 0 and not self.fired_animation_end_keys.contains(_browser_anim_end_key(inst)):
+                if earliest < 0 or due < earliest:
+                    earliest = due
         earliest
 
     fn next_script_timer_due_ms() -> i64:
@@ -4107,6 +4125,8 @@ impl BrowserSession:
                     data_transfer_map_id: -1,
                     wheel_delta_x: self.wheel_delta_x,
                     wheel_delta_y: self.wheel_delta_y,
+                    fx_event_name: self.pending_fx_event_name,
+                    fx_event_elapsed_ms: self.pending_fx_event_elapsed_ms,
                     worker_api_ready: state.worker_api_ready,
                     origin_storage_allowed: state.origin_storage_allowed,
                     error: ""
@@ -5175,6 +5195,9 @@ impl BrowserSession:
         self.last_layout_snapshots = []
         self.last_layout_idx_by_nid = {}
         self.fired_animation_end_keys = []
+        self.css_anim_event_tracks = []
+        self.pending_css_fx_events = []
+        self.css_fx_listened_types = []
         self.layout_readback_active = false
         self.layout_readback_dirty = true
         self.viewport_scroll_x = 0
@@ -5450,6 +5473,9 @@ impl BrowserSession:
         self.last_layout_snapshots = []
         self.last_layout_idx_by_nid = {}
         self.fired_animation_end_keys = []
+        self.css_anim_event_tracks = []
+        self.pending_css_fx_events = []
+        self.css_fx_listened_types = []
         self.layout_readback_active = false
         self.layout_readback_dirty = true
         self.viewport_scroll_x = 0
@@ -6349,7 +6375,13 @@ impl BrowserSession:
             script.contains("clientWidth") or
             script.contains("clientHeight") or
             script.contains("transitionend") or
-            script.contains("animationend")
+            script.contains("animationend") or
+            script.contains("animationstart") or
+            script.contains("animationiteration") or
+            script.contains("animationcancel") or
+            script.contains("transitionrun") or
+            script.contains("transitionstart") or
+            script.contains("transitioncancel")
 
     me _compute_current_layout_readback() -> LayoutReadbackResult:
         val vw = if self.css_animation_viewport_width > 0: self.css_animation_viewport_width else: self.viewport_width
@@ -6506,6 +6538,7 @@ impl BrowserSession:
         self.layout_readback_dirty = false
 
     me _ensure_layout_readback_published_for_script(script: text):
+        self._note_css_fx_listened_types(script)
         if self.layout_readback_active:
             if self.layout_readback_dirty:
                 self._ensure_layout_readback_published()
@@ -6525,6 +6558,7 @@ impl BrowserSession:
                 self.css_transitions,
                 self.monotonic_time_ms
             )
+            self._queue_css_transition_cancels(self.css_transitions, next_trs, self.monotonic_time_ms)
             self.css_transitions = next_trs
             if next_trs.len() != prev_len:
                 val tr_res = self._compute_current_layout_readback()
@@ -6551,44 +6585,103 @@ impl BrowserSession:
         None
 
     me _tick_css_effects_to(now_ms: i64) -> i64:
-        var ran: i64 = 0
+        # Events are collected while state is updated, then dispatched after,
+        # so listeners that restyle the page never see half-updated state.
+        var events: [CssFxEvent] = self.pending_css_fx_events
+        self.pending_css_fx_events = []
         if self.css_transitions.len() > 0:
             self.layout_readback_dirty = true
             var active_trs: [CssTransitionState] = []
-            var finished_nids: [i64] = []
             for tr in self.css_transitions:
+                val start_due = tr.start_time_ms + tr.delay_ms
+                val raw_run = if tr.delay_ms < 0: 0 - tr.delay_ms else: 0
+                val run_elapsed = if raw_run > tr.duration_ms: tr.duration_ms else: raw_run
+                if not tr.fired_run:
+                    events.push(_browser_css_fx_node_event(tr.node_id, "transitionrun", tr.property, run_elapsed))
+                if not tr.fired_start and now_ms >= start_due:
+                    events.push(_browser_css_fx_node_event(tr.node_id, "transitionstart", tr.property, run_elapsed))
                 if not tr.fired_end and now_ms >= tr.end_ms():
-                    finished_nids.push(tr.node_id)
+                    events.push(_browser_css_fx_node_event(tr.node_id, "transitionend", tr.property, tr.duration_ms))
                 elif now_ms < tr.end_ms():
-                    active_trs.push(tr)
+                    active_trs.push(_browser_css_transition_with_flags(tr, true, tr.fired_start or now_ms >= start_due))
             self.css_transitions = active_trs
-            for nid in finished_nids:
-                if val Some(route) = self._route_for_node_id(nid):
-                    val _ = self.dispatch_dom_event_route(route, "transitionend", true, false)
-                ran = ran + 1
         if self._html_has_keyframes():
             if self.css_animation_reconcile_pending:
                 val vw = if self.css_animation_viewport_width > 0: self.css_animation_viewport_width else: self.viewport_width
                 self.prepare_css_animation_instances(vw)
             if self.css_animation_instances.len() > 0:
                 self.layout_readback_dirty = true
-            var finished_anim_nids: [i64] = []
+            val step = browser_css_animation_event_step(
+                self.css_animation_instances, self.css_anim_event_tracks,
+                self.animation_start_time_ms, now_ms
+            )
+            self.css_anim_event_tracks = step.tracks
+            for ev in step.events:
+                events.push(ev)
             for inst in self.css_animation_instances:
-                if not inst.paused and inst.iteration_count >= 0.0 and inst.duration_ms > 0:
+                val end_mono = browser_css_animation_end_mono_ms(inst, self.animation_start_time_ms)
+                if end_mono >= 0 and now_ms >= end_mono:
                     val key = _browser_anim_end_key(inst)
                     if not self.fired_animation_end_keys.contains(key):
-                        val total_ms = inst.delay_ms + (inst.duration_ms.to_f64() * inst.iteration_count).round().to_i64()
-                        val end_mono = self.animation_start_time_ms + inst.start_time_ms + total_ms
-                        if now_ms >= end_mono:
-                            self.fired_animation_end_keys.push(key)
-                            val nid = layout_find_node_id_for_target_key(self.current_dom, inst.target_key)
-                            if nid >= 0:
-                                finished_anim_nids.push(nid)
-            for nid in finished_anim_nids:
+                        self.fired_animation_end_keys.push(key)
+                        events.push(CssFxEvent(
+                            target_key: inst.target_key, node_id: -1,
+                            event_type: "animationend", name: inst.name,
+                            elapsed_ms: browser_css_animation_total_ms(inst)
+                        ))
+        var ran: i64 = 0
+        for ev in events:
+            if not self._css_fx_event_wanted(ev.event_type):
+                continue
+            var nid = ev.node_id
+            if ev.target_key != "":
+                nid = layout_find_node_id_for_target_key(self.current_dom, ev.target_key)
+            if nid >= 0:
                 if val Some(route) = self._route_for_node_id(nid):
-                    val _ = self.dispatch_dom_event_route(route, "animationend", true, false)
+                    self.pending_fx_event_name = ev.name
+                    self.pending_fx_event_elapsed_ms = ev.elapsed_ms
+                    val _ = self.dispatch_dom_event_route(route, ev.event_type, true, false)
+                    self.pending_fx_event_name = ""
+                    self.pending_fx_event_elapsed_ms = 0
                 ran = ran + 1
         ran
+
+    me _note_css_fx_listened_types(script: text):
+        # Only these types are gated; animationend/transitionend always fire.
+        if not (script.contains("animation") or script.contains("transition")):
+            return
+        for t in ["animationstart", "animationiteration", "animationcancel", "transitionrun", "transitionstart", "transitioncancel"]:
+            if script.contains(t) and not self.css_fx_listened_types.contains(t):
+                self.css_fx_listened_types.push(t)
+
+    fn _css_fx_event_wanted(event_type: text) -> bool:
+        # The rare start/iteration/cancel types cost a full DOM dispatch each;
+        # skip them unless a live DOM listener is registered for that type.
+        if event_type == "animationend" or event_type == "transitionend":
+            return true
+        if val Some(state) = self.runtime_state:
+            return state.has_event_type_listener(event_type)
+        false
+
+    me _queue_css_transition_cancels(prev: [CssTransitionState], next: [CssTransitionState], now_ms: i64):
+        # A running transition that the restyle replaced or dropped before its
+        # end is cancelled (CSS Transitions 2: transitioncancel).
+        if prev.len() == 0:
+            return
+        var live: Dict<text, bool> = {}
+        for tr in next:
+            live["{tr.node_id}:{tr.property}:{tr.start_time_ms}"] = true
+        for tr in prev:
+            if tr.fired_end or now_ms >= tr.end_ms():
+                continue
+            if live.contains_key("{tr.node_id}:{tr.property}:{tr.start_time_ms}"):
+                continue
+            var active = now_ms - (tr.start_time_ms + tr.delay_ms)
+            if active < 0:
+                active = 0
+            if active > tr.duration_ms:
+                active = tr.duration_ms
+            self.pending_css_fx_events.push(_browser_css_fx_node_event(tr.node_id, "transitioncancel", tr.property, active))
 
     me _push_runtime_history_entry(same_document: bool = false):
         var source_html = self.source_html
@@ -7070,6 +7163,18 @@ fn _browser_dom_js_i32_val(v: JsValue, fallback: i32) -> i32:
 
 fn _browser_anim_end_key(inst: BrowserCssAnimationInstance) -> text:
     "{inst.target_key}:{inst.start_time_ms}"
+
+fn _browser_css_fx_node_event(node_id: i64, event_type: text, name: text, elapsed_ms: i64) -> CssFxEvent:
+    CssFxEvent(target_key: "", node_id: node_id, event_type: event_type, name: name, elapsed_ms: elapsed_ms)
+
+fn _browser_css_transition_with_flags(tr: CssTransitionState, fired_run: bool, fired_start: bool) -> CssTransitionState:
+    CssTransitionState(
+        node_id: tr.node_id, property: tr.property,
+        start_time_ms: tr.start_time_ms, delay_ms: tr.delay_ms,
+        duration_ms: tr.duration_ms, timing_fn: tr.timing_fn,
+        from_num: tr.from_num, to_num: tr.to_num, unit: tr.unit,
+        fired_end: tr.fired_end, fired_run: fired_run, fired_start: fired_start
+    )
 
 fn _browser_set_obj_str(mut runtime: JsRuntime, obj_id: i64, key: text, val_text: text):
     runtime.set_host_property(obj_id, key, JsValue.String(v: val_text))
