@@ -5,7 +5,8 @@
 
 use std.io.net_backend.{NetBackendCapabilities, net_backend_static_file_route}
 use std.http_server.types.{HttpResponseData}
-use std.nogc_async_mut.io.file_ops.{file_read_text}
+use std.http_server.response.{build_error}
+use std.nogc_sync_mut.io_runtime.{file_read_bytes_at}
 use std.nogc_async_mut.io.tls_common.{TlsSessionKeys}
 use std.nogc_async_mut.io.tls12_gcm_record.{
     tls12_gcm_open_record, tls12_gcm_seal_record,
@@ -36,14 +37,22 @@ pub(package) fn worker_static_file_route(caps: NetBackendCapabilities, resp: Htt
     net_backend_static_file_route(caps, resp.body_file.len() > 0)
 
 pub(package) fn worker_static_file_fallback_response(resp: HttpResponseData) -> HttpResponseData:
-    """Convert a body_file hint into a portable in-memory response."""
-    val body = file_read_text(resp.body_file)
+    """Convert a body_file hint into a portable in-memory response.
+
+    Reads exactly the bytes the headers announce. A file that has shrunk since
+    is a 500: a short body would desynchronise a kept-alive connection.
+    """
+    var content: [u8] = []
+    if val read = file_read_bytes_at(resp.body_file, resp.body_offset, resp.body_length):
+        content = read
+    if content.len() != resp.body_length:
+        return build_error(500, "file changed while it was read")
     HttpResponseData(
         status: resp.status,
         reason: resp.reason,
         headers: resp.headers,
-        body: body,
-        body_bytes: [],
+        body: "",
+        body_bytes: content,
         body_file: "",
         body_offset: 0,
         body_length: 0,
