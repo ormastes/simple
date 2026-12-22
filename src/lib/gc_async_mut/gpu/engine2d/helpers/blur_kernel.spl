@@ -398,15 +398,8 @@ fn _e2d_cov_axis(cov: [i64], w: i32, h: i32, sigma_milli: i32, horizontal: bool)
     val lo_b = if d % 2 == 0: d / 2 - 1 else: (d - 1) / 2
     val d_c = if d % 2 == 0: d + 1 else: d
     var wt: [i64] = []
-    var total: i64 = 0
     if sigma < 2.0:
-        var t = -rad
-        # cpu-lane-loop-ok: Gaussian kernel taps; bound 2*ceil(3*sigma)+1
-        while t <= rad:
-            val v = (_e2d_exp_neg((t * t).to_f64() / (2.0 * sigma * sigma)) * 65536.0 + 0.5) as i64
-            wt.push(v)
-            total = total + v
-            t = t + 1
+        wt = _e2d_mask_blur_weights(sigma_milli)
     val len = if horizontal: w else: h
     val lines = if horizontal: h else: w
     val ext = len + 2 * m
@@ -425,17 +418,7 @@ fn _e2d_cov_axis(cov: [i64], w: i32, h: i32, sigma_milli: i32, horizontal: bool)
         if sigma >= 2.0:
             r = _e2d_box_line3(buf, d, lo_a, lo_b, d_c)
         else:
-            r = [0; ext]
-            i = rad
-            # cpu-lane-loop-ok: Gaussian taps along the line; bound ext * (2*rad+1)
-            while i < ext - rad:
-                var s: i64 = 0
-                var t = -rad
-                while t <= rad:
-                    s = s + buf[(i + t) as i64] * wt[(t + rad) as i64]
-                    t = t + 1
-                r[i as i64] = (s + total / 2) / total
-                i = i + 1
+            r = _e2d_mask_blur_line(buf, wt)
         unsafe(capabilities: [ffi]):
             heap_release_sole_array(buf)
         i = 0
@@ -449,6 +432,73 @@ fn _e2d_cov_axis(cov: [i64], w: i32, h: i32, sigma_milli: i32, horizontal: bool)
         line = line + 1
     unsafe(capabilities: [ffi]):
         heap_release_sole_array(wt)
+    out
+
+# Chromium's mask blur (box and text shadows) for sigma < 2, Skia's
+# SkMaskBlurFilter: the discrete Gaussian exp(-v) * I_n(v), v = sigma^2, cut at
+# the first weight <= 0.01 and normalised. NOT a sampled Gaussian: at a 3 px
+# blur the 8-bit weights are 9 26 55 75 55 26 9. No blur at all when
+# 3 * sigma <= 1. Returns the centre weight, then one side; centre + 2 * side
+# is exactly 65536.
+fn _e2d_mask_blur_weights(sigma_milli: i32) -> [i64]:
+    if sigma_milli * 3 <= 1000:
+        return [65536]
+    val sigma = sigma_milli.to_f64() / 1000.0
+    val v = sigma * sigma
+    val q = v * v / 4.0
+    var i0: f64 = 1.0
+    var i1: f64 = 1.0
+    var a: f64 = 1.0
+    var b: f64 = 1.0
+    var k = 1
+    # cpu-lane-loop-ok: Bessel series, v < 4 so 24 terms exceed f64 precision
+    while k <= 24:
+        val kf = k.to_f64()
+        a = a * q / (kf * kf)
+        b = b * q / (kf * (kf + 1.0))
+        i0 = i0 + a
+        i1 = i1 + b
+        k = k + 1
+    val e = _e2d_exp_neg(v)
+    var g: [f64] = [e * i0, e * i1 * v / 2.0]
+    var n = 1
+    # cpu-lane-loop-ok: weights until the 0.01 cut; at most 6 for sigma < 2
+    while g[n as i64] > 0.01 and n < 16:
+        g.push(g[(n - 1) as i64] - 2.0 * n.to_f64() / v * g[n as i64])
+        n = n + 1
+    var total: f64 = g[0]
+    var i = 1
+    # cpu-lane-loop-ok: normalising sum; bound n
+    while i < n:
+        total = total + 2.0 * g[i as i64]
+        i = i + 1
+    var wt: [i64] = [0; n]
+    var side: i64 = 0
+    i = 1
+    # cpu-lane-loop-ok: 16-bit fixed-point weights; bound n
+    while i < n:
+        val w = (g[i as i64] / total * 65536.0 + 0.5) as i64
+        wt[i as i64] = w
+        side = side + w
+        i = i + 1
+    wt[0] = 65536 - 2 * side
+    wt
+
+# One zero-extended line through `_e2d_mask_blur_weights`, rounded to 8 bits.
+fn _e2d_mask_blur_line(buf: [i64], wt: [i64]) -> [i64]:
+    val len = buf.len()
+    val reach = wt.len() - 1
+    var out: [i64] = [0; len]
+    var i = reach
+    # cpu-lane-loop-ok: taps along the line; bound len * 5
+    while i < len - reach:
+        var s: i64 = buf[i] * wt[0]
+        var t = 1
+        while t <= reach:
+            s = s + (buf[i - t] + buf[i + t]) * wt[t]
+            t = t + 1
+        out[i] = (s + 32768) >> 16
+        i = i + 1
     out
 
 fn _e2d_box_line3(buf: [i64], d: i32, lo_a: i32, lo_b: i32, d_c: i32) -> [i64]:
@@ -546,7 +596,10 @@ fn _e2d_box_line(buf: [i64], d: i32, lo: i32) -> [i64]:
     out
 
 # One axis of a blurred rect (it separates): coverage 0..255 of the step
-# [start, end) after the backdrop blur kernel, sampled at lo .. hi - 1.
+# [start, end) after Chromium's software mask blur (three boxes for sigma >= 2,
+# `_e2d_mask_blur_weights` above), sampled at lo .. hi - 1. This is the edge of a
+# ROUNDED or inset shadow. Chromium paints a square-cornered outer shadow with
+# a separate analytic profile that differs by up to 21 levels at blur 2.
 # @allow(primitive_api): 1-D device-px step and coverage profile shared with the raster shadow painter
 pub fn engine2d_blur_step_profile(start: i32, end: i32, lo: i32, hi: i32, sigma_milli: i32) -> [i32]:
     var out: [i32] = []
@@ -572,17 +625,11 @@ pub fn engine2d_blur_step_profile(start: i32, end: i32, lo: i32, hi: i32, sigma_
         unsafe(capabilities: [ffi]):
             heap_release_sole_array(buf)
     elif sigma_milli > 0:
-        val step_pixels = _e2d_step_pixels(buf)
-        val one = engine2d_backdrop_blur_pixels(step_pixels, ext, 1, sigma_milli)
+        val wt = _e2d_mask_blur_weights(sigma_milli)
+        r = _e2d_mask_blur_line(buf, wt)
         unsafe(capabilities: [ffi]):
-            heap_release_sole_array(step_pixels)
-        i = 0
-        # cpu-lane-loop-ok: alpha channel of the blurred step; bound ext
-        while i < ext:
-            r[i as i64] = ((one[i as i64] >> 24) & 0xFFu32) as i64
-            i = i + 1
-        unsafe(capabilities: [ffi]):
-            heap_release_sole_array(one)
+            heap_release_sole_array(buf)
+            heap_release_sole_array(wt)
     i = 0
     # cpu-lane-loop-ok: crop the extension; bound hi - lo
     while i < hi - lo:
@@ -592,11 +639,6 @@ pub fn engine2d_blur_step_profile(start: i32, end: i32, lo: i32, hi: i32, sigma_
         heap_release_sole_array(r)
     out
 
-fn _e2d_step_pixels(buf: [i64]) -> [u32]:
-    var px: [u32] = []
-    for v in buf:
-        px.push((v as u32) << 24)
-    px
 # Mirror index for Skia's kMirror tile mode: -1 -> 0, len -> len - 1.
 fn _e2d_mirror(i: i32, len: i32) -> i32:
     val period = 2 * len
