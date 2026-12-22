@@ -105,3 +105,24 @@ identity, not codegen.
 - `test/01_unit/compiler/parser/bitfield_bare_width_spec.spl`: `TIMEOUT` (`rc=-124` at `240s`, `241.13s`).
 - `test/01_unit/compiler/hir/module_surface_semantic_projection_spec.spl`: `TIMEOUT` (`rc=-124` at `240s`, `241.79s`).
 - **Reason kept `verification_pending`:** `field_index_erased_receiver_spec.spl` fails assertion, the other two specs time out at `240s`, and Stage-2/3 native verification remains pending.
+
+## 2026-12-22 Re-measure (aarch64-linux, P1 seed)
+
+- **Tree:** `release/1.0.0` @ `a6ed32fa6c3`. **Binary:** s2tip Rust seed `bootstrap/simple`
+  (225253920 B, 2026-12-20 12:17). Host load ~14. Command: `bin/simple test <spec> --timeout 900`, one spec at a time.
+- `module_surface_semantic_projection_spec.spl`: **OK 16/16, 32 s.**
+- `bitfield_bare_width_spec.spl`: **OK 4/4, 2.4 s.**
+- `field_index_erased_receiver_spec.spl`: **no hang, still RED.**
+  - `SIMPLE_BIN` unset: 1.2 s, `BUILD-FAILED: absolute runtime/workspace required`.
+  - `SIMPLE_BIN=<absolute seed>`: 128 s; the nested `native-build` hits the spec's own
+    120 s `process_run_bounded` bound (`build exit -1`, `Process timed out`).
+  - The nested build run directly, unbounded: with the spec's `--threads 1` it refuses
+    deterministically after ~150-160 s (`file_worker_pool_refusal_v1`: "only 1 worker was
+    requested ... No fallback"); with `--threads 2` it builds in 278 s and the binary prints
+    `DIRECT/CALL/FWD 11 13 17`, so the field-index behaviour itself is correct.
+  - Most of the ~150 s is the seed-interpreted pure-Simple driver prelude
+    (`[scv] decode progress=.../21899`).
+- **Disposition:** the >300 s hang class is cleared on the seed. Held at
+  `verification_pending`; closes only on native (Stage-2/3) evidence. The spec's
+  `--threads 1` vs the fail-closed worker-pool contract is an owner decision (the spec was
+  not edited); ~10 `test/01_unit/compiler/mir/native_rc_*` specs also pass `--threads 1`.
