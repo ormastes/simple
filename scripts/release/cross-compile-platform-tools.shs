@@ -842,7 +842,9 @@ run_selftest() {
   _spm_cnt=$(printf '%s\n' "$_dry_dedup" | grep -Fxc 'TOOL_ARTIFACT=spm' || true)
   [ "$_spm_cnt" -eq 1 ] || { echo "SELFTEST FAIL: expected deduplicated spm count=1, got $_spm_cnt" >&2; exit 1; }
   _self_abs="$DEFAULT_SOURCE_ROOT/scripts/release/$(basename -- "$0")"
-  mkdir -p "$_st_tmp/mock-llvm"
+  mkdir -p "$_st_tmp/mock-llvm/bin"
+  printf '#!/bin/sh\nexit 0\n' > "$_st_tmp/mock-llvm/bin/clang"
+  chmod +x "$_st_tmp/mock-llvm/bin/clang"
   cat > "$_st_tmp/mock-darwin-compiler" <<'EOF'
 #!/bin/sh
 set -eu
@@ -857,8 +859,8 @@ done
 printf 'link input\n' > "${TMPDIR:?}/mock-link-input.o"
 case "$out" in */mac-failed/*) exit 1 ;; esac
 mkdir -p "$(dirname -- "$out")"
-printf 'PWD=%s\nSDKROOT=%s\nMACOSX_DEPLOYMENT_TARGET=%s\nSIMPLE_LLVM_BIN=%s\n' \
-  "$(pwd -P)" "${SDKROOT:-}" "${MACOSX_DEPLOYMENT_TARGET:-}" "${SIMPLE_LLVM_BIN:-}" > "${out}.env"
+printf 'PWD=%s\nSDKROOT=%s\nMACOSX_DEPLOYMENT_TARGET=%s\nSIMPLE_LLVM_BIN=%s\nCC=%s\nSIMPLE_CC=%s\n' \
+  "$(pwd -P)" "${SDKROOT:-}" "${MACOSX_DEPLOYMENT_TARGET:-}" "${SIMPLE_LLVM_BIN:-}" "${CC:-}" "${SIMPLE_CC:-}" > "${out}.env"
 printf 'mock-binary\n' > "$out"
 cp "$(dirname -- "$out")/../receipt.sdn" "${out}.receipt-during-build" 2>/dev/null || :
 EOF
@@ -866,7 +868,7 @@ EOF
   _mac_exec_rc=0
   (
     cd "$_st_tmp" && \
-    env -u SDKROOT -u MACOSX_DEPLOYMENT_TARGET sh "$_self_abs" \
+    env -u SDKROOT -u MACOSX_DEPLOYMENT_TARGET -u CC -u SIMPLE_CC -u LLVM_BIN -u SIMPLE_LLVM_BIN -u LLVM_PREFIX sh "$_self_abs" \
       --platform darwin-arm64 \
       --compiler "$_st_tmp/mock-darwin-compiler" \
       --out "$_st_tmp/mac-exec" \
@@ -888,6 +890,21 @@ EOF
   grep -Fqx "PWD=$DEFAULT_SOURCE_ROOT" "$_mac_env" || { echo "SELFTEST FAIL: expected PWD=$DEFAULT_SOURCE_ROOT" >&2; exit 1; }
   grep -Fqx "SIMPLE_LLVM_BIN=$_mock_llvm_abs" "$_mac_env" || { echo "SELFTEST FAIL: missing SIMPLE_LLVM_BIN" >&2; exit 1; }
   grep -Eq '^MACOSX_DEPLOYMENT_TARGET=.+' "$_mac_env" || { echo "SELFTEST FAIL: missing MACOSX_DEPLOYMENT_TARGET" >&2; exit 1; }
+  _mac_prefix_rc=0
+  (
+    cd "$_st_tmp" && \
+    env -u SDKROOT -u MACOSX_DEPLOYMENT_TARGET -u CC -u SIMPLE_CC -u LLVM_BIN -u SIMPLE_LLVM_BIN \
+      LLVM_PREFIX="$_mock_llvm_abs" sh "$_self_abs" \
+      --platform darwin-arm64 \
+      --compiler "$_st_tmp/mock-darwin-compiler" \
+      --out "$_st_tmp/mac-prefix" \
+      --tools macos_sandbox >/dev/null
+  ) || _mac_prefix_rc=$?
+  [ "$_mac_prefix_rc" -eq 0 ] || { echo "SELFTEST FAIL: darwin LLVM_PREFIX mock compiler failed rc=$_mac_prefix_rc" >&2; exit 1; }
+  _mac_prefix_env="$_st_tmp/mac-prefix/bin/macos_sandbox_worker.env"
+  grep -Fqx "SIMPLE_LLVM_BIN=$_mock_llvm_abs/bin" "$_mac_prefix_env" || { echo "SELFTEST FAIL: missing SIMPLE_LLVM_BIN from LLVM_PREFIX" >&2; exit 1; }
+  grep -Fqx "CC=$_mock_llvm_abs/bin/clang" "$_mac_prefix_env" || { echo "SELFTEST FAIL: missing CC from LLVM_PREFIX" >&2; exit 1; }
+  grep -Fqx "SIMPLE_CC=$_mock_llvm_abs/bin/clang" "$_mac_prefix_env" || { echo "SELFTEST FAIL: missing SIMPLE_CC from LLVM_PREFIX" >&2; exit 1; }
   if [ "$(host_os 2>/dev/null || echo unknown)" = "macos" ]; then
     grep -Eq '^SDKROOT=.+' "$_mac_env" || { echo "SELFTEST FAIL: missing SDKROOT on macOS host" >&2; exit 1; }
   fi
@@ -1247,7 +1264,13 @@ run_tool_build() {
           [ -n "$_sw_major" ] && _darwin_deploy_target="${_sw_major}.0"
         fi
         [ -n "$_darwin_deploy_target" ] || _darwin_deploy_target="15.0"
-        _darwin_llvm_bin="${LLVM_BIN:-${SIMPLE_LLVM_BIN:-}}"
+        _darwin_llvm_bin="${LLVM_BIN:-${SIMPLE_LLVM_BIN:-${LLVM_PREFIX:+$LLVM_PREFIX/bin}}}"
+        _darwin_cc="${SIMPLE_CC:-${CC:-}}"
+        if [ -z "$_darwin_cc" ] && [ -n "$_darwin_llvm_bin" ] && [ -x "$_darwin_llvm_bin/clang" ]; then
+          _darwin_cc="$_darwin_llvm_bin/clang"
+        elif [ -z "$_darwin_cc" ] && command -v clang >/dev/null 2>&1; then
+          _darwin_cc=$(command -v clang)
+        fi
         _darwin_path="$PATH"
         [ -n "$_darwin_llvm_bin" ] && _darwin_path="$_darwin_llvm_bin:$_darwin_path"
         (
@@ -1259,8 +1282,8 @@ run_tool_build() {
             LANG="en_US.UTF-8" \
             LC_ALL="en_US.UTF-8" \
             TMPDIR="$OUT_DIR/tmp/$_tlabel" \
-            CC="${CC:-}" \
-            SIMPLE_CC="${SIMPLE_CC:-}" \
+            ${_darwin_cc:+"CC=$_darwin_cc"} \
+            ${_darwin_cc:+"SIMPLE_CC=$_darwin_cc"} \
             SIMPLE_RUNTIME_PATH="${RUNTIME_PATH:-${SIMPLE_RUNTIME_PATH:-}}" \
             SDKROOT="$_darwin_sdkroot" \
             MACOSX_DEPLOYMENT_TARGET="$_darwin_deploy_target" \
