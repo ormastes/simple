@@ -14,7 +14,7 @@
 // (times the opacity of its ancestors) against the pixels behind it, at the 5th percentile, so one bright pixel of a
 // rim does not decide and a bright band does. "glyph" is the same from the rendered glyph cores, as a cross-check: it
 // reads lower on thin text, because antialiased strokes never reach the full colour. A run needs 4.5, from 24 px 3.
-// Disabled runs are listed apart.
+// Disabled runs are listed apart. A control that crosses the inner edge of its window is reported as OUTSIDE.
 const { app, BrowserWindow } = require("electron");
 const fs = require("fs");
 const path = require("path");
@@ -98,6 +98,16 @@ async function main() {
     const height = Math.min(6000, Math.max(900, await js("Math.ceil(Math.max(document.documentElement.scrollHeight, document.body.scrollHeight))")));
     win.setContentSize(1440, height);
     await sleep(250);
+    // No control may cross the inner edge of its window (4 px inside the frame), unless a scroller clips it.
+    const outside = await js(`(() => { const out = [];
+      for (const w of document.querySelectorAll(".wm-window")) { const f = w.getBoundingClientRect();
+        for (const el of w.querySelectorAll("button, input, select, textarea, .widget-switch, .widget-checkbox, .widget-radio, .widget-status-chip, .widget-segmented-control, .widget-progress")) {
+          const r = el.getBoundingClientRect(); if (!r.width || !r.height) continue;
+          // Inside a clipping box (the window body, a list) the control must not be cut at the sides.
+          let clip = null; for (let e = el.parentElement; e && e !== w; e = e.parentElement) { const o = getComputedStyle(e); if (o.overflowX !== "visible" || o.overflowY !== "visible") { clip = e; break; } }
+          if (clip) { const c = clip.getBoundingClientRect(); if (r.left < c.left - 0.5 || r.right > c.right + 0.5) out.push((el.id ? "#" + el.id : el.tagName.toLowerCase() + "." + String(el.className).split(" ")[0]) + " in #" + w.id + ": cut at the side of " + (clip.id ? "#" + clip.id : "." + String(clip.className).split(" ")[0])); continue; }
+          if (r.left < f.left + 4 - 0.5 || r.right > f.right - 4 + 0.5 || r.top < f.top + 4 - 0.5 || r.bottom > f.bottom - 4 + 0.5) out.push((el.id ? "#" + el.id : el.tagName.toLowerCase() + "." + String(el.className).split(" ")[0]) + " in #" + w.id + ": " + Math.round(r.left - f.left) + ".." + Math.round(f.right - r.right) + " px from the left/right frame"); } }
+      return out; })()`);
     const runs = await js(RUNS);
     const a = await shot();
     await js(`(() => { const s = document.createElement("style"); s.id = "notext"; s.textContent = "*, *::before, *::after, ::placeholder { -webkit-text-fill-color: transparent !important; text-shadow: none !important; }"; document.head.appendChild(s); return true; })()`);
@@ -128,11 +138,12 @@ async function main() {
     const live = rows.filter(r => !r.disabled);
     const low = live.filter(r => r.value < r.need).sort((p, q) => p.value - q.value);
     const min = live.reduce((m, r) => Math.min(m, r.value), 99);
-    report.push({ page: path.basename(page), mode: MODE, theme, backdrop: MODE === "canvas" ? "own canvas" : backdrop, runs: rows.length, unmeasured, min, low, disabled: rows.filter(r => r.disabled).map(r => ({ value: r.value, where: r.where, text: r.text })) });
+    report.push({ page: path.basename(page), mode: MODE, theme, backdrop: MODE === "canvas" ? "own canvas" : backdrop, runs: rows.length, unmeasured, min, low, outside, disabled: rows.filter(r => r.disabled).map(r => ({ value: r.value, where: r.where, text: r.text })) });
     console.log(`${path.basename(page)} [${MODE}]: ${rows.length} runs over ${MODE === "canvas" ? "its own canvas" : backdrop}, lowest ${min}, under the need: ${low.length}, not measured: ${unmeasured.length}`);
+    for (const o of outside) console.log(`  OUTSIDE ${o}`);
     for (const r of low) console.log(`  LOW ${r.value} (glyph ${r.glyph}, need ${r.need}) ${r.where} [${r.text}] ${r.kind}`);
   }
   if (outFile) fs.writeFileSync(outFile, JSON.stringify(report, null, 1));
-  app.exit(report.some(r => r.low.length) ? 2 : 0);
+  app.exit(report.some(r => r.low.length || r.outside.length) ? 2 : 0);
 }
 main().catch(e => { console.error(e); app.exit(1); });
