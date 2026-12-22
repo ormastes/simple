@@ -198,3 +198,19 @@ Shard `doc/08_tracking/bug/db/formal_verification_2_0_execution_linkage_and_test
 
 ## Blocker Sync (2026-12-18)
 - Transitioned shard status `open` -> `blocked` matching active `bug_blockers` (`fv2_gate4_5_lean_independent_replay, fv2_gate5_sail_rv32_add_equiv`; `host_tool/runtime_integration`).
+
+## 2026-12-22 Wave Q4 False-Close Audit (`linux_aarch64`, base `6cf648788ca05b658d01734fd5a251a34648fc90`)
+
+- **Before edit (`tracking close --dry-run`):** `allowed_common_global` (`rc=0`) — **FALSE-CLOSE HOLE** because `3022c4be1ec` stripped `bug_blockers` while `bug_acceptance` listed only the 8 SPipe/assurance unit specs.
+- **Re-verified all 8 specs on `<frozen-wave-q-base-seed>` (`b971462491a23d668f82529274bed61f1fa738cad10d7ef8bcfbb326270668d5`):**
+  - `formal_execution_linkage_boundary_spec.spl`: `simple test` -> `rc=1` (`zero-examples`, standalone `fn main()`); `simple run` -> `passed=37 failed=0` (`rc=0`).
+  - `formal_receipt_spec.spl`: `11/11 PASS` (`1.82s`).
+  - `verified_release_gate_spec.spl`: `12/12 PASS` (`1.90s`).
+  - `formal_delivery_gates_spec.spl`: `6/6 PASS` (`1.86s`).
+  - `evidence_receipt_spec.spl`: `12/12 PASS` (`1.78s`).
+  - `formal_gate_collectors_spec.spl`: `9/9 PASS` (`4.16s`).
+  - `proof_dag_spec.spl`: `13/13 PASS` (`1.74s`).
+  - `trust_audit_spec.spl`: `11/11 PASS` (`1.67s`).
+- **Host toolchain check:** `lean`, `lake`, `leanchecker`, `lean4export`, and `nanoda` are all absent on this host.
+- **Hole plugged:** Added explicit `bug_scope_selectors` matching every non-empty `route_ref` (`interpreter-unit`, `fv2-gate4-5-lean`, `fv2-gate5-sail-rv32`), 2 unmet Gate 4–5 acceptance criteria + `not_run` receipts (`fv2_gate4_5_lean_independent_replay`, `fv2_gate5_sail_rv32_add_equiv`), and restored both `bug_blockers` rows.
+- **Status:** `Status: OPEN (P3)` — `tracking close --dry-run` now refuses closure.
