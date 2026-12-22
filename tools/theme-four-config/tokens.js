@@ -8,6 +8,15 @@ const fam = (name, l, g) => q(name, l, l, g, g);
 
 // ---- colour and material (6.1) ----
 q("--ui-bg", "#060a18", "#eef4fc", "#0b0c10", "#f3f3f5");
+// Liquid dark puts labels on plates; liquid light has a calmer shell and plain labels, so its plate geometry is zero.
+q("--ui-label-plate-padding", "2px 10px", "0px", "0px", "0px");
+q("--ui-text-plate-padding", "4px 12px", "0px", "0px", "0px");
+q("--ui-chip-shell-plain", "var(--ui-label-plate)", "var(--ui-control-background)", "var(--ui-control-background)", "var(--ui-control-background)");
+q("--ui-chip-shell-info", "var(--ui-label-plate)", "var(--ui-chip-info)", "var(--ui-chip-info)", "var(--ui-chip-info)");
+q("--ui-chip-shell-success", "var(--ui-label-plate)", "var(--ui-chip-success)", "var(--ui-chip-success)", "var(--ui-chip-success)");
+q("--ui-chip-shell-warning", "var(--ui-label-plate)", "var(--ui-chip-warning)", "var(--ui-chip-warning)", "var(--ui-chip-warning)");
+q("--ui-chip-shell-error", "var(--ui-label-plate)", "var(--ui-chip-error)", "var(--ui-chip-error)", "var(--ui-chip-error)");
+q("--ui-dim-on-shell", "var(--ui-dim)", "var(--ui-fg)", "var(--ui-dim)", "var(--ui-dim)");
 q("--ui-color-scheme", "dark", "light", "dark", "light");
 q("--ui-fg", "#f3f7ff", "#0a1428", "#eeeef1", "#111318");
 q("--ui-dim", "#c6d0e2", "#2b3850", "#c2c6cf", "#353a46");
@@ -19,7 +28,7 @@ q("--ui-accent-cta-hover", "#86d4ff", "#1466d8", "#5c68de", "#505cda");
 q("--ui-accent-cta-pressed", "#45b2f2", "#084fb4", "#434ec2", "#3943ba");
 q("--ui-accent-fg", "#7fd1ff", "#0046a8", "#aab5ff", "#323cae");
 q("--ui-accent-text", "#04121f", "#ffffff", "#ffffff", "#ffffff");
-q("--ui-border-control", "#8c919c", "#5c6a85", "#858b99", "#636977");
+q("--ui-border-control", "rgba(255,255,255,0.40)", "rgba(10,20,40,0.50)", "rgba(255,255,255,0.38)", "rgba(17,19,24,0.50)");
 all("--ui-surface-active", "var(--ui-accent-dim)");
 q("--ui-error", "#ffb9b9", "#9c0f1a", "#ff8a8a", "#a1161d");
 q("--ui-warning", "#ffc861", "#703d00", "#f5c063", "#784400");
@@ -35,8 +44,8 @@ q("--ui-chip-success", "rgba(75,227,164,0.16)", "rgba(0,90,58,0.16)", "rgba(79,2
 q("--ui-chip-warning", "rgba(255,200,97,0.16)", "rgba(112,61,0,0.16)", "rgba(245,192,99,0.16)", "rgba(120,68,0,0.16)");
 q("--ui-chip-error", "rgba(255,185,185,0.16)", "rgba(156,15,26,0.16)", "rgba(255,138,138,0.16)", "rgba(161,22,29,0.16)");
 q("--app-bg", "#0f1629", "#edf3fb", "#16181d", "#e8eaf0");
-q("--app-surface", "rgba(12,18,36,0.45)", "rgba(244,249,255,0.35)", "rgba(30,33,41,0.84)", "rgba(232,234,240,0.72)");
-q("--glass-surface", "rgba(12,18,36,0.45)", "rgba(244,249,255,0.35)", "rgba(30,33,41,0.84)", "rgba(232,234,240,0.72)");
+q("--app-surface", "rgba(12,18,36,0.45)", "rgba(244,249,255,0.58)", "rgba(30,33,41,0.84)", "rgba(232,234,240,0.72)");
+q("--glass-surface", "rgba(12,18,36,0.45)", "rgba(244,249,255,0.58)", "rgba(30,33,41,0.84)", "rgba(232,234,240,0.72)");
 q("--app-content-well", "rgba(4,8,18,0.60)", "rgba(255,255,255,0.70)", "rgba(8,9,12,0.42)", "rgba(255,255,255,0.50)");
 q("--app-content-well-secondary", "rgba(4,8,18,0.52)", "rgba(255,255,255,0.50)", "rgba(8,9,12,0.21)", "rgba(255,255,255,0.25)");
 q("--app-surface-elevated", "rgba(10,15,30,0.82)", "rgba(248,251,255,0.78)", "rgba(34,37,46,0.92)", "rgba(252,252,253,0.86)");
@@ -363,7 +372,7 @@ for (const [k, body] of Object.entries(GLYPH)) q("--ui-glyph-" + k, ...FG.map(c 
 
 // The Electron bridge styles MDI window titles with --ui-font-label.
 all("--ui-font-label", "var(--font-main)");
-q("--ui-label-plate", "rgba(4,8,18,0.56)", "rgba(255,255,255,0.46)", "rgba(0,0,0,0)", "rgba(0,0,0,0)");
+q("--ui-label-plate", "rgba(4,8,18,0.56)", "rgba(0,0,0,0)", "rgba(0,0,0,0)", "rgba(0,0,0,0)");
 q("--ui-control-selected-background", "rgba(27,55,76,0.57)", "rgba(177,208,248,0.52)", "var(--ui-accent-dim)", "var(--ui-accent-dim)");
 q("--ui-control-pressed-background", "rgba(3,7,15,0.59)", "rgba(195,197,202,0.41)", "var(--ui-state-pressed)", "var(--ui-state-pressed)");
 module.exports = { T, THEMES: ["liquid_dark", "liquid_light", "glass_dark", "glass_light"] };

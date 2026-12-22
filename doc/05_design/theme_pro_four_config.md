@@ -1350,3 +1350,18 @@ Still weak:
 - liquid_dark switch: the thumb crosses grey for about 60 ms when it turns off.
 - The first dialog of a fresh process took one long frame (50 to 83 ms) in the light themes under software rendering.
 - Field edges are mid-grey on all four sides; lighter edges fail 3:1 over the worst backdrop.
+
+### 17.9 Fourth pass (2026-12-22, after pass 3 was looked at)
+
+Supersedes 17.8 where they differ.
+
+| Item | Before | Now | Why |
+|---|---|---|---|
+| Liquid light labels | every label on a pill, shell `rgba(244,249,255,0.35)` | plain text on a calmer shell `rgba(244,249,255,0.58)`; plate transparent, its padding 0 (`--ui-label-plate-padding`, `--ui-text-plate-padding`); secondary text on the shell uses `--ui-dim-on-shell` (the foreground colour) | Many small pills behind single words looked busy. Things one can press keep their fill. The shell now passes 42 % of the desktop instead of 65 %. Liquid dark keeps the thin shell with plates. |
+| Chip on the shell | plate in liquid | `--ui-chip-shell-*`: the plate in liquid dark, the status tint elsewhere | Follows the plate decision per theme. |
+| Control edge | opaque 3:1 colour | translucent: `rgba(255,255,255,0.40)`, `rgba(10,20,40,0.50)`, `rgba(255,255,255,0.38)`, `rgba(17,19,24,0.50)` | The edge is drawn over the fill it is compared with, so it follows the backdrop and can be as light as 3:1 allows everywhere (about `#8b919c` on a white field instead of `#5c6a85`). |
+| Toolbar | one row | wraps | In liquid the last button of a full toolbar was cut by the window body. |
+| Title field | `flex: 0 100 200px` | `flex: 1 1 0; max-width: 200px` | The title lost a fraction of a pixel and showed an ellipsis. |
+
+Check added to `contrast_sweep.js`: a control may not cross the inner edge of its window, nor be cut at the side by a
+clipping box (reported as OUTSIDE; it fails on the scene before the toolbar fix).
