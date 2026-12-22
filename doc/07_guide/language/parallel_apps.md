@@ -74,9 +74,11 @@ ok=false reason=stale-base-revision revision=2
 ```
 
 `payload_token` stands for the result of a task and must be greater than zero.
+Tokens must differ within a batch: two equal tokens refuse the whole batch with
+`duplicate-result-identity`, so use an id here, not a value two tasks can share.
 The owner orders and checks tokens; it does not apply them to your data. Build
-the new snapshot yourself, then pass its token to `commit`. Two results with the
-same `write_region` conflict.
+the new snapshot yourself, then pass its token to `commit`; it must
+differ from the current one. Two results with the same `write_region` conflict.
 
 Do not use a raw pointer or unclassified dynamic object as a cross-domain
 payload. Do not infer that two different index variables are disjoint.
