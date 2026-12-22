@@ -299,9 +299,17 @@ impl SiteWalker {
                 kernel,
                 grid,
                 block,
+                stream,
+                shared,
                 args,
             } => {
                 self.exprs([kernel.as_ref(), grid.as_ref(), block.as_ref()]);
+                if let Some(s) = stream {
+                    self.expr(s);
+                }
+                if let Some(sh) = shared {
+                    self.expr(sh);
+                }
                 self.exprs(args.iter().map(|a| &a.value));
             }
             Expr::MethodCall { receiver, args, .. } | Expr::OptionalMethodCall { receiver, args, .. } => {

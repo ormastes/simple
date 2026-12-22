@@ -191,6 +191,7 @@ stage3_self_sanity=""
 stage3_original_runtime=""
 compiler=""
 expected_sha=""
+stage2_attempt_id=""
 strategy=normal
 repository_test_execution=interpreter
 repository_test_order=lexical
@@ -240,6 +241,13 @@ for arg in "$@"; do
     --stage3-original-runtime=*) stage3_original_runtime=${arg#*=} ;;
     --compiler=*) compiler=${arg#*=} ;;
     --compiler-sha256=*) expected_sha=${arg#*=} ;;
+    --stage2-attempt-id=*)
+      stage2_attempt_id=${arg#*=}
+      case "$stage2_attempt_id" in
+        ""|stage2.????????????????) ;;
+        *) die "invalid Stage 2 attempt ID" ;;
+      esac
+      case "$stage2_attempt_id" in *[!a-zA-Z0-9.]*) die "invalid Stage 2 attempt ID" ;; esac ;;
     --strategy=*) strategy=${arg#*=} ;;
     --test-execution=*) repository_test_execution=${arg#*=} ;;
     --test-order=*) repository_test_order=${arg#*=} ;;
@@ -672,6 +680,9 @@ bootstrap_phase_select_compiler_cli
 {
   echo "schema=bootstrap-phase-verification-v1"
   echo "phase=$phase"
+  if [ "$phase" = stage2 ] && [ -n "$stage2_attempt_id" ]; then
+    echo "stage2_attempt_id=$stage2_attempt_id"
+  fi
   echo "compiler_cli_entry=$compiler_cli_entry"
   echo "verification_backend=$verification_backend"
   echo "strategy=$strategy"
@@ -1780,25 +1791,27 @@ snapshot_target_c_inputs() (
   } >"$tci_record" || exit 1
 )
 
+# Name the refused guard: every one used to fail as a bare "cannot bind ..." (CI run 50740435267).
+_pctb_why() { echo "bootstrap-phase-verification: target C binding refused at prepare_phase_c_tool_binding$1 (SIMPLE_PROJECT_ROOT=${SIMPLE_PROJECT_ROOT:-} source_root=${source_root:-} target_c_platform=${target_c_platform:-})" >&2; }
 prepare_phase_c_tool_binding() {
   case "${SIMPLE_NATIVE_RUNTIME_BUNDLE:-core-c-bootstrap}" in
     core-c-bootstrap|core_c_bootstrap|core-c|core_c) ;;
-    *) return 1 ;;
+    *) { _pctb_why "+3 "; return 1; } ;;
   esac
-  [ "${SIMPLE_ABI_POLICY:-v1}" = v1 ] || return 1
-  [ "${SIMPLE_RUNTIME_RISCV64_VECTOR:-0}" = 0 ] || return 1
+  [ "${SIMPLE_ABI_POLICY:-v1}" = v1 ] || { _pctb_why "+5 SIMPLE_ABI_POLICY:-v1 = v1"; return 1; }
+  [ "${SIMPLE_RUNTIME_RISCV64_VECTOR:-0}" = 0 ] || { _pctb_why "+6 SIMPLE_RUNTIME_RISCV64_VECTOR:-0 = 0"; return 1; }
   if [ -n "${SIMPLE_PROJECT_ROOT:-}" ]; then
-    [ "$(CDPATH= cd -- "$SIMPLE_PROJECT_ROOT" && pwd -P)" = "$source_root" ] || return 1
+    [ "$(CDPATH= cd -- "$SIMPLE_PROJECT_ROOT" && pwd -P)" = "$source_root" ] || { _pctb_why "+8 CDPATH= cd -- SIMPLE_PROJECT_ROOT  pwd -P = source_root"; return 1; }
   fi
   if [ "$phase" = stage3 ]; then
     # Provenance binds the producer backend independently of the selected
     # verification backend. Both supported producers use the same separately
     # bound C runtime profile; its LLVM toolchain does not require LLVM codegen.
-    bootstrap_phase_c_backend_valid "$stage3_backend" || return 1
+    bootstrap_phase_c_backend_valid "$stage3_backend" || { _pctb_why "+14 bootstrap_phase_c_backend_valid stage3_backend"; return 1; }
     target_c_platform=$stage3_platform
     target_c_source_sha=$stage3_source_sha
   else
-    target_c_platform=$(bootstrap_phase_c_target_platform) || return 1
+    target_c_platform=$(bootstrap_phase_c_target_platform) || { _pctb_why "+18 target_c_platform=bootstrap_phase_c_target_platform"; return 1; }
     target_c_source_sha=$(manifest_value source_snapshot_sha256 "$(dirname "$compiler")/admission.env")
   fi
   # The Windows executor pins clang-cl/MSVC, or llvm-mingw clang/ld.lld for the
@@ -1806,15 +1819,15 @@ prepare_phase_c_tool_binding() {
   case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*)
     case "$(bootstrap_phase_windows_abi)" in
       msvc)
-        [ "$target_c_platform" = x86_64-pc-windows-msvc ] || return 1
-        [ "${SIMPLE_LINKER_FLAVOR:-msvc}:${CL:-/TC}" = msvc:/TC ] || return 1 ;;
+        [ "$target_c_platform" = x86_64-pc-windows-msvc ] || { _pctb_why "+26 target_c_platform = x86_64-pc-windows-msvc"; return 1; }
+        [ "${SIMPLE_LINKER_FLAVOR:-msvc}:${CL:-/TC}" = msvc:/TC ] || { _pctb_why "+27 SIMPLE_LINKER_FLAVOR:-msvc:CL:-/TC = msvc:/TC"; return 1; } ;;
       gnu)
-        [ "$target_c_platform" = x86_64-pc-windows-gnu ] || return 1
-        case "${SIMPLE_LINKER_FLAVOR:-gnu}" in gnu|mingw) ;; *) return 1 ;; esac ;;
-      *) return 1 ;;
+        [ "$target_c_platform" = x86_64-pc-windows-gnu ] || { _pctb_why "+29 target_c_platform = x86_64-pc-windows-gnu"; return 1; }
+        case "${SIMPLE_LINKER_FLAVOR:-gnu}" in gnu|mingw) ;; *) { _pctb_why "+30 case SIMPLE_LINKER_FLAVOR:-gnu in gnumingw     esac"; return 1; } ;; esac ;;
+      *) { _pctb_why "+31 "; return 1; } ;;
     esac ;;
   esac
-  [ "${#target_c_source_sha}" -eq 64 ] || return 1
+  [ "${#target_c_source_sha}" -eq 64 ] || { _pctb_why "+34 target_c_source_sha -eq 64"; return 1; }
   target_c_binding="$work_root/target-c-inputs.env"
   # A prior run seals this file (chmod 400 below) as hash-bound evidence.
   # It is rebound and re-sealed within THIS run, so a stale sealed copy must
@@ -1825,38 +1838,38 @@ prepare_phase_c_tool_binding() {
   if [ -f "$target_c_binding" ] && [ ! -L "$target_c_binding" ]; then
     chmod u+w "$target_c_binding" 2>/dev/null || true
   fi
-  snapshot_target_c_inputs "$target_c_binding" || return 1
-  target_c_identity=$(hash_file "$target_c_binding") || return 1
-  chmod 400 "$target_c_binding" || return 1
+  snapshot_target_c_inputs "$target_c_binding" || { _pctb_why "+45 snapshot_target_c_inputs target_c_binding"; return 1; }
+  target_c_identity=$(hash_file "$target_c_binding") || { _pctb_why "+46 target_c_identity=hash_file target_c_binding"; return 1; }
+  chmod 400 "$target_c_binding" || { _pctb_why "+47 chmod 400 target_c_binding"; return 1; }
   phase_c_runtime_identity=$runtime_cache_identity
   if [ "$phase" = stage2 ]; then
     phase_c_admission=$(dirname "$compiler")/admission.env
-    [ -f "$phase_c_admission" ] && [ ! -L "$phase_c_admission" ] || return 1
-    phase_c_runtime_authority=$(manifest_value runtime_authority_path "$phase_c_admission") || return 1
-    phase_c_runtime_snapshot=$(manifest_value runtime_snapshot_path "$phase_c_admission") || return 1
-    phase_c_runtime_snapshot_sha=$(manifest_value runtime_snapshot_sha256 "$phase_c_admission") || return 1
-    phase_c_legacy_tools=$(manifest_value tool_authority_path "$phase_c_admission") || return 1
-    phase_c_legacy_tools_sha=$(manifest_value tool_authority_sha256 "$phase_c_admission") || return 1
-    [ -d "$phase_c_runtime_authority" ] && [ ! -L "$phase_c_runtime_authority" ] || return 1
-    [ -f "$phase_c_runtime_snapshot" ] && [ ! -L "$phase_c_runtime_snapshot" ] || return 1
-    [ "$(hash_file "$phase_c_runtime_snapshot")" = "$phase_c_runtime_snapshot_sha" ] || return 1
-    [ -f "$phase_c_legacy_tools" ] && [ ! -L "$phase_c_legacy_tools" ] || return 1
-    [ "$(hash_file "$phase_c_legacy_tools")" = "$phase_c_legacy_tools_sha" ] || return 1
-    phase_c_managed_path=$(manifest_value PATH "$phase_c_legacy_tools") || return 1
-    [ -n "$phase_c_managed_path" ] || return 1
+    [ -f "$phase_c_admission" ] && [ ! -L "$phase_c_admission" ] || { _pctb_why "+51 -f phase_c_admission     -L phase_c_admission"; return 1; }
+    phase_c_runtime_authority=$(manifest_value runtime_authority_path "$phase_c_admission") || { _pctb_why "+52 phase_c_runtime_authority=manifest_value runtime_authority_path phase_"; return 1; }
+    phase_c_runtime_snapshot=$(manifest_value runtime_snapshot_path "$phase_c_admission") || { _pctb_why "+53 phase_c_runtime_snapshot=manifest_value runtime_snapshot_path phase_c_"; return 1; }
+    phase_c_runtime_snapshot_sha=$(manifest_value runtime_snapshot_sha256 "$phase_c_admission") || { _pctb_why "+54 phase_c_runtime_snapshot_sha=manifest_value runtime_snapshot_sha256 ph"; return 1; }
+    phase_c_legacy_tools=$(manifest_value tool_authority_path "$phase_c_admission") || { _pctb_why "+55 phase_c_legacy_tools=manifest_value tool_authority_path phase_c_admiss"; return 1; }
+    phase_c_legacy_tools_sha=$(manifest_value tool_authority_sha256 "$phase_c_admission") || { _pctb_why "+56 phase_c_legacy_tools_sha=manifest_value tool_authority_sha256 phase_c_"; return 1; }
+    [ -d "$phase_c_runtime_authority" ] && [ ! -L "$phase_c_runtime_authority" ] || { _pctb_why "+57 -d phase_c_runtime_authority     -L phase_c_runtime_authority"; return 1; }
+    [ -f "$phase_c_runtime_snapshot" ] && [ ! -L "$phase_c_runtime_snapshot" ] || { _pctb_why "+58 -f phase_c_runtime_snapshot     -L phase_c_runtime_snapshot"; return 1; }
+    [ "$(hash_file "$phase_c_runtime_snapshot")" = "$phase_c_runtime_snapshot_sha" ] || { _pctb_why "+59 hash_file phase_c_runtime_snapshot = phase_c_runtime_snapshot_sha"; return 1; }
+    [ -f "$phase_c_legacy_tools" ] && [ ! -L "$phase_c_legacy_tools" ] || { _pctb_why "+60 -f phase_c_legacy_tools     -L phase_c_legacy_tools"; return 1; }
+    [ "$(hash_file "$phase_c_legacy_tools")" = "$phase_c_legacy_tools_sha" ] || { _pctb_why "+61 hash_file phase_c_legacy_tools = phase_c_legacy_tools_sha"; return 1; }
+    phase_c_managed_path=$(manifest_value PATH "$phase_c_legacy_tools") || { _pctb_why "+62 phase_c_managed_path=manifest_value PATH phase_c_legacy_tools"; return 1; }
+    [ -n "$phase_c_managed_path" ] || { _pctb_why "+63 -n phase_c_managed_path"; return 1; }
     phase_c_managed_tools="$work_root/target-managed-tools.env"
     if [ -f "$phase_c_managed_tools" ] && [ ! -L "$phase_c_managed_tools" ]; then
       chmod u+w "$phase_c_managed_tools" 2>/dev/null || true
     fi
     SIMPLE_MANAGED_NATIVE_TOOLS=1 bootstrap_stage3_tool_authority_snapshot \
-      "$phase_c_managed_tools" "$phase_c_managed_path" "$source_root" || return 1
-    phase_c_managed_tools_sha=$(hash_file "$phase_c_managed_tools") || return 1
-    chmod 400 "$phase_c_managed_tools" || return 1
+      "$phase_c_managed_tools" "$phase_c_managed_path" "$source_root" || { _pctb_why "+69 phase_c_managed_tools phase_c_managed_path source_root"; return 1; }
+    phase_c_managed_tools_sha=$(hash_file "$phase_c_managed_tools") || { _pctb_why "+70 phase_c_managed_tools_sha=hash_file phase_c_managed_tools"; return 1; }
+    chmod 400 "$phase_c_managed_tools" || { _pctb_why "+71 chmod 400 phase_c_managed_tools"; return 1; }
     phase_c_runtime_identity=$(printf '%s\n' "$runtime_cache_identity" \
-      "$phase_c_runtime_snapshot_sha" "$phase_c_managed_tools_sha" | hash_stream) || return 1
+      "$phase_c_runtime_snapshot_sha" "$phase_c_managed_tools_sha" | hash_stream) || { _pctb_why "+73 phase_c_runtime_snapshot_sha phase_c_managed_tools_sha  hash_stream"; return 1; }
   fi
   tool_input_identity=$(bootstrap_phase_c_tool_input_identity "$verification_backend" \
-    "$phase_c_runtime_identity" "$target_c_identity" "$target_c_source_sha") || return 1
+    "$phase_c_runtime_identity" "$target_c_identity" "$target_c_source_sha") || { _pctb_why "+76 phase_c_runtime_identity target_c_identity target_c_source_sha"; return 1; }
   write_target_c_receipt_fields >>"$summary"
 }
 

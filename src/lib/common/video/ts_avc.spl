@@ -1,0 +1,159 @@
+use std.common.video.avc_input.{AvcNalUnit, AvcSampleBudget, AvcSampleByteLimit, AvcNalCountLimit, AvcNalLengthWidth, avc_parse_length_prefixed_sample}
+
+pub struct PesClock90khz:
+    ticks: i64
+
+pub struct AvcPesPayload:
+    pts: PesClock90khz
+    dts: PesClock90khz
+    length_prefixed: [u8]
+    units: [AvcNalUnit]
+
+fn word(b: [u8], i: i64) -> i64:
+    ((b[i] as i64) << 8) | (b[i+1] as i64)
+
+fn clock_field(b: [u8], i: i64, prefix: i64) -> Result<PesClock90khz, text>:
+    val h = b[i] as i64
+    if h >> 4 != prefix or (h & 1) != 1 or (word(b,i+1) & 1) != 1 or (word(b,i+3) & 1) != 1:
+        return Err("invalid PES timestamp")
+    Ok(PesClock90khz(ticks: (((h >> 1) & 7) << 30) | ((word(b,i+1) >> 1) << 15) | (word(b,i+3) >> 1)))
+
+fn parse_pes(b: [u8]) -> Result<AvcPesPayload, text>:
+    if b.len() < 14 or word(b,0) != 0 or b[2] != 1 or (b[3] as i64) >> 4 != 14 or ((b[6] as i64) & 240) != 128:
+        return Err("invalid video PES")
+    val size = word(b,4)
+    val flags = (b[7] as i64) >> 6
+    val data = 9 + (b[8] as i64)
+    if (size != 0 and size != b.len()-6) or flags < 2 or data < 14 or data >= b.len() or (flags == 3 and data < 19):
+        return Err("invalid PES length or timestamps")
+    val pts = clock_field(b,9,flags)?
+    var dts = pts
+    if flags == 3:
+        dts = clock_field(b,14,1)?
+    var packed: [u8] = []
+    var i = data
+    var start = -1
+    var zeros = 0
+    var count = 0
+    while i <= b.len():
+        if i < b.len() and b[i] == 0:
+            zeros = zeros + 1
+        elif i == b.len() or (zeros >= 2 and b[i] == 1):
+            if start >= 0:
+                val n = i - zeros - start
+                if n <= 0 or count >= 4096:
+                    return Err("invalid Annex B unit")
+                var shift = 24
+                while shift >= 0:
+                    packed.push(((n >> shift) & 255) as u8)
+                    shift = shift - 8
+                var j = start
+                while j < start+n:
+                    packed.push(b[j])
+                    j = j+1
+                count = count+1
+            start = i+1
+            zeros = 0
+        else:
+            if start < 0:
+                return Err("missing Annex B start code")
+            zeros = 0
+        i = i+1
+    if count == 0:
+        return Err("empty AVC payload")
+    val budget = AvcSampleBudget(max_sample_bytes: AvcSampleByteLimit(value: packed.len()), max_nal_units: AvcNalCountLimit(value: 4096))
+    match avc_parse_length_prefixed_sample(packed, AvcNalLengthWidth.FourBytes, budget):
+        case Ok(units): Ok(AvcPesPayload(pts: pts, dts: dts, length_prefixed: packed, units: units))
+        case Err(_): Err("invalid AVC NAL header")
+
+# Bounded single-program TS with packet-local PSI and PES-aligned Annex B NALs.
+# A zero-length video PES terminates at the next start or segment boundary.
+# This indexes NAL headers; it does not establish complete pictures.
+pub fn read_avc_pes(b: [u8]) -> Result<[AvcPesPayload], text>:
+    if b.len() == 0 or b.len() > 3145728 or b.len() % 188 != 0:
+        return Err("invalid TS segment size")
+    var pmt = -1
+    var program = -1
+    var video = -1
+    var cc = -1
+    var unit: [u8] = []
+    var result: [AvcPesPayload] = []
+    var base = 0
+    while base < b.len():
+        val end = base+188
+        val pid = word(b,base+1) & 8191
+        val ctl = b[base+3] as i64
+        val first = ((b[base+1] as i64) & 64) != 0
+        if b[base] != 71 or ((b[base+1] as i64) & 128) != 0 or (ctl & 192) != 0 or (ctl & 48) == 0:
+            return Err("invalid TS header")
+        var pos = base+4
+        if (ctl & 32) != 0:
+            if b[pos] != 0 and ((b[pos+1] as i64) & 128) != 0:
+                return Err("TS discontinuity indicated")
+            pos = pos+1+(b[pos] as i64)
+        if pos > end or ((ctl & 16) == 0 and pos != end) or ((ctl & 16) != 0 and pos == end):
+            return Err("invalid adaptation field")
+        if (ctl & 16) != 0 and (pid == 0 or pid == pmt):
+            if not first:
+                return Err("split PSI unsupported")
+            pos = pos+1+(b[pos] as i64)
+            if pos+8 > end:
+                return Err("truncated PSI")
+            val stop = pos+3+(word(b,pos+1) & 4095)-4
+            if stop+4 > end or stop < pos+8 or ((b[pos+1] as i64) & 192) != 128 or b[pos+6] != 0 or b[pos+7] != 0 or ((b[pos+5] as i64) & 1) != 1:
+                return Err("invalid PSI section")
+            var crc: i64 = 0xffffffff
+            var k = pos
+            while k < stop+4:
+                crc = crc ^ ((b[k] as i64) << 24)
+                var bits = 8
+                while bits > 0:
+                    val top = crc & 0x80000000
+                    crc = (crc << 1) & 0xffffffff
+                    if top != 0:
+                        crc = crc ^ 0x04c11db7
+                    bits = bits-1
+                k = k+1
+            if crc != 0:
+                return Err("invalid PSI checksum")
+            if pid == 0:
+                if b[pos] != 0 or stop != pos+12 or word(b,pos+8) == 0:
+                    return Err("expected single-program PAT")
+                val next = word(b,pos+10) & 8191
+                if next < 16 or next == 8191 or (pmt >= 0 and (pmt != next or program != word(b,pos+8))):
+                    return Err("invalid program map")
+                pmt = next
+                program = word(b,pos+8)
+            else:
+                if b[pos] != 2 or stop < pos+12 or word(b,pos+3) != program:
+                    return Err("invalid PMT")
+                var j = pos+12+(word(b,pos+10) & 4095)
+                var selected = -1
+                while j+5 <= stop:
+                    if b[j] == 27:
+                        if selected >= 0:
+                            return Err("ambiguous AVC stream")
+                        selected = word(b,j+1) & 8191
+                    j = j+5+(word(b,j+3) & 4095)
+                if j != stop or selected < 16 or selected == 8191 or selected == pmt or (video >= 0 and selected != video):
+                    return Err("invalid AVC mapping")
+                video = selected
+        elif (ctl & 16) != 0 and pid == video:
+            if cc >= 0 and ((cc+1) % 16) != (ctl & 15):
+                return Err("AVC packet discontinuity")
+            cc = ctl & 15
+            if first and unit.len() > 0:
+                if result.len() >= 4095:
+                    return Err("too many PES units")
+                result.push(parse_pes(unit)?)
+                unit = []
+            if not first and unit.len() == 0:
+                return Err("missing PES start")
+            while pos < end:
+                unit.push(b[pos])
+                pos = pos+1
+        base = end
+    if unit.len() == 0:
+        return Err("missing AVC PES")
+    result.push(parse_pes(unit)?)
+    Ok(result)

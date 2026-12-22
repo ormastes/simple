@@ -478,6 +478,8 @@ fn parse_comparison() -> i64:
                 val right = parse_null_coalesce()
                 left = expr_binary(82, left, right, 0)
         elif par_kind_get() == 83:
+            if parser_is_triple_gt():
+                break
             parser_advance()
             # G24: `>>` arrives as two 83 tokens
             if par_kind_get() == 83:
@@ -798,6 +800,8 @@ fn parse_binary_from(base: i64) -> i64:
                 val right = parse_null_coalesce()
                 left = expr_binary(82, left, right, 0)
         elif par_kind_get() == 83:
+            if parser_is_triple_gt():
+                break
             parser_advance()
             if par_kind_get() == 83:
                 parser_advance()
@@ -1518,12 +1522,248 @@ fn parser_postfix_span_from(base: i64) -> i64:
         return 0
     flat_span_new(span_start(base_span), lex_token_start_get(), span_line(base_span), span_col(base_span))
 
+fn parser_is_triple_lt() -> bool:
+    val k0 = par_kind_get()
+    if k0 != 82 and k0 != 86:
+        return false
+    val l0 = par_line_get()
+    val c0 = par_col_get()
+    val snap = lex_snapshot_save()
+    val (saved_nums, saved_text) = parser_tok_save()
+    parser_advance()
+    var matched = false
+    val k1 = par_kind_get()
+    if (k1 == 82 or k1 == 86) and par_line_get() == l0 and par_col_get() == c0 + 1:
+        parser_advance()
+        val k2 = par_kind_get()
+        if (k2 == 82 or k2 == 86) and par_line_get() == l0 and par_col_get() == c0 + 2:
+            matched = true
+    lex_snapshot_rollback(snap)
+    parser_tok_restore(saved_nums, saved_text)
+    matched
+
+fn parser_try_consume_triple_lt() -> bool:
+    val k0 = par_kind_get()
+    if k0 != 82 and k0 != 86:
+        return false
+    val l0 = par_line_get()
+    val c0 = par_col_get()
+    val snap = lex_snapshot_save()
+    val (saved_nums, saved_text) = parser_tok_save()
+    parser_advance()
+    val k1 = par_kind_get()
+    if (k1 == 82 or k1 == 86) and par_line_get() == l0 and par_col_get() == c0 + 1:
+        parser_advance()
+        val k2 = par_kind_get()
+        if (k2 == 82 or k2 == 86) and par_line_get() == l0 and par_col_get() == c0 + 2:
+            parser_advance()
+            lex_snapshot_commit(snap)
+            return true
+    lex_snapshot_rollback(snap)
+    parser_tok_restore(saved_nums, saved_text)
+    false
+
+fn parser_is_triple_gt() -> bool:
+    if par_kind_get() != 83:
+        return false
+    val l0 = par_line_get()
+    val c0 = par_col_get()
+    val snap = lex_snapshot_save()
+    val (saved_nums, saved_text) = parser_tok_save()
+    parser_advance()
+    var matched = false
+    if par_kind_get() == 83 and par_line_get() == l0 and par_col_get() == c0 + 1:
+        parser_advance()
+        if par_kind_get() == 83 and par_line_get() == l0 and par_col_get() == c0 + 2:
+            matched = true
+    lex_snapshot_rollback(snap)
+    parser_tok_restore(saved_nums, saved_text)
+    matched
+
+fn parser_skip_kernel_launch_layout() -> ():
+    while true:
+        val k = par_kind_get()
+        if k == 180 or k == 181 or k == 182:
+            parser_advance()
+        else:
+            break
+
+fn parser_expect_triple_gt() -> bool:
+    parser_skip_kernel_launch_layout()
+    if par_kind_get() == 83:
+        val l0 = par_line_get()
+        val c0 = par_col_get()
+        val snap = lex_snapshot_save()
+        val (saved_nums, saved_text) = parser_tok_save()
+        parser_advance()
+        if par_kind_get() == 83 and par_line_get() == l0 and par_col_get() == c0 + 1:
+            parser_advance()
+            if par_kind_get() == 83 and par_line_get() == l0 and par_col_get() == c0 + 2:
+                parser_advance()
+                lex_snapshot_commit(snap)
+                return true
+        lex_snapshot_rollback(snap)
+        parser_tok_restore(saved_nums, saved_text)
+    parser_error("expected '>>>' to close kernel launch configuration")
+    false
+
+# GPU kernel launch postfix tail after consuming `<<<`:
+#   kernel<<<grid: g, block: b[, stream: s][, shared: sh]>>>(args)
+#   kernel<<<g, b[, sh[, s]]>>>(args)
+# Encodes into EXPR_CALL with leading synthetic ":grid" and ":block" arg_names
+# (plus optional ":stream" and ":shared"), which _FlatAstBridge lowers to
+# ExprKind.KernelLaunch and core interpreter dispatches via gpu_launch_emulated.
+fn parse_kernel_launch_tail(kernel_eid: i64) -> i64:
+    val kl_start = lex_token_start_get()
+    val kl_line = par_line_get()
+    val kl_col = par_col_get()
+    var grid_eid: i64 = -1
+    var block_eid: i64 = -1
+    var stream_eid: i64 = -1
+    var shared_eid: i64 = -1
+    var pos_idx: i64 = 0
+    var saw_named: bool = false
+
+    parser_skip_kernel_launch_layout()
+    if parser_is_triple_gt():
+        parser_error("kernel launch requires 'grid' and 'block' configuration slots")
+
+    while not parser_is_triple_gt() and par_kind_get() != 190:
+        parser_skip_kernel_launch_layout()
+        if parser_is_triple_gt() or par_kind_get() == 190:
+            break
+
+        # Detect `<label> :` (excluding `do:` block expression opener)
+        var slot_label = ""
+        val cur_k = par_kind_get()
+        if cur_k != 195:
+            var cand = ""
+            if cur_k == 6:
+                cand = par_text_get()
+            else:
+                val kw_nm = tok_kind_name(cur_k)
+                if keyword_lookup(kw_nm) == cur_k:
+                    cand = kw_nm
+            if cand != "" and cand != "unsafe" and cand != "danger":
+                val lbl_snap = lex_snapshot_save()
+                val (lbl_nums, lbl_text) = parser_tok_save()
+                parser_advance()
+                if par_kind_get() == 161:
+                    parser_advance()
+                    lex_snapshot_commit(lbl_snap)
+                    slot_label = cand
+                else:
+                    lex_snapshot_rollback(lbl_snap)
+                    parser_tok_restore(lbl_nums, lbl_text)
+
+        if slot_label != "":
+            saw_named = true
+            if slot_label == "grid":
+                if grid_eid >= 0:
+                    parser_error("duplicate kernel launch slot 'grid'")
+                val v = parse_expr()
+                if grid_eid < 0:
+                    grid_eid = v
+            elif slot_label == "block":
+                if block_eid >= 0:
+                    parser_error("duplicate kernel launch slot 'block'")
+                val v = parse_expr()
+                if block_eid < 0:
+                    block_eid = v
+            elif slot_label == "stream":
+                if stream_eid >= 0:
+                    parser_error("duplicate kernel launch slot 'stream'")
+                val v = parse_expr()
+                if stream_eid < 0:
+                    stream_eid = v
+            elif slot_label == "shared":
+                if shared_eid >= 0:
+                    parser_error("duplicate kernel launch slot 'shared'")
+                val v = parse_expr()
+                if shared_eid < 0:
+                    shared_eid = v
+            else:
+                parser_error("unknown kernel launch slot '" + slot_label + "'; expected 'grid', 'block', 'stream', or 'shared'")
+                val _ = parse_expr()
+        else:
+            if saw_named:
+                parser_error("positional kernel launch slot cannot follow a named slot")
+                val _ = parse_expr()
+            else:
+                val v = parse_expr()
+                if pos_idx == 0:
+                    grid_eid = v
+                elif pos_idx == 1:
+                    block_eid = v
+                elif pos_idx == 2:
+                    shared_eid = v
+                elif pos_idx == 3:
+                    stream_eid = v
+                else:
+                    parser_error("too many kernel launch slots; expected at most 4 (grid, block, shared, stream)")
+                pos_idx = pos_idx + 1
+
+        if parser_has_errors():
+            break
+        parser_skip_kernel_launch_layout()
+        if par_kind_get() == 160:
+            parser_advance()
+        else:
+            break
+
+    if not parser_has_errors():
+        val closed = parser_expect_triple_gt()
+        if closed:
+            if grid_eid < 0:
+                parser_error("kernel launch is missing required 'grid' slot")
+            elif block_eid < 0:
+                parser_error("kernel launch is missing required 'block' slot")
+
+    if grid_eid < 0:
+        grid_eid = expr_int_lit(1, 0)
+    if block_eid < 0:
+        block_eid = expr_int_lit(1, 0)
+
+    var kl_args: [i64] = [grid_eid, block_eid]
+    var kl_names: [text] = [":grid", ":block"]
+    if stream_eid >= 0:
+        kl_args.push(stream_eid)
+        kl_names.push(":stream")
+    if shared_eid >= 0:
+        kl_args.push(shared_eid)
+        kl_names.push(":shared")
+
+    if not parser_has_errors():
+        parser_expect(140)
+        var after_lparen = par_kind_get()
+        if after_lparen != 141:
+            val first_arg = parse_call_arg(false)
+            kl_args.push(first_arg.0)
+            kl_names.push(first_arg.1)
+            after_lparen = par_kind_get()
+            while true:
+                if after_lparen != 160:
+                    break
+                parser_advance()
+                after_lparen = par_kind_get()
+                if after_lparen == 141:
+                    break
+                val next_arg = parse_call_arg(false)
+                kl_args.push(next_arg.0)
+                kl_names.push(next_arg.1)
+                after_lparen = par_kind_get()
+        parser_expect_close_no_unit_suffix(141)
+
+    val kl_span = flat_span_new(kl_start, lex_token_start_get(), kl_line, kl_col)
+    expr_call_named(kernel_eid, kl_args, kl_names, kl_span)
+
 fn parse_postfix_on(base_expr: i64) -> i64:
     # Continue postfix parsing from an already-parsed base expression
     # Disambiguate Ident<TypeArgs>.method() vs Ident < expr (binary less-than).
     var explicit_call_types: [i64] = []
     if (expr_get_tag(base_expr) == EXPR_IDENT and
-        (par_kind_get() == 82 or par_kind_get() == 86)):
+        (par_kind_get() == 82 or par_kind_get() == 86) and
+        not parser_is_triple_lt()):
         val parsed_types = try_skip_ident_generic_args(expr_get_str(base_expr))
         if par_kind_get() == 140:
             explicit_call_types = parsed_types
@@ -1677,6 +1917,8 @@ fn parse_postfix_on(base_expr: i64) -> i64:
                 base = expr_call_named(base, call_args, call_arg_names, ppo_call_span)
                 expr_set_call_type_args(base, explicit_call_types)
             explicit_call_types = []
+        elif (kind == 82 or kind == 86) and parser_try_consume_triple_lt():
+            base = parse_kernel_launch_tail(base)
         elif kind == TOK_ARROW and arrow_update_active():
             base = parse_arrow_update(base)
         elif kind == 131:
@@ -1774,7 +2016,8 @@ fn parse_postfix() -> i64:
     # Disambiguate Ident<TypeArgs>.method() vs Ident < expr (binary less-than).
     var explicit_call_types: [i64] = []
     if (expr_get_tag(base) == EXPR_IDENT and
-        (par_kind_get() == 82 or par_kind_get() == 86)):
+        (par_kind_get() == 82 or par_kind_get() == 86) and
+        not parser_is_triple_lt()):
         val parsed_types = try_skip_ident_generic_args(expr_get_str(base))
         if par_kind_get() == 140:
             explicit_call_types = parsed_types
@@ -1867,7 +2110,7 @@ fn parse_postfix() -> i64:
             # bare-identifier path uses: it commits only when the closing `>` is
             # followed by `.` or `(`, and backtracks transparently otherwise, so
             # a genuine `a.b < c` comparison is unaffected.
-            if par_kind_get() == 82 or par_kind_get() == 86:
+            if (par_kind_get() == 82 or par_kind_get() == 86) and not parser_is_triple_lt():
                 try_skip_ident_generic_args("")
             # Check for method call: obj.method(args)
             var pp_after_member = par_kind_get()
@@ -1945,6 +2188,8 @@ fn parse_postfix() -> i64:
             explicit_call_types = []
             if parser_expr_trace_line_enabled():
                 eprint("[parser-expr] call:done callee={expr_get_str(base)} argc={call_args.len()}")
+        elif (kind == 82 or kind == 86) and parser_try_consume_triple_lt():
+            base = parse_kernel_launch_tail(base)
         elif kind == TOK_ARROW and arrow_update_active():
             base = parse_arrow_update(base)
         elif kind == 131:

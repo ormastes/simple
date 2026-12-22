@@ -2217,10 +2217,19 @@ fn expr_escapes_enclosing_fn(expr: &simple_parser::ast::Expr) -> bool {
         E::Call { callee, args } => {
             expr_escapes_enclosing_fn(callee) || args.iter().any(|a| expr_escapes_enclosing_fn(&a.value))
         }
-        E::KernelLaunch { kernel, grid, block, args } => {
+        E::KernelLaunch {
+            kernel,
+            grid,
+            block,
+            stream,
+            shared,
+            args,
+        } => {
             expr_escapes_enclosing_fn(kernel)
                 || expr_escapes_enclosing_fn(grid)
                 || expr_escapes_enclosing_fn(block)
+                || stream.as_deref().is_some_and(expr_escapes_enclosing_fn)
+                || shared.as_deref().is_some_and(expr_escapes_enclosing_fn)
                 || args.iter().any(|a| expr_escapes_enclosing_fn(&a.value))
         }
         E::MethodCall { receiver, args, .. } | E::OptionalMethodCall { receiver, args, .. } => {

@@ -280,11 +280,15 @@ pub(super) fn eval_call_expr(
             kernel,
             grid,
             block,
+            stream,
+            shared,
             args,
         } => Ok(Some(eval_kernel_launch(
             kernel,
             grid,
             block,
+            stream.as_deref(),
+            shared.as_deref(),
             args,
             env,
             functions,
@@ -1737,6 +1741,8 @@ fn eval_kernel_launch(
     kernel: &Expr,
     grid: &Expr,
     block: &Expr,
+    stream: Option<&Expr>,
+    shared: Option<&Expr>,
     args: &[Argument],
     env: &mut Env,
     functions: &mut HashMap<String, Arc<FunctionDef>>,
@@ -1763,6 +1769,36 @@ fn eval_kernel_launch(
         evaluate_expr(block, env, functions, classes, enums, impl_methods)?,
         "block",
     )?;
+    if let Some(shared_expr) = shared {
+        let shared_v = evaluate_expr(shared_expr, env, functions, classes, enums, impl_methods)?;
+        match shared_v {
+            Value::Int(n) if n >= 0 => {}
+            other => {
+                return Err(CompileError::semantic_with_context(
+                    format!(
+                        "kernel launch `<<<>>>` shared slot must be a non-negative int byte count, got {other:?}"
+                    ),
+                    ErrorContext::new().with_code(codes::TYPE_MISMATCH),
+                ));
+            }
+        }
+    }
+    if let Some(stream_expr) = stream {
+        let stream_v = evaluate_expr(stream_expr, env, functions, classes, enums, impl_methods)?;
+        let valid_stream = match &stream_v {
+            Value::Int(n) => *n >= 0,
+            Value::Object { fields, .. } => matches!(fields.get("handle"), Some(Value::Int(n)) if *n >= 0),
+            _ => false,
+        };
+        if !valid_stream {
+            return Err(CompileError::semantic_with_context(
+                format!(
+                    "kernel launch `<<<>>>` stream slot must be a non-negative int handle or CudaStream, got {stream_v:?}"
+                ),
+                ErrorContext::new().with_code(codes::TYPE_MISMATCH),
+            ));
+        }
+    }
     let closure_expr = Expr::Lambda {
         params: Vec::new(),
         body: Box::new(Expr::Call {

@@ -186,6 +186,156 @@ fn group_test_coff_object(writable: bool = false) -> [u8]:
     out.push(0)
     group_test_u32(out, 4)
 
+# The .text section renamed through the string table: name field = field,
+# string table = ".text$group_long".
+fn group_test_coff_long_name_object(field: [u8]) -> [u8]:
+    val base = group_test_coff_object()
+    val name = group_test_name8([], field)
+    var out: [u8] = []
+    var i = 0
+    while i < 111:
+        out.push(if i >= 20 and i < 28: name[i - 20] else: base[i])
+        i = i + 1
+    val long_name = ".text$group_long".bytes()
+    out = group_test_u32(out, 4 + long_name.len() + 1)
+    for byte in long_name:
+        out.push(byte)
+    out.push(0)
+    out
+
+# The COFF object plus one unreferenced external symbol whose 8-byte short name
+# is name. Symbol count at offset 12; symbol table ends at 111.
+fn group_test_coff_extra_symbol_object(name: [u8]) -> [u8]:
+    var out = group_test_coff_object()[0:111]
+    out[12] = 3
+    out = group_test_name8(out, name)
+    out = group_test_u32(out, 0)
+    out = group_test_u16(out, 0)
+    out = group_test_u16(out, 0)
+    out.push(2)
+    out.push(0)
+    group_test_u32(out, 4)
+
+# Headers only: a 5-byte .text whose raw data lies outside the object, then one
+# .bss per virtual size. The bad .text stops section loading before any
+# zero-fill, so no declared size is ever allocated here.
+fn group_test_coff_bss_object(virtual_sizes: [i64]) -> [u8]:
+    val count = virtual_sizes.len() + 1
+    var out: [u8] = []
+    out = group_test_u16(out, 0x8664)
+    out = group_test_u16(out, count)
+    out = group_test_u32(out, 0)
+    out = group_test_u32(out, 20 + count * 40)
+    out = group_test_u32(out, 1)
+    out = group_test_u32(out, 0)
+    for index in 0..count:
+        val text_section = index == 0
+        out = group_test_name8(out, if text_section: ".text".bytes() else: ".bss".bytes())
+        out = group_test_u32(out, if text_section: 0 else: virtual_sizes[index - 1])
+        out = group_test_u32(out, 0)
+        out = group_test_u32(out, if text_section: 5 else: 0)
+        out = group_test_u32(out, if text_section: 1000000 else: 0)
+        out = group_test_u32(out, 0)
+        out = group_test_u32(out, 0)
+        out = group_test_u32(out, 0)
+        out = group_test_u32(out, if text_section: 0x60000020 else: 0xC0000080)
+    for _ in 0..18:
+        out.push(0)
+    group_test_u32(out, 4)
+
+# A 1-byte .text of unsupported type (refused before any zero-fill), then one
+# NOBITS .bss per size, patched into sh_size.
+fn group_test_elf_bss_object(sizes: [i64]) -> [u8]:
+    var sections: [ElfWriterSection] = [
+        ElfWriterSection(".text", 14, 6, [195], 0, 0)]
+    for index in 0..sizes.len():
+        sections.push(ElfWriterSection(".bss.{index}", 8, 3, [], 0, 0))
+    val raw = elf_write_object(elf_writer_config_x86_64(), sections,
+        [ElfWriterSymbol("group_alpha", 0x12, 0, 1, 0, 1)], [])
+    var bytes: [u8] = []
+    for byte in raw:
+        bytes.push(byte as u8)
+    val headers = (bytes[40] as i64) | ((bytes[41] as i64) << 8)
+    for index in 0..sizes.len():
+        val at = headers + (index + 2) * 64 + 32
+        val size = group_test_u32([], sizes[index])
+        for part in 0..4:
+            bytes[at + part] = size[part]
+    bytes
+
+fn group_test_u32_at(bytes: [u8], at: i64) -> i64:
+    (bytes[at] as i64) | ((bytes[at + 1] as i64) << 8) |
+        ((bytes[at + 2] as i64) << 16) | ((bytes[at + 3] as i64) << 24)
+
+# Verbatim clang 23 output for
+#   int group_zero[6]; int group_fn(void) { return 7; }
+# clang --target=x86_64-pc-windows-msvc -O1 -fno-ident -fno-addrsig -c
+# Its .bss header (offset 100) has VirtualSize 0, SizeOfRawData 24 and
+# PointerToRawData 0; the -gnu object differs only in section alignment.
+fn group_test_clang_bss_object(virtual_size: i64 = 0, raw_size: i64 = 24,
+        raw_at: i64 = 0) -> [u8]:
+    val hex = (
+        "6486040034f3296bee0000000d000000000000002e74657874000000000000000000000006000000b400000000000000" +
+        "0000000000000000200050602e64617461000000000000000000000000000000ba000000000000000000000000000000" +
+        "400030c02e6273730000000000000000000000001800000000000000000000000000000000000000800040c02e646562" +
+        "75672453000000000000000034000000ba00000000000000000000000000000040003042b807000000c304000000f100" +
+        "0000280000000a00011100000000000000001a003c1100000000d0000000000000000000ea5900000000000000002e74" +
+        "65787400000000000000010000000301060000000000000002ded4460100000000002e64617461000000000000000200" +
+        "000003010000000000000000000000000200000000002e62737300000000000000000300000003011800000000000000" +
+        "000000000300000000002e6465627567245300000000040000000301340000000000000051961cef0400000000004066" +
+        "6561742e303000000000ffff0000030067726f75705f666e000000000100200002000000000004000000000000000300" +
+        "000002002e66696c6500000000000000feff00006701742e630000000000000000000000000000000f00000067726f75" +
+        "705f7a65726f00").bytes()
+    var out: [u8] = []
+    var i = 0
+    while i < hex.len():
+        val high = hex[i] as i64
+        val low = hex[i + 1] as i64
+        out.push(((if high > 57: high - 87 else: high - 48) * 16 +
+            (if low > 57: low - 87 else: low - 48)) as u8)
+        i = i + 2
+    val fields = group_test_u32(group_test_u32([], raw_size), raw_at)
+    val virtual_field = group_test_u32([], virtual_size)
+    for part in 0..4:
+        out[108 + part] = virtual_field[part]
+        out[116 + part] = fields[part]
+        out[120 + part] = fields[4 + part]
+    out
+
+# Bytes of the SMF section that holds the named symbol.
+fn group_test_symbol_section(wire: [u8], name: text) -> [u8]:
+    var reader = SmfReaderMemory.from_data(wire).unwrap()
+    val symbol = reader.lookup_symbol(name).unwrap()
+    val at = reader.header.section_table_offset + (symbol.section_index as i64) * 64
+    val start = group_test_u32_at(wire, at + 8)
+    wire[start:start + group_test_u32_at(wire, at + 16)]
+
+fn group_test_zeros(count: i64) -> [u8]:
+    var out: [u8] = []
+    for _ in 0..count:
+        out.push(0)
+    out
+
+# count one-byte code sections aligned to 64 KiB, the last holding last_size
+# bytes. The symbol's section index is invalid, which ends parsing before any
+# alignment padding is written.
+fn group_test_elf_aligned_code_object(count: i64, last_size: i64) -> [u8]:
+    var sections: [ElfWriterSection] = []
+    for index in 0..count:
+        sections.push(ElfWriterSection(".text", 1, 6, [195], 0, 0))
+    val raw = elf_write_object(elf_writer_config_x86_64(), sections,
+        [ElfWriterSymbol("group_alpha", 0x12, 0, 60000, 0, 1)], [])
+    var bytes: [u8] = []
+    for byte in raw:
+        bytes.push(byte as u8)
+    val headers = group_test_u32_at(bytes, 40)
+    val alignment = group_test_u32([], 65536)
+    for index in 0..count:
+        for part in 0..4:
+            bytes[headers + (index + 1) * 64 + 48 + part] = alignment[part]
+    bytes[headers + count * 64 + 32] = last_size as u8
+    bytes
+
 describe "group object SMF adapter":
     it "round-trips two ELF functions and a real external relocation":
         step("Package the emitted ELF object and read its function extents and relocation")
@@ -235,6 +385,85 @@ describe "group object SMF adapter":
         expect(ordered[relocs[0].symbol_index].name).to_equal("group_ex")
         expect(relocs[0].reloc_type).to_equal(2)
         expect(relocs[0].addend).to_equal(-4)
+
+    it "resolves a COFF long section name through the string table":
+        step("Package an object whose section name is the string-table offset /4")
+        val converted = smf_group_object_from_bytes_v1(
+            group_test_coff_long_name_object([47, 52]), "windows", "x86_64")
+        expect(converted.is_ok()).to_equal(true)
+        var reader = SmfReaderMemory.from_data(converted.unwrap()).unwrap()
+        val caller = reader.lookup_symbol("group_ca").unwrap()
+        expect(reader.read_code(caller).unwrap()).to_equal([232, 0, 0, 0, 0])
+        step("Refuse a non-decimal and an out-of-range offset by name")
+        expect(smf_group_object_from_bytes_v1(
+            group_test_coff_long_name_object([47, 52, 120]),
+            "windows", "x86_64").unwrap_err()).to_equal("COFF long section name offset is invalid")
+        expect(smf_group_object_from_bytes_v1(
+            group_test_coff_long_name_object([47, 57, 57]),
+            "windows", "x86_64").unwrap_err()).to_equal("COFF string-table offset is invalid")
+        step("Refuse a signed offset and the base64 // form by name")
+        expect(smf_group_object_from_bytes_v1(
+            group_test_coff_long_name_object("/+4".bytes()),
+            "windows", "x86_64").unwrap_err()).to_equal("COFF long section name offset is invalid")
+        expect(smf_group_object_from_bytes_v1(
+            group_test_coff_long_name_object("//AAAAAA".bytes()),
+            "windows", "x86_64").unwrap_err()).to_equal("COFF long section name offset is invalid")
+
+    it "reports an unreferenced COFF symbol whose short name is not UTF-8":
+        step("The same object with a valid extra name is accepted")
+        expect(smf_group_object_from_bytes_v1(
+            group_test_coff_extra_symbol_object("spare".bytes()),
+            "windows", "x86_64").is_ok()).to_equal(true)
+        step("An invalid byte is an error, not a dropped symbol")
+        expect(smf_group_object_from_bytes_v1(
+            group_test_coff_extra_symbol_object([0x61, 0xFF]),
+            "windows", "x86_64").unwrap_err()).to_equal("object string is not valid UTF-8")
+
+    it "zero-fills a clang COFF .bss instead of reading the object header":
+        step("The exact clang object: size in SizeOfRawData, raw pointer 0")
+        val converted = smf_group_object_from_bytes_v1(
+            group_test_clang_bss_object(), "windows", "x86_64").unwrap()
+        expect(group_test_symbol_section(converted, "group_zero")).to_equal(group_test_zeros(24))
+        step("A raw pointer is ignored, and SizeOfRawData wins over VirtualSize")
+        val pointed = smf_group_object_from_bytes_v1(
+            group_test_clang_bss_object(4096, 24, 180), "windows", "x86_64").unwrap()
+        expect(group_test_symbol_section(pointed, "group_zero")).to_equal(group_test_zeros(24))
+        step("A .bss larger than the object file is accepted")
+        val large = smf_group_object_from_bytes_v1(
+            group_test_clang_bss_object(0, 1000), "windows", "x86_64").unwrap()
+        expect(group_test_symbol_section(large, "group_zero")).to_equal(group_test_zeros(1000))
+        step("VirtualSize is the size only when SizeOfRawData is 0")
+        val virtual_only = smf_group_object_from_bytes_v1(
+            group_test_clang_bss_object(40, 0), "windows", "x86_64").unwrap()
+        expect(group_test_symbol_section(virtual_only, "group_zero")).to_equal(group_test_zeros(40))
+
+    it "caps total section bytes across the object before allocating":
+        val section_cap = 67108864
+        step("COFF: exactly 128 MiB passes the cap and reaches the bad .text")
+        expect(smf_group_object_from_bytes_v1(
+            group_test_coff_bss_object([section_cap, section_cap - 5]),
+            "windows", "x86_64").unwrap_err()).to_equal("COFF allocated section extends beyond object")
+        step("COFF: one byte more is refused by the cap")
+        expect(smf_group_object_from_bytes_v1(
+            group_test_coff_bss_object([section_cap, section_cap - 4]),
+            "windows", "x86_64").unwrap_err()).to_equal("object sections exceed total size bound")
+        step("ELF: the same boundary over NOBITS sections")
+        expect(smf_group_object_from_bytes_v1(
+            group_test_elf_bss_object([section_cap, section_cap - 1]),
+            "linux", "x86_64").unwrap_err()).to_equal("ELF allocated section has unsupported type: .text")
+        expect(smf_group_object_from_bytes_v1(
+            group_test_elf_bss_object([section_cap, section_cap]),
+            "linux", "x86_64").unwrap_err()).to_equal("object sections exceed total size bound")
+
+    it "bounds aligned code layout before writing its padding":
+        step("1025 sections ending at exactly 64 MiB pass and reach the bad symbol")
+        expect(smf_group_object_from_bytes_v1(
+            group_test_elf_aligned_code_object(1025, 0),
+            "linux", "x86_64").unwrap_err()).to_equal("ELF symbol has unsupported section index")
+        step("One code byte past 64 MiB is refused")
+        expect(smf_group_object_from_bytes_v1(
+            group_test_elf_aligned_code_object(1025, 1),
+            "linux", "x86_64").unwrap_err()).to_equal("object has no bounded machine code")
 
     it "keeps local function relocation targets private and index-addressable":
         step("Package a local ELF function referenced by another code symbol")

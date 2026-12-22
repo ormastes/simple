@@ -561,4 +561,49 @@ Binary: `<frozen-wave-q-base-seed>` (`b971462491a23d668f82529274bed61f1fa738cad1
 - Status: **OPEN (P3)**
 - Remaining non-passing `<60s` solo: **`18` of `40` real specs** (`12` frozen `src/os` specs in `ormastes/simple-os` + `6` non-frozen `>60s` AST-interpreter throughput specs).
 
+---
+
+## Update 2026-12-22 (Wave R3, `linux_aarch64`, `FIX_SHA=1bd66fbc4888e3a09652c2103a30292f828e9c3f`)
+
+Evidence: [wave_r3_excluded_specs_speedup_2026-12-22.md](../evidence/wave_r3_excluded_specs_speedup_2026-12-22.md).
+Binary: `<wave-r-base-seed>` (`b971462491a23d668f82529274bed61f1fa738cad10d7ef8bcfbb326270668d5`), `systemd-run --user --scope -q -p MemoryMax=4G env SIMPLE_LIB=src`.
+
+### Root-Cause Optimizations Landed (Zero `src/os/`, `src/compiler_rust/`, or `font_types.spl` edits)
+
+1. **`src/lib/common/ui/theme_package_wire.spl`:** bulk `.bytes()` (`0.097ms` vs `115ms` on 23.7KB Aetheric CSS), single-pass LUT hex encode with ASCII fast-path (retaining full canonical UTF-8 validation + roundtrip on non-ASCII), inlined hex nibble decode, `for code in raw:` envelope scan, and COW push fix on `active_shadows`/`inactive_shadows`. Install-wire encode `3,033ms -> 500ms` (**6.07x**); decode `3,370ms -> 993ms` (**3.39x**).
+2. **`src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_core_{types,css_rules}.spl`:** `O(1)` `prop_index`/`memo_dict` on `CssVarResolutionState` (`ppc_var_us` `297.8ms -> 98.8ms`, **3.01x**), retained stripped `<style>` contents across pass 1/2, and `var(--name)` fast-skip + cached `{`/`}` offsets in `_css_collect_scoped_custom_props` (`ppc_props_us` `230.8ms -> 155.6ms`, **-32.6%**). Total `pp_css_us` `885.3ms -> 599.9ms` (**-32.2%**).
+
+### Measured Spec Results
+
+- `test/01_unit/os/compositor/simple_web_window_renderer_spec.spl`: `394s rc=1` (§2a) / `timeout 60.04s rc=124` (Wave Q4) -> **`65.62s`, `28 executed, 27 passed, 1 failed (rc=1)`**, `MAXRSS_KB=1114964` (**6.0x** speedup; single pre-existing failure: `keeps unchanged content identity stable and changes it on mutation`).
+- `test/01_unit/lib/common/web/browser_session_security_boundary_spec.spl`: **`timeout 70.42s rc=124`**, `MAXRSS_KB=3027856` (`~31s` module load, `2.73s` one-time runtime template create, `4.52s` `dowhile_50k`; completes `10/45` with 3 failures: recursion limit, nested loop budget `0 != 1`, cross-origin history warning text).
+- Sibling unit specs (all **PASS**): `theme_package_wire_spec` (`17/17`), `theme_wire_number_codepoint_bound_spec` (`6/6`), `theme_package_wire_native_abi_probe_spec` (`2/2`), `css_var_aetheric_theme_sheet_host_spec` (`2/2`, `4.06s`), `css_var_unresolved_fail_closed_spec` (`8/8`, `4.17s`), `css_box_shadow_and_supports_spec` (`22/22`, `1.82s`).
+- `unicode_17_0_0_spec.spl` (1.11M-scalar loop) and `hwir_zca_target_trap_exhaustive_oracle_spec.spl` (262,144 × ~1,500-op HWIR evaluations) remain AST-interpreter throughput bound; `simple_web_renderer_spec.spl` (123 examples) and `browser_session_fetch_wasm_chain_spec.spl` (250 examples) were not re-run solo.
+- Status remains **`OPEN (P3)`** (`18/40` real specs remain non-passing `<60s` solo).
+
+---
+
+## Update 2026-12-22 (Wave S3, `linux_aarch64`, `FIX_SHA=f66b88c96e0f75d8047ca8760536f405e264a0c9`)
+
+Evidence: [wave_s3_web_renderer_p2_and_checksum_2026-12-22.md](../evidence/wave_s3_web_renderer_p2_and_checksum_2026-12-22.md).
+Binary: `<wave-s-base-seed>` (`b971462491a23d668f82529274bed61f1fa738cad10d7ef8bcfbb326270668d5`), `systemd-run --user --scope -q -p MemoryMax=4G env SIMPLE_LIB=src`.
+
+### Wave R3 P2 Cleanups Landed
+
+1. `src/lib/common/ui/theme_package_wire.spl`: removed unused `_theme_wire_hex_nibble_byte`; added O(1) `if encoded.byte_len() != n * 2: return Err(...)` guard in `_theme_wire_hex_encode`.
+2. `src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_core_{types,css_rules}.spl`: removed write-only dead fields `memo_names`/`memo_values`/`memo_count`; replaced `state.prop_index[prop_name] ?? -1` with explicit `if state.prop_index.has(prop_name): state.prop_index[prop_name] else: -1`.
+
+### Measured Spec Results
+
+- `test/01_unit/os/compositor/simple_web_window_renderer_spec.spl`: **`28 executed, 27 passed, 1 failed (rc=1)`**, **`69.39s`** (`Duration: 67655ms`, wrapper `MAXRSS=129920K`). Single failure: `keeps unchanged content identity stable and changes it on mutation` (`expected 2172276232888889231 to equal 2172276232893633702`).
+- Sibling unit specs (all **PASS**): `theme_package_wire_spec` (`17/17`, `55.71s`), `theme_wire_number_codepoint_bound_spec` (`6/6`, `0.95s`), `theme_package_wire_native_abi_probe_spec` (`2/2`, `3.58s`), `css_var_aetheric_theme_sheet_host_spec` (`2/2`, `4.28s`), `css_var_unresolved_fail_closed_spec` (`8/8`, `4.42s`), `css_box_shadow_and_supports_spec` (`22/22`, `1.94s`).
+
+### Root Cause of `first.checksum != second.checksum`
+
+**Not in frozen `src/os/` or `browser_engine/`.** Reproduced standalone via two consecutive `simple_web_layout_render_html_readback_engine2d_result("<html><body><b>same pixels</b></body></html>", 96, 48, "software")` calls (`591` differing pixels).
+- **Exact site:** `src/lib/nogc_sync_mut/text_layout/font_renderer.spl:2626-2639` (`FontRenderer._lcd_publish_cells`).
+- When `lcd_defer_cells = true` (`font_renderer.spl:4726`) on a cold `_glyph_raster_values` cache and fresh `FontRenderer`, `_stage_batch` (`font_renderer.spl:2719`) sets `self.staged_atlas_empty = true` because 0 cells were inserted before deferred resolution. After `_lcd_resolve_deferred_cells` inserts cells into `atlas_live`, `_lcd_publish_cells` never clears `self.staged_atlas_empty = false`. `Engine2D._draw_font_batch_staged` (`src/lib/gc_async_mut/gpu/engine2d/engine.spl:4251`) therefore passes an empty atlas, `_draw_font_batch_plan` rejects on `transparent-atlas` (`engine.spl:4355`), and `draw_ir_adv.spl:3388` falls back to bitmap glyphs. Render 2 hits module-level `_glyph_raster_values` (`font_renderer.spl:3161`), inserts cells before `_stage_batch`, and paints `FontRenderer` glyphs.
+- Not edited here because `src/lib/nogc_sync_mut/text_layout/font_renderer.spl` is outside Lane S3's owned files.
+- Status remains **`OPEN (P3)`** (`18/40` real specs remain non-passing `<60s` solo).
+
 

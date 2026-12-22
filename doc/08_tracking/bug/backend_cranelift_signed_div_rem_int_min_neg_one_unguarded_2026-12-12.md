@@ -48,3 +48,12 @@ operand. Spec: `test/01_unit/compiler/mir/cranelift_codegen_state_div_guard_spec
   - `test/01_unit/compiler/mir/cranelift_signed_div_guard_prevention_spec.spl`: PASS (`1/1 ... ok`, `rc=0`, `132.69s`)
   - `test/01_unit/compiler/mir/cranelift_codegen_state_div_guard_spec.spl`: TIMEOUT (`242.03s`, >240s bound)
 - **Disposition:** Kept `verification_pending`. Reproducer timed out in SCV/HIR startup, and live native Cranelift execution / Stage 3-4 qualification remains pending.
+
+## 2026-12-22 Linux aarch64 Verification (Wave R Lane R4)
+
+- **Host / Binary:** `linux_aarch64`, `source_sha=f44a9429e0d97992418a0350c917d821af11e994`, frozen seed (`b971462491a23d668f82529274bed61f1fa738cad10d7ef8bcfbb326270668d5`).
+- **Measured results:**
+  - `test/01_unit/compiler/mir/cranelift_codegen_state_div_guard_spec.spl`: **5/5 PASS** (`2666ms`, `RC=0`, interpreter mode).
+  - `test/01_unit/compiler/mir/cranelift_signed_div_guard_prevention_spec.spl`: **1/1 PASS** (`362ms`, `RC=0`, interpreter mode).
+  - `src/runtime/runtime_cranelift_bridge_stub.c:158-162`: `rt_cranelift_new_signature` still calls `rt_trap_unimplemented("rt_cranelift_new_signature")`, blocking live native Cranelift execution on `core-c-bootstrap`.
+- **Disposition:** Held `verification_pending`. Added explicit `bug_classification`, `bug_scope_selectors`, `bug_acceptance`, `bug_acceptance_receipts`, and `bug_blockers` so `tracking close --dry-run` refuses cleanly (`rc=1`) instead of `needs_triage`. Evidence: [doc/08_tracking/evidence/wave_r4_cuda_gb10_and_vp_drain_2026-12-22.md](../evidence/wave_r4_cuda_gb10_and_vp_drain_2026-12-22.md).

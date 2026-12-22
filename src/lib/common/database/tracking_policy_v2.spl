@@ -356,6 +356,16 @@ pub fn tracking_policy_evaluate_acceptance(
     receipts: [TrackingAcceptanceReceipt],
     disposition: TrackingDispositionKind
 ) -> TrackingClosureEvaluationV2:
+    tracking_policy_evaluate_acceptance_with_blockers(c, selectors, criteria, receipts, [], disposition)
+
+pub fn tracking_policy_evaluate_acceptance_with_blockers(
+    c: TrackingClassification,
+    selectors: [TrackingScopeSelector],
+    criteria: [TrackingAcceptanceCriterion],
+    receipts: [TrackingAcceptanceReceipt],
+    blockers: [TrackingBlockerRecord],
+    disposition: TrackingDispositionKind
+) -> TrackingClosureEvaluationV2:
     match disposition:
         TrackingDispositionKind.Duplicate:
             return TrackingClosureEvaluationV2(
@@ -453,6 +463,11 @@ pub fn tracking_policy_evaluate_acceptance(
     var detail_reason = ""
 
     for crit in criteria:
+        if crit.route_ref != "" and _tpol_selectors_for_group(selectors, crit.route_ref).len() == 0:
+            saw_wrong_route = true
+            detail_reason = "wrong_route: no scope selector matches route_ref '{crit.route_ref}'"
+            missing.push(crit.criterion_id)
+            continue
         var crit_receipts: [TrackingAcceptanceReceipt] = []
         for r in receipts:
             if r.criterion_id == crit.criterion_id:
@@ -529,6 +544,13 @@ pub fn tracking_policy_evaluate_acceptance(
                 if not crit_ok:
                     missing.push(crit.criterion_id)
 
+    var blocker_ids: [text] = []
+    for b in blockers:
+        val bid = b.blocker_id.trim()
+        val entry = if bid != "": "blocker:" + bid else: "blocker:unknown"
+        blocker_ids.push(entry)
+        missing.push(entry)
+
     if missing.len() > 0:
         val v = if saw_wrong_platform:
             TrackingClosureVerdictV2.RefusedWrongPlatform
@@ -538,7 +560,14 @@ pub fn tracking_policy_evaluate_acceptance(
             TrackingClosureVerdictV2.RefusedInvalidReceipt
         else:
             TrackingClosureVerdictV2.VerificationPending
-        val why = if detail_reason != "": detail_reason else: "missing passing receipt(s): " + missing.join(", ")
+        val why = if detail_reason != "":
+            detail_reason
+        elif blocker_ids.len() > 0 and missing.len() == blocker_ids.len():
+            "Active blocker(s) prevent fix closure: " + blocker_ids.join(", ")
+        elif blocker_ids.len() > 0:
+            "missing passing receipt(s) and active blocker(s): " + missing.join(", ")
+        else:
+            "missing passing receipt(s): " + missing.join(", ")
         return TrackingClosureEvaluationV2(
             verdict: v,
             summary: why,
@@ -596,4 +625,5 @@ export tracking_disposition_to_text, tracking_disposition_parse
 export tracking_verdict_to_text, tracking_verdict_is_allowed
 export tracking_policy_classify, tracking_policy_validate_scope
 export tracking_policy_estimate_remaining, tracking_policy_evaluate_acceptance
+export tracking_policy_evaluate_acceptance_with_blockers
 export tracking_policy_explain_decision

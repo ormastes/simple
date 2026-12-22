@@ -6096,10 +6096,19 @@ fn expr_references_set(expr: &simple_parser::ast::Expr) -> bool {
         Expr::Range { start, end, .. } => {
             start.as_deref().is_some_and(expr_references_set) || end.as_deref().is_some_and(expr_references_set)
         }
-        Expr::KernelLaunch { kernel, grid, block, args } => {
+        Expr::KernelLaunch {
+            kernel,
+            grid,
+            block,
+            stream,
+            shared,
+            args,
+        } => {
             expr_references_set(kernel)
                 || expr_references_set(grid)
                 || expr_references_set(block)
+                || stream.as_deref().is_some_and(expr_references_set)
+                || shared.as_deref().is_some_and(expr_references_set)
                 || args.iter().any(|a| expr_references_set(&a.value))
         }
         Expr::Spawn(e) | Expr::Await(e) | Expr::Yield(Some(e)) | Expr::ExistsCheck(e) => expr_references_set(e),

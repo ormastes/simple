@@ -751,11 +751,19 @@ fn collect_free_vars_recursive(expr: &Expr, bound: &mut Vec<String>, vars: &mut 
             kernel,
             grid,
             block,
+            stream,
+            shared,
             args,
         } => {
             collect_free_vars_recursive(kernel, bound, vars);
             collect_free_vars_recursive(grid, bound, vars);
             collect_free_vars_recursive(block, bound, vars);
+            if let Some(s) = stream {
+                collect_free_vars_recursive(s, bound, vars);
+            }
+            if let Some(sh) = shared {
+                collect_free_vars_recursive(sh, bound, vars);
+            }
             for arg in args {
                 collect_free_vars_recursive(&arg.value, bound, vars);
             }

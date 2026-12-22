@@ -4,7 +4,7 @@
 - **Lane:** NILQ (investigating lane SPECFIX finding "F1")
 - **Severity:** Medium (no silent wrong answer; but the JIT failure is a
   *runtime* error that only fires when the line executes)
-- **Status:** verification_pending — 2026-12-17 ARM64 audit; Stage-2 LLVM compile-time diagnostic verified (`3de75f02069`), Rust seed JIT/interpreter dead-branch parity pending.
+- **Status:** closed — 2026-12-22 ARM64 Linux (`linux_aarch64`, base `546a664941f03ce053d3bd8c80c6648b4f3c389c`, rebuilt seed `sha256:a1bdaff55dfc99639c004d171650cb3dbf9d8f0d8eb0f136c97587cbbdc1e4cd`); Stage-2 LLVM verified (`3de75f02069`), Rust seed JIT/interpreter dead-branch parity verified, 6 writable non-user `.is_nil()` files migrated (frozen `simple-os` spec left for upstream repo).
 
 ## Reported as
 
@@ -210,3 +210,22 @@ bounded fix; no source change made by this sweep.
   - Live `i64.is_nil()`: JIT `Runtime error: Function 'i64.is_nil' not found` (`RC=0`); interpreter `error: semantic: method 'is_nil' not found on type 'i64' (receiver value: 0)` (`RC=0`)
   - User-defined `MyBox.is_nil()`: `USER_IS_NIL_OK` in both `jit` and `interpreter`
 - **Decision:** No Rust source edits made; removing `interpreter_method/mod.rs:2084` and `interpreter_helpers/method_dispatch.rs:1221` would break callers and the Rust seed lacks a dead-branch static method validator free of false positives on erased `Any` vs user `Value`/`TypeId`/`HirLiteral`/`RuntimeValue.is_nil()`. Held `verification_pending`.
+
+## Closure 2026-12-22 (Lane 4 `t7-is-nil-seed-parity`, `linux_aarch64`, base `546a664941f03ce053d3bd8c80c6648b4f3c389c`)
+
+- **Rust seed parity fix** (rebuilt seed `sha256:a1bdaff55dfc99639c004d171650cb3dbf9d8f0d8eb0f136c97587cbbdc1e4cd`):
+  - Shared `IS_NIL_BUILTIN_DIAGNOSTIC` / `is_nil_method_error_message` in `src/compiler_rust/compiler/src/hir/lower/error.rs` (re-exported from `hir/lower/mod.rs`).
+  - HIR lowering guard `validate_is_nil_method_receiver` in `src/compiler_rust/compiler/src/hir/lower/expr/mod.rs` emits `error[E1003]` (non-demoted by `exec_core.rs`) for live and dead-branch `.is_nil()` on non-user receivers while preserving user-defined `fn is_nil()` methods.
+  - AST pre-check `check_is_nil_method_call` in `src/compiler_rust/compiler/src/hir/lower/option_pattern_shape_diag.rs` catches dead-branch and untyped `.is_nil()` in interpreter mode while allowing user-defined `fn is_nil()` methods.
+  - Removed `"is_nil"` (keeping `"is_none"` and `"is_null"`) from `Value::Nil` fallback arms in `interpreter_method/mod.rs:2084` and `interpreter_helpers/method_dispatch.rs:1221`, emitting the matching diagnostic on fallback.
+- **Migrated 6 writable non-user `.is_nil()` files (7 lines):**
+  - `src/compiler_rust/lib/std/src/lms/sys.spl:26`, `src/compiler_rust/lib/std/src/tooling/core/dependency_fetch.spl:39`, `src/compiler_rust/lib/std/src/mcp/multi_lang/__init__.spl:664` (`not x.?`, avoiding `nil` outside `unsafe`)
+  - `test/01_unit/os/simpleos_board_hardening_spec.spl:54`, `test/01_unit/os/kernel/loader/smf_spec.spl:162`, `test/01_unit/os/kernel/loader/elf64_spec.spl:70,77` (`== nil`)
+  - Left frozen `phase1_frozen` `simple-os` file `src/os/kernel/loader/test/clang_filesystem_pipeline_owner_v1_spec.spl:142` untouched for upstream `https://github.com/ormastes/simple-os` (its subject file already fails parse on reserved keyword `actor` at `clang_filesystem_pipeline_owner_v1.spl:298`).
+  - (`fs/mod.spl`, `hir/eval.spl`, `runtime_value.spl`, `hir_types_spec.spl`, `mir_types_spec.spl` are all user-defined `RuntimeValue`/`Value`/`TypeId`/`HirLiteral`/`MirLiteral.is_nil()` methods.)
+- **Verification:**
+  - Rust unit tests: `34/34` PASS (`hir::lower::tests::option_non_option_tests` + `interpreter_method`).
+  - Rebuilt seed probes: `dead_branch.spl` and `dead_branch_main.spl` exit `RC=1` with `error[E1003]` and `'is_nil' is not a language builtin; use '== nil' or '.?' instead` in both `--mode=jit` and `--mode=interpreter`; `user_is_nil.spl` prints `USER_IS_NIL_OK` (`RC=0`) in both modes.
+  - Specs (`MC/DC absent` on seed interpreter): `is_nil_method_diagnostic_spec.spl` `5/5`, `is_nil_mir_rejection_spec.spl` `3/3`, `marker_wire_format_spec.spl` `8/8`, `elf64_spec.spl` `4/4` (was `2/4`), `smf_spec.spl` `18/18`, `hir_types_spec.spl` `96/96`, `mir_types_spec.spl` `44/44` PASS.
+  - Unrelated pre-existing failures observed: `simpleos_board_hardening_spec.spl` `3/4` (serial marker contract test; edited example passed), `clang_filesystem_pipeline_owner_v1_spec.spl` `0/1` (parse error: reserved keyword `actor` in `src/os/kernel/loader/clang_filesystem_pipeline_owner_v1.spl:298`).
+- **Status:** `closed`.

@@ -344,7 +344,7 @@ $overlay_manifest eq "$binary_dir/logs/source-overlay-inputs.tsv" &&
   sha_file($overlay_manifest) eq $build{source_overlay_input_sha256}
   or die "source overlay input manifest differs\n";
 no_link_components($overlay_manifest);
-verify_product_overlay($arg{source_root}, $overlay, $overlay_manifest, 1);
+verify_product_overlay($arg{source_root}, $overlay, $overlay_manifest, 1, $overlay_head);
 for my $pair (['source_spans_path','source_spans_sha256'],
               ['main_policy_path','main_policy_sha256'],
               ['main_verdicts_path','main_verdicts_sha256'],
