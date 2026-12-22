@@ -1,0 +1,79 @@
+# Regression & boundary prevention tests for pure std.common.contract
+# Ensures src/lib/common/contract.spl remains pure (no fake file-writing Contract.save)
+# and verifies multi-interaction Contract serialization and MockServer verification invariants.
+
+use std.common.contract.{Contract, Interaction, create_contract_builder, create_mock_server}
+use std.nogc_sync_mut.io_runtime.{file_read}
+
+describe "Pure Contract boundary and serialization regression":
+    context "Pure common tier boundary":
+        it "keeps Contract pure without a fake save method in src/lib/common/contract.spl":
+            val source = file_read("src/lib/common/contract.spl")
+            expect(source).to_contain("class Contract:")
+            expect(source).to_contain("fn to_pact_json() -> text:")
+            expect(source.contains("fn save(")).to_equal(false)
+            expect(source.contains("me save(")).to_equal(false)
+
+    context "Multi-interaction pure serialization":
+        it "serializes an empty interaction list deterministically":
+            val empty_contract = Contract(
+                consumer: "cli-client",
+                provider: "auth-service",
+                interactions: []
+            )
+            expect(empty_contract.to_pact_json()).to_equal("(consumer: cli-client, provider: auth-service, interactions: [])")
+
+        it "preserves interaction order and fields across multiple interactions":
+            val first = Interaction(
+                description: "fetch profile",
+                provider_state: Some("user 7 exists"),
+                request_method: "GET",
+                request_path: "/users/7",
+                request_headers: [],
+                request_body: None,
+                response_status: 200,
+                response_headers: [],
+                response_body: Some("id=7")
+            )
+            val second = Interaction(
+                description: "create session",
+                provider_state: None,
+                request_method: "POST",
+                request_path: "/sessions",
+                request_headers: ["Content-Type: application/json"],
+                request_body: Some("user=7"),
+                response_status: 201,
+                response_headers: [],
+                response_body: None
+            )
+            val contract = Contract(
+                consumer: "portal-ui",
+                provider: "identity-api",
+                interactions: [first, second]
+            )
+            val serialized = contract.to_pact_json()
+            expect(serialized).to_equal(
+                "(consumer: portal-ui, provider: identity-api, interactions: [" +
+                "(description: fetch profile, method: GET, path: /users/7, status: 200), " +
+                "(description: create session, method: POST, path: /sessions, status: 201)])"
+            )
+
+    context "MockServer unmatched and incomplete interaction guards":
+        it "returns 404 on unmatched request and fails verify until expected interaction runs":
+            val contract = create_contract_builder("portal-ui", "identity-api")
+                .given("ready")
+                .upon_receiving("health check")
+                .with_request(method="GET", path="/health")
+                .will_respond_with()
+                .status(204)
+                .build()
+            val mock_srv = create_mock_server(contract)
+            expect(mock_srv.verify()).to_equal(false)
+
+            val miss = mock_srv.simulate_request(method="GET", path="/unknown")
+            expect(miss.status).to_equal(404)
+            expect(mock_srv.verify()).to_equal(false)
+
+            val hit = mock_srv.simulate_request(method="GET", path="/health")
+            expect(hit.status).to_equal(204)
+            expect(mock_srv.verify()).to_equal(true)
