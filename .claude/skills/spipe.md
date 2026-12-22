@@ -533,6 +533,34 @@ PR owns it until it is merged or closed:
 6. Verify with `git ls-remote origin main`. Never end a session with your PR
    parked "awaiting review".
 
+### Which repo, which tip, which reviewer (owner rules, 2026-12-22)
+
+1. **Land in the repo that owns the path.** Check the
+   [ownership map](../../doc/03_plan/infra/ecosystem_presentation/repository_ownership.md)
+   before editing. For web/GUI work:
+
+   | Path | Repo and base |
+   |---|---|
+   | `src/app/browser/**` | `ormastes/simple-browser`, `main` |
+   | `src/os/**`, `examples/09_embedded/simple_os/**` | `ormastes/simple-os`, `main` |
+   | `src/lib/**` (web engine, 2D, DOM), `src/app/ui.web/**` (host WM) | `ormastes/simple`, `release/1.0.0` |
+
+   The copies of the first two rows in this repo are frozen
+   (`push-frozen-migrated-sources`). Never add an
+   `Allow-Frozen-Legacy-Update` trailer to get past that gate. Work that spans
+   repos becomes one PR per repo, each from its own worktree.
+2. **Rebase on that repo's current tip** before the push, and read its recent
+   commits first: another session may already have landed the fix.
+3. **Fable reviews the exact head before the merge.** An Opus review does not
+   replace it unless the owner says so for that batch.
+4. **After the merge, compare content, not only ancestry.** Another lander can
+   rewrite the branch first. #19367 merged as an ancestor of release, but its
+   Web Animations API commits were not on the merged head although the title
+   named them. Run `git cherry <base> <your-tip>` and grep the base for the new
+   symbols before deleting the branch or worktree.
+5. If `push-frozen-migrated-sources` names files the PR never touched, the
+   branch is stale. Merge the current base into it; do not edit the files.
+
 ## Resolving a PR queue (measured 2026-09-07, ~35 PRs landed)
 
 Written after taking the queue from 31 open to 0. Every rule cost something.

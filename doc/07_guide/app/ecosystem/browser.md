@@ -27,8 +27,9 @@ path (`simple pkg tools install browser`) are in
 
 ## Companion repository
 
-- Public example project: https://github.com/ormastes/simple-browser
-  (inspected commit `4d8394fcbc06c317b04c9242ba7de3abb49397d5`, 2026-06-07,
+- Owner of `src/app/browser/**` (edit and land there, base `main`; the copy in
+  this repo is frozen): https://github.com/ormastes/simple-browser
+  (first inspected at commit `4d8394fcbc06c317b04c9242ba7de3abb49397d5`, 2026-06-07,
   "fix: make browser smoke imports standalone"; from `gh api repos/ormastes/simple-browser/commits/HEAD`).
 - The repo has no GitHub releases.
 
