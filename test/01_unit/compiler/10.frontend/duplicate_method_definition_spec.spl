@@ -1,0 +1,64 @@
+# @cover src/compiler/10.frontend/_FlatAstBridge/module_assembly.spl
+# @cover src/compiler/10.frontend/parser_types_expr.spl
+# @req REQ-SSPEC-UNIT
+"""
+# A method defined twice on one type is an error that names both lines
+
+Reproducer and prevention for
+`selfhosted_duplicate_method_last_wins_2026-12-22`: two methods of one type
+with the same name and the same parameter types were both accepted, and a
+call ran the later one.
+
+Accepted and pinned here: overloads with other parameter types, `@when` /
+`@else` alternatives, a static and an instance method of one name, the same
+method name in two trait impls, and the same method on two types.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+
+fn dm_errors(source: text) -> text:
+    """Parser errors of the module, joined; "" when it is accepted."""
+    val _module = parse_full_frontend(source, "dm.spl", "dm", Logger(level: 0))
+    if parser_has_errors(): parser_get_errors().join("; ") else: ""
+
+val DM_Q = "struct Q:\n    v: i64\n\n"
+
+describe "a method defined twice":
+    it "is refused inside one impl block, naming both lines":
+        val errors = dm_errors(DM_Q + "impl Q:\n    fn pick() -> i64:\n        1\n    fn pick() -> i64:\n        2\n")
+        expect(errors).to_contain("duplicate method `pick` of `Q`")
+        expect(errors).to_contain("line 5")
+        expect(errors).to_contain("line 7")
+
+    it "is refused across two impl blocks of one type":
+        val errors = dm_errors(DM_Q + "impl Q:\n    me bump(n: i64):\n        self.v = self.v + n\n\nimpl Q:\n    me bump(n: i64):\n        self.v = self.v + 100\n")
+        expect(errors).to_contain("duplicate method `bump` of `Q`")
+        expect(errors).to_contain("line 5")
+        expect(errors).to_contain("line 9")
+
+    it "is refused between a class body and an impl block":
+        val errors = dm_errors("class C:\n    v: i64\n    fn get() -> i64:\n        self.v\n\nimpl C:\n    fn get() -> i64:\n        self.v + 1\n")
+        expect(errors).to_contain("duplicate method `get` of `C`")
+
+    it "is refused when only the parameter names differ":
+        val errors = dm_errors(DM_Q + "impl Q:\n    fn add(a: i64) -> i64:\n        a\n    fn add(b: i64) -> i64:\n        b + 1\n")
+        expect(errors).to_contain("duplicate method `add` of `Q`")
+
+describe "methods that are not duplicates":
+    it "accepts overloads with other parameter types":
+        expect(dm_errors(DM_Q + "impl Q:\n    fn put(x: i64) -> i64:\n        x\n    fn put(x: text) -> i64:\n        1\n    fn put(x: i64, y: i64) -> i64:\n        x + y\n")).to_equal("")
+
+    it "accepts @when and @else alternatives":
+        expect(dm_errors(DM_Q + "impl Q:\n    @when(os=\"linux\"):\n    fn where() -> i64:\n        1\n    @else:\n    fn where() -> i64:\n        2\n    @end\n")).to_equal("")
+
+    it "accepts a static and an instance method of one name":
+        expect(dm_errors(DM_Q + "impl Q:\n    static fn make() -> i64:\n        1\n    fn make() -> i64:\n        2\n")).to_equal("")
+
+    it "accepts one method name in two trait impls and an inherent impl":
+        expect(dm_errors(DM_Q + "trait A:\n    fn name() -> text\n\ntrait B:\n    fn name() -> text\n\nimpl A for Q:\n    fn name() -> text:\n        \"a\"\n\nimpl B for Q:\n    fn name() -> text:\n        \"b\"\n\nimpl Q:\n    fn name() -> text:\n        \"q\"\n")).to_equal("")
+
+    it "accepts the same method on two types":
+        expect(dm_errors(DM_Q + "struct R:\n    v: i64\n\nimpl Q:\n    fn get() -> i64:\n        1\n\nimpl R:\n    fn get() -> i64:\n        2\n")).to_equal("")
