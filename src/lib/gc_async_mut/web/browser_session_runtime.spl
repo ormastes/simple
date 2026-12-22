@@ -2834,7 +2834,7 @@ impl BrowserSession:
                 if not task.is_animation_frame and due >= 0 and (earliest < 0 or due < earliest):
                     earliest = due
         for tr in self.css_transitions:
-            if not tr.fired_start:
+            if not tr.fired_start and self._css_fx_event_wanted("transitionstart"):
                 val start_due = tr.start_time_ms + tr.delay_ms
                 if start_due >= 0 and (earliest < 0 or start_due < earliest):
                     earliest = start_due
@@ -6594,7 +6594,8 @@ impl BrowserSession:
             var active_trs: [CssTransitionState] = []
             for tr in self.css_transitions:
                 val start_due = tr.start_time_ms + tr.delay_ms
-                val run_elapsed = if tr.delay_ms < 0: 0 - tr.delay_ms else: 0
+                val raw_run = if tr.delay_ms < 0: 0 - tr.delay_ms else: 0
+                val run_elapsed = if raw_run > tr.duration_ms: tr.duration_ms else: raw_run
                 if not tr.fired_run:
                     events.push(_browser_css_fx_node_event(tr.node_id, "transitionrun", tr.property, run_elapsed))
                 if not tr.fired_start and now_ms >= start_due:
@@ -6655,10 +6656,12 @@ impl BrowserSession:
 
     fn _css_fx_event_wanted(event_type: text) -> bool:
         # The rare start/iteration/cancel types cost a full DOM dispatch each;
-        # skip them when neither the page nor any run script names the type.
+        # skip them unless a live DOM listener is registered for that type.
         if event_type == "animationend" or event_type == "transitionend":
             return true
-        self.css_fx_listened_types.contains(event_type) or self.source_html.contains(event_type)
+        if val Some(state) = self.runtime_state:
+            return state.has_event_type_listener(event_type)
+        false
 
     me _queue_css_transition_cancels(prev: [CssTransitionState], next: [CssTransitionState], now_ms: i64):
         # A running transition that the restyle replaced or dropped before its

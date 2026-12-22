@@ -50,8 +50,8 @@ fn run_fx(html: text, steps: [text]) -> text:
                 Err(e): return "Error: {e}"
     last
 
-val _ANIM_LOG = r"var a = document.getElementById('a'); var log = []; ['animationstart','animationiteration','animationend','animationcancel'].forEach(function (t) { a.addEventListener(t, function (e) { log.push(e.type + ':' + e.animationName + ':' + e.elapsedTime); }); }); 'set'"
-val _TR_LOG = r"var b = document.getElementById('b'); var log = []; ['transitionrun','transitionstart','transitionend','transitioncancel'].forEach(function (t) { b.addEventListener(t, function (e) { log.push(e.type + ':' + e.propertyName + ':' + e.elapsedTime); }); }); 'set'"
+val _ANIM_LOG = r"var a = document.getElementById('a'); var log = []; ['animationstart','animationiteration','animationend','animationcancel'].forEach(function (t) { a.addEventListener(t, function (e) { log.push(e.type + ':' + e.animationName + ':' + e.elapsedTime + ':' + e.pseudoElement); }); }); 'set'"
+val _TR_LOG = r"var b = document.getElementById('b'); var log = []; ['transitionrun','transitionstart','transitionend','transitioncancel'].forEach(function (t) { b.addEventListener(t, function (e) { log.push(e.type + ':' + e.propertyName + ':' + e.elapsedTime + ':' + e.pseudoElement); }); }); 'set'"
 
 describe "CSS animation events":
     it "fires start, one iteration and end with elapsedTime per frame":
@@ -59,14 +59,14 @@ describe "CSS animation events":
         val got = run_fx(r"<style>@keyframes g { from { opacity: 0 } to { opacity: 1 } } #a { animation: g 100ms 2 }</style><div id='a'>x</div>", [
             _ANIM_LOG, "adv:400", r"log.join(',')"
         ])
-        expect(got).to_equal("animationstart:g:0,animationiteration:g:0.1,animationend:g:0.2")
+        expect(got).to_equal("animationstart:g:0:,animationiteration:g:0.1:,animationend:g:0.2:")
 
     it "fires start then end, no iteration, when one advance skips the whole animation":
         step("Advance 400 ms in a single call")
         val got = run_fx(r"<style>@keyframes g { from { opacity: 0 } to { opacity: 1 } } #a { animation: g 100ms 2 }</style><div id='a'>x</div>", [
             _ANIM_LOG, "jump:400", r"log.join(',')"
         ])
-        expect(got).to_equal("animationstart:g:0,animationend:g:0.2")
+        expect(got).to_equal("animationstart:g:0:,animationend:g:0.2:")
 
     it "fires animationcancel when the animation is removed while running":
         step("Remove the animating class after 50 ms")
@@ -76,6 +76,14 @@ describe "CSS animation events":
         ])
         expect(got).to_equal("animationstart:g,animationcancel:g")
 
+    it "does not fire animationcancel when removed during positive delay":
+        step("Remove the animating class before the delay elapses")
+        val got = run_fx(r"<style>@keyframes g { from { opacity: 0 } to { opacity: 1 } } .on { animation: g 100ms 200ms }</style><div id='a' class='on'>x</div>", [
+            _ANIM_LOG, "adv:48", r"a.className = ''; 'off'", "adv:64",
+            r"log.join(',')"
+        ])
+        expect(got).to_equal("")
+
 describe "CSS transition events":
     it "fires run, start and end with propertyName and elapsedTime":
         step("Change width under a 200 ms transition with a 50 ms delay")
@@ -83,7 +91,15 @@ describe "CSS transition events":
             _TR_LOG, r"getComputedStyle(b).width; b.style.width = '100px'; 'set'",
             "adv:400", r"log.join(',')"
         ])
-        expect(got).to_equal("transitionrun:width:0,transitionstart:width:0,transitionend:width:0.2")
+        expect(got).to_equal("transitionrun:width:0:,transitionstart:width:0:,transitionend:width:0.2:")
+
+    it "keeps setTimeout deadlines ordered when transitionstart is unsubscribed":
+        step("Jump past transition delay and intermediate timeout without transitionstart listener")
+        val got = run_fx(r"<div id='b' style='width:10px;height:10px;transition:width 200ms linear 50ms'></div>", [
+            r"var b = document.getElementById('b'); var log = []; b.addEventListener('transitionend', function (e) { log.push('end'); }); setTimeout(function () { log.push('t1'); }, 80); setTimeout(function () { log.push('t2'); setTimeout(function () { log.push('t3'); }, 20); }, 100); getComputedStyle(b).width; b.style.width = '100px'; 'set'",
+            "jump:400", r"log.join(',')"
+        ])
+        expect(got).to_equal("t1,t2,t3,end")
 
     it "fires transitioncancel when a running transition is retargeted":
         step("Retarget the width transition halfway through")
