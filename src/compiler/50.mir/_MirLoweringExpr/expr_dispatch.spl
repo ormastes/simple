@@ -48,7 +48,7 @@ use compiler.mir.mir_data.*
 use compiler.mir._MirLoweringExpr.function_signature_owner.*
 use compiler.hir.hir_types.*
 use compiler.hir.hir_definitions.*
-use compiler.hir.hir_definitions.{hir_plain_int_literal}
+use compiler.hir.hir_definitions.{hir_plain_int_literal, hir_is_plain_int_literal}
 use compiler.hir.hir_operators.{narrow_int_result_code}
 use compiler.hir.hir_lowering.type_equality.{hir_types_equal}
 use compiler.common.diagnostics.span.{Span}
@@ -3491,6 +3491,131 @@ impl MirLowering:
                         case _:
                             ()
             self.runtime_elem_value_type[container.id] = elem_array_type
+
+    fn local_is_unbound_type_param_word(local: LocalId) -> bool:
+        """`local` holds the tagged word of a bare type parameter whose actual
+        type this function does not know: a `T` parameter of a generic body,
+        or a value computed from one. A generic call result that bound its
+        `T` to a scalar at the call site is not one (erased_scalar_result_types)."""
+        if self.erased_scalar_result_types.contains(local.id):
+            return false
+        if val hir = self.find_local_hir_type(local.id):
+            match hir.kind:
+                case HirTypeKind.TypeParam(_, _): return true
+                case _: return false
+        false
+
+    fn local_is_plain_int_v1(local: LocalId) -> bool:
+        """A raw integer MIR local, not a tagged word."""
+        if self.is_runtime_value_local(local.id):
+            return false
+        if val plain_type = self.local_mir_type_of(local):
+            return self.mir_type_is_integer(plain_type)
+        false
+
+    me lower_erased_dynamic_binop_v1(op: HirBinOp, left: LocalId, right: LocalId) -> LocalId?:
+        """`a + b`, `a < b` on operands whose type is a bare `T`: one erased
+        body serves every `T`, so the operator is chosen from the tags at run
+        time (`rt_any_*`, the helpers the Rust seed emits for the same
+        operands). Adding the two tagged words inline gave `sum(5, 7)` = 96,
+        and comparing them compared addresses for f64 and text.
+        A plain int or float beside a `T` (`a + 1`) is boxed first: decoding
+        `a` by the literal's type read a float box as an integer.
+        The arithmetic result is again a tagged `T`; a comparison is a bool.
+        Bug: native_generic_body_operator_on_tagged_words_2026-12-23"""
+        var helper = ""
+        var ordered = false
+        match op:
+            case Add: helper = "rt_any_add"
+            case Sub: helper = "rt_any_sub"
+            case Mul: helper = "rt_any_mul"
+            case Div: helper = "rt_any_div"
+            case Mod: helper = "rt_any_mod"
+            case Lt:
+                helper = "rt_any_lt"
+                ordered = true
+            case Gt:
+                helper = "rt_any_gt"
+                ordered = true
+            case LtEq:
+                helper = "rt_any_le"
+                ordered = true
+            case GtEq:
+                helper = "rt_any_ge"
+                ordered = true
+            case _: ()
+        val left_word = self.local_is_unbound_type_param_word(left)
+        val right_word = self.local_is_unbound_type_param_word(right)
+        if not left_word and not right_word:
+            return None
+        # `& | ^ << >>` are integer operators: the words are decoded, as the
+        # seed does, and the result is boxed back into a `T`.
+        val bitwise = match op:
+            case BitAnd | BitOr | BitXor | Shl | Shr: true
+            case _: false
+        if bitwise:
+            if not left_word:
+                if not self.local_is_plain_int_v1(left):
+                    return None
+            if not right_word:
+                if not self.local_is_plain_int_v1(right):
+                    return None
+            val int_left = if left_word: self.decode_runtime_value(left, MirType.i64()) else: left
+            val int_right = if right_word: self.decode_runtime_value(right, MirType.i64()) else: right
+            var bit_builder = self.builder
+            val bit_raw = bit_builder.emit_binop(self.lower_binop(op), mir_operand_copy(int_left), mir_operand_copy(int_right), MirType.i64())
+            self.builder = bit_builder
+            val bit_boxed = self.box_runtime_value(bit_raw)
+            self.mark_runtime_value_local(bit_boxed.id)
+            val bit_word = if left_word: left else: right
+            if val bit_hir = self.find_local_hir_type(bit_word.id):
+                self.remember_local_hir_type(bit_boxed.id, bit_hir, 0, 0)
+            return Some(bit_boxed)
+        if helper == "":
+            return None
+        var tagged_left = left
+        var tagged_right = right
+        if left_word != right_word:
+            val other = if left_word: right else: left
+            # The other side is the tagged result of a generic call
+            # (`s * idt(b)` with `var s = idt(a)`): it goes in as it is.
+            var other_tagged = false
+            if self.erased_scalar_result_types.contains(other.id):
+                if val other_hir = self.find_local_hir_type(other.id):
+                    other_tagged = self.local_needs_erased_decode(other.id, other_hir)
+            if not other_tagged:
+                if self.is_runtime_value_local(other.id) or self.local_is_str(other) or self.runtime_array_locals.contains(other.id) or self.runtime_dict_locals.contains(other.id):
+                    return None
+                val other_type_opt = self.local_mir_type_of(other)
+                if other_type_opt == None:
+                    return None
+                val other_type: MirType = other_type_opt ?? MirType.i64()
+                val other_disc = _sffi_enum_discriminant<MirTypeKind>(other_type.kind)
+                val other_numeric = (self.mir_type_is_integer(other_type) or
+                    other_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.F64) or
+                    other_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.F32))
+                if not other_numeric:
+                    return None
+                if left_word:
+                    tagged_right = self.box_runtime_value(right)
+                else:
+                    tagged_left = self.box_runtime_value(left)
+        val helper_fn = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str(helper),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64(), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        var b = self.builder
+        val raw = b.emit_call(helper_fn, [mir_operand_copy(tagged_left), mir_operand_copy(tagged_right)], MirType.i64()) ?? LocalId(id: 0)
+        if ordered:
+            val truth = b.emit_binop(MirBinOp.Ne, mir_operand_copy(raw), mir_operand_const_int(0), MirType.bool())
+            self.builder = b
+            return Some(truth)
+        self.builder = b
+        self.mark_runtime_value_local(raw.id)
+        val word = if left_word: left else: right
+        if val word_hir = self.find_local_hir_type(word.id):
+            self.remember_local_hir_type(raw.id, word_hir, 0, 0)
+        Some(raw)
 
     me decode_erased_binop_operands(left: LocalId, right: LocalId) -> (LocalId, LocalId):
         """Arithmetic / ordering / bitwise operands: when exactly ONE side is
@@ -8658,6 +8783,8 @@ impl MirLowering:
                     # scalar: decode the tagged word to the scalar's MIR type
                     # first. `ident(5) + 1` otherwise computes on `5 << 3`
                     # (the x8 class of PR #5661 in expression position).
+                    if val dynamic_result = self.lower_erased_dynamic_binop_v1(op, left_local, right_local):
+                        return dynamic_result
                     val erased_pair = self.decode_erased_binop_operands(left_local, right_local)
                     left_local = erased_pair.0
                     right_local = erased_pair.1
@@ -9623,14 +9750,51 @@ impl MirLowering:
                     match op:
                         case Shl | Shr: result_type = left_binop_type
                         case Add | Sub | Mul | Div | Mod | Pow | BitAnd | BitOr | BitXor:
-                            if (right_binop_type_known and right_binop_type.kind == MirTypeKind.U64) or hir_plain_int_literal(right.kind) >= 0:
+                            if (right_binop_type_known and right_binop_type.kind == MirTypeKind.U64) or hir_is_plain_int_literal(right.kind):
                                 result_type = left_binop_type
                         case _: ()
-                elif right_binop_type_known and right_binop_type.kind == MirTypeKind.U64 and result_type.kind == MirTypeKind.I64 and hir_plain_int_literal(left.kind) >= 0:
+                elif right_binop_type_known and right_binop_type.kind == MirTypeKind.U64 and result_type.kind == MirTypeKind.I64 and hir_is_plain_int_literal(left.kind):
                     # `1 + a`: a plain literal takes the type of the u64 beside it.
                     match op:
                         case Add | Sub | Mul | Div | Mod | Pow | BitAnd | BitOr | BitXor: result_type = right_binop_type
                         case _: ()
+                # A signed value ordered against a u64 compares by value: a
+                # negative one is below every u64, and otherwise both compare
+                # unsigned. The unsigned compare alone made `-1 < 5u64` false.
+                # A plain literal beside a u64 is a u64 and compares unsigned.
+                # Bug: selfhosted_u64_divide_and_order_signed_2026-12-23
+                var mixed_signed_side = 0
+                match op:
+                    case Lt | LtEq | Gt | GtEq | Eq | NotEq:
+                        if left_binop_type_known and right_binop_type_known:
+                            if right_binop_type.kind == MirTypeKind.U64 and mir_type_is_signed_int_v1(left_binop_type) and not hir_is_plain_int_literal(left.kind):
+                                mixed_signed_side = 1
+                            elif left_binop_type.kind == MirTypeKind.U64 and mir_type_is_signed_int_v1(right_binop_type) and not hir_is_plain_int_literal(right.kind):
+                                mixed_signed_side = 2
+                    case _: ()
+                if mixed_signed_side != 0:
+                    val signed_local = if mixed_signed_side == 1: left_binop else: right_binop
+                    # true when a negative signed side decides the answer as true
+                    val negative_wins = match op:
+                        case Lt | LtEq: mixed_signed_side == 1
+                        case Eq: false
+                        case NotEq: true
+                        case _: mixed_signed_side == 2
+                    var mixed_builder = self.builder
+                    val mixed_zero = mixed_builder.emit_const_int(0)
+                    val signed_as_u64 = mixed_builder.emit_cast(mir_operand_copy(signed_local), MirType(kind: MirTypeKind.U64))
+                    val mixed_left = if mixed_signed_side == 1: signed_as_u64 else: left_binop
+                    val mixed_right = if mixed_signed_side == 2: signed_as_u64 else: right_binop
+                    val unsigned_order = mixed_builder.emit_binop(self.lower_binop(op), mir_operand_copy(mixed_left), mir_operand_copy(mixed_right), MirType.bool())
+                    var mixed_result = unsigned_order
+                    if negative_wins:
+                        val is_negative = mixed_builder.emit_binop(MirBinOp.Lt, mir_operand_copy(signed_local), mir_operand_copy(mixed_zero), MirType.bool())
+                        mixed_result = mixed_builder.emit_binop(MirBinOp.BitOr, mir_operand_copy(is_negative), mir_operand_copy(unsigned_order), MirType.bool())
+                    else:
+                        val not_negative = mixed_builder.emit_binop(MirBinOp.Ge, mir_operand_copy(signed_local), mir_operand_copy(mixed_zero), MirType.bool())
+                        mixed_result = mixed_builder.emit_binop(MirBinOp.BitAnd, mir_operand_copy(not_negative), mir_operand_copy(unsigned_order), MirType.bool())
+                    self.builder = mixed_builder
+                    return mixed_result
                 # Same-width unsigned + - * ** wraps at the operand width.
                 # Preserve that width in MIR before either native backend
                 # widens operands to the destination. Other result inference
@@ -10703,6 +10867,20 @@ impl MirLowering:
                         if val operand_hir = self.find_local_hir_type(operand_local.id):
                             if self.local_needs_erased_decode(operand_local.id, operand_hir):
                                 operand_local = self.decode_runtime_value(operand_local, self.lower_type(self.erased_scalar_result_types[operand_local.id]))
+                    # `-a` on a bare `T`: zero minus the tagged word, chosen from
+                    # its tag at run time (lower_erased_dynamic_binop_v1).
+                    if op_disc == _sffi_enum_discriminant<HirUnaryOp>(HirUnaryOp.Neg) and self.local_is_unbound_type_param_word(operand_local):
+                        val negate_fn = MirOperand(kind: MirOperandKind.Const(
+                            MirConstValue.Str("rt_any_sub"),
+                            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64(), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+                        ), call_origin: MirCallOrigin.Runtime)
+                        var negate_builder = self.builder
+                        val negated = negate_builder.emit_call(negate_fn, [mir_operand_const_int(0), mir_operand_copy(operand_local)], MirType.i64()) ?? LocalId(id: 0)
+                        self.builder = negate_builder
+                        self.mark_runtime_value_local(negated.id)
+                        if val negated_hir = self.find_local_hir_type(operand_local.id):
+                            self.remember_local_hir_type(negated.id, negated_hir, 0, 0)
+                        return negated
                     var b = self.builder
                     val operand_type = self.local_mir_type_of(operand_local) ?? MirType.i64()
                     var unary_result: LocalId = 0
@@ -12509,3 +12687,8 @@ fn unit_range_bound_i64(bound_text: text) -> i64:
     if radix_ok[0]:
         return bits
     parse_i64(bound_text)
+
+fn mir_type_is_signed_int_v1(type_: MirType) -> bool:
+    match type_.kind:
+        case MirTypeKind.I8 | MirTypeKind.I16 | MirTypeKind.I32 | MirTypeKind.I64: true
+        case _: false
