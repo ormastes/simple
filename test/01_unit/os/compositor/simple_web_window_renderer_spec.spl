@@ -37,7 +37,13 @@ use std.spec.*
 use app.io.mod.{file_read}
 use os.compositor.simple_web_window_renderer.{render_simple_web_content, simple_web_content_frame_cached, simple_web_content_frame_cached_at_time, simple_web_content_full_html_with_theme, simple_web_content_full_html_with_install_wire, simple_web_content_full_html_matches_install_wire, simple_web_content_render_request_with_theme, simple_web_content_revision, simple_web_content_revision_with_theme, simple_web_content_revision_with_theme_receipt, simple_web_external_content_frame, simple_web_external_content_frame_with_theme_receipt}
 use common.ui.generated.aetheric_dark_theme_snapshot.{aetheric_dark_theme_render_snapshot}
+use common.ui.generated.fluid_light_theme_snapshot.{fluid_light_theme_render_snapshot}
+use common.ui.generated.liquid_dark_theme_snapshot.{liquid_dark_theme_render_snapshot}
+use common.ui.generated.liquid_light_theme_snapshot.{liquid_light_theme_render_snapshot}
+use common.ui.generated.aqua_light_theme_snapshot.{aqua_light_theme_render_snapshot}
+use common.ui.generated.aqua_dark_theme_snapshot.{aqua_dark_theme_render_snapshot}
 use common.ui.theme_package_wire.{theme_package_install_wire_v1_encode}
+use common.ui.theme_render_snapshot.{ThemeRenderSnapshot}
 use common.ui.wm_chrome_theme.{
     apply_theme_render_snapshot_to_wm_chrome,
     reset_wm_chrome_theme,
@@ -54,7 +60,7 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
     simple_web_layout_render_html_draw_ir_result
 }
 use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{simple_web_layout_render_html_readback_engine2d_result}
-use std.gc_async_mut.ui.web_render_pixel_backend.{web_render_pixel_artifact_cache, web_render_request_to_pixel_artifact}
+use std.gc_async_mut.ui.web_render_pixel_backend.{web_render_html_request_to_pixel_artifact, web_render_pixel_artifact_cache, web_render_request_to_pixel_artifact}
 use os.compositor.web_render_surface.{compositor_render_html_pixels_with_backend}
 
 fn _count_changed(pixels: [u32], bg: u32) -> i32:
@@ -119,6 +125,16 @@ fn _web_provenance_frame(material_kind: text, material_reason: text, material_sh
         theme_id: "aetheric_dark",
         theme_source_manifest_sha256: manifest_sha256
     )
+
+fn _install_wire_html(snapshot: ThemeRenderSnapshot) -> text:
+    val wire = theme_package_install_wire_v1_encode(
+        snapshot.id, snapshot.id, "active-wm-theme", snapshot
+    ).unwrap()
+    val html = simple_web_content_full_html_with_install_wire(
+        wire, 7, "Themed", "<main>ready</main>", 64, 48)
+    expect(simple_web_content_full_html_matches_install_wire(
+        wire, 7, html)).to_be(true)
+    html
 
 describe "Simple Web compositor adapter":
 
@@ -592,6 +608,38 @@ describe "Simple Web compositor adapter":
         expect(untimed_first_cache.stores()).to_equal(2)  # oracle: the repeat must hit rather than store again
         expect(untimed_first_cache.hits()).to_equal(1)  # oracle: the repeat is this cache's first and only hit
         expect(untimed_first_cache.animation_frame_due(4001)).to_be(false)
+
+    it "presents content of every switchable theme with accepted provenance":
+        # @req REQ-WEB4K-003
+        # @capture(protocol_json): material kind and provenance receipt per theme
+        step("Render window content in glass and opaque-well themes")
+        val snapshots = [
+            fluid_light_theme_render_snapshot(),
+            liquid_dark_theme_render_snapshot(),
+            liquid_light_theme_render_snapshot(),
+            aqua_light_theme_render_snapshot(),
+            aqua_dark_theme_render_snapshot()
+        ]
+        for snapshot in snapshots:
+            val html = _install_wire_html(snapshot)
+            # An opaque well is written as #rrggbb; glass wells carry an alpha.
+            val opaque_well = snapshot.composed_css.contains("--app-content-well: #")
+            val kind = if opaque_well: "solid-material" else: "cpu-composited-material"
+            expect(html.contains("data-wm-theme-material-mode=")).to_equal(not opaque_well)
+            val artifact = web_render_html_request_to_pixel_artifact(
+                WebRenderRequest.html(WEB_RENDER_TARGET_SIMPLE_WEB, "Themed", "", "", "", 64, 48), html)
+            expect(artifact.material_fallback.kind).to_equal(kind)
+            expect(artifact.material_fallback.material_sha256.len()).to_equal(64)
+
+    it "still rejects glass content whose theme rule is lost":
+        # @req REQ-WEB4K-003
+        # @capture(protocol_json): rejected material kind
+        step("Remove the panel rule of a glass theme after the request is built")
+        val html = _install_wire_html(fluid_light_theme_render_snapshot())
+        val broken = html.replace(".widget-panel", ".lost-panel")
+        val artifact = web_render_html_request_to_pixel_artifact(
+            WebRenderRequest.html(WEB_RENDER_TARGET_SIMPLE_WEB, "Themed", "", "", "", 64, 48), broken)
+        expect(artifact.material_fallback.kind).to_equal("none")
 
     it "keeps shared-WM content requests free of a duplicate inner titlebar":
         # @req REQ-WEB4K-003
