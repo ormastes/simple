@@ -1,0 +1,48 @@
+"""A handler's answer must end the request: a status outside 200 to 599 leaves
+the client waiting, or is no HTTP at all, and becomes a 500."""
+
+use std.spec
+use std.http_server.connection.{Connection}
+use std.http_server.h2_connection.{H2Connection}
+use std.http_server.types.{default_response_data}
+use std.nogc_async_mut.websocket.upgrade.{WsUpgradeResponse}
+use std.nogc_sync_mut.http_server.types.{HttpStatus, http_status_code, http_status_from_code}
+
+val NOT_FINAL = [-1, 0, 99, 100, 101, 103, 199, 600, 1000]
+
+fn http1_status_line(method: text, status: i64) -> text:
+    var connection = Connection.new(7, "127.0.0.1", 0)
+    val read = connection.on_data_received("{method} / HTTP/1.1\r\nHost: a\r\n\r\n", 0)
+    connection.set_response(default_response_data(status, "S", "SECRET"), 5)
+    val wire = connection.get_response_bytes()
+    expect(wire.contains("SECRET")).to_equal(status == 200 or status == 404 or status == 599)
+    wire.split("\r\n")[0]
+
+fn http2_status_byte(status: i64) -> i64:
+    """The first byte of the header block: HPACK's index for a known status."""
+    var connection = H2Connection.new(7, "127.0.0.1", 0)
+    val before = connection.take_pending_writes()
+    connection.queue_h2_response(1, default_response_data(status, "S", "SECRET"))
+    connection.take_pending_writes()[9] as i64
+
+describe "the final status of a handler's answer":
+    it "is 500 on HTTP/1 when it would not end the request":
+        for status in NOT_FINAL:
+            expect(http1_status_line("GET", status)).to_equal("HTTP/1.1 500 Internal Server Error")
+            expect(http1_status_line("HEAD", status)).to_equal("HTTP/1.1 500 Internal Server Error")
+        for status in [200, 404, 599]:
+            expect(http1_status_line("GET", status)).to_start_with("HTTP/1.1 {status} ")
+
+    it "is 500 on HTTP/2 when it would not end the request":
+        for status in NOT_FINAL:
+            expect(http2_status_byte(status)).to_equal(142)
+        expect(http2_status_byte(200)).to_equal(136)
+
+    it "cannot be anything else on the synchronous server":
+        for status in NOT_FINAL:
+            expect(http_status_code(http_status_from_code(status as i32))).to_equal(500)
+
+    it "is 101 for a handler that accepted a WebSocket":
+        var connection = Connection.new(7, "127.0.0.1", 0)
+        connection.set_response(WsUpgradeResponse.accept("dGhlIHNhbXBsZSBub25jZQ=="), 5)
+        expect(connection.get_response_bytes()).to_start_with("HTTP/1.1 101 ")
