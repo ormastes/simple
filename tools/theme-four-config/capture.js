@@ -157,8 +157,10 @@ if (mode === "scene") {
   const TIMES = [0, 33, 67, 100, 150, 200, 300, 450, 610];
   const runtimeSrc = fs.readFileSync(path.join(repo, "src/app/ui.electron/motion_runtime.js"), "utf8");
   const raf2 = "await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));";
-  // Chromium can keep the previous frame after a seek of a few ms, so seek 500 ms further first and then to the wanted time.
-  const seekCss = t => `${raf2} document.getAnimations().forEach(a => { a.pause(); a.currentTime = ${t} + 500; }); ${raf2} document.getAnimations().forEach(a => { a.currentTime = ${t}; });`;
+  // Chromium can keep the previous frame after a seek of a few ms, so each animation is first moved to the middle of
+  // its own run and then to the wanted time. The first seek stays inside the run: an animation or transition that is
+  // seeked past its end is finished and dropped, and the frame would show the end state at every time.
+  const seekCss = t => `${raf2} { const A = document.getAnimations(); A.forEach(a => { a.pause(); a.currentTime = a.effect.getComputedTiming().endTime / 2; }); ${raf2} A.forEach(a => { a.currentTime = Math.min(${t}, a.effect.getComputedTiming().endTime - 0.01); }); }`;
   const restart = sel => `{ const el = document.querySelector(${JSON.stringify(sel)}); el.style.animation = "none"; void el.offsetWidth; el.style.animation = ""; }`;
   const only = opt("--only", "");
   const EFFECTS = [

@@ -1316,3 +1316,37 @@ Still weak, not fixed here:
 - A top-level layout box has inline `overflow: hidden`, which cut bar shadows in a straight line. The family file gives it padding with an equal negative margin so shadows have room.
 - Glass still uses Nunito (RW-10).
 
+
+### 17.8 Third pass (2026-12-22, after the library comparison and the real application)
+
+Supersedes 17.6 and 17.7 where they differ.
+
+| Item | Before | Now | Why |
+|---|---|---|---|
+| Plates | a fixed list of label classes | inside a translucent shell every text-bearing widget (text, label, heading, switch, checkbox, radio group, progress, and in liquid the status chip) has a plate; cleared inside wells and elevated surfaces; a plate is as wide as its text | A sweep of every text run over the worst backdrop found unplated labels, breadcrumbs and paragraphs on the thin liquid shell below 4.5:1. Text on the page canvas needs no plate: the canvas is the theme's own and opaque. |
+| Liquid field fill | 0.55 / 0.55 | `rgba(4,8,18,0.66)` / `rgba(255,255,255,0.70)` | A field on the shell (a search bar on a toolbar) was 5.5:1 for text and 3.4:1 for the placeholder in liquid_dark. |
+| Secondary text | `#b7c3d9` `#34425c` `#b4b8c2` `#3d424e` | `#c6d0e2` `#2b3850` `#c2c6cf` `#353a46`; liquid plates 0.56 / 0.46 | Status text and breadcrumbs on the shell were 3.2 to 4.3:1. |
+| liquid_light primary | `#0a62d8`, hover `#1f72e4` | `#0858c8`, hover `#1466d8` | The top highlight of the button lowered the label to 4.2:1. |
+| Glass dark | shell `rgba(20,22,27,0.76)`, well 0.46, control 7 % white, elevated `rgba(24,26,32,0.86)` | shell `rgba(30,33,41,0.84)`, well `rgba(8,9,12,0.42)`, control 10 % white with an 18 % edge, hover 16 %, elevated `rgba(34,37,46,0.92)` | Page, panel and control were nearly the same black. Three clear steps; the shell now passes 16 % of the backdrop. |
+| Glass light on a pane | two hard-edged diagonal bands | a soft fall-off from the top edge, on title strips only | A shape with hard ends read as stray grey blocks on bars, dialogs and sheets. |
+| Field edge | light edge with a 3:1 bottom line | one even edge in the 3:1 colour; focus is the stronger state | The bottom line read heavier than the other three sides. |
+| Toggles | hover changed the border only; glass had no pressed state | hover halo (5 px, `--ui-toggle-halo`), pressed state with its own fill and a 7 px halo, in both families | Hover changed about 85 pixels; pressed looked like hovered in glass. Now 480 to 1460 pixels for hover and 580 to 1710 more for press. |
+| Dialog scrim | opacity animation on the overlay; blur on the overlay in the full tier | the scrim is `::before` of the overlay and fades by opacity; the overlay never has opacity, a filter or a backdrop filter | Either makes the overlay the backdrop root, and the dialog blurred only the scrim. The full-screen blur also cost frames. |
+| Entering animations | fill `both` | fill `backwards` | The end state is the element's own style; nothing stays in force after the end. |
+| Buttons in a column | stretched to the column | natural width (minimum 96 px) from 720 px; dialog actions at the right, the last one painted primary | Full-width buttons in a wide panel. |
+| Radio group | column | column with zero specificity | An application layout class can make it a row. |
+| Native parts | system colours | `color-scheme` per theme (`--ui-color-scheme`), page scrollbar in theme colours | A white page scrollbar in liquid_dark. |
+| Glyphs | 10 | 16 (adds help, info, empty, star, tag, layers); `.icon[data-icon]` works in any place | Text was used as icons in the gallery. |
+
+Checks added: `contrast_sweep.js` (every text run from its computed colour over the real pixels, in a desktop scene,
+on the canvas and framed in a window over the worst backdrop), `frames.js`, reduced-mode counts in the state check,
+and five rows per theme in the contrast table and its spec (secondary text on the shell, a field on the shell).
+
+Still weak:
+
+- Liquid is a field of capsules where an application puts much text straight on a window frame. It is the price of a
+  shell that passes 55 % (dark) and 65 % (light) of the desktop. An application that wants calm text puts it in a panel.
+- Glass passes 16 % (dark) and 28 % (light): it reads as a frosted, nearly solid pane. A thinner glass needs plates too.
+- liquid_dark switch: the thumb crosses grey for about 60 ms when it turns off.
+- The first dialog of a fresh process took one long frame (50 to 83 ms) in the light themes under software rendering.
+- Field edges are mid-grey on all four sides; lighter edges fail 3:1 over the worst backdrop.
