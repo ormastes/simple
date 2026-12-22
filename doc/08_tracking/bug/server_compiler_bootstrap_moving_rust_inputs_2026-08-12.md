@@ -35,3 +35,10 @@ Concurs with the recorded triage in the body: the moving-Rust-inputs bootstrap b
 - **Status:** `wait-verify`
 - `sh scripts/bootstrap/bootstrap-pin-archive.shs --selftest`: `PASS — 11 selftest assertion(s) checked, pinned snapshot is a git checkout isolated from live edits`.
 - Pending: full snapshot bootstrap and strict web/DB native server gates.
+
+## Verification Update (2026-12-22, Wave P2, `linux_aarch64`, `F_BASE=5f1e910f36e351bc89c58959a4b08dbde7eb362b`)
+
+- **Disposition:** HELD `verification_pending`.
+- `sh scripts/bootstrap/bootstrap-pin-archive.shs --selftest` (script `sha256: 3e68f39fde21ec6a174cfc7ba693a29643348dbde94ab347f7944fc0b0db9581`): `PASS — 11 selftest assertion(s) checked, pinned snapshot is a git checkout isolated from live edits` (`rc=0`).
+- **Remaining blocker:** full pinned git-archive snapshot bootstrap with Stage2/Stage3 sanity receipts and strict web/DB native server gates (`crit_p2_b2_full_pin_bootstrap_and_servers`, `not_run`).
+- Evidence: `doc/08_tracking/evidence/wave_p2_vp_bug_drain_2026-12-22.md`.

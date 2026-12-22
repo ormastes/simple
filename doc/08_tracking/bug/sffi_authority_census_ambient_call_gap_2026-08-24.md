@@ -117,3 +117,14 @@ shell census stays labelled partial.
   - `test/03_system/compiler/sffi_ambient_census_acceptance_spec.spl`: 2/2 PASS (`SEED` `--mode=interpreter`, `SIMPLE_LIB=src`).
   - `sh scripts/audit/sffi-call-authority-census.shs --summary`: PASS (`25277 raw_call_sites`, `4619 distinct_called_symbols`, `3543 caller_files`, `5610 lexical_unsafe`, `2334 function_unsafe`, `15571 missing`, `1762 ambient`).
 - Remaining (verified absent in `src/compiler/90.tools/sffi_audit/`): native binary execution of the 3 specs, whole-tree `sffi_hir_call_rows` execution, and cross-runtime contract ID consumption across interpreter/JIT/native/dynload/SimpleOS (criterion 4). Status stays `verification_pending`.
+
+## Verification Update (2026-12-22, Wave P2, `linux_aarch64`, `F_BASE=5f1e910f36e351bc89c58959a4b08dbde7eb362b`)
+
+- **Disposition:** HELD `verification_pending`.
+- Frozen seed (`sha256: b971462491a23d668f82529274bed61f1fa738cad10d7ef8bcfbb326270668d5`, `--mode=interpreter`, `SIMPLE_LIB=src`):
+  - `test/01_unit/compiler/tools/sffi_hir_call_rows_spec.spl`: `6/6 PASS` (`rc=0`).
+  - `test/02_integration/compiler/sffi_hir_call_rows_spec.spl`: `1/1 PASS` (`rc=0`).
+  - `test/03_system/compiler/sffi_ambient_census_acceptance_spec.spl`: `2/2 PASS` (`rc=0`).
+- `sh scripts/audit/sffi-call-authority-census.shs --summary` (script `sha256: 15c1a5984daad4346cc83660d2e6a4d0908fc89bda8a08820002c109e92b1b58`): `PASS` (`rc=0`, `raw_call_sites=25507`, `distinct_called_symbols=4647`, `caller_files=3565`, `lexical_unsafe=5701`, `function_unsafe=2392`, `missing=15583`, `ambient=1831`, `coverage: partial: source scanner; ambient rows lack resolved HIR owner`).
+- **Remaining blocker:** native binary execution of the 3 specs, whole-tree `sffi_hir_call_rows` execution, and cross-runtime contract ID consumption (criterion 4) (`crit_p2_b3_native_hir_and_contract_id`, `not_run`).
+- Evidence: `doc/08_tracking/evidence/wave_p2_vp_bug_drain_2026-12-22.md`.
