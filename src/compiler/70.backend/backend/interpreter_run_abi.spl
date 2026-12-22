@@ -10,7 +10,15 @@ use std.nogc_sync_mut.sffi.collection_capture.{
 }
 
 use std.nogc_sync_mut.io.retained_file_abi.{rt_file_open_under_root_read_v1}
-use std.nogc_sync_mut.sffi.fs.{io_file_open, io_file_close, io_file_flush, io_file_seek, io_file_read_all_binary}
+use std.nogc_sync_mut.sffi.fs.{file_open, io_file_open, io_file_close, io_file_flush, io_file_seek, io_file_read_all_binary}
+use std.nogc_sync_mut.sffi.net.{
+    io_tcp_accept, io_tcp_accept_timeout, io_tcp_bind, io_tcp_bind_fd, io_tcp_close,
+    io_tcp_connect, io_tcp_connect_timeout, io_tcp_flush, io_tcp_listen,
+    io_tcp_local_addr, io_tcp_peer_addr, io_tcp_read, io_tcp_read_line,
+    io_tcp_set_nodelay, io_tcp_set_nonblocking, io_tcp_set_read_timeout,
+    io_tcp_set_reuseaddr, io_tcp_set_reuseport, io_tcp_set_write_timeout,
+    io_tcp_shutdown, io_tcp_socket_create, io_tcp_write, io_tcp_write_text
+}
 use std.nogc_sync_mut.sffi.descriptor_write.{io_file_write, io_file_write_all}
 use std.sffi.system_env_core.{env_remove}
 use std.nogc_sync_mut.sffi.host_target_code.{get_host_target_code}
@@ -248,7 +256,21 @@ fn interpreter_io_abi(name: text, args: [Value]) -> Result<Value, BackendError>?
             case _: return Some(Err(BackendError.type_error("rt_io_file_open mode must be integer", None)))
         if open_mode < 0 or open_mode > 3:
             return Some(Err(BackendError.runtime_error("rt_io_file_open: invalid mode {open_mode}", None)))
-        return Some(Ok(Value.Int(io_file_open(open_path, open_mode))))
+        return Some(Ok(Value.Int(io_file_open(open_path + "", open_mode))))
+    if name == "rt_file_open":
+        if args.len() != 2:
+            return Some(Err(BackendError.runtime_error("rt_file_open takes (path, mode)", None)))
+        var open_path = ""
+        var open_mode: i64 = -1
+        match args[0]:
+            case Value.String(v): open_path = v
+            case _: return Some(Err(BackendError.type_error("rt_file_open path must be text", None)))
+        match args[1]:
+            case Value.Int(v): open_mode = v
+            case _: return Some(Err(BackendError.type_error("rt_file_open mode must be integer", None)))
+        if open_mode < 0 or open_mode > 3:
+            return Some(Ok(Value.Int(-1)))
+        return Some(Ok(Value.Int(file_open(open_path + "", open_mode as i32) as i64)))
     if name == "rt_io_file_seek":
         val ints = match interp_abi_ints(name, args, 3):
             case Ok(v): v
@@ -3399,6 +3421,201 @@ fn _interp_volatile_abi(name: text, args: [Value]) -> Result<Value, BackendError
         return Some(Ok(Value.Unit))
     None
 
+fn _interp_tcp_str(name: text, args: [Value], idx: i64) -> Result<text, BackendError>:
+    match args[idx]:
+        case Value.String(s): Ok(s + "")
+        case _: Err(BackendError.type_error("{name} arg {idx} must be text", None))
+
+fn _interp_tcp_int(name: text, args: [Value], idx: i64) -> Result<i64, BackendError>:
+    match args[idx]:
+        case Value.Int(v): Ok(v)
+        case _: Err(BackendError.type_error("{name} arg {idx} must be integer", None))
+
+fn _interp_tcp_bool(name: text, args: [Value], idx: i64) -> Result<bool, BackendError>:
+    match args[idx]:
+        case Value.Bool(v): Ok(v)
+        case _: Err(BackendError.type_error("{name} arg {idx} must be bool", None))
+
+fn _interp_tcp_bytes(name: text, args: [Value], idx: i64) -> Result<[u8], BackendError>:
+    match args[idx]:
+        case Value.Array(elems):
+            var out: [u8] = []
+            for e in elems:
+                match e:
+                    case Value.Int(b):
+                        if b < 0 or b > 255:
+                            return Err(BackendError.type_error("{name} byte value {b} out of range 0..255", None))
+                        out.push(b as u8)
+                    case _:
+                        return Err(BackendError.type_error("{name} byte array elements must be integers", None))
+            Ok(out)
+        case _: Err(BackendError.type_error("{name} arg {idx} must be byte array", None))
+
+fn _interp_tcp_opt_text(opt: text?) -> Result<Value, BackendError>:
+    match opt:
+        case Some(s): Ok(backend_value_option_v1(Some(Value.String(s))))
+        case None: Ok(backend_value_option_v1(None))
+
+fn interpreter_tcp_abi(name: text, args: [Value]) -> Result<Value, BackendError>?:
+    if name == "rt_io_tcp_accept":
+        if args.len() != 1: return Some(Err(BackendError.runtime_error("{name} takes 1 argument", None)))
+        val fd = _interp_tcp_int(name, args, 0)
+        return Some(match fd:
+            case Ok(v): Ok(Value.Int(io_tcp_accept(v)))
+            case Err(e): Err(e))
+    if name == "rt_io_tcp_accept_timeout":
+        if args.len() != 2: return Some(Err(BackendError.runtime_error("{name} takes 2 arguments", None)))
+        val fd = match _interp_tcp_int(name, args, 0):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        val ms = match _interp_tcp_int(name, args, 1):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        return Some(Ok(Value.Int(io_tcp_accept_timeout(fd, ms))))
+    if name == "rt_io_tcp_bind":
+        if args.len() != 1: return Some(Err(BackendError.runtime_error("{name} takes 1 argument", None)))
+        val addr = match _interp_tcp_str(name, args, 0):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        return Some(Ok(Value.Int(io_tcp_bind(addr))))
+    if name == "rt_io_tcp_bind_fd":
+        if args.len() != 2: return Some(Err(BackendError.runtime_error("{name} takes 2 arguments", None)))
+        val fd = match _interp_tcp_int(name, args, 0):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        val addr = match _interp_tcp_str(name, args, 1):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        return Some(Ok(Value.Bool(io_tcp_bind_fd(fd, addr))))
+    if name == "rt_io_tcp_close":
+        if args.len() != 1: return Some(Err(BackendError.runtime_error("{name} takes 1 argument", None)))
+        val fd = match _interp_tcp_int(name, args, 0):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        return Some(Ok(Value.Bool(io_tcp_close(fd))))
+    if name == "rt_io_tcp_connect":
+        if args.len() != 1: return Some(Err(BackendError.runtime_error("{name} takes 1 argument", None)))
+        val addr = match _interp_tcp_str(name, args, 0):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        return Some(Ok(Value.Int(io_tcp_connect(addr))))
+    if name == "rt_io_tcp_connect_timeout":
+        if args.len() != 2: return Some(Err(BackendError.runtime_error("{name} takes 2 arguments", None)))
+        val addr = match _interp_tcp_str(name, args, 0):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        val ms = match _interp_tcp_int(name, args, 1):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        return Some(Ok(Value.Int(io_tcp_connect_timeout(addr, ms))))
+    if name == "rt_io_tcp_flush":
+        if args.len() != 1: return Some(Err(BackendError.runtime_error("{name} takes 1 argument", None)))
+        val fd = match _interp_tcp_int(name, args, 0):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        return Some(Ok(Value.Bool(io_tcp_flush(fd))))
+    if name == "rt_io_tcp_listen":
+        if args.len() != 2: return Some(Err(BackendError.runtime_error("{name} takes 2 arguments", None)))
+        val fd = match _interp_tcp_int(name, args, 0):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        val backlog = match _interp_tcp_int(name, args, 1):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        return Some(Ok(Value.Bool(io_tcp_listen(fd, backlog))))
+    if name == "rt_io_tcp_local_addr":
+        if args.len() != 1: return Some(Err(BackendError.runtime_error("{name} takes 1 argument", None)))
+        val fd = match _interp_tcp_int(name, args, 0):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        return Some(_interp_tcp_opt_text(io_tcp_local_addr(fd)))
+    if name == "rt_io_tcp_peer_addr":
+        if args.len() != 1: return Some(Err(BackendError.runtime_error("{name} takes 1 argument", None)))
+        val fd = match _interp_tcp_int(name, args, 0):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        return Some(_interp_tcp_opt_text(io_tcp_peer_addr(fd)))
+    if name == "rt_io_tcp_read":
+        if args.len() != 2: return Some(Err(BackendError.runtime_error("{name} takes 2 arguments", None)))
+        val fd = match _interp_tcp_int(name, args, 0):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        val size = match _interp_tcp_int(name, args, 1):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        if size < 0:
+            return Some(Ok(backend_value_option_v1(None)))
+        match io_tcp_read(fd, size):
+            case Some(bytes):
+                var items: [Value] = []
+                for b in bytes:
+                    items.push(Value.Int(b as i64))
+                return Some(Ok(backend_value_option_v1(Some(backend_value_array_v1(items)))))
+            case None:
+                return Some(Ok(backend_value_option_v1(None)))
+    if name == "rt_io_tcp_read_line":
+        if args.len() != 1: return Some(Err(BackendError.runtime_error("{name} takes 1 argument", None)))
+        val fd = match _interp_tcp_int(name, args, 0):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        return Some(_interp_tcp_opt_text(io_tcp_read_line(fd)))
+    if name == "rt_io_tcp_set_nodelay" or name == "rt_io_tcp_set_nonblocking" or name == "rt_io_tcp_set_reuseaddr" or name == "rt_io_tcp_set_reuseport":
+        if args.len() != 2: return Some(Err(BackendError.runtime_error("{name} takes 2 arguments", None)))
+        val fd = match _interp_tcp_int(name, args, 0):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        val enabled = match _interp_tcp_bool(name, args, 1):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        if name == "rt_io_tcp_set_nodelay": return Some(Ok(Value.Bool(io_tcp_set_nodelay(fd, enabled))))
+        if name == "rt_io_tcp_set_nonblocking": return Some(Ok(Value.Bool(io_tcp_set_nonblocking(fd, enabled))))
+        if name == "rt_io_tcp_set_reuseaddr": return Some(Ok(Value.Bool(io_tcp_set_reuseaddr(fd, enabled))))
+        return Some(Ok(Value.Bool(io_tcp_set_reuseport(fd, enabled))))
+    if name == "rt_io_tcp_set_read_timeout" or name == "rt_io_tcp_set_write_timeout":
+        if args.len() != 2: return Some(Err(BackendError.runtime_error("{name} takes 2 arguments", None)))
+        val fd = match _interp_tcp_int(name, args, 0):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        val ms = match _interp_tcp_int(name, args, 1):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        if name == "rt_io_tcp_set_read_timeout": return Some(Ok(Value.Bool(io_tcp_set_read_timeout(fd, ms))))
+        return Some(Ok(Value.Bool(io_tcp_set_write_timeout(fd, ms))))
+    if name == "rt_io_tcp_shutdown":
+        if args.len() != 2: return Some(Err(BackendError.runtime_error("{name} takes 2 arguments", None)))
+        val fd = match _interp_tcp_int(name, args, 0):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        val how = match _interp_tcp_int(name, args, 1):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        return Some(Ok(Value.Bool(io_tcp_shutdown(fd, how))))
+    if name == "rt_io_tcp_socket_create":
+        if args.len() != 1: return Some(Err(BackendError.runtime_error("{name} takes 1 argument", None)))
+        val family = match _interp_tcp_int(name, args, 0):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        return Some(Ok(Value.Int(io_tcp_socket_create(family))))
+    if name == "rt_io_tcp_write":
+        if args.len() != 2: return Some(Err(BackendError.runtime_error("{name} takes 2 arguments", None)))
+        val fd = match _interp_tcp_int(name, args, 0):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        val data = match _interp_tcp_bytes(name, args, 1):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        return Some(Ok(Value.Int(io_tcp_write(fd, data))))
+    if name == "rt_io_tcp_write_text":
+        if args.len() != 2: return Some(Err(BackendError.runtime_error("{name} takes 2 arguments", None)))
+        val fd = match _interp_tcp_int(name, args, 0):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        val data = match _interp_tcp_str(name, args, 1):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        return Some(Ok(Value.Int(io_tcp_write_text(fd, data))))
+    None
+
 fn interpreter_run_abi(name: text, owner: text, external: bool, args: [Value], program_args: [text]) -> Result<Value, BackendError>?:
     interpreter_run_abi_typed(name, owner, external, args, program_args, false)
 
@@ -3479,6 +3696,10 @@ fn interpreter_run_abi_typed(name: text, owner: text, external: bool, args: [Val
     if name.starts_with("rt_mutex_"): return interpreter_mutex_abi(name, args)
     if name.starts_with("rt_thread_local_"): return interpreter_thread_local_abi(name, args)
     if name.starts_with("rt_atomic_bool_"): return interpreter_atomic_bool_abi(name, args)
+    if name == "rt_file_open": return interpreter_io_abi(name, args)
+    if name.starts_with("rt_io_tcp_"):
+        val tcp_res = interpreter_tcp_abi(name, args)
+        if tcp_res.?: return tcp_res
     # Bitcasts must not pass through numeric argument conversion.
     if name == "spl_f64_to_bits" or name == "spl_bits_to_f64":
         if args.len() != 1:
