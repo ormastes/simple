@@ -117,19 +117,23 @@ bump the revision; `get_props` == `get_prop`).
 
 ## Host WM pointer lane follow-ups (Fable review of 587b12f9074, 2026-12-22)
 
-Not performance items; filed here because they concern the same frames. None is
-fixed yet. Found by reading the code, not reproduced.
+Not performance items; filed here because they concern the same frames. Fixed
+2026-12-23; specs in `test/01_unit/app/ui/host_wm_content_event_routing_spec.spl`.
 
-1. **Press origin is shared between connections.** `host_wm_press_origin` is on
-   `UISession`, while `HostWmPointerLane` is per socket. `tls_serve_loop.spl` starts
-   one handler thread per connection with the same `server`, which owns the one
-   `UISession`, so another connection's idle hover (`buttons` 0) can clear a press
-   that is still held. Move the press origin onto the lane. Check first whether the
-   threads really share that object, and if so whether the other session writes are
-   safe.
-2. **Malformed `buttons`.** `null` or a non-numeric value must mean "not reported"
-   (-1), not "released" (0). Today only a missing field maps to -1.
-3. **Reconcile runs after dedupe.** A hover dropped as a repeated position never
-   reaches `reconcile_host_wm_press`. Reconcile first.
-4. **Missing specs.** A content press with `buttons` != 0 whose release reaches the
-   content; a wheel with `buttons` 0; malformed `buttons`; two lanes on one session.
+1. **Press origin was shared between connections.** Reproduced through
+   `_handle_host_wm_pointer` with two lanes on one `UISession`: another
+   connection's idle hover ended a held titlebar press, and its release made a
+   content release disappear. The origin is now `HostWmPointerLane.press_origin`
+   and `UISession.host_wm_press_origin` is gone.
+2. **Malformed `buttons`.** Only a short run of digits counts as reported;
+   anything else is -1. No wrong behaviour was reproduced: in the interpreter a
+   failed `parse_i32()` happened to read as 3, not 0.
+3. **Reconcile ran after dedupe.** Reproduced: a hover repeated at the same
+   position did not end a lost press. `host_wm_pointer_lane_admit` now reconciles
+   first.
+4. **Missing specs** added.
+
+Still open: `tls_serve_loop.spl` starts one handler thread per connection with the
+same `server`, which owns the one `UISession`. The spec shares the session in one
+thread; it does not show whether the threads really share the object, or whether
+their other session writes are safe if they do.
