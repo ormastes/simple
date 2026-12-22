@@ -1,0 +1,53 @@
+# SimpleOS CI: Stage 2 tool rows refused under `SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1` (2026-12-22)
+
+- **Status:** open. **Severity:** P1.
+- **Tree:** `release/1.0.0` @ `f5de7b0a3bb`; the scripts involved are unchanged since `c7b278a23e0`.
+
+## Symptom
+
+Job `simpleos-build` of `platform-wide-rc.yml` (run 50893076788) fails in "Build and deploy admitted
+pure-Simple host CLI" with `error: Stage 2 compiler tests failed (status=1)`, about two minutes after
+the Stage 2 tests start. `simpleos-build.yml` fails the same way.
+
+## Cause
+
+1. The step exports `SIMPLE_BOOTSTRAP_WHOLE_PROGRAM: "1"` (`platform-wide-rc.yml`, and three jobs in
+   `simpleos-build.yml`) and runs `scripts/bootstrap/prepare-simpleos-ci-host.shs`.
+2. On the 16 GB runner the Stage 2 matrix plans one worker ("SMALL-HOST MODE: 1 worker").
+3. One worker is only allowed on the small-host single-unit route, and
+   `bootstrap_phase_c_small_host_single_unit_active` (`phase-c-backend-commands.shs:221`) turns that
+   route off when the variable is 1. `lib/tree-rss-policy.shs` has the same condition.
+4. Both tool builds are refused before compiling anything:
+
+```
+phase C compiler_cli_build: one build thread cannot run the file -> obj per-file pool (needs >= 2 workers)
+result=FAIL|status=rss-policy-refused
+```
+
+The variable cannot take effect in those rows anyway: they start from `env -i`, and
+`bootstrap_phase_c_tool_row_environment_keys` does not forward it.
+
+## Confirmed and inferred
+
+- **Confirmed:** the messages above, from the artifacts of run 50791697570 (`simpleos-build.yml`, same
+  commit), and a local replay of the predicate with that run's cap: `1` refused, `0` and unset active.
+- **Inferred:** that run 50893076788 failed for this reason. Same commit, script, variable, step and
+  status, but `platform-wide-rc.yml` uploads no bootstrap logs on failure.
+- **Unknown:** whether the matrix fits in 16 GB, and within the 180-minute job, on the single-unit route.
+
+## Options
+
+`test/01_unit/scripts/bootstrap_phase_c_small_host_single_unit_test.shs:150` lists this variable among
+the settings that must not select the single-unit route, so the predicate should stay as it is. That
+test is itself red on this tree (rc=2) and stops at line 110, before that case: it still expects the
+phased fallback (`fixture_file_workers=0`), which is now a refusal. Narrow where the variable applies
+instead:
+
+1. In `bootstrap-phase-verification.shs`, unset it for the Stage 2 matrix. Narrowest: Stage 2
+   production, the sanity probes and Stage 3 keep the current setting.
+2. In `prepare-simpleos-ci-host.shs`, set it only for the Stage 3/4 resume calls. This also changes the
+   sanity probes that run inside the first call.
+
+Either needs one CI run to prove it, because the matrix would then start real one-worker builds instead
+of being refused. `platform-wide-rc.yml` should also upload the bootstrap logs on failure, as
+`simpleos-build.yml` does.
