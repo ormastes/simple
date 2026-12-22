@@ -1662,12 +1662,13 @@ sub read_small_file {
 # reclaimable and charged to whichever cgroup first read them (a scoped
 # compiler measured file_mapped=0 with its binary text resident). undef =
 # not dedicated or unreadable.
-# A task gone from /proc or in state Z/X holds no memory. comm may contain
+# A task gone from /proc, released mid-read (IDs 0 -1 -1, see observe_proc_task)
+# or in state Z/X holds no memory. comm may contain
 # ") Z ", so anchor on the LAST ")" like parse_proc_stat_record.
 sub proc_task_exited {
     my ($pid) = @_;
     my $stat = read_small_file("/proc/$pid/stat");
-    return 1 unless defined $stat;
+    return 1 if !defined($stat) || $stat =~ /\A\d+ \(.*\) \S 0 -1 -1 /s;
     my ($state) = $stat =~ /\A\d+ \(.*\) (\S) /s;
     return defined($state) && ($state eq 'Z' || $state eq 'X') ? 1 : 0;
 }
@@ -1700,7 +1701,7 @@ sub cgroup_charge_kib {
             return undef;
         }
         my $stat = read_small_file("/proc/$pid/stat");
-        next unless defined $stat;  # exited: holds no memory
+        next if !defined($stat) || $stat =~ /\A\d+ \(.*\) \S 0 -1 -1 /s;  # exited: holds no memory
         my ($parent) = $stat =~ /\A\d+ \(.*\) \S (\d+) /s;
         return undef unless defined($parent) && $member{$parent};
     }

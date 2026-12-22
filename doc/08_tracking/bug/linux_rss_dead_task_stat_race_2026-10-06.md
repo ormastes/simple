@@ -26,3 +26,13 @@ Evidence: a stress loop on this host met the race once in 5,253,002 reads, and
 the second read found the task gone. The new cases in
 `check-watchdog-proc-stat-detached-zombie.shs` fail on the old watchdog. No long
 Stage 2 run has passed with the fix yet.
+
+The cap confirmation (`proc_task_exited` and the parent check in
+`cgroup_charge_kib`) treated the same record as a live task; both now count it as
+exited. That path runs only once summed RSS is at the cap.
+
+Still open, older than this fix and found in its review:
+- A process whose first thread has exited while others run shows as `Z` with RSS 0,
+  so the guard misses its memory (reproduced with a 200 MB process).
+- `verify_independent_cgroup` dies if a member exits between the snapshot and the
+  read of its cgroup. It runs only in diagnostic mode; no script was found that uses it.
