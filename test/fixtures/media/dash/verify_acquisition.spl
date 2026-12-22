@@ -1,0 +1,33 @@
+use std.nogc_sync_mut.http_client.bounded_endpoint_v1.{bounded_http_target_v1}
+use std.nogc_sync_mut.media.dash_acquire.{acquire_dash_avc_segment}
+use std.nogc_sync_mut.io_runtime.{file_read_bytes, get_args}
+
+fn main() -> i32:
+    var url = ""
+    for arg in get_args():
+        if arg.starts_with("http://127.0.0.1:"):
+            url = arg
+    if url == "":
+        return 2
+    val target = bounded_http_target_v1(url, "", true).unwrap()
+    for rate in [200000, 300000]:
+        val got = acquire_dash_avc_segment(target, rate, ["avc1.42c00a"], 0).unwrap()
+        val id = if rate == 200000: "low" else: "high"
+        if got.initialization_bytes != file_read_bytes("test/fixtures/media/dash/{id}-init.mp4"):
+            return 1
+        val cut = if rate == 200000: 722 else: 726
+        val end = if rate == 200000: 788 else: 797
+        if got.rendition.id != id or got.rendition.bandwidth != rate or got.fragment.timescale.ticks_per_second != 90000:
+            return 1
+        if got.fragment.bytes != file_read_bytes("test/fixtures/media/dash/{id}.m4s") or got.fragment.samples.len() != 2:
+            return 1
+        for i in [0, 1]:
+            val sample = got.fragment.samples[i]
+            val start = if i == 0: 120 else: cut
+            val finish = if i == 0: cut else: end
+            if sample.media_bytes.start.value != start or sample.media_bytes.end_exclusive.value != finish:
+                return 1
+            if sample.decode_time.track_ticks != 3600*i or sample.presentation_time.track_ticks != 3600*i or sample.duration.track_ticks != 3600:
+                return 1
+    print "DASH HTTP acquisition matched both AVC renditions and all four reference packets"
+    0

@@ -1,0 +1,164 @@
+use std.common.media.container.{BmffBox, BmffResolvedSample, BmffFileOffset, BmffMediaByteRange, BmffTrackFragmentBudget, BmffFragmentByteLimit, BmffChildBoxLimit, BmffRunSampleLimit, BmffFragmentDataBase, bmff_walk_boxes_bounded, bmff_decode_trex, bmff_decode_traf_bounded, bmff_resolve_track_run}
+use std.common.video.avc_input.{AvcNalLengthWidth, AvcSampleBudget, AvcSampleByteLimit, AvcNalCountLimit, avc_parse_length_prefixed_sample}
+
+@allow(primitive_api) # mdhd specifies integer ticks per second.
+pub struct DashTimescale:
+    ticks_per_second: i64
+
+pub struct DashFragmentSamples:
+    timescale: DashTimescale
+    bytes: [u8]
+    samples: [BmffResolvedSample]
+
+fn be32(b: [u8], i: i64) -> i64:
+    ((b[i] as i64) << 24) | ((b[i+1] as i64) << 16) | ((b[i+2] as i64) << 8) | (b[i+3] as i64)
+
+fn span(b: [u8], lo: i64, hi: i64) -> [u8]:
+    var result: [u8] = []
+    var i = lo
+    while i < hi:
+        result.push(b[i])
+        i = i+1
+    result
+
+fn boxes(b: [u8]) -> Result<[BmffBox], text>:
+    bmff_walk_boxes_bounded(b, 128, 3145728)
+
+fn single(items: [BmffBox], name: text) -> Result<BmffBox, text>:
+    var found: Option<BmffBox> = None
+    for item in items:
+        if item.box_type == name:
+            if found.is_some():
+                return Err("duplicate DASH box: {name}")
+            found = Some(item)
+    if found.is_none():
+        return Err("missing DASH box: {name}")
+    Ok(found.unwrap())
+
+fn child(parent: BmffBox, name: text) -> Result<BmffBox, text>:
+    val items = boxes(parent.payload)?
+    single(items, name)
+
+fn parameter_sets(c: [u8], start: i64, count: i64, kind: i64) -> Result<i64, text>:
+    var offset = start
+    var i = 0
+    while i < count:
+        if offset+2 > c.len():
+            return Err("truncated AVC parameter set length")
+        val n = ((c[offset] as i64) << 8) | (c[offset+1] as i64)
+        offset = offset+2
+        if n < 1 or n > c.len()-offset or ((c[offset] as i64) & 159) != kind:
+            return Err("invalid AVC parameter set")
+        offset = offset+n
+        i = i+1
+    Ok(offset)
+
+fn nal_width(stbl: BmffBox, codec: text) -> Result<AvcNalLengthWidth, text>:
+    val sd = child(stbl, "stsd")?
+    val data = sd.payload
+    if data.len() < 8 or be32(data,0) != 0 or be32(data,4) != 1:
+        return Err("unsupported DASH sample descriptions")
+    val entries = boxes(span(data,8,data.len()))?
+    if entries.len() != 1 or entries[0].box_type != "avc1":
+        return Err("expected one clear avc1 entry")
+    val entry = entries[0].payload
+    if entry.len() < 78 or entry[6] != 0 or entry[7] != 1:
+        return Err("unsupported AVC sample entry")
+    val config_boxes = boxes(span(entry,78,entry.len()))?
+    val config = single(config_boxes,"avcC")?
+    val c = config.payload
+    if c.len() < 7 or c[0] != 1 or ((c[4] as i64) & 252) != 252:
+        return Err("invalid AVC configuration")
+    val nsps = (c[5] as i64) & 31
+    if nsps == 0 or ((c[5] as i64) & 224) != 224:
+        return Err("missing AVC sequence parameters")
+    val pps = parameter_sets(c,6,nsps,7)?
+    if pps >= c.len() or c[pps] == 0:
+        return Err("missing AVC picture parameters")
+    val ext = parameter_sets(c,pps+1,c[pps] as i64,8)?
+    if ext < c.len():
+        val extended = c[1] == 100 or c[1] == 110 or c[1] == 122 or c[1] == 144
+        if not extended or c.len()-ext < 4:
+            return Err("unsupported AVC configuration extension")
+        if ((c[ext] as i64) & 252) != 252 or ((c[ext+1] as i64) & 248) != 248 or ((c[ext+2] as i64) & 248) != 248:
+            return Err("invalid AVC configuration extension")
+        val end = parameter_sets(c,ext+4,c[ext+3] as i64,13)?
+        if end != c.len(): return Err("trailing AVC configuration bytes")
+    val hex = "0123456789abcdef"
+    var tag = "avc1."
+    var i = 1
+    while i <= 3:
+        val n = c[i] as i64
+        tag = tag + hex.slice(n >> 4,(n >> 4)+1) + hex.slice(n & 15,(n & 15)+1)
+        i = i+1
+    if codec.to_lower() != tag:
+        return Err("DASH codec differs from AVC configuration")
+    val width = ((c[4] as i64) & 3)+1
+    if width == 1: return Ok(AvcNalLengthWidth.OneByte)
+    if width == 2: return Ok(AvcNalLengthWidth.TwoBytes)
+    if width == 4: return Ok(AvcNalLengthWidth.FourBytes)
+    Err("reserved AVC NAL length width")
+
+fn track_field(header: BmffBox) -> Result<i64, text>:
+    val b = header.payload
+    if b.len() < 16 or b[0] > 1:
+        return Err("invalid DASH track or media header")
+    val i = if b[0] == 0: 12 else: 20
+    if i+4 > b.len() or be32(b,i) == 0:
+        return Err("missing DASH track id or timescale")
+    Ok(be32(b,i))
+
+@allow(primitive_api) # Inputs are bounded wire payloads and the MPD codec identifier.
+pub fn dash_fmp4_samples(init: [u8], fragment: [u8], codec: text) -> Result<DashFragmentSamples, text>:
+    if init.len() > 262144 or fragment.len() > 3145728:
+        return Err("DASH fragment budget exceeded")
+    val init_boxes = boxes(init)?
+    val moov = single(init_boxes,"moov")?
+    val trak = child(moov,"trak")?
+    val tkhd = child(trak,"tkhd")?
+    val track_id = track_field(tkhd)?
+    val mdia = child(trak,"mdia")?
+    val mdhd = child(mdia,"mdhd")?
+    val scale = track_field(mdhd)?
+    val handler = child(mdia,"hdlr")?
+    if handler.payload.len() < 12 or be32(handler.payload,8) != 0x76696465:
+        return Err("expected DASH video handler")
+    val minf = child(mdia,"minf")?
+    val stbl = child(minf,"stbl")?
+    val width = nal_width(stbl,codec)?
+    val mvex = child(moov,"mvex")?
+    val trex = child(mvex,"trex")?
+    val defaults = bmff_decode_trex(trex)?
+    if defaults.track_id.value != track_id:
+        return Err("DASH init track mismatch")
+    val parts = boxes(fragment)?
+    val moof = single(parts,"moof")?
+    val mdat = single(parts,"mdat")?
+    var base: i64 = -1
+    var lower: i64 = -1
+    var pos: i64 = 0
+    for part in parts:
+        val header = if part.used_largesize: 16 else: 8
+        if part.box_type == "moof": base = pos
+        if part.box_type == "mdat": lower = pos+header
+        pos = pos+header+part.payload.len()
+    val traf = child(moof,"traf")?
+    val decoded = bmff_decode_traf_bounded(traf,BmffTrackFragmentBudget(max_payload_bytes: BmffFragmentByteLimit(value: 262144), max_child_boxes: BmffChildBoxLimit(value: 128), max_samples: BmffRunSampleLimit(value: 4096)))?
+    match decoded.header.data_base:
+        case BmffFragmentDataBase.MovieFragment: ()
+        case _: return Err("expected default-base-is-moof")
+    if decoded.base_decode_time.is_none() or decoded.runs.len() != 1 or decoded.runs[0].data_offset.is_none():
+        return Err("expected tfdt and a single offset-bearing trun")
+    val bounds = BmffMediaByteRange(start: BmffFileOffset(value: lower), end_exclusive: BmffFileOffset(value: lower+mdat.payload.len()))
+    val samples = bmff_resolve_track_run(decoded.runs[0],decoded.header,defaults,decoded.base_decode_time.unwrap(),BmffFileOffset(value: base),bounds)?
+    if samples.len() == 0:
+        return Err("empty DASH video fragment")
+    val limits = AvcSampleBudget(max_sample_bytes: AvcSampleByteLimit(value: 3145728), max_nal_units: AvcNalCountLimit(value: 4096))
+    for sample in samples:
+        if sample.sample_description_index.value != 1 or sample.duration.track_ticks <= 0:
+            return Err("invalid DASH sample description or duration")
+        val payload = span(fragment,sample.media_bytes.start.value,sample.media_bytes.end_exclusive.value)
+        val units = avc_parse_length_prefixed_sample(payload,width,limits)
+        if units.is_err() or units.unwrap().len() == 0:
+            return Err("invalid DASH AVC sample")
+    Ok(DashFragmentSamples(timescale: DashTimescale(ticks_per_second: scale), bytes: fragment, samples: samples))
