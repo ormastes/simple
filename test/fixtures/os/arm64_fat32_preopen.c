@@ -30,6 +30,13 @@ __asm__(
     "patch: .ascii \"NEW\"\ndisk_name: .ascii \"/NOTE.TXT\"\n"
     "fs_user_end:\n.popsection\n");
 
+/* The kernel takes the calling program from TTBR0. The MMU is off here, so
+ * setting it only names the caller. */
+static void call_as(uint64_t root)
+{
+    __asm__ volatile("msr ttbr0_el1, %0\nisb" : : "r"(root) : "memory");
+}
+
 static void probe(void)
 {
     static const uint8_t key[11] = "NOTE    TXT";
@@ -65,6 +72,7 @@ static void probe(void)
     uint64_t other = rt_arm64_user_as_create();
     if (!other) return;
     rt_arm64_record_user_handoff(0x1000, 0x10ff0, other);
+    call_as(other);
     if (arm64_svc_file_sync(fd) != -9 || arm64_svc_file_close(fd) != -9 ||
         arm64_svc_file_write(fd, 0x1000, 3) != -9) return;
     rt_arm64_record_user_handoff(0x1000, 0x10ff0, root);
@@ -81,6 +89,10 @@ static void probe(void)
         rt_arm64_record_user_handoff(0, 0x10ff0, root);
         if ((int64_t)rt_arm64_enter_recorded_user_live() >= 0) return;
         rt_arm64_record_user_handoff(0x1000, 0x10ff0, root);
+        uint64_t sctlr;
+        __asm__ volatile("mrs %0, sctlr_el1" : "=r"(sctlr));
+        if (sctlr & 1) { serial_puts("MMU_ON\n"); return; }
+        call_as(root);
         if (arm64_preopen_fat32_sector(root, key, TEST_LBA, 17) != fd ||
             arm64_svc_file_close(fd)) return;
         serial_puts("EL0_PREOPEN_FLUSH_RETRY_OK\n");
