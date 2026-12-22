@@ -33,6 +33,7 @@ extern int64_t rt_engine2d_simd_fill_row_u32(int64_t count, int64_t color);
 extern int64_t rt_engine2d_simd_blend_const_span_u32(int64_t dst, int64_t offset, int64_t count, int64_t color);
 extern int64_t rt_native_eq(int64_t left, int64_t right);
 extern int64_t rt_array_set(int64_t array, int64_t index, int64_t value);
+extern int64_t rt_enum_new(int64_t enum_id, int64_t discriminant, int64_t payload);
 extern int64_t rt_gui_set_fb_size(int64_t address, int64_t width, int64_t height);
 extern int64_t rt_arm64_baremetal_read_pixels_region(int64_t self, int32_t x, int32_t y, int32_t w, int32_t h);
 extern int8_t rt_typed_words_u64_set(int64_t array, int64_t index, int64_t value);
@@ -171,6 +172,12 @@ static int check_array_equality(void)
     rt_array_set(ca, 0, ca);
     rt_array_set(cb, 0, cb);
     if (rt_native_eq(ca, cb)) return 0;
+    int64_t ea = 0, eb = 0;
+    for (int i = 0; i < 300; ++i) {
+        ea = rt_enum_new(7, 1, ea);
+        eb = rt_enum_new(7, 1, eb);
+    }
+    if (!rt_native_eq(ea, eb) || rt_native_eq(ea, rt_enum_new(7, 1, eb))) return 0;
     return !rt_native_eq(a, b) && !rt_native_eq(na, nb) &&
         !rt_native_eq(a, rt_string_new((intptr_t)"x", 1));
 }
