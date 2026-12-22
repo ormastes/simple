@@ -1579,3 +1579,63 @@ star, tag, layers); one name in `glyphs.js` adds one.
 Native runs (rc.71, Windows): `theme_app_glyph_spec.spl` alone, 13 examples ok, 0 failed; the generator writes all
 nine snapshot files byte-identical to the committed ones, with the three fields. Not run natively yet: wire
 version 2 with the three fields (`theme_package_wire_chrome_spec.spl`).
+
+### 17.21 Outline and text-only buttons (design only, 2026-12-23)
+
+The comparison found that our library has no outline and no text-only button, which every reference library has.
+This section is the design. No CSS changes while the themes are being judged.
+
+**Names**
+
+| Variant | Markup | Use |
+|---|---|---|
+| Outline | `.widget-button[data-variant="outline"]`, class `.outline` | second action beside a primary button |
+| Text-only | `.widget-button[data-variant="text"]`, class `.text` | least important action: cancel in a row of three, an action inside a table row |
+
+- The existing forms stay: plain (filled control), `primary`, `danger`.
+- One name per variant. "Ghost" and "link" are not accepted as second names; a text-only button is not a link and
+  is never underlined.
+- Shape, height, padding, font size and focus ring are those of the plain button in the same config (pill in
+  liquid, 6 px in glass). Only fill, edge and shadow differ, so a row of mixed variants keeps one baseline.
+
+**States, the same in all four configs**
+
+| State | Outline | Text-only |
+|---|---|---|
+| Rest | no fill, no highlight image, no shadow; 1 px edge `--ui-border-control`; label `--ui-fg`, weight 600 | no fill, no edge, no shadow; label `--ui-fg`, weight 600 |
+| Hover | fill `--ui-row-hover`; edge and label unchanged | fill `--ui-row-hover` |
+| Pressed | fill `--ui-control-pressed-background`; no movement and no scale | the same |
+| Keyboard focus | the standard ring `--ui-focus-ring-shadow`, one mark only | the same |
+| Disabled | `--ui-disabled-opacity`, no pointer, no hover, as every other control | the same |
+| Reduced motion | colour changes only, no transition longer than `--motion-fast` | the same |
+| High contrast (`forced-colors`) | edge `ButtonText`, label `ButtonText` | label `ButtonText`, edge `ButtonText` so that it can still be told from text |
+
+- A danger form of either variant is not part of this design. A destructive action keeps the filled danger button.
+- The label is the foreground colour, not the accent. On the thin shells the accent is not proven to reach 4.5:1 over the
+  worst backdrop in every config, and the selected state of tabs already owns the accent.
+- New tokens only if a value differs between configs: `--ui-button-outline-border` and `--ui-button-quiet-hover`
+  start as aliases of the two tokens above, so that liquid light and dark can share the family file.
+
+**Contrast, by the worst-backdrop rule of section 12** (white behind the dark configs, black behind the light ones)
+
+| What | Need | Where it must hold |
+|---|---|---|
+| Label at rest, hover and pressed | 4.5:1 | on shell, on well and on elevated; pressed is the hardest case because the fill darkens or lightens under the label |
+| Outline edge against the surface beside it | 3:1 | on shell, well and elevated; the field edge uses the same token and passes today |
+| Text-only button at rest | none for a boundary | it has none; it must sit in a row with another button or carry an icon, so that it is not taken for plain text |
+| Hover against rest | visible: largest change of a pixel at least 45 of 765, the rule of the tab hover | over the worst backdrop and over the real wallpaper |
+| Pressed against hover | different picture | as for the other controls |
+| Focus ring | 3:1 against both neighbours | unchanged, the shared ring |
+
+No figure is claimed here. The rows are measured when the CSS is written; a row that fails changes the token, not
+the need.
+
+**Work when the freeze ends, tests first**
+
+1. State check: rows for rest, hover, pressed, focus, disabled of both variants in all four configs, failing first.
+2. Contrast rows in `contrast.js` and pins in `theme_four_config_spec.spl`.
+3. Template and tokens; liquid light and dark differ by tokens only.
+4. Gallery page: both variants beside plain and primary, enabled and disabled; markup through `data-variant`.
+5. Contrast sweep over all pages, then the comparison lane's pass.
+
+Not touched: `material`, the snapshots' hashes and the chrome block. The window manager draws no such buttons.
