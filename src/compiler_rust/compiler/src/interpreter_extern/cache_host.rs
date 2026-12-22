@@ -498,6 +498,57 @@ fn pread_receipt(args: &[Value]) -> Result<Value, CompileError> {
     Ok(Value::Int(status))
 }
 
+// Explicit per-symbol entry points so `interpreter_extern/mod.rs` can register
+// the 16 descriptor-pinned file-view externs with `insert_simple!`.
+pub fn rt_file_view_open_beneath_no_follow_v1(args: &[Value]) -> Result<Value, CompileError> {
+    dispatch("rt_file_view_open_beneath_no_follow_v1", args)
+}
+pub fn rt_file_view_mapping_supported_v1(args: &[Value]) -> Result<Value, CompileError> {
+    dispatch("rt_file_view_mapping_supported_v1", args)
+}
+pub fn rt_file_view_map_copy_v1(args: &[Value]) -> Result<Value, CompileError> {
+    dispatch("rt_file_view_map_copy_v1", args)
+}
+pub fn rt_file_view_prefetch_v1(args: &[Value]) -> Result<Value, CompileError> {
+    dispatch("rt_file_view_prefetch_v1", args)
+}
+pub fn rt_file_view_close_v1(args: &[Value]) -> Result<Value, CompileError> {
+    dispatch("rt_file_view_close_v1", args)
+}
+pub fn rt_file_view_pread_exact_v1(args: &[Value]) -> Result<Value, CompileError> {
+    dispatch("rt_file_view_pread_exact_v1", args)
+}
+pub fn rt_file_view_device_v1(args: &[Value]) -> Result<Value, CompileError> {
+    dispatch("rt_file_view_device_v1", args)
+}
+pub fn rt_file_view_inode_v1(args: &[Value]) -> Result<Value, CompileError> {
+    dispatch("rt_file_view_inode_v1", args)
+}
+pub fn rt_file_view_size_v1(args: &[Value]) -> Result<Value, CompileError> {
+    dispatch("rt_file_view_size_v1", args)
+}
+pub fn rt_file_view_map_ro_open_v1(args: &[Value]) -> Result<Value, CompileError> {
+    dispatch("rt_file_view_map_ro_open_v1", args)
+}
+pub fn rt_file_view_map_ro_size_v1(args: &[Value]) -> Result<Value, CompileError> {
+    dispatch("rt_file_view_map_ro_size_v1", args)
+}
+pub fn rt_file_view_map_ro_read_slice_v1(args: &[Value]) -> Result<Value, CompileError> {
+    dispatch("rt_file_view_map_ro_read_slice_v1", args)
+}
+pub fn rt_file_view_map_ro_read_u32_le_v1(args: &[Value]) -> Result<Value, CompileError> {
+    dispatch("rt_file_view_map_ro_read_u32_le_v1", args)
+}
+pub fn rt_file_view_map_ro_read_u64_le_v1(args: &[Value]) -> Result<Value, CompileError> {
+    dispatch("rt_file_view_map_ro_read_u64_le_v1", args)
+}
+pub fn rt_file_view_map_ro_read_utf8_v1(args: &[Value]) -> Result<Value, CompileError> {
+    dispatch("rt_file_view_map_ro_read_utf8_v1", args)
+}
+pub fn rt_file_view_map_ro_close_v1(args: &[Value]) -> Result<Value, CompileError> {
+    dispatch("rt_file_view_map_ro_close_v1", args)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

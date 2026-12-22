@@ -38,3 +38,8 @@ Verified on ARM64 Linux (`bin/local/simple` seed `f900ca27a82`, `--mode=interpre
 - **Cargo tests**: `cargo test -p simple-compiler --lib class_collision_tests` (20/20 PASS) and `cargo test -p simple-compiler --lib qualified_namespace_constructor_tests` (1/1 PASS).
 - **Simple specs**: `test/00_formal_verification/compiler/tool_checker_spec.spl` (11/11 PASS), `test/01_unit/compiler/verification/tool_checker_spec.spl` (3/3 PASS), `test/01_unit/compiler/same_name_class/same_name_class_resolution_spec.spl` (2/2 PASS), `test/01_unit/compiler/interpreter/ambiguous_co_compiled_fn_call_error_spec.spl` (5/5 PASS), `test/01_unit/compiler/interpreter/qualified_namespace_struct_owner_spec.spl` (3/3 PASS).
 - Marked `wait-verify` pending Rust seed binary rebuild and P1 verification to restore `CheckResult` in `src/compiler/90.tools/verify/checker.spl`.
+
+## 2026-12-22 Windows Re-check (Lane 6)
+
+- Re-verified on Windows x86-64 (`351bd663b0b347f6f3f6a3f826a2c9adffab923f`, `C:/dev/simple/src/compiler_rust/target/bootstrap/simple.exe`, SHA-256 `f9e2a738355ca9ee96f1258f79bc14e3dd7f00a6b8c2a263c7e11f3269fe6273`): `qualified_namespace_struct_owner_spec.spl` 3/3 PASS, `test/01_unit/compiler/verification/tool_checker_spec.spl` 3/3 PASS, `test/00_formal_verification/compiler/tool_checker_spec.spl` 11/11 PASS.
+- Kept `verification_pending` honestly: `src/compiler/90.tools/verify/checker.spl:68` still retains `ProofCheckResult` (both `tool_checker_spec.spl` files exercise `checker.ProofCheckResult`, not `checker.CheckResult`), and P1 native verification remains pending per `wave-d2` (2026-12-21). See `doc/08_tracking/evidence/goal_easy_f32_native_2026-12-22.md`.

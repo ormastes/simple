@@ -3716,6 +3716,25 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     // with "unknown extern function".
     insert_simple!("rt_print_err", io::stderr_write);
     insert_simple!("rt_debug_exit_success", system::rt_debug_exit_success);
+    // Descriptor-pinned file-view family backed by simple_runtime::file_view
+    // via cache_host::dispatch. Explicit EXTERN_DISPATCH rows keep the O(1)
+    // interpreter fast path and static registry-gap gate aligned.
+    insert_simple!("rt_file_view_open_beneath_no_follow_v1", cache_host::rt_file_view_open_beneath_no_follow_v1);
+    insert_simple!("rt_file_view_mapping_supported_v1", cache_host::rt_file_view_mapping_supported_v1);
+    insert_simple!("rt_file_view_map_copy_v1", cache_host::rt_file_view_map_copy_v1);
+    insert_simple!("rt_file_view_prefetch_v1", cache_host::rt_file_view_prefetch_v1);
+    insert_simple!("rt_file_view_close_v1", cache_host::rt_file_view_close_v1);
+    insert_simple!("rt_file_view_pread_exact_v1", cache_host::rt_file_view_pread_exact_v1);
+    insert_simple!("rt_file_view_device_v1", cache_host::rt_file_view_device_v1);
+    insert_simple!("rt_file_view_inode_v1", cache_host::rt_file_view_inode_v1);
+    insert_simple!("rt_file_view_size_v1", cache_host::rt_file_view_size_v1);
+    insert_simple!("rt_file_view_map_ro_open_v1", cache_host::rt_file_view_map_ro_open_v1);
+    insert_simple!("rt_file_view_map_ro_size_v1", cache_host::rt_file_view_map_ro_size_v1);
+    insert_simple!("rt_file_view_map_ro_read_slice_v1", cache_host::rt_file_view_map_ro_read_slice_v1);
+    insert_simple!("rt_file_view_map_ro_read_u32_le_v1", cache_host::rt_file_view_map_ro_read_u32_le_v1);
+    insert_simple!("rt_file_view_map_ro_read_u64_le_v1", cache_host::rt_file_view_map_ro_read_u64_le_v1);
+    insert_simple!("rt_file_view_map_ro_read_utf8_v1", cache_host::rt_file_view_map_ro_read_utf8_v1);
+    insert_simple!("rt_file_view_map_ro_close_v1", cache_host::rt_file_view_map_ro_close_v1);
 
     m.insert(
         "compiler__driver__driver__compiler_driver_create",

@@ -1,6 +1,7 @@
 # Cranelift (JIT and native): an f32 enum payload reads 0.0
 
-Status: VERIFICATION_PENDING (P2) — Cranelift JIT PASS (2026-12-21); Cranelift native still unverified
+Status: VERIFICATION_PENDING (P2) — Cranelift JIT PASS (2026-12-21, tip-rebuilt Linux aarch64 seed); Cranelift native still unverified (2026-12-22 Windows probe blocked by pre-fix seed + `--native` link failure)
+Refreshed 2026-12-22 on Windows x86-64 (`351bd663b0b347f6f3f6a3f826a2c9adffab923f`, `doc/08_tracking/evidence/goal_easy_f32_native_2026-12-22.md`): source fix is present in `lowering_stmt.rs`, but the available Windows Rust seed (`3643a5c531ad38988479da82b235f8fcdf310e7d`, 2026-12-10) predates the 2026-12-11/2026-12-12 fix and `compile --native --backend=cranelift` fails to link (`undefined symbol: __declspec(dllimport)` with VS `lld`). Kept `verification_pending`.
 Refreshed 2026-12-21 on tip-rebuilt Rust seed (`b85c5cfd21cb5af6d010806dcedfbfe85bd34b2d4868b7bc4d04e74952c36d6e`, `doc/08_tracking/evidence/wave_e1_jit_vp_closures_2026-12-21.md`). Live strict Cranelift JIT (`jit=true`) == interpreter (`jit=false`): `1.25 0.5`; `f32_enum_payload_tail_match_jit_spec.spl` 4/4 PASS (strict JIT); `f32_payload_merge_shapes_jit_spec.spl` 6/6 PASS (strict JIT); `float_backend_parity_spec.spl` 6/6 PASS. Kept `verification_pending` because Cranelift native lane (explicitly held open in db log 2) remains unverified in this JIT wave.
 
 Found reviewing `work/llvm-pow-f32-20261209` (2026-12-10). Measured on that branch's seed. Originally filed as P2, open (prior status).
