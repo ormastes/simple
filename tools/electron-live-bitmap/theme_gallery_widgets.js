@@ -115,7 +115,7 @@ function renderTree(root, app) {
       case "image": return `<img class="widget-image" id="${id}" src="${p("src")}" alt="${p("alt")}" />`;
       case "divider": return `<hr class="widget-divider" id="${id}" />`;
       case "dialog": return `<div class="widget-dialog-overlay"><div class="widget-dialog" id="${id}"><div class="dialog-title">${p("title")}</div><div class="dialog-content">${all(n)}</div></div></div>`;
-      case "tooltip": return `<div class="widget-tooltip" id="${id}" data-target="${p("target")}"><span class="tooltip-trigger">[?]</span><span class="tooltip-content">${p("content")}</span></div>`;
+      case "tooltip": return `<div class="widget-tooltip" id="${id}" data-target="${p("target")}"><span class="tooltip-trigger">${icon("info")}</span><span class="tooltip-content">${p("content")}</span></div>`;
       case "tree": return `<div class="widget-tree" id="${id}"><ul class="tree-root">${map(n, treeNode)}</ul></div>`;
       case "scroll": {
         const max = int(p("max_height"), 0);
@@ -144,7 +144,7 @@ function renderTree(root, app) {
       case "sheet_modal": return `<div class="widget-sheet-modal" id="${id}"><div class="sheet-handle"></div><div class="sheet-title">${p("title")}</div><div class="sheet-content">${all(n)}</div></div>`;
       case "context_menu": return `<div class="widget-context-menu" id="${id}">${map(n, c => `<div class="context-item" data-action="${prop(c, "action")}">${prop(c, "label")}</div>`)}</div>`;
       case "inspector": return `<div class="widget-inspector" id="${id}">${p("title") ? `<div class="inspector-title">${p("title")}</div>` : ""}<div class="inspector-content">${all(n)}</div></div>`;
-      case "utility_rail": return `<div class="widget-utility-rail" id="${id}">${items(n, "active_index", -1, (c, i, on) => `<div class="rail-icon${on ? " active" : ""}" data-action="rail_${id}_${i}">${icon(prop(c, "icon")) || prop(c, "label")}</div>`)}</div>`;
+      case "utility_rail": return `<div class="widget-utility-rail" id="${id}">${items(n, "active_index", -1, (c, i, on) => `<div class="rail-icon${on ? " active" : ""}" data-action="rail_${id}_${i}" title="${esc(prop(c, "label"))}">${icon(prop(c, "icon")) || prop(c, "label")}</div>`)}</div>`;
       case "status_chip": return `<span class="widget-status-chip${p("status") ? " " + p("status") : ""}" id="${id}">${p("label")}</span>`;
       case "selection_pill": return `<div class="widget-selection-pill" id="${id}">${items(n, "selected_index", 0, (c, i, on) => `<div class="pill-item${on ? " active" : ""}" data-action="pill_${id}_${i}">${prop(c, "label")}</div>`)}</div>`;
       case "empty_state": return `<div class="widget-empty-state" id="${id}">${p("icon") ? `<div class="empty-icon">${icon(p("icon"))}</div>` : ""}<div class="empty-title">${p("title")}</div>${p("subtitle") ? `<div class="empty-subtitle">${p("subtitle")}</div>` : ""}</div>`;
