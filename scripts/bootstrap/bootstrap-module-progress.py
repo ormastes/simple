@@ -26,7 +26,12 @@ def atomic(path, value):
         stream.flush()
         os.fsync(stream.fileno())
     os.replace(tmp, path)
-    fd = os.open(path.parent, os.O_RDONLY)
+    try:
+        fd = os.open(path.parent, os.O_RDONLY)
+    except OSError:
+        # Directory fsync is unsupported on some hosts (native Windows opens
+        # directories with different semantics); the file itself was fsynced.
+        return
     try:
         os.fsync(fd)
     finally:
@@ -48,7 +53,7 @@ def machine(path, target):
     return expected
 
 def row_fields(path):
-    line = Path(path).read_text().strip()
+    line = Path(path).read_text(encoding="utf-8").strip()
     if "\n" in line:
         raise ValueError("multiline row")
     pairs = [item.split("=", 1) for item in line.split("|")]
@@ -70,7 +75,7 @@ def load_seal(path, context, entry, target):
         return result
     if Path(path).stat().st_size > 65536:
         raise ValueError("oversized seal")
-    seal = json.loads(Path(path).read_text(), object_pairs_hook=unique)
+    seal = json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=unique)
     if set(seal) != {"schema", "context", "entry", "row", "row_sha256", "log", "log_sha256", "result", "object", "object_sha256", "machine"}:
         raise ValueError("seal shape mismatch")
     if seal["schema"] != SCHEMA or seal["context"] != context or seal["entry"] != entry:
@@ -90,7 +95,7 @@ def load_seal(path, context, entry, target):
 def select(full, selected, state, context, target, limit, summary):
     if len(context) != 64 or any(ch not in "0123456789abcdef" for ch in context) or Path(state).is_symlink() or not Path(state).is_dir():
         raise ValueError("invalid progress context/state")
-    entries = Path(full).read_text().splitlines()
+    entries = Path(full).read_text(encoding="utf-8").splitlines()
     if not entries or len(set(entries)) != len(entries) or any(not entry or "|" in entry for entry in entries):
         raise ValueError("invalid inventory")
     pending = []
@@ -105,7 +110,7 @@ def select(full, selected, state, context, target, limit, summary):
     chosen = pending[:limit] if limit else pending
     atomic(selected, "".join(entry + "\n" for entry in chosen))
     atomic(selected + ".unexecuted", "".join(entry + "\n" for entry in pending[len(chosen):]))
-    with Path(summary).open("a") as stream:
+    with Path(summary).open("a", encoding="utf-8") as stream:
         stream.write(f"module_compile_inventory_count={len(entries)}\nmodule_compile_selected_count={len(chosen)}\nmodule_compile_sealed_count={len(entries)-len(pending)}\nmodule_compile_retained_failed_count={failures}\nmodule_compile_unexecuted_count={len(pending)-len(chosen)}\n")
         if pending:
             stream.write(f"task=module_compile_progress|result=INCOMPLETE|status=unfinished-inventory|count={len(pending)}|log={selected}\n")
