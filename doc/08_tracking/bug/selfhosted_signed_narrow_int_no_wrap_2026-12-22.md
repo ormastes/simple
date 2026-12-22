@@ -49,9 +49,25 @@ GPU kernels keep their previous signed result types and comparisons.
 
 One `i32` loop, `h = h * 31 + i`, 10^9 iterations, `clang -O2` on aarch64: 0.78 to 0.80 s before and after, with identical machine code. The generated IR uses `mul i32` and `add i32` and no longer extends and truncates in each step. A loop that widens `i * k` to `i64` in every iteration went from 0.128 to 0.145 s, because the wrapped value must be extended; it gave a wrong sum before.
 
+The HIR interpreter's `i64` path is unchanged: 600 calls of a small `i64` function took 1.34 s before and after. Lowering 33 `src/lib` and `src/compiler` files gave the same errors before and after; HIR lowering took 20.1 s before and 21.1 s after (one run each, not alternated).
+
 ## Changed expectation
 
-`interpreter_narrow_int_range_spec.spl` pinned 258 in a `u8` array element after `declared_xs[0] += 258`. PR #17651 (todo 1147) added it in a test of the E1003 literal check. No record found says 258 is intended. The seed interpreter, the seed JIT and an rc.78 LLVM `native-build` of the same program all store 2, so the HIR interpreter now does too.
+`interpreter_narrow_int_range_spec.spl` pinned 258 in a `u8` array element after `declared_xs[0] += 258`. PR #17651 (todo 1147, commit `1c08b1dceaf`) added it in a test of the E1003 literal check. No record found says 258 is intended. The terms of that program, one by one:
+
+| lane | `256 as u8` | `x -= 200` (i8 127) | `xs[0] = 256` | `declared_xs[0] += 258` |
+|---|---|---|---|---|
+| seed interpreter | 0 | -73 | 256 (through a variable) | 2 |
+| seed JIT | 0 | -73 | 0 (through a variable) | 2 |
+| rc.78 LLVM `native-build` | 0 | -73 | 0 | 2 |
+| HIR interpreter, before | 256 | -73 | 256 | 258 |
+| HIR interpreter, after | 256 | -73 | 256 | 2 |
+
+The seed rejects the literal `xs[0] = 256` with E1003, so its rows assign a variable holding 256.
+
+## Still open: the HIR interpreter does not narrow on `as` or on a plain store
+
+`256 as u8` and `n as u8` (n = 300) keep 256 and 300, and a plain store of 256 in an inferred `[u8]` keeps 256. This fix covers arithmetic results and compound assignment only.
 
 ## Verified
 

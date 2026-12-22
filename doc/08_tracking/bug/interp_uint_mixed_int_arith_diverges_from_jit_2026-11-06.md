@@ -191,6 +191,6 @@ draft, verification pending, and must not land over these findings.
 
 ## 2026-12-22: `u8` and `u16` `<<` also diverge, with matching operand types
 
-Measured on seed sha256 `cd0ff39649dd…`: `200u8 << 1u8` is 400 interpreted and 144 in the JIT; the `u16` case is 120000 and 54464. The count's type makes no difference. `i8`, `i16`, `i32` and `u32` wrap at the left operand's width in both lanes.
+Measured on seed sha256 `4656de10f253…`: `200u8 << 1u8` is 400 interpreted and 144 in the JIT; the `u16` case is 120000 and 54464. The count's type makes no difference. `i8`, `i16`, `i32` and `u32` wrap at the left operand's width in both lanes.
 
 The self-hosted compiler now follows the seed for those four and leaves `u8` and `u16` `<<` wide (`narrow_int_result_code`, see `selfhosted_signed_narrow_int_no_wrap_2026-12-22`). This question stays open here.
