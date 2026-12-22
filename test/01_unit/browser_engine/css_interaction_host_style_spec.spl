@@ -1,0 +1,51 @@
+# :hover in a host style sheet, and on the host's own frame elements.
+use std.spec
+use std.gc_async_mut.web.browser_session.{BrowserSession, BrowserHostStyle}
+use std.gc_async_mut.gpu.browser_engine.dom_identity_index.{DomNodeRoute}
+
+fn ih_session(css: text) -> BrowserSession:
+    var s = BrowserSession.new()
+    val _h = s.set_host_style(BrowserHostStyle(
+        css: css, root_attributes: "", outer_attributes: "id='host'",
+        content_attributes: "class='frame'"
+    ))
+    if val Err(e) = s.open_html("https://fx.test/ih", "<html><body><p id='a'>1</p><p id='b'>2</p></body></html>"):
+        fail("page did not load: {e}")
+    s
+
+fn ih_route(s: BrowserSession, id: text) -> DomNodeRoute:
+    s.route_for_layout_target_key("id:" + id, s.document_generation()).unwrap()
+
+fn ih_differs(css: text, state_css: text) -> bool:
+    var plain = ih_session(css)
+    var hovered = ih_session(css + state_css)
+    val _ = hovered.set_interaction_state(Some(ih_route(hovered, "a")), None, None, false)
+    val p = plain.render_to_pixels(200, 120).pixel_data
+    val h = hovered.render_to_pixels(200, 120).pixel_data
+    var i: i64 = 0
+    while i < p.len() and i < h.len():
+        if p[i] != h[i]:
+            return true
+        i = i + 1
+    false
+
+describe "interaction state under a host style":
+    it "a :hover rule of the host sheet asks for a restyle":
+        var s = ih_session("#a:hover{color:red}")
+        expect(s.interaction_state_would_restyle(Some(ih_route(s, "a")), None, None, false)).to_equal(true)
+        expect(s.interaction_state_would_restyle(Some(ih_route(s, "b")), None, None, false)).to_equal(false)
+
+    it "a :hover rule of the host sheet paints the page element":
+        expect(ih_differs("p{height:20px}", "#a:hover{background:#ff0000}")).to_equal(true)
+
+    it "an element found by its position gets the state":
+        expect(ih_differs("p{height:20px}", "p:first-child:hover{background:#ff0000}")).to_equal(true)
+
+    it "entering the page enters the host frame":
+        var s = ih_session(".frame:hover{background:#ff0000}")
+        val a: DomNodeRoute? = Some(ih_route(s, "a"))
+        val b: DomNodeRoute? = Some(ih_route(s, "b"))
+        expect(s.set_interaction_state(a, None, None, false)).to_equal(true)
+        expect(s.set_interaction_state(b, None, None, false)).to_equal(false)
+        expect(s.set_interaction_state(None, None, None, false)).to_equal(true)
+        expect(ih_differs(".frame{height:60px}", ".frame:hover{background:#ff0000}")).to_equal(true)
