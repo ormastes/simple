@@ -42,12 +42,12 @@ static int trial(int exhaust_tables)
     arm64_user_heap_va = va;
     __asm__ volatile("msr mair_el1, %0\nmsr tcr_el1, %1\ndsb sy\nisb"
         : : "r"(ARM64_MAIR_VALUE), "r"(ARM64_TCR_VALUE) : "memory");
-    if ((int64_t)arm64_enter_el0(root, 0x1000, 0x10ff0) != -12 ||
+    if ((int64_t)arm64_enter_user_virtual(root, 0x1000, 0x10ff0, ARM64_MAIR_VALUE, ARM64_TCR_VALUE) != -12 ||
         arm64_user_page_pool_off != off || arm64_user_heap_va != va ||
         arena->next_table != next_table ||
         rt_arm64_user_as_translate(root, va) ||
         rt_arm64_user_as_translate(root, va + 4096)) return 0;
-    return arm64_enter_el0(root, retry, 0x10ff0) == va &&
+    return arm64_enter_user_virtual(root, retry, 0x10ff0, ARM64_MAIR_VALUE, ARM64_TCR_VALUE) == va &&
         arm64_user_page_pool_off == off + 4096 && arm64_user_heap_va == va + 4096 &&
         rt_arm64_user_as_translate(root, va) == ARM64_USER_PAGE_POOL_BASE + off;
 }
