@@ -13,13 +13,13 @@ use std.gpu.engine2d.color.{color_a, color_b, color_g, color_r, rgba}
 use std.nogc_sync_mut.sffi.host_heap.{heap_release_sole_u32_array}
 use std.common.ui.glass_blur_limits.{glass_blur_realized_px}
 use std.gc_async_mut.gpu.engine2d.gradient_tiles.{rounded_rect_coverage256}
-use std.gc_async_mut.gpu.engine2d.helpers.blur_kernel.{engine2d_glass_blur_region}
+use std.gc_async_mut.gpu.engine2d.helpers.blur_kernel.{engine2d_glass_blur_own_plane, engine2d_glass_region_copy}
 use std.gc_async_mut.gpu.engine2d.helpers.glass_tail_slots.{engine2d_glass_tail_slots}
 use std.common.render_scene.executor.{effect_engine_override_code, effect_engine_override_blend_pixel, effect_engine_override_lerp_channel}
 
-# Pixels of one glass rectangle. The CPU twin holds one u32 plane of the
-# rectangle while it blurs (plus line scratch) and one for its result, the same
-# two planes the former 4 px box blur held, so the bound is unchanged.
+# Pixels of one glass rectangle. The CPU twin holds one u32 plane of it (plus
+# line scratch) beside the frame it reads: the blur runs in that plane and the
+# tints are painted over it in place.
 pub val ENGINE2D_GLASS_MAX_WORK_PIXELS: i64 = 67108864
 
 struct Engine2dGlassMaterialConfig:
@@ -309,6 +309,23 @@ pub fn engine2d_draw_ir_glass_material_pixels(framebuffer: [u32], config: Engine
 pub fn engine2d_draw_ir_glass_material_pixels_indexed_tail(framebuffer: [u32], config: Engine2dGlassMaterialConfig) -> [u32]:
     _glass_material_pixels(framebuffer, config, false)
 
+# Whether `config` is the whole of a plane of `pixels` pixels.
+fn _glass_is_whole_plane(config: Engine2dGlassMaterialConfig, pixels: i64) -> bool:
+    (config.x == 0 and config.y == 0 and config.width > 0 and config.height > 0 and
+        config.width == config.framebuffer_width and config.height == config.framebuffer_height and
+        pixels == (config.width as i64) * (config.height as i64) and
+        pixels <= ENGINE2D_GLASS_MAX_WORK_PIXELS)
+
+# The material of a whole plane, painted over that plane: the caller gives the
+# plane away and uses the returned array only. [] with the plane untouched when
+# `config` is not the whole plane.
+# reason: raw ARGB pixel plane handed over by the Draw IR painter
+# @allow(primitive_api)
+pub fn engine2d_draw_ir_glass_material_own_plane(mut plane: [u32], config: Engine2dGlassMaterialConfig) -> [u32]:
+    if not _glass_is_whole_plane(config, plane.len()):
+        return []
+    _glass_paint_plane(plane, config, true)
+
 fn _glass_material_pixels(framebuffer: [u32], config: Engine2dGlassMaterialConfig, slots: bool) -> [u32]:
     if (config.framebuffer_width <= 0 or config.framebuffer_height <= 0 or
         config.width <= 0 or config.height <= 0 or
@@ -326,15 +343,29 @@ fn _glass_material_pixels(framebuffer: [u32], config: Engine2dGlassMaterialConfi
         output_count <= 0 or output_count > ENGINE2D_GLASS_MAX_WORK_PIXELS or
         framebuffer.len() != framebuffer_width64 * framebuffer_height64):
         return []
+    var plane: [u32] = engine2d_glass_region_copy(
+        framebuffer, framebuffer_width64, x64, y64, width64, height64)
+    _glass_paint_plane(plane, config, slots)
+
+# The material of the backdrop in `plane` (width x height), painted over it: one
+# plane is the backdrop, the blurred backdrop and pixel by pixel the result; each
+# one more would be another 63 MB for a 3840 x 2160 window. Use the returned
+# array only. `plane` is `mut` and gets no second name, which would copy it.
+fn _glass_paint_plane(mut plane: [u32], config: Engine2dGlassMaterialConfig, slots: bool) -> [u32]:
+    val width64: i64 = config.width as i64
+    val height64: i64 = config.height as i64
     val radius = _glass_radius(config)
-    val blurred_px = engine2d_glass_blur_region(
-        framebuffer, framebuffer_width64, x64, y64, width64, height64,
-        glass_blur_realized_px(config.blur_radius as i64))
+    # The corners mix with the backdrop itself, so their squares are saved
+    # before the blur writes anything.
+    val radius64 = radius as i64
+    val corner_side = radius64 * 2
+    val corners = _glass_corner_squares(plane, width64, height64, radius64)
+    var output: [u32] = engine2d_glass_blur_own_plane(
+        plane, width64, height64, glass_blur_realized_px(config.blur_radius as i64))
     val surface_tint = _glass_surface_tint(config)
     val saturation_milli = config.saturation_milli
     val gradient_enabled = config.gradient_enabled
     val layered = config.gradient_layered_over_surface
-    var output: [u32] = [0u32; output_count]
     var row_tints: [u32] = [0u32; height64]
     if gradient_enabled:
         var row = 0
@@ -346,7 +377,7 @@ fn _glass_material_pixels(framebuffer: [u32], config: Engine2dGlassMaterialConfi
     val under_gradient = if gradient_enabled and not layered: 0u32 else: surface_tint
     val spans_painted = (slots and effect_engine_override_code() == 0 and
         engine2d_glass_tail_slots(
-            blurred_px, output, width64, height64, radius as i64,
+            output, output, width64, height64, radius as i64,
             _glass_clamp(saturation_milli, 0, 3000) as i64,
             under_gradient, row_tints))
     var memo_valid = false
@@ -356,7 +387,7 @@ fn _glass_material_pixels(framebuffer: [u32], config: Engine2dGlassMaterialConfi
     var py = 0
     while py < config.height:
         val py64 = py as i64
-        val fb_row_base = (y64 + py64) * framebuffer_width64 + x64
+        val corner_row = (if py < radius: py64 else: py64 - height64 + corner_side) * corner_side
         val out_row_base = py64 * width64
         val row_grad = row_tints[py64]
         val in_corner_band_y = radius > 0 and (py < radius or py >= config.height - radius)
@@ -378,17 +409,19 @@ fn _glass_material_pixels(framebuffer: [u32], config: Engine2dGlassMaterialConfi
                 cover = rounded_rect_coverage256(
                     px, py, 0, 0, config.width, config.height,
                     radius, radius, radius, radius)
+            # The backdrop as it was read; only corner pixels need it.
+            val sharp_px: u32 = if cover < 256: corners[corner_row + (if px < radius: px64 else: px64 - width64 + corner_side)] else: 0u32
             if cover <= 0:
-                output[out_row_base + px64] = framebuffer[fb_row_base + px64]
+                output[out_row_base + px64] = sharp_px
             else:
-                val blurred: u32 = blurred_px[out_row_base + px64]
+                val blurred: u32 = output[out_row_base + px64]
                 if cover < 256:
                     # The rounded shape clips the filtered backdrop and each
                     # paint over it, as CSS clips them: the coverage goes into
                     # the backdrop mix and into every tint's alpha.
                     val backdrop = _glass_mix256(
                         _glass_saturate(blurred, saturation_milli),
-                        framebuffer[fb_row_base + px64], cover)
+                        sharp_px, cover)
                     output[out_row_base + px64] = _glass_tint_over(
                         backdrop, _glass_cover_alpha(surface_tint, cover),
                         _glass_cover_alpha(row_grad, cover), gradient_enabled, layered)
@@ -402,12 +435,25 @@ fn _glass_material_pixels(framebuffer: [u32], config: Engine2dGlassMaterialConfi
                     output[out_row_base + px64] = memo_result
             px = px + 1
         py = py + 1
-    # `blurred_px` is this call's own fresh array and nothing returns or stores
-    # it; the seed JIT never frees it otherwise (one glass region per frame).
+    # This call's own fresh array, and nothing returns or stores it; the seed
+    # JIT never frees it otherwise.
     unsafe(capabilities: [ffi]):
-        heap_release_sole_u32_array(blurred_px)
         heap_release_sole_u32_array(row_tints)
+        heap_release_sole_u32_array(corners)
     output
+
+# The four `radius` x `radius` corner squares of a w x h plane, joined to one
+# square of twice the side. Empty for radius 0.
+fn _glass_corner_squares(plane: [u32], w: i64, h: i64, radius: i64) -> [u32]:
+    val side = radius * 2
+    var squares: [u32] = [0u32; side * side]
+    var row: i64 = 0
+    while row < side:
+        val from_row = (if row < radius: row else: row - side + h) * w
+        squares.write_span(plane, row * side, from_row, radius)
+        squares.write_span(plane, row * side + radius, from_row + w - radius, radius)
+        row = row + 1
+    squares
 
 # ---------------------------------------------------------------------------
 # Backdrop memo. The material is a pure function of the pixels under the box
@@ -495,6 +541,12 @@ fn engine2d_draw_ir_glass_material_pixels_memo(
             _glass_release_pixels(backdrop)
             return Engine2dGlassPixels(pixels: entry.pixels, shared: true)
     _glass_memo_misses = _glass_memo_misses + 1
+    # A backdrop the memo would not keep is painted over, without a copy. This
+    # is settled first: a kept one must stay as it was read.
+    if ((not memo_usable or backdrop.len() * 2 > _GLASS_MEMO_MAX_PIXELS) and
+        _glass_is_whole_plane(config, backdrop.len())):
+        return Engine2dGlassPixels(
+            pixels: engine2d_draw_ir_glass_material_own_plane(backdrop, config), shared: false)
     val pixels = engine2d_draw_ir_glass_material_pixels(backdrop, config)
     val held = backdrop.len() + pixels.len()
     if not memo_usable or pixels.len() == 0 or held > _GLASS_MEMO_MAX_PIXELS:
@@ -528,6 +580,7 @@ export ENGINE2D_GLASS_MAX_WORK_PIXELS
 export engine2d_glass_execution_cpu
 export engine2d_draw_ir_glass_material_pixels
 export engine2d_draw_ir_glass_material_pixels_indexed_tail
+export engine2d_draw_ir_glass_material_own_plane
 export Engine2dGlassPixels
 export engine2d_draw_ir_glass_material_pixels_memo
 export engine2d_glass_memo_hits
