@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 5 | 5 | 0 | 0 |
+| 7 | 7 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -96,6 +96,37 @@ expect(plane.next_bit).to_equal(48)
 
 </details>
 
+#### tracks nonzero delta signs across adaptive codebooks and resets on zero
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 4 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# Absolute DC 0, followed by unsigned delta symbols 1, 2, 0, 2.
+val plane = prores_decode_dc_plane([0x82u8, 0x52u8, 0x60u8], 0, 19, 5).unwrap()
+expect(plane.coefficients).to_equal([0, -1, -2, -2, -1])
+expect(plane.next_bit).to_equal(19)
+```
+
+</details>
+
+#### rejects an incomplete final delta despite padding in the backing byte
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 1 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+expect(prores_decode_dc_plane([0x82u8, 0x52u8, 0x60u8], 0, 18, 5).is_err()).to_equal(true)
+```
+
+</details>
+
 ## At a Glance
 
 | Field | Value |
@@ -103,8 +134,8 @@ expect(plane.next_bit).to_equal(48)
 | Category | Standard Library |
 | Status | Active |
 | Source | `test/03_system/lib/media/prores_entropy_spec.spl` |
-| Updated | 2026-12-21 |
-| Generator | `simple spipe-docgen` (Simple) |
+| Updated | 2026-12-22 |
+| Generator | `simple spipe-docgen` (new scenarios extracted from executable source) |
 
 ## Overview
 
@@ -115,8 +146,8 @@ Tests covering ProRes slice entropy.
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 5 |
-| Active scenarios | 5 |
+| Total scenarios | 7 |
+| Active scenarios | 7 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
