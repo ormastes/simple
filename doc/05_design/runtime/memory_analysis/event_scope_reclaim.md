@@ -1,0 +1,333 @@
+# Event-scoped reclaim for long-running native servers
+
+Status: interim mechanism, in use until the compiler frees uniquely owned
+values itself (section 9). Module: `std.nogc_async_mut.service.event_reclaim`
+and `std.nogc_async_mut.service.byte_fifo`. All figures: rc.78 pure-Simple
+`native-build`, aarch64 Linux host, 2026-12-22/23, `MALLOC_PERTURB_=165`
+unless noted.
+
+## 1. Problem
+
+Native code frees nothing it drops. Dropping 1000 values of 64 KB leaves
+about 65 MB resident (baseline 1.5 MB) for every kind tried: pushed `[u8]`,
+slice, text built by concatenation and interpolation, `[[u8]]`, `Dict`, class
+object, closure capture, `Option` payload
+(`test/03_system/native_reclaim/reclaim_probe_main.spl <kind> plain`). A
+pump-like server loop (section 6) reaches 70 MB after 100000 events and
+660 MB after 1000000.
+
+## 2. Decision
+
+Three parts, in this order of importance.
+
+1. **One scope per event batch, with the pump root kept automatically.** The
+   loop calls `event_begin` before and `event_end(meter, began, root)` after.
+   Everything allocated in between is freed, except what `root` reaches;
+   `event_end` keeps that itself by one trace from that one object. Services
+   never call a "promote" function, so a retained value cannot be forgotten:
+   if the root reaches it, it lives.
+2. **Retained data is mutated in place.** A root-reachable value that is
+   *replaced* is not freed (the old value stays for the life of the process),
+   so queues and line buffers are `ByteFifo`s of fixed capacity and
+   per-connection objects are reused slots.
+3. **A meter.** `EventReclaim` counts what still accumulates, checks at start
+   that the runtime's scope really frees, and reports `healthy() == false`
+   when it does not, when a step failed, or when a budget is exceeded.
+
+Rejected for now: explicit promotion per retained value (a miss is a
+use-after-free on hostile input: the probe without promotion dies with
+SIGBUS); explicit free at connection close (`rt_free_deep` refuses class
+objects and closures, and a wrong free corrupts every other holder);
+compiler drops alone (needs a compiler rebuild; section 9).
+
+The automatic keep is a trace from one explicit root at one program point.
+It must stay confined to this module and must not become a general collector.
+
+## 3. API
+
+```
+class EventReclaim
+    static fn new(budget_bytes: i64) -> EventReclaim   # outside any scope; <= 0: no budget
+    me rebase()                    # restart the measurement (after pools are filled)
+    fn retained_bytes() -> i64     # container buffer bytes kept since new/rebase
+    fn retained_objects() -> i64   # heap objects kept since new/rebase
+    fn over_budget() -> bool
+    fn healthy() -> bool           # functional and not poisoned and not over budget
+    fields: functional, poisoned, events, unscoped
+
+fn event_begin(meter: EventReclaim) -> bool
+fn event_end<T>(meter: EventReclaim, began: bool, root: T) -> bool
+fn event_checkpoint<T>(meter: EventReclaim, began: bool, root: T, high_water_bytes: i64) -> bool
+
+class ByteFifo
+    static fn with_capacity(capacity: i64) -> ByteFifo
+    fn len() / capacity() / free_space() -> i64
+    me append(data: [u8]) -> bool                      # all or nothing
+    me append_range(data: [u8], from: i64, n: i64) -> bool
+    fn at(i: i64) -> u8
+    fn index_of(byte: u8) -> i64
+    fn peek(n: i64) -> [u8]
+    me take(n: i64) -> [u8]
+    me discard(n: i64) -> i64
+    me clear()
+```
+
+Read `retained_*` between events; inside an event they include its garbage.
+
+## 4. Safety argument and its limits
+
+Every failure leaves memory allocated; none frees.
+
+| Situation | Result |
+|---|---|
+| scope already open on this thread (nested), or held by another thread | event runs unscoped, `unscoped` + 1: leak |
+| pause, keep or end fails | meter poisoned, scope left as it is, all later events unscoped: leak |
+| `event_end` called without a scope | poisoned, nothing freed |
+| runtime scope is a stub or cannot be measured | `functional == false`, no scope is ever opened, `healthy() == false` |
+| `event_end` skipped | scope stays open: everything since is kept: leak |
+
+A library that opens its own scope inside an event (Argon2id, `sha256_text`)
+gets `false` from its `begin` and must then not call `end`; both do this.
+Measured with the Argon2id shape (tag allocated before the inner scope, 74
+blocks inside): inner begin false in 12 of 12 nested logins, outer scope
+still open afterwards, 0 wrong tag bytes, and peak RSS equal to the
+un-nested run (615 MB in both, because `[0u8; n]` costs 8 bytes per element,
+section 10), so the working memory is released at each event's end, not
+accumulated.
+
+What this does NOT protect, and how each hole is covered:
+
+1. **Module-level state.** A module `var`, or a module `val` holding an
+   array, dict or object, is not reachable from the root. Storing an
+   event-allocated value in it leaves a dangling pointer. Example:
+   `audit_chain_append` ended with `_audit_chain_last_hash = hash`
+   (`test/03_system/native_reclaim/audit_chain_scope_main.spl`: 200 appends
+   verify as 200 without a scope and as a chain break with one, while the
+   file still has 200 lines).
+   Guard: `scripts/check/check-event-scope-module-state.shs --entry <service
+   entry> --build-log <its native-build log>` lists every such declaration in
+   the binary's units and fails on any not in the entry's reviewed list
+   (`<entry>.module_state_reviewed.txt`, one reason per line). A declaration
+   may be reviewed only when events of that service never store
+   event-allocated memory in it. It flags `_audit_chain_last_hash`. The guard
+   is not yet a row of `config/check/must_check_gates.sdn`; each service lane
+   runs it in its native acceptance until it is wired.
+2. **Values returned past `event_end`.** The bracketed function returns an
+   `i64`; error text goes into a field of the root.
+3. **Values handed to another thread** or stored behind an extern handle.
+   Not detectable here. Do not do it from inside an event.
+4. **A value-struct root.** The root must be a class object.
+5. **Caches inside the C runtime.** Not checked statically. Evidence only:
+   1000000 events with `MALLOC_PERTURB_=165` (freed memory is overwritten)
+   ran with no wrong byte.
+
+Native specs for services run with `MALLOC_PERTURB_=165`: the escape case
+(`pump_reclaim_main escape`, a value kept by an object the root does not
+reach) then loses its data in most of 200 events (168 and 180 in two runs)
+instead of appearing to work.
+
+A runtime panic inside a scope was not exercised. Note that on rc.78 an
+out-of-range read of an empty `[u8]` returned 0 and the program continued
+(`pump_reclaim_main panic`); servers must bounds-check input themselves.
+
+## 5. Rules for service authors
+
+1. One event loop per process owns the `EventReclaim`. `event_begin` is the
+   first and `event_end` the last statement of one wrapper function; the
+   function between them returns `i64`.
+2. Everything that outlives an event hangs off the root object passed to
+   `event_end`. No module-level `var` is written during an event.
+3. Long-lived containers are mutated in place: `push`, `pop`, index
+   assignment, swap-remove, `ByteFifo`. Never `q = q[1:]`, never a rebuilt
+   filtered list, never `field = new_array`.
+4. Per-connection objects (connection record, session object, its closures,
+   its buffers) are created once per slot and reset on open.
+5. A text field of retained state leaks its old value on every assignment
+   (about 67 bytes for a 40 byte text). Keep per-request text out of retained
+   state; store names as bytes in a fixed buffer.
+6. A `[u64]` that outlives the event leaks one heap box for every store of a
+   value >= 2^60 (8 boxes per event in the test, 340 bytes per event). Keep
+   hash and cipher state in event-local arrays, or split words into halves.
+7. Build byte buffers by `push`, not `[0u8; n]` (8 bytes per element, and
+   `event_end` then visits every element: 7.5 ms per event instead of 0.1 ms
+   with 64 connections of 8 KB).
+8. Do not bind an inner array to a local (`val x = obj.rows[i]` copies it:
+   2.3 s and 517 MB for 1000 x 64 KB, measured by lane L1). Pass it as an
+   argument or slice it.
+9. If `not meter.healthy()` at start: refuse to run as a long-lived server.
+   Later: stop accepting, drain, exit for the supervisor to restart. State
+   that must survive the restart (login throttle, audit chain position) is on
+   disk before the exit.
+
+### Pump integration (lane L1)
+
+```
+me run_once(max_events: i64, timeout_ms: i64) -> Result<i64, text>:
+    val began = event_begin(self.reclaim)
+    val code = self._run_once_scoped(max_events, timeout_ms, began)   # i64; error text -> self.run_error
+    event_end(self.reclaim, began, self)
+    if code < 0:
+        return Err(self.run_error)
+    Ok(code)
+```
+
+Inside `_run_once_scoped`, after each completion:
+`began = event_checkpoint(self.reclaim, began, self, 8388608)` so one key
+derivation does not sit in memory for the rest of the batch (the function
+then returns the last `began` through a field, or takes the checkpoint in a
+helper that stores it in `self`). `self.reclaim = EventReclaim.new(budget)`
+is created in `ServicePump.new`, before any scope; call `rebase()` when the
+connection slots are filled. `Err(self.run_error)` is built after
+`event_end`, from a field of the root.
+
+## 6. Measurements
+
+Proof program: `test/03_system/native_reclaim/pump_reclaim_main.spl`
+(open, receive in pieces, parse with text/split/Dict, queue, send, close;
+every byte of every stream verified; names and closures checked at close).
+64 connection slots, 8 KB send queue each, 5 % closes.
+
+| events | no scope: RSS | scope per event: RSS | scope per 64 events: RSS |
+|---|---|---|---|
+| 10000 | 8.2 MB | 1884 KB | - |
+| 100000 | 69.6 MB | 1912 KB | 2060 KB |
+| 1000000 | 659.5 MB | 1912 KB | 2060 KB |
+
+0 errors, 0 unscoped events, meter not poisoned, 0 retained container bytes
+and 1 retained object in every scoped run (47757 closes, 120252 requests in
+the 1000000 run).
+
+Cost: `event_end` walks everything the root reaches (byte buffers are not
+entered). 20000 events, each connection holding a 64 KB queue:
+
+| live connections | no scope | scope per event | scope per 64 events |
+|---|---|---|---|
+| 1 | 31 us/event | 58 us | 42 us |
+| 100 | 31 us | 174 us | 34 us |
+| 1000 | 29 us | 1735 us | 55 us |
+
+About 1.7 us per live connection per `event_end`. So the pump scopes a whole
+`run_once` batch and uses `event_checkpoint` to bound what one batch holds;
+one `event_end` at 1000 connections is a 1.7 ms pause.
+
+## 7. What still leaks, and the budget
+
+| Cause | Rate |
+|---|---|
+| retained state per the rules above | 0 (1 object over 1000000 events) |
+| connection objects created per accept instead of reused | buffer capacity + about 0.6 KB per connection (8.9 KB with an 8 KB queue, 1.15 KB with 256 byte queues) |
+| text field replaced per request | about 67 bytes per request |
+| `[u64]` store >= 2^60 into retained state | about 42 bytes per store |
+| replaced result stored in the root (a 32 byte tag) | about 260 bytes per event |
+| event run unscoped (nested, other thread, poisoned) | everything it allocates |
+
+Without slot reuse, 1000 connections per second with 64 KB buffers is 65 MB
+per second; with 256 byte buffers 1.15 MB per second, so a 256 MB budget
+lasts under four minutes. An attacker can open and close connections
+cheaply, so the budget is a safety net only: slot reuse is required, and the
+budget should sit far above anything rule-following code retains.
+
+## 8. Threads
+
+The runtime has one scope per process, owned by one thread. While another
+thread holds it, `begin` fails everywhere else and that work leaks; a key
+derivation on a worker thread then keeps its whole working memory. Objects
+allocated by other threads while a scope is open are not part of it.
+
+Rule: one reclaiming event loop per process. A threaded server (HttpServer
+workers) gets no reclaim on its workers today; run such services as one
+event loop, or one process per worker. Never open a scope on a worker
+"to help": it disables the main loop's reclaim while it is held.
+
+## 9. Language-level fix (compiler)
+
+The scope is a substitute for drops. The plan is
+`doc/03_plan/language/memory_safety/nogc_ownership_recovery_plan_2026-10-19.md`
+(AC-DROP-01..03, AC-CONT-02): unique owner by default, cleaned exactly once
+at reassignment, scope end and error paths.
+
+First step, same shape as the existing text pass
+`src/compiler/50.mir/array_move/text_accum_release_v1.spl` (per function, on
+finished MIR, proves a local is the only holder of each value it holds):
+
+- New pass `src/compiler/50.mir/array_move/array_local_release_v1.spl`:
+  a `LocalKind.Var`/temp local of array type whose every value comes from a
+  fresh-allocation call (`rt_array_new*`, `rt_byte_array_new`, `rt_slice`, a
+  callee proven to return a fresh array) and that never escapes (not stored,
+  captured, returned, or passed to a callee that keeps it) gets
+  `rt_array_free` before each overwrite and at each function exit.
+- Then: fields (`self.line = []` releases the old value when the object is
+  the sole holder), container element removal (AC-CONT-02), objects and
+  closures, and the known copy in
+  `doc/08_tracking/bug/2026-11-24_native_struct_array_field_read_leaks_copy.md`
+  (binding an inner array copies it).
+- First failing spec: `test/01_unit/compiler/50.mir/array_local_release_spec.spl`
+  asserting the release call in the MIR of
+  `fn f(n: i64) -> i64: pushed(n).len()` and of a loop-local slice; native
+  acceptance: `array_free_main local` and `slice` at baseline RSS (today
+  65 MB against 1.5 MB).
+- Also for the compiler lane: `[0u8; n]` builds a word-per-element array; a
+  store of a u64 >= 2^60 into `[u64]` allocates a box; an out-of-range read
+  returns 0.
+
+When drops exist, `event_begin`/`event_end` become no-ops behind the same API
+and the trace disappears; the rules of section 5 stay valid.
+
+## 10. SimpleOS
+
+SimpleOS has no working scope (simple-os 26466c0): x86_64
+`examples/simple_os/arch/x86_64/boot/baremetal_stubs.c:11025` and arm64
+`kernel/arch/arm64/text_runtime_shims.spl:239` return false from begin;
+riscv64 `examples/simple_os/arch/riscv64/boot/baremetal_runtime_core.inc.c:2177`
+returns true from every call and frees nothing, because its heap is a bump
+allocator. `EventReclaim.new` detects all three (`functional == false`), so a
+service refuses to run long-lived instead of leaking quietly.
+
+What SimpleOS needs, in order:
+
+1. A heap that can free (the bump allocator cannot; compiler drops will need
+   this too).
+2. The scope contract of the hosted runtime, per thread of the owning task:
+   - `begin`: false if a scope is open on this thread or owned by another
+     thread; allocations of this thread are then tagged with the scope;
+   - `pause`: allocations become permanent again; `state_v1`: 0/1/2;
+   - `promote(value)`: clears the tag on every tagged object reachable from
+     `value`, entering arrays, dicts, enum payloads, closure captures and
+     struct blocks, and walking through untagged objects too (there is no
+     write barrier); false on any object it cannot classify, changing nothing;
+   - `end`: frees every object still tagged; false if no scope is open here;
+   - allocations of other threads and of interrupt context are never tagged.
+3. The heap counters `rt_heap_aux_live_bytes` and `rt_heap_registry_count`,
+   which the start-up probe and the meter read.
+
+The bookkeeping (tag per object header, list of the scope's objects, the
+walk) sits below the allocator that Simple arrays use, so it belongs to the
+runtime boundary (C today, with a Simple twin per
+`doc/07_guide/os/hal/pure_simple_hal.md`), one shared file included by the
+three architectures rather than three copies. Size: the hosted version is
+about 600 lines in `src/runtime/runtime_native.c` (begin/pause/end, classify,
+promote, reclaim), plus the allocator. First failing test: boot
+`reclaim_probe_main` under the real-firmware lane and require
+`EventReclaim.new(0).functional`, then the `bytes`/`text`/`dict`/`obj`/
+`closure` cases with a flat heap high-water mark and the `queue` case with
+correct data.
+
+## 11. Reproducing
+
+```
+SIMPLE_CACHE_SCOPE=<lane> SIMPLE_BOOTSTRAP=1 systemd-run --user --scope -q -p MemoryMax=10G \
+  <rc.78>/bin/simple native-build --source src/lib --entry-closure \
+  --entry test/03_system/native_reclaim/pump_reclaim_main.spl -o <out> > <out>.log 2>&1
+MALLOC_PERTURB_=165 /usr/bin/time -v <out> pump 100000 64 8192 5 1 0 1 1    # scope per event
+MALLOC_PERTURB_=165 /usr/bin/time -v <out> pump 1000000 64 8192 5 1 0 1 64  # scope per 64 events
+/usr/bin/time -v <out> pump 100000 64 8192 5 1 0 0 1                        # no scope
+<out> kdf 12 1 ; <out> kdf 12 2 ; <out> misuse ; <out> u64 20000 1          # exit 0
+<out> escape                                                               # exit 3: data lost
+sh scripts/check/check-event-scope-module-state.shs \
+  --entry test/03_system/native_reclaim/pump_reclaim_main.spl --build-log <out>.log
+```
+
+Seed (interim): `simple test test/01_unit/lib/nogc_async_mut/service/event_reclaim_spec.spl`.
+On the seed the start-up probe reports `functional == false` (its heap counter
+does not move), so the spec exercises the unscoped path there; the reclaiming
+path is proven only by the native program.
