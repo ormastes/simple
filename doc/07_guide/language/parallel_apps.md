@@ -4,10 +4,89 @@ Simple parallel code follows one default convention: the owner keeps canonical
 mutable state; children read immutable input or receive explicit ownership;
 children create independent results; the owner validates and commits them.
 
-## Current contract surface
+## What works in 1.0.0
 
-The repository now provides common vocabulary for transfer envelopes, storage
-plans, access paths, parent-commit ordering, and assurance policy:
+| Need | Use |
+|---|---|
+| Run a CPU task and wait for its result | `multicore_green_spawn(task).join()`; the task returns an `i64` |
+| Commit child results in a fixed order, all or nothing | `ParentCommitOwnerV1` in `std.nogc_async_mut.parent_commit_owner` |
+| Return results from a child process | `ParentCommitFrameInboxV1` and `ParentCommitPipedProcessSessionV1` (`parent_commit_inbox`, `parent_commit_piped_process`), then `ParentCommitOwnerV1.commit_next_process_result` |
+| Send messages to an actor | `ActorRef` from `std.actor.spawn`; its mailbox is bounded |
+
+**Not available in 1.0.0.** Earlier versions of this guide showed
+`StructuredOwnerV1`, `RuntimeStructuredTaskGroupV1`, `StructuredScalarWorker`,
+`StructuredTaskFailureV1` and `structured_task_wire_words`. They are a design
+(`doc/05_design/language/concurrency/parent_commit_parallel_apps.md`) and are not
+in the standard library (checked 2026-12-22; commit `fcbec1c3b62` removed their
+modules). Code that uses them does not compile. Their spec, `structured_owner_task_lifecycle_spec.spl`, is tagged
+in-development. There is no task group with a bounded `map`, `join_all`,
+`cancel_task` or `cancel_all`; keep the handles and join each of them.
+
+## Example
+
+Two children compute a value each and the owner commits both results:
+
+```simple
+use std.nogc_async_mut.concurrent.multicore_green.{multicore_green_spawn}
+use std.nogc_async_mut.parent_commit_owner.{ParentCommitOwnerV1}
+use std.common.structural.parallel_commit.{
+    PARALLEL_COMMIT_SCHEMA_VERSION, ParallelCommitOrder, ParallelCommitStateV1,
+    ParallelConflictPolicy, ParallelResultKind, ResultEnvelopeV1
+}
+
+fn sum_to(limit: i64) -> i64:
+    var total = 0
+    for n in 1..limit + 1:
+        total = total + n
+    total
+
+fn patch(base_revision: i64, task_id: i64, token: i64) -> ResultEnvelopeV1:
+    ResultEnvelopeV1(contract_version: PARALLEL_COMMIT_SCHEMA_VERSION,
+        base_revision: base_revision, task_id: task_id, sequence: 0,
+        write_region: 10 + task_id, kind: ParallelResultKind.Patch,
+        payload_token: token, deterministic_key: "task-{task_id}")
+
+fn main() -> i64:
+    var owner = ParentCommitOwnerV1.create(
+        ParallelCommitStateV1(revision: 1, snapshot_token: 100),
+        ParallelCommitOrder.TaskIdThenSequence, ParallelConflictPolicy.Reject)
+
+    # Each child computes its own value and hands it over at join.
+    val first = multicore_green_spawn(\: sum_to(10))
+    val second = multicore_green_spawn(\: sum_to(20))
+    val results = [patch(1, 2, second.join()), patch(1, 1, first.join())]
+
+    # Committed in task order, whatever order the results arrive in.
+    val done = owner.commit(results, 101)
+    print "ok={done.receipt.ok} revision={done.state.revision} tokens={done.receipt.ordered_payload_tokens}"
+
+    # A result built on an old revision is refused and the state is unchanged.
+    val stale = owner.commit([patch(1, 3, 7)], 102)
+    print "ok={stale.receipt.ok} reason={stale.receipt.reason} revision={stale.state.revision}"
+    0
+```
+
+Output:
+
+```text
+ok=true revision=2 tokens=[55, 210]
+ok=false reason=stale-base-revision revision=2
+```
+
+`payload_token` stands for the result of a task and must be greater than zero.
+Tokens must differ within a batch: two equal tokens refuse the whole batch with
+`duplicate-result-identity`, so use an id here, not a value two tasks can share.
+The owner orders and checks tokens; it does not apply them to your data. Build
+the new snapshot yourself, then pass its token to `commit`; it must
+differ from the current one. Two results with the same `write_region` conflict.
+
+Do not use a raw pointer or unclassified dynamic object as a cross-domain
+payload. Do not infer that two different index variables are disjoint.
+
+## Contracts
+
+`std.common.structural` has the common vocabulary for transfer envelopes,
+storage plans, access paths, parent-commit ordering, and assurance policy:
 
 - child-created outputs are the preferred transfer direction;
 - parent-owned mutable state is an explicit consuming move;
@@ -16,79 +95,38 @@ plans, access paths, parent-commit ordering, and assurance policy:
 - unknown dynamic ranges overlap until proven otherwise;
 - external ABI/wire/MMIO storage remains pinned.
 
-Critical policy denies implicit parent-to-child moves and dynamic transport, and
-requires bounded mailboxes, deterministic commits, and frozen layout receipts.
+The critical assurance policy (`ResolvedParallelPolicyV1.for_assurance`) sets
+five rules. The compiler's transfer check (`boundary_transfer.spl`) enforces two
+of them: no implicit parent-to-child move and no dynamic (`Any`) transport.
+Bounded mailboxes, deterministic commits and frozen layout receipts are recorded
+in the policy, but no compiler check reads them yet.
 
-The common commit engine now models a functional owner transition with a
-constant-size final snapshot-root assignment. It first validates every result's base revision, identity, deterministic
-order, and conflict policy. Only a fully valid non-empty batch advances the
-revision and replaces the snapshot token. Failures return the original owner
-state, and a shape-validated receipt records input/output roots plus the canonical task,
-sequence, and payload-token order. The owning application adapter still builds
-and verifies the candidate snapshot before supplying its token. A concurrent
-runtime owner must serialize or CAS the transition against the live root; the
-common value function alone is not an atomic synchronization primitive.
+`commit` first checks the base revision, identity, order and conflict policy of
+every result. Only a fully valid, non-empty batch advances the revision and
+replaces the snapshot token. A failure returns the original state and a receipt
+with the reason. `ParentCommitOwnerV1` serializes commits with a mutex. The
+common function `parallel_commit_publish_envelopes` does not; a caller that uses
+it directly must serialize.
 
-## Status
+## Limits
 
-The common structured owner/task lifecycle, multicore-green task adapter, and
-bounded actor-message adapter are implemented. This is not a claim that every
-process, generic channel, or backend layout path already enforces the same
-protocol. Process codecs, physical layout lowering, runtime trap catching, and
-end-to-end process/device evidence remain work-package gates. Consult the
-receipt and matching runtime gate before relying on a path in production.
+- `multicore_green_spawn` runs the task inline when the runtime has no worker
+  pool; `ran_inline_fallback()` tells you.
+- A running task cannot be cancelled, and a panic in a task is not turned into a
+  result. Return an error value for a failure you can recover from.
+- Physical layout lowering and device transfer have no end-to-end evidence yet.
 
-## Recommended shape
+## Channels and mailboxes
 
-The first concrete parent-authoritative API uses
-`StructuredOwnerV1` and `RuntimeStructuredTaskGroupV1`:
-
-```simple:skip
-var owner = StructuredOwnerV1.create(1, 0, [10, 20])
-var tasks = RuntimeStructuredTaskGroupV1.create(owner.snapshot(), 2, true)
-val mapped = tasks.map([11, 22], [1, 2], ParallelResultKind.Patch,
-    "partition", StructuredScalarWorker.ReturnInput)
-val waited = tasks.join_all()
-val receipt = owner.commit(tasks.lifecycle_state(),
-    ParallelCommitOrder.TaskIdThenSequence, ParallelConflictPolicy.Reject)
-```
-
-Do not use a raw pointer or unclassified dynamic object as a cross-domain
-payload. Do not infer that two different index variables are disjoint.
-
-## Current provider status
-
-| Surface | Current status |
+| Surface | Capacity in 1.0.0 |
 |---|---|
-| C scalar `rt_channel_*` | fixed capacity; focused direct C evidence only |
-| Rust `rt_value_channel_*` | bounded, typed inline admission, close/send locked |
-| Compiler Crossbeam provider | bounded; mutable dynamic values reject |
-| Object-handle capability registry | pure-Simple bounded model; runtime/process integration pending |
-| Actor send/reply | explicit accepted/full/closed/invalid/cancelled result ABI |
-| Common structured lifecycle | scalar result codec, bounded leases, failure receipts, deterministic atomic commit |
-| Multicore-green task adapter | capability-free named scalar worker; close/free after mandatory join |
-| Actor structured adapter | text adapter for the scalar wire; bounded `ActorMessage` transport remains mailbox-owned |
+| `channel_new()` in native code (C `rt_channel_new`) | unbounded: starts at 1,024 slots and grows; at most 64 open channels; not available on Windows (returns -1) |
+| C `rt_channel_new_bounded` | the given limit; a full channel refuses (`rt_channel_send_checked` returns 2) |
+| Rust runtime `rt_channel_new` | 256; `rt_channel_new_bounded` takes a limit |
+| Bootstrap interpreter channels (Crossbeam) | unbounded |
+| `green_channel_new(capacity)` | the given limit; a pure-Simple `i64` model that reports backpressure |
+| `ActorMailbox` | the given limit, 256 by default; `enqueue` returns `false` when full or closed |
+| `ObjectHandleCapabilityRegistryV1` | fixed slots; a pure-Simple model that no runtime or process path uses yet |
 
-The canonical structured-result transport format is exactly eleven signed
-scalar words in the order defined by `structured_task_wire_words`. Every word
-must fit Simple's native tagged-integer interval `[-2^60, 2^60-1]`. The hosted
-channel adapter carries those words through typed `rt_channel_*_i64` calls.
-The actor adapter only serializes each word as one decimal `ActorMessage.args`
-entry and safely parses it back; `ActorMailbox`/`ActorSend` remain the transport
-owners. This is an adapter boundary, not a claim that the generic actor send
-stack internally uses the channel codec or lifecycle.
-
-Owner commit recomputes the expected snapshot and compares owner, revision,
-generation, frozen token, capacity, digest, and every copied value. The digest
-is diagnostic only: exact value equality prevents a hash collision from
-authorizing a commit.
-
-`RuntimeStructuredTaskGroupV1.cancel_task/cancel_all` revoke publication leases.
-They do not physically preempt a running pool closure because the hosted pool
-does not yet expose `rt_pool_cancel`; `join_all` always drains every handle.
-The hosted pool also has no trap-catching boundary. Use the explicit
-`ReportFailure` worker result for recoverable failure; an abort/panic is outside
-this lifecycle and is not reported as `StructuredTaskFailureV1`.
-
-Blocked resume command with an admitted self-hosted CLI:
-`bin/simple test test/01_unit/common/structural/parallel_transport_provider_matrix_spec.spl --mode=interpreter`.
+`std` has no wrapper for the bounded runtime channels. When memory must stay
+bounded, use an actor mailbox or limit the number of values in flight yourself.
