@@ -1,0 +1,298 @@
+"""
+## Purpose and audience
+Purpose: Prove that shared Fat32Core directory changes refuse instead of losing data.
+Audience: engineers who maintain the FAT32 library engine and the services on top of it.
+"""
+
+# @req: REQ-LIB-FAT32-DIR-SAFETY-001 — stable requirement identity for this spec.
+
+use std.spec.{describe, it, expect}
+use std.fs_driver.block_device.{BlockDevice}
+use std.fs_driver.error.{FsError}
+use std.fs_driver.fat32_core.{Fat32Core}
+use std.fs_driver.fat32_stub.{FsFat32Driver}
+use std.fs_driver.types.{FileHandle, MountOptions, OpenFlags, Path}
+
+# 512-byte sectors, one sector per cluster, 32 reserved sectors, two FATs of
+# two sectors, 220 clusters. The root directory is cluster 2 at sector 36.
+val DS_FAT: i64 = 32
+val DS_DATA: i64 = 36
+val DS_SECTORS: i64 = 256
+val DS_EOC: i64 = 0x0FFFFFFF
+
+struct DsDisk:
+    sectors: [[u8]]
+    writes_left: i64        # -1 means no limit; at 0 every write fails
+
+var _ds_disks: [DsDisk] = []
+
+fn _ds_put_u32(data: [u8], off: i64, value: i64) -> [u8]:
+    var out = data
+    out[off] = (value & 0xFF).to_u8()
+    out[off + 1] = ((value >> 8) & 0xFF).to_u8()
+    out[off + 2] = ((value >> 16) & 0xFF).to_u8()
+    out[off + 3] = ((value >> 24) & 0xFF).to_u8()
+    out
+
+class DsDevice:
+    disk: i64
+
+impl DsDevice:
+    static fn new() -> DsDevice:
+        var zero: [u8] = []
+        var i = 0
+        while i < 512:
+            zero.push(0u8)
+            i = i + 1
+        var sectors: [[u8]] = []
+        i = 0
+        while i < DS_SECTORS:
+            sectors.push(zero)
+            i = i + 1
+        var boot = zero
+        boot[12] = 0x02u8
+        boot[13] = 1u8
+        boot[14] = 32u8
+        boot[16] = 2u8
+        boot = _ds_put_u32(boot, 32, DS_SECTORS)
+        boot = _ds_put_u32(boot, 36, 2)
+        boot = _ds_put_u32(boot, 44, 2)
+        boot[510] = 0x55u8
+        boot[511] = 0xAAu8
+        sectors[0] = boot
+        var fat = _ds_put_u32(zero, 0, 0x0FFFFFF8)
+        fat = _ds_put_u32(fat, 4, DS_EOC)
+        fat = _ds_put_u32(fat, 8, DS_EOC)
+        sectors[DS_FAT] = fat
+        sectors[DS_FAT + 2] = fat
+        _ds_disks.push(DsDisk(sectors: sectors, writes_left: -1))
+        DsDevice(disk: _ds_disks.len() - 1)
+
+impl BlockDevice for DsDevice:
+    me fn read_sector(lba: u64) -> Result<[u8], text>:
+        if lba >= DS_SECTORS.to_u64():
+            return Err("read outside the disk")
+        Ok(_ds_disks[self.disk].sectors[lba.to_i64()])
+
+    me fn write_sector(lba: u64, data: [u8]) -> Result<bool, text>:
+        if lba >= DS_SECTORS.to_u64():
+            return Err("write outside the disk")
+        var state = _ds_disks[self.disk]
+        if state.writes_left == 0:
+            return Err("disk stopped")
+        if state.writes_left > 0:
+            state.writes_left = state.writes_left - 1
+        state.sectors[lba.to_i64()] = data
+        _ds_disks[self.disk] = state
+        Ok(true)
+
+    fn sector_size() -> u32:
+        512u32
+
+    me fn flush() -> Result<bool, text>:
+        Ok(true)
+
+fn _ds_limit(disk: i64, writes: i64):
+    var state = _ds_disks[disk]
+    state.writes_left = writes
+    _ds_disks[disk] = state
+
+fn _ds_set_fat(disk: i64, cluster: i64, value: i64):
+    var state = _ds_disks[disk]
+    state.sectors[DS_FAT] = _ds_put_u32(state.sectors[DS_FAT], cluster * 4, value)
+    _ds_disks[disk] = state
+
+fn _ds_core(device: DsDevice) -> Fat32Core:
+    var core = Fat32Core.new(device)
+    val mounted = core.mount()
+    expect(mounted.is_ok()).to_equal(true)
+    core
+
+fn _ds_error(outcome: Result<(), text>) -> text:
+    match outcome:
+        Ok(_): "no error"
+        Err(message): message
+
+fn _ds_names(core: Fat32Core, path: text) -> text:
+    var mutable_core = core
+    match mutable_core.readdir(path):
+        Ok(entries):
+            var out = ""
+            for entry in entries:
+                out = out + entry.name + ";"
+            out
+        Err(message): "error: " + message
+
+fn _ds_write(core: Fat32Core, path: text, content: [u8]):
+    var mutable_core = core
+    val made = mutable_core.create_file(path)
+    expect(made.is_ok()).to_equal(true)
+    val handle = made.unwrap()
+    expect(mutable_core.write(handle, content, content.len()).is_ok()).to_equal(true)
+    expect(mutable_core.close(handle).is_ok()).to_equal(true)
+
+fn _ds_first_byte(core: Fat32Core, path: text) -> i64:
+    var mutable_core = core
+    val opened = mutable_core.open(path)
+    if opened.is_err():
+        return -1
+    val handle = opened.unwrap()
+    val data = mutable_core.read_bytes(handle, 512)
+    val _closed = mutable_core.close(handle)
+    match data:
+        Ok(bytes):
+            if bytes.len() == 0:
+                return -2
+            bytes[0].to_i64()
+        Err(_): -3
+
+describe "FAT32 delete":
+    it "refuses to delete a directory as a file":
+        var core = _ds_core(DsDevice.new())
+        expect(core.mkdir("/DOCS").is_ok()).to_equal(true)
+        expect(_ds_error(core.unlink("/DOCS"))).to_equal("is a directory")
+        expect(_ds_names(core, "/")).to_equal("docs;")
+
+    it "refuses to remove a directory that holds a file":
+        var core = _ds_core(DsDevice.new())
+        expect(core.mkdir("/DOCS").is_ok()).to_equal(true)
+        _ds_write(core, "/DOCS/A.TXT", [65u8])
+        expect(_ds_error(core.rmdir("/DOCS"))).to_equal("directory not empty")
+        expect(_ds_first_byte(core, "/DOCS/A.TXT")).to_equal(65)
+
+    it "removes an empty directory and refuses a file and the root":
+        var core = _ds_core(DsDevice.new())
+        expect(core.mkdir("/DOCS").is_ok()).to_equal(true)
+        _ds_write(core, "/A.TXT", [65u8])
+        expect(_ds_error(core.rmdir("/A.TXT"))).to_equal("not a directory")
+        expect(core.rmdir("/").is_err()).to_equal(true)
+        expect(core.rmdir("/DOCS").is_ok()).to_equal(true)
+        expect(_ds_names(core, "/")).to_equal("a.txt;")
+
+    it "gives a new directory a clean cluster":
+        val device = DsDevice.new()
+        var core = _ds_core(device)
+        var old: [u8] = []
+        var i = 0
+        while i < 512:
+            old.push(65u8)
+            i = i + 1
+        _ds_write(core, "/OLD.BIN", old)
+        expect(core.unlink("/OLD.BIN").is_ok()).to_equal(true)
+        var again = _ds_core(device)
+        expect(again.mkdir("/DOCS").is_ok()).to_equal(true)
+        expect(_ds_names(again, "/DOCS")).to_equal("")
+
+describe "FAT32 create":
+    it "refuses a name that exists, in any case":
+        var core = _ds_core(DsDevice.new())
+        _ds_write(core, "/A.TXT", [65u8])
+        expect(core.create_file("/a.txt").is_err()).to_equal(true)
+        expect(_ds_error(core.mkdir("/A.TXT"))).to_equal("already exists")
+        expect(core.mkdir("/DOCS").is_ok()).to_equal(true)
+        expect(_ds_error(core.mkdir("/DOCS"))).to_equal("already exists")
+        expect(_ds_names(core, "/")).to_equal("a.txt;docs;")
+
+    it "never cuts a name":
+        var core = _ds_core(DsDevice.new())
+        for path in ["/ssh_host_seed", "/A.TEXT", "/A.B.C", "/TRAIL.", "/A B", "/A+B"]:
+            if core.create_file(path).is_ok():
+                expect(core.resolve_path(path).is_ok()).to_equal(true)
+        val names = _ds_names(core, "/")
+        expect(names.contains("ssh_host;")).to_equal(false)
+        expect(names.contains("a.tex;")).to_equal(false)
+
+describe "FAT32 rename":
+    it "refuses a target that exists and keeps both files":
+        var core = _ds_core(DsDevice.new())
+        _ds_write(core, "/A.TXT", [65u8])
+        _ds_write(core, "/B.TXT", [66u8])
+        expect(_ds_error(core.rename("/A.TXT", "/B.TXT"))).to_equal("already exists")
+        expect(_ds_first_byte(core, "/A.TXT")).to_equal(65)
+        expect(_ds_first_byte(core, "/B.TXT")).to_equal(66)
+
+    it "refuses to move a directory below itself":
+        var core = _ds_core(DsDevice.new())
+        expect(core.mkdir("/DOCS").is_ok()).to_equal(true)
+        expect(core.mkdir("/DOCS/SUB").is_ok()).to_equal(true)
+        expect(core.rename("/DOCS", "/DOCS/SUB/DOCS").is_err()).to_equal(true)
+        expect(_ds_names(core, "/DOCS")).to_equal("sub;")
+
+    it "keeps at least one name when the disk stops after any write":
+        # The number of writes in one rename is not fixed; stop when it succeeds.
+        var stop = 0
+        var finished = false
+        while not finished and stop < 12:
+            val device = DsDevice.new()
+            var core = _ds_core(device)
+            _ds_write(core, "/OLD.TXT", [65u8])
+            _ds_limit(device.disk, stop)
+            finished = core.rename("/OLD.TXT", "/NEW.TXT").is_ok()
+            _ds_limit(device.disk, -1)
+            var after = _ds_core(device)
+            val old_byte = _ds_first_byte(after, "/OLD.TXT")
+            val new_byte = _ds_first_byte(after, "/NEW.TXT")
+            expect(old_byte == 65 or new_byte == 65).to_equal(true)
+            stop = stop + 1
+        expect(finished).to_equal(true)
+        expect(stop > 1).to_equal(true)
+
+describe "FAT32 damaged chains":
+    it "ends with an error when the root directory chain loops":
+        val device = DsDevice.new()
+        _ds_set_fat(device.disk, 2, 3)
+        _ds_set_fat(device.disk, 3, 4)
+        _ds_set_fat(device.disk, 4, 3)
+        var state = _ds_disks[device.disk]
+        var full = state.sectors[DS_DATA]
+        var i = 0
+        while i < 512:
+            full[i] = 0xE5u8
+            i = i + 1
+        state.sectors[DS_DATA] = full
+        state.sectors[DS_DATA + 1] = full
+        state.sectors[DS_DATA + 2] = full
+        _ds_disks[device.disk] = state
+        var core = _ds_core(device)
+        expect(core.readdir("/").is_err()).to_equal(true)
+        expect(core.create_file("/A.TXT").is_err()).to_equal(true)
+
+    it "ends the search for an entry when a directory contains itself":
+        val device = DsDevice.new()
+        var core = _ds_core(device)
+        expect(core.mkdir("/LOOP").is_ok()).to_equal(true)
+        val loop_cluster = core.resolve_path("/LOOP").unwrap().inode.id.to_i64()
+        _ds_write(core, "/A.TXT", [65u8])
+        # Point an entry named SELF inside /LOOP at /LOOP.
+        expect(core.mkdir("/LOOP/SELF").is_ok()).to_equal(true)
+        var state = _ds_disks[device.disk]
+        val at = DS_DATA + loop_cluster - 2
+        var dir = state.sectors[at]
+        var off = 0
+        while off < 512:
+            if dir[off] == 0x53u8:
+                dir[off + 26] = loop_cluster.to_u8()
+            off = off + 32
+        state.sectors[at] = dir
+        _ds_disks[device.disk] = state
+        var again = _ds_core(device)
+        val made = again.create_file("/Z.TXT").unwrap()
+        # No entry has this first cluster any more once the file is deleted.
+        expect(again.unlink("/Z.TXT").is_ok()).to_equal(true)
+        expect(again.close(made).is_ok()).to_equal(true)
+
+describe "FAT32 driver errors":
+    it "reports why a directory change was refused":
+        var driver = FsFat32Driver.new("safety", DsDevice.new())
+        expect(driver.mount(MountOptions.default()).is_ok()).to_equal(true)
+        expect(driver.mkdir(Path(raw: "/DOCS"), 0o755u32).is_ok()).to_equal(true)
+        expect(driver.mkdir(Path(raw: "/DOCS/SUB"), 0o755u32).is_ok()).to_equal(true)
+        val busy = driver.rmdir(Path(raw: "/DOCS")) == Err(FsError.Busy)
+        expect(busy).to_equal(true)
+        val exists = driver.mkdir(Path(raw: "/DOCS"), 0o755u32) == Err(FsError.AlreadyExists)
+        expect(exists).to_equal(true)
+        val exclusive = driver.open(Path(raw: "/DOCS"), OpenFlags(bits: 2u32 | 64u32 | 128u32))
+        expect(exclusive == Err(FsError.AlreadyExists)).to_equal(true)
+        expect(driver.unlink(Path(raw: "/DOCS/SUB")).is_err()).to_equal(true)
+        expect(driver.rmdir(Path(raw: "/DOCS/SUB")).is_ok()).to_equal(true)
+        expect(driver.rmdir(Path(raw: "/DOCS")).is_ok()).to_equal(true)
