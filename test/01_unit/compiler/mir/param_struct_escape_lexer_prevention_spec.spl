@@ -1,0 +1,65 @@
+"""
+## Purpose and audience
+Prevention spec for `seed_param_struct_escape_shares_array_buffer_2026-12-16`.
+Guards that the Rust seed MIR lowerer retains the transitive per-callee
+escape summary and caller-side array-field liveness decision, that
+`src/compiler/10.frontend/core/lexer.spl` keeps the in-place `lex_next()`
+and scalar-read `current_core_lexer_store` shape, and that the Rust
+regression and copy-count suites keep all required tests.
+"""
+# @bug seed_param_struct_escape_shares_array_buffer_2026-12-16
+# @req REQ-COMPILER-MIR
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_core.rs
+# @cover src/compiler_rust/compiler/src/mir/lower/stored_array_copy.rs
+# @cover src/compiler/10.frontend/core/lexer.spl
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_exists, file_read}
+
+describe "Escaping by-value struct parameter lexer prevention":
+    it "keeps transitive escape summary and caller-side liveness decision in MIR lowerer":
+        step("Verify compute_param_struct_escapes and decide_struct_escape_arg in stored_array_copy.rs")
+        val copy_src = file_read("src/compiler_rust/compiler/src/mir/lower/stored_array_copy.rs")
+        expect(copy_src).to_contain("fn compute_param_struct_escapes(")
+        expect(copy_src).to_contain("fn decide_struct_escape_arg(")
+        expect(copy_src).to_contain("fn reads_struct_field_after(")
+
+        step("Verify call-boundary wiring in lowering_core.rs, lowering_expr_call.rs, and lowering_expr_method.rs")
+        val core_src = file_read("src/compiler_rust/compiler/src/mir/lower/lowering_core.rs")
+        expect(core_src).to_contain("fn copy_pending_struct_array_args(")
+        expect(core_src).to_contain("self.param_struct_escapes = self.compute_param_struct_escapes()")
+        val call_src = file_read("src/compiler_rust/compiler/src/mir/lower/lowering_expr_call.rs")
+        expect(call_src).to_contain("self.copy_pending_struct_array_args(")
+        val method_src = file_read("src/compiler_rust/compiler/src/mir/lower/lowering_expr_method.rs")
+        expect(method_src).to_contain("self.copy_pending_struct_array_args(")
+
+    it "keeps lexer.spl in-place advance and scalar-read store shape":
+        step("Verify lex_next advances loaded in place and stores back via current_core_lexer_store")
+        val lexer_src = file_read("src/compiler/10.frontend/core/lexer.spl")
+        expect(lexer_src).to_contain("fn current_core_lexer_store(lexer: CoreLexer) -> ():")
+        expect(lexer_src).to_contain("current_core_lexer_slot[0] = lexer")
+        expect(lexer_src).to_contain("var kind: i64 = loaded.next_token_kind()")
+        expect(lexer_src).to_contain("current_core_lexer_store(loaded)")
+        expect(lexer_src).to_contain("current_core_lexer_save(loaded)")
+
+    it "retains Rust escape isolation and lexer copy-count regression tests":
+        step("Verify value_struct_param_escape_copy.rs keeps all isolation and zero-copy tests")
+        val escape_test = "src/compiler_rust/compiler/tests/value_struct_param_escape_copy.rs"
+        expect(file_exists(escape_test)).to_equal(true)
+        val escape_src = file_read(escape_test)
+        expect(escape_src).to_contain("fn f_id_isolates_caller_array_buffer()")
+        expect(escape_src).to_contain("fn f_ret_isolates_caller_array_buffer()")
+        expect(escape_src).to_contain("fn f_tup_isolates_caller_array_buffer()")
+        expect(escape_src).to_contain("fn set_direct_isolates_caller_array_buffer()")
+        expect(escape_src).to_contain("fn put_and_transitive_wrap_put_isolate_caller_array_buffer()")
+        expect(escape_src).to_contain("fn pair_repeated_array_element_isolates_caller_and_siblings()")
+        expect(escape_src).to_contain("fn mk2_duplicate_escaping_args_isolate_caller_and_each_other()")
+        expect(escape_src).to_contain("fn lex_next_with_scalar_reads_keeps_zero_array_copies()")
+
+        step("Verify lexer_in_place_advance_copy_count.rs keeps zero-copy invariants")
+        val lexer_test = "src/compiler_rust/compiler/tests/lexer_in_place_advance_copy_count.rs"
+        expect(file_exists(lexer_test)).to_equal(true)
+        val lexer_test_src = file_read(lexer_test)
+        expect(lexer_test_src).to_contain("fn in_place_advance_plans_no_array_copy_per_token()")
+        expect(lexer_test_src).to_contain("fn advice_scan_in_place_loop_plans_no_array_copy_per_token()")
+        expect(lexer_test_src).to_contain("fn snapshot_restore_single_store_copies_no_lexer_array()")
