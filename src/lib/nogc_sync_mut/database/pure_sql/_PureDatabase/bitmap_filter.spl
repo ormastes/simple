@@ -1,0 +1,132 @@
+# Optional row-bitmap reducer contract. This owner-facing trait is deliberately
+# provider-neutral: the default PureDatabase query path does not import the
+# dynamic loader or any vector-provider adapter. Implementations return their
+# updated value in every transition, following the owned provider-session
+# result convention.
+use std.database.sql.types.{DbValue, DbRow, DbError}
+use nogc_sync_mut.database.pure_sql._PureDatabase.table_store.*
+use nogc_sync_mut.database.pure_sql._PureDatabase.expression.*
+
+trait PureDatabaseBitmapReducerV1:
+    fn provider_identity() -> text
+    fn implementation_identity() -> text
+    fn interface_identity() -> text
+    fn abi_digest() -> text
+    fn capability_bits() -> u64
+    # Monotonic owner-reported attempt count. Implementations may infer an
+    # attempt from the checked call result; this is not a native-boundary trace.
+    fn and_call_count() -> i64
+    fn reduce_and_owned_v1(lhs: [u32], rhs: [u32], row_count: i64) -> PureDatabaseBitmapReduceOwnedV1
+    fn close_owned_v1() -> PureDatabaseBitmapReducerCloseOwnedV1
+
+class PureDatabaseBitmapReduceOwnedV1:
+    reducer: PureDatabaseBitmapReducerV1
+    words: [u32]
+    status: i32
+    attempted: bool
+    provider_used: bool
+    reason: text
+
+class PureDatabaseBitmapReducerCloseOwnedV1:
+    reducer: PureDatabaseBitmapReducerV1
+    status: i32
+    reason: text
+
+class PureDatabaseBitmapQueryOwnedV1:
+    query: Result<[DbRow], DbError>
+    reducer: PureDatabaseBitmapReducerV1
+    provider_used: bool
+    provider_and_calls: i64
+    provider_identity: text
+    implementation_identity: text
+    interface_identity: text
+    abi_digest: text
+    capability_bits: u64
+    reason: text
+
+# One SELECT's use of a reducer: the two halves of `a AND b`, evaluated over a
+# table scan, are combined by it.
+class _PureBitmapFilter:
+    reducer: PureDatabaseBitmapReducerV1
+    # The statement is a plain filter over one table.
+    allowed: bool
+    provider_used: bool
+    provider_and_calls: i64
+    reason: text
+
+fn _same_kind(value: DbValue, constant: DbValue) -> bool:
+    match value:
+        DbValue.Integer(_):
+            match constant:
+                DbValue.Integer(_): true
+                _: false
+        DbValue.Text(_):
+            match constant:
+                DbValue.Text(_): true
+                _: false
+        _: false
+
+fn _bitmap_applies(filter: _PureBitmapFilter, table: _PureTable, conditions: [_Px]) -> bool:
+    filter.reason = "unsupported-two-term-typed-scan"
+    if not filter.allowed or conditions.len() != 2:
+        return false
+    for px in conditions:
+        if px.op < _PX_EQ or px.op > _PX_GE or px.args[0].op != _PX_SLOT or px.args[1].op != _PX_CONST:
+            return false
+        for pos in 0..table.rows.len():
+            if table.live[pos] and not _same_kind(table.rows[pos][px.args[0].slot], px.args[1].value):
+                return false
+    true
+
+fn _bitmap_and(lhs: [u32], rhs: [u32]) -> [u32]:
+    var words: [u32] = []
+    for i in 0..lhs.len(): words.push(lhs[i] & rhs[i])
+    words
+
+# Positions satisfying both conditions, ascending.
+fn _bitmap_positions(filter: _PureBitmapFilter, table: _PureTable, conditions: [_Px]) -> [i32]:
+    val row_count = table.rows.len() as i32
+    val word_count = (row_count + 31) / 32
+    var left: [u32] = [0u32; word_count]
+    var right: [u32] = [0u32; word_count]
+    var pos: i32 = 0
+    while pos < row_count:
+        if table.live[pos]:
+            val word = pos / 32
+            val bit = 1u32 << ((pos % 32) as u32)
+            if _px_test(conditions[0], table.rows[pos]) == 1: left[word] = left[word] | bit
+            if _px_test(conditions[1], table.rows[pos]) == 1: right[word] = right[word] | bit
+        pos = pos + 1
+    val calls_before = filter.reducer.and_call_count()
+    val reduced = filter.reducer.reduce_and_owned_v1(left, right, row_count as i64)
+    val call_delta = reduced.reducer.and_call_count() - calls_before
+    filter.reducer = reduced.reducer
+    filter.provider_and_calls = if call_delta > 0: call_delta else: 0
+    filter.reason = reduced.reason
+    var words: [u32] = []
+    if reduced.provider_used and reduced.status == 0 and call_delta == 1 and reduced.attempted and
+            reduced.words.len() == word_count as i64:
+        val tail_bits = row_count % 32
+        var tail_clear = true
+        if tail_bits > 0:
+            val tail_mask = (1u32 << (tail_bits as u32)) - 1u32
+            tail_clear = (reduced.words[word_count - 1] & (~tail_mask)) == 0u32
+        if tail_clear:
+            words = reduced.words
+            filter.provider_used = true
+            filter.reason = "provider-and-invoked"
+        else:
+            filter.reason = "provider-bitmap-tail-invalid"
+    elif reduced.provider_used:
+        filter.reason = "provider-bitmap-output-invalid"
+    elif call_delta < 0 or call_delta > 1 or reduced.attempted != (call_delta == 1):
+        filter.reason = "provider-and-call-count-inconsistent"
+    if not filter.provider_used:
+        words = _bitmap_and(left, right)
+    var found: [i32] = []
+    var i: i32 = 0
+    while i < row_count:
+        if ((words[i / 32] >> ((i % 32) as u32)) & 1u32) != 0u32:
+            found.push(i)
+        i = i + 1
+    found
