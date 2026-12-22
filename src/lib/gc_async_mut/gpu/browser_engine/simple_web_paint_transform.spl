@@ -1,0 +1,222 @@
+# CSS transforms at paint time: per node the matrix from its laid-out page px
+# to the px it is painted at (its own transform about its transform-origin,
+# after every ancestor's), and the clips on both sides of it. Layout keeps the
+# untransformed boxes (CSS Transforms 1 sec. 3), so siblings never move.
+#
+# Shared by the Draw IR commands (simple_web_paint_transform_commands.spl), the
+# raster lane, hit testing and getBoundingClientRect, so all four agree.
+
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{HNode}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_style.{Style}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{LayoutResult}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_decl_apply.{
+    css_matrix_identity, css_matrix_is_identity, css_matrix_mul, css_own_transform_matrix, css_transform_set,
+    _resolve_transform_origin_milli}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_paint_gradients_text.{ClipRect}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_paint_primitives.{PaintClipCache, clip_intersect}
+
+# Bound of an inverse-mapped clip edge: far outside any page, and still safe
+# to add to in i32.
+val _WPT_FAR: f64 = 1000000.0
+
+class SimpleWebPaintTransforms:
+    # False on a page without a transform: `on` and `m` are then empty and
+    # nothing in the paint path changes.
+    active: bool
+    # Whether the node is painted through a transform, its own or inherited.
+    on: [bool]
+    m: [[f64]]
+
+fn simple_web_paint_transforms_none() -> SimpleWebPaintTransforms:
+    SimpleWebPaintTransforms(active: false, on: [], m: [])
+
+fn simple_web_paint_transform_on(xf: SimpleWebPaintTransforms, i: i32) -> bool:
+    xf.active and i >= 0 and i < xf.on.len() and xf.on[i]
+
+fn _wpt_style_set(st: Style) -> bool:
+    css_transform_set(st.transform_raw) or css_transform_set(st.translate_raw) or
+        css_transform_set(st.scale_raw) or css_transform_set(st.rotate_raw)
+
+# A transformable element (CSS Transforms 1 sec. 2): not a non-replaced inline
+# box, and nothing without a box.
+fn _wpt_transformable(nd: HNode, st: Style) -> bool:
+    if st.display == "none" or st.display == "contents":
+        return false
+    if st.display != "inline" or st.position_absolute or st.position_fixed or st.float_mode != 0:
+        return true
+    nd.tag == "img" or nd.tag == "svg" or nd.tag == "canvas" or nd.tag == "video" or nd.tag == "iframe" or
+        nd.tag == "input" or nd.tag == "button" or nd.tag == "select" or nd.tag == "textarea" or nd.tag == "object"
+
+# The border-box extent in milli-px: the whole-px box plus the milli-px rest
+# `css_milli` of its authored length, where the box is that length (with or
+# without padding and border).
+fn _wpt_extent_milli(box_px: i32, css_px: i32, css_milli: i32, edges_px: i32) -> i64:
+    val exact = css_milli > 0 and css_px > 0 and (box_px == css_px or box_px == css_px + edges_px)
+    (box_px as i64) * 1000 + (if exact: css_milli as i64 else: 0)
+
+# T(origin) . own . T(-origin) in page px; identity when it has no transform.
+fn _wpt_own_matrix(nd: HNode, st: Style, x: i32, y: i32, w: i32, h: i32, axis_only: bool) -> [f64]:
+    if not _wpt_style_set(st) or not _wpt_transformable(nd, st):
+        return css_matrix_identity()
+    val w_milli = _wpt_extent_milli(w, st.width_px, st.width_milli, st.pad_l + st.pad_r + st.border_l + st.border_r)
+    val h_milli = _wpt_extent_milli(h, st.height_px, st.height_milli, st.pad_t + st.pad_b + st.border_t + st.border_b)
+    val own = css_own_transform_matrix(
+        st.transform_raw, st.translate_raw, st.scale_raw, st.rotate_raw, w_milli, h_milli, st.font_size, axis_only)
+    if css_matrix_is_identity(own):
+        return css_matrix_identity()
+    val origin = _resolve_transform_origin_milli(st.transform_origin, w_milli, h_milli, st.font_size)
+    val ox = (x as f64) + (origin[0] as f64) / 1000.0
+    val oy = (y as f64) + (origin[1] as f64) / 1000.0
+    css_matrix_mul(css_matrix_mul([1.0, 0.0, 0.0, 1.0, ox, oy], own), [1.0, 0.0, 0.0, 1.0, 0.0 - ox, 0.0 - oy])
+
+# `axis_only`: what the paint lanes can draw (no free rotation or skew);
+# false: the exact CSS geometry, for hit testing and getBoundingClientRect.
+fn simple_web_paint_transforms_build(nodes: [HNode], styles: [Style], boxes: LayoutResult, axis_only: bool) -> SimpleWebPaintTransforms:
+    val n = nodes.len()
+    if styles.len() != n or boxes.bx.len() != n:
+        return simple_web_paint_transforms_none()
+    var any = false
+    var i = 0
+    while i < n and not any:  # cpu-lane-loop-ok: stops at the first transform; one string test set per node, once per render
+        any = _wpt_style_set(styles[i])
+        i = i + 1
+    if not any:
+        return simple_web_paint_transforms_none()
+    val none = css_matrix_identity()
+    var on: [bool] = [false; n]
+    var m: [[f64]] = []
+    var moved = false
+    i = 0
+    while i < n:  # cpu-lane-loop-ok: one preorder pass, each node from its parent's matrix
+        val p = nodes[i].parent as i32
+        val inherited = p >= 0 and p < i and on[p]
+        val own = _wpt_own_matrix(nodes[i], styles[i], boxes.bx[i], boxes.by[i], boxes.bw[i], boxes.bh[i], axis_only)
+        val moves = not css_matrix_is_identity(own)
+        if inherited:
+            m.push(if moves: css_matrix_mul(m[p], own) else: m[p])
+        else:
+            m.push(own)
+        if inherited or moves:
+            on[i] = true
+            moved = true
+        i = i + 1
+    if moved: SimpleWebPaintTransforms(active: true, on: on, m: m) else: simple_web_paint_transforms_none()
+
+# ---- geometry ----
+
+# floor(v + 0.5), where a value a rounding error below .5 counts as .5.
+fn simple_web_transform_round(v: f64) -> i32:
+    val r = (v + 0.5 + 0.000001).floor()
+    if r > _WPT_FAR: return _WPT_FAR as i32
+    if r < 0.0 - _WPT_FAR: return (0.0 - _WPT_FAR) as i32
+    r as i32
+
+fn _wpt_floor(v: f64) -> i32:
+    simple_web_transform_round((v + 0.000001).floor())
+
+fn _wpt_ceil(v: f64) -> i32:
+    0 - _wpt_floor(0.0 - v)
+
+fn simple_web_transform_point(m: [f64], x: f64, y: f64) -> [f64]:
+    [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]]
+
+# The bounding box [x0, y0, x1, y1] of the mapped rect.
+fn simple_web_transform_rect(m: [f64], x0: f64, y0: f64, x1: f64, y1: f64) -> [f64]:
+    var out = simple_web_transform_point(m, x0, y0)
+    out = [out[0], out[1], out[0], out[1]]
+    for c in [[x1, y0], [x0, y1], [x1, y1]]:  # cpu-lane-loop-ok: three corners
+        val p = simple_web_transform_point(m, c[0], c[1])
+        if p[0] < out[0]: out[0] = p[0]
+        if p[1] < out[1]: out[1] = p[1]
+        if p[0] > out[2]: out[2] = p[0]
+        if p[1] > out[3]: out[3] = p[1]
+    out
+
+# [] when the matrix is singular (scale 0): nothing is painted or hit.
+fn simple_web_transform_inverse(m: [f64]) -> [f64]:
+    val det = m[0] * m[3] - m[1] * m[2]
+    if det < 0.000000001 and det > 0.0 - 0.000000001:
+        return []
+    [
+        m[3] / det, (0.0 - m[1]) / det, (0.0 - m[2]) / det, m[0] / det,
+        (m[2] * m[5] - m[3] * m[4]) / det, (m[1] * m[4] - m[0] * m[5]) / det
+    ]
+
+# The matrix in device px: lengths scale by k, the linear part does not.
+fn simple_web_transform_at_scale(m: [f64], k: i32) -> [f64]:
+    if k == 1: m else: [m[0], m[1], m[2], m[3], m[4] * (k as f64), m[5] * (k as f64)]
+
+# How far paint reaches past a box [left, top, right, bottom], painted: the
+# reach in the box's own px, scaled, plus a px of partly covered edge.
+fn simple_web_transform_reach(m: [f64], reach: [i32]) -> [i32]:
+    if reach.len() != 4 or (m[0] == 1.0 and m[3] == 1.0 and m[4] == m[4].floor() and m[5] == m[5].floor()):
+        return reach
+    var far = 0
+    for v in reach:  # cpu-lane-loop-ok: four sides
+        if v > far:
+            far = v
+    val r = simple_web_transform_rect([m[0], m[1], m[2], m[3], 0.0, 0.0], 0.0, 0.0, far as f64, far as f64)
+    val w = _wpt_ceil(r[2] - r[0])
+    val h = _wpt_ceil(r[3] - r[1])
+    val grown = (if w > h: w else: h) + 1
+    [grown, grown, grown, grown]
+
+# ---- clips ----
+
+class SimpleWebTransformClips:
+    # For the emission passes, in laid-out px: a transformed node's clip is
+    # what its paint clip covers there, rounded outward, so a box moved into
+    # view is emitted and one moved out is not.
+    cache: PaintClipCache
+    # Per node, the clip its commands take, in painted DEVICE px (k x CSS).
+    # Only the entries of transformed nodes are read.
+    painted: [ClipRect]
+
+fn _wpt_clips(nd: HNode, st: Style) -> bool:
+    (st.overflow_hidden or st.overflow_auto_y or st.overflow_scroll_y or nd.tag == "textarea") and st.display != "none"
+
+# `sources` is build_ancestor_clip_cache's containing-block chain; `bottom` the
+# lowest px the lane emits (the page bottom on a page taller than the view).
+fn simple_web_transform_clips(
+    nodes: [HNode], styles: [Style], boxes: LayoutResult, xf: SimpleWebPaintTransforms,
+    base: PaintClipCache, sources: [i32], bottom: i32, k: i32
+) -> SimpleWebTransformClips:
+    val n = nodes.len()
+    if not xf.active or sources.len() != n:
+        return SimpleWebTransformClips(cache: base, painted: [])
+    val def = base.default_clip
+    val view = ClipRect(x0: def.x0, y0: def.y0, x1: def.x1, y1: if bottom > def.y1: bottom else: def.y1)
+    val kf = k as f64
+    var painted: [ClipRect] = [ClipRect(x0: view.x0 * k, y0: view.y0 * k, x1: view.x1 * k, y1: view.y1 * k); n]
+    var laid: [ClipRect] = [view; n]
+    var i = 0
+    while i < n:  # cpu-lane-loop-ok: one forward pass, each clip from its source's
+        val src = sources[i]
+        if src >= 0 and src < i:
+            var pc = painted[src]
+            var lc = laid[src]
+            if _wpt_clips(nodes[src], styles[src]):
+                val sst = styles[src]
+                val x0 = boxes.bx[src] + sst.border_l
+                val y0 = boxes.by[src] + sst.border_t
+                val x1 = boxes.bx[src] + boxes.bw[src] - sst.border_r
+                val y1 = boxes.by[src] + boxes.bh[src] - sst.border_b
+                val r = simple_web_transform_rect(xf.m[src], x0 as f64, y0 as f64, x1 as f64, y1 as f64)
+                pc = clip_intersect(pc,
+                    simple_web_transform_round(r[0] * kf), simple_web_transform_round(r[1] * kf),
+                    simple_web_transform_round(r[2] * kf), simple_web_transform_round(r[3] * kf))
+                lc = clip_intersect(lc, x0, y0, x1, y1)
+            painted[i] = pc
+            laid[i] = lc
+        if xf.on[i]:
+            val inv = simple_web_transform_inverse(xf.m[i])
+            val pc = painted[i]
+            if inv.len() != 6 or pc.x1 <= pc.x0 or pc.y1 <= pc.y0:
+                laid[i] = ClipRect(x0: 0, y0: 0, x1: 0, y1: 0)
+            else:
+                val r = simple_web_transform_rect(inv, (pc.x0 as f64) / kf, (pc.y0 as f64) / kf, (pc.x1 as f64) / kf, (pc.y1 as f64) / kf)
+                laid[i] = ClipRect(x0: _wpt_floor(r[0]), y0: _wpt_floor(r[1]), x1: _wpt_ceil(r[2]), y1: _wpt_ceil(r[3]))
+        i = i + 1
+    SimpleWebTransformClips(
+        cache: PaintClipCache(has_node_clips: true, default_clip: def, clips: laid, sources: sources, transformed: true),
+        painted: painted)

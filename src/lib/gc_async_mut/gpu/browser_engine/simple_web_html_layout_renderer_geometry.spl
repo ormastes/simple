@@ -6,6 +6,10 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_e
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_style.{html_resolved_text}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{html_generated_start}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_paint_layout.{_html_draw_ir_node_paint_order}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_paint_raster.{clip_source_chain}
+use std.gc_async_mut.gpu.browser_engine.simple_web_paint_transform.{
+    simple_web_paint_transforms_build, simple_web_paint_transform_on,
+    simple_web_transform_clips, simple_web_transform_inverse, simple_web_transform_point}
 use std.nogc_sync_mut.text_layout.font_renderer.{
     font_measure_probe_report, resolved_font_front_memo_hits,
     resolved_font_front_memo_misses}
@@ -367,6 +371,15 @@ pub fn _simple_web_hit_target_node(
         nodes, styles, boxes.bx, boxes.by, boxes.bw, boxes.bh,
         width, height
     )
+    # A transformed box is hit where it is painted: the point (its px centre)
+    # goes back through the box's matrix, and the clip is the painted one.
+    val xf = simple_web_paint_transforms_build(nodes, styles, boxes, false)
+    val painted_clips = if xf.active:
+        simple_web_transform_clips(
+            nodes, styles, boxes, xf, clip_cache,
+            clip_source_chain(nodes, styles), height, 1).painted
+    else:
+        []
     var best = -1
     var best_z = -2147483647
     # Ties go to the box painted LATER. Without generated content that is
@@ -387,9 +400,18 @@ pub fn _simple_web_hit_target_node(
     while i < nodes.len():  # cpu-lane-loop-ok: one pass over nodes picking the topmost hit box; bound is node_count and it runs per pointer event, not per frame
         val node = nodes[i]
         val style = styles[i]
-        val clip = paint_clip_at(clip_cache, i)
-        val hit_x = x.to_i64()
-        val hit_y = y.to_i64()
+        val mapped = simple_web_paint_transform_on(xf, i)
+        val clip = if mapped: painted_clips[i] else: paint_clip_at(clip_cache, i)
+        var hit_x = x.to_i64()
+        var hit_y = y.to_i64()
+        if mapped:
+            val inv = simple_web_transform_inverse(xf.m[i])
+            if inv.len() != 6:
+                i = i + 1
+                continue
+            val at = simple_web_transform_point(inv, x.to_f64() + 0.5, y.to_f64() + 0.5)
+            hit_x = at[0].floor() as i64
+            hit_y = at[1].floor() as i64
         val box_x = boxes.bx[i].to_i64()
         val box_y = boxes.by[i].to_i64()
         val inside = (
