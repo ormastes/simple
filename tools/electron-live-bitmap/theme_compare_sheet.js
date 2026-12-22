@@ -72,7 +72,10 @@ function summaries(m, cfg) {
     for (const o of ours) for (const mode of ["light", "dark"]) {
       if (!has(o.id, mode)) { lines.push(`<li>${esc(o.label)}, ${mode}: not measured</li>`); continue; }
       const lost = refs.map(r => [r, f(o.id, r.id, mode)]).filter(([, v]) => v.length);
-      lines.push(`<li>${esc(o.label)}, ${mode}: ${lost.length ? "loses to<ul>" + lost.map(([r, v]) => `<li>${esc(r.label)}: ${esc(v.join("; "))}</li>`).join("") + "</ul>" : "no reference measures better on these measures"}</li>`);
+      // A tie: neither side measures better than the other on any of the category's measures.
+      const tied = refs.filter(r => has(r.id, mode) && !(title === "Frame time" && r.id === "liquidglass") && !f(o.id, r.id, mode).length && !f(r.id, o.id, mode).length).map(r => r.label);
+      const ties = tied.length ? " Ties with: " + esc(tied.join(", ")) + "." : "";
+      lines.push(`<li>${esc(o.label)}, ${mode}: ${lost.length ? "loses to<ul>" + lost.map(([r, v]) => `<li>${esc(r.label)}: ${esc(v.join("; "))}</li>`).join("") + "</ul>" : "no reference measures better on these measures."}${ties}</li>`);
     }
     return `<h3>${title}</h3><ul>${lines.join("") || "<li>our columns are not in this run</li>"}</ul>`;
   }).join("");
@@ -115,7 +118,7 @@ function write(out) {
   fs.writeFileSync(path.join(out, "sheet.html"), `<!doctype html><meta charset="utf-8"><title>Theme comparison</title>
 <style>body{font:13px sans-serif;margin:16px}table{border-collapse:collapse;margin-bottom:24px}td,th{border:1px solid #999;padding:4px 8px;text-align:left;vertical-align:top}img{max-width:100%}</style>
 <h1>Our themes and real libraries</h1><p>Electron ${esc(meta.electron)}, GPU raster: ${esc(((m._control || {}).gpu || {}).result?.renderer || "not recorded")}. Pages at rest are captured 1000 ms after load. ${cfg.columns.some(c => c.id.startsWith("ours")) ? `Ours: ${esc(meta.ours.ref)}.` : "Our themes are NOT in this sheet: their fonts are not yet loaded by the app; they are to be added when the fonts are merged."} No column is scored. Catppuccin, Nord and Tokyo Night are palettes mapped onto shadcn/ui by us; their numbers judge our mapping as much as the palette, so no claim about ours being better rests on them.</p>
-<h2>Summary by category: where our columns lose</h2>${summaries(m, cfg)}<p>Palette columns are marked own mapping and are in no claim. liquid-glass-react frame times are shown but not used: they are not shown to be independent of the GT 705 or of our page.</p><h2>Host load before each pass</h2><table><tr><th>pass</th><th>time</th><th>CPU busy %</th><th>free GB</th><th>build, node and electron processes</th></tr>${(meta.loads || []).map(l => `<tr><td>${esc(l.pass)}</td><td>${esc(l.at)}</td><td>${l.cpuBusyPct}</td><td>${l.freeGB}</td><td>${esc(Object.entries(l.processes).map(([n, k]) => n + " x" + k).join(", "))}</td></tr>`).join("")}</table>${table("light")}${table("dark")}<h2>Visual (for a person to judge)</h2>${montages.map(img).join("")}<h2>Versions and licences</h2>${lic}`);
+<h2>Summary by category: where our columns lose or tie</h2>${summaries(m, cfg)}<p>Palette columns are marked own mapping and are in no claim. liquid-glass-react frame times are shown but not used: they are not shown to be independent of the GT 705 or of our page.</p><h2>Host load before each pass</h2><table><tr><th>pass</th><th>time</th><th>CPU busy %</th><th>free GB</th><th>build, node and electron processes</th></tr>${(meta.loads || []).map(l => `<tr><td>${esc(l.pass)}</td><td>${esc(l.at)}</td><td>${l.cpuBusyPct}</td><td>${l.freeGB}</td><td>${esc(Object.entries(l.processes).map(([n, k]) => n + " x" + k).join(", "))}</td></tr>`).join("")}</table>${table("light")}${table("dark")}<h2>Visual (for a person to judge)</h2>${montages.map(img).join("")}<h2>Versions and licences</h2>${lic}`);
 }
 module.exports = { write };
 if (require.main === module) write(path.join(path.resolve(process.argv[2] || "C:/dev/wt/theme-gallery-out"), "compare"));
