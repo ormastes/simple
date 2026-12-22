@@ -515,7 +515,8 @@
 
     // Calls onResize(owner) when `owner` or one of its children changes size, for
     // layout changes that come without a render. The observer goes with its owner:
-    // removing an observed element is itself reported as a size change.
+    // removing a visible element is itself reported as a size change; one that was
+    // hidden reports nothing and goes with the next render (prune).
     function watchSizes(win, onResize) {
         const watched = new Map(); // owner -> { elements, observer }
         const drop = owner => {
@@ -643,6 +644,8 @@
         const make = cls => {
             const el = doc.createElement('span');
             el.className = 'simple-scroll-fade ' + cls;
+            // The theme positions it sticky, which leaves a span inline and without size.
+            el.style.display = 'block';
             el.setAttribute('data-simple-owned', '');
             el.setAttribute('aria-hidden', 'true');
             return el;

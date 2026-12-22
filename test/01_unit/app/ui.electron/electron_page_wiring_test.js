@@ -1,5 +1,7 @@
 // What the motion runtime attaches to a page: pills, state marks, scroll fades, toast timers.
 const assert = require('assert');
+const fs = require('fs');
+const path = require('path');
 const { run } = require('./electron_page_harness.js');
 const motion = require('../../../../src/app/ui.electron/motion_runtime.js');
 
@@ -135,6 +137,39 @@ test('scroll fades follow scrolling, shrinking content and resizing', async p =>
   await p.frames();
   assert.deepStrictEqual(await fades(), ['0', '0'], 'the box grew without a render');
   assert.strictEqual(await p.js(`document.querySelectorAll('.simple-scroll-fade').length`), 2);
+});
+
+test('a scroller without overflow gets no fades until its box shrinks', async p => {
+  const fades = () => p.js(`[...document.querySelectorAll('.simple-scroll-fade')].map(f => f.style.opacity)`);
+  await start(p, 'liquid_dark', '<div class="widget-scroll" id="s"><div style="height:40px">x</div></div>');
+  await p.frames();
+  assert.deepStrictEqual(await fades(), []);
+  await p.js(`s.style.height = '20px'; 1`);
+  await p.frames();
+  assert.deepStrictEqual(await fades(), ['0', '1']);
+});
+
+test('with the real theme files the fades, the pill and the toast bar have a size', async p => {
+  const themes = path.resolve(__dirname, '../../../../config/themes');
+  await p.motion();
+  for (const [theme, family] of [['liquid_dark', 'liquid'], ['glass_dark', 'glass']]) {
+    const css = [`families/${family}/shape.css`, `families/${family}/widgets/defaults.css`, `${theme}/base.css`]
+      .map(file => fs.readFileSync(path.join(themes, file), 'utf8')).join('\n');
+    const rows = '<div style="height:400px">x</div>';
+    await p.render('');
+    await p.render({ root_attrs: `data-wm-theme="${theme}"`, css, body_html: `${strip(1)}<div class="widget-scroll" id="s" style="height:100px;overflow:auto">${rows}</div><div class="widget-toast" id="t">x</div>` });
+    const size = selector => p.js(`(r => [r.width, r.height, r.top - document.getElementById('s').getBoundingClientRect().top])(document.querySelector('${selector}').getBoundingClientRect())`);
+    for (const [selector, top] of [['.simple-scroll-fade.top', 0], ['.simple-scroll-fade.bottom', 84]]) {
+      const [w, h, y] = await size(selector);
+      assert(w > 100, `${theme} ${selector} width ${w}`);
+      assert.deepStrictEqual([h, y], [16, top], `${theme} ${selector}`);
+    }
+    assert.strictEqual(await p.js('s.scrollHeight'), 400, 'the fades add no scroll height');
+    for (const selector of ['.simple-tab-pill', '.simple-toast-timer']) {
+      const [w, h] = await size(selector);
+      assert(w > 0 && h > 0, `${theme} ${selector}: ${w}x${h}`);
+    }
+  }
 });
 
 test('a new message in a reused toast restarts its timer; an unrelated render does not', async p => {
