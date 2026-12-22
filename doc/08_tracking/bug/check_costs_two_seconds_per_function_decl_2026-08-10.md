@@ -153,3 +153,13 @@ Fix: cache module-level env free vars once per `infer_module` for top-level
 (`env_mark`/`env_unwind`). Still open: remaining super-linear term (semantic
 400/200 = 4x) not yet located (not env scans; candidates: substitution/subst
 growth, errors array copy).
+
+## Verification note 2026-12-22 (Wave R Lane R4)
+
+- **Disposition:** HOLD `verification_pending` (`source_sha=f44a9429e0d97992418a0350c917d821af11e994`, frozen seed `b971462491a23d668f82529274bed61f1fa738cad10d7ef8bcfbb326270668d5`).
+- `test/01_unit/compiler/types/type_infer_generalize_and_symbol_id_dict_spec.spl`: **7/7 PASS** (`RC=0`).
+- Phase-profile probe (`src/app/check/main.spl --phase-profile` on frozen seed):
+  - 1-fn probe: `parse=0ms`, `semantic=3ms`, `scope_teardown=0ms`, `file_total=5ms`, `wall=16.67s`, `maxrss=1199736KiB` (`RC=0`).
+  - 40-fn probe: `parse=11ms`, `semantic=72ms`, `scope_teardown=39ms`, `file_total=127ms`, `wall=16.14s`, `maxrss=1189992KiB` (`RC=0`).
+  - Per-decl parse cost is gone (~0.28 ms/decl parse, ~1.8 ms/decl semantic), with ~16s fixed seed startup and ~1.19 GiB RSS.
+- Added explicit `bug_acceptance`, `seed_interp` scope selectors, receipts, and `bug_blockers` to plug the prior `acceptance:none` false-close hole. Still gated on native self-hosted cached worker measurement and remaining superlinear semantic term triage. Evidence: [doc/08_tracking/evidence/wave_r4_cuda_gb10_and_vp_drain_2026-12-22.md](../evidence/wave_r4_cuda_gb10_and_vp_drain_2026-12-22.md).

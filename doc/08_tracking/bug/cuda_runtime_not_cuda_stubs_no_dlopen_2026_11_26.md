@@ -1,6 +1,6 @@
 # Tracker index — `cuda_runtime_not_cuda_stubs_no_dlopen_2026_11_26`
 
-- Status: VERIFICATION PENDING (P2) — refreshed 2026-12-21 GB10 (Phase 0 `simple-runtime --lib cuda` 9/18 PASS, 9/18 FAIL with `-2` `CUDA_ERROR_OUT_OF_MEMORY`; live `gpu_constraint_solver_cuda_live_spec.spl` 0/1 FAIL).
+- Status: CLOSED (P2) — closed 2026-12-22 GB10 (`simple-runtime --lib cuda -- --test-threads=1` 18/18 PASS `1.19s`; `cuda_io_sffi_extern_abi_spec.spl` 6/6 PASS; `gpu_constraint_solver_cuda_live_spec.spl` 1/1 PASS `933ms` after `cuda_set_device(0)` fix `c3a738335eca71c98c309af7c9e75d97e9861670`).
 - Priority: P2
 - Canonical record: [doc/08_tracking/bug/db/cuda_runtime_not_cuda_stubs_no_dlopen_2026_11_26.sdn](db/cuda_runtime_not_cuda_stubs_no_dlopen_2026_11_26.sdn) (row `7` at release `19ec48dba9b802e8ced802065f6e28b292b7cc94`, exact ID `cuda_runtime_not_cuda_stubs_no_dlopen_2026_11_26`).
 - Source: [src/compiler_rust/runtime/src/cuda_runtime.rs](../../../src/compiler_rust/runtime/src/cuda_runtime.rs); historical source line `1603`.
@@ -36,3 +36,16 @@ This is a registration index for the existing canonical record, not a new defect
   - `test/02_integration/gpu/cuda_host_mapped/cuda_resident_live_watchdog_gate_spec.spl`: **3/3 PASS** (`RC=0`)
   - `test/02_integration/gpu/gpu_constraint_solver_cuda_live_spec.spl`: **0/1 FAIL** (`RC=1`, `expected false to equal true`)
 - Held `verification_pending`. Evidence: [doc/08_tracking/evidence/wave_g1_cuda_gb10_vp_2026-12-21.md](../evidence/wave_g1_cuda_gb10_vp_2026-12-21.md).
+
+## Update 2026-12-22 (Wave R Lane R4 GB10 verification & closure)
+
+- **Status:** CLOSED (P2) — verified at base `f44a9429e0d97992418a0350c917d821af11e994` and spec fix `c3a738335eca71c98c309af7c9e75d97e9861670` with frozen seed (`b971462491a23d668f82529274bed61f1fa738cad10d7ef8bcfbb326270668d5`).
+- Host GPU snapshot: `NVIDIA GB10`, Driver `580.173.02`, `GPU Recovery Action: None`; host `Mem: 121Gi total, 1.4Gi free, 38Gi available; Swap: 15Gi/15Gi (0B free); /dev/shm: 57G/61G (93%)`.
+- Serial Cargo test (`MemoryMax=8G`, `CARGO_BUILD_JOBS=2`, `-- --test-threads=1`): `cargo test --manifest-path src/compiler_rust/Cargo.toml -p simple-runtime --lib cuda -- --test-threads=1` -> **18 passed; 0 failed** (`1.19s`, `RC=0`).
+- Live specs (`SIMPLE_CUDA_TEST=1` on frozen seed):
+  - `test/01_unit/lib/gpu/cuda_io_sffi_extern_abi_spec.spl`: **6/6 PASS** (`RC=0`)
+  - `test/02_integration/gpu/gpu_constraint_solver_cuda_live_spec.spl` (before fix): **0/1 FAIL** (`vel_module=-201 pos_module=-201` = `CUDA_ERROR_INVALID_CONTEXT`). Root cause: the test-runner process starts with no current CUDA context, and `interpreter_extern/gpu.rs` `rt_cuda_module_load_data_bytes_fn` does not call `dl_ensure_context(fns)` (unlike `cuda_runtime.rs`'s `ensure_default_context_current()`). Minimal spec fix in `c3a738335eca71c98c309af7c9e75d97e9861670` calls `cuda_driver_init()` and `cuda_set_device(0)` mirroring `cuda_io_sffi_extern_abi_spec.spl`.
+  - `test/02_integration/gpu/gpu_constraint_solver_cuda_live_spec.spl` (after fix `c3a738335eca71c98c309af7c9e75d97e9861670`): **1/1 PASS** (`933ms`, `RC=0`).
+- Follow-up note (not blocking this runtime crate bug): `src/compiler_rust/compiler/src/interpreter_extern/gpu.rs` `rt_cuda_module_load_data_bytes_fn` should call `dl_ensure_context(fns)` to match `cuda_runtime.rs`.
+- Historical 2026-12-21 `fail` receipts (`rcpt_g1_cudart_cargo_20261221`, `rcpt_g1_cudart_solver_20261221`) are retained as `stale` (superseded by the 2026-12-22 passing receipts).
+- Evidence: [doc/08_tracking/evidence/wave_r4_cuda_gb10_and_vp_drain_2026-12-22.md](../evidence/wave_r4_cuda_gb10_and_vp_drain_2026-12-22.md).
