@@ -1,3 +1,7 @@
+/* Boot code runs with the MMU off, where RAM is Device memory and any unaligned
+ * access faults even with SCTLR_EL1.A clear. Clang -O2 merges byte loads such as
+ * the FAT32 BPB fields into unaligned ones, so forbid that in every build lane. */
+#pragma clang attribute push(__attribute__((target("strict-align"))), apply_to = function)
 #include <stdint.h>
 #include "../../common/boot/freestanding_bool_abi.h"
 #include <stddef.h>
@@ -1287,7 +1291,8 @@ RuntimeValue rt_typed_words_u32_at(RuntimeValue arr, RuntimeValue idx)
     RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
     if (!a || a->hdr.type != HEAP_ARRAY || !_arm64_arr_has_items(a)) return 0;
     int64_t i = (int64_t)idx;
-    if (i < 0 || (uint32_t)i >= a->len) return 0;
+    if (i < 0) i += (int64_t)a->len;
+    if (i < 0 || (uint64_t)i >= (uint64_t)a->len) return 0;
     return (RuntimeValue)(uint64_t)_arm64_unbox_pixel(a->items[i]);
 }
 RuntimeValue rt_typed_words_u32_set(RuntimeValue arr, RuntimeValue idx, RuntimeValue val)
@@ -1297,7 +1302,7 @@ RuntimeValue rt_typed_words_u32_set(RuntimeValue arr, RuntimeValue idx, RuntimeV
     if (!arm64_heap_contains(a, sizeof(RuntimeArray)) || a->hdr.type != HEAP_ARRAY) return 0;
     int64_t i = (int64_t)idx;
     if (i < 0 || (uint64_t)i >= (uint64_t)a->len) return 0;
-    a->items[i] = (RuntimeValue)(uint64_t)(uint32_t)val;
+    a->items[i] = ENCODE_INT((uint32_t)val);
     return 1;
 }
 RuntimeValue rt_typed_words_u64_at(RuntimeValue arr, RuntimeValue idx)
@@ -1306,8 +1311,9 @@ RuntimeValue rt_typed_words_u64_at(RuntimeValue arr, RuntimeValue idx)
     RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
     if (!a || a->hdr.type != HEAP_ARRAY || !_arm64_arr_has_items(a)) return 0;
     int64_t i = (int64_t)idx;
-    if (i < 0 || (uint32_t)i >= a->len) return 0;
-    return a->items[i];
+    if (i < 0) i += (int64_t)a->len;
+    if (i < 0 || (uint64_t)i >= (uint64_t)a->len) return 0;
+    return rt_value_as_u64(a->items[i]);
 }
 /* FAM push-return ABI (Target::array_push_returns_header): the typed pushes
  * return the possibly realloc-moved array header, exactly like rt_array_push,
@@ -1315,11 +1321,11 @@ RuntimeValue rt_typed_words_u64_at(RuntimeValue arr, RuntimeValue idx)
  * runtime keeps the bool-success, stable-header ABI instead. */
 RuntimeValue rt_typed_words_u64_push(RuntimeValue arr, int64_t val)
 {
-    return rt_array_push(arr, ENCODE_INT(val));
+    return rt_array_push(arr, rt_value_u64(val));
 }
 int8_t rt_typed_words_u64_set(RuntimeValue arr, int64_t idx, int64_t val)
 {
-    rt_array_set(arr, (RuntimeValue)idx, ENCODE_INT(val));
+    rt_array_set(arr, (RuntimeValue)idx, rt_value_u64(val));
     return 1;
 }
 RuntimeValue rt_array_new_with_cap_f64(int64_t cap)
@@ -1426,9 +1432,14 @@ static int rt_native_eq_mixed_text(RuntimeValue a, RuntimeValue b)
     return -1;
 }
 
-RuntimeValue rt_native_eq(RuntimeValue a, RuntimeValue b)
+/* Array nesting past this limit, including a cycle, compares unequal. Enum
+ * payloads loop instead: a long equal enum chain is equal and uses no stack. */
+#define ARM_EQ_MAX_DEPTH 256
+static RuntimeValue arm_native_eq(RuntimeValue a, RuntimeValue b, int depth)
 {
+again:
     if (a == b) return 1;
+    if (depth >= ARM_EQ_MAX_DEPTH) return 0;
     if (IS_HEAP(a) && IS_HEAP(b)) {
         HeapHeader *ha = (HeapHeader *)DECODE_PTR(a);
         HeapHeader *hb = (HeapHeader *)DECODE_PTR(b);
@@ -1445,8 +1456,22 @@ RuntimeValue rt_native_eq(RuntimeValue a, RuntimeValue b)
             RuntimeEnum *ea = (RuntimeEnum *)ha;
             RuntimeEnum *eb = (RuntimeEnum *)hb;
             if (ea->enum_id != eb->enum_id || ea->discriminant != eb->discriminant) return 0;
-            return rt_native_eq(ea->payload, eb->payload);
+            a = ea->payload;
+            b = eb->payload;
+            goto again;
         }
+        if (ha && hb && ha->type == HEAP_ARRAY && hb->type == HEAP_ARRAY) {
+            RuntimeArray *aa = (RuntimeArray *)ha;
+            RuntimeArray *ab = (RuntimeArray *)hb;
+            if (aa->len != ab->len) return 0;
+            for (uint64_t i = 0; i < aa->len; i++) {
+                if (!arm_native_eq(aa->items[i], ab->items[i], depth + 1)) return 0;
+            }
+            return 1;
+        }
+        if (ha && hb && ha->type == hb->type &&
+            (ha->type == HEAP_WIDE_INT || ha->type == HEAP_WIDE_UINT))
+            return ((RuntimeWideUInt *)ha)->value == ((RuntimeWideUInt *)hb)->value;
         return 0;
     }
     {
@@ -1455,6 +1480,8 @@ RuntimeValue rt_native_eq(RuntimeValue a, RuntimeValue b)
     }
     return 0;
 }
+
+RuntimeValue rt_native_eq(RuntimeValue a, RuntimeValue b) { return arm_native_eq(a, b, 0); }
 
 RuntimeValue rt_native_neq(RuntimeValue a, RuntimeValue b)
 {
@@ -1752,7 +1779,7 @@ int64_t userlib__syscall_raw__syscall(uint64_t id, uint64_t a0, uint64_t a1,
         /* File syscalls (open/read/write/stat/close) are handled by the C
          * handlers below, NOT the Simple strong shims: the strong-shim
          * execution parks the guest after a syscall (run-20260926_045921 —
-         * the CPU parks at arm64_enter_el0 after a strong-shim stat), while
+         * the CPU parks at the EL0 entry after a strong-shim stat), while
          * the C-only mmap path round-trips fine. stat is path-metadata;
          * a3=1 selects fd-mode (the guest libc's fstat), answered from the
          * fd table so LLVM sees the real size (R5b: a zeroed fstat made
@@ -3700,7 +3727,7 @@ RuntimeValue rt_arm64_baremetal_read_pixels_with_source(RuntimeValue self_rv)
     if ((uint32_t)w == g_fb_w) {
         for (int64_t i = 0; i < total; i++) {
             uint32_t px = fb[i];
-            out[i] = (RuntimeValue)(uint64_t)px;
+            out[i] = ENCODE_INT(px);
             sum += (uint64_t)px;
         }
     } else {
@@ -3709,7 +3736,7 @@ RuntimeValue rt_arm64_baremetal_read_pixels_with_source(RuntimeValue self_rv)
             const volatile uint32_t *row = fb + (uint64_t)y * g_fb_w;
             for (int32_t x = 0; x < w; x++) {
                 uint32_t px = row[x];
-                out[dst_i++] = (RuntimeValue)(uint64_t)px;
+                out[dst_i++] = ENCODE_INT(px);
                 sum += (uint64_t)px;
             }
         }
@@ -3767,7 +3794,7 @@ RuntimeValue rt_arm64_baremetal_read_pixels_region(RuntimeValue self_rv, int32_t
         for (int32_t dx = 0; dx < rw; dx++) {
             int32_t sx = rx + dx;
             dst_row[dx] = (sx >= 0 && sx < fb_w && (uint32_t)sx < g_fb_w)
-                ? (RuntimeValue)(uint64_t)src_row[sx] : 0;
+                ? ENCODE_INT(src_row[sx]) : 0;
         }
     }
     return ENCODE_PTR(arr);
@@ -3855,26 +3882,9 @@ RuntimeValue rt_gui_blend_span4(RuntimeValue xy, RuntimeValue src, RuntimeValue 
 
 static inline uint32_t _arm64_unbox_pixel(RuntimeValue slot)
 {
-    /* In compiled ARM64 freestanding code, `[u32]` slots store RAW uint32_t
-     * in the low 32 bits (upper 32 bits == 0). Also tolerate boxed HEAP_WIDE_*
-     * inside `_heap` and tagged ints that exceed 32 bits. */
-    uint64_t u = (uint64_t)slot;
-    if (IS_HEAP(slot)) {
-        uintptr_t addr = (uintptr_t)DECODE_PTR(slot);
-        uintptr_t heap_lo = (uintptr_t)_heap;
-        uintptr_t heap_hi = heap_lo + _heap_off;
-        if (addr >= heap_lo && addr + sizeof(RuntimeWideUInt) <= heap_hi) {
-            HeapHeader *h = (HeapHeader *)addr;
-            if (h->type == HEAP_WIDE_UINT && h->size == (uint32_t)sizeof(RuntimeWideUInt))
-                return (uint32_t)((RuntimeWideUInt *)h)->value;
-            if (h->type == HEAP_WIDE_INT && h->size == (uint32_t)sizeof(RuntimeWideInt))
-                return (uint32_t)((RuntimeWideInt *)h)->value;
-        }
-    }
-    if (u <= 0xFFFFFFFFULL) return (uint32_t)u;
-    /* Shifted u32 values (TAG_INT == 0: `ENCODE_INT(v) = v << 3` or
-     * `ubfiz x, w, #3, #32`) place the 32-bit pixel into bits 3..34. */
-    return (uint32_t)((u >> 3) & 0xFFFFFFFFULL);
+    /* `[u32]` slots are tagged, as in the hosted, x86_64 and riscv64
+     * runtimes: compiled code pushes rt_value_u64(v). Never store raw words. */
+    return (uint32_t)(uint64_t)rt_value_as_u64(slot);
 }
 
 static inline uint32_t _arm64_blend_pixel(uint32_t sp, uint32_t dp)
@@ -6038,8 +6048,6 @@ extern char __arm64_ram_end[];
 #define ARM64_UAS_REGION_SIZE 0x00200000ULL
 #define ARM64_UAS_TABLE_BYTES 0x00100000ULL
 #define ARM64_UAS_MAX_SPACES 16U
-#define ARM64_USER_ENTRY_FRAME_BYTES 128ULL
-#define ARM64_LOWER_EL_FRAME_BYTES 272ULL
 #define ARM64_MAX_RECORDED_HANDOFFS 64U
 #define ARM64_PTE_VALID (1ULL << 0)
 #define ARM64_PTE_TABLE (1ULL << 1)
@@ -6087,15 +6095,8 @@ static uint64_t arm64_recorded_user_sp = 0;
 static uint64_t arm64_recorded_user_root = 0;
 static uint64_t arm64_last_elf_virtual_entry = 0;
 static uint64_t arm64_last_elf_direct_entry = 0;
-uint64_t arm64_user_entry_arg0 = 0;
-uint64_t arm64_user_entry_arg1 = 0;
 static uint8_t arm64_user_stdout_bytes[ARM64_USER_STDOUT_MAX];
 static uint32_t arm64_user_stdout_len = 0;
-
-/* Kernel resume frame for the payload ring-3 handoff (arm64_enter_el0 /
- * arm64_resume_from_el0 in crt0.S). Layout: [0] sp, [1] lr, [2..11] x19..x28,
- * [12] armed. */
-uint64_t arm64_resume_ctx[13];
 
 /* Physical page pool for the ring-3 payload launcher: image PT_LOAD copies,
  * the user stack, and the anonymous mmap heap all bump-allocate from this
@@ -6135,6 +6136,7 @@ static uint64_t arm64_user_page_alloc(void)
 extern char _start[];
 extern char _vectors[];
 extern char _stack_top[];
+extern char _stack_bottom[];
 extern char _sbss[];
 extern char __arm64_rodata_start[];
 extern char __arm64_data_start[];
@@ -6230,8 +6232,6 @@ static int arm64_user_as_kernel_window_prepare(uint64_t root)
     uint64_t kernel_page = (uint64_t)(uintptr_t)_start & ~4095ULL;
     uint64_t kernel_end = ((uint64_t)(uintptr_t)_sbss + 4095ULL) & ~4095ULL;
     uint64_t stack_top = (uint64_t)(uintptr_t)_stack_top;
-    uint64_t current_sp = 0;
-    __asm__ volatile("mov %0, sp" : "=r"(current_sp));
 
     if (((rodata | data) & 4095ULL) || kernel_page >= rodata ||
         rodata > data || data > kernel_end) return 0;
@@ -6242,16 +6242,9 @@ static int arm64_user_as_kernel_window_prepare(uint64_t root)
         kernel_page += 4096ULL;
     }
     if (!arm64_user_as_map_identity_el1(root, uart, rw_el1_nx)) return 0;
-    if (!arm64_user_as_map_identity_el1(root, stack_top - 1ULL, rw_el1_nx)) return 0;
-    uint64_t return_stack_bytes = ARM64_USER_ENTRY_FRAME_BYTES + ARM64_LOWER_EL_FRAME_BYTES;
-    if (current_sp < return_stack_bytes) return 0;
-    uint64_t return_page = (current_sp - return_stack_bytes) & ~4095ULL;
-    uint64_t current_sp_page = current_sp & ~4095ULL;
-    while (return_page <= current_sp_page) {
-        if (!arm64_user_as_map_identity_el1(root, return_page, rw_el1_nx)) return 0;
-        if (return_page == current_sp_page) break;
-        return_page += 4096ULL;
-    }
+    /* The program may be entered from a higher stack pointer than this one. */
+    for (uint64_t page = (uint64_t)(uintptr_t)_stack_bottom & ~4095ULL; page < stack_top; page += 4096ULL)
+        if (!arm64_user_as_map_identity_el1(root, page, rw_el1_nx)) return 0;
     return 1;
 }
 
@@ -6559,7 +6552,7 @@ RuntimeValue rt_arm64_user_copyout(RuntimeValue user_value, RuntimeValue src_val
  * EL0 file-syscall handlers (C, clang-bringup lane, R4).
  *
  * The Simple strong shims (spl_handle_file_*) park the guest after a
- * syscall (run-20260926_045921: the CPU parks at arm64_enter_el0 after a
+ * syscall (run-20260926_045921: the CPU parks at the EL0 entry after a
  * strong-shim stat; the Simple->C strong-shim execution is the trigger —
  * the C-only mmap path round-trips fine). These C handlers mirror the
  * proven C-only mmap path instead: raw user-VA access through
@@ -7358,10 +7351,6 @@ RuntimeValue rt_arm64_probe_recorded_user_handoff_for_pid(RuntimeValue pid_val)
     return rt_arm64_probe_recorded_user_handoff();
 }
 
-/* Defined in crt0.S: unwind to the arm64_enter_el0 caller with x0 = the
- * payload's exit code; never returns. */
-extern void arm64_resume_from_el0(uint64_t exit_code) __attribute__((noreturn));
-
 uint64_t rt_arm64_handle_user_svc(uint64_t id, uint64_t a0, uint64_t a1,
                                   uint64_t a2, uint64_t a3, uint64_t a4,
                                   uint64_t elr, uint64_t esr)
@@ -7370,12 +7359,6 @@ uint64_t rt_arm64_handle_user_svc(uint64_t id, uint64_t a0, uint64_t a1,
     (void)esr;
     if (id == 0) {
         arm64_revoke_fat32_sector(arm64_recorded_user_root);
-        if (arm64_resume_ctx[12]) {
-            /* Payload ring-3 handoff: resume the kernel frame recorded by
-             * arm64_enter_el0 instead of ending the whole boot. */
-            serial_puts("[arm64-user] svc exit; resume kernel\r\n");
-            arm64_resume_from_el0(a0);
-        }
         serial_puts("[arm-fs-exec] user-svc-exit:ok code=");
         serial_put_dec((int64_t)a0);
         serial_puts("\r\n");
@@ -7452,13 +7435,11 @@ RuntimeValue rt_arm64_enter_recorded_user_live_for_pid(RuntimeValue pid_val)
  * so this validates the ELF straight out of that region, copies each PT_LOAD
  * page into freshly allocated physical frames (per-page permission union, BSS
  * zero-fill), maps an 8 MiB user stack carrying the SysV argc/argv/envp/auxv
- * frame, and erets into EL0 via arm64_enter_el0 (crt0.S), which records the
- * kernel resume frame so the payload's exit(0) SVC returns here with its exit
+ * frame, and erets into EL0 via arm64_enter_user_virtual (crt0.S), which keeps
+ * the kernel state on its stack so the payload's exit(0) SVC returns here with its exit
  * code. This deliberately bypasses the fail-closed authenticated spawn seam
  * (fs_exec_prepare_spawn -> -13) for the bring-up lane only; production
  * execution must go through fs_exec_adopt_authenticated_v1. */
-extern uint64_t arm64_enter_el0(uint64_t root, uint64_t entry, uint64_t user_sp);
-
 static uint16_t arm64_payload_u16(const uint8_t *p, uint64_t off)
 {
     return (uint16_t)(p[off] | ((uint16_t)p[off + 1ULL] << 8));
@@ -7663,12 +7644,9 @@ RuntimeValue rt_arm_payload_elf64_ring3_enter(RuntimeValue size_val, RuntimeValu
         serial_puts("[payload] FAIL handoff preflight\r\n");
         return -5;
     }
-    /* Program the translation regime for the user AS (same values the probe
-     * path installs) before the eret in arm64_enter_el0. */
-    __asm__ volatile("msr mair_el1, %0\n\tmsr tcr_el1, %1\n\tdsb sy\n\tisb"
-        : : "r"(ARM64_MAIR_VALUE), "r"(ARM64_TCR_VALUE) : "memory");
     serial_puts("[payload] eret to EL0\r\n");
-    uint64_t code = arm64_enter_el0(root, entry, user_sp);
+    uint64_t code = arm64_enter_user_virtual(root, entry, user_sp,
+        ARM64_MAIR_VALUE, ARM64_TCR_VALUE);
     serial_puts("[payload] payload exited code=");
     serial_put_dec((int64_t)code);
     serial_puts("\r\n");
@@ -8128,7 +8106,7 @@ RuntimeValue rt_typed_bytes_u8_push(RuntimeValue array, RuntimeValue value)
 
 RuntimeValue rt_typed_words_u32_push(RuntimeValue array, RuntimeValue value)
 {
-    return rt_array_push(array, (RuntimeValue)(uint64_t)(uint32_t)value);
+    return rt_array_push(array, ENCODE_INT((uint32_t)value));
 }
 
 RuntimeValue rt_simd_str_equal(RuntimeValue a, RuntimeValue b) { return rt_native_eq(a, b); }
@@ -8286,7 +8264,13 @@ RuntimeValue rt_dma_alloc(RuntimeValue size, RuntimeValue dir_raw)
     return p ? (RuntimeValue)(uintptr_t)p : 0;
 }
 
-RuntimeValue rt_dma_cache_line_size(void) { return 64; }
+RuntimeValue rt_dma_cache_line_size(void)
+{
+    /* CTR_EL0.DminLine: log2 of the smallest data cache line, in words. */
+    uint64_t ctr;
+    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+    return (RuntimeValue)(4ULL << ((ctr >> 16) & 15));
+}
 void rt_dma_free(RuntimeValue p) { (void)p; }
 RuntimeValue rt_dma_phys_of(RuntimeValue p) { return p; }
 void rt_dma_sync_for_cpu(RuntimeValue a, RuntimeValue b) { (void)a; (void)b; }
@@ -8577,7 +8561,7 @@ RuntimeValue rt_string_byte_at(RuntimeValue string, RuntimeValue index)
         len = s->len;
     } else {
         data = (const uint8_t *)(uintptr_t)string;
-        if (!data) return 0;
+        if (!_arm64_is_mapped_cstr_ptr((uintptr_t)data)) return 0;
         len = strlen((const char *)data);
     }
     if ((uint64_t)index >= len) return 0;
@@ -9227,9 +9211,7 @@ int64_t __simple_intrinsic_bounds_check(int64_t index, int64_t len)
 
 int64_t __simple_rt_string_byte_at(int64_t str, int64_t index)
 {
-    RuntimeString *s = _arm64_as_str(str);
-    if (!s || index < 0 || (uint64_t)index >= (uint64_t)s->len) return 0;
-    return (int64_t)(uint8_t)s->data[index];
+    return rt_string_byte_at(str, index); /* tagged or raw C string */
 }
 
 int64_t __simple_rt_string_char_code_at(int64_t str, int64_t index)
@@ -9428,7 +9410,7 @@ int64_t rt_u32s_from_raw(int64_t addr, int64_t count)
     RuntimeArray *a = _arm64_array_alloc((size_t)count);
     if (!a || (uint64_t)a->cap < (uint64_t)count) return (int64_t)rt_array_new((RuntimeValue)1);
     const uint32_t *src = (const uint32_t *)(uintptr_t)addr;
-    for (int64_t i = 0; i < count; i++) a->items[i] = (RuntimeValue)(uint64_t)src[i];
+    for (int64_t i = 0; i < count; i++) a->items[i] = ENCODE_INT(src[i]);
     a->len = (uint32_t)count;
     return (int64_t)ENCODE_PTR(a);
 }
@@ -9453,6 +9435,89 @@ int64_t rt_object_unscoped(int64_t value)
     return IS_HEAP(value) && (uint64_t)value >= 4096 ? 1 : 0;
 }
 int64_t rt_object_release_ok(int64_t token) { return token == 1; }
+
+/* Twins of the runtime_native.c functions of the same names. Pinned literals
+ * and container-held strings have no owner entry, so they answer 0 and are
+ * never released. */
+int64_t rt_string_unscoped(int64_t value) { return arm_string_find(value) ? 1 : 0; }
+int64_t rt_string_release_fresh(int64_t value, int64_t unscoped)
+{
+    return unscoped == 1 ? rt_string_free(value) : 0;
+}
+
+int64_t rt_string_slice_fresh(int64_t value, int64_t start, int64_t end, int64_t step)
+{
+    const char *p = (const char *)0;
+    uint64_t size = 0;
+    if (!_rt_str_view(value, &p, &size)) return NIL_VALUE;
+    int64_t len = (int64_t)size;
+    int64_t finish = end < 0 ? 0 : (end > len ? len : end);
+    int64_t begin = start < 0 ? 0 : (start > finish ? finish : start);
+    if (step != 1) begin = finish;
+    return rt_string_new((RuntimeValue)(uintptr_t)(p + begin), finish - begin);
+}
+
+/* Weak: text_runtime_shims.spl owns this symbol when an entry imports it. */
+__attribute__((weak)) int64_t rt_text_is_ascii(int64_t value)
+{
+    const char *p = (const char *)0;
+    uint64_t len = 0;
+    if (!_rt_str_view(value, &p, &len)) return 0;
+    for (uint64_t i = 0; i < len; i++)
+        if ((uint8_t)p[i] > 0x7f) return 0;
+    return 1;
+}
+
+/* Little-endian read; a negative index counts from the end, and any byte
+ * outside the array makes the whole read 0. */
+static uint64_t arm_bytes_le(int64_t value, int64_t idx, int64_t count)
+{
+    RuntimeArray *a = _arm64_as_arr(value);
+    if (a && idx < 0) idx += (int64_t)a->len;
+    if (!a || idx < 0 || (uint64_t)a->len < (uint64_t)count ||
+        (uint64_t)idx > (uint64_t)a->len - (uint64_t)count) return 0;
+    uint64_t out = 0;
+    for (int64_t i = 0; i < count; i++)
+        out |= ((uint64_t)_arm64_unbox_i64(a->items[idx + i]) & 0xff) << (8 * i);
+    return out;
+}
+int64_t rt_typed_bytes_u8_unchecked(int64_t a, int64_t idx) { return (int64_t)arm_bytes_le(a, idx, 1); }
+int64_t rt_typed_bytes_u32_le_at(int64_t a, int64_t idx) { return (int64_t)arm_bytes_le(a, idx, 4); }
+int64_t rt_typed_bytes_u64_le_unchecked(int64_t a, int64_t idx) { return (int64_t)arm_bytes_le(a, idx, 8); }
+
+/* Lead-byte walk, not validation: malformed input still yields a count. */
+int64_t rt_utf8_count_codepoints(int64_t value)
+{
+    RuntimeArray *a = _arm64_as_arr(value);
+    if (!a) return 0;
+    int64_t count = 0;
+    for (uint64_t i = 0; i < a->len; count++) {
+        uint64_t b = arm_bytes_le(value, (int64_t)i, 1);
+        i += b < 0xc0 || b >= 0xf8 ? 1 : b < 0xe0 ? 2 : b < 0xf0 ? 3 : 4;
+    }
+    return count;
+}
+
+/* -1 when valid, else the offset of the first invalid or truncated sequence.
+ * A non-array answers 0, as in runtime_native.c. */
+int64_t rt_utf8_find_invalid(int64_t value)
+{
+    RuntimeArray *a = _arm64_as_arr(value);
+    if (!a) return 0;
+    for (uint64_t i = 0; i < a->len;) {
+        uint64_t b = arm_bytes_le(value, (int64_t)i, 1);
+        uint64_t width = b < 0x80 ? 1 : b < 0xc2 ? 0 : b < 0xe0 ? 2 : b < 0xf0 ? 3 : b < 0xf5 ? 4 : 0;
+        if (width == 0 || i + width > a->len) return (int64_t)i;
+        for (uint64_t k = 1; k < width; k++) {
+            uint64_t c = arm_bytes_le(value, (int64_t)(i + k), 1);
+            uint64_t low = k > 1 ? 0x80 : b == 0xe0 ? 0xa0 : b == 0xf0 ? 0x90 : 0x80;
+            uint64_t high = k > 1 ? 0xbf : b == 0xed ? 0x9f : b == 0xf4 ? 0x8f : 0xbf;
+            if (c < low || c > high) return (int64_t)i;
+        }
+        i += width;
+    }
+    return -1;
+}
 void rt_sleep_nanos(int64_t ns) { (void)ns; __asm__ volatile("yield" ::: "memory"); }
 int64_t rt_time_now_micros(void)
 {
@@ -9550,7 +9615,7 @@ int64_t rt_engine2d_simd_fill_span_u32(int64_t dst, int64_t offset, int64_t coun
     if (!da || !_arm64_arr_has_items(da) || offset < 0 || count <= 0 || (uint64_t)offset >= (uint64_t)da->len) return dst;
     uint64_t avail = (uint64_t)da->len - (uint64_t)offset;
     uint64_t n = (uint64_t)count < avail ? (uint64_t)count : avail;
-    RuntimeValue tv = (RuntimeValue)(uint64_t)(uint32_t)color;
+    RuntimeValue tv = ENCODE_INT((uint32_t)color);
     for (uint64_t i = 0; i < n; i++) da->items[(uint64_t)offset + i] = tv;
     g_arm64_neon_simd_hits++;
     return dst;
@@ -9560,7 +9625,7 @@ int64_t rt_engine2d_simd_fill_row_u32(int64_t count, int64_t color)
 {
     if (count < 0) count = 0;
     g_arm64_neon_simd_hits++;
-    return (int64_t)rt_array_repeat((RuntimeValue)(uint64_t)(uint32_t)color, (RuntimeValue)count);
+    return (int64_t)rt_array_repeat(ENCODE_INT((uint32_t)color), (RuntimeValue)count);
 }
 
 int64_t rt_engine2d_simd_copy_row_u32(int64_t src)
@@ -9589,7 +9654,7 @@ int64_t rt_engine2d_simd_blend_span_u32(int64_t dst, int64_t dst_off, int64_t sr
     for (uint64_t i = 0; i < n; i++) {
         uint32_t dp = _arm64_unbox_pixel(da->items[(uint64_t)dst_off + i]);
         uint32_t sp = _arm64_unbox_pixel(sa->items[(uint64_t)src_off + i]);
-        da->items[(uint64_t)dst_off + i] = (RuntimeValue)(uint64_t)_arm64_blend_argb_u32(dp, sp);
+        da->items[(uint64_t)dst_off + i] = ENCODE_INT(_arm64_blend_argb_u32(dp, sp));
     }
     g_arm64_neon_simd_hits++;
     return dst;
@@ -9616,8 +9681,10 @@ int64_t rt_engine2d_simd_blend_const_span_u32(int64_t dst, int64_t offset, int64
     if (a == 255u) return rt_engine2d_simd_fill_span_u32(dst, offset, (int64_t)n, const_color);
     for (uint64_t i = 0; i < n; i++) {
         uint32_t dp = _arm64_unbox_pixel(da->items[(uint64_t)offset + i]);
-        da->items[(uint64_t)offset + i] = (RuntimeValue)(uint64_t)_arm64_blend_argb_u32(dp, sp);
+        da->items[(uint64_t)offset + i] = ENCODE_INT(_arm64_blend_argb_u32(dp, sp));
     }
     g_arm64_neon_simd_hits++;
     return dst;
 }
+
+#pragma clang attribute pop

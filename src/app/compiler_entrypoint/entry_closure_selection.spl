@@ -8,6 +8,10 @@ use compiler.driver.driver_build.native_entry_closure_receipt.{
     native_entry_closure_publish_records_v1,
     native_entry_closure_open_records_v1}
 use compiler.driver.driver_build.native_entry_closure_owner.{native_entry_closure_admit_v1}
+use compiler.driver.scv.compile_source_inventory.{
+    compile_source_inventory_snapshot_cache_root_v1,
+    compile_source_inventory_generation_pin_acquire_v1,
+    compile_source_inventory_generation_pin_release_v1}
 
 # Preparation authenticates the source inventory and constructs the selection.
 # Publication must still call native_entry_closure_admit_v1 afterwards. Keeping
@@ -75,9 +79,24 @@ pub fn compiler_entry_closure_select_v1(root: text,
 pub fn compiler_entry_closure_publish_v1(root: text,
         authority: CompilerSourceAuthorityV1, binding: NativeEntryClosureBindingV1,
         paths: [text], receipt_path: text) -> Result<text, text>:
+    val inv_cache_root = compile_source_inventory_snapshot_cache_root_v1(
+        root, authority.snapshot.snapshot_root, authority.snapshot.revision_id)
+    val inv_pinned = if inv_cache_root != "":
+        compile_source_inventory_generation_pin_acquire_v1(
+            inv_cache_root, authority.source_inventory_digest)
+    else:
+        false
     val admitted = compiler_entry_closure_select_v1(root, authority, binding, paths)
-    if admitted.is_err(): return Err(admitted.unwrap_err())
-    native_entry_closure_publish_records_v1(receipt_path, admitted.unwrap())
+    if admitted.is_err():
+        if inv_pinned:
+            val _unpinned = compile_source_inventory_generation_pin_release_v1(
+                inv_cache_root, authority.source_inventory_digest)
+        return Err(admitted.unwrap_err())
+    val published = native_entry_closure_publish_records_v1(receipt_path, admitted.unwrap())
+    if published.is_err() and inv_pinned:
+        val _unpinned = compile_source_inventory_generation_pin_release_v1(
+            inv_cache_root, authority.source_inventory_digest)
+    published
 
 pub fn compiler_entry_closure_open_v1(root: text,
         authority: CompilerSourceAuthorityV1, binding: NativeEntryClosureBindingV1,

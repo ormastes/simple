@@ -15,6 +15,7 @@
 #include <windows.h>
 #define SLEEP_MS(ms) Sleep(ms)
 #else
+#include <pthread.h>
 #include <unistd.h>
 #define SLEEP_MS(ms) usleep((ms) * 1000)
 #endif
@@ -44,12 +45,12 @@ static int64_t record_entry(int64_t env, int64_t data) {
     return 42;
 }
 
-static volatile int64_t g_slow_finished = 0;
+static int64_t g_slow_finished = 0; /* atomic: polled while the worker runs */
 
 /* Direct-function worker that outlives the handle freed before it ends. */
 static int64_t slow_entry(int64_t data) {
     SLEEP_MS(50);
-    g_slow_finished = data;
+    __atomic_store_n(&g_slow_finished, data, __ATOMIC_RELEASE);
     return data;
 }
 
@@ -89,6 +90,77 @@ static int map_fixed_page(uintptr_t addr) {
 }
 static void unmap_page(uintptr_t addr) { munmap((void*)addr, 4096); }
 #endif
+
+/* rt_thread_is_done == 1 must also make the worker's plain writes visible,
+ * without a join (isolated_thread_done_flag_data_race_2026-12-22). A lost
+ * ordering shows as a stale value on a weak machine and always under TSan. */
+static int64_t g_published[8]; /* deliberately not atomic */
+static int64_t publish_entry(int64_t data) {
+    for (int i = 0; i < 8; i++) g_published[i] = data + i;
+    return data;
+}
+static void done_publishes_worker_writes(void) {
+    static int64_t rec[2];
+    rec[0] = (int64_t)(intptr_t)&publish_entry;
+    rec[1] = DIRECT_MARKER;
+    for (int64_t round = 1; round <= 64; round++) {
+        int64_t h = rt_thread_spawn_isolated_kind(KIND_ADDRESS, (int64_t)(intptr_t)rec, round * 100);
+        assert(h != 0);
+        while (rt_thread_is_done(h) == 0) { }
+        for (int i = 0; i < 8; i++) assert(g_published[i] == round * 100 + i);
+        rt_thread_free(h);
+    }
+}
+
+/* Concurrent joins of one handle: one waits and gets the result, the others
+ * get nil. All joiners are gone before the handle is freed. */
+#define JOINERS 4
+typedef struct { int64_t handle; int64_t got; } Joiner;
+#ifdef _WIN32
+static DWORD WINAPI joiner_main(LPVOID raw) { Joiner* j = (Joiner*)raw; j->got = rt_thread_join(j->handle); return 0; }
+#else
+static void* joiner_main(void* raw) { Joiner* j = (Joiner*)raw; j->got = rt_thread_join(j->handle); return NULL; }
+#endif
+static int64_t nap_entry(int64_t data) { SLEEP_MS(2); return data; }
+static void concurrent_joins_have_one_winner(void) {
+    static int64_t rec[2];
+    rec[0] = (int64_t)(intptr_t)&nap_entry;
+    rec[1] = DIRECT_MARKER;
+    for (int round = 0; round < 32; round++) {
+        Joiner j[JOINERS];
+        int64_t h = rt_thread_spawn_isolated_kind(KIND_ADDRESS, (int64_t)(intptr_t)rec, 4242);
+        assert(h != 0);
+#ifdef _WIN32
+        HANDLE t[JOINERS];
+#else
+        pthread_t t[JOINERS];
+#endif
+        for (int i = 0; i < JOINERS; i++) {
+            j[i] = (Joiner){ h, -1 };
+#ifdef _WIN32
+            t[i] = CreateThread(NULL, 0, joiner_main, &j[i], 0, NULL);
+            assert(t[i] != NULL);
+#else
+            const int rc = pthread_create(&t[i], NULL, joiner_main, &j[i]);
+            assert(rc == 0);
+#endif
+        }
+        int winners = 0;
+        for (int i = 0; i < JOINERS; i++) {
+#ifdef _WIN32
+            WaitForSingleObject(t[i], INFINITE);
+            CloseHandle(t[i]);
+#else
+            pthread_join(t[i], NULL);
+#endif
+            assert(j[i].got == 4242 || j[i].got == NIL);
+            winners += j[i].got == 4242;
+        }
+        assert(winners == 1);
+        assert(rt_thread_id(h) != 0); /* the id survives the join */
+        rt_thread_free(h);
+    }
+}
 
 int main(void) {
     static int64_t record[2];
@@ -151,9 +223,12 @@ int main(void) {
     assert(h5 != 0);
     rt_thread_free(h5);
     assert(rt_thread_join(h5) == 0);
-    for (int i = 0; i < 2000 && g_slow_finished == 0; i++) SLEEP_MS(1);
-    assert(g_slow_finished == (9 << 3));
+    for (int i = 0; i < 2000 && __atomic_load_n(&g_slow_finished, __ATOMIC_ACQUIRE) == 0; i++) SLEEP_MS(1);
+    assert(__atomic_load_n(&g_slow_finished, __ATOMIC_ACQUIRE) == (9 << 3));
     SLEEP_MS(20);
+
+    done_publishes_worker_writes();
+    concurrent_joins_have_one_winner();
 
     /* Explicit worker-closure kind (isolated_thread_raw_worker_argument_
      * heuristic_flake_2026-08-12): the spawner's kind decides, never the

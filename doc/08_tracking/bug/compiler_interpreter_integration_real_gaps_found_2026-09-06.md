@@ -207,3 +207,12 @@ Disposition stands: LIVE (partial closure only).
   - `test/01_unit/compiler/95.interp/interpreter/circular_value_import_detection_spec.spl`: 2/3 (`1 failed` when `SIMPLE_BINARY=$SEED` spawns default JIT mode; direct `SIMPLE_EXECUTION_MODE=interpret` exits 1 with circular import error, while `STAGE2 run` exits 0 printing `1`).
   - `test/02_integration/compiler/compiler_interpreter_integration_spec.spl`: 25/31 (`6 failed` on `SEED`: UFCS free functions, type mismatch, export visibility, circular dependencies, cache eviction, stack overflow).
 - Status stays `verification_pending`.
+
+## 2026-12-22 lane-vp-3 (`verification_pending`, `linux_aarch64`)
+
+- Re-verified at `205bda09dc5ef79bfad6f29845e0e35584c1748b` on `bin/local/simple` (`380c1296513a66266a61d2ea6f57e28aea4a4a12`, SHA-256 `8fa24ec3f70f7103e1b59f238edf6d55e88568f2faa5bcbda5d64ee35d58eb11`):
+  - `division_by_zero_span_diagnostic_spec.spl`: 2/2 PASS (`--mode=interpreter`).
+  - `core_interp_div_zero_span_and_circular_val_spec.spl`: 8/8 PASS (`--mode=interpreter`).
+  - `underscore_private_fn_import_visibility_spec.spl`: 1/2 FAIL (child `simple run` defaults to JIT).
+  - `circular_value_import_detection_spec.spl`: 2/3 FAIL (child `simple run` defaults to JIT).
+- Kept `verification_pending` honestly pending JIT `run` visibility/circular-val parity and deployed pure-Simple Stage-2/3/4 `bin/simple` verification (`doc/08_tracking/evidence/lane_vp3_jit_interp_runtime_closures_2026-12-22.md`).

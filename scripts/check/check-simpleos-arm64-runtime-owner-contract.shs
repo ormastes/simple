@@ -19,10 +19,12 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/simpleos-arm64-runtime-owner.XXXXXX")
 trap 'rm -rf "$work"' EXIT HUP INT TERM
 
 if [ "$mode" = "--string-lifetime" ]; then
+    # Production compiles this owner with the vectorizer on.
+    clang --target=aarch64-none-elf -ffreestanding -fno-builtin -O2 -c "$value_source" -o "$work/value.o"
     clang --target=aarch64-none-elf -fuse-ld=lld -O2 -ffunction-sections -fdata-sections \
         -ffreestanding -fno-builtin -nostdlib -fno-vectorize -fno-slp-vectorize \
         -Wl,--gc-sections,-Ttext=0x40200000,-e,probe_start \
-        "$root/test/fixtures/os/arm64_string_lifetime.c" "$source_file" -o "$work/strings.elf"
+        "$root/test/fixtures/os/arm64_string_lifetime.c" "$source_file" "$work/value.o" -o "$work/strings.elf"
     timeout "${BOOT_TIMEOUT:-15}" "${QEMU_SYSTEM_AARCH64:-qemu-system-aarch64}" \
         -machine virt -cpu cortex-a57 -m 1G -nographic -monitor none -nodefaults \
         -serial stdio -device loader,file="$work/strings.elf",cpu-num=0 </dev/null >"$work/serial.log" || {
@@ -30,7 +32,7 @@ if [ "$mode" = "--string-lifetime" ]; then
         exit 1
     }
     cat "$work/serial.log"
-    for check in "SHORT REUSE" "LARGE REUSE" LITERAL RETAIN "INVALID FREE" ALIASES FILLS "OBJECT TOKENS"; do
+    for check in "SHORT REUSE" "LARGE REUSE" LITERAL RETAIN "INVALID FREE" ALIASES FILLS "OBJECT TOKENS" INTEGER "FRESH SLICES" "TYPED BYTES" UTF8 "BYTE AT" "TYPED WORDS" "ARRAY EQUALITY"; do
         grep -Fxq "ARM64 STRING $check OK" "$work/serial.log"
     done
     exit 0
@@ -48,7 +50,8 @@ clang --target=aarch64-none-elf -ffreestanding -c \
 llvm-nm --defined-only "$work/value.o" > "$work/value-symbols.txt"
 
 for symbol in rt_array_fill_span rt_string_free rt_rc_retain rt_copy_user_byte spl_mutex_lock spl_mutex_unlock \
-    rt_read_cr3_raw rt_write_cr3_raw rt_object_unscoped rt_object_release_ok; do
+    rt_read_cr3_raw rt_write_cr3_raw rt_object_unscoped rt_object_release_ok \
+    rt_string_unscoped rt_string_release_fresh rt_string_slice_fresh; do
     awk -v expected="$symbol" '$NF == expected && $(NF - 1) ~ /^[Tt]$/ { found=1 } END { exit !found }' \
         "$work/symbols.txt" || {
         echo "FAIL arm64 runtime owner is not a function: $symbol" >&2

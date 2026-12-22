@@ -638,6 +638,16 @@ enum NativeCallable {
     },
 }
 
+impl NativeCallable {
+    fn raw_worker_args(&self) -> bool {
+        match self {
+            Self::ClosureRecord { raw_worker_args, .. } | Self::DirectFunction { raw_worker_args, .. } => {
+                *raw_worker_args
+            }
+        }
+    }
+}
+
 // Explicit worker-closure ABI kind, chosen by the SPAWNER from the static type
 // of what it passes (doc/08_tracking/bug/
 // isolated_thread_raw_worker_argument_heuristic_flake_2026-08-12.md). The
@@ -677,12 +687,16 @@ fn native_worker_closure_word(kind: i64, word: u64) -> Option<(u64, bool)> {
     Some(decoded)
 }
 
-fn native_worker_arg(value: RuntimeValue, raw_worker_args: bool) -> RuntimeValue {
-    if raw_worker_args && value.is_int() {
-        RuntimeValue(value.as_int() as u64)
-    } else {
-        value
+/// The word a worker receives for one boxed argument, or None when the value
+/// cannot cross threads. A raw i64 worker needs both integer forms undone: the
+/// immediate `v << 3` and the heap box of a wide |v|. Runs on the SPAWNER
+/// thread: the box may belong to the spawner's transient scope. Twin:
+/// runtime_thread.c rt_native_worker_arg.
+fn native_worker_arg(value: RuntimeValue, raw_worker_args: bool) -> Option<RuntimeValue> {
+    if raw_worker_args && (value.is_int() || value.as_heap_i64().is_some()) {
+        return Some(RuntimeValue(value.as_int() as u64));
     }
+    value.clone_for_isolated_thread()
 }
 
 // True only when `addr` lies inside an executable PT_LOAD segment of a loaded
@@ -858,6 +872,18 @@ fn native_words_readable(_addr: usize, _words: usize) -> Option<bool> {
 // payload itself (code-segment test + the record's marker word). A record that
 // is provably not readable is rejected, never dereferenced.
 unsafe fn native_callable(kind: i64, closure_arg: u64) -> Option<NativeCallable> {
+    // A natively compiled non-capturing fn value is its BARE entry address, with
+    // raw i64 args; tag-decoding it would jump to entry >> 3 or entry - 1. A
+    // registered closure (below) is never inside an executable segment. Twin:
+    // runtime_thread.c spl_worker_callable.
+    if let (RT_WORKER_CLOSURE_VALUE, Ok(entry)) = (kind, usize::try_from(closure_arg)) {
+        if native_address_is_code(entry) {
+            return Some(NativeCallable::DirectFunction {
+                entry,
+                raw_worker_args: true,
+            });
+        }
+    }
     let (payload, raw_worker_args) = native_worker_closure_word(kind, closure_arg)?;
 
     // Runtime-facing closure convention (seed codegen, 2026-08-21): a JIT
@@ -951,7 +977,7 @@ fn spawn_isolated_kind(kind: i64, closure_ptr: u64, data: RuntimeValue) -> u64 {
         return 0;
     };
 
-    let Some(copied_data) = data.clone_for_isolated_thread() else {
+    let Some(copied_data) = native_worker_arg(data, callable.raw_worker_args()) else {
         return 0;
     };
     let thread_id = NEXT_THREAD_ID.fetch_add(1, Ordering::SeqCst);
@@ -960,20 +986,16 @@ fn spawn_isolated_kind(kind: i64, closure_ptr: u64, data: RuntimeValue) -> u64 {
     let handle = thread::Builder::new()
         .name(format!("simple-isolated-{}", thread_id))
         .spawn(move || match callable {
-            NativeCallable::ClosureRecord {
-                entry,
-                closure_ptr,
-                raw_worker_args,
-            } => {
+            NativeCallable::ClosureRecord { entry, closure_ptr, .. } => {
                 let func: extern "C" fn(u64, RuntimeValue) -> RuntimeValue = unsafe { std::mem::transmute(entry) };
-                func(closure_ptr, native_worker_arg(copied_data, raw_worker_args))
+                func(closure_ptr, copied_data)
             }
-            NativeCallable::DirectFunction { entry, raw_worker_args } => {
+            NativeCallable::DirectFunction { entry, .. } => {
                 // A direct-function entry takes no hidden environment
                 // argument (codegen calls it with arg_vals[1..]); C twin:
                 // runtime_thread.c rt_isolated_wrapper entry(data).
                 let func: extern "C" fn(RuntimeValue) -> RuntimeValue = unsafe { std::mem::transmute(entry) };
-                func(native_worker_arg(copied_data, raw_worker_args))
+                func(copied_data)
             }
         })
         .expect("Failed to spawn isolated thread");
@@ -1015,10 +1037,10 @@ fn spawn_isolated_with_args_kind(kind: i64, closure_ptr: u64, data1: RuntimeValu
         return 0;
     };
 
-    let Some(copied_data1) = data1.clone_for_isolated_thread() else {
+    let Some(copied_data1) = native_worker_arg(data1, callable.raw_worker_args()) else {
         return 0;
     };
-    let Some(copied_data2) = data2.clone_for_isolated_thread() else {
+    let Some(copied_data2) = native_worker_arg(data2, callable.raw_worker_args()) else {
         return 0;
     };
     let thread_id = NEXT_THREAD_ID.fetch_add(1, Ordering::SeqCst);
@@ -1027,27 +1049,16 @@ fn spawn_isolated_with_args_kind(kind: i64, closure_ptr: u64, data1: RuntimeValu
     let handle = thread::Builder::new()
         .name(format!("simple-isolated-{}", thread_id))
         .spawn(move || match callable {
-            NativeCallable::ClosureRecord {
-                entry,
-                closure_ptr,
-                raw_worker_args,
-            } => {
+            NativeCallable::ClosureRecord { entry, closure_ptr, .. } => {
                 let func: extern "C" fn(u64, RuntimeValue, RuntimeValue) -> RuntimeValue =
                     unsafe { std::mem::transmute(entry) };
-                func(
-                    closure_ptr,
-                    native_worker_arg(copied_data1, raw_worker_args),
-                    native_worker_arg(copied_data2, raw_worker_args),
-                )
+                func(closure_ptr, copied_data1, copied_data2)
             }
-            NativeCallable::DirectFunction { entry, raw_worker_args } => {
+            NativeCallable::DirectFunction { entry, .. } => {
                 // No hidden environment argument; C twin: entry(data1, data2).
                 let func: extern "C" fn(RuntimeValue, RuntimeValue) -> RuntimeValue =
                     unsafe { std::mem::transmute(entry) };
-                func(
-                    native_worker_arg(copied_data1, raw_worker_args),
-                    native_worker_arg(copied_data2, raw_worker_args),
-                )
+                func(copied_data1, copied_data2)
             }
         })
         .expect("Failed to spawn isolated thread");
@@ -1252,7 +1263,7 @@ pub extern "C" fn rt_thread_spawn_limited(
         return 0;
     };
 
-    let Some(copied_data) = data.clone_for_isolated_thread() else {
+    let Some(copied_data) = native_worker_arg(data, callable.raw_worker_args()) else {
         return 0;
     };
     let thread_id = NEXT_THREAD_ID.fetch_add(1, Ordering::SeqCst);
@@ -1293,20 +1304,16 @@ pub extern "C" fn rt_thread_spawn_limited(
             }
 
             match callable {
-                NativeCallable::ClosureRecord {
-                    entry,
-                    closure_ptr,
-                    raw_worker_args,
-                } => {
+                NativeCallable::ClosureRecord { entry, closure_ptr, .. } => {
                     let func: extern "C" fn(u64, RuntimeValue) -> RuntimeValue = unsafe { std::mem::transmute(entry) };
-                    func(closure_ptr, native_worker_arg(copied_data, raw_worker_args))
+                    func(closure_ptr, copied_data)
                 }
-                NativeCallable::DirectFunction { entry, raw_worker_args } => {
+                NativeCallable::DirectFunction { entry, .. } => {
                     // A direct-function entry takes no hidden environment
                     // argument (codegen calls it with arg_vals[1..]); C twin:
                     // runtime_thread.c rt_isolated_wrapper entry(data).
                     let func: extern "C" fn(RuntimeValue) -> RuntimeValue = unsafe { std::mem::transmute(entry) };
-                    func(native_worker_arg(copied_data, raw_worker_args))
+                    func(copied_data)
                 }
             }
         })
@@ -1345,10 +1352,10 @@ pub extern "C" fn rt_thread_spawn_limited_with_args(
         return 0;
     };
 
-    let Some(copied_data1) = data1.clone_for_isolated_thread() else {
+    let Some(copied_data1) = native_worker_arg(data1, callable.raw_worker_args()) else {
         return 0;
     };
-    let Some(copied_data2) = data2.clone_for_isolated_thread() else {
+    let Some(copied_data2) = native_worker_arg(data2, callable.raw_worker_args()) else {
         return 0;
     };
     let thread_id = NEXT_THREAD_ID.fetch_add(1, Ordering::SeqCst);
@@ -1388,27 +1395,16 @@ pub extern "C" fn rt_thread_spawn_limited_with_args(
             }
 
             match callable {
-                NativeCallable::ClosureRecord {
-                    entry,
-                    closure_ptr,
-                    raw_worker_args,
-                } => {
+                NativeCallable::ClosureRecord { entry, closure_ptr, .. } => {
                     let func: extern "C" fn(u64, RuntimeValue, RuntimeValue) -> RuntimeValue =
                         unsafe { std::mem::transmute(entry) };
-                    func(
-                        closure_ptr,
-                        native_worker_arg(copied_data1, raw_worker_args),
-                        native_worker_arg(copied_data2, raw_worker_args),
-                    )
+                    func(closure_ptr, copied_data1, copied_data2)
                 }
-                NativeCallable::DirectFunction { entry, raw_worker_args } => {
+                NativeCallable::DirectFunction { entry, .. } => {
                     // No hidden environment argument; C twin: entry(data1, data2).
                     let func: extern "C" fn(RuntimeValue, RuntimeValue) -> RuntimeValue =
                         unsafe { std::mem::transmute(entry) };
-                    func(
-                        native_worker_arg(copied_data1, raw_worker_args),
-                        native_worker_arg(copied_data2, raw_worker_args),
-                    )
+                    func(copied_data1, copied_data2)
                 }
             }
         })

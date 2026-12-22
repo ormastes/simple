@@ -1,0 +1,114 @@
+#!/bin/sh
+# Build the native client and origin, replay adaptive HLS over loopback, and
+# compare the origin's own request log with the expected order.
+# SIMPLE_BIN  compiler to use (default bin/simple)
+# CC          clang (default clang)
+# OUT_DIR     keep binaries, logs and requests here instead of a temporary directory
+set -eu
+compiler=${SIMPLE_BIN:-bin/simple}
+cc=${CC:-clang}
+origin_pid=
+if [ -n "${OUT_DIR:-}" ]; then
+    out=$OUT_DIR
+    temporary=
+    mkdir -p "$out"
+else
+    out=$(mktemp -d)
+    temporary=$out
+fi
+cleanup() {
+    if [ -n "$origin_pid" ]; then
+        kill "$origin_pid" 2>/dev/null || :
+        wait "$origin_pid" 2>/dev/null || :
+    fi
+    if [ -n "$temporary" ]; then rm -rf "$temporary"; fi
+}
+trap cleanup EXIT
+trap 'exit 1' INT TERM
+
+"$cc" -O2 -fPIC -ffunction-sections -fdata-sections -DSIMPLE_CORE_HAS_OPENSSL=1 \
+    -c src/runtime/runtime_https_openssl_core.c -o "$out/tls.o"
+ssl=$("$cc" -print-file-name=libssl.so.3)
+crypto=$("$cc" -print-file-name=libcrypto.so.3)
+
+build() {
+    SIMPLE_LINK_OBJECTS="$out/tls.o:$ssl:$crypto" SIMPLE_NO_STUB_FALLBACK=1 SIMPLE_MCDC_MODE=off \
+        "$compiler" native-build --source "$1" --source src/lib --entry-closure \
+            --entry "$1/main.spl" --output "$out/$2" >"$out/$2.build.log" 2>&1 || {
+        echo "native build of $1 failed" >&2
+        tail -n 20 "$out/$2.build.log" >&2
+        exit 1
+    }
+}
+build test/fixtures/media/static_origin origin
+build test/fixtures/media/hls/native_adaptive client
+
+# playlist FILE TIER TARGET DURATION...
+playlist() {
+    file=$1 tier=$2
+    printf '#EXTM3U\n#EXT-X-TARGETDURATION:%s\n' "$3" >"$file"
+    shift 3
+    n=0
+    for duration in "$@"; do
+        printf '#EXTINF:%s,\n%s%s.ts\n' "$duration" "$tier" "$n" >>"$file"
+        n=$((n + 1))
+    done
+    printf '#EXT-X-ENDLIST\n' >>"$file"
+}
+rm -rf "$out/www"
+for tree in held steady slow shifted stretched; do
+    www=$out/www/$tree
+    mkdir -p "$www"
+    printf '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=4000,CODECS="avc1"\nlow.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=32000,CODECS="avc1"\nhigh.m3u8\n' >"$www/master.m3u8"
+    # Independently encoded H.264, one frame per TS. Low is 32x32 Y=64, high is 64x32 Y=160.
+    for i in 0 1 2; do
+        cp test/fixtures/media/hls/low.ts "$www/low$i.ts"
+        cp test/fixtures/media/hls/high.ts "$www/high$i.ts"
+    done
+    playlist "$www/low.m3u8" low 1 1 1 1
+    case $tree in
+        shifted) playlist "$www/high.m3u8" high 2 2 1 1 ;;
+        stretched) playlist "$www/high.m3u8" high 2 1 2 1 ;;
+        *) playlist "$www/high.m3u8" high 1 1 1 1 ;;
+    esac
+done
+for path in \
+    held/master.m3u8 held/low.m3u8 held/low0.ts \
+    held/master.m3u8 held/high.m3u8 held/high1.ts \
+    held/master.m3u8 held/low.m3u8 held/low2.ts \
+    steady/master.m3u8 steady/low.m3u8 steady/low0.ts \
+    steady/master.m3u8 steady/high.m3u8 steady/high1.ts \
+    steady/master.m3u8 steady/high.m3u8 steady/high2.ts \
+    slow/master.m3u8 slow/low.m3u8 slow/low0.ts \
+    slow/master.m3u8 slow/low.m3u8 slow/low1.ts \
+    slow/master.m3u8 slow/high.m3u8 slow/high2.ts \
+    held/master.m3u8 held/low.m3u8 \
+    shifted/master.m3u8 shifted/low.m3u8 shifted/low0.ts \
+    shifted/master.m3u8 shifted/high.m3u8 \
+    stretched/master.m3u8 stretched/low.m3u8 stretched/low0.ts \
+    stretched/master.m3u8 stretched/high.m3u8
+do echo "/$path"; done >"$out/expected.txt"
+
+rm -f "$out/port" "$out/requests.txt"
+"$out/origin" --root="$out/www" --log="$out/requests.txt" --portfile="$out/port" \
+    --hold=/held/high1.ts:600,/slow/low0.ts:2500 >"$out/origin.log" 2>&1 &
+origin_pid=$!
+tries=0
+until [ -s "$out/port" ]; do
+    tries=$((tries + 1))
+    if [ "$tries" -gt 30 ] || ! kill -0 "$origin_pid" 2>/dev/null; then
+        echo "origin did not start" >&2
+        cat "$out/origin.log" >&2
+        exit 1
+    fi
+    sleep 1
+done
+code=0
+timeout 120 "$out/client" "http://$(cat "$out/port")" || code=$?
+if [ "$code" -ne 0 ] || ! cmp -s "$out/expected.txt" "$out/requests.txt"; then
+    echo "adaptive HLS replay failed: client exit=$code; expected and observed requests:" >&2
+    diff "$out/expected.txt" "$out/requests.txt" >&2 || :
+    cat "$out/origin.log" >&2
+    exit 1
+fi
+echo "origin served $(wc -l <"$out/requests.txt" | tr -d ' ') requests in the expected order"

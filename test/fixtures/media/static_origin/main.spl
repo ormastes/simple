@@ -1,0 +1,100 @@
+# Loopback HTTP/1.1 origin for the native media acquisition fixtures.
+#
+# Serves the files below --root= on 127.0.0.1 at a port chosen by the kernel.
+# --portfile= receives "host:port\n" once the socket is listening, and --log=
+# receives one request path per line in arrival order, so the runner can compare
+# the requests with an expected list without trusting the client.
+# --hold=<path>:<ms>[,<path>:<ms>] delays the body of each path after its headers were sent.
+# Requests are served one at a time. Exits after IDLE_MS without a connection.
+
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+use std.nogc_sync_mut.io_runtime.{file_append_text, file_exists, file_read_bytes, file_write, get_args}
+use std.nogc_sync_mut.time_prim.{thread_sleep}
+
+val IDLE_MS: i64 = 60000
+val MAX_LINE: i64 = 4096
+val MAX_HEADERS: i64 = 64
+
+fn option_value(name: text) -> text:
+    for arg in get_args():
+        if arg.starts_with(name):
+            return arg.slice(name.byte_len(), arg.byte_len())
+    ""
+
+fn content_type(path: text) -> text:
+    if path.ends_with(".ts"):
+        return "video/mp2t"
+    if path.ends_with(".m3u8"):
+        return "application/vnd.apple.mpegurl"
+    if path.ends_with(".mpd"):
+        return "application/dash+xml"
+    if path.ends_with(".mp4") or path.ends_with(".m4s"):
+        return "video/mp4"
+    "application/octet-stream"
+
+# Request path of a GET, or "" for anything this origin refuses to serve.
+fn read_request(stream: TcpStream) -> text:
+    val first = stream.read_line_bounded(MAX_LINE)
+    if first.is_err():
+        return ""
+    val parts = first.unwrap().trim().split(" ")
+    var remaining = MAX_HEADERS
+    while remaining > 0:
+        remaining = remaining - 1
+        val line = stream.read_line_bounded(MAX_LINE)
+        if line.is_err():
+            return ""
+        if line.unwrap().trim() == "":
+            remaining = -1
+    if remaining != -1 or parts.len() != 3 or parts[0] != "GET":
+        return ""
+    if not parts[1].starts_with("/") or parts[1].contains(".."):
+        return ""
+    parts[1]
+
+fn respond(stream: TcpStream, root: text, path: text, hold: text) -> bool:
+    val file = root + path
+    if path == "" or not file_exists(file):
+        return stream.write_text("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").is_ok()
+    val body = file_read_bytes(file)
+    val head = "HTTP/1.1 200 OK\r\nContent-Type: {content_type(path)}\r\nContent-Length: {body.len()}\r\nConnection: close\r\n\r\n"
+    if stream.write_text(head).is_err():
+        return false
+    for entry in hold.split(","):
+        if entry.starts_with(path + ":"):
+            thread_sleep(entry.slice(path.byte_len() + 1, entry.byte_len()).to_i64())
+    stream.write_all(body).is_ok()
+
+fn main() -> i32:
+    val root = option_value("--root=")
+    val log = option_value("--log=")
+    val portfile = option_value("--portfile=")
+    val hold = option_value("--hold=")
+    if root == "" or log == "" or portfile == "":
+        print "usage: origin --root=DIR --log=FILE --portfile=FILE [--hold=PATH:MS]"
+        return 2
+    val bound = TcpListener.bind("127.0.0.1:0")
+    if bound.is_err():
+        print "origin: bind failed"
+        return 1
+    var listener = bound.unwrap()
+    val address = listener.local_addr().unwrap()
+    if not file_write(log, "") or not file_write(portfile, address + "\n"):
+        print "origin: cannot write log or port file"
+        return 1
+    var running = true
+    while running:
+        val accepted = listener.accept_timeout(IDLE_MS)
+        if accepted.is_err():
+            running = false
+        else:
+            var stream = accepted.unwrap()
+            val path = read_request(stream)
+            if not file_append_text(log, path + "\n"):
+                print "origin: cannot append to log"
+                return 1
+            if not respond(stream, root, path, hold):
+                print "origin: response failed for {path}"
+            val _ = stream.close()
+    val _ = listener.close()
+    0
