@@ -641,14 +641,97 @@ for url in ["http:127.0.0.1/admin", "http:///127.0.0.1/admin", "http://127%2e0%2
 
 </details>
 
-#### detects localhost and private IP ranges
+#### refuses numeric IPv4 spellings that clients turn into an address
 
-- detects localhost and private IP ranges
-   - Expected: is_localhost("localhost") is true
-   - Expected: is_localhost("service.localhost") is true
-   - Expected: is_private_ip("172.31.0.1") is true
-   - Expected: is_private_ip("172.32.0.1") is false
-   - Expected: is_private_ip("8.8.8.8") is false
+- refuses numeric IPv4 spellings that clients turn into an address
+   - Expected: Decimal, hex, octal and shortened IPv4 forms are refused, for example `http://2130706433/` and `http://0x7f.1/`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 5 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-SSPEC-UNIT
+for host in ["2130706433", "0x7f000001", "017700000001", "0x7f.1", "127.1", "127.0.1", "0177.0.0.1",
+        "012.0.0.1", "0x0a.0.0.1", "2130706433.", "0X7F.0.0.1", "1.2.3.4.5", "256.0.0.1"]:
+    step("Validate http://{host}/")
+    expect(validate_url("http://{host}/").is_err()).to_equal(true)
+```
+
+</details>
+
+#### refuses localhost and private addresses written with a trailing dot
+
+- refuses localhost and private addresses written with a trailing dot
+   - Expected: `localhost.` and `127.0.0.1.` are refused like `localhost` and `127.0.0.1`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 4 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-SSPEC-UNIT
+for host in ["localhost.", "LOCALHOST.", "service.localhost.", "127.0.0.1.", "10.0.0.1.", "0.0.0.1"]:
+    step("Validate http://{host}/")
+    expect(validate_url("http://{host}/").is_err()).to_equal(true)
+```
+
+</details>
+
+#### refuses every spelling of a local or private IPv6 address
+
+- refuses every spelling of a local or private IPv6 address
+   - Expected: `::1` in any spelling, `fc00::/7`, `fe80::/10` and IPv4-mapped private addresses are refused
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 6 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-SSPEC-UNIT
+for address in ["0:0:0:0:0:0:0:1", "0000:0000::0001", "::0:1", "::", "::127.0.0.1", "::ffff:127.0.0.1",
+        "::ffff:7f00:1", "0:0:0:0:0:FFFF:10.0.0.1", "::ffff:192.168.1.1", "fc00::1", "fcff::1", "fdff:1::1",
+        "fe80::1", "febf::1"]:
+    step("Validate http://[{address}]/")
+    expect(validate_url("http://[{address}]:8080/").is_err()).to_equal(true)
+```
+
+</details>
+
+#### refuses hosts that are not ASCII names or valid IPv6 literals
+
+- refuses hosts that are not ASCII names or valid IPv6 literals
+   - Expected: Non-ASCII names must be given in punycode; malformed brackets and zone suffixes are refused
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 4 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-SSPEC-UNIT
+for host in ["\u{FF11}\u{FF12}\u{FF17}.0.0.1", "loc\u{FF41}lhost", "[127.0.0.1]", "[fe80::1%25eth0]", "[::1", ".", "[2001:db8::1", "[2001:db8::1]evil", "[2001:db8::1]."]:
+    step("Validate a host that clients map or refuse")
+    expect(validate_url("http://{host}/").is_err()).to_equal(true)
+```
+
+</details>
+
+#### accepts public names and addresses that only look private
+
+- accepts public names and addresses that only look private
+   - Expected: `fdroid.example`, `10.example.com` and `[2001:db8::1]` are accepted
 
 
 <details>
@@ -659,12 +742,145 @@ Reproduction: this block contains the complete executable scenario source.
 
 ```simple
 # @req REQ-SSPEC-UNIT
+for host in ["fdroid.example", "fd-host.example", "fe80.example", "10.example.com", "127.0.0.1.example.com",
+        "192.168.example.com", "localhost.example.com", "example.com.", "xn--bcher-kva.example", "my_host.example",
+        "0x7f.example", "8.8.8.8", "172.32.0.1", "11.0.0.1", "[2001:db8::1]", "[2001:4860:4860::8888]:443", "[2003::1]", "100.63.0.1", "100.128.0.1", "192.0.1.1",
+        "198.17.0.1", "198.20.0.1", "223.255.255.1"]:
+    step("Validate https://{host}/")
+    expect(validate_url("https://{host}/")).to_equal(Ok(()))
+```
+
+</details>
+
+#### refuses IPv4 ranges that are not public
+
+- refuses IPv4 ranges that are not public
+   - Expected: Carrier NAT (with the metadata address `100.100.100.200`), benchmark, multicast, reserved and broadcast addresses are refused
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 5 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-SSPEC-UNIT
+for host in ["100.64.0.1", "100.100.100.200", "100.127.255.255", "192.0.0.170", "198.18.0.1", "198.19.255.255",
+        "224.0.0.1", "239.255.255.250", "240.0.0.1", "255.255.255.255"]:
+    step("Validate http://{host}/")
+    expect(validate_url("http://{host}/").is_err()).to_equal(true)
+```
+
+</details>
+
+#### refuses IPv6 forms that carry an IPv4 address and ranges that are not public
+
+- refuses IPv6 forms that carry an IPv4 address and ranges that are not public
+   - Expected: NAT64, 6to4, Teredo and mapped forms are refused, even `::ffff:8.8.8.8`; so are site-local and multicast addresses
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 5 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-SSPEC-UNIT
+for address in ["64:ff9b::7f00:1", "64:ff9b::10.0.0.1", "64:ff9b:1::a9fe:a9fe", "2002:7f00:1::", "2002:a00:1::1",
+        "::ffff:0:127.0.0.1", "::ffff:8.8.8.8", "2001:0:4136:e378::1", "fec0::1", "ff02::1", "fc::1"]:
+    step("Validate http://[{address}]/")
+    expect(validate_url("http://[{address}]/").is_err()).to_equal(true)
+```
+
+</details>
+
+#### matches list entries and URL hosts by the host they name
+
+- matches list entries and URL hosts by the host they name
+   - Expected: The entry `dot.example.` covers `dot.example`, and `[2001:db8::1]` covers `[2001:db8:0::1]`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 13 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-SSPEC-UNIT
+val blocking = UrlValidator(allowed_schemes: ["https"], allowed_hosts: [],
+    blocked_hosts: ["dot.example.", "Upper.example", "[2001:db8::1]", "2001:db8::2", "8.8.8.8."])
+for host in ["dot.example", "dot.example.", "upper.example.", "[2001:db8::1]", "[2001:db8:0::1]", "[2001:DB8:0:0:0:0:0:1]",
+        "[2001:db8::0002]", "8.8.8.8"]:
+    step("Ask for the blocked host {host}")
+    expect(blocking.validate("https://{host}/").is_err()).to_equal(true)
+expect(blocking.validate("https://[2001:db8::3]/").is_ok()).to_equal(true)
+val allowing = UrlValidator(allowed_schemes: ["https"], blocked_hosts: [], allowed_hosts: ["dot.example.", "2001:db8::1"])
+for host in ["dot.example", "[2001:db8:0::1]"]:
+    step("Ask for the allowed host {host}")
+    expect(allowing.validate("https://{host}/").is_ok()).to_equal(true)
+expect(allowing.validate("https://[2001:db8::2]/").is_err()).to_equal(true)
+```
+
+</details>
+
+#### matches an allowlist entry whatever the case or trailing dot of the URL
+
+- matches an allowlist entry whatever the case or trailing dot of the URL
+   - Expected: `https://allowed.EXAMPLE./` matches the entry `Allowed.example`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 6 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-SSPEC-UNIT
+val validator = UrlValidator(allowed_schemes: ["https"], blocked_hosts: ["Blocked.example"],
+    allowed_hosts: ["Allowed.example", "blocked.example"])
+expect(validator.validate("https://allowed.EXAMPLE./path").is_ok()).to_equal(true)
+expect(validator.validate("https://blocked.example./path").is_err()).to_equal(true)
+expect(validator.validate("https://allowed.example.evil.example/").is_err()).to_equal(true)
+```
+
+</details>
+
+#### detects localhost and private IP ranges
+
+- detects localhost and private IP ranges
+   - Expected: is_localhost("localhost") is true
+   - Expected: is_localhost("service.localhost") is true
+   - Expected: is_private_ip("172.31.0.1") is true
+   - Expected: is_private_ip("172.32.0.1") is false
+   - Expected: is_private_ip("8.8.8.8") is false
+   - Expected: is_localhost("localhost.") is true
+   - Expected: is_localhost("[0:0:0:0:0:0:0:1]") is true
+   - Expected: is_private_ip("[fc00::1]") is true
+   - Expected: is_private_ip("fdroid.example") is false
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 11 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-SSPEC-UNIT
 step("detects localhost and private IP ranges")
 expect(is_localhost("localhost")).to_equal(true)
 expect(is_localhost("service.localhost")).to_equal(true)
 expect(is_private_ip("172.31.0.1")).to_equal(true)
 expect(is_private_ip("172.32.0.1")).to_equal(false)
 expect(is_private_ip("8.8.8.8")).to_equal(false)
+expect(is_localhost("localhost.")).to_equal(true)
+expect(is_localhost("[0:0:0:0:0:0:0:1]")).to_equal(true)
+expect(is_private_ip("[fc00::1]")).to_equal(true)
+expect(is_private_ip("fdroid.example")).to_equal(false)
 ```
 
 </details>
