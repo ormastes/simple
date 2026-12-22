@@ -35,6 +35,11 @@ param(
     # Negative run: page content is given this theme instead of the requested
     # one, and the run passes only if the theme-content check then fails.
     [string]$WrongContentTheme = '',
+    # Only the first frame, its page theme and the backend; no input, no times.
+    [switch]$FirstFrameOnly,
+    # Written into the result, for example 'under load'.
+    [string]$TimingNote = '',
+    [string]$AssetsDir = '',
     # Tests the theme-content check on made-up frames; opens no window.
     [switch]$SelfTest
 )
@@ -43,7 +48,10 @@ Set-StrictMode -Version Latest
 if (-not $IsWindows) { throw 'Windows is required' }
 Set-Location (Join-Path $PSScriptRoot '../..')
 $Root = (Get-Location).Path
+if (!$AssetsDir) { $AssetsDir = "$Root/assets" }
 if (!$SelfTest) {
+    if (!(Test-Path "$AssetsDir/fonts")) { throw "no fonts folder in $AssetsDir; set -AssetsDir" }
+    $AssetsDir = (Resolve-Path -LiteralPath $AssetsDir).Path
     if (!$Exe) { throw 'Set -Exe to the hosted WM executable' }
     $Scene = (Resolve-Path -LiteralPath $Scene).Path
     $Exe = (Resolve-Path -LiteralPath $Exe).Path
@@ -184,7 +192,7 @@ function New-ThemeFolder([string]$ThemeId) {
     $null = New-Item -ItemType Directory -Force -Path "$work/config"
     if (Test-Path "$work/config/themes") { Remove-Item -Recurse -Force "$work/config/themes" }
     Copy-Item -Recurse "$Root/config/themes" "$work/config/themes"
-    if (!(Test-Path "$work/assets")) { $null = New-Item -ItemType Junction -Path "$work/assets" -Target "$Root/assets" }
+    if (!(Test-Path "$work/assets")) { $null = New-Item -ItemType Junction -Path "$work/assets" -Target $AssetsDir }
     $registry = "$work/config/themes/theme.sdn"; $body = [IO.File]::ReadAllText($registry)
     if ($body -notmatch "(?m)^    ${ThemeId}: ") { throw "theme $ThemeId is not in config/themes/theme.sdn" }
     $body = $body -replace '(?m)^default_theme: \S+', "default_theme: $ThemeId"
@@ -200,7 +208,7 @@ function Invoke-BackendRun([string]$Name, [string]$ThemeId) {
     $snap = "$dir/live.json"; $cap = "$dir/live.ppm"; $cmd = "$dir/command"; $samples = "$dir/frame_samples_ns.txt"
     $checks = [ordered]@{}; $latency = [Collections.Generic.List[long]]::new()
     $script:nonce = 0
-    $result = [ordered]@{ backend = $Name; theme = $ThemeId; theme_sha256 = ''; status = 'fail'; reason = ''; }
+    $result = [ordered]@{ backend = $Name; theme = $ThemeId; theme_sha256 = ''; status = 'fail'; reason = ''; timing_note = $TimingNote }
 
     $vars = @{
         SIMPLE_GUI_BACKEND = $Name; SIMPLE_HOSTED_WM_SCENE_PATH = $Scene; SIMPLE_HOSTED_WM_LIVE_SECONDS = '3000'; SIMPLE_SPL_WINIT_PATH = $WinitDll
@@ -304,6 +312,7 @@ function Invoke-BackendRun([string]$Name, [string]$ThemeId) {
             return [pscustomobject]$result
         }
         Record 'theme-content' $themed.ok $themed.detail
+        if (!$FirstFrameOnly) {
         # Without this, animation could make every later "changed" vacuous.
         $control = Shot '01-control'
         $d = [WmFrame]::Diff($idle.frame, $control.frame, 0, 0, $idle.frame.W, $idle.frame.H)
@@ -422,6 +431,7 @@ function Invoke-BackendRun([string]$Name, [string]$ThemeId) {
             if ($rc.event_id -gt 0 -and $rc.present_completed_us -gt 0) { $latency.Add([long]$rc.input_to_present_us) }
         }
         $lastBackend = $a.json.render.engine2d_backend
+        } else { $lastBackend = $idle.json.render.engine2d_backend }
 
         $null = [WmWin]::PostMessage($hwnd, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
         if (!$proc.WaitForExit(60000)) { throw 'window did not close on WM_CLOSE' }
@@ -453,6 +463,7 @@ function Invoke-BackendRun([string]$Name, [string]$ThemeId) {
             Record 'backend' ($adopted -eq 0 -and $fellBack.Count -eq 0 -and $lastBackend -eq $Name) "engine2d=$lastBackend fallback_lines=$($fellBack.Count)"
         }
 
+        if (!$FirstFrameOnly) {
         $all = @(Get-Content $samples | ForEach-Object { [long]$_ }); $steady = @($all | Select-Object -Skip 12)
         Record 'frame-samples' ($steady.Count -ge 20) "count=$($steady.Count) warmup_skipped=12"
         $result.frame_p50_ms = [Math]::Round((Percentile $steady 0.5) / 1e6, 3); $result.frame_p95_ms = [Math]::Round((Percentile $steady 0.95) / 1e6, 3)
@@ -460,6 +471,7 @@ function Invoke-BackendRun([string]$Name, [string]$ThemeId) {
         if ($latency.Count) {
             $result.input_to_present_p50_ms = [Math]::Round((Percentile $latency.ToArray() 0.5) / 1e3, 3)
             $result.input_to_present_p95_ms = [Math]::Round((Percentile $latency.ToArray() 0.95) / 1e3, 3)
+        }
         }
         $bad = @($checks.GetEnumerator() | Where-Object { $_.Value -notlike 'pass*' } | ForEach-Object Key)
         if ($bad.Count) { $result.reason = "failed: $($bad -join ', ')" } else { $result.status = 'pass' }
@@ -480,7 +492,7 @@ function Invoke-BackendRun([string]$Name, [string]$ThemeId) {
 
 $runs = @(foreach ($b in $Backend) { foreach ($id in $Theme) { Invoke-BackendRun $b $id } })
 $runs | ForEach-Object {
-    "windows_hosted_wm_live_window backend=$($_.backend) theme=$($_.theme) status=$($_.status) reason=$($_.reason)"
+    "windows_hosted_wm_live_window backend=$($_.backend) theme=$($_.theme) status=$($_.status) scope=$(if ($FirstFrameOnly) { 'first-frame' } else { 'full' }) $(if ($TimingNote) { "timing='$TimingNote' " })reason=$($_.reason)"
 }
 # Two themes with one source are one theme under two names.
 $shas = @($runs | Where-Object theme_sha256 | Group-Object theme_sha256 | Where-Object { @($_.Group.theme | Sort-Object -Unique).Count -gt 1 })
