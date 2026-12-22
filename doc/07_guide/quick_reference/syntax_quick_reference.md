@@ -1491,6 +1491,11 @@ loop:
 
 ### With Statement (Context Managers)
 
+These excerpts illustrate the proposed context-manager syntax. The
+[context-manager SSpec](../../../test/03_system/feature/features/with_statement_basic_spec.spl)
+is marked in development, so automatic cleanup through `with` has no
+qualified execution mode in this reference.
+
 ```text
 with File.open("data.txt") as f:
     content = f.read()
@@ -1860,7 +1865,8 @@ defer file.close()
 
 ### with Statement for Resources
 
-Automatic cleanup with context managers:
+This illustrative excerpt shows how [context managers](#with-statement-context-managers)
+are intended to close one or more resources at scope exit.
 
 ```text
 # File automatically closed when block exits
@@ -1875,7 +1881,8 @@ with File.open("in.txt") as input, File.create("out.txt") as output:
 
 ### Async with Statement
 
-For async resources (network sockets, etc.):
+This illustrative excerpt shows the proposed async form for resources such
+as network sockets. It has no qualified execution mode in this reference.
 
 ```text
 async with await TcpStream.connect_str("127.0.0.1:8080") as stream:
