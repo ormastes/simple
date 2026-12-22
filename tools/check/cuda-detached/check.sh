@@ -5,6 +5,7 @@ repo=$(git rev-parse --show-toplevel)
 archive=${1:?absolute path to CUDA-enabled libsimple_runtime.a}
 expected=${2:?expected SHA-256 of archive}
 out=${3:?fresh absolute output directory}
+case "$archive" in /*) ;; *) echo "absolute archive required" >&2; exit 2;; esac
 case "$out" in /*) ;; *) exit 2;; esac
 mkdir "$out"
 digest=$(sha256sum "$archive" | cut -d' ' -f1)
@@ -19,6 +20,7 @@ rt="$repo/src/runtime"
     -Wl,--version-script,"$check/exports.map" -Wl,-u,simple_cuda_processing_context_stack_v1 \
     -Wl,-u,rt_cuda_module_load_data "$archive" -lcuda -ldl -lm -o "$out/provider.so"
 readelf -d "$out/provider.so" > "$out/dependencies.txt"
+if grep -Eq "NEEDED.*libsimple_runtime\.so" "$out/dependencies.txt"; then echo "unexpected shared Simple runtime" >&2; exit 1; fi
 nm -D --defined-only "$out/provider.so" > "$out/symbols.txt"
 awk '$1 ~ /^(simple_|rt_cuda_)/ { sub(/;$/, "", $1); print $1 }' "$check/exports.map" | sort > "$out/expected"
 awk '{print $3}' "$out/symbols.txt" | sort > "$out/actual"
