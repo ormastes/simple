@@ -15,12 +15,12 @@ optical:
 colors:
   glass_light:
     ui_bg: '#f3f3f5'
-    app_bg: '#f3f3f5'
+    app_bg: '#e8eaf0'
     ui_fg: '#111318'
     ui_dim: '#3d424e'
     ui_accent: '#4450d0'
     ui_accent_cta: '#4450d0'
-    app_surface: 'rgba(250,250,252,0.74)'
+    app_surface: 'rgba(232,234,240,0.72)'
     app_content_well: 'rgba(255,255,255,0.50)'
     app_surface_elevated: 'rgba(252,252,253,0.86)'
     ui_error: '#a1161d'
@@ -97,7 +97,7 @@ This file is the raw reference of the `glass_dark` and `glass_light` packages. T
 
 | Layer | Token | glass_dark | glass_light |
 |---|---|---|---|
-| Shell (windows, bars, dock) | `--app-surface` | `rgba(20,22,27,0.76)` | `rgba(250,250,252,0.74)` |
+| Shell (windows, bars, dock) | `--app-surface` | `rgba(20,22,27,0.76)` | `rgba(232,234,240,0.72)` |
 | Well (content, lists, tables) | `--app-content-well` | `rgba(9,10,13,0.46)` | `rgba(255,255,255,0.50)` |
 | Secondary well (trays, headers) | `--app-content-well-secondary` | `rgba(9,10,13,0.23)` | `rgba(255,255,255,0.25)` |
 | Elevated (dialogs, menus, toasts) | `--app-surface-elevated` | `rgba(24,26,32,0.86)` | `rgba(252,252,253,0.86)` |
