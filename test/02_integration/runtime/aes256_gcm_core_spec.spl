@@ -1,0 +1,61 @@
+# @tag:unix
+# Purpose: the AES-256-GCM core gives the published test vectors and OpenSSL's
+# bytes from both backends, and refuses altered input without writing plaintext.
+# The transcript is a hash of 500 random cases. It was taken from a run in which
+# every case was compared with OpenSSL 3.0.13, so a build that cannot link
+# libcrypto (freestanding, another CPU) is compared through it.
+
+use std.spec.*
+use std.nogc_sync_mut.io.process_ops.{shell}
+
+val TRANSCRIPT = "transcript 820fa1f3e63ea37a2fcc0f5c9e680d9a\npassed"
+
+val RUN = "\"$WORK/t\"\n"
+
+fn _build_and_run(flags: text, run: text) -> text:
+    val res = shell("FLAGS='" + flags + "'\n" + """set -eu
+mkdir -p build
+WORK=$(mktemp -d build/.aes_gcm_core_XXXXXX)
+trap 'rm -rf "$WORK"' EXIT
+clang -Wall -Wextra -Werror test/02_integration/runtime/aes256_gcm_core_test.c $FLAGS -o "$WORK/t"
+""" + run)
+    res.stdout + res.stderr
+
+fn _freestanding(target: text) -> text:
+    "-O2 --target={target}-unknown-linux-gnu -DFREESTANDING -ffreestanding -fno-builtin -nostdlib -static -fno-stack-protector -fuse-ld=lld"
+
+describe "AES-256-GCM core":
+    it "passes on this CPU, optimised and not":
+        expect(_build_and_run("-O2", RUN)).to_contain(TRANSCRIPT)
+        expect(_build_and_run("-O0", RUN)).to_contain(TRANSCRIPT)
+
+    it "passes with the portable backend alone":
+        val out = _build_and_run("-O2 -DSPL_AES_GCM_PORTABLE_ONLY", RUN)
+        expect(out).to_contain("backends portable\n")
+        expect(out).to_contain(TRANSCRIPT)
+
+    it "agrees with OpenSSL where its headers are installed":
+        val probe = shell("printf '#include <openssl/evp.h>\\nint main(void){{return 0;}}' | clang -x c - -lcrypto -o /dev/null")
+        if probe.exit_code == 0:
+            expect(_build_and_run("-O2 -DWITH_OPENSSL -lcrypto", RUN)).to_contain(TRANSCRIPT)
+        else:
+            print "OpenSSL headers absent: the pinned transcript stands in"
+
+    it "builds for x86_64 without libc and passes under emulation, with and without AES-NI":
+        val run = "if command -v qemu-x86_64 >/dev/null; then qemu-x86_64 -cpu max \"$WORK/t\"; qemu-x86_64 -cpu Conroe \"$WORK/t\"; else echo NO_QEMU; fi"
+        val out = _build_and_run(_freestanding("x86_64"), run)
+        if not out.contains("NO_QEMU"):
+            expect(out).to_contain("backends portable hardware\n" + TRANSCRIPT)
+            expect(out).to_contain("backends portable\n" + TRANSCRIPT)
+
+    it "builds for a kernel that may not touch vector registers":
+        val res = shell("""set -eu
+mkdir -p build
+WORK=$(mktemp -d build/.aes_gcm_core_XXXXXX)
+trap 'rm -rf "$WORK"' EXIT
+SRC=test/02_integration/runtime/aes256_gcm_core_test.c
+FLAGS="-O2 -DFREESTANDING -DSPL_AES_GCM_PORTABLE_ONLY -ffreestanding -c"
+clang --target=x86_64-unknown-none $FLAGS -mno-sse -mno-mmx -mno-80387 $SRC -o "$WORK/x86.o"
+clang --target=aarch64-unknown-none $FLAGS -mgeneral-regs-only $SRC -o "$WORK/arm.o"
+""")
+        expect(res.exit_code).to_equal(0)
