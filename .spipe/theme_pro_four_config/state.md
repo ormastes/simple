@@ -77,6 +77,7 @@ research
 - About 30 GPU facade functions have no definition at link time. 16 of them (6 CUDA, 10 oneAPI) need a typed review that two audits demand; asked the user, not answered. Test builds use a local, uncommitted trap patch, and their results must say so.
 - SimpleOS: the call-arity errors are fixed on release (9462d433ff1). Seed and kernel rebuild is running, build only. More boots still need the user.
 - No renderer pixel result from a native build yet.
+- Theme lane, third pass (2026-12-22): plates by default inside shells, glass dark steps, soft edge light instead of the streak, toggle hover and press, scrim as a layer under the dialog, natural button width, colour scheme, six more glyphs. Tools in `tools/theme-four-config/`: compose.js, contrast_sweep.js, frames.js, sync_static_tokens.js. Details: design brief section 17.8.
 
 ### 2026-12-22 18:05 - integration and window manager plan
 

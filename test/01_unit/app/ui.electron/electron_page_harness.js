@@ -76,7 +76,7 @@ async function inside(tests) {
     const js = source => win.webContents.executeJavaScript(source, true);
     const cdp = (method, params) => win.webContents.debugger.sendCommand(method, params);
     const page = {
-      win, js, cdp,
+      win, js, cdp, bridge,
       // Runs fn(...args) in the page.
       call: (f, ...args) => js(`(${f})(...${JSON.stringify(args)})`),
       sent: () => sent,
@@ -96,6 +96,8 @@ async function inside(tests) {
         if (clock) await js('window.__clock = 1000; performance.now = () => window.__clock; 1');
         await js(motion + '\ntrue;');
       },
+      // What the bridge injects into every loaded page.
+      fonts: () => js(bridge.bundledFontsScript()),
       async advance(ms) {
         await js(`window.__clock += ${ms}; 1`);
         await page.frames();
@@ -129,4 +131,4 @@ function run(file, tests) {
   else launch(file);
 }
 
-module.exports = { run };
+module.exports = { run, findElectron };

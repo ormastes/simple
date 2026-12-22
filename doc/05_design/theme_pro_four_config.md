@@ -1287,10 +1287,121 @@ Everything above was written before any pixel existed. The items below were chan
 - The rc.71 interpreter cannot run the theme loader or the widget store (an array index write makes the array unreadable; `text + char` fails), and `app.cli.theme_sync` does not build natively because of `std.play.wm.mod`. Snapshots were produced by the three generator functions of `theme_sync.spl`, copied by script into an untracked native entry, and checked against the source files by `build/theme_css/verify_snapshots.js`.
 - Edits to `src/os` and `src/app/browser` (the four ids resolving to themselves in the compositor, the SimpleOS bootstrap, the theme service and the browser theme) are on the local branch `work/rel100-theme-css-frozen-20261222`; those paths are frozen and need the owner's approval.
 
-### 17.6 Known limits found while rendering
+### 17.6 Second pass (2026-12-22, after viewing every real-pipeline page and strip)
+
+| Item | Was | Now | Reason |
+|---|---|---|---|
+| Liquid shell and label plates | shell 0.72 (dark) / 0.56 (light); labels directly on it | shell 0.45 / 0.35; a label on the shell carries a plate, `--ui-label-plate` (`rgba(4,8,18,0.50)` / `rgba(255,255,255,0.34)`, transparent in glass); wells 0.60 / 0.70 so body text keeps the same total | The worst-case rule fixed the opacity under text, not between texts. With plates the bare liquid shell passes 55% (dark) and 65% (light) of the backdrop instead of 28% and 44%, at the same or higher contrast: labels on a plate measure 8.0:1 (dark) and 8.9:1 (light) from pixels over the worst backdrop. Cost: every label on a bar is a small capsule. Glass keeps its dense shell and has no plates. |
+| Control fills on the shell | `--ui-control-background` white 0.07; hover `--app-surface-hover`; selected `--ui-accent-dim`; pressed `--ui-state-pressed` | liquid_dark: `--ui-control-background` `rgba(37,40,49,0.54)`, new `--ui-control-hover-background`, `--ui-control-selected-background`, `--ui-control-pressed-background` (each the old fill composed over the plate); glass: aliases of the old tokens | A translucent white fill on a thin shell cannot hold 4.5:1. The table rows for controls use these tokens. |
+| Glass glare | on the pane background (window, panel, dialog) | on the title strip of a focused window, on dialog and sheet titles | It still crossed the reading area. |
+| Liquid edge glow | on every surface | windows, panels, dialogs, sheets and the palette; bars and small popups keep the 1 px line | On a 40 px bar the glow read as a smudge. |
+| Named icons | none | `.icon[data-icon]`: original line glyphs in the label colour (home, search, profile, settings, files, terminal, editor, browser) and a generic glyph for any other name | Tab bar and buttons showed letters. No `mask`: every label is `--ui-fg` in every state, so a glyph in that colour follows it. |
+| Shadow room for a top-level layout box | padding 32 px with equal negative margin | 16 px (inside the page padding) | It widened the page by 14 px and made a horizontal scrollbar. |
+| Scroll | no radius | clips with the radius of a well | A cut list had square corners. |
+| Panel title | 12 px above and below | closer to its well; in liquid it is a plate | A dead band between title and content. |
+| Serving rule | in `html.spl` only | `html_css.generate_theme_css`, used by `generate_css`, `build_modern_theme_css` and the modern preview | The preview still used the compatibility sheet. |
+| Generator | untracked | `tools/theme-four-config/` (`--check` reproduces every committed file) | Committed CSS nobody can regenerate is a defect. |
+
+Still weak, not fixed here:
+
+- Field edges keep the 3:1 mid-grey on the bottom side. It can only become lighter if the worst-case backdrop rule is dropped for non-text edges.
+- liquid_dark switch: the thumb changes from dark (on) to light (off), so it passes through grey for about 60 ms.
+- The window-focus change (rim and shadow) is too subtle to read in a small strip.
+- The window manager's own surfaces: 615 `wm-*` classes used by `wm.js` are styled only by the compatibility sheet (`doc/05_design/theme_pro_four_config_wm_legacy_only_classes.txt`). On the adapter path their insides have no layout: quality dashboard, launcher, dock stack, stage rail, widget gallery, snap layout, live activity, system HUD, quick settings. This is for the window manager lane.
+
+### 17.7 Known limits found while rendering
 
 - The worst-case rule of section 12 (white behind dark themes, black behind light ones) caps how much shows through: the liquid shell passes 32% (dark) and 44% (light) of the backdrop and cannot go lower without failing "control label, hover, on chrome".
 - The wallpaper shows Chromium's gradient dither (neighbouring pixels differ by 1 to 2 levels) when magnified. It is not banding: there are no flat steps.
 - A top-level layout box has inline `overflow: hidden`, which cut bar shadows in a straight line. The family file gives it padding with an equal negative margin so shadows have room.
 - Glass still uses Nunito (RW-10).
 
+
+### 17.8 Third pass (2026-12-22, after the library comparison and the real application)
+
+Supersedes 17.6 and 17.7 where they differ.
+
+| Item | Before | Now | Why |
+|---|---|---|---|
+| Plates | a fixed list of label classes | inside a translucent shell every text-bearing widget (text, label, heading, switch, checkbox, radio group, progress, and in liquid the status chip) has a plate; cleared inside wells and elevated surfaces; a plate is as wide as its text | A sweep of every text run over the worst backdrop found unplated labels, breadcrumbs and paragraphs on the thin liquid shell below 4.5:1. Text on the page canvas needs no plate: the canvas is the theme's own and opaque. |
+| Liquid field fill | 0.55 / 0.55 | `rgba(4,8,18,0.66)` / `rgba(255,255,255,0.70)` | A field on the shell (a search bar on a toolbar) was 5.5:1 for text and 3.4:1 for the placeholder in liquid_dark. |
+| Secondary text | `#b7c3d9` `#34425c` `#b4b8c2` `#3d424e` | `#c6d0e2` `#2b3850` `#c2c6cf` `#353a46`; liquid plates 0.56 / 0.46 | Status text and breadcrumbs on the shell were 3.2 to 4.3:1. |
+| liquid_light primary | `#0a62d8`, hover `#1f72e4` | `#0858c8`, hover `#1466d8` | The top highlight of the button lowered the label to 4.2:1. |
+| Glass dark | shell `rgba(20,22,27,0.76)`, well 0.46, control 7 % white, elevated `rgba(24,26,32,0.86)` | shell `rgba(30,33,41,0.84)`, well `rgba(8,9,12,0.42)`, control 10 % white with an 18 % edge, hover 16 %, elevated `rgba(34,37,46,0.92)` | Page, panel and control were nearly the same black. Three clear steps; the shell now passes 16 % of the backdrop. |
+| Glass light on a pane | two hard-edged diagonal bands | a soft fall-off from the top edge, on title strips only | A shape with hard ends read as stray grey blocks on bars, dialogs and sheets. |
+| Field edge | light edge with a 3:1 bottom line | one even edge in the 3:1 colour; focus is the stronger state | The bottom line read heavier than the other three sides. |
+| Toggles | hover changed the border only; glass had no pressed state | hover halo (5 px, `--ui-toggle-halo`), pressed state with its own fill and a 7 px halo, in both families | Hover changed about 85 pixels; pressed looked like hovered in glass. Now 480 to 1460 pixels for hover and 580 to 1710 more for press. |
+| Dialog scrim | opacity animation on the overlay; blur on the overlay in the full tier | the scrim is `::before` of the overlay and fades by opacity; the overlay never has opacity, a filter or a backdrop filter | Either makes the overlay the backdrop root, and the dialog blurred only the scrim. The full-screen blur also cost frames. |
+| Entering animations | fill `both` | fill `backwards` | The end state is the element's own style; nothing stays in force after the end. |
+| Buttons in a column | stretched to the column | natural width (minimum 96 px) from 720 px; dialog actions at the right, the last one painted primary | Full-width buttons in a wide panel. |
+| Radio group | column | column with zero specificity | An application layout class can make it a row. |
+| Native parts | system colours | `color-scheme` per theme (`--ui-color-scheme`), page scrollbar in theme colours | A white page scrollbar in liquid_dark. |
+| Glyphs | 10 | 16 (adds help, info, empty, star, tag, layers); `.icon[data-icon]` works in any place | Text was used as icons in the gallery. |
+
+Checks added: `contrast_sweep.js` (every text run from its computed colour over the real pixels, in a desktop scene,
+on the canvas and framed in a window over the worst backdrop), `frames.js`, reduced-mode counts in the state check,
+and five rows per theme in the contrast table and its spec (secondary text on the shell, a field on the shell).
+
+Still weak:
+
+- Liquid is a field of capsules where an application puts much text straight on a window frame. It is the price of a
+  shell that passes 55 % (dark) and 65 % (light) of the desktop. An application that wants calm text puts it in a panel.
+- Glass passes 16 % (dark) and 28 % (light): it reads as a frosted, nearly solid pane. A thinner glass needs plates too.
+- liquid_dark switch: the thumb crosses grey for about 60 ms when it turns off.
+- The first dialog of a fresh process took one long frame (50 to 83 ms) in the light themes under software rendering.
+- Field edges are mid-grey on all four sides; lighter edges fail 3:1 over the worst backdrop.
+
+### 17.9 Fourth pass (2026-12-22, after pass 3 was looked at)
+
+Supersedes 17.8 where they differ.
+
+| Item | Before | Now | Why |
+|---|---|---|---|
+| Liquid light labels | every label on a pill, shell `rgba(244,249,255,0.35)` | plain text on a calmer shell `rgba(244,249,255,0.58)`; plate transparent, its padding 0 (`--ui-label-plate-padding`, `--ui-text-plate-padding`); secondary text on the shell uses `--ui-dim-on-shell` (the foreground colour) | Many small pills behind single words looked busy. Things one can press keep their fill. The shell now passes 42 % of the desktop instead of 65 %. Liquid dark keeps the thin shell with plates. |
+| Chip on the shell | plate in liquid | `--ui-chip-shell-*`: the plate in liquid dark, the status tint elsewhere | Follows the plate decision per theme. |
+| Control edge | opaque 3:1 colour | translucent: `rgba(255,255,255,0.40)`, `rgba(10,20,40,0.50)`, `rgba(255,255,255,0.38)`, `rgba(17,19,24,0.50)` | The edge is drawn over the fill it is compared with, so it follows the backdrop and can be as light as 3:1 allows everywhere (about `#8b919c` on a white field instead of `#5c6a85`). |
+| Toolbar | one row | wraps | In liquid the last button of a full toolbar was cut by the window body. |
+| Title field | `flex: 0 100 200px` | `flex: 1 1 0; max-width: 200px` | The title lost a fraction of a pixel and showed an ellipsis. |
+
+Check added to `contrast_sweep.js`: a control may not cross the inner edge of its window, nor be cut at the side by a
+clipping box (reported as OUTSIDE; it fails on the scene before the toolbar fix).
+
+### 17.10 Hover fixes after the state pass of the comparison (2026-12-22)
+
+| Item | Before | Now | Why |
+|---|---|---|---|
+| Field hover (input, textarea, select, search, filter) | the edge kept its rest colour | the edge takes the secondary text colour (`--ui-dim`); fill and text unchanged; focus stays the accent ring | Hover changed 0 pixels in all four themes. |
+| Items on a bar (menu bar, tab bar, workspace tabs, top menu, taskbar, rail) | a later rule of equal specificity reset the hover and pressed fill | hover `--ui-control-hover-background`, pressed `--ui-control-pressed-background`, named after that rule | In glass they showed no hover at all. |
+| `--ui-row-hover` | liquid light `rgba(255,255,255,0.48)`, glass dark `rgba(255,255,255,0.07)` | `rgba(8,88,200,0.08)`, `rgba(255,255,255,0.12)` | White on a white well changed 6 levels at most: the hover of tabs, segments and rows existed and could not be seen. |
+
+State check: a hover must change at least 40 pixels of the control by more than 24 levels in sum, for fields, tabs,
+segments, pills, rows and bar items (it fails 22 times on the commit before). A submenu opened by the class `open`
+has the same display, animation and paint as one opened by hover, and no animation under reduced motion.
+
+### 17.11 Tab hover (2026-12-22, follow-up)
+
+The comparison measured the hover of an unselected tab on the application's own surface: largest summed RGB change 19
+(glass light), 36 (liquid light), 52 (liquid dark), 85 (glass dark) of 765. The state check had counted the same tab over
+the worst backdrop of the contrast rule (black behind a light theme), where a white tint shows more than on the real
+wallpaper, and so passed.
+
+| Item | Before | Now |
+|---|---|---|
+| Hover of an unselected tab, segment or pill | `--ui-row-hover` | `--ui-tab-hover`: `rgba(255,255,255,0.14)`, `rgba(10,20,40,0.10)`, `rgba(255,255,255,0.18)`, `rgba(17,19,24,0.11)` (a neutral tint; the selected one keeps the accent fill and bold) |
+| `--ui-row-hover`, glass light | `rgba(255,255,255,0.51)` | `rgba(17,19,24,0.08)` |
+| State check | hover counted over the worst backdrop only | also on the page as the application shows it (the theme's wallpaper), for a tab on a card and a tab in a window; a tab must change by at least 45; a hovered tab must differ from the selected one |
+
+Largest change now: 104 (liquid dark), 73 (liquid light), 124 (glass dark), 73 (glass light).
+
+### 17.12 Disabled tabs (2026-12-22, follow-up)
+
+The renderer marks a disabled tab with `aria-disabled="true"` on `.tab-item`, `.tab-bar-item` and `.ws-tab`. Such a
+tab has the disabled look of a button (45 % opacity, no fill), the default cursor, and no hover or pressed state.
+State check: opacity under 0.6, cursor `default`, and not one pixel changes on hover or press (12 failures before the rule).
+
+### 17.13 Keyboard focus on toggles (2026-12-22, follow-up)
+
+With the renderer's tab stops, a focused switch, checkbox or radio showed two marks: the theme ring on the track or box
+and the browser's own outline around the whole row. The row now has a transparent outline (still painted under forced
+colours); the ring on the mark is the one focus mark. State check: with page focus emulated, switch, checkbox, radio and
+tab are focused as the keyboard does; each must show the ring and no second outline (12 failures before the rule).
