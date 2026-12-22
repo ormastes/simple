@@ -72,6 +72,7 @@ pub mod serial;
 pub mod ratatui_tui;
 pub mod screenshot_sffi;
 pub mod engine2d_simd_ops;
+pub mod mlkem_simd_ops;
 pub mod simd;
 pub mod simd_aes_ops;
 pub mod simd_byte_ops;
@@ -371,6 +372,7 @@ pub use sffi::{
     rt_alloc, rt_free, rt_function_not_found, rt_interp_call, rt_interp_eval, rt_memcpy, rt_memset,
     rt_method_not_found, rt_ptr_read_i64, rt_ptr_read_u8, rt_ptr_to_value, rt_ptr_write_bytes_raw_shim,
     rt_ptr_write_i32, rt_ptr_write_i64, rt_ptr_write_u8, rt_value_as_bool, rt_value_as_float, rt_value_as_int,
+    rt_value_as_int_wide,
     rt_value_as_u64, rt_value_u64, rt_value_bool, rt_value_compare, rt_value_eq, rt_value_float, rt_value_int,
     rt_value_is_array, rt_value_is_bool, rt_value_is_float, rt_value_is_heap, rt_value_is_int, rt_value_is_nil,
     rt_value_nil, rt_value_not_callable, rt_value_to_ptr, rt_value_truthy, rt_value_unbox_int,
@@ -574,6 +576,10 @@ pub use sffi::{
     rt_xxhash_write,
 };
 pub use engine2d_simd_ops::{rt_simd_copy_row_u32, rt_simd_fill_row_u32};
+pub use mlkem_simd_ops::{
+    rt_mlkem_ntt_simd_backend, rt_mlkem_ntt_simd_batch, rt_mlkem_ntt_simd_hits,
+    rt_mlkem_ntt_simd_observed_rvv_vlen_bits, rt_mlkem_ntt_simd_reset,
+};
 
 // Re-export atomic operations SFFI functions
 pub use sffi::{
