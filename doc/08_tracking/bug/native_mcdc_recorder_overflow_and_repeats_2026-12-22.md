@@ -1,0 +1,35 @@
+# Native MC/DC loses evaluations and overflows the runner's output limit
+
+**Status:** fixed. Found 2026-12-22 while working on TODO 1577.
+
+**Symptom:** `fat32_atomic_replace_recovery_spec.spl` passes natively, but its
+evidence reports `counters|25976|0`: 25,976 of 32,484 evaluations were dropped.
+
+**Causes and fixes** (`src/app/test_runner/nogc_sync_mut/test_runner_mcdc_runtime.spl`)
+
+- The compiler honours `SIMPLE_MCDC_OWNER_BYTES` and `SIMPLE_MCDC_GLOBAL_BYTES`,
+  but the recorder in the spec always used the 1 MiB default. It now uses them.
+- With 8 MiB nothing was dropped, but the evidence was 6.0 MB and the runner
+  failed the spec with "child output was truncated". Only 132 of 31,956
+  evaluations were distinct. Repeats are now removed; the output is 325 KB and the
+  list of missing conditions is unchanged.
+
+The default recorder is still 1 MiB, so a long spec must set
+`SIMPLE_MCDC_OWNER_BYTES`. Removing repeats while recording would avoid that.
+
+**Spec:** `test/01_unit/app/test_runner/mcdc_recorder_size_spec.spl`.
+
+## Measured FAT32 coverage
+
+Native LLVM, aarch64 Linux, `SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1`,
+`SIMPLE_MCDC_MODE=on`, `SIMPLE_MCDC_INCLUDE=src/os/kernel/fs/`. The available test
+runner predates a fix that keeps the evidence, so the kept spec binary was run
+directly and its output given to `test_mcdc_lane_main.spl`.
+
+| Spec | Passed | Conditions covered |
+|---|---|---|
+| `fat32_alloc_spec.spl` | 19 of 19 | 16 of 812 |
+| `fat32_atomic_replace_recovery_spec.spl` | 19 of 19 | 42 of 812 |
+| Both | 38 of 38 | at least 58 of 812 |
+
+The combined figure is a lower bound: conditions missing from both reports.
