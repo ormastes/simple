@@ -1,7 +1,7 @@
 # Cached phase2 resolves the resource-scope shell local as a function
 
 Canonical ID: `phase2_resource_scope_shell_shadow_2026_10_28`
-Status: wait-verify (2026-12-08 ARM64 audit; HIR/MIR/runtime specs verified, source workaround still active pending original-name native retirement on rebuilt producer).
+Status: closed. (2026-12-22, Wave 3 Lane 3 — `rc.78` ARM64 Cranelift native ELF `shell_shadow.spl` PASS + `local_shadows_function_name_spec.spl` 5/5 + `resource_scope_shell_shadow_runtime_spec.spl` 6/6; zero `@workaround` markers remain in `resource_scope.spl` or `src/app/test_runner/`.)
 Owner: compiler local-name/function-value resolution; next admitted compiler rebuild.
 
 After PR #5170 repaired capture pointer/length transport, the native runner still
