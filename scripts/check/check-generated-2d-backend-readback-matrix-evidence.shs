@@ -38,6 +38,30 @@ fi
 mkdir -p "$BUILD_DIR" "$(dirname -- "$REPORT_PATH")"
 rm -f "$ENV_PATH" "$ROWS_PATH" "$REPORT_PATH"
 
+normalize_required_backends() {
+    # This function runs in the command substitution so globbing stays
+    # disabled only while splitting the selector on shell whitespace.
+    set -f
+    seen=
+    for name in $1; do
+        case "$name" in
+            cuda|opencl|vulkan|metal|rocm) ;;
+            *) printf 'unknown required backend: %s\n' "$name" >&2; return 64 ;;
+        esac
+        case " $seen " in
+            *" $name "*) printf 'duplicate required backend: %s\n' "$name" >&2; return 64 ;;
+        esac
+        seen="${seen:+$seen }$name"
+    done
+    if [ -z "$seen" ]; then
+        printf '%s\n' 'required backend list is empty' >&2
+        return 64
+    fi
+    printf '%s\n' "$seen"
+}
+
+REQUIRED_BACKENDS="$(normalize_required_backends "$REQUIRED_BACKENDS")" || exit $?
+
 value_of() {
     env_file="$1"
     key="$2"
@@ -975,6 +999,46 @@ SH
         echo "self_test_reason=darwin-metal-not-required"
         exit 1
     fi
+
+    run_scope_fixture() {
+        GENERATED_2D_REQUIRED_BACKENDS="$1" \
+            BUILD_DIR="$2" REPORT_PATH="$2/report.md" \
+            PORTABLE_TOOLCHAIN_SCRIPT="$self_dir/no-toolchain.shs" \
+            CUDA_READBACK_SCRIPT="$self_dir/cuda_pass_with_proof.shs" \
+            OPENCL_READBACK_SCRIPT="$self_dir/opencl_pass_with_proof.shs" \
+            VULKAN_READBACK_SCRIPT="$self_dir/vulkan_pass_with_proof.shs" \
+            METAL_READBACK_SCRIPT="$self_dir/metal_unavailable.shs" \
+            ROCM_READBACK_SCRIPT="$self_dir/rocm_unavailable.shs" \
+            sh "$0" >"$2/stdout.log" 2>"$2/stderr.log"
+    }
+    scope_dir="$self_dir/scope"
+    mkdir -p "$scope_dir"
+    if ! run_scope_fixture "$(printf ' cuda\topencl\n vulkan  ')" "$scope_dir" \
+        || ! grep -qx 'generated_2d_backend_matrix_status=pass' "$scope_dir/evidence.env" \
+        || ! grep -qx 'generated_2d_backend_matrix_required_backends=cuda opencl vulkan' "$scope_dir/evidence.env" \
+        || ! grep -qx 'generated_2d_backend_matrix_metal_verdict=host-unavailable' "$scope_dir/evidence.env"; then
+        echo "self_test_status=fail"
+        echo "self_test_reason=valid-explicit-required-backends-failed"
+        exit 1
+    fi
+
+    reject_scope_fixture() {
+        scope_case_dir="$self_dir/$1"
+        mkdir -p "$scope_case_dir"
+        cp "$scope_dir/evidence.env" "$scope_case_dir/evidence.env"
+        code=0
+        run_scope_fixture "$2" "$scope_case_dir" || code=$?
+        if [ "$code" -ne 64 ] || [ -e "$scope_case_dir/evidence.env" ] \
+            || ! grep -Fxq "$3" "$scope_case_dir/stderr.log"; then
+            echo "self_test_status=fail"
+            echo "self_test_reason=invalid-required-backends-accepted:$1"
+            exit 1
+        fi
+    }
+    reject_scope_fixture scope-unknown 'cuda opencl vulkan metall' 'unknown required backend: metall'
+    reject_scope_fixture scope-duplicate 'cuda opencl vulkan cuda' 'duplicate required backend: cuda'
+    reject_scope_fixture scope-empty '' 'required backend list is empty'
+
     set +e
     BUILD_DIR="$self_dir/optional_run" \
         REPORT_PATH="$self_dir/optional_report.md" \
