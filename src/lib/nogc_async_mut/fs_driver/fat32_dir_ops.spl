@@ -124,6 +124,9 @@ fn fat32_create_file(mut core: Fat32Core, path: text) -> Result<[u32], text>:
     val image = core._read_dir_image(chain)?
     val slot = _fat32_free_slot(image)?
     val new_cluster = core.alloc_cluster()?
+    # Else the entry can be on the disk while the table still has its cluster as
+    # free, and the next new file gets the same cluster.
+    core._order_writes()?
     val placed = _fat32_place_entry(core, chain, image, slot, _fat32_new_entry(field, 0x20u8, new_cluster))
     core.invalidate_dentry_cache()
     if placed.is_err():
@@ -174,7 +177,7 @@ fn fat32_unlink(mut core: Fat32Core, path: text) -> Result<(), text>:
         return Err("file not found")
     if (record.attr & FAT32_ATTR_DIRECTORY) != 0u8:
         return Err("is a directory")
-    _fat32_remove(core, parent.cluster, record)
+    _fat32_remove(core, parent, record)
 
 fn fat32_rmdir(mut core: Fat32Core, path: text) -> Result<(), text>:
     val parent = _fat32_parent(core, path)?
@@ -189,15 +192,33 @@ fn fat32_rmdir(mut core: Fat32Core, path: text) -> Result<(), text>:
     val image = core._read_dir_image(chain)?
     if not fat32_next_record(image, 0).at_end:
         return Err("directory not empty")
-    _fat32_remove(core, parent.cluster, record)
+    _fat32_remove(core, parent, record)
 
-fn _fat32_remove(mut core: Fat32Core, dir_cluster: u32, record: Fat32DirRecord) -> Result<(), text>:
+fn _fat32_check_data(mut core: Fat32Core, parent: Fat32Parent, data: [u32], is_file: bool) -> Result<(), text>:
+    """Refuse to free clusters that a directory uses. A damaged entry can point
+    at the root or at another directory, and then all files in it would be lost."""
+    for directory in parent.ancestors:
+        for cluster in core.follow_chain(directory)?:
+            if data.contains(cluster):
+                return Err("FAT32 directory entry is damaged")
+    if is_file and data.len() > 0:
+        # A directory starts with an entry "." that has its own first cluster.
+        val start = core.read_cluster(data[0])
+        if start.is_ok():
+            val image = start.unwrap()
+            val is_dir = (image[11] & FAT32_ATTR_DIRECTORY) != 0u8
+            if image[0] == 0x2Eu8 and image[1] == 0x20u8 and is_dir and fat32_entry_cluster(image, 0) == data[0]:
+                return Err("FAT32 directory entry is damaged")
+    Ok(())
+
+fn _fat32_remove(mut core: Fat32Core, parent: Fat32Parent, record: Fat32DirRecord) -> Result<(), text>:
     # Read both chains first: a damaged chain must not leave a half-done delete.
-    val dir_chain = core.follow_chain(dir_cluster)?
+    val dir_chain = core.follow_chain(parent.cluster)?
     var data: [u32] = []
     val is_file = (record.attr & FAT32_ATTR_DIRECTORY) == 0u8
     if record.cluster >= 2u32:
         data = core.follow_chain(record.cluster)?
+        _fat32_check_data(core, parent, data, is_file)?
         if is_file:
             core._prepare_file_unlink(record.cluster)?
     val marked = _fat32_mark_deleted(core, dir_chain, record)
@@ -240,6 +261,7 @@ fn fat32_replace(mut core: Fat32Core, source_path: text, target_path: text) -> R
     var old_data: [u32] = []
     if target.cluster >= 2u32 and target.cluster != source.cluster:
         old_data = core.follow_chain(target.cluster)?
+        _fat32_check_data(core, target_parent, old_data, true)?
         core._prepare_file_unlink(target.cluster)?
     val was_clean = _fat32_begin_rename(core, source_chain, source_image, source)?
     # Everything but the name comes from the source.

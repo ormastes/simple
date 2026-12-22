@@ -25,6 +25,8 @@ struct DsDisk:
     writes_left: i64        # -1 means no limit; at 0 every write fails
 
 var _ds_disks: [DsDisk] = []
+# The FAT as it was at the last flush, of any disk.
+var _ds_flushed_fat: [u8] = []
 
 fn _ds_put_u32(data: [u8], off: i64, value: i64) -> [u8]:
     var out = data
@@ -90,6 +92,7 @@ impl BlockDevice for DsDevice:
         512u32
 
     me fn flush() -> Result<bool, text>:
+        _ds_flushed_fat = _ds_disks[self.disk].sectors[DS_FAT]
         Ok(true)
 
 fn _ds_limit(disk: i64, writes: i64):
@@ -461,6 +464,54 @@ describe "FAT32 free cluster count":
         _ds_write(core, "/A.TXT", [65u8])
         for byte in _ds_disks[device.disk].sectors[1]:
             expect(byte.to_i64()).to_equal(0)
+
+describe "FAT32 damaged and reordered disks":
+    it "never frees the clusters of a directory for a damaged file entry":
+        for change in ["unlink", "replace", "rmdir"]:
+            # The entry of A points at the root, at the second cluster of the
+            # root, or at a directory next to it.
+            for damage in [2, 100, 0]:
+                val device = DsDevice.new()
+                _ds_set_fat(device.disk, 2, 100)
+                _ds_set_fat(device.disk, 100, DS_EOC)
+                var core = _ds_core(device)
+                expect(_ds_error(core.mkdir("/SUB"))).to_equal("no error")
+                if change == "rmdir":
+                    expect(_ds_error(core.mkdir("/A.TXT"))).to_equal("no error")
+                else:
+                    _ds_write(core, "/A.TXT", [65u8])
+                _ds_write(core, "/B.TXT", [66u8])
+                val directory = _ds_entry_byte(device.disk, 0x53u8, 26)
+                val target = if damage == 0: directory else: damage
+                # An empty directory may go, also when two names have it.
+                if change != "rmdir" or damage != 0:
+                    _ds_edit_entry(device.disk, 0x41u8, 26, target)
+                    var again = _ds_core(device)
+                    val outcome = if change == "unlink": again.unlink("/A.TXT") elif change == "rmdir": again.rmdir("/A.TXT") else: again.replace("/B.TXT", "/A.TXT")
+                    expect(_ds_error(outcome)).to_equal("FAT32 directory entry is damaged")
+                    val fat = _ds_disks[device.disk].sectors[DS_FAT]
+                    expect(fat[8].to_i64()).to_equal(100)
+                    expect(fat[100 * 4].to_i64() != 0).to_equal(true)
+                    expect(fat[directory * 4].to_i64() != 0).to_equal(true)
+
+    it "never shows a new file before its cluster is marked as used":
+        var stop = 0
+        var done = false
+        while not done and stop < 20:
+            val device = DsDevice.new()
+            var core = _ds_core(device)
+            _ds_limit(device.disk, stop)
+            done = core.create_file("/A.TXT").is_ok()
+            # The disk wrote the directory, but not the table, before the cut.
+            var state = _ds_disks[device.disk]
+            state.sectors[DS_FAT] = _ds_flushed_fat
+            state.writes_left = -1
+            _ds_disks[device.disk] = state
+            if _ds_entry_at(device.disk, 0x41u8) >= 0:
+                val cluster = _ds_entry_byte(device.disk, 0x41u8, 26)
+                expect(_ds_flushed_fat[cluster * 4].to_i64() != 0).to_equal(true)
+            stop = stop + 1
+        expect(done).to_equal(true)
 
 describe "FAT32 allocation tables":
     it "keeps both copies equal":
