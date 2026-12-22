@@ -45,7 +45,8 @@ kernel structs lack. The kernel's `rt_gc_*` functions are empty.
 
 | Memory | Covered by |
 |---|---|
-| Module variables, C globals, caches | `__data_start` to `__bss_end`, without the heap and the two side tables |
+| Module variables, C globals, caches | `__data_start` to `__bss_end`, without the heap and the records of the allocator and the collector |
+| Page tables, device rings, memory of processes | every page the page allocator has marked as given out |
 | Boot stacks of other processors, interrupt stack, system call stack, ring 3 resume buffer | same range, all in `.bss` |
 | Linker-script heap (16 MB) | `__heap_start` to `__heap_end` |
 | Current stack | stack pointer to `_stack_top` |
@@ -75,10 +76,22 @@ Not recognised, with the reason it does not occur across a collection:
 | Address in the upper 32 bits | `rt_gui_draw_text` | linked, but nothing calls it; when it runs it sets `simpleos_packed_address_seen` and the collector refuses from then on |
 | Two 32-bit halves | virtio descriptors | halves are adjacent and form the 8-byte address |
 | Hash of an address | text literal cache | the full address is stored beside it |
-| Unaligned inside a heap block, or XORed | none found by reading; mode 3 is the test | - |
+| Unaligned inside a heap block | none | counted in modes 2 and 3 (`unaligned_start`); the hits so far lie in texts and number tables, none in a struct, enum or closure |
+| XORed | none found by reading | mode 3 is the test |
 
-Pages of the physical page allocator are not scanned. In this kernel they hold
-page tables and device rings. This was found by reading the callers, not by a test.
+### Assumptions, and what checks them
+
+| Assumption | Check |
+|---|---|
+| Fields inside blocks are aligned | modes 2 and 3 read every kept block at the seven other offsets too. In the rehearsal a struct with bool, i32, u8 and text fields, an array of it, an enum and a closure kept their texts through every collection |
+| No address is passed in 32 bits | refuses after the first call of `rt_gui_draw_text` |
+| One processor, known stack, no struct registry | refuses otherwise |
+| A word that names a dead block is noise | each is printed with the block that holds it (`[heap] find dead`) |
+| Only the three pinned allocators give a device an address nothing else stores | by reading; `held_written` in mode 2 on a machine with devices is the test. The rehearsal has none |
+| No interrupt handler holds an address only in a register | by reading; interrupts are masked and saved states lie in `.bss` or on the stack |
+| The pages of the page allocator are read completely | self-check with a made-up bitmap only; the rehearsal starts no page allocator |
+
+The last three rows are why the first boot with the collector should use mode 2.
 
 ## Cost
 
