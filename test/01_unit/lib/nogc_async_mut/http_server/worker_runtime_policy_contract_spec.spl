@@ -1,7 +1,16 @@
 use std.spec
 use std.io.file_read_text
-use std.http_server.server.{HttpServer}
-use std.http_server.types.{default_server_config}
+use std.concurrent.channel.{channel_new}
+use std.http_server.error.{HttpServerError}
+use std.http_server.handler.{HandlerRegistry}
+use std.http_server.router.{AsyncRouter}
+use std.http_server.server.{HttpServer, build_default_pipeline}
+use std.http_server.types.{ServerConfig, default_server_config}
+use std.http_server.worker_owner.{Worker}
+use std.nogc_sync_mut.io.tcp.{TcpListener}
+
+fn new_worker(config: ServerConfig) -> Result<Worker, HttpServerError>:
+    Worker.create(0, config, AsyncRouter.new([]), build_default_pipeline(), HandlerRegistry.new(), channel_new(), None)
 
 describe "HTTP server runtime worker policy":
     it "keeps only the unavailable-thread fallback inline and never joins its invalid handle":
@@ -44,17 +53,15 @@ describe "HTTP server runtime worker policy":
         expect(worker_source).to_contain("status.send(\"drained\")")
         expect(worker_source.contains("self.control.send(\"drained\")")).to_equal(false)
 
-    it "releases the listener when TLS construction fails after bind":
-        val worker_source = file_read_text(
-            "src/lib/nogc_async_mut/http_server/worker_owner.spl")
-        val cert_failure = worker_source.index_of(
-            "certificate load failed: \{msg\}")
-        val key_failure = worker_source.index_of(
-            "private key load failed: \{msg\}")
-        val first_close = worker_source.index_of("tcp_backend_close(listen_fd)")
-        expect(cert_failure).to_be_greater_than(first_close)
-        expect(key_failure).to_be_greater_than(cert_failure)
-        expect(worker_source.count("tcp_backend_close(listen_fd)")).to_equal(2)
+    it "holds no listener after a worker with TLS was refused":
+        var config = default_server_config()
+        config.listen_addr = "127.0.0.1:47420"
+        config.tls_enabled = true
+        expect(new_worker(config).is_err()).to_equal(true)
+        # No SO_REUSEPORT here: this fails while anything holds the address.
+        match TcpListener.bind(config.listen_addr):
+            Ok(listener): listener.close()
+            Err(_): expect("address").to_equal("free")
 
     it "keeps the h2c transition ordered: settings, consume, flush, rearm":
         # The h2c transition moved to worker_connection_extensions.spl and now
