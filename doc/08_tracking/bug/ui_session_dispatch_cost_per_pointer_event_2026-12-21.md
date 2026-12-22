@@ -29,7 +29,8 @@ each rebuilding the Draw IR hit forest.
 
 ## Fix direction
 
-- Coalesce `move` per frame in the host loop (deliver the latest only).
+- Drop a `move` when a newer one is already buffered (deliver the latest only).
+  Never hold a move for a later frame; see the rate-limit note under "Remaining".
 - Skip the tree diff / access snapshot sync for pure hover when `update_state`
   leaves the tree unchanged.
 - Compute the chrome dispatch once per event in `wm_bridge` and reuse it.
@@ -97,16 +98,38 @@ bump the revision; `get_props` == `get_prop`).
 - `up` still computes a fresh layout in `widget_dispatch_pointer_up` (the
   reuse is move-only) plus `widget_clear_pressed` walks (~10.5 ms); `down` unchanged.
 - `_host_wm_scene_from_session` (~1.9 ms) and `UISession.dispatch_to_surface`
-  surface swaps are still per event; a frame-level `move` coalescer in the
-  host loop would cap hover at one dispatch per frame.
+  surface swaps are still per event; dropping superseded buffered moves (see the
+  rate-limit note below) would cut the number of hover dispatches.
 - The underlying 60-130 us per widget-store read is an interpreter cost of
   indexing module-global bucket arrays; not addressed here.
 - No hover rate limit (2026-12-22): on a 120/144 Hz display raw moves arrive every
   8.3 / 6.9 ms, at or under the ~8 ms dispatch cost, so hover can queue up and lag.
   `HostWmPointerLane` (`wm_bridge.spl`) only drops a repeated position. It must not
-  hold a move for a later frame: the `/ui` loop blocks in `_read_ws_frame_conn` with
-  no idle tick, so a held trailing hover would be lost. The right fix is to drop a move
+  hold a move for a later frame: the `/ui` loop currently blocks in
+  `_read_ws_frame_conn` with no idle tick, so a held trailing hover would be lost.
+  That is how the loop works today, not a hard limit: `TcpStream.set_read_timeout`
+  exists (`io/tcp.spl`), so a tick could be added for TCP. The exact reads would then
+  have to survive a timeout in the middle of a frame, and TLS needs the same. The right fix is to drop a move
   when a newer one is already buffered, but the loop cannot see that today:
   `ConnStream.read_bytes` is a blocking exact read, and neither it nor `TcpStream`
   has a peek/readable/pending query. Needed: such a query for TCP and TLS, then
   drain consecutive buffered `move` frames before dispatch and keep the newest.
+
+## Host WM pointer lane follow-ups (Fable review of 587b12f9074, 2026-12-22)
+
+Not performance items; filed here because they concern the same frames. None is
+fixed yet. Found by reading the code, not reproduced.
+
+1. **Press origin is shared between connections.** `host_wm_press_origin` is on
+   `UISession`, while `HostWmPointerLane` is per socket. `tls_serve_loop.spl` starts
+   one handler thread per connection with the same `server`, which owns the one
+   `UISession`, so another connection's idle hover (`buttons` 0) can clear a press
+   that is still held. Move the press origin onto the lane. Check first whether the
+   threads really share that object, and if so whether the other session writes are
+   safe.
+2. **Malformed `buttons`.** `null` or a non-numeric value must mean "not reported"
+   (-1), not "released" (0). Today only a missing field maps to -1.
+3. **Reconcile runs after dedupe.** A hover dropped as a repeated position never
+   reaches `reconcile_host_wm_press`. Reconcile first.
+4. **Missing specs.** A content press with `buttons` != 0 whose release reaches the
+   content; a wheel with `buttons` 0; malformed `buttons`; two lanes on one session.
