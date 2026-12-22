@@ -1,0 +1,91 @@
+"""
+Purpose: Pin that a font face switch costs no native provider open, and that
+the pixels drawn across face switches are exact.
+
+A page whose headings and paragraphs use two faces switches face for every
+run. Each switch asked the 15 candidate paths of the optional native font
+provider again; on a host without the provider every one of those opens
+failed, at about 0.8 ms each on Windows. 61 switches took 725 ms of a 1 s
+frame at 7680x4320, more than all drawing. An absent provider path is now
+opened once per process.
+Audience: text-layout / Engine2D font maintainers.
+"""
+
+"""
+Traceability: REQ-TEXT-LAYOUT-FACE-SWITCH-PROVIDER-001 — a face switch opens no provider path already known to be absent, and changes no pixel.
+"""
+# @tag: unit, text_layout, font, engine2d
+# @cover src/lib/nogc_sync_mut/sffi/spl_fonts.spl 1%
+use std.spec.*
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.nogc_sync_mut.encoding.font_registry_io.{selected_font_asset_identity_for_path}
+use std.nogc_sync_mut.sffi.spl_fonts.{FontRasterizer, font_provider_open_attempts}
+
+val SANS = "assets/fonts/google-fonts/ofl/nunito/Nunito[wght].ttf"
+val MONO = "assets/fonts/google-fonts/ofl/notosansmono/NotoSansMono[wdth,wght].ttf"
+val WIDTH: i32 = 200
+val HEIGHT: i32 = 60
+val INK = 0xff1d4ed8u32
+val PAPER = 0xffffffffu32
+
+fn draw_two_faces(eng: Engine2D) -> [u32]:
+    var e = eng
+    e.clear(PAPER)
+    assert_true(e.select_font_identity(selected_font_asset_identity_for_path(SANS)))
+    e.draw_text(4, 6, "Section 7", INK, 20)
+    assert_true(e.select_font_identity(selected_font_asset_identity_for_path(MONO)))
+    e.draw_text(4, 34, "lazy dog 42", INK, 16)
+    e.read_pixels()
+
+fn mismatches(a: [u32], b: [u32]) -> i64:
+    if a.len() != b.len():
+        return -1
+    var n: i64 = 0
+    var i: i64 = 0
+    while i < a.len():
+        if a[i] != b[i]:
+            n = n + 1
+        i = i + 1
+    n
+
+fn position_hash(px: [u32]) -> i64:
+    var h: i64 = 7
+    var i: i64 = 0
+    while i < px.len():
+        h = (h * 1000003 + (px[i] as i64) + i) % 2147483629
+        i = i + 1
+    h
+
+fn ink_count(px: [u32]) -> i64:
+    var n: i64 = 0
+    for p in px:
+        if p != PAPER:
+            n = n + 1
+    n
+
+describe "A font face switch":
+    it "opens an absent provider path once per process":
+        val before = font_provider_open_attempts()
+        expect(FontRasterizer.load("build/lib/no-such-font-provider.so", SANS).loaded_generation <= 0).to_equal(true)
+        val first = font_provider_open_attempts()
+        expect(first - before <= 1).to_equal(true)
+        expect(FontRasterizer.load("build/lib/no-such-font-provider.so", MONO).loaded_generation <= 0).to_equal(true)
+        expect(font_provider_open_attempts()).to_equal(first)
+
+    it "opens no provider once both faces are loaded, and draws the same pixels":
+        var warm = Engine2D.create_with_backend(WIDTH, HEIGHT, "software")
+        val reference = draw_two_faces(warm)
+        val opened = font_provider_open_attempts()
+        var round = 0
+        while round < 3:
+            expect(mismatches(draw_two_faces(warm), reference)).to_equal(0)
+            round = round + 1
+        expect(font_provider_open_attempts()).to_equal(opened)
+
+        step("a fresh engine draws those pixels too")
+        var fresh = Engine2D.create_with_backend(WIDTH, HEIGHT, "software")
+        expect(mismatches(draw_two_faces(fresh), reference)).to_equal(0)
+
+        step("the frame is the one drawn before the change")
+        expect(ink_count(reference)).to_equal(770)
+        expect(position_hash(reference)).to_equal(830427238)
