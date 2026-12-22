@@ -1684,6 +1684,25 @@ impl<'a> MirLowerer<'a> {
                 }
                 dest
             })?;
+            // The ABI leaves the upper bits of a narrow C result undefined, and a
+            // zero-extended `-1` read as 4294967295 (`close(fd) < 0` was false).
+            // seed_i32_extern_return_not_sign_extended_2026-12-22
+            let dest = if matches!(expr_ty, TypeId::I8 | TypeId::I16 | TypeId::I32)
+                && self.extern_fn_name_set.contains(name.as_str())
+            {
+                self.with_func(|func, current_block| {
+                    let narrow = func.new_vreg();
+                    func.block_mut(current_block).unwrap().instructions.push(MirInst::Cast {
+                        dest: narrow,
+                        source: dest,
+                        from_ty: TypeId::I64,
+                        to_ty: expr_ty,
+                    });
+                    narrow
+                })?
+            } else {
+                dest
+            };
             // Recorded only when the call went to `name` itself (or the
             // `$dupN` definition of it that matches the arguments).
             self.last_plain_call = (specialized_call_target == call_target_name).then(|| (name.clone(), dest));
