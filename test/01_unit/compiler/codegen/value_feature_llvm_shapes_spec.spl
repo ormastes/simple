@@ -123,17 +123,30 @@ val struct_src = "struct Pt:\n" +
     "    val p = Pt(x: 1, y: 2)\n" +
     "    p.shifted(5).shifted(-1).norm1()\n"
 
-val closure_src = "fn make_adder(k: i64) -> fn(i64) -> i64:\n" +
+# A closure may write through a captured reference (`box.n = ..`); assigning the
+# captured local itself is a compile error (owner ruling 2026-09-27).
+val closure_src = "class Box:\n" +
+    "    n: i64\n" +
+    "\n" +
+    "fn make_adder(k: i64) -> fn(i64) -> i64:\n" +
     "    \\x: x + k\n" +
     "\n" +
     "fn apply_twice(f: fn(i64) -> i64, v: i64) -> i64:\n" +
     "    f(f(v))\n" +
     "\n" +
     "fn run() -> i64:\n" +
+    "    val acc = Box(n: 0)\n" +
+    "    val bump = \\n:\n" +
+    "        acc.n = acc.n + n\n" +
+    "        acc.n\n" +
+    "    bump(2)\n" +
+    "    apply_twice(make_adder(10), acc.n)\n"
+
+val captured_write_src = "fn run() -> i64:\n" +
     "    var acc = 0\n" +
     "    val bump = \\n: acc = acc + n\n" +
     "    bump(2)\n" +
-    "    apply_twice(make_adder(10), acc)\n"
+    "    acc\n"
 
 val option_result_src = "fn pick(flag: bool) -> i64?:\n" +
     "    if flag:\n" +
@@ -196,6 +209,13 @@ describe "LLVM codegen breadth: value features":
 
     it "emits well-formed IR for closures capturing by value and by mutation":
         expect_well_formed(closure_src, 3)
+
+    it "refuses a closure that assigns a captured local":
+        # The parser reports it and leaves an error node, which must not lower silently.
+        val messages = shape(captured_write_src).messages
+        expect(messages.len()).to_equal(2)
+        expect(messages[0]).to_contain("unsupported expression kind")
+        expect(messages[1]).to_contain("E-MIR-EXPR-Error")
 
     it "emits well-formed IR for Option/Result construction, ??, unwrap_or and match":
         expect_well_formed(option_result_src, 3)
