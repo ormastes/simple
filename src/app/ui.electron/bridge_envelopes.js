@@ -215,6 +215,12 @@ function simpleDomRuntime() {
         return node;
     }
 
+    // The marker belongs to page code; in server markup it would make a node that
+    // no later render can patch or remove.
+    function dropMarker(root) {
+        root.querySelectorAll('[data-simple-owned]').forEach(function(node) { node.removeAttribute('data-simple-owned'); });
+    }
+
     // moveBefore (Chromium 133+) keeps focus and running animations; plain
     // re-insertion restarts them and remains the fallback.
     function place(parent, node, before) {
@@ -343,10 +349,12 @@ function simpleDomRuntime() {
         // Nothing to preserve in an empty container.
         if (!el.firstChild) {
             el.innerHTML = html;
+            dropMarker(el);
             return;
         }
         var template = document.createElement('template');
         template.innerHTML = html;
+        dropMarker(template.content);
         morphChildren(el, template.content);
     }
 

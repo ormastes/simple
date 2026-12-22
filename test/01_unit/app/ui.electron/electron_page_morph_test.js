@@ -87,6 +87,18 @@ test('list rows keep their node when a row is inserted above', async p => {
   assert.deepStrictEqual(await p.js(`[...document.querySelectorAll('li')].map(l => l.dataset.index + l.textContent)`), ['0new', '1a', '2b']);
 });
 
+test('server markup that carries data-simple-owned is patched like any other', async p => {
+  const html = n => `<div data-simple-owned="" class="srv">${n}<b data-simple-owned>${n}</b></div><p>${n}</p>`;
+  await p.render(html(0));
+  await p.js(`(() => { const s = document.createElement('i'); s.className = 'page'; s.setAttribute('data-simple-owned', ''); document.getElementById('app').prepend(s);
+    document.querySelector('.srv').append(s.cloneNode()); return 1; })()`);
+  for (let n = 1; n <= 5; n++) await p.render(html(n));
+  assert.deepStrictEqual(await p.js(`[document.querySelectorAll('.srv').length, document.querySelectorAll('b').length, document.querySelector('.srv').textContent, document.querySelectorAll('.page').length]`),
+    [1, 1, '55', 2]);
+  await p.render('<p>end</p>');
+  assert.deepStrictEqual(await p.js(`[document.querySelectorAll('.srv').length, document.querySelectorAll('.page').length]`), [0, 1]);
+});
+
 // ---- patching ----
 
 test('nodes the server no longer sends are removed, attributes and text follow', async p => {
