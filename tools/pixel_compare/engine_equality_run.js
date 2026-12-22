@@ -20,7 +20,8 @@
 //      SCRIPT_SNAPSHOT_EXE = native build of script_snapshot_jobs.spl, for script pages.
 //      RENDER_JOBS_BUILD_NOTE labels the table and every sheet (e.g. a local link aid).
 //
-// Exact equality is the only pass. RGB is compared, not alpha.
+// Exact equality is the only pass. RGB is compared with Chromium; our own frames
+// must also be fully opaque and the same when drawn twice in one process.
 // Text: our glyphs are drawn like Chromium's on Linux; Chromium on Windows uses
 // DirectWrite. LINUX_REFERENCE_DIR = the folder set up by linux_reference_fetch.shs:
 // whole pages are then compared with Electron on Linux (WSL), and the Windows
@@ -45,8 +46,9 @@ function readArgb(file) {
   const w = +m[1], h = +m[2], px = b.subarray(m[0].length);
   if (px.length !== w * h * 4) throw new Error("truncated ARGB file: " + file);
   const rgb = Buffer.alloc(w * h * 3);
-  for (let i = 0; i < w * h; i++) px.copy(rgb, i * 3, i * 4 + 1, i * 4 + 4);
-  return { w, h, rgb };
+  let clear = 0; // px that are not fully opaque; a page picture has none
+  for (let i = 0; i < w * h; i++) { px.copy(rgb, i * 3, i * 4 + 1, i * 4 + 4); if (px[i * 4] !== 255) clear++; }
+  return { w, h, rgb, clear };
 }
 
 function readElectron(file) {
@@ -159,7 +161,8 @@ function parseFrameLines(log) {
       f.newSubmits = Number(f.submits) - submitsBefore;
       submitsBefore = Number(f.submits);
     }
-    frames[f.t] = f;
+    // Second drawing of the same page in the same process (see runSimple).
+    if (/_again\.argb$/.test(f.out || "")) { if (frames[f.t]) frames[f.t].again = f; } else frames[f.t] = f;
   }
   return frames;
 }
@@ -185,6 +188,18 @@ function notSupported(f) {
   const v = (f && f.not_applied) || "";
   return v ? "not supported: " + v.replace(/-/g, " ") : "";
 }
+
+// The same page drawn twice in one process must give the same bytes, alpha
+// included. "" when it does, else what differs. Both files are ARGB8888.
+function notRepeatable(first, again) {
+  if (!first || !again) return "NOT-REPEATABLE no second frame";
+  if (first.length !== again.length) return "NOT-REPEATABLE another size";
+  let px = 0;
+  for (let i = first.indexOf(10) + 1; i < first.length; i += 4) if (first.readUInt32BE(i) !== again.readUInt32BE(i)) px++;
+  return px ? `NOT-REPEATABLE ${px} px differ between two drawings` : "";
+}
+
+const notOpaque = img => img.clear ? `NOT-OPAQUE ${img.clear} px` : "";
 
 function selftest() {
   const same0 = () => ({ mismatches: 0, over2: 0, mean: 0, max: 0, bbox: null });
@@ -256,6 +271,22 @@ function selftest() {
   assert.match(badReference(null, "software", "x"), /no reference/);
   assert.match(badReference({ ...good, mode: "gpu" }, "software", "x"), /is gpu/);
   assert.match(badReference(good, "software", "y"), /another version/);
+  const drawn = parseFrameLines(line.replace("out=x", "out=x_t50.argb") + "\n" + line.replace("out=x", "out=x_t50_again.argb").replace("submits=4", "submits=5"))["50"];
+  assert.strictEqual(drawn.out, "x_t50.argb");
+  assert.strictEqual(notVulkan(drawn), "");
+  assert.strictEqual(notVulkan(drawn.again), "");
+  const raw = (...v) => Buffer.concat([Buffer.from("ARGB8888 2 1\n"), Buffer.from(v)]);
+  const one1 = raw(255, 1, 2, 3, 255, 4, 5, 6);
+  assert.strictEqual(notRepeatable(one1, raw(255, 1, 2, 3, 255, 4, 5, 6)), "");
+  assert.match(notRepeatable(one1, raw(255, 1, 2, 3, 255, 4, 5, 7)), /1 px/);
+  assert.match(notRepeatable(one1, raw(38, 1, 2, 3, 255, 4, 5, 6)), /1 px/); // alpha only
+  assert.match(notRepeatable(one1, null), /no second frame/);
+  const tmp = path.join(require("os").tmpdir(), `engine_equality_selftest_${process.pid}.argb`);
+  fs.writeFileSync(tmp, raw(255, 1, 2, 3, 38, 4, 5, 6));
+  assert.strictEqual(notOpaque(readArgb(tmp)), "NOT-OPAQUE 1 px");
+  fs.writeFileSync(tmp, one1);
+  assert.strictEqual(notOpaque(readArgb(tmp)), "");
+  fs.rmSync(tmp);
   assert.deepStrictEqual(errorLines("begin\r\nLINK TRAP: rt_x called\r\nok"), ["LINK TRAP: rt_x called"]);
   console.log("engine_equality selftest: PASS");
 }
@@ -444,14 +475,14 @@ function runSimple(p, page, backend, o) {
   const dir = path.join(o.out, "simple");
   const prefix = path.join(dir, `${p.id}_${backend}`).replace(/\\/g, "/");
   const job = path.join(dir, label + ".jobs").replace(/\\/g, "/");
-  for (const t of p.times) fs.rmSync(`${prefix}_t${t}.argb`, { force: true });
+  for (const t of p.times) for (const x of ["", "_again"]) fs.rmSync(`${prefix}_t${t}${x}.argb`, { force: true });
   let source = () => page.replace(/\\/g, "/");
   if (p.mode === "script") {
     const snap = snapshotPage(p, page, o);
     if (snap.note) return { frames: {}, note: snap.note };
     source = t => snap.pages[t];
   }
-  fs.writeFileSync(job, p.times.map(t => [source(t), p.w, p.h, 1, t, backend, `${prefix}_t${t}.argb`].join("|") + "\n").join(""));
+  fs.writeFileSync(job, p.times.flatMap(t => ["", "_again"].map(x => [source(t), p.w, p.h, 1, t, backend, `${prefix}_t${t}${x}.argb`].join("|") + "\n")).join(""));
   const r = runJobs(o.exe, label, job, "SIMPLE_RENDER_JOBS", dir);
   return { frames: parseFrameLines(r.log), peakMB: r.peakMB, note: r.note };
 }
@@ -505,6 +536,13 @@ function main() {
         if (colours(img) < 2) { row.notes.push(`${name} EMPTY`); return null; }
         return img;
       };
+      const flawed = (name, img) => notOpaque(img) || repeat(name);
+      const repeat = name => {
+        const [first, again] = ["", "_again"].map(x => path.join(o.out, "simple", `${p.id}_${name}_t${t}${x}.argb`)).map(f => fs.existsSync(f) ? fs.readFileSync(f) : null);
+        const why = first ? notRepeatable(first, again) : "";
+        if (why) row.notes.push(`${name} ${why}`);
+        return why;
+      };
       const c = load(cpu, "cpu");
       const v = load(vk, "vulkan");
       if (cpu) {
@@ -514,7 +552,7 @@ function main() {
         else {
           row.electronVsCpu = compare(ref, c);
           row.cpuApart = compareApart(ref, c, textRects);
-          row.cpuVerdict = notSupported(cpu.frames[t]) || verdict(row.electronVsCpu, row.cpuApart, row.hasText, otherRasteriser);
+          row.cpuVerdict = notSupported(cpu.frames[t]) || flawed("cpu", c) || verdict(row.electronVsCpu, row.cpuApart, row.hasText, otherRasteriser);
         }
       }
       if (vk) {
@@ -525,7 +563,7 @@ function main() {
         else if (v) {
           row.electronVsVulkan = compare(ref, v);
           row.vulkanApart = compareApart(ref, v, textRects);
-          row.vulkanVerdict = notSupported(vk.frames[t]) || verdict(row.electronVsVulkan, row.vulkanApart, row.hasText, otherRasteriser);
+          row.vulkanVerdict = notSupported(vk.frames[t]) || flawed("vulkan", v) || verdict(row.electronVsVulkan, row.vulkanApart, row.hasText, otherRasteriser);
           if (c) row.cpuVsVulkan = compare(c, v);
         }
       }
