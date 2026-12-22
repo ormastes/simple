@@ -14,14 +14,42 @@ use ftl_emu.*
 use nvme_host.*
 use nvme_device.*
 
-fn main():
+fn cq_past_end_selftest() -> i64:
+    var fails: i64 = 0
+    var emu: NvmeEmu = nvme_emu_new()
+    emu.post(Cid(value: 7), SC_MEDIA_ERR, 64)
+    fails = fails + expect_eq(emu.host_completions(), 1, "one CQ entry before cursor fault")
+
+    # A normal reap stops at head == count. Force head > count on this fixture.
+    emu.cq_head = 2
+    val past = emu.host_reap()
+    fails = fails + expect_eq(past.cid.value, -1, "past-end CQ sentinel CID")
+    fails = fails + expect_eq(past.status, SC_INTERNAL, "past-end CQ sentinel status")
+    fails = fails + expect_eq(past.info, 0, "past-end CQ sentinel info")
+    fails = fails + expect_eq(emu.cq_head, 2, "past-end reap preserves the cursor")
+    fails = fails + expect_eq(emu.cq_cid.length(), 1, "past-end reap preserves CID count")
+    fails = fails + expect_eq(emu.cq_status.length(), 1, "past-end reap preserves status count")
+    fails = fails + expect_eq(emu.cq_info.length(), 1, "past-end reap preserves info count")
+
+    # Restore only the cursor. The original completion must still be readable.
+    emu.cq_head = 0
+    val visible = emu.host_reap()
+    fails = fails + expect_eq(visible.cid.value, 7, "retained CQ entry CID")
+    fails = fails + expect_eq(visible.status, SC_MEDIA_ERR, "retained CQ entry status")
+    fails = fails + expect_eq(visible.info, 64, "retained CQ entry info")
+    fails = fails + expect_eq(emu.cq_head, 1, "visible reap advances the cursor once")
+    fails
+
+fn main() -> i64:
     var f: i64 = 0
     f = f + nand_array_selftest()
     f = f + shared_memcpy_selftest()
     f = f + ftl_selftest()
     f = f + nvme_device_selftest()
+    f = f + cq_past_end_selftest()
     print ""
     if f == 0:
         print "ALL EMU SELFTESTS PASS"
-    else:
-        print "EMU SELFTESTS FAIL ({f})"
+        return 0
+    print "EMU SELFTESTS FAIL ({f})"
+    1
