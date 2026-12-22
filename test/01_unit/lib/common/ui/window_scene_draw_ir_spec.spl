@@ -4,8 +4,11 @@
 use std.spec
 use std.io_runtime.{file_read}
 use common.ui.builder.{column, label, build_tree_with_title}
-use common.ui.draw_ir.{DRAW_IR_BACKEND_AUTO, DRAW_IR_BACKEND_CPU, DRAW_IR_BACKEND_GPU, DRAW_IR_COMMAND_RECT, DRAW_IR_COMMAND_TEXT, DRAW_IR_SOURCE_WM_SCENE, DrawIrCommand, draw_ir_event_target_context, draw_ir_text, simple_2d_draw_ir_adv_composition_plan}
+use common.ui.draw_ir.{DRAW_IR_BACKEND_AUTO, DRAW_IR_BACKEND_CPU, DRAW_IR_BACKEND_GPU, DRAW_IR_COMMAND_RECT, DRAW_IR_COMMAND_TEXT, DRAW_IR_SOURCE_WM_SCENE, DrawIrCommand, DrawIrComposition, draw_ir_event_target_context, draw_ir_text, simple_2d_draw_ir_adv_composition_plan}
 use common.ui.generated.aetheric_dark_theme_snapshot.{aetheric_dark_theme_render_snapshot}
+use common.ui.generated.fluid_light_theme_snapshot.{fluid_light_theme_render_snapshot}
+use common.ui.generated.liquid_dark_theme_snapshot.{liquid_dark_theme_render_snapshot}
+use common.ui.generated.liquid_light_theme_snapshot.{liquid_light_theme_render_snapshot}
 use common.ui.theme_render_snapshot.{ThemeMaterialSemantics, ThemeRenderSnapshot, ThemeShadowLayer, theme_material_sha256}
 use common.ui.taskbar_model.{AppRef, TaskbarModel, TrayItem, WindowRef}
 use common.ui.window.{WindowManager}
@@ -46,6 +49,16 @@ fn _style_value(command: DrawIrCommand, key: text) -> text:
         if prop.key == key:
             return prop.value
     ""
+
+fn _command_color(composition: DrawIrComposition, component_id: text) -> u32:
+    for batch in composition.batches:
+        for command in batch.commands:
+            if command.component_id == component_id:
+                return command.color
+    0u32
+
+fn _opaque_rgb(color: u32) -> u32:
+    0xFF000000u32 | (color & 0x00FFFFFFu32)
 
 fn _mixed_shadow_snapshot() -> ThemeRenderSnapshot:
     val base = aetheric_dark_theme_render_snapshot()
@@ -250,6 +263,38 @@ describe "window scene Draw IR projection":
         expect(window_batch.commands[8].color).to_equal(theme.close_button)
         expect(window_batch.commands[9].component_id).to_equal("win2-close-label")
         expect(window_batch.commands[9].text_value).to_equal("X")
+
+    it "paints the studio layout in the colours of the installed theme":
+        for scale in [1000, 2000]:
+            for snapshot in [liquid_light_theme_render_snapshot(), liquid_dark_theme_render_snapshot()]:
+                apply_theme_render_snapshot_to_wm_chrome(snapshot)
+                val composition = shared_wm_scene_draw_ir_composition(_scene(), _taskbar(), DRAW_IR_BACKEND_CPU, scale, "09:41", 2)
+                val surface = _opaque_rgb(snapshot.material.solid_fallback_rgba)
+                expect(_command_color(composition, "desktop-grad-0")).to_equal(_opaque_rgb(snapshot.material.desktop_fill_rgba))
+                expect(_command_color(composition, "command-lane")).to_equal(surface)
+                expect(_command_color(composition, "taskbar")).to_equal(surface)
+                expect(_command_color(composition, "win2-body")).to_equal(surface)
+                expect(_command_color(composition, "topbar-brand")).to_equal(_opaque_rgb(snapshot.material.text_rgba))
+                expect(_command_color(composition, "win2-titlebar-rim")).to_equal(_opaque_rgb(snapshot.accent_rgba))
+        reset_wm_chrome_theme()
+
+    it "gives light and dark studio themes different desktops and revisions":
+        apply_theme_render_snapshot_to_wm_chrome(liquid_light_theme_render_snapshot())
+        val light = shared_wm_scene_draw_ir_composition(_scene(), _taskbar(), DRAW_IR_BACKEND_CPU, 1000, "09:41", 2)
+        apply_theme_render_snapshot_to_wm_chrome(liquid_dark_theme_render_snapshot())
+        val dark = shared_wm_scene_draw_ir_composition(_scene(), _taskbar(), DRAW_IR_BACKEND_CPU, 1000, "09:41", 2)
+        for component_id in ["desktop-grad-0", "command-lane", "taskbar", "win2-body", "win2-titlebar", "topbar-brand"]:
+            expect(_command_color(light, component_id) == _command_color(dark, component_id)).to_be(false)
+        expect(light.batches[0].source.style_revision == dark.batches[0].source.style_revision).to_be(false)
+        expect(light.batches[1].source.style_revision == dark.batches[1].source.style_revision).to_be(false)
+        reset_wm_chrome_theme()
+
+    it "uses the theme desktop for a light theme on a high-density screen":
+        val snapshot = fluid_light_theme_render_snapshot()
+        apply_theme_render_snapshot_to_wm_chrome(snapshot)
+        val composition = shared_wm_scene_draw_ir_composition(_scene(), _taskbar(), DRAW_IR_BACKEND_CPU, 2000, "09:41", 2)
+        expect(_command_color(composition, "desktop-grad-0")).to_equal(_opaque_rgb(snapshot.material.desktop_fill_rgba))
+        reset_wm_chrome_theme()
 
     it "requests Metal device glass with canonical body and title material semantics":
         val snapshot = aetheric_dark_theme_render_snapshot()

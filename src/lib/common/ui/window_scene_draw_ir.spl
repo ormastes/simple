@@ -275,11 +275,17 @@ pub val WM_CONTENT_FRAME_MAX_NESTING_DEPTH: i32 = 3
 fn _wm_draw_ir_source(source_id: text, style_key: text, style_revision: text) -> DrawIrSourceInfo:
     draw_ir_source_info(DRAW_IR_SOURCE_WM_SCENE, source_id, "", "", "", "", style_key, style_revision)
 
+# The desktop and chrome take their colours from the installed theme, so a
+# theme switch has to change their revision.
+fn _wm_draw_ir_material_revision() -> text:
+    val material_sha = active_wm_theme_material_sha256()
+    if material_sha == "": "" else: ":material={material_sha}"
+
 fn _wm_draw_ir_desktop_revision(scene: SharedWmScene) -> text:
-    "wm.desktop:{scene.width}x{scene.height}:background={scene.background.kind}:{scene.background.color}"
+    "wm.desktop:{scene.width}x{scene.height}:background={scene.background.kind}:{scene.background.color}{_wm_draw_ir_material_revision()}"
 
 fn _wm_draw_ir_chrome_revision(scene: SharedWmScene, taskbar: TaskbarModel, dpi_scale_milli: i32, clock_label: text, right_icon_count: i32) -> text:
-    "wm.chrome:{scene.width}x{scene.height}:dpi={dpi_scale_milli}:clock={clock_label}:icons={right_icon_count}:pinned={taskbar.pinned.len()}:running={taskbar.running.len()}"
+    "wm.chrome:{scene.width}x{scene.height}:dpi={dpi_scale_milli}:clock={clock_label}:icons={right_icon_count}:pinned={taskbar.pinned.len()}:running={taskbar.running.len()}{_wm_draw_ir_material_revision()}"
 
 fn _wm_draw_ir_window_revision(window: SharedWmWindow) -> text:
     val focused = if window.focused: "1" else: "0"
@@ -535,6 +541,175 @@ fn _wm_carbon_lerp_rgb(c0: u32, c1: u32, num: i32, den: i32) -> u32:
     val b = _wm_carbon_lerp_channel(b0, b1, num, den) as u32
     0xFF000000u32 | (r << 16) | (g << 8) | b
 
+# Colours of the studio layout (command lane, dock, rounded windows).
+struct WmStudioPalette:
+    desktop: u32
+    desktop_glow: u32
+    desktop_end: u32
+    horizon: u32
+    bar: u32
+    bar_top: u32
+    bar_line: u32
+    emblem: u32
+    emblem_border: u32
+    emblem_mark: u32
+    text_strong: u32
+    text_soft: u32
+    text_muted: u32
+    separator: u32
+    dock: u32
+    dock_border: u32
+    dock_top: u32
+    slot_focused: u32
+    slot_running: u32
+    slot_idle: u32
+    slot_border: u32
+    icon_border: u32
+    accent: u32
+    dot_minimized: u32
+    clock_text: u32
+    window_shadow: u32
+    window_focused: u32
+    window_idle: u32
+    window_border_focused: u32
+    window_border_idle: u32
+    title_focused: u32
+    title_idle: u32
+    title_separator: u32
+    button_mark: u32
+    button_focused: u32
+    button_idle: u32
+    button_border_focused: u32
+    button_border_idle: u32
+    close_focused: u32
+    close_idle: u32
+    close_border_focused: u32
+    close_border_idle: u32
+    close_mark_focused: u32
+    close_mark_idle: u32
+
+# Used only while no theme is installed.
+fn _wm_studio_default_palette() -> WmStudioPalette:
+    WmStudioPalette(
+        desktop: 0xFF0A1020u32,
+        desktop_glow: 0xFF16284Cu32,
+        desktop_end: 0xFF0A0F1Du32,
+        horizon: 0xFF1E3A6Eu32,
+        bar: 0xFF0E1526u32,
+        bar_top: 0xFF23324Eu32,
+        bar_line: 0xFF283A5Eu32,
+        emblem: 0xFF2563EBu32,
+        emblem_border: 0xFF60A5FAu32,
+        emblem_mark: 0xFFF8FAFCu32,
+        text_strong: 0xFFF8FAFCu32,
+        text_soft: 0xFFCBD5E1u32,
+        text_muted: 0xFF94A3B8u32,
+        separator: 0xFF33476Bu32,
+        dock: 0xFF141E32u32,
+        dock_border: 0xFF2B3D5Cu32,
+        dock_top: 0xFF4B628Au32,
+        slot_focused: 0xFF243757u32,
+        slot_running: 0xFF1B273Eu32,
+        slot_idle: 0xFF182236u32,
+        slot_border: 0xFF253552u32,
+        icon_border: 0xFF93C5FDu32,
+        accent: 0xFF38BDF8u32,
+        dot_minimized: 0xFF64748Bu32,
+        clock_text: 0xFFF1F5F9u32,
+        window_shadow: 0xFF040710u32,
+        window_focused: 0xFF131A29u32,
+        window_idle: 0xFF0F1522u32,
+        window_border_focused: 0xFF33476Bu32,
+        window_border_idle: 0xFF202B42u32,
+        title_focused: 0xFF1C273Eu32,
+        title_idle: 0xFF141C2Eu32,
+        title_separator: 0xFF263552u32,
+        button_mark: 0xFFE2E8F0u32,
+        button_focused: 0xFF222E46u32,
+        button_idle: 0xFF192234u32,
+        button_border_focused: 0xFF334466u32,
+        button_border_idle: 0xFF24314Au32,
+        close_focused: 0xFF3C202Eu32,
+        close_idle: 0xFF271B27u32,
+        close_border_focused: 0xFF7F354Au32,
+        close_border_idle: 0xFF422737u32,
+        close_mark_focused: 0xFFFDA4AFu32,
+        close_mark_idle: 0xFFCBD5E1u32
+    )
+
+fn _wm_studio_palette_from_snapshot(snapshot: ThemeRenderSnapshot) -> WmStudioPalette:
+    """Resolve the studio layout's colours from one theme snapshot.
+
+    Translucent theme colours are placed over the opaque colour below them,
+    because the studio boxes are drawn without a backdrop.
+    """
+    val material = snapshot.material
+    val desktop = 0xFF000000u32 | (material.desktop_fill_rgba & 0x00FFFFFFu32)
+    val surface = 0xFF000000u32 | (material.solid_fallback_rgba & 0x00FFFFFFu32)
+    val accent = 0xFF000000u32 | (snapshot.accent_rgba & 0x00FFFFFFu32)
+    val ink = 0xFF000000u32 | (material.text_rgba & 0x00FFFFFFu32)
+    val danger = if snapshot.semantic.error_rgba != 0u32: snapshot.semantic.error_rgba else: accent
+    val soft_ink = _wm_studio_over(surface, material.secondary_text_rgba)
+    val border = _wm_studio_over(surface, material.border_rgba)
+    val title = _wm_studio_over(surface, material.active_title_fill_rgba)
+    val idle_title = _wm_studio_over(surface, material.inactive_title_fill_rgba)
+    val shadow = if material.active_shadows.len() > 0: _wm_studio_over(desktop, material.active_shadows[0].rgba) else: desktop
+    WmStudioPalette(
+        desktop: desktop,
+        desktop_glow: _wm_carbon_lerp_rgb(desktop, accent, 12, 100),
+        desktop_end: desktop,
+        horizon: _wm_carbon_lerp_rgb(desktop, accent, 20, 100),
+        bar: surface,
+        bar_top: border,
+        bar_line: border,
+        emblem: accent,
+        emblem_border: accent,
+        emblem_mark: surface,
+        text_strong: ink,
+        text_soft: ink,
+        text_muted: soft_ink,
+        separator: border,
+        dock: surface,
+        dock_border: border,
+        dock_top: border,
+        slot_focused: _wm_carbon_lerp_rgb(surface, accent, 18, 100),
+        slot_running: _wm_carbon_lerp_rgb(surface, ink, 8, 100),
+        slot_idle: _wm_carbon_lerp_rgb(surface, ink, 4, 100),
+        slot_border: border,
+        icon_border: border,
+        accent: accent,
+        dot_minimized: _wm_carbon_lerp_rgb(surface, soft_ink, 60, 100),
+        clock_text: ink,
+        window_shadow: shadow,
+        window_focused: surface,
+        window_idle: surface,
+        window_border_focused: border,
+        window_border_idle: border,
+        title_focused: title,
+        title_idle: idle_title,
+        title_separator: border,
+        button_mark: ink,
+        button_focused: _wm_carbon_lerp_rgb(title, ink, 8, 100),
+        button_idle: _wm_carbon_lerp_rgb(idle_title, ink, 4, 100),
+        button_border_focused: border,
+        button_border_idle: border,
+        close_focused: _wm_carbon_lerp_rgb(title, danger, 20, 100),
+        close_idle: _wm_carbon_lerp_rgb(idle_title, danger, 8, 100),
+        close_border_focused: _wm_carbon_lerp_rgb(title, danger, 50, 100),
+        close_border_idle: _wm_carbon_lerp_rgb(idle_title, danger, 20, 100),
+        close_mark_focused: ink,
+        close_mark_idle: soft_ink
+    )
+
+fn _wm_studio_over(base: u32, top: u32) -> u32:
+    val alpha = ((top >> 24) & 0xFFu32) as i32
+    _wm_carbon_lerp_rgb(base, top, alpha, 255)
+
+fn _wm_studio_palette() -> WmStudioPalette:
+    if active_wm_theme_snapshot_present():
+        return _wm_studio_palette_from_snapshot(active_wm_theme_snapshot_unchecked())
+    _wm_studio_default_palette()
+
 fn _wm_carbon_styled_box(cid: text, x: i32, y: i32, w: i32, h: i32, fill: u32, radius: i32, border_c: u32, border_w: i32) -> DrawIrCommand:
     val b = draw_ir_rect_bounds(x, y, w, h)
     var style: [DrawIrStyleProp] = [
@@ -569,6 +744,7 @@ fn _wm_draw_ir_desktop_batch(scene: SharedWmScene, backend_target: text, dpi_sca
     val background_color = if scene.background.kind == WM_BACKGROUND_KIND_COLOR: scene.background.color else: theme.desktop_bg
     val embedding = draw_ir_embedding_config(WM_DRAW_IR_DESKTOP_SURFACE, "desktop", 0, 0, scene.width, scene.height, 0, 1000, false)
     if _shared_wm_is_carbon_studio(dpi_scale_milli) and scene.height > 0 and scene.width > 0:
+        val palette = _wm_studio_palette()
         var cmds: [DrawIrCommand] = []
         val bands: i32 = 96
         val half_bands: i32 = 48
@@ -579,12 +755,12 @@ fn _wm_draw_ir_desktop_batch(scene: SharedWmScene, backend_target: text, dpi_sca
             val bh = y1 - y0
             if bh > 0:
                 val col = if bi < half_bands:
-                    _wm_carbon_lerp_rgb(0xFF0A1020u32, 0xFF16284Cu32, bi, half_bands)
+                    _wm_carbon_lerp_rgb(palette.desktop, palette.desktop_glow, bi, half_bands)
                 else:
-                    _wm_carbon_lerp_rgb(0xFF16284Cu32, 0xFF0A0F1Du32, bi - half_bands, half_bands)
+                    _wm_carbon_lerp_rgb(palette.desktop_glow, palette.desktop_end, bi - half_bands, half_bands)
                 cmds.push(draw_ir_rect("desktop-grad-{bi}", 0, y0, scene.width, bh, col))
             bi = bi + 1
-        cmds.push(draw_ir_rect("desktop-horizon-glow", 0, scene.height / 3, scene.width, 3, 0xFF1E3A6Eu32))
+        cmds.push(draw_ir_rect("desktop-horizon-glow", 0, scene.height / 3, scene.width, 3, palette.horizon))
         return draw_ir_batch_with_source(
             "wm-desktop",
             backend_target,
@@ -612,11 +788,12 @@ fn _wm_draw_ir_chrome_batch(scene: SharedWmScene, taskbar: TaskbarModel, backend
         val emb_y = (bar_h - emb_sz) / 2
         val cx = emb_x + emb_sz / 2
         val cy = emb_y + emb_sz / 2
+        val palette = _wm_studio_palette()
         var cmds: [DrawIrCommand] = [
-            draw_ir_rect("command-lane", 0, 0, scene.width, bar_h, 0xFF0E1526u32),
-            draw_ir_rect("command-lane-top-rim", 0, 0, scene.width, 2, 0xFF23324Eu32),
-            draw_ir_rect("command-lane-accent", 0, bar_h - 2, scene.width, 2, 0xFF283A5Eu32),
-            _wm_carbon_styled_box("prism-emblem-bg", emb_x, emb_y, emb_sz, emb_sz, 0xFF2563EBu32, 4 * scale, 0xFF60A5FAu32, 1)
+            draw_ir_rect("command-lane", 0, 0, scene.width, bar_h, palette.bar),
+            draw_ir_rect("command-lane-top-rim", 0, 0, scene.width, 2, palette.bar_top),
+            draw_ir_rect("command-lane-accent", 0, bar_h - 2, scene.width, 2, palette.bar_line),
+            _wm_carbon_styled_box("prism-emblem-bg", emb_x, emb_y, emb_sz, emb_sz, palette.emblem, 4 * scale, palette.emblem_border, 1)
         ]
         # Geometric diamond mark inside Prism emblem
         val step_y = if scale >= 2: scale - 1 else: 1
@@ -625,7 +802,7 @@ fn _wm_draw_ir_chrome_batch(scene: SharedWmScene, taskbar: TaskbarModel, backend
             val ad = if dr < 0: 0 - dr else: dr
             val hw = (5 - ad) * scale
             if hw > 0:
-                cmds.push(draw_ir_rect("prism-mark-{dr + 4}", cx - hw, cy + dr * step_y, hw * 2, step_y, 0xFFF8FAFCu32))
+                cmds.push(draw_ir_rect("prism-mark-{dr + 4}", cx - hw, cy + dr * step_y, hw * 2, step_y, palette.emblem_mark))
             dr = dr + 1
         return draw_ir_batch_with_source(
             "wm-chrome",
@@ -659,16 +836,17 @@ fn _wm_draw_ir_taskbar_objects_batch(scene: SharedWmScene, taskbar: TaskbarModel
         val scale = _shared_wm_scale_factor(dpi_scale_milli)
         val bar_h = 28 * scale
         val top_fs = 11 * scale
+        val palette = _wm_studio_palette()
         var active_title = "Desktop"
         for w in scene.windows:
             if w.focused and not w.minimized:
                 active_title = w.title
-        commands.push(_wm_draw_ir_text_sized("topbar-brand", 34 * scale, 18, 0, bar_h, "SimpleOS", 0xFFF8FAFCu32, "und", top_fs, resolve_fn))
-        commands.push(draw_ir_rect("topbar-sep", 94 * scale, 7 * scale, if scale >= 2: 2 else: 1, bar_h - 14 * scale, 0xFF33476Bu32))
-        commands.push(_wm_draw_ir_text_sized("topbar-active-app", 104 * scale, 18, 0, bar_h, active_title, 0xFFCBD5E1u32, "und", top_fs, resolve_fn))
+        commands.push(_wm_draw_ir_text_sized("topbar-brand", 34 * scale, 18, 0, bar_h, "SimpleOS", palette.text_strong, "und", top_fs, resolve_fn))
+        commands.push(draw_ir_rect("topbar-sep", 94 * scale, 7 * scale, if scale >= 2: 2 else: 1, bar_h - 14 * scale, palette.separator))
+        commands.push(_wm_draw_ir_text_sized("topbar-active-app", 104 * scale, 18, 0, bar_h, active_title, palette.text_soft, "und", top_fs, resolve_fn))
         val status_label = "Pure Simple  |  4K Studio"
         val status_x = if scene.width > 190 * scale: scene.width - 175 * scale else: scene.width / 2
-        commands.push(_wm_draw_ir_text_sized("topbar-status", status_x, 18, 0, bar_h, status_label, 0xFF94A3B8u32, "und", top_fs, resolve_fn))
+        commands.push(_wm_draw_ir_text_sized("topbar-status", status_x, 18, 0, bar_h, status_label, palette.text_muted, "und", top_fs, resolve_fn))
 
         val slots = shared_wm_dock_slots_layout(scene, taskbar, dpi_scale_milli)
         val count = slots.len() as i32
@@ -680,24 +858,24 @@ fn _wm_draw_ir_taskbar_objects_batch(scene: SharedWmScene, taskbar: TaskbarModel
             val pad_x = 10 * scale
             val dock_x = first.x - pad_x
             val dock_w = (last.x + last.width + pad_x) - dock_x
-            commands.push(_wm_carbon_styled_box("taskbar", dock_x, dock_y, dock_w, dock_h, 0xFF141E32u32, 12 * scale, 0xFF2B3D5Cu32, 1))
-            commands.push(draw_ir_rect("taskbar-top-rim", dock_x + 12 * scale, dock_y + 1, dock_w - 24 * scale, 1, 0xFF4B628Au32))
+            commands.push(_wm_carbon_styled_box("taskbar", dock_x, dock_y, dock_w, dock_h, palette.dock, 12 * scale, palette.dock_border, 1))
+            commands.push(draw_ir_rect("taskbar-top-rim", dock_x + 12 * scale, dock_y + 1, dock_w - 24 * scale, 1, palette.dock_top))
             for slot in slots:
-                val pill_bg = if slot.focused: 0xFF243757u32 elif slot.running: 0xFF1B273Eu32 else: 0xFF182236u32
-                val pill_bd = if slot.focused: 0xFF38BDF8u32 else: 0xFF253552u32
+                val pill_bg = if slot.focused: palette.slot_focused elif slot.running: palette.slot_running else: palette.slot_idle
+                val pill_bd = if slot.focused: palette.accent else: palette.slot_border
                 commands.push(_wm_carbon_styled_box("dock-slot-bg-{slot.slot_index}", slot.x, slot.y, slot.width, slot.height, pill_bg, 8 * scale, pill_bd, 1))
                 if dpi_scale_milli < 2000:
                     # Fallback inner icon plate (Studio SDF image resource replaces this on 2K/4K HiDPI)
                     val icon_sz = 22 * scale
                     val icon_x = slot.x + (slot.width - icon_sz) / 2
                     val icon_y = slot.y + (slot.height - icon_sz) / 2 - 2 * scale
-                    commands.push(_wm_carbon_styled_box("dock-slot-icon-{slot.slot_index}", icon_x, icon_y, icon_sz, icon_sz, _wm_carbon_app_accent_color(slot.app_id), 6 * scale, 0xFF93C5FDu32, 1))
+                    commands.push(_wm_carbon_styled_box("dock-slot-icon-{slot.slot_index}", icon_x, icon_y, icon_sz, icon_sz, _wm_carbon_app_accent_color(slot.app_id), 6 * scale, palette.icon_border, 1))
                 if slot.running:
                     val dot_w = if slot.focused: 8 * scale else: 4 * scale
                     val dot_h = if scale >= 2: 4 else: 2
                     val dot_x = slot.x + (slot.width - dot_w) / 2
                     val dot_y = slot.y + slot.height - dot_h - 3
-                    val dot_c = if slot.focused: 0xFF38BDF8u32 elif slot.minimized: 0xFF64748Bu32 else: 0xFF94A3B8u32
+                    val dot_c = if slot.focused: palette.accent elif slot.minimized: palette.dot_minimized else: palette.text_muted
                     commands.push(draw_ir_rect("dock-dot-{slot.slot_index}", dot_x, dot_y, dot_w, dot_h, dot_c))
         # Single clean right-aligned status clock capsule (avoid duplicate 00:00)
         val clk_w = 56 * scale
@@ -705,8 +883,8 @@ fn _wm_draw_ir_taskbar_objects_batch(scene: SharedWmScene, taskbar: TaskbarModel
         val clk_x = scene.width - clk_w - 12 * scale
         val clk_y = dock_y + (dock_h - clk_h) / 2
         if clk_x > 0:
-            commands.push(_wm_carbon_styled_box("taskbar-clock-pill", clk_x, clk_y, clk_w, clk_h, 0xFF141E32u32, 7 * scale, 0xFF2B3D5Cu32, 1))
-            commands.push(_wm_draw_ir_text_sized("taskbar-clock", clk_x + 12 * scale, clk_y + clk_h / 2, clk_y, clk_h, clock_label, 0xFFF1F5F9u32, "und", 11 * scale, resolve_fn))
+            commands.push(_wm_carbon_styled_box("taskbar-clock-pill", clk_x, clk_y, clk_w, clk_h, palette.dock, 7 * scale, palette.dock_border, 1))
+            commands.push(_wm_draw_ir_text_sized("taskbar-clock", clk_x + 12 * scale, clk_y + clk_h / 2, clk_y, clk_h, clock_label, palette.clock_text, "und", 11 * scale, resolve_fn))
         val embedding = draw_ir_embedding_config("wm-taskbar-objects", "wm-taskbar-objects", 0, 0, scene.width, scene.height, 10000, 1000, false)
         val dbg_revision = _wm_draw_ir_chrome_revision(scene, taskbar, dpi_scale_milli, clock_label, right_icon_count)
         return draw_ir_batch_with_source("wm-taskbar-objects", backend_target, embedding, commands, _wm_draw_ir_source("wm.taskbar.objects", "wm.taskbar", dbg_revision))
@@ -799,15 +977,15 @@ fn _wm_window_draw_ir_embedding(scene: SharedWmScene, window: SharedWmWindow, dp
     embedding.surface_id = window.surface_id
     embedding
 
-fn _wm_push_carbon_csd_controls(mut cmds: [DrawIrCommand], window: SharedWmWindow, dpi_scale_milli: i32):
+fn _wm_push_carbon_csd_controls(mut cmds: [DrawIrCommand], palette: WmStudioPalette, window: SharedWmWindow, dpi_scale_milli: i32):
     val scale = _shared_wm_scale_factor(dpi_scale_milli)
     val wid = window.window_id
-    val fg = if window.focused: 0xFFE2E8F0u32 else: 0xFF94A3B8u32
-    val pill_bg = if window.focused: 0xFF222E46u32 else: 0xFF192234u32
-    val pill_bd = if window.focused: 0xFF334466u32 else: 0xFF24314Au32
-    val close_bg = if window.focused: 0xFF3C202Eu32 else: 0xFF271B27u32
-    val close_bd = if window.focused: 0xFF7F354Au32 else: 0xFF422737u32
-    val close_fg = if window.focused: 0xFFFDA4AFu32 else: 0xFFCBD5E1u32
+    val fg = if window.focused: palette.button_mark else: palette.text_muted
+    val pill_bg = if window.focused: palette.button_focused else: palette.button_idle
+    val pill_bd = if window.focused: palette.button_border_focused else: palette.button_border_idle
+    val close_bg = if window.focused: palette.close_focused else: palette.close_idle
+    val close_bd = if window.focused: palette.close_border_focused else: palette.close_border_idle
+    val close_fg = if window.focused: palette.close_mark_focused else: palette.close_mark_idle
     val r = 3 * scale
 
     val min_r = _shared_wm_csd_button_rect(window.width, "minimize", dpi_scale_milli)
@@ -850,6 +1028,7 @@ fn _wm_draw_ir_window_batch_with_metrics(scene: SharedWmScene, window: SharedWmW
     var commands: [DrawIrCommand] = []
     if _shared_wm_is_carbon_studio(dpi_scale_milli) and active_wm_theme_snapshot_present():
         val chrome_snapshot = active_wm_theme_snapshot_unchecked()
+        val palette = _wm_studio_palette_from_snapshot(chrome_snapshot)
         val scale = _shared_wm_scale_factor(dpi_scale_milli)
         val title_h = _shared_wm_titlebar_height(dpi_scale_milli)
         val corner_r = 6 * scale
@@ -860,24 +1039,24 @@ fn _wm_draw_ir_window_batch_with_metrics(scene: SharedWmScene, window: SharedWmW
         val sw = _wm_draw_ir_min_i32(sx_off, if rem_w > 0: rem_w else: 0)
         val sh = _wm_draw_ir_min_i32(sy_off, if rem_h > 0: rem_h else: 0)
         if sw > 0 and sh > 0:
-            commands.push(_wm_carbon_styled_box("{window.window_id}-shadow-ambient", sw, sh, window.width, window.height, 0xFF040710u32, corner_r, 0xFF040710u32, 0))
-        val body_fill = if window.focused: 0xFF131A29u32 else: 0xFF0F1522u32
-        val border_col = if window.focused: 0xFF33476Bu32 else: 0xFF202B42u32
-        val title_fill = if window.focused: 0xFF1C273Eu32 else: 0xFF141C2Eu32
+            commands.push(_wm_carbon_styled_box("{window.window_id}-shadow-ambient", sw, sh, window.width, window.height, palette.window_shadow, corner_r, palette.window_shadow, 0))
+        val body_fill = if window.focused: palette.window_focused else: palette.window_idle
+        val border_col = if window.focused: palette.window_border_focused else: palette.window_border_idle
+        val title_fill = if window.focused: palette.title_focused else: palette.title_idle
         commands.push(_wm_carbon_styled_box("{window.window_id}-body", 0, 0, window.width, window.height, body_fill, corner_r, border_col, 1))
         commands.push(_wm_carbon_styled_box("{window.window_id}-titlebar", 0, 0, window.width, title_h, title_fill, corner_r, border_col, 1))
         if window.focused:
-            commands.push(draw_ir_rect("{window.window_id}-titlebar-rim", corner_r, 1, window.width - corner_r * 2, 2, 0xFF38BDF8u32))
-        commands.push(draw_ir_rect("{window.window_id}-titlebar-sep", 2, title_h - 1, window.width - 4, 1, 0xFF263552u32))
+            commands.push(draw_ir_rect("{window.window_id}-titlebar-rim", corner_r, 1, window.width - corner_r * 2, 2, palette.accent))
+        commands.push(draw_ir_rect("{window.window_id}-titlebar-sep", 2, title_h - 1, window.width - 4, 1, palette.title_separator))
         # Left app accent badge + crisp AA title
         val dot_sz = 7 * scale
         val dot_x = 8 * scale
         val dot_y = (title_h - dot_sz) / 2
-        commands.push(_wm_carbon_styled_box("{window.window_id}-app-dot", dot_x, dot_y, dot_sz, dot_sz, _wm_carbon_app_accent_color(window.app_id), 2 * scale, 0xFF93C5FDu32, 0))
-        val title_fg = if window.focused: 0xFFF8FAFCu32 else: 0xFF94A3B8u32
+        commands.push(_wm_carbon_styled_box("{window.window_id}-app-dot", dot_x, dot_y, dot_sz, dot_sz, _wm_carbon_app_accent_color(window.app_id), 2 * scale, palette.icon_border, 0))
+        val title_fg = if window.focused: palette.text_strong else: palette.text_muted
         val title_fs = 12 * scale
         commands.push(_wm_draw_ir_window_title_text_scaled(chrome_snapshot, window, title_fg, 20 * scale, title_h, title_fs, resolve_fn))
-        _wm_push_carbon_csd_controls(commands, window, dpi_scale_milli)
+        _wm_push_carbon_csd_controls(commands, palette, window, dpi_scale_milli)
     elif active_wm_theme_snapshot_present():
         val chrome_snapshot = active_wm_theme_snapshot_unchecked()
         val body_color = theme_draw_ir_surface_command_color(
