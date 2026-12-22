@@ -121,19 +121,26 @@ A collection becomes two phases:
 |---|---|
 | `cursor` names a LIVE block, or is NULL when the sweep is over | free neighbours merge; a merged block has no header in its middle for the cursor to name |
 | A block allocated at or after `cursor` is marked reached at once | its `free_previous` is NULL, so the sweep would take it for dead |
-| Before an explicit free or a realloc of the block at `cursor`, the cursor moves on to the next live block | the header may vanish by merging |
+| Before an explicit free or a realloc of the block at `cursor`, that block is judged as kept (its mark is reset) and the cursor moves on to the next live block | the header may vanish by merging; a block that keeps its mark would never be scanned again, and what it names would be freed |
+| No live block carries a mark when the next mark starts, except pinned and held ones | the same; pattern mode checks it |
+| Pattern mode fills all dead blocks at the end of the mark, not in the sweep | otherwise a stale read or write between mark and cursor goes unseen |
+| The growth that starts the next collection counts from the bytes marked, not from the live heap at the end of the mark | that still includes everything dead, so each start would come 32 MB later than the one before |
 | Dead blocks stay LIVE for the allocator until the sweep frees them | nothing unswept can be handed out |
 | A dead block cannot come back to life | no root or reached block named it, and a program can only copy addresses it has |
 | No mark starts while `cursor` is set | the marks of the last one are still needed. A request sweeps a portion instead |
 | When an allocation fails, the whole sweep is finished and the allocation tried once more | the marks are complete, so this is safe in the middle of a repaint |
-| A header that does not add up ends the sweep and disarms the collector | the check of all headers moves from the pause into the sweep |
+| A header that does not add up ends the sweep and disarms the collector | the check of all headers moves from the pause into the sweep. So "a damaged heap frees nothing" no longer holds: blocks before the damage may be freed already |
 
-An interrupt handler must not allocate. That holds today and mode 2 checks it.
+An interrupt handler must not allocate. The host process has no interrupts, so no
+rehearsal shows this; reading the handlers is the only evidence.
 
 ### The index leaves the pause as well
 
 One bit per live block start is kept up to date by malloc, free and realloc. The
-pause then only derives the page table from the bits and visits no dead block.
+pause then only derives the page table from the bits and visits no dead block. An
+address in free space must not count for the live block before it, so the search
+checks the end of the block. Pattern mode also builds the bits the old way, from all
+headers, and compares. This is a commit of its own.
 
 ### When a collection starts
 
@@ -145,7 +152,9 @@ pause then only derives the page table from the bits and visits no dead block.
 
 Five is the number of planes that one F11 at 3840x2160 holds at the same time. The
 total of free memory is not enough as a rule: the third F11 failed with 256 MB free
-and 61.7 MB in the largest piece, for a request of 62.0 MB.
+and 61.7 MB in the largest piece, for a request of 62.0 MB. This rule alone does not
+make F11 at 3840x2160 fit into 512 MB: a run that collected after every event still
+failed at the seventh press.
 
 ### Tests, written before the code
 
@@ -154,8 +163,10 @@ and 61.7 MB in the largest piece, for a request of 62.0 MB.
   allocation that only fits after the sweep; a random graph with a portion of one
   block between any two operations, compared with the collection in one piece.
 - Pattern mode with portions of a few blocks, so that repaints run in between.
-- Report the time of the mark and the longest portion separately. Target for a
-  portion: 8 ms.
+- Many collections in one run, so that a start that moves later each time shows.
+- Report separately, from time stamps and not from a fit: roots, mark, fill, and the
+  longest portion. Target for a portion: 8 ms. The mark is expected to stay above
+  that, and a mark that the reserve starts during a drag is seen as a pause.
 
 ## Tests
 
