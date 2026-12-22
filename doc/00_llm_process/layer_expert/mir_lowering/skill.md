@@ -2117,6 +2117,9 @@ static only, with no refcount and no struct header:
 - LLVM `nsw` is for `i64` only.
 - `x = x + y` with a name on the right reaches HIR as `x.__plus_merge__(y)`, and a block tail loses its HIR type. Both need their own handling when a rule depends on a node's type.
 - Bug: `selfhosted_signed_narrow_int_no_wrap_2026-12-22`. Spec: `test/01_unit/compiler/mir/narrow_int_same_width_wrap_spec.spl`.
+- A store narrows too. The HIR interpreter asks `check_narrow_slot` at each slot (it also raises E1003) and then calls `interp_narrow_init`; a new kind of slot needs both. HIR lowering gives an assignment target its narrow type (`narrow_typed_assign_target`), which is how the interpreter knows the slot of an inferred name.
+- `[0 as u8]` and `[0 as u8; n]` are `[u8]` (`binding_narrow_cast_array_type`). A literal that does not fit is E1003 in a declared or inferred slot and as an arithmetic compound operand, stricter than the seed; a bit pattern or shift count is not checked.
+- Bug: `selfhosted_hir_interp_narrow_cast_store_keeps_wide_2026-12-22`. Spec: `test/01_unit/compiler/backend/interpreter_narrow_cast_store_spec.spl`.
 
 ### Named nested functions that call themselves (2026-12-22)
 

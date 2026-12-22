@@ -65,9 +65,9 @@ The HIR interpreter's `i64` path is unchanged: 600 calls of a small `i64` functi
 
 The seed rejects the literal `xs[0] = 256` with E1003, so its rows assign a variable holding 256.
 
-## Still open: the HIR interpreter does not narrow on `as` or on a plain store
+## Casts and plain stores in the HIR interpreter
 
-`256 as u8` and `n as u8` (n = 300) keep 256 and 300, and a plain store of 256 in an inferred `[u8]` keeps 256. This fix covers arithmetic results and compound assignment only.
+Fixed separately: `selfhosted_hir_interp_narrow_cast_store_keeps_wide_2026-12-22`. There `xs[0] = 256`, `declared_xs[0] += 258` and `x -= 200` on an `i8` became E1003, so the program in the table above is no longer accepted.
 
 ## Verified
 
