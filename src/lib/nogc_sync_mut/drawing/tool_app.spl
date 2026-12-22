@@ -4,10 +4,11 @@
 # brush config, selection, undo history, and viewport.
 
 use std.common.drawing.document.{DrawingDocument}
-use std.common.drawing.selection.{DrawingSelection, MutableSelection}
-use std.common.drawing.vector.{SkPoint}
+use std.common.drawing.selection.{DrawingSelection}
 use std.common.command.history.{CommandHistory}
-use std.nogc_sync_mut.drawing.brush.{BrushConfig}
+use std.common.drawing.raster_stamp.{StampPoint}
+use std.common.drawing.raster_edit.{RasterError, RasterPatch, StrokeSpec, raster_prepare_stroke, raster_apply_patch, raster_invert_patch}
+use std.nogc_sync_mut.drawing.brush.{BrushConfig, BrushTip}
 
 # ============================================================================
 # Drawing Tool Enum
@@ -70,14 +71,20 @@ class DrawingToolApp:
     viewport: ViewportState
     is_drawing: bool
     dirty: bool
+    # Samples of the stroke in progress; nothing is painted until it ends
+    samples: [StampPoint] = []
+    # Patches by history label, so that undo restores bytes
+    patch_labels: [text] = []
+    patches: [RasterPatch] = []
+    next_edit: i64 = 0
 
     static fn new(width: i32, height: i32) -> DrawingToolApp:
         """Create a new drawing app with a blank document."""
         DrawingToolApp(
-            document: DrawingDocument.new(width, height),
+            document: DrawingDocument.create(width, height),
             active_tool: DrawingTool.BrushTool,
             brush_config: BrushConfig.default_brush(),
-            selection: DrawingSelection.none_sel(),
+            selection: DrawingSelection.empty(),
             command_history: CommandHistory.with_defaults(),
             viewport: ViewportState.default_view(),
             is_drawing: false,
@@ -90,7 +97,7 @@ class DrawingToolApp:
             document: doc,
             active_tool: DrawingTool.BrushTool,
             brush_config: BrushConfig.default_brush(),
-            selection: DrawingSelection.none_sel(),
+            selection: DrawingSelection.empty(),
             command_history: CommandHistory.with_defaults(),
             viewport: ViewportState.default_view(),
             is_drawing: false,
@@ -108,21 +115,113 @@ class DrawingToolApp:
                 self.brush_config = BrushConfig.pencil()
             case BrushTool:
                 self.brush_config = BrushConfig.default_brush()
+            case _:
+                pass_dn
 
     me begin_stroke(x: f64, y: f64, pressure: f64):
-        """Begin a paint stroke at the given canvas position."""
+        """Begin a paint stroke at the given document position."""
         self.is_drawing = true
-        self.dirty = true
+        self.samples = [StampPoint(x: x, y: y, pressure: pressure)]
 
     me continue_stroke(x: f64, y: f64, pressure: f64):
         """Continue a paint stroke to a new position."""
         if not self.is_drawing:
             return
-        self.dirty = true
+        self.samples.push(StampPoint(x: x, y: y, pressure: pressure))
 
-    me end_stroke():
-        """Finish the current paint stroke."""
+    me cancel_stroke():
+        """Abandon the current stroke; the document was never touched."""
         self.is_drawing = false
+        self.samples = []
+
+    me end_stroke() -> Result<RasterPatch?, RasterError>:
+        """Paint the finished stroke on the active layer as one undoable edit.
+
+        Returns the applied patch, or None when no pixel changed.
+        """
+        if not self.is_drawing:
+            return Ok(None)
+        val samples = self.samples
+        self.cancel_stroke()
+        val spec = self._stroke_spec()?
+        match raster_prepare_stroke(self.document, self.document.active_layer_id, spec, samples)?:
+            case None: Ok(None)
+            case Some(patch):
+                self.document = raster_apply_patch(self.document, patch)?
+                self._record(patch)
+                self.dirty = true
+                Ok(Some(patch))
+
+    fn _stroke_spec() -> Result<StrokeSpec, RasterError>:
+        var erase = false
+        match self.active_tool:
+            case BrushTool: erase = false
+            case PencilTool: erase = false
+            case EraserTool: erase = true
+            case _: return Err(RasterError.UnsupportedTool(name: self.active_tool.tool_name()))
+        val b = self.brush_config
+        Ok(StrokeSpec(
+            radius_px: b.size / 2.0, hardness: b.hardness, opacity: b.opacity,
+            spacing_px: b.size * b.spacing,
+            pressure_size: b.pressure_size, pressure_opacity: b.pressure_opacity,
+            square: b.tip == BrushTip.Square, erase: erase, color: b.color
+        ))
+
+    me _record(patch: RasterPatch):
+        val label = "paint#{self.next_edit}"
+        self.next_edit = self.next_edit + 1
+        self.command_history.push_command(label)
+        # The history drops its oldest labels and every redo label; drop their bytes too
+        var labels: [text] = []
+        var patches: [RasterPatch] = []
+        var i = 0
+        while i < self.patch_labels.len():
+            if self.command_history.past.contains(self.patch_labels[i]):
+                labels.push(self.patch_labels[i])
+                patches.push(self.patches[i])
+            i = i + 1
+        labels.push(label)
+        patches.push(patch)
+        self.patch_labels = labels
+        self.patches = patches
+
+    fn _patch_for(label: text) -> RasterPatch?:
+        var i = 0
+        while i < self.patch_labels.len():
+            if self.patch_labels[i] == label:
+                return Some(self.patches[i])
+            i = i + 1
+        None
+
+    me undo() -> Result<bool, RasterError>:
+        """Restore the pixels before the last edit; false when there is none."""
+        val label = self.command_history.undo()
+        match self._patch_for(label):
+            case None: Ok(false)
+            case Some(patch):
+                match raster_apply_patch(self.document, raster_invert_patch(patch)):
+                    case Ok(doc):
+                        self.document = doc
+                        self.dirty = true
+                        Ok(true)
+                    case Err(e):
+                        self.command_history.redo()
+                        Err(e)
+
+    me redo() -> Result<bool, RasterError>:
+        """Reapply the last undone edit; false when there is none."""
+        val label = self.command_history.redo()
+        match self._patch_for(label):
+            case None: Ok(false)
+            case Some(patch):
+                match raster_apply_patch(self.document, patch):
+                    case Ok(doc):
+                        self.document = doc
+                        self.dirty = true
+                        Ok(true)
+                    case Err(e):
+                        self.command_history.undo()
+                        Err(e)
 
     me zoom_in():
         """Zoom the viewport in by 25%."""

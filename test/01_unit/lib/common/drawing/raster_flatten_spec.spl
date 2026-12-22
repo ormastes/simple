@@ -1,0 +1,139 @@
+"""
+## Purpose and audience
+WP-18 flatten contract: a layered document composites to the pixels a viewer sees.
+Audience: engineers building a canvas on the std drawing owners.
+## Operator workflow
+bin/simple test test/01_unit/lib/common/drawing/raster_flatten_spec.spl
+## Compatibility and limitations
+Compositing is 8-bit sRGB with each channel rounded once; source_over_linear covers linear light.
+## Verification guidance and troubleshooting
+Closes gaps G1 and G2 of doc/08_tracking/bug/layered_raster_editing_gaps_2026-12-09.md. Expected values come from the W3C formulas in the oracle comments.
+"""
+# plan: doc/03_plan/app/universal_platform/simple_universal_software_infrastructure_plan_2026-12-08.md
+# @manual_section: layered-raster-contract
+
+use std.spec
+use std.spec.step
+use std.common.drawing.document.{DrawingLayer, DrawingDocument, LayerGroup, BlendMode}
+use std.common.drawing.composite.{flatten_document, blend_word, CompositeError}
+use std.common.drawing.pixel.{Rgba8, rgba8_pack, rgba8_unpack, source_over_linear}
+
+fn px(r: i64, g: i64, b: i64, a: i64) -> i64:
+    rgba8_pack(Rgba8(r: r, g: g, b: b, a: a))
+
+fn show(word: i64) -> text:
+    val p = rgba8_unpack(word)
+    "{p.r},{p.g},{p.b},{p.a}"
+
+fn flat(doc: DrawingDocument) -> text:
+    match flatten_document(doc):
+        case Err(e): "error: {e.message()}"
+        case Ok(words):
+            var parts: [text] = []
+            for w in words:
+                parts.push(show(w))
+            parts.join(" ")
+
+# A document with one row; rows[0] is the bottom layer
+fn doc_of(rows: [[i64]]) -> DrawingDocument:
+    var doc = DrawingDocument.create(rows[0].len().to_i32(), 1)
+    doc = doc.with_layer(doc.layers[0].with_pixels(rows[0]))
+    var i = 1
+    while i < rows.len():
+        doc = doc.add_layer("L{i}")
+        doc = doc.with_layer(doc.layers[i].with_pixels(rows[i]))
+        i = i + 1
+    doc
+
+describe "flattening a layered document":
+    it "shows half-transparent red over blue as purple":
+        # @req REQ-WP18-015
+        step("Stack red at alpha 128 over opaque blue and flatten")
+        # oracle: 255*128/255 = 128 ; 255*127/255 = 127
+        expect(flat(doc_of([[px(0, 0, 255, 255)], [px(255, 0, 0, 128)]]))).to_equal("128,0,127,255")
+
+    it "ignores a hidden layer":
+        # @req REQ-WP18-016
+        step("Hide the red layer")
+        val doc = doc_of([[px(0, 0, 255, 255)], [px(255, 0, 0, 128)]])
+        expect(flat(doc.with_layer(doc.layers[1].with_visibility(false)))).to_equal("0,0,255,255")
+
+    it "applies the mask pixel by pixel":
+        # @req REQ-WP18-017
+        step("Mask out the left pixel of the red layer")
+        val blue = px(0, 0, 255, 255)
+        val red = px(255, 0, 0, 128)
+        val doc = doc_of([[blue, blue], [red, red]])
+        expect(flat(doc.with_layer(doc.layers[1].with_mask([0, 255])))).to_equal("0,0,255,255 128,0,127,255")
+
+    it "scales layer alpha by opacity through three layers":
+        # @req REQ-WP18-018
+        step("Flatten a background with layers at opacity 0.5 and 0.25")
+        # oracle: layered_raster_contract_spec.spl, "three layers with opacity"
+        var doc = doc_of([[px(40, 80, 120, 255)], [px(250, 10, 10, 255)], [px(0, 200, 0, 200)]])
+        doc = doc.with_layer(doc.layers[1].with_opacity(0.5))
+        doc = doc.with_layer(doc.layers[2].with_opacity(0.25))
+        expect(flat(doc)).to_equal("117,75,52,255")
+
+    it "composites a group as one image before applying the group opacity":
+        # @req REQ-WP18-019
+        step("Group opaque green over opaque red at half opacity above blue")
+        var doc = doc_of([[px(0, 0, 255, 255)], [px(255, 0, 0, 255)], [px(0, 255, 0, 255)]])
+        doc = doc.with_layer(doc.layers[1].with_group(5)).with_layer(doc.layers[2].with_group(5))
+        doc = doc.with_group(LayerGroup(group_id: 5, name: "mark", opacity: 0.5, visible: true))
+        # oracle: green hides red inside the group, so red never shows.
+        # Per-layer opacity would wrongly give 64,128,63,255
+        expect(flat(doc)).to_equal("0,128,127,255")
+        step("Hide the group")
+        doc = doc.with_group(LayerGroup(group_id: 5, name: "mark", opacity: 0.5, visible: false))
+        expect(flat(doc)).to_equal("0,0,255,255")
+
+    it "keeps an empty document transparent":
+        # @req REQ-WP18-020
+        expect(flat(DrawingDocument.create(2, 1))).to_equal("0,0,0,0 0,0,0,0")
+
+    it "refuses a document that it cannot composite faithfully":
+        # @req REQ-WP18-021
+        step("Use a wrong mask size, an undeclared group and a split group")
+        val c = px(1, 2, 3, 255)
+        val doc = doc_of([[c], [c], [c]])
+        expect(flat(doc.with_layer(doc.layers[1].with_mask([0, 0])))).to_contain("mask does not match")
+        expect(flat(doc.with_layer(doc.layers[1].with_pixels([])))).to_contain("pixel buffer does not match")
+        expect(flat(doc.with_layer(doc.layers[1].with_group(9)))).to_contain("group 9 is not declared")
+        var split = doc.with_layer(doc.layers[0].with_group(4)).with_layer(doc.layers[2].with_group(4))
+        split = split.with_group(LayerGroup(group_id: 4, name: "g", opacity: 1.0, visible: true))
+        expect(flat(split)).to_contain("group 4 is not contiguous")
+
+fn all_modes(backdrop_alpha: i64) -> [text]:
+    var out: [text] = []
+    for mode in [BlendMode.Screen, BlendMode.Overlay, BlendMode.Darken, BlendMode.Lighten, BlendMode.ColorDodge,
+        BlendMode.ColorBurn, BlendMode.HardLight, BlendMode.SoftLight, BlendMode.Difference, BlendMode.Exclusion]:
+        out.push(show(blend_word(mode, px(200, 100, 40, 255), 255, px(120, 30, 220, backdrop_alpha))))
+    out
+
+describe "W3C separable blend modes":
+    # oracle: Compositing Level 1, 10.1: Cs' = (1 - ab)*Cs + ab*B(Cb, Cs), rounded once.
+    # Source 200,100,40 over backdrop 120,30,220, computed outside this library.
+    it "match the formulas on an opaque backdrop":
+        # @req REQ-WP18-022
+        expect(all_modes(255)).to_equal([
+            "226,118,225,255", "188,24,196,255", "120,30,40,255", "200,100,220,255", "255,49,255,255",
+            "83,0,32,255", "197,24,69,255", "151,24,199,255", "80,70,180,255", "132,106,191,255"])
+
+    it "mix by backdrop alpha on a translucent backdrop":
+        # @req REQ-WP18-023
+        expect(all_modes(128)).to_equal([
+            "213,109,133,255", "194,62,118,255", "160,65,40,255", "200,100,130,255", "228,75,148,255",
+            "141,50,36,255", "198,62,55,255", "176,62,120,255", "140,85,110,255", "166,103,116,255"])
+
+    it "erase removes backdrop alpha and leaves no colour in clear pixels":
+        # @req REQ-WP18-024
+        # oracle: 200 * (1 - 64/255) = 149.80 -> 150
+        expect(show(blend_word(BlendMode.Erase, 0, 64, px(10, 20, 30, 200)))).to_equal("10,20,30,150")
+        expect(blend_word(BlendMode.Erase, 0, 255, px(10, 20, 30, 200))).to_equal(0)
+
+describe "linear-light source-over":
+    it "keeps red over blue brighter than the 8-bit sRGB blend":
+        # @req REQ-WP18-025
+        # oracle: IEC 61966-2-1 encode(128/255) = 187.84 ; encode(127/255) = 187.19
+        expect(show(source_over_linear(px(255, 0, 0, 128), px(0, 0, 255, 255)))).to_equal("188,0,187,255")

@@ -14,32 +14,24 @@ Owners probed: `raster_document` (`src/lib/common/drawing/document.spl`) and
 `src/lib/nogc_async_mut/drawing/compositor.spl` is a byte-identical copy of the
 owner and received the same edit so the two do not diverge (see G7).
 
-## Open (still red / missing)
+## Fixed 2026-12-23
 
-- **G1 — no N-layer flatten.** `FlattenedResult` (`src/lib/nogc_sync_mut/drawing/compositor.spl:23`)
-  carries only dimensions; nothing walks `DrawingDocument.layers`, applies
-  `opacity`/`visible`/`blend_mode`. Unblock: add `flatten(doc) -> [i64]` on the
-  compositor reusing `blend_normal`/`blend_multiply`.
-- **G2 — Screen and 10 more modes unimplemented.** `BlendMode` (`src/lib/common/drawing/document.spl:12`)
-  declares 13 modes, the compositor implements 2. The only 8-bit screen,
-  `src/lib/common/color/blend.spl:51`, truncated before subtracting (244 vs
-  243); fix-implemented-verification-pending 2026-12-13: it now rounds once, and
-  `test/01_unit/lib/common/drawing/layered_raster_screen_gap_spec.spl` is green on the seed.
-  Still open: W3C 10.1 formulas in the compositor, rounded once.
-- **G3 — pixel format mismatch.** Document says "Flat ARGB" (`document.spl:55`);
-  compositor packs RGBA (`compositor.spl:49`). Unblock: pick one layout in the
-  owner and convert at the boundary.
-- **G4 — no layer edit API, label-only undo.** No fill/brush-to-layer function
-  exists; `DrawingToolApp.begin_stroke/continue_stroke` (`tool_app.spl:112,117`)
-  only set flags; `CommandHistory` (`src/lib/common/command/history.spl:5`) stores
-  text labels, so undo cannot restore bytes. Unblock: a layer-edit command that
-  records the prior pixel rect (or prior `DrawingLayer` value) on the history.
-- **G5 — `DrawingToolApp.new` calls `DrawingDocument.new`** (`tool_app.spl:77`),
-  which does not exist (only `create`). Unblock: call `DrawingDocument.create`.
-- **G6 — no public sRGB transfer in `common/color`.** `_srgb_channel_to_linear`
-  / `_linear_channel_to_srgb` (`src/lib/common/color/lab_xyz.spl:51,57`) are
-  private; the public pair lives in engine3d `color3d.spl` (f32, and
-  `linear_to_srgb` truncates at `color3d.spl:135`). Round trip within ±1 holds
-  on the component functions. Unblock: export the common pair.
-- **G7 — duplicated compositor** in `nogc_async_mut/drawing/` (whole module
-  copied). Unblock: re-export the owner instead of copying.
+| ID | Defect | Fix | Reproducing spec | Generalization spec |
+|---|---|---|---|---|
+| G1 | nothing composited the layers of a document | `flatten_document` in `src/lib/common/drawing/composite.spl`: opacity, visibility, mask, isolated groups | `raster_flatten_spec.spl` "shows half-transparent red over blue as purple" | same file: mask, group, hidden and refusal cases |
+| G2 | 11 of 13 blend modes had no implementation | W3C 10.1 formulas in `blend_word`, rounded once; Erase removes backdrop alpha | `raster_flatten_spec.spl` "match the formulas on an opaque backdrop" | "mix by backdrop alpha on a translucent backdrop" |
+| G3 | layer words documented as ARGB but written as RGBA | RGBA is the layer layout; `pixel.spl` converts at the codec boundary | `raster_pixel_convert_spec.spl` "moves alpha to the top byte and back" | "round-trips the extreme words", "clamps channels ..." |
+| G4 | strokes set flags and painted nothing; undo kept labels only | `raster_edit.spl` prepares a reversible patch; `DrawingToolApp` applies, undoes and redoes it | `tool_app_stroke_spec.spl` "paints opaque red at the dot center ..." | `raster_edit_spec.spl`, and the undo, cancel and redo cases |
+| G5 | `DrawingToolApp.new` called `DrawingDocument.new` and `DrawingSelection.none_sel`; neither exists | calls `create` and `empty` | `tool_app_stroke_spec.spl` "constructs a blank document ..." | "the async tier paints with the same owner" |
+| G7 | the async tier copied four modules | it forwards to the sync owner | `tool_app_stroke_spec.spl` "the async tier" | - |
+| G8 | default brush and pencil colour 0xFF000000 is transparent red in RGBA words | 0x000000FF | `raster_pixel_convert_spec.spl` "paint opaque black, not transparent red" | - |
+| G9 | `set_tool` aborted for the nine tools without a brush preset | default match arm | `tool_app_stroke_spec.spl` "erases with the eraser and refuses a tool ..." | same case: such a tool then reports `UnsupportedTool` |
+| G10 | a stamp truncated its coverage (0.5 gave 127), and its center moved for negative coordinates | round once; floor the center | `raster_edit_spec.spl` "keeps one even coverage ..." | "treats a center left of the canvas like any other center" |
+
+G6 was stale: `srgb_channel_to_linear` and `linear_channel_to_srgb` are public in
+`src/lib/common/color/lab_xyz.spl`. `source_over_linear` uses them.
+
+## Open
+
+- Flattening works on 8-bit sRGB words. High-bit-depth layers need a separate buffer type.
+- Group blend modes other than Normal are not represented by `LayerGroup`.

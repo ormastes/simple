@@ -1,0 +1,247 @@
+# Raster edit owner — strokes as reversible pixel patches.
+#
+# A stroke is prepared against a document value and yields a RasterPatch: the
+# changed rectangle with its words before and after. Applying a patch checks
+# the "before" words, so a stale patch is refused; inverting it is the undo.
+
+use std.common.drawing.document.{DrawingLayer, DrawingDocument, BlendMode}
+use std.common.drawing.composite.{blend_word, round_channel}
+use std.common.drawing.raster_stamp.{StampPoint, interpolate_points, stamp_round, stamp_square}
+
+# reason: integer pixel rectangle, half-open on the right and bottom
+@allow(primitive_api)
+pub struct PixelRect:
+    x: i64
+    y: i64
+    width: i64
+    height: i64
+
+pub enum RasterError:
+    UnknownLayer(layer_id: i64)
+    Locked(layer_id: i64)
+    InvalidStroke(reason: text)
+    StalePatch(layer_id: i64)
+    BufferSize(layer_id: i64)
+    UnsupportedTool(name: text)
+
+impl RasterError:
+    fn kind(self) -> text:
+        match self:
+            case UnknownLayer(_): "UnknownLayer"
+            case Locked(_): "Locked"
+            case InvalidStroke(_): "InvalidStroke"
+            case StalePatch(_): "StalePatch"
+            case BufferSize(_): "BufferSize"
+            case UnsupportedTool(_): "UnsupportedTool"
+
+    fn message(self) -> text:
+        match self:
+            case UnknownLayer(id): "no layer {id} in this document"
+            case Locked(id): "layer {id} is locked"
+            case InvalidStroke(why): "invalid stroke: {why}"
+            case StalePatch(id): "layer {id} changed since this edit was prepared"
+            case BufferSize(id): "layer {id}: pixel buffer does not match the layer size"
+            case UnsupportedTool(name): "the {name} tool does not paint strokes"
+
+# reason: packed pixel words of the changed rectangle, row-major
+@allow(primitive_api)
+pub struct RasterPatch:
+    layer_id: i64
+    rect: PixelRect
+    before: [i64]
+    after: [i64]
+
+# reason: brush geometry in document pixels; color is an RGBA word
+@allow(primitive_api)
+pub struct StrokeSpec:
+    radius_px: f64
+    hardness: f64
+    opacity: f64
+    spacing_px: f64
+    pressure_size: bool
+    pressure_opacity: bool
+    square: bool
+    erase: bool
+    color: i64
+
+fn _min(a: i64, b: i64) -> i64:
+    if a < b: a else: b
+
+fn _max(a: i64, b: i64) -> i64:
+    if a > b: a else: b
+
+fn _editable(doc: DrawingDocument, layer_id: i64) -> Result<DrawingLayer, RasterError>:
+    for layer in doc.layers:
+        if layer.layer_id == layer_id:
+            if layer.locked:
+                return Err(RasterError.Locked(layer_id: layer_id))
+            if layer.pixels.len() != layer.width.to_i64() * layer.height.to_i64():
+                return Err(RasterError.BufferSize(layer_id: layer_id))
+            return Ok(layer)
+    Err(RasterError.UnknownLayer(layer_id: layer_id))
+
+fn _check(spec: StrokeSpec, samples: [StampPoint]) -> Result<bool, RasterError>:
+    if samples.len() == 0:
+        return Err(RasterError.InvalidStroke(reason: "no samples"))
+    # Written as "not in range" so that NaN is refused too
+    if not (spec.radius_px > 0.0 and spec.radius_px <= 4096.0):
+        return Err(RasterError.InvalidStroke(reason: "radius must be in (0, 4096]"))
+    if not (spec.spacing_px > 0.0):
+        return Err(RasterError.InvalidStroke(reason: "spacing must be positive"))
+    if not (spec.opacity >= 0.0 and spec.opacity <= 1.0 and spec.hardness >= 0.0 and spec.hardness <= 1.0):
+        return Err(RasterError.InvalidStroke(reason: "opacity and hardness must be in 0..1"))
+    for s in samples:
+        if not (s.pressure >= 0.0 and s.pressure <= 1.0):
+            return Err(RasterError.InvalidStroke(reason: "pressure must be in 0..1"))
+        if not (s.x > -1000000.0 and s.x < 1000000.0 and s.y > -1000000.0 and s.y < 1000000.0):
+            return Err(RasterError.InvalidStroke(reason: "sample is out of range"))
+    Ok(true)
+
+pub fn raster_prepare_stroke(doc: DrawingDocument, layer_id: i64, spec: StrokeSpec, samples: [StampPoint]) -> Result<RasterPatch?, RasterError>:
+    """Rasterize a finished stroke. None means that it touches no pixel.
+
+    Overlapping dabs keep the largest coverage, so a translucent stroke does not
+    darken where it overlaps itself; the stroke composites onto the layer once.
+    """
+    val layer = _editable(doc, layer_id)?
+    val _ = _check(spec, samples)?
+    val w = layer.width.to_i64()
+    val h = layer.height.to_i64()
+    var x0 = w
+    var y0 = h
+    var x1: i64 = 0
+    var y1: i64 = 0
+    for s in samples:
+        x0 = _min(x0, (s.x - spec.radius_px).floor().to_i64() - 1)
+        y0 = _min(y0, (s.y - spec.radius_px).floor().to_i64() - 1)
+        x1 = _max(x1, (s.x + spec.radius_px).floor().to_i64() + 2)
+        y1 = _max(y1, (s.y + spec.radius_px).floor().to_i64() + 2)
+    x0 = _max(x0, 0)
+    y0 = _max(y0, 0)
+    x1 = _min(x1, w)
+    y1 = _min(y1, h)
+    if x0 >= x1 or y0 >= y1:
+        return Ok(None)
+    val bw = x1 - x0
+    val bh = y1 - y0
+
+    var dabs: [StampPoint] = [samples[0]]
+    var i: i64 = 1
+    while i < samples.len():
+        for p in interpolate_points(samples[i - 1], samples[i], spec.spacing_px):
+            dabs.push(p)
+        i = i + 1
+
+    var cover: [i64] = []
+    i = 0
+    while i < bw * bh:
+        cover.push(0)
+        i = i + 1
+    for d in dabs:
+        val radius = if spec.pressure_size: spec.radius_px * d.pressure else: spec.radius_px
+        val opacity = if spec.pressure_opacity: spec.opacity * d.pressure else: spec.opacity
+        val cx = d.x - x0.to_f64()
+        val cy = d.y - y0.to_f64()
+        var stamp: [i64] = []
+        if spec.square:
+            stamp = stamp_square(cx, cy, radius, opacity, bw.to_i32(), bh.to_i32())
+        else:
+            stamp = stamp_round(cx, cy, radius, spec.hardness, opacity, bw.to_i32(), bh.to_i32())
+        for packed in stamp:
+            val at = packed / 256
+            if packed % 256 > cover[at]:
+                cover[at] = packed % 256
+
+    # Tighten to the pixels whose word really changes
+    val mode = if spec.erase: BlendMode.Erase else: BlendMode.Normal
+    val ink = if spec.erase: 255 else: spec.color % 256
+    var next: [i64] = []
+    var tx0 = bw
+    var ty0 = bh
+    var tx1: i64 = 0
+    var ty1: i64 = 0
+    var y: i64 = 0
+    while y < bh:
+        var x: i64 = 0
+        while x < bw:
+            val old = layer.pixels[(y0 + y) * w + x0 + x]
+            val c = cover[y * bw + x]
+            var word = old
+            if c > 0:
+                word = blend_word(mode, spec.color, round_channel((ink * c).to_f64() / 255.0).to_i64(), old)
+            if word != old:
+                tx0 = _min(tx0, x)
+                ty0 = _min(ty0, y)
+                tx1 = _max(tx1, x + 1)
+                ty1 = _max(ty1, y + 1)
+            next.push(word)
+            x = x + 1
+        y = y + 1
+    if tx0 >= tx1:
+        return Ok(None)
+    var before: [i64] = []
+    var after: [i64] = []
+    y = ty0
+    while y < ty1:
+        var x = tx0
+        while x < tx1:
+            before.push(layer.pixels[(y0 + y) * w + x0 + x])
+            after.push(next[y * bw + x])
+            x = x + 1
+        y = y + 1
+    Ok(Some(RasterPatch(layer_id: layer_id,
+        rect: PixelRect(x: x0 + tx0, y: y0 + ty0, width: tx1 - tx0, height: ty1 - ty0),
+        before: before, after: after)))
+
+pub fn raster_apply_patch(doc: DrawingDocument, patch: RasterPatch) -> Result<DrawingDocument, RasterError>:
+    """Write the patch, or refuse it without any change to the document."""
+    val layer = _editable(doc, patch.layer_id)?
+    val r = patch.rect
+    val w = layer.width.to_i64()
+    val n = r.width * r.height
+    if r.x < 0 or r.y < 0 or r.width <= 0 or r.height <= 0 or r.x + r.width > w or r.y + r.height > layer.height.to_i64() or patch.before.len() != n or patch.after.len() != n:
+        return Err(RasterError.InvalidStroke(reason: "patch rectangle does not fit the layer"))
+    var px = layer.pixels
+    var i: i64 = 0
+    while i < n:
+        val at = (r.y + i / r.width) * w + r.x + i % r.width
+        if px[at] != patch.before[i]:
+            return Err(RasterError.StalePatch(layer_id: patch.layer_id))
+        px[at] = patch.after[i]
+        i = i + 1
+    Ok(doc.with_layer(layer.with_pixels(px)))
+
+pub fn raster_invert_patch(patch: RasterPatch) -> RasterPatch:
+    """The patch that restores the words this one replaced."""
+    RasterPatch(layer_id: patch.layer_id, rect: patch.rect, before: patch.after, after: patch.before)
+
+# reason: tile size and tile rectangles in pixels
+@allow(primitive_api)
+pub fn raster_patch_tiles(patch: RasterPatch, tile_px: i64) -> [PixelRect]:
+    """Tiles of a tile_px grid that hold at least one changed pixel."""
+    var out: [PixelRect] = []
+    if tile_px <= 0:
+        return out
+    val r = patch.rect
+    var ty = r.y / tile_px
+    while ty * tile_px < r.y + r.height:
+        var tx = r.x / tile_px
+        while tx * tile_px < r.x + r.width:
+            if _tile_changed(patch, tx * tile_px, ty * tile_px, tile_px):
+                out.push(PixelRect(x: tx * tile_px, y: ty * tile_px, width: tile_px, height: tile_px))
+            tx = tx + 1
+        ty = ty + 1
+    out
+
+fn _tile_changed(patch: RasterPatch, x0: i64, y0: i64, size: i64) -> bool:
+    val r = patch.rect
+    var y = _max(y0, r.y)
+    while y < _min(y0 + size, r.y + r.height):
+        var x = _max(x0, r.x)
+        while x < _min(x0 + size, r.x + r.width):
+            val i = (y - r.y) * r.width + x - r.x
+            if patch.before[i] != patch.after[i]:
+                return true
+            x = x + 1
+        y = y + 1
+    false

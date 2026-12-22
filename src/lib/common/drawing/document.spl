@@ -1,7 +1,7 @@
 # Drawing document model — layers, blend modes, and document metadata.
 #
 # DrawingDocument owns an ordered list of DrawingLayers.  Each layer carries
-# a pixel buffer (flat ARGB, row-major) plus blend/visibility metadata.
+# a pixel buffer (flat RGBA words, row-major; see pixel.spl) plus blend/visibility metadata.
 # BlendMode matches the Skia / CSS compositing vocabulary used by the
 # compositor module that imports this file.
 
@@ -52,12 +52,16 @@ struct DrawingLayer:
     name: text
     width: i32
     height: i32
-    # Flat ARGB pixel buffer: pixel at (x,y) = pixels[y*width+x]
+    # Straight RGBA words (pixel.spl): pixel at (x,y) = pixels[y*width+x]
     pixels: [i64]
     opacity: f64        # 0.0 – 1.0
     blend_mode: BlendMode
     visible: bool
     locked: bool
+    # Coverage 0..255 per pixel; empty = no mask
+    mask: [i64] = []
+    # Owning LayerGroup, or -1
+    group_id: i64 = -1
 
 impl DrawingLayer:
     static fn create(layer_id: i64, name: text, width: i32, height: i32) -> DrawingLayer:
@@ -66,7 +70,7 @@ impl DrawingLayer:
         var pixels: [i64] = []
         var i = 0
         while i < count:
-            pixels = pixels.push(0)
+            pixels.push(0)
             i = i + 1
         DrawingLayer(
             layer_id: layer_id,
@@ -84,34 +88,49 @@ impl DrawingLayer:
         self.width * self.height
 
     fn get_pixel(self, x: i32, y: i32) -> i64:
-        """Return ARGB value at (x, y), or 0 if out of bounds."""
+        """Return the RGBA word at (x, y), or 0 if out of bounds."""
         if x < 0 or x >= self.width or y < 0 or y >= self.height:
             return 0
         self.pixels[(y * self.width + x) as i64]
 
-    fn with_opacity(self, opacity: f64) -> DrawingLayer:
+    fn _copy(self, pixels: [i64], opacity: f64, mode: BlendMode, visible: bool, locked: bool, mask: [i64], group_id: i64) -> DrawingLayer:
         DrawingLayer(
             layer_id: self.layer_id, name: self.name,
-            width: self.width, height: self.height, pixels: self.pixels,
-            opacity: opacity, blend_mode: self.blend_mode,
-            visible: self.visible, locked: self.locked
+            width: self.width, height: self.height, pixels: pixels,
+            opacity: opacity, blend_mode: mode,
+            visible: visible, locked: locked,
+            mask: mask, group_id: group_id
         )
+
+    fn with_pixels(self, pixels: [i64]) -> DrawingLayer:
+        """Return the layer with a replacement buffer of the same dimensions."""
+        self._copy(pixels, self.opacity, self.blend_mode, self.visible, self.locked, self.mask, self.group_id)
+
+    fn with_opacity(self, opacity: f64) -> DrawingLayer:
+        self._copy(self.pixels, opacity, self.blend_mode, self.visible, self.locked, self.mask, self.group_id)
 
     fn with_blend_mode(self, mode: BlendMode) -> DrawingLayer:
-        DrawingLayer(
-            layer_id: self.layer_id, name: self.name,
-            width: self.width, height: self.height, pixels: self.pixels,
-            opacity: self.opacity, blend_mode: mode,
-            visible: self.visible, locked: self.locked
-        )
+        self._copy(self.pixels, self.opacity, mode, self.visible, self.locked, self.mask, self.group_id)
 
     fn with_visibility(self, visible: bool) -> DrawingLayer:
-        DrawingLayer(
-            layer_id: self.layer_id, name: self.name,
-            width: self.width, height: self.height, pixels: self.pixels,
-            opacity: self.opacity, blend_mode: self.blend_mode,
-            visible: visible, locked: self.locked
-        )
+        self._copy(self.pixels, self.opacity, self.blend_mode, visible, self.locked, self.mask, self.group_id)
+
+    fn with_locked(self, locked: bool) -> DrawingLayer:
+        self._copy(self.pixels, self.opacity, self.blend_mode, self.visible, locked, self.mask, self.group_id)
+
+    fn with_mask(self, mask: [i64]) -> DrawingLayer:
+        """Set per-pixel coverage (0..255); an empty mask reveals everything."""
+        self._copy(self.pixels, self.opacity, self.blend_mode, self.visible, self.locked, mask, self.group_id)
+
+    fn with_group(self, group_id: i64) -> DrawingLayer:
+        self._copy(self.pixels, self.opacity, self.blend_mode, self.visible, self.locked, self.mask, group_id)
+
+struct LayerGroup:
+    """An isolated group: its layers composite together, then as one."""
+    group_id: i64
+    name: text
+    opacity: f64
+    visible: bool
 
 # ============================================================================
 # Document
@@ -124,6 +143,7 @@ struct DrawingDocument:
     layers: [DrawingLayer]
     active_layer_id: i64
     next_layer_id: i64
+    groups: [LayerGroup] = []
 
 impl DrawingDocument:
     static fn create(width: i32, height: i32) -> DrawingDocument:
@@ -147,18 +167,35 @@ impl DrawingDocument:
                 return Some(layer)
         nil
 
+    fn _with(self, layers: [DrawingLayer], active: i64, next_id: i64, groups: [LayerGroup]) -> DrawingDocument:
+        DrawingDocument(
+            width: self.width, height: self.height, layers: layers,
+            active_layer_id: active, next_layer_id: next_id, groups: groups
+        )
+
     fn add_layer(self, name: text) -> DrawingDocument:
         """Append a new transparent layer and return the updated document."""
         val new_layer = DrawingLayer.create(self.next_layer_id, name, self.width, self.height)
-        DrawingDocument(
-            width: self.width, height: self.height,
-            layers: self.layers.push(new_layer),
-            active_layer_id: self.next_layer_id,
-            next_layer_id: self.next_layer_id + 1
-        )
+        self._with(self.layers.push(new_layer), self.next_layer_id, self.next_layer_id + 1, self.groups)
 
     fn with_active_layer(self, layer_id: i64) -> DrawingDocument:
-        DrawingDocument(
-            width: self.width, height: self.height, layers: self.layers,
-            active_layer_id: layer_id, next_layer_id: self.next_layer_id
-        )
+        self._with(self.layers, layer_id, self.next_layer_id, self.groups)
+
+    fn with_layer(self, layer: DrawingLayer) -> DrawingDocument:
+        """Replace the layer that has the same id; other layers are unchanged."""
+        var layers: [DrawingLayer] = []
+        for l in self.layers:
+            if l.layer_id == layer.layer_id:
+                layers.push(layer)
+            else:
+                layers.push(l)
+        self._with(layers, self.active_layer_id, self.next_layer_id, self.groups)
+
+    fn with_group(self, group: LayerGroup) -> DrawingDocument:
+        """Add the group, or replace the group that has the same id."""
+        var groups: [LayerGroup] = []
+        for g in self.groups:
+            if g.group_id != group.group_id:
+                groups.push(g)
+        groups.push(group)
+        self._with(self.layers, self.active_layer_id, self.next_layer_id, groups)

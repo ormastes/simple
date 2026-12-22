@@ -1,0 +1,117 @@
+"""
+## Purpose and audience
+WP-18 painting contract: a brush stroke on `DrawingToolApp` must change the
+pixels of the active layer. Audience: engineers building a canvas on the
+drawing owner.
+## Operator workflow
+bin/simple test test/01_unit/lib/common/drawing/tool_app_stroke_spec.spl
+## Compatibility and limitations
+Fixtures stay at 64x64 or less because specs run in the interpreter.
+## Verification guidance and troubleshooting
+Reproduces gaps G4 and G5 of
+doc/08_tracking/bug/layered_raster_editing_gaps_2026-12-09.md. Pixels are
+packed RGBA words: red * 2^24 + green * 2^16 + blue * 2^8 + alpha.
+"""
+# plan: doc/03_plan/app/universal_platform/simple_universal_software_infrastructure_plan_2026-12-08.md
+# @manual_section: layered-raster-contract
+
+use std.spec
+use std.spec.step
+use std.nogc_sync_mut.drawing.tool_app.{DrawingTool, DrawingToolApp}
+use std.nogc_async_mut.drawing.tool_app as async_tools
+use std.nogc_sync_mut.drawing.brush.{BrushConfig, BrushTip}
+
+# oracle: opaque red, straight RGBA8 [255,0,0,255] = 0xFF0000FF
+val RED: i64 = 4278190335
+
+fn hard_red_dot() -> BrushConfig:
+    BrushConfig(size: 3.0, hardness: 1.0, opacity: 1.0, spacing: 0.25, color: RED,
+        tip: BrushTip.Round, pressure_size: false, pressure_opacity: false)
+
+describe "a brush stroke paints the active layer":
+    it "constructs a blank document of the requested size":
+        # @req REQ-WP18-013
+        step("Create a 64 by 64 drawing app")
+        val app = DrawingToolApp.new(64, 64)
+        expect(app.document.width).to_equal(64)
+        expect(app.document.layer_count()).to_equal(1)
+        expect(app.is_dirty()).to_equal(false)
+
+    it "paints opaque red at the dot center and leaves a distant pixel clear":
+        # @req REQ-WP18-014
+        step("Press and release a hard red dot at the center of pixel 16,16")
+        var app = DrawingToolApp.new(64, 64)
+        app.brush_config = hard_red_dot()
+        app.begin_stroke(16.5, 16.5, 1.0)
+        app.end_stroke()
+        val layer = app.document.layers[0]
+        expect(layer.get_pixel(16, 16)).to_equal(RED)
+        # oracle: distance from (16.5,16.5) to (48.5,48.5) is 45 px, radius is 1.5
+        expect(layer.get_pixel(48, 48)).to_equal(0)
+
+    it "records one undo step per gesture and restores the pixels":
+        # @req REQ-WP18-036
+        var app = DrawingToolApp.new(16, 16)
+        app.brush_config = hard_red_dot()
+        app.begin_stroke(4.5, 4.5, 1.0)
+        app.continue_stroke(8.5, 4.5, 1.0)
+        app.continue_stroke(10.5, 4.5, 1.0)
+        expect(app.end_stroke().unwrap().is_some()).to_equal(true)
+        expect(app.command_history.past.len()).to_equal(1)
+        expect(app.document.layers[0].get_pixel(9, 4)).to_equal(RED)
+        step("Undo, then redo")
+        expect(app.undo().unwrap()).to_equal(true)
+        expect(app.document.layers[0].get_pixel(9, 4)).to_equal(0)
+        expect(app.undo().unwrap()).to_equal(false)
+        expect(app.redo().unwrap()).to_equal(true)
+        expect(app.document.layers[0].get_pixel(9, 4)).to_equal(RED)
+        expect(app.redo().unwrap()).to_equal(false)
+
+    it "leaves no trace of a cancelled stroke":
+        # @req REQ-WP18-037
+        var app = DrawingToolApp.new(16, 16)
+        app.brush_config = hard_red_dot()
+        app.begin_stroke(4.5, 4.5, 1.0)
+        app.continue_stroke(8.5, 4.5, 1.0)
+        app.cancel_stroke()
+        expect(app.end_stroke().unwrap().is_none()).to_equal(true)
+        expect(app.document.layers[0].get_pixel(4, 4)).to_equal(0)
+        expect(app.is_dirty()).to_equal(false)
+        expect(app.command_history.can_undo()).to_equal(false)
+
+    it "erases with the eraser and refuses a tool that does not paint":
+        # @req REQ-WP18-038
+        var app = DrawingToolApp.new(16, 16)
+        app.brush_config = hard_red_dot()
+        app.begin_stroke(4.5, 4.5, 1.0)
+        app.end_stroke()
+        app.set_tool(DrawingTool.EraserTool)
+        app.begin_stroke(4.5, 4.5, 1.0)
+        app.end_stroke()
+        expect(app.document.layers[0].get_pixel(4, 4)).to_equal(0)
+        app.set_tool(DrawingTool.TextTool)
+        app.begin_stroke(4.5, 4.5, 1.0)
+        expect(app.end_stroke().unwrap_err().kind()).to_equal("UnsupportedTool")
+
+    it "drops redo when a new stroke follows an undo":
+        # @req REQ-WP18-039
+        var app = DrawingToolApp.new(16, 16)
+        app.brush_config = hard_red_dot()
+        app.begin_stroke(4.5, 4.5, 1.0)
+        app.end_stroke()
+        app.undo()
+        app.begin_stroke(10.5, 10.5, 1.0)
+        app.end_stroke()
+        expect(app.redo().unwrap()).to_equal(false)
+        expect(app.patches.len()).to_equal(1)
+        expect(app.document.layers[0].get_pixel(4, 4)).to_equal(0)
+        expect(app.document.layers[0].get_pixel(10, 10)).to_equal(RED)
+
+describe "the async tier":
+    it "paints with the same owner":
+        # @req REQ-WP18-040
+        var app = async_tools.DrawingToolApp.new(8, 8)
+        app.brush_config = hard_red_dot()
+        app.begin_stroke(4.5, 4.5, 1.0)
+        app.end_stroke()
+        expect(app.document.layers[0].get_pixel(4, 4)).to_equal(RED)

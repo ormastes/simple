@@ -1,0 +1,126 @@
+"""
+## Purpose and audience
+WP-18 stroke contract: strokes become exact, reversible pixel patches.
+Audience: engineers building a canvas on the std drawing owners.
+## Operator workflow
+bin/simple test test/01_unit/lib/common/drawing/raster_edit_spec.spl
+## Compatibility and limitations
+Fixtures stay small because specs run in the interpreter.
+## Verification guidance and troubleshooting
+Expected pixel sets come from the disc test distance(pixel center, dab center) <= radius.
+"""
+# plan: doc/03_plan/app/universal_platform/simple_universal_software_infrastructure_plan_2026-12-08.md
+# @manual_section: layered-raster-contract
+
+use std.spec
+use std.spec.step
+use std.common.drawing.document.{DrawingDocument}
+use std.common.drawing.raster_stamp.{StampPoint}
+use std.common.drawing.raster_edit.{StrokeSpec, RasterPatch, RasterError, raster_prepare_stroke, raster_apply_patch, raster_invert_patch, raster_patch_tiles}
+
+# 0xFF0000FF, opaque red
+val RED: i64 = 4278190335
+
+fn red(radius: f64) -> StrokeSpec:
+    StrokeSpec(radius_px: radius, hardness: 1.0, opacity: 1.0, spacing_px: 1.0,
+        pressure_size: false, pressure_opacity: false, square: false, erase: false, color: RED)
+
+fn at(x: f64, y: f64, pressure: f64) -> StampPoint:
+    StampPoint(x: x, y: y, pressure: pressure)
+
+fn painted(words: [i64]) -> i64:
+    var n = 0
+    for w in words:
+        if w != 0:
+            n = n + 1
+    n
+
+fn kind_of(r: Result<RasterPatch?, RasterError>) -> text:
+    match r:
+        case Ok(None): "nothing"
+        case Ok(Some(_)): "patch"
+        case Err(e): e.kind()
+
+describe "a dab on the second layer":
+    it "covers exactly the 13 pixels of a radius 2 disc":
+        # @req REQ-WP18-030
+        step("Dab opaque red at the center of pixel 16,16 of a 64 by 64 document")
+        val doc = DrawingDocument.create(64, 64).add_layer("ink")
+        val patch = raster_prepare_stroke(doc, 1, red(2.0), [at(16.5, 16.5, 1.0)]).unwrap().unwrap()
+        # oracle: integer offsets with dx*dx + dy*dy <= 4 number 13 and span 14..18
+        expect("{patch.rect.x},{patch.rect.y} {patch.rect.width}x{patch.rect.height}").to_equal("14,14 5x5")
+        expect(painted(patch.after)).to_equal(13)
+        val after = raster_apply_patch(doc, patch).unwrap()
+        expect(after.layers[1].get_pixel(16, 16)).to_equal(RED)
+        expect(after.layers[1].get_pixel(48, 48)).to_equal(0)
+        expect(painted(after.layers[1].pixels)).to_equal(13)
+        expect(painted(after.layers[0].pixels)).to_equal(0)
+
+        step("Undo by applying the inverse patch")
+        val undone = raster_apply_patch(after, raster_invert_patch(patch)).unwrap()
+        expect(painted(undone.layers[1].pixels)).to_equal(0)
+        step("Refuse the same patch on pixels that it was not prepared for")
+        expect(raster_apply_patch(after, patch).unwrap_err().kind()).to_equal("StalePatch")
+
+describe "a drag across a tile boundary":
+    it "keeps one even coverage although its dabs overlap":
+        # @req REQ-WP18-031
+        step("Drag at half pressure from 2.5,3.5 to 12.5,3.5 on a 16 by 8 document")
+        val doc = DrawingDocument.create(16, 8)
+        val spec = StrokeSpec(radius_px: 1.0, hardness: 1.0, opacity: 1.0, spacing_px: 1.0,
+            pressure_size: false, pressure_opacity: true, square: false, erase: false, color: RED)
+        val patch = raster_prepare_stroke(doc, 0, spec, [at(2.5, 3.5, 0.5), at(12.5, 3.5, 0.5)]).unwrap().unwrap()
+        # oracle: row 3 covers x 1..13, rows 2 and 4 cover x 2..12: 13 + 11 + 11 = 35
+        expect(painted(patch.after)).to_equal(35)
+        # oracle: 255 * 0.5 = 127.5 -> 128 everywhere: 0xFF000080
+        for w in patch.after:
+            expect(w == 0 or w == 4278190208).to_equal(true)
+        val after = raster_apply_patch(doc, patch).unwrap()
+        expect(after.layers[0].get_pixel(7, 3)).to_equal(4278190208)
+        expect(after.layers[0].get_pixel(8, 3)).to_equal(4278190208)
+        # oracle: 16x8 holds two 8 px tiles and the stroke reaches both
+        expect(raster_patch_tiles(patch, 8).len()).to_equal(2)
+
+describe "strokes near and beyond the canvas":
+    it "clips at the corner and reports nothing outside":
+        # @req REQ-WP18-032
+        val doc = DrawingDocument.create(8, 8)
+        # oracle: disc radius 2 at pixel 0,0 keeps the offsets with dx, dy >= 0: 6 pixels
+        val corner = raster_prepare_stroke(doc, 0, red(2.0), [at(0.5, 0.5, 1.0)]).unwrap().unwrap()
+        expect(painted(corner.after)).to_equal(6)
+        expect(kind_of(raster_prepare_stroke(doc, 0, red(2.0), [at(-40.0, 3.0, 1.0)]))).to_equal("nothing")
+
+    it "treats a center left of the canvas like any other center":
+        # @req REQ-WP18-033
+        # oracle: disc radius 2 at pixel -1,3 reaches column 0 at dy -1..1 (dx 1): 3, column 1 at dy 0: 1
+        val doc = DrawingDocument.create(8, 8)
+        val edge = raster_prepare_stroke(doc, 0, red(2.0), [at(-0.5, 3.5, 1.0)]).unwrap().unwrap()
+        expect(painted(edge.after)).to_equal(4)
+
+describe "erasing":
+    it "clears painted pixels and has nothing to do on clear ones":
+        # @req REQ-WP18-034
+        val doc = DrawingDocument.create(8, 8)
+        val eraser = StrokeSpec(radius_px: 1.0, hardness: 1.0, opacity: 1.0, spacing_px: 1.0,
+            pressure_size: false, pressure_opacity: false, square: false, erase: true, color: 0)
+        expect(kind_of(raster_prepare_stroke(doc, 0, eraser, [at(4.5, 4.5, 1.0)]))).to_equal("nothing")
+        val inked = raster_apply_patch(doc, raster_prepare_stroke(doc, 0, red(2.0), [at(4.5, 4.5, 1.0)]).unwrap().unwrap()).unwrap()
+        val erased = raster_apply_patch(inked, raster_prepare_stroke(inked, 0, eraser, [at(4.5, 4.5, 1.0)]).unwrap().unwrap()).unwrap()
+        # oracle: 13 inked pixels minus the 5 of a radius 1 disc
+        expect(painted(erased.layers[0].pixels)).to_equal(8)
+        expect(erased.layers[0].get_pixel(4, 4)).to_equal(0)
+
+describe "refused strokes":
+    it "name the reason and leave the document alone":
+        # @req REQ-WP18-035
+        val doc = DrawingDocument.create(8, 8)
+        val dab = [at(4.5, 4.5, 1.0)]
+        val locked = doc.with_layer(doc.layers[0].with_locked(true))
+        expect(kind_of(raster_prepare_stroke(locked, 0, red(1.0), dab))).to_equal("Locked")
+        expect(kind_of(raster_prepare_stroke(doc, 7, red(1.0), dab))).to_equal("UnknownLayer")
+        expect(kind_of(raster_prepare_stroke(doc, 0, red(0.0), dab))).to_equal("InvalidStroke")
+        expect(kind_of(raster_prepare_stroke(doc, 0, red(1.0), []))).to_equal("InvalidStroke")
+        expect(kind_of(raster_prepare_stroke(doc, 0, red(1.0), [at(4.5, 4.5, 1.5)]))).to_equal("InvalidStroke")
+        step("Lock the layer between preparing and applying")
+        val patch = raster_prepare_stroke(doc, 0, red(1.0), dab).unwrap().unwrap()
+        expect(raster_apply_patch(locked, patch).unwrap_err().kind()).to_equal("Locked")

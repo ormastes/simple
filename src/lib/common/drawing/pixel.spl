@@ -1,0 +1,82 @@
+# Drawing pixel words — the one layout of layer storage, and its conversions.
+#
+# A layer pixel is a straight-alpha RGBA word: r*2^24 + g*2^16 + b*2^8 + a.
+# Image codecs and Engine2D take ARGB u32 words; convert at that boundary with
+# the functions here rather than by reinterpreting a buffer.
+
+use std.common.color.lab_xyz.{srgb_channel_to_linear, linear_channel_to_srgb}
+
+# reason: 8-bit channel values are the pixel contract
+@allow(primitive_api)
+pub struct Rgba8:
+    r: i64
+    g: i64
+    b: i64
+    a: i64
+
+fn _clamp8(v: i64) -> i64:
+    if v < 0:
+        return 0
+    if v > 255:
+        return 255
+    v
+
+# reason: packed pixel word
+@allow(primitive_api)
+pub fn rgba8_pack(p: Rgba8) -> i64:
+    """Pack straight channels (clamped to 0..255) into an RGBA layer word."""
+    _clamp8(p.r) * 16777216 + _clamp8(p.g) * 65536 + _clamp8(p.b) * 256 + _clamp8(p.a)
+
+# reason: packed pixel word
+@allow(primitive_api)
+pub fn rgba8_unpack(word: i64) -> Rgba8:
+    """Split an RGBA layer word into straight channels."""
+    Rgba8(r: (word / 16777216) % 256, g: (word / 65536) % 256, b: (word / 256) % 256, a: word % 256)
+
+# reason: packed pixel word
+@allow(primitive_api)
+pub fn rgba_word_to_argb_u32(word: i64) -> u32:
+    """Reorder an RGBA layer word to the ARGB word used by codecs and Engine2D."""
+    ((word % 256) * 16777216 + word / 256) as u32
+
+# reason: packed pixel word
+@allow(primitive_api)
+pub fn argb_u32_to_rgba_word(pixel: u32) -> i64:
+    """Reorder a codec ARGB word to an RGBA layer word."""
+    val v = pixel as i64
+    (v % 16777216) * 256 + v / 16777216
+
+# reason: packed pixel buffer
+@allow(primitive_api)
+pub fn rgba_words_to_argb_u32(words: [i64]) -> [u32]:
+    """Convert a whole layer buffer for an image encoder or a present call."""
+    var out: [u32] = []
+    for w in words:
+        out.push(rgba_word_to_argb_u32(w))
+    out
+
+# reason: packed pixel buffer
+@allow(primitive_api)
+pub fn argb_u32_to_rgba_words(pixels: [u32]) -> [i64]:
+    """Convert a decoded image to layer words."""
+    var out: [i64] = []
+    for p in pixels:
+        out.push(argb_u32_to_rgba_word(p))
+    out
+
+# reason: packed pixel word
+@allow(primitive_api)
+pub fn source_over_linear(src: i64, dst: i64) -> i64:
+    """Source-over evaluated in linear light, encoded once back to 8-bit sRGB."""
+    val s = rgba8_unpack(src)
+    val d = rgba8_unpack(dst)
+    val sa = s.a.to_f64() / 255.0
+    val da = d.a.to_f64() / 255.0 * (1.0 - sa)
+    val oa = sa + da
+    if oa <= 0.0:
+        return 0
+    val r = (srgb_channel_to_linear(s.r.to_f64()) * sa + srgb_channel_to_linear(d.r.to_f64()) * da) / oa
+    val g = (srgb_channel_to_linear(s.g.to_f64()) * sa + srgb_channel_to_linear(d.g.to_f64()) * da) / oa
+    val b = (srgb_channel_to_linear(s.b.to_f64()) * sa + srgb_channel_to_linear(d.b.to_f64()) * da) / oa
+    rgba8_pack(Rgba8(r: linear_channel_to_srgb(r), g: linear_channel_to_srgb(g),
+        b: linear_channel_to_srgb(b), a: (oa * 255.0 + 0.5).to_i64()))

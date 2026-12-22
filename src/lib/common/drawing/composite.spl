@@ -1,0 +1,259 @@
+# Compositing owner — blends and flattens the layers of a DrawingDocument.
+#
+# Pixels are straight RGBA words (pixel.spl). Every result channel is computed
+# in f64 and rounded once.
+
+use std.common.drawing.document.{DrawingLayer, DrawingDocument, LayerGroup, BlendMode}
+
+# ============================================================================
+# Compositor Config
+# ============================================================================
+
+pub struct CompositorConfig:
+    background_color: i64
+
+pub fn default_compositor_config() -> CompositorConfig:
+    """Default white background."""
+    CompositorConfig(background_color: 4294967295)  # 0xFFFFFFFF — opaque white
+
+# ============================================================================
+# Flattened Result
+# ============================================================================
+
+pub struct FlattenedResult:
+    width: i32
+    height: i32
+    pixel_count: i32
+
+impl FlattenedResult:
+    static fn from_document(doc: DrawingDocument) -> FlattenedResult:
+        """Create a result descriptor matching the document dimensions."""
+        FlattenedResult(
+            width: doc.width,
+            height: doc.height,
+            pixel_count: doc.width * doc.height
+        )
+
+# ============================================================================
+# Blend Functions
+# ============================================================================
+
+pub fn clamp_channel(v: i32) -> i32:
+    """Clamp a color channel to 0..255."""
+    if v < 0:
+        return 0
+    if v > 255:
+        return 255
+    v
+
+pub fn pack_rgba(r: i32, g: i32, b: i32, a: i32) -> i64:
+    """Pack RGBA channels into a single i64."""
+    val ri = clamp_channel(r).to_i64()
+    val gi = clamp_channel(g).to_i64()
+    val bi = clamp_channel(b).to_i64()
+    val ai = clamp_channel(a).to_i64()
+    ri * 16777216 + gi * 65536 + bi * 256 + ai
+
+pub fn blend_normal(src_r: i32, src_g: i32, src_b: i32, src_a: i32, dst_r: i32, dst_g: i32, dst_b: i32, dst_a: i32) -> i64:
+    """Normal alpha-composite blend: src over dst. Returns packed RGBA."""
+    if src_a == 0:
+        return pack_rgba(dst_r, dst_g, dst_b, dst_a)
+    if src_a == 255:
+        return pack_rgba(src_r, src_g, src_b, 255)
+    source_over_f(src_r.to_f64(), src_g.to_f64(), src_b.to_f64(), src_a, dst_r, dst_g, dst_b, dst_a)
+
+pub fn round_channel(v: f64) -> i32:
+    """Round a non-negative channel value to the nearest integer (half up)."""
+    if v <= 0.0:
+        return 0
+    (v + 0.5).to_i32()
+
+pub fn source_over_f(src_r: f64, src_g: f64, src_b: f64, src_a: i32, dst_r: i32, dst_g: i32, dst_b: i32, dst_a: i32) -> i64:
+    """Porter-Duff source-over on straight channels, rounded once to 8 bits.
+
+    Premultiplied form (W3C Compositing 1, 5.2): co = cs*as + cb*ab*(1-as),
+    ao = as + ab*(1-as); the straight result is co/ao."""
+    val sa = src_a.to_f64() / 255.0
+    val da = dst_a.to_f64() / 255.0
+    val out_a = sa + da * (1.0 - sa)
+
+    if out_a <= 0.0:
+        return pack_rgba(0, 0, 0, 0)
+
+    val out_r = (src_r * sa + dst_r.to_f64() * da * (1.0 - sa)) / out_a
+    val out_g = (src_g * sa + dst_g.to_f64() * da * (1.0 - sa)) / out_a
+    val out_b = (src_b * sa + dst_b.to_f64() * da * (1.0 - sa)) / out_a
+
+    pack_rgba(round_channel(out_r), round_channel(out_g), round_channel(out_b), round_channel(out_a * 255.0))
+
+pub fn multiply_mix(s: i32, d: i32, da: f64) -> f64:
+    """W3C mixed source (1 - ab)*Cs + ab*B(Cb, Cs), with B = Cb*Cs."""
+    val b = s.to_f64() * d.to_f64() / 255.0
+    (1.0 - da) * s.to_f64() + da * b
+
+pub fn blend_multiply(src_r: i32, src_g: i32, src_b: i32, src_a: i32, dst_r: i32, dst_g: i32, dst_b: i32, dst_a: i32) -> i64:
+    """Multiply blend (W3C Compositing 1, 10.1.2), then source-over. Returns packed RGBA."""
+    if src_a == 0:
+        return pack_rgba(dst_r, dst_g, dst_b, dst_a)
+
+    val da = dst_a.to_f64() / 255.0
+    val mr = multiply_mix(src_r, dst_r, da)
+    val mg = multiply_mix(src_g, dst_g, da)
+    val mb = multiply_mix(src_b, dst_b, da)
+    if src_a == 255:
+        return pack_rgba(round_channel(mr), round_channel(mg), round_channel(mb), 255)
+    source_over_f(mr, mg, mb, src_a, dst_r, dst_g, dst_b, dst_a)
+
+# ============================================================================
+# W3C separable blend modes (Compositing Level 1, section 10.1)
+# ============================================================================
+
+fn _soft_light(cb: f64, cs: f64) -> f64:
+    if cs <= 0.5:
+        return cb - (1.0 - 2.0 * cs) * cb * (1.0 - cb)
+    var d = 0.0
+    if cb <= 0.25:
+        d = ((16.0 * cb - 12.0) * cb + 4.0) * cb
+    else:
+        d = cb ** 0.5
+    cb + (2.0 * cs - 1.0) * (d - cb)
+
+fn _hard_light(cb: f64, cs: f64) -> f64:
+    if cs <= 0.5:
+        return cb * 2.0 * cs
+    val s = 2.0 * cs - 1.0
+    cb + s - cb * s
+
+fn _blend_unit(mode: BlendMode, cb: f64, cs: f64) -> f64:
+    """B(cb, cs) on unit channels; Normal and Erase never reach here."""
+    match mode:
+        case Multiply: cb * cs
+        case Screen: cb + cs - cb * cs
+        case Overlay: _hard_light(cs, cb)
+        case Darken: if cb < cs: cb else: cs
+        case Lighten: if cb > cs: cb else: cs
+        case ColorDodge:
+            if cb <= 0.0: 0.0
+            elif cs >= 1.0 or cb >= 1.0 - cs: 1.0
+            else: cb / (1.0 - cs)
+        case ColorBurn:
+            if cb >= 1.0: 1.0
+            elif cs <= 0.0 or 1.0 - cb >= cs: 0.0
+            else: 1.0 - (1.0 - cb) / cs
+        case HardLight: _hard_light(cb, cs)
+        case SoftLight: _soft_light(cb, cs)
+        case Difference: if cb > cs: cb - cs else: cs - cb
+        case Exclusion: cb + cs - 2.0 * cb * cs
+        case _: cs
+
+fn _mixed(mode: BlendMode, d: i32, s: i32, da: f64) -> f64:
+    val cs = s.to_f64() / 255.0
+    255.0 * ((1.0 - da) * cs + da * _blend_unit(mode, d.to_f64() / 255.0, cs))
+
+pub fn blend_word(mode: BlendMode, src: i64, src_alpha: i64, dst: i64) -> i64:
+    """Composite one RGBA word over another, with src_alpha replacing its alpha."""
+    if src_alpha <= 0:
+        return dst
+    val sr = ((src / 16777216) % 256).to_i32()
+    val sg = ((src / 65536) % 256).to_i32()
+    val sb = ((src / 256) % 256).to_i32()
+    val sa = src_alpha.to_i32()
+    val dr = ((dst / 16777216) % 256).to_i32()
+    val dg = ((dst / 65536) % 256).to_i32()
+    val db = ((dst / 256) % 256).to_i32()
+    val da = (dst % 256).to_i32()
+    match mode:
+        case Normal: blend_normal(sr, sg, sb, sa, dr, dg, db, da)
+        case Multiply: blend_multiply(sr, sg, sb, sa, dr, dg, db, da)
+        case Erase:
+            val kept = round_channel(da.to_f64() * (1.0 - sa.to_f64() / 255.0))
+            if kept == 0: 0 else: pack_rgba(dr, dg, db, kept)
+        case _:
+            val u = da.to_f64() / 255.0
+            source_over_f(_mixed(mode, dr, sr, u), _mixed(mode, dg, sg, u), _mixed(mode, db, sb, u), sa, dr, dg, db, da)
+
+# ============================================================================
+# Flatten
+# ============================================================================
+
+pub enum CompositeError:
+    BufferSize(layer_id: i64)
+    MaskSize(layer_id: i64)
+    UnknownGroup(group_id: i64)
+    SplitGroup(group_id: i64)
+
+impl CompositeError:
+    fn message(self) -> text:
+        match self:
+            case BufferSize(id): "layer {id}: pixel buffer does not match the document size"
+            case MaskSize(id): "layer {id}: mask does not match the document size"
+            case UnknownGroup(id): "layer group {id} is not declared by the document"
+            case SplitGroup(id): "layer group {id} is not contiguous"
+
+fn _clear(count: i64) -> [i64]:
+    var out: [i64] = []
+    var i: i64 = 0
+    while i < count:
+        out.push(0)
+        i = i + 1
+    out
+
+fn _over(dst: [i64], src: [i64], mask: [i64], opacity: f64, mode: BlendMode) -> [i64]:
+    var out: [i64] = []
+    val masked = mask.len() > 0
+    val n = src.len()
+    var i: i64 = 0
+    while i < n:
+        val s = src[i]
+        var a = (s % 256).to_f64() * opacity
+        if masked:
+            a = a * mask[i].to_f64() / 255.0
+        out.push(blend_word(mode, s, round_channel(a).to_i64(), dst[i]))
+        i = i + 1
+    out
+
+fn _group_of(doc: DrawingDocument, group_id: i64) -> Result<LayerGroup, CompositeError>:
+    for g in doc.groups:
+        if g.group_id == group_id:
+            return Ok(g)
+    Err(CompositeError.UnknownGroup(group_id: group_id))
+
+pub fn flatten_document(doc: DrawingDocument) -> Result<[i64], CompositeError>:
+    """Composite the visible layers bottom-up over transparency.
+
+    Layer alpha is scaled by opacity and mask. Layers of a group composite into
+    their own transparent buffer, which is then composited at the group opacity.
+    """
+    val count = doc.width.to_i64() * doc.height.to_i64()
+    var out = _clear(count)
+    var group_buf: [i64] = []
+    var open: i64 = -1
+    var closed: [i64] = []
+    for layer in doc.layers:
+        if layer.pixels.len() != count:
+            return Err(CompositeError.BufferSize(layer_id: layer.layer_id))
+        if layer.mask.len() != 0 and layer.mask.len() != count:
+            return Err(CompositeError.MaskSize(layer_id: layer.layer_id))
+        if layer.group_id != open:
+            if open != -1:
+                out = _close_group(doc, open, group_buf, out)?
+                closed.push(open)
+            open = layer.group_id
+            if open != -1:
+                if closed.contains(open):
+                    return Err(CompositeError.SplitGroup(group_id: open))
+                group_buf = _clear(count)
+        if layer.visible:
+            if open == -1:
+                out = _over(out, layer.pixels, layer.mask, layer.opacity, layer.blend_mode)
+            else:
+                group_buf = _over(group_buf, layer.pixels, layer.mask, layer.opacity, layer.blend_mode)
+    if open != -1:
+        out = _close_group(doc, open, group_buf, out)?
+    Ok(out)
+
+fn _close_group(doc: DrawingDocument, group_id: i64, buf: [i64], out: [i64]) -> Result<[i64], CompositeError>:
+    val g = _group_of(doc, group_id)?
+    if not g.visible:
+        return Ok(out)
+    Ok(_over(out, buf, [], g.opacity, BlendMode.Normal))
