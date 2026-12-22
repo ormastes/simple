@@ -17,6 +17,67 @@ use std.gc_async_mut.gpu.engine2d.draw_ir_glass_material.{
     Engine2dGlassMaterialConfig,
     engine2d_draw_ir_glass_material_pixels
 }
+use std.gc_async_mut.gpu.engine2d.helpers.blur_kernel.{
+    engine2d_backdrop_blur_pixels, engine2d_glass_blur_region}
+use std.common.ui.glass_blur_limits.{
+    GLASS_BLUR_MAX_RADIUS_PX, glass_blur_realized_px, glass_blur_box_px, glass_blur_reach_px}
+
+# A blur-only material (no tint, no saturation change) over the whole surface.
+fn _blur_config(w: i32, h: i32, radius: i32, blur: i32) -> Engine2dGlassMaterialConfig:
+    Engine2dGlassMaterialConfig(
+        framebuffer_width: w, framebuffer_height: h,
+        x: 0, y: 0, width: w, height: h,
+        radius: radius, blur_radius: blur, saturation_milli: 1000,
+        surface_alpha_milli: 0, surface_color: 0u32,
+        gradient_from: 0u32, gradient_to: 0u32,
+        gradient_enabled: false, gradient_layered_over_surface: false)
+
+fn _checkerboard(w: i32, h: i32) -> [u32]:
+    var px: [u32] = [0xFF000000u32; w * h]
+    var i = 0
+    while i < w * h:
+        if (i % w + i / w) % 2 == 0:
+            px[i] = 0xFFFFFFFFu32
+        i = i + 1
+    px
+
+# Hard colour edges, one thin line and one translucent block.
+fn _edges(w: i32, h: i32, translucent: bool) -> [u32]:
+    var px: [u32] = [0xFF102030u32; w * h]
+    var i = 0
+    while i < w * h:
+        val x = i % w
+        val y = i / w
+        if x < w / 3:
+            px[i] = 0xFFC04020u32
+        if y == h / 2:
+            px[i] = 0xFFFFFFFFu32
+        if translucent and x > w / 2 and y > h / 2:
+            px[i] = 0x4000FFFFu32
+        i = i + 1
+    px
+
+# Green-channel variance (times the squared pixel count is avoided: the mean is
+# exact enough at 8 bits) over the interior, `inset` px from every edge.
+fn _interior_variance(px: [u32], w: i32, h: i32, inset: i32) -> f64:
+    var n = 0
+    var sum: i64 = 0
+    var sq: i64 = 0
+    var y = inset
+    while y < h - inset:
+        var x = inset
+        while x < w - inset:
+            val g = ((px[y * w + x] >> 8) & 0xFFu32) as i64
+            sum = sum + g
+            sq = sq + g * g
+            n = n + 1
+            x = x + 1
+        y = y + 1
+    val mean = sum.to_f64() / n.to_f64()
+    sq.to_f64() / n.to_f64() - mean * mean
+
+fn _green(c: u32) -> i32:
+    ((c >> 8) & 0xFFu32) as i32
 
 describe "Engine2D Draw IR glass material pixels":
     # @manual scenario evidence
@@ -49,12 +110,18 @@ describe "Engine2D Draw IR glass material pixels":
         )
 
         expect(pixels.len()).to_equal(16)
-        expect(pixels[0]).to_equal(black)
+        # A 1 px corner arc covers about 79 % of its pixel, so the corner is
+        # neither the backdrop nor the full surface.
+        expect(_green(pixels[0])).to_be_greater_than(0x50)
+        expect(_green(pixels[0])).to_be_less_than(0x7F)
+        expect(pixels[3]).to_equal(pixels[0])
+        expect(pixels[12]).to_equal(pixels[0])
+        expect(pixels[15]).to_equal(pixels[0])
         expect(pixels[5]).to_equal(0xFF7F7F7Fu32)
 
-    it "samples the existing framebuffer with bounded box blur":
+    it "samples only the backdrop under the panel, never pixels beside it":
         # @req REQ-SSPEC-LIB
-        step("samples the existing framebuffer with bounded box blur")
+        step("samples only the backdrop under the panel, never pixels beside it")
         val white: u32 = 0xFFFFFFFFu32
         var framebuffer: [u32] = [white; 25]
         framebuffer[12] = 0xFF000000u32
@@ -79,7 +146,9 @@ describe "Engine2D Draw IR glass material pixels":
             )
         )
 
-        expect(pixels).to_equal([0xFFE2E2E2u32])
+        # The panel is the black pixel alone. Chrome mirrors the backdrop at the
+        # panel edge, so the white around it does not bleed in.
+        expect(pixels).to_equal([0xFF000000u32])
 
     it "clips and alpha-composites both gradient endpoints":
         # @req REQ-SSPEC-LIB
@@ -187,3 +256,124 @@ describe "Engine2D Draw IR glass material pixels":
         )
 
         expect(pixels).to_equal([0xFF3F0080u32])
+
+    it "blurs a 1 px checkerboard to under 5 percent of its variance at 24 px":
+        # @req REQ-LIQUID-003
+        step("blurs a 1 px checkerboard to under 5 percent of its variance at 24 px")
+        val w = 96
+        val h = 80
+        val board = _checkerboard(w, h)
+        val pixels = engine2d_draw_ir_glass_material_pixels(board, _blur_config(w, h, 0, 24))
+        val before = _interior_variance(board, w, h, 8)
+        val after = _interior_variance(pixels, w, h, 8)
+        expect(before > 16000.0).to_equal(true)
+        expect(after < before * 0.05).to_equal(true)
+        # and the mean survives: half black, half white
+        expect(_green(pixels[40 * w + 48])).to_be_greater_than(125)
+        expect(_green(pixels[40 * w + 48])).to_be_less_than(130)
+
+    it "realizes the requested radius up to 135 px and reports the reach of the kernel":
+        # @req REQ-LIQUID-003
+        step("realizes the requested radius up to 135 px and reports the reach of the kernel")
+        for px in [0, 1, 4, 24, 28, 44, 56, 112, 135]:
+            expect(glass_blur_realized_px(px)).to_equal(px)
+        expect(glass_blur_realized_px(136)).to_equal(135)
+        expect(glass_blur_realized_px(-3)).to_equal(0)
+        # floor(sigma * 3 * sqrt(2 pi) / 4 + 0.5)
+        expect(glass_blur_box_px(28)).to_equal(53)
+        expect(glass_blur_box_px(44)).to_equal(83)
+        expect(glass_blur_box_px(GLASS_BLUR_MAX_RADIUS_PX)).to_equal(254)
+        expect(glass_blur_reach_px(28)).to_equal(78)
+        expect(glass_blur_reach_px(1)).to_equal(3)
+        expect(glass_blur_reach_px(0)).to_equal(0)
+
+    it "matches the Chrome-checked backdrop kernel at every radius that kernel paints with box passes":
+        # @req REQ-LIQUID-003
+        step("matches the Chrome-checked backdrop kernel at every radius that kernel paints with box passes")
+        val w = 61
+        val h = 47
+        for translucent in [false, true]:
+            val src = _edges(w, h, translucent)
+            for sigma in [2, 3, 4, 28, 44, 56, 67]:
+                val want = engine2d_backdrop_blur_pixels(src, w, h, sigma * 1000)
+                val got = engine2d_glass_blur_region(src, w, 0, 0, w, h, sigma)
+                var wrong = 0
+                var i = 0
+                while i < w * h:
+                    # A fully transparent result has no colour to compare.
+                    if want[i] != got[i] and ((want[i] >> 24) != 0u32 or (got[i] >> 24) != 0u32):
+                        wrong = wrong + 1
+                    i = i + 1
+                expect(wrong).to_equal(0)
+
+    it "blurs a region of a larger surface as if the region were the whole image":
+        # @req REQ-LIQUID-003
+        step("blurs a region of a larger surface as if the region were the whole image")
+        val fw = 70
+        val fh = 50
+        val fb = _edges(fw, fh, false)
+        var crop: [u32] = []
+        var y = 9
+        while y < 9 + 30:
+            var x = 12
+            while x < 12 + 41:
+                crop.push(fb[y * fw + x])
+                x = x + 1
+            y = y + 1
+        expect(engine2d_glass_blur_region(fb, fw, 12, 9, 41, 30, 28)).to_equal(
+            engine2d_glass_blur_region(crop, 41, 0, 0, 41, 30, 28))
+
+    it "survives panels smaller than the blur reach, down to one pixel":
+        # @req REQ-LIQUID-003
+        step("survives panels smaller than the blur reach, down to one pixel")
+        for sigma in [1, 2, 28, 56, 135]:
+            expect(engine2d_glass_blur_region([0xFF336699u32], 1, 0, 0, 1, 1, sigma)).to_equal([0xFF336699u32])
+            val line = engine2d_glass_blur_region([0xFF000000u32, 0xFFFFFFFFu32, 0xFF000000u32], 3, 0, 0, 3, 1, sigma)
+            expect(line.len()).to_equal(3)
+            expect(line[0]).to_equal(line[2])
+            expect(_green(line[1])).to_be_greater_than(0)
+            expect(_green(line[1])).to_be_less_than(255)
+
+    it "paints anti-aliased corners: monotonic partial coverage, symmetric, exact outside and inside":
+        # @req REQ-LIQUID-003
+        step("paints anti-aliased corners: monotonic partial coverage, symmetric, exact outside and inside")
+        val w = 48
+        val h = 40
+        val black: [u32] = [0xFF000000u32; w * h]
+        var config = _blur_config(w, h, 16, 0)
+        config.surface_alpha_milli = 1000
+        config.surface_color = 0xFFFFFFFFu32
+        val px = engine2d_draw_ir_glass_material_pixels(black, config)
+        expect(px[0]).to_equal(0xFF000000u32)
+        expect(px[20 * w + 24]).to_equal(0xFFFFFFFFu32)
+        expect(px[16]).to_equal(0xFFFFFFFFu32)
+        # Along the diagonal and along each row coverage only grows inward.
+        var partial = 0
+        var y = 0
+        while y < 16:
+            var x = 0
+            var last = 0
+            while x < 16:
+                val g = _green(px[y * w + x])
+                expect(g >= last).to_equal(true)
+                last = g
+                if g > 0 and g < 255:
+                    partial = partial + 1
+                expect(px[y * w + (w - 1 - x)]).to_equal(px[y * w + x])
+                expect(px[(h - 1 - y) * w + x]).to_equal(px[y * w + x])
+                x = x + 1
+            y = y + 1
+        # A binary mask has none.
+        expect(partial).to_be_greater_than(15)
+        expect(partial).to_be_less_than(48)
+
+    it "leaves corner pixels outside the arc at the original, unblurred backdrop":
+        # @req REQ-LIQUID-003
+        step("leaves corner pixels outside the arc at the original, unblurred backdrop")
+        val w = 48
+        val h = 40
+        val board = _checkerboard(w, h)
+        val px = engine2d_draw_ir_glass_material_pixels(board, _blur_config(w, h, 16, 28))
+        expect(px[0]).to_equal(board[0])
+        expect(px[1]).to_equal(board[1])
+        expect(px[20 * w + 24] == board[20 * w + 24]).to_equal(false)

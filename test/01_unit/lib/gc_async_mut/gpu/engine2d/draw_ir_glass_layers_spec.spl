@@ -1,0 +1,121 @@
+"""
+## Purpose and audience
+For the Engine2D and theme maintainers: what a window-material surface paints
+around its blur. The kernel itself is covered by draw_ir_glass_material_spec;
+this file covers the page-level result: sheen layers over the glass, every
+outer shadow layer, and a backdrop that is sampled without the surface's own
+shadow.
+"""
+# @cover src/lib/gc_async_mut/gpu/engine2d/draw_ir_adv.spl 5%
+# @cover src/lib/common/ui/theme_draw_ir_material.spl 60%
+# @tag: unit, gpu, engine2d, glass, theme
+
+use std.spec.*
+use common.ui.theme_draw_ir_material.{theme_draw_ir_surface_style}
+use common.ui.generated.aetheric_dark_theme_snapshot.{aetheric_dark_theme_render_snapshot}
+use common.ui.theme_render_snapshot.{ThemeShadowLayer}
+use std.gc_async_mut.gpu.engine2d.draw_ir_box_effects.{engine2d_draw_ir_typed_box_shadows}
+use std.gc_async_mut.gpu.engine2d.helpers.blur_kernel.{engine2d_blur_step_profile}
+use std.io_runtime.{file_read}
+use std.gc_async_mut.gpu.browser_engine.simple_web_renderer.{
+    simple_web_render_html_to_pixels_with_resolved_engine2d_backend}
+
+val W: i32 = 120
+val H: i32 = 90
+
+fn _panel_page(background: text, extra: text) -> text:
+    ("<!DOCTYPE html><html><body style='margin:0;background:#204060'>" +
+     "<div style='position:absolute;left:0px;top:0px;width:50px;height:90px;background:#e0a030'></div>" +
+     "<section id='card' data-wm-theme-material-mode='engine2d-cpu-composited-material-v1' data-wm-theme-fallback='solid-material' data-wm-theme-bg='#123456' " +
+     "style='position:absolute;left:20px;top:15px;width:80px;height:50px;border-radius:12px;" + background + ";" + extra +
+     "backdrop-filter:blur(8px) saturate(140%)'></section></body></html>")
+
+fn _render(html: text) -> [u32]:
+    simple_web_render_html_to_pixels_with_resolved_engine2d_backend(html, W, H, "cpu_simd")
+
+fn _luma(c: u32) -> i32:
+    (((c >> 16) & 0xFFu32) + ((c >> 8) & 0xFFu32) + (c & 0xFFu32)) as i32
+
+fn _at(px: [u32], x: i32, y: i32) -> u32:
+    px[y * W + x]
+
+val TINT = "background:rgba(20,30,40,0.40)"
+
+describe "Window material layers and shadows":
+    it "paints a multi-stop sheen over the glass and leaves its transparent part alone":
+        # @req REQ-LIQUID-003
+        step("paints a multi-stop sheen over the glass and leaves its transparent part alone")
+        val plain = _render(_panel_page(TINT, ""))
+        val sheen = _render(_panel_page(
+            "background:linear-gradient(90deg,rgba(255,255,255,0.60) 0%,rgba(255,255,255,0.60) 25%,rgba(255,255,255,0) 50%,rgba(255,255,255,0) 100%),rgba(20,30,40,0.40)", ""))
+        expect(_luma(_at(sheen, 30, 40)) - _luma(_at(plain, 30, 40))).to_be_greater_than(150)
+        expect(_at(sheen, 90, 40)).to_equal(_at(plain, 90, 40))
+        # clipped to the same rounded shape, and nothing outside it
+        expect(_at(sheen, 20, 15)).to_equal(_at(plain, 20, 15))
+        expect(_at(sheen, 10, 40)).to_equal(_at(plain, 10, 40))
+
+    it "stacks a linear and a radial layer, first one on top":
+        # @req REQ-LIQUID-003
+        step("stacks a linear and a radial layer, first one on top")
+        val radial = "radial-gradient(circle at 50% 50%,#ff0000,#ff0000)"
+        val stacked = _render(_panel_page(
+            "background:linear-gradient(90deg,#00ff00 0%,#00ff00 50%,rgba(0,255,0,0) 50%,rgba(0,255,0,0) 100%)," + radial + ",rgba(20,30,40,0.40)", ""))
+        expect(_at(stacked, 40, 40)).to_equal(0xFF00FF00u32)
+        expect(_at(stacked, 80, 40)).to_equal(0xFFFF0000u32)
+
+    it "keeps the surface's own shadow out of the backdrop it blurs":
+        # @req REQ-LIQUID-003
+        step("keeps the surface's own shadow out of the backdrop it blurs")
+        val plain = _render(_panel_page(TINT, ""))
+        val shadowed = _render(_panel_page(TINT, "box-shadow:0 2px 4px rgba(0,0,0,0.9),0 10px 16px rgba(0,0,0,0.8);"))
+        var changed_inside = 0
+        var y = 15 + 12
+        while y < 65 - 12:
+            var x = 20
+            while x < 100:
+                if _at(plain, x, y) != _at(shadowed, x, y):
+                    changed_inside = changed_inside + 1
+                x = x + 1
+            y = y + 1
+        # top and bottom rows too, between the corners
+        var x = 32
+        while x < 88:
+            if _at(plain, x, 15) != _at(shadowed, x, 15) or _at(plain, x, 64) != _at(shadowed, x, 64):
+                changed_inside = changed_inside + 1
+            x = x + 1
+        expect(changed_inside).to_equal(0)
+        expect(_luma(_at(shadowed, 60, 67))).to_be_less_than(_luma(_at(plain, 60, 67)))
+
+    it "emits every outer theme shadow in the schema Engine2D decodes":
+        # @req REQ-LIQUID-003
+        step("emits every outer theme shadow in the schema Engine2D decodes")
+        var snapshot = aetheric_dark_theme_render_snapshot()
+        snapshot.material.active_shadows = [
+            ThemeShadowLayer(offset_x_px: 0, offset_y_px: 0, blur_radius_px: 0, spread_radius_px: 1, rgba: 0xB3000000u32, inset: false),
+            ThemeShadowLayer(offset_x_px: 0, offset_y_px: 1, blur_radius_px: 0, spread_radius_px: 0, rgba: 0x40FFFFFFu32, inset: true),
+            ThemeShadowLayer(offset_x_px: 0, offset_y_px: 8, blur_radius_px: 20, spread_radius_px: -2, rgba: 0x66000000u32, inset: false),
+            ThemeShadowLayer(offset_x_px: 0, offset_y_px: 28, blur_radius_px: 76, spread_radius_px: 0, rgba: 0x75000000u32, inset: false)]
+        val decoded = engine2d_draw_ir_typed_box_shadows(
+            theme_draw_ir_surface_style(snapshot, true, "body", "cpu"))
+        expect(decoded.schema_present).to_equal(true)
+        expect(decoded.valid).to_equal(true)
+        expect(decoded.layers.len()).to_equal(3)
+        expect(decoded.layers[0].spread_radius).to_equal(1)
+        expect(decoded.layers[1].blur_radius).to_equal(20)
+        expect(decoded.layers[1].spread_radius).to_equal(-2)
+        expect(decoded.layers[2].offset_y).to_equal(28)
+        expect(decoded.layers[2].color).to_equal(0x75000000u32)
+
+    it "blurs small shadows without libm, which halts the freestanding kernel":
+        # @req REQ-LIQUID-003
+        # A 3 px shadow blur is sigma 1.5: the sampled Gaussian. Expected
+        # values come from libm's exp, computed outside this code base.
+        step("blurs small shadows without libm, which halts the freestanding kernel")
+        expect(engine2d_blur_step_profile(0, 20, -5, 6, 1500)).to_equal([0, 2, 11, 39, 94, 161, 216, 244, 253, 255, 255])
+        for path in ["helpers/blur_kernel.spl", "draw_ir_glass_material.spl", "gradient_tiles.spl"]:
+            val source = file_read("src/lib/gc_async_mut/gpu/engine2d/" + path)
+            expect(source.len()).to_be_greater_than(1000)
+            expect(source.contains("math.math")).to_equal(false)
+            expect(source.contains("rt_math_exp")).to_equal(false)
+            expect(source.contains(".ceil()" + " as")).to_equal(false)
+            expect(source.contains(".sqrt()")).to_equal(false)

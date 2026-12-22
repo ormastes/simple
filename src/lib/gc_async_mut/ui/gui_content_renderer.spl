@@ -42,6 +42,7 @@ use std.gc_async_mut.gpu.engine2d.auto_lane.{
     engine2d_gui_window_auto_lane
 }
 use std.gc_async_mut.gpu.engine2d_host_io.{env_get, platform_name}
+use common.ui.glass_blur_limits.{glass_blur_reach_px}
 use common.ui.render_opt.composition_damage.{composition_damage_between}
 use common.ui.render_opt.damage_plan.{
     DamagePlan, DAMAGE_PLAN_NONE, DAMAGE_PLAN_LOCAL, DAMAGE_PLAN_FULL
@@ -73,6 +74,8 @@ fn _gui_composition_samples_parent(composition: DrawIrComposition) -> bool:
             return true
     false
 
+# How far a backdrop change can move pixels through this batch's glass: the
+# blur reach of each nested material, summed. At least 4 px.
 fn _gui_batch_glass_padding(batch: DrawIrBatch) -> i64:
     var total: i64 = 0
     for command in batch.commands:
@@ -83,8 +86,30 @@ fn _gui_batch_glass_padding(batch: DrawIrBatch) -> i64:
                     val parsed = prop.value.trim().to_int() ?? 4
                     if parsed > 0:
                         blur = parsed.to_i64()
-            total = total + blur
-    if total < 4: 4 elif total > 32: 32 else: total
+            val reach = glass_blur_reach_px(blur)
+            total = total + (if reach > 4: reach else: 4)
+    if total < 4: 4 else: total
+
+# Padding for the glass that `damage_rects` can touch. Damage spreads through
+# one glass surface into the next one above it, so the set grows until it is
+# stable. 0 when no glass is touched.
+fn _gui_glass_causal_pad(batches: [DrawIrBatch], damage_rects: [i64], width: i64, height: i64) -> i64:
+    var pad: i64 = 0
+    var round = 0
+    # cpu-lane-loop-ok: grows monotonically; at most one round per batch
+    while round <= batches.len():
+        val reached = if pad == 0: damage_rects else: _gui_expand_and_coalesce_rects(damage_rects, pad, width, height)
+        var next: i64 = 0
+        for batch in batches:
+            if _gui_batch_samples_parent(batch):
+                val emb = batch.embedding
+                if _gui_rects_overlap_bounds(reached, emb.x.to_i64(), emb.y.to_i64(), emb.width.to_i64(), emb.height.to_i64()):
+                    next = next + _gui_batch_glass_padding(batch)
+        if next <= pad:
+            return pad
+        pad = next
+        round = round + 1
+    pad
 
 fn _gui_expand_and_coalesce_rects(rects: [i64], pad: i64, width: i64, height: i64) -> [i64]:
     var expanded: [i64] = []
@@ -244,20 +269,19 @@ class GuiRetainedRenderSession:
             ops_culled_by_damage: 0)
 
     me _replay_parent_sampling_damage(composition: DrawIrComposition,
-                                      damage_rects: [i64],
+                                      source_damage_rects: [i64],
                                       readback_frame: bool) -> Engine2dDrawIrTileOutcome:
         val w64 = self.width.to_i64()
         val h64 = self.height.to_i64()
-        if not _gui_damage_rects_in_bounds(damage_rects, w64, h64):
+        if not _gui_damage_rects_in_bounds(source_damage_rects, w64, h64):
             return engine2d_draw_ir_retained_rejected(self.engine, "invalid-damage-plan")
-        var any_intersecting_parent = false
-        var causal_pad: i64 = 0
-        for batch in composition.batches:
-            if _gui_batch_samples_parent(batch):
-                val emb = batch.embedding
-                if _gui_rects_overlap_bounds(damage_rects, emb.x.to_i64(), emb.y.to_i64(), emb.width.to_i64(), emb.height.to_i64()):
-                    any_intersecting_parent = true
-                    causal_pad = causal_pad + _gui_batch_glass_padding(batch)
+        val causal_pad = _gui_glass_causal_pad(composition.batches, source_damage_rects, w64, h64)
+        val any_intersecting_parent = causal_pad > 0
+        # A change under glass shows up to one blur reach away from it.
+        val damage_rects = if any_intersecting_parent:
+            _gui_expand_and_coalesce_rects(source_damage_rects, causal_pad, w64, h64)
+        else:
+            source_damage_rects
         if not any_intersecting_parent:
             var non_parent: [DrawIrBatch] = []
             for batch in composition.batches:
@@ -272,10 +296,6 @@ class GuiRetainedRenderSession:
                 self.engine, filtered, damage_rects, readback_frame)
             self.engine = outcome.engine
             return outcome
-        if causal_pad < 4:
-            causal_pad = 4
-        elif causal_pad > 32:
-            causal_pad = 32
         val padded_rects = _gui_expand_and_coalesce_rects(damage_rects, causal_pad, w64, h64)
         var first_parent_idx: i64 = -1
         var bi: i64 = 0
@@ -1613,7 +1633,7 @@ fn _gui_expand_parent_sampling_batches(composition: DrawIrComposition) -> [DrawI
 fn _gui_replay_parent_sampling_composition_damage(
     engine: Engine2D,
     composition: DrawIrComposition,
-    damage_rects: [i64],
+    source_damage_rects: [i64],
     images: [Engine2dResolvedDrawIrImage],
     readback_frame: bool
 ) -> _GuiDamageReplayOutcome:
@@ -1621,21 +1641,18 @@ fn _gui_replay_parent_sampling_composition_damage(
     val h = engine.height()
     val w64 = w.to_i64()
     val h64 = h.to_i64()
-    if images.len() > 0 or not _gui_damage_rects_in_bounds(damage_rects, w64, h64):
+    if images.len() > 0 or not _gui_damage_rects_in_bounds(source_damage_rects, w64, h64):
         return _GuiDamageReplayOutcome(
             engine: engine, accepted: false,
             readback: engine2d_readback([], "preflight_rejected"))
     val batches = _gui_expand_parent_sampling_batches(composition)
-    var causal_pad: i64 = 0
-    for batch in batches:
-        if _gui_batch_samples_parent(batch):
-            val emb = batch.embedding
-            if _gui_rects_overlap_bounds(damage_rects, emb.x.to_i64(), emb.y.to_i64(), emb.width.to_i64(), emb.height.to_i64()):
-                causal_pad = causal_pad + _gui_batch_glass_padding(batch)
-    if causal_pad < 12:
-        causal_pad = 12
-    elif causal_pad > 32:
-        causal_pad = 32
+    val glass_pad = _gui_glass_causal_pad(batches, source_damage_rects, w64, h64)
+    val causal_pad: i64 = if glass_pad < 12: 12 else: glass_pad
+    # A change under glass shows up to one blur reach away from it.
+    val damage_rects = if glass_pad > 0:
+        _gui_expand_and_coalesce_rects(source_damage_rects, causal_pad, w64, h64)
+    else:
+        source_damage_rects
     val padded_rects = _gui_expand_and_coalesce_rects(damage_rects, causal_pad, w64, h64)
     var first_parent_idx: i64 = -1
     var bi: i64 = 0

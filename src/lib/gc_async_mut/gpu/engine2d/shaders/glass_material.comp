@@ -1,25 +1,33 @@
 #version 450
 // Device glass material kernel — the exact integer twin of
 // engine2d_draw_ir_glass_material_pixels() in
-// src/lib/gc_async_mut/gpu/engine2d/draw_ir_glass_material.spl.
+// src/lib/gc_async_mut/gpu/engine2d/draw_ir_glass_material.spl and of
+// engine2d_glass_blur_region() in helpers/blur_kernel.spl.
 //
 // binding 0 = framebuffer uint[], index = y * fb_w + x (READ ONLY here)
-// binding 1 = output uint[], rw * rh, index = py * rw + px
-// push constants (60 bytes): fb_w, fb_h, rx, ry, rw, rh, corner_radius,
+// binding 1 = work uint[], 2 * rw * rh words:
+//             [0, rw*rh)        blurred backdrop, then the finished pixels
+//             [rw*rh, 2*rw*rh)  rows after the horizontal passes
+//             both intermediates are 8-bit premultiplied ARGB
+// push constants (64 bytes): fb_w, fb_h, rx, ry, rw, rh, corner_radius,
 //                            blur_radius, saturation_milli,
 //                            surface_alpha_milli, surface_color,
 //                            gradient_from, gradient_to,
-//                            gradient_enabled, gradient_layered
-// dispatch: 2D, ceil(rw/16) x ceil(rh/16) workgroups of 16x16
+//                            gradient_enabled, gradient_layered, mode
+// mode 1 = horizontal blur, one row per invocation: dispatch ceil(rh/256) x 1
+// mode 2 = vertical blur, one column per invocation: dispatch ceil(rw/256) x 1
+// mode 0 = saturate + tint + rounded coverage: ceil(rw/16) x ceil(rh/16)
+// With blur_radius 0 only mode 0 runs and reads the framebuffer directly.
 //
-// Every arithmetic step is integer and mirrors the CPU reference operation for
-// operation, including the DOUBLE truncation of the separable box blur (each
-// row is averaged and packed to 8 bits first, then the row averages are
-// averaged): a single 2D mean would differ by one ulp and break pixel parity.
+// blur_radius is the CSS standard deviation. Sigma 2 and up is Skia's triple
+// box: three sliding windows per line, each average rounded to 8 bits, the line
+// mirrored at the rectangle edges. Each window adds one sample and drops one per
+// step, so the cost per pixel does not depend on the radius. Every step is
+// integer and mirrors the CPU reference operation for operation.
 layout(local_size_x = 16, local_size_y = 16) in;
 
 layout(set = 0, binding = 0) buffer Framebuffer { uint data[]; } fb;
-layout(set = 0, binding = 1) buffer GlassOut { uint data[]; } dst;
+layout(set = 0, binding = 1) buffer GlassWork { uint data[]; } dst;
 
 layout(push_constant) uniform PushConstants {
     int fb_w;
@@ -37,6 +45,7 @@ layout(push_constant) uniform PushConstants {
     uint gradient_to;
     int gradient_enabled;
     int gradient_layered;
+    int mode;
 } pc;
 
 int clampi(int v, int lo, int hi) {
@@ -75,17 +84,179 @@ uint blend_over(uint s, uint d) {
     return pack_rgba(out_r, out_g, out_b, out_a);
 }
 
-// Twin of _glass_inside_rounded_rect().
-bool inside_rounded(int px, int py) {
+// Twin of _e2d_premul8() / _e2d_unpremul8() in helpers/blur_kernel.spl.
+uint premul8(uint c) {
+    uint a = c >> 24u;
+    if (a == 255u) return c;
+    uint r = (((c >> 16u) & 255u) * a + 127u) / 255u;
+    uint g = (((c >> 8u) & 255u) * a + 127u) / 255u;
+    uint b = ((c & 255u) * a + 127u) / 255u;
+    return (a << 24u) | (r << 16u) | (g << 8u) | b;
+}
+
+uint unpremul8(uint c) {
+    uint a = c >> 24u;
+    if (a == 255u) return c;
+    if (a == 0u) return 0u;
+    uint r = min((((c >> 16u) & 255u) * 255u + a / 2u) / a, 255u);
+    uint g = min((((c >> 8u) & 255u) * 255u + a / 2u) / a, 255u);
+    uint b = min(((c & 255u) * 255u + a / 2u) / a, 255u);
+    return (a << 24u) | (r << 16u) | (g << 8u) | b;
+}
+
+// Mirror index: -1 -> 0, len -> len - 1. The bias keeps the operand of % non
+// negative; the blur never reaches further than 382 px outside the line.
+int mirror(int i, int len) {
+    int period = 2 * len;
+    int m = (i + period * 256) % period;
+    return (m >= len) ? (period - 1 - m) : m;
+}
+
+uvec4 lanes(uint c) {
+    return uvec4((c >> 16u) & 255u, (c >> 8u) & 255u, c & 255u, c >> 24u);
+}
+
+uint unlanes(uvec4 v) {
+    return (v.w << 24u) | (v.x << 16u) | (v.y << 8u) | v.z;
+}
+
+// Skia's box average. sum <= 255 * d and scale = floor(2^24 / d), so the
+// product is at most 255 * 2^24 and the rounding bias still fits 32 bits.
+uvec4 box_round(uvec4 sum, uint scale) {
+    return (sum * scale + 8388608u) >> 24u;
+}
+
+uint line_read(int line, int i) {
+    if (pc.mode == 1) {
+        int px = mirror(i, pc.rw);
+        return premul8(fb.data[uint((pc.ry + line) * pc.fb_w + pc.rx + px)]);
+    }
+    int py = mirror(i, pc.rh);
+    return dst.data[uint(pc.rw * pc.rh + py * pc.rw + line)];
+}
+
+void line_write(int line, int i, uint v) {
+    if (pc.mode == 1) {
+        dst.data[uint(pc.rw * pc.rh + line * pc.rw + i)] = v;
+    } else {
+        dst.data[uint(i * pc.rw + line)] = v;
+    }
+}
+
+uint ring_a[256];
+uint ring_b[256];
+
+// Twin of _e2d_glass_blur_line(): sigma >= 2 as three boxes d, d, d_c. The two
+// rings hold the first and second box averages until they leave the next window.
+void blur_line(int line, int len) {
+    if (pc.blur_radius == 1) {
+        for (int i = 0; i < len; ++i) {
+            uvec4 s = lanes(line_read(line, i)) * 65536u
+                + (lanes(line_read(line, i - 1)) + lanes(line_read(line, i + 1))) * 39750u
+                + (lanes(line_read(line, i - 2)) + lanes(line_read(line, i + 2))) * 8869u
+                + (lanes(line_read(line, i - 3)) + lanes(line_read(line, i + 3))) * 728u;
+            line_write(line, i, unlanes((s + 82115u) / 164230u));
+        }
+        return;
+    }
+    // floor(sigma * 3 * sqrt(2 * pi) / 4 + 0.5), glass_blur_box_px().
+    int d = (pc.blur_radius * 1879971 + 500000) / 1000000;
+    int lo_a = d / 2;
+    int lo_b = (d - 1) / 2;
+    int d_c = ((d & 1) == 0) ? d + 1 : d;
+    int lo_c = d_c / 2;
+    uint scale = 16777216u / uint(d);
+    uint scale_c = 16777216u / uint(d_c);
+
+    int src = -(lo_a + lo_b + lo_c);
+    uvec4 sum_a = uvec4(0u);
+    uvec4 sum_b = uvec4(0u);
+    uvec4 sum_c = uvec4(0u);
+    for (int i = 0; i < d - 1; ++i) sum_a += lanes(line_read(line, src + i));
+
+    int steps = len + d_c - 1 + d - 1;
+    int slot_a = 0;
+    int slot_b = 0;
+    for (int t = 0; t < steps; ++t) {
+        sum_a += lanes(line_read(line, src + t + d - 1));
+        uvec4 avg_a = box_round(sum_a, scale);
+        sum_a -= lanes(line_read(line, src + t));
+
+        sum_b += avg_a;
+        if (t >= d - 1) {
+            // The entry after slot_a is the oldest one still in the window
+            // (d is 4 or more here).
+            uvec4 avg_b = box_round(sum_b, scale);
+            int oldest = slot_a + 1;
+            if (oldest == d) oldest = 0;
+            sum_c += avg_b;
+            int done_b = t - (d - 1);
+            if (done_b >= d_c - 1) {
+                line_write(line, done_b - (d_c - 1), unlanes(box_round(sum_c, scale_c)));
+                int oldest_b = slot_b + 1;
+                if (oldest_b == d_c) oldest_b = 0;
+                sum_c -= lanes(ring_b[oldest_b]);
+            }
+            ring_b[slot_b] = unlanes(avg_b);
+            slot_b = slot_b + 1;
+            if (slot_b == d_c) slot_b = 0;
+            sum_b -= lanes(ring_a[oldest]);
+        }
+        ring_a[slot_a] = unlanes(avg_a);
+        slot_a = slot_a + 1;
+        if (slot_a == d) slot_a = 0;
+    }
+}
+
+// floor(128 * sqrt(n)) in 32 bits: the integer root, then seven more root
+// bits from the remainder.
+uint sqrt_q7(uint n) {
+    uint root = 0u;
+    uint rem = 0u;
+    for (int shift = 30; shift >= 0; shift -= 2) {
+        rem = (rem << 2u) | ((n >> uint(shift)) & 3u);
+        uint trial = (root << 2u) | 1u;
+        root = root << 1u;
+        if (rem >= trial) { rem -= trial; root |= 1u; }
+    }
+    for (int k = 0; k < 7; ++k) {
+        rem = rem << 2u;
+        uint trial = (root << 2u) | 1u;
+        root = root << 1u;
+        if (rem >= trial) { rem -= trial; root |= 1u; }
+    }
+    return root;
+}
+
+// Twin of rounded_rect_coverage256() for one uniform radius: 0..256.
+int coverage256(int px, int py) {
     int r = pc.corner_radius;
-    if (r <= 0) return true;
-    if (px >= r && px < pc.rw - r) return true;
-    if (py >= r && py < pc.rh - r) return true;
-    int cx = (px < r) ? r : (pc.rw - r - 1);
-    int cy = (py < r) ? r : (pc.rh - r - 1);
-    int dx = px - cx;
-    int dy = py - cy;
-    return dx * dx + dy * dy <= r * r;
+    if (r <= 0) return 256;
+    int dx;
+    if (px < r) dx = r - 1 - px;
+    else if (px >= pc.rw - r) dx = px - (pc.rw - r);
+    else return 256;
+    int dy;
+    if (py < r) dy = r - 1 - py;
+    else if (py >= pc.rh - r) dy = py - (pc.rh - r);
+    else return 256;
+    uint ex = uint(2 * dx + 1);
+    uint ey = uint(2 * dy + 1);
+    return clampi(r * 256 + 128 - int(sqrt_q7(ex * ex + ey * ey)), 0, 256);
+}
+
+// Twin of _glass_mix256() and _glass_cover_alpha().
+uint mix256(uint inner, uint outer, uint c) {
+    uint rest = 256u - c;
+    uint a = ((inner >> 24u) * c + (outer >> 24u) * rest + 128u) >> 8u;
+    uint r = (((inner >> 16u) & 255u) * c + ((outer >> 16u) & 255u) * rest + 128u) >> 8u;
+    uint g = (((inner >> 8u) & 255u) * c + ((outer >> 8u) & 255u) * rest + 128u) >> 8u;
+    uint b = ((inner & 255u) * c + (outer & 255u) * rest + 128u) >> 8u;
+    return (a << 24u) | (r << 16u) | (g << 8u) | b;
+}
+
+uint cover_alpha(uint color, uint c) {
+    return (color & 0x00FFFFFFu) | ((((color >> 24u) * c + 128u) >> 8u) << 24u);
 }
 
 // Twin of _glass_lerp_channel().
@@ -95,49 +266,35 @@ int lerp_channel(int from_value, int to_value, int row, int den) {
 }
 
 void main() {
+    if (pc.mode == 1 || pc.mode == 2) {
+        int line = int(gl_WorkGroupID.x * 256u + gl_LocalInvocationIndex);
+        if (pc.mode == 1) {
+            if (line < pc.rh) blur_line(line, pc.rw);
+        } else {
+            if (line < pc.rw) blur_line(line, pc.rh);
+        }
+        return;
+    }
     int px = int(gl_GlobalInvocationID.x);
     int py = int(gl_GlobalInvocationID.y);
     if (px >= pc.rw || py >= pc.rh) return;
 
-    int ox = pc.rx + px;
-    int oy = pc.ry + py;
-    uint original = fb.data[uint(oy * pc.fb_w + ox)];
+    uint original = fb.data[uint((pc.ry + py) * pc.fb_w + pc.rx + px)];
     uint result = original;
+    int cover = coverage256(px, py);
 
-    if (inside_rounded(px, py)) {
-        int r = pc.blur_radius;
-        int vr = 0; int vg = 0; int vb = 0; int va = 0; int vs = 0;
-        for (int off = -r; off <= r; ++off) {
-            int fy = pc.ry + py + off;
-            if (fy < 0 || fy >= pc.fb_h) continue;
-            int hr = 0; int hg = 0; int hb = 0; int ha = 0; int hs = 0;
-            for (int dxo = -r; dxo <= r; ++dxo) {
-                int fx = pc.rx + px + dxo;
-                if (fx < 0 || fx >= pc.fb_w) continue;
-                uint p = fb.data[uint(fy * pc.fb_w + fx)];
-                hr += chan_r(p); hg += chan_g(p);
-                hb += chan_b(p); ha += chan_a(p);
-                hs += 1;
-            }
-            // The host packs this row average into a u32 before the vertical
-            // pass reads it back, so the truncation happens here too.
-            uint row_avg = 0u;
-            if (hs > 0) row_avg = pack_rgba(hr / hs, hg / hs, hb / hs, ha / hs);
-            vr += chan_r(row_avg); vg += chan_g(row_avg);
-            vb += chan_b(row_avg); va += chan_a(row_avg);
-            vs += 1;
-        }
-        uint blurred = 0u;
-        if (vs > 0) blurred = pack_rgba(vr / vs, vg / vs, vb / vs, va / vs);
+    if (cover > 0) {
+        uint blurred = original;
+        if (pc.blur_radius > 0) blurred = unpremul8(dst.data[uint(py * pc.rw + px)]);
 
-        uint saturated = blurred;
+        uint backdrop = blurred;
         int sat = clampi(pc.saturation_milli, 0, 3000);
         if (sat != 1000) {
             int sr = chan_r(blurred);
             int sg = chan_g(blurred);
             int sb = chan_b(blurred);
             int lum = (sr * 54 + sg * 183 + sb * 19 + 128) / 256;
-            saturated = pack_rgba(
+            backdrop = pack_rgba(
                 clampi(lum + (sr - lum) * sat / 1000, 0, 255),
                 clampi(lum + (sg - lum) * sat / 1000, 0, 255),
                 clampi(lum + (sb - lum) * sat / 1000, 0, 255),
@@ -148,22 +305,29 @@ void main() {
             255 * clampi(pc.surface_alpha_milli, 0, 1000) / 1000, 0, 255);
         uint tint = pack_rgba(chan_r(pc.surface_color), chan_g(pc.surface_color),
                               chan_b(pc.surface_color), surface_alpha);
-        uint surface = blend_over(tint, saturated);
-
+        uint grad_tint = 0u;
         if (pc.gradient_enabled != 0) {
             int den = pc.rh - 1;
             int grad_alpha = (pc.gradient_layered != 0)
                 ? lerp_channel(chan_a(pc.gradient_from), chan_a(pc.gradient_to), py, den)
                 : surface_alpha;
-            uint grad_tint = pack_rgba(
+            grad_tint = pack_rgba(
                 lerp_channel(chan_r(pc.gradient_from), chan_r(pc.gradient_to), py, den),
                 lerp_channel(chan_g(pc.gradient_from), chan_g(pc.gradient_to), py, den),
                 lerp_channel(chan_b(pc.gradient_from), chan_b(pc.gradient_to), py, den),
                 grad_alpha);
-            uint grad_dst = (pc.gradient_layered != 0) ? surface : saturated;
-            result = blend_over(grad_tint, grad_dst);
+        }
+        // The rounded shape clips the filtered backdrop and each paint over it.
+        if (cover < 256) {
+            backdrop = mix256(backdrop, original, uint(cover));
+            tint = cover_alpha(tint, uint(cover));
+            grad_tint = cover_alpha(grad_tint, uint(cover));
+        }
+        if (pc.gradient_enabled != 0) {
+            uint under = (pc.gradient_layered != 0) ? blend_over(tint, backdrop) : backdrop;
+            result = blend_over(grad_tint, under);
         } else {
-            result = surface;
+            result = blend_over(tint, backdrop);
         }
     }
 
