@@ -1,0 +1,285 @@
+# One render program for every page: reads a job list at run time and renders
+# each line with the Simple web renderer, so no page needs its own build.
+#
+#   render_jobs.exe <list>.jobs      (or env SIMPLE_RENDER_JOBS=<list>)
+#
+# One job per line, `#` starts a comment:
+#   page.html|width|height|scale|time_ms|lane|out.argb
+#   lane: cpu     Engine2D software backend (reference for vulkan)
+#         vulkan  Engine2D Vulkan backend; never replaced by the CPU
+#         raster  software raster entry (scale 1, time 0 only)
+# width and height are CSS px; the frame is width*scale by height*scale.
+#
+# Output file: the ASCII line `ARGB8888 <w> <h>` + newline, then w*h*4 bytes in
+# the order A, R, G, B, top row first.
+#
+# Per job: `begin ...`, then `ok ...` or `error ...`. An error writes no output
+# file and makes the exit code 1; 2 means the list itself was unusable. A vulkan
+# job whose pixels were not proven to come from the device is an error, and its
+# pixels go to <out>.rejected. Page scripts are not executed.
+#
+# All names are prefixed: same-named functions of other modules can be called
+# by mistake in a native build.
+
+use std.io_runtime.{file_read, file_exists, file_delete, file_write_bytes, env_get, get_args, exit, time_now_unix_micros}
+use std.nogc_sync_mut.gpu.engine2d.sffi_vulkan.{
+    vulkan_sffi_selected_device_type, vulkan_sffi_selected_device_driver_identity,
+    vulkan_sffi_accepted_compute_submit_count, vulkan_sffi_last_error}
+# RENDER-IMPORTS-BEGIN
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_readback_engine2d_result_at_device_scale,
+    simple_web_layout_render_html_presentable_engine2d_at_time_with_animations_with_images}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
+    simple_web_layout_render_html_software_pixels}
+# RENDER-IMPORTS-END
+
+# reason: run-time job fields mirror the renderer entry parameters
+# @allow(primitive_api)
+class RjJob:
+    page: text
+    width: i32
+    height: i32
+    scale: i32
+    time_ms: i64
+    lane: text
+    out: text
+    problem: text
+
+# reason: raw provenance of one frame, printed as evidence
+# @allow(primitive_api)
+class RjFrame:
+    pixels: [u32]
+    resolved: text
+    source: text
+    handle: i64
+    identity: i64
+    degraded: bool
+    material: text
+
+# RENDER-CALLS-BEGIN
+# The animation time comes only from the job. RW-2/3 replaces this one call when
+# the render-at-time path changes.
+fn rj_render_at_time(html: text, width: i32, height: i32, scale: i32, time_ms: i64, backend: text) -> RjFrame:
+    val r = simple_web_layout_render_html_readback_engine2d_result_at_device_scale(
+        html, width, height, scale, backend, time_ms, 0, [])
+    RjFrame(
+        pixels: r.readback.pixels, resolved: r.resolved_backend, source: r.readback.source,
+        handle: r.readback.backend_handle, identity: r.readback.device_identity,
+        degraded: r.render_degraded, material: r.material_fallback.kind)
+
+fn rj_render_raster(html: text, width: i32, height: i32) -> RjFrame:
+    val pixels = simple_web_layout_render_html_software_pixels(html, width, height, 600000)
+    RjFrame(
+        pixels: pixels, resolved: "raster", source: "software_raster",
+        handle: 0, identity: 0, degraded: false, material: "none")
+
+# Why the strict entry returned no pixels: it drops a frame with skipped
+# commands and keeps no reason, the presentable entry keeps it (scale 1 only).
+fn rj_skip_reason(html: text, width: i32, height: i32, time_ms: i64, backend: text) -> text:
+    val p = simple_web_layout_render_html_presentable_engine2d_at_time_with_animations_with_images(
+        html, width, height, backend, time_ms, [], [])
+    val got = p.pixels.len()
+    val skipped = p.skipped_command_count
+    val occluded = p.occluded_command_count
+    val why = p.skip_reason
+    "skipped={skipped} occluded={occluded} presentable_px={got} skip_reason={why}"
+# RENDER-CALLS-END
+
+fn rj_is_number(s: text) -> bool:
+    val size = s.byte_len()
+    if size == 0 or size > 9:
+        return false
+    var i = 0
+    while i < size:
+        val b = s.byte_at(i)
+        if b < 48 or b > 57:
+            return false
+        i = i + 1
+    true
+
+# text.to_i32() returns garbage without an error in rc.71 native code; go
+# through i64.
+fn rj_number(s: text) -> i32:
+    s.trim().to_i64().to_i32()
+
+fn rj_bad(line: text, why: text) -> RjJob:
+    RjJob(page: line, width: 0, height: 0, scale: 0, time_ms: 0, lane: "", out: "", problem: why)
+
+fn rj_parse(line: text) -> RjJob:
+    val f = line.split("|")
+    if f.len() != 7:
+        return rj_bad(line, "want 7 fields page|width|height|scale|time_ms|lane|out, got {f.len()}")
+    var i = 1
+    while i < 5:
+        if not rj_is_number(f[i].trim()):
+            return rj_bad(line, "field {i} is not a whole number")
+        i = i + 1
+    val width = rj_number(f[1])
+    val height = rj_number(f[2])
+    val scale = rj_number(f[3])
+    val time_ms = f[4].trim().to_i64()
+    val lane = f[5].trim()
+    if width < 1 or height < 1 or scale < 1:
+        return rj_bad(line, "width, height and scale must be at least 1")
+    if lane != "cpu" and lane != "vulkan" and lane != "raster":
+        return rj_bad(line, "unknown lane {lane}")
+    if lane == "raster" and (scale != 1 or time_ms != 0):
+        return rj_bad(line, "the raster lane has no scale and no time")
+    if f[6].trim() == "":
+        return rj_bad(line, "no output file")
+    RjJob(page: f[0].trim(), width: width, height: height, scale: scale,
+        time_ms: time_ms, lane: lane, out: f[6].trim(), problem: "")
+
+fn rj_argb_bytes(width: i32, height: i32, pixels: [u32]) -> [u8]:
+    val header = "ARGB8888 {width} {height}\n".bytes()
+    val head = header.len() as i64
+    val count = pixels.len() as i64
+    var out: [u8] = [0; head + count * 4]
+    var i: i64 = 0
+    while i < head:
+        out[i] = (header[i] as i64) & 255
+        i = i + 1
+    var at: i64 = head
+    i = 0
+    while i < count:
+        val p: i64 = (pixels[i] as i64) & 4294967295
+        val a: i64 = (p >> 24) & 255
+        val r: i64 = (p >> 16) & 255
+        val g: i64 = (p >> 8) & 255
+        val b: i64 = p & 255
+        out[at] = a
+        out[at + 1] = r
+        out[at + 2] = g
+        out[at + 3] = b
+        at = at + 4
+        i = i + 1
+    out
+
+fn rj_is_uniform(pixels: [u32]) -> bool:
+    val count = pixels.len()
+    if count == 0:
+        return true
+    val first = pixels[0]
+    var i = 1
+    while i < count:
+        if pixels[i] != first:
+            return false
+        i = i + 1
+    true
+
+# Why these pixels are not a Vulkan frame, or "" when the device made them.
+fn rj_not_vulkan(f: RjFrame) -> text:
+    if f.resolved != "vulkan":
+        return "FALLBACK resolved={f.resolved}"
+    if f.source != "device_readback":
+        return "FALLBACK source={f.source}"
+    if f.handle <= 0 or f.identity <= 0:
+        return "UNPROVEN handle={f.handle} identity={f.identity}"
+    if f.material != "none":
+        return "PARTLY-CPU material={f.material}"
+    ""
+
+fn rj_device_type() -> text:
+    unsafe(capabilities: [ffi]):
+        vulkan_sffi_selected_device_type()
+
+fn rj_device_name() -> text:
+    unsafe(capabilities: [ffi]):
+        vulkan_sffi_selected_device_driver_identity()
+
+fn rj_submits() -> i64:
+    unsafe(capabilities: [ffi]):
+        vulkan_sffi_accepted_compute_submit_count()
+
+fn rj_vulkan_error() -> text:
+    unsafe(capabilities: [ffi]):
+        vulkan_sffi_last_error()
+
+fn rj_run(job: RjJob) -> bool:
+    val label = "page={job.page} t={job.time_ms} lane={job.lane} scale={job.scale} out={job.out}"
+    if job.problem != "":
+        print "error {label} reason={job.problem}"
+        return false
+    print "begin {label}"
+    # A result left by an earlier run must not pass for this one.
+    if file_exists(job.out):
+        file_delete(job.out)
+        if file_exists(job.out):
+            print "error {label} reason=cannot delete the old output"
+            return false
+    if not file_exists(job.page):
+        print "error {label} reason=page not found"
+        return false
+    val html = file_read(job.page)
+    if html == "":
+        print "error {label} reason=page is empty or unreadable"
+        return false
+    val w = job.width * job.scale
+    val h = job.height * job.scale
+    val vulkan = job.lane == "vulkan"
+    val backend = if vulkan: "vulkan" else: "software"
+    val started = time_now_unix_micros()
+    val f = if job.lane == "raster": rj_render_raster(html, job.width, job.height) else: rj_render_at_time(html, job.width, job.height, job.scale, job.time_ms, backend)
+    val us = time_now_unix_micros() - started
+    val px = f.pixels.len() as i64
+    val want = (w as i64) * (h as i64)
+    var path = "resolved={f.resolved} source={f.source} handle={f.handle} identity={f.identity} degraded={f.degraded} material={f.material}"
+    if vulkan:
+        path = path + " submits={rj_submits()} device_type={rj_device_type()} device={rj_device_name()}"
+    else:
+        path = path + " submits=0 device_type=host device=cpu"
+    val facts = "size={w}x{h} px={px} us={us} {path}"
+    if px != want:
+        var why = "wrong pixel count, want {want}"
+        if px == 0 and job.lane != "raster":
+            why = why + "; " + rj_skip_reason(html, job.width, job.height, job.time_ms, backend)
+        if vulkan:
+            why = why + "; vulkan_error={rj_vulkan_error()}"
+        print "error {label} reason={why} {facts}"
+        return false
+    val bytes = rj_argb_bytes(w, h, f.pixels)
+    var refused = if vulkan: rj_not_vulkan(f) else: ""
+    if refused == "" and f.degraded:
+        refused = "DEGRADED"
+    if refused != "":
+        val kept = file_write_bytes(job.out + ".rejected", bytes)
+        val err = if vulkan: rj_vulkan_error() else: ""
+        print "error {label} reason={refused} kept={kept} vulkan_error={err} {facts}"
+        return false
+    if not file_write_bytes(job.out, bytes):
+        print "error {label} reason=cannot write the output {facts}"
+        return false
+    print "ok {label} uniform={rj_is_uniform(f.pixels)} {facts}"
+    true
+
+fn rj_list_file() -> text:
+    for arg in get_args():
+        if arg.ends_with(".jobs"):
+            print "list_source=argv"
+            return arg
+    print "list_source=env"
+    env_get("SIMPLE_RENDER_JOBS")
+
+fn main() -> i64:
+    val list = rj_list_file()
+    if list == "" or not file_exists(list):
+        print "error no job list: {list}"
+        exit(2)
+        return 2
+    var jobs: i64 = 0
+    var failures: i64 = 0
+    for raw in file_read(list).split("\n"):
+        val line = raw.trim()
+        if line != "" and not line.starts_with("#"):
+            jobs = jobs + 1
+            if not rj_run(rj_parse(line)):
+                failures = failures + 1
+    print "done jobs={jobs} failures={failures}"
+    if jobs == 0:
+        print "error the job list is empty: {list}"
+        exit(2)
+        return 2
+    if failures > 0:
+        exit(1)
+        return 1
+    0

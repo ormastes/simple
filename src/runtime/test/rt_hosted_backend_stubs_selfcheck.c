@@ -4,8 +4,8 @@
  * through runtime_hosted_backend_stubs_impl.h.
  *
  * Links the seed-side includer (runtime_native_gpu_stub.c) as a separate
- * translation unit and pins every one of the 32 entry points to its fail-closed
- * constant: bool -> false, counts/availability -> 0, handles -> -3.
+ * translation unit and pins every one of the 33 entry points to its fail-closed
+ * constant: bool -> false, counts/availability -> 0, handles -> -3, text? -> nil (3).
  *
  *   clang -O1 -I src/runtime src/runtime/test/rt_hosted_backend_stubs_selfcheck.c \
  *       src/runtime/runtime_native_gpu_stub.c -o sc && ./sc
@@ -55,6 +55,7 @@ bool rt_opengl_draw_triangle(int64_t ctx, int64_t x1, int64_t y1, int64_t x2, in
                              int64_t x3, int64_t y3, int64_t color);
 bool rt_opengl_flush(int64_t ctx);
 bool rt_opengl_read_pixels(int64_t ctx, int64_t pixels, int64_t width, int64_t height);
+int64_t rt_opengl_get_last_error(void);
 
 static int failures = 0;
 static int checks = 0;
@@ -112,8 +113,9 @@ int main(void)
     expect_false("rt_opengl_draw_triangle", rt_opengl_draw_triangle(h, 1, 2, 3, 4, 5, 6, 7));
     expect_false("rt_opengl_flush", rt_opengl_flush(h));
     expect_false("rt_opengl_read_pixels", rt_opengl_read_pixels(h, h, 4, 4));
+    expect_i64("rt_opengl_get_last_error", rt_opengl_get_last_error(), 3);
 
-    if (checks != 32) { printf("FAIL expected 32 stub checks, ran %d\n", checks); failures++; }
+    if (checks != 33) { printf("FAIL expected 33 stub checks, ran %d\n", checks); failures++; }
     printf("hosted backend stubs selfcheck: %s (%d checks, %d failures)\n",
            failures == 0 ? "PASS" : "FAIL", checks, failures);
     return failures == 0 ? 0 : 1;

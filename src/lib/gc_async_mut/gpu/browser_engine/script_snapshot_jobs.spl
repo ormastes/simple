@@ -1,0 +1,85 @@
+# Runs page scripts and writes the mutated document, so that render_jobs can
+# render script-driven pages without linking the script engine.
+#
+#   script_snapshot_jobs.exe <list>.jobs      (or env SIMPLE_SNAPSHOT_JOBS=<list>)
+#
+# One job per line: page.html|time_ms|out.html
+# Consecutive lines with the same page share one session. For each line the page
+# clock is set with window.__simpleMotion.seek(time_ms). Prints `ok ...` or
+# `error ...` per line; exit 1 on any error, 2 when the list is unusable.
+
+use std.gc_async_mut.web.browser_session.{BrowserSession}
+use std.gc_async_mut.web.browser_session_loading.*
+use std.gc_async_mut.web.browser_session_runtime.*
+use std.io_runtime.{file_read, file_exists, file_write, file_delete, env_get, get_args, exit}
+
+fn ssj_list_file() -> text:
+    for arg in get_args():
+        if arg.ends_with(".jobs"):
+            return arg
+    env_get("SIMPLE_SNAPSHOT_JOBS")
+
+# to_i64() returns garbage for other text in rc.71 native code.
+fn ssj_is_number(s: text) -> bool:
+    val size = s.byte_len()
+    if size == 0 or size > 9:
+        return false
+    var i = 0
+    while i < size:
+        val b = s.byte_at(i)
+        if b < 48 or b > 57:
+            return false
+        i = i + 1
+    true
+
+fn main() -> i64:
+    val list = ssj_list_file()
+    if list == "" or not file_exists(list):
+        print "error no job list: {list}"
+        exit(2)
+        return 2
+    var session = BrowserSession.new()
+    var opened = ""
+    var jobs: i64 = 0
+    var failures: i64 = 0
+    for raw in file_read(list).split("\n"):
+        val line = raw.trim()
+        if line == "" or line.starts_with("#"):
+            continue
+        jobs = jobs + 1
+        val fields = line.split("|")
+        var problem = ""
+        if fields.len() != 3:
+            problem = "want 3 fields page|time_ms|out"
+        elif not ssj_is_number(fields[1]):
+            problem = "time is not a whole number"
+        elif not file_exists(fields[0]):
+            problem = "page not found"
+        else:
+            if file_exists(fields[2]):
+                file_delete(fields[2])
+            if opened != fields[0]:
+                session = BrowserSession.new()
+                opened = ""
+                match session.open_html("https://local.test/page.html", file_read(fields[0])):
+                    case Err(why): problem = "open: {why}"
+                    case Ok(_): opened = fields[0]
+            if problem == "":
+                match session.eval_script("window.__simpleMotion.seek({fields[1].to_i64()})"):
+                    case Err(why): problem = "seek: {why}"
+                    case Ok(_):
+                        if not file_write(fields[2], session.render_html_document()):
+                            problem = "cannot write output"
+        if problem == "":
+            print "ok {line}"
+        else:
+            print "error {line} reason={problem}"
+            failures = failures + 1
+    print "done jobs={jobs} failures={failures}"
+    if jobs == 0:
+        exit(2)
+        return 2
+    if failures > 0:
+        exit(1)
+        return 1
+    0

@@ -589,6 +589,26 @@ SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_vulkan_dependency_quarantine_unlock(void)
  * bodies shared with runtime.c's weak twins. */
 #include "runtime_file_copy_publish_impl.h"
 
+/* Intel Level Zero: no provider exists in the core C runtime. Availability is
+ * false, counts are 0, and every operation reports failure as
+ * sffi_intel.spl declares it (false, or 0 for a handle or pointer). */
+bool rt_intel_init(void) { return false; }
+bool rt_intel_shutdown(void) { return false; }
+bool rt_intel_is_available(void) { return false; }
+int64_t rt_intel_driver_count(void) { return 0; }
+int64_t rt_intel_device_count(void) { return 0; }
+int64_t rt_intel_command_list_create(void) { return 0; }
+int64_t rt_intel_kernel_create(int64_t module, int64_t name) {
+    (void)module; (void)name;
+    return 0;
+}
+bool rt_intel_launch_kernel(int64_t cmd, int64_t kernel, int64_t gx, int64_t gy, int64_t gz) {
+    (void)cmd; (void)kernel; (void)gx; (void)gy; (void)gz;
+    return false;
+}
+int64_t rt_intel_mem_alloc(int64_t size) { (void)size; return 0; }
+bool rt_intel_mem_free(int64_t ptr) { (void)ptr; return false; }
+
 /* Intel Engine2D */
 bool rt_intel_engine2d_set_args_blit(int64_t fb, int64_t src, int64_t x,
                                      int64_t y, int64_t width, int64_t height,
@@ -728,6 +748,12 @@ bool rt_webgpu_compute_draw(int64_t handle, int32_t op_kind, int32_t x, int32_t 
     return false;
 }
 #endif
+
+/* WebGPU adapter queries: hosted/webgpu.rs does not define these, so plain
+ * definitions cannot collide with it. No adapter exists; its name is empty. */
+int64_t rt_webgpu_adapter_count(void) { return 0; }
+int64_t rt_webgpu_adapter_name(int64_t index) { (void)index; return rt_string_new(NULL, 0); }
+bool rt_webgpu_adapter_is_cpu(int64_t index) { (void)index; return false; }
 
 /* Real POSIX fd helpers (mirror interpreter_extern/qmp_socket.rs semantics). */
 int64_t rt_fd_write(int64_t fd, const char* data, int64_t len) {
