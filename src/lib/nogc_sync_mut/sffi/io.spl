@@ -224,20 +224,31 @@ impl SffiFileLock:
         self.handle != -1
 
     @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in close", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
-    fn close():
-        # Consuming drop: one-shot guard against double-close
+    me fn close():
+        # Consuming drop: one-shot guard against double-close.
+        # `me` receiver is required: a plain (by-value) self would reset only
+        # the copy, leaving the caller's live handle reachable for a second
+        # rt_file_unlock (see
+        # doc/08_tracking/bug/image_wrapper_close_needs_live_handle_fixture_2026-08-07.md).
         if self.handle != -1:
             unsafe(capabilities: [ffi]):
                 file_unlock_raw(self.handle)
             self.handle = -1
 
-# Acquire a file lock. Returns nil on timeout or error.
+# Acquire a file lock. Returns an SffiFileLock whose is_valid() is false on
+# timeout or error (handle sentinel -1). Deliberately NOT Optional: mutation
+# through an Optional-unwrapped class binding does not persist in every
+# supported runtime path (each access re-materializes a copy), which would
+# silently defeat close()'s one-shot guard on a genuinely-acquired handle.
+# A non-optional sentinel return keeps the owning handle fail-closed by
+# construction. See
+# doc/08_tracking/bug/image_wrapper_close_needs_live_handle_fixture_2026-08-07.md.
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in file_lock_acquire", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
-fn file_lock_acquire(path: text, timeout_secs: i64) -> SffiFileLock?:
+fn file_lock_acquire(path: text, timeout_secs: i64) -> SffiFileLock:
     val h = unsafe(capabilities: [ffi]):
         file_lock_raw(path, timeout_secs)
-    if h == -1:
-        nil
+    if h < 0:
+        SffiFileLock(handle: -1)
     else:
         SffiFileLock(handle: h)
 
