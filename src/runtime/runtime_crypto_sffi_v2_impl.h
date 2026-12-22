@@ -678,11 +678,7 @@ int64_t rt_ed25519_verify(int64_t message_val, int64_t pubkey_val, int64_t signa
 #define SPL_BN_MAX_LIMBS 256u
 
 static int spl_crypto_ct_eq(const uint8_t* a, const uint8_t* b, size_t len) {
-    uint8_t diff = 0u;
-    for (size_t i = 0; i < len; i++) {
-        diff |= (uint8_t)(a[i] ^ b[i]);
-    }
-    return diff == 0u;
+    return spl_gcm_equal(a, b, len);
 }
 
 static int64_t spl_crypto_make_sign_result(int64_t status, const uint8_t* sig, size_t sig_len) {

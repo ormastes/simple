@@ -4,6 +4,12 @@
  * Self-contained: needs only <stdint.h>, <stddef.h>, memcpy and memset, so a
  * kernel can include it too.
  *
+ * in and out must be the same pointer or not overlap at all. A partial overlap
+ * such as out = in + 8 gives a wrong ciphertext and reports no error.
+ *
+ * The key schedule is wiped, but at -O0 copies of the hash key and of the last
+ * round key stay on the dead stack.
+ *
  * Two backends give the same bytes:
  *   hardware  ARMv8 AES + PMULL, or x86_64 AES-NI + PCLMULQDQ. Compiled with
  *             per-function target attributes, used only when the CPU has them.
@@ -69,6 +75,21 @@ static void spl_gcm_wipe(void* ptr, size_t len) {
 #else
     volatile uint8_t* p = (volatile uint8_t*)ptr;
     while (len--) *p++ = 0;
+#endif
+}
+
+/* 1 when all bytes are equal. The compiler must not know the value that is
+ * tested: otherwise, where there are no vector registers, it leaves the loop at
+ * the first differing byte, and a tag can be found byte by byte by timing. */
+static int spl_gcm_equal(const uint8_t* a, const uint8_t* b, size_t len) {
+    unsigned diff = 0;
+    for (size_t i = 0; i < len; i++) diff |= (unsigned)(a[i] ^ b[i]);
+#if defined(__clang__) || defined(__GNUC__)
+    __asm__ __volatile__("" : "+r"(diff));
+    return diff == 0;
+#else
+    volatile unsigned opaque = diff;
+    return opaque == 0;
 #endif
 }
 
@@ -605,15 +626,15 @@ static int spl_aes256_gcm_open(
 ) {
     SplAes256Gcm gcm;
     uint8_t expected[16];
-    uint8_t diff = 0;
+    int ok;
     if (!spl_gcm_lengths_ok(aad_len, len)) return SPL_AES_GCM_TOO_LONG;
     spl_gcm_init(&gcm, hw, key, nonce);
     spl_gcm_tag(&gcm, aad, aad_len, in, len, expected);
-    for (int i = 0; i < 16; i++) diff |= (uint8_t)(expected[i] ^ tag[i]);
+    ok = spl_gcm_equal(expected, tag, 16u);
     spl_gcm_wipe(expected, sizeof(expected));
-    if (diff == 0) spl_gcm_crypt(&gcm, in, len, out);
+    if (ok) spl_gcm_crypt(&gcm, in, len, out);
     spl_gcm_wipe(&gcm, sizeof(gcm));
-    return diff == 0 ? SPL_AES_GCM_OK : SPL_AES_GCM_TAG_MISMATCH;
+    return ok ? SPL_AES_GCM_OK : SPL_AES_GCM_TAG_MISMATCH;
 }
 
 #endif /* SPL_RUNTIME_AES256_GCM_CORE_IMPL_H */

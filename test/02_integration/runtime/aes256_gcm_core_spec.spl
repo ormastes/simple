@@ -59,3 +59,26 @@ clang --target=x86_64-unknown-none $FLAGS -mno-sse -mno-mmx -mno-80387 $SRC -o "
 clang --target=aarch64-unknown-none $FLAGS -mgeneral-regs-only $SRC -o "$WORK/arm.o"
 """)
         expect(res.exit_code).to_equal(0)
+
+    it "compares a tag without leaving at the first differing byte":
+        # Without vector registers an unprotected loop becomes 16 conditional
+        # jumps, one per byte.
+        val res = shell("""set -eu
+mkdir -p build
+WORK=$(mktemp -d build/.aes_gcm_core_XXXXXX)
+trap 'rm -rf "$WORK"' EXIT
+cat > "$WORK/probe.c" <<'EOF'
+#define SPL_AES_GCM_PORTABLE_ONLY
+#include "../../src/runtime/runtime_aes256_gcm_core_impl.h"
+void decrypt(void);
+int probe(const uint8_t* a, const uint8_t* b) { if (!spl_gcm_equal(a, b, 16u)) return -1; decrypt(); return 0; }
+EOF
+for target in "x86_64-unknown-none -mno-sse -mno-mmx -mno-80387" "aarch64-unknown-none -mgeneral-regs-only"; do
+  for level in -O2 -O3; do
+    clang --target=$target $level -ffreestanding -S "$WORK/probe.c" -o "$WORK/probe.s"
+    jumps=$(sed -n '/^probe:/,/^.Lfunc_end/p' "$WORK/probe.s" | grep -cE '^[[:space:]]+(j[a-ln-z][a-z]*|b\\.[a-z]+|cbn?z|tbn?z)[[:space:]]' || true)
+    test "$jumps" -lt 8 && echo "ok" || echo "early exit: $jumps jumps, $target $level"
+  done
+done
+""")
+        expect(res.stdout + res.stderr).to_equal("ok\nok\nok\nok\n")
