@@ -122,6 +122,19 @@ async function main() {
       const cs = getComputedStyle(o); const res = { opacityAnimations: o.getAnimations().filter(a => a.effect.target === o && !a.effect.pseudoElement && a.effect.getKeyframes().some(k => "opacity" in k)).length, opacity: cs.opacity, backdrop: cs.backdropFilter, filter: cs.filter, dialogBlur: getComputedStyle(o.firstChild).backdropFilter }; o.remove(); return res; })()`);
     check(scrim.opacityAnimations === 0 && scrim.opacity === "1" && scrim.backdrop === "none" && scrim.filter === "none" && /blur/.test(scrim.dialogBlur), `${theme}: the dialog scrim is not a backdrop root, so the dialog blurs the page`, JSON.stringify(scrim));
 
+    // Reduced modes, counted on the live page with a dialog mounted: no CSS animation runs and no transition is longer
+    // than 80 ms under reduced motion; no element keeps a backdrop filter under reduced transparency.
+    const modes = await js(`(async () => { const r = document.documentElement; const raf2 = () => new Promise(f => requestAnimationFrame(() => requestAnimationFrame(f)));
+      const count = () => { let n = 0; for (const el of document.querySelectorAll("*")) if (getComputedStyle(el).backdropFilter !== "none") n++; return n; };
+      const o = document.createElement("div"); o.className = "widget-dialog-overlay"; o.innerHTML = '<div class="widget-dialog"><div class="dialog-title">T</div></div>';
+      const before = r.getAttribute("data-wm-motion"); r.setAttribute("data-wm-motion", "reduced"); document.body.appendChild(o); await raf2();
+      const animations = document.getAnimations().filter(a => a.animationName !== undefined && a.playState === "running").length;
+      let longest = 0; for (const el of document.querySelectorAll("*")) for (const d of getComputedStyle(el).transitionDuration.split(",")) longest = Math.max(longest, parseFloat(d) * (/ms\\s*$/.test(d) ? 1 : 1000));
+      if (before === null) r.removeAttribute("data-wm-motion"); else r.setAttribute("data-wm-motion", before);
+      const standard = count(); r.setAttribute("data-wm-transparency", "reduced"); await raf2(); const reduced = count(); r.removeAttribute("data-wm-transparency"); o.remove();
+      return { animations, longest: Math.round(longest), backdropStandard: standard, backdropReduced: reduced }; })()`);
+    check(modes.animations === 0 && modes.longest <= 80, `${theme}: reduced motion runs no animation and no transition over 80 ms`, JSON.stringify(modes));
+    check(modes.backdropStandard > 0 && modes.backdropReduced === 0, `${theme}: reduced transparency leaves no backdrop filter`, JSON.stringify(modes));
   }
   console.log(`${total - failed}/${total} passed`);
   app.exit(failed ? 1 : 0);
