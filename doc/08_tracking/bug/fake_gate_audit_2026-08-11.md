@@ -718,3 +718,60 @@ compiler/coverage 15..19) were left stale, matching the wave-1/2 precedent
 (`spipe-docgen` regeneration needs the self-hosted binary, unavailable in this
 worktree). Execution verification deferred for the same reason; the edits use
 only forms already exercised in the same files.
+
+## 2026-12-22 V2 constant-assertion sweep — wave 4 (lane as4-l, work/as4-l-20261222, Windows host)
+
+TODO 1265 wave 4. Worked the wave-3 recorded queue — the compiler_core twins
+plus compiler/coverage {20..25} — with the identical verification-first splice:
+for each target the Boolean/Comparison/Arithmetic section was proven
+byte-identical to an already-fixed wave-1..3 section under the inverse
+val-binding transform (`val vN = <lit>` lines removed, `vN` tokens in
+`check(...)` substituted back, mappings scoped per `it` block) before the fixed
+section was spliced verbatim. Provenance: the compiler_core targets are
+md5-verified byte-identical twins of the app template family, so each core
+target N was spliced from the fixed `test/01_unit/app/branch_coverage_N_spec.spl`;
+the compiler/coverage targets were spliced from the wave-3-fixed
+`test/01_unit/compiler/coverage/branch_coverage_19_spec.spl`. All 15 spliced
+sections share one md5 (`9e087e8372ad3e28ba9b6394b7cc2e95`), confirming the
+template family remains uniform post-fix. 15/15 inverse-transform proofs passed;
+no fallback provenance was needed. Two queue members triaged as
+`@tag:in-development` by wave 3 (core 22, 24) were re-checked and skipped.
+
+### Fixed (15 specs, cap reached)
+
+1-9. `test/01_unit/compiler_core/branch_coverage_{1,2,5,6,8,11..14}_spec.spl` —
+    35 constant checks each rewritten as val-bound variable assertions.
+10-15. `test/01_unit/compiler/coverage/branch_coverage_{20..25}_spec.spl` —
+    same transform, 35 checks each.
+
+### Scanner before/after (scoped, `check-vacuous-specs.shs --report-only` over copies of the touched files)
+
+- 15 files, **525 flagged → 0 flagged** (15 × 35 V2_CONST_ASSERT removed).
+- Post-fix selftest line: `24/24 fixtures behaved correctly`.
+- `check(true|false)` grep on all 15 fixed files: 36–38 per file, all inside
+  if/match branch arms (preserved negative-sentinel idiom, identical to the
+  wave-1..3 fixed files).
+- `git diff` on each touched file touches only `val vN`/`check(`/whitespace
+  lines inside the three template sections; trailing newline preserved.
+
+### Still triaged (remaining queue)
+
+- **compiler_core twins**: 9 untagged files remain —
+  `test/01_unit/compiler_core/branch_coverage_{15,16,17,18,20,21,23,25,28}_spec.spl`
+  (35 V2 findings each; byte-identical template, identical splice applies).
+  Note: the wave-3 count of "20 untagged" included core 22 and 24, which
+  actually carry `@tag:in-development` (re-verified this wave) — the true
+  untagged count was 18, now 9.
+- Tagged `@tag:in-development` core files ({22,24,34,35,...}, 10 total) stay
+  blocked on the nested-struct declaration parse bug.
+- `auto_coverage_*` arm-binding family and the per-example semantic-review
+  suites (`simple_distributed_textual_databases`, `type_inference_v2`,
+  `conformance_suite`, `arithmetic`) — unchanged from the ca-a triage.
+- compiler/coverage `branch_coverage_{1..25}` are now all fixed
+  (1..7 wave 1, 8..14 wave 2, 15..19 wave 3, 20..25 this wave).
+
+Generated manuals under `doc/06_spec/**/branch_coverage_*_spec.md` for the
+wave-4 files were left stale, matching the wave-1..3 precedent
+(`spipe-docgen` regeneration needs the self-hosted binary, unavailable in this
+worktree). Execution verification deferred for the same reason; the edits use
+only forms already exercised in the same files.

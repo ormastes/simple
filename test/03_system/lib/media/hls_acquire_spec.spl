@@ -1,10 +1,11 @@
 # @cover src/lib/nogc_sync_mut/media/hls_acquire.spl 80%
+# @cover src/lib/common/video/ts_avc.spl 80%
 use std.common.video.ts_avc.{read_avc_pes}
 use std.spec.{describe, it, expect}
 use std.nogc_sync_mut.io_runtime.{file_read_bytes}
 use std.nogc_sync_mut.io.tcp.{TcpListener}
 use std.nogc_sync_mut.http_client.bounded_endpoint_v1.{bounded_http_target_v1}
-use std.nogc_sync_mut.media.mod.{AcquiredHlsSegment, acquire_hls_ts_segment, acquire_hls_avc_pes}
+use std.nogc_sync_mut.media.mod.{AcquiredHlsSegment, acquire_hls_ts_segment, PesClock90khz, AvcPesPayload, acquire_hls_avc_pes}
 use std.concurrent.thread.{thread_spawn_with_args, thread_sleep}
 
 fn _http_response(content_type: text, body: [u8]) -> [u8]:
@@ -152,3 +153,42 @@ describe "bounded HLS segment acquisition through sync media facade":
         val units = read_avc_pes(bytes).unwrap()
         expect(units[0].pts.ticks).to_equal(7)
         expect(units[0].dts.ticks).to_equal(3)
+
+    it "rejects malformed TS sizes, PES fields, and missing Annex B start codes":
+        expect(read_avc_pes([]).unwrap_err()).to_equal("invalid TS segment size")
+        expect(read_avc_pes([71u8]).unwrap_err()).to_equal("invalid TS segment size")
+        var broken = file_read_bytes("test/fixtures/media/hls/low.ts")
+        # Non-zero PES_packet_length mismatch at packet 3 payload offset 12+4.
+        broken[564+16] = 0u8
+        broken[564+17] = 16u8
+        expect(read_avc_pes(broken).unwrap_err()).to_equal("invalid PES length or timestamps")
+        broken = file_read_bytes("test/fixtures/media/hls/low.ts")
+        # Clear PTS marker bit 0 at packet 3 payload offset 12+9.
+        broken[564+21] = 32u8
+        expect(read_avc_pes(broken).unwrap_err()).to_equal("invalid PES timestamp")
+        broken = file_read_bytes("test/fixtures/media/hls/low.ts")
+        # Corrupt the leading Annex B start code at packet 3 payload offset 12+14.
+        broken[564+26] = 9u8
+        expect(read_avc_pes(broken).unwrap_err()).to_equal("missing Annex B start code")
+
+    it "flushes multiple consecutive video PES payloads":
+        val base = file_read_bytes("test/fixtures/media/hls/low.ts")
+        var doubled: [u8] = []
+        for byte in base:
+            doubled.push(byte)
+        var pkt = 3
+        while pkt < 7:
+            var off = 0
+            while off < 188:
+                val v = base[pkt * 188 + off]
+                if off == 3:
+                    doubled.push(((v as i64) & 240 | (pkt + 1)) as u8)
+                else:
+                    doubled.push(v)
+                off = off + 1
+            pkt = pkt + 1
+        val units: [AvcPesPayload] = read_avc_pes(doubled).unwrap()
+        expect(units.len()).to_equal(2)
+        val first_pts: PesClock90khz = units[0].pts
+        expect(first_pts.ticks).to_equal(0)
+        expect(units[1].pts.ticks).to_equal(0)
