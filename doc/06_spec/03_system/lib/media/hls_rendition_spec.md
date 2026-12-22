@@ -24,6 +24,6 @@ expect(select_hls_rendition(unsafe_path, 2000000, ["avc1.42e01e", "mp4a.40.2"]).
 ```simple
 val prefix = "#EXTM3U\n#EXT-X-STREAM-INF:"
 expect(select_hls_rendition(prefix + "BANDWIDTH=1,CODECS=\"v\"", 2, ["v"]).is_err()).to_equal(true)
-expect(select_hls_rendition(prefix + "BANDWIDTH=11111111111111111111,CODECS=\"v\"\nv", 2, ["v"]).is_err()).to_equal(true)
+expect(select_hls_rendition(master_playlist() + "#EXT-X-STREAM-INF:BANDWIDTH=11111111111111111111,CODECS=\"v\"\nv", 500000, ["avc1.42e01e", "mp4a.40.2"]).is_err()).to_equal(true)
 expect(select_hls_rendition(prefix + "BANDWIDTH=1,BANDWIDTH=2,CODECS=\"v\"\nv", 2, ["v"]).is_err()).to_equal(true)
 ```
