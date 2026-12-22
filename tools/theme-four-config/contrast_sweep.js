@@ -1,7 +1,7 @@
 "use strict";
 // Electron main: contrast of every text run of a page over the worst backdrop.
 //
-//   electron contrast_sweep.js <out.json> [--mode desktop|canvas|framed] <page.html>...
+//   electron contrast_sweep.js <out.json> [--mode desktop|canvas|framed] [--backdrop <colour>] <page.html>...
 //
 // The theme is read from the file name (liquid_dark, liquid_light, glass_dark, glass_light).
 //   desktop  the page is a desktop with windows: everything behind the surfaces becomes white for a dark theme and
@@ -24,6 +24,8 @@ app.commandLine.appendSwitch("disable-background-timer-throttling");
 app.on("window-all-closed", () => {});
 const args = process.argv.filter(a => /\.(json|html)$/.test(a) && !/contrast_sweep\.js$/.test(a));
 const MODE = (i => i >= 0 ? process.argv[i + 1] : "desktop")(process.argv.indexOf("--mode"));
+// --backdrop <css colour>: use this colour behind the surfaces instead of the worst one (for a check on a given desktop).
+const BACKDROP = (i => i >= 0 ? process.argv[i + 1] : "")(process.argv.indexOf("--backdrop"));
 const outFile = (f => f && path.resolve(f))(args.find(a => /\.json$/.test(a)));
 const pages = args.filter(a => /\.html$/.test(a)).map(a => path.resolve(a));
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -83,7 +85,7 @@ async function main() {
   for (const page of pages) {
     const theme = (/(liquid_dark|liquid_light|glass_dark|glass_light)/.exec(path.basename(page)) || [])[1];
     if (!theme) { console.error("no theme in the name: " + page); continue; }
-    const backdrop = /dark/.test(theme) ? "#ffffff" : "#000000";
+    const backdrop = BACKDROP || (/dark/.test(theme) ? "#ffffff" : "#000000");
     win.setContentSize(1440, 900);
     await win.loadFile(page);
     await js("document.fonts.ready.then(() => true)");
