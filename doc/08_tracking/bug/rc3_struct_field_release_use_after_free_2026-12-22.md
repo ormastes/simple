@@ -1,6 +1,7 @@
 # RC=3: freeing a struct drops the only count of an optional / enum field still in use
 
-- **Severity:** P1 (use after free). **Status:** verification_pending.
+- **Severity:** P1 (use after free).
+- Status: verification_pending
 - **Affected:** native AOT with `SIMPLE_NATIVE_TEXT_RC=3` only, which is opt-in. The default and levels 0-1 never release.
 - **Introduced on release/1.0.0 by:** `2b8911c1b6d` (PR #19464) for `val m = make(..)`. It registers a fresh struct result for `emit_guarded_literal_struct_free_rc3_v1`, which releases every RC-counted field.
 - **Found by:** review of `work/rel100-caret-rc3-leaks2-20261222`.
