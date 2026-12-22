@@ -72,6 +72,9 @@ use std.gc_async_mut.gpu.browser_engine.net.entity.request_types.{
     browser_resource_size_allowed, BROWSER_MAX_DOCUMENT_SUBRESOURCES,
     BROWSER_MAX_RESOURCE_BYTES
 }
+use std.gc_async_mut.gpu.browser_engine.simple_web_interaction_state.{
+    SimpleWebInteractionState, SimpleWebStateRule
+}
 use std.gc_async_mut.gpu.browser_engine.style.animation.{
     BrowserCssAnimationInstance, CssAnimEventTrack, CssFxEvent
 }
@@ -1266,6 +1269,8 @@ pub struct BrowserRenderSnapshot:
     revisions: BrowserRenderRevisions
     document_html: text?
     resources_changed: bool
+    # None = no element is hovered, pressed or focused.
+    interaction: SimpleWebInteractionState? = None
 
 fn browser_history_push_bounded(
     history: [BrowserHistoryEntry], current_index: i32,
@@ -5213,6 +5218,17 @@ class BrowserSession:
     layout_generation: i64
     viewport_scroll_x: i32
     viewport_scroll_y: i32
+    # Set by the host through set_interaction_state(); page script and page
+    # CSS cannot read or write it.
+    interaction_hovered: DomNodeRoute?
+    interaction_pressed: DomNodeRoute?
+    interaction_focused: DomNodeRoute?
+    interaction_focus_from_keyboard: bool
+    # The state-testing rules of `interaction_rules_css`, kept between moves.
+    interaction_rules: [SimpleWebStateRule]
+    interaction_rules_css: text
+    # Style passes requested by interaction changes since the session began.
+    interaction_restyle_count: i64
 
     static fn new() -> BrowserSession:
         BrowserSession._create(true).unwrap()
@@ -5356,7 +5372,14 @@ class BrowserSession:
             layout_readback_dirty: true,
             layout_generation: 0,
             viewport_scroll_x: 0,
-            viewport_scroll_y: 0
+            viewport_scroll_y: 0,
+            interaction_hovered: None,
+            interaction_pressed: None,
+            interaction_focused: None,
+            interaction_focus_from_keyboard: false,
+            interaction_rules: [],
+            interaction_rules_css: "",
+            interaction_restyle_count: 0
         ))
 
 impl BrowserSession:
@@ -5468,6 +5491,10 @@ impl BrowserSession:
         self.runtime_state = next_runtime_state
         if replace_document:
             self.pending_space_activation_route = nil
+            self.interaction_hovered = None
+            self.interaction_pressed = None
+            self.interaction_focused = None
+            self.interaction_focus_from_keyboard = false
             self.text_selection_route = nil
             self.text_selection_anchor_byte = 0
             self.text_selection_focus_byte = 0
