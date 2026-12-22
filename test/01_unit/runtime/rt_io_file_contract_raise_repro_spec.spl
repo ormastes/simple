@@ -1,0 +1,30 @@
+# @tag: unit, runtime, io
+# @cover src/runtime/runtime_native.c
+"""Behavioral reproducer guard for native_c_runtime_io_file_contract_sentinel_vs_raise_2026-12-09.
+
+Checks that genuine OS failures (ENOENT on open) still return Err cleanly, and
+that safe stdlib FileHandle.seek(SeekFrom.Start(<0)) rejects a negative offset
+with Err before reaching the native C spl_panic contract abort.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io.types.{FileMode, SeekFrom}
+use std.nogc_sync_mut.io.file.{FileHandle}
+use std.nogc_sync_mut.io_runtime.{file_delete, getpid, time_now_unix_micros}
+use std.env.platform.{get_temp_dir}
+
+fn scratch_path() -> text:
+    get_temp_dir() + "/rt-io-contract-repro-{getpid()}-{time_now_unix_micros()}.bin"
+
+describe "rt_io_file contract vs OS sentinel":
+    it "returns Err when opening a nonexistent file (OS ENOENT sentinel path)":
+        val missing = scratch_path() + ".missing"
+        expect(FileHandle.open(missing, FileMode.ReadOnly).is_err()).to_equal(true)
+
+    it "returns Err on SeekFrom.Start with negative offset before C spl_panic":
+        val path = scratch_path()
+        var handle = FileHandle.create(path).unwrap()
+        val seek_res = handle.seek(SeekFrom.Start(-1))
+        expect(seek_res.is_err()).to_equal(true)
+        expect(handle.close().is_ok()).to_equal(true)
+        expect(file_delete(path)).to_equal(true)
