@@ -43,6 +43,6 @@ if __name__ == "__main__":
         server.requests = []
         threading.Thread(target=server.serve_forever, daemon=True).start()
         run = subprocess.run([sys.argv[1]], timeout=300)
-        expected = ["master.m3u8", "low.m3u8", "low0.ts", "master.m3u8", "high.m3u8", "high1.ts", "master.m3u8", "low.m3u8", "low2.ts"]
+        expected = ["master.m3u8", "low.m3u8", "low0.ts", "master.m3u8", "high.m3u8", "high1.ts", "master.m3u8", "low.m3u8", "low2.ts", "master.m3u8", "low.m3u8"]
         if run.returncode or server.requests != expected:
             raise SystemExit(f"acquisition failed: exit={run.returncode} observed={server.requests}")
