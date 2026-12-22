@@ -11,8 +11,12 @@ use compiler.backend.linker.smf_writer.{
     SmfWriterSymbolBinding, SmfWriterSymbolType, SmfRelocation,
     RelocationType, SECTION_FLAG_READ, SECTION_FLAG_WRITE, SECTION_FLAG_EXEC
 }
-use std.common.string_core.{bytes_to_text}
 use std.common.encoding.external_text.{bytes_to_text_checked}
+
+# Total bytes, zero-fill included, that one object's sections may expand to.
+# SMF stores zero-fill inline and the group loader refuses an SMF above this
+# size (smf_group_batch_load.spl), so a larger object could never be loaded.
+val GROUP_OBJECT_MAX_TOTAL_SECTION_BYTES: i64 = 134217728
 
 # kind: 0=ignored, 1=code, 2=writable data, 3=read-only data.
 struct GroupObjectSectionV1:
@@ -48,6 +52,12 @@ struct GroupObjectV1:
 fn group_object_in_bounds(bytes: [u8], offset: i64, size: i64) -> bool:
     offset >= 0 and size >= 0 and offset <= bytes.len()
         and size <= bytes.len() - offset
+
+# Sums header sizes before any section is materialized.
+fn group_object_add_section_size(total: i64, size: i64) -> Result<i64, text>:
+    if size < 0 or size > GROUP_OBJECT_MAX_TOTAL_SECTION_BYTES - total:
+        return Err("object sections exceed total size bound")
+    Ok(total + size)
 
 fn group_object_u16(bytes: [u8], at: i64) -> i64:
     (bytes[at] as i64) | ((bytes[at + 1] as i64) << 8)
@@ -145,6 +155,11 @@ fn group_object_parse_elf(bytes: [u8], expected_arch: Arch) -> Result<GroupObjec
     if object.sections.len() == 0 or object.sections.len() > 65534 or
             object.symbols.len() == 0 or object.symbols.len() > 1000000:
         return Err("ELF section or symbol inventory is empty or too large")
+    var total_size = 0
+    for section in object.sections:
+        if (section.sh_flags & 2) != 0:
+            total_size = group_object_add_section_size(total_size,
+                section.sh_size)?
     var sections: [GroupObjectSectionV1] = []
     var code_count = 0
     var index = 0
@@ -260,11 +275,13 @@ fn group_object_coff_string(bytes: [u8], string_base: i64,
     group_object_cstring(bytes, string_base + relative,
         string_base + string_size)
 
-fn group_object_coff_short_name(bytes: [u8], at: i64) -> text:
+fn group_object_coff_short_name(bytes: [u8], at: i64) -> Result<text, text>:
     var end = at
     while end < at + 8 and bytes[end] != 0:
         end = end + 1
-    bytes_to_text(bytes[at:end])
+    match bytes_to_text_checked(bytes[at:end]):
+        case Ok(text_value): Ok(text_value)
+        case Err(_): Err("object string is not valid UTF-8")
 
 fn group_object_coff_name(bytes: [u8], at: i64,
         string_base: i64, string_size: i64,
@@ -274,7 +291,7 @@ fn group_object_coff_name(bytes: [u8], at: i64,
     if not section_name and group_object_u32(bytes, at) == 0:
         return group_object_coff_string(bytes, string_base,
             string_size, group_object_u32(bytes, at + 4))
-    val short = group_object_coff_short_name(bytes, at)
+    val short = group_object_coff_short_name(bytes, at)?
     if section_name and short.starts_with("/") and short.byte_len() > 1:
         # Read the "/<decimal>" digits from the bytes: chained
         # `.substring(1).parse_i64()` is refused by the seed interpreter and
@@ -320,10 +337,23 @@ fn group_object_parse_coff(bytes: [u8]) -> Result<GroupObjectV1, text>:
     if string_size < 4 or not group_object_in_bounds(bytes,
             string_base, string_size):
         return Err("COFF string table extends beyond object")
+    var total_size = 0
+    var i = 0
+    while i < section_count:
+        val at = section_base + i * 40
+        val characteristics = group_object_u32(bytes, at + 36)
+        # Code, initialized or uninitialized data: the kinds loaded below.
+        if (characteristics & 0x200000E0) != 0:
+            val raw_size = group_object_u32(bytes, at + 16)
+            val size = if (characteristics & 0x80) != 0 and raw_size == 0:
+                group_object_u32(bytes, at + 8)
+            else: raw_size
+            total_size = group_object_add_section_size(total_size, size)?
+        i = i + 1
     var sections: [GroupObjectSectionV1] = [
         GroupObjectSectionV1("", 0, 1, [])]
     var code_count = 0
-    var i = 0
+    i = 0
     while i < section_count:
         val at = section_base + i * 40
         val name = group_object_coff_name(bytes, at,
