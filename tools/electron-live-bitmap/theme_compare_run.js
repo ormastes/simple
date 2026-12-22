@@ -134,7 +134,7 @@ function writeShadcn() {
 const shadcnDir = writeShadcn();
 const shadcnPlugin = { name: "shadcn", setup(b) {
   b.onResolve({ filter: /^cn$|^@\/lib\/utils$/ }, () => ({ path: path.join(shadcnDir, "cn.ts") }));
-  b.onResolve({ filter: /^(@ui\/|@\/registry\/new-york-v4\/ui\/)/ }, a => ({ path: path.join(shadcnDir, "ui", a.path.split("/").pop() + ".tsx") }));
+  b.onResolve({ filter: /^(@ui\/|@\/registry\/new-york-v4\/(ui|hooks)\/)/ }, a => ({ path: path.join(shadcnDir, "ui", a.path.split("/").pop() + (a.path.includes("/hooks/") ? ".ts" : ".tsx")) }));
 } };
 async function bundle(name, entry, defines, alias) {
   const outfile = path.join(pages, name + ".js");
@@ -183,13 +183,14 @@ function paletteVars(name, mode) {
   } else if (name === "nord") {
     p = mode === "dark"
       ? { bg: "#2e3440", fg: "#d8dee9", side: "#3b4252", pop: "#3b4252", pri: "#88c0d0", prifg: "#2e3440", sec: "#434c5e", mutedfg: "#d8dee9", red: "#bf616a", border: "#4c566a", ring: "#81a1c1" }
-      : { bg: "#eceff4", fg: "#2e3440", side: "#e5e9f0", pop: "#eceff4", pri: "#5e81ac", prifg: "#eceff4", sec: "#e5e9f0", mutedfg: "#4c566a", red: "#bf616a", border: "#d8dee9", ring: "#81a1c1" };
+      : { bg: "#eceff4", fg: "#2e3440", side: "#e5e9f0", pop: "#eceff4", pri: "#5e81ac", prifg: "#eceff4", sec: "#e5e9f0", sideAccent: "#d8dee9", mutedfg: "#4c566a", red: "#bf616a", border: "#d8dee9", ring: "#81a1c1" };
   } else {
     const lua = fs.readFileSync(path.join(refs, `palettes/tokyonight_${mode === "dark" ? "night" : "day"}.lua`), "utf8");
     const c = k => { const m = lua.match(new RegExp(`^  ${k} = "(#[0-9a-f]{6})"`, "m")); if (!m) throw new Error("tokyonight lacks " + k); return m[1]; };
     p = { bg: c("bg"), fg: c("fg"), side: c("bg_sidebar"), pop: c("bg_float"), pri: c("blue"), prifg: c("bg"), sec: c("bg_highlight"), mutedfg: c("fg_dark"), red: c("red"), border: c("fg_gutter"), ring: c("blue") };
   }
   const v = { background: p.bg, foreground: p.fg, card: p.bg, "card-foreground": p.fg, popover: p.pop, "popover-foreground": p.fg, primary: p.pri, "primary-foreground": p.prifg,
+    sidebar: p.side, "sidebar-foreground": p.fg, "sidebar-accent": p.sideAccent || p.sec, "sidebar-accent-foreground": p.fg, "sidebar-border": p.border, "sidebar-ring": p.ring,
     secondary: p.sec, "secondary-foreground": p.fg, muted: p.sec, "muted-foreground": p.mutedfg, accent: p.sec, "accent-foreground": p.fg, destructive: p.red, border: p.border, input: p.border, ring: p.ring };
   return `<style>:root,.dark{${Object.entries(v).map(([k, x]) => `--${k}:${x};`).join("")}}[data-h=sidebar]{background:${p.side}!important}</style>`;
 }
@@ -224,14 +225,14 @@ const FONTS = {
 };
 // What the harness adds to a column beyond the library (or product) itself.
 const ADDS = {
-  ours: "markup written by the harness as html_widgets.spl emits it; a wrapping label around text fields (the product emits none); window size and position, sidebar width, gaps and the two-column sheet grid; menu, dialog and toast inserted on click with harness positions (the product renders them from the server), then the product's 'simple-render' event; switch, checkbox, radio, tab and list states updated on click (the product re-renders); the theme's desktop painting hidden so the shared wallpaper shows. Root attributes, preload.js and motion_runtime.js are the product's own",
-  fluent: "window and sidebar surface, table styling and layout CSS from Fluent tokens (the library has no window or table component); text fields stretched to the column; dialog opened from a click handler",
+  ours: "markup written by the harness as html_widgets.spl emits it; radio options placed in a row as in the other columns; a wrapping label around text fields (the product emits none); window size and position, sidebar width, gaps and the two-column sheet grid; menu, dialog and toast inserted on click with harness positions (the product renders them from the server), then the product's 'simple-render' event; switch, checkbox, radio, tab and list states updated on click (the product re-renders); the theme's desktop painting hidden so the shared wallpaper shows. Root attributes, preload.js and motion_runtime.js are the product's own",
+  fluent: "window and sidebar surface, table styling and layout CSS from Fluent tokens (the library has no window or table component); text fields stretched to the column; side navigation is left-aligned subtle buttons with the selected background token (no navigation component); dialog opened from a click handler",
   material: "window and sidebar surface and table styling from M3 tokens; a selected-state background on one md-list-item (the library has none); Roboto font; dark tokens generated from the baseline seed; menu and dialog opened from click handlers; no toast (the library has none)",
-  radix: "window and sidebar surface from Radix tokens (no window component used); ghost button margin set to 0; no toast (the library has none)",
-  shadcn: "body font-family set to the system stack; sidebar uses bg-muted; toast held open",
+  radix: "window and sidebar surface from Radix tokens (no window component used); side navigation is left-aligned ghost and soft buttons (no sidebar component); ghost button margin set to 0; no toast (the library has none)",
+  shadcn: "body font-family set to the system stack; side navigation is its Sidebar component; toast held open",
   palette: "as shadcn/ui, plus our own colour-role mapping and a sidebar background from the palette",
-  glasscn: "body font-family and text colour set; toast held open",
-  liquidglass: "as shadcn/ui inside one LiquidGlass surface for the window; font size, weight, line height, alignment and text colour reset inside it (the library's default text shadow is left on)",
+  glasscn: "body font-family and text colour set; side navigation is left-aligned ghost and subtle buttons (no sidebar component); toast held open",
+  liquidglass: "as shadcn/ui (sidebar fill transparent) inside one LiquidGlass surface for the window; font size, weight, line height, alignment and text colour reset inside it (the library's default text shadow is left on)",
 };
 const failures = [];
 async function buildColumn(c) {

@@ -24,7 +24,7 @@ function fluent() {
   const input = (h, label, attrs) => `<fluent-field label-position="above"><label slot="label">${label}</label><fluent-text-input slot="input" data-h="${h}" ${attrs}></fluent-text-input></fluent-field>`;
   const vars = `<style>body{color:var(--colorNeutralForeground1);font-family:var(--fontFamilyBase);font-size:var(--fontSizeBase300);--line:var(--colorNeutralStroke2)}
    .win,.sheet{background:var(--colorNeutralBackground1);border-radius:var(--borderRadiusXLarge);box-shadow:var(--shadow16)}.side{background:var(--colorNeutralBackground2)}</style>`;
-  const app = `<div class="win" data-h="win"><nav class="side" data-h="sidebar">${each(S.nav, (n, i) => btn("nav" + i, n, i === S.navActive ? "tint" : "subtle"))}</nav>
+  const app = `<div class="win" data-h="win"><nav class="side" data-h="sidebar">${each(S.nav, (n, i) => btn("nav" + i, n, "subtle", `style="justify-content:flex-start${i === S.navActive ? ";background:var(--colorSubtleBackgroundSelected);font-weight:600" : ""}"`))}</nav>
    <div class="main"><p>${S.crumb}</p><h2>${S.title}</h2>
    <div class="row" data-h="toolbar">${btn("btn-primary", t.primary, "primary")}${btn("btn-secondary", t.secondary)}${btn("btn-disabled", t.disabled, "", "disabled")}
     <fluent-menu><fluent-menu-button slot="trigger" data-h="menu-trigger">${t.menu}</fluent-menu-button><fluent-menu-list data-h="menu">${each(S.menu, m => `<fluent-menu-item>${m}</fluent-menu-item>`)}</fluent-menu-list></fluent-menu>
@@ -40,7 +40,7 @@ function fluent() {
    <div class="row">${sw("switch", "On", "checked")}${sw("switch-off", "Off", "")}${sw("switch-disabled", "Disabled", "disabled")}</div>
    ${input("input", "Text", `value="${S.field.value}"`)}${input("search", "Placeholder", `placeholder="${q.placeholder}"`)}
    ${input("input-disabled", "Disabled", `value="${S.field.value}" disabled`)}
-   <fluent-field label-position="above"><label slot="label">Notes</label><fluent-textarea slot="input" data-h="textarea" placeholder="${q.placeholder}"></fluent-textarea></fluent-field>
+   <fluent-field label-position="above"><label slot="label">Notes</label><fluent-textarea slot="input" data-h="textarea" block placeholder="${q.placeholder}"></fluent-textarea></fluent-field>
    <div class="row">${cb("checkbox", "Checked", "checked")}${cb("checkbox-off", "Unchecked", "")}${cb("checkbox-disabled", "Disabled", "disabled")}</div>
    <fluent-radio-group data-h="radio" orientation="horizontal" value="0">${each(q.radio, (r, i) => `<fluent-field label-position="after"><label slot="label">${r}</label><fluent-radio slot="input" value="${i}" ${i === 0 ? "checked" : ""}></fluent-radio></fluent-field>`)}</fluent-radio-group>
    <fluent-dropdown data-h="select" value="0"><fluent-listbox>${each(q.select, (o, i) => `<fluent-option value="${i}" ${i === 0 ? "selected" : ""}>${o}</fluent-option>`)}</fluent-listbox></fluent-dropdown>

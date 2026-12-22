@@ -12,7 +12,7 @@ let push = () => {};
 export default {
   Root: ({ children }) => children,
   Window: ({ style, children }) => <G.Card {...glass} data-h="win" style={style}>{children}</G.Card>,
-  Side: ({ style, children }) => <nav data-h="sidebar" style={style}>{children}</nav>,
+  Side: ({ style, items, active }) => <nav data-h="sidebar" style={style}>{items.map((n, i) => <Btn key={n} h={"nav" + i} kind={i === active ? "soft" : "ghost"} style={{ justifyContent: "flex-start", width: "100%", margin: 0 }}>{n}</Btn>)}</nav>,
   Btn,
   Text: ({ children }) => <p style={{ margin: 0, fontSize: 14, color: "var(--foreground-muted)" }}>{children}</p>,
   Title: ({ children }) => <h2 style={{ margin: 0, fontSize: 24, fontWeight: 600 }}>{children}</h2>,

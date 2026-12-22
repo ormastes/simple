@@ -16,9 +16,7 @@ function App() {
   return (
     <>
       <Window style={{ ...box, display: "grid", gridTemplateColumns: "220px 1fr", padding: 0, gap: 0 }}>
-        <Side style={{ ...col, padding: "16px 8px" }}>
-          {each(S.nav, (n, i) => <Btn h={"nav" + i} kind={i === S.navActive ? "soft" : "ghost"}>{n}</Btn>)}
-        </Side>
+        <Side style={{ ...col, padding: "16px 8px" }} items={S.nav} active={S.navActive} />
         <div style={{ display: "flex", flexDirection: "column", gap: 14, padding: "16px 20px", minWidth: 0 }}>
           <Text>{S.crumb}</Text>
           <Title>{S.title}</Title>

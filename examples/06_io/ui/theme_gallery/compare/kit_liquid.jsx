@@ -15,5 +15,6 @@ export default {
       </LiquidGlass>
     );
   },
-  Side: ({ style, children }) => <nav data-h="sidebar" style={style}>{children}</nav>,
+  // shadcn's sidebar without its own fill, so the glass surface stays visible.
+  Side: p => <base.Side {...p} background="transparent" />,
 };

@@ -17,6 +17,7 @@ import { Toaster } from "@ui/sonner";
 import { Card } from "@ui/card";
 import { Progress as Pr } from "@ui/progress";
 import { Badge } from "@ui/badge";
+import { Sidebar, SidebarContent, SidebarGroup, SidebarGroupContent, SidebarMenu, SidebarMenuButton, SidebarMenuItem, SidebarProvider } from "@ui/sidebar";
 import { toast } from "sonner";
 
 const KIND = { primary: "default", secondary: "secondary", outline: "outline", ghost: "ghost", soft: "secondary" };
@@ -27,7 +28,15 @@ const stack = { display: "flex", flexDirection: "column", gap: 6 };
 export default {
   Root: ({ children }) => children,
   Window: ({ style, children }) => <Card data-h="win" style={style}>{children}</Card>,
-  Side: ({ style, children }) => <nav data-h="sidebar" className="bg-muted" style={style}>{children}</nav>,
+  Side: ({ items, active, background }) => (
+    <SidebarProvider className="min-h-0" style={{ "--sidebar-width": "220px" }}>
+      <Sidebar collapsible="none" data-h="sidebar" style={{ height: "100%", background }}>
+        <SidebarContent><SidebarGroup><SidebarGroupContent><SidebarMenu>
+          {items.map((n, i) => <SidebarMenuItem key={n}><SidebarMenuButton data-h={"nav" + i} isActive={i === active}>{n}</SidebarMenuButton></SidebarMenuItem>)}
+        </SidebarMenu></SidebarGroupContent></SidebarGroup></SidebarContent>
+      </Sidebar>
+    </SidebarProvider>
+  ),
   Btn,
   Text: ({ children }) => <p className="text-sm text-muted-foreground">{children}</p>,
   Title: ({ children }) => <h2 className="text-2xl font-semibold">{children}</h2>,

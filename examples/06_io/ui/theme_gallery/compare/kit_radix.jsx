@@ -10,7 +10,7 @@ const stack = { display: "flex", flexDirection: "column", gap: 6 };
 export default {
   Root: ({ mode, children }) => <R.Theme appearance={mode} hasBackground={false}>{children}</R.Theme>,
   Window: ({ style, children }) => <div data-h="win" style={{ ...style, background: "var(--color-panel-solid)", borderRadius: "var(--radius-5)", boxShadow: "var(--shadow-4)" }}>{children}</div>,
-  Side: ({ style, children }) => <nav data-h="sidebar" style={{ ...style, background: "var(--gray-2)" }}>{children}</nav>,
+  Side: ({ style, items, active }) => <nav data-h="sidebar" style={{ ...style, background: "var(--gray-2)" }}>{items.map((n, i) => <R.Button key={n} data-h={"nav" + i} variant={i === active ? "soft" : "ghost"} color={i === active ? undefined : "gray"} highContrast={i !== active} style={{ justifyContent: "flex-start", width: "100%", margin: 0, height: "var(--space-6)", padding: "0 var(--space-3)" }}>{n}</R.Button>)}</nav>,
   Btn,
   Text: ({ children }) => <R.Text as="p" size="2" color="gray">{children}</R.Text>,
   Title: ({ children }) => <R.Heading size="6">{children}</R.Heading>,

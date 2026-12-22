@@ -42,7 +42,7 @@ function sheet() {
 ${field("input", "Text", `value="${S.field.value}"`)}${field("search", "Placeholder", `placeholder="${q.placeholder}"`)}${field("input-disabled", "Disabled", `value="${S.field.value}" disabled`)}
 <label class="ours-field"><span class="widget-text">Notes</span><textarea class="widget-textarea" data-h="textarea" placeholder="${q.placeholder}" rows="3"></textarea></label>
 <div class="ours-row">${cb("checkbox", "Checked", true)}${cb("checkbox-off", "Unchecked", false)}${cb("checkbox-disabled", "Disabled", false, true)}</div>
-<div class="widget-radio-group ours-row" data-h="radio" role="radiogroup">${each(q.radio, (r, i) => `<div class="widget-radio-option${i === 0 ? " checked" : ""}"${S.roles.items ? item("radio", "aria-checked", i === 0, "select_radio_" + i) : ""}><div class="radio-mark">${i === 0 ? '<div class="radio-dot"></div>' : ""}</div><span>${r}</span></div>`)}</div>
+<div class="widget-radio-group" style="display:flex;flex-direction:row;gap:16px" data-h="radio" role="radiogroup">${each(q.radio, (r, i) => `<div class="widget-radio-option${i === 0 ? " checked" : ""}"${S.roles.items ? item("radio", "aria-checked", i === 0, "select_radio_" + i) : ""}><div class="radio-mark">${i === 0 ? '<div class="radio-dot"></div>' : ""}</div><span>${r}</span></div>`)}</div>
 <select class="widget-dropdown" data-h="select">${each(q.select, o => `<option>${o}</option>`)}</select>
 <div class="widget-progress" data-h="progress"><div class="progress-track"><div class="progress-bar" style="width:${q.progress}%"></div></div><span class="progress-label">${q.progress}%</span></div>
 <div class="ours-row">${each(q.badges, (b, i) => `<span class="widget-status-chip ${["success", "warning", "info"][i]}">${b}</span>`)}</div>${tabs()}</div></div>`;
