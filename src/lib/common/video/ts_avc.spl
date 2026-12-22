@@ -66,7 +66,9 @@ fn parse_pes(b: [u8]) -> Result<AvcPesPayload, text>:
         case Ok(units): Ok(AvcPesPayload(pts: pts, dts: dts, length_prefixed: packed, units: units))
         case Err(_): Err("invalid AVC NAL header")
 
-# Single-program, single-section PAT/PMT. Reject layouts that require PSI reassembly.
+# Bounded single-program TS with packet-local PSI and PES-aligned Annex B NALs.
+# A zero-length video PES terminates at the next start or segment boundary.
+# This indexes NAL headers; it does not establish complete pictures.
 pub fn read_avc_pes(b: [u8]) -> Result<[AvcPesPayload], text>:
     if b.len() == 0 or b.len() > 3145728 or b.len() % 188 != 0:
         return Err("invalid TS segment size")
@@ -86,8 +88,10 @@ pub fn read_avc_pes(b: [u8]) -> Result<[AvcPesPayload], text>:
             return Err("invalid TS header")
         var pos = base+4
         if (ctl & 32) != 0:
+            if b[pos] != 0 and ((b[pos+1] as i64) & 128) != 0:
+                return Err("TS discontinuity indicated")
             pos = pos+1+(b[pos] as i64)
-        if pos > end or ((ctl & 16) != 0 and pos == end):
+        if pos > end or ((ctl & 16) == 0 and pos != end) or ((ctl & 16) != 0 and pos == end):
             return Err("invalid adaptation field")
         if (ctl & 16) != 0 and (pid == 0 or pid == pmt):
             if not first:
@@ -98,11 +102,25 @@ pub fn read_avc_pes(b: [u8]) -> Result<[AvcPesPayload], text>:
             val stop = pos+3+(word(b,pos+1) & 4095)-4
             if stop+4 > end or stop < pos+8 or b[pos+6] != 0 or b[pos+7] != 0 or ((b[pos+5] as i64) & 1) != 1:
                 return Err("invalid PSI section")
+            var crc: i64 = 0xffffffff
+            var k = pos
+            while k < stop+4:
+                crc = crc ^ ((b[k] as i64) << 24)
+                var bits = 8
+                while bits > 0:
+                    val top = crc & 0x80000000
+                    crc = (crc << 1) & 0xffffffff
+                    if top != 0:
+                        crc = crc ^ 0x04c11db7
+                    bits = bits-1
+                k = k+1
+            if crc != 0:
+                return Err("invalid PSI checksum")
             if pid == 0:
                 if b[pos] != 0 or stop != pos+12 or word(b,pos+8) == 0:
                     return Err("expected single-program PAT")
                 val next = word(b,pos+10) & 8191
-                if next == 0 or next == 8191 or (pmt >= 0 and (pmt != next or program != word(b,pos+8))):
+                if next < 16 or next == 8191 or (pmt >= 0 and (pmt != next or program != word(b,pos+8))):
                     return Err("invalid program map")
                 pmt = next
                 program = word(b,pos+8)
@@ -117,7 +135,7 @@ pub fn read_avc_pes(b: [u8]) -> Result<[AvcPesPayload], text>:
                             return Err("ambiguous AVC stream")
                         selected = word(b,j+1) & 8191
                     j = j+5+(word(b,j+3) & 4095)
-                if j != stop or selected <= 0 or selected == 8191 or selected == pmt or (video >= 0 and selected != video):
+                if j != stop or selected < 16 or selected == 8191 or selected == pmt or (video >= 0 and selected != video):
                     return Err("invalid AVC mapping")
                 video = selected
         elif (ctl & 16) != 0 and pid == video:

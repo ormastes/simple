@@ -1,4 +1,5 @@
 # @cover src/lib/nogc_sync_mut/media/hls_acquire.spl 80%
+use std.common.video.ts_avc.{read_avc_pes}
 use std.spec.{describe, it, expect}
 use std.nogc_sync_mut.io_runtime.{file_read_bytes}
 use std.nogc_sync_mut.io.tcp.{TcpListener}
@@ -105,7 +106,10 @@ describe "bounded HLS segment acquisition through sync media facade":
             expect(pes[0].dts.ticks).to_equal(0)
             expect(pes[0].units[0].unit_type.value).to_equal(9)
             expect(pes[0].units[1].unit_type.value).to_equal(7)
-            expect(pes[0].units[pes[0].units.len()-1].unit_type.value).to_equal(5)
+            val idr = pes[0].units[pes[0].units.len()-1]
+            expect(idr.unit_type.value).to_equal(5)
+            val expected = if bandwidth == 10528: 12 else: 16
+            expect(idr.end_exclusive.value-idr.start.value).to_equal(expected)
 
         expect(acquire_hls_ts_segment(media_target, 10528, ["avc1"], 1).unwrap_err()).to_equal("segment outside playlist")
 
@@ -114,3 +118,37 @@ describe "bounded HLS segment acquisition through sync media facade":
 
         val empty_target = bounded_http_target_v1("http://{addr}/empty/master.m3u8", "", true).unwrap()
         expect(acquire_hls_ts_segment(empty_target, 10528, ["avc1"], 0).unwrap_err()).to_equal("empty media segment")
+
+    it "rejects PSI corruption and explicit or unmarked continuity gaps":
+        var broken = file_read_bytes("test/fixtures/media/hls/low.ts")
+        broken[188+15] = broken[188+15] ^ 1u8
+        expect(read_avc_pes(broken).unwrap_err()).to_equal("invalid PSI checksum")
+        broken = file_read_bytes("test/fixtures/media/hls/low.ts")
+        broken[564+5] = broken[564+5] | 128u8
+        expect(read_avc_pes(broken).unwrap_err()).to_equal("TS discontinuity indicated")
+        broken = file_read_bytes("test/fixtures/media/hls/low.ts")
+        broken[752+3] = 19u8
+        expect(read_avc_pes(broken).unwrap_err()).to_equal("AVC packet discontinuity")
+
+    it "preserves distinct presentation and decoding ticks":
+        var bytes = file_read_bytes("test/fixtures/media/hls/low.ts")
+        # Reclaim five adaptation bytes for a second timestamp.
+        val base = 564
+        bytes[base+4] = 2u8
+        bytes[base+5] = 0u8
+        var i = 0
+        while i < 14:
+            bytes[base+7+i] = bytes[base+12+i]
+            i = i+1
+        bytes[base+14] = 192u8
+        bytes[base+15] = 10u8
+        bytes[base+16] = 49u8
+        bytes[base+20] = 15u8
+        bytes[base+21] = 17u8
+        bytes[base+22] = 0u8
+        bytes[base+23] = 1u8
+        bytes[base+24] = 0u8
+        bytes[base+25] = 7u8
+        val units = read_avc_pes(bytes).unwrap()
+        expect(units[0].pts.ticks).to_equal(7)
+        expect(units[0].dts.ticks).to_equal(3)
