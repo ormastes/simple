@@ -186,6 +186,23 @@ fn group_test_coff_object(writable: bool = false) -> [u8]:
     out.push(0)
     group_test_u32(out, 4)
 
+# The .text section renamed through the string table: name field = field,
+# string table = ".text$group_long".
+fn group_test_coff_long_name_object(field: [u8]) -> [u8]:
+    val base = group_test_coff_object()
+    val name = group_test_name8([], field)
+    var out: [u8] = []
+    var i = 0
+    while i < 111:
+        out.push(if i >= 20 and i < 28: name[i - 20] else: base[i])
+        i = i + 1
+    val long_name = ".text$group_long".bytes()
+    out = group_test_u32(out, 4 + long_name.len() + 1)
+    for byte in long_name:
+        out.push(byte)
+    out.push(0)
+    out
+
 describe "group object SMF adapter":
     it "round-trips two ELF functions and a real external relocation":
         step("Package the emitted ELF object and read its function extents and relocation")
@@ -235,6 +252,22 @@ describe "group object SMF adapter":
         expect(ordered[relocs[0].symbol_index].name).to_equal("group_ex")
         expect(relocs[0].reloc_type).to_equal(2)
         expect(relocs[0].addend).to_equal(-4)
+
+    it "resolves a COFF long section name through the string table":
+        step("Package an object whose section name is the string-table offset /4")
+        val converted = smf_group_object_from_bytes_v1(
+            group_test_coff_long_name_object([47, 52]), "windows", "x86_64")
+        expect(converted.is_ok()).to_equal(true)
+        var reader = SmfReaderMemory.from_data(converted.unwrap()).unwrap()
+        val caller = reader.lookup_symbol("group_ca").unwrap()
+        expect(reader.read_code(caller).unwrap()).to_equal([232, 0, 0, 0, 0])
+        step("Refuse a non-decimal and an out-of-range offset by name")
+        expect(smf_group_object_from_bytes_v1(
+            group_test_coff_long_name_object([47, 52, 120]),
+            "windows", "x86_64").unwrap_err()).to_equal("COFF long section name offset is invalid")
+        expect(smf_group_object_from_bytes_v1(
+            group_test_coff_long_name_object([47, 57, 57]),
+            "windows", "x86_64").unwrap_err()).to_equal("COFF string-table offset is invalid")
 
     it "keeps local function relocation targets private and index-addressable":
         step("Package a local ELF function referenced by another code symbol")
