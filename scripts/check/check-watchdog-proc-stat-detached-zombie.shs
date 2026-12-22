@@ -76,5 +76,37 @@ my $lt = eval { parse_proc_stat_record(16, mkstat(16, "simple", "R", 1234, 1234,
 gate_fail("live task threw: $@") if $@;
 gate_fail("live task mismatch") unless defined($lt) && $lt->{zombie} == 0 && $lt->{rss} == 40 && $lt->{parent} == 1234 && $lt->{group} == 1234 && $lt->{session} == 1234 && $lt->{identity} eq "t777";
 
-print "PASS — 10 parse_proc_stat_record detached-zombie cases verified\n";
+# 9. A task released between the kernel reading its memory and its IDs still shows
+# memory (exact Stage 2 record). Reading again decides: gone, a new task, or malformed.
+my ($ob) = $s =~ /^(sub observe_proc_task \{.*?\n\})/ms or gate_fail("observe_proc_task not found in $p");
+my @reads;
+sub read_proc_stat_record { return shift @reads }
+eval "use strict; use warnings;\n$ob\n1;\n" or gate_fail("failed to load observe_proc_task: $@");
+my $released = "2272885 (clang-23) R 0 -1 -1 0 -1 4227084 7909 0 0 0 35 0 0 0 30 10 0 0 180542928 287113216 24773 0\n";
+@reads = ($released, undef);
+my $gone = eval { observe_proc_task($p, 2272885, 4) };
+gate_fail("released task with memory threw: $@") if $@;
+gate_fail("released task with memory must be undef") if defined($gone);
+@reads = ($released, mkstat(2272885, "simple", "R", 1234, 1234, 1234, 888, 10));
+my $reused = eval { observe_proc_task($p, 2272885, 4) };
+gate_fail("reused pid lost: $@") unless defined($reused) && $reused->{identity} eq "t888" && $reused->{rss} == 40;
+@reads = ($released) x 5;
+eval { observe_proc_task($p, 2272885, 4) };
+gate_fail("a released shape that stays must die") unless $@ && $@ =~ /malformed \/proc\/2272885\/stat/;
+gate_fail("reads must stop after 3 attempts") unless @reads == 2;
+@reads = (mkstat(18, "sh", "S", 5, -1, 5, 100, 1), undef);
+eval { observe_proc_task($p, 18, 4) };
+gate_fail("a partly negative id must die on the first read") unless $@ && @reads == 1;
+
+# 10. The cap confirmation asks the same question about the same record.
+my ($ex) = $s =~ /^(sub proc_task_exited \{.*?\n\})/ms or gate_fail("proc_task_exited not found in $p");
+my $small;
+sub read_small_file { return $small }
+eval "use strict; use warnings;\n$ex\n1;\n" or gate_fail("failed to load proc_task_exited: $@");
+$small = $released;
+gate_fail("released task must count as exited") unless proc_task_exited(2272885);
+$small = mkstat(19, "a) R 5 6 7 (b", "R", 5, 6, 7, 100, 1);
+gate_fail("live task must not count as exited") if proc_task_exited(19);
+
+print "PASS — 16 detached-task cases verified\n";
 '

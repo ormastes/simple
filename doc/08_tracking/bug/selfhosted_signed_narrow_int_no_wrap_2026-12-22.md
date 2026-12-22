@@ -41,6 +41,18 @@ A literal that does not fit stays wide by decision. The seed wraps some of these
 
 GPU kernels keep their previous signed result types and comparisons.
 
+## Cranelift and `phase2_crc32_i64_width_spill_2026_10_27`
+
+`test/fixtures/repro/rel100_c21f_b/narrow_width_ops.spl` should print the right answer except for its `u8` shift, which stays 4080. This is from reading the adapter, not from a run. It keeps integers in 64 bits and narrows a `BinOp` or a `Cast` at its destination type. MIR used to give these shifts, and `u32` arithmetic with a plain literal, an `i64` destination. Now `+ - *` have the narrow destination and a shift is followed by a cast to it. No adapter change is known to be needed.
+
+## Cost
+
+One `i32` loop, `h = h * 31 + i`, 10^9 iterations, `clang -O2` on aarch64: 0.78 to 0.80 s before and after, with identical machine code. The generated IR uses `mul i32` and `add i32` and no longer extends and truncates in each step. A loop that widens `i * k` to `i64` in every iteration went from 0.128 to 0.145 s, because the wrapped value must be extended; it gave a wrong sum before.
+
+## Changed expectation
+
+`interpreter_narrow_int_range_spec.spl` pinned 258 in a `u8` array element after `declared_xs[0] += 258`. PR #17651 (todo 1147) added it in a test of the E1003 literal check. No record found says 258 is intended. The seed interpreter and JIT both store 2, so the interpreter now does too.
+
 ## Verified
 
 - `test/01_unit/compiler/mir/narrow_int_same_width_wrap_spec.spl`, on the seed running `src/compiler` as source. Each program runs on the HIR interpreter and as LLVM IR built with clang.

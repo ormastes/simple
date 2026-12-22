@@ -1,6 +1,12 @@
 # An integer submitted as a pool callable crashes the process
 
-Status: both C pool owners fixed, verification pending; no separate Rust pool (P3). Linux aarch64, 2026-12-22.
+Status: closed (both C pool owners fixed & verified; no separate Rust pool; P3). Linux aarch64, 2026-12-22.
+
+## Closure (2026-12-22, wave3-lane10)
+
+- Landed fix `615aede38cb` guards both C pool owners (`src/runtime/runtime_pool.c` and `src/runtime/runtime_thread.c`; the Rust runtime links `runtime_pool.c`) via `spl_native_callable_shape` in `src/runtime/rt_native_code_probe_private.h`.
+- Verified on `linux_aarch64`: `sh scripts/check/check-rt-pool-characterization.shs` PASS (Lane A 6325/0, Lane B 6316/0; 12641 checks total), `test/01_unit/lib/nogc_sync_mut/concurrent/rejected_spawn_reporting_spec.spl` 3/3 PASS, `test/01_unit/runtime/pool_callable_shape_prevention_spec.spl` 2/2 PASS.
+- Evidence: `doc/08_tracking/evidence/vp_close_wave3_lane10_2026-12-22.md`.
 
 `rt_pool_state_try_submit_i64_v1(pool, 1000003 << 3, 1)` died of a signal.
 `rt_pool_resolve_scalar_callable_v1` read the decoded payload as an `[entry, marker]`

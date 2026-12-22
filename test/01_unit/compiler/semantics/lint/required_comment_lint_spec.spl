@@ -37,17 +37,17 @@ use compiler.core.ast.{
 }
 use compiler.core.ast_expr.{
     expr_pass_todo, expr_pass_do_nothing, expr_pass_dn,
-    expr_ident, expr_string_lit, expr_call, expr_unit,
+    expr_ident, expr_string_lit, expr_call, expr_unit, expr_binary, expr_nil_lit,
     EXPR_PASS_TODO, EXPR_PASS_DO_NOTHING, EXPR_PASS_DN,
     expr_tag, expr_s_val
 }
-use compiler.core.ast_stmt.{stmt_expr_stmt, stmt_match_stmt, stmt_if_chain_stmt}
-use compiler.core.ast.{arm_new_with_binding_and_rationale}
-use compiler.frontend.core.if_chain_nodes.{
-    ARM_CONDITION, ARM_VALUE_BIND, ARM_PATTERN_BIND,
-    flat_if_stmt_chain_new, flat_if_stmt_arm_append,
-    flat_if_stmt_arm_body_append, flat_if_arm_rationale_set
+use compiler.core.ast_stmt.{
+    stmt_expr_stmt, stmt_match_stmt, stmt_block_stmt, stmt_if_val_decl,
+    stmt_if_stmt, stmt_if_stmt_with_single_else
 }
+use compiler.core.ast.{arm_new_with_binding_and_rationale, elif_new}
+use compiler.core.parser_stmts.{synthesized_fallthrough_arm}
+use compiler.core.tokens.{TOK_NEQ}
 use compiler.semantics.lint.required_comment.{
     check_required_comment, RequiredCommentWarning
 }
@@ -59,6 +59,28 @@ use compiler.semantics.lint.required_comment.{
 fn make_fn_single_stmt(name: text, stmt_expr_id: i64) -> i64:
     val s = stmt_expr_stmt(stmt_expr_id, 0)
     decl_fn(name, [], [], 0, [s], 0, [], 0)
+
+# The parser stores an if/elif chain as nested statements, built from the last
+# arm: every later arm is the single else statement of the arm before it.
+fn unit_body() -> [i64]:
+    [stmt_expr_stmt(expr_unit(0), 0)]
+
+fn condition_arm(cond: i64, else_body: [i64]) -> i64:
+    val then_body = unit_body()
+    val elif_idx = elif_new(cond, then_body, else_body)
+    if else_body.len() == 1:
+        return stmt_if_stmt_with_single_else(cond, then_body, elif_idx, else_body[0], 0)
+    stmt_if_stmt(cond, then_body, elif_idx, 0)
+
+fn value_bind_arm(name: text, init: i64, else_body: [i64]) -> i64:
+    val bind = stmt_if_val_decl(name, init, 0)
+    val not_nil = expr_binary(TOK_NEQ, expr_ident(name, 0), expr_nil_lit(0), 0)
+    stmt_block_stmt([bind, condition_arm(not_nil, else_body)], 0)
+
+fn wildcard_bind_arm(init: i64, rationale: text, else_body: [i64]) -> i64:
+    val written = arm_new_with_binding_and_rationale(expr_ident("_", 0), -1, unit_body(), "", rationale)
+    val fallthrough = synthesized_fallthrough_arm(else_body)
+    stmt_match_stmt(init, [written, fallthrough], 0)
 
 fn find_by_code(ws: [RequiredCommentWarning], code: text) -> [RequiredCommentWarning]:
     var result: [RequiredCommentWarning] = []
@@ -358,76 +380,37 @@ describe "required_comment lint — REQC004 wildcard arm detection":
         val reqc004 = find_by_code(ws, "REQC004")
         expect(reqc004.len()).to_equal(0)
 
-    it "checks each pattern wildcard rationale in a mixed flat if chain":
+    it "checks each pattern wildcard rationale in a mixed if chain":
         ast_reset()
-        val chain_id = flat_if_stmt_chain_new(0)
-
-        val condition_arm = flat_if_stmt_arm_append(
-            chain_id, ARM_CONDITION, expr_ident("enabled", 0), -1, 0
+        val explained = wildcard_bind_arm(
+            expr_ident("strong_candidate", 0),
+            "all remaining variants are intentionally handled here", unit_body()
         )
-        flat_if_stmt_arm_body_append(condition_arm, stmt_expr_stmt(expr_unit(0), 0))
+        val weak = wildcard_bind_arm(expr_ident("weak_candidate", 0), "todo", [explained])
+        val value = value_bind_arm("item", expr_ident("candidate", 0), [weak])
+        val chain = condition_arm(expr_ident("enabled", 0), [value])
 
-        val value_arm = flat_if_stmt_arm_append(
-            chain_id, ARM_VALUE_BIND, expr_ident("item", 0), expr_ident("candidate", 0), 0
-        )
-        flat_if_stmt_arm_body_append(value_arm, stmt_expr_stmt(expr_unit(0), 0))
-
-        val weak_wildcard_arm = flat_if_stmt_arm_append(
-            chain_id, ARM_PATTERN_BIND, expr_ident("_", 0), expr_ident("weak_candidate", 0), 0
-        )
-        flat_if_arm_rationale_set(weak_wildcard_arm, "todo")
-        flat_if_stmt_arm_body_append(weak_wildcard_arm, stmt_expr_stmt(expr_unit(0), 0))
-
-        val explained_wildcard_arm = flat_if_stmt_arm_append(
-            chain_id, ARM_PATTERN_BIND, expr_ident("_", 0), expr_ident("strong_candidate", 0), 0
-        )
-        flat_if_arm_rationale_set(
-            explained_wildcard_arm,
-            "all remaining variants are intentionally handled here"
-        )
-        flat_if_stmt_arm_body_append(explained_wildcard_arm, stmt_expr_stmt(expr_unit(0), 0))
-
-        val if_chain_stmt = stmt_if_chain_stmt(chain_id, 0)
-        val d = decl_fn("mixed_if_chain", [], [], 0, [if_chain_stmt], 0, [], 0)
+        val d = decl_fn("mixed_if_chain", [], [], 0, [chain], 0, [], 0)
         val ws = check_required_comment([d])
         val reqc004 = find_by_code(ws, "REQC004")
         expect(reqc004.len()).to_equal(1)
 
-    it "checks each pattern wildcard rationale in a mixed flat if chain":
+    it "does not ask for a rationale on a fallthrough arm the parser added":
         ast_reset()
-        val chain_id = flat_if_stmt_chain_new(0)
-
-        val condition_arm = flat_if_stmt_arm_append(
-            chain_id, ARM_CONDITION, expr_ident("enabled", 0), -1, 0
-        )
-        flat_if_stmt_arm_body_append(condition_arm, stmt_expr_stmt(expr_unit(0), 0))
-
-        val value_arm = flat_if_stmt_arm_append(
-            chain_id, ARM_VALUE_BIND, expr_ident("item", 0), expr_ident("candidate", 0), 0
-        )
-        flat_if_stmt_arm_body_append(value_arm, stmt_expr_stmt(expr_unit(0), 0))
-
-        val weak_wildcard_arm = flat_if_stmt_arm_append(
-            chain_id, ARM_PATTERN_BIND, expr_ident("_", 0), expr_ident("weak_candidate", 0), 0
-        )
-        flat_if_arm_rationale_set(weak_wildcard_arm, "todo")
-        flat_if_stmt_arm_body_append(weak_wildcard_arm, stmt_expr_stmt(expr_unit(0), 0))
-
-        val explained_wildcard_arm = flat_if_stmt_arm_append(
-            chain_id, ARM_PATTERN_BIND, expr_ident("_", 0), expr_ident("strong_candidate", 0), 0
-        )
-        flat_if_arm_rationale_set(
-            explained_wildcard_arm,
-            "all remaining variants are intentionally handled here"
-        )
-        flat_if_stmt_arm_body_append(explained_wildcard_arm, stmt_expr_stmt(expr_unit(0), 0))
-
-        val if_chain_stmt = stmt_if_chain_stmt(chain_id, 0)
-        val d = decl_fn("mixed_if_chain", [], [], 0, [if_chain_stmt], 0, [], 0)
+        val fallthrough = synthesized_fallthrough_arm(unit_body())
+        val match_stmt = stmt_match_stmt(expr_ident("value", 0), [fallthrough], 0)
+        val d = decl_fn("bind_only", [], [], 0, [match_stmt], 0, [], 0)
         val ws = check_required_comment([d])
-        val reqc004 = find_by_code(ws, "REQC004")
-        expect(reqc004.len()).to_equal(1)
+        expect(ws.len()).to_equal(0)
 
+    it "reports a pass_todo without a comment in an else body":
+        ast_reset()
+        val else_body = [stmt_expr_stmt(expr_pass_todo("", 0), 0)]
+        val chain = condition_arm(expr_ident("enabled", 0), else_body)
+        val d = decl_fn("else_todo", [], [], 0, [chain], 0, [], 0)
+        val ws = check_required_comment([d])
+        val reqc001 = find_by_code(ws, "REQC001")
+        expect(reqc001.len()).to_equal(1)
 
 # ============================================================================
 # Self-contained LintConfig stubs for registration tests

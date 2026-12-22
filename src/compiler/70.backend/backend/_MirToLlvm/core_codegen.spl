@@ -1119,6 +1119,46 @@ impl MirTextCodegen for MirToLlvm:
         self.translate_function_with_ir_handle_impl(name, body, span, module_index, ir_handle)
         llvm_emit_trace_record(trace_path, "translate", name, body.blocks.len(), llvm_emit_trace_inst_count(body.blocks), t0)
 
+    me remember_float_slot_temps(blocks: [MirBlock]):
+        """Type the temporaries `ssa_alloca_transform_blocks` adds for float slots.
+
+        That transform renames the definition of a slotted local to a fresh id
+        that is not in `body.locals`. Untyped, its arithmetic was emitted on
+        i64 and lost the fraction. Integers need no entry: i64 arithmetic
+        truncated into the slot gives the same bits. A constant keeps its own
+        type: a float slot is seeded with integer 0, converted at the store."""
+        var float_slots: Dict<i64, text> = {}
+        var constants: Dict<i64, bool> = {}
+        for block in blocks:
+            for inst in block.instructions:
+                match inst.kind:
+                    case Alloc(slot, elem_type):
+                        val elem_ty: text = self.llvm_type_text(elem_type)
+                        if is_float_type(elem_ty):
+                            float_slots[self.local_id_value(slot)] = elem_ty
+                    case Const(dest, _, _):
+                        constants[self.local_id_value(dest)] = true
+                    case _:
+                        ()
+        if float_slots.len() == 0:
+            return
+        for block in blocks:
+            for inst in block.instructions:
+                match inst.kind:
+                    case Store(ptr, value):
+                        val slot_id = self.float_slot_copy_local(ptr)
+                        val temp_id = self.float_slot_copy_local(value)
+                        if temp_id >= 0 and float_slots.contains_key(slot_id) and not constants.contains_key(temp_id):
+                            if not self.local_types.contains_key(temp_id):
+                                self.local_types[temp_id] = float_slots[slot_id]
+                    case _:
+                        ()
+
+    fn float_slot_copy_local(operand: MirOperand) -> i64:
+        match operand.kind:
+            case Copy(local): self.local_id_value(local)
+            case _: -1
+
     me translate_function_with_ir_handle_impl(name: text, body: MirBody, span: Span, module_index: i64, ir_handle: i64):
         """Translate a MIR function with optimization attributes.
 
@@ -1175,6 +1215,7 @@ impl MirTextCodegen for MirToLlvm:
                 case _:
                     ()
             local_i = local_i + 1
+        self.remember_float_slot_temps(body.blocks)
         if bootstrap_debug:
             print "[mir-to-llvm] function:locals {name}"
 
