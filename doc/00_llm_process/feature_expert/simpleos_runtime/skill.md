@@ -18,6 +18,8 @@ Maintain feature-specific process knowledge for SimpleOS and Runtime. Use this s
 - [Runtime source](../../../src/runtime/)
 - [Bare metal architecture](../../04_architecture/bare_metal_integration.md)
 - [SimpleOS todo](../../08_tracking/todo/simpleos_fs_exec_qemu_blockers_2026-04-22.md)
+- [ARM64 FAT32 power-cut matrix](../../../07_guide/platform/simpleos/qemu_system_tests.md#power-cut-matrix):
+  guest `[u32]`/`[u64]` array slots are always tagged; never store raw words from C
 
 ## Update Rule
 
