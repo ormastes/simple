@@ -1405,3 +1405,11 @@ With the renderer's tab stops, a focused switch, checkbox or radio showed two ma
 and the browser's own outline around the whole row. The row now has a transparent outline (still painted under forced
 colours); the ring on the mark is the one focus mark. State check: with page focus emulated, switch, checkbox, radio and
 tab are focused as the keyboard does; each must show the ring and no second outline (12 failures before the rule).
+
+### 17.14 Group items disabled by aria-disabled (2026-12-22, follow-up)
+
+The renderer disables a segment, pill, rail icon, list row, context, palette, menu and submenu item and a radio option
+with `aria-disabled="true"` and writes no class. They are dimmed to 45 % like the `.disabled` class rules and take no
+pointer, so no hover or pressed state can show. An option of a disabled radio group and anything inside a disabled item
+is dimmed once. A disabled menu item keeps its submenu closed. Difference to the class rules: those show the
+`not-allowed` cursor; an item that takes no pointer shows the cursor of what is behind it.
