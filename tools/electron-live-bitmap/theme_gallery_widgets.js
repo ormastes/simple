@@ -70,7 +70,7 @@ function renderTree(root, app) {
     const field = () => ` value="${esc(p("value"))}" placeholder="${esc(p("placeholder"))}" data-target-id="${id}"`;
     switch (p("type")) {
       case "vbox": return box(n, "column", id === "root");
-      case "hbox": return box(n, "row", p("flex") !== "" || id === "main_hbox");
+      case "hbox": return box(n, "row", !["", "none"].includes(p("flex")) || id === "main_hbox");
       case "panel": {
         const title = esc(p("title"));
         return `<div class="widget-panel layout-vbox" id="${id}" style="gap: 12px; min-width: 0; min-height: 0; flex: 1;">${title ? `<div class="panel-title">${title}</div>` : ""}<div class="panel-content">${all(n)}</div></div>`;
