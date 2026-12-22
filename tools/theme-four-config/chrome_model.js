@@ -154,7 +154,7 @@ function chrome(id) {
     content_margin_x_px: 0, content_margin_bottom_px: 0, content_radius_top_px: 0, content_radius_bottom_px: 0, content_fill_rgba: 0, content_padding_px: 0,
     bar: DEFAULT_SURFACE(), bar_left_px: 0, bar_right_px: 0, bar_top_px: 0, bar_height_px: 0, bar_padding_x_px: 0, bar_item_padding_x_px: 0, item_border_px: 0, bar_font_size_px: 0,
     dock: DEFAULT_SURFACE(), dock_bottom_px: 0, dock_padding_x_px: 0, dock_padding_y_px: 0, dock_gap_px: 0, dock_item_px: 0, dock_item_padding_x_px: 0, dock_item_gap_px: 0, dock_item_radius_px: 0,
-    dock_icon_px: 0, dock_font_size_px: 0, dock_active_fill_rgba: 0, dock_dot_px: 0, dock_dot_bottom_px: 0, dock_dot_active_rgba: 0, dock_dot_running_rgba: 0 };
+    dock_icon_px: 0, dock_font_size_px: 0, dock_active_fill_rgba: 0, dock_dot_px: 0, dock_dot_width_px: 0, dock_dot_bottom_px: 0, dock_dot_active_rgba: 0, dock_dot_running_rgba: 0 };
   if (!present) return { id, block, notes };
   const D = sel => declarations(pkg, sel);
   const R = (d, k) => resolve(pkg, d[k]);
@@ -246,7 +246,8 @@ function chrome(id) {
   block.dock_icon_px = num("dock icon size", px(R(D(".wm-taskbar-icon"), "width")));
   block.dock_font_size_px = num("dock font size", px(R(D(".wm-taskbar-label"), "font-size")));
   block.dock_active_fill_rgba = col("dock active fill", R(D(".wm-taskbar-item.active"), "background-color"));
-  { const w = px(R(dotA, "width")), h = px(R(dotA, "height")); block.dock_dot_px = num("dock dot size", h); if (w != null && h != null && w !== h) notes.push(`dock dot is ${w} x ${h} px; the block has one size, the height is used`); }
+  block.dock_dot_px = num("dock dot height", px(R(dotA, "height")));
+  block.dock_dot_width_px = num("dock dot width", px(R(dotA, "width")));
   block.dock_dot_bottom_px = num("dock dot bottom", px(R(dotA, "bottom")));
   block.dock_dot_active_rgba = col("dock dot active colour", R(dotA, "background-color"));
   block.dock_dot_running_rgba = col("dock dot running colour", R(dotR, "background-color"));

@@ -8,15 +8,16 @@ const fam = (name, l, g) => q(name, l, l, g, g);
 
 // ---- colour and material (6.1) ----
 q("--ui-bg", "#060a18", "#eef4fc", "#0b0c10", "#f3f3f5");
-// Liquid dark puts labels on plates; liquid light has a calmer shell and plain labels, so its plate geometry is zero.
-q("--ui-label-plate-padding", "2px 10px", "0px", "0px", "0px");
-q("--ui-text-plate-padding", "4px 12px", "0px", "0px", "0px");
-q("--ui-chip-shell-plain", "var(--ui-label-plate)", "var(--ui-control-background)", "var(--ui-control-background)", "var(--ui-control-background)");
-q("--ui-chip-shell-info", "var(--ui-label-plate)", "var(--ui-chip-info)", "var(--ui-chip-info)", "var(--ui-chip-info)");
-q("--ui-chip-shell-success", "var(--ui-label-plate)", "var(--ui-chip-success)", "var(--ui-chip-success)", "var(--ui-chip-success)");
-q("--ui-chip-shell-warning", "var(--ui-label-plate)", "var(--ui-chip-warning)", "var(--ui-chip-warning)", "var(--ui-chip-warning)");
-q("--ui-chip-shell-error", "var(--ui-label-plate)", "var(--ui-chip-error)", "var(--ui-chip-error)", "var(--ui-chip-error)");
-q("--ui-dim-on-shell", "var(--ui-dim)", "var(--ui-fg)", "var(--ui-dim)", "var(--ui-dim)");
+// Both liquid themes have a shell that carries plain labels, so the plate is transparent and its geometry zero.
+// The plate tokens stay: a theme with a thinner shell can switch them on again.
+q("--ui-label-plate-padding", "0px", "0px", "0px", "0px");
+q("--ui-text-plate-padding", "0px", "0px", "0px", "0px");
+q("--ui-chip-shell-plain", "var(--ui-control-background)", "var(--ui-control-background)", "var(--ui-control-background)", "var(--ui-control-background)");
+q("--ui-chip-shell-info", "var(--ui-chip-info)", "var(--ui-chip-info)", "var(--ui-chip-info)", "var(--ui-chip-info)");
+q("--ui-chip-shell-success", "var(--ui-chip-success)", "var(--ui-chip-success)", "var(--ui-chip-success)", "var(--ui-chip-success)");
+q("--ui-chip-shell-warning", "var(--ui-chip-warning)", "var(--ui-chip-warning)", "var(--ui-chip-warning)", "var(--ui-chip-warning)");
+q("--ui-chip-shell-error", "var(--ui-chip-error)", "var(--ui-chip-error)", "var(--ui-chip-error)", "var(--ui-chip-error)");
+q("--ui-dim-on-shell", "var(--ui-fg)", "var(--ui-fg)", "var(--ui-dim)", "var(--ui-dim)");
 q("--ui-color-scheme", "dark", "light", "dark", "light");
 q("--ui-fg", "#f3f7ff", "#0a1428", "#eeeef1", "#111318");
 q("--ui-dim", "#c6d0e2", "#2b3850", "#c2c6cf", "#353a46");
@@ -44,8 +45,8 @@ q("--ui-chip-success", "rgba(75,227,164,0.16)", "rgba(0,90,58,0.16)", "rgba(79,2
 q("--ui-chip-warning", "rgba(255,200,97,0.16)", "rgba(112,61,0,0.16)", "rgba(245,192,99,0.16)", "rgba(120,68,0,0.16)");
 q("--ui-chip-error", "rgba(255,185,185,0.16)", "rgba(156,15,26,0.16)", "rgba(255,138,138,0.16)", "rgba(161,22,29,0.16)");
 q("--app-bg", "#0f1629", "#edf3fb", "#16181d", "#e8eaf0");
-q("--app-surface", "rgba(12,18,36,0.45)", "rgba(244,249,255,0.58)", "rgba(30,33,41,0.84)", "rgba(232,234,240,0.72)");
-q("--glass-surface", "rgba(12,18,36,0.45)", "rgba(244,249,255,0.58)", "rgba(30,33,41,0.84)", "rgba(232,234,240,0.72)");
+q("--app-surface", "rgba(12,18,36,0.70)", "rgba(244,249,255,0.58)", "rgba(30,33,41,0.84)", "rgba(232,234,240,0.72)");
+q("--glass-surface", "rgba(12,18,36,0.70)", "rgba(244,249,255,0.58)", "rgba(30,33,41,0.84)", "rgba(232,234,240,0.72)");
 q("--app-content-well", "rgba(4,8,18,0.60)", "rgba(255,255,255,0.70)", "rgba(8,9,12,0.42)", "rgba(255,255,255,0.50)");
 q("--app-content-well-secondary", "rgba(4,8,18,0.52)", "rgba(255,255,255,0.50)", "rgba(8,9,12,0.21)", "rgba(255,255,255,0.25)");
 q("--app-surface-elevated", "rgba(10,15,30,0.82)", "rgba(248,251,255,0.78)", "rgba(34,37,46,0.92)", "rgba(252,252,253,0.86)");
@@ -53,9 +54,8 @@ q("--app-surface-hover", "rgba(255,255,255,0.07)", "rgba(255,255,255,0.80)", "rg
 // Hover of an unselected tab, segment or pill: a neutral tint, clearly seen on the tray and unlike the accent fill of the selected one.
 q("--ui-tab-hover", "rgba(255,255,255,0.14)", "rgba(10,20,40,0.10)", "rgba(255,255,255,0.18)", "rgba(17,19,24,0.11)");
 // A pressed tab, segment or pill: clearly stronger than its hover tint.
-// Focus of a field: one accent ring (the border plus one pixel outside). Liquid dark stands on a thin shell that a bright
-// desktop can make light, so its ring has a dark edge outside; the others reach 3:1 against every surface without it.
-q("--ui-field-focus-shadow", "0 0 0 1px var(--ui-focus-ring), 0 0 0 3px var(--ui-focus-gap)", "0 0 0 1px var(--ui-focus-ring)", "0 0 0 1px var(--ui-focus-ring)", "0 0 0 1px var(--ui-focus-ring)");
+// Focus of a field: one accent ring (the border plus one pixel outside). It reaches 3:1 against every surface in all four.
+q("--ui-field-focus-shadow", "0 0 0 1px var(--ui-focus-ring)", "0 0 0 1px var(--ui-focus-ring)", "0 0 0 1px var(--ui-focus-ring)", "0 0 0 1px var(--ui-focus-ring)");
 q("--ui-tab-pressed", "rgba(0,0,0,0.30)", "rgba(10,20,40,0.22)", "rgba(0,0,0,0.34)", "rgba(17,19,24,0.24)");
 q("--ui-row-hover", "rgba(255,255,255,0.07)", "rgba(8,88,200,0.08)", "rgba(255,255,255,0.12)", "rgba(17,19,24,0.08)");
 q("--ui-state-pressed", "rgba(0,0,0,0.18)", "rgba(10,20,40,0.10)", "rgba(0,0,0,0.20)", "rgba(17,19,24,0.08)");
@@ -379,7 +379,7 @@ for (const [k, body] of Object.entries(GLYPH)) q("--ui-glyph-" + k, ...FG.map(c 
 
 // The Electron bridge styles MDI window titles with --ui-font-label.
 all("--ui-font-label", "var(--font-main)");
-q("--ui-label-plate", "rgba(4,8,18,0.56)", "rgba(0,0,0,0)", "rgba(0,0,0,0)", "rgba(0,0,0,0)");
+q("--ui-label-plate", "rgba(0,0,0,0)", "rgba(0,0,0,0)", "rgba(0,0,0,0)", "rgba(0,0,0,0)");
 q("--ui-control-selected-background", "rgba(27,55,76,0.57)", "rgba(177,208,248,0.52)", "var(--ui-accent-dim)", "var(--ui-accent-dim)");
 q("--ui-control-pressed-background", "rgba(3,7,15,0.59)", "rgba(195,197,202,0.41)", "var(--ui-state-pressed)", "var(--ui-state-pressed)");
 module.exports = { T, THEMES: ["liquid_dark", "liquid_light", "glass_dark", "glass_light"] };

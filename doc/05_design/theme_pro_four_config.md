@@ -1453,7 +1453,7 @@ themes, so they keep the base weight until that is decided.
 ### 17.17 Desktop chrome block in the snapshots (2026-12-23)
 
 Design of the reader: `doc/05_design/ui/wm_chrome_from_theme_snapshot.md` (SimpleOS lane). `ThemeRenderSnapshot.chrome`
-(`ThemeDesktopChrome`, 52 fields) carries wallpaper layers, the focused and idle window surface, title strip, window
+(`ThemeDesktopChrome`, 51 fields) carries wallpaper layers, the focused and idle window surface, title strip, window
 buttons, content well, top bar and dock. It is outside `material`; `material_sha256`, `source_manifest_sha256` and the
 composed CSS do not change.
 
@@ -1465,7 +1465,7 @@ composed CSS do not change.
   fingerprint written into the served CSS.
 - **Code:** resolver `_desktop_chrome_from_css` in `theme_package.spl`; print code in `theme_sync.spl`; reference
   `tools/theme-four-config/chrome_model.js`; check and stand-in writer `snapshot_chrome.js`, also run by
-  `verify_snapshots.js` (all 52 fields of the four, and no trace of the block in the other five files).
+  `verify_snapshots.js` (all 51 fields of the four, and no trace of the block in the other five files).
 - **Wire:** `theme_render_snapshot_wire_v2_*`: the version 1 fields, then `semantic.*` and `chrome.*`. Version 1 is
   unchanged; it never carried the semantic colours.
 
@@ -1474,10 +1474,35 @@ What the block cannot say (listed by `node tools/theme-four-config/snapshot_chro
 | Theme | Not in the block |
 |---|---|
 | liquid dark, liquid light | the sheen of a window (a gradient image on `.wm-window`); the highlight of the window buttons (a gradient image) |
-| glass dark, glass light | the dock dot is 12 x 2 px, the block has one size (the height, 2) |
 | all four | glint and caustic lines (pseudo-elements); hover, pressed and focus states; the label plate under a title |
 | liquid, focused window | Chromium draws a 1 px separator under the title strip in the colour `--ui-titlebar-focus-border`, through a rule of the structural sheet that is more specific than the package rule. The package rule says transparent, and the block carries 0. |
 
 Chromium check of the scene (computed styles of the focused window, bar and dock in liquid light and glass dark):
 radius, rim, fill, blur, shadows, title height and padding, button size and gap, bar and dock rect all equal the block.
 Bar and dock are `border-box`: the bar is 40 / 36 px high, the dock 56 / 54 px (item 44, padding, 1 px border).
+### 17.18 Liquid dark: a calmer shell with plain labels (2026-12-23, follow-up)
+
+In the comparison picture every label of liquid dark sat on its own small dark plate, which looked patchy. Liquid dark
+now does what liquid light does: a denser, evenly tinted shell that carries plain text.
+
+| Token (liquid dark only) | Before | Now |
+|---|---|---|
+| `--app-surface` | `rgba(12,18,36,0.45)` | `rgba(12,18,36,0.70)` |
+| `--ui-label-plate`, plate paddings | `rgba(4,8,18,0.56)`, `2px 10px`, `4px 12px` | transparent, `0px` |
+| `--ui-dim-on-shell` | `--ui-dim` | `--ui-fg` (secondary text on the shell is 3.9:1 in `--ui-dim` over a white desktop) |
+| `--ui-chip-shell-*` | the plate | the status tints |
+| `--ui-field-focus-shadow` | ring plus a dark edge outside | the ring alone: it is 3:1 or more against the denser shell |
+
+Only `config/themes/liquid_dark/base.css` changes. The family widget file is shared with liquid light, so the other
+choice of the request, one continuous reading surface behind the content column, would have needed a rule in that file
+and changed liquid light's CSS. The shell now passes 30 % of the desktop (it was 55 %); rim, glint, caustic and the
+wells inside keep the liquid character.
+
+Contrast, every text run of the scene, the two comparison pages and the three gallery pages framed in a window:
+over a white desktop lowest 4.97, over black 7.05, on the theme's wallpaper 7.05; nothing under 4.5.
+
+Composed CSS of liquid light, glass dark and glass light: byte-identical (sha256 before and after), and so are their
+served CSS files and gallery pages. For that reason `config/themes/raw/liquid_glass/DESIGN.md`, the design note that
+both liquid themes name as their source, is NOT regenerated here: it is part of both manifests, and its change would
+alter the fingerprint in liquid light's served CSS. `gen_design.js --check` reports that one file until the note is
+regenerated after the comparison.
