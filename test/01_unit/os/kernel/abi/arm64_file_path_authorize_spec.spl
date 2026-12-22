@@ -11,9 +11,11 @@ use os.kernel.abi.syscall_shim_state.{g_shim_scheduler, g_shim_ipc}
 use os.kernel.boot.mmio.{mmio_reset_for_test, mmio_read8, mmio_write8, mmio_write64}
 use os.kernel.ipc.ipc.{IpcManager}
 use os.kernel.ipc.syscall_file.{cwd_set}
+use os.kernel.loader.arm64_fs_exec_spawn.{arm64_shim_bind_child_v1}
 use os.kernel.memory.vmm_core.{vmm_publish_kernel_pml4}
 use os.kernel.scheduler.scheduler.{Scheduler}
 use os.kernel.types.capability_types.{CapabilityKind, CapabilitySet, CapabilityToken}
+use os.kernel.types.task_types.{TaskId, TaskPriority}
 
 val _OPEN: u64 = 30
 val _UNLINK: u64 = 39
@@ -27,21 +29,27 @@ fn _token(kind: CapabilityKind, id: u64) -> CapabilityToken:
     CapabilityToken(kind: kind, generation: id, owner: 0u64, token_id: id,
         parent_token_id: 0u64, depth: 0)
 
-fn _launch(kinds: [CapabilityKind]):
-    """Bind a program holding exactly these grants, with one mapped user page."""
+fn _map_user_page():
     mmio_reset_for_test()
     mmio_write64(0x120000, 0x121007)
     mmio_write64(0x121000, 0x122007)
     mmio_write64(0x122000, 0x123007)
     mmio_write64(0x123038, 0x124007)
     vmm_publish_kernel_pml4(0x120000, 0)
+
+fn _grants(kinds: [CapabilityKind]) -> CapabilitySet:
     var tokens: [CapabilityToken] = []
     for kind in kinds:
         tokens.push(_token(kind, tokens.len() as u64 + 1u64))
+    CapabilitySet(caps: tokens, is_pledged: true)
+
+fn _launch(kinds: [CapabilityKind]):
+    """Bind a program holding exactly these grants, with one mapped user page."""
+    _map_user_page()
     g_shim_scheduler = Scheduler.new_bootstrap()
     var ipc = IpcManager.new()
     ipc.cap_manager.init_task(g_shim_scheduler.get_current(),
-        CapabilitySet(caps: tokens, is_pledged: true))
+        _grants(kinds))
     g_shim_ipc = ipc
 
 fn _drop_record():
@@ -50,13 +58,13 @@ fn _drop_record():
 fn _ask(operation: u64, path: text, flags: u64, cap: u64) -> i64:
     var word: u64 = 0
     var i: u64 = 0
-    while i < path.len() as u64:
+    while i < path.byte_len() as u64:
         word = word | ((path.byte_at(i as i64) as u64) << ((i % 8) * 8))
-        if i % 8 == 7 or i + 1 == path.len() as u64:
+        if i % 8 == 7 or i + 1 == path.byte_len() as u64:
             mmio_write64(_DATA + i - (i % 8), word)
             word = 0
         i = i + 1
-    spl_shim_file_path_authorize(operation, _USER, path.len() as u64, flags, _OUT, cap)
+    spl_shim_file_path_authorize(operation, _USER, path.byte_len() as u64, flags, _OUT, cap)
 
 fn _answer(length: i64) -> text:
     var out = ""
@@ -112,3 +120,26 @@ describe "ARM64 file path gate":
         expect(_ask(_OPEN, "/srv/data/x", 0, 127)).to_equal(-1)
         expect(_ask(31, "/tmp/a", 0, 127)).to_equal(-22)
         expect(_ask(_OPEN, "/tmp/a", 0, 5)).to_equal(-36)
+
+    it "returns every byte of a name with multi-byte characters":
+        step("A cut-off name would open, delete or rename a different file")
+        _launch([CapabilityKind.FileWrite(path_prefix: "/tmp")])
+        expect(_ask(_UNLINK, "/tmp/xéé", 0, 127)).to_equal(10)
+        expect(mmio_read8(_OUT + 8).to_i64()).to_equal(195)
+        expect(mmio_read8(_OUT + 9).to_i64()).to_equal(169)
+        expect(_ask(_UNLINK, "/tmp/xéé", 0, 9)).to_equal(-36)
+
+    it "gives a launched child its own grants and no others":
+        step("Adoption leaves a task ready; the launcher must make it current")
+        _map_user_page()
+        var sched = Scheduler.new_bootstrap()
+        val outer = sched.get_current()
+        val child = sched.create_task(0x1000, TaskPriority.Normal,
+            _grants([CapabilityKind.FileRead(path_prefix: "/hello.spl")]))
+        expect(sched.get_current()).to_equal(outer)
+        expect(arm64_shim_bind_child_v1(sched, child)).to_equal(true)
+        expect(g_shim_scheduler.get_current()).to_equal(child)
+        expect(_ask(_OPEN, "/hello.spl", 0, 127)).to_equal(10)
+        expect(_ask(_OPEN, "/SYS/SRVDB.KEY", 0, 127)).to_equal(-1)
+        expect(_ask(_UNLINK, "/hello.spl", 0, 127)).to_equal(-1)
+        expect(arm64_shim_bind_child_v1(sched, TaskId(id: 999u64))).to_equal(false)
