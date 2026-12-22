@@ -10,20 +10,20 @@ const path = require("path");
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "capture_state_"));
 const LINE = "event proof acted: yes";
 
-function capture(name, body, eventProof) {
+function capture(name, body, eventProof, seek = "") {
   const html = path.join(dir, name + ".html");
   const output = path.join(dir, name + ".json");
   const proof = path.join(dir, name + ".proof.json");
   fs.writeFileSync(html, "<!doctype html><body style='margin:0;background:#fff'>" + body);
   const env = { ...process.env, ELECTRON_CAPTURE_HTML: html, ELECTRON_CAPTURE_WIDTH: "240", ELECTRON_CAPTURE_HEIGHT: "80",
-    ELECTRON_CAPTURE_OUTPUT: output, ELECTRON_CAPTURE_PROOF_PATH: proof, ELECTRON_CAPTURE_SETTLE_MS: "300", ELECTRON_CAPTURE_EVENT_PROOF: eventProof };
+    ELECTRON_CAPTURE_OUTPUT: output, ELECTRON_CAPTURE_PROOF_PATH: proof, ELECTRON_CAPTURE_SETTLE_MS: "300", ELECTRON_CAPTURE_EVENT_PROOF: eventProof, ELECTRON_CAPTURE_SEEK_MS: seek };
   delete env.ELECTRON_RUN_AS_NODE;
   const r = spawnSync(process.env.ELECTRON_BIN, ["--disable-gpu", path.join(__dirname, "capture_html_argb.js")], { env, encoding: "utf8", timeout: 60000 });
   assert.strictEqual(r.status, 0, `${name}: ${r.error || r.stderr}`);
   const facts = JSON.parse(fs.readFileSync(proof, "utf8"));
   const picture = JSON.parse(fs.readFileSync(output, "utf8"));
   assert.strictEqual(picture["event proof acted"], facts["event proof acted"]);
-  return { acted: facts["event proof acted"], unchanged: facts.page_state_unchanged, said: r.stdout.includes(LINE), pixels: picture.pixels };
+  return { acted: facts["event proof acted"], unchanged: facts.page_state_unchanged, said: r.stdout.includes(LINE), at: t => JSON.parse(fs.readFileSync(path.join(dir, `${name}_t${t}.json`), "utf8")).pixels, pixels: picture.pixels };
 }
 
 try {
@@ -35,6 +35,16 @@ try {
   assert.notDeepStrictEqual(on.pixels, off.pixels); // the picture itself was wrong
   const noButton = capture("no_button", "<input value='abc'>", "");
   assert.deepStrictEqual([noButton.acted, noButton.unchanged, noButton.said], ["no", true, false]);
+  // At rest an animated page must equal the same page without the animation. (In the
+  // middle of a scale Chromium's raster depends on the seek history, so no such check.)
+  const panel = anim => `<style>@keyframes in { 0% { transform: translateY(10px) scale(0.985) } 100% { transform: none } }
+    div { ${anim}; will-change: transform; margin: 10px; border: 1px solid #456; border-radius: 9px; font: 14px sans-serif }</style><div>Panels render with text</div>`;
+  const rest = capture("rest", panel("animation: in 420ms both"), "0", "0,1000");
+  const still = capture("still", panel("animation: none"), "0", "1000");
+  const atRest = rest.at(1000);
+  const apart = still.at(1000).filter((v, i) => v !== atRest[i]).length;
+  assert.strictEqual(apart, 0);
+  assert.notDeepStrictEqual(rest.at(0), still.at(1000));
   console.log("capture_page_state_check: PASS");
 } finally {
   fs.rmSync(dir, { recursive: true, force: true });

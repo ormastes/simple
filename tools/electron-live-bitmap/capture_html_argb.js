@@ -758,9 +758,10 @@ function suffixedPath(file, suffix) {
   return file.slice(0, file.length - ext.length) + suffix + ext;
 }
 
-// What an input event would change: the focused element and every field value.
+// What an input event or an added style rule would change.
 function pageState(win) {
   return win.webContents.executeJavaScript(`JSON.stringify({
+    caret: getComputedStyle(document.body).caretColor,
     active: [...document.querySelectorAll("*")].indexOf(document.activeElement),
     fields: [...document.querySelectorAll("input, textarea, select, [contenteditable]")]
       .map(e => [String(e.value ?? e.textContent), Boolean(e.checked)]),
@@ -902,7 +903,12 @@ async function main() {
   const stateBefore = await pageState(win);
   const eventProof = runEventProof ? await collectEventProof(win) : { status: "skipped", reason: "disabled" };
   if (!runEventProof) {
-    await win.webContents.insertCSS("*{caret-color:transparent !important}");
+    // Only the focused field: a rule for every element makes Chromium raster a
+    // paused, scaled layer differently.
+    await win.webContents.executeJavaScript(`(() => {
+      const e = document.activeElement;
+      if (e && e.matches("input, textarea, [contenteditable]")) e.style.caretColor = "transparent";
+    })()`);
     await win.webContents.executeJavaScript("document.fonts.ready.then(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(true)))))");
   }
   const eventProofActed = Boolean(eventProof.button_found && eventProof.input_found);

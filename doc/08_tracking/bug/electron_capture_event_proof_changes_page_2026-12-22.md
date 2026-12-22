@@ -32,6 +32,19 @@ the step did not act on them.
 `capture_page_state_check.js` captures a page with one button and one field with the step off (state
 unchanged, no line) and on (state changed, line printed, different pixels), and a page without a button.
 
+## Second fault, in the first fix
+
+8815b4f02b3fb hid the caret with a style rule for every element. That made Chromium raster a paused,
+scaled panel differently: 72575 pixels, up to 106 levels, at 0 ms on glass_dark__data. The caret is
+now hidden on the focused field only, and `page_state_unchanged` also covers the caret colour.
+
+## Limit
+
+In the middle of a scale animation there is no single Chromium picture: the raster of the scaled layer
+depends on earlier frames (up to 37 levels between two pages with the same values). At rest
+(1000 ms), three of four theme pages equal the same page without the animation; the fourth
+(liquid_light__data) differs by 1 level in 6159 of 1296000 pixels.
+
 ## Open
 
 Pictures made earlier for a page with a button and a field are not usable as a reference. The other
