@@ -461,6 +461,29 @@ static void clear_case(void)
     want("cleared slots", (uint64_t)rt_len(next), 0);
 }
 
+/* Paint code builds CSS and Draw IR from "{number}". A float used to print as
+ * its raw bits. An immediate float lost its low 3 bits, so the text is the
+ * shortest decimal that boxes to the same word: 0.1, not 0.09999999999999998. */
+static void float_text_case(void)
+{
+    static const struct { double value; const char *expected; } cases[] = {
+        {20.75, "20.75"}, {0.1, "0.1"}, {-0.35, "-0.35"}, {1.0, "1.0"}, {0.0, "0.0"},
+        {-3.0, "-3.0"}, {1.0 / 3.0, "0.3333333333333333"}, {0.0625, "0.0625"}, {3840.5, "3840.5"},
+        {1234567.891, "1234567.891"}, {0.0001, "0.0001"}, {9007199254740992.0, "9007199254740992.0"},
+        {1e20, "100000000000000000000.0"}, {__builtin_inf(), "inf"}, {-__builtin_inf(), "-inf"},
+    };
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        RV got = rt_value_to_string(boxed(cases[i].value));
+        want(cases[i].expected, (uint64_t)rt_native_eq(got, text(cases[i].expected)) & 0xFF, 1);
+    }
+    /* reads back as the same number */
+    for (int i = 1; i < 2000; i++) {
+        RV v = boxed((double)i * 0.37 - 311.0);
+        RV back = rt_string_to_float(rt_value_to_string(v));
+        if ((uint64_t)boxed(rt_value_as_float(back)) != (uint64_t)v) { want("float text round trip", (uint64_t)i, 0); return; }
+    }
+}
+
 static void trap_case(void)
 {
     want("type traps are defined", rt_typed_words_byte_write_trap && rt_typed_f64_store_type_trap
@@ -596,6 +619,8 @@ __attribute__((used)) static void probe_main(void)
     rc |= report("simpleos_x86_64_array_free");
     value_case();
     rc |= report("simpleos_x86_64_value_conversions");
+    float_text_case();
+    rc |= report("simpleos_x86_64_float_text");
     any_case();
     rc |= report("simpleos_x86_64_any_values");
     clear_case();

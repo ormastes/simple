@@ -1498,6 +1498,58 @@ int64_t rt_string_free(RuntimeValue value)
     return 0;
 }
 
+/* Decimal text of an immediate float, as hosted `to_string` writes it: no
+ * exponent, ".0" on a whole number. Boxing drops the low 3 mantissa bits, so
+ * the shortest decimal that boxes to the same word is the number meant. A box
+ * stands for eight neighbours; rounding from their middle finds it. */
+static RuntimeValue _float_to_string(RuntimeValue val)
+{
+    uint64_t bits = (uint64_t)val & ~(uint64_t)TAG_MASK;
+    int neg = (int)(bits >> 63);
+    bits &= ~(1ULL << 63);
+    double a;
+    __builtin_memcpy(&a, &bits, 8);
+    if (a != a) return rt_string_from_cstr("NaN");
+    if (bits >= 0x7FF0000000000000ULL) return rt_string_from_cstr(neg ? "-inf" : "inf");
+
+    uint64_t n = 0;
+    int decimals = 0, zeros = 0;
+    double scale = 1.0;
+    if (a >= 9007199254740992.0) {
+        while (a >= 1e19) { a /= 10.0; zeros++; }
+        n = (uint64_t)a;
+    } else if ((double)(uint64_t)a == a) {
+        n = (uint64_t)a;
+    } else {
+        double middle;
+        uint64_t middle_bits = bits | 4;
+        __builtin_memcpy(&middle, &middle_bits, 8);
+        for (int d = 0; d <= 17; d++, scale *= 10.0) {
+            double scaled = middle * scale + 0.5;
+            if (scaled >= 9007199254740992.0) break;
+            n = (uint64_t)scaled;
+            decimals = d;
+            double back = (double)n / scale;
+            uint64_t back_bits;
+            __builtin_memcpy(&back_bits, &back, 8);
+            if ((back_bits & ~(uint64_t)TAG_MASK) == bits) break;
+        }
+    }
+    char buf[384]; /* the largest double has 309 digits */
+    int pos = (int)sizeof(buf);
+    buf[--pos] = '\0';
+    if (decimals == 0) { buf[--pos] = '0'; buf[--pos] = '.'; }
+    while (zeros-- > 0) buf[--pos] = '0';
+    int written = 0;
+    do {
+        buf[--pos] = (char)('0' + n % 10);
+        n /= 10;
+        if (++written == decimals) buf[--pos] = '.';
+    } while (n > 0 || written <= decimals);
+    if (neg) buf[--pos] = '-';
+    return rt_string_from_cstr(buf + pos);
+}
+
 RuntimeValue rt_value_to_string(RuntimeValue val)
 {
     /* 1. Tagged integer (BoxInt: low 3 bits = 0, TAG_INT) */
@@ -1518,6 +1570,7 @@ RuntimeValue rt_value_to_string(RuntimeValue val)
     }
     /* 3. nil (0x3) */
     if (val == NIL_VALUE) return rt_string_from_cstr("nil");
+    if (IS_FLOAT(val)) return _float_to_string(val);
     /* 4. Everything else: treat as raw integer (cross-module return without BoxInt) */
     return _int_to_string((int64_t)val);
 }
