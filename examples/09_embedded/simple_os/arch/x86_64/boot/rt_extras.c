@@ -1462,7 +1462,9 @@ RuntimeValue rt_slice(RuntimeValue collection, RuntimeValue start, RuntimeValue 
     RuntimeArray *a = _decode_arr(collection);
     if (a) {
         int64_t len = (int64_t)a->len;
-        if (s < 0) s = 0;
+        /* negative indices count from the end, as in the hosted runtime */
+        if (s < 0) s = s + len < 0 ? 0 : s + len;
+        if (e < 0) e += len;
         if (e > len) e = len;
         if (stride != 1) {
             if (stride > 0 && s >= e) return rt_array_new(ENCODE_INT(0));

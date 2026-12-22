@@ -24,6 +24,7 @@ extern RV rt_len(RV coll);
 extern RV rt_gui_set_fb(RV addr, RV width);
 extern RV rt_gui_fill4(RV xy, RV wh, RV color, RV unused);
 extern RV rt_index_of(RV coll, RV needle);
+extern int64_t rt_slice_text_bytes(int64_t v, int64_t start, int64_t end, int64_t step);
 extern RV rt_array_new(RV capacity);
 extern signed char rt_array_push(RV arr, RV value);
 extern void rt_array_free(RV arr) __attribute__((weak));
@@ -491,6 +492,22 @@ static void float_text_case(void)
     }
 }
 
+/* Native code sends `x.slice(a, b)` here for text and for arrays. */
+static void slice_case(void)
+{
+    RV a = rt_array_new(4 << 3);
+    for (int i = 0; i < 4; i++) rt_array_push(a, (RV)((10 + i) << 3));
+    RV s = (RV)rt_slice_text_bytes((int64_t)a, 1, 3, 1);
+    want("array slice length", (uint64_t)rt_len(s) , 2);
+    want("array slice first", (uint64_t)rt_index_get(s, 0), 11 << 3);
+    want("array slice last", (uint64_t)rt_index_get(s, 1 << 3), 12 << 3);
+    want("array slice is a copy", s != a, 1);
+    want("array slice past the end", (uint64_t)rt_len((RV)rt_slice_text_bytes((int64_t)a, 2, 99, 1)), 2);
+    want("array slice from the end", (uint64_t)rt_index_get((RV)rt_slice_text_bytes((int64_t)a, -1, 4, 1), 0), 13 << 3);
+    want("empty array slice", (uint64_t)rt_len((RV)rt_slice_text_bytes((int64_t)a, 3, 1, 1)), 0);
+    want("text slice", (uint64_t)rt_native_eq((RV)rt_slice_text_bytes((int64_t)text("window"), 1, 4, 1), text("ind")) & 0xFF, 1);
+}
+
 static void trap_case(void)
 {
     want("type traps are defined", rt_typed_words_byte_write_trap && rt_typed_f64_store_type_trap
@@ -628,6 +645,8 @@ __attribute__((used)) static void probe_main(void)
     rc |= report("simpleos_x86_64_value_conversions");
     float_text_case();
     rc |= report("simpleos_x86_64_float_text");
+    slice_case();
+    rc |= report("simpleos_x86_64_slice");
     any_case();
     rc |= report("simpleos_x86_64_any_values");
     clear_case();

@@ -1310,10 +1310,14 @@ RuntimeValue rt_string_slice(RuntimeValue str, RuntimeValue start, RuntimeValue 
 /* `.substring(a, b)` / `.slice(a, b)` on text (raw byte indices). Without it
  * the link resolved to a weak return-0 stub, so every substring was nil and
  * FAT32 _split_path yielded no components (every open: "path resolution
- * failed"). step ignored, as on arm64. */
+ * failed"). step ignored, as on arm64.
+ * Native code sends `array.slice(a, b)` here as well; the hosted runtime also
+ * hands arrays to rt_slice. */
+extern RuntimeValue rt_slice(RuntimeValue collection, RuntimeValue start, RuntimeValue end, RuntimeValue step);
 int64_t rt_slice_text_bytes(int64_t value, int64_t start, int64_t end, int64_t step)
 {
-    (void)step;
+    if (IS_HEAP(value) && ((HeapHeader *)DECODE_PTR(value))->type == HEAP_ARRAY)
+        return (int64_t)rt_slice((RuntimeValue)value, (RuntimeValue)start, (RuntimeValue)end, (RuntimeValue)step);
     return (int64_t)rt_string_slice((RuntimeValue)value, (RuntimeValue)start, (RuntimeValue)end);
 }
 

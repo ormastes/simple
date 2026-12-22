@@ -18,6 +18,11 @@ that returns 0. Nothing is reported, and the paint path then uses a wrong value.
 | `rt_value_int`, `rt_value_as_int` and relatives | lost the top bits or the sign of wide numbers |
 | `rt_value_to_string` | an f64 printed as its raw bits: `"{20.75}"` gave `4626533823448875010` |
 | `rt_to_int_dynamic`, `rt_native_eq` and others | took a small raw integer that ends in binary 001 for a pointer and read low memory |
+| `rt_slice_text_bytes` | native code sends `array.slice(a, b)` here too; every array slice came back broken |
+
+The slice fault also hid in the material check. The visible part of the material
+list is cut with `slice`, so its SHA-256 was that of empty text (`e3b0c442...`)
+for every window, and the check accepted it.
 
 129 functions in the desktop kernel both box a float and build text, among them
 the gradient, SVG shape and computed style code. The low-memory read stayed
