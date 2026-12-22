@@ -47,7 +47,7 @@ raw integer values.
 | NFR-001 | Explicit static-off and no-MC/DC control have equal `.text`; off has zero hot allocations; inspect lowered off artifact for absent probe symbols/calls. | |
 | NFR-002 | Static-on p50 and RSS deltas <=5%; full-minus-empty allocations = 0; saturation counters valid. | |
 | NFR-003 | Dormant p50/RSS <=1% and zero allocation; enabled p50 <=10%, RSS <=5%, zero hot allocation. | |
-| NFR-004 | 1 MiB owner/64 MiB global default receipt plus bounded 8 KiB saturation lane with explicit counters. | |
+| NFR-004 | 1 MiB owner/64 MiB global default receipt plus bounded one-record (7,424-byte) saturation lane with explicit counters. | |
 | NFR-005 | Analyzer scaling rows at doubled E and C confirm expected O(E*C); peak auxiliary RSS remains bounded. | |
 | NFR-006 | rt(hal) receipt shows bounded workers/queue/timeout/output, deterministic order, and exactly-once effect evidence. | |
 | NFR-007 | Completed hot-path review below, with no unresolved regression. | |
