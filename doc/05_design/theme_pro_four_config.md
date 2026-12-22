@@ -1413,3 +1413,16 @@ with `aria-disabled="true"` and writes no class. They are dimmed to 45 % like th
 pointer, so no hover or pressed state can show. An option of a disabled radio group and anything inside a disabled item
 is dimmed once. A disabled menu item keeps its submenu closed. Difference to the class rules: those show the
 `not-allowed` cursor; an item that takes no pointer shows the cursor of what is behind it.
+
+### 17.15 After the state pass on the merge with the keyboard markup (2026-12-23, follow-up)
+
+| Item | Before | Now |
+|---|---|---|
+| Disabled controls | each kind had its own rule; a disabled checkbox and switch still reacted to the pointer | one rule for every control marked by `.disabled`, `[disabled]` or `aria-disabled="true"`: no pointer, 45 % once. No hover or pressed state can show. |
+| Pressed tab, segment, pill | `--ui-state-pressed`, which equalled the new hover tint in the light themes | `--ui-tab-pressed`: `rgba(0,0,0,0.30)`, `rgba(10,20,40,0.22)`, `rgba(0,0,0,0.34)`, `rgba(17,19,24,0.24)` |
+| Focused field | accent border, a gap line and a second accent ring | one ring: the border in the ring colour and one more pixel of it outside (`--ui-field-focus-shadow`). In liquid dark the ring has a dark edge outside, because a bright desktop can make the thin shell light and the ring would fall to 2:1 against it. |
+
+State check rows, all failing before: a disabled checkbox, switch, button, field, segment and row do not change under a
+real pointer (moved on, then pressed); a pressed tab and segment differ from the hovered one by at least 45; a focused
+field has exactly one accent line. Contrast table and spec: label of a pressed tab; the field ring against its fill, the
+well and the shell.
