@@ -14,6 +14,7 @@ use std.nogc_sync_mut.sffi.host_heap.{heap_release_sole_u32_array}
 use std.common.ui.glass_blur_limits.{glass_blur_realized_px}
 use std.gc_async_mut.gpu.engine2d.gradient_tiles.{rounded_rect_coverage256}
 use std.gc_async_mut.gpu.engine2d.helpers.blur_kernel.{engine2d_glass_blur_region}
+use std.gc_async_mut.gpu.engine2d.helpers.glass_tail_slots.{engine2d_glass_tail_slots}
 use std.common.render_scene.executor.{effect_engine_override_code, effect_engine_override_blend_pixel, effect_engine_override_lerp_channel}
 
 # Pixels of one glass rectangle. The CPU twin holds one u32 plane of the
@@ -299,6 +300,16 @@ fn _glass_tint_over(backdrop: u32, surface_tint: u32, row_grad: u32, gradient_en
 
 pub fn engine2d_draw_ir_glass_material_pixels(framebuffer: [u32], config: Engine2dGlassMaterialConfig) -> [u32]:
     """Return a rounded, blurred, saturated and alpha-composited pixel region."""
+    _glass_material_pixels(framebuffer, config, true)
+
+# The same region with the indexed per-pixel tail only: the reference for the
+# slot tail, and what runs where the slots are not usable.
+# reason: raw ARGB framebuffer shared with the Draw IR painters
+# @allow(primitive_api)
+pub fn engine2d_draw_ir_glass_material_pixels_indexed_tail(framebuffer: [u32], config: Engine2dGlassMaterialConfig) -> [u32]:
+    _glass_material_pixels(framebuffer, config, false)
+
+fn _glass_material_pixels(framebuffer: [u32], config: Engine2dGlassMaterialConfig, slots: bool) -> [u32]:
     if (config.framebuffer_width <= 0 or config.framebuffer_height <= 0 or
         config.width <= 0 or config.height <= 0 or
         config.x < 0 or config.y < 0):
@@ -324,6 +335,20 @@ pub fn engine2d_draw_ir_glass_material_pixels(framebuffer: [u32], config: Engine
     val gradient_enabled = config.gradient_enabled
     val layered = config.gradient_layered_over_surface
     var output: [u32] = [0u32; output_count]
+    var row_tints: [u32] = [0u32; height64]
+    if gradient_enabled:
+        var row = 0
+        while row < config.height:
+            row_tints[row as i64] = _glass_gradient_tint(config, row)
+            row = row + 1
+    # Everything outside the corner squares in one pass; the loop below then
+    # paints only the corners. An override blends by its own rules.
+    val under_gradient = if gradient_enabled and not layered: 0u32 else: surface_tint
+    val spans_painted = (slots and effect_engine_override_code() == 0 and
+        engine2d_glass_tail_slots(
+            blurred_px, output, width64, height64, radius as i64,
+            _glass_clamp(saturation_milli, 0, 3000) as i64,
+            under_gradient, row_tints))
     var memo_valid = false
     var memo_grad = 0u32
     var memo_blurred = 0u32
@@ -333,7 +358,7 @@ pub fn engine2d_draw_ir_glass_material_pixels(framebuffer: [u32], config: Engine
         val py64 = py as i64
         val fb_row_base = (y64 + py64) * framebuffer_width64 + x64
         val out_row_base = py64 * width64
-        val row_grad = if gradient_enabled: _glass_gradient_tint(config, py) else: 0u32
+        val row_grad = row_tints[py64]
         val in_corner_band_y = radius > 0 and (py < radius or py >= config.height - radius)
         # The per-pixel tail (saturate, surface blend, gradient blend) is a
         # pure function of the blurred pixel and this row's gradient tint.
@@ -343,8 +368,10 @@ pub fn engine2d_draw_ir_glass_material_pixels(framebuffer: [u32], config: Engine
         if row_grad != memo_grad:
             memo_valid = false
         memo_grad = row_grad
-        var px = 0
+        var px = if spans_painted and not in_corner_band_y: config.width else: 0
         while px < config.width:
+            if spans_painted and px == radius:
+                px = config.width - radius
             val px64 = px as i64
             var cover = 256
             if in_corner_band_y and (px < radius or px >= config.width - radius):
@@ -379,6 +406,7 @@ pub fn engine2d_draw_ir_glass_material_pixels(framebuffer: [u32], config: Engine
     # it; the seed JIT never frees it otherwise (one glass region per frame).
     unsafe(capabilities: [ffi]):
         heap_release_sole_u32_array(blurred_px)
+        heap_release_sole_u32_array(row_tints)
     output
 
 # ---------------------------------------------------------------------------
@@ -499,6 +527,7 @@ export engine2d_glass_corner_radius
 export ENGINE2D_GLASS_MAX_WORK_PIXELS
 export engine2d_glass_execution_cpu
 export engine2d_draw_ir_glass_material_pixels
+export engine2d_draw_ir_glass_material_pixels_indexed_tail
 export Engine2dGlassPixels
 export engine2d_draw_ir_glass_material_pixels_memo
 export engine2d_glass_memo_hits
