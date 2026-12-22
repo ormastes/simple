@@ -37,6 +37,9 @@ completed by the next mount. The upstream change is simple-os #73.
 
 Accepting one zero and one invalid bank as blank was rejected. A COMMITTED header
 in bank 0 that is damaged after its images were partly written looks the same.
+A new volume accepts that risk for media damage to the first record, as every
+later replacement already did; power loss alone cannot cause it. An unreadable
+payload sector still refuses to mount.
 FAR-003 still requires two invalid banks to fail closed.
 
 **Remaining limit:** an older volume that is already in the torn state still
