@@ -1287,7 +1287,29 @@ Everything above was written before any pixel existed. The items below were chan
 - The rc.71 interpreter cannot run the theme loader or the widget store (an array index write makes the array unreadable; `text + char` fails), and `app.cli.theme_sync` does not build natively because of `std.play.wm.mod`. Snapshots were produced by the three generator functions of `theme_sync.spl`, copied by script into an untracked native entry, and checked against the source files by `build/theme_css/verify_snapshots.js`.
 - Edits to `src/os` and `src/app/browser` (the four ids resolving to themselves in the compositor, the SimpleOS bootstrap, the theme service and the browser theme) are on the local branch `work/rel100-theme-css-frozen-20261222`; those paths are frozen and need the owner's approval.
 
-### 17.6 Known limits found while rendering
+### 17.6 Second pass (2026-12-22, after viewing every real-pipeline page and strip)
+
+| Item | Was | Now | Reason |
+|---|---|---|---|
+| Liquid shell and label plates | shell 0.72 (dark) / 0.56 (light); labels directly on it | shell 0.45 / 0.35; a label on the shell carries a plate, `--ui-label-plate` (`rgba(4,8,18,0.50)` / `rgba(255,255,255,0.34)`, transparent in glass); wells 0.60 / 0.70 so body text keeps the same total | The worst-case rule fixed the opacity under text, not between texts. With plates the bare liquid shell passes 55% (dark) and 65% (light) of the backdrop instead of 28% and 44%, at the same or higher contrast: labels on a plate measure 8.0:1 (dark) and 8.9:1 (light) from pixels over the worst backdrop. Cost: every label on a bar is a small capsule. Glass keeps its dense shell and has no plates. |
+| Control fills on the shell | `--ui-control-background` white 0.07; hover `--app-surface-hover`; selected `--ui-accent-dim`; pressed `--ui-state-pressed` | liquid_dark: `--ui-control-background` `rgba(37,40,49,0.54)`, new `--ui-control-hover-background`, `--ui-control-selected-background`, `--ui-control-pressed-background` (each the old fill composed over the plate); glass: aliases of the old tokens | A translucent white fill on a thin shell cannot hold 4.5:1. The table rows for controls use these tokens. |
+| Glass glare | on the pane background (window, panel, dialog) | on the title strip of a focused window, on dialog and sheet titles | It still crossed the reading area. |
+| Liquid edge glow | on every surface | windows, panels, dialogs, sheets and the palette; bars and small popups keep the 1 px line | On a 40 px bar the glow read as a smudge. |
+| Named icons | none | `.icon[data-icon]`: original line glyphs in the label colour (home, search, profile, settings, files, terminal, editor, browser) and a generic glyph for any other name | Tab bar and buttons showed letters. No `mask`: every label is `--ui-fg` in every state, so a glyph in that colour follows it. |
+| Shadow room for a top-level layout box | padding 32 px with equal negative margin | 16 px (inside the page padding) | It widened the page by 14 px and made a horizontal scrollbar. |
+| Scroll | no radius | clips with the radius of a well | A cut list had square corners. |
+| Panel title | 12 px above and below | closer to its well; in liquid it is a plate | A dead band between title and content. |
+| Serving rule | in `html.spl` only | `html_css.generate_theme_css`, used by `generate_css`, `build_modern_theme_css` and the modern preview | The preview still used the compatibility sheet. |
+| Generator | untracked | `tools/theme-four-config/` (`--check` reproduces every committed file) | Committed CSS nobody can regenerate is a defect. |
+
+Still weak, not fixed here:
+
+- Field edges keep the 3:1 mid-grey on the bottom side. It can only become lighter if the worst-case backdrop rule is dropped for non-text edges.
+- liquid_dark switch: the thumb changes from dark (on) to light (off), so it passes through grey for about 60 ms.
+- The window-focus change (rim and shadow) is too subtle to read in a small strip.
+- The window manager's own surfaces: 615 `wm-*` classes used by `wm.js` are styled only by the compatibility sheet (`doc/05_design/theme_pro_four_config_wm_legacy_only_classes.txt`). On the adapter path their insides have no layout: quality dashboard, launcher, dock stack, stage rail, widget gallery, snap layout, live activity, system HUD, quick settings. This is for the window manager lane.
+
+### 17.7 Known limits found while rendering
 
 - The worst-case rule of section 12 (white behind dark themes, black behind light ones) caps how much shows through: the liquid shell passes 32% (dark) and 44% (light) of the backdrop and cannot go lower without failing "control label, hover, on chrome".
 - The wallpaper shows Chromium's gradient dither (neighbouring pixels differ by 1 to 2 levels) when magnified. It is not banding: there are no flat steps.

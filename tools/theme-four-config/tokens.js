@@ -34,10 +34,10 @@ q("--ui-chip-success", "rgba(75,227,164,0.16)", "rgba(0,90,58,0.16)", "rgba(79,2
 q("--ui-chip-warning", "rgba(255,200,97,0.16)", "rgba(112,61,0,0.16)", "rgba(245,192,99,0.16)", "rgba(120,68,0,0.16)");
 q("--ui-chip-error", "rgba(255,185,185,0.16)", "rgba(156,15,26,0.16)", "rgba(255,138,138,0.16)", "rgba(161,22,29,0.16)");
 q("--app-bg", "#0f1629", "#edf3fb", "#16181d", "#e8eaf0");
-q("--app-surface", "rgba(12,18,36,0.72)", "rgba(244,249,255,0.56)", "rgba(20,22,27,0.76)", "rgba(232,234,240,0.72)");
-q("--glass-surface", "rgba(12,18,36,0.72)", "rgba(244,249,255,0.56)", "rgba(20,22,27,0.76)", "rgba(232,234,240,0.72)");
-q("--app-content-well", "rgba(4,8,18,0.32)", "rgba(255,255,255,0.56)", "rgba(9,10,13,0.46)", "rgba(255,255,255,0.50)");
-q("--app-content-well-secondary", "rgba(4,8,18,0.16)", "rgba(255,255,255,0.28)", "rgba(9,10,13,0.23)", "rgba(255,255,255,0.25)");
+q("--app-surface", "rgba(12,18,36,0.45)", "rgba(244,249,255,0.35)", "rgba(20,22,27,0.76)", "rgba(232,234,240,0.72)");
+q("--glass-surface", "rgba(12,18,36,0.45)", "rgba(244,249,255,0.35)", "rgba(20,22,27,0.76)", "rgba(232,234,240,0.72)");
+q("--app-content-well", "rgba(4,8,18,0.60)", "rgba(255,255,255,0.70)", "rgba(9,10,13,0.46)", "rgba(255,255,255,0.50)");
+q("--app-content-well-secondary", "rgba(4,8,18,0.52)", "rgba(255,255,255,0.50)", "rgba(9,10,13,0.23)", "rgba(255,255,255,0.25)");
 q("--app-surface-elevated", "rgba(10,15,30,0.82)", "rgba(248,251,255,0.78)", "rgba(24,26,32,0.86)", "rgba(252,252,253,0.86)");
 q("--app-surface-hover", "rgba(255,255,255,0.07)", "rgba(255,255,255,0.80)", "rgba(255,255,255,0.12)", "rgba(255,255,255,0.85)");
 q("--ui-row-hover", "rgba(255,255,255,0.07)", "rgba(255,255,255,0.48)", "rgba(255,255,255,0.07)", "rgba(255,255,255,0.51)");
@@ -143,12 +143,12 @@ fam("--ui-panel-content-padding", "16px", "12px");
 fam("--ui-control-min-height", "34px", "30px");
 fam("--ui-control-padding", "6px 16px", "5px 12px");
 all("--ui-control-text", "var(--ui-fg)");
-q("--ui-control-background", "rgba(255,255,255,0.07)", "rgba(255,255,255,0.55)", "rgba(255,255,255,0.07)", "rgba(255,255,255,0.60)");
+q("--ui-control-background", "rgba(37,40,49,0.54)", "rgba(255,255,255,0.55)", "rgba(255,255,255,0.07)", "rgba(255,255,255,0.60)");
 q("--ui-control-border", "rgba(255,255,255,0.12)", "rgba(10,20,40,0.14)", "rgba(255,255,255,0.10)", "rgba(17,19,24,0.14)");
 fam("--ui-control-radius", "999px", "6px");
 q("--ui-control-shadow", "none", "var(--ui-shadow-1)", "none", "var(--ui-shadow-1)");
 all("--ui-control-hover-text", "var(--ui-fg)");
-all("--ui-control-hover-background", "var(--app-surface-hover)");
+q("--ui-control-hover-background", "rgba(58,61,69,0.56)", "var(--app-surface-hover)", "var(--app-surface-hover)", "var(--app-surface-hover)");
 all("--ui-control-hover-border", "var(--app-border-strong)");
 all("--ui-control-hover-shadow", "var(--ui-shadow-1)");
 fam("--ui-interaction-transition",
@@ -276,7 +276,7 @@ all("--ui-reduced-motion-transition", "opacity 80ms linear");
 all("--simple-tab-pill-background", "var(--ui-accent-dim)");
 
 // ---- composite paint tokens used by the family widget files (widget CSS defines no tokens) ----
-q("--ui-well-layer", "linear-gradient(rgba(4,8,18,0.32), rgba(4,8,18,0.32))", "linear-gradient(rgba(255,255,255,0.56), rgba(255,255,255,0.56))", "linear-gradient(rgba(9,10,13,0.46), rgba(9,10,13,0.46))", "linear-gradient(rgba(255,255,255,0.50), rgba(255,255,255,0.50))");
+q("--ui-well-layer", "linear-gradient(rgba(4,8,18,0.60), rgba(4,8,18,0.60))", "linear-gradient(rgba(255,255,255,0.70), rgba(255,255,255,0.70))", "linear-gradient(rgba(9,10,13,0.46), rgba(9,10,13,0.46))", "linear-gradient(rgba(255,255,255,0.50), rgba(255,255,255,0.50))");
 q("--ui-error-layer", "linear-gradient(rgba(255,185,185,0.08), rgba(255,185,185,0.08))", "linear-gradient(rgba(156,15,26,0.08), rgba(156,15,26,0.08))", "linear-gradient(rgba(255,138,138,0.08), rgba(255,138,138,0.08))", "linear-gradient(rgba(161,22,29,0.08), rgba(161,22,29,0.08))");
 const chev = c => `linear-gradient(45deg, rgba(0,0,0,0) 50%, ${c} 50%), linear-gradient(135deg, ${c} 50%, rgba(0,0,0,0) 50%)`;
 q("--ui-dropdown-chevron", chev("#f3f7ff"), chev("#0a1428"), chev("#eeeef1"), chev("#111318"));
@@ -352,4 +352,7 @@ for (const [k, body] of Object.entries(GLYPH)) q("--ui-glyph-" + k, ...FG.map(c 
 
 // The Electron bridge styles MDI window titles with --ui-font-label.
 all("--ui-font-label", "var(--font-main)");
+q("--ui-label-plate", "rgba(4,8,18,0.50)", "rgba(255,255,255,0.34)", "rgba(0,0,0,0)", "rgba(0,0,0,0)");
+q("--ui-control-selected-background", "rgba(27,55,76,0.57)", "rgba(177,208,248,0.43)", "var(--ui-accent-dim)", "var(--ui-accent-dim)");
+q("--ui-control-pressed-background", "rgba(3,7,15,0.59)", "rgba(195,197,202,0.41)", "var(--ui-state-pressed)", "var(--ui-state-pressed)");
 module.exports = { T, THEMES: ["liquid_dark", "liquid_light", "glass_dark", "glass_light"] };
