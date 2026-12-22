@@ -885,6 +885,29 @@ Ada
 Anonymous
 ```
 
+### Nested Optional Access
+
+The interpreter example checks a complete chain, an absent intermediate
+field, and an absent receiver. Execution on the admitted release candidate is
+pending. [Safe navigation SSpec](../../../test/01_unit/compiler/hir/optional_chain_desugar_spec.spl)
+
+```simple:tag=example-optional-chain-short-circuit
+class OcBox:
+    v: i64
+    next: OcBox?
+
+val tail = OcBox(v: 3, next: nil)
+val head: OcBox? = Some(OcBox(v: 1, next: Some(tail)))
+val lone: OcBox? = Some(OcBox(v: 5, next: nil))
+val missing: OcBox? = nil
+
+assert((head?.next?.v ?? -1) == 3)
+assert((lone?.next?.v ?? -1) == -1)
+assert((missing?.next?.v ?? -1) == -1)
+```
+
+This excerpt illustrates a fallback across application fields.
+
 ```text
 # Try the profile first, then the account name, then a fallback.
 val display = user?.profile?.display_name ?? user?.name ?? "Anonymous"
