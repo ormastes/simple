@@ -134,6 +134,15 @@ pub extern "C" fn rt_mlkem_ntt_simd_reset() -> i64 {
     0
 }
 
+fn wipe_i64_slice(buf: &mut [i64]) {
+    // Coefficients can carry secret material; prevent dead-store elimination.
+    for slot in buf.iter_mut() {
+        unsafe {
+            core::ptr::write_volatile(slot, 0);
+        }
+    }
+}
+
 /// Execute the portable scalar ML-KEM q=3329 NTT/INTT batch transform over a
 /// flat `[i64]` array containing one or more 256-coefficient polynomials.
 #[no_mangle]
@@ -151,14 +160,22 @@ pub extern "C" fn rt_mlkem_ntt_simd_batch(coefficients: RuntimeValue, inverse: b
             .unwrap_or_else(|| elem.as_int());
         input.push(coeff);
     }
-    let output = mlkem_ntt_simd_batch_slice(&input, inverse);
+    let mut output = mlkem_ntt_simd_batch_slice(&input, inverse);
+    wipe_i64_slice(&mut input);
     let result = rt_array_new(output.len() as u64);
-    for coeff in output {
+    let mut ok = true;
+    for &coeff in output.iter() {
         if !rt_array_push(result, RuntimeValue::from_int(coeff)) {
-            return rt_array_new(0);
+            ok = false;
+            break;
         }
     }
-    result
+    wipe_i64_slice(&mut output);
+    if ok {
+        result
+    } else {
+        rt_array_new(0)
+    }
 }
 
 #[cfg(test)]

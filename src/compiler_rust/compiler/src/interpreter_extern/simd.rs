@@ -1728,6 +1728,10 @@ pub fn rt_mlkem_ntt_simd_batch(args: &[Value]) -> Result<Value, CompileError> {
             .iter()
             .map(|v| v.as_int())
             .collect::<Result<Vec<i64>, CompileError>>()?,
+        Value::FrozenArray(items) => items
+            .iter()
+            .map(|v| v.as_int())
+            .collect::<Result<Vec<i64>, CompileError>>()?,
         _ => {
             return Err(CompileError::runtime(
                 "rt_mlkem_ntt_simd_batch expects an array of i64 coefficients".to_string(),
@@ -1743,7 +1747,7 @@ pub fn rt_mlkem_ntt_simd_batch(args: &[Value]) -> Result<Value, CompileError> {
         }
     };
     let out = sffi_mlkem_ntt_simd_batch_slice(&coeffs, inverse);
-    Ok(Value::array(out.into_iter().map(Value::Int).collect()))
+    Ok(Value::array(out.into_iter().map(Value::Int).collect::<Vec<Value>>()))
 }
 
 fn binop_u64x2<F>(name: &str, args: &[Value], op: F) -> Result<Value, CompileError>
