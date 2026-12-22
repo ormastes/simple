@@ -1,6 +1,9 @@
 /* Exercise the production VirtIO-MMIO tagged-array bridge on QEMU slirp. */
 #include <stdint.h>
 
+/* The probe runs with the MMU off, where unaligned accesses fault. */
+#pragma clang attribute push(__attribute__((target("strict-align"))), apply_to = function)
+
 extern long rt_array_repeat(long value, long count);
 extern long rt_array_new(long capacity);
 extern long rt_typed_bytes_u8_push(long array, long value);
@@ -79,3 +82,5 @@ void probe(void)
         }
     }
 }
+
+#pragma clang attribute pop

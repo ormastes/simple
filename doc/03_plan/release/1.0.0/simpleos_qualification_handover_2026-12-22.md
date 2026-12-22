@@ -31,7 +31,7 @@ Hardware access, driver repair and new failures can extend that schedule.
 | 1577 | SPipe with MC/DC | 1–3 days | Run the tracked FAT32 scenarios and retain executed counts and MC/DC receipts. |
 | 1578 | Linux CUDA/Vulkan | 1–3 days | Execute CUDA compute and verify hardware Vulkan rendering with device evidence. |
 | 1579 | Native Windows | 1–2 days | Verify window creation, input and rendering on Windows. |
-| 1580 | FAT32 power-loss recovery | 1–2 days | Run the QEMU power-cut matrix and compare recovered data and namespace. |
+| 1580 | FAT32 power-loss recovery | one owner decision | QEMU matrix ran: 138 of 139 states recover (see below). Decide how a torn first journal header recovers, then rerun. |
 | 1581 | Performance | 1–3 days | Record boot, rendering and I/O results against release criteria. |
 | 1582 | Defensive security | 2–4 days | Verify isolation, permission enforcement and malformed input rejection. |
 | 1583 | Release CI | 0.5–2 days | Obtain a clean structural and contract check on the release candidate. |
@@ -63,6 +63,70 @@ realigned, and the guest defines the `rt_object_unscoped` and
 - Boot: QEMU `-kernel`, which is not real-firmware or board evidence.
 - Open gap: the ARM64 guest does not define `rt_enum_release_fresh`. An entry
   that drops a fresh `Result` or `Option` may fail to link.
+
+## ARM64 guest C alignment and host checks (22 December, later pass)
+
+The FAT32 flush-retry check timed out after its first sector read. The cause was
+not the flush injection: the default mode and the commit that added the check
+hang the same way. Before the MMU is on, RAM is Device memory, and an unaligned
+access faults even with `SCTLR_EL1.A` clear. Clang 23 at `-O2` merges the FAT32
+BPB byte loads into an unaligned `ldrh` in `rt_arm_fat32_probe_bpb_from_virtio`
+(ESR `0x96000021`). The production compile command had the same exposure, so the
+fix is in the source: `baremetal_stubs.c` is compiled with strict alignment
+through one `#pragma clang attribute`. Its `llvm-size` text grows from 236,574 to
+291,362 bytes at `-O2`. `value_runtime_owner.c` had the same fault in
+`rt_raw_i64_to_string` for integers of nine or more digits and has the same fix.
+The string lifetime check now covers it.
+
+Host: aarch64 Linux, clang 23.1.0, QEMU 11.1.1. Same commit, before and after:
+
+| Check | Before | After |
+|---|---|---|
+| `virtio-fat32-persistence` (both modes), `gpu-scanout` | guest fault, timeout | pass |
+| `virtio-net-dhcp` (both modes) | guest fault, timeout | pass, with the same rule in the two test fixtures |
+| `el0-fsync`, `el1-permissions`, `fd-flags`, `load-segments`, `mmap-exhaustion`, `ram-fd` | did not link: the host clang default linker, mold, rejects the kernel script | pass, with LLD selected in the check |
+| `fat32-preopen`, `fat32-reject` | `mcopy` missing on the host | pass, with LLD selected and `mtools` on PATH |
+| `runtime-owner-contract` (both modes), `arm64-virtio-input-preflight` | pass | pass |
+| `unified-boot-contract` | no firmware found | pass under EDK2 and `-kernel` with QEMU's bundled `edk2-aarch64-code.fd` in `AAVMF_CODE` and `edk2-arm-vars.fd` in `AAVMF_VARS` |
+
+The boot contract uses a small probe, not the Simple guest. None of this is
+board evidence.
+
+The Simple ARP guest, built with the admitted Stage 2 `fa574743` and
+`SIMPLE_LINKER=lld` before the `value_runtime_owner.c` change, booted with
+`-kernel`, printed `TEST PASSED` and took no data abort. Limits:
+
+- With that compiler the default internal linker exceeded a 20 GB memory cap, on
+  this tree and on the unmodified base. The pass recorded above used `77ef6fae`.
+- The compiler does not request strict alignment for objects it generates from
+  Simple source. No fault was seen, but this was not assessed.
+
+`fat32_atomic_replace_recovery_spec.spl` (TODO 1577, 1580) ran 0 examples on the
+same Stage 2 binary: `unbound extern function: spl_mutex_create`. Bind it in the
+interpreter ABI before retrying. PR #19535 does not include it.
+
+Still failing, unchanged: `check-arm64-user-trampoline-alignment.shs`. It expects
+`arm64_enter_user_virtual` to take two user arguments in `x5` and `x6`. Neither
+this tree nor `simple-os` implements that, and nothing reads
+`arm64_user_entry_arg0` or `arm64_user_entry_arg1`. Decide whether EL0 entry
+arguments are required, then implement them or retire the check.
+
+## FAT32 power-cut result (TODO 1580)
+
+`scripts/check/check-simpleos-arm64-fat32-replace-powercut.shs` ran 139
+power-cut states, each in a fresh ARM64 QEMU process with `-kernel` boot. In 138
+the volume mounted and the disk outside the journal matched the expected OLD or
+NEW disk byte for byte. The script reports `FAIL` because of the last one:
+
+- **Open defect:** if the very first journal header is torn, the volume does not
+  mount. See `doc/08_tracking/bug/fat32_torn_first_journal_header_blocks_mount_2026-12-22.md`.
+  The fix changes the recovery protocol, so the FAT32 owner decides it.
+- **Fixed on the way:** the ARM64 VirtIO driver could not write a sector, and
+  the guest runtime misread small `[u32]` values, compared arrays by address and
+  could not read bytes of raw C strings.
+- **Build trap:** `native-build` can restore an old kernel after a boot C change.
+  See `doc/08_tracking/bug/native_build_link_reuse_ignores_simpleos_boot_c_2026-12-22.md`.
+- **Not covered:** the public database protocol, real firmware, a physical board.
 
 ## Parallel execution
 
