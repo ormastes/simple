@@ -1,0 +1,40 @@
+# Probe for test/01_unit/compiler/backend/llvm_lib_int_pow_width_spec.spl.
+# Usage: <this> <libLLVM path> <output directory>
+# Writes one `<name>.ll` per width: `fn f_<name>(b, e) -> b ** e`, lowered by the
+# LLVM-library backend's own helper.
+
+use std.io_runtime.{env_set, get_args}
+use plugins.backend_llvm_lib.llvm_lib_translate_expr.{llvm_lib_int_pow}
+use std.nogc_sync_mut.sffi.llvm.*
+use std.nogc_sync_mut.sffi.llvm_loader.{_lc3}
+
+fn probe_write(dir: text, name: text, bits: i64, unsigned: bool):
+    val ctx = llvm_context_create()
+    val mod_ = llvm_module_create_with_name_in_context(name, ctx)
+    val builder = llvm_create_builder_in_context(ctx)
+    val i64_ty = llvm_int64_type_in_context(ctx)
+    val ty = match bits:
+        case 8: llvm_int8_type_in_context(ctx)
+        case 16: llvm_int16_type_in_context(ctx)
+        case 32: llvm_int32_type_in_context(ctx)
+        case _: i64_ty
+    llvm_add_function(mod_, "__simple_pow", llvm_function_type(i64_ty, [i64_ty, i64_ty], false))
+    val func = llvm_add_function(mod_, "f_" + name, llvm_function_type(ty, [ty, ty], false))
+    llvm_position_builder_at_end(builder, llvm_append_basic_block_in_context(ctx, func, "entry"))
+    val answer = llvm_lib_int_pow(ctx, mod_, builder, llvm_get_param(func, 0), llvm_get_param(func, 1), unsigned, unsigned, ty)
+    llvm_build_ret(builder, answer)
+    unsafe(capabilities: [ffi, raw_ptr]):
+        _lc3("LLVMPrintModuleToFile", mod_, (dir + "/" + name + ".ll\0").ptr(), 0)
+
+fn main():
+    val args = get_args()
+    env_set("SIMPLE_LLVM_PATH", args[args.len() - 2])
+    if not llvm_available():
+        print "libLLVM not found"
+        return
+    val dir = args[args.len() - 1]
+    probe_write(dir, "u8", 8, true)
+    probe_write(dir, "u16", 16, true)
+    probe_write(dir, "u32", 32, true)
+    probe_write(dir, "i32", 32, false)
+    probe_write(dir, "i64", 64, false)
