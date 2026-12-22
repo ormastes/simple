@@ -1,7 +1,7 @@
 # Explicit payload owners survive import-surface projection.
 use compiler.hir.hir_types.{SymbolId, HirType, HirTypeKind}
 use compiler.common.layout_attributes.{layoutattr_default_}
-use compiler.hir.hir_definitions.{HirExpr, HirExprKind, hir_narrow_int_code, hir_type_is_u64, hir_plain_int_literal}
+use compiler.hir.hir_definitions.{HirExpr, HirExprKind, hir_narrow_int_code, hir_type_is_u64, hir_type_is_signed_int, hir_is_plain_int_literal}
 use compiler.hir.hir_operators.{HirBinOp, HirUnaryOp}
 use compiler.hir.bracket_local_capture.{bracket_predicate_captures, bracket_presence_comparison, bracket_default_kind, bracket_comparison_types, bracket_negated_literal_kind}
 # HIR lowering - Core expression dispatch.
@@ -2349,12 +2349,41 @@ impl HirLowering:
                             # (`a + 1`, `a * 31`, `a | 1`).
                             val wide_left_type: HirType = self.binding_source_type(lowered_left)
                             val wide_right_type: HirType = self.binding_source_type(lowered_right)
-                            if hir_type_is_u64(wide_left_type) and (hir_type_is_u64(wide_right_type) or hir_plain_int_literal(lowered_right.kind) >= 0):
-                                return HirExpr(kind: HirExprKind.Binary(hir_op, lowered_left, lowered_right), has_type_: true, type_: wide_left_type, span: e.span)
-                            if hir_type_is_u64(wide_right_type) and hir_plain_int_literal(lowered_left.kind) >= 0:
-                                return HirExpr(kind: HirExprKind.Binary(hir_op, lowered_left, lowered_right), has_type_: true, type_: wide_right_type, span: e.span)
+                            # The operands carry their types for the interpreter's
+                            # unsigned `/` and `%`.
+                            if hir_type_is_u64(wide_left_type) and (hir_type_is_u64(wide_right_type) or hir_is_plain_int_literal(lowered_right.kind)):
+                                return HirExpr(kind: HirExprKind.Binary(hir_op, self.int_typed_operand_v1(lowered_left, wide_left_type), self.int_typed_operand_v1(lowered_right, wide_left_type)), has_type_: true, type_: wide_left_type, span: e.span)
+                            if hir_type_is_u64(wide_right_type) and hir_is_plain_int_literal(lowered_left.kind):
+                                return HirExpr(kind: HirExprKind.Binary(hir_op, self.int_typed_operand_v1(lowered_left, wide_right_type), self.int_typed_operand_v1(lowered_right, wide_right_type)), has_type_: true, type_: wide_right_type, span: e.span)
                         case _: ()
-                    HirExprKind.Binary(hir_op, lowered_left, lowered_right)
+                    # `/ % < <= > >=` with a u64 operand: both operands carry
+                    # the type of their binding, so the interpreter can tell an
+                    # unsigned word from a signed one.
+                    # Bug: selfhosted_u64_divide_and_order_signed_2026-12-23
+                    var order_left = lowered_left
+                    var order_right = lowered_right
+                    match hir_op:
+                        case HirBinOp.Div | HirBinOp.Mod | HirBinOp.Lt | HirBinOp.LtEq | HirBinOp.Gt | HirBinOp.GtEq | HirBinOp.Eq | HirBinOp.NotEq:
+                            val order_left_type: HirType = self.binding_source_type(lowered_left)
+                            val order_right_type: HirType = self.binding_source_type(lowered_right)
+                            if hir_type_is_u64(order_left_type) or hir_type_is_u64(order_right_type):
+                                # `/` and `%` of a signed value and a u64 have no
+                                # result that is right for a negative value: the
+                                # seed reads the signed side as a u64 (-10 / 5 is
+                                # 3689348814741910321). Refused until one side is cast.
+                                val is_div_mod = match hir_op:
+                                    case HirBinOp.Div | HirBinOp.Mod: true
+                                    case _: false
+                                if is_div_mod:
+                                    val signed_left = hir_type_is_signed_int(order_left_type) and not hir_is_plain_int_literal(lowered_left.kind)
+                                    val signed_right = hir_type_is_signed_int(order_right_type) and not hir_is_plain_int_literal(lowered_right.kind)
+                                    if signed_left or signed_right:
+                                        self.error("E-HIR-MIXED-SIGN-DIV: `/` and `%` between a signed integer and a u64 have no sound result for a negative value; cast one side (`x as u64` or `y as i64`)", e.span)
+                                # A plain literal beside a u64 is a u64.
+                                order_left = self.int_typed_operand_v1(lowered_left, if hir_is_plain_int_literal(lowered_left.kind): order_right_type else: order_left_type)
+                                order_right = self.int_typed_operand_v1(lowered_right, if hir_is_plain_int_literal(lowered_right.kind): order_left_type else: order_right_type)
+                        case _: ()
+                    HirExprKind.Binary(hir_op, order_left, order_right)
 
             case ExprKind.Unary(op, operand):
                 val un_op_t: UnaryOp = op
