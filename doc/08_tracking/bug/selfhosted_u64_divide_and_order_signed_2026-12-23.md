@@ -33,9 +33,18 @@ A literal of 2^63 or more beside a `u64` was a negative `i64` on the interpreter
 
 ## Review follow-up (2026-12-23)
 
-- **Speed.** The first version asked for the signedness of both operands of every integer `/ % < <= > >=`. An i64 loop of 14,000 iterations on the HIR interpreter (three operators and two comparisons each), user CPU seconds, 7 runs each in alternating order on a host at load 34: release source median 28.73 (min 24.83), first version 32.33 (26.74), now 26.41 (23.90). HIR lowering stamps an operand with its type only where signedness matters, so the interpreter tests `has_type_` first: the untyped i64 path has one field test for each side.
-- **`==` and `!=`** of a signed value and a `u64` compare by value on both lanes: `-1 == 18446744073709551615u64` is false. Both seed lanes say true.
-- **`/` and `%`** of a signed value and a `u64`: both seed lanes read the signed side as a `u64` (`-10 / 5u64` is 3689348814741910321, `-7 % 5u64` is 4), which is not right by value, and a negative quotient has no `u64` value. HIR lowering refuses it: `E-HIR-MIXED-SIGN-DIV`, asking for a cast. A plain literal beside a `u64` is a `u64` and is not refused. The check sees operands whose type HIR lowering knows from a binding. A text scan of `src/compiler`, `src/lib`, `src/app` and `src/os` for `/` or `%` between a name annotated `u64` and a name annotated with a signed type in the same function finds no site.
+- **Speed.** The first version asked for the signedness of both operands of every integer `/ % < <= > >=`. Now the interpreter tests `has_type_` first, and for a stamped operand the operator class second: HIR lowering stamps an operand only where its type matters, so the unstamped i64 path has one field test for each side. Measured with an i64 loop of 14,000 iterations on the HIR interpreter (three operators and two comparisons each), user CPU seconds, runs alternated, host load 30 to 45:
+
+  | run | seed sha256 | release source | first version | now |
+  |---|---|---|---|---|
+  | 7 each, at the tip before the merge | 4656de10f253 | median 28.73, min 24.83 | 32.33, 26.74 | 26.41, 23.90 |
+  | 7 each, at the merge, private seed copy | 471f3e4839dc | 30.85, 27.24 | 30.92, 29.24 | 31.48, 27.49 |
+  | 6 each, `var s: i64` and `var i: i64`, final code | 471f3e4839dc | 32.58, 31.05 | not run | 30.21, 28.86 |
+
+  Runs of one side spread by up to 30%, so these numbers cannot show a 2% bound. By the minimum, the first version is 7 to 8% slower than release source in both runs and the current code is between 7% faster and 1% slower. Rows 1 and 2 measured the `has_type_` gate alone; the operator class test for a stamped operand was added after them and is in row 3. No run mixes two seeds.
+- **`==` and `!=`** of a signed value and a `u64` compare by value on both lanes: `-1 == 18446744073709551615u64` is false. Both seed lanes say true. A text scan for a `u64` name compared with a negative literal finds 9 lines in `src`; in all 9 the other side is signed.
+- **`/` and `%`** of a signed value and a `u64`: both seed lanes read the signed side as a `u64` (`-10 / 5u64` is 3689348814741910321, `-7 % 5u64` is 4), which is not right by value, and a negative quotient has no `u64` value. HIR lowering refuses it: `E-HIR-MIXED-SIGN-DIV`, asking for a cast. A plain literal beside a `u64` is a `u64` and is not refused. Refused shapes, by probe: an annotated or inferred signed local, a field, a constant, a call result and `xs.len()`. Not refused: a `for` variable, a literal, a product of literals, a cast.
+- **Census for the new error.** 418 files of `src/compiler`, `src/lib`, `src/app` and `src/os` have a `/` or `%` on a line that names a `u64` thing. Each was parsed and lowered alone by the self-hosted front end with the check on (the seed runs it as source; a control file with `u / n` is reported). One site is refused, `src/os/tools/simplebox/simplebox_fs_applets.spl:627` (`entries.len() / 2u64`), and has a cast now. Limit: a file lowered alone does not know types from other modules, so a site whose `u64` or signed operand type comes from an import is not counted.
 
 ## Not fixed
 
