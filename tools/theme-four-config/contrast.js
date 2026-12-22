@@ -45,7 +45,10 @@ function table(theme, overrides) {
   })) });
   const on = (fg, bgf) => s => ratio(c(fg), bgf(s));
   const st = (layer, basef) => s => over(c(layer), basef(s));
-  const W = s => s.well, S = s => s.shell, E = s => s.elev;
+  // The control edge is translucent: it is drawn over the surface it is compared with, so it follows the backdrop.
+  const edge = bgf => s => ratio(over(c("--ui-border-control"), bgf(s)), bgf(s));
+  // A label on the shell sits on its plate (transparent in glass); controls bring their own fill.
+  const W = s => s.well, S = s => s.shell, E = s => s.elev, P = s => over(c("--ui-label-plate"), s.shell);
   row("Body text on reading well", 7, on("--ui-fg", W));
   row("Body text on selected row (well)", 7, on("--ui-fg", st("--ui-accent-dim", W)));
   row("Input text in field (well + input fill)", 7, on("--ui-fg", st("--ui-input-background", W)));
@@ -54,22 +57,31 @@ function table(theme, overrides) {
   row("Secondary text on well", 4.5, on("--ui-dim", W));
   row("Placeholder in field", 4.5, on("--ui-dim", st("--ui-input-background", W)));
   row("Secondary text on elevated", 4.5, on("--ui-dim", E));
-  row("Label on chrome", 4.5, on("--ui-fg", S));
-  row("Label on chrome under top sheen", 4.5, s => ratio(c("--ui-fg"), over(sheen, s.shell)));
+  row("Label on chrome (on its plate)", 4.5, on("--ui-fg", P));
+  // A status chip on the shell: on the plate in liquid, on its own tint in glass (which has no plate).
+  for (const k of ["info", "success", "warning", "error"]) row(`Status chip label on chrome (${k})`, 4.5, s => ratio(c("--ui-fg"), c("--ui-label-plate")[3] > 0 ? P(s) : over(c("--ui-chip-" + k), s.shell)));
+  // Status text, breadcrumbs and captions use the secondary colour on the shell, too.
+  row("Secondary text on chrome (on its plate)", 4.5, on("--ui-dim-on-shell", P));
+  row("Secondary text on chrome under top sheen", 4.5, s => ratio(c("--ui-dim-on-shell"), over(sheen, P(s))));
+  row("Label on chrome under top sheen", 4.5, s => ratio(c("--ui-fg"), over(sheen, P(s))));
   row("Label on secondary well", 4.5, on("--ui-fg", s => s.well2));
   const SH = s => over(sheen, s.shell);
   row("Control label, rest, on chrome under sheen", 4.5, on("--ui-fg", st("--ui-control-background", SH)));
-  row("Control label, hover, on chrome under sheen", 4.5, on("--ui-fg", st("--app-surface-hover", SH)));
-  row("Control label, selected, on chrome under sheen", 4.5, on("--ui-fg", st("--ui-accent-dim", SH)));
+  row("Control label, hover, on chrome under sheen", 4.5, on("--ui-fg", st("--ui-control-hover-background", SH)));
+  row("Control label, selected, on chrome under sheen", 4.5, on("--ui-fg", st("--ui-control-selected-background", SH)));
   row("Control label, rest, on chrome", 4.5, on("--ui-fg", st("--ui-control-background", S)));
-  row("Control label, hover, on chrome", 4.5, on("--ui-fg", st("--app-surface-hover", S)));
-  row("Control label, pressed, on chrome", 4.5, on("--ui-fg", st("--ui-state-pressed", S)));
-  row("Control label, selected, on chrome", 4.5, on("--ui-fg", st("--ui-accent-dim", S)));
+  row("Control label, hover, on chrome", 4.5, on("--ui-fg", st("--ui-control-hover-background", S)));
+  row("Control label, pressed, on chrome", 4.5, on("--ui-fg", st("--ui-control-pressed-background", S)));
+  row("Control label, selected, on chrome", 4.5, on("--ui-fg", st("--ui-control-selected-background", S)));
+  // A field can sit on the thin shell (a search bar on a toolbar): its own fill has to carry it.
+  row("Input text in field on chrome", 7, on("--ui-fg", st("--ui-input-background", S)));
+  row("Placeholder in field on chrome", 4.5, on("--ui-dim", st("--ui-input-background", S)));
+  row("Field edge against the field fill, on chrome", 3, edge(st("--ui-input-background", S)));
   row("Control label, rest, on well", 4.5, on("--ui-fg", st("--ui-control-background", W)));
-  row("Control label, hover, on well", 4.5, on("--ui-fg", st("--app-surface-hover", W)));
-  row("Control label, pressed, on well", 4.5, on("--ui-fg", st("--ui-state-pressed", W)));
+  row("Control label, hover, on well", 4.5, on("--ui-fg", st("--ui-control-hover-background", W)));
+  row("Control label, pressed, on well", 4.5, on("--ui-fg", st("--ui-control-pressed-background", W)));
   row("Control label, rest, on elevated", 4.5, on("--ui-fg", st("--ui-control-background", E)));
-  row("Control label, hover, on elevated", 4.5, on("--ui-fg", st("--app-surface-hover", E)));
+  row("Control label, hover, on elevated", 4.5, on("--ui-fg", st("--ui-control-hover-background", E)));
   row("Row hover on well", 7, on("--ui-fg", st("--ui-row-hover", W)));
   row("Accent ink on well", 4.5, on("--ui-accent-fg", W));
   row("Accent ink on elevated", 4.5, on("--ui-accent-fg", E));
@@ -79,8 +91,8 @@ function table(theme, overrides) {
   row("Success text on well", 4.5, on("--ui-success", W));
   row("Warning text on well", 4.5, on("--ui-warning", W));
   row("Status chip label (worst of 4)", 4.5, s => Math.min(...["info", "success", "warning", "error"].map(k => ratio(c("--ui-fg"), over(c("--ui-chip-" + k), s.well)))));
-  row("Control border on well", 3, on("--ui-border-control", W));
-  row("Control border on field fill", 3, on("--ui-border-control", st("--ui-input-background", W)));
+  row("Control border on well", 3, edge(W));
+  row("Control border on field fill", 3, edge(st("--ui-input-background", W)));
   const fixed = (name, need, a, b) => rows.push({ name, need, vals: Object.fromEntries(Object.keys(cols).map(k => [k, ratio(c(a), c(b))])) });
   fixed("Primary label rest", 4.5, "--ui-accent-text", "--ui-accent-cta");
   fixed("Primary label hover", 4.5, "--ui-accent-text", "--ui-accent-cta-hover");

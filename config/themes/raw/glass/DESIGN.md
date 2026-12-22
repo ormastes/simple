@@ -17,7 +17,7 @@ colors:
     ui_bg: '#f3f3f5'
     app_bg: '#e8eaf0'
     ui_fg: '#111318'
-    ui_dim: '#3d424e'
+    ui_dim: '#353a46'
     ui_accent: '#4450d0'
     ui_accent_cta: '#4450d0'
     app_surface: 'rgba(232,234,240,0.72)'
@@ -31,12 +31,12 @@ colors:
     ui_bg: '#0b0c10'
     app_bg: '#16181d'
     ui_fg: '#eeeef1'
-    ui_dim: '#b4b8c2'
+    ui_dim: '#c2c6cf'
     ui_accent: '#9ba8ff'
     ui_accent_cta: '#4f5bd5'
-    app_surface: 'rgba(20,22,27,0.76)'
-    app_content_well: 'rgba(9,10,13,0.46)'
-    app_surface_elevated: 'rgba(24,26,32,0.86)'
+    app_surface: 'rgba(30,33,41,0.84)'
+    app_content_well: 'rgba(8,9,12,0.42)'
+    app_surface_elevated: 'rgba(34,37,46,0.92)'
     ui_error: '#ff8a8a'
     ui_success: '#4fd6a0'
     ui_warning: '#f5c063'
@@ -97,10 +97,10 @@ This file is the raw reference of the `glass_dark` and `glass_light` packages. T
 
 | Layer | Token | glass_dark | glass_light |
 |---|---|---|---|
-| Shell (windows, bars, dock) | `--app-surface` | `rgba(20,22,27,0.76)` | `rgba(232,234,240,0.72)` |
-| Well (content, lists, tables) | `--app-content-well` | `rgba(9,10,13,0.46)` | `rgba(255,255,255,0.50)` |
-| Secondary well (trays, headers) | `--app-content-well-secondary` | `rgba(9,10,13,0.23)` | `rgba(255,255,255,0.25)` |
-| Elevated (dialogs, menus, toasts) | `--app-surface-elevated` | `rgba(24,26,32,0.86)` | `rgba(252,252,253,0.86)` |
+| Shell (windows, bars, dock) | `--app-surface` | `rgba(30,33,41,0.84)` | `rgba(232,234,240,0.72)` |
+| Well (content, lists, tables) | `--app-content-well` | `rgba(8,9,12,0.42)` | `rgba(255,255,255,0.50)` |
+| Secondary well (trays, headers) | `--app-content-well-secondary` | `rgba(8,9,12,0.21)` | `rgba(255,255,255,0.25)` |
+| Elevated (dialogs, menus, toasts) | `--app-surface-elevated` | `rgba(34,37,46,0.92)` | `rgba(252,252,253,0.86)` |
 
 Body text sits only on a well or an elevated surface, where it keeps at least 7:1 against any backdrop; labels on the shell keep at least 4.5:1. Each floating surface has exactly one backdrop filter; everything inside it has none. With reduced transparency the layers become the solid `--ui-solid-*` colours and the rim, glint, shadow and geometry stay.
 

@@ -70,7 +70,7 @@ function sceneBody(theme) {
   const editor = hbox("editor_root", "gap:6px;height:100%;min-height:0",
     `<div class="widget-sidebar" id="editor_side" style="width:168px;min-width:168px"><div class="widget-text scene-cap">Outline</div><ul class="widget-list" id="editor_outline">${li(["Summary", "Material", "Motion", "Contrast", "Open points"], 1)}</ul></div>` +
     vbox("editor_main", "flex:1;gap:6px;min-width:0",
-      `<div class="widget-command-bar" id="editor_bar"><div class="widget-segmented-control" id="scene_seg"><div class="segment-item segment-active">Preview</div><div class="segment-item">Source</div><div class="segment-item">History</div></div><span style="flex:1"></span><div class="widget-switch switch-on" id="scene_sw"><span class="switch-label">Notify</span><div class="switch-track"><div class="switch-thumb"></div></div></div><button type="button" class="widget-button" id="scene_cancel">Share</button><button type="button" class="widget-button primary" id="scene_apply">Publish</button></div>` +
+      `<div class="widget-command-bar" id="editor_bar"><div class="widget-segmented-control" id="scene_seg"><div class="segment-item segment-active">Preview</div><div class="segment-item">Source</div><div class="segment-item">Log</div></div><span style="flex:1"></span><div class="widget-switch switch-on" id="scene_sw"><span class="switch-label">Notify</span><div class="switch-track"><div class="switch-thumb"></div></div></div><button type="button" class="widget-button" id="scene_cancel">Share</button><button type="button" class="widget-button primary" id="scene_apply">Publish</button></div>` +
       `<div class="widget-panel" id="editor_panel" style="flex:1;min-height:0"><div class="panel-content"><h2 class="widget-heading">Release notes</h2><div class="widget-text">Liquid is a thick, clear drop: colour from the desktop comes through the shell, and the reading surface sits inside it. Glass is a thin frosted pane with a cut edge.</div><div class="widget-text dim">Body text sits on a well, labels and controls sit on the shell. Each surface has one backdrop layer.</div><input type="text" class="widget-textfield" id="scene_field" value="Four configs, one material system" placeholder="Title"><div class="layout-hbox" style="display:flex;gap:18px;align-items:center"><div class="widget-checkbox checked" id="scene_cb"><div class="check-box">\u2713</div><span>Include captures</span></div><div class="widget-checkbox" id="scene_cb2"><div class="check-box"></div><span>Draft</span></div><div class="widget-radio checked"><div class="radio-mark"><div class="radio-dot"></div></div><span>Stable</span></div></div><div class="widget-progress" id="scene_prog"><div class="progress-track"><div class="progress-bar" style="width: 64%"></div></div><span class="progress-label">64%</span></div><table class="widget-table" id="editor_table"><thead><tr><th>Config</th><th>Shell</th><th>Radius</th><th>Motion</th></tr></thead><tbody>${tr(["liquid_dark", "ink drop", "26 px", "springs"])}${tr(["liquid_light", "pearl drop", "26 px", "springs"], true)}${tr(["glass_dark", "graphite pane", "12 px", "rigid"])}${tr(["glass_light", "porcelain pane", "12 px", "rigid"])}</tbody></table></div></div>` +
       `<div class="widget-statusbar" id="editor_status"><span class="status-left">Markdown, 248 words</span><span class="status-right">Saved 09:41</span></div>`));
   const inspector = vbox("insp_root", "gap:6px;height:100%;min-height:0",
@@ -81,7 +81,7 @@ function sceneBody(theme) {
 <header class="wm-top-menu-bar" role="menubar"><nav class="wm-top-menu-left">${menu("Simple", true)}${menu("Editor")}${menu("Widgets")}</nav><nav class="wm-top-menu-right">${menu("Wi-Fi")}${menu("Battery 96%")}${menu("Notifications")}${menu("09:41")}</nav></header>
 ${wmWindow("win_files", "Files", "Projects", false, [70, 84, 640, 470, 21], files)}
 ${wmWindow("win_inspector", "Inspector", theme, false, [930, 110, 440, 360, 22], inspector)}
-${wmWindow("win_editor", "Editor", "release_notes.md", true, [420, 250, 720, 500, 23], editor)}
+${wmWindow("win_editor", "Editor", "release_notes.md", true, [420, 226, 720, 560, 23], editor)}
 <div class="widget-toast success" id="scene_toast" style="position:absolute;right:36px;bottom:104px;z-index:40">Snapshot regenerated for 4 themes</div>
 <div class="widget-context-menu" id="scene_menu" style="position:absolute;left:150px;top:600px;z-index:41"><div class="context-item">Open</div><div class="context-item selected">Rename</div><div class="context-separator"></div><div class="context-item">Move to archive</div></div>
 <div id="wm-taskbar"><div class="wm-taskbar-section pinned">${taskItem("Files", "pinned")}${taskItem("Terminal", "pinned")}${taskItem("Browser", "pinned")}</div><div class="wm-taskbar-section running">${taskItem("Editor", "running active")}${taskItem("Inspector", "running")}</div></div>
@@ -139,6 +139,7 @@ if (mode === "scene") {
 #cols > * { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; gap: 12px; }
 #confirm_dialog, #sheet, #toast_msg, #cmd_palette, #ctx_menu { position: relative !important; inset: auto !important; left: auto !important; top: auto !important; transform: none !important; animation: none !important; }
 .widget-dialog-overlay, .widget-sheet-overlay { position: static !important; background: transparent !important; animation: none !important; }
+.widget-dialog-overlay::before, .widget-sheet-overlay::before { display: none !important; }
 #demo_scroll { height: 180px; max-height: 180px !important; overflow: auto !important; }
 `;
   const pagesDir = opt("--pages", "");
@@ -157,17 +158,20 @@ if (mode === "scene") {
   const TIMES = [0, 33, 67, 100, 150, 200, 300, 450, 610];
   const runtimeSrc = fs.readFileSync(path.join(repo, "src/app/ui.electron/motion_runtime.js"), "utf8");
   const raf2 = "await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));";
-  const seekCss = t => `${raf2} document.getAnimations().forEach(a => { a.pause(); a.currentTime = ${t}; });`;
+  // Chromium can keep the previous frame after a seek of a few ms, so each animation is first moved to the middle of
+  // its own run and then to the wanted time. The first seek stays inside the run: an animation or transition that is
+  // seeked past its end is finished and dropped, and the frame would show the end state at every time.
+  const seekCss = t => `${raf2} { const A = document.getAnimations(); A.forEach(a => { a.pause(); a.currentTime = a.effect.getComputedTiming().endTime / 2; }); ${raf2} A.forEach(a => { a.currentTime = Math.min(${t}, a.effect.getComputedTiming().endTime - 0.01); }); }`;
   const restart = sel => `{ const el = document.querySelector(${JSON.stringify(sel)}); el.style.animation = "none"; void el.offsetWidth; el.style.animation = ""; }`;
   const only = opt("--only", "");
   const EFFECTS = [
-    { name: "window_open", clip: [396, 226, 768, 548], end: [450, 160], trigger: `document.querySelector("#win_editor").classList.add("opening");` },
-    { name: "tab_pill", clip: [596, 288, 264, 50], end: [610, 160], runtime: true, trigger: `window.dispatchEvent(new Event("simple-render")); ${raf2} { const items = document.querySelectorAll("#scene_seg .segment-item"); items[0].classList.remove("segment-active"); items[2].classList.add("segment-active"); } window.dispatchEvent(new Event("simple-render"));` },
-    { name: "toggle", clip: [856, 288, 120, 50], end: [450, 160], trigger: `document.querySelector("#scene_sw").classList.remove("switch-on");` },
-    { name: "button_press", clip: [960, 284, 96, 58], end: [200, 90], trigger: `document.querySelector("#scene_cancel").setAttribute("data-ui-pressed", "true");` },
+    { name: "window_open", clip: [396, 202, 768, 608], end: [450, 160], trigger: `document.querySelector("#win_editor").classList.add("opening");` },
+    { name: "tab_pill", clip: [596, 264, 264, 50], end: [610, 160], runtime: true, trigger: `window.dispatchEvent(new Event("simple-render")); ${raf2} { const items = document.querySelectorAll("#scene_seg .segment-item"); items[0].classList.remove("segment-active"); items[2].classList.add("segment-active"); } window.dispatchEvent(new Event("simple-render"));` },
+    { name: "toggle", clip: [856, 264, 130, 50], end: [450, 160], trigger: `document.querySelector("#scene_sw").classList.remove("switch-on");` },
+    { name: "button_press", clip: [972, 260, 96, 58], end: [200, 90], trigger: `document.querySelector("#scene_cancel").setAttribute("data-ui-pressed", "true");` },
     { name: "menu", clip: [136, 586, 232, 166], end: [200, 90], trigger: restart("#scene_menu") },
     { name: "toast", clip: [1112, 724, 312, 96], end: [450, 160], trigger: restart("#scene_toast") },
-    { name: "focus_ring", clip: [1034, 284, 112, 58], end: [120, 90], trigger: `document.querySelector("#scene_apply").setAttribute("data-ui-focus-visible", "true");` },
+    { name: "focus_ring", clip: [1046, 260, 104, 58], end: [120, 90], trigger: `document.querySelector("#scene_apply").setAttribute("data-ui-focus-visible", "true");` },
     { name: "window_focus", clip: [56, 70, 668, 200], end: [220, 160], trigger: `document.querySelector("#win_editor").classList.remove("focused"); document.querySelector("#win_files").classList.add("focused");` },
   ].filter(e => !only || only.split(",").includes(e.name));
   const jobs = [], strips = [];

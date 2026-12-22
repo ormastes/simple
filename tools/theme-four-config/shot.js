@@ -29,7 +29,8 @@ async function main() {
       await win.loadFile(job.html);
       loaded = job.html;
       await js("document.fonts.ready.then(() => true)");
-      await sleep(job.wait === undefined ? 350 : job.wait);
+      // A page at rest is taken at 1000 ms: the longest theme animation is 420 ms.
+      await sleep(job.wait === undefined ? 1000 : job.wait);
     }
     let ret = null;
     if (job.pre) ret = await js(`(async () => { ${job.pre} })()`);
@@ -49,4 +50,5 @@ async function main() {
   if (jsonArgs[1]) fs.writeFileSync(jsonArgs[1], JSON.stringify(results, null, 1));
   app.quit();
 }
+app.on("window-all-closed", () => {});
 main().catch(e => { console.error(e); app.exit(1); });

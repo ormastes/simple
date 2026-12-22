@@ -511,7 +511,7 @@
     // ---- Page wiring ----
 
     const PILL_STRIPS = '.widget-tabs,.widget-tab-bar,.widget-segmented-control,.widget-selection-pill,.widget-workspace-tabs';
-    const PILL_ACTIVE = ':scope>.tab-item.active,:scope>.tab-bar-item-active,:scope>.segment-item.active,:scope>.pill-item.active,:scope>.ws-tab.active';
+    const PILL_ACTIVE = ':scope>.tab-item.active,:scope>.tab-bar-item-active,:scope>.segment-item.active,:scope>.segment-active,:scope>.pill-item.active,:scope>.ws-tab.active';
 
     // Calls onResize(owner) when `owner` or one of its children changes size, for
     // layout changes that come without a render. The observer goes with its owner:

@@ -35,6 +35,14 @@ test('the pill follows the table from the old tab to the new one', async p => {
   }
 });
 
+test('every strip kind the renderer writes gets a pill on its active item', async p => {
+  await start(p, 'liquid_dark', '');
+  for (const [box, item, active] of [['tabs', 'tab-item', 'active'], ['tab-bar', 'tab-bar-item', 'tab-bar-item-active'], ['segmented-control', 'segment-item', 'segment-active'], ['selection-pill', 'pill-item', 'active'], ['workspace-tabs', 'ws-tab', 'active']]) {
+    await p.render(`<style>.widget-${box}{display:flex;--simple-tab-pill-background:red}</style><div class="widget-${box}" id="x"><div class="${item}" style="width:50px">A</div><div class="${item} ${active}" style="width:70px">B</div></div>`);
+    assert.deepStrictEqual(await p.js(`(s => s && [s.style.left, s.style.width])(document.querySelector('#x>.simple-tab-pill'))`), ['50px', '70px'], box);
+  }
+});
+
 test('a pill sent back in flight goes on from its position with its speed', async p => {
   await start(p, 'liquid_dark', strip(0), { clock: true });
   await p.advance(1000);

@@ -7,6 +7,8 @@
 //   electron bridge.js [--port PORT]
 //   electron bridge.js [--simple-bin ../../bin/simple --entry examples/ui/hello.ui.sdn]
 //   electron bridge.js ../../bin/simple examples/ui/hello.ui.sdn
+//   electron bridge.js --simple-app build/ui_electron.exe --entry examples/ui/hello.ui.sdn
+//     (src/app/ui.electron/app.spl built with native-build; nothing is interpreted)
 
 let electron;
 try {
@@ -40,6 +42,48 @@ let titleBarOverlayEnabled = false;
 
 function motionRuntimeScript() {
     return fs.readFileSync(path.join(__dirname, 'motion_runtime.js'), 'utf8') + '\ntrue;';
+}
+
+// The font files the themes name (--font-main, --font-code), shipped in assets/.
+const BUNDLED_FONTS = [
+    { family: 'Nunito', file: 'nunito/Nunito[wght].ttf', weight: '200 1000', stretch: '100%' },
+    { family: 'Noto Sans Mono', file: 'notosansmono/NotoSansMono[wdth,wght].ttf', weight: '100 900', stretch: '62.5% 100%' }
+];
+
+// Folders that may hold assets/: the checkout, or the resources folder of a
+// packaged app (inside or next to app.asar; Electron's fs reads both).
+function assetRoots() {
+    const resources = process.resourcesPath || '';
+    return [repoRoot, resources && path.join(resources, 'app.asar'), resources].filter(Boolean);
+}
+
+function bundledFonts(roots = assetRoots()) {
+    const fonts = [];
+    const missing = [];
+    for (const font of BUNDLED_FONTS) {
+        const file = roots.map(dir => path.join(dir, 'assets/fonts/google-fonts/ofl', font.file)).find(name => fs.existsSync(name));
+        if (file) fonts.push(Object.assign({}, font, { data: fs.readFileSync(file).toString('base64') }));
+        else missing.push(font.family);
+    }
+    return { fonts, missing };
+}
+
+// The bytes are handed to the page as FontFace objects. A URL would not work
+// everywhere: the page's origin is opaque (data:) or a server whose policy allows
+// only its own sources.
+function bundledFontsScript() {
+    const { fonts, missing } = bundledFonts();
+    if (missing.length) process.stderr.write(`[simple-electron] bundled fonts not found: ${missing.join(', ')}\n`);
+    return `(${function (list) {
+        if (window.__simpleFonts) return window.__simpleFonts;
+        window.__simpleFonts = Promise.all(list.map(function (font) {
+            const bytes = Uint8Array.from(atob(font.data), function (c) { return c.charCodeAt(0); });
+            const face = new FontFace(font.family, bytes, { weight: font.weight, stretch: font.stretch });
+            document.fonts.add(face);
+            return face.load();
+        })).then(function () { return true; });
+        return window.__simpleFonts;
+    }})(${JSON.stringify(fonts)})`;
 }
 
 // Paint the native window with the colours the rendered theme resolved to.
@@ -258,6 +302,7 @@ function parseCliArgs(argv) {
     const options = {
         port: 3000,
         simpleBin: process.env.SIMPLE_BIN || '',
+        simpleApp: process.env.SIMPLE_UI_APP || '',
         entry: process.env.SIMPLE_ENTRY || '',
         url: process.env.SIMPLE_ELECTRON_URL || ''
     };
@@ -268,6 +313,8 @@ function parseCliArgs(argv) {
             options.port = parseInt(argv[++i], 10);
         } else if (arg === '--simple-bin' && i + 1 < argv.length) {
             options.simpleBin = argv[++i];
+        } else if (arg === '--simple-app' && i + 1 < argv.length) {
+            options.simpleApp = argv[++i];
         } else if (arg === '--entry' && i + 1 < argv.length) {
             options.entry = argv[++i];
         } else if (arg === '--url' && i + 1 < argv.length) {
@@ -276,7 +323,7 @@ function parseCliArgs(argv) {
             positional.push(arg);
         }
     }
-    if (!options.simpleBin && positional.length > 0) {
+    if (!options.simpleBin && !options.simpleApp && positional.length > 0) {
         options.simpleBin = positional[0];
     }
     if (!options.entry && positional.length > 1) {
@@ -315,11 +362,13 @@ function simpleProcessArgs(entry) {
     return ['run', electronAppEntryPath(), resolvedEntry];
 }
 
-function startSimpleProcess(simpleBin, entry) {
-    if (!simpleBin || !entry) {
+function startSimpleProcess({ simpleBin, simpleApp, entry }) {
+    if (!(simpleBin || simpleApp) || !entry) {
         return null;
     }
-    const child = spawn(resolveInputPath(simpleBin), simpleProcessArgs(entry), {
+    // A native UI program takes only the page; `simple` runs app.spl for it.
+    const args = simpleApp ? [resolveInputPath(entry)] : simpleProcessArgs(entry);
+    const child = spawn(resolveInputPath(simpleApp || simpleBin), args, {
         cwd: repoRoot,
         stdio: ['pipe', 'pipe', 'pipe'],
         env: {
@@ -346,7 +395,12 @@ function startSimpleProcess(simpleBin, entry) {
     child.stderr.on('data', chunk => {
         process.stderr.write(`[simple-electron] ${chunk}`);
     });
+    // Input can still be on its way when the program ends; an unhandled write
+    // error would stop the window behind Electron's error box.
+    child.stdin.on('error', () => {});
     child.on('exit', code => {
+        if (simpleProcess === child) simpleProcess = null;
+        if (code) process.stderr.write(`[simple-electron] the UI program ended with exit code ${code}\n`);
         if (mainWindow) {
             mainWindow.webContents.executeJavaScript(`
                 window.__SIMPLE_ELECTRON_EXIT_CODE__ = ${Number(code || 0)};
@@ -884,7 +938,7 @@ function shellUrl() {
     if (options.url) {
         return options.url;
     }
-    if (options.simpleBin && options.entry) {
+    if ((options.simpleBin || options.simpleApp) && options.entry) {
         return initialShellHtml();
     }
     return `http://localhost:${options.port}`;
@@ -944,8 +998,11 @@ if (app) app.whenReady().then(() => {
         });
     }
 
-    // Once per loaded page; the runtime itself ignores a second injection.
+    // Once per loaded page; both ignore a second injection.
     mainWindow.webContents.on('did-finish-load', () => {
+        mainWindow.webContents.executeJavaScript(bundledFontsScript()).catch(err => {
+            process.stderr.write(`[simple-electron] fonts: ${err}\n`);
+        });
         mainWindow.webContents.executeJavaScript(motionRuntimeScript()).catch(err => {
             process.stderr.write(`[simple-electron] motion runtime: ${err}\n`);
         });
@@ -953,7 +1010,7 @@ if (app) app.whenReady().then(() => {
 
     mainWindow.loadURL(shellUrl());
     mainWindow.webContents.once('did-finish-load', () => {
-        startSimpleProcess(options.simpleBin, options.entry);
+        startSimpleProcess(options);
     });
 
     // Forward window events to Simple process
@@ -1017,6 +1074,8 @@ if (app) app.on('window-all-closed', () => {
 
 module.exports = {
     applyWindowColors,
+    bundledFonts,
+    bundledFontsScript,
     commonInputEnvelope,
     electronWmInitScript,
     formatElectronWindowTitle,
