@@ -31,7 +31,9 @@ const ROOT_ATTR_NAMES = [
     'contrast', 'density', 'wallpaper', 'backdrop-motion', 'backdrop-intensity',
     'dock-magnification', 'dock-visibility', 'surface-depth', 'traffic-side',
     'chrome-verbosity', 'window-transition', 'accent', 'focus-mode', 'quiet-mode',
-    'icon-mask', 'corner-radius', 'workspace'
+    'icon-mask', 'corner-radius', 'workspace',
+    // Theme tiers of doc/05_design/theme_pro_four_config.md section 3.4.
+    'fx', 'motion-driver'
 ].map(name => 'data-wm-' + name);
 
 function parseRootAttrs(rootAttrs) {
