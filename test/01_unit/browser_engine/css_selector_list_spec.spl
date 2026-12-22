@@ -1,0 +1,70 @@
+"""
+## Purpose and audience
+How one CSS selector list is split, and that its length is not limited: a list
+of 17 and more entries used to be dropped whole, with its rule. Readers:
+maintainers of selector matching.
+"""
+# @cover src/lib/gc_async_mut/gpu/browser_engine/css_selector_list.spl
+use std.spec
+use std.gc_async_mut.gpu.browser_engine.css_selector_list.{css_selector_list_split}
+use std.gc_async_mut.gpu.browser_engine.style.supports.{eval_supports_query}
+
+val SL_NO_GUARD: i32 = 100000
+
+# `.c1, .c2, ... .cN`
+fn sl_classes(n: i32) -> text:
+    var parts: [text] = []
+    var i: i32 = 1
+    while i <= n:
+        parts.push(".c" + i.to_text())
+        i = i + 1
+    parts.join(", ")
+
+# "<count> <first> <last>" of the split list, "invalid" for an empty result.
+fn sl_ends(list: text, cap: i32) -> text:
+    val entries = css_selector_list_split(list, cap)
+    val n = entries.len() as i32
+    if n == 0:
+        return "invalid"
+    n.to_text() + " " + entries[0] + " " + entries[n - 1]
+
+fn sl_joined(list: text) -> text:
+    css_selector_list_split(list, SL_NO_GUARD).join("|")
+
+fn sl_supports(head: text, n: i32, tail: text) -> bool:
+    eval_supports_query("selector(" + head + sl_classes(n) + tail + ")")
+
+describe "CSS selector list":
+    it "keeps every entry of a list of any length":
+        expect(sl_ends(sl_classes(1), SL_NO_GUARD)).to_equal("1 .c1 .c1")
+        expect(sl_ends(sl_classes(16), SL_NO_GUARD)).to_equal("16 .c1 .c16")
+        expect(sl_ends(sl_classes(17), SL_NO_GUARD)).to_equal("17 .c1 .c17")
+        expect(sl_ends(sl_classes(46), SL_NO_GUARD)).to_equal("46 .c1 .c46")
+        expect(sl_ends(sl_classes(5000), SL_NO_GUARD)).to_equal("5000 .c1 .c5000")
+
+    it "splits only on commas outside brackets, quotes and escapes":
+        expect(sl_joined(" a , :is(b, c) d,[x=\"1,2\"], .e\\,f ")).to_equal("a|:is(b, c) d|[x=\"1,2\"]|.e\\,f")
+        expect(sl_joined(":not(:is(a, b), c)")).to_equal(":not(:is(a, b), c)")
+
+    it "calls a malformed list invalid, whatever its length":
+        expect(sl_ends("", SL_NO_GUARD)).to_equal("invalid")
+        expect(sl_ends("a,,b", SL_NO_GUARD)).to_equal("invalid")
+        expect(sl_ends("a,", SL_NO_GUARD)).to_equal("invalid")
+        expect(sl_ends(":is(a", SL_NO_GUARD)).to_equal("invalid")
+        expect(sl_ends("a)", SL_NO_GUARD)).to_equal("invalid")
+        expect(sl_ends("[a", SL_NO_GUARD)).to_equal("invalid")
+        expect(sl_ends("[x='1]", SL_NO_GUARD)).to_equal("invalid")
+
+    it "drops only the entries past the guard, and still checks them":
+        expect(sl_ends("a,b,c", 3)).to_equal("3 a c")
+        expect(sl_ends("a,b,c,d,e", 3)).to_equal("3 a c")
+        expect(sl_ends("a,b,c,d,", 3)).to_equal("invalid")
+
+describe "@supports selector()":
+    it "accepts long lists":
+        expect(sl_supports("", 16, "")).to_equal(true)
+        expect(sl_supports("", 17, "")).to_equal(true)
+        expect(sl_supports("", 46, "")).to_equal(true)
+        expect(sl_supports(":is(", 17, ")")).to_equal(true)
+        expect(sl_supports(":not(", 40, ")")).to_equal(true)
+        expect(sl_supports("", 20, ",")).to_equal(false)
