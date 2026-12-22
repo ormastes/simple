@@ -818,11 +818,19 @@ pub(in crate::hir::lower) fn invalidate_presence_guarded_places_in_expr(
             kernel,
             grid,
             block,
+            stream,
+            shared,
             args,
         } => {
             invalidate_presence_guarded_places_in_expr(kernel, local_bindings, ctx, walk_bodies);
             invalidate_presence_guarded_places_in_expr(grid, local_bindings, ctx, walk_bodies);
             invalidate_presence_guarded_places_in_expr(block, local_bindings, ctx, walk_bodies);
+            if let Some(s) = stream {
+                invalidate_presence_guarded_places_in_expr(s, local_bindings, ctx, walk_bodies);
+            }
+            if let Some(sh) = shared {
+                invalidate_presence_guarded_places_in_expr(sh, local_bindings, ctx, walk_bodies);
+            }
             for arg in args {
                 invalidate_presence_guarded_places_in_expr(&arg.value, local_bindings, ctx, walk_bodies);
             }

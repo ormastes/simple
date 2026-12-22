@@ -614,12 +614,14 @@ pub enum Expr {
         callee: Box<Expr>,
         args: Vec<Argument>,
     },
-    /// CUDA kernel launch: kernel<<<grid: (gx,gy,gz), block: (bx,by,bz)>>>(args)
+    /// CUDA kernel launch: kernel<<<grid: (gx,gy,gz), block: (bx,by,bz)[, stream: s][, shared: n]>>>(args)
     /// Desugars to a regular Call in interpreter mode.
     KernelLaunch {
         kernel: Box<Expr>,
         grid: Box<Expr>,
         block: Box<Expr>,
+        stream: Option<Box<Expr>>,
+        shared: Option<Box<Expr>>,
         args: Vec<Argument>,
     },
     MethodCall {
