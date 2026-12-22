@@ -174,16 +174,54 @@ function simpleDomRuntime() {
         if (end !== null) el.setSelectionRange(start, end);
     }
 
+    function morphHtml(el, html) {
+        // Nothing to preserve in an empty container.
+        if (!el.firstChild) {
+            el.innerHTML = html;
+            return;
+        }
+        var template = document.createElement('template');
+        template.innerHTML = html;
+        morphChildren(el, template.content);
+    }
+
+    function byId(el, id) {
+        return Array.from(el.querySelectorAll('[id]')).find(function(node) { return node.id === id; }) || null;
+    }
+
     return {
-        morphHtml: function(el, html) {
-            // Nothing to preserve in an empty container.
-            if (!el.firstChild) {
-                el.innerHTML = html;
-                return;
+        morphHtml: morphHtml,
+        // The one render path, for the main view and for every MDI window body:
+        // patch, restore what a replaced node lost, then tell the page runtime.
+        // beforeEvent (optional) runs once the new markup is in place.
+        render: function(el, html, envelope, beforeEvent) {
+            var active = document.activeElement;
+            var activeId = active && active.id && el.contains(active) ? active.id : '';
+            var selection = null;
+            if (activeId && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA') && typeof active.selectionStart === 'number') {
+                selection = [active.selectionStart, active.selectionEnd];
             }
-            var template = document.createElement('template');
-            template.innerHTML = html;
-            morphChildren(el, template.content);
+            var pageX = window.scrollX, pageY = window.scrollY, ownTop = el.scrollTop;
+            var scrolled = Array.from(el.querySelectorAll('[id]')).filter(function(node) { return node.scrollTop; })
+                .map(function(node) { return { node: node, id: node.id, top: node.scrollTop }; });
+            morphHtml(el, html);
+            // Nodes that were kept still have their state; only look for replaced ones.
+            scrolled.forEach(function(old) {
+                var now = byId(el, old.id);
+                if (now && now !== old.node) now.scrollTop = old.top;
+            });
+            if (ownTop) el.scrollTop = ownTop;
+            if (pageX || pageY) window.scrollTo(pageX, pageY);
+            var focus = activeId ? byId(el, activeId) : null;
+            if (focus && focus !== active) {
+                focus.focus();
+                if (selection) {
+                    // Throws for input types without a text selection.
+                    try { focus.setSelectionRange(selection[0], selection[1]); } catch (_e) {}
+                }
+            }
+            if (beforeEvent) beforeEvent();
+            window.dispatchEvent(new CustomEvent('simple-render', { detail: { html: html, envelope: envelope } }));
         },
         // attrs replaces what earlier renders applied; {} clears.
         applyRootAttrs: function(attrs) {
@@ -262,60 +300,8 @@ function renderEnvelopeScript(msg) {
                 document.body.innerHTML = '<div id="app"></div>';
                 el = document.getElementById('app');
             }
-            var activeEl = document.activeElement;
-            var activeId = (activeEl && activeEl.id) ? activeEl.id : '';
-            var activeSelStart = null;
-            var activeSelEnd = null;
-            if (activeEl && (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA')) {
-                try {
-                    if (typeof activeEl.selectionStart === 'number') activeSelStart = activeEl.selectionStart;
-                    if (typeof activeEl.selectionEnd === 'number') activeSelEnd = activeEl.selectionEnd;
-                } catch (_e) {}
-            }
-            var winScrollX = typeof window.scrollX === 'number' ? window.scrollX : 0;
-            var winScrollY = typeof window.scrollY === 'number' ? window.scrollY : 0;
-            var appScrollTop = el.scrollTop || 0;
-            var scrollById = {};
-            if (el.querySelectorAll) {
-                var scrollNodes = el.querySelectorAll('[id]');
-                for (var si = 0; si < scrollNodes.length; si++) {
-                    var sn = scrollNodes[si];
-                    if (sn && sn.id && sn.scrollTop) {
-                        scrollById[sn.id] = { node: sn, top: sn.scrollTop };
-                    }
-                }
-            }
-            window.__simpleDom.morphHtml(el, ${JSON.stringify(bodyHtml)});
-            if (appScrollTop) {
-                el.scrollTop = appScrollTop;
-            }
-            var scrollIds = Object.keys(scrollById);
-            for (var sj = 0; sj < scrollIds.length; sj++) {
-                var sid = scrollIds[sj];
-                var restoredScroll = document.getElementById(sid);
-                if (restoredScroll && restoredScroll !== scrollById[sid].node) {
-                    restoredScroll.scrollTop = scrollById[sid].top;
-                }
-            }
-            if (typeof window.scrollTo === 'function' && (winScrollX || winScrollY)) {
-                window.scrollTo(winScrollX, winScrollY);
-            }
-            if (activeId) {
-                var restoredFocus = document.getElementById(activeId);
-                if (restoredFocus && restoredFocus !== activeEl && typeof restoredFocus.focus === 'function') {
-                    restoredFocus.focus();
-                    if ((restoredFocus.tagName === 'INPUT' || restoredFocus.tagName === 'TEXTAREA') &&
-                        activeSelStart !== null && typeof restoredFocus.setSelectionRange === 'function') {
-                        try {
-                            restoredFocus.setSelectionRange(activeSelStart, activeSelEnd !== null ? activeSelEnd : activeSelStart);
-                        } catch (_e2) {}
-                    }
-                }
-            }
+            window.__simpleDom.render(el, ${JSON.stringify(bodyHtml)}, window.__SIMPLE_WEB_RENDER_ENVELOPE__);
         })();
-        window.dispatchEvent(new CustomEvent('simple-render', {
-            detail: { html: ${JSON.stringify(bodyHtml)}, envelope: window.__SIMPLE_WEB_RENDER_ENVELOPE__ }
-        }));
         window.__simpleDom.themeColors();
     `;
 }

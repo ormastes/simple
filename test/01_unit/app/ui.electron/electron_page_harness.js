@@ -74,8 +74,9 @@ async function inside(tests) {
     win.webContents.setFrameRate(60);
     win.webContents.on('paint', () => {});
     const js = source => win.webContents.executeJavaScript(source, true);
+    const cdp = (method, params) => win.webContents.debugger.sendCommand(method, params);
     const page = {
-      win, js,
+      win, js, cdp,
       // Runs fn(...args) in the page.
       call: (f, ...args) => js(`(${f})(...${JSON.stringify(args)})`),
       sent: () => sent,
@@ -100,19 +101,17 @@ async function inside(tests) {
         await page.frames();
       },
       async ime(text) {
-        const dbg = win.webContents.debugger;
-        if (!dbg.isAttached()) dbg.attach('1.3');
-        await dbg.sendCommand('Input.imeSetComposition', { text, selectionStart: text.length, selectionEnd: text.length });
+        await cdp('Input.imeSetComposition', { text, selectionStart: text.length, selectionEnd: text.length });
       },
       async commit(text) {
-        const dbg = win.webContents.debugger;
-        if (!dbg.isAttached()) dbg.attach('1.3');
-        await dbg.sendCommand('Input.insertText', { text });
+        await cdp('Input.insertText', { text });
       }
     };
     try {
       await win.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent('<!doctype html><html><head><meta charset="utf-8"></head><body><div id="app"></div></body></html>'));
-      win.webContents.focus();
+      // Focus events fire whichever window has the desktop focus.
+      win.webContents.debugger.attach('1.3');
+      await cdp('Emulation.setFocusEmulationEnabled', { enabled: true });
       await fn(page);
       console.log('ok -', name);
     } catch (e) {
