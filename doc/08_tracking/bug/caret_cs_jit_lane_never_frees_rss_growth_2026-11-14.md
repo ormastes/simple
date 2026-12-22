@@ -923,4 +923,4 @@ Honest boundaries (remain open):
 - **Verification (MIR unit specs):**
   - `test/01_unit/compiler/50.mir/rc_stage3_codepoints_and_style_temp_free_spec.spl`: `5/5 PASS`
   - `test/01_unit/compiler/50.mir/returned_struct_arg_temp_free_spec.spl`, `rc_stage3_user_array_explicit_free_spec.spl`, `rc_stage3_fresh_and_borrowing_text_spec.spl`, `named_literal_arg_temp_free_spec.spl`: all PASS.
-- **Status:** Remains `open` honestly: returned-accumulator `var` strings (`style_to_ansi` `var result`, `_cs_fit_impl`) are intentionally untouched without a full alias proof, and native `cs_main` RSS re-measurement requires a Stage-2 compiler rebuild containing these `.spl` MIR fixes.
+- **Status:** Remains `open` honestly: merged in PR `#19464` (`f44a9429e0d`, head `2b8911c1b6d`, Neon `APPROVE_FOR_LAND`); returned-accumulator `var` strings (`style_to_ansi` `var result`, `_cs_fit_impl`) are intentionally untouched without a full alias proof, and native `cs_main` RSS re-measurement requires a Stage-2 compiler rebuild containing these `.spl` MIR fixes.

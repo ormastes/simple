@@ -50,6 +50,7 @@ fn main():
    mode (`SafetyChecker.with_lenient_mode()` / driver `SafetyPassSeverity` Advisory & Warn)
    so unmigrated corpus tests stay green. Covered by
    `test/01_unit/compiler/semantics/fn_method_self_mutation_e1052_spec.spl` (5/5).
+   Merged in PR `#19456` (`9d843521c9f`, head `defb9f052c6`, Neon `APPROVE_FOR_LAND`).
 3. **Native codegen (OPEN):** Stage 1/2 native probe recorded 2026-12-16 matches seed
    `run` (`RESULT n=2 caller_len=2 x=1`); native Stage 2 rebuild carrying the new
    self-hosted `E1052` check and owner semantic ruling on container push copy vs
