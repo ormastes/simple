@@ -71,11 +71,14 @@ function wire(S) {
       if (h.hasAttribute("role")) h.setAttribute("aria-checked", String(on));
       if (toggled === "checked") h.querySelector(".check-box").textContent = on ? "\u2713" : "";
     }
-    if (/^tab\d$/.test(id)) { choose(h, h.parentElement.querySelectorAll(".tab-item"), "active", "aria-selected"); window.dispatchEvent(new Event("simple-render")); }
+    if (/^tab\d$/.test(id) && h.getAttribute("aria-disabled") !== "true") { choose(h, h.parentElement.querySelectorAll(".tab-item"), "active", "aria-selected"); window.dispatchEvent(new Event("simple-render")); }
     if (id === "menu-trigger") { const r = h.getBoundingClientRect(); add(`<div class="widget-context-menu" data-h="menu"${S.roles && S.roles.items ? ' role="menu"' : ""} style="position:fixed;left:${r.left}px;top:${r.bottom + 4}px;min-width:200px;z-index:41">${S.menu.map((m, i) => `<div class="context-item"${S.roles && S.roles.items ? ' role="menuitem" data-action="menu_' + i + '" tabindex="' + (i ? -1 : 0) + '"' : ""}>${m}</div>`).join("")}</div>`); }
     if (id === "dialog-trigger") add(`<div class="widget-dialog-overlay"><div class="widget-dialog" data-h="dialog"><div class="dialog-title">${S.dialog.title}</div><div class="dialog-content"><p>${S.dialog.body}</p><div style="display:flex;gap:10px;justify-content:flex-end"><button type="button" class="widget-button">${S.dialog.cancel}</button><button type="button" class="widget-button primary">${S.dialog.ok}</button></div></div></div></div>`);
     if (id === "toast-trigger") add(`<div class="widget-toast success" data-h="toast" style="position:fixed;right:32px;bottom:32px;z-index:40"><div><strong>${S.toast.title}</strong><div>${S.toast.body}</div></div></div>`);
   });
+  // The third tab as the renderer writes a disabled one.
+  const off = location.search.includes("disabledtab") && q("tab2");
+  if (off && off.hasAttribute("role")) { off.setAttribute("aria-disabled", "true"); off.tabIndex = -1; off.removeAttribute("data-action"); }
   window.dispatchEvent(new Event("simple-render"));
   window.__ready = true;
 }

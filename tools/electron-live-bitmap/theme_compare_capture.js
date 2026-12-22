@@ -1,6 +1,6 @@
 // Electron main process of the theme comparison. One pass per process.
 "use strict";
-const { app, BrowserWindow, session, screen, nativeImage } = require("electron");
+const { app, BrowserWindow, session, screen, nativeImage, powerSaveBlocker } = require("electron");
 const fs = require("fs");
 const path = require("path");
 const { pathToFileURL } = require("url");
@@ -37,7 +37,14 @@ const HELPERS = `window.__t = (() => {
   const anims = () => roots().flatMap(r => r.getAnimations ? r.getAnimations() : []).filter((a, i, all) => all.indexOf(a) === i);
   const styleAll = (id, css) => { for (const r of roots()) { const s = document.createElement("style"); s.className = id; s.textContent = css; (r === document ? document.head : r).appendChild(s); } };
   const unstyle = id => { for (const r of roots()) for (const s of r.querySelectorAll("style." + id)) s.remove(); };
-  return { roots, q, up, inside, rect, active, anims, styleAll, unstyle };
+  // A radio group's items, their own mark and the row around them.
+  const radios = () => Array.from(q("radio").querySelectorAll("fluent-radio, md-radio, [role=radio]"));
+  const box = e => { const r = e.getBoundingClientRect(); return { x: r.left, y: r.top, width: r.width, height: r.height, cx: r.left + r.width / 2, cy: r.top + r.height / 2 }; };
+  const radioMark = i => box(radios()[i].querySelector(".radio-mark") || radios()[i]);
+  const radioRow = i => box(radios()[i].closest("fluent-field, label") || radios()[i]);
+  // Everything a control can say about being on, open shadow roots included.
+  const state = el => { const out = [], walk = e => { out.push([e.checked, e.selected, e.active, e.getAttribute("aria-checked"), e.getAttribute("aria-selected"), e.getAttribute("aria-pressed")].join()); if (e.shadowRoot) Array.from(e.shadowRoot.children).forEach(walk); Array.from(e.children).forEach(walk); }; walk(el); if (el.parentElement && el.parentElement.activeid !== undefined) out.push(el.parentElement.activeid === el.id); return out.join(";"); };
+  return { radios, radioMark, radioRow, state, roots, q, up, inside, rect, active, anims, styleAll, unstyle };
 })(); true`;
 
 let preloadId = "";
@@ -264,12 +271,14 @@ async function states(col, mode) {
   const result = {};
   const page = `${col}_${mode}_sheet`;
   const dir = path.join(out, col, mode, "states");
-  for (const h of STATE_TARGETS) {
+  // THEME_COMPARE_TARGETS (from --targets) narrows a re-check to named controls.
+  const only = (process.env.THEME_COMPARE_TARGETS || "").split(",").filter(Boolean);
+  for (const h of only.length ? STATE_TARGETS.filter(t => only.includes(t)) : STATE_TARGETS) {
     try {
       await load(page);
       // Focus of a tab list is shown on its selected tab (roving tabindex).
       const focusOn = h === "tab1" ? "tab0" : h;
-      const r = await target(h), clip = pad(r, 8);
+      const r = h === "radio" ? await js("__t.radioMark(1)") : await target(h), clip = pad(r, 8);
       const rest = await crop(path.join(dir, `${h}-rest.png`), clip);
       await hover(r); await sleep(800);
       const entry = { media: await js('matchMedia("(hover: hover)").matches'), matchesHover: await js(`__t.q("${h}").matches(":hover")`) };
@@ -281,7 +290,7 @@ async function states(col, mode) {
       entry.pressedVsHover = diffBox(over, held).n;
       await up(r);
       await load(page);
-      const fr = await target(focusOn), fclip = pad(fr, 8);
+      const fr = h === "radio" ? await js("__t.radioRow(0)") : await target(focusOn), fclip = pad(fr, 8);
       const before = await crop(path.join(dir, `${h}-unfocused.png`), fclip);
       if (await tabInto(focusOn)) {
         await sleep(800);
@@ -307,6 +316,60 @@ async function motionDrop(col, mode) {
       result[name] = await js(`!!__t.q("${h}")`) ? await droppedFrames(`${col}_${mode}_app`, name, h) : null;
     } catch (e) { result[name] = { error: e.message }; }
   }
+  return result;
+}
+
+// ---- keys ----
+// Space and Enter on a focused control, and a disabled tab where the library has one.
+const PRESS = { Space: { key: " ", code: "Space", windowsVirtualKeyCode: 32, text: " " }, Enter: { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r" } };
+async function press(name) { await cdp("Input.dispatchKeyEvent", { type: "keyDown", ...PRESS[name] }); await cdp("Input.dispatchKeyEvent", { type: "keyUp", ...PRESS[name], text: undefined }); }
+async function keys(col, mode) {
+  const page = `${col}_${mode}_sheet`, result = {};
+  const items = { "checkbox-off": '__t.q("checkbox-off")', "switch-off": '__t.q("switch-off")', radio: "__t.radios()[1]", tab1: '__t.q("tab1")' };
+  for (const [h, el] of Object.entries(items)) {
+    result[h] = {};
+    for (const name of Object.keys(PRESS)) {
+      try {
+        await load(page);
+        const before = await js(`__t.state(${el})`);
+        // Toggles are reached with Tab. An unselected item of a group has no
+        // Tab stop, so focus is put on it directly.
+        let focused;
+        if (h === "radio" || h === "tab1") focused = await js(`(() => { const e = ${el}; e.focus(); return __t.inside(e, __t.active()); })()`);
+        else focused = await tabInto(h);
+        await sleep(400);
+        if (!focused) result[h][name] = "no focus";
+        else if ((h === "radio" || h === "tab1") && await js(`__t.state(${el})`) !== before) result[h][name] = "selected by focus";
+        else {
+          const held = await js(`__t.state(${el})`);
+          await press(name); await sleep(400);
+          result[h][name] = await js(`__t.state(${el})`) !== held ? "toggles" : "nothing";
+        }
+      } catch (e) { result[h][name] = "failed: " + e.message; }
+    }
+  }
+  try {
+    await load(page, "disabledtab");
+    if (!await js('(() => { const e = __t.q("tab2"); return !!e && (e.disabled === true || e.hasAttribute("disabled") || e.getAttribute("aria-disabled") === "true"); })()')) result.disabledTab = "not offered";
+    else {
+      const r = await target("tab2"), clip = pad(r, 4), dir = path.join(out, col, mode, "states");
+      const rest = await crop(path.join(dir, "tabx-rest.png"), clip);
+      await hover(r); await sleep(800);
+      const over = diffBox(rest, await crop(path.join(dir, "tabx-hover.png"), clip)).n;
+      const before = await js('__t.state(__t.q("tab2"))');
+      await down(r); await sleep(500);
+      const held = diffBox(rest, await crop(path.join(dir, "tabx-pressed.png"), clip)).n;
+      await up(r); await sleep(400);
+      const selected = await js('__t.state(__t.q("tab2"))') !== before;
+      await load(page, "disabledtab");
+      let landed = "tabs not reached by Tab";
+      if (await tabInto("tab0")) {
+        for (let i = 0; i < 2; i++) { await key("ArrowRight", "ArrowRight", 39); await sleep(300); }
+        landed = await js('__t.inside(__t.q("tab2"), __t.active())');
+      }
+      result.disabledTab = { hover: over, pressed: held, selectedByClick: selected, arrowLandsOnIt: landed };
+    }
+  } catch (e) { result.disabledTab = "failed: " + e.message; }
   return result;
 }
 
@@ -525,6 +588,9 @@ function merge(key, value) {
 }
 
 app.whenReady().then(async () => {
+  // Keeps the display from going to sleep while a pass runs, for every column.
+  // It does not wake a display that is already off; no input is simulated.
+  powerSaveBlocker.start("prevent-display-sleep");
   const gpu = await app.getGPUInfo("complete").catch(e => ({ error: e.message }));
   merge(["_control", "gpu", "result"], { features: app.getGPUFeatureStatus(), renderer: gpu.auxAttributes && gpu.auxAttributes.glRenderer, devices: (gpu.gpuDevice || []).map(d => ({ vendorId: d.vendorId, deviceId: d.deviceId, driverVersion: d.driverVersion, active: d.active })) });
   const blocked = [];
@@ -549,7 +615,7 @@ app.whenReady().then(async () => {
     let cols = cfg.columns.map(c => c.id);
     const rot = Number(process.env.THEME_COMPARE_ROTATE || 0);
     cols = cols.slice(rot).concat(cols.slice(0, rot));
-    const fn = { stills, contrast, states, motion, motiondrop: motionDrop, reduced, frames }[PASS];
+    const fn = { stills, contrast, states, motion, motiondrop: motionDrop, reduced, frames, keys }[PASS];
     for (const mode of ["light", "dark"]) for (const col of cols) {
       console.log(PASS, col, mode);
       try {

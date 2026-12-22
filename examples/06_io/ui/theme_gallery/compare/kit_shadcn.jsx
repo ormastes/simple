@@ -48,7 +48,7 @@ export default {
   ),
   ToastHost: () => <Toaster theme={MODE} />,
   showToast: t => toast(t.title, { description: t.body, duration: 600000 }),
-  Tabs: ({ items }) => <Tb defaultValue={items[0]} data-h="tabs"><TabsList>{items.map((n, i) => <TabsTrigger key={n} value={n} data-h={"tab" + i}>{n}</TabsTrigger>)}</TabsList></Tb>,
+  Tabs: ({ items }) => <Tb defaultValue={items[0]} data-h="tabs"><TabsList>{items.map((n, i) => <TabsTrigger key={n} value={n} disabled={i === 2 && location.search.includes("disabledtab")} data-h={"tab" + i}>{n}</TabsTrigger>)}</TabsList></Tb>,
   Field: ({ h, label, ...p }) => <div style={stack}><Label>{label}</Label><Input data-h={h} {...p} /></div>,
   Area: ({ h, label, ...p }) => <div style={stack}><Label>{label}</Label><Textarea data-h={h} {...p} /></div>,
   Switch: ({ h, label, ...p }) => <Label style={pair}><Sw data-h={h} {...p} />{label}</Label>,

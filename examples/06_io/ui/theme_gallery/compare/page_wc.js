@@ -46,7 +46,7 @@ function fluent() {
    <fluent-dropdown data-h="select" value="0"><fluent-listbox>${each(q.select, (o, i) => `<fluent-option value="${i}" ${i === 0 ? "selected" : ""}>${o}</fluent-option>`)}</fluent-listbox></fluent-dropdown>
    <fluent-progress-bar data-h="progress" value="${q.progress}" max="100"></fluent-progress-bar>
    <div class="row">${each(q.badges, b => `<fluent-badge>${b}</fluent-badge>`)}</div>
-   <fluent-tablist activeid="s0">${each(S.tabs, (n, i) => `<fluent-tab id="s${i}" data-h="tab${i}">${n}</fluent-tab>`)}</fluent-tablist></div>`;
+   <fluent-tablist activeid="s0">${each(S.tabs, (n, i) => `<fluent-tab id="s${i}" data-h="tab${i}" ${i === 2 && location.search.includes("disabledtab") ? "disabled" : ""}>${n}</fluent-tab>`)}</fluent-tablist></div>`;
   return { head: vars, app, sheet, wire(root) {
     const d = root.querySelector("[data-h=dialog]");
     const b = root.querySelector("[data-h=dialog-trigger]");

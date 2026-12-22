@@ -42,7 +42,7 @@ export default {
     );
   },
   showToast: t => push(t),
-  Tabs: ({ items }) => <G.Tabs defaultValue={items[0]} data-h="tabs"><G.TabsList {...glass}>{items.map((n, i) => <G.TabsTrigger key={n} value={n} data-h={"tab" + i}>{n}</G.TabsTrigger>)}</G.TabsList></G.Tabs>,
+  Tabs: ({ items }) => <G.Tabs defaultValue={items[0]} data-h="tabs"><G.TabsList {...glass}>{items.map((n, i) => <G.TabsTrigger key={n} value={n} disabled={i === 2 && location.search.includes("disabledtab")} data-h={"tab" + i}>{n}</G.TabsTrigger>)}</G.TabsList></G.Tabs>,
   Field: ({ h, label, ...p }) => <div style={stack}><G.Label>{label}</G.Label><G.Input {...glass} data-h={h} {...p} /></div>,
   Area: ({ h, label, ...p }) => <div style={stack}><G.Label>{label}</G.Label><G.Textarea {...glass} data-h={h} {...p} /></div>,
   Switch: ({ h, label, ...p }) => <G.Label style={pair}><G.Switch data-h={h} {...p} />{label}</G.Label>,

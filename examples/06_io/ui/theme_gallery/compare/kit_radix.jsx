@@ -32,7 +32,7 @@ export default {
   ),
   ToastHost: null, // Radix Themes ships no toast.
   showToast: () => {},
-  Tabs: ({ items }) => <R.Tabs.Root defaultValue={items[0]} data-h="tabs"><R.Tabs.List>{items.map((n, i) => <R.Tabs.Trigger key={n} value={n} data-h={"tab" + i}>{n}</R.Tabs.Trigger>)}</R.Tabs.List></R.Tabs.Root>,
+  Tabs: ({ items }) => <R.Tabs.Root defaultValue={items[0]} data-h="tabs"><R.Tabs.List>{items.map((n, i) => <R.Tabs.Trigger key={n} value={n} disabled={i === 2 && location.search.includes("disabledtab")} data-h={"tab" + i}>{n}</R.Tabs.Trigger>)}</R.Tabs.List></R.Tabs.Root>,
   Field: ({ h, label, ...p }) => <label style={stack}><R.Text size="2">{label}</R.Text><R.TextField.Root data-h={h} {...p} /></label>,
   Area: ({ h, label, ...p }) => <label style={stack}><R.Text size="2">{label}</R.Text><R.TextArea data-h={h} {...p} /></label>,
   Switch: ({ h, label, ...p }) => <label style={pair}><R.Switch data-h={h} {...p} /><R.Text size="2">{label}</R.Text></label>,

@@ -23,7 +23,7 @@ let themesRoot = themesRepo;
 const out = path.join(path.resolve(arg("out", "C:/dev/wt/theme-gallery-out")), "compare");
 const electron = process.env.ELECTRON_BIN || path.join(repo, "tools/electron-shell/node_modules/electron/dist/electron.exe");
 const only = arg("only", "");
-const passes = arg("passes", "stills,contrast,states,reduced,motion,frames,montage").split(",");
+const passes = arg("passes", "stills,contrast,states,keys,reduced,motion,frames,montage").split(",");
 const runs = Number(arg("runs", "3"));
 const posix = p => p.replace(/\\/g, "/");
 const nm = path.join(refs, "node_modules");
@@ -286,9 +286,14 @@ const hostLoad = () => {
   }
   return { at: new Date().toISOString(), cpuBusyPct: Math.round(100 * (1 - (b.idle - a.idle) / (b.all - a.all))), freeGB: Math.round(os.freemem() / 1e9), processes: heavy };
 };
+// Whether the console display is on, and how long nobody has touched the PC.
+const display = () => {
+  const [state, idle] = (cp.spawnSync("pwsh", ["-NoProfile", "-File", path.join(__dirname, "display_state.ps1")], { encoding: "utf8" }).stdout || "unknown -1").trim().split(" ");
+  return { display: state, idleSeconds: Number(idle) };
+};
 const loads = [];
 function recordLoad(pass) {
-  const load = { pass, ...hostLoad() };
+  const load = { pass, ...display(), ...hostLoad() };
   loads.push(load);
   console.log("load", JSON.stringify(load));
   const file = path.join(out, "meta.json");
@@ -325,6 +330,8 @@ function electronRun(env, flags) {
   const base = { THEME_COMPARE_CFG: cfgFile };
   // The load-sensitive passes (frames, then motion) come first, so other heavy
   // work only has to be kept away from the start of the run.
+  const targets = arg("targets", "");
+  if (targets) base.THEME_COMPARE_TARGETS = targets;
   const onePass = pass => { recordLoad(pass); console.log(pass, "exit", electronRun({ ...base, THEME_COMPARE_PASS: pass }, [])); };
   if (passes.includes("frames")) {
     // Three runs per setting, column order rotated, throttled (vsync) and unthrottled.
