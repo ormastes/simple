@@ -328,7 +328,7 @@ function electronRun(env, flags) {
   if (oursBuilt) oursMeta.appScripts = "preload.js and motion_runtime.js from " + themesRef + (git(["rev-list", "--parents", "-n", "1", "HEAD"]).split(" ").length > 2 ? " (local merge of " + git(["rev-list", "--parents", "-n", "1", "HEAD"]).split(" ").slice(1).map(p => p.slice(0, 13)).join(" and ") + ")" : "") + "; keyboard markup as the ref's renderer writes it: " + Object.entries(refRoles()).map(([k, v]) => k + (v ? " yes" : " no")).join(", ");
   fs.writeFileSync(cfgFile, JSON.stringify(cfg, null, 1));
   const version = fs.readFileSync(path.join(path.dirname(electron), "version"), "utf8").trim();
-  fs.writeFileSync(path.join(out, "meta.json"), JSON.stringify({ electron: version, electronBin: posix(electron), ours: oursMeta, adds, licences: licences(), buildFailures: failures, host: { cpus: os.cpus().length }, fontInjection: FONTS, wallpaper: { light: "liquid_light --app-background-image", dark: "liquid_dark --app-background-image" } }, null, 1));
+  fs.writeFileSync(path.join(out, "meta.json"), JSON.stringify({ electron: version, electronBin: posix(electron), ours: oursMeta, adds, licences: licences(), buildFailures: failures, loads, host: { cpus: os.cpus().length }, fontInjection: FONTS, wallpaper: { light: "liquid_light --app-background-image", dark: "liquid_dark --app-background-image" } }, null, 1));
   console.log("built " + built.length + " columns, electron " + version);
   const base = { THEME_COMPARE_CFG: cfgFile };
   // The load-sensitive passes (frames, then motion) come first, so other heavy
