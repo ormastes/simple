@@ -302,10 +302,21 @@ impl InterpreterBackendImpl:
                 val is_shr = match bin_op_t:
                     case HirBinOp.Shr: true
                     case _: false
-                val need_left_u = is_shr or (lv.is_int() and not rv.is_int())
-                val need_right_u = rv.is_int() and not lv.is_int()
-                val left_u = if need_left_u: interp_hir_expr_unsigned(left) else: false
-                val right_u = if need_right_u: interp_hir_expr_unsigned(right) else: false
+                # HIR lowering stamps an operand with its type only where the
+                # signedness matters (a `>>`, a u64 beside it, a narrow type),
+                # so the untyped i64 path costs one field test for each side.
+                var left_u = false
+                var right_u = false
+                if left.has_type_ or right.has_type_:
+                    # `/ % < <= > >= == !=` of two ints go by value when a side
+                    # is unsigned (interpreter_binop.spl, interp_mixed_order).
+                    val by_value_op = match bin_op_t:
+                        case HirBinOp.Div | HirBinOp.Mod | HirBinOp.Lt | HirBinOp.LtEq | HirBinOp.Gt | HirBinOp.GtEq | HirBinOp.Eq | HirBinOp.NotEq: lv.is_int() and rv.is_int()
+                        case _: false
+                    if left.has_type_ and (is_shr or by_value_op or (lv.is_int() and not rv.is_int())):
+                        left_u = interp_hir_expr_unsigned(left)
+                    if right.has_type_ and (by_value_op or (rv.is_int() and not lv.is_int())):
+                        right_u = interp_hir_expr_unsigned(right)
                 val bo_res = self.eval_binop_values(bin_op_t, lv, rv, left_u, right_u, ctx, expr.span)
                 if tracing:
                     itrace("[EE] Binary eval_binop returned nil={bo_res == nil}")
@@ -476,14 +487,16 @@ impl InterpreterBackendImpl:
                                 if val alias_mod = self.alias_target_module(cname_t, cs_sym.id, ctx):
                                     val alias_ctx = self.module_context(alias_mod, ctx)
                                     if val alias_fn = self.resolve_function_by_name(cname_t, alias_ctx):
-                                        self.validate_call_args_contextual_integers(alias_fn, cp_args, 0, ctx)?
+                                        if self.validate_call_args_contextual_integers(alias_fn, cp_args, 0, ctx)?:
+                                            arg_values = self.narrow_array_literal_args(alias_fn.params, cp_args, 0, arg_values)
                                         val alias_depth = self.copyout_begin(ctx)
                                         if interp_publish_wanted(cp_kept, arg_values):
                                             interp_call_publish_args(alias_depth, cp_kept, call_args_t, arg_values)
                                         val alias_res = self.dispatch_hir_call(alias_fn, arg_values, alias_ctx)
                                         return self.copyout_finish(alias_res, false, call_callee_t, cp_args, alias_depth, ctx, expr.span)
                             if cp_args.len() > 0:
-                                self.validate_param_args_contextual_integers(named_fn.params, cp_args, 0, ctx)?
+                                if self.validate_param_args_contextual_integers(named_fn.params, cp_args, 0, ctx)?:
+                                    arg_values = self.narrow_array_literal_args(named_fn.params, cp_args, 0, arg_values)
                             val named_depth = self.copyout_begin(ctx)
                             if interp_publish_wanted(cp_kept, arg_values):
                                 interp_call_publish_args(named_depth, cp_kept, call_args_t, arg_values)

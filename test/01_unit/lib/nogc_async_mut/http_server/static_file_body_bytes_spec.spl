@@ -1,0 +1,31 @@
+"""The body sent for a static file is exactly the bytes its Content-Length
+announces: the asked range, and the raw bytes of a file that is not text."""
+
+use std.spec
+use std.http_server.range.{build_range_response}
+use std.http_server.worker_wire.{worker_static_file_fallback_response}
+use std.nogc_sync_mut.io_runtime.{dir_create_all, file_write_bytes}
+
+val DIR = "build/test_static_file_body_bytes"
+
+describe "static file body":
+    it "carries only the requested range":
+        dir_create_all(DIR)
+        file_write_bytes("{DIR}/a.txt", "0123456789".bytes())
+        val hint = build_range_response([(2, 4)], 10, "text/plain", "{DIR}/a.txt", "\"10\"")
+        val sent = worker_static_file_fallback_response(hint)
+        expect(sent.status).to_equal(206)
+        expect(sent.body_bytes).to_equal([50u8, 51u8, 52u8])
+        expect(sent.body).to_equal("")
+
+    it "keeps bytes that are not UTF-8":
+        dir_create_all(DIR)
+        file_write_bytes("{DIR}/b.png", [137u8, 0u8, 255u8, 49u8])
+        val sent = worker_static_file_fallback_response(build_range_response([(0, 3)], 4, "image/png", "{DIR}/b.png", "\"4\""))
+        expect(sent.body_bytes).to_equal([137u8, 0u8, 255u8, 49u8])
+
+    it "answers 500 when the file no longer holds the announced bytes":
+        dir_create_all(DIR)
+        file_write_bytes("{DIR}/c.txt", "01".bytes())
+        val sent = worker_static_file_fallback_response(build_range_response([(0, 9)], 10, "text/plain", "{DIR}/c.txt", "\"10\""))
+        expect(sent.status).to_equal(500)

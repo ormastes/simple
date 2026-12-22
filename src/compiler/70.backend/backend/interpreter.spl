@@ -105,6 +105,19 @@ fn interp_admits_narrow_int_slot(declared: HirType) -> bool:
         case HirTypeKind.Function(_, ret, _): interp_admits_narrow_int_slot(ret)
         case _: false
 
+# The expression whose value a block yields, if it ends in one.
+pub fn interp_block_tail_expr(block: HirBlock) -> HirExpr?:
+    if block.has and block.value.?:
+        return block.value
+    if block.stmts.len() == 0:
+        return None
+    val last: HirStmt = block.stmts[block.stmts.len() - 1]
+    val last_disc: i64 = unsafe(capabilities: [ffi]):
+        rt_enum_discriminant(last.kind)
+    if interp_hir_stmt_expr_discriminant() != last_disc:
+        return None
+    interp_hir_stmt_payload_raw(last.kind)
+
 fn hir_block_needs_scope(block: HirBlock) -> bool:
     if block.stmts.len() == 0:
         return false
@@ -536,8 +549,8 @@ impl InterpreterBackendImpl:
                         case Ok(_): ()
                 match self.eval_expr(c.value, eval_ctx):
                     case Ok(cv):
-                        ctx.env.define_global(c.name, cv)
                         val tracked_const: HirType? = if has_declared_const and rt_heap_ref_wellformed(c.type_): Some(c.type_) else: None
+                        ctx.env.define_global(c.name, if tracked_const.is_some(): interp_narrow_init(c.value, cv, tracked_const.unwrap()) else: cv)
                         ctx.env.set_global_declared_type(c.name, tracked_const)
                     case Err(_): still.push(idx)
             idx = idx + 1
@@ -553,8 +566,8 @@ impl InterpreterBackendImpl:
                 if has_declared_const:
                     self.validate_contextual_integer_slot(c.value, c.type_, eval_ctx)?
                 val cv: Value = self.eval_expr(c.value, eval_ctx)?
-                ctx.env.define_global(c.name, cv)
                 val tracked_const: HirType? = if has_declared_const and rt_heap_ref_wellformed(c.type_): Some(c.type_) else: None
+                ctx.env.define_global(c.name, if tracked_const.is_some(): interp_narrow_init(c.value, cv, tracked_const.unwrap()) else: cv)
                 ctx.env.set_global_declared_type(c.name, tracked_const)
             idx = idx + 1
         Ok(())
@@ -601,11 +614,12 @@ impl InterpreterBackendImpl:
         match stmt.kind:
             case HirStmtKind.Let(symbol, let_type, init):
                 val has_declared_slot = interp_local_annotation_state(ctx.module, symbol) != 0
-                if has_declared_slot:
-                    self.validate_contextual_integer_slot(init, let_type, ctx)?
+                val narrow_slot = has_declared_slot and self.check_narrow_slot(init, let_type, ctx)?
                 if ctx.env.lent_array != "":
                     ctx.env.take_lent_array()
                 var value = self.eval_let_init(let_type, init, ctx)?
+                if narrow_slot:
+                    value = interp_narrow_init(init, value, let_type)
                 # Env is name-keyed (iteration 21, target (a)). The Let's `symbol`
                 # is define-fresh (readable `.id`); resolve to its name.
                 val let_name = resolve_sym_name(symbol, ctx)
@@ -802,6 +816,14 @@ impl InterpreterBackendImpl:
                         return self.validate_contextual_integer_slot(tail_expr, declared, ctx)
         Ok(())
 
+    # Refuses a literal `declared` cannot hold. True when `declared` holds
+    # narrow integers, so the caller must narrow the value it stores there.
+    fn check_narrow_slot(value: HirExpr, declared: HirType, ctx: EvalContext) -> Result<bool, BackendError>:
+        if not interp_admits_narrow_int_slot(declared):
+            return Ok(false)
+        self.validate_contextual_integer_slot(value, declared, ctx)?
+        Ok(true)
+
     fn validate_contextual_integer_slot(value: HirExpr, declared: HirType, ctx: EvalContext) -> Result<(), BackendError>:
         if not rt_heap_ref_wellformed(value) or not interp_admits_narrow_int_slot(declared):
             return Ok(())
@@ -875,10 +897,12 @@ impl InterpreterBackendImpl:
             case _: ()
         Ok(())
 
-    fn validate_param_args_contextual_integers(params: [HirParam], args: [HirCallArg], param_offset: i64, ctx: EvalContext) -> Result<(), BackendError>:
+    fn validate_param_args_contextual_integers(params: [HirParam], args: [HirCallArg], param_offset: i64, ctx: EvalContext) -> Result<bool, BackendError>:
+        """Refuse a literal its parameter cannot hold. True when a parameter
+        has a narrow slot, so callers know an array literal needs narrowing."""
         val total = params.len() - param_offset
         if total <= 0 or args.len() == 0:
-            return Ok(())
+            return Ok(false)
         var any_narrow = false
         var pi = 0
         while pi < total:
@@ -888,7 +912,7 @@ impl InterpreterBackendImpl:
                 break
             pi = pi + 1
         if not any_narrow:
-            return Ok(())
+            return Ok(false)
         var has_named = false
         var named_names: Dict<text, bool> = {}
         for raw_arg in args:
@@ -920,11 +944,11 @@ impl InterpreterBackendImpl:
             if bound >= 0 and bound + param_offset < params.len():
                 val param: HirParam = params[bound + param_offset]
                 self.validate_contextual_integer_slot(arg.value, param.type_, ctx)?
-        Ok(())
+        Ok(true)
 
-    fn validate_call_args_contextual_integers(fn_: HirFunction, args: [HirCallArg], param_offset: i64, ctx: EvalContext) -> Result<(), BackendError>:
+    fn validate_call_args_contextual_integers(fn_: HirFunction, args: [HirCallArg], param_offset: i64, ctx: EvalContext) -> Result<bool, BackendError>:
         if not rt_heap_ref_wellformed(fn_):
-            return Ok(())
+            return Ok(false)
         self.validate_param_args_contextual_integers(fn_.params, args, param_offset, ctx)
 
 # True when `init` is the bare `HirExprKind.NilLit` node that HIR lowering
@@ -983,16 +1007,9 @@ fn interp_block_tail_push_name(block: HirBlock, ctx: EvalContext) -> text:
     """The plain variable a block's tail expression pushes onto (its value is
     the block's value), else "". The tail is `block.value` when present, else
     a last Expr statement (the seed-lowered shape eval_block_body reads)."""
-    if block.has and block.value.?:
-        return interp_push_receiver_name(block.value, ctx)
-    val n = block.stmts.len()
-    if n == 0:
-        return ""
-    val last: HirStmt = block.stmts[n - 1]
-    if interp_hir_stmt_expr_discriminant() == rt_enum_discriminant(last.kind):
-        if val tail_expr = interp_hir_stmt_payload_raw(last.kind):
-            val tail_e: HirExpr = tail_expr
-            return interp_push_receiver_name(tail_e, ctx)
+    if val tail_expr = interp_block_tail_expr(block):
+        val tail_e: HirExpr = tail_expr
+        return interp_push_receiver_name(tail_e, ctx)
     ""
 
 fn interp_is_push_on(e: HirExpr, name: text, ctx: EvalContext) -> bool:

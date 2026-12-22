@@ -36,6 +36,7 @@
 #define SPL_LEGACY_VALUE_RUNTIME 1
 #define SIMPLE_RETAINED_PRIVATE_CREDENTIAL_IMPLEMENTATION
 #include "runtime_oom_private.h"
+#include "runtime_os_random_private.h"
 #include "runtime.h"
 /* The privilege drop provider belongs to this unity translation unit. */
 #include "runtime_privdrop_v1.c"
@@ -3062,34 +3063,12 @@ int64_t rt_time_now_seconds(void) {
     return (int64_t)time(NULL);
 }
 
-/* ---- rt_random_i64: cryptographically random i64 ---- */
+/* ---- rt_random_i64: cryptographically random i64 ----
+ * Aborts when the source fails, see runtime_core_exports.c. */
 int64_t rt_random_i64(void) {
-#ifdef _WIN32
-    /* Windows: BCryptGenRandom */
     int64_t val = 0;
-    /* Link with bcrypt.lib; BCryptGenRandom is available on Vista+ */
-    typedef long (WINAPI *BCryptGenRandomFn)(void*, unsigned char*, unsigned long, unsigned long);
-    HMODULE hLib = LoadLibraryA("bcrypt.dll");
-    if (hLib) {
-        BCryptGenRandomFn fn = (BCryptGenRandomFn)GetProcAddress(hLib, "BCryptGenRandom");
-        if (fn) {
-            /* BCRYPT_USE_SYSTEM_PREFERRED_RNG = 0x00000002 */
-            fn(NULL, (unsigned char*)&val, sizeof(val), 0x00000002);
-        }
-        FreeLibrary(hLib);
-    }
+    if (!rt_os_random_fill(&val, sizeof(val))) abort();
     return val;
-#else
-    /* Unix: /dev/urandom */
-    int64_t val = 0;
-    int fd = open("/dev/urandom", O_RDONLY);
-    if (fd >= 0) {
-        ssize_t n = read(fd, &val, sizeof(val));
-        (void)n;
-        close(fd);
-    }
-    return val;
-#endif
 }
 
 /* ---- Base64url (RFC 4648 section 5) ---- */
@@ -3710,7 +3689,10 @@ static int aes_gcm_decrypt_impl(const uint8_t* key, size_t key_len,
     /* Constant-time tag comparison */
     uint8_t diff = 0;
     for (int i = 0; i < 16; i++) diff |= computed_tag[i] ^ expected_tag[i];
-    if (diff != 0) return -1;
+    /* Read back through volatile: otherwise the compiler may leave the loop at
+     * the first differing byte, which shows in the time it takes. */
+    volatile uint8_t opaque_diff = diff;
+    if (opaque_diff != 0) return -1;
 
     /* CTR mode decryption */
     uint8_t counter[16];

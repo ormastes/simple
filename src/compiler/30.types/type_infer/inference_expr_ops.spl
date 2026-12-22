@@ -225,6 +225,34 @@ impl HmInferContext:
             case HirExprKind.NamedVar(sym, _): self.exists_check_locals.contains_key(sym.id)
             case _: false
 
+    me reject_optional_bool_condition_v1(expr: HirExpr, expr_type: HirType) -> bool:
+        """Report a `bool?` that is read as a condition; true when reported.
+
+        No lane tests its value: compiled code tests presence, so a present
+        `Some(false)` is true. A guard such as `x != None` does not change the
+        stored word, so the declared type of a local counts, not its narrowed one.
+        """
+        if self.is_exists_check_value(expr): return false
+        var read_type = self.resolve(expr_type)
+        match expr.kind:
+            case HirExprKind.Var(sym) | HirExprKind.NamedVar(sym, _):
+                # `if val v = x` binds the payload, but keeps the type of x for v.
+                if not self.if_val_locals.contains_key(sym.id):
+                    if val declared = self._lookup_symbol_type(sym.id):
+                        read_type = self.resolve(declared)
+            case _: pass
+        var payload = read_type
+        match read_type.kind:
+            case HirTypeKind.Optional(inner): payload = self.resolve(inner)
+            case _: return false
+        match payload.kind:
+            case HirTypeKind.Bool: pass
+            case _: return false
+        self.error(TypeInferError.Other(
+            "E-OPTION-BOOL-COND: a `bool?` cannot be a condition{self.option_vs_bare_operand_label(expr)}: write `x ?? false` for its value, `if val v = x` to bind it, or `x.?` for presence",
+            expr.span))
+        true
+
     me infer_bool_condition(cond: HirExpr, span: Span, use_subsume: bool = false) -> Result<(), TypeInferError>:
         """Infer and check a branch/loop/guard condition expression.
 
@@ -245,6 +273,8 @@ impl HmInferContext:
         match self.synthesize_expr(cond):
             case Ok(cond_ty):
                 if self.is_exists_check_value(cond):
+                    return Ok(())
+                if self.reject_optional_bool_condition_v1(cond, cond_ty):
                     return Ok(())
                 val bool_ty = HirType(kind: HirTypeKind.Bool, span: span)
                 if use_subsume:

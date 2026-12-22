@@ -1,0 +1,160 @@
+# Native FAT32 image tool for tests: runs a script of file operations on an
+# image file through std.fs_driver.fat32_core, so that fsck.vfat and other
+# independent programs can judge the result.
+#
+# Usage: fat32_image_tool <image> <script>
+# Script: one command per line, words separated by a tab.
+#   mkdir P | rmdir P | rm P | mv A B | replace A B | ls P | cat P
+#   put P SIZE BYTE   create a file of SIZE bytes, each of them BYTE
+#   add P SIZE BYTE   append to a file
+#   stop N            after N more sector writes the disk refuses every write
+# Output: one line per command, then "writes=<n>".
+
+use std.fs_driver.block_device.{BlockDevice}
+use std.fs_driver.file_block_device.{FileBlockDevice}
+use std.fs_driver.fat32_core.{Fat32Core}
+use std.fs_driver.types.{FileHandle}
+use std.io_runtime.{get_args, file_read}
+
+var _tool_writes: i64 = 0
+var _tool_writes_left: i64 = -1
+
+class StoppingDevice:
+    inner: FileBlockDevice
+
+impl BlockDevice for StoppingDevice:
+    me fn read_sector(lba: u64) -> Result<[u8], text>:
+        self.inner.read_sector(lba)
+
+    me fn write_sector(lba: u64, data: [u8]) -> Result<bool, text>:
+        if _tool_writes_left == 0:
+            return Err("disk stopped")
+        if _tool_writes_left > 0:
+            _tool_writes_left = _tool_writes_left - 1
+        _tool_writes = _tool_writes + 1
+        self.inner.write_sector(lba, data)
+
+    fn sector_size() -> u32:
+        self.inner.sector_size()
+
+    me fn flush() -> Result<bool, text>:
+        self.inner.flush()
+
+fn _tool_unit(outcome: Result<(), text>) -> text:
+    match outcome:
+        Ok(_): "ok"
+        Err(message): "error: " + message
+
+fn _tool_write(core: Fat32Core, handle: FileHandle, size: i64, byte: i64) -> text:
+    # Write in uneven pieces, so that pieces start and end inside clusters.
+    var left = size
+    while left > 0:
+        val count = if left < 1000: left else: 1000
+        var data: [u8] = []
+        var i: i64 = 0
+        while i < count:
+            data.push(byte.to_u8())
+            i = i + 1
+        val written = core.write(handle, data, count)
+        if written.is_err():
+            return "error: " + written.unwrap_err()
+        left = left - count
+    _tool_unit(core.close(handle))
+
+fn _tool_put(core: Fat32Core, path: text, size: i64, byte: i64) -> text:
+    val made = core.create_file(path)
+    if made.is_err():
+        return "error: " + made.unwrap_err()
+    _tool_write(core, made.unwrap(), size, byte)
+
+fn _tool_add(core: Fat32Core, path: text, size: i64, byte: i64) -> text:
+    val entry = core.resolve_path(path)
+    if entry.is_err():
+        return "error: " + entry.unwrap_err()
+    val opened = core.open(path)
+    if opened.is_err():
+        return "error: " + opened.unwrap_err()
+    val handle = opened.unwrap()
+    val sought = core.seek(handle, entry.unwrap().size)
+    if sought.is_err():
+        return "error: " + sought.unwrap_err()
+    _tool_write(core, handle, size, byte)
+
+fn _tool_cat(core: Fat32Core, path: text) -> text:
+    val opened = core.open(path)
+    if opened.is_err():
+        return "error: " + opened.unwrap_err()
+    val handle = opened.unwrap()
+    var size: i64 = 0
+    var sum: i64 = 0
+    var done = false
+    while not done:
+        val piece = core.read_bytes(handle, 777)
+        if piece.is_err():
+            return "error: " + piece.unwrap_err()
+        val bytes = piece.unwrap()
+        for byte in bytes:
+            sum = sum + byte.to_i64()
+        size = size + bytes.len()
+        done = bytes.len() == 0
+    val closed = _tool_unit(core.close(handle))
+    "{closed} size={size} sum={sum}"
+
+fn _tool_ls(core: Fat32Core, path: text) -> text:
+    val listed = core.readdir(path)
+    if listed.is_err():
+        return "error: " + listed.unwrap_err()
+    val entries = listed.unwrap()
+    var out = "ok {entries.len()}"
+    for entry in entries:
+        val kind = if entry.is_dir: "/" else: " {entry.size}"
+        out = out + "\n  " + entry.name + kind
+    out
+
+fn _tool_run(core: Fat32Core, words: [text]) -> text:
+    val command = words[0]
+    val path = if words.len() > 1: words[1] else: ""
+    if command == "mkdir":
+        return _tool_unit(core.mkdir(path))
+    if command == "rmdir":
+        return _tool_unit(core.rmdir(path))
+    if command == "rm":
+        return _tool_unit(core.unlink(path))
+    if command == "ls":
+        return _tool_ls(core, path)
+    if command == "cat":
+        return _tool_cat(core, path)
+    if command == "mv" and words.len() == 3:
+        return _tool_unit(core.rename(path, words[2]))
+    if command == "replace" and words.len() == 3:
+        return _tool_unit(core.replace(path, words[2]))
+    if command == "stop":
+        _tool_writes_left = path.to_int() ?? 0
+        return "ok"
+    if words.len() == 4:
+        val size = words[2].to_int() ?? 0
+        val byte = words[3].to_int() ?? 0
+        if command == "put":
+            return _tool_put(core, path, size, byte)
+        if command == "add":
+            return _tool_add(core, path, size, byte)
+    "error: unknown command"
+
+fn main() -> i32:
+    val args = get_args()
+    if args.len() < 2:
+        print("usage: fat32_image_tool <image> <script>")
+        return 2
+    val image = args[args.len() - 2]
+    val script = file_read(args[args.len() - 1])
+    val opened = FileBlockDevice.open(image, 512u32)
+    if opened.is_err():
+        print("error: " + opened.unwrap_err())
+        return 2
+    var core = Fat32Core.new(StoppingDevice(inner: opened.unwrap()))
+    print("mount: " + _tool_unit(core.mount()))
+    for line in script.split("\n"):
+        if line != "":
+            print(line.replace("\t", " ") + ": " + _tool_run(core, line.split("\t")))
+    print("writes={_tool_writes}")
+    0
