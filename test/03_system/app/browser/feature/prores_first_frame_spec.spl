@@ -5,11 +5,11 @@ use std.gc_async_mut.web.browser_session_loading.*
 use std.gc_async_mut.web.browser_session_runtime.*
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{simple_web_layout_render_html_software_pixels_with_images}
 
-fn _document(policy: text) -> BrowserSession:
+fn _document(policy: text, attrs: text = "src='/clip.prores'") -> BrowserSession:
     var session = BrowserSession.new()
     session.begin_network_navigation("http://127.0.0.1/index.html", "GET", "", "", "").unwrap()
     val doc = session.take_pending_request().unwrap()
-    session.commit_network_response(BrowserResponse.create(doc.id, "document", doc.url, 200, policy, "<html><body style='margin:0'><video width='128' height='96' src='/clip.prores'></video></body></html>", "")).unwrap()
+    session.commit_network_response(BrowserResponse.create(doc.id, "document", doc.url, 200, policy, "<html><body style='margin:0'><video width='128' height='96' {attrs}></video></body></html>", "")).unwrap()
     session
 
 describe "Local progressive ProRes first-frame paint":
@@ -36,3 +36,18 @@ describe "Local progressive ProRes first-frame paint":
         session.commit_network_response(BrowserResponse.create(request.id, request.kind, request.url, 200, "Content-Type: video/prores", "00", ""))
         expect(session.image_resources.len()).to_equal(0)
         expect(session.render_html_document().contains(request.image_resource_key)).to_equal(false)
+
+    it "preserves a painted poster when frame decoding fails":
+        var session = _document("", "poster='/poster.png' src='/bad.prores'")
+        val poster = session.take_pending_request().unwrap()
+        expect(poster.kind).to_equal("image")
+        session.commit_network_response(BrowserResponse.create(poster.id, poster.kind, poster.url, 200, "Content-Type: image/png", "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c63f8c525f91f00053c021d0a4715360000000049454e44ae426082", "")).unwrap()
+        val media = session.take_pending_request().unwrap()
+        expect(media.kind).to_equal("media")
+        session.commit_network_response(BrowserResponse.create(media.id, media.kind, media.url, 200, "Content-Type: video/prores", "00", ""))
+        val surface = simple_web_layout_render_html_software_pixels_with_images(session.render_html_document(), 160, 128, session.image_resources)
+        expect(surface[16 * 160 + 16]).to_equal(0xfffa0a19u32)
+
+    it "declines a loopback media source on another port":
+        var session = _document("Content-Security-Policy: media-src *", "src='http://127.0.0.1:4000/clip.prores'")
+        expect(session.take_pending_request().is_none()).to_equal(true)
