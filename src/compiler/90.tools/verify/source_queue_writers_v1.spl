@@ -4,7 +4,8 @@ use compiler.hir.hir_types.{HirModule, HirType, HirTypeKind, SymbolTable}
 use compiler.hir.hir_definitions.{HirExpr, HirExprKind, HirStmt, HirStmtKind, HirPattern}
 use compiler.hir.generated.hir_visit.{HirVisitor, hir_visit_block}
 use compiler.common.cache.canonical_identity.{canonical_identity_sort_texts}
-use compiler.mir.verification_call_lowering_v1.{ResolvedCallLoweringV1, lower_module_with_resolved_calls_for_target_v1}
+use compiler.mir.verification_call_lowering_v1.{ResolvedCallLoweringV1, lower_module_with_call_diagnostics_v1}
+use compiler.mir.verification_call_manifest_finalizer.{UnboundRuntimeDirectCallV1}
 use compiler.mir.mir_instructions.{MirInstKind}
 use compiler.tools.verify.source_calls_v1.{source_call_input_v1, source_calls_target_v1}
 use std.common.crypto.sha256.{sha256_text}
@@ -90,6 +91,24 @@ fn writer_label_v1(name: text, id: text) -> text:
             return id
     name + "@" + id
 
+fn writer_diagnostic_field_v1(value: text) -> text:
+    value.replace("\\", "\\\\").replace("\r", "\\r").replace("\n", "\\n").replace("|", "\\|")
+
+fn writer_unbound_runtime_row_v1(site: UnboundRuntimeDirectCallV1) -> text:
+    var row = [
+        "unbound_runtime_site=" + site.site_hash,
+        "owner_symbol_id=" + site.owner_symbol_id,
+        "block=" + site.block_id.id.to_string(),
+        "instruction=" + site.instruction_index,
+        "callee=" + writer_diagnostic_field_v1(site.callee_name),
+        "signature_hash=" + site.signature_hash
+    ].join("|")
+    if val span = site.span:
+        row = row + "|span_file=" + writer_diagnostic_field_v1(span.file) +
+            "|span_start=" + span.start.to_string() + "|span_end=" + span.end.to_string() +
+            "|span_line=" + span.line.to_string() + "|span_col=" + span.col.to_string()
+    row
+
 pub fn source_queue_writer_inventory_v1(module: HirModule,
         resolved: Result<ResolvedCallLoweringV1, text>) -> Result<text, text>:
     var owner = -1
@@ -164,9 +183,9 @@ pub fn source_queue_writer_inventory_v1(module: HirModule,
 pub fn source_queue_writers_from_source_v1(source: text, path: text, target: text) -> Result<text, text>:
     val context = source_calls_target_v1(target)?
     val input = source_call_input_v1(source, path, target)?
-    val lowered = lower_module_with_resolved_calls_for_target_v1(input.module, context)
-    val observations = source_queue_writer_inventory_v1(input.module, lowered)?
-    Ok([
+    val diagnostics = lower_module_with_call_diagnostics_v1(input.module, context)
+    val observations = source_queue_writer_inventory_v1(input.module, diagnostics.result)?
+    var rows = [
         "schema=SourceQueueWriterDiagnostics-v1",
         "formal_status=NOT_CHECKED",
         "coverage=partial-owner-module-public-boundary",
@@ -176,7 +195,13 @@ pub fn source_queue_writers_from_source_v1(source: text, path: text, target: tex
         "cfg_preprocessed_hash=" + input.cfg_receipt.preprocessed_digest,
         "cfg_decision_hash=" + input.cfg_receipt.decision_digest,
         observations
-    ].join("\n"))
+    ]
+    if val runtime = diagnostics.unbound_runtime_calls:
+        rows.push("rejected_mir_hash=" + runtime.module_hash)
+        rows.push("unbound_runtime_count=" + runtime.sites.len().to_string())
+        for site in runtime.sites:
+            rows.push(writer_unbound_runtime_row_v1(site))
+    Ok(rows.join("\n"))
 
 pub fn source_queue_writers_command_v1(args: [text]) -> Result<text, text>:
     if args.len() != 2:
