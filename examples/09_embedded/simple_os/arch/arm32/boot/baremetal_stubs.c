@@ -593,20 +593,7 @@ static void print_text_value(RuntimeValue str)
     }
 }
 
-/* The compiler lowers print of a text to (address, length), not to a tagged
- * value. */
-void rt_print_str(const char *text, int64_t len)
-{
-    if (!text) return;
-    for (int64_t i = 0; i < len; i++) serial_putchar(text[i]);
-}
-
-void rt_println_str(const char *text, int64_t len)
-{
-    rt_print_str(text, len);
-    serial_putchar('\r');
-    serial_putchar('\n');
-}
+#include "../../common/boot/baremetal_print_text.h"
 
 void rt_print_value(RuntimeValue val)
 {
