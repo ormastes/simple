@@ -2081,7 +2081,7 @@ pub(crate) fn evaluate_method_call(
                     return Ok(Value::Nil);
                 }
                 "is_some" | "is_present" => return Ok(Value::Bool(false)),
-                "is_none" | "is_nil" | "is_null" => return Ok(Value::Bool(true)),
+                "is_none" | "is_null" => return Ok(Value::Bool(true)),
                 "ok_or" => {
                     // Convert None to Err(default)
                     let err_val = eval_arg(args, 0, Value::Nil, env, functions, classes, enums, impl_methods)?;
@@ -2310,6 +2310,21 @@ pub(crate) fn evaluate_method_call(
         " (receiver value: {})",
         recv_val.to_display_string().chars().take(200).collect::<String>()
     );
+
+    if method == "is_nil" {
+        let diag = crate::hir::lower::IS_NIL_BUILTIN_DIAGNOSTIC;
+        ctx = ctx.with_help(diag);
+        return Err(CompileError::semantic_with_context(
+            format!(
+                "method `{}` not found on type `{}`{} ({})",
+                method,
+                recv_val.type_name(),
+                receiver_debug,
+                diag
+            ),
+            ctx,
+        ));
+    }
 
     if let Some(hint_text) = hint {
         ctx = ctx.with_help(hint_text);
@@ -3180,5 +3195,16 @@ mod ufcs_receiver_type_gate_tests {
             "fn probe() -> i64:\n    val n: i64 = 255\n    val a = n.to_hex()\n    val b = (0 - n).abs().to_hex()\n    val c = n.abs().to_bin()\n    val d = n.abs().to_oct()\n    if a == \"ff\" and b == \"ff\" and c == \"11111111\" and d == \"377\":\n        return 1\n    0\nmain = probe()\n",
         );
         assert_eq!(got, Ok(1));
+    }
+
+    #[test]
+    fn runtime_is_nil_rejected_while_is_none_preserved() {
+        let diag = crate::hir::lower::IS_NIL_BUILTIN_DIAGNOSTIC;
+        let module = Parser::new("fn main() -> i64:\n    val x: i64? = nil\n    if x.is_none(): 1 else: 0\n").parse().expect("parse");
+        assert_eq!(evaluate_module(&module.items).ok(), Some(1));
+
+        let module_bad = Parser::new("fn main() -> bool:\n    val x: i64? = nil\n    if false:\n        return x.is_nil()\n    false\n").parse().expect("parse");
+        let err = evaluate_module(&module_bad.items).expect_err("dead-branch is_nil must fail");
+        assert!(format!("{err:?}").contains(diag), "unexpected err: {err:?}");
     }
 }

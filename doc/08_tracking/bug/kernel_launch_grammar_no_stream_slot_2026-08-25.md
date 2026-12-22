@@ -1,6 +1,6 @@
 # Kernel-launch grammar has no `stream:` / `shared:` slot — 2026-08-25
 
-Status: OPEN (P3) — 2026-12-22 grammar + AST + unit tests landed on both pure-Simple and Rust parsers (verification_pending: seed rebuild + CUDA hardware stream execution proof). Filed while porting
+Status: VERIFICATION_PENDING (P3) — 2026-12-22 PR #19459 (ff8f8da4291, head 5879c05c69b) landed grammar + AST + lowering + unit tests on both pure-Simple and Rust parsers; awaiting full Rust seed rebuild and CUDA hardware stream execution verification. Filed while porting
 `examples/08_gpu/simple_cuda_example/20.cuda_intermediate/22.Streams_and_Async`
 (clone of github.com/ormastes/simple_cuda_example) against the Rust seed.
 Per the repo rule ("when a short, safe grammar ... fails ... record a concrete

@@ -11,8 +11,16 @@ use compiler.backend.linker.smf_writer.{
     SmfWriterSymbolBinding, SmfWriterSymbolType, SmfRelocation,
     RelocationType, SECTION_FLAG_READ, SECTION_FLAG_WRITE, SECTION_FLAG_EXEC
 }
-use std.common.string_core.{bytes_to_text}
 use std.common.encoding.external_text.{bytes_to_text_checked}
+
+# Total bytes, zero-fill and alignment padding included, that one object's
+# sections may expand to.
+# SMF stores zero-fill inline and the group loader refuses an SMF above this
+# size (smf_group_batch_load.spl), so a larger object could never be loaded.
+val GROUP_OBJECT_MAX_TOTAL_SECTION_BYTES: i64 = 134217728
+
+# Code bytes of one object laid out in .text, alignment padding included.
+val GROUP_OBJECT_MAX_CODE_BYTES: i64 = 67108864
 
 # kind: 0=ignored, 1=code, 2=writable data, 3=read-only data.
 struct GroupObjectSectionV1:
@@ -49,6 +57,12 @@ fn group_object_in_bounds(bytes: [u8], offset: i64, size: i64) -> bool:
     offset >= 0 and size >= 0 and offset <= bytes.len()
         and size <= bytes.len() - offset
 
+# Sums header sizes before any section is materialized.
+fn group_object_add_section_size(total: i64, size: i64) -> Result<i64, text>:
+    if size < 0 or size > GROUP_OBJECT_MAX_TOTAL_SECTION_BYTES - total:
+        return Err("object sections exceed total size bound")
+    Ok(total + size)
+
 fn group_object_u16(bytes: [u8], at: i64) -> i64:
     (bytes[at] as i64) | ((bytes[at + 1] as i64) << 8)
 
@@ -82,6 +96,22 @@ fn group_object_align(value: i64, alignment: i64) -> Result<i64, text>:
     if value > 2147483647 - padding:
         return Err("object code layout exceeds bound")
     Ok(value + padding)
+
+# Lays sections out as group_object_writer and SmfWriter.write do (all code,
+# then each data section aligned after it), without writing the padding.
+fn group_object_check_layout(sections: [GroupObjectSectionV1]) -> Result<i64, text>:
+    var end = 0
+    for section in sections:
+        if section.kind == 1:
+            end = group_object_align(end, section.alignment)? + section.data.len()
+            if end > GROUP_OBJECT_MAX_CODE_BYTES:
+                return Err("object has no bounded machine code")
+    for section in sections:
+        if section.kind == 2 or section.kind == 3:
+            end = group_object_align(end, section.alignment)? + section.data.len()
+            if end > GROUP_OBJECT_MAX_TOTAL_SECTION_BYTES:
+                return Err("object sections exceed total size bound")
+    Ok(end)
 
 fn group_object_empty_symbol() -> GroupObjectSymbolV1:
     GroupObjectSymbolV1("", -1, 0, 0, 0, 0, false)
@@ -145,6 +175,11 @@ fn group_object_parse_elf(bytes: [u8], expected_arch: Arch) -> Result<GroupObjec
     if object.sections.len() == 0 or object.sections.len() > 65534 or
             object.symbols.len() == 0 or object.symbols.len() > 1000000:
         return Err("ELF section or symbol inventory is empty or too large")
+    var total_size = 0
+    for section in object.sections:
+        if (section.sh_flags & 2) != 0:
+            total_size = group_object_add_section_size(total_size,
+                section.sh_size)?
     var sections: [GroupObjectSectionV1] = []
     var code_count = 0
     var index = 0
@@ -188,6 +223,7 @@ fn group_object_parse_elf(bytes: [u8], expected_arch: Arch) -> Result<GroupObjec
         index = index + 1
     if code_count == 0:
         return Err("ELF object has no allocated code section")
+    _ = group_object_check_layout(sections)?
     var symbols: [GroupObjectSymbolV1] = []
     index = 0
     for symbol in object.symbols:
@@ -260,11 +296,13 @@ fn group_object_coff_string(bytes: [u8], string_base: i64,
     group_object_cstring(bytes, string_base + relative,
         string_base + string_size)
 
-fn group_object_coff_short_name(bytes: [u8], at: i64) -> text:
+fn group_object_coff_short_name(bytes: [u8], at: i64) -> Result<text, text>:
     var end = at
     while end < at + 8 and bytes[end] != 0:
         end = end + 1
-    bytes_to_text(bytes[at:end])
+    match bytes_to_text_checked(bytes[at:end]):
+        case Ok(text_value): Ok(text_value)
+        case Err(_): Err("object string is not valid UTF-8")
 
 fn group_object_coff_name(bytes: [u8], at: i64,
         string_base: i64, string_size: i64,
@@ -274,14 +312,32 @@ fn group_object_coff_name(bytes: [u8], at: i64,
     if not section_name and group_object_u32(bytes, at) == 0:
         return group_object_coff_string(bytes, string_base,
             string_size, group_object_u32(bytes, at + 4))
-    val short = group_object_coff_short_name(bytes, at)
+    val short = group_object_coff_short_name(bytes, at)?
     if section_name and short.starts_with("/") and short.byte_len() > 1:
-        val relative = short.substring(1).parse_i64()
-        if relative.is_none():
-            return Err("COFF long section name offset is invalid")
+        # Read the "/<decimal>" digits from the bytes: chained
+        # `.substring(1).parse_i64()` is refused by the seed interpreter and
+        # misbound in Stage 2 (text_parse_i64_method_binds_free_fn_in_stage2_2026-12-01).
+        var relative = 0
+        var digit_at = at + 1
+        while digit_at < at + short.byte_len():
+            val digit = (bytes[digit_at] as i64) - 48
+            if digit < 0 or digit > 9:
+                return Err("COFF long section name offset is invalid")
+            relative = relative * 10 + digit
+            digit_at = digit_at + 1
         return group_object_coff_string(bytes, string_base,
-            string_size, relative!)
+            string_size, relative)
     Ok(short)
+
+# Bytes a section header declares. In an object file the size is SizeOfRawData,
+# for uninitialized data too (clang writes .bss with VirtualSize 0 and raw
+# pointer 0); VirtualSize counts only when an uninitialized section has no
+# SizeOfRawData.
+fn group_object_coff_section_size(bytes: [u8], at: i64) -> i64:
+    val raw_size = group_object_u32(bytes, at + 16)
+    if raw_size == 0 and (group_object_u32(bytes, at + 36) & 0x80) != 0:
+        group_object_u32(bytes, at + 8)
+    else: raw_size
 
 fn group_object_reloc_kind_coff(kind: i64) -> Result<i64, text>:
     if kind == 1: return Ok(1)  # IMAGE_REL_AMD64_ADDR64
@@ -312,10 +368,20 @@ fn group_object_parse_coff(bytes: [u8]) -> Result<GroupObjectV1, text>:
     if string_size < 4 or not group_object_in_bounds(bytes,
             string_base, string_size):
         return Err("COFF string table extends beyond object")
+    var total_size = 0
+    var i = 0
+    while i < section_count:
+        val at = section_base + i * 40
+        val characteristics = group_object_u32(bytes, at + 36)
+        # Code, initialized or uninitialized data: the kinds loaded below.
+        if (characteristics & 0x200000E0) != 0:
+            total_size = group_object_add_section_size(total_size,
+                group_object_coff_section_size(bytes, at))?
+        i = i + 1
     var sections: [GroupObjectSectionV1] = [
         GroupObjectSectionV1("", 0, 1, [])]
     var code_count = 0
-    var i = 0
+    i = 0
     while i < section_count:
         val at = section_base + i * 40
         val name = group_object_coff_name(bytes, at,
@@ -342,12 +408,15 @@ fn group_object_parse_coff(bytes: [u8]) -> Result<GroupObjectV1, text>:
         if kind != 0:
             if name == "" or raw_size > 67108864:
                 return Err("COFF allocated section has invalid name or size")
-            if uninitialized and raw_size == 0:
-                val virtual_size = group_object_u32(bytes, at + 8)
-                if virtual_size > 67108864:
+            if uninitialized and (code or initialized):
+                return Err("COFF section combines uninitialized with code or initialized flags")
+            if uninitialized:
+                # No file bytes, whatever PointerToRawData says.
+                val zero_size = group_object_coff_section_size(bytes, at)
+                if zero_size > 67108864:
                     return Err("COFF uninitialized section exceeds bound")
                 var z = 0
-                while z < virtual_size:
+                while z < zero_size:
                     data.push(0)
                     z = z + 1
             else:
@@ -365,6 +434,7 @@ fn group_object_parse_coff(bytes: [u8]) -> Result<GroupObjectV1, text>:
         i = i + 1
     if code_count == 0:
         return Err("COFF object has no executable section")
+    _ = group_object_check_layout(sections)?
     var symbols: [GroupObjectSymbolV1] = []
     i = 0
     while i < sym_count:
@@ -523,7 +593,7 @@ fn group_object_writer(image: GroupObjectV1,
                 code.push(byte as i64)
             if section.alignment > max_code_alignment:
                 max_code_alignment = section.alignment
-    if code.len() == 0 or code.len() > 67108864:
+    if code.len() == 0 or code.len() > GROUP_OBJECT_MAX_CODE_BYTES:
         return Err("object has no bounded machine code")
     writer.sections.push(SmfSection(".text", SectionType.Code,
         SECTION_FLAG_READ + SECTION_FLAG_EXEC, code, max_code_alignment))

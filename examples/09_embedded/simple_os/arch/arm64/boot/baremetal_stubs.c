@@ -9444,6 +9444,15 @@ int64_t rt_write_u32s_to_raw(int64_t addr, int64_t arr, int64_t count)
 }
 
 void rt_free(int64_t p) { (void)p; }
+
+/* Release tokens (runtime_native.c rt_object_unscoped / rt_object_release_ok).
+ * This guest has no transient scopes or sessions, so a heap object is always
+ * unowned (token 1) and a scoped token (< 0) can never name a live scope. */
+int64_t rt_object_unscoped(int64_t value)
+{
+    return IS_HEAP(value) && (uint64_t)value >= 4096 ? 1 : 0;
+}
+int64_t rt_object_release_ok(int64_t token) { return token == 1; }
 void rt_sleep_nanos(int64_t ns) { (void)ns; __asm__ volatile("yield" ::: "memory"); }
 int64_t rt_time_now_micros(void)
 {

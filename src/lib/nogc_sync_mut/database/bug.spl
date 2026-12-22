@@ -265,7 +265,8 @@ fn _bug_load_sdn_checked(path: text, retain: bool) -> SdnDatabase?:
     Some(db)
 
 pub fn load_bug_database_checked(path: text) -> Result<BugDatabase, text>:
-    val db_opt = _bug_load_sdn_checked(path, false)
+    val single_shard = _bug_is_single_shard_path(path)
+    val db_opt = _bug_load_sdn_checked(path, single_shard)
     var db = match db_opt:
         case Some(value): value
         case None: return Err("cannot load {path} (missing, empty, corrupt or stale #sdn-crc32 seal)")
@@ -277,8 +278,13 @@ pub fn merge_bug_database_shards_checked(mut db: SdnDatabase, path: text) -> Res
     The caller owns integrity verification and parsing of the legacy bytes.
     This shares the canonical replacement/tombstone rules without re-reading
     those bytes, and rejects corrupt or inconsistent shards before returning.
+    When `path` itself is a single shard (`.../db/<id>.sdn`), keep only that
+    shard in memory instead of scanning sibling shards.
     """
     val shard_dir = bug_shard_dir(path)
+    if _bug_is_single_shard_path(path):
+        val observed = _bug_single_shard_observed(db, path)?
+        return Ok(BugDatabase(db: db, shard_dir: shard_dir, shard_baseline: _bug_shard_contents(db, shard_dir), shard_observed: observed))
     if not is_dir(shard_dir):
         return Ok(bug_database_from_sdn(db))
     val observed = _bug_merge_shards(db, shard_dir)?
@@ -304,6 +310,14 @@ fn bug_shard_tables() -> [text]:
      "bug_acceptance", "bug_effort", "bug_acceptance_receipts",
      "bug_disposition", "bug_blockers", "bug_verified_fix_history"]
 
+fn _bug_is_single_shard_path(path: text) -> bool:
+    val parts = path.replace("\\", "/").split("/")
+    if parts.len() < 2:
+        return false
+    val parent = parts[parts.len() - 2]
+    val file = parts[parts.len() - 1]
+    parent == "db" and file.ends_with(".sdn") and file != "bug_db.sdn"
+
 fn bug_shard_dir(path: text) -> text:
     val parts = path.replace("\\", "/").split("/")
     if parts.len() <= 1:
@@ -313,7 +327,11 @@ fn bug_shard_dir(path: text) -> text:
     while i < parts.len() - 1:
         dir_parts.push(parts[i])
         i = i + 1
-    dir_parts.join("/") + "/db"
+    val parent_dir = dir_parts.join("/")
+    val file = parts[parts.len() - 1]
+    if parts[parts.len() - 2] == "db" and file.ends_with(".sdn") and file != "bug_db.sdn":
+        return parent_dir
+    parent_dir + "/db"
 
 fn bug_shard_path(shard_dir: text, id: text) -> text:
     shard_dir + "/" + id + ".sdn"
@@ -465,6 +483,27 @@ fn _bug_remove_rows_batch(mut db: SdnDatabase, ids: Dict<text, bool>):
 struct _BugShardSnapshot:
     sdn: text?
     wal: text?
+
+fn _bug_single_shard_observed(mut db: SdnDatabase, path: text) -> Result<Dict<text, _BugShardSnapshot>, text>:
+    val base = _bug_basename(path)
+    val id = base.slice(0, base.byte_len() - 4)
+    val allowed_tables = bug_shard_tables()
+    for (tname, t) in db.tables:
+        val typed: SdnTable = t
+        if not allowed_tables.contains(tname):
+            return Err("bug shard {base}: unknown table {tname}")
+        for row in typed.rows:
+            val rid = _bug_row_id(row)
+            if rid != id:
+                return Err("bug shard {base}: row id '{rid}' does not match the shard id (duplicate or misplaced bug row)")
+    for name in allowed_tables:
+        if db.tables.contains_key(name):
+            var table: SdnTable = db.tables[name]
+            table.rebuild_index()
+            db.tables[name] = table
+    var observed: Dict<text, _BugShardSnapshot> = {}
+    observed[id] = _BugShardSnapshot(sdn: db._published_snapshot, wal: db._snapshot_wal)
+    Ok(observed)
 
 # Keep the physical snapshot that produced each shard's rows, alongside
 # the separate logical baseline used to decide which bugs are dirty.
@@ -1153,7 +1192,11 @@ class BugDatabase:
                         built = _bug_preserve_opaque_fields(old_row, built, target_table.columns)
                 built
             case None:
-                self.bug_to_row(bug)
+                var built = self.bug_to_row_for_table(bug, current_table)
+                if val Some(old_row) = previous_row:
+                    built = _bug_preserve_opaque_fields(old_row, built, current_table.columns)
+                self.db.set_table(target_table_name, SdnTable.new(target_table_name, current_table.columns))
+                built
         self.db.add_row_to_table(target_table_name, moved_row)
 
     # Resolve bug — marks status Closed and records updated_at timestamp

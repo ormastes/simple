@@ -12,6 +12,8 @@ extern int64_t rt_string_repeat(int64_t value, int64_t count);
 extern int64_t rt_array_fill(int64_t array, int64_t value);
 extern int64_t rt_array_fill_span(int64_t array, int64_t offset, int64_t count, int64_t value);
 extern int64_t rt_array_new(int64_t capacity);
+extern int64_t rt_object_unscoped(int64_t value);
+extern int64_t rt_object_release_ok(int64_t token);
 
 /* Keep the stack clear of the runtime's large BSS and enable SIMD. */
 __asm__(".text\n.global probe_start\nprobe_start:\n"
@@ -79,6 +81,14 @@ void probe(void)
         rt_array_fill_span(array, 0, 2, unused) != -1 ||
         rt_array_get(array, 0) != span || rt_string_free(unused) != 1) return;
     serial("ARM64 STRING FILLS OK\n");
+
+    /* No scopes on this guest: a heap value is unowned (1), anything else has
+     * no token (0), and only the unowned token admits a release. */
+    if (rt_object_unscoped(array) != 1 || rt_object_unscoped(0) != 0 ||
+        rt_object_unscoped(1) != 0 || rt_object_unscoped(array + 1) != 0 ||
+        rt_object_release_ok(1) != 1 || rt_object_release_ok(0) != 0 ||
+        rt_object_release_ok(-1) != 0 || rt_object_release_ok(3) != 0) return;
+    serial("ARM64 STRING OBJECT TOKENS OK\n");
 
     register uint64_t off __asm__("x0") = 0x84000008U;
     __asm__ volatile("hvc #0" : "+r"(off) : : "memory");

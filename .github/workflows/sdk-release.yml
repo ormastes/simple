@@ -108,6 +108,7 @@ jobs:
           sh scripts/release/write-downloads-manifest.shs --selftest
           sh scripts/release/validate-downloads-manifest.shs --selftest
           sh scripts/release/cross-compile-platform-tools.shs --selftest
+          sh scripts/release/next-immutable-rc-tag.shs --selftest
 
           ALL_RELEASE_TAGS=""
           if [ -z "$INPUT_SIMPLE_RC_TAG" ] || [ -z "$INPUT_TOOLS_RC_TAG" ]; then
@@ -140,17 +141,27 @@ jobs:
             echo "::warning::No published tools-*/tools-v* release found; assemble will use source fallback for simple_build_runner, simple_test_runner, and spm."
           fi
 
+          require_published_producer() {
+            local kind="$1" tag="$2" draft
+            if ! draft=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft) ||
+               [ "$draft" != false ]; then
+              echo "::error::$kind producer release '$tag' must be published in $GITHUB_REPOSITORY"
+              return 1
+            fi
+          }
+          require_published_producer Compiler "$SIMPLE_RC_TAG"
+          if [ -n "$TOOLS_RC_TAG" ]; then
+            require_published_producer Tools "$TOOLS_RC_TAG"
+          fi
+
           BASE_VER=$(sed 's/-.*$//' VERSION | tr -d ' \r\n')
-          BASE_DOTS=$(printf '%s\n' "$BASE_VER" | sed 's/\./\\./g')
           if [ -n "$INPUT_RELEASE_TAG" ]; then
             RELEASE_TAG="$INPUT_RELEASE_TAG"
           elif [ "$INPUT_CHANNEL" = "stable" ]; then
             RELEASE_TAG="sdk-v${BASE_VER}"
           else
-            LAST=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName --jq '.[].tagName' \
-              | sed -n "s/^sdk-${BASE_DOTS}-rc\\.\\([0-9][0-9]*\\)$/\\1/p" | sort -n | tail -1)
-            [ -n "$LAST" ] || LAST=0
-            RELEASE_TAG="sdk-${BASE_VER}-rc.$((LAST + 1))"
+            RELEASE_TAG=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName --jq '.[].tagName' \
+              | sh scripts/release/next-immutable-rc-tag.shs --prefix sdk --base-version "$BASE_VER")
           fi
           SDK_VERSION=$(printf '%s\n' "$RELEASE_TAG" | sed -E 's/^sdk-v?//')
 
@@ -1220,7 +1231,7 @@ jobs:
 
           # Collect ONLY qualified SDK assets listed in manifest (and matching Windows MSIs)
           mkdir -p build/sdk/stage
-          cp "$manifest" "$json_manifest" build/sdk/stage/
+          cp "$manifest" "$json_manifest" "$index_file" build/sdk/stage/
           qualified_assets=$(awk '
             /^  - id: / { in_r = 1; prof = ""; st = ""; aname = "" }
             in_r && /^    profile:/ { prof = $2 }
@@ -1287,18 +1298,45 @@ jobs:
           for asset in $qualified_assets $qualified_msis; do
             (cd build/sdk/readback && sha256sum -c "${asset}.sha256")
           done
+          cmp -s "$index_file" "build/sdk/readback/simple-downloads-index-v1.sdn" || {
+            echo "Read-back simple-downloads-index-v1.sdn on $RELEASE_TAG differs from staged index" >&2
+            exit 1
+          }
           sh scripts/release/validate-downloads-manifest.shs \
-            --index "$index_file" \
+            --index "build/sdk/readback/simple-downloads-index-v1.sdn" \
             --manifest "build/sdk/readback/simple-downloads-v1.sdn"
 
           if [ "$ADVANCE_INDEX" = "true" ]; then
             idx_tag="downloads-index-${CHANNEL}"
-            if gh release view "$idx_tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            idx_view_err="build/sdk/idx-view.stderr"
+            immutable_state=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" \
+              --jq 'if .immutable == true then "true" elif .immutable == false then "false" else "unknown" end' 2>/dev/null || echo "unknown")
+            if gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${idx_tag}" >/dev/null 2>"$idx_view_err"; then
+              if [ "$immutable_state" = "true" ]; then
+                echo "Refusing to leave stale live $idx_tag under GitHub immutable releases; delete or retire the stale pointer before advancing." >&2
+                exit 1
+              fi
               gh release upload "$idx_tag" --repo "$GITHUB_REPOSITORY" --clobber "$index_file"
+            elif grep -Eq 'HTTP 404|Not Found' "$idx_view_err"; then
+              case "$immutable_state" in
+                true)
+                  echo "::notice::$idx_tag is not created while GitHub immutable releases are enabled; verified simple-downloads-index-v1.sdn is published immutably on $RELEASE_TAG."
+                  ;;
+                false)
+                  # shellcheck disable=SC2086
+                  gh release create "$idx_tag" $prerelease_flag --repo "$GITHUB_REPOSITORY" --target "$SOURCE_REVISION" \
+                    --title "Simple Downloads Index ($CHANNEL)" \
+                    --notes "Channel pointer for simple-downloads-index-v1 ($CHANNEL)." \
+                    "$index_file"
+                  ;;
+                *)
+                  echo "Cannot determine repository immutable-releases state from $RELEASE_TAG before creating $idx_tag; refusing to risk freezing a channel pointer tag." >&2
+                  exit 1
+                  ;;
+              esac
             else
-              gh release create "$idx_tag" --repo "$GITHUB_REPOSITORY" --target "$SOURCE_REVISION" \
-                --title "Simple Downloads Index ($CHANNEL)" \
-                --notes "Channel pointer for simple-downloads-index-v1 ($CHANNEL)." \
-                "$index_file"
+              echo "Failed to inspect existing $idx_tag release state (non-404 API error):" >&2
+              cat "$idx_view_err" >&2
+              exit 1
             fi
           fi

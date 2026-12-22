@@ -1,0 +1,86 @@
+# SimpleOS 1.0.0 qualification handover
+
+The implemented fixes and blocked TODOs are merged into `release/1.0.0`.
+Production qualification remains open. The tracking update merged at
+`2e239546b4f`. Check the current branch before starting a new build.
+
+## Landed fixes and evidence
+
+| Area | Merged PRs | Evidence |
+|---|---|---|
+| FAT32 and descriptor flags | #19056, #19065, #19102, #19107, #19117 | ARM64 QEMU admission and descriptor tests passed. Focused native images covered allocation, mirror and directory write failures. |
+| FAT32 journal | #19165, #19387 | Focused native disk images covered read errors, interrupted mirror updates, pending transactions and mounted cache refresh. |
+| ARM64 VirtIO networking | #19165, #19339 | QEMU DHCP and tagged-array runtime ARP passed. The complete Simple guest passes since #19516 (see below). |
+| ARM64 string ownership | #19414 | Seven QEMU lifetime checks passed. The complete filesystem guest link remains unverified. |
+| Release tracking | #19473 | TODOs 1576–1583 recorded as blocked with resume conditions. The 1576 row predates its QEMU pass and still needs updating. |
+
+Linux X11 window lifecycle and occlusion passed under software rendering.
+Build evidence is retained under `build/arm64-virtio-poll-dispatch/`,
+`build/arm64-replace-reentry/` and `build/sol-fat32-spipe-native/`.
+These paths are local to the verification workspace.
+
+## Remaining work
+
+Estimates are hands-on engineering days, with GPU and Windows access assumed.
+A parallel pass is roughly 5–10 engineering days of elapsed working time.
+Hardware access, driver repair and new failures can extend that schedule.
+
+| TODO | Work | Estimate | Completion evidence |
+|---|---|---:|---|
+| 1576 | ARM64 guest link and boot | done in QEMU | Default internal linker and LLD links, QEMU boot and Simple ARP receipts captured (see below). |
+| 1577 | SPipe with MC/DC | 1–3 days | Run the tracked FAT32 scenarios and retain executed counts and MC/DC receipts. |
+| 1578 | Linux CUDA/Vulkan | 1–3 days | Execute CUDA compute and verify hardware Vulkan rendering with device evidence. |
+| 1579 | Native Windows | 1–2 days | Verify window creation, input and rendering on Windows. |
+| 1580 | FAT32 power-loss recovery | 1–2 days | Run the QEMU power-cut matrix and compare recovered data and namespace. |
+| 1581 | Performance | 1–3 days | Record boot, rendering and I/O results against release criteria. |
+| 1582 | Defensive security | 2–4 days | Verify isolation, permission enforcement and malformed input rejection. |
+| 1583 | Release CI | 0.5–2 days | Obtain a clean structural and contract check on the release candidate. |
+
+## ARM64 guest result (TODO 1576)
+
+The unaligned branch came from `crt0.S`: the `.asciz` boot messages ended on an
+odd byte, so `arm64_enter_user_virtual` and `arm64_user_exit_resume` were at
+0x2a3 and 0x32b. The linker was correct to reject them. The code is now
+realigned, and the guest defines the `rt_object_unscoped` and
+`rt_object_release_ok` functions that current compilers emit.
+
+`virtio_net_probe_entry.spl` then built, booted and printed
+`rx:ok kind=arp-reply frames=1` and `TEST PASSED`. Limits of that run:
+
+- Compiler: the admitted Stage 2 binary of 2026-12-22 (SHA-256 prefix
+  `77ef6faed7fd5554`). The deployed `bin/simple` of 2026-12-02 does not
+  recognize dotted `.spl_start` names. Its image links with LLD, then boots to
+  `No spl_start() found`. Redeploy before using it for guest builds.
+- Linker: both the default internal linker and `SIMPLE_LINKER=lld` pass with that
+  compiler. With the deployed compiler, the internal linker did not finish
+  within 550 seconds.
+- Linker script: `--linker-script` is ignored for this target, and a changed
+  script selection reuses a cached link. See the
+  [GOT placement bug](../../../08_tracking/bug/boot_linker_nested_got_placed_after_nobits_2026-12-22.md)
+  before testing another script.
+- Mode: not a sealed build. `SIMPLE_NO_STUB_FALLBACK=1` also forbids `malloc`
+  and `rt_alloc`, which this guest implements and uses.
+- Boot: QEMU `-kernel`, which is not real-firmware or board evidence.
+- Open gap: the ARM64 guest does not define `rt_enum_release_fresh`. An entry
+  that drops a fresh `Result` or `Option` may fail to link.
+
+## Parallel execution
+
+- Run compiler and CI investigation independently. The SPipe runner progressed
+  through source admission and worker allocation, then failed because explicit
+  streaming requires MC/DC off. Qualify an execution route that preserves
+  required coverage. PR #19414 also recorded a failed structural gate.
+- Run GPU and Windows verification on their own hosts. Thor was visible to
+  `nvidia-smi`, while CUDA initialization reported no usable device and the
+  NVIDIA Vulkan ICD failed to initialize.
+- Run filesystem fault qualification and supported performance and security
+  checks in parallel where their fixtures boot. Record only executed results
+  against the corresponding TODO. Standalone SimpleOS forward ports are tracked
+  in the agent task notes.
+
+## References
+
+- [TODO database](../../../08_tracking/todo/todo_db.sdn)
+- [QEMU verification guide](../../../07_guide/platform/simpleos/qemu_system_tests.md)
+- [Failed structural CI job](https://github.com/ormastes/simple/actions/runs/50945849536/job/157272969059)
+- [Blocker tracking PR](https://github.com/ormastes/simple/pull/19473)
