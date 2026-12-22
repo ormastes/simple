@@ -15,6 +15,13 @@ use app.llm_caret.messaging.adapter.plugin.installer.{PluginPlan, PluginFileOper
 use app.llm_caret.messaging.adapter.plugin.selection.{MessagingAgentSelection,
     parse_messaging_agent_selection, agent_activation_sdn}
 
+fn messaging_hook_dependencies(store_source: text) -> [text]:
+    [store_source, "src/app/llm_caret/messaging/adapter/agent/hook_command.spl",
+        "src/app/llm_caret/messaging/adapter/agent/hook_response.spl",
+        "src/app/llm_caret/messaging/adapter/agent/hook_bridge.spl",
+        "src/app/llm_caret/hook_launch_checkpoint.spl",
+        "src/app/llm_caret/messaging/application/context_builder.spl"]
+
 fn messaging_help() -> text:
     "Usage:\n" +
     "  caret messaging status\n" +
@@ -69,9 +76,7 @@ fn messaging_status() -> i64:
     val mcp_ready = messaging_artifact_fresh(default_messaging_mcp_execution_plan(true),
         [store_source, "src/app/llm_caret/messaging/mcp/protocol.spl"])
     val hook_ready = messaging_artifact_fresh(default_messaging_hook_execution_plan(true),
-        [store_source, "src/app/llm_caret/messaging/adapter/agent/hook_command.spl",
-            "src/app/llm_caret/messaging/adapter/agent/hook_response.spl",
-            "src/app/llm_caret/messaging/application/context_builder.spl"])
+        messaging_hook_dependencies(store_source))
     val bridge_ready = messaging_artifact_fresh(default_messaging_bridge_execution_plan(true),
         [store_source, "src/app/llm_caret/messaging/adapter/agent/hook_bridge.spl"])
     val server_ready = messaging_artifact_fresh(default_messaging_server_execution_plan(true),
@@ -300,9 +305,7 @@ fn messaging_plugin_check(args: [text]) -> i64:
     val mcp_ready = messaging_artifact_fresh(mcp_plan,
         [store_source, "src/app/llm_caret/messaging/mcp/protocol.spl"])
     val hook_ready = messaging_artifact_fresh(hook_plan,
-        [store_source, "src/app/llm_caret/messaging/adapter/agent/hook_command.spl",
-            "src/app/llm_caret/messaging/adapter/agent/hook_response.spl",
-            "src/app/llm_caret/messaging/application/context_builder.spl"])
+        messaging_hook_dependencies(store_source))
     val bridge_ready = messaging_artifact_fresh(bridge_plan,
         [store_source, "src/app/llm_caret/messaging/adapter/agent/hook_bridge.spl"])
     if not mcp_ready: changed = changed + 1
@@ -502,7 +505,7 @@ fn messaging_serve(args: [text]) -> i64:
     for arg in args.slice(2, args.len()): worker_args.push(arg)
     process_run_inherit(plan.artifact_path, worker_args)
 
-fn messaging_hook(args: [text]) -> i64:
+fn messaging_hook(args: [text], prepare_only: bool) -> i64:
     if args.len() < 4:
         print "ERROR hook requires provider and event"
         return 2
@@ -516,10 +519,7 @@ fn messaging_hook(args: [text]) -> i64:
     val slash = plan.artifact_path.last_index_of("/")
     if slash > 0: mkdir_p(plan.artifact_path.substring(0, slash))
     val store_source = "src/app/llm_caret/messaging/adapter/store/pure_sql_store.spl"
-    val command_source = "src/app/llm_caret/messaging/adapter/agent/hook_command.spl"
-    val response_source = "src/app/llm_caret/messaging/adapter/agent/hook_response.spl"
-    val context_source = "src/app/llm_caret/messaging/application/context_builder.spl"
-    val dependencies = [store_source, command_source, response_source, context_source]
+    val dependencies = messaging_hook_dependencies(store_source)
     val stale = not messaging_artifact_fresh(plan, dependencies)
     if stale:
         val build = database_artifact_build_command(plan, simple_binary)
@@ -530,6 +530,7 @@ fn messaging_hook(args: [text]) -> i64:
         if not messaging_record_artifact_provenance(plan, dependencies, simple_binary):
             print "ERROR compiled messaging hook provenance write failed"
             return 1
+    if prepare_only: return 0
     process_run_inherit(plan.artifact_path, ["--provider", provider, "--event", event_name])
 
 fn messaging_bridge(args: [text]) -> i64:
@@ -565,7 +566,8 @@ fn run_messaging_cli(args: [text]) -> i64:
     if action == "database": return messaging_database_carrier(args)
     if action == "config": return messaging_config(args)
     if action == "serve": return messaging_serve(args)
-    if action == "hook": return messaging_hook(args)
+    if action == "hook": return messaging_hook(args, false)
+    if action == "prepare-hook": return messaging_hook(args, true)
     if action == "plugin": return messaging_plugin(args)
     print "ERROR unknown messaging action: " + action
     2
