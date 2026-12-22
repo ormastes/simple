@@ -14,6 +14,8 @@ extern int64_t rt_array_fill_span(int64_t array, int64_t offset, int64_t count, 
 extern int64_t rt_array_new(int64_t capacity);
 extern int64_t rt_object_unscoped(int64_t value);
 extern int64_t rt_object_release_ok(int64_t token);
+extern int64_t rt_raw_i64_to_string(int64_t raw);
+extern int64_t rt_string_eq(int64_t left, int64_t right);
 
 /* Keep the stack clear of the runtime's large BSS and enable SIMD. */
 __asm__(".text\n.global probe_start\nprobe_start:\n"
@@ -89,6 +91,13 @@ void probe(void)
         rt_object_release_ok(1) != 1 || rt_object_release_ok(0) != 0 ||
         rt_object_release_ok(-1) != 0 || rt_object_release_ok(3) != 0) return;
     serial("ARM64 STRING OBJECT TOKENS OK\n");
+
+    /* Nine or more digits make the reversal loop worth merging or vectorizing. */
+    static const char digits[] = "-1234567890123456789";
+    int64_t expected = rt_string_new((intptr_t)digits, sizeof(digits) - 1);
+    int64_t number = rt_raw_i64_to_string(-1234567890123456789);
+    if (rt_strlen(number) != sizeof(digits) - 1 || !rt_string_eq(number, expected)) return;
+    serial("ARM64 STRING INTEGER OK\n");
 
     register uint64_t off __asm__("x0") = 0x84000008U;
     __asm__ volatile("hvc #0" : "+r"(off) : : "memory");

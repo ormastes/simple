@@ -73,8 +73,10 @@ access faults even with `SCTLR_EL1.A` clear. Clang 23 at `-O2` merges the FAT32
 BPB byte loads into an unaligned `ldrh` in `rt_arm_fat32_probe_bpb_from_virtio`
 (ESR `0x96000021`). The production compile command had the same exposure, so the
 fix is in the source: `baremetal_stubs.c` is compiled with strict alignment
-through one `#pragma clang attribute`. The object grows from 236,574 to 291,362
-bytes at `-O2`.
+through one `#pragma clang attribute`. Its `llvm-size` text grows from 236,574 to
+291,362 bytes at `-O2`. `value_runtime_owner.c` had the same fault in
+`rt_raw_i64_to_string` for integers of nine or more digits and has the same fix.
+The string lifetime check now covers it.
 
 Host: aarch64 Linux, clang 23.1.0, QEMU 11.1.1. Same commit, before and after:
 
@@ -89,6 +91,19 @@ Host: aarch64 Linux, clang 23.1.0, QEMU 11.1.1. Same commit, before and after:
 
 The boot contract uses a small probe, not the Simple guest. None of this is
 board evidence.
+
+The Simple ARP guest, built with the admitted Stage 2 `fa574743` and
+`SIMPLE_LINKER=lld` before the `value_runtime_owner.c` change, booted with
+`-kernel`, printed `TEST PASSED` and took no data abort. Limits:
+
+- With that compiler the default internal linker exceeded a 20 GB memory cap, on
+  this tree and on the unmodified base. The pass recorded above used `77ef6fae`.
+- The compiler does not request strict alignment for objects it generates from
+  Simple source. No fault was seen, but this was not assessed.
+
+`fat32_atomic_replace_recovery_spec.spl` (TODO 1577, 1580) ran 0 examples on the
+same Stage 2 binary: `unbound extern function: spl_mutex_create`. Bind it in the
+interpreter ABI before retrying. PR #19535 does not include it.
 
 Still failing, unchanged: `check-arm64-user-trampoline-alignment.shs`. It expects
 `arm64_enter_user_virtual` to take two user arguments in `x5` and `x6`. Neither
