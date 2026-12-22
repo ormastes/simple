@@ -8,6 +8,22 @@
 | Linux SDK (Codex rollout 2026-12-21 02:31) | `build/linux-x86_64-sdk-handover.md` (shared checkout, untracked) | Qualified Linux x86-64 GNU SDK, downloadable from Simply and installable with standalone SPM |
 | GPU, media and display (Codex rollout 2026-12-20 13:17) | `doc/09_report/simple_gpgpu_media_display_handover_2026-12-22.md` (shared checkout, untracked) | Shared compute, pure-Simple codecs, display scanout, browser playback |
 
+## Status update, 22 December 15:00 KST
+
+This section overrides the older state below.
+
+| Item | State |
+| --- | --- |
+| #19471 AAC-LC and AVC headers | Closed at the draft time limit, not for its content. Continued on `work/rel100-aac-avc-headers-20261222`: 15 of 15 spec examples pass on the admitted Stage 2 `fa574743`. Scale factors, spectral data and slice decoding are still open |
+| #19472 D3D12 tickets | Closed at the draft time limit. Branch kept at `7db2649fdfec`. Needs an AMD Windows host |
+| #19495 adaptive HLS, #19499 DASH | Open drafts owned by the CS and media merged plan (`work/codex-merged-plan-20261222`) session, which stopped at 14:04 KST. The HLS worktree `simple-mrg-hls` has an unpushed fix, `b87cab7b6d1`, that still needs its final replay and review. Do not start a second copy |
+| #19500, #19461 | Closed at the draft time limit. Same owner |
+| SDK backports #19375, #19032 | Landed on release with #19538 |
+| `d5c6a09778a` SDK link inputs | Already on release. No decision left |
+| SDK assembly | Waiting for the Linux x86-64 job of run 50945219814. Main run 50893076788 failed |
+| Display os#60 | Closed. Resume after the SDK is qualified |
+| Local integration worktrees `rel100-merge-20261222`, `simple-os-merge-20261222` | Removed |
+
 ## Repository routing
 
 Since the repository split, product work goes to the product's own repository.
