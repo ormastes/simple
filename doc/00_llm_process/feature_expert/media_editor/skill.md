@@ -9,7 +9,7 @@ This repository owns the reusable libraries under it.
 | Pixel words and codec conversion | `src/lib/common/drawing/pixel.spl` |
 | Blending and flattening | `src/lib/common/drawing/composite.spl` |
 | Strokes, patches, undo | `src/lib/common/drawing/raster_edit.spl` |
-| Interactive tool state | `src/lib/nogc_sync_mut/drawing/tool_app.spl` |
+| Interactive tool state | `src/lib/common/drawing/tool_app.spl` |
 | Clip edits, timecode | `src/lib/common/media/timeline.spl`, `timecode.spl` |
 
 ## Rules that are easy to break
