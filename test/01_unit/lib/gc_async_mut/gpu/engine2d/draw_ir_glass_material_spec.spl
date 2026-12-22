@@ -15,7 +15,8 @@ use std.spec.*
 use std.gc_async_mut.gpu.engine2d.draw_ir_glass_material.{
 
     Engine2dGlassMaterialConfig,
-    engine2d_draw_ir_glass_material_pixels
+    engine2d_draw_ir_glass_material_pixels,
+    engine2d_glass_material_sample_window
 }
 use std.gc_async_mut.gpu.engine2d.helpers.blur_kernel.{
     engine2d_backdrop_blur_pixels, engine2d_glass_blur_region}
@@ -78,6 +79,90 @@ fn _interior_variance(px: [u32], w: i32, h: i32, inset: i32) -> f64:
 
 fn _green(c: u32) -> i32:
     ((c >> 8) & 0xFFu32) as i32
+
+# Colour that is neither all zero nor one flat value. Every equality of two
+# results asks for this too: two filters that both paint black are equal.
+fn _has_picture(px: [u32]) -> bool:
+    if px.len() < 2:
+        return false
+    val first: u32 = px[0] & 0x00FFFFFFu32
+    var varies = false
+    var coloured = false
+    var i: i64 = 0
+    while i < px.len():
+        val rgb: u32 = px[i] & 0x00FFFFFFu32
+        if rgb != first:
+            varies = true
+        if rgb != 0u32:
+            coloured = true
+        i = i + 1
+    varies and coloured
+
+fn _window_config(fw: i32, fh: i32, x: i32, y: i32, width: i32, height: i32, blur: i32) -> Engine2dGlassMaterialConfig:
+    Engine2dGlassMaterialConfig(
+        framebuffer_width: fw, framebuffer_height: fh,
+        x: x, y: y, width: width, height: height,
+        radius: 2, blur_radius: blur, saturation_milli: 1400,
+        surface_alpha_milli: 600, surface_color: 0xFFF0F4FFu32,
+        gradient_from: 0x40FF0000u32, gradient_to: 0x400000FFu32,
+        gradient_enabled: true, gradient_layered_over_surface: true)
+
+# The filter over a cropped snapshot must equal the filter over the frame.
+fn _window_matches_frame(config: Engine2dGlassMaterialConfig) -> bool:
+    val fw = config.framebuffer_width
+    var frame: [u32] = []
+    var i = 0
+    while i < fw * config.framebuffer_height:
+        frame.push(0xFF000000u32 | (((i * 7919 + (i % 9973) * (i % 9973) * 31) % 16777216) as u32))
+        i = i + 1
+    val sampled = engine2d_glass_material_sample_window(config)
+    var crop: [u32] = []
+    var row = 0
+    while row < sampled.framebuffer_height:
+        var col = 0
+        while col < sampled.framebuffer_width:
+            crop.push(frame[(config.y - sampled.y + row) * fw + config.x - sampled.x + col])
+            col = col + 1
+        row = row + 1
+    val whole = engine2d_draw_ir_glass_material_pixels(frame, config)
+    val cropped = engine2d_draw_ir_glass_material_pixels(crop, sampled)
+    whole.len() == (config.width * config.height).to_i64() and _has_picture(whole) and
+        _has_picture(cropped) and whole == cropped
+
+# Farthest distance, in px, from a 20 px wide backdrop change at which the
+# glass over a 400x4 frame changes. A partial repaint that pads its damage by
+# less than this leaves stale pixels.
+fn _backdrop_change_reach(blur: i32) -> i32:
+    val fw: i32 = 400
+    val fh: i32 = 4
+    val left: i32 = 190
+    val right: i32 = 210
+    var before: [u32] = []
+    var after: [u32] = []
+    var i: i32 = 0
+    while i < fw * fh:
+        val x = i % fw
+        before.push(0xFF000000u32)
+        after.push(if x >= left and x < right: 0xFFFFFFFFu32 else: 0xFF000000u32)
+        i = i + 1
+    val config = Engine2dGlassMaterialConfig(
+        framebuffer_width: fw, framebuffer_height: fh,
+        x: 0, y: 0, width: fw, height: fh,
+        radius: 0, blur_radius: blur, saturation_milli: 1000,
+        surface_alpha_milli: 0, surface_color: 0xFFFFFFFFu32,
+        gradient_from: 0u32, gradient_to: 0u32,
+        gradient_enabled: false, gradient_layered_over_surface: false)
+    val a = engine2d_draw_ir_glass_material_pixels(before, config)
+    val b = engine2d_draw_ir_glass_material_pixels(after, config)
+    var reach: i32 = 0
+    i = 0
+    while i < fw * fh:
+        val x = i % fw
+        val distance = if x < left: left - x elif x >= right: x - right + 1 else: 0
+        if a[i] != b[i] and distance > reach:
+            reach = distance
+        i = i + 1
+    reach
 
 describe "Engine2D Draw IR glass material pixels":
     # @manual scenario evidence
@@ -268,6 +353,8 @@ describe "Engine2D Draw IR glass material pixels":
         val after = _interior_variance(pixels, w, h, 8)
         expect(before > 16000.0).to_equal(true)
         expect(after < before * 0.05).to_equal(true)
+        # an unpainted interior is flat too, so ask for its colour as well
+        expect(_has_picture(board)).to_equal(true)
         # and the mean survives: half black, half white
         expect(_green(pixels[40 * w + 48])).to_be_greater_than(125)
         expect(_green(pixels[40 * w + 48])).to_be_less_than(130)
@@ -305,6 +392,11 @@ describe "Engine2D Draw IR glass material pixels":
                         wrong = wrong + 1
                     i = i + 1
                 expect(wrong).to_equal(0)
+                expect((got[0] >> 24)).to_be_greater_than(0u32)
+                # From 67 px on, this small opaque image blurs to one flat colour.
+                if sigma <= 56:
+                    expect(_has_picture(want)).to_equal(true)
+                    expect(_has_picture(got)).to_equal(true)
 
     it "blurs a region of a larger surface as if the region were the whole image":
         # @req REQ-LIQUID-003
@@ -320,8 +412,16 @@ describe "Engine2D Draw IR glass material pixels":
                 crop.push(fb[y * fw + x])
                 x = x + 1
             y = y + 1
-        expect(engine2d_glass_blur_region(fb, fw, 12, 9, 41, 30, 28)).to_equal(
-            engine2d_glass_blur_region(crop, 41, 0, 0, 41, 30, 28))
+        for sigma in [4, 28, 44]:
+            val inside = engine2d_glass_blur_region(fb, fw, 12, 9, 41, 30, sigma)
+            if sigma == 44:
+                # Every pixel is this one colour; value from an independent
+                # integer model of the three passes.
+                expect(inside[0]).to_equal(0xFF472F33u32)
+                expect(inside[1229]).to_equal(0xFF472F33u32)
+            else:
+                expect(_has_picture(inside)).to_equal(true)
+            expect(inside).to_equal(engine2d_glass_blur_region(crop, 41, 0, 0, 41, 30, sigma))
 
     it "survives panels smaller than the blur reach, down to one pixel":
         # @req REQ-LIQUID-003
@@ -377,3 +477,33 @@ describe "Engine2D Draw IR glass material pixels":
         expect(px[0]).to_equal(board[0])
         expect(px[1]).to_equal(board[1])
         expect(px[20 * w + 24] == board[20 * w + 24]).to_equal(false)
+
+    it "gives the same pixels from the sampled window as from the whole frame":
+        # @req REQ-LIQUID-003
+        step("interior box, each frame edge, full frame and no blur")
+        for blur in [0, 1, 4, 28, 44]:
+            expect(_window_matches_frame(_window_config(96, 72, 30, 20, 40, 30, blur))).to_equal(true)
+            expect(_window_matches_frame(_window_config(96, 72, 0, 20, 40, 30, blur))).to_equal(true)
+            expect(_window_matches_frame(_window_config(96, 72, 56, 20, 40, 30, blur))).to_equal(true)
+            expect(_window_matches_frame(_window_config(96, 72, 30, 0, 40, 30, blur))).to_equal(true)
+            expect(_window_matches_frame(_window_config(96, 72, 30, 42, 40, 30, blur))).to_equal(true)
+            expect(_window_matches_frame(_window_config(96, 72, 0, 0, 96, 72, blur))).to_equal(true)
+
+    it "samples only the box, whatever the blur radius":
+        # @req REQ-LIQUID-003
+        step("a small box in a 4K frame does not need the whole frame")
+        val sampled = engine2d_glass_material_sample_window(
+            _window_config(3840, 2160, 1000, 800, 640, 40, 44))
+        expect(sampled.framebuffer_width).to_equal(640)
+        expect(sampled.framebuffer_height).to_equal(40)
+        expect(sampled.x).to_equal(0)
+        expect(sampled.y).to_equal(0)
+
+    it "carries a backdrop change past 32 px but never past the blur reach":
+        # @req REQ-LIQUID-003
+        step("damage padding capped at 32 px leaves stale glass at theme radii")
+        for blur in [28, 44]:
+            val reach = _backdrop_change_reach(blur)
+            expect(reach).to_be_greater_than(32)
+            expect(reach <= glass_blur_reach_px(blur)).to_equal(true)
+        expect(_backdrop_change_reach(4) <= glass_blur_reach_px(4)).to_equal(true)
