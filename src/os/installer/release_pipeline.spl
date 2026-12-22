@@ -5,7 +5,8 @@ use os.tools.pkg.pkg_format.{PkgArch, pkg_arch_from_text, pkg_arch_to_text}
 use os.packages.os_packages.{list_all_packages, os_version}
 use os.tools.pkg.pkg_builder.{build_meta_package}
 use os.installer.image_builder.{build_usb_installer_image, build_install_image}
-use os.userlib.fs.{mkdir, write_text}
+# Host tool: os.userlib.fs is the guest VFS client and cannot reach host files.
+use std.io_runtime.{file_exists, file_write_exact, dir_create_all}
 
 struct ReleaseConfig:
     arch: PkgArch
@@ -23,10 +24,8 @@ fn release_all(config: ReleaseConfig) -> Result<bool, text>:
     val pkg_dir = "{release_dir}/packages"
     val img_dir = "{release_dir}/images"
 
-    mkdir(config.output_dir)
-    mkdir(release_dir)
-    mkdir(pkg_dir)
-    mkdir(img_dir)
+    if not dir_create_all(pkg_dir) or not dir_create_all(img_dir):
+        return Result.Err("Release directory could not be created: {release_dir}")
 
     print "[1/5] Kernel..."
     var kernel = config.kernel_path
@@ -34,7 +33,8 @@ fn release_all(config: ReleaseConfig) -> Result<bool, text>:
         kernel = _locate_kernel(config.arch)
         if kernel == "":
             kernel = "{release_dir}/kernel.elf"
-            write_text(kernel, "# Placeholder kernel — build with: bin/simple os build --arch={arch_name}\n")
+            if not file_write_exact(kernel, "# Placeholder kernel — build with: bin/simple os build --arch={arch_name}\n"):
+                return Result.Err("Placeholder kernel could not be written: {kernel}")
         else:
             print "  Using kernel: {kernel}"
 
@@ -62,7 +62,7 @@ fn release_all(config: ReleaseConfig) -> Result<bool, text>:
         return Result.Err("Disk image failed: {e}")
 
     print "\n[5/5] Writing release manifest..."
-    val manifest = _write_release_manifest(release_dir, config, pkg_count)
+    val manifest = _write_release_manifest(release_dir, config, pkg_count)?
     print "  Release manifest: {manifest}"
     print "  Installer ISO: {iso_path}"
     print "  Disk image: {disk_path}"
@@ -71,8 +71,8 @@ fn release_all(config: ReleaseConfig) -> Result<bool, text>:
 
 fn release_packages(config: ReleaseConfig) -> Result<i32, text>:
     val pkg_dir = "{config.output_dir}/packages"
-    mkdir(config.output_dir)
-    mkdir(pkg_dir)
+    if not dir_create_all(pkg_dir):
+        return Result.Err("Package directory could not be created: {pkg_dir}")
     val packages = list_all_packages(config.arch)
     var count = 0
     for pkg in packages:
@@ -85,8 +85,8 @@ fn release_packages(config: ReleaseConfig) -> Result<i32, text>:
 
 fn release_usb(config: ReleaseConfig) -> Result<text, text>:
     val pkg_dir = "{config.output_dir}/packages"
-    mkdir(config.output_dir)
-    mkdir(pkg_dir)
+    if not dir_create_all(pkg_dir):
+        return Result.Err("Package directory could not be created: {pkg_dir}")
     val pkg_result = release_packages(config)
     if val Err(e) = pkg_result:
         return Result.Err(e)
@@ -196,12 +196,10 @@ fn _locate_kernel(arch: PkgArch) -> text:
         "examples/09_embedded/simple_os/build/{arch_name}/kernel.elf"
     ]
     for path in candidates:
-        val content = os.userlib.fs.read_text(path)
-        if content != "":
-            return path
+        if file_exists(path): return path
     ""
 
-fn _write_release_manifest(release_dir: text, config: ReleaseConfig, pkg_count: i32) -> text:
+fn _write_release_manifest(release_dir: text, config: ReleaseConfig, pkg_count: i32) -> Result<text, text>:
     val arch_name = pkg_arch_to_text(config.arch)
     val ver = os_version().to_text()
     val path = "{release_dir}/release.sdn"
@@ -214,5 +212,6 @@ fn _write_release_manifest(release_dir: text, config: ReleaseConfig, pkg_count: 
     content = content + "disk_image = \"{release_dir}/images/simpleos-{ver}-{arch_name}.img\"\n"
     content = content + "installer_iso = \"{release_dir}/images/simpleos-{ver}-{arch_name}-installer.iso\"\n"
     content = content + "deploy_manifest = \"{release_dir}/images/simpleos-{ver}-{arch_name}.img.manifest.sdn\"\n"
-    write_text(path, content)
-    path
+    if not file_write_exact(path, content):
+        return Result.Err("Release manifest could not be written: {path}")
+    Result.Ok(path)
