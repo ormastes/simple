@@ -1,5 +1,6 @@
 /* Exercise the C boot file table through actual EL0 calls, with no disk. */
 #include "../../../examples/09_embedded/simple_os/arch/arm64/boot/baremetal_stubs.c"
+#include "arm64_allow_all_files.h"
 
 extern const unsigned char fs_user_start[], fs_user_end[];
 #define CALL(n) "mov x8, #" #n "\nsvc #0\n"

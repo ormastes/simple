@@ -1694,6 +1694,7 @@ extern int64_t spl_handle_fcntl(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t
 extern int64_t spl_handle_file_sync(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) __attribute__((weak));
 extern int64_t spl_handle_server_startup_evidence_consume_v1(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) __attribute__((weak));
 extern int64_t spl_shim_file_capability_check(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) __attribute__((weak));
+extern int64_t spl_shim_file_path_authorize(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) __attribute__((weak));
 extern int64_t spl_arm64_net_socket_direct(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) __attribute__((weak));
 extern int64_t spl_arm64_net_bind_direct(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) __attribute__((weak));
 extern int64_t spl_arm64_net_listen_direct(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) __attribute__((weak));
@@ -6591,6 +6592,7 @@ static struct {
     uint32_t offset;
     int ram_index;      /* index into g_svc_ram_files, -1 for FAT32 files */
     uint8_t *bounce;    /* FAT32 files: whole-file bounce buffer (malloc'd) */
+    uint64_t owner_root; /* the program that opened it */
     uint64_t grant_root, grant_base, grant_lba;
     uint8_t grant_key[11];
 } g_svc_fds[SVC_MAX_FDS];
@@ -6646,6 +6648,25 @@ static int64_t svc_copy_path(uint64_t user_path, uint64_t path_len, char *out, u
     for (uint64_t i = 0; i < path_len; ++i) if (!out[i]) return -1;
     out[path_len] = '\0';
     return (int64_t)path_len;
+}
+
+#define SVC_PATH_OPEN 30
+#define SVC_PATH_UNLINK 39
+#define SVC_PATH_RENAME_OLD 44
+#define SVC_PATH_RENAME_NEW 4400
+/* Ask the permission owner whether the caller may do this to a path. out
+ * receives the exact path it approved: use only that, because the caller's own
+ * string may be relative. Returns its length or -errno. */
+static int64_t svc_authorize_path(uint64_t operation, uint64_t user_path, uint64_t path_len,
+                                  uint64_t flags, char *out, uint64_t cap)
+{
+    if (!spl_shim_file_path_authorize) return -1; /* deny without owner */
+    __builtin_memset(out, 0, cap);
+    int64_t n = spl_shim_file_path_authorize(operation, user_path, path_len, flags,
+                                            (uint64_t)(uintptr_t)out, cap - 1);
+    if (n < 0) return n;
+    if (n == 0 || (uint64_t)n >= cap || __builtin_strlen(out) != (uint64_t)n) return -1;
+    return n;
 }
 
 /* Unlink removes the name immediately. Release the backing slot only
@@ -6876,7 +6897,9 @@ static int64_t arm64_svc_file_stat(uint64_t path_va, uint64_t path_len, uint64_t
 static int64_t arm64_svc_file_open(uint64_t path_va, uint64_t path_len, uint64_t flags)
 {
     char path[128];
-    if (svc_copy_path(path_va, path_len, path, sizeof(path) - 1) < 0) return -14;
+    int64_t allowed = svc_authorize_path(SVC_PATH_OPEN, path_va, path_len, flags, path, sizeof(path));
+    if (allowed < 0) return allowed;
+    path_len = (uint64_t)allowed;
     /* TEMP DIAG (lane-C1 bring-up): log every open + its resolve outcome. */
     serial_puts("[open] path=");
     serial_puts(path);
@@ -6908,6 +6931,7 @@ static int64_t arm64_svc_file_open(uint64_t path_va, uint64_t path_len, uint64_t
         if (flags & SVC_O_TRUNC) svc_ram_set_size(ri, 0);
         g_svc_fds[fd].fd_flags = (flags & SVC_O_CLOEXEC) ? SVC_FD_CLOEXEC : 0;
         g_svc_fds[fd].used = 1;
+        g_svc_fds[fd].owner_root = svc_caller_root();
         g_svc_fds[fd].writable = mode;
         g_svc_fds[fd].append = (flags & SVC_O_APPEND) != 0;
         g_svc_fds[fd].size = g_svc_ram_files[ri].size;
@@ -6928,6 +6952,7 @@ static int64_t arm64_svc_file_open(uint64_t path_va, uint64_t path_len, uint64_t
     if (mode != 0) return -30; /* image opens are read-only */
     g_svc_fds[fd].fd_flags = (flags & SVC_O_CLOEXEC) ? SVC_FD_CLOEXEC : 0;
     g_svc_fds[fd].used = 1;
+    g_svc_fds[fd].owner_root = svc_caller_root();
     g_svc_fds[fd].writable = 0;
     g_svc_fds[fd].cluster = cluster;
     g_svc_fds[fd].size = size;
@@ -7029,10 +7054,7 @@ static int64_t arm64_svc_file_close(uint64_t fd_v)
     if (fd_v >= SVC_MAX_FDS) return -9; /* validate before narrowing */
     int fd = (int)fd_v;
     if (fd < 3 || fd >= SVC_MAX_FDS || !svc_fd_visible(fd)) return -9;
-    if (g_svc_fds[fd].bounce) free(g_svc_fds[fd].bounce);
-    int ri = g_svc_fds[fd].ram_index;
-    __builtin_memset(&g_svc_fds[fd], 0, sizeof(g_svc_fds[fd]));
-    svc_ram_collect(ri);
+    svc_fd_close(fd);
     return 0;
 }
 
@@ -7041,7 +7063,8 @@ static int64_t arm64_svc_file_close(uint64_t fd_v)
 static int64_t arm64_svc_file_unlink(uint64_t path_va, uint64_t path_len)
 {
     char path[128];
-    if (svc_copy_path(path_va, path_len, path, sizeof(path) - 1) < 0) return -14;
+    int64_t allowed = svc_authorize_path(SVC_PATH_UNLINK, path_va, path_len, 0, path, sizeof(path));
+    if (allowed < 0) return allowed;
     int ri = svc_ram_find(path);
     if (ri < 0) return -2; /* ENOENT — not a guest-created RAM file */
     svc_ram_unlink_index(ri);
@@ -7072,8 +7095,11 @@ static int64_t arm64_svc_file_rename(uint64_t old_va, uint64_t old_len,
                                      uint64_t new_va, uint64_t new_len)
 {
     char oldp[128], newp[128];
-    if (svc_copy_path(old_va, old_len, oldp, sizeof(oldp) - 1) < 0) return -14;
-    if (svc_copy_path(new_va, new_len, newp, sizeof(newp) - 1) < 0) return -14;
+    int64_t allowed = svc_authorize_path(SVC_PATH_RENAME_OLD, old_va, old_len, 0, oldp, sizeof(oldp));
+    if (allowed < 0) return allowed;
+    allowed = svc_authorize_path(SVC_PATH_RENAME_NEW, new_va, new_len, 0, newp, sizeof(newp));
+    if (allowed < 0) return allowed;
+    new_len = (uint64_t)allowed;
     int ri = svc_ram_find(oldp);
     if (ri < 0) return -2; /* ENOENT — not a guest-created RAM file */
     int ex = svc_ram_find(newp);
@@ -7358,7 +7384,7 @@ uint64_t rt_arm64_handle_user_svc(uint64_t id, uint64_t a0, uint64_t a1,
     (void)elr;
     (void)esr;
     if (id == 0) {
-        arm64_revoke_fat32_sector(arm64_recorded_user_root);
+        arm64_close_user_files(svc_caller_root());
         serial_puts("[arm-fs-exec] user-svc-exit:ok code=");
         serial_put_dec((int64_t)a0);
         serial_puts("\r\n");
@@ -7395,7 +7421,7 @@ uint64_t rt_arm64_handle_user_svc(uint64_t id, uint64_t a0, uint64_t a1,
 RuntimeValue rt_arm64_enter_recorded_user_live(void)
 {
     if ((uint64_t)rt_arm64_probe_recorded_user_handoff() != 1) {
-        arm64_revoke_fat32_sector(arm64_recorded_user_root);
+        arm64_close_user_files(arm64_recorded_user_root);
         return (RuntimeValue)-14;
     }
     serial_puts("[arm64-user] live virtual eret enter\r\n");
@@ -7403,18 +7429,18 @@ RuntimeValue rt_arm64_enter_recorded_user_live(void)
     uint64_t sp = arm64_recorded_user_sp;
     uint64_t root = arm64_recorded_user_root;
     if (!arm64_user_as_find(root) || !entry || !sp) {
-        arm64_revoke_fat32_sector(root);
+        arm64_close_user_files(root);
         serial_puts("[arm64-user] live virtual invalid handoff\r\n");
         return (RuntimeValue)-22;
     }
     if (!arm64_user_as_virtual_entry_preflight(root, entry, sp)) {
-        arm64_revoke_fat32_sector(root);
+        arm64_close_user_files(root);
         serial_puts("[arm64-user] live virtual preflight failed\r\n");
         return (RuntimeValue)-14;
     }
     RuntimeValue status = (RuntimeValue)arm64_enter_user_virtual(
         root, entry, sp, ARM64_MAIR_VALUE, ARM64_TCR_VALUE);
-    arm64_revoke_fat32_sector(root);
+    arm64_close_user_files(root);
     return status;
 }
 
