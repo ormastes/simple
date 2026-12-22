@@ -242,7 +242,8 @@ pub fn rt_constant_time_compare(args: &[Value]) -> Result<Value, CompileError> {
     for i in 0..a.len() {
         acc |= a[i] ^ b[i];
     }
-    Ok(Value::Int(if acc == 0 { 1 } else { 0 }))
+    // Barrier: without it this may become an early exit in the loop above.
+    Ok(Value::Int(if std::hint::black_box(acc) == 0 { 1 } else { 0 }))
 }
 
 /// One-shot SHA-1 hash of text data, returned as lowercase hex string.

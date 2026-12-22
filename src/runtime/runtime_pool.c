@@ -10,6 +10,7 @@
  * into simple-runtime without duplicate definitions.
  */
 
+#include "runtime_oom_private.h"
 #include <stdint.h>
 #include <stdlib.h>
 #include "runtime_value.h"
@@ -630,11 +631,7 @@ static RtPoolTask* rt_pool_task_create(int64_t arg0, int64_t arg1) {
     int64_t boxed = rt_closure_func_ptr(closure_ptr);
     if (boxed != 0) {
         if (!rt_closure_retain(closure_ptr)) return NULL;
-        RtPoolTask* btask = (RtPoolTask*)calloc(1, sizeof(RtPoolTask));
-        if (btask == NULL) {
-            rt_closure_release(closure_ptr);
-            return NULL;
-        }
+        RtPoolTask* btask = (RtPoolTask*)rt_oom_calloc("pool task", 1, sizeof(RtPoolTask));
         btask->boxed_entry = (int64_t (*)(int64_t, int64_t))(intptr_t)boxed;
         btask->boxed_closure = closure_ptr;
         btask->zero_arg_returns_native_i64 = spl_pool_closure_returns_native_i64(closure_ptr);
@@ -646,8 +643,7 @@ static RtPoolTask* rt_pool_task_create(int64_t arg0, int64_t arg1) {
     /* Legacy raw record: first word is `int64_t entry(record)`. */
     if (spl_native_callable_shape(closure_ptr) != SPL_CALLABLE_RECORD) return NULL;
     rt_pool_closure_fn_t entry = *(rt_pool_closure_fn_t*)(intptr_t)closure_ptr;
-    RtPoolTask* task = (RtPoolTask*)calloc(1, sizeof(RtPoolTask));
-    if (task == NULL) return NULL;
+    RtPoolTask* task = (RtPoolTask*)rt_oom_calloc("pool task", 1, sizeof(RtPoolTask));
     task->entry = entry;
     task->closure_ptr = closure_ptr;
     rt_pool_task_sync_init(task);
@@ -664,11 +660,7 @@ static RtPoolTask* rt_pool_scalar_task_create(int64_t kind, int64_t function_val
         return NULL;
     }
     if (!is_direct && !rt_closure_retain(function_value)) return NULL;
-    RtPoolTask* task = (RtPoolTask*)calloc(1, sizeof(RtPoolTask));
-    if (task == NULL) {
-        if (!is_direct) rt_closure_release(function_value);
-        return NULL;
-    }
+    RtPoolTask* task = (RtPoolTask*)rt_oom_calloc("pool task", 1, sizeof(RtPoolTask));
     task->scalar_input = input_i64;
     if (is_direct) {
         task->scalar_entry = (rt_pool_scalar_fn_t)(intptr_t)scalar_addr;
@@ -730,8 +722,7 @@ int64_t rt_pool_join(int64_t handle) {
 
 int64_t rt_pool_state_create_v1(int64_t capacity) {
     if (capacity < 1 || capacity > RT_POOL_STATE_MAX_CAPACITY) return 0;
-    RtPoolState* state = (RtPoolState*)calloc(1, sizeof(RtPoolState));
-    if (state == NULL) return 0;
+    RtPoolState* state = (RtPoolState*)rt_oom_calloc("pool state", 1, sizeof(RtPoolState));
     state->capacity = capacity;
     spl_lk_init(&state->lock, &state->changed);
     int64_t handle = rt_pool_state_handle_alloc(state);

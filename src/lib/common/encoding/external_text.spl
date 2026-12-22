@@ -2,7 +2,7 @@
 # The abstractions are traits: they do not change either primitive's layout.
 use std.common.encoding.host_text_boundary_v1.{HostTextCodecErrorV1, HostTextByteSpanV1, host_text_span_byte_v1, host_validate_text_span_v1, host_text_span_to_utf8_v1, utf8_bytes_to_host_text_v1}
 use std.common.encoding.unicode_scalar.{unicode_scalar_valid, unicode_scalar_from_utf8, unicode_scalar_to_utf8}
-use std.common.text_bytes.{TextByteBufferError, text_byte_buffer, boxed_text_bytes_checked, bytes_to_text, utf8_bytes_valid}
+use std.common.text_bytes.{TextByteBufferError, text_byte_buffer, boxed_text_bytes_checked, bytes_to_text, utf8_bytes_valid, text_bytes_concat_checked}
 use std.common.types.{Capacity}
 
 type Char = char
@@ -176,9 +176,26 @@ fn external_decode_bytes(bytes: [u8], format: ExternalFormat) -> Result<[u8], Co
         case Ok(utf8): Ok(utf8)
         case Err(error): Err(external_codec_error(error, 0))
 
+fn external_span_slice(span: HostTextByteSpanV1, end: i64) -> Result<[u8], CodecError>:
+    """Bytes `span.start..end` as one array, in bulk (no interpreted loop)."""
+    var joined = span.bytes
+    if span.prefix.len() > 0:
+        match text_bytes_concat_checked(span.prefix, span.bytes):
+            case Ok(value): joined = value
+            case Err(_): return Err(CodecError(kind: CodecErrorKind.CapacityOverflow, byte_offset: -1, reason: "span length overflow"))
+    if span.start == 0 and end == joined.len():
+        return Ok(joined)
+    Ok(joined.slice(span.start, end))
+
 fn external_span_text(span: HostTextByteSpanV1, encoding: text) -> Result<Text, CodecError>:
     # Full UTF-8 input needs validation and one Text materialization, not a
     # second full byte buffer. Selected/prefixed spans use one codec output.
+    if encoding == "utf-8":
+        # Runtime validation first: the scalar loop costs ~90 us per byte when
+        # interpreted. It still runs for invalid input, to locate the error.
+        val whole = external_span_slice(span, span.end)?
+        if utf8_bytes_valid(whole):
+            return Ok(bytes_to_text(whole))
     if encoding == "utf-8" and span.prefix.len() == 0 and span.start == 0 and span.end == span.bytes.len():
         match host_validate_text_span_v1(span, encoding):
             case Err(error): return Err(external_codec_error(error, 0))
@@ -319,6 +336,22 @@ pub fn external_char_from_internal(value: Char, format: ExternalFormat) -> Resul
 # Prefix width only selects an available complete span. The strict codec validates
 # every selected byte; pending bytes become an error on finish, never replacement.
 fn external_complete_prefix(span: HostTextByteSpanV1, format: ExternalFormat) -> i64:
+    if format.encoding == Encoding.Utf8 and span.end > span.start:
+        # Only a scalar cut off by the end can be incomplete, so find its lead
+        # byte from the end. The walk below still handles invalid input.
+        var cut = span.end
+        var back = span.end - 1
+        while back >= span.start and span.end - back <= 3:
+            val byte = host_text_span_byte_v1(span, back) as i64
+            if byte >= 0xC0:
+                val needed = if byte < 0xC2 or byte > 0xF4: 1 elif byte >= 0xF0: 4 elif byte >= 0xE0: 3 else: 2
+                if span.end - back < needed: cut = back
+            if byte < 0x80 or byte >= 0xC0: break
+            back = back - 1
+        match external_span_slice(span, cut):
+            case Ok(head):
+                if utf8_bytes_valid(head): return cut
+            case Err(_): pass
     var offset = span.start
     while offset < span.end:
         var width = 1

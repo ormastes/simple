@@ -11473,3 +11473,30 @@ int main(void) {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+/// The core-C archive is reused while its listed inputs are unchanged, so a
+/// crypto header missing from the list keeps old cipher code in a warm cache.
+/// Only the crypto headers are pinned: about 100 other headers the runtime
+/// includes are not in the list either.
+#[test]
+fn core_c_cache_inputs_cover_the_crypto_headers() {
+    let source = include_str!("tools.rs");
+    let start = source.find("fn build_c_runtime_library(").unwrap();
+    let list = &source[start..start + source[start..].find("\n    ];").unwrap()];
+    let runtime = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
+    let mut pending = vec!["runtime_crypto_sffi_v2_impl.h".to_string()];
+    let mut seen = Vec::new();
+    while let Some(header) = pending.pop() {
+        assert!(list.contains(&format!("\"{header}\",")), "{header} is not a cache input");
+        for line in fs::read_to_string(runtime.join(&header)).unwrap().lines() {
+            if let Some(rest) = line.trim().strip_prefix("#include \"") {
+                let name = rest.split('"').next().unwrap().to_string();
+                if !seen.contains(&name) && name != header {
+                    pending.push(name);
+                }
+            }
+        }
+        seen.push(header);
+    }
+    assert!(seen.len() >= 2, "only {seen:?} checked");
+}

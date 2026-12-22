@@ -35,6 +35,7 @@
 
 #define SPL_LEGACY_VALUE_RUNTIME 1
 #define SIMPLE_RETAINED_PRIVATE_CREDENTIAL_IMPLEMENTATION
+#include "runtime_oom_private.h"
 #include "runtime.h"
 /* The privilege drop provider belongs to this unity translation unit. */
 #include "runtime_privdrop_v1.c"
@@ -754,8 +755,8 @@ char* spl_str_join(SplArray* arr, const char* delim) {
     size_t* lens;
     const char** strs;
     if (use_heap) {
-        lens = (size_t*)malloc(arr->len * sizeof(size_t));
-        strs = (const char**)malloc(arr->len * sizeof(const char*));
+        lens = (size_t*)rt_oom_malloc("str", arr->len * sizeof(size_t));
+        strs = (const char**)rt_oom_malloc("str", arr->len * sizeof(const char*));
     } else {
         lens = (size_t*)alloca(arr->len * sizeof(size_t));
         strs = (const char**)alloca(arr->len * sizeof(const char*));
@@ -1698,6 +1699,8 @@ void spl_prefetch_wait(void) {}
  * as a value with no string tag -- observed as `len=0`, indistinguishable from
  * an empty file or a missing one. The runtime's own handle validator prints
  * "probable compiler/FFI ABI mismatch" on it. */
+#define RT_FILE_SLURP_MALLOC(n) rt_oom_malloc("file read", (n))
+#define RT_FILE_SLURP_REALLOC(p, n) rt_oom_realloc("file read", (p), (n))
 #include "runtime_file_slurp_impl.h"
 
 SPL_RUNTIME_NATIVE_TWIN int64_t rt_file_read_text(const uint8_t* path_ptr, uint64_t path_len) {
@@ -2462,19 +2465,18 @@ int64_t rt_readdir(int64_t path_value) {
     path[plen] = '\0';
     DIR* d = opendir(path);
     if (!d) return 0;
-    rt_dir_listing* dl = (rt_dir_listing*)calloc(1, sizeof(rt_dir_listing));
-    if (!dl) { closedir(d); return 0; }
+    rt_dir_listing* dl = (rt_dir_listing*)rt_oom_calloc("directory listing", 1, sizeof(rt_dir_listing));
     dl->cap = 64;
-    dl->entries = (char**)malloc(sizeof(char*) * (size_t)dl->cap);
+    dl->entries = (char**)rt_oom_malloc("directory listing", sizeof(char*) * (size_t)dl->cap);
     dl->count = 0;
     struct dirent* ent;
     while ((ent = readdir(d)) != NULL) {
         if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
         if (dl->count >= dl->cap) {
             dl->cap *= 2;
-            dl->entries = (char**)realloc(dl->entries, sizeof(char*) * (size_t)dl->cap);
+            dl->entries = (char**)rt_oom_realloc("directory listing", dl->entries, sizeof(char*) * (size_t)dl->cap);
         }
-        dl->entries[dl->count++] = strdup(ent->d_name);
+        dl->entries[dl->count++] = rt_oom_strdup("directory listing", ent->d_name);
     }
     closedir(d);
     return (int64_t)(uintptr_t)dl;
@@ -2539,8 +2541,7 @@ int64_t rt_shell_output(int64_t cmd_value) {
     int64_t len = rt_string_len(cmd_value);
     const uint8_t* data = rt_string_data(cmd_value);
     if (len < 0 || (!data && len != 0)) return rt_string_new(NULL, 0);
-    char* cmd = (char*)malloc((size_t)len + 1u);
-    if (!cmd) return rt_string_new(NULL, 0);
+    char* cmd = (char*)rt_oom_malloc("shell command", (size_t)len + 1u);
     if (len != 0) memcpy(cmd, data, (size_t)len);
     cmd[len] = '\0';
     char* out = spl_shell_output(cmd);
@@ -3050,7 +3051,7 @@ const char* rt_byte_char(int64_t v) {
     /* Returns a malloc'd 2-byte buffer: [byte_value, '\0'].
      * Note: rt_byte_char(0) returns a string whose first byte is NUL,
      * so strlen() will report 0. This is intentional for binary wire use. */
-    char* buf = SIMPLE_RT_NONNULL("rt_byte_char", SPL_MALLOC(2, "str"));
+    char* buf = SPL_MALLOC(2, "str");
     buf[0] = (char)(unsigned char)(v & 0xFF);
     buf[1] = '\0';
     return SIMPLE_RT_NONNULL("rt_byte_char", buf);
@@ -3709,7 +3710,10 @@ static int aes_gcm_decrypt_impl(const uint8_t* key, size_t key_len,
     /* Constant-time tag comparison */
     uint8_t diff = 0;
     for (int i = 0; i < 16; i++) diff |= computed_tag[i] ^ expected_tag[i];
-    if (diff != 0) return -1;
+    /* Read back through volatile: otherwise the compiler may leave the loop at
+     * the first differing byte, which shows in the time it takes. */
+    volatile uint8_t opaque_diff = diff;
+    if (opaque_diff != 0) return -1;
 
     /* CTR mode decryption */
     uint8_t counter[16];
@@ -3851,8 +3855,7 @@ static uint8_t* hex_decode(const char* hex, int64_t* out_len) {
     size_t slen = strlen(hex);
     if (slen % 2 != 0) { *out_len = 0; return NULL; }
     size_t blen = slen / 2;
-    uint8_t* buf = (uint8_t*)malloc(blen);
-    if (!buf) { *out_len = 0; return NULL; }
+    uint8_t* buf = (uint8_t*)rt_oom_malloc("hex", blen);
     if (rt__shared_hex_decode_into(hex, blen, buf) != 0) { free(buf); *out_len = 0; return NULL; }
     *out_len = (int64_t)blen;
     return buf;
@@ -3861,12 +3864,11 @@ static uint8_t* hex_decode(const char* hex, int64_t* out_len) {
 /* Encode binary buffer to hex string.  Caller must free(). */
 static char* hex_encode(const uint8_t* data, int64_t len) {
     if (!data || len <= 0) {
-        char* empty = (char*)malloc(1);
-        if (empty) empty[0] = '\0';
+        char* empty = (char*)rt_oom_malloc("hex", 1);
+        empty[0] = '\0';
         return empty;
     }
-    char* hex = (char*)malloc((size_t)(len * 2 + 1));
-    if (!hex) return NULL;
+    char* hex = (char*)rt_oom_malloc("hex", (size_t)(len * 2 + 1));
     rt__shared_hex_encode_into(data, (size_t)len, hex);
     return hex;
 }
@@ -3920,7 +3922,7 @@ const char* rt_aes_gcm_decrypt_hex(const char* key_hex, const char* iv_hex,
 /* Convert wire text (may contain NUL) to hex string, given explicit length. */
 const char* rt_wire_to_hex(const char* wire, int64_t wire_len) {
     if (!wire || wire_len <= 0) {
-        char* empty = SIMPLE_RT_NONNULL("rt_wire_to_hex", malloc(1));
+        char* empty = (char*)rt_oom_malloc("hex", 1);
         empty[0] = '\0';
         return SIMPLE_RT_NONNULL("rt_wire_to_hex", empty);
     }
@@ -3934,7 +3936,7 @@ const char* rt_hex_to_wire(const char* hex_str) {
     int64_t len;
     uint8_t* buf = hex_decode(hex_str, &len);
     if (!buf) {
-        char* empty = SIMPLE_RT_NONNULL("rt_hex_to_wire", malloc(1));
+        char* empty = (char*)rt_oom_malloc("hex", 1);
         empty[0] = '\0';
         return SIMPLE_RT_NONNULL("rt_hex_to_wire", empty);
     }
@@ -3998,8 +4000,7 @@ SPL_RUNTIME_OWNER_TWIN int64_t rt_bytes_to_text(int64_t bytes_value) {
     }
     int64_t length = rt_array_bytes_validate(bytes_value);
     if (length <= 0) return SPL_UTF8_TEXT_REJECTED;
-    uint8_t* narrowed = (uint8_t*)malloc((size_t)length);
-    if (!narrowed) return rt_string_new(NULL, 0);
+    uint8_t* narrowed = (uint8_t*)rt_oom_malloc("text", (size_t)length);
     int64_t copied = rt_array_bytes_copy_checked(bytes_value, narrowed, length);
     int64_t result = copied > 0 ? spl_text_from_utf8_strict(narrowed, (size_t)copied)
                                 : SPL_UTF8_TEXT_REJECTED;

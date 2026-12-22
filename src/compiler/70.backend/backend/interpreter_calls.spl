@@ -30,7 +30,7 @@ use compiler.backend.env.{
     ModuleByNameMap,
     invoke_jit_dispatch
 }
-use compiler.backend.interpreter.{InterpreterBackendImpl, itrace, interp_trace_enabled, interp_block_tail_push_name, resolve_sym_name, interp_admits_narrow_int_slot}
+use compiler.backend.interpreter.{InterpreterBackendImpl, itrace, interp_trace_enabled, interp_block_tail_push_name, resolve_sym_name, interp_admits_narrow_int_slot, interp_block_tail_expr}
 
 extern fn rt_heap_ref_wellformed<T>(value: T) -> bool
 use compiler.backend.spy_hir_interp_hook_v1.{
@@ -1480,7 +1480,63 @@ pub fn interp_wrap_narrow_result(result: Result<Value, BackendError>, code: i64)
         case Ok(Value.Int(v)): Ok(Value.Int(narrow_int_wrap(v, code)))
         case _: result
 
+# A value stored in a slot of type `slot`. 0..127 fits every narrow type.
+pub fn interp_narrow_to_slot(value: Value, slot: HirType) -> Value:
+    match value:
+        case Value.Int(v):
+            if v >= 0 and v < 128:
+                return value
+            val code = hir_narrow_int_code(slot)
+            if code == 0: value else: backend_value_int_v1(narrow_int_wrap(v, code))
+        case _: value
+
+# The same for an initializer. Only an array literal can still hold wide
+# elements: every other array was narrowed when its elements were stored.
+# An optional slot is left alone: native code keeps the wide value there.
+pub fn interp_narrow_init(init: HirExpr, value: Value, slot: HirType) -> Value:
+    match slot.kind:
+        case HirTypeKind.Int(_, _): interp_narrow_to_slot(value, slot)
+        case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
+            if hir_narrow_int_code(element) == 0:
+                return value
+            val is_literal = match init.kind:
+                case HirExprKind.ArrayLit(_, _) | HirExprKind.ArrayRepeat(_, _, _): true
+                case _: false
+            if not is_literal:
+                return value
+            match value:
+                case Value.Array(items):
+                    var narrowed: [Value] = []
+                    for item in items:
+                        narrowed.push(interp_narrow_to_slot(item, element))
+                    backend_value_array_v1(narrowed)
+                case _: value
+        case _: value
+
 impl InterpreterBackendImpl:
+    fn narrow_array_literal_args(params: [HirParam], hir_args: [HirCallArg], param_offset: i64, args: [Value]) -> [Value]:
+        """Arguments with each array literal narrowed to its parameter's
+        element type. Named arguments keep today's elements."""
+        var out: [Value] = args
+        var copied = false
+        var i = 0
+        while i < hir_args.len() and i < args.len() and i + param_offset < params.len():
+            val arg: HirCallArg = hir_args[i]
+            if arg.has_name:
+                break
+            match arg.value.kind:
+                case HirExprKind.ArrayLit(_, _) | HirExprKind.ArrayRepeat(_, _, _):
+                    if not copied:
+                        out = []
+                        for kept in args:
+                            out.push(kept)
+                        copied = true
+                    val param: HirParam = params[i + param_offset]
+                    out[i] = interp_narrow_init(arg.value, args[i], param.type_)
+                case _: ()
+            i = i + 1
+        out
+
     fn resolve_function_by_name(name: text, ctx: EvalContext) -> HirFunction?:
         val hit: HirFunction? = ctx.fn_by_name.get(name)
         if hit.is_some():
@@ -1766,7 +1822,8 @@ impl InterpreterBackendImpl:
 
     fn dispatch_hir_call_with_hir_args(fn_: HirFunction, hir_args: [HirCallArg], has_hir_args: bool, param_offset: i64, args: [Value], caller_ctx: EvalContext, callee_ctx: EvalContext) -> Result<Value, BackendError>:
         if has_hir_args:
-            self.validate_call_args_contextual_integers(fn_, hir_args, param_offset, caller_ctx)?
+            if self.validate_call_args_contextual_integers(fn_, hir_args, param_offset, caller_ctx)?:
+                return self.dispatch_hir_call(fn_, self.narrow_array_literal_args(fn_.params, hir_args, param_offset, args), callee_ctx)
         self.dispatch_hir_call(fn_, args, callee_ctx)
 
     fn call_function_with_hir_args(fn_value: Value, hir_args: [HirCallArg], has_hir_args: bool, args: [Value], ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
@@ -1973,7 +2030,13 @@ impl InterpreterBackendImpl:
 
             # Env is name-keyed (iteration 21, target (a)); HirParam.name is
             # reliable while param.symbol is a corrupt looked-up handle.
-            ctx.env.define(param.name, value)
+            var bound = value
+            match param.type_.kind:
+                case HirTypeKind.Int(bits, _):
+                    if bits < 64:
+                        bound = interp_narrow_to_slot(value, param.type_)
+                case _: ()
+            ctx.env.define(param.name, bound)
             val param_has_decl = (not rt_heap_ref_wellformed(ctx.module) or not rt_heap_ref_wellformed(ctx.module.local_annotation_provenance)) or hir_local_annotation_state(ctx.module, param.symbol) != 0
             val tracked_param_ty: HirType? = if param_has_decl and rt_heap_ref_wellformed(param.type_): Some(param.type_) else: None
             ctx.env.set_declared_type(param.name, tracked_param_ty)
@@ -2348,6 +2411,10 @@ impl InterpreterBackendImpl:
                     return Err(e)
 
         ctx.env.pop_return_type()
+
+        if active_ret_ty.is_some():
+            val tail_expr = interp_block_tail_expr(fn_.body)
+            result = if tail_expr.is_some(): interp_narrow_init(tail_expr.unwrap(), result, fn_.return_type) else: interp_narrow_to_slot(result, fn_.return_type)
 
         if rt_heap_ref_wellformed(fn_.return_type):
             match fn_.return_type.kind:
