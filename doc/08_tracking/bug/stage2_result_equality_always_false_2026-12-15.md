@@ -56,6 +56,6 @@ that carries this fix. No bootstrap was run for this change.
 
 ## 2026-12-22 verification (linux_x86_64)
 
-Closed. interpreter_result_equality_direct_spec.spl 3/3 PASS under Stage 2 test (was 1/3 before the fix); interpreter_result_equality_spec.spl 5/5 PASS. The direct spec was 1 passed 2 failed on the pre-fix Stage 2 e0db2cc5.
+Closed. interpreter_result_equality_direct_spec.spl 3/3 PASS run directly by Stage 2 (was 1/3 before the fix); interpreter_result_equality_spec.spl 5/5 PASS. The direct spec was 1 passed 2 failed on the pre-fix Stage 2 e0db2cc5.
 
 Compiler source `3197bf1c1ab590d5eab8c6421a7bed2d05eb3b73`; details in `doc/08_tracking/evidence/rel100_bug_verify_2026-12-22.md`.

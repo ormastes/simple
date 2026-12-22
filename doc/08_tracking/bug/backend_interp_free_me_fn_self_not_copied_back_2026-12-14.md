@@ -73,6 +73,6 @@ a plain free `fn f(self: T)` still publishes nothing.
 
 ## 2026-12-22 verification (linux_x86_64)
 
-Closed. interpreter_free_me_receiver_copyback_direct_spec.spl 3/3 PASS under Stage 2 test; interpreter_free_me_receiver_positional_direct_spec.spl 4/4 PASS under Stage 2 test. Section G shape on Stage 2 prints r4=1 n=1 cfgx=9 (the defect printed n=0 cfgx=0).
+Closed. interpreter_free_me_receiver_copyback_direct_spec.spl 3/3 PASS run directly by Stage 2; interpreter_free_me_receiver_positional_direct_spec.spl 4/4 PASS run directly by Stage 2. Section G shape on Stage 2 prints r4=1 n=1 cfgx=9 (the defect printed n=0 cfgx=0).
 
 Compiler source `3197bf1c1ab590d5eab8c6421a7bed2d05eb3b73`; details in `doc/08_tracking/evidence/rel100_bug_verify_2026-12-22.md`.

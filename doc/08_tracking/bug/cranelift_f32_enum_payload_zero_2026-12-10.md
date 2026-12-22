@@ -38,3 +38,9 @@ so `F32`+`F64` fell back to `I64` and `compile_store` zeroed both arms.
 return). Regression tests: `compiler/tests/f32_tail_match_merge_jit.rs`,
 `mir::lower::tests::seed_regression_tests::tail_match_merge_slot_widens_f32_payload_and_f64_literal_to_f64`,
 and `test/01_unit/compiler/95.interp/interpreter/float_backend_parity_spec.spl`.
+
+## 2026-12-22 verification (linux_x86_64)
+
+Independent x86_64 confirmation of the closure above. Seed Cranelift native build prints 1.25 0.5; f32_enum_payload_tail_match_jit_spec.spl 4/4 and f32_payload_merge_shapes_jit_spec.spl 6/6 PASS on strict JIT.
+
+Compiler source `3197bf1c1ab590d5eab8c6421a7bed2d05eb3b73`; details in `doc/08_tracking/evidence/rel100_bug_verify_2026-12-22.md`.

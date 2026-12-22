@@ -42,6 +42,6 @@ similar to `Environment.owned_arrays` for bindings.
 
 ## 2026-12-22 verification (linux_x86_64)
 
-Closed. interpreter_push_value_semantics_spec.spl 13/13 PASS under Stage 2 test; interpreter_push_result_alias_direct_spec.spl 13/13 PASS under Stage 2 test. Live probe on Stage 2: e=[1, 2] box=[1, 2, 3].
+Closed. interpreter_push_value_semantics_spec.spl 13/13 PASS run directly by Stage 2; interpreter_push_result_alias_direct_spec.spl 13/13 PASS run directly by Stage 2. Live probe on Stage 2: e=[1, 2] box=[1, 2, 3].
 
 Compiler source `3197bf1c1ab590d5eab8c6421a7bed2d05eb3b73`; details in `doc/08_tracking/evidence/rel100_bug_verify_2026-12-22.md`.

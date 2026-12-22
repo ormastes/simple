@@ -148,6 +148,6 @@ bug-2 fix.
 
 ## 2026-12-22 verification (linux_x86_64)
 
-Closed. interpreter_script_module_global_direct_spec.spl 2/2 PASS under Stage 2 test (was 0/2 before the fix); interpreter_script_module_global_spec.spl 9/9 PASS. The direct spec was 0 passed 2 failed on the pre-fix Stage 2 e0db2cc5.
+Closed. interpreter_script_module_global_direct_spec.spl 2/2 PASS run directly by Stage 2 (was 0/2 before the fix); interpreter_script_module_global_spec.spl 9/9 PASS. The direct spec was 0 passed 2 failed on the pre-fix Stage 2 e0db2cc5.
 
 Compiler source `3197bf1c1ab590d5eab8c6421a7bed2d05eb3b73`; details in `doc/08_tracking/evidence/rel100_bug_verify_2026-12-22.md`.

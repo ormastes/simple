@@ -13,7 +13,7 @@ Fix presence was checked by content in the compiler source, not by commit ancest
 
 Commands:
 
-- Stage 2 spec: `<stage2> test <spec>`; seed spec: `<seed> test <spec>`. Specs that start a child compiler had `SIMPLE_BINARY=<seed>`.
+- Stage 2 spec: `<stage2> <spec>` (Stage 2 has no `test` command; it answers `CORE-E-OPTIONAL-TOOL`). Seed spec: `<seed> run <spec>`. Specs that start a child compiler had `SIMPLE_BINARY=<seed>`.
 - Self-hosted native: `<stage2> native-build --entry <src> --entry-closure --backend llvm -o <bin>`, then run the binary.
 - Seed Cranelift native: `SIMPLE_NATIVE_BUILD_RUST=1 <seed> native-build --entry <src> --entry-closure --backend cranelift -o <bin>`, then run. The object files carry the per-function `.text.subsection` layout; an LLVM build of the same source does not.
 
@@ -21,29 +21,35 @@ Commands:
 
 | bug | what ran | result |
 |---|---|---|
-| `stage2_interp_field_receiver_push_aliases_2026-12-13` | stage2 interpreter: interpreter_push_value_semantics_spec.spl 13/13 PASS under Stage 2 test<br>stage2 interpreter: interpreter_push_result_alias_direct_spec.spl 13/13 PASS under Stage 2 test | live probe on Stage 2: e=[1, 2] box=[1, 2, 3] |
-| `stage2_interp_mut_param_push_aliases_caller_2026-12-13` | stage2 interpreter: interpreter_push_value_semantics_spec.spl 13/13 PASS under Stage 2 test<br>stage2 interpreter: interpreter_mut_param_push_transfer_direct_spec.spl 9/9 PASS under Stage 2 test | live probe on Stage 2: alias=[1, 2] a=[1, 2, 5] |
-| `stage2_interp_mut_param_rebind_push_mutates_source_2026-12-13` | stage2 interpreter: interpreter_mut_param_push_transfer_stage2_direct_spec.spl 10/10 PASS under Stage 2 test<br>stage2 interpreter: interpreter_push_value_semantics_spec.spl 13/13 PASS under Stage 2 test | live probe on Stage 2: q=[7, 8] p=[7, 8, 9] |
-| `stage2_result_equality_always_false_2026-12-15` | stage2 interpreter: interpreter_result_equality_direct_spec.spl 3/3 PASS under Stage 2 test (was 1/3 before the fix)<br>seed interpreter: interpreter_result_equality_spec.spl 5/5 PASS | the direct spec was 1 passed 2 failed on the pre-fix Stage 2 e0db2cc5 |
-| `stage2_spec_closure_module_global_write_lost_2026-12-15` | stage2 interpreter: interpreter_script_module_global_direct_spec.spl 2/2 PASS under Stage 2 test (was 0/2 before the fix)<br>seed interpreter: interpreter_script_module_global_spec.spl 9/9 PASS | the direct spec was 0 passed 2 failed on the pre-fix Stage 2 e0db2cc5 |
-| `backend_interp_free_me_fn_self_not_copied_back_2026-12-14` | stage2 interpreter: interpreter_free_me_receiver_copyback_direct_spec.spl 3/3 PASS under Stage 2 test<br>stage2 interpreter: interpreter_free_me_receiver_positional_direct_spec.spl 4/4 PASS under Stage 2 test | section G shape on Stage 2 prints r4=1 n=1 cfgx=9 (the defect printed n=0 cfgx=0) |
+| `stage2_interp_field_receiver_push_aliases_2026-12-13` | stage2 interpreter: interpreter_push_value_semantics_spec.spl 13/13 PASS run directly by Stage 2<br>stage2 interpreter: interpreter_push_result_alias_direct_spec.spl 13/13 PASS run directly by Stage 2 | live probe on Stage 2: e=[1, 2] box=[1, 2, 3] |
+| `stage2_interp_mut_param_push_aliases_caller_2026-12-13` | stage2 interpreter: interpreter_push_value_semantics_spec.spl 13/13 PASS run directly by Stage 2<br>stage2 interpreter: interpreter_mut_param_push_transfer_direct_spec.spl 9/9 PASS run directly by Stage 2 | live probe on Stage 2: alias=[1, 2] a=[1, 2, 5] |
+| `stage2_interp_mut_param_rebind_push_mutates_source_2026-12-13` | stage2 interpreter: interpreter_mut_param_push_transfer_stage2_direct_spec.spl 10/10 PASS run directly by Stage 2<br>stage2 interpreter: interpreter_push_value_semantics_spec.spl 13/13 PASS run directly by Stage 2 | live probe on Stage 2: q=[7, 8] p=[7, 8, 9] |
+| `stage2_result_equality_always_false_2026-12-15` | stage2 interpreter: interpreter_result_equality_direct_spec.spl 3/3 PASS run directly by Stage 2 (was 1/3 before the fix)<br>seed interpreter: interpreter_result_equality_spec.spl 5/5 PASS | the direct spec was 1 passed 2 failed on the pre-fix Stage 2 e0db2cc5 |
+| `stage2_spec_closure_module_global_write_lost_2026-12-15` | stage2 interpreter: interpreter_script_module_global_direct_spec.spl 2/2 PASS run directly by Stage 2 (was 0/2 before the fix)<br>seed interpreter: interpreter_script_module_global_spec.spl 9/9 PASS | the direct spec was 0 passed 2 failed on the pre-fix Stage 2 e0db2cc5 |
+| `backend_interp_free_me_fn_self_not_copied_back_2026-12-14` | stage2 interpreter: interpreter_free_me_receiver_copyback_direct_spec.spl 3/3 PASS run directly by Stage 2<br>stage2 interpreter: interpreter_free_me_receiver_positional_direct_spec.spl 4/4 PASS run directly by Stage 2 | section G shape on Stage 2 prints r4=1 n=1 cfgx=9 (the defect printed n=0 cfgx=0) |
 | `BUG-CAPTURED-F64-LAMBDA-TO-INT-JIT-CRANELIFT-20261209` | seed aot: capture -7, capture_cast -7<br>seed jit: jit_captured_f64_lambda_to_int_spec.spl 2/2 and jit_captured_f64_lambda_cast_family_spec.spl 7/7 PASS executed on cranelift-jit | Cranelift AOT (SIMPLE_NATIVE_BUILD_RUST=1 seed native-build --backend cranelift; object has the per-function .text.subsection layout the LLVM build of the same source lacks): capture -7, capture_cast -7 |
 | `BUG-CRANELIFT-TRAIT-F32-ARG-WRONG-20261209` | seed aot: 4.5 2.8125<br>seed jit: jit_trait_f32_arg_spec.spl 2/2 and jit_trait_f32_arg_family_spec.spl 5/5 PASS executed on cranelift-jit | Cranelift AOT (SIMPLE_NATIVE_BUILD_RUST=1 seed native-build --backend cranelift; object has the per-function .text.subsection layout the LLVM build of the same source lacks): 4.5 2.8125 (the defect printed 1.25) |
-| `BUG-CRANELIFT-F32-ENUM-PAYLOAD-ZERO-20261210` | seed aot: 1.25 0.5<br>seed jit: f32_enum_payload_tail_match_jit_spec.spl 4/4 and f32_payload_merge_shapes_jit_spec.spl 6/6 PASS executed on cranelift-jit | Cranelift AOT (SIMPLE_NATIVE_BUILD_RUST=1 seed native-build --backend cranelift; object has the per-function .text.subsection layout the LLVM build of the same source lacks): 1.25 0.5 (the defect printed 0.0 0.0) |
 | `named_default_tail_argument_misbind_2026_11_14` | stage2 native: named_default_slot_binding_repro.spl native-build --backend llvm BUILD_EXIT=0 RUN_EXIT=0<br>seed interpreter: named_default_earlier_param_scope_spec.spl 8/8 PASS<br>seed interpreter: named_default_builtin_none_spec.spl 14/14 PASS | all 83 lines 9cc907f4cd1 added to switch_operators_calls.spl are present in the Stage 2 source; the only later change to that file up to 0a0c1ef6725 is an 8-line memo of is_class_erased_container_owner_v1 in struct construction (erased_owner_state), which does not touch argument binding |
-| `os_crypto_native_failures_2026_10_31` | stage2 native: native_os_crypto_kat: 20/20 NIST SP 800-38D and RFC 7748 vectors PASS, KAT FAILURES 0, exit 0; AES-256 GCM links<br>seed interpreter: os_crypto_native_kat_fixture_spec.spl 1/1 with SIMPLE_BINARY set, aes256_gcm_no_seed_extern_spec.spl 2/2 PASS | AES-128 GCM TC1-TC4, AES-256 GCM TC13-TC16 and all four X25519 checks match the published vectors in one LLVM native binary (build 694 s) |
 | `source_change_inferred_return_field_layout_2026_10_11` | stage2 native: SOURCE_CONTRACT_RETURN_INFERRED_OK, 16 SOURCE_CONTRACT_CASE_PASS, SOURCE_CONTRACT_RESULTS_PASS_16, exit 0<br>seed interpreter: contracts_v1_spec.spl 5/5, n88b_native_workaround_shapes_spec.spl 8/8 PASS | this is the native re-qualification the 2026-11-04 note asked for |
 | `convnodes_retained_file_result_tuple_u64_2026_10_25` | stage2 native: b05_b3.spl PASS resulttuple: Result<(u64, [u8]), text> builds and runs, exit 0<br>seed interpreter: result_tuple_slot_metadata_spec.spl 4/4, result_tuple_unwrap_spec.spl 25/25 PASS | no @workaround naming this bug remains in src |
-| `jit_comprehension_fallback_interprets_whole_program_2026-11-06` | seed jit: dict_comprehension_repro_spec.spl 2/2 and dict_comprehension_prevention_spec.spl 2/2 PASS executed on cranelift-jit with SIMPLE_JIT_STRICT=1<br>seed jit: jit_list_comprehension_spec.spl 3/3 PASS with SIMPLE_BINARY set; its children print backend=jit | a filtered list plus a dict comprehension runs under SIMPLE_JIT_STRICT=1 with no fallback line: [0, 1, 9, 16] 20 3 |
 
 Notes on these closures:
 
 - The three push-alias bugs had no classification, scope selectors or acceptance rows. This sweep added them, so the criteria were written by the same session that ran them.
-- Acceptance criteria were also added for the Stage 2 equality, module-global, free-me, os_crypto, source_change, convnodes, F32 enum and comprehension bugs, for the same reason.
+- Acceptance criteria were also added for the Stage 2 equality, module-global, free-me, source_change and convnodes bugs, for the same reason.
 - Satisfied blocker rows ("needs a rebuilt Stage 2" and similar) were removed.
-- `tracking close bug <id> --dry-run` returned an `allowed_*` verdict for all 14, run against a copy of the changed shards. The full database cannot be loaded by that command today: it stops at `seed_mir_synthetic_local_missing_params_offset_2026-12-18.sdn: columns of bug_acceptance differ from the legacy table`.
-- `interpreter_result_equality_direct_spec.spl` and `interpreter_script_module_global_direct_spec.spl` still carry the in-development tag. They pass when named directly; the tag was not changed.
+- `tracking close bug <id> --dry-run` returned an `allowed_*` verdict for all 11, run against a copy of the changed shards. The full database cannot be loaded by that command today: it stops at `seed_mir_synthetic_local_missing_params_offset_2026-12-18.sdn: columns of bug_acceptance differ from the legacy table`.
+- `interpreter_result_equality_direct_spec.spl` (3/3) and `interpreter_script_module_global_direct_spec.spl` (2/2) carried the in-development tag, under which a failure does not turn a suite run red. Both passed on Stage 2 and the seed with the tag, the runner asked for its removal (`IN-DEVELOPMENT UNEXPECTED PASS`), and the tags were removed. They pass again on both without it, and in a two-file `<seed> test <directory>` run (5/5).
 - TODO 1459 is closed with the free-me bug. Its criteria named the routes `stage2_interp` and `seed_interp`, which had no selector group; the two groups were added.
+
+## Already closed on the release branch
+
+`BUG-CRANELIFT-F32-ENUM-PAYLOAD-ZERO-20261210` and `jit_comprehension_fallback_interprets_whole_program_2026-11-06` were closed by lane-vp-3 while this branch was in review. That closure is kept; this host adds an independent run:
+
+- F32 enum: seed Cranelift native prints `1.25 0.5`; the two strict-JIT specs pass 4/4 and 6/6.
+- Comprehensions, executed on the JIT: `dict_comprehension_repro_spec.spl` 2/2 with `SIMPLE_JIT_STRICT=1`; `jit_list_comprehension_spec.spl` 3/3 and `jit_dict_comprehension_import_spec.spl` 2/2, whose child programs must report `backend=jit`.
+- Comprehensions, imported through two levels: `main` imports `middle` (dict comprehension), which imports `inner` (list comprehension). `SIMPLE_JIT_STRICT=1 <seed> run --mode=jit main.spl` prints `jit=true total=18`; `--mode=interpreter` prints `jit=false total=18`. The `jit` value is `rt_is_jit_runtime()` read in `main`.
+- `dict_comprehension_prevention_spec.spl` 2/2 only searches Rust source text. An earlier version of this document counted its two cases as strict-JIT executions; they are not.
 
 ## Returned to open
 
@@ -56,11 +62,13 @@ Notes on these closures:
 | `native_untyped_return_fn_drops_tail_value_2026-09-13` | the reproducer in the bug document is right on the seed Cranelift native lane (untyped val=[7] len=1) but wrong on the self-hosted LLVM native lane: untyped val=[7] len=0, typed len=1. An untyped scalar return is right (dbl=42). Remaining scope: len() on an array returned by a function with no declared return type. |
 | `option_narrow_trait_field_assign_empty_owner_2026-11-29` | option_narrow_trait_field_native_spec.spl with SIMPLE_SPEC_COMPILER set to Stage 2 gives 6 passed, 1 failed. The guarded shapes work; option_narrow_var_trait_field_none_traps.spl must be rejected with E-OPTION-UNGUARDED-ASSIGN but builds with exit 0 and the program ends in SIGSEGV (exit 139). |
 | `selfhosted_llvm_int_pow_undeclared_simple_pow_2026-12-22` (new) | any integer `**` in a self-hosted LLVM native build: `use of undefined value '@__simple_pow'` |
+| `stage2_interp_free_fn_same_name_as_method_calls_method_2026-12-22` (new) | a free function call runs a method with the same name in the Stage 2 interpreter; the seed prints `[1, 2, 5]` |
 
 ## Still verification_pending
 
 | bug | why |
 |---|---|
+| `os_crypto_native_failures_2026_10_31` | Linux x86_64 passes: `native_os_crypto_kat` 20/20 vectors, `KAT FAILURES 0`, exit 0 on the self-hosted LLVM lane (build 694 s). The original report shows `lld-link` errors, so it came from Windows, and Windows is untested. TODO 1590 tracks that run. |
 | `stage2_interp_push_aliases_shared_array_2026-12-13` | On Stage 2: live probe b=[1, 2, 3] c=[1, 2, 3, 5], interpreter_push_value_semantics_spec.spl 13/13, interpreter_push_result_alias_direct_spec.spl 13/13, interpreter_frame_scope_push_alias_direct_spec.spl 8/8 PASS. The other required check, interpreter_backend_walker_slice1_spec.spl, was killed at the 4G memory cap (exit 143) before any case ran, so TODO 1232 is not satisfied. |
 | `stage2_run_lane_unbound_rt_dict_contains_2026-12-15` | A script calling rt_dict_contains with a present and an absent key prints contains=10 on Stage 2 (bound and correct). interpreter_dict_contains_spec.spl was killed at the 4G memory cap (exit 143) before any case ran. |
 | `selfhost_plain_fn_receiver_not_value_copy_2026-12-15` | selfhost_plain_fn_receiver_reproducer_spec.spl 1/1 PASS on Stage 2; selfhost_plain_fn_receiver_prevention_spec.spl was killed at the 4G memory cap (exit 143) before any case ran. |

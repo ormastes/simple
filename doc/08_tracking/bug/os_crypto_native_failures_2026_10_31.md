@@ -1,6 +1,6 @@
 # os.crypto native failures on the pinned Phase 2 producer
 
-**Status:** CLOSED (2026-12-22; verified on linux_x86_64, see the last section)
+**Status:** verification_pending (2026-12-22; Linux x86_64 passes, Windows run still needed)
 **Severity:** P1
 **Date:** 2026-10-31
 
@@ -103,6 +103,6 @@ fixture; rerun on a less contended host or with a cached/warm native cache.
 
 ## 2026-12-22 verification (linux_x86_64)
 
-Closed. native_os_crypto_kat: 20/20 NIST SP 800-38D and RFC 7748 vectors PASS, KAT FAILURES 0, exit 0; AES-256 GCM links; os_crypto_native_kat_fixture_spec.spl 1/1 with SIMPLE_BINARY set, aes256_gcm_no_seed_extern_spec.spl 2/2 PASS. AES-128 GCM TC1-TC4, AES-256 GCM TC13-TC16 and all four X25519 checks match the published vectors in one LLVM native binary (build 694 s).
+Still `verification_pending`. The original report shows `lld-link` errors, so it came from Windows, and Windows is untested (TODO 1590). On Linux: native_os_crypto_kat: 20/20 NIST SP 800-38D and RFC 7748 vectors PASS, KAT FAILURES 0, exit 0; AES-256 GCM links; os_crypto_native_kat_fixture_spec.spl 1/1 with SIMPLE_BINARY set, aes256_gcm_no_seed_extern_spec.spl 2/2 PASS. AES-128 GCM TC1-TC4, AES-256 GCM TC13-TC16 and all four X25519 checks match the published vectors in one LLVM native binary (build 694 s).
 
 Compiler source `3197bf1c1ab590d5eab8c6421a7bed2d05eb3b73`; details in `doc/08_tracking/evidence/rel100_bug_verify_2026-12-22.md`.
