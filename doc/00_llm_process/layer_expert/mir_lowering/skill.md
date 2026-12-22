@@ -2147,6 +2147,9 @@ static only, with no refcount and no struct header:
 
 - The HIR interpreter reads signedness from the operand expression's type, and a bare name has none. HIR lowering stamps the operands (`int_typed_operand_v1`) when one side is `u64`; `eval_binop_values` then divides unsigned (`interp_u64_div`) and orders by value (`interp_mixed_order`).
 - Native code was already unsigned for two `u64` operands. A signed operand against a `u64` is lowered as "signed side negative" joined with the unsigned compare; a single unsigned compare made `-1 < 5u64` false.
+- `==` and `!=` follow the same by-value rule. `/` and `%` of a signed value and a `u64` are refused in HIR lowering (`E-HIR-MIXED-SIGN-DIV`): no result is right for a negative value.
+- Interpreter cost: test `has_type_` before `interp_hir_expr_unsigned`. Asking for both operands of every integer operator cost 12% on an i64 loop.
+- To time the HIR interpreter on a loaded host, compare user CPU seconds over alternated runs, not wall time.
 - Bug: `selfhosted_u64_divide_and_order_signed_2026-12-23`. Spec: `test/01_unit/compiler/mir/u64_unsigned_ordering_spec.spl`.
 
 ### `~` and `-` keep the operand's type (2026-12-22)

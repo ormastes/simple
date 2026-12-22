@@ -31,14 +31,19 @@ A signed value against a `u64` (`fn below(a: i64, b: u64): a < b`) is the limit 
 
 A literal of 2^63 or more beside a `u64` was a negative `i64` on the interpreter: `fn lt_max(a: u64): a < 18446744073709551615` gives false for 5 on rc.78 `run` and on the seed interpreter. HIR lowering now types every unsuffixed literal beside a `u64` as `u64` (`hir_is_plain_int_literal`); before, only a literal with a non-negative word was.
 
+## Review follow-up (2026-12-23)
+
+- **Speed.** The first version asked for the signedness of both operands of every integer `/ % < <= > >=`. An i64 loop of 14,000 iterations on the HIR interpreter (three operators and two comparisons each), user CPU seconds, 7 runs each in alternating order on a host at load 34: release source median 28.73 (min 24.83), first version 32.33 (26.74), now 26.41 (23.90). HIR lowering stamps an operand with its type only where signedness matters, so the interpreter tests `has_type_` first: the untyped i64 path has one field test for each side.
+- **`==` and `!=`** of a signed value and a `u64` compare by value on both lanes: `-1 == 18446744073709551615u64` is false. Both seed lanes say true.
+- **`/` and `%`** of a signed value and a `u64`: both seed lanes read the signed side as a `u64` (`-10 / 5u64` is 3689348814741910321, `-7 % 5u64` is 4), which is not right by value, and a negative quotient has no `u64` value. HIR lowering refuses it: `E-HIR-MIXED-SIGN-DIV`, asking for a cast. A plain literal beside a `u64` is a `u64` and is not refused. The check sees operands whose type HIR lowering knows from a binding. A text scan of `src/compiler`, `src/lib`, `src/app` and `src/os` for `/` or `%` between a name annotated `u64` and a name annotated with a signed type in the same function finds no site.
+
 ## Not fixed
 
-- The Rust seed JIT orders a signed value against a `u64` unsigned (`below(-1, 5)` is false). The seed interpreter is right.
-- `==` and `!=` of a signed value and a `u64` were not changed and not run: they compare the words.
-- Narrow unsigned types on the interpreter were not checked for this: their values fit in the positive `i64` range.
+- The Rust seed: its JIT orders a signed value against a `u64` unsigned (`below(-1, 5)` is false), both lanes compare `-1 == 18446744073709551615u64` as true, and both accept the mixed `/` and `%`.
+- A mixed `/` or `%` whose operand types HIR lowering does not know (a call result without a typed binding) is not refused.
 
 ## Verification
 
-- `test/01_unit/compiler/mir/u64_unsigned_ordering_spec.spl` on the Rust seed running `src/compiler` as source: 1 of 6 pass without the fix, 8 of 8 with it (the narrow signed case and the large literal case were added later; the literal case failed on both lanes with the first version of the fix). Each case runs on the HIR interpreter and as LLVM IR built with clang; one case at `OptLevel.Speed`.
+- `test/01_unit/compiler/mir/u64_unsigned_ordering_spec.spl` on the Rust seed running `src/compiler` as source: 1 of 6 pass without the fix, 10 of 10 with it (the narrow signed, large literal, equality and refusal cases were added later; the literal case failed on both lanes with the first version of the fix). Each case runs on the HIR interpreter and as LLVM IR built with clang; one case at `OptLevel.Speed`.
 - `test/01_unit/compiler/mir/same_width_unsigned_binop_spec.spl` pinned the single compare for `i32` against `u64`; it now pins the join for the four orderings.
 - Pending: the reproducer on a self-hosted compiler built from this source prints the header lines with `run`, `compile --backend=cranelift` and `native-build --backend llvm`. The self-hosted Cranelift backend was not run on the new MIR.

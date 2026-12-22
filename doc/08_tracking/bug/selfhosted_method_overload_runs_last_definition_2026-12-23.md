@@ -14,7 +14,7 @@ Programs: `test/fixtures/repro/rel100_value_gaps/method_overload.spl` (types onl
 | Rust seed interpreter | text text | 9 | error: "expects argument for parameter 'k'" |
 | Rust seed JIT | int int | 1 | 1 |
 
-The self-hosted lanes and the seed interpreter keep the last definition; the seed JIT keeps the first. The seed warns for the arity case only ("methods resolve by bare name within an impl block"). `show(1)` running the `text` body is a silent wrong result.
+The self-hosted lanes and the seed interpreter keep the last definition; the seed JIT keeps the first. The two fixtures show two different symptoms. `method_overload.spl` (types only) is the silent one: the program builds, runs and calls the wrong body. `method_overload_arity.spl` is loud on the self-hosted lanes and the seed interpreter: the call `q.pick()` is refused with an HIR or semantic error, because the one kept definition takes an argument; only the seed JIT answers it, with the wrong body for `pick(9)`. The seed warns for the arity case only ("methods resolve by bare name within an impl block"). `show(1)` running the `text` body is a silent wrong result.
 
 ## Overloads in src
 
