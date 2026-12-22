@@ -70,7 +70,7 @@ are remembered while they stay readable. Spawn from a record, best of 200, in us
 The first spawn from each JIT page still walks the maps. A page that was unmapped and
 then reused for data passes as code until its table entry is replaced.
 
-## Rust owner fix (`f79fa1a4e8adbe1b86be4d24fdd91850d9c56379`)
+## Rust owner fix (`a2c5a16a56a97497441438aef772f8b756c65259`)
 
 `native_callable` (`executor.rs`) now applies the same rule with the same probes, for
 all four spawn forms, the limited ones included. On the new
@@ -81,6 +81,9 @@ while `/proc/self/maps` cannot be opened.
 
 Unlike C it does not remember code pages, so every spawn of generated code that is not
 a registered closure walks `/proc/self/maps`. JIT closures are registered and never do.
+Measured in review in a process with 31,039 mappings: 11 ms to spawn from a record of
+JIT code, 129 us from a compiled entry. C needs about 12 us for the JIT case after the
+first spawn from a page (table above, 30,000 mappings).
 
 **Same defect in the pool.** Fixed separately with the same check, now shared as
 `spl_native_callable_shape`: [pool_submit_integer_callable_crash_2026-12-22](pool_submit_integer_callable_crash_2026-12-22.md).
