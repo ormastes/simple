@@ -3710,7 +3710,10 @@ static int aes_gcm_decrypt_impl(const uint8_t* key, size_t key_len,
     /* Constant-time tag comparison */
     uint8_t diff = 0;
     for (int i = 0; i < 16; i++) diff |= computed_tag[i] ^ expected_tag[i];
-    if (diff != 0) return -1;
+    /* Read back through volatile: otherwise the compiler may leave the loop at
+     * the first differing byte, which shows in the time it takes. */
+    volatile uint8_t opaque_diff = diff;
+    if (opaque_diff != 0) return -1;
 
     /* CTR mode decryption */
     uint8_t counter[16];

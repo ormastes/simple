@@ -1,0 +1,83 @@
+"""
+## Purpose and audience
+Purpose: Prove that a failed audit append is reported and does not move the chain.
+Audience: maintainers of the security audit chain and of net_service.
+**Plan:** doc/03_plan/os/services/simpleos_advanced_services_plan_2026-12-22.md
+"""
+# @req: REQ-NET-SERVICE-BASE-001 — shared service pump and policy layer.
+
+use std.spec.*
+use std.nogc_async_mut.security.audit_chain.{audit_chain_init, audit_chain_append, audit_chain_verify}
+use std.nogc_async_mut.security.types.{AuditEntry, AuditConfig, SecurityEvent}
+use std.nogc_async_mut.net_service.audit.{svc_audit_open}
+use std.io_runtime.{dir_create_all, dir_remove_all, file_read, file_append_text}
+use std.nogc_async_mut.io.time_ops.{time_now_unix_micros}
+
+fn zeros() -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < 32:
+        out.push(0u8)
+        i = i + 1
+    out
+
+# Writes a chain of two entries and returns its content.
+fn two_entries(path: text) -> text:
+    audit_chain_init(path, false)
+    audit_chain_append(entry(), AuditConfig.default())
+    audit_chain_append(entry(), AuditConfig.default())
+    file_read(path)
+
+fn entry() -> AuditEntry:
+    AuditEntry.new(SecurityEvent.AuthSuccess("alice", "10.0.0.1"), "c", "m")
+
+describe "audit_chain_append":
+    it "reports an unwritable path and continues once the path is writable":
+        val dir = "/tmp/net_service_audit_{time_now_unix_micros()}"
+        val path = "{dir}/a.log"
+        audit_chain_init(path, true)
+        expect(audit_chain_append(entry(), AuditConfig.default()).is_err()).to_equal(true)
+        dir_create_all(dir)
+        expect(audit_chain_append(entry(), AuditConfig.default()).is_ok()).to_equal(true)
+        expect(audit_chain_append(entry(), AuditConfig.default()).is_ok()).to_equal(true)
+        expect(audit_chain_verify(path)).to_equal(2)
+        dir_remove_all(dir)
+
+    it "keeps the previous hash of an earlier entry when the chain advances":
+        val dir = "/tmp/net_service_audit_{time_now_unix_micros()}"
+        dir_create_all(dir)
+        audit_chain_init("{dir}/a.log", false)
+        val first = entry()
+        val second = entry()
+        audit_chain_append(first, AuditConfig.default())
+        audit_chain_append(second, AuditConfig.default())
+        expect(first.prev_hash[0:32]).to_equal(zeros())
+        expect(second.prev_hash).to_equal(first.entry_hash)
+        dir_remove_all(dir)
+
+describe "audit_chain_init":
+    it "refuses a file whose last line is torn, and append then refuses too":
+        val dir = "/tmp/net_service_audit_{time_now_unix_micros()}"
+        dir_create_all(dir)
+        val whole = two_entries("{dir}/a.log")
+        # Lengths cut from the end: inside the event, inside the hash, the
+        # newline only.
+        for cut in [20, whole.byte_len() / 2 - 60, 1]:
+            val path = "{dir}/torn_{cut}.log"
+            val torn = whole.slice(0, whole.byte_len() - cut)
+            file_append_text(path, torn)
+            expect(audit_chain_init(path, false).is_err()).to_equal(true)
+            expect(audit_chain_append(entry(), AuditConfig.default()).is_err()).to_equal(true)
+            expect(svc_audit_open(path, false).is_err()).to_equal(true)
+            expect(file_read(path)).to_equal(torn)
+        dir_remove_all(dir)
+
+    it "continues an intact chain":
+        val dir = "/tmp/net_service_audit_{time_now_unix_micros()}"
+        val path = "{dir}/a.log"
+        dir_create_all(dir)
+        two_entries(path)
+        expect(audit_chain_init(path, false).is_ok()).to_equal(true)
+        expect(audit_chain_append(entry(), AuditConfig.default()).is_ok()).to_equal(true)
+        expect(audit_chain_verify(path)).to_equal(3)
+        dir_remove_all(dir)
